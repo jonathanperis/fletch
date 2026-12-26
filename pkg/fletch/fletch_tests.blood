@@ -14400,3 +14400,118 @@ test "property: M77 Path2D transforms, bounds, dashes, fills, strokes, and CPU A
     path2d_tessellate_fill_into(p, rule, WHITE, mut sc)
     path2d_tessellate_stroke_into(p, st, RED, mut sc)
 }
+
+test "M78 Adversarial Review #22 regressions across SIMD, blur, glyphs, CFF1, GPOS2, and Path2D" {
+    // 1. Axis 1: audio_mix_accumulate_simd flushes NaN/±Inf in SIMD lanes identically to scalar tail.
+    let a_dst: [f32; 5] = [0.0f32 / 0.0f32, 1.0f32 / 0.0f32, -1.0f32 / 0.0f32, 0.5f32, 0.0f32 / 0.0f32]
+    let a_src: [f32; 5] = [0.0f32; 5]
+    assert audio_mix_accumulate_simd(mut a_dst, a_src, 5u64) == 5u64
+    assert a_dst[0] == 0.0f32 && a_dst[1] == 0.0f32 && a_dst[2] == 0.0f32 && a_dst[3] == 0.5f32 && a_dst[4] == 0.0f32
+    // audio_apply_bus_gain_ramp_stereo with n==1 and non-finite gain_end keeps gain_start.
+    let g1: [f32; 2] = [2.0f32, -3.0f32]
+    assert audio_apply_bus_gain_ramp_stereo(mut g1, 1u64, 0.5f32, 1.0f32 / 0.0f32) == 1u64
+    assert g1[0] == 1.0f32 && g1[1] == -1.5f32
+
+    // 2. Axis 1: tiny positive sigma blur must return clean copy without NaN kernel.
+    let b_img = gen_image_color(8u32, 8u32, Rgba.rgb(42u8, 128u8, 211u8))
+    let b_sc = BlurScratch.new()
+    let b_out: Vec<u8> = []
+    image_blur_gaussian_into(b_img, 1.0e-30f32, mut b_sc, mut b_out)
+    assert b_out.len() == 8u64 * 8u64 * 4u64 && b_out[0] == 42u8 && b_out[1] == 128u8 && b_out[2] == 211u8
+
+    // 3. Axis 1: extreme i32 scissor/dst clipping in fill_rect & blit_image must not overflow.
+    let fb_ov = Framebuffer.new(16u32, 16u32)
+    fb_ov.scissor = .Some(Rect { x: 2000000000, y: 0, w: 1000000000, h: 10 })
+    fb_ov.fill_rect(Rect { x: 0, y: 0, w: 10, h: 10 }, WHITE)
+    fb_ov.blit_image(b_img, Rect { x: -10, y: 0, w: 20, h: 8 }, 2147483640, 0, WHITE)
+    fb_ov.scissor = .None
+
+    // 4. Axis 2: exact diagonal trapezoid integration in glyph_scanline_accumulate_band.
+    let diag_cov: Vec<f64> = Vec.filled(4u64, 0.0)
+    let _ = glyph_scanline_accumulate_band(mut diag_cov, 0.0, 0.0, 0.0, 4.0, 1.0, 0i64, 4u64)
+    assert std.f64.abs(diag_cov[0] - 0.875) < 1e-9
+    assert std.f64.abs(diag_cov[1] - 0.625) < 1e-9
+    assert std.f64.abs(diag_cov[2] - 0.375) < 1e-9
+    assert std.f64.abs(diag_cov[3] - 0.125) < 1e-9
+
+    // 5. Axis 2: extreme finite glyph coordinates must not trap ix1 - ix0 in analytic/SDF rasterizers.
+    let big_e: Vec<Edge> = [Edge { x0: -1.0e21f32, y0: -1.0e21f32, x1: 1.0e21f32, y1: 1.0e21f32 }]
+    let grs = GlyphRasterScratch.new()
+    let big_r = rasterize_edges_analytic(big_e, mut grs)
+    assert big_r.0 <= 256u32 && big_r.1 <= 256u32
+    let big_s = rasterize_edges_sdf(big_e, 4.0f32)
+    assert big_s.0 <= 256u32 && big_s.1 <= 256u32
+
+    // 6. Axis 2: CFF1 closed-loop cubic (p0 == p3) must NOT be dropped by Wang flatness.
+    let loop_e: Vec<Edge> = []
+    t2_emit_cubic_flat(0.0f32, 0.0f32, 0.0f32, 20.0f32, 20.0f32, 20.0f32, 0.0f32, 0.0f32, 0u32, mut loop_e)
+    assert loop_e.len() >= 2u64
+
+    // 7. Axis 3: .Premultiplied and .Multiply scale RGB by coverage on partial AA edges.
+    let sc = PathScratch.new()
+    let edge_p = Path2D.new()
+    edge_p.rect(4.25f32, 2.0f32, 8.0f32, 8.0f32)
+    let fb_pm = Framebuffer.new(16u32, 16u32)
+    fb_pm.blend = .Premultiplied
+    fb_pm.fill_path_aa(edge_p, .NonZero, WHITE, mut sc)
+    let pm_px = fb_pm.get_pixel(4u32, 5u32)
+    assert pm_px.a >= 188u8 && pm_px.a <= 194u8 && pm_px.r == pm_px.a && pm_px.g == pm_px.a && pm_px.b == pm_px.a
+
+    let fb_mul = Framebuffer.new(16u32, 16u32)
+    fb_mul.clear(WHITE)
+    fb_mul.blend = .Multiply
+    let edge_m = Path2D.new()
+    edge_m.rect(4.75f32, 2.0f32, 8.0f32, 8.0f32)
+    fb_mul.fill_path_aa(edge_m, .NonZero, Rgba.rgb(128u8, 128u8, 128u8), mut sc)
+    let mul_px = fb_mul.get_pixel(4u32, 5u32)
+    assert mul_px.r >= 220u8 && mul_px.r <= 226u8
+
+    // 8. Axis 3: dash_into overflow period + negative phase returns cleanly without hang.
+    let d_out = Path2D.new()
+    dash_into(edge_p, [2.0e38f32, 2.0e38f32], -1.0f32, mut d_out)
+    assert d_out.verbs.len() == 0u64
+
+    // 9. Axis 3: flatten_into after .Close starts a new open contour.
+    let cp = Path2D.new()
+    cp.move_to(10.0f32, 10.0f32); cp.line_to(20.0f32, 10.0f32); cp.line_to(20.0f32, 20.0f32); cp.close()
+    cp.line_to(50.0f32, 50.0f32)
+    flatten_into(cp, PATH2D_DEFAULT_FLATNESS, mut sc)
+    assert sc.contour_starts.len() == 2u64 && sc.contour_closed[0] && !sc.contour_closed[1]
+
+    // 10. Axis 3: transform_arc_exact extreme scale rejects atomically without NaN corruption.
+    let huge_arc = Path2D.new()
+    huge_arc.ellipse_arc(0.0f32, 0.0f32, 1.0e20f32, 1.0e20f32, 0.0f32, 0.0f32, 1.0f32)
+    assert huge_arc.transform(Affine2D.scale(2.0f32, 2.0f32))
+    assert huge_arc.verbs[1u64] is PathVerb.Arc { rx, ry, .. } && std.f32.is_finite(rx) && std.f32.is_finite(ry)
+
+    // 11. Axis 3: Path2D.ellipse negative single radius keeps consistent start point (no diameter chord).
+    let neg_e = Path2D.new()
+    neg_e.ellipse(50.0f32, 50.0f32, -20.0f32, 10.0f32, 0.0f32)
+    assert neg_e.verbs[0u64] is PathVerb.MoveTo { x, y } && approx_eq(x, 70.0f32, 1e-3f32) && approx_eq(y, 50.0f32, 1e-3f32)
+
+    // 12. Axis 3: 180-deg .Round hairpin join + narrow width stroke + NaN edge + truncated fb.pixels.
+    let hp = Path2D.new()
+    hp.polygon([math.Vec2.new(8.0f32, 16.0f32), math.Vec2.new(24.0f32, 16.0f32), math.Vec2.new(8.0f32, 16.0f32)], false)
+    let fb_hp = Framebuffer.new(32u32, 32u32)
+    fb_hp.stroke_path_aa(hp, StrokeStyle { width: 8.0f32, cap: .Butt, join: .Round, miter_limit: 4.0f32 }, WHITE, mut sc)
+    assert fb_hp.get_pixel(26u32, 16u32).a > 100u8
+    let narrow_st = StrokeStyle { width: 0.005f32, cap: .Butt, join: .Bevel, miter_limit: 4.0f32 }
+    path2d_tessellate_stroke_into(cp, narrow_st, WHITE, mut sc)
+    assert sc.gpu_indices.len() > 0u64
+    let qx_big: [f32; 2] = [0.0f32, 1.0e20f32]
+    let qy_big: [f32; 2] = [0.0f32, 0.0f32]
+    let qout_big: [f32; 8] = [0.0f32; 8]
+    assert path2d_tessellate_stroke_quads(qx_big, qy_big, 2u64, 2.0f32, mut qout_big) == 1u64
+    assert std.f32.is_finite(qout_big[0]) && std.f32.is_finite(qout_big[1])
+    let fb_trunc = Framebuffer { width: 8u32, height: 8u32, pixels: [], depth: [] }
+    fb_trunc.fill_path_aa(edge_p, .NonZero, WHITE, mut sc)
+    let sc_nan = PathScratch.new()
+    sc_nan.edges.push(PathEdge { x0: 0.0f32, y0: 0.0f32, x1: 4.0f32, y1: 4.0f32 })
+    sc_nan.edges.push(PathEdge { x0: 0.0f32 / 0.0f32, y0: 0.0f32, x1: 2.0f32, y1: 2.0f32 })
+    path2d_rasterize_edges_aa(mut fb_hp, .NonZero, WHITE, mut sc_nan)
+
+    // 13. Axis 4: placeholder texture depth returns 1.0 sentinel.
+    let tm = TextureSlotMap.new()
+    let ph = tm.insert_placeholder(8u32, 8u32)
+    assert tm.sample_depth_f32(ph, 0.5f32, 0.5f32) == 1.0f32
+}

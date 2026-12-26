@@ -386,6 +386,7 @@ pub fn TextureSlotMap.sample_rgba_f32(m: TextureSlotMap, id: TextureId, u: f32, 
 pub fn TextureSlotMap.sample_depth_f32(m: TextureSlotMap, id: TextureId, u: f32, v: f32) -> f32 {
     if id.is_none() || !m.is_valid(id) { return 1.0f32 }
     let idx = id.id.to_u64()
+    if m.slots[idx].placeholder { return 1.0f32 }
     let w = id.width
     let h = id.height
     if w == 0u32 || h == 0u32 { return 1.0f32 }
@@ -1361,12 +1362,16 @@ pub fn image_blur_gaussian_into(
     out.clear()
     out.resize_u8(need, 0u8)
     if eff_sigma < 2.0f32 {
+        let denom = 2.0f32 * eff_sigma * eff_sigma
+        if !std.f32.is_finite(denom) || denom <= 0.0f32 || eff_sigma < 1.0e-6f32 {
+            blur_copy_into(src, mut out)
+            return
+        }
         let radius = std.num.max(1i64, std.f32.ceil(eff_sigma * 3.0f32).to_i64())
         let klen = (radius * 2i64 + 1i64).to_u64()
         scratch.kernel.clear()
         scratch.kernel.reserve(klen)
         while scratch.kernel.len() < klen { scratch.kernel.push(0.0f32) }
-        let denom = 2.0f32 * eff_sigma * eff_sigma
         let sum = 0.0f32
         let k: i64 = -radius
         while k <= radius {
@@ -1584,25 +1589,25 @@ priv fn png_pick_emit_row(row: [u8], above: [u8], mask: u8, hint: u8, mut dst: [
         }
         return image.png.filter_row_hint(row, above, false, hint, mut dst)
     }
-    // General subset mask.
-    let totals = [0xFFFFFFFFu32; 5]
-    if allow_none { totals[0] = 0u32 }
-    if allow_sub { totals[1] = 0u32 }
-    if allow_up { totals[2] = 0u32 }
-    if allow_avg { totals[3] = 0u32 }
-    if allow_paeth { totals[4] = 0u32 }
+    // General subset mask (u64 accumulators avoid u32 overflow on ultra-wide rows).
+    let totals = [0xFFFFFFFFFFFFFFFFu64; 5]
+    if allow_none { totals[0] = 0u64 }
+    if allow_sub { totals[1] = 0u64 }
+    if allow_up { totals[2] = 0u64 }
+    if allow_avg { totals[3] = 0u64 }
+    if allow_paeth { totals[4] = 0u64 }
     for i in 0..stride {
         let left = if i >= 4u64 { row[i - 4u64] } else { 0u8 }
         let up = above[i]
         let diag = if i >= 4u64 { above[i - 4u64] } else { 0u8 }
-        if allow_none { totals[0] = totals[0] + png_filter_score_byte(row[i]) }
-        if allow_sub { totals[1] = totals[1] + png_filter_score_byte(png_filter_byte(row[i], left, up, diag, 1u8)) }
-        if allow_up { totals[2] = totals[2] + png_filter_score_byte(png_filter_byte(row[i], left, up, diag, 2u8)) }
-        if allow_avg { totals[3] = totals[3] + png_filter_score_byte(png_filter_byte(row[i], left, up, diag, 3u8)) }
-        if allow_paeth { totals[4] = totals[4] + png_filter_score_byte(png_filter_byte(row[i], left, up, diag, 4u8)) }
+        if allow_none { totals[0] = totals[0] + png_filter_score_byte(row[i]).to_u64() }
+        if allow_sub { totals[1] = totals[1] + png_filter_score_byte(png_filter_byte(row[i], left, up, diag, 1u8)).to_u64() }
+        if allow_up { totals[2] = totals[2] + png_filter_score_byte(png_filter_byte(row[i], left, up, diag, 2u8)).to_u64() }
+        if allow_avg { totals[3] = totals[3] + png_filter_score_byte(png_filter_byte(row[i], left, up, diag, 3u8)).to_u64() }
+        if allow_paeth { totals[4] = totals[4] + png_filter_score_byte(png_filter_byte(row[i], left, up, diag, 4u8)).to_u64() }
     }
     let best_k: u8 = 0u8
-    let best_s: u32 = 0xFFFFFFFFu32
+    let best_s: u64 = 0xFFFFFFFFFFFFFFFFu64
     for k in 0..5u8 {
         if totals[k.to_u64()] < best_s {
             best_s = totals[k.to_u64()]
@@ -1653,9 +1658,10 @@ pub fn PngEncoder.encode_rgba_into(
     png_push_chunk(mut out, [73u8, 68u8, 65u8, 84u8], enc.zbuf.view_of())
     let empty: [u8; 0] = []
     png_push_chunk(mut out, [73u8, 69u8, 78u8, 68u8], empty)
-    // Bound peak RSS after occasional huge screenshots.
-    let cap_limit: u64 = 8u64 * 1024u64 * 1024u64
+    // Bound peak RSS after occasional huge screenshots (retaining 1440p/4K buffers).
+    let cap_limit: u64 = 32u64 * 1024u64 * 1024u64
     if enc.raw.len() > cap_limit { enc.raw = [] }
+    if enc.above.len() > cap_limit { enc.above = [] }
     if enc.zbuf.len() > cap_limit { enc.zbuf = [] }
 }
 

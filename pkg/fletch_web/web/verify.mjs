@@ -729,19 +729,47 @@ if (terraPath) {
     assert.equal(u32[46], 1, "touch_count still recorded when touchEmulatesMouse=false");
     // R5-01: W3C Standard Gamepad button remap + analog triggers.
     const gp0Btn = u32[18];
-    assert.equal((gp0Btn >>> 6) & 1, 1, "W3C Select(8) -> Fletch Select(6)");
-    assert.equal((gp0Btn >>> 7) & 1, 1, "W3C Start(9) -> Fletch Start(7)");
-    assert.equal((gp0Btn >>> 8) & 1, 1, "W3C Guide(16) -> Fletch Guide(8)");
-    assert.equal((gp0Btn >>> 11) & 1, 1, "W3C DpadUp(12) -> Fletch DpadUp(11)");
-    assert.equal((gp0Btn >>> 12) & 1, 1, "W3C DpadRight(15) -> Fletch DpadRight(12)");
-    assert.equal((gp0Btn >>> 13) & 1, 0, "W3C DpadDown(13) not pressed");
-    assert.equal((gp0Btn >>> 15) & 1, 1, "W3C Misc(17) -> Fletch Misc(15)");
+    assert.equal(gp0Btn, (1 << 6) | (1 << 7) | (1 << 8) | (1 << 11) | (1 << 12) | (1 << 15), `R5-01 exact gp0Btn mask mismatch: 0x${gp0Btn.toString(16)}`);
+    assert.ok(Math.abs(f32[22] - 0.25) < 1e-6, "R5-01 gp0 axis0");
+    assert.ok(Math.abs(f32[23] - (-0.5)) < 1e-6, "R5-01 gp0 axis1");
     assert.ok(Math.abs(f32[22 + 4] - 0.75) < 1e-6, `R5-01 LT trigger value expected 0.75, got ${f32[26]}`);
     assert.ok(Math.abs(f32[22 + 5] - 1.0) < 1e-6, `R5-01 RT trigger value expected 1.0, got ${f32[27]}`);
-    // Non-standard gamepad falls back to raw buttons & axes[4..5].
+    // Non-standard gamepad (mapping: "") falls back to raw buttons & axes[4..5], without double-binding buttons[6..7] to triggers.
     assert.equal(u32[19], (1 << 6) | (1 << 7), "non-standard raw buttons preserved");
     assert.ok(Math.abs(f32[28 + 4] - 0.4) < 1e-6, "non-standard axis4 fallback");
     assert.ok(Math.abs(f32[28 + 5] - (-0.8)) < 1e-6, "non-standard axis5 fallback");
+    assert.equal(f32[10], 0, "touchEmulatesMouse=false must not overwrite mouseX");
+    assert.equal(f32[11], 0, "touchEmulatesMouse=false must not overwrite mouseY");
+    // Extra edge cases: mapping undefined / "xr-standard" / mapping "" with 4 axes must stay non-standard and never double-bind triggers.
+    const edgePads = [
+      { connected: true, buttons: Array.from({ length: 16 }, (_, i) => ({ pressed: i === 6 || i === 7, value: 1.0 })), axes: [0, 0, 0, 0, 0.2, 0.3] },
+      { connected: true, mapping: "xr-standard", buttons: Array.from({ length: 16 }, (_, i) => ({ pressed: i === 6, value: 1.0 })), axes: [0, 0, 0, 0, -0.2, -0.3] },
+      { connected: true, mapping: "", buttons: Array.from({ length: 10 }, (_, i) => ({ pressed: i === 6 || i === 7, value: 1.0 })), axes: [0, 0, 0, 0] },
+      null,
+    ];
+    Object.defineProperty(globalThis, "navigator", { value: { getGamepads: () => edgePads }, configurable: true, writable: true });
+    mockCanvas.dispatch("mousedown", { button: 0 });
+    l2.writePacketEx(mem, 0, 0, 1.0);
+    assert.equal(u32[9], 1, "DOM_BTN_TO_MASK ev.button=0 -> bit 0");
+    mockWin.dispatch("mouseup", { button: 0 });
+    mockCanvas.dispatch("mousedown", { button: 3 });
+    l2.writePacketEx(mem, 0, 0, 1.0);
+    assert.equal(u32[9], 8, "DOM_BTN_TO_MASK ev.button=3 -> bit 3");
+    mockWin.dispatch("mouseup", { button: 3 });
+    mockCanvas.dispatch("mousedown", { button: 4 });
+    l2.writePacketEx(mem, 0, 0, 1.0);
+    assert.equal(u32[9], 16, "DOM_BTN_TO_MASK ev.button=4 -> bit 4");
+    mockWin.dispatch("mouseup", { button: 4 });
+    mockCanvas.dispatch("mousedown", { button: 99 });
+    l2.writePacketEx(mem, 0, 0, 1.0);
+    assert.equal(u32[9], 0, "invalid ev.button ignored");
+    assert.equal(u32[18], (1 << 6) | (1 << 7), "undefined mapping stays non-standard");
+    assert.ok(Math.abs(f32[22 + 4] - 0.2) < 1e-6, "undefined mapping keeps axis4");
+    assert.equal(u32[19], 1 << 6, "xr-standard stays non-standard");
+    assert.ok(Math.abs(f32[28 + 4] - (-0.2)) < 1e-6, "xr-standard keeps axis4");
+    assert.equal(u32[20], (1 << 6) | (1 << 7), "mapping '' raw buttons 6/7 preserved");
+    assert.equal(f32[34 + 4], 0, "mapping '' 4-axis must NOT double-bind btn6 to LT");
+    assert.equal(f32[34 + 5], 0, "mapping '' 4-axis must NOT double-bind btn7 to RT");
     l2.dispose();
     // A4-08: Verify raised M15_DEFAULT_LIMITS allocate and free cleanly on Wasm32.
     const bigScratch = allocM15Scratch(e);

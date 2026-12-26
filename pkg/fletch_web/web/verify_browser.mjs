@@ -3,6 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 import { spawn } from "node:child_process";
 
@@ -22,7 +23,7 @@ for (let i = 1; i < args.length; i++) {
   else outDir = path.resolve(args[i]);
 }
 
-const webDir = path.dirname(new URL(import.meta.url).pathname);
+const webDir = path.dirname(fileURLToPath(import.meta.url));
 const chromeCandidates = [
   process.env.CHROME_PATH,
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -45,14 +46,27 @@ const server = http.createServer((req, res) => {
   else if (urlPath === "/nebula_drift_web.wasm" && nebulaPath) filePath = nebulaPath;
   else if (urlPath === "/terra_bot_web.wasm" && terraPath) filePath = terraPath;
   else {
-    const resolvedWebDir = path.resolve(webDir);
+    const resolvedWebDir = fs.realpathSync(path.resolve(webDir));
     const candidate = path.resolve(resolvedWebDir, urlPath === "/" ? "index.html" : urlPath.replace(/^\/+/, ""));
     if (!candidate.startsWith(resolvedWebDir + path.sep)) {
       res.writeHead(403);
       res.end("forbidden");
       return;
     }
-    filePath = candidate;
+    let realCandidate;
+    try {
+      const st = fs.statSync(candidate);
+      if (!st.isFile()) { res.writeHead(404); res.end("not found"); return; }
+      realCandidate = fs.realpathSync(candidate);
+    } catch {
+      res.writeHead(404); res.end("not found"); return;
+    }
+    if (!realCandidate.startsWith(resolvedWebDir + path.sep)) {
+      res.writeHead(403);
+      res.end("forbidden");
+      return;
+    }
+    filePath = realCandidate;
   }
   if (!filePath || !fs.existsSync(filePath)) { res.writeHead(404); res.end("not found"); return; }
   res.writeHead(200, { "content-type": mime[path.extname(filePath)] || "application/octet-stream" });

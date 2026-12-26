@@ -176,18 +176,28 @@ priv fn cff_decode_bcd_real(b: [u8], mut pos: u64, end: u64) -> (f64, u64) fails
             nibbles += 1u32
             if nibbles > 64u32 { fail TtfError.InvalidGlyph }
             if nib <= 9u8 {
-                digits += 1u32
                 if in_exp {
+                    digits += 1u32
                     if exp_val < 10000 {
                         exp_val = exp_val * 10 + nib.to_i32()
                     }
                 } else if in_frac {
+                    if digits > 0u32 || nib != 0u8 {
+                        digits += 1u32
+                    }
                     if digits <= 18u32 {
                         frac_scale = frac_scale * 0.1
                         mant = mant + nib.to_f64() * frac_scale
                     }
-                } else if digits <= 18u32 {
-                    mant = mant * 10.0 + nib.to_f64()
+                } else {
+                    if digits > 0u32 || nib != 0u8 {
+                        digits += 1u32
+                    }
+                    if digits <= 18u32 {
+                        mant = mant * 10.0 + nib.to_f64()
+                    } else {
+                        mant = mant * 10.0
+                    }
                 }
             } else if nib == 10u8 {
                 if in_frac || in_exp { fail TtfError.InvalidGlyph }
@@ -297,8 +307,13 @@ priv fn cff_parse_dict(b: [u8], span: CffSpan, upm: f64, base_matrix: CffMatrix)
                 let me = args[4] * upm
                 let mf = args[5] * upm
                 let det = ma * md - mb * mc
-                if !std.f64.is_finite(det) || std.f64.abs(det) < 1e-12 ||
-                    !std.f64.is_finite(me) || !std.f64.is_finite(mf) {
+                if !std.f64.is_finite(ma) || !std.f64.is_finite(mb) ||
+                    !std.f64.is_finite(mc) || !std.f64.is_finite(md) ||
+                    !std.f64.is_finite(me) || !std.f64.is_finite(mf) ||
+                    !std.f64.is_finite(det) || std.f64.abs(det) < 1e-12 ||
+                    std.f64.abs(ma) > 1e6 || std.f64.abs(mb) > 1e6 ||
+                    std.f64.abs(mc) > 1e6 || std.f64.abs(md) > 1e6 ||
+                    std.f64.abs(me) > 1e9 || std.f64.abs(mf) > 1e9 {
                     fail TtfError.UnsupportedFormat
                 }
                 d.has_matrix = true
@@ -516,14 +531,20 @@ priv fn t2_emit_cubic_flat(
     mut edges: Vec<Edge>,
 ) {
     if edges.len() >= MAX_GLYPH_EDGES { return }
-    let dx = x3 - x0
-    let dy = y3 - y0
-    let d1 = std.f32.abs((x1 - x3) * dy - (y1 - y3) * dx)
-    let d2 = std.f32.abs((x2 - x3) * dy - (y2 - y3) * dx)
-    let len_sq = dx * dx + dy * dy
+    if !std.f32.is_finite(x0) || !std.f32.is_finite(y0) ||
+        !std.f32.is_finite(x1) || !std.f32.is_finite(y1) ||
+        !std.f32.is_finite(x2) || !std.f32.is_finite(y2) ||
+        !std.f32.is_finite(x3) || !std.f32.is_finite(y3) {
+        return
+    }
+    // Division-free Wang flatness metric handles closed loops (p0 == p3), short chords, and collinear cusps.
+    let ux = 3.0f32 * x1 - 2.0f32 * x0 - x3
+    let uy = 3.0f32 * y1 - 2.0f32 * y0 - y3
+    let vx = 3.0f32 * x2 - x0 - 2.0f32 * x3
+    let vy = 3.0f32 * y2 - y0 - 2.0f32 * y3
+    let err_sq = std.f32.max(ux * ux + uy * uy, vx * vx + vy * vy)
     let tol = 0.25f32
-    let err = std.f32.max(d1, d2)
-    if depth >= MAX_CFF_CUBIC_DEPTH || err * err <= tol * tol * std.f32.max(len_sq, 1.0f32) {
+    if depth >= MAX_CFF_CUBIC_DEPTH || !std.f32.is_finite(err_sq) || err_sq <= 16.0f32 * tol * tol {
         if x0 != x3 || y0 != y3 {
             edges.push(Edge { x0, y0, x1: x3, y1: y3 })
         }

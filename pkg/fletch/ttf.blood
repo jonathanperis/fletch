@@ -531,11 +531,12 @@ priv fn glyph_bounds(
 }
 
 priv fn push_edge_px(mut edges: Vec<Edge>, x0: f32, y0: f32, x1: f32, y1: f32, scale: f32) {
+    if edges.len() >= MAX_GLYPH_EDGES { return }
     let sx0 = x0 * scale
     let sy0 = -y0 * scale
     let sx1 = x1 * scale
     let sy1 = -y1 * scale
-    if sy0 != sy1 {
+    if sy0 != sy1 && std.f32.is_finite(sx0) && std.f32.is_finite(sy0) && std.f32.is_finite(sx1) && std.f32.is_finite(sy1) {
         edges.push(Edge { x0: sx0, y0: sy0, x1: sx1, y1: sy1 })
     }
 }
@@ -755,13 +756,23 @@ priv fn collect_glyph_edges(
         let arg2: i32 = 0
         if is_words {
             if pos + 4u64 > g_end { fail TtfError.Truncated }
-            arg1 = read_i16_be(bytes, pos)?.to_i32()
-            arg2 = read_i16_be(bytes, pos + 2u64)?.to_i32()
+            if is_xy {
+                arg1 = read_i16_be(bytes, pos)?.to_i32()
+                arg2 = read_i16_be(bytes, pos + 2u64)?.to_i32()
+            } else {
+                arg1 = read_u16_be(bytes, pos)?.to_i32()
+                arg2 = read_u16_be(bytes, pos + 2u64)?.to_i32()
+            }
             pos += 4u64
         } else {
             if pos + 2u64 > g_end { fail TtfError.Truncated }
-            arg1 = read_i8(bytes, pos)?.to_i32()
-            arg2 = read_i8(bytes, pos + 1u64)?.to_i32()
+            if is_xy {
+                arg1 = read_i8(bytes, pos)?.to_i32()
+                arg2 = read_i8(bytes, pos + 1u64)?.to_i32()
+            } else {
+                arg1 = bytes[pos].to_i32()
+                arg2 = bytes[pos + 1u64].to_i32()
+            }
             pos += 2u64
         }
 
@@ -829,7 +840,7 @@ priv fn collect_glyph_points_only(
     depth: u32,
     mut out_pts: Vec<(f32, f32)>,
 ) {
-    if depth > MAX_COMPOUND_DEPTH || out_pts.len() >= MAX_GLYPH_EDGES { return }
+    if depth > MAX_COMPOUND_DEPTH || out_pts.len() >= MAX_GLYPH_POINTS { return }
     let span_opt: Option<(u64, u64)> = try {
         glyph_bounds(bytes, loca, glyf, loca_format, num_glyphs, gid)?
     } catch {
@@ -838,12 +849,22 @@ priv fn collect_glyph_points_only(
     let .Some((g_start, g_end)) = span_opt else { return }
     if g_end <= g_start || g_end - g_start < 10u64 { return }
     let nc_i = (try read_i16_be(bytes, g_start)).ok() ?? 0i16
-    if nc_i <= 0i16 { return }
+    if nc_i == 0i16 { return }
+    if nc_i < 0i16 {
+        collect_compound_anchor_pts(bytes, loca, glyf, loca_format, num_glyphs, gid, xform, depth + 1u32, MAX_GLYPH_COMPONENTS, mut out_pts)
+        return
+    }
     let nc = nc_i.to_u64()
     if g_start + 10u64 + nc * 2u64 + 2u64 > g_end { return }
-    let last_pt = (try read_u16_be(bytes, g_start + 10u64 + (nc - 1u64) * 2u64)).ok() ?? 0u16
+    let prev_end: u16 = 0u16
+    for ci in 0..nc {
+        let ep = (try read_u16_be(bytes, g_start + 10u64 + ci * 2u64)).ok() ?? 0u16
+        if ci > 0u64 && ep < prev_end { return }
+        prev_end = ep
+    }
+    let last_pt = prev_end
     let num_pts = last_pt.to_u64() + 1u64
-    if num_pts > MAX_GLYPH_EDGES { return }
+    if num_pts > MAX_GLYPH_POINTS || out_pts.len() + num_pts > MAX_GLYPH_POINTS * 2u64 { return }
     let inst_off = g_start + 10u64 + nc * 2u64
     let inst_len = ((try read_u16_be(bytes, inst_off)).ok() ?? 0u16).to_u64()
     let pos = inst_off + 2u64 + inst_len
@@ -920,13 +941,23 @@ priv fn collect_compound_anchor_pts(
         let arg2: i32 = 0
         if is_words {
             if pos + 4u64 > g_end { return }
-            arg1 = ((try read_i16_be(bytes, pos)).ok() ?? 0i16).to_i32()
-            arg2 = ((try read_i16_be(bytes, pos + 2u64)).ok() ?? 0i16).to_i32()
+            if is_xy {
+                arg1 = ((try read_i16_be(bytes, pos)).ok() ?? 0i16).to_i32()
+                arg2 = ((try read_i16_be(bytes, pos + 2u64)).ok() ?? 0i16).to_i32()
+            } else {
+                arg1 = ((try read_u16_be(bytes, pos)).ok() ?? 0u16).to_i32()
+                arg2 = ((try read_u16_be(bytes, pos + 2u64)).ok() ?? 0u16).to_i32()
+            }
             pos += 4u64
         } else {
             if pos + 2u64 > g_end { return }
-            arg1 = ((try read_i8(bytes, pos)).ok() ?? 0i8).to_i32()
-            arg2 = ((try read_i8(bytes, pos + 1u64)).ok() ?? 0i8).to_i32()
+            if is_xy {
+                arg1 = ((try read_i8(bytes, pos)).ok() ?? 0i8).to_i32()
+                arg2 = ((try read_i8(bytes, pos + 1u64)).ok() ?? 0i8).to_i32()
+            } else {
+                arg1 = bytes[pos].to_i32()
+                arg2 = bytes[pos + 1u64].to_i32()
+            }
             pos += 2u64
         }
         let xx: f32 = 1.0f32; let xy: f32 = 0.0f32; let yx: f32 = 0.0f32; let yy: f32 = 1.0f32
@@ -955,7 +986,23 @@ priv fn collect_compound_anchor_pts(
             dx: if use_scaled_off { xx * dx_raw + xy * dy_raw } else { dx_raw },
             dy: if use_scaled_off { yx * dx_raw + yy * dy_raw } else { dy_raw },
         }
-        collect_glyph_points_only(bytes, loca, glyf, loca_format, num_glyphs, sub_gid, xform.compose(child), depth + 1u32, mut out_pts)
+        let combined = xform.compose(child)
+        let sub_start = out_pts.len()
+        collect_glyph_points_only(bytes, loca, glyf, loca_format, num_glyphs, sub_gid, combined, depth + 1u32, mut out_pts)
+        if !is_xy && arg1 >= 0 && arg2 >= 0 {
+            let p_i = arg1.to_u64()
+            let c_i = sub_start + arg2.to_u64()
+            if p_i < sub_start && c_i < out_pts.len() {
+                let adj_dx = out_pts[p_i].0 - out_pts[c_i].0
+                let adj_dy = out_pts[p_i].1 - out_pts[c_i].1
+                let pi = sub_start
+                while pi < out_pts.len() {
+                    out_pts[pi] = (out_pts[pi].0 + adj_dx, out_pts[pi].1 + adj_dy)
+                    pi += 1u64
+                }
+            }
+        }
+        if out_pts.len() >= MAX_GLYPH_POINTS * 2u64 { break }
         if (flags & 0x0020u16) == 0u16 { break }
     }
 }
@@ -990,8 +1037,25 @@ pub fn GlyphRasterScratch.clear(mut s: GlyphRasterScratch) {
     s.cov.clear()
 }
 
+/// Exact fractional coverage of `{ x in [cell_l, cell_r] : x <= edge(y) }` for a linear edge
+/// spanning `[x_top, x_bot]` across a normalized sub-band `y in [0, 1]`.
+priv fn glyph_edge_left_area(x_top: f64, x_bot: f64, cell_l: f64, cell_r: f64) -> f64 {
+    let lo = std.f64.min(x_top, x_bot)
+    let hi = std.f64.max(x_top, x_bot)
+    if hi <= cell_l { return 0.0 }
+    if lo >= cell_r { return 1.0 }
+    let span = hi - lo
+    if span <= 1e-12 { return lo - cell_l }
+    let a = std.f64.clamp(lo, cell_l, cell_r)
+    let b = std.f64.clamp(hi, cell_l, cell_r)
+    let ramp = 0.5 * ((a - cell_l) + (b - cell_l)) * (b - a)
+    let full = hi - b
+    (ramp + full) / span
+}
+
 /// Integrates a filled horizontal trapezoid span `[xl_top..xr_top]` at the top and `[xl_bot..xr_bot]`
 /// at the bottom over a sub-band of height `h_band` into pixel coverage row `cov[0..w]`.
+/// Uses exact piecewise linear clipping against `[cell_l, cell_r]` (zero diagonal bias).
 /// Returns the number of pixel cells touched.
 pub fn glyph_scanline_accumulate_band(
     mut cov: [f64],
@@ -1004,7 +1068,11 @@ pub fn glyph_scanline_accumulate_band(
     w: u64,
 ) -> u64 {
     let n = std.num.min(w, cov.len())
-    if n == 0u64 || h_band <= 0.0 { return 0u64 }
+    if n == 0u64 || !std.f64.is_finite(h_band) || h_band <= 0.0 ||
+        !std.f64.is_finite(xl_top) || !std.f64.is_finite(xl_bot) ||
+        !std.f64.is_finite(xr_top) || !std.f64.is_finite(xr_bot) {
+        return 0u64
+    }
     let x_min = std.f64.min(std.f64.min(xl_top, xl_bot), std.f64.min(xr_top, xr_bot))
     let x_max = std.f64.max(std.f64.max(xl_top, xl_bot), std.f64.max(xr_top, xr_bot))
     let origin = ix0.to_f64()
@@ -1020,14 +1088,11 @@ pub fn glyph_scanline_accumulate_band(
     while px < p_end {
         let cell_l = origin + px.to_f64()
         let cell_r = cell_l + 1.0
-        let lt_c = std.f64.clamp(xl_top, cell_l, cell_r)
-        let lb_c = std.f64.clamp(xl_bot, cell_l, cell_r)
-        let rt_c = std.f64.clamp(xr_top, cell_l, cell_r)
-        let rb_c = std.f64.clamp(xr_bot, cell_l, cell_r)
-        let w_top = std.f64.max(0.0, rt_c - lt_c)
-        let w_bot = std.f64.max(0.0, rb_c - lb_c)
+        let ar = glyph_edge_left_area(xr_top, xr_bot, cell_l, cell_r)
+        let al = glyph_edge_left_area(xl_top, xl_bot, cell_l, cell_r)
+        let frac = std.f64.max(0.0, ar - al)
         let prev = cov[px]
-        cov[px] = prev + 0.5 * (w_top + w_bot) * h_band
+        cov[px] = prev + frac * h_band
         touched = touched + 1u64
         px = px + 1u64
     }
@@ -1035,16 +1100,23 @@ pub fn glyph_scanline_accumulate_band(
 }
 
 priv fn sort_f64_insertion(mut xs: [f64]) {
-    let i: u64 = 1u64
-    while i < xs.len() {
-        let key = xs[i]
-        let j = i
-        while j > 0u64 && xs[j - 1u64] > key {
-            xs[j] = xs[j - 1u64]
-            j -= 1u64
+    let n = xs.len()
+    if n < 2u64 { return }
+    let gap: u64 = 1u64
+    while gap < n / 3u64 { gap = gap * 3u64 + 1u64 }
+    while gap >= 1u64 {
+        let i = gap
+        while i < n {
+            let key = xs[i]
+            let j = i
+            while j >= gap && xs[j - gap] > key {
+                xs[j] = xs[j - gap]
+                j -= gap
+            }
+            xs[j] = key
+            i += 1u64
         }
-        xs[j] = key
-        i += 1u64
+        gap = gap / 3u64
     }
 }
 
@@ -1068,12 +1140,14 @@ priv fn rasterize_edges_analytic(edges: [Edge], mut scratch: GlyphRasterScratch)
         let empty: Vec<u8> = []
         return (0u32, 0u32, 0, 0, empty)
     }
-    let ix0 = std.f32.floor(min_x).to_i64()
-    let iy0 = std.f32.floor(min_y).to_i64()
-    let ix1 = std.f32.ceil(max_x).to_i64()
-    let iy1 = std.f32.ceil(max_y).to_i64()
-    let w = std.num.clamp(ix1 - ix0, 0i64, MAX_GLYPH_DIM.to_i64()).to_u64()
-    let h = std.num.clamp(iy1 - iy0, 0i64, MAX_GLYPH_DIM.to_i64()).to_u64()
+    let min_x_f64 = std.f64.floor(min_x.to_f64())
+    let min_y_f64 = std.f64.floor(min_y.to_f64())
+    let wf = std.f64.clamp(std.f64.ceil(max_x.to_f64()) - min_x_f64, 0.0, MAX_GLYPH_DIM.to_f64())
+    let hf = std.f64.clamp(std.f64.ceil(max_y.to_f64()) - min_y_f64, 0.0, MAX_GLYPH_DIM.to_f64())
+    let ix0 = std.f64.clamp(min_x_f64, -1048576.0, 1048576.0).to_i64()
+    let iy0 = std.f64.clamp(min_y_f64, -1048576.0, 1048576.0).to_i64()
+    let w = wf.to_u64()
+    let h = hf.to_u64()
     if w == 0u64 || h == 0u64 {
         let empty: Vec<u8> = []
         return (0u32, 0u32, 0, 0, empty)
@@ -1115,7 +1189,8 @@ priv fn rasterize_edges_analytic(edges: [Edge], mut scratch: GlyphRasterScratch)
                     let bx0 = eb.x0.to_f64(); let by0 = eb.y0.to_f64()
                     let bdx = eb.x1.to_f64() - bx0; let bdy = eb.y1.to_f64() - by0
                     let denom = adx * bdy - ady * bdx
-                    if std.f64.abs(denom) <= 1e-12 { continue }
+                    let scale_d = (std.f64.abs(adx) + std.f64.abs(ady)) * (std.f64.abs(bdx) + std.f64.abs(bdy))
+                    if scale_d <= 0.0 || std.f64.abs(denom) <= 1e-12 * scale_d { continue }
                     let t = ((bx0 - ax0) * bdy - (by0 - ay0) * bdx) / denom
                     let u = ((bx0 - ax0) * ady - (by0 - ay0) * adx) / denom
                     if t > 1e-6 && t < 1.0 - 1e-6 && u > 1e-6 && u < 1.0 - 1e-6 {
@@ -1153,24 +1228,31 @@ priv fn rasterize_edges_analytic(edges: [Edge], mut scratch: GlyphRasterScratch)
                     scratch.active_idx.push(ei)
                 }
             }
-            // Insertion sort active edges left-to-right by midpoint x.
+            // Shell sort active edges left-to-right by midpoint x.
             let an = scratch.active_x.len()
-            let si: u64 = 1u64
-            while si < an {
-                let kx = scratch.active_x[si]
-                let kd = scratch.active_dir[si]
-                let ki = scratch.active_idx[si]
-                let sj = si
-                while sj > 0u64 && scratch.active_x[sj - 1u64] > kx {
-                    scratch.active_x[sj] = scratch.active_x[sj - 1u64]
-                    scratch.active_dir[sj] = scratch.active_dir[sj - 1u64]
-                    scratch.active_idx[sj] = scratch.active_idx[sj - 1u64]
-                    sj -= 1u64
+            if an >= 2u64 {
+                let gap: u64 = 1u64
+                while gap < an / 3u64 { gap = gap * 3u64 + 1u64 }
+                while gap >= 1u64 {
+                    let si = gap
+                    while si < an {
+                        let kx = scratch.active_x[si]
+                        let kd = scratch.active_dir[si]
+                        let ki = scratch.active_idx[si]
+                        let sj = si
+                        while sj >= gap && scratch.active_x[sj - gap] > kx {
+                            scratch.active_x[sj] = scratch.active_x[sj - gap]
+                            scratch.active_dir[sj] = scratch.active_dir[sj - gap]
+                            scratch.active_idx[sj] = scratch.active_idx[sj - gap]
+                            sj -= gap
+                        }
+                        scratch.active_x[sj] = kx
+                        scratch.active_dir[sj] = kd
+                        scratch.active_idx[sj] = ki
+                        si += 1u64
+                    }
+                    gap = gap / 3u64
                 }
-                scratch.active_x[sj] = kx
-                scratch.active_dir[sj] = kd
-                scratch.active_idx[sj] = ki
-                si += 1u64
             }
             let winding: i32 = 0
             let span_lt: f64 = 0.0
@@ -1287,12 +1369,18 @@ priv fn rasterize_edges_sdf(edges: [Edge], spread_px: f32) -> (u32, u32, i32, i3
         min_y = std.f32.min(min_y, std.f32.min(e.y0, e.y1))
         max_y = std.f32.max(max_y, std.f32.max(e.y0, e.y1))
     }
-    let ix0 = std.f32.floor(min_x).to_i64() - pad.to_i64()
-    let iy0 = std.f32.floor(min_y).to_i64() - pad.to_i64()
-    let ix1 = std.f32.ceil(max_x).to_i64() + pad.to_i64()
-    let iy1 = std.f32.ceil(max_y).to_i64() + pad.to_i64()
-    let w = std.num.clamp(ix1 - ix0, 0i64, MAX_GLYPH_DIM.to_i64()).to_i32()
-    let h = std.num.clamp(iy1 - iy0, 0i64, MAX_GLYPH_DIM.to_i64()).to_i32()
+    if !std.f32.is_finite(min_x) || !std.f32.is_finite(max_x) || !std.f32.is_finite(min_y) || !std.f32.is_finite(max_y) {
+        let empty: Vec<u8> = []
+        return (0u32, 0u32, 0, 0, empty)
+    }
+    let min_x_f64 = std.f64.floor(min_x.to_f64()) - pad.to_f64()
+    let min_y_f64 = std.f64.floor(min_y.to_f64()) - pad.to_f64()
+    let wf = std.f64.clamp(std.f64.ceil(max_x.to_f64()) + pad.to_f64() - min_x_f64, 0.0, MAX_GLYPH_DIM.to_f64())
+    let hf = std.f64.clamp(std.f64.ceil(max_y.to_f64()) + pad.to_f64() - min_y_f64, 0.0, MAX_GLYPH_DIM.to_f64())
+    let ix0 = std.f64.clamp(min_x_f64, -1048576.0, 1048576.0).to_i64()
+    let iy0 = std.f64.clamp(min_y_f64, -1048576.0, 1048576.0).to_i64()
+    let w = wf.to_i32()
+    let h = hf.to_i32()
     if w <= 0 || h <= 0 {
         let empty: Vec<u8> = []
         return (0u32, 0u32, 0, 0, empty)
@@ -1559,11 +1647,28 @@ priv fn build_raster_items(
     }
     if gpos_opt is .Some(gpos_pairs) {
         if gpos_pairs.len() > 0u64 {
+            // Build gid -> cp map once so mapping stays O(P + C) instead of O(P * C).
+            let max_gid: u64 = 0u64
+            for ci in 0..gids.len() {
+                let gv = gids[ci].to_u64()
+                if gv < 65536u64 && gv + 1u64 > max_gid { max_gid = gv + 1u64 }
+            }
+            let gid_to_cp: Vec<u32> = Vec.filled(max_gid, TTF_NO_GLYPH)
+            for ci in 0..gids.len() {
+                let gv = gids[ci].to_u64()
+                if gv < max_gid && gid_to_cp[gv] == TTF_NO_GLYPH && ci < codepoints.len() {
+                    gid_to_cp[gv] = codepoints[ci]
+                }
+            }
             let mapped: Vec<KernPair> = []
             for gi in 0..gpos_pairs.len() {
                 let gp = gpos_pairs[gi]
-                if find_cp_for_gid(codepoints, gids, gp.left_glyph) is .Some(lcp) {
-                    if find_cp_for_gid(codepoints, gids, gp.right_glyph) is .Some(rcp) {
+                let lg = gp.left_glyph.to_u64()
+                let rg = gp.right_glyph.to_u64()
+                if lg < max_gid && rg < max_gid {
+                    let lcp = gid_to_cp[lg]
+                    let rcp = gid_to_cp[rg]
+                    if lcp != TTF_NO_GLYPH && rcp != TTF_NO_GLYPH {
                         mapped.push(KernPair { left: lcp, right: rcp, amount: gp.x_advance })
                     }
                 }
@@ -1574,6 +1679,21 @@ priv fn build_raster_items(
         }
     }
     sort_kerning_pairs(mut kerning)
+    // Combine duplicate (left, right) entries deterministically for binary search.
+    if kerning.len() >= 2u64 {
+        let w_idx: u64 = 1u64
+        for ri in 1..kerning.len() {
+            let cur = kerning[ri]
+            let prev = kerning[w_idx - 1u64]
+            if cur.left == prev.left && cur.right == prev.right {
+                kerning[w_idx - 1u64] = KernPair { left: prev.left, right: prev.right, amount: prev.amount + cur.amount }
+            } else {
+                kerning[w_idx] = cur
+                w_idx += 1u64
+            }
+        }
+        kerning.truncate(w_idx)
+    }
     (info, items, kerning, scale)
 }
 

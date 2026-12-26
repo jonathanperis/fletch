@@ -245,3 +245,26 @@ blood profile fletch.agx_tonemap_buffer --prove
 blood profile fletch.eval_pbr_ggx_fog_batch --prove
 blood profile fletch.ui_compute_virtual_row_rects --prove
 ```
+
+## 6. M75–M77 Portable SIMD, Blur, PNG, Analytic Glyph & `Path2D` Kernels (`--release`)
+
+Measured on `2026-12-26` (Linux `6.8.0-155-generic x86_64`, AMD EPYC 9355P 4 vCPU, 15 GiB RAM, `blood 0.0.22` `--release` with printed checksum sink `sink=137806` and pre-timing warmups).
+
+| Kernel | Workload | Total Time | Per Op / Throughput |
+|---|---|---:|---|
+| `Framebuffer.clear` (SIMD) | `800×600` RGBA8 × `50` | `1.806 ms` | **`0.036 ms`** / frame (`53.1 GB/s`) |
+| `Framebuffer.fill_rect` (SIMD `.Alpha`) | `640×480`, `a=160` × `50` | `2.550 ms` | **`0.051 ms`** / rect (`6.02 Gpx/s`) |
+| `Framebuffer.blit_image` (SIMD tinted `.Alpha`) | `256×256` × `50` | `1.331 ms` | **`0.027 ms`** / sprite (`2.46 Gpx/s`) |
+| `image_blur_gaussian_into` (`sigma=1.8`) | `256×256` patterned RGBA8 × `10` | `27.100 ms` | `2.710 ms` / image (separable Gaussian) |
+| `image_blur_gaussian_into` (`sigma=8.0`) | `256×256` patterned RGBA8 × `10` | `5.679 ms` | **`0.568 ms`** / image (`simd<u32,4>` triple-box, **4.77× faster** than `sigma=1.8`) |
+| `image_blur_gaussian_into` (`sigma=32.0`) | `256×256` patterned RGBA8 × `10` | `5.811 ms` | **`0.581 ms`** / image (`O(1)` radius; `+2.3%` for 4× wider blur) |
+| `PngEncoder.encode_rgba_into` (level `1`) | `512×512` patterned RGBA8 (`36,440 B`) × `10` | `9.382 ms` | **`0.938 ms`** / PNG (`279 MPix/s`, zero scratch realloc) |
+| `PngEncoder.encode_rgba_into` (level `6`) | `512×512` patterned RGBA8 (`36,440 B`) × `10` | `26.140 ms` | **`2.614 ms`** / PNG |
+| `audio_mix_accumulate_simd` | `96,000` f32 (`1.0 s` 48 kHz stereo) × `200` | `2.110 ms` | **`0.0105 ms`** (`94,800×` realtime; finite+denormal flush) |
+| `audio_clamp_stereo_simd` | `96,000` f32 × `200` | `1.689 ms` | **`0.0084 ms`** (`118,400×` realtime) |
+| `glyph_scanline_accumulate_band` | `200,000` exact diagonal bands (`64`-px row) | `14.782 ms` | **`73.9 ns`** / band (`--prove` `0 checked`) |
+| `path2d_tessellate_fill_into` (warm scratch) | Rounded rect (`108×108`, `r=24`) × `50` | `0.299 ms` | **`5.97 µs`** / shape (`NonZero` slabs) |
+| `path2d_tessellate_stroke_into` (warm scratch) | Rounded rect (`w=6`, round cap/join) × `50` | `0.202 ms` | **`4.03 µs`** / shape |
+| `Framebuffer.fill_path_aa` (warm scratch) | Rounded rect `128×128` analytic AA × `20` | `1.156 ms` | **`57.8 µs`** / shape |
+
+New strict `--prove` kernels (`63/63` total, `0 checked`): `fletch.fb_blend_span_alpha_simd`, `fletch.audio_mix_accumulate_simd`, `fletch.glyph_scanline_accumulate_band`, `fletch.path2d_tessellate_stroke_quads`.
