@@ -15312,3 +15312,76 @@ test "M83 review23 regressions: SIMD support/clears, bullet CCD, sleep wakes, co
     let _ = wb.step(1.0f32 / 60.0f32, 8u32)
     assert wb.velocity(ball).unwrap_or(math.Vec3.ZERO).y > 4.0f32
 }
+
+test "M84 bugbot regressions: unmirrored hull bullet CCD and pre-CCD mirror sync" {
+    // 1. Unmirrored elongated convex-hull bullet stops on a ledge outside its inscribed sphere.
+    let plank_pts = [
+        math.Vec3.new(-2.0f32, -0.2f32, -0.2f32),
+        math.Vec3.new( 2.0f32, -0.2f32, -0.2f32),
+        math.Vec3.new(-2.0f32,  0.2f32, -0.2f32),
+        math.Vec3.new( 2.0f32,  0.2f32, -0.2f32),
+        math.Vec3.new(-2.0f32, -0.2f32,  0.2f32),
+        math.Vec3.new( 2.0f32, -0.2f32,  0.2f32),
+        math.Vec3.new(-2.0f32,  0.2f32,  0.2f32),
+        math.Vec3.new( 2.0f32,  0.2f32,  0.2f32),
+    ]
+    let .Some(plank_h) = ConvexHull3D.from_points(plank_pts) else { assert false; return }
+    assert plank_h.inscribed_radius < 0.25f32 && plank_h.bound_radius > 1.9f32
+    let pwh = PhysicsWorld3D.new(math.Vec3.ZERO, 8u64, 32u64)
+    let cwh = CollisionWorld3D.new(8u64)
+    let _ledge = cwh.spawn(Collider3DDef.static_box(math.Vec3.new(1.5f32, 0.0f32, 0.0f32), math.Vec3.new(0.25f32, 0.05f32, 1.0f32)))
+    let hid = pwh.register_convex_hull(move plank_h)
+    assert !hid.is_none()
+    let hb = pwh.spawn(Body3DDef {
+        kind: .Dynamic,
+        shape: .ConvexHull { hull: hid },
+        pos: math.Vec3.new(0.0f32, 2.0f32, 0.0f32),
+        vel: math.Vec3.new(0.0f32, -240.0f32, 0.0f32),
+        mass: 1.0f32,
+        is_bullet: true,
+    })
+    let _ = pwh.step_with_collision(mut cwh, 1.0f32 / 60.0f32, 6u32)
+    let hp = pwh.position(hb).unwrap_or(math.Vec3.new(0.0f32, -99.0f32, 0.0f32))
+    assert hp.y > 0.0f32 && hp.y < 1.0f32
+    // Temporary hull swap must leave cw.hulls empty and pw.hulls valid.
+    assert cwh.hulls.len() == 0u64 && pwh.hulls[hid.id.to_u64()].hull.vertices.len() == 8u64
+
+    // 1b. Exact hull sweep does not false-stop at bound_radius when flying clear of a ledge.
+    let pwc = PhysicsWorld3D.new(math.Vec3.ZERO, 8u64, 32u64)
+    let cwc = CollisionWorld3D.new(8u64)
+    let _ceil = cwc.spawn(Collider3DDef.static_box(math.Vec3.new(0.0f32, 1.0f32, 0.0f32), math.Vec3.new(10.0f32, 0.05f32, 2.0f32)))
+    let .Some(plank_h2) = ConvexHull3D.from_points(plank_pts) else { assert false; return }
+    let hid2 = pwc.register_convex_hull(move plank_h2)
+    let hb2 = pwc.spawn(Body3DDef {
+        kind: .Dynamic,
+        shape: .ConvexHull { hull: hid2 },
+        pos: math.Vec3.new(-2.0f32, 0.0f32, 0.0f32),
+        vel: math.Vec3.new(240.0f32, 0.0f32, 0.0f32),
+        mass: 1.0f32,
+        is_bullet: true,
+    })
+    let _ = pwc.step_with_collision(mut cwc, 1.0f32 / 60.0f32, 6u32)
+    assert pwc.position(hb2).unwrap_or(math.Vec3.ZERO).x > 1.5f32
+
+    // 2a. Pre-CCD mirror sync: blocker moved OUT of path does not stop bullet at stale pose.
+    let pwa = PhysicsWorld3D.new(math.Vec3.ZERO, 8u64, 32u64)
+    let cwa = CollisionWorld3D.new(8u64)
+    let blk_a = pwa.spawn(Body3DDef { kind: .Kinematic, shape: .Box { half_extents: math.Vec3.new(0.05f32, 4.0f32, 4.0f32) }, pos: math.Vec3.new(1.0f32, 0.0f32, 0.0f32) })
+    let _mba = cwa.spawn_from_body3d(pwa, blk_a, CollisionFilter.world_solid(), SurfacePropId.DEFAULT)
+    let ba = pwa.spawn(Body3DDef.sphere(math.Vec3.new(0.0f32, 0.0f32, 0.0f32), 0.1f32, 1.0f32).with_bullet(true))
+    pwa.set_velocity(ba, math.Vec3.new(120.0f32, 0.0f32, 0.0f32))
+    pwa.set_position(blk_a, math.Vec3.new(10.0f32, 0.0f32, 0.0f32))
+    let _ = pwa.step_with_collision(mut cwa, 1.0f32 / 60.0f32, 6u32)
+    assert pwa.position(ba).unwrap_or(math.Vec3.ZERO).x > 1.5f32
+
+    // 2b. Pre-CCD mirror sync: blocker moved INTO path catches bullet before stale pose.
+    let pwb = PhysicsWorld3D.new(math.Vec3.ZERO, 8u64, 32u64)
+    let cwb = CollisionWorld3D.new(8u64)
+    let blk_b = pwb.spawn(Body3DDef { kind: .Kinematic, shape: .Box { half_extents: math.Vec3.new(0.05f32, 4.0f32, 4.0f32) }, pos: math.Vec3.new(10.0f32, 0.0f32, 0.0f32) })
+    let _mbb = cwb.spawn_from_body3d(pwb, blk_b, CollisionFilter.world_solid(), SurfacePropId.DEFAULT)
+    let bb = pwb.spawn(Body3DDef.sphere(math.Vec3.new(-1.0f32, 0.0f32, 0.0f32), 0.1f32, 1.0f32).with_bullet(true))
+    pwb.set_velocity(bb, math.Vec3.new(240.0f32, 0.0f32, 0.0f32))
+    pwb.set_position(blk_b, math.Vec3.new(1.0f32, 0.0f32, 0.0f32))
+    let _ = pwb.step_with_collision(mut cwb, 1.0f32 / 60.0f32, 6u32)
+    assert pwb.position(bb).unwrap_or(math.Vec3.new(99.0f32, 0.0f32, 0.0f32)).x < 1.0f32
+}
