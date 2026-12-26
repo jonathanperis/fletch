@@ -1396,9 +1396,12 @@ pub fn PhysicsWorld3D.step_with_collision(
     snapshot_bullet_prev_poses(mut pw)
     let active = physics3d_integrate(mut pw.bodies, pw.gravity_v, dt)
     apply_bullet_ccd_bodies(mut pw)
+    // Sync mirrors before world bullet CCD so kinematic/dynamic blockers reflect current poses.
+    let _ = cw.sync_from_physics3d(pw)
+    cw.sync_broadphase()
+    populate_body_mirror_scratch(mut cw, pw)
     if pw.bullet_count > 0u32 {
-        // Populate mirror lookup before CCD queries so slot checks match current live bodies.
-        populate_body_mirror_scratch(mut cw, pw)
+        let any_world_ccd_hit = false
         let m_lim = std.num.min(pw.bodies.len(), std.num.min(pw.prev_pos.len(), pw.prev_rot.len()))
         for bi in 0..m_lim {
             let ba = pw.bodies[bi]
@@ -1412,7 +1415,6 @@ pub fn PhysicsWorld3D.step_with_collision(
             if d_lsq <= (0.5f32 * min_ext) * (0.5f32 * min_ext) { continue }
             let body_id = Body3DId { id: bi.to_u32(), gen: ba.gen }
             let q0 = pw.prev_rot[bi]
-            let sweep_p0 = p0
             let qf_mask = derive_filter_from_body3d(ba).mask
             let skip_ccd = false
             let mirror_shape: Option<ColliderShape3D> = .None
@@ -1431,52 +1433,68 @@ pub fn PhysicsWorld3D.step_with_collision(
                 }
             }
             if skip_ccd { continue }
-            let sub_shape: Option<SubShape3D> = match ba.shape {
-                .Sphere { radius } => .Some(.Sphere { radius }),
-                .Box { half_extents } => .Some(.Box { half_extents }),
-                .Capsule { radius, half_height } => .Some(.Capsule { radius, half_height }),
+            let qf = QueryFilter3D {
+                mask: qf_mask,
+                include_sensors: false,
+                ignore_collider: Collider3DId.NONE,
+                ignore_body: body_id,
+                ignore_sub_group: 0,
+            }
+            let tr_opt: Option<TraceResult3D> = match ba.shape {
+                .Sphere { radius } => .Some(cw.trace_hull(.Sphere { radius }, p0, q0, delta, qf)),
+                .Box { half_extents } => .Some(cw.trace_hull(.Box { half_extents }, p0, q0, delta, qf)),
+                .Capsule { radius, half_height } => .Some(cw.trace_hull(.Capsule { radius, half_height }, p0, q0, delta, qf)),
                 .ConvexHull { hull } => {
-                    let resolved: Option<SubShape3D> = .None
+                    let mirror_hull: Option<ConvexHullId> = .None
                     if mirror_shape is .Some(ms_sh) {
                         match ms_sh {
                             .ConvexHull { hull: cw_h } => if cw.is_hull_valid(cw_h) {
-                                resolved = .Some(.ConvexHull { hull: cw_h })
+                                mirror_hull = .Some(cw_h)
                             },
                             _ => {},
                         }
                     }
-                    if resolved is .None {
+                    if mirror_hull is .Some(cw_h) {
+                        .Some(cw.trace_hull(.ConvexHull { hull: cw_h }, p0, q0, delta, qf))
+                    } else {
                         let hi = lookup_hull_idx(pw.hulls, hull)
-                        if hi < pw.hulls.len() {
-                            let h = pw.hulls[hi].hull
-                            let r_p = if h.inscribed_radius > 0.0f32 { h.inscribed_radius } else { h.bound_radius }
-                            sweep_p0 = p0.add(q0.mul_vec3(h.centroid))
-                            resolved = .Some(.Sphere { radius: std.f32.max(0.01f32, r_p) })
+                        if hi < pw.hulls.len() && cw.hulls.len() < 4294967295u64 {
+                            // Temporarily move the exact hull into cw.hulls so unmirrored convex bullets never under-approximate.
+                            let temp_id = ConvexHullId { id: cw.hulls.len().to_u32(), gen: 1u32 }
+                            let moved_hull = std.mem.replace(mut pw.hulls[hi].hull, empty_hull_3d())
+                            cw.hulls.push(ColHullSlot { alive: true, gen: 1u32, hull: moved_hull })
+                            let exact_tr = cw.trace_hull(.ConvexHull { hull: temp_id }, p0, q0, delta, qf)
+                            let restored = try {
+                                let tmp_slot = cw.hulls.pop()?
+                                pw.hulls[hi].hull = tmp_slot.hull
+                                true
+                            } catch {
+                                std.NotFound { .. } => false,
+                            }
+                            let _ = restored
+                            .Some(exact_tr)
+                        } else {
+                            .None
                         }
                     }
-                    resolved
                 },
             }
-            if sub_shape is .Some(ss) {
-                let qf = QueryFilter3D {
-                    mask: qf_mask,
-                    include_sensors: false,
-                    ignore_collider: Collider3DId.NONE,
-                    ignore_body: body_id,
-                    ignore_sub_group: 0,
-                }
-                let tr = cw.trace_hull(ss, sweep_p0, q0, delta, qf)
+            if tr_opt is .Some(tr) {
                 if tr.hit && !tr.start_solid && tr.fraction < 1.0f32 {
                     let nudge = std.f32.min(0.004f32, min_ext * 0.1f32)
                     let np = p0.add(delta.scale(tr.fraction)).sub(tr.normal.scale(nudge))
-                    if np.is_finite() { pw.bodies[bi].pos = np }
+                    if np.is_finite() {
+                        pw.bodies[bi].pos = np
+                        any_world_ccd_hit = true
+                    }
                 }
             }
         }
+        if any_world_ccd_hit {
+            let _ = cw.sync_from_physics3d(pw)
+            cw.sync_broadphase()
+        }
     }
-    let _ = cw.sync_from_physics3d(pw)
-    cw.sync_broadphase()
-    populate_body_mirror_scratch(mut cw, pw)
 
     // 1. Body-body contacts via SAP (with inline brute fallback on pair scratch saturation).
     let out_n = 0u64

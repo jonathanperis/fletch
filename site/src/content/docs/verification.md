@@ -1,6 +1,6 @@
 ---
 title: Verification & Benchmarks
-description: Canonical v0.1.0-beta.5 verification snapshot — 67/67 loop-proved kernels, 277+ Linux tests, 66 VM properties, ASan suites, Wasm32 sizes, and Apple M1 / AMD EPYC benchmarks.
+description: Canonical v0.1.0-beta.5 verification snapshot — 67/67 loop-proved kernels, 278+ Linux tests, 66 VM properties, ASan suites, Wasm32 sizes, and Apple M1 / AMD EPYC benchmarks.
 section: Platform & Proof
 order: 8
 ---
@@ -12,7 +12,7 @@ Measured on **`2026-12-26` (`v0.1.0-beta.5`)** on Apple M1 (`arm64`, Darwin `27.
 | Gate | Result |
 |---|---|
 | `blood check` & `blood lint pkg/ examples/` | `ok: check`, `0` lint findings |
-| `blood test --skip-tag display` | Linux **`277/277`** (`68` skipped, `0` failed, `0` refused; CI gates `linux`, `macos`, `windows`) |
+| `blood test --skip-tag display` | Linux **`278/278`** (`68` skipped, `0` failed, `0` refused; CI gates `linux`, `macos`, `windows`) |
 | `blood test --seeds 0:64 -k property:` | **`66/66` passed** (VM `std.Tape` shrinking fuzzers) |
 | Standalone `--prove` kernels | **`67/67` at `0 checked`** (strict regex `'(^|[^0-9])0 checked([^0-9]|$)'` across Linux, macOS, Windows CI) |
 | Native ASan suites | Linux Lavapipe/Xvfb/Weston **`36` tests** (`21` Linux, `12` Android, `1` web, `1` X11, `1` Wayland, `0` failed) + macOS CI ASan |
