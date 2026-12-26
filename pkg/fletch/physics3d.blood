@@ -187,6 +187,9 @@ pub struct Body3D {
     pub mask: u32 = 0xFFFFFFFFu32
     pub is_sensor: bool = false
     pub is_bullet: bool = false
+    pub is_sleeping: bool = false
+    pub sleep_timer: f32 = 0.0f32
+    pub island_id: u32 = 0xFFFFFFFFu32
     pub force: math.Vec3 = math.Vec3.ZERO
     pub torque: math.Vec3 = math.Vec3.ZERO
     pub bound_center_local: math.Vec3 = math.Vec3.ZERO
@@ -218,6 +221,9 @@ pub fn Body3D.duplicate(b: view Body3D) -> Body3D {
         mask: b.mask,
         is_sensor: b.is_sensor,
         is_bullet: b.is_bullet,
+        is_sleeping: b.is_sleeping,
+        sleep_timer: b.sleep_timer,
+        island_id: b.island_id,
         force: b.force,
         torque: b.torque,
         bound_center_local: b.bound_center_local,
@@ -1059,6 +1065,11 @@ pub fn physics3d_integrate(mut bodies: [Body3D], gravity: math.Vec3, dt: f32) ->
     for i in 0..b_len {
         if i >= b_len { break }
         if !bodies[i].alive { continue }
+        if bodies[i].is_sleeping {
+            bodies[i].force = math.Vec3.ZERO
+            bodies[i].torque = math.Vec3.ZERO
+            continue
+        }
         let kind = bodies[i].kind
         let inv_m = bodies[i].inv_mass
         if body_is_dynamic(kind) && std.f32.is_finite(inv_m) && inv_m > 0.0f32 {
@@ -1471,6 +1482,504 @@ pub fn physics3d_solve_contacts(
             bodies[ib].pos = npb
             if !is_terrain && ia < b_len {
                 bodies[ia].pos = npa
+            }
+        }
+    }
+}
+
+pub const PHYSICS3D_COLOR_COUNT: u64 = 12u64
+pub const PHYSICS3D_STATIC_TOP_COLOR: u64 = 10u64
+pub const PHYSICS3D_OVERFLOW_COLOR: u64 = 11u64
+
+/// Compact pose snapshot used for dirty-pose contact recycling (`36 B`, `Copy`).
+@derive(Copy)
+pub struct BodyPose3D {
+    pub pos: math.Vec3
+    pub rot: math.Quat
+    pub extent: f32
+    pub flags: u32
+}
+
+/// Persistent cached contact manifold slice keyed by sorted body pair (`24 B`, `Copy`).
+@derive(Copy)
+pub struct ContactCacheEntry3D {
+    pub pair_key: u64
+    pub pose_a: u32
+    pub pose_b: u32
+    pub start: u32
+    pub count: u32
+}
+
+/// Implicit TGS spring-damper softness coefficients (`12 B`, `Copy`).
+@derive(Copy)
+pub struct Softness3D {
+    pub bias_rate: f32
+    pub mass_scale: f32
+    pub impulse_scale: f32
+}
+
+/// Computes Box2D v3 / TGS implicit softness coefficients from frequency `hertz`, damping `zeta`, and step `h`.
+pub fn Softness3D.new(hertz: f32, zeta: f32, h: f32) -> Softness3D {
+    if !std.f32.is_finite(hertz) || !std.f32.is_finite(zeta) || !std.f32.is_finite(h) || hertz <= 0.0f32 || h <= 0.0f32 {
+        return Softness3D { bias_rate: 0.0f32, mass_scale: 1.0f32, impulse_scale: 0.0f32 }
+    }
+    let omega = 6.283185307f32 * hertz
+    let a1 = 2.0f32 * std.f32.max(zeta, 0.0f32) + h * omega
+    let a2 = h * omega * a1
+    let a3 = 1.0f32 / (1.0f32 + a2)
+    Softness3D {
+        bias_rate: omega / a1,
+        mass_scale: a2 * a3,
+        impulse_scale: a3,
+    }
+}
+
+/// Reusable constraint graph coloring scratch (zero alloc per step).
+pub struct SolverColorScratch3D {
+    pub color_of: Vec<u8>
+    pub color_offsets: [u32; 13]
+    pub color_counts: [u32; 12]
+    pub color_order: Vec<u32>
+    pub body_bits: Vec<u32>
+}
+
+pub fn SolverColorScratch3D.new(max_bodies: u64, max_contacts: u64) -> SolverColorScratch3D {
+    SolverColorScratch3D {
+        color_of: Vec.filled(max_contacts, 0u8),
+        color_offsets: [0u32; 13],
+        color_counts: [0u32; 12],
+        color_order: Vec.filled(max_contacts, 0u32),
+        body_bits: Vec.filled(max_bodies, 0u32),
+    }
+}
+
+/// Reusable SoA scratch for 8-wide SIMD TGS contact solving (zero alloc per step).
+pub struct WideTgsScratch3D {
+    pub vn: Vec<f32>
+    pub inv_k: Vec<f32>
+    pub sep: Vec<f32>
+    pub bias_rate: Vec<f32>
+    pub mass_scale: Vec<f32>
+    pub impulse_scale: Vec<f32>
+    pub jn_acc: Vec<f32>
+    pub mu: Vec<f32>
+    pub vt1: Vec<f32>
+    pub vt2: Vec<f32>
+    pub inv_kt1: Vec<f32>
+    pub inv_kt2: Vec<f32>
+    pub jt1_acc: Vec<f32>
+    pub jt2_acc: Vec<f32>
+    pub djn_out: Vec<f32>
+    pub djt1_out: Vec<f32>
+    pub djt2_out: Vec<f32>
+}
+
+pub fn WideTgsScratch3D.new(cap: u64) -> WideTgsScratch3D {
+    let p_cap = ((std.num.max(cap, 8u64) + 7u64) / 8u64) * 8u64
+    WideTgsScratch3D {
+        vn: Vec.filled(p_cap, 0.0f32),
+        inv_k: Vec.filled(p_cap, 0.0f32),
+        sep: Vec.filled(p_cap, 0.0f32),
+        bias_rate: Vec.filled(p_cap, 0.0f32),
+        mass_scale: Vec.filled(p_cap, 1.0f32),
+        impulse_scale: Vec.filled(p_cap, 0.0f32),
+        jn_acc: Vec.filled(p_cap, 0.0f32),
+        mu: Vec.filled(p_cap, 0.5f32),
+        vt1: Vec.filled(p_cap, 0.0f32),
+        vt2: Vec.filled(p_cap, 0.0f32),
+        inv_kt1: Vec.filled(p_cap, 0.0f32),
+        inv_kt2: Vec.filled(p_cap, 0.0f32),
+        jt1_acc: Vec.filled(p_cap, 0.0f32),
+        jt2_acc: Vec.filled(p_cap, 0.0f32),
+        djn_out: Vec.filled(p_cap, 0.0f32),
+        djt1_out: Vec.filled(p_cap, 0.0f32),
+        djt2_out: Vec.filled(p_cap, 0.0f32),
+    }
+}
+
+/// 8-wide portable `std.simd.f32x8` dirty-pose contact recycling check (`0 checked` proved kernel #66).
+/// Writes `1u8` into `out_reuse[i]` iff pair `i` is unflagged and combined linear + angular drift `< lin_slop`.
+pub fn physics3d_recycle_contacts_x8(
+    ax: [f32], ay: [f32], az: [f32],
+    bx: [f32], by: [f32], bz: [f32],
+    cax: [f32], cay: [f32], caz: [f32],
+    cbx: [f32], cby: [f32], cbz: [f32],
+    ang_drift: [f32],
+    flags: [u32],
+    count: u64,
+    lin_slop: f32,
+    mut out_reuse: [u8],
+) -> u64 {
+    let cap = std.num.min(ax.len(), std.num.min(ay.len(), az.len()))
+    let cap = std.num.min(cap, std.num.min(bx.len(), std.num.min(by.len(), bz.len())))
+    let cap = std.num.min(cap, std.num.min(cax.len(), std.num.min(cay.len(), caz.len())))
+    let cap = std.num.min(cap, std.num.min(cbx.len(), std.num.min(cby.len(), cbz.len())))
+    let cap = std.num.min(cap, std.num.min(ang_drift.len(), std.num.min(flags.len(), out_reuse.len())))
+    let n = if count < cap { count } else { cap }
+    if n == 0u64 || !std.f32.is_finite(lin_slop) || lin_slop < 0.0f32 { return 0u64 }
+    let slop_v = std.simd.f32x8.splat(lin_slop)
+    let reused: u64 = 0u64
+    let base: u64 = 0u64
+    let safe_n = n & 0xFFFFFFFFFFFFFFF8u64
+    while base + 8u64 <= safe_n && base + 8u64 <= cap {
+        let d = std.simd.f32x8.abs(std.simd.f32x8.sub(std.simd.f32x8.load_slice(ax, base), std.simd.f32x8.load_slice(cax, base)))
+        let d = std.simd.f32x8.add(d, std.simd.f32x8.abs(std.simd.f32x8.sub(std.simd.f32x8.load_slice(ay, base), std.simd.f32x8.load_slice(cay, base))))
+        let d = std.simd.f32x8.add(d, std.simd.f32x8.abs(std.simd.f32x8.sub(std.simd.f32x8.load_slice(az, base), std.simd.f32x8.load_slice(caz, base))))
+        let d = std.simd.f32x8.add(d, std.simd.f32x8.abs(std.simd.f32x8.sub(std.simd.f32x8.load_slice(bx, base), std.simd.f32x8.load_slice(cbx, base))))
+        let d = std.simd.f32x8.add(d, std.simd.f32x8.abs(std.simd.f32x8.sub(std.simd.f32x8.load_slice(by, base), std.simd.f32x8.load_slice(cby, base))))
+        let d = std.simd.f32x8.add(d, std.simd.f32x8.abs(std.simd.f32x8.sub(std.simd.f32x8.load_slice(bz, base), std.simd.f32x8.load_slice(cbz, base))))
+        let d = std.simd.f32x8.add(d, std.simd.f32x8.abs(std.simd.f32x8.load_slice(ang_drift, base)))
+        let ok_mask = std.simd.boolx8.bitmask(d < slop_v)
+        for k in 0..8u64 {
+            let idx = base + k
+            let bit_ok = ((ok_mask >> k.to_u32()) & 1u32) != 0u32
+            if idx < cap && bit_ok && (flags[idx] & 1u32) == 0u32 {
+                out_reuse[idx] = 1u8
+                if reused < cap { reused = reused + 1u64 }
+            } else if idx < cap {
+                out_reuse[idx] = 0u8
+            }
+        }
+        base = base + 8u64
+    }
+    while base < n && base < cap {
+        let d = std.f32.abs(ax[base] - cax[base]) + std.f32.abs(ay[base] - cay[base]) + std.f32.abs(az[base] - caz[base])
+            + std.f32.abs(bx[base] - cbx[base]) + std.f32.abs(by[base] - cby[base]) + std.f32.abs(bz[base] - cbz[base])
+            + std.f32.abs(ang_drift[base])
+        if std.f32.is_finite(d) && d < lin_slop && (flags[base] & 1u32) == 0u32 {
+            out_reuse[base] = 1u8
+            if reused < cap { reused = reused + 1u64 }
+        } else {
+            out_reuse[base] = 0u8
+        }
+        base = base + 1u64
+    }
+    reused
+}
+
+/// 8-wide portable `std.simd.f32x8` TGS `Softness` contact velocity & Coulomb disk solver (`0 checked` proved kernel #67).
+/// Expects conflict-free contacts within a single graph color. Writes delta impulses into `djn_out`/`djt1_out`/`djt2_out`.
+pub fn physics3d_solve_contacts_wide_tgs(
+    vn: [f32],
+    inv_k: [f32],
+    sep: [f32],
+    bias_rate: [f32],
+    mass_scale: [f32],
+    impulse_scale: [f32],
+    mut jn_acc: [f32],
+    mu: [f32],
+    vt1: [f32],
+    vt2: [f32],
+    inv_kt1: [f32],
+    inv_kt2: [f32],
+    mut jt1_acc: [f32],
+    mut jt2_acc: [f32],
+    inv_dt: f32,
+    max_push_vel: f32,
+    count: u64,
+    mut djn_out: [f32],
+    mut djt1_out: [f32],
+    mut djt2_out: [f32],
+) -> u64 {
+    let cap = std.num.min(vn.len(), std.num.min(inv_k.len(), sep.len()))
+    let cap = std.num.min(cap, std.num.min(bias_rate.len(), std.num.min(mass_scale.len(), impulse_scale.len())))
+    let cap = std.num.min(cap, std.num.min(jn_acc.len(), std.num.min(mu.len(), std.num.min(vt1.len(), vt2.len()))))
+    let cap = std.num.min(cap, std.num.min(inv_kt1.len(), std.num.min(inv_kt2.len(), std.num.min(jt1_acc.len(), jt2_acc.len()))))
+    let cap = std.num.min(cap, std.num.min(djn_out.len(), std.num.min(djt1_out.len(), djt2_out.len())))
+    let n = if count < cap { count } else { cap }
+    if n == 0u64 || !std.f32.is_finite(inv_dt) || !std.f32.is_finite(max_push_vel) { return 0u64 }
+    let zero_v = std.simd.f32x8.splat(0.0f32)
+    let eps_v = std.simd.f32x8.splat(1e-12f32)
+    let inv_dt_v = std.simd.f32x8.splat(inv_dt)
+    let max_pv_v = std.simd.f32x8.splat(max_push_vel)
+    let base: u64 = 0u64
+    let safe_n = n & 0xFFFFFFFFFFFFFFF8u64
+    while base + 8u64 <= safe_n && base + 8u64 <= cap {
+        let vn_v = std.simd.f32x8.load_slice(vn, base)
+        let ik_v = std.simd.f32x8.load_slice(inv_k, base)
+        let sep_v = std.simd.f32x8.load_slice(sep, base)
+        let br_v = std.simd.f32x8.load_slice(bias_rate, base)
+        let ms_v = std.simd.f32x8.load_slice(mass_scale, base)
+        let is_v = std.simd.f32x8.load_slice(impulse_scale, base)
+        let old_jn = std.simd.f32x8.load_slice(jn_acc, base)
+
+        let pen_bias = std.simd.f32x8.min(max_pv_v, std.simd.f32x8.mul(std.simd.f32x8.neg(sep_v), br_v))
+        let spec_bias = std.simd.f32x8.mul(std.simd.f32x8.neg(sep_v), inv_dt_v)
+        let bias_v = std.simd.f32x8.select(sep_v < zero_v, pen_bias, spec_bias)
+        let rhs_v = std.simd.f32x8.sub(bias_v, vn_v)
+        let raw_djn = std.simd.f32x8.sub(std.simd.f32x8.mul(std.simd.f32x8.mul(ms_v, rhs_v), ik_v), std.simd.f32x8.mul(is_v, old_jn))
+        let new_jn = std.simd.f32x8.max(zero_v, std.simd.f32x8.add(old_jn, raw_djn))
+        let djn_v = std.simd.f32x8.sub(new_jn, old_jn)
+        std.simd.f32x8.store_slice(new_jn, mut jn_acc, base)
+        std.simd.f32x8.store_slice(djn_v, mut djn_out, base)
+
+        let mu_v = std.simd.f32x8.load_slice(mu, base)
+        let max_jt = std.simd.f32x8.mul(new_jn, mu_v)
+        let old_t1 = std.simd.f32x8.load_slice(jt1_acc, base)
+        let old_t2 = std.simd.f32x8.load_slice(jt2_acc, base)
+        let c1 = std.simd.f32x8.sub(old_t1, std.simd.f32x8.mul(std.simd.f32x8.load_slice(vt1, base), std.simd.f32x8.load_slice(inv_kt1, base)))
+        let c2 = std.simd.f32x8.sub(old_t2, std.simd.f32x8.mul(std.simd.f32x8.load_slice(vt2, base), std.simd.f32x8.load_slice(inv_kt2, base)))
+        let cl2 = std.simd.f32x8.add(std.simd.f32x8.mul(c1, c1), std.simd.f32x8.mul(c2, c2))
+        let max2 = std.simd.f32x8.mul(max_jt, max_jt)
+        let over_m = cl2 > max2
+        let cl_len = std.simd.f32x8.sqrt(std.simd.f32x8.max(cl2, eps_v))
+        let sc = std.simd.f32x8.div(max_jt, cl_len)
+        let nt1 = std.simd.f32x8.select(over_m, std.simd.f32x8.mul(c1, sc), c1)
+        let nt2 = std.simd.f32x8.select(over_m, std.simd.f32x8.mul(c2, sc), c2)
+        std.simd.f32x8.store_slice(nt1, mut jt1_acc, base)
+        std.simd.f32x8.store_slice(nt2, mut jt2_acc, base)
+        std.simd.f32x8.store_slice(std.simd.f32x8.sub(nt1, old_t1), mut djt1_out, base)
+        std.simd.f32x8.store_slice(std.simd.f32x8.sub(nt2, old_t2), mut djt2_out, base)
+        base = base + 8u64
+    }
+    while base < n && base < cap {
+        let s = sep[base]
+        let bias = if s < 0.0f32 { std.f32.min(max_push_vel, -s * bias_rate[base]) } else { -s * inv_dt }
+        let old_j = jn_acc[base]
+        let raw_d = mass_scale[base] * (bias - vn[base]) * inv_k[base] - impulse_scale[base] * old_j
+        let nj = std.f32.max(0.0f32, old_j + raw_d)
+        let dj = nj - old_j
+        jn_acc[base] = nj
+        djn_out[base] = dj
+        let max_jt = nj * mu[base]
+        let ot1 = jt1_acc[base]
+        let ot2 = jt2_acc[base]
+        let c1 = ot1 - vt1[base] * inv_kt1[base]
+        let c2 = ot2 - vt2[base] * inv_kt2[base]
+        let cl2 = c1 * c1 + c2 * c2
+        if cl2 > max_jt * max_jt && cl2 > 1e-12f32 {
+            let sc = max_jt / std.f32.sqrt(cl2)
+            c1 = c1 * sc
+            c2 = c2 * sc
+        }
+        jt1_acc[base] = c1
+        jt2_acc[base] = c2
+        djt1_out[base] = c1 - ot1
+        djt2_out[base] = c2 - ot2
+        base = base + 1u64
+    }
+    n
+}
+
+/// Deterministic static-last constraint graph coloring (`0..9` dynamic-dynamic, `10` down for dynamic-static/terrain, `11` overflow).
+pub fn physics3d_color_constraints(
+    bodies: [Body3D],
+    contacts: [Contact3D],
+    contact_count: u64,
+    mut scratch: SolverColorScratch3D,
+) -> [u32; 12] {
+    let counts: [u32; 12] = [0u32; 12]
+    let n = std.num.min(contact_count, std.num.min(contacts.len(), std.num.min(scratch.color_of.len(), scratch.color_order.len())))
+    if n == 0u64 { return counts }
+    for elem in mut scratch.body_bits { elem = 0u32 }
+    let b_len = std.num.min(bodies.len(), scratch.body_bits.len())
+    for ci in 0..n {
+        let c = contacts[ci]
+        if c.is_sensor {
+            scratch.color_of[ci] = 255u8
+            continue
+        }
+        let ib = c.body_b.id.to_u64()
+        let is_terrain = c.body_a.is_none()
+        let ia = if is_terrain { 0u64 } else { c.body_a.id.to_u64() }
+        if ib >= b_len || (!is_terrain && ia >= b_len) {
+            scratch.color_of[ci] = PHYSICS3D_OVERFLOW_COLOR.to_u8()
+            counts[PHYSICS3D_OVERFLOW_COLOR] = counts[PHYSICS3D_OVERFLOW_COLOR] + 1u32
+            continue
+        }
+        let dyn_a = !is_terrain && body_is_dynamic(bodies[ia].kind)
+        let dyn_b = body_is_dynamic(bodies[ib].kind)
+        let used = (if dyn_a { scratch.body_bits[ia] } else { 0u32 }) | (if dyn_b { scratch.body_bits[ib] } else { 0u32 })
+        let chosen = PHYSICS3D_OVERFLOW_COLOR
+        if dyn_a && dyn_b {
+            for col in 0..PHYSICS3D_STATIC_TOP_COLOR {
+                if (used & (1u32 << col.to_u32())) == 0u32 {
+                    chosen = col
+                    break
+                }
+            }
+        } else {
+            // Static/terrain constraints prefer top colors (10 downward) so ground/wall contacts solve last!
+            let col = PHYSICS3D_STATIC_TOP_COLOR
+            loop {
+                if (used & (1u32 << col.to_u32())) == 0u32 {
+                    chosen = col
+                    break
+                }
+                if col == 0u64 { break }
+                col = col - 1u64
+            }
+        }
+        if chosen < PHYSICS3D_OVERFLOW_COLOR {
+            let bit = 1u32 << chosen.to_u32()
+            if dyn_a { scratch.body_bits[ia] = scratch.body_bits[ia] | bit }
+            if dyn_b { scratch.body_bits[ib] = scratch.body_bits[ib] | bit }
+        }
+        scratch.color_of[ci] = chosen.to_u8()
+        counts[chosen] = counts[chosen] + 1u32
+    }
+    let off = 0u32
+    for col in 0..PHYSICS3D_COLOR_COUNT {
+        scratch.color_offsets[col] = off
+        scratch.color_counts[col] = counts[col]
+        off = off + counts[col]
+    }
+    scratch.color_offsets[PHYSICS3D_COLOR_COUNT] = off
+    let cursor: [u32; 12] = [0u32; 12]
+    for col in 0..PHYSICS3D_COLOR_COUNT {
+        cursor[col] = scratch.color_offsets[col]
+    }
+    for ci in 0..n {
+        let col = scratch.color_of[ci].to_u64()
+        if col < PHYSICS3D_COLOR_COUNT {
+            let dst = cursor[col].to_u64()
+            if dst < scratch.color_order.len() {
+                scratch.color_order[dst] = ci.to_u32()
+            }
+            cursor[col] = cursor[col] + 1u32
+        }
+    }
+    counts
+}
+
+/// Colored 8-wide SIMD TGS `Softness` contact solver (`0` heap allocs once scratch is warmed).
+pub fn physics3d_solve_colored_tgs(
+    mut bodies: [Body3D],
+    contacts: [Contact3D],
+    contact_count: u64,
+    dt: f32,
+    iterations: u32,
+    terrain_friction: f32,
+    mut solver_states: [ContactSolverState3D],
+    mut colors: SolverColorScratch3D,
+    mut wide: WideTgsScratch3D,
+) {
+    let b_len = bodies.len()
+    let n = std.num.min(contact_count, std.num.min(contacts.len(), solver_states.len()))
+    if n == 0u64 || b_len == 0u64 || !std.f32.is_finite(dt) || dt <= 0.0f32 { return }
+    let iters = std.num.clamp(iterations, 1u32, 32u32)
+    let h = std.f32.clamp(dt, 1e-4f32, 0.05f32)
+    let inv_dt = 1.0f32 / h
+    let soft = Softness3D.new(30.0f32, 1.0f32, h)
+    let t_fric = if std.f32.is_finite(terrain_friction) { std.f32.clamp(terrain_friction, 0.0f32, 2.0f32) } else { 0.65f32 }
+    let _ = physics3d_color_constraints(bodies, contacts, n, mut colors)
+    for ci in 0..n { solver_states[ci] = empty_solver_state_3d() }
+
+    for _it in 0..iters {
+        for col in 0..PHYSICS3D_COLOR_COUNT {
+            let start = colors.color_offsets[col].to_u64()
+            let cnt = colors.color_counts[col].to_u64()
+            if cnt == 0u64 { continue }
+            let k_len = std.num.min(cnt, wide.vn.len())
+            let packed = 0u64
+            for oi in 0..k_len {
+                let ord_i = start + oi
+                if ord_i >= colors.color_order.len() { break }
+                let ci = colors.color_order[ord_i].to_u64()
+                if ci >= n { continue }
+                let c = contacts[ci]
+                if c.is_sensor || !c.normal.is_finite() || !c.point.is_finite() { continue }
+                let nls = c.normal.length_sq()
+                if !std.f32.is_finite(nls) || nls <= 1e-8f32 { continue }
+                let unit_n = c.normal.normalize_or_zero()
+                let ib = c.body_b.id.to_u64()
+                if c.body_b.is_none() || ib >= b_len || !bodies[ib].alive || bodies[ib].gen != c.body_b.gen { continue }
+                let is_terrain = c.body_a.is_none()
+                let ia = if is_terrain { 0u64 } else { c.body_a.id.to_u64() }
+                if !is_terrain && (ia >= b_len || ia == ib || !bodies[ia].alive || bodies[ia].gen != c.body_a.gen) { continue }
+                let inv_ma = if is_terrain { 0.0f32 } else { bodies[ia].inv_mass }
+                let inv_mb = bodies[ib].inv_mass
+                if inv_ma + inv_mb <= 0.0f32 { continue }
+                let pa = if is_terrain { c.point } else { bodies[ia].pos }
+                let qa = if is_terrain { math.Quat.IDENTITY } else { bodies[ia].rot }
+                let va = if is_terrain { math.Vec3.ZERO } else { bodies[ia].vel }
+                let wa = if is_terrain { math.Vec3.ZERO } else { bodies[ia].ang_vel }
+                let inv_ia = if is_terrain { math.Vec3.ZERO } else { bodies[ia].inv_inertia_local }
+                let fric_a = if is_terrain { t_fric } else { bodies[ia].friction }
+                let pb = bodies[ib].pos; let qb = bodies[ib].rot; let vb = bodies[ib].vel; let wb = bodies[ib].ang_vel; let inv_ib = bodies[ib].inv_inertia_local
+                let ra = if is_terrain { math.Vec3.ZERO } else { c.point.sub(pa) }
+                let rb = c.point.sub(pb)
+                let rv = vb.add(wb.cross(rb)).sub(va.add(wa.cross(ra)))
+                let denom = inv_ma + inv_mb
+                    + (if is_terrain { 0.0f32 } else { world_inv_inertia_mul(qa, inv_ia, ra.cross(unit_n)).cross(ra).dot(unit_n) })
+                    + world_inv_inertia_mul(qb, inv_ib, rb.cross(unit_n)).cross(rb).dot(unit_n)
+                if denom <= 1e-8f32 || !std.f32.is_finite(denom) { continue }
+                let (t1, t2) = tangent_basis(unit_n)
+                let d1 = inv_ma + inv_mb
+                    + (if is_terrain { 0.0f32 } else { world_inv_inertia_mul(qa, inv_ia, ra.cross(t1)).cross(ra).dot(t1) })
+                    + world_inv_inertia_mul(qb, inv_ib, rb.cross(t1)).cross(rb).dot(t1)
+                let d2 = inv_ma + inv_mb
+                    + (if is_terrain { 0.0f32 } else { world_inv_inertia_mul(qa, inv_ia, ra.cross(t2)).cross(ra).dot(t2) })
+                    + world_inv_inertia_mul(qb, inv_ib, rb.cross(t2)).cross(rb).dot(t2)
+                // Re-store packed order index in color_order for scatter-back? Keep slot mapping safe via local packed slot lookup!
+                wide.vn[packed] = rv.dot(unit_n)
+                wide.inv_k[packed] = 1.0f32 / denom
+                wide.sep[packed] = -(c.penetration - 0.005f32)
+                wide.bias_rate[packed] = soft.bias_rate
+                wide.mass_scale[packed] = soft.mass_scale
+                wide.impulse_scale[packed] = soft.impulse_scale
+                wide.jn_acc[packed] = solver_states[ci].jn_acc
+                wide.mu[packed] = std.f32.sqrt(std.f32.max(fric_a * bodies[ib].friction, 0.0f32))
+                wide.vt1[packed] = rv.dot(t1)
+                wide.vt2[packed] = rv.dot(t2)
+                wide.inv_kt1[packed] = if d1 > 1e-8f32 { 1.0f32 / d1 } else { 0.0f32 }
+                wide.inv_kt2[packed] = if d2 > 1e-8f32 { 1.0f32 / d2 } else { 0.0f32 }
+                wide.jt1_acc[packed] = solver_states[ci].jt1_acc
+                wide.jt2_acc[packed] = solver_states[ci].jt2_acc
+                packed = packed + 1u64
+            }
+            if packed == 0u64 { continue }
+            let _ = physics3d_solve_contacts_wide_tgs(
+                wide.vn, wide.inv_k, wide.sep, wide.bias_rate, wide.mass_scale, wide.impulse_scale,
+                mut wide.jn_acc, wide.mu, wide.vt1, wide.vt2, wide.inv_kt1, wide.inv_kt2,
+                mut wide.jt1_acc, mut wide.jt2_acc, inv_dt, 4.0f32, packed,
+                mut wide.djn_out, mut wide.djt1_out, mut wide.djt2_out,
+            )
+            // Scatter delta impulses back onto bodies in matching order.
+            let pi = 0u64
+            for oi in 0..k_len {
+                if pi >= packed { break }
+                let ord_i = start + oi
+                if ord_i >= colors.color_order.len() { break }
+                let ci = colors.color_order[ord_i].to_u64()
+                if ci >= n { continue }
+                let c = contacts[ci]
+                if c.is_sensor || !c.normal.is_finite() || !c.point.is_finite() { continue }
+                let nls = c.normal.length_sq()
+                if !std.f32.is_finite(nls) || nls <= 1e-8f32 { continue }
+                let unit_n = c.normal.normalize_or_zero()
+                let ib = c.body_b.id.to_u64()
+                if c.body_b.is_none() || ib >= b_len || !bodies[ib].alive || bodies[ib].gen != c.body_b.gen { continue }
+                let is_terrain = c.body_a.is_none()
+                let ia = if is_terrain { 0u64 } else { c.body_a.id.to_u64() }
+                if !is_terrain && (ia >= b_len || ia == ib || !bodies[ia].alive || bodies[ia].gen != c.body_a.gen) { continue }
+                let inv_ma = if is_terrain { 0.0f32 } else { bodies[ia].inv_mass }
+                let inv_mb = bodies[ib].inv_mass
+                if inv_ma + inv_mb <= 0.0f32 { continue }
+                let (t1, t2) = tangent_basis(unit_n)
+                let imp = unit_n.scale(wide.djn_out[pi]).add(t1.scale(wide.djt1_out[pi])).add(t2.scale(wide.djt2_out[pi]))
+                if imp.is_finite() {
+                    let rb = c.point.sub(bodies[ib].pos)
+                    let nvb = bodies[ib].vel.add(imp.scale(inv_mb))
+                    let nwb = bodies[ib].ang_vel.add(world_inv_inertia_mul(bodies[ib].rot, bodies[ib].inv_inertia_local, rb.cross(imp)))
+                    if nvb.is_finite() && nwb.is_finite() {
+                        bodies[ib].vel = nvb
+                        bodies[ib].ang_vel = nwb
+                    }
+                    if !is_terrain && inv_ma > 0.0f32 {
+                        let ra = c.point.sub(bodies[ia].pos)
+                        let nva = bodies[ia].vel.sub(imp.scale(inv_ma))
+                        let nwa = bodies[ia].ang_vel.sub(world_inv_inertia_mul(bodies[ia].rot, bodies[ia].inv_inertia_local, ra.cross(imp)))
+                        if nva.is_finite() && nwa.is_finite() {
+                            bodies[ia].vel = nva
+                            bodies[ia].ang_vel = nwa
+                        }
+                    }
+                    solver_states[ci].jn_acc = wide.jn_acc[pi]
+                    solver_states[ci].jt1_acc = wide.jt1_acc[pi]
+                    solver_states[ci].jt2_acc = wide.jt2_acc[pi]
+                }
+                pi = pi + 1u64
             }
         }
     }
@@ -2292,6 +2801,20 @@ pub struct PhysicsWorld3D {
     bullet_count: u32
     prev_pos: Vec<math.Vec3>
     prev_rot: Vec<math.Quat>
+    enable_sleep: bool
+    sleep_lin_tol: f32
+    sleep_ang_tol: f32
+    sleep_time_threshold: f32
+    uf_parent: Vec<u32>
+    island_awake: Vec<bool>
+    island_min_sleep: Vec<f32>
+    island_count_val: u32
+    use_tgs_solver: bool
+    color_scratch: SolverColorScratch3D
+    tgs_scratch: WideTgsScratch3D
+    cached_poses: Vec<BodyPose3D>
+    pair_cache: Vec<ContactCacheEntry3D>
+    cache_contacts: Vec<Contact3D>
 }
 
 pub fn PhysicsWorld3D.new(gravity: math.Vec3, max_bodies: u64, max_contacts: u64) -> PhysicsWorld3D {
@@ -2330,6 +2853,20 @@ pub fn PhysicsWorld3D.new(gravity: math.Vec3, max_bodies: u64, max_contacts: u64
         bullet_count: 0u32,
         prev_pos: Vec.filled(mb, math.Vec3.ZERO),
         prev_rot: Vec.filled(mb, math.Quat.IDENTITY),
+        enable_sleep: false,
+        sleep_lin_tol: 0.05f32,
+        sleep_ang_tol: 0.05f32,
+        sleep_time_threshold: 0.5f32,
+        uf_parent: Vec.filled(mb, 0u32),
+        island_awake: Vec.filled(mb, false),
+        island_min_sleep: Vec.filled(mb, 0.0f32),
+        island_count_val: 0u32,
+        use_tgs_solver: false,
+        color_scratch: SolverColorScratch3D.new(mb, mc),
+        tgs_scratch: WideTgsScratch3D.new(mc),
+        cached_poses: Vec.filled(mb, BodyPose3D { pos: math.Vec3.ZERO, rot: math.Quat.IDENTITY, extent: 0.0f32, flags: 0u32 }),
+        pair_cache: Vec.with_capacity(max_pairs),
+        cache_contacts: Vec.with_capacity(mc),
     }
 }
 
@@ -2414,6 +2951,9 @@ pub fn PhysicsWorld3D.clear(mut w: PhysicsWorld3D) {
             b.gen = b.gen.wrapping_add(1u32)
         }
         b.alive = false
+        b.is_sleeping = false
+        b.sleep_timer = 0.0f32
+        b.island_id = 0xFFFFFFFFu32
         b.force = math.Vec3.ZERO
         b.torque = math.Vec3.ZERO
     }
@@ -2429,6 +2969,159 @@ pub fn PhysicsWorld3D.clear(mut w: PhysicsWorld3D) {
     w.live_joints = 0u32
     w.no_collide_joints = 0u32
     w.bullet_count = 0u32
+    w.island_count_val = 0u32
+    w.pair_cache.clear()
+    w.cache_contacts.clear()
+}
+
+pub fn PhysicsWorld3D.set_sleep_enabled(mut w: PhysicsWorld3D, enabled: bool) {
+    w.enable_sleep = enabled
+    if !enabled {
+        w.wake_all()
+    }
+}
+
+pub fn PhysicsWorld3D.sleep_enabled(w: view PhysicsWorld3D) -> bool { w.enable_sleep }
+
+pub fn PhysicsWorld3D.set_tgs_solver_enabled(mut w: PhysicsWorld3D, enabled: bool) {
+    w.use_tgs_solver = enabled
+}
+
+pub fn PhysicsWorld3D.tgs_solver_enabled(w: view PhysicsWorld3D) -> bool { w.use_tgs_solver }
+
+pub fn PhysicsWorld3D.island_count(w: view PhysicsWorld3D) -> u32 { w.island_count_val }
+
+pub fn PhysicsWorld3D.is_body_sleeping(w: view PhysicsWorld3D, id: Body3DId) -> bool {
+    if !w.is_alive(id) { return false }
+    w.bodies[id.id.to_u64()].is_sleeping
+}
+
+priv fn wake_body_idx(mut w: PhysicsWorld3D, idx: u64) {
+    if idx >= w.bodies.len() || !w.bodies[idx].alive { return }
+    let isl = w.bodies[idx].island_id
+    w.bodies[idx].is_sleeping = false
+    w.bodies[idx].sleep_timer = 0.0f32
+    if isl != 0xFFFFFFFFu32 {
+        for b in mut w.bodies {
+            if b.alive && b.island_id == isl {
+                b.is_sleeping = false
+                b.sleep_timer = 0.0f32
+            }
+        }
+    }
+}
+
+pub fn PhysicsWorld3D.wake_body(mut w: PhysicsWorld3D, id: Body3DId) {
+    if w.is_alive(id) { wake_body_idx(mut w, id.id.to_u64()) }
+}
+
+pub fn PhysicsWorld3D.wake_all(mut w: PhysicsWorld3D) {
+    for b in mut w.bodies {
+        b.is_sleeping = false
+        b.sleep_timer = 0.0f32
+    }
+}
+
+priv fn uf_find_iter(mut parent: [u32], x: u32) -> u32 {
+    let cur = x
+    let lim = parent.len()
+    let guard = 0u64
+    while cur.to_u64() < lim && parent[cur.to_u64()] != cur && guard < lim {
+        let p = parent[cur.to_u64()]
+        if p.to_u64() < lim {
+            parent[cur.to_u64()] = parent[p.to_u64()]
+        }
+        cur = parent[cur.to_u64()]
+        guard = guard + 1u64
+    }
+    cur
+}
+
+priv fn uf_union_iter(mut parent: [u32], a: u32, b: u32) {
+    let ra = uf_find_iter(mut parent, a)
+    let rb = uf_find_iter(mut parent, b)
+    if ra == rb { return }
+    if ra.to_u64() < parent.len() && rb.to_u64() < parent.len() {
+        if ra < rb { parent[rb.to_u64()] = ra } else { parent[ra.to_u64()] = rb }
+    }
+}
+
+priv fn update_sleep_islands(mut w: PhysicsWorld3D, contact_count: u64, dt: f32) {
+    if !w.enable_sleep { return }
+    let b_len = std.num.min(w.bodies.len(), std.num.min(w.uf_parent.len(), std.num.min(w.island_awake.len(), w.island_min_sleep.len())))
+    if b_len == 0u64 { return }
+    for i in 0..b_len {
+        w.uf_parent[i] = i.to_u32()
+        w.island_awake[i] = false
+        w.island_min_sleep[i] = 1e30f32
+    }
+    let c_len = std.num.min(contact_count, w.contacts_buf.len())
+    for ci in 0..c_len {
+        let c = w.contacts_buf[ci]
+        if c.is_sensor || c.body_a.is_none() || c.body_b.is_none() { continue }
+        let ia = c.body_a.id.to_u64()
+        let ib = c.body_b.id.to_u64()
+        if ia < b_len && ib < b_len && w.bodies[ia].alive && w.bodies[ib].alive
+            && body_is_dynamic(w.bodies[ia].kind) && body_is_dynamic(w.bodies[ib].kind)
+        {
+            uf_union_iter(mut w.uf_parent, ia.to_u32(), ib.to_u32())
+        }
+    }
+    for ji in 0..w.joints.len() {
+        let jnt: view Joint3D = w.joints[ji]
+        if !jnt.alive || jnt.body_a.is_none() || jnt.body_b.is_none() { continue }
+        let ia = jnt.body_a.id.to_u64()
+        let ib = jnt.body_b.id.to_u64()
+        if ia < b_len && ib < b_len && w.bodies[ia].alive && w.bodies[ib].alive
+            && body_is_dynamic(w.bodies[ia].kind) && body_is_dynamic(w.bodies[ib].kind)
+        {
+            uf_union_iter(mut w.uf_parent, ia.to_u32(), ib.to_u32())
+        }
+    }
+    let lin2 = w.sleep_lin_tol * w.sleep_lin_tol
+    let ang2 = w.sleep_ang_tol * w.sleep_ang_tol
+    let safe_dt = if std.f32.is_finite(dt) && dt > 0.0f32 { dt } else { 0.0f32 }
+    for i in 0..b_len {
+        if !w.bodies[i].alive || !body_is_dynamic(w.bodies[i].kind) {
+            w.bodies[i].island_id = 0xFFFFFFFFu32
+            continue
+        }
+        let r = uf_find_iter(mut w.uf_parent, i.to_u32())
+        w.bodies[i].island_id = r
+        let ri = r.to_u64()
+        if !w.bodies[i].is_sleeping {
+            let moving = w.bodies[i].vel.length_sq() > lin2 || w.bodies[i].ang_vel.length_sq() > ang2
+            if moving {
+                w.bodies[i].sleep_timer = 0.0f32
+                if ri < b_len { w.island_awake[ri] = true }
+            } else {
+                w.bodies[i].sleep_timer = w.bodies[i].sleep_timer + safe_dt
+            }
+            if ri < b_len && w.bodies[i].sleep_timer < w.island_min_sleep[ri] {
+                w.island_min_sleep[ri] = w.bodies[i].sleep_timer
+            }
+        } else if ri < b_len && w.island_min_sleep[ri] > w.sleep_time_threshold {
+            w.island_min_sleep[ri] = w.sleep_time_threshold
+        }
+    }
+    let ic = 0u32
+    for i in 0..b_len {
+        if !w.bodies[i].alive || !body_is_dynamic(w.bodies[i].kind) { continue }
+        let r = w.bodies[i].island_id
+        let ri = r.to_u64()
+        if ri == i { ic = ic + 1u32 }
+        if ri < b_len {
+            if w.island_awake[ri] {
+                w.bodies[i].is_sleeping = false
+                w.bodies[i].sleep_timer = 0.0f32
+            } else if w.island_min_sleep[ri] >= w.sleep_time_threshold {
+                w.bodies[i].is_sleeping = true
+                w.bodies[i].vel = math.Vec3.ZERO
+                w.bodies[i].ang_vel = math.Vec3.ZERO
+            }
+        }
+    }
+    w.island_count_val = ic
 }
 
 priv fn retire_joint_slot(mut w: PhysicsWorld3D, idx: u64) {
@@ -2544,6 +3237,8 @@ pub fn PhysicsWorld3D.add_joint(mut w: PhysicsWorld3D, def: Joint3DDef) -> Joint
     if !is_world && !def.collide_connected {
         w.no_collide_joints = w.no_collide_joints + 1u32
     }
+    if !is_world { wake_body_idx(mut w, def.body_a.id.to_u64()) }
+    wake_body_idx(mut w, def.body_b.id.to_u64())
     Joint3DId { id: slot.to_u32(), gen: g }
 }
 
@@ -2630,7 +3325,10 @@ pub fn PhysicsWorld3D.add_hinge_joint(
 
 pub fn PhysicsWorld3D.remove_joint(mut w: PhysicsWorld3D, id: Joint3DId) -> bool {
     if !w.is_joint_valid(id) { return false }
-    retire_joint_slot(mut w, id.id.to_u64())
+    let ji = id.id.to_u64()
+    if !w.joints[ji].body_a.is_none() { wake_body_idx(mut w, w.joints[ji].body_a.id.to_u64()) }
+    wake_body_idx(mut w, w.joints[ji].body_b.id.to_u64())
+    retire_joint_slot(mut w, ji)
     true
 }
 
@@ -2727,6 +3425,9 @@ pub fn PhysicsWorld3D.spawn(mut w: PhysicsWorld3D, def: Body3DDef) -> Body3DId {
         mask: def.mask,
         is_sensor: def.is_sensor,
         is_bullet: def.is_bullet && def.kind == .Dynamic,
+        is_sleeping: false,
+        sleep_timer: 0.0f32,
+        island_id: 0xFFFFFFFFu32,
         force: math.Vec3.ZERO,
         torque: math.Vec3.ZERO,
         bound_center_local,
@@ -2757,7 +3458,10 @@ pub fn PhysicsWorld3D.despawn(mut w: PhysicsWorld3D, id: Body3DId) -> bool {
     if w.bodies[idx].is_bullet && w.bullet_count > 0u32 {
         w.bullet_count = w.bullet_count - 1u32
     }
+    wake_body_idx(mut w, idx)
     w.bodies[idx].is_bullet = false
+    w.bodies[idx].is_sleeping = false
+    w.bodies[idx].island_id = 0xFFFFFFFFu32
     w.bodies[idx].alive = false
     w.bodies[idx].force = math.Vec3.ZERO
     w.bodies[idx].torque = math.Vec3.ZERO
@@ -2940,22 +3644,36 @@ pub fn PhysicsWorld3D.angular_velocity(w: view PhysicsWorld3D, id: Body3DId) -> 
 }
 
 pub fn PhysicsWorld3D.set_position(mut w: PhysicsWorld3D, id: Body3DId, pos: math.Vec3) {
-    if w.is_alive(id) && pos.is_finite() { w.bodies[id.id.to_u64()].pos = pos }
+    if w.is_alive(id) && pos.is_finite() {
+        let idx = id.id.to_u64()
+        w.bodies[idx].pos = pos
+        wake_body_idx(mut w, idx)
+    }
 }
 
 pub fn PhysicsWorld3D.set_rotation(mut w: PhysicsWorld3D, id: Body3DId, rot: math.Quat) {
     if w.is_alive(id) && rot.is_finite() {
+        let idx = id.id.to_u64()
         let lsq = rot.x * rot.x + rot.y * rot.y + rot.z * rot.z + rot.w * rot.w
-        w.bodies[id.id.to_u64()].rot = if std.f32.abs(lsq - 1.0f32) <= 1e-5f32 { rot } else { rot.normalize_or_identity() }
+        w.bodies[idx].rot = if std.f32.abs(lsq - 1.0f32) <= 1e-5f32 { rot } else { rot.normalize_or_identity() }
+        wake_body_idx(mut w, idx)
     }
 }
 
 pub fn PhysicsWorld3D.set_velocity(mut w: PhysicsWorld3D, id: Body3DId, vel: math.Vec3) {
-    if w.is_alive(id) && vel.is_finite() { w.bodies[id.id.to_u64()].vel = vel }
+    if w.is_alive(id) && vel.is_finite() {
+        let idx = id.id.to_u64()
+        w.bodies[idx].vel = vel
+        if vel.length_sq() > 0.0f32 { wake_body_idx(mut w, idx) }
+    }
 }
 
 pub fn PhysicsWorld3D.set_angular_velocity(mut w: PhysicsWorld3D, id: Body3DId, ang_vel: math.Vec3) {
-    if w.is_alive(id) && ang_vel.is_finite() { w.bodies[id.id.to_u64()].ang_vel = ang_vel }
+    if w.is_alive(id) && ang_vel.is_finite() {
+        let idx = id.id.to_u64()
+        w.bodies[idx].ang_vel = ang_vel
+        if ang_vel.length_sq() > 0.0f32 { wake_body_idx(mut w, idx) }
+    }
 }
 
 /// Switches a live body between `Dynamic`, `Kinematic`, and `Static` without invalidating joints.
@@ -3026,7 +3744,10 @@ pub fn PhysicsWorld3D.apply_force(mut w: PhysicsWorld3D, id: Body3DId, force: ma
     let idx = id.id.to_u64()
     if body_is_dynamic(w.bodies[idx].kind) {
         let nf = w.bodies[idx].force.add(force)
-        if nf.is_finite() { w.bodies[idx].force = nf }
+        if nf.is_finite() {
+            w.bodies[idx].force = nf
+            if force.length_sq() > 0.0f32 { wake_body_idx(mut w, idx) }
+        }
     }
 }
 
@@ -3036,7 +3757,10 @@ pub fn PhysicsWorld3D.apply_impulse(mut w: PhysicsWorld3D, id: Body3DId, impulse
     let inv_m = w.bodies[idx].inv_mass
     if body_is_dynamic(w.bodies[idx].kind) && inv_m > 0.0f32 {
         let nv = w.bodies[idx].vel.add(impulse.scale(inv_m))
-        if nv.is_finite() { w.bodies[idx].vel = nv }
+        if nv.is_finite() {
+            w.bodies[idx].vel = nv
+            if impulse.length_sq() > 0.0f32 { wake_body_idx(mut w, idx) }
+        }
     }
 }
 
@@ -3045,7 +3769,10 @@ pub fn PhysicsWorld3D.apply_torque(mut w: PhysicsWorld3D, id: Body3DId, torque: 
     let idx = id.id.to_u64()
     if body_is_dynamic(w.bodies[idx].kind) {
         let nt = w.bodies[idx].torque.add(torque)
-        if nt.is_finite() { w.bodies[idx].torque = nt }
+        if nt.is_finite() {
+            w.bodies[idx].torque = nt
+            if torque.length_sq() > 0.0f32 { wake_body_idx(mut w, idx) }
+        }
     }
 }
 
@@ -3054,7 +3781,10 @@ pub fn PhysicsWorld3D.apply_torque_impulse(mut w: PhysicsWorld3D, id: Body3DId, 
     let idx = id.id.to_u64()
     if body_is_dynamic(w.bodies[idx].kind) {
         let nw = w.bodies[idx].ang_vel.add(world_inv_inertia_mul(w.bodies[idx].rot, w.bodies[idx].inv_inertia_local, torque_imp))
-        if nw.is_finite() { w.bodies[idx].ang_vel = nw }
+        if nw.is_finite() {
+            w.bodies[idx].ang_vel = nw
+            if torque_imp.length_sq() > 0.0f32 { wake_body_idx(mut w, idx) }
+        }
     }
 }
 
@@ -3069,6 +3799,7 @@ pub fn PhysicsWorld3D.apply_impulse_at_point(mut w: PhysicsWorld3D, id: Body3DId
         if nv.is_finite() && nw.is_finite() {
             w.bodies[idx].vel = nv
             w.bodies[idx].ang_vel = nw
+            if impulse.length_sq() > 0.0f32 { wake_body_idx(mut w, idx) }
         }
     }
 }
@@ -4082,11 +4813,17 @@ priv fn step_impl(
         }
     }
     w.active_contacts = out_n
-    if w.live_joints > 0u32 && has_active_dynamic_joint(w) {
+    if w.use_tgs_solver {
+        physics3d_solve_colored_tgs(mut w.bodies, w.contacts_buf, out_n, dt, iterations, 0.65f32, mut w.solver_states, mut w.color_scratch, mut w.tgs_scratch)
+        if w.live_joints > 0u32 && has_active_dynamic_joint(w) {
+            physics3d_solve_joints(mut w.bodies, w.joints, mut w.joint_states, dt, iterations)
+        }
+    } else if w.live_joints > 0u32 && has_active_dynamic_joint(w) {
         physics3d_solve_coupled(mut w.bodies, w.joints, mut w.joint_states, w.contacts_buf, out_n, dt, iterations, 0.15f32, 0.65f32, mut w.solver_states, mut w.body_counts)
     } else {
         physics3d_solve_contacts(mut w.bodies, w.contacts_buf, out_n, iterations, 0.15f32, 0.65f32, mut w.solver_states, mut w.body_counts)
     }
+    update_sleep_islands(mut w, out_n, dt)
     Physics3DStats {
         body_count: w.live_count,
         active_count: active,
@@ -4176,11 +4913,17 @@ pub fn PhysicsWorld3D.step_on_terrain(
         }
     }
     w.active_contacts = out_n
-    if w.live_joints > 0u32 && has_active_dynamic_joint(w) {
+    if w.use_tgs_solver {
+        physics3d_solve_colored_tgs(mut w.bodies, w.contacts_buf, out_n, dt, iterations, 0.68f32, mut w.solver_states, mut w.color_scratch, mut w.tgs_scratch)
+        if w.live_joints > 0u32 && has_active_dynamic_joint(w) {
+            physics3d_solve_joints(mut w.bodies, w.joints, mut w.joint_states, dt, iterations)
+        }
+    } else if w.live_joints > 0u32 && has_active_dynamic_joint(w) {
         physics3d_solve_coupled(mut w.bodies, w.joints, mut w.joint_states, w.contacts_buf, out_n, dt, iterations, 0.18f32, 0.68f32, mut w.solver_states, mut w.body_counts)
     } else {
         physics3d_solve_contacts(mut w.bodies, w.contacts_buf, out_n, iterations, 0.18f32, 0.68f32, mut w.solver_states, mut w.body_counts)
     }
+    update_sleep_islands(mut w, out_n, dt)
     Physics3DStats {
         body_count: w.live_count,
         active_count: active,

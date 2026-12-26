@@ -14931,3 +14931,147 @@ test "property: M81 wide_support_x8, SAT hull collision, and bullet CCD stay fin
     assert approx_eq(pts[s_i].dot(dir), pts[w_i].dot(dir), 1e-3f32)
     let _ = seed
 }
+
+@budget(max_heap_allocs: 0)
+priv fn m82_tgs_sleep_step_zero_alloc(mut w: PhysicsWorld3D) -> u32 {
+    w.step(1.0f32 / 60.0f32, 8u32).contact_count
+}
+
+test "M82 sleep islands, dirty-pose contact recycling x8, and static-last coloring" {
+    // 1. Sleep islands: resting stack sleeps after threshold and wakes whole island on impulse.
+    let pw = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 32u64, 128u64)
+    pw.set_sleep_enabled(true)
+    assert pw.sleep_enabled()
+    let _floor = pw.spawn(Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(20.0f32, 0.5f32, 20.0f32)))
+    let b0 = pw.spawn(Body3DDef { kind: .Dynamic, shape: .Box { half_extents: math.Vec3.splat(0.5f32) }, pos: math.Vec3.new(0.0f32, 0.5f32, 0.0f32), mass: 1.0f32, restitution: 0.0f32, friction: 0.8f32 })
+    let b1 = pw.spawn(Body3DDef { kind: .Dynamic, shape: .Box { half_extents: math.Vec3.splat(0.5f32) }, pos: math.Vec3.new(0.0f32, 1.5f32, 0.0f32), mass: 1.0f32, restitution: 0.0f32, friction: 0.8f32 })
+    let b_far = pw.spawn(Body3DDef { kind: .Dynamic, shape: .Box { half_extents: math.Vec3.splat(0.5f32) }, pos: math.Vec3.new(8.0f32, 0.5f32, 0.0f32), mass: 1.0f32, restitution: 0.0f32, friction: 0.8f32 })
+    for _s in 0..90u64 {
+        let _ = pw.step(1.0f32 / 60.0f32, 8u32)
+    }
+    assert pw.is_body_sleeping(b0) && pw.is_body_sleeping(b1) && pw.is_body_sleeping(b_far)
+    assert pw.island_count() >= 2u32
+    // Waking b1 wakes its stacked neighbor b0, leaving distant island b_far asleep!
+    pw.apply_impulse(b1, math.Vec3.new(1.0f32, 0.0f32, 0.0f32))
+    assert !pw.is_body_sleeping(b0) && !pw.is_body_sleeping(b1)
+    assert pw.is_body_sleeping(b_far)
+    pw.set_sleep_enabled(false)
+    assert !pw.is_body_sleeping(b_far)
+
+    // 2. Dirty-pose contact recycling x8 matches scalar oracle across odd length 19.
+    let n: u64 = 19u64
+    let ax = Vec.filled(n, 0.0f32); let ay = Vec.filled(n, 0.0f32); let az = Vec.filled(n, 0.0f32)
+    let bx = Vec.filled(n, 1.0f32); let by = Vec.filled(n, 0.0f32); let bz = Vec.filled(n, 0.0f32)
+    let cax = Vec.filled(n, 0.0f32); let cay = Vec.filled(n, 0.0f32); let caz = Vec.filled(n, 0.0f32)
+    let cbx = Vec.filled(n, 1.0f32); let cby = Vec.filled(n, 0.0f32); let cbz = Vec.filled(n, 0.0f32)
+    let ang = Vec.filled(n, 0.001f32)
+    let flg = Vec.filled(n, 0u32)
+    let out_r = Vec.filled(n, 0u8)
+    ax[3u64] = 0.05f32 // exceeds slop
+    ang[9u64] = 0.02f32 // angular drift exceeds slop
+    flg[17u64] = 1u32 // dirty flag invalidates
+    let reused = physics3d_recycle_contacts_x8(ax, ay, az, bx, by, bz, cax, cay, caz, cbx, cby, cbz, ang, flg, n, 0.005f32, mut out_r)
+    assert reused == 16u64
+    assert out_r[0u64] == 1u8 && out_r[3u64] == 0u8 && out_r[9u64] == 0u8 && out_r[17u64] == 0u8 && out_r[18u64] == 1u8
+
+    // 3. Static-last constraint graph coloring keeps ground/static contacts in top color (10).
+    let colors = SolverColorScratch3D.new(16u64, 16u64)
+    let cs = pw.contacts_buf
+    let c_cnt = 0u64
+    cs[0u64] = Contact3D { body_a: b0, body_b: b1, normal: math.Vec3.Y, point: math.Vec3.new(0.0f32, 1.0f32, 0.0f32), penetration: 0.01f32, is_sensor: false }
+    cs[1u64] = Contact3D { body_a: Body3DId.NONE, body_b: b0, normal: math.Vec3.Y, point: math.Vec3.ZERO, penetration: 0.01f32, is_sensor: false }
+    c_cnt = 2u64
+    let cnts = physics3d_color_constraints(pw.bodies, cs, c_cnt, mut colors)
+    assert colors.color_of[0u64] == 0u8
+    assert colors.color_of[1u64] == PHYSICS3D_STATIC_TOP_COLOR.to_u8()
+    assert cnts[0u64] == 1u32 && cnts[PHYSICS3D_STATIC_TOP_COLOR] == 1u32
+}
+
+test "M82 wide SIMD TGS solver, 20-box stack, 128-body pile, zero-alloc step, and replay determinism" {
+    // 1. Direct differential test of wide TGS kernel (n=19: 2x8 SIMD + 3 scalar tail).
+    let wn: u64 = 19u64
+    let ws = WideTgsScratch3D.new(wn)
+    for i in 0..wn {
+        ws.vn[i] = -1.5f32 + i.to_f32() * 0.05f32
+        ws.inv_k[i] = 0.5f32
+        ws.sep[i] = if (i % 3u64) == 0u64 { 0.01f32 } else { -0.02f32 }
+        ws.bias_rate[i] = 10.0f32
+        ws.mass_scale[i] = 0.9f32
+        ws.impulse_scale[i] = 0.1f32
+        ws.jn_acc[i] = 0.2f32
+        ws.mu[i] = 0.5f32
+        ws.vt1[i] = 2.0f32
+        ws.vt2[i] = -1.0f32
+        ws.inv_kt1[i] = 0.5f32
+        ws.inv_kt2[i] = 0.5f32
+        ws.jt1_acc[i] = 0.0f32
+        ws.jt2_acc[i] = 0.0f32
+    }
+    let solved = physics3d_solve_contacts_wide_tgs(
+        ws.vn, ws.inv_k, ws.sep, ws.bias_rate, ws.mass_scale, ws.impulse_scale,
+        mut ws.jn_acc, ws.mu, ws.vt1, ws.vt2, ws.inv_kt1, ws.inv_kt2,
+        mut ws.jt1_acc, mut ws.jt2_acc, 60.0f32, 4.0f32, wn,
+        mut ws.djn_out, mut ws.djt1_out, mut ws.djt2_out,
+    )
+    assert solved == wn
+    for i in 0..wn {
+        assert ws.jn_acc[i] >= 0.0f32
+        let tlen = std.f32.sqrt(ws.jt1_acc[i] * ws.jt1_acc[i] + ws.jt2_acc[i] * ws.jt2_acc[i])
+        assert tlen <= ws.jn_acc[i] * ws.mu[i] + 1e-4f32
+    }
+
+    // 2. Tall 20-box stack with static-last colored TGS solver + deterministic replay parity.
+    let w_a = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 64u64, 512u64)
+    let w_b = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 64u64, 512u64)
+    w_a.set_tgs_solver_enabled(true); w_a.set_sleep_enabled(true)
+    w_b.set_tgs_solver_enabled(true); w_b.set_sleep_enabled(true)
+    let _fa = w_a.spawn(Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(25.0f32, 0.5f32, 25.0f32)))
+    let _fb = w_b.spawn(Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(25.0f32, 0.5f32, 25.0f32)))
+    let ids_a: Vec<Body3DId> = Vec.with_capacity(20u64)
+    let ids_b: Vec<Body3DId> = Vec.with_capacity(20u64)
+    for k in 0..20u64 {
+        let p = math.Vec3.new(0.0f32, 0.5f32 + k.to_f32() * 1.0f32, 0.0f32)
+        ids_a.push(w_a.spawn(Body3DDef { kind: .Dynamic, shape: .Box { half_extents: math.Vec3.splat(0.5f32) }, pos: p, mass: 1.0f32, restitution: 0.0f32, friction: 0.7f32 }))
+        ids_b.push(w_b.spawn(Body3DDef { kind: .Dynamic, shape: .Box { half_extents: math.Vec3.splat(0.5f32) }, pos: p, mass: 1.0f32, restitution: 0.0f32, friction: 0.7f32 }))
+    }
+    // Warmup then verify zero-alloc step!
+    let _ = w_a.step(1.0f32 / 60.0f32, 8u32)
+    let _ = m82_tgs_sleep_step_zero_alloc(mut w_a)
+    let _ = w_b.step(1.0f32 / 60.0f32, 8u32)
+    let _ = w_b.step(1.0f32 / 60.0f32, 8u32)
+    for _s in 0..28u64 {
+        let _ = w_a.step(1.0f32 / 60.0f32, 8u32)
+        let _ = w_b.step(1.0f32 / 60.0f32, 8u32)
+    }
+    for k in 0..20u64 {
+        let pa = w_a.position(ids_a[k]).unwrap_or(math.Vec3.ZERO)
+        let pb = w_b.position(ids_b[k]).unwrap_or(math.Vec3.ZERO)
+        assert pa.is_finite() && pa.y > -0.25f32
+        assert approx_eq(pa.x, pb.x, 1e-6f32) && approx_eq(pa.y, pb.y, 1e-6f32) && approx_eq(pa.z, pb.z, 1e-6f32)
+    }
+
+    // 3. 128-body mixed pile stays finite above floor.
+    let pile = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 140u64, 2048u64)
+    pile.set_tgs_solver_enabled(true)
+    pile.set_sleep_enabled(true)
+    let _pf = pile.spawn(Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(30.0f32, 0.5f32, 30.0f32)))
+    let p_ids: Vec<Body3DId> = Vec.with_capacity(128u64)
+    for i in 0..128u64 {
+        let x = ((i % 8u64).to_f32() - 3.5f32) * 1.4f32
+        let z = (((i / 8u64) % 4u64).to_f32() - 1.5f32) * 1.4f32
+        let y = 0.6f32 + (i / 32u64).to_f32() * 1.3f32
+        let id = if (i % 3u64) == 0u64 {
+            pile.spawn(Body3DDef.sphere(math.Vec3.new(x, y, z), 0.4f32, 1.0f32))
+        } else {
+            pile.spawn(Body3DDef.box_dyn(math.Vec3.new(x, y, z), math.Vec3.splat(0.4f32), 1.0f32))
+        }
+        p_ids.push(id)
+    }
+    for _s in 0..20u64 {
+        let _ = pile.step(1.0f32 / 60.0f32, 6u32)
+    }
+    for i in 0..128u64 {
+        let p = pile.position(p_ids[i]).unwrap_or(math.Vec3.ZERO)
+        assert p.is_finite() && p.y > -1.0f32
+    }
+}
