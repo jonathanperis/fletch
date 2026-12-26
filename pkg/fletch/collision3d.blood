@@ -712,10 +712,1119 @@ priv struct ColHullSlot {
     hull: ConvexHull3D
 }
 
+pub const NEIGHBOR_TOLERANCE: f64 = 0.01745240643728351
+pub const TRI_NO_NEIGHBOR: u32 = 0xFFFFFFFFu32
+priv const TRI_EDGE_FLAG_BOUNDARY: u32 = 1u32
+priv const TRI_EDGE_FLAG_CONVEX: u32 = 2u32
+priv const TRI_EDGE_FLAG_CONCAVE: u32 = 4u32
+priv const TRI_EDGE_FLAG_FLAT: u32 = 8u32
+
+pub const DYN_BVH_LEAF: u32 = 0x80000000u32
+pub const DYN_BVH_MOVED: u32 = 0x40000000u32
+pub const DYN_BVH_NONE: u32 = 0xFFFFFFFFu32
+
+/// Classification returned by 3D mesh/heightfield ghost-edge elimination.
+@derive(Copy, Eq)
+pub enum GhostVerdict {
+    Admit
+    Skip
+    Snap
+    Drop
+}
+
+/// Precomputed adjacency & dihedral classification for one triangle half-edge (`16 B`, `Copy`).
+@derive(Copy)
+pub struct TriMeshEdgeInfo3D {
+    pub neighbor: u32
+    pub cos_angle: f32
+    pub sin_angle: f32
+    pub flags: u32
+}
+
+/// Precomputed triangle-seam adjacency and per-vertex normal cones for ghost-free sliding.
+pub struct TriMeshNeighbors3D {
+    pub tri_count: u64
+    pub face_normals: Vec<math.Vec3>
+    pub edges: Vec<TriMeshEdgeInfo3D>
+    pub welded_verts: Vec<u32>
+    pub vert_avg_normals: Vec<math.Vec3>
+    pub vert_min_dot: Vec<f32>
+    pub vert_tri_count: Vec<u32>
+}
+
+pub fn TriMeshNeighbors3D.empty() -> TriMeshNeighbors3D {
+    TriMeshNeighbors3D {
+        tri_count: 0u64,
+        face_normals: [],
+        edges: [],
+        welded_verts: [],
+        vert_avg_normals: [],
+        vert_min_dot: [],
+        vert_tri_count: [],
+    }
+}
+
+@derive(Copy)
+priv struct WeldVertRec3D {
+    qx: i64
+    qy: i64
+    qz: i64
+    orig_idx: u32
+}
+
+@derive(Copy)
+priv struct EdgeAdjRec3D {
+    lo: u32
+    hi: u32
+    tri: u32
+    edge_idx: u32
+}
+
+priv fn weld_rec_less(a: WeldVertRec3D, b: WeldVertRec3D) -> bool {
+    if a.qx != b.qx { return a.qx < b.qx }
+    if a.qy != b.qy { return a.qy < b.qy }
+    if a.qz != b.qz { return a.qz < b.qz }
+    a.orig_idx < b.orig_idx
+}
+
+priv fn edge_rec_less(a: EdgeAdjRec3D, b: EdgeAdjRec3D) -> bool {
+    if a.lo != b.lo { return a.lo < b.lo }
+    if a.hi != b.hi { return a.hi < b.hi }
+    a.tri < b.tri
+}
+
+priv fn sort_weld_recs(mut recs: [WeldVertRec3D]) {
+    let n = recs.len()
+    if n < 2u64 { return }
+    let gap = n / 2u64
+    while gap > 0u64 {
+        for i in gap..n {
+            let tmp = recs[i]
+            let j = i
+            while j >= gap && weld_rec_less(tmp, recs[j - gap]) {
+                recs[j] = recs[j - gap]
+                j = j - gap
+            }
+            recs[j] = tmp
+        }
+        gap = gap / 2u64
+    }
+}
+
+priv fn sort_edge_recs(mut recs: [EdgeAdjRec3D]) {
+    let n = recs.len()
+    if n < 2u64 { return }
+    let gap = n / 2u64
+    while gap > 0u64 {
+        for i in gap..n {
+            let tmp = recs[i]
+            let j = i
+            while j >= gap && edge_rec_less(tmp, recs[j - gap]) {
+                recs[j] = recs[j - gap]
+                j = j - gap
+            }
+            recs[j] = tmp
+        }
+        gap = gap / 2u64
+    }
+}
+
+priv fn tri_edge_verts(i0: u32, i1: u32, i2: u32, edge_idx: u32) -> (u32, u32) {
+    match edge_idx {
+        0u32 => (i0, i1),
+        1u32 => (i1, i2),
+        _ => (i2, i0),
+    }
+}
+
+priv fn build_trimesh_neighbors(bvh: view Bvh3D) -> TriMeshNeighbors3D {
+    let p_len = bvh.positions.len()
+    let tri_count = bvh.indices.len() / 3u64
+    if p_len == 0u64 || tri_count == 0u64 {
+        return TriMeshNeighbors3D.empty()
+    }
+    let bb = bvh.bounds()
+    let ex = (bb.max.x.to_f64() - bb.min.x.to_f64())
+    let ey = (bb.max.y.to_f64() - bb.min.y.to_f64())
+    let ez = (bb.max.z.to_f64() - bb.min.z.to_f64())
+    let max_ext = std.num.max(1.0, std.num.max(ex, std.num.max(ey, ez)))
+    let quant_step = max_ext * 1e-5
+    let inv_q = if std.f64.is_finite(quant_step) && quant_step > 1e-9 { 1.0 / quant_step } else { 1e5 }
+
+    // 1. Deterministically weld coincident seam vertices via sorted quantized coords.
+    let weld_recs: Vec<WeldVertRec3D> = Vec.with_capacity(p_len)
+    for vi in 0..p_len {
+        let p = bvh.positions[vi]
+        if p.is_finite() {
+            let rx = (p.x.to_f64() * inv_q)
+            let ry = (p.y.to_f64() * inv_q)
+            let rz = (p.z.to_f64() * inv_q)
+            let qx = if std.f64.is_finite(rx) && std.f64.abs(rx) < 1e15 { std.f64.round(rx).to_i64() } else { vi.to_i64() }
+            let qy = if std.f64.is_finite(ry) && std.f64.abs(ry) < 1e15 { std.f64.round(ry).to_i64() } else { 0i64 }
+            let qz = if std.f64.is_finite(rz) && std.f64.abs(rz) < 1e15 { std.f64.round(rz).to_i64() } else { 0i64 }
+            weld_recs.push(WeldVertRec3D { qx, qy, qz, orig_idx: vi.to_u32() })
+        } else {
+            weld_recs.push(WeldVertRec3D { qx: 0x7000000000000000i64, qy: vi.to_i64(), qz: 0i64, orig_idx: vi.to_u32() })
+        }
+    }
+    sort_weld_recs(mut weld_recs)
+    let welded_verts: Vec<u32> = Vec.filled(p_len, 0u32)
+    let n_welded = 0u64
+    for ri in 0..p_len {
+        if ri > 0u64 {
+            let prev = weld_recs[ri - 1u64]
+            let cur = weld_recs[ri]
+            if cur.qx != prev.qx || cur.qy != prev.qy || cur.qz != prev.qz {
+                n_welded = n_welded + 1u64
+            }
+        }
+        let oi = weld_recs[ri].orig_idx.to_u64()
+        if oi < p_len {
+            welded_verts[oi] = n_welded.to_u32()
+        }
+    }
+    n_welded = n_welded + 1u64
+
+    // 2. Precompute outward face normals and vertex normal accumulation.
+    let face_normals: Vec<math.Vec3> = Vec.filled(tri_count, math.Vec3.ZERO)
+    let edges: Vec<TriMeshEdgeInfo3D> = Vec.filled(tri_count * 3u64, TriMeshEdgeInfo3D {
+        neighbor: TRI_NO_NEIGHBOR,
+        cos_angle: 1.0f32,
+        sin_angle: 0.0f32,
+        flags: TRI_EDGE_FLAG_BOUNDARY,
+    })
+    let vert_sum_x: Vec<f64> = Vec.filled(n_welded, 0.0)
+    let vert_sum_y: Vec<f64> = Vec.filled(n_welded, 0.0)
+    let vert_sum_z: Vec<f64> = Vec.filled(n_welded, 0.0)
+    let vert_tri_count: Vec<u32> = Vec.filled(n_welded, 0u32)
+    let edge_recs: Vec<EdgeAdjRec3D> = Vec.with_capacity(tri_count * 3u64)
+
+    for ti in 0..tri_count {
+        let base = ti * 3u64
+        if base + 2u64 >= bvh.indices.len() { break }
+        let i0 = bvh.indices[base].to_u64()
+        let i1 = bvh.indices[base + 1u64].to_u64()
+        let i2 = bvh.indices[base + 2u64].to_u64()
+        if i0 >= p_len || i1 >= p_len || i2 >= p_len { continue }
+        let p0 = dv_from_v3(bvh.positions[i0])
+        let p1 = dv_from_v3(bvh.positions[i1])
+        let p2 = dv_from_v3(bvh.positions[i2])
+        let rn = dv_cross(dv_sub(p1, p0), dv_sub(p2, p0))
+        let lsq = dv_len_sq(rn)
+        if !std.f64.is_finite(lsq) || lsq <= 1e-18 { continue }
+        let n = dv_scale(rn, 1.0 / std.f64.sqrt(lsq))
+        face_normals[ti] = dv_to_v3(n)
+        let w0 = welded_verts[i0].to_u64()
+        let w1 = welded_verts[i1].to_u64()
+        let w2 = welded_verts[i2].to_u64()
+        if w0 < n_welded {
+            vert_sum_x[w0] = vert_sum_x[w0] + n.x
+            vert_sum_y[w0] = vert_sum_y[w0] + n.y
+            vert_sum_z[w0] = vert_sum_z[w0] + n.z
+            vert_tri_count[w0] = vert_tri_count[w0] + 1u32
+        }
+        if w1 < n_welded && w1 != w0 {
+            vert_sum_x[w1] = vert_sum_x[w1] + n.x
+            vert_sum_y[w1] = vert_sum_y[w1] + n.y
+            vert_sum_z[w1] = vert_sum_z[w1] + n.z
+            vert_tri_count[w1] = vert_tri_count[w1] + 1u32
+        }
+        if w2 < n_welded && w2 != w0 && w2 != w1 {
+            vert_sum_x[w2] = vert_sum_x[w2] + n.x
+            vert_sum_y[w2] = vert_sum_y[w2] + n.y
+            vert_sum_z[w2] = vert_sum_z[w2] + n.z
+            vert_tri_count[w2] = vert_tri_count[w2] + 1u32
+        }
+        for ei in 0..3u32 {
+            let (wa, wb) = tri_edge_verts(w0.to_u32(), w1.to_u32(), w2.to_u32(), ei)
+            if wa == wb { continue }
+            let lo = if wa < wb { wa } else { wb }
+            let hi = if wa < wb { wb } else { wa }
+            edge_recs.push(EdgeAdjRec3D { lo, hi, tri: ti.to_u32(), edge_idx: ei })
+        }
+    }
+
+    // 3. Match shared undirected edges and classify dihedral orientation.
+    sort_edge_recs(mut edge_recs)
+    let er_len = edge_recs.len()
+    let ri = 0u64
+    while ri < er_len {
+        let r0 = edge_recs[ri]
+        let rj = ri + 1u64
+        while rj < er_len && edge_recs[rj].lo == r0.lo && edge_recs[rj].hi == r0.hi {
+            rj = rj + 1u64
+        }
+        // Only link clean 2-manifold seams between two distinct triangles.
+        if rj - ri == 2u64 {
+            let r1 = edge_recs[ri + 1u64]
+            if r0.tri != r1.tri {
+                let t0 = r0.tri.to_u64()
+                let t1 = r1.tri.to_u64()
+                let n0 = dv_from_v3(face_normals[t0])
+                let n1 = dv_from_v3(face_normals[t1])
+                if dv_len_sq(n0) > 0.25 && dv_len_sq(n1) > 0.25 {
+                    let b0 = t0 * 3u64
+                    let (ea, eb) = tri_edge_verts(bvh.indices[b0], bvh.indices[b0 + 1u64], bvh.indices[b0 + 2u64], r0.edge_idx)
+                    let pa = dv_from_v3(bvh.positions[ea.to_u64()])
+                    let pb = dv_from_v3(bvh.positions[eb.to_u64()])
+                    let ed = dv_norm_or(dv_sub(pb, pa), dv(1.0, 0.0, 0.0))
+                    let in1 = dv_cross(ed, n1)
+                    let cos_a = dv_dot(n0, n1)
+                    let conv_sin = dv_dot(in1, n0)
+                    let flags0 = if cos_a > 0.0 && std.f64.abs(conv_sin) <= NEIGHBOR_TOLERANCE {
+                        TRI_EDGE_FLAG_FLAT
+                    } else if conv_sin > NEIGHBOR_TOLERANCE {
+                        TRI_EDGE_FLAG_CONCAVE
+                    } else {
+                        TRI_EDGE_FLAG_CONVEX
+                    }
+                    let slot0 = t0 * 3u64 + r0.edge_idx.to_u64()
+                    let slot1 = t1 * 3u64 + r1.edge_idx.to_u64()
+                    if slot0 < edges.len() {
+                        edges[slot0] = TriMeshEdgeInfo3D {
+                            neighbor: r1.tri,
+                            cos_angle: cos_a.to_f32(),
+                            sin_angle: conv_sin.to_f32(),
+                            flags: flags0,
+                        }
+                    }
+                    // Opposite triangle shares opposite directed edge; compute its own dihedral sign.
+                    let b1 = t1 * 3u64
+                    let (e1a, e1b) = tri_edge_verts(bvh.indices[b1], bvh.indices[b1 + 1u64], bvh.indices[b1 + 2u64], r1.edge_idx)
+                    let p1a = dv_from_v3(bvh.positions[e1a.to_u64()])
+                    let p1b = dv_from_v3(bvh.positions[e1b.to_u64()])
+                    let ed1 = dv_norm_or(dv_sub(p1b, p1a), dv(1.0, 0.0, 0.0))
+                    let in0 = dv_cross(ed1, n0)
+                    let conv_sin1 = dv_dot(in0, n1)
+                    let flags1 = if cos_a > 0.0 && std.f64.abs(conv_sin1) <= NEIGHBOR_TOLERANCE {
+                        TRI_EDGE_FLAG_FLAT
+                    } else if conv_sin1 > NEIGHBOR_TOLERANCE {
+                        TRI_EDGE_FLAG_CONCAVE
+                    } else {
+                        TRI_EDGE_FLAG_CONVEX
+                    }
+                    if slot1 < edges.len() {
+                        edges[slot1] = TriMeshEdgeInfo3D {
+                            neighbor: r0.tri,
+                            cos_angle: cos_a.to_f32(),
+                            sin_angle: conv_sin1.to_f32(),
+                            flags: flags1,
+                        }
+                    }
+                }
+            }
+        }
+        ri = rj
+    }
+
+    // 4. Per-vertex normal cones for vertex-seam ghost suppression.
+    let vert_avg_normals: Vec<math.Vec3> = Vec.filled(n_welded, math.Vec3.Y)
+    let vert_min_dot: Vec<f32> = Vec.filled(n_welded, 1.0f32)
+    for wi in 0..n_welded {
+        let sx = vert_sum_x[wi]
+        let sy = vert_sum_y[wi]
+        let sz = vert_sum_z[wi]
+        let lsq = sx * sx + sy * sy + sz * sz
+        if std.f64.is_finite(lsq) && lsq > 1e-12 {
+            let inv = 1.0 / std.f64.sqrt(lsq)
+            vert_avg_normals[wi] = math.Vec3.new((sx * inv).to_f32(), (sy * inv).to_f32(), (sz * inv).to_f32())
+        }
+    }
+    for ti in 0..tri_count {
+        let base = ti * 3u64
+        if base + 2u64 >= bvh.indices.len() { break }
+        let fn3 = face_normals[ti]
+        if fn3.length_sq() <= 0.25f32 { continue }
+        for k in 0..3u64 {
+            let vi = bvh.indices[base + k].to_u64()
+            if vi >= p_len { continue }
+            let wi = welded_verts[vi].to_u64()
+            if wi < n_welded {
+                let d = vert_avg_normals[wi].dot(fn3)
+                if d < vert_min_dot[wi] { vert_min_dot[wi] = d }
+            }
+        }
+    }
+    TriMeshNeighbors3D {
+        tri_count,
+        face_normals,
+        edges,
+        welded_verts,
+        vert_avg_normals,
+        vert_min_dot,
+        vert_tri_count,
+    }
+}
+
+priv fn tri_bary_coords_f64(p: P3DVec, a: P3DVec, b: P3DVec, c: P3DVec) -> (f64, f64, f64) {
+    let v0 = dv_sub(b, a)
+    let v1 = dv_sub(c, a)
+    let v2 = dv_sub(p, a)
+    let d00 = dv_dot(v0, v0)
+    let d01 = dv_dot(v0, v1)
+    let d11 = dv_dot(v1, v1)
+    let d20 = dv_dot(v2, v0)
+    let d21 = dv_dot(v2, v1)
+    let denom = d00 * d11 - d01 * d01
+    if !std.f64.is_finite(denom) || std.f64.abs(denom) <= 1e-18 {
+        return (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+    }
+    let inv = 1.0 / denom
+    let v = (d11 * d20 - d01 * d21) * inv
+    let w = (d00 * d21 - d01 * d20) * inv
+    let u = 1.0 - v - w
+    (u, v, w)
+}
+
+priv fn eval_edge_voronoi_ghost(
+    cn: P3DVec,
+    n0: P3DVec,
+    n1: P3DVec,
+    ed: P3DVec,
+    flags: u32,
+    back_side: bool,
+) -> (GhostVerdict, math.Vec3) {
+    if (flags & TRI_EDGE_FLAG_BOUNDARY) != 0u32 {
+        return (.Admit, dv_to_v3(cn))
+    }
+    let eff_n0 = if back_side { dv_neg(n0) } else { n0 }
+    let eff_n1 = if back_side { dv_neg(n1) } else { n1 }
+    let eff_ed = if back_side { dv_neg(ed) } else { ed }
+    if (flags & TRI_EDGE_FLAG_FLAT) != 0u32 {
+        if dv_dot(cn, eff_n0) >= -0.05 {
+            return (.Snap, dv_to_v3(eff_n0))
+        }
+        return (.Drop, dv_to_v3(cn))
+    }
+    if (flags & TRI_EDGE_FLAG_CONCAVE) != 0u32 {
+        if back_side {
+            // Back side of a concave seam is convex; apply convex Voronoi wedge test.
+            let in0 = dv_cross(eff_n0, eff_ed)
+            let in1 = dv_cross(eff_ed, eff_n1)
+            if dv_dot(cn, in0) > NEIGHBOR_TOLERANCE { return (.Snap, dv_to_v3(eff_n0)) }
+            if dv_dot(cn, in1) > NEIGHBOR_TOLERANCE { return (.Skip, dv_to_v3(cn)) }
+            return (.Admit, dv_to_v3(cn))
+        }
+        if dv_dot(cn, eff_n0) >= dv_dot(cn, eff_n1) - 1e-4 {
+            return (.Snap, dv_to_v3(eff_n0))
+        }
+        return (.Skip, dv_to_v3(cn))
+    }
+    // Convex ridge (or concave seen from back side).
+    if back_side {
+        if dv_dot(cn, eff_n0) >= dv_dot(cn, eff_n1) - 1e-4 {
+            return (.Snap, dv_to_v3(eff_n0))
+        }
+        return (.Skip, dv_to_v3(cn))
+    }
+    let in0 = dv_cross(eff_n0, eff_ed)
+    let in1 = dv_cross(eff_ed, eff_n1)
+    if dv_dot(cn, in0) > NEIGHBOR_TOLERANCE {
+        return (.Snap, dv_to_v3(eff_n0))
+    }
+    if dv_dot(cn, in1) > NEIGHBOR_TOLERANCE {
+        return (.Skip, dv_to_v3(cn))
+    }
+    (.Admit, dv_to_v3(cn))
+}
+
+/// Classifies a triangle contact against precomputed mesh seam adjacency to eliminate ghost-edge snags.
+/// `local_normal_t2b` must point FROM the triangle surface TOWARD the colliding body.
+pub fn filter_trimesh_contact_ghost(
+    bvh: view Bvh3D,
+    neighbors: view TriMeshNeighbors3D,
+    tri_idx: u32,
+    local_pt: math.Vec3,
+    local_normal_t2b: math.Vec3,
+) -> (GhostVerdict, math.Vec3) {
+    let ti = tri_idx.to_u64()
+    if !local_pt.is_finite() || !local_normal_t2b.is_finite() || ti >= neighbors.tri_count {
+        return (.Admit, local_normal_t2b)
+    }
+    let base = ti * 3u64
+    if base + 2u64 >= bvh.indices.len() || base + 2u64 >= neighbors.edges.len() {
+        return (.Admit, local_normal_t2b)
+    }
+    let cn_raw = dv_from_v3(local_normal_t2b)
+    let cn_lsq = dv_len_sq(cn_raw)
+    if !std.f64.is_finite(cn_lsq) || cn_lsq <= 1e-12 {
+        return (.Drop, local_normal_t2b)
+    }
+    let cn = dv_scale(cn_raw, 1.0 / std.f64.sqrt(cn_lsq))
+    let n0 = dv_from_v3(neighbors.face_normals[ti])
+    if dv_len_sq(n0) <= 0.25 {
+        return (.Admit, dv_to_v3(cn))
+    }
+    let back_side = dv_dot(cn, n0) < -0.05
+    let i0 = bvh.indices[base].to_u64()
+    let i1 = bvh.indices[base + 1u64].to_u64()
+    let i2 = bvh.indices[base + 2u64].to_u64()
+    if i0 >= bvh.positions.len() || i1 >= bvh.positions.len() || i2 >= bvh.positions.len() {
+        return (.Admit, dv_to_v3(cn))
+    }
+    let p0 = dv_from_v3(bvh.positions[i0])
+    let p1 = dv_from_v3(bvh.positions[i1])
+    let p2 = dv_from_v3(bvh.positions[i2])
+    let (u, v, w) = tri_bary_coords_f64(dv_from_v3(local_pt), p0, p1, p2)
+    let eff_n0 = if back_side { dv_neg(n0) } else { n0 }
+
+    // Interior face contact — admit when already aligned with the face normal.
+    let align = dv_dot(cn, eff_n0)
+    if align >= 1.0 - 0.00015 {
+        return (.Admit, dv_to_v3(cn))
+    }
+
+    // Vertex-seam check when two barycentric coordinates are near zero.
+    let v_tol = 0.04
+    let near_v0 = v <= v_tol && w <= v_tol
+    let near_v1 = u <= v_tol && w <= v_tol
+    let near_v2 = u <= v_tol && v <= v_tol
+    if near_v0 || near_v1 || near_v2 {
+        let vi = if near_v0 { i0 } else if near_v1 { i1 } else { i2 }
+        if vi < neighbors.welded_verts.len() {
+            let wi = neighbors.welded_verts[vi].to_u64()
+            if wi < neighbors.vert_tri_count.len() && neighbors.vert_tri_count[wi] >= 2u32 && neighbors.vert_min_dot[wi] >= 0.9985f32 {
+                let vn = dv_from_v3(neighbors.vert_avg_normals[wi])
+                let eff_vn = if back_side { dv_neg(vn) } else { vn }
+                if dv_dot(cn, eff_vn) >= -0.05 {
+                    return (.Snap, dv_to_v3(eff_vn))
+                }
+            }
+        }
+    }
+
+    // Edge-seam check along the closest edge (`w`->e0: 0-1, `u`->e1: 1-2, `v`->e2: 2-0).
+    let edge_tol = 0.08
+    let best_edge = 3u32
+    let min_b = edge_tol
+    if w <= min_b { min_b = w; best_edge = 0u32 }
+    if u <= min_b { min_b = u; best_edge = 1u32 }
+    if v <= min_b { min_b = v; best_edge = 2u32 }
+    if best_edge < 3u32 {
+        let e_info = neighbors.edges[base + best_edge.to_u64()]
+        if e_info.neighbor != TRI_NO_NEIGHBOR && e_info.neighbor.to_u64() < neighbors.tri_count {
+            let n1 = dv_from_v3(neighbors.face_normals[e_info.neighbor.to_u64()])
+            if dv_len_sq(n1) > 0.25 {
+                let (pa, pb) = match best_edge {
+                    0u32 => (p0, p1),
+                    1u32 => (p1, p2),
+                    _ => (p2, p0),
+                }
+                let ed = dv_norm_or(dv_sub(pb, pa), dv(1.0, 0.0, 0.0))
+                return eval_edge_voronoi_ghost(cn, n0, n1, ed, e_info.flags, back_side)
+            }
+        }
+    }
+    (.Admit, dv_to_v3(cn))
+}
+
+priv fn hf_tri_normal_f64(
+    field: view TerrainField,
+    cx: u32,
+    cz: u32,
+    tri_half: u32,
+) -> (bool, P3DVec, P3DVec, P3DVec, P3DVec) {
+    let cols = field.cols()
+    let rows = field.rows()
+    let cs = field.cell_size().to_f64()
+    if cs <= 1e-6 || cx + 1u32 >= cols || cz + 1u32 >= rows {
+        return (false, dv(0.0, 1.0, 0.0), dv(0.0, 0.0, 0.0), dv(0.0, 0.0, 0.0), dv(0.0, 0.0, 0.0))
+    }
+    let org = field.origin()
+    let x0 = org.x.to_f64() + cx.to_f64() * cs
+    let x1 = org.x.to_f64() + (cx + 1u32).to_f64() * cs
+    let z0 = org.z.to_f64() + cz.to_f64() * cs
+    let z1 = org.z.to_f64() + (cz + 1u32).to_f64() * cs
+    let oy = org.y.to_f64()
+    let h00 = oy + field.height_at_vertex(cx, cz).to_f64()
+    let h10 = oy + field.height_at_vertex(cx + 1u32, cz).to_f64()
+    let h01 = oy + field.height_at_vertex(cx, cz + 1u32).to_f64()
+    let h11 = oy + field.height_at_vertex(cx + 1u32, cz + 1u32).to_f64()
+    let va = dv(x0, h00, z0)
+    let vb = dv(x1, h10, z0)
+    let vd = dv(x0, h01, z1)
+    let ve = dv(x1, h11, z1)
+    let (p0, p1, p2) = if tri_half == 0u32 { (va, vd, vb) } else { (vb, vd, ve) }
+    let n = dv_norm_or(dv_cross(dv_sub(p1, p0), dv_sub(p2, p0)), dv(0.0, 1.0, 0.0))
+    (true, n, p0, p1, p2)
+}
+
+/// Analytically filters ghost-edge normals on a `TerrainField` heightfield matching its `(a,d,b)/(b,d,e)` split.
+/// `local_normal_t2b` must point FROM the terrain surface TOWARD the colliding body.
+pub fn filter_heightfield_contact_ghost(
+    field: view TerrainField,
+    cx: u32,
+    cz: u32,
+    tri_half: u32,
+    local_pt: math.Vec3,
+    local_normal_t2b: math.Vec3,
+) -> (GhostVerdict, math.Vec3) {
+    if !local_pt.is_finite() || !local_normal_t2b.is_finite() {
+        return (.Admit, local_normal_t2b)
+    }
+    let (ok0, n0, p0, p1, p2) = hf_tri_normal_f64(field, cx, cz, tri_half)
+    if !ok0 { return (.Admit, local_normal_t2b) }
+    let cn_raw = dv_from_v3(local_normal_t2b)
+    let cn_lsq = dv_len_sq(cn_raw)
+    if !std.f64.is_finite(cn_lsq) || cn_lsq <= 1e-12 {
+        return (.Drop, local_normal_t2b)
+    }
+    let cn = dv_scale(cn_raw, 1.0 / std.f64.sqrt(cn_lsq))
+    if dv_dot(cn, n0) >= 1.0 - 0.00015 {
+        return (.Admit, dv_to_v3(cn))
+    }
+    let (u, v, w) = tri_bary_coords_f64(dv_from_v3(local_pt), p0, p1, p2)
+    let edge_tol = 0.08
+    let best_edge = 3u32
+    let min_b = edge_tol
+    if w <= min_b { min_b = w; best_edge = 0u32 }
+    if u <= min_b { min_b = u; best_edge = 1u32 }
+    if v <= min_b { min_b = v; best_edge = 2u32 }
+    if best_edge >= 3u32 {
+        return (.Admit, dv_to_v3(cn))
+    }
+    let cols = field.cols()
+    let rows = field.rows()
+    let has_nbr = false
+    let ncx = cx
+    let ncz = cz
+    let nhalf = 0u32
+    let (pa, pb) = match best_edge {
+        0u32 => (p0, p1),
+        1u32 => (p1, p2),
+        _ => (p2, p0),
+    }
+    if tri_half == 0u32 {
+        // (va, vd, vb): e0=(va,vd) -> left cell half1; e1=(vd,vb) -> same cell half1; e2=(vb,va) -> top cell half1.
+        match best_edge {
+            0u32 => if cx > 0u32 { has_nbr = true; ncx = cx - 1u32; ncz = cz; nhalf = 1u32 },
+            1u32 => { has_nbr = true; ncx = cx; ncz = cz; nhalf = 1u32 },
+            _ => if cz > 0u32 { has_nbr = true; ncx = cx; ncz = cz - 1u32; nhalf = 1u32 },
+        }
+    } else {
+        // (vb, vd, ve): e0=(vb,vd) -> same cell half0; e1=(vd,ve) -> bottom cell half0; e2=(ve,vb) -> right cell half0.
+        match best_edge {
+            0u32 => { has_nbr = true; ncx = cx; ncz = cz; nhalf = 0u32 },
+            1u32 => if cz + 2u32 < rows { has_nbr = true; ncx = cx; ncz = cz + 1u32; nhalf = 0u32 },
+            _ => if cx + 2u32 < cols { has_nbr = true; ncx = cx + 1u32; ncz = cz; nhalf = 0u32 },
+        }
+    }
+    if !has_nbr {
+        return (.Admit, dv_to_v3(cn))
+    }
+    let (ok1, n1, _, _, _) = hf_tri_normal_f64(field, ncx, ncz, nhalf)
+    if !ok1 {
+        return (.Admit, dv_to_v3(cn))
+    }
+    let ed = dv_norm_or(dv_sub(pb, pa), dv(1.0, 0.0, 0.0))
+    let in1 = dv_cross(ed, n1)
+    let cos_a = dv_dot(n0, n1)
+    let conv_sin = dv_dot(in1, n0)
+    let flags = if cos_a > 0.0 && std.f64.abs(conv_sin) <= NEIGHBOR_TOLERANCE {
+        TRI_EDGE_FLAG_FLAT
+    } else if conv_sin > NEIGHBOR_TOLERANCE {
+        TRI_EDGE_FLAG_CONCAVE
+    } else {
+        TRI_EDGE_FLAG_CONVEX
+    }
+    eval_edge_voronoi_ghost(cn, n0, n1, ed, flags, dv_dot(cn, n0) < -0.05)
+}
+
+// ---------------------------------------------------------------------------
+// Paired-Child Dynamic BVH (`0 checked` proved traversal kernel #64)
+// ---------------------------------------------------------------------------
+
+/// Contiguous paired-child dynamic BVH node (`40 B`, `Copy`).
+/// Internal nodes store their two children contiguously at `[child_or_slot, child_or_slot + 1]`.
+/// Leaf nodes set `DYN_BVH_LEAF` in `flags` and store the collider slot index in `child_or_slot`.
+@derive(Copy)
+pub struct DynBvhNode3D {
+    pub min: math.Vec3
+    pub max: math.Vec3
+    pub parent: u32
+    pub child_or_slot: u32
+    pub flags: u32
+}
+
+priv fn empty_dyn_bvh_node() -> DynBvhNode3D {
+    DynBvhNode3D {
+        min: math.Vec3.ZERO,
+        max: math.Vec3.ZERO,
+        parent: DYN_BVH_NONE,
+        child_or_slot: DYN_BVH_NONE,
+        flags: 0u32,
+    }
+}
+
+/// Flat iterative paired-child dynamic BVH AABB-overlap traversal (`0 checked` proved kernel #64).
+pub fn collision3d_dyn_bvh_aabb_candidates(
+    nodes: [DynBvhNode3D],
+    root: u32,
+    q_min: math.Vec3,
+    q_max: math.Vec3,
+    mut out_slots: [u32],
+) -> u64 {
+    let n_len = nodes.len()
+    let o_len = out_slots.len()
+    let r_idx = root.to_u64()
+    if n_len == 0u64 || o_len == 0u64 || root == DYN_BVH_NONE || r_idx >= n_len { return 0u64 }
+    if !q_min.is_finite() || !q_max.is_finite() || q_max.x < q_min.x || q_max.y < q_min.y || q_max.z < q_min.z {
+        return 0u64
+    }
+    let stack: [u32; 64] = [0u32; 64]
+    stack[0u64] = root
+    let sp: u64 = 1u64
+    let count: u64 = 0u64
+    while sp > 0u64 && sp <= COL3D_BVH_STACK_CAP && count < o_len {
+        sp = sp - 1u64
+        if sp >= 64u64 { break }
+        let ni = stack[sp].to_u64()
+        if ni >= n_len { continue }
+        let node = nodes[ni]
+        if node.max.x < q_min.x || node.min.x > q_max.x
+            || node.max.y < q_min.y || node.min.y > q_max.y
+            || node.max.z < q_min.z || node.min.z > q_max.z
+        {
+            continue
+        }
+        if (node.flags & DYN_BVH_LEAF) != 0u32 {
+            out_slots[count] = node.child_or_slot
+            count = count + 1u64
+        } else {
+            let pair = node.child_or_slot.to_u64()
+            if pair > 0u64 && pair + 1u64 < n_len && sp + 2u64 <= COL3D_BVH_STACK_CAP {
+                stack[sp] = (pair + 1u64).to_u32()
+                stack[sp + 1u64] = pair.to_u32()
+                sp = sp + 2u64
+            }
+        }
+    }
+    count
+}
+
+@derive(Copy)
+priv struct DynBvhRebuildItem3D {
+    slot: u32
+    min: math.Vec3
+    max: math.Vec3
+}
+
+/// Paired-child dynamic BVH with fat-AABB hysteresis and incremental rebuilds.
+pub struct DynamicBvh3D {
+    pub nodes: Vec<DynBvhNode3D>
+    pub slot_to_leaf: Vec<u32>
+    pub free_pairs: Vec<u32>
+    pub root: u32
+    pub leaf_count: u64
+    pub dirty_leaves: u64
+    pub fat_margin: f32
+    pub disp_mult: f32
+    rebuild_items: Vec<DynBvhRebuildItem3D>
+}
+
+pub fn DynamicBvh3D.new(max_slots: u64) -> DynamicBvh3D {
+    let cap = if max_slots < 16u64 { 16u64 } else { max_slots }
+    DynamicBvh3D {
+        nodes: Vec.with_capacity(cap * 2u64 + 1u64),
+        slot_to_leaf: Vec.filled(cap, DYN_BVH_NONE),
+        free_pairs: Vec.with_capacity(cap),
+        root: DYN_BVH_NONE,
+        leaf_count: 0u64,
+        dirty_leaves: 0u64,
+        fat_margin: 0.08f32,
+        disp_mult: 2.0f32,
+        rebuild_items: Vec.with_capacity(cap),
+    }
+}
+
+pub fn DynamicBvh3D.clear(mut tree: DynamicBvh3D) {
+    tree.nodes.clear()
+    for elem in mut tree.slot_to_leaf {
+        elem = DYN_BVH_NONE
+    }
+    tree.free_pairs.clear()
+    tree.root = DYN_BVH_NONE
+    tree.leaf_count = 0u64
+    tree.dirty_leaves = 0u64
+}
+
+priv fn dyn_aabb_area(mn: math.Vec3, mx: math.Vec3) -> f32 {
+    let dx = std.f32.max(0.0f32, mx.x - mn.x)
+    let dy = std.f32.max(0.0f32, mx.y - mn.y)
+    let dz = std.f32.max(0.0f32, mx.z - mn.z)
+    2.0f32 * (dx * dy + dy * dz + dz * dx)
+}
+
+priv fn dyn_aabb_union(a_min: math.Vec3, a_max: math.Vec3, b_min: math.Vec3, b_max: math.Vec3) -> (math.Vec3, math.Vec3) {
+    (
+        math.Vec3.new(std.f32.min(a_min.x, b_min.x), std.f32.min(a_min.y, b_min.y), std.f32.min(a_min.z, b_min.z)),
+        math.Vec3.new(std.f32.max(a_max.x, b_max.x), std.f32.max(a_max.y, b_max.y), std.f32.max(a_max.z, b_max.z)),
+    )
+}
+
+priv fn dyn_alloc_pair(mut tree: DynamicBvh3D) -> u32 {
+    if tree.free_pairs.len() > 0u64 {
+        let p = try { tree.free_pairs.pop()? } catch { std.NotFound => 0u32 }
+        if p > 0u32 && (p.to_u64() + 1u64) < tree.nodes.len() {
+            tree.nodes[p.to_u64()] = empty_dyn_bvh_node()
+            tree.nodes[p.to_u64() + 1u64] = empty_dyn_bvh_node()
+            return p
+        }
+    }
+    let idx = tree.nodes.len().to_u32()
+    tree.nodes.push(empty_dyn_bvh_node())
+    tree.nodes.push(empty_dyn_bvh_node())
+    idx
+}
+
+priv fn dyn_refit_up(mut tree: DynamicBvh3D, start: u32) {
+    let cur = start
+    let guard = 0u64
+    let max_g = tree.nodes.len() + 4u64
+    while cur != DYN_BVH_NONE && cur.to_u64() < tree.nodes.len() && guard < max_g {
+        guard = guard + 1u64
+        let ci = cur.to_u64()
+        if (tree.nodes[ci].flags & DYN_BVH_LEAF) == 0u32 {
+            let p = tree.nodes[ci].child_or_slot.to_u64()
+            if p > 0u64 && p + 1u64 < tree.nodes.len() {
+                let (umn, umx) = dyn_aabb_union(
+                    tree.nodes[p].min, tree.nodes[p].max,
+                    tree.nodes[p + 1u64].min, tree.nodes[p + 1u64].max,
+                )
+                tree.nodes[ci].min = umn
+                tree.nodes[ci].max = umx
+            }
+        }
+        cur = tree.nodes[ci].parent
+    }
+}
+
+priv fn dyn_insert_fat(mut tree: DynamicBvh3D, slot: u32, fat_min: math.Vec3, fat_max: math.Vec3, moved_flag: u32) {
+    let si = slot.to_u64()
+    if tree.slot_to_leaf.len() <= si {
+        let extra = (si + 1u64) - tree.slot_to_leaf.len()
+        tree.slot_to_leaf.reserve(extra)
+        for _k in 0..extra {
+            tree.slot_to_leaf.push(DYN_BVH_NONE)
+        }
+    }
+    if tree.root == DYN_BVH_NONE {
+        if tree.nodes.len() == 0u64 {
+            tree.nodes.push(empty_dyn_bvh_node())
+        }
+        tree.nodes[0u64] = DynBvhNode3D {
+            min: fat_min,
+            max: fat_max,
+            parent: DYN_BVH_NONE,
+            child_or_slot: slot,
+            flags: DYN_BVH_LEAF | moved_flag,
+        }
+        tree.root = 0u32
+        tree.slot_to_leaf[si] = 0u32
+        tree.leaf_count = 1u64
+        return
+    }
+    // Greedy SAH descent to pick the best sibling node.
+    let sib = tree.root
+    let new_area = dyn_aabb_area(fat_min, fat_max)
+    let guard = 0u64
+    let max_g = tree.nodes.len() + 4u64
+    while sib != DYN_BVH_NONE && sib.to_u64() < tree.nodes.len() && guard < max_g {
+        guard = guard + 1u64
+        let ni = sib.to_u64()
+        if (tree.nodes[ni].flags & DYN_BVH_LEAF) != 0u32 { break }
+        let p = tree.nodes[ni].child_or_slot.to_u64()
+        if p == 0u64 || p + 1u64 >= tree.nodes.len() { break }
+        let cur_area = dyn_aabb_area(tree.nodes[ni].min, tree.nodes[ni].max)
+        let (cmn, cmx) = dyn_aabb_union(tree.nodes[ni].min, tree.nodes[ni].max, fat_min, fat_max)
+        let comb_area = dyn_aabb_area(cmn, cmx)
+        let cost_here = 2.0f32 * comb_area
+        let inherit = 2.0f32 * (comb_area - cur_area)
+        let (lmn, lmx) = dyn_aabb_union(tree.nodes[p].min, tree.nodes[p].max, fat_min, fat_max)
+        let l_old = dyn_aabb_area(tree.nodes[p].min, tree.nodes[p].max)
+        let cost_l = dyn_aabb_area(lmn, lmx) + inherit - (if (tree.nodes[p].flags & DYN_BVH_LEAF) != 0u32 { 0.0f32 } else { l_old })
+        let (rmn, rmx) = dyn_aabb_union(tree.nodes[p + 1u64].min, tree.nodes[p + 1u64].max, fat_min, fat_max)
+        let r_old = dyn_aabb_area(tree.nodes[p + 1u64].min, tree.nodes[p + 1u64].max)
+        let cost_r = dyn_aabb_area(rmn, rmx) + inherit - (if (tree.nodes[p + 1u64].flags & DYN_BVH_LEAF) != 0u32 { 0.0f32 } else { r_old })
+        if cost_here < cost_l && cost_here < cost_r {
+            let _ = new_area
+            break
+        }
+        sib = if cost_l <= cost_r { p.to_u32() } else { (p + 1u64).to_u32() }
+    }
+    let sib_i = sib.to_u64()
+    if sib_i >= tree.nodes.len() { return }
+    let old_sib = tree.nodes[sib_i]
+    let pair = dyn_alloc_pair(mut tree)
+    let c0 = pair.to_u64()
+    let c1 = c0 + 1u64
+    tree.nodes[c0] = DynBvhNode3D {
+        min: old_sib.min,
+        max: old_sib.max,
+        parent: sib,
+        child_or_slot: old_sib.child_or_slot,
+        flags: old_sib.flags,
+    }
+    if (old_sib.flags & DYN_BVH_LEAF) != 0u32 {
+        let os = old_sib.child_or_slot.to_u64()
+        if os < tree.slot_to_leaf.len() {
+            tree.slot_to_leaf[os] = pair
+        }
+    } else {
+        let gp = old_sib.child_or_slot.to_u64()
+        if gp > 0u64 && gp + 1u64 < tree.nodes.len() {
+            tree.nodes[gp].parent = pair
+            tree.nodes[gp + 1u64].parent = pair
+        }
+    }
+    tree.nodes[c1] = DynBvhNode3D {
+        min: fat_min,
+        max: fat_max,
+        parent: sib,
+        child_or_slot: slot,
+        flags: DYN_BVH_LEAF | moved_flag,
+    }
+    tree.slot_to_leaf[si] = c1.to_u32()
+    let (pmn, pmx) = dyn_aabb_union(old_sib.min, old_sib.max, fat_min, fat_max)
+    tree.nodes[sib_i] = DynBvhNode3D {
+        min: pmn,
+        max: pmx,
+        parent: old_sib.parent,
+        child_or_slot: pair,
+        flags: 0u32,
+    }
+    tree.leaf_count = tree.leaf_count + 1u64
+    if old_sib.parent != DYN_BVH_NONE {
+        dyn_refit_up(mut tree, old_sib.parent)
+    }
+}
+
+pub fn DynamicBvh3D.insert_leaf(mut tree: DynamicBvh3D, slot: u32, tight_min: math.Vec3, tight_max: math.Vec3) {
+    let si = slot.to_u64()
+    if si < tree.slot_to_leaf.len() && tree.slot_to_leaf[si] != DYN_BVH_NONE {
+        let _ = tree.move_leaf(slot, tight_min, tight_max, math.Vec3.ZERO)
+        return
+    }
+    let m = tree.fat_margin
+    let fmin = math.Vec3.new(tight_min.x - m, tight_min.y - m, tight_min.z - m)
+    let fmax = math.Vec3.new(tight_max.x + m, tight_max.y + m, tight_max.z + m)
+    dyn_insert_fat(mut tree, slot, fmin, fmax, 0u32)
+}
+
+pub fn DynamicBvh3D.remove_leaf(mut tree: DynamicBvh3D, slot: u32) -> bool {
+    let si = slot.to_u64()
+    if si >= tree.slot_to_leaf.len() { return false }
+    let leaf = tree.slot_to_leaf[si]
+    if leaf == DYN_BVH_NONE || leaf.to_u64() >= tree.nodes.len() { return false }
+    tree.slot_to_leaf[si] = DYN_BVH_NONE
+    if leaf == tree.root {
+        tree.root = DYN_BVH_NONE
+        tree.leaf_count = 0u64
+        tree.dirty_leaves = 0u64
+        tree.nodes.clear()
+        tree.free_pairs.clear()
+        return true
+    }
+    let li = leaf.to_u64()
+    let par = tree.nodes[li].parent
+    let pair = if (leaf & 1u32) == 1u32 { leaf } else { leaf - 1u32 }
+    let sib = if (leaf & 1u32) == 1u32 { leaf + 1u32 } else { leaf - 1u32 }
+    let pi = par.to_u64()
+    let sbi = sib.to_u64()
+    if pi >= tree.nodes.len() || sbi >= tree.nodes.len() { return false }
+    let sib_node = tree.nodes[sbi]
+    let grand = tree.nodes[pi].parent
+    tree.nodes[pi] = DynBvhNode3D {
+        min: sib_node.min,
+        max: sib_node.max,
+        parent: grand,
+        child_or_slot: sib_node.child_or_slot,
+        flags: sib_node.flags,
+    }
+    if (sib_node.flags & DYN_BVH_LEAF) != 0u32 {
+        let ss = sib_node.child_or_slot.to_u64()
+        if ss < tree.slot_to_leaf.len() {
+            tree.slot_to_leaf[ss] = par
+        }
+    } else {
+        let gp = sib_node.child_or_slot.to_u64()
+        if gp > 0u64 && gp + 1u64 < tree.nodes.len() {
+            tree.nodes[gp].parent = par
+            tree.nodes[gp + 1u64].parent = par
+        }
+    }
+    tree.free_pairs.push(pair)
+    if tree.leaf_count > 0u64 { tree.leaf_count = tree.leaf_count - 1u64 }
+    if grand != DYN_BVH_NONE {
+        dyn_refit_up(mut tree, grand)
+    }
+    true
+}
+
+pub fn DynamicBvh3D.move_leaf(
+    mut tree: DynamicBvh3D,
+    slot: u32,
+    tight_min: math.Vec3,
+    tight_max: math.Vec3,
+    disp: math.Vec3,
+) -> bool {
+    let si = slot.to_u64()
+    if si >= tree.slot_to_leaf.len() || tree.slot_to_leaf[si] == DYN_BVH_NONE {
+        tree.insert_leaf(slot, tight_min, tight_max)
+        return true
+    }
+    let li = tree.slot_to_leaf[si].to_u64()
+    if li >= tree.nodes.len() { return false }
+    let cur = tree.nodes[li]
+    if tight_min.x >= cur.min.x && tight_min.y >= cur.min.y && tight_min.z >= cur.min.z
+        && tight_max.x <= cur.max.x && tight_max.y <= cur.max.y && tight_max.z <= cur.max.z
+    {
+        return false
+    }
+    let _ = tree.remove_leaf(slot)
+    let m = tree.fat_margin
+    let fmin = math.Vec3.new(tight_min.x - m, tight_min.y - m, tight_min.z - m)
+    let fmax = math.Vec3.new(tight_max.x + m, tight_max.y + m, tight_max.z + m)
+    let dx = if std.f32.is_finite(disp.x) { disp.x * tree.disp_mult } else { 0.0f32 }
+    let dy = if std.f32.is_finite(disp.y) { disp.y * tree.disp_mult } else { 0.0f32 }
+    let dz = if std.f32.is_finite(disp.z) { disp.z * tree.disp_mult } else { 0.0f32 }
+    if dx < 0.0f32 { fmin.x = fmin.x + dx } else { fmax.x = fmax.x + dx }
+    if dy < 0.0f32 { fmin.y = fmin.y + dy } else { fmax.y = fmax.y + dy }
+    if dz < 0.0f32 { fmin.z = fmin.z + dz } else { fmax.z = fmax.z + dz }
+    dyn_insert_fat(mut tree, slot, fmin, fmax, DYN_BVH_MOVED)
+    tree.dirty_leaves = tree.dirty_leaves + 1u64
+    true
+}
+
+priv fn dyn_item_center_axis(it: DynBvhRebuildItem3D, axis: u32) -> f32 {
+    match axis {
+        0u32 => (it.min.x + it.max.x) * 0.5f32,
+        1u32 => (it.min.y + it.max.y) * 0.5f32,
+        _ => (it.min.z + it.max.z) * 0.5f32,
+    }
+}
+
+/// Rebuilds a balanced contiguous paired-child tree from all live fat leaves when dirty ratio is high.
+pub fn DynamicBvh3D.rebuild_moved(mut tree: DynamicBvh3D) {
+    if tree.leaf_count < 4u64 || (tree.dirty_leaves * 4u64 < tree.leaf_count && tree.dirty_leaves < 16u64) {
+        return
+    }
+    tree.rebuild_items.clear()
+    for i in 0..tree.nodes.len() {
+        let nd = tree.nodes[i]
+        if (nd.flags & DYN_BVH_LEAF) != 0u32 {
+            let s = nd.child_or_slot
+            if s.to_u64() < tree.slot_to_leaf.len() && tree.slot_to_leaf[s.to_u64()] == i.to_u32() {
+                tree.rebuild_items.push(DynBvhRebuildItem3D { slot: s, min: nd.min, max: nd.max })
+            }
+        }
+    }
+    let n = tree.rebuild_items.len()
+    if n == 0u64 {
+        tree.clear()
+        return
+    }
+    tree.nodes.clear()
+    tree.free_pairs.clear()
+    tree.nodes.push(empty_dyn_bvh_node())
+    for elem in mut tree.slot_to_leaf {
+        elem = DYN_BVH_NONE
+    }
+    let st_node: [u32; 64] = [0u32; 64]
+    let st_s: [u32; 64] = [0u32; 64]
+    let st_e: [u32; 64] = [0u32; 64]
+    let st_par: [u32; 64] = [DYN_BVH_NONE; 64]
+    st_node[0u64] = 0u32
+    st_s[0u64] = 0u32
+    st_e[0u64] = n.to_u32()
+    st_par[0u64] = DYN_BVH_NONE
+    let sp = 1u64
+    while sp > 0u64 {
+        sp = sp - 1u64
+        let ni = st_node[sp].to_u64()
+        let s = st_s[sp].to_u64()
+        let e = st_e[sp].to_u64()
+        let par = st_par[sp]
+        let cnt = e - s
+        if cnt == 1u64 {
+            let it = tree.rebuild_items[s]
+            tree.nodes[ni] = DynBvhNode3D {
+                min: it.min,
+                max: it.max,
+                parent: par,
+                child_or_slot: it.slot,
+                flags: DYN_BVH_LEAF,
+            }
+            if it.slot.to_u64() < tree.slot_to_leaf.len() {
+                tree.slot_to_leaf[it.slot.to_u64()] = ni.to_u32()
+            }
+            continue
+        }
+        let bmin = tree.rebuild_items[s].min
+        let bmax = tree.rebuild_items[s].max
+        let c0 = dyn_item_center_axis(tree.rebuild_items[s], 0u32)
+        let c1 = dyn_item_center_axis(tree.rebuild_items[s], 1u32)
+        let c2 = dyn_item_center_axis(tree.rebuild_items[s], 2u32)
+        let cmin = math.Vec3.new(c0, c1, c2)
+        let cmax = cmin
+        for k in (s + 1u64)..e {
+            let it = tree.rebuild_items[k]
+            let (umn, umx) = dyn_aabb_union(bmin, bmax, it.min, it.max)
+            bmin = umn; bmax = umx
+            let cx = (it.min.x + it.max.x) * 0.5f32
+            let cy = (it.min.y + it.max.y) * 0.5f32
+            let cz = (it.min.z + it.max.z) * 0.5f32
+            cmin = math.Vec3.new(std.f32.min(cmin.x, cx), std.f32.min(cmin.y, cy), std.f32.min(cmin.z, cz))
+            cmax = math.Vec3.new(std.f32.max(cmax.x, cx), std.f32.max(cmax.y, cy), std.f32.max(cmax.z, cz))
+        }
+        let ex = cmax.x - cmin.x
+        let ey = cmax.y - cmin.y
+        let ez = cmax.z - cmin.z
+        let axis = if ex >= ey && ex >= ez { 0u32 } else if ey >= ez { 1u32 } else { 2u32 }
+        let mid_val = match axis { 0u32 => (cmin.x + cmax.x) * 0.5f32, 1u32 => (cmin.y + cmax.y) * 0.5f32, _ => (cmin.z + cmax.z) * 0.5f32 }
+        let li = s
+        let ri = e
+        while li < ri {
+            if dyn_item_center_axis(tree.rebuild_items[li], axis) < mid_val {
+                li = li + 1u64
+            } else {
+                ri = ri - 1u64
+                let tmp = tree.rebuild_items[li]
+                tree.rebuild_items[li] = tree.rebuild_items[ri]
+                tree.rebuild_items[ri] = tmp
+            }
+        }
+        let mid = if li == s || li == e { s + cnt / 2u64 } else { li }
+        let pair = tree.nodes.len().to_u32()
+        tree.nodes.push(empty_dyn_bvh_node())
+        tree.nodes.push(empty_dyn_bvh_node())
+        tree.nodes[ni] = DynBvhNode3D {
+            min: bmin,
+            max: bmax,
+            parent: par,
+            child_or_slot: pair,
+            flags: 0u32,
+        }
+        if sp + 2u64 <= 64u64 {
+            st_node[sp] = pair + 1u32; st_s[sp] = mid.to_u32(); st_e[sp] = e.to_u32(); st_par[sp] = ni.to_u32(); sp = sp + 1u64
+            st_node[sp] = pair; st_s[sp] = s.to_u32(); st_e[sp] = mid.to_u32(); st_par[sp] = ni.to_u32(); sp = sp + 1u64
+        } else {
+            // Unlikely >64 depth guard: collapse children into leaf-safe bounds without losing items.
+            let it0 = tree.rebuild_items[s]
+            tree.nodes[pair.to_u64()] = DynBvhNode3D { min: bmin, max: bmax, parent: ni.to_u32(), child_or_slot: it0.slot, flags: DYN_BVH_LEAF }
+            if it0.slot.to_u64() < tree.slot_to_leaf.len() { tree.slot_to_leaf[it0.slot.to_u64()] = pair }
+        }
+    }
+    tree.root = 0u32
+    tree.leaf_count = n
+    tree.dirty_leaves = 0u64
+}
+
 priv struct ColTriMeshSlot {
     alive: bool
     gen: u32
     bvh: Bvh3D
+    neighbors: TriMeshNeighbors3D
 }
 
 priv struct ColHeightfieldSlot {
@@ -790,6 +1899,7 @@ pub struct CollisionWorld3D {
     build_items: Vec<u32>
     dyn_entries: Vec<ColAabbEntry3D>
     dyn_count: u64
+    dyn_bvh: DynamicBvh3D
     pair_scratch: Vec<u64>
     cand_scratch: Vec<u32>
     prev_sensors: Vec<SensorPair3D>
@@ -832,6 +1942,7 @@ pub fn CollisionWorld3D.new(max_colliders: u64) -> CollisionWorld3D {
         build_items: Vec.with_capacity(cap),
         dyn_entries: Vec.with_capacity(cap),
         dyn_count: 0u64,
+        dyn_bvh: DynamicBvh3D.new(cap),
         pair_scratch: Vec.filled(cap * 4u64 + 16u64, 0u64),
         cand_scratch: Vec.filled(cap + 16u64, 0u32),
         prev_sensors: Vec.with_capacity(256u64),
@@ -869,6 +1980,7 @@ pub fn CollisionWorld3D.clear(mut w: CollisionWorld3D) {
     w.static_slot_ids.clear()
     w.dyn_entries.clear()
     w.dyn_count = 0u64
+    w.dyn_bvh.clear()
     w.prev_sensors.clear()
     w.cur_sensors.clear()
     w.sensor_events.clear()
@@ -991,11 +2103,13 @@ pub fn CollisionWorld3D.register_trimesh(mut w: CollisionWorld3D, move bvh: Bvh3
     }
     if reused < w.trimeshes.len() {
         let ng = if w.trimeshes[reused].gen == 0u32 || w.trimeshes[reused].gen == 4294967295u32 { 1u32 } else { w.trimeshes[reused].gen + 1u32 }
-        w.trimeshes[reused] = ColTriMeshSlot { alive: true, gen: ng, bvh }
+        let neighbors = build_trimesh_neighbors(bvh)
+        w.trimeshes[reused] = ColTriMeshSlot { alive: true, gen: ng, bvh, neighbors }
         TriMesh3DId { id: reused.to_u32(), gen: ng }
     } else {
         let idx = w.trimeshes.len().to_u32()
-        w.trimeshes.push(ColTriMeshSlot { alive: true, gen: 1u32, bvh })
+        let neighbors = build_trimesh_neighbors(bvh)
+        w.trimeshes.push(ColTriMeshSlot { alive: true, gen: 1u32, bvh, neighbors })
         TriMesh3DId { id: idx, gen: 1u32 }
     }
 }
@@ -1022,6 +2136,7 @@ pub fn CollisionWorld3D.unregister_trimesh(mut w: CollisionWorld3D, id: TriMesh3
     let empty_pos: [math.Vec3; 0] = []
     let empty_idx: [u32; 0] = []
     w.trimeshes[ti].bvh = Bvh3D.build_triangles(empty_pos, empty_idx)
+    w.trimeshes[ti].neighbors = TriMeshNeighbors3D.empty()
     true
 }
 
@@ -1270,7 +2385,14 @@ pub fn CollisionWorld3D.spawn(mut w: CollisionWorld3D, def: Collider3DDef) -> Co
         aabb_max: mx,
     }
     w.live_count = w.live_count + 1u64
-    if def.motion == .Static { w.static_dirty = true } else { w.dyn_dirty = true }
+    if def.motion == .Static {
+        w.static_dirty = true
+    } else {
+        w.dyn_dirty = true
+        if !def.filter.is_disabled() {
+            w.dyn_bvh.insert_leaf(idx, mn, mx)
+        }
+    }
     Collider3DId { id: idx, gen: ng }
 }
 
@@ -1290,7 +2412,12 @@ pub fn CollisionWorld3D.despawn(mut w: CollisionWorld3D, id: Collider3DId) -> bo
             let _ = w.unregister_hull(hull)
         }
     }
-    if was_static { w.static_dirty = true } else { w.dyn_dirty = true }
+    if was_static {
+        w.static_dirty = true
+    } else {
+        w.dyn_dirty = true
+        let _ = w.dyn_bvh.remove_leaf(id.id)
+    }
     true
 }
 
@@ -1300,11 +2427,19 @@ pub fn CollisionWorld3D.set_transform(mut w: CollisionWorld3D, id: Collider3DId,
     let nrot = rot.normalize_or_identity()
     let (mn, mx) = collider_world_aabb_calc(w, w.slots[si].shape, pos, nrot)
     if !mn.is_finite() || !mx.is_finite() { return false }
+    let prev_pos = w.slots[si].pos
     w.slots[si].pos = pos
     w.slots[si].rot = nrot
     w.slots[si].aabb_min = mn
     w.slots[si].aabb_max = mx
-    if w.slots[si].motion == .Static { w.static_dirty = true } else { w.dyn_dirty = true }
+    if w.slots[si].motion == .Static {
+        w.static_dirty = true
+    } else {
+        w.dyn_dirty = true
+        if !w.slots[si].filter.is_disabled() {
+            let _ = w.dyn_bvh.move_leaf(id.id, mn, mx, pos.sub(prev_pos))
+        }
+    }
     true
 }
 
@@ -1312,7 +2447,14 @@ pub fn CollisionWorld3D.set_filter(mut w: CollisionWorld3D, id: Collider3DId, fi
     if !w.is_alive(id) { return false }
     let si = id.id.to_u64()
     w.slots[si].filter = filter
-    if w.slots[si].motion != .Static { w.dyn_dirty = true }
+    if w.slots[si].motion != .Static {
+        w.dyn_dirty = true
+        if filter.is_disabled() {
+            let _ = w.dyn_bvh.remove_leaf(id.id)
+        } else {
+            let _ = w.dyn_bvh.move_leaf(id.id, w.slots[si].aabb_min, w.slots[si].aabb_max, math.Vec3.ZERO)
+        }
+    }
     true
 }
 
@@ -1516,10 +2658,14 @@ pub fn CollisionWorld3D.sync_broadphase(mut w: CollisionWorld3D) {
                 max_z: s.aabb_max.z,
                 slot: i.to_u32(),
             })
+            let _ = w.dyn_bvh.move_leaf(i.to_u32(), s.aabb_min, s.aabb_max, math.Vec3.ZERO)
+        } else if i.to_u32().to_u64() < w.dyn_bvh.slot_to_leaf.len() && w.dyn_bvh.slot_to_leaf[i] != DYN_BVH_NONE {
+            let _ = w.dyn_bvh.remove_leaf(i.to_u32())
         }
     }
     w.dyn_count = w.dyn_entries.len()
     sort_col_entries_x(mut w.dyn_entries, w.dyn_count)
+    w.dyn_bvh.rebuild_moved()
     w.dyn_dirty = false
 }
 
@@ -1717,13 +2863,25 @@ priv fn subshape_vs_heightfield(
                 let ve = math.Vec3.new(x1, h11, z1)
                 let t0: [math.Vec3; 3] = [va, vd, vb]
                 let c0 = gjk_epa_prims(prim_a, verts_a, tri_prim, t0)
-                if c0.hit && (!best.hit || c0.penetration > best.penetration) {
-                    best = c0; best_tri = cx + cz * 65536u32
+                if c0.hit {
+                    let (gv0, gn0_t2b) = filter_heightfield_contact_ghost(field, cx, cz, 0u32, c0.point, c0.normal.neg())
+                    if gv0 != .Skip && gv0 != .Drop {
+                        let f0 = GjkContact3D { hit: true, normal: gn0_t2b.neg(), point_a: c0.point_a, point_b: c0.point_b, point: c0.point, penetration: c0.penetration }
+                        if !best.hit || f0.penetration > best.penetration {
+                            best = f0; best_tri = cx + cz * 65536u32
+                        }
+                    }
                 }
                 let t1: [math.Vec3; 3] = [vb, vd, ve]
                 let c1 = gjk_epa_prims(prim_a, verts_a, tri_prim, t1)
-                if c1.hit && (!best.hit || c1.penetration > best.penetration) {
-                    best = c1; best_tri = cx + cz * 65536u32
+                if c1.hit {
+                    let (gv1, gn1_t2b) = filter_heightfield_contact_ghost(field, cx, cz, 1u32, c1.point, c1.normal.neg())
+                    if gv1 != .Skip && gv1 != .Drop {
+                        let f1 = GjkContact3D { hit: true, normal: gn1_t2b.neg(), point_a: c1.point_a, point_b: c1.point_b, point: c1.point, penetration: c1.penetration }
+                        if !best.hit || f1.penetration > best.penetration {
+                            best = f1; best_tri = cx + cz * 65536u32
+                        }
+                    }
                 }
             }
             cx = cx + 1u32
@@ -1759,6 +2917,7 @@ priv fn subshape_vs_trimesh(
     pa: math.Vec3,
     qa: math.Quat,
     bvh: view Bvh3D,
+    neighbors: view TriMeshNeighbors3D,
     tm_pos: math.Vec3,
     tm_rot: math.Quat,
 ) -> (GjkContact3D, u32) {
@@ -1815,9 +2974,15 @@ priv fn subshape_vs_trimesh(
                         gjk_epa_prims(prim_a, verts_a, tri_prim, tri_v)
                     },
                 }
-                if c.hit && (!best.hit || c.penetration > best.penetration) {
-                    best = c
-                    best_tri = tri_i.to_u32()
+                if c.hit {
+                    let (gv, gn_t2b) = filter_trimesh_contact_ghost(bvh, neighbors, tri_i.to_u32(), c.point, c.normal.neg())
+                    if gv != .Skip && gv != .Drop {
+                        let cf = GjkContact3D { hit: true, normal: gn_t2b.neg(), point_a: c.point_a, point_b: c.point_b, point: c.point, penetration: c.penetration }
+                        if !best.hit || cf.penetration > best.penetration {
+                            best = cf
+                            best_tri = tri_i.to_u32()
+                        }
+                    }
                 }
             }
         } else {
@@ -1853,7 +3018,8 @@ priv fn subshape_vs_collider(
         .Capsule { radius, half_height } => (subshape_subshape_contact(w, sa, pa, qa, .Capsule { radius, half_height }, slot.pos, slot.rot), slot.surface, 0u32),
         .ConvexHull { hull } => (subshape_subshape_contact(w, sa, pa, qa, .ConvexHull { hull }, slot.pos, slot.rot), slot.surface, 0u32),
         .TriMesh { mesh } => if w.is_trimesh_valid(mesh) {
-            let (c, ti) = subshape_vs_trimesh(w, sa, pa, qa, w.trimeshes[mesh.id.to_u64()].bvh, slot.pos, slot.rot)
+            let tm_slot = w.trimeshes[mesh.id.to_u64()]
+            let (c, ti) = subshape_vs_trimesh(w, sa, pa, qa, tm_slot.bvh, tm_slot.neighbors, slot.pos, slot.rot)
             (c, slot.surface, ti)
         } else { (GjkContact3D.MISS, slot.surface, 0u32) },
         .Heightfield { field } => if w.is_heightfield_valid(field) {
@@ -2410,8 +3576,35 @@ pub fn CollisionWorld3D.trace_ray(
         }
     }
 
-    // Dynamic/Kinematic colliders (decoupled dyn_dirty check!).
-    if !w.dyn_dirty {
+    // Dynamic/Kinematic colliders (paired-child dynamic BVH when synced!).
+    if !w.dyn_dirty && w.dyn_bvh.root != DYN_BVH_NONE && w.dyn_bvh.nodes.len() > 0u64 {
+        let d_stack: [u32; 64] = [0u32; 64]
+        d_stack[0u64] = w.dyn_bvh.root
+        let d_sp = 1u64
+        let d_len = w.dyn_bvh.nodes.len()
+        while d_sp > 0u64 && d_sp <= COL3D_BVH_STACK_CAP {
+            d_sp = d_sp - 1u64
+            let ni = d_stack[d_sp].to_u64()
+            if ni >= d_len { continue }
+            let node = w.dyn_bvh.nodes[ni]
+            let (eh, _, _) = col_ray_aabb_slab_f64(o64, ud, dv_from_v3(node.min), dv_from_v3(node.max), best)
+            if !eh { continue }
+            if (node.flags & DYN_BVH_LEAF) != 0u32 {
+                let si = node.child_or_slot.to_u64()
+                if si >= w.slots.len() || !slot_matches_qfilter(w.slots[si], si, qf) { continue }
+                let cand = ray_vs_slot(w, o64, ud, si, best)
+                if cand.hit && (!out.hit || cand.distance.to_f64() < best || (cand.distance.to_f64() == best && si < out.collider.id.to_u64())) {
+                    best = cand.distance.to_f64()
+                    out = cand
+                }
+            } else {
+                let pair = node.child_or_slot.to_u64()
+                if pair > 0u64 && pair + 1u64 < d_len && d_sp + 2u64 <= 64u64 {
+                    d_stack[d_sp] = (pair + 1u64).to_u32(); d_stack[d_sp + 1u64] = pair.to_u32(); d_sp = d_sp + 2u64
+                }
+            }
+        }
+    } else if !w.dyn_dirty {
         for i in 0..w.dyn_count {
             if i >= w.dyn_entries.len() { break }
             let e = w.dyn_entries[i]
@@ -2800,6 +3993,7 @@ priv fn sweep_subshape_vs_slot(
         .TriMesh { mesh } => {
             if !w.is_trimesh_valid(mesh) { return TraceResult3D.MISS }
             let bvh = w.trimeshes[mesh.id.to_u64()].bvh
+            let neighbors = w.trimeshes[mesh.id.to_u64()].neighbors
             if bvh.nodes.len() == 0u64 { return TraceResult3D.MISS }
             let tm_ax = dquat_axes(slot.rot)
             let tm_p64 = dv_from_v3(slot.pos)
@@ -2840,8 +4034,10 @@ priv fn sweep_subshape_vs_slot(
                         if i0 >= bvh.positions.len() || i1 >= bvh.positions.len() || i2 >= bvh.positions.len() { continue }
                         let tri_v: [math.Vec3; 3] = [bvh.positions[i0], bvh.positions[i1], bvh.positions[i2]]
                         if gjk_cast_prims_f64(prim_a, verts_a, ld, tri_prim, tri_v, nte, std.f64.min(t_max, best_t)) is .Some((t, n, pt)) {
-                            if t < best_t {
-                                best_t = t; best_n = n; best_pt = pt; best_ti = tri_i.to_u32(); any = true
+                            let (gv, gn3) = filter_trimesh_contact_ghost(bvh, neighbors, tri_i.to_u32(), dv_to_v3(pt), dv_to_v3(n))
+                            if gv != .Skip && gv != .Drop && t < best_t {
+                                let eff_n = if gv == .Snap { dv_from_v3(gn3) } else { n }
+                                best_t = t; best_n = eff_n; best_pt = pt; best_ti = tri_i.to_u32(); any = true
                             }
                         }
                     }
@@ -2918,11 +4114,19 @@ priv fn sweep_subshape_vs_slot(
                         let ve = math.Vec3.new(x1, h11, z1)
                         let t0: [math.Vec3; 3] = [va, vd, vb]
                         if gjk_cast_prims_f64(prim_a, verts_a, ld, tri_prim, t0, cte, std.f64.min(t_max, best_t)) is .Some((t, n, pt)) {
-                            if t < best_t { best_t = t; best_n = n; best_pt = pt; best_ti = cx + cz * 65536u32; any = true }
+                            let (gv, gn3) = filter_heightfield_contact_ghost(tf, cx, cz, 0u32, dv_to_v3(pt), dv_to_v3(n))
+                            if gv != .Skip && gv != .Drop && t < best_t {
+                                let eff_n = if gv == .Snap { dv_from_v3(gn3) } else { n }
+                                best_t = t; best_n = eff_n; best_pt = pt; best_ti = cx + cz * 65536u32; any = true
+                            }
                         }
                         let t1: [math.Vec3; 3] = [vb, vd, ve]
                         if gjk_cast_prims_f64(prim_a, verts_a, ld, tri_prim, t1, cte, std.f64.min(t_max, best_t)) is .Some((t, n, pt)) {
-                            if t < best_t { best_t = t; best_n = n; best_pt = pt; best_ti = cx + cz * 65536u32; any = true }
+                            let (gv, gn3) = filter_heightfield_contact_ghost(tf, cx, cz, 1u32, dv_to_v3(pt), dv_to_v3(n))
+                            if gv != .Skip && gv != .Drop && t < best_t {
+                                let eff_n = if gv == .Snap { dv_from_v3(gn3) } else { n }
+                                best_t = t; best_n = eff_n; best_pt = pt; best_ti = cx + cz * 65536u32; any = true
+                            }
                         }
                     }
                     cx = cx + 1u32
@@ -3051,7 +4255,36 @@ pub fn CollisionWorld3D.trace_hull(
 
     // Dynamic/Kinematic colliders with expanded slab pruning before narrowphase.
     if !(best.hit && best_frac == 0.0) {
-        if !w.dyn_dirty {
+        // Dynamic/Kinematic colliders with paired-child dynamic BVH pruning.
+        if !w.dyn_dirty && w.dyn_bvh.root != DYN_BVH_NONE && w.dyn_bvh.nodes.len() > 0u64 {
+            let d_stack: [u32; 64] = [0u32; 64]
+            d_stack[0u64] = w.dyn_bvh.root
+            let d_sp = 1u64
+            let d_len = w.dyn_bvh.nodes.len()
+            while d_sp > 0u64 && d_sp <= COL3D_BVH_STACK_CAP {
+                d_sp = d_sp - 1u64
+                let ni = d_stack[d_sp].to_u64()
+                if ni >= d_len { continue }
+                let node = w.dyn_bvh.nodes[ni]
+                let (sh, ste, stx) = col_ray_aabb_slab_f64(c0, d64, dv_sub(dv_from_v3(node.min), he), dv_add(dv_from_v3(node.max), he), best_frac)
+                if !sh { continue }
+                if (node.flags & DYN_BVH_LEAF) != 0u32 {
+                    let si = node.child_or_slot.to_u64()
+                    if si >= w.slots.len() || !slot_matches_qfilter(w.slots[si], si, qf) { continue }
+                    let cand = sweep_subshape_vs_slot(w, shape, start, nrot, delta, d64, len, si, ste, stx)
+                    if cand.hit && (!best.hit || cand.fraction.to_f64() < best_frac || (cand.fraction.to_f64() == best_frac && si < best.collider.id.to_u64())) {
+                        best = cand
+                        best_frac = cand.fraction.to_f64()
+                        if best_frac == 0.0 { break }
+                    }
+                } else {
+                    let pair = node.child_or_slot.to_u64()
+                    if pair > 0u64 && pair + 1u64 < d_len && d_sp + 2u64 <= 64u64 {
+                        d_stack[d_sp] = (pair + 1u64).to_u32(); d_stack[d_sp + 1u64] = pair.to_u32(); d_sp = d_sp + 2u64
+                    }
+                }
+            }
+        } else if !w.dyn_dirty {
             for i in 0..w.dyn_count {
                 if i >= w.dyn_entries.len() { break }
                 let e = w.dyn_entries[i]
@@ -3703,18 +4936,47 @@ pub fn CollisionWorld3D.overlap_aabb_into(
     }
 
     if count < out.len() {
-        if !w.dyn_dirty {
-            for i in 0..w.dyn_count {
-                if i >= w.dyn_entries.len() || count >= out.len() { break }
-                let si = w.dyn_entries[i].slot.to_u64()
+    if !w.dyn_dirty && w.dyn_bvh.root != DYN_BVH_NONE && w.dyn_bvh.nodes.len() > 0u64 {
+        let d_stack: [u32; 64] = [0u32; 64]
+        d_stack[0u64] = w.dyn_bvh.root
+        let d_sp = 1u64
+        let d_len = w.dyn_bvh.nodes.len()
+        while d_sp > 0u64 && d_sp <= COL3D_BVH_STACK_CAP {
+            d_sp = d_sp - 1u64
+            let ni = d_stack[d_sp].to_u64()
+            if ni >= d_len { continue }
+            let node = w.dyn_bvh.nodes[ni]
+            if node.max.x < q_min.x || node.min.x > q_max.x || node.max.y < q_min.y || node.min.y > q_max.y || node.max.z < q_min.z || node.min.z > q_max.z {
+                continue
+            }
+            if (node.flags & DYN_BVH_LEAF) != 0u32 {
+                if count >= out.len() { break }
+                let si = node.child_or_slot.to_u64()
                 if si >= w.slots.len() || !slot_matches_qfilter(w.slots[si], si, qf) { continue }
                 let s = w.slots[si]
                 if s.aabb_max.x >= q_min.x && s.aabb_min.x <= q_max.x && s.aabb_max.y >= q_min.y && s.aabb_min.y <= q_max.y && s.aabb_max.z >= q_min.z && s.aabb_min.z <= q_max.z {
                     out[count] = Collider3DId { id: si.to_u32(), gen: s.gen }
                     count = count + 1u64
                 }
+            } else {
+                let pair = node.child_or_slot.to_u64()
+                if pair > 0u64 && pair + 1u64 < d_len && d_sp + 2u64 <= 64u64 {
+                    d_stack[d_sp] = (pair + 1u64).to_u32(); d_stack[d_sp + 1u64] = pair.to_u32(); d_sp = d_sp + 2u64
+                }
             }
-        } else {
+        }
+    } else if !w.dyn_dirty {
+        for i in 0..w.dyn_count {
+            if i >= w.dyn_entries.len() || count >= out.len() { break }
+            let si = w.dyn_entries[i].slot.to_u64()
+            if si >= w.slots.len() || !slot_matches_qfilter(w.slots[si], si, qf) { continue }
+            let s = w.slots[si]
+            if s.aabb_max.x >= q_min.x && s.aabb_min.x <= q_max.x && s.aabb_max.y >= q_min.y && s.aabb_min.y <= q_max.y && s.aabb_max.z >= q_min.z && s.aabb_min.z <= q_max.z {
+                out[count] = Collider3DId { id: si.to_u32(), gen: s.gen }
+                count = count + 1u64
+            }
+        }
+    } else {
             for i in 0..w.slots.len() {
                 if count >= out.len() { break }
                 if w.slots[i].motion == .Static || !slot_matches_qfilter(w.slots[i], i, qf) { continue }
@@ -3798,10 +5060,22 @@ pub fn CollisionWorld3D.overlap_shape_into(
     }
 
     if count < out.len() {
-        if !w.dyn_dirty {
-            for i in 0..w.dyn_count {
-                if i >= w.dyn_entries.len() || count >= out.len() { break }
-                let si = w.dyn_entries[i].slot.to_u64()
+    if !w.dyn_dirty && w.dyn_bvh.root != DYN_BVH_NONE && w.dyn_bvh.nodes.len() > 0u64 {
+        let d_stack: [u32; 64] = [0u32; 64]
+        d_stack[0u64] = w.dyn_bvh.root
+        let d_sp = 1u64
+        let d_len = w.dyn_bvh.nodes.len()
+        while d_sp > 0u64 && d_sp <= COL3D_BVH_STACK_CAP {
+            d_sp = d_sp - 1u64
+            let ni = d_stack[d_sp].to_u64()
+            if ni >= d_len { continue }
+            let node = w.dyn_bvh.nodes[ni]
+            if node.max.x < mn.x || node.min.x > mx.x || node.max.y < mn.y || node.min.y > mx.y || node.max.z < mn.z || node.min.z > mx.z {
+                continue
+            }
+            if (node.flags & DYN_BVH_LEAF) != 0u32 {
+                if count >= out.len() { break }
+                let si = node.child_or_slot.to_u64()
                 if si >= w.slots.len() || !slot_matches_qfilter(w.slots[si], si, qf) { continue }
                 let s = w.slots[si]
                 if s.aabb_max.x < mn.x || s.aabb_min.x > mx.x || s.aabb_max.y < mn.y || s.aabb_min.y > mx.y || s.aabb_max.z < mn.z || s.aabb_min.z > mx.z {
@@ -3811,8 +5085,28 @@ pub fn CollisionWorld3D.overlap_shape_into(
                     out[count] = Collider3DId { id: si.to_u32(), gen: s.gen }
                     count = count + 1u64
                 }
+            } else {
+                let pair = node.child_or_slot.to_u64()
+                if pair > 0u64 && pair + 1u64 < d_len && d_sp + 2u64 <= 64u64 {
+                    d_stack[d_sp] = (pair + 1u64).to_u32(); d_stack[d_sp + 1u64] = pair.to_u32(); d_sp = d_sp + 2u64
+                }
             }
-        } else {
+        }
+    } else if !w.dyn_dirty {
+        for i in 0..w.dyn_count {
+            if i >= w.dyn_entries.len() || count >= out.len() { break }
+            let si = w.dyn_entries[i].slot.to_u64()
+            if si >= w.slots.len() || !slot_matches_qfilter(w.slots[si], si, qf) { continue }
+            let s = w.slots[si]
+            if s.aabb_max.x < mn.x || s.aabb_min.x > mx.x || s.aabb_max.y < mn.y || s.aabb_min.y > mx.y || s.aabb_max.z < mn.z || s.aabb_min.z > mx.z {
+                continue
+            }
+            if subshape_vs_collider(w, shape, pos, nrot, s).0.hit {
+                out[count] = Collider3DId { id: si.to_u32(), gen: s.gen }
+                count = count + 1u64
+            }
+        }
+    } else {
             for i in 0..w.slots.len() {
                 if count >= out.len() { break }
                 if w.slots[i].motion == .Static || !slot_matches_qfilter(w.slots[i], i, qf) { continue }

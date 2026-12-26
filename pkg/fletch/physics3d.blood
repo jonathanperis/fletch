@@ -2906,6 +2906,156 @@ priv fn lookup_hull_idx(hulls: [ConvexHullSlot], id: ConvexHullId) -> u64 {
     }
 }
 
+/// Projected contact point on the manifold tangent plane (`32 B`, `Copy`).
+@derive(Copy)
+pub struct FlatContactPt {
+    pub u: f64
+    pub v: f64
+    pub depth: f64
+    pub src_idx: u32
+}
+
+pub const MANIFOLD_LINEAR_SLOP: f64 = 0.005
+pub const MANIFOLD_CULL_TOLERANCE: f64 = 0.00125
+
+priv fn cluster_quad_area2_f64(a: FlatContactPt, b: FlatContactPt, c: FlatContactPt) -> f64 {
+    (b.u - a.u) * (c.v - a.v) - (b.v - a.v) * (c.u - a.u)
+}
+
+/// Flicker-free 4-point maximum-area convex quad contact clusterer using tangent-plane projection
+/// and depth tie-breaking (`0.25 * LINEAR_SLOP`). Writes up to 4 selected indices into `out_indices`.
+pub fn cluster_manifold_points_4(
+    pts: [math.Vec3],
+    pens: [f32],
+    normals: [math.Vec3],
+    count: u64,
+    mut out_indices: [u32; 4],
+) -> u64 {
+    let lim = std.num.min(count, std.num.min(pts.len(), std.num.min(pens.len(), normals.len())))
+    if lim == 0u64 { return 0u64 }
+    if lim <= 4u64 {
+        for ci in 0..lim {
+            out_indices[ci] = ci.to_u32()
+        }
+        return lim
+    }
+    let avg_n = dv(0.0, 0.0, 0.0)
+    for ci in 0..lim {
+        if normals[ci].is_finite() {
+            avg_n = dv_add(avg_n, dv_from_v3(normals[ci]))
+        }
+    }
+    let n_unit = dv_norm_or(avg_n, dv(0.0, 1.0, 0.0))
+    let (t1, t2) = dv_basis(n_unit)
+
+    let flat: [FlatContactPt; 64] = [FlatContactPt { u: 0.0, v: 0.0, depth: 0.0, src_idx: 0u32 }; 64]
+    let fn_len = 0u64
+    let tol2 = MANIFOLD_CULL_TOLERANCE * MANIFOLD_CULL_TOLERANCE
+    let src_lim = std.num.min(lim, 64u64)
+    for ci in 0..src_lim {
+        if !pts[ci].is_finite() { continue }
+        let p = dv_from_v3(pts[ci])
+        let u = dv_dot(p, t1)
+        let v = dv_dot(p, t2)
+        let d = if std.f32.is_finite(pens[ci]) { pens[ci].to_f64() } else { 0.0 }
+        let dup_idx = 64u64
+        for di in 0..fn_len {
+            let du = u - flat[di].u
+            let dv_d = v - flat[di].v
+            if du * du + dv_d * dv_d <= tol2 {
+                dup_idx = di
+                break
+            }
+        }
+        if dup_idx < 64u64 {
+            if d > flat[dup_idx].depth {
+                flat[dup_idx] = FlatContactPt { u, v, depth: d, src_idx: ci.to_u32() }
+            }
+        } else if fn_len < 64u64 {
+            flat[fn_len] = FlatContactPt { u, v, depth: d, src_idx: ci.to_u32() }
+            fn_len = fn_len + 1u64
+        }
+    }
+    if fn_len <= 4u64 {
+        for ci in 0..fn_len {
+            out_indices[ci] = flat[ci].src_idx
+        }
+        return fn_len
+    }
+
+    // 1. Farthest pair on tangent plane, breaking near-ties by summed depth.
+    let i0 = 0u64
+    let i1 = 1u64
+    let best_d2 = -1.0
+    let best_sum_d = -1e308
+    for a in 0..fn_len {
+        for b in (a + 1u64)..fn_len {
+            let du = flat[b].u - flat[a].u
+            let dv_d = flat[b].v - flat[a].v
+            let d2 = du * du + dv_d * dv_d
+            let sd = flat[a].depth + flat[b].depth
+            if d2 > best_d2 + tol2 || (std.f64.abs(d2 - best_d2) <= tol2 && sd > best_sum_d) {
+                best_d2 = d2
+                best_sum_d = sd
+                i0 = a
+                i1 = b
+            }
+        }
+    }
+    // 2. Third point maximizing signed triangle area |area2(i0, i1, c)| (depth tie-break).
+    let i2 = i0
+    let best_a2 = -1.0
+    let best_d2_tri = -1e308
+    for c in 0..fn_len {
+        if c == i0 || c == i1 { continue }
+        let ar = std.f64.abs(cluster_quad_area2_f64(flat[i0], flat[i1], flat[c]))
+        if ar > best_a2 + tol2 || (std.f64.abs(ar - best_a2) <= tol2 && flat[c].depth > best_d2_tri) {
+            best_a2 = ar
+            best_d2_tri = flat[c].depth
+            i2 = c
+        }
+    }
+    // Enforce CCW order on (i0, i1, i2) so side tests for the 4th vertex are consistent.
+    if cluster_quad_area2_f64(flat[i0], flat[i1], flat[i2]) < 0.0 {
+        let tmp = i1
+        i1 = i2
+        i2 = tmp
+    }
+    // 3. Fourth point maximizing total convex quad area outside any edge of triangle (i0, i1, i2).
+    let i3 = i0
+    let best_quad_gain = -1.0
+    let best_d3 = -1e308
+    for d in 0..fn_len {
+        if d == i0 || d == i1 || d == i2 { continue }
+        let a01 = -cluster_quad_area2_f64(flat[i0], flat[i1], flat[d])
+        let a12 = -cluster_quad_area2_f64(flat[i1], flat[i2], flat[d])
+        let a20 = -cluster_quad_area2_f64(flat[i2], flat[i0], flat[d])
+        let gain = std.num.max(a01, std.num.max(a12, a20))
+        if gain > best_quad_gain + tol2 || (std.f64.abs(gain - best_quad_gain) <= tol2 && flat[d].depth > best_d3) {
+            best_quad_gain = gain
+            best_d3 = flat[d].depth
+            i3 = d
+        }
+    }
+    // Also guarantee the deepest overall point is included if it wasn't picked and quad degenerates.
+    if best_a2 <= 1e-10 {
+        let deep_i = 0u64
+        for ci in 1..fn_len {
+            if flat[ci].depth > flat[deep_i].depth { deep_i = ci }
+        }
+        i0 = deep_i
+    }
+    out_indices[0u64] = flat[i0].src_idx
+    out_indices[1u64] = flat[i1].src_idx
+    out_indices[2u64] = flat[i2].src_idx
+    if i3 != i0 && i3 != i1 && i3 != i2 && best_quad_gain > 1e-10 {
+        out_indices[3u64] = flat[i3].src_idx
+        4u64
+    } else {
+        3u64
+    }
+}
+
 priv fn reduce_spread_candidates_4(
     cand_pt: [P3DVec; 16],
     cand_pen: [f64; 16],
@@ -2916,47 +3066,107 @@ priv fn reduce_spread_candidates_4(
     mut out_n: [P3DVec; 4],
 ) -> u64 {
     if n == 0u64 { return 0u64 }
-    if n <= 4u64 {
-        for ci in 0..n {
+    let lim = std.num.min(n, 16u64)
+    if lim <= 4u64 {
+        for ci in 0..lim {
             out_pt[ci] = cand_pt[ci]; out_pen[ci] = cand_pen[ci]; out_n[ci] = cand_n[ci]
         }
-        return n
+        return lim
     }
+    let avg_n = dv(0.0, 0.0, 0.0)
+    for ci in 0..lim {
+        avg_n = dv_add(avg_n, cand_n[ci])
+    }
+    let n_unit = dv_norm_or(avg_n, dv(0.0, 1.0, 0.0))
+    let (t1, t2) = dv_basis(n_unit)
+
+    let flat: [FlatContactPt; 16] = [FlatContactPt { u: 0.0, v: 0.0, depth: 0.0, src_idx: 0u32 }; 16]
+    let fn_len = 0u64
+    let tol2 = MANIFOLD_CULL_TOLERANCE * MANIFOLD_CULL_TOLERANCE
+    for ci in 0..lim {
+        let u = dv_dot(cand_pt[ci], t1)
+        let v = dv_dot(cand_pt[ci], t2)
+        let d = cand_pen[ci]
+        let dup_idx = 16u64
+        for di in 0..fn_len {
+            let du = u - flat[di].u
+            let dv_d = v - flat[di].v
+            if du * du + dv_d * dv_d <= tol2 {
+                dup_idx = di
+                break
+            }
+        }
+        if dup_idx < 16u64 {
+            if d > flat[dup_idx].depth {
+                flat[dup_idx] = FlatContactPt { u, v, depth: d, src_idx: ci.to_u32() }
+            }
+        } else if fn_len < 16u64 {
+            flat[fn_len] = FlatContactPt { u, v, depth: d, src_idx: ci.to_u32() }
+            fn_len = fn_len + 1u64
+        }
+    }
+    if fn_len <= 4u64 {
+        for ci in 0..fn_len {
+            let si = flat[ci].src_idx.to_u64()
+            out_pt[ci] = cand_pt[si]; out_pen[ci] = cand_pen[si]; out_n[ci] = cand_n[si]
+        }
+        return fn_len
+    }
+
     let i0 = 0u64
-    for ci in 1..n {
-        if ci < 16u64 && cand_pen[ci] > cand_pen[i0] { i0 = ci }
-    }
-    let i1 = i0
-    let max_d = -1.0
-    for ci in 0..n {
-        if ci < 16u64 && ci != i0 {
-            let d2 = dv_len_sq(dv_sub(cand_pt[ci], cand_pt[i0]))
-            if d2 > max_d { max_d = d2; i1 = ci }
+    let i1 = 1u64
+    let best_d2 = -1.0
+    let best_sum_d = -1e308
+    for a in 0..fn_len {
+        for b in (a + 1u64)..fn_len {
+            let du = flat[b].u - flat[a].u
+            let dv_d = flat[b].v - flat[a].v
+            let d2 = du * du + dv_d * dv_d
+            let sd = flat[a].depth + flat[b].depth
+            if d2 > best_d2 + tol2 || (std.f64.abs(d2 - best_d2) <= tol2 && sd > best_sum_d) {
+                best_d2 = d2; best_sum_d = sd; i0 = a; i1 = b
+            }
         }
     }
     let i2 = i0
-    let max_ar = -1.0
-    let e01 = dv_sub(cand_pt[i1], cand_pt[i0])
-    for ci in 0..n {
-        if ci < 16u64 && ci != i0 && ci != i1 {
-            let ar = dv_len_sq(dv_cross(e01, dv_sub(cand_pt[ci], cand_pt[i0])))
-            if ar > max_ar { max_ar = ar; i2 = ci }
+    let best_a2 = -1.0
+    let best_d2_tri = -1e308
+    for c in 0..fn_len {
+        if c == i0 || c == i1 { continue }
+        let ar = std.f64.abs(cluster_quad_area2_f64(flat[i0], flat[i1], flat[c]))
+        if ar > best_a2 + tol2 || (std.f64.abs(ar - best_a2) <= tol2 && flat[c].depth > best_d2_tri) {
+            best_a2 = ar; best_d2_tri = flat[c].depth; i2 = c
         }
+    }
+    if cluster_quad_area2_f64(flat[i0], flat[i1], flat[i2]) < 0.0 {
+        let tmp = i1; i1 = i2; i2 = tmp
     }
     let i3 = i0
-    let max_q = -1.0
-    for ci in 0..n {
-        if ci < 16u64 && ci != i0 && ci != i1 && ci != i2 {
-            let ds = dv_len_sq(dv_sub(cand_pt[ci], cand_pt[i2]))
-                + std.f64.min(dv_len_sq(dv_sub(cand_pt[ci], cand_pt[i0])), dv_len_sq(dv_sub(cand_pt[ci], cand_pt[i1])))
-            if ds > max_q { max_q = ds; i3 = ci }
+    let best_quad_gain = -1.0
+    let best_d3 = -1e308
+    for d in 0..fn_len {
+        if d == i0 || d == i1 || d == i2 { continue }
+        let a01 = -cluster_quad_area2_f64(flat[i0], flat[i1], flat[d])
+        let a12 = -cluster_quad_area2_f64(flat[i1], flat[i2], flat[d])
+        let a20 = -cluster_quad_area2_f64(flat[i2], flat[i0], flat[d])
+        let gain = std.num.max(a01, std.num.max(a12, a20))
+        if gain > best_quad_gain + tol2 || (std.f64.abs(gain - best_quad_gain) <= tol2 && flat[d].depth > best_d3) {
+            best_quad_gain = gain; best_d3 = flat[d].depth; i3 = d
         }
     }
-    out_pt[0u64] = cand_pt[i0]; out_pen[0u64] = cand_pen[i0]; out_n[0u64] = cand_n[i0]
-    out_pt[1u64] = cand_pt[i1]; out_pen[1u64] = cand_pen[i1]; out_n[1u64] = cand_n[i1]
-    out_pt[2u64] = cand_pt[i2]; out_pen[2u64] = cand_pen[i2]; out_n[2u64] = cand_n[i2]
-    out_pt[3u64] = cand_pt[i3]; out_pen[3u64] = cand_pen[i3]; out_n[3u64] = cand_n[i3]
-    4u64
+    let s0 = flat[i0].src_idx.to_u64()
+    let s1 = flat[i1].src_idx.to_u64()
+    let s2 = flat[i2].src_idx.to_u64()
+    out_pt[0u64] = cand_pt[s0]; out_pen[0u64] = cand_pen[s0]; out_n[0u64] = cand_n[s0]
+    out_pt[1u64] = cand_pt[s1]; out_pen[1u64] = cand_pen[s1]; out_n[1u64] = cand_n[s1]
+    out_pt[2u64] = cand_pt[s2]; out_pen[2u64] = cand_pen[s2]; out_n[2u64] = cand_n[s2]
+    if i3 != i0 && i3 != i1 && i3 != i2 && best_quad_gain > 1e-10 {
+        let s3 = flat[i3].src_idx.to_u64()
+        out_pt[3u64] = cand_pt[s3]; out_pen[3u64] = cand_pen[s3]; out_n[3u64] = cand_n[s3]
+        4u64
+    } else {
+        3u64
+    }
 }
 
 priv fn emit_single_gjk(

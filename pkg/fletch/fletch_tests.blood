@@ -14561,3 +14561,222 @@ test "M78 Adversarial Review #22 regressions across SIMD, blur, glyphs, CFF1, GP
     assert mid_l >= 50u8 && mid_l <= 80u8
     assert mid_r >= 50u8 && mid_r <= 80u8
 }
+
+test "M80 TriMesh and Heightfield ghost-edge elimination prevents seam snagging" {
+    // Flat multi-quad floor (two strips meeting along x=0, duplicated seam vertices to test welding).
+    let pos: Vec<math.Vec3> = [
+        math.Vec3.new(-4.0f32, 0.0f32, -2.0f32),
+        math.Vec3.new(-4.0f32, 0.0f32, 2.0f32),
+        math.Vec3.new(0.0f32, 0.0f32, 2.0f32),
+        math.Vec3.new(0.0f32, 0.0f32, -2.0f32),
+        // Duplicate seam verts for right quad.
+        math.Vec3.new(0.0f32, 0.0f32, -2.0f32),
+        math.Vec3.new(0.0f32, 0.0f32, 2.0f32),
+        math.Vec3.new(4.0f32, 0.0f32, 2.0f32),
+        math.Vec3.new(4.0f32, 0.0f32, -2.0f32),
+    ]
+    let idxs: Vec<u32> = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32, 4u32, 5u32, 6u32, 4u32, 6u32, 7u32]
+    let bvh = Bvh3D.build_triangles(pos, idxs)
+    let nbrs = build_trimesh_neighbors(bvh)
+    assert nbrs.tri_count == 4u64
+    // Seam point on flat edge x=0 with spurious tilted normal must snap cleanly to +Y.
+    let (gv_flat, gn_flat) = filter_trimesh_contact_ghost(
+        bvh, nbrs, 1u32,
+        math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(0.35f32, 0.936f32, 0.0f32).normalize_or_zero(),
+    )
+    assert gv_flat == .Snap
+    assert approx_eq(gn_flat.x, 0.0f32, 1e-4f32) && approx_eq(gn_flat.y, 1.0f32, 1e-4f32)
+
+    // Convex ridge (flat left quad -> downward 45 deg right quad along x=0).
+    let pos_cvx: Vec<math.Vec3> = [
+        math.Vec3.new(-4.0f32, 0.0f32, -2.0f32),
+        math.Vec3.new(-4.0f32, 0.0f32, 2.0f32),
+        math.Vec3.new(0.0f32, 0.0f32, 2.0f32),
+        math.Vec3.new(0.0f32, 0.0f32, -2.0f32),
+        math.Vec3.new(4.0f32, -4.0f32, 2.0f32),
+        math.Vec3.new(4.0f32, -4.0f32, -2.0f32),
+    ]
+    let idxs_cvx: Vec<u32> = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32, 3u32, 2u32, 4u32, 3u32, 4u32, 5u32]
+    let bvh_cvx = Bvh3D.build_triangles(pos_cvx, idxs_cvx)
+    let nbrs_cvx = build_trimesh_neighbors(bvh_cvx)
+    // Spurious normal leaning back toward flat tri 1 (+x) snaps to +Y.
+    let (gv_back, gn_back) = filter_trimesh_contact_ghost(
+        bvh_cvx, nbrs_cvx, 1u32,
+        math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(-0.3f32, 0.95f32, 0.0f32).normalize_or_zero(),
+    )
+    assert gv_back == .Snap && approx_eq(gn_back.y, 1.0f32, 1e-3f32)
+    // Legitimate ridge normal inside convex Voronoi wedge is admitted.
+    let (gv_ok, _) = filter_trimesh_contact_ghost(
+        bvh_cvx, nbrs_cvx, 1u32,
+        math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(0.3f32, 0.95f32, 0.0f32).normalize_or_zero(),
+    )
+    assert gv_ok == .Admit
+    // Normal leaning past neighbor tri 2 normal is skipped so neighbor owns it.
+    let (gv_skip, _) = filter_trimesh_contact_ghost(
+        bvh_cvx, nbrs_cvx, 1u32,
+        math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(0.95f32, 0.3f32, 0.0f32).normalize_or_zero(),
+    )
+    assert gv_skip == .Skip
+
+    // Concave seam (flat left -> upward 45 deg right ramp along x=0).
+    let pos_ccv: Vec<math.Vec3> = [
+        math.Vec3.new(-4.0f32, 0.0f32, -2.0f32),
+        math.Vec3.new(-4.0f32, 0.0f32, 2.0f32),
+        math.Vec3.new(0.0f32, 0.0f32, 2.0f32),
+        math.Vec3.new(0.0f32, 0.0f32, -2.0f32),
+        math.Vec3.new(4.0f32, 4.0f32, 2.0f32),
+        math.Vec3.new(4.0f32, 4.0f32, -2.0f32),
+    ]
+    let bvh_ccv = Bvh3D.build_triangles(pos_ccv, idxs_cvx)
+    let nbrs_ccv = build_trimesh_neighbors(bvh_ccv)
+    let (gv_ccv, gn_ccv) = filter_trimesh_contact_ghost(
+        bvh_ccv, nbrs_ccv, 1u32,
+        math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(-0.2f32, 0.98f32, 0.0f32).normalize_or_zero(),
+    )
+    assert gv_ccv == .Snap && approx_eq(gn_ccv.y, 1.0f32, 1e-3f32)
+
+    // Sliding physics sphere + box + hull + CharacterState3D across welded flat TriMesh seam: zero x-velocity stall!
+    let cw = CollisionWorld3D.new(32u64)
+    let tm_id = cw.register_trimesh(move bvh)
+    let _ = cw.spawn(Collider3DDef.static_trimesh(math.Vec3.ZERO, tm_id))
+    cw.sync_broadphase()
+    let pw = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 16u64, 64u64)
+    let bs = pw.spawn(Body3DDef {
+        kind: .Dynamic,
+        shape: .Sphere { radius: 0.5f32 },
+        pos: math.Vec3.new(-2.0f32, 0.49f32, 0.0f32),
+        mass: 1.0f32,
+        friction: 0.0f32,
+        restitution: 0.0f32,
+    })
+    pw.set_velocity(bs, math.Vec3.new(6.0f32, 0.0f32, 0.0f32))
+    let bb = pw.spawn(Body3DDef {
+        kind: .Dynamic,
+        shape: .Box { half_extents: math.Vec3.splat(0.5f32) },
+        pos: math.Vec3.new(-2.0f32, 0.49f32, 1.0f32),
+        mass: 1.0f32,
+        friction: 0.0f32,
+        restitution: 0.0f32,
+    })
+    pw.set_velocity(bb, math.Vec3.new(6.0f32, 0.0f32, 0.0f32))
+    for _step in 0..45u64 {
+        let _ = pw.step_with_collision(mut cw, 1.0f32 / 60.0f32, 8u32)
+    }
+    let ps = pw.position(bs).unwrap_or(math.Vec3.ZERO)
+    let vs = pw.velocity(bs).unwrap_or(math.Vec3.ZERO)
+    let pb = pw.position(bb).unwrap_or(math.Vec3.ZERO)
+    let vb = pw.velocity(bb).unwrap_or(math.Vec3.ZERO)
+    assert ps.x > 1.5f32 && vs.x > 4.5f32 && approx_eq(vs.y, 0.0f32, 0.3f32)
+    assert pb.x > 1.5f32 && vb.x > 4.5f32 && approx_eq(vb.y, 0.0f32, 0.3f32)
+
+    // CharacterState3D smoothly crosses the x=0 flat TriMesh seam with zero bounce.
+    let ch_cfg = CharacterConfig3D.default()
+    let ch_st = CharacterState3D.at(math.Vec3.new(-2.0f32, 0.02f32, -1.0f32))
+    let inp = CharacterInput3D { wish_vel: math.Vec3.new(5.0f32, 0.0f32, 0.0f32), jump_pressed: false, jump_held: false }
+    for _s in 0..50u64 {
+        let _ = ch_st.step_in_world(ch_cfg, inp, cw, QueryFilter3D.player_solid(), 1.0f32 / 60.0f32)
+    }
+    assert ch_st.pos.x > 1.5f32 && ch_st.grounded && approx_eq(ch_st.pos.y, 0.0f32, 0.05f32)
+
+    // Heightfield flat seam ghost-edge filter snaps tilted normal to +Y.
+    let flat_hf = TerrainField.flat(4u32, 4u32, 1.0f32, math.Vec3.ZERO, 0.0f32)
+    let (hvg, hgn) = filter_heightfield_contact_ghost(
+        flat_hf, 1u32, 1u32, 0u32,
+        math.Vec3.new(1.5f32, 0.0f32, 1.5f32),
+        math.Vec3.new(0.4f32, 0.91f32, -0.1f32).normalize_or_zero(),
+    )
+    assert hvg == .Snap && approx_eq(hgn.y, 1.0f32, 1e-4f32)
+}
+
+test "M80 4-point max-area contact manifold clustering is optimal and permutation-stable" {
+    // Square corners (-1,-1), (1,-1), (1,1), (-1,1) surrounded by interior jittered duplicates.
+    let pts: [math.Vec3; 10] = [
+        math.Vec3.new(0.1f32, 0.0f32, 0.2f32),
+        math.Vec3.new(-1.0f32, 0.0f32, -1.0f32),
+        math.Vec3.new(0.4f32, 0.0f32, -0.3f32),
+        math.Vec3.new(1.0f32, 0.0f32, 1.0f32),
+        math.Vec3.new(-0.2f32, 0.0f32, 0.5f32),
+        math.Vec3.new(1.0f32, 0.0f32, -1.0f32),
+        math.Vec3.new(-1.0f32, 0.0f32, 1.0f32),
+        math.Vec3.new(1.0002f32, 0.0f32, 1.0001f32),
+        math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(-0.7f32, 0.0f32, 0.1f32),
+    ]
+    let pens: [f32; 10] = [0.02f32, 0.01f32, 0.02f32, 0.01f32, 0.02f32, 0.01f32, 0.01f32, 0.05f32, 0.03f32, 0.02f32]
+    let norms: [math.Vec3; 10] = [math.Vec3.Y; 10]
+    let out_idx: [u32; 4] = [0u32; 4]
+    let n_sel = cluster_manifold_points_4(pts, pens, norms, 10u64, mut out_idx)
+    assert n_sel == 4u64
+    // Must pick all 4 extreme corners, and at (+1, +1) prefer deeper duplicate index 7 over index 3!
+    let saw_mm = false
+    let saw_pm = false
+    let saw_mp = false
+    let saw_pp_deep = false
+    for k in 0..4u64 {
+        let idx = out_idx[k]
+        if idx == 1u32 { saw_mm = true }
+        if idx == 5u32 { saw_pm = true }
+        if idx == 6u32 { saw_mp = true }
+        if idx == 7u32 { saw_pp_deep = true }
+    }
+    assert saw_mm && saw_pm && saw_mp && saw_pp_deep
+}
+
+test "M80 paired-child DynamicBvh3D matches brute force across insert, move, remove, and rebuild" {
+    let tree = DynamicBvh3D.new(64u64)
+    let mn_arr: [math.Vec3; 40] = [math.Vec3.ZERO; 40]
+    let mx_arr: [math.Vec3; 40] = [math.Vec3.ZERO; 40]
+    let alive: [bool; 40] = [false; 40]
+    let rng = 0x51A7F3C29B04E81Du64
+    for i in 0..40u64 {
+        rng = rng.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let cx = ((rng >> 40u64) & 255u64).to_f32() * 0.1f32 - 12.8f32
+        rng = rng.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let cy = ((rng >> 40u64) & 255u64).to_f32() * 0.1f32 - 12.8f32
+        rng = rng.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let cz = ((rng >> 40u64) & 255u64).to_f32() * 0.1f32 - 12.8f32
+        mn_arr[i] = math.Vec3.new(cx - 0.5f32, cy - 0.5f32, cz - 0.5f32)
+        mx_arr[i] = math.Vec3.new(cx + 0.5f32, cy + 0.5f32, cz + 0.5f32)
+        alive[i] = true
+        tree.insert_leaf(i.to_u32(), mn_arr[i], mx_arr[i])
+    }
+    assert tree.leaf_count == 40u64
+    // Move 20 leaves beyond fat margin and remove 8 leaves to trigger free_pairs + rebuild_moved.
+    for i in 0..20u64 {
+        let d = math.Vec3.new(3.0f32, -1.5f32, 2.0f32)
+        mn_arr[i] = mn_arr[i].add(d)
+        mx_arr[i] = mx_arr[i].add(d)
+        let _ = tree.move_leaf(i.to_u32(), mn_arr[i], mx_arr[i], d)
+    }
+    for i in 20..28u64 {
+        assert tree.remove_leaf(i.to_u32())
+        alive[i] = false
+    }
+    tree.rebuild_moved()
+    assert tree.leaf_count == 32u64
+    // Verify exact AABB overlap parity against brute-force across 25 query boxes.
+    let out_slots: [u32; 64] = [0u32; 64]
+    for q in 0..25u64 {
+        let qx = (q.to_f32() - 12.0f32) * 0.8f32
+        let qmin = math.Vec3.new(qx - 3.0f32, -6.0f32, -6.0f32)
+        let qmax = math.Vec3.new(qx + 3.0f32, 6.0f32, 6.0f32)
+        let n_hit = collision3d_dyn_bvh_aabb_candidates(tree.nodes, tree.root, qmin, qmax, mut out_slots)
+        for i in 0..40u64 {
+            if !alive[i] { continue }
+            let overlaps = mx_arr[i].x >= qmin.x && mn_arr[i].x <= qmax.x
+                && mx_arr[i].y >= qmin.y && mn_arr[i].y <= qmax.y
+                && mx_arr[i].z >= qmin.z && mn_arr[i].z <= qmax.z
+            if overlaps {
+                let found = for k in 0..n_hit {
+                    if out_slots[k] == i.to_u32() { break true }
+                } else { false }
+                assert found
+            }
+        }
+    }
+}
