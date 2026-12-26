@@ -1,25 +1,25 @@
 ---
 title: Verification & Benchmarks
-description: Canonical v0.1.0-beta.4 verification snapshot — 63/63 loop-proved kernels, 267+ Linux tests, 65 VM properties, ASan suites, Wasm32 sizes, and Apple M1 / AMD EPYC benchmarks.
+description: Canonical v0.1.0-beta.5 verification snapshot — 67/67 loop-proved kernels, 277+ Linux tests, 66 VM properties, ASan suites, Wasm32 sizes, and Apple M1 / AMD EPYC benchmarks.
 section: Platform & Proof
 order: 8
 ---
 
-Measured on **`2026-12-26` (`v0.1.0-beta.4`)** on Apple M1 (`arm64`, Darwin `27.3.0`), `ubuntu-24.04` (AMD EPYC `9355P`), and `windows-2022` (`blood 0.0.22`). This page tracks the latest SemVer release alongside `.github/workflows/ci.yml`.
+Measured on **`2026-12-26` (`v0.1.0-beta.5`)** on Apple M1 (`arm64`, Darwin `27.3.0`), `ubuntu-24.04` (AMD EPYC `9355P`), and `windows-2022` (`blood 0.0.22`). This page tracks the latest SemVer release alongside `.github/workflows/ci.yml`.
 
-## Verification Summary (`v0.1.0-beta.4`)
+## Verification Summary (`v0.1.0-beta.5`)
 
 | Gate | Result |
 |---|---|
 | `blood check` & `blood lint pkg/ examples/` | `ok: check`, `0` lint findings |
-| `blood test --skip-tag display` | Linux **`267/267`** (`68` skipped, `0` failed, `0` refused; CI gates `linux`, `macos`, `windows`) |
-| `blood test --seeds 0:64 -k property:` | **`65/65` passed** (VM `std.Tape` shrinking fuzzers) |
-| Standalone `--prove` kernels | **`63/63` at `0 checked`** (strict regex `'(^|[^0-9])0 checked([^0-9]|$)'` across Linux, macOS, Windows CI) |
-| Native ASan suites | Linux Lavapipe/Xvfb/Weston **`36` tests** (`34` headless, `1` X11, `1` Wayland, `0` failed) + macOS CI ASan |
-| Bare C23 / ObjC-ARC `-Wall -Wextra` | C23 `-Werror` clean on `fletch_linux.c` & `fletch_android.c` + `bridge.mjs` `--check` clean |
+| `blood test --skip-tag display` | Linux **`277/277`** (`68` skipped, `0` failed, `0` refused; CI gates `linux`, `macos`, `windows`) |
+| `blood test --seeds 0:64 -k property:` | **`66/66` passed** (VM `std.Tape` shrinking fuzzers) |
+| Standalone `--prove` kernels | **`67/67` at `0 checked`** (strict regex `'(^|[^0-9])0 checked([^0-9]|$)'` across Linux, macOS, Windows CI) |
+| Native ASan suites | Linux Lavapipe/Xvfb/Weston **`36` tests** (`21` Linux, `12` Android, `1` web, `1` X11, `1` Wayland, `0` failed) + macOS CI ASan |
+| Bare C23 / ObjC-ARC `-Wall -Wextra` | C23 `-fno-gnu-inline-asm -Werror` clean on `fletch_linux.c` & `fletch_android.c` + `bridge.mjs` `--check` clean |
 | Deterministic `hello_frame.main` | `128x96 RGBA8 draws=3 verts=760 png=1080B fnv1a=14484642444526898942` |
-| Wasm32 `--release --opt z` | `fletch_web` `691,591 B`, `nebula_drift_web` `194,702 B`, `terra_bot_web` `420,881 B` (Linux `clang 18`) — all **`0` imports**, `stable30=ok`, `helpers=ok` |
-| Chrome 159 CDP (`verify_browser.mjs`, Metal Mac Mini) | **`16/16` baseline strict-backend green** (re-verified post-merge on live Pages `v0.1.0-beta.4` binaries) |
+| Wasm32 `--release --opt z` | `fletch_web` `691,591 B`, `nebula_drift_web` `194,702 B`, `terra_bot_web` `471,528 B` (Linux `clang 18`) — all **`0` imports**, `stable30=ok`, `helpers=ok` |
+| Chrome 159 CDP (`verify_browser.mjs`, Metal Mac Mini) | **`16/16` baseline strict-backend green** (re-verified post-merge on live Pages `v0.1.0-beta.5` binaries) |
 
 ## Metal 2D Throughput — BunnyMark (`--release`, 3-slot warmed)
 
@@ -85,7 +85,7 @@ All timed loops are warmed and include printed checksum sinks so LLVM cannot dea
 |---|---|---:|---:|---:|---|
 | `gpumesh_307k` | `256,000` static + `51,200` shadow = `307,200` tris/frame, `800×600` (both paths 3-slot warmed, parity asserted) | 1.367 ms | **1.176 ms** | **850** | **`1.16×` faster** (`stream_ck == ret_ck`) |
 
-## All 63 Statically Proved Kernels (`0 checked`)
+## All 67 Statically Proved Kernels (`0 checked`)
 
 Blood's `--prove` pass is intraprocedural per function and runs standalone (never mixed with other flags):
 
@@ -116,14 +116,29 @@ blood profile fletch.fb_blend_span_alpha_simd --prove
 blood profile fletch.audio_mix_accumulate_simd --prove
 blood profile fletch.glyph_scanline_accumulate_band --prove
 blood profile fletch.path2d_tessellate_stroke_quads --prove
+blood profile fletch.collision3d_dyn_bvh_aabb_candidates --prove
+blood profile fletch.wide_support_x8 --prove
+blood profile fletch.physics3d_recycle_contacts_x8 --prove
+blood profile fletch.physics3d_solve_contacts_wide_tgs --prove
 ```
 
 Every kernel below is verified in `linux`, `macos`, and `windows` CI jobs against `'(^|[^0-9])0 checked([^0-9]|$)'`:
 
 - **World & Nav (10):** `Bvh3D.raycast` (`36/0`), `GridAStar.find_path` (`36/0`), `FlowField2D.build_from_goals` (`122/0`), `step_flock_2d` (`22/0`), `terrain_build_grid_into` (`70/0`), `cull_terrain_chunks` (`5/0`), `terrain_collide_capsule_cells` (`43/0`), `gen_prop_scatter` (`8/0`), `decal_build_terrain_mesh_into` (`76/0`), `nav3d_compute_poly_bounds` (`11/0`).
-- **Physics (17):** `PhysicsWorld2D.step` (`3/0`), `PhysicsWorld2D.step_broadphase` (`13/0`), `physics2d_integrate` (`11/0`), `physics2d_solve_and_correct` (`13/0`), `physics2d_narrowphase_brute` (`6/0`), `physics2d_solve_joints` (`17/0`), `physics3d_integrate` (`35/0`), `physics3d_sap_pairs` (`43/0`), `physics3d_solve_contacts` (`72/0`), `physics3d_solve_joints` (`10/0`), `solve_single_joint_vel` (`28/0`), `project_single_joint_pos` (`18/0`), `gjk3d_support_index` (`4/0`), `convex_hull_world_aabb` (`11/0`), `epa_find_closest_face` (`5/0`), `epa_vis_has_edge` (`3/0`), `world3d_count_body_contacts` (`15/0`).
+- **Physics (20):** `PhysicsWorld2D.step` (`3/0`), `PhysicsWorld2D.step_broadphase` (`13/0`), `physics2d_integrate` (`11/0`), `physics2d_solve_and_correct` (`13/0`), `physics2d_narrowphase_brute` (`6/0`), `physics2d_solve_joints` (`17/0`), `physics3d_integrate` (`35/0`), `physics3d_sap_pairs` (`43/0`), `physics3d_solve_contacts` (`72/0`), `physics3d_solve_joints` (`10/0`), `solve_single_joint_vel` (`28/0`), `project_single_joint_pos` (`18/0`), `gjk3d_support_index` (`4/0`), `convex_hull_world_aabb` (`11/0`), `epa_find_closest_face` (`5/0`), `epa_vis_has_edge` (`3/0`), `world3d_count_body_contacts` (`15/0`), `wide_support_x8` (`13/0`), `physics3d_recycle_contacts_x8` (`43/0`), `physics3d_solve_contacts_wide_tgs` (`51/0`).
 - **Rendering & Anim (22):** `ParticleEmitter2D.update` (`9/0`), `skin_mesh_into` (`30/0`), `blend_morph_targets_into` (`12/0`), `cull_boxes` (`5/0`), `step_sprite_animators` (`5/0`), `TransformGraph3D.update_world_transforms` (`27/0`), `solve_fabrik_3d` (`67/0`), `trail2d_build_mesh_into` (`66/0`), `ribbon3d_build_mesh_into` (`50/0`), `blend_skeleton_poses_into` (`17/0`), `lod_accumulate_quadrics` (`19/0`), `validate_gpu_mesh_indices` (`3/0`), `agx_tonemap_buffer` (`18/0`), `eval_pbr_ggx_fog_batch` (`12/0`), `ui_compute_virtual_row_rects` (`5/0`), `meshopt_reconstruct_vertex_plane` (`8/0`), `srgb_rgba8_to_linear_batch` (`18/0`), `audio_apply_bus_gain_ramp_stereo` (`9/0`), `fb_blend_span_alpha_simd` (`45/0`), `audio_mix_accumulate_simd` (`9/0`), `glyph_scanline_accumulate_band` (`4/0`), `path2d_tessellate_stroke_quads` (`25/0`).
-- **Cloth & Spatial (14):** `SpatialGrid2D.rebuild` (`58/0`), `SpatialGrid2D.query_pairs` (`36/0`), `SpatialGrid2D.query_active_pairs` (`40/0`), `SpatialGrid2D.query_aabb` (`25/0`), `SpatialGrid2D.query_radius` (`25/0`), `cloth_xpbd_predict` (`10/0`), `cloth_xpbd_solve_constraints` (`5/0`), `cloth_solve_one_constraint` (`6/0`), `collision3d_bvh_ray_candidates` (`16/0`), `collision3d_bvh_aabb_candidates` (`16/0`), `collision3d_sap_pair_candidates` (`9/0`), `collision2d_bvh_ray_candidates` (`16/0`), `collision2d_bvh_aabb_candidates` (`16/0`), `collision2d_sap_pair_candidates` (`9/0`).
+- **Cloth & Spatial (15):** `SpatialGrid2D.rebuild` (`58/0`), `SpatialGrid2D.query_pairs` (`36/0`), `SpatialGrid2D.query_active_pairs` (`40/0`), `SpatialGrid2D.query_aabb` (`25/0`), `SpatialGrid2D.query_radius` (`25/0`), `cloth_xpbd_predict` (`10/0`), `cloth_xpbd_solve_constraints` (`5/0`), `cloth_solve_one_constraint` (`6/0`), `collision3d_bvh_ray_candidates` (`16/0`), `collision3d_bvh_aabb_candidates` (`16/0`), `collision3d_sap_pair_candidates` (`9/0`), `collision3d_dyn_bvh_aabb_candidates` (`13/0`), `collision2d_bvh_ray_candidates` (`16/0`), `collision2d_bvh_aabb_candidates` (`16/0`), `collision2d_sap_pair_candidates` (`9/0`).
+
+## 3D Collision, SIMD Hull SAT, Bullet CCD, Sleep & Wide TGS (`--release`, AMD EPYC 9355P)
+
+| Workload | Baseline / Active | New / Sleeping | Result |
+|---|---:|---:|---|
+| `wide_support_x8` vs `gjk3d_support_index` (`64` verts × `100k`) | `7.460 ms` | **`1.283 ms`** | **`5.82×` faster** |
+| `gjk_collide_hulls_sat` vs `gjk_collide_hulls` (`50k` near-pairs) | `45.112 ms` | **`2.211 ms`** | **`20.41×` faster** |
+| `collision3d_dyn_bvh_aabb_candidates` vs linear scan (`512` boxes × `10k`) | `1.751 ms` | **`0.980 ms`** | **`1.79×` faster** |
+| `TriMesh` sliding (`10 m/s` across `20` flat triangles, `120` steps) | — | `x=20.000 m, vx=10.000` | **`100.00%` velocity retained** |
+| Bullet CCD thin-wall stop (`240 m/s` vs `0.05 m` wall) | — | `100/100` | **Zero tunneling** |
+| Resting grid (`128` / `256` / `512` boxes, colored TGS) | `1.622` / `3.175` / `6.792 ms` | **`1.219` / `2.356` / `5.171 ms`** | **`1.31–1.35×` faster** (`100%` asleep) |
 
 ## Reproduce Benchmarks Locally
 
