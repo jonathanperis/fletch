@@ -44,7 +44,16 @@ const server = http.createServer((req, res) => {
   if (urlPath === "/fletch_web.wasm") filePath = wasmPath;
   else if (urlPath === "/nebula_drift_web.wasm" && nebulaPath) filePath = nebulaPath;
   else if (urlPath === "/terra_bot_web.wasm" && terraPath) filePath = terraPath;
-  else filePath = path.join(webDir, urlPath === "/" ? "index.html" : urlPath.slice(1));
+  else {
+    const resolvedWebDir = path.resolve(webDir);
+    const candidate = path.resolve(resolvedWebDir, urlPath === "/" ? "index.html" : urlPath.replace(/^\/+/, ""));
+    if (!candidate.startsWith(resolvedWebDir + path.sep)) {
+      res.writeHead(403);
+      res.end("forbidden");
+      return;
+    }
+    filePath = candidate;
+  }
   if (!filePath || !fs.existsSync(filePath)) { res.writeHead(404); res.end("not found"); return; }
   res.writeHead(200, { "content-type": mime[path.extname(filePath)] || "application/octet-stream" });
   fs.createReadStream(filePath).pipe(res);
