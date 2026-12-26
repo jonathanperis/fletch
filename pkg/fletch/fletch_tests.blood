@@ -14514,4 +14514,50 @@ test "M78 Adversarial Review #22 regressions across SIMD, blur, glyphs, CFF1, GP
     let tm = TextureSlotMap.new()
     let ph = tm.insert_placeholder(8u32, 8u32)
     assert tm.sample_depth_f32(ph, 0.5f32, 0.5f32) == 1.0f32
+
+    // 14. PR #6 Bugbot regressions: dashed arc implicit connector, >2048-edge fill crossing, >64-edge AA row crossing.
+    let darc = Path2D.new()
+    darc.move_to(0.0f32, 0.0f32)
+    darc.ellipse_arc(0.0f32, 0.0f32, 20.0f32, 20.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let darc_out = Path2D.new()
+    dash_into(darc, [10.0f32, 10.0f32], 0.0f32, mut darc_out)
+    assert darc_out.verbs.len() >= 3u64
+    assert darc_out.verbs[0u64] is PathVerb.MoveTo { x: x0, y: y0 } && approx_eq(x0, 0.0f32, 1e-3f32) && approx_eq(y0, 0.0f32, 1e-3f32)
+    assert darc_out.verbs[1u64] is PathVerb.LineTo { x: lx, y: ly } && approx_eq(lx, 10.0f32, 1e-3f32) && approx_eq(ly, 0.0f32, 1e-3f32)
+
+    let big_fill = Path2D.new()
+    // 520 disjoint tiny triangles = 1560 edges + 160 more = 2040 + bow-tie (4) + 12 triangles (36) = 2080+ edges > 2048.
+    for ti in 0..700u32 {
+        let bx = (ti % 35u32).to_f32() * 4.0f32 + 200.0f32
+        let by = (ti / 35u32).to_f32() * 4.0f32 + 200.0f32
+        big_fill.move_to(bx, by); big_fill.line_to(bx + 2.0f32, by); big_fill.line_to(bx + 1.0f32, by + 2.0f32); big_fill.close()
+    }
+    // Self-intersecting bow-tie with crossing at (20, 20).
+    big_fill.move_to(10.0f32, 10.0f32); big_fill.line_to(30.0f32, 30.0f32); big_fill.line_to(30.0f32, 10.0f32); big_fill.line_to(10.0f32, 30.0f32); big_fill.close()
+    path2d_tessellate_fill_into(big_fill, .EvenOdd, WHITE, mut sc)
+    let hit_cross = false
+    for vi in 0..sc.gpu_verts.len() {
+        let v = sc.gpu_verts[vi]
+        if approx_eq(v.pos.y, 20.0f32, 0.05f32) && v.pos.x < 100.0f32 { hit_cross = true }
+    }
+    assert hit_cross
+
+    // >64 edges crossing row y=16 in analytic AA (24 bow-ties = 96 crossing edges on row y=16, crossing at y=16.5).
+    let sc_row = PathScratch.new()
+    for xi in 0..24u32 {
+        let ox = 2.0f32 + xi.to_f32() * 10.0f32
+        sc_row.edges.push(PathEdge { x0: ox, y0: 15.5f32, x1: ox + 8.0f32, y1: 17.5f32 })
+        sc_row.edges.push(PathEdge { x0: ox + 8.0f32, y0: 17.5f32, x1: ox + 8.0f32, y1: 15.5f32 })
+        sc_row.edges.push(PathEdge { x0: ox + 8.0f32, y0: 15.5f32, x1: ox, y1: 17.5f32 })
+        sc_row.edges.push(PathEdge { x0: ox, y0: 17.5f32, x1: ox, y1: 15.5f32 })
+    }
+    let fb_row = Framebuffer.new(256u32, 32u32)
+    path2d_rasterize_edges_aa(mut fb_row, .EvenOdd, WHITE, mut sc_row)
+    let r_ox: u32 = 2u32 + 23u32 * 10u32
+    assert fb_row.get_pixel(r_ox, 16u32).a == 255u8
+    assert fb_row.get_pixel(r_ox + 7u32, 16u32).a == 255u8
+    let mid_l = fb_row.get_pixel(r_ox + 3u32, 16u32).a
+    let mid_r = fb_row.get_pixel(r_ox + 4u32, 16u32).a
+    assert mid_l >= 50u8 && mid_l <= 80u8
+    assert mid_r >= 50u8 && mid_r <= 80u8
 }
