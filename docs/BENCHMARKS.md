@@ -156,6 +156,10 @@ Blood's `--prove` pass is intraprocedural per function (`BirCfg`). Below are BOT
 | `fletch.audio_mix_accumulate_simd` | **`100.0%` loop-proved** *(M75)* | `9 proved, 0 checked` |
 | `fletch.glyph_scanline_accumulate_band` | **`100.0%` loop-proved** *(M76)* | `4 proved, 0 checked` |
 | `fletch.path2d_tessellate_stroke_quads` | **`100.0%` loop-proved** *(M77)* | `25 proved, 0 checked` |
+| `fletch.collision3d_dyn_bvh_aabb_candidates` | **`100.0%` loop-proved** *(M80/M83)* | `13 proved, 0 checked` |
+| `fletch.wide_support_x8` | **`100.0%` loop-proved** *(M81/M83)* | `13 proved, 0 checked` |
+| `fletch.physics3d_recycle_contacts_x8` | **`100.0%` loop-proved** *(M82/M83)* | `43 proved, 0 checked` |
+| `fletch.physics3d_solve_contacts_wide_tgs` | **`100.0%` loop-proved** *(M82/M83)* | `51 proved, 0 checked` |
 | `fletch.SpringVec3.step` | branch-free scalar | `0 proved, 0 checked` |
 | `fletch.compute_spatial_params` | branch-free scalar | `0 proved, 0 checked` |
 
@@ -272,3 +276,26 @@ Measured on `2026-12-26` (Linux `6.8.0-155-generic x86_64`, AMD EPYC 9355P 4 vCP
 | `Framebuffer.fill_path_aa` (warm scratch) | Rounded rect `128×128` analytic AA × `20` | `1.156 ms` | **`57.8 µs`** / shape |
 
 New strict `--prove` kernels (`63/63` total, `0 checked`): `fletch.fb_blend_span_alpha_simd`, `fletch.audio_mix_accumulate_simd`, `fletch.glyph_scanline_accumulate_band`, `fletch.path2d_tessellate_stroke_quads`.
+
+## 7. M80–M83 3D Collision, Ghost-Edge, SIMD Hull SAT, CCD, Sleep & Wide TGS (`--release`)
+
+Measured on `2026-12-26` (Linux `6.8.0-155-generic x86_64`, AMD EPYC 9355P 4 vCPU, 15 GiB RAM, `blood 0.0.22` `--release` with printed checksum sinks and pre-timing warmups; `sink=6343009` on kernel/pile run, `sink=981959` on resting-grid/sleep run).
+
+| Workload | Configuration | Active / Baseline | New / Sleeping | Ratio / Result |
+|---|---|---:|---:|---|
+| `wide_support_x8` vs `gjk3d_support_index` | `64`-vertex hull × `100,000` calls | `7.460 ms` | **`1.283 ms`** | **`5.82×` faster** |
+| `gjk_collide_hulls_sat` vs `gjk_collide_hulls` | `50,000` separated near-pairs | `45.112 ms` | **`2.211 ms`** | **`20.41×` faster** |
+| `collision3d_dyn_bvh_aabb_candidates` vs linear scan | `512` dynamic boxes × `10,000` queries | `1.751 ms` | **`0.980 ms`** | **`1.79×` faster** |
+| `TriMesh` ghost-free sliding | Sphere at `10 m/s` across `20` flat triangles (`120` steps) | — | `x=20.000 m`, `vx=10.000`, `vy=0.0` | **`100.00%` velocity retained** |
+| Bullet CCD thin-wall stop | `100` trials, `240 m/s` sphere vs `0.05 m` wall | — | `100/100` stopped | **Zero tunneling** |
+| Mixed pile (`128` bodies, `8` iters) | SI vs colored wide SIMD TGS (active) | `0.818 ms/step` | `0.999 ms/step` | Sequential post-normal friction |
+| Mixed pile (`256` bodies, `8` iters) | SI vs colored wide SIMD TGS (active) | `1.179 ms/step` | `1.399 ms/step` | Sequential post-normal friction |
+| Mixed pile (`512` bodies, `8` iters) | SI vs colored wide SIMD TGS (active) | `1.388 ms/step` | `1.890 ms/step` | Sequential post-normal friction |
+| `8×10` humanoid ragdolls (`80` limbs) | Active TGS vs sleep-enabled TGS (`180`-step warmup) | `0.544 ms/step` | `0.696 ms/step` *(0/80 settled)* | `0.54 ms` / step for 8 ragdolls |
+| Resting grid (`128` boxes, TGS) | Active vs sleeping (`90`-step warmup) | `1.622 ms/step` | **`1.219 ms/step`** (`128/128` asleep) | **`1.33×` faster** |
+| Resting grid (`256` boxes, TGS) | Active vs sleeping (`90`-step warmup) | `3.175 ms/step` | **`2.356 ms/step`** (`256/256` asleep) | **`1.35×` faster** |
+| Resting grid (`512` boxes, TGS) | Active vs sleeping (`90`-step warmup) | `6.792 ms/step` | **`5.171 ms/step`** (`512/512` asleep) | **`1.31×` faster** |
+
+*(Note: sleeping resting grids already skip integration completely and cut step time by ~1.31–1.35×; remaining per-step cost is narrowphase/solver still evaluating awake-free sleeping-vs-static contacts.)*
+
+New strict `--prove` kernels (`67/67` total, `0 checked`): `fletch.collision3d_dyn_bvh_aabb_candidates`, `fletch.wide_support_x8`, `fletch.physics3d_recycle_contacts_x8`, `fletch.physics3d_solve_contacts_wide_tgs`.

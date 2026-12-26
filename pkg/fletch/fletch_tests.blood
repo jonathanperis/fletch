@@ -15075,3 +15075,240 @@ test "M82 wide SIMD TGS solver, 20-box stack, 128-body pile, zero-alloc step, an
         assert p.is_finite() && p.y > -1.0f32
     }
 }
+
+test "M83 review23 regressions: dynBVH skew/rebalance, heightfield origin, ghost seams, clustering" {
+    // 1. P0: DynamicBvh3D.rebuild_moved on 65 geometric-X items drops zero leaves.
+    let tree = DynamicBvh3D.new(80u64)
+    let x = 1.0f32
+    for i in 0..65u64 {
+        tree.insert_leaf(i.to_u32(), math.Vec3.new(x, 0.0f32, 0.0f32), math.Vec3.new(x + 0.5f32, 0.5f32, 0.5f32))
+        x = x * 2.0f32
+    }
+    // Force >= 16 dirty leaves and trigger rebuild_moved.
+    for i in 0..20u64 {
+        let p = tree.nodes[tree.slot_to_leaf[i].to_u64()].min
+        let _ = tree.move_leaf(i.to_u32(), math.Vec3.new(p.x, 5.0f32, 0.0f32), math.Vec3.new(p.x + 0.5f32, 5.5f32, 0.5f32), math.Vec3.ZERO)
+    }
+    tree.rebuild_moved()
+    assert tree.leaf_count == 65u64
+    let cands = Vec.filled(80u64, 0u32)
+    let found_n = collision3d_dyn_bvh_aabb_candidates(
+        tree.nodes, tree.root,
+        math.Vec3.new(-1e25f32, -10.0f32, -10.0f32),
+        math.Vec3.new(1e25f32, 10.0f32, 10.0f32),
+        mut cands,
+    )
+    assert found_n == 65u64
+    for i in 0..65u64 {
+        assert tree.slot_to_leaf[i] != DYN_BVH_NONE
+    }
+
+    // 2. P1: Insert-only alternating-axis geometric 3^k leaves trigger auto-rebalance (zero dropped subtrees).
+    let tree2 = DynamicBvh3D.new(80u64)
+    let r = 1.0f32
+    for i in 0..65u64 {
+        let mn = match i % 3u64 {
+            0u64 => math.Vec3.new(r, 0.0f32, 0.0f32),
+            1u64 => math.Vec3.new(0.0f32, r, 0.0f32),
+            _ => math.Vec3.new(0.0f32, 0.0f32, r),
+        }
+        tree2.insert_leaf(i.to_u32(), mn, mn.add(math.Vec3.splat(1.0f32)))
+        if i < 40u64 { r = r * 2.0f32 } else { r = r * 1.5f32 }
+    }
+    let found_n2 = collision3d_dyn_bvh_aabb_candidates(
+        tree2.nodes, tree2.root,
+        math.Vec3.new(-1e25f32, -1e25f32, -1e25f32),
+        math.Vec3.new(1e25f32, 1e25f32, 1e25f32),
+        mut cands,
+    )
+    assert found_n2 == 65u64
+
+    // 3. P1: sweep_subshape_vs_slot Heightfield respects field.origin().y.
+    let tf = TerrainField.flat(8u32, 8u32, 2.0f32, math.Vec3.new(0.0f32, 10.0f32, 0.0f32), 0.0f32)
+    let cw = CollisionWorld3D.new(8u64)
+    let hfid = cw.register_heightfield(tf)
+    let _hc = cw.spawn(Collider3DDef {
+        shape: ColliderShape3D.Heightfield { field: hfid },
+        pos: math.Vec3.ZERO,
+        rot: math.Quat.IDENTITY,
+        motion: .Static,
+        filter: CollisionFilter.world_solid(),
+        surface: SurfacePropId.DEFAULT,
+        owner_body: Body3DId.NONE,
+        owner_node: NodeId.NONE,
+        user_tag: 0u64,
+    })
+    cw.sync_broadphase()
+    let tr = cw.trace_hull(.Sphere { radius: 0.5f32 }, math.Vec3.new(6.0f32, 14.0f32, 6.0f32), math.Quat.IDENTITY, math.Vec3.new(0.0f32, -8.0f32, 0.0f32), QueryFilter3D.default())
+    assert tr.hit && approx_eq(tr.end_pos.y, 10.5f32, 0.05f32)
+
+    // 4. P2: NaN ghost inputs drop cleanly; flipped-winding coplanar triangles do not link; heightfield never flips downward.
+    let mesh_pos: [math.Vec3; 4] = [
+        math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(0.0f32, 0.0f32, 1.0f32),
+        math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(-1.0f32, 0.0f32, 0.0f32),
+    ]
+    // Tri 0 CCW (+Y) sharing edge (0, 1); Tri 1 intentionally flipped CW (-Y) same half-edge (0, 1).
+    let mesh_idx: [u32; 6] = [0u32, 1u32, 2u32, 0u32, 1u32, 3u32]
+    let bvh = Bvh3D.build_triangles(mesh_pos, mesh_idx)
+    let nbr = build_trimesh_neighbors(bvh)
+    assert nbr.edges[0u64].neighbor == TRI_NO_NEIGHBOR
+    let (gnan, _) = filter_trimesh_contact_ghost(bvh, nbr, 0u32, math.Vec3.ZERO, math.Vec3.new(0.0f32 / 0.0f32, 1.0f32, 0.0f32))
+    assert gnan == .Drop
+    let tf2 = TerrainField.flat(4u32, 4u32, 2.0f32, math.Vec3.ZERO, 0.0f32)
+    let (hnan, _) = filter_heightfield_contact_ghost(tf2, 1u32, 1u32, 0u32, math.Vec3.new(2.0f32, 0.0f32, 2.0f32), math.Vec3.new(0.0f32 / 0.0f32, 1.0f32, 0.0f32))
+    assert hnan == .Drop
+    let (hrev, hrev_n) = filter_heightfield_contact_ghost(tf2, 1u32, 1u32, 0u32, math.Vec3.new(3.0f32, 0.0f32, 3.0f32), math.Vec3.new(0.2f32, -0.98f32, 0.0f32))
+    assert hrev == .Drop || hrev_n.y >= 0.0f32
+
+    // 5. P1/P2: cluster_manifold_points_4 collinear uniqueness, NaN short path, >64 retention, permutation invariance.
+    let col_pts: [math.Vec3; 5] = [
+        math.Vec3.new(-2.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(-1.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(2.0f32, 0.0f32, 0.0f32),
+    ]
+    let col_pens: [f32; 5] = [0.01f32, 0.01f32, 0.05f32, 0.01f32, 0.01f32]
+    let col_n: [math.Vec3; 5] = [math.Vec3.Y; 5]
+    let out_i: [u32; 4] = [0u32; 4]
+    let cnt_col = cluster_manifold_points_4(col_pts, col_pens, col_n, 5u64, mut out_i)
+    assert cnt_col == 3u64
+    assert out_i[0u64] != out_i[1u64] && out_i[1u64] != out_i[2u64] && out_i[0u64] != out_i[2u64]
+    assert (out_i[0u64] == 0u32 && out_i[1u64] == 4u32) || (out_i[0u64] == 4u32 && out_i[1u64] == 0u32)
+
+    let nan_pts: [math.Vec3; 3] = [math.Vec3.ZERO, math.Vec3.new(0.0f32 / 0.0f32, 0.0f32, 0.0f32), math.Vec3.X]
+    let nan_pens: [f32; 3] = [0.01f32, 0.02f32, 0.01f32]
+    let nan_n: [math.Vec3; 3] = [math.Vec3.Y; 3]
+    assert cluster_manifold_points_4(nan_pts, nan_pens, nan_n, 3u64, mut out_i) == 2u64
+
+    // >64 extreme corner beyond index 64 is retained.
+    let big_pts = Vec.filled(72u64, math.Vec3.ZERO)
+    let big_pens = Vec.filled(72u64, 0.01f32)
+    let big_n = Vec.filled(72u64, math.Vec3.Y)
+    for bi in 0..64u64 {
+        big_pts[bi] = math.Vec3.new((bi % 8u64).to_f32() * 0.1f32, 0.0f32, (bi / 8u64).to_f32() * 0.1f32)
+    }
+    big_pts[70u64] = math.Vec3.new(10.0f32, 0.0f32, 10.0f32)
+    big_pens[70u64] = 0.05f32
+    let cnt_big = cluster_manifold_points_4(big_pts, big_pens, big_n, 72u64, mut out_i)
+    assert cnt_big >= 3u64
+    let has_70 = for k in 0..cnt_big { if out_i[k] == 70u32 { break true } } else { false }
+    assert has_70
+}
+
+test "M83 review23 regressions: SIMD support/clears, bullet CCD, sleep wakes, colored TGS" {
+    // 1. P2: wide_support_x8 +Inf in lane 0 never hides finite index 8.
+    let vx = Vec.filled(16u64, -10.0f32)
+    let vy = Vec.filled(16u64, 0.0f32)
+    let vz = Vec.filled(16u64, 0.0f32)
+    vx[0u64] = 1.0f32 / 0.0f32
+    vx[8u64] = 2.0f32
+    assert wide_support_x8(vx, vy, vz, 16u64, math.Vec3.X) == 8u64
+
+    // 2. P1: sphere_clears_hull_x8 never clears on NaN in lane 1, count > cap, or large-coord touching sweep.
+    vx[0u64] = 100.0f32
+    vx[1u64] = 0.0f32 / 0.0f32
+    assert !sphere_clears_hull_x8(vx, vy, vz, 8u64, math.Vec3.ZERO, math.Vec3.ZERO, 1.0f32)
+    vx[1u64] = 100.0f32
+    assert !sphere_clears_hull_x8(vx, vy, vz, 32u64, math.Vec3.ZERO, math.Vec3.ZERO, 1.0f32)
+    let tvx: [f32; 8] = [17000.0f32; 8]
+    let tvy: [f32; 8] = [31000.0f32; 8]
+    let tvz: [f32; 8] = [97000.0f32; 8]
+    assert !sphere_clears_hull_x8(tvx, tvy, tvz, 8u64, math.Vec3.ZERO, math.Vec3.new(17000.0f32, 31000.0f32, 97000.0f32), 0.0f32)
+
+    // 3. P1: step_with_collision mirrored bullet does not self-hit on frame 2+.
+    let pw = PhysicsWorld3D.new(math.Vec3.ZERO, 16u64, 64u64)
+    let cw = CollisionWorld3D.new(16u64)
+    let wall_c = cw.spawn(Collider3DDef.static_box(math.Vec3.new(2.0f32, 0.0f32, 0.0f32), math.Vec3.new(0.05f32, 4.0f32, 4.0f32)))
+    let _ = wall_c
+    let b_def = Body3DDef.sphere(math.Vec3.new(-2.0f32, 0.0f32, 0.0f32), 0.2f32, 1.0f32).with_bullet(true)
+    let bullet = pw.spawn(b_def)
+    let _mb = cw.spawn_from_body3d(pw, bullet, CollisionFilter.player(), SurfacePropId.DEFAULT)
+    pw.set_velocity(bullet, math.Vec3.new(120.0f32, 0.0f32, 0.0f32))
+    let _ = pw.step_with_collision(mut cw, 1.0f32 / 60.0f32, 6u32)
+    let _ = pw.step_with_collision(mut cw, 1.0f32 / 60.0f32, 6u32)
+    assert pw.position(bullet).unwrap_or(math.Vec3.new(99.0f32, 0.0f32, 0.0f32)).x < 2.0f32
+
+    // 4. P1: set_body_kind clears is_bullet and decrements bullet_count; clears sleep fields.
+    assert pw.is_body_bullet(bullet)
+    assert pw.set_body_kind(bullet, .Static, 0.0f32)
+    assert !pw.is_body_bullet(bullet) && pw.bullet_count == 0u32
+
+    // 5. P1: step_on_terrain bullet hits thin Body3D wall above flat terrain without teleporting past it.
+    let wt = PhysicsWorld3D.new(math.Vec3.ZERO, 16u64, 64u64)
+    let tf = TerrainField.flat(16u32, 16u32, 2.0f32, math.Vec3.new(-10.0f32, 0.0f32, -10.0f32), 0.0f32)
+    let _wwall = wt.spawn(Body3DDef.static_box(math.Vec3.new(1.0f32, 1.0f32, 0.0f32), math.Vec3.new(0.025f32, 2.0f32, 4.0f32)))
+    let tb = wt.spawn(Body3DDef { kind: .Dynamic, shape: .Sphere { radius: 0.2f32 }, pos: math.Vec3.new(-1.0f32, 0.25f32, 0.0f32), vel: math.Vec3.new(240.0f32, -10.0f32, 0.0f32), mass: 1.0f32, is_bullet: true })
+    let _ = wt.step_on_terrain(tf, 1.0f32 / 60.0f32, 6u32)
+    assert wt.position(tb).unwrap_or(math.Vec3.new(99.0f32, 0.0f32, 0.0f32)).x < 1.0f32
+
+    // 6. P2: Head-on fast bullets catch each other via relative-motion CCD.
+    let wh = PhysicsWorld3D.new(math.Vec3.ZERO, 8u64, 32u64)
+    let ba = wh.spawn(Body3DDef { kind: .Dynamic, shape: .Sphere { radius: 0.25f32 }, pos: math.Vec3.new(-2.0f32, 0.0f32, 0.0f32), vel: math.Vec3.new(240.0f32, 0.0f32, 0.0f32), mass: 1.0f32, is_bullet: true })
+    let bb = wh.spawn(Body3DDef { kind: .Dynamic, shape: .Sphere { radius: 0.25f32 }, pos: math.Vec3.new(2.0f32, 0.0f32, 0.0f32), vel: math.Vec3.new(-240.0f32, 0.0f32, 0.0f32), mass: 1.0f32, is_bullet: true })
+    let _ = wh.step(1.0f32 / 60.0f32, 6u32)
+    assert wh.position(ba).unwrap_or(math.Vec3.new(99.0f32, 0.0f32, 0.0f32)).x < wh.position(bb).unwrap_or(math.Vec3.new(-99.0f32, 0.0f32, 0.0f32)).x
+
+    // 7. P1: Wide TGS NaN/negative/tail parity + Softness3D overflow + recycle invalid slop zeroing.
+    let soft_big = Softness3D.new(1e38f32, 1.0f32, 1.0f32 / 60.0f32)
+    assert std.f32.is_finite(soft_big.bias_rate) && std.f32.is_finite(soft_big.mass_scale) && std.f32.is_finite(soft_big.impulse_scale)
+    let ws = WideTgsScratch3D.new(16u64)
+    ws.sep[0u64] = 0.0f32 / 0.0f32
+    ws.mu[0u64] = -1.0f32
+    ws.mu[1u64] = 0.0f32
+    ws.vt1[1u64] = 1e-7f32
+    ws.inv_kt1[1u64] = 1.0f32
+    ws.mu[8u64] = 0.0f32
+    ws.vt1[8u64] = 1e-7f32
+    ws.inv_kt1[8u64] = 1.0f32
+    ws.inv_k[0u64] = 1.0f32; ws.inv_k[1u64] = 1.0f32; ws.inv_k[8u64] = 1.0f32
+    ws.vn[0u64] = -1.0f32; ws.vn[1u64] = -1.0f32; ws.vn[8u64] = -1.0f32
+    assert physics3d_solve_contacts_wide_tgs(ws.vn, ws.inv_k, ws.sep, ws.bias_rate, ws.mass_scale, ws.impulse_scale, mut ws.jn_acc, ws.mu, ws.vt1, ws.vt2, ws.inv_kt1, ws.inv_kt2, mut ws.jt1_acc, mut ws.jt2_acc, -60.0f32, 4.0f32, 9u64, mut ws.djn_out, mut ws.djt1_out, mut ws.djt2_out) == 0u64
+    let _ = physics3d_solve_contacts_wide_tgs(ws.vn, ws.inv_k, ws.sep, ws.bias_rate, ws.mass_scale, ws.impulse_scale, mut ws.jn_acc, ws.mu, ws.vt1, ws.vt2, ws.inv_kt1, ws.inv_kt2, mut ws.jt1_acc, mut ws.jt2_acc, 60.0f32, 4.0f32, 9u64, mut ws.djn_out, mut ws.djt1_out, mut ws.djt2_out)
+    assert std.f32.is_finite(ws.jn_acc[0u64]) && ws.jt1_acc[1u64] == 0.0f32 && ws.jt1_acc[8u64] == 0.0f32
+    let r_zero = Vec.filled(8u64, 1u8)
+    let r_ax = Vec.filled(8u64, 0.0f32); let r_fl = Vec.filled(8u64, 0u32)
+    assert physics3d_recycle_contacts_x8(r_ax, r_ax, r_ax, r_ax, r_ax, r_ax, r_ax, r_ax, r_ax, r_ax, r_ax, r_ax, r_ax, r_fl, 8u64, -1.0f32, mut r_zero) == 0u64
+    assert r_zero[0u64] == 0u8 && r_zero[7u64] == 0u8
+
+    // 8. P1: physics3d_solve_colored_tgs packed_ci prevents pi scatter drift when a heavy contact precedes a normal contact.
+    let wp = PhysicsWorld3D.new(math.Vec3.ZERO, 8u64, 8u64)
+    let h1 = wp.spawn(Body3DDef.sphere(math.Vec3.new(0.0f32, 0.0f32, 0.0f32), 0.5f32, 1e10f32))
+    let h2 = wp.spawn(Body3DDef.sphere(math.Vec3.new(1.0f32, 0.0f32, 0.0f32), 0.5f32, 1e10f32))
+    let n1 = wp.spawn(Body3DDef.sphere(math.Vec3.new(10.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32))
+    let n2 = wp.spawn(Body3DDef.sphere(math.Vec3.new(11.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32))
+    wp.set_velocity(n1, math.Vec3.new(5.0f32, 0.0f32, 0.0f32))
+    wp.set_velocity(n2, math.Vec3.new(-5.0f32, 0.0f32, 0.0f32))
+    wp.contacts_buf[0u64] = Contact3D { body_a: h1, body_b: h2, normal: math.Vec3.X, point: math.Vec3.new(0.5f32, 0.0f32, 0.0f32), penetration: 0.01f32, is_sensor: false }
+    wp.contacts_buf[1u64] = Contact3D { body_a: n1, body_b: n2, normal: math.Vec3.X, point: math.Vec3.new(10.5f32, 0.0f32, 0.0f32), penetration: 0.01f32, is_sensor: false }
+    physics3d_solve_colored_tgs(mut wp.bodies, wp.contacts_buf, 2u64, 1.0f32 / 60.0f32, 4u32, 0.5f32, mut wp.solver_states, mut wp.color_scratch, mut wp.tgs_scratch)
+    assert wp.velocity(n1).unwrap_or(math.Vec3.X).x <= 0.1f32
+    assert wp.velocity(n2).unwrap_or(math.Vec3.X.neg()).x >= -0.1f32
+
+    // 9. P1: Sleep wakes on support despawn, gravity change, and restitution bounce works under TGS.
+    let ws2 = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 8u64, 64u64)
+    ws2.set_sleep_enabled(true); ws2.set_tgs_solver_enabled(true)
+    let fl = ws2.spawn(Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(10.0f32, 0.5f32, 10.0f32)))
+    let box_s = ws2.spawn(Body3DDef.box_dyn(math.Vec3.new(0.0f32, 0.5f32, 0.0f32), math.Vec3.splat(0.5f32), 1.0f32))
+    for _k in 0..80u64 { let _ = ws2.step(1.0f32 / 60.0f32, 8u32) }
+    assert ws2.is_body_sleeping(box_s)
+    assert ws2.despawn(fl)
+    assert !ws2.is_body_sleeping(box_s)
+    let fl2 = ws2.spawn(Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(10.0f32, 0.5f32, 10.0f32)))
+    let _ = fl2
+    ws2.set_position(box_s, math.Vec3.new(0.0f32, 0.5f32, 0.0f32))
+    ws2.set_velocity(box_s, math.Vec3.ZERO)
+    for _k in 0..80u64 { let _ = ws2.step(1.0f32 / 60.0f32, 8u32) }
+    assert ws2.is_body_sleeping(box_s)
+    ws2.set_gravity(math.Vec3.new(0.0f32, 9.81f32, 0.0f32))
+    assert !ws2.is_body_sleeping(box_s)
+    // Restitution bounce check under TGS.
+    let wb = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 4u64, 16u64)
+    wb.set_tgs_solver_enabled(true)
+    let _f3 = wb.spawn(Body3DDef { kind: .Static, shape: .Box { half_extents: math.Vec3.new(10.0f32, 0.5f32, 10.0f32) }, pos: math.Vec3.new(0.0f32, -0.5f32, 0.0f32), restitution: 0.9f32 })
+    let ball = wb.spawn(Body3DDef { kind: .Dynamic, shape: .Sphere { radius: 0.5f32 }, pos: math.Vec3.new(0.0f32, 0.49f32, 0.0f32), vel: math.Vec3.new(0.0f32, -8.0f32, 0.0f32), mass: 1.0f32, restitution: 0.9f32 })
+    let _ = wb.step(1.0f32 / 60.0f32, 8u32)
+    assert wb.velocity(ball).unwrap_or(math.Vec3.ZERO).y > 4.0f32
+}

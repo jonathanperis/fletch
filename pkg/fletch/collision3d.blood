@@ -712,15 +712,20 @@ priv struct ColHullSlot {
     hull: ConvexHull3D
 }
 
+/// Sine of the 1-degree dihedral tolerance used by ghost-edge elimination.
 pub const NEIGHBOR_TOLERANCE: f64 = 0.01745240643728351
+/// Sentinel indicating a triangle half-edge has no 2-manifold neighbor.
 pub const TRI_NO_NEIGHBOR: u32 = 0xFFFFFFFFu32
 priv const TRI_EDGE_FLAG_BOUNDARY: u32 = 1u32
 priv const TRI_EDGE_FLAG_CONVEX: u32 = 2u32
 priv const TRI_EDGE_FLAG_CONCAVE: u32 = 4u32
 priv const TRI_EDGE_FLAG_FLAT: u32 = 8u32
 
+/// `DynBvhNode3D.flags` bit marking a leaf node.
 pub const DYN_BVH_LEAF: u32 = 0x80000000u32
+/// `DynBvhNode3D.flags` bit marking a leaf displaced since the last balanced rebuild.
 pub const DYN_BVH_MOVED: u32 = 0x40000000u32
+/// Sentinel for an absent node index in `DynamicBvh3D`.
 pub const DYN_BVH_NONE: u32 = 0xFFFFFFFFu32
 
 /// Classification returned by 3D mesh/heightfield ghost-edge elimination.
@@ -752,6 +757,7 @@ pub struct TriMeshNeighbors3D {
     pub vert_tri_count: Vec<u32>
 }
 
+/// Creates an empty `TriMeshNeighbors3D` adjacency table.
 pub fn TriMeshNeighbors3D.empty() -> TriMeshNeighbors3D {
     TriMeshNeighbors3D {
         tri_count: 0u64,
@@ -776,6 +782,8 @@ priv struct WeldVertRec3D {
 priv struct EdgeAdjRec3D {
     lo: u32
     hi: u32
+    wa: u32
+    wb: u32
     tri: u32
     edge_idx: u32
 }
@@ -848,8 +856,8 @@ priv fn build_trimesh_neighbors(bvh: view Bvh3D) -> TriMeshNeighbors3D {
     let ey = (bb.max.y.to_f64() - bb.min.y.to_f64())
     let ez = (bb.max.z.to_f64() - bb.min.z.to_f64())
     let max_ext = std.num.max(1.0, std.num.max(ex, std.num.max(ey, ez)))
-    let quant_step = max_ext * 1e-5
-    let inv_q = if std.f64.is_finite(quant_step) && quant_step > 1e-9 { 1.0 / quant_step } else { 1e5 }
+    let quant_step = std.num.clamp(max_ext * 1e-6, 1e-6, 1e-4)
+    let inv_q = if std.f64.is_finite(quant_step) && quant_step > 1e-9 { 1.0 / quant_step } else { 1e6 }
 
     // 1. Deterministically weld coincident seam vertices via sorted quantized coords.
     let weld_recs: Vec<WeldVertRec3D> = Vec.with_capacity(p_len)
@@ -940,7 +948,7 @@ priv fn build_trimesh_neighbors(bvh: view Bvh3D) -> TriMeshNeighbors3D {
             if wa == wb { continue }
             let lo = if wa < wb { wa } else { wb }
             let hi = if wa < wb { wb } else { wa }
-            edge_recs.push(EdgeAdjRec3D { lo, hi, tri: ti.to_u32(), edge_idx: ei })
+            edge_recs.push(EdgeAdjRec3D { lo, hi, wa, wb, tri: ti.to_u32(), edge_idx: ei })
         }
     }
 
@@ -954,10 +962,10 @@ priv fn build_trimesh_neighbors(bvh: view Bvh3D) -> TriMeshNeighbors3D {
         while rj < er_len && edge_recs[rj].lo == r0.lo && edge_recs[rj].hi == r0.hi {
             rj = rj + 1u64
         }
-        // Only link clean 2-manifold seams between two distinct triangles.
+        // Only link clean oppositely-wound 2-manifold seams between two distinct triangles.
         if rj - ri == 2u64 {
             let r1 = edge_recs[ri + 1u64]
-            if r0.tri != r1.tri {
+            if r0.tri != r1.tri && r0.wa == r1.wb && r0.wb == r1.wa {
                 let t0 = r0.tri.to_u64()
                 let t1 = r1.tri.to_u64()
                 let n0 = dv_from_v3(face_normals[t0])
@@ -1091,10 +1099,10 @@ priv fn eval_edge_voronoi_ghost(
     let eff_n1 = if back_side { dv_neg(n1) } else { n1 }
     let eff_ed = if back_side { dv_neg(ed) } else { ed }
     if (flags & TRI_EDGE_FLAG_FLAT) != 0u32 {
-        if dv_dot(cn, eff_n0) >= -0.05 {
-            return (.Snap, dv_to_v3(eff_n0))
+        if !back_side && dv_dot(cn, n0) < -0.05 {
+            return (.Drop, dv_to_v3(cn))
         }
-        return (.Drop, dv_to_v3(cn))
+        return (.Snap, dv_to_v3(eff_n0))
     }
     if (flags & TRI_EDGE_FLAG_CONCAVE) != 0u32 {
         if back_side {
@@ -1138,7 +1146,10 @@ pub fn filter_trimesh_contact_ghost(
     local_normal_t2b: math.Vec3,
 ) -> (GhostVerdict, math.Vec3) {
     let ti = tri_idx.to_u64()
-    if !local_pt.is_finite() || !local_normal_t2b.is_finite() || ti >= neighbors.tri_count {
+    if !local_pt.is_finite() || !local_normal_t2b.is_finite() {
+        return (.Drop, local_normal_t2b)
+    }
+    if ti >= neighbors.tri_count {
         return (.Admit, local_normal_t2b)
     }
     let base = ti * 3u64
@@ -1166,6 +1177,9 @@ pub fn filter_trimesh_contact_ghost(
     let p1 = dv_from_v3(bvh.positions[i1])
     let p2 = dv_from_v3(bvh.positions[i2])
     let (u, v, w) = tri_bary_coords_f64(dv_from_v3(local_pt), p0, p1, p2)
+    if u < -0.25 || v < -0.25 || w < -0.25 {
+        return (.Admit, dv_to_v3(cn))
+    }
     let eff_n0 = if back_side { dv_neg(n0) } else { n0 }
 
     // Interior face contact — admit when already aligned with the face normal.
@@ -1194,12 +1208,25 @@ pub fn filter_trimesh_contact_ghost(
     }
 
     // Edge-seam check along the closest edge (`w`->e0: 0-1, `u`->e1: 1-2, `v`->e2: 2-0).
+    // Prefer an adjacent internal seam over a boundary edge when near a corner.
     let edge_tol = 0.08
     let best_edge = 3u32
     let min_b = edge_tol
-    if w <= min_b { min_b = w; best_edge = 0u32 }
-    if u <= min_b { min_b = u; best_edge = 1u32 }
-    if v <= min_b { min_b = v; best_edge = 2u32 }
+    let best_nbr = 3u32
+    let min_nb = edge_tol
+    let b_coords: [f64; 3] = [w, u, v]
+    for ei in 0..3u32 {
+        let bc = b_coords[ei.to_u64()]
+        if bc >= -0.25 && bc <= edge_tol {
+            if bc <= min_b { min_b = bc; best_edge = ei }
+            let e_cand = neighbors.edges[base + ei.to_u64()]
+            if e_cand.neighbor != TRI_NO_NEIGHBOR && e_cand.neighbor.to_u64() < neighbors.tri_count && bc <= min_nb {
+                min_nb = bc
+                best_nbr = ei
+            }
+        }
+    }
+    if best_nbr < 3u32 { best_edge = best_nbr }
     if best_edge < 3u32 {
         let e_info = neighbors.edges[base + best_edge.to_u64()]
         if e_info.neighbor != TRI_NO_NEIGHBOR && e_info.neighbor.to_u64() < neighbors.tri_count {
@@ -1260,7 +1287,7 @@ pub fn filter_heightfield_contact_ghost(
     local_normal_t2b: math.Vec3,
 ) -> (GhostVerdict, math.Vec3) {
     if !local_pt.is_finite() || !local_normal_t2b.is_finite() {
-        return (.Admit, local_normal_t2b)
+        return (.Drop, local_normal_t2b)
     }
     let (ok0, n0, p0, p1, p2) = hf_tri_normal_f64(field, cx, cz, tri_half)
     if !ok0 { return (.Admit, local_normal_t2b) }
@@ -1274,17 +1301,33 @@ pub fn filter_heightfield_contact_ghost(
         return (.Admit, dv_to_v3(cn))
     }
     let (u, v, w) = tri_bary_coords_f64(dv_from_v3(local_pt), p0, p1, p2)
+    if u < -0.25 || v < -0.25 || w < -0.25 {
+        return (.Admit, dv_to_v3(cn))
+    }
     let edge_tol = 0.08
     let best_edge = 3u32
     let min_b = edge_tol
-    if w <= min_b { min_b = w; best_edge = 0u32 }
-    if u <= min_b { min_b = u; best_edge = 1u32 }
-    if v <= min_b { min_b = v; best_edge = 2u32 }
+    let best_nbr = 3u32
+    let min_nb = edge_tol
+    let cols = field.cols()
+    let rows = field.rows()
+    let b_coords: [f64; 3] = [w, u, v]
+    for ei in 0..3u32 {
+        let bc = b_coords[ei.to_u64()]
+        if bc >= -0.25 && bc <= edge_tol {
+            if bc <= min_b { min_b = bc; best_edge = ei }
+            let e_has_nbr = if tri_half == 0u32 {
+                match ei { 0u32 => cx > 0u32, 1u32 => true, _ => cz > 0u32 }
+            } else {
+                match ei { 0u32 => true, 1u32 => cz + 2u32 < rows, _ => cx + 2u32 < cols }
+            }
+            if e_has_nbr && bc <= min_nb { min_nb = bc; best_nbr = ei }
+        }
+    }
+    if best_nbr < 3u32 { best_edge = best_nbr }
     if best_edge >= 3u32 {
         return (.Admit, dv_to_v3(cn))
     }
-    let cols = field.cols()
-    let rows = field.rows()
     let has_nbr = false
     let ncx = cx
     let ncz = cz
@@ -1327,14 +1370,15 @@ pub fn filter_heightfield_contact_ghost(
     } else {
         TRI_EDGE_FLAG_CONVEX
     }
-    eval_edge_voronoi_ghost(cn, n0, n1, ed, flags, dv_dot(cn, n0) < -0.05)
+    // Heightfields are single-sided upward surfaces; never lock reverse EPA normals downward.
+    eval_edge_voronoi_ghost(cn, n0, n1, ed, flags, false)
 }
 
 // ---------------------------------------------------------------------------
 // Paired-Child Dynamic BVH (`0 checked` proved traversal kernel #64)
 // ---------------------------------------------------------------------------
 
-/// Contiguous paired-child dynamic BVH node (`40 B`, `Copy`).
+/// Contiguous paired-child dynamic BVH node (`36 B`, `Copy`).
 /// Internal nodes store their two children contiguously at `[child_or_slot, child_or_slot + 1]`.
 /// Leaf nodes set `DYN_BVH_LEAF` in `flags` and store the collider slot index in `child_or_slot`.
 @derive(Copy)
@@ -1422,6 +1466,7 @@ pub struct DynamicBvh3D {
     rebuild_items: Vec<DynBvhRebuildItem3D>
 }
 
+/// Allocates a paired-child dynamic BVH pre-sized for `max_slots` colliders.
 pub fn DynamicBvh3D.new(max_slots: u64) -> DynamicBvh3D {
     let cap = if max_slots < 16u64 { 16u64 } else { max_slots }
     DynamicBvh3D {
@@ -1437,6 +1482,7 @@ pub fn DynamicBvh3D.new(max_slots: u64) -> DynamicBvh3D {
     }
 }
 
+/// Removes all nodes and resets slot mappings while retaining backing storage.
 pub fn DynamicBvh3D.clear(mut tree: DynamicBvh3D) {
     tree.nodes.clear()
     for elem in mut tree.slot_to_leaf {
@@ -1539,14 +1585,15 @@ priv fn dyn_insert_fat(mut tree: DynamicBvh3D, slot: u32, fat_min: math.Vec3, fa
         let (cmn, cmx) = dyn_aabb_union(tree.nodes[ni].min, tree.nodes[ni].max, fat_min, fat_max)
         let comb_area = dyn_aabb_area(cmn, cmx)
         let cost_here = 2.0f32 * comb_area
-        let inherit = 2.0f32 * (comb_area - cur_area)
+        let delta_area = comb_area - cur_area
+        let inherit = if std.f32.is_finite(delta_area) { 2.0f32 * delta_area } else { 0.0f32 }
         let (lmn, lmx) = dyn_aabb_union(tree.nodes[p].min, tree.nodes[p].max, fat_min, fat_max)
         let l_old = dyn_aabb_area(tree.nodes[p].min, tree.nodes[p].max)
         let cost_l = dyn_aabb_area(lmn, lmx) + inherit - (if (tree.nodes[p].flags & DYN_BVH_LEAF) != 0u32 { 0.0f32 } else { l_old })
         let (rmn, rmx) = dyn_aabb_union(tree.nodes[p + 1u64].min, tree.nodes[p + 1u64].max, fat_min, fat_max)
         let r_old = dyn_aabb_area(tree.nodes[p + 1u64].min, tree.nodes[p + 1u64].max)
         let cost_r = dyn_aabb_area(rmn, rmx) + inherit - (if (tree.nodes[p + 1u64].flags & DYN_BVH_LEAF) != 0u32 { 0.0f32 } else { r_old })
-        if cost_here < cost_l && cost_here < cost_r {
+        if !std.f32.is_finite(cost_l) || !std.f32.is_finite(cost_r) || (cost_here < cost_l && cost_here < cost_r) {
             let _ = new_area
             break
         }
@@ -1597,8 +1644,13 @@ priv fn dyn_insert_fat(mut tree: DynamicBvh3D, slot: u32, fat_min: math.Vec3, fa
     if old_sib.parent != DYN_BVH_NONE {
         dyn_refit_up(mut tree, old_sib.parent)
     }
+    // Keep tree height strictly below the 64-entry iterative traversal stack even on insert-only skewed inputs.
+    if guard > 40u64 && tree.leaf_count >= 4u64 {
+        dyn_rebuild_all(mut tree)
+    }
 }
 
+/// Inserts a collider slot's tight world AABB expanded by `fat_margin` into the dynamic BVH.
 pub fn DynamicBvh3D.insert_leaf(mut tree: DynamicBvh3D, slot: u32, tight_min: math.Vec3, tight_max: math.Vec3) {
     let si = slot.to_u64()
     if si < tree.slot_to_leaf.len() && tree.slot_to_leaf[si] != DYN_BVH_NONE {
@@ -1611,13 +1663,14 @@ pub fn DynamicBvh3D.insert_leaf(mut tree: DynamicBvh3D, slot: u32, tight_min: ma
     dyn_insert_fat(mut tree, slot, fmin, fmax, 0u32)
 }
 
+/// Removes a collider slot from the dynamic BVH, returning `true` if it was present.
 pub fn DynamicBvh3D.remove_leaf(mut tree: DynamicBvh3D, slot: u32) -> bool {
     let si = slot.to_u64()
     if si >= tree.slot_to_leaf.len() { return false }
     let leaf = tree.slot_to_leaf[si]
     if leaf == DYN_BVH_NONE || leaf.to_u64() >= tree.nodes.len() { return false }
-    tree.slot_to_leaf[si] = DYN_BVH_NONE
     if leaf == tree.root {
+        tree.slot_to_leaf[si] = DYN_BVH_NONE
         tree.root = DYN_BVH_NONE
         tree.leaf_count = 0u64
         tree.dirty_leaves = 0u64
@@ -1632,6 +1685,8 @@ pub fn DynamicBvh3D.remove_leaf(mut tree: DynamicBvh3D, slot: u32) -> bool {
     let pi = par.to_u64()
     let sbi = sib.to_u64()
     if pi >= tree.nodes.len() || sbi >= tree.nodes.len() { return false }
+    let was_moved = (tree.nodes[li].flags & DYN_BVH_MOVED) != 0u32
+    tree.slot_to_leaf[si] = DYN_BVH_NONE
     let sib_node = tree.nodes[sbi]
     let grand = tree.nodes[pi].parent
     tree.nodes[pi] = DynBvhNode3D {
@@ -1655,12 +1710,14 @@ pub fn DynamicBvh3D.remove_leaf(mut tree: DynamicBvh3D, slot: u32) -> bool {
     }
     tree.free_pairs.push(pair)
     if tree.leaf_count > 0u64 { tree.leaf_count = tree.leaf_count - 1u64 }
+    if was_moved && tree.dirty_leaves > 0u64 { tree.dirty_leaves = tree.dirty_leaves - 1u64 }
     if grand != DYN_BVH_NONE {
         dyn_refit_up(mut tree, grand)
     }
     true
 }
 
+/// Updates a collider slot's fat AABB when its tight bounds leave hysteresis padding.
 pub fn DynamicBvh3D.move_leaf(
     mut tree: DynamicBvh3D,
     slot: u32,
@@ -1685,9 +1742,12 @@ pub fn DynamicBvh3D.move_leaf(
     let m = tree.fat_margin
     let fmin = math.Vec3.new(tight_min.x - m, tight_min.y - m, tight_min.z - m)
     let fmax = math.Vec3.new(tight_max.x + m, tight_max.y + m, tight_max.z + m)
-    let dx = if std.f32.is_finite(disp.x) { disp.x * tree.disp_mult } else { 0.0f32 }
-    let dy = if std.f32.is_finite(disp.y) { disp.y * tree.disp_mult } else { 0.0f32 }
-    let dz = if std.f32.is_finite(disp.z) { disp.z * tree.disp_mult } else { 0.0f32 }
+    let rx = disp.x * tree.disp_mult
+    let ry = disp.y * tree.disp_mult
+    let rz = disp.z * tree.disp_mult
+    let dx = if std.f32.is_finite(rx) { rx } else { 0.0f32 }
+    let dy = if std.f32.is_finite(ry) { ry } else { 0.0f32 }
+    let dz = if std.f32.is_finite(rz) { rz } else { 0.0f32 }
     if dx < 0.0f32 { fmin.x = fmin.x + dx } else { fmax.x = fmax.x + dx }
     if dy < 0.0f32 { fmin.y = fmin.y + dy } else { fmax.y = fmax.y + dy }
     if dz < 0.0f32 { fmin.z = fmin.z + dz } else { fmax.z = fmax.z + dz }
@@ -1704,11 +1764,7 @@ priv fn dyn_item_center_axis(it: DynBvhRebuildItem3D, axis: u32) -> f32 {
     }
 }
 
-/// Rebuilds a balanced contiguous paired-child tree from all live fat leaves when dirty ratio is high.
-pub fn DynamicBvh3D.rebuild_moved(mut tree: DynamicBvh3D) {
-    if tree.leaf_count < 4u64 || (tree.dirty_leaves * 4u64 < tree.leaf_count && tree.dirty_leaves < 16u64) {
-        return
-    }
+priv fn dyn_rebuild_all(mut tree: DynamicBvh3D) {
     tree.rebuild_items.clear()
     for i in 0..tree.nodes.len() {
         let nd = tree.nodes[i]
@@ -1777,24 +1833,29 @@ pub fn DynamicBvh3D.rebuild_moved(mut tree: DynamicBvh3D) {
             cmin = math.Vec3.new(std.f32.min(cmin.x, cx), std.f32.min(cmin.y, cy), std.f32.min(cmin.z, cz))
             cmax = math.Vec3.new(std.f32.max(cmax.x, cx), std.f32.max(cmax.y, cy), std.f32.max(cmax.z, cz))
         }
-        let ex = cmax.x - cmin.x
-        let ey = cmax.y - cmin.y
-        let ez = cmax.z - cmin.z
-        let axis = if ex >= ey && ex >= ez { 0u32 } else if ey >= ez { 1u32 } else { 2u32 }
-        let mid_val = match axis { 0u32 => (cmin.x + cmax.x) * 0.5f32, 1u32 => (cmin.y + cmax.y) * 0.5f32, _ => (cmin.z + cmax.z) * 0.5f32 }
-        let li = s
-        let ri = e
-        while li < ri {
-            if dyn_item_center_axis(tree.rebuild_items[li], axis) < mid_val {
-                li = li + 1u64
-            } else {
-                ri = ri - 1u64
-                let tmp = tree.rebuild_items[li]
-                tree.rebuild_items[li] = tree.rebuild_items[ri]
-                tree.rebuild_items[ri] = tmp
+        let mid = s + cnt / 2u64
+        if sp < 48u64 {
+            let ex = cmax.x - cmin.x
+            let ey = cmax.y - cmin.y
+            let ez = cmax.z - cmin.z
+            let axis = if ex >= ey && ex >= ez { 0u32 } else if ey >= ez { 1u32 } else { 2u32 }
+            let mid_val = match axis { 0u32 => (cmin.x + cmax.x) * 0.5f32, 1u32 => (cmin.y + cmax.y) * 0.5f32, _ => (cmin.z + cmax.z) * 0.5f32 }
+            if std.f32.is_finite(mid_val) {
+                let li = s
+                let ri = e
+                while li < ri {
+                    if dyn_item_center_axis(tree.rebuild_items[li], axis) < mid_val {
+                        li = li + 1u64
+                    } else {
+                        ri = ri - 1u64
+                        let tmp = tree.rebuild_items[li]
+                        tree.rebuild_items[li] = tree.rebuild_items[ri]
+                        tree.rebuild_items[ri] = tmp
+                    }
+                }
+                if li > s && li < e { mid = li }
             }
         }
-        let mid = if li == s || li == e { s + cnt / 2u64 } else { li }
         let pair = tree.nodes.len().to_u32()
         tree.nodes.push(empty_dyn_bvh_node())
         tree.nodes.push(empty_dyn_bvh_node())
@@ -1805,19 +1866,28 @@ pub fn DynamicBvh3D.rebuild_moved(mut tree: DynamicBvh3D) {
             child_or_slot: pair,
             flags: 0u32,
         }
+        // Push the larger partition first so smaller half is popped first, bounding stack depth <= ceil(log2(n)) <= 32.
         if sp + 2u64 <= 64u64 {
-            st_node[sp] = pair + 1u32; st_s[sp] = mid.to_u32(); st_e[sp] = e.to_u32(); st_par[sp] = ni.to_u32(); sp = sp + 1u64
-            st_node[sp] = pair; st_s[sp] = s.to_u32(); st_e[sp] = mid.to_u32(); st_par[sp] = ni.to_u32(); sp = sp + 1u64
-        } else {
-            // Unlikely >64 depth guard: collapse children into leaf-safe bounds without losing items.
-            let it0 = tree.rebuild_items[s]
-            tree.nodes[pair.to_u64()] = DynBvhNode3D { min: bmin, max: bmax, parent: ni.to_u32(), child_or_slot: it0.slot, flags: DYN_BVH_LEAF }
-            if it0.slot.to_u64() < tree.slot_to_leaf.len() { tree.slot_to_leaf[it0.slot.to_u64()] = pair }
+            if (mid - s) >= (e - mid) {
+                st_node[sp] = pair; st_s[sp] = s.to_u32(); st_e[sp] = mid.to_u32(); st_par[sp] = ni.to_u32(); sp = sp + 1u64
+                st_node[sp] = pair + 1u32; st_s[sp] = mid.to_u32(); st_e[sp] = e.to_u32(); st_par[sp] = ni.to_u32(); sp = sp + 1u64
+            } else {
+                st_node[sp] = pair + 1u32; st_s[sp] = mid.to_u32(); st_e[sp] = e.to_u32(); st_par[sp] = ni.to_u32(); sp = sp + 1u64
+                st_node[sp] = pair; st_s[sp] = s.to_u32(); st_e[sp] = mid.to_u32(); st_par[sp] = ni.to_u32(); sp = sp + 1u64
+            }
         }
     }
     tree.root = 0u32
     tree.leaf_count = n
     tree.dirty_leaves = 0u64
+}
+
+/// Rebuilds a balanced contiguous paired-child tree from all live fat leaves when dirty ratio is high.
+pub fn DynamicBvh3D.rebuild_moved(mut tree: DynamicBvh3D) {
+    if tree.leaf_count < 4u64 || (tree.dirty_leaves * 4u64 < tree.leaf_count && tree.dirty_leaves < 16u64) {
+        return
+    }
+    dyn_rebuild_all(mut tree)
 }
 
 priv struct ColTriMeshSlot {
@@ -2083,9 +2153,6 @@ pub fn CollisionWorld3D.unregister_hull(mut w: CollisionWorld3D, id: ConvexHullI
         soa_vx: Vec.with_capacity(0u64),
         soa_vy: Vec.with_capacity(0u64),
         soa_vz: Vec.with_capacity(0u64),
-        soa_nx: Vec.with_capacity(0u64),
-        soa_ny: Vec.with_capacity(0u64),
-        soa_nz: Vec.with_capacity(0u64),
         inscribed_radius: 0.0f32,
     }
     let _ = empty_pts
@@ -4107,10 +4174,11 @@ priv fn sweep_subshape_vs_slot(
                 while cx <= cx1 {
                     let x0 = (org.x.to_f64() + cx.to_f64() * cs).to_f32()
                     let x1 = (org.x.to_f64() + (cx + 1u32).to_f64() * cs).to_f32()
-                    let h00 = tf.height_at_vertex(cx, cz)
-                    let h10 = tf.height_at_vertex(cx + 1u32, cz)
-                    let h01 = tf.height_at_vertex(cx, cz + 1u32)
-                    let h11 = tf.height_at_vertex(cx + 1u32, cz + 1u32)
+                    let oy = org.y.to_f64()
+                    let h00 = (oy + tf.height_at_vertex(cx, cz).to_f64()).to_f32()
+                    let h10 = (oy + tf.height_at_vertex(cx + 1u32, cz).to_f64()).to_f32()
+                    let h01 = (oy + tf.height_at_vertex(cx, cz + 1u32).to_f64()).to_f32()
+                    let h11 = (oy + tf.height_at_vertex(cx + 1u32, cz + 1u32).to_f64()).to_f32()
                     let c_mny = std.f32.min(std.f32.min(h00, h10), std.f32.min(h01, h11)).to_f64()
                     let c_mxy = std.f32.max(std.f32.max(h00, h10), std.f32.max(h01, h11)).to_f64()
                     let (ch, cte, _) = col_ray_aabb_slab_f64(lp, ld, dv(x0.to_f64() - lhe.x, c_mny - lhe.y, z0.to_f64() - lhe.z), dv(x1.to_f64() + lhe.x, c_mxy + lhe.y, z1.to_f64() + lhe.z), std.f64.min(t_max, best_t))
