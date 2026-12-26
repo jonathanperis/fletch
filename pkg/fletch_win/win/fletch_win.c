@@ -911,6 +911,7 @@ typedef struct FletchWinCtx {
     HWND hwnd;
     int32_t offscreen;
     int32_t d3d_ready;
+    int32_t occluded;
     int32_t is_warp;
     int32_t fullscreen;
     RECT saved_rect;
@@ -1101,6 +1102,9 @@ static void win_push_event(FletchWinCtx *c, uint32_t kind, uint32_t code, float 
 
 #ifndef DXGI_STATUS_OCCLUDED
 #define DXGI_STATUS_OCCLUDED ((HRESULT)0x087A0001L)
+#endif
+#ifndef DXGI_PRESENT_TEST
+#define DXGI_PRESENT_TEST 0x00000001UL
 #endif
 #ifndef DXGI_ERROR_DEVICE_REMOVED
 #define DXGI_ERROR_DEVICE_REMOVED ((HRESULT)0x887A0005L)
@@ -4070,10 +4074,15 @@ int32_t fletch_win_end_frame(uint64_t handle) {
     FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
     if (!c->d3d_ready) return 0;
     if (c->swap != NULL) {
-        HRESULT hr = IDXGISwapChain_Present(c->swap, 1u, 0u);
+        HRESULT hr = c->occluded
+            ? IDXGISwapChain_Present(c->swap, 0u, DXGI_PRESENT_TEST)
+            : IDXGISwapChain_Present(c->swap, 1u, 0u);
         if (hr == DXGI_STATUS_OCCLUDED) {
+            c->occluded = 1;
+            Sleep(1u);
             return 1;
         }
+        c->occluded = 0;
         if (win_hr_device_lost(hr)) {
             c->d3d_ready = 0;
             return 0;

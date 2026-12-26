@@ -9096,10 +9096,18 @@ static void linux_stop_all_rumble(FletchLinuxWindow *win) {
             stop_ev.code = (uint16_t)win->js_ff_id[i];
             stop_ev.value = 0;
             ssize_t wr = write(win->js_ev_fds[i], &stop_ev, sizeof(stop_ev));
-            (void)wr;
+            if (wr == (ssize_t)sizeof(stop_ev) || (wr < 0 && (errno == ENODEV || errno == EBADF))) {
+                win->js_ff_active[i] = 0u;
+                win->js_ff_end_ns[i] = 0u;
+            } else {
+                /* Transient EAGAIN/EINTR/short write: expire deadline so next poll retries stop. */
+                win->js_ff_active[i] = 1u;
+                win->js_ff_end_ns[i] = 0u;
+            }
+        } else {
+            win->js_ff_active[i] = 0u;
+            win->js_ff_end_ns[i] = 0u;
         }
-        win->js_ff_active[i] = 0u;
-        win->js_ff_end_ns[i] = 0u;
     }
 #else
     (void)win;
