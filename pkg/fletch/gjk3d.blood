@@ -24,6 +24,81 @@ pub struct ConvexHull3D {
     pub centroid: math.Vec3
     pub bound_radius: f32
     pub inertia_unit_mass: math.Vec3
+    pub soa_vx: Vec<f32>
+    pub soa_vy: Vec<f32>
+    pub soa_vz: Vec<f32>
+    pub soa_nx: Vec<f32>
+    pub soa_ny: Vec<f32>
+    pub soa_nz: Vec<f32>
+    pub inscribed_radius: f32
+}
+
+/// Reusable zero-alloc scratch workspace for 8-wide SIMD hull SAT queries.
+pub struct CollideScratch {
+    pub face_dots: Vec<f32>
+    pub edge_mask: Vec<u32>
+}
+
+pub fn CollideScratch.new() -> CollideScratch {
+    CollideScratch {
+        face_dots: Vec.with_capacity(MAX_CONVEX_HULL_FACES),
+        edge_mask: Vec.with_capacity(MAX_CONVEX_HULL_FACES),
+    }
+}
+
+priv fn build_hull_soa_and_inscribed(
+    verts: [math.Vec3],
+    face_normals: [math.Vec3],
+    face_offsets: [f32],
+    centroid: math.Vec3,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, f32) {
+    let vn = verts.len()
+    let v_pad = if vn == 0u64 { 0u64 } else { ((vn + 7u64) / 8u64) * 8u64 }
+    let soa_vx: Vec<f32> = Vec.with_capacity(v_pad)
+    let soa_vy: Vec<f32> = Vec.with_capacity(v_pad)
+    let soa_vz: Vec<f32> = Vec.with_capacity(v_pad)
+    if vn > 0u64 {
+        let last_v = verts[vn - 1u64]
+        for i in 0..v_pad {
+            let v = if i < vn { verts[i] } else { last_v }
+            let fx = if std.f32.is_finite(v.x) { v.x } else { 0.0f32 }
+            let fy = if std.f32.is_finite(v.y) { v.y } else { 0.0f32 }
+            let fz = if std.f32.is_finite(v.z) { v.z } else { 0.0f32 }
+            soa_vx.push(fx)
+            soa_vy.push(fy)
+            soa_vz.push(fz)
+        }
+    }
+    let fn_len = face_normals.len()
+    let n_pad = if fn_len == 0u64 { 0u64 } else { ((fn_len + 7u64) / 8u64) * 8u64 }
+    let soa_nx: Vec<f32> = Vec.with_capacity(n_pad)
+    let soa_ny: Vec<f32> = Vec.with_capacity(n_pad)
+    let soa_nz: Vec<f32> = Vec.with_capacity(n_pad)
+    if fn_len > 0u64 {
+        let last_n = face_normals[fn_len - 1u64]
+        for i in 0..n_pad {
+            let nm = if i < fn_len { face_normals[i] } else { last_n }
+            soa_nx.push(if std.f32.is_finite(nm.x) { nm.x } else { 0.0f32 })
+            soa_ny.push(if std.f32.is_finite(nm.y) { nm.y } else { 1.0f32 })
+            soa_nz.push(if std.f32.is_finite(nm.z) { nm.z } else { 0.0f32 })
+        }
+    }
+    let min_in = 1e30f32
+    let found_in = false
+    for fi in 0..fn_len {
+        if fi < face_offsets.len() {
+            let nm = face_normals[fi]
+            if nm.is_finite() && centroid.is_finite() && std.f32.is_finite(face_offsets[fi]) {
+                let d = face_offsets[fi] - (nm.x * centroid.x + nm.y * centroid.y + nm.z * centroid.z)
+                if std.f32.is_finite(d) && (!found_in || d < min_in) {
+                    min_in = d
+                    found_in = true
+                }
+            }
+        }
+    }
+    let inscribed = if found_in && min_in > 0.0f32 { min_in } else { 0.0f32 }
+    (soa_vx, soa_vy, soa_vz, soa_nx, soa_ny, soa_nz, inscribed)
 }
 
 /// Narrowphase contact result emitted by GJK+EPA and analytical capsule solvers.
@@ -50,6 +125,163 @@ pub const GjkContact3D.MISS: GjkContact3D = GjkContact3D {
 // ---------------------------------------------------------------------------
 // Proved hot-loop kernels (0 checked under `blood profile ... --prove`)
 // ---------------------------------------------------------------------------
+
+/// Portable 8-wide `std.simd.f32x8` hull support index kernel (`0 checked` proved kernel #65).
+/// Returns the vertex index in `0..count` maximizing `dot(v, dir)` (matches `gjk3d_support_index` on finite inputs).
+pub fn wide_support_x8(
+    vx: [f32],
+    vy: [f32],
+    vz: [f32],
+    count: u64,
+    dir: math.Vec3,
+) -> u64 {
+    let lx = vx.len()
+    let ly = vy.len()
+    let lz = vz.len()
+    let min_l = if lx < ly { lx } else { ly }
+    let cap = if min_l < lz { min_l } else { lz }
+    let n = if count < cap { count } else { cap }
+    if n == 0u64 || !dir.is_finite() { return 0u64 }
+    let dx_v = std.simd.f32x8.splat(dir.x)
+    let dy_v = std.simd.f32x8.splat(dir.y)
+    let dz_v = std.simd.f32x8.splat(dir.z)
+    let best_dots = std.simd.f32x8.splat(-3.4e38f32)
+    let best_idxs = std.simd.u32x8.splat(0u32)
+    let lane_offs = std.simd.u32x8.from_array([0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32])
+    let base = 0u64
+    let safe_n = n & 0xFFFFFFFFFFFFFFF8u64
+    while base + 8u64 <= safe_n && base + 8u64 <= cap {
+        let px = std.simd.f32x8.load_slice(vx, base)
+        let py = std.simd.f32x8.load_slice(vy, base)
+        let pz = std.simd.f32x8.load_slice(vz, base)
+        let dots = std.simd.f32x8.fma(px, dx_v, std.simd.f32x8.fma(py, dy_v, std.simd.f32x8.mul(pz, dz_v)))
+        let better = dots > best_dots
+        best_dots = std.simd.f32x8.select(better, dots, best_dots)
+        let cur_idxs = std.simd.u32x8.wrapping_add(std.simd.u32x8.splat(base.to_u32()), lane_offs)
+        best_idxs = std.simd.u32x8.select(better, cur_idxs, best_idxs)
+        base = base + 8u64
+    }
+    let best_idx = 0u64
+    let best_dot = -3.4e38f32
+    let found = false
+    if safe_n > 0u64 {
+        let da = std.simd.f32x8.to_array(best_dots)
+        let ia = std.simd.u32x8.to_array(best_idxs)
+        for k in 0..8u64 {
+            let d = da[k]
+            let idx = ia[k].to_u64()
+            if idx < n && std.f32.is_finite(d) && (!found || d > best_dot || (d == best_dot && idx < best_idx)) {
+                best_dot = d
+                best_idx = idx
+                found = true
+            }
+        }
+    }
+    while base < n && base < cap {
+        let d = vx[base] * dir.x + vy[base] * dir.y + vz[base] * dir.z
+        if std.f32.is_finite(d) && (!found || d > best_dot || (d == best_dot && base < best_idx)) {
+            best_dot = d
+            best_idx = base
+            found = true
+        }
+        base = base + 1u64
+    }
+    best_idx
+}
+
+/// Conservative 8-wide SIMD separating-halfspace check for a swept sphere `(p0 -> p1, radius)`
+/// against a convex hull's SoA vertex cloud. Returning `true` guarantees zero intersection.
+pub fn sphere_clears_hull_x8(
+    vx: [f32],
+    vy: [f32],
+    vz: [f32],
+    count: u64,
+    p0: math.Vec3,
+    p1: math.Vec3,
+    radius: f32,
+) -> bool {
+    let lx = vx.len()
+    let ly = vy.len()
+    let lz = vz.len()
+    let min_l = if lx < ly { lx } else { ly }
+    let cap = if min_l < lz { min_l } else { lz }
+    let n = if count < cap { count } else { cap }
+    if n == 0u64 || !p0.is_finite() || !p1.is_finite() || !std.f32.is_finite(radius) || radius < 0.0f32 {
+        return false
+    }
+    let pad = radius + 1e-3f32
+    let lo_x = std.f32.min(p0.x, p1.x) - pad
+    let hi_x = std.f32.max(p0.x, p1.x) + pad
+    let lo_y = std.f32.min(p0.y, p1.y) - pad
+    let hi_y = std.f32.max(p0.y, p1.y) + pad
+    let lo_z = std.f32.min(p0.z, p1.z) - pad
+    let hi_z = std.f32.max(p0.z, p1.z) + pad
+    let min_xv = std.simd.f32x8.splat(3.4e38f32)
+    let max_xv = std.simd.f32x8.splat(-3.4e38f32)
+    let min_yv = std.simd.f32x8.splat(3.4e38f32)
+    let max_yv = std.simd.f32x8.splat(-3.4e38f32)
+    let min_zv = std.simd.f32x8.splat(3.4e38f32)
+    let max_zv = std.simd.f32x8.splat(-3.4e38f32)
+    let base = 0u64
+    let safe_n = n & 0xFFFFFFFFFFFFFFF8u64
+    while base + 8u64 <= safe_n && base + 8u64 <= cap {
+        let px = std.simd.f32x8.load_slice(vx, base)
+        let py = std.simd.f32x8.load_slice(vy, base)
+        let pz = std.simd.f32x8.load_slice(vz, base)
+        min_xv = std.simd.f32x8.min(min_xv, px)
+        max_xv = std.simd.f32x8.max(max_xv, px)
+        min_yv = std.simd.f32x8.min(min_yv, py)
+        max_yv = std.simd.f32x8.max(max_yv, py)
+        min_zv = std.simd.f32x8.min(min_zv, pz)
+        max_zv = std.simd.f32x8.max(max_zv, pz)
+        base = base + 8u64
+    }
+    let mnx = std.simd.f32x8.reduce_min(min_xv)
+    let mxx = std.simd.f32x8.reduce_max(max_xv)
+    let mny = std.simd.f32x8.reduce_min(min_yv)
+    let mxy = std.simd.f32x8.reduce_max(max_yv)
+    let mnz = std.simd.f32x8.reduce_min(min_zv)
+    let mxz = std.simd.f32x8.reduce_max(max_zv)
+    while base < n && base < cap {
+        let x = vx[base]; let y = vy[base]; let z = vz[base]
+        if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(z) { return false }
+        if x < mnx { mnx = x }; if x > mxx { mxx = x }
+        if y < mny { mny = y }; if y > mxy { mxy = y }
+        if z < mnz { mnz = z }; if z > mxz { mxz = z }
+        base = base + 1u64
+    }
+    if !std.f32.is_finite(mnx) || !std.f32.is_finite(mxx)
+        || !std.f32.is_finite(mny) || !std.f32.is_finite(mxy)
+        || !std.f32.is_finite(mnz) || !std.f32.is_finite(mxz)
+    {
+        return false
+    }
+    if mxx < lo_x || mnx > hi_x || mxy < lo_y || mny > hi_y || mxz < lo_z || mnz > hi_z {
+        return true
+    }
+    // Also test the perpendicular axis across the segment direction for diagonal near-misses.
+    let seg = p1.sub(p0)
+    if seg.length_sq() > 1e-6f32 {
+        let ref_u = if std.f32.abs(seg.y) < std.f32.abs(seg.x) { math.Vec3.Y } else { math.Vec3.X }
+        let perp = seg.cross(ref_u).normalize_or_zero()
+        if perp.length_sq() > 0.25f32 {
+            let sp = p0.dot(perp)
+            let p_min = 3.4e38f32
+            let p_max = -3.4e38f32
+            let bi = 0u64
+            while bi < n && bi < cap {
+                let d = vx[bi] * perp.x + vy[bi] * perp.y + vz[bi] * perp.z
+                if d < p_min { p_min = d }
+                if d > p_max { p_max = d }
+                bi = bi + 1u64
+            }
+            if p_max < sp - pad || p_min > sp + pad {
+                return true
+            }
+        }
+    }
+    false
+}
 
 /// Returns the index of the vertex maximizing `dot(v, local_dir)`.
 /// When `local_dir` is non-finite, returns the first finite vertex (or `0` if none exist).
@@ -254,6 +486,8 @@ pub fn ConvexHull3D.duplicate(h: view ConvexHull3D) -> ConvexHull3D {
     for i in 0..h.face_offsets.len() { face_offsets.push(h.face_offsets[i]) }
     let face_tris: Vec<u32> = Vec.with_capacity(h.face_tris.len())
     for i in 0..h.face_tris.len() { face_tris.push(h.face_tris[i]) }
+    let (soa_vx, soa_vy, soa_vz, soa_nx, soa_ny, soa_nz, inscribed_radius) =
+        build_hull_soa_and_inscribed(vertices, face_normals, face_offsets, h.centroid)
     ConvexHull3D {
         vertices,
         face_normals,
@@ -264,6 +498,13 @@ pub fn ConvexHull3D.duplicate(h: view ConvexHull3D) -> ConvexHull3D {
         centroid: h.centroid,
         bound_radius: h.bound_radius,
         inertia_unit_mass: h.inertia_unit_mass,
+        soa_vx,
+        soa_vy,
+        soa_vz,
+        soa_nx,
+        soa_ny,
+        soa_nz,
+        inscribed_radius,
     }
 }
 
@@ -289,6 +530,15 @@ pub fn ConvexHull3D.recenter(move h: ConvexHull3D) -> (ConvexHull3D, math.Vec3) 
     h.aabb_min = mn
     h.aabb_max = mx
     h.centroid = math.Vec3.ZERO
+    let (svx, svy, svz, snx, sny, snz, ins_r) =
+        build_hull_soa_and_inscribed(h.vertices, h.face_normals, h.face_offsets, math.Vec3.ZERO)
+    h.soa_vx = svx
+    h.soa_vy = svy
+    h.soa_vz = svz
+    h.soa_nx = snx
+    h.soa_ny = sny
+    h.soa_nz = snz
+    h.inscribed_radius = ins_r
     (h, old_c)
 }
 
@@ -728,6 +978,8 @@ pub fn ConvexHull3D.from_points(points: [math.Vec3]) -> Option<ConvexHull3D> {
     let (aabb_min, aabb_max) = convex_hull_world_aabb(out_verts, math.Vec3.ZERO, math.Quat.IDENTITY)
     if !aabb_min.is_finite() || !aabb_max.is_finite() { return .None }
 
+    let (soa_vx, soa_vy, soa_vz, soa_nx, soa_ny, soa_nz, inscribed_radius) =
+        build_hull_soa_and_inscribed(out_verts, out_normals, out_offsets, centroid)
     let hull = ConvexHull3D {
         vertices: out_verts,
         face_normals: out_normals,
@@ -738,6 +990,13 @@ pub fn ConvexHull3D.from_points(points: [math.Vec3]) -> Option<ConvexHull3D> {
         centroid,
         bound_radius,
         inertia_unit_mass: math.Vec3.new(ix32, iy32, iz32),
+        soa_vx,
+        soa_vy,
+        soa_vz,
+        soa_nx,
+        soa_ny,
+        soa_nz,
+        inscribed_radius,
     }
     if hull.is_valid() { .Some(hull) } else { .None }
 }
@@ -1643,6 +1902,156 @@ pub fn gjk_collide_hulls(
         make_prim_hull_f64(dv_from_v3(pos_a), rot_a),
         hull_a.vertices,
         make_prim_hull_f64(dv_from_v3(pos_b), rot_b),
+        hull_b.vertices,
+    )
+}
+
+/// Dirk Gregorius Gauss-map arc intersection predicate for Minkowski-sum edge culling.
+/// `a` and `b` are adjacent face normals of hull A (in world space); `c` and `d` are negated adjacent
+/// face normals of hull B; returns `true` iff the dual arcs intersect on the unit sphere.
+pub fn gauss_map_edges_build_minkowski(
+    a: math.Vec3,
+    b: math.Vec3,
+    c: math.Vec3,
+    d: math.Vec3,
+) -> bool {
+    let bxa = b.cross(a)
+    let dxc = d.cross(c)
+    let cba = c.dot(bxa)
+    let dba = d.dot(bxa)
+    let adc = a.dot(dxc)
+    let bdc = b.dot(dxc)
+    cba * dba < 0.0f32 && adc * bdc < 0.0f32 && cba * bdc > 0.0f32
+}
+
+/// 8-wide SIMD SAT fast-reject box-vs-hull narrowphase (`normal` points `box -> hull`).
+pub fn gjk_collide_box_hull_sat(
+    pos_a: math.Vec3,
+    rot_a: math.Quat,
+    half_extents_a: math.Vec3,
+    hull_b: view ConvexHull3D,
+    pos_b: math.Vec3,
+    rot_b: math.Quat,
+    mut scratch: CollideScratch,
+) -> GjkContact3D {
+    if !hull_b.is_valid() || !pos_a.is_finite() || !pos_b.is_finite() || !valid_box_he(half_extents_a) {
+        return GjkContact3D.MISS
+    }
+    let qa = if rot_a.is_finite() { rot_a.normalize_or_identity() } else { math.Quat.IDENTITY }
+    let qb = if rot_b.is_finite() { rot_b.normalize_or_identity() } else { math.Quat.IDENTITY }
+    let q_b_inv = qb.conjugate()
+    let box_ax: [math.Vec3; 3] = [
+        qa.mul_vec3(math.Vec3.X),
+        qa.mul_vec3(math.Vec3.Y),
+        qa.mul_vec3(math.Vec3.Z),
+    ]
+    let he_arr: [f32; 3] = [half_extents_a.x, half_extents_a.y, half_extents_a.z]
+    let vn_b = hull_b.vertices.len()
+    let sep_eps = 1e-4f32
+    scratch.face_dots.clear()
+    if hull_b.soa_vx.len() >= 8u64 {
+        for ai in 0..3u64 {
+            let ax_w = box_ax[ai]
+            let s_pos = wide_support_x8(hull_b.soa_vx, hull_b.soa_vy, hull_b.soa_vz, vn_b, q_b_inv.mul_vec3(ax_w.neg()))
+            if s_pos < vn_b {
+                let pb = pos_b.add(qb.mul_vec3(hull_b.vertices[s_pos]))
+                let sep = pb.sub(pos_a).dot(ax_w) - he_arr[ai]
+                scratch.face_dots.push(sep)
+                if sep > sep_eps { return GjkContact3D.MISS }
+            }
+            let s_neg = wide_support_x8(hull_b.soa_vx, hull_b.soa_vy, hull_b.soa_vz, vn_b, q_b_inv.mul_vec3(ax_w))
+            if s_neg < vn_b {
+                let pb = pos_b.add(qb.mul_vec3(hull_b.vertices[s_neg]))
+                let sep = pos_a.sub(pb).dot(ax_w) - he_arr[ai]
+                scratch.face_dots.push(sep)
+                if sep > sep_eps { return GjkContact3D.MISS }
+            }
+        }
+        // Test hull B's face normals against analytical box support.
+        for fi in 0..hull_b.face_normals.len() {
+            let n_l = hull_b.face_normals[fi]
+            let n_w = qb.mul_vec3(n_l)
+            let box_ext = std.f32.abs(n_w.dot(box_ax[0u64])) * he_arr[0u64]
+                + std.f32.abs(n_w.dot(box_ax[1u64])) * he_arr[1u64]
+                + std.f32.abs(n_w.dot(box_ax[2u64])) * he_arr[2u64]
+            let sep = pos_a.sub(pos_b).dot(n_w) - box_ext - hull_b.face_offsets[fi]
+            if sep > sep_eps { return GjkContact3D.MISS }
+        }
+    }
+    let empty_v: [math.Vec3; 0] = []
+    gjk_epa_prims(
+        make_prim_box_f64(dv_from_v3(pos_a), qa, dv_from_v3(half_extents_a)),
+        empty_v,
+        make_prim_hull_f64(dv_from_v3(pos_b), qb),
+        hull_b.vertices,
+    )
+}
+
+/// 8-wide SIMD SAT fast-reject hull-hull narrowphase with inscribed-sphere early-out and exact `f64`
+/// GJK+EPA contact emission on overlaps or edge-separating pairs. Zero allocations once `scratch` is warmed.
+pub fn gjk_collide_hulls_sat(
+    hull_a: view ConvexHull3D,
+    pos_a: math.Vec3,
+    rot_a: math.Quat,
+    hull_b: view ConvexHull3D,
+    pos_b: math.Vec3,
+    rot_b: math.Quat,
+    mut scratch: CollideScratch,
+) -> GjkContact3D {
+    if !hull_a.is_valid() || !hull_b.is_valid() || !pos_a.is_finite() || !pos_b.is_finite() {
+        return GjkContact3D.MISS
+    }
+    let qa = if rot_a.is_finite() { rot_a.normalize_or_identity() } else { math.Quat.IDENTITY }
+    let qb = if rot_b.is_finite() { rot_b.normalize_or_identity() } else { math.Quat.IDENTITY }
+    let ca = pos_a.add(qa.mul_vec3(hull_a.centroid))
+    let cb = pos_b.add(qb.mul_vec3(hull_b.centroid))
+    let delta_c = cb.sub(ca)
+    let dist_sq = delta_c.length_sq()
+    let sum_br = hull_a.bound_radius + hull_b.bound_radius
+    if std.f32.is_finite(dist_sq) && std.f32.is_finite(sum_br) && dist_sq > sum_br * sum_br + 1e-4f32 {
+        return GjkContact3D.MISS
+    }
+    let sum_ir = hull_a.inscribed_radius + hull_b.inscribed_radius
+    let skip_sep_axes = std.f32.is_finite(dist_sq) && sum_ir > 0.0f32 && dist_sq <= sum_ir * sum_ir * 0.99f32
+    scratch.face_dots.clear()
+    if !skip_sep_axes && hull_a.soa_vx.len() >= 8u64 && hull_b.soa_vx.len() >= 8u64 {
+        let q_b_inv = qb.conjugate()
+        let q_a_inv = qa.conjugate()
+        let vn_a = hull_a.vertices.len()
+        let vn_b = hull_b.vertices.len()
+        let b_in_a = q_a_inv.mul_vec3(pos_b.sub(pos_a))
+        let a_in_b = q_b_inv.mul_vec3(pos_a.sub(pos_b))
+        let sep_eps = 1e-4f32
+        // Test A's face normals against B's 8-wide support vertex.
+        for fi in 0..hull_a.face_normals.len() {
+            let n_l = hull_a.face_normals[fi]
+            let n_w = qa.mul_vec3(n_l)
+            let neg_n_b = q_b_inv.mul_vec3(n_w.neg())
+            let bi_sup = wide_support_x8(hull_b.soa_vx, hull_b.soa_vy, hull_b.soa_vz, vn_b, neg_n_b)
+            if bi_sup < vn_b {
+                let pb_in_a = b_in_a.add(q_a_inv.mul_vec3(qb.mul_vec3(hull_b.vertices[bi_sup])))
+                let sep = pb_in_a.dot(n_l) - hull_a.face_offsets[fi]
+                scratch.face_dots.push(sep)
+                if sep > sep_eps { return GjkContact3D.MISS }
+            }
+        }
+        // Test B's face normals against A's 8-wide support vertex.
+        for fi in 0..hull_b.face_normals.len() {
+            let n_l = hull_b.face_normals[fi]
+            let n_w = qb.mul_vec3(n_l)
+            let neg_n_a = q_a_inv.mul_vec3(n_w.neg())
+            let ai_sup = wide_support_x8(hull_a.soa_vx, hull_a.soa_vy, hull_a.soa_vz, vn_a, neg_n_a)
+            if ai_sup < vn_a {
+                let pa_in_b = a_in_b.add(q_b_inv.mul_vec3(qa.mul_vec3(hull_a.vertices[ai_sup])))
+                let sep = pa_in_b.dot(n_l) - hull_b.face_offsets[fi]
+                if sep > sep_eps { return GjkContact3D.MISS }
+            }
+        }
+    }
+    gjk_epa_prims(
+        make_prim_hull_f64(dv_from_v3(pos_a), qa),
+        hull_a.vertices,
+        make_prim_hull_f64(dv_from_v3(pos_b), qb),
         hull_b.vertices,
     )
 }

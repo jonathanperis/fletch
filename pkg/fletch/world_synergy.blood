@@ -1393,7 +1393,59 @@ pub fn PhysicsWorld3D.step_with_collision(
         }
     }
     let dt = std.f32.clamp(raw_dt, 0.0f32, 0.05f32)
+    snapshot_bullet_prev_poses(mut pw)
     let active = physics3d_integrate(mut pw.bodies, pw.gravity_v, dt)
+    apply_bullet_ccd_bodies(mut pw)
+    if pw.bullet_count > 0u32 {
+        let m_lim = std.num.min(pw.bodies.len(), std.num.min(pw.prev_pos.len(), pw.prev_rot.len()))
+        for bi in 0..m_lim {
+            let ba = pw.bodies[bi]
+            if !ba.alive || !ba.is_bullet || ba.kind != .Dynamic || ba.is_sensor { continue }
+            let p0 = pw.prev_pos[bi]
+            let p1 = ba.pos
+            let delta = p1.sub(p0)
+            let d_lsq = delta.length_sq()
+            if !std.f32.is_finite(d_lsq) { continue }
+            let min_ext = std.f32.max(0.01f32, body_shape_min_extent(pw.hulls, ba.shape))
+            if d_lsq <= (0.5f32 * min_ext) * (0.5f32 * min_ext) { continue }
+            let sub_shape: Option<SubShape3D> = match ba.shape {
+                .Sphere { radius } => .Some(.Sphere { radius }),
+                .Box { half_extents } => .Some(.Box { half_extents }),
+                .Capsule { radius, half_height } => .Some(.Capsule { radius, half_height }),
+                .ConvexHull { hull } => {
+                    let resolved: Option<SubShape3D> = .None
+                    if bi < cw.body_mirror_scratch.len() {
+                        let ms = cw.body_mirror_scratch[bi]
+                        if ms != 0xFFFFFFFFu32 && ms.to_u64() < cw.slots.len() {
+                            match cw.slots[ms.to_u64()].shape {
+                                .ConvexHull { hull: cw_h } => if cw.is_hull_valid(cw_h) {
+                                    resolved = .Some(.ConvexHull { hull: cw_h })
+                                },
+                                _ => {},
+                            }
+                        }
+                    }
+                    if resolved is .None {
+                        let hi = lookup_hull_idx(pw.hulls, hull)
+                        if hi < pw.hulls.len() {
+                            let r_p = std.f32.max(0.01f32, pw.hulls[hi].hull.inscribed_radius)
+                            resolved = .Some(.Sphere { radius: r_p })
+                        }
+                    }
+                    resolved
+                },
+            }
+            if sub_shape is .Some(ss) {
+                let qf = QueryFilter3D.default().with_sensors(false)
+                let tr = cw.trace_hull(ss, p0, pw.prev_rot[bi], delta, qf)
+                if tr.hit && !tr.start_solid && tr.fraction < 1.0f32 {
+                    let nudge = std.f32.min(0.004f32, min_ext * 0.1f32)
+                    let np = tr.end_pos.sub(tr.normal.scale(nudge))
+                    if np.is_finite() { pw.bodies[bi].pos = np }
+                }
+            }
+        }
+    }
     let _ = cw.sync_from_physics3d(pw)
     cw.sync_broadphase()
     populate_body_mirror_scratch(mut cw, pw)
