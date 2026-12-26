@@ -718,6 +718,7 @@ priv fn emit_body_vs_mesh_or_hf_3d(
     if is_trimesh {
         if !col_trimesh_valid(cw_trimeshes, tm_id) { return }
         let bvh: view Bvh3D = cw_trimeshes[tm_id.id.to_u64()].bvh
+        let neighbors: view TriMeshNeighbors3D = cw_trimeshes[tm_id.id.to_u64()].neighbors
         if bvh.nodes.len() == 0u64 || bvh.indices.len() < 3u64 { return }
         let prim_l = match b.shape {
             .Sphere { radius } => make_prim_sphere_f64(dv_from_v3(lp), radius.to_f64()),
@@ -803,6 +804,9 @@ priv fn emit_body_vs_mesh_or_hf_3d(
                         },
                     }
                     if !hit_ok || !n_t2b.is_finite() || !pt_l.is_finite() || !std.f32.is_finite(pen_l) || pen_l < 0.0f32 { continue }
+                    let (gv, gn_filt) = filter_trimesh_contact_ghost(bvh, neighbors, tri_i.to_u32(), pt_l, n_t2b)
+                    if gv == .Skip || gv == .Drop { continue }
+                    if gv == .Snap { n_t2b = gn_filt }
                     let n64 = dv_from_v3(n_t2b)
                     let pt64 = dv_from_v3(pt_l)
                     let pen64 = pen_l.to_f64()
@@ -1494,14 +1498,21 @@ pub fn PhysicsWorld3D.step_with_collision(
                 try_push_world_slot_3d(pw, bi, cw.cand_scratch[ci].to_u64(), bmin, bmax, body_filter, has_mirror, body_surface, max_wc, mut cw, mut wc_truncated)
             }
         }
-        for ei in 0..cw.dyn_count {
-            if ei >= cw.dyn_entries.len() { break }
-            let e = cw.dyn_entries[ei]
-            if e.min_x > bmax.x { break }
-            if e.max_x < bmin.x || e.max_y < bmin.y || e.min_y > bmax.y || e.max_z < bmin.z || e.min_z > bmax.z {
-                continue
+        if !cw.dyn_dirty && cw.dyn_bvh.root != DYN_BVH_NONE && cw.dyn_bvh.nodes.len() > 0u64 {
+            let dn = collision3d_dyn_bvh_aabb_candidates(cw.dyn_bvh.nodes, cw.dyn_bvh.root, bmin, bmax, mut cw.cand_scratch)
+            for ci in 0..dn {
+                try_push_world_slot_3d(pw, bi, cw.cand_scratch[ci].to_u64(), bmin, bmax, body_filter, has_mirror, body_surface, max_wc, mut cw, mut wc_truncated)
             }
-            try_push_world_slot_3d(pw, bi, e.slot.to_u64(), bmin, bmax, body_filter, has_mirror, body_surface, max_wc, mut cw, mut wc_truncated)
+        } else {
+            for ei in 0..cw.dyn_count {
+                if ei >= cw.dyn_entries.len() { break }
+                let e = cw.dyn_entries[ei]
+                if e.min_x > bmax.x { break }
+                if e.max_x < bmin.x || e.max_y < bmin.y || e.min_y > bmax.y || e.max_z < bmin.z || e.min_z > bmax.z {
+                    continue
+                }
+                try_push_world_slot_3d(pw, bi, e.slot.to_u64(), bmin, bmax, body_filter, has_mirror, body_surface, max_wc, mut cw, mut wc_truncated)
+            }
         }
     }
 
