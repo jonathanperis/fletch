@@ -2,6 +2,50 @@
 
 All notable changes to **Fletch** are documented in this file.
 
+## [0.1.0-beta.5] - 2026-12-26
+
+Upgrades pure-Blood 3D collision & rigid-body physics with `TriMesh`/`Heightfield` ghost-edge elimination, flicker-free 4-point max-area contact manifold clustering, paired-child dynamic BVH, portable 8-wide `std.simd` SoA hull support/SAT + Gauss-map culling, opt-in fast-body bullet CCD, sleep islands, 8-wide dirty-pose contact recycling, and static-last graph-colored wide SIMD TGS `Softness` solving — backed by 4 new strict `--prove` kernels (`67/67` total at `0 checked`) and full Adversarial Review #23 remediation (`docs/ADVERSARIAL-REVIEW-M83.md`).
+
+### Install
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.5 --path pkg/fletch
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.5 --path pkg/fletch_web   # zero --allow-ffi
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.5 --path pkg/fletch_mac --allow-ffi
+blood pkg add math
+blood pkg add image
+blood pkg lock
+blood pkg fetch
+```
+
+### Changes
+
+- **3D Ghost-Edge Elimination, 4-Point Manifold Clustering & Paired-Child Dynamic BVH (`collision3d.blood`, `physics3d.blood`, `world_synergy.blood`):**
+  - Precomputed directed half-edge adjacency and dihedral Voronoi planes (`TriMeshNeighbors3D`, `GhostVerdict`, `NEIGHBOR_TOLERANCE = sin(1°)`), plus analytical heightfield neighbor lookup (`filter_heightfield_contact_ghost`, single-sided upward normals, `field.origin().y` respected across sweeps). Eliminates snagging across flat/convex/concave/cliff triangle seams (`100.00%` velocity retention over 20 coplanar triangles).
+  - Implemented `cluster_manifold_points_4` / `reduce_spread_candidates_4` with tangent-plane projection, canonical sort for permutation stability, `0.25 * MANIFOLD_LINEAR_SLOP` depth tie-breaking, full convex-hull exterior gain sum, collinear unique-index guards, `is_finite` filtering, and `> 64` extreme-point retention.
+  - Added `DynamicBvh3D` paired-child dynamic BVH (`36 B` `Copy` nodes, fat-AABB hysteresis, larger-half-first balanced rebuilds, height auto-rebalance above depth `40`) and strict proved kernel #64 `fletch.collision3d_dyn_bvh_aabb_candidates` (`13 proved, 0 checked`, `1.79×` faster than linear scan on `512` boxes).
+- **8-Wide Portable `std.simd` SoA Hull Support/SAT & Opt-In Bullet CCD (`gjk3d.blood`, `physics3d.blood`, `world_synergy.blood`):**
+  - Added `ConvexHull3D.{soa_vx, soa_vy, soa_vz, inscribed_radius}`, `CollideScratch`, `wide_support_x8` (proved kernel #65, `13 proved, 0 checked`, `5.82×` faster than scalar on 64-vertex hull), `sphere_clears_hull_x8` (8-wide finiteness bitmask, `f64` shifted `perp` check with relative tolerance), `gauss_map_edges_build_minkowski`, `gjk_collide_box_hull_sat`, and `gjk_collide_hulls_sat` (`20.41×` faster than raw GJK+EPA on separated near-pairs).
+  - Added opt-in `Body3DDef.with_bullet` / `set_body_bullet` / `is_body_bullet` continuous collision detection using `f64` GJK-Raycast with relative-motion head-on sweeping, `pair_blocked_by_joint` checks, order-independent `ccd_pos_scratch` pullbacks, `step_on_terrain` `th.t <= d_len` + downward-normal guard, and `step_with_collision` mirror-filter + `ignore_body` handling (`100/100` thin-wall stops at `240 m/s`).
+- **Sleep Islands, Dirty-Pose Recycling & Static-Last Colored Wide SIMD TGS (`physics3d.blood`):**
+  - Added union-find sleep islands (`set_sleep_enabled`, `island_count`, `is_body_sleeping`, `wake_body`, `wake_all`) checking all dynamic bodies on velocity/finiteness, with wake hooks on gravity changes, `set_gravity_scale`, `set_body_kind` (clearing sleep & bullet flags when leaving `.Dynamic`), and static/kinematic `despawn`/`set_position`/`set_rotation`.
+  - Added `physics3d_recycle_contacts_x8` (proved kernel #66, `43 proved, 0 checked`), `Softness3D.new` (with overflow guards), `SolverColorScratch3D`, `physics3d_color_constraints` (dead/stale/self guards, static-last color `10`), `WideTgsScratch3D` (with `packed_ci` eliminating scatter drift), `physics3d_solve_contacts_wide_tgs` (proved kernel #67, `51 proved, 0 checked`, `NaN`/negative/Coulomb-tail hardening), and `physics3d_solve_colored_tgs_impl` (`rest_bias`, interleaved joint solves, sequential overflow color `11` before static-last `10`, post-normal sequential `t1`/`t2` Coulomb friction eliminating resting-box yaw pinwheels, bias-free relax pass, and static-excluded Baumgarte divisor).
+- **Adversarial Review #23 & Benchmarks (`docs/ADVERSARIAL-REVIEW-M83.md`, `docs/BENCHMARKS.md`):**
+  - Remediated all verified P0/P1 and targeted P2/P3 findings across 4 axes (`1 P0`, `11 P1`, `15 P2`, `10+ P3`), removed dead allocated fields (`BodyPose3D`, `ContactCacheEntry3D`, `cached_poses`, `pair_cache`, `cache_contacts`, `soa_nx/ny/nz`, `edge_mask` — saving ~3.2 MiB per max-sized world), added regression tests, and recorded AMD EPYC `--release` benchmarks in `docs/BENCHMARKS.md` Section 7.
+- **Pre-alpha API note:** `ConvexHull3D` adds 4 public fields (`soa_vx`, `soa_vy`, `soa_vz`, `inscribed_radius`) without defaults; use `ConvexHull3D.from_points` / constructors instead of raw struct literals. `set_tgs_solver_enabled` applies to `step`/`step_on_terrain` (`step_with_collision` continues to use `physics3d_solve_unified`).
+
+### Verification
+
+- `blood check`: `ok: check`; `blood lint pkg/ examples/`: `ok: 0 lint findings`.
+- `blood test --skip-tag display`: Linux **`277/277`** (`68` skipped, `0` failed, `0` refused; CI verifies `linux`, `macos`, `windows` + CodeQL).
+- `blood test --seeds 0:64 -k 'property:'`: **`66/66` passed** (`0` failed, `0` refused).
+- Standalone `--prove`: **`67/67`** kernels at `0 checked` (`'(^|[^0-9])0 checked([^0-9]|$)'`).
+- Linux ASan (`ASAN_OPTIONS=detect_leaks=0`): `fletch_linux` `21/21`, X11 Xvfb `1/1`, Weston Wayland `1/1`, `fletch_android` `12/12`, `terra_bot_web` `1/1`; C23 `-std=c23 -fno-gnu-inline-asm -Wall -Wextra -Werror -fsyntax-only` clean on `fletch_linux.c` & `fletch_android.c`.
+- Real-asset probe (`round4_probe` temp copy): **`206/206` passed** (`9/9` probes + `197` fletch tests, `ok: check`, `0` lint findings).
+- `hello_frame`: `fnv1a=14484642444526898942`.
+- Wasm32 `--emit cdylib --release --opt z` (`clang 18` / `lld 18`): `fletch_web` **`691,591 B`**, `nebula_drift_web` **`194,702 B`**, `terra_bot_web` **`471,528 B`** — all `0` imports, `gpumesh=ok`, `hdr_diorama=ok`, `m57_diorama=ok`, `stable30=ok`, `helpers=ok`.
+
 ## [0.1.0-beta.4] - 2026-12-26
 
 Adopts high-leverage pure-Blood `0.0.22` techniques (portable `std.simd` framebuffer/audio kernels, reusable triple-box blur & `PngEncoder`, analytic scanline glyph rasterizer, GPOS PairPos Format 2 + ExtensionPos, composite point anchors, TTC extraction, pure-Blood CFF1/Type 2 `.otf`, and pure-Blood `Path2D` with affine-invariant arcs, analytical bounds, dashing, joined strokes, and analytic AA), closes all Super Mango Whimsy Round 5 findings (`R5-01`, `R5-02`, `R5-03` `GpuCanvas`, `R4-06` `DXGI_STATUS_OCCLUDED`, Linux/macOS focus-loss rumble stops, and Web host polish), and resolves all P1 plus targeted P2/P3 findings from Adversarial Review #22 (`docs/ADVERSARIAL-REVIEW-M78.md`).

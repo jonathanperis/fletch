@@ -467,3 +467,25 @@
 
 ## M79 — Release `v0.1.0-beta.4` & Round 6 Handback *(Done)*
 - Bumped all 7 `pkg/*/package.blood` manifests to `0.1.0-beta.4`, rebuilt site Wasm32 (`691,591 B` / `194,702 B` / `420,881 B` Linux `clang 18`, `0` imports), synced `CHANGELOG.md`, `README.md`, `docs/BENCHMARKS.md`, and `site/`, merged via PR with 8/8 CI + CodeQL, verified live GitHub Pages and Mac Mini Chrome 159 CDP, published `v0.1.0-beta.4` tag/release, and delivered the Round 6 handback.
+
+## M80 — 3D Ghost-Edge Elimination, 4-Point Manifold Clustering & Paired-Child `DynamicBvh3D` *(Done)*
+- Precomputed directed half-edge adjacency and dihedral Voronoi planes (`TriMeshNeighbors3D`, `GhostVerdict`, `NEIGHBOR_TOLERANCE = sin(1°)`), analytical heightfield ghost filtering, flicker-free 4-point max-area convex quad contact clustering (`cluster_manifold_points_4` / `reduce_spread_candidates_4`), and paired-child `DynamicBvh3D` (`36 B` `Copy` nodes, proved kernel #64 `fletch.collision3d_dyn_bvh_aabb_candidates` `13/0`).
+
+## M81 — 8-Wide SIMD SoA Hull Support/SAT & Opt-In Bullet CCD *(Done)*
+- Added `ConvexHull3D.{soa_vx, soa_vy, soa_vz, inscribed_radius}`, `CollideScratch`, proved kernel #65 `fletch.wide_support_x8` (`13/0`, `5.82×` faster), `sphere_clears_hull_x8`, `gauss_map_edges_build_minkowski`, `gjk_collide_box_hull_sat` / `gjk_collide_hulls_sat` (`20.41×` faster), and opt-in fast-body bullet CCD (`Body3DDef.with_bullet`, `set_body_bullet`, `is_body_bullet`).
+
+## M82 — Sleep Islands, Dirty-Pose Contact Recycling & Static-Last Colored Wide SIMD TGS *(Done)*
+- Added union-find sleep islands (`set_sleep_enabled`, `island_count`, `is_body_sleeping`, `wake_body`, `wake_all`), proved kernel #66 `fletch.physics3d_recycle_contacts_x8` (`43/0`), `Softness3D`, `SolverColorScratch3D`, static-last `physics3d_color_constraints`, `WideTgsScratch3D`, and proved kernel #67 `fletch.physics3d_solve_contacts_wide_tgs` (`51/0`).
+
+## M83 — Adversarial Review #23, Remediations & Benchmarks *(Done)*
+- Audited `c161585..8e4b87a` across 4 axes in [ADVERSARIAL-REVIEW-M83.md](ADVERSARIAL-REVIEW-M83.md) (`1 P0`, `11 P1`, `15 P2`, `10+ P3`), remediated every P0/P1 and targeted P2/P3 defect (incl. `DynamicBvh3D` larger-half-first rebuild & depth `> 40` rebalance, `Heightfield` `origin.y` sweeps, `wide_support_x8`/`sphere_clears_hull_x8` finiteness masks, `step_with_collision` mirror filter + `ignore_body`, relative-motion order-independent bullet CCD, `packed_ci` eliminating TGS scatter drift, post-normal sequential `t1`/`t2` friction eliminating resting-box yaw pinwheels, static-excluded Baumgarte divisor, and dead-field removal saving ~3.2 MiB/max world), recorded AMD EPYC `--release` benchmarks in `docs/BENCHMARKS.md` Section 7, and verified `67/67` proofs, `66/66` properties, `277/277` tests, Linux/Xvfb/Weston/Android/Web ASan, and SMW `round4_probe` `9/9`.
+
+## M84 — Release `v0.1.0-beta.5` & Round 7 Handback *(Done)*
+- Bumped all 7 `pkg/*/package.blood` manifests to `0.1.0-beta.5`, rebuilt site Wasm32 (`691,591 B` / `194,702 B` / `471,528 B` Linux `clang 18`, `0` imports), synced `CHANGELOG.md`, `README.md`, `docs/BENCHMARKS.md`, and `site/`, merged via PR with 8/8 CI + CodeQL, verified live Pages and Mac Mini Chrome 159 CDP, published `v0.1.0-beta.5` tag/release, and delivered the Round 7 handback.
+
+## M85 — Apple Silicon Metal TBDR, AgX Gamma, Sky IBL Fresnel & Physics/Web Polish *(Queued / `v0.1.0-beta.6`)*
+- `pkg/fletch_mac/mac/fletch_mac.m:5051-5064` (`submit_batch_3d_impl`): coalesce consecutive 3D draws sharing active target/pass into one `MTLRenderCommandEncoder` to cut TBDR `Load`/`Store` DRAM bandwidth on 4× MSAA `RGBA16F` + `Depth32F`.
+- `pkg/fletch/postfx.blood:464` (`AgxTonemap`): default/document `gamma = 1.0` for `PostFxPass.agx` (or linearize `agx_poly` output before `pow(1/gamma)`) to prevent double-encoded sRGB shadows when callers pass `gamma = 2.2`.
+- `pkg/fletch_mac/mac/fletch_mac.m:660-663` (PBR/Blinn-Phong sky IBL specular): tint `env_s` by `f0 = mix(0.04, base_rgb, eff_metal)` with roughness/Fresnel Schlick attenuation.
+- `pkg/fletch/physics3d.blood:1473`: exclude static/kinematic bodies from `physics3d_solve_contacts` Baumgarte contact-count divisor (matching `physics3d_solve_colored_tgs_impl` and `world_synergy.blood`), and skip sleeping-vs-static pairs during narrowphase emission.
+- `R5-03` follow-up: hardware `GpuPassCanvas` custom 2D `ShaderId` PostFX (`draw_shader_texture_depth`) on WebGPU/WebGL2.
