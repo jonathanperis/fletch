@@ -699,6 +699,50 @@ if (terraPath) {
     assert.equal(u32[9], 0b00111, "A4-04 mouse buttons intact after touchend");
     assert.equal(u32[46], 9, "touch_count decremented");
     listener.dispose();
+
+    // R5-01, R5-02, and touchEmulatesMouse=false regression checks.
+    const stdButtons = Array.from({ length: 18 }, (_, i) => ({
+      pressed: i === 6 || i === 7 || i === 8 || i === 9 || i === 12 || i === 15 || i === 16 || i === 17,
+      value: i === 6 ? 0.75 : (i === 7 ? 1.0 : 0.0),
+    }));
+    const rawButtons = Array.from({ length: 10 }, (_, i) => ({ pressed: i === 6 || i === 7, value: 0.0 }));
+    const r5Pads = [
+      { connected: true, mapping: "standard", buttons: stdButtons, axes: [0.25, -0.5, 0.0, 0.0] },
+      { connected: true, mapping: "", buttons: rawButtons, axes: [0.0, 0.0, 0.0, 0.0, 0.4, -0.8] },
+      null,
+      null,
+    ];
+    Object.defineProperty(globalThis, "navigator", { value: { getGamepads: () => r5Pads }, configurable: true, writable: true });
+    const l2 = attachWebInputListeners(mockCanvas, null, { touchEmulatesMouse: false });
+    // R5-02: fallback ev.button without ev.buttons must map Right=2 -> bit1 (2), Middle=1 -> bit2 (4).
+    mockCanvas.dispatch("mousedown", { button: 2 });
+    l2.writePacketEx(mem, 0, 0, 1.0);
+    assert.equal(u32[9], 2, "R5-02 fallback Right button (ev.button=2) -> bit 1 (2)");
+    mockWin.dispatch("mouseup", { button: 2 });
+    mockCanvas.dispatch("mousedown", { button: 1 });
+    l2.writePacketEx(mem, 0, 0, 1.0);
+    assert.equal(u32[9], 4, "R5-02 fallback Middle button (ev.button=1) -> bit 2 (4)");
+    mockWin.dispatch("mouseup", { button: 1 });
+    mockCanvas.dispatch("touchstart", { cancelable: true, preventDefault() {}, changedTouches: [{ identifier: 7, clientX: 88, clientY: 99 }] });
+    l2.writePacketEx(mem, 0, 0, 1.0);
+    assert.equal(u32[9], 0, "touchEmulatesMouse=false must not OR mouse Left bit 0");
+    assert.equal(u32[46], 1, "touch_count still recorded when touchEmulatesMouse=false");
+    // R5-01: W3C Standard Gamepad button remap + analog triggers.
+    const gp0Btn = u32[18];
+    assert.equal((gp0Btn >>> 6) & 1, 1, "W3C Select(8) -> Fletch Select(6)");
+    assert.equal((gp0Btn >>> 7) & 1, 1, "W3C Start(9) -> Fletch Start(7)");
+    assert.equal((gp0Btn >>> 8) & 1, 1, "W3C Guide(16) -> Fletch Guide(8)");
+    assert.equal((gp0Btn >>> 11) & 1, 1, "W3C DpadUp(12) -> Fletch DpadUp(11)");
+    assert.equal((gp0Btn >>> 12) & 1, 1, "W3C DpadRight(15) -> Fletch DpadRight(12)");
+    assert.equal((gp0Btn >>> 13) & 1, 0, "W3C DpadDown(13) not pressed");
+    assert.equal((gp0Btn >>> 15) & 1, 1, "W3C Misc(17) -> Fletch Misc(15)");
+    assert.ok(Math.abs(f32[22 + 4] - 0.75) < 1e-6, `R5-01 LT trigger value expected 0.75, got ${f32[26]}`);
+    assert.ok(Math.abs(f32[22 + 5] - 1.0) < 1e-6, `R5-01 RT trigger value expected 1.0, got ${f32[27]}`);
+    // Non-standard gamepad falls back to raw buttons & axes[4..5].
+    assert.equal(u32[19], (1 << 6) | (1 << 7), "non-standard raw buttons preserved");
+    assert.ok(Math.abs(f32[28 + 4] - 0.4) < 1e-6, "non-standard axis4 fallback");
+    assert.ok(Math.abs(f32[28 + 5] - (-0.8)) < 1e-6, "non-standard axis5 fallback");
+    l2.dispose();
     // A4-08: Verify raised M15_DEFAULT_LIMITS allocate and free cleanly on Wasm32.
     const bigScratch = allocM15Scratch(e);
     assert.equal(bigScratch.tp.bytes, 4194304, "M15_DEFAULT_LIMITS maxTp=4MB");

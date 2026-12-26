@@ -904,7 +904,8 @@ export async function mountFletchWeb({
   function renderFrame() {
     if (disposed) return;
     if (typeof navigator.getGamepads === "function") {
-      inputState.gamepads = Array.from(navigator.getGamepads()).filter(Boolean);
+      const pads = navigator.getGamepads() || [];
+      inputState.gamepads = [0, 1, 2, 3].map((i) => (pads[i] && pads[i].connected !== false ? pads[i] : null));
     }
     backend.render(e, scratch, tick >>> 0);
     if (disposed) return;
@@ -6027,7 +6028,14 @@ function domCodeToKeyIndex(code) {
     : -1;
 }
 
-export function attachWebInputListeners(canvas, state = null) {
+const DOM_BTN_TO_MASK = [1, 4, 2, 8, 16];
+
+// W3C Standard Gamepad button index for each fletch.GamepadButton slot (0..15).
+// Buttons 6/7 in W3C Standard are analog triggers mapped to axes[4]/axes[5].
+const W3C_STD_BTN_FOR_FLETCH = [0, 1, 2, 3, 4, 5, 8, 9, 16, 10, 11, 12, 15, 13, 14, 17];
+
+export function attachWebInputListeners(canvas, state = null, options = {}) {
+  const touchEmulatesMouse = options?.touchEmulatesMouse !== false;
   const inp = state || {
     keys: new Set(),
     pressed: new Set(),
@@ -6084,7 +6092,7 @@ export function attachWebInputListeners(canvas, state = null) {
       inp.mouseButtons = ev.buttons & 31;
     } else {
       const b = Number.isInteger(ev?.button) && ev.button >= 0 && ev.button < 5 ? ev.button : 0;
-      inp.mouseButtons |= 1 << b;
+      inp.mouseButtons |= DOM_BTN_TO_MASK[b];
     }
     inp.mouseDown = inp.mouseButtons !== 0;
   };
@@ -6093,7 +6101,7 @@ export function attachWebInputListeners(canvas, state = null) {
       inp.mouseButtons = ev.buttons & 31;
     } else {
       const b = Number.isInteger(ev?.button) && ev.button >= 0 && ev.button < 5 ? ev.button : 0;
-      inp.mouseButtons &= ~(1 << b);
+      inp.mouseButtons &= ~DOM_BTN_TO_MASK[b];
     }
     inp.mouseDown = inp.mouseButtons !== 0;
   };
@@ -6114,10 +6122,12 @@ export function attachWebInputListeners(canvas, state = null) {
         inp.touches.set(t.identifier, { id: t.identifier | 0, x: Number.isFinite(tx) ? tx : 0, y: Number.isFinite(ty) ? ty : 0 });
       }
     }
-    const first = inp.touches.values().next().value;
-    if (first) {
-      inp.mouseX = first.x;
-      inp.mouseY = first.y;
+    if (touchEmulatesMouse) {
+      const first = inp.touches.values().next().value;
+      if (first) {
+        inp.mouseX = first.x;
+        inp.mouseY = first.y;
+      }
     }
   };
   const onTouchStart = (ev) => { if (ev.cancelable) ev.preventDefault(); updateTouches(ev, true); };
@@ -6167,7 +6177,8 @@ export function attachWebInputListeners(canvas, state = null) {
       }
       inp.pressed.clear();
       inp.repeat.clear();
-      u32[9] = ((inp.mouseButtons & 31) | (inp.touches.size > 0 ? 1 : 0)) >>> 0;
+      // By default (touchEmulatesMouse=true) active touches OR MouseButton.Left (bit 0) for single-pointer UI.
+      u32[9] = ((inp.mouseButtons & 31) | (touchEmulatesMouse && inp.touches.size > 0 ? 1 : 0)) >>> 0;
       f32[10] = Number.isFinite(inp.mouseX) ? inp.mouseX : 0;
       f32[11] = Number.isFinite(inp.mouseY) ? inp.mouseY : 0;
       f32[12] = Number.isFinite(inp.wheelX) ? inp.wheelX : 0;
@@ -6183,15 +6194,37 @@ export function attachWebInputListeners(canvas, state = null) {
         if (!gp) continue;
         gpMask |= 1 << pi;
         let btns = 0;
-        const bl = Math.min(16, gp.buttons ? gp.buttons.length : 0);
-        for (let bi = 0; bi < bl; bi++) {
-          if (gp.buttons[bi]?.pressed) btns |= 1 << bi;
+        const gBtns = gp.buttons || [];
+        const gAxes = gp.axes || [];
+        const isStandard = gp.mapping === "standard" || (gp.mapping !== "" && gBtns.length >= 16);
+        if (isStandard) {
+          for (let fi = 0; fi < 16; fi++) {
+            const bi = W3C_STD_BTN_FOR_FLETCH[fi];
+            if (bi < gBtns.length && gBtns[bi]?.pressed) btns |= 1 << fi;
+          }
+        } else {
+          const bl = Math.min(16, gBtns.length);
+          for (let bi = 0; bi < bl; bi++) {
+            if (gBtns[bi]?.pressed) btns |= 1 << bi;
+          }
         }
         u32[18 + pi] = btns >>> 0;
-        const al = Math.min(6, gp.axes ? gp.axes.length : 0);
-        for (let ai = 0; ai < al; ai++) {
-          const av = gp.axes[ai];
+        const stickCount = Math.min(4, gAxes.length);
+        for (let ai = 0; ai < stickCount; ai++) {
+          const av = gAxes[ai];
           f32[22 + pi * 6 + ai] = Number.isFinite(av) ? Math.max(-1, Math.min(1, av)) : 0;
+        }
+        const useBtnTriggers = isStandard || (gBtns.length >= 8 && gAxes.length <= 4);
+        if (useBtnTriggers) {
+          const ltRaw = gBtns[6] ? (typeof gBtns[6].value === "number" ? gBtns[6].value : (gBtns[6].pressed ? 1 : 0)) : 0;
+          const rtRaw = gBtns[7] ? (typeof gBtns[7].value === "number" ? gBtns[7].value : (gBtns[7].pressed ? 1 : 0)) : 0;
+          f32[22 + pi * 6 + 4] = Number.isFinite(ltRaw) ? Math.max(0, Math.min(1, ltRaw)) : 0;
+          f32[22 + pi * 6 + 5] = Number.isFinite(rtRaw) ? Math.max(0, Math.min(1, rtRaw)) : 0;
+        } else {
+          for (let ai = 4; ai < Math.min(6, gAxes.length); ai++) {
+            const av = gAxes[ai];
+            f32[22 + pi * 6 + ai] = Number.isFinite(av) ? Math.max(-1, Math.min(1, av)) : 0;
+          }
         }
       }
       u32[16] = (flags | ((gpMask & 1) !== 0 ? 8 : 0)) >>> 0;

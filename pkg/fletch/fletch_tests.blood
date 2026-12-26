@@ -13440,3 +13440,256 @@ test "M73 Review #21: meshopt strictness (A1), streaming MP3 seeks/sync (A2), ru
     assert (csm.emit_glsl450_source(csid)?).contains("layout(set=0, binding=4) uniform sampler2D _shadow_tex;")
     assert (csm.emit_hlsl50_source(csid)?).contains("register(t2)")
 }
+
+@budget(max_heap_allocs: 0)
+priv fn m75_mix_zero_alloc(mut m: Mixer, mut out: [f32]) -> u64 {
+    m.render_interleaved(mut out)
+}
+
+test "M75 SIMD framebuffer spans, blur, reusable PngEncoder, and SIMD audio parity" {
+    let widths = [1u64, 3u64, 4u64, 7u64, 8u64, 9u64, 15u64, 16u64, 17u64, 31u64, 32u64, 33u64, 65u64, 257u64]
+    let canary_b: u8 = 0xA5u8
+    let pad_b: u64 = 16u64
+
+    // 1. Differential scalar-oracle tests with canary sentinels for all SIMD framebuffer & blit spans.
+    for wi in 0..widths.len() {
+        let n = widths[wi]
+        let blen = n * 4u64
+        let total = pad_b + blen + pad_b
+
+        // clear_rgba_simd
+        let cb: Vec<u8> = Vec.filled(total, canary_b)
+        assert fb_clear_rgba_simd(mut cb[pad_b..(pad_b + blen)], 37u8, 129u8, 241u8, 200u8) == n
+        for k in 0..pad_b { assert cb[k] == canary_b && cb[pad_b + blen + k] == canary_b }
+        for px in 0..n {
+            let o = pad_b + px * 4u64
+            assert cb[o] == 37u8 && cb[o + 1u64] == 129u8 && cb[o + 2u64] == 241u8 && cb[o + 3u64] == 200u8
+        }
+
+        // Alpha, Additive, Multiply, Premultiplied span blends vs scalar Framebuffer.set_pixel.
+        let modes = [BlendMode.Alpha, .Additive, .Multiply, .Premultiplied]
+        let src_c = Rgba { r: 193u8, g: 71u8, b: 229u8, a: 137u8 }
+        for mi in 0..modes.len() {
+            let bm = modes[mi]
+            let simd_buf: Vec<u8> = Vec.filled(total, canary_b)
+            let ref_fb = Framebuffer.new(n.to_u32(), 1u32)
+            ref_fb.blend = bm
+            for px in 0..n {
+                let dr = ((px * 53u64 + 17u64) % 256u64).to_u8()
+                let dg = ((px * 97u64 + 3u64) % 256u64).to_u8()
+                let db = ((px * 29u64 + 111u64) % 256u64).to_u8()
+                let da = ((px * 61u64 + 43u64) % 256u64).to_u8()
+                let o = pad_b + px * 4u64
+                simd_buf[o] = dr; simd_buf[o + 1u64] = dg; simd_buf[o + 2u64] = db; simd_buf[o + 3u64] = da
+                let ro = px * 4u64
+                ref_fb.pixels[ro] = dr; ref_fb.pixels[ro + 1u64] = dg; ref_fb.pixels[ro + 2u64] = db; ref_fb.pixels[ro + 3u64] = da
+                ref_fb.set_pixel(px.to_i32(), 0, src_c)
+            }
+            match bm {
+                .Alpha => { assert fb_blend_span_alpha_simd(mut simd_buf[pad_b..(pad_b + blen)], n, src_c.r, src_c.g, src_c.b, src_c.a) == n }
+                .Additive => { assert fb_blend_span_additive_simd(mut simd_buf[pad_b..(pad_b + blen)], n, src_c.r, src_c.g, src_c.b, src_c.a) == n }
+                .Multiply => { assert fb_blend_span_multiply_simd(mut simd_buf[pad_b..(pad_b + blen)], n, src_c.r, src_c.g, src_c.b, src_c.a) == n }
+                .Premultiplied => { assert fb_blend_span_premul_simd(mut simd_buf[pad_b..(pad_b + blen)], n, src_c.r, src_c.g, src_c.b, src_c.a) == n }
+            }
+            for k in 0..pad_b { assert simd_buf[k] == canary_b && simd_buf[pad_b + blen + k] == canary_b }
+            for bi in 0..blen {
+                assert simd_buf[pad_b + bi] == ref_fb.pixels[bi]
+            }
+
+            // Tinted blit span vs scalar set_pixel.
+            let tint_c = Rgba { r: 210u8, g: 165u8, b: 95u8, a: 180u8 }
+            let src_img_buf: Vec<u8> = Vec.filled(blen, 0u8)
+            let dst_blit: Vec<u8> = Vec.filled(total, canary_b)
+            let ref_blit_fb = Framebuffer.new(n.to_u32(), 1u32)
+            ref_blit_fb.blend = bm
+            for px in 0..n {
+                let sr = ((px * 41u64 + 7u64) % 256u64).to_u8()
+                let sg = ((px * 73u64 + 23u64) % 256u64).to_u8()
+                let sb = ((px * 19u64 + 199u64) % 256u64).to_u8()
+                let sa = if px % 5u64 == 0u64 { 0u8 } else if px % 5u64 == 1u64 { 255u8 } else { ((px * 37u64) % 256u64).to_u8() }
+                let ro = px * 4u64
+                src_img_buf[ro] = sr; src_img_buf[ro + 1u64] = sg; src_img_buf[ro + 2u64] = sb; src_img_buf[ro + 3u64] = sa
+                let dr = ((px * 89u64 + 11u64) % 256u64).to_u8()
+                let dg = ((px * 31u64 + 67u64) % 256u64).to_u8()
+                let db = ((px * 13u64 + 149u64) % 256u64).to_u8()
+                let da = ((px * 101u64 + 5u64) % 256u64).to_u8()
+                let o = pad_b + ro
+                dst_blit[o] = dr; dst_blit[o + 1u64] = dg; dst_blit[o + 2u64] = db; dst_blit[o + 3u64] = da
+                ref_blit_fb.pixels[ro] = dr; ref_blit_fb.pixels[ro + 1u64] = dg; ref_blit_fb.pixels[ro + 2u64] = db; ref_blit_fb.pixels[ro + 3u64] = da
+                let tinted = Rgba { r: sr, g: sg, b: sb, a: sa }.tint(tint_c)
+                ref_blit_fb.set_pixel(px.to_i32(), 0, tinted)
+            }
+            assert fb_blit_span_tint_simd(mut dst_blit[pad_b..(pad_b + blen)], src_img_buf.view_of(), n, tint_c.r, tint_c.g, tint_c.b, tint_c.a, bm) == n
+            for k in 0..pad_b { assert dst_blit[k] == canary_b && dst_blit[pad_b + blen + k] == canary_b }
+            for bi in 0..blen {
+                assert dst_blit[pad_b + bi] == ref_blit_fb.pixels[bi]
+            }
+        }
+    }
+
+    // 2. Exhaustive 256x256 (dst, alpha) rounding parity for fb_blend_span_alpha_simd.
+    let row256: Vec<u8> = Vec.filled(256u64 * 4u64, 0u8)
+    for alpha in 0..256u64 {
+        let sa = alpha.to_u8()
+        for d in 0..256u64 {
+            let du = d.to_u8()
+            let o = d * 4u64
+            row256[o] = du
+            row256[o + 1u64] = (255u64 - d).to_u8()
+            row256[o + 2u64] = ((d * 3u64) % 256u64).to_u8()
+            row256[o + 3u64] = du
+        }
+        let _ = fb_blend_span_alpha_simd(mut row256[0..(256u64 * 4u64)], 256u64, 173u8, 89u8, 241u8, sa)
+        for d in 0..256u64 {
+            let o = d * 4u64
+            if sa == 0u8 {
+                assert row256[o] == d.to_u8() && row256[o + 3u64] == d.to_u8()
+            } else {
+                let er = blend_chan(173u8, d.to_u8(), alpha)
+                let eg = blend_chan(89u8, (255u64 - d).to_u8(), alpha)
+                let eb = blend_chan(241u8, ((d * 3u64) % 256u64).to_u8(), alpha)
+                let ea = std.num.min(alpha + (d * (255u64 - alpha) + 127u64) / 255u64, 255u64).to_u8()
+                assert row256[o] == er && row256[o + 1u64] == eg && row256[o + 2u64] == eb && row256[o + 3u64] == ea
+            }
+        }
+    }
+
+    // 3. Gaussian / triple-box blur: exact copy at <=0/NaN, non-zero spread at 0.25/0.5/0.75, constant preservation (exact 56-bit recip), sigma=150 non-vanishing.
+    let impulse = gen_image_color(33u32, 33u32, BLACK)
+    image_set_pixel(mut impulse, 16u32, 16u32, WHITE)
+    let copy_zero = image_blur_gaussian(impulse, 0.0f32)
+    assert image_get_pixel(copy_zero, 16u32, 16u32) == WHITE && image_get_pixel(copy_zero, 17u32, 16u32) == BLACK
+    let copy_nan = image_blur_gaussian(impulse, 0.0f32 / 0.0f32)
+    assert image_get_pixel(copy_nan, 16u32, 16u32) == WHITE
+    let small_sigmas = [0.25f32, 0.5f32, 0.75f32, 1.5f32, 2.0f32, 4.0f32, 20.0f32, 150.0f32]
+    let b_scratch = BlurScratch.new()
+    let b_out: Vec<u8> = []
+    for si in 0..small_sigmas.len() {
+        let sg = small_sigmas[si]
+        image_blur_gaussian_into(impulse, sg, mut b_scratch, mut b_out)
+        let b_img = image.Image { w: 33u32, h: 33u32, pixels: b_out.clone() }
+        let ctr = image_get_pixel(b_img, 16u32, 16u32)
+        let nbr = image_get_pixel(b_img, 17u32, 16u32)
+        if sg >= 0.5f32 && sg <= 4.0f32 {
+            assert ctr.r < 255u8 && nbr.r > 0u8
+        }
+        assert ctr.a == 255u8 && nbr.a == 255u8
+    }
+    // At sigma = 20.0 and 150.0 on a half-black/half-white image, blur must spread smoothly near mid-gray without vanishing.
+    let split = gen_image_color(32u32, 32u32, BLACK)
+    for sy in 0..32u32 {
+        for sx in 16..32u32 { image_set_pixel(mut split, sx, sy, WHITE) }
+    }
+    let big_sigmas = [20.0f32, 150.0f32]
+    for bsi in 0..big_sigmas.len() {
+        image_blur_gaussian_into(split, big_sigmas[bsi], mut b_scratch, mut b_out)
+        let split_img = image.Image { w: 32u32, h: 32u32, pixels: b_out.clone() }
+        let left_mid = image_get_pixel(split_img, 8u32, 16u32).r
+        let right_mid = image_get_pixel(split_img, 24u32, 16u32).r
+        assert left_mid > 60u8 && right_mid < 200u8 && right_mid >= left_mid
+    }
+    // At sigma = 0.5, neighbor MUST be strictly positive (Bediz returned zero blur here!).
+    let b05 = image_blur_gaussian(impulse, 0.5f32)
+    assert image_get_pixel(b05, 17u32, 16u32).r > 10u8
+    // Constant image must remain EXACTLY identical across triple-box blur (validates 56-bit ceil reciprocal & edge clamp).
+    let const_col = Rgba { r: 254u8, g: 127u8, b: 1u8, a: 255u8 }
+    let const_img = gen_image_color(29u32, 21u32, const_col)
+    let const_sigmas = [2.0f32, 8.0f32, 60.0f32, 135.0f32]
+    for ci in 0..const_sigmas.len() {
+        image_blur_gaussian_into(const_img, const_sigmas[ci], mut b_scratch, mut b_out)
+        for p in 0..(29u64 * 21u64) {
+            let o = p * 4u64
+            assert b_out[o] == const_col.r && b_out[o + 1u64] == const_col.g && b_out[o + 2u64] == const_col.b && b_out[o + 3u64] == const_col.a
+        }
+    }
+
+    // 4. Reusable PngEncoder round-trip across filter masks & compression levels + odd widths.
+    let enc = PngEncoder.new()
+    let png_out: Vec<u8> = []
+    let p_sizes = [(1u32, 1u32), (7u32, 5u32), (33u32, 17u32), (129u32, 3u32)]
+    let f_masks = [8u8, 16u8, 32u8, 64u8, 128u8, 248u8]
+    let levels = [0u8, 1u8, 6u8, 9u8]
+    for si in 0..p_sizes.len() {
+        let (pw, ph) = p_sizes[si]
+        let src_p = gen_image_checked(pw, ph, 1u32, 1u32, Rgba { r: 240u8, g: 64u8, b: 128u8, a: 255u8 }, Rgba { r: 16u8, g: 180u8, b: 220u8, a: 190u8 })
+        for fi in 0..f_masks.len() {
+            let opts = PngEncodeOptions { compression_level: levels[fi % levels.len()], filter_mask: f_masks[fi] }
+            enc.encode_rgba_into(src_p, opts, mut png_out)?
+            let dec = image_decode_bytes(png_out.view_of())?
+            assert dec.w == pw && dec.h == ph
+            for bi in 0..(pw.to_u64() * ph.to_u64() * 4u64) {
+                assert dec.pixels[bi] == src_p.pixels[bi]
+            }
+        }
+    }
+
+    // 5. Audio SIMD accumulation, clamp, gain ramp differential tests with canary sentinels + zero-alloc mix.
+    let f_canary: f32 = -999.0f32
+    let f_pad: u64 = 4u64
+    for wi in 0..widths.len() {
+        let n = widths[wi]
+        let f_tot = f_pad + n + f_pad
+        let adst: Vec<f32> = Vec.filled(f_tot, f_canary)
+        let asrc: Vec<f32> = Vec.filled(n, 0.0f32)
+        let aref: Vec<f32> = Vec.filled(n, 0.0f32)
+        for i in 0..n {
+            let dv = if i % 7u64 == 0u64 { 1.0e-25f32 } else { ((i % 19u64).to_f32() - 9.0f32) * 0.125f32 }
+            let sv = if i % 7u64 == 0u64 { 0.0f32 } else { ((i % 11u64).to_f32() - 5.0f32) * 0.25f32 }
+            adst[f_pad + i] = dv
+            asrc[i] = sv
+            aref[i] = dsp_flush(dv + sv)
+        }
+        assert audio_mix_accumulate_simd(mut adst[f_pad..(f_pad + n)], asrc.view_of(), n) == n
+        for k in 0..f_pad { assert adst[k] == f_canary && adst[f_pad + n + k] == f_canary }
+        for i in 0..n {
+            assert adst[f_pad + i] == aref[i]
+        }
+
+        // Clamp SIMD handles NaN, +Inf, -Inf, out-of-range, and normal values.
+        let cbuf: Vec<f32> = Vec.filled(f_tot, f_canary)
+        for i in 0..n {
+            cbuf[f_pad + i] = match i % 5u64 {
+                0u64 => 0.0f32 / 0.0f32,
+                1u64 => 1.0f32 / 0.0f32,
+                2u64 => -1.0f32 / 0.0f32,
+                3u64 => 2.5f32,
+                _ => -1.75f32,
+            }
+        }
+        assert audio_clamp_stereo_simd(mut cbuf[f_pad..(f_pad + n)], n) == n
+        for k in 0..f_pad { assert cbuf[k] == f_canary && cbuf[f_pad + n + k] == f_canary }
+        for i in 0..n {
+            let v = cbuf[f_pad + i]
+            let exp = match i % 5u64 {
+                0u64 | 1u64 | 2u64 => 0.0f32,
+                3u64 => 1.0f32,
+                _ => -1.0f32,
+            }
+            assert v == exp
+        }
+
+        // Stereo gain ramp SIMD parity.
+        let frames = n
+        let slen = frames * 2u64
+        let gbuf: Vec<f32> = Vec.filled(slen, 0.0f32)
+        let gref: Vec<f32> = Vec.filled(slen, 0.0f32)
+        for i in 0..slen {
+            let x = ((i % 17u64).to_f32() - 8.0f32) * 0.1f32
+            gbuf[i] = x
+            gref[i] = x
+        }
+        assert audio_apply_bus_gain_ramp_stereo(mut gbuf[0..slen], frames, 0.25f32, 1.5f32) == frames
+        let inv_n = if frames > 1u64 { 1.0f32 / (frames - 1u64).to_f32() } else { 0.0f32 }
+        for fi in 0..frames {
+            let g = 0.25f32 + 1.25f32 * (fi.to_f32() * inv_n)
+            assert std.f32.abs(gbuf[fi * 2u64] - gref[fi * 2u64] * g) < 1e-6f32
+            assert std.f32.abs(gbuf[fi * 2u64 + 1u64] - gref[fi * 2u64 + 1u64] * g) < 1e-6f32
+        }
+    }
+
+    let mix_m = Mixer.new(48000u32)
+    let sid = mix_m.load_sound(SoundClip.sine(48000u32, 440.0f32, 0.2f32, 0.5f32))
+    let _ = mix_m.play(sid, 1.0f32, 0.0f32, 1.0f32, false)
+    let mix_out: Vec<f32> = Vec.filled(512u64, 0.0f32)
+    assert m75_mix_zero_alloc(mut mix_m, mut mix_out) == 256u64
+}

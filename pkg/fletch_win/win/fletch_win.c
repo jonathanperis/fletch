@@ -1099,6 +1099,9 @@ static void win_push_event(FletchWinCtx *c, uint32_t kind, uint32_t code, float 
     c->ev_count += 1u;
 }
 
+#ifndef DXGI_STATUS_OCCLUDED
+#define DXGI_STATUS_OCCLUDED ((HRESULT)0x087A0001L)
+#endif
 #ifndef DXGI_ERROR_DEVICE_REMOVED
 #define DXGI_ERROR_DEVICE_REMOVED ((HRESULT)0x887A0005L)
 #endif
@@ -4068,6 +4071,9 @@ int32_t fletch_win_end_frame(uint64_t handle) {
     if (!c->d3d_ready) return 0;
     if (c->swap != NULL) {
         HRESULT hr = IDXGISwapChain_Present(c->swap, 1u, 0u);
+        if (hr == DXGI_STATUS_OCCLUDED) {
+            return 1;
+        }
         if (win_hr_device_lost(hr)) {
             c->d3d_ready = 0;
             return 0;

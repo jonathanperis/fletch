@@ -2906,6 +2906,101 @@ pub fn WebGpuRecorder.push_postfx_cmd_gpu(
     })
 }
 
+pub fn WebGpuRecorder.draw_shader_texture_depth_impl(
+    mut r: WebGpuRecorder,
+    id: fletch.ShaderId,
+    tex: fletch.TextureId,
+    depth_tex: fletch.TextureId,
+    dst: fletch.RectF,
+    time: f32,
+    seed: f32,
+) {
+    let sm = match std.mem.replace(mut r.shaders, .None) {
+        .Some(s) => s,
+        .None => return,
+    }
+    if !sm.is_valid(id) {
+        r.shaders = .Some(move sm)
+        return
+    }
+    if !sm.uses_texture(id) && !sm.uses_depth(id) && !sm.uses_shadow(id) {
+        r.shaders = .Some(move sm)
+        r.draw_shader_quad_impl(id, dst, time, seed)
+        return
+    }
+    let src_opt = sm.wgsl_source(id)
+    let sv_opt = sm.schema_and_vals(id)
+    r.shaders = .Some(move sm)
+    let .Some((schema, vals)) = sv_opt else { return }
+    let prog_opt: Option<fletch.TexShaderProg> = try {
+        .Some(fletch.parse_textured_wgsl(src_opt)?)
+    } catch {
+        fletch.ShaderError.CompileFailed { .. } | fletch.ShaderError.InvalidShader | fletch.ShaderError.RenderFailed { .. } => .None,
+    }
+    let .Some(prog) = prog_opt else { return }
+    if dst.w <= 0.0f32 || dst.h <= 0.0f32 { return }
+    r.flush_2d()
+    let sw = std.num.clamp(std.f32.ceil(dst.w).to_u32(), 1u32, 256u32)
+    let sh = std.num.clamp(std.f32.ceil(dst.h).to_u32(), 1u32, 256u32)
+    let fb = fletch.Framebuffer.new(sw, sh)
+    let local_dst = fletch.RectF.new(0.0f32, 0.0f32, sw.to_f32(), sh.to_f32())
+    let empty_shadow: Vec<f32> = []
+    fletch.eval_textured_wgsl_to_fb_depth_shadow(
+        prog,
+        schema,
+        vals,
+        r.textures,
+        tex,
+        depth_tex,
+        empty_shadow,
+        0u32,
+        0u32,
+        local_dst,
+        time,
+        1.0f32,
+        math.Vec2.new(0.5f32, 0.5f32),
+        seed,
+        mut fb,
+    )
+    let slot = r.stage_texture(fb.to_image())
+    let target_rt = if r.gpu_rt_mode { r.active_rt_id() } else { 0u32 }
+    if target_rt > 0u32 { r.touch_active_rt_if_resumed() }
+    let v_base = r.v2.len().to_u32()
+    let i_base = r.i2.len().to_u32()
+    let white = pack_web_rgba(fletch.WHITE)
+    r.v2.push(WebVertex2D { px: dst.x, py: dst.y, u: 0.0f32, v: 0.0f32, rgba: white })
+    r.v2.push(WebVertex2D { px: dst.x + dst.w, py: dst.y, u: 1.0f32, v: 0.0f32, rgba: white })
+    r.v2.push(WebVertex2D { px: dst.x + dst.w, py: dst.y + dst.h, u: 1.0f32, v: 1.0f32, rgba: white })
+    r.v2.push(WebVertex2D { px: dst.x, py: dst.y + dst.h, u: 0.0f32, v: 1.0f32, rgba: white })
+    r.i2.push(v_base); r.i2.push(v_base + 1u32); r.i2.push(v_base + 2u32)
+    r.i2.push(v_base); r.i2.push(v_base + 2u32); r.i2.push(v_base + 3u32)
+    let overlay_bit: u32 = if r.rt_has_3d_drawn(target_rt) { 1u32 } else { 0u32 }
+    if target_rt == 0u32 {
+        r.d2.push(WebDraw2DItem {
+            first_index: i_base,
+            index_count: 6u32,
+            tex_slot: slot,
+            flags: overlay_bit | 2u32,
+        })
+    }
+    if r.gpu_rt_mode {
+        let (sc_x, sc_y, sc_w, sc_h) = match r.scissor {
+            .Some(sc) => (sc.x, sc.y, sc.w, sc.h),
+            .None => (0i32, 0i32, 0i32, 0i32),
+        }
+        r.d2_ex.push(WebDraw2DExItem {
+            first_index: i_base,
+            index_count: 6u32,
+            tex_slot: slot,
+            flags: r.pack_d2_flags(overlay_bit, 2u32, target_rt),
+            sc_x,
+            sc_y,
+            sc_w,
+            sc_h,
+        })
+    }
+}
+
 pub fn WebGpuRecorder.draw_shader_quad_impl(
     mut r: WebGpuRecorder,
     id: fletch.ShaderId,
@@ -5839,12 +5934,13 @@ pub layer fletch_web.GpuCanvas(width: u32, height: u32): fletch.Draw, fletch.Dra
     fn draw_shader_quad(id: fletch.ShaderId, dst: fletch.RectF, time: f32, seed: f32) {
         Shared.with_mutex(state) { mut r => r.draw_shader_quad_impl(id, dst, time, seed) }
     }
-    fn draw_shader_texture(id: fletch.ShaderId, _tex: fletch.TextureId, dst: fletch.RectF, time: f32, seed: f32) {
-        Shared.with_mutex(state) { mut r => r.draw_shader_quad_impl(id, dst, time, seed) }
+    fn draw_shader_texture(id: fletch.ShaderId, tex: fletch.TextureId, dst: fletch.RectF, time: f32, seed: f32) {
+        Shared.with_mutex(state) { mut r => r.draw_shader_texture_depth_impl(id, tex, fletch.TextureId.NONE, dst, time, seed) }
     }
-    // WebGPU/WebGL2 recorders do not retain CPU textures or shadow_map; custom shadow+depth raymarch uses Shader3D on Web.
-    fn draw_shader_texture_depth(id: fletch.ShaderId, _tex: fletch.TextureId, _depth_tex: fletch.TextureId, dst: fletch.RectF, time: f32, seed: f32) {
-        Shared.with_mutex(state) { mut r => r.draw_shader_quad_impl(id, dst, time, seed) }
+    // GpuCanvas CPU-hybrid evaluation supports sample_tex/sample_depth; sample_shadow falls back to 1.0 on Web 2D recorder.
+    // Hardware fullscreen shadow+depth raymarch uses Shader3D on WebGPU/WebGL2.
+    fn draw_shader_texture_depth(id: fletch.ShaderId, tex: fletch.TextureId, depth_tex: fletch.TextureId, dst: fletch.RectF, time: f32, seed: f32) {
+        Shared.with_mutex(state) { mut r => r.draw_shader_texture_depth_impl(id, tex, depth_tex, dst, time, seed) }
     }
     fn draw_postfx_depth(pass: fletch.PostFxPass, color_tex: fletch.TextureId, depth_tex: fletch.TextureId, dst: fletch.RectF, time: f32) {
         Shared.with_mutex(state) { mut r => r.push_postfx_cmd(pass, color_tex, depth_tex, dst, time, false) }
