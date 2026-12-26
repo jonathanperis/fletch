@@ -27,22 +27,18 @@ pub struct ConvexHull3D {
     pub soa_vx: Vec<f32>
     pub soa_vy: Vec<f32>
     pub soa_vz: Vec<f32>
-    pub soa_nx: Vec<f32>
-    pub soa_ny: Vec<f32>
-    pub soa_nz: Vec<f32>
     pub inscribed_radius: f32
 }
 
 /// Reusable zero-alloc scratch workspace for 8-wide SIMD hull SAT queries.
 pub struct CollideScratch {
     pub face_dots: Vec<f32>
-    pub edge_mask: Vec<u32>
 }
 
+/// Allocates a reusable scratch buffer for 8-wide SIMD hull SAT narrowphase queries.
 pub fn CollideScratch.new() -> CollideScratch {
     CollideScratch {
         face_dots: Vec.with_capacity(MAX_CONVEX_HULL_FACES),
-        edge_mask: Vec.with_capacity(MAX_CONVEX_HULL_FACES),
     }
 }
 
@@ -51,7 +47,7 @@ priv fn build_hull_soa_and_inscribed(
     face_normals: [math.Vec3],
     face_offsets: [f32],
     centroid: math.Vec3,
-) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, f32) {
+) -> (Vec<f32>, Vec<f32>, Vec<f32>, f32) {
     let vn = verts.len()
     let v_pad = if vn == 0u64 { 0u64 } else { ((vn + 7u64) / 8u64) * 8u64 }
     let soa_vx: Vec<f32> = Vec.with_capacity(v_pad)
@@ -70,35 +66,28 @@ priv fn build_hull_soa_and_inscribed(
         }
     }
     let fn_len = face_normals.len()
-    let n_pad = if fn_len == 0u64 { 0u64 } else { ((fn_len + 7u64) / 8u64) * 8u64 }
-    let soa_nx: Vec<f32> = Vec.with_capacity(n_pad)
-    let soa_ny: Vec<f32> = Vec.with_capacity(n_pad)
-    let soa_nz: Vec<f32> = Vec.with_capacity(n_pad)
-    if fn_len > 0u64 {
-        let last_n = face_normals[fn_len - 1u64]
-        for i in 0..n_pad {
-            let nm = if i < fn_len { face_normals[i] } else { last_n }
-            soa_nx.push(if std.f32.is_finite(nm.x) { nm.x } else { 0.0f32 })
-            soa_ny.push(if std.f32.is_finite(nm.y) { nm.y } else { 1.0f32 })
-            soa_nz.push(if std.f32.is_finite(nm.z) { nm.z } else { 0.0f32 })
-        }
-    }
     let min_in = 1e30f32
     let found_in = false
     for fi in 0..fn_len {
         if fi < face_offsets.len() {
             let nm = face_normals[fi]
             if nm.is_finite() && centroid.is_finite() && std.f32.is_finite(face_offsets[fi]) {
-                let d = face_offsets[fi] - (nm.x * centroid.x + nm.y * centroid.y + nm.z * centroid.z)
-                if std.f32.is_finite(d) && (!found_in || d < min_in) {
-                    min_in = d
-                    found_in = true
+                let nlsq = nm.x.to_f64() * nm.x.to_f64() + nm.y.to_f64() * nm.y.to_f64() + nm.z.to_f64() * nm.z.to_f64()
+                if std.f64.is_finite(nlsq) && nlsq > 1e-12 {
+                    let nlen = std.f64.sqrt(nlsq)
+                    let d64 = (face_offsets[fi].to_f64()
+                        - (nm.x.to_f64() * centroid.x.to_f64() + nm.y.to_f64() * centroid.y.to_f64() + nm.z.to_f64() * centroid.z.to_f64())) / nlen
+                    let d = d64.to_f32()
+                    if std.f32.is_finite(d) && (!found_in || d < min_in) {
+                        min_in = d
+                        found_in = true
+                    }
                 }
             }
         }
     }
     let inscribed = if found_in && min_in > 0.0f32 { min_in } else { 0.0f32 }
-    (soa_vx, soa_vy, soa_vz, soa_nx, soa_ny, soa_nz, inscribed)
+    (soa_vx, soa_vy, soa_vz, inscribed)
 }
 
 /// Narrowphase contact result emitted by GJK+EPA and analytical capsule solvers.
@@ -127,7 +116,8 @@ pub const GjkContact3D.MISS: GjkContact3D = GjkContact3D {
 // ---------------------------------------------------------------------------
 
 /// Portable 8-wide `std.simd.f32x8` hull support index kernel (`0 checked` proved kernel #65).
-/// Returns the vertex index in `0..count` maximizing `dot(v, dir)` (matches `gjk3d_support_index` on finite inputs).
+/// Returns the vertex index in `0..count` maximizing `dot(v, dir)` (uses `f32` SIMD FMA; ties or
+/// near-cancelling large coordinates may differ in last ULP from `f64` `gjk3d_support_index`).
 pub fn wide_support_x8(
     vx: [f32],
     vy: [f32],
@@ -145,8 +135,9 @@ pub fn wide_support_x8(
     let dx_v = std.simd.f32x8.splat(dir.x)
     let dy_v = std.simd.f32x8.splat(dir.y)
     let dz_v = std.simd.f32x8.splat(dir.z)
-    let best_dots = std.simd.f32x8.splat(-3.4e38f32)
-    let best_idxs = std.simd.u32x8.splat(0u32)
+    let max_f_v = std.simd.f32x8.splat(3.4028234e38f32)
+    let best_dots = std.simd.f32x8.splat(-1.0f32 / 0.0f32)
+    let best_idxs = std.simd.u32x8.splat(0xFFFFFFFFu32)
     let lane_offs = std.simd.u32x8.from_array([0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32])
     let base = 0u64
     let safe_n = n & 0xFFFFFFFFFFFFFFF8u64
@@ -155,14 +146,15 @@ pub fn wide_support_x8(
         let py = std.simd.f32x8.load_slice(vy, base)
         let pz = std.simd.f32x8.load_slice(vz, base)
         let dots = std.simd.f32x8.fma(px, dx_v, std.simd.f32x8.fma(py, dy_v, std.simd.f32x8.mul(pz, dz_v)))
-        let better = dots > best_dots
+        let is_fin = (dots == dots) & (std.simd.f32x8.abs(dots) <= max_f_v)
+        let better = is_fin & (dots > best_dots)
         best_dots = std.simd.f32x8.select(better, dots, best_dots)
         let cur_idxs = std.simd.u32x8.wrapping_add(std.simd.u32x8.splat(base.to_u32()), lane_offs)
         best_idxs = std.simd.u32x8.select(better, cur_idxs, best_idxs)
         base = base + 8u64
     }
     let best_idx = 0u64
-    let best_dot = -3.4e38f32
+    let best_dot = -1.0f32 / 0.0f32
     let found = false
     if safe_n > 0u64 {
         let da = std.simd.f32x8.to_array(best_dots)
@@ -205,29 +197,34 @@ pub fn sphere_clears_hull_x8(
     let lz = vz.len()
     let min_l = if lx < ly { lx } else { ly }
     let cap = if min_l < lz { min_l } else { lz }
-    let n = if count < cap { count } else { cap }
-    if n == 0u64 || !p0.is_finite() || !p1.is_finite() || !std.f32.is_finite(radius) || radius < 0.0f32 {
+    if count == 0u64 || count > cap || !p0.is_finite() || !p1.is_finite() || !std.f32.is_finite(radius) || radius < 0.0f32 {
         return false
     }
-    let pad = radius + 1e-3f32
-    let lo_x = std.f32.min(p0.x, p1.x) - pad
-    let hi_x = std.f32.max(p0.x, p1.x) + pad
-    let lo_y = std.f32.min(p0.y, p1.y) - pad
-    let hi_y = std.f32.max(p0.y, p1.y) + pad
-    let lo_z = std.f32.min(p0.z, p1.z) - pad
-    let hi_z = std.f32.max(p0.z, p1.z) + pad
-    let min_xv = std.simd.f32x8.splat(3.4e38f32)
-    let max_xv = std.simd.f32x8.splat(-3.4e38f32)
-    let min_yv = std.simd.f32x8.splat(3.4e38f32)
-    let max_yv = std.simd.f32x8.splat(-3.4e38f32)
-    let min_zv = std.simd.f32x8.splat(3.4e38f32)
-    let max_zv = std.simd.f32x8.splat(-3.4e38f32)
+    let n = count
+    let max_p = std.num.max(
+        std.num.max(std.f64.abs(p0.x.to_f64()), std.num.max(std.f64.abs(p0.y.to_f64()), std.f64.abs(p0.z.to_f64()))),
+        std.num.max(std.f64.abs(p1.x.to_f64()), std.num.max(std.f64.abs(p1.y.to_f64()), std.f64.abs(p1.z.to_f64()))),
+    )
+    let pad64 = radius.to_f64() + 1e-3 + 1e-5 * max_p
+    let max_f_v = std.simd.f32x8.splat(3.4028234e38f32)
+    let min_xv = std.simd.f32x8.splat(3.4028234e38f32)
+    let max_xv = std.simd.f32x8.splat(-3.4028234e38f32)
+    let min_yv = std.simd.f32x8.splat(3.4028234e38f32)
+    let max_yv = std.simd.f32x8.splat(-3.4028234e38f32)
+    let min_zv = std.simd.f32x8.splat(3.4028234e38f32)
+    let max_zv = std.simd.f32x8.splat(-3.4028234e38f32)
     let base = 0u64
     let safe_n = n & 0xFFFFFFFFFFFFFFF8u64
     while base + 8u64 <= safe_n && base + 8u64 <= cap {
         let px = std.simd.f32x8.load_slice(vx, base)
         let py = std.simd.f32x8.load_slice(vy, base)
         let pz = std.simd.f32x8.load_slice(vz, base)
+        let fin_x = (px == px) & (std.simd.f32x8.abs(px) <= max_f_v)
+        let fin_y = (py == py) & (std.simd.f32x8.abs(py) <= max_f_v)
+        let fin_z = (pz == pz) & (std.simd.f32x8.abs(pz) <= max_f_v)
+        if std.simd.boolx8.bitmask(fin_x & fin_y & fin_z) != 0xFFu32 {
+            return false
+        }
         min_xv = std.simd.f32x8.min(min_xv, px)
         max_xv = std.simd.f32x8.max(max_xv, px)
         min_yv = std.simd.f32x8.min(min_yv, py)
@@ -256,26 +253,45 @@ pub fn sphere_clears_hull_x8(
     {
         return false
     }
-    if mxx < lo_x || mnx > hi_x || mxy < lo_y || mny > hi_y || mxz < lo_z || mnz > hi_z {
+    let lo_x = std.num.min(p0.x.to_f64(), p1.x.to_f64()) - pad64
+    let hi_x = std.num.max(p0.x.to_f64(), p1.x.to_f64()) + pad64
+    let lo_y = std.num.min(p0.y.to_f64(), p1.y.to_f64()) - pad64
+    let hi_y = std.num.max(p0.y.to_f64(), p1.y.to_f64()) + pad64
+    let lo_z = std.num.min(p0.z.to_f64(), p1.z.to_f64()) - pad64
+    let hi_z = std.num.max(p0.z.to_f64(), p1.z.to_f64()) + pad64
+    if mxx.to_f64() < lo_x || mnx.to_f64() > hi_x
+        || mxy.to_f64() < lo_y || mny.to_f64() > hi_y
+        || mxz.to_f64() < lo_z || mnz.to_f64() > hi_z
+    {
         return true
     }
-    // Also test the perpendicular axis across the segment direction for diagonal near-misses.
-    let seg = p1.sub(p0)
-    if seg.length_sq() > 1e-6f32 {
-        let ref_u = if std.f32.abs(seg.y) < std.f32.abs(seg.x) { math.Vec3.Y } else { math.Vec3.X }
-        let perp = seg.cross(ref_u).normalize_or_zero()
-        if perp.length_sq() > 0.25f32 {
-            let sp = p0.dot(perp)
-            let p_min = 3.4e38f32
-            let p_max = -3.4e38f32
+    // Shift by p0 and test the perpendicular axis in f64 with relative tolerance for diagonal near-misses.
+    let seg64 = dv_sub(dv_from_v3(p1), dv_from_v3(p0))
+    let seg_lsq = dv_len_sq(seg64)
+    if std.f64.is_finite(seg_lsq) && seg_lsq > 1e-6 {
+        let ref_u = if std.f64.abs(seg64.y) < std.f64.abs(seg64.x) { dv(0.0, 1.0, 0.0) } else { dv(1.0, 0.0, 0.0) }
+        let perp_raw = dv_cross(seg64, ref_u)
+        let plsq = dv_len_sq(perp_raw)
+        if std.f64.is_finite(plsq) && plsq > 1e-12 {
+            let perp = dv_scale(perp_raw, 1.0 / std.f64.sqrt(plsq))
+            let sp_min = 1e308
+            let sp_max = -1e308
+            let max_coord = max_p
+            let p0_64 = dv_from_v3(p0)
             let bi = 0u64
             while bi < n && bi < cap {
-                let d = vx[bi] * perp.x + vy[bi] * perp.y + vz[bi] * perp.z
-                if d < p_min { p_min = d }
-                if d > p_max { p_max = d }
+                let d = (vx[bi].to_f64() - p0_64.x) * perp.x
+                    + (vy[bi].to_f64() - p0_64.y) * perp.y
+                    + (vz[bi].to_f64() - p0_64.z) * perp.z
+                if !std.f64.is_finite(d) { return false }
+                let vc = std.num.max(std.f64.abs(vx[bi].to_f64()), std.num.max(std.f64.abs(vy[bi].to_f64()), std.f64.abs(vz[bi].to_f64())))
+                if vc > max_coord { max_coord = vc }
+                if d < sp_min { sp_min = d }
+                if d > sp_max { sp_max = d }
                 bi = bi + 1u64
             }
-            if p_max < sp - pad || p_min > sp + pad {
+            let rel_pad = radius.to_f64() + 1e-3 + 1e-5 * max_coord
+            if sp_max < -rel_pad || sp_min > rel_pad {
                 return true
             }
         }
@@ -426,7 +442,8 @@ pub fn ConvexHull3D.is_valid(h: view ConvexHull3D) -> bool {
         h.centroid.is_finite() &&
         std.f32.is_finite(h.bound_radius) && h.bound_radius > 0.0f32 &&
         h.inertia_unit_mass.is_finite() &&
-        h.inertia_unit_mass.x > 0.0f32 && h.inertia_unit_mass.y > 0.0f32 && h.inertia_unit_mass.z > 0.0f32
+        h.inertia_unit_mass.x > 0.0f32 && h.inertia_unit_mass.y > 0.0f32 && h.inertia_unit_mass.z > 0.0f32 &&
+        h.soa_vx.len() == h.soa_vy.len() && h.soa_vx.len() == h.soa_vz.len()
 }
 
 /// Performs full structural, finiteness, normal, offset, and face-index validation.
@@ -486,7 +503,7 @@ pub fn ConvexHull3D.duplicate(h: view ConvexHull3D) -> ConvexHull3D {
     for i in 0..h.face_offsets.len() { face_offsets.push(h.face_offsets[i]) }
     let face_tris: Vec<u32> = Vec.with_capacity(h.face_tris.len())
     for i in 0..h.face_tris.len() { face_tris.push(h.face_tris[i]) }
-    let (soa_vx, soa_vy, soa_vz, soa_nx, soa_ny, soa_nz, inscribed_radius) =
+    let (soa_vx, soa_vy, soa_vz, inscribed_radius) =
         build_hull_soa_and_inscribed(vertices, face_normals, face_offsets, h.centroid)
     ConvexHull3D {
         vertices,
@@ -501,9 +518,6 @@ pub fn ConvexHull3D.duplicate(h: view ConvexHull3D) -> ConvexHull3D {
         soa_vx,
         soa_vy,
         soa_vz,
-        soa_nx,
-        soa_ny,
-        soa_nz,
         inscribed_radius,
     }
 }
@@ -530,14 +544,11 @@ pub fn ConvexHull3D.recenter(move h: ConvexHull3D) -> (ConvexHull3D, math.Vec3) 
     h.aabb_min = mn
     h.aabb_max = mx
     h.centroid = math.Vec3.ZERO
-    let (svx, svy, svz, snx, sny, snz, ins_r) =
+    let (svx, svy, svz, ins_r) =
         build_hull_soa_and_inscribed(h.vertices, h.face_normals, h.face_offsets, math.Vec3.ZERO)
     h.soa_vx = svx
     h.soa_vy = svy
     h.soa_vz = svz
-    h.soa_nx = snx
-    h.soa_ny = sny
-    h.soa_nz = snz
     h.inscribed_radius = ins_r
     (h, old_c)
 }
@@ -978,7 +989,7 @@ pub fn ConvexHull3D.from_points(points: [math.Vec3]) -> Option<ConvexHull3D> {
     let (aabb_min, aabb_max) = convex_hull_world_aabb(out_verts, math.Vec3.ZERO, math.Quat.IDENTITY)
     if !aabb_min.is_finite() || !aabb_max.is_finite() { return .None }
 
-    let (soa_vx, soa_vy, soa_vz, soa_nx, soa_ny, soa_nz, inscribed_radius) =
+    let (soa_vx, soa_vy, soa_vz, inscribed_radius) =
         build_hull_soa_and_inscribed(out_verts, out_normals, out_offsets, centroid)
     let hull = ConvexHull3D {
         vertices: out_verts,
@@ -993,9 +1004,6 @@ pub fn ConvexHull3D.from_points(points: [math.Vec3]) -> Option<ConvexHull3D> {
         soa_vx,
         soa_vy,
         soa_vz,
-        soa_nx,
-        soa_ny,
-        soa_nz,
         inscribed_radius,
     }
     if hull.is_valid() { .Some(hull) } else { .None }
@@ -1947,9 +1955,16 @@ pub fn gjk_collide_box_hull_sat(
     ]
     let he_arr: [f32; 3] = [half_extents_a.x, half_extents_a.y, half_extents_a.z]
     let vn_b = hull_b.vertices.len()
-    let sep_eps = 1e-4f32
+    let scale_ref = std.num.max(
+        1.0f32,
+        std.num.max(
+            hull_b.bound_radius,
+            std.num.max(pos_b.sub(pos_a).length(), std.num.max(half_extents_a.x, std.num.max(half_extents_a.y, half_extents_a.z))),
+        ),
+    )
+    let sep_eps = scale_ref * 1e-4f32
     scratch.face_dots.clear()
-    if hull_b.soa_vx.len() >= 8u64 {
+    if hull_b.soa_vx.len() >= 8u64 && hull_b.soa_vy.len() == hull_b.soa_vx.len() && hull_b.soa_vz.len() == hull_b.soa_vx.len() {
         for ai in 0..3u64 {
             let ax_w = box_ax[ai]
             let s_pos = wide_support_x8(hull_b.soa_vx, hull_b.soa_vy, hull_b.soa_vz, vn_b, q_b_inv.mul_vec3(ax_w.neg()))
@@ -2008,20 +2023,25 @@ pub fn gjk_collide_hulls_sat(
     let delta_c = cb.sub(ca)
     let dist_sq = delta_c.length_sq()
     let sum_br = hull_a.bound_radius + hull_b.bound_radius
-    if std.f32.is_finite(dist_sq) && std.f32.is_finite(sum_br) && dist_sq > sum_br * sum_br + 1e-4f32 {
+    let scale_ref = std.num.max(1.0f32, std.num.max(sum_br, delta_c.length()))
+    let sum_br_pad = sum_br + scale_ref * 1e-4f32
+    if std.f32.is_finite(dist_sq) && std.f32.is_finite(sum_br_pad) && dist_sq > sum_br_pad * sum_br_pad {
         return GjkContact3D.MISS
     }
     let sum_ir = hull_a.inscribed_radius + hull_b.inscribed_radius
     let skip_sep_axes = std.f32.is_finite(dist_sq) && sum_ir > 0.0f32 && dist_sq <= sum_ir * sum_ir * 0.99f32
     scratch.face_dots.clear()
-    if !skip_sep_axes && hull_a.soa_vx.len() >= 8u64 && hull_b.soa_vx.len() >= 8u64 {
+    if !skip_sep_axes
+        && hull_a.soa_vx.len() >= 8u64 && hull_a.soa_vy.len() == hull_a.soa_vx.len() && hull_a.soa_vz.len() == hull_a.soa_vx.len()
+        && hull_b.soa_vx.len() >= 8u64 && hull_b.soa_vy.len() == hull_b.soa_vx.len() && hull_b.soa_vz.len() == hull_b.soa_vx.len()
+    {
         let q_b_inv = qb.conjugate()
         let q_a_inv = qa.conjugate()
         let vn_a = hull_a.vertices.len()
         let vn_b = hull_b.vertices.len()
         let b_in_a = q_a_inv.mul_vec3(pos_b.sub(pos_a))
         let a_in_b = q_b_inv.mul_vec3(pos_a.sub(pos_b))
-        let sep_eps = 1e-4f32
+        let sep_eps = scale_ref * 1e-4f32
         // Test A's face normals against B's 8-wide support vertex.
         for fi in 0..hull_a.face_normals.len() {
             let n_l = hull_a.face_normals[fi]
