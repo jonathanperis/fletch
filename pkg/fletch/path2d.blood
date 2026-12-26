@@ -245,12 +245,14 @@ pub fn Path2D.circle(mut p: Path2D, cx: f32, cy: f32, radius: f32) {
 pub fn Path2D.ellipse(mut p: Path2D, cx: f32, cy: f32, rx: f32, ry: f32, rot: f32) {
     if !std.f32.is_finite(cx) || !std.f32.is_finite(cy) ||
         !std.f32.is_finite(rx) || !std.f32.is_finite(ry) ||
-        !std.f32.is_finite(rot) || (rx <= 0.0f32 && ry <= 0.0f32) {
+        !std.f32.is_finite(rot) || (rx == 0.0f32 && ry == 0.0f32) {
         return
     }
-    let p0 = eval_ellipse_arc_point(cx, cy, rx, ry, rot, 0.0f32)
+    let arx = std.f32.abs(rx)
+    let ary = std.f32.abs(ry)
+    let p0 = eval_ellipse_arc_point(cx, cy, arx, ary, rot, 0.0f32)
     p.move_to(p0.x, p0.y)
-    p.ellipse_arc(cx, cy, rx, ry, rot, 0.0f32, std.f32.TAU)
+    p.ellipse_arc(cx, cy, arx, ary, rot, 0.0f32, std.f32.TAU)
     p.close()
 }
 
@@ -327,11 +329,13 @@ priv fn transform_arc_exact(
     let vx = (-m.a * sr + m.c * cr) * ry
     let vy = (-m.b * sr + m.d * cr) * ry
 
-    // Diagonalize M^T * M in angle space so shear/rotation/reflection remain an exact ellipse.
-    let sxx = ux * ux + uy * uy
-    let syy = vx * vx + vy * vy
-    let sxy = ux * vx + uy * vy
-    let turn = 0.5f32 * std.f32.atan2(2.0f32 * sxy, sxx - syy)
+    // Diagonalize M^T * M in f64 angle space so large scales/shear/reflection stay finite and exact.
+    let ux_d = ux.to_f64(); let uy_d = uy.to_f64()
+    let vx_d = vx.to_f64(); let vy_d = vy.to_f64()
+    let sxx = ux_d * ux_d + uy_d * uy_d
+    let syy = vx_d * vx_d + vy_d * vy_d
+    let sxy = ux_d * vx_d + uy_d * vy_d
+    let turn = (0.5 * std.f64.atan2(2.0 * sxy, sxx - syy)).to_f32()
     let ct = std.f32.cos(turn)
     let st = std.f32.sin(turn)
     let upx = ct * ux + st * vx
@@ -339,8 +343,8 @@ priv fn transform_arc_exact(
     let vpx = -st * ux + ct * vx
     let vpy = -st * uy + ct * vy
 
-    let nrx = std.f32.sqrt(upx * upx + upy * upy)
-    let nry = std.f32.sqrt(vpx * vpx + vpy * vpy)
+    let nrx = std.f64.sqrt(upx.to_f64() * upx.to_f64() + upy.to_f64() * upy.to_f64()).to_f32()
+    let nry = std.f64.sqrt(vpx.to_f64() * vpx.to_f64() + vpy.to_f64() * vpy.to_f64()).to_f32()
     if nrx <= 1e-6f32 && nry <= 1e-6f32 {
         return PathVerb.LineTo { x: nc.x, y: nc.y }
     }
@@ -364,39 +368,64 @@ priv fn transform_arc_exact(
     }
 }
 
-/// Applies `m` atomically to every segment in `p`. Returns `false` without mutating on non-finite `m`.
+/// Applies `m` atomically to every segment in `p`. Returns `false` without mutating on non-finite `m` or output.
 pub fn Path2D.transform(mut p: Path2D, m: Affine2D) -> bool {
     if !m.is_finite() { return false }
+    let out: Vec<PathVerb> = []
+    out.reserve(p.verbs.len())
     let i: u64 = 0u64
     while i < p.verbs.len() {
         let v = p.verbs[i]
-        p.verbs[i] = match v {
+        let tv = match v {
             .MoveTo { x, y } => {
                 let tp = m.apply(x, y)
+                if !std.f32.is_finite(tp.x) || !std.f32.is_finite(tp.y) { return false }
                 PathVerb.MoveTo { x: tp.x, y: tp.y }
             }
             .LineTo { x, y } => {
                 let tp = m.apply(x, y)
+                if !std.f32.is_finite(tp.x) || !std.f32.is_finite(tp.y) { return false }
                 PathVerb.LineTo { x: tp.x, y: tp.y }
             }
             .QuadTo { cx, cy, x, y } => {
                 let pc = m.apply(cx, cy)
                 let pe = m.apply(x, y)
+                if !std.f32.is_finite(pc.x) || !std.f32.is_finite(pc.y) ||
+                    !std.f32.is_finite(pe.x) || !std.f32.is_finite(pe.y) { return false }
                 PathVerb.QuadTo { cx: pc.x, cy: pc.y, x: pe.x, y: pe.y }
             }
             .CubicTo { c1x, c1y, c2x, c2y, x, y } => {
                 let p1 = m.apply(c1x, c1y)
                 let p2 = m.apply(c2x, c2y)
                 let pe = m.apply(x, y)
+                if !std.f32.is_finite(p1.x) || !std.f32.is_finite(p1.y) ||
+                    !std.f32.is_finite(p2.x) || !std.f32.is_finite(p2.y) ||
+                    !std.f32.is_finite(pe.x) || !std.f32.is_finite(pe.y) { return false }
                 PathVerb.CubicTo { c1x: p1.x, c1y: p1.y, c2x: p2.x, c2y: p2.y, x: pe.x, y: pe.y }
             }
             .Arc { cx, cy, rx, ry, rot, start_angle, sweep_angle } => {
-                transform_arc_exact(cx, cy, rx, ry, rot, start_angle, sweep_angle, m)
+                let av = transform_arc_exact(cx, cy, rx, ry, rot, start_angle, sweep_angle, m)
+                match av {
+                    .Arc { cx: acx, cy: acy, rx: arx, ry: ary, rot: arot, start_angle: asa, sweep_angle: asw } => {
+                        if !std.f32.is_finite(acx) || !std.f32.is_finite(acy) ||
+                            !std.f32.is_finite(arx) || !std.f32.is_finite(ary) ||
+                            !std.f32.is_finite(arot) || !std.f32.is_finite(asa) || !std.f32.is_finite(asw) {
+                            return false
+                        }
+                    }
+                    .LineTo { x: lx, y: ly } => {
+                        if !std.f32.is_finite(lx) || !std.f32.is_finite(ly) { return false }
+                    }
+                    _ => {}
+                }
+                av
             }
             .Close => PathVerb.Close,
         }
+        out.push(tv)
         i = i + 1u64
     }
+    p.verbs = out
     true
 }
 
@@ -717,6 +746,7 @@ pub fn flatten_into(path: Path2D, tolerance: f32, mut scratch: PathScratch) {
     scratch.clear_contours()
     let base_tol = if std.f32.is_finite(tolerance) && tolerance > 0.0f32 { tolerance } else { PATH2D_DEFAULT_FLATNESS }
     let has_pen = false
+    let need_new_contour = true
     let px: f32 = 0.0f32
     let py: f32 = 0.0f32
     let sx: f32 = 0.0f32
@@ -724,54 +754,88 @@ pub fn flatten_into(path: Path2D, tolerance: f32, mut scratch: PathScratch) {
     for i in 0..path.verbs.len() {
         match path.verbs[i] {
             .MoveTo { x, y } => {
+                if scratch.contour_pts.len() >= PATH2D_MAX_SEGMENTS { break }
                 scratch.contour_starts.push(scratch.contour_pts.len())
                 scratch.contour_closed.push(false)
                 scratch.contour_pts.push(math.Vec2.new(x, y))
-                px = x; py = y; sx = x; sy = y; has_pen = true
+                px = x; py = y; sx = x; sy = y; has_pen = true; need_new_contour = false
             }
             .LineTo { x, y } => {
+                if scratch.contour_pts.len() >= PATH2D_MAX_SEGMENTS { break }
                 if !has_pen {
                     scratch.contour_starts.push(scratch.contour_pts.len())
                     scratch.contour_closed.push(false)
                     scratch.contour_pts.push(math.Vec2.new(x, y))
-                    sx = x; sy = y
+                    sx = x; sy = y; need_new_contour = false
                 } else {
+                    if need_new_contour {
+                        scratch.contour_starts.push(scratch.contour_pts.len())
+                        scratch.contour_closed.push(false)
+                        scratch.contour_pts.push(math.Vec2.new(px, py))
+                        sx = px; sy = py; need_new_contour = false
+                    }
                     push_flat_pt(mut scratch, x, y)
                 }
                 px = x; py = y; has_pen = true
             }
             .QuadTo { cx, cy, x, y } => {
+                if scratch.contour_pts.len() >= PATH2D_MAX_SEGMENTS { break }
                 if !has_pen {
                     scratch.contour_starts.push(scratch.contour_pts.len())
                     scratch.contour_closed.push(false)
                     scratch.contour_pts.push(math.Vec2.new(cx, cy))
-                    px = cx; py = cy; sx = cx; sy = cy; has_pen = true
+                    px = cx; py = cy; sx = cx; sy = cy; has_pen = true; need_new_contour = false
+                } else if need_new_contour {
+                    scratch.contour_starts.push(scratch.contour_pts.len())
+                    scratch.contour_closed.push(false)
+                    scratch.contour_pts.push(math.Vec2.new(px, py))
+                    sx = px; sy = py; need_new_contour = false
                 }
                 let chord = std.f32.sqrt((x - px) * (x - px) + (y - py) * (y - py))
-                let tol = std.f32.min(base_tol, std.f32.max(chord * 0.05f32, 1e-4f32))
+                let poly = std.f32.sqrt((cx - px) * (cx - px) + (cy - py) * (cy - py)) +
+                    std.f32.sqrt((x - cx) * (x - cx) + (y - cy) * (y - cy))
+                let scale = std.f32.max(chord, poly)
+                let tol = std.f32.min(base_tol, std.f32.max(scale * 0.05f32, 1e-4f32))
                 flatten_quad_rec(px, py, cx, cy, x, y, tol * tol, 0u32, mut scratch)
                 px = x; py = y
             }
             .CubicTo { c1x, c1y, c2x, c2y, x, y } => {
+                if scratch.contour_pts.len() >= PATH2D_MAX_SEGMENTS { break }
                 if !has_pen {
                     scratch.contour_starts.push(scratch.contour_pts.len())
                     scratch.contour_closed.push(false)
                     scratch.contour_pts.push(math.Vec2.new(c1x, c1y))
-                    px = c1x; py = c1y; sx = c1x; sy = c1y; has_pen = true
+                    px = c1x; py = c1y; sx = c1x; sy = c1y; has_pen = true; need_new_contour = false
+                } else if need_new_contour {
+                    scratch.contour_starts.push(scratch.contour_pts.len())
+                    scratch.contour_closed.push(false)
+                    scratch.contour_pts.push(math.Vec2.new(px, py))
+                    sx = px; sy = py; need_new_contour = false
                 }
                 let chord = std.f32.sqrt((x - px) * (x - px) + (y - py) * (y - py))
-                let tol = std.f32.min(base_tol, std.f32.max(chord * 0.05f32, 1e-4f32))
+                let poly = std.f32.sqrt((c1x - px) * (c1x - px) + (c1y - py) * (c1y - py)) +
+                    std.f32.sqrt((c2x - c1x) * (c2x - c1x) + (c2y - c1y) * (c2y - c1y)) +
+                    std.f32.sqrt((x - c2x) * (x - c2x) + (y - c2y) * (y - c2y))
+                let scale = std.f32.max(chord, poly)
+                let tol = std.f32.min(base_tol, std.f32.max(scale * 0.05f32, 1e-4f32))
                 flatten_cubic_rec(px, py, c1x, c1y, c2x, c2y, x, y, tol * tol, 0u32, mut scratch)
                 px = x; py = y
             }
             .Arc { cx, cy, rx, ry, rot, start_angle, sweep_angle } => {
+                if scratch.contour_pts.len() >= PATH2D_MAX_SEGMENTS { break }
                 let p0 = eval_ellipse_arc_point(cx, cy, rx, ry, rot, start_angle)
                 if !has_pen {
                     scratch.contour_starts.push(scratch.contour_pts.len())
                     scratch.contour_closed.push(false)
                     scratch.contour_pts.push(p0)
-                    sx = p0.x; sy = p0.y; has_pen = true
+                    sx = p0.x; sy = p0.y; has_pen = true; need_new_contour = false
                 } else {
+                    if need_new_contour {
+                        scratch.contour_starts.push(scratch.contour_pts.len())
+                        scratch.contour_closed.push(false)
+                        scratch.contour_pts.push(math.Vec2.new(px, py))
+                        sx = px; sy = py; need_new_contour = false
+                    }
                     push_flat_pt(mut scratch, p0.x, p0.y)
                 }
                 let max_r = std.f32.max(rx, ry)
@@ -780,8 +844,8 @@ pub fn flatten_into(path: Path2D, tolerance: f32, mut scratch: PathScratch) {
                 let max_step = 2.0f32 * std.f32.acos(std.f32.clamp(ratio, -1.0f32, 1.0f32))
                 let step_clamped = std.f32.max(max_step, 0.02f32)
                 let abs_sw = std.f32.abs(sweep_angle)
-                let segs_f = std.f32.ceil(abs_sw / step_clamped)
-                let segs = std.num.clamp(segs_f.to_i32(), 1, 512).to_u32()
+                let segs_f = std.f32.clamp(std.f32.ceil(abs_sw / step_clamped), 1.0f32, 512.0f32)
+                let segs = segs_f.to_u32()
                 let si: u32 = 1u32
                 while si <= segs {
                     let ang = start_angle + sweep_angle * (si.to_f32() / segs.to_f32())
@@ -792,10 +856,11 @@ pub fn flatten_into(path: Path2D, tolerance: f32, mut scratch: PathScratch) {
                 }
             }
             .Close => {
-                if scratch.contour_closed.len() > 0u64 {
+                if scratch.contour_closed.len() > 0u64 && !need_new_contour {
                     let last = scratch.contour_closed.len() - 1u64
                     scratch.contour_closed[last] = true
                     px = sx; py = sy
+                    need_new_contour = true
                 }
             }
         }
@@ -895,6 +960,7 @@ pub fn dash_into(path: Path2D, dashes: [f32], phase: f32, mut out: Path2D) {
     }
     let pattern: Vec<f32> = []
     let period: f32 = 0.0f32
+    let max_entry: f32 = 0.0f32
     let reps = if (dashes.len() & 1u64) == 1u64 { 2u64 } else { 1u64 }
     for _r in 0..reps {
         for i in 0..dashes.len() {
@@ -902,9 +968,10 @@ pub fn dash_into(path: Path2D, dashes: [f32], phase: f32, mut out: Path2D) {
             if !std.f32.is_finite(d) || d < 0.0f32 { return }
             pattern.push(d)
             period = period + d
+            if d > max_entry { max_entry = d }
         }
     }
-    if period <= 1e-5f32 || !std.f32.is_finite(phase) { return }
+    if !std.f32.is_finite(period) || period <= 1e-5f32 || max_entry <= 1e-6f32 || !std.f32.is_finite(phase) { return }
     let p_mod = phase % period
     if p_mod < 0.0f32 { p_mod = p_mod + period }
     let dash_idx: u64 = 0u64
@@ -952,6 +1019,7 @@ pub fn dash_into(path: Path2D, dashes: [f32], phase: f32, mut out: Path2D) {
                     }
                     cx0 = nx; cy0 = ny; left = left - step; remaining = remaining - step
                 }
+                if left > 1e-5f32 { pen_down = false }
                 px = x; py = y
             }
             .QuadTo { cx, cy, x, y } => {
@@ -1025,14 +1093,25 @@ pub fn dash_into(path: Path2D, dashes: [f32], phase: f32, mut out: Path2D) {
                 let p0 = eval_ellipse_arc_point(cx, cy, rx, ry, rot, start_angle)
                 let cur_a = start_angle
                 let left_sw = sweep_angle
-                let arc_len = 0.5f32 * (rx + ry) * std.f32.abs(sweep_angle)
+                let arc_len: f32 = 0.0f32
+                let prev_ap = p0
+                for ak in 1..13u32 {
+                    let ang = start_angle + sweep_angle * (ak.to_f32() / 12.0f32)
+                    let np = eval_ellipse_arc_point(cx, cy, rx, ry, rot, ang)
+                    arc_len = arc_len + std.f32.sqrt((np.x - prev_ap.x) * (np.x - prev_ap.x) + (np.y - prev_ap.y) * (np.y - prev_ap.y))
+                    prev_ap = np
+                }
                 let left = arc_len
                 let iter: u32 = 0u32
                 while left > 1e-5f32 && std.f32.abs(left_sw) > 1e-5f32 && iter < 1024u32 {
                     iter = iter + 1u32
                     let st = dash_advance_state(pattern, dash_idx, remaining, drawing)
                     dash_idx = st.0; remaining = st.1; drawing = st.2
-                    let frac = if remaining >= left { 1.0f32 } else { std.f32.clamp(remaining / left, 1e-4f32, 1.0f32) }
+                    let frac = if remaining >= left { 1.0f32 } else { std.f32.clamp(remaining / left, 0.0f32, 1.0f32) }
+                    if frac <= 1e-6f32 {
+                        remaining = 0.0f32
+                        continue
+                    }
                     let sub_sw = left_sw * frac
                     if drawing {
                         let sp = eval_ellipse_arc_point(cx, cy, rx, ry, rot, cur_a)
@@ -1043,13 +1122,13 @@ pub fn dash_into(path: Path2D, dashes: [f32], phase: f32, mut out: Path2D) {
                     }
                     cur_a = cur_a + sub_sw
                     left_sw = left_sw - sub_sw
-                    let used = if remaining >= left { left } else { remaining }
+                    let used = left * frac
                     left = left - used
-                    remaining = remaining - used
+                    remaining = std.f32.max(0.0f32, remaining - used)
                 }
+                if left > 1e-5f32 && std.f32.abs(left_sw) > 1e-5f32 { pen_down = false }
                 let pe = eval_ellipse_arc_point(cx, cy, rx, ry, rot, start_angle + sweep_angle)
                 px = pe.x; py = pe.y; has_pen = true
-                let _ = p0
             }
             .Close => {
                 if has_pen && (std.f32.abs(px - sx) > 1e-5f32 || std.f32.abs(py - sy) > 1e-5f32) {
@@ -1101,9 +1180,9 @@ pub fn path2d_tessellate_stroke_quads(
         let dx = x1 - x0
         let dy = y1 - y0
         let lsq = dx * dx + dy * dy
-        let inv = if lsq > 1e-12f32 { half_w / std.f32.sqrt(lsq) } else { 0.0f32 }
-        let nx = -dy * inv
-        let ny = dx * inv
+        let inv = if std.f32.is_finite(lsq) && lsq > 1e-12f32 { half_w / std.f32.sqrt(lsq) } else { 0.0f32 }
+        let nx = if inv > 0.0f32 { -dy * inv } else { 0.0f32 }
+        let ny = if inv > 0.0f32 { dx * inv } else { 0.0f32 }
         let o = i * 8u64
         out_xy[o] = x0 + nx
         out_xy[o + 1u64] = y0 + ny
@@ -1167,7 +1246,7 @@ priv fn emit_round_fan(
     sweep: f32,
     color: Rgba,
 ) {
-    let segs = std.num.clamp((std.f32.abs(sweep) * radius * 0.75f32 + 1.0f32).to_i32(), 1, 32).to_u32()
+    let segs = std.f32.clamp(std.f32.abs(sweep) * radius * 0.75f32 + 1.0f32, 1.0f32, 32.0f32).to_u32()
     let prev_x = cx + std.f32.cos(start_ang) * radius
     let prev_y = cy + std.f32.sin(start_ang) * radius
     let k: u32 = 1u32
@@ -1196,7 +1275,15 @@ priv fn emit_stroke_join(
     color: Rgba,
 ) {
     let cross = n1x * n2y - n1y * n2x
-    if std.f32.abs(cross) <= 1e-5f32 { return }
+    let dot = n1x * n2x + n1y * n2y
+    let scale_sq = half_w * half_w
+    if std.f32.abs(cross) <= 1e-5f32 * scale_sq {
+        if dot < 0.0f32 && join == .Round {
+            let a0 = std.f32.atan2(n1y, n1x)
+            emit_round_fan(mut s, as_edges, px, py, half_w, a0, -std.f32.PI, color)
+        }
+        return
+    }
     let ox1 = if cross > 0.0f32 { -n1x } else { n1x }
     let oy1 = if cross > 0.0f32 { -n1y } else { n1y }
     let ox2 = if cross > 0.0f32 { -n2x } else { n2x }
@@ -1208,7 +1295,7 @@ priv fn emit_stroke_join(
             emit_stroke_tri(mut s, as_edges, px, py, p1x, p1y, p2x, p2y, color)
         }
         .Round => {
-            if std.f32.abs(cross) <= 0.05f32 * half_w * half_w {
+            if dot > 0.0f32 && std.f32.abs(cross) <= 0.05f32 * scale_sq {
                 emit_stroke_tri(mut s, as_edges, px, py, p1x, p1y, p2x, p2y, color)
             } else {
                 let a1 = std.f32.atan2(oy1, ox1)
@@ -1224,7 +1311,7 @@ priv fn emit_stroke_join(
             let t1x = -oy1; let t1y = ox1
             let t2x = -oy2; let t2y = ox2
             let denom = t1x * t2y - t1y * t2x
-            if std.f32.abs(denom) <= 1e-6f32 {
+            if std.f32.abs(denom) <= 1e-6f32 * scale_sq {
                 emit_stroke_tri(mut s, as_edges, px, py, p1x, p1y, p2x, p2y, color)
                 return
             }
@@ -1472,17 +1559,24 @@ pub fn path2d_tessellate_fill_into(path: Path2D, rule: FillRule, color: Rgba, mu
         scratch.y_cuts.push(e.y0.to_f64())
         scratch.y_cuts.push(e.y1.to_f64())
     }
-    if en <= PATH2D_MAX_CROSSING_EDGES {
+    if en <= 2048u64 {
         for ai in 0..en {
             let ea = scratch.edges[ai]
+            let ax_lo = std.f32.min(ea.x0, ea.x1); let ax_hi = std.f32.max(ea.x0, ea.x1)
+            let ay_lo = std.f32.min(ea.y0, ea.y1); let ay_hi = std.f32.max(ea.y0, ea.y1)
             let ax0 = ea.x0.to_f64(); let ay0 = ea.y0.to_f64()
             let adx = ea.x1.to_f64() - ax0; let ady = ea.y1.to_f64() - ay0
             for bi in (ai + 1u64)..en {
                 let eb = scratch.edges[bi]
+                if std.f32.max(eb.x0, eb.x1) <= ax_lo || std.f32.min(eb.x0, eb.x1) >= ax_hi ||
+                    std.f32.max(eb.y0, eb.y1) <= ay_lo || std.f32.min(eb.y0, eb.y1) >= ay_hi {
+                    continue
+                }
                 let bx0 = eb.x0.to_f64(); let by0 = eb.y0.to_f64()
                 let bdx = eb.x1.to_f64() - bx0; let bdy = eb.y1.to_f64() - by0
                 let denom = adx * bdy - ady * bdx
-                if std.f64.abs(denom) <= 1e-12 { continue }
+                let scale_d = (std.f64.abs(adx) + std.f64.abs(ady)) * (std.f64.abs(bdx) + std.f64.abs(bdy))
+                if scale_d <= 0.0 || std.f64.abs(denom) <= 1e-12 * scale_d { continue }
                 let t = ((bx0 - ax0) * bdy - (by0 - ay0) * bdx) / denom
                 let u = ((bx0 - ax0) * ady - (by0 - ay0) * adx) / denom
                 if t > 1e-6 && t < 1.0 - 1e-6 && u > 1e-6 && u < 1.0 - 1e-6 && scratch.y_cuts.len() < 4096u64 {
@@ -1491,8 +1585,15 @@ pub fn path2d_tessellate_fill_into(path: Path2D, rule: FillRule, color: Rgba, mu
             }
         }
     }
-    let ylen = scratch.y_cuts.len()
-    sort_f64_vec(mut scratch.y_cuts, ylen)
+    let ylen_raw = scratch.y_cuts.len()
+    sort_f64_vec(mut scratch.y_cuts, ylen_raw)
+    let ylen: u64 = 1u64
+    for yi in 1..ylen_raw {
+        if scratch.y_cuts[yi] - scratch.y_cuts[ylen - 1u64] > 1e-6 {
+            scratch.y_cuts[ylen] = scratch.y_cuts[yi]
+            ylen = ylen + 1u64
+        }
+    }
     let si: u64 = 0u64
     while si + 1u64 < ylen {
         let y0 = scratch.y_cuts[si]
@@ -1571,26 +1672,33 @@ pub fn path2d_rasterize_edges_aa(
     let min_y = s.edges[0u64].y0; let max_y = s.edges[0u64].y0
     for i in 0..en {
         let e = s.edges[i]
+        if !std.f32.is_finite(e.x0) || !std.f32.is_finite(e.y0) ||
+            !std.f32.is_finite(e.x1) || !std.f32.is_finite(e.y1) {
+            return
+        }
         min_x = std.f32.min(min_x, std.f32.min(e.x0, e.x1))
         max_x = std.f32.max(max_x, std.f32.max(e.x0, e.x1))
         min_y = std.f32.min(min_y, std.f32.min(e.y0, e.y1))
         max_y = std.f32.max(max_y, std.f32.max(e.y0, e.y1))
     }
-    if !std.f32.is_finite(min_x) || !std.f32.is_finite(max_x) || !std.f32.is_finite(min_y) || !std.f32.is_finite(max_y) {
-        return
-    }
-    let clip_x0 = 0i32; let clip_y0 = 0i32
-    let clip_x1 = fb.width.to_i32(); let clip_y1 = fb.height.to_i32()
+    let clip_x0: i64 = 0i64; let clip_y0: i64 = 0i64
+    let clip_x1 = fb.width.to_i64(); let clip_y1 = fb.height.to_i64()
     if fb.scissor is .Some(sc) {
-        clip_x0 = std.num.max(clip_x0, sc.x)
-        clip_y0 = std.num.max(clip_y0, sc.y)
-        clip_x1 = std.num.min(clip_x1, sc.x + sc.w)
-        clip_y1 = std.num.min(clip_y1, sc.y + sc.h)
+        if sc.w <= 0 || sc.h <= 0 { return }
+        clip_x0 = std.num.max(clip_x0, sc.x.to_i64())
+        clip_y0 = std.num.max(clip_y0, sc.y.to_i64())
+        clip_x1 = std.num.min(clip_x1, sc.x.to_i64() + sc.w.to_i64())
+        clip_y1 = std.num.min(clip_y1, sc.y.to_i64() + sc.h.to_i64())
     }
-    let ix0 = std.num.max(std.f32.floor(min_x).to_i32(), clip_x0)
-    let ix1 = std.num.min(std.f32.ceil(max_x).to_i32(), clip_x1)
-    let iy0 = std.num.max(std.f32.floor(min_y).to_i32(), clip_y0)
-    let iy1 = std.num.min(std.f32.ceil(max_y).to_i32(), clip_y1)
+    if clip_x1 <= clip_x0 || clip_y1 <= clip_y0 { return }
+    let fw_u = fb.width.to_u64()
+    let fh_u = fb.height.to_u64()
+    let use_hdr = fb.hdr && fb.hdr_pixels.len() >= fw_u * fh_u * 4u64
+    if !use_hdr && fb.pixels.len() < fw_u * fh_u * 4u64 { return }
+    let ix0 = std.f64.clamp(std.f64.floor(min_x.to_f64()), clip_x0.to_f64(), clip_x1.to_f64()).to_i32()
+    let ix1 = std.f64.clamp(std.f64.ceil(max_x.to_f64()), clip_x0.to_f64(), clip_x1.to_f64()).to_i32()
+    let iy0 = std.f64.clamp(std.f64.floor(min_y.to_f64()), clip_y0.to_f64(), clip_y1.to_f64()).to_i32()
+    let iy1 = std.f64.clamp(std.f64.ceil(max_y.to_f64()), clip_y0.to_f64(), clip_y1.to_f64()).to_i32()
     if ix1 <= ix0 || iy1 <= iy0 { return }
     let w = (ix1 - ix0).to_u64()
     if s.cov.len() < w {
@@ -1716,47 +1824,65 @@ pub fn path2d_rasterize_edges_aa(
                 let _ = glyph_scanline_accumulate_band(mut s.cov.slice_mut(0u64, w), span_lt, span_lb, right_lim, right_lim, h_band, ix0.to_i64(), w)
             }
         }
-        // Blend covered pixels using M75 SIMD span blitter for contiguous identical-alpha runs.
-        let row_base = (py.to_u64() * fb.width.to_u64() + ix0.to_u64()) * 4u64
+        // Blend covered pixels using M75 SIMD span blitter. For .Premultiplied and .Multiply,
+        // scale RGB by coverage so partial AA edges never brighten or produce halos.
+        let row_base = (py.to_u64() * fw_u + ix0.to_u64()) * 4u64
+        let scale_rgb = fb.blend == .Premultiplied || fb.blend == .Multiply
         let px: u64 = 0u64
         while px < w {
-            let sa = (std.f64.clamp(s.cov[px], 0.0, 1.0) * ca_f + 0.5).to_u8()
-            if sa == 0u8 {
+            let c0 = std.f64.clamp(s.cov[px], 0.0, 1.0)
+            let q0 = (c0 * 255.0 + 0.5).to_u8()
+            let sa0 = (c0 * ca_f + 0.5).to_u8()
+            if sa0 == 0u8 || q0 == 0u8 {
                 px = px + 1u64
                 continue
             }
-            let run_end = px + 1u64
-            while run_end < w {
-                let na = (std.f64.clamp(s.cov[run_end], 0.0, 1.0) * ca_f + 0.5).to_u8()
-                if na != sa { break }
-                run_end = run_end + 1u64
-            }
-            if !fb.hdr {
+            if !use_hdr {
+                let run_end = px + 1u64
+                while run_end < w {
+                    let cn = std.f64.clamp(s.cov[run_end], 0.0, 1.0)
+                    let qn = (cn * 255.0 + 0.5).to_u8()
+                    let san = (cn * ca_f + 0.5).to_u8()
+                    if scale_rgb {
+                        if qn != q0 || san != sa0 { break }
+                    } else if san != sa0 {
+                        break
+                    }
+                    run_end = run_end + 1u64
+                }
                 let off = row_base + px * 4u64
                 let run_len = run_end - px
+                let eff_r = if scale_rgb { ((color.r.to_u64() * q0.to_u64() + 127u64) / 255u64).to_u8() } else { color.r }
+                let eff_g = if scale_rgb { ((color.g.to_u64() * q0.to_u64() + 127u64) / 255u64).to_u8() } else { color.g }
+                let eff_b = if scale_rgb { ((color.b.to_u64() * q0.to_u64() + 127u64) / 255u64).to_u8() } else { color.b }
                 match fb.blend {
                     .Alpha => {
-                        let _ = fb_blend_span_alpha_simd(mut fb.pixels.slice_mut(off, off + run_len * 4u64), run_len, color.r, color.g, color.b, sa)
+                        let _ = fb_blend_span_alpha_simd(mut fb.pixels.slice_mut(off, off + run_len * 4u64), run_len, color.r, color.g, color.b, sa0)
                     }
                     .Additive => {
-                        let _ = fb_blend_span_additive_simd(mut fb.pixels.slice_mut(off, off + run_len * 4u64), run_len, color.r, color.g, color.b, sa)
+                        let _ = fb_blend_span_additive_simd(mut fb.pixels.slice_mut(off, off + run_len * 4u64), run_len, color.r, color.g, color.b, sa0)
                     }
                     .Multiply => {
-                        let _ = fb_blend_span_multiply_simd(mut fb.pixels.slice_mut(off, off + run_len * 4u64), run_len, color.r, color.g, color.b, sa)
+                        let _ = fb_blend_span_multiply_simd(mut fb.pixels.slice_mut(off, off + run_len * 4u64), run_len, eff_r, eff_g, eff_b, sa0)
                     }
                     .Premultiplied => {
-                        let _ = fb_blend_span_premul_simd(mut fb.pixels.slice_mut(off, off + run_len * 4u64), run_len, color.r, color.g, color.b, sa)
+                        let _ = fb_blend_span_premul_simd(mut fb.pixels.slice_mut(off, off + run_len * 4u64), run_len, eff_r, eff_g, eff_b, sa0)
                     }
                 }
+                px = run_end
             } else {
-                let sc = Rgba.new(color.r, color.g, color.b, sa)
-                let rx = px
-                while rx < run_end {
-                    fb.set_pixel(ix0 + rx.to_i32(), py, sc)
-                    rx = rx + 1u64
-                }
+                let cf = c0.to_f32()
+                let rgb_s = if scale_rgb { cf / 255.0f32 } else { 1.0f32 / 255.0f32 }
+                fb.set_pixel_hdr(
+                    ix0 + px.to_i32(),
+                    py,
+                    color.r.to_f32() * rgb_s,
+                    color.g.to_f32() * rgb_s,
+                    color.b.to_f32() * rgb_s,
+                    (color.a.to_f32() / 255.0f32) * cf,
+                )
+                px = px + 1u64
             }
-            px = run_end
         }
         py = py + 1
     }

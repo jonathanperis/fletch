@@ -6090,18 +6090,16 @@ export function attachWebInputListeners(canvas, state = null, options = {}) {
   const onMouseDown = (ev) => {
     if (typeof ev?.buttons === "number" && Number.isFinite(ev.buttons)) {
       inp.mouseButtons = ev.buttons & 31;
-    } else {
-      const b = Number.isInteger(ev?.button) && ev.button >= 0 && ev.button < 5 ? ev.button : 0;
-      inp.mouseButtons |= DOM_BTN_TO_MASK[b];
+    } else if (Number.isInteger(ev?.button) && ev.button >= 0 && ev.button < 5) {
+      inp.mouseButtons |= DOM_BTN_TO_MASK[ev.button];
     }
     inp.mouseDown = inp.mouseButtons !== 0;
   };
   const onMouseUp = (ev) => {
     if (typeof ev?.buttons === "number" && Number.isFinite(ev.buttons)) {
       inp.mouseButtons = ev.buttons & 31;
-    } else {
-      const b = Number.isInteger(ev?.button) && ev.button >= 0 && ev.button < 5 ? ev.button : 0;
-      inp.mouseButtons &= ~DOM_BTN_TO_MASK[b];
+    } else if (Number.isInteger(ev?.button) && ev.button >= 0 && ev.button < 5) {
+      inp.mouseButtons &= ~DOM_BTN_TO_MASK[ev.button];
     }
     inp.mouseDown = inp.mouseButtons !== 0;
   };
@@ -6196,7 +6194,7 @@ export function attachWebInputListeners(canvas, state = null, options = {}) {
         let btns = 0;
         const gBtns = gp.buttons || [];
         const gAxes = gp.axes || [];
-        const isStandard = gp.mapping === "standard" || (gp.mapping !== "" && gBtns.length >= 16);
+        const isStandard = gp.mapping === "standard";
         if (isStandard) {
           for (let fi = 0; fi < 16; fi++) {
             const bi = W3C_STD_BTN_FOR_FLETCH[fi];
@@ -6214,7 +6212,7 @@ export function attachWebInputListeners(canvas, state = null, options = {}) {
           const av = gAxes[ai];
           f32[22 + pi * 6 + ai] = Number.isFinite(av) ? Math.max(-1, Math.min(1, av)) : 0;
         }
-        const useBtnTriggers = isStandard || (gBtns.length >= 8 && gAxes.length <= 4);
+        const useBtnTriggers = isStandard;
         if (useBtnTriggers) {
           const ltRaw = gBtns[6] ? (typeof gBtns[6].value === "number" ? gBtns[6].value : (gBtns[6].pressed ? 1 : 0)) : 0;
           const rtRaw = gBtns[7] ? (typeof gBtns[7].value === "number" ? gBtns[7].value : (gBtns[7].pressed ? 1 : 0)) : 0;
