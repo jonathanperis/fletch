@@ -1105,6 +1105,8 @@ typedef struct FletchShader3DSlot {
 }
 @end
 
+static void fletch_mac_stop_haptic_player(id __strong *slot);
+
 @implementation FletchMacCtx
 
 - (void)pushEventKind:(uint32_t)kind code:(uint32_t)code a:(float)a b:(float)b {
@@ -1199,6 +1201,10 @@ typedef struct FletchShader3DSlot {
         if ((prevMods & NSEventModifierFlagCommand) != 0) [self pushEventKind:FLETCH_EV_KEY_UP code:52u a:0.0f b:0.0f];
     }
     prevMods = 0;
+    for (int hi = 0; hi < 4; hi++) {
+        fletch_mac_stop_haptic_player(&hapticPlayersL[hi]);
+        fletch_mac_stop_haptic_player(&hapticPlayersR[hi]);
+    }
     if (metalView != nil) {
         [metalView.inputContext discardMarkedText];
         if ([metalView conformsToProtocol:@protocol(NSTextInputClient)]) {

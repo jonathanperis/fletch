@@ -427,7 +427,54 @@ priv fn audio_bus_index(bus: AudioBus) -> u64 {
     }
 }
 
+/// Portable 4-lane (`simd<f32, 4>`) stereo mix accumulation with denormal flush.
+/// Returns the number of float samples accumulated.
+pub fn audio_mix_accumulate_simd(mut dst: [f32], src: [f32], count: u64) -> u64 {
+    let n = std.num.min(count, std.num.min(dst.len(), src.len()))
+    let thr = std.simd.f32x4.splat(1.0e-20f32)
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let d = std.simd.f32x4.load_slice(dst, i)
+        let s = std.simd.f32x4.load_slice(src, i)
+        let sum = std.simd.f32x4.add(d, s)
+        let flushed = std.simd.f32x4.select(std.simd.f32x4.abs(sum) < thr, zero, sum)
+        std.simd.f32x4.store_slice(flushed, mut dst, i)
+        i = i + 4u64
+    }
+    while i < n {
+        dst[i] = dsp_flush(dst[i] + src[i])
+        i = i + 1u64
+    }
+    n
+}
+
+/// Portable 4-lane (`simd<f32, 4>`) finite check and `[-1.0, 1.0]` output clamp.
+/// Returns the number of float samples clamped.
+pub fn audio_clamp_stereo_simd(mut buf: [f32], count: u64) -> u64 {
+    let n = std.num.min(count, buf.len())
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let max_f = std.simd.f32x4.splat(3.402823466e+38f32)
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let v = std.simd.f32x4.load_slice(buf, i)
+        let c = std.simd.f32x4.clamp(v, -1.0f32, 1.0f32)
+        // NaN fails self-equality; Inf fails (|v| <= FLT_MAX) -> replace non-finite with 0.0.
+        let finite = (v == v) & (std.simd.f32x4.abs(v) <= max_f)
+        let out = std.simd.f32x4.select(finite, c, zero)
+        std.simd.f32x4.store_slice(out, mut buf, i)
+        i = i + 4u64
+    }
+    while i < n {
+        let v = buf[i]
+        buf[i] = if std.f32.is_finite(v) { std.f32.clamp(v, -1.0f32, 1.0f32) } else { 0.0f32 }
+        i = i + 1u64
+    }
+    n
+}
+
 /// Applies a linear stereo gain ramp across `frames` interleaved `(L, R)` samples in place.
+/// Processes 2 stereo frames (`simd<f32, 4>`) per iteration with scalar tail.
 /// Returns the number of stereo frames processed.
 pub fn audio_apply_bus_gain_ramp_stereo(mut buf: [f32], frames: u64, gain_start: f32, gain_end: f32) -> u64 {
     let blen = buf.len()
@@ -436,7 +483,19 @@ pub fn audio_apply_bus_gain_ramp_stereo(mut buf: [f32], frames: u64, gain_start:
     if n == 0u64 { return 0u64 }
     let inv_n = if n > 1u64 { 1.0f32 / (n - 1u64).to_f32() } else { 0.0f32 }
     let dg = gain_end - gain_start
-    for i in 0..n {
+    let i: u64 = 0u64
+    while i + 2u64 <= n {
+        let g0 = gain_start + dg * (i.to_f32() * inv_n)
+        let g1 = gain_start + dg * ((i + 1u64).to_f32() * inv_n)
+        let gv = std.simd.f32x4.from_array([g0, g0, g1, g1])
+        let off = i * 2u64
+        if off + 4u64 <= blen {
+            let s = std.simd.f32x4.load_slice(buf, off)
+            std.simd.f32x4.store_slice(std.simd.f32x4.mul(s, gv), mut buf, off)
+        }
+        i = i + 2u64
+    }
+    while i < n {
         let g = gain_start + dg * (i.to_f32() * inv_n)
         let idx_l = i * 2u64
         let idx_r = idx_l + 1u64
@@ -444,6 +503,7 @@ pub fn audio_apply_bus_gain_ramp_stereo(mut buf: [f32], frames: u64, gain_start:
             buf[idx_l] = buf[idx_l] * g
             buf[idx_r] = buf[idx_r] * g
         }
+        i = i + 1u64
     }
     n
 }
@@ -2542,9 +2602,7 @@ pub fn Mixer.render_interleaved(mut m: Mixer, mut out: [f32]) -> u64 {
                 let _ = audio_apply_bus_gain_ramp_stereo(mut m.bus_bufs[bi][0..chunk_samples], chunk_frames, bv_start, bv_end)
             }
             m.bus_cur_volumes[bi] = bv_end
-            for si in 0..chunk_samples {
-                out[out_base + si] = dsp_flush(out[out_base + si] + m.bus_bufs[bi][si])
-            }
+            let _ = audio_mix_accumulate_simd(mut out[out_base..(out_base + chunk_samples)], m.bus_bufs[bi][0..chunk_samples], chunk_samples)
         }
         m.duck_cur_gain = duck_end
 
@@ -2560,10 +2618,7 @@ pub fn Mixer.render_interleaved(mut m: Mixer, mut out: [f32]) -> u64 {
         chunk_off = chunk_off + chunk_frames
     }
 
-    for i in 0..sample_count {
-        let v = out[i]
-        out[i] = if std.f32.is_finite(v) { std.f32.clamp(v, -1.0f32, 1.0f32) } else { 0.0f32 }
-    }
+    let _ = audio_clamp_stereo_simd(mut out[0..sample_count], sample_count)
     out_frames
 }
 

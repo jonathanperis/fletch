@@ -947,6 +947,8 @@ static void wl_kb_enter(
     (void)data; (void)kb; (void)serial; (void)surface; (void)keys;
 }
 
+static void linux_stop_all_rumble(FletchLinuxWindow *win);
+
 static void wl_kb_leave(
     void *data,
     struct wl_keyboard *kb,
@@ -955,7 +957,10 @@ static void wl_kb_leave(
 ) {
     (void)kb; (void)serial; (void)surface;
     FletchLinuxWindow *win = (FletchLinuxWindow *)data;
-    if (win != NULL) win->wl_rep_active = 0;
+    if (win != NULL) {
+        win->wl_rep_active = 0;
+        linux_stop_all_rumble(win);
+    }
 }
 
 static void wl_kb_key(
@@ -5731,6 +5736,7 @@ uint32_t fletch_linux_poll_events(uint64_t handle, FletchLinuxEvent *out_events,
                         }
                     }
                     memset(win->x11_key_down, 0, sizeof(win->x11_key_down));
+                    linux_stop_all_rumble(win);
                     break;
                 case KeyPress: {
                     uint32_t kc = xev.xkey.keycode;
@@ -9078,6 +9084,27 @@ static int linux_open_evdev_for_js(size_t js_idx) {
     return found_fd;
 }
 #endif
+
+static void linux_stop_all_rumble(FletchLinuxWindow *win) {
+#if FLETCH_HAVE_JOYSTICK && FLETCH_HAVE_FF_RUMBLE
+    if (win == NULL) return;
+    for (size_t i = 0u; i < 4u; i++) {
+        if (win->js_ev_fds[i] >= 0 && win->js_ff_id[i] >= 0 && win->js_ff_active[i] != 0u) {
+            struct input_event stop_ev;
+            memset(&stop_ev, 0, sizeof(stop_ev));
+            stop_ev.type = EV_FF;
+            stop_ev.code = (uint16_t)win->js_ff_id[i];
+            stop_ev.value = 0;
+            ssize_t wr = write(win->js_ev_fds[i], &stop_ev, sizeof(stop_ev));
+            (void)wr;
+        }
+        win->js_ff_active[i] = 0u;
+        win->js_ff_end_ns[i] = 0u;
+    }
+#else
+    (void)win;
+#endif
+}
 
 int32_t fletch_linux_set_gamepad_vibration(uint64_t handle, uint32_t pad, float left_motor, float right_motor, float duration_sec) {
 #if FLETCH_HAVE_JOYSTICK && FLETCH_HAVE_FF_RUMBLE
