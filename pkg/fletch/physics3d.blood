@@ -61,6 +61,18 @@ pub struct Body3DDef {
     pub layer: u32 = 1u32
     pub mask: u32 = 0xFFFFFFFFu32
     pub is_sensor: bool = false
+    pub is_bullet: bool = false
+}
+
+pub fn Body3DDef.with_bullet(def: Body3DDef, is_bullet: bool) -> Body3DDef {
+    Body3DDef {
+        kind: def.kind, shape: def.shape, pos: def.pos, rot: def.rot,
+        vel: def.vel, ang_vel: def.ang_vel, mass: def.mass,
+        restitution: def.restitution, friction: def.friction,
+        linear_damping: def.linear_damping, angular_damping: def.angular_damping,
+        gravity_scale: def.gravity_scale, layer: def.layer, mask: def.mask,
+        is_sensor: def.is_sensor, is_bullet,
+    }
 }
 
 pub fn Body3DDef.sphere(pos: math.Vec3, radius: f32, mass: f32) -> Body3DDef {
@@ -144,6 +156,13 @@ priv fn empty_hull_3d() -> ConvexHull3D {
         centroid: math.Vec3.ZERO,
         bound_radius: 0.0f32,
         inertia_unit_mass: math.Vec3.new(1.0f32, 1.0f32, 1.0f32),
+        soa_vx: [],
+        soa_vy: [],
+        soa_vz: [],
+        soa_nx: [],
+        soa_ny: [],
+        soa_nz: [],
+        inscribed_radius: 0.0f32,
     }
 }
 
@@ -167,6 +186,7 @@ pub struct Body3D {
     pub layer: u32 = 1u32
     pub mask: u32 = 0xFFFFFFFFu32
     pub is_sensor: bool = false
+    pub is_bullet: bool = false
     pub force: math.Vec3 = math.Vec3.ZERO
     pub torque: math.Vec3 = math.Vec3.ZERO
     pub bound_center_local: math.Vec3 = math.Vec3.ZERO
@@ -197,6 +217,7 @@ pub fn Body3D.duplicate(b: view Body3D) -> Body3D {
         layer: b.layer,
         mask: b.mask,
         is_sensor: b.is_sensor,
+        is_bullet: b.is_bullet,
         force: b.force,
         torque: b.torque,
         bound_center_local: b.bound_center_local,
@@ -2268,6 +2289,9 @@ pub struct PhysicsWorld3D {
     live_count: u32
     live_joints: u32
     no_collide_joints: u32
+    bullet_count: u32
+    prev_pos: Vec<math.Vec3>
+    prev_rot: Vec<math.Quat>
 }
 
 pub fn PhysicsWorld3D.new(gravity: math.Vec3, max_bodies: u64, max_contacts: u64) -> PhysicsWorld3D {
@@ -2303,6 +2327,9 @@ pub fn PhysicsWorld3D.new(gravity: math.Vec3, max_bodies: u64, max_contacts: u64
         live_count: 0u32,
         live_joints: 0u32,
         no_collide_joints: 0u32,
+        bullet_count: 0u32,
+        prev_pos: Vec.filled(mb, math.Vec3.ZERO),
+        prev_rot: Vec.filled(mb, math.Quat.IDENTITY),
     }
 }
 
@@ -2401,6 +2428,7 @@ pub fn PhysicsWorld3D.clear(mut w: PhysicsWorld3D) {
     w.live_count = 0u32
     w.live_joints = 0u32
     w.no_collide_joints = 0u32
+    w.bullet_count = 0u32
 }
 
 priv fn retire_joint_slot(mut w: PhysicsWorld3D, idx: u64) {
@@ -2698,12 +2726,20 @@ pub fn PhysicsWorld3D.spawn(mut w: PhysicsWorld3D, def: Body3DDef) -> Body3DId {
         layer: def.layer,
         mask: def.mask,
         is_sensor: def.is_sensor,
+        is_bullet: def.is_bullet && def.kind == .Dynamic,
         force: math.Vec3.ZERO,
         torque: math.Vec3.ZERO,
         bound_center_local,
         bound_half_extents,
     }
     w.live_count = w.live_count + 1u32
+    if w.bodies[slot].is_bullet {
+        w.bullet_count = w.bullet_count + 1u32
+    }
+    if slot < w.prev_pos.len() {
+        w.prev_pos[slot] = w.bodies[slot].pos
+        w.prev_rot[slot] = w.bodies[slot].rot
+    }
     Body3DId { id: slot.to_u32(), gen: g }
 }
 
@@ -2718,6 +2754,10 @@ pub fn PhysicsWorld3D.despawn(mut w: PhysicsWorld3D, id: Body3DId) -> bool {
             retire_joint_slot(mut w, ji)
         }
     }
+    if w.bodies[idx].is_bullet && w.bullet_count > 0u32 {
+        w.bullet_count = w.bullet_count - 1u32
+    }
+    w.bodies[idx].is_bullet = false
     w.bodies[idx].alive = false
     w.bodies[idx].force = math.Vec3.ZERO
     w.bodies[idx].torque = math.Vec3.ZERO
@@ -2736,6 +2776,142 @@ pub fn PhysicsWorld3D.despawn(mut w: PhysicsWorld3D, id: Body3DId) -> bool {
 pub fn PhysicsWorld3D.is_alive(w: view PhysicsWorld3D, id: Body3DId) -> bool {
     let idx = id.id.to_u64()
     !id.is_none() && idx < w.bodies.len() && w.bodies[idx].alive && w.bodies[idx].gen == id.gen
+}
+
+pub fn PhysicsWorld3D.set_body_bullet(mut w: PhysicsWorld3D, id: Body3DId, is_bullet: bool) {
+    if !w.is_alive(id) { return }
+    let idx = id.id.to_u64()
+    let eff = is_bullet && w.bodies[idx].kind == .Dynamic
+    if eff == w.bodies[idx].is_bullet { return }
+    w.bodies[idx].is_bullet = eff
+    if eff {
+        w.bullet_count = w.bullet_count + 1u32
+        if idx < w.prev_pos.len() {
+            w.prev_pos[idx] = w.bodies[idx].pos
+            w.prev_rot[idx] = w.bodies[idx].rot
+        }
+    } else if w.bullet_count > 0u32 {
+        w.bullet_count = w.bullet_count - 1u32
+    }
+}
+
+pub fn PhysicsWorld3D.is_body_bullet(w: view PhysicsWorld3D, id: Body3DId) -> bool {
+    if !w.is_alive(id) { return false }
+    w.bodies[id.id.to_u64()].is_bullet
+}
+
+priv fn body_shape_min_extent(hulls: [ConvexHullSlot], shape: Shape3D) -> f32 {
+    match shape {
+        .Sphere { radius } => radius,
+        .Box { half_extents } => std.f32.min(half_extents.x, std.f32.min(half_extents.y, half_extents.z)),
+        .Capsule { radius, .. } => radius,
+        .ConvexHull { hull } => {
+            let hi = lookup_hull_idx(hulls, hull)
+            if hi < hulls.len() && hulls[hi].hull.inscribed_radius > 0.0f32 {
+                hulls[hi].hull.inscribed_radius
+            } else if hi < hulls.len() {
+                hulls[hi].hull.bound_radius * 0.5f32
+            } else {
+                0.25f32
+            }
+        },
+    }
+}
+
+priv fn snapshot_bullet_prev_poses(mut w: PhysicsWorld3D) {
+    if w.bullet_count == 0u32 { return }
+    let lim = std.num.min(w.bodies.len(), std.num.min(w.prev_pos.len(), w.prev_rot.len()))
+    for i in 0..lim {
+        if w.bodies[i].alive && w.bodies[i].is_bullet {
+            w.prev_pos[i] = w.bodies[i].pos
+            w.prev_rot[i] = w.bodies[i].rot
+        }
+    }
+}
+
+priv fn body_to_gjk_prim(b: view Body3D, pos: math.Vec3, rot: math.Quat) -> GjkPrim {
+    match b.shape {
+        .Sphere { radius } => make_prim_sphere_f64(dv_from_v3(pos), radius.to_f64()),
+        .Box { half_extents } => make_prim_box_f64(dv_from_v3(pos), rot, dv_from_v3(half_extents)),
+        .Capsule { radius, half_height } => make_prim_capsule_f64(dv_from_v3(pos), rot, radius.to_f64(), half_height.to_f64()),
+        .ConvexHull { .. } => make_prim_hull_f64(dv_from_v3(pos), rot),
+    }
+}
+
+priv fn apply_bullet_ccd_bodies(mut w: PhysicsWorld3D) {
+    if w.bullet_count == 0u32 { return }
+    let b_len = std.num.min(w.bodies.len(), std.num.min(w.prev_pos.len(), w.prev_rot.len()))
+    let empty_v: [math.Vec3; 0] = []
+    for bi in 0..b_len {
+        let ba = w.bodies[bi]
+        if !ba.alive || !ba.is_bullet || ba.kind != .Dynamic || ba.is_sensor { continue }
+        let p0 = w.prev_pos[bi]
+        let p1 = ba.pos
+        let delta = p1.sub(p0)
+        let d_len_sq = delta.length_sq()
+        if !std.f32.is_finite(d_len_sq) { continue }
+        let min_ext = std.f32.max(0.01f32, body_shape_min_extent(w.hulls, ba.shape))
+        let thresh = 0.5f32 * min_ext
+        if d_len_sq <= thresh * thresh { continue }
+        let d64 = dv_from_v3(delta)
+        let q0 = w.prev_rot[bi]
+        let prim_a = body_to_gjk_prim(ba, p0, q0)
+        let verts_a: [math.Vec3] = match ba.shape {
+            .ConvexHull { hull } => {
+                let hi = lookup_hull_idx(w.hulls, hull)
+                if hi < w.hulls.len() { w.hulls[hi].hull.vertices } else { empty_v }
+            },
+            _ => empty_v,
+        }
+        let best_t = 1.0
+        let hit_n = dv(0.0, 1.0, 0.0)
+        let found = false
+        for bj in 0..w.bodies.len() {
+            if bj == bi { continue }
+            let bb = w.bodies[bj]
+            if !bb.alive || bb.is_sensor { continue }
+            if (ba.layer & bb.mask) == 0u32 || (bb.layer & ba.mask) == 0u32 { continue }
+            // 8-wide SIMD conservative early-out when sphere bullet sweeps past a convex hull target.
+            match (ba.shape, bb.shape) {
+                (.Sphere { radius }, .ConvexHull { hull: hb }) => {
+                    let hbi = lookup_hull_idx(w.hulls, hb)
+                    if hbi < w.hulls.len() {
+                        let qb_inv = bb.rot.conjugate()
+                        let lp0 = qb_inv.mul_vec3(p0.sub(bb.pos))
+                        let lp1 = qb_inv.mul_vec3(p1.sub(bb.pos))
+                        if sphere_clears_hull_x8(w.hulls[hbi].hull.soa_vx, w.hulls[hbi].hull.soa_vy, w.hulls[hbi].hull.soa_vz, w.hulls[hbi].hull.vertices.len(), lp0, lp1, radius) {
+                            continue
+                        }
+                    }
+                },
+                _ => {},
+            }
+            let prim_b = body_to_gjk_prim(bb, bb.pos, bb.rot)
+            let verts_b: [math.Vec3] = match bb.shape {
+                .ConvexHull { hull } => {
+                    let hi = lookup_hull_idx(w.hulls, hull)
+                    if hi < w.hulls.len() { w.hulls[hi].hull.vertices } else { empty_v }
+                },
+                _ => empty_v,
+            }
+            if gjk_cast_prims_f64(prim_a, verts_a, d64, prim_b, verts_b, 0.0, best_t) is .Some((t, n, _pt)) {
+                if t >= 0.0 && t < best_t {
+                    best_t = t
+                    hit_n = n
+                    found = true
+                }
+            }
+        }
+        if found {
+            // Pull back into slight positive contact overlap so narrowphase emits an impact impulse!
+            let nudge = std.f32.min(0.004f32, min_ext * 0.1f32)
+            let hit_p = dv_to_v3(dv_add(dv_from_v3(p0), dv_scale(d64, best_t)))
+            let np = hit_p.sub(dv_to_v3(hit_n).scale(nudge))
+            if np.is_finite() {
+                w.bodies[bi].pos = np
+            }
+        }
+    }
 }
 
 pub fn PhysicsWorld3D.body(w: view PhysicsWorld3D, id: Body3DId) -> Option<Body3D> {
@@ -3868,7 +4044,9 @@ priv fn step_impl(
             sensor_count: 0u32,
         }
     }
+    snapshot_bullet_prev_poses(mut w)
     let active = physics3d_integrate(mut w.bodies, w.gravity_v, dt)
+    apply_bullet_ccd_bodies(mut w)
     let out_n = 0u64
     let sensor_n = 0u32
     let need_brute = !use_sap
@@ -3945,7 +4123,29 @@ pub fn PhysicsWorld3D.step_on_terrain(
             sensor_count: 0u32,
         }
     }
+    snapshot_bullet_prev_poses(mut w)
     let active = physics3d_integrate(mut w.bodies, w.gravity_v, dt)
+    apply_bullet_ccd_bodies(mut w)
+    if w.bullet_count > 0u32 && terrain.is_valid() {
+        let b_lim = std.num.min(w.bodies.len(), std.num.min(w.prev_pos.len(), w.prev_rot.len()))
+        for bi in 0..b_lim {
+            let ba = w.bodies[bi]
+            if !ba.alive || !ba.is_bullet || ba.kind != .Dynamic || ba.is_sensor { continue }
+            let p0 = w.prev_pos[bi]
+            let p1 = ba.pos
+            let delta = p1.sub(p0)
+            let d_len = delta.length()
+            if !std.f32.is_finite(d_len) || d_len <= 1e-4f32 { continue }
+            let min_ext = std.f32.max(0.01f32, body_shape_min_extent(w.hulls, ba.shape))
+            if d_len <= 0.5f32 * min_ext { continue }
+            let ray = math.Ray.new(p0, delta.scale(1.0f32 / d_len))
+            let th = terrain.raycast(ray, d_len + min_ext)
+            if th.hit && th.t <= d_len + min_ext {
+                let target_p = th.point.add(th.normal.scale(std.f32.max(0.0f32, min_ext - 0.004f32)))
+                if target_p.is_finite() { w.bodies[bi].pos = target_p }
+            }
+        }
+    }
     let out_n = 0u64
     let sensor_n = 0u32
     // Emit terrain contacts first so dense body-body/sensor piles never starve ground support (S05).
