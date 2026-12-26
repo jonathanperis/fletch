@@ -14174,3 +14174,229 @@ test "property: M76 CFF1/Type2, TTC, GPOS2, and analytic glyph scanline never pa
     let _ = glyph_scanline_accumulate_band(mut cov, x0, x1, x1 + 1.0, x0 + 1.0, 0.5, 0i64, 8u64)
     for i in 0..8u64 { assert std.f64.is_finite(cov[i]) }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn m77_path_quads_zero_alloc(pts_x: [f32], pts_y: [f32], count: u64, half_w: f32, mut out_xy: [f32]) -> u64 {
+    path2d_tessellate_stroke_quads(pts_x, pts_y, count, half_w, mut out_xy)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn m77_path_warm_fill_zero_alloc(path: Path2D, rule: FillRule, color: Rgba, mut scratch: PathScratch) -> u64 {
+    path2d_tessellate_fill_into(path, rule, color, mut scratch)
+    scratch.gpu_indices.len()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn m77_path_warm_stroke_zero_alloc(path: Path2D, style: StrokeStyle, color: Rgba, mut scratch: PathScratch) -> u64 {
+    path2d_tessellate_stroke_into(path, style, color, mut scratch)
+    scratch.gpu_indices.len()
+}
+
+test "M77 Path2D: affine-invariant arcs, Citardauq bounds, dashing, joined strokes, NonZero/EvenOdd parity, and zero-alloc scratch" {
+    assert std.mem.size_of<StrokeStyle>() <= 64u64
+    assert std.mem.size_of<Affine2D>() <= 64u64
+    assert std.mem.size_of<PathVerb>() <= 64u64
+    assert std.mem.size_of<PathEdge>() <= 64u64
+
+    // 1. Negative round_rect normalization + analytical tight_bounds.
+    let rr = Path2D.new()
+    rr.round_rect(50.0f32, 40.0f32, -40.0f32, -30.0f32, 8.0f32, 6.0f32)
+    let rrb = rr.tight_bounds() ?? RectF.new(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert approx_eq(rrb.x, 10.0f32, 1e-3f32) && approx_eq(rrb.y, 10.0f32, 1e-3f32)
+    assert approx_eq(rrb.w, 40.0f32, 1e-3f32) && approx_eq(rrb.h, 30.0f32, 1e-3f32)
+
+    // 2. Non-finite transform rejects atomically without mutating verbs.
+    let bad_m = Affine2D { a: 1.0f32, b: 0.0f32, c: 0.0f32, d: 1.0f32, tx: 0.0f32 / 0.0f32, ty: 0.0f32 }
+    assert !rr.transform(bad_m)
+    let rrb2 = rr.tight_bounds() ?? RectF.new(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert approx_eq(rrb2.x, 10.0f32, 1e-3f32) && approx_eq(rrb2.w, 40.0f32, 1e-3f32)
+
+    // 3. Exact affine-invariant sheared + reflected arc (stays PathVerb.Arc, tight_bounds matches flattened samples).
+    let arc_p = Path2D.new()
+    arc_p.ellipse_arc(20.0f32, 20.0f32, 16.0f32, 8.0f32, 0.4f32, -0.3f32, 2.2f32)
+    let shear_refl = Affine2D { a: -1.2f32, b: 0.35f32, c: 0.6f32, d: 0.9f32, tx: 64.0f32, ty: 48.0f32 }
+    assert arc_p.transform(shear_refl)
+    assert arc_p.verbs[1u64] is PathVerb.Arc { .. }
+    let ab = arc_p.tight_bounds() ?? RectF.new(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let sc = PathScratch.new()
+    flatten_into(arc_p, 0.02f32, mut sc)
+    let fmin_x = sc.contour_pts[0u64].x; let fmax_x = sc.contour_pts[0u64].x
+    let fmin_y = sc.contour_pts[0u64].y; let fmax_y = sc.contour_pts[0u64].y
+    for i in 0..sc.contour_pts.len() {
+        let p = sc.contour_pts[i]
+        fmin_x = std.f32.min(fmin_x, p.x); fmax_x = std.f32.max(fmax_x, p.x)
+        fmin_y = std.f32.min(fmin_y, p.y); fmax_y = std.f32.max(fmax_y, p.y)
+    }
+    assert approx_eq(ab.x, fmin_x, 0.25f32) && approx_eq(ab.x + ab.w, fmax_x, 0.25f32)
+    assert approx_eq(ab.y, fmin_y, 0.25f32) && approx_eq(ab.y + ab.h, fmax_y, 0.25f32)
+
+    // 4. Cubic Citardauq tight_bounds + sub-pixel (< 0.5 px) curve survival.
+    let cub = Path2D.new()
+    cub.move_to(0.0f32, 0.0f32)
+    cub.cubic_to(0.0f32, 100.0f32, 100.0f32, -100.0f32, 100.0f32, 0.0f32)
+    let cb = cub.tight_bounds() ?? RectF.new(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert cb.y < -25.0f32 && cb.y + cb.h > 25.0f32 && approx_eq(cb.w, 100.0f32, 1e-2f32)
+    let tiny = Path2D.new()
+    tiny.move_to(0.0f32, 0.0f32)
+    tiny.quad_to(0.2f32, 0.35f32, 0.4f32, 0.0f32)
+    flatten_into(tiny, PATH2D_DEFAULT_FLATNESS, mut sc)
+    assert sc.contour_pts.len() >= 3u64
+
+    // 5. True-curve dashing preserves curve verbs and stays within original bounds (no tangent inflation).
+    let dashed = Path2D.new()
+    dash_into(cub, [18.0f32, 10.0f32], 4.0f32, mut dashed)
+    assert dashed.verbs.len() > cub.verbs.len()
+    let db = dashed.tight_bounds() ?? RectF.new(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert db.x >= cb.x - 0.1f32 && db.x + db.w <= cb.x + cb.w + 0.1f32
+    assert db.y >= cb.y - 0.1f32 && db.y + db.h <= cb.y + cb.h + 0.1f32
+
+    // 6. CPU analytic AA vs GPU triangulated fill parity: donut hole (same winding: NonZero fills hole, EvenOdd cuts hole!).
+    let donut = Path2D.new()
+    donut.rect(8.0f32, 8.0f32, 48.0f32, 48.0f32)
+    donut.rect(20.0f32, 20.0f32, 24.0f32, 24.0f32)
+    let fb_eo = Framebuffer.new(64u32, 64u32)
+    fb_eo.fill_path_aa(donut, .EvenOdd, Rgba.rgb(255u8, 128u8, 64u8), mut sc)
+    assert fb_eo.get_pixel(32u32, 32u32).a == 0u8
+    assert fb_eo.get_pixel(12u32, 32u32).a == 255u8
+    let fb_nz = Framebuffer.new(64u32, 64u32)
+    fb_nz.fill_path_aa(donut, .NonZero, Rgba.rgb(255u8, 128u8, 64u8), mut sc)
+    assert fb_nz.get_pixel(32u32, 32u32).a == 255u8
+
+    let gpu_eo = provide { Headless.Software(64u32, 64u32) } {
+        clear_background(BLANK)
+        draw_path_fill(donut, .EvenOdd, Rgba.rgb(255u8, 128u8, 64u8), mut sc)
+        Headless.snapshot_image()
+    }
+    let gpu_nz = provide { Headless.Software(64u32, 64u32) } {
+        clear_background(BLANK)
+        draw_path_fill(donut, .NonZero, Rgba.rgb(255u8, 128u8, 64u8), mut sc)
+        Headless.snapshot_image()
+    }
+    assert image_get_pixel(gpu_eo, 32u32, 32u32).a == 0u8
+    assert image_get_pixel(gpu_eo, 12u32, 32u32).a == 255u8
+    assert image_get_pixel(gpu_nz, 32u32, 32u32).a == 255u8
+
+    // Compare CPU AA vs GPU rasterized pixels on a self-intersecting bow-tie.
+    let bt = Path2D.new()
+    bt.polygon([math.Vec2.new(8.0f32, 8.0f32), math.Vec2.new(56.0f32, 56.0f32), math.Vec2.new(56.0f32, 8.0f32), math.Vec2.new(8.0f32, 56.0f32)], true)
+    let fb_bt = Framebuffer.new(64u32, 64u32)
+    fb_bt.fill_path_aa(bt, .NonZero, WHITE, mut sc)
+    let gpu_bt = provide { Headless.Software(64u32, 64u32) } {
+        clear_background(BLANK)
+        draw_path_fill(bt, .NonZero, WHITE, mut sc)
+        Headless.snapshot_image()
+    }
+    // (8,8)->(56,56)->(56,8)->(8,56) is a left-right bow-tie: (12,32)/(52,32) filled, (32,16)/(32,48) empty.
+    assert fb_bt.get_pixel(12u32, 32u32).a == 255u8 && image_get_pixel(gpu_bt, 12u32, 32u32).a == 255u8
+    assert fb_bt.get_pixel(52u32, 32u32).a == 255u8 && image_get_pixel(gpu_bt, 52u32, 32u32).a == 255u8
+    assert fb_bt.get_pixel(32u32, 16u32).a == 0u8 && image_get_pixel(gpu_bt, 32u32, 16u32).a == 0u8
+    assert fb_bt.get_pixel(32u32, 48u32).a == 0u8 && image_get_pixel(gpu_bt, 32u32, 48u32).a == 0u8
+
+    // Left+right viewport clipping regression: rect spanning x=[-10..100], y=[10.5..30.5] on 64x64.
+    let wide = Path2D.new()
+    wide.rect(-10.0f32, 10.5f32, 110.0f32, 20.0f32)
+    let fb_clip = Framebuffer.new(64u32, 64u32)
+    fb_clip.fill_path_aa(wide, .NonZero, WHITE, mut sc)
+    assert fb_clip.get_pixel(0u32, 20u32).a == 255u8
+    assert fb_clip.get_pixel(63u32, 20u32).a == 255u8
+    let top_edge_a = fb_clip.get_pixel(32u32, 10u32).a
+    assert top_edge_a >= 120u8 && top_edge_a <= 136u8
+
+    // 7. All 3x3 LineCap x LineJoin combos + miter_limit fallback + invalid style + translucent union seam check.
+    let v_corner = Path2D.new()
+    v_corner.polygon([math.Vec2.new(10.0f32, 50.0f32), math.Vec2.new(32.0f32, 12.0f32), math.Vec2.new(54.0f32, 50.0f32)], false)
+    let caps: [LineCap; 3] = [.Butt, .Round, .Square]
+    let joins: [LineJoin; 3] = [.Miter, .Bevel, .Round]
+    for ci in 0..3u64 {
+        for ji in 0..3u64 {
+            let st = StrokeStyle { width: 8.0f32, cap: caps[ci], join: joins[ji], miter_limit: 4.0f32 }
+            let fb_s = Framebuffer.new(64u32, 64u32)
+            fb_s.stroke_path_aa(v_corner, st, Rgba.new(255u8, 255u8, 255u8, 128u8), mut sc)
+            // Translucent stroke union at the corner must never double-blend past ~128 alpha!
+            let corner_a = fb_s.get_pixel(32u32, 16u32).a
+            assert corner_a > 0u8 && corner_a <= 130u8
+        }
+    }
+    let bad_style = StrokeStyle { width: 0.0f32, cap: .Butt, join: .Miter, miter_limit: 4.0f32 }
+    assert !bad_style.is_valid()
+    path2d_tessellate_stroke_into(v_corner, bad_style, WHITE, mut sc)
+    assert sc.gpu_indices.len() == 0u64
+
+    // Tight miter_limit falls back cleanly to bevel (strictly fewer far-tip pixels).
+    let sharp_miter = StrokeStyle { width: 10.0f32, cap: .Butt, join: .Miter, miter_limit: 10.0f32 }
+    let clamp_miter = StrokeStyle { width: 10.0f32, cap: .Butt, join: .Miter, miter_limit: 1.0f32 }
+    let fb_sm = Framebuffer.new(64u32, 64u32); fb_sm.stroke_path_aa(v_corner, sharp_miter, WHITE, mut sc)
+    let fb_cm = Framebuffer.new(64u32, 64u32); fb_cm.stroke_path_aa(v_corner, clamp_miter, WHITE, mut sc)
+    assert fb_sm.get_pixel(32u32, 4u32).a > fb_cm.get_pixel(32u32, 4u32).a
+
+    // Shapes convenience helpers work cleanly via service Draw.
+    let sh_img = provide { Headless.Software(64u32, 64u32) } {
+        clear_background(BLANK)
+        draw_polyline_joined([math.Vec2.new(8.0f32, 8.0f32), math.Vec2.new(32.0f32, 52.0f32), math.Vec2.new(56.0f32, 8.0f32)], false, StrokeStyle { width: 4.0f32, cap: .Round, join: .Round, miter_limit: 4.0f32 }, RED)
+        draw_rounded_rect_stroke_joined(RectF.new(4.0f32, 4.0f32, 56.0f32, 56.0f32), 10.0f32, 10.0f32, StrokeStyle { width: 2.0f32, cap: .Butt, join: .Miter, miter_limit: 4.0f32 }, GREEN)
+        Headless.snapshot_image()
+    }
+    assert image_get_pixel(sh_img, 32u32, 52u32).r > 200u8
+
+    // 8. Zero-alloc budget checks on proved kernel + warmed PathScratch.
+    let qx: [f32; 4] = [0.0f32, 10.0f32, 20.0f32, 30.0f32]
+    let qy: [f32; 4] = [0.0f32, 5.0f32, -2.0f32, 8.0f32]
+    let qout: [f32; 24] = [0.0f32; 24]
+    assert m77_path_quads_zero_alloc(qx, qy, 4u64, 2.0f32, mut qout) == 3u64
+    let warm_sc = PathScratch.new()
+    path2d_tessellate_fill_into(donut, .EvenOdd, WHITE, mut warm_sc)
+    assert m77_path_warm_fill_zero_alloc(donut, .EvenOdd, WHITE, mut warm_sc) > 0u64
+    path2d_tessellate_stroke_into(v_corner, StrokeStyle.default(), WHITE, mut warm_sc)
+    assert m77_path_warm_stroke_zero_alloc(v_corner, StrokeStyle.default(), WHITE, mut warm_sc) > 0u64
+}
+
+test "property: M77 Path2D transforms, bounds, dashes, fills, strokes, and CPU AA stay finite and non-trapping" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let p = Path2D.new()
+    let n_ops = 1u64 + random.pick(8u64)
+    p.move_to(random.pick(64u64).to_f32(), random.pick(64u64).to_f32())
+    for _i in 0..n_ops {
+        let k = random.pick(5u64)
+        let x = random.pick(64u64).to_f32()
+        let y = random.pick(64u64).to_f32()
+        if k == 0u64 {
+            p.line_to(x, y)
+        } else if k == 1u64 {
+            p.quad_to(random.pick(64u64).to_f32(), random.pick(64u64).to_f32(), x, y)
+        } else if k == 2u64 {
+            p.cubic_to(random.pick(64u64).to_f32(), random.pick(64u64).to_f32(), random.pick(64u64).to_f32(), random.pick(64u64).to_f32(), x, y)
+        } else if k == 3u64 {
+            p.ellipse_arc(x, y, 1.0f32 + random.pick(16u64).to_f32(), 1.0f32 + random.pick(16u64).to_f32(), (random.pick(628u64).to_f32()) * 0.01f32, 0.0f32, (random.pick(628u64).to_f32()) * 0.01f32)
+        } else {
+            p.close()
+        }
+    }
+    let m = Affine2D {
+        a: (random.pick(400u64).to_f32() - 200.0f32) * 0.01f32,
+        b: (random.pick(400u64).to_f32() - 200.0f32) * 0.01f32,
+        c: (random.pick(400u64).to_f32() - 200.0f32) * 0.01f32,
+        d: (random.pick(400u64).to_f32() - 200.0f32) * 0.01f32,
+        tx: random.pick(40u64).to_f32(),
+        ty: random.pick(40u64).to_f32(),
+    }
+    assert p.transform(m)
+    if p.tight_bounds() is .Some(b) {
+        assert std.f32.is_finite(b.x) && std.f32.is_finite(b.y) && std.f32.is_finite(b.w) && std.f32.is_finite(b.h)
+        assert b.w >= 0.0f32 && b.h >= 0.0f32
+    }
+    let sc = PathScratch.new()
+    let dashed = Path2D.new()
+    dash_into(p, [4.0f32 + random.pick(8u64).to_f32(), 2.0f32 + random.pick(6u64).to_f32()], random.pick(20u64).to_f32(), mut dashed)
+    let fb = Framebuffer.new(32u32, 32u32)
+    let rule = if (random.pick(2u64) == 0u64) { FillRule.NonZero } else { FillRule.EvenOdd }
+    fb.fill_path_aa(p, rule, WHITE, mut sc)
+    let st = StrokeStyle {
+        width: 1.0f32 + random.pick(6u64).to_f32(),
+        cap: match random.pick(3u64) { 0u64 => .Butt, 1u64 => .Round, _ => .Square },
+        join: match random.pick(3u64) { 0u64 => .Miter, 1u64 => .Bevel, _ => .Round },
+        miter_limit: 0.5f32 + random.pick(10u64).to_f32(),
+    }
+    fb.stroke_path_aa(dashed, st, RED, mut sc)
+    path2d_tessellate_fill_into(p, rule, WHITE, mut sc)
+    path2d_tessellate_stroke_into(p, st, RED, mut sc)
+}
