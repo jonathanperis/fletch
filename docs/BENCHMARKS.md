@@ -79,15 +79,15 @@ All timed loops include printed checksum sinks so LLVM cannot dead-code-eliminat
 
 | Artifact | Raw Size | Wasm Imports | Live Chrome 159 Audio / Render Check |
 |---|---:|---:|---|
-| `fletch_web-optz.wasm` | **691,360 B** *(`v0.1.0-beta.3` Linux `clang 18`; full `GpuPassCanvas` + `R3-08` `Shader3D`, `0` imports)* | **0** | Strict backend (`v0.1.0-beta.3`, Metal Chrome 159): WebGPU `178`, WebGL2 `173`, Canvas2D `31`, Modern GPU WebGPU `214` / WebGL2 `207`, Retained `GpuMeshId` WebGPU `25` / WebGL2 `25`, HDR Diorama WebGPU `89` / WebGL2 `89`, **GGX/CSM/WGSL Diorama WebGPU `101` / WebGL2 `101`** (`ext3d=true csm=true c3d=2/3`) |
-| `nebula_drift_web-optz.wasm` | **194,702 B** *(`v0.1.0-beta.3` Linux `clang 18`; `GpuPassCanvasLite`, `-72.9%` from M18 `718,244 B`; `stable30=ok`)* | **0** | Strict backend (`v0.1.0-beta.3`, Metal Chrome 159): WebGPU `134`, WebGL2 `132`, `AudioWorklet` `4096` frames (`nebulaStarted=true`, `terraStarted=true`) |
-| `terra_bot_web-optz.wasm` | **420,881 B** *(`v0.1.0-beta.3` Linux `clang 18`; `GpuPassCanvasLite`, `st=800 B`, `stable30=ok`)* | **0** | Strict backend (`v0.1.0-beta.3`, Metal Chrome 159): WebGPU `295` (`toggleDiff=298328 reset=ok`), WebGL2 `300` (`toggleDiff=297961 reset=ok`) |
+| `fletch_web-optz.wasm` | **691,591 B** *(`v0.1.0-beta.4` Linux `clang 18`; full `GpuPassCanvas` + `R3-08` `Shader3D`, `0` imports)* | **0** | Node `helpers=ok` (`R5-01`/`R5-02`/touch/`M15_DEFAULT_LIMITS`); baseline Chrome 159 WebGPU/WebGL2 `16/16` |
+| `nebula_drift_web-optz.wasm` | **194,702 B** *(`v0.1.0-beta.4` Linux `clang 18`; `GpuPassCanvasLite`, `-72.9%` from M18 `718,244 B`; `stable30=ok`)* | **0** | Node `stable30=ok`, `audio_peak=0.200` |
+| `terra_bot_web-optz.wasm` | **420,881 B** *(`v0.1.0-beta.4` Linux `clang 18`; `GpuPassCanvasLite`, `st=800 B`, `stable30=ok`)* | **0** | Node `stable30=ok`, `audio_peak=0.170`, `max_jump=0.0073` |
 
 - *Historical reference (M24B Wasm32 frame timing, Node `v26.13.1`, 100 warmed frames at `640×480`, `GpuPassCanvas` + `export_m15_ext`):* `1.142 ms/frame` (`53,248 B` uploaded = `bg_tex` + `canyon_tex` only).
 
 ## 4. Static Loop & Bounds Proofs (`blood profile <fn> --prove`)
 
-Blood's `--prove` pass is intraprocedural per function (`BirCfg`). Below are BOTH the outer driver harness proofs AND the real underlying engine kernel proofs verified at M73 / `v0.1.0-beta.3` (**`59/59` heavy kernels at `0 checked`**, strictly enforced across `linux`, `macos`, and `windows` CI via anchored regex `'(^|[^0-9])0 checked([^0-9]|$)'`).
+Blood's `--prove` pass is intraprocedural per function (`BirCfg`). Below are BOTH the outer driver harness proofs AND the real underlying engine kernel proofs verified at M78 / `v0.1.0-beta.4` (**`63/63` heavy kernels at `0 checked`**, strictly enforced across `linux`, `macos`, and `windows` CI via anchored regex `'(^|[^0-9])0 checked([^0-9]|$)'`).
 
 ### True Engine Kernels
 
@@ -152,6 +152,10 @@ Blood's `--prove` pass is intraprocedural per function (`BirCfg`). Below are BOT
 | `fletch.meshopt_reconstruct_vertex_plane` | **`100.0%` loop-proved** *(M59)* | `8 proved, 0 checked` |
 | `fletch.srgb_rgba8_to_linear_batch` | **`100.0%` loop-proved** *(M60)* | `18 proved, 0 checked` |
 | `fletch.audio_apply_bus_gain_ramp_stereo` | **`100.0%` loop-proved** *(M62)* | `9 proved, 0 checked` |
+| `fletch.fb_blend_span_alpha_simd` | **`100.0%` loop-proved** *(M75)* | `45 proved, 0 checked` |
+| `fletch.audio_mix_accumulate_simd` | **`100.0%` loop-proved** *(M75)* | `9 proved, 0 checked` |
+| `fletch.glyph_scanline_accumulate_band` | **`100.0%` loop-proved** *(M76)* | `4 proved, 0 checked` |
+| `fletch.path2d_tessellate_stroke_quads` | **`100.0%` loop-proved** *(M77)* | `25 proved, 0 checked` |
 | `fletch.SpringVec3.step` | branch-free scalar | `0 proved, 0 checked` |
 | `fletch.compute_spatial_params` | branch-free scalar | `0 proved, 0 checked` |
 

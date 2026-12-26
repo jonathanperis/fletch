@@ -2,6 +2,53 @@
 
 All notable changes to **Fletch** are documented in this file.
 
+## [0.1.0-beta.4] - 2026-12-26
+
+Adopts high-leverage pure-Blood `0.0.22` techniques (portable `std.simd` framebuffer/audio kernels, reusable triple-box blur & `PngEncoder`, analytic scanline glyph rasterizer, GPOS PairPos Format 2 + ExtensionPos, composite point anchors, TTC extraction, pure-Blood CFF1/Type 2 `.otf`, and pure-Blood `Path2D` with affine-invariant arcs, analytical bounds, dashing, joined strokes, and analytic AA), closes all Super Mango Whimsy Round 5 findings (`R5-01`, `R5-02`, `R5-03` `GpuCanvas`, `R4-06` `DXGI_STATUS_OCCLUDED`, Linux/macOS focus-loss rumble stops, and Web host polish), and resolves all P1 plus targeted P2/P3 findings from Adversarial Review #22 (`docs/ADVERSARIAL-REVIEW-M78.md`).
+
+### Install
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.4 --path pkg/fletch
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.4 --path pkg/fletch_web   # zero --allow-ffi
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.4 --path pkg/fletch_mac --allow-ffi
+blood pkg add math
+blood pkg add image
+blood pkg lock
+blood pkg fetch
+```
+
+### Changes
+
+- **Round 5 Web & Native Fixes (`R5-01`, `R5-02`, `R5-03`, `R4-06`):**
+  - Remapped W3C Standard Gamepad button indices strictly on `gp.mapping === "standard"` and mapped `gp.buttons[6..7].value` to `axes[4..5]` (`LeftTrigger`/`RightTrigger`) without double-binding non-standard devices (`pkg/fletch_web/web/bridge.mjs`, `R5-01`).
+  - Fixed fallback DOM `ev.button` Right/Middle swap (`[0, 2, 1, 3, 4]`) and ignored invalid button indices instead of fabricating Left-click events (`R5-02`).
+  - Wired `draw_shader_texture_depth` on CPU-hybrid `GpuCanvas` with non-finite `dst` and placeholder-texture guards (`sample_depth_f32` returns `1.0` absent-depth sentinel; `R5-03`). Hardware `GpuPassCanvas` custom 2D `ShaderId` PostFX remains tracked for a follow-up (fullscreen `Shader3D` raymarch runs natively across all 5 GPU targets).
+  - Preserved `gamepads[0..3]` slot indices in `mountFletchWeb`, added `touchEmulatesMouse` option in `attachWebInputListeners`, hardened `verify_browser.mjs` root containment (`fileURLToPath`, `statSync().isFile()`, `realpathSync`), stopped active rumble/haptics on focus loss in `fletch_linux.c` (`FocusOut`, `wl_kb_leave`, with `EAGAIN`/`EINTR` retry) and `fletch_mac.m` (`windowDidResignKey`), and added `DXGI_PRESENT_TEST` + `Sleep(1)` pacing for `DXGI_STATUS_OCCLUDED` in `fletch_win.c` (`R4-06`).
+- **Portable `std.simd` Software Rendering, Blur, `PngEncoder` & Audio Mixer:**
+  - Added portable `std.simd` (`u8x16`/`u32x4`/`f32x4`) fast paths in `software.blood` (`Framebuffer.clear`, `fill_rect`, horizontal span alpha/premultiplied/additive/multiply blending, `blit_image`, straight-alpha Porter-Duff translucent blending, `i64` clip math) and `audio.blood` (`audio_mix_accumulate_simd` with finite/denormal flush matching `dsp_flush`, `audio_clamp_stereo_simd`, single-frame non-finite gain-ramp guard). Proved kernels #60 (`fb_blend_span_alpha_simd`, `45/0`) and #61 (`audio_mix_accumulate_simd`, `9/0`).
+  - Added reusable `BlurScratch` + single-pass 3rd-order wrapping prefix-sum triple-box blur (`sigma >= 2.0`, 56-bit ceil reciprocal; separable Gaussian for `0 < sigma < 2.0` with tiny-sigma copy guard) and reusable `PngEncoder` composing Blood's `image.png.*` SIMD filters + `CompressScratch` (`32 MiB` trim cap, `u64` row-filter totals).
+- **Typography Leap (`ttf.blood`, `text_layout.blood`, `cff.blood`):**
+  - Replaced the `4×4` raycast glyph loop with an exact closed-form `f64` analytic trapezoidal scanline integrator (`glyph_edge_left_area`, proved kernel #62 `glyph_scanline_accumulate_band`, `4/0`) backed by reusable `GlyphRasterScratch` and Shell-sorted edge spans.
+  - Replaced linear `cmap`/kerning scans with binary search (`O(P+C)` `gid_to_cp` + deterministic duplicate-pair summing), added GPOS PairPos Format 2 + Lookup Type 9 `ExtensionPos` (`'DFLT'`/`'latn'`, `MAX_OT_STEPS`-bounded), unsigned `!is_xy` TrueType composite point-anchor matching + `SCALED_COMPONENT_OFFSET` + nested compounds, and bounded `.ttc` extraction.
+  - Added pure-Blood CFF1/Type 2 `.otf` decoder (`pkg/fletch/cff.blood`, `caps: []`) supporting non-CID and CID-keyed `FDArray`/`FDSelect` formats 0 & 3 (incl. `[0.001 ...]` `FontMatrix`), division-free Wang flatness metric, hardened BCD real parsing, and full wiring through `load_font_bytes`, paged/SDF atlases, `FontStack`, and `layout_text_boxed`.
+- **Pure-Blood `Path2D` Analytic Vector Paths & Joined Strokes (`path2d.blood`, `shapes.blood`, `software.blood`):**
+  - Added `Path2D` (`caps: []`) with exact affine-invariant elliptical `Arc` diagonalization (`f64` `M^T M`), Citardauq `tight_bounds`, negative `round_rect` normalization, atomic `transform`, `PathScratch` (`@budget(max_heap_allocs: 0)`), `flatten_into` (loop-safe `need_new_contour` + control-polygon scale), piecewise 12-chord `.Arc` dashing (`+Inf` period guard), `LineCap`/`LineJoin` joined strokes (incl. narrow corners & 180° `.Round` hairpins; proved kernel #63 `path2d_tessellate_stroke_quads`, `25/0`), `NonZero`/`EvenOdd` slab fills (AABB pruning up to 2048 edges), GPU `draw_path_fill`/`draw_path_stroke`, CPU analytic AA (`Framebuffer.fill_path_aa`/`stroke_path_aa` with coverage-scaled `.Premultiplied`/`.Multiply` and HDR support), and `shapes.blood` joined polyline/rounded-rect stroke helpers.
+- **Adversarial Review #22 & Benchmarks (`docs/ADVERSARIAL-REVIEW-M78.md`, `docs/BENCHMARKS.md`):**
+  - Audited `b8516ec..HEAD` across 4 axes (`0 P0`, `12 P1`, `20 P2`, `26 P3/nits`), remediated all P1 and targeted P2/P3 defects with regression tests, and recorded real `--release` SIMD/blur/PNG/audio/glyph/`Path2D` timings in `docs/BENCHMARKS.md` Section 6.
+
+### Verification
+
+- `blood check`: `ok: check`; `blood lint pkg/ examples/`: `ok: 0 lint findings`.
+- `blood test --skip-tag display`: Linux **`267/267`** (`68` skipped, `0` failed, `0` refused); CI covers `linux`, `macos`, `windows`, CodeQL, and Pages build.
+- `blood test --seeds 0:64 -k 'property:'`: **`65/65` passed** (`0` failed, `0` refused).
+- Standalone `--prove`: **`63/63`** kernels at `0 checked` (`'(^|[^0-9])0 checked([^0-9]|$)'`).
+- Linux ASan (`ASAN_OPTIONS=detect_leaks=0`): headless **`34/34`** + X11 Xvfb **`1/1`** + Weston Wayland **`1/1`**; C23 `-std=c23 -Wall -Wextra -Werror -fsyntax-only` clean on `fletch_linux.c` & `fletch_android.c`.
+- Real-asset probe (`round4_probe`): **`9/9` passed** (`48/48` GLBs, `72/72` KTX2s, `50/50` MP3s, `4/4` Shader3D across `20/20` targets, streaming MP3 `49.1×` RAM reduction & `0.0` parity/drift).
+- `hello_frame`: `fnv1a=14484642444526898942`.
+- Wasm32 `--emit cdylib --release --opt z` (`clang 18` / `lld 18`): `fletch_web` **`691,591 B`**, `nebula_drift_web` **`194,702 B`**, `terra_bot_web` **`420,881 B`** — all `0` imports, `gpumesh=ok`, `hdr_diorama=ok`, `m57_diorama=ok`, `stable30=ok`, `helpers=ok` (expanded R5 gamepad/mouse/touch/`M15_DEFAULT_LIMITS` assertions).
+
 ## [0.1.0-beta.3] - 2026-12-26
 
 Resolves all Source Audit Round 4 items (`R4-P2`, `R4-01`, `R4-02`, `R4-03`, `R4-04`, `R4-05b`), verifies `6/6` real-asset probes (`48/48` `EXT_meshopt_compression` GLBs, `50/50` MP3 stems, `72/72` 2K BC7 KTX2 textures), and fixes all **33/33** findings from Adversarial Review #21 (`docs/ADVERSARIAL-REVIEW-M73.md`: `0 P0`, `11 P1`, `22 P2`).
