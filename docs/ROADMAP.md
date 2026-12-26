@@ -486,6 +486,8 @@
 ## M85 — Apple Silicon Metal TBDR, AgX Gamma, Sky IBL Fresnel & Physics/Web Polish *(Queued / `v0.1.0-beta.6`)*
 - `pkg/fletch_mac/mac/fletch_mac.m:5051-5064` (`submit_batch_3d_impl`): coalesce consecutive 3D draws sharing active target/pass into one `MTLRenderCommandEncoder` to cut TBDR `Load`/`Store` DRAM bandwidth on 4× MSAA `RGBA16F` + `Depth32F`.
 - `pkg/fletch/postfx.blood:464` (`AgxTonemap`): default/document `gamma = 1.0` for `PostFxPass.agx` (or linearize `agx_poly` output before `pow(1/gamma)`) to prevent double-encoded sRGB shadows when callers pass `gamma = 2.2`.
-- `pkg/fletch_mac/mac/fletch_mac.m:660-663` (PBR/Blinn-Phong sky IBL specular): tint `env_s` by `f0 = mix(0.04, base_rgb, eff_metal)` with roughness/Fresnel Schlick attenuation.
+- `pkg/fletch_mac/mac/fletch_mac.m:660-663` (PBR/Blinn-Phong sky IBL specular): tint `env_s` by `f0 = mix(0.04, base_rgb, eff_metal)` with roughness/Fresnel Schlick attenuation, plus optional prefiltered PMREM / equirectangular environment map reflections.
+- `Shader3D` per-vertex `vec4` tangents (`xyz` + handedness `w`, `TBN`) for true tangent-space normal perturbation.
+- Procedural sky shader hook (or optional `Skybox3D` aurora/starfield layers) for cosmic/arctic/twilight skies without custom background dome geometry.
 - `pkg/fletch/physics3d.blood:1473`: exclude static/kinematic bodies from `physics3d_solve_contacts` Baumgarte contact-count divisor (matching `physics3d_solve_colored_tgs_impl` and `world_synergy.blood`), and skip sleeping-vs-static pairs during narrowphase emission.
 - `R5-03` follow-up: hardware `GpuPassCanvas` custom 2D `ShaderId` PostFX (`draw_shader_texture_depth`) on WebGPU/WebGL2.

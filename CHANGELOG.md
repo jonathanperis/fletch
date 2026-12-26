@@ -38,7 +38,7 @@ blood pkg fetch
 ### Verification
 
 - `blood check`: `ok: check`; `blood lint pkg/ examples/`: `ok: 0 lint findings`.
-- `blood test --skip-tag display`: Linux **`277/277`** (`68` skipped, `0` failed, `0` refused; CI verifies `linux`, `macos`, `windows` + CodeQL).
+- `blood test --skip-tag display`: Linux **`278/278`** (`68` skipped, `0` failed, `0` refused; CI verifies `linux`, `macos`, `windows` + CodeQL).
 - `blood test --seeds 0:64 -k 'property:'`: **`66/66` passed** (`0` failed, `0` refused).
 - Standalone `--prove`: **`67/67`** kernels at `0 checked` (`'(^|[^0-9])0 checked([^0-9]|$)'`).
 - Linux ASan (`ASAN_OPTIONS=detect_leaks=0`): `fletch_linux` `21/21`, X11 Xvfb `1/1`, Weston Wayland `1/1`, `fletch_android` `12/12`, `terra_bot_web` `1/1`; C23 `-std=c23 -fno-gnu-inline-asm -Wall -Wextra -Werror -fsyntax-only` clean on `fletch_linux.c` & `fletch_android.c`.
