@@ -951,6 +951,46 @@ priv fn dash_advance_state(pattern: [f32], dash_idx: u64, remaining: f32, drawin
     (idx, rem, drw)
 }
 
+priv fn dash_linear_seg(
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    pattern: [f32],
+    dash_idx: u64,
+    remaining: f32,
+    drawing: bool,
+    pen_down: bool,
+    mut out: Path2D,
+) -> (u64, f32, bool, bool) {
+    let cx0 = x0
+    let cy0 = y0
+    let left = std.f32.sqrt((x1 - cx0) * (x1 - cx0) + (y1 - cy0) * (y1 - cy0))
+    let di = dash_idx
+    let rem = remaining
+    let drw = drawing
+    let pd = pen_down
+    let iter: u32 = 0u32
+    while left > 1e-5f32 && iter < 4096u32 {
+        iter = iter + 1u32
+        let st = dash_advance_state(pattern, di, rem, drw)
+        di = st.0; rem = st.1; drw = st.2
+        let step = std.f32.min(left, rem)
+        let t = step / left
+        let nx = cx0 + (x1 - cx0) * t
+        let ny = cy0 + (y1 - cy0) * t
+        if drw {
+            if !pd { out.move_to(cx0, cy0); pd = true }
+            out.line_to(nx, ny)
+        } else {
+            pd = false
+        }
+        cx0 = nx; cy0 = ny; left = left - step; rem = rem - step
+    }
+    if left > 1e-5f32 { pd = false }
+    (di, rem, drw, pd)
+}
+
 /// Emits a dashed copy of `path` using exact de Casteljau Bezier splits and exact arc angle splits.
 pub fn dash_into(path: Path2D, dashes: [f32], phase: f32, mut out: Path2D) {
     out.clear()
@@ -999,27 +1039,8 @@ pub fn dash_into(path: Path2D, dashes: [f32], phase: f32, mut out: Path2D) {
             }
             .LineTo { x, y } => {
                 if !has_pen { px = x; py = y; sx = x; sy = y; has_pen = true; continue }
-                let cx0 = px; let cy0 = py
-                let seg_len = std.f32.sqrt((x - cx0) * (x - cx0) + (y - cy0) * (y - cy0))
-                let left = seg_len
-                let iter: u32 = 0u32
-                while left > 1e-5f32 && iter < 4096u32 {
-                    iter = iter + 1u32
-                    let st = dash_advance_state(pattern, dash_idx, remaining, drawing)
-                    dash_idx = st.0; remaining = st.1; drawing = st.2
-                    let step = std.f32.min(left, remaining)
-                    let t = step / left
-                    let nx = cx0 + (x - cx0) * t
-                    let ny = cy0 + (y - cy0) * t
-                    if drawing {
-                        if !pen_down { out.move_to(cx0, cy0); pen_down = true }
-                        out.line_to(nx, ny)
-                    } else {
-                        pen_down = false
-                    }
-                    cx0 = nx; cy0 = ny; left = left - step; remaining = remaining - step
-                }
-                if left > 1e-5f32 { pen_down = false }
+                let st = dash_linear_seg(px, py, x, y, pattern, dash_idx, remaining, drawing, pen_down, mut out)
+                dash_idx = st.0; remaining = st.1; drawing = st.2; pen_down = st.3
                 px = x; py = y
             }
             .QuadTo { cx, cy, x, y } => {
@@ -1091,6 +1112,13 @@ pub fn dash_into(path: Path2D, dashes: [f32], phase: f32, mut out: Path2D) {
             }
             .Arc { cx, cy, rx, ry, rot, start_angle, sweep_angle } => {
                 let p0 = eval_ellipse_arc_point(cx, cy, rx, ry, rot, start_angle)
+                if !has_pen {
+                    sx = p0.x; sy = p0.y; px = p0.x; py = p0.y; has_pen = true
+                } else if std.f32.abs(p0.x - px) > 1e-5f32 || std.f32.abs(p0.y - py) > 1e-5f32 {
+                    let cst = dash_linear_seg(px, py, p0.x, p0.y, pattern, dash_idx, remaining, drawing, pen_down, mut out)
+                    dash_idx = cst.0; remaining = cst.1; drawing = cst.2; pen_down = cst.3
+                    px = p0.x; py = p0.y
+                }
                 let cur_a = start_angle
                 let left_sw = sweep_angle
                 let arc_len: f32 = 0.0f32
@@ -1132,25 +1160,8 @@ pub fn dash_into(path: Path2D, dashes: [f32], phase: f32, mut out: Path2D) {
             }
             .Close => {
                 if has_pen && (std.f32.abs(px - sx) > 1e-5f32 || std.f32.abs(py - sy) > 1e-5f32) {
-                    let cx0 = px; let cy0 = py
-                    let left = std.f32.sqrt((sx - cx0) * (sx - cx0) + (sy - cy0) * (sy - cy0))
-                    let iter: u32 = 0u32
-                    while left > 1e-5f32 && iter < 4096u32 {
-                        iter = iter + 1u32
-                        let st = dash_advance_state(pattern, dash_idx, remaining, drawing)
-                        dash_idx = st.0; remaining = st.1; drawing = st.2
-                        let step = std.f32.min(left, remaining)
-                        let t = step / left
-                        let nx = cx0 + (sx - cx0) * t
-                        let ny = cy0 + (sy - cy0) * t
-                        if drawing {
-                            if !pen_down { out.move_to(cx0, cy0); pen_down = true }
-                            out.line_to(nx, ny)
-                        } else {
-                            pen_down = false
-                        }
-                        cx0 = nx; cy0 = ny; left = left - step; remaining = remaining - step
-                    }
+                    let st = dash_linear_seg(px, py, sx, sy, pattern, dash_idx, remaining, drawing, pen_down, mut out)
+                    dash_idx = st.0; remaining = st.1; drawing = st.2; pen_down = st.3
                     px = sx; py = sy
                 }
                 pen_down = false
@@ -1559,29 +1570,37 @@ pub fn path2d_tessellate_fill_into(path: Path2D, rule: FillRule, color: Rgba, mu
         scratch.y_cuts.push(e.y0.to_f64())
         scratch.y_cuts.push(e.y1.to_f64())
     }
-    if en <= 2048u64 {
-        for ai in 0..en {
-            let ea = scratch.edges[ai]
-            let ax_lo = std.f32.min(ea.x0, ea.x1); let ax_hi = std.f32.max(ea.x0, ea.x1)
-            let ay_lo = std.f32.min(ea.y0, ea.y1); let ay_hi = std.f32.max(ea.y0, ea.y1)
-            let ax0 = ea.x0.to_f64(); let ay0 = ea.y0.to_f64()
-            let adx = ea.x1.to_f64() - ax0; let ady = ea.y1.to_f64() - ay0
-            for bi in (ai + 1u64)..en {
-                let eb = scratch.edges[bi]
-                if std.f32.max(eb.x0, eb.x1) <= ax_lo || std.f32.min(eb.x0, eb.x1) >= ax_hi ||
-                    std.f32.max(eb.y0, eb.y1) <= ay_lo || std.f32.min(eb.y0, eb.y1) >= ay_hi {
-                    continue
-                }
-                let bx0 = eb.x0.to_f64(); let by0 = eb.y0.to_f64()
-                let bdx = eb.x1.to_f64() - bx0; let bdy = eb.y1.to_f64() - by0
-                let denom = adx * bdy - ady * bdx
-                let scale_d = (std.f64.abs(adx) + std.f64.abs(ady)) * (std.f64.abs(bdx) + std.f64.abs(bdy))
-                if scale_d <= 0.0 || std.f64.abs(denom) <= 1e-12 * scale_d { continue }
-                let t = ((bx0 - ax0) * bdy - (by0 - ay0) * bdx) / denom
-                let u = ((bx0 - ax0) * ady - (by0 - ay0) * adx) / denom
-                if t > 1e-6 && t < 1.0 - 1e-6 && u > 1e-6 && u < 1.0 - 1e-6 && scratch.y_cuts.len() < 4096u64 {
-                    scratch.y_cuts.push(ay0 + t * ady)
-                }
+    scratch.active_x.clear()
+    scratch.active_dir.clear()
+    scratch.active_idx.clear()
+    for ei in 0..en {
+        let e = scratch.edges[ei]
+        scratch.active_x.push(std.f32.min(e.y0, e.y1).to_f64())
+        scratch.active_dir.push(0)
+        scratch.active_idx.push(ei)
+    }
+    sort_active_edges(mut scratch.active_x, mut scratch.active_dir, mut scratch.active_idx, en)
+    for ai in 0..en {
+        let ea = scratch.edges[scratch.active_idx[ai]]
+        let ax_lo = std.f32.min(ea.x0, ea.x1); let ax_hi = std.f32.max(ea.x0, ea.x1)
+        let ay_hi = std.f32.max(ea.y0, ea.y1).to_f64()
+        let ax0 = ea.x0.to_f64(); let ay0 = ea.y0.to_f64()
+        let adx = ea.x1.to_f64() - ax0; let ady = ea.y1.to_f64() - ay0
+        for bi in (ai + 1u64)..en {
+            if scratch.active_x[bi] >= ay_hi { break }
+            let eb = scratch.edges[scratch.active_idx[bi]]
+            if std.f32.max(eb.x0, eb.x1) <= ax_lo || std.f32.min(eb.x0, eb.x1) >= ax_hi { continue }
+            let ay_lo = std.f32.min(ea.y0, ea.y1)
+            if std.f32.max(eb.y0, eb.y1) <= ay_lo { continue }
+            let bx0 = eb.x0.to_f64(); let by0 = eb.y0.to_f64()
+            let bdx = eb.x1.to_f64() - bx0; let bdy = eb.y1.to_f64() - by0
+            let denom = adx * bdy - ady * bdx
+            let scale_d = (std.f64.abs(adx) + std.f64.abs(ady)) * (std.f64.abs(bdx) + std.f64.abs(bdy))
+            if scale_d <= 0.0 || std.f64.abs(denom) <= 1e-12 * scale_d { continue }
+            let t = ((bx0 - ax0) * bdy - (by0 - ay0) * bdx) / denom
+            let u = ((bx0 - ax0) * ady - (by0 - ay0) * adx) / denom
+            if t > 1e-6 && t < 1.0 - 1e-6 && u > 1e-6 && u < 1.0 - 1e-6 && scratch.y_cuts.len() < 65536u64 {
+                scratch.y_cuts.push(ay0 + t * ady)
             }
         }
     }
@@ -1733,26 +1752,50 @@ pub fn path2d_rasterize_edges_aa(
         }
         let rn = s.row_edges.len()
         if rn == 0u64 { py = py + 1; continue }
-        if rn <= 64u64 {
-            for ai in 0..rn {
-                let ea = s.edges[s.row_edges[ai]]
-                if std.f32.max(ea.x0, ea.x1) <= clip_x0_f { continue }
-                let ax0 = ea.x0.to_f64(); let ay0 = ea.y0.to_f64()
-                let adx = ea.x1.to_f64() - ax0; let ady = ea.y1.to_f64() - ay0
-                for bi in (ai + 1u64)..rn {
-                    let eb = s.edges[s.row_edges[bi]]
-                    if std.f32.max(eb.x0, eb.x1) <= clip_x0_f { continue }
-                    let bx0 = eb.x0.to_f64(); let by0 = eb.y0.to_f64()
-                    let bdx = eb.x1.to_f64() - bx0; let bdy = eb.y1.to_f64() - by0
-                    let denom = adx * bdy - ady * bdx
-                    if std.f64.abs(denom) <= 1e-12 { continue }
-                    let t = ((bx0 - ax0) * bdy - (by0 - ay0) * bdx) / denom
-                    let u = ((bx0 - ax0) * ady - (by0 - ay0) * adx) / denom
-                    if t > 1e-6 && t < 1.0 - 1e-6 && u > 1e-6 && u < 1.0 - 1e-6 {
-                        let yc = ay0 + t * ady
-                        if yc > ry0 + 1e-9 && yc < ry1 - 1e-9 && s.y_cuts.len() < 256u64 {
-                            s.y_cuts.push(yc)
-                        }
+        s.active_x.clear()
+        s.active_dir.clear()
+        s.active_idx.clear()
+        let clip_x0_d = clip_x0_f.to_f64()
+        for ri in 0..rn {
+            let ei = s.row_edges[ri]
+            let e = s.edges[ei]
+            let ey0 = e.y0.to_f64(); let ey1 = e.y1.to_f64()
+            let cy0 = std.f64.max(std.f64.min(ey0, ey1), ry0)
+            let cy1 = std.f64.min(std.f64.max(ey0, ey1), ry1)
+            let dy = ey1 - ey0
+            let xa = e.x0.to_f64() + ((cy0 - ey0) / dy) * (e.x1.to_f64() - e.x0.to_f64())
+            let xb = e.x0.to_f64() + ((cy1 - ey0) / dy) * (e.x1.to_f64() - e.x0.to_f64())
+            let x_hi = std.f64.max(xa, xb)
+            if x_hi <= clip_x0_d { continue }
+            s.active_x.push(std.f64.min(xa, xb))
+            s.active_dir.push(0)
+            s.active_idx.push(ei)
+        }
+        let cn = s.active_x.len()
+        sort_active_edges(mut s.active_x, mut s.active_dir, mut s.active_idx, cn)
+        for ai in 0..cn {
+            let ea = s.edges[s.active_idx[ai]]
+            let ax0 = ea.x0.to_f64(); let ay0 = ea.y0.to_f64()
+            let adx = ea.x1.to_f64() - ax0; let ady = ea.y1.to_f64() - ay0
+            let acy0 = std.f64.max(std.f64.min(ay0, ea.y1.to_f64()), ry0)
+            let acy1 = std.f64.min(std.f64.max(ay0, ea.y1.to_f64()), ry1)
+            let axa = ax0 + ((acy0 - ay0) / ady) * adx
+            let axb = ax0 + ((acy1 - ay0) / ady) * adx
+            let a_xhi = std.f64.max(axa, axb)
+            for bi in (ai + 1u64)..cn {
+                if s.active_x[bi] >= a_xhi { break }
+                let eb = s.edges[s.active_idx[bi]]
+                let bx0 = eb.x0.to_f64(); let by0 = eb.y0.to_f64()
+                let bdx = eb.x1.to_f64() - bx0; let bdy = eb.y1.to_f64() - by0
+                let denom = adx * bdy - ady * bdx
+                let scale_d = (std.f64.abs(adx) + std.f64.abs(ady)) * (std.f64.abs(bdx) + std.f64.abs(bdy))
+                if scale_d <= 0.0 || std.f64.abs(denom) <= 1e-12 * scale_d { continue }
+                let t = ((bx0 - ax0) * bdy - (by0 - ay0) * bdx) / denom
+                let u = ((bx0 - ax0) * ady - (by0 - ay0) * adx) / denom
+                if t > 1e-6 && t < 1.0 - 1e-6 && u > 1e-6 && u < 1.0 - 1e-6 {
+                    let yc = ay0 + t * ady
+                    if yc > ry0 + 1e-9 && yc < ry1 - 1e-9 && s.y_cuts.len() < 2048u64 {
+                        s.y_cuts.push(yc)
                     }
                 }
             }

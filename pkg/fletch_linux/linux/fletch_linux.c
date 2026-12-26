@@ -21,12 +21,9 @@
 #include <time.h>
 #include <unistd.h>
 
-#if defined(__ELF__) && (defined(__clang__) || defined(__GNUC__))
-#define FLETCH_LINUX_DEP_LIB(lib) \
-    __asm__(".section .deplibs,\"MS\",%0x6fff4c04,1\n.asciz \"" lib "\"\n.previous")
-#else
+// Library link flags are declared directly in `libs:` of pkg/fletch_linux/package.blood;
+// avoid GNU file-scope `__asm__(".section .deplibs,...")` so Blood external `.Git` builds (`-fno-gnu-inline-asm`) succeed.
 #define FLETCH_LINUX_DEP_LIB(lib) extern int fletch_linux_deplib_unused(void)
-#endif
 
 #if defined(__has_include)
 #if __has_include(<wayland-client.h>)
