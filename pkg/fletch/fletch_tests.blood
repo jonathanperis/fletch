@@ -13693,3 +13693,484 @@ test "M75 SIMD framebuffer spans, blur, reusable PngEncoder, and SIMD audio pari
     let mix_out: Vec<f32> = Vec.filled(512u64, 0.0f32)
     assert m75_mix_zero_alloc(mut mix_m, mut mix_out) == 256u64
 }
+
+priv fn cff_push_index(mut out: Vec<u8>, items: [Vec<u8>]) {
+    let n = items.len()
+    push_u16_be(mut out, n.to_u16())
+    if n == 0u64 { return }
+    out.push(2u8) // 2-byte offsets
+    let off: u16 = 1u16
+    push_u16_be(mut out, off)
+    for i in 0..n {
+        off = off + items[i].len().to_u16()
+        push_u16_be(mut out, off)
+    }
+    for i in 0..n {
+        for b in items[i] { out.push(b) }
+    }
+}
+
+priv fn cff_enc_int(mut out: Vec<u8>, v: i32) {
+    if v >= -107 && v <= 107 {
+        out.push((v + 139).to_u8())
+    } else {
+        out.push(28u8)
+        push_u16_be(mut out, v.to_i16().to_u16())
+    }
+}
+
+priv fn build_synthetic_cff_otf(is_cid: bool, fd_fmt3: bool) -> Vec<u8> {
+    // Minimal CFF1 OpenType ('OTTO') font with 2 glyphs: gid 0 (.notdef), gid 1 ('A').
+    // Includes BCD real FontMatrix [0.001 0 0 0.001 0 0], global/local subrs, and hflex/rlineto.
+    let head: Vec<u8> = Vec.filled(54u64, 0u8)
+    head[18] = 0x03u8; head[19] = 0xE8u8 // unitsPerEm = 1000
+    let hhea: Vec<u8> = Vec.filled(36u64, 0u8)
+    hhea[4] = 0x03u8; hhea[5] = 0x20u8 // ascent = 800
+    hhea[6] = 0xFFu8; hhea[7] = 0x38u8 // descent = -200
+    hhea[34] = 0x00u8; hhea[35] = 0x02u8 // numOfLongHorMetrics = 2
+    let maxp: Vec<u8> = Vec.filled(6u64, 0u8)
+    maxp[0] = 0x00u8; maxp[1] = 0x00u8; maxp[2] = 0x50u8; maxp[3] = 0x00u8 // v0.5
+    maxp[4] = 0x00u8; maxp[5] = 0x02u8 // numGlyphs = 2
+    let hmtx: Vec<u8> = []
+    push_u16_be(mut hmtx, 500u16); push_u16_be(mut hmtx, 0u16)
+    push_u16_be(mut hmtx, 600u16); push_u16_be(mut hmtx, 50u16)
+    // cmap fmt 4 mapping 'A' (65) -> gid 1
+    let cmap: Vec<u8> = []
+    push_u16_be(mut cmap, 0u16); push_u16_be(mut cmap, 1u16)
+    push_u16_be(mut cmap, 3u16); push_u16_be(mut cmap, 1u16); push_u32_be(mut cmap, 12u32)
+    push_u16_be(mut cmap, 4u16); push_u16_be(mut cmap, 32u16); push_u16_be(mut cmap, 0u16)
+    push_u16_be(mut cmap, 4u16); push_u16_be(mut cmap, 4u16); push_u16_be(mut cmap, 1u16); push_u16_be(mut cmap, 0u16)
+    push_u16_be(mut cmap, 65u16); push_u16_be(mut cmap, 0xFFFFu16)
+    push_u16_be(mut cmap, 0u16)
+    push_u16_be(mut cmap, 65u16); push_u16_be(mut cmap, 0xFFFFu16)
+    push_u16_be(mut cmap, 0xFFC0u16); push_u16_be(mut cmap, 1u16) // delta -64 -> 65-64=1
+    push_u16_be(mut cmap, 0u16); push_u16_be(mut cmap, 0u16)
+
+    // Global subr 0 (bias 107 -> call -107): draws a 100-tall horizontal flex wave, returns.
+    let gsubr0: Vec<u8> = []
+    cff_enc_int(mut gsubr0, 50); cff_enc_int(mut gsubr0, 50); cff_enc_int(mut gsubr0, 40)
+    cff_enc_int(mut gsubr0, 50); cff_enc_int(mut gsubr0, 50); cff_enc_int(mut gsubr0, 50); cff_enc_int(mut gsubr0, 50)
+    gsubr0.push(12u8); gsubr0.push(34u8) // hflex
+    gsubr0.push(11u8) // return
+    // Local subr 0 (bias 107 -> call -107): 400-tall vertical line, returns.
+    let lsubr0: Vec<u8> = []
+    cff_enc_int(mut lsubr0, 400); lsubr0.push(7u8); lsubr0.push(11u8)
+
+    // Charstring 0 (.notdef): endchar
+    let cs0: Vec<u8> = [14u8]
+    // Charstring 1 ('A'): move (100, 100), hlineto 300, call local subr (v 400), call global subr (hflex back? wait +x, so hline 300, vline 400, hline -300, vline -400 + hflex)
+    let cs1: Vec<u8> = []
+    cff_enc_int(mut cs1, 100); cff_enc_int(mut cs1, 100); cs1.push(21u8) // rmoveto
+    cff_enc_int(mut cs1, -107); cs1.push(29u8) // callgsubr 0 (dx = +300)
+    cff_enc_int(mut cs1, -107); cs1.push(10u8) // callsubr 0 (dy = +400)
+    cff_enc_int(mut cs1, -300); cs1.push(6u8)  // hlineto -300
+    cs1.push(14u8) // endchar
+
+    // Construct CFF1 with fixed placeholder offsets updated once sizes are known.
+    let names_arr: Vec<Vec<u8>> = []
+    names_arr.push([65u8, 66u8, 67u8]) // "ABC"
+    let empty_idx: Vec<Vec<u8>> = []
+    let gsubrs_arr: Vec<Vec<u8>> = [gsubr0]
+    let lsubrs_arr: Vec<Vec<u8>> = [lsubr0]
+    let cs_arr: Vec<Vec<u8>> = [cs0, cs1]
+
+    // Private DICT: op 19 (Subrs offset = 3 bytes from start of Private DICT: [28, hi, lo, 19] = 4 bytes)
+    let priv_dict: Vec<u8> = []
+    priv_dict.push(28u8); push_u16_be(mut priv_dict, 4u16); priv_dict.push(19u8)
+    let lsubr_bytes: Vec<u8> = []
+    cff_push_index(mut lsubr_bytes, lsubrs_arr)
+
+    // Helper BCD real 0.001: nibbles 0, '.', 0, 0, 1, 0xF -> 0x0A, 0x00, 0x1F
+    let top_dict: Vec<u8> = []
+    if is_cid {
+        // ROS (dummy 0, 0, 0)
+        cff_enc_int(mut top_dict, 0); cff_enc_int(mut top_dict, 0); cff_enc_int(mut top_dict, 0)
+        top_dict.push(12u8); top_dict.push(30u8)
+        // FDArray placeholder at off 0 (3 bytes: 28 hi lo + 2 byte op)
+        top_dict.push(28u8); let fda_pos = top_dict.len(); push_u16_be(mut top_dict, 0u16); top_dict.push(12u8); top_dict.push(36u8)
+        // FDSelect placeholder
+        top_dict.push(28u8); let fds_pos = top_dict.len(); push_u16_be(mut top_dict, 0u16); top_dict.push(12u8); top_dict.push(37u8)
+        // CharStrings placeholder
+        top_dict.push(28u8); let cs_pos = top_dict.len(); push_u16_be(mut top_dict, 0u16); top_dict.push(17u8)
+        // Build FD dict with FontMatrix [0.001 0 0 0.001 0 0] + Private
+        let fd_dict: Vec<u8> = []
+        fd_dict.push(30u8); fd_dict.push(0x0Au8); fd_dict.push(0x00u8); fd_dict.push(0x1Fu8)
+        cff_enc_int(mut fd_dict, 0); cff_enc_int(mut fd_dict, 0)
+        fd_dict.push(30u8); fd_dict.push(0x0Au8); fd_dict.push(0x00u8); fd_dict.push(0x1Fu8)
+        cff_enc_int(mut fd_dict, 0); cff_enc_int(mut fd_dict, 0)
+        fd_dict.push(12u8); fd_dict.push(7u8) // FontMatrix
+        fd_dict.push(28u8); push_u16_be(mut fd_dict, priv_dict.len().to_u16())
+        fd_dict.push(28u8); let fd_priv_pos = fd_dict.len(); push_u16_be(mut fd_dict, 0u16)
+        fd_dict.push(18u8) // Private
+
+        let top_arr: Vec<Vec<u8>> = [top_dict.clone()]
+        let cff: Vec<u8> = [1u8, 0u8, 4u8, 2u8]
+        cff_push_index(mut cff, names_arr)
+        let td_idx_start = cff.len()
+        cff_push_index(mut cff, top_arr)
+        cff_push_index(mut cff, empty_idx) // Strings
+        cff_push_index(mut cff, gsubrs_arr)
+        let cs_off = cff.len()
+        cff_push_index(mut cff, cs_arr)
+        let fds_off = cff.len()
+        if fd_fmt3 {
+            cff.push(3u8); push_u16_be(mut cff, 1u16)
+            push_u16_be(mut cff, 0u16); cff.push(0u8)
+            push_u16_be(mut cff, 2u16)
+        } else {
+            cff.push(0u8); cff.push(0u8); cff.push(0u8)
+        }
+        let fda_off = cff.len()
+        let fd_arr: Vec<Vec<u8>> = [fd_dict.clone()]
+        cff_push_index(mut cff, fd_arr)
+        let priv_off = cff.len()
+        for b in priv_dict { cff.push(b) }
+        for b in lsubr_bytes { cff.push(b) }
+        // Patch Top DICT (index data begins at td_idx_start + 2 + 1 + 4 = td_idx_start + 7)
+        let td_base = td_idx_start + 7u64
+        cff[td_base + fda_pos] = (fda_off >> 8u32).to_u8(); cff[td_base + fda_pos + 1u64] = (fda_off & 0xFFu64).to_u8()
+        cff[td_base + fds_pos] = (fds_off >> 8u32).to_u8(); cff[td_base + fds_pos + 1u64] = (fds_off & 0xFFu64).to_u8()
+        cff[td_base + cs_pos] = (cs_off >> 8u32).to_u8(); cff[td_base + cs_pos + 1u64] = (cs_off & 0xFFu64).to_u8()
+        // Patch FD DICT Private offset (index data begins at fda_off + 7)
+        let fd_base = fda_off + 7u64
+        cff[fd_base + fd_priv_pos] = (priv_off >> 8u32).to_u8(); cff[fd_base + fd_priv_pos + 1u64] = (priv_off & 0xFFu64).to_u8()
+
+        let out: Vec<u8> = []
+        push_u32_be(mut out, 0x4F54544Fu32) // 'OTTO'
+        push_u16_be(mut out, 6u16); push_u16_be(mut out, 64u16); push_u16_be(mut out, 2u16); push_u16_be(mut out, 32u16)
+        let off = 12u64 + 6u64 * 16u64
+        let tags = [0x43464620u32, 0x636D6170u32, 0x68656164u32, 0x68686561u32, 0x686D7478u32, 0x6D617870u32]
+        let tbls: [Vec<u8>; 6] = [cff, cmap, head, hhea, hmtx, maxp]
+        for ti in 0..6u64 {
+            push_u32_be(mut out, tags[ti]); push_u32_be(mut out, 0u32)
+            push_u32_be(mut out, off.to_u32()); push_u32_be(mut out, tbls[ti].len().to_u32())
+            off += tbls[ti].len()
+        }
+        for ti in 0..6u64 { for b in tbls[ti] { out.push(b) } }
+        return out
+    }
+    // Non-CID CFF1
+    top_dict.push(30u8); top_dict.push(0x0Au8); top_dict.push(0x00u8); top_dict.push(0x1Fu8)
+    cff_enc_int(mut top_dict, 0); cff_enc_int(mut top_dict, 0)
+    top_dict.push(30u8); top_dict.push(0x0Au8); top_dict.push(0x00u8); top_dict.push(0x1Fu8)
+    cff_enc_int(mut top_dict, 0); cff_enc_int(mut top_dict, 0)
+    top_dict.push(12u8); top_dict.push(7u8) // FontMatrix
+    top_dict.push(28u8); let cs_pos = top_dict.len(); push_u16_be(mut top_dict, 0u16); top_dict.push(17u8)
+    top_dict.push(28u8); push_u16_be(mut top_dict, priv_dict.len().to_u16())
+    top_dict.push(28u8); let priv_pos = top_dict.len(); push_u16_be(mut top_dict, 0u16); top_dict.push(18u8)
+    let top_arr: Vec<Vec<u8>> = [top_dict.clone()]
+    let cff: Vec<u8> = [1u8, 0u8, 4u8, 2u8]
+    cff_push_index(mut cff, names_arr)
+    let td_idx_start = cff.len()
+    cff_push_index(mut cff, top_arr)
+    cff_push_index(mut cff, empty_idx)
+    cff_push_index(mut cff, gsubrs_arr)
+    let cs_off = cff.len()
+    cff_push_index(mut cff, cs_arr)
+    let priv_off = cff.len()
+    for b in priv_dict { cff.push(b) }
+    for b in lsubr_bytes { cff.push(b) }
+    let td_base = td_idx_start + 7u64
+    cff[td_base + cs_pos] = (cs_off >> 8u32).to_u8(); cff[td_base + cs_pos + 1u64] = (cs_off & 0xFFu64).to_u8()
+    cff[td_base + priv_pos] = (priv_off >> 8u32).to_u8(); cff[td_base + priv_pos + 1u64] = (priv_off & 0xFFu64).to_u8()
+
+    let out: Vec<u8> = []
+    push_u32_be(mut out, 0x4F54544Fu32) // 'OTTO'
+    push_u16_be(mut out, 6u16); push_u16_be(mut out, 64u16); push_u16_be(mut out, 2u16); push_u16_be(mut out, 32u16)
+    let off = 12u64 + 6u64 * 16u64
+    let tags = [0x43464620u32, 0x636D6170u32, 0x68656164u32, 0x68686561u32, 0x686D7478u32, 0x6D617870u32]
+    let tbls: [Vec<u8>; 6] = [cff, cmap, head, hhea, hmtx, maxp]
+    for ti in 0..6u64 {
+        push_u32_be(mut out, tags[ti]); push_u32_be(mut out, 0u32)
+        push_u32_be(mut out, off.to_u32()); push_u32_be(mut out, tbls[ti].len().to_u32())
+        off += tbls[ti].len()
+    }
+    for ti in 0..6u64 { for b in tbls[ti] { out.push(b) } }
+    out
+}
+
+priv fn build_synthetic_gpos_fmt2_ext_sfnt() -> Vec<u8> {
+    // GPOS with ScriptList ('latn' -> kern -> Lookup 0), Lookup 0 Type 9 ExtensionPos -> PairPos Format 2
+    // ClassDef1 fmt 1: gid 1 -> class 1; ClassDef2 fmt 2: gid 2..=3 -> class 1. Value = -80 XAdvance.
+    let gpos: Vec<u8> = []
+    push_u16_be(mut gpos, 1u16); push_u16_be(mut gpos, 0u16)
+    push_u16_be(mut gpos, 10u16) // scriptList
+    push_u16_be(mut gpos, 30u16) // featureList
+    push_u16_be(mut gpos, 44u16) // lookupList
+    // ScriptList @10 (20B): 1 script 'latn' -> Script @8 -> defaultLangSys @4 -> feature 0
+    push_u16_be(mut gpos, 1u16)
+    push_u32_be(mut gpos, 0x6C61746Eu32); push_u16_be(mut gpos, 8u16) // @18
+    push_u16_be(mut gpos, 4u16); push_u16_be(mut gpos, 0u16) // Script @18
+    push_u16_be(mut gpos, 0u16); push_u16_be(mut gpos, 0xFFFFu16); push_u16_be(mut gpos, 1u16); push_u16_be(mut gpos, 0u16) // LangSys @22 (8B -> ends at 30)
+    // FeatureList @30 (14B): 1 feature 'kern' -> Feature @8 -> lookup 0
+    push_u16_be(mut gpos, 1u16)
+    push_u32_be(mut gpos, 0x6B65726Eu32); push_u16_be(mut gpos, 8u16) // @38
+    push_u16_be(mut gpos, 0u16); push_u16_be(mut gpos, 1u16); push_u16_be(mut gpos, 0u16) // @44 ends
+    // LookupList @44: 1 lookup @4 -> Lookup @48 Type 9 (ExtensionPos)
+    push_u16_be(mut gpos, 1u16); push_u16_be(mut gpos, 4u16)
+    push_u16_be(mut gpos, 9u16); push_u16_be(mut gpos, 0u16); push_u16_be(mut gpos, 1u16); push_u16_be(mut gpos, 8u16) // @48..56
+    // ExtensionPos fmt 1 @56 (8B): extType=2, extOff=8 -> PairPos @64
+    push_u16_be(mut gpos, 1u16); push_u16_be(mut gpos, 2u16); push_u32_be(mut gpos, 8u32) // @56..64
+    // PairPos Format 2 @64 (16B header + 4x2=8B matrix = 24B -> @88)
+    push_u16_be(mut gpos, 2u16) // format 2
+    push_u16_be(mut gpos, 24u16) // coverage @88
+    push_u16_be(mut gpos, 0x0004u16); push_u16_be(mut gpos, 0u16) // vf1=XAdv, vf2=0
+    push_u16_be(mut gpos, 30u16) // classDef1 @94
+    push_u16_be(mut gpos, 38u16) // classDef2 @102
+    push_u16_be(mut gpos, 2u16); push_u16_be(mut gpos, 2u16) // c1_count=2, c2_count=2
+    push_u16_be(mut gpos, 0u16); push_u16_be(mut gpos, 0u16) // row 0
+    push_u16_be(mut gpos, 0u16); push_u16_be(mut gpos, 0xFFB0u16) // row 1, col 1 = -80
+    // Coverage fmt 1 @88 (6B): [gid 1]
+    push_u16_be(mut gpos, 1u16); push_u16_be(mut gpos, 1u16); push_u16_be(mut gpos, 1u16)
+    // ClassDef1 fmt 1 @94 (8B): start=1, count=1 -> [1]
+    push_u16_be(mut gpos, 1u16); push_u16_be(mut gpos, 1u16); push_u16_be(mut gpos, 1u16); push_u16_be(mut gpos, 1u16)
+    // ClassDef2 fmt 2 @102 (10B): 1 range gid 2..=3 -> class 1
+    push_u16_be(mut gpos, 2u16); push_u16_be(mut gpos, 1u16)
+    push_u16_be(mut gpos, 2u16); push_u16_be(mut gpos, 3u16); push_u16_be(mut gpos, 1u16)
+
+    let out: Vec<u8> = []
+    push_u32_be(mut out, 0x00010000u32)
+    push_u16_be(mut out, 1u16); push_u16_be(mut out, 16u16); push_u16_be(mut out, 0u16); push_u16_be(mut out, 0u16)
+    push_u32_be(mut out, 0x47504F53u32); push_u32_be(mut out, 0u32)
+    push_u32_be(mut out, 28u32); push_u32_be(mut out, gpos.len().to_u32())
+    for b in gpos { out.push(b) }
+    out
+}
+
+priv fn build_synthetic_compound_mode_ttf(scaled_offset: bool, use_anchor: bool) -> Vec<u8> {
+    let head: Vec<u8> = Vec.filled(54u64, 0u8)
+    head[12] = 0x5Fu8; head[13] = 0x0Fu8; head[14] = 0x3Cu8; head[15] = 0xF5u8
+    head[18] = 0x03u8; head[19] = 0xE8u8 // unitsPerEm = 1000
+    head[50] = 0x00u8; head[51] = 0x01u8 // indexToLocFormat = 1 (u32)
+
+    let hhea: Vec<u8> = Vec.filled(36u64, 0u8)
+    hhea[0] = 0x00u8; hhea[1] = 0x01u8
+    hhea[4] = 0x03u8; hhea[5] = 0x20u8 // ascent = 800
+    hhea[6] = 0xFFu8; hhea[7] = 0x38u8 // descent = -200
+    hhea[34] = 0x00u8; hhea[35] = 0x03u8 // numberOfHMetrics = 3
+
+    let maxp: Vec<u8> = Vec.filled(32u64, 0u8)
+    maxp[0] = 0x00u8; maxp[1] = 0x01u8
+    maxp[4] = 0x00u8; maxp[5] = 0x03u8 // numGlyphs = 3 (0 .notdef, 1 rect, 2 compound)
+
+    let hmtx: Vec<u8> = []
+    push_u16_be(mut hmtx, 500u16); push_i16_be(mut hmtx, 0i16)
+    push_u16_be(mut hmtx, 500u16); push_i16_be(mut hmtx, 0i16)
+    push_u16_be(mut hmtx, 700u16); push_i16_be(mut hmtx, 0i16)
+
+    // cmap fmt 4: 'A' (65) -> gid 2
+    let cmap: Vec<u8> = []
+    push_u16_be(mut cmap, 0u16); push_u16_be(mut cmap, 1u16)
+    push_u16_be(mut cmap, 3u16); push_u16_be(mut cmap, 1u16); push_u32_be(mut cmap, 12u32)
+    push_u16_be(mut cmap, 4u16); push_u16_be(mut cmap, 32u16); push_u16_be(mut cmap, 0u16)
+    push_u16_be(mut cmap, 4u16); push_u16_be(mut cmap, 4u16); push_u16_be(mut cmap, 1u16); push_u16_be(mut cmap, 0u16)
+    push_u16_be(mut cmap, 65u16); push_u16_be(mut cmap, 0xFFFFu16)
+    push_u16_be(mut cmap, 0u16)
+    push_u16_be(mut cmap, 65u16); push_u16_be(mut cmap, 0xFFFFu16)
+    push_i16_be(mut cmap, -63i16); push_i16_be(mut cmap, 1i16)
+    push_u16_be(mut cmap, 0u16); push_u16_be(mut cmap, 0u16)
+
+    let glyf: Vec<u8> = []
+    let o0: u32 = glyf.len().to_u32() // gid 0 empty
+    let o1: u32 = glyf.len().to_u32() // gid 1: 200x200 square [100..300, 100..300]
+    append_simple_glyph(
+        mut glyf,
+        [3u16],
+        [100i16, 300i16, 300i16, 100i16],
+        [100i16, 100i16, 300i16, 300i16],
+        [true, true, true, true],
+        100i16, 100i16, 300i16, 300i16,
+    )
+    let o2: u32 = glyf.len().to_u32() // gid 2: compound
+    push_i16_be(mut glyf, -1i16)
+    push_i16_be(mut glyf, 0i16); push_i16_be(mut glyf, 0i16)
+    push_i16_be(mut glyf, 800i16); push_i16_be(mut glyf, 400i16)
+    if use_anchor {
+        // comp 1: gid 1 at (0, 0), MORE
+        push_u16_be(mut glyf, 0x0023u16) // WORDS | XY | MORE
+        push_u16_be(mut glyf, 1u16)
+        push_i16_be(mut glyf, 0i16); push_i16_be(mut glyf, 0i16)
+        // comp 2: gid 1 anchored to comp1 pt 1 (300, 100) via comp2 pt 0 (100, 100) -> +200 X!
+        push_u16_be(mut glyf, 0x0001u16) // WORDS, !XY (point-anchor matching)
+        push_u16_be(mut glyf, 1u16)
+        push_i16_be(mut glyf, if scaled_offset { 1i16 } else { 0i16 })
+        push_i16_be(mut glyf, 0i16)
+    } else {
+        let f: u16 = if scaled_offset { 0x080Bu16 } else { 0x000Bu16 } // WORDS | XY | SCALE (| SCALED_COMPONENT_OFFSET)
+        push_u16_be(mut glyf, f)
+        push_u16_be(mut glyf, 1u16)
+        push_i16_be(mut glyf, 400i16); push_i16_be(mut glyf, 0i16)
+        push_i16_be(mut glyf, 0x2000i16) // 0.5 scale
+    }
+    let o3: u32 = glyf.len().to_u32()
+
+    let loca: Vec<u8> = []
+    push_u32_be(mut loca, o0); push_u32_be(mut loca, o1); push_u32_be(mut loca, o2); push_u32_be(mut loca, o3)
+
+    let header_len: u32 = 12u32 + 7u32 * 16u32
+    let data: Vec<u8> = []
+    let off_cmap = header_len + data.len().to_u32()
+    for b in cmap { data.push(b) }; pad4(mut data)
+    let off_glyf = header_len + data.len().to_u32()
+    for b in glyf { data.push(b) }; pad4(mut data)
+    let off_head = header_len + data.len().to_u32()
+    for b in head { data.push(b) }; pad4(mut data)
+    let off_hhea = header_len + data.len().to_u32()
+    for b in hhea { data.push(b) }; pad4(mut data)
+    let off_hmtx = header_len + data.len().to_u32()
+    for b in hmtx { data.push(b) }; pad4(mut data)
+    let off_loca = header_len + data.len().to_u32()
+    for b in loca { data.push(b) }; pad4(mut data)
+    let off_maxp = header_len + data.len().to_u32()
+    for b in maxp { data.push(b) }; pad4(mut data)
+
+    let out: Vec<u8> = []
+    push_u32_be(mut out, 0x00010000u32)
+    push_u16_be(mut out, 7u16); push_u16_be(mut out, 64u16); push_u16_be(mut out, 2u16); push_u16_be(mut out, 48u16)
+    push_tag(mut out, 'c', 'm', 'a', 'p'); push_u32_be(mut out, 0u32); push_u32_be(mut out, off_cmap); push_u32_be(mut out, cmap.len().to_u32())
+    push_tag(mut out, 'g', 'l', 'y', 'f'); push_u32_be(mut out, 0u32); push_u32_be(mut out, off_glyf); push_u32_be(mut out, glyf.len().to_u32())
+    push_tag(mut out, 'h', 'e', 'a', 'd'); push_u32_be(mut out, 0u32); push_u32_be(mut out, off_head); push_u32_be(mut out, head.len().to_u32())
+    push_tag(mut out, 'h', 'h', 'e', 'a'); push_u32_be(mut out, 0u32); push_u32_be(mut out, off_hhea); push_u32_be(mut out, hhea.len().to_u32())
+    push_tag(mut out, 'h', 'm', 't', 'x'); push_u32_be(mut out, 0u32); push_u32_be(mut out, off_hmtx); push_u32_be(mut out, hmtx.len().to_u32())
+    push_tag(mut out, 'l', 'o', 'c', 'a'); push_u32_be(mut out, 0u32); push_u32_be(mut out, off_loca); push_u32_be(mut out, loca.len().to_u32())
+    push_tag(mut out, 'm', 'a', 'x', 'p'); push_u32_be(mut out, 0u32); push_u32_be(mut out, off_maxp); push_u32_be(mut out, maxp.len().to_u32())
+    for b in data { out.push(b) }
+    out
+}
+
+test "M76 typography leap: analytic scanline, GPOS Format 2 + Ext, TTC, composite anchors, CFF1/Type2 OTF" {
+    // 1. Analytic scanline sub-pixel coverage on a half-shifted 2x2 square + self-intersecting bow-tie.
+    let sq_edges: Vec<Edge> = [
+        Edge { x0: 0.5f32, y0: 0.5f32, x1: 2.5f32, y1: 0.5f32 },
+        Edge { x0: 2.5f32, y0: 0.5f32, x1: 2.5f32, y1: 2.5f32 },
+        Edge { x0: 2.5f32, y0: 2.5f32, x1: 0.5f32, y1: 2.5f32 },
+        Edge { x0: 0.5f32, y0: 2.5f32, x1: 0.5f32, y1: 0.5f32 },
+    ]
+    let rs = GlyphRasterScratch.new()
+    let sq = rasterize_edges_analytic(sq_edges, mut rs)
+    assert sq.0 == 3u32 && sq.1 == 3u32
+    // Corner pixel ~0.25 (64), edge pixel ~0.50 (128), center pixel 1.0 (255).
+    assert sq.4[0] >= 62u8 && sq.4[0] <= 66u8
+    assert sq.4[1] >= 126u8 && sq.4[1] <= 130u8
+    assert sq.4[4] == 255u8
+    // Bow-tie tests intra-row edge-edge crossing splits.
+    let bt_edges: Vec<Edge> = [
+        Edge { x0: 0.0f32, y0: 0.0f32, x1: 4.0f32, y1: 4.0f32 },
+        Edge { x0: 4.0f32, y0: 4.0f32, x1: 4.0f32, y1: 0.0f32 },
+        Edge { x0: 4.0f32, y0: 0.0f32, x1: 0.0f32, y1: 4.0f32 },
+        Edge { x0: 0.0f32, y0: 4.0f32, x1: 0.0f32, y1: 0.0f32 },
+    ]
+    let bt = rasterize_edges_analytic(bt_edges, mut rs)
+    assert bt.0 == 4u32 && bt.1 == 4u32 && bt.4[0] > 100u8
+
+    // 2. GPOS PairPos Format 2 + Lookup Type 9 ExtensionPos + 'latn' ScriptList.
+    let gpos2_sfnt = build_synthetic_gpos_fmt2_ext_sfnt()
+    let g2 = parse_gpos_kerning(gpos2_sfnt, 1000u16, 25.0f32)?
+    assert g2.len() == 2u64
+    assert g2[0].left_glyph == 1u16 && g2[0].right_glyph == 2u16 && approx_eq(g2[0].x_advance, -2.0f32, 0.01f32)
+    assert g2[1].left_glyph == 1u16 && g2[1].right_glyph == 3u16 && approx_eq(g2[1].x_advance, -2.0f32, 0.01f32)
+
+    // 2b. Sorted kerning binary search inside FontAtlas (multiple pairs).
+    let amap: [u32; 128] = [TTF_NO_GLYPH; 128]
+    amap[65] = 0u32; amap[66] = 1u32; amap[67] = 2u32
+    let k_atlas = FontAtlas {
+        size_px: 20.0f32,
+        ascent: 16.0f32,
+        descent: -4.0f32,
+        line_gap: 0.0f32,
+        line_height: 20.0f32,
+        glyphs: [
+            GlyphMetrics { codepoint: 65u32, atlas_x: 0u32, atlas_y: 0u32, width: 0u32, height: 0u32, bearing_x: 0, bearing_y: 0, advance: 10.0f32, page: 0u32 },
+            GlyphMetrics { codepoint: 66u32, atlas_x: 0u32, atlas_y: 0u32, width: 0u32, height: 0u32, bearing_x: 0, bearing_y: 0, advance: 10.0f32, page: 0u32 },
+            GlyphMetrics { codepoint: 67u32, atlas_x: 0u32, atlas_y: 0u32, width: 0u32, height: 0u32, bearing_x: 0, bearing_y: 0, advance: 10.0f32, page: 0u32 },
+        ],
+        ascii_map: amap,
+        kerning: [
+            KernPair { left: 65u32, right: 66u32, amount: -2.0f32 },
+            KernPair { left: 65u32, right: 67u32, amount: -4.0f32 },
+            KernPair { left: 66u32, right: 67u32, amount: -1.5f32 },
+        ],
+        atlas_image: gen_image_color(1u32, 1u32, BLANK),
+        texture: TextureId.NONE,
+        pages: [],
+        page_textures: [],
+    }
+    assert approx_eq(measure_text_ttf(k_atlas, "ABC").x, 26.5f32, 0.01f32)
+    assert approx_eq(measure_text_ttf(k_atlas, "AC").x, 16.0f32, 0.01f32)
+    assert approx_eq(measure_text_ttf(k_atlas, "CBA").x, 30.0f32, 0.01f32)
+
+    // 2c. TrueType composite SCALED_COMPONENT_OFFSET (0x0800) & point-anchor matching (!is_xy).
+    let ttf_unscaled = build_synthetic_compound_mode_ttf(false, false)
+    let ttf_scaled = build_synthetic_compound_mode_ttf(true, false)
+    let a_unscaled = build_font_atlas(ttf_unscaled, 100.0f32, [65u32])?
+    let a_scaled = build_font_atlas(ttf_scaled, 100.0f32, [65u32])?
+    // At 100px / 1000 upem = 0.1: unscaled dx=400 -> 40px, scaled dx=0.5*400=200 -> 20px (delta ~20px).
+    assert a_unscaled.glyphs[0].bearing_x - a_scaled.glyphs[0].bearing_x >= 18
+    assert a_unscaled.glyphs[0].bearing_x - a_scaled.glyphs[0].bearing_x <= 22
+    let ttf_anc0 = build_synthetic_compound_mode_ttf(false, true)
+    let ttf_anc1 = build_synthetic_compound_mode_ttf(true, true)
+    let a_anc0 = build_font_atlas(ttf_anc0, 100.0f32, [65u32])?
+    let a_anc1 = build_font_atlas(ttf_anc1, 100.0f32, [65u32])?
+    // Point anchor 1->0 shifts second 200-unit square right by 200 units (20px at 0.1 scale).
+    assert a_anc1.glyphs[0].width >= a_anc0.glyphs[0].width + 18u32
+
+    // 3. CFF1/Type 2 OTF: non-CID, CID FDSelect fmt 0, and CID FDSelect fmt 3 (all with [0.001...] FDArray FontMatrix!).
+    let otf_plain = build_synthetic_cff_otf(false, false)
+    let otf_cid0 = build_synthetic_cff_otf(true, false)
+    let otf_cid3 = build_synthetic_cff_otf(true, true)
+    let otfs: [Vec<u8>; 3] = [otf_plain, otf_cid0, otf_cid3]
+    for oi in 0..3u64 {
+        let info = parse_ttf_info(otfs[oi])?
+        assert info.units_per_em == 1000u16 && info.num_glyphs == 2u16
+        let atlas = build_font_atlas(otfs[oi], 24.0f32, [65u32])?
+        assert atlas.glyphs.len() == 1u64
+        assert atlas.glyphs[0].width > 0u32 && atlas.glyphs[0].height > 0u32
+        let sdf = build_font_atlas_sdf(otfs[oi], 24.0f32, [65u32], 3.0f32)?
+        assert sdf.is_sdf && sdf.glyphs[0].width > 0u32
+    }
+
+    // 4. TTC collection packing (tight, unpadded table lengths) + extraction round-trip.
+    let otf_for_ttc = build_synthetic_cff_otf(false, false)
+    let ttc: Vec<u8> = []
+    push_u32_be(mut ttc, 0x74746366u32) // 'ttcf'
+    push_u16_be(mut ttc, 1u16); push_u16_be(mut ttc, 0u16)
+    push_u32_be(mut ttc, 1u32) // 1 font
+    push_u32_be(mut ttc, 16u32) // offset to SFNT header
+    // Adjust table offsets by +16 inside embedded SFNT copy.
+    for b in otf_for_ttc { ttc.push(b) }
+    for ti in 0..6u64 {
+        let rec = 16u64 + 12u64 + ti * 16u64 + 8u64
+        let old_o = ((ttc[rec].to_u32() << 24u32) | (ttc[rec + 1u64].to_u32() << 16u32) | (ttc[rec + 2u64].to_u32() << 8u32) | ttc[rec + 3u64].to_u32()) + 16u32
+        ttc[rec] = (old_o >> 24u32).to_u8()
+        ttc[rec + 1u64] = (old_o >> 16u32).to_u8()
+        ttc[rec + 2u64] = (old_o >> 8u32).to_u8()
+        ttc[rec + 3u64] = old_o.to_u8()
+    }
+    assert parse_ttc_face_count(ttc)? == 1u32
+    let extracted = extract_ttc_face(ttc, 0u32)?
+    let ext_info = parse_ttf_info(extracted)?
+    assert ext_info.units_per_em == 1000u16
+    let ext_atlas = build_font_atlas(extracted, 20.0f32, [65u32])?
+    assert ext_atlas.glyphs[0].width > 0u32
+}
+
+test "property: M76 CFF1/Type2, TTC, GPOS2, and analytic glyph scanline never panic on arbitrary bytes" (seed: u64, mut random: std.Tape) {
+    let n = random.pick(97u64)
+    let junk: Vec<u8> = Vec.with_capacity_u8(n)
+    for _i in 0..n {
+        junk.push(random.pick(256u64).to_u8())
+    }
+    let _ = try { let _ = parse_ttc_face_count(junk)?; true } catch { TtfError.Truncated | TtfError.BadMagic | TtfError.MissingTable | TtfError.UnsupportedFormat | TtfError.InvalidGlyph | TtfError.AtlasFull => false }
+    let _ = try { let _ = extract_ttc_face(junk, 0u32)?; true } catch { TtfError.Truncated | TtfError.BadMagic | TtfError.MissingTable | TtfError.UnsupportedFormat | TtfError.InvalidGlyph | TtfError.AtlasFull => false }
+    // Prefix with valid 'OTTO' magic to exercise CFF1 path on fuzz bytes.
+    let otto: Vec<u8> = [0x4Fu8, 0x54u8, 0x54u8, 0x4Fu8]
+    for b in junk { otto.push(b) }
+    let _ = try { let _ = build_font_atlas(otto, 16.0f32, [65u32])?; true } catch { TtfError.Truncated | TtfError.BadMagic | TtfError.MissingTable | TtfError.UnsupportedFormat | TtfError.InvalidGlyph | TtfError.AtlasFull => false }
+    // Fuzz GPOS Format 2 + ExtensionPos parser directly on arbitrary bytes.
+    let _ = try { let _ = parse_gpos_kerning(junk, 1000u16, 20.0f32)?; true } catch { TtfError.Truncated | TtfError.BadMagic | TtfError.MissingTable | TtfError.UnsupportedFormat | TtfError.InvalidGlyph | TtfError.AtlasFull => false }
+    let cov: Vec<f64> = Vec.filled(8u64, 0.0)
+    let x0 = ((seed & 0xFFu64).to_f64() - 128.0) * 0.1
+    let x1 = (((seed >> 8u32) & 0xFFu64).to_f64() - 128.0) * 0.1
+    let _ = glyph_scanline_accumulate_band(mut cov, x0, x1, x1 + 1.0, x0 + 1.0, 0.5, 0i64, 8u64)
+    for i in 0..8u64 { assert std.f64.is_finite(cov[i]) }
+}

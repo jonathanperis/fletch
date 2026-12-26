@@ -1,0 +1,851 @@
+namespace fletch
+
+// Pure-Blood CFF1 / Type 2 CharString decoder for OpenType ('OTTO') `.otf` fonts.
+// Feeds flattened Y-down `Edge` segments directly into Fletch's analytic scanline & SDF pipelines.
+
+priv const MAX_CFF_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const MAX_CFF_STACK: u64 = 48u64
+priv const MAX_CFF_CALL_DEPTH: u64 = 10u64
+priv const MAX_CFF_STEPS: u64 = 65536u64
+priv const MAX_CFF_HINTS: u64 = 96u64
+priv const MAX_CFF_FDS: u64 = 256u64
+priv const MAX_CFF_CUBIC_DEPTH: u32 = 8u32
+
+@derive(Copy, Eq)
+priv struct CffSpan {
+    start: u64 = 0u64
+    end: u64 = 0u64
+}
+
+@derive(Copy, Eq)
+priv struct CffIndex {
+    count: u64 = 0u64
+    off_size: u64 = 0u64
+    offsets_pos: u64 = 0u64
+    data_base: u64 = 0u64
+    end_pos: u64 = 0u64
+}
+
+@derive(Copy)
+priv struct CffMatrix {
+    a: f64 = 1.0
+    b: f64 = 0.0
+    c: f64 = 0.0
+    d: f64 = 1.0
+    e: f64 = 0.0
+    f: f64 = 0.0
+}
+
+priv fn CffMatrix.default_for_upm(upm: f64) -> CffMatrix {
+    let s = 0.001 * upm
+    CffMatrix { a: s, b: 0.0, c: 0.0, d: s, e: 0.0, f: 0.0 }
+}
+
+priv fn CffMatrix.apply(m: CffMatrix, x: f64, y: f64) -> (f64, f64) {
+    (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f)
+}
+
+priv struct CffDict {
+    charstrings: u64 = 0u64
+    private_size: u64 = 0u64
+    private_off: u64 = 0u64
+    subrs_rel: u64 = 0u64
+    fd_array: u64 = 0u64
+    fd_select: u64 = 0u64
+    is_cid: bool = false
+    has_matrix: bool = false
+    matrix: CffMatrix = CffMatrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+}
+
+priv struct CffFont {
+    cff_off: u64
+    cff_len: u64
+    globals: CffIndex
+    charstrings: CffIndex
+    fd_select: u64
+    is_cid: bool
+    locals: Vec<CffIndex>
+    matrices: Vec<CffMatrix>
+}
+
+priv fn cff_u8(b: [u8], pos: u64) -> u8 fails { TtfError } {
+    if pos >= b.len() { fail TtfError.Truncated }
+    b[pos]
+}
+
+priv fn cff_u16_be(b: [u8], pos: u64) -> u16 fails { TtfError } {
+    if pos + 2u64 > b.len() { fail TtfError.Truncated }
+    (b[pos].to_u16() << 8u16) | b[pos + 1u64].to_u16()
+}
+
+priv fn cff_i16_be(b: [u8], pos: u64) -> i16 fails { TtfError } {
+    cff_u16_be(b, pos)?.to_i16()
+}
+
+priv fn cff_i32_be(b: [u8], pos: u64) -> i32 fails { TtfError } {
+    if pos + 4u64 > b.len() { fail TtfError.Truncated }
+    let v = (b[pos].to_u32() << 24u32) |
+            (b[pos + 1u64].to_u32() << 16u32) |
+            (b[pos + 2u64].to_u32() << 8u32) |
+            b[pos + 3u64].to_u32()
+    v.to_i32()
+}
+
+priv fn cff_read_offset(b: [u8], pos: u64, off_size: u64) -> u64 fails { TtfError } {
+    if off_size == 0u64 || off_size > 4u64 || pos + off_size > b.len() {
+        fail TtfError.Truncated
+    }
+    let acc: u64 = 0u64
+    for i in 0..off_size {
+        acc = (acc << 8u32) | b[pos + i].to_u64()
+    }
+    acc
+}
+
+priv fn cff_read_index(b: [u8], pos: u64) -> CffIndex fails { TtfError } {
+    let count = cff_u16_be(b, pos)?.to_u64()
+    if count == 0u64 {
+        return CffIndex { count: 0u64, off_size: 0u64, offsets_pos: 0u64, data_base: 0u64, end_pos: pos + 2u64 }
+    }
+    let off_size = cff_u8(b, pos + 2u64)?.to_u64()
+    if off_size < 1u64 || off_size > 4u64 { fail TtfError.UnsupportedFormat }
+    let offsets_pos = pos + 3u64
+    let off_bytes = (count + 1u64) * off_size
+    if offsets_pos + off_bytes > b.len() { fail TtfError.Truncated }
+    let first = cff_read_offset(b, offsets_pos, off_size)?
+    let last = cff_read_offset(b, offsets_pos + count * off_size, off_size)?
+    if first != 1u64 || last < first { fail TtfError.InvalidGlyph }
+    let data_base = offsets_pos + off_bytes - 1u64
+    let end_pos = data_base + last
+    if end_pos > b.len() { fail TtfError.Truncated }
+    // Validate monotone offsets so item lookup can never underflow.
+    let prev = first
+    for i in 1..=count {
+        let cur = cff_read_offset(b, offsets_pos + i * off_size, off_size)?
+        if cur < prev { fail TtfError.InvalidGlyph }
+        prev = cur
+    }
+    CffIndex { count, off_size, offsets_pos, data_base, end_pos }
+}
+
+priv fn cff_index_item(b: [u8], idx: CffIndex, item: u64) -> CffSpan fails { TtfError } {
+    if item >= idx.count { fail TtfError.InvalidGlyph }
+    let o0 = cff_read_offset(b, idx.offsets_pos + item * idx.off_size, idx.off_size)?
+    let o1 = cff_read_offset(b, idx.offsets_pos + (item + 1u64) * idx.off_size, idx.off_size)?
+    if o1 < o0 || idx.data_base + o1 > b.len() { fail TtfError.InvalidGlyph }
+    CffSpan { start: idx.data_base + o0, end: idx.data_base + o1 }
+}
+
+priv fn cff_subr_bias(count: u64) -> i64 {
+    if count < 1240u64 { 107i64 } else if count < 33900u64 { 1131i64 } else { 32768i64 }
+}
+
+priv fn cff_pow10(exp: i32) -> f64 {
+    let e = exp
+    let base: f64 = if e < 0 { 0.1 } else { 10.0 }
+    let n = if e < 0 { -e } else { e }
+    if n > 308 { return if e < 0 { 0.0 } else { 1.0 / 0.0 } }
+    let res: f64 = 1.0
+    let p = base
+    let k = n
+    while k > 0 {
+        if (k & 1) != 0 { res = res * p }
+        k = k >> 1
+        if k > 0 { p = p * p }
+    }
+    res
+}
+
+priv fn cff_decode_bcd_real(b: [u8], mut pos: u64, end: u64) -> (f64, u64) fails { TtfError } {
+    let neg = false
+    let in_frac = false
+    let in_exp = false
+    let exp_neg = false
+    let mant: f64 = 0.0
+    let frac_scale: f64 = 1.0
+    let exp_val: i32 = 0
+    let digits: u32 = 0u32
+    let nibbles: u32 = 0u32
+    let done = false
+    while !done {
+        if pos >= end { fail TtfError.Truncated }
+        let byte = b[pos]
+        pos += 1u64
+        for hi in 0..2u32 {
+            let nib = if hi == 0u32 { (byte >> 4u8) & 0x0Fu8 } else { byte & 0x0Fu8 }
+            nibbles += 1u32
+            if nibbles > 64u32 { fail TtfError.InvalidGlyph }
+            if nib <= 9u8 {
+                digits += 1u32
+                if in_exp {
+                    if exp_val < 10000 {
+                        exp_val = exp_val * 10 + nib.to_i32()
+                    }
+                } else if in_frac {
+                    if digits <= 18u32 {
+                        frac_scale = frac_scale * 0.1
+                        mant = mant + nib.to_f64() * frac_scale
+                    }
+                } else if digits <= 18u32 {
+                    mant = mant * 10.0 + nib.to_f64()
+                }
+            } else if nib == 10u8 {
+                if in_frac || in_exp { fail TtfError.InvalidGlyph }
+                in_frac = true
+            } else if nib == 11u8 {
+                if in_exp { fail TtfError.InvalidGlyph }
+                in_exp = true
+                exp_neg = false
+            } else if nib == 12u8 {
+                if in_exp { fail TtfError.InvalidGlyph }
+                in_exp = true
+                exp_neg = true
+            } else if nib == 14u8 {
+                if digits != 0u32 || neg || in_exp { fail TtfError.InvalidGlyph }
+                neg = true
+            } else if nib == 15u8 {
+                done = true
+                break
+            } else {
+                fail TtfError.InvalidGlyph
+            }
+        }
+    }
+    let val = if in_exp {
+        let e = if exp_neg { -exp_val } else { exp_val }
+        mant * cff_pow10(e)
+    } else {
+        mant
+    }
+    if neg { val = -val }
+    if !std.f64.is_finite(val) { fail TtfError.InvalidGlyph }
+    (val, pos)
+}
+
+priv fn cff_dict_uint(v: f64) -> u64 fails { TtfError } {
+    if !std.f64.is_finite(v) || v < 0.0 || v > 4294967295.0 { fail TtfError.InvalidGlyph }
+    v.to_u64()
+}
+
+priv fn cff_parse_dict(b: [u8], span: CffSpan, upm: f64, base_matrix: CffMatrix) -> CffDict fails { TtfError } {
+    if span.end > b.len() || span.start > span.end { fail TtfError.Truncated }
+    let d = CffDict { matrix: base_matrix }
+    let args = [0.0f64; 48]
+    let n: u64 = 0u64
+    let pos = span.start
+    while pos < span.end {
+        let b0 = b[pos]
+        pos += 1u64
+        if b0 >= 32u8 && b0 <= 246u8 {
+            if n >= MAX_CFF_STACK { fail TtfError.InvalidGlyph }
+            args[n] = (b0.to_i32() - 139).to_f64()
+            n += 1u64
+            continue
+        }
+        if b0 >= 247u8 && b0 <= 250u8 {
+            if pos >= span.end || n >= MAX_CFF_STACK { fail TtfError.Truncated }
+            let b1 = b[pos].to_i32()
+            pos += 1u64
+            args[n] = ((b0.to_i32() - 247) * 256 + b1 + 108).to_f64()
+            n += 1u64
+            continue
+        }
+        if b0 >= 251u8 && b0 <= 254u8 {
+            if pos >= span.end || n >= MAX_CFF_STACK { fail TtfError.Truncated }
+            let b1 = b[pos].to_i32()
+            pos += 1u64
+            args[n] = (-(b0.to_i32() - 251) * 256 - b1 - 108).to_f64()
+            n += 1u64
+            continue
+        }
+        if b0 == 28u8 {
+            if pos + 2u64 > span.end || n >= MAX_CFF_STACK { fail TtfError.Truncated }
+            args[n] = cff_i16_be(b, pos)?.to_f64()
+            pos += 2u64
+            n += 1u64
+            continue
+        }
+        if b0 == 29u8 {
+            if pos + 4u64 > span.end || n >= MAX_CFF_STACK { fail TtfError.Truncated }
+            args[n] = cff_i32_be(b, pos)?.to_f64()
+            pos += 4u64
+            n += 1u64
+            continue
+        }
+        if b0 == 30u8 {
+            if n >= MAX_CFF_STACK { fail TtfError.InvalidGlyph }
+            let pair = cff_decode_bcd_real(b, mut pos, span.end)?
+            args[n] = pair.0
+            pos = pair.1
+            n += 1u64
+            continue
+        }
+        if b0 == 12u8 {
+            if pos >= span.end { fail TtfError.Truncated }
+            let op2 = b[pos]
+            pos += 1u64
+            if op2 == 6u8 {
+                // CharstringType: only Type 2 (2) supported.
+                if n != 1u64 || args[0] != 2.0 { fail TtfError.UnsupportedFormat }
+            } else if op2 == 7u8 {
+                // FontMatrix: scale by head.unitsPerEm so CID FDArray `[0.001 0 0 0.001 0 0]` works cleanly.
+                if n != 6u64 { fail TtfError.InvalidGlyph }
+                let ma = args[0] * upm
+                let mb = args[1] * upm
+                let mc = args[2] * upm
+                let md = args[3] * upm
+                let me = args[4] * upm
+                let mf = args[5] * upm
+                let det = ma * md - mb * mc
+                if !std.f64.is_finite(det) || std.f64.abs(det) < 1e-12 ||
+                    !std.f64.is_finite(me) || !std.f64.is_finite(mf) {
+                    fail TtfError.UnsupportedFormat
+                }
+                d.has_matrix = true
+                d.matrix = CffMatrix { a: ma, b: mb, c: mc, d: md, e: me, f: mf }
+            } else if op2 == 30u8 {
+                d.is_cid = true
+            } else if op2 == 36u8 {
+                if n != 1u64 { fail TtfError.InvalidGlyph }
+                d.fd_array = cff_dict_uint(args[0])?
+            } else if op2 == 37u8 {
+                if n != 1u64 { fail TtfError.InvalidGlyph }
+                d.fd_select = cff_dict_uint(args[0])?
+            }
+        } else if b0 == 17u8 {
+            if n != 1u64 { fail TtfError.InvalidGlyph }
+            d.charstrings = cff_dict_uint(args[0])?
+        } else if b0 == 18u8 {
+            if n != 2u64 { fail TtfError.InvalidGlyph }
+            d.private_size = cff_dict_uint(args[0])?
+            d.private_off = cff_dict_uint(args[1])?
+        } else if b0 == 19u8 {
+            if n != 1u64 { fail TtfError.InvalidGlyph }
+            d.subrs_rel = cff_dict_uint(args[0])?
+        }
+        n = 0u64
+    }
+    if n != 0u64 { fail TtfError.InvalidGlyph }
+    d
+}
+
+priv fn cff_parse_locals(b: [u8], d: CffDict, upm: f64, base_matrix: CffMatrix) -> CffIndex fails { TtfError } {
+    if d.private_size == 0u64 {
+        return CffIndex {}
+    }
+    if d.private_off > b.len() || d.private_size > b.len() - d.private_off {
+        fail TtfError.Truncated
+    }
+    let pd = cff_parse_dict(b, CffSpan { start: d.private_off, end: d.private_off + d.private_size }, upm, base_matrix)?
+    if pd.subrs_rel == 0u64 {
+        return CffIndex {}
+    }
+    if pd.subrs_rel > b.len() - d.private_off {
+        fail TtfError.Truncated
+    }
+    cff_read_index(b, d.private_off + pd.subrs_rel)?
+}
+
+priv fn cff_parse_font(bytes: [u8], cff_table: TtfTable, num_glyphs: u16, units_per_em: u16) -> CffFont fails { TtfError } {
+    if bytes.len() > MAX_CFF_BYTES || cff_table.length < 4u64 ||
+        cff_table.offset > bytes.len() || cff_table.length > bytes.len() - cff_table.offset {
+        fail TtfError.Truncated
+    }
+    let cff = bytes[cff_table.offset..(cff_table.offset + cff_table.length)]
+    let major = cff[0]
+    let hdr_size = cff[2].to_u64()
+    let off_size = cff[3].to_u64()
+    if major != 1u8 || hdr_size < 4u64 || hdr_size > cff.len() || off_size < 1u64 || off_size > 4u64 {
+        fail TtfError.UnsupportedFormat
+    }
+    let upm = if units_per_em == 0u16 { 1000.0 } else { units_per_em.to_f64() }
+    let def_matrix = CffMatrix.default_for_upm(upm)
+    let names = cff_read_index(cff, hdr_size)?
+    let top_dicts = cff_read_index(cff, names.end_pos)?
+    if names.count != 1u64 || top_dicts.count != 1u64 { fail TtfError.UnsupportedFormat }
+    let top_span = cff_index_item(cff, top_dicts, 0u64)?
+    let top = cff_parse_dict(cff, top_span, upm, def_matrix)?
+    let strings = cff_read_index(cff, top_dicts.end_pos)?
+    let globals = cff_read_index(cff, strings.end_pos)?
+    if top.charstrings < globals.end_pos || top.charstrings >= cff.len() {
+        fail TtfError.Truncated
+    }
+    let charstrings = cff_read_index(cff, top.charstrings)?
+    if charstrings.count != num_glyphs.to_u64() {
+        fail TtfError.InvalidGlyph
+    }
+    let locals: Vec<CffIndex> = []
+    let matrices: Vec<CffMatrix> = []
+    let base_m = if top.has_matrix { top.matrix } else { def_matrix }
+    if top.fd_array == 0u64 && top.fd_select == 0u64 {
+        locals.push(cff_parse_locals(cff, top, upm, base_m)?)
+        matrices.push(base_m)
+    } else {
+        if top.fd_array == 0u64 || top.fd_select == 0u64 || top.fd_array >= cff.len() || top.fd_select >= cff.len() {
+            fail TtfError.InvalidGlyph
+        }
+        let fda = cff_read_index(cff, top.fd_array)?
+        if fda.count == 0u64 || fda.count > MAX_CFF_FDS { fail TtfError.InvalidGlyph }
+        for i in 0..fda.count {
+            let fspan = cff_index_item(cff, fda, i)?
+            // Pass real `upm` into FDArray Font DICTs so `[0.001 0 0 0.001 0 0]` validates cleanly.
+            let fd = cff_parse_dict(cff, fspan, upm, base_m)?
+            let fm = if fd.has_matrix { fd.matrix } else { base_m }
+            locals.push(cff_parse_locals(cff, fd, upm, fm)?)
+            matrices.push(fm)
+        }
+        let sel_fmt = cff_u8(cff, top.fd_select)?
+        if sel_fmt == 0u64.to_u8() {
+            if top.fd_select + 1u64 + num_glyphs.to_u64() > cff.len() {
+                fail TtfError.Truncated
+            }
+        } else if sel_fmt == 3u8 {
+            let n_ranges = cff_u16_be(cff, top.fd_select + 1u64)?.to_u64()
+            if n_ranges == 0u64 || top.fd_select + 3u64 + n_ranges * 3u64 + 2u64 > cff.len() {
+                fail TtfError.Truncated
+            }
+            let first0 = cff_u16_be(cff, top.fd_select + 3u64)?.to_u64()
+            let sentinel = cff_u16_be(cff, top.fd_select + 3u64 + n_ranges * 3u64)?.to_u64()
+            if first0 != 0u64 || sentinel != num_glyphs.to_u64() { fail TtfError.InvalidGlyph }
+            for ri in 0..n_ranges {
+                let rp = top.fd_select + 3u64 + ri * 3u64
+                let a = cff_u16_be(cff, rp)?.to_u64()
+                let b_next = cff_u16_be(cff, rp + 3u64)?.to_u64()
+                let fd_i = cff[rp + 2u64].to_u64()
+                if a >= b_next || fd_i >= fda.count { fail TtfError.InvalidGlyph }
+            }
+        } else {
+            fail TtfError.UnsupportedFormat
+        }
+    }
+    CffFont {
+        cff_off: cff_table.offset,
+        cff_len: cff_table.length,
+        globals,
+        charstrings,
+        fd_select: top.fd_select,
+        is_cid: top.is_cid || top.fd_array != 0u64,
+        locals,
+        matrices,
+    }
+}
+
+priv fn cff_select_fd(cff: [u8], font: CffFont, gid: u16) -> u64 fails { TtfError } {
+    if !font.is_cid || font.locals.len() <= 1u64 { return 0u64 }
+    let g = gid.to_u64()
+    let fmt = cff_u8(cff, font.fd_select)?
+    if fmt == 0u8 {
+        let fd = cff_u8(cff, font.fd_select + 1u64 + g)?.to_u64()
+        if fd >= font.locals.len() { fail TtfError.InvalidGlyph }
+        return fd
+    }
+    let n_ranges = cff_u16_be(cff, font.fd_select + 1u64)?.to_u64()
+    let lo: u64 = 0u64
+    let hi: u64 = n_ranges
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let rp = font.fd_select + 3u64 + mid * 3u64
+        let first = cff_u16_be(cff, rp)?.to_u64()
+        let next = cff_u16_be(cff, rp + 3u64)?.to_u64()
+        if g < first {
+            hi = mid
+        } else if g >= next {
+            lo = mid + 1u64
+        } else {
+            let fd = cff[rp + 2u64].to_u64()
+            if fd >= font.locals.len() { fail TtfError.InvalidGlyph }
+            return fd
+        }
+    }
+    fail TtfError.InvalidGlyph
+}
+
+priv struct Type2State {
+    stack: [f64; 48]
+    sp: u64 = 0u64
+    cx: f64 = 0.0
+    cy: f64 = 0.0
+    sx: f64 = 0.0
+    sy: f64 = 0.0
+    has_open: bool = false
+    got_width: bool = false
+    hints: u64 = 0u64
+    steps: u64 = 0u64
+    scale: f32 = 1.0f32
+    matrix: CffMatrix = CffMatrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+}
+
+priv fn t2_map(st: Type2State, x: f64, y: f64) -> (f32, f32) {
+    let p = st.matrix.apply(x, y)
+    ((p.0 * st.scale.to_f64()).to_f32(), (-p.1 * st.scale.to_f64()).to_f32())
+}
+
+priv fn t2_line_to(mut st: Type2State, nx: f64, ny: f64, mut edges: Vec<Edge>) {
+    if edges.len() >= MAX_GLYPH_EDGES { st.cx = nx; st.cy = ny; return }
+    let p0 = t2_map(st, st.cx, st.cy)
+    let p1 = t2_map(st, nx, ny)
+    if p0.0 != p1.0 || p0.1 != p1.1 {
+        edges.push(Edge { x0: p0.0, y0: p0.1, x1: p1.0, y1: p1.1 })
+    }
+    st.cx = nx
+    st.cy = ny
+}
+
+priv fn t2_close(mut st: Type2State, mut edges: Vec<Edge>) {
+    if st.has_open {
+        t2_line_to(mut st, st.sx, st.sy, mut edges)
+        st.has_open = false
+    }
+}
+
+priv fn t2_move_to(mut st: Type2State, nx: f64, ny: f64, mut edges: Vec<Edge>) {
+    t2_close(mut st, mut edges)
+    st.cx = nx
+    st.cy = ny
+    st.sx = nx
+    st.sy = ny
+    st.has_open = true
+}
+
+priv fn t2_emit_cubic_flat(
+    x0: f32, y0: f32,
+    x1: f32, y1: f32,
+    x2: f32, y2: f32,
+    x3: f32, y3: f32,
+    depth: u32,
+    mut edges: Vec<Edge>,
+) {
+    if edges.len() >= MAX_GLYPH_EDGES { return }
+    let dx = x3 - x0
+    let dy = y3 - y0
+    let d1 = std.f32.abs((x1 - x3) * dy - (y1 - y3) * dx)
+    let d2 = std.f32.abs((x2 - x3) * dy - (y2 - y3) * dx)
+    let len_sq = dx * dx + dy * dy
+    let tol = 0.25f32
+    let err = std.f32.max(d1, d2)
+    if depth >= MAX_CFF_CUBIC_DEPTH || err * err <= tol * tol * std.f32.max(len_sq, 1.0f32) {
+        if x0 != x3 || y0 != y3 {
+            edges.push(Edge { x0, y0, x1: x3, y1: y3 })
+        }
+        return
+    }
+    let m01x = (x0 + x1) * 0.5f32; let m01y = (y0 + y1) * 0.5f32
+    let m12x = (x1 + x2) * 0.5f32; let m12y = (y1 + y2) * 0.5f32
+    let m23x = (x2 + x3) * 0.5f32; let m23y = (y2 + y3) * 0.5f32
+    let m012x = (m01x + m12x) * 0.5f32; let m012y = (m01y + m12y) * 0.5f32
+    let m123x = (m12x + m23x) * 0.5f32; let m123y = (m12y + m23y) * 0.5f32
+    let midx = (m012x + m123x) * 0.5f32; let midy = (m012y + m123y) * 0.5f32
+    t2_emit_cubic_flat(x0, y0, m01x, m01y, m012x, m012y, midx, midy, depth + 1u32, mut edges)
+    t2_emit_cubic_flat(midx, midy, m123x, m123y, m23x, m23y, x3, y3, depth + 1u32, mut edges)
+}
+
+priv fn t2_curve_rel(
+    mut st: Type2State,
+    dx1: f64, dy1: f64,
+    dx2: f64, dy2: f64,
+    dx3: f64, dy3: f64,
+    mut edges: Vec<Edge>,
+) {
+    let x1 = st.cx + dx1; let y1 = st.cy + dy1
+    let x2 = x1 + dx2; let y2 = y1 + dy2
+    let x3 = x2 + dx3; let y3 = y2 + dy3
+    let p0 = t2_map(st, st.cx, st.cy)
+    let p1 = t2_map(st, x1, y1)
+    let p2 = t2_map(st, x2, y2)
+    let p3 = t2_map(st, x3, y3)
+    t2_emit_cubic_flat(p0.0, p0.1, p1.0, p1.1, p2.0, p2.1, p3.0, p3.1, 0u32, mut edges)
+    st.cx = x3
+    st.cy = y3
+}
+
+priv fn t2_shift_width(mut st: Type2State, base_args: u64) -> u64 {
+    if !st.got_width {
+        st.got_width = true
+        if st.sp > base_args && ((st.sp - base_args) & 1u64) == 1u64 {
+            return 1u64
+        }
+    }
+    0u64
+}
+
+priv fn t2_exec(
+    cff: [u8],
+    span: CffSpan,
+    globals: CffIndex,
+    locals: CffIndex,
+    depth: u64,
+    mut st: Type2State,
+    mut edges: Vec<Edge>,
+) -> bool fails { TtfError } {
+    if depth > MAX_CFF_CALL_DEPTH { fail TtfError.InvalidGlyph }
+    let pos = span.start
+    while pos < span.end {
+        st.steps += 1u64
+        if st.steps > MAX_CFF_STEPS { fail TtfError.InvalidGlyph }
+        let b0 = cff[pos]
+        pos += 1u64
+        if b0 >= 32u8 && b0 <= 246u8 {
+            if st.sp >= MAX_CFF_STACK { fail TtfError.InvalidGlyph }
+            st.stack[st.sp] = (b0.to_i32() - 139).to_f64()
+            st.sp += 1u64
+            continue
+        }
+        if b0 >= 247u8 && b0 <= 250u8 {
+            if pos >= span.end || st.sp >= MAX_CFF_STACK { fail TtfError.Truncated }
+            let b1 = cff[pos].to_i32()
+            pos += 1u64
+            st.stack[st.sp] = ((b0.to_i32() - 247) * 256 + b1 + 108).to_f64()
+            st.sp += 1u64
+            continue
+        }
+        if b0 >= 251u8 && b0 <= 254u8 {
+            if pos >= span.end || st.sp >= MAX_CFF_STACK { fail TtfError.Truncated }
+            let b1 = cff[pos].to_i32()
+            pos += 1u64
+            st.stack[st.sp] = (-(b0.to_i32() - 251) * 256 - b1 - 108).to_f64()
+            st.sp += 1u64
+            continue
+        }
+        if b0 == 28u8 {
+            if pos + 2u64 > span.end || st.sp >= MAX_CFF_STACK { fail TtfError.Truncated }
+            st.stack[st.sp] = cff_i16_be(cff, pos)?.to_f64()
+            pos += 2u64
+            st.sp += 1u64
+            continue
+        }
+        if b0 == 255u8 {
+            if pos + 4u64 > span.end || st.sp >= MAX_CFF_STACK { fail TtfError.Truncated }
+            st.stack[st.sp] = cff_i32_be(cff, pos)?.to_f64() / 65536.0
+            pos += 4u64
+            st.sp += 1u64
+            continue
+        }
+        if b0 == 1u8 || b0 == 3u8 || b0 == 18u8 || b0 == 23u8 {
+            // hstem / vstem / hstemhm / vstemhm
+            let i0 = t2_shift_width(mut st, 0u64)
+            let pairs = (st.sp - i0) / 2u64
+            st.hints += pairs
+            if st.hints > MAX_CFF_HINTS { fail TtfError.InvalidGlyph }
+            st.sp = 0u64
+        } else if b0 == 19u8 || b0 == 20u8 {
+            // hintmask / cntrmask
+            if st.sp > 0u64 {
+                let i0 = t2_shift_width(mut st, 0u64)
+                st.hints += (st.sp - i0) / 2u64
+                if st.hints > MAX_CFF_HINTS { fail TtfError.InvalidGlyph }
+                st.sp = 0u64
+            }
+            let mask_bytes = (st.hints + 7u64) / 8u64
+            if pos + mask_bytes > span.end { fail TtfError.Truncated }
+            pos += mask_bytes
+        } else if b0 == 21u8 {
+            // rmoveto
+            let i0 = t2_shift_width(mut st, 2u64)
+            if st.sp < i0 + 2u64 { fail TtfError.InvalidGlyph }
+            t2_move_to(mut st, st.cx + st.stack[i0], st.cy + st.stack[i0 + 1u64], mut edges)
+            st.sp = 0u64
+        } else if b0 == 22u8 {
+            // hmoveto
+            let i0 = t2_shift_width(mut st, 1u64)
+            if st.sp < i0 + 1u64 { fail TtfError.InvalidGlyph }
+            t2_move_to(mut st, st.cx + st.stack[i0], st.cy, mut edges)
+            st.sp = 0u64
+        } else if b0 == 4u8 {
+            // vmoveto
+            let i0 = t2_shift_width(mut st, 1u64)
+            if st.sp < i0 + 1u64 { fail TtfError.InvalidGlyph }
+            t2_move_to(mut st, st.cx, st.cy + st.stack[i0], mut edges)
+            st.sp = 0u64
+        } else if b0 == 5u8 {
+            // rlineto
+            if st.sp < 2u64 || (st.sp & 1u64) != 0u64 { fail TtfError.InvalidGlyph }
+            let k: u64 = 0u64
+            while k + 1u64 < st.sp {
+                t2_line_to(mut st, st.cx + st.stack[k], st.cy + st.stack[k + 1u64], mut edges)
+                k += 2u64
+            }
+            st.sp = 0u64
+        } else if b0 == 6u8 || b0 == 7u8 {
+            // hlineto / vlineto
+            let horiz = b0 == 6u8
+            for k in 0..st.sp {
+                if horiz {
+                    t2_line_to(mut st, st.cx + st.stack[k], st.cy, mut edges)
+                } else {
+                    t2_line_to(mut st, st.cx, st.cy + st.stack[k], mut edges)
+                }
+                horiz = !horiz
+            }
+            st.sp = 0u64
+        } else if b0 == 8u8 {
+            // rrcurveto
+            if st.sp < 6u64 || (st.sp % 6u64) != 0u64 { fail TtfError.InvalidGlyph }
+            let k: u64 = 0u64
+            while k + 5u64 < st.sp {
+                t2_curve_rel(mut st, st.stack[k], st.stack[k + 1u64], st.stack[k + 2u64], st.stack[k + 3u64], st.stack[k + 4u64], st.stack[k + 5u64], mut edges)
+                k += 6u64
+            }
+            st.sp = 0u64
+        } else if b0 == 24u8 {
+            // rcurveline
+            if st.sp < 8u64 || ((st.sp - 2u64) % 6u64) != 0u64 { fail TtfError.InvalidGlyph }
+            let k: u64 = 0u64
+            while k + 7u64 < st.sp {
+                t2_curve_rel(mut st, st.stack[k], st.stack[k + 1u64], st.stack[k + 2u64], st.stack[k + 3u64], st.stack[k + 4u64], st.stack[k + 5u64], mut edges)
+                k += 6u64
+            }
+            t2_line_to(mut st, st.cx + st.stack[k], st.cy + st.stack[k + 1u64], mut edges)
+            st.sp = 0u64
+        } else if b0 == 25u8 {
+            // rlinecurve
+            if st.sp < 8u64 || ((st.sp - 6u64) % 2u64) != 0u64 { fail TtfError.InvalidGlyph }
+            let line_end = st.sp - 6u64
+            let k: u64 = 0u64
+            while k + 1u64 < line_end {
+                t2_line_to(mut st, st.cx + st.stack[k], st.cy + st.stack[k + 1u64], mut edges)
+                k += 2u64
+            }
+            t2_curve_rel(mut st, st.stack[k], st.stack[k + 1u64], st.stack[k + 2u64], st.stack[k + 3u64], st.stack[k + 4u64], st.stack[k + 5u64], mut edges)
+            st.sp = 0u64
+        } else if b0 == 26u8 {
+            // vvcurveto
+            let k: u64 = 0u64
+            let first_dx: f64 = 0.0
+            if (st.sp % 4u64) == 1u64 {
+                first_dx = st.stack[0]
+                k = 1u64
+            }
+            if st.sp < k + 4u64 || ((st.sp - k) % 4u64) != 0u64 { fail TtfError.InvalidGlyph }
+            while k + 3u64 < st.sp {
+                let dx1 = first_dx
+                first_dx = 0.0
+                t2_curve_rel(mut st, dx1, st.stack[k], st.stack[k + 1u64], st.stack[k + 2u64], 0.0, st.stack[k + 3u64], mut edges)
+                k += 4u64
+            }
+            st.sp = 0u64
+        } else if b0 == 27u8 {
+            // hhcurveto
+            let k: u64 = 0u64
+            let first_dy: f64 = 0.0
+            if (st.sp % 4u64) == 1u64 {
+                first_dy = st.stack[0]
+                k = 1u64
+            }
+            if st.sp < k + 4u64 || ((st.sp - k) % 4u64) != 0u64 { fail TtfError.InvalidGlyph }
+            while k + 3u64 < st.sp {
+                let dy1 = first_dy
+                first_dy = 0.0
+                t2_curve_rel(mut st, st.stack[k], dy1, st.stack[k + 1u64], st.stack[k + 2u64], st.stack[k + 3u64], 0.0, mut edges)
+                k += 4u64
+            }
+            st.sp = 0u64
+        } else if b0 == 30u8 || b0 == 31u8 {
+            // vhcurveto / hvcurveto
+            let vert = b0 == 30u8
+            let k: u64 = 0u64
+            while k + 3u64 < st.sp {
+                let rem = st.sp - k
+                let last_extra: f64 = if rem == 5u64 { st.stack[k + 4u64] } else { 0.0 }
+                if vert {
+                    t2_curve_rel(mut st, 0.0, st.stack[k], st.stack[k + 1u64], st.stack[k + 2u64], st.stack[k + 3u64], last_extra, mut edges)
+                } else {
+                    t2_curve_rel(mut st, st.stack[k], 0.0, st.stack[k + 1u64], st.stack[k + 2u64], last_extra, st.stack[k + 3u64], mut edges)
+                }
+                k += if rem == 5u64 { 5u64 } else { 4u64 }
+                vert = !vert
+            }
+            if k != st.sp { fail TtfError.InvalidGlyph }
+            st.sp = 0u64
+        } else if b0 == 10u8 || b0 == 29u8 {
+            // callsubr / callgsubr
+            if st.sp == 0u64 { fail TtfError.InvalidGlyph }
+            st.sp -= 1u64
+            let idx_table = if b0 == 10u8 { locals } else { globals }
+            let raw_idx = st.stack[st.sp].to_i64()
+            let subr_i = raw_idx + cff_subr_bias(idx_table.count)
+            if subr_i < 0i64 || subr_i.to_u64() >= idx_table.count { fail TtfError.InvalidGlyph }
+            let sub_span = cff_index_item(cff, idx_table, subr_i.to_u64())?
+            let ended = t2_exec(cff, sub_span, globals, locals, depth + 1u64, mut st, mut edges)?
+            if ended { return true }
+        } else if b0 == 11u8 {
+            return false
+        } else if b0 == 14u8 {
+            // endchar (seac deprecated/omitted)
+            t2_close(mut st, mut edges)
+            st.sp = 0u64
+            return true
+        } else if b0 == 12u8 {
+            if pos >= span.end { fail TtfError.Truncated }
+            let op2 = cff[pos]
+            pos += 1u64
+            if op2 == 34u8 {
+                // hflex
+                if st.sp < 7u64 { fail TtfError.InvalidGlyph }
+                let dx1 = st.stack[0]; let dx2 = st.stack[1]; let dy2 = st.stack[2]
+                let dx3 = st.stack[3]; let dx4 = st.stack[4]; let dx5 = st.stack[5]; let dx6 = st.stack[6]
+                t2_curve_rel(mut st, dx1, 0.0, dx2, dy2, dx3, 0.0, mut edges)
+                t2_curve_rel(mut st, dx4, 0.0, dx5, -dy2, dx6, 0.0, mut edges)
+                st.sp = 0u64
+            } else if op2 == 35u8 {
+                // flex
+                if st.sp < 13u64 { fail TtfError.InvalidGlyph }
+                t2_curve_rel(mut st, st.stack[0], st.stack[1], st.stack[2], st.stack[3], st.stack[4], st.stack[5], mut edges)
+                t2_curve_rel(mut st, st.stack[6], st.stack[7], st.stack[8], st.stack[9], st.stack[10], st.stack[11], mut edges)
+                st.sp = 0u64
+            } else if op2 == 36u8 {
+                // hflex1
+                if st.sp < 9u64 { fail TtfError.InvalidGlyph }
+                let dx1 = st.stack[0]; let dy1 = st.stack[1]
+                let dx2 = st.stack[2]; let dy2 = st.stack[3]
+                let dx3 = st.stack[4]; let dx4 = st.stack[5]
+                let dx5 = st.stack[6]; let dy5 = st.stack[7]
+                let dx6 = st.stack[8]
+                let dy6 = -(dy1 + dy2 + dy5)
+                t2_curve_rel(mut st, dx1, dy1, dx2, dy2, dx3, 0.0, mut edges)
+                t2_curve_rel(mut st, dx4, 0.0, dx5, dy5, dx6, dy6, mut edges)
+                st.sp = 0u64
+            } else if op2 == 37u8 {
+                // flex1
+                if st.sp < 11u64 { fail TtfError.InvalidGlyph }
+                let dx1 = st.stack[0]; let dy1 = st.stack[1]
+                let dx2 = st.stack[2]; let dy2 = st.stack[3]
+                let dx3 = st.stack[4]; let dy3 = st.stack[5]
+                let dx4 = st.stack[6]; let dy4 = st.stack[7]
+                let dx5 = st.stack[8]; let dy5 = st.stack[9]
+                let d6 = st.stack[10]
+                let sx_d = dx1 + dx2 + dx3 + dx4 + dx5
+                let sy_d = dy1 + dy2 + dy3 + dy4 + dy5
+                let dx6 = if std.f64.abs(sx_d) > std.f64.abs(sy_d) { d6 } else { -sx_d }
+                let dy6 = if std.f64.abs(sx_d) > std.f64.abs(sy_d) { -sy_d } else { d6 }
+                t2_curve_rel(mut st, dx1, dy1, dx2, dy2, dx3, dy3, mut edges)
+                t2_curve_rel(mut st, dx4, dy4, dx5, dy5, dx6, dy6, mut edges)
+                st.sp = 0u64
+            } else {
+                fail TtfError.UnsupportedFormat
+            }
+        } else {
+            fail TtfError.UnsupportedFormat
+        }
+    }
+    false
+}
+
+priv fn cff_collect_glyph_edges(
+    bytes: [u8],
+    font: CffFont,
+    gid: u16,
+    scale: f32,
+    mut edges: Vec<Edge>,
+) -> () fails { TtfError } {
+    if gid.to_u64() >= font.charstrings.count { fail TtfError.InvalidGlyph }
+    let cff = bytes[font.cff_off..(font.cff_off + font.cff_len)]
+    let fd_i = cff_select_fd(cff, font, gid)?
+    let span = cff_index_item(cff, font.charstrings, gid.to_u64())?
+    let st = Type2State {
+        stack: [0.0f64; 48],
+        scale,
+        matrix: font.matrices[fd_i],
+    }
+    let _ = t2_exec(cff, span, font.globals, font.locals[fd_i], 0u64, mut st, mut edges)?
+    t2_close(mut st, mut edges)
+}
