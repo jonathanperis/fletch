@@ -452,3 +452,18 @@
 
 ## M74 — Release `v0.1.0-beta.3` & Round 5 Handback *(Done)*
 - Bumped all 7 `pkg/*/package.blood` manifests to `0.1.0-beta.3`, verified site Wasm32 (`691,360 B` / `194,702 B` / `420,881 B` Linux `clang 18`, `0` imports), synced `CHANGELOG.md`, `README.md`, `docs/BENCHMARKS.md`, and `site/`, published `v0.1.0-beta.3` tag/release, and delivered the Round 5 adversarial review handback.
+
+## M75 — Round 5 Web/Native Fixes & Portable `std.simd` Kernels *(Done)*
+- Closed SMW Round 5 (`R5-01` W3C gamepad mapping/triggers, `R5-02` fallback `ev.button`, `R5-03` CPU-hybrid `GpuCanvas` `draw_shader_texture_depth`, `R4-06` `DXGI_STATUS_OCCLUDED`, Linux/macOS focus-loss rumble stops, `mountFletchWeb` slots `0..3`, `touchEmulatesMouse`). Added portable `std.simd` framebuffer/audio kernels (`#60` `fb_blend_span_alpha_simd` `45/0`, `#61` `audio_mix_accumulate_simd` `9/0`), triple-box prefix-sum blur (`BlurScratch`), and reusable `PngEncoder`.
+
+## M76 — Typography Leap: Analytic Scanline, GPOS Format 2, TTC & CFF1/Type 2 `.otf` *(Done)*
+- Replaced `4×4` glyph raycast with exact analytic trapezoidal scanline integrator (`GlyphRasterScratch`, kernel `#62` `glyph_scanline_accumulate_band` `4/0`), binary search `cmap`/kerning, GPOS PairPos Format 2 + Lookup Type 9 `ExtensionPos` (`'DFLT'`/`'latn'`), composite point-anchor matching + `SCALED_COMPONENT_OFFSET`, bounded `.ttc` extraction, and pure-Blood CFF1/Type 2 `.otf` (`pkg/fletch/cff.blood`, `caps: []`).
+
+## M77 — Pure-Blood `Path2D` Analytic Vector Paths & Joined Strokes *(Done)*
+- Added `pkg/fletch/path2d.blood` (`caps: []`) with affine-invariant elliptical `Arc` diagonalization, Citardauq `tight_bounds`, negative `round_rect` normalization, atomic `transform`, `PathScratch`, adaptive flattening, dashing, joined strokes (kernel `#63` `path2d_tessellate_stroke_quads` `25/0`), `NonZero`/`EvenOdd` slab fills, GPU `draw_path_fill`/`draw_path_stroke`, CPU analytic AA (`fill_path_aa`/`stroke_path_aa`), and `shapes.blood` joined stroke helpers.
+
+## M78 — Adversarial Review #22, Remediations & Benchmarks *(Done)*
+- Audited `b8516ec..HEAD` across 4 axes in [ADVERSARIAL-REVIEW-M78.md](ADVERSARIAL-REVIEW-M78.md) (`0 P0`, `12 P1`, `20 P2`, `26 P3/nits`), remediated all P1 and targeted P2/P3 findings (incl. exact `glyph_edge_left_area`, CFF Wang flatness, `Path2D` coverage/dash/clip guards, strict `gp.mapping === "standard"`, invalid `ev.button` ignore, `DXGI_PRESENT_TEST` backoff, Linux rumble `EAGAIN` retry), recorded AMD EPYC `--release` benchmarks in `docs/BENCHMARKS.md` Section 6, and verified `63/63` proofs, `65/65` properties, `34+1+1` Linux ASan, and `9/9` real-asset `round4_probe`.
+
+## M79 — Release `v0.1.0-beta.4` & Round 6 Handback *(Done)*
+- Bumped all 7 `pkg/*/package.blood` manifests to `0.1.0-beta.4`, rebuilt site Wasm32 (`691,591 B` / `194,702 B` / `420,881 B` Linux `clang 18`, `0` imports), synced `CHANGELOG.md`, `README.md`, `docs/BENCHMARKS.md`, and `site/`, merged via PR with 8/8 CI + CodeQL, verified live GitHub Pages and Mac Mini Chrome 159 CDP, published `v0.1.0-beta.4` tag/release, and delivered the Round 6 handback.

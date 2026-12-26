@@ -95,7 +95,7 @@ export const WASM_METRICS = {
 
 export const SITE_META = {
   name: 'Fletch',
-  version: 'v0.1.0-beta.3',
+  version: 'v0.1.0-beta.4',
   bloodVersion: '0.0.22',
   repoUrl: 'https://github.com/jonathanperis/fletch',
   releasesUrl: 'https://github.com/jonathanperis/fletch/releases',
@@ -105,9 +105,9 @@ export const SITE_META = {
   authorGithub: 'https://github.com/jonathanperis',
   bmcUrl: 'https://buymeacoffee.com/jonathanperis',
   pixKey: '19362f78-50ac-49fc-ad02-a67527d15e5a',
-  testCount: 281,
-  propertyCount: 63,
-  proofCount: 59,
+  testCount: 267,
+  propertyCount: 65,
+  proofCount: 63,
   workloadCount: 44,
   sectionCount: 40,
 } as const;
@@ -498,6 +498,10 @@ export const PROVED_KERNELS: ProvedKernel[] = [
   { fn: 'fletch.meshopt_reconstruct_vertex_plane', module: 'meshopt.blood', proved: 8, category: 'Rendering & Anim', note: 'EXT_meshopt vertex plane decode' },
   { fn: 'fletch.srgb_rgba8_to_linear_batch', module: 'textures.blood', proved: 18, category: 'Rendering & Anim', note: 'sRGB-to-linear batch decode' },
   { fn: 'fletch.audio_apply_bus_gain_ramp_stereo', module: 'audio.blood', proved: 9, category: 'Rendering & Anim', note: 'stereo bus gain ramp kernel' },
+  { fn: 'fletch.fb_blend_span_alpha_simd', module: 'software.blood', proved: 45, category: 'Rendering & Anim', note: 'portable SIMD alpha span blend' },
+  { fn: 'fletch.audio_mix_accumulate_simd', module: 'audio.blood', proved: 9, category: 'Rendering & Anim', note: 'portable SIMD stereo mix accumulate' },
+  { fn: 'fletch.glyph_scanline_accumulate_band', module: 'ttf.blood', proved: 4, category: 'Rendering & Anim', note: 'analytic glyph scanline band' },
+  { fn: 'fletch.path2d_tessellate_stroke_quads', module: 'path2d.blood', proved: 25, category: 'Rendering & Anim', note: 'joined Path2D stroke quads' },
 ];
 
 export const PROOF_SAMPLE = {
@@ -507,7 +511,7 @@ export const PROOF_SAMPLE = {
 43 proved, 0 checked (100.0% loop-proved)
 
 # CI strict gate across ubuntu-24.04 · macos-15 · windows-2022:
-grep -Eq '(^|[^0-9])0 checked([^0-9]|$)'   # 59 / 59 kernels pass`,
+grep -Eq '(^|[^0-9])0 checked([^0-9]|$)'   # 63 / 63 kernels pass`,
 } as const;
 
 export const BACKEND_TARGETS: BackendTarget[] = [
@@ -647,12 +651,12 @@ export const WASM_DEMOS: WasmDemo[] = [
 ];
 
 export const DOCS_NAV: DocNavEntry[] = [
-  { slug: '', title: 'Getting Started', section: 'Start', order: 1, shortDesc: 'Install Blood 0.0.22, add v0.1.0-beta.3, run tests, and render your first headless or native frame.' },
+  { slug: '', title: 'Getting Started', section: 'Start', order: 1, shortDesc: 'Install Blood 0.0.22, add v0.1.0-beta.4, run tests, and render your first headless or native frame.' },
   { slug: 'architecture', title: 'Architecture & Effects', section: 'Start', order: 2, shortDesc: 'caps: [] core boundary, service/layer/provide, generational handles, and 400B PBR ABI.' },
-  { slug: 'rendering', title: 'Rendering & Shaders', section: 'Core Engine', order: 3, shortDesc: '2D batcher, retained GpuMeshId, in-place updates, sRGB/Linear color, RenderState3D, anisotropy, custom 3D WGSL shaders, HDR RGBA16F & Depth32F, GGX/clearcoat/SSS PBR, fog, CSM/PCSS, 16 lights, 15 PostFX passes, KTX2/meshopt, Studio UI kit, models, LOD, and fonts.' },
+  { slug: 'rendering', title: 'Rendering & Shaders', section: 'Core Engine', order: 3, shortDesc: '2D batcher, SIMD software rasterizer, Path2D analytic vector paths, retained GpuMeshId, sRGB/Linear color, RenderState3D, custom 3D WGSL shaders, HDR RGBA16F & Depth32F, GGX/clearcoat/SSS PBR, fog, CSM/PCSS, 16 lights, 15 PostFX passes, KTX2/meshopt, Studio UI kit, models, LOD, and TTF/OTF/TTC fonts.' },
   { slug: 'simulation', title: 'Simulation & Physics', section: 'Core Engine', order: 4, shortDesc: 'FixedStepLoop, world_synergy unified step_with_collision, CollisionWorld2D/3D, PhysicsWorld2D/3D (GJK+EPA), Ragdoll3D, Cloth3D & IK.' },
   { slug: 'world-ai', title: 'World, Terrain & AI', section: 'Core Engine', order: 5, shortDesc: 'TerrainField DDA, decals, prop scatter, TileMap2D, GridAStar, FlowField2D, NavMesh3D & Bvh3D.' },
-  { slug: 'audio-input', title: 'Audio, Input & Replays', section: 'Core Engine', order: 6, shortDesc: 'WAV/QOA/FLAC/Ogg/MP3 codecs, sub-buses, ducking, loop crossfade, 3D spatial audio, zero-alloc DSP, 82 keys, MouseCursor, async FileDialog, Clipboard/Shell/drops/IME, gestures, and FRPL replays.' },
+  { slug: 'audio-input', title: 'Audio, Input & Replays', section: 'Core Engine', order: 6, shortDesc: 'WAV/QOA/FLAC/Ogg/MP3 codecs, SIMD mixer, sub-buses, ducking, loop crossfade, 3D spatial audio, zero-alloc DSP, 82 keys, MouseCursor, async FileDialog, Clipboard/Shell/drops/IME, gestures, and FRPL replays.' },
   { slug: 'backends', title: 'Backends & Wasm32', section: 'Platform & Proof', order: 7, shortDesc: '7 hardware targets, OS platform layers, GpuPassCanvas/GpuPassCanvasLite, AudioWorklet, and zero-import Wasm32 ThinLTO builds.' },
-  { slug: 'verification', title: 'Verification & Benchmarks', section: 'Platform & Proof', order: 8, shortDesc: '59/59 proved kernels, 63 std.Tape properties, macOS + Linux ASan suites, and v0.1.0-beta.3 benchmarks.' },
+  { slug: 'verification', title: 'Verification & Benchmarks', section: 'Platform & Proof', order: 8, shortDesc: '63/63 proved kernels, 65 std.Tape properties, macOS + Linux ASan suites, and v0.1.0-beta.4 benchmarks.' },
 ];
