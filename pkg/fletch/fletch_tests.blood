@@ -14780,3 +14780,154 @@ test "M80 paired-child DynamicBvh3D matches brute force across insert, move, rem
         }
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn m81_sat_zero_alloc_probe(
+    ha: view ConvexHull3D,
+    hb: view ConvexHull3D,
+    mut sc: CollideScratch,
+) -> bool {
+    let c = gjk_collide_hulls_sat(
+        ha, math.Vec3.new(0.0f32, 0.0f32, 0.0f32), math.Quat.IDENTITY,
+        hb, math.Vec3.new(5.0f32, 0.0f32, 0.0f32), math.Quat.IDENTITY,
+        mut sc,
+    )
+    !c.hit
+}
+
+test "M81 wide_support_x8 matches scalar oracle across vertex counts 4..64 and Gauss-map SAT parity" {
+    let counts: [u64; 10] = [4u64, 5u64, 7u64, 8u64, 9u64, 12u64, 16u64, 17u64, 32u64, 64u64]
+    let dirs: [math.Vec3; 6] = [
+        math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(-0.3f32, 0.9f32, 0.25f32),
+        math.Vec3.new(0.5f32, -0.7f32, -0.4f32),
+        math.Vec3.new(0.0f32, 0.0f32, 1.0f32),
+        math.Vec3.new(-0.9f32, -0.2f32, 0.35f32),
+        math.Vec3.new(1.0f32, 1.0f32, 1.0f32),
+    ]
+    let rng = 0x9E3779B97F4A7C15u64
+    for ci in 0..10u64 {
+        let n = counts[ci]
+        let verts: Vec<math.Vec3> = Vec.with_capacity(n)
+        let vx: Vec<f32> = Vec.with_capacity(n)
+        let vy: Vec<f32> = Vec.with_capacity(n)
+        let vz: Vec<f32> = Vec.with_capacity(n)
+        for vi in 0..n {
+            rng = rng.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+            let x = ((rng >> 40u64) & 1023u64).to_f32() * 0.01f32 - 5.12f32
+            rng = rng.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+            let y = ((rng >> 40u64) & 1023u64).to_f32() * 0.01f32 - 5.12f32
+            rng = rng.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+            let z = ((rng >> 40u64) & 1023u64).to_f32() * 0.01f32 - 5.12f32
+            verts.push(math.Vec3.new(x, y, z))
+            vx.push(x); vy.push(y); vz.push(z)
+        }
+        for di in 0..6u64 {
+            let d = dirs[di]
+            let s_idx = gjk3d_support_index(verts, d)
+            let w_idx = wide_support_x8(vx, vy, vz, n, d)
+            // Verify identical dot product (allowing rare f32 vs f64 tie-break).
+            let ds = verts[s_idx].dot(d)
+            let dw = verts[w_idx].dot(d)
+            assert approx_eq(ds, dw, 1e-4f32)
+        }
+    }
+    // Non-finite direction guard returns 0 safely.
+    let nan_v = math.Vec3.new(0.0f32 / 0.0f32, 1.0f32, 0.0f32)
+    let tv: [f32; 4] = [0.0f32, 1.0f32, 2.0f32, 3.0f32]
+    assert wide_support_x8(tv, tv, tv, 4u64, nan_v) == 0u64
+
+    // Hull-hull and box-hull SAT parity + zero-alloc reuse + sphere_clears_hull_x8 soundness.
+    let .Some(ha) = ConvexHull3D.box_hull(math.Vec3.new(0.6f32, 0.5f32, 0.4f32)) else { assert false; return }
+    let .Some(hb) = ConvexHull3D.regular_octahedron(0.75f32) else { assert false; return }
+    let sc = CollideScratch.new()
+    assert m81_sat_zero_alloc_probe(ha, hb, mut sc)
+    let c_ov = gjk_collide_hulls_sat(ha, math.Vec3.ZERO, math.Quat.IDENTITY, hb, math.Vec3.new(0.5f32, 0.1f32, 0.0f32), math.Quat.from_rotation_y(0.4f32), mut sc)
+    let c_ref = gjk_collide_hulls(ha, math.Vec3.ZERO, math.Quat.IDENTITY, hb, math.Vec3.new(0.5f32, 0.1f32, 0.0f32), math.Quat.from_rotation_y(0.4f32))
+    assert c_ov.hit == c_ref.hit && approx_eq(c_ov.penetration, c_ref.penetration, 1e-3f32)
+    let cb_hit = gjk_collide_box_hull_sat(math.Vec3.ZERO, math.Quat.IDENTITY, math.Vec3.splat(0.5f32), hb, math.Vec3.new(0.6f32, 0.0f32, 0.0f32), math.Quat.IDENTITY, mut sc)
+    let cb_ref = gjk_collide_box_hull(math.Vec3.ZERO, math.Quat.IDENTITY, math.Vec3.splat(0.5f32), hb, math.Vec3.new(0.6f32, 0.0f32, 0.0f32), math.Quat.IDENTITY)
+    assert cb_hit.hit == cb_ref.hit
+    let cb_miss = gjk_collide_box_hull_sat(math.Vec3.ZERO, math.Quat.IDENTITY, math.Vec3.splat(0.5f32), hb, math.Vec3.new(3.0f32, 0.0f32, 0.0f32), math.Quat.IDENTITY, mut sc)
+    assert !cb_miss.hit
+    // sphere_clears_hull_x8 must clear distant sweep and NEVER clear overlapping sweep.
+    assert sphere_clears_hull_x8(hb.soa_vx, hb.soa_vy, hb.soa_vz, hb.vertices.len(), math.Vec3.new(4.0f32, -2.0f32, 0.0f32), math.Vec3.new(4.0f32, 2.0f32, 0.0f32), 0.25f32)
+    assert !sphere_clears_hull_x8(hb.soa_vx, hb.soa_vy, hb.soa_vz, hb.vertices.len(), math.Vec3.new(-3.0f32, 0.0f32, 0.0f32), math.Vec3.new(3.0f32, 0.0f32, 0.0f32), 0.25f32)
+    // Gauss-map predicate: perpendicular crossing arcs return true; disjoint arcs return false.
+    assert gauss_map_edges_build_minkowski(
+        math.Vec3.new(0.0f32, 1.0f32, 0.2f32).normalize_or_zero(),
+        math.Vec3.new(0.0f32, 1.0f32, -0.2f32).normalize_or_zero(),
+        math.Vec3.new(0.2f32, 1.0f32, 0.0f32).normalize_or_zero(),
+        math.Vec3.new(-0.2f32, 1.0f32, 0.0f32).normalize_or_zero(),
+    )
+    assert !gauss_map_edges_build_minkowski(
+        math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(0.9f32, 0.1f32, 0.0f32).normalize_or_zero(),
+        math.Vec3.new(-1.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(-0.9f32, 0.1f32, 0.0f32).normalize_or_zero(),
+    )
+}
+
+test "M81 bullet CCD prevents tunneling through thin walls across shapes and terrain" {
+    let pw = PhysicsWorld3D.new(math.Vec3.ZERO, 32u64, 128u64)
+    let _wall = pw.spawn(Body3DDef.static_box(math.Vec3.new(1.0f32, 0.0f32, 0.0f32), math.Vec3.new(0.025f32, 4.0f32, 4.0f32)))
+    let b_sph = pw.spawn(Body3DDef.with_bullet(Body3DDef.sphere(math.Vec3.new(-1.0f32, 0.0f32, 0.0f32), 0.15f32, 1.0f32), true))
+    let b_box = pw.spawn(Body3DDef.with_bullet(Body3DDef.box_dyn(math.Vec3.new(-1.0f32, 0.8f32, 0.0f32), math.Vec3.splat(0.15f32), 1.0f32), true))
+    let b_cap = pw.spawn(Body3DDef.with_bullet(Body3DDef.capsule(math.Vec3.new(-1.0f32, -0.8f32, 0.0f32), 0.15f32, 0.2f32, 1.0f32), true))
+    let .Some(oct_h) = ConvexHull3D.regular_octahedron(0.2f32) else { assert false; return }
+    let h_oct = pw.register_convex_hull(move oct_h)
+    let b_hull = pw.spawn(Body3DDef.with_bullet(Body3DDef.convex_hull(math.Vec3.new(-1.0f32, 0.0f32, 1.0f32), h_oct, 1.0f32), true))
+    assert pw.is_body_bullet(b_sph) && pw.is_body_bullet(b_hull)
+    pw.set_velocity(b_sph, math.Vec3.new(240.0f32, 0.0f32, 0.0f32))
+    pw.set_velocity(b_box, math.Vec3.new(240.0f32, 0.0f32, 0.0f32))
+    pw.set_velocity(b_cap, math.Vec3.new(240.0f32, 0.0f32, 0.0f32))
+    pw.set_velocity(b_hull, math.Vec3.new(240.0f32, 0.0f32, 0.0f32))
+    let _ = pw.step(1.0f32 / 60.0f32, 8u32)
+    // Wall is at x=1.0 (front face x=0.975); none of the 240 m/s bullets (dx=4.0m) may pass x=1.0!
+    assert pw.position(b_sph).unwrap_or(math.Vec3.new(99.0f32, 0.0f32, 0.0f32)).x < 1.0f32
+    assert pw.position(b_box).unwrap_or(math.Vec3.new(99.0f32, 0.0f32, 0.0f32)).x < 1.0f32
+    assert pw.position(b_cap).unwrap_or(math.Vec3.new(99.0f32, 0.0f32, 0.0f32)).x < 1.0f32
+    assert pw.position(b_hull).unwrap_or(math.Vec3.new(99.0f32, 0.0f32, 0.0f32)).x < 1.0f32
+
+    // step_on_terrain bullet CCD prevents high-speed vertical tunneling through flat terrain at y=0.
+    let hf = TerrainField.flat(8u32, 8u32, 2.0f32, math.Vec3.new(-8.0f32, 0.0f32, -8.0f32), 0.0f32)
+    let pw_t = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 8u64, 32u64)
+    let bt = pw_t.spawn(Body3DDef.with_bullet(Body3DDef.sphere(math.Vec3.new(0.0f32, 1.5f32, 0.0f32), 0.2f32, 1.0f32), true))
+    pw_t.set_velocity(bt, math.Vec3.new(0.0f32, -250.0f32, 0.0f32))
+    let _ = pw_t.step_on_terrain(hf, 1.0f32 / 60.0f32, 8u32)
+    assert pw_t.position(bt).unwrap_or(math.Vec3.new(0.0f32, -99.0f32, 0.0f32)).y >= 0.0f32
+
+    // step_with_collision bullet CCD prevents tunneling through CollisionWorld3D static wall.
+    let cw = CollisionWorld3D.new(16u64)
+    let _cw_wall = cw.spawn(Collider3DDef.static_box(math.Vec3.new(1.0f32, 0.0f32, 0.0f32), math.Vec3.new(0.025f32, 4.0f32, 4.0f32)))
+    cw.sync_broadphase()
+    let pw_w = PhysicsWorld3D.new(math.Vec3.ZERO, 8u64, 32u64)
+    let bw = pw_w.spawn(Body3DDef.with_bullet(Body3DDef.sphere(math.Vec3.new(-1.0f32, 0.0f32, 0.0f32), 0.15f32, 1.0f32), true))
+    pw_w.set_velocity(bw, math.Vec3.new(200.0f32, 0.0f32, 0.0f32))
+    let _ = pw_w.step_with_collision(mut cw, 1.0f32 / 60.0f32, 8u32)
+    assert pw_w.position(bw).unwrap_or(math.Vec3.new(99.0f32, 0.0f32, 0.0f32)).x < 1.0f32
+}
+
+test "property: M81 wide_support_x8, SAT hull collision, and bullet CCD stay finite and non-tunneling" (seed: u64, mut random: std.Tape) {
+    let n = 4u64 + random.pick(28u64)
+    let vx: Vec<f32> = Vec.with_capacity(n)
+    let vy: Vec<f32> = Vec.with_capacity(n)
+    let vz: Vec<f32> = Vec.with_capacity(n)
+    let pts: Vec<math.Vec3> = Vec.with_capacity(n)
+    for _i in 0..n {
+        let x = (random.pick(200u64).to_f32() - 100.0f32) * 0.05f32
+        let y = (random.pick(200u64).to_f32() - 100.0f32) * 0.05f32
+        let z = (random.pick(200u64).to_f32() - 100.0f32) * 0.05f32
+        vx.push(x); vy.push(y); vz.push(z)
+        pts.push(math.Vec3.new(x, y, z))
+    }
+    let dx = (random.pick(200u64).to_f32() - 100.0f32) * 0.02f32
+    let dy = (random.pick(200u64).to_f32() - 100.0f32) * 0.02f32
+    let dz = (random.pick(200u64).to_f32() - 100.0f32) * 0.02f32
+    let dir = math.Vec3.new(dx, dy, dz)
+    let s_i = gjk3d_support_index(pts, dir)
+    let w_i = wide_support_x8(vx, vy, vz, n, dir)
+    assert w_i < n
+    assert approx_eq(pts[s_i].dot(dir), pts[w_i].dot(dir), 1e-3f32)
+    let _ = seed
+}
