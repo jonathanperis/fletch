@@ -340,23 +340,23 @@ for (const b of [mv3, mi3, md3, mu3, mv2, mi2, md2, mtd, mtp, mhdr, msd3, md3x, 
 
 // 10. Verify flagship PBR & Shader Diorama showcase export (Golden Hour & Aurora Night + Colliders).
 {
-  const sv3 = must(32768 * 36), si3 = must(98304 * 4), sd3 = must(256 * 16), su3 = must(256 * 400);
-  const sv2 = must(8192 * 20), si2 = must(24576 * 4), sd2 = must(128 * 16), std = must(64 * 16), stp = must(1048576), shdr = must(64);
-  const ssd3 = must(128 * 32), sd3x = must(256 * 32), sinst = must(256 * 80), sd2x = must(128 * 32);
-  const srtd = must(12 * 32), spfx = must(16 * 64), senv = must(144), ssky = must(128), sehdr = must(64);
-  const sext3 = must(944), scdesc = must(8 * 40), scdraw = must(8 * 1552), scsrc = must(131072);
+  const sv3 = must(65536 * 36), si3 = must(196608 * 4), sd3 = must(512 * 16), su3 = must(512 * 400);
+  const sv2 = must(8192 * 20), si2 = must(24576 * 4), sd2 = must(128 * 16), std = must(64 * 16), stp = must(4194304), shdr = must(64);
+  const ssd3 = must(256 * 32), sd3x = must(512 * 32), sinst = must(512 * 80), sd2x = must(128 * 32);
+  const srtd = must(16 * 32), spfx = must(24 * 64), senv = must(144), ssky = must(128), sehdr = must(64);
+  const sext3 = must(944), scdesc = must(16 * 40), scdraw = must(32 * 1552), scsrc = must(262144);
   const sc2desc = must(8 * 32), sc2draw = must(8 * 352), sc2src = must(65536);
-  const sv3t = must(16384 * 16), stmd = must(8 * 16), stmt = must(16384 * 16), stc = must(16);
+  const sv3t = must(65536 * 16), stmd = must(8 * 16), stmt = must(65536 * 16), stc = must(16);
   for (const flags of [0, 3]) {
     const okShow = e.fletch_web_build_showcase_frame(
       320, 240, 1.5, 0.45, 0.21, 9.4, flags,
-      sv3.p, 32768, si3.p, 98304, sd3.p, 256, su3.p, 256,
-      sv2.p, 8192, si2.p, 24576, sd2.p, 128, std.p, 64, stp.p, 1048576, shdr.p,
-      ssd3.p, 128, sd3x.p, 256, sinst.p, 256, sd2x.p, 128, srtd.p, 12, spfx.p, 16,
+      sv3.p, 65536, si3.p, 196608, sd3.p, 512, su3.p, 512,
+      sv2.p, 8192, si2.p, 24576, sd2.p, 128, std.p, 64, stp.p, 4194304, shdr.p,
+      ssd3.p, 256, sd3x.p, 512, sinst.p, 512, sd2x.p, 128, srtd.p, 16, spfx.p, 24,
       senv.p, ssky.p, sehdr.p,
-      sext3.p, scdesc.p, 8, scdraw.p, 8, scsrc.p, 131072,
+      sext3.p, scdesc.p, 16, scdraw.p, 32, scsrc.p, 262144,
       sc2desc.p, 8, sc2draw.p, 8, sc2src.p, 65536,
-      sv3t.p, 16384 * 4, stmd.p, 8 * 4, stmt.p, 16384 * 4, stc.p, 4,
+      sv3t.p, 65536 * 4, stmd.p, 8 * 4, stmt.p, 65536 * 4, stc.p, 4,
     ) >>> 0;
     assert.equal(okShow, 1, `fletch_web_build_showcase_frame failed (flags=${flags})`);
     const seh = new Uint32Array(e.memory.buffer, sehdr.p, 16);
@@ -456,16 +456,18 @@ if (nebulaPath) {
   assert.equal(memBytesAfter31, memBytesAfter1, `Wasm memory grew across 30 frames: ${memBytesAfter1} -> ${memBytesAfter31}`);
   // Verify nebula_web_frame_v2 HDR skybox + bloom + AgX export when present.
   if (typeof ne.nebula_web_frame_v2 === "function") {
+    const next3d = nm(944);
     const okN2 = ne.nebula_web_frame_v2(
       st.p, inp.p, 0.016, 320, 240, 1,
       nv3.p, 32768, ni3.p, 98304, nd3.p, 64, nu3.p, 64,
       nv2.p, 8192, ni2.p, 24576, nd2.p, 128, ntd.p, 32, ntp.p, 262144, nhdr.p,
       nsd3.p, 32, nd3x.p, 64, ninstb.p, 64, nd2x.p, 128, nrtd.p, 8, npfx.p, 16,
-      nenv.p, nsky.p, nehdr.p,
+      nenv.p, nsky.p, nehdr.p, next3d.p,
     ) >>> 0;
     assert.equal(okN2, 1, "nebula_web_frame_v2 failed");
     const neh2 = new Uint32Array(ne.memory.buffer, nehdr.p, 16);
     assert.ok(neh2[4] >= 4 && neh2[5] >= 4 && (neh2[6] & 1) === 1, `unexpected nebula_v2 hdr: ${Array.from(neh2).slice(0, 8)}`);
+    ne.blood_free(next3d.p, next3d.n);
   }
   for (const b of [st, inp, nv3, ni3, nd3, nu3, nv2, ni2, nd2, ntd, ntp, nhdr, nsd3, nd3x, ninstb, nd2x, nrtd, npfx, nenv, nsky, nehdr, apcm]) ne.blood_free(b.p, b.n);
   console.log(`ok: ${nebulaPath} (${nb.length} bytes, 0 imports, st=${stBytes}B, gpu=${nv3C}v3/${nd3C}d3/${nu3C}u3/${nv2C}v2/${nd2C}d2/${ntexC}tex/${rtCount}rt/${d3xCount}d3x/${d2xCount}d2x, audio_peak=${apeak.toFixed(3)}, stable30=ok)`);
@@ -633,15 +635,16 @@ if (terraPath) {
   assert.equal(te.memory.buffer.byteLength, memBytesAfter1, `terra Wasm memory grew across 30 frames`);
   let terraV2Tag = "";
   if (typeof te.terra_web_frame_v2 === "function") {
-    const v2v3 = tm(32768 * 36), v2i3 = tm(98304 * 4), v2d3 = tm(256 * 16), v2u3 = tm(256 * 400);
-    const v2v2 = tm(8192 * 20), v2i2 = tm(24576 * 4), v2d2 = tm(128 * 16), v2td = tm(64 * 16), v2tp = tm(1048576);
-    const v2sd3 = tm(128 * 32), v2d3x = tm(256 * 32), v2inst = tm(256 * 80), v2d2x = tm(128 * 32), v2rt = tm(12 * 32), v2pfx = tm(16 * 64);
+    const v2v3 = tm(65536 * 36), v2i3 = tm(196608 * 4), v2d3 = tm(512 * 16), v2u3 = tm(512 * 400);
+    const v2v2 = tm(8192 * 20), v2i2 = tm(24576 * 4), v2d2 = tm(128 * 16), v2td = tm(64 * 16), v2tp = tm(4194304);
+    const v2sd3 = tm(256 * 32), v2d3x = tm(512 * 32), v2inst = tm(512 * 80), v2d2x = tm(128 * 32), v2rt = tm(16 * 32), v2pfx = tm(24 * 64);
+    const v2ext3d = tm(944);
     const runTerraV2 = (extraFlags) => te.terra_web_frame_v2(
       st.p, inp.p, 0.016, 640, 480, 0.0, 0.0, 1.0, extraFlags,
-      v2v3.p, 32768, v2i3.p, 98304, v2d3.p, 256, v2u3.p, 256,
-      v2v2.p, 8192, v2i2.p, 24576, v2d2.p, 128, v2td.p, 64, v2tp.p, 1048576, thdr.p,
-      v2sd3.p, 128, v2d3x.p, 256, v2inst.p, 256, v2d2x.p, 128, v2rt.p, 12, v2pfx.p, 16,
-      tenv.p, tsky.p, tehdr.p,
+      v2v3.p, 65536, v2i3.p, 196608, v2d3.p, 512, v2u3.p, 512,
+      v2v2.p, 8192, v2i2.p, 24576, v2d2.p, 128, v2td.p, 64, v2tp.p, 4194304, thdr.p,
+      v2sd3.p, 256, v2d3x.p, 512, v2inst.p, 512, v2d2x.p, 128, v2rt.p, 16, v2pfx.p, 24,
+      tenv.p, tsky.p, tehdr.p, v2ext3d.p,
     ) >>> 0;
     assert.equal(runTerraV2(0), 1, "terra_web_frame_v2 base failed");
     const v2eh = new Uint32Array(te.memory.buffer, tehdr.p, 16);
@@ -651,7 +654,7 @@ if (terraPath) {
     assert.equal(runTerraV2(1), 1, "terra_web_frame_v2 inspector failed");
     assert.equal(runTerraV2(2), 1, "terra_web_frame_v2 shockwave failed");
     terraV2Tag = `, v2=${v2RtC}rt/${v2PfxC}pfx`;
-    for (const b of [v2v3, v2i3, v2d3, v2u3, v2v2, v2i2, v2d2, v2td, v2tp, v2sd3, v2d3x, v2inst, v2d2x, v2rt, v2pfx]) te.blood_free(b.p, b.n);
+    for (const b of [v2v3, v2i3, v2d3, v2u3, v2v2, v2i2, v2d2, v2td, v2tp, v2sd3, v2d3x, v2inst, v2d2x, v2rt, v2pfx, v2ext3d]) te.blood_free(b.p, b.n);
   }
   for (const b of [st, inp, tv3, ti3, td3, tu3, tv2, ti2, td2, ttd, ttp, thdr, tsd3, td3x, tinstb, td2x, trtd, tpfx, tenv, tsky, tehdr, apcm]) te.blood_free(b.p, b.n);
   console.log(`ok: ${terraPath} (${tb.length} bytes, 0 imports, st=${stBytes}B, gpu=${tv3C}v3/${ti3C}i3/${tsd3C}sd3/${td3xC}d3x/${td2xC}d2x/${ttexC}tex, audio_peak=${apeak.toFixed(3)}, max_jump=${amaxJump.toFixed(4)}${terraV2Tag}, stable30=ok)`);
@@ -694,16 +697,16 @@ if (arenaPath) {
   const stBytes = ae.arena_web_state_bytes() >>> 0;
   const st = am(stBytes), inp = am(32);
   ae.arena_web_init(42, st.p);
-  const av3 = am(32768 * 36), ai3 = am(98304 * 4), ad3 = am(256 * 16), au3 = am(256 * 400);
-  const av2 = am(8192 * 20), ai2 = am(24576 * 4), ad2 = am(128 * 16), atd = am(64 * 16), atp = am(1048576), ahdr = am(64);
-  const asd3 = am(128 * 32), ad3x = am(256 * 32), ainstb = am(256 * 80), ad2x = am(128 * 32);
-  const artd = am(12 * 32), apfx = am(16 * 64), aenv = am(144), asky = am(128), aehdr = am(64);
+  const av3 = am(65536 * 36), ai3 = am(196608 * 4), ad3 = am(512 * 16), au3 = am(512 * 400);
+  const av2 = am(8192 * 20), ai2 = am(24576 * 4), ad2 = am(128 * 16), atd = am(64 * 16), atp = am(4194304), ahdr = am(64);
+  const asd3 = am(256 * 32), ad3x = am(512 * 32), ainstb = am(512 * 80), ad2x = am(128 * 32);
+  const artd = am(16 * 32), apfx = am(24 * 64), aenv = am(144), asky = am(128), aehdr = am(64), aext3d = am(944);
   const runArena = () => ae.arena_web_frame(
     st.p, inp.p, 0.016, 320, 240, 0.48, 0.20, 0.0,
-    av3.p, 32768, ai3.p, 98304, ad3.p, 256, au3.p, 256,
-    av2.p, 8192, ai2.p, 24576, ad2.p, 128, atd.p, 64, atp.p, 1048576, ahdr.p,
-    asd3.p, 128, ad3x.p, 256, ainstb.p, 256, ad2x.p, 128, artd.p, 12, apfx.p, 16,
-    aenv.p, asky.p, aehdr.p,
+    av3.p, 65536, ai3.p, 196608, ad3.p, 512, au3.p, 512,
+    av2.p, 8192, ai2.p, 24576, ad2.p, 128, atd.p, 64, atp.p, 4194304, ahdr.p,
+    asd3.p, 256, ad3x.p, 512, ainstb.p, 512, ad2x.p, 128, artd.p, 16, apfx.p, 24,
+    aenv.p, asky.p, aehdr.p, aext3d.p,
   ) >>> 0;
   // Warm up past initial CCD bullet impact (frame ~8) before asserting zero Wasm heap growth over 30 frames.
   for (let i = 0; i < 10; i++) {
@@ -717,7 +720,9 @@ if (arenaPath) {
   assert.equal(memAfter, memBefore, `arena Wasm memory grew across 30 frames: ${memBefore} -> ${memAfter}`);
   const stU = new Uint32Array(ae.memory.buffer, st.p, 16);
   const sleepAfter30 = stU[6];
-  assert.ok(sleepAfter30 < 15, `expected CCD bullet to wake sleeping tower blocks (sleep=${sleepAfter30})`);
+  assert.ok(sleepAfter30 >= 2 && sleepAfter30 < 21, `expected CCD bullet to wake center blocks while flanking piers sleep (sleep=${sleepAfter30})`);
+  const aextF = new Float32Array(ae.memory.buffer, aext3d.p, 4);
+  assert.ok(aextF[0] > 0.5, `expected arena GGX PBR active (pbr_ext[0]=${aextF[0]})`);
   const aeh = new Uint32Array(ae.memory.buffer, aehdr.p, 16);
   assert.ok(aeh[1] > 10 && aeh[4] >= 5 && aeh[5] >= 5 && (aeh[6] & 1) === 1, `unexpected arena hdr: ${Array.from(aeh).slice(0, 8)}`);
   for (const bit of [2, 4, 8]) {
@@ -733,8 +738,8 @@ if (arenaPath) {
     apeak = Math.max(apeak, Math.abs(af[i]));
   }
   assert.ok(apeak > 0.01, `arena audio peak too low: ${apeak}`);
-  for (const b of [st, inp, av3, ai3, ad3, au3, av2, ai2, ad2, atd, atp, ahdr, asd3, ad3x, ainstb, ad2x, artd, apfx, aenv, asky, aehdr, apcm]) ae.blood_free(b.p, b.n);
-  console.log(`ok: ${arenaPath} (${ab.length} bytes, 0 imports, st=${stBytes}B, sleepAfter30=${sleepAfter30}/15, audio_peak=${apeak.toFixed(3)}, stable30=ok)`);
+  for (const b of [st, inp, av3, ai3, ad3, au3, av2, ai2, ad2, atd, atp, ahdr, asd3, ad3x, ainstb, ad2x, artd, apfx, aenv, asky, aehdr, aext3d, apcm]) ae.blood_free(b.p, b.n);
+  console.log(`ok: ${arenaPath} (${ab.length} bytes, 0 imports, st=${stBytes}B, sleepAfter30=${sleepAfter30}/21, audio_peak=${apeak.toFixed(3)}, stable30=ok)`);
 }
 
 // M72 host helper, touch, 4-gamepad, keyboard/modifier, and rumble checks.
