@@ -491,5 +491,9 @@
 - **M86A (`5bf19ff`):** Audited `373097e..9571049` across 4 axes in [ADVERSARIAL-REVIEW-M86.md](ADVERSARIAL-REVIEW-M86.md) (`6` P0, `13` P1, `17` P2, `15` P3) and remediated all P0/P1 + targeted P2/P3 defects.
 - **M86B (`0cc0c19`):** Enabled Web HDR RT skybox rendering (zero-ABI-break `rtSlot` in `WebM15ExtHeader.has_skybox`), added **Collision Arena** (`examples/collision_arena_web/`) as the default flagship demo tab, and upgraded **Terra Bot** (`v2`), **Nebula Drift** (`v2`), and **PBR & Shader Diorama** (`fletch_web_build_showcase_frame`) with HDR `RGBA16F` + SSAO/Mist/Bloom/AgX + orbit controls + contextual action bars.
 
-## M87 — Release `v0.1.0-beta.6` & Round 8 Handback *(In Progress)*
-- Bump all 7 `pkg/*/package.blood` manifests to `0.1.0-beta.6`, verify all 4 flagship Wasm32 demos at `>= 8/10` on Mac Mini hardware Metal Chrome 159 CDP with clean `800×600` posters, sync docs/site, merge via PR with 8/8 CI + CodeQL, verify live Pages + final CDP, publish `v0.1.0-beta.6` tag/release, run SMW `round4_probe` `9/9`, and deliver the Round 8 handback.
+## M87 — Release `v0.1.0-beta.6` & Round 8 Handback *(Done)*
+- Bumped all 7 `pkg/*/package.blood` manifests to `0.1.0-beta.6`, merged via PR #9 (`a87ae2a8`) with 8/8 CI + CodeQL, verified live Pages + Chrome 159 CDP `24/24`, published `v0.1.0-beta.6`, and confirmed SMW Round 8/9 (`67.93 / 68.13 FPS` Apple M1 Metal, `9/9` `round4_probe`, `41/41` tests, `36/36` ASan, `3/3 --prove`).
+
+## M88 — `1280×720` Flagship Showcase Polish, Metal Mesh Ring & `v0.1.0-beta.7` *(In Progress)*
+- Add `Cloth3D.set_particle_state`, `image_height_to_normal`, slope-scaled PCSS shadow bias across WebGPU & WebGL2, isotropic 4-octave periodic FBM PBR maps, and `1280×720` 16:9 HD `DemoStage` upgrades across all 4 zero-import Wasm32 flagship demos (verified across 4 rounds on hardware Metal Chrome 159 CDP).
+- Land epoch-tracked triple-buffered `fletch_mac_mesh_update` / stall-free `fletch_mac_mesh_set_tangents` and `PostFxPass.agx` white-point documentation, bump all 7 manifests to `0.1.0-beta.7`, merge via PR with 8/8 CI + CodeQL, verify live Pages + CDP, publish `v0.1.0-beta.7`, and send Round 9 handback to Super Mango Whimsy.

@@ -936,6 +936,10 @@ typedef struct FletchMeshSlot {
     __strong id<MTLBuffer> vbuf;
     __strong id<MTLBuffer> ibuf;
     __strong id<MTLBuffer> tbuf;
+    __strong id<MTLBuffer> vbufRing[FLETCH_RING_SLOTS];
+    __strong id<MTLBuffer> ibufRing[FLETCH_RING_SLOTS];
+    uint64_t ringDrawnSeq[FLETCH_RING_SLOTS];
+    uint32_t activeRing;
     uint32_t vertCount;
     uint32_t indexCount;
     uint32_t tangCount;
@@ -986,6 +990,25 @@ typedef struct FletchShader3DSlot {
     uint32_t alive;
     uint32_t usesTangent;
 } FletchShader3DSlot;
+
+@interface FletchEpoch : NSObject {
+@public
+    uint64_t completed;
+}
+@end
+
+@implementation FletchEpoch
+@end
+
+static void fletch_epoch_advance(FletchEpoch *ep, uint64_t seq) {
+    if (ep == nil) return;
+    uint64_t cur = __atomic_load_n(&ep->completed, __ATOMIC_RELAXED);
+    while (seq > cur) {
+        if (__atomic_compare_exchange_n(&ep->completed, &cur, seq, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            break;
+        }
+    }
+}
 
 @interface FletchMacCtx : NSObject <NSWindowDelegate> {
 @public
@@ -1058,6 +1081,8 @@ typedef struct FletchShader3DSlot {
     id<CAMetalDrawable> currentDrawable;
     dispatch_semaphore_t frameSem;
     uint32_t ringIndex;
+    FletchEpoch *epochObj;
+    uint64_t frameSeq;
 
     NSWindow *window;
     NSView *metalView;
@@ -1321,6 +1346,10 @@ static void fletch_mac_stop_haptic_player(id __strong *slot);
             meshSlots[i].vbuf = nil;
             meshSlots[i].ibuf = nil;
             meshSlots[i].tbuf = nil;
+            for (int r = 0; r < FLETCH_RING_SLOTS; r++) {
+                meshSlots[i].vbufRing[r] = nil;
+                meshSlots[i].ibufRing[r] = nil;
+            }
         }
         free(meshSlots);
         meshSlots = NULL;
@@ -2096,6 +2125,9 @@ static BOOL init_metal_common(FletchMacCtx *ctx, MTLPixelFormat colorFormat) {
     memset(&ctx->env3d, 0, sizeof(ctx->env3d));
     ctx->frameSem = dispatch_semaphore_create(FLETCH_RING_SLOTS);
     ctx->ringIndex = 0u;
+    ctx->epochObj = [[FletchEpoch alloc] init];
+    ctx->epochObj->completed = 0u;
+    ctx->frameSeq = 1u;
     ctx->clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
     ctx->blendMode = 0u;
     ctx->depthTest3d = 0u;
@@ -2922,6 +2954,8 @@ static void sync_gpu_before_tex_mutate(FletchMacCtx *ctx) {
         [ctx->lastSubmittedCmdBuf waitUntilCompleted];
         ctx->lastSubmittedCmdBuf = nil;
     }
+    fletch_epoch_advance(ctx->epochObj, ctx->frameSeq);
+    ctx->frameSeq += 1u;
 }
 
 static uint64_t mac_tex_create_impl(
@@ -4116,6 +4150,7 @@ int32_t fletch_mac_begin_frame(uint64_t handle, uint8_t r, uint8_t g, uint8_t b,
             ctx->semAcquired = YES;
         }
         ctx->ringIndex = (ctx->ringIndex + 1u) % FLETCH_RING_SLOTS;
+        ctx->frameSeq += 1u;
         uint32_t slot = ctx->ringIndex;
         ctx->vbufOff[slot] = 0u;
         ctx->ibufOff[slot] = 0u;
@@ -5556,6 +5591,14 @@ uint64_t fletch_mac_mesh_create(
                     next[i].vbuf = ctx->meshSlots[i].vbuf;
                     next[i].ibuf = ctx->meshSlots[i].ibuf;
                     next[i].tbuf = ctx->meshSlots[i].tbuf;
+                    for (int r = 0; r < FLETCH_RING_SLOTS; r++) {
+                        next[i].vbufRing[r] = ctx->meshSlots[i].vbufRing[r];
+                        next[i].ibufRing[r] = ctx->meshSlots[i].ibufRing[r];
+                        next[i].ringDrawnSeq[r] = ctx->meshSlots[i].ringDrawnSeq[r];
+                        ctx->meshSlots[i].vbufRing[r] = nil;
+                        ctx->meshSlots[i].ibufRing[r] = nil;
+                    }
+                    next[i].activeRing = ctx->meshSlots[i].activeRing;
                     next[i].vertCount = ctx->meshSlots[i].vertCount;
                     next[i].indexCount = ctx->meshSlots[i].indexCount;
                     next[i].tangCount = ctx->meshSlots[i].tangCount;
@@ -5578,6 +5621,14 @@ uint64_t fletch_mac_mesh_create(
         s->vbuf = vb;
         s->ibuf = ib;
         s->tbuf = nil;
+        for (int r = 0; r < FLETCH_RING_SLOTS; r++) {
+            s->vbufRing[r] = nil;
+            s->ibufRing[r] = nil;
+            s->ringDrawnSeq[r] = 0u;
+        }
+        s->vbufRing[0] = vb;
+        s->ibufRing[0] = ib;
+        s->activeRing = 0u;
         s->vertCount = (uint32_t)vert_count;
         s->indexCount = (uint32_t)index_count;
         s->tangCount = 0u;
@@ -5606,13 +5657,30 @@ int32_t fletch_mac_mesh_update(
         if (ctx->device == nil || (size_t)slot >= ctx->meshLen) return 0;
         FletchMeshSlot *s = &ctx->meshSlots[slot];
         if (!s->alive || s->gen != gen) return 0;
-        sync_gpu_before_tex_mutate(ctx);
+        uint64_t done = ctx->epochObj != nil
+            ? __atomic_load_n(&ctx->epochObj->completed, __ATOMIC_ACQUIRE)
+            : 0u;
+        uint32_t chosen = UINT32_MAX;
+        for (uint32_t k = 0u; k < FLETCH_RING_SLOTS; k++) {
+            uint32_t cand = (s->activeRing + k) % FLETCH_RING_SLOTS;
+            if (s->ringDrawnSeq[cand] <= done) {
+                chosen = cand;
+                break;
+            }
+        }
+        int forceAlloc = 0;
+        if (chosen == UINT32_MAX) {
+            chosen = (s->activeRing + 1u) % FLETCH_RING_SLOTS;
+            forceAlloc = 1;
+        }
         size_t vb_bytes = vert_count * sizeof(FletchVertex3D);
         size_t ib_bytes = index_count * sizeof(uint32_t);
+        id<MTLBuffer> curVb = s->vbufRing[chosen];
+        id<MTLBuffer> curIb = s->ibufRing[chosen];
         id<MTLBuffer> newVb = nil;
         id<MTLBuffer> newIb = nil;
-        int needVb = !(s->vbuf != nil && s->vbuf.length >= vb_bytes);
-        int needIb = !(s->ibuf != nil && s->ibuf.length >= ib_bytes);
+        int needVb = forceAlloc || !(curVb != nil && curVb.length >= vb_bytes);
+        int needIb = forceAlloc || !(curIb != nil && curIb.length >= ib_bytes);
         if (needVb) {
             newVb = [ctx->device newBufferWithBytes:verts length:vb_bytes options:MTLResourceStorageModeShared];
             if (newVb == nil) return 0;
@@ -5622,15 +5690,21 @@ int32_t fletch_mac_mesh_update(
             if (newIb == nil) return 0;
         }
         if (needVb) {
-            s->vbuf = newVb;
+            s->vbufRing[chosen] = newVb;
         } else {
-            memcpy(s->vbuf.contents, verts, vb_bytes);
+            memcpy(curVb.contents, verts, vb_bytes);
         }
         if (needIb) {
-            s->ibuf = newIb;
+            s->ibufRing[chosen] = newIb;
         } else {
-            memcpy(s->ibuf.contents, indices, ib_bytes);
+            memcpy(curIb.contents, indices, ib_bytes);
         }
+        if (forceAlloc) {
+            s->ringDrawnSeq[chosen] = 0u;
+        }
+        s->activeRing = chosen;
+        s->vbuf = s->vbufRing[chosen];
+        s->ibuf = s->ibufRing[chosen];
         s->tbuf = nil;
         s->tangCount = 0u;
         s->vertCount = (uint32_t)vert_count;
@@ -5650,6 +5724,12 @@ int32_t fletch_mac_mesh_destroy(uint64_t handle, uint32_t slot, uint32_t gen) {
         s->vbuf = nil;
         s->ibuf = nil;
         s->tbuf = nil;
+        for (int r = 0; r < FLETCH_RING_SLOTS; r++) {
+            s->vbufRing[r] = nil;
+            s->ibufRing[r] = nil;
+            s->ringDrawnSeq[r] = 0u;
+        }
+        s->activeRing = 0u;
         s->vertCount = 0u;
         s->indexCount = 0u;
         s->tangCount = 0u;
@@ -5711,7 +5791,6 @@ int32_t fletch_mac_mesh_set_tangents(uint64_t handle, uint32_t slot, uint32_t ge
         size_t vcount = float_count / 4u;
         if (vcount > UINT32_MAX || vcount > SIZE_MAX / (4u * sizeof(float))) return 0;
         size_t tbytes = vcount * 4u * sizeof(float);
-        sync_gpu_before_tex_mutate(ctx);
         id<MTLBuffer> tb = [ctx->device newBufferWithBytes:tangs length:tbytes options:MTLResourceStorageModeShared];
         if (tb == nil) return 0;
         s->tbuf = tb;
@@ -5751,6 +5830,7 @@ int32_t fletch_mac_submit_mesh_3d(
         vcount = s->vertCount;
         icount = s->indexCount;
         tcount = s->tangCount;
+        s->ringDrawnSeq[s->activeRing] = ctx->frameSeq;
     }
     FletchDrawCmd cmd = { 0u, icount, tex_slot, tex_gen };
     return submit_batch_3d_impl(handle, NULL, vcount, NULL, icount, &cmd, 1u, instances, instance_count, uniforms, vbuf, ibuf, tbuf, tcount);
@@ -5792,15 +5872,25 @@ int32_t fletch_mac_end_frame(uint64_t handle) {
                 if (cb.status != MTLCommandBufferStatusCompleted) {
                     ok = 0;
                 }
+                fletch_epoch_advance(ctx->epochObj, ctx->frameSeq);
+                ctx->frameSeq += 1u;
                 ctx->lastSubmittedCmdBuf = nil;
             } else {
+                uint64_t cbSeq = ctx->frameSeq;
+                FletchEpoch *ep = ctx->epochObj;
                 if (ctx->semAcquired && ctx->frameSem != nil) {
                     dispatch_semaphore_t sem = ctx->frameSem;
                     [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull completed) {
                         (void)completed;
+                        fletch_epoch_advance(ep, cbSeq);
                         dispatch_semaphore_signal(sem);
                     }];
                     ctx->semAcquired = NO;
+                } else if (ep != nil) {
+                    [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull completed) {
+                        (void)completed;
+                        fletch_epoch_advance(ep, cbSeq);
+                    }];
                 }
                 [cb commit];
                 ctx->lastSubmittedCmdBuf = cb;

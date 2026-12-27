@@ -79,10 +79,10 @@ All timed loops include printed checksum sinks so LLVM cannot dead-code-eliminat
 
 | Artifact | Raw Size | Wasm Imports | Live Chrome 159 Audio / Render Check |
 |---|---:|---:|---|
-| `collision_arena_web-optz.wasm` | **621,850 B** *(`v0.1.0-beta.6` Linux `clang 18`; flagship 4-scenario CCD/TriMesh/hull SAT/ragdoll + HDR SSAO/Mist/Bloom/AgX)* | **0** | Node `sleepAfter30=2/15`, `audio_peak=0.234`, `stable30=ok` |
-| `terra_bot_web-optz.wasm` | **548,615 B** *(`v0.1.0-beta.6` Linux `clang 18`; `GpuPassCanvasLite`, `st=800 B`, `v2=5rt/6pfx`, HDR + shockwave/inspector)* | **0** | Node `stable30=ok`, `audio_peak=0.170`, `max_jump=0.0073` |
-| `nebula_drift_web-optz.wasm` | **264,267 B** *(`v0.1.0-beta.6` Linux `clang 18`; `GpuPassCanvasLite`, `-63.2%` from M18 `718,244 B`, `v2` starfield/aurora HDR)* | **0** | Node `stable30=ok`, `audio_peak=0.200` |
-| `fletch_web-optz.wasm` | **1,338,899 B** *(`v0.1.0-beta.6` Linux `clang 18`; full `GpuPassCanvas` + `Shader3D` + `vec4` tangents + `R5-03` + temple showcase)* | **0** | Node `m85=ok`, `showcase=ok`, `helpers=ok` |
+| `collision_arena_web-optz.wasm` | **680,066 B** *(`v0.1.0-beta.7` Linux `clang 18`; flagship 4-scenario CCD/TriMesh/hull SAT/ragdoll + persistent cloth + HDR SSAO/Mist/Bloom/AgX)* | **0** | Node `sleepAfter30=5/21`, `audio_peak=0.237`, `stable30=ok` |
+| `terra_bot_web-optz.wasm` | **602,923 B** *(`v0.1.0-beta.7` Linux `clang 18`; `GpuPassCanvasLite`, `st=800 B`, `v2=6rt/7pfx`, Swiss cobalt sky + Matterhorn ring + HDR)* | **0** | Node `stable30=ok`, `audio_peak=0.170`, `max_jump=0.0073` |
+| `nebula_drift_web-optz.wasm` | **284,689 B** *(`v0.1.0-beta.7` Linux `clang 18`; `GpuPassCanvasLite`, `-60.4%` from M18 `718,244 B`, tectonic basalt strata + ruby orbs HDR)* | **0** | Node `stable30=ok`, `audio_peak=0.200` |
+| `fletch_web-optz.wasm` | **1,357,824 B** *(`v0.1.0-beta.7` Linux `clang 18`; full `GpuPassCanvas` + `Shader3D` + veined marble + astrolabe lanterns + Gerstner ocean)* | **0** | Node `m85=ok`, `showcase=ok`, `helpers=ok` |
 
 - *Historical reference (M24B Wasm32 frame timing, Node `v26.13.1`, 100 warmed frames at `640×480`, `GpuPassCanvas` + `export_m15_ext`):* `1.142 ms/frame` (`53,248 B` uploaded = `bg_tex` + `canyon_tex` only).
 

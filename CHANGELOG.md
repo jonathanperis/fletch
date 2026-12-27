@@ -2,6 +2,44 @@
 
 All notable changes to **Fletch** are documented in this file.
 
+## [0.1.0-beta.7] - 2026-12-27
+
+Elevates all 4 flagship zero-import Wasm32 demos (**Collision Arena**, **Celestial Observatory**, **Nebula Drift**, and **Terra Bot**) to crisp `1280×720` 16:9 HD showcase quality on hardware Metal Chrome 159 CDP, replaces directional sine procedural heightmaps with isotropic periodic hash-interpolated FBM PBR maps, fixes cross-API slope-scaled PCSS shadow bias across WebGPU and WebGL2, adds `Cloth3D.set_particle_state` and `image_height_to_normal`, and lands two Super Mango Whimsy Round 8/9 upstream polish items: stall-free triple-buffered `fletch_mac_mesh_update` / `fletch_mac_mesh_set_tangents` and `PostFxPass.agx` white-point documentation.
+
+### Install
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.7 --path pkg/fletch
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.7 --path pkg/fletch_web   # zero --allow-ffi
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.7 --path pkg/fletch_mac --allow-ffi
+blood pkg add math
+blood pkg add image
+blood pkg lock
+blood pkg fetch
+```
+
+### Changes
+
+- **Core Helpers & Documentation (`pkg/fletch/cloth.blood`, `pkg/fletch/textures.blood`, `pkg/fletch/postfx.blood`):**
+  - Adds `Cloth3D.set_particle_state` for persistent cross-frame cloth initialization/perturbation and `image_height_to_normal` for procedural tangent-space normal maps.
+  - Documents `PostFxPass.agx`'s 16.5-stop `[-12.47393, +4.026069]` EV mapping (linear `1.0`–`2.5` maps to `~209`–`214/255` before post-gain) and recommended `exposure`/`punch`/`vignette_grade` pairing for crisp `240`–`252/255` whites.
+- **Metal Dynamic Mesh Ring (`pkg/fletch_mac/mac/fletch_mac.m`):**
+  - Adds epoch-tracked triple-buffered `vbufRing`/`ibufRing` storage on `FletchMeshSlot` (`FletchEpoch` completion handler + atomic max advance) so per-frame `fletch_mac_mesh_update` cycles through idle buffers with zero `sync_gpu_before_tex_mutate` stalls and removes the redundant GPU wait in `fletch_mac_mesh_set_tangents` (which already replaces `tbuf` immutably).
+- **WebGPU/WebGL2 Shadow Parity & `1280×720` Flagship Demos (`pkg/fletch_web/web/bridge.mjs`, `examples/`, `site/`):**
+  - Adds identical slope-scaled + disk-radius PCSS shadow bias in both WebGPU WGSL `fs_3d` and WebGL2 GLSL ES 3.00 `GLSL_M15_FS_3D`, upgrades `DemoStage.astro` to `1280×720` 16:9 HD with refreshed Round 4 posters, and expands `COMPACT_DEMO_LIMITS`.
+  - Upgrades **Collision Arena** (`680,066 B`, `sleepAfter30=5/21`), **Terra Bot** (`602,923 B`, `v2=6rt/7pfx`), **Nebula Drift** (`284,689 B`, `-60.4%` vs M18), and **Celestial Observatory / PBR & Shader Diorama** (`1,357,824 B`, `m85=ok`, `showcase=ok`) with isotropic 4-octave periodic value-noise FBM PBR textures, obsidian-slate ziggurat & aurora sky, persistent cloth banner, Swiss Alps cobalt sky + pointed Matterhorn mountain ring + 5-tier alpine pines, tectonic basalt strata + ruby-crimson hazard orbs, veined Roman marble architraves, astrolabe lanterns, unified sun direction, and Gerstner solar-glint ocean shaders.
+
+### Verification
+
+- `blood check`: `ok: check`; `blood lint pkg/ examples/`: `ok: 0 lint findings`.
+- `blood test --skip-tag display`: Linux **`289/289`** (`70` skipped, `0` failed, `0` refused; CI gates `linux`, `macos`, `windows` + CodeQL).
+- `blood test --seeds 0:64 -k 'property:'`: **`66/66` passed**.
+- Standalone `--prove`: **`67/67`** kernels at `0 checked`.
+- Deterministic `hello_frame.main`: `fnv1a=14484642444526898942`.
+- Wasm32 `--release --opt z`: `collision_arena_web` **`680,066 B`**, `terra_bot_web` **`602,923 B`**, `nebula_drift_web` **`284,689 B`**, `fletch_web` **`1,357,824 B`** (`0` imports, `stable30=ok`, `helpers=ok`).
+- Mac Mini hardware Metal Chrome 159 CDP (`1280×720`): **`24/24` passed** (`0` console/WebGPU/AudioWorklet errors).
+
 ## [0.1.0-beta.6] - 2026-12-26
 
 Delivers Metal/iOS TBDR `MTLRenderCommandEncoder` pass coalescing, linearized AgX tonemapping (eliminating double-sRGB shadow lift at `gamma = 2.2`), Lagarde F0-tinted sky IBL + equirectangular environment maps, per-vertex `vec4` tangents (`TBN`) across CPU and all 6 GPU backends, procedural `Skybox3D` starfield/aurora + `sky_shader` hooks, Web `R5-03` custom 2D/PostFX (`draw_shader_texture_depth`), Web HDR RT skybox rendering, Physics3D sleep/Baumgarte/TGS fixes, Adversarial Review #24 remediation (`docs/ADVERSARIAL-REVIEW-M86.md`), and 4 flagship zero-import Wasm32 demos led by **Collision Arena**.
