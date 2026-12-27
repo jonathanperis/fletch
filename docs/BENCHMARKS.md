@@ -79,10 +79,10 @@ All timed loops include printed checksum sinks so LLVM cannot dead-code-eliminat
 
 | Artifact | Raw Size | Wasm Imports | Live Chrome 159 Audio / Render Check |
 |---|---:|---:|---|
-| `collision_arena_web-optz.wasm` | **695,342 B** *(`v0.1.0-beta.8` Linux `clang 18`; flagship 4-scenario CCD/TriMesh/hull SAT/ragdoll + persistent cloth + HDR SSAO/Mist/Bloom/AgX, cached+instanced)* | **0** | Node `sleepAfter30=4/21`, `texBytes=0` cached, `env_slot>0`, `audio_peak=0.237`, `stable30=ok` |
-| `terra_bot_web-optz.wasm` | **607,436 B** *(`v0.1.0-beta.8` Linux `clang 18`; `GpuPassCanvasLite`, `st=800 B`, `v2=6rt/7pfx`, smooth `96×6` Alps + stipple-free terrain PBR + HDR, cached+instanced)* | **0** | Node `stable30=ok`, `audio_peak=0.170`, `max_jump=0.0073` |
-| `nebula_drift_web-optz.wasm` | **299,112 B** *(`v0.1.0-beta.8` Linux `clang 18`; `GpuPassCanvasLite`, `-58.4%` from M18 `718,244 B`, tectonic basalt strata + ruby orbs HDR, cached+instanced)* | **0** | Node `stable30=ok`, `audio_peak=0.200` |
-| `fletch_web-optz.wasm` | **1,359,768 B** *(`v0.1.0-beta.8` Linux `clang 18`; full `GpuPassCanvas` + 3 live WGSL `Shader3D` + seamless sunset horizon + astrolabe lanterns + Gerstner ocean, cached+instanced)* | **0** | Node `m85=ok`, `showcase=ok`, `helpers=ok` |
+| `collision_arena_web-optz.wasm` | **695,351 B** *(`v0.1.0-beta.8` Linux `clang 18`; flagship 4-scenario CCD/TriMesh/hull SAT/ragdoll + persistent cloth + HDR SSAO/Mist/Bloom/AgX, cached+instanced)* | **0** | Node `sleepAfter30=4/21`, `texBytes=0` cached, `env_slot>0`, `audio_peak=0.237`, `stable30=ok` |
+| `terra_bot_web-optz.wasm` | **607,435 B** *(`v0.1.0-beta.8` Linux `clang 18`; `GpuPassCanvasLite`, `st=800 B`, `v2=6rt/7pfx`, smooth `96×6` Alps + stipple-free terrain PBR + HDR, cached+instanced)* | **0** | Node `stable30=ok`, `audio_peak=0.170`, `max_jump=0.0073` |
+| `nebula_drift_web-optz.wasm` | **299,111 B** *(`v0.1.0-beta.8` Linux `clang 18`; `GpuPassCanvasLite`, `-58.4%` from M18 `718,244 B`, tectonic basalt strata + ruby orbs HDR, cached+instanced)* | **0** | Node `stable30=ok`, `audio_peak=0.200` |
+| `fletch_web-optz.wasm` | **1,359,776 B** *(`v0.1.0-beta.8` Linux `clang 18`; full `GpuPassCanvas` + 3 live WGSL `Shader3D` + seamless sunset horizon + astrolabe lanterns + Gerstner ocean, cached+instanced)* | **0** | Node `m85=ok`, `showcase=ok`, `helpers=ok` |
 
 ### Steady-State Cached + Instanced Wasm32 Frame Timing (`1280×720`, Node V8, 5 warmup + 50 frames)
 
