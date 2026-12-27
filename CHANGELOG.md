@@ -2,6 +2,51 @@
 
 All notable changes to **Fletch** are documented in this file.
 
+## [0.1.0-beta.8] - 2026-12-27
+
+Adds `Skybox3D.elevation_bias` across CPU and all 6 GPU backends (zero ABI break), engine-level zero-redundant-upload GPU texture caching for WebGPU/WebGL2, `WebGpuRecorder.env_map_slot` retention across `unload_texture` before `export_m15_ext`, hardware-instanced rendering across all 4 `1280×720` flagship zero-import Wasm32 demos (**3.5×–15.0× faster steady-state CPU frame times, `0 B/frame` GPU texture uploads**), and polished horizon-matched ocean fade, smooth snow-capped alpine peaks, and stipple-free terrain PBR.
+
+### Install
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.8 --path pkg/fletch
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.8 --path pkg/fletch_web   # zero --allow-ffi
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.8 --path pkg/fletch_mac --allow-ffi
+blood pkg add math
+blood pkg add image
+blood pkg lock
+blood pkg fetch
+```
+
+### Changes
+
+- **Cross-Backend Skybox Horizon Bias (`pkg/fletch/render3d.blood`, all 6 GPU backends / 7 shaders):**
+  - Adds `Skybox3D.elevation_bias` packed into existing `fx_params.w` (zero ABI break) across CPU `eval_sky_rgb_hdr`, Metal (`fletch_mac.m`), iOS Metal (`fletch_ios.m`), Linux Vulkan (`fletch_linux.c`), Android Vulkan (`fletch_android.c`), Windows D3D11 (`fletch_win.c`), and WebGPU/WebGL2 (`WGSL_M15_SKYBOX` + `GLSL_M15_FS_SKY`).
+- **WebGPU/WebGL2 Zero-Upload Texture Caching & Env-Map Retention (`pkg/fletch_web/`):**
+  - Adds `FrameControl.reuse_cached_texture(width, height, srgb)` exporting bit-30 zero-byte reuse descriptors (preserving wrap/filter/anisotropy/sRGB flags and allowing clean `unload_texture` on cached placeholder slots across `GpuPassCanvasLite`, `GpuPassCanvas`, and `GpuCanvas`), paired with dual 32-bit FNV-1a word hashing (`hashRgbaWords`) in `bridge.mjs` to skip redundant `writeTexture`/`texSubImage2D` + mipmap generation and report smoothed `wasmMs` via `onFrame`.
+  - Adds `WebGpuRecorder.env_map_slot` tracking across `set_env_map_3d`, `is_tex_slot_referenced`, `reset_frame`, `export_m15_ext`, and `unload_texture` so environment maps unloaded after binding remain exported for the active frame with deferred slot recycling.
+- **Hardware-Instanced `1280×720` Flagship Wasm32 Demos (`examples/`, `site/`):**
+  - Converts repeated draw loops across **Collision Arena**, **Nebula Drift**, **Terra Bot**, and **Celestial Observatory** to `fletch.draw_mesh_instanced_3d` and reuses cached GPU textures on warm frames (`0 B/frame` uploads):
+    - `nebula_drift_web`: `11.26 ms/f` → **`0.75 ms/f` (`1,333 FPS CPU`, `15.0×` faster)**, `v3` `16,768 → 4,309` (`-74%`), `d3x` `74 → 21` (`-72%`), `inst=153`.
+    - `collision_arena_web`: `11.92 ms/f` → **`1.55 ms/f` (`643 FPS CPU`, `7.7×` faster)**, `v3` `23,881 → 9,162` (`-62%`), `d3x` `68 → 34` (`-50%`), `inst=151`.
+    - `terra_bot_web`: `10.58 ms/f` → **`3.03 ms/f` (`330 FPS CPU`, `3.5×` faster)**, `inst=76`.
+    - `fletch_web_showcase`: **`3.10 ms/f` (`323 FPS CPU`, 3 live WGSL Shader3D shaders)**, `v3=13,883`, `d3x=31`, `inst=90`.
+  - Matches Observatory's `water_sh` far horizon fade + `sun_glow` + `volumetric_mist` directly to `Skybox3D.horizon` (eliminating the sunset horizon seam on both WebGPU and WebGL2), upgrades Terra Bot's mountain ring to `96×6` smooth shared-vertex alpine peaks (`576` verts, no stretched rock texture), and softens terrain PBR normal scale (`0.48 → 0.18`) to eliminate steep-slope stippling.
+
+### Verification
+
+- `blood check`: `ok: check`; `blood lint pkg/ examples/`: `ok: 0 lint findings`.
+- `clang -std=gnu23 -Wall -Wextra -fsyntax-only pkg/fletch_linux/linux/fletch_linux.c`: clean; `node --check` on `bridge.mjs`, `verify.mjs`, `verify_browser.mjs`: clean.
+- `blood test --skip-tag display`: Linux **`291/291`** (`70` skipped, `0` failed after rerunning transient parallel timeout on `fletch_linux.M10`; CI gates `linux`, `macos`, `windows` + CodeQL).
+- `blood test --seeds 0:64 -k 'property:'`: **`66/66` passed**.
+- Linux Lavapipe ASan (`collision_arena_web`, `terra_bot_web`, `fletch_linux`, `fletch_android`): **`39/39` passed** (`0` failed, `0` refused).
+- Standalone `--prove`: **`67/67`** kernels at `0 checked`.
+- Super Mango Whimsy real-asset `round4_probe`: **`9/9` passed** (`0` lint findings).
+- Deterministic `hello_frame.main`: `fnv1a=14484642444526898942`.
+- Wasm32 `--release --opt z`: `collision_arena_web` **`695,342 B`**, `terra_bot_web` **`607,436 B`**, `nebula_drift_web` **`299,112 B`**, `fletch_web` **`1,359,768 B`** (`0` imports, `sleepAfter30=4/21`, `texBytes=0` & `env_slot>0` cached check, `stable30=ok`, `helpers=ok`).
+- Mac Mini hardware Metal Chrome 159 CDP (`1280×720`): **`24/24` passed** (`0` console/WebGPU/AudioWorklet errors).
+
 ## [0.1.0-beta.7] - 2026-12-27
 
 Elevates all 4 flagship zero-import Wasm32 demos (**Collision Arena**, **Celestial Observatory**, **Nebula Drift**, and **Terra Bot**) to crisp `1280×720` 16:9 HD showcase quality on hardware Metal Chrome 159 CDP, replaces directional sine procedural heightmaps with isotropic periodic hash-interpolated FBM PBR maps, fixes cross-API slope-scaled PCSS shadow bias across WebGPU and WebGL2, adds `Cloth3D.set_particle_state` and `image_height_to_normal`, and lands two Super Mango Whimsy Round 8/9 upstream polish items: stall-free triple-buffered `fletch_mac_mesh_update` / `fletch_mac_mesh_set_tangents` and `PostFxPass.agx` white-point documentation.

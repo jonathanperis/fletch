@@ -494,6 +494,14 @@
 ## M87 — Release `v0.1.0-beta.6` & Round 8 Handback *(Done)*
 - Bumped all 7 `pkg/*/package.blood` manifests to `0.1.0-beta.6`, merged via PR #9 (`a87ae2a8`) with 8/8 CI + CodeQL, verified live Pages + Chrome 159 CDP `24/24`, published `v0.1.0-beta.6`, and confirmed SMW Round 8/9 (`67.93 / 68.13 FPS` Apple M1 Metal, `9/9` `round4_probe`, `41/41` tests, `36/36` ASan, `3/3 --prove`).
 
-## M88 — `1280×720` Flagship Showcase Polish, Metal Mesh Ring & `v0.1.0-beta.7` *(In Progress)*
+## M88 — `1280×720` Flagship Showcase Polish, Metal Mesh Ring & `v0.1.0-beta.7` *(Done)*
 - Add `Cloth3D.set_particle_state`, `image_height_to_normal`, slope-scaled PCSS shadow bias across WebGPU & WebGL2, isotropic 4-octave periodic FBM PBR maps, and `1280×720` 16:9 HD `DemoStage` upgrades across all 4 zero-import Wasm32 flagship demos (verified across 4 rounds on hardware Metal Chrome 159 CDP).
-- Land epoch-tracked triple-buffered `fletch_mac_mesh_update` / stall-free `fletch_mac_mesh_set_tangents` and `PostFxPass.agx` white-point documentation, bump all 7 manifests to `0.1.0-beta.7`, merge via PR with 8/8 CI + CodeQL, verify live Pages + CDP, publish `v0.1.0-beta.7`, and send Round 9 handback to Super Mango Whimsy.
+- Land epoch-tracked triple-buffered `fletch_mac_mesh_update` / stall-free `fletch_mac_mesh_set_tangents` and `PostFxPass.agx` white-point documentation, bump all 7 manifests to `0.1.0-beta.7`, merge via PR #10 (`44444036`) with 8/8 CI + CodeQL, verify live Pages + CDP, publish `v0.1.0-beta.7`, and send Round 9 handback to Super Mango Whimsy.
+
+## M89 — `Skybox3D.elevation_bias`, Zero-Upload Wasm32 Texture Caching, Instanced Flagship Demos & `v0.1.0-beta.8` *(Done)*
+- Add `Skybox3D.elevation_bias` across CPU (`eval_sky_rgb_hdr`) and all 6 GPU backends / 7 shaders packed into `fx_params.w` (zero ABI break).
+- Add `FrameControl.reuse_cached_texture`, `WebGpuRecorder.env_map_slot` retention across `unload_texture` before `export_m15_ext`, deferred slot recycling, and dual FNV-1a word hashing in `bridge.mjs` (`0 B/f` steady-state GPU texture uploads across WebGPU and WebGL2).
+- Convert repeated draw loops across all 4 `1280×720` flagship Wasm32 demos to `draw_mesh_instanced_3d` (`nebula_drift_web` `0.75 ms/f` / `1,333 FPS CPU`, `collision_arena_web` `1.55 ms/f` / `643 FPS CPU`, `terra_bot_web` `3.03 ms/f` / `330 FPS CPU`, `fletch_web` showcase `3.10 ms/f` / `323 FPS CPU`), fix Observatory's sunset horizon fade & mist color, smooth Terra Bot's `96×6` alpine peaks and terrain PBR normal scale (`0.18`), verify `24/24` on hardware Metal Chrome 159 CDP (Round 5), and ship `v0.1.0-beta.8` with Round 10 SMW handback.
+
+## M90 — Competitive Teardown (5+ Game Engines, 5+ Collision Systems) & 2D/2.5D Craft Pack *(Planned)*
+- Benchmark Fletch against SDL3, raylib, LÖVE, Godot 4, and Bevy/Macroquad (targeting Ori, Hollow Knight, and Cuphead-caliber 2D/2.5D rendering, lighting, animation, VFX, and performance) and Box2D v3, Chipmunk2D, Rapier, Jolt Physics, BepuPhysics v2, and PhysX 5 in `docs/COMPETITIVE_AUDIT.md`, then execute the top-leverage upgrades.
