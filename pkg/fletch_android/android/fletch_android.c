@@ -4,11 +4,14 @@
 #include <errno.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+#include "fletch_spsc_audio.h"
 
 // Library link flags are declared directly in `libs:` of pkg/fletch_android/package.blood;
 // avoid GNU file-scope `__asm__(".section .deplibs,...")` so Blood external `.Git` builds (`-fno-gnu-inline-asm`) succeed.
@@ -193,15 +196,16 @@ typedef struct FletchAndroidWindow {
 } FletchAndroidWindow;
 
 typedef struct FletchAndroidAudio {
-    pthread_mutex_t mu;
-    float *ring;
-    uint32_t cap_frames;
-    uint32_t read_pos;
-    uint32_t write_pos;
-    uint32_t count_frames;
+    FletchSpscRing spsc;
+    pthread_t pull_worker;
+    int pull_started;
+    _Atomic int32_t stop_req;
+    _Atomic int32_t audio_live;
     uint32_t sample_rate;
+    uint32_t target_fill;
     int32_t headless;
-    int32_t audio_live;
+    int32_t had_live;
+    uint64_t pull_ctx;
 #if FLETCH_HAVE_PULSE
     pa_simple *pa;
 #endif
@@ -210,25 +214,36 @@ typedef struct FletchAndroidAudio {
 #endif
 #if FLETCH_HAVE_AAUDIO
     AAudioStream *aaudio;
+    pthread_t recover_worker;
+    int recover_started;
+    _Atomic int32_t need_reopen;
 #endif
 } FletchAndroidAudio;
 
-static uint32_t fletch_android_audio_pull_locked(FletchAndroidAudio *ac, float *dst, uint32_t frames) {
-    (void)pthread_mutex_lock(&ac->mu);
-    uint32_t avail = ac->count_frames;
-    uint32_t take = (frames < avail) ? frames : avail;
-    for (uint32_t i = 0u; i < take; i++) {
-        uint32_t src = ac->read_pos * 2u;
-        dst[i * 2u] = ac->ring[src];
-        dst[i * 2u + 1u] = ac->ring[src + 1u];
-        ac->read_pos = (ac->read_pos + 1u) % ac->cap_frames;
+__attribute__((weak)) extern uint32_t fletch_android_audio_pull_cb(uint64_t ctx, float *out_pcm, size_t sample_count);
+
+static void *fletch_android_audio_pull_worker(void *arg) {
+    FletchAndroidAudio *ac = (FletchAndroidAudio *)arg;
+    float tmp[512];
+    struct timespec idle_slp = { .tv_sec = 0, .tv_nsec = 2000000L };
+    struct timespec busy_slp = { .tv_sec = 0, .tv_nsec = 500000L };
+    while (!atomic_load_explicit(&ac->stop_req, memory_order_acquire)) {
+        uint32_t q = fletch_spsc_queued(&ac->spsc);
+        if (q < ac->target_fill && fletch_android_audio_pull_cb != NULL) {
+            uint32_t want = ac->target_fill - q;
+            if (want > 256u) want = 256u;
+            uint32_t got = fletch_android_audio_pull_cb(ac->pull_ctx, tmp, (size_t)want * 2u);
+            if (got > 0u) {
+                if (got > want) got = want;
+                (void)fletch_spsc_push(&ac->spsc, tmp, got);
+            } else {
+                (void)nanosleep(&busy_slp, NULL);
+            }
+        } else {
+            (void)nanosleep(&idle_slp, NULL);
+        }
     }
-    ac->count_frames -= take;
-    (void)pthread_mutex_unlock(&ac->mu);
-    if (take < frames) {
-        memset(dst + (size_t)take * 2u, 0, (size_t)(frames - take) * 2u * sizeof(float));
-    }
-    return take;
+    return NULL;
 }
 
 #if FLETCH_HAVE_AAUDIO
@@ -243,8 +258,87 @@ static aaudio_data_callback_result_t fletch_android_aaudio_cb(
         return AAUDIO_CALLBACK_RESULT_CONTINUE;
     }
     FletchAndroidAudio *ac = (FletchAndroidAudio *)user_data;
-    (void)fletch_android_audio_pull_locked(ac, (float *)audio_data, (uint32_t)num_frames);
+    if (atomic_load_explicit(&ac->stop_req, memory_order_acquire)) {
+        memset(audio_data, 0, (size_t)num_frames * 2u * sizeof(float));
+        return AAUDIO_CALLBACK_RESULT_STOP;
+    }
+    (void)fletch_spsc_pop(&ac->spsc, (float *)audio_data, (uint32_t)num_frames);
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
+}
+
+static void fletch_android_aaudio_error_cb(
+    AAudioStream *stream,
+    void *user_data,
+    aaudio_result_t error
+) {
+    (void)stream;
+    if (user_data == NULL) {
+        return;
+    }
+    FletchAndroidAudio *ac = (FletchAndroidAudio *)user_data;
+    if (error == AAUDIO_ERROR_DISCONNECTED && ac->had_live &&
+        !atomic_load_explicit(&ac->stop_req, memory_order_acquire)) {
+        atomic_store_explicit(&ac->audio_live, 0, memory_order_release);
+        atomic_store_explicit(&ac->need_reopen, 1, memory_order_release);
+    }
+}
+
+static int fletch_android_aaudio_open(FletchAndroidAudio *ac) {
+    AAudioStreamBuilder *builder = NULL;
+    if (AAudio_createStreamBuilder(&builder) != AAUDIO_OK || builder == NULL) {
+        return 0;
+    }
+    AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
+    AAudioStreamBuilder_setSampleRate(builder, (int32_t)ac->sample_rate);
+    AAudioStreamBuilder_setChannelCount(builder, 2);
+    AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
+    AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+    AAudioStreamBuilder_setDataCallback(builder, fletch_android_aaudio_cb, ac);
+    AAudioStreamBuilder_setErrorCallback(builder, fletch_android_aaudio_error_cb, ac);
+    AAudioStream *stream = NULL;
+    int ok = 0;
+    if (AAudioStreamBuilder_openStream(builder, &stream) == AAUDIO_OK && stream != NULL) {
+        int32_t burst = AAudioStream_getFramesPerBurst(stream);
+        if (burst > 0) {
+            (void)AAudioStream_setBufferSizeInFrames(stream, burst * 2);
+        }
+        if (AAudioStream_requestStart(stream) == AAUDIO_OK) {
+            ac->aaudio = stream;
+            atomic_store_explicit(&ac->audio_live, 1, memory_order_release);
+            ok = 1;
+        } else {
+            (void)AAudioStream_close(stream);
+        }
+    }
+    (void)AAudioStreamBuilder_delete(builder);
+    return ok;
+}
+
+static void *fletch_android_aaudio_recover_worker(void *arg) {
+    FletchAndroidAudio *ac = (FletchAndroidAudio *)arg;
+    struct timespec slp = { .tv_sec = 0, .tv_nsec = 50000000L };
+    while (!atomic_load_explicit(&ac->stop_req, memory_order_acquire)) {
+        if (atomic_exchange_explicit(&ac->need_reopen, 0, memory_order_acq_rel) != 0 && ac->had_live) {
+            if (ac->aaudio != NULL) {
+                (void)AAudioStream_requestStop(ac->aaudio);
+                (void)AAudioStream_close(ac->aaudio);
+                ac->aaudio = NULL;
+            }
+            fletch_spsc_clear_consumer(&ac->spsc);
+            while (!atomic_load_explicit(&ac->stop_req, memory_order_acquire)) {
+                (void)nanosleep(&slp, NULL);
+                if (atomic_load_explicit(&ac->stop_req, memory_order_acquire)) break;
+                (void)nanosleep(&slp, NULL);
+                if (atomic_load_explicit(&ac->stop_req, memory_order_acquire)) break;
+                if (fletch_android_aaudio_open(ac)) {
+                    break;
+                }
+            }
+        } else {
+            (void)nanosleep(&slp, NULL);
+        }
+    }
+    return NULL;
 }
 #endif
 
@@ -1118,12 +1212,14 @@ uint64_t fletch_android_audio_create(uint32_t sample_rate, int32_t headless_null
     if (ac == NULL) {
         return 0u;
     }
-    (void)pthread_mutex_init(&ac->mu, NULL);
+    atomic_init(&ac->stop_req, 0);
+    atomic_init(&ac->audio_live, 0);
     ac->sample_rate = sr;
     ac->headless = headless_null;
-    ac->cap_frames = sr;
-    ac->ring = calloc((size_t)ac->cap_frames * 2u, sizeof(float));
-    if (ac->ring == NULL) {
+    uint32_t usable_cap = headless_null ? sr : 1024u;
+    ac->target_fill = (usable_cap < 1024u) ? (usable_cap / 2u) : 512u;
+    if (ac->target_fill < 128u) ac->target_fill = usable_cap;
+    if (!fletch_spsc_init(&ac->spsc, usable_cap)) {
         free(ac);
         return 0u;
     }
@@ -1138,11 +1234,12 @@ uint64_t fletch_android_audio_create(uint32_t sample_rate, int32_t headless_null
         int pa_err = 0;
         ac->pa = pa_simple_new(NULL, "fletch", PA_STREAM_PLAYBACK, NULL, "audio", &spec, NULL, NULL, &pa_err);
         if (ac->pa != NULL) {
-            ac->audio_live = 1;
+            atomic_store_explicit(&ac->audio_live, 1, memory_order_release);
+            ac->had_live = 1;
         }
 #endif
 #if FLETCH_HAVE_ALSA
-        if (!ac->audio_live) {
+        if (!atomic_load_explicit(&ac->audio_live, memory_order_acquire)) {
             snd_pcm_t *pcm = NULL;
             if (snd_pcm_open(&pcm, "default", SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK) == 0 && pcm != NULL) {
                 if (snd_pcm_set_params(
@@ -1152,10 +1249,11 @@ uint64_t fletch_android_audio_create(uint32_t sample_rate, int32_t headless_null
                         2u,
                         sr,
                         1,
-                        50000u
+                        12000u
                     ) == 0) {
                     ac->alsa = pcm;
-                    ac->audio_live = 1;
+                    atomic_store_explicit(&ac->audio_live, 1, memory_order_release);
+                    ac->had_live = 1;
                 } else {
                     snd_pcm_close(pcm);
                 }
@@ -1163,25 +1261,13 @@ uint64_t fletch_android_audio_create(uint32_t sample_rate, int32_t headless_null
         }
 #endif
 #if FLETCH_HAVE_AAUDIO
-        if (!ac->audio_live) {
-            AAudioStreamBuilder *builder = NULL;
-            if (AAudio_createStreamBuilder(&builder) == AAUDIO_OK && builder != NULL) {
-                AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
-                AAudioStreamBuilder_setSampleRate(builder, (int32_t)sr);
-                AAudioStreamBuilder_setChannelCount(builder, 2);
-                AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
-                AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
-                AAudioStreamBuilder_setDataCallback(builder, fletch_android_aaudio_cb, ac);
-                AAudioStream *stream = NULL;
-                if (AAudioStreamBuilder_openStream(builder, &stream) == AAUDIO_OK && stream != NULL) {
-                    if (AAudioStream_requestStart(stream) == AAUDIO_OK) {
-                        ac->aaudio = stream;
-                        ac->audio_live = 1;
-                    } else {
-                        (void)AAudioStream_close(stream);
-                    }
+        atomic_init(&ac->need_reopen, 0);
+        if (!atomic_load_explicit(&ac->audio_live, memory_order_acquire)) {
+            if (fletch_android_aaudio_open(ac)) {
+                ac->had_live = 1;
+                if (pthread_create(&ac->recover_worker, NULL, fletch_android_aaudio_recover_worker, ac) == 0) {
+                    ac->recover_started = 1;
                 }
-                (void)AAudioStreamBuilder_delete(builder);
             }
         }
 #endif
@@ -1189,12 +1275,38 @@ uint64_t fletch_android_audio_create(uint32_t sample_rate, int32_t headless_null
     return (uint64_t)(uintptr_t)ac;
 }
 
+int32_t fletch_android_audio_start_pull(uint64_t handle, uint64_t ctx) {
+    if (handle == 0u || ctx == 0u || fletch_android_audio_pull_cb == NULL) {
+        return 0;
+    }
+    FletchAndroidAudio *ac = (FletchAndroidAudio *)(uintptr_t)handle;
+    if (ac->pull_started) {
+        return 1;
+    }
+    ac->pull_ctx = ctx;
+    if (pthread_create(&ac->pull_worker, NULL, fletch_android_audio_pull_worker, ac) == 0) {
+        ac->pull_started = 1;
+        return 1;
+    }
+    ac->pull_ctx = 0u;
+    return 0;
+}
+
 void fletch_android_audio_destroy(uint64_t handle) {
     if (handle == 0u) {
         return;
     }
     FletchAndroidAudio *ac = (FletchAndroidAudio *)(uintptr_t)handle;
+    atomic_store_explicit(&ac->stop_req, 1, memory_order_release);
+    if (ac->pull_started) {
+        (void)pthread_join(ac->pull_worker, NULL);
+        ac->pull_started = 0;
+    }
 #if FLETCH_HAVE_AAUDIO
+    if (ac->recover_started) {
+        (void)pthread_join(ac->recover_worker, NULL);
+        ac->recover_started = 0;
+    }
     if (ac->aaudio != NULL) {
         (void)AAudioStream_requestStop(ac->aaudio);
         (void)AAudioStream_close(ac->aaudio);
@@ -1213,10 +1325,8 @@ void fletch_android_audio_destroy(uint64_t handle) {
         ac->alsa = NULL;
     }
 #endif
-    ac->audio_live = 0;
-    (void)pthread_mutex_destroy(&ac->mu);
-    free(ac->ring);
-    ac->ring = NULL;
+    atomic_store_explicit(&ac->audio_live, 0, memory_order_release);
+    fletch_spsc_destroy(&ac->spsc);
     free(ac);
 }
 
@@ -1225,11 +1335,14 @@ uint32_t fletch_android_audio_push(uint64_t handle, const float *pcm, size_t sam
         return 0u;
     }
     FletchAndroidAudio *ac = (FletchAndroidAudio *)(uintptr_t)handle;
+    if (!ac->headless && ac->had_live && !atomic_load_explicit(&ac->audio_live, memory_order_acquire)) {
+        return 0u;
+    }
     size_t req_sz = sample_count / 2u;
     uint32_t req = (req_sz > (size_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)req_sz;
 
 #if FLETCH_HAVE_PULSE
-    if (ac->audio_live && ac->pa != NULL) {
+    if (atomic_load_explicit(&ac->audio_live, memory_order_acquire) && ac->pa != NULL) {
         int pa_err = 0;
         size_t bytes = (size_t)req * 2u * sizeof(float);
         if (pa_simple_write(ac->pa, pcm, bytes, &pa_err) >= 0) {
@@ -1239,7 +1352,7 @@ uint32_t fletch_android_audio_push(uint64_t handle, const float *pcm, size_t sam
     }
 #endif
 #if FLETCH_HAVE_ALSA
-    if (ac->audio_live && ac->alsa != NULL) {
+    if (atomic_load_explicit(&ac->audio_live, memory_order_acquire) && ac->alsa != NULL) {
         snd_pcm_sframes_t written = snd_pcm_writei(ac->alsa, pcm, (snd_pcm_uframes_t)req);
         if (written == -EPIPE) {
             (void)snd_pcm_prepare(ac->alsa);
@@ -1252,18 +1365,7 @@ uint32_t fletch_android_audio_push(uint64_t handle, const float *pcm, size_t sam
     }
 #endif
 
-    (void)pthread_mutex_lock(&ac->mu);
-    uint32_t space = ac->cap_frames - ac->count_frames;
-    uint32_t take = (req < space) ? req : space;
-    for (uint32_t i = 0u; i < take; i++) {
-        uint32_t dst = ac->write_pos * 2u;
-        ac->ring[dst] = pcm[i * 2u];
-        ac->ring[dst + 1u] = pcm[i * 2u + 1u];
-        ac->write_pos = (ac->write_pos + 1u) % ac->cap_frames;
-    }
-    ac->count_frames += take;
-    (void)pthread_mutex_unlock(&ac->mu);
-    return take;
+    return fletch_spsc_push(&ac->spsc, pcm, req);
 }
 
 uint32_t fletch_android_audio_pull_test(uint64_t handle, float *out_pcm, size_t sample_count) {
@@ -1271,21 +1373,22 @@ uint32_t fletch_android_audio_pull_test(uint64_t handle, float *out_pcm, size_t 
     FletchAndroidAudio *ac = (FletchAndroidAudio *)(uintptr_t)handle;
     size_t req_sz = sample_count / 2u;
     uint32_t req = (req_sz > (size_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)req_sz;
-    return fletch_android_audio_pull_locked(ac, out_pcm, req);
+    return fletch_spsc_pop(&ac->spsc, out_pcm, req);
 }
 
 uint32_t fletch_android_audio_queued_frames(uint64_t handle) {
     if (handle == 0u) return 0u;
     FletchAndroidAudio *ac = (FletchAndroidAudio *)(uintptr_t)handle;
-    (void)pthread_mutex_lock(&ac->mu);
-    uint32_t q = ac->count_frames;
-    (void)pthread_mutex_unlock(&ac->mu);
-    return q;
+    if (!ac->headless && ac->had_live && !atomic_load_explicit(&ac->audio_live, memory_order_acquire)) {
+        return 0u;
+    }
+    return fletch_spsc_queued(&ac->spsc);
 }
 
 int32_t fletch_android_audio_is_live(uint64_t handle) {
     if (handle == 0u) return 0;
-    return ((FletchAndroidAudio *)(uintptr_t)handle)->audio_live;
+    FletchAndroidAudio *ac = (FletchAndroidAudio *)(uintptr_t)handle;
+    return atomic_load_explicit(&ac->audio_live, memory_order_acquire);
 }
 
 int32_t fletch_android_has_wayland(void) { return FLETCH_HAVE_WAYLAND; }

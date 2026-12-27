@@ -1,7 +1,7 @@
 // Stereo ring-buffer AudioWorkletProcessor for streaming Blood Wasm32 mixer output.
 const RING_FRAMES = 16384;
 const RING_MASK = RING_FRAMES - 1;
-const LOW_WATER_FRAMES = 4096;
+const LOW_WATER_FRAMES = 1024;
 
 class FletchAudioProcessor extends AudioWorkletProcessor {
   constructor() {

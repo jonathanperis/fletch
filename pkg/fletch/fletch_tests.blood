@@ -1902,6 +1902,103 @@ test "M12.3 pure-Blood Ogg Vorbis I decodes real ffmpeg 440Hz stereo fixture" {
     }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn ogg_stream_decode_zero_alloc(mut st: OggStream, mut buf: [f32]) -> u64 {
+    st.decode_next_frame(mut buf)
+}
+
+test "M92C OggStream zero-alloc streaming, seek accuracy, and MusicKind.Ogg loop points" {
+    let ogg = decode_hex_fixture(M12_SINE440_OGG_HEX)
+    let eager = decode_ogg_vorbis(ogg)?
+    let st = OggStream.open(ogg)?
+    assert st.total_frames == eager.frames()
+    let frame_buf: Vec<f32> = Vec.filled(OGG_MAX_FRAME_LEN * 2u64, 0.0f32)
+    let streamed: Vec<f32> = Vec.with_capacity(st.total_frames * 2u64)
+    while st.pos_frames < st.total_frames {
+        let got = ogg_stream_decode_zero_alloc(mut st, mut frame_buf)
+        if got == 0u64 { break }
+        for i in 0..(got * 2u64) { streamed.push(frame_buf[i]) }
+    }
+    assert streamed.len() == eager.samples.len()
+    for i in 0..streamed.len() {
+        assert streamed[i] == eager.samples[i]
+    }
+    // Seek checks: decode_next_frame starts at <= target and reaches past target with finite PCM.
+    let targets: [u64; 2] = [2500u64, 6000u64]
+    for ti in 0..targets.len() {
+        let target = targets[ti]
+        assert st.seek_frame(target)
+        let start_pos = st.pos_frames
+        assert start_pos <= target
+        let got = ogg_stream_decode_zero_alloc(mut st, mut frame_buf)
+        assert got > 0u64
+        assert st.pos_frames > start_pos
+        for k in 0..(got * 2u64) {
+            assert std.f32.is_finite(frame_buf[k])
+        }
+    }
+    // MusicKind.Ogg streaming inside Mixer with loop points, crossfade, play_music_sync, and seek.
+    provide { fletch.Headless.Audio(44100u32) } {
+        let mid = load_music_ogg(ogg)?
+        assert is_music_valid(mid)
+        assert set_music_loop_points(mid, 0.04f32, 0.16f32, 0.02f32)
+        assert play_music_sync([mid]) == 1u32
+        assert is_music_playing(mid)
+        assert seek_music(mid, 0.08f32)
+        let buf: Vec<f32> = Vec.filled(4096u64, 0.0f32)
+        let peak: f32 = 0.0f32
+        for _blk in 0..8u64 {
+            assert fletch.Headless.audio_render_frames(mut buf) == 2048u64
+            for i in 0..buf.len() {
+                assert std.f32.is_finite(buf[i])
+                let a = std.f32.abs(buf[i])
+                if a > peak { peak = a }
+            }
+        }
+        assert peak > 0.05f32
+        assert unload_music(mid)
+    }
+}
+
+test "M92C priority voice stealing, tie-breaking, toggle, and de-click" {
+    let p_tbl: [i32; 4] = [5, 1, 1, 10]
+    let a_tbl: [u64; 4] = [10u64, 20u64, 15u64, 5u64]
+    assert audio_select_steal_victim(p_tbl, a_tbl, 0) == -1
+    assert audio_select_steal_victim(p_tbl, a_tbl, 1) == 2
+    assert audio_select_steal_victim(p_tbl, a_tbl, 10) == 2
+
+    let m = Mixer.new(48000u32)
+    let loud_dc: Vec<f32> = Vec.filled(1024u64, 0.5f32)
+    let sid = m.load_sound(SoundClip.from_stereo_f32(48000u32, loud_dc))
+    let quiet_dc: Vec<f32> = Vec.filled(1024u64, 0.0f32)
+    let sid_q = m.load_sound(SoundClip.from_stereo_f32(48000u32, quiet_dc))
+    for i in 0..MAX_VOICES {
+        let prio = if i == 0u64 { 5 } else if i == 1u64 || i == 2u64 { 1 } else { 10 }
+        let use_id = if i == 1u64 { sid } else { sid_q }
+        assert m.play_priority(use_id, 1.0f32, 0.0f32, 1.0f32, true, prio) == i.to_i32()
+    }
+    assert m.active_voice_count() == 32u32
+    // Lower priority than all active voices must refuse.
+    assert m.play_priority(sid_q, 1.0f32, 0.0f32, 1.0f32, true, 0) == -1
+    // Render one block so slot 1 builds a live non-zero last_out_l/last_out_r.
+    let pre: Vec<f32> = Vec.filled(512u64, 0.0f32)
+    assert m.render_interleaved(mut pre) == 256u64
+    let before_l = pre[510u64]
+    assert before_l > 0.2f32
+    // Priority 1 steals oldest slot with priority 1 (slot 1, age_seq=2 < slot 2, age_seq=3).
+    assert m.play_priority(sid_q, 1.0f32, 0.0f32, 1.0f32, true, 1) == 1
+    // Immediately after steal, de-click tail keeps output near before_l and smoothly decays to ~0.
+    let post: Vec<f32> = Vec.filled(512u64, 0.0f32)
+    assert m.render_interleaved(mut post) == 256u64
+    assert std.f32.abs(post[0u64] - before_l) < 0.02f32
+    assert std.f32.abs(post[128u64]) < 0.02f32
+    // Disabling voice stealing prevents replacing any active slot.
+    m.set_voice_stealing(false)
+    assert m.play_priority(sid_q, 1.0f32, 0.0f32, 1.0f32, true, 100) == -1
+    m.set_voice_stealing(true)
+    assert m.play_priority(sid_q, 1.0f32, 0.0f32, 1.0f32, true, 100) == 2
+}
+
 test "property: Ogg Vorbis decoder handles arbitrary bytes without trapping" (seed: u64, mut random: std.Tape) {
     let _seed = seed
     let n = random.pick(96u64)
