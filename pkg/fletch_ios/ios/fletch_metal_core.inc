@@ -1769,7 +1769,7 @@ static MTLPixelFormat metal_compressed_fmt(uint32_t fmt) {
     switch (fmt) {
         case 0u: return MTLPixelFormatRGBA8Unorm;
         case 1u: return MTLPixelFormatRGBA8Unorm_sRGB;
-#if !TARGET_OS_IPHONE
+#if !FLETCH_MTL_IS_IOS && !TARGET_OS_IPHONE
         case 2u: return MTLPixelFormatBC3_RGBA;
         case 3u: return MTLPixelFormatBC3_RGBA_sRGB;
         case 4u: return MTLPixelFormatBC7_RGBAUnorm;
@@ -1785,7 +1785,7 @@ static int32_t metal_fmt_is_block(uint32_t fmt) {
     return fmt >= 2u && fmt <= 7u;
 }
 
-#if !TARGET_OS_IPHONE
+#if !FLETCH_MTL_IS_IOS && !TARGET_OS_IPHONE
 static int32_t metal_fmt_is_bc(uint32_t fmt) {
     return fmt >= 2u && fmt <= 5u;
 }
@@ -1801,7 +1801,7 @@ int32_t FLETCH_MTL_FN(supports_compressed_texture)(uint64_t handle, uint32_t fmt
         FLETCH_MTL_CTX *ctx = (__bridge FLETCH_MTL_CTX *)(void *)(uintptr_t)handle;
         if (ctx->device == nil) return 0;
         if (fmt <= 1u) return 1;
-#if !TARGET_OS_IPHONE
+#if !FLETCH_MTL_IS_IOS && !TARGET_OS_IPHONE
         if (metal_fmt_is_bc(fmt)) {
             if (@available(macOS 11.0, *)) {
                 return [ctx->device supportsBCTextureCompression] ? 1 : 0;
@@ -2998,23 +2998,25 @@ static BOOL grow_ring_buffer(
     FLETCH_MTL_CTX *ctx
 ) {
     @autoreleasepool {
-        end_active_encoder(ctx);
-        // Wait for prior GPU work using this slot before reallocating a larger buffer.
-        if (ctx->currentCmdBuf == nil && !ctx->offscreen && ctx->currentDrawable != nil) {
-            ctx->currentCmdBuf = [ctx->queue commandBuffer];
-        }
-        if (ctx->currentCmdBuf != nil) {
-            [ctx->currentCmdBuf commit];
-            [ctx->currentCmdBuf waitUntilCompleted];
-            ctx->currentCmdBuf = nil;
-        }
-        if (ctx->lastSubmittedCmdBuf != nil) {
-            [ctx->lastSubmittedCmdBuf waitUntilCompleted];
-            ctx->lastSubmittedCmdBuf = nil;
-        }
         size_t maxLen = (size_t)device.maxBufferLength;
         if (maxLen > 0u && required_total > maxLen) {
             return NO;
+        }
+        if (*buf != nil) {
+            end_active_encoder(ctx);
+            // Wait for prior GPU work using this slot before reallocating a larger buffer.
+            if (ctx->currentCmdBuf == nil && !ctx->offscreen && ctx->currentDrawable != nil) {
+                ctx->currentCmdBuf = [ctx->queue commandBuffer];
+            }
+            if (ctx->currentCmdBuf != nil) {
+                [ctx->currentCmdBuf commit];
+                [ctx->currentCmdBuf waitUntilCompleted];
+                ctx->currentCmdBuf = nil;
+            }
+            if (ctx->lastSubmittedCmdBuf != nil) {
+                [ctx->lastSubmittedCmdBuf waitUntilCompleted];
+                ctx->lastSubmittedCmdBuf = nil;
+            }
         }
         size_t nextCap = (*cap == 0u) ? 65536u : *cap;
         while (nextCap < required_total) {
