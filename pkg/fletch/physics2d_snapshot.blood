@@ -95,23 +95,6 @@ priv fn fps2_read_v2(bytes: [u8], mut cur: Fps2Cursor) -> Option<math.Vec2> {
     .Some(math.Vec2.new(x, y))
 }
 
-priv fn fps2_dup_body(b: view Body2D) -> Body2D {
-    Body2D {
-        gen: b.gen, alive: b.alive, kind: b.kind, shape: b.shape,
-        pos: b.pos, vel: b.vel, inv_mass: b.inv_mass,
-        restitution: b.restitution, friction: b.friction,
-        linear_damping: b.linear_damping, gravity_scale: b.gravity_scale,
-        layer: b.layer, mask: b.mask, is_sensor: b.is_sensor,
-        angle: b.angle, rot_c: b.rot_c, rot_s: b.rot_s,
-        ang_vel: b.ang_vel, inv_inertia: b.inv_inertia,
-        angular_damping: b.angular_damping, fixed_rotation: b.fixed_rotation,
-        is_bullet: b.is_bullet, allow_sleep: b.allow_sleep,
-        is_sleeping: b.is_sleeping, sleep_timer: b.sleep_timer,
-        island_id: b.island_id, sub_group: b.sub_group, cgroup: b.cgroup,
-        solver_mask: b.solver_mask, cflags: b.cflags,
-    }
-}
-
 priv fn fps2_dup_joint(j: view Joint2D) -> Joint2D {
     Joint2D {
         gen: j.gen, alive: j.alive, kind: j.kind, body_a: j.body_a, body_b: j.body_b,
@@ -289,7 +272,7 @@ pub fn PhysicsSnapshot2D.capture_into(mut snap: PhysicsSnapshot2D, w: view Physi
     snap.moving_kin_count = w.moving_kin_count
 
     snap.bodies.clear()
-    for i in 0..w.bodies.len() { snap.bodies.push(fps2_dup_body(w.bodies[i])) }
+    for i in 0..w.bodies.len() { snap.bodies.push(Body2D.duplicate(w.bodies[i])) }
     snap.forces.clear()
     for i in 0..w.forces.len() { snap.forces.push(w.forces[i]) }
     snap.torques.clear()
@@ -332,8 +315,44 @@ pub fn PhysicsSnapshot2D.capture_into(mut snap: PhysicsSnapshot2D, w: view Physi
     }
 }
 
-/// Restores `w` from `snap` and rebuilds the 3-tree `Broadphase2D` so resumed steps match bit-for-bit.
-pub fn PhysicsSnapshot2D.restore(snap: view PhysicsSnapshot2D, mut w: PhysicsWorld2D) {
+/// Restores `w` from `snap` with zero heap allocations after warmup, validating capacities and
+/// shape handles before mutating `w`, rehashing the manifold cache, recomputing counters, and
+/// rebuilding the 3-tree `Broadphase2D` in canonical body order.
+pub fn PhysicsSnapshot2D.restore(snap: view PhysicsSnapshot2D, mut w: PhysicsWorld2D) -> bool {
+    let nb = snap.bodies.len()
+    let nj = snap.joints.len()
+    if nb > MAX_PHYSICS2D_BODIES || nj > MAX_PHYSICS2D_JOINTS { return false }
+    if snap.forces.len() != nb || snap.torques.len() != nb || snap.joint_states.len() != nj { return false }
+    if nb > w.tgs_scratch.b_vx.len() || nj > w.joint_cap || snap.prev_contact_pairs.len() > w.pair_cap { return false }
+    if snap.free_list.len() > nb || snap.joint_free.len() > nj { return false }
+    for i in 0..nb {
+        let b: view Body2D = snap.bodies[i]
+        if b.alive {
+            match b.shape {
+                .ConvexPoly { poly } => { if pw2d_get_poly_slot(w, poly) is .None { return false } }
+                .Compound { compound } => { if pw2d_get_compound_slot(w, compound) is .None { return false } }
+                _ => {}
+            }
+        }
+    }
+    for i in 0..snap.free_list.len() {
+        let idx = snap.free_list[i].to_u64()
+        if idx >= nb || snap.bodies[idx].alive { return false }
+    }
+    for i in 0..snap.joint_free.len() {
+        let idx = snap.joint_free[i].to_u64()
+        if idx >= nj || snap.joints[idx].alive { return false }
+    }
+    for i in 0..nj {
+        let jt: view Joint2D = snap.joints[i]
+        if jt.alive {
+            let ia = jt.body_a.id.to_u64(); let ib = jt.body_b.id.to_u64()
+            if ia == ib || ia >= nb || ib >= nb { return false }
+            if !snap.bodies[ia].alive || snap.bodies[ia].gen != jt.body_a.gen { return false }
+            if !snap.bodies[ib].alive || snap.bodies[ib].gen != jt.body_b.gen { return false }
+        }
+    }
+
     w.gravity = snap.gravity
     w.solver_iterations = snap.solver_iterations
     w.contact_hertz = snap.contact_hertz
@@ -343,152 +362,345 @@ pub fn PhysicsSnapshot2D.restore(snap: view PhysicsSnapshot2D, mut w: PhysicsWor
     w.enable_sleeping = snap.enable_sleeping
     w.sleep_time_threshold = snap.sleep_time_threshold
     w.hit_event_threshold = snap.hit_event_threshold
-    w.live_count = snap.live_count
-    w.joint_live_count = snap.joint_live_count
-    w.no_collide_joints = snap.no_collide_joints
-    w.bullet_count = snap.bullet_count
-    w.awake_dyn_count = snap.awake_dyn_count
-    w.moving_kin_count = snap.moving_kin_count
+    w.events_dirty = false
 
     w.bodies.clear()
-    for i in 0..snap.bodies.len() { w.bodies.push(fps2_dup_body(snap.bodies[i])) }
+    for i in 0..nb { w.bodies.push(Body2D.duplicate(snap.bodies[i])) }
     w.forces.clear()
-    for i in 0..snap.forces.len() { w.forces.push(snap.forces[i]) }
+    for i in 0..nb { w.forces.push(snap.forces[i]) }
     w.torques.clear()
-    for i in 0..snap.torques.len() { w.torques.push(snap.torques[i]) }
+    for i in 0..nb { w.torques.push(snap.torques[i]) }
     w.free_list.clear()
     for i in 0..snap.free_list.len() { w.free_list.push(snap.free_list[i]) }
     w.contacts.clear()
     w.broken_joints.clear()
     w.contact_events.clear()
     w.cur_contact_pairs.clear()
+    w.contact_pre_vn.clear()
 
     w.joints.clear()
-    for i in 0..snap.joints.len() { w.joints.push(fps2_dup_joint(snap.joints[i])) }
+    for i in 0..nj { w.joints.push(fps2_dup_joint(snap.joints[i])) }
     w.joint_states.clear()
-    for i in 0..snap.joint_states.len() { w.joint_states.push(snap.joint_states[i]) }
+    for i in 0..nj { w.joint_states.push(snap.joint_states[i]) }
     w.joint_free.clear()
     for i in 0..snap.joint_free.len() { w.joint_free.push(snap.joint_free[i]) }
     w.prev_contact_pairs.clear()
     for i in 0..snap.prev_contact_pairs.len() { w.prev_contact_pairs.push(snap.prev_contact_pairs[i]) }
 
+    // Recompute all world counters and per-body no-collide counts from restored slots.
+    if w.body_no_collide_cnt.len() < nb {
+        w.body_no_collide_cnt.reserve(nb - w.body_no_collide_cnt.len())
+        while w.body_no_collide_cnt.len() < nb { w.body_no_collide_cnt.push(0u16) }
+    }
+    while w.body_no_collide_cnt.len() > nb { let _ = w.body_no_collide_cnt.try_pop() }
+    for i in 0..nb { w.body_no_collide_cnt[i] = 0u16 }
+    if w.ccd_adv_frac.len() < nb {
+        w.ccd_adv_frac.reserve(nb - w.ccd_adv_frac.len())
+        while w.ccd_adv_frac.len() < nb { w.ccd_adv_frac.push(0.0f32) }
+    }
+    while w.ccd_adv_frac.len() > nb { let _ = w.ccd_adv_frac.try_pop() }
+    for i in 0..nb { w.ccd_adv_frac[i] = 0.0f32 }
+
+    let live_c = 0u64; let bul_c = 0u32; let awake_c = 0u64; let kin_c = 0u64
+    for i in 0..nb {
+        let b = w.bodies[i]
+        if !b.alive { continue }
+        live_c = live_c + 1u64
+        if b.is_bullet { bul_c = bul_c + 1u32 }
+        if b.kind == .Dynamic && !b.is_sleeping { awake_c = awake_c + 1u64 }
+        if b.kind == .Kinematic && (b.vel.x != 0.0f32 || b.vel.y != 0.0f32 || b.ang_vel != 0.0f32) {
+            kin_c = kin_c + 1u64
+        }
+    }
+    let jlive_c = 0u64; let nc_c = 0u32
+    for i in 0..nj {
+        let jt = w.joints[i]
+        if !jt.alive { continue }
+        jlive_c = jlive_c + 1u64
+        if !jt.collide_connected {
+            nc_c = nc_c + 1u32
+            let ia = jt.body_a.id.to_u64(); let ib = jt.body_b.id.to_u64()
+            if ia < nb && w.body_no_collide_cnt[ia] < 65535u16 { w.body_no_collide_cnt[ia] = w.body_no_collide_cnt[ia] + 1u16 }
+            if ib < nb && w.body_no_collide_cnt[ib] < 65535u16 { w.body_no_collide_cnt[ib] = w.body_no_collide_cnt[ib] + 1u16 }
+        }
+    }
+    w.live_count = live_c
+    w.joint_live_count = jlive_c
+    w.no_collide_joints = nc_c
+    w.bullet_count = bul_c
+    w.awake_dyn_count = awake_c
+    w.moving_kin_count = kin_c
+
+    // Re-hash manifold_cache entries via linear probing so any contact_cap restores cleanly.
     w.manifold_cache.clear()
-    w.manifold_cache.cur_stamp = snap.mc_stamp
+    w.manifold_cache.cur_stamp = if snap.mc_stamp == 0u32 { 1u32 } else { snap.mc_stamp }
     let mcap = w.manifold_cache.stamps.len()
-    for k in 0..snap.mc_indices.len() {
-        let idx = snap.mc_indices[k].to_u64()
-        if idx >= mcap { continue }
-        w.manifold_cache.keys[idx] = snap.mc_keys[k]
-        w.manifold_cache.gen_a[idx] = snap.mc_gen_a[k]
-        w.manifold_cache.gen_b[idx] = snap.mc_gen_b[k]
-        w.manifold_cache.stamps[idx] = snap.mc_stamps[k]
-        w.manifold_cache.cnt[idx] = snap.mc_cnt[k]
-        let dst = idx * 2u64
-        let src = k * 2u64
-        for m in 0..2u64 {
-            if src + m < snap.mc_jn.len() && dst + m < w.manifold_cache.jn.len() {
-                w.manifold_cache.feat[dst + m] = snap.mc_feat[src + m]
-                w.manifold_cache.lx[dst + m] = snap.mc_lx[src + m]
-                w.manifold_cache.ly[dst + m] = snap.mc_ly[src + m]
-                w.manifold_cache.jn[dst + m] = snap.mc_jn[src + m]
-                w.manifold_cache.jt[dst + m] = snap.mc_jt[src + m]
+    let mask = w.manifold_cache.mask
+    if mcap > 0u64 {
+        for k in 0..snap.mc_indices.len() {
+            let key = snap.mc_keys[k]
+            let st = snap.mc_stamps[k]
+            if st == 0u32 { continue }
+            let slot = pair_hash_2d(key) & mask
+            let placed = false
+            for _probe in 0..std.num.min(mcap, 16u64) {
+                if slot >= mcap { break }
+                if w.manifold_cache.stamps[slot] == 0u32 || (w.manifold_cache.keys[slot] == key && w.manifold_cache.gen_a[slot] == snap.mc_gen_a[k] && w.manifold_cache.gen_b[slot] == snap.mc_gen_b[k]) {
+                    w.manifold_cache.keys[slot] = key
+                    w.manifold_cache.gen_a[slot] = snap.mc_gen_a[k]
+                    w.manifold_cache.gen_b[slot] = snap.mc_gen_b[k]
+                    w.manifold_cache.stamps[slot] = st
+                    w.manifold_cache.cnt[slot] = snap.mc_cnt[k]
+                    let dst = slot * 2u64
+                    let src = k * 2u64
+                    for m in 0..2u64 {
+                        if src + m < snap.mc_jn.len() && dst + m < w.manifold_cache.jn.len() {
+                            w.manifold_cache.feat[dst + m] = snap.mc_feat[src + m]
+                            w.manifold_cache.lx[dst + m] = snap.mc_lx[src + m]
+                            w.manifold_cache.ly[dst + m] = snap.mc_ly[src + m]
+                            w.manifold_cache.jn[dst + m] = snap.mc_jn[src + m]
+                            w.manifold_cache.jt[dst + m] = snap.mc_jt[src + m]
+                        }
+                    }
+                    placed = true
+                    break
+                }
+                slot = (slot + 1u64) & mask
             }
+            let _ = placed
         }
     }
 
-    // Rebuild 3-tree Broadphase2D cleanly so proxy IDs and tree layout match deterministic history.
-    w.broadphase = Broadphase2D.new(std.num.max(w.bodies.len(), 64u64))
-    w.recycle_cache.invalidate()
-    for i in 0..w.bodies.len() {
+    // Zero-alloc rebuild of the 3-tree Broadphase2D in canonical body order.
+    w.broadphase.clear()
+    for i in 0..nb {
         if w.bodies[i].alive {
             pw2d_sync_body_proxy(mut w, i)
         }
     }
+    true
+}
+
+priv fn fps2_hash_shape(h: u64, sh: Shape2D) -> u64 {
+    match sh {
+        .Circle { radius } => fps2_fnv_f32(fps2_fnv_u8(h, 0u8), radius),
+        .Box { half_w, half_h } => fps2_fnv_f32(fps2_fnv_f32(fps2_fnv_u8(h, 1u8), half_w), half_h),
+        .Capsule { radius, half_height } => fps2_fnv_f32(fps2_fnv_f32(fps2_fnv_u8(h, 2u8), radius), half_height),
+        .ConvexPoly { poly } => fps2_fnv_u32(fps2_fnv_u32(fps2_fnv_u8(h, 3u8), poly.id), poly.gen),
+        .Compound { compound } => fps2_fnv_u32(fps2_fnv_u32(fps2_fnv_u8(h, 4u8), compound.id), compound.gen),
+    }
+}
+
+priv fn fps2_hash_mc_entry(
+    key: u64, ga: u32, gb: u32, st: u32, cnt: u8,
+    f0: u32, lx0: f32, ly0: f32, jn0: f32, jt0: f32,
+    f1: u32, lx1: f32, ly1: f32, jn1: f32, jt1: f32,
+) -> u64 {
+    let eh = 14695981039346656037u64
+    eh = fps2_fnv_u64(eh, key)
+    eh = fps2_fnv_u32(eh, ga)
+    eh = fps2_fnv_u32(eh, gb)
+    eh = fps2_fnv_u32(eh, st)
+    eh = fps2_fnv_u8(eh, cnt)
+    eh = fps2_fnv_f32(fps2_fnv_f32(fps2_fnv_f32(fps2_fnv_f32(fps2_fnv_u32(eh, f0), lx0), ly0), jn0), jt0)
+    eh = fps2_fnv_f32(fps2_fnv_f32(fps2_fnv_f32(fps2_fnv_f32(fps2_fnv_u32(eh, f1), lx1), ly1), jn1), jt1)
+    eh
 }
 
 priv fn fps2_hash_core(
     gravity: math.Vec2,
+    solver_iterations: u32,
+    contact_hertz: f32,
+    contact_damping_ratio: f32,
+    length_units_per_meter: f32,
+    speculative_distance: f32,
+    enable_sleeping: bool,
+    sleep_time_threshold: f32,
+    hit_event_threshold: f32,
     live_count: u64,
     joint_live_count: u64,
+    no_collide_joints: u32,
+    bullet_count: u32,
     awake_dyn_count: u64,
+    moving_kin_count: u64,
     bodies: [Body2D],
+    forces: [math.Vec2],
+    torques: [f32],
+    free_list: [u32],
     joints: [Joint2D],
     joint_states: [JointSolverState2D],
+    joint_free: [u32],
+    prev_contact_pairs: [ContactPairKey2D],
     mc_stamp: u32,
 ) -> u64 {
     let h = 14695981039346656037u64
     h = fps2_fnv_f32(fps2_fnv_f32(h, gravity.x), gravity.y)
+    h = fps2_fnv_u32(h, solver_iterations)
+    h = fps2_fnv_f32(h, contact_hertz)
+    h = fps2_fnv_f32(h, contact_damping_ratio)
+    h = fps2_fnv_f32(h, length_units_per_meter)
+    h = fps2_fnv_f32(h, speculative_distance)
+    h = fps2_fnv_u8(h, if enable_sleeping { 1u8 } else { 0u8 })
+    h = fps2_fnv_f32(h, sleep_time_threshold)
+    h = fps2_fnv_f32(h, hit_event_threshold)
     h = fps2_fnv_u64(h, live_count)
     h = fps2_fnv_u64(h, joint_live_count)
+    h = fps2_fnv_u32(h, no_collide_joints)
+    h = fps2_fnv_u32(h, bullet_count)
     h = fps2_fnv_u64(h, awake_dyn_count)
+    h = fps2_fnv_u64(h, moving_kin_count)
     h = fps2_fnv_u32(h, mc_stamp)
+    h = fps2_fnv_u64(h, bodies.len())
     for i in 0..bodies.len() {
         let b = bodies[i]
         h = fps2_fnv_u32(h, b.gen)
         h = fps2_fnv_u8(h, if b.alive { 1u8 } else { 0u8 })
         h = fps2_fnv_u8(h, fps2_body_kind_u8(b.kind))
         if b.alive {
+            h = fps2_hash_shape(h, b.shape)
             h = fps2_fnv_f32(fps2_fnv_f32(h, b.pos.x), b.pos.y)
             h = fps2_fnv_f32(fps2_fnv_f32(h, b.vel.x), b.vel.y)
+            h = fps2_fnv_f32(h, b.inv_mass)
+            h = fps2_fnv_f32(fps2_fnv_f32(h, b.restitution), b.friction)
+            h = fps2_fnv_f32(fps2_fnv_f32(h, b.linear_damping), b.gravity_scale)
+            h = fps2_fnv_u32(fps2_fnv_u32(h, b.layer), b.mask)
+            h = fps2_fnv_u8(h, if b.is_sensor { 1u8 } else { 0u8 })
             h = fps2_fnv_f32(fps2_fnv_f32(h, b.angle), b.ang_vel)
+            h = fps2_fnv_f32(fps2_fnv_f32(h, b.inv_inertia), b.angular_damping)
+            h = fps2_fnv_u8(h, if b.fixed_rotation { 1u8 } else { 0u8 })
+            h = fps2_fnv_u8(h, if b.is_bullet { 1u8 } else { 0u8 })
+            h = fps2_fnv_u8(h, if b.allow_sleep { 1u8 } else { 0u8 })
             h = fps2_fnv_u8(h, if b.is_sleeping { 1u8 } else { 0u8 })
             h = fps2_fnv_f32(h, b.sleep_timer)
+            h = fps2_fnv_u32(h, b.island_id)
+            h = fps2_fnv_u32(h, b.sub_group.to_u32())
+            h = fps2_fnv_u8(h, b.cgroup)
+            h = fps2_fnv_u32(fps2_fnv_u32(h, b.solver_mask), b.cflags)
         }
     }
+    h = fps2_fnv_u64(h, forces.len())
+    for i in 0..forces.len() { h = fps2_fnv_f32(fps2_fnv_f32(h, forces[i].x), forces[i].y) }
+    h = fps2_fnv_u64(h, torques.len())
+    for i in 0..torques.len() { h = fps2_fnv_f32(h, torques[i]) }
+    h = fps2_fnv_u64(h, free_list.len())
+    for i in 0..free_list.len() { h = fps2_fnv_u32(h, free_list[i]) }
+    h = fps2_fnv_u64(h, joints.len())
     for i in 0..joints.len() {
         let j = joints[i]
         h = fps2_fnv_u32(h, j.gen)
         h = fps2_fnv_u8(h, if j.alive { 1u8 } else { 0u8 })
         h = fps2_fnv_u8(h, fps2_joint_kind_u8(j.kind))
         if j.alive && i < joint_states.len() {
+            h = fps2_fnv_u32(fps2_fnv_u32(h, j.body_a.id), j.body_a.gen)
+            h = fps2_fnv_u32(fps2_fnv_u32(h, j.body_b.id), j.body_b.gen)
+            h = fps2_fnv_f32(fps2_fnv_f32(fps2_fnv_f32(h, j.rest_length), j.stiffness), j.damping)
+            h = fps2_fnv_f32(fps2_fnv_f32(h, j.local_anchor_a.x), j.local_anchor_a.y)
+            h = fps2_fnv_f32(fps2_fnv_f32(h, j.local_anchor_b.x), j.local_anchor_b.y)
+            h = fps2_fnv_f32(fps2_fnv_f32(h, j.local_axis_a.x), j.local_axis_a.y)
+            h = fps2_fnv_f32(fps2_fnv_f32(h, j.min_length), j.max_length)
+            h = fps2_fnv_f32(fps2_fnv_f32(h, j.hertz), j.damping_ratio)
+            h = fps2_fnv_u8(h, if j.enable_limit { 1u8 } else { 0u8 })
+            h = fps2_fnv_f32(fps2_fnv_f32(h, j.lower_limit), j.upper_limit)
+            h = fps2_fnv_u8(h, if j.enable_motor { 1u8 } else { 0u8 })
+            h = fps2_fnv_f32(fps2_fnv_f32(fps2_fnv_f32(h, j.motor_speed), j.max_motor_force), j.max_motor_torque)
+            h = fps2_fnv_f32(h, j.reference_angle)
+            h = fps2_fnv_f32(fps2_fnv_f32(h, j.linear_offset.x), j.linear_offset.y)
+            h = fps2_fnv_f32(fps2_fnv_f32(h, j.angular_offset), j.correction_factor)
+            h = fps2_fnv_u8(h, if j.collide_connected { 1u8 } else { 0u8 })
+            h = fps2_fnv_f32(fps2_fnv_f32(h, j.break_force), j.break_torque)
             let st = joint_states[i]
-            h = fps2_fnv_f32(h, st.jn)
-            h = fps2_fnv_f32(fps2_fnv_f32(h, st.jx), st.jy)
-            h = fps2_fnv_f32(h, st.j_ang)
+            h = fps2_fnv_f32(fps2_fnv_f32(fps2_fnv_f32(h, st.jn), st.jx), st.jy)
+            h = fps2_fnv_f32(fps2_fnv_f32(fps2_fnv_f32(h, st.j_ang), st.j_lim), st.j_mot)
+            h = fps2_fnv_f32(fps2_fnv_f32(fps2_fnv_f32(h, st.j_spring), st.reaction_force), st.reaction_torque)
         }
+    }
+    h = fps2_fnv_u64(h, joint_free.len())
+    for i in 0..joint_free.len() { h = fps2_fnv_u32(h, joint_free[i]) }
+    h = fps2_fnv_u64(h, prev_contact_pairs.len())
+    for i in 0..prev_contact_pairs.len() {
+        let p = prev_contact_pairs[i]
+        h = fps2_fnv_u32(fps2_fnv_u32(fps2_fnv_u32(fps2_fnv_u32(h, p.ia), p.ga), p.ib), p.gb)
+        h = fps2_fnv_f32(fps2_fnv_f32(fps2_fnv_f32(fps2_fnv_f32(h, p.px), p.py), p.nx), p.ny)
+        h = fps2_fnv_u8(fps2_fnv_f32(h, p.approach_speed), p.is_sensor)
     }
     h
 }
 
 /// Deterministic FNV-1a hash of `PhysicsWorld2D` simulation state (bodies, sleep, joints, cache).
+/// Manifold cache entries are mixed commutatively so the hash is invariant across `contact_cap`.
 pub fn PhysicsWorld2D.state_hash(w: view PhysicsWorld2D) -> u64 {
     let h = fps2_hash_core(
-        w.gravity, w.live_count, w.joint_live_count, w.awake_dyn_count,
-        w.bodies, w.joints, w.joint_states, w.manifold_cache.cur_stamp,
+        w.gravity, w.solver_iterations, w.contact_hertz, w.contact_damping_ratio,
+        w.length_units_per_meter, w.speculative_distance, w.enable_sleeping,
+        w.sleep_time_threshold, w.hit_event_threshold,
+        w.live_count, w.joint_live_count, w.no_collide_joints, w.bullet_count,
+        w.awake_dyn_count, w.moving_kin_count,
+        w.bodies, w.forces, w.torques, w.free_list,
+        w.joints, w.joint_states, w.joint_free, w.prev_contact_pairs,
+        w.manifold_cache.cur_stamp,
     )
     let prev_st = if w.manifold_cache.cur_stamp > 1u32 { w.manifold_cache.cur_stamp - 1u32 } else { 0u32 }
+    let mc_sum = 0u64; let mc_xor = 0u64; let mc_cnt_act = 0u64
     for i in 0..w.manifold_cache.stamps.len() {
         let s = w.manifold_cache.stamps[i]
         if s != 0u32 && (s == w.manifold_cache.cur_stamp || (prev_st > 0u32 && s == prev_st)) {
-            h = fps2_fnv_u32(h, i.to_u32())
-            h = fps2_fnv_u64(h, w.manifold_cache.keys[i])
-            h = fps2_fnv_u8(h, w.manifold_cache.cnt[i])
             let b = i * 2u64
-            for m in 0..2u64 {
-                h = fps2_fnv_f32(fps2_fnv_f32(h, w.manifold_cache.jn[b + m]), w.manifold_cache.jt[b + m])
-            }
+            let eh = fps2_hash_mc_entry(
+                w.manifold_cache.keys[i], w.manifold_cache.gen_a[i], w.manifold_cache.gen_b[i], s, w.manifold_cache.cnt[i],
+                w.manifold_cache.feat[b], w.manifold_cache.lx[b], w.manifold_cache.ly[b], w.manifold_cache.jn[b], w.manifold_cache.jt[b],
+                w.manifold_cache.feat[b + 1u64], w.manifold_cache.lx[b + 1u64], w.manifold_cache.ly[b + 1u64], w.manifold_cache.jn[b + 1u64], w.manifold_cache.jt[b + 1u64],
+            )
+            mc_sum = mc_sum.wrapping_add(eh)
+            mc_xor = mc_xor ^ eh
+            mc_cnt_act = mc_cnt_act + 1u64
         }
     }
-    h
+    fps2_fnv_u64(fps2_fnv_u64(fps2_fnv_u64(h, mc_cnt_act), mc_sum), mc_xor)
 }
 
 pub fn PhysicsSnapshot2D.checksum(snap: view PhysicsSnapshot2D) -> u64 {
     let h = fps2_hash_core(
-        snap.gravity, snap.live_count, snap.joint_live_count, snap.awake_dyn_count,
-        snap.bodies, snap.joints, snap.joint_states, snap.mc_stamp,
+        snap.gravity, snap.solver_iterations, snap.contact_hertz, snap.contact_damping_ratio,
+        snap.length_units_per_meter, snap.speculative_distance, snap.enable_sleeping,
+        snap.sleep_time_threshold, snap.hit_event_threshold,
+        snap.live_count, snap.joint_live_count, snap.no_collide_joints, snap.bullet_count,
+        snap.awake_dyn_count, snap.moving_kin_count,
+        snap.bodies, snap.forces, snap.torques, snap.free_list,
+        snap.joints, snap.joint_states, snap.joint_free, snap.prev_contact_pairs,
+        snap.mc_stamp,
     )
+    let mc_sum = 0u64; let mc_xor = 0u64; let mc_cnt_act = 0u64
     for k in 0..snap.mc_indices.len() {
-        h = fps2_fnv_u32(h, snap.mc_indices[k])
-        h = fps2_fnv_u64(h, snap.mc_keys[k])
-        h = fps2_fnv_u8(h, snap.mc_cnt[k])
         let b = k * 2u64
-        for m in 0..2u64 {
-            if b + m < snap.mc_jn.len() {
-                h = fps2_fnv_f32(fps2_fnv_f32(h, snap.mc_jn[b + m]), snap.mc_jt[b + m])
-            }
-        }
+        if b + 1u64 >= snap.mc_jt.len() { continue }
+        let eh = fps2_hash_mc_entry(
+            snap.mc_keys[k], snap.mc_gen_a[k], snap.mc_gen_b[k], snap.mc_stamps[k], snap.mc_cnt[k],
+            snap.mc_feat[b], snap.mc_lx[b], snap.mc_ly[b], snap.mc_jn[b], snap.mc_jt[b],
+            snap.mc_feat[b + 1u64], snap.mc_lx[b + 1u64], snap.mc_ly[b + 1u64], snap.mc_jn[b + 1u64], snap.mc_jt[b + 1u64],
+        )
+        mc_sum = mc_sum.wrapping_add(eh)
+        mc_xor = mc_xor ^ eh
+        mc_cnt_act = mc_cnt_act + 1u64
     }
-    h
+    fps2_fnv_u64(fps2_fnv_u64(fps2_fnv_u64(h, mc_cnt_act), mc_sum), mc_xor)
+}
+
+pub fn PhysicsWorld2D.capture_snapshot_into(w: view PhysicsWorld2D, mut snap: PhysicsSnapshot2D) {
+    snap.capture_into(w)
+}
+
+pub fn PhysicsWorld2D.capture_snapshot(w: view PhysicsWorld2D) -> PhysicsSnapshot2D {
+    let snap = PhysicsSnapshot2D.empty()
+    snap.capture_into(w)
+    snap
+}
+
+pub fn PhysicsWorld2D.restore_snapshot(mut w: PhysicsWorld2D, snap: view PhysicsSnapshot2D) -> bool {
+    snap.restore(mut w)
+}
+
+pub fn PhysicsWorld2D.state_checksum(w: view PhysicsWorld2D) -> u64 {
+    w.state_hash()
 }
 
 /// Encodes `snap` into explicit little-endian `"FPS2"` v1 wire bytes with FNV-1a payload checksum.
@@ -650,6 +862,9 @@ pub fn PhysicsSnapshot2D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot2D> {
     if lc > MAX_PHYSICS2D_BODIES || jlc > MAX_PHYSICS2D_JOINTS || adc > MAX_PHYSICS2D_BODIES || mkc > MAX_PHYSICS2D_BODIES {
         return .None
     }
+    if si == 0u32 || si > 64u32 || ch <= 0.0f32 || cdr < 0.0f32 || lupm < 0.0f32 || sd < 0.0f32 || stt <= 0.0f32 || het < 0.0f32 {
+        return .None
+    }
     snap.gravity = grav; snap.solver_iterations = si
     snap.contact_hertz = ch; snap.contact_damping_ratio = cdr
     snap.length_units_per_meter = lupm; snap.speculative_distance = sd
@@ -658,7 +873,7 @@ pub fn PhysicsSnapshot2D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot2D> {
     snap.bullet_count = bc; snap.awake_dyn_count = adc; snap.moving_kin_count = mkc
 
     let .Some(nb) = fps2_read_u32(bytes, mut cur) else { return .None }
-    if nb.to_u64() > MAX_PHYSICS2D_BODIES || nb.to_u64() > bytes.len() / 32u64 { return .None }
+    if nb.to_u64() > MAX_PHYSICS2D_BODIES || nb.to_u64() > (bytes.len() - cur.pos) / 96u64 { return .None }
     snap.bodies.reserve(nb.to_u64())
     for _i in 0..nb.to_u64() {
         let .Some(gen) = fps2_read_u32(bytes, mut cur) else { return .None }
@@ -692,6 +907,23 @@ pub fn PhysicsSnapshot2D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot2D> {
         let .Some(cg) = fps2_read_u8(bytes, mut cur) else { return .None }
         let .Some(smask) = fps2_read_u32(bytes, mut cur) else { return .None }
         let .Some(cflags) = fps2_read_u32(bytes, mut cur) else { return .None }
+        if alive {
+            if gen == 0u32 { return .None }
+            let shape_ok = match shape {
+                .Circle { radius } => radius > 0.0f32,
+                .Box { half_w, half_h } => half_w > 0.0f32 && half_h > 0.0f32,
+                .Capsule { radius, half_height } => radius > 0.0f32 && half_height >= 0.0f32,
+                .ConvexPoly { poly } => poly.gen != 0u32,
+                .Compound { compound } => compound.gen != 0u32,
+            }
+            if !shape_ok { return .None }
+            if im < 0.0f32 || ii < 0.0f32 || rest < 0.0f32 || fric < 0.0f32 || ld < 0.0f32 || ad < 0.0f32 || st < 0.0f32 { return .None }
+            if kind != .Dynamic && (im != 0.0f32 || ii != 0.0f32) { return .None }
+            if fr && ii != 0.0f32 { return .None }
+            let exp_c = std.f64.cos(angle.to_f64()).to_f32()
+            let exp_s = std.f64.sin(angle.to_f64()).to_f32()
+            if std.f32.abs(rc - exp_c) > 1e-3f32 || std.f32.abs(rs - exp_s) > 1e-3f32 { return .None }
+        }
         snap.bodies.push(Body2D {
             gen, alive, kind, shape, pos, vel, inv_mass: im, restitution: rest, friction: fric,
             linear_damping: ld, gravity_scale: gs, layer, mask, is_sensor: is_sens,
@@ -703,30 +935,33 @@ pub fn PhysicsSnapshot2D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot2D> {
     }
 
     let .Some(nf) = fps2_read_u32(bytes, mut cur) else { return .None }
-    if nf.to_u64() > MAX_PHYSICS2D_BODIES || nf.to_u64() > bytes.len() / 8u64 { return .None }
+    if nf != nb || nf.to_u64() > (bytes.len() - cur.pos) / 8u64 { return .None }
     snap.forces.reserve(nf.to_u64())
     for _i in 0..nf.to_u64() {
         let .Some(f) = fps2_read_v2(bytes, mut cur) else { return .None }
         snap.forces.push(f)
     }
     let .Some(nt) = fps2_read_u32(bytes, mut cur) else { return .None }
-    if nt.to_u64() > MAX_PHYSICS2D_BODIES || nt.to_u64() > bytes.len() / 4u64 { return .None }
+    if nt != nb || nt.to_u64() > (bytes.len() - cur.pos) / 4u64 { return .None }
     snap.torques.reserve(nt.to_u64())
     for _i in 0..nt.to_u64() {
         let .Some(t) = fps2_read_f32(bytes, mut cur) else { return .None }
         snap.torques.push(t)
     }
     let .Some(nfl) = fps2_read_u32(bytes, mut cur) else { return .None }
-    if nfl.to_u64() > MAX_PHYSICS2D_BODIES || nfl.to_u64() > bytes.len() / 4u64 { return .None }
+    if nfl.to_u64() > nb.to_u64() || nfl.to_u64() > (bytes.len() - cur.pos) / 4u64 { return .None }
+    let seen_b: Vec<u8> = Vec.filled(nb.to_u64(), 0u8)
     snap.free_list.reserve(nfl.to_u64())
     for _i in 0..nfl.to_u64() {
         let .Some(idx) = fps2_read_u32(bytes, mut cur) else { return .None }
-        if idx.to_u64() >= nb.to_u64() { return .None }
+        let iu = idx.to_u64()
+        if iu >= nb.to_u64() || snap.bodies[iu].alive || seen_b[iu] != 0u8 { return .None }
+        seen_b[iu] = 1u8
         snap.free_list.push(idx)
     }
 
     let .Some(nj) = fps2_read_u32(bytes, mut cur) else { return .None }
-    if nj.to_u64() > MAX_PHYSICS2D_JOINTS || nj.to_u64() > bytes.len() / 32u64 { return .None }
+    if nj.to_u64() > MAX_PHYSICS2D_JOINTS || nj.to_u64() > (bytes.len() - cur.pos) / 116u64 { return .None }
     snap.joints.reserve(nj.to_u64())
     for _i in 0..nj.to_u64() {
         let .Some(gen) = fps2_read_u32(bytes, mut cur) else { return .None }
@@ -761,6 +996,13 @@ pub fn PhysicsSnapshot2D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot2D> {
         let .Some(cc) = fps2_read_bool(bytes, mut cur) else { return .None }
         let .Some(bf) = fps2_read_f32(bytes, mut cur) else { return .None }
         let .Some(bt) = fps2_read_f32(bytes, mut cur) else { return .None }
+        if alive {
+            if gen == 0u32 || ba_id == bb_id || ba_id >= nb || bb_id >= nb || ba_g == 0u32 || bb_g == 0u32 { return .None }
+            if !snap.bodies[ba_id.to_u64()].alive || snap.bodies[ba_id.to_u64()].gen != ba_g { return .None }
+            if !snap.bodies[bb_id.to_u64()].alive || snap.bodies[bb_id.to_u64()].gen != bb_g { return .None }
+            if rl < 0.0f32 || stf < 0.0f32 || dmp < 0.0f32 || mnl < 0.0f32 || mxl < 0.0f32 || hz < 0.0f32 || dr < 0.0f32 { return .None }
+            if mmf < 0.0f32 || mmt < 0.0f32 || cf < 0.0f32 || bf < 0.0f32 || bt < 0.0f32 { return .None }
+        }
         snap.joints.push(Joint2D {
             gen, alive, kind,
             body_a: Body2DId { id: ba_id, gen: ba_g }, body_b: Body2DId { id: bb_id, gen: bb_g },
@@ -774,7 +1016,7 @@ pub fn PhysicsSnapshot2D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot2D> {
         })
     }
     let .Some(njs) = fps2_read_u32(bytes, mut cur) else { return .None }
-    if njs.to_u64() > MAX_PHYSICS2D_JOINTS || njs.to_u64() > bytes.len() / 36u64 { return .None }
+    if njs != nj || njs.to_u64() > (bytes.len() - cur.pos) / 36u64 { return .None }
     snap.joint_states.reserve(njs.to_u64())
     for _i in 0..njs.to_u64() {
         let .Some(jn) = fps2_read_f32(bytes, mut cur) else { return .None }
@@ -791,16 +1033,21 @@ pub fn PhysicsSnapshot2D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot2D> {
         })
     }
     let .Some(njf) = fps2_read_u32(bytes, mut cur) else { return .None }
-    if njf.to_u64() > MAX_PHYSICS2D_JOINTS || njf.to_u64() > bytes.len() / 4u64 { return .None }
+    if njf.to_u64() > nj.to_u64() || njf.to_u64() > (bytes.len() - cur.pos) / 4u64 { return .None }
+    let seen_j: Vec<u8> = Vec.filled(nj.to_u64(), 0u8)
     snap.joint_free.reserve(njf.to_u64())
     for _i in 0..njf.to_u64() {
         let .Some(idx) = fps2_read_u32(bytes, mut cur) else { return .None }
-        if idx.to_u64() >= nj.to_u64() { return .None }
+        let iu = idx.to_u64()
+        if iu >= nj.to_u64() || snap.joints[iu].alive || seen_j[iu] != 0u8 { return .None }
+        seen_j[iu] = 1u8
         snap.joint_free.push(idx)
     }
     let .Some(npcp) = fps2_read_u32(bytes, mut cur) else { return .None }
-    if npcp.to_u64() > 65536u64 || npcp.to_u64() > bytes.len() / 32u64 { return .None }
+    if npcp.to_u64() > 65536u64 || npcp.to_u64() > (bytes.len() - cur.pos) / 37u64 { return .None }
     snap.prev_contact_pairs.reserve(npcp.to_u64())
+    let has_prev_pk = false
+    let prev_ia = 0u32; let prev_ib = 0u32; let prev_ga = 0u32; let prev_gb = 0u32
     for _i in 0..npcp.to_u64() {
         let .Some(ia) = fps2_read_u32(bytes, mut cur) else { return .None }
         let .Some(ga) = fps2_read_u32(bytes, mut cur) else { return .None }
@@ -812,13 +1059,21 @@ pub fn PhysicsSnapshot2D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot2D> {
         let .Some(ny) = fps2_read_f32(bytes, mut cur) else { return .None }
         let .Some(ap) = fps2_read_f32(bytes, mut cur) else { return .None }
         let .Some(is_s) = fps2_read_u8(bytes, mut cur) else { return .None }
-        if is_s > 1u8 { return .None }
+        if is_s > 1u8 || ia > ib || ib >= nb || ga == 0u32 || gb == 0u32 || ap < 0.0f32 { return .None }
+        if has_prev_pk {
+            let asc = ia > prev_ia || (ia == prev_ia && ib > prev_ib)
+                || (ia == prev_ia && ib == prev_ib && ga > prev_ga)
+                || (ia == prev_ia && ib == prev_ib && ga == prev_ga && gb > prev_gb)
+            if !asc { return .None }
+        }
+        has_prev_pk = true; prev_ia = ia; prev_ib = ib; prev_ga = ga; prev_gb = gb
         snap.prev_contact_pairs.push(ContactPairKey2D { ia, ga, ib, gb, px, py, nx, ny, approach_speed: ap, is_sensor: is_s })
     }
 
     let .Some(mcs) = fps2_read_u32(bytes, mut cur) else { return .None }
     let .Some(nmc) = fps2_read_u32(bytes, mut cur) else { return .None }
-    if nmc.to_u64() > 16384u64 || nmc.to_u64() > bytes.len() / 32u64 { return .None }
+    if nmc.to_u64() > 16384u64 || nmc.to_u64() > (bytes.len() - cur.pos) / 65u64 { return .None }
+    if nmc > 0u32 && mcs == 0u32 { return .None }
     snap.mc_stamp = mcs
     snap.mc_indices.reserve(nmc.to_u64())
     snap.mc_keys.reserve(nmc.to_u64())
@@ -838,7 +1093,7 @@ pub fn PhysicsSnapshot2D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot2D> {
         let .Some(gb) = fps2_read_u32(bytes, mut cur) else { return .None }
         let .Some(st) = fps2_read_u32(bytes, mut cur) else { return .None }
         let .Some(cnt) = fps2_read_u8(bytes, mut cur) else { return .None }
-        if cnt > 2u8 { return .None }
+        if cnt > 2u8 || st == 0u32 { return .None }
         snap.mc_indices.push(idx); snap.mc_keys.push(key)
         snap.mc_gen_a.push(ga); snap.mc_gen_b.push(gb)
         snap.mc_stamps.push(st); snap.mc_cnt.push(cnt)

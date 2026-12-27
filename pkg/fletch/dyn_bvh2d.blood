@@ -282,7 +282,6 @@ priv fn dbvh2d_insert_leaf(mut tree: DynamicBvh2D, leaf: u32) {
         return
     }
     let ln = tree.nodes[leaf.to_u64()]
-    let l_perim = dbvh2d_perimeter(ln.min_x, ln.min_y, ln.max_x, ln.max_y)
     let index = tree.root
     let steps = 0u64
     let max_steps = tree.nodes.len() + 1u64
@@ -327,7 +326,6 @@ priv fn dbvh2d_insert_leaf(mut tree: DynamicBvh2D, leaf: u32) {
             let old2 = dbvh2d_perimeter(n2.min_x, n2.min_y, n2.max_x, n2.max_y)
             (p2 - old2) + inh_cost
         }
-        let _lp = l_perim
         if cost < cost1 && cost < cost2 { break }
         index = if cost1 < cost2 { c1 } else { c2 }
     }
@@ -411,14 +409,21 @@ pub fn DynamicBvh2D.insert_proxy(
     if !dbvh2d_aabb_valid(min_x, min_y, max_x, max_y) {
         return DYN_BVH2D_NONE
     }
+    let m = tree.fat_margin
+    let fx0 = min_x - m
+    let fy0 = min_y - m
+    let fx1 = max_x + m
+    let fy1 = max_y + m
+    if !dbvh2d_aabb_valid(fx0, fy0, fx1, fy1) {
+        return DYN_BVH2D_NONE
+    }
     let pid = dbvh2d_alloc_node(mut tree)
     if pid == DYN_BVH2D_NONE { return DYN_BVH2D_NONE }
     let pu = pid.to_u64()
-    let m = tree.fat_margin
-    tree.nodes[pu].min_x = min_x - m
-    tree.nodes[pu].min_y = min_y - m
-    tree.nodes[pu].max_x = max_x + m
-    tree.nodes[pu].max_y = max_y + m
+    tree.nodes[pu].min_x = fx0
+    tree.nodes[pu].min_y = fy0
+    tree.nodes[pu].max_x = fx1
+    tree.nodes[pu].max_y = fy1
     tree.nodes[pu].height = 0
     tree.nodes[pu].user_id = user_id
     tree.nodes[pu].moved = true
@@ -451,10 +456,15 @@ pub fn DynamicBvh2D.move_proxy(
     if proxy_id == DYN_BVH2D_NONE || pu >= tree.nodes.len() || tree.nodes[pu].height < 0 { return false }
     if !dbvh2d_is_leaf(tree.nodes[pu]) || !dbvh2d_aabb_valid(min_x, min_y, max_x, max_y) { return false }
     let nd = tree.nodes[pu]
-    if dbvh2d_contains(nd.min_x, nd.min_y, nd.max_x, nd.max_y, min_x, min_y, max_x, max_y) {
-        return false
-    }
     let m = tree.fat_margin
+    if dbvh2d_contains(nd.min_x, nd.min_y, nd.max_x, nd.max_y, min_x, min_y, max_x, max_y) {
+        let fat_p = dbvh2d_perimeter(nd.min_x, nd.min_y, nd.max_x, nd.max_y)
+        let tight_p = dbvh2d_perimeter(min_x, min_y, max_x, max_y)
+        let thresh_p = 4.0f32 * std.f32.max(tight_p, 8.0f32 * m)
+        if !std.f32.is_finite(fat_p) || fat_p <= thresh_p {
+            return false
+        }
+    }
     let fx0 = min_x - m
     let fy0 = min_y - m
     let fx1 = max_x + m
@@ -584,7 +594,7 @@ priv fn dbvh2d_ray_slab_hit(
 ) -> bool {
     let tmin = 0.0f32
     let tmax = max_t
-    if inv_dx == 0.0f32 || std.f32.abs(inv_dx) >= 1e29f32 {
+    if !std.f32.is_finite(inv_dx) || inv_dx == 0.0f32 || std.f32.abs(inv_dx) >= 1e29f32 {
         if ox < min_x || ox > max_x { return false }
     } else {
         let tx0 = (min_x - ox) * inv_dx
@@ -593,7 +603,7 @@ priv fn dbvh2d_ray_slab_hit(
         tmax = std.f32.min(tmax, std.f32.max(tx0, tx1))
         if tmin > tmax { return false }
     }
-    if inv_dy == 0.0f32 || std.f32.abs(inv_dy) >= 1e29f32 {
+    if !std.f32.is_finite(inv_dy) || inv_dy == 0.0f32 || std.f32.abs(inv_dy) >= 1e29f32 {
         if oy < min_y || oy > max_y { return false }
     } else {
         let ty0 = (min_y - oy) * inv_dy
@@ -621,8 +631,8 @@ pub fn dyn_bvh2d_query_ray(
     if n_len == 0u64 || o_cap == 0u64 || root == DYN_BVH2D_NONE || root.to_u64() >= n_len {
         return 0u64
     }
-    if !std.f32.is_finite(ox) || !std.f32.is_finite(oy) || !std.f32.is_finite(inv_dx)
-        || !std.f32.is_finite(inv_dy) || !std.f32.is_finite(max_t) || max_t < 0.0f32
+    if !std.f32.is_finite(ox) || !std.f32.is_finite(oy) || std.f32.is_nan(inv_dx)
+        || std.f32.is_nan(inv_dy) || !std.f32.is_finite(max_t) || max_t < 0.0f32
     {
         return 0u64
     }
@@ -987,13 +997,13 @@ pub fn quad_bvh2d_query_ray(
     if n_len == 0u64 || out_cap == 0u64 || root == QUAD_BVH2D_NONE || root.to_u64() >= n_len {
         return 0u64
     }
-    if !std.f32.is_finite(ox) || !std.f32.is_finite(oy) || !std.f32.is_finite(inv_dx)
-        || !std.f32.is_finite(inv_dy) || !std.f32.is_finite(max_t) || max_t < 0.0f32
+    if !std.f32.is_finite(ox) || !std.f32.is_finite(oy) || std.f32.is_nan(inv_dx)
+        || std.f32.is_nan(inv_dy) || !std.f32.is_finite(max_t) || max_t < 0.0f32
     {
         return 0u64
     }
-    let zx = inv_dx == 0.0f32 || std.f32.abs(inv_dx) >= 1e29f32
-    let zy = inv_dy == 0.0f32 || std.f32.abs(inv_dy) >= 1e29f32
+    let zx = !std.f32.is_finite(inv_dx) || inv_dx == 0.0f32 || std.f32.abs(inv_dx) >= 1e29f32
+    let zy = !std.f32.is_finite(inv_dy) || inv_dy == 0.0f32 || std.f32.abs(inv_dy) >= 1e29f32
     let ox_v = std.simd.f32x4.splat(ox)
     let oy_v = std.simd.f32x4.splat(oy)
     let idx_v = std.simd.f32x4.splat(if zx { 0.0f32 } else { inv_dx })
@@ -1283,8 +1293,8 @@ priv fn dbvh2d_query_ray_append(
     if n_len == 0u64 || start_n >= o_cap || root == DYN_BVH2D_NONE || root.to_u64() >= n_len {
         return start_n
     }
-    if !std.f32.is_finite(ox) || !std.f32.is_finite(oy) || !std.f32.is_finite(inv_dx)
-        || !std.f32.is_finite(inv_dy) || !std.f32.is_finite(max_t) || max_t < 0.0f32
+    if !std.f32.is_finite(ox) || !std.f32.is_finite(oy) || std.f32.is_nan(inv_dx)
+        || std.f32.is_nan(inv_dy) || !std.f32.is_finite(max_t) || max_t < 0.0f32
     {
         return start_n
     }
@@ -1342,6 +1352,7 @@ pub fn Broadphase2D.query_ray(
 
 /// Consumes `moved_bodies` (sleeping bodies are absent -> `0` work) and emits deduplicated
 /// `(ia < ib)` pairs against dynamic/kinematic/static trees.
+/// Uses 3-state `moved_marks`: `0=unmarked`, `1=pending`, `2=processed`.
 pub fn Broadphase2D.query_awake_pairs(
     mut bp: Broadphase2D,
     mut out_a: Vec<u32>,
@@ -1353,13 +1364,15 @@ pub fn Broadphase2D.query_awake_pairs(
     let m_len = bp.moved_bodies.len()
     if m_len == 0u64 || max_pairs == 0u64 { return 0u64 }
     let emitted = 0u64
-    let st_base = bp2d_advance_stamp(mut bp)
-    let _ = st_base
+    let processed_end = 0u64
     for mi in 0..m_len {
         if emitted >= max_pairs { break }
+        processed_end = mi + 1u64
         let ia = bp.moved_bodies[mi]
         let ia_u = ia.to_u64()
-        if ia_u >= bp.proxy_id.len() { continue }
+        if ia_u >= bp.proxy_id.len() || ia_u >= bp.moved_marks.len() { continue }
+        if bp.moved_marks[ia_u] != 1u8 { continue }
+        bp.moved_marks[ia_u] = 2u8
         let pid = bp.proxy_id[ia_u]
         let tk = bp.proxy_tree[ia_u]
         if pid == DYN_BVH2D_NONE || tk == BP2D_TREE_NONE { continue }
@@ -1403,16 +1416,35 @@ pub fn Broadphase2D.query_awake_pairs(
                 let ib = bp.cand_scratch[ci]
                 let ib_u = ib.to_u64()
                 if ib == ia || ib_u >= bp.pair_stamp.len() || bp.pair_stamp[ib_u] == stamp { continue }
+                if bp.moved_marks[ib_u] != 0u8 && ib < ia { continue }
                 bp.pair_stamp[ib_u] = stamp
                 if ia < ib { out_a.push(ia); out_b.push(ib) } else { out_a.push(ib); out_b.push(ia) }
                 emitted = emitted + 1u64
             }
         }
     }
-    for mi in 0..m_len {
+    for mi in 0..processed_end {
         let ia_u = bp.moved_bodies[mi].to_u64()
-        if ia_u < bp.moved_marks.len() { bp.moved_marks[ia_u] = 0u8 }
+        if ia_u < bp.moved_marks.len() && bp.moved_marks[ia_u] == 2u8 {
+            bp.moved_marks[ia_u] = 0u8
+        }
     }
-    bp.moved_bodies.clear()
+    if processed_end >= m_len {
+        bp.moved_bodies.clear()
+    } else {
+        // Compact remaining unprocessed entries in-place without allocating.
+        let keep = 0u64
+        for mi in processed_end..m_len {
+            let b_id = bp.moved_bodies[mi]
+            let bu = b_id.to_u64()
+            if bu < bp.moved_marks.len() && bp.moved_marks[bu] == 1u8 {
+                bp.moved_bodies[keep] = b_id
+                keep = keep + 1u64
+            }
+        }
+        while bp.moved_bodies.len() > keep {
+            let _ = bp.moved_bodies.try_pop()
+        }
+    }
     emitted
 }

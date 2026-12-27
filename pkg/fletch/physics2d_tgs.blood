@@ -139,7 +139,8 @@ priv fn m2d_clip_seg_plane(
         if std.f64.abs(denom) > 1e-18 {
             let t = std.f64.clamp(d0 / denom, 0.0, 1.0)
             let ip = v2d_add(p0, v2d_scale(v2d_sub(p1, p0), t))
-            if out_n == 0u64 { r0 = ip; o0 = id0 } else { r1 = ip; o1 = id1 }
+            let clip_id = if d0 > 0.0 { id0 } else { id1 }
+            if out_n == 0u64 { r0 = ip; o0 = clip_id } else { r1 = ip; o1 = clip_id }
             out_n = out_n + 1u64
         }
     }
@@ -226,9 +227,52 @@ priv fn collide_convex_manifold_2d(
     if a.count == 2u64 || b.count == 2u64 {
         let swap = a.count == 2u64 && b.count >= 3u64
         if swap {
-            // Clip capsule A segment against best face of polygon B.
+            // Test BOTH polygon B faces AND capsule A segment normals (fixes tip/corner inversion).
             let (sep_b, ref_e) = m2d_best_edge_axis(b, a)
             if sep_b - rsum > max_sep { return Manifold2D.EMPTY }
+            let (sep_cap, cap_e) = m2d_best_edge_axis(a, b)
+            if sep_cap - rsum > max_sep { return Manifold2D.EMPTY }
+            if sep_cap > sep_b {
+                let ref_n = a.normals[cap_e]
+                let j2 = if cap_e == 0u64 { 1u64 } else { 0u64 }
+                let rv1 = a.verts[cap_e]
+                let rv2 = a.verts[j2]
+                let inc_e = m2d_find_incident_edge(b, ref_n)
+                let iv2_idx = if inc_e + 1u64 < b.count { inc_e + 1u64 } else { 0u64 }
+                let tangent = v2d_norm_or(v2d_sub(rv2, rv1), v2d(-ref_n.y, ref_n.x))
+                let neg_t = v2d_neg(tangent)
+                let side1 = v2d_dot(rv1, neg_t)
+                let side2 = v2d_dot(rv2, tangent)
+                let (c1, q0, q1, id0, id1) = m2d_clip_seg_plane(b.verts[inc_e], b.verts[iv2_idx], 0u32, 1u32, neg_t, side1)
+                if c1 >= 2u64 {
+                    let (c2, r0, r1, f0, f1) = m2d_clip_seg_plane(q0, q1, id0, id1, tangent, side2)
+                    let ref_off = v2d_dot(rv1, ref_n)
+                    let out_m = Manifold2D { normal: v2d_to(ref_n), points: [ManifoldPoint2D.EMPTY; 2], count: 0u8 }
+                    for k in 0..c2 {
+                        let cp = if k == 0u64 { r0 } else { r1 }
+                        let cf = if k == 0u64 { f0 } else { f1 }
+                        let sep = (v2d_dot(cp, ref_n) - ref_off) - rsum
+                        if sep <= max_sep && out_m.count < 2u8 {
+                            let surf_pt = v2d_sub(cp, v2d_scale(ref_n, b.radius + 0.5 * sep))
+                            out_m.points[out_m.count.to_u64()] = ManifoldPoint2D {
+                                point: v2d_to(surf_pt),
+                                separation: sep.to_f32(),
+                                feature_id: p_prefix | 0x800000u32 | ((cap_e.to_u32() & 0x7Fu32) << 16u32) | ((inc_e.to_u32() & 0x7Fu32) << 8u32) | (cf & 0xFFu32) | 0x04u32,
+                                local_b: m2d_to_local_b(surf_pt, pb, cb, sb),
+                            }
+                            out_m.count = out_m.count + 1u8
+                        }
+                    }
+                    if out_m.count > 0u8 { return out_m }
+                }
+                let (_, n_ab, pt, sdist) = closest_convex_dist_2d(a, b)
+                if !std.f64.is_finite(sdist) || sdist > max_sep { return Manifold2D.EMPTY }
+                return Manifold2D {
+                    normal: v2d_to(n_ab),
+                    points: [ManifoldPoint2D { point: v2d_to(pt), separation: sdist.to_f32(), feature_id: p_prefix | 0x06u32, local_b: m2d_to_local_b(pt, pb, cb, sb) }, ManifoldPoint2D.EMPTY],
+                    count: 1u8,
+                }
+            }
             let ref_n = b.normals[ref_e]
             let j2 = if ref_e + 1u64 < b.count { ref_e + 1u64 } else { 0u64 }
             let rv1 = b.verts[ref_e]
@@ -243,7 +287,7 @@ priv fn collide_convex_manifold_2d(
                 if !std.f64.is_finite(sdist) || sdist > max_sep { return Manifold2D.EMPTY }
                 return Manifold2D {
                     normal: v2d_to(n_ab),
-                    points: [ManifoldPoint2D { point: v2d_to(pt), separation: sdist.to_f32(), feature_id: p_prefix | 2u32, local_b: m2d_to_local_b(pt, pb, cb, sb) }, ManifoldPoint2D.EMPTY],
+                    points: [ManifoldPoint2D { point: v2d_to(pt), separation: sdist.to_f32(), feature_id: p_prefix | 0x06u32, local_b: m2d_to_local_b(pt, pb, cb, sb) }, ManifoldPoint2D.EMPTY],
                     count: 1u8,
                 }
             }
@@ -255,11 +299,11 @@ priv fn collide_convex_manifold_2d(
                 let cf = if k == 0u64 { f0 } else { f1 }
                 let sep = (v2d_dot(cp, ref_n) - ref_off) - rsum
                 if sep <= max_sep && out_m.count < 2u8 {
-                    let surf_pt = v2d_sub(cp, v2d_scale(ref_n, b.radius + 0.5 * sep))
+                    let surf_pt = v2d_sub(cp, v2d_scale(ref_n, a.radius + 0.5 * sep))
                     out_m.points[out_m.count.to_u64()] = ManifoldPoint2D {
                         point: v2d_to(surf_pt),
                         separation: sep.to_f32(),
-                        feature_id: p_prefix | ((ref_e.to_u32() & 0xFFu32) << 16u32) | (cf & 0xFFu32),
+                        feature_id: p_prefix | ((ref_e.to_u32() & 0x7Fu32) << 16u32) | (cf & 0xFFu32) | 0x04u32,
                         local_b: m2d_to_local_b(surf_pt, pb, cb, sb),
                     }
                     out_m.count = out_m.count + 1u8
@@ -270,13 +314,57 @@ priv fn collide_convex_manifold_2d(
             if !std.f64.is_finite(sdist) || sdist > max_sep { return Manifold2D.EMPTY }
             return Manifold2D {
                 normal: v2d_to(n_ab),
-                points: [ManifoldPoint2D { point: v2d_to(pt), separation: sdist.to_f32(), feature_id: p_prefix | 2u32, local_b: m2d_to_local_b(pt, pb, cb, sb) }, ManifoldPoint2D.EMPTY],
+                points: [ManifoldPoint2D { point: v2d_to(pt), separation: sdist.to_f32(), feature_id: p_prefix | 0x06u32, local_b: m2d_to_local_b(pt, pb, cb, sb) }, ManifoldPoint2D.EMPTY],
                 count: 1u8,
             }
         }
         if a.count >= 3u64 && b.count == 2u64 {
+            // Test BOTH polygon A faces AND capsule B segment normals.
             let (sep_a, ref_e) = m2d_best_edge_axis(a, b)
             if sep_a - rsum > max_sep { return Manifold2D.EMPTY }
+            let (sep_cap, cap_e) = m2d_best_edge_axis(b, a)
+            if sep_cap - rsum > max_sep { return Manifold2D.EMPTY }
+            if sep_cap > sep_a {
+                let ref_n = b.normals[cap_e]
+                let j2 = if cap_e == 0u64 { 1u64 } else { 0u64 }
+                let rv1 = b.verts[cap_e]
+                let rv2 = b.verts[j2]
+                let inc_e = m2d_find_incident_edge(a, ref_n)
+                let iv2_idx = if inc_e + 1u64 < a.count { inc_e + 1u64 } else { 0u64 }
+                let tangent = v2d_norm_or(v2d_sub(rv2, rv1), v2d(-ref_n.y, ref_n.x))
+                let neg_t = v2d_neg(tangent)
+                let side1 = v2d_dot(rv1, neg_t)
+                let side2 = v2d_dot(rv2, tangent)
+                let (c1, q0, q1, id0, id1) = m2d_clip_seg_plane(a.verts[inc_e], a.verts[iv2_idx], 0u32, 1u32, neg_t, side1)
+                if c1 >= 2u64 {
+                    let (c2, r0, r1, f0, f1) = m2d_clip_seg_plane(q0, q1, id0, id1, tangent, side2)
+                    let ref_off = v2d_dot(rv1, ref_n)
+                    let out_m = Manifold2D { normal: v2d_to(v2d_neg(ref_n)), points: [ManifoldPoint2D.EMPTY; 2], count: 0u8 }
+                    for k in 0..c2 {
+                        let cp = if k == 0u64 { r0 } else { r1 }
+                        let cf = if k == 0u64 { f0 } else { f1 }
+                        let sep = (v2d_dot(cp, ref_n) - ref_off) - rsum
+                        if sep <= max_sep && out_m.count < 2u8 {
+                            let surf_pt = v2d_sub(cp, v2d_scale(ref_n, a.radius + 0.5 * sep))
+                            out_m.points[out_m.count.to_u64()] = ManifoldPoint2D {
+                                point: v2d_to(surf_pt),
+                                separation: sep.to_f32(),
+                                feature_id: p_prefix | 0x800000u32 | ((cap_e.to_u32() & 0x7Fu32) << 16u32) | ((inc_e.to_u32() & 0x7Fu32) << 8u32) | (cf & 0xFFu32) | 0x04u32,
+                                local_b: m2d_to_local_b(surf_pt, pb, cb, sb),
+                            }
+                            out_m.count = out_m.count + 1u8
+                        }
+                    }
+                    if out_m.count > 0u8 { return out_m }
+                }
+                let (_, n_ab, pt, sdist) = closest_convex_dist_2d(a, b)
+                if !std.f64.is_finite(sdist) || sdist > max_sep { return Manifold2D.EMPTY }
+                return Manifold2D {
+                    normal: v2d_to(n_ab),
+                    points: [ManifoldPoint2D { point: v2d_to(pt), separation: sdist.to_f32(), feature_id: p_prefix | 0x07u32, local_b: m2d_to_local_b(pt, pb, cb, sb) }, ManifoldPoint2D.EMPTY],
+                    count: 1u8,
+                }
+            }
             let ref_n = a.normals[ref_e]
             let j2 = if ref_e + 1u64 < a.count { ref_e + 1u64 } else { 0u64 }
             let rv1 = a.verts[ref_e]
@@ -291,7 +379,7 @@ priv fn collide_convex_manifold_2d(
                 if !std.f64.is_finite(sdist) || sdist > max_sep { return Manifold2D.EMPTY }
                 return Manifold2D {
                     normal: v2d_to(n_ab),
-                    points: [ManifoldPoint2D { point: v2d_to(pt), separation: sdist.to_f32(), feature_id: p_prefix | 3u32, local_b: m2d_to_local_b(pt, pb, cb, sb) }, ManifoldPoint2D.EMPTY],
+                    points: [ManifoldPoint2D { point: v2d_to(pt), separation: sdist.to_f32(), feature_id: p_prefix | 0x07u32, local_b: m2d_to_local_b(pt, pb, cb, sb) }, ManifoldPoint2D.EMPTY],
                     count: 1u8,
                 }
             }
@@ -307,7 +395,7 @@ priv fn collide_convex_manifold_2d(
                     out_m.points[out_m.count.to_u64()] = ManifoldPoint2D {
                         point: v2d_to(surf_pt),
                         separation: sep.to_f32(),
-                        feature_id: p_prefix | ((ref_e.to_u32() & 0xFFu32) << 16u32) | (cf & 0xFFu32),
+                        feature_id: p_prefix | ((ref_e.to_u32() & 0x7Fu32) << 16u32) | (cf & 0xFFu32) | 0x04u32,
                         local_b: m2d_to_local_b(surf_pt, pb, cb, sb),
                     }
                     out_m.count = out_m.count + 1u8
@@ -317,9 +405,42 @@ priv fn collide_convex_manifold_2d(
         }
         let (_, n_ab, pt, sdist) = closest_convex_dist_2d(a, b)
         if !std.f64.is_finite(sdist) || sdist > max_sep { return Manifold2D.EMPTY }
+        // Parallel Capsule vs Capsule: emit 2 symmetric overlap endpoints to avoid spin bias.
+        if a.count == 2u64 && b.count == 2u64 {
+            let ea = v2d_sub(a.verts[1u64], a.verts[0u64])
+            let eb = v2d_sub(b.verts[1u64], b.verts[0u64])
+            let la = std.f64.sqrt(v2d_len_sq(ea))
+            let lb = std.f64.sqrt(v2d_len_sq(eb))
+            if la > 1e-9 && lb > 1e-9 {
+                let da = v2d_scale(ea, 1.0 / la)
+                let db = v2d_scale(eb, 1.0 / lb)
+                if std.f64.abs(v2d_dot(da, db)) > 0.99 && std.f64.abs(v2d_dot(n_ab, a.normals[0u64])) > 0.99 {
+                    let tb0 = v2d_dot(v2d_sub(b.verts[0u64], a.verts[0u64]), da)
+                    let tb1 = v2d_dot(v2d_sub(b.verts[1u64], a.verts[0u64]), da)
+                    let lo = std.f64.max(0.0, std.f64.min(tb0, tb1))
+                    let hi = std.f64.min(la, std.f64.max(tb0, tb1))
+                    if hi > lo + 1e-6 {
+                        let pa0 = v2d_add(a.verts[0u64], v2d_scale(da, lo))
+                        let pa1 = v2d_add(a.verts[0u64], v2d_scale(da, hi))
+                        let sp0 = v2d_add(pa0, v2d_scale(n_ab, a.radius + 0.5 * sdist))
+                        let sp1 = v2d_add(pa1, v2d_scale(n_ab, a.radius + 0.5 * sdist))
+                        if v2d_finite(sp0) && v2d_finite(sp1) {
+                            return Manifold2D {
+                                normal: v2d_to(n_ab),
+                                points: [
+                                    ManifoldPoint2D { point: v2d_to(sp0), separation: sdist.to_f32(), feature_id: p_prefix | 0x0Cu32, local_b: m2d_to_local_b(sp0, pb, cb, sb) },
+                                    ManifoldPoint2D { point: v2d_to(sp1), separation: sdist.to_f32(), feature_id: p_prefix | 0x0Du32, local_b: m2d_to_local_b(sp1, pb, cb, sb) },
+                                ],
+                                count: 2u8,
+                            }
+                        }
+                    }
+                }
+            }
+        }
         return Manifold2D {
             normal: v2d_to(n_ab),
-            points: [ManifoldPoint2D { point: v2d_to(pt), separation: sdist.to_f32(), feature_id: p_prefix | 4u32, local_b: m2d_to_local_b(pt, pb, cb, sb) }, ManifoldPoint2D.EMPTY],
+            points: [ManifoldPoint2D { point: v2d_to(pt), separation: sdist.to_f32(), feature_id: p_prefix | 0x04u32, local_b: m2d_to_local_b(pt, pb, cb, sb) }, ManifoldPoint2D.EMPTY],
             count: 1u8,
         }
     }
@@ -346,7 +467,7 @@ priv fn collide_convex_manifold_2d(
         }
     }
 
-    let flip = sep_b > 0.98 * sep_a + 0.001
+    let flip = sep_b > sep_a + 0.02 * std.f64.abs(sep_a) + 0.001
     let ref_e = if flip { edge_b } else { edge_a }
     let ref_n = if flip { b.normals[ref_e] } else { a.normals[ref_e] }
     let rv1 = if flip { b.verts[ref_e] } else { a.verts[ref_e] }
@@ -365,11 +486,27 @@ priv fn collide_convex_manifold_2d(
     let side1 = v2d_dot(rv1, neg_t)
     let side2 = v2d_dot(rv2, tangent)
 
-    let id_base0 = (ref_e.to_u32() & 0x7Fu32) << 16u32 | (inc_e.to_u32() & 0x7Fu32) << 8u32 | (if flip { 0x800000u32 } else { 0u32 })
+    let id_base0 = (ref_e.to_u32() & 0x7Fu32) << 16u32 | (inc_e.to_u32() & 0x7Fu32) << 8u32 | (if flip { 0x800000u32 } else { 0u32 }) | 0x04u32
     let (c1, q0, q1, f0, f1) = m2d_clip_seg_plane(iv1, iv2, id_base0, id_base0 | 1u32, neg_t, side1)
-    if c1 < 2u64 { return Manifold2D.EMPTY }
+    if c1 < 2u64 {
+        let (_, n_ab, pt, sdist) = closest_convex_dist_2d(a, b)
+        if !std.f64.is_finite(sdist) || sdist > max_sep { return Manifold2D.EMPTY }
+        return Manifold2D {
+            normal: v2d_to(n_ab),
+            points: [ManifoldPoint2D { point: v2d_to(pt), separation: sdist.to_f32(), feature_id: p_prefix | id_base0, local_b: m2d_to_local_b(pt, pb, cb, sb) }, ManifoldPoint2D.EMPTY],
+            count: 1u8,
+        }
+    }
     let (c2, r0, r1, g0, g1) = m2d_clip_seg_plane(q0, q1, f0, f1, tangent, side2)
-    if c2 == 0u64 { return Manifold2D.EMPTY }
+    if c2 == 0u64 {
+        let (_, n_ab, pt, sdist) = closest_convex_dist_2d(a, b)
+        if !std.f64.is_finite(sdist) || sdist > max_sep { return Manifold2D.EMPTY }
+        return Manifold2D {
+            normal: v2d_to(n_ab),
+            points: [ManifoldPoint2D { point: v2d_to(pt), separation: sdist.to_f32(), feature_id: p_prefix | id_base0, local_b: m2d_to_local_b(pt, pb, cb, sb) }, ManifoldPoint2D.EMPTY],
+            count: 1u8,
+        }
+    }
 
     let ref_off = v2d_dot(rv1, ref_n)
     let n_ab = if flip { v2d_neg(ref_n) } else { ref_n }
@@ -390,6 +527,15 @@ priv fn collide_convex_manifold_2d(
                 }
                 out_m.count = out_m.count + 1u8
             }
+        }
+    }
+    if out_m.count == 0u8 {
+        let (_, fn_ab, fpt, fsdist) = closest_convex_dist_2d(a, b)
+        if !std.f64.is_finite(fsdist) || fsdist > max_sep { return Manifold2D.EMPTY }
+        return Manifold2D {
+            normal: v2d_to(fn_ab),
+            points: [ManifoldPoint2D { point: v2d_to(fpt), separation: fsdist.to_f32(), feature_id: p_prefix | id_base0, local_b: m2d_to_local_b(fpt, pb, cb, sb) }, ManifoldPoint2D.EMPTY],
+            count: 1u8,
         }
     }
     out_m
@@ -729,7 +875,8 @@ pub fn Softness2D.new(hertz: f32, damping_ratio: f32, h: f32) -> Softness2D {
     if !std.f32.is_finite(hertz) || !std.f32.is_finite(damping_ratio) || !std.f32.is_finite(h) || hertz <= 0.0f32 || h <= 0.0f32 {
         return Softness2D { bias_rate: 0.0f32, mass_scale: 1.0f32, impulse_scale: 0.0f32 }
     }
-    let omega = 6.283185307f32 * hertz
+    let hz = std.f32.min(hertz, 1.0e6f32)
+    let omega = 6.283185307f32 * hz
     let a1 = 2.0f32 * std.f32.max(damping_ratio, 0.0f32) + h * omega
     let a2 = h * omega * a1
     if !std.f32.is_finite(omega) || !std.f32.is_finite(a1) || !std.f32.is_finite(a2) || a1 <= 0.0f32 || a2 <= 0.0f32 {
@@ -848,6 +995,13 @@ pub fn PrepTgsScratch2D.ensure_caps(mut sc: PrepTgsScratch2D, n_bodies: u64, n_c
     }
 }
 
+/// Selects 8-wide SIMD or scalar overflow execution for `physics2d_solve_aosoa_block_x8`.
+@derive(Copy, Eq)
+pub enum TgsDispatch2D {
+    Simd
+    Scalar
+}
+
 /// 8-wide AoSoA SIMD 3-DOF 2D TGS Softness contact & Coulomb friction solver (`0 checked` proved).
 /// Processes conflict-free color slice `[start, start + cnt)` directly on L1-resident velocity arrays.
 pub fn physics2d_solve_aosoa_block_x8(
@@ -870,6 +1024,7 @@ pub fn physics2d_solve_aosoa_block_x8(
     inv_dt: f32,
     max_push_vel: f32,
     use_rest: bool,
+    dispatch: TgsDispatch2D,
 ) -> u64 {
     let p_cap = std.num.min(ia.len(), std.num.min(ib.len(), std.num.min(inv_ma.len(), inv_mb.len())))
     let p_cap = std.num.min(p_cap, std.num.min(inv_ia.len(), inv_ib.len()))
@@ -891,6 +1046,7 @@ pub fn physics2d_solve_aosoa_block_x8(
     let is_s = if std.f32.is_finite(impulse_scale) && impulse_scale > 0.0f32 { impulse_scale } else { 0.0f32 }
 
     let zero_v = std.simd.f32x8.splat(0.0f32)
+    let one_v = std.simd.f32x8.splat(1.0f32)
     let max_f_v = std.simd.f32x8.splat(3.4028234e38f32)
     let br_v = std.simd.f32x8.splat(br_s)
     let ms_v = std.simd.f32x8.splat(ms_s)
@@ -899,7 +1055,8 @@ pub fn physics2d_solve_aosoa_block_x8(
     let max_pv_v = std.simd.f32x8.splat(max_push_vel)
 
     let pi = start
-    while pi + 8u64 <= end_i && pi + 8u64 <= p_cap {
+    let simd_end = if dispatch == .Simd { end_i } else { start }
+    while pi + 8u64 <= simd_end && pi + 8u64 <= p_cap {
         let g_vax: [f32; 8] = [0.0f32; 8]
         let g_vay: [f32; 8] = [0.0f32; 8]
         let g_wa: [f32; 8] = [0.0f32; 8]
@@ -956,13 +1113,20 @@ pub fn physics2d_solve_aosoa_block_x8(
         let sep_v = std.simd.f32x8.load_slice(sep, pi)
         let pen_bias = std.simd.f32x8.min(std.simd.f32x8.mul(std.simd.f32x8.neg(sep_v), br_v), max_pv_v)
         let spec_bias = std.simd.f32x8.mul(std.simd.f32x8.neg(sep_v), inv_dt_v)
+        let is_spec = sep_v > zero_v
         let bias_v = std.simd.f32x8.select(sep_v < zero_v, pen_bias, spec_bias)
-        let old_jn = std.simd.f32x8.load_slice(jn, pi)
+        let eff_ms = std.simd.f32x8.select(is_spec, one_v, ms_v)
+        let eff_is = std.simd.f32x8.select(is_spec, zero_v, is_v)
+        let raw_old_jn = std.simd.f32x8.load_slice(jn, pi)
+        let old_jn_ok = (raw_old_jn == raw_old_jn) & (std.simd.f32x8.abs(raw_old_jn) <= max_f_v)
+        let old_jn = std.simd.f32x8.select(old_jn_ok, raw_old_jn, zero_v)
+        let spec_skip = if use_rest { is_spec & (old_jn <= zero_v) } else { std.simd.boolx8.splat(false) }
         let ikn = std.simd.f32x8.load_slice(inv_kn, pi)
-        let raw_djn = std.simd.f32x8.sub(std.simd.f32x8.mul(std.simd.f32x8.mul(ms_v, std.simd.f32x8.sub(bias_v, vn_eff)), ikn), std.simd.f32x8.mul(is_v, old_jn))
+        let raw_djn = std.simd.f32x8.sub(std.simd.f32x8.mul(std.simd.f32x8.mul(eff_ms, std.simd.f32x8.sub(bias_v, vn_eff)), ikn), std.simd.f32x8.mul(eff_is, old_jn))
         let cand_jn = std.simd.f32x8.max(std.simd.f32x8.add(old_jn, raw_djn), zero_v)
         let jn_ok = (cand_jn == cand_jn) & (std.simd.f32x8.abs(cand_jn) <= max_f_v)
-        let new_jn = std.simd.f32x8.select(jn_ok, cand_jn, zero_v)
+        let solved_jn = std.simd.f32x8.select(jn_ok, cand_jn, zero_v)
+        let new_jn = std.simd.f32x8.select(spec_skip, zero_v, solved_jn)
         let djn = std.simd.f32x8.sub(new_jn, old_jn)
         std.simd.f32x8.store_slice(new_jn, mut jn, pi)
 
@@ -982,11 +1146,16 @@ pub fn physics2d_solve_aosoa_block_x8(
         )
         let vt = std.simd.f32x8.add(vt, std.simd.f32x8.sub(std.simd.f32x8.mul(wb, rtb), std.simd.f32x8.mul(wa, rta)))
         let djt = std.simd.f32x8.neg(std.simd.f32x8.mul(vt, std.simd.f32x8.load_slice(inv_kt, pi)))
-        let old_jt = std.simd.f32x8.load_slice(jt, pi)
+        let raw_old_jt = std.simd.f32x8.load_slice(jt, pi)
+        let old_jt_ok = (raw_old_jt == raw_old_jt) & (std.simd.f32x8.abs(raw_old_jt) <= max_f_v)
+        let old_jt = std.simd.f32x8.select(old_jt_ok, raw_old_jt, zero_v)
         let raw_jt = std.simd.f32x8.add(old_jt, djt)
-        let max_jt = std.simd.f32x8.mul(new_jn, std.simd.f32x8.load_slice(mu, pi))
+        let mu_v = std.simd.f32x8.load_slice(mu, pi)
+        let raw_max_jt = std.simd.f32x8.mul(new_jn, mu_v)
+        let max_jt_ok = (raw_max_jt == raw_max_jt) & (raw_max_jt >= zero_v) & (raw_max_jt <= max_f_v) & (new_jn > zero_v)
+        let max_jt = std.simd.f32x8.select(max_jt_ok, raw_max_jt, zero_v)
         let clamped_jt = std.simd.f32x8.max(std.simd.f32x8.neg(max_jt), std.simd.f32x8.min(max_jt, raw_jt))
-        let jt_ok = (clamped_jt == clamped_jt) & (std.simd.f32x8.abs(clamped_jt) <= max_f_v)
+        let jt_ok = max_jt_ok & (clamped_jt == clamped_jt) & (std.simd.f32x8.abs(clamped_jt) <= max_f_v)
         let new_jt = std.simd.f32x8.select(jt_ok, clamped_jt, zero_v)
         let df = std.simd.f32x8.sub(new_jt, old_jt)
         std.simd.f32x8.store_slice(new_jt, mut jt, pi)
@@ -1044,9 +1213,18 @@ pub fn physics2d_solve_aosoa_block_x8(
         let vn = (vbx - vax) * lnx + (vby - vay) * lny + wb * rnb - wa * rna
         let vn_eff = if use_rest { vn - rest_bias[pi] } else { vn }
         let s = sep[pi]
+        let raw_old_j = jn[pi]
+        let old_j = if std.f32.is_finite(raw_old_j) { raw_old_j } else { 0.0f32 }
+        if use_rest && s > 0.0f32 && old_j <= 0.0f32 {
+            jn[pi] = 0.0f32
+            jt[pi] = 0.0f32
+            pi = pi + 1u64
+            continue
+        }
         let bias = if s < 0.0f32 { std.f32.min(-s * br_s, max_push_vel) } else { -s * inv_dt }
-        let old_j = jn[pi]
-        let cand_j = std.f32.max(old_j + ms_s * (bias - vn_eff) * inv_kn[pi] - is_s * old_j, 0.0f32)
+        let eff_ms = if s > 0.0f32 { 1.0f32 } else { ms_s }
+        let eff_is = if s > 0.0f32 { 0.0f32 } else { is_s }
+        let cand_j = std.f32.max(old_j + eff_ms * (bias - vn_eff) * inv_kn[pi] - eff_is * old_j, 0.0f32)
         let nj = if std.f32.is_finite(cand_j) { cand_j } else { 0.0f32 }
         let dj = nj - old_j
         jn[pi] = nj
@@ -1055,13 +1233,15 @@ pub fn physics2d_solve_aosoa_block_x8(
         wa = wa - rna * iia * dj
         wb = wb + rnb * iib * dj
 
-        let ot = jt[pi]
+        let raw_ot = jt[pi]
+        let ot = if std.f32.is_finite(raw_ot) { raw_ot } else { 0.0f32 }
         let nt = 0.0f32
-        if nj > 0.0f32 {
+        let mu_s = mu[pi]
+        if nj > 0.0f32 && std.f32.is_finite(mu_s) && mu_s >= 0.0f32 {
             let vt = (vbx - vax) * ltx + (vby - vay) * lty + wb * rtb - wa * rta
             let cand_t = ot - vt * inv_kt[pi]
-            let max_jt = nj * mu[pi]
-            if std.f32.is_finite(cand_t) && std.f32.is_finite(max_jt) {
+            let max_jt = nj * mu_s
+            if std.f32.is_finite(cand_t) && std.f32.is_finite(max_jt) && max_jt >= 0.0f32 {
                 nt = std.f32.clamp(cand_t, -max_jt, max_jt)
             }
         }
@@ -1118,7 +1298,7 @@ pub fn island2d_find(mut parent: [u32], x: u32) -> u32 {
     if x.to_u64() >= n { return x }
     let r = x
     let steps = 0u64
-    while steps < n {
+    while steps < n && r.to_u64() < n {
         let p = parent[r.to_u64()]
         if p == r || p.to_u64() >= n { break }
         r = p
