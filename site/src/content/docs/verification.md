@@ -1,25 +1,25 @@
 ---
 title: Verification & Benchmarks
-description: Canonical v0.1.0-beta.9 verification snapshot — 77/77 loop-proved kernels, 304 Linux tests, 67 VM properties, ASan suites, Wasm32 sizes, and Apple M1 / AMD EPYC benchmarks.
+description: Canonical v0.1.0-beta.10 verification snapshot — 90/90 loop-proved kernels, 316 Linux tests, 69 VM properties, ASan suites, Wasm32 sizes, and Apple M1 / AMD EPYC benchmarks.
 section: Platform & Proof
 order: 8
 ---
 
-Measured on **`2026-12-27` (`v0.1.0-beta.9`)** on Apple M1 (`arm64`, Darwin `27.3.0`), `ubuntu-24.04` (AMD EPYC `9355P`), and `windows-2022` (`blood 0.0.22`). This page tracks the latest SemVer release alongside `.github/workflows/ci.yml`.
+Measured on **`2026-12-27` (`v0.1.0-beta.10`)** on Apple M1 (`arm64`, Darwin `27.3.0`), `ubuntu-24.04` (AMD EPYC `9355P`), and `windows-2022` (`blood 0.0.22`). This page tracks the latest SemVer release alongside `.github/workflows/ci.yml`.
 
-## Verification Summary (`v0.1.0-beta.9`)
+## Verification Summary (`v0.1.0-beta.10`)
 
 | Gate | Result |
 |---|---|
 | `blood check` & `blood lint pkg/ examples/` | `ok: check`, `0` lint findings |
-| `blood test --skip-tag display` | Linux **`304/304`** (`70` skipped, `0` failed, `0` refused; CI gates `linux`, `macos`, `windows`) |
-| `blood test --seeds 0:64 -k property:` | **`67/67` passed** (VM `std.Tape` shrinking fuzzers) |
-| Standalone `--prove` kernels | **`77/77` at `0 checked`** (strict regex `'(^|[^0-9])0 checked([^0-9]|$)'` across Linux, macOS, Windows CI) |
+| `blood test --skip-tag display` | Linux **`316/316`** (`70` skipped, `0` failed, `0` refused; CI gates `linux`, `macos`, `windows`) |
+| `blood test --seeds 0:64 -k property:` | **`69/69` passed** (VM `std.Tape` shrinking fuzzers) |
+| Standalone `--prove` kernels | **`90/90` at `0 checked`** (strict regex `'(^|[^0-9])0 checked([^0-9]|$)'` across Linux, macOS, Windows CI) |
 | Native ASan suites | Checked in Linux Lavapipe + X11 + Wayland + macOS CI |
 | Bare C23 / ObjC-ARC `-Wall -Wextra` | C23 `-fno-gnu-inline-asm -Werror` clean on `fletch_linux.c` & `fletch_android.c` + `bridge.mjs` `--check` clean |
 | Deterministic `hello_frame.main` | `128x96 RGBA8 draws=3 verts=760 png=1080B fnv1a=14484642444526898942` |
 | Wasm32 `--release --opt z` | `collision_arena_web` `910,509 B`, `terra_bot_web` `761,355 B`, `nebula_drift_web` `299,111 B`, `fletch_web` `1,362,657 B` — all **`0` imports**, `sleepAfter30=4/21`, `stable30=ok`, `helpers=ok` |
-| Super Mango Whimsy `round4_probe` | **`9/9` passed** (`224/224` combined workspace, `0` lint findings) |
+| Super Mango Whimsy `round4_probe` | **`9/9` passed** (`236/236` combined workspace, `0` lint findings) |
 
 ## Metal 2D Throughput — BunnyMark (`--release`, 3-slot warmed)
 
@@ -85,7 +85,7 @@ All timed loops are warmed and include printed checksum sinks so LLVM cannot dea
 |---|---|---:|---:|---:|---|
 | `gpumesh_307k` | `256,000` static + `51,200` shadow = `307,200` tris/frame, `800×600` (both paths 3-slot warmed, parity asserted) | 1.367 ms | **1.176 ms** | **850** | **`1.16×` vs internal streaming** (`stream_ck == ret_ck`) |
 
-## All 77 Statically Proved Kernels (`0 checked`)
+## All 90 Statically Proved Kernels (`0 checked`)
 
 Blood's `--prove` pass is intraprocedural per function and runs standalone (never mixed with other flags):
 
@@ -131,14 +131,38 @@ blood profile fletch.hull_clip_faces_into --prove
 blood profile fletch.ContactManifoldCache3D.store_point --prove
 blood profile fletch.ContactManifoldCache3D.lookup_point --prove
 blood profile fletch.solve_single_joint_vel_ex --prove
+blood profile fletch.dyn_bvh2d_query_aabb --prove
+blood profile fletch.dyn_bvh2d_query_ray --prove
+blood profile fletch.quad_bvh2d_query_aabb --prove
+blood profile fletch.quad_bvh2d_query_ray --prove
+blood profile fletch.ContactManifoldCache2D.lookup_point --prove
+blood profile fletch.ContactManifoldCache2D.store_point --prove
+blood profile fletch.physics2d_recycle_contacts_x8 --prove
+blood profile fletch.physics2d_solve_aosoa_block_x8 --prove
+blood profile fletch.physics2d_integrate_vel --prove
+blood profile fletch.physics2d_integrate_pos --prove
+blood profile fletch.physics2d_solve_single_joint_vel --prove
+blood profile fletch.solve_planes_2d --prove
+blood profile fletch.clip_vector_2d --prove
 ```
 
 Every kernel below is verified in `linux`, `macos`, and `windows` CI jobs against `'(^|[^0-9])0 checked([^0-9]|$)'`:
 
 - **World & Nav (10):** `Bvh3D.raycast` (`36/0`), `GridAStar.find_path` (`36/0`), `FlowField2D.build_from_goals` (`122/0`), `step_flock_2d` (`22/0`), `terrain_build_grid_into` (`70/0`), `cull_terrain_chunks` (`5/0`), `terrain_collide_capsule_cells` (`43/0`), `gen_prop_scatter` (`8/0`), `decal_build_terrain_mesh_into` (`76/0`), `nav3d_compute_poly_bounds` (`11/0`).
-- **Physics (26):** `PhysicsWorld2D.step` (`3/0`), `PhysicsWorld2D.step_broadphase` (`13/0`), `physics2d_integrate` (`11/0`), `physics2d_solve_and_correct` (`13/0`), `physics2d_narrowphase_brute` (`6/0`), `physics2d_solve_joints` (`17/0`), `physics3d_integrate` (`43/0`), `physics3d_integrate_vel` (`32/0`), `physics3d_integrate_pos` (`13/0`), `physics3d_sap_pairs` (`43/0`), `physics3d_solve_contacts` (`78/0`), `physics3d_solve_joints` (`10/0`), `solve_single_joint_vel_ex` (`40/0`), `project_single_joint_pos` (`20/0`), `gjk3d_support_index` (`4/0`), `convex_hull_world_aabb` (`11/0`), `epa_find_closest_face` (`5/0`), `epa_vis_has_edge` (`3/0`), `world3d_count_body_contacts` (`15/0`), `wide_support_x8` (`13/0`), `physics3d_recycle_contacts_x8` (`43/0`), `physics3d_solve_contacts_wide_tgs` (`51/0`), `physics3d_solve_aosoa_block_x8` (`218/0`), `hull_clip_faces_into` (`4/0`), `ContactManifoldCache3D.store_point` (`38/0`), `ContactManifoldCache3D.lookup_point` (`32/0`).
+- **Physics (39):** `PhysicsWorld2D.step` (`12/0`), `PhysicsWorld2D.step_broadphase` (`12/0`), `physics2d_integrate` (`11/0`), `physics2d_integrate_vel` (`29/0`), `physics2d_integrate_pos` (`13/0`), `physics2d_solve_and_correct` (`13/0`), `physics2d_narrowphase_brute` (`12/0`), `physics2d_solve_joints` (`17/0`), `physics2d_solve_single_joint_vel` (`14/0`), `physics2d_recycle_contacts_x8` (`41/0`), `physics2d_solve_aosoa_block_x8` (`103/0`), `ContactManifoldCache2D.lookup_point` (`33/0`), `ContactManifoldCache2D.store_point` (`29/0`), `dyn_bvh2d_query_aabb` (`10/0`), `dyn_bvh2d_query_ray` (`10/0`), `quad_bvh2d_query_aabb` (`11/0`), `quad_bvh2d_query_ray` (`11/0`), `solve_planes_2d` (`7/0`), `clip_vector_2d` (`3/0`), `physics3d_integrate` (`43/0`), `physics3d_integrate_vel` (`32/0`), `physics3d_integrate_pos` (`13/0`), `physics3d_sap_pairs` (`43/0`), `physics3d_solve_contacts` (`78/0`), `physics3d_solve_joints` (`10/0`), `solve_single_joint_vel_ex` (`40/0`), `project_single_joint_pos` (`20/0`), `gjk3d_support_index` (`4/0`), `convex_hull_world_aabb` (`11/0`), `epa_find_closest_face` (`5/0`), `epa_vis_has_edge` (`3/0`), `world3d_count_body_contacts` (`15/0`), `wide_support_x8` (`13/0`), `physics3d_recycle_contacts_x8` (`43/0`), `physics3d_solve_contacts_wide_tgs` (`51/0`), `physics3d_solve_aosoa_block_x8` (`218/0`), `hull_clip_faces_into` (`4/0`), `ContactManifoldCache3D.store_point` (`38/0`), `ContactManifoldCache3D.lookup_point` (`32/0`).
 - **Rendering & Anim (22):** `ParticleEmitter2D.update` (`9/0`), `skin_mesh_into` (`30/0`), `blend_morph_targets_into` (`12/0`), `cull_boxes` (`5/0`), `step_sprite_animators` (`5/0`), `TransformGraph3D.update_world_transforms` (`27/0`), `solve_fabrik_3d` (`67/0`), `trail2d_build_mesh_into` (`66/0`), `ribbon3d_build_mesh_into` (`50/0`), `blend_skeleton_poses_into` (`17/0`), `lod_accumulate_quadrics` (`19/0`), `validate_gpu_mesh_indices` (`3/0`), `agx_tonemap_buffer` (`18/0`), `eval_pbr_ggx_fog_batch` (`12/0`), `ui_compute_virtual_row_rects` (`5/0`), `meshopt_reconstruct_vertex_plane` (`8/0`), `srgb_rgba8_to_linear_batch` (`18/0`), `audio_apply_bus_gain_ramp_stereo` (`16/0`), `fb_blend_span_alpha_simd` (`45/0`), `audio_mix_accumulate_simd` (`9/0`), `glyph_scanline_accumulate_band` (`4/0`), `path2d_tessellate_stroke_quads` (`25/0`).
 - **Cloth & Spatial (19):** `SpatialGrid2D.rebuild` (`58/0`), `SpatialGrid2D.query_pairs` (`36/0`), `SpatialGrid2D.query_active_pairs` (`40/0`), `SpatialGrid2D.query_aabb` (`25/0`), `SpatialGrid2D.query_radius` (`25/0`), `cloth_xpbd_predict` (`10/0`), `cloth_xpbd_solve_constraints` (`5/0`), `cloth_solve_one_constraint` (`6/0`), `cloth_xpbd_solve_color_x8` (`71/0`), `cloth_xpbd_solve_dihedral_bend` (`45/0`), `collision3d_bvh_ray_candidates` (`16/0`), `collision3d_bvh_aabb_candidates` (`16/0`), `collision3d_sap_pair_candidates` (`9/0`), `collision3d_dyn_bvh_aabb_candidates` (`13/0`), `quad_bvh3d_query_aabb` (`11/0`), `quad_bvh3d_query_ray` (`11/0`), `collision2d_bvh_ray_candidates` (`16/0`), `collision2d_bvh_aabb_candidates` (`16/0`), `collision2d_sap_pair_candidates` (`9/0`).
+
+## M91 2D Collision & Physics King Benchmarks (`--release`, AMD EPYC 9355P)
+
+| Scenario | Result |
+|---|---|
+| `1_active_512_tgs_vs_brute` | **`0.239 ms/step`** vs `1.486 ms/step` (**`6.23×` faster**, `13,248` contacts parity) |
+| `2_sleep_1024` | **`121.48 ns/step`** (**`1,024/1,024` asleep** in `34` frames, `0` contacts) |
+| `3_chain_1000_aabb_10k` | **`0.330 ms`** vs `3.260 ms` linear (**`9.88×` faster**, `39,989` hits parity) |
+| `3b_chain_1000_ray_10k` | **`0.361 ms`** (`10,000` vertical axis-aligned ray hits) |
+| `4_char2d_10k` | **`0.859 µs/step`** (`1.16M` steps/s, zero alloc) |
+| `5_snap_128_rt100` | **`20.21 µs/rt`**, `"FPS2"` wire **`15,621 B`**, `from_bytes` **`34.41 µs/decode`** |
 
 ## M90 + Review #25 3D Physics, Sleep, Cloth3D & Snapshot Benchmarks (`--release`, AMD EPYC 9355P)
 
