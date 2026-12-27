@@ -100,7 +100,7 @@ export const WASM_METRICS = {
 
 export const SITE_META = {
   name: 'Fletch',
-  version: 'v0.1.0-beta.8',
+  version: 'v0.1.0-beta.9',
   bloodVersion: '0.0.22',
   repoUrl: 'https://github.com/jonathanperis/fletch',
   releasesUrl: 'https://github.com/jonathanperis/fletch/releases',
@@ -110,9 +110,9 @@ export const SITE_META = {
   authorGithub: 'https://github.com/jonathanperis',
   bmcUrl: 'https://buymeacoffee.com/jonathanperis',
   pixKey: '19362f78-50ac-49fc-ad02-a67527d15e5a',
-  testCount: 291,
-  propertyCount: 66,
-  proofCount: 67,
+  testCount: 304,
+  propertyCount: 67,
+  proofCount: 77,
   workloadCount: 44,
   sectionCount: 40,
 } as const;
@@ -477,7 +477,7 @@ export const PROVED_KERNELS: ProvedKernel[] = [
   { fn: 'fletch.physics3d_sap_pairs', module: 'physics3d.blood', proved: 43, category: 'Physics', note: 'sweep-and-prune broadphase' },
   { fn: 'fletch.physics3d_solve_contacts', module: 'physics3d.blood', proved: 72, category: 'Physics', note: 'accumulated impulse solver' },
   { fn: 'fletch.physics3d_solve_joints', module: 'physics3d.blood', proved: 10, category: 'Physics', note: 'coupled 3D constraint loop' },
-  { fn: 'fletch.solve_single_joint_vel', module: 'physics3d.blood', proved: 28, category: 'Physics', note: 'velocity constraint kernel' },
+  { fn: 'fletch.solve_single_joint_vel_ex', module: 'physics3d.blood', proved: 40, category: 'Physics', note: 'extended joint velocity + PD servo kernel' },
   { fn: 'fletch.project_single_joint_pos', module: 'physics3d.blood', proved: 18, category: 'Physics', note: 'position projection kernel' },
   { fn: 'fletch.blend_skeleton_poses_into', module: 'anim.blood', proved: 17, category: 'Rendering & Anim', note: 'masked slerp pose blend' },
   { fn: 'fletch.lod_accumulate_quadrics', module: 'lod.blood', proved: 19, category: 'Rendering & Anim', note: 'Garland-Heckbert QEM sum' },
@@ -511,6 +511,16 @@ export const PROVED_KERNELS: ProvedKernel[] = [
   { fn: 'fletch.wide_support_x8', module: 'gjk3d.blood', proved: 13, category: 'Physics', note: '8-wide SIMD hull support index' },
   { fn: 'fletch.physics3d_recycle_contacts_x8', module: 'physics3d.blood', proved: 43, category: 'Physics', note: '8-wide dirty-pose contact recycle' },
   { fn: 'fletch.physics3d_solve_contacts_wide_tgs', module: 'physics3d.blood', proved: 51, category: 'Physics', note: '8-wide SIMD TGS contact solver' },
+  { fn: 'fletch.quad_bvh3d_query_aabb', module: 'quad_bvh3d.blood', proved: 11, category: 'Cloth & Spatial', note: '4-wide SIMD QuadBvh3D AABB traversal' },
+  { fn: 'fletch.quad_bvh3d_query_ray', module: 'quad_bvh3d.blood', proved: 11, category: 'Cloth & Spatial', note: '4-wide SIMD QuadBvh3D ray traversal' },
+  { fn: 'fletch.physics3d_solve_aosoa_block_x8', module: 'physics3d_tgs.blood', proved: 218, category: 'Physics', note: 'AoSoA 8-wide SIMD TGS block solver' },
+  { fn: 'fletch.cloth_xpbd_solve_color_x8', module: 'cloth.blood', proved: 71, category: 'Cloth & Spatial', note: '8-wide SIMD colored XPBD cloth solver' },
+  { fn: 'fletch.physics3d_integrate_vel', module: 'physics3d.blood', proved: 32, category: 'Physics', note: 'TGS velocity & axis-lock integration' },
+  { fn: 'fletch.physics3d_integrate_pos', module: 'physics3d.blood', proved: 13, category: 'Physics', note: 'TGS position & quat integration' },
+  { fn: 'fletch.cloth_xpbd_solve_dihedral_bend', module: 'cloth.blood', proved: 45, category: 'Cloth & Spatial', note: 'dihedral XPBD bending kernel' },
+  { fn: 'fletch.hull_clip_faces_into', module: 'physics3d_tgs.blood', proved: 4, category: 'Physics', note: 'face-to-face hull clipping kernel' },
+  { fn: 'fletch.ContactManifoldCache3D.store_point', module: 'physics3d_tgs.blood', proved: 38, category: 'Physics', note: '8-probe manifold cache insert' },
+  { fn: 'fletch.ContactManifoldCache3D.lookup_point', module: 'physics3d_tgs.blood', proved: 32, category: 'Physics', note: '8-probe manifold cache lookup' },
 ];
 
 export const PROOF_SAMPLE = {
@@ -520,7 +530,7 @@ export const PROOF_SAMPLE = {
 43 proved, 0 checked (100.0% loop-proved)
 
 # CI strict gate across ubuntu-24.04 · macos-15 · windows-2022:
-grep -Eq '(^|[^0-9])0 checked([^0-9]|$)'   # 67 / 67 kernels pass`,
+grep -Eq '(^|[^0-9])0 checked([^0-9]|$)'   # 77 / 77 kernels pass`,
 } as const;
 
 export const BACKEND_TARGETS: BackendTarget[] = [
@@ -699,12 +709,12 @@ export const WASM_DEMOS: WasmDemo[] = [
 ];
 
 export const DOCS_NAV: DocNavEntry[] = [
-  { slug: '', title: 'Getting Started', section: 'Start', order: 1, shortDesc: 'Install Blood 0.0.22, add v0.1.0-beta.8, run tests, and render your first headless or native frame.' },
+  { slug: '', title: 'Getting Started', section: 'Start', order: 1, shortDesc: 'Install Blood 0.0.22, add v0.1.0-beta.9, run tests, and render your first headless or native frame.' },
   { slug: 'architecture', title: 'Architecture & Effects', section: 'Start', order: 2, shortDesc: 'caps: [] core boundary, service/layer/provide, generational handles, and 400B PBR ABI.' },
   { slug: 'rendering', title: 'Rendering & Shaders', section: 'Core Engine', order: 3, shortDesc: '2D batcher, SIMD software rasterizer, Path2D analytic vector paths, retained GpuMeshId, sRGB/Linear color, RenderState3D, custom 3D WGSL shaders, HDR RGBA16F & Depth32F, GGX/clearcoat/SSS PBR, fog, CSM/PCSS, 16 lights, 15 PostFX passes, KTX2/meshopt, Studio UI kit, models, LOD, and TTF/OTF/TTC fonts.' },
   { slug: 'simulation', title: 'Simulation & Physics', section: 'Core Engine', order: 4, shortDesc: 'FixedStepLoop, world_synergy unified step_with_collision, CollisionWorld2D/3D, PhysicsWorld2D/3D (GJK+EPA), Ragdoll3D, Cloth3D & IK.' },
   { slug: 'world-ai', title: 'World, Terrain & AI', section: 'Core Engine', order: 5, shortDesc: 'TerrainField DDA, decals, prop scatter, TileMap2D, GridAStar, FlowField2D, NavMesh3D & Bvh3D.' },
   { slug: 'audio-input', title: 'Audio, Input & Replays', section: 'Core Engine', order: 6, shortDesc: 'WAV/QOA/FLAC/Ogg/MP3 codecs, SIMD mixer, sub-buses, ducking, loop crossfade, 3D spatial audio, zero-alloc DSP, 82 keys, MouseCursor, async FileDialog, Clipboard/Shell/drops/IME, gestures, and FRPL replays.' },
   { slug: 'backends', title: 'Backends & Wasm32', section: 'Platform & Proof', order: 7, shortDesc: '7 hardware targets, OS platform layers, GpuPassCanvas/GpuPassCanvasLite, AudioWorklet, and zero-import Wasm32 ThinLTO builds.' },
-  { slug: 'verification', title: 'Verification & Benchmarks', section: 'Platform & Proof', order: 8, shortDesc: '67/67 proved kernels, 66 std.Tape properties, macOS + Linux ASan suites, and v0.1.0-beta.8 benchmarks.' },
+  { slug: 'verification', title: 'Verification & Benchmarks', section: 'Platform & Proof', order: 8, shortDesc: '77/77 proved kernels, 67 std.Tape properties, macOS + Linux ASan suites, and v0.1.0-beta.9 benchmarks.' },
 ];
