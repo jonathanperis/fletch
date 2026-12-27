@@ -1,25 +1,27 @@
 ---
 title: Verification & Benchmarks
-description: Canonical v0.1.0-beta.10 verification snapshot — 90/90 loop-proved kernels, 316 Linux tests, 69 VM properties, ASan suites, Wasm32 sizes, and Apple M1 / AMD EPYC benchmarks.
+description: Canonical v0.1.0-beta.11 verification snapshot — 92/92 loop-proved kernels, 321 Linux tests, 69 VM properties, ASan suites, Wasm32 + JS host payload, and Apple M1 / AMD EPYC benchmarks.
 section: Platform & Proof
 order: 8
 ---
 
-Measured on **`2026-12-27` (`v0.1.0-beta.10`)** on Apple M1 (`arm64`, Darwin `27.3.0`), `ubuntu-24.04` (AMD EPYC `9355P`), and `windows-2022` (`blood 0.0.22`). This page tracks the latest SemVer release alongside `.github/workflows/ci.yml`.
+Measured on **`2026-12-27` (`v0.1.0-beta.11`)** on Apple M1 (`arm64`, Darwin `27.3.0`), `ubuntu-24.04` (AMD EPYC `9355P`), and `windows-2022` (`blood 0.0.22`). This page tracks the latest SemVer release alongside `.github/workflows/ci.yml`.
 
-## Verification Summary (`v0.1.0-beta.10`)
+## Verification Summary (`v0.1.0-beta.11`)
 
 | Gate | Result |
 |---|---|
+| `scripts/sync_shims.sh --check` | `ok: 9 shared shim mirrors match c_shared/` (CI-enforced) |
 | `blood check` & `blood lint pkg/ examples/` | `ok: check`, `0` lint findings |
-| `blood test --skip-tag display` | Linux **`316/316`** (`70` skipped, `0` failed, `0` refused; CI gates `linux`, `macos`, `windows`) |
+| `blood test --skip-tag display` | Linux **`321/321`** (`71` skipped, `0` failed, `0` refused; CI gates `linux`, `macos`, `windows`) |
 | `blood test --seeds 0:64 -k property:` | **`69/69` passed** (VM `std.Tape` shrinking fuzzers) |
-| Standalone `--prove` kernels | **`90/90` at `0 checked`** (strict regex `'(^|[^0-9])0 checked([^0-9]|$)'` across Linux, macOS, Windows CI) |
-| Native ASan suites | Checked in Linux Lavapipe + X11 + Wayland + macOS CI |
-| Bare C23 / ObjC-ARC `-Wall -Wextra` | C23 `-fno-gnu-inline-asm -Werror` clean on `fletch_linux.c` & `fletch_android.c` + `bridge.mjs` `--check` clean |
+| Standalone `--prove` kernels | **`92/92` at `0 checked`** (strict regex `'(^|[^0-9])0 checked([^0-9]|$)'` across Linux, macOS, Windows CI) |
+| Native ASan suites | Lavapipe `fletch_linux` `26/26`, `fletch_android` `12/12`, `nebula_drift` `1/1`, `terra_bot` `1/1`, X11 + Wayland `1/1` each (+ macOS CI) |
+| Bare C23 / GCC C11 `-Wall -Wextra -Werror` | Clang C23 (incl. `-Wcast-qual` on `fletch_spsc_audio.h`), GCC C11, and `node --check` all clean |
 | Deterministic `hello_frame.main` | `128x96 RGBA8 draws=3 verts=760 png=1080B fnv1a=14484642444526898942` |
-| Wasm32 `--release --opt z` | `collision_arena_web` `910,509 B`, `terra_bot_web` `761,355 B`, `nebula_drift_web` `299,111 B`, `fletch_web` `1,362,657 B` — all **`0` imports**, `sleepAfter30=4/21`, `stable30=ok`, `helpers=ok` |
-| Super Mango Whimsy `round4_probe` | **`9/9` passed** (`236/236` combined workspace, `0` lint findings) |
+| Wasm32 `--release --opt z` (`+0 B` parity) | `collision_arena_web` `910,509 B` (`361,080` gz), `terra_bot_web` `761,355 B` (`298,294` gz), `nebula_drift_web` `299,111 B` (`114,868` gz), `fletch_web` `1,362,657 B` (`476,986` gz) — all **`0` imports** |
+| Shared JS web host payload | `bridge.mjs` **`357,495 B` raw / `72,246 B` gz** + `audio_worklet.js` **`2,742 B` raw / `871 B` gz** (`360,237 B` / `73,117 B` gz) |
+| Super Mango Whimsy `round4_probe` | **`9/9` passed** (`0` lint findings) |
 
 ## Metal 2D Throughput — BunnyMark (`--release`, 3-slot warmed)
 
@@ -85,7 +87,7 @@ All timed loops are warmed and include printed checksum sinks so LLVM cannot dea
 |---|---|---:|---:|---:|---|
 | `gpumesh_307k` | `256,000` static + `51,200` shadow = `307,200` tris/frame, `800×600` (both paths 3-slot warmed, parity asserted) | 1.367 ms | **1.176 ms** | **850** | **`1.16×` vs internal streaming** (`stream_ck == ret_ck`) |
 
-## All 90 Statically Proved Kernels (`0 checked`)
+## All 92 Statically Proved Kernels (`0 checked`)
 
 Blood's `--prove` pass is intraprocedural per function and runs standalone (never mixed with other flags):
 
@@ -144,14 +146,25 @@ blood profile fletch.physics2d_integrate_pos --prove
 blood profile fletch.physics2d_solve_single_joint_vel --prove
 blood profile fletch.solve_planes_2d --prove
 blood profile fletch.clip_vector_2d --prove
+blood profile fletch.audio_select_steal_victim --prove
+blood profile fletch.ogg_overlap_add_stereo --prove
 ```
 
 Every kernel below is verified in `linux`, `macos`, and `windows` CI jobs against `'(^|[^0-9])0 checked([^0-9]|$)'`:
 
 - **World & Nav (10):** `Bvh3D.raycast` (`36/0`), `GridAStar.find_path` (`36/0`), `FlowField2D.build_from_goals` (`122/0`), `step_flock_2d` (`22/0`), `terrain_build_grid_into` (`70/0`), `cull_terrain_chunks` (`5/0`), `terrain_collide_capsule_cells` (`43/0`), `gen_prop_scatter` (`8/0`), `decal_build_terrain_mesh_into` (`76/0`), `nav3d_compute_poly_bounds` (`11/0`).
 - **Physics (39):** `PhysicsWorld2D.step` (`12/0`), `PhysicsWorld2D.step_broadphase` (`12/0`), `physics2d_integrate` (`11/0`), `physics2d_integrate_vel` (`29/0`), `physics2d_integrate_pos` (`13/0`), `physics2d_solve_and_correct` (`13/0`), `physics2d_narrowphase_brute` (`12/0`), `physics2d_solve_joints` (`17/0`), `physics2d_solve_single_joint_vel` (`14/0`), `physics2d_recycle_contacts_x8` (`41/0`), `physics2d_solve_aosoa_block_x8` (`103/0`), `ContactManifoldCache2D.lookup_point` (`33/0`), `ContactManifoldCache2D.store_point` (`29/0`), `dyn_bvh2d_query_aabb` (`10/0`), `dyn_bvh2d_query_ray` (`10/0`), `quad_bvh2d_query_aabb` (`11/0`), `quad_bvh2d_query_ray` (`11/0`), `solve_planes_2d` (`7/0`), `clip_vector_2d` (`3/0`), `physics3d_integrate` (`43/0`), `physics3d_integrate_vel` (`32/0`), `physics3d_integrate_pos` (`13/0`), `physics3d_sap_pairs` (`43/0`), `physics3d_solve_contacts` (`78/0`), `physics3d_solve_joints` (`10/0`), `solve_single_joint_vel_ex` (`40/0`), `project_single_joint_pos` (`20/0`), `gjk3d_support_index` (`4/0`), `convex_hull_world_aabb` (`11/0`), `epa_find_closest_face` (`5/0`), `epa_vis_has_edge` (`3/0`), `world3d_count_body_contacts` (`15/0`), `wide_support_x8` (`13/0`), `physics3d_recycle_contacts_x8` (`43/0`), `physics3d_solve_contacts_wide_tgs` (`51/0`), `physics3d_solve_aosoa_block_x8` (`218/0`), `hull_clip_faces_into` (`4/0`), `ContactManifoldCache3D.store_point` (`38/0`), `ContactManifoldCache3D.lookup_point` (`32/0`).
-- **Rendering & Anim (22):** `ParticleEmitter2D.update` (`9/0`), `skin_mesh_into` (`30/0`), `blend_morph_targets_into` (`12/0`), `cull_boxes` (`5/0`), `step_sprite_animators` (`5/0`), `TransformGraph3D.update_world_transforms` (`27/0`), `solve_fabrik_3d` (`67/0`), `trail2d_build_mesh_into` (`66/0`), `ribbon3d_build_mesh_into` (`50/0`), `blend_skeleton_poses_into` (`17/0`), `lod_accumulate_quadrics` (`19/0`), `validate_gpu_mesh_indices` (`3/0`), `agx_tonemap_buffer` (`18/0`), `eval_pbr_ggx_fog_batch` (`12/0`), `ui_compute_virtual_row_rects` (`5/0`), `meshopt_reconstruct_vertex_plane` (`8/0`), `srgb_rgba8_to_linear_batch` (`18/0`), `audio_apply_bus_gain_ramp_stereo` (`16/0`), `fb_blend_span_alpha_simd` (`45/0`), `audio_mix_accumulate_simd` (`9/0`), `glyph_scanline_accumulate_band` (`4/0`), `path2d_tessellate_stroke_quads` (`25/0`).
+- **Rendering, Audio & Anim (24):** `ParticleEmitter2D.update` (`9/0`), `skin_mesh_into` (`30/0`), `blend_morph_targets_into` (`12/0`), `cull_boxes` (`5/0`), `step_sprite_animators` (`5/0`), `TransformGraph3D.update_world_transforms` (`27/0`), `solve_fabrik_3d` (`67/0`), `trail2d_build_mesh_into` (`66/0`), `ribbon3d_build_mesh_into` (`50/0`), `blend_skeleton_poses_into` (`17/0`), `lod_accumulate_quadrics` (`19/0`), `validate_gpu_mesh_indices` (`3/0`), `agx_tonemap_buffer` (`18/0`), `eval_pbr_ggx_fog_batch` (`12/0`), `ui_compute_virtual_row_rects` (`5/0`), `meshopt_reconstruct_vertex_plane` (`8/0`), `srgb_rgba8_to_linear_batch` (`18/0`), `audio_apply_bus_gain_ramp_stereo` (`16/0`), `fb_blend_span_alpha_simd` (`45/0`), `audio_mix_accumulate_simd` (`9/0`), `audio_select_steal_victim` (`3/0`), `ogg_overlap_add_stereo` (`39/0`), `glyph_scanline_accumulate_band` (`4/0`), `path2d_tessellate_stroke_quads` (`25/0`).
 - **Cloth & Spatial (19):** `SpatialGrid2D.rebuild` (`58/0`), `SpatialGrid2D.query_pairs` (`36/0`), `SpatialGrid2D.query_active_pairs` (`40/0`), `SpatialGrid2D.query_aabb` (`25/0`), `SpatialGrid2D.query_radius` (`25/0`), `cloth_xpbd_predict` (`10/0`), `cloth_xpbd_solve_constraints` (`5/0`), `cloth_solve_one_constraint` (`6/0`), `cloth_xpbd_solve_color_x8` (`71/0`), `cloth_xpbd_solve_dihedral_bend` (`45/0`), `collision3d_bvh_ray_candidates` (`16/0`), `collision3d_bvh_aabb_candidates` (`16/0`), `collision3d_sap_pair_candidates` (`9/0`), `collision3d_dyn_bvh_aabb_candidates` (`13/0`), `quad_bvh3d_query_aabb` (`11/0`), `quad_bvh3d_query_ray` (`11/0`), `collision2d_bvh_ray_candidates` (`16/0`), `collision2d_bvh_aabb_candidates` (`16/0`), `collision2d_sap_pair_candidates` (`9/0`).
+
+## M92 Shared Shims, Streaming Ogg, Voice Stealing & Vulkan 2D Ring Benchmarks (`--release`, AMD EPYC 9355P)
+
+| Scenario | Result |
+|---|---|
+| `ogg_eager` vs `OggStream` (`8,820` frames) | **`1.802 ms`** vs **`1.945 ms`**; fixed **`32,768 B`** PCM buffer vs **`70,560 B`** eager |
+| `audio_select_steal_victim` (`64` voices × `200k`) | **`24.4 ns/call`** (`4.883 ms`, `3/0` proved) |
+| `ogg_overlap_add_stereo` (`2,048`/`2,048` × `5k`) | **`117.6 ns/call`** (`0.588 ms`, `39/0` proved) |
+| Lavapipe Vulkan 2D ring (`500` quads/frame × `100`) | **`0.302 ms/frame`** (`30.161 ms`, incl. `offscreen_readback`) |
 
 ## M91 2D Collision & Physics King Benchmarks (`--release`, AMD EPYC 9355P)
 
@@ -168,11 +181,11 @@ Every kernel below is verified in `linux`, `macos`, and `windows` CI jobs agains
 
 | Scenario | Result |
 |---|---|
-| `1_pile_512_mixed` | **`1.318 ms/step`** (`120,291` contacts, `-30.3%` vs M83) |
+| `1_pile_512_mixed` | **`1.318 ms/step`** (`120,291` contacts, `-30.3%` vs M83; vs `0.55 ms` target — re-bench post-M92) |
 | `2_sleep_512` | **`63.5 ns/step`** (`512/512` naturally asleep, `0` contacts) |
 | `3_stack_256_4x4x16` | **`0.438 ms/step`** (`99,661` contacts) |
-| `4_ragdoll_8x10` | **`0.623 ms/step`** (**`80/80` asleep by frame 360**) |
-| `5_cloth_16x16_4x4` | **`0.352 ms/frame`** (`2.35×` faster than initial M90) |
+| `4_ragdoll_8x10` | **`0.623 ms/step`** (**`80/80` asleep by frame 360**; vs `0.25 ms` target) |
+| `5_cloth_16x16_4x4` | **`0.352 ms/frame`** (`2.35×` faster than initial M90; vs `0.10 ms` target) |
 | `6_snapshot_128` | **`0.050 ms/roundtrip`** (capture + restore + checksum) |
 | `7_parallel_8x16` | `step` **`0.225 ms/step`** vs inline zero-alloc `step_islands` **`0.334 ms/step`** |
 

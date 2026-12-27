@@ -77,12 +77,16 @@ All timed loops include printed checksum sinks so LLVM cannot dead-code-eliminat
 
 ## 3. Wasm32 Release ThinLTO (`--release --opt z`)
 
-| Artifact | Raw Size | Wasm Imports | Live Chrome 159 Audio / Render Check |
-|---|---:|---:|---|
-| `collision_arena_web-optz.wasm` | **910,509 B** *(`v0.1.0-beta.9` Linux `clang 18`; flagship 4-scenario CCD/TriMesh/hull SAT/ragdoll + persistent cloth + HDR SSAO/Mist/Bloom/AgX, cached+instanced)* | **0** | Node `sleepAfter30=4/21`, `audio_peak=0.238`, `stable30=ok` |
-| `terra_bot_web-optz.wasm` | **761,355 B** *(`v0.1.0-beta.9` Linux `clang 18`; `GpuPassCanvasLite`, `st=800 B`, `v2=6rt/7pfx`, smooth `96×6` Alps + stipple-free terrain PBR + HDR, cached+instanced)* | **0** | Node `stable30=ok`, `audio_peak=0.170`, `max_jump=0.0073` |
-| `nebula_drift_web-optz.wasm` | **299,111 B** *(`v0.1.0-beta.9` Linux `clang 18`; `GpuPassCanvasLite`, `-58.4%` from M18 `718,244 B`, tectonic basalt strata + ruby orbs HDR, cached+instanced)* | **0** | Node `stable30=ok`, `audio_peak=0.200` |
-| `fletch_web-optz.wasm` | **1,362,657 B** *(`v0.1.0-beta.9` Linux `clang 18`; full `GpuPassCanvas` + 3 live WGSL `Shader3D` + seamless sunset horizon + astrolabe lanterns + Gerstner ocean, cached+instanced)* | **0** | Node `m85=ok`, `showcase=ok`, `helpers=ok` |
+| Artifact | Raw Size | Gzip (`-9`) | Wasm Imports | Live Chrome 159 Audio / Render Check |
+|---|---:|---:|---:|---|
+| `collision_arena_web.wasm` | **910,509 B** *(`v0.1.0-beta.11` Linux `clang 18`, `+0 B` parity)* | `361,080 B` | **0** | Node `sleepAfter30=4/21`, `audio_peak=0.238`, `stable30=ok` |
+| `terra_bot_web.wasm` | **761,355 B** *(`v0.1.0-beta.11` Linux `clang 18`, `+0 B` parity)* | `298,294 B` | **0** | Node `stable30=ok`, `audio_peak=0.170`, `max_jump=0.0073` |
+| `nebula_drift_web.wasm` | **299,111 B** *(`v0.1.0-beta.11` Linux `clang 18`, `+0 B` parity)* | `114,868 B` | **0** | Node `stable30=ok`, `audio_peak=0.200` |
+| `fletch_web.wasm` | **1,362,657 B** *(`v0.1.0-beta.11` Linux `clang 18`, `+0 B` parity)* | `476,986 B` | **0** | Node `m85=ok`, `showcase=ok`, `helpers=ok` |
+| `bridge.mjs` *(shared JS host)* | **357,495 B** | `72,246 B` | — | WebGPU + WebGL2 + Canvas2D + input/audio host |
+| `audio_worklet.js` *(shared JS worklet)* | **2,742 B** | `871 B` | — | `1024`-frame low-water AudioWorklet ring |
+
+**Total web payload (`.wasm` + `bridge.mjs` + `audio_worklet.js`, shared JS host = `360,237 B` raw / `73,117 B` gz):** Nebula Drift **`659,348 B` raw / `187,985 B` gz**, Terra Bot **`1,121,592 B` / `371,411 B` gz**, Collision Arena **`1,270,746 B` / `434,197 B` gz**, Celestial Observatory **`1,722,894 B` / `550,103 B` gz**.
 
 ### Steady-State Cached + Instanced Wasm32 Frame Timing (`1280×720`, Node V8, 5 warmup + 50 frames)
 
@@ -355,3 +359,23 @@ Measured on `2026-12-27` (Linux `6.8.0-155-generic x86_64`, AMD EPYC 9355P 4 vCP
 | `5_snap_128_rt100` | `PhysicsSnapshot2D` capture + zero-alloc restore (`128` bodies, `100` rt) | **`2.021 ms`** | **`20.21 µs/rt`** | Strict `"FPS2"` wire: **`15,621 B`**, `from_bytes` **`34.41 µs/decode`** |
 
 **90/90 strict `--prove` kernels (`0 checked`)** across `linux`, `macos`, and `windows` CI (added 13 M91 2D kernels: `dyn_bvh2d_query_{aabb,ray}`, `quad_bvh2d_query_{aabb,ray}`, `ContactManifoldCache2D.{lookup,store}_point`, `physics2d_recycle_contacts_x8`, `physics2d_solve_aosoa_block_x8`, `physics2d_integrate_{vel,pos}`, `physics2d_solve_single_joint_vel`, `solve_planes_2d`, `clip_vector_2d`; standalone `physics2d_solve_joints` `17/0` and `physics2d_narrowphase_brute` `12/0` also verified).
+
+## 11. M92 Shared Shims, Streaming Ogg, Voice Stealing & Vulkan 2D Ring Benchmarks (`--release`)
+
+Measured on `2026-12-27` (Linux `6.8.0-155-generic x86_64`, AMD EPYC 9355P 4 vCPU, 15 GiB RAM, `blood 0.0.22` `--release`, warmed with `BENCH_SINK=6683820`).
+
+| Scenario | Configuration | Total Time | Per Op / Footprint | Notes |
+|---|---|---:|---:|---|
+| `ogg_eager` vs `OggStream` | `8,820`-frame stereo fixture (`0.2 s` @ `44.1 kHz`) × `50` | `90.110 ms` vs `97.259 ms` | **`1.802 ms`** vs **`1.945 ms`** | Fixed **`32,768 B`** PCM frame buffer vs **`70,560 B`** eager (scales `O(1)` vs `~63.5 MB` for 3-min stereo) |
+| `audio_select_steal_victim` | `64` voices × `200,000` selections | **`4.883 ms`** | **`24.4 ns/call`** | **`3 proved, 0 checked`** |
+| `ogg_overlap_add_stereo` | `2,048`/`2,048` stereo overlap-add × `5,000` | **`0.588 ms`** | **`117.6 ns/call`** | **`39 proved, 0 checked`** |
+| Vulkan 2D ring + readback | Lavapipe CPU Vulkan `320×240`, `500` quads/frame × `100` frames | **`30.161 ms`** | **`0.302 ms/frame`** | Zero-mutex 2D staging ring + 3-frame ring (incl. `offscreen_readback`) |
+
+### Honest M90 Baseline Notes
+
+Prior internal M90 3D targets missed on three workloads (to be re-evaluated head-to-head against native Box2D v3.1, Jolt 5.x, and Raylib binaries post-M92):
+- `1_pile_512_mixed`: **`1.318 ms/step`** vs `0.55 ms` target
+- `4_ragdoll_8x10`: **`0.623 ms/step`** vs `0.25 ms` target
+- `5_cloth_16x16_4x4`: **`0.352 ms/frame`** vs `0.10 ms` target
+
+**92/92 strict `--prove` kernels (`0 checked`)** across `linux`, `macos`, and `windows` CI (added `fletch.audio_select_steal_victim` `3/0` and `fletch.ogg_overlap_add_stereo` `39/0`).

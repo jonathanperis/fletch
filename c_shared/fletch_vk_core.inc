@@ -1362,7 +1362,9 @@ static int vk_create_image(
 static VkDeviceSize vk_align_up(VkDeviceSize v, VkDeviceSize align) {
     if (align <= 1u) return v;
     VkDeviceSize rem = v % align;
-    return rem == 0u ? v : (v + (align - rem));
+    if (rem == 0u) return v;
+    VkDeviceSize pad = align - rem;
+    return (v > UINT64_MAX - pad) ? UINT64_MAX : (v + pad);
 }
 
 static VkDeviceSize vk_max_align(VkDeviceSize a, VkDeviceSize b) {
@@ -1535,11 +1537,29 @@ static int vk_submit_frame_cb(
     if (vkEndCommandBuffer(f->cb) != VK_SUCCESS) {
         win->vk_frame_recording = 0;
         win->vk_frame_has_cmds = 0;
+        win->staged_2d_vstart = 0u;
+        win->staged_2d_istart = 0u;
+        win->staged_2d_vcount = 0u;
+        win->staged_2d_icount = 0u;
+        win->staged_2d_cmd_len = 0u;
+        f->vb2d_off = 0u;
+        f->ib2d_off = 0u;
+        win->vk_ready = 0;
+        win->vk_lost = 1;
         return 0;
     }
     if (vkResetFences(win->vk_dev, 1u, &f->fence) != VK_SUCCESS) {
         win->vk_frame_recording = 0;
         win->vk_frame_has_cmds = 0;
+        win->staged_2d_vstart = 0u;
+        win->staged_2d_istart = 0u;
+        win->staged_2d_vcount = 0u;
+        win->staged_2d_icount = 0u;
+        win->staged_2d_cmd_len = 0u;
+        f->vb2d_off = 0u;
+        f->ib2d_off = 0u;
+        win->vk_ready = 0;
+        win->vk_lost = 1;
         return 0;
     }
     VkSubmitInfo si = {
@@ -1562,6 +1582,8 @@ static int vk_submit_frame_cb(
     }
     win->vk_submit_seq += 1u;
     f->submitted_seq = win->vk_submit_seq;
+    win->staged_2d_vstart = 0u;
+    win->staged_2d_istart = 0u;
     if (wait_now) {
         if (!vk_wait_frame_fence(win, fi)) return 0;
     }
@@ -1573,13 +1595,14 @@ static int vk_flush_2d_internal(FLETCH_VK_WIN *win);
 
 static int vk_drain_gpu(FLETCH_VK_WIN *win) {
     if (win->vk_dev == VK_NULL_HANDLE) return 0;
+    int ok = 1;
     if (win->vk_ready && !win->vk_lost && win->staged_2d_icount > 0u) {
-        (void)vk_flush_2d_internal(win);
+        if (!vk_flush_2d_internal(win)) ok = 0;
     }
     if (win->vk_frame_recording) {
         FletchVkFrame *f = &win->vk_frames[win->vk_frame_idx];
         if (win->vk_frame_has_cmds && !win->vk_lost) {
-            (void)vk_submit_frame_cb(win, VK_NULL_HANDLE, 0u, VK_NULL_HANDLE, 0);
+            if (!vk_submit_frame_cb(win, VK_NULL_HANDLE, 0u, VK_NULL_HANDLE, 0)) ok = 0;
         } else {
             (void)vkEndCommandBuffer(f->cb);
             win->vk_frame_recording = 0;
@@ -1590,6 +1613,9 @@ static int vk_drain_gpu(FLETCH_VK_WIN *win) {
     if (wr == VK_ERROR_DEVICE_LOST) {
         win->vk_ready = 0;
         win->vk_lost = 1;
+    }
+    if (wr != VK_SUCCESS) {
+        return 0;
     }
     for (uint32_t i = 0u; i < FLETCH_VK_FRAMES_IN_FLIGHT; i++) {
         if (win->vk_frames[i].cmd_pool != VK_NULL_HANDLE) {
@@ -1605,7 +1631,7 @@ static int vk_drain_gpu(FLETCH_VK_WIN *win) {
     win->staged_2d_vcount = 0u;
     win->staged_2d_icount = 0u;
     win->staged_2d_cmd_len = 0u;
-    return (wr == VK_SUCCESS) ? 1 : 0;
+    return ok;
 }
 
 static int vk_arena_alloc(
@@ -1624,6 +1650,7 @@ static int vk_arena_alloc(
     if (f->arena_buf == VK_NULL_HANDLE || f->arena_ptr == NULL || off > f->arena_cap || size > f->arena_cap - off) {
         VkDeviceSize next_cap = f->arena_cap >= (256u * 1024u) ? f->arena_cap : (256u * 1024u);
         VkDeviceSize need = vk_align_up(size, 65536u);
+        if (need < size || need == 0u) return 0;
         while (next_cap < need) {
             if (next_cap > UINT64_MAX / 2u) { next_cap = need; break; }
             next_cap *= 2u;
@@ -1941,8 +1968,10 @@ static int vk_upload_tex_region(
     size_t len
 ) {
     if (rgba == NULL || w == 0u || h == 0u) return 0;
-    if ((size_t)w > SIZE_MAX / 4u || (size_t)h > SIZE_MAX / 4u / (size_t)w) return 0;
-    size_t need = (size_t)w * (size_t)h * 4u;
+    uint64_t px = (uint64_t)w * (uint64_t)h;
+    uint64_t max_px = (uint64_t)SIZE_MAX / 4u;
+    if (px > max_px) return 0;
+    size_t need = (size_t)(px * 4u);
     if (len < need || x > slot->width || w > slot->width - x || y > slot->height || h > slot->height - y) return 0;
 
     if (win->vk_ready) {
@@ -3887,10 +3916,14 @@ static inline int vk_append_staged_2d_cmd(FLETCH_VK_WIN *win, uint32_t tex_slot,
 static int vk_flush_2d_internal(FLETCH_VK_WIN *win) {
     if (win->staged_2d_icount == 0u || win->staged_2d_cmd_len == 0u) return 1;
     if (win->vk_lost) {
+        FletchVkFrame *f = &win->vk_frames[win->vk_frame_idx];
+        if (win->vk_frame_recording) { f->vb2d_off = win->staged_2d_vstart; f->ib2d_off = win->staged_2d_istart; }
         win->staged_2d_vcount = 0u; win->staged_2d_icount = 0u; win->staged_2d_cmd_len = 0u;
         return 0;
     }
     if (!win->vk_ready) {
+        FletchVkFrame *f = &win->vk_frames[win->vk_frame_idx];
+        if (win->vk_frame_recording) { f->vb2d_off = win->staged_2d_vstart; f->ib2d_off = win->staged_2d_istart; }
         win->staged_2d_vcount = 0u; win->staged_2d_icount = 0u; win->staged_2d_cmd_len = 0u;
         return 1;
     }
@@ -3902,6 +3935,8 @@ static int vk_flush_2d_internal(FLETCH_VK_WIN *win) {
     uint8_t *clr = NULL;
     vk_active_target(win, &img, &layout, &fb, &aw, &ah, &pend_clear, &clr);
     if (fb == VK_NULL_HANDLE || aw == 0u || ah == 0u) {
+        FletchVkFrame *f = &win->vk_frames[win->vk_frame_idx];
+        if (win->vk_frame_recording) { f->vb2d_off = win->staged_2d_vstart; f->ib2d_off = win->staged_2d_istart; }
         win->staged_2d_vcount = 0u; win->staged_2d_icount = 0u; win->staged_2d_cmd_len = 0u;
         return 0;
     }
@@ -4482,8 +4517,10 @@ static uint64_t FLETCH_VK_FN(tex_create_impl)(uint64_t handle, uint32_t w, uint3
     if (handle == 0u || w == 0u || h == 0u || rgba == NULL) return 0u;
     FLETCH_VK_WIN *win = (FLETCH_VK_WIN *)(uintptr_t)handle;
     if (!win->vk_ready) return 0u;
-    if ((size_t)w > SIZE_MAX / 4u || (size_t)h > SIZE_MAX / 4u / (size_t)w) return 0u;
-    size_t need = (size_t)w * (size_t)h * 4u;
+    uint64_t px = (uint64_t)w * (uint64_t)h;
+    uint64_t max_px = (uint64_t)SIZE_MAX / 4u;
+    if (px > max_px) return 0u;
+    size_t need = (size_t)(px * 4u);
     if (len < need) return 0u;
     uint32_t slot = 0u;
     if (win->vk_tex_free_len > 0u) {
@@ -5596,8 +5633,13 @@ void FLETCH_VK_FN(clear_2d)(uint64_t handle) {
     if (handle == 0u) return;
     FLETCH_VK_WIN *win = (FLETCH_VK_WIN *)(uintptr_t)handle;
     FletchVkFrame *f = &win->vk_frames[win->vk_frame_idx];
-    f->vb2d_off = win->staged_2d_vstart;
-    f->ib2d_off = win->staged_2d_istart;
+    if (win->vk_frame_recording) {
+        f->vb2d_off = win->staged_2d_vstart;
+        f->ib2d_off = win->staged_2d_istart;
+    } else {
+        win->staged_2d_vstart = 0u;
+        win->staged_2d_istart = 0u;
+    }
     win->staged_2d_vcount = 0u;
     win->staged_2d_icount = 0u;
     win->staged_2d_cmd_len = 0u;
@@ -5708,6 +5750,8 @@ int32_t FLETCH_VK_FN(push_mesh_2d)(
     for (size_t k = 0u; k < index_count; k++) {
         if ((size_t)indices[k] >= vert_count) return 1;
     }
+    if (vert_count > SIZE_MAX / sizeof(FLETCH_VK_TYPE(Vertex2D)) ||
+        index_count > SIZE_MAX / sizeof(uint32_t)) return 0;
     size_t vbytes = vert_count * sizeof(FLETCH_VK_TYPE(Vertex2D));
     size_t ibytes = index_count * sizeof(uint32_t);
     if (!vk_ensure_2d_ring_space(win, vbytes, ibytes)) return 0;
@@ -5773,8 +5817,11 @@ int32_t FLETCH_VK_FN(offscreen_readback)(uint64_t handle, uint8_t *out_rgba, siz
     FLETCH_VK_WIN *win = (FLETCH_VK_WIN *)(uintptr_t)handle;
     uint32_t rw = win->vk_color_w > 0u ? win->vk_color_w : win->width;
     uint32_t rh = win->vk_color_h > 0u ? win->vk_color_h : win->height;
-    if (rw == 0u || rh == 0u || (size_t)rw > SIZE_MAX / 4u || (size_t)rh > SIZE_MAX / 4u / (size_t)rw) return 0;
-    size_t need = (size_t)rw * (size_t)rh * 4u;
+    if (rw == 0u || rh == 0u) return 0;
+    uint64_t rpx = (uint64_t)rw * (uint64_t)rh;
+    uint64_t rmax_px = (uint64_t)SIZE_MAX / 4u;
+    if (rpx > rmax_px) return 0;
+    size_t need = (size_t)(rpx * 4u);
     size_t log_need = (size_t)win->width * (size_t)win->height * 4u;
     int downsample = (!FLETCH_VK_IS_ANDROID) && (rw != win->width || rh != win->height) && out_len < need && out_len >= log_need && win->width > 0u && win->height > 0u;
     if (!win->vk_ready || (!downsample && out_len < need)) return 0;
@@ -7202,6 +7249,14 @@ int32_t FLETCH_VK_FN(end_frame)(uint64_t handle) {
             if (sc_rc <= 0) return sc_rc == 0 ? 1 : 0;
         }
         uint32_t fi = win->vk_frame_idx;
+        if (win->vk_frames[fi].sem_acq == VK_NULL_HANDLE) {
+            VkSemaphoreCreateInfo smci_fix = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+            VkResult sr_fix = vkCreateSemaphore(win->vk_dev, &smci_fix, NULL, &win->vk_frames[fi].sem_acq);
+            if (sr_fix != VK_SUCCESS) {
+                if (sr_fix == VK_ERROR_DEVICE_LOST) { win->vk_ready = 0; win->vk_lost = 1; }
+                return 0;
+            }
+        }
         if (!win->vk_frame_recording) {
             if (!vk_wait_frame_fence(win, fi)) return 0;
         }
@@ -7209,7 +7264,7 @@ int32_t FLETCH_VK_FN(end_frame)(uint64_t handle) {
         VkResult acq = vkAcquireNextImageKHR(win->vk_dev, win->vk_swapchain, UINT64_MAX, win->vk_frames[fi].sem_acq, VK_NULL_HANDLE, &img_idx);
         if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
             if (win->vk_frame_recording && win->vk_frame_has_cmds) {
-                (void)vk_submit_frame_cb(win, VK_NULL_HANDLE, 0u, VK_NULL_HANDLE, 0);
+                if (!vk_submit_frame_cb(win, VK_NULL_HANDLE, 0u, VK_NULL_HANDLE, 0)) return 0;
             }
             win->vk_sc_dirty = 1;
             return 1;
