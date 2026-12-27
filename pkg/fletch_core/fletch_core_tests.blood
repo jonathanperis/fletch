@@ -1,0 +1,822 @@
+namespace fletch_core
+
+@budget(max_heap_allocs: 0)
+priv fn tween_spring_zero_alloc_wrapper(mut s: SpringVec3, dt: f32) -> f32 {
+    let p = s.step(dt)
+    p.x + ease(.ElasticOut, 0.5f32)
+}
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn vec_approx_eq(a: math.Vec2, b: math.Vec2, eps: f32) -> bool {
+    approx_eq(a.x, b.x, eps) && approx_eq(a.y, b.y, eps)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_scene_graph_update(mut g: TransformGraph3D) -> u32 {
+    g.update_world_transforms()
+}
+
+priv fn push_test_str(mut out: Vec<u8>, s: str) {
+    for i in 0..s.len() {
+        out.push(std.text.byte(s, i))
+    }
+}
+
+test "Rect and RectF contains, intersects, and intersection handle edges" {
+    let a = Rect { x: 10, y: 10, w: 20, h: 15 }
+    let b = Rect { x: 25, y: 20, w: 10, h: 10 }
+    let c = Rect { x: 30, y: 10, w: 5, h: 5 }
+    assert a.contains(10, 10)
+    assert a.contains(29, 24)
+    assert !a.contains(30, 10)
+    assert a.intersects(b)
+    assert !a.intersects(c)
+
+    let af = a.to_f32()
+    let bf = b.to_f32()
+    let cf = c.to_f32()
+    assert af.contains(math.Vec2.new(10.0f32, 10.0f32))
+    assert !af.contains(math.Vec2.new(30.0f32, 10.0f32))
+    assert af.intersects(bf)
+    assert !af.intersects(cf)
+    assert af.intersection(bf) == .Some(RectF { x: 25.0f32, y: 20.0f32, w: 5.0f32, h: 5.0f32 })
+    assert af.intersection(cf) == .None
+}
+
+test "Rgba tint, fade, and pkg/color linear round-trip behave accurately" {
+    assert Rgba.tint(RED, WHITE) == RED
+    let half = Rgba.tint(WHITE, Rgba.new(128u8, 64u8, 0u8, 255u8))
+    assert half == Rgba.new(128u8, 64u8, 0u8, 255u8)
+    let faded = Rgba.fade(WHITE, 0.5f32)
+    assert faded.r == 255u8 && faded.a == 128u8
+    assert Rgba.fade(WHITE, -2.0f32).a == 0u8
+    assert Rgba.fade(WHITE, 5.0f32).a == 255u8
+
+    let lin = SKYBLUE.to_linear()
+    let back = Rgba.from_linear(lin)
+    assert back == SKYBLUE
+}
+
+test "Camera2D transforms match matrix and round-trip cleanly" {
+    let id = Camera2D.default()
+    let p = math.Vec2.new(17.5f32, -9.25f32)
+    assert vec_approx_eq(get_world_to_screen_2d(p, id), p, 0.0001f32)
+    assert vec_approx_eq(get_screen_to_world_2d(p, id), p, 0.0001f32)
+
+    let cams = [
+        Camera2D { offset: math.Vec2.new(40.0f32, 30.0f32), target: math.Vec2.new(10.0f32, -5.0f32), rotation: 0.0f32, zoom: 2.0f32 },
+        Camera2D { offset: math.Vec2.new(64.0f32, 32.0f32), target: math.Vec2.new(12.0f32, 8.0f32), rotation: 45.0f32, zoom: 1.5f32 },
+        Camera2D { offset: math.Vec2.new(10.0f32, 20.0f32), target: math.Vec2.new(-3.0f32, 7.0f32), rotation: 90.0f32, zoom: 0.5f32 },
+        Camera2D { offset: math.Vec2.new(50.0f32, 50.0f32), target: math.Vec2.new(25.0f32, 15.0f32), rotation: 180.0f32, zoom: 3.0f32 },
+    ]
+    for i in 0..cams.len() {
+        let cam = cams[i]
+        let s = get_world_to_screen_2d(p, cam)
+        let w = get_screen_to_world_2d(s, cam)
+        assert vec_approx_eq(w, p, 0.001f32)
+
+        let m = cam.matrix()
+        let mp = m.transform_point3(math.Vec3.new(p.x, p.y, 0.0f32))
+        assert vec_approx_eq(math.Vec2.new(mp.x, mp.y), s, 0.001f32)
+    }
+
+    let zero_zoom = Camera2D { target: math.Vec2.new(3.0f32, 4.0f32), zoom: 0.0f32 }
+    assert zero_zoom.screen_to_world(math.Vec2.new(99.0f32, 88.0f32)) == math.Vec2.new(3.0f32, 4.0f32)
+}
+
+test "Input and Time services track edges, deltas, wheel reset, and FPS" {
+    provide { Input.Test, Time.Test(60u32) } {
+        assert is_key_up(.Space)
+        assert !window_should_close()
+        assert get_frame_count() == 0u64
+        assert get_fps() == 0u32
+
+        Input.Test.set_key(.Space, true)
+        Input.Test.set_mouse_button(.Left, true)
+        Input.Test.set_mouse_position(math.Vec2.new(10.0f32, 20.0f32))
+        Input.Test.add_mouse_wheel(math.Vec2.new(0.0f32, 2.0f32))
+        Time.Test.step(0.016666668f32)
+
+        assert is_key_down(.Space)
+        assert is_key_pressed(.Space)
+        assert !is_key_released(.Space)
+        assert is_mouse_button_pressed(.Left)
+        assert vec_approx_eq(get_mouse_position(), math.Vec2.new(10.0f32, 20.0f32), 0.0001f32)
+        assert vec_approx_eq(get_mouse_delta(), math.Vec2.new(10.0f32, 20.0f32), 0.0001f32)
+        assert vec_approx_eq(get_mouse_wheel_move(), math.Vec2.new(0.0f32, 2.0f32), 0.0001f32)
+        assert get_frame_count() == 1u64
+        assert get_fps() == 60u32
+
+        Input.Test.begin_frame()
+        Input.Test.set_mouse_position(math.Vec2.new(15.0f32, 18.0f32))
+        Input.Test.set_key(.Space, false)
+        Input.Test.request_close(true)
+        Time.Test.step(0.02f32)
+
+        assert !is_key_pressed(.Space)
+        assert is_key_released(.Space)
+        assert is_mouse_button_down(.Left)
+        assert !is_mouse_button_pressed(.Left)
+        assert vec_approx_eq(get_mouse_delta(), math.Vec2.new(5.0f32, -2.0f32), 0.0001f32)
+        assert get_mouse_wheel_move() == math.Vec2.ZERO
+        assert window_should_close()
+        assert get_frame_count() == 2u64
+        assert approx_eq(get_time().to_f32(), 0.036666668f32, 0.001f32)
+
+        Time.Test.reset()
+        assert get_frame_count() == 0u64 && get_frame_time() == 0.0f32
+    }
+}
+
+test "property: Camera2D world-screen transform round-trips" (seed: u64, mut random: std.Tape) {
+    let _seed = seed
+    let cam = Camera2D {
+        offset: math.Vec2.new(random.int_span(-200i64, 200i64).to_f32(), random.int_span(-200i64, 200i64).to_f32()),
+        target: math.Vec2.new(random.int_span(-200i64, 200i64).to_f32(), random.int_span(-200i64, 200i64).to_f32()),
+        rotation: random.int_span(-360i64, 360i64).to_f32(),
+        zoom: (random.int_span(1i64, 16i64).to_f32()) * 0.25f32,
+    }
+    let p = math.Vec2.new(random.int_span(-100i64, 100i64).to_f32(), random.int_span(-100i64, 100i64).to_f32())
+    let back = cam.screen_to_world(cam.world_to_screen(p))
+    assert p.distance(back) < 0.01f32
+}
+
+test "color_from_hsv covers primary hues, wrap-around, and grayscale" {
+    assert color_from_hsv(0.0f32, 1.0f32, 1.0f32) == Rgba.rgb(255u8, 0u8, 0u8)
+    assert color_from_hsv(120.0f32, 1.0f32, 1.0f32) == Rgba.rgb(0u8, 255u8, 0u8)
+    assert color_from_hsv(240.0f32, 1.0f32, 1.0f32) == Rgba.rgb(0u8, 0u8, 255u8)
+    assert color_from_hsv(-120.0f32, 1.0f32, 1.0f32) == Rgba.rgb(0u8, 0u8, 255u8)
+    assert color_from_hsv(720.0f32, 1.0f32, 1.0f32) == Rgba.rgb(255u8, 0u8, 0u8)
+    assert color_from_hsv(180.0f32, 0.0f32, 0.5f32) == Rgba.rgb(128u8, 128u8, 128u8)
+}
+
+test "M6 InputState repeat keys, Unicode char queue, and cursor state work cleanly" {
+    provide { Input.Test } {
+        Input.Test.begin_frame()
+        assert !is_key_pressed_repeat(.A)
+        assert get_char_pressed() == 0u32
+        assert !is_cursor_hidden()
+
+        Input.Test.set_key_repeat(.A)
+        Input.Test.push_char(65u32)
+        Input.Test.push_char(233u32)
+        Input.Test.set_cursor_locked(true)
+        assert is_key_pressed_repeat(.A)
+        assert is_key_down(.A)
+        assert get_char_pressed() == 65u32
+        assert get_char_pressed() == 233u32
+        assert get_char_pressed() == 0u32
+        assert is_cursor_hidden()
+
+        Input.Test.begin_frame()
+        assert !is_key_pressed_repeat(.A)
+        Input.Test.set_cursor_hidden(false)
+        assert !is_cursor_hidden()
+    }
+}
+
+test "M7 gamepad deadzone and button edge transitions work via Input.Test" {
+    provide { Input.Test } {
+        assert !is_gamepad_available(0u32)
+        Input.Test.set_gamepad_connected(0u32, true, "TestPad")
+        assert is_gamepad_available(0u32)
+        assert get_gamepad_name(0u32) == "TestPad"
+        set_gamepad_deadzone(0.2f32)
+        Input.Test.set_gamepad_axis(0u32, .LeftX, 0.15f32)
+        assert get_gamepad_axis_movement(0u32, .LeftX) == 0.0f32
+        Input.Test.set_gamepad_axis(0u32, .LeftX, 0.6f32)
+        assert std.f32.abs(get_gamepad_axis_movement(0u32, .LeftX) - 0.5f32) < 0.01f32
+
+        Input.Test.set_gamepad_button(0u32, .FaceDown, true)
+        assert is_gamepad_button_pressed(0u32, .FaceDown)
+        assert is_gamepad_button_down(0u32, .FaceDown)
+        Input.Test.begin_frame()
+        assert !is_gamepad_button_pressed(0u32, .FaceDown)
+        assert is_gamepad_button_down(0u32, .FaceDown)
+        Input.Test.set_gamepad_button(0u32, .FaceDown, false)
+        assert is_gamepad_button_released(0u32, .FaceDown)
+        assert is_gamepad_button_up(0u32, .FaceDown)
+    }
+}
+
+test "property: decode_utf8_next handles arbitrary bytes without trapping" (seed: u64, mut random: std.Tape) {
+    let _seed = seed
+    let n = random.pick(64u64)
+    let buf: Vec<u8> = Vec.with_capacity_u8(n)
+    for _i in 0..n { buf.push(random.pick(256u64).to_u8()) }
+    let pos: u64 = 0u64
+    while pos < buf.len() {
+        let dec = decode_utf8_next(buf, pos)
+        assert dec.1 > pos && dec.1 <= buf.len()
+        assert dec.0 <= 0x10FFFFu32
+        assert dec.0 < 0xD800u32 || dec.0 > 0xDFFFu32
+        pos = dec.1
+    }
+    assert pos == buf.len()
+}
+
+test "M12.4 multi-touch InputState and GestureDetector classify tap, double-tap, hold, drag, swipe, pinch" {
+    provide { Input.Test } {
+        assert get_touch_point_count() == 0u32
+        Input.Test.set_touch_point(7, math.Vec2.new(10.0f32, 20.0f32))
+        Input.Test.set_touch_point(9, math.Vec2.new(50.0f32, 60.0f32))
+        assert get_touch_point_count() == 2u32
+        assert get_touch_point_id(0u32) == 7
+        assert get_touch_position(1u32).x == 50.0f32
+        Input.Test.clear_touch_point(7)
+        assert get_touch_point_count() == 1u32
+        Input.Test.clear_all_touches()
+        assert get_touch_point_count() == 0u32
+    }
+
+    let gd = GestureDetector.new()
+    let empty: [TouchPoint; 10] = [TouchPoint.NONE; 10]
+    let one: [TouchPoint; 10] = [TouchPoint.NONE; 10]
+    one[0] = TouchPoint { id: 1, pos: math.Vec2.new(100.0f32, 100.0f32), active: true }
+    // Tap then DoubleTap
+    let _ = gd.update(one, 0.016f32)
+    let _ = gd.update(one, 0.08f32)
+    assert gd.update(empty, 0.016f32).current == .Tap
+    let _ = gd.update(empty, 0.1f32)
+    let _ = gd.update(one, 0.016f32)
+    let _ = gd.update(one, 0.08f32)
+    assert gd.update(empty, 0.016f32).current == .DoubleTap
+    // Hold
+    let _ = gd.update(one, 0.016f32)
+    assert gd.update(one, 0.6f32).current == .Hold
+    let _ = gd.update(empty, 0.016f32)
+    // Swipe right
+    let _ = gd.update(one, 0.016f32)
+    let far: [TouchPoint; 10] = [TouchPoint.NONE; 10]
+    far[0] = TouchPoint { id: 1, pos: math.Vec2.new(180.0f32, 102.0f32), active: true }
+    assert gd.update(far, 0.05f32).current == .Drag
+    assert gd.update(empty, 0.016f32).current == .SwipeRight
+    // Pinch out & in
+    let two_a: [TouchPoint; 10] = [TouchPoint.NONE; 10]
+    two_a[0] = TouchPoint { id: 1, pos: math.Vec2.new(0.0f32, 0.0f32), active: true }
+    two_a[1] = TouchPoint { id: 2, pos: math.Vec2.new(40.0f32, 0.0f32), active: true }
+    let _ = gd.update(two_a, 0.016f32)
+    let two_b: [TouchPoint; 10] = [TouchPoint.NONE; 10]
+    two_b[0] = TouchPoint { id: 1, pos: math.Vec2.new(0.0f32, 0.0f32), active: true }
+    two_b[1] = TouchPoint { id: 2, pos: math.Vec2.new(80.0f32, 0.0f32), active: true }
+    assert gd.update(two_b, 0.016f32).current == .PinchOut
+    assert gd.update(two_a, 0.016f32).current == .PinchIn
+}
+
+test "property: GestureDetector never produces NaN or traps" (seed: u64, mut random: std.Tape) {
+    let _seed = seed
+    let gd = GestureDetector.new()
+    let touches: [TouchPoint; 10] = [TouchPoint.NONE; 10]
+    for _step in 0..8 {
+        let n = random.pick(4u64)
+        for i in 0..10u64 {
+            if i < n {
+                touches[i] = TouchPoint {
+                    id: i.to_i32(),
+                    pos: math.Vec2.new(random.int_span(-200i64, 200i64).to_f32(), random.int_span(-200i64, 200i64).to_f32()),
+                    active: true,
+                }
+            } else {
+                touches[i] = TouchPoint.NONE
+            }
+        }
+        let st = gd.update(touches, random.pick(100u64).to_f32() * 0.01f32)
+        assert std.f32.is_finite(st.drag_delta.x) && std.f32.is_finite(st.drag_delta.y)
+        assert std.f32.is_finite(st.pinch_scale) && std.f32.is_finite(st.pinch_angle)
+    }
+}
+
+test "M17B InputReplay binary round-trip, rejection cases, and Headless.Replay playback" {
+    let rec = InputRecorder.new(99u64)
+    let f0 = ReplayFrame.zero(0.016f32)
+    f0.press_key(.W)
+    f0.press_mouse(.Left)
+    f0.mouse_x = 120.5f32
+    f0.mouse_y = 64.25f32
+    f0.wheel = 1.5f32
+    f0.press_gamepad(.FaceDown)
+    f0.gp_axis_x = 0.5f32
+    rec.record_frame(f0)
+    let f1 = ReplayFrame.zero(0.02f32)
+    f1.press_key(.D)
+    f1.flags = 1u8
+    rec.record_frame(f1)
+    let replay = rec.finish()
+    let raw = replay.to_bytes()
+    assert raw.len() == REPLAY_HEADER_BYTES + 2u64 * REPLAY_FRAME_BYTES
+
+    let decoded = InputReplay.from_bytes(raw)?
+    assert decoded.seed == 99u64 && decoded.frames.len() == 2u64
+    assert decoded.frames[0u64] == f0 && decoded.frames[1u64] == f1
+
+    // Rejection checks.
+    let bad_hdr = raw.clone()
+    bad_hdr[0u64] = 'X'
+    assert (try { let _ = InputReplay.from_bytes(bad_hdr)?; false } catch {
+        ReplayError.InvalidHeader => true,
+        ReplayError.UnsupportedVersion | ReplayError.Truncated | ReplayError.CorruptFrame | ReplayError.FrameLimitExceeded => false,
+    })
+    let bad_ver = raw.clone()
+    bad_ver[4u64] = 9u8
+    assert (try { let _ = InputReplay.from_bytes(bad_ver)?; false } catch {
+        ReplayError.UnsupportedVersion => true,
+        ReplayError.InvalidHeader | ReplayError.Truncated | ReplayError.CorruptFrame | ReplayError.FrameLimitExceeded => false,
+    })
+    let trunc: Vec<u8> = [REPLAY_MAGIC_0, REPLAY_MAGIC_1]
+    assert (try { let _ = InputReplay.from_bytes(trunc)?; false } catch {
+        ReplayError.Truncated => true,
+        ReplayError.InvalidHeader | ReplayError.UnsupportedVersion | ReplayError.CorruptFrame | ReplayError.FrameLimitExceeded => false,
+    })
+    let huge: Vec<u8> = Vec.filled(REPLAY_HEADER_BYTES, 0u8)
+    huge[0u64] = REPLAY_MAGIC_0; huge[1u64] = REPLAY_MAGIC_1; huge[2u64] = REPLAY_MAGIC_2; huge[3u64] = REPLAY_MAGIC_3
+    huge[4u64] = 1u8; huge[19u64] = 1u8 // > MAX_REPLAY_FRAMES
+    assert (try { let _ = InputReplay.from_bytes(huge)?; false } catch {
+        ReplayError.FrameLimitExceeded => true,
+        ReplayError.InvalidHeader | ReplayError.UnsupportedVersion | ReplayError.Truncated | ReplayError.CorruptFrame => false,
+    })
+    let nan_frame = raw.clone()
+    nan_frame[20u64] = 0u8; nan_frame[21u64] = 0u8; nan_frame[22u64] = 192u8; nan_frame[23u64] = 127u8 // quiet NaN dt
+    assert (try { let _ = InputReplay.from_bytes(nan_frame)?; false } catch {
+        ReplayError.CorruptFrame => true,
+        ReplayError.InvalidHeader | ReplayError.UnsupportedVersion | ReplayError.Truncated | ReplayError.FrameLimitExceeded => false,
+    })
+
+    // Playback via Headless.Replay.
+    provide { Headless.Replay(decoded) } {
+        assert Headless.Replay.total_frames() == 2u64
+        assert !Headless.Replay.is_finished()
+        assert Headless.Replay.advance_frame()
+        assert is_key_pressed(.W) && is_key_down(.W)
+        assert is_mouse_button_pressed(.Left)
+        assert approx_eq(get_mouse_position().x, 120.5f32, 0.001f32)
+        assert is_gamepad_available(0u32) && is_gamepad_button_pressed(0u32, .FaceDown)
+        assert get_gamepad_axis_movement(0u32, .LeftX) > 0.3f32
+        assert Headless.Replay.advance_frame()
+        assert is_key_released(.W) && is_key_pressed(.D)
+        assert window_should_close()
+        assert get_frame_count() == 2u64
+        assert !Headless.Replay.advance_frame()
+        assert Headless.Replay.is_finished()
+    }
+}
+
+test "property: InputReplay.from_bytes handles arbitrary bytes without trapping" (seed: u64, mut random: std.Tape) {
+    let _seed = seed
+    let n = random.pick(96u64)
+    let buf: Vec<u8> = Vec.with_capacity_u8(n)
+    for _i in 0..n {
+        buf.push(random.pick(256u64).to_u8())
+    }
+    let handled = try {
+        let rep = InputReplay.from_bytes(buf)?
+        rep.frames.len() <= MAX_REPLAY_FRAMES.to_u64()
+    } catch {
+        ReplayError.InvalidHeader | ReplayError.UnsupportedVersion | ReplayError.Truncated | ReplayError.CorruptFrame | ReplayError.FrameLimitExceeded => true,
+    }
+    assert handled
+}
+
+test "M19 tween.blood easing curves, tweens, springs, splines, and zero-alloc bench" {
+    let curves: [EaseKind; 27] = [
+        .Linear, .QuadIn, .QuadOut, .QuadInOut, .CubicIn, .CubicOut, .CubicInOut,
+        .QuartIn, .QuartOut, .QuartInOut, .QuintIn, .QuintOut, .QuintInOut,
+        .SineIn, .SineOut, .SineInOut, .ExpoIn, .ExpoOut, .ExpoInOut,
+        .CircIn, .CircOut, .CircInOut, .BackIn, .BackOut, .BackInOut,
+        .ElasticOut, .BounceOut,
+    ]
+    for i in 0..curves.len() {
+        assert approx_eq(ease(curves[i], 0.0f32), 0.0f32, 0.0001f32)
+        assert approx_eq(ease(curves[i], 1.0f32), 1.0f32, 0.0001f32)
+        assert approx_eq(ease(curves[i], -2.0f32), 0.0f32, 0.0001f32)
+        assert approx_eq(ease(curves[i], 2.0f32), 1.0f32, 0.0001f32)
+        let mid = ease(curves[i], 0.5f32)
+        assert mid.is_finite()
+    }
+
+    let tw = TweenF32.new(10.0f32, 20.0f32, 1.0f32, .Linear, .Once)
+    assert approx_eq(tw.step(0.5f32), 15.0f32, 0.001f32)
+    assert !tw.is_done()
+    assert approx_eq(tw.step(1.0f32), 20.0f32, 0.001f32)
+    assert tw.is_done()
+    tw.reset()
+    assert !tw.is_done() && approx_eq(tw.value(), 10.0f32, 0.001f32)
+
+    let tw_pp = TweenF32.new(0.0f32, 1.0f32, 1.0f32, .Linear, .PingPong)
+    assert approx_eq(tw_pp.step(1.25f32), 0.75f32, 0.001f32)
+    let tw_lp = TweenF32.new(0.0f32, 1.0f32, 1.0f32, .Linear, .Loop)
+    assert approx_eq(tw_lp.step(3.25f32), 0.25f32, 0.001f32)
+
+    let sp = SpringVec3.new(math.Vec3.ZERO, 220.0f32, 28.0f32)
+    sp.target = math.Vec3.new(5.0f32, -3.0f32, 2.0f32)
+    let _ = tween_spring_zero_alloc_wrapper(mut sp, 0.05f32)
+    for _i in 0..80u64 {
+        let _ = sp.step(0.016f32)
+    }
+    assert approx_eq(sp.value.x, 5.0f32, 0.05f32)
+    assert approx_eq(sp.value.y, -3.0f32, 0.05f32)
+    assert approx_eq(sp.value.z, 2.0f32, 0.05f32)
+
+    let c2 = bezier_cubic_2d(math.Vec2.ZERO, math.Vec2.new(0.0f32, 1.0f32), math.Vec2.new(1.0f32, 1.0f32), math.Vec2.new(1.0f32, 0.0f32), 0.5f32)
+    assert approx_eq(c2.x, 0.5f32, 0.001f32) && c2.y > 0.7f32
+    let pts: Vec<math.Vec3> = [
+        math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(2.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(4.0f32, 0.0f32, 0.0f32),
+    ]
+    assert approx_eq(spline_length_3d(pts, 8u32, .Open), 4.0f32, 0.05f32)
+    assert spline_sample_3d(pts, 0.5f32, .Closed).is_finite()
+    assert tween_spring_hot_bench() == 1u64
+}
+
+test "property: tween.blood springs and easing stay finite" (seed: u64, mut random: std.Tape) {
+    let _seed = seed
+    let t = random.int_span(-200i64, 200i64).to_f32() / 100.0f32
+    assert ease(.CubicInOut, t).is_finite()
+    assert ease(.BounceOut, t).is_finite()
+    let k = random.pick(2000u64).to_f32()
+    let c = random.pick(200u64).to_f32()
+    let sp = SpringF32.new(random.int_span(-50i64, 50i64).to_f32(), k, c)
+    sp.target = random.int_span(-50i64, 50i64).to_f32()
+    for _i in 0..8u64 {
+        let v = sp.step((random.pick(50u64).to_f32()) / 1000.0f32)
+        assert v.is_finite() && sp.velocity.is_finite()
+    }
+}
+
+test "property: GridAStar paths stay contiguous, unblocked, and optimal on open grids" (seed: u64, mut random: std.Tape) {
+    let _seed = seed
+    let map = TileMap2D.new(10u32, 10u32, 8u32, 8u32)
+    let sx = random.pick(10u64).to_i32()
+    let sy = random.pick(10u64).to_i32()
+    let gx = random.pick(10u64).to_i32()
+    let gy = random.pick(10u64).to_i32()
+    let solver = GridAStar.new(10u32, 10u32)
+    let path: Vec<GridCell> = Vec.with_capacity(128u64)
+    assert solver.find_path(map, GridCell.new(sx, sy), GridCell.new(gx, gy), .Cardinal, mut path)
+    let manhattan = ((sx - gx).abs() + (sy - gy).abs()).to_u64() + 1u64
+    assert path.len() == manhattan
+    assert path[0u64] == GridCell.new(sx, sy)
+    assert path[path.len() - 1u64] == GridCell.new(gx, gy)
+    for i in 1..path.len() {
+        let dx = (path[i].x - path[i - 1u64].x).abs()
+        let dy = (path[i].y - path[i - 1u64].y).abs()
+        assert dx + dy == 1
+        assert !map.is_solid(path[i].x, path[i].y)
+    }
+}
+
+test "property: SpatialGrid2D query_pairs matches O(N^2) brute force across arbitrary boxes" (seed: u64, mut random: std.Tape) {
+    let _seed = seed
+    let n = random.pick(24u64) + 2u64
+    let items: Vec<SpatialItem2D> = Vec.with_capacity(n)
+    for i in 0..n {
+        let cx = random.pick(400u64).to_f32() - 80.0f32
+        let cy = random.pick(400u64).to_f32() - 80.0f32
+        let hw = random.pick(80u64).to_f32() + 1.0f32
+        let hh = random.pick(80u64).to_f32() + 1.0f32
+        items.push(SpatialItem2D.from_center_extents(i.to_u32(), cx, cy, hw, hh))
+    }
+    let grid = SpatialGrid2D.new(math.Vec2.new(0.0f32, 0.0f32), 16u32, 16u32, 24.0f32, 64u64)
+    let _ = grid.rebuild(items)
+    let pa: Vec<u32> = Vec.with_capacity(1024u64)
+    let pb: Vec<u32> = Vec.with_capacity(1024u64)
+    let got = grid.query_pairs(mut pa, mut pb, 1024u64)
+
+    let brute: u32 = 0u32
+    for i in 0..n {
+        for j in (i + 1u64)..n {
+            let a = items[i]
+            let b = items[j]
+            if a.min_x <= b.max_x && a.max_x >= b.min_x && a.min_y <= b.max_y && a.max_y >= b.min_y {
+                brute += 1u32
+            }
+        }
+    }
+    assert got == brute
+    // Verify every emitted pair is strictly ordered and genuinely overlapping.
+    for k in 0..got.to_u64() {
+        let ia = pa[k]
+        let ib = pb[k]
+        assert ia < ib
+        let a = items[ia.to_u64()]
+        let b = items[ib.to_u64()]
+        assert a.min_x <= b.max_x && a.max_x >= b.min_x && a.min_y <= b.max_y && a.max_y >= b.min_y
+    }
+}
+
+test "property: SpatialGrid2D query_aabb and query_radius match O(N) brute force incl straddling" (seed: u64, mut random: std.Tape) {
+    let _seed = seed
+    let g = SpatialGrid2D.new(math.Vec2.new(-48.0f32, -48.0f32), 8u32, 8u32, 12.0f32, 32u64)
+    let n = random.pick(20u64) + 1u64
+    let items: Vec<SpatialItem2D> = Vec.with_capacity(n)
+    for i in 0..n {
+        let cx = random.pick(160u64).to_f32() - 80.0f32
+        let cy = random.pick(160u64).to_f32() - 80.0f32
+        let hw = random.pick(30u64).to_f32() + 1.0f32
+        let hh = random.pick(30u64).to_f32() + 1.0f32
+        items.push(SpatialItem2D.from_center_extents(i.to_u32(), cx, cy, hw, hh))
+    }
+    let _ = g.rebuild(items)
+    let qx = random.pick(180u64).to_f32() - 90.0f32
+    let qy = random.pick(180u64).to_f32() - 90.0f32
+    let qw = random.pick(40u64).to_f32()
+    let qh = random.pick(40u64).to_f32()
+    let out: Vec<u32> = Vec.with_capacity(64u64)
+    let got_a = g.query_aabb(math.Vec2.new(qx, qy), math.Vec2.new(qx + qw, qy + qh), mut out, 64u64)
+    let brute_a: u32 = 0u32
+    for i in 0..n {
+        let it = items[i]
+        if it.min_x <= qx + qw && it.max_x >= qx && it.min_y <= qy + qh && it.max_y >= qy { brute_a += 1u32 }
+    }
+    assert got_a == brute_a
+
+    let rad = random.pick(40u64).to_f32()
+    let got_r = g.query_radius(math.Vec2.new(qx, qy), rad, mut out, 64u64)
+    let brute_r: u32 = 0u32
+    let r64 = rad.to_f64()
+    for i in 0..n {
+        let it = items[i]
+        let cx64 = std.f64.clamp(qx.to_f64(), it.min_x.to_f64(), it.max_x.to_f64())
+        let cy64 = std.f64.clamp(qy.to_f64(), it.min_y.to_f64(), it.max_y.to_f64())
+        let dx = qx.to_f64() - cx64
+        let dy = qy.to_f64() - cy64
+        if dx * dx + dy * dy <= r64 * r64 { brute_r += 1u32 }
+    }
+    assert got_r == brute_r
+}
+
+test "M27 FixedStepLoop and TransformGraph3D hierarchy, cycles, despawn, and zero-alloc update" {
+    let fsl = FixedStepLoop.new(60.0f32)
+    assert fsl.advance(0.0f32 / 0.0f32) == 0u32
+    assert fsl.advance(-1.0f32) == 0u32
+    assert fsl.advance(1.0f32 / 60.0f32) == 1u32
+    assert fsl.advance(0.008f32) == 0u32
+    assert fsl.alpha() > 0.4f32 && fsl.alpha() < 0.6f32
+    // Spiral-of-death cap clamps backlog to 8 substeps and drops excess.
+    assert fsl.advance(10.0f32) == 8u32
+    assert fsl.alpha() == 0.0f32
+    fsl.reset()
+    assert fsl.total_steps == 0u64
+
+    let g = TransformGraph3D.with_capacity(16u64)
+    let root = g.spawn(Transform3D.from_pos(math.Vec3.new(10.0f32, 0.0f32, 0.0f32)))
+    let child = g.spawn_child(root, Transform3D.from_trs(
+        math.Vec3.new(0.0f32, 5.0f32, 0.0f32),
+        math.Quat.from_rotation_z(std.f32.PI * 0.5f32),
+        math.Vec3.new(1.0f32, 1.0f32, 1.0f32),
+    ))
+    let leaf = g.spawn_child(child, Transform3D.from_pos(math.Vec3.new(2.0f32, 0.0f32, 0.0f32)))
+    // Self-parenting and cycle creation must fail cleanly.
+    assert !g.set_parent(root, root)
+    assert !g.set_parent(root, leaf)
+    let upd = budget_scene_graph_update(mut g)
+    assert upd == 3u32
+    let .Some(lp) = g.world_position(leaf) else { assert false; return }
+    assert std.f32.abs(lp.x - 10.0f32) < 0.01f32 && std.f32.abs(lp.y - 7.0f32) < 0.01f32
+
+    // Dirty root cascades to child and leaf with zero heap allocations.
+    assert g.set_local_pos(root, math.Vec3.new(-4.0f32, 1.0f32, 3.0f32))
+    assert budget_scene_graph_update(mut g) == 3u32
+    let .Some(lp2) = g.world_position(leaf) else { assert false; return }
+    assert std.f32.abs(lp2.x - (-4.0f32)) < 0.01f32 && std.f32.abs(lp2.y - 8.0f32) < 0.01f32 && std.f32.abs(lp2.z - 3.0f32) < 0.01f32
+
+    // Reparent leaf to root via despawn(child); subtree removal clears descendants.
+    assert g.despawn(child)
+    assert !g.is_valid(child) && g.is_valid(leaf) && g.parent_of(leaf).is_none()
+    assert g.set_parent(leaf, root)
+    assert g.despawn_subtree(root) == 2u32
+    assert g.live_count() == 0u64
+}
+
+test "property: TransformGraph3D world matrices equal recursive local products and reject cycles" (seed: u64, mut random: std.Tape) {
+    let _seed = seed
+    let g = TransformGraph3D.with_capacity(16u64)
+    let count = random.pick(8u64) + 2u64
+    let ids: Vec<NodeId> = Vec.with_capacity(count)
+    let parents: Vec<i32> = Vec.with_capacity(count)
+    let locals: Vec<Transform3D> = Vec.with_capacity(count)
+    for i in 0..count {
+        let p_idx: i32 = if i == 0u64 { -1 } else { random.pick(i).to_i32() }
+        let px = random.pick(20u64).to_f32() - 10.0f32
+        let py = random.pick(20u64).to_f32() - 10.0f32
+        let pz = random.pick(20u64).to_f32() - 10.0f32
+        let ang = (random.pick(628u64).to_f32() - 314.0f32) * 0.01f32
+        let sc = 0.5f32 + random.pick(15u64).to_f32() * 0.1f32
+        let tr = Transform3D.from_trs(math.Vec3.new(px, py, pz), math.Quat.from_rotation_y(ang), math.Vec3.new(sc, sc, sc))
+        let id = if p_idx < 0 { g.spawn(tr) } else { g.spawn_child(ids[p_idx.to_u64()], tr) }
+        ids.push(id)
+        parents.push(p_idx)
+        locals.push(tr)
+    }
+    let _ = g.update_world_transforms()
+    for i in 0..count {
+        let expected = locals[i].to_mat4()
+        let p = parents[i]
+        while p >= 0 {
+            expected = locals[p.to_u64()].to_mat4().mul(expected)
+            p = parents[p.to_u64()]
+        }
+        let .Some(got) = g.world_matrix(ids[i]) else { assert false; return }
+        assert std.f32.abs(got.x_axis.x - expected.x_axis.x) < 1e-3f32
+        assert std.f32.abs(got.x_axis.y - expected.x_axis.y) < 1e-3f32
+        assert std.f32.abs(got.x_axis.z - expected.x_axis.z) < 1e-3f32
+        assert std.f32.abs(got.y_axis.x - expected.y_axis.x) < 1e-3f32
+        assert std.f32.abs(got.y_axis.y - expected.y_axis.y) < 1e-3f32
+        assert std.f32.abs(got.y_axis.z - expected.y_axis.z) < 1e-3f32
+        assert std.f32.abs(got.z_axis.x - expected.z_axis.x) < 1e-3f32
+        assert std.f32.abs(got.z_axis.y - expected.z_axis.y) < 1e-3f32
+        assert std.f32.abs(got.z_axis.z - expected.z_axis.z) < 1e-3f32
+        assert std.f32.abs(got.w_axis.x - expected.w_axis.x) < 1e-3f32
+        assert std.f32.abs(got.w_axis.y - expected.w_axis.y) < 1e-3f32
+        assert std.f32.abs(got.w_axis.z - expected.w_axis.z) < 1e-3f32
+        assert std.f32.abs(got.w_axis.w - expected.w_axis.w) < 1e-3f32
+        // Ancestor reparented beneath descendant must always be rejected.
+        let anc = parents[i]
+        if anc >= 0 {
+            assert !g.set_parent(ids[anc.to_u64()], ids[i])
+        }
+    }
+}
+
+test "M58 Headless.Platform Clipboard, FileDialog, Shell & validation" {
+    assert is_safe_open_url("https://jonathanperis.dev/fletch/")
+    assert is_safe_open_url("HTTP://example.com")
+    assert is_safe_open_url("mailto:dev@example.com")
+    assert !is_safe_open_url("javascript:alert(1)")
+    assert !is_safe_open_url("file:///etc/passwd")
+    assert !is_safe_open_url("https://example.com/a b")
+    assert !is_safe_open_url("https://example.com/\nfoo")
+    assert is_safe_app_name("Fletch Studio 2")
+    assert !is_safe_app_name("..")
+    assert !is_safe_app_name("a/b")
+    assert !is_safe_app_name(" leading")
+    assert format_file_filter_spec([
+        FileFilter.new("Scenes|bad", [".glb", "obj"]),
+        FileFilter.new("Images", ["png;x", "jpg"]),
+    ]) == "Scenesbad|glb,obj;Images|pngx,jpg"
+
+    provide { Headless.Platform } {
+        assert clipboard_set_text("Olá Fletch 🎨")
+        assert clipboard_get_text() == "Olá Fletch 🎨"
+        Headless.Platform.queue_open_response("/tmp/level.glb")
+        Headless.Platform.queue_save_response("/tmp/out.glb")
+        let filters = [FileFilter.new("glTF", ["glb", "gltf"])]
+        assert open_file_dialog("Open", "/tmp", filters) is .Some(p1) && p1 == "/tmp/level.glb"
+        assert Headless.Platform.last_filter_spec() == "glTF|glb,gltf"
+        assert save_file_dialog("Save", "/tmp", "scene.glb", filters) is .Some(p2) && p2 == "/tmp/out.glb"
+        assert open_file_dialog("Open", "/tmp", filters) is .None
+        assert shell_open_url("https://jonathanperis.dev/fletch/")
+        assert !shell_open_url("javascript:alert(1)")
+        assert Headless.Platform.opened_url_count() == 1u64
+        assert Headless.Platform.last_opened_url() == "https://jonathanperis.dev/fletch/"
+        assert get_app_data_dir("FletchApp") is .Some(dir) && dir == "/tmp/fletch_appdata/FletchApp"
+        assert get_app_data_dir("../escape") is .None
+    }
+}
+
+test "M58 InputState dropped files, modifiers, shortcuts, UTF-8 scalars & IME" {
+    provide { Input.Test } {
+        Input.Test.begin_frame()
+        Input.Test.push_dropped_file("/tmp/a.glb")
+        Input.Test.push_dropped_file("/tmp/b.png")
+        Input.Test.set_key(.LeftShift, true)
+        Input.Test.set_key(.LeftControl, true)
+        Input.Test.set_key(.S, true)
+        Input.Test.push_text_utf8("Aé🎨")
+        Input.Test.push_char(0xD800u32)
+        Input.Test.set_ime_composition("かな", 3u64)
+
+        let files = get_dropped_files()
+        assert files.len() == 2u64 && files[0u64] == "/tmp/a.glb" && files[1u64] == "/tmp/b.png"
+        let mods = get_key_modifiers()
+        assert mods.shift && mods.ctrl && !mods.alt && mods.primary_shortcut()
+        assert is_shortcut_pressed(.S)
+        assert get_text_input() == "Aé🎨"
+        let ime = get_ime_composition()
+        assert ime.is_active() && ime.preedit == "かな" && ime.cursor_byte == 3u64
+
+        Input.Test.begin_frame()
+        assert get_dropped_files().len() == 0u64
+        assert get_text_input() == ""
+        assert get_ime_composition().is_active()
+        Input.Test.clear_ime_composition()
+        assert !get_ime_composition().is_active()
+    }
+}
+
+test "M59 codec share-code, deflate-raw, zstd, base64url, SHA-256 and Node interop" {
+    let empty: [u8] = []
+    assert sha256_hex(empty) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+    let expected_payload_str = "{\"level\":7,\"name\":\"mango-diorama\",\"seed\":42,\"tiles\":[1,1,1,1,2,2,2,2,3,3,3,3]}"
+    let expected_payload: Vec<u8> = []
+    push_test_str(mut expected_payload, expected_payload_str)
+    assert sha256_hex(expected_payload) == "59acdc44125f5c74afe7993a619cbea13a28b0d3ae0bfc9bd85e19cfe8d0aa4d"
+
+    // Golden vector produced by Node.js zlib.deflateRawSync + base64url.
+    let node_code = "smw1z.q1bKSS1LzVGyMtdRykvMTVWyUspNzEvP103JzC9KzE1U0lEqTk1NUbIyMdJRKsnMSS1Wsoo21IFAIyg0hsDYWgA"
+    let decoded_node = decode_share_code(node_code, "smw1z.", 1024u64)?
+    assert decoded_node.len() == expected_payload.len()
+    for i in 0..expected_payload.len() {
+        assert decoded_node[i] == expected_payload[i]
+    }
+
+    // Golden vector with trailing 8-byte SHA-256 trailer from Node.js.
+    let node_sha_code = "smw1z.q1bKSS1LzVGyMtdRykvMTVWyUspNzEvP103JzC9KzE1U0lEqTk1NUbIyMdJRKsnMSS1Wsoo21IFAIyg0hsDY2sg1d1yE4mNKAA"
+    let decoded_sha = decode_share_code_with_sha256(node_sha_code, "smw1z.", 1024u64)?
+    assert decoded_sha.len() == expected_payload.len()
+    for i in 0..expected_payload.len() {
+        assert decoded_sha[i] == expected_payload[i]
+    }
+
+    let round = encode_share_code_with_sha256("smw1z.", expected_payload)
+    let back = decode_share_code_with_sha256(round, "smw1z.", 1024u64)?
+    assert back.len() == expected_payload.len()
+    let zlib_bytes = deflate_zlib(expected_payload)
+    let zlib_back = inflate_zlib(zlib_bytes, 1024u64)?
+    assert zlib_back.len() == expected_payload.len()
+    let zstd_bytes = zstd_compress(expected_payload)
+    let zstd_back = zstd_decompress(zstd_bytes, 1024u64)?
+    assert zstd_back.len() == expected_payload.len()
+
+    let failed_prefix = try {
+        let _ = decode_share_code("wrong.AA", "smw1z.", 64u64)?
+        false
+    } catch {
+        CodecError.InvalidPrefix => true,
+        CodecError.InvalidBase64 | CodecError.DeflateFailed | CodecError.ZstdFailed | CodecError.OutputLimitExceeded | CodecError.ChecksumMismatch | CodecError.Truncated | CodecError.UnsupportedFormat => false,
+    }
+    assert failed_prefix
+    let failed_cap = try {
+        let _ = decode_share_code(node_code, "smw1z.", 8u64)?
+        false
+    } catch {
+        CodecError.OutputLimitExceeded => true,
+        CodecError.InvalidBase64 | CodecError.DeflateFailed | CodecError.ZstdFailed | CodecError.InvalidPrefix | CodecError.ChecksumMismatch | CodecError.Truncated | CodecError.UnsupportedFormat => false,
+    }
+    assert failed_cap
+    let failed_b64 = try {
+        let _ = base64url_decode("abc=")?
+        false
+    } catch {
+        CodecError.InvalidBase64 => true,
+        CodecError.DeflateFailed | CodecError.ZstdFailed | CodecError.OutputLimitExceeded | CodecError.InvalidPrefix | CodecError.ChecksumMismatch | CodecError.Truncated | CodecError.UnsupportedFormat => false,
+    }
+    assert failed_b64
+}
+
+test "R3-17 codec dynamic Huffman BTYPE=10 smw1z/smwp1z vectors, pre-decode cap & lenient base64url" {
+    // Generated by Node zlib.deflateRawSync({ level: 6 }) — verified BTYPE=10 (dynamic Huffman).
+    let smw_code = "smw1z.7ZPdboJAEIXf5VxPDLM_oPsqjTEoe7GpLkZQ2xrfvQFCATub9AF6S86cfDPf8sDNX5pQRzgm7EN98nBorvHs2_K4O_myqu8gNN5XcKy0sTmhOZf3CPfAB5xZWcInnCJ8wWVPgo9taINv4N4eCBVcRngPsYLDoQ4R1I1xP8Tj0BDkKXgpWz8kzbx-Zces-snu62s8-N25rIaBoh_Qy2otMWR90rxWGwmDdR-2y1qbpOB8vuFUnksgm-UJh2QhYSg1326qXSdBlJ1vOeY3AoZaz1ecurs7_SbRskJOguiESVYCixYtdhKEF5LwyCbJYkSbbAUSkxDZCRZYRJVcJEnsq9AtoQ3H_vfRxLSmnAwpyqggS_9f8r9fY_v8Bg"
+    let dec1 = decode_share_code(smw_code, "smw1z.", 4096u64)?
+    assert dec1.len() == 1247u64
+    assert sha256_hex(dec1) == "37d46a4575ab3b4feeeec75eb244e06c6f44ae6c9e9db6785126382b95640cbc"
+
+    // Multi-block >36KB course pack (exercises 32KB sliding window across blocks).
+    let smwp_code = "smwp1z.7dq9agMxEMTxd1Gtwjo7X_cqwV2uMFyXkASM3z0EAlJnLip0C79ucWV2R_85hrmmrzSXnNblc1nf0_x6TZe37zQfcvq4rMvvL4d8zCWf8pRNdkAH3sKueXC-5T-Glcqwnfw3kx3QgbdwjweVYVNlGHqgB3qgR5CvicqwY2XYTv6byQ7owFu4x4PKsFNlGHqgB3qgR5CvicqwB5n-bq5isgM62J7pP8r0vRwvh4uEc9LKsCeZ_m6uYrIDOtie6T_L9L0cL4eLhHPSyrAXmf5urmKyAzrYnukXRX2ygVA2Es9AG4hp6o8-hskO6KAn1S-q-gQEpgwlnpU2ENPVH30Mkx3QQU-uX5T1CQhMGUo8K20gpq0_-hgmO6CDrmBfXZ-AwJShxLPSBmL6-qOPYbIDOugK9hX2CQhMGUo8K20gprE_-hgmO6CDnmB_0tgnIDBlKPGstIGYxv7oY5jsgA56gv1JY5-AwJShxLPSBmIa-6OPYbIDOugJ9ieNfQICU4YSz0obiGnsjz6GyQ7ooCvY19gnIDBlKPGstIGYxv7oY5jsgA66gn2NfQICU4YSz0obiGnsjz6GyQ7oIP8j2D_ffgA"
+    let decp = decode_share_code(smwp_code, "smwp1z.", 65536u64)?
+    assert decp.len() == 36638u64
+    assert sha256_hex(decp) == "98f7d46fbc43ea8676c41b9e2a37afa0c99767982930e2d5b4fd232992dba958"
+
+    // Pre-decode max_encoded_bytes cap rejects before Base64 decoding (even on invalid chars).
+    let capped_err = try {
+        let _ = decode_share_code_capped("smw1z.!!!!@@@@####", "smw1z.", 8u64, 1024u64)?
+        false
+    } catch {
+        CodecError.OutputLimitExceeded => true,
+        other => fail other,
+    }
+    assert capped_err
+
+    // Lenient decode strips whitespace, accepts optional trailing '=' padding, and maps '+'/'/'.
+    let b_len = base64url_decode_lenient("  ab+c\n /w==  ")?
+    assert b_len.len() == 4u64
+    let smw_lenient = "  smw1z.7ZPdboJAEIXf5VxPDLM/oPsqjTEoe7GpLkZQ2xrfvQFCATub9AF6S86cfDPf8sDNX5pQRzgm7EN98nBorvHs2/K4O/myqu8gNN5XcKy0sTmhOZf3CPfAB5xZWcInnCJ8wWVPgo9taINv4N4eCBVcRngPsYLDoQ4R1I1xP8Tj0BDkKXgpWz8kzbx+Zces+snu62s8+N25rIaBoh/Qy2otMWR90rxWGwmDdR+2y1qbpOB8vuFUnksgm+UJh2QhYSg1326qXSdBlJ1vOeY3AoZaz1ecurs7/SbRskJOguiESVYCixYtdhKEF5LwyCbJYkSbbAUSkxDZCRZYRJVcJEnsq9AtoQ3H/vfRxLSmnAwpyqggS/9f8r9fY/v8Bg==  "
+    let dec_len = decode_share_code_lenient(smw_lenient, "smw1z.", 1024u64, 4096u64)?
+    assert dec_len.len() == 1247u64
+    assert sha256_hex(dec_len) == "37d46a4575ab3b4feeeec75eb244e06c6f44ae6c9e9db6785126382b95640cbc"
+}
+
+test "M72 R4-01 gamepad vibration clamping and service dispatch" {
+    let st = InputState.new()
+    assert !st.set_gamepad_vibration(0u32, 0.5f32, 0.5f32, 1.0f32)
+    st.set_gamepad_connected(1u32, true, "Pad1")
+    assert st.set_gamepad_vibration(1u32, 1.5f32, -0.5f32, 99.0f32)
+    let (lm, rm, dur) = st.get_gamepad_vibration(1u32)
+    assert lm == 1.0f32 && rm == 0.0f32 && dur == 60.0f32
+    assert st.set_gamepad_vibration(1u32, std.f32.NAN, std.f32.INFINITY, 0.5f32)
+    let (lm2, rm2, dur2) = st.get_gamepad_vibration(1u32)
+    assert lm2 == 0.0f32 && rm2 == 0.0f32 && dur2 == 0.0f32
+    assert !st.set_gamepad_vibration(4u32, 1.0f32, 1.0f32, 1.0f32)
+
+    provide { Input.Test } {
+        assert !set_gamepad_vibration(0u32, 0.5f32, 0.5f32, 0.5f32)
+        Input.Test.set_gamepad_connected(0u32, true, "TestPad")
+        assert set_gamepad_vibration(0u32, 0.7f32, 0.3f32, 0.25f32)
+        assert set_gamepad_vibration(0u32, 0.0f32, 0.0f32, 0.0f32)
+    }
+}
+
