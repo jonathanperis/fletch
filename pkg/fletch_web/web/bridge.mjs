@@ -1002,11 +1002,11 @@ export async function mountFletchWeb({
 const NEB_INPUT_BYTES = 32;
 
 const COMPACT_DEMO_LIMITS = {
-  maxV3: 16384, maxI3: 49152, maxD3: 64, maxU3: 64,
+  maxV3: 32768, maxI3: 98304, maxD3: 256, maxU3: 256,
   maxV2: 8192, maxI2: 24576, maxD2: 128,
-  maxTd: 32, maxTp: 262144,
-  maxSd3: 32, maxD3x: 64, maxInst: 64,
-  maxD2x: 128, maxRtd: 8, maxPfx: 16,
+  maxTd: 64, maxTp: 1048576,
+  maxSd3: 128, maxD3x: 256, maxInst: 256,
+  maxD2x: 128, maxRtd: 12, maxPfx: 16,
 };
 
 function allocNebulaScratch(e) {
@@ -1046,8 +1046,19 @@ function readSceneHdr(memory, ptr) {
   };
 }
 
-function callNebulaFrame(e, s, dt, width, height) {
+function callNebulaFrame(e, s, dt, width, height, extraFlags = 0) {
   const lim = s.lim || M15_DEFAULT_LIMITS;
+  if (typeof e.nebula_web_frame_v2 === "function") {
+    return e.nebula_web_frame_v2(
+      s.state.p, s.input.p, dt, width >>> 0, height >>> 0, extraFlags >>> 0,
+      s.v3.p, lim.maxV3, s.i3.p, lim.maxI3, s.d3.p, lim.maxD3, s.u3.p, lim.maxU3,
+      s.v2.p, lim.maxV2, s.i2.p, lim.maxI2, s.d2.p, lim.maxD2,
+      s.td.p, lim.maxTd, s.tp.p, lim.maxTp, s.hdr.p,
+      s.sd3.p, lim.maxSd3, s.d3x.p, lim.maxD3x, s.inst.p, lim.maxInst,
+      s.d2x.p, lim.maxD2x, s.rtd.p, lim.maxRtd, s.pfx.p, lim.maxPfx,
+      s.env.p, s.sky.p, s.ehdr.p,
+    ) >>> 0;
+  }
   return e.nebula_web_frame(
     s.state.p, s.input.p, dt, width >>> 0, height >>> 0,
     s.v3.p, lim.maxV3, s.i3.p, lim.maxI3, s.d3.p, lim.maxD3, s.u3.p, lim.maxU3,
@@ -1097,6 +1108,7 @@ export async function mountNebulaWeb({
 
   let keyMask = 0;
   let pressedMask = 0;
+  let nebExtraFlags = 0;
   const keyBit = (code) => {
     switch (code) {
       case "KeyA": case "ArrowLeft": return 1;
@@ -1112,6 +1124,7 @@ export async function mountNebulaWeb({
   };
   const onKeyDown = (ev) => {
     if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+    if (ev.code === "KeyV") { nebExtraFlags ^= 1; return; }
     const b = keyBit(ev.code);
     if (b) {
       if ((keyMask & b) === 0) pressedMask |= b;
@@ -1195,7 +1208,7 @@ export async function mountNebulaWeb({
     mv.u32[io + 7] = gpBtns;
     pressedMask = 0;
 
-    if (callNebulaFrame(e, s, dt, width, height)) {
+    if (callNebulaFrame(e, s, dt, width, height, nebExtraFlags)) {
       const out = backend.renderPrepared(e, s);
       if (out && onFrame) onFrame(out.d);
     }
@@ -1263,9 +1276,17 @@ export async function mountNebulaWeb({
     dispose();
     throw err;
   }
+  const sendAction = (action) => {
+    if (action === "cam") pressedMask |= 32;
+    else if (action === "dsp") pressedMask |= 64;
+    else if (action === "reset") pressedMask |= 128;
+    else if (action === "inspector") nebExtraFlags ^= 1;
+    else if (action === "boost") pressedMask |= 16;
+  };
   return {
     backend: backend.name,
     playMusicSlice,
+    sendAction,
     startAudioStream: (sr = 48000) => audioStreamer.start(sr),
     stopAudioStream: () => audioStreamer.stop(),
     isAudioStreaming: () => audioStreamer.isStreaming(),
@@ -1293,8 +1314,20 @@ function allocTerraScratch(e) {
   }
 }
 
-function callTerraFrame(e, s, dt, width, height) {
+function callTerraFrame(e, s, dt, width, height, yaw = 0, pitch = 0, zoom = 0, extraFlags = 0) {
   const lim = s.lim || M15_DEFAULT_LIMITS;
+  if (typeof e.terra_web_frame_v2 === "function") {
+    return e.terra_web_frame_v2(
+      s.state.p, s.input.p, dt, width >>> 0, height >>> 0,
+      yaw, pitch, zoom, extraFlags >>> 0,
+      s.v3.p, lim.maxV3, s.i3.p, lim.maxI3, s.d3.p, lim.maxD3, s.u3.p, lim.maxU3,
+      s.v2.p, lim.maxV2, s.i2.p, lim.maxI2, s.d2.p, lim.maxD2,
+      s.td.p, lim.maxTd, s.tp.p, lim.maxTp, s.hdr.p,
+      s.sd3.p, lim.maxSd3, s.d3x.p, lim.maxD3x, s.inst.p, lim.maxInst,
+      s.d2x.p, lim.maxD2x, s.rtd.p, lim.maxRtd, s.pfx.p, lim.maxPfx,
+      s.env.p, s.sky.p, s.ehdr.p,
+    ) >>> 0;
+  }
   return e.terra_web_frame(
     s.state.p, s.input.p, dt, width >>> 0, height >>> 0,
     s.v3.p, lim.maxV3, s.i3.p, lim.maxI3, s.d3.p, lim.maxD3, s.u3.p, lim.maxU3,
@@ -1344,6 +1377,14 @@ export async function mountTerraWeb({
 
   let keyMask = 0;
   let pressedMask = 0;
+  let terraInspector = 0;
+  let terraShockwave = 0;
+  let terraYaw = 0.45;
+  let terraPitch = 0.44;
+  let terraZoom = 0;
+  let tDragging = false;
+  let tDragX = 0;
+  let tDragY = 0;
   let prevGpCam = false;
   let prevGpShd = false;
   const keyBit = (code) => {
@@ -1362,6 +1403,8 @@ export async function mountTerraWeb({
   };
   const onKeyDown = (ev) => {
     if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+    if (ev.code === "KeyV") { terraInspector ^= 1; return; }
+    if (ev.code === "Space") { terraShockwave = 2; ev.preventDefault(); return; }
     const b = keyBit(ev.code);
     if (b) {
       if ((keyMask & b) === 0) pressedMask |= b;
@@ -1369,6 +1412,14 @@ export async function mountTerraWeb({
       if (ev.code.startsWith("Arrow")) ev.preventDefault();
     }
   };
+  const onTDown = (ev) => { if (ev.button === 0) { tDragging = true; tDragX = ev.clientX; tDragY = ev.clientY; if (terraZoom <= 0) terraZoom = 11.2; } };
+  const onTMove = (ev) => { if (!tDragging) return; terraYaw -= (ev.clientX - tDragX) * 0.008; terraPitch = Math.max(0.18, Math.min(1.22, terraPitch + (ev.clientY - tDragY) * 0.006)); tDragX = ev.clientX; tDragY = ev.clientY; };
+  const onTUp = () => { tDragging = false; };
+  const onTWheel = (ev) => { ev.preventDefault(); if (terraZoom <= 0) terraZoom = 11.2; terraZoom = Math.max(6.0, Math.min(20.0, terraZoom + ev.deltaY * 0.01)); };
+  canvas.addEventListener("pointerdown", onTDown);
+  window.addEventListener("pointermove", onTMove);
+  window.addEventListener("pointerup", onTUp);
+  canvas.addEventListener("wheel", onTWheel, { passive: false });
   const onKeyUp = (ev) => {
     const b = keyBit(ev.code);
     if (b) keyMask &= ~b;
@@ -1451,7 +1502,9 @@ export async function mountTerraWeb({
     mv.u32[io + 7] = gpBtns;
     pressedMask = 0;
 
-    if (callTerraFrame(e, s, dt, width, height)) {
+    const tFlags = terraInspector | terraShockwave;
+    terraShockwave = 0;
+    if (callTerraFrame(e, s, dt, width, height, terraYaw, terraPitch, terraZoom, tFlags)) {
       const out = backend.renderPrepared(e, s);
       if (out && onFrame) onFrame(out.d);
     }
@@ -1505,6 +1558,10 @@ export async function mountTerraWeb({
     window.removeEventListener("keydown", onKeyDown);
     window.removeEventListener("keyup", onKeyUp);
     window.removeEventListener("blur", onBlur);
+    canvas.removeEventListener("pointerdown", onTDown);
+    window.removeEventListener("pointermove", onTMove);
+    window.removeEventListener("pointerup", onTUp);
+    canvas.removeEventListener("wheel", onTWheel);
     canvas.removeEventListener("touchstart", onTTouchStart);
     canvas.removeEventListener("touchmove", onTTouchMove);
     canvas.removeEventListener("touchend", onTTouchEnd);
@@ -1519,9 +1576,208 @@ export async function mountTerraWeb({
     dispose();
     throw err;
   }
+  const sendAction = (action) => {
+    if (action === "cam") { pressedMask |= 64; terraZoom = 0; }
+    else if (action === "shadows") pressedMask |= 128;
+    else if (action === "reset") { pressedMask |= 256; terraZoom = 0; }
+    else if (action === "inspector") terraInspector ^= 1;
+    else if (action === "shockwave") terraShockwave = 2;
+  };
   return {
     backend: backend.name,
     playMusicSlice: playTerraSlice,
+    sendAction,
+    startAudioStream: (sr = 48000) => audioStreamer.start(sr),
+    stopAudioStream: () => audioStreamer.stop(),
+    isAudioStreaming: () => audioStreamer.isStreaming(),
+    dispose,
+  };
+}
+
+function allocArenaScratch(e) {
+  const allocated = [];
+  const must = (bytes) => {
+    const p = e.blood_alloc(bytes, 16) >>> 0;
+    if (!p) throw new Error(`blood_alloc(${bytes}) failed`);
+    allocated.push({ p, bytes });
+    return { p, bytes };
+  };
+  try {
+    const stateBytes = e.arena_web_state_bytes() >>> 0;
+    const state = must(stateBytes);
+    const input = must(NEB_INPUT_BYTES);
+    const m15 = allocM15Scratch(e, COMPACT_DEMO_LIMITS);
+    return { state, input, ...m15 };
+  } catch (err) {
+    for (const blk of allocated) e.blood_free(blk.p, blk.bytes);
+    throw err;
+  }
+}
+
+export async function mountCollisionArenaWeb({
+  wasmUrl,
+  canvas,
+  width = 800,
+  height = 600,
+  preferredBackend = "auto",
+  onFrame = null,
+  onAudioStop = null,
+}) {
+  const res = await fetch(wasmUrl);
+  if (!res.ok) throw new Error(`fetch ${wasmUrl} failed (${res.status})`);
+  const bytes = await res.arrayBuffer();
+  const { instance } = await WebAssembly.instantiate(bytes, {});
+  const e = instance.exports;
+  if (typeof e.__wasm_call_ctors === "function") e.__wasm_call_ctors();
+
+  canvas.width = width;
+  canvas.height = height;
+  const s = allocArenaScratch(e);
+  let backend = null;
+  try {
+    e.arena_web_init(42, s.state.p);
+    if (preferredBackend === "auto" || preferredBackend === "webgpu") {
+      backend = await createM15WebGpuBackend(canvas, width, height);
+      if (!backend && preferredBackend === "webgpu") throw new Error("WebGPU requested but unavailable for collision_arena_web");
+    }
+    if (!backend && (preferredBackend === "auto" || preferredBackend === "webgl2")) {
+      backend = createM15WebGl2Backend(canvas, width, height);
+      if (!backend && preferredBackend === "webgl2") throw new Error("WebGL2 requested but unavailable for collision_arena_web");
+    }
+    if (!backend) throw new Error("neither WebGPU nor WebGL2 available for collision_arena_web");
+  } catch (err) {
+    freeNebulaScratch(e, s);
+    throw err;
+  }
+
+  let pressedMask = 0;
+  let orbitYaw = 0.44;
+  let orbitPitch = 0.36;
+  let orbitZoom = 0;
+  let dragging = false;
+  let lastX = 0;
+  let lastY = 0;
+  const onKeyDown = (ev) => {
+    if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+    switch (ev.code) {
+      case "Digit1": pressedMask |= 1; break;
+      case "Digit2": pressedMask |= 2; break;
+      case "Digit3": pressedMask |= 4; break;
+      case "Digit4": pressedMask |= 8; break;
+      case "Space": pressedMask |= 16; ev.preventDefault(); break;
+      case "KeyV": pressedMask |= 32; break;
+      case "KeyR": pressedMask |= 64; orbitZoom = 0; break;
+      case "KeyP": pressedMask |= 128; break;
+      case "KeyT": pressedMask |= 256; break;
+      default: break;
+    }
+  };
+  const onDown = (ev) => { if (ev.button === 0) { dragging = true; lastX = ev.clientX; lastY = ev.clientY; if (orbitZoom <= 0) orbitZoom = 9.8; } };
+  const onMove = (ev) => { if (!dragging) return; orbitYaw -= (ev.clientX - lastX) * 0.008; orbitPitch = Math.max(0.16, Math.min(1.22, orbitPitch + (ev.clientY - lastY) * 0.006)); lastX = ev.clientX; lastY = ev.clientY; };
+  const onUp = () => { dragging = false; };
+  const onWheel = (ev) => { ev.preventDefault(); if (orbitZoom <= 0) orbitZoom = 9.8; orbitZoom = Math.max(5.4, Math.min(16.0, orbitZoom + ev.deltaY * 0.01)); };
+  window.addEventListener("keydown", onKeyDown);
+  canvas.addEventListener("pointerdown", onDown);
+  window.addEventListener("pointermove", onMove);
+  window.addEventListener("pointerup", onUp);
+  canvas.addEventListener("wheel", onWheel, { passive: false });
+
+  let lastTs = performance.now();
+  let rafId = 0;
+  let audioCtx = null;
+  let getInputViews = null;
+  let disposed = false;
+
+  function stepFrame(ts) {
+    if (disposed) return;
+    const dt = Math.min(Math.max((ts - lastTs) / 1000, 0.004), 0.05);
+    lastTs = ts;
+    if (!getInputViews) getInputViews = makeMemViews(e.memory);
+    const mv = getInputViews();
+    const io = s.input.p >>> 2;
+    mv.u32[io + 0] = 0;
+    mv.u32[io + 1] = pressedMask >>> 0;
+    mv.f32[io + 2] = 0; mv.f32[io + 3] = 0; mv.u32[io + 4] = 0;
+    mv.f32[io + 5] = 0; mv.f32[io + 6] = 0; mv.u32[io + 7] = 0;
+    pressedMask = 0;
+    const lim = s.lim || M15_DEFAULT_LIMITS;
+    const ok = e.arena_web_frame(
+      s.state.p, s.input.p, dt, width >>> 0, height >>> 0, orbitYaw, orbitPitch, orbitZoom,
+      s.v3.p, lim.maxV3, s.i3.p, lim.maxI3, s.d3.p, lim.maxD3, s.u3.p, lim.maxU3,
+      s.v2.p, lim.maxV2, s.i2.p, lim.maxI2, s.d2.p, lim.maxD2,
+      s.td.p, lim.maxTd, s.tp.p, lim.maxTp, s.hdr.p,
+      s.sd3.p, lim.maxSd3, s.d3x.p, lim.maxD3x, s.inst.p, lim.maxInst,
+      s.d2x.p, lim.maxD2x, s.rtd.p, lim.maxRtd, s.pfx.p, lim.maxPfx,
+      s.env.p, s.sky.p, s.ehdr.p,
+    ) >>> 0;
+    if (ok) {
+      const out = backend.renderPrepared(e, s);
+      if (out && onFrame) onFrame(out.d);
+    }
+    if (disposed) return;
+    rafId = requestAnimationFrame(stepFrame);
+  }
+
+  function mixArenaAudio(frames = 4096, sampleRate = 48000) {
+    if (disposed) return null;
+    const floats = frames * 2;
+    const pcmBytes = floats * 4;
+    const ptr = e.blood_alloc(pcmBytes, 16) >>> 0;
+    if (!ptr) return null;
+    try {
+      e.arena_web_mix_audio(s.state.p, sampleRate, ptr, floats);
+      return new Float32Array(new Float32Array(e.memory.buffer, ptr, floats));
+    } finally {
+      e.blood_free(ptr, pcmBytes);
+    }
+  }
+
+  const audioStreamer = createAudioStreamer(
+    (sr) => { if (!audioCtx) audioCtx = new AudioContext({ sampleRate: sr }); return audioCtx; },
+    (frames, sr) => mixArenaAudio(frames, sr),
+    () => {},
+    onAudioStop,
+  );
+
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    cancelAnimationFrame(rafId);
+    audioStreamer.stop(true);
+    window.removeEventListener("keydown", onKeyDown);
+    canvas.removeEventListener("pointerdown", onDown);
+    window.removeEventListener("pointermove", onMove);
+    window.removeEventListener("pointerup", onUp);
+    canvas.removeEventListener("wheel", onWheel);
+    backend.dispose();
+    freeNebulaScratch(e, s);
+    if (audioCtx) { try { Promise.resolve(audioCtx.close()).catch(() => {}); } catch {} audioCtx = null; }
+  };
+
+  try {
+    stepFrame(lastTs);
+  } catch (err) {
+    dispose();
+    throw err;
+  }
+
+  const sendAction = (action) => {
+    switch (action) {
+      case "scenario0": pressedMask |= 1; break;
+      case "scenario1": pressedMask |= 2; break;
+      case "scenario2": pressedMask |= 4; break;
+      case "scenario3": pressedMask |= 8; break;
+      case "fire": pressedMask |= 16; break;
+      case "inspector": pressedMask |= 32; break;
+      case "reset": pressedMask |= 64; orbitZoom = 0; break;
+      case "pause": pressedMask |= 128; break;
+      case "slowmo": pressedMask |= 256; break;
+      default: break;
+    }
+  };
+  return {
+    backend: backend.name,
+    sendAction,
     startAudioStream: (sr = 48000) => audioStreamer.start(sr),
     stopAudioStream: () => audioStreamer.stop(),
     isAudioStreaming: () => audioStreamer.isStreaming(),
@@ -5195,14 +5451,15 @@ async function createM15WebGpuBackend(canvas, width, height) {
         rp2.end();
         const has3dP0 = d3x.some((item) => (item.targetRt & 0xFF) === rt.rtSlot && (item.texSlot & 0x01000000) === 0);
         const has3dP1 = d3x.some((item) => (item.targetRt & 0xFF) === rt.rtSlot && (item.texSlot & 0x01000000) !== 0);
+        const rtHasSky = (ex.hasSkybox & 1) !== 0 && (ex.hasSkybox >>> 8) === rt.rtSlot;
         const srcCached = rtCache.get(rt.rtSlot);
         const isCopyDst = rt.copyDepthFromRt > 0;
-        if (has3dP0) {
+        if (has3dP0 || rtHasSky) {
           const rp3 = enc.beginRenderPass({
             colorAttachments: [{ view: entry.colorView, loadOp: "load", storeOp: "store" }],
             depthStencilAttachment: { view: entry.depthView, depthClearValue: 1.0, depthLoadOp: copiedDepthRts.has(rt.rtSlot) ? "load" : "clear", depthStoreOp: "store" },
           });
-          emit3dList(rp3, rtPipes, rt.rtSlot, false, 0);
+          emit3dList(rp3, rtPipes, rt.rtSlot, rtHasSky, 0);
           rp3.end();
         } else if (rt.depthTexSlot !== 0 && !isCopyDst) {
           const rpd = enc.beginRenderPass({
@@ -5258,7 +5515,8 @@ async function createM15WebGpuBackend(canvas, width, height) {
         colorAttachments: [{ view: targetView, loadOp: "load", storeOp: "store" }],
         depthStencilAttachment: { view: depthView, depthClearValue: 1.0, depthLoadOp: "clear", depthStoreOp: "store" },
       });
-      emit3dList(passMain3d, mainPipes, 0, ex.hasSkybox === 1);
+      const mainHasSky = (ex.hasSkybox & 1) !== 0 && (ex.hasSkybox >>> 8) === 0;
+      emit3dList(passMain3d, mainPipes, 0, mainHasSky);
       passMain3d.end();
 
       const passMainHud = enc.beginRenderPass({
@@ -6567,7 +6825,8 @@ function createM15WebGl2Backend(canvas, width, height) {
         gl.bindFramebuffer(gl.FRAMEBUFFER, cached.colorFbo);
         emit2dAndPfxGl(rt.rtSlot, rt.width, rt.height, -1.0, false, depthMapGl);
         gl.bindFramebuffer(gl.FRAMEBUFFER, cached.fbo);
-        emit3d(rt.rtSlot, rt.width, rt.height, -1.0, false, depthMapGl, 0);
+        const rtHasSkyGl = (ex.hasSkybox & 1) !== 0 && (ex.hasSkybox >>> 8) === rt.rtSlot;
+        emit3d(rt.rtSlot, rt.width, rt.height, -1.0, rtHasSkyGl, depthMapGl, 0);
         for (const dstRt of orderedRtsGl) {
           if (dstRt.copyDepthFromRt === rt.rtSlot && dstRt.rtSlot !== rt.rtSlot) {
             const dstCached = rtCache.get(dstRt.rtSlot);
@@ -6603,7 +6862,8 @@ function createM15WebGl2Backend(canvas, width, height) {
       gl.clearDepth(1.0);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
       emit2dAndPfxGl(0, width, height, 1.0, false, depthMapGl);
-      emit3d(0, width, height, 1.0, ex.hasSkybox === 1, depthMapGl);
+      const mainHasSkyGl = (ex.hasSkybox & 1) !== 0 && (ex.hasSkybox >>> 8) === 0;
+      emit3d(0, width, height, 1.0, mainHasSkyGl, depthMapGl);
       emit2dAndPfxGl(0, width, height, 1.0, true, depthMapGl);
       gl.bindVertexArray(null);
       tb3VertCount = 0;
@@ -7331,4 +7591,154 @@ export async function mountM15Web({
     syncTangents3D: backend.syncTangents3D,
     dispose,
   };
+}
+
+export async function mountShowcaseWeb({
+  wasmUrl,
+  canvas,
+  width = 800,
+  height = 600,
+  preferredBackend = "auto",
+  onFrame = null,
+}) {
+  const res = await fetch(wasmUrl);
+  if (!res.ok) throw new Error(`fetch ${wasmUrl} failed (${res.status})`);
+  const bytes = await res.arrayBuffer();
+  const { instance } = await WebAssembly.instantiate(bytes, {});
+  const e = instance.exports;
+  if (typeof e.__wasm_call_ctors === "function") e.__wasm_call_ctors();
+
+  canvas.width = width;
+  canvas.height = height;
+  const lim = COMPACT_DEMO_LIMITS;
+  const s = allocM15Scratch(e, lim);
+  const extras = [];
+  const must = (n) => {
+    const p = e.blood_alloc(n, 16) >>> 0;
+    if (!p) throw new Error(`blood_alloc(${n}) failed`);
+    const b = { p, n };
+    extras.push(b);
+    return b;
+  };
+  let ext3, cdesc, cdraw, csrc, c2desc, c2draw, c2src, v3t, tmd, tmt, tc;
+  let backend = null;
+  try {
+    ext3 = must(944);
+    cdesc = must(8 * 40); cdraw = must(8 * 1552); csrc = must(131072);
+    c2desc = must(8 * 32); c2draw = must(8 * 352); c2src = must(65536);
+    v3t = must(16384 * 16); tmd = must(8 * 16); tmt = must(16384 * 16); tc = must(16);
+    if (preferredBackend === "auto" || preferredBackend === "webgpu") {
+      backend = await createM15WebGpuBackend(canvas, width, height);
+      if (!backend && preferredBackend === "webgpu") throw new Error("WebGPU requested but unavailable for showcase");
+    }
+    if (!backend && (preferredBackend === "auto" || preferredBackend === "webgl2")) {
+      backend = createM15WebGl2Backend(canvas, width, height);
+      if (!backend && preferredBackend === "webgl2") throw new Error("WebGL2 requested but unavailable for showcase");
+    }
+    if (!backend) throw new Error("neither WebGPU nor WebGL2 available for showcase");
+  } catch (err) {
+    for (const b of extras) e.blood_free(b.p, b.n);
+    freeM15Scratch(e, s);
+    throw err;
+  }
+
+  let flags = 0;
+  let yaw = 0.45;
+  let pitch = 0.38;
+  let zoom = 9.8;
+  let autoOrbit = true;
+  let dragging = false;
+  let lastX = 0;
+  let lastY = 0;
+  let simTime = 0;
+  let lastTs = performance.now();
+  let rafId = 0;
+  let disposed = false;
+
+  const onKeyDown = (ev) => {
+    if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+    if (ev.code === "KeyL") flags ^= 1;
+    else if (ev.code === "KeyV") flags ^= 2;
+    else if (ev.code === "KeyR") { yaw = 0.45; pitch = 0.38; zoom = 9.8; autoOrbit = true; }
+  };
+  const onDown = (ev) => { if (ev.button === 0) { dragging = true; autoOrbit = false; lastX = ev.clientX; lastY = ev.clientY; } };
+  const onMove = (ev) => { if (!dragging) return; yaw -= (ev.clientX - lastX) * 0.008; pitch = Math.max(0.14, Math.min(1.20, pitch + (ev.clientY - lastY) * 0.006)); lastX = ev.clientX; lastY = ev.clientY; };
+  const onUp = () => { dragging = false; };
+  const onWheel = (ev) => { ev.preventDefault(); zoom = Math.max(5.5, Math.min(18.0, zoom + ev.deltaY * 0.01)); };
+  window.addEventListener("keydown", onKeyDown);
+  canvas.addEventListener("pointerdown", onDown);
+  window.addEventListener("pointermove", onMove);
+  window.addEventListener("pointerup", onUp);
+  canvas.addEventListener("wheel", onWheel, { passive: false });
+
+  function stepFrame(ts) {
+    if (disposed) return;
+    const dt = Math.min(Math.max((ts - lastTs) / 1000, 0.004), 0.05);
+    lastTs = ts;
+    simTime += dt;
+    if (autoOrbit) yaw += dt * 0.16;
+    const ok = e.fletch_web_build_showcase_frame(
+      width >>> 0, height >>> 0, simTime, yaw, pitch, zoom, flags >>> 0,
+      s.v3.p, lim.maxV3, s.i3.p, lim.maxI3, s.d3.p, lim.maxD3, s.u3.p, lim.maxU3,
+      s.v2.p, lim.maxV2, s.i2.p, lim.maxI2, s.d2.p, lim.maxD2,
+      s.td.p, lim.maxTd, s.tp.p, lim.maxTp, s.hdr.p,
+      s.sd3.p, lim.maxSd3, s.d3x.p, lim.maxD3x, s.inst.p, lim.maxInst,
+      s.d2x.p, lim.maxD2x, s.rtd.p, lim.maxRtd, s.pfx.p, lim.maxPfx,
+      s.env.p, s.sky.p, s.ehdr.p,
+      ext3.p, cdesc.p, 8, cdraw.p, 8, csrc.p, 131072,
+      c2desc.p, 8, c2draw.p, 8, c2src.p, 65536,
+      v3t.p, 16384 * 4, tmd.p, 8 * 4, tmt.p, 16384 * 4, tc.p, 4,
+    ) >>> 0;
+    if (ok) {
+      const eh = new Uint32Array(e.memory.buffer, s.ehdr.p, 16);
+      const tCounts = new Uint32Array(e.memory.buffer, tc.p, 4);
+      const extBytes = readM15Ext3D(e.memory, ext3.p);
+      const descs = readM15Shader3DDescs(e.memory, cdesc.p, eh[10]);
+      const draws = readM15Shader3DDraws(e.memory, cdraw.p, eh[11]);
+      const src = new Uint8Array(e.memory.buffer, csrc.p, eh[12]).slice();
+      const c2dDescC = eh[14] & 0xFFFF;
+      const c2dDrawC = eh[14] >>> 16;
+      const c2dSrcB = eh[15];
+      const descs2 = c2dDescC > 0 ? readM15Shader2DDescs(e.memory, c2desc.p, c2dDescC) : [];
+      const draws2 = c2dDrawC > 0 ? readM15Shader2DDraws(e.memory, c2draw.p, c2dDrawC) : new Uint8Array(0);
+      const src2 = c2dSrcB > 0 ? new Uint8Array(e.memory.buffer, c2src.p, c2dSrcB).slice() : new Uint8Array(0);
+      const v3Tangs = tCounts[0] > 0 ? new Float32Array(e.memory.buffer, v3t.p, tCounts[0]).slice() : new Float32Array(0);
+      const mDescs = tCounts[1] > 0 ? readM15TangentMeshDescs(e.memory, tmd.p, tCounts[1]) : [];
+      const mTangs = tCounts[2] > 0 ? new Float32Array(e.memory.buffer, tmt.p, tCounts[2]).slice() : new Float32Array(0);
+      backend.setExt3D(extBytes);
+      backend.syncShaders3D(descs, src, draws);
+      backend.syncShaders2D(descs2, src2, draws2);
+      backend.syncTangents3D(v3Tangs, mDescs, mTangs);
+      const out = backend.renderPrepared(e, s);
+      if (out && onFrame) onFrame(out.d);
+    }
+    if (disposed) return;
+    rafId = requestAnimationFrame(stepFrame);
+  }
+
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    cancelAnimationFrame(rafId);
+    window.removeEventListener("keydown", onKeyDown);
+    canvas.removeEventListener("pointerdown", onDown);
+    window.removeEventListener("pointermove", onMove);
+    window.removeEventListener("pointerup", onUp);
+    canvas.removeEventListener("wheel", onWheel);
+    backend.dispose();
+    for (const b of extras) e.blood_free(b.p, b.n);
+    freeM15Scratch(e, s);
+  };
+  try {
+    stepFrame(lastTs);
+  } catch (err) {
+    dispose();
+    throw err;
+  }
+  const sendAction = (action) => {
+    if (action === "lighting") flags ^= 1;
+    else if (action === "colliders") flags ^= 2;
+    else if (action === "reset") { yaw = 0.45; pitch = 0.38; zoom = 9.8; autoOrbit = true; }
+  };
+  return { backend: backend.name, sendAction, dispose };
 }

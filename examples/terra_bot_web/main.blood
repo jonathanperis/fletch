@@ -458,6 +458,107 @@ pub fn terra_web_frame(
     ok
 }
 
+/// Upgraded HDR RGBA16F + SSAO + Volumetric Mist + Dual-Kawase Bloom + linearized AgX frame export.
+/// `extra_flags`: bit 0 = Collision & IK Inspector (`V`), bit 1 = Shockwave impulse (`Space`).
+@export("terra_web_frame_v2")
+pub fn terra_web_frame_v2(
+    mut state: WebTerraState,
+    input: fletch_web.WebInputPacket,
+    dt: f32,
+    w: u32,
+    h: u32,
+    orbit_yaw: f32,
+    orbit_pitch: f32,
+    orbit_zoom: f32,
+    extra_flags: u32,
+    mut out_v3: [fletch_web.WebVertex3D],
+    mut out_i3: [u32],
+    mut out_d3: [fletch_web.WebDraw3DItem],
+    mut out_u3: [fletch_web.WebUniforms3D],
+    mut out_v2: [fletch_web.WebVertex2D],
+    mut out_i2: [u32],
+    mut out_d2: [fletch_web.WebDraw2DItem],
+    mut out_tex_desc: [fletch_web.WebTexUpload],
+    mut out_tex_px: [u8],
+    mut out_hdr: fletch_web.WebSceneHeader,
+    mut out_shadow_d3: [fletch_web.WebDraw3DExItem],
+    mut out_d3_ex: [fletch_web.WebDraw3DExItem],
+    mut out_inst: [fletch_web.WebInstance3D],
+    mut out_d2_ex: [fletch_web.WebDraw2DExItem],
+    mut out_rt_desc: [fletch_web.WebRtDesc],
+    mut out_postfx: [fletch_web.WebPostFxCmd],
+    mut out_env: fletch_web.WebEnvShadowUniforms,
+    mut out_sky: fletch_web.WebSkyboxUniforms,
+    mut out_ext_hdr: fletch_web.WebM15ExtHeader,
+) -> u32 {
+    if w == 0u32 || h == 0u32 { return 0u32 }
+    let norm_seed = if state.seed == 0u32 { 42u32 } else { state.seed }
+    let world = unpack_state(state)
+    let mx: f32 = clamp_finite(input.gp_axes_x, -1.0f32, 1.0f32, 0.0f32)
+    let mz: f32 = clamp_finite(input.gp_axes_y, -1.0f32, 1.0f32, 0.0f32)
+    let turn: f32 = 0.0f32
+    if (input.key_mask & 1u32) != 0u32 { mx = mx - 1.0f32 }
+    if (input.key_mask & 2u32) != 0u32 { mx = mx + 1.0f32 }
+    if (input.key_mask & 4u32) != 0u32 { mz = mz - 1.0f32 }
+    if (input.key_mask & 8u32) != 0u32 { mz = mz + 1.0f32 }
+    if (input.key_mask & 16u32) != 0u32 { turn = turn + 1.0f32 }
+    if (input.key_mask & 32u32) != 0u32 { turn = turn - 1.0f32 }
+    if (input.key_pressed_mask & 256u32) != 0u32 {
+        world = terra_core.TerraWorld.new(norm_seed.to_u64())
+        world.decals.clear()
+    }
+    if (input.key_pressed_mask & 64u32) != 0u32 { world.cycle_camera() }
+    if (input.key_pressed_mask & 128u32) != 0u32 { world.toggle_shadows() }
+    // Radial shockwave impulse blasts nearby crates & boulders cleanly!
+    if (extra_flags & 2u32) != 0u32 {
+        let origin = math.Vec3.new(world.walker_pos.x, world.body_y, world.walker_pos.y)
+        for pi in 0..6u64 {
+            let cid = world.crate_ids[pi]
+            if world.physics.position(cid) is .Some(bp) {
+                let d = bp.sub(origin)
+                let dist = std.f32.max(d.length(), 0.4f32)
+                let dir = d.scale(1.0f32 / dist)
+                let imp = math.Vec3.new(dir.x * 16.0f32, 11.5f32, dir.z * 16.0f32)
+                world.physics.set_body_sleep_state(cid, false)
+                world.physics.apply_impulse(cid, imp)
+            }
+        }
+    }
+    let paused = std.f32.is_finite(dt) && dt == 0.0f32
+    if !paused {
+        let safe_dt = if std.f32.is_finite(dt) && dt > 0.0f32 { std.f32.clamp(dt, 0.0f32, 0.05f32) } else { 1.0f32 / 60.0f32 }
+        let _ = world.step_fixed(mx, mz, turn, safe_dt)
+    }
+    push_web_hud_trail(mut world, w, h)
+
+    let (ok, vis_chunks) = provide { fletch_web.GpuPassCanvasLite(w, h) } {
+        let assets = terra_core.TerraAssets.create(world)
+        let vc = terra_core.render_terra_frame_v2(world, mut assets, w, h, orbit_yaw, orbit_pitch, orbit_zoom, (extra_flags & 1u32) != 0u32)
+        let ok_base = fletch_web.FrameControl.export_frame(
+            mut out_v3, mut out_i3, mut out_d3, mut out_u3,
+            mut out_v2, mut out_i2, mut out_d2, mut out_tex_desc, mut out_tex_px, mut out_hdr,
+        )
+        let ok_ext = if ok_base != 0u32 {
+            fletch_web.FrameControl.export_m15_ext(
+                mut out_shadow_d3, mut out_d3_ex, mut out_inst, mut out_d2_ex,
+                mut out_rt_desc, mut out_postfx, mut out_env, mut out_sky, mut out_ext_hdr,
+            )
+        } else {
+            0u32
+        }
+        assets.destroy()
+        (if ok_base != 0u32 && ok_ext != 0u32 { 1u32 } else { 0u32 }, vc)
+    }
+    if ok != 0u32 {
+        state = pack_state(world, norm_seed, state.audio_phase_l, state.audio_phase_r, state.audio_phase_lfo)
+        out_hdr.score = vis_chunks
+        out_hdr.shield_pct = if world.arm_result.reached { 100u32 } else { 50u32 }
+        out_hdr.cam_mode = state.cam_mode
+        out_hdr.dsp_preset = state.shadows_enabled
+    }
+    ok
+}
+
 /// Mixes phase-continuous stereo `f32` ambient horizon drone + beacon pulse synced to `WebTerraState`.
 @export("terra_web_mix_audio")
 pub fn terra_web_mix_audio(
