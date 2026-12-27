@@ -2044,7 +2044,7 @@ priv fn gjk_dist_reduce(
         }
         return (false, cp)
     }
-    // Tetrahedron (n == 4): check interior first, else choose closest visible face.
+    // Tetrahedron (n == 4): guard degenerate (coincident/collinear/coplanar) simplices before interior test.
     let faces: [u64; 12] = [
         0u64, 1u64, 2u64,
         0u64, 2u64, 3u64,
@@ -2052,6 +2052,21 @@ priv fn gjk_dist_reduce(
         1u64, 3u64, 2u64,
     ]
     let opp: [u64; 4] = [3u64, 1u64, 2u64, 0u64]
+    let vol = dv_dot(dv_sub(sp[3u64], sp[0u64]), dv_cross(dv_sub(sp[1u64], sp[0u64]), dv_sub(sp[2u64], sp[0u64])))
+    let max_e2 = std.f64.max(
+        dv_len_sq(dv_sub(sp[1u64], sp[0u64])),
+        std.f64.max(
+            dv_len_sq(dv_sub(sp[2u64], sp[0u64])),
+            std.f64.max(
+                dv_len_sq(dv_sub(sp[3u64], sp[0u64])),
+                std.f64.max(
+                    dv_len_sq(dv_sub(sp[2u64], sp[1u64])),
+                    std.f64.max(dv_len_sq(dv_sub(sp[3u64], sp[1u64])), dv_len_sq(dv_sub(sp[3u64], sp[2u64]))),
+                ),
+            ),
+        ),
+    )
+    let deg = !std.f64.is_finite(vol) || !std.f64.is_finite(max_e2) || std.f64.abs(vol) <= 1e-18 * std.f64.max(1.0, max_e2 * std.f64.sqrt(max_e2))
     let any_out = false
     let best_d2 = 1e308
     let best_p: [P3DVec; 3] = [dv(0.0, 0.0, 0.0); 3]
@@ -2059,16 +2074,11 @@ priv fn gjk_dist_reduce(
     let best_b: [P3DVec; 3] = [dv(0.0, 0.0, 0.0); 3]
     let best_w: [f64; 3] = [1.0, 0.0, 0.0]
     let best_cp = dv(0.0, 0.0, 0.0)
-    for fi in 0..4u64 {
-        let i0 = faces[fi * 3u64]
-        let i1 = faces[fi * 3u64 + 1u64]
-        let i2 = faces[fi * 3u64 + 2u64]
-        let io = opp[fi]
-        let fn_v = dv_cross(dv_sub(sp[i1], sp[i0]), dv_sub(sp[i2], sp[i0]))
-        if dv_len_sq(fn_v) <= 1e-24 { continue }
-        if dv_dot(fn_v, dv_sub(sp[io], sp[i0])) > 0.0 { fn_v = dv_neg(fn_v) }
-        if dv_dot(fn_v, dv_neg(sp[i0])) > 0.0 {
-            any_out = true
+    if deg {
+        for fi in 0..4u64 {
+            let i0 = faces[fi * 3u64]
+            let i1 = faces[fi * 3u64 + 1u64]
+            let i2 = faces[fi * 3u64 + 2u64]
             let (u, v, w) = closest_bary_on_origin_tri(sp[i0], sp[i1], sp[i2])
             let cp = dv_add(dv_scale(sp[i0], u), dv_add(dv_scale(sp[i1], v), dv_scale(sp[i2], w)))
             let d2 = dv_len_sq(cp)
@@ -2079,6 +2089,34 @@ priv fn gjk_dist_reduce(
                 best_a = [sa[i0], sa[i1], sa[i2]]
                 best_b = [sb[i0], sb[i1], sb[i2]]
                 best_w = [u, v, w]
+            }
+        }
+        if best_d2 <= 1e-20 {
+            return (true, dv(0.0, 0.0, 0.0))
+        }
+        any_out = true
+    } else {
+        for fi in 0..4u64 {
+            let i0 = faces[fi * 3u64]
+            let i1 = faces[fi * 3u64 + 1u64]
+            let i2 = faces[fi * 3u64 + 2u64]
+            let io = opp[fi]
+            let fn_v = dv_cross(dv_sub(sp[i1], sp[i0]), dv_sub(sp[i2], sp[i0]))
+            if dv_len_sq(fn_v) <= 1e-24 { continue }
+            if dv_dot(fn_v, dv_sub(sp[io], sp[i0])) > 0.0 { fn_v = dv_neg(fn_v) }
+            if dv_dot(fn_v, dv_neg(sp[i0])) > 0.0 {
+                any_out = true
+                let (u, v, w) = closest_bary_on_origin_tri(sp[i0], sp[i1], sp[i2])
+                let cp = dv_add(dv_scale(sp[i0], u), dv_add(dv_scale(sp[i1], v), dv_scale(sp[i2], w)))
+                let d2 = dv_len_sq(cp)
+                if d2 < best_d2 {
+                    best_d2 = d2
+                    best_cp = cp
+                    best_p = [sp[i0], sp[i1], sp[i2]]
+                    best_a = [sa[i0], sa[i1], sa[i2]]
+                    best_b = [sb[i0], sb[i1], sb[i2]]
+                    best_w = [u, v, w]
+                }
             }
         }
     }
@@ -2174,7 +2212,8 @@ priv fn gjk_distance_desc_opt(
 }
 
 /// Computes exact closest points and separation distance between two convex shapes using `f64` GJK.
-/// Returns `(separated, distance, pt_a, pt_b, normal_a_to_b)`. When overlapping, returns `(false, 0.0, pt, pt, normal)`.
+/// Returns `.Some((separated, distance, pt_a, pt_b, normal_a_to_b))` (overlapping returns `.Some((false, 0.0, pt, pt, normal))`),
+/// or `.None` when either shape, transform, or support point is invalid/non-finite.
 pub fn gjk_distance_desc(
     sh_a: ConvexShapeDesc3D,
     pos_a: math.Vec3,
@@ -2184,11 +2223,8 @@ pub fn gjk_distance_desc(
     pos_b: math.Vec3,
     rot_b: math.Quat,
     verts_b: [math.Vec3],
-) -> (bool, f32, math.Vec3, math.Vec3, math.Vec3) {
-    match gjk_distance_desc_opt(sh_a, pos_a, rot_a, verts_a, sh_b, pos_b, rot_b, verts_b) {
-        .Some(res) => res,
-        .None => (false, 0.0f32, math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.Y),
-    }
+) -> Option<(bool, f32, math.Vec3, math.Vec3, math.Vec3)> {
+    gjk_distance_desc_opt(sh_a, pos_a, rot_a, verts_a, sh_b, pos_b, rot_b, verts_b)
 }
 
 priv fn ray_sphere_local_f64(lo: P3DVec, ld: P3DVec, cy: f64, radius: f64, max_dist: f64) -> Option<(f64, P3DVec)> {
