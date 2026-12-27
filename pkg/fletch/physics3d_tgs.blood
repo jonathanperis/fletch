@@ -803,7 +803,147 @@ priv fn tgs_clip_poly_plane(
     out_n
 }
 
-/// Sutherland-Hodgman triangle-vs-reference-face clipping producing up to 16 contact candidates.
+priv fn hull_clip_against_ref_face(
+    ref_hull: view ConvexHull3D,
+    ref_p: math.Vec3,
+    ref_ax: [math.Vec3; 3],
+    ref_fi: u64,
+    inc_hull: view ConvexHull3D,
+    inc_p: math.Vec3,
+    inc_ax: [math.Vec3; 3],
+    inc_fi: u64,
+    fallback_n: math.Vec3,
+    mut out_pts: [math.Vec3; 16],
+    mut out_pens: [f32; 16],
+    mut cn: u64,
+) {
+    let nf_r = ref_hull.face_normals.len()
+    let nf_i = inc_hull.face_normals.len()
+    let vn_r = ref_hull.vertices.len()
+    let vn_i = inc_hull.vertices.len()
+    if ref_fi >= nf_r || inc_fi >= nf_i || ref_hull.face_tris.len() < nf_r * 3u64 || inc_hull.face_tris.len() < nf_i * 3u64 {
+        return
+    }
+    let rn = tgs_to_world_dir(ref_ax, ref_hull.face_normals[ref_fi]).normalize_or_zero()
+    if rn.length_sq() < 1e-8f32 { rn = fallback_n }
+    let r_base = ref_fi * 3u64
+    let r_i0 = ref_hull.face_tris[r_base].to_u64()
+    if r_i0 >= vn_r { return }
+    let r_plane_p = tgs_to_world(ref_ax, ref_p, ref_hull.vertices[r_i0])
+
+    // Collect directed edges of all coplanar triangles belonging to the reference polygon face.
+    // Shared interior triangulation diagonals appear in opposite directions and cancel out.
+    let e_a: [u32; 24] = [0u32; 24]
+    let e_b: [u32; 24] = [0u32; 24]
+    let e_n = 0u64
+    for fi in 0..nf_r {
+        if e_n >= 24u64 { break }
+        let fn_w = tgs_to_world_dir(ref_ax, ref_hull.face_normals[fi]).normalize_or_zero()
+        if fn_w.dot(rn) < 0.999f32 { continue }
+        let tb = fi * 3u64
+        let i0 = ref_hull.face_tris[tb]
+        let i1 = ref_hull.face_tris[tb + 1u64]
+        let i2 = ref_hull.face_tris[tb + 2u64]
+        if i0.to_u64() >= vn_r || i1.to_u64() >= vn_r || i2.to_u64() >= vn_r { continue }
+        let v0 = tgs_to_world(ref_ax, ref_p, ref_hull.vertices[i0.to_u64()])
+        if std.f32.abs(v0.sub(r_plane_p).dot(rn)) > 1e-4f32 { continue }
+        let tri_e: [u32; 6] = [i0, i1, i1, i2, i2, i0]
+        for ek in 0..3u64 {
+            if e_n >= 24u64 { break }
+            let ea = tri_e[ek * 2u64]
+            let eb = tri_e[ek * 2u64 + 1u64]
+            e_a[e_n] = ea; e_b[e_n] = eb; e_n = e_n + 1u64
+        }
+    }
+    if e_n == 0u64 { return }
+
+    // Pre-extract outer boundary side planes (edges with no opposing coplanar edge).
+    let plane_p: [math.Vec3; 12] = [math.Vec3.ZERO; 12]
+    let plane_n: [math.Vec3; 12] = [math.Vec3.ZERO; 12]
+    let p_cnt = 0u64
+    for ei in 0..e_n {
+        if p_cnt >= 12u64 { break }
+        let a = e_a[ei]
+        let b = e_b[ei]
+        let va = tgs_to_world(ref_ax, ref_p, ref_hull.vertices[a.to_u64()])
+        let vb = tgs_to_world(ref_ax, ref_p, ref_hull.vertices[b.to_u64()])
+        let shared = for ej in 0..e_n {
+            if ej == ei { continue }
+            let oa = tgs_to_world(ref_ax, ref_p, ref_hull.vertices[e_a[ej].to_u64()])
+            let ob = tgs_to_world(ref_ax, ref_p, ref_hull.vertices[e_b[ej].to_u64()])
+            if va.sub(ob).length_sq() < 1e-7f32 && vb.sub(oa).length_sq() < 1e-7f32 { break true }
+        } else { false }
+        if shared { continue }
+        let s_dir = vb.sub(va).cross(rn)
+        if s_dir.length_sq() <= 1e-10f32 { continue }
+        let sn = s_dir.normalize_or_zero()
+        // Deduplicate collinear boundary edges sharing the same outward side plane.
+        let dup_p = for pi in 0..p_cnt {
+            if plane_n[pi].dot(sn) > 0.9995f32 && std.f32.abs(va.sub(plane_p[pi]).dot(sn)) < 1e-4f32 {
+                break true
+            }
+        } else { false }
+        if !dup_p {
+            plane_p[p_cnt] = va
+            plane_n[p_cnt] = sn
+            p_cnt = p_cnt + 1u64
+        }
+    }
+    if p_cnt == 0u64 { return }
+
+    // Clip every coplanar triangle of the incident face against the merged outer reference boundary.
+    let inc_n_ref = tgs_to_world_dir(inc_ax, inc_hull.face_normals[inc_fi]).normalize_or_zero()
+    let inc_tb0 = inc_fi * 3u64
+    let inc_i0 = inc_hull.face_tris[inc_tb0].to_u64()
+    if inc_i0 >= vn_i { return }
+    let inc_p0 = tgs_to_world(inc_ax, inc_p, inc_hull.vertices[inc_i0])
+    let buf_a: [math.Vec3; 16] = [math.Vec3.ZERO; 16]
+    let buf_b: [math.Vec3; 16] = [math.Vec3.ZERO; 16]
+
+    for fi in 0..nf_i {
+        if cn >= 16u64 { break }
+        let fn_i = tgs_to_world_dir(inc_ax, inc_hull.face_normals[fi]).normalize_or_zero()
+        if fn_i.dot(inc_n_ref) < 0.999f32 { continue }
+        let tb = fi * 3u64
+        let i0 = inc_hull.face_tris[tb].to_u64()
+        let i1 = inc_hull.face_tris[tb + 1u64].to_u64()
+        let i2 = inc_hull.face_tris[tb + 2u64].to_u64()
+        if i0 >= vn_i || i1 >= vn_i || i2 >= vn_i { continue }
+        let v0 = tgs_to_world(inc_ax, inc_p, inc_hull.vertices[i0])
+        if std.f32.abs(v0.sub(inc_p0).dot(inc_n_ref)) > 1e-4f32 { continue }
+        buf_a[0u64] = v0
+        buf_a[1u64] = tgs_to_world(inc_ax, inc_p, inc_hull.vertices[i1])
+        buf_a[2u64] = tgs_to_world(inc_ax, inc_p, inc_hull.vertices[i2])
+        let cur_n = 3u64
+        let use_a = true
+        for pi in 0..p_cnt {
+            if cur_n == 0u64 { break }
+            if use_a {
+                cur_n = tgs_clip_poly_plane(buf_a, cur_n, plane_p[pi], plane_n[pi], mut buf_b)
+            } else {
+                cur_n = tgs_clip_poly_plane(buf_b, cur_n, plane_p[pi], plane_n[pi], mut buf_a)
+            }
+            use_a = !use_a
+        }
+        for k in 0..cur_n {
+            if cn >= 16u64 { break }
+            let pt = if use_a { buf_a[k] } else { buf_b[k] }
+            let signed = pt.sub(r_plane_p).dot(rn)
+            if signed <= 1e-4f32 && pt.is_finite() && std.f32.is_finite(signed) {
+                let dup = for di in 0..cn {
+                    if out_pts[di].sub(pt).length_sq() < 1e-6f32 { break true }
+                } else { false }
+                if !dup {
+                    out_pts[cn] = pt
+                    out_pens[cn] = std.f32.max(-signed, 0.0f32)
+                    cn = cn + 1u64
+                }
+            }
+        }
+    }
+}
+
+/// Sutherland-Hodgman merged coplanar polygon face clipping producing up to 16 contact candidates.
 pub fn hull_clip_faces_into(
     hull_a: view ConvexHull3D,
     pa: math.Vec3,
@@ -823,8 +963,6 @@ pub fn hull_clip_faces_into(
     }
     let ax_a: [math.Vec3; 3] = [qa.mul_vec3(math.Vec3.X), qa.mul_vec3(math.Vec3.Y), qa.mul_vec3(math.Vec3.Z)]
     let ax_b: [math.Vec3; 3] = [qb.mul_vec3(math.Vec3.X), qb.mul_vec3(math.Vec3.Y), qb.mul_vec3(math.Vec3.Z)]
-    let vn_a = hull_a.vertices.len()
-    let vn_b = hull_b.vertices.len()
     let best_a = 0u64
     let best_da = -1e30f32
     for fi in 0..nf_a {
@@ -837,61 +975,10 @@ pub fn hull_clip_faces_into(
         let d = tgs_to_world_dir(ax_b, hull_b.face_normals[fi]).dot(n_ab)
         if d < best_db { best_db = d; best_b = fi }
     }
-    let ta = best_a * 3u64
-    let tb = best_b * 3u64
-    let ia0 = hull_a.face_tris[ta].to_u64()
-    let ia1 = hull_a.face_tris[ta + 1u64].to_u64()
-    let ia2 = hull_a.face_tris[ta + 2u64].to_u64()
-    let ib0 = hull_b.face_tris[tb].to_u64()
-    let ib1 = hull_b.face_tris[tb + 1u64].to_u64()
-    let ib2 = hull_b.face_tris[tb + 2u64].to_u64()
-    if ia0 >= vn_a || ia1 >= vn_a || ia2 >= vn_a || ib0 >= vn_b || ib1 >= vn_b || ib2 >= vn_b { return }
-
-    let r0 = tgs_to_world(ax_a, pa, hull_a.vertices[ia0])
-    let r1 = tgs_to_world(ax_a, pa, hull_a.vertices[ia1])
-    let r2 = tgs_to_world(ax_a, pa, hull_a.vertices[ia2])
-    let rn = tgs_to_world_dir(ax_a, hull_a.face_normals[best_a]).normalize_or_zero()
-    if rn.length_sq() < 1e-8f32 { rn = n_ab }
-
-    let buf_a: [math.Vec3; 16] = [math.Vec3.ZERO; 16]
-    let buf_b: [math.Vec3; 16] = [math.Vec3.ZERO; 16]
-    buf_a[0u64] = tgs_to_world(ax_b, pb, hull_b.vertices[ib0])
-    buf_a[1u64] = tgs_to_world(ax_b, pb, hull_b.vertices[ib1])
-    buf_a[2u64] = tgs_to_world(ax_b, pb, hull_b.vertices[ib2])
-    let cur_n = 3u64
-
-    let s0 = r1.sub(r0).cross(rn)
-    let s1 = r2.sub(r1).cross(rn)
-    let s2 = r0.sub(r2).cross(rn)
-    if s0.length_sq() > 1e-10f32 {
-        cur_n = tgs_clip_poly_plane(buf_a, cur_n, r0, s0.normalize_or_zero(), mut buf_b)
+    // Choose the hull whose face normal aligns best with the separation axis as reference.
+    if (-best_db) > best_da {
+        hull_clip_against_ref_face(hull_b, pb, ax_b, best_b, hull_a, pa, ax_a, best_a, n_ab.neg(), mut out_pts, mut out_pens, mut cn)
     } else {
-        for k in 0..cur_n { buf_b[k] = buf_a[k] }
-    }
-    if s1.length_sq() > 1e-10f32 {
-        cur_n = tgs_clip_poly_plane(buf_b, cur_n, r1, s1.normalize_or_zero(), mut buf_a)
-    } else {
-        for k in 0..cur_n { buf_a[k] = buf_b[k] }
-    }
-    if s2.length_sq() > 1e-10f32 {
-        cur_n = tgs_clip_poly_plane(buf_a, cur_n, r2, s2.normalize_or_zero(), mut buf_b)
-    } else {
-        for k in 0..cur_n { buf_b[k] = buf_a[k] }
-    }
-
-    for k in 0..cur_n {
-        if cn >= 16u64 { break }
-        let pt = buf_b[k]
-        let signed = pt.sub(r0).dot(rn)
-        if signed <= 0.01f32 && pt.is_finite() && std.f32.is_finite(signed) {
-            let dup = for di in 0..cn {
-                if out_pts[di].sub(pt).length_sq() < 1e-6f32 { break true }
-            } else { false }
-            if !dup {
-                out_pts[cn] = pt
-                out_pens[cn] = std.f32.max(-signed, 0.0f32)
-                cn = cn + 1u64
-            }
-        }
+        hull_clip_against_ref_face(hull_a, pa, ax_a, best_a, hull_b, pb, ax_b, best_b, n_ab, mut out_pts, mut out_pens, mut cn)
     }
 }

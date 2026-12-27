@@ -95,6 +95,8 @@ pub struct Cloth3D {
     priv c_rest: Vec<f32>
     priv c_comp: Vec<f32>
     priv c_lam: Vec<f32>
+    priv c_wa: Vec<f32>
+    priv c_wb: Vec<f32>
     priv color_start: [u32; 16]
     priv color_count: [u32; 16]
     priv bend_quads: Vec<ClothBendQuad3D>
@@ -126,6 +128,8 @@ pub fn Cloth3D.empty() -> Cloth3D {
         c_rest: [],
         c_comp: [],
         c_lam: [],
+        c_wa: [],
+        c_wb: [],
         color_start: [0u32; 16],
         color_count: [0u32; 16],
         bend_quads: [],
@@ -310,11 +314,13 @@ priv fn cloth_xpbd_solve_constraints_rev(
 
 /// 8-wide SIMD conflict-free colored XPBD distance constraint solver (`0 checked` proved kernel #71).
 /// Every constraint in `[start, start + cnt)` must belong to the same graph color (disjoint particle indices).
+/// Uses pre-packed `c_wa`/`c_wb` weights and pure SIMD finiteness masks (zero re-reads, zero NaN `c_lam` poison).
 pub fn cloth_xpbd_solve_color_x8(
     mut px: [f32],
     mut py: [f32],
     mut pz: [f32],
-    inv_mass: [f32],
+    c_wa: [f32],
+    c_wb: [f32],
     ca: [u32],
     cb: [u32],
     c_rest: [f32],
@@ -325,8 +331,8 @@ pub fn cloth_xpbd_solve_color_x8(
     inv_dt2: f32,
 ) -> u64 {
     if !std.f32.is_finite(inv_dt2) || inv_dt2 < 0.0f32 || cnt == 0u64 { return 0u64 }
-    let p_len = std.num.min(px.len(), std.num.min(py.len(), std.num.min(pz.len(), inv_mass.len())))
-    let c_len = std.num.min(ca.len(), std.num.min(cb.len(), std.num.min(c_rest.len(), std.num.min(c_comp.len(), c_lam.len()))))
+    let p_len = std.num.min(px.len(), std.num.min(py.len(), pz.len()))
+    let c_len = std.num.min(ca.len(), std.num.min(cb.len(), std.num.min(c_wa.len(), std.num.min(c_wb.len(), std.num.min(c_rest.len(), std.num.min(c_comp.len(), c_lam.len()))))))
     if p_len == 0u64 || start >= c_len { return 0u64 }
     let avail = c_len - start
     let run_n = if cnt < avail { cnt } else { avail }
@@ -336,6 +342,7 @@ pub fn cloth_xpbd_solve_color_x8(
     let one_v = std.simd.f32x8.splat(1.0f32)
     let eps12_v = std.simd.f32x8.splat(1e-12f32)
     let eps6_v = std.simd.f32x8.splat(1e-6f32)
+    let max_f_v = std.simd.f32x8.splat(3.4028234e38f32)
     let inv_dt2_v = std.simd.f32x8.splat(inv_dt2)
 
     let ci = start
@@ -347,8 +354,6 @@ pub fn cloth_xpbd_solve_color_x8(
         let g_pbx: [f32; 8] = [0.0f32; 8]
         let g_pby: [f32; 8] = [0.0f32; 8]
         let g_pbz: [f32; 8] = [0.0f32; 8]
-        let g_wa: [f32; 8] = [0.0f32; 8]
-        let g_wb: [f32; 8] = [0.0f32; 8]
         let g_val: [f32; 8] = [0.0f32; 8]
         let g_ai: [u32; 8] = [0u32; 8]
         let g_bi: [u32; 8] = [0u32; 8]
@@ -362,20 +367,9 @@ pub fn cloth_xpbd_solve_color_x8(
                 let au = a.to_u64()
                 let bu = b.to_u64()
                 if au < p_len && bu < p_len && au != bu {
-                    let wa = inv_mass[au]
-                    let wb = inv_mass[bu]
-                    if std.f32.is_finite(wa) && std.f32.is_finite(wb) && wa >= 0.0f32 && wb >= 0.0f32 && wa + wb > 0.0f32 {
-                        let ax = px[au]; let ay = py[au]; let az = pz[au]
-                        let bx = px[bu]; let by = py[bu]; let bz = pz[bu]
-                        if std.f32.is_finite(ax) && std.f32.is_finite(ay) && std.f32.is_finite(az)
-                            && std.f32.is_finite(bx) && std.f32.is_finite(by) && std.f32.is_finite(bz)
-                        {
-                            g_pax[k] = ax; g_pay[k] = ay; g_paz[k] = az
-                            g_pbx[k] = bx; g_pby[k] = by; g_pbz[k] = bz
-                            g_wa[k] = wa; g_wb[k] = wb
-                            g_val[k] = 1.0f32
-                        }
-                    }
+                    g_pax[k] = px[au]; g_pay[k] = py[au]; g_paz[k] = pz[au]
+                    g_pbx[k] = px[bu]; g_pby[k] = py[bu]; g_pbz[k] = pz[bu]
+                    g_val[k] = 1.0f32
                 }
             }
         }
@@ -385,70 +379,99 @@ pub fn cloth_xpbd_solve_color_x8(
         let pbx = std.simd.f32x8.from_array(g_pbx)
         let pby = std.simd.f32x8.from_array(g_pby)
         let pbz = std.simd.f32x8.from_array(g_pbz)
-        let wa_v = std.simd.f32x8.from_array(g_wa)
-        let wb_v = std.simd.f32x8.from_array(g_wb)
         let val_v = std.simd.f32x8.from_array(g_val)
-
+        let wa_v = std.simd.f32x8.load_slice(c_wa, ci)
+        let wb_v = std.simd.f32x8.load_slice(c_wb, ci)
         let rest_v = std.simd.f32x8.load_slice(c_rest, ci)
         let comp_v = std.simd.f32x8.load_slice(c_comp, ci)
         let lam_v = std.simd.f32x8.load_slice(c_lam, ci)
 
-        let dx = std.simd.f32x8.sub(pbx, pax)
-        let dy = std.simd.f32x8.sub(pby, pay)
-        let dz = std.simd.f32x8.sub(pbz, paz)
+        let p_fin = (pax == pax) & (std.simd.f32x8.abs(pax) <= max_f_v)
+            & (pay == pay) & (std.simd.f32x8.abs(pay) <= max_f_v)
+            & (paz == paz) & (std.simd.f32x8.abs(paz) <= max_f_v)
+            & (pbx == pbx) & (std.simd.f32x8.abs(pbx) <= max_f_v)
+            & (pby == pby) & (std.simd.f32x8.abs(pby) <= max_f_v)
+            & (pbz == pbz) & (std.simd.f32x8.abs(pbz) <= max_f_v)
+        let w_ok = (wa_v == wa_v) & (wa_v >= zero_v) & (wa_v <= max_f_v)
+            & (wb_v == wb_v) & (wb_v >= zero_v) & (wb_v <= max_f_v)
+            & (std.simd.f32x8.add(wa_v, wb_v) > zero_v)
+        let param_ok = (rest_v == rest_v) & (rest_v >= zero_v) & (rest_v <= max_f_v)
+            & (comp_v == comp_v) & (std.simd.f32x8.abs(comp_v) <= max_f_v)
+            & (lam_v == lam_v) & (std.simd.f32x8.abs(lam_v) <= max_f_v)
+        let base_ok = (val_v != zero_v) & p_fin & w_ok & param_ok
+
+        let dx = std.simd.f32x8.select(base_ok, std.simd.f32x8.sub(pbx, pax), zero_v)
+        let dy = std.simd.f32x8.select(base_ok, std.simd.f32x8.sub(pby, pay), zero_v)
+        let dz = std.simd.f32x8.select(base_ok, std.simd.f32x8.sub(pbz, paz), zero_v)
         let d2 = std.simd.f32x8.add(std.simd.f32x8.mul(dx, dx), std.simd.f32x8.add(std.simd.f32x8.mul(dy, dy), std.simd.f32x8.mul(dz, dz)))
-        let has_d = d2 > eps12_v
+        let d2_fin = (d2 == d2) & (d2 <= max_f_v)
+        let has_d = d2_fin & (d2 > eps12_v)
         let dist = std.simd.f32x8.sqrt(std.simd.f32x8.select(has_d, d2, one_v))
         let inv_d = std.simd.f32x8.div(one_v, dist)
         let nx = std.simd.f32x8.select(has_d, std.simd.f32x8.mul(dx, inv_d), one_v)
         let ny = std.simd.f32x8.select(has_d, std.simd.f32x8.mul(dy, inv_d), zero_v)
         let nz = std.simd.f32x8.select(has_d, std.simd.f32x8.mul(dz, inv_d), zero_v)
         let eff_dist = std.simd.f32x8.select(has_d, dist, zero_v)
-        let alpha_t = std.simd.f32x8.max(std.simd.f32x8.mul(comp_v, inv_dt2_v), zero_v)
+        let raw_at = std.simd.f32x8.mul(std.simd.f32x8.max(comp_v, zero_v), inv_dt2_v)
+        let at_ok = (raw_at == raw_at) & (raw_at <= max_f_v)
+        let alpha_t = std.simd.f32x8.select(base_ok & at_ok, raw_at, zero_v)
         let denom = std.simd.f32x8.add(std.simd.f32x8.add(wa_v, wb_v), alpha_t)
-        let denom_ok = denom > eps12_v
+        let denom_ok = (denom == denom) & (denom > eps12_v) & (denom <= max_f_v)
         let safe_denom = std.simd.f32x8.select(denom_ok, denom, one_v)
-        let c_val = std.simd.f32x8.sub(eff_dist, rest_v)
-        let raw_dl = std.simd.f32x8.div(std.simd.f32x8.neg(std.simd.f32x8.add(c_val, std.simd.f32x8.mul(alpha_t, lam_v))), safe_denom)
-        let dl_a = std.simd.f32x8.select(has_d, raw_dl, std.simd.f32x8.select(rest_v > eps6_v, raw_dl, zero_v))
-        let dl_b = std.simd.f32x8.select(denom_ok, dl_a, zero_v)
-        let dlam = std.simd.f32x8.mul(dl_b, val_v)
-        let new_lam = std.simd.f32x8.add(lam_v, dlam)
-        std.simd.f32x8.store_slice(new_lam, mut c_lam, ci)
+        let c_val = std.simd.f32x8.sub(eff_dist, std.simd.f32x8.select(base_ok, rest_v, zero_v))
+        let lam_s = std.simd.f32x8.select(base_ok, lam_v, zero_v)
+        let raw_dl = std.simd.f32x8.div(std.simd.f32x8.neg(std.simd.f32x8.add(c_val, std.simd.f32x8.mul(alpha_t, lam_s))), safe_denom)
+        let dl_fin = (raw_dl == raw_dl) & (std.simd.f32x8.abs(raw_dl) <= max_f_v)
+        let active_d = has_d | (rest_v > eps6_v)
+        let lane_ok = base_ok & d2_fin & at_ok & denom_ok & dl_fin & active_d
+        let dlam = std.simd.f32x8.select(lane_ok, raw_dl, zero_v)
+        let new_lam = std.simd.f32x8.add(lam_s, dlam)
+        let nl_ok = lane_ok & (new_lam == new_lam) & (std.simd.f32x8.abs(new_lam) <= max_f_v)
+        let safe_dlam = std.simd.f32x8.select(nl_ok, dlam, zero_v)
+        let corr_x = std.simd.f32x8.mul(nx, safe_dlam)
+        let corr_y = std.simd.f32x8.mul(ny, safe_dlam)
+        let corr_z = std.simd.f32x8.mul(nz, safe_dlam)
+        let c_ok = nl_ok
+            & (corr_x == corr_x) & (std.simd.f32x8.abs(corr_x) <= max_f_v)
+            & (corr_y == corr_y) & (std.simd.f32x8.abs(corr_y) <= max_f_v)
+            & (corr_z == corr_z) & (std.simd.f32x8.abs(corr_z) <= max_f_v)
+        let npax = std.simd.f32x8.sub(pax, std.simd.f32x8.mul(corr_x, wa_v))
+        let npay = std.simd.f32x8.sub(pay, std.simd.f32x8.mul(corr_y, wa_v))
+        let npaz = std.simd.f32x8.sub(paz, std.simd.f32x8.mul(corr_z, wa_v))
+        let npbx = std.simd.f32x8.add(pbx, std.simd.f32x8.mul(corr_x, wb_v))
+        let npby = std.simd.f32x8.add(pby, std.simd.f32x8.mul(corr_y, wb_v))
+        let npbz = std.simd.f32x8.add(pbz, std.simd.f32x8.mul(corr_z, wb_v))
+        let pa_ok = c_ok & (wa_v > zero_v)
+            & (npax == npax) & (std.simd.f32x8.abs(npax) <= max_f_v)
+            & (npay == npay) & (std.simd.f32x8.abs(npay) <= max_f_v)
+            & (npaz == npaz) & (std.simd.f32x8.abs(npaz) <= max_f_v)
+        let pb_ok = c_ok & (wb_v > zero_v)
+            & (npbx == npbx) & (std.simd.f32x8.abs(npbx) <= max_f_v)
+            & (npby == npby) & (std.simd.f32x8.abs(npby) <= max_f_v)
+            & (npbz == npbz) & (std.simd.f32x8.abs(npbz) <= max_f_v)
+        let store_lam = std.simd.f32x8.select(c_ok, new_lam, lam_v)
+        std.simd.f32x8.store_slice(store_lam, mut c_lam, ci)
 
-        let corr_xa = std.simd.f32x8.to_array(std.simd.f32x8.mul(nx, dlam))
-        let corr_ya = std.simd.f32x8.to_array(std.simd.f32x8.mul(ny, dlam))
-        let corr_za = std.simd.f32x8.to_array(std.simd.f32x8.mul(nz, dlam))
+        let ax_a = std.simd.f32x8.to_array(npax)
+        let ay_a = std.simd.f32x8.to_array(npay)
+        let az_a = std.simd.f32x8.to_array(npaz)
+        let bx_a = std.simd.f32x8.to_array(npbx)
+        let by_a = std.simd.f32x8.to_array(npby)
+        let bz_a = std.simd.f32x8.to_array(npbz)
+        let pa_m = std.simd.f32x8.to_array(std.simd.f32x8.select(pa_ok, one_v, zero_v))
+        let pb_m = std.simd.f32x8.to_array(std.simd.f32x8.select(pb_ok, one_v, zero_v))
+        let ok_m = std.simd.f32x8.to_array(std.simd.f32x8.select(c_ok, one_v, zero_v))
         for k in 0..8u64 {
-            if g_val[k] != 0.0f32 {
-                let cx = corr_xa[k]
-                let cy = corr_ya[k]
-                let cz = corr_za[k]
-                if std.f32.is_finite(cx) && std.f32.is_finite(cy) && std.f32.is_finite(cz) {
+            if ok_m[k] != 0.0f32 {
+                if pa_m[k] != 0.0f32 {
                     let au = g_ai[k].to_u64()
-                    let bu = g_bi[k].to_u64()
-                    let wa = g_wa[k]
-                    let wb = g_wb[k]
-                    if au < p_len && wa > 0.0f32 {
-                        let nx_a = px[au] - cx * wa
-                        let ny_a = py[au] - cy * wa
-                        let nz_a = pz[au] - cz * wa
-                        if std.f32.is_finite(nx_a) && std.f32.is_finite(ny_a) && std.f32.is_finite(nz_a) {
-                            px[au] = nx_a; py[au] = ny_a; pz[au] = nz_a
-                        }
-                    }
-                    if bu < p_len && wb > 0.0f32 {
-                        let nx_b = px[bu] + cx * wb
-                        let ny_b = py[bu] + cy * wb
-                        let nz_b = pz[bu] + cz * wb
-                        if std.f32.is_finite(nx_b) && std.f32.is_finite(ny_b) && std.f32.is_finite(nz_b) {
-                            px[bu] = nx_b; py[bu] = ny_b; pz[bu] = nz_b
-                        }
-                    }
-                    if solved < 0xFFFFFFFFFFFFFFFFu64 {
-                        solved = solved + 1u64
-                    }
+                    if au < p_len { px[au] = ax_a[k]; py[au] = ay_a[k]; pz[au] = az_a[k] }
                 }
+                if pb_m[k] != 0.0f32 {
+                    let bu = g_bi[k].to_u64()
+                    if bu < p_len { px[bu] = bx_a[k]; py[bu] = by_a[k]; pz[bu] = bz_a[k] }
+                }
+                if solved < 0xFFFFFFFFFFFFFFFFu64 { solved = solved + 1u64 }
             }
         }
         ci = ci + 8u64
@@ -458,8 +481,8 @@ pub fn cloth_xpbd_solve_color_x8(
         let au = ca[ci].to_u64()
         let bu = cb[ci].to_u64()
         if au < p_len && bu < p_len && au != bu {
-            let wa = inv_mass[au]
-            let wb = inv_mass[bu]
+            let wa = c_wa[ci]
+            let wb = c_wb[ci]
             let rest_l = c_rest[ci]
             let comp = c_comp[ci]
             let lam = c_lam[ci]
@@ -478,7 +501,7 @@ pub fn cloth_xpbd_solve_color_x8(
                     let nz = if d2 > 1e-12f32 { dz / dist } else { 0.0f32 }
                     let alpha_t = if comp > 0.0f32 { comp * inv_dt2 } else { 0.0f32 }
                     let denom = wa + wb + alpha_t
-                    if std.f32.is_finite(denom) && denom > 1e-12f32 {
+                    if std.f32.is_finite(alpha_t) && std.f32.is_finite(denom) && denom > 1e-12f32 {
                         let dlam = (-(dist - rest_l) - alpha_t * lam) / denom
                         let new_lam = lam + dlam
                         if std.f32.is_finite(dlam) && std.f32.is_finite(new_lam) {
@@ -511,7 +534,26 @@ pub fn cloth_xpbd_solve_color_x8(
     solved
 }
 
-priv fn cloth_xpbd_solve_dihedral_bend(
+priv fn cloth_quad_dihedral_angle(pos: [math.Vec3], i0: u32, i1: u32, i2: u32, i3: u32) -> f32 {
+    let n = pos.len()
+    let a0 = i0.to_u64(); let a1 = i1.to_u64(); let a2 = i2.to_u64(); let a3 = i3.to_u64()
+    if a0 >= n || a1 >= n || a2 >= n || a3 >= n { return 3.14159265f32 }
+    let p0 = pos[a0]
+    let p1 = pos[a1].sub(p0)
+    let p2 = pos[a2].sub(p0)
+    let p3 = pos[a3].sub(p0)
+    let c1 = p1.cross(p2)
+    let c2 = p1.cross(p3)
+    let l1 = c1.length()
+    let l2 = c2.length()
+    if !std.f32.is_finite(l1) || !std.f32.is_finite(l2) || l1 <= 1e-6f32 || l2 <= 1e-6f32 {
+        return 3.14159265f32
+    }
+    let d = std.f32.clamp(c1.scale(1.0f32 / l1).dot(c2.scale(1.0f32 / l2)), -1.0f32, 1.0f32)
+    std.f32.acos(d)
+}
+
+pub fn cloth_xpbd_solve_dihedral_bend(
     mut px: [f32],
     mut py: [f32],
     mut pz: [f32],
@@ -556,10 +598,14 @@ priv fn cloth_xpbd_solve_dihedral_bend(
         let alpha_t = comp * inv_dt2
         let denom = sum_w + alpha_t * sin_sq
         if !std.f32.is_finite(denom) || denom <= 1e-10f32 { continue }
+        let sin_t = std.f32.sqrt(sin_sq)
         let err = std.f32.acos(d) - q.rest_angle
-        let s = -std.f32.sqrt(sin_sq) * (err + alpha_t * lambdas[qi]) / denom
+        let s = -sin_t * (err + alpha_t * lambdas[qi]) / denom
         if !std.f32.is_finite(s) { continue }
-        lambdas[qi] = lambdas[qi] + s
+        let dlam = s * sin_t
+        if std.f32.is_finite(dlam) {
+            lambdas[qi] = lambdas[qi] + dlam
+        }
         if w0 > 0.0f32 {
             let np0 = math.Vec3.new(px[i0], py[i0], pz[i0]).add(q0.scale(w0 * s))
             if np0.is_finite() { px[i0] = np0.x; py[i0] = np0.y; pz[i0] = np0.z }
@@ -579,10 +625,22 @@ priv fn cloth_xpbd_solve_dihedral_bend(
     }
 }
 
+priv fn cloth_sync_constraint_weights(mut c: Cloth3D) {
+    let cn = std.num.min(c.ca.len(), std.num.min(c.cb.len(), std.num.min(c.c_wa.len(), c.c_wb.len())))
+    let pn = c.inv_mass.len()
+    for i in 0..cn {
+        let a = c.ca[i].to_u64()
+        let b = c.cb[i].to_u64()
+        c.c_wa[i] = if a < pn { c.inv_mass[a] } else { 0.0f32 }
+        c.c_wb[i] = if b < pn { c.inv_mass[b] } else { 0.0f32 }
+    }
+}
+
 priv fn cloth_build_colored_soa(
     n_particles: u64,
+    inv_mass: [f32],
     constraints: [ClothConstraint3D],
-) -> (Vec<u32>, Vec<u32>, Vec<f32>, Vec<f32>, Vec<f32>, [u32; 16], [u32; 16]) {
+) -> (Vec<u32>, Vec<u32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, [u32; 16], [u32; 16]) {
     let cn = constraints.len()
     let used: Vec<u32> = Vec.filled(n_particles, 0u32)
     let c_col: Vec<u8> = Vec.filled(cn, 0u8)
@@ -620,16 +678,22 @@ priv fn cloth_build_colored_soa(
     let c_rest: Vec<f32> = Vec.filled(cn, 0.0f32)
     let c_comp: Vec<f32> = Vec.filled(cn, 0.0f32)
     let c_lam: Vec<f32> = Vec.filled(cn, 0.0f32)
+    let c_wa: Vec<f32> = Vec.filled(cn, 0.0f32)
+    let c_wb: Vec<f32> = Vec.filled(cn, 0.0f32)
     for i in 0..cn {
         let col = c_col[i].to_u64()
         let dst = cursor[col]
         cursor[col] = dst + 1u64
-        ca[dst] = constraints[i].a
-        cb[dst] = constraints[i].b
+        let a = constraints[i].a
+        let b = constraints[i].b
+        ca[dst] = a
+        cb[dst] = b
         c_rest[dst] = constraints[i].rest_len
         c_comp[dst] = constraints[i].compliance
+        c_wa[dst] = if a.to_u64() < inv_mass.len() { inv_mass[a.to_u64()] } else { 0.0f32 }
+        c_wb[dst] = if b.to_u64() < inv_mass.len() { inv_mass[b.to_u64()] } else { 0.0f32 }
     }
-    (ca, cb, c_rest, c_comp, c_lam, col_start, col_cnts)
+    (ca, cb, c_rest, c_comp, c_lam, c_wa, c_wb, col_start, col_cnts)
 }
 
 // ============================================================================
@@ -748,7 +812,7 @@ pub fn Cloth3D.grid(
     for i in 0..n {
         px.push(pos[i].x); py.push(pos[i].y); pz.push(pos[i].z)
     }
-    let (ca, cb, c_rest, c_comp, c_lam, color_start, color_count) = cloth_build_colored_soa(n, constraints)
+    let (ca, cb, c_rest, c_comp, c_lam, c_wa, c_wb, color_start, color_count) = cloth_build_colored_soa(n, inv_mass, constraints)
     let bend_quads: Vec<ClothBendQuad3D> = Vec.with_capacity((cols - 1u32).to_u64() * (rows - 1u32).to_u64() * 3u64)
     let ru = rows.to_u64()
     for r in 0..(ru - 1u64) {
@@ -758,16 +822,16 @@ pub fn Cloth3D.grid(
             let i01 = ((r + 1u64) * cu + c).to_u32()
             let i11 = ((r + 1u64) * cu + c + 1u64).to_u32()
             // Shared diagonal edge (i10, i01) inside each grid cell.
-            bend_quads.push(ClothBendQuad3D { i0: i10, i1: i01, i2: i00, i3: i11, rest_angle: 0.0f32, compliance: 0.0f32 })
+            bend_quads.push(ClothBendQuad3D { i0: i10, i1: i01, i2: i00, i3: i11, rest_angle: cloth_quad_dihedral_angle(pos, i10, i01, i00, i11), compliance: 0.0f32 })
             // Shared horizontal edge with cell below.
             if r + 2u64 < ru {
                 let i12 = ((r + 2u64) * cu + c).to_u32()
-                bend_quads.push(ClothBendQuad3D { i0: i01, i1: i11, i2: i10, i3: i12, rest_angle: 0.0f32, compliance: 0.0f32 })
+                bend_quads.push(ClothBendQuad3D { i0: i01, i1: i11, i2: i10, i3: i12, rest_angle: cloth_quad_dihedral_angle(pos, i01, i11, i10, i12), compliance: 0.0f32 })
             }
             // Shared vertical edge with cell to the right.
             if c + 2u64 < cu {
                 let i20 = (r * cu + c + 2u64).to_u32()
-                bend_quads.push(ClothBendQuad3D { i0: i10, i1: i11, i2: i01, i3: i20, rest_angle: 0.0f32, compliance: 0.0f32 })
+                bend_quads.push(ClothBendQuad3D { i0: i10, i1: i11, i2: i01, i3: i20, rest_angle: cloth_quad_dihedral_angle(pos, i10, i11, i01, i20), compliance: 0.0f32 })
             }
         }
     }
@@ -796,6 +860,8 @@ pub fn Cloth3D.grid(
         c_rest,
         c_comp,
         c_lam,
+        c_wa,
+        c_wb,
         color_start,
         color_count,
         bend_quads,
@@ -855,7 +921,7 @@ pub fn Cloth3D.rope(
     for i in 0..n {
         px.push(pos[i].x); py.push(pos[i].y); pz.push(pos[i].z)
     }
-    let (ca, cb, c_rest, c_comp, c_lam, color_start, color_count) = cloth_build_colored_soa(n, constraints)
+    let (ca, cb, c_rest, c_comp, c_lam, c_wa, c_wb, color_start, color_count) = cloth_build_colored_soa(n, inv_mass, constraints)
     Cloth3D {
         pos,
         prev_pos,
@@ -879,6 +945,8 @@ pub fn Cloth3D.rope(
         c_rest,
         c_comp,
         c_lam,
+        c_wa,
+        c_wb,
         color_start,
         color_count,
         bend_quads: [],
@@ -891,32 +959,66 @@ pub fn Cloth3D.pin(mut c: Cloth3D, idx: u64) -> bool {
     if idx >= c.inv_mass.len() { return false }
     c.inv_mass[idx] = 0.0f32
     c.vel[idx] = math.Vec3.ZERO
+    cloth_sync_constraint_weights(mut c)
     true
 }
 
 pub fn Cloth3D.unpin(mut c: Cloth3D, idx: u64, mass: f32) -> bool {
     if idx >= c.inv_mass.len() || !std.f32.is_finite(mass) || mass < 1e-3f32 || mass > 1e6f32 { return false }
     c.inv_mass[idx] = 1.0f32 / mass
+    let p_u = idx.to_u32()
+    let keep = 0u64
+    for i in 0..c.body_pins.len() {
+        if c.body_pins[i].particle != p_u {
+            if keep != i { c.body_pins[keep] = c.body_pins[i] }
+            keep = keep + 1u64
+        }
+    }
+    while c.body_pins.len() > keep {
+        try {
+            let _ = c.body_pins.pop()?
+        } catch {
+            std.NotFound { .. } => { break }
+        }
+    }
+    cloth_sync_constraint_weights(mut c)
     true
 }
 
 pub fn Cloth3D.pin_top_row(mut c: Cloth3D) {
     for x in 0..c.cols.to_u64() {
-        let _ = c.pin(x)
+        if x < c.inv_mass.len() {
+            c.inv_mass[x] = 0.0f32
+            c.vel[x] = math.Vec3.ZERO
+        }
     }
+    cloth_sync_constraint_weights(mut c)
 }
 
 pub fn Cloth3D.pin_corners(mut c: Cloth3D) {
     if c.cols == 0u32 { return }
-    let _ = c.pin(0u64)
-    let _ = c.pin((c.cols - 1u32).to_u64())
+    let i1 = (c.cols - 1u32).to_u64()
+    if 0u64 < c.inv_mass.len() {
+        c.inv_mass[0u64] = 0.0f32
+        c.vel[0u64] = math.Vec3.ZERO
+    }
+    if i1 < c.inv_mass.len() {
+        c.inv_mass[i1] = 0.0f32
+        c.vel[i1] = math.Vec3.ZERO
+    }
+    cloth_sync_constraint_weights(mut c)
 }
 
 pub fn Cloth3D.pin_left_edge(mut c: Cloth3D) {
     let cu = c.cols.to_u64()
     for r in 0..c.rows.to_u64() {
-        let _ = c.pin(r * cu)
+        let idx = r * cu
+        if idx < c.inv_mass.len() {
+            c.inv_mass[idx] = 0.0f32
+            c.vel[idx] = math.Vec3.ZERO
+        }
     }
+    cloth_sync_constraint_weights(mut c)
 }
 
 pub fn Cloth3D.set_pinned_pos(mut c: Cloth3D, idx: u64, p: math.Vec3) -> bool {
@@ -1360,7 +1462,7 @@ priv fn cloth_step_inner_ex(
                     let cnt = c.color_count[col].to_u64()
                     if cnt > 0u64 {
                         let _ = cloth_xpbd_solve_color_x8(
-                            mut c.px, mut c.py, mut c.pz, c.inv_mass,
+                            mut c.px, mut c.py, mut c.pz, c.c_wa, c.c_wb,
                             c.ca, c.cb, c.c_rest, c.c_comp, mut c.c_lam,
                             c.color_start[col].to_u64(), cnt, inv_dt2,
                         )
@@ -1368,18 +1470,21 @@ priv fn cloth_step_inner_ex(
                 }
                 let ov_cnt = c.color_count[CLOTH_OVERFLOW_COLOR].to_u64()
                 if ov_cnt > 0u64 {
-                    let _ = cloth_xpbd_solve_color_x8(
-                        mut c.px, mut c.py, mut c.pz, c.inv_mass,
-                        c.ca, c.cb, c.c_rest, c.c_comp, mut c.c_lam,
-                        c.color_start[CLOTH_OVERFLOW_COLOR].to_u64(), ov_cnt, inv_dt2,
-                    )
+                    let ov_start = c.color_start[CLOTH_OVERFLOW_COLOR].to_u64()
+                    for oi in 0..ov_cnt {
+                        let _ = cloth_xpbd_solve_color_x8(
+                            mut c.px, mut c.py, mut c.pz, c.c_wa, c.c_wb,
+                            c.ca, c.cb, c.c_rest, c.c_comp, mut c.c_lam,
+                            ov_start + oi, 1u64, inv_dt2,
+                        )
+                    }
                 }
-                if use_dihedral {
-                    cloth_xpbd_solve_dihedral_bend(
-                        mut c.px, mut c.py, mut c.pz, c.inv_mass,
-                        c.bend_quads, mut c.bend_lambdas, cfg.dihedral_bend_compliance, inv_dt2,
-                    )
-                }
+            }
+            if use_dihedral {
+                cloth_xpbd_solve_dihedral_bend(
+                    mut c.px, mut c.py, mut c.pz, c.inv_mass,
+                    c.bend_quads, mut c.bend_lambdas, cfg.dihedral_bend_compliance, inv_dt2,
+                )
             }
             for i in 0..pn {
                 c.pos[i] = math.Vec3.new(c.px[i], c.py[i], c.pz[i])
