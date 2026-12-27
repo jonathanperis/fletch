@@ -3651,10 +3651,12 @@ test "M23 PhysicsWorld2D kinematics, elastic collision conservation, stacking, f
     let b1_def = Body2DDef.box_dyn(math.Vec2.new(100.0f32, 155.0f32), 10.0f32, 10.0f32, 1.0f32)
     b1_def.restitution = 0.0f32
     b1_def.friction = 0.8f32
+    b1_def.fixed_rotation = true
     b1_def.vel = math.Vec2.new(60.0f32, 0.0f32)
     let b2_def = Body2DDef.box_dyn(math.Vec2.new(100.0f32, 130.0f32), 10.0f32, 10.0f32, 1.0f32)
     b2_def.restitution = 0.0f32
     b2_def.friction = 0.8f32
+    b2_def.fixed_rotation = true
     let b1 = ws.add_body(b1_def)
     let b2 = ws.add_body(b2_def)
     for _i in 0..120u64 { let _ = ws.step(0.016f32) }
@@ -17028,4 +17030,306 @@ test "R25-BatchB Axis2 recycling, step_islands zero-alloc+warm-start+kinematic+s
     ]
     let .Some((sep_l, d_l, _, _, _)) = gjk_distance_desc(.Hull, math.Vec3.ZERO, math.Quat.IDENTITY, line_a, .Hull, math.Vec3.new(5.0f32, 0.0f32, 0.0f32), math.Quat.IDENTITY, line_a) else { assert false; return }
     assert sep_l && std.f32.abs(d_l - 2.0f32) < 1e-3f32
+}
+
+// ---------------------------------------------------------------------------
+// M91A: 3-DOF Rigid Bodies, 2-Pt Clipped Manifolds, DynamicBvh2D, QuadBvh2D,
+// 8-Wide SIMD Soft Step TGS, Warm-Start, Recycling & Sleep Islands
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn m91a_step_zero_alloc_128(mut w: PhysicsWorld2D, mut bp: BroadphaseScratch2D) -> u32 {
+    let total = 0u32
+    for _i in 0..20u64 {
+        let st = w.step_broadphase(1.0f32 / 60.0f32, mut bp)
+        total = total + st.contact_count
+    }
+    total
+}
+
+test "M91A 3-DOF rigid bodies, rotational inertia, 2-point clipped manifolds, torque, all 5 shapes incl Compound2D" {
+    // 1. Exact analytic angular impulse check on a 2x1 box (hw=1, hh=0.5, m=2 => I = m*(hw^2+hh^2)/3 = 2.5/3).
+    let wi = PhysicsWorld2D.with_capacity(math.Vec2.ZERO, 8u64, 16u64)
+    let box_id = wi.add_body(Body2DDef.box_dyn(math.Vec2.ZERO, 1.0f32, 0.5f32, 2.0f32))
+    assert wi.apply_impulse_at_point(box_id, math.Vec2.new(0.0f32, 1.0f32), math.Vec2.new(1.0f32, 0.0f32))
+    let .Some(bx) = wi.get_body(box_id) else { assert false; return }
+    let expected_i = 2.0f32 * (1.0f32 + 0.25f32) / 3.0f32
+    assert approx_eq(bx.vel.y, 0.5f32, 1e-4f32)
+    assert approx_eq(bx.ang_vel, 1.0f32 / expected_i, 1e-4f32)
+    assert wi.apply_torque(box_id, 2.0f32)
+    let _ = wi.step(0.1f32)
+    let .Some(bx2) = wi.get_body(box_id) else { assert false; return }
+    assert bx2.angle > 0.05f32 && bx2.ang_vel > 1.0f32 / expected_i
+
+    // 2. 16-box tall stack stays flat and upright under 2-point clipped manifolds + Soft Step TGS + warm-start.
+    let ws = PhysicsWorld2D.with_capacity(math.Vec2.new(0.0f32, 9.81f32), 32u64, 256u64)
+    ws.solver_iterations = 8u32
+    let _ = ws.add_body(Body2DDef.static_box(math.Vec2.new(0.0f32, 0.5f32), 10.0f32, 0.5f32))
+    let ids: Vec<Body2DId> = Vec.with_capacity(16u64)
+    for i in 0..16u64 {
+        let def = Body2DDef.box_dyn(math.Vec2.new(0.0f32, -0.5f32 - i.to_f32() * 1.0f32), 0.5f32, 0.5f32, 1.0f32)
+        def.restitution = 0.0f32
+        def.friction = 0.7f32
+        ids.push(ws.add_body(def))
+    }
+    for _f in 0..240u64 { let _ = ws.step(1.0f32 / 60.0f32) }
+    let .Some(top) = ws.get_body(ids[15u64]) else { assert false; return }
+    assert std.f32.abs(top.pos.x) < 0.25f32
+    assert top.pos.y < -15.0f32 && top.pos.y > -15.9f32
+    assert std.f32.abs(top.angle) < 0.08f32
+
+    // 3. Overhanging box tips over past edge center-of-mass (proving real 3-DOF angular torque from contact points).
+    let wt = PhysicsWorld2D.with_capacity(math.Vec2.new(0.0f32, 9.81f32), 8u64, 32u64)
+    let _ = wt.add_body(Body2DDef.static_box(math.Vec2.new(-2.0f32, 0.5f32), 2.0f32, 0.5f32))
+    let tip_d = Body2DDef.box_dyn(math.Vec2.new(0.45f32, -0.35f32), 0.8f32, 0.35f32, 1.0f32)
+    tip_d.restitution = 0.0f32
+    tip_d.friction = 0.8f32
+    let tip_id = wt.add_body(tip_d)
+    for _f in 0..90u64 { let _ = wt.step(1.0f32 / 60.0f32) }
+    let .Some(tip_b) = wt.get_body(tip_id) else { assert false; return }
+    assert tip_b.angle > 0.2f32 && tip_b.pos.y > -0.2f32
+
+    // 4. Static friction holds a box on a 25-degree slope (mu=0.8 > tan(25°)=0.466) with negligible creep.
+    let wsl = PhysicsWorld2D.with_capacity(math.Vec2.new(0.0f32, 9.81f32), 8u64, 32u64)
+    let slope_ang = 0.4363323f32 // 25 degrees
+    let ramp = Body2DDef.static_box(math.Vec2.ZERO, 8.0f32, 0.5f32).with_angle(slope_ang)
+    ramp.friction = 0.85f32
+    let _ = wsl.add_body(ramp)
+    let nx = std.f32.sin(slope_ang)
+    let ny = -std.f32.cos(slope_ang)
+    let crate_d = Body2DDef.box_dyn(math.Vec2.new(nx * 0.9f32, ny * 0.9f32), 0.4f32, 0.4f32, 1.0f32).with_angle(slope_ang)
+    crate_d.restitution = 0.0f32
+    crate_d.friction = 0.85f32
+    let crate_id = wsl.add_body(crate_d)
+    for _f in 0..180u64 { let _ = wsl.step(1.0f32 / 60.0f32) }
+    let .Some(cr) = wsl.get_body(crate_id) else { assert false; return }
+    assert std.f32.abs(cr.pos.x - nx * 0.9f32) < 0.08f32
+
+    // 5. All 5 shapes (Circle, Box, Capsule, ConvexPoly2D, Compound2D) collide & stack on static floor + CollisionWorld2D Compound2D.
+    let wa = PhysicsWorld2D.with_capacity(math.Vec2.new(0.0f32, 9.81f32), 16u64, 128u64)
+    let _ = wa.add_body(Body2DDef.static_box(math.Vec2.new(0.0f32, 0.5f32), 12.0f32, 0.5f32))
+    let .Some(hex) = ConvexPoly2D.regular(6u32, 0.5f32, 0.05f32) else { assert false; return }
+    let pid = wa.register_poly(move hex)
+    let comp = CompoundShape2D.new()
+    comp.add_circle(math.Vec2.new(-0.6f32, 0.0f32), 0.35f32, 1.0f32)
+    comp.add_circle(math.Vec2.new(0.6f32, 0.0f32), 0.35f32, 1.0f32)
+    comp.add_box(math.Vec2.ZERO, 0.0f32, 0.6f32, 0.12f32, 1.0f32)
+    let cid = wa.register_compound(move comp)
+    let id_cap = wa.add_body(Body2DDef.capsule_dyn(math.Vec2.new(-3.0f32, -1.5f32), 0.3f32, 0.4f32, 1.0f32))
+    let id_ply = wa.add_body(Body2DDef.poly_dyn(math.Vec2.new(0.0f32, -1.5f32), pid, 1.0f32))
+    let id_cmp = wa.add_body(Body2DDef.compound_dyn(math.Vec2.new(3.0f32, -1.5f32), cid, 2.0f32))
+    assert !wa.unregister_poly(pid) && !wa.unregister_compound(cid)
+    for _f in 0..120u64 { let _ = wa.step(1.0f32 / 60.0f32) }
+    let .Some(bc) = wa.get_body(id_cap) else { assert false; return }
+    let .Some(bp) = wa.get_body(id_ply) else { assert false; return }
+    let .Some(bm) = wa.get_body(id_cmp) else { assert false; return }
+    // Vertical capsule may stand (-0.7) or tip onto its side (-0.3) without sinking through y=0.
+    assert bc.pos.y <= -0.25f32 && bc.pos.y >= -0.8f32 && bc.vel.length_sq() < 0.5f32
+    assert bp.pos.y < -0.35f32 && bp.pos.y > -0.8f32
+    assert bm.pos.y < -0.25f32 && bm.pos.y > -0.6f32
+
+    // CollisionWorld2D Compound2D ray/point/project/sweep/unregister guard.
+    let cw = CollisionWorld2D.new(16u64)
+    let cw_comp = CompoundShape2D.new()
+    cw_comp.add_box(math.Vec2.new(-1.0f32, 0.0f32), 0.0f32, 0.5f32, 0.5f32, 1.0f32)
+    cw_comp.add_circle(math.Vec2.new(1.0f32, 0.0f32), 0.5f32, 1.0f32)
+    let cw_cid = cw.register_compound(move cw_comp)
+    let cw_col = cw.spawn(Collider2DDef.static_compound(math.Vec2.ZERO, cw_cid))
+    assert cw.is_compound_valid(cw_cid) && !cw.unregister_compound(cw_cid)
+    cw.sync_broadphase()
+    let tr_c = cw.trace_ray(math.Vec2.new(4.0f32, 0.0f32), math.Vec2.new(-1.0f32, 0.0f32), 10.0f32, QueryFilter2D.default())
+    assert tr_c.hit && tr_c.collider == cw_col && approx_eq(tr_c.point.x, 1.5f32, 0.02f32)
+    let (mask_c, _, hit_c) = cw.point_contents(math.Vec2.new(-1.0f32, 0.0f32))
+    assert (mask_c & CONTENTS_SOLID) != 0u32 && hit_c == cw_col
+    assert cw.despawn(cw_col) && cw.unregister_compound(cw_cid)
+}
+
+test "M91A 3-tree DynamicBvh2D & QuadBvh2D SIMD parity, ContactManifoldCache2D warm-start, 8-wide TGS, and Island2D sleep" {
+    // 1. DynamicBvh2D insert/move/remove/validate + QuadBvh2D AABB/ray parity vs brute force.
+    let db = DynamicBvh2D.new(64u64)
+    let qb = QuadBvh2D.new(64u64)
+    let pids: Vec<u32> = Vec.with_capacity(64u64)
+    let bmin_x: Vec<f32> = Vec.with_capacity(64u64)
+    let bmin_y: Vec<f32> = Vec.with_capacity(64u64)
+    let bmax_x: Vec<f32> = Vec.with_capacity(64u64)
+    let bmax_y: Vec<f32> = Vec.with_capacity(64u64)
+    for i in 0..64u64 {
+        let x = ((i % 8u64).to_f32()) * 3.0f32
+        let y = ((i / 8u64).to_f32()) * 3.0f32
+        pids.push(db.insert_proxy(x, y, x + 1.0f32, y + 1.0f32, i.to_u32()))
+        bmin_x.push(x); bmin_y.push(y); bmax_x.push(x + 1.0f32); bmax_y.push(y + 1.0f32)
+        qb.items.push(QuadBvhItem2D { min_x: x, min_y: y, max_x: x + 1.0f32, max_y: y + 1.0f32, slot: i.to_u32() })
+    }
+    assert db.validate() && db.leaf_count() == 64u64
+    qb.rebuild_from_items()
+    let out_d: [u32; 64] = [0u32; 64]
+    let out_q: [u32; 64] = [0u32; 64]
+    let nd = dyn_bvh2d_query_aabb(db.nodes, db.root, 2.5f32, 2.5f32, 10.5f32, 10.5f32, mut out_d)
+    let nq = quad_bvh2d_query_aabb(qb.nodes, qb.root, 2.5f32, 2.5f32, 10.5f32, 10.5f32, mut out_q)
+    let nb = 0u64
+    for i in 0..64u64 {
+        if bmax_x[i] >= 2.5f32 && bmin_x[i] <= 10.5f32 && bmax_y[i] >= 2.5f32 && bmin_y[i] <= 10.5f32 { nb = nb + 1u64 }
+    }
+    assert nd == nb && nq == nb
+    let rd = dyn_bvh2d_query_ray(db.nodes, db.root, -1.0f32, 0.5f32, 1.0f32, 0.0f32, 30.0f32, mut out_d)
+    let rq = quad_bvh2d_query_ray(qb.nodes, qb.root, -1.0f32, 0.5f32, 1.0f32, 0.0f32, 30.0f32, mut out_q)
+    assert rd == 8u64 && rq == 8u64
+    // Tiny displacement stays inside fat AABB (returns false).
+    assert !db.move_proxy(pids[0u64], 0.02f32, 0.02f32, 1.02f32, 1.02f32, 0.02f32, 0.02f32)
+    assert db.move_proxy(pids[0u64], 50.0f32, 50.0f32, 51.0f32, 51.0f32, 10.0f32, 10.0f32)
+    assert db.validate()
+    db.remove_proxy(pids[10u64])
+    assert db.validate() && db.leaf_count() == 63u64
+
+    // 2. ContactManifoldCache2D store + feature_id lookup + physics2d_recycle_contacts_x8.
+    let cache = ContactManifoldCache2D.new(64u64)
+    cache.store_point(42u64, 1u32, 1u32, 0x00010200u32, math.Vec2.new(0.25f32, 0.5f32), 7.5f32, -1.25f32)
+    cache.advance_stamp()
+    let (chit, cjn, cjt) = cache.lookup_point(42u64, 1u32, 1u32, 0x00010200u32, math.Vec2.new(9.0f32, 9.0f32))
+    assert chit && approx_eq(cjn, 7.5f32, 1e-4f32) && approx_eq(cjt, -1.25f32, 1e-4f32)
+    let ax: [f32; 8] = [0.0f32; 8]; let ay: [f32; 8] = [0.0f32; 8]; let aa: [f32; 8] = [0.0f32; 8]
+    let cax: [f32; 8] = [0.001f32; 8]; let cay: [f32; 8] = [0.0f32; 8]; let caa: [f32; 8] = [0.001f32; 8]
+    cax[3u64] = 0.2f32 // drifted pair
+    let rfl: [u32; 8] = [0u32; 8]
+    let rout: [u8; 8] = [0u8; 8]
+    let nr = physics2d_recycle_contacts_x8(ax, ay, aa, ax, ay, aa, cax, cay, caa, ax, ay, aa, rfl, 8u64, 0.01f32, 0.01f32, mut rout)
+    assert nr == 7u64 && rout[3u64] == 0u8 && rout[0u64] == 1u8
+
+    // 3. 1,024 bodies settle to 1024/1024 sleeping (awake_count == 0), then wake cleanly on impulse & floor removal.
+    let wsl = PhysicsWorld2D.with_capacity(math.Vec2.new(0.0f32, 9.81f32), 1030u64, 4096u64)
+    let bp_sl = BroadphaseScratch2D.new(math.Vec2.new(-200.0f32, -50.0f32), 32u32, 16u32, 16.0f32, 1030u64, 4096u64)
+    let fl_id = wsl.add_body(Body2DDef.static_box(math.Vec2.new(0.0f32, 1.0f32), 1200.0f32, 1.0f32))
+    let first_id = Body2DId.NONE
+    for i in 0..1024u64 {
+        let px = -1024.0f32 + i.to_f32() * 2.0f32
+        let d = Body2DDef.box_dyn(math.Vec2.new(px, -0.5f32), 0.45f32, 0.45f32, 1.0f32)
+        d.restitution = 0.0f32
+        d.friction = 0.8f32
+        let bid = wsl.add_body(d)
+        if i == 0u64 { first_id = bid }
+    }
+    for _f in 0..80u64 { let _ = wsl.step_broadphase(1.0f32 / 60.0f32, mut bp_sl) }
+    assert wsl.awake_count() == 0u64
+    let st_sleep = wsl.step_broadphase(1.0f32 / 60.0f32, mut bp_sl)
+    assert st_sleep.active_count == 0u32 && st_sleep.contact_count == 0u32
+    assert wsl.apply_impulse(first_id, math.Vec2.new(0.0f32, -2.0f32))
+    assert wsl.awake_count() == 1u64
+    assert wsl.remove_body(fl_id)
+    assert wsl.awake_count() == 1024u64
+
+    // 4. Zero-alloc steady-state step on 128 mixed 3-DOF bodies.
+    let wz = PhysicsWorld2D.with_capacity(math.Vec2.new(0.0f32, 9.81f32), 140u64, 1024u64)
+    let bp_z = BroadphaseScratch2D.new(math.Vec2.new(-20.0f32, -40.0f32), 32u32, 16u32, 4.0f32, 140u64, 2048u64)
+    let _ = wz.add_body(Body2DDef.static_box(math.Vec2.new(0.0f32, 1.0f32), 30.0f32, 1.0f32))
+    for i in 0..128u64 {
+        let px = -14.0f32 + (i % 16u64).to_f32() * 1.8f32
+        let py = -1.0f32 - (i / 16u64).to_f32() * 1.8f32
+        let d = if (i % 2u64) == 0u64 {
+            Body2DDef.box_dyn(math.Vec2.new(px, py), 0.45f32, 0.45f32, 1.0f32)
+        } else {
+            Body2DDef.circle(math.Vec2.new(px, py), 0.45f32, 1.0f32)
+        }
+        let _ = wz.add_body(d)
+    }
+    let _ = wz.step_broadphase(1.0f32 / 60.0f32, mut bp_z)
+    let _ = m91a_step_zero_alloc_128(mut wz, mut bp_z)
+
+    // 5. PhysicsWorld2D.step (default 3-tree DynamicBvh2D) matches step_brute bit-for-bit.
+    let wp_bvh = PhysicsWorld2D.with_capacity(math.Vec2.new(0.0f32, 9.81f32), 40u64, 256u64)
+    let wp_bru = PhysicsWorld2D.with_capacity(math.Vec2.new(0.0f32, 9.81f32), 40u64, 256u64)
+    let _ = wp_bvh.add_body(Body2DDef.static_box(math.Vec2.new(0.0f32, 2.0f32), 20.0f32, 1.0f32))
+    let _ = wp_bru.add_body(Body2DDef.static_box(math.Vec2.new(0.0f32, 2.0f32), 20.0f32, 1.0f32))
+    let ids_bvh: Vec<Body2DId> = Vec.with_capacity(24u64)
+    let ids_bru: Vec<Body2DId> = Vec.with_capacity(24u64)
+    for i in 0..24u64 {
+        let px = -6.0f32 + (i % 6u64).to_f32() * 2.3f32
+        let py = -1.0f32 - (i / 6u64).to_f32() * 1.4f32
+        let ang = (i.to_f32() - 12.0f32) * 0.08f32
+        let d = if (i % 3u64) == 0u64 {
+            Body2DDef.box_dyn(math.Vec2.new(px, py), 0.4f32, 0.35f32, 1.0f32).with_angle(ang)
+        } else if (i % 3u64) == 1u64 {
+            Body2DDef.capsule_dyn(math.Vec2.new(px, py), 0.25f32, 0.3f32, 1.0f32).with_angle(ang)
+        } else {
+            Body2DDef.circle(math.Vec2.new(px, py), 0.35f32, 1.0f32)
+        }
+        ids_bvh.push(wp_bvh.add_body(d))
+        ids_bru.push(wp_bru.add_body(d))
+    }
+    for _f in 0..40u64 {
+        let s1 = wp_bvh.step(1.0f32 / 60.0f32)
+        let s2 = wp_bru.step_brute(1.0f32 / 60.0f32)
+        assert s1.active_count == s2.active_count && s1.contact_count == s2.contact_count && s1.sensor_count == s2.sensor_count
+    }
+    for i in 0..24u64 {
+        let .Some(b1) = wp_bvh.get_body(ids_bvh[i]) else { assert false; return }
+        let .Some(b2) = wp_bru.get_body(ids_bru[i]) else { assert false; return }
+        assert b1.pos.x == b2.pos.x && b1.pos.y == b2.pos.y && b1.angle == b2.angle
+        assert b1.vel.x == b2.vel.x && b1.vel.y == b2.vel.y && b1.ang_vel == b2.ang_vel
+    }
+    assert wp_bvh.query_point(math.Vec2.new(0.0f32, 2.0f32), 0xFFFFFFFFu32).is_some()
+    let rh = wp_bvh.raycast(math.Vec2.new(0.0f32, -10.0f32), math.Vec2.new(0.0f32, 1.0f32), 20.0f32, 0xFFFFFFFFu32)
+    assert rh.hit
+    let ch = wp_bvh.circle_cast(math.Vec2.new(0.0f32, -10.0f32), math.Vec2.new(0.0f32, 1.0f32), 0.25f32, 20.0f32, 0xFFFFFFFFu32)
+    assert ch.hit
+}
+
+test "property: M91A 3-DOF PhysicsWorld2D, DynamicBvh2D, and QuadBvh2D stay finite, bounded, and match brute force" (seed: u64, mut random: std.Tape) {
+    let _seed = seed
+    let db = DynamicBvh2D.new(32u64)
+    let qb = QuadBvh2D.new(32u64)
+    let n = 4u64 + random.pick(20u64)
+    let xs0: Vec<f32> = Vec.with_capacity(n)
+    let ys0: Vec<f32> = Vec.with_capacity(n)
+    let xs1: Vec<f32> = Vec.with_capacity(n)
+    let ys1: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let x0 = (random.pick(40u64).to_f32() - 20.0f32) * 0.5f32
+        let y0 = (random.pick(40u64).to_f32() - 20.0f32) * 0.5f32
+        let x1 = x0 + 0.5f32 + random.pick(10u64).to_f32() * 0.2f32
+        let y1 = y0 + 0.5f32 + random.pick(10u64).to_f32() * 0.2f32
+        let _ = db.insert_proxy(x0, y0, x1, y1, i.to_u32())
+        qb.items.push(QuadBvhItem2D { min_x: x0, min_y: y0, max_x: x1, max_y: y1, slot: i.to_u32() })
+        xs0.push(x0); ys0.push(y0); xs1.push(x1); ys1.push(y1)
+    }
+    assert db.validate()
+    qb.rebuild_from_items()
+    let qx0 = (random.pick(30u64).to_f32() - 15.0f32) * 0.5f32
+    let qy0 = (random.pick(30u64).to_f32() - 15.0f32) * 0.5f32
+    let qx1 = qx0 + 1.0f32 + random.pick(15u64).to_f32() * 0.3f32
+    let qy1 = qy0 + 1.0f32 + random.pick(15u64).to_f32() * 0.3f32
+    let out_d: [u32; 32] = [0u32; 32]
+    let out_q: [u32; 32] = [0u32; 32]
+    let nd = dyn_bvh2d_query_aabb(db.nodes, db.root, qx0, qy0, qx1, qy1, mut out_d)
+    let nq = quad_bvh2d_query_aabb(qb.nodes, qb.root, qx0, qy0, qx1, qy1, mut out_q)
+    let nb = 0u64
+    for i in 0..n {
+        if xs1[i] >= qx0 && xs0[i] <= qx1 && ys1[i] >= qy0 && ys0[i] <= qy1 {
+            nb = nb + 1u64
+            let found_d = for k in 0..nd { if out_d[k] == i.to_u32() { break true } } else { false }
+            let found_q = for k in 0..nq { if out_q[k] == i.to_u32() { break true } } else { false }
+            assert found_d && found_q
+        }
+    }
+    // DynamicBvh2D stores fat AABBs (superset candidate set); QuadBvh2D stores exact tight AABBs.
+    assert nd >= nb && nq == nb
+
+    let pw = PhysicsWorld2D.with_capacity(math.Vec2.new(0.0f32, 9.81f32), 24u64, 128u64)
+    let _ = pw.add_body(Body2DDef.static_box(math.Vec2.new(0.0f32, 6.0f32), 20.0f32, 1.0f32))
+    let nbodies = 2u64 + random.pick(6u64)
+    for k in 0..nbodies {
+        let px = (random.pick(16u64).to_f32() - 8.0f32) * 0.7f32
+        let py = -1.0f32 - k.to_f32() * 1.4f32
+        let ang = (random.pick(628u64).to_f32() - 314.0f32) * 0.01f32
+        let def = match k % 3u64 {
+            0u64 => Body2DDef.box_dyn(math.Vec2.new(px, py), 0.4f32, 0.3f32, 1.0f32).with_angle(ang),
+            1u64 => Body2DDef.capsule_dyn(math.Vec2.new(px, py), 0.25f32, 0.3f32, 1.0f32).with_angle(ang),
+            _ => Body2DDef.circle(math.Vec2.new(px, py), 0.35f32, 1.0f32),
+        }
+        let _ = pw.add_body(def)
+    }
+    for _s in 0..10u64 { let _ = pw.step(1.0f32 / 60.0f32) }
+    for i in 0..pw.bodies.len() {
+        let b = pw.bodies[i]
+        assert b.pos.is_finite() && b.vel.is_finite() && std.f32.is_finite(b.angle) && std.f32.is_finite(b.ang_vel)
+    }
 }
