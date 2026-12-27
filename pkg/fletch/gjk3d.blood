@@ -1932,6 +1932,132 @@ pub fn gauss_map_edges_build_minkowski(
     cba * dba < 0.0f32 && adc * bdc < 0.0f32 && cba * bdc > 0.0f32
 }
 
+/// Scratch-free 8-wide SIMD SAT fast-reject box-vs-hull narrowphase (`normal` points `box -> hull`).
+pub fn gjk_collide_box_hull_sat_reject(
+    pos_a: math.Vec3,
+    rot_a: math.Quat,
+    half_extents_a: math.Vec3,
+    hull_b: view ConvexHull3D,
+    pos_b: math.Vec3,
+    rot_b: math.Quat,
+) -> GjkContact3D {
+    if !hull_b.is_valid() || !pos_a.is_finite() || !pos_b.is_finite() || !valid_box_he(half_extents_a) {
+        return GjkContact3D.MISS
+    }
+    let qa = if rot_a.is_finite() { rot_a.normalize_or_identity() } else { math.Quat.IDENTITY }
+    let qb = if rot_b.is_finite() { rot_b.normalize_or_identity() } else { math.Quat.IDENTITY }
+    let q_b_inv = qb.conjugate()
+    let box_ax: [math.Vec3; 3] = [
+        qa.mul_vec3(math.Vec3.X),
+        qa.mul_vec3(math.Vec3.Y),
+        qa.mul_vec3(math.Vec3.Z),
+    ]
+    let he_arr: [f32; 3] = [half_extents_a.x, half_extents_a.y, half_extents_a.z]
+    let vn_b = hull_b.vertices.len()
+    let scale_ref = std.num.max(
+        1.0f32,
+        std.num.max(
+            hull_b.bound_radius,
+            std.num.max(pos_b.sub(pos_a).length(), std.num.max(half_extents_a.x, std.num.max(half_extents_a.y, half_extents_a.z))),
+        ),
+    )
+    let sep_eps = scale_ref * 1e-4f32
+    if hull_b.soa_vx.len() >= 8u64 && hull_b.soa_vy.len() == hull_b.soa_vx.len() && hull_b.soa_vz.len() == hull_b.soa_vx.len() {
+        for ai in 0..3u64 {
+            let ax_w = box_ax[ai]
+            let s_pos = wide_support_x8(hull_b.soa_vx, hull_b.soa_vy, hull_b.soa_vz, vn_b, q_b_inv.mul_vec3(ax_w.neg()))
+            if s_pos < vn_b {
+                let pb = pos_b.add(qb.mul_vec3(hull_b.vertices[s_pos]))
+                if pb.sub(pos_a).dot(ax_w) - he_arr[ai] > sep_eps { return GjkContact3D.MISS }
+            }
+            let s_neg = wide_support_x8(hull_b.soa_vx, hull_b.soa_vy, hull_b.soa_vz, vn_b, q_b_inv.mul_vec3(ax_w))
+            if s_neg < vn_b {
+                let pb = pos_b.add(qb.mul_vec3(hull_b.vertices[s_neg]))
+                if pos_a.sub(pb).dot(ax_w) - he_arr[ai] > sep_eps { return GjkContact3D.MISS }
+            }
+        }
+        for fi in 0..hull_b.face_normals.len() {
+            let n_w = qb.mul_vec3(hull_b.face_normals[fi])
+            let box_ext = std.f32.abs(n_w.dot(box_ax[0u64])) * he_arr[0u64]
+                + std.f32.abs(n_w.dot(box_ax[1u64])) * he_arr[1u64]
+                + std.f32.abs(n_w.dot(box_ax[2u64])) * he_arr[2u64]
+            if pos_a.sub(pos_b).dot(n_w) - box_ext - hull_b.face_offsets[fi] > sep_eps { return GjkContact3D.MISS }
+        }
+    }
+    let empty_v: [math.Vec3; 0] = []
+    gjk_epa_prims(
+        make_prim_box_f64(dv_from_v3(pos_a), qa, dv_from_v3(half_extents_a)),
+        empty_v,
+        make_prim_hull_f64(dv_from_v3(pos_b), qb),
+        hull_b.vertices,
+    )
+}
+
+/// Scratch-free 8-wide SIMD SAT fast-reject hull-hull narrowphase with inscribed-sphere early-out
+/// and exact `f64` GJK+EPA contact emission on overlaps or edge-separating pairs.
+pub fn gjk_collide_hulls_sat_reject(
+    hull_a: view ConvexHull3D,
+    pos_a: math.Vec3,
+    rot_a: math.Quat,
+    hull_b: view ConvexHull3D,
+    pos_b: math.Vec3,
+    rot_b: math.Quat,
+) -> GjkContact3D {
+    if !hull_a.is_valid() || !hull_b.is_valid() || !pos_a.is_finite() || !pos_b.is_finite() {
+        return GjkContact3D.MISS
+    }
+    let qa = if rot_a.is_finite() { rot_a.normalize_or_identity() } else { math.Quat.IDENTITY }
+    let qb = if rot_b.is_finite() { rot_b.normalize_or_identity() } else { math.Quat.IDENTITY }
+    let ca = pos_a.add(qa.mul_vec3(hull_a.centroid))
+    let cb = pos_b.add(qb.mul_vec3(hull_b.centroid))
+    let delta_c = cb.sub(ca)
+    let dist_sq = delta_c.length_sq()
+    let sum_br = hull_a.bound_radius + hull_b.bound_radius
+    let scale_ref = std.num.max(1.0f32, std.num.max(sum_br, delta_c.length()))
+    let sum_br_pad = sum_br + scale_ref * 1e-4f32
+    if std.f32.is_finite(dist_sq) && std.f32.is_finite(sum_br_pad) && dist_sq > sum_br_pad * sum_br_pad {
+        return GjkContact3D.MISS
+    }
+    let sum_ir = hull_a.inscribed_radius + hull_b.inscribed_radius
+    let skip_sep_axes = std.f32.is_finite(dist_sq) && sum_ir > 0.0f32 && dist_sq <= sum_ir * sum_ir * 0.99f32
+    if !skip_sep_axes
+        && hull_a.soa_vx.len() >= 8u64 && hull_a.soa_vy.len() == hull_a.soa_vx.len() && hull_a.soa_vz.len() == hull_a.soa_vx.len()
+        && hull_b.soa_vx.len() >= 8u64 && hull_b.soa_vy.len() == hull_b.soa_vx.len() && hull_b.soa_vz.len() == hull_b.soa_vx.len()
+    {
+        let q_b_inv = qb.conjugate()
+        let q_a_inv = qa.conjugate()
+        let vn_a = hull_a.vertices.len()
+        let vn_b = hull_b.vertices.len()
+        let b_in_a = q_a_inv.mul_vec3(pos_b.sub(pos_a))
+        let a_in_b = q_b_inv.mul_vec3(pos_a.sub(pos_b))
+        let sep_eps = scale_ref * 1e-4f32
+        for fi in 0..hull_a.face_normals.len() {
+            let n_l = hull_a.face_normals[fi]
+            let n_w = qa.mul_vec3(n_l)
+            let bi_sup = wide_support_x8(hull_b.soa_vx, hull_b.soa_vy, hull_b.soa_vz, vn_b, q_b_inv.mul_vec3(n_w.neg()))
+            if bi_sup < vn_b {
+                let pb_in_a = b_in_a.add(q_a_inv.mul_vec3(qb.mul_vec3(hull_b.vertices[bi_sup])))
+                if pb_in_a.dot(n_l) - hull_a.face_offsets[fi] > sep_eps { return GjkContact3D.MISS }
+            }
+        }
+        for fi in 0..hull_b.face_normals.len() {
+            let n_l = hull_b.face_normals[fi]
+            let n_w = qb.mul_vec3(n_l)
+            let ai_sup = wide_support_x8(hull_a.soa_vx, hull_a.soa_vy, hull_a.soa_vz, vn_a, q_a_inv.mul_vec3(n_w.neg()))
+            if ai_sup < vn_a {
+                let pa_in_b = a_in_b.add(q_b_inv.mul_vec3(qa.mul_vec3(hull_a.vertices[ai_sup])))
+                if pa_in_b.dot(n_l) - hull_b.face_offsets[fi] > sep_eps { return GjkContact3D.MISS }
+            }
+        }
+    }
+    gjk_epa_prims(
+        make_prim_hull_f64(dv_from_v3(pos_a), qa),
+        hull_a.vertices,
+        make_prim_hull_f64(dv_from_v3(pos_b), qb),
+        hull_b.vertices,
+    )
+}
+
 /// 8-wide SIMD SAT fast-reject box-vs-hull narrowphase (`normal` points `box -> hull`).
 pub fn gjk_collide_box_hull_sat(
     pos_a: math.Vec3,

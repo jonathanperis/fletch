@@ -15439,8 +15439,9 @@ test "M85A physics3d Baumgarte divisor, sleep skip, linearized AgX, F0 sky IBL a
     assert ws.island_count() == 1u32 && wb.island_count() == 1u32
     assert ws.contact_count() == 0u64 && wb.contact_count() == 0u64
 
-    // Projectile wakes entire sleeping stack on the same frame.
+    // Projectile closes its 0.10m gap on frame 1 (True Symplectic Euler) and wakes the entire sleeping stack on impact (frame 2).
     let proj = ws.spawn(Body3DDef { kind: .Dynamic, shape: .Sphere { radius: 0.35f32 }, pos: math.Vec3.new(-0.95f32, 1.5f32, 0.0f32), vel: math.Vec3.new(12.0f32, 0.0f32, 0.0f32), mass: 2.0f32, restitution: 0.2f32 })
+    let _ = ws.step(1.0f32 / 60.0f32, 8u32)
     let _ = ws.step(1.0f32 / 60.0f32, 8u32)
     let _ = proj
     for k in 0..2u64 {
@@ -15881,4 +15882,348 @@ test "M88 Cloth3D.set_particle_state and image_height_to_normal" {
     let rnm = image_height_to_normal(image.Image { w: 4u32, h: 4u32, pixels: ramp_px }, 1.5f32)
     // Interior rising slope (+X) points normal toward -X (r < 120)
     assert rnm.pixels[(1u64 * 4u64 + 1u64) * 4u64] < 120u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn m90a_step_zero_alloc(mut w: PhysicsWorld3D, dt: f32, iters: u32) -> Physics3DStats {
+    w.step(dt, iters)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn m90a_step_terrain_zero_alloc(mut w: PhysicsWorld3D, terrain: view TerrainField, dt: f32, iters: u32) -> Physics3DStats {
+    w.step_on_terrain(terrain, dt, iters)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn m90a_step_collision_zero_alloc(mut pw: PhysicsWorld3D, mut cw: CollisionWorld3D, dt: f32, iters: u32) -> Physics3DWorldStats {
+    pw.step_with_collision(mut cw, dt, iters)
+}
+
+test "M90A QuadBvh3D parity, safety, and dual-tree 512 sleeping/wake_aabb/query freshness" {
+    // 1. QuadBvh3D AABB & ray exact parity vs linear scan on 256 boxes.
+    let tree = QuadBvh3D.new(256u64)
+    for i in 0..256u64 {
+        let gx = (i % 16u64).to_f32() * 2.5f32 - 18.75f32
+        let gz = (i / 16u64).to_f32() * 2.5f32 - 18.75f32
+        let gy = ((i * 7u64) % 5u64).to_f32() * 1.2f32
+        tree.items.push(QuadBvhItem3D {
+            min_x: gx - 0.5f32, min_y: gy - 0.5f32, min_z: gz - 0.5f32,
+            max_x: gx + 0.5f32, max_y: gy + 0.5f32, max_z: gz + 0.5f32,
+            slot: i.to_u32(),
+        })
+    }
+    tree.rebuild_from_items()
+    let qmin = math.Vec3.new(-4.0f32, -1.0f32, -4.0f32)
+    let qmax = math.Vec3.new(4.0f32, 3.0f32, 4.0f32)
+    let out: [u32; 256] = [0u32; 256]
+    let got_n = quad_bvh3d_query_aabb(tree.nodes, tree.root, qmin, qmax, mut out)
+    let exp_n = 0u64
+    let seen: [bool; 256] = [false; 256]
+    for k in 0..got_n {
+        seen[out[k].to_u64()] = true
+    }
+    for i in 0..256u64 {
+        let gx = (i % 16u64).to_f32() * 2.5f32 - 18.75f32
+        let gz = (i / 16u64).to_f32() * 2.5f32 - 18.75f32
+        let gy = ((i * 7u64) % 5u64).to_f32() * 1.2f32
+        let hit = gx + 0.5f32 >= qmin.x && gx - 0.5f32 <= qmax.x && gy + 0.5f32 >= qmin.y && gy - 0.5f32 <= qmax.y && gz + 0.5f32 >= qmin.z && gz - 0.5f32 <= qmax.z
+        if hit {
+            exp_n = exp_n + 1u64
+            assert seen[i]
+        } else {
+            assert !seen[i]
+        }
+    }
+    assert got_n == exp_n && exp_n > 0u64
+
+    // Ray query parity against slab scan (plus empty/NaN/inverted/tiny-cap guards).
+    let ro = math.Vec3.new(-25.0f32, 1.2f32, -1.25f32)
+    let rd = math.Vec3.new(1.0f32, 0.0f32, 0.05f32).normalize_or_zero()
+    let r_out: [u32; 256] = [0u32; 256]
+    let r_n = quad_bvh3d_query_ray(tree.nodes, tree.root, ro, rd, 60.0f32, mut r_out)
+    let r_seen: [bool; 256] = [false; 256]
+    for k in 0..r_n { r_seen[r_out[k].to_u64()] = true }
+    let any_r = false
+    for i in 0..256u64 {
+        let gx = (i % 16u64).to_f32() * 2.5f32 - 18.75f32
+        let gz = (i / 16u64).to_f32() * 2.5f32 - 18.75f32
+        let gy = ((i * 7u64) % 5u64).to_f32() * 1.2f32
+        let b = math.Aabb.new(math.Vec3.new(gx - 0.5f32, gy - 0.5f32, gz - 0.5f32), math.Vec3.new(gx + 0.5f32, gy + 0.5f32, gz + 0.5f32))
+        let (bh, _) = bvh_ray_aabb(math.Ray.new(ro, rd), b, 60.0f32)
+        if bh {
+            any_r = true
+            assert r_seen[i]
+        }
+    }
+    assert any_r
+    let empty_tree = QuadBvh3D.new(16u64)
+    assert quad_bvh3d_query_aabb(empty_tree.nodes, empty_tree.root, qmin, qmax, mut out) == 0u64
+    let nan_v = math.Vec3.new(0.0f32 / 0.0f32, 0.0f32, 0.0f32)
+    assert quad_bvh3d_query_aabb(tree.nodes, tree.root, nan_v, qmax, mut out) == 0u64
+    assert quad_bvh3d_query_aabb(tree.nodes, tree.root, qmax, qmin, mut out) == 0u64
+    assert quad_bvh3d_query_ray(tree.nodes, tree.root, ro, nan_v, 60.0f32, mut r_out) == 0u64
+    assert quad_bvh3d_query_ray(tree.nodes, tree.root, ro, rd, -5.0f32, mut r_out) == 0u64
+    let tiny: [u32; 2] = [0u32; 2]
+    assert quad_bvh3d_query_aabb(tree.nodes, tree.root, math.Vec3.splat(-100.0f32), math.Vec3.splat(100.0f32), mut tiny) == 2u64
+
+    // 2. Dual-tree 512 sleeping boxes fast-path + local wake_aabb + dynamic set_position query freshness.
+    let ws = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 600u64, 4096u64)
+    ws.set_tgs_solver_enabled(true)
+    ws.set_sleep_enabled(true)
+    let _fl = ws.spawn(Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(200.0f32, 0.5f32, 200.0f32)))
+    let boxes: Vec<Body3DId> = Vec.with_capacity(512u64)
+    for i in 0..512u64 {
+        let bx = (i % 32u64).to_f32() * 3.0f32 - 46.5f32
+        let bz = (i / 32u64).to_f32() * 3.0f32 - 22.5f32
+        let id = ws.spawn(Body3DDef.box_dyn(math.Vec3.new(bx, 0.5f32, bz), math.Vec3.splat(0.5f32), 1.0f32))
+        ws.set_body_sleep_state(id, true)
+        boxes.push(id)
+    }
+    let st_warm = ws.step(1.0f32 / 60.0f32, 8u32)
+    assert st_warm.contact_count == 0u32 && st_warm.active_count == 0u32
+    let st_fast = m90a_step_zero_alloc(mut ws, 1.0f32 / 60.0f32, 8u32)
+    assert st_fast.contact_count == 0u32 && st_fast.active_count == 0u32
+
+    // Local wake_aabb wakes box 0 while distant box 511 remains asleep.
+    ws.wake_aabb(math.Vec3.new(-47.5f32, -0.5f32, -23.5f32), math.Vec3.new(-45.5f32, 1.5f32, -21.5f32))
+    assert !ws.is_body_sleeping(boxes[0u64])
+    assert ws.is_body_sleeping(boxes[511u64])
+
+    // >512 body capacity query freshness after set_position on awake body.
+    let _ = ws.step(1.0f32 / 60.0f32, 8u32)
+    ws.set_position(boxes[0u64], math.Vec3.new(120.0f32, 8.0f32, 0.0f32))
+    let rh = ws.raycast(math.Vec3.new(120.0f32, 12.0f32, 0.0f32), math.Vec3.NEG_Y, 10.0f32, 0xFFFFFFFFu32)
+    assert rh.hit && rh.body == boxes[0u64]
+    let sh = ws.sphere_cast(math.Vec3.new(120.0f32, 12.0f32, 0.0f32), 0.25f32, math.Vec3.NEG_Y, 10.0f32, 0xFFFFFFFFu32)
+    assert sh.hit && sh.body == boxes[0u64]
+    let qa_out: [Body3DId; 4] = [Body3DId.NONE; 4]
+    let qn = ws.query_aabb(math.Vec3.new(119.0f32, 7.0f32, -1.0f32), math.Vec3.new(121.0f32, 9.0f32, 1.0f32), 0xFFFFFFFFu32, mut qa_out)
+    assert qn == 1u32 && qa_out[0u64] == boxes[0u64]
+
+    // Head-on bullet CCD on >512-capacity world catches dynamic target moving toward bullet.
+    let wc = PhysicsWorld3D.new(math.Vec3.ZERO, 600u64, 512u64)
+    let bul = wc.spawn(Body3DDef.sphere(math.Vec3.new(-2.0f32, 0.0f32, 0.0f32), 0.15f32, 1.0f32).with_bullet(true))
+    let tgt = wc.spawn(Body3DDef.box_dyn(math.Vec3.new(2.0f32, 0.0f32, 0.0f32), math.Vec3.new(0.2f32, 2.0f32, 2.0f32), 10.0f32))
+    wc.set_velocity(bul, math.Vec3.new(180.0f32, 0.0f32, 0.0f32))
+    wc.set_velocity(tgt, math.Vec3.new(-180.0f32, 0.0f32, 0.0f32))
+    let _ = wc.step(1.0f32 / 60.0f32, 8u32)
+    assert wc.position(bul).unwrap_or(math.Vec3.new(99.0f32, 0.0f32, 0.0f32)).x < 1.0f32
+}
+
+test "M90A joint-partner table overflow, AoSoA TGS stack/recycle/clip/speculative, step_with_collision, and budgets" {
+    // 1. O(1) joint-partner table + >8 overflow fallback (9 no-collide joints on one hub).
+    let wj = PhysicsWorld3D.new(math.Vec3.ZERO, 16u64, 128u64)
+    let hub = wj.spawn(Body3DDef.sphere(math.Vec3.ZERO, 1.0f32, 5.0f32))
+    for k in 0..9u64 {
+        let leaf = wj.spawn(Body3DDef.sphere(math.Vec3.new(0.1f32, 0.0f32, 0.0f32), 0.6f32, 1.0f32))
+        let _ = wj.add_distance_joint(hub, leaf, math.Vec3.ZERO, math.Vec3.ZERO, 0.1f32)
+    }
+    let stj = wj.step(1.0f32 / 60.0f32, 4u32)
+    // Hub overlaps all 9 leaves, yet all 9 pairs are blocked even past the 8-slot row capacity.
+    assert stj.contact_count == 0u32 || wj.joint_partner_overflow
+    assert wj.joint_partner_overflow
+    for ci in 0..wj.contact_count() {
+        let c = wj.contacts()[ci]
+        assert c.body_a != hub && c.body_b != hub
+    }
+
+    // 2. AoSoA TGS 10-box stack at 1x(dt, 8i) and 20-box stack at 2x(dt/2, 8i) + drift-adjusted recycle reuse + zero-alloc step.
+    let w10 = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 20u64, 160u64)
+    w10.set_tgs_solver_enabled(true)
+    let _f10 = w10.spawn(Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(20.0f32, 0.5f32, 20.0f32)))
+    let s10_ids: Vec<Body3DId> = Vec.with_capacity(10u64)
+    for k in 0..10u64 {
+        let def = Body3DDef {
+            kind: .Dynamic,
+            shape: .Box { half_extents: math.Vec3.splat(0.45f32) },
+            pos: math.Vec3.new(0.0f32, 0.45f32 + k.to_f32() * 0.90f32, 0.0f32),
+            mass: 1.0f32,
+            restitution: 0.0f32,
+            friction: 0.8f32,
+        }
+        s10_ids.push(w10.spawn(def))
+    }
+    let _ = w10.step(1.0f32 / 60.0f32, 8u32)
+    for _s in 0..179u64 {
+        let _ = m90a_step_zero_alloc(mut w10, 1.0f32 / 60.0f32, 8u32)
+    }
+    let top10 = w10.position(s10_ids[9u64]).unwrap_or(math.Vec3.ZERO)
+    let bot10 = w10.position(s10_ids[0u64]).unwrap_or(math.Vec3.ZERO)
+    assert top10.is_finite() && top10.y > 8.4f32 && top10.y < 9.2f32 && std.f32.abs(top10.x) < 0.3f32
+    assert bot10.y > 0.40f32 && bot10.y < 0.50f32
+
+    let wt = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 32u64, 256u64)
+    wt.set_tgs_solver_enabled(true)
+    let _ft = wt.spawn(Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(20.0f32, 0.5f32, 20.0f32)))
+    let stack_ids: Vec<Body3DId> = Vec.with_capacity(20u64)
+    for k in 0..20u64 {
+        let def = Body3DDef {
+            kind: .Dynamic,
+            shape: .Box { half_extents: math.Vec3.splat(0.45f32) },
+            pos: math.Vec3.new(0.0f32, 0.45f32 + k.to_f32() * 0.90f32, 0.0f32),
+            mass: 1.0f32,
+            restitution: 0.0f32,
+            friction: 0.8f32,
+        }
+        stack_ids.push(wt.spawn(def))
+    }
+    let _ = wt.step(1.0f32 / 120.0f32, 8u32)
+    let _ = wt.step(1.0f32 / 120.0f32, 8u32)
+    for _s in 0..179u64 {
+        let _ = m90a_step_zero_alloc(mut wt, 1.0f32 / 120.0f32, 8u32)
+        let _ = m90a_step_zero_alloc(mut wt, 1.0f32 / 120.0f32, 8u32)
+    }
+    let top_p = wt.position(stack_ids[19u64]).unwrap_or(math.Vec3.ZERO)
+    let bot_p = wt.position(stack_ids[0u64]).unwrap_or(math.Vec3.ZERO)
+    assert top_p.is_finite() && top_p.y > 16.8f32 && top_p.y < 18.2f32
+    assert bot_p.y > 0.40f32 && bot_p.y < 0.50f32
+
+    // 3. Zero-alloc step_on_terrain with TGS + sleep enabled.
+    let flat = TerrainField.flat(17u32, 17u32, 1.0f32, math.Vec3.new(-8.0f32, 0.0f32, -8.0f32), 0.0f32)
+    let wter = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 16u64, 128u64)
+    wter.set_tgs_solver_enabled(true)
+    wter.set_sleep_enabled(true)
+    let _tb = wter.spawn(Body3DDef.box_dyn(math.Vec3.new(0.0f32, 0.55f32, 0.0f32), math.Vec3.splat(0.45f32), 1.5f32))
+    let _ = wter.step_on_terrain(flat, 1.0f32 / 60.0f32, 8u32)
+    let _ = m90a_step_terrain_zero_alloc(mut wter, flat, 1.0f32 / 60.0f32, 8u32)
+
+    // 4. Offset hull-hull Sutherland-Hodgman face clipping emits >= 2 contacts.
+    let wh = PhysicsWorld3D.new(math.Vec3.ZERO, 8u64, 32u64)
+    let .Some(hb_a) = ConvexHull3D.box_hull(math.Vec3.splat(0.5f32)) else { assert false; return }
+    let .Some(hb_b) = ConvexHull3D.box_hull(math.Vec3.splat(0.5f32)) else { assert false; return }
+    let id_ha = wh.register_convex_hull(move hb_a)
+    let id_hb = wh.register_convex_hull(move hb_b)
+    let _ = wh.spawn(Body3DDef.static_convex_hull(math.Vec3.ZERO, id_ha))
+    let _ = wh.spawn(Body3DDef.convex_hull(math.Vec3.new(0.15f32, 0.96f32, 0.1f32), id_hb, 1.0f32))
+    let sth = wh.step(1.0f32 / 60.0f32, 4u32)
+    assert sth.contact_count >= 2u32
+
+    // 5. Speculative contact margin 0.25 stops fast non-bullet body before tunneling.
+    let wsp = PhysicsWorld3D.new(math.Vec3.ZERO, 8u64, 32u64)
+    wsp.set_tgs_solver_enabled(true)
+    wsp.set_speculative_margin(0.25f32)
+    assert std.f32.abs(wsp.speculative_margin() - 0.25f32) < 1e-6f32
+    let _wall = wsp.spawn(Body3DDef.static_box(math.Vec3.new(1.0f32, 0.0f32, 0.0f32), math.Vec3.new(0.1f32, 4.0f32, 4.0f32)))
+    let fast_b = wsp.spawn(Body3DDef.sphere(math.Vec3.new(0.5f32, 0.0f32, 0.0f32), 0.2f32, 1.0f32))
+    wsp.set_velocity(fast_b, math.Vec3.new(30.0f32, 0.0f32, 0.0f32))
+    // After 1 frame of 1/60s, unchecked travel is 0.5m (past wall at x=0.9); speculative contact clamps it cleanly.
+    let _ = wsp.step(1.0f32 / 60.0f32, 8u32)
+    assert wsp.position(fast_b).unwrap_or(math.Vec3.new(99.0f32, 0.0f32, 0.0f32)).x < 0.95f32
+
+    // 6. step_with_collision under AoSoA TGS: SurfaceProp restitution + cw.despawn wakes sleeping body + zero alloc.
+    let pw = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 16u64, 128u64)
+    pw.set_tgs_solver_enabled(true)
+    pw.set_sleep_enabled(true)
+    let cw = CollisionWorld3D.new(16u64)
+    let bouncy = cw.register_surface_prop(SurfaceProp {
+        friction: 0.4f32, restitution: 0.9f32, density: 1.0f32, drag: 0.0f32, penetration_mod: 1.0f32,
+        flags: 0u32, impact_sound_tag: 0u16, scrape_sound_tag: 0u16, footstep_sound_tag: 0u16, decal_tag: 0u16, particle_tag: 0u16,
+    })
+    let fl_c = cw.spawn(Collider3DDef {
+        shape: .Box { half_extents: math.Vec3.new(20.0f32, 0.5f32, 20.0f32) },
+        pos: math.Vec3.new(0.0f32, -0.5f32, 0.0f32),
+        rot: math.Quat.IDENTITY,
+        motion: .Static,
+        filter: CollisionFilter.world_solid(),
+        surface: bouncy,
+        owner_body: Body3DId.NONE,
+        owner_node: NodeId.NONE,
+        user_tag: 0u64,
+    })
+    let ball = pw.spawn(Body3DDef { kind: .Dynamic, shape: .Sphere { radius: 0.4f32 }, pos: math.Vec3.new(0.0f32, 0.38f32, 0.0f32), vel: math.Vec3.new(0.0f32, -8.0f32, 0.0f32), mass: 1.0f32, restitution: 0.9f32, friction: 0.4f32 })
+    let _ = pw.step_with_collision(mut cw, 1.0f32 / 60.0f32, 8u32)
+    assert pw.velocity(ball).unwrap_or(math.Vec3.ZERO).y > 4.0f32
+    let _ = m90a_step_collision_zero_alloc(mut pw, mut cw, 1.0f32 / 60.0f32, 8u32)
+
+    // Sleep body on cw floor, then despawn floor and verify step_with_collision wakes it.
+    pw.set_body_sleep_state(ball, true)
+    pw.set_position(ball, math.Vec3.new(0.0f32, 0.4f32, 0.0f32))
+    pw.set_body_sleep_state(ball, true)
+    assert pw.is_body_sleeping(ball)
+    assert cw.despawn(fl_c)
+    let _ = pw.step_with_collision(mut cw, 1.0f32 / 60.0f32, 8u32)
+    assert !pw.is_body_sleeping(ball)
+    assert pw.position(ball).unwrap_or(math.Vec3.new(0.0f32, 99.0f32, 0.0f32)).y < 0.40f32
+}
+
+test "M90A CollisionWorld3D dyn_bvh queries parity vs dirty fallback" {
+    let cw = CollisionWorld3D.new(64u64)
+    let qf = QueryFilter3D.default()
+    let sens_id = cw.spawn(Collider3DDef {
+        shape: .Sphere { radius: 1.2f32 },
+        pos: math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        rot: math.Quat.IDENTITY,
+        motion: .Dynamic,
+        filter: CollisionFilter.trigger(),
+        surface: SurfacePropId.DEFAULT,
+        owner_body: Body3DId.NONE,
+        owner_node: NodeId.NONE,
+        user_tag: 0u64,
+    })
+    for k in 0..16u64 {
+        let px = (k % 4u64).to_f32() * 3.0f32 - 4.5f32
+        let pz = (k / 4u64).to_f32() * 3.0f32 - 4.5f32
+        let _ = cw.spawn(Collider3DDef {
+            shape: .Box { half_extents: math.Vec3.splat(0.5f32) },
+            pos: math.Vec3.new(px, 1.0f32, pz),
+            rot: math.Quat.IDENTITY,
+            motion: .Dynamic,
+            filter: CollisionFilter.world_solid(),
+            surface: SurfacePropId.DEFAULT,
+            owner_body: Body3DId.NONE,
+            owner_node: NodeId.NONE,
+            user_tag: 0u64,
+        })
+    }
+    let overlap_dyn = cw.spawn(Collider3DDef {
+        shape: .Sphere { radius: 0.4f32 },
+        pos: math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        rot: math.Quat.IDENTITY,
+        motion: .Dynamic,
+        filter: CollisionFilter.player(),
+        surface: SurfacePropId.DEFAULT,
+        owner_body: Body3DId.NONE,
+        owner_node: NodeId.NONE,
+        user_tag: 0u64,
+    })
+    cw.sync_broadphase()
+    let ev_n = cw.sync_and_detect_events()
+    assert ev_n >= 1u64
+
+    let ro = math.Vec3.new(-8.0f32, 1.0f32, -1.5f32)
+    let rd = math.Vec3.X
+    let r_bvh = cw.trace_ray(ro, rd, 20.0f32, qf)
+    let all_bvh: [TraceResult3D; 8] = [
+        TraceResult3D.MISS, TraceResult3D.MISS, TraceResult3D.MISS, TraceResult3D.MISS,
+        TraceResult3D.MISS, TraceResult3D.MISS, TraceResult3D.MISS, TraceResult3D.MISS,
+    ]
+    let n_bvh = cw.trace_ray_all_into(ro, rd, 20.0f32, qf, mut all_bvh)
+    let h_bvh = cw.trace_hull(.Sphere { radius: 0.35f32 }, ro, math.Quat.IDENTITY, rd.scale(20.0f32), qf)
+    let (pc_bvh, _, _) = cw.point_contents(math.Vec3.new(-4.5f32, 1.0f32, -4.5f32))
+    let pp_bvh = cw.point_project(math.Vec3.new(-4.5f32, 2.2f32, -4.5f32), qf)
+    let mp_bvh: [MoverPlane3D; 8] = [MoverPlane3D.ZERO; 8]
+    let mn_bvh = cw.collide_mover_into(0.35f32, 0.5f32, math.Vec3.new(-4.5f32, 2.4f32, -4.5f32), math.Vec3.new(0.0f32, -2.0f32, 0.0f32), qf, mut mp_bvh)
+
+    // Force dirty fallback path by marking dyn_dirty without rebuilding dyn_bvh.
+    cw.dyn_dirty = true
+    let r_lin = cw.trace_ray(ro, rd, 20.0f32, qf)
+    let all_lin: [TraceResult3D; 8] = [
+        TraceResult3D.MISS, TraceResult3D.MISS, TraceResult3D.MISS, TraceResult3D.MISS,
+        TraceResult3D.MISS, TraceResult3D.MISS, TraceResult3D.MISS, TraceResult3D.MISS,
+    ]
+    let n_lin = cw.trace_ray_all_into(ro, rd, 20.0f32, qf, mut all_lin)
+    let h_lin = cw.trace_hull(.Sphere { radius: 0.35f32 }, ro, math.Quat.IDENTITY, rd.scale(20.0f32), qf)
+    let (pc_lin, _, _) = cw.point_contents(math.Vec3.new(-4.5f32, 1.0f32, -4.5f32))
+    let pp_lin = cw.point_project(math.Vec3.new(-4.5f32, 2.2f32, -4.5f32), qf)
+    let mp_lin: [MoverPlane3D; 8] = [MoverPlane3D.ZERO; 8]
+    let mn_lin = cw.collide_mover_into(0.35f32, 0.5f32, math.Vec3.new(-4.5f32, 2.4f32, -4.5f32), math.Vec3.new(0.0f32, -2.0f32, 0.0f32), qf, mut mp_lin)
+
+    assert r_bvh.hit == r_lin.hit && r_bvh.collider == r_lin.collider && std.f32.abs(r_bvh.distance - r_lin.distance) < 1e-4f32
+    assert n_bvh == n_lin && n_bvh >= 2u64
+    assert h_bvh.hit == h_lin.hit && h_bvh.collider == h_lin.collider && std.f32.abs(h_bvh.fraction - h_lin.fraction) < 1e-4f32
+    assert pc_bvh == pc_lin
+    assert pp_bvh.hit == pp_lin.hit && std.f32.abs(pp_bvh.distance - pp_lin.distance) < 1e-4f32
+    assert mn_bvh == mn_lin && mn_bvh >= 1u64
+    let _ = sens_id
+    let _ = overlap_dyn
 }
