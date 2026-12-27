@@ -2,6 +2,51 @@
 
 All notable changes to **Fletch** are documented in this file.
 
+## [0.1.0-beta.6] - 2026-12-26
+
+Delivers Metal/iOS TBDR `MTLRenderCommandEncoder` pass coalescing, linearized AgX tonemapping (eliminating double-sRGB shadow lift at `gamma = 2.2`), Lagarde F0-tinted sky IBL + equirectangular environment maps, per-vertex `vec4` tangents (`TBN`) across CPU and all 6 GPU backends, procedural `Skybox3D` starfield/aurora + `sky_shader` hooks, Web `R5-03` custom 2D/PostFX (`draw_shader_texture_depth`), Web HDR RT skybox rendering, Physics3D sleep/Baumgarte/TGS fixes, Adversarial Review #24 remediation (`docs/ADVERSARIAL-REVIEW-M86.md`), and 4 flagship zero-import Wasm32 demos led by **Collision Arena**.
+
+### Install
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.6 --path pkg/fletch
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.6 --path pkg/fletch_web   # zero --allow-ffi
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.6 --path pkg/fletch_mac --allow-ffi
+blood pkg add math
+blood pkg add image
+blood pkg lock
+blood pkg fetch
+```
+
+### Changes
+
+- **Metal/iOS TBDR Pass Coalescing, Linearized AgX & Sky IBL / Equirect Env Maps (`fletch_mac.m`, `fletch_ios.m`, `postfx.blood`, `render3d.blood`, `physics3d.blood`):**
+  - Coalesces consecutive compatible 3D draws sharing the active render target/pass into a single `MTLRenderCommandEncoder` (`activeEnc`), cutting TBDR `Load`/`Store` DRAM bandwidth on 4× MSAA `RGBA16F` + `Depth32F` targets. Pre-uploads dynamic tangents before encoder acquisition and resets `tbuf3dOff` cleanly per frame.
+  - Linearizes `AgxTonemap` polynomial output before `pow(1/gamma)` (using scalar `safe_pow1` across GLSL 450 / GLSL ES 3.00 / WGSL / HLSL / MSL / CPU) so callers using `gamma = 2.2` / `PostFxPass.agx_default` no longer double-encode shadows.
+  - Adds Lagarde F0-tinted Fresnel sky IBL specular reflections and equirectangular environment maps (`gen_env_equirect_from_skybox`, `set_env_map_3d`) with self-attachment fallback safety on WebGPU/WebGL2.
+  - Excludes static/kinematic bodies from `physics3d_solve_contacts` Baumgarte contact-count divisor and skips sleeping-vs-static pairs during narrowphase emission.
+- **Per-Vertex `vec4` Tangents (`TBN`), `Skybox3D` Starfield/Aurora/`sky_shader` & Web `R5-03` (`shader3d.blood`, `anim.blood`, `model.blood`, `runtime_web.blood`, `bridge.mjs`):**
+  - Adds per-vertex `vec4` tangents (`xyz` + handedness `w`) through glTF `TANGENT` import, `skin_tangents_into`, CPU eval, and all 5 GPU emitters (MSL, GLSL 450, HLSL 50, WGSL, GLSL ES 300).
+  - Extends `Skybox3D` with procedural starfield, dual-curtain aurora layers, and custom `sky_shader` support across native and Web backends, plus offscreen/HDR RT skybox rendering on WebGPU/WebGL2 (encoding target `rtSlot` in `WebM15ExtHeader.has_skybox` upper bits with zero ABI break).
+  - Wires `R5-03` custom 2D `ShaderId` / `draw_shader_texture_depth` PostFX into `GpuPassCanvas` + `bridge.mjs` WebGPU/WebGL2.
+- **Adversarial Review #24 (`docs/ADVERSARIAL-REVIEW-M86.md`):**
+  - Remediated all `6` P0, `13` P1, and targeted P2/P3 findings across Metal/iOS `activeEnc`, linearized AgX GLSL emitters, `fletch_win_shader_destroy`, tangent buffers, CSM/RT transitions, equirect fallback, and Web `R5-03`.
+- **Flagship Zero-Import Wasm32 Demos (`examples/collision_arena_web/`, `terra_core`, `nebula_core`, `fletch_web_demo`):**
+  - Added **Collision Arena** (`collision_arena_web.wasm`, `610,644 B`, `0` imports, `caps: []`) as the default showcase tab: supersonic bullet CCD waking sleeping stone towers (`sleepAfter30=3/15`), ghost-edge `TriMesh` ramp + capsule mover, 8-wide SIMD convex hull SAT avalanche, 10-limb humanoid ragdoll + pendulum + XPBD cloth banner, `V` collision inspector, and HDR SSAO + volumetric mist + Dual-Kawase bloom + linearized AgX.
+  - Upgraded **Terra Bot** (`terra_web_frame_v2`, `527,448 B`), **Nebula Drift** (`nebula_web_frame_v2`, `243,742 B`), and **PBR & Shader Diorama** (`fletch_web_build_showcase_frame`, `1,328,935 B`) with HDR `RGBA16F`, skybox starfield/aurora, clearcoat astrolabe + equirect IBL, tangent-mapped monoliths, animated `Shader3D` water, 2-cascade CSM, orbit controls, and contextual action bars.
+- **Upgrade note (Super Mango Whimsy / consumers):** Remove any temporary `PostFxPass.agx` `gamma: 1.0` workaround and use `gamma: 2.2` / `PostFxPass.agx_default`.
+
+### Verification
+
+- `blood check`: `ok: check`; `blood lint pkg/ examples/`: `ok: 0 lint findings`.
+- `blood test --skip-tag display`: Linux **`288/288`** (`70` skipped, `0` failed, `0` refused; CI gates `linux`, `macos`, `windows` + CodeQL).
+- `blood test --seeds 0:64 -k 'property:'`: **`66/66` passed** (`0` failed, `0` refused).
+- Standalone `--prove`: **`67/67`** kernels at `0 checked` (`'(^|[^0-9])0 checked([^0-9]|$)'`).
+- Linux Lavapipe ASan: `collision_arena_web` `2/2`, `terra_bot_web` `1/1`, `fletch_linux` `23/23`, `fletch_android` `12/12` (`0` failed).
+- `hello_frame`: `fnv1a=14484642444526898942`.
+- Wasm32 `--emit cdylib --release --opt z` (`clang 18` / `lld 18`): `collision_arena_web` **`610,644 B`**, `terra_bot_web` **`527,448 B`**, `nebula_drift_web` **`243,742 B`**, `fletch_web` **`1,328,935 B`** — all `0` imports, `m85=ok`, `showcase=ok`, `v2=5rt/6pfx`, `sleepAfter30=3/15`, `stable30=ok`, `helpers=ok`.
+
 ## [0.1.0-beta.5] - 2026-12-26
 
 Upgrades pure-Blood 3D collision & rigid-body physics with `TriMesh`/`Heightfield` ghost-edge elimination, flicker-free 4-point max-area contact manifold clustering, paired-child dynamic BVH, portable 8-wide `std.simd` SoA hull support/SAT + Gauss-map culling, opt-in fast-body bullet CCD, sleep islands, 8-wide dirty-pose contact recycling, and static-last graph-colored wide SIMD TGS `Softness` solving — backed by 4 new strict `--prove` kernels (`67/67` total at `0 checked`) and full Adversarial Review #23 remediation (`docs/ADVERSARIAL-REVIEW-M83.md`).

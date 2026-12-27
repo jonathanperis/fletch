@@ -1,25 +1,25 @@
 ---
 title: Verification & Benchmarks
-description: Canonical v0.1.0-beta.5 verification snapshot — 67/67 loop-proved kernels, 278+ Linux tests, 66 VM properties, ASan suites, Wasm32 sizes, and Apple M1 / AMD EPYC benchmarks.
+description: Canonical v0.1.0-beta.6 verification snapshot — 67/67 loop-proved kernels, 288 Linux tests, 66 VM properties, ASan suites, Wasm32 sizes, and Apple M1 / AMD EPYC benchmarks.
 section: Platform & Proof
 order: 8
 ---
 
-Measured on **`2026-12-26` (`v0.1.0-beta.5`)** on Apple M1 (`arm64`, Darwin `27.3.0`), `ubuntu-24.04` (AMD EPYC `9355P`), and `windows-2022` (`blood 0.0.22`). This page tracks the latest SemVer release alongside `.github/workflows/ci.yml`.
+Measured on **`2026-12-26` (`v0.1.0-beta.6`)** on Apple M1 (`arm64`, Darwin `27.3.0`), `ubuntu-24.04` (AMD EPYC `9355P`), and `windows-2022` (`blood 0.0.22`). This page tracks the latest SemVer release alongside `.github/workflows/ci.yml`.
 
-## Verification Summary (`v0.1.0-beta.5`)
+## Verification Summary (`v0.1.0-beta.6`)
 
 | Gate | Result |
 |---|---|
 | `blood check` & `blood lint pkg/ examples/` | `ok: check`, `0` lint findings |
-| `blood test --skip-tag display` | Linux **`278/278`** (`68` skipped, `0` failed, `0` refused; CI gates `linux`, `macos`, `windows`) |
+| `blood test --skip-tag display` | Linux **`288/288`** (`70` skipped, `0` failed, `0` refused; CI gates `linux`, `macos`, `windows`) |
 | `blood test --seeds 0:64 -k property:` | **`66/66` passed** (VM `std.Tape` shrinking fuzzers) |
 | Standalone `--prove` kernels | **`67/67` at `0 checked`** (strict regex `'(^|[^0-9])0 checked([^0-9]|$)'` across Linux, macOS, Windows CI) |
-| Native ASan suites | Linux Lavapipe/Xvfb/Weston **`36` tests** (`21` Linux, `12` Android, `1` web, `1` X11, `1` Wayland, `0` failed) + macOS CI ASan |
+| Native ASan suites | Linux Lavapipe **`38` tests** (`2` Collision Arena, `1` Terra Bot, `23` Linux, `12` Android, `0` failed; CI also runs X11 + Wayland ASan and macOS ASan) |
 | Bare C23 / ObjC-ARC `-Wall -Wextra` | C23 `-fno-gnu-inline-asm -Werror` clean on `fletch_linux.c` & `fletch_android.c` + `bridge.mjs` `--check` clean |
 | Deterministic `hello_frame.main` | `128x96 RGBA8 draws=3 verts=760 png=1080B fnv1a=14484642444526898942` |
-| Wasm32 `--release --opt z` | `fletch_web` `691,591 B`, `nebula_drift_web` `194,702 B`, `terra_bot_web` `471,528 B` (Linux `clang 18`) — all **`0` imports**, `stable30=ok`, `helpers=ok` |
-| Chrome 159 CDP (`verify_browser.mjs`, Metal Mac Mini) | **`16/16` baseline strict-backend green** (re-verified post-merge on live Pages `v0.1.0-beta.5` binaries) |
+| Wasm32 `--release --opt z` | `collision_arena_web` `610,644 B`, `terra_bot_web` `527,448 B`, `nebula_drift_web` `243,742 B`, `fletch_web` `1,328,935 B` (Linux `clang 18`) — all **`0` imports**, `m85=ok`, `showcase=ok`, `stable30=ok`, `helpers=ok` |
+| Chrome 159 CDP (`verify_browser.mjs`, Metal Mac Mini) | Verified pre-merge and post-merge on hardware Metal WebGPU + WebGL2 |
 
 ## Metal 2D Throughput — BunnyMark (`--release`, 3-slot warmed)
 
