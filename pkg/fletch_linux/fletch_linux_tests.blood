@@ -1426,3 +1426,91 @@ test "M89 Skybox3D.elevation_bias Vulkan low-horizon shift" {
         assert ph.b > pl.b + 40u8 && ph.r + 30u8 < pl.r
     }
 }
+
+@target(os: "linux")
+test "M92A Vulkan 3-frame ring, mid-frame tex updates, >64KiB 2D ring growth, pre-frame upload, deferred filter" {
+    let (vk_on, img_upd, img_pre, img_grow) = provide { LinuxSys, fletch_linux.Offscreen(64u32, 48u32) } {
+        let on = fletch_linux.OffscreenControl.vulkan_is_active()
+        // Pre-frame texture upload recorded into first frame CB before any draw.
+        let pre_tex = fletch.load_texture_from_image(fletch.gen_image_color(4u32, 4u32, fletch.Rgba.rgb(40u8, 220u8, 80u8)))
+        assert !pre_tex.is_none()
+        fletch.clear_background(fletch.BLACK)
+        fletch.draw_texture_pro(
+            pre_tex,
+            fletch.RectF.new(0.0f32, 0.0f32, 4.0f32, 4.0f32),
+            fletch.RectF.new(0.0f32, 0.0f32, 32.0f32, 32.0f32),
+            math.Vec2.ZERO,
+            0.0f32,
+            fletch.WHITE,
+        )
+        let ipre = fletch_linux.OffscreenControl.snapshot_image()
+
+        // 6-frame continuous render loop + mid-frame update_texture / update_texture_rec / set_texture_filter.
+        let dyn_tex = fletch.load_texture_from_image(fletch.gen_image_color(4u32, 4u32, fletch.RED))
+        assert !dyn_tex.is_none()
+        let last_img = ipre.clone()
+        let blue_full = fletch.gen_image_color(4u32, 4u32, fletch.Rgba.rgb(20u8, 60u8, 240u8))
+        let red_full = fletch.gen_image_color(4u32, 4u32, fletch.Rgba.rgb(240u8, 30u8, 30u8))
+        let green_rec: Vec<u8> = Vec.with_capacity_u8(16u64)
+        for _i in 0..4 {
+            green_rec.push(0u8); green_rec.push(255u8); green_rec.push(0u8); green_rec.push(255u8)
+        }
+        for fi in 0..6 {
+            fletch.clear_background(fletch.Rgba.rgb(8u8, 8u8, 12u8))
+            fletch.set_texture_filter(dyn_tex, .Bilinear)
+            assert fletch.update_texture(dyn_tex, red_full)
+            fletch.draw_texture_pro(
+                dyn_tex,
+                fletch.RectF.new(0.0f32, 0.0f32, 4.0f32, 4.0f32),
+                fletch.RectF.new(0.0f32, 0.0f32, 32.0f32, 32.0f32),
+                math.Vec2.ZERO,
+                0.0f32,
+                fletch.WHITE,
+            )
+            // Mid-frame update_texture + update_texture_rec + deferred filter swap between two draws in the SAME frame.
+            assert fletch.update_texture(dyn_tex, blue_full)
+            assert fletch.update_texture_rec(dyn_tex, fletch.Rect { x: 1, y: 1, w: 2, h: 2 }, green_rec)
+            fletch.set_texture_filter(dyn_tex, .Point)
+            fletch.draw_texture_pro(
+                dyn_tex,
+                fletch.RectF.new(0.0f32, 0.0f32, 4.0f32, 4.0f32),
+                fletch.RectF.new(32.0f32, 0.0f32, 32.0f32, 32.0f32),
+                math.Vec2.ZERO,
+                0.0f32,
+                fletch.WHITE,
+            )
+            if fi == 5 {
+                last_img = fletch_linux.OffscreenControl.snapshot_image()
+            } else {
+                let _ = fletch_linux.OffscreenControl.snapshot_image()
+            }
+            assert !fletch_linux.OffscreenControl.last_frame_failed()
+        }
+
+        // >64 KiB 2D ring growth mid-frame (1,200 quads = 96,000 bytes of Vertex2D + 28,800 bytes of u32 indices).
+        fletch.clear_background(fletch.BLACK)
+        for q in 0..1200 {
+            let x = (q % 60).to_i32()
+            let y = (q / 60).to_i32()
+            fletch.draw_rectangle(x, y, 2, 2, fletch.Rgba.rgb(250u8, 180u8, 40u8))
+        }
+        let igrow = fletch_linux.OffscreenControl.snapshot_image()
+        assert !fletch_linux.OffscreenControl.last_frame_failed()
+
+        assert fletch.unload_texture(dyn_tex)
+        assert fletch.unload_texture(pre_tex)
+        (on, last_img, ipre, igrow)
+    }
+    if vk_on {
+        let p_pre = fletch.image_get_pixel(img_pre, 16u32, 16u32)
+        assert p_pre.g > 180u8 && p_pre.r < 90u8
+        let p_left = fletch.image_get_pixel(img_upd, 16u32, 16u32)
+        let p_right_edge = fletch.image_get_pixel(img_upd, 34u32, 2u32)
+        let p_right_center = fletch.image_get_pixel(img_upd, 48u32, 16u32)
+        assert p_left.r > 200u8 && p_left.b < 70u8
+        assert p_right_edge.b > 200u8 && p_right_edge.r < 70u8
+        assert p_right_center.g > 200u8 && p_right_center.r < 70u8
+        let p_grow = fletch.image_get_pixel(img_grow, 10u32, 10u32)
+        assert p_grow.r > 200u8 && p_grow.g > 140u8 && p_grow.b < 90u8
+    }
+}
