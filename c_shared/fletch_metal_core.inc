@@ -4827,6 +4827,7 @@ int32_t FLETCH_MTL_FN(window_readback)(uint64_t handle, uint8_t *out_rgba, size_
             if (bcb.status != MTLCommandBufferStatusCompleted) return 0;
             memcpy(out_rgba, stg.contents, needed);
         } else {
+#if !TARGET_OS_IPHONE
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
             if (readTex.storageMode == MTLStorageModeManaged) {
@@ -4841,6 +4842,7 @@ int32_t FLETCH_MTL_FN(window_readback)(uint64_t handle, uint8_t *out_rgba, size_
                 if (bcb.status != MTLCommandBufferStatusCompleted) return 0;
             }
 #pragma clang diagnostic pop
+#endif
             [readTex getBytes:out_rgba
                   bytesPerRow:rowBytes
                    fromRegion:MTLRegionMake2D(0, 0, tw, th)
