@@ -483,11 +483,13 @@
 ## M84 — Release `v0.1.0-beta.5` & Round 7 Handback *(Done)*
 - Bumped all 7 `pkg/*/package.blood` manifests to `0.1.0-beta.5`, rebuilt site Wasm32 (`691,591 B` / `194,702 B` / `471,528 B` Linux `clang 18`, `0` imports), synced `CHANGELOG.md`, `README.md`, `docs/BENCHMARKS.md`, and `site/`, merged via PR with 8/8 CI + CodeQL, verified live Pages and Mac Mini Chrome 159 CDP, published `v0.1.0-beta.5` tag/release, and delivered the Round 7 handback.
 
-## M85 — Apple Silicon Metal TBDR, AgX Gamma, Sky IBL Fresnel & Physics/Web Polish *(Queued / `v0.1.0-beta.6`)*
-- `pkg/fletch_mac/mac/fletch_mac.m:5051-5064` (`submit_batch_3d_impl`): coalesce consecutive 3D draws sharing active target/pass into one `MTLRenderCommandEncoder` to cut TBDR `Load`/`Store` DRAM bandwidth on 4× MSAA `RGBA16F` + `Depth32F`.
-- `pkg/fletch/postfx.blood:464` (`AgxTonemap`): default/document `gamma = 1.0` for `PostFxPass.agx` (or linearize `agx_poly` output before `pow(1/gamma)`) to prevent double-encoded sRGB shadows when callers pass `gamma = 2.2`.
-- `pkg/fletch_mac/mac/fletch_mac.m:660-663` (PBR/Blinn-Phong sky IBL specular): tint `env_s` by `f0 = mix(0.04, base_rgb, eff_metal)` with roughness/Fresnel Schlick attenuation, plus optional prefiltered PMREM / equirectangular environment map reflections.
-- `Shader3D` per-vertex `vec4` tangents (`xyz` + handedness `w`, `TBN`) for true tangent-space normal perturbation.
-- Procedural sky shader hook (or optional `Skybox3D` aurora/starfield layers) for cosmic/arctic/twilight skies without custom background dome geometry.
-- `pkg/fletch/physics3d.blood:1473`: exclude static/kinematic bodies from `physics3d_solve_contacts` Baumgarte contact-count divisor (matching `physics3d_solve_colored_tgs_impl` and `world_synergy.blood`), and skip sleeping-vs-static pairs during narrowphase emission.
-- `R5-03` follow-up: hardware `GpuPassCanvas` custom 2D `ShaderId` PostFX (`draw_shader_texture_depth`) on WebGPU/WebGL2.
+## M85 — Apple Silicon Metal TBDR, AgX Linearization, Sky IBL/Equirect, `vec4` Tangents, Skybox3D & Web `R5-03` *(Done)*
+- **M85A (`a063cc5`):** Metal/iOS `activeEnc` render-command-encoder coalescing, linearized `AgxTonemap` output before `pow(1/gamma)`, Lagarde F0-tinted sky IBL + equirectangular env maps (`gen_env_equirect_from_skybox`, `set_env_map_3d`), and `PhysicsWorld3D` static-excluded Baumgarte divisor + sleeping-vs-static skip.
+- **M85B (`9571049`):** Per-vertex `vec4` tangents (`xyz` + handedness `w`, `TBN`) across glTF/CPU/all 5 GPU emitters, `Skybox3D` starfield/dual-curtain aurora + `sky_shader` hook, and Web `R5-03` custom 2D/PostFX (`draw_shader_texture_depth`).
+
+## M86 — Adversarial Review #24 & Flagship Wasm32 Demos *(Done)*
+- **M86A (`5bf19ff`):** Audited `373097e..9571049` across 4 axes in [ADVERSARIAL-REVIEW-M86.md](ADVERSARIAL-REVIEW-M86.md) (`6` P0, `13` P1, `17` P2, `15` P3) and remediated all P0/P1 + targeted P2/P3 defects.
+- **M86B (`0cc0c19`):** Enabled Web HDR RT skybox rendering (zero-ABI-break `rtSlot` in `WebM15ExtHeader.has_skybox`), added **Collision Arena** (`examples/collision_arena_web/`) as the default flagship demo tab, and upgraded **Terra Bot** (`v2`), **Nebula Drift** (`v2`), and **PBR & Shader Diorama** (`fletch_web_build_showcase_frame`) with HDR `RGBA16F` + SSAO/Mist/Bloom/AgX + orbit controls + contextual action bars.
+
+## M87 — Release `v0.1.0-beta.6` & Round 8 Handback *(In Progress)*
+- Bump all 7 `pkg/*/package.blood` manifests to `0.1.0-beta.6`, verify all 4 flagship Wasm32 demos at `>= 8/10` on Mac Mini hardware Metal Chrome 159 CDP with clean `800×600` posters, sync docs/site, merge via PR with 8/8 CI + CodeQL, verify live Pages + final CDP, publish `v0.1.0-beta.6` tag/release, run SMW `round4_probe` `9/9`, and deliver the Round 8 handback.
