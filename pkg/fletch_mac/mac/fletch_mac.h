@@ -467,6 +467,7 @@ int32_t fletch_mac_window_readback(uint64_t handle, uint8_t *out_rgba, size_t ou
 
 uint64_t fletch_mac_audio_create(uint32_t sample_rate, int32_t headless_null);
 void fletch_mac_audio_destroy(uint64_t handle);
+int32_t fletch_mac_audio_start_pull(uint64_t handle, uint64_t ctx);
 int32_t fletch_mac_audio_is_live(uint64_t handle);
 uint32_t fletch_mac_audio_push(uint64_t handle, const float *pcm, size_t sample_count);
 uint32_t fletch_mac_audio_pull_test(uint64_t handle, float *out_pcm, size_t sample_count);

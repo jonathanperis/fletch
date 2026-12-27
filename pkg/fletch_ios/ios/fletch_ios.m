@@ -19,12 +19,16 @@
 #include <mach/mach_time.h>
 #include <math.h>
 #include <os/lock.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "fletch_ios.h"
+#include "fletch_spsc_audio.h"
 
 #define FLETCH_IOS_EV_CAP 512u
 #define FLETCH_TEX_INIT_CAP 32u
@@ -1077,63 +1081,135 @@ static uint64_t alloc_tex_slot(FletchIosCtx *ctx, id<MTLTexture> tex, uint32_t w
 #include "fletch_metal_core.inc"
 #undef FLETCH_MTL_IMPL_API
 
-#define FLETCH_AUDIO_BUF_COUNT 3
-#define FLETCH_AUDIO_BUF_FRAMES 1024u
+__attribute__((weak_import)) extern uint32_t fletch_ios_audio_pull_cb(uint64_t ctx, float *out_pcm, size_t sample_count);
 
 typedef struct FletchAudioCtx {
-    os_unfair_lock lock;
-    float *ring;
-    uint32_t cap_frames;
-    uint32_t read_pos;
-    uint32_t write_pos;
-    uint32_t count_frames;
+    FletchSpscRing spsc;
+    pthread_t pull_worker;
+    int pull_started;
+    _Atomic int32_t stopping;
+    _Atomic int32_t audio_live;
     uint32_t sample_rate;
-    int32_t stopping;
-    int32_t queue_live;
-    AudioQueueRef queue;
-    AudioQueueBufferRef bufs[FLETCH_AUDIO_BUF_COUNT];
+    uint32_t target_fill;
+    int32_t headless;
+    int32_t had_live;
+    uint64_t pull_ctx;
+    AudioUnit unit;
+#if TARGET_OS_IPHONE
+    void *notif_queue;
+    void *int_observer;
+    void *route_observer;
+#endif
 } FletchAudioCtx;
 
-static uint32_t fletch_audio_pull_locked(FletchAudioCtx *ac, float *dst, uint32_t frames) {
-    uint32_t got = 0u;
-    os_unfair_lock_lock(&ac->lock);
-    uint32_t avail = ac->count_frames;
-    uint32_t take = (frames < avail) ? frames : avail;
-    for (uint32_t i = 0u; i < take; i++) {
-        uint32_t idx = ac->read_pos * 2u;
-        dst[i * 2u] = ac->ring[idx];
-        dst[i * 2u + 1u] = ac->ring[idx + 1u];
-        ac->read_pos = (ac->read_pos + 1u) % ac->cap_frames;
+static OSStatus fletch_ios_au_render_cb(
+    void *in_ref_con,
+    AudioUnitRenderActionFlags *io_action_flags,
+    const AudioTimeStamp *in_time_stamp,
+    UInt32 in_bus_number,
+    UInt32 in_number_frames,
+    AudioBufferList *io_data
+) {
+    (void)io_action_flags;
+    (void)in_time_stamp;
+    (void)in_bus_number;
+    if (io_data == NULL || io_data->mNumberBuffers == 0u || io_data->mBuffers[0].mData == NULL || in_number_frames == 0u) {
+        return noErr;
     }
-    ac->count_frames -= take;
-    got = take;
-    os_unfair_lock_unlock(&ac->lock);
-    for (uint32_t i = got; i < frames; i++) {
-        dst[i * 2u] = 0.0f;
-        dst[i * 2u + 1u] = 0.0f;
+    FletchAudioCtx *ac = (FletchAudioCtx *)in_ref_con;
+    float *out = (float *)io_data->mBuffers[0].mData;
+    uint32_t max_f = (uint32_t)(io_data->mBuffers[0].mDataByteSize / (2u * sizeof(float)));
+    uint32_t n = in_number_frames < max_f ? in_number_frames : max_f;
+    if (n == 0u) {
+        return noErr;
     }
-    return got;
+    if (ac == NULL || atomic_load_explicit(&ac->stopping, memory_order_acquire)) {
+        memset(out, 0, (size_t)n * 2u * sizeof(float));
+        return noErr;
+    }
+    (void)fletch_spsc_pop(&ac->spsc, out, n);
+    return noErr;
 }
 
-static void fletch_audio_queue_cb(
-    void *in_user_data,
-    AudioQueueRef in_aq,
-    AudioQueueBufferRef in_buf
-) {
-    FletchAudioCtx *ac = (FletchAudioCtx *)in_user_data;
-    if (ac == NULL) {
-        return;
+static void fletch_ios_close_unit(FletchAudioCtx *ac) {
+    if (ac->unit != NULL) {
+        (void)AudioOutputUnitStop(ac->unit);
+        (void)AudioUnitUninitialize(ac->unit);
+        (void)AudioComponentInstanceDispose(ac->unit);
+        ac->unit = NULL;
     }
-    os_unfair_lock_lock(&ac->lock);
-    int32_t stopping = ac->stopping;
-    os_unfair_lock_unlock(&ac->lock);
-    if (stopping) {
-        return;
+    atomic_store_explicit(&ac->audio_live, 0, memory_order_release);
+}
+
+static int fletch_ios_open_unit(FletchAudioCtx *ac) {
+    AudioComponentDescription desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.componentType = kAudioUnitType_Output;
+#if TARGET_OS_IPHONE
+    desc.componentSubType = kAudioUnitSubType_RemoteIO;
+#else
+    desc.componentSubType = kAudioUnitSubType_DefaultOutput;
+#endif
+    desc.componentManufacturer = kAudioUnitManufacturer_Apple;
+    AudioComponent comp = AudioComponentFindNext(NULL, &desc);
+    if (comp == NULL) {
+        return 0;
     }
-    float *out = (float *)in_buf->mAudioData;
-    (void)fletch_audio_pull_locked(ac, out, FLETCH_AUDIO_BUF_FRAMES);
-    in_buf->mAudioDataByteSize = FLETCH_AUDIO_BUF_FRAMES * 2u * (uint32_t)sizeof(float);
-    AudioQueueEnqueueBuffer(in_aq, in_buf, 0u, NULL);
+    AudioUnit unit = NULL;
+    if (AudioComponentInstanceNew(comp, &unit) != noErr || unit == NULL) {
+        return 0;
+    }
+    AudioStreamBasicDescription fmt;
+    memset(&fmt, 0, sizeof(fmt));
+    fmt.mSampleRate = (Float64)ac->sample_rate;
+    fmt.mFormatID = kAudioFormatLinearPCM;
+    fmt.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
+    fmt.mBytesPerPacket = 8u;
+    fmt.mFramesPerPacket = 1u;
+    fmt.mBytesPerFrame = 8u;
+    fmt.mChannelsPerFrame = 2u;
+    fmt.mBitsPerChannel = 32u;
+
+    AURenderCallbackStruct cb;
+    cb.inputProc = fletch_ios_au_render_cb;
+    cb.inputProcRefCon = ac;
+
+    if (AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0u, &fmt, sizeof(fmt)) != noErr ||
+        AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0u, &cb, sizeof(cb)) != noErr ||
+        AudioUnitInitialize(unit) != noErr ||
+        AudioOutputUnitStart(unit) != noErr) {
+        (void)AudioOutputUnitStop(unit);
+        (void)AudioUnitUninitialize(unit);
+        (void)AudioComponentInstanceDispose(unit);
+        return 0;
+    }
+    ac->unit = unit;
+    atomic_store_explicit(&ac->audio_live, 1, memory_order_release);
+    return 1;
+}
+
+static void *fletch_ios_audio_pull_worker(void *arg) {
+    FletchAudioCtx *ac = (FletchAudioCtx *)arg;
+    float tmp[512];
+    struct timespec idle_slp = { .tv_sec = 0, .tv_nsec = 2000000L };
+    struct timespec busy_slp = { .tv_sec = 0, .tv_nsec = 500000L };
+    while (!atomic_load_explicit(&ac->stopping, memory_order_acquire)) {
+        uint32_t q = fletch_spsc_queued(&ac->spsc);
+        if (q < ac->target_fill && fletch_ios_audio_pull_cb != NULL) {
+            uint32_t want = ac->target_fill - q;
+            if (want > 256u) want = 256u;
+            uint32_t got = fletch_ios_audio_pull_cb(ac->pull_ctx, tmp, (size_t)want * 2u);
+            if (got > 0u) {
+                if (got > want) got = want;
+                (void)fletch_spsc_push(&ac->spsc, tmp, got);
+            } else {
+                (void)nanosleep(&busy_slp, NULL);
+            }
+        } else {
+            (void)nanosleep(&idle_slp, NULL);
+        }
+    }
+    return NULL;
 }
 
 uint64_t fletch_ios_audio_create(uint32_t sample_rate, int32_t headless_null) {
@@ -1142,58 +1218,86 @@ uint64_t fletch_ios_audio_create(uint32_t sample_rate, int32_t headless_null) {
     if (ac == NULL) {
         return 0u;
     }
-    ac->lock = OS_UNFAIR_LOCK_INIT;
+    atomic_init(&ac->stopping, 0);
+    atomic_init(&ac->audio_live, 0);
     ac->sample_rate = sr;
-    ac->cap_frames = sr; // 1 second stereo ring buffer
-    ac->ring = calloc((size_t)ac->cap_frames * 2u, sizeof(float));
-    if (ac->ring == NULL) {
+    ac->headless = headless_null;
+    uint32_t usable_cap = headless_null ? sr : 1024u;
+    ac->target_fill = (usable_cap < 1024u) ? (usable_cap / 2u) : 512u;
+    if (ac->target_fill < 128u) ac->target_fill = usable_cap;
+    if (!fletch_spsc_init(&ac->spsc, usable_cap)) {
         free(ac);
         return 0u;
     }
     if (!headless_null) {
-        AudioStreamBasicDescription fmt;
-        memset(&fmt, 0, sizeof(fmt));
-        fmt.mSampleRate = (Float64)sr;
-        fmt.mFormatID = kAudioFormatLinearPCM;
-        fmt.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
-        fmt.mBytesPerPacket = 8u;
-        fmt.mFramesPerPacket = 1u;
-        fmt.mBytesPerFrame = 8u;
-        fmt.mChannelsPerFrame = 2u;
-        fmt.mBitsPerChannel = 32u;
-
-        AudioQueueRef aq = NULL;
-        OSStatus st = AudioQueueNewOutput(&fmt, fletch_audio_queue_cb, ac, NULL, NULL, 0u, &aq);
-        if (st == noErr && aq != NULL) {
-            ac->queue = aq;
-            BOOL ok = YES;
-            UInt32 bufBytes = FLETCH_AUDIO_BUF_FRAMES * 2u * (UInt32)sizeof(float);
-            for (int i = 0; i < FLETCH_AUDIO_BUF_COUNT; i++) {
-                st = AudioQueueAllocateBuffer(aq, bufBytes, &ac->bufs[i]);
-                if (st != noErr || ac->bufs[i] == NULL) {
-                    ok = NO;
-                    break;
+        if (fletch_ios_open_unit(ac)) {
+            ac->had_live = 1;
+#if TARGET_OS_IPHONE
+            NSOperationQueue *nq = [[NSOperationQueue alloc] init];
+            nq.maxConcurrentOperationCount = 1;
+            NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+            id intObs = [nc addObserverForName:@"AVAudioSessionInterruptionNotification"
+                                        object:nil
+                                         queue:nq
+                                    usingBlock:^(NSNotification *note) {
+                if (atomic_load_explicit(&ac->stopping, memory_order_acquire) || !ac->had_live) {
+                    return;
                 }
-                memset(ac->bufs[i]->mAudioData, 0, bufBytes);
-                ac->bufs[i]->mAudioDataByteSize = bufBytes;
-                st = AudioQueueEnqueueBuffer(aq, ac->bufs[i], 0u, NULL);
-                if (st != noErr) {
-                    ok = NO;
-                    break;
+                id rawType = note.userInfo[@"AVAudioSessionInterruptionTypeKey"];
+                if ([rawType respondsToSelector:@selector(unsignedIntegerValue)]) {
+                    NSUInteger kind = [rawType unsignedIntegerValue];
+                    if (kind == 1u) {
+                        if (ac->unit != NULL) {
+                            (void)AudioOutputUnitStop(ac->unit);
+                        }
+                        atomic_store_explicit(&ac->audio_live, 0, memory_order_release);
+                    } else if (kind == 0u) {
+                        if (ac->unit != NULL && AudioOutputUnitStart(ac->unit) == noErr) {
+                            atomic_store_explicit(&ac->audio_live, 1, memory_order_release);
+                        } else {
+                            fletch_ios_close_unit(ac);
+                            fletch_spsc_clear_consumer(&ac->spsc);
+                            (void)fletch_ios_open_unit(ac);
+                        }
+                    }
                 }
-            }
-            if (ok && AudioQueueStart(aq, NULL) == noErr) {
-                ac->queue_live = 1;
-            } else {
-                ac->stopping = 1;
-                AudioQueueStop(aq, true);
-                AudioQueueDispose(aq, true);
-                ac->queue = NULL;
-                ac->stopping = 0;
-            }
+            }];
+            id routeObs = [nc addObserverForName:@"AVAudioSessionRouteChangeNotification"
+                                          object:nil
+                                           queue:nq
+                                      usingBlock:^(NSNotification *note) {
+                (void)note;
+                if (atomic_load_explicit(&ac->stopping, memory_order_acquire) || !ac->had_live) {
+                    return;
+                }
+                fletch_ios_close_unit(ac);
+                fletch_spsc_clear_consumer(&ac->spsc);
+                (void)fletch_ios_open_unit(ac);
+            }];
+            ac->notif_queue = (void *)CFBridgingRetain(nq);
+            ac->int_observer = (void *)CFBridgingRetain(intObs);
+            ac->route_observer = (void *)CFBridgingRetain(routeObs);
+#endif
         }
     }
     return (uint64_t)(uintptr_t)ac;
+}
+
+int32_t fletch_ios_audio_start_pull(uint64_t handle, uint64_t ctx) {
+    if (handle == 0u || ctx == 0u || fletch_ios_audio_pull_cb == NULL) {
+        return 0;
+    }
+    FletchAudioCtx *ac = (FletchAudioCtx *)(uintptr_t)handle;
+    if (ac->pull_started) {
+        return 1;
+    }
+    ac->pull_ctx = ctx;
+    if (pthread_create(&ac->pull_worker, NULL, fletch_ios_audio_pull_worker, ac) == 0) {
+        ac->pull_started = 1;
+        return 1;
+    }
+    ac->pull_ctx = 0u;
+    return 0;
 }
 
 void fletch_ios_audio_destroy(uint64_t handle) {
@@ -1201,18 +1305,40 @@ void fletch_ios_audio_destroy(uint64_t handle) {
         return;
     }
     FletchAudioCtx *ac = (FletchAudioCtx *)(uintptr_t)handle;
-    os_unfair_lock_lock(&ac->lock);
-    ac->stopping = 1;
-    AudioQueueRef aq = ac->queue;
-    ac->queue = NULL;
-    ac->queue_live = 0;
-    os_unfair_lock_unlock(&ac->lock);
-    if (aq != NULL) {
-        AudioQueueStop(aq, true);
-        AudioQueueDispose(aq, true);
+    atomic_store_explicit(&ac->stopping, 1, memory_order_release);
+#if TARGET_OS_IPHONE
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    if (ac->int_observer != NULL) {
+        [nc removeObserver:(__bridge id)ac->int_observer];
     }
-    free(ac->ring);
-    ac->ring = NULL;
+    if (ac->route_observer != NULL) {
+        [nc removeObserver:(__bridge id)ac->route_observer];
+    }
+    if (ac->notif_queue != NULL) {
+        NSOperationQueue *nq = (__bridge NSOperationQueue *)ac->notif_queue;
+        [nq waitUntilAllOperationsAreFinished];
+    }
+#endif
+    if (ac->pull_started) {
+        (void)pthread_join(ac->pull_worker, NULL);
+        ac->pull_started = 0;
+    }
+    fletch_ios_close_unit(ac);
+#if TARGET_OS_IPHONE
+    if (ac->int_observer != NULL) {
+        CFBridgingRelease(ac->int_observer);
+        ac->int_observer = NULL;
+    }
+    if (ac->route_observer != NULL) {
+        CFBridgingRelease(ac->route_observer);
+        ac->route_observer = NULL;
+    }
+    if (ac->notif_queue != NULL) {
+        CFBridgingRelease(ac->notif_queue);
+        ac->notif_queue = NULL;
+    }
+#endif
+    fletch_spsc_destroy(&ac->spsc);
     free(ac);
 }
 
@@ -1221,10 +1347,7 @@ int32_t fletch_ios_audio_is_live(uint64_t handle) {
         return 0;
     }
     FletchAudioCtx *ac = (FletchAudioCtx *)(uintptr_t)handle;
-    os_unfair_lock_lock(&ac->lock);
-    int32_t live = ac->queue_live;
-    os_unfair_lock_unlock(&ac->lock);
-    return live;
+    return atomic_load_explicit(&ac->audio_live, memory_order_acquire);
 }
 
 uint32_t fletch_ios_audio_push(uint64_t handle, const float *pcm, size_t sample_count) {
@@ -1232,22 +1355,12 @@ uint32_t fletch_ios_audio_push(uint64_t handle, const float *pcm, size_t sample_
         return 0u;
     }
     FletchAudioCtx *ac = (FletchAudioCtx *)(uintptr_t)handle;
+    if (!ac->headless && ac->had_live && !atomic_load_explicit(&ac->audio_live, memory_order_acquire)) {
+        return 0u;
+    }
     size_t req_sz = sample_count / 2u;
     uint32_t req_frames = (req_sz > (size_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)req_sz;
-    uint32_t pushed = 0u;
-    os_unfair_lock_lock(&ac->lock);
-    uint32_t space = ac->cap_frames - ac->count_frames;
-    uint32_t take = (req_frames < space) ? req_frames : space;
-    for (uint32_t i = 0u; i < take; i++) {
-        uint32_t dst_idx = ac->write_pos * 2u;
-        ac->ring[dst_idx] = pcm[i * 2u];
-        ac->ring[dst_idx + 1u] = pcm[i * 2u + 1u];
-        ac->write_pos = (ac->write_pos + 1u) % ac->cap_frames;
-    }
-    ac->count_frames += take;
-    pushed = take;
-    os_unfair_lock_unlock(&ac->lock);
-    return pushed;
+    return fletch_spsc_push(&ac->spsc, pcm, req_frames);
 }
 
 uint32_t fletch_ios_audio_pull_test(uint64_t handle, float *out_pcm, size_t sample_count) {
@@ -1257,7 +1370,7 @@ uint32_t fletch_ios_audio_pull_test(uint64_t handle, float *out_pcm, size_t samp
     FletchAudioCtx *ac = (FletchAudioCtx *)(uintptr_t)handle;
     size_t req_sz = sample_count / 2u;
     uint32_t req_frames = (req_sz > (size_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)req_sz;
-    return fletch_audio_pull_locked(ac, out_pcm, req_frames);
+    return fletch_spsc_pop(&ac->spsc, out_pcm, req_frames);
 }
 
 uint32_t fletch_ios_audio_queued_frames(uint64_t handle) {
@@ -1265,10 +1378,10 @@ uint32_t fletch_ios_audio_queued_frames(uint64_t handle) {
         return 0u;
     }
     FletchAudioCtx *ac = (FletchAudioCtx *)(uintptr_t)handle;
-    os_unfair_lock_lock(&ac->lock);
-    uint32_t q = ac->count_frames;
-    os_unfair_lock_unlock(&ac->lock);
-    return q;
+    if (!ac->headless && ac->had_live && !atomic_load_explicit(&ac->audio_live, memory_order_acquire)) {
+        return 0u;
+    }
+    return fletch_spsc_queued(&ac->spsc);
 }
 
 static void fletch_ios_stop_haptic_player(id __strong *slot) {
