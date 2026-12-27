@@ -7,7 +7,6 @@ pub struct LinuxContext {
     pub vk_active: bool
     pub width: u32
     pub height: u32
-    pub batch: fletch.Batcher
     pub batch3d: fletch.Batcher3D
     pub textures: fletch.TextureSlotMap
     pub gpu_meshes: fletch.GpuMeshSlotMap
@@ -25,7 +24,6 @@ pub struct LinuxContext {
     pub shadow_failed: bool = false
     pub skybox: fletch.Skybox3D
     pub has_ibl: bool = false
-    pub v2_scratch: Vec<LinuxVertex2D>
     pub v3_scratch: Vec<LinuxVertex3D>
     pub cmd_scratch: Vec<LinuxDrawCmd>
     pub event_scratch: Vec<LinuxEvent>
@@ -40,7 +38,6 @@ pub struct LinuxContext {
 }
 
 priv fn build_linux_context(handle: u64, offscreen: bool, width: u32, height: u32) -> LinuxContext needs { LinuxSys } {
-    let v2_scratch: Vec<LinuxVertex2D> = Vec.with_capacity(4096u64)
     let v3_scratch: Vec<LinuxVertex3D> = Vec.with_capacity(4096u64)
     let cmd_scratch: Vec<LinuxDrawCmd> = Vec.with_capacity(256u64)
     let event_scratch: Vec<LinuxEvent> = Vec.filled(64u64, LinuxEvent { kind: 0u32, code: 0u32, a: 0.0f32, b: 0.0f32 })
@@ -56,7 +53,6 @@ priv fn build_linux_context(handle: u64, offscreen: bool, width: u32, height: u3
         vk_active,
         width,
         height,
-        batch: fletch.Batcher.new(),
         batch3d: fletch.Batcher3D.new(),
         textures: fletch.TextureSlotMap.new(),
         gpu_meshes: fletch.GpuMeshSlotMap.new(),
@@ -73,7 +69,6 @@ priv fn build_linux_context(handle: u64, offscreen: bool, width: u32, height: u3
         shadow_failed: false,
         skybox: fletch.Skybox3D.default(),
         has_ibl: false,
-        v2_scratch,
         v3_scratch,
         cmd_scratch,
         event_scratch,
@@ -771,7 +766,7 @@ priv fn fnv1a_bytes(bytes: [u8]) -> u64 {
 }
 
 pub fn LinuxContext.clear(mut ctx: LinuxContext, c: fletch.Rgba) needs { LinuxSys } {
-    ctx.batch.clear()
+    if ctx.handle != 0u64 { LinuxSys.clear_2d(ctx.handle) }
     ctx.batch3d.clear()
     ctx.clear_color = c
     if ctx.handle == 0u64 { return }
@@ -885,30 +880,13 @@ pub fn LinuxContext.flush_3d(mut ctx: LinuxContext) needs { LinuxSys } {
 
 pub fn LinuxContext.flush(mut ctx: LinuxContext) needs { LinuxSys } {
     ctx.flush_3d()
-    if ctx.handle == 0u64 || ctx.frame_failed || ctx.batch.is_empty() { return }
-    ctx.v2_scratch.clear()
-    for i in 0..ctx.batch.vertices.len() {
-        let v = ctx.batch.vertices[i]
-        ctx.v2_scratch.push(LinuxVertex2D {
-            px: v.pos.x, py: v.pos.y,
-            u: v.uv.x, v: v.uv.y,
-            rgba: pack_rgba_u32(v.color),
-        })
+    if ctx.handle == 0u64 || ctx.frame_failed {
+        if ctx.handle != 0u64 { LinuxSys.clear_2d(ctx.handle) }
+        return
     }
-    ctx.cmd_scratch.clear()
-    for i in 0..ctx.batch.commands.len() {
-        let cmd = ctx.batch.commands[i]
-        ctx.cmd_scratch.push(LinuxDrawCmd {
-            first_index: cmd.first_index,
-            index_count: cmd.index_count,
-            tex_slot: cmd.texture.id,
-            tex_gen: cmd.texture.gen,
-        })
-    }
-    if LinuxSys.submit_batch(ctx.handle, ctx.v2_scratch, ctx.batch.indices, ctx.cmd_scratch) == 0 {
+    if LinuxSys.flush_2d(ctx.handle) == 0 {
         ctx.frame_failed = true
     }
-    ctx.batch.clear_geometry()
 }
 
 pub fn LinuxContext.load_texture(mut ctx: LinuxContext, img: image.Image) -> fletch.TextureId needs { LinuxSys } {
@@ -1289,7 +1267,7 @@ pub fn LinuxContext.end_texture_mode(mut ctx: LinuxContext) needs { LinuxSys } {
     if ctx.target_stack.len() == 0u64 { return }
     if ctx.vk_active {
         if ctx.frame_failed {
-            ctx.batch.clear()
+            LinuxSys.clear_2d(ctx.handle)
             ctx.batch3d.clear()
             LinuxSys.rt_pop_discard(ctx.handle)
             let _ = ctx.target_stack.try_pop()
@@ -1297,7 +1275,7 @@ pub fn LinuxContext.end_texture_mode(mut ctx: LinuxContext) needs { LinuxSys } {
         }
         ctx.flush()
         if ctx.frame_failed {
-            ctx.batch.clear()
+            LinuxSys.clear_2d(ctx.handle)
             ctx.batch3d.clear()
             LinuxSys.rt_pop_discard(ctx.handle)
             let _ = ctx.target_stack.try_pop()
@@ -1479,7 +1457,7 @@ pub fn LinuxContext.snapshot_image(mut ctx: LinuxContext) -> image.Image needs {
         if ctx.vk_active { LinuxSys.shadow_clear(ctx.handle) }
     }
     if ctx.frame_failed {
-        ctx.batch.clear()
+        if ctx.handle != 0u64 { LinuxSys.clear_2d(ctx.handle) }
         ctx.batch3d.clear()
         while ctx.target_stack.len() > 0u64 {
             if ctx.vk_active {
@@ -1492,7 +1470,7 @@ pub fn LinuxContext.snapshot_image(mut ctx: LinuxContext) -> image.Image needs {
     }
     ctx.flush()
     if ctx.frame_failed {
-        ctx.batch.clear()
+        if ctx.handle != 0u64 { LinuxSys.clear_2d(ctx.handle) }
         ctx.batch3d.clear()
     }
     while ctx.target_stack.len() > 0u64 {
@@ -1628,9 +1606,20 @@ priv fn release_linux_window_state(move s: Shared<Mutex<LinuxContext>>) needs { 
     Shared.release_mutex_with(move s) { move ctx => ctx.destroy() }
 }
 
+priv fn linux_state_handle(s: view Shared<Mutex<LinuxContext>>) -> u64 {
+    Shared.with_mutex(s) { ctx => ctx.handle }
+}
+
+priv fn push_camera_2d_to_linux(handle: u64, cam: fletch.Camera2D) needs { LinuxSys } {
+    if handle == 0u64 { return }
+    let sc = if cam.rotation == 0.0f32 { (0.0f32, 1.0f32) } else { std.f32.sin_cos(cam.rotation * fletch.DEG_TO_RAD) }
+    LinuxSys.set_camera_2d(handle, cam.target.x, cam.target.y, cam.offset.x, cam.offset.y, cam.zoom, sc.0, sc.1)
+}
+
 /// Offscreen Vulkan 1.0 renderer (Lavapipe CPU fallback on headless Linux) implementing `Draw` + `Draw3D`.
 pub layer fletch_linux.Offscreen(width: u32, height: u32): fletch.Draw, fletch.Draw3D, fletch_linux.OffscreenControl needs { LinuxSys } {
     let state: Shared<Mutex<LinuxContext>> = new_linux_offscreen_state(width, height)
+    let handle: u64 = linux_state_handle(state)
     defer release_linux_window_state(move state)
     fn width() -> u32 { Shared.with_mutex(state) { ctx => ctx.active_size().0 } }
     fn height() -> u32 { Shared.with_mutex(state) { ctx => ctx.active_size().1 } }
@@ -1638,19 +1627,19 @@ pub layer fletch_linux.Offscreen(width: u32, height: u32): fletch.Draw, fletch.D
         Shared.with_mutex(state) { mut ctx => ctx.clear(c) }
     }
     fn begin_mode_2d(camera: fletch.Camera2D) {
-        Shared.with_mutex(state) { mut ctx => ctx.batch.begin_camera(camera) }
+        push_camera_2d_to_linux(handle, camera)
     }
     fn end_mode_2d() {
-        Shared.with_mutex(state) { mut ctx => ctx.batch.end_camera() }
+        if handle != 0u64 { LinuxSys.clear_camera_2d(handle) }
     }
     fn push_triangle(v0: fletch.Vertex2D, v1: fletch.Vertex2D, v2: fletch.Vertex2D, texture: fletch.TextureId) {
-        Shared.with_mutex(state) { mut ctx => ctx.batch.push_triangle(v0, v1, v2, texture) }
+        if handle != 0u64 { let _ = LinuxSys.push_triangle_2d(handle, v0, v1, v2, texture.id, texture.gen) }
     }
     fn push_quad(v0: fletch.Vertex2D, v1: fletch.Vertex2D, v2: fletch.Vertex2D, v3: fletch.Vertex2D, texture: fletch.TextureId) {
-        Shared.with_mutex(state) { mut ctx => ctx.batch.push_quad(v0, v1, v2, v3, texture) }
+        if handle != 0u64 { let _ = LinuxSys.push_quad_2d(handle, v0, v1, v2, v3, texture.id, texture.gen) }
     }
     fn push_mesh(vertices: [fletch.Vertex2D], indices: [u32], texture: fletch.TextureId) {
-        Shared.with_mutex(state) { mut ctx => ctx.batch.push_mesh(vertices, indices, texture) }
+        if handle != 0u64 { let _ = LinuxSys.push_mesh_2d(handle, vertices, indices, texture.id, texture.gen) }
     }
     fn flush() {
         Shared.with_mutex(state) { mut ctx => ctx.flush() }
@@ -1978,7 +1967,7 @@ pub layer fletch_linux.Offscreen(width: u32, height: u32): fletch.Draw, fletch.D
                 if ctx.vk_active { LinuxSys.shadow_clear(ctx.handle) }
             }
             if ctx.frame_failed {
-                ctx.batch.clear()
+                if ctx.handle != 0u64 { LinuxSys.clear_2d(ctx.handle) }
                 ctx.batch3d.clear()
                 while ctx.target_stack.len() > 0u64 {
                     if ctx.vk_active { LinuxSys.rt_pop_discard(ctx.handle) }
@@ -1998,7 +1987,7 @@ pub layer fletch_linux.Offscreen(width: u32, height: u32): fletch.Draw, fletch.D
                 let _ = ctx.target_stack.try_pop()
             }
             if ctx.frame_failed {
-                ctx.batch.clear()
+                if ctx.handle != 0u64 { LinuxSys.clear_2d(ctx.handle) }
                 ctx.batch3d.clear()
                 return
             }
@@ -2018,6 +2007,7 @@ pub layer fletch_linux.Offscreen(width: u32, height: u32): fletch.Draw, fletch.D
 /// Linux Wayland/X11 + Vulkan window provider implementing `fletch.WindowControl` and `fletch_linux.WindowControl`.
 pub layer fletch_linux.Window(title: str, width: u32, height: u32): fletch.Draw, fletch.Draw3D, fletch.Input, fletch.Time, fletch.WindowControl, fletch_linux.WindowControl needs { LinuxSys } {
     let state: Shared<Mutex<LinuxContext>> = new_linux_window_state(title, width, height)
+    let handle: u64 = linux_state_handle(state)
     defer release_linux_window_state(move state)
     fn width() -> u32 { Shared.with_mutex(state) { ctx => ctx.active_size().0 } }
     fn height() -> u32 { Shared.with_mutex(state) { ctx => ctx.active_size().1 } }
@@ -2025,19 +2015,19 @@ pub layer fletch_linux.Window(title: str, width: u32, height: u32): fletch.Draw,
         Shared.with_mutex(state) { mut ctx => ctx.clear(c) }
     }
     fn begin_mode_2d(camera: fletch.Camera2D) {
-        Shared.with_mutex(state) { mut ctx => ctx.batch.begin_camera(camera) }
+        push_camera_2d_to_linux(handle, camera)
     }
     fn end_mode_2d() {
-        Shared.with_mutex(state) { mut ctx => ctx.batch.end_camera() }
+        if handle != 0u64 { LinuxSys.clear_camera_2d(handle) }
     }
     fn push_triangle(v0: fletch.Vertex2D, v1: fletch.Vertex2D, v2: fletch.Vertex2D, texture: fletch.TextureId) {
-        Shared.with_mutex(state) { mut ctx => ctx.batch.push_triangle(v0, v1, v2, texture) }
+        if handle != 0u64 { let _ = LinuxSys.push_triangle_2d(handle, v0, v1, v2, texture.id, texture.gen) }
     }
     fn push_quad(v0: fletch.Vertex2D, v1: fletch.Vertex2D, v2: fletch.Vertex2D, v3: fletch.Vertex2D, texture: fletch.TextureId) {
-        Shared.with_mutex(state) { mut ctx => ctx.batch.push_quad(v0, v1, v2, v3, texture) }
+        if handle != 0u64 { let _ = LinuxSys.push_quad_2d(handle, v0, v1, v2, v3, texture.id, texture.gen) }
     }
     fn push_mesh(vertices: [fletch.Vertex2D], indices: [u32], texture: fletch.TextureId) {
-        Shared.with_mutex(state) { mut ctx => ctx.batch.push_mesh(vertices, indices, texture) }
+        if handle != 0u64 { let _ = LinuxSys.push_mesh_2d(handle, vertices, indices, texture.id, texture.gen) }
     }
     fn flush() {
         Shared.with_mutex(state) { mut ctx => ctx.flush() }
@@ -2432,7 +2422,7 @@ pub layer fletch_linux.Window(title: str, width: u32, height: u32): fletch.Draw,
                 ctx.batch3d.clear_geometry()
                 if ctx.vk_active { LinuxSys.shadow_clear(ctx.handle) }
             }
-            ctx.batch.clear()
+            if ctx.handle != 0u64 { LinuxSys.clear_2d(ctx.handle) }
             ctx.batch3d.clear()
             while ctx.target_stack.len() > 0u64 {
                 if ctx.vk_active { LinuxSys.rt_pop_discard(ctx.handle) }
@@ -2452,7 +2442,7 @@ pub layer fletch_linux.Window(title: str, width: u32, height: u32): fletch.Draw,
                 if ctx.vk_active { LinuxSys.shadow_clear(ctx.handle) }
             }
             if ctx.frame_failed {
-                ctx.batch.clear()
+                if ctx.handle != 0u64 { LinuxSys.clear_2d(ctx.handle) }
                 ctx.batch3d.clear()
                 while ctx.target_stack.len() > 0u64 {
                     if ctx.vk_active { LinuxSys.rt_pop_discard(ctx.handle) }
@@ -2472,7 +2462,7 @@ pub layer fletch_linux.Window(title: str, width: u32, height: u32): fletch.Draw,
                 let _ = ctx.target_stack.try_pop()
             }
             if ctx.frame_failed {
-                ctx.batch.clear()
+                if ctx.handle != 0u64 { LinuxSys.clear_2d(ctx.handle) }
                 ctx.batch3d.clear()
                 return
             }

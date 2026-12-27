@@ -235,6 +235,45 @@ int32_t fletch_android_shader_draw_tex_depth(
     float dst_h
 );
 int32_t fletch_android_begin_frame(uint64_t handle, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
+void fletch_android_set_camera_2d(
+    uint64_t handle,
+    float target_x,
+    float target_y,
+    float offset_x,
+    float offset_y,
+    float zoom,
+    float rot_sin,
+    float rot_cos
+);
+void fletch_android_clear_camera_2d(uint64_t handle);
+void fletch_android_clear_2d(uint64_t handle);
+int32_t fletch_android_push_triangle_2d(
+    uint64_t handle,
+    const FletchAndroidVertex2D *v0,
+    const FletchAndroidVertex2D *v1,
+    const FletchAndroidVertex2D *v2,
+    uint32_t tex_slot,
+    uint32_t tex_gen
+);
+int32_t fletch_android_push_quad_2d(
+    uint64_t handle,
+    const FletchAndroidVertex2D *v0,
+    const FletchAndroidVertex2D *v1,
+    const FletchAndroidVertex2D *v2,
+    const FletchAndroidVertex2D *v3,
+    uint32_t tex_slot,
+    uint32_t tex_gen
+);
+int32_t fletch_android_push_mesh_2d(
+    uint64_t handle,
+    const FletchAndroidVertex2D *verts,
+    size_t vert_count,
+    const uint32_t *indices,
+    size_t index_count,
+    uint32_t tex_slot,
+    uint32_t tex_gen
+);
+int32_t fletch_android_flush_2d(uint64_t handle);
 int32_t fletch_android_submit_batch(
     uint64_t handle,
     const FletchAndroidVertex2D *verts,
@@ -375,9 +414,10 @@ int32_t fletch_android_bind_window(uint64_t handle, struct ANativeWindow *nw);
 int32_t fletch_android_handle_input_event(uint64_t handle, const struct AInputEvent *ev);
 #endif
 
+void fletch_android_set_env_map_3d(uint64_t handle, uint32_t slot, uint32_t gen);
+
 #ifdef __cplusplus
 }
 #endif
-void fletch_android_set_env_map_3d(uint64_t handle, uint32_t slot, uint32_t gen);
 
 #endif // FLETCH_ANDROID_H
