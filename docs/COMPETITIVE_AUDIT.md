@@ -150,17 +150,27 @@ At the same time, line-by-line inspection uncovered **5 structural bottlenecks**
 
 | Metric | Baseline (`v0.1.0-beta.8`) | Original Target | Measured Status / Revised Scope | Milestone |
 |---|---:|---:|---:|---|
-| 3D Mixed Pile (512 bodies, 8 iters) | `1.890 ms` (TGS) / `1.388 ms` (SI) | `< 0.55 ms/step` | **Missed in M90 (`1.318 ms` — `2.4×` over target)**; physics frozen for honest external benchmarking | M90 (measured) |
-| 3D Sleeping World (512 bodies, `0` contacts) | `81.63 µs/step` | `< 2.0 µs/step` | Improved in M90; validate head-to-head vs Jolt 5.x | M90 / Post-M92 |
-| 3D `Ragdoll3D` `8×10` Sleep Settling | `0 / 80` settled (`0.696 ms`) | `80 / 80` (`< 0.25 ms` active) | **Settling met (`80/80`), active speed missed in M90 (`0.623 ms` — `2.5×` over target)** | M90 (measured) |
+| 3D Mixed Pile (512 bodies, 8 iters) | `1.890 ms` (TGS) / `1.388 ms` (SI) | `< 0.55 ms/step` | **Measured vs Jolt `v5.7.0`:** Fletch `0.698` (`4i`) / `0.748 ms` (`8i`) vs Jolt `1T` `0.372` / `0.343 ms` (`4T`: `0.168 ms`) — **`1.88–2.18×` slower `1T`** | M90 / Post-M92 |
+| 3D Sleeping World (512 bodies, `0` contacts) | `81.63 µs/step` | `< 2.0 µs/step` | **Measured vs Jolt `v5.7.0`:** **`2.44 ns/step`** vs Jolt `247.6 ns/step` (`101×` faster via `world_all_asleep` early-exit) | M90 / Post-M92 |
+| 3D `Ragdoll3D` `8×10` Sleep Settling | `0 / 80` settled (`0.696 ms`) | `80 / 80` (`< 0.25 ms` active) | **Measured vs Jolt `v5.7.0`:** `80/80` asleep by frame `180` (`0.346 ms/step`) vs Jolt `0.118 ms/step` (`10/80` asleep) — **`2.94×` slower** | M90 / Post-M92 |
 | 3D `TriMeshNeighbors3D` Memory | `~72+ B/tri` | `<= 12 B/tri` | Compacted (`4 B/tri` flags) in M90 | M90 |
 | 3D `Cloth3D` (`16×16`, 4×4 iters) | `0.479 ms/frame` (scalar, 1-way) | `< 0.10 ms/frame` | **Missed in M90 (`0.352 ms` — `3.5×` over target)** | M90 (measured) |
-| 2D Rigid-Body Solver (512 3-DOF boxes) | N/A (2-DOF only) | `< 0.35 ms/step` | Shipped in M91 (`v0.1.0-beta.10`); validate head-to-head vs Box2D v3.1 | M91 / Post-M92 |
-| 2D Sleeping World (1,024 bodies) | N/A (no sleep) | `< 2.0 µs/step` | Shipped in M91 (`121.48 ns/step`, `1,024/1,024` asleep) | M91 |
-| Linux/Android Vulkan 2D Batch Overhead | Per-batch `vkWaitForFences` stall | **3-frame-in-flight ring, `0` mid-frame waits** | Active in narrowed M92 | M92 |
-| Native Desktop Audio Latency | `50–100 ms` manual `pump_audio` | **`5–12 ms` auto pull-thread + hot-plug + voice stealing** | Active in narrowed M92 | M92 |
+| 2D Rigid-Body Solver (512 3-DOF boxes) | N/A (2-DOF only) | `< 0.35 ms/step` | **Measured vs Box2D `v3.1.1`:** `0.318 ms/step` vs Box2D `0.147 ms/step` (`1T`, `subStep=4`) — **`2.16×` slower** | M91 / Post-M92 |
+| 2D Sleeping World (1,024 bodies) | N/A (no sleep) | `< 2.0 µs/step` | **Measured vs Box2D `v3.1.1`:** **`76.3 ns/step`** vs Box2D `335.7 ns/step` (`4.40×` faster, `1,024/1,024` asleep) | M91 / Post-M92 |
+| Linux/Android Vulkan 2D Batch Overhead | Per-batch `vkWaitForFences` stall | **3-frame-in-flight ring, `0` mid-frame waits** | Shipped in narrowed M92 (`0.302 ms/frame` Lavapipe incl. readback) | M92 (done) |
+| Native Desktop Audio Latency | `50–100 ms` manual `pump_audio` | **`5–12 ms` auto pull-thread + hot-plug + voice stealing** | Shipped in narrowed M92 (`c_shared/fletch_spsc_audio.h` + `OggStream`) | M92 (done) |
 | GPU SDF Text Draw Calls (100 glyphs) | `100` separate draw calls | **`1` batched draw call** | Kept in trimmed M93 | M93 (trimmed) |
-| Total Web Payload (`.wasm` + `bridge.mjs`) | `.wasm` `299–1,363 KB` + `bridge.mjs` `356,010 B` (`72,434 B` gz) | Report total payload honestly (no `.wasm`-only comparisons) | Disclosed in `docs/BENCHMARKS.md` | M92 / Post-M92 |
+| Total Web Payload (`.wasm` + `bridge.mjs`) | `.wasm` `299–1,363 KB` + `bridge.mjs` `356,010 B` (`72,434 B` gz) | Report total payload honestly (no `.wasm`-only comparisons) | Disclosed in `docs/BENCHMARKS.md` (`bridge.mjs` `357,495 B` / `72,246 B` gz) | M92 / Post-M92 |
+
+### 5b. Real Head-to-Head Summary (AMD EPYC 9355P, Clang 18.1.3 `-O3 -march=x86-64-v3`)
+
+Full tables, pinned SHAs, parity sinks, and notes live in [BENCHMARKS.md](BENCHMARKS.md) Section 12.
+
+| Engine / Baseline | Competitive (≤ 1.4×) | Trails Decisively |
+|---|---|---|
+| **Box2D `v3.1.1` (`1T`, AVX2)** | `sleep_1024` (`76.3` vs `335.7 ns`), `Coll2D` `raycast_2000` (`673.7` vs `482.1 µs`, `1.40×`) | `pile_512` (`2.16×` slower), `stack_10` (`2.45×` slower), `Phys2D` `raycast_2000` (`3.00×` slower) |
+| **Jolt `v5.7.0` (`Release`, AVX2)** | `sleep_512` (`2.44` vs `247.6 ns`), `Phys3D` `raycast_2000` (`209.5` vs `180.7 µs`, `1.16×`, exact `601/2,000` parity) | `pile_256` (`2.33–2.50×` slower `1T`), `pile_512` (`1.88–2.18×` slower `1T`, `4.16–4.46×` vs `4T`), `ragdoll_8x10` (`2.94×` slower `1T`), `Coll3D` `raycast_2000` (`4.03×` slower) |
+| **Raylib `5.5` / Clang 18 C** | `RL-1 collision_100k` (`933.6` vs `842.2 µs`, `1.11×`, exact `3798`/`5777` parity) | `RL-2a` opaque `800×600` fill (`1.65×` slower), `RL-3` `50k` quad staging (`3.14×` slower) |
 
 ---
 

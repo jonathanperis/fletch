@@ -379,3 +379,53 @@ Prior internal M90 3D targets missed on three workloads (to be re-evaluated head
 - `5_cloth_16x16_4x4`: **`0.352 ms/frame`** vs `0.10 ms` target
 
 **92/92 strict `--prove` kernels (`0 checked`)** across `linux`, `macos`, and `windows` CI (added `fletch.audio_select_steal_victim` `3/0` and `fletch.ogg_overlap_add_stereo` `39/0`).
+
+## 12. Head-to-Head Local Benchmarks vs Box2D `v3.1.1`, Jolt Physics `v5.7.0` & Raylib `5.5` (Post-M92 Gate)
+
+Measured on `2026-12-27` on the **exact same machine and ISA target** (no internal-only extrapolation):
+- **Host:** Linux `6.8.0-155-generic x86_64`, AMD EPYC 9355P (4 vCPU, 15 GiB RAM)
+- **Toolchain & ISA:** `Ubuntu clang 18.1.3` (`-O3 -march=x86-64-v3`, AVX2/FMA/F16C/BMI1/LZCNT, AVX-512 OFF) and `blood 0.0.22` (`--release`, default `x86-64-v3`)
+- **Pinned sources (built strictly in `/tmp`, removed afterward):**
+  - **Fletch:** `v0.1.0-beta.11` (`ad4e7bd34ff5a2dc4633be4164f4de18100427ab`), single-threaded
+  - **Box2D:** `v3.1.1` (`8c661469c9507d3ad6fbd2fea3f1aa71669c2fe3`), `BOX2D_AVX2=ON`, `workerCount=1`, `subStepCount=4`
+  - **Jolt Physics:** `v5.7.0` (`cf16769bb0ede9c45d57d06068ff0689e9702f5c`), CMake `Release` (`USE_AVX2=ON`, `USE_AVX512=OFF`, default `-DJPH_PROFILE_ENABLED` / `-DJPH_DEBUG_RENDERER`), `JobSystemSingleThreaded` (`1T`) and `JobSystemThreadPool(3)` (`4T`)
+  - **Raylib:** `5.5` (`c1ab645ca298a2801097931d1079b10ff7eb9df8`), unmodified `CheckCollisionRecs`, `CheckCollisionCircleRec` (`src/rshapes.c`), `ImageClearBackground`, `ImageDrawRectangle`/`ImageDrawRectangleRec`/`ImageDrawPixel`/`GetPixelDataSize` (`src/rtextures.c`, RGBA8 path), plus a standalone C `Vertex2D` + `u32` index quad staging baseline
+- **Methodology:** `1` warmup + `5` timed runs per workload; **median** reported with live checksum/hit/sleep sinks.
+
+### Suite A — 2D Physics: Fletch `PhysicsWorld2D` / `CollisionWorld2D` vs Box2D `v3.1.1` (`1T`, `subStep=4`)
+
+| Workload | Fletch `v0.1.0-beta.11` | Box2D `v3.1.1` (`1T`) | Ratio (`Fletch / Box2D`) | Parity / Notes |
+|---|---:|---:|---:|---|
+| `2D-1 pile_512` (`16×32` boxes, `120` steps) | `0.3183 ms/step` | **`0.1473 ms/step`** | `2.16×` slower | `512/512` awake in both (`sink` `7438655` vs `7261554`) |
+| `2D-2 sleep_1024` (`1,024` resting, `1,000` steps) | **`76.3 ns/step`** | `335.7 ns/step` | **`4.40×` faster** | `1,024/1,024` asleep in both (`awake_dyn_count == 0` early-exit) |
+| `2D-3 stack_10` (`10`-box tower, `180` steps) | `2.984 µs/step` | **`1.220 µs/step`** | `2.45×` slower | Top `(x, y)`: `(-0.0070, 9.4154)` vs `(0.0065, 9.4691)` |
+| `2D-4a raycast_2000` (`Phys2D`, `256` boxes) | `1,444.1 µs` | **`482.1 µs`** | `3.00×` slower | Hits: `1,501` (incl. start overlap) vs `1,468` (Box2D ignores overlap) |
+| `2D-4b raycast_2000` (`Coll2D` + `sync_broadphase`) | `673.7 µs` | **`482.1 µs`** | `1.40×` slower | Hits: `1,336` (`!start_solid`); `1,501 − 1,336 = 165` rays start inside boxes |
+
+### Suite B — 3D Physics: Fletch `PhysicsWorld3D` / `CollisionWorld3D` vs Jolt Physics `v5.7.0`
+
+| Workload | Fletch `v0.1.0-beta.11` (`1T`) | Jolt `v5.7.0` (`1T` / `4T`) | Ratio (`Fletch / Jolt 1T`) | Parity / Notes |
+|---|---:|---:|---:|---|
+| `3D-1a pile_256` (`8×4×8` boxes, `120` steps) | `0.1778 ms/step` (`4i`) / `0.1679` (`8i`) | **`0.0710 ms/step`** (`4v/2p`) / `0.0720` (`10v/2p`) | `2.50×` / `2.33×` slower | `0/256` awake at step `120` in both |
+| `3D-1b pile_512` (`8×8×8` boxes, `120` steps) | `0.6978 ms/step` (`4i`) / `0.7475` (`8i`) | **`0.3720`** (`1T 4v/2p`) / **`0.3425`** (`1T 10v/2p`) / **`0.1677`** (`4T 10v/2p`) | `1.88×` / `2.04×` / `2.18×` slower (`4.16–4.46×` vs `4T`) | Awake at `120`: Fletch `512/512` vs Jolt `96/512` |
+| `3D-2 sleep_512` (`512` resting, `1,000` steps) | **`2.443 ns/step`** | `247.6 ns/step` (`1T`) | **`101×` faster** | `512/512` asleep in both (`world_all_asleep` early-exit) |
+| `3D-3 ragdoll_8x10` (`80` limbs, `72` joints, `180` steps) | `0.3461 ms/step` (`8i`) | **`0.1178 ms/step`** (`1T 10v/2p`) | `2.94×` slower | Asleep at `180`: Fletch `80/80` vs Jolt `10/80` |
+| `3D-4a raycast_2000` (`Phys3D`, `256` boxes) | `209.5 µs` | **`180.7 µs`** | `1.16×` slower | **Exact parity:** `601/2,000` hits, `sink=282889` |
+| `3D-4b raycast_2000` (`Coll3D` + `sync_broadphase`) | `728.6 µs` | **`180.7 µs`** | `4.03×` slower | `555/2,000` (`!start_solid`) |
+
+*(Note: forgetting `CollisionWorld{2D,3D}.sync_broadphase()` after spawning static colliders forces `trace_ray` down the brute-force path: `18,526.6 µs` in 2D and `12,276.8 µs` in 3D.)*
+
+### Suite C — 2D CPU Primitives: Fletch (Pure Blood) vs Raylib `5.5` (Clang 18 C)
+
+| Workload | Fletch `v0.1.0-beta.11` | Raylib `5.5` / C Baseline | Ratio (`Fletch / C`) | Parity / Notes |
+|---|---:|---:|---:|---|
+| `RL-1 collision_100k` (`100k` rec-rec + `100k` circle-rec) | `933.6 µs` | **`842.2 µs`** | `1.11×` slower | **Exact parity:** `hits_rr=3798`, `hits_cr=5777` |
+| `RL-2a image_800x600` (opaque clear + `600×400` rect) | `0.0446 ms/iter` | **`0.0270 ms/iter`** | `1.65×` slower | Matches Raylib `ImageDrawRectangleRec` overwrite semantics |
+| `RL-2b image_800x600` (clear + `alpha=128` SIMD blend) | `0.0795 ms/iter` | N/A *(Raylib overwrites)* | — | Verified `sink=403` |
+| `RL-3 batch_50k` (`50k` rotated/tinted quads × `100` f) | `0.5765 ms/frame` | **`0.1834 ms/frame`** *(C `Vertex2D`)* | `3.14×` slower | Checked bounds + `DrawCmd` coalescing + `Vec` push vs raw C loop |
+
+### Honest Takeaways
+
+- **Where Fletch is genuinely competitive:** `Phys3D` BVH raycasting (`1.16×` of Jolt `v5.7.0`, exact `601/2,000` hit parity), 2D shape collision checks (`1.11×` of Raylib `5.5` C, exact hit parity), `Coll2D` BVH raycasting (`1.40×` of Box2D `v3.1.1`), and `O(1)` sleeping-world early-exits (`76.3 ns/step` in 2D, `2.44 ns/step` in 3D).
+- **Where mature C/C++ engines win decisively:** Box2D `v3.1.1` is **`2.16–2.45×` faster** on active 2D piles/stacks; Jolt `v5.7.0` is **`1.88–2.94×` faster single-threaded** (and **`4.16–4.46×` faster at `4T`**) on active 3D piles and ragdolls — even with Jolt's default `-DJPH_PROFILE_ENABLED` left on; raw Clang 18 C is **`1.65×` faster** on opaque CPU image fill and **`3.14×` faster** on unchecked `Vertex2D` quad staging.
+- **Note on prior claims:** Older roadmap notes referencing "best collision engine in the market" or targets of `< 0.55 ms` / `< 0.25 ms` / `< 0.10 ms` are superseded by the measurements above. Physics feature expansion stays frozen; future optimization only happens when a real game workload requires it.
