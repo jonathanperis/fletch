@@ -2,6 +2,60 @@
 
 All notable changes to **Fletch** are documented in this file.
 
+## [0.1.0-beta.10] - 2026-12-27
+
+Ships the **M91 2D Collision & Physics King** overhaul plus full **Adversarial Review #26** remediation (`docs/ADVERSARIAL-REVIEW-M91.md`, 4 axes / 83 findings resolved): 3-DOF `PhysicsWorld2D` rigid bodies, 3-tree `DynamicBvh2D` + 4-wide SIMD `QuadBvh2D` per-segment `Chain2D` BVH, 2-point clipped manifolds with persistent `ContactManifoldCache2D` warm-starting, 8-wide SIMD 12-color Box2D-v3 Soft Step TGS (`TgsDispatch2D.Scalar` overflow on color 11), union-find sleep islands (`1,024/1,024` asleep at **`121.48 ns/step`**), anti-ghost `Chain2D` & `TileGrid2D.bake_chains()`, 9 articulated 2D joints + breakables, bilateral bullet CCD, `ContactEventKind.{Begin, End, Hit}`, plane-solving `CharacterState2D`, deterministic `"FPS2"` `PhysicsSnapshot2D`, and **`90/90` statically proved kernels (`0 checked`)**.
+
+### Install
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.10 --path pkg/fletch
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.10 --path pkg/fletch_web   # zero --allow-ffi
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.10 --path pkg/fletch_mac --allow-ffi
+blood pkg add math
+blood pkg add image
+blood pkg lock
+blood pkg fetch
+```
+
+### Breaking Changes
+
+- **`Body2D` `Copy` Removal (`pkg/fletch/physics2d.blood`, `A4-10`):** Added `pub fn Body2D.duplicate(b: view Body2D) -> Body2D` for explicit duplication (reused inside `PhysicsSnapshot2D`).
+- **`PhysicsSnapshot2D.restore` returns `bool` (`pkg/fletch/physics2d_snapshot.blood`):** Pre-validates capacities, freelists, joint endpoints, and registered `ConvexPoly2D`/`CompoundShape2D` handles before mutating the target world (zero heap allocations after warmup).
+- **`physics2d_solve_aosoa_block_x8` explicit dispatch (`pkg/fletch/physics2d_tgs.blood`, `A2-02`/`A4-02`):** Added trailing `dispatch: TgsDispatch2D` (`Simd` or `Scalar`) parameter so color-11 overflow executes safely in scalar order.
+
+### Changes
+
+- **3-Tree `DynamicBvh2D`, `QuadBvh2D`, Anti-Ghost `Chain2D`/`TileGrid2D` & Queries (`dyn_bvh2d.blood`, `collision2d.blood`):**
+  - Axis-aligned `dx==0`/`dy==0` ray queries (`is_nan` guard, parallel-ray branch for `+/-Inf`), 3-state `moved_marks` truncation compaction in `Broadphase2D.query_awake_pairs`, post-fat-margin finiteness validation, and fat AABB shrink.
+  - `closest_convex_witness_2d` with Sutherland-Hodgman face-edge clipping for overlapping parallel faces (fixing far-endpoint lever arms and `shape_distance` witnesses), expanding concentric tile-ring `shape_distance` on `TileGrid2D`, centroid-oriented two-sided `Chain2D` + projected Voronoi anti-ghost checks, normalized segment turn tests, duplicate-vertex stripping in `register_chain`, bounds-safe `TileGrid2D.bake_chains`, and scale-independent overlapping push-out in `move_and_slide_into`.
+  - Upgraded `PhysicsWorld2D.step_with_collision` (reusable world scratch, per-body world contact positional scaling, `pw2d_bullet_ccd`, all 9 joints + `pw2d_finalize_joints`, contact events, proxy sync, sleep islands) and `CollisionWorld2D.sync_to_physics2d` (`pw2d_wake_aabb` + `pw2d_sync_body_proxy`).
+  - Expanded `service Collision2D` / `Control` with `register_compound`, `unregister_compound`, `shape_distance`, `trace_hull_all_into`, and `collide_mover_2d_with_up` (plus free wrappers); guarded `unregister_poly` against live `w.compounds`.
+- **2D TGS Solver, Manifolds, Sleep, Joints, CCD, Character & Rollback (`physics2d_tgs.blood`, `physics2d.blood`, `character2d.blood`, `physics2d_snapshot.blood`):**
+  - Dual-axis Capsule-vs-Polygon SAT + swap radius fix, parallel Capsule-vs-Capsule 2-pt manifolds, Poly-Poly hysteresis + fallback, `m2d_clip_seg_plane` `clip_id | 0x04` feature IDs, speculative rigid softness & relaxation skip, NaN/Inf friction guards, sensor-only position integration, Step 5b `active_deep` deepest-point depenetration, `O(1)` `body_no_collide_cnt` guard & sort-dedup `pw2d_emit_contact_events`, and full sleep/wake island propagation.
+  - Fixed `.Rope` slack, `.Prismatic`/`.Wheel` rotating-axis Jacobians, `.Spring` incremental PGS, `.Distance` free-range & equal-locked limits, `.Motor` 2×2 effective mass + body A reaction torque + angle wrap, `pw2d_finalize_joints` reaction routing, and bilateral bullet CCD (`ccd_fast_bodies` oncoming targets + `pw2d_apply_ccd_pos_correction`).
+  - `solve_planes_2d` push relaxation + degenerate-normal skip + strict `push_limit >= 0`, `clip_vector_2d` acute-wedge clamping, `emit_single_mover_plane_2d` `offset = sep` fix + multi-plane `Chain`/`TileGrid`/`Compound`, `CharacterInput2D.IDLE`, `CharacterState2D.at`, and full `CharacterState2D.step` sweep/platform/crouch/corner/snap remediation.
+  - Zero-alloc `PhysicsSnapshot2D.restore -> bool` (`broadphase.clear()` + canonical re-insert, linear-probe `manifold_cache` rehash, recomputed counters, `ccd_adv_frac = 0.0`), strict `"FPS2"` `from_bytes` validation, commutative manifold-cache hashing invariant across `contact_cap`, and symmetric `PhysicsWorld2D.{capture_snapshot, capture_snapshot_into, restore_snapshot, state_checksum}`.
+  - Removed unused `recycle_cache`/`pair_{a,b}_scratch` from `PhysicsWorld2D`; switched `examples/showcase/bench_engine.blood` 2D benchmark to `pb_brute.step_brute` vs `pb_grid.step`.
+- **Benchmarks (`docs/BENCHMARKS.md` Section 10, AMD EPYC 9355P `--release`, `BENCH_SINK=117799`):**
+  - `1_active_512_tgs_vs_brute`: **`0.239 ms/step`** vs `1.486 ms/step` (**`6.23×` faster**, `13,248` contacts parity).
+  - `2_sleep_1024`: **`1,024/1,024` asleep** in `34` frames, **`121.48 ns/step`** (`0` contacts).
+  - `3_chain_1000_aabb_10k`: **`0.330 ms`** vs `3.260 ms` linear (**`9.88×` faster**, `39,989` hits parity); `10k` rays **`0.361 ms`** (`10,000` hits).
+  - `4_char2d_10k`: **`0.859 µs/step`** (`1.16M` steps/s, zero alloc).
+  - `5_snap_128_rt100`: **`20.21 µs/roundtrip`**, `"FPS2"` wire **`15,621 B`**, `from_bytes` **`34.41 µs/decode`**.
+
+### Verification
+
+- `blood check`: `ok: check`; `blood lint pkg/ examples/`: `ok: 0 lint findings`.
+- `blood test --skip-tag display`: Linux **`316/316`** (`70` skipped, `0` failed, `0` refused; incl. `@budget(max_heap_allocs: 0)` tests for `PhysicsWorld2D.step`, `PhysicsSnapshot2D` capture/restore, and `CharacterState2D.step`).
+- `blood test --seeds 0:64 -k 'property:'`: **`69/69` passed** (incl. upgraded M91B snapshot fuzz `restore` + `step`).
+- Standalone `--prove`: **`90/90`** kernels at `0 checked` (enforced across `linux`, `macos`, and `windows` CI; plus standalone `physics2d_solve_joints` `17/0` and `physics2d_narrowphase_brute` `12/0`).
+- Lavapipe ASan (`pkg/fletch_linux/`): **`24/24` passed** (`0` leaks).
+- Super Mango Whimsy real-asset `round4_probe` (read-only temp copy): **`9/9` passed** (`236/236` combined workspace, `0` lint findings).
+- Deterministic `hello_frame.main`: `fnv1a=14484642444526898942`.
+- Wasm32 `--release --opt z` (`clang 18` / `lld 18`): `collision_arena_web` **`910,509 B`**, `terra_bot_web` **`761,355 B`**, `nebula_drift_web` **`299,111 B`**, `fletch_web` **`1,362,657 B`** (`+0 B` byte-exact isolation, all **`0` imports**).
+
 ## [0.1.0-beta.9] - 2026-12-27
 
 Ships the **M90 3D Collision & Physics King** overhaul plus full **Adversarial Review #25** remediation (`51/51` findings closed or documented across Batch A and Batch B): AoSoA 8-wide SIMD TGS Softness, 4-wide SIMD dual-tree `QuadBvh3D`, persistent `ContactManifoldCache3D` warm-starting & contact recycling, full articulated joints (`Fixed`, `Slider`, `SwingTwist`, `Generic6Dof`, breakable events, implicit PD servos, `Ragdoll3D` `80/80` settling), `Cylinder`/`TaperedCapsule`/dynamic `CompoundShape3D` PAT inertia & CCD, SIMD-colored two-way `Cloth3D` with dihedral bend (`2.35×` faster), deterministic `"FPS3"` `PhysicsSnapshot3D`, compact `4 B/tri` `TriMeshNeighbors3D`, and **`77/77` statically proved kernels (`0 checked`)**.

@@ -340,3 +340,18 @@ Measured on `2026-12-27` (Linux `6.8.0-155-generic x86_64`, AMD EPYC 9355P 4 vCP
 | `7_parallel_8x16` | 8 separated 16-box stacks (`128` bodies), `step` vs zero-alloc `step_islands` | `22.461 / 33.428 ms` | **`0.225 / 0.334 ms/step`** | `50,116 / 50,064` contacts (`step_islands` runs inline on pure `caps: []`) |
 
 **77/77 strict `--prove` kernels (`0 checked`)** across `linux`, `macos`, and `windows` CI (replaced `solve_single_joint_vel` with `fletch.solve_single_joint_vel_ex` `40/0`, added `physics3d_integrate_vel` `32/0`, `physics3d_integrate_pos` `13/0`, `cloth_xpbd_solve_dihedral_bend` `45/0`, `hull_clip_faces_into` `4/0`, `ContactManifoldCache3D.store_point` `38/0`, `ContactManifoldCache3D.lookup_point` `32/0`, plus M90A/B `QuadBvh3D`/`AoSoA`/`Cloth` kernels).
+
+## 10. M91 2D Collision & Physics King Benchmarks (`--release`)
+
+Measured on `2026-12-27` (Linux `6.8.0-155-generic x86_64`, AMD EPYC 9355P 4 vCPU, 15 GiB RAM, `blood 0.0.22` `--release`, warmed with `BENCH_SINK=117799`).
+
+| Scenario | Configuration | Total Time | Per Step / Op | Notes |
+|---|---|---:|---:|---|
+| `1_active_512_tgs_vs_brute` | `512` dynamic boxes (`20`-step warm, `100` steps) | `23.860 ms` vs `148.646 ms` | **`0.239 ms/step`** vs `1.486 ms/step` | **`6.23×` faster** (`13,248` contacts, exact parity) |
+| `2_sleep_1024` | `1,024` resting boxes (`34`-frame natural settle + `100` steps) | **`0.012 ms`** | **`121.48 ns/step`** | **`1,024/1,024` asleep**, `0` contacts |
+| `3_chain_1000_aabb_10k` | `1,000`-seg `QuadBvh2D` vs linear scan (`10,000` AABB queries) | **`0.330 ms`** vs `3.260 ms` | **`33.0 ns/query`** | **`9.88×` faster** (`39,989` hits, exact parity) |
+| `3b_chain_1000_ray_10k` | `1,000`-seg `QuadBvh2D` (`10,000` vertical ray queries) | **`0.361 ms`** | **`36.1 ns/query`** | `10,000` hits (axis-aligned `dx == 0`) |
+| `4_char2d_10k` | `CharacterState2D.step` (`10,000` steps vs `TileGrid2D` + slope) | **`8.588 ms`** | **`0.859 µs/step`** | Zero-alloc plane-solving controller (`1.16M` steps/s) |
+| `5_snap_128_rt100` | `PhysicsSnapshot2D` capture + zero-alloc restore (`128` bodies, `100` rt) | **`2.021 ms`** | **`20.21 µs/rt`** | Strict `"FPS2"` wire: **`15,621 B`**, `from_bytes` **`34.41 µs/decode`** |
+
+**90/90 strict `--prove` kernels (`0 checked`)** across `linux`, `macos`, and `windows` CI (added 13 M91 2D kernels: `dyn_bvh2d_query_{aabb,ray}`, `quad_bvh2d_query_{aabb,ray}`, `ContactManifoldCache2D.{lookup,store}_point`, `physics2d_recycle_contacts_x8`, `physics2d_solve_aosoa_block_x8`, `physics2d_integrate_{vel,pos}`, `physics2d_solve_single_joint_vel`, `solve_planes_2d`, `clip_vector_2d`; standalone `physics2d_solve_joints` `17/0` and `physics2d_narrowphase_brute` `12/0` also verified).

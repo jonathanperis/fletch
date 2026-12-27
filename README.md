@@ -2,18 +2,18 @@
 
 **A native 2D/3D game and graphics engine for Blood.**
 
-`fletch` is a ground-up pure-core (`caps: []`, `test_caps: []`) 2D/3D rendering, physics, animation, terrain, text, vector path, and streaming audio engine written in **Blood `0.0.22`** (pinned in [workspace.blood](workspace.blood)). Composing directly on Blood's zero-alloc packages (`math`, `color`, `image`, `shader`, `noise`, `materials`, and `flac`, with `abi` in hardware backends), it runs one shared simulation across 7 backends — Headless Software, macOS/iOS Metal, Linux/Android Vulkan, Windows D3D11, and zero-import Wasm32 WebGPU/WebGL2 — backed by 77 statically loop-proved zero-bounds-check kernels. *(Originally inspired by raylib's immediate-mode ergonomics.)*
+`fletch` is a ground-up pure-core (`caps: []`, `test_caps: []`) 2D/3D rendering, physics, animation, terrain, text, vector path, and streaming audio engine written in **Blood `0.0.22`** (pinned in [workspace.blood](workspace.blood)). Composing directly on Blood's zero-alloc packages (`math`, `color`, `image`, `shader`, `noise`, `materials`, and `flac`, with `abi` in hardware backends), it runs one shared simulation across 7 backends — Headless Software, macOS/iOS Metal, Linux/Android Vulkan, Windows D3D11, and zero-import Wasm32 WebGPU/WebGL2 — backed by 90 statically loop-proved zero-bounds-check kernels. *(Originally inspired by raylib's immediate-mode ergonomics.)*
 
 **Docs & Live Wasm32 Demos (canonical source of truth):** [jonathanperis.dev/fletch](https://jonathanperis.dev/fletch/)
 
 > The previous Bend 2 implementation is preserved intact at git tag **`archive/bend2`**.
 
-## Add Fletch to Your Project (`v0.1.0-beta.9`)
+## Add Fletch to Your Project (`v0.1.0-beta.10`)
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.9 --path pkg/fletch
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.9 --path pkg/fletch_mac --allow-ffi
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.10 --path pkg/fletch
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.10 --path pkg/fletch_mac --allow-ffi
 blood pkg add math
 blood pkg add image
 blood pkg lock
@@ -37,10 +37,11 @@ blood run hello_frame.main
 
 - [workspace.blood](workspace.blood) — workspace root pinning Blood `0.0.22`
 - [AGENTS.md](AGENTS.md) — rules, workflow, and Blood `0.0.22` idioms for contributors & agents
-- [CHANGELOG.md](CHANGELOG.md) — SemVer release notes (`v0.1.0-alpha.1` → `v0.1.0-beta.9`)
+- [CHANGELOG.md](CHANGELOG.md) — SemVer release notes (`v0.1.0-alpha.1` → `v0.1.0-beta.10`)
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — ground-up architecture specification
-- [docs/ROADMAP.md](docs/ROADMAP.md) — milestones M0 → M90 (`v0.1.0-beta.9`)
-- [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — Apple M1 & AMD EPYC `--release` benchmarks (BunnyMark, unbiased 307.2k-tri `GpuMeshId`, engine subsystems, portable SIMD/blur/PNG/audio/glyph/`Path2D`, 3D ghost-edge/SIMD hull SAT/CCD/sleep/TGS/Cloth3D/Snapshot, Wasm32 `--opt z`, 77/77 strict kernel `--prove`)
+- [docs/ROADMAP.md](docs/ROADMAP.md) — milestones M0 → M91 (`v0.1.0-beta.10`)
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — Apple M1 & AMD EPYC `--release` benchmarks (BunnyMark, unbiased 307.2k-tri `GpuMeshId`, engine subsystems, portable SIMD/blur/PNG/audio/glyph/`Path2D`, 3D & 2D collision/physics/sleep/TGS/Cloth3D/Snapshot, Wasm32 `--opt z`, 90/90 strict kernel `--prove`)
+- [docs/ADVERSARIAL-REVIEW-M91.md](docs/ADVERSARIAL-REVIEW-M91.md) — twenty-sixth adversarial review (M91 2D collision, TGS, joints, CCD, character & snapshot, 83 findings resolved)
 - [docs/ADVERSARIAL-REVIEW-M19.md](docs/ADVERSARIAL-REVIEW-M19.md) — third adversarial review (M17B–M19) & M20A/M20B remediation log
 - [docs/ADVERSARIAL-REVIEW-M23.md](docs/ADVERSARIAL-REVIEW-M23.md) — fourth adversarial review (M20B–M23, `54/54` resolved across M24A–M24C)
 - [docs/ADVERSARIAL-REVIEW-M25.md](docs/ADVERSARIAL-REVIEW-M25.md) — fifth adversarial review (M24–M25, `50/50` resolved across M26A–M26B)
