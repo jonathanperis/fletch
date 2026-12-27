@@ -95,13 +95,13 @@ pub struct WebSkyboxUniforms {
     pub aurora_b: [f32; 4]
 }
 
-priv fn pack_web_skybox_uniforms(inv: math.Mat4, cam_pos: math.Vec3, sky: fletch.Skybox3D) -> WebSkyboxUniforms {
+priv fn pack_web_skybox_uniforms(inv: math.Mat4, cam_pos: math.Vec3, sky: fletch.Skybox3D, is_hdr: bool) -> WebSkyboxUniforms {
     WebSkyboxUniforms {
         inv_vp_x: [inv.x_axis.x, inv.x_axis.y, inv.x_axis.z, inv.x_axis.w],
         inv_vp_y: [inv.y_axis.x, inv.y_axis.y, inv.y_axis.z, inv.y_axis.w],
         inv_vp_z: [inv.z_axis.x, inv.z_axis.y, inv.z_axis.z, inv.z_axis.w],
         inv_vp_w: [inv.w_axis.x, inv.w_axis.y, inv.w_axis.z, inv.w_axis.w],
-        cam_pos: [cam_pos.x, cam_pos.y, cam_pos.z, 1.0f32],
+        cam_pos: [cam_pos.x, cam_pos.y, cam_pos.z, if is_hdr { 2.0f32 } else { 1.0f32 }],
         fx_params: [sky.star_density, sky.aurora_strength, sky.time_sec, 0.0f32],
         aurora_a: [sky.aurora_color_a.r.to_f32() / 255.0f32, sky.aurora_color_a.g.to_f32() / 255.0f32, sky.aurora_color_a.b.to_f32() / 255.0f32, 1.0f32],
         aurora_b: [sky.aurora_color_b.r.to_f32() / 255.0f32, sky.aurora_color_b.g.to_f32() / 255.0f32, sky.aurora_color_b.b.to_f32() / 255.0f32, 1.0f32],
@@ -4049,13 +4049,13 @@ pub layer fletch_web.GpuPassCanvasLite(width: u32, height: u32): fletch.Draw, fl
     fn draw_skybox_3d(sky: fletch.Skybox3D) {
         Shared.with_mutex(state) { mut r =>
             if r.shadow_active { return }
-            if r.active_rt_id() != 0u32 { return }
             let .Some(cam) = r.batch3d.camera else { return }
             let fw = r.active_width()
             let fh = r.active_height()
             if fw == 0u32 || fh == 0u32 { return }
+            let rt_id = r.active_rt_id()
             r.sky_draw_skybox = sky
-            r.sky_target_rt = 0u32
+            r.sky_target_rt = rt_id
             r.has_skybox = true
             let aspect = fw.to_f32() / fh.to_f32()
             let vp = cam.view_projection(aspect)
@@ -4063,7 +4063,7 @@ pub layer fletch_web.GpuPassCanvasLite(width: u32, height: u32): fletch.Draw, fl
                 .Some(m) => m,
                 .None => math.Mat4.IDENTITY,
             }
-            r.sky_uniforms = pack_web_skybox_uniforms(inv, cam.position, sky)
+            r.sky_uniforms = pack_web_skybox_uniforms(inv, cam.position, sky, r.active_rt_is_hdr())
         }
     }
     fn draw_mesh_instanced_3d(mesh: fletch.Mesh3D, instances: [fletch.Instance3D], texture: fletch.TextureId) {
@@ -4589,7 +4589,7 @@ pub layer fletch_web.GpuPassCanvasLite(width: u32, height: u32): fletch.Draw, fl
             for i in 0..r.d2_ex.len() { out_d2_ex[i] = r.d2_ex[i] }
             for i in 0..r.rt_descs.len() { out_rt_desc[i] = r.rt_descs[i] }
             for i in 0..r.postfx_cmds.len() { out_postfx[i] = r.postfx_cmds[i] }
-            let env_sky = if r.has_skybox && r.sky_target_rt == 0u32 {
+            let env_sky = if r.has_skybox {
                 fletch.Skybox3D {
                     zenith: r.sky_draw_skybox.zenith,
                     horizon: r.sky_draw_skybox.horizon,
@@ -4612,7 +4612,7 @@ pub layer fletch_web.GpuPassCanvasLite(width: u32, height: u32): fletch.Draw, fl
                 d2_ex_count: r.d2_ex.len().to_u32(),
                 rt_count: r.rt_descs.len().to_u32(),
                 postfx_count: r.postfx_cmds.len().to_u32(),
-                has_skybox: if r.has_skybox && r.sky_target_rt == 0u32 { 1u32 } else { 0u32 },
+                has_skybox: if r.has_skybox { (r.sky_target_rt << 8u32) | 1u32 } else { 0u32 },
                 has_shadow: if r.shadow_cfg.enabled { 1u32 } else { 0u32 },
                 shadow_map_size: r.shadow_cfg.map_size,
                 pad0: p0,
@@ -4862,12 +4862,12 @@ pub layer fletch_web.GpuPassCanvas(width: u32, height: u32): fletch.Draw, fletch
                 }
                 if handled { return }
             }
-            if r.active_rt_id() != 0u32 { return }
             let fw = r.active_width()
             let fh = r.active_height()
             if fw == 0u32 || fh == 0u32 { return }
+            let rt_id = r.active_rt_id()
             r.sky_draw_skybox = sky
-            r.sky_target_rt = 0u32
+            r.sky_target_rt = rt_id
             r.has_skybox = true
             let aspect = fw.to_f32() / fh.to_f32()
             let vp = cam.view_projection(aspect)
@@ -4875,7 +4875,7 @@ pub layer fletch_web.GpuPassCanvas(width: u32, height: u32): fletch.Draw, fletch
                 .Some(m) => m,
                 .None => math.Mat4.IDENTITY,
             }
-            r.sky_uniforms = pack_web_skybox_uniforms(inv, cam.position, sky)
+            r.sky_uniforms = pack_web_skybox_uniforms(inv, cam.position, sky, r.active_rt_is_hdr())
         }
     }
     fn draw_mesh_instanced_3d(mesh: fletch.Mesh3D, instances: [fletch.Instance3D], texture: fletch.TextureId) {
@@ -5530,7 +5530,7 @@ pub layer fletch_web.GpuPassCanvas(width: u32, height: u32): fletch.Draw, fletch
             for i in 0..r.d2_ex.len() { out_d2_ex[i] = r.d2_ex[i] }
             for i in 0..r.rt_descs.len() { out_rt_desc[i] = r.rt_descs[i] }
             for i in 0..r.postfx_cmds.len() { out_postfx[i] = r.postfx_cmds[i] }
-            let env_sky = if r.has_skybox && r.sky_target_rt == 0u32 {
+            let env_sky = if r.has_skybox {
                 fletch.Skybox3D {
                     zenith: r.sky_draw_skybox.zenith,
                     horizon: r.sky_draw_skybox.horizon,
@@ -5561,7 +5561,7 @@ pub layer fletch_web.GpuPassCanvas(width: u32, height: u32): fletch.Draw, fletch
                 d2_ex_count: r.d2_ex.len().to_u32(),
                 rt_count: r.rt_descs.len().to_u32(),
                 postfx_count: r.postfx_cmds.len().to_u32(),
-                has_skybox: if r.has_skybox && r.sky_target_rt == 0u32 { 1u32 } else { 0u32 },
+                has_skybox: if r.has_skybox { (r.sky_target_rt << 8u32) | 1u32 } else { 0u32 },
                 has_shadow: if r.shadow_cfg.enabled { 1u32 } else { 0u32 },
                 shadow_map_size: r.shadow_cfg.map_size,
                 pad0: p0,
@@ -5996,9 +5996,9 @@ pub layer fletch_web.GpuCanvas(width: u32, height: u32): fletch.Draw, fletch.Dra
                     }
                     if handled { return }
                 }
-                if r.active_rt_id() != 0u32 { return }
+                let rt_id = r.active_rt_id()
                 r.sky_draw_skybox = sky
-                r.sky_target_rt = 0u32
+                r.sky_target_rt = rt_id
                 r.has_skybox = true
                 let aspect = fw.to_f32() / fh.to_f32()
                 let vp = cam.view_projection(aspect)
@@ -6006,7 +6006,7 @@ pub layer fletch_web.GpuCanvas(width: u32, height: u32): fletch.Draw, fletch.Dra
                     .Some(m) => m,
                     .None => math.Mat4.IDENTITY,
                 }
-                r.sky_uniforms = pack_web_skybox_uniforms(inv, cam.position, sky)
+                r.sky_uniforms = pack_web_skybox_uniforms(inv, cam.position, sky, r.active_rt_is_hdr())
                 return
             }
             let fb = fletch.Framebuffer.new(64u32, 48u32)
@@ -6890,7 +6890,7 @@ pub layer fletch_web.GpuCanvas(width: u32, height: u32): fletch.Draw, fletch.Dra
             for i in 0..r.d2_ex.len() { out_d2_ex[i] = r.d2_ex[i] }
             for i in 0..r.rt_descs.len() { out_rt_desc[i] = r.rt_descs[i] }
             for i in 0..r.postfx_cmds.len() { out_postfx[i] = r.postfx_cmds[i] }
-            let env_sky = if r.has_skybox && r.sky_target_rt == 0u32 {
+            let env_sky = if r.has_skybox {
                 fletch.Skybox3D {
                     zenith: r.sky_draw_skybox.zenith,
                     horizon: r.sky_draw_skybox.horizon,
@@ -6931,7 +6931,7 @@ pub layer fletch_web.GpuCanvas(width: u32, height: u32): fletch.Draw, fletch.Dra
                 d2_ex_count: r.d2_ex.len().to_u32(),
                 rt_count: r.rt_descs.len().to_u32(),
                 postfx_count: r.postfx_cmds.len().to_u32(),
-                has_skybox: if r.has_skybox && r.sky_target_rt == 0u32 { 1u32 } else { 0u32 },
+                has_skybox: if r.has_skybox { (r.sky_target_rt << 8u32) | 1u32 } else { 0u32 },
                 has_shadow: if r.shadow_cfg.enabled { 1u32 } else { 0u32 },
                 shadow_map_size: r.shadow_cfg.map_size,
                 pad0: p0,

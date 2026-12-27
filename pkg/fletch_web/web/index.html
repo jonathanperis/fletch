@@ -7,23 +7,35 @@
   <style>
     html, body { margin: 0; height: 100%; background: #0d1321; color: #eef2ff; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; display: grid; place-items: center; }
     main { display: grid; gap: 12px; justify-items: center; }
-    canvas { width: 640px; height: 480px; border: 1px solid #38bdf8; border-radius: 6px; background: #000; }
+    canvas { width: 800px; height: 600px; border: 1px solid #38bdf8; border-radius: 6px; background: #000; display: block; }
     button { background: #0284c7; color: white; border: 0; border-radius: 4px; padding: 6px 12px; cursor: pointer; font: inherit; }
+    body.poster { overflow: hidden; }
+    body.poster main { gap: 0; }
+    body.poster canvas { width: 800px; height: 600px; border: 0; border-radius: 0; }
+    body.poster .chrome { display: none; }
   </style>
 </head>
 <body>
   <main>
-    <canvas id="screen" width="640" height="480"></canvas>
-    <div>
+    <canvas id="screen" width="800" height="600"></canvas>
+    <div class="chrome">
       <span id="status">Loading Wasm32...</span>
       <button id="audio" type="button">Play Audio</button>
     </div>
   </main>
   <script type="module">
-    import { mountFletchWeb, mountNebulaWeb, mountTerraWeb, mountM15Web } from "./bridge.mjs";
+    import { mountFletchWeb, mountNebulaWeb, mountTerraWeb, mountM15Web, mountCollisionArenaWeb, mountShowcaseWeb } from "./bridge.mjs";
     const params = new URLSearchParams(location.search);
     const mode = params.get("mode") || "demo";
-    const wasmUrl = params.get("wasm") || (mode === "nebula" ? "./nebula_drift_web.wasm" : mode === "terra" ? "./terra_bot_web.wasm" : "./fletch_web.wasm");
+    if (params.get("poster") === "1") document.body.classList.add("poster");
+    const defaultWasm = mode === "arena"
+      ? "./collision_arena_web.wasm"
+      : mode === "nebula"
+        ? "./nebula_drift_web.wasm"
+        : mode === "terra"
+          ? "./terra_bot_web.wasm"
+          : "./fletch_web.wasm";
+    const wasmUrl = params.get("wasm") || defaultWasm;
     const preferredBackend = params.get("backend") || "auto";
     const status = document.getElementById("status");
     const state = { ready: false, mode, backend: null, preferredBackend, frames: 0, camMode: 0, dspPreset: 0, score: 0, error: null };
@@ -35,55 +47,25 @@
         audioOn = false;
         audioBtn.textContent = "Play Audio";
       };
-      const mount = mode === "nebula"
-        ? await mountNebulaWeb({
-            wasmUrl,
-            canvas: document.getElementById("screen"),
-            width: 640,
-            height: 480,
-            preferredBackend,
-            onAudioStop: syncAudioStopped,
-            onFrame(hdr) {
-              state.frames += 1;
-              state.camMode = hdr.camMode;
-              state.dspPreset = hdr.dspPreset;
-              state.score = hdr.score;
-            },
-          })
-        : mode === "terra"
-          ? await mountTerraWeb({
-              wasmUrl,
-              canvas: document.getElementById("screen"),
-              width: 640,
-              height: 480,
-              preferredBackend,
-              onAudioStop: syncAudioStopped,
-              onFrame(hdr) {
-                state.frames += 1;
-                state.camMode = hdr.camMode;
-                state.dspPreset = hdr.dspPreset;
-                state.score = hdr.score;
-              },
-            })
-        : mode === "m15"
-          ? await mountM15Web({
-              wasmUrl,
-              canvas: document.getElementById("screen"),
-              width: 640,
-              height: 480,
-              preferredBackend,
-              onFrame() {
-                state.frames += 1;
-              },
-            })
-        : await mountFletchWeb({
-            wasmUrl,
-            canvas: document.getElementById("screen"),
-            width: 320,
-            height: 240,
-            preferredBackend,
-            onAudioStop: syncAudioStopped,
-          });
+      const canvas = document.getElementById("screen");
+      const onFrameHdr = (hdr) => {
+        state.frames += 1;
+        state.camMode = hdr.camMode;
+        state.dspPreset = hdr.dspPreset;
+        state.score = hdr.score;
+      };
+      const mount = mode === "arena"
+        ? await mountCollisionArenaWeb({ wasmUrl, canvas, width: 800, height: 600, preferredBackend, onAudioStop: syncAudioStopped, onFrame: onFrameHdr })
+        : mode === "showcase"
+          ? await mountShowcaseWeb({ wasmUrl, canvas, width: 800, height: 600, preferredBackend, onFrame: onFrameHdr })
+          : mode === "nebula"
+            ? await mountNebulaWeb({ wasmUrl, canvas, width: 800, height: 600, preferredBackend, onAudioStop: syncAudioStopped, onFrame: onFrameHdr })
+            : mode === "terra"
+              ? await mountTerraWeb({ wasmUrl, canvas, width: 800, height: 600, preferredBackend, onAudioStop: syncAudioStopped, onFrame: onFrameHdr })
+              : mode === "m15"
+                ? await mountM15Web({ wasmUrl, canvas, width: 640, height: 480, preferredBackend, onFrame() { state.frames += 1; } })
+                : await mountFletchWeb({ wasmUrl, canvas, width: 320, height: 240, preferredBackend, onAudioStop: syncAudioStopped });
+      window.__fletchMount = mount;
       state.ready = true;
       state.backend = mount.backend;
       state.frames = Math.max(state.frames, 1);
@@ -91,13 +73,17 @@
         const countFrames = () => { state.frames += 1; if (state.frames < 120) requestAnimationFrame(countFrames); };
         requestAnimationFrame(countFrames);
       }
-      const baseStatus = mode === "nebula"
-        ? `Nebula Drift (${mount.backend}) — WASD/Arrows steer, Space boost, C camera, F DSP`
-        : mode === "terra"
-          ? `Terra Bot (${mount.backend}) — WASD move, Q/E turn, C camera, H shadows, R reset`
-        : mode === "m15"
-          ? `M15 Modern GPU (${mount.backend}) — PCF shadows, IBL, instancing, RT + Bloom, blend/scissor`
-          : `Backend: ${mount.backend} (0-import Wasm32)`;
+      const baseStatus = mode === "arena"
+        ? `Collision Arena (${mount.backend}) — 1-4 scenario, Space fire, V inspector, R reset, Drag orbit`
+        : mode === "showcase"
+          ? `PBR & Shader Diorama (${mount.backend}) — L golden/aurora, V colliders, R reset, Drag orbit`
+          : mode === "nebula"
+            ? `Nebula Drift (${mount.backend}) — WASD/Arrows steer, Space boost, C camera, F DSP, V corridor`
+            : mode === "terra"
+              ? `Terra Bot (${mount.backend}) — WASD move, Q/E turn, Space shockwave, C camera, H shadows, V inspector, R reset`
+              : mode === "m15"
+                ? `M15 Modern GPU (${mount.backend}) — PCF shadows, IBL, instancing, RT + Bloom, blend/scissor`
+                : `Backend: ${mount.backend} (0-import Wasm32)`;
       status.textContent = baseStatus;
       if (typeof mount.startAudioStream !== "function") {
         audioBtn.disabled = true;
