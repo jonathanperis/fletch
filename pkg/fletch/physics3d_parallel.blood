@@ -110,6 +110,10 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
         off = off + counts[col].to_u64()
     }
 
+    if n_j > 0u64 {
+        apply_all_joint_angular_damping(job.joints, mut job.bodies, dt64)
+    }
+    let any_lin_lock = false
     for col in 0..PHYSICS3D_COLOR_COUNT {
         let c_start = job.color_scratch.color_offsets[col].to_u64()
         let c_cnt = job.color_scratch.color_counts[col].to_u64()
@@ -133,6 +137,9 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
             let inv_ma = if is_terrain { 0.0f32 } else { job.bodies[ia].inv_mass }
             let inv_mb = job.bodies[ib].inv_mass
             if !std.f32.is_finite(inv_ma) || !std.f32.is_finite(inv_mb) || inv_ma + inv_mb <= 0.0f32 { continue }
+            let lock_la = if is_terrain { 0u8 } else { job.bodies[ia].lock_lin_axes }
+            let lock_lb = job.bodies[ib].lock_lin_axes
+            if lock_la != 0u8 || lock_lb != 0u8 { any_lin_lock = true }
 
             if job.body_counts[ib] == 0u32 {
                 job.body_inv_i[ib] = apply_ang_lock_inv_i(inv_inertia_3d_from_body(job.bodies[ib].rot, job.bodies[ib].inv_inertia_local), job.bodies[ib].lock_ang_axes)
@@ -161,19 +168,19 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
             let rn_b = rb.cross(unit_n)
             let irn_a = if is_terrain { math.Vec3.ZERO } else { inv_inertia_3d_mul(inv_ia, rn_a) }
             let irn_b = inv_inertia_3d_mul(inv_ib, rn_b)
-            let kn = inv_ma + inv_mb + rn_a.dot(irn_a) + rn_b.dot(irn_b)
+            let kn = eff_inv_m_along(inv_ma, lock_la, unit_n) + eff_inv_m_along(inv_mb, lock_lb, unit_n) + rn_a.dot(irn_a) + rn_b.dot(irn_b)
             if kn <= 1e-8f32 || !std.f32.is_finite(kn) { continue }
             let (t1, t2) = tangent_basis(unit_n)
             let rt1_a = if is_terrain { math.Vec3.ZERO } else { ra.cross(t1) }
             let rt1_b = rb.cross(t1)
             let irt1_a = if is_terrain { math.Vec3.ZERO } else { inv_inertia_3d_mul(inv_ia, rt1_a) }
             let irt1_b = inv_inertia_3d_mul(inv_ib, rt1_b)
-            let kt1 = inv_ma + inv_mb + rt1_a.dot(irt1_a) + rt1_b.dot(irt1_b)
+            let kt1 = eff_inv_m_along(inv_ma, lock_la, t1) + eff_inv_m_along(inv_mb, lock_lb, t1) + rt1_a.dot(irt1_a) + rt1_b.dot(irt1_b)
             let rt2_a = if is_terrain { math.Vec3.ZERO } else { ra.cross(t2) }
             let rt2_b = rb.cross(t2)
             let irt2_a = if is_terrain { math.Vec3.ZERO } else { inv_inertia_3d_mul(inv_ia, rt2_a) }
             let irt2_b = inv_inertia_3d_mul(inv_ib, rt2_b)
-            let kt2 = inv_ma + inv_mb + rt2_a.dot(irt2_a) + rt2_b.dot(irt2_b)
+            let kt2 = eff_inv_m_along(inv_ma, lock_la, t2) + eff_inv_m_along(inv_mb, lock_lb, t2) + rt2_a.dot(irt2_a) + rt2_b.dot(irt2_b)
 
             let va = if is_terrain { math.Vec3.ZERO } else { job.bodies[ia].vel }
             let wa = if is_terrain { math.Vec3.ZERO } else { job.bodies[ia].ang_vel }
@@ -221,7 +228,8 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
 
             job.prep_tgs.ia[dst] = if is_terrain { 0xFFFFFFFFu32 } else { ia.to_u32() }
             job.prep_tgs.ib[dst] = ib.to_u32()
-            job.prep_tgs.inv_ma[dst] = inv_ma; job.prep_tgs.inv_mb[dst] = inv_mb
+            job.prep_tgs.inv_ma[dst] = if lock_la == 7u8 { 0.0f32 } else { inv_ma }
+            job.prep_tgs.inv_mb[dst] = if lock_lb == 7u8 { 0.0f32 } else { inv_mb }
             job.prep_tgs.nx[dst] = unit_n.x; job.prep_tgs.ny[dst] = unit_n.y; job.prep_tgs.nz[dst] = unit_n.z
             job.prep_tgs.t1x[dst] = t1.x; job.prep_tgs.t1y[dst] = t1.y; job.prep_tgs.t1z[dst] = t1.z
             job.prep_tgs.t2x[dst] = t2.x; job.prep_tgs.t2y[dst] = t2.y; job.prep_tgs.t2z[dst] = t2.z
@@ -251,10 +259,7 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
 
     for ji in 0..n_j {
         job.joint_states[ji] = empty_joint_solver_state_3d()
-        job.joint_ext[ji].j_swing = 0.0; job.joint_ext[ji].j_twist = 0.0; job.joint_ext[ji].j_servo = 0.0
-        job.joint_ext[ji].lin_x = 0.0; job.joint_ext[ji].lin_y = 0.0; job.joint_ext[ji].lin_z = 0.0
-        job.joint_ext[ji].ang_x = 0.0; job.joint_ext[ji].ang_y = 0.0; job.joint_ext[ji].ang_z = 0.0
-        job.joint_ext[ji].last_force = 0.0f32; job.joint_ext[ji].last_torque = 0.0f32
+        reset_joint_ext_step_3d(mut job.joint_ext[ji])
         job.joint_ext[ji].initialized = true
     }
 
@@ -341,7 +346,7 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
             for ji in 0..n_j {
                 let jnt: view Joint3D = job.joints[ji]
                 let st = job.joint_states[ji]
-                let (_did, nst) = solve_single_joint_vel_ex(jnt, mut st, mut job.joint_ext[ji], mut job.bodies, dt64, inv_dt64)
+                let (_did, nst) = solve_single_joint_vel_ex(jnt, mut st, mut job.joint_ext[ji], mut job.bodies, dt64, inv_dt64, false)
                 job.joint_states[ji] = nst
             }
             for i in 0..b_len {
@@ -352,7 +357,21 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
                     job.b_wx[i] = wl.x; job.b_wy[i] = wl.y; job.b_wz[i] = wl.z
                 }
             }
+        } else if any_lin_lock {
+            for i in 0..b_len {
+                if job.body_counts[i] > 0u32 && job.bodies[i].lock_lin_axes != 0u8 {
+                    let vl = apply_axis_lock_v3(math.Vec3.new(job.b_vx[i], job.b_vy[i], job.b_vz[i]), job.bodies[i].lock_lin_axes)
+                    job.b_vx[i] = vl.x; job.b_vy[i] = vl.y; job.b_vz[i] = vl.z
+                }
+            }
         }
+    }
+
+    if n > 0u64 {
+        apply_sphere_rolling_resistance(
+            job.bodies, job.body_inv_i, job.prep_tgs.ia, job.prep_tgs.ib, job.prep_tgs.sep, job.prep_tgs.mu, job.prep_tgs.jn,
+            job.prep_tgs.col_start, job.prep_tgs.col_count, mut job.b_wx, mut job.b_wy, mut job.b_wz,
+        )
     }
 
     for i in 0..b_len {
@@ -485,7 +504,18 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
         project_single_joint_pos(jnt, mut job.bodies)
     }
 
-    physics3d_integrate_pos(mut job.bodies, dt)
+    // Integrate only dynamic bodies owned by this island so static/kinematic mirrors stay frozen.
+    let safe_dt = std.f32.clamp(dt, 0.0f32, 0.25f32)
+    for i in 0..b_len {
+        if i >= job.is_dyn_member.len() || !job.is_dyn_member[i] || !job.bodies[i].alive || job.bodies[i].is_sleeping { continue }
+        let v = apply_axis_lock_v3(safe_v3(job.bodies[i].vel, math.Vec3.ZERO), job.bodies[i].lock_lin_axes)
+        let new_p = safe_v3(job.bodies[i].pos, math.Vec3.ZERO).add(v.scale(safe_dt))
+        if new_p.is_finite() { job.bodies[i].pos = new_p }
+        let rot = if job.bodies[i].rot.is_finite() { job.bodies[i].rot.normalize_or_identity() } else { math.Quat.IDENTITY }
+        let w_v = apply_axis_lock_v3(safe_v3(job.bodies[i].ang_vel, math.Vec3.ZERO), job.bodies[i].lock_ang_axes)
+        let next_q = math.Quat.integrate(rot, w_v, safe_dt).normalize_or_identity()
+        if next_q.is_finite() { job.bodies[i].rot = next_q }
+    }
 
     if n_j > 0u64 {
         for i in 0..b_len {
@@ -526,7 +556,7 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
                             mut job.prep_tgs.jn, mut job.prep_tgs.jt1, mut job.prep_tgs.jt2,
                             mut job.b_vx, mut job.b_vy, mut job.b_vz,
                             mut job.b_wx, mut job.b_wy, mut job.b_wz,
-                            pi, 1u64, 0.0f32, 1.0f32, 0.0f32, inv_dt, 0.0f32, false,
+                            pi, 1u64, 0.0f32, 1.0f32, 0.0f32, inv_dt, 0.0f32, true,
                         )
                     }
                 } else {
@@ -552,7 +582,7 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
                         mut job.prep_tgs.jn, mut job.prep_tgs.jt1, mut job.prep_tgs.jt2,
                         mut job.b_vx, mut job.b_vy, mut job.b_vz,
                         mut job.b_wx, mut job.b_wy, mut job.b_wz,
-                        start, cnt, 0.0f32, 1.0f32, 0.0f32, inv_dt, 0.0f32, false,
+                        start, cnt, 0.0f32, 1.0f32, 0.0f32, inv_dt, 0.0f32, true,
                     )
                 }
             }
@@ -564,13 +594,14 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
             }
             for ji in 0..n_j {
                 let jnt: view Joint3D = job.joints[ji]
-                let st = job.joint_states[ji]
                 let sf = job.joint_ext[ji].last_force
                 let stq = job.joint_ext[ji].last_torque
-                let (_did, nst) = solve_single_joint_vel_ex(jnt, mut st, mut job.joint_ext[ji], mut job.bodies, dt64, inv_dt64)
+                if (jnt.break_force > 0.0f32 && sf > jnt.break_force) || (jnt.break_torque > 0.0f32 && stq > jnt.break_torque) {
+                    continue
+                }
+                let st = job.joint_states[ji]
+                let (_did, nst) = solve_single_joint_vel_ex(jnt, mut st, mut job.joint_ext[ji], mut job.bodies, dt64, inv_dt64, true)
                 job.joint_states[ji] = nst
-                job.joint_ext[ji].last_force = sf
-                job.joint_ext[ji].last_torque = stq
             }
             for i in 0..b_len {
                 if job.body_counts[i] > 0u32 && job.bodies[i].inv_mass > 0.0f32 {
@@ -596,28 +627,50 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
 
 priv fn island_job_local_body(
     mut job: IslandJob3D,
-    mut world_to_local: [u32],
+    mut w2l: [u32],
+    mut w2l_stamp: [u32],
+    stamp: u32,
     w_bodies: [Body3D],
     wi: u64,
     is_dyn: bool,
 ) -> u32 {
-    let existing = world_to_local[wi]
-    if existing != 0xFFFFFFFFu32 { return existing }
+    if w2l_stamp[wi] == stamp { return w2l[wi] }
     let li = job.bodies.len().to_u32()
-    world_to_local[wi] = li
+    w2l_stamp[wi] = stamp
+    w2l[wi] = li
     job.bodies.push(w_bodies[wi].duplicate())
     job.world_body_idx.push(wi.to_u32())
     job.is_dyn_member.push(is_dyn)
     li
 }
 
-priv fn prepare_island_jobs(mut w: PhysicsWorld3D, out_n: u64, dt: f32, iterations: u32) -> (u64, Vec<bool>) {
+priv fn prepare_island_jobs(mut w: PhysicsWorld3D, out_n: u64, dt: f32, iterations: u32) -> u64 {
     let b_len = w.bodies.len()
-    let in_job: Vec<bool> = Vec.filled(b_len, false)
-    if b_len == 0u64 || !w.use_tgs_solver { return (0u64, in_job) }
-    let parent: Vec<u32> = Vec.with_capacity(b_len)
-    for i in 0..b_len { parent.push(i.to_u32()) }
-    for ci in 0..out_n {
+    if b_len == 0u64 || !w.use_tgs_solver { return 0u64 }
+    let b_lim = std.num.min(
+        b_len,
+        std.num.min(
+            w.island_in_job.len(),
+            std.num.min(
+                w.island_parent.len(),
+                std.num.min(
+                    w.island_root_to_job.len(),
+                    std.num.min(w.island_active_root.len(), std.num.min(w.island_c_head.len(), w.island_j_head.len())),
+                ),
+            ),
+        ),
+    )
+    if b_lim < b_len { return 0u64 }
+    for i in 0..b_len {
+        w.island_in_job[i] = false
+        w.island_parent[i] = i.to_u32()
+        w.island_root_to_job[i] = 0xFFFFFFFFu32
+        w.island_active_root[i] = false
+        w.island_c_head[i] = 0xFFFFFFFFu32
+        w.island_j_head[i] = 0xFFFFFFFFu32
+    }
+    let c_lim = std.num.min(out_n, w.island_c_next.len())
+    for ci in 0..c_lim {
         let c = w.contacts_buf[ci]
         if c.is_sensor || c.body_a.is_none() || c.body_b.is_none() { continue }
         let ia = c.body_a.id.to_u64()
@@ -626,26 +679,25 @@ priv fn prepare_island_jobs(mut w: PhysicsWorld3D, out_n: u64, dt: f32, iteratio
             && body_is_dynamic(w.bodies[ia].kind) && body_is_dynamic(w.bodies[ib].kind)
             && !(w.enable_sleep && w.bodies[ia].is_sleeping && w.bodies[ib].is_sleeping)
         {
-            uf_union_iter(mut parent, ia.to_u32(), ib.to_u32())
+            uf_union_iter(mut w.island_parent, ia.to_u32(), ib.to_u32())
         }
     }
-    for ji in 0..w.joints.len() {
+    // Union ALL alive dynamic-dynamic joints unconditionally so sleeping endpoints struck awake stay joined.
+    let j_lim = std.num.min(w.joints.len(), w.island_j_next.len())
+    for ji in 0..j_lim {
         let j: view Joint3D = w.joints[ji]
         if !j.alive || j.body_a.is_none() || j.body_b.is_none() { continue }
         let ia = j.body_a.id.to_u64()
         let ib = j.body_b.id.to_u64()
         if ia < b_len && ib < b_len && w.bodies[ia].alive && w.bodies[ib].alive
             && body_is_dynamic(w.bodies[ia].kind) && body_is_dynamic(w.bodies[ib].kind)
-            && !(w.enable_sleep && w.bodies[ia].is_sleeping && w.bodies[ib].is_sleeping)
         {
-            uf_union_iter(mut parent, ia.to_u32(), ib.to_u32())
+            uf_union_iter(mut w.island_parent, ia.to_u32(), ib.to_u32())
         }
     }
 
-    let root_to_job: Vec<u32> = Vec.filled(b_len, 0xFFFFFFFFu32)
     let dyn_root_cnt = 0u64
-    let is_active_root: Vec<bool> = Vec.filled(b_len, false)
-    for ci in 0..out_n {
+    for ci in 0..c_lim {
         let c = w.contacts_buf[ci]
         if c.is_sensor || c.body_b.is_none() { continue }
         let ib = c.body_b.id.to_u64()
@@ -658,14 +710,14 @@ priv fn prepare_island_jobs(mut w: PhysicsWorld3D, out_n: u64, dt: f32, iteratio
             b_len
         }
         if pick < b_len {
-            let r = uf_find_iter(mut parent, pick.to_u32()).to_u64()
-            if r < b_len && !is_active_root[r] {
-                is_active_root[r] = true
+            let r = uf_find_iter(mut w.island_parent, pick.to_u32()).to_u64()
+            if r < b_len && !w.island_active_root[r] {
+                w.island_active_root[r] = true
                 dyn_root_cnt = dyn_root_cnt + 1u64
             }
         }
     }
-    for ji in 0..w.joints.len() {
+    for ji in 0..j_lim {
         let j: view Joint3D = w.joints[ji]
         if !j.alive || j.body_b.is_none() { continue }
         let ib = j.body_b.id.to_u64()
@@ -678,135 +730,165 @@ priv fn prepare_island_jobs(mut w: PhysicsWorld3D, out_n: u64, dt: f32, iteratio
             b_len
         }
         if pick < b_len {
-            let r = uf_find_iter(mut parent, pick.to_u32()).to_u64()
-            if r < b_len && !is_active_root[r] {
-                is_active_root[r] = true
+            let r = uf_find_iter(mut w.island_parent, pick.to_u32()).to_u64()
+            if r < b_len && !w.island_active_root[r] {
+                w.island_active_root[r] = true
                 dyn_root_cnt = dyn_root_cnt + 1u64
             }
         }
     }
-    if dyn_root_cnt < 2u64 { return (dyn_root_cnt, in_job) }
+    if dyn_root_cnt < 2u64 { return dyn_root_cnt }
 
-    // Canonical ascending root order guarantees deterministic job layout while reusing scratch buffers.
-    let job_n = 0u64
-    for r in 0..b_len {
-        if is_active_root[r] {
-            root_to_job[r] = job_n.to_u32()
-            if job_n >= w.island_jobs.len() {
-                w.island_jobs.push(IslandJob3D.new(dt, iterations, 0.15f32, 0.65f32))
-            } else {
-                w.island_jobs[job_n].bodies.clear()
-                w.island_jobs[job_n].world_body_idx.clear()
-                w.island_jobs[job_n].is_dyn_member.clear()
-                w.island_jobs[job_n].contacts.clear()
-                w.island_jobs[job_n].contact_orig.clear()
-                w.island_jobs[job_n].warm_hit.clear()
-                w.island_jobs[job_n].warm_jn.clear()
-                w.island_jobs[job_n].warm_jtx.clear()
-                w.island_jobs[job_n].warm_jty.clear()
-                w.island_jobs[job_n].warm_jtz.clear()
-                w.island_jobs[job_n].cache_key.clear()
-                w.island_jobs[job_n].cache_gen_a.clear()
-                w.island_jobs[job_n].cache_gen_b.clear()
-                w.island_jobs[job_n].joints.clear()
-                w.island_jobs[job_n].joint_orig.clear()
-                w.island_jobs[job_n].joint_states.clear()
-                w.island_jobs[job_n].joint_ext.clear()
-                w.island_jobs[job_n].dt = dt
-                w.island_jobs[job_n].iterations = iterations
-                w.island_jobs[job_n].terrain_restitution = 0.15f32
-                w.island_jobs[job_n].terrain_friction = 0.65f32
-            }
-            job_n = job_n + 1u64
-        }
-    }
-    let world_to_local: Vec<Vec<u32>> = Vec.with_capacity(job_n)
-    for _j in 0..job_n { world_to_local.push(Vec.filled(b_len, 0xFFFFFFFFu32)) }
+    // Advance manifold cache stamp BEFORE lookup_point so warm starts hit previous frame's impulses.
+    if out_n > 0u64 { w.manifold_cache.advance_stamp() }
 
-    for ci in 0..out_n {
+    // Bucket contacts and joints in reverse so linked-list traversal pops in canonical ascending order.
+    for k in 0..c_lim {
+        let ci = c_lim - 1u64 - k
         let c = w.contacts_buf[ci]
         if c.is_sensor || c.body_b.is_none() { continue }
         let ib = c.body_b.id.to_u64()
         let ia = c.body_a.id.to_u64()
         let a_dyn = !c.body_a.is_none() && ia < b_len && w.bodies[ia].alive && body_is_dynamic(w.bodies[ia].kind)
         let b_dyn = ib < b_len && w.bodies[ib].alive && body_is_dynamic(w.bodies[ib].kind)
-        if w.enable_sleep && a_dyn && b_dyn && w.bodies[ia].is_sleeping && w.bodies[ib].is_sleeping { continue }
-        if w.enable_sleep && a_dyn && !b_dyn && w.bodies[ia].is_sleeping { continue }
-        if w.enable_sleep && !a_dyn && b_dyn && w.bodies[ib].is_sleeping { continue }
         let pick = if b_dyn { ib } else if a_dyn { ia } else { b_len }
         if pick >= b_len { continue }
-        let r = uf_find_iter(mut parent, pick.to_u32()).to_u64()
-        let jid = root_to_job[r].to_u64()
-        if jid >= job_n { continue }
-        let local_b = island_job_local_body(mut w.island_jobs[jid], mut world_to_local[jid], w.bodies, ib, b_dyn)
-        if b_dyn { in_job[ib] = true }
-        let local_a_id = if c.body_a.is_none() {
-            Body3DId.NONE
-        } else {
-            let la = island_job_local_body(mut w.island_jobs[jid], mut world_to_local[jid], w.bodies, ia, a_dyn)
-            if a_dyn { in_job[ia] = true }
-            Body3DId { id: la, gen: w.bodies[ia].gen }
-        }
-        let pair_key = (c.body_a.id.to_u64() << 32u64) | c.body_b.id.to_u64()
-        let ga = c.body_a.gen
-        let gb = c.body_b.gen
-        let rb = c.point.sub(w.bodies[ib].pos)
-        let local_pt_b = w.bodies[ib].rot.conjugate().mul_vec3(rb)
-        let (whit, pjn, pjtx, pjty, pjtz) = w.manifold_cache.lookup_point(pair_key, ga, gb, local_pt_b)
-        w.island_jobs[jid].contacts.push(Contact3D {
-            body_a: local_a_id,
-            body_b: Body3DId { id: local_b, gen: w.bodies[ib].gen },
-            normal: c.normal, point: c.point, penetration: c.penetration, is_sensor: false,
-        })
-        w.island_jobs[jid].contact_orig.push(ci.to_u32())
-        w.island_jobs[jid].warm_hit.push(whit)
-        w.island_jobs[jid].warm_jn.push(pjn)
-        w.island_jobs[jid].warm_jtx.push(pjtx)
-        w.island_jobs[jid].warm_jty.push(pjty)
-        w.island_jobs[jid].warm_jtz.push(pjtz)
-        w.island_jobs[jid].cache_key.push(pair_key)
-        w.island_jobs[jid].cache_gen_a.push(ga)
-        w.island_jobs[jid].cache_gen_b.push(gb)
+        let r = uf_find_iter(mut w.island_parent, pick.to_u32()).to_u64()
+        if r >= b_len || !w.island_active_root[r] { continue }
+        w.island_c_next[ci] = w.island_c_head[r]
+        w.island_c_head[r] = ci.to_u32()
     }
-
-    for ji in 0..w.joints.len() {
+    for k in 0..j_lim {
+        let ji = j_lim - 1u64 - k
         let j: view Joint3D = w.joints[ji]
         if !j.alive || j.body_b.is_none() { continue }
         let ib = j.body_b.id.to_u64()
         let ia = j.body_a.id.to_u64()
         let a_dyn = !j.body_a.is_none() && ia < b_len && w.bodies[ia].alive && body_is_dynamic(w.bodies[ia].kind)
         let b_dyn = ib < b_len && w.bodies[ib].alive && body_is_dynamic(w.bodies[ib].kind)
-        if w.enable_sleep && a_dyn && b_dyn && w.bodies[ia].is_sleeping && w.bodies[ib].is_sleeping { continue }
-        if w.enable_sleep && a_dyn && !b_dyn && w.bodies[ia].is_sleeping { continue }
-        if w.enable_sleep && !a_dyn && b_dyn && w.bodies[ib].is_sleeping { continue }
         let pick = if b_dyn { ib } else if a_dyn { ia } else { b_len }
         if pick >= b_len { continue }
-        let r = uf_find_iter(mut parent, pick.to_u32()).to_u64()
-        let jid = root_to_job[r].to_u64()
-        if jid >= job_n { continue }
-        let local_b = island_job_local_body(mut w.island_jobs[jid], mut world_to_local[jid], w.bodies, ib, b_dyn)
-        if b_dyn { in_job[ib] = true }
-        let local_a_id = if j.body_a.is_none() {
-            Body3DId.NONE
-        } else {
-            let la = island_job_local_body(mut w.island_jobs[jid], mut world_to_local[jid], w.bodies, ia, a_dyn)
-            if a_dyn { in_job[ia] = true }
-            Body3DId { id: la, gen: w.bodies[ia].gen }
-        }
-        let lj = duplicate_joint_3d(j)
-        lj.body_a = local_a_id
-        lj.body_b = Body3DId { id: local_b, gen: w.bodies[ib].gen }
-        w.island_jobs[jid].joints.push(move lj)
-        w.island_jobs[jid].joint_orig.push(ji.to_u32())
-        w.island_jobs[jid].joint_states.push(w.joint_states[ji])
-        w.island_jobs[jid].joint_ext.push(duplicate_joint_ext_state_3d(w.joint_ext_states[ji]))
+        let r = uf_find_iter(mut w.island_parent, pick.to_u32()).to_u64()
+        if r >= b_len || !w.island_active_root[r] { continue }
+        w.island_j_next[ji] = w.island_j_head[r]
+        w.island_j_head[r] = ji.to_u32()
     }
-    (job_n, in_job)
+
+    // Canonical ascending root order guarantees deterministic job layout while reusing scratch buffers.
+    let job_n = 0u64
+    for r in 0..b_len {
+        if !w.island_active_root[r] { continue }
+        w.island_root_to_job[r] = job_n.to_u32()
+        if job_n >= w.island_jobs.len() {
+            w.island_jobs.push(IslandJob3D.new(dt, iterations, 0.15f32, 0.65f32))
+        } else {
+            w.island_jobs[job_n].bodies.clear()
+            w.island_jobs[job_n].world_body_idx.clear()
+            w.island_jobs[job_n].is_dyn_member.clear()
+            w.island_jobs[job_n].contacts.clear()
+            w.island_jobs[job_n].contact_orig.clear()
+            w.island_jobs[job_n].warm_hit.clear()
+            w.island_jobs[job_n].warm_jn.clear()
+            w.island_jobs[job_n].warm_jtx.clear()
+            w.island_jobs[job_n].warm_jty.clear()
+            w.island_jobs[job_n].warm_jtz.clear()
+            w.island_jobs[job_n].cache_key.clear()
+            w.island_jobs[job_n].cache_gen_a.clear()
+            w.island_jobs[job_n].cache_gen_b.clear()
+            w.island_jobs[job_n].joints.clear()
+            w.island_jobs[job_n].joint_orig.clear()
+            w.island_jobs[job_n].joint_states.clear()
+            w.island_jobs[job_n].joint_ext.clear()
+            w.island_jobs[job_n].dt = dt
+            w.island_jobs[job_n].iterations = iterations
+            w.island_jobs[job_n].terrain_restitution = 0.15f32
+            w.island_jobs[job_n].terrain_friction = 0.65f32
+        }
+        let nxt_stamp = w.island_stamp_cur.wrapping_add(1u32)
+        if nxt_stamp == 0u32 {
+            for s in mut w.island_w2l_stamp { s = 0u32 }
+            w.island_stamp_cur = 1u32
+        } else {
+            w.island_stamp_cur = nxt_stamp
+        }
+        let stamp = w.island_stamp_cur
+        let jid = job_n
+        let cur_c = w.island_c_head[r]
+        let c_guard = 0u64
+        while cur_c != 0xFFFFFFFFu32 && c_guard < c_lim {
+            let ci = cur_c.to_u64()
+            cur_c = w.island_c_next[ci]
+            c_guard = c_guard + 1u64
+            let c = w.contacts_buf[ci]
+            let ib = c.body_b.id.to_u64()
+            let ia = c.body_a.id.to_u64()
+            let a_dyn = !c.body_a.is_none() && ia < b_len && w.bodies[ia].alive && body_is_dynamic(w.bodies[ia].kind)
+            let b_dyn = ib < b_len && w.bodies[ib].alive && body_is_dynamic(w.bodies[ib].kind)
+            let local_b = island_job_local_body(mut w.island_jobs[jid], mut w.island_w2l, mut w.island_w2l_stamp, stamp, w.bodies, ib, b_dyn)
+            if b_dyn { w.island_in_job[ib] = true }
+            let local_a_id = if c.body_a.is_none() {
+                Body3DId.NONE
+            } else {
+                let la = island_job_local_body(mut w.island_jobs[jid], mut w.island_w2l, mut w.island_w2l_stamp, stamp, w.bodies, ia, a_dyn)
+                if a_dyn { w.island_in_job[ia] = true }
+                Body3DId { id: la, gen: w.bodies[ia].gen }
+            }
+            let pair_key = (c.body_a.id.to_u64() << 32u64) | c.body_b.id.to_u64()
+            let ga = c.body_a.gen
+            let gb = c.body_b.gen
+            let rb = c.point.sub(w.bodies[ib].pos)
+            let local_pt_b = w.bodies[ib].rot.conjugate().mul_vec3(rb)
+            let (whit, pjn, pjtx, pjty, pjtz) = w.manifold_cache.lookup_point(pair_key, ga, gb, local_pt_b)
+            w.island_jobs[jid].contacts.push(Contact3D {
+                body_a: local_a_id,
+                body_b: Body3DId { id: local_b, gen: w.bodies[ib].gen },
+                normal: c.normal, point: c.point, penetration: c.penetration, is_sensor: false,
+            })
+            w.island_jobs[jid].contact_orig.push(ci.to_u32())
+            w.island_jobs[jid].warm_hit.push(whit)
+            w.island_jobs[jid].warm_jn.push(pjn)
+            w.island_jobs[jid].warm_jtx.push(pjtx)
+            w.island_jobs[jid].warm_jty.push(pjty)
+            w.island_jobs[jid].warm_jtz.push(pjtz)
+            w.island_jobs[jid].cache_key.push(pair_key)
+            w.island_jobs[jid].cache_gen_a.push(ga)
+            w.island_jobs[jid].cache_gen_b.push(gb)
+        }
+        let cur_j = w.island_j_head[r]
+        let j_guard = 0u64
+        while cur_j != 0xFFFFFFFFu32 && j_guard < j_lim {
+            let ji = cur_j.to_u64()
+            cur_j = w.island_j_next[ji]
+            j_guard = j_guard + 1u64
+            let j: view Joint3D = w.joints[ji]
+            let ib = j.body_b.id.to_u64()
+            let ia = j.body_a.id.to_u64()
+            let a_dyn = !j.body_a.is_none() && ia < b_len && w.bodies[ia].alive && body_is_dynamic(w.bodies[ia].kind)
+            let b_dyn = ib < b_len && w.bodies[ib].alive && body_is_dynamic(w.bodies[ib].kind)
+            let local_b = island_job_local_body(mut w.island_jobs[jid], mut w.island_w2l, mut w.island_w2l_stamp, stamp, w.bodies, ib, b_dyn)
+            if b_dyn { w.island_in_job[ib] = true }
+            let local_a_id = if j.body_a.is_none() {
+                Body3DId.NONE
+            } else {
+                let la = island_job_local_body(mut w.island_jobs[jid], mut w.island_w2l, mut w.island_w2l_stamp, stamp, w.bodies, ia, a_dyn)
+                if a_dyn { w.island_in_job[ia] = true }
+                Body3DId { id: la, gen: w.bodies[ia].gen }
+            }
+            let lj = duplicate_joint_3d(j)
+            lj.body_a = local_a_id
+            lj.body_b = Body3DId { id: local_b, gen: w.bodies[ib].gen }
+            w.island_jobs[jid].joints.push(move lj)
+            w.island_jobs[jid].joint_orig.push(ji.to_u32())
+            w.island_jobs[jid].joint_states.push(w.joint_states[ji])
+            w.island_jobs[jid].joint_ext.push(duplicate_joint_ext_state_3d(w.joint_ext_states[ji]))
+        }
+        job_n = job_n + 1u64
+    }
+    job_n
 }
 
-priv fn commit_island_jobs(mut w: PhysicsWorld3D, job_n: u64, in_job: [bool], out_n: u64, dt: f32) {
+priv fn commit_island_jobs(mut w: PhysicsWorld3D, job_n: u64, dt: f32) {
     let b_len = w.bodies.len()
-    if out_n > 0u64 { w.manifold_cache.advance_stamp() }
     for jid in 0..job_n {
         let job: view IslandJob3D = w.island_jobs[jid]
         for li in 0..job.bodies.len() {
@@ -841,19 +923,20 @@ priv fn commit_island_jobs(mut w: PhysicsWorld3D, job_n: u64, in_job: [bool], ou
             }
         }
     }
-    // Integrate free-falling dynamic bodies not belonging to any contact/joint island.
+    // Integrate all awake kinematic bodies and free-falling dynamic bodies not belonging to any island job.
+    let safe_dt = std.f32.clamp(dt, 0.0f32, 0.25f32)
     for wi in 0..b_len {
-        if wi < in_job.len() && !in_job[wi] && w.bodies[wi].alive && body_is_dynamic(w.bodies[wi].kind) && !w.bodies[wi].is_sleeping {
-            let np = w.bodies[wi].pos.add(w.bodies[wi].vel.scale(dt))
-            if np.is_finite() { w.bodies[wi].pos = np }
-            let av = w.bodies[wi].ang_vel
-            let av2 = av.length_sq()
-            if av.is_finite() && std.f32.is_finite(av2) && av2 > 1e-12f32 {
-                let dq = math.Quat.from_xyzw(av.x * dt * 0.5f32, av.y * dt * 0.5f32, av.z * dt * 0.5f32, 0.0f32).mul(w.bodies[wi].rot)
-                let nq = math.Quat.from_xyzw(w.bodies[wi].rot.x + dq.x, w.bodies[wi].rot.y + dq.y, w.bodies[wi].rot.z + dq.z, w.bodies[wi].rot.w + dq.w).normalize_or_identity()
-                if nq.is_finite() { w.bodies[wi].rot = nq }
-            }
-        }
+        if !w.bodies[wi].alive || w.bodies[wi].is_sleeping { continue }
+        let is_kin = w.bodies[wi].kind == .Kinematic
+        let is_free_dyn = wi < w.island_in_job.len() && !w.island_in_job[wi] && body_is_dynamic(w.bodies[wi].kind)
+        if !is_kin && !is_free_dyn { continue }
+        let v = apply_axis_lock_v3(safe_v3(w.bodies[wi].vel, math.Vec3.ZERO), w.bodies[wi].lock_lin_axes)
+        let np = safe_v3(w.bodies[wi].pos, math.Vec3.ZERO).add(v.scale(safe_dt))
+        if np.is_finite() { w.bodies[wi].pos = np }
+        let rot = if w.bodies[wi].rot.is_finite() { w.bodies[wi].rot.normalize_or_identity() } else { math.Quat.IDENTITY }
+        let av = apply_axis_lock_v3(safe_v3(w.bodies[wi].ang_vel, math.Vec3.ZERO), w.bodies[wi].lock_ang_axes)
+        let nq = math.Quat.integrate(rot, av, safe_dt).normalize_or_identity()
+        if nq.is_finite() { w.bodies[wi].rot = nq }
     }
     if w.live_joints > 0u32 {
         check_and_break_joints(mut w)
@@ -904,7 +987,8 @@ priv fn step_islands_fallback_solve(mut w: PhysicsWorld3D, out_n: u64, dt: f32, 
         physics3d_integrate_pos(mut w.bodies, dt)
         if with_j { physics3d_relax_colored_tgs(mut w, dt) }
     } else if w.live_joints > 0u32 && has_active_dynamic_joint(w) {
-        physics3d_solve_coupled(mut w.bodies, w.joints, mut w.joint_states, w.contacts_buf, out_n, dt, iterations, 0.15f32, 0.65f32, mut w.solver_states, mut w.body_counts)
+        physics3d_solve_coupled(mut w.bodies, w.joints, mut w.joint_states, mut w.joint_ext_states, w.contacts_buf, out_n, dt, iterations, 0.15f32, 0.65f32, mut w.solver_states, mut w.body_counts)
+        check_and_break_joints(mut w)
     } else {
         physics3d_solve_contacts(mut w.bodies, w.contacts_buf, out_n, iterations, 0.15f32, 0.65f32, mut w.solver_states, mut w.body_counts)
     }
@@ -922,12 +1006,12 @@ pub fn PhysicsWorld3D.step_islands(mut w: PhysicsWorld3D, dt: f32, iterations: u
         return Physics3DStats { body_count: w.live_count, active_count: 0u32, contact_count: 0u32, terrain_contact_count: 0u32, sensor_count: 0u32 }
     }
     let (active, out_n, sensor_n) = step_islands_broad_narrow(mut w, dt)
-    let (job_n, in_job) = prepare_island_jobs(mut w, out_n, dt, iterations)
+    let job_n = prepare_island_jobs(mut w, out_n, dt, iterations)
     if job_n >= 2u64 {
         for ji in 0..job_n {
             solve_island_job_3d(mut w.island_jobs[ji])
         }
-        commit_island_jobs(mut w, job_n, in_job, out_n, dt)
+        commit_island_jobs(mut w, job_n, dt)
     } else {
         step_islands_fallback_solve(mut w, out_n, dt, iterations)
     }
@@ -955,14 +1039,14 @@ pub fn PhysicsWorld3D.step_parallel(mut w: PhysicsWorld3D, dt: f32, iterations: 
         return Physics3DStats { body_count: w.live_count, active_count: 0u32, contact_count: 0u32, terrain_contact_count: 0u32, sensor_count: 0u32 }
     }
     let (active, out_n, sensor_n) = step_islands_broad_narrow(mut w, dt)
-    let (job_n, in_job) = prepare_island_jobs(mut w, out_n, dt, iterations)
+    let job_n = prepare_island_jobs(mut w, out_n, dt, iterations)
     if job_n >= 2u64 {
         std.tasks.par_for_chunks_mut(mut w.island_jobs[0..job_n], 1u64) { _ci, mut chunk =>
             if chunk.len() > 0u64 {
                 solve_island_job_3d(mut chunk[0u64])
             }
         }
-        commit_island_jobs(mut w, job_n, in_job, out_n, dt)
+        commit_island_jobs(mut w, job_n, dt)
     } else {
         step_islands_fallback_solve(mut w, out_n, dt, iterations)
     }

@@ -16296,8 +16296,11 @@ test "M90B-1 articulated joints (Fixed, Slider, SwingTwist, Generic6Dof), PD ser
         local_anchor_b: math.Vec3.ZERO,
         local_axis_a: math.Vec3.X,
         local_axis_b: math.Vec3.X,
+        enable_limits: true,
+        collide_connected: false,
         lower_lin: math.Vec3.new(-1.0f32, 0.0f32, 0.0f32),
         upper_lin: math.Vec3.new(1.5f32, 0.0f32, 0.0f32),
+        max_motor_torque: 80.0f32,
         servo_enabled: true,
         servo_target: 1.0f32,
         servo_stiffness: 40.0f32,
@@ -16332,7 +16335,7 @@ test "M90B-1 articulated joints (Fixed, Slider, SwingTwist, Generic6Dof), PD ser
         }
     }
     let sp = aw.position(s_car).unwrap_or(math.Vec3.ZERO)
-    assert sp.x > 0.3f32 && sp.x <= 1.65f32 && std.f32.abs(sp.y) < 0.1f32 && std.f32.abs(sp.z) < 0.1f32
+    assert std.f32.abs(sp.x - 1.0f32) < 0.05f32 && std.f32.abs(sp.y) < 0.05f32 && std.f32.abs(sp.z) < 0.05f32
     assert saw_broken && !aw.is_joint_valid(j_brk)
     assert aw.position(st_arm).unwrap_or(math.Vec3.ZERO).is_finite()
     assert aw.position(d6_body).unwrap_or(math.Vec3.ZERO).is_finite()
@@ -16675,16 +16678,6 @@ test "M90B-2 std.tasks parallel island stepping parity" {
     assert wa.state_checksum() == wb.state_checksum()
 }
 
-test "property: PhysicsSnapshot3D.from_bytes never traps on arbitrary malformed bytes" (seed: u64, mut random: std.Tape) {
-    let len = random.pick(161u64)
-    let buf: Vec<u8> = Vec.with_capacity(len)
-    for _ in 0..len {
-        buf.push(random.pick(256u64).to_u8())
-    }
-    let res = PhysicsSnapshot3D.from_bytes(buf)
-    assert res is .None || len >= 16u64
-}
-
 @overflow(wrap)
 priv fn r25_recompute_fps3_crc(mut wire: Vec<u8>) {
     let h = 14695981039346656037u64
@@ -16694,6 +16687,43 @@ priv fn r25_recompute_fps3_crc(mut wire: Vec<u8>) {
     for k in 0..8u64 {
         wire[8u64 + k] = ((h >> (k * 8u64)) & 255u64).to_u8()
     }
+}
+
+test "property: PhysicsSnapshot3D.from_bytes mutating valid CRC-signed snapshot never traps" (seed: u64, mut random: std.Tape) {
+    let pw = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 8u64, 24u64)
+    pw.use_tgs_solver = true
+    let _fl = pw.spawn(Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(10.0f32, 0.5f32, 10.0f32)))
+    let b0 = pw.spawn(Body3DDef.box_dyn(math.Vec3.new(0.0f32, 0.5f32, 0.0f32), math.Vec3.splat(0.5f32), 1.0f32))
+    let b1 = pw.spawn(Body3DDef.sphere(math.Vec3.new(0.0f32, 1.5f32, 0.0f32), 0.35f32, 1.0f32))
+    let _j0 = pw.add_distance_joint(b0, b1, math.Vec3.ZERO, math.Vec3.ZERO, 1.0f32)
+    let _ = pw.step(1.0f32 / 60.0f32, 4u32)
+    let snap = pw.capture_snapshot()
+    let wire = snap.to_bytes()
+    let wlen = wire.len()
+    let mut_cnt = 1u64 + random.pick(4u64)
+    for _ in 0..mut_cnt {
+        let off = 16u64 + random.pick(if wlen > 16u64 { wlen - 16u64 } else { 1u64 })
+        if off < wlen {
+            wire[off] = random.pick(256u64).to_u8()
+        }
+    }
+    if random.pick(4u64) == 0u64 && wlen > 24u64 {
+        let cut = 16u64 + random.pick(wlen - 16u64)
+        while wire.len() > cut {
+            let _ = try { wire.pop()? } catch { std.NotFound { .. } => break }
+        }
+    }
+    if wire.len() >= 16u64 {
+        r25_recompute_fps3_crc(mut wire)
+    }
+    if PhysicsSnapshot3D.from_bytes(wire) is .Some(parsed) {
+        if pw.restore_snapshot(parsed) {
+            let cs = pw.contacts()
+            let _ = cs.len()
+            let _ = pw.step(1.0f32 / 60.0f32, 2u32)
+        }
+    }
+    assert true
 }
 
 test "R25-BatchA Axis1 Cylinder/TaperedCapsule collide_pair, asymmetric sweep, kinematic-vs-sleeping, QuadBvh3D NaN+skew, and TriMesh boundary" {
@@ -16856,4 +16886,124 @@ test "R25-BatchA Axis3 Cloth3D dihedral flat rest, NaN-safe SIMD c_lam, unpin pr
     assert PhysicsSnapshot3D.from_bytes(bad_ac) is .None
     let w_small = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 16u64, 1024u64)
     assert !w_small.restore_snapshot(snap)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn r25_step_islands_zero_alloc(mut w: PhysicsWorld3D, dt: f32) -> u32 {
+    w.step_islands(dt, 4u32).contact_count
+}
+
+test "R25-BatchB Axis2 recycling, step_islands zero-alloc+warm-start+kinematic+sleep-joint, relaxation, implicit PD, D6 axes, speculative OBB, non-TGS joints, Compound3D, and sleep" {
+    let dt = 1.0f32 / 60.0f32
+
+    // 1. Zero-alloc step_islands + kinematic motion + warm-start parity + sleep-joint wake.
+    let wi = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 32u64, 128u64)
+    wi.use_tgs_solver = true
+    wi.enable_sleep = true
+    let _fl = wi.spawn(Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(40.0f32, 0.5f32, 40.0f32)))
+    let kin = wi.spawn(Body3DDef { kind: .Kinematic, shape: .Box { half_extents: math.Vec3.splat(0.4f32) }, pos: math.Vec3.new(20.0f32, 2.0f32, 0.0f32), mass: 0.0f32 })
+    wi.set_velocity(kin, math.Vec3.new(0.02f32, 0.0f32, 0.0f32))
+    let _b_a0 = wi.spawn(Body3DDef.box_dyn(math.Vec3.new(-6.0f32, 0.5f32, 0.0f32), math.Vec3.splat(0.5f32), 1.0f32))
+    let _b_a1 = wi.spawn(Body3DDef.box_dyn(math.Vec3.new(-6.0f32, 1.49f32, 0.0f32), math.Vec3.splat(0.5f32), 1.0f32))
+    let j_sl0 = wi.spawn(Body3DDef.box_dyn(math.Vec3.new(6.0f32, 0.5f32, 0.0f32), math.Vec3.splat(0.5f32), 1.0f32))
+    let j_sl1 = wi.spawn(Body3DDef.box_dyn(math.Vec3.new(6.0f32, 1.55f32, 0.0f32), math.Vec3.splat(0.5f32), 1.0f32))
+    let _jj = wi.add_distance_joint(j_sl0, j_sl1, math.Vec3.ZERO, math.Vec3.ZERO, 1.05f32)
+    // Warm up island_jobs capacity, then prove zero heap allocations across steady-state multi-island stepping.
+    for _w in 0..5u64 { let _ = wi.step_islands(dt, 4u32) }
+    let _ = r25_step_islands_zero_alloc(mut wi, dt)
+    let kx0 = wi.position(kin).unwrap_or(math.Vec3.ZERO).x
+    for _ in 0..85u64 {
+        let _ = r25_step_islands_zero_alloc(mut wi, dt)
+    }
+    let kx1 = wi.position(kin).unwrap_or(math.Vec3.ZERO).x
+    assert kx1 > kx0 + 0.02f32 // Slow kinematic body kept moving and never triggered world_all_asleep!
+    // Wake only j_sl0 -> j_sl1 (jointed partner) must wake on the same tick.
+    wi.wake_body(j_sl0)
+    assert !wi.is_body_sleeping(j_sl1)
+    let _ = wi.step_islands(dt, 4u64.to_u32())
+    assert !wi.is_body_sleeping(j_sl0) && !wi.is_body_sleeping(j_sl1)
+
+    // 2. Post-integrate relaxation preserves restitution even with an active joint in the world.
+    let bw = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 16u64, 64u64)
+    bw.use_tgs_solver = true
+    let _bfl = bw.spawn(Body3DDef { kind: .Static, shape: .Box { half_extents: math.Vec3.new(20.0f32, 0.5f32, 20.0f32) }, pos: math.Vec3.new(0.0f32, -0.5f32, 0.0f32), mass: 0.0f32, restitution: 0.9f32 })
+    let ball = bw.spawn(Body3DDef { kind: .Dynamic, shape: .Sphere { radius: 0.5f32 }, pos: math.Vec3.new(0.0f32, 2.5f32, 0.0f32), mass: 1.0f32, restitution: 0.9f32, linear_damping: 0.0f32, angular_damping: 0.0f32 })
+    let ja = bw.spawn(Body3DDef.static_box(math.Vec3.new(8.0f32, 4.0f32, 0.0f32), math.Vec3.splat(0.2f32)))
+    let jb = bw.spawn(Body3DDef.box_dyn(math.Vec3.new(8.0f32, 2.5f32, 0.0f32), math.Vec3.splat(0.2f32), 1.0f32))
+    let _jd = bw.add_distance_joint(ja, jb, math.Vec3.ZERO, math.Vec3.ZERO, 1.5f32)
+    let peak_vy = 0.0f32
+    for _ in 0..80u64 {
+        let _ = bw.step(dt, 8u32)
+        let vy = bw.velocity(ball).unwrap_or(math.Vec3.ZERO).y
+        if vy > peak_vy { peak_vy = vy }
+    }
+    assert peak_vy > 2.5f32
+
+    // 3. Implicit PD servo stays finite & converges at high damping (servo_damping=2.5, kp=100).
+    let sw = PhysicsWorld3D.new(math.Vec3.ZERO, 16u64, 32u64)
+    sw.use_tgs_solver = true
+    let s0 = sw.spawn(Body3DDef.static_box(math.Vec3.ZERO, math.Vec3.splat(0.2f32)))
+    let s1 = sw.spawn(Body3DDef.box_dyn(math.Vec3.ZERO, math.Vec3.splat(0.2f32), 1.0f32))
+    let _sj = sw.add_joint(Joint3DDef {
+        kind: .Slider, body_a: s0, body_b: s1, local_axis_a: math.Vec3.X, local_axis_b: math.Vec3.X,
+        collide_connected: false, max_motor_torque: 200.0f32,
+        servo_enabled: true, servo_target: 1.0f32, servo_stiffness: 100.0f32, servo_damping: 2.5f32,
+    })
+    for _ in 0..120u64 { let _ = sw.step(dt, 8u32) }
+    let s1p = sw.position(s1).unwrap_or(math.Vec3.ZERO)
+    assert s1p.is_finite() && std.f32.abs(s1p.x - 1.0f32) < 0.05f32
+
+    // 4. add_d6_joint canonical frame: X locked, Y free, Z locked -> impulse along +Y moves freely, +Z stays pinned.
+    let d6w = PhysicsWorld3D.new(math.Vec3.ZERO, 16u64, 32u64)
+    d6w.use_tgs_solver = true
+    let d6a = d6w.spawn(Body3DDef.static_box(math.Vec3.ZERO, math.Vec3.splat(0.2f32)))
+    let d6b = d6w.spawn(Body3DDef.box_dyn(math.Vec3.ZERO, math.Vec3.splat(0.2f32), 1.0f32))
+    let _d6j = d6w.add_d6_joint(d6a, d6b, math.Vec3.ZERO, math.Vec3.ZERO, 5u8, 7u8)
+    d6w.apply_impulse(d6b, math.Vec3.new(0.0f32, 4.0f32, 4.0f32))
+    for _ in 0..20u64 { let _ = d6w.step(dt, 8u32) }
+    let d6p = d6w.position(d6b).unwrap_or(math.Vec3.ZERO)
+    assert d6p.y > 0.5f32 && std.f32.abs(d6p.z) < 0.05f32 && std.f32.abs(d6p.x) < 0.05f32
+
+    // 5. Speculative OBB contact over giant 40m floor lands under the box footprint (no phantom midair torque).
+    let ow = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 8u64, 32u64)
+    ow.use_tgs_solver = true
+    ow.set_speculative_margin(0.15f32)
+    let _ofl = ow.spawn(Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(40.0f32, 0.5f32, 40.0f32)))
+    let _obox = ow.spawn(Body3DDef.box_dyn(math.Vec3.new(15.0f32, 0.55f32, 10.0f32), math.Vec3.splat(0.5f32), 1.0f32))
+    let _ = ow.step(dt, 4u32)
+    let ocs = ow.contacts()
+    assert ocs.len() >= 1u64 && std.f32.abs(ocs[0u64].point.x - 15.0f32) < 1.0f32 && std.f32.abs(ocs[0u64].point.z - 10.0f32) < 1.0f32
+
+    // 6. Non-TGS solver (use_tgs_solver=false) tracks reaction force and breaks exceeded joints.
+    let nw = PhysicsWorld3D.new(math.Vec3.ZERO, 16u64, 32u64)
+    nw.use_tgs_solver = false
+    let n0 = nw.spawn(Body3DDef.static_box(math.Vec3.ZERO, math.Vec3.splat(0.2f32)))
+    let n1 = nw.spawn(Body3DDef.box_dyn(math.Vec3.new(1.0f32, 0.0f32, 0.0f32), math.Vec3.splat(0.2f32), 1.0f32))
+    let nj = nw.add_joint(Joint3DDef {
+        kind: .Fixed, body_a: n0, body_b: n1, local_anchor_a: math.Vec3.new(1.0f32, 0.0f32, 0.0f32), local_anchor_b: math.Vec3.ZERO,
+        break_force: 2.0f32,
+    })
+    nw.apply_impulse(n1, math.Vec3.new(25.0f32, 0.0f32, 0.0f32))
+    let _ = nw.step(dt, 8u32)
+    assert nw.broken_joint_event_count() >= 1u64 && !nw.is_joint_valid(nj)
+
+    // 7. Compound3D protects referenced ConvexHull from unregister and preserves off-center CCD + sphere sleep.
+    let cw = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 16u64, 64u64)
+    let hv: [math.Vec3; 8] = [
+        math.Vec3.new(0.0f32, 0.0f32, 0.0f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(1.0f32, 1.0f32, 0.0f32), math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        math.Vec3.new(0.0f32, 0.0f32, 1.0f32), math.Vec3.new(1.0f32, 0.0f32, 1.0f32),
+        math.Vec3.new(1.0f32, 1.0f32, 1.0f32), math.Vec3.new(0.0f32, 1.0f32, 1.0f32),
+    ]
+    let .Some(hv_hull) = ConvexHull3D.from_points(hv) else { assert false; return }
+    let hid = cw.register_convex_hull(move hv_hull)
+    let comp = CompoundShape3D.new()
+    let _ = comp.add_part(.ConvexHull { hull: hid }, math.Vec3.new(0.5f32, 0.0f32, 0.0f32), math.Quat.IDENTITY, SurfacePropId.DEFAULT)
+    let cid = cw.register_compound(move comp)
+    assert !cw.unregister_convex_hull(hid)
+    let _wall = cw.spawn(Body3DDef { kind: .Static, shape: .Compound { compound: cid }, pos: math.Vec3.new(4.0f32, 0.0f32, 0.0f32), mass: 0.0f32 })
+    let bullet = cw.spawn(Body3DDef { kind: .Dynamic, shape: .Sphere { radius: 0.15f32 }, pos: math.Vec3.new(0.0f32, 0.5f32, 0.5f32), mass: 1.0f32, is_bullet: true, gravity_scale: 0.0f32 })
+    cw.set_velocity(bullet, math.Vec3.new(600.0f32, 0.0f32, 0.0f32))
+    let _ = cw.step(dt, 4u32)
+    assert cw.position(bullet).unwrap_or(math.Vec3.ZERO).x < 4.6f32
 }

@@ -242,23 +242,47 @@ pub fn ContactManifoldCache3D.lookup_point(
     gb: u32,
     local_b: math.Vec3,
 ) -> (bool, f32, f32, f32, f32) {
-    if cache.cur_stamp <= 1u32 || cache.keys.len() == 0u64 || !local_b.is_finite() {
+    let keys: [u64] = cache.keys
+    let stamps: [u32] = cache.stamps
+    let gen_a: [u32] = cache.gen_a
+    let gen_b: [u32] = cache.gen_b
+    let cnt: [u8] = cache.cnt
+    let lx: [f32] = cache.lx
+    let ly: [f32] = cache.ly
+    let lz: [f32] = cache.lz
+    let jn: [f32] = cache.jn
+    let jtx: [f32] = cache.jtx
+    let jty: [f32] = cache.jty
+    let jtz: [f32] = cache.jtz
+    let cap = keys.len()
+    let pt_cap = lx.len()
+    let cur = cache.cur_stamp
+    if cur <= 1u32 || cap == 0u64 || cap > 0x1000000u64 || pt_cap < cap * 4u64 || !local_b.is_finite() {
         return (false, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
     }
-    let want = cache.cur_stamp - 1u32
+    if stamps.len() < cap || gen_a.len() < cap || gen_b.len() < cap || cnt.len() < cap {
+        return (false, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    if ly.len() < pt_cap || lz.len() < pt_cap || jn.len() < pt_cap || jtx.len() < pt_cap || jty.len() < pt_cap || jtz.len() < pt_cap {
+        return (false, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    let want = cur - 1u32
     let idx = pair_hash_3d(pair_key) & cache.mask
-    for _p in 0..4u64 {
-        let s = cache.stamps[idx]
+    for _p in 0..8u64 {
+        if idx >= cap { break }
+        let s = stamps[idx]
         if s == 0u32 { break }
-        if s == want && cache.keys[idx] == pair_key && cache.gen_a[idx] == ga && cache.gen_b[idx] == gb {
-            let n = std.num.min(cache.cnt[idx].to_u64(), 4u64)
+        if s == want && keys[idx] == pair_key && gen_a[idx] == ga && gen_b[idx] == gb {
+            let n = std.num.min(cnt[idx].to_u64(), 4u64)
             let base = idx * 4u64
-            let best_d2 = 0.02f32
+            let best_d2 = 0.0036f32
             let best_m = 4u64
             for m in 0..n {
-                let dx = local_b.x - cache.lx[base + m]
-                let dy = local_b.y - cache.ly[base + m]
-                let dz = local_b.z - cache.lz[base + m]
+                let sl = base + m
+                if sl >= pt_cap { break }
+                let dx = local_b.x - lx[sl]
+                let dy = local_b.y - ly[sl]
+                let dz = local_b.z - lz[sl]
                 let d2 = dx * dx + dy * dy + dz * dz
                 if std.f32.is_finite(d2) && d2 < best_d2 {
                     best_d2 = d2
@@ -267,7 +291,9 @@ pub fn ContactManifoldCache3D.lookup_point(
             }
             if best_m < 4u64 {
                 let slot = base + best_m
-                return (true, cache.jn[slot], cache.jtx[slot], cache.jty[slot], cache.jtz[slot])
+                if slot < pt_cap {
+                    return (true, jn[slot], jtx[slot], jty[slot], jtz[slot])
+                }
             }
             return (false, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
         }
@@ -287,11 +313,16 @@ pub fn ContactManifoldCache3D.store_point(
     jty: f32,
     jtz: f32,
 ) {
-    if cache.keys.len() == 0u64 || !local_b.is_finite() { return }
+    let cap = cache.keys.len()
+    let pt_cap = cache.lx.len()
+    if cap == 0u64 || cap > 0x1000000u64 || pt_cap < cap * 4u64 || !local_b.is_finite() { return }
+    if cache.stamps.len() < cap || cache.gen_a.len() < cap || cache.gen_b.len() < cap || cache.cnt.len() < cap { return }
+    if cache.ly.len() < pt_cap || cache.lz.len() < pt_cap || cache.jn.len() < pt_cap || cache.jtx.len() < pt_cap || cache.jty.len() < pt_cap || cache.jtz.len() < pt_cap { return }
     let stamp = cache.cur_stamp
     let idx = pair_hash_3d(pair_key) & cache.mask
     let dst = idx
-    for _p in 0..4u64 {
+    for _p in 0..8u64 {
+        if idx >= cap { break }
         let s = cache.stamps[idx]
         if s == 0u32 || s != stamp || (cache.keys[idx] == pair_key && cache.gen_a[idx] == ga && cache.gen_b[idx] == gb) {
             dst = idx
@@ -299,6 +330,7 @@ pub fn ContactManifoldCache3D.store_point(
         }
         idx = (idx + 1u64) & cache.mask
     }
+    if dst >= cap { return }
     if cache.stamps[dst] != stamp || cache.keys[dst] != pair_key || cache.gen_a[dst] != ga || cache.gen_b[dst] != gb {
         cache.keys[dst] = pair_key
         cache.gen_a[dst] = ga
@@ -310,9 +342,11 @@ pub fn ContactManifoldCache3D.store_point(
     let base = dst * 4u64
     let slot_m = n
     for m in 0..n {
-        let dx = local_b.x - cache.lx[base + m]
-        let dy = local_b.y - cache.ly[base + m]
-        let dz = local_b.z - cache.lz[base + m]
+        let sl = base + m
+        if sl >= pt_cap { break }
+        let dx = local_b.x - cache.lx[sl]
+        let dy = local_b.y - cache.ly[sl]
+        let dz = local_b.z - cache.lz[sl]
         if dx * dx + dy * dy + dz * dz < 1e-4f32 {
             slot_m = m
             break
@@ -322,19 +356,23 @@ pub fn ContactManifoldCache3D.store_point(
         let best_d2 = 1e30f32
         slot_m = 0u64
         for m in 0..4u64 {
-            let dx = local_b.x - cache.lx[base + m]
-            let dy = local_b.y - cache.ly[base + m]
-            let dz = local_b.z - cache.lz[base + m]
+            let sl = base + m
+            if sl >= pt_cap { break }
+            let dx = local_b.x - cache.lx[sl]
+            let dy = local_b.y - cache.ly[sl]
+            let dz = local_b.z - cache.lz[sl]
             let d2 = dx * dx + dy * dy + dz * dz
             if d2 < best_d2 {
                 best_d2 = d2
                 slot_m = m
             }
         }
-    } else if slot_m == n {
+    } else if slot_m == n && n < 4u64 {
         cache.cnt[dst] = (n + 1u64).to_u8()
     }
-    let slot = base + slot_m
+    let sm = if slot_m < 4u64 { slot_m } else { 0u64 }
+    let slot = base + sm
+    if slot >= pt_cap { return }
     cache.lx[slot] = local_b.x
     cache.ly[slot] = local_b.y
     cache.lz[slot] = local_b.z
@@ -371,6 +409,7 @@ pub struct ContactRecycleCache3D {
     pub cur_bz: Vec<f32>
     pub cur_qa: Vec<math.Quat>
     pub cur_qb: Vec<math.Quat>
+    pub cur_contacts: Vec<Contact3D>
     pub chk_ax: Vec<f32>
     pub chk_ay: Vec<f32>
     pub chk_az: Vec<f32>
@@ -412,6 +451,7 @@ pub fn ContactRecycleCache3D.new(max_pairs: u64, max_contacts: u64) -> ContactRe
         cur_bx: Vec.filled(pc, 0.0f32), cur_by: Vec.filled(pc, 0.0f32), cur_bz: Vec.filled(pc, 0.0f32),
         cur_qa: Vec.filled(pc, math.Quat.IDENTITY),
         cur_qb: Vec.filled(pc, math.Quat.IDENTITY),
+        cur_contacts: Vec.filled(cc, zero_c),
         chk_ax: Vec.filled(pc, 0.0f32), chk_ay: Vec.filled(pc, 0.0f32), chk_az: Vec.filled(pc, 0.0f32),
         chk_bx: Vec.filled(pc, 0.0f32), chk_by: Vec.filled(pc, 0.0f32), chk_bz: Vec.filled(pc, 0.0f32),
         chk_cax: Vec.filled(pc, 0.0f32), chk_cay: Vec.filled(pc, 0.0f32), chk_caz: Vec.filled(pc, 0.0f32),
@@ -654,7 +694,7 @@ pub fn physics3d_solve_aosoa_block_x8(
         for k in 0..8u64 {
             let idx = pi + k
             let bu = g_ib[k].to_u64()
-            if g_ib[k] != 0xFFFFFFFFu32 && bu < b_len {
+            if idx < p_cap && g_ib[k] != 0xFFFFFFFFu32 && bu < b_len && inv_mb[idx] > 0.0f32 {
                 b_vx[bu] = o_vbx[k]; b_vy[bu] = o_vby[k]; b_vz[bu] = o_vbz[k]
                 b_wx[bu] = o_wbx[k]; b_wy[bu] = o_wby[k]; b_wz[bu] = o_wbz[k]
             }
@@ -748,7 +788,7 @@ pub fn physics3d_solve_aosoa_block_x8(
             wby = wby + (irt1_by[pi] * df1 + irt2_by[pi] * df2)
             wbz = wbz + (irt1_bz[pi] * df1 + irt2_bz[pi] * df2)
         }
-        if b != 0xFFFFFFFFu32 && bu < b_len {
+        if b != 0xFFFFFFFFu32 && bu < b_len && imb > 0.0f32 {
             b_vx[bu] = vbx; b_vy[bu] = vby; b_vz[bu] = vbz
             b_wx[bu] = wbx; b_wy[bu] = wby; b_wz[bu] = wbz
         }
@@ -958,7 +998,7 @@ pub fn hull_clip_faces_into(
 ) {
     let nf_a = hull_a.face_normals.len()
     let nf_b = hull_b.face_normals.len()
-    if nf_a == 0u64 || nf_b == 0u64 || hull_a.face_tris.len() < nf_a * 3u64 || hull_b.face_tris.len() < nf_b * 3u64 {
+    if nf_a == 0u64 || nf_b == 0u64 || hull_a.face_tris.len() / 3u64 < nf_a || hull_b.face_tris.len() / 3u64 < nf_b {
         return
     }
     let ax_a: [math.Vec3; 3] = [qa.mul_vec3(math.Vec3.X), qa.mul_vec3(math.Vec3.Y), qa.mul_vec3(math.Vec3.Z)]
