@@ -230,10 +230,67 @@ pub fn Joint2DId.is_none(id: Joint2DId) -> bool {
 pub enum Joint2DKind {
     Distance
     Spring
+    Revolute
+    Prismatic
+    Weld
+    Wheel
+    Motor
+    Rope
+    Filter
 }
 
-/// Creation parameters for a 2D joint linking two bodies at their centers.
+/// Event emitted when a breakable 2D joint exceeds `break_force` or `break_torque`.
 @derive(Copy)
+pub struct BrokenJointEvent2D {
+    pub joint: Joint2DId
+    pub body_a: Body2DId
+    pub body_b: Body2DId
+    pub force: f32
+    pub torque: f32
+}
+
+/// Per-joint accumulated impulse and reaction telemetry (36 bytes, `Copy`).
+@derive(Copy)
+pub struct JointSolverState2D {
+    pub jn: f32 = 0.0f32
+    pub jx: f32 = 0.0f32
+    pub jy: f32 = 0.0f32
+    pub j_ang: f32 = 0.0f32
+    pub j_lim: f32 = 0.0f32
+    pub j_mot: f32 = 0.0f32
+    pub j_spring: f32 = 0.0f32
+    pub reaction_force: f32 = 0.0f32
+    pub reaction_torque: f32 = 0.0f32
+}
+
+/// Key identifying one unordered body pair for `Begin`/`End`/`Hit` contact events.
+@derive(Copy)
+priv struct ContactPairKey2D {
+    ia: u32
+    ga: u32
+    ib: u32
+    gb: u32
+    px: f32
+    py: f32
+    nx: f32
+    ny: f32
+    approach_speed: f32
+    is_sensor: u8
+}
+
+/// Event emitted by `PhysicsWorld2D.step` for contact lifecycle and high-speed impacts.
+@derive(Copy)
+pub struct ContactEvent2D {
+    pub kind: ContactEventKind
+    pub body_a: Body2DId
+    pub body_b: Body2DId
+    pub point: math.Vec2
+    pub normal: math.Vec2
+    pub approach_speed: f32
+}
+
+/// Creation parameters for a 2D joint linking two bodies.
+/// Existing `Distance`/`Spring` center-pinned struct literals remain compatible via defaults.
 pub struct Joint2DDef {
     pub kind: Joint2DKind = .Distance
     pub body_a: Body2DId = Body2DId.NONE
@@ -241,9 +298,58 @@ pub struct Joint2DDef {
     pub rest_length: f32 = 0.0f32
     pub stiffness: f32 = 40.0f32
     pub damping: f32 = 4.0f32
+    pub local_anchor_a: math.Vec2 = math.Vec2.ZERO
+    pub local_anchor_b: math.Vec2 = math.Vec2.ZERO
+    pub local_axis_a: math.Vec2 = math.Vec2.X
+    pub min_length: f32 = 0.0f32
+    pub max_length: f32 = 0.0f32
+    pub hertz: f32 = 0.0f32
+    pub damping_ratio: f32 = 1.0f32
+    pub enable_limit: bool = false
+    pub lower_limit: f32 = 0.0f32
+    pub upper_limit: f32 = 0.0f32
+    pub enable_motor: bool = false
+    pub motor_speed: f32 = 0.0f32
+    pub max_motor_force: f32 = 0.0f32
+    pub max_motor_torque: f32 = 0.0f32
+    pub reference_angle: f32 = 0.0f32
+    pub use_explicit_ref_angle: bool = false
+    pub linear_offset: math.Vec2 = math.Vec2.ZERO
+    pub angular_offset: f32 = 0.0f32
+    pub correction_factor: f32 = 0.3f32
+    pub collide_connected: bool = true
+    pub break_force: f32 = 0.0f32
+    pub break_torque: f32 = 0.0f32
 }
 
-@derive(Copy)
+pub fn Joint2DDef.revolute(body_a: Body2DId, body_b: Body2DId, local_anchor_a: math.Vec2, local_anchor_b: math.Vec2) -> Joint2DDef {
+    Joint2DDef { kind: .Revolute, body_a, body_b, local_anchor_a, local_anchor_b, stiffness: 0.0f32, damping: 0.0f32 }
+}
+
+pub fn Joint2DDef.prismatic(body_a: Body2DId, body_b: Body2DId, local_anchor_a: math.Vec2, local_anchor_b: math.Vec2, local_axis_a: math.Vec2) -> Joint2DDef {
+    Joint2DDef { kind: .Prismatic, body_a, body_b, local_anchor_a, local_anchor_b, local_axis_a, stiffness: 0.0f32, damping: 0.0f32 }
+}
+
+pub fn Joint2DDef.weld(body_a: Body2DId, body_b: Body2DId, local_anchor_a: math.Vec2, local_anchor_b: math.Vec2) -> Joint2DDef {
+    Joint2DDef { kind: .Weld, body_a, body_b, local_anchor_a, local_anchor_b, stiffness: 0.0f32, damping: 0.0f32 }
+}
+
+pub fn Joint2DDef.wheel(body_a: Body2DId, body_b: Body2DId, local_anchor_a: math.Vec2, local_anchor_b: math.Vec2, local_axis_a: math.Vec2, hertz: f32, damping_ratio: f32) -> Joint2DDef {
+    Joint2DDef { kind: .Wheel, body_a, body_b, local_anchor_a, local_anchor_b, local_axis_a, hertz, damping_ratio, stiffness: 0.0f32, damping: 0.0f32 }
+}
+
+pub fn Joint2DDef.motor(body_a: Body2DId, body_b: Body2DId, max_motor_force: f32, max_motor_torque: f32) -> Joint2DDef {
+    Joint2DDef { kind: .Motor, body_a, body_b, enable_motor: true, max_motor_force, max_motor_torque, stiffness: 0.0f32, damping: 0.0f32 }
+}
+
+pub fn Joint2DDef.rope(body_a: Body2DId, body_b: Body2DId, local_anchor_a: math.Vec2, local_anchor_b: math.Vec2, max_length: f32) -> Joint2DDef {
+    Joint2DDef { kind: .Rope, body_a, body_b, local_anchor_a, local_anchor_b, rest_length: max_length, max_length, stiffness: 0.0f32, damping: 0.0f32 }
+}
+
+pub fn Joint2DDef.filter(body_a: Body2DId, body_b: Body2DId) -> Joint2DDef {
+    Joint2DDef { kind: .Filter, body_a, body_b, collide_connected: false, stiffness: 0.0f32, damping: 0.0f32 }
+}
+
 priv struct Joint2D {
     gen: u32 = 1u32
     alive: bool = false
@@ -253,6 +359,27 @@ priv struct Joint2D {
     rest_length: f32 = 0.0f32
     stiffness: f32 = 0.0f32
     damping: f32 = 0.0f32
+    local_anchor_a: math.Vec2 = math.Vec2.ZERO
+    local_anchor_b: math.Vec2 = math.Vec2.ZERO
+    local_axis_a: math.Vec2 = math.Vec2.X
+    min_length: f32 = 0.0f32
+    max_length: f32 = 0.0f32
+    hertz: f32 = 0.0f32
+    damping_ratio: f32 = 1.0f32
+    enable_limit: bool = false
+    lower_limit: f32 = 0.0f32
+    upper_limit: f32 = 0.0f32
+    enable_motor: bool = false
+    motor_speed: f32 = 0.0f32
+    max_motor_force: f32 = 0.0f32
+    max_motor_torque: f32 = 0.0f32
+    reference_angle: f32 = 0.0f32
+    linear_offset: math.Vec2 = math.Vec2.ZERO
+    angular_offset: f32 = 0.0f32
+    correction_factor: f32 = 0.3f32
+    collide_connected: bool = true
+    break_force: f32 = 0.0f32
+    break_torque: f32 = 0.0f32
 }
 
 priv struct PwPolySlot2D {
@@ -279,9 +406,17 @@ pub struct PhysicsWorld2D {
     contact_cap: u64
     live_count: u64
     joints: Vec<Joint2D>
+    joint_states: Vec<JointSolverState2D>
     joint_free: Vec<u32>
     joint_cap: u64
     joint_live_count: u64
+    no_collide_joints: u32
+    broken_joints: Vec<BrokenJointEvent2D>
+    bullet_count: u32
+    pub hit_event_threshold: f32
+    prev_contact_pairs: Vec<ContactPairKey2D>
+    cur_contact_pairs: Vec<ContactPairKey2D>
+    contact_events: Vec<ContactEvent2D>
     polys: Vec<PwPolySlot2D>
     poly_free: Vec<u32>
     compounds: Vec<PwCompoundSlot2D>
@@ -822,9 +957,17 @@ pub fn PhysicsWorld2D.with_capacities(gravity: math.Vec2, max_bodies: u64, max_c
         contact_cap: ccap,
         live_count: 0u64,
         joints: Vec.with_capacity(jcap),
+        joint_states: Vec.with_capacity(jcap),
         joint_free: Vec.with_capacity(jcap),
         joint_cap: jcap,
         joint_live_count: 0u64,
+        no_collide_joints: 0u32,
+        broken_joints: Vec.with_capacity(jcap),
+        bullet_count: 0u32,
+        hit_event_threshold: 1.0f32,
+        prev_contact_pairs: Vec.with_capacity(pair_cap),
+        cur_contact_pairs: Vec.with_capacity(pair_cap),
+        contact_events: Vec.with_capacity(pair_cap),
         polys: Vec.with_capacity(16u64),
         poly_free: Vec.with_capacity(8u64),
         compounds: Vec.with_capacity(8u64),
@@ -1023,6 +1166,7 @@ pub fn PhysicsWorld2D.add_body(mut w: PhysicsWorld2D, def: Body2DDef) -> Body2DI
     w.live_count = w.live_count + 1u64
     if def.kind == .Dynamic {
         w.awake_dyn_count = w.awake_dyn_count + 1u64
+        if def.is_bullet { w.bullet_count = w.bullet_count + 1u32 }
     } else if def.kind == .Kinematic && (def.vel.x != 0.0f32 || def.vel.y != 0.0f32 || def.ang_vel != 0.0f32) {
         w.moving_kin_count = w.moving_kin_count + 1u64
     }
@@ -1037,10 +1181,13 @@ pub fn PhysicsWorld2D.remove_body(mut w: PhysicsWorld2D, id: Body2DId) -> bool {
     if !w.bodies[idx].alive || w.bodies[idx].gen != id.gen { return false }
     let ab = pw2d_body_aabb(w, w.bodies[idx])
     let was_dyn_awake = w.bodies[idx].kind == .Dynamic && !w.bodies[idx].is_sleeping
+    let was_bullet = w.bodies[idx].kind == .Dynamic && w.bodies[idx].is_bullet
     w.bodies[idx].alive = false
     w.bodies[idx].vel = math.Vec2.ZERO
     w.bodies[idx].ang_vel = 0.0f32
     w.bodies[idx].is_sleeping = false
+    w.bodies[idx].is_bullet = false
+    if was_bullet && w.bullet_count > 0u32 { w.bullet_count = w.bullet_count - 1u32 }
     if idx < w.forces.len() { w.forces[idx] = math.Vec2.ZERO }
     if idx < w.torques.len() { w.torques[idx] = 0.0f32 }
     w.broadphase.remove_body(id.id)
@@ -1052,9 +1199,11 @@ pub fn PhysicsWorld2D.remove_body(mut w: PhysicsWorld2D, id: Body2DId) -> bool {
     for ji in 0..w.joints.len() {
         let jt = w.joints[ji]
         if jt.alive && (jt.body_a == id || jt.body_b == id) {
+            if !jt.collide_connected && w.no_collide_joints > 0u32 { w.no_collide_joints = w.no_collide_joints - 1u32 }
             w.joints[ji].alive = false
             w.joints[ji].body_a = Body2DId.NONE
             w.joints[ji].body_b = Body2DId.NONE
+            if ji < w.joint_states.len() { w.joint_states[ji] = JointSolverState2D {} }
             if w.joints[ji].gen == 0xFFFFFFFFu32 {
                 w.joints[ji].gen = 0u32
             } else {
@@ -1065,6 +1214,20 @@ pub fn PhysicsWorld2D.remove_body(mut w: PhysicsWorld2D, id: Body2DId) -> bool {
         }
     }
     w.recycle_cache.invalidate()
+    true
+}
+
+pub fn PhysicsWorld2D.set_body_bullet(mut w: PhysicsWorld2D, id: Body2DId, is_bullet: bool) -> bool {
+    if !w.is_valid(id) { return false }
+    let idx = id.id.to_u64()
+    if w.bodies[idx].kind != .Dynamic { return false }
+    if w.bodies[idx].is_bullet == is_bullet { return true }
+    w.bodies[idx].is_bullet = is_bullet
+    if is_bullet {
+        w.bullet_count = w.bullet_count + 1u32
+    } else if w.bullet_count > 0u32 {
+        w.bullet_count = w.bullet_count - 1u32
+    }
     true
 }
 
@@ -1440,6 +1603,17 @@ priv fn sort_contacts_canonical_2d(mut contacts: Vec<Contact2D>) {
     }
 }
 
+priv fn pw2d_pair_excluded_by_joint(joints: [Joint2D], ia: u32, ga: u32, ib: u32, gb: u32) -> bool {
+    for ji in 0..joints.len() {
+        let jt = joints[ji]
+        if !jt.alive || jt.collide_connected { continue }
+        let m1 = jt.body_a.id == ia && jt.body_a.gen == ga && jt.body_b.id == ib && jt.body_b.gen == gb
+        let m2 = jt.body_a.id == ib && jt.body_a.gen == gb && jt.body_b.id == ia && jt.body_b.gen == ga
+        if m1 || m2 { return true }
+    }
+    false
+}
+
 /// Narrowphase over all live pairs with 2-point clipped manifolds (`0 checked` proved).
 pub fn physics2d_narrowphase_brute(mut w: PhysicsWorld2D, n_bodies: u64) -> u32 {
     let sensor_count: u32 = 0u32
@@ -1451,6 +1625,7 @@ pub fn physics2d_narrowphase_brute(mut w: PhysicsWorld2D, n_bodies: u64) -> u32 
     } else {
         0.0
     }
+    let has_excl = w.no_collide_joints > 0u32
     for i in 0..n_bodies {
         if i >= w.bodies.len() { break }
         let ba = w.bodies[i]
@@ -1464,6 +1639,7 @@ pub fn physics2d_narrowphase_brute(mut w: PhysicsWorld2D, n_bodies: u64) -> u32 
             if ba.is_sleeping && bb.is_sleeping { continue }
             let (ok, is_sens) = pw2d_can_pair_bodies(ba, bb)
             if !ok { continue }
+            if has_excl && pw2d_pair_excluded_by_joint(w.joints, i.to_u32(), ba.gen, j.to_u32(), bb.gen) { continue }
             let ab_b = pw2d_body_aabb(w, bb)
             if !pw2d_aabb_overlap_pad(ab_a, ab_b, spec_d.to_f32()) { continue }
             let added = pw2d_collide_bodies_into(w.polys, w.compounds, i.to_u32(), ba, j.to_u32(), bb, is_sens, spec_d, mut w.contacts, ccap)
@@ -1473,6 +1649,382 @@ pub fn physics2d_narrowphase_brute(mut w: PhysicsWorld2D, n_bodies: u64) -> u32 
         }
     }
     sensor_count
+}
+
+priv fn pw2d_min_body_extent(w: view PhysicsWorld2D, b: view Body2D) -> f32 {
+    match b.shape {
+        .Circle { radius } => radius,
+        .Box { half_w, half_h } => std.f32.min(half_w, half_h),
+        .Capsule { radius, half_height } => std.f32.min(radius, half_height + radius),
+        .ConvexPoly { poly } => match pw2d_get_poly_slot(w, poly) {
+            .Some(pi) => std.f32.max(w.polys[pi].poly.bound_radius * 0.5f32, 0.05f32),
+            .None => 0.25f32,
+        },
+        .Compound { compound } => match pw2d_get_compound_slot(w, compound) {
+            .Some(ci) => {
+                let parts = w.compounds[ci].compound.parts
+                let mn = 1e9f32
+                for k in 0..parts.len() {
+                    let e = match parts[k].shape {
+                        .Circle { radius } => radius,
+                        .Box { half_w, half_h } => std.f32.min(half_w, half_h),
+                        .Capsule { radius, .. } => radius,
+                        .ConvexPoly { poly } => match pw2d_get_poly_slot(w, poly) {
+                            .Some(pi) => std.f32.max(w.polys[pi].poly.bound_radius * 0.5f32, 0.05f32),
+                            .None => 0.25f32,
+                        },
+                    }
+                    if e < mn { mn = e }
+                }
+                if mn < 1e8f32 { mn } else { 0.25f32 }
+            }
+            .None => 0.25f32,
+        },
+    }
+}
+
+priv fn pw2d_record_contact_pair_key(mut w: PhysicsWorld2D, ia: u32, ga: u32, ib: u32, gb: u32, pt: math.Vec2, n: math.Vec2, approach: f32, is_sens: bool) {
+    let (a_id, a_gen, b_id, b_gen, nx, ny) = if ia <= ib {
+        (ia, ga, ib, gb, n.x, n.y)
+    } else {
+        (ib, gb, ia, ga, -n.x, -n.y)
+    }
+    let ap = if std.f32.is_finite(approach) && approach > 0.0f32 { approach } else { 0.0f32 }
+    // Keep max approach_speed if pair already recorded (e.g. from CCD or multi-point manifold).
+    for k in 0..w.cur_contact_pairs.len() {
+        let p = w.cur_contact_pairs[k]
+        if p.ia == a_id && p.ib == b_id && p.ga == a_gen && p.gb == b_gen {
+            if ap > p.approach_speed {
+                w.cur_contact_pairs[k].approach_speed = ap
+                w.cur_contact_pairs[k].px = pt.x
+                w.cur_contact_pairs[k].py = pt.y
+                w.cur_contact_pairs[k].nx = nx
+                w.cur_contact_pairs[k].ny = ny
+            }
+            return
+        }
+    }
+    if w.cur_contact_pairs.len() < w.contact_cap * 2u64 {
+        w.cur_contact_pairs.push(ContactPairKey2D {
+            ia: a_id, ga: a_gen, ib: b_id, gb: b_gen,
+            px: pt.x, py: pt.y, nx, ny, approach_speed: ap,
+            is_sensor: if is_sens { 1u8 } else { 0u8 },
+        })
+    }
+}
+
+priv fn pw2d_sweep_bodies_toi(w: view PhysicsWorld2D, ba: view Body2D, bb: view Body2D, rel_d: Vec2D, max_toi: f64) -> (bool, f64, Vec2D, Vec2D) {
+    let bp_a = v2d_from(ba.pos); let ca = ba.rot_c.to_f64(); let sa = ba.rot_s.to_f64()
+    let bp_b = v2d_from(bb.pos); let cb = bb.rot_c.to_f64(); let sb = bb.rot_s.to_f64()
+    let na = match ba.shape {
+        .Compound { compound } => match pw2d_get_compound_slot(w, compound) { .Some(ci) => w.compounds[ci].compound.parts.len(), .None => 0u64 },
+        _ => 1u64,
+    }
+    let nb = match bb.shape {
+        .Compound { compound } => match pw2d_get_compound_slot(w, compound) { .Some(ci) => w.compounds[ci].compound.parts.len(), .None => 0u64 },
+        _ => 1u64,
+    }
+    let hit = false
+    let bt = max_toi
+    let bn = v2d(1.0, 0.0)
+    let bpt = bp_a
+    for ka in 0..na {
+        let (sub_a, wp_a, pc_a, ps_a) = match ba.shape {
+            .Circle { radius } => (SubShape2D.Circle { radius }, bp_a, ca, sa),
+            .Box { half_w, half_h } => (SubShape2D.Box { half_w, half_h }, bp_a, ca, sa),
+            .Capsule { radius, half_height } => (SubShape2D.Capsule { radius, half_height }, bp_a, ca, sa),
+            .ConvexPoly { poly } => (SubShape2D.ConvexPoly { poly }, bp_a, ca, sa),
+            .Compound { compound } => {
+                let .Some(ci) = pw2d_get_compound_slot(w, compound) else { continue }
+                let pt = w.compounds[ci].compound.parts[ka]
+                let ang = ba.angle.to_f64() + pt.local_rot.to_f64()
+                (pt.shape, v2d_add(bp_a, v2d_rot(v2d_from(pt.local_pos), ca, sa)), std.f64.cos(ang), std.f64.sin(ang))
+            }
+        }
+        let ea = pw2d_extract_subshape_world(w, sub_a, wp_a, pc_a, ps_a)
+        if !ea.0 { continue }
+        for kb in 0..nb {
+            let (sub_b, wp_b, pc_b, ps_b) = match bb.shape {
+                .Circle { radius } => (SubShape2D.Circle { radius }, bp_b, cb, sb),
+                .Box { half_w, half_h } => (SubShape2D.Box { half_w, half_h }, bp_b, cb, sb),
+                .Capsule { radius, half_height } => (SubShape2D.Capsule { radius, half_height }, bp_b, cb, sb),
+                .ConvexPoly { poly } => (SubShape2D.ConvexPoly { poly }, bp_b, cb, sb),
+                .Compound { compound } => {
+                    let .Some(ci) = pw2d_get_compound_slot(w, compound) else { continue }
+                    let pt = w.compounds[ci].compound.parts[kb]
+                    let ang = bb.angle.to_f64() + pt.local_rot.to_f64()
+                    (pt.shape, v2d_add(bp_b, v2d_rot(v2d_from(pt.local_pos), cb, sb)), std.f64.cos(ang), std.f64.sin(ang))
+                }
+            }
+            let eb = pw2d_extract_subshape_world(w, sub_b, wp_b, pc_b, ps_b)
+            if !eb.0 { continue }
+            let sr = ca_sweep_convex_pair_2d(ea.1, rel_d, eb.1, bt)
+            if sr.0 && sr.1 <= bt {
+                hit = true; bt = sr.1; bn = v2d_neg(sr.2); bpt = sr.3
+            }
+        }
+    }
+    (hit, bt, bn, bpt)
+}
+
+/// Bilateral continuous collision detection for `is_bullet` bodies against both static walls
+/// and fast-moving dynamic targets using relative velocity `(v_a - v_b) * dt`.
+priv fn pw2d_bullet_ccd(mut w: PhysicsWorld2D, dt: f32) {
+    if w.bullet_count == 0u32 || !std.f32.is_finite(dt) || dt <= 0.0f32 { return }
+    let n_bodies = w.bodies.len()
+    let has_excl = w.no_collide_joints > 0u32
+    let cands: [u32; 256] = [0u32; 256]
+    let dt64 = dt.to_f64()
+    for i in 0..n_bodies {
+        let ba = w.bodies[i]
+        if !ba.alive || ba.kind != .Dynamic || !ba.is_bullet || ba.is_sleeping || ba.is_sensor { continue }
+        let spd = ba.vel.length()
+        let min_ext = std.f32.max(pw2d_min_body_extent(w, ba), 0.01f32)
+        if !std.f32.is_finite(spd) || spd * dt <= 0.25f32 * min_ext { continue }
+        let ab = pw2d_body_aabb(w, ba)
+        if !ab.0 { continue }
+        let ex = ba.vel.x * dt; let ey = ba.vel.y * dt
+        let qx0 = std.f32.min(ab.1, ab.1 + ex) - 0.1f32
+        let qy0 = std.f32.min(ab.2, ab.2 + ey) - 0.1f32
+        let qx1 = std.f32.max(ab.3, ab.3 + ex) + 0.1f32
+        let qy1 = std.f32.max(ab.4, ab.4 + ey) + 0.1f32
+        let nc = w.broadphase.query_aabb(qx0, qy0, qx1, qy1, mut cands)
+        let n_cand = if nc < 256u64 { nc } else { n_bodies }
+        let best_hit = false
+        let best_toi = 1.0
+        let best_j = n_bodies
+        let best_n = v2d(1.0, 0.0)
+        let best_pt = v2d_from(ba.pos)
+        for ck in 0..n_cand {
+            let j = if nc < 256u64 { cands[ck].to_u64() } else { ck }
+            if j == i || j >= n_bodies { continue }
+            let bb = w.bodies[j]
+            if !bb.alive || bb.is_sensor { continue }
+            let (ok, is_sens) = pw2d_can_pair_bodies(ba, bb)
+            if !ok || is_sens { continue }
+            if has_excl && pw2d_pair_excluded_by_joint(w.joints, i.to_u32(), ba.gen, j.to_u32(), bb.gen) { continue }
+            let rel_d = v2d((ba.vel.x.to_f64() - bb.vel.x.to_f64()) * dt64, (ba.vel.y.to_f64() - bb.vel.y.to_f64()) * dt64)
+            if v2d_len_sq(rel_d) <= 1e-12 { continue }
+            let (h, toi, n_ab, pt) = pw2d_sweep_bodies_toi(w, ba, bb, rel_d, best_toi)
+            if h && toi >= 0.0 && toi < best_toi {
+                best_hit = true; best_toi = toi; best_j = j; best_n = n_ab; best_pt = pt
+            }
+        }
+        if !best_hit || best_j >= n_bodies { continue }
+        let bb = w.bodies[best_j]
+        // Wake sleeping target hit by bullet.
+        if bb.kind == .Dynamic && bb.is_sleeping {
+            w.bodies[best_j].is_sleeping = false
+            w.bodies[best_j].sleep_timer = 0.0f32
+        }
+        // Advance to TOI (minus tiny skin back-off so bullet stays cleanly in front of impact face).
+        let back = 1e-4
+        let n_ab = v2d_norm_or(best_n, v2d(1.0, 0.0))
+        let new_pa = math.Vec2.new(
+            (ba.pos.x.to_f64() + ba.vel.x.to_f64() * (best_toi * dt64) - n_ab.x * back).to_f32(),
+            (ba.pos.y.to_f64() + ba.vel.y.to_f64() * (best_toi * dt64) - n_ab.y * back).to_f32(),
+        )
+        if new_pa.is_finite() { w.bodies[i].pos = new_pa }
+        if bb.kind == .Dynamic {
+            let new_pb = math.Vec2.new(
+                (bb.pos.x.to_f64() + bb.vel.x.to_f64() * (best_toi * dt64) + n_ab.x * back).to_f32(),
+                (bb.pos.y.to_f64() + bb.vel.y.to_f64() * (best_toi * dt64) + n_ab.y * back).to_f32(),
+            )
+            if new_pb.is_finite() { w.bodies[best_j].pos = new_pb }
+        }
+        let rvx = bb.vel.x.to_f64() - ba.vel.x.to_f64()
+        let rvy = bb.vel.y.to_f64() - ba.vel.y.to_f64()
+        let vn = rvx * n_ab.x + rvy * n_ab.y
+        let approach = if vn < 0.0 { (-vn).to_f32() } else { 0.0f32 }
+        if vn < 0.0 {
+            let ima = ba.inv_mass.to_f64(); let imb = bb.inv_mass.to_f64()
+            let isum = ima + imb
+            if isum > 0.0 {
+                let e = std.f32.max(ba.restitution, bb.restitution).to_f64()
+                let j_imp = (-(1.0 + e) * vn) / isum
+                if std.f64.is_finite(j_imp) {
+                    let nva = math.Vec2.new((ba.vel.x.to_f64() - n_ab.x * j_imp * ima).to_f32(), (ba.vel.y.to_f64() - n_ab.y * j_imp * ima).to_f32())
+                    if nva.is_finite() { w.bodies[i].vel = nva }
+                    if imb > 0.0 {
+                        let nvb = math.Vec2.new((bb.vel.x.to_f64() + n_ab.x * j_imp * imb).to_f32(), (bb.vel.y.to_f64() + n_ab.y * j_imp * imb).to_f32())
+                        if nvb.is_finite() { w.bodies[best_j].vel = nvb }
+                    }
+                }
+            }
+        }
+        pw2d_record_contact_pair_key(mut w, i.to_u32(), ba.gen, best_j.to_u32(), bb.gen, v2d_to(best_pt), v2d_to(n_ab), approach, false)
+        pw2d_sync_body_proxy(mut w, i)
+        if bb.kind == .Dynamic { pw2d_sync_body_proxy(mut w, best_j) }
+    }
+}
+
+priv fn pw2d_record_contact_events_from_contacts(mut w: PhysicsWorld2D) {
+    let n_bodies = w.bodies.len()
+    for ci in 0..w.contacts.len() {
+        let c = w.contacts[ci]
+        let ia = c.body_a.id.to_u64()
+        let ib = c.body_b.id.to_u64()
+        if ia >= n_bodies || ib >= n_bodies { continue }
+        let ba = w.bodies[ia]; let bb = w.bodies[ib]
+        let rvx = bb.vel.x - ba.vel.x; let rvy = bb.vel.y - ba.vel.y
+        let vn = rvx * c.normal.x + rvy * c.normal.y
+        let ap = if vn < 0.0f32 { -vn } else { 0.0f32 }
+        pw2d_record_contact_pair_key(mut w, c.body_a.id, c.body_a.gen, c.body_b.id, c.body_b.gen, c.point, c.normal, ap, c.is_sensor)
+    }
+}
+
+priv fn pw2d_sort_contact_pairs(mut list: Vec<ContactPairKey2D>) {
+    let n = list.len()
+    if n < 2u64 { return }
+    let gap = n / 2u64
+    while gap > 0u64 {
+        for i in gap..n {
+            if i >= list.len() { break }
+            let key = list[i]
+            let j = i
+            while j >= gap && j < list.len() {
+                let p = list[j - gap]
+                let gt = p.ia > key.ia || (p.ia == key.ia && p.ib > key.ib)
+                    || (p.ia == key.ia && p.ib == key.ib && p.ga > key.ga)
+                    || (p.ia == key.ia && p.ib == key.ib && p.ga == key.ga && p.gb > key.gb)
+                if !gt { break }
+                list[j] = p
+                j = j - gap
+            }
+            if j < list.len() { list[j] = key }
+        }
+        gap = gap / 2u64
+    }
+}
+
+priv fn pw2d_pair_key_cmp(a: ContactPairKey2D, b: ContactPairKey2D) -> i32 {
+    if a.ia != b.ia { return if a.ia < b.ia { -1 } else { 1 } }
+    if a.ib != b.ib { return if a.ib < b.ib { -1 } else { 1 } }
+    if a.ga != b.ga { return if a.ga < b.ga { -1 } else { 1 } }
+    if a.gb != b.gb { return if a.gb < b.gb { -1 } else { 1 } }
+    0
+}
+
+priv fn pw2d_emit_contact_events(mut w: PhysicsWorld2D) {
+    w.contact_events.clear()
+    pw2d_sort_contact_pairs(mut w.cur_contact_pairs)
+    let thresh = if std.f32.is_finite(w.hit_event_threshold) && w.hit_event_threshold >= 0.0f32 {
+        w.hit_event_threshold
+    } else {
+        1.0f32
+    }
+    let pi = 0u64
+    let ci = 0u64
+    let np = w.prev_contact_pairs.len()
+    let nc = w.cur_contact_pairs.len()
+    let max_ev = w.contact_cap * 2u64
+    while pi < np && ci < nc {
+        let pp = w.prev_contact_pairs[pi]
+        let cp = w.cur_contact_pairs[ci]
+        let c = pw2d_pair_key_cmp(pp, cp)
+        if c < 0 {
+            if w.contact_events.len() < max_ev {
+                w.contact_events.push(ContactEvent2D {
+                    kind: .End,
+                    body_a: Body2DId { id: pp.ia, gen: pp.ga },
+                    body_b: Body2DId { id: pp.ib, gen: pp.gb },
+                    point: math.Vec2.new(pp.px, pp.py), normal: math.Vec2.new(pp.nx, pp.ny), approach_speed: 0.0f32,
+                })
+            }
+            pi = pi + 1u64
+        } else if c > 0 {
+            if w.contact_events.len() < max_ev {
+                w.contact_events.push(ContactEvent2D {
+                    kind: .Begin,
+                    body_a: Body2DId { id: cp.ia, gen: cp.ga },
+                    body_b: Body2DId { id: cp.ib, gen: cp.gb },
+                    point: math.Vec2.new(cp.px, cp.py), normal: math.Vec2.new(cp.nx, cp.ny), approach_speed: cp.approach_speed,
+                })
+            }
+            if cp.is_sensor == 0u8 && cp.approach_speed >= thresh && w.contact_events.len() < max_ev {
+                w.contact_events.push(ContactEvent2D {
+                    kind: .Hit,
+                    body_a: Body2DId { id: cp.ia, gen: cp.ga },
+                    body_b: Body2DId { id: cp.ib, gen: cp.gb },
+                    point: math.Vec2.new(cp.px, cp.py), normal: math.Vec2.new(cp.nx, cp.ny), approach_speed: cp.approach_speed,
+                })
+            }
+            ci = ci + 1u64
+        } else {
+            if cp.is_sensor == 0u8 && cp.approach_speed >= thresh && w.contact_events.len() < max_ev {
+                w.contact_events.push(ContactEvent2D {
+                    kind: .Hit,
+                    body_a: Body2DId { id: cp.ia, gen: cp.ga },
+                    body_b: Body2DId { id: cp.ib, gen: cp.gb },
+                    point: math.Vec2.new(cp.px, cp.py), normal: math.Vec2.new(cp.nx, cp.ny), approach_speed: cp.approach_speed,
+                })
+            }
+            pi = pi + 1u64
+            ci = ci + 1u64
+        }
+    }
+    while pi < np {
+        let pp = w.prev_contact_pairs[pi]
+        if w.contact_events.len() < max_ev {
+            w.contact_events.push(ContactEvent2D {
+                kind: .End,
+                body_a: Body2DId { id: pp.ia, gen: pp.ga },
+                body_b: Body2DId { id: pp.ib, gen: pp.gb },
+                point: math.Vec2.new(pp.px, pp.py), normal: math.Vec2.new(pp.nx, pp.ny), approach_speed: 0.0f32,
+            })
+        }
+        pi = pi + 1u64
+    }
+    while ci < nc {
+        let cp = w.cur_contact_pairs[ci]
+        if w.contact_events.len() < max_ev {
+            w.contact_events.push(ContactEvent2D {
+                kind: .Begin,
+                body_a: Body2DId { id: cp.ia, gen: cp.ga },
+                body_b: Body2DId { id: cp.ib, gen: cp.gb },
+                point: math.Vec2.new(cp.px, cp.py), normal: math.Vec2.new(cp.nx, cp.ny), approach_speed: cp.approach_speed,
+            })
+        }
+        if cp.is_sensor == 0u8 && cp.approach_speed >= thresh && w.contact_events.len() < max_ev {
+            w.contact_events.push(ContactEvent2D {
+                kind: .Hit,
+                body_a: Body2DId { id: cp.ia, gen: cp.ga },
+                body_b: Body2DId { id: cp.ib, gen: cp.gb },
+                point: math.Vec2.new(cp.px, cp.py), normal: math.Vec2.new(cp.nx, cp.ny), approach_speed: cp.approach_speed,
+            })
+        }
+        ci = ci + 1u64
+    }
+    // Swap prev/cur buffers without heap allocation.
+    w.prev_contact_pairs.clear()
+    for k in 0..nc {
+        w.prev_contact_pairs.push(w.cur_contact_pairs[k])
+    }
+    w.cur_contact_pairs.clear()
+}
+
+pub fn PhysicsWorld2D.contact_event_count(w: view PhysicsWorld2D) -> u64 { w.contact_events.len() }
+
+pub fn PhysicsWorld2D.contact_event_at(w: view PhysicsWorld2D, idx: u64) -> Option<ContactEvent2D> {
+    if idx < w.contact_events.len() { .Some(w.contact_events[idx]) } else { .None }
+}
+
+pub fn PhysicsWorld2D.contact_events(w: view PhysicsWorld2D) -> [ContactEvent2D] {
+    w.contact_events
+}
+
+pub fn PhysicsWorld2D.broken_joint_events(w: view PhysicsWorld2D) -> [BrokenJointEvent2D] {
+    w.broken_joints
+}
+
+pub fn PhysicsWorld2D.joint_reaction(w: view PhysicsWorld2D, id: Joint2DId) -> Option<(f32, f32)> {
+    if !w.is_joint_valid(id) { return .None }
+    let idx = id.id.to_u64()
+    if idx < w.joint_states.len() {
+        .Some((w.joint_states[idx].reaction_force, w.joint_states[idx].reaction_torque))
+    } else {
+        .Some((0.0f32, 0.0f32))
+    }
 }
 
 priv fn pw2d_wake_contact_partners(mut w: PhysicsWorld2D) {
@@ -1497,11 +2049,409 @@ priv fn pw2d_wake_contact_partners(mut w: PhysicsWorld2D) {
     }
 }
 
+/// Solves a single 3-DOF 2D joint constraint velocity row (`0 checked` proved).
+pub fn physics2d_solve_single_joint_vel(
+    jt: view Joint2D,
+    bodies: [Body2D],
+    mut b_vx: [f32],
+    mut b_vy: [f32],
+    mut b_w: [f32],
+    st_in: JointSolverState2D,
+    dt: f32,
+    inv_dt: f32,
+    max_push: f32,
+    use_bias: bool,
+) -> JointSolverState2D {
+    let st = st_in
+    if !jt.alive || jt.kind == .Filter || !std.f32.is_finite(dt) || dt <= 0.0f32 { return st }
+    let ia = jt.body_a.id.to_u64()
+    let ib = jt.body_b.id.to_u64()
+    let nb = bodies.len()
+    let nv = b_vx.len()
+    if ia == ib || ia >= nb || ib >= nb || ia >= nv || ib >= nv || nv != b_vy.len() || nv != b_w.len() {
+        return st
+    }
+    let ba = bodies[ia]
+    let bb = bodies[ib]
+    if !ba.alive || ba.gen != jt.body_a.gen || !bb.alive || bb.gen != jt.body_b.gen { return st }
+    if ba.is_sleeping && bb.is_sleeping { return st }
+    let ima = ba.inv_mass.to_f64(); let imb = bb.inv_mass.to_f64()
+    let iia = if ba.fixed_rotation { 0.0 } else { ba.inv_inertia.to_f64() }
+    let iib = if bb.fixed_rotation { 0.0 } else { bb.inv_inertia.to_f64() }
+    if ima + imb + iia + iib <= 0.0 { return st }
+
+    // Keep velocities in f64 registers for zero redundant bounds checks and higher accuracy.
+    let vxa = b_vx[ia].to_f64(); let vya = b_vy[ia].to_f64(); let wa = b_w[ia].to_f64()
+    let vxb = b_vx[ib].to_f64(); let vyb = b_vy[ib].to_f64(); let wb = b_w[ib].to_f64()
+
+    let ca = ba.rot_c.to_f64(); let sa = ba.rot_s.to_f64()
+    let cb = bb.rot_c.to_f64(); let sb = bb.rot_s.to_f64()
+    let rax = jt.local_anchor_a.x.to_f64() * ca - jt.local_anchor_a.y.to_f64() * sa
+    let ray = jt.local_anchor_a.x.to_f64() * sa + jt.local_anchor_a.y.to_f64() * ca
+    let rbx = jt.local_anchor_b.x.to_f64() * cb - jt.local_anchor_b.y.to_f64() * sb
+    let rby = jt.local_anchor_b.x.to_f64() * sb + jt.local_anchor_b.y.to_f64() * cb
+    let dx_ab = (bb.pos.x.to_f64() + rbx) - (ba.pos.x.to_f64() + rax)
+    let dy_ab = (bb.pos.y.to_f64() + rby) - (ba.pos.y.to_f64() + ray)
+    let dt64 = dt.to_f64()
+    let mp64 = max_push.to_f64()
+    let stiff_br = (0.2f32 * inv_dt).to_f64()
+    let soft = Softness2D.new(jt.hertz, jt.damping_ratio, dt)
+    let has_soft = jt.hertz > 0.0f32
+    let br = if has_soft { soft.bias_rate.to_f64() } else { stiff_br }
+    let ms = if has_soft { soft.mass_scale.to_f64() } else { 1.0 }
+    let ims = if has_soft { soft.impulse_scale.to_f64() } else { 0.0 }
+
+    match jt.kind {
+        .Filter => {}
+        .Distance => {
+            let dist = std.f64.sqrt(dx_ab * dx_ab + dy_ab * dy_ab)
+            let ux = if dist > 1e-8 { dx_ab / dist } else { 1.0 }
+            let uy = if dist > 1e-8 { dy_ab / dist } else { 0.0 }
+            let r_a_u = rax * uy - ray * ux; let r_b_u = rbx * uy - rby * ux
+            let ku = ima + imb + r_a_u * r_a_u * iia + r_b_u * r_b_u * iib
+            if !std.f64.is_finite(ku) || ku <= 1e-18 { return st }
+            let vn = ((vxb - wb * rby) - (vxa - wa * ray)) * ux + ((vyb + wb * rbx) - (vya + wa * rax)) * uy
+            let c_err = dist - jt.rest_length.to_f64()
+            let bias = if use_bias { std.f64.clamp(br * c_err, -mp64, mp64) } else { 0.0 }
+            let imp = (-ms * (vn + bias)) / ku - (if use_bias { ims * st.jn.to_f64() } else { 0.0 })
+            let nj = st.jn.to_f64() + imp
+            if std.f64.is_finite(nj) && std.f64.is_finite(imp) {
+                st.jn = nj.to_f32()
+                vxa = vxa - ux * imp * ima; vya = vya - uy * imp * ima; wa = wa - r_a_u * imp * iia
+                vxb = vxb + ux * imp * imb; vyb = vyb + uy * imp * imb; wb = wb + r_b_u * imp * iib
+            }
+            if jt.enable_limit && jt.max_length >= jt.min_length {
+                let vn2 = ((vxb - wb * rby) - (vxa - wa * ray)) * ux + ((vyb + wb * rbx) - (vya + wa * rax)) * uy
+                if dist < jt.min_length.to_f64() {
+                    let bl = if use_bias { std.f64.clamp(stiff_br * (dist - jt.min_length.to_f64()), -mp64, mp64) } else { 0.0 }
+                    let old_l = st.j_lim.to_f64()
+                    let new_l = std.f64.max(old_l - (vn2 + bl) / ku, 0.0)
+                    let dl = new_l - old_l
+                    if std.f64.is_finite(dl) {
+                        st.j_lim = new_l.to_f32()
+                        vxa = vxa - ux * dl * ima; vya = vya - uy * dl * ima; wa = wa - r_a_u * dl * iia
+                        vxb = vxb + ux * dl * imb; vyb = vyb + uy * dl * imb; wb = wb + r_b_u * dl * iib
+                    }
+                } else if dist > jt.max_length.to_f64() {
+                    let bu = if use_bias { std.f64.clamp(stiff_br * (dist - jt.max_length.to_f64()), -mp64, mp64) } else { 0.0 }
+                    let old_l = st.j_lim.to_f64()
+                    let new_l = std.f64.min(old_l - (vn2 + bu) / ku, 0.0)
+                    let dl = new_l - old_l
+                    if std.f64.is_finite(dl) {
+                        st.j_lim = new_l.to_f32()
+                        vxa = vxa - ux * dl * ima; vya = vya - uy * dl * ima; wa = wa - r_a_u * dl * iia
+                        vxb = vxb + ux * dl * imb; vyb = vyb + uy * dl * imb; wb = wb + r_b_u * dl * iib
+                    }
+                }
+            }
+        }
+        .Spring => {
+            if !use_bias { return st }
+            let dist = std.f64.sqrt(dx_ab * dx_ab + dy_ab * dy_ab)
+            if !std.f64.is_finite(dist) || dist <= 1e-8 { return st }
+            let ux = dx_ab / dist; let uy = dy_ab / dist
+            let r_a_u = rax * uy - ray * ux; let r_b_u = rbx * uy - rby * ux
+            let ku = ima + imb + r_a_u * r_a_u * iia + r_b_u * r_b_u * iib
+            if !std.f64.is_finite(ku) || ku <= 1e-18 { return st }
+            let rel_n = ((vxb - wb * rby) - (vxa - wa * ray)) * ux + ((vyb + wb * rbx) - (vya + wa * rax)) * uy
+            let ext = dist - jt.rest_length.to_f64()
+            let k64 = jt.stiffness.to_f64(); let d64 = jt.damping.to_f64()
+            let denom = 1.0 + ku * (d64 * dt64 + k64 * dt64 * dt64)
+            if !std.f64.is_finite(denom) || denom <= 0.0 { return st }
+            let target_j = -((ext * k64 + rel_n * d64) * dt64) / denom
+            let dj = target_j - st.j_spring.to_f64()
+            if std.f64.is_finite(dj) {
+                st.j_spring = target_j.to_f32()
+                vxa = vxa - ux * dj * ima; vya = vya - uy * dj * ima; wa = wa - r_a_u * dj * iia
+                vxb = vxb + ux * dj * imb; vyb = vyb + uy * dj * imb; wb = wb + r_b_u * dj * iib
+            }
+        }
+        .Rope => {
+            let max_l = if jt.max_length > 0.0f32 { jt.max_length.to_f64() } else { jt.rest_length.to_f64() }
+            let dist = std.f64.sqrt(dx_ab * dx_ab + dy_ab * dy_ab)
+            if dist <= 1e-8 { return st }
+            let ux = dx_ab / dist; let uy = dy_ab / dist
+            let r_a_u = rax * uy - ray * ux; let r_b_u = rbx * uy - rby * ux
+            let ku = ima + imb + r_a_u * r_a_u * iia + r_b_u * r_b_u * iib
+            if !std.f64.is_finite(ku) || ku <= 1e-18 { return st }
+            let vn = ((vxb - wb * rby) - (vxa - wa * ray)) * ux + ((vyb + wb * rbx) - (vya + wa * rax)) * uy
+            let bias = if use_bias { std.f64.clamp((dist - max_l) * inv_dt.to_f64() * 0.5, -mp64, mp64) } else { 0.0 }
+            let old_j = st.jn.to_f64()
+            let new_j = std.f64.min(old_j - (vn + bias) / ku, 0.0)
+            let dj = new_j - old_j
+            if std.f64.is_finite(new_j) && std.f64.is_finite(dj) {
+                st.jn = new_j.to_f32()
+                vxa = vxa - ux * dj * ima; vya = vya - uy * dj * ima; wa = wa - r_a_u * dj * iia
+                vxb = vxb + ux * dj * imb; vyb = vyb + uy * dj * imb; wb = wb + r_b_u * dj * iib
+            }
+        }
+        .Revolute => {
+            let k00 = ima + imb + ray * ray * iia + rby * rby * iib
+            let k01 = -rax * ray * iia - rbx * rby * iib
+            let k11 = ima + imb + rax * rax * iia + rbx * rbx * iib
+            let det = k00 * k11 - k01 * k01
+            if std.f64.is_finite(det) && det > 1e-18 {
+                let rvx = (vxb - wb * rby) - (vxa - wa * ray)
+                let rvy = (vyb + wb * rbx) - (vya + wa * rax)
+                let bx = if use_bias { std.f64.clamp(br * dx_ab, -mp64, mp64) } else { 0.0 }
+                let by = if use_bias { std.f64.clamp(br * dy_ab, -mp64, mp64) } else { 0.0 }
+                let inv_det = 1.0 / det
+                let dx = (-ms * (k11 * (rvx + bx) - k01 * (rvy + by)) * inv_det) - (if use_bias { ims * st.jx.to_f64() } else { 0.0 })
+                let dy = (-ms * (-k01 * (rvx + bx) + k00 * (rvy + by)) * inv_det) - (if use_bias { ims * st.jy.to_f64() } else { 0.0 })
+                if std.f64.is_finite(dx) && std.f64.is_finite(dy) {
+                    st.jx = (st.jx.to_f64() + dx).to_f32()
+                    st.jy = (st.jy.to_f64() + dy).to_f32()
+                    vxa = vxa - dx * ima; vya = vya - dy * ima; wa = wa - (rax * dy - ray * dx) * iia
+                    vxb = vxb + dx * imb; vyb = vyb + dy * imb; wb = wb + (rbx * dy - rby * dx) * iib
+                }
+            }
+            let ia_sum = iia + iib
+            if ia_sum > 1e-18 {
+                if jt.enable_motor && jt.max_motor_torque > 0.0f32 {
+                    let max_m = jt.max_motor_torque.to_f64() * dt64
+                    let old_m = st.j_mot.to_f64()
+                    let new_m = std.f64.clamp(old_m - ((wb - wa) - jt.motor_speed.to_f64()) / ia_sum, -max_m, max_m)
+                    let dm = new_m - old_m
+                    if std.f64.is_finite(dm) { st.j_mot = new_m.to_f32(); wa = wa - dm * iia; wb = wb + dm * iib }
+                }
+                if jt.enable_limit && jt.upper_limit >= jt.lower_limit {
+                    let ang = (bb.angle.to_f64() - ba.angle.to_f64()) - jt.reference_angle.to_f64()
+                    let rw = wb - wa
+                    if ang <= jt.lower_limit.to_f64() {
+                        let b_l = if use_bias { std.f64.clamp(stiff_br * (ang - jt.lower_limit.to_f64()), -6.0, 6.0) } else { 0.0 }
+                        let old_l = st.j_lim.to_f64()
+                        let new_l = std.f64.max(old_l - (rw + b_l) / ia_sum, 0.0)
+                        let dl = new_l - old_l
+                        if std.f64.is_finite(dl) { st.j_lim = new_l.to_f32(); wa = wa - dl * iia; wb = wb + dl * iib }
+                    } else if ang >= jt.upper_limit.to_f64() {
+                        let b_u = if use_bias { std.f64.clamp(stiff_br * (ang - jt.upper_limit.to_f64()), -6.0, 6.0) } else { 0.0 }
+                        let old_l = st.j_lim.to_f64()
+                        let new_l = std.f64.min(old_l - (rw + b_u) / ia_sum, 0.0)
+                        let dl = new_l - old_l
+                        if std.f64.is_finite(dl) { st.j_lim = new_l.to_f32(); wa = wa - dl * iia; wb = wb + dl * iib }
+                    }
+                }
+            }
+        }
+        .Weld => {
+            let k00 = ima + imb + ray * ray * iia + rby * rby * iib
+            let k01 = -rax * ray * iia - rbx * rby * iib
+            let k11 = ima + imb + rax * rax * iia + rbx * rbx * iib
+            let det = k00 * k11 - k01 * k01
+            if std.f64.is_finite(det) && det > 1e-18 {
+                let rvx = (vxb - wb * rby) - (vxa - wa * ray)
+                let rvy = (vyb + wb * rbx) - (vya + wa * rax)
+                let bx = if use_bias { std.f64.clamp(br * dx_ab, -mp64, mp64) } else { 0.0 }
+                let by = if use_bias { std.f64.clamp(br * dy_ab, -mp64, mp64) } else { 0.0 }
+                let inv_det = 1.0 / det
+                let dx = (-ms * (k11 * (rvx + bx) - k01 * (rvy + by)) * inv_det) - (if use_bias { ims * st.jx.to_f64() } else { 0.0 })
+                let dy = (-ms * (-k01 * (rvx + bx) + k00 * (rvy + by)) * inv_det) - (if use_bias { ims * st.jy.to_f64() } else { 0.0 })
+                if std.f64.is_finite(dx) && std.f64.is_finite(dy) {
+                    st.jx = (st.jx.to_f64() + dx).to_f32()
+                    st.jy = (st.jy.to_f64() + dy).to_f32()
+                    vxa = vxa - dx * ima; vya = vya - dy * ima; wa = wa - (rax * dy - ray * dx) * iia
+                    vxb = vxb + dx * imb; vyb = vyb + dy * imb; wb = wb + (rbx * dy - rby * dx) * iib
+                }
+            }
+            let ia_sum = iia + iib
+            if ia_sum > 1e-18 {
+                let c_ang = (bb.angle.to_f64() - ba.angle.to_f64()) - jt.reference_angle.to_f64()
+                let b_a = if use_bias { std.f64.clamp(br * c_ang, -6.0, 6.0) } else { 0.0 }
+                let dp = (-ms * ((wb - wa) + b_a)) / ia_sum - (if use_bias { ims * st.j_ang.to_f64() } else { 0.0 })
+                if std.f64.is_finite(dp) { st.j_ang = (st.j_ang.to_f64() + dp).to_f32(); wa = wa - dp * iia; wb = wb + dp * iib }
+            }
+        }
+        .Prismatic => {
+            let ax_l = v2d_norm_or(v2d_from(jt.local_axis_a), v2d(1.0, 0.0))
+            let ax_x = ax_l.x * ca - ax_l.y * sa
+            let ax_y = ax_l.x * sa + ax_l.y * ca
+            let px = -ax_y; let py = ax_x
+            let r_a_p = (rax + dx_ab) * py - (ray + dy_ab) * px
+            let r_b_p = rbx * py - rby * px
+            let kp = ima + imb + r_a_p * r_a_p * iia + r_b_p * r_b_p * iib
+            if std.f64.is_finite(kp) && kp > 1e-18 {
+                let vp = ((vxb - wb * rby) - (vxa - wa * ray)) * px + ((vyb + wb * rbx) - (vya + wa * rax)) * py
+                let bp = if use_bias { std.f64.clamp(br * (dx_ab * px + dy_ab * py), -mp64, mp64) } else { 0.0 }
+                let dp = (-ms * (vp + bp)) / kp - (if use_bias { ims * st.jy.to_f64() } else { 0.0 })
+                if std.f64.is_finite(dp) {
+                    st.jy = (st.jy.to_f64() + dp).to_f32()
+                    vxa = vxa - px * dp * ima; vya = vya - py * dp * ima; wa = wa - r_a_p * dp * iia
+                    vxb = vxb + px * dp * imb; vyb = vyb + py * dp * imb; wb = wb + r_b_p * dp * iib
+                }
+            }
+            let ia_sum = iia + iib
+            if ia_sum > 1e-18 {
+                let c_ang = (bb.angle.to_f64() - ba.angle.to_f64()) - jt.reference_angle.to_f64()
+                let b_a = if use_bias { std.f64.clamp(br * c_ang, -6.0, 6.0) } else { 0.0 }
+                let da = (-ms * ((wb - wa) + b_a)) / ia_sum - (if use_bias { ims * st.j_ang.to_f64() } else { 0.0 })
+                if std.f64.is_finite(da) { st.j_ang = (st.j_ang.to_f64() + da).to_f32(); wa = wa - da * iia; wb = wb + da * iib }
+            }
+            let r_a_a = (rax + dx_ab) * ax_y - (ray + dy_ab) * ax_x
+            let r_b_a = rbx * ax_y - rby * ax_x
+            let ka = ima + imb + r_a_a * r_a_a * iia + r_b_a * r_b_a * iib
+            if std.f64.is_finite(ka) && ka > 1e-18 {
+                if jt.enable_motor && jt.max_motor_force > 0.0f32 {
+                    let va = ((vxb - wb * rby) - (vxa - wa * ray)) * ax_x + ((vyb + wb * rbx) - (vya + wa * rax)) * ax_y
+                    let max_f = jt.max_motor_force.to_f64() * dt64
+                    let old_m = st.j_mot.to_f64()
+                    let new_m = std.f64.clamp(old_m - (va - jt.motor_speed.to_f64()) / ka, -max_f, max_f)
+                    let dm = new_m - old_m
+                    if std.f64.is_finite(dm) {
+                        st.j_mot = new_m.to_f32()
+                        vxa = vxa - ax_x * dm * ima; vya = vya - ax_y * dm * ima; wa = wa - r_a_a * dm * iia
+                        vxb = vxb + ax_x * dm * imb; vyb = vyb + ax_y * dm * imb; wb = wb + r_b_a * dm * iib
+                    }
+                }
+                if jt.enable_limit && jt.upper_limit >= jt.lower_limit {
+                    let trans = dx_ab * ax_x + dy_ab * ax_y
+                    let va = ((vxb - wb * rby) - (vxa - wa * ray)) * ax_x + ((vyb + wb * rbx) - (vya + wa * rax)) * ax_y
+                    if trans <= jt.lower_limit.to_f64() {
+                        let bl = if use_bias { std.f64.clamp(stiff_br * (trans - jt.lower_limit.to_f64()), -mp64, mp64) } else { 0.0 }
+                        let old_l = st.j_lim.to_f64()
+                        let new_l = std.f64.max(old_l - (va + bl) / ka, 0.0)
+                        let dl = new_l - old_l
+                        if std.f64.is_finite(dl) {
+                            st.j_lim = new_l.to_f32()
+                            vxa = vxa - ax_x * dl * ima; vya = vya - ax_y * dl * ima; wa = wa - r_a_a * dl * iia
+                            vxb = vxb + ax_x * dl * imb; vyb = vyb + ax_y * dl * imb; wb = wb + r_b_a * dl * iib
+                        }
+                    } else if trans >= jt.upper_limit.to_f64() {
+                        let bu = if use_bias { std.f64.clamp(stiff_br * (trans - jt.upper_limit.to_f64()), -mp64, mp64) } else { 0.0 }
+                        let old_l = st.j_lim.to_f64()
+                        let new_l = std.f64.min(old_l - (va + bu) / ka, 0.0)
+                        let dl = new_l - old_l
+                        if std.f64.is_finite(dl) {
+                            st.j_lim = new_l.to_f32()
+                            vxa = vxa - ax_x * dl * ima; vya = vya - ax_y * dl * ima; wa = wa - r_a_a * dl * iia
+                            vxb = vxb + ax_x * dl * imb; vyb = vyb + ax_y * dl * imb; wb = wb + r_b_a * dl * iib
+                        }
+                    }
+                }
+            }
+        }
+        .Wheel => {
+            let ax_l = v2d_norm_or(v2d_from(jt.local_axis_a), v2d(0.0, 1.0))
+            let ax_x = ax_l.x * ca - ax_l.y * sa
+            let ax_y = ax_l.x * sa + ax_l.y * ca
+            let px = -ax_y; let py = ax_x
+            let r_a_p = (rax + dx_ab) * py - (ray + dy_ab) * px
+            let r_b_p = rbx * py - rby * px
+            let kp = ima + imb + r_a_p * r_a_p * iia + r_b_p * r_b_p * iib
+            if std.f64.is_finite(kp) && kp > 1e-18 {
+                let vp = ((vxb - wb * rby) - (vxa - wa * ray)) * px + ((vyb + wb * rbx) - (vya + wa * rax)) * py
+                let bp = if use_bias { std.f64.clamp(stiff_br * (dx_ab * px + dy_ab * py), -mp64, mp64) } else { 0.0 }
+                let dp = -(vp + bp) / kp
+                if std.f64.is_finite(dp) {
+                    st.jy = (st.jy.to_f64() + dp).to_f32()
+                    vxa = vxa - px * dp * ima; vya = vya - py * dp * ima; wa = wa - r_a_p * dp * iia
+                    vxb = vxb + px * dp * imb; vyb = vyb + py * dp * imb; wb = wb + r_b_p * dp * iib
+                }
+            }
+            let r_a_a = (rax + dx_ab) * ax_y - (ray + dy_ab) * ax_x
+            let r_b_a = rbx * ax_y - rby * ax_x
+            let ka = ima + imb + r_a_a * r_a_a * iia + r_b_a * r_b_a * iib
+            if std.f64.is_finite(ka) && ka > 1e-18 {
+                let va = ((vxb - wb * rby) - (vxa - wa * ray)) * ax_x + ((vyb + wb * rbx) - (vya + wa * rax)) * ax_y
+                let trans = dx_ab * ax_x + dy_ab * ax_y
+                if has_soft {
+                    let bs = if use_bias { std.f64.clamp(br * trans, -mp64, mp64) } else { 0.0 }
+                    let ds = (-ms * (va + bs)) / ka - (if use_bias { ims * st.j_spring.to_f64() } else { 0.0 })
+                    if std.f64.is_finite(ds) {
+                        st.j_spring = (st.j_spring.to_f64() + ds).to_f32()
+                        vxa = vxa - ax_x * ds * ima; vya = vya - ax_y * ds * ima; wa = wa - r_a_a * ds * iia
+                        vxb = vxb + ax_x * ds * imb; vyb = vyb + ax_y * ds * imb; wb = wb + r_b_a * ds * iib
+                    }
+                }
+                if jt.enable_limit && jt.upper_limit >= jt.lower_limit {
+                    let va2 = ((vxb - wb * rby) - (vxa - wa * ray)) * ax_x + ((vyb + wb * rbx) - (vya + wa * rax)) * ax_y
+                    if trans < jt.lower_limit.to_f64() {
+                        let bl = if use_bias { std.f64.clamp(stiff_br * (trans - jt.lower_limit.to_f64()), -mp64, mp64) } else { 0.0 }
+                        let old_l = st.j_lim.to_f64()
+                        let new_l = std.f64.max(old_l - (va2 + bl) / ka, 0.0)
+                        let dl = new_l - old_l
+                        if std.f64.is_finite(dl) {
+                            st.j_lim = new_l.to_f32()
+                            vxa = vxa - ax_x * dl * ima; vya = vya - ax_y * dl * ima; wa = wa - r_a_a * dl * iia
+                            vxb = vxb + ax_x * dl * imb; vyb = vyb + ax_y * dl * imb; wb = wb + r_b_a * dl * iib
+                        }
+                    } else if trans > jt.upper_limit.to_f64() {
+                        let bu = if use_bias { std.f64.clamp(stiff_br * (trans - jt.upper_limit.to_f64()), -mp64, mp64) } else { 0.0 }
+                        let old_l = st.j_lim.to_f64()
+                        let new_l = std.f64.min(old_l - (va2 + bu) / ka, 0.0)
+                        let dl = new_l - old_l
+                        if std.f64.is_finite(dl) {
+                            st.j_lim = new_l.to_f32()
+                            vxa = vxa - ax_x * dl * ima; vya = vya - ax_y * dl * ima; wa = wa - r_a_a * dl * iia
+                            vxb = vxb + ax_x * dl * imb; vyb = vyb + ax_y * dl * imb; wb = wb + r_b_a * dl * iib
+                        }
+                    }
+                }
+            }
+            let ia_sum = iia + iib
+            if jt.enable_motor && jt.max_motor_torque > 0.0f32 && ia_sum > 1e-18 {
+                let max_m = jt.max_motor_torque.to_f64() * dt64
+                let old_m = st.j_mot.to_f64()
+                let new_m = std.f64.clamp(old_m - ((wb - wa) - jt.motor_speed.to_f64()) / ia_sum, -max_m, max_m)
+                let dm = new_m - old_m
+                if std.f64.is_finite(dm) { st.j_mot = new_m.to_f32(); wa = wa - dm * iia; wb = wb + dm * iib }
+            }
+        }
+        .Motor => {
+            if !use_bias { return st }
+            let cf = std.f32.clamp(jt.correction_factor, 0.0f32, 1.0f32).to_f64()
+            let ox = jt.linear_offset.x.to_f64() * ca - jt.linear_offset.y.to_f64() * sa
+            let oy = jt.linear_offset.x.to_f64() * sa + jt.linear_offset.y.to_f64() * ca
+            let ex = (bb.pos.x.to_f64() - ba.pos.x.to_f64()) - ox
+            let ey = (bb.pos.y.to_f64() - ba.pos.y.to_f64()) - oy
+            let lin_sum = ima + imb
+            if lin_sum > 1e-18 && jt.max_motor_force > 0.0f32 {
+                let max_f = jt.max_motor_force.to_f64() * dt64
+                let bx = if use_bias { cf * inv_dt.to_f64() * ex } else { 0.0 }
+                let by = if use_bias { cf * inv_dt.to_f64() * ey } else { 0.0 }
+                let njx = st.jx.to_f64() - ((vxb - vxa) + bx) / lin_sum
+                let njy = st.jy.to_f64() - ((vyb - vya) + by) / lin_sum
+                let mag = std.f64.sqrt(njx * njx + njy * njy)
+                if mag > max_f && mag > 0.0 {
+                    let s = max_f / mag
+                    njx = njx * s; njy = njy * s
+                }
+                let djx = njx - st.jx.to_f64(); let djy = njy - st.jy.to_f64()
+                if std.f64.is_finite(djx) && std.f64.is_finite(djy) {
+                    st.jx = njx.to_f32(); st.jy = njy.to_f32()
+                    vxa = vxa - djx * ima; vya = vya - djy * ima
+                    vxb = vxb + djx * imb; vyb = vyb + djy * imb
+                }
+            }
+            let ia_sum = iia + iib
+            if ia_sum > 1e-18 && jt.max_motor_torque > 0.0f32 {
+                let max_t = jt.max_motor_torque.to_f64() * dt64
+                let ea = (bb.angle.to_f64() - ba.angle.to_f64()) - jt.angular_offset.to_f64()
+                let ba_bias = if use_bias { cf * inv_dt.to_f64() * ea } else { 0.0 }
+                let old_a = st.j_ang.to_f64()
+                let new_a = std.f64.clamp(old_a - ((wb - wa) + ba_bias) / ia_sum, -max_t, max_t)
+                let da = new_a - old_a
+                if std.f64.is_finite(da) { st.j_ang = new_a.to_f32(); wa = wa - da * iia; wb = wb + da * iib }
+            }
+        }
+    }
+
+    if ima > 0.0 && std.f64.is_finite(vxa) && std.f64.is_finite(vya) {
+        b_vx[ia] = vxa.to_f32(); b_vy[ia] = vya.to_f32()
+    }
+    if iia > 0.0 && std.f64.is_finite(wa) { b_w[ia] = wa.to_f32() }
+    if imb > 0.0 && std.f64.is_finite(vxb) && std.f64.is_finite(vyb) {
+        b_vx[ib] = vxb.to_f32(); b_vy[ib] = vyb.to_f32()
+    }
+    if iib > 0.0 && std.f64.is_finite(wb) { b_w[ib] = wb.to_f32() }
+    st
+}
+
 priv fn pw2d_run_tgs_solver(mut w: PhysicsWorld2D, grav: math.Vec2, dt: f32) {
     let n_bodies = w.bodies.len()
     let n_contacts = w.contacts.len()
-    if n_contacts == 0u64 || n_bodies == 0u64 { return }
-    w.tgs_scratch.ensure_caps(n_bodies, n_contacts)
+    let has_joints = w.joint_live_count > 0u64
+    if (n_contacts == 0u64 && !has_joints) || n_bodies == 0u64 { return }
+    w.tgs_scratch.ensure_caps(n_bodies, std.num.max(n_contacts, 1u64))
     w.manifold_cache.advance_stamp()
 
     let scale = pw2d_world_scale(w, grav)
@@ -1555,7 +2505,16 @@ priv fn pw2d_run_tgs_solver(mut w: PhysicsWorld2D, grav: math.Vec2, dt: f32) {
             active_c = active_c + 1u64
         }
     }
-    if active_c == 0u64 { return }
+    if active_c == 0u64 && !has_joints { return }
+
+    // 2b. Reset per-step joint accumulators cleanly before velocity solve.
+    if has_joints {
+        for ji in 0..w.joints.len() {
+            if ji < w.joint_states.len() {
+                w.joint_states[ji] = JointSolverState2D {}
+            }
+        }
+    }
 
     let running = 0u32
     let write_cur: [u32; 12] = [0u32; 12]
@@ -1670,7 +2629,7 @@ priv fn pw2d_run_tgs_solver(mut w: PhysicsWorld2D, grav: math.Vec2, dt: f32) {
         }
     }
 
-    // 4. Solve velocities with Box2D v3 Soft Step TGS (8-wide SIMD per conflict-free color).
+    // 4. Solve velocities with Box2D v3 Soft Step TGS (8-wide SIMD contacts + 3-DOF joints).
     let iters = std.num.clamp(w.solver_iterations, 1u32, 32u32)
     for _it in 0..iters {
         for col in 0..12u64 {
@@ -1693,6 +2652,16 @@ priv fn pw2d_run_tgs_solver(mut w: PhysicsWorld2D, grav: math.Vec2, dt: f32) {
                 soft.bias_rate, soft.mass_scale, soft.impulse_scale,
                 inv_dt, max_push_vel, false,
             )
+        }
+        if has_joints {
+            for ji in 0..w.joints.len() {
+                if !w.joints[ji].alive || ji >= w.joint_states.len() { continue }
+                w.joint_states[ji] = physics2d_solve_single_joint_vel(
+                    w.joints[ji], w.bodies,
+                    mut w.tgs_scratch.b_vx, mut w.tgs_scratch.b_vy, mut w.tgs_scratch.b_w,
+                    w.joint_states[ji], dt, inv_dt, max_push_vel, true,
+                )
+            }
         }
     }
 
@@ -1759,6 +2728,16 @@ priv fn pw2d_run_tgs_solver(mut w: PhysicsWorld2D, grav: math.Vec2, dt: f32) {
                 0.0f32, 0.0f32, true,
             )
         }
+        if has_joints {
+            for ji in 0..w.joints.len() {
+                if !w.joints[ji].alive || ji >= w.joint_states.len() { continue }
+                w.joint_states[ji] = physics2d_solve_single_joint_vel(
+                    w.joints[ji], w.bodies,
+                    mut w.tgs_scratch.b_vx, mut w.tgs_scratch.b_vy, mut w.tgs_scratch.b_w,
+                    w.joint_states[ji], dt, inv_dt, 0.0f32, false,
+                )
+            }
+        }
     }
 
     // 7. Commit relaxed velocities & store converged impulses back to cache + Contact2D.
@@ -1789,6 +2768,50 @@ priv fn pw2d_run_tgs_solver(mut w: PhysicsWorld2D, grav: math.Vec2, dt: f32) {
             jn_v,
             jt_v,
         )
+    }
+
+    // 8. Compute joint reaction forces/torques, emit BrokenJointEvent2D, and reap broken joints.
+    if has_joints {
+        for ji in 0..w.joints.len() {
+            if !w.joints[ji].alive || ji >= w.joint_states.len() { continue }
+            let js = w.joint_states[ji]
+            let lin_imp = std.f64.sqrt(
+                (js.jx.to_f64() * js.jx.to_f64() + js.jy.to_f64() * js.jy.to_f64())
+                + (js.jn.to_f64() + js.j_spring.to_f64()) * (js.jn.to_f64() + js.j_spring.to_f64())
+            )
+            let ang_imp = std.f64.abs(js.j_ang.to_f64()) + std.f64.abs(js.j_mot.to_f64())
+            let rf = (lin_imp * inv_dt.to_f64()).to_f32()
+            let rt = (ang_imp * inv_dt.to_f64()).to_f32()
+            w.joint_states[ji].reaction_force = if std.f32.is_finite(rf) { rf } else { 0.0f32 }
+            w.joint_states[ji].reaction_torque = if std.f32.is_finite(rt) { rt } else { 0.0f32 }
+            let bf = w.joints[ji].break_force
+            let bt = w.joints[ji].break_torque
+            let broke = (bf > 0.0f32 && w.joint_states[ji].reaction_force > bf)
+                || (bt > 0.0f32 && w.joint_states[ji].reaction_torque > bt)
+            if broke {
+                let jid = Joint2DId { id: ji.to_u32(), gen: w.joints[ji].gen }
+                let ba_id = w.joints[ji].body_a
+                let bb_id = w.joints[ji].body_b
+                if w.broken_joints.len() < w.joint_cap {
+                    w.broken_joints.push(BrokenJointEvent2D {
+                        joint: jid, body_a: ba_id, body_b: bb_id,
+                        force: w.joint_states[ji].reaction_force, torque: w.joint_states[ji].reaction_torque,
+                    })
+                }
+                if !w.joints[ji].collide_connected && w.no_collide_joints > 0u32 {
+                    w.no_collide_joints = w.no_collide_joints - 1u32
+                }
+                w.joints[ji].alive = false
+                w.joints[ji].body_a = Body2DId.NONE
+                w.joints[ji].body_b = Body2DId.NONE
+                w.joints[ji].gen = next_body_gen(w.joints[ji].gen)
+                w.joint_free.push(ji.to_u32())
+                w.joint_states[ji] = JointSolverState2D {}
+                if w.joint_live_count > 0u64 { w.joint_live_count = w.joint_live_count - 1u64 }
+                let _ = w.wake_body(ba_id)
+                let _ = w.wake_body(bb_id)
+            }
+        }
     }
 }
 
@@ -1891,8 +2914,10 @@ priv fn pw2d_update_sleep_islands(mut w: PhysicsWorld2D, grav: math.Vec2, dt: f3
 
 priv fn pw2d_step_with_broadphase(mut w: PhysicsWorld2D, grav: math.Vec2, dt: f32) -> (u32, u32) {
     let n_bodies = w.bodies.len()
+    w.broken_joints.clear()
+    w.cur_contact_pairs.clear()
     let active_count = physics2d_integrate_vel(mut w.bodies, mut w.forces, mut w.torques, grav, dt)
-    if w.joint_live_count > 0u64 { physics2d_solve_joints(mut w, dt) }
+    if w.bullet_count > 0u32 { pw2d_bullet_ccd(mut w, dt) }
 
     // Sync proxies for awake dynamic + kinematic bodies (sleeping dynamic proxies stay frozen).
     for i in 0..n_bodies {
@@ -1912,6 +2937,7 @@ priv fn pw2d_step_with_broadphase(mut w: PhysicsWorld2D, grav: math.Vec2, dt: f3
     }
     let spec_pad = spec_d.to_f32() + 0.01f32
     let ccap = w.contact_cap
+    let has_excl = w.no_collide_joints > 0u32
     let sensor_count = 0u32
     w.broadphase.ensure_body_cap(n_bodies)
     w.broadphase.moved_bodies.clear()
@@ -1944,6 +2970,7 @@ priv fn pw2d_step_with_broadphase(mut w: PhysicsWorld2D, grav: math.Vec2, dt: f3
             let (ia, ib) = if i < j { (i, j) } else { (j, i) }
             let (ok, is_sens) = pw2d_can_pair_bodies(w.bodies[ia], w.bodies[ib])
             if !ok { continue }
+            if has_excl && pw2d_pair_excluded_by_joint(w.joints, ia.to_u32(), w.bodies[ia].gen, ib.to_u32(), w.bodies[ib].gen) { continue }
             let ab_b = pw2d_body_aabb(w, bb)
             if !pw2d_aabb_overlap_pad(ab_a, ab_b, spec_d.to_f32()) { continue }
             let added = pw2d_collide_bodies_into(w.polys, w.compounds, ia.to_u32(), w.bodies[ia], ib.to_u32(), w.bodies[ib], is_sens, spec_d, mut w.contacts, ccap)
@@ -1960,6 +2987,7 @@ priv fn pw2d_step_with_broadphase(mut w: PhysicsWorld2D, grav: math.Vec2, dt: f3
             let (ia, ib) = if i < j { (i, j) } else { (j, i) }
             let (ok, is_sens) = pw2d_can_pair_bodies(w.bodies[ia], w.bodies[ib])
             if !ok { continue }
+            if has_excl && pw2d_pair_excluded_by_joint(w.joints, ia.to_u32(), w.bodies[ia].gen, ib.to_u32(), w.bodies[ib].gen) { continue }
             let ab_b = pw2d_body_aabb(w, bb)
             if !pw2d_aabb_overlap_pad(ab_a, ab_b, spec_d.to_f32()) { continue }
             let added = pw2d_collide_bodies_into(w.polys, w.compounds, ia.to_u32(), w.bodies[ia], ib.to_u32(), w.bodies[ib], is_sens, spec_d, mut w.contacts, ccap)
@@ -1975,6 +3003,7 @@ priv fn pw2d_step_with_broadphase(mut w: PhysicsWorld2D, grav: math.Vec2, dt: f3
             let (ia, ib) = if i < j { (i, j) } else { (j, i) }
             let (ok, is_sens) = pw2d_can_pair_bodies(w.bodies[ia], w.bodies[ib])
             if !ok { continue }
+            if has_excl && pw2d_pair_excluded_by_joint(w.joints, ia.to_u32(), w.bodies[ia].gen, ib.to_u32(), w.bodies[ib].gen) { continue }
             let ab_b = pw2d_body_aabb(w, bb)
             if !pw2d_aabb_overlap_pad(ab_a, ab_b, spec_d.to_f32()) { continue }
             let added = pw2d_collide_bodies_into(w.polys, w.compounds, ia.to_u32(), w.bodies[ia], ib.to_u32(), w.bodies[ib], is_sens, spec_d, mut w.contacts, ccap)
@@ -1983,11 +3012,13 @@ priv fn pw2d_step_with_broadphase(mut w: PhysicsWorld2D, grav: math.Vec2, dt: f3
     }
     sort_contacts_canonical_2d(mut w.contacts)
     pw2d_wake_contact_partners(mut w)
-    if w.contacts.len() > 0u64 {
+    pw2d_record_contact_events_from_contacts(mut w)
+    if w.contacts.len() > 0u64 || w.joint_live_count > 0u64 {
         pw2d_run_tgs_solver(mut w, grav, dt)
     } else {
         physics2d_integrate_pos(mut w.bodies, dt)
     }
+    pw2d_emit_contact_events(mut w)
     for i in 0..n_bodies {
         if i >= w.bodies.len() { break }
         if w.bodies[i].alive && !w.bodies[i].is_sleeping && w.bodies[i].kind != .Static {
@@ -2071,15 +3102,19 @@ pub fn PhysicsWorld2D.step_brute(mut w: PhysicsWorld2D, raw_dt: f32) -> Physics2
     let dt = std.f32.clamp(raw_dt, 0.0f32, 0.05f32)
     let grav = if w.gravity.is_finite() { w.gravity } else { math.Vec2.ZERO }
     let active_count = physics2d_integrate_vel(mut w.bodies, mut w.forces, mut w.torques, grav, dt)
-    if w.joint_live_count > 0u64 { physics2d_solve_joints(mut w, dt) }
+    w.broken_joints.clear()
+    w.cur_contact_pairs.clear()
+    if w.bullet_count > 0u32 { pw2d_bullet_ccd(mut w, dt) }
     let sensor_count = physics2d_narrowphase_brute(mut w, n_bodies)
     sort_contacts_canonical_2d(mut w.contacts)
     pw2d_wake_contact_partners(mut w)
-    if w.contacts.len() > 0u64 {
+    pw2d_record_contact_events_from_contacts(mut w)
+    if w.contacts.len() > 0u64 || w.joint_live_count > 0u64 {
         pw2d_run_tgs_solver(mut w, grav, dt)
     } else {
         physics2d_integrate_pos(mut w.bodies, dt)
     }
+    pw2d_emit_contact_events(mut w)
     for i in 0..n_bodies {
         if i >= w.bodies.len() { break }
         if w.bodies[i].alive && !w.bodies[i].is_sleeping && w.bodies[i].kind != .Static {
@@ -2402,18 +3437,41 @@ pub fn PhysicsWorld2D.is_joint_valid(w: view PhysicsWorld2D, id: Joint2DId) -> b
 
 pub fn PhysicsWorld2D.add_joint(mut w: PhysicsWorld2D, def: Joint2DDef) -> Joint2DId {
     if def.body_a == def.body_b || !w.is_valid(def.body_a) || !w.is_valid(def.body_b) { return Joint2DId.NONE }
-    let pa = w.bodies[def.body_a.id.to_u64()].pos
-    let pb = w.bodies[def.body_b.id.to_u64()].pos
+    let ba = w.bodies[def.body_a.id.to_u64()]
+    let bb = w.bodies[def.body_b.id.to_u64()]
     let rest = if std.f32.is_finite(def.rest_length) && def.rest_length >= 0.0f32 {
         def.rest_length
     } else {
-        let dx = pb.x.to_f64() - pa.x.to_f64()
-        let dy = pb.y.to_f64() - pa.y.to_f64()
+        let dx = bb.pos.x.to_f64() - ba.pos.x.to_f64()
+        let dy = bb.pos.y.to_f64() - ba.pos.y.to_f64()
         std.f64.sqrt(dx * dx + dy * dy).to_f32()
     }
     if !std.f32.is_finite(rest) { return Joint2DId.NONE }
     let stiff = if std.f32.is_finite(def.stiffness) { std.f32.clamp(def.stiffness, 0.0f32, 10000.0f32) } else { 40.0f32 }
     let damp = if std.f32.is_finite(def.damping) { std.f32.clamp(def.damping, 0.0f32, 1000.0f32) } else { 4.0f32 }
+    let la = if def.local_anchor_a.is_finite() { def.local_anchor_a } else { math.Vec2.ZERO }
+    let lb = if def.local_anchor_b.is_finite() { def.local_anchor_b } else { math.Vec2.ZERO }
+    let ax = if def.local_axis_a.is_finite() && def.local_axis_a.length_sq() > 1e-12f32 { def.local_axis_a } else { math.Vec2.X }
+    let lo = if def.linear_offset.is_finite() { def.linear_offset } else { math.Vec2.ZERO }
+    let ref_ang = if def.use_explicit_ref_angle && std.f32.is_finite(def.reference_angle) {
+        def.reference_angle
+    } else {
+        bb.angle - ba.angle
+    }
+    let collide_conn = if def.kind == .Filter { false } else { def.collide_connected }
+    let min_l = if std.f32.is_finite(def.min_length) && def.min_length >= 0.0f32 { def.min_length } else { 0.0f32 }
+    let max_l = if std.f32.is_finite(def.max_length) && def.max_length >= 0.0f32 { def.max_length } else { rest }
+    let hz = if std.f32.is_finite(def.hertz) && def.hertz > 0.0f32 { def.hertz } else { 0.0f32 }
+    let dr = if std.f32.is_finite(def.damping_ratio) && def.damping_ratio >= 0.0f32 { def.damping_ratio } else { 1.0f32 }
+    let low = if std.f32.is_finite(def.lower_limit) { def.lower_limit } else { 0.0f32 }
+    let high = if std.f32.is_finite(def.upper_limit) { def.upper_limit } else { 0.0f32 }
+    let mspd = if std.f32.is_finite(def.motor_speed) { def.motor_speed } else { 0.0f32 }
+    let mf = if std.f32.is_finite(def.max_motor_force) && def.max_motor_force >= 0.0f32 { def.max_motor_force } else { 0.0f32 }
+    let mt = if std.f32.is_finite(def.max_motor_torque) && def.max_motor_torque >= 0.0f32 { def.max_motor_torque } else { 0.0f32 }
+    let ao = if std.f32.is_finite(def.angular_offset) { def.angular_offset } else { 0.0f32 }
+    let cf = if std.f32.is_finite(def.correction_factor) { std.f32.clamp(def.correction_factor, 0.0f32, 1.0f32) } else { 0.3f32 }
+    let bf = if std.f32.is_finite(def.break_force) && def.break_force > 0.0f32 { def.break_force } else { 0.0f32 }
+    let bt = if std.f32.is_finite(def.break_torque) && def.break_torque > 0.0f32 { def.break_torque } else { 0.0f32 }
     let _ = w.wake_body(def.body_a)
     let _ = w.wake_body(def.body_b)
     if w.joint_free.len() > 0u64 {
@@ -2421,14 +3479,36 @@ pub fn PhysicsWorld2D.add_joint(mut w: PhysicsWorld2D, def: Joint2DDef) -> Joint
         let slot = idx.to_u64()
         if slot < w.joints.len() {
             let gen = w.joints[slot].gen
-            w.joints[slot] = Joint2D { gen, alive: true, kind: def.kind, body_a: def.body_a, body_b: def.body_b, rest_length: rest, stiffness: stiff, damping: damp }
+            w.joints[slot] = Joint2D {
+                gen, alive: true, kind: def.kind, body_a: def.body_a, body_b: def.body_b,
+                rest_length: rest, stiffness: stiff, damping: damp,
+                local_anchor_a: la, local_anchor_b: lb, local_axis_a: ax,
+                min_length: min_l, max_length: max_l, hertz: hz, damping_ratio: dr,
+                enable_limit: def.enable_limit, lower_limit: low, upper_limit: high,
+                enable_motor: def.enable_motor, motor_speed: mspd, max_motor_force: mf, max_motor_torque: mt,
+                reference_angle: ref_ang, linear_offset: lo, angular_offset: ao,
+                correction_factor: cf, collide_connected: collide_conn, break_force: bf, break_torque: bt,
+            }
+            if slot < w.joint_states.len() { w.joint_states[slot] = JointSolverState2D {} }
+            if !collide_conn { w.no_collide_joints = w.no_collide_joints + 1u32 }
             w.joint_live_count = w.joint_live_count + 1u64
             return Joint2DId { id: idx, gen }
         }
     }
     if w.joints.len() >= w.joint_cap || w.joints.len() >= MAX_PHYSICS2D_JOINTS { return Joint2DId.NONE }
     let idx = w.joints.len().to_u32()
-    w.joints.push(Joint2D { gen: 1u32, alive: true, kind: def.kind, body_a: def.body_a, body_b: def.body_b, rest_length: rest, stiffness: stiff, damping: damp })
+    w.joints.push(Joint2D {
+        gen: 1u32, alive: true, kind: def.kind, body_a: def.body_a, body_b: def.body_b,
+        rest_length: rest, stiffness: stiff, damping: damp,
+        local_anchor_a: la, local_anchor_b: lb, local_axis_a: ax,
+        min_length: min_l, max_length: max_l, hertz: hz, damping_ratio: dr,
+        enable_limit: def.enable_limit, lower_limit: low, upper_limit: high,
+        enable_motor: def.enable_motor, motor_speed: mspd, max_motor_force: mf, max_motor_torque: mt,
+        reference_angle: ref_ang, linear_offset: lo, angular_offset: ao,
+        correction_factor: cf, collide_connected: collide_conn, break_force: bf, break_torque: bt,
+    })
+    w.joint_states.push(JointSolverState2D {})
+    if !collide_conn { w.no_collide_joints = w.no_collide_joints + 1u32 }
     w.joint_live_count = w.joint_live_count + 1u64
     Joint2DId { id: idx, gen: 1u32 }
 }
@@ -2447,9 +3527,13 @@ pub fn PhysicsWorld2D.remove_joint(mut w: PhysicsWorld2D, id: Joint2DId) -> bool
     if idx >= w.joints.len() || !w.joints[idx].alive || w.joints[idx].gen != id.gen { return false }
     let _ = w.wake_body(w.joints[idx].body_a)
     let _ = w.wake_body(w.joints[idx].body_b)
+    if !w.joints[idx].collide_connected && w.no_collide_joints > 0u32 {
+        w.no_collide_joints = w.no_collide_joints - 1u32
+    }
     w.joints[idx].alive = false
     w.joints[idx].body_a = Body2DId.NONE
     w.joints[idx].body_b = Body2DId.NONE
+    if idx < w.joint_states.len() { w.joint_states[idx] = JointSolverState2D {} }
     w.joints[idx].gen = next_body_gen(w.joints[idx].gen)
     w.joint_free.push(id.id)
     if w.joint_live_count > 0u64 { w.joint_live_count = w.joint_live_count - 1u64 }
@@ -2673,7 +3757,17 @@ pub fn PhysicsWorld2D.debug_draw(w: view PhysicsWorld2D) needs { Draw } {
         let bb = w.bodies[ib]
         if !ba.alive || ba.gen != jt.body_a.gen || !bb.alive || bb.gen != jt.body_b.gen { continue }
         if !ba.pos.is_finite() || !bb.pos.is_finite() { continue }
-        draw_line_ex(ba.pos, bb.pos, 1.5f32, match jt.kind { .Distance => RAYWHITE, .Spring => ORANGE })
+        draw_line_ex(ba.pos, bb.pos, 1.5f32, match jt.kind {
+            .Distance => RAYWHITE,
+            .Spring => ORANGE,
+            .Revolute => YELLOW,
+            .Prismatic => SKYBLUE,
+            .Weld => LIME,
+            .Wheel => PURPLE,
+            .Motor => PINK,
+            .Rope => GOLD,
+            .Filter => GRAY,
+        })
     }
 }
 
