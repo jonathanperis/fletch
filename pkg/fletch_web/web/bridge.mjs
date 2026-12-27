@@ -2209,6 +2209,13 @@ fn shade_3d_vert(wpos: vec3f, n: vec3f, uv: vec2f, vcol: vec4f) -> Vary3D {
         let x0 = select(0, casc_w, use_csm && use_c1);
         let x1 = x0 + max(casc_w - 1, 0);
         let bias = select(env.shadow_params.y, ext.csm_params.w, use_c1);
+        let sh_nl = length(in.wnrm);
+        let sh_n = select(vec3f(0.0, 1.0, 0.0), in.wnrm / sh_nl, sh_nl > 1e-8);
+        let sh_ll = length(u3.l0_dir_range.xyz);
+        let sh_l = select(vec3f(0.0, 1.0, 0.0), u3.l0_dir_range.xyz / sh_ll, sh_ll > 1e-8);
+        let sh_ndl = clamp(dot(sh_n, sh_l), 0.0, 1.0);
+        let sh_tan = min(sqrt(max(1.0 - sh_ndl * sh_ndl, 0.0)) / max(sh_ndl, 0.22), 3.0);
+        let slope_bias = bias * (1.0 + 2.2 * (1.0 - sh_ndl));
         if (ext.csm_params.z > 0.0) {
           let h = fract(sin(in.wpos.x * 12.9898 + in.wpos.z * 78.233) * 43758.5453);
           let rot = h * 6.2831853;
@@ -2217,10 +2224,12 @@ fn shade_3d_vert(wpos: vec3f, n: vec3f, uv: vec2f, vcol: vec4f) -> Vary3D {
           var bcnt = 0.0;
           for (var bi = 0; bi < 8; bi++) {
             let off = vogel_sample(bi, 8, rot);
+            let r_off = length(off) * sr * env.shadow_params.w;
+            let sb = slope_bias + r_off * sh_tan * 1.6;
             let tx = clamp(i32(floor((ux_loc + off.x * sr * env.shadow_params.w) * f32(casc_w))) + x0, x0, x1);
             let ty = clamp(i32(floor((uvy + off.y * sr * env.shadow_params.w) * f32(dims.y))), 0, dims.y - 1);
             let md = textureLoad(shadow_tex, vec2i(tx, ty), 0);
-            if (ndc.z - bias > md) { bsum += md; bcnt += 1.0; }
+            if (ndc.z - sb > md) { bsum += md; bcnt += 1.0; }
           }
           if (bcnt > 0.0) {
             let avgb = bsum / bcnt;
@@ -2228,10 +2237,12 @@ fn shade_3d_vert(wpos: vec3f, n: vec3f, uv: vec2f, vcol: vec4f) -> Vary3D {
             var occ = 0.0;
             for (var pi = 0; pi < 16; pi++) {
               let off = vogel_sample(pi, 16, rot);
+              let r_off = length(off) * pen * env.shadow_params.w;
+              let sb = slope_bias + r_off * sh_tan * 1.6;
               let tx = clamp(i32(floor((ux_loc + off.x * pen * env.shadow_params.w) * f32(casc_w))) + x0, x0, x1);
               let ty = clamp(i32(floor((uvy + off.y * pen * env.shadow_params.w) * f32(dims.y))), 0, dims.y - 1);
               let md = textureLoad(shadow_tex, vec2i(tx, ty), 0);
-              if (ndc.z - bias > md) { occ += 1.0; }
+              if (ndc.z - sb > md) { occ += 1.0; }
             }
             sh = 1.0 - (occ / 16.0) * env.shadow_params.z;
           }
@@ -2242,7 +2253,7 @@ fn shade_3d_vert(wpos: vec3f, n: vec3f, uv: vec2f, vcol: vec4f) -> Vary3D {
             for (var dx = -1; dx <= 1; dx++) {
               let sc = vec2i(clamp(base.x + dx, x0, x1), clamp(base.y + dy, 0, dims.y - 1));
               let md = textureLoad(shadow_tex, sc, 0);
-              if (ndc.z - bias > md) { occ += 1.0; }
+              if (ndc.z - slope_bias > md) { occ += 1.0; }
             }
           }
           sh = 1.0 - (occ / 9.0) * env.shadow_params.z;
@@ -3184,6 +3195,13 @@ void main() {
       if (ndc.z >= 0.0 && ndc.z <= 1.0 && uxLoc >= 0.0 && uxLoc <= 1.0 && uvy >= 0.0 && uvy <= 1.0) {
         float invSz = u_env[4].w;
         float bias = useC1 ? u_ext[9].w : u_env[4].y;
+        float shNl = length(v_wnrm);
+        vec3 shN = (shNl > 1e-8) ? (v_wnrm / shNl) : vec3(0.0, 1.0, 0.0);
+        float shLl = length(u_data[10].xyz);
+        vec3 shL = (shLl > 1e-8) ? (u_data[10].xyz / shLl) : vec3(0.0, 1.0, 0.0);
+        float shNdl = clamp(dot(shN, shL), 0.0, 1.0);
+        float shTan = min(sqrt(max(1.0 - shNdl * shNdl, 0.0)) / max(shNdl, 0.22), 3.0);
+        float slopeBias = bias * (1.0 + 2.2 * (1.0 - shNdl));
         float halfTx = useCsm ? (0.25 * invSz) : (0.5 * invSz);
         float uMin = useCsm ? (useC1 ? (0.5 + halfTx) : halfTx) : halfTx;
         float uMax = useCsm ? (useC1 ? (1.0 - halfTx) : (0.5 - halfTx)) : (1.0 - halfTx);
@@ -3196,8 +3214,9 @@ void main() {
           float bsum = 0.0; float bcnt = 0.0;
           for (int bi = 0; bi < 8; bi++) {
             vec2 off = vogelSample(bi, 8, rot);
+            float sb = slopeBias + length(off) * sr * shTan * 1.6;
             float md = texture(u_shadow_tex, vec2(clamp(uvx + off.x * sr * uScale, uMin, uMax), clamp(uvy + off.y * sr, 0.0, 1.0))).r;
-            if (ndc.z - bias > md) { bsum += md; bcnt += 1.0; }
+            if (ndc.z - sb > md) { bsum += md; bcnt += 1.0; }
           }
           if (bcnt > 0.0) {
             float avgb = bsum / bcnt;
@@ -3205,8 +3224,9 @@ void main() {
             float occ = 0.0;
             for (int pi = 0; pi < 16; pi++) {
               vec2 off = vogelSample(pi, 16, rot);
+              float sb = slopeBias + length(off) * pen * shTan * 1.6;
               float md = texture(u_shadow_tex, vec2(clamp(uvx + off.x * pen * uScale, uMin, uMax), clamp(uvy + off.y * pen, 0.0, 1.0))).r;
-              if (ndc.z - bias > md) occ += 1.0;
+              if (ndc.z - sb > md) occ += 1.0;
             }
             sh = 1.0 - (occ / 16.0) * u_env[4].z;
           }
@@ -3215,7 +3235,7 @@ void main() {
           for (int dy = -1; dy <= 1; dy++) {
             for (int dx = -1; dx <= 1; dx++) {
               float md = texture(u_shadow_tex, vec2(clamp(uvx + float(dx) * invSz * uScale, uMin, uMax), clamp(uvy + float(dy) * invSz, 0.0, 1.0))).r;
-              if (ndc.z - bias > md) occ += 1.0;
+              if (ndc.z - slopeBias > md) occ += 1.0;
             }
           }
           sh = 1.0 - (occ / 9.0) * u_env[4].z;
