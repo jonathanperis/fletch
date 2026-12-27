@@ -1,0 +1,1144 @@
+namespace fletch
+
+// M91A: Pure-Blood 2D Compound shapes, Sutherland-Hodgman 2-point clipped manifolds,
+// persistent `ContactManifoldCache2D` warm-starting, 8-wide SIMD dirty-pose contact
+// recycling, 12-color Box2D v3 Soft Step TGS solver (`std.simd.f32x8`), and union-find
+// `Island2D` sleeping (`caps: []`, zero heap allocs inside capacity).
+
+/// Generational handle to a registered `CompoundShape2D`.
+@derive(Copy, Eq, Show)
+pub struct Compound2DId {
+    pub id: u32
+    pub gen: u32
+}
+
+pub const Compound2DId.NONE: Compound2DId = Compound2DId { id: 0u32, gen: 0u32 }
+
+pub fn Compound2DId.is_none(id: Compound2DId) -> bool {
+    id.gen == 0u32
+}
+
+/// One convex sub-shape attached to a `CompoundShape2D` in body-local space.
+@derive(Copy)
+pub struct CompoundPart2D {
+    pub shape: SubShape2D
+    pub local_pos: math.Vec2
+    pub local_rot: f32
+    pub density: f32
+}
+
+/// Multi-shape rigid compound (`Circle`, `Box`, `Capsule`, `ConvexPoly2D`).
+pub struct CompoundShape2D {
+    pub parts: Vec<CompoundPart2D>
+}
+
+pub fn CompoundShape2D.new() -> CompoundShape2D {
+    CompoundShape2D { parts: Vec.with_capacity(4u64) }
+}
+
+pub fn CompoundShape2D.add_circle(mut c: CompoundShape2D, local_pos: math.Vec2, radius: f32, density: f32) {
+    c.parts.push(CompoundPart2D {
+        shape: .Circle { radius },
+        local_pos,
+        local_rot: 0.0f32,
+        density,
+    })
+}
+
+pub fn CompoundShape2D.add_box(mut c: CompoundShape2D, local_pos: math.Vec2, local_rot: f32, half_w: f32, half_h: f32, density: f32) {
+    c.parts.push(CompoundPart2D {
+        shape: .Box { half_w, half_h },
+        local_pos,
+        local_rot,
+        density,
+    })
+}
+
+pub fn CompoundShape2D.add_capsule(mut c: CompoundShape2D, local_pos: math.Vec2, local_rot: f32, radius: f32, half_height: f32, density: f32) {
+    c.parts.push(CompoundPart2D {
+        shape: .Capsule { radius, half_height },
+        local_pos,
+        local_rot,
+        density,
+    })
+}
+
+pub fn CompoundShape2D.add_poly(mut c: CompoundShape2D, local_pos: math.Vec2, local_rot: f32, poly: ConvexPoly2DId, density: f32) {
+    c.parts.push(CompoundPart2D {
+        shape: .ConvexPoly { poly },
+        local_pos,
+        local_rot,
+        density,
+    })
+}
+
+pub fn CompoundShape2D.part_count(c: view CompoundShape2D) -> u64 {
+    c.parts.len()
+}
+
+// ---------------------------------------------------------------------------
+// 2-Point Sutherland-Hodgman Clipped Manifolds (`f64` precision)
+// ---------------------------------------------------------------------------
+
+/// Single persistent contact point within a `Manifold2D`.
+@derive(Copy)
+pub struct ManifoldPoint2D {
+    pub point: math.Vec2
+    pub separation: f32 // negative = penetrating, positive = speculative gap
+    pub feature_id: u32
+    pub local_b: math.Vec2
+}
+
+pub const ManifoldPoint2D.EMPTY: ManifoldPoint2D = ManifoldPoint2D {
+    point: math.Vec2.ZERO,
+    separation: 0.0f32,
+    feature_id: 0u32,
+    local_b: math.Vec2.ZERO,
+}
+
+/// Up to 2 clipped contact points sharing a single outward normal (A -> B).
+@derive(Copy)
+pub struct Manifold2D {
+    pub normal: math.Vec2
+    pub points: [ManifoldPoint2D; 2]
+    pub count: u8
+}
+
+pub const Manifold2D.EMPTY: Manifold2D = Manifold2D {
+    normal: math.Vec2.ZERO,
+    points: [ManifoldPoint2D.EMPTY; 2],
+    count: 0u8,
+}
+
+priv fn m2d_clip_seg_plane(
+    p0: Vec2D,
+    p1: Vec2D,
+    id0: u32,
+    id1: u32,
+    plane_n: Vec2D,
+    plane_offset: f64,
+) -> (u64, Vec2D, Vec2D, u32, u32) {
+    let d0 = v2d_dot(p0, plane_n) - plane_offset
+    let d1 = v2d_dot(p1, plane_n) - plane_offset
+    let out_n = 0u64
+    let r0 = p0
+    let r1 = p1
+    let o0 = id0
+    let o1 = id1
+    if d0 <= 0.0 {
+        r0 = p0
+        o0 = id0
+        out_n = 1u64
+    }
+    if d1 <= 0.0 {
+        if out_n == 0u64 { r0 = p1; o0 = id1 } else { r1 = p1; o1 = id1 }
+        out_n = out_n + 1u64
+    }
+    if d0 * d1 < 0.0 && out_n < 2u64 {
+        let denom = d0 - d1
+        if std.f64.abs(denom) > 1e-18 {
+            let t = std.f64.clamp(d0 / denom, 0.0, 1.0)
+            let ip = v2d_add(p0, v2d_scale(v2d_sub(p1, p0), t))
+            if out_n == 0u64 { r0 = ip; o0 = id0 } else { r1 = ip; o1 = id1 }
+            out_n = out_n + 1u64
+        }
+    }
+    (out_n, r0, r1, o0, o1)
+}
+
+priv fn m2d_best_edge_axis(a: view Convex2DInfo, b: view Convex2DInfo) -> (f64, u64) {
+    let best_sep = -1e308
+    let best_idx = 0u64
+    for i in 0..a.count {
+        let n = a.normals[i]
+        let va = a.verts[i]
+        let min_p = 1e308
+        for j in 0..b.count {
+            let proj = v2d_dot(v2d_sub(b.verts[j], va), n)
+            if proj < min_p { min_p = proj }
+        }
+        if min_p > best_sep {
+            best_sep = min_p
+            best_idx = i
+        }
+    }
+    (best_sep, best_idx)
+}
+
+priv fn m2d_find_incident_edge(inc: view Convex2DInfo, ref_n: Vec2D) -> u64 {
+    let min_dot = 1e308
+    let best = 0u64
+    let n_edges = if inc.count == 2u64 { 1u64 } else { inc.count }
+    for i in 0..n_edges {
+        let d = v2d_dot(inc.normals[i], ref_n)
+        if d < min_dot {
+            min_dot = d
+            best = i
+        }
+    }
+    best
+}
+
+priv fn m2d_to_local_b(pt: Vec2D, pb: Vec2D, cb: f64, sb: f64) -> math.Vec2 {
+    v2d_to(v2d_inv_rot(v2d_sub(pt, pb), cb, sb))
+}
+
+/// Computes up to 2 clipped contact points (including speculative contacts up to `spec_dist`).
+/// `normal` always points from A toward B.
+priv fn collide_convex_manifold_2d(
+    a: view Convex2DInfo,
+    b: view Convex2DInfo,
+    pb: Vec2D,
+    cb: f64,
+    sb: f64,
+    spec_dist: f64,
+    part_tag: u32,
+) -> Manifold2D {
+    let rsum = a.radius + b.radius
+    let max_sep = std.f64.max(spec_dist, 0.0)
+    let p_prefix = (part_tag & 0xFFu32) << 24u32
+
+    // Circle vs Circle / Convex (1 point).
+    if a.count == 1u64 || b.count == 1u64 {
+        let (ov, n_ab, pt, sdist) = closest_convex_dist_2d(a, b)
+        let _ = ov
+        if !std.f64.is_finite(sdist) || sdist > max_sep || !v2d_finite(n_ab) || !v2d_finite(pt) {
+            return Manifold2D.EMPTY
+        }
+        let fid = p_prefix | 1u32
+        let m = Manifold2D {
+            normal: v2d_to(n_ab),
+            points: [
+                ManifoldPoint2D {
+                    point: v2d_to(pt),
+                    separation: sdist.to_f32(),
+                    feature_id: fid,
+                    local_b: m2d_to_local_b(pt, pb, cb, sb),
+                },
+                ManifoldPoint2D.EMPTY,
+            ],
+            count: 1u8,
+        }
+        return m
+    }
+
+    // Segment (Capsule) vs Segment (Capsule) or Segment vs Polygon (up to 2 points).
+    if a.count == 2u64 || b.count == 2u64 {
+        let swap = a.count == 2u64 && b.count >= 3u64
+        if swap {
+            // Clip capsule A segment against best face of polygon B.
+            let (sep_b, ref_e) = m2d_best_edge_axis(b, a)
+            if sep_b - rsum > max_sep { return Manifold2D.EMPTY }
+            let ref_n = b.normals[ref_e]
+            let j2 = if ref_e + 1u64 < b.count { ref_e + 1u64 } else { 0u64 }
+            let rv1 = b.verts[ref_e]
+            let rv2 = b.verts[j2]
+            let tangent = v2d_norm_or(v2d_sub(rv2, rv1), v2d(-ref_n.y, ref_n.x))
+            let neg_t = v2d_neg(tangent)
+            let side1 = v2d_dot(rv1, neg_t)
+            let side2 = v2d_dot(rv2, tangent)
+            let (c1, q0, q1, id0, id1) = m2d_clip_seg_plane(a.verts[0u64], a.verts[1u64], 0u32, 1u32, neg_t, side1)
+            if c1 < 2u64 {
+                let (_, n_ab, pt, sdist) = closest_convex_dist_2d(a, b)
+                if !std.f64.is_finite(sdist) || sdist > max_sep { return Manifold2D.EMPTY }
+                return Manifold2D {
+                    normal: v2d_to(n_ab),
+                    points: [ManifoldPoint2D { point: v2d_to(pt), separation: sdist.to_f32(), feature_id: p_prefix | 2u32, local_b: m2d_to_local_b(pt, pb, cb, sb) }, ManifoldPoint2D.EMPTY],
+                    count: 1u8,
+                }
+            }
+            let (c2, r0, r1, f0, f1) = m2d_clip_seg_plane(q0, q1, id0, id1, tangent, side2)
+            let ref_off = v2d_dot(rv1, ref_n)
+            let out_m = Manifold2D { normal: v2d_to(v2d_neg(ref_n)), points: [ManifoldPoint2D.EMPTY; 2], count: 0u8 }
+            for k in 0..c2 {
+                let cp = if k == 0u64 { r0 } else { r1 }
+                let cf = if k == 0u64 { f0 } else { f1 }
+                let sep = (v2d_dot(cp, ref_n) - ref_off) - rsum
+                if sep <= max_sep && out_m.count < 2u8 {
+                    let surf_pt = v2d_sub(cp, v2d_scale(ref_n, b.radius + 0.5 * sep))
+                    out_m.points[out_m.count.to_u64()] = ManifoldPoint2D {
+                        point: v2d_to(surf_pt),
+                        separation: sep.to_f32(),
+                        feature_id: p_prefix | ((ref_e.to_u32() & 0xFFu32) << 16u32) | (cf & 0xFFu32),
+                        local_b: m2d_to_local_b(surf_pt, pb, cb, sb),
+                    }
+                    out_m.count = out_m.count + 1u8
+                }
+            }
+            if out_m.count > 0u8 { return out_m }
+            let (_, n_ab, pt, sdist) = closest_convex_dist_2d(a, b)
+            if !std.f64.is_finite(sdist) || sdist > max_sep { return Manifold2D.EMPTY }
+            return Manifold2D {
+                normal: v2d_to(n_ab),
+                points: [ManifoldPoint2D { point: v2d_to(pt), separation: sdist.to_f32(), feature_id: p_prefix | 2u32, local_b: m2d_to_local_b(pt, pb, cb, sb) }, ManifoldPoint2D.EMPTY],
+                count: 1u8,
+            }
+        }
+        if a.count >= 3u64 && b.count == 2u64 {
+            let (sep_a, ref_e) = m2d_best_edge_axis(a, b)
+            if sep_a - rsum > max_sep { return Manifold2D.EMPTY }
+            let ref_n = a.normals[ref_e]
+            let j2 = if ref_e + 1u64 < a.count { ref_e + 1u64 } else { 0u64 }
+            let rv1 = a.verts[ref_e]
+            let rv2 = a.verts[j2]
+            let tangent = v2d_norm_or(v2d_sub(rv2, rv1), v2d(-ref_n.y, ref_n.x))
+            let neg_t = v2d_neg(tangent)
+            let side1 = v2d_dot(rv1, neg_t)
+            let side2 = v2d_dot(rv2, tangent)
+            let (c1, q0, q1, id0, id1) = m2d_clip_seg_plane(b.verts[0u64], b.verts[1u64], 0u32, 1u32, neg_t, side1)
+            if c1 < 2u64 {
+                let (_, n_ab, pt, sdist) = closest_convex_dist_2d(a, b)
+                if !std.f64.is_finite(sdist) || sdist > max_sep { return Manifold2D.EMPTY }
+                return Manifold2D {
+                    normal: v2d_to(n_ab),
+                    points: [ManifoldPoint2D { point: v2d_to(pt), separation: sdist.to_f32(), feature_id: p_prefix | 3u32, local_b: m2d_to_local_b(pt, pb, cb, sb) }, ManifoldPoint2D.EMPTY],
+                    count: 1u8,
+                }
+            }
+            let (c2, r0, r1, f0, f1) = m2d_clip_seg_plane(q0, q1, id0, id1, tangent, side2)
+            let ref_off = v2d_dot(rv1, ref_n)
+            let out_m = Manifold2D { normal: v2d_to(ref_n), points: [ManifoldPoint2D.EMPTY; 2], count: 0u8 }
+            for k in 0..c2 {
+                let cp = if k == 0u64 { r0 } else { r1 }
+                let cf = if k == 0u64 { f0 } else { f1 }
+                let sep = (v2d_dot(cp, ref_n) - ref_off) - rsum
+                if sep <= max_sep && out_m.count < 2u8 {
+                    let surf_pt = v2d_sub(cp, v2d_scale(ref_n, b.radius + 0.5 * sep))
+                    out_m.points[out_m.count.to_u64()] = ManifoldPoint2D {
+                        point: v2d_to(surf_pt),
+                        separation: sep.to_f32(),
+                        feature_id: p_prefix | ((ref_e.to_u32() & 0xFFu32) << 16u32) | (cf & 0xFFu32),
+                        local_b: m2d_to_local_b(surf_pt, pb, cb, sb),
+                    }
+                    out_m.count = out_m.count + 1u8
+                }
+            }
+            if out_m.count > 0u8 { return out_m }
+        }
+        let (_, n_ab, pt, sdist) = closest_convex_dist_2d(a, b)
+        if !std.f64.is_finite(sdist) || sdist > max_sep { return Manifold2D.EMPTY }
+        return Manifold2D {
+            normal: v2d_to(n_ab),
+            points: [ManifoldPoint2D { point: v2d_to(pt), separation: sdist.to_f32(), feature_id: p_prefix | 4u32, local_b: m2d_to_local_b(pt, pb, cb, sb) }, ManifoldPoint2D.EMPTY],
+            count: 1u8,
+        }
+    }
+
+    // Polygon/OBB vs Polygon/OBB: SAT with 0.98 * sep + 0.001 hysteresis + 2-plane Sutherland-Hodgman clipping.
+    let (sep_a, edge_a) = m2d_best_edge_axis(a, b)
+    if sep_a - rsum > max_sep { return Manifold2D.EMPTY }
+    let (sep_b, edge_b) = m2d_best_edge_axis(b, a)
+    if sep_b - rsum > max_sep { return Manifold2D.EMPTY }
+
+    // If cores are separated (rounded polygons or speculative gap), check exact vertex-edge distance first.
+    if sep_a > 0.0 || sep_b > 0.0 {
+        let (_, n_ab, pt, sdist) = closest_convex_dist_2d(a, b)
+        if !std.f64.is_finite(sdist) || sdist > max_sep { return Manifold2D.EMPTY }
+        // If flat faces are nearly parallel and within spec_dist, fall through to emit 2-pt manifold for stability.
+        let ea_par = std.f64.abs(v2d_dot(a.normals[edge_a], n_ab))
+        let eb_par = std.f64.abs(v2d_dot(b.normals[edge_b], n_ab))
+        if ea_par < 0.995 && eb_par < 0.995 {
+            return Manifold2D {
+                normal: v2d_to(n_ab),
+                points: [ManifoldPoint2D { point: v2d_to(pt), separation: sdist.to_f32(), feature_id: p_prefix | 5u32, local_b: m2d_to_local_b(pt, pb, cb, sb) }, ManifoldPoint2D.EMPTY],
+                count: 1u8,
+            }
+        }
+    }
+
+    let flip = sep_b > 0.98 * sep_a + 0.001
+    let ref_e = if flip { edge_b } else { edge_a }
+    let ref_n = if flip { b.normals[ref_e] } else { a.normals[ref_e] }
+    let rv1 = if flip { b.verts[ref_e] } else { a.verts[ref_e] }
+    let ref_cnt = if flip { b.count } else { a.count }
+    let rv2_idx = if ref_e + 1u64 < ref_cnt { ref_e + 1u64 } else { 0u64 }
+    let rv2 = if flip { b.verts[rv2_idx] } else { a.verts[rv2_idx] }
+
+    let inc_e = if flip { m2d_find_incident_edge(a, ref_n) } else { m2d_find_incident_edge(b, ref_n) }
+    let inc_cnt = if flip { a.count } else { b.count }
+    let iv2_idx = if inc_e + 1u64 < inc_cnt { inc_e + 1u64 } else { 0u64 }
+    let iv1 = if flip { a.verts[inc_e] } else { b.verts[inc_e] }
+    let iv2 = if flip { a.verts[iv2_idx] } else { b.verts[iv2_idx] }
+
+    let tangent = v2d_norm_or(v2d_sub(rv2, rv1), v2d(-ref_n.y, ref_n.x))
+    let neg_t = v2d_neg(tangent)
+    let side1 = v2d_dot(rv1, neg_t)
+    let side2 = v2d_dot(rv2, tangent)
+
+    let id_base0 = (ref_e.to_u32() & 0x7Fu32) << 16u32 | (inc_e.to_u32() & 0x7Fu32) << 8u32 | (if flip { 0x800000u32 } else { 0u32 })
+    let (c1, q0, q1, f0, f1) = m2d_clip_seg_plane(iv1, iv2, id_base0, id_base0 | 1u32, neg_t, side1)
+    if c1 < 2u64 { return Manifold2D.EMPTY }
+    let (c2, r0, r1, g0, g1) = m2d_clip_seg_plane(q0, q1, f0, f1, tangent, side2)
+    if c2 == 0u64 { return Manifold2D.EMPTY }
+
+    let ref_off = v2d_dot(rv1, ref_n)
+    let n_ab = if flip { v2d_neg(ref_n) } else { ref_n }
+    let inc_r = if flip { a.radius } else { b.radius }
+    let out_m = Manifold2D { normal: v2d_to(n_ab), points: [ManifoldPoint2D.EMPTY; 2], count: 0u8 }
+    for k in 0..c2 {
+        let cp = if k == 0u64 { r0 } else { r1 }
+        let cf = if k == 0u64 { g0 } else { g1 }
+        let sep = (v2d_dot(cp, ref_n) - ref_off) - rsum
+        if sep <= max_sep && out_m.count < 2u8 {
+            let surf_pt = v2d_sub(cp, v2d_scale(ref_n, inc_r + 0.5 * sep))
+            if v2d_finite(surf_pt) && std.f64.is_finite(sep) {
+                out_m.points[out_m.count.to_u64()] = ManifoldPoint2D {
+                    point: v2d_to(surf_pt),
+                    separation: sep.to_f32(),
+                    feature_id: p_prefix | cf,
+                    local_b: m2d_to_local_b(surf_pt, pb, cb, sb),
+                }
+                out_m.count = out_m.count + 1u8
+            }
+        }
+    }
+    out_m
+}
+
+// ---------------------------------------------------------------------------
+// Persistent Open-Addressed Warm-Start Cache (`0 checked` proved)
+// ---------------------------------------------------------------------------
+
+priv fn next_pow2_u64_2d(x: u64) -> u64 {
+    let p = 64u64
+    while p < x && p < 65536u64 {
+        p = p << 1u64
+    }
+    p
+}
+
+@overflow(wrap)
+priv fn pair_hash_2d(pair_key: u64) -> u64 {
+    let h = pair_key * 0x9E3779B97F4A7C15u64
+    h = (h ^ (h >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    h = (h ^ (h >> 27u64)) * 0x94D049BB133111EBu64
+    h ^ (h >> 31u64)
+}
+
+/// Power-of-2 open-addressed pair-indexed 2-point manifold warm-start cache.
+pub struct ContactManifoldCache2D {
+    pub keys: Vec<u64>
+    pub gen_a: Vec<u32>
+    pub gen_b: Vec<u32>
+    pub stamps: Vec<u32>
+    pub cnt: Vec<u8>
+    pub feat: Vec<u32>
+    pub lx: Vec<f32>
+    pub ly: Vec<f32>
+    pub jn: Vec<f32>
+    pub jt: Vec<f32>
+    pub mask: u64
+    pub cur_stamp: u32
+}
+
+pub fn ContactManifoldCache2D.new(max_contacts: u64) -> ContactManifoldCache2D {
+    let cap = next_pow2_u64_2d(std.num.clamp(max_contacts, 64u64, 16384u64))
+    let slots = cap * 2u64
+    ContactManifoldCache2D {
+        keys: Vec.filled(cap, 0u64),
+        gen_a: Vec.filled(cap, 0u32),
+        gen_b: Vec.filled(cap, 0u32),
+        stamps: Vec.filled(cap, 0u32),
+        cnt: Vec.filled(cap, 0u8),
+        feat: Vec.filled(slots, 0u32),
+        lx: Vec.filled(slots, 0.0f32),
+        ly: Vec.filled(slots, 0.0f32),
+        jn: Vec.filled(slots, 0.0f32),
+        jt: Vec.filled(slots, 0.0f32),
+        mask: cap - 1u64,
+        cur_stamp: 1u32,
+    }
+}
+
+pub fn ContactManifoldCache2D.clear(mut cache: ContactManifoldCache2D) {
+    for s in mut cache.stamps { s = 0u32 }
+    for c in mut cache.cnt { c = 0u8 }
+    cache.cur_stamp = 1u32
+}
+
+pub fn ContactManifoldCache2D.advance_stamp(mut cache: ContactManifoldCache2D) {
+    let nxt = cache.cur_stamp.wrapping_add(1u32)
+    if nxt <= 1u32 {
+        for s in mut cache.stamps { s = 0u32 }
+        for c in mut cache.cnt { c = 0u8 }
+        cache.cur_stamp = 1u32
+    } else {
+        cache.cur_stamp = nxt
+    }
+}
+
+/// Looks up warm-start `(jn, jt)` by `feature_id` (falling back to local distance) (`0 checked` proved).
+pub fn ContactManifoldCache2D.lookup_point(
+    cache: view ContactManifoldCache2D,
+    pair_key: u64,
+    ga: u32,
+    gb: u32,
+    feature_id: u32,
+    local_b: math.Vec2,
+) -> (bool, f32, f32) {
+    let keys: [u64] = cache.keys
+    let stamps: [u32] = cache.stamps
+    let gen_a: [u32] = cache.gen_a
+    let gen_b: [u32] = cache.gen_b
+    let cnt: [u8] = cache.cnt
+    let feat: [u32] = cache.feat
+    let lx: [f32] = cache.lx
+    let ly: [f32] = cache.ly
+    let jn: [f32] = cache.jn
+    let jt: [f32] = cache.jt
+    let cap = keys.len()
+    let pt_cap = lx.len()
+    let cur = cache.cur_stamp
+    if cur <= 1u32 || cap == 0u64 || cap > 0x1000000u64 || pt_cap < cap * 2u64 || !local_b.is_finite() {
+        return (false, 0.0f32, 0.0f32)
+    }
+    if stamps.len() < cap || gen_a.len() < cap || gen_b.len() < cap || cnt.len() < cap {
+        return (false, 0.0f32, 0.0f32)
+    }
+    if feat.len() < pt_cap || ly.len() < pt_cap || jn.len() < pt_cap || jt.len() < pt_cap {
+        return (false, 0.0f32, 0.0f32)
+    }
+    let want = cur - 1u32
+    let idx = pair_hash_2d(pair_key) & cache.mask
+    for _p in 0..8u64 {
+        if idx >= cap { break }
+        let s = stamps[idx]
+        if s == 0u32 { break }
+        if s == want && keys[idx] == pair_key && gen_a[idx] == ga && gen_b[idx] == gb {
+            let n = std.num.min(cnt[idx].to_u64(), 2u64)
+            let base = idx * 2u64
+            for m in 0..n {
+                let sl = base + m
+                if sl >= pt_cap { break }
+                if feature_id != 0u32 && feat[sl] == feature_id {
+                    return (true, jn[sl], jt[sl])
+                }
+            }
+            let best_d2 = 0.01f32
+            let best_m = 2u64
+            for m in 0..n {
+                let sl = base + m
+                if sl >= pt_cap { break }
+                let dx = local_b.x - lx[sl]
+                let dy = local_b.y - ly[sl]
+                let d2 = dx * dx + dy * dy
+                if std.f32.is_finite(d2) && d2 < best_d2 {
+                    best_d2 = d2
+                    best_m = m
+                }
+            }
+            if best_m < 2u64 && base + best_m < pt_cap {
+                let sl = base + best_m
+                return (true, jn[sl], jt[sl])
+            }
+            return (false, 0.0f32, 0.0f32)
+        }
+        idx = (idx + 1u64) & cache.mask
+    }
+    (false, 0.0f32, 0.0f32)
+}
+
+/// Stores converged `(jn, jt)` for a pair contact point (`0 checked` proved).
+pub fn ContactManifoldCache2D.store_point(
+    mut cache: ContactManifoldCache2D,
+    pair_key: u64,
+    ga: u32,
+    gb: u32,
+    feature_id: u32,
+    local_b: math.Vec2,
+    jn: f32,
+    jt: f32,
+) {
+    let cap = cache.keys.len()
+    let pt_cap = cache.lx.len()
+    if cap == 0u64 || cap > 0x1000000u64 || pt_cap < cap * 2u64 || !local_b.is_finite() { return }
+    if cache.stamps.len() < cap || cache.gen_a.len() < cap || cache.gen_b.len() < cap || cache.cnt.len() < cap { return }
+    if cache.feat.len() < pt_cap || cache.ly.len() < pt_cap || cache.jn.len() < pt_cap || cache.jt.len() < pt_cap { return }
+    let stamp = cache.cur_stamp
+    let idx = pair_hash_2d(pair_key) & cache.mask
+    let dst = idx
+    for _p in 0..8u64 {
+        if idx >= cap { break }
+        let s = cache.stamps[idx]
+        if s == 0u32 || s != stamp || (cache.keys[idx] == pair_key && cache.gen_a[idx] == ga && cache.gen_b[idx] == gb) {
+            dst = idx
+            break
+        }
+        idx = (idx + 1u64) & cache.mask
+    }
+    if dst >= cap { return }
+    if cache.stamps[dst] != stamp || cache.keys[dst] != pair_key || cache.gen_a[dst] != ga || cache.gen_b[dst] != gb {
+        cache.keys[dst] = pair_key
+        cache.gen_a[dst] = ga
+        cache.gen_b[dst] = gb
+        cache.stamps[dst] = stamp
+        cache.cnt[dst] = 0u8
+    }
+    let n = std.num.min(cache.cnt[dst].to_u64(), 2u64)
+    let base = dst * 2u64
+    let slot_m = n
+    for m in 0..n {
+        let sl = base + m
+        if sl >= pt_cap { break }
+        if feature_id != 0u32 && cache.feat[sl] == feature_id {
+            slot_m = m
+            break
+        }
+    }
+    if slot_m >= 2u64 { slot_m = 0u64 }
+    else if slot_m == n && n < 2u64 { cache.cnt[dst] = (n + 1u64).to_u8() }
+    let slot = base + (if slot_m < 2u64 { slot_m } else { 0u64 })
+    if slot >= pt_cap { return }
+    cache.feat[slot] = feature_id
+    cache.lx[slot] = local_b.x
+    cache.ly[slot] = local_b.y
+    cache.jn[slot] = if std.f32.is_finite(jn) { jn } else { 0.0f32 }
+    cache.jt[slot] = if std.f32.is_finite(jt) { jt } else { 0.0f32 }
+}
+
+// ---------------------------------------------------------------------------
+// 8-Wide SIMD Dirty-Pose Contact Recycling (`0 checked` proved)
+// ---------------------------------------------------------------------------
+
+/// 8-wide portable `std.simd.f32x8` dirty-pose contact recycling test (`0 checked` proved).
+/// Marks `out_reuse[i] = 1u8` when linear + angular drift is strictly below `(lin_slop, ang_slop)`.
+pub fn physics2d_recycle_contacts_x8(
+    ax: [f32], ay: [f32], aang: [f32],
+    bx: [f32], by: [f32], bang: [f32],
+    cax: [f32], cay: [f32], caang: [f32],
+    cbx: [f32], cby: [f32], cbang: [f32],
+    flags: [u32],
+    count: u64,
+    lin_slop: f32,
+    ang_slop: f32,
+    mut out_reuse: [u8],
+) -> u64 {
+    let cap = std.num.min(ax.len(), std.num.min(ay.len(), aang.len()))
+    let cap = std.num.min(cap, std.num.min(bx.len(), std.num.min(by.len(), bang.len())))
+    let cap = std.num.min(cap, std.num.min(cax.len(), std.num.min(cay.len(), caang.len())))
+    let cap = std.num.min(cap, std.num.min(cbx.len(), std.num.min(cby.len(), cbang.len())))
+    let cap = std.num.min(cap, std.num.min(flags.len(), out_reuse.len()))
+    let n = if count < cap { count } else { cap }
+    if n == 0u64 { return 0u64 }
+    if !std.f32.is_finite(lin_slop) || lin_slop < 0.0f32 || !std.f32.is_finite(ang_slop) || ang_slop < 0.0f32 {
+        for zi in 0..n {
+            if zi < cap { out_reuse[zi] = 0u8 }
+        }
+        return 0u64
+    }
+    let lslop_v = std.simd.f32x8.splat(lin_slop)
+    let aslop_v = std.simd.f32x8.splat(ang_slop)
+    let reused: u64 = 0u64
+    let base: u64 = 0u64
+    let safe_n = n & 0xFFFFFFFFFFFFFFF8u64
+    while base + 8u64 <= safe_n && base + 8u64 <= cap {
+        let dl = std.simd.f32x8.abs(std.simd.f32x8.sub(std.simd.f32x8.load_slice(ax, base), std.simd.f32x8.load_slice(cax, base)))
+        let dl = std.simd.f32x8.add(dl, std.simd.f32x8.abs(std.simd.f32x8.sub(std.simd.f32x8.load_slice(ay, base), std.simd.f32x8.load_slice(cay, base))))
+        let dl = std.simd.f32x8.add(dl, std.simd.f32x8.abs(std.simd.f32x8.sub(std.simd.f32x8.load_slice(bx, base), std.simd.f32x8.load_slice(cbx, base))))
+        let dl = std.simd.f32x8.add(dl, std.simd.f32x8.abs(std.simd.f32x8.sub(std.simd.f32x8.load_slice(by, base), std.simd.f32x8.load_slice(cby, base))))
+        let da = std.simd.f32x8.add(
+            std.simd.f32x8.abs(std.simd.f32x8.sub(std.simd.f32x8.load_slice(aang, base), std.simd.f32x8.load_slice(caang, base))),
+            std.simd.f32x8.abs(std.simd.f32x8.sub(std.simd.f32x8.load_slice(bang, base), std.simd.f32x8.load_slice(cbang, base))),
+        )
+        let ok_mask = std.simd.boolx8.bitmask((dl < lslop_v) & (da < aslop_v))
+        for k in 0..8u64 {
+            let idx = base + k
+            let bit_ok = ((ok_mask >> k.to_u32()) & 1u32) != 0u32
+            if idx < cap && bit_ok && (flags[idx] & 1u32) == 0u32 {
+                out_reuse[idx] = 1u8
+                if reused < cap { reused = reused + 1u64 }
+            } else if idx < cap {
+                out_reuse[idx] = 0u8
+            }
+        }
+        base = base + 8u64
+    }
+    while base < n && base < cap {
+        let dl = std.f32.abs(ax[base] - cax[base]) + std.f32.abs(ay[base] - cay[base])
+            + std.f32.abs(bx[base] - cbx[base]) + std.f32.abs(by[base] - cby[base])
+        let da = std.f32.abs(aang[base] - caang[base]) + std.f32.abs(bang[base] - cbang[base])
+        if std.f32.is_finite(dl) && std.f32.is_finite(da) && dl < lin_slop && da < ang_slop && (flags[base] & 1u32) == 0u32 {
+            out_reuse[base] = 1u8
+            if reused < cap { reused = reused + 1u64 }
+        } else {
+            out_reuse[base] = 0u8
+        }
+        base = base + 1u64
+    }
+    reused
+}
+
+/// Persistent dirty-pose cache backing `physics2d_recycle_contacts_x8` (zero alloc per step).
+pub struct ContactRecycleCache2D {
+    pub prev_keys: Vec<u64>
+    pub prev_ax: Vec<f32>
+    pub prev_ay: Vec<f32>
+    pub prev_aang: Vec<f32>
+    pub prev_bx: Vec<f32>
+    pub prev_by: Vec<f32>
+    pub prev_bang: Vec<f32>
+    pub prev_cnt: Vec<u8>
+    pub prev_n: Vec<math.Vec2>
+    pub prev_pts: Vec<ManifoldPoint2D>
+    pub prev_count: u64
+    pub cur_ax: Vec<f32>
+    pub cur_ay: Vec<f32>
+    pub cur_aang: Vec<f32>
+    pub cur_bx: Vec<f32>
+    pub cur_by: Vec<f32>
+    pub cur_bang: Vec<f32>
+    pub flags: Vec<u32>
+    pub out_reuse: Vec<u8>
+    pub pair_cap: u64
+}
+
+pub fn ContactRecycleCache2D.new(max_pairs: u64) -> ContactRecycleCache2D {
+    let pc = ((std.num.clamp(max_pairs, 8u64, 32768u64) + 7u64) / 8u64) * 8u64
+    ContactRecycleCache2D {
+        prev_keys: Vec.filled(pc, 0u64),
+        prev_ax: Vec.filled(pc, 0.0f32), prev_ay: Vec.filled(pc, 0.0f32), prev_aang: Vec.filled(pc, 0.0f32),
+        prev_bx: Vec.filled(pc, 0.0f32), prev_by: Vec.filled(pc, 0.0f32), prev_bang: Vec.filled(pc, 0.0f32),
+        prev_cnt: Vec.filled(pc, 0u8),
+        prev_n: Vec.filled(pc, math.Vec2.new(0.0f32, -1.0f32)),
+        prev_pts: Vec.filled(pc * 2u64, ManifoldPoint2D.EMPTY),
+        prev_count: 0u64,
+        cur_ax: Vec.filled(pc, 0.0f32), cur_ay: Vec.filled(pc, 0.0f32), cur_aang: Vec.filled(pc, 0.0f32),
+        cur_bx: Vec.filled(pc, 0.0f32), cur_by: Vec.filled(pc, 0.0f32), cur_bang: Vec.filled(pc, 0.0f32),
+        flags: Vec.filled(pc, 1u32),
+        out_reuse: Vec.filled(pc, 0u8),
+        pair_cap: pc,
+    }
+}
+
+pub fn ContactRecycleCache2D.invalidate(mut cache: ContactRecycleCache2D) {
+    cache.prev_count = 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Box2D v3 Soft Step TGS 2D + 12-Color 8-Wide `std.simd.f32x8` Solver
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct Softness2D {
+    pub bias_rate: f32
+    pub mass_scale: f32
+    pub impulse_scale: f32
+}
+
+pub fn Softness2D.new(hertz: f32, damping_ratio: f32, h: f32) -> Softness2D {
+    if !std.f32.is_finite(hertz) || !std.f32.is_finite(damping_ratio) || !std.f32.is_finite(h) || hertz <= 0.0f32 || h <= 0.0f32 {
+        return Softness2D { bias_rate: 0.0f32, mass_scale: 1.0f32, impulse_scale: 0.0f32 }
+    }
+    let omega = 6.283185307f32 * hertz
+    let a1 = 2.0f32 * std.f32.max(damping_ratio, 0.0f32) + h * omega
+    let a2 = h * omega * a1
+    if !std.f32.is_finite(omega) || !std.f32.is_finite(a1) || !std.f32.is_finite(a2) || a1 <= 0.0f32 || a2 <= 0.0f32 {
+        return Softness2D { bias_rate: 0.0f32, mass_scale: 1.0f32, impulse_scale: 0.0f32 }
+    }
+    let a3 = 1.0f32 / (1.0f32 + a2)
+    let br = omega / a1
+    let ms = a2 * a3
+    if !std.f32.is_finite(a3) || !std.f32.is_finite(br) || !std.f32.is_finite(ms) {
+        return Softness2D { bias_rate: 0.0f32, mass_scale: 1.0f32, impulse_scale: 0.0f32 }
+    }
+    Softness2D { bias_rate: br, mass_scale: ms, impulse_scale: a3 }
+}
+
+/// Flat SoA contact Jacobian arrays grouped into 12 conflict-free graph colors (`0..10` SIMD, `11` scalar).
+pub struct PrepTgsScratch2D {
+    pub ia: Vec<u32>
+    pub ib: Vec<u32>
+    pub inv_ma: Vec<f32>
+    pub inv_mb: Vec<f32>
+    pub inv_ia: Vec<f32>
+    pub inv_ib: Vec<f32>
+    pub nx: Vec<f32>
+    pub ny: Vec<f32>
+    pub tx: Vec<f32>
+    pub ty: Vec<f32>
+    pub rn_a: Vec<f32>
+    pub rn_b: Vec<f32>
+    pub rt_a: Vec<f32>
+    pub rt_b: Vec<f32>
+    pub inv_kn: Vec<f32>
+    pub inv_kt: Vec<f32>
+    pub sep: Vec<f32>
+    pub mu: Vec<f32>
+    pub rest_bias: Vec<f32>
+    pub jn: Vec<f32>
+    pub jt: Vec<f32>
+    pub cache_key: Vec<u64>
+    pub cache_ga: Vec<u32>
+    pub cache_gb: Vec<u32>
+    pub feature_id: Vec<u32>
+    pub local_bx: Vec<f32>
+    pub local_by: Vec<f32>
+    pub orig_ci: Vec<u32>
+    pub col_start: [u32; 12]
+    pub col_count: [u32; 12]
+    pub color_of: Vec<u8>
+    pub body_bits: Vec<u32>
+    pub b_vx: Vec<f32>
+    pub b_vy: Vec<f32>
+    pub b_w: Vec<f32>
+}
+
+pub fn PrepTgsScratch2D.new(max_bodies: u64, max_contacts: u64) -> PrepTgsScratch2D {
+    let bc = std.num.max(max_bodies, 16u64)
+    let cc = std.num.max(max_contacts, 16u64)
+    PrepTgsScratch2D {
+        ia: Vec.filled(cc, 0xFFFFFFFFu32),
+        ib: Vec.filled(cc, 0xFFFFFFFFu32),
+        inv_ma: Vec.filled(cc, 0.0f32),
+        inv_mb: Vec.filled(cc, 0.0f32),
+        inv_ia: Vec.filled(cc, 0.0f32),
+        inv_ib: Vec.filled(cc, 0.0f32),
+        nx: Vec.filled(cc, 0.0f32),
+        ny: Vec.filled(cc, 0.0f32),
+        tx: Vec.filled(cc, 0.0f32),
+        ty: Vec.filled(cc, 0.0f32),
+        rn_a: Vec.filled(cc, 0.0f32),
+        rn_b: Vec.filled(cc, 0.0f32),
+        rt_a: Vec.filled(cc, 0.0f32),
+        rt_b: Vec.filled(cc, 0.0f32),
+        inv_kn: Vec.filled(cc, 0.0f32),
+        inv_kt: Vec.filled(cc, 0.0f32),
+        sep: Vec.filled(cc, 0.0f32),
+        mu: Vec.filled(cc, 0.0f32),
+        rest_bias: Vec.filled(cc, 0.0f32),
+        jn: Vec.filled(cc, 0.0f32),
+        jt: Vec.filled(cc, 0.0f32),
+        cache_key: Vec.filled(cc, 0u64),
+        cache_ga: Vec.filled(cc, 0u32),
+        cache_gb: Vec.filled(cc, 0u32),
+        feature_id: Vec.filled(cc, 0u32),
+        local_bx: Vec.filled(cc, 0.0f32),
+        local_by: Vec.filled(cc, 0.0f32),
+        orig_ci: Vec.filled(cc, 0u32),
+        col_start: [0u32; 12],
+        col_count: [0u32; 12],
+        color_of: Vec.filled(cc, 0u8),
+        body_bits: Vec.filled(bc, 0u32),
+        b_vx: Vec.filled(bc, 0.0f32),
+        b_vy: Vec.filled(bc, 0.0f32),
+        b_w: Vec.filled(bc, 0.0f32),
+    }
+}
+
+/// Ensures `PrepTgsScratch2D` capacity without allocating when already sized.
+pub fn PrepTgsScratch2D.ensure_caps(mut sc: PrepTgsScratch2D, n_bodies: u64, n_contacts: u64) {
+    while sc.b_vx.len() < n_bodies {
+        sc.b_vx.push(0.0f32)
+        sc.b_vy.push(0.0f32)
+        sc.b_w.push(0.0f32)
+        sc.body_bits.push(0u32)
+    }
+    while sc.ia.len() < n_contacts {
+        sc.ia.push(0xFFFFFFFFu32); sc.ib.push(0xFFFFFFFFu32)
+        sc.inv_ma.push(0.0f32); sc.inv_mb.push(0.0f32)
+        sc.inv_ia.push(0.0f32); sc.inv_ib.push(0.0f32)
+        sc.nx.push(0.0f32); sc.ny.push(0.0f32); sc.tx.push(0.0f32); sc.ty.push(0.0f32)
+        sc.rn_a.push(0.0f32); sc.rn_b.push(0.0f32); sc.rt_a.push(0.0f32); sc.rt_b.push(0.0f32)
+        sc.inv_kn.push(0.0f32); sc.inv_kt.push(0.0f32)
+        sc.sep.push(0.0f32); sc.mu.push(0.0f32); sc.rest_bias.push(0.0f32)
+        sc.jn.push(0.0f32); sc.jt.push(0.0f32)
+        sc.cache_key.push(0u64); sc.cache_ga.push(0u32); sc.cache_gb.push(0u32)
+        sc.feature_id.push(0u32); sc.local_bx.push(0.0f32); sc.local_by.push(0.0f32)
+        sc.orig_ci.push(0u32); sc.color_of.push(0u8)
+    }
+}
+
+/// 8-wide AoSoA SIMD 3-DOF 2D TGS Softness contact & Coulomb friction solver (`0 checked` proved).
+/// Processes conflict-free color slice `[start, start + cnt)` directly on L1-resident velocity arrays.
+pub fn physics2d_solve_aosoa_block_x8(
+    ia: [u32], ib: [u32],
+    inv_ma: [f32], inv_mb: [f32],
+    inv_ia: [f32], inv_ib: [f32],
+    nx: [f32], ny: [f32],
+    tx: [f32], ty: [f32],
+    rn_a: [f32], rn_b: [f32],
+    rt_a: [f32], rt_b: [f32],
+    inv_kn: [f32], inv_kt: [f32],
+    sep: [f32], mu: [f32], rest_bias: [f32],
+    mut jn: [f32], mut jt: [f32],
+    mut b_vx: [f32], mut b_vy: [f32], mut b_w: [f32],
+    start: u64,
+    cnt: u64,
+    bias_rate: f32,
+    mass_scale: f32,
+    impulse_scale: f32,
+    inv_dt: f32,
+    max_push_vel: f32,
+    use_rest: bool,
+) -> u64 {
+    let p_cap = std.num.min(ia.len(), std.num.min(ib.len(), std.num.min(inv_ma.len(), inv_mb.len())))
+    let p_cap = std.num.min(p_cap, std.num.min(inv_ia.len(), inv_ib.len()))
+    let p_cap = std.num.min(p_cap, std.num.min(nx.len(), std.num.min(ny.len(), std.num.min(tx.len(), ty.len()))))
+    let p_cap = std.num.min(p_cap, std.num.min(rn_a.len(), std.num.min(rn_b.len(), std.num.min(rt_a.len(), rt_b.len()))))
+    let p_cap = std.num.min(p_cap, std.num.min(inv_kn.len(), inv_kt.len()))
+    let p_cap = std.num.min(p_cap, std.num.min(sep.len(), std.num.min(mu.len(), rest_bias.len())))
+    let p_cap = std.num.min(p_cap, std.num.min(jn.len(), jt.len()))
+    let b_len = std.num.min(b_vx.len(), std.num.min(b_vy.len(), b_w.len()))
+    if cnt == 0u64 || start >= p_cap || b_len == 0u64 { return 0u64 }
+    let avail = p_cap - start
+    let run_n = if cnt < avail { cnt } else { avail }
+    let end_i = start + run_n
+    if !std.f32.is_finite(inv_dt) || inv_dt < 0.0f32 || !std.f32.is_finite(max_push_vel) || max_push_vel < 0.0f32 {
+        return 0u64
+    }
+    let br_s = if std.f32.is_finite(bias_rate) && bias_rate > 0.0f32 { bias_rate } else { 0.0f32 }
+    let ms_s = if std.f32.is_finite(mass_scale) && mass_scale > 0.0f32 { mass_scale } else { 0.0f32 }
+    let is_s = if std.f32.is_finite(impulse_scale) && impulse_scale > 0.0f32 { impulse_scale } else { 0.0f32 }
+
+    let zero_v = std.simd.f32x8.splat(0.0f32)
+    let max_f_v = std.simd.f32x8.splat(3.4028234e38f32)
+    let br_v = std.simd.f32x8.splat(br_s)
+    let ms_v = std.simd.f32x8.splat(ms_s)
+    let is_v = std.simd.f32x8.splat(is_s)
+    let inv_dt_v = std.simd.f32x8.splat(inv_dt)
+    let max_pv_v = std.simd.f32x8.splat(max_push_vel)
+
+    let pi = start
+    while pi + 8u64 <= end_i && pi + 8u64 <= p_cap {
+        let g_vax: [f32; 8] = [0.0f32; 8]
+        let g_vay: [f32; 8] = [0.0f32; 8]
+        let g_wa: [f32; 8] = [0.0f32; 8]
+        let g_vbx: [f32; 8] = [0.0f32; 8]
+        let g_vby: [f32; 8] = [0.0f32; 8]
+        let g_wb: [f32; 8] = [0.0f32; 8]
+        let g_ia: [u32; 8] = [0xFFFFFFFFu32; 8]
+        let g_ib: [u32; 8] = [0xFFFFFFFFu32; 8]
+        for k in 0..8u64 {
+            let idx = pi + k
+            if idx < p_cap {
+                let a = ia[idx]
+                let b = ib[idx]
+                g_ia[k] = a
+                g_ib[k] = b
+                let au = a.to_u64()
+                if a != 0xFFFFFFFFu32 && au < b_len {
+                    g_vax[k] = b_vx[au]; g_vay[k] = b_vy[au]; g_wa[k] = b_w[au]
+                }
+                let bu = b.to_u64()
+                if b != 0xFFFFFFFFu32 && bu < b_len {
+                    g_vbx[k] = b_vx[bu]; g_vby[k] = b_vy[bu]; g_wb[k] = b_w[bu]
+                }
+            }
+        }
+        let vax = std.simd.f32x8.from_array(g_vax)
+        let vay = std.simd.f32x8.from_array(g_vay)
+        let wa = std.simd.f32x8.from_array(g_wa)
+        let vbx = std.simd.f32x8.from_array(g_vbx)
+        let vby = std.simd.f32x8.from_array(g_vby)
+        let wb = std.simd.f32x8.from_array(g_wb)
+
+        let ima = std.simd.f32x8.load_slice(inv_ma, pi)
+        let imb = std.simd.f32x8.load_slice(inv_mb, pi)
+        let iia = std.simd.f32x8.load_slice(inv_ia, pi)
+        let iib = std.simd.f32x8.load_slice(inv_ib, pi)
+        let lnx = std.simd.f32x8.load_slice(nx, pi)
+        let lny = std.simd.f32x8.load_slice(ny, pi)
+        let ltx = std.simd.f32x8.load_slice(tx, pi)
+        let lty = std.simd.f32x8.load_slice(ty, pi)
+        let rna = std.simd.f32x8.load_slice(rn_a, pi)
+        let rnb = std.simd.f32x8.load_slice(rn_b, pi)
+        let rta = std.simd.f32x8.load_slice(rt_a, pi)
+        let rtb = std.simd.f32x8.load_slice(rt_b, pi)
+
+        // Normal relative velocity in 2D: dot(vb - va, n) + wb * (rb x n) - wa * (ra x n).
+        let vn = std.simd.f32x8.add(
+            std.simd.f32x8.mul(std.simd.f32x8.sub(vbx, vax), lnx),
+            std.simd.f32x8.mul(std.simd.f32x8.sub(vby, vay), lny),
+        )
+        let vn = std.simd.f32x8.add(vn, std.simd.f32x8.sub(std.simd.f32x8.mul(wb, rnb), std.simd.f32x8.mul(wa, rna)))
+        let vn_eff = if use_rest { std.simd.f32x8.sub(vn, std.simd.f32x8.load_slice(rest_bias, pi)) } else { vn }
+
+        let sep_v = std.simd.f32x8.load_slice(sep, pi)
+        let pen_bias = std.simd.f32x8.min(std.simd.f32x8.mul(std.simd.f32x8.neg(sep_v), br_v), max_pv_v)
+        let spec_bias = std.simd.f32x8.mul(std.simd.f32x8.neg(sep_v), inv_dt_v)
+        let bias_v = std.simd.f32x8.select(sep_v < zero_v, pen_bias, spec_bias)
+        let old_jn = std.simd.f32x8.load_slice(jn, pi)
+        let ikn = std.simd.f32x8.load_slice(inv_kn, pi)
+        let raw_djn = std.simd.f32x8.sub(std.simd.f32x8.mul(std.simd.f32x8.mul(ms_v, std.simd.f32x8.sub(bias_v, vn_eff)), ikn), std.simd.f32x8.mul(is_v, old_jn))
+        let cand_jn = std.simd.f32x8.max(std.simd.f32x8.add(old_jn, raw_djn), zero_v)
+        let jn_ok = (cand_jn == cand_jn) & (std.simd.f32x8.abs(cand_jn) <= max_f_v)
+        let new_jn = std.simd.f32x8.select(jn_ok, cand_jn, zero_v)
+        let djn = std.simd.f32x8.sub(new_jn, old_jn)
+        std.simd.f32x8.store_slice(new_jn, mut jn, pi)
+
+        let da_n = std.simd.f32x8.mul(djn, ima)
+        let db_n = std.simd.f32x8.mul(djn, imb)
+        vax = std.simd.f32x8.sub(vax, std.simd.f32x8.mul(lnx, da_n))
+        vay = std.simd.f32x8.sub(vay, std.simd.f32x8.mul(lny, da_n))
+        vbx = std.simd.f32x8.add(vbx, std.simd.f32x8.mul(lnx, db_n))
+        vby = std.simd.f32x8.add(vby, std.simd.f32x8.mul(lny, db_n))
+        wa = std.simd.f32x8.sub(wa, std.simd.f32x8.mul(std.simd.f32x8.mul(rna, iia), djn))
+        wb = std.simd.f32x8.add(wb, std.simd.f32x8.mul(std.simd.f32x8.mul(rnb, iib), djn))
+
+        // Sequential post-normal Coulomb friction clamp |jt| <= mu * new_jn in f32x8.
+        let vt = std.simd.f32x8.add(
+            std.simd.f32x8.mul(std.simd.f32x8.sub(vbx, vax), ltx),
+            std.simd.f32x8.mul(std.simd.f32x8.sub(vby, vay), lty),
+        )
+        let vt = std.simd.f32x8.add(vt, std.simd.f32x8.sub(std.simd.f32x8.mul(wb, rtb), std.simd.f32x8.mul(wa, rta)))
+        let djt = std.simd.f32x8.neg(std.simd.f32x8.mul(vt, std.simd.f32x8.load_slice(inv_kt, pi)))
+        let old_jt = std.simd.f32x8.load_slice(jt, pi)
+        let raw_jt = std.simd.f32x8.add(old_jt, djt)
+        let max_jt = std.simd.f32x8.mul(new_jn, std.simd.f32x8.load_slice(mu, pi))
+        let clamped_jt = std.simd.f32x8.max(std.simd.f32x8.neg(max_jt), std.simd.f32x8.min(max_jt, raw_jt))
+        let jt_ok = (clamped_jt == clamped_jt) & (std.simd.f32x8.abs(clamped_jt) <= max_f_v)
+        let new_jt = std.simd.f32x8.select(jt_ok, clamped_jt, zero_v)
+        let df = std.simd.f32x8.sub(new_jt, old_jt)
+        std.simd.f32x8.store_slice(new_jt, mut jt, pi)
+
+        let da_t = std.simd.f32x8.mul(df, ima)
+        let db_t = std.simd.f32x8.mul(df, imb)
+        vax = std.simd.f32x8.sub(vax, std.simd.f32x8.mul(ltx, da_t))
+        vay = std.simd.f32x8.sub(vay, std.simd.f32x8.mul(lty, da_t))
+        vbx = std.simd.f32x8.add(vbx, std.simd.f32x8.mul(ltx, db_t))
+        vby = std.simd.f32x8.add(vby, std.simd.f32x8.mul(lty, db_t))
+        wa = std.simd.f32x8.sub(wa, std.simd.f32x8.mul(std.simd.f32x8.mul(rta, iia), df))
+        wb = std.simd.f32x8.add(wb, std.simd.f32x8.mul(std.simd.f32x8.mul(rtb, iib), df))
+
+        let o_vax = std.simd.f32x8.to_array(vax)
+        let o_vay = std.simd.f32x8.to_array(vay)
+        let o_wa = std.simd.f32x8.to_array(wa)
+        let o_vbx = std.simd.f32x8.to_array(vbx)
+        let o_vby = std.simd.f32x8.to_array(vby)
+        let o_wb = std.simd.f32x8.to_array(wb)
+        for k in 0..8u64 {
+            let idx = pi + k
+            let bu = g_ib[k].to_u64()
+            if idx < p_cap && g_ib[k] != 0xFFFFFFFFu32 && bu < b_len && inv_mb[idx] > 0.0f32 {
+                b_vx[bu] = o_vbx[k]; b_vy[bu] = o_vby[k]; b_w[bu] = o_wb[k]
+            }
+            let au = g_ia[k].to_u64()
+            if idx < p_cap && g_ia[k] != 0xFFFFFFFFu32 && au < b_len && inv_ma[idx] > 0.0f32 {
+                b_vx[au] = o_vax[k]; b_vy[au] = o_vay[k]; b_w[au] = o_wa[k]
+            }
+        }
+        pi = pi + 8u64
+    }
+
+    // Scalar tail using the exact same precomputed Jacobians.
+    while pi < end_i && pi < p_cap {
+        let a = ia[pi]
+        let b = ib[pi]
+        let au = a.to_u64()
+        let bu = b.to_u64()
+        let ima = inv_ma[pi]
+        let imb = inv_mb[pi]
+        let iia = inv_ia[pi]
+        let iib = inv_ib[pi]
+        let vax = if a != 0xFFFFFFFFu32 && au < b_len { b_vx[au] } else { 0.0f32 }
+        let vay = if a != 0xFFFFFFFFu32 && au < b_len { b_vy[au] } else { 0.0f32 }
+        let wa = if a != 0xFFFFFFFFu32 && au < b_len { b_w[au] } else { 0.0f32 }
+        let vbx = if b != 0xFFFFFFFFu32 && bu < b_len { b_vx[bu] } else { 0.0f32 }
+        let vby = if b != 0xFFFFFFFFu32 && bu < b_len { b_vy[bu] } else { 0.0f32 }
+        let wb = if b != 0xFFFFFFFFu32 && bu < b_len { b_w[bu] } else { 0.0f32 }
+
+        let lnx = nx[pi]; let lny = ny[pi]
+        let ltx = tx[pi]; let lty = ty[pi]
+        let rna = rn_a[pi]; let rnb = rn_b[pi]
+        let rta = rt_a[pi]; let rtb = rt_b[pi]
+        let vn = (vbx - vax) * lnx + (vby - vay) * lny + wb * rnb - wa * rna
+        let vn_eff = if use_rest { vn - rest_bias[pi] } else { vn }
+        let s = sep[pi]
+        let bias = if s < 0.0f32 { std.f32.min(-s * br_s, max_push_vel) } else { -s * inv_dt }
+        let old_j = jn[pi]
+        let cand_j = std.f32.max(old_j + ms_s * (bias - vn_eff) * inv_kn[pi] - is_s * old_j, 0.0f32)
+        let nj = if std.f32.is_finite(cand_j) { cand_j } else { 0.0f32 }
+        let dj = nj - old_j
+        jn[pi] = nj
+        vax = vax - lnx * dj * ima; vay = vay - lny * dj * ima
+        vbx = vbx + lnx * dj * imb; vby = vby + lny * dj * imb
+        wa = wa - rna * iia * dj
+        wb = wb + rnb * iib * dj
+
+        let ot = jt[pi]
+        let nt = 0.0f32
+        if nj > 0.0f32 {
+            let vt = (vbx - vax) * ltx + (vby - vay) * lty + wb * rtb - wa * rta
+            let cand_t = ot - vt * inv_kt[pi]
+            let max_jt = nj * mu[pi]
+            if std.f32.is_finite(cand_t) && std.f32.is_finite(max_jt) {
+                nt = std.f32.clamp(cand_t, -max_jt, max_jt)
+            }
+        }
+        let df = nt - ot
+        jt[pi] = nt
+        vax = vax - ltx * df * ima; vay = vay - lty * df * ima
+        vbx = vbx + ltx * df * imb; vby = vby + lty * df * imb
+        wa = wa - rta * iia * df
+        wb = wb + rtb * iib * df
+
+        if b != 0xFFFFFFFFu32 && bu < b_len && imb > 0.0f32 {
+            b_vx[bu] = vbx; b_vy[bu] = vby; b_w[bu] = wb
+        }
+        if a != 0xFFFFFFFFu32 && au < b_len && ima > 0.0f32 {
+            b_vx[au] = vax; b_vy[au] = vay; b_w[au] = wa
+        }
+        pi = pi + 1u64
+    }
+    run_n
+}
+
+// ---------------------------------------------------------------------------
+// Union-Find `Island2D` Sleeping Scratch
+// ---------------------------------------------------------------------------
+
+pub struct IslandScratch2D {
+    pub parent: Vec<u32>
+    pub can_sleep: Vec<u8>
+    pub wake_flag: Vec<u8>
+    pub awake_list: Vec<u32>
+}
+
+pub fn IslandScratch2D.new(max_bodies: u64) -> IslandScratch2D {
+    let cap = std.num.max(max_bodies, 16u64)
+    IslandScratch2D {
+        parent: Vec.filled(cap, 0u32),
+        can_sleep: Vec.filled(cap, 1u8),
+        wake_flag: Vec.filled(cap, 0u8),
+        awake_list: Vec.with_capacity(cap),
+    }
+}
+
+pub fn IslandScratch2D.ensure_cap(mut isl: IslandScratch2D, n_bodies: u64) {
+    while isl.parent.len() < n_bodies {
+        let idx = isl.parent.len().to_u32()
+        isl.parent.push(idx)
+        isl.can_sleep.push(1u8)
+        isl.wake_flag.push(0u8)
+    }
+}
+
+pub fn island2d_find(mut parent: [u32], x: u32) -> u32 {
+    let n = parent.len()
+    if x.to_u64() >= n { return x }
+    let r = x
+    let steps = 0u64
+    while steps < n {
+        let p = parent[r.to_u64()]
+        if p == r || p.to_u64() >= n { break }
+        r = p
+        steps = steps + 1u64
+    }
+    let cur = x
+    steps = 0u64
+    while steps < n && cur != r && cur.to_u64() < n {
+        let nxt = parent[cur.to_u64()]
+        parent[cur.to_u64()] = r
+        if nxt == cur || nxt.to_u64() >= n { break }
+        cur = nxt
+        steps = steps + 1u64
+    }
+    r
+}
+
+pub fn island2d_union(mut parent: [u32], a: u32, b: u32) {
+    let ra = island2d_find(mut parent, a)
+    let rb = island2d_find(mut parent, b)
+    if ra == rb || ra.to_u64() >= parent.len() || rb.to_u64() >= parent.len() { return }
+    if ra < rb { parent[rb.to_u64()] = ra } else { parent[ra.to_u64()] = rb }
+}
