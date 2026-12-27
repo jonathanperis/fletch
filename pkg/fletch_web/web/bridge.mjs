@@ -1002,11 +1002,11 @@ export async function mountFletchWeb({
 const NEB_INPUT_BYTES = 32;
 
 const COMPACT_DEMO_LIMITS = {
-  maxV3: 32768, maxI3: 98304, maxD3: 256, maxU3: 256,
+  maxV3: 65536, maxI3: 196608, maxD3: 512, maxU3: 512,
   maxV2: 8192, maxI2: 24576, maxD2: 128,
-  maxTd: 64, maxTp: 1048576,
-  maxSd3: 128, maxD3x: 256, maxInst: 256,
-  maxD2x: 128, maxRtd: 12, maxPfx: 16,
+  maxTd: 64, maxTp: 4194304,
+  maxSd3: 256, maxD3x: 512, maxInst: 512,
+  maxD2x: 128, maxRtd: 16, maxPfx: 24,
 };
 
 function allocNebulaScratch(e) {
@@ -1021,8 +1021,9 @@ function allocNebulaScratch(e) {
     const stateBytes = e.nebula_web_state_bytes() >>> 0;
     const state = must(stateBytes);
     const input = must(NEB_INPUT_BYTES);
+    const ext3d = must(M15_EXT3D_BYTES);
     const m15 = allocM15Scratch(e, COMPACT_DEMO_LIMITS);
-    return { state, input, ...m15 };
+    return { state, input, ext3d, ...m15 };
   } catch (err) {
     for (const blk of allocated) e.blood_free(blk.p, blk.bytes);
     throw err;
@@ -1056,7 +1057,7 @@ function callNebulaFrame(e, s, dt, width, height, extraFlags = 0) {
       s.td.p, lim.maxTd, s.tp.p, lim.maxTp, s.hdr.p,
       s.sd3.p, lim.maxSd3, s.d3x.p, lim.maxD3x, s.inst.p, lim.maxInst,
       s.d2x.p, lim.maxD2x, s.rtd.p, lim.maxRtd, s.pfx.p, lim.maxPfx,
-      s.env.p, s.sky.p, s.ehdr.p,
+      s.env.p, s.sky.p, s.ehdr.p, s.ext3d.p,
     ) >>> 0;
   }
   return e.nebula_web_frame(
@@ -1209,6 +1210,9 @@ export async function mountNebulaWeb({
     pressedMask = 0;
 
     if (callNebulaFrame(e, s, dt, width, height, nebExtraFlags)) {
+      if (typeof e.nebula_web_frame_v2 === "function" && backend.setExt3D) {
+        backend.setExt3D(readM15Ext3D(e.memory, s.ext3d.p));
+      }
       const out = backend.renderPrepared(e, s);
       if (out && onFrame) onFrame(out.d);
     }
@@ -1306,8 +1310,9 @@ function allocTerraScratch(e) {
     const stateBytes = e.terra_web_state_bytes() >>> 0;
     const state = must(stateBytes);
     const input = must(NEB_INPUT_BYTES);
+    const ext3d = must(M15_EXT3D_BYTES);
     const m15 = allocM15Scratch(e, COMPACT_DEMO_LIMITS);
-    return { state, input, ...m15 };
+    return { state, input, ext3d, ...m15 };
   } catch (err) {
     for (const blk of allocated) e.blood_free(blk.p, blk.bytes);
     throw err;
@@ -1325,7 +1330,7 @@ function callTerraFrame(e, s, dt, width, height, yaw = 0, pitch = 0, zoom = 0, e
       s.td.p, lim.maxTd, s.tp.p, lim.maxTp, s.hdr.p,
       s.sd3.p, lim.maxSd3, s.d3x.p, lim.maxD3x, s.inst.p, lim.maxInst,
       s.d2x.p, lim.maxD2x, s.rtd.p, lim.maxRtd, s.pfx.p, lim.maxPfx,
-      s.env.p, s.sky.p, s.ehdr.p,
+      s.env.p, s.sky.p, s.ehdr.p, s.ext3d.p,
     ) >>> 0;
   }
   return e.terra_web_frame(
@@ -1505,6 +1510,9 @@ export async function mountTerraWeb({
     const tFlags = terraInspector | terraShockwave;
     terraShockwave = 0;
     if (callTerraFrame(e, s, dt, width, height, terraYaw, terraPitch, terraZoom, tFlags)) {
+      if (typeof e.terra_web_frame_v2 === "function" && backend.setExt3D) {
+        backend.setExt3D(readM15Ext3D(e.memory, s.ext3d.p));
+      }
       const out = backend.renderPrepared(e, s);
       if (out && onFrame) onFrame(out.d);
     }
@@ -1606,8 +1614,9 @@ function allocArenaScratch(e) {
     const stateBytes = e.arena_web_state_bytes() >>> 0;
     const state = must(stateBytes);
     const input = must(NEB_INPUT_BYTES);
+    const ext3d = must(M15_EXT3D_BYTES);
     const m15 = allocM15Scratch(e, COMPACT_DEMO_LIMITS);
-    return { state, input, ...m15 };
+    return { state, input, ext3d, ...m15 };
   } catch (err) {
     for (const blk of allocated) e.blood_free(blk.p, blk.bytes);
     throw err;
@@ -1708,9 +1717,10 @@ export async function mountCollisionArenaWeb({
       s.td.p, lim.maxTd, s.tp.p, lim.maxTp, s.hdr.p,
       s.sd3.p, lim.maxSd3, s.d3x.p, lim.maxD3x, s.inst.p, lim.maxInst,
       s.d2x.p, lim.maxD2x, s.rtd.p, lim.maxRtd, s.pfx.p, lim.maxPfx,
-      s.env.p, s.sky.p, s.ehdr.p,
+      s.env.p, s.sky.p, s.ehdr.p, s.ext3d.p,
     ) >>> 0;
     if (ok) {
+      if (backend.setExt3D) backend.setExt3D(readM15Ext3D(e.memory, s.ext3d.p));
       const out = backend.renderPrepared(e, s);
       if (out && onFrame) onFrame(out.d);
     }
@@ -1805,7 +1815,7 @@ const M15_MAX_D3X = 256;
 const M15_MAX_INST = 512;
 const M15_MAX_D2X = 128;
 const M15_MAX_RTD = 16;
-const M15_MAX_PFX = 16;
+const M15_MAX_PFX = 24;
 const M15_ENV_BYTES = 144;
 const M15_ENV_BUF_BYTES = 160;
 const M15_EXT3D_BYTES = 944;
@@ -7647,9 +7657,9 @@ export async function mountShowcaseWeb({
   let backend = null;
   try {
     ext3 = must(944);
-    cdesc = must(8 * 40); cdraw = must(8 * 1552); csrc = must(131072);
+    cdesc = must(16 * 40); cdraw = must(32 * 1552); csrc = must(262144);
     c2desc = must(8 * 32); c2draw = must(8 * 352); c2src = must(65536);
-    v3t = must(16384 * 16); tmd = must(8 * 16); tmt = must(16384 * 16); tc = must(16);
+    v3t = must(lim.maxV3 * 16); tmd = must(8 * 16); tmt = must(lim.maxV3 * 16); tc = must(16);
     if (preferredBackend === "auto" || preferredBackend === "webgpu") {
       backend = await createM15WebGpuBackend(canvas, width, height);
       if (!backend && preferredBackend === "webgpu") throw new Error("WebGPU requested but unavailable for showcase");
@@ -7708,9 +7718,9 @@ export async function mountShowcaseWeb({
       s.sd3.p, lim.maxSd3, s.d3x.p, lim.maxD3x, s.inst.p, lim.maxInst,
       s.d2x.p, lim.maxD2x, s.rtd.p, lim.maxRtd, s.pfx.p, lim.maxPfx,
       s.env.p, s.sky.p, s.ehdr.p,
-      ext3.p, cdesc.p, 8, cdraw.p, 8, csrc.p, 131072,
+      ext3.p, cdesc.p, 16, cdraw.p, 32, csrc.p, 262144,
       c2desc.p, 8, c2draw.p, 8, c2src.p, 65536,
-      v3t.p, 16384 * 4, tmd.p, 8 * 4, tmt.p, 16384 * 4, tc.p, 4,
+      v3t.p, lim.maxV3 * 4, tmd.p, 8 * 4, tmt.p, lim.maxV3 * 4, tc.p, 4,
     ) >>> 0;
     if (ok) {
       const eh = new Uint32Array(e.memory.buffer, s.ehdr.p, 16);

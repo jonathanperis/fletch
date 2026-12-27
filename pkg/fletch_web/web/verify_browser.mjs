@@ -209,7 +209,7 @@ await new Promise((resolve, reject) => {
   chrome.stdout.on("data", onData);
 });
 
-async function runCase(label, query, outName, sendKeys = false, minBuckets = 4, terraFlow = false) {
+async function runCase(label, query, outName, sendKeys = false, minBuckets = 4, terraFlow = false, viewportW = 800, viewportH = 600) {
   const targets = await waitForPort(`http://127.0.0.1:${dbgPort}/json/list`);
   const page = targets.find((t) => t.type === "page");
   const cdp = makeCdp(page.webSocketDebuggerUrl);
@@ -217,7 +217,7 @@ async function runCase(label, query, outName, sendKeys = false, minBuckets = 4, 
   await cdp.send("Page.enable");
   await cdp.send("Runtime.enable");
   await cdp.send("Log.enable");
-  await cdp.send("Emulation.setDeviceMetricsOverride", { width: 800, height: 600, deviceScaleFactor: 1, mobile: false });
+  await cdp.send("Emulation.setDeviceMetricsOverride", { width: viewportW, height: viewportH, deviceScaleFactor: 1, mobile: false });
   const qp = new URLSearchParams(query);
   const expectedMode = qp.get("mode") || "demo";
   const expectedBackend = qp.get("backend") || "auto";
@@ -847,19 +847,19 @@ try {
   await runM57DioramaCase("m57-diorama-webgl2", "webgl2", "fletch_m57_diorama_webgl2.png");
   await runM85Case("m85-webgpu", "webgpu", "fletch_m85_webgpu.png");
   await runM85Case("m85-webgl2", "webgl2", "fletch_m85_webgl2.png");
-  await runCase("showcase-webgpu", "mode=showcase&backend=webgpu&poster=1", "poster-pbr-diorama.png", false, 40);
+  await runCase("showcase-webgpu", "mode=showcase&backend=webgpu&poster=1&w=1280&h=720", "poster-pbr-diorama.png", false, 40, false, 1280, 720);
   await runCase("showcase-webgl2", "mode=showcase&backend=webgl2&poster=1", "showcase-webgl2.png", false, 40);
   if (arenaPath) {
-    await runCase("collision-arena-webgpu", "mode=arena&backend=webgpu&poster=1", "poster-collision-arena.png", false, 40);
+    await runCase("collision-arena-webgpu", "mode=arena&backend=webgpu&poster=1&w=1280&h=720", "poster-collision-arena.png", false, 40, false, 1280, 720);
     await runCase("collision-arena-webgl2", "mode=arena&backend=webgl2&poster=1", "collision-arena-webgl2.png", false, 40);
   }
   if (nebulaPath) {
-    await runCase("nebula-poster-webgpu", "mode=nebula&backend=webgpu&poster=1", "poster-nebula-drift.png", false, 40);
+    await runCase("nebula-poster-webgpu", "mode=nebula&backend=webgpu&poster=1&w=1280&h=720", "poster-nebula-drift.png", false, 40, false, 1280, 720);
     await runCase("nebula-webgpu", "mode=nebula&backend=webgpu", "nebula-web-webgpu.png", true, 40);
     await runCase("nebula-webgl2", "mode=nebula&backend=webgl2", "nebula-web-webgl2.png", true, 40);
   }
   if (terraPath) {
-    await runCase("terra-poster-webgpu", "mode=terra&backend=webgpu&poster=1", "poster-terra-bot.png", false, 40);
+    await runCase("terra-poster-webgpu", "mode=terra&backend=webgpu&poster=1&w=1280&h=720", "poster-terra-bot.png", false, 40, false, 1280, 720);
     await runCase("terra-webgpu", "mode=terra&backend=webgpu", "terra-web-webgpu.png", false, 40, true);
     await runCase("terra-webgl2", "mode=terra&backend=webgl2", "terra-web-webgl2.png", false, 40, true);
   }
