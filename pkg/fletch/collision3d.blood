@@ -5879,10 +5879,25 @@ priv fn clip_vel_by_normal(v: math.Vec3, n: math.Vec3) -> math.Vec3 {
     if vn < 0.0f32 { v.sub(n.scale(vn)) } else { v }
 }
 
-/// Source `CGameMovement` / Quake3 `PM_SlideMove` sweep-and-slide capsule mover over unified
-/// `CollisionWorld3D` (handles slopes, verified stair step-up, multi-plane creases/pinches,
-/// exact `start_solid` depenetration, ground surface query, and `point_contents`).
-pub fn CollisionWorld3D.move_and_slide_capsule(
+/// Dynamic/body contact recorded during `move_and_slide_capsule_ex` for CharacterVirtual pushing.
+@derive(Copy)
+pub struct CharacterPushHit3D {
+    pub body: Body3DId
+    pub collider: Collider3DId
+    pub point: math.Vec3
+    pub normal: math.Vec3
+}
+
+pub const CharacterPushHit3D.NONE: CharacterPushHit3D = CharacterPushHit3D {
+    body: Body3DId.NONE,
+    collider: Collider3DId.NONE,
+    point: math.Vec3.ZERO,
+    normal: math.Vec3.Y,
+}
+
+/// Extended `CharacterVirtual`-style sweep-and-slide capsule mover supporting arbitrary `up_axis`,
+/// downhill floor-snapping, and push-contact collection for dynamic rigid-body impulses.
+pub fn CollisionWorld3D.move_and_slide_capsule_ex(
     w: view CollisionWorld3D,
     pos: math.Vec3,
     vel: math.Vec3,
@@ -5891,8 +5906,17 @@ pub fn CollisionWorld3D.move_and_slide_capsule(
     half_height: f32,
     max_slope_deg: f32,
     step_height: f32,
+    up_axis: math.Vec3,
+    was_grounded: bool,
+    stick_to_floor_dist: f32,
     qf: QueryFilter3D,
-) -> MoverResult3D {
+    mut out_push_hits: [CharacterPushHit3D],
+) -> (MoverResult3D, u64) {
+    let up_u = if up_axis.is_finite() && up_axis.length_sq() > 1e-8f32 {
+        up_axis.normalize_or_zero()
+    } else {
+        math.Vec3.Y
+    }
     if !pos.is_finite()
         || !vel.is_finite()
         || !std.f32.is_finite(dt)
@@ -5905,24 +5929,26 @@ pub fn CollisionWorld3D.move_and_slide_capsule(
         || !std.f32.is_finite(step_height)
         || step_height < 0.0f32
     {
-        return MoverResult3D {
+        return (MoverResult3D {
             position: pos, velocity: vel, grounded: false, on_wall: false, on_ceiling: false, stepped_up: false,
-            ground_normal: math.Vec3.Y, ground_collider: Collider3DId.NONE, ground_body: Body3DId.NONE,
+            ground_normal: up_u, ground_collider: Collider3DId.NONE, ground_body: Body3DId.NONE,
             ground_surface: SurfacePropId.DEFAULT, wall_surface: SurfacePropId.DEFAULT,
             contents: CONTENTS_EMPTY, hit_count: 0u32,
-        }
+        }, 0u64)
     }
+    let up_rot = quat_from_y_to_up(up_u)
     let cap: SubShape3D = .Capsule { radius, half_height }
     let min_slope_cos = std.f32.cos(std.f32.clamp(max_slope_deg, 1.0f32, 89.0f32) * 0.017453292f32)
     let cur_pos = pos
     let cur_vel = vel
     let rem_delta = vel.scale(std.f32.clamp(dt, 0.0f32, 0.1f32))
     let hit_count = 0u32
+    let push_count = 0u64
     let grounded = false
     let on_wall = false
     let on_ceiling = false
     let stepped_up = false
-    let ground_n = math.Vec3.Y
+    let ground_n = up_u
     let ground_id = Collider3DId.NONE
     let ground_body = Body3DId.NONE
     let ground_surf = SurfacePropId.DEFAULT
@@ -5932,32 +5958,52 @@ pub fn CollisionWorld3D.move_and_slide_capsule(
 
     for _iter in 0..4u64 {
         if rem_delta.length_sq() <= 1e-10f32 { break }
-        let tr = w.trace_hull(cap, cur_pos, math.Quat.IDENTITY, rem_delta, qf)
+        let tr = w.trace_hull(cap, cur_pos, up_rot, rem_delta, qf)
         if !tr.hit {
             cur_pos = cur_pos.add(rem_delta)
             break
         }
         hit_count = hit_count + 1u32
+        let push_n = tr.normal.normalize_or_zero()
+        if !tr.body.is_none() && push_count < out_push_hits.len() && push_n.length_sq() > 0.25f32 {
+            let dup_b = for pi in 0..push_count {
+                if out_push_hits[pi].body == tr.body { break true }
+            } else { false }
+            if !dup_b {
+                out_push_hits[push_count] = CharacterPushHit3D {
+                    body: tr.body,
+                    collider: tr.collider,
+                    point: tr.point,
+                    normal: push_n,
+                }
+                push_count = push_count + 1u64
+            }
+        }
         let moved = false
-        let h_len_sq = rem_delta.x * rem_delta.x + rem_delta.z * rem_delta.z
+        let rem_up = rem_delta.dot(up_u)
+        let h_delta = rem_delta.sub(up_u.scale(rem_up))
+        let h_len_sq = h_delta.length_sq()
+        let n_up = tr.normal.dot(up_u)
+        let v_up = cur_vel.dot(up_u)
         // Strictly gated Source-style stair step-up: walls only (not ceilings), moving horizontally, not jumping up.
         if step_height > 1e-3f32
             && !tr.start_solid
-            && tr.normal.y > -0.1f32
-            && tr.normal.y < min_slope_cos
-            && cur_vel.y <= 0.5f32
+            && n_up > -0.1f32
+            && n_up < min_slope_cos
+            && v_up <= 0.5f32
             && h_len_sq > 1e-8f32
         {
-            let up_tr = w.trace_hull(cap, cur_pos, math.Quat.IDENTITY, math.Vec3.new(0.0f32, step_height, 0.0f32), qf)
+            let up_tr = w.trace_hull(cap, cur_pos, up_rot, up_u.scale(step_height), qf)
             if !up_tr.start_solid {
-                let high_p = if up_tr.hit { up_tr.end_pos.add(up_tr.normal.scale(0.002f32)) } else { cur_pos.add(math.Vec3.new(0.0f32, step_height, 0.0f32)) }
-                if high_p.y > cur_pos.y + 0.002f32 {
-                    let h_delta = math.Vec3.new(rem_delta.x, 0.0f32, rem_delta.z)
-                    let fwd_tr = w.trace_hull(cap, high_p, math.Quat.IDENTITY, h_delta, qf)
+                let high_p = if up_tr.hit { up_tr.end_pos.add(up_tr.normal.scale(0.002f32)) } else { cur_pos.add(up_u.scale(step_height)) }
+                let rise = high_p.sub(cur_pos).dot(up_u)
+                if rise > 0.002f32 {
+                    let fwd_tr = w.trace_hull(cap, high_p, up_rot, h_delta, qf)
                     if !fwd_tr.start_solid && fwd_tr.fraction > tr.fraction + 0.01f32 {
-                        let drop = math.Vec3.new(0.0f32, -(high_p.y - cur_pos.y + 0.02f32), 0.0f32)
-                        let dn_tr = w.trace_hull(cap, fwd_tr.end_pos, math.Quat.IDENTITY, drop, qf)
-                        if dn_tr.hit && !dn_tr.start_solid && dn_tr.normal.y >= min_slope_cos {
+                        let drop = up_u.scale(-(rise + 0.02f32))
+                        let dn_tr = w.trace_hull(cap, fwd_tr.end_pos, up_rot, drop, qf)
+                        let dn_up = dn_tr.normal.dot(up_u)
+                        if dn_tr.hit && !dn_tr.start_solid && dn_up >= min_slope_cos {
                             cur_pos = dn_tr.end_pos.add(dn_tr.normal.scale(0.002f32))
                             rem_delta = rem_delta.scale(1.0f32 - fwd_tr.fraction)
                             grounded = true
@@ -5968,18 +6014,12 @@ pub fn CollisionWorld3D.move_and_slide_capsule(
                             plane_count = 0u64
                             stepped_up = true
                             moved = true
-                        } else if dn_tr.hit && !dn_tr.start_solid && dn_tr.normal.y > 0.15f32 && dn_tr.end_pos.y > cur_pos.y + 0.005f32 {
-                            // Verify a real walkable tread lies just inside the step lip so steep cliffs cannot be climbed.
+                        } else if dn_tr.hit && !dn_tr.start_solid && dn_up > 0.15f32 && dn_tr.end_pos.sub(cur_pos).dot(up_u) > 0.005f32 {
                             let inv_hl = 1.0f32 / std.f32.sqrt(h_len_sq)
-                            let hx = rem_delta.x * inv_hl
-                            let hz = rem_delta.z * inv_hl
-                            let tread_origin = math.Vec3.new(
-                                dn_tr.point.x + hx * 0.04f32,
-                                dn_tr.point.y + 0.05f32,
-                                dn_tr.point.z + hz * 0.04f32,
-                            )
-                            let tread_ray = w.trace_ray(tread_origin, math.Vec3.new(0.0f32, -1.0f32, 0.0f32), 0.15f32, qf)
-                            if tread_ray.hit && !tread_ray.start_solid && tread_ray.normal.y >= min_slope_cos {
+                            let h_dir = h_delta.scale(inv_hl)
+                            let tread_origin = dn_tr.point.add(h_dir.scale(0.04f32)).add(up_u.scale(0.05f32))
+                            let tread_ray = w.trace_ray(tread_origin, up_u.neg(), 0.15f32, qf)
+                            if tread_ray.hit && !tread_ray.start_solid && tread_ray.normal.dot(up_u) >= min_slope_cos {
                                 cur_pos = dn_tr.end_pos.add(dn_tr.normal.scale(0.002f32))
                                 rem_delta = rem_delta.scale(1.0f32 - fwd_tr.fraction)
                                 stepped_up = true
@@ -5992,12 +6032,11 @@ pub fn CollisionWorld3D.move_and_slide_capsule(
         }
         if moved { continue }
 
-        let push_n = tr.normal.normalize_or_zero()
         if push_n.length_sq() <= 0.25f32 { break }
         if tr.start_solid {
             let push_dist = 0.005f32
             if w.is_alive(tr.collider) {
-                let (dep_c, _, _) = subshape_vs_collider(w, cap, cur_pos, math.Quat.IDENTITY, w.slots[tr.collider.id.to_u64()])
+                let (dep_c, _, _) = subshape_vs_collider(w, cap, cur_pos, up_rot, w.slots[tr.collider.id.to_u64()])
                 if dep_c.hit && std.f32.is_finite(dep_c.penetration) && dep_c.penetration > 0.0f32 {
                     push_dist = std.f32.min(dep_c.penetration + 0.001f32, radius * 0.5f32)
                 }
@@ -6008,10 +6047,10 @@ pub fn CollisionWorld3D.move_and_slide_capsule(
             rem_delta = rem_delta.scale(1.0f32 - tr.fraction)
         }
 
-        // Prevent upward launching when pushing into an unwalkable steep slope while descending/level.
         let clip_n = push_n
-        if push_n.y > 0.0f32 && push_n.y < min_slope_cos && cur_vel.y <= 0.0f32 {
-            let hn = math.Vec3.new(push_n.x, 0.0f32, push_n.z).normalize_or_zero()
+        let p_up = push_n.dot(up_u)
+        if p_up > 0.0f32 && p_up < min_slope_cos && cur_vel.dot(up_u) <= 0.0f32 {
+            let hn = push_n.sub(up_u.scale(p_up)).normalize_or_zero()
             if hn.length_sq() > 0.25f32 && rem_delta.dot(push_n) < 0.0f32 {
                 clip_n = hn
             }
@@ -6026,7 +6065,6 @@ pub fn CollisionWorld3D.move_and_slide_capsule(
             }
         }
 
-        // Multi-plane crease/pinch clipping (Source / Quake3 PM_SlideMove).
         let orig_vel = cur_vel
         let orig_del = rem_delta
         let new_vel = clip_vel_by_normal(cur_vel, clip_n)
@@ -6067,13 +6105,13 @@ pub fn CollisionWorld3D.move_and_slide_capsule(
         cur_vel = new_vel
         rem_delta = new_del
 
-        if push_n.y >= min_slope_cos {
+        if p_up >= min_slope_cos {
             grounded = true
             ground_n = push_n
             ground_id = tr.collider
             ground_body = tr.body
             ground_surf = tr.surface
-        } else if push_n.y <= -0.5f32 {
+        } else if p_up <= -0.5f32 {
             on_ceiling = true
         } else {
             on_wall = true
@@ -6081,10 +6119,22 @@ pub fn CollisionWorld3D.move_and_slide_capsule(
         }
     }
 
-    // Sticky ground probe only when not moving upward.
-    if !grounded && cur_vel.y <= 0.1f32 {
-        let gp = w.trace_hull(cap, cur_pos, math.Quat.IDENTITY, math.Vec3.new(0.0f32, -0.06f32, 0.0f32), qf)
-        if gp.hit && !gp.start_solid && gp.normal.y >= min_slope_cos {
+    // Downhill floor-snap / stick-to-floor sweep along -up_axis.
+    let end_v_up = cur_vel.dot(up_u)
+    if !grounded && end_v_up <= 0.1f32 {
+        let snap_d = if was_grounded && std.f32.is_finite(stick_to_floor_dist) {
+            std.f32.clamp(stick_to_floor_dist, 0.06f32, 2.0f32)
+        } else {
+            0.06f32
+        }
+        let gp = w.trace_hull(cap, cur_pos, up_rot, up_u.scale(-snap_d), qf)
+        if gp.hit && !gp.start_solid && gp.normal.dot(up_u) >= min_slope_cos {
+            if was_grounded || (gp.fraction > 0.0f32 && gp.fraction < 1.0f32) {
+                cur_pos = gp.end_pos.add(gp.normal.scale(0.002f32))
+                if end_v_up < 0.0f32 {
+                    cur_vel = cur_vel.sub(up_u.scale(end_v_up))
+                }
+            }
             grounded = true
             ground_n = gp.normal
             ground_id = gp.collider
@@ -6093,7 +6143,7 @@ pub fn CollisionWorld3D.move_and_slide_capsule(
         }
     }
     let (contents, _, _) = w.point_contents_filtered(cur_pos, qf)
-    MoverResult3D {
+    (MoverResult3D {
         position: cur_pos,
         velocity: cur_vel,
         grounded,
@@ -6107,7 +6157,29 @@ pub fn CollisionWorld3D.move_and_slide_capsule(
         wall_surface: wall_surf,
         contents,
         hit_count,
-    }
+    }, push_count)
+}
+
+/// Source `CGameMovement` / Quake3 `PM_SlideMove` sweep-and-slide capsule mover over unified
+/// `CollisionWorld3D` (handles slopes, verified stair step-up, multi-plane creases/pinches,
+/// exact `start_solid` depenetration, ground surface query, and `point_contents`).
+pub fn CollisionWorld3D.move_and_slide_capsule(
+    w: view CollisionWorld3D,
+    pos: math.Vec3,
+    vel: math.Vec3,
+    dt: f32,
+    radius: f32,
+    half_height: f32,
+    max_slope_deg: f32,
+    step_height: f32,
+    qf: QueryFilter3D,
+) -> MoverResult3D {
+    let dummy: [CharacterPushHit3D; 1] = [CharacterPushHit3D.NONE; 1]
+    let (res, _pn) = w.move_and_slide_capsule_ex(
+        pos, vel, dt, radius, half_height, max_slope_deg, step_height,
+        math.Vec3.Y, false, 0.06f32, qf, mut dummy,
+    )
+    res
 }
 
 // ---------------------------------------------------------------------------

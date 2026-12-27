@@ -1,6 +1,8 @@
 namespace fletch
 
 pub const MAX_CLOTH_PARTICLES: u64 = 16384u64
+pub const CLOTH_COLOR_COUNT: u64 = 16u64
+pub const CLOTH_OVERFLOW_COLOR: u64 = 15u64
 
 /// Single XPBD distance constraint between particles `a` and `b` with accumulated Lagrange multiplier.
 @derive(Copy, Eq)
@@ -9,6 +11,25 @@ pub struct ClothConstraint3D {
     pub b: u32
     pub rest_len: f32
     pub compliance: f32
+}
+
+/// Interior shared-edge dihedral bending quad: shared edge `(i0, i1)`, opposite vertices `i2`, `i3`.
+@derive(Copy)
+pub struct ClothBendQuad3D {
+    pub i0: u32
+    pub i1: u32
+    pub i2: u32
+    pub i3: u32
+    pub rest_angle: f32
+    pub compliance: f32
+}
+
+/// Dynamic pin binding a cloth particle to a rigid body's local frame in `PhysicsWorld3D`.
+@derive(Copy)
+pub struct ClothBodyPin3D {
+    pub particle: u32
+    pub body: Body3DId
+    pub local_offset: math.Vec3
 }
 
 /// Primitive collider supported by `Cloth3D`.
@@ -32,6 +53,7 @@ pub struct ClothConfig3D {
     pub iterations: u32 = 4u32
     pub particle_radius: f32 = 0.02f32
     pub friction: f32 = 0.35f32
+    pub dihedral_bend_compliance: f32 = -1.0f32
 }
 
 pub fn ClothConfig3D.default() -> ClothConfig3D {
@@ -45,6 +67,7 @@ pub fn ClothConfig3D.default() -> ClothConfig3D {
         iterations: 4u32,
         particle_radius: 0.02f32,
         friction: 0.35f32,
+        dihedral_bend_compliance: -1.0f32,
     }
 }
 
@@ -64,6 +87,19 @@ pub struct Cloth3D {
     priv cols: u32
     priv rows: u32
     priv sim_time: f64
+    priv px: Vec<f32>
+    priv py: Vec<f32>
+    priv pz: Vec<f32>
+    priv ca: Vec<u32>
+    priv cb: Vec<u32>
+    priv c_rest: Vec<f32>
+    priv c_comp: Vec<f32>
+    priv c_lam: Vec<f32>
+    priv color_start: [u32; 16]
+    priv color_count: [u32; 16]
+    priv bend_quads: Vec<ClothBendQuad3D>
+    priv bend_lambdas: Vec<f32>
+    priv body_pins: Vec<ClothBodyPin3D>
 }
 
 pub fn Cloth3D.empty() -> Cloth3D {
@@ -82,6 +118,19 @@ pub fn Cloth3D.empty() -> Cloth3D {
         cols: 0u32,
         rows: 0u32,
         sim_time: 0.0,
+        px: [],
+        py: [],
+        pz: [],
+        ca: [],
+        cb: [],
+        c_rest: [],
+        c_comp: [],
+        c_lam: [],
+        color_start: [0u32; 16],
+        color_count: [0u32; 16],
+        bend_quads: [],
+        bend_lambdas: [],
+        body_pins: [],
     }
 }
 
@@ -259,6 +308,330 @@ priv fn cloth_xpbd_solve_constraints_rev(
     }
 }
 
+/// 8-wide SIMD conflict-free colored XPBD distance constraint solver (`0 checked` proved kernel #71).
+/// Every constraint in `[start, start + cnt)` must belong to the same graph color (disjoint particle indices).
+pub fn cloth_xpbd_solve_color_x8(
+    mut px: [f32],
+    mut py: [f32],
+    mut pz: [f32],
+    inv_mass: [f32],
+    ca: [u32],
+    cb: [u32],
+    c_rest: [f32],
+    c_comp: [f32],
+    mut c_lam: [f32],
+    start: u64,
+    cnt: u64,
+    inv_dt2: f32,
+) -> u64 {
+    if !std.f32.is_finite(inv_dt2) || inv_dt2 < 0.0f32 || cnt == 0u64 { return 0u64 }
+    let p_len = std.num.min(px.len(), std.num.min(py.len(), std.num.min(pz.len(), inv_mass.len())))
+    let c_len = std.num.min(ca.len(), std.num.min(cb.len(), std.num.min(c_rest.len(), std.num.min(c_comp.len(), c_lam.len()))))
+    if p_len == 0u64 || start >= c_len { return 0u64 }
+    let avail = c_len - start
+    let run_n = if cnt < avail { cnt } else { avail }
+    let end_i = start + run_n
+
+    let zero_v = std.simd.f32x8.splat(0.0f32)
+    let one_v = std.simd.f32x8.splat(1.0f32)
+    let eps12_v = std.simd.f32x8.splat(1e-12f32)
+    let eps6_v = std.simd.f32x8.splat(1e-6f32)
+    let inv_dt2_v = std.simd.f32x8.splat(inv_dt2)
+
+    let ci = start
+    let solved = 0u64
+    while ci + 8u64 <= end_i && ci + 8u64 <= c_len {
+        let g_pax: [f32; 8] = [0.0f32; 8]
+        let g_pay: [f32; 8] = [0.0f32; 8]
+        let g_paz: [f32; 8] = [0.0f32; 8]
+        let g_pbx: [f32; 8] = [0.0f32; 8]
+        let g_pby: [f32; 8] = [0.0f32; 8]
+        let g_pbz: [f32; 8] = [0.0f32; 8]
+        let g_wa: [f32; 8] = [0.0f32; 8]
+        let g_wb: [f32; 8] = [0.0f32; 8]
+        let g_val: [f32; 8] = [0.0f32; 8]
+        let g_ai: [u32; 8] = [0u32; 8]
+        let g_bi: [u32; 8] = [0u32; 8]
+        for k in 0..8u64 {
+            let idx = ci + k
+            if idx < c_len {
+                let a = ca[idx]
+                let b = cb[idx]
+                g_ai[k] = a
+                g_bi[k] = b
+                let au = a.to_u64()
+                let bu = b.to_u64()
+                if au < p_len && bu < p_len && au != bu {
+                    let wa = inv_mass[au]
+                    let wb = inv_mass[bu]
+                    if std.f32.is_finite(wa) && std.f32.is_finite(wb) && wa >= 0.0f32 && wb >= 0.0f32 && wa + wb > 0.0f32 {
+                        let ax = px[au]; let ay = py[au]; let az = pz[au]
+                        let bx = px[bu]; let by = py[bu]; let bz = pz[bu]
+                        if std.f32.is_finite(ax) && std.f32.is_finite(ay) && std.f32.is_finite(az)
+                            && std.f32.is_finite(bx) && std.f32.is_finite(by) && std.f32.is_finite(bz)
+                        {
+                            g_pax[k] = ax; g_pay[k] = ay; g_paz[k] = az
+                            g_pbx[k] = bx; g_pby[k] = by; g_pbz[k] = bz
+                            g_wa[k] = wa; g_wb[k] = wb
+                            g_val[k] = 1.0f32
+                        }
+                    }
+                }
+            }
+        }
+        let pax = std.simd.f32x8.from_array(g_pax)
+        let pay = std.simd.f32x8.from_array(g_pay)
+        let paz = std.simd.f32x8.from_array(g_paz)
+        let pbx = std.simd.f32x8.from_array(g_pbx)
+        let pby = std.simd.f32x8.from_array(g_pby)
+        let pbz = std.simd.f32x8.from_array(g_pbz)
+        let wa_v = std.simd.f32x8.from_array(g_wa)
+        let wb_v = std.simd.f32x8.from_array(g_wb)
+        let val_v = std.simd.f32x8.from_array(g_val)
+
+        let rest_v = std.simd.f32x8.load_slice(c_rest, ci)
+        let comp_v = std.simd.f32x8.load_slice(c_comp, ci)
+        let lam_v = std.simd.f32x8.load_slice(c_lam, ci)
+
+        let dx = std.simd.f32x8.sub(pbx, pax)
+        let dy = std.simd.f32x8.sub(pby, pay)
+        let dz = std.simd.f32x8.sub(pbz, paz)
+        let d2 = std.simd.f32x8.add(std.simd.f32x8.mul(dx, dx), std.simd.f32x8.add(std.simd.f32x8.mul(dy, dy), std.simd.f32x8.mul(dz, dz)))
+        let has_d = d2 > eps12_v
+        let dist = std.simd.f32x8.sqrt(std.simd.f32x8.select(has_d, d2, one_v))
+        let inv_d = std.simd.f32x8.div(one_v, dist)
+        let nx = std.simd.f32x8.select(has_d, std.simd.f32x8.mul(dx, inv_d), one_v)
+        let ny = std.simd.f32x8.select(has_d, std.simd.f32x8.mul(dy, inv_d), zero_v)
+        let nz = std.simd.f32x8.select(has_d, std.simd.f32x8.mul(dz, inv_d), zero_v)
+        let eff_dist = std.simd.f32x8.select(has_d, dist, zero_v)
+        let alpha_t = std.simd.f32x8.max(std.simd.f32x8.mul(comp_v, inv_dt2_v), zero_v)
+        let denom = std.simd.f32x8.add(std.simd.f32x8.add(wa_v, wb_v), alpha_t)
+        let denom_ok = denom > eps12_v
+        let safe_denom = std.simd.f32x8.select(denom_ok, denom, one_v)
+        let c_val = std.simd.f32x8.sub(eff_dist, rest_v)
+        let raw_dl = std.simd.f32x8.div(std.simd.f32x8.neg(std.simd.f32x8.add(c_val, std.simd.f32x8.mul(alpha_t, lam_v))), safe_denom)
+        let dl_a = std.simd.f32x8.select(has_d, raw_dl, std.simd.f32x8.select(rest_v > eps6_v, raw_dl, zero_v))
+        let dl_b = std.simd.f32x8.select(denom_ok, dl_a, zero_v)
+        let dlam = std.simd.f32x8.mul(dl_b, val_v)
+        let new_lam = std.simd.f32x8.add(lam_v, dlam)
+        std.simd.f32x8.store_slice(new_lam, mut c_lam, ci)
+
+        let corr_xa = std.simd.f32x8.to_array(std.simd.f32x8.mul(nx, dlam))
+        let corr_ya = std.simd.f32x8.to_array(std.simd.f32x8.mul(ny, dlam))
+        let corr_za = std.simd.f32x8.to_array(std.simd.f32x8.mul(nz, dlam))
+        for k in 0..8u64 {
+            if g_val[k] != 0.0f32 {
+                let cx = corr_xa[k]
+                let cy = corr_ya[k]
+                let cz = corr_za[k]
+                if std.f32.is_finite(cx) && std.f32.is_finite(cy) && std.f32.is_finite(cz) {
+                    let au = g_ai[k].to_u64()
+                    let bu = g_bi[k].to_u64()
+                    let wa = g_wa[k]
+                    let wb = g_wb[k]
+                    if au < p_len && wa > 0.0f32 {
+                        let nx_a = px[au] - cx * wa
+                        let ny_a = py[au] - cy * wa
+                        let nz_a = pz[au] - cz * wa
+                        if std.f32.is_finite(nx_a) && std.f32.is_finite(ny_a) && std.f32.is_finite(nz_a) {
+                            px[au] = nx_a; py[au] = ny_a; pz[au] = nz_a
+                        }
+                    }
+                    if bu < p_len && wb > 0.0f32 {
+                        let nx_b = px[bu] + cx * wb
+                        let ny_b = py[bu] + cy * wb
+                        let nz_b = pz[bu] + cz * wb
+                        if std.f32.is_finite(nx_b) && std.f32.is_finite(ny_b) && std.f32.is_finite(nz_b) {
+                            px[bu] = nx_b; py[bu] = ny_b; pz[bu] = nz_b
+                        }
+                    }
+                    if solved < 0xFFFFFFFFFFFFFFFFu64 {
+                        solved = solved + 1u64
+                    }
+                }
+            }
+        }
+        ci = ci + 8u64
+    }
+    // Scalar tail.
+    while ci < end_i && ci < c_len {
+        let au = ca[ci].to_u64()
+        let bu = cb[ci].to_u64()
+        if au < p_len && bu < p_len && au != bu {
+            let wa = inv_mass[au]
+            let wb = inv_mass[bu]
+            let rest_l = c_rest[ci]
+            let comp = c_comp[ci]
+            let lam = c_lam[ci]
+            if std.f32.is_finite(wa) && std.f32.is_finite(wb) && wa >= 0.0f32 && wb >= 0.0f32
+                && wa + wb > 0.0f32 && std.f32.is_finite(rest_l) && rest_l >= 0.0f32
+                && std.f32.is_finite(comp) && std.f32.is_finite(lam)
+            {
+                let ax = px[au]; let ay = py[au]; let az = pz[au]
+                let bx = px[bu]; let by = py[bu]; let bz = pz[bu]
+                let dx = bx - ax; let dy = by - ay; let dz = bz - az
+                let d2 = dx * dx + dy * dy + dz * dz
+                if std.f32.is_finite(d2) && (d2 > 1e-12f32 || rest_l > 1e-6f32) {
+                    let dist = if d2 > 1e-12f32 { std.f32.sqrt(d2) } else { 0.0f32 }
+                    let nx = if d2 > 1e-12f32 { dx / dist } else { 1.0f32 }
+                    let ny = if d2 > 1e-12f32 { dy / dist } else { 0.0f32 }
+                    let nz = if d2 > 1e-12f32 { dz / dist } else { 0.0f32 }
+                    let alpha_t = if comp > 0.0f32 { comp * inv_dt2 } else { 0.0f32 }
+                    let denom = wa + wb + alpha_t
+                    if std.f32.is_finite(denom) && denom > 1e-12f32 {
+                        let dlam = (-(dist - rest_l) - alpha_t * lam) / denom
+                        let new_lam = lam + dlam
+                        if std.f32.is_finite(dlam) && std.f32.is_finite(new_lam) {
+                            let cx = nx * dlam; let cy = ny * dlam; let cz = nz * dlam
+                            if std.f32.is_finite(cx) && std.f32.is_finite(cy) && std.f32.is_finite(cz) {
+                                if wa > 0.0f32 {
+                                    let nxa = ax - cx * wa; let nya = ay - cy * wa; let nza = az - cz * wa
+                                    if std.f32.is_finite(nxa) && std.f32.is_finite(nya) && std.f32.is_finite(nza) {
+                                        px[au] = nxa; py[au] = nya; pz[au] = nza
+                                    }
+                                }
+                                if wb > 0.0f32 {
+                                    let nxb = bx + cx * wb; let nyb = by + cy * wb; let nzb = bz + cz * wb
+                                    if std.f32.is_finite(nxb) && std.f32.is_finite(nyb) && std.f32.is_finite(nzb) {
+                                        px[bu] = nxb; py[bu] = nyb; pz[bu] = nzb
+                                    }
+                                }
+                                c_lam[ci] = new_lam
+                                if solved < 0xFFFFFFFFFFFFFFFFu64 {
+                                    solved = solved + 1u64
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ci = ci + 1u64
+    }
+    solved
+}
+
+priv fn cloth_xpbd_solve_dihedral_bend(
+    mut px: [f32],
+    mut py: [f32],
+    mut pz: [f32],
+    inv_mass: [f32],
+    quads: [ClothBendQuad3D],
+    mut lambdas: [f32],
+    compliance_override: f32,
+    inv_dt2: f32,
+) {
+    let p_len = std.num.min(px.len(), std.num.min(py.len(), std.num.min(pz.len(), inv_mass.len())))
+    let q_len = std.num.min(quads.len(), lambdas.len())
+    if p_len == 0u64 || !std.f32.is_finite(inv_dt2) || inv_dt2 < 0.0f32 { return }
+    for qi in 0..q_len {
+        let q = quads[qi]
+        let i0 = q.i0.to_u64(); let i1 = q.i1.to_u64()
+        let i2 = q.i2.to_u64(); let i3 = q.i3.to_u64()
+        if i0 >= p_len || i1 >= p_len || i2 >= p_len || i3 >= p_len { continue }
+        let w0 = inv_mass[i0]; let w1 = inv_mass[i1]
+        let w2 = inv_mass[i2]; let w3 = inv_mass[i3]
+        if w0 + w1 + w2 + w3 <= 0.0f32 { continue }
+        let p0 = math.Vec3.new(px[i0], py[i0], pz[i0])
+        let p1 = math.Vec3.new(px[i1], py[i1], pz[i1]).sub(p0)
+        let p2 = math.Vec3.new(px[i2], py[i2], pz[i2]).sub(p0)
+        let p3 = math.Vec3.new(px[i3], py[i3], pz[i3]).sub(p0)
+        let c1 = p1.cross(p2)
+        let c2 = p1.cross(p3)
+        let l1 = c1.length()
+        let l2 = c2.length()
+        if !std.f32.is_finite(l1) || !std.f32.is_finite(l2) || l1 <= 1e-6f32 || l2 <= 1e-6f32 { continue }
+        let n1 = c1.scale(1.0f32 / l1)
+        let n2 = c2.scale(1.0f32 / l2)
+        let d = std.f32.clamp(n1.dot(n2), -1.0f32, 1.0f32)
+        let sin_sq = std.f32.max(0.0f32, 1.0f32 - d * d)
+        if sin_sq <= 1e-6f32 { continue }
+        let q2 = p1.cross(n2).add(n1.cross(p1).scale(d)).scale(1.0f32 / l1)
+        let q3 = p1.cross(n1).add(n2.cross(p1).scale(d)).scale(1.0f32 / l2)
+        let q1 = p2.cross(n2).add(n1.cross(p2).scale(d)).scale(-1.0f32 / l1).sub(p3.cross(n1).add(n2.cross(p3).scale(d)).scale(1.0f32 / l2))
+        let q0 = q1.add(q2).add(q3).neg()
+        let sum_w = w0 * q0.length_sq() + w1 * q1.length_sq() + w2 * q2.length_sq() + w3 * q3.length_sq()
+        if !std.f32.is_finite(sum_w) || sum_w <= 1e-10f32 { continue }
+        let comp = if compliance_override >= 0.0f32 { compliance_override } else { std.f32.max(q.compliance, 0.0f32) }
+        let alpha_t = comp * inv_dt2
+        let denom = sum_w + alpha_t * sin_sq
+        if !std.f32.is_finite(denom) || denom <= 1e-10f32 { continue }
+        let err = std.f32.acos(d) - q.rest_angle
+        let s = -std.f32.sqrt(sin_sq) * (err + alpha_t * lambdas[qi]) / denom
+        if !std.f32.is_finite(s) { continue }
+        lambdas[qi] = lambdas[qi] + s
+        if w0 > 0.0f32 {
+            let np0 = math.Vec3.new(px[i0], py[i0], pz[i0]).add(q0.scale(w0 * s))
+            if np0.is_finite() { px[i0] = np0.x; py[i0] = np0.y; pz[i0] = np0.z }
+        }
+        if w1 > 0.0f32 {
+            let np1 = math.Vec3.new(px[i1], py[i1], pz[i1]).add(q1.scale(w1 * s))
+            if np1.is_finite() { px[i1] = np1.x; py[i1] = np1.y; pz[i1] = np1.z }
+        }
+        if w2 > 0.0f32 {
+            let np2 = math.Vec3.new(px[i2], py[i2], pz[i2]).add(q2.scale(w2 * s))
+            if np2.is_finite() { px[i2] = np2.x; py[i2] = np2.y; pz[i2] = np2.z }
+        }
+        if w3 > 0.0f32 {
+            let np3 = math.Vec3.new(px[i3], py[i3], pz[i3]).add(q3.scale(w3 * s))
+            if np3.is_finite() { px[i3] = np3.x; py[i3] = np3.y; pz[i3] = np3.z }
+        }
+    }
+}
+
+priv fn cloth_build_colored_soa(
+    n_particles: u64,
+    constraints: [ClothConstraint3D],
+) -> (Vec<u32>, Vec<u32>, Vec<f32>, Vec<f32>, Vec<f32>, [u32; 16], [u32; 16]) {
+    let cn = constraints.len()
+    let used: Vec<u32> = Vec.filled(n_particles, 0u32)
+    let c_col: Vec<u8> = Vec.filled(cn, 0u8)
+    let col_cnts: [u32; 16] = [0u32; 16]
+    for i in 0..cn {
+        let a = constraints[i].a.to_u64()
+        let b = constraints[i].b.to_u64()
+        let busy = (if a < n_particles { used[a] } else { 0u32 }) | (if b < n_particles { used[b] } else { 0u32 })
+        let picked = CLOTH_OVERFLOW_COLOR
+        for col in 0..CLOTH_OVERFLOW_COLOR {
+            let bit = 1u32 << col.to_u32()
+            if (busy & bit) == 0u32 {
+                picked = col
+                break
+            }
+        }
+        if picked < CLOTH_OVERFLOW_COLOR {
+            let bit = 1u32 << picked.to_u32()
+            if a < n_particles { used[a] = used[a] | bit }
+            if b < n_particles { used[b] = used[b] | bit }
+        }
+        c_col[i] = picked.to_u8()
+        col_cnts[picked] = col_cnts[picked] + 1u32
+    }
+    let col_start: [u32; 16] = [0u32; 16]
+    let cursor: [u64; 16] = [0u64; 16]
+    let off = 0u64
+    for col in 0..CLOTH_COLOR_COUNT {
+        col_start[col] = off.to_u32()
+        cursor[col] = off
+        off = off + col_cnts[col].to_u64()
+    }
+    let ca: Vec<u32> = Vec.filled(cn, 0u32)
+    let cb: Vec<u32> = Vec.filled(cn, 0u32)
+    let c_rest: Vec<f32> = Vec.filled(cn, 0.0f32)
+    let c_comp: Vec<f32> = Vec.filled(cn, 0.0f32)
+    let c_lam: Vec<f32> = Vec.filled(cn, 0.0f32)
+    for i in 0..cn {
+        let col = c_col[i].to_u64()
+        let dst = cursor[col]
+        cursor[col] = dst + 1u64
+        ca[dst] = constraints[i].a
+        cb[dst] = constraints[i].b
+        c_rest[dst] = constraints[i].rest_len
+        c_comp[dst] = constraints[i].compliance
+    }
+    (ca, cb, c_rest, c_comp, c_lam, col_start, col_cnts)
+}
+
 // ============================================================================
 // Constructors & pin controls
 // ============================================================================
@@ -369,6 +742,37 @@ pub fn Cloth3D.grid(
         }
     }
 
+    let px: Vec<f32> = Vec.with_capacity(n)
+    let py: Vec<f32> = Vec.with_capacity(n)
+    let pz: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        px.push(pos[i].x); py.push(pos[i].y); pz.push(pos[i].z)
+    }
+    let (ca, cb, c_rest, c_comp, c_lam, color_start, color_count) = cloth_build_colored_soa(n, constraints)
+    let bend_quads: Vec<ClothBendQuad3D> = Vec.with_capacity((cols - 1u32).to_u64() * (rows - 1u32).to_u64() * 3u64)
+    let ru = rows.to_u64()
+    for r in 0..(ru - 1u64) {
+        for c in 0..(cu - 1u64) {
+            let i00 = (r * cu + c).to_u32()
+            let i10 = (r * cu + c + 1u64).to_u32()
+            let i01 = ((r + 1u64) * cu + c).to_u32()
+            let i11 = ((r + 1u64) * cu + c + 1u64).to_u32()
+            // Shared diagonal edge (i10, i01) inside each grid cell.
+            bend_quads.push(ClothBendQuad3D { i0: i10, i1: i01, i2: i00, i3: i11, rest_angle: 0.0f32, compliance: 0.0f32 })
+            // Shared horizontal edge with cell below.
+            if r + 2u64 < ru {
+                let i12 = ((r + 2u64) * cu + c).to_u32()
+                bend_quads.push(ClothBendQuad3D { i0: i01, i1: i11, i2: i10, i3: i12, rest_angle: 0.0f32, compliance: 0.0f32 })
+            }
+            // Shared vertical edge with cell to the right.
+            if c + 2u64 < cu {
+                let i20 = (r * cu + c + 2u64).to_u32()
+                bend_quads.push(ClothBendQuad3D { i0: i10, i1: i11, i2: i01, i3: i20, rest_angle: 0.0f32, compliance: 0.0f32 })
+            }
+        }
+    }
+    let bend_lambdas: Vec<f32> = Vec.filled(bend_quads.len(), 0.0f32)
+
     Cloth3D {
         pos,
         prev_pos,
@@ -384,6 +788,19 @@ pub fn Cloth3D.grid(
         cols,
         rows,
         sim_time: 0.0,
+        px,
+        py,
+        pz,
+        ca,
+        cb,
+        c_rest,
+        c_comp,
+        c_lam,
+        color_start,
+        color_count,
+        bend_quads,
+        bend_lambdas,
+        body_pins: [],
     }
 }
 
@@ -432,6 +849,13 @@ pub fn Cloth3D.rope(
         cloth_push_constraint(mut constraints, mut lambdas, pos, i, i + 2u64, bend_compliance)
     }
     if constraints.len() == 0u64 { return Cloth3D.empty() }
+    let px: Vec<f32> = Vec.with_capacity(n)
+    let py: Vec<f32> = Vec.with_capacity(n)
+    let pz: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        px.push(pos[i].x); py.push(pos[i].y); pz.push(pos[i].z)
+    }
+    let (ca, cb, c_rest, c_comp, c_lam, color_start, color_count) = cloth_build_colored_soa(n, constraints)
     Cloth3D {
         pos,
         prev_pos,
@@ -447,6 +871,19 @@ pub fn Cloth3D.rope(
         cols: segments + 1u32,
         rows: 1u32,
         sim_time: 0.0,
+        px,
+        py,
+        pz,
+        ca,
+        cb,
+        c_rest,
+        c_comp,
+        c_lam,
+        color_start,
+        color_count,
+        bend_quads: [],
+        bend_lambdas: [],
+        body_pins: [],
     }
 }
 
@@ -498,6 +935,43 @@ pub fn Cloth3D.set_particle_state(mut c: Cloth3D, idx: u64, pos: math.Vec3, vel:
     c.prev_pos[idx] = pos
     c.vel[idx] = if c.inv_mass[idx] > 0.0f32 { vel } else { math.Vec3.ZERO }
     true
+}
+
+/// Attaches a cloth particle to a rigid body's local-space offset (automatically pins the particle).
+pub fn Cloth3D.attach_pin_to_body(mut c: Cloth3D, particle_idx: u64, body: Body3DId, local_offset: math.Vec3) -> bool {
+    if particle_idx >= c.pos.len() || body.is_none() || !local_offset.is_finite() { return false }
+    let _ = c.pin(particle_idx)
+    let p_u = particle_idx.to_u32()
+    for i in 0..c.body_pins.len() {
+        if c.body_pins[i].particle == p_u {
+            c.body_pins[i] = ClothBodyPin3D { particle: p_u, body, local_offset }
+            return true
+        }
+    }
+    c.body_pins.push(ClothBodyPin3D { particle: p_u, body, local_offset })
+    true
+}
+
+pub fn Cloth3D.clear_body_pins(mut c: Cloth3D) {
+    c.body_pins.clear()
+}
+
+pub fn Cloth3D.body_pin_count(c: view Cloth3D) -> u64 {
+    c.body_pins.len()
+}
+
+/// Updates body-attached pinned cloth particles from current `PhysicsWorld3D` body transforms.
+pub fn Cloth3D.sync_body_pins(mut c: Cloth3D, pw: view PhysicsWorld3D) {
+    for i in 0..c.body_pins.len() {
+        let pin = c.body_pins[i]
+        if pin.body.is_none() || !pw.is_alive(pin.body) { continue }
+        let p = pw.position(pin.body).unwrap_or(math.Vec3.ZERO)
+        let q = pw.rotation(pin.body).unwrap_or(math.Quat.IDENTITY)
+        let wp = p.add(q.mul_vec3(pin.local_offset))
+        if wp.is_finite() {
+            let _ = c.set_pinned_pos(pin.particle.to_u64(), wp)
+        }
+    }
 }
 
 // ============================================================================
@@ -740,9 +1214,10 @@ priv fn cloth_apply_aero_wind(mut c: Cloth3D, wind: math.Vec3, drag: f32, sub_dt
     }
 }
 
-priv fn cloth_resolve_world_complex(
+priv fn cloth_resolve_world_complex_cached(
     mut c: Cloth3D,
     cw: view CollisionWorld3D,
+    complex_ids: [Collider3DId],
     solid_qf: QueryFilter3D,
     p_rad: f32,
     fric: f32,
@@ -750,36 +1225,53 @@ priv fn cloth_resolve_world_complex(
 ) {
     let pn = c.pos.len()
     let tri_reach = std.f32.max(p_rad * 4.0f32, 0.25f32)
+    let cn = complex_ids.len()
+    if cn == 0u64 { return }
     for i in 0..pn {
         if c.inv_mass[i] <= 0.0f32 || !c.pos[i].is_finite() { continue }
-        let pr = cw.point_project(c.pos[i], solid_qf)
-        if !pr.hit || !pr.point.is_finite() || !pr.normal.is_finite() { continue }
-        let nls = pr.normal.length_sq()
+        let best = PointProject3D {
+            hit: false,
+            inside: false,
+            point: c.pos[i],
+            normal: math.Vec3.Y,
+            distance: 0.0f32,
+            collider: Collider3DId.NONE,
+            surface: SurfacePropId.DEFAULT,
+            contents: CONTENTS_EMPTY,
+        }
+        let best_d2 = 1e60
+        let p64 = dv_from_v3(c.pos[i])
+        for ci in 0..cn {
+            let cid = complex_ids[ci]
+            if !cw.is_alive(cid) { continue }
+            point_project_slot(cw, c.pos[i], p64, cid.id.to_u64(), solid_qf, mut best, mut best_d2)
+        }
+        if !best.hit || !best.point.is_finite() || !best.normal.is_finite() { continue }
+        let nls = best.normal.length_sq()
         if !std.f32.is_finite(nls) || nls <= 1e-8f32 { continue }
-        let n = pr.normal.scale(1.0f32 / std.f32.sqrt(nls))
-        let is_trimesh = match cw.shape(pr.collider) {
+        let n = best.normal.scale(1.0f32 / std.f32.sqrt(nls))
+        let is_trimesh = match cw.shape(best.collider) {
             .Some(sh) => sh is .TriMesh { .. },
             .None => false,
         }
-        // Double-sided thin TriMesh normal orientation toward previous particle position (WS2-02).
         let prev_ok = c.prev_pos[i].is_finite()
-        if !pr.inside && is_trimesh && prev_ok {
-            if c.prev_pos[i].sub(pr.point).dot(n) < 0.0f32 {
+        if !best.inside && is_trimesh && prev_ok {
+            if c.prev_pos[i].sub(best.point).dot(n) < 0.0f32 {
                 n = n.neg()
             }
         }
-        let dvec = c.pos[i].sub(pr.point)
+        let dvec = c.pos[i].sub(best.point)
         let cur_side = dvec.dot(n)
-        let need_push = if pr.inside {
+        let need_push = if best.inside {
             true
         } else if is_trimesh && prev_ok {
-            let prev_side = c.prev_pos[i].sub(pr.point).dot(n)
-            cur_side < p_rad && prev_side >= -1e-4f32 && pr.distance < tri_reach
+            let prev_side = c.prev_pos[i].sub(best.point).dot(n)
+            cur_side < p_rad && prev_side >= -1e-4f32 && best.distance < tri_reach
         } else {
-            pr.distance < p_rad && cur_side >= -1e-4f32
+            best.distance < p_rad && cur_side >= -1e-4f32
         }
         if !need_push { continue }
-        let target = pr.point.add(n.scale(p_rad))
+        let target = best.point.add(n.scale(p_rad))
         if !target.is_finite() { continue }
         let eff_pen = target.sub(c.pos[i]).dot(n)
         if eff_pen <= 0.0f32 { continue }
@@ -797,6 +1289,7 @@ priv fn cloth_step_inner_ex(
     colliders: [ClothCollider3D],
     terrain_opt: Option<view TerrainField>,
     cw_opt: Option<view CollisionWorld3D>,
+    complex_ids: [Collider3DId],
     solid_qf: QueryFilter3D,
     run_complex: bool,
 ) {
@@ -829,7 +1322,9 @@ priv fn cloth_step_inner_ex(
         .Some(t) => t.is_valid(),
         .None => false,
     }
-    let use_cw = run_complex && (cw_opt is .Some(_))
+    let use_cw = run_complex && complex_ids.len() > 0u64 && (cw_opt is .Some(_))
+    let use_simd = c.px.len() >= pn && c.py.len() >= pn && c.pz.len() >= pn && c.c_lam.len() >= c.constraints.len()
+    let use_dihedral = use_simd && std.f32.is_finite(cfg.dihedral_bend_compliance) && cfg.dihedral_bend_compliance >= 0.0f32 && c.bend_quads.len() > 0u64
     let need_reproject = use_cw || colliders.len() > 1u64 || (colliders.len() > 0u64 && has_terrain)
     let eff_tr = std.f32.max(p_rad, 0.002f32)
     let tr_bias = eff_tr - p_rad
@@ -848,12 +1343,55 @@ priv fn cloth_step_inner_ex(
         cloth_apply_aero_wind(mut c, wind, drag, sub_dt)
         let _ = cloth_xpbd_predict(mut c.pos, mut c.prev_pos, mut c.vel, c.inv_mass, grav, damp_mul, sub_dt)
 
-        for lam in mut c.lambdas { lam = 0.0f32 }
-        for it in 0..iters {
-            if (it & 1u32) == 0u32 {
-                let _ = cloth_xpbd_solve_constraints(mut c.pos, c.inv_mass, c.constraints, mut c.lambdas, inv_dt2)
-            } else {
-                cloth_xpbd_solve_constraints_rev(mut c.pos, c.inv_mass, c.constraints, mut c.lambdas, inv_dt2)
+        if use_simd {
+            for i in 0..pn {
+                c.px[i] = c.pos[i].x
+                c.py[i] = c.pos[i].y
+                c.pz[i] = c.pos[i].z
+            }
+            for lam in mut c.c_lam { lam = 0.0f32 }
+            if use_dihedral {
+                for bl in mut c.bend_lambdas { bl = 0.0f32 }
+            }
+            for it in 0..iters {
+                let fwd = (it & 1u32) == 0u32
+                for ci in 0..CLOTH_OVERFLOW_COLOR {
+                    let col = if fwd { ci } else { CLOTH_OVERFLOW_COLOR - 1u64 - ci }
+                    let cnt = c.color_count[col].to_u64()
+                    if cnt > 0u64 {
+                        let _ = cloth_xpbd_solve_color_x8(
+                            mut c.px, mut c.py, mut c.pz, c.inv_mass,
+                            c.ca, c.cb, c.c_rest, c.c_comp, mut c.c_lam,
+                            c.color_start[col].to_u64(), cnt, inv_dt2,
+                        )
+                    }
+                }
+                let ov_cnt = c.color_count[CLOTH_OVERFLOW_COLOR].to_u64()
+                if ov_cnt > 0u64 {
+                    let _ = cloth_xpbd_solve_color_x8(
+                        mut c.px, mut c.py, mut c.pz, c.inv_mass,
+                        c.ca, c.cb, c.c_rest, c.c_comp, mut c.c_lam,
+                        c.color_start[CLOTH_OVERFLOW_COLOR].to_u64(), ov_cnt, inv_dt2,
+                    )
+                }
+                if use_dihedral {
+                    cloth_xpbd_solve_dihedral_bend(
+                        mut c.px, mut c.py, mut c.pz, c.inv_mass,
+                        c.bend_quads, mut c.bend_lambdas, cfg.dihedral_bend_compliance, inv_dt2,
+                    )
+                }
+            }
+            for i in 0..pn {
+                c.pos[i] = math.Vec3.new(c.px[i], c.py[i], c.pz[i])
+            }
+        } else {
+            for lam in mut c.lambdas { lam = 0.0f32 }
+            for it in 0..iters {
+                if (it & 1u32) == 0u32 {
+                    let _ = cloth_xpbd_solve_constraints(mut c.pos, c.inv_mass, c.constraints, mut c.lambdas, inv_dt2)
+                } else {
+                    cloth_xpbd_solve_constraints_rev(mut c.pos, c.inv_mass, c.constraints, mut c.lambdas, inv_dt2)
+                }
             }
         }
 
@@ -877,10 +1415,9 @@ priv fn cloth_step_inner_ex(
             }
             if use_cw {
                 if cw_opt is .Some(cw) {
-                    cloth_resolve_world_complex(mut c, cw, solid_qf, p_rad, fric, true)
+                    cloth_resolve_world_complex_cached(mut c, cw, complex_ids, solid_qf, p_rad, fric, true)
                 }
             }
-            // Final projection-only pass so friction never pushes back into earlier colliders (C06, WS2-03).
             if need_reproject {
                 if colliders.len() > 0u64 {
                     cloth_resolve_colliders(mut c, colliders, p_rad, fric, false)
@@ -899,7 +1436,7 @@ priv fn cloth_step_inner_ex(
                 }
                 if use_cw {
                     if cw_opt is .Some(cw) {
-                        cloth_resolve_world_complex(mut c, cw, solid_qf, p_rad, fric, false)
+                        cloth_resolve_world_complex_cached(mut c, cw, complex_ids, solid_qf, p_rad, fric, false)
                     }
                 }
             }
@@ -937,7 +1474,8 @@ priv fn cloth_step_inner(
     colliders: [ClothCollider3D],
     terrain_opt: Option<view TerrainField>,
 ) {
-    cloth_step_inner_ex(mut c, dt, cfg, colliders, terrain_opt, .None, QueryFilter3D.default(), false)
+    let empty_ids: [Collider3DId; 0] = []
+    cloth_step_inner_ex(mut c, dt, cfg, colliders, terrain_opt, .None, empty_ids, QueryFilter3D.default(), false)
 }
 
 priv fn cloth_step_world_inner(
@@ -947,10 +1485,11 @@ priv fn cloth_step_world_inner(
     colliders: [ClothCollider3D],
     terrain_opt: Option<view TerrainField>,
     cw: view CollisionWorld3D,
+    complex_ids: [Collider3DId],
     solid_qf: QueryFilter3D,
     run_complex: bool,
 ) {
-    cloth_step_inner_ex(mut c, dt, cfg, colliders, terrain_opt, .Some(cw), solid_qf, run_complex)
+    cloth_step_inner_ex(mut c, dt, cfg, colliders, terrain_opt, .Some(cw), complex_ids, solid_qf, run_complex)
 }
 
 /// Steps the XPBD cloth simulation with primitive colliders (zero heap allocations).

@@ -2084,17 +2084,16 @@ pub fn CollisionWorld3D.sync_to_graph3d(cw: view CollisionWorld3D, mut graph: Tr
 // CharacterState3D (`CGameMovement`) in CollisionWorld3D
 // ---------------------------------------------------------------------------
 
-/// Steps a kinematic capsule character directly in `CollisionWorld3D` with water buoyancy/drag,
-/// slippery-surface inertia (`SURF_SLIPPERY`), climbable detection, coyote/buffer jumping,
-/// and Source-style 5-plane crease/pinch + stair-lip `move_and_slide_capsule` (zero heap alloc).
-pub fn CharacterState3D.step_in_world(
+priv fn character_step_world_impl(
     mut st: CharacterState3D,
     config: CharacterConfig3D,
     inp: CharacterInput3D,
     cw: view CollisionWorld3D,
     qf: QueryFilter3D,
     raw_dt: f32,
-) -> CharacterWorldStep3D {
+    extra_jump_vel: math.Vec3,
+    mut out_push_hits: [CharacterPushHit3D],
+) -> (CharacterWorldStep3D, u64) {
     let empty_res = CharacterWorldStep3D {
         ground_collider: Collider3DId.NONE,
         ground_body: Body3DId.NONE,
@@ -2112,12 +2111,17 @@ pub fn CharacterState3D.step_in_world(
     if !st.vel.is_finite() { st.vel = math.Vec3.ZERO }
     if !std.f32.is_finite(st.coyote_timer) || st.coyote_timer < 0.0f32 { st.coyote_timer = 0.0f32 }
     if !std.f32.is_finite(st.jump_buffer) || st.jump_buffer < 0.0f32 { st.jump_buffer = 0.0f32 }
-    if !std.f32.is_finite(raw_dt) || raw_dt <= 0.0f32 { return empty_res }
+    if !std.f32.is_finite(raw_dt) || raw_dt <= 0.0f32 { return (empty_res, 0u64) }
 
+    let up_u = if config.up_axis.is_finite() && config.up_axis.length_sq() > 1e-8f32 {
+        config.up_axis.normalize_or_zero()
+    } else {
+        math.Vec3.Y
+    }
+    let up_rot = quat_from_y_to_up(up_u)
     let dt = std.f32.clamp(raw_dt, 0.0f32, 0.05f32)
     let r = if std.f32.is_finite(config.radius) && config.radius > 0.01f32 && config.radius <= 1.0e4f32 { config.radius } else { 0.35f32 }
-    let min_h = r * 2.0f32
-    let h = if std.f32.is_finite(config.height) && config.height >= min_h && config.height <= 2.0e4f32 { config.height } else { min_h }
+    let h = st.effective_height(config)
     let half_h = std.f32.max(0.0f32, h * 0.5f32 - r)
     let max_slope = if std.f32.is_finite(config.max_slope_deg) { std.f32.clamp(config.max_slope_deg, 5.0f32, 85.0f32) } else { 46.0f32 }
     let step_h = if std.f32.is_finite(config.step_height) { std.f32.clamp(config.step_height, 0.0f32, h * 0.5f32) } else { 0.35f32 }
@@ -2127,23 +2131,22 @@ pub fn CharacterState3D.step_in_world(
     let jbuf_max = if std.f32.is_finite(config.jump_buffer_time) { std.f32.clamp(config.jump_buffer_time, 0.0f32, 1.0f32) } else { 0.12f32 }
     let jump_spd = if std.f32.is_finite(config.jump_speed) { std.f32.clamp(config.jump_speed, 0.0f32, 100.0f32) } else { 8.5f32 }
 
-    let (feet_c, feet_s, _fc) = cw.point_contents_filtered(math.Vec3.new(st.pos.x, st.pos.y + r * 0.5f32, st.pos.z), qf)
-    let (eye_c, _eye_s, _ec) = cw.point_contents_filtered(math.Vec3.new(st.pos.x, st.pos.y + h - r * 0.5f32, st.pos.z), qf)
+    let (feet_c, feet_s, _fc) = cw.point_contents_filtered(st.pos.add(up_u.scale(r * 0.5f32)), qf)
+    let (eye_c, _eye_s, _ec) = cw.point_contents_filtered(st.pos.add(up_u.scale(h - r * 0.5f32)), qf)
     let sp_feet = cw.surface_prop(feet_s)
     let in_water = (feet_c & CONTENTS_WATER) != 0u32 || (sp_feet.flags & SURF_LIQUID) != 0u32
     let on_climbable = (feet_c & CONTENTS_LADDER) != 0u32 || (sp_feet.flags & SURF_CLIMBABLE) != 0u32
 
-    // Probe ground beneath capsule (solid only) to detect slippery ice before blending horizontal velocity.
     let center_offset = half_h + r
     let pre_ground_s = SurfacePropId.DEFAULT
     if st.grounded {
-        let pre_c = math.Vec3.new(st.pos.x, st.pos.y + center_offset, st.pos.z)
+        let pre_c = st.pos.add(up_u.scale(center_offset))
         if pre_c.is_finite() {
             let probe = cw.trace_hull(
                 .Capsule { radius: r, half_height: half_h },
                 pre_c,
-                math.Quat.IDENTITY,
-                math.Vec3.new(0.0f32, -0.20f32, 0.0f32),
+                up_rot,
+                up_u.scale(-0.20f32),
                 qf.with_sensors(false),
             )
             if probe.hit && !probe.start_solid { pre_ground_s = probe.surface }
@@ -2156,37 +2159,33 @@ pub fn CharacterState3D.step_in_world(
     st.coyote_timer = if was_grounded { coyote_max } else { std.f32.max(0.0f32, st.coyote_timer - dt) }
     st.jump_buffer = if inp.jump_pressed { jbuf_max } else { std.f32.max(0.0f32, st.jump_buffer - dt) }
 
-    // Overflow-safe horizontal wish_vel clamp (max_wish = 200.0 m/s, WS2-07).
+    // Decompose wish_vel and current velocity relative to arbitrary up_axis.
     let max_wish = 200.0f32
-    let wx0 = if std.f32.is_finite(inp.wish_vel.x) { std.f32.clamp(inp.wish_vel.x, -max_wish, max_wish) } else { 0.0f32 }
-    let wz0 = if std.f32.is_finite(inp.wish_vel.z) { std.f32.clamp(inp.wish_vel.z, -max_wish, max_wish) } else { 0.0f32 }
-    let wh_len_sq = wx0 * wx0 + wz0 * wz0
-    let wish_x = wx0
-    let wish_z = wz0
+    let raw_wish = if inp.wish_vel.is_finite() { inp.wish_vel } else { math.Vec3.ZERO }
+    let wish_h = raw_wish.sub(up_u.scale(raw_wish.dot(up_u)))
+    let wh_len_sq = wish_h.length_sq()
     if wh_len_sq > max_wish * max_wish && wh_len_sq > 1e-8f32 {
-        let sc = max_wish / std.f32.sqrt(wh_len_sq)
-        wish_x = wx0 * sc
-        wish_z = wz0 * sc
+        wish_h = wish_h.scale(max_wish / std.f32.sqrt(wh_len_sq))
     }
+    let v_up = st.vel.dot(up_u)
+    let v_h = st.vel.sub(up_u.scale(v_up))
+
     if in_water {
         let drag_v = std.f32.max(sp_feet.drag, 0.0f32)
         let drag_mul = std.f32.clamp(1.0f32 - std.f32.max(drag_v, 2.0f32) * dt, 0.0f32, 1.0f32)
         let accel = std.f32.clamp(4.0f32 * dt / (1.0f32 + drag_v), 0.0f32, 1.0f32)
-        st.vel.x = st.vel.x * drag_mul + wish_x * 0.7f32 * accel
-        st.vel.z = st.vel.z * drag_mul + wish_z * 0.7f32 * accel
+        v_h = v_h.scale(drag_mul).add(wish_h.scale(0.7f32 * accel))
         st.jump_buffer = 0.0f32
         if inp.jump_held {
-            st.vel.y = std.f32.min(st.vel.y + grav * 0.8f32 * dt, jump_spd * 0.6f32)
+            v_up = std.f32.min(v_up + grav * 0.8f32 * dt, jump_spd * 0.6f32)
         } else {
-            st.vel.y = std.f32.max(st.vel.y * drag_mul - grav * 0.15f32 * dt, -max_fall * 0.25f32)
+            v_up = std.f32.max(v_up * drag_mul - grav * 0.15f32 * dt, -max_fall * 0.25f32)
         }
     } else if on_slippery {
         let grip = std.f32.clamp(sp_g.friction * 12.0f32 * dt, 0.0f32, 1.0f32)
-        st.vel.x = st.vel.x + (wish_x - st.vel.x) * grip
-        st.vel.z = st.vel.z + (wish_z - st.vel.z) * grip
+        v_h = v_h.add(wish_h.sub(v_h).scale(grip))
     } else {
-        st.vel.x = wish_x
-        st.vel.z = wish_z
+        v_h = wish_h
     }
 
     let jumped = false
@@ -2194,30 +2193,39 @@ pub fn CharacterState3D.step_in_world(
         let want_jump = inp.jump_pressed || st.jump_buffer > 0.0f32
         let can_jump = was_grounded || st.coyote_timer > 0.0f32
         if want_jump && can_jump {
-            st.vel.y = jump_spd
+            v_up = jump_spd
+            if extra_jump_vel.is_finite() {
+                v_up = v_up + extra_jump_vel.dot(up_u)
+                v_h = v_h.add(extra_jump_vel.sub(up_u.scale(extra_jump_vel.dot(up_u))))
+            }
             st.coyote_timer = 0.0f32
             st.jump_buffer = 0.0f32
             jumped = true
         } else if !was_grounded {
-            let g_mult = if !inp.jump_held && st.vel.y > 0.0f32 { 1.6f32 } else { 1.0f32 }
-            st.vel.y = std.f32.max(st.vel.y - grav * g_mult * dt, -max_fall)
+            let g_mult = if !inp.jump_held && v_up > 0.0f32 { 1.6f32 } else { 1.0f32 }
+            v_up = std.f32.max(v_up - grav * g_mult * dt, -max_fall)
         } else {
-            st.vel.y = std.f32.max(st.vel.y - grav * dt * 0.25f32, -2.0f32)
+            v_up = std.f32.max(v_up - grav * dt * 0.25f32, -2.0f32)
         }
     }
+    st.vel = v_h.add(up_u.scale(v_up))
 
-    let start_c = math.Vec3.new(st.pos.x, st.pos.y + center_offset, st.pos.z)
+    let start_c = st.pos.add(up_u.scale(center_offset))
     if !start_c.is_finite() || !st.vel.is_finite() {
-        return empty_res
+        return (empty_res, 0u64)
     }
-    let mv = cw.move_and_slide_capsule(start_c, st.vel, dt, r, half_h, max_slope, step_h, qf)
-    let end_base = math.Vec3.new(mv.position.x, mv.position.y - center_offset, mv.position.z)
+    let (mv, push_n) = cw.move_and_slide_capsule_ex(
+        start_c, st.vel, dt, r, half_h, max_slope, step_h,
+        up_u, was_grounded && !jumped, config.stick_to_floor_dist, qf, mut out_push_hits,
+    )
+    let end_base = mv.position.sub(up_u.scale(center_offset))
     if end_base.is_finite() {
         st.pos = end_base
     }
     st.vel = if mv.velocity.is_finite() { mv.velocity } else { math.Vec3.ZERO }
     st.grounded = mv.grounded
     st.ground_normal = mv.ground_normal
+    st.ground_body = if mv.grounded { mv.ground_body } else { Body3DId.NONE }
     st.on_wall = mv.on_wall
     st.on_ceiling = mv.on_ceiling
     st.stepped_up = mv.stepped_up
@@ -2228,7 +2236,7 @@ pub fn CharacterState3D.step_in_world(
 
     let g_surf = if mv.grounded { mv.ground_surface } else { SurfacePropId.DEFAULT }
     let sp_final = cw.surface_prop(g_surf)
-    CharacterWorldStep3D {
+    (CharacterWorldStep3D {
         ground_collider: mv.ground_collider,
         ground_body: mv.ground_body,
         ground_surface: g_surf,
@@ -2240,7 +2248,193 @@ pub fn CharacterState3D.step_in_world(
         jumped,
         stepped_up: mv.stepped_up,
         hit_count: mv.hit_count,
+    }, push_n)
+}
+
+/// Steps a kinematic capsule character directly in `CollisionWorld3D` with water buoyancy/drag,
+/// slippery-surface inertia (`SURF_SLIPPERY`), climbable detection, coyote/buffer jumping,
+/// arbitrary `up_axis`, downhill floor-snap, and Source-style 5-plane crease/pinch + stair-lip `move_and_slide_capsule_ex`.
+pub fn CharacterState3D.step_in_world(
+    mut st: CharacterState3D,
+    config: CharacterConfig3D,
+    inp: CharacterInput3D,
+    cw: view CollisionWorld3D,
+    qf: QueryFilter3D,
+    raw_dt: f32,
+) -> CharacterWorldStep3D {
+    let dummy: [CharacterPushHit3D; 1] = [CharacterPushHit3D.NONE; 1]
+    let (res, _pn) = character_step_world_impl(mut st, config, inp, cw, qf, raw_dt, math.Vec3.ZERO, mut dummy)
+    res
+}
+
+/// Attempts to resize the character capsule (e.g. crouch/stand). Shrinking always succeeds;
+/// growing verifies headroom against solid colliders along `config.up_axis` before committing.
+pub fn CharacterState3D.try_resize_capsule(
+    mut st: CharacterState3D,
+    config: CharacterConfig3D,
+    target_height: f32,
+    cw: view CollisionWorld3D,
+    qf: QueryFilter3D,
+) -> bool {
+    let r = if std.f32.is_finite(config.radius) && config.radius > 0.01f32 && config.radius <= 1.0e4f32 { config.radius } else { 0.35f32 }
+    let min_h = r * 2.0f32
+    if !std.f32.is_finite(target_height) || target_height < min_h || target_height > 2.0e4f32 || !st.pos.is_finite() {
+        return false
     }
+    let cur_h = st.effective_height(config)
+    if target_height <= cur_h + 1e-4f32 {
+        st.current_height = target_height
+        return true
+    }
+    let up_u = if config.up_axis.is_finite() && config.up_axis.length_sq() > 1e-8f32 {
+        config.up_axis.normalize_or_zero()
+    } else {
+        math.Vec3.Y
+    }
+    let up_rot = quat_from_y_to_up(up_u)
+    let probe_r = std.f32.max(r - 0.002f32, 0.005f32)
+    let t_hh = std.f32.max(0.0f32, target_height * 0.5f32 - probe_r)
+    let probe_c = st.pos.add(up_u.scale(target_height * 0.5f32))
+    let hits: [ShapeContact3D; 1] = [ShapeContact3D {
+        hit: false, collider: Collider3DId.NONE, body: Body3DId.NONE,
+        surface: SurfacePropId.DEFAULT, contents: CONTENTS_EMPTY,
+        tri_index: 0u32, penetration: 0.0f32, point: math.Vec3.ZERO, normal: math.Vec3.Y,
+    }; 1]
+    let n_hits = cw.collide_shape_all_into(
+        .Capsule { radius: probe_r, half_height: t_hh },
+        probe_c,
+        up_rot,
+        qf.with_sensors(false),
+        mut hits,
+    )
+    if n_hits > 0u64 {
+        return false
+    }
+    st.current_height = target_height
+    true
+}
+
+/// `CharacterVirtual`-grade step coupled with `PhysicsWorld3D`: inherits moving-platform
+/// linear/angular velocity & yaw delta, sweeps platform carry safely, applies mass-clamped
+/// push impulses to dynamic rigid bodies, and transfers standing weight downward.
+pub fn CharacterState3D.step_in_physics_world(
+    mut st: CharacterState3D,
+    config: CharacterConfig3D,
+    inp: CharacterInput3D,
+    mut pw: PhysicsWorld3D,
+    cw: view CollisionWorld3D,
+    qf: QueryFilter3D,
+    raw_dt: f32,
+) -> CharacterWorldStep3D {
+    let dt = if std.f32.is_finite(raw_dt) && raw_dt > 0.0f32 { std.f32.clamp(raw_dt, 0.0f32, 0.05f32) } else { 0.0f32 }
+    let up_u = if config.up_axis.is_finite() && config.up_axis.length_sq() > 1e-8f32 {
+        config.up_axis.normalize_or_zero()
+    } else {
+        math.Vec3.Y
+    }
+    let up_rot = quat_from_y_to_up(up_u)
+    let r = if std.f32.is_finite(config.radius) && config.radius > 0.01f32 && config.radius <= 1.0e4f32 { config.radius } else { 0.35f32 }
+    let h = st.effective_height(config)
+    let half_h = std.f32.max(0.0f32, h * 0.5f32 - r)
+    let center_offset = half_h + r
+
+    // 1. Moving platform carry & velocity inheritance before stepping.
+    st.platform_vel = math.Vec3.ZERO
+    st.platform_ang_vel = math.Vec3.ZERO
+    st.platform_yaw_delta = 0.0f32
+    if dt > 0.0f32 && st.grounded && !st.ground_body.is_none() && pw.is_alive(st.ground_body) {
+        let p_pos = pw.position(st.ground_body).unwrap_or(st.pos)
+        let p_vel = pw.velocity(st.ground_body).unwrap_or(math.Vec3.ZERO)
+        let p_w = pw.angular_velocity(st.ground_body).unwrap_or(math.Vec3.ZERO)
+        let rel = st.pos.sub(p_pos)
+        let v_plat = p_vel.add(p_w.cross(rel))
+        if v_plat.is_finite() && p_w.is_finite() {
+            st.platform_vel = v_plat
+            st.platform_ang_vel = p_w
+            st.platform_yaw_delta = p_w.dot(up_u) * dt
+            let carry = v_plat.scale(dt)
+            if carry.length_sq() > 1e-10f32 {
+                let cap: SubShape3D = .Capsule { radius: r, half_height: half_h }
+                let start_c = st.pos.add(up_u.scale(center_offset))
+                let carry_qf = qf.with_sensors(false).with_ignore_body(st.ground_body)
+                let ctr = cw.trace_hull(cap, start_c, up_rot, carry, carry_qf)
+                if !ctr.hit {
+                    st.pos = st.pos.add(carry)
+                } else if !ctr.start_solid {
+                    st.pos = ctr.end_pos.add(ctr.normal.scale(0.002f32)).sub(up_u.scale(center_offset))
+                }
+            }
+        }
+    }
+
+    let push_hits: [CharacterPushHit3D; 8] = [CharacterPushHit3D.NONE; 8]
+    let extra_jv = st.platform_vel
+    let (res, push_n) = character_step_world_impl(mut st, config, inp, cw, qf, raw_dt, extra_jv, mut push_hits)
+
+    // 2. Mass-clamped dynamic rigid-body pushing & standing weight.
+    if dt > 0.0f32 {
+        let m_char = if std.f32.is_finite(config.mass) && config.mass > 0.1f32 { config.mass } else { 75.0f32 }
+        let max_j = if std.f32.is_finite(config.max_push_strength) && config.max_push_strength > 0.0f32 {
+            config.max_push_strength * dt
+        } else {
+            0.0f32
+        }
+        let wish_push = if inp.wish_vel.is_finite() { inp.wish_vel } else { math.Vec3.ZERO }
+        if max_j > 0.0f32 {
+            for hi in 0..push_n {
+                let ph = push_hits[hi]
+                if ph.body.is_none() || !pw.is_alive(ph.body) { continue }
+                let bi = ph.body.id.to_u64()
+                if bi >= pw.bodies.len() || pw.bodies[bi].kind != .Dynamic || pw.bodies[bi].inv_mass <= 0.0f32 { continue }
+                let push_dir = ph.normal.neg()
+                let v_rel = wish_push.sub(pw.bodies[bi].vel).dot(push_dir)
+                if v_rel > 0.01f32 {
+                    let m_body = 1.0f32 / pw.bodies[bi].inv_mass
+                    let j_raw = v_rel * (m_char * m_body / (m_char + m_body))
+                    let j = std.f32.clamp(j_raw, 0.0f32, max_j)
+                    if j > 1e-5f32 && push_dir.is_finite() {
+                        pw.wake_body(ph.body)
+                        pw.apply_impulse_at_point(ph.body, push_dir.scale(j), ph.point)
+                    }
+                }
+            }
+            if st.grounded && !res.ground_body.is_none() && pw.is_alive(res.ground_body) {
+                let gbi = res.ground_body.id.to_u64()
+                if gbi < pw.bodies.len() && pw.bodies[gbi].kind == .Dynamic && pw.bodies[gbi].inv_mass > 0.0f32 {
+                    let g_val = if std.f32.is_finite(config.gravity) && config.gravity > 0.0f32 { config.gravity } else { 9.81f32 }
+                    let w_j = std.f32.clamp(m_char * g_val * dt, 0.0f32, max_j)
+                    if w_j > 1e-5f32 {
+                        pw.wake_body(res.ground_body)
+                        pw.apply_impulse_at_point(res.ground_body, up_u.scale(-w_j), st.pos)
+                    }
+                }
+            }
+        }
+    }
+    res
+}
+
+/// Syncs an optional kinematic inner-body proxy in `pw` to the character capsule pose and velocity.
+pub fn CharacterState3D.sync_inner_body(
+    st: CharacterState3D,
+    config: CharacterConfig3D,
+    mut pw: PhysicsWorld3D,
+    inner_body: Body3DId,
+) -> bool {
+    if inner_body.is_none() || !pw.is_alive(inner_body) || !st.pos.is_finite() || !st.vel.is_finite() {
+        return false
+    }
+    let up_u = if config.up_axis.is_finite() && config.up_axis.length_sq() > 1e-8f32 {
+        config.up_axis.normalize_or_zero()
+    } else {
+        math.Vec3.Y
+    }
+    let up_rot = quat_from_y_to_up(up_u)
+    let h = st.effective_height(config)
+    pw.set_position(inner_body, st.pos.add(up_u.scale(h * 0.5f32)))
+    pw.set_rotation(inner_body, up_rot)
+    pw.set_velocity(inner_body, st.vel)
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -2470,6 +2664,79 @@ priv fn quat_is_near_identity(q: math.Quat) -> bool {
     (nq.x * nq.x + nq.y * nq.y + nq.z * nq.z) < 1e-8f32
 }
 
+priv fn extract_cloth_colliders_ex_into(
+    cw: view CollisionWorld3D,
+    q_min: math.Vec3,
+    q_max: math.Vec3,
+    qf: QueryFilter3D,
+    mut out_prims: [ClothCollider3D],
+    mut out_prim_bodies: [Body3DId],
+    mut out_complex_ids: [Collider3DId],
+) -> (u64, Heightfield3DId, u64) {
+    let solid_qf = qf.with_sensors(false)
+    let ids: [Collider3DId; 64] = [Collider3DId.NONE; 64]
+    let n = cw.overlap_aabb_into(q_min, q_max, solid_qf, mut ids)
+    let out_n = 0u64
+    let complex_n = 0u64
+    let hf_id = Heightfield3DId.NONE
+    for i in 0..n {
+        if i >= 64u64 { break }
+        let cid = ids[i]
+        if !cw.is_alive(cid) { continue }
+        let s = cw.slots[cid.id.to_u64()]
+        if s.filter.is_sensor() || s.filter.is_disabled() { continue }
+        match s.shape {
+            .Sphere { radius } => {
+                if out_n < out_prims.len() {
+                    out_prims[out_n] = .Sphere { center: s.pos, radius }
+                    if out_n < out_prim_bodies.len() { out_prim_bodies[out_n] = s.owner_body }
+                    out_n = out_n + 1u64
+                } else if complex_n < out_complex_ids.len() {
+                    out_complex_ids[complex_n] = cid
+                    complex_n = complex_n + 1u64
+                }
+            },
+            .Capsule { radius, half_height } => {
+                let ay = s.rot.normalize_or_identity().mul_vec3(math.Vec3.Y)
+                if std.f32.abs(ay.y) > 0.9999f32 && radius > 0.001f32 && out_n < out_prims.len() {
+                    let base = math.Vec3.new(s.pos.x, s.pos.y - (half_height + radius), s.pos.z)
+                    out_prims[out_n] = .Capsule { capsule: Capsule3D.new(base, (half_height + radius) * 2.0f32, radius) }
+                    if out_n < out_prim_bodies.len() { out_prim_bodies[out_n] = s.owner_body }
+                    out_n = out_n + 1u64
+                } else if complex_n < out_complex_ids.len() {
+                    out_complex_ids[complex_n] = cid
+                    complex_n = complex_n + 1u64
+                }
+            },
+            .Box { half_extents } => {
+                if quat_is_near_identity(s.rot) && out_n < out_prims.len() {
+                    out_prims[out_n] = .Aabb { bounds: math.Aabb.new(s.pos.sub(half_extents), s.pos.add(half_extents)) }
+                    if out_n < out_prim_bodies.len() { out_prim_bodies[out_n] = s.owner_body }
+                    out_n = out_n + 1u64
+                } else if complex_n < out_complex_ids.len() {
+                    out_complex_ids[complex_n] = cid
+                    complex_n = complex_n + 1u64
+                }
+            },
+            .Heightfield { field } => {
+                if hf_id.is_none() && quat_is_near_identity(s.rot) && s.pos.length_sq() < 1e-6f32 && cw.is_heightfield_valid(field) {
+                    hf_id = field
+                } else if complex_n < out_complex_ids.len() {
+                    out_complex_ids[complex_n] = cid
+                    complex_n = complex_n + 1u64
+                }
+            },
+            _ => {
+                if complex_n < out_complex_ids.len() {
+                    out_complex_ids[complex_n] = cid
+                    complex_n = complex_n + 1u64
+                }
+            },
+        }
+    }
+    (out_n, hf_id, complex_n)
+}
+
 /// Extracts overlapping solid primitive colliders from `CollisionWorld3D` into `out` (zero heap alloc).
 /// Returns `(primitive_count, first_unrotated_heightfield_id, has_complex_or_rotated)`.
 pub fn CollisionWorld3D.extract_cloth_colliders_into(
@@ -2479,62 +2746,14 @@ pub fn CollisionWorld3D.extract_cloth_colliders_into(
     qf: QueryFilter3D,
     mut out: [ClothCollider3D],
 ) -> (u64, Heightfield3DId, bool) {
-    let solid_qf = qf.with_sensors(false)
-    let ids: [Collider3DId; 64] = [Collider3DId.NONE; 64]
-    let n = cw.overlap_aabb_into(q_min, q_max, solid_qf, mut ids)
-    let out_n = 0u64
-    let hf_id = Heightfield3DId.NONE
-    let has_complex = n >= 64u64
-    for i in 0..n {
-        if i >= 64u64 { break }
-        let cid = ids[i]
-        if !cw.is_alive(cid) { continue }
-        let s = cw.slots[cid.id.to_u64()]
-        if s.filter.is_sensor() || s.filter.is_disabled() { continue }
-        match s.shape {
-            .Sphere { radius } => {
-                if out_n < out.len() {
-                    out[out_n] = .Sphere { center: s.pos, radius }
-                    out_n = out_n + 1u64
-                } else {
-                    has_complex = true
-                }
-            },
-            .Capsule { radius, half_height } => {
-                let ay = s.rot.normalize_or_identity().mul_vec3(math.Vec3.Y)
-                if std.f32.abs(ay.y) > 0.9999f32 && radius > 0.001f32 && out_n < out.len() {
-                    let base = math.Vec3.new(s.pos.x, s.pos.y - (half_height + radius), s.pos.z)
-                    out[out_n] = .Capsule { capsule: Capsule3D.new(base, (half_height + radius) * 2.0f32, radius) }
-                    out_n = out_n + 1u64
-                } else {
-                    has_complex = true
-                }
-            },
-            .Box { half_extents } => {
-                if quat_is_near_identity(s.rot) && out_n < out.len() {
-                    out[out_n] = .Aabb { bounds: math.Aabb.new(s.pos.sub(half_extents), s.pos.add(half_extents)) }
-                    out_n = out_n + 1u64
-                } else {
-                    has_complex = true
-                }
-            },
-            .Heightfield { field } => {
-                if hf_id.is_none() && quat_is_near_identity(s.rot) && s.pos.length_sq() < 1e-6f32 && cw.is_heightfield_valid(field) {
-                    hf_id = field
-                } else {
-                    has_complex = true
-                }
-            },
-            _ => {
-                has_complex = true
-            },
-        }
-    }
-    (out_n, hf_id, has_complex)
+    let dummy_b: [Body3DId; 1] = [Body3DId.NONE; 1]
+    let dummy_c: [Collider3DId; 1] = [Collider3DId.NONE; 1]
+    let (out_n, hf_id, complex_n) = extract_cloth_colliders_ex_into(cw, q_min, q_max, qf, mut out, mut dummy_b, mut dummy_c)
+    (out_n, hf_id, complex_n > 0u64)
 }
 
 /// Steps XPBD cloth directly against overlapping `CollisionWorld3D` colliders (zero heap alloc).
-/// Complex/rotated colliders are solved inside each XPBD substep with Coulomb friction and reprojection.
+/// Overlapping complex/rotated colliders are cached once per frame (zero full-world scans per substep).
 pub fn Cloth3D.step_in_world(
     mut c: Cloth3D,
     dt: f32,
@@ -2564,11 +2783,155 @@ pub fn Cloth3D.step_in_world(
     let q_max = math.Vec3.new(bb.max.x + pad, bb.max.y + pad, bb.max.z + pad)
     let solid_qf = qf.with_sensors(false)
     let col_buf: [ClothCollider3D; 32] = [.Sphere { center: math.Vec3.ZERO, radius: 0.0f32 }; 32]
-    let (col_n, hf_id, has_complex) = cw.extract_cloth_colliders_into(q_min, q_max, solid_qf, mut col_buf)
+    let prim_bodies: [Body3DId; 32] = [Body3DId.NONE; 32]
+    let complex_ids: [Collider3DId; 32] = [Collider3DId.NONE; 32]
+    let (col_n, hf_id, complex_n) = extract_cloth_colliders_ex_into(cw, q_min, q_max, solid_qf, mut col_buf, mut prim_bodies, mut complex_ids)
     if !hf_id.is_none() && cw.is_heightfield_valid(hf_id) {
-        cloth_step_world_inner(mut c, dt, config, col_buf[0..col_n], .Some(cw.heightfields[hf_id.id.to_u64()].field), cw, solid_qf, has_complex)
+        cloth_step_world_inner(mut c, dt, config, col_buf[0..col_n], .Some(cw.heightfields[hf_id.id.to_u64()].field), cw, complex_ids[0..complex_n], solid_qf, complex_n > 0u64)
     } else {
-        cloth_step_world_inner(mut c, dt, config, col_buf[0..col_n], .None, cw, solid_qf, has_complex)
+        cloth_step_world_inner(mut c, dt, config, col_buf[0..col_n], .None, cw, complex_ids[0..complex_n], solid_qf, complex_n > 0u64)
+    }
+}
+
+/// Two-way coupled XPBD cloth step: syncs body-attached pins from `pw`, steps colored 8-wide SIMD
+/// cloth against cached `cw` colliders, and applies clamped collision + pin-tension impulses onto
+/// owning `.Dynamic` rigid bodies in `pw` (zero heap allocations).
+pub fn Cloth3D.step_in_physics_world(
+    mut c: Cloth3D,
+    dt: f32,
+    config: ClothConfig3D,
+    mut pw: PhysicsWorld3D,
+    cw: view CollisionWorld3D,
+    qf: QueryFilter3D,
+    particle_mass: f32,
+) {
+    if !std.f32.is_finite(dt) || dt < 1e-6f32 { return }
+    let pn = c.pos.len()
+    if pn == 0u64 { return }
+    c.sync_body_pins(pw)
+    let .Some(bb) = c.aabb() else { return }
+    let safe_dt = std.f32.min(dt, 0.05f32)
+    let p_rad = if std.f32.is_finite(config.particle_radius) && config.particle_radius >= 0.0f32 {
+        std.f32.min(config.particle_radius, 10.0f32)
+    } else {
+        0.02f32
+    }
+    let pm = if std.f32.is_finite(particle_mass) && particle_mass > 1e-4f32 {
+        std.f32.clamp(particle_mass, 1e-4f32, 100.0f32)
+    } else {
+        0.05f32
+    }
+    let pad = std.f32.clamp(std.f32.max(p_rad, 0.05f32) + 0.5f32, 0.5f32, 8.0f32)
+    let q_min = math.Vec3.new(bb.min.x - pad, bb.min.y - pad, bb.min.z - pad)
+    let q_max = math.Vec3.new(bb.max.x + pad, bb.max.y + pad, bb.max.z + pad)
+    let solid_qf = qf.with_sensors(false)
+    let col_buf: [ClothCollider3D; 32] = [.Sphere { center: math.Vec3.ZERO, radius: 0.0f32 }; 32]
+    let prim_bodies: [Body3DId; 32] = [Body3DId.NONE; 32]
+    let complex_ids: [Collider3DId; 32] = [Collider3DId.NONE; 32]
+    let (col_n, hf_id, complex_n) = extract_cloth_colliders_ex_into(cw, q_min, q_max, solid_qf, mut col_buf, mut prim_bodies, mut complex_ids)
+    let empty_cols: [ClothCollider3D; 0] = []
+    let empty_cids: [Collider3DId; 0] = []
+    // Step constraints without collider resolve first so we can attribute impulse feedback per collider owner.
+    if !hf_id.is_none() && cw.is_heightfield_valid(hf_id) {
+        cloth_step_world_inner(mut c, dt, config, empty_cols, .Some(cw.heightfields[hf_id.id.to_u64()].field), cw, empty_cids, solid_qf, false)
+    } else {
+        cloth_step_world_inner(mut c, dt, config, empty_cols, .None, cw, empty_cids, solid_qf, false)
+    }
+    let inv_dt = 1.0f32 / safe_dt
+    let max_imp = pm * 20.0f32
+    for i in 0..pn {
+        if c.inv_mass[i] <= 0.0f32 || !c.pos[i].is_finite() { continue }
+        let p0 = c.pos[i]
+        for ci in 0..col_n {
+            let (hit, np, norm, pen) = cloth_project_collider_one(c.pos[i], col_buf[ci], p_rad)
+            if !hit || !np.is_finite() { continue }
+            c.pos[i] = np
+            let bid = prim_bodies[ci]
+            if !bid.is_none() && pw.is_alive(bid) {
+                let bi = bid.id.to_u64()
+                if bi < pw.bodies.len() && pw.bodies[bi].kind == .Dynamic {
+                    let vn = c.vel[i].sub(pw.bodies[bi].vel).dot(norm)
+                    let push_j = std.f32.clamp(pm * (std.f32.max(0.0f32, -vn) + pen * inv_dt * 0.25f32), 0.0f32, max_imp)
+                    if push_j > 1e-6f32 {
+                        pw.wake_body(bid)
+                        pw.apply_impulse_at_point(bid, norm.scale(-push_j), p0)
+                    }
+                    let cvn = c.vel[i].dot(norm)
+                    if cvn < 0.0f32 {
+                        c.vel[i] = c.vel[i].sub(norm.scale(cvn))
+                    }
+                }
+            }
+        }
+        if complex_n > 0u64 {
+            let best = PointProject3D {
+                hit: false, inside: false, point: c.pos[i], normal: math.Vec3.Y,
+                distance: 0.0f32, collider: Collider3DId.NONE, surface: SurfacePropId.DEFAULT, contents: CONTENTS_EMPTY,
+            }
+            let best_d2 = 1e60
+            let p64 = dv_from_v3(c.pos[i])
+            for ci in 0..complex_n {
+                let cid = complex_ids[ci]
+                if !cw.is_alive(cid) { continue }
+                point_project_slot(cw, c.pos[i], p64, cid.id.to_u64(), solid_qf, mut best, mut best_d2)
+            }
+            if best.hit && best.point.is_finite() && best.normal.is_finite() && (best.inside || best.distance < p_rad) {
+                let n = cloth_safe_normalize(best.normal, math.Vec3.Y)
+                let target = best.point.add(n.scale(p_rad))
+                if target.is_finite() {
+                    let pen = std.f32.max(0.0f32, target.sub(c.pos[i]).dot(n))
+                    c.pos[i] = target
+                    let owner_b = if cw.is_alive(best.collider) { cw.slots[best.collider.id.to_u64()].owner_body } else { Body3DId.NONE }
+                    if !owner_b.is_none() && pw.is_alive(owner_b) {
+                        let bi = owner_b.id.to_u64()
+                        if bi < pw.bodies.len() && pw.bodies[bi].kind == .Dynamic {
+                            let vn = c.vel[i].sub(pw.bodies[bi].vel).dot(n)
+                            let push_j = std.f32.clamp(pm * (std.f32.max(0.0f32, -vn) + pen * inv_dt * 0.25f32), 0.0f32, max_imp)
+                            if push_j > 1e-6f32 {
+                                pw.wake_body(owner_b)
+                                pw.apply_impulse_at_point(owner_b, n.scale(-push_j), best.point)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Tension pull from body-attached pins back onto dynamic owning bodies.
+    for pi in 0..c.body_pins.len() {
+        let pin = c.body_pins[pi]
+        if pin.body.is_none() || !pw.is_alive(pin.body) { continue }
+        let bi = pin.body.id.to_u64()
+        if bi >= pw.bodies.len() || pw.bodies[bi].kind != .Dynamic { continue }
+        let p_idx = pin.particle.to_u64()
+        if p_idx >= pn { continue }
+        let anchor = c.pos[p_idx]
+        let pull = math.Vec3.ZERO
+        for ci in 0..c.constraints.len() {
+            let cs = c.constraints[ci]
+            let other = if cs.a.to_u64() == p_idx {
+                cs.b.to_u64()
+            } else if cs.b.to_u64() == p_idx {
+                cs.a.to_u64()
+            } else {
+                pn
+            }
+            if other < pn {
+                let d = c.pos[other].sub(anchor)
+                let l = d.length()
+                if std.f32.is_finite(l) && l > cs.rest_len + 1e-4f32 {
+                    let stretch = l - cs.rest_len
+                    pull = pull.add(d.scale(stretch / l))
+                }
+            }
+        }
+        let j_pull = pull.scale(pm * 20.0f32 * safe_dt)
+        let jl = j_pull.length()
+        if std.f32.is_finite(jl) && jl > 1e-6f32 {
+            let clamped = if jl > max_imp { j_pull.scale(max_imp / jl) } else { j_pull }
+            pw.wake_body(pin.body)
+            pw.apply_impulse_at_point(pin.body, clamped, anchor)
+        }
     }
 }
 
