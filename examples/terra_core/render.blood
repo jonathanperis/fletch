@@ -376,18 +376,65 @@ pub fn TerraAssets.destroy(move a: TerraAssets) needs { fletch.Draw } {
     let _ = fletch.unload_texture(a.dust_tex)
 }
 
+priv fn make_alpine_v2_terrain_tex() -> image.Image {
+    let sz: u32 = 128u32
+    let raw = fletch.gen_image_perlin_noise(sz, sz, 0.16f32, 3.5f32, 7.0f32, 113u32)
+    let detail = fletch.gen_image_perlin_noise(sz, sz, 0.52f32, 2.0f32, 2.5f32, 307u32)
+    let pixels: Vec<u8> = Vec.filled(raw.pixels.len(), 255u8)
+    for py in 0..sz {
+        for px in 0..sz {
+            let off = (py.to_u64() * sz.to_u64() + px.to_u64()) * 4u64
+            let n0 = raw.pixels[off].to_f32() / 255.0f32
+            let n1 = detail.pixels[off].to_f32() / 255.0f32
+            let h = n0 * 0.68f32 + n1 * 0.32f32
+            let r = 62.0f32 + h * 54.0f32
+            let g = 104.0f32 + h * 68.0f32
+            let b = 52.0f32 + h * 34.0f32
+            if h > 0.64f32 {
+                let t = std.f32.clamp((h - 0.64f32) / 0.24f32, 0.0f32, 1.0f32)
+                r = r * (1.0f32 - t) + 124.0f32 * t
+                g = g * (1.0f32 - t) + 122.0f32 * t
+                b = b * (1.0f32 - t) + 116.0f32 * t
+            }
+            pixels[off] = std.f32.clamp(r, 0.0f32, 255.0f32).to_u8()
+            pixels[off + 1u64] = std.f32.clamp(g, 0.0f32, 255.0f32).to_u8()
+            pixels[off + 2u64] = std.f32.clamp(b, 0.0f32, 255.0f32).to_u8()
+            pixels[off + 3u64] = 255u8
+        }
+    }
+    image.Image { w: raw.w, h: raw.h, pixels }
+}
+
 priv fn draw_terra_geometry(
     w: view TerraWorld,
     mut a: TerraAssets,
     cam: fletch.Camera3D,
     in_shadow_pass: bool,
+    v2_style: bool,
+    terrain_override: fletch.TextureId,
 ) needs { fletch.Draw3D } {
+    let t_tex = if !terrain_override.is_none() { terrain_override } else { a.terrain_tex }
+    let t_mat = if v2_style {
+        fletch.Material3D {
+            albedo: fletch.WHITE,
+            metallic: 0.02f32,
+            roughness: 0.88f32,
+            specular: 0.20f32,
+            emissive: fletch.BLANK,
+            emissive_strength: 0.0f32,
+        }
+    } else {
+        a.terrain_mat
+    }
     // 1. Frustum-culled terrain chunks (skip material flushes during depth-only shadow pass, R10).
-    if !in_shadow_pass { fletch.set_material_3d(a.terrain_mat) }
+    if !in_shadow_pass {
+        if v2_style { fletch.set_material_ext_3d(fletch.Material3DExt.ggx()) }
+        fletch.set_material_3d(t_mat)
+    }
     let n_chunks = std.num.min(a.chunk_meshes.len(), a.vis_scratch.len())
     for ci in 0..n_chunks {
         if !in_shadow_pass && a.vis_scratch[ci] == 0u8 { continue }
-        fletch.draw_mesh_3d(a.chunk_meshes[ci], math.Mat4.IDENTITY, a.terrain_tex, fletch.WHITE)
+        fletch.draw_mesh_3d(a.chunk_meshes[ci], math.Mat4.IDENTITY, t_tex, fletch.WHITE)
     }
 
     // 1b. Instanced boulders and pine/crystal spires scattered over TerrainField.
@@ -430,19 +477,34 @@ priv fn draw_terra_geometry(
     // 1d. Joint constraints rendered in both shadow and main passes (tow spring tether + rigid coupling rod).
     if w.physics.joint_world_anchors(w.tow_joint) is .Some((pa, pb)) {
         if pb.sub(pa).length_sq() > 1e-6f32 {
-            if !in_shadow_pass { fletch.set_material_3d(a.arm_mat) }
-            fletch.draw_mesh_3d(a.cube_mesh, fletch.ik_segment_transform(pa, pb, math.Vec3.Y, 0.065f32), fletch.TextureId.NONE, fletch.GOLD)
+            if !in_shadow_pass { fletch.set_material_3d(if v2_style { a.boulder_mat } else { a.arm_mat }) }
+            let tow_col = if v2_style { fletch.Rgba.rgb(92u8, 108u8, 126u8) } else { fletch.GOLD }
+            fletch.draw_mesh_3d(a.cube_mesh, fletch.ik_segment_transform(pa, pb, math.Vec3.Y, if v2_style { 0.045f32 } else { 0.065f32 }), fletch.TextureId.NONE, tow_col)
         }
     }
     if w.physics.joint_world_anchors(w.link_joint) is .Some((pa, pb)) {
         if pb.sub(pa).length_sq() > 1e-6f32 {
             if !in_shadow_pass { fletch.set_material_3d(a.boulder_mat) }
-            fletch.draw_mesh_3d(a.cube_mesh, fletch.ik_segment_transform(pa, pb, math.Vec3.Y, 0.06f32), fletch.TextureId.NONE, fletch.SKYBLUE)
+            fletch.draw_mesh_3d(a.cube_mesh, fletch.ik_segment_transform(pa, pb, math.Vec3.Y, if v2_style { 0.045f32 } else { 0.06f32 }), fletch.TextureId.NONE, if v2_style { fletch.Rgba.rgb(112u8, 128u8, 146u8) } else { fletch.SKYBLUE })
         }
     }
 
     // 2. Walker chassis & aimed turret driven directly by TransformGraph3D world matrices.
-    if !in_shadow_pass { fletch.set_material_3d(a.chassis_mat) }
+    if !in_shadow_pass {
+        if v2_style {
+            fletch.set_material_ext_3d(fletch.Material3DExt.clearcoat(0.85f32, 0.14f32))
+            fletch.set_material_3d(fletch.Material3D {
+                albedo: fletch.Rgba.rgb(46u8, 62u8, 92u8),
+                metallic: 0.78f32,
+                roughness: 0.24f32,
+                specular: 0.92f32,
+                emissive: fletch.Rgba.rgb(8u8, 18u8, 32u8),
+                emissive_strength: 0.12f32,
+            })
+        } else {
+            fletch.set_material_3d(a.chassis_mat)
+        }
+    }
     if w.graph.world_matrix(w.root_node) is .Some(root_m) {
         let hull_tf = root_m.mul(math.Mat4.from_scale(math.Vec3.new(1.58f32, 0.48f32, 1.54f32)))
         fletch.draw_mesh_3d(a.cube_mesh, hull_tf, fletch.TextureId.NONE, fletch.WHITE)
@@ -450,14 +512,14 @@ priv fn draw_terra_geometry(
             .mul(math.Mat4.from_scale(math.Vec3.new(0.26f32, 0.34f32, 1.18f32)))
         let sh_r = root_m.mul(math.Mat4.from_translation(math.Vec3.new(0.82f32, 0.08f32, 0.0f32)))
             .mul(math.Mat4.from_scale(math.Vec3.new(0.26f32, 0.34f32, 1.18f32)))
-        fletch.draw_mesh_3d(a.cube_mesh, sh_l, fletch.TextureId.NONE, fletch.Rgba.rgb(58u8, 72u8, 94u8))
-        fletch.draw_mesh_3d(a.cube_mesh, sh_r, fletch.TextureId.NONE, fletch.Rgba.rgb(58u8, 72u8, 94u8))
+        fletch.draw_mesh_3d(a.cube_mesh, sh_l, fletch.TextureId.NONE, if v2_style { fletch.Rgba.rgb(188u8, 134u8, 62u8) } else { fletch.Rgba.rgb(58u8, 72u8, 94u8) })
+        fletch.draw_mesh_3d(a.cube_mesh, sh_r, fletch.TextureId.NONE, if v2_style { fletch.Rgba.rgb(188u8, 134u8, 62u8) } else { fletch.Rgba.rgb(58u8, 72u8, 94u8) })
         if !in_shadow_pass {
             fletch.set_material_3d(a.beacon_mat)
             let core_tf = root_m.mul(math.Mat4.from_translation(math.Vec3.new(0.0f32, 0.28f32, 0.42f32)))
                 .mul(math.Mat4.from_scale(math.Vec3.new(0.26f32, 0.14f32, 0.26f32)))
             fletch.draw_mesh_3d(a.sphere_mesh, core_tf, fletch.TextureId.NONE, fletch.WHITE)
-            fletch.set_material_3d(a.chassis_mat)
+            fletch.set_material_3d(if v2_style { fletch.Material3D { albedo: fletch.Rgba.rgb(46u8, 62u8, 92u8), metallic: 0.78f32, roughness: 0.24f32, specular: 0.92f32, emissive: fletch.BLANK, emissive_strength: 0.0f32 } } else { a.chassis_mat })
         }
     }
     if w.graph.world_matrix(w.turret_node) is .Some(turret_m) {
@@ -470,21 +532,25 @@ priv fn draw_terra_geometry(
     }
 
     // 3. Four two-bone IK legs + knee/foot pads.
-    if !in_shadow_pass { fletch.set_material_3d(a.leg_mat) }
+    if !in_shadow_pass {
+        if v2_style { fletch.set_material_ext_3d(fletch.Material3DExt.ggx()) }
+        fletch.set_material_3d(a.leg_mat)
+    }
     for i in 0..4u64 {
         let ik = w.leg_ik[i]
-        fletch.draw_mesh_3d(a.cube_mesh, fletch.ik_segment_transform(ik.root, ik.mid, math.Vec3.Y, 0.16f32), fletch.TextureId.NONE, fletch.RAYWHITE)
-        fletch.draw_mesh_3d(a.cube_mesh, fletch.ik_segment_transform(ik.mid, ik.tip, math.Vec3.Y, 0.12f32), fletch.TextureId.NONE, fletch.SKYBLUE)
+        fletch.draw_mesh_3d(a.cube_mesh, fletch.ik_segment_transform(ik.root, ik.mid, math.Vec3.Y, 0.16f32), fletch.TextureId.NONE, if v2_style { fletch.Rgba.rgb(186u8, 194u8, 206u8) } else { fletch.RAYWHITE })
+        fletch.draw_mesh_3d(a.cube_mesh, fletch.ik_segment_transform(ik.mid, ik.tip, math.Vec3.Y, 0.12f32), fletch.TextureId.NONE, if v2_style { fletch.Rgba.rgb(72u8, 96u8, 128u8) } else { fletch.SKYBLUE })
         let knee_tf = math.Mat4.from_scale_rotation_translation(math.Vec3.new(0.11f32, 0.11f32, 0.11f32), math.Quat.IDENTITY, ik.mid)
-        fletch.draw_mesh_3d(a.sphere_mesh, knee_tf, fletch.TextureId.NONE, fletch.RAYWHITE)
-        let foot_tf = math.Mat4.from_scale_rotation_translation(math.Vec3.new(0.14f32, 0.08f32, 0.14f32), math.Quat.IDENTITY, ik.tip)
-        fletch.draw_mesh_3d(a.sphere_mesh, foot_tf, fletch.TextureId.NONE, fletch.GOLD)
+        fletch.draw_mesh_3d(a.sphere_mesh, knee_tf, fletch.TextureId.NONE, if v2_style { fletch.Rgba.rgb(212u8, 152u8, 64u8) } else { fletch.RAYWHITE })
+        let foot_pos = if v2_style { math.Vec3.new(ik.tip.x, ik.tip.y + 0.06f32, ik.tip.z) } else { ik.tip }
+        let foot_tf = math.Mat4.from_scale_rotation_translation(math.Vec3.new(0.18f32, 0.06f32, 0.18f32), math.Quat.IDENTITY, foot_pos)
+        fletch.draw_mesh_3d(if v2_style { a.cube_mesh } else { a.sphere_mesh }, foot_tf, fletch.TextureId.NONE, if v2_style { fletch.Rgba.rgb(58u8, 68u8, 84u8) } else { fletch.GOLD })
     }
 
     // 4. Four-segment FABRIK manipulator arm + elbow/wrist joint caps (R15).
     if !in_shadow_pass { fletch.set_material_3d(a.arm_mat) }
     for si in 0..ARM_SEGS {
-        let seg_col = if (si % 2u64) == 0u64 { fletch.Rgba.rgb(255u8, 128u8, 72u8) } else { fletch.GOLD }
+        let seg_col = if (si % 2u64) == 0u64 { fletch.Rgba.rgb(228u8, 112u8, 52u8) } else { fletch.Rgba.rgb(212u8, 168u8, 72u8) }
         let thick = 0.15f32 - si.to_f32() * 0.018f32
         fletch.draw_mesh_3d(a.cube_mesh, fletch.ik_segment_transform(w.arm_joints[si], w.arm_joints[si + 1u64], math.Vec3.Y, thick), fletch.TextureId.NONE, seg_col)
         if si > 0u64 {
@@ -494,22 +560,32 @@ priv fn draw_terra_geometry(
         }
     }
 
-    // 5. Beacon orb & scout drone flock hovering above TerrainField.
+    // 5. Beacon orb & sleek twin-wing recon drones hovering above TerrainField.
     if !in_shadow_pass { fletch.set_material_3d(a.beacon_mat) }
     let b_tf = math.Mat4.from_scale_rotation_translation(math.Vec3.new(0.28f32, 0.28f32, 0.28f32), math.Quat.IDENTITY, w.beacon_pos)
     fletch.draw_mesh_3d(a.sphere_mesh, b_tf, fletch.TextureId.NONE, fletch.WHITE)
 
-    if !in_shadow_pass { fletch.set_material_3d(a.drone_mat) }
+    let d_hull = if v2_style {
+        fletch.Material3D { albedo: fletch.Rgba.rgb(42u8, 54u8, 76u8), metallic: 0.85f32, roughness: 0.22f32, specular: 0.95f32, emissive: fletch.BLANK, emissive_strength: 0.0f32 }
+    } else {
+        a.drone_mat
+    }
     for bi in 0..w.boids.len() {
         let b = w.boids[bi]
         let by = w.terrain.sample_height_clamped(b.pos.x, b.pos.y) + 2.85f32 + std.f32.sin(w.sim_time * 3.0f32 + bi.to_f32() * 0.9f32) * 0.28f32
         let yaw = if b.vel.length_sq() > 1e-4f32 { std.f32.atan2(b.vel.x, b.vel.y) } else { 0.0f32 }
         let q = math.Quat.from_rotation_y(yaw).mul(math.Quat.from_rotation_x(1.5707963f32)).normalize_or_identity()
         let d_tf = math.Mat4.from_scale_rotation_translation(math.Vec3.ONE, q, math.Vec3.new(b.pos.x, by, b.pos.y))
+        if !in_shadow_pass { fletch.set_material_3d(d_hull) }
         fletch.draw_mesh_3d(a.drone_mesh, d_tf, fletch.TextureId.NONE, fletch.WHITE)
         let wq = math.Quat.from_rotation_y(yaw).normalize_or_identity()
-        let w_tf = math.Mat4.from_scale_rotation_translation(math.Vec3.new(0.76f32, 0.05f32, 0.22f32), wq, math.Vec3.new(b.pos.x, by, b.pos.y))
-        fletch.draw_mesh_3d(a.cube_mesh, w_tf, fletch.TextureId.NONE, fletch.RAYWHITE)
+        let w_tf = math.Mat4.from_scale_rotation_translation(math.Vec3.new(0.84f32, 0.06f32, 0.22f32), wq, math.Vec3.new(b.pos.x, by, b.pos.y))
+        fletch.draw_mesh_3d(a.cube_mesh, w_tf, fletch.TextureId.NONE, if v2_style { fletch.Rgba.rgb(92u8, 112u8, 138u8) } else { fletch.RAYWHITE })
+        if v2_style && !in_shadow_pass {
+            fletch.set_material_3d(a.drone_mat)
+            let eye_tf = math.Mat4.from_translation(math.Vec3.new(b.pos.x, by, b.pos.y)).mul(math.Mat4.from_quat(wq)).mul(math.Mat4.from_translation(math.Vec3.new(0.0f32, 0.0f32, 0.16f32))).mul(math.Mat4.from_scale(math.Vec3.splat(0.08f32)))
+            fletch.draw_mesh_3d(a.sphere_mesh, eye_tf, fletch.TextureId.NONE, fletch.WHITE)
+        }
     }
 
     if !in_shadow_pass {
@@ -521,8 +597,10 @@ priv fn draw_terra_geometry(
             let h_tf = math.Mat4.from_scale_rotation_translation(math.Vec3.new(0.18f32, 0.18f32, 0.18f32), math.Quat.IDENTITY, w.scan_hit.point)
             fletch.draw_mesh_3d(a.sphere_mesh, h_tf, fletch.TextureId.NONE, fletch.SKYBLUE)
         }
-        w.beacon_trail.draw(cam.position, fletch.TextureId.NONE)
-        w.arm_trail.draw(cam.position, fletch.TextureId.NONE)
+        if !v2_style {
+            w.beacon_trail.draw(cam.position, fletch.TextureId.NONE)
+            w.arm_trail.draw(cam.position, fletch.TextureId.NONE)
+        }
         w.dust_emitter.draw_billboards(cam, a.dust_tex)
     }
 }
@@ -554,7 +632,7 @@ pub fn render_terra_frame(
         // Stable world-centered ortho box covers [-12,+12] arena with zero shadow swimming/clipping (R09).
         let scfg = fletch.ShadowConfig.ortho_for_light(sun_dir, math.Vec3.ZERO, 17.5f32, 1.0f32, 48.0f32, 512u32, 0.006f32, 0.55f32)
         fletch.begin_shadow_pass_3d(scfg)
-        draw_terra_geometry(w, mut a, cam, true)
+        draw_terra_geometry(w, mut a, cam, true, false, fletch.TextureId.NONE)
         fletch.end_shadow_pass_3d()
     } else {
         fletch.clear_shadow_map_3d()
@@ -565,7 +643,7 @@ pub fn render_terra_frame(
     fletch.set_ibl_3d(a.sky)
     fletch.set_light_rig_3d(rig)
     fletch.draw_skybox_3d(a.sky)
-    draw_terra_geometry(w, mut a, cam, false)
+    draw_terra_geometry(w, mut a, cam, false, false, fletch.TextureId.NONE)
     fletch.end_mode_3d()
 
     // 2D HUD tracking swoosh + compact telemetry.
@@ -579,11 +657,12 @@ pub fn render_terra_frame(
     let sh_lbl = if w.shadows_enabled { "PCF" } else { "OFF" }
     let reach_lbl = if w.arm_result.reached { "LOCK" } else { "EXT" }
     if screen_w >= 320u32 {
-        fletch.draw_rectangle(pad - 2, pad - 2, 232, 40, fletch.Rgba.new(12u8, 18u8, 30u8, 148u8))
-        fletch.draw_rectangle_lines(pad - 2, pad - 2, 232, 40, fletch.Rgba.new(118u8, 206u8, 255u8, 110u8))
-        fletch.draw_text("TERRA BOT", pad + 6, pad + 5, 8, fletch.RAYWHITE)
-        fletch.draw_text("CHUNKS ${vis_chunks}/${w.chunk_metas.len()}  CAM ${cam_lbl}  SHD ${sh_lbl}", pad + 6, pad + 17, 8, fletch.GOLD)
-        fletch.draw_text("ARM ${reach_lbl}  DRONES ${w.boids.len()}", pad + 6, pad + 28, 8, fletch.SKYBLUE)
+        fletch.draw_rectangle(pad - 2, pad - 2, 336, 48, fletch.Rgba.new(8u8, 12u8, 22u8, 182u8))
+        fletch.draw_rectangle(pad - 2, pad - 2, 3, 48, fletch.Rgba.rgb(112u8, 206u8, 255u8))
+        fletch.draw_rectangle_lines(pad - 2, pad - 2, 336, 48, fletch.Rgba.new(118u8, 206u8, 255u8, 125u8))
+        fletch.draw_text("TERRA BOT", pad + 10, pad + 6, 8, fletch.RAYWHITE)
+        fletch.draw_text("CHUNKS ${vis_chunks}/${w.chunk_metas.len()}  CAM ${cam_lbl}  SHD ${sh_lbl}", pad + 10, pad + 18, 8, fletch.GOLD)
+        fletch.draw_text("ARM ${reach_lbl}  DRONES ${w.boids.len()}", pad + 10, pad + 30, 8, fletch.SKYBLUE)
     } else if screen_w >= 120u32 {
         let cam_s = match w.cam_mode {
             .Follow => "F",
@@ -636,22 +715,34 @@ pub fn render_terra_frame_v2(
     let frustum = fletch.Frustum3D.from_camera(cam, aspect)
     let vis_chunks = fletch.cull_terrain_chunks(w.chunk_metas, frustum, mut a.vis_scratch)
 
-    let sun_dir = math.Vec3.new(0.52f32, 0.64f32, 0.56f32).normalize_or_zero()
+    let sun_dir = math.Vec3.new(0.52f32, 0.56f32, 0.64f32).normalize_or_zero()
+    let alpine_sky = fletch.Skybox3D {
+        zenith: fletch.Rgba.rgb(3u8, 18u8, 88u8),
+        horizon: fletch.Rgba.rgb(72u8, 138u8, 218u8),
+        ground: fletch.Rgba.rgb(10u8, 16u8, 12u8),
+        sun_dir,
+        ibl_strength: 0.45f32,
+        sun_glow: 1.35f32,
+        time_sec: w.sim_time,
+    }
     let rig = fletch.LightRig {
         lights: [
-            fletch.Light3D.directional(sun_dir, fletch.Rgba.rgb(255u8, 240u8, 212u8), 1.25f32),
-            fletch.Light3D.point(w.beacon_pos, fletch.GOLD, 2.6f32, 13.0f32),
-            fletch.Light3D.point(math.Vec3.new(w.walker_pos.x - 3.5f32, w.body_y + 3.2f32, w.walker_pos.y + 4.0f32), fletch.Rgba.rgb(122u8, 178u8, 255u8), 0.95f32, 22.0f32),
+            fletch.Light3D.directional(sun_dir, fletch.Rgba.rgb(255u8, 234u8, 198u8), 3.1f32),
+            fletch.Light3D.point(w.beacon_pos, fletch.GOLD, 3.2f32, 14.0f32),
+            fletch.Light3D.point(math.Vec3.new(w.walker_pos.x - 3.5f32, w.body_y + 3.2f32, w.walker_pos.y + 4.0f32), fletch.Rgba.rgb(112u8, 178u8, 255u8), 1.45f32, 22.0f32),
             fletch.Light3D.off(),
         ],
-        ambient_color: fletch.Rgba.rgb(112u8, 138u8, 178u8),
-        ambient_strength: 0.34f32,
+        ambient_color: fletch.Rgba.rgb(58u8, 84u8, 128u8),
+        ambient_strength: 0.07f32,
     }
+    let terrain_v2_tex = fletch.load_texture_srgb(make_alpine_v2_terrain_tex())
+    fletch.set_texture_wrap(terrain_v2_tex, .Repeat)
+    fletch.set_texture_filter(terrain_v2_tex, .Trilinear)
 
     if w.shadows_enabled {
-        let scfg = fletch.ShadowConfig.ortho_for_light(sun_dir, math.Vec3.ZERO, 17.5f32, 1.0f32, 48.0f32, 512u32, 0.006f32, 0.58f32)
+        let scfg = fletch.ShadowConfig.ortho_for_light(sun_dir, math.Vec3.ZERO, 17.5f32, 1.0f32, 48.0f32, 512u32, 0.006f32, 0.76f32)
         fletch.begin_shadow_pass_3d(scfg)
-        draw_terra_geometry(w, mut a, cam, true)
+        draw_terra_geometry(w, mut a, cam, true, true, terrain_v2_tex)
         fletch.end_shadow_pass_3d()
     } else {
         fletch.clear_shadow_map_3d()
@@ -670,12 +761,13 @@ pub fn render_terra_frame_v2(
         let qtr_dst = fletch.RectF.new(0.0f32, 0.0f32, rt_bloom_b.width.to_f32(), rt_bloom_b.height.to_f32())
 
         fletch.begin_texture_mode(rt_scene)
-        fletch.clear_background(fletch.Rgba.rgb(28u8, 62u8, 122u8))
+        fletch.clear_background(fletch.Rgba.rgb(8u8, 28u8, 86u8))
         fletch.begin_mode_3d(cam)
-        fletch.draw_skybox_3d(a.sky)
-        fletch.set_ibl_3d(a.sky)
+        fletch.draw_skybox_3d(alpine_sky)
+        fletch.set_ibl_3d(alpine_sky)
+        fletch.set_fog_3d(fletch.Fog3D.linear(fletch.Rgba.rgb(42u8, 78u8, 138u8), 28.0f32, 82.0f32))
         fletch.set_light_rig_3d(rig)
-        draw_terra_geometry(w, mut a, cam, false)
+        draw_terra_geometry(w, mut a, cam, false, true, terrain_v2_tex)
         if inspector {
             w.physics.debug_draw(fletch.Rgba.new(255u8, 198u8, 64u8, 220u8), fletch.Rgba.new(92u8, 198u8, 255u8, 180u8), fletch.Rgba.new(72u8, 255u8, 168u8, 180u8))
             for i in 0..4u64 {
@@ -689,7 +781,7 @@ pub fn render_terra_frame_v2(
         fletch.begin_texture_mode(rt_ao)
         fletch.clear_background(fletch.BLANK)
         fletch.draw_postfx_depth(
-            fletch.PostFxPass.ssao_contact(4.5f32, 0.004f32, 1.2f32, 0.85f32),
+            fletch.PostFxPass.ssao_contact(4.6f32, 0.004f32, 1.35f32, 0.88f32),
             fletch.render_texture_color(rt_scene),
             fletch.render_texture_depth(rt_scene),
             full_dst,
@@ -699,44 +791,43 @@ pub fn render_terra_frame_v2(
 
         fletch.begin_texture_mode(rt_bloom_a)
         fletch.clear_background(fletch.BLANK)
-        fletch.draw_postfx(fletch.PostFxPass.dual_kawase_down(1.18f32, 0.45f32, 1.35f32), fletch.render_texture_color(rt_scene), half_dst, w.sim_time)
+        fletch.draw_postfx(fletch.PostFxPass.dual_kawase_down(1.38f32, 0.45f32, 1.35f32), fletch.render_texture_color(rt_scene), half_dst, w.sim_time)
         fletch.end_texture_mode()
 
         fletch.begin_texture_mode(rt_bloom_b)
         fletch.clear_background(fletch.BLANK)
-        fletch.draw_postfx(fletch.PostFxPass.dual_kawase_down(0.0f32, 0.0f32, 1.6f32), fletch.render_texture_color(rt_bloom_a), qtr_dst, w.sim_time)
+        fletch.draw_postfx(fletch.PostFxPass.dual_kawase_down(0.0f32, 0.0f32, 1.55f32), fletch.render_texture_color(rt_bloom_a), qtr_dst, w.sim_time)
         fletch.end_texture_mode()
 
         fletch.begin_texture_mode(rt_fx)
         fletch.clear_background(fletch.BLANK)
-        fletch.draw_postfx_depth(
-            fletch.PostFxPass.volumetric_mist(0.36f32, 0.91f32, 0.16f32, 2.8f32, fletch.Rgba.rgb(164u8, 186u8, 212u8)),
+        fletch.draw_postfx(
+            fletch.PostFxPass.vignette_grade(1.0f32, 1.0f32, 1.0f32, 0.18f32, fletch.WHITE),
             fletch.render_texture_color(rt_ao),
-            fletch.render_texture_depth(rt_scene),
             full_dst,
             w.sim_time,
         )
         fletch.begin_blend_mode(.Additive)
-        fletch.draw_postfx(fletch.PostFxPass.dual_kawase_up(0.40f32, 1.6f32), fletch.render_texture_color(rt_bloom_b), full_dst, w.sim_time)
+        fletch.draw_postfx(fletch.PostFxPass.dual_kawase_up(0.34f32, 1.55f32), fletch.render_texture_color(rt_bloom_b), full_dst, w.sim_time)
         fletch.end_blend_mode()
         fletch.end_texture_mode()
 
         fletch.clear_background(fletch.BLACK)
-        fletch.draw_postfx(fletch.PostFxPass.agx(1.16f32, 1.14f32, 2.2f32, 1.12f32), fletch.render_texture_color(rt_fx), full_dst, w.sim_time)
+        fletch.draw_postfx(fletch.PostFxPass.agx(1.08f32, 1.16f32, 2.2f32, 1.15f32), fletch.render_texture_color(rt_fx), full_dst, w.sim_time)
     } else {
         let _ = render_terra_frame(w, mut a, screen_w, screen_h)
     }
 
-    w.hud_trail.draw(fletch.TextureId.NONE)
     if screen_w >= 320u32 {
         let cam_lbl = match w.cam_mode { .Follow => "FOLLOW", .Orbital => "ORBIT", .Overview => "TOP" }
         let sh_lbl = if w.shadows_enabled { "PCF" } else { "OFF" }
         let dbg_lbl = if inspector { "ON" } else { "OFF" }
-        fletch.draw_rectangle(12, 12, 240, 40, fletch.Rgba.new(12u8, 18u8, 30u8, 148u8))
-        fletch.draw_rectangle_lines(12, 12, 240, 40, fletch.Rgba.new(118u8, 206u8, 255u8, 110u8))
-        fletch.draw_text("TERRA BOT", 20, 19, 8, fletch.RAYWHITE)
-        fletch.draw_text("CHUNKS ${vis_chunks}/${w.chunk_metas.len()}  CAM ${cam_lbl}  SHD ${sh_lbl}", 20, 31, 8, fletch.GOLD)
-        fletch.draw_text("IK + RIGID  DBG ${dbg_lbl}  DRONES ${w.boids.len()}", 20, 42, 8, fletch.SKYBLUE)
+        fletch.draw_rectangle(12, 12, 336, 48, fletch.Rgba.new(8u8, 12u8, 22u8, 182u8))
+        fletch.draw_rectangle(12, 12, 3, 48, fletch.Rgba.rgb(112u8, 206u8, 255u8))
+        fletch.draw_rectangle_lines(12, 12, 336, 48, fletch.Rgba.new(118u8, 206u8, 255u8, 125u8))
+        fletch.draw_text("TERRA BOT", 24, 20, 8, fletch.RAYWHITE)
+        fletch.draw_text("CHUNKS ${vis_chunks}/${w.chunk_metas.len()}  CAM ${cam_lbl}  SHD ${sh_lbl}", 24, 32, 8, fletch.GOLD)
+        fletch.draw_text("IK + RIGID  DBG ${dbg_lbl}  DRONES ${w.boids.len()}", 24, 44, 8, fletch.SKYBLUE)
     }
 
     if !rt_bloom_b.is_none() { let _ = fletch.unload_render_texture(rt_bloom_b) }
@@ -744,5 +835,6 @@ pub fn render_terra_frame_v2(
     if !rt_fx.is_none() { let _ = fletch.unload_render_texture(rt_fx) }
     if !rt_ao.is_none() { let _ = fletch.unload_render_texture(rt_ao) }
     if !rt_scene.is_none() { let _ = fletch.unload_render_texture(rt_scene) }
+    let _ = fletch.unload_texture(terrain_v2_tex)
     vis_chunks
 }
