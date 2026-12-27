@@ -15153,7 +15153,7 @@ test "M83 review23 regressions: dynBVH skew/rebalance, heightfield origin, ghost
     let mesh_idx: [u32; 6] = [0u32, 1u32, 2u32, 0u32, 1u32, 3u32]
     let bvh = Bvh3D.build_triangles(mesh_pos, mesh_idx)
     let nbr = build_trimesh_neighbors(bvh)
-    assert nbr.edges[0u64].neighbor == TRI_NO_NEIGHBOR
+    assert nbr.edge_dihedral[0u64] == 0u8 && (nbr.active_edge_flags[0u64] & 64u8) != 0u8
     let (gnan, _) = filter_trimesh_contact_ghost(bvh, nbr, 0u32, math.Vec3.ZERO, math.Vec3.new(0.0f32 / 0.0f32, 1.0f32, 0.0f32))
     assert gnan == .Drop
     let tf2 = TerrainField.flat(4u32, 4u32, 2.0f32, math.Vec3.ZERO, 0.0f32)
@@ -16226,4 +16226,224 @@ test "M90A CollisionWorld3D dyn_bvh queries parity vs dirty fallback" {
     assert mn_bvh == mn_lin && mn_bvh >= 1u64
     let _ = sens_id
     let _ = overlap_dyn
+}
+
+test "M90B-1 articulated joints (Fixed, Slider, SwingTwist, Generic6Dof), PD servos, breakable events, DOF locks, and Ragdoll3D 80/80 settling" {
+    // 1. TGS zero-contact suspended pendulum + Fixed joint.
+    let pw = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 128u64, 128u64)
+    pw.use_tgs_solver = true
+    pw.enable_sleep = true
+    let anchor = pw.spawn(Body3DDef.static_sphere(math.Vec3.new(0.0f32, 5.0f32, 0.0f32), 0.2f32))
+    let bob = pw.spawn(Body3DDef.sphere(math.Vec3.new(2.0f32, 5.0f32, 0.0f32), 0.25f32, 1.0f32))
+    let _pend = pw.add_joint(Joint3DDef {
+        kind: .Distance,
+        body_a: anchor,
+        body_b: bob,
+        local_anchor_a: math.Vec3.ZERO,
+        local_anchor_b: math.Vec3.ZERO,
+        rest_length: 2.0f32,
+        softness_hz: 20.0f32,
+        softness_zeta: 0.9f32,
+    })
+    let min_y = 5.0f32
+    for _ in 0..90u64 {
+        let _ = pw.step(1.0f32 / 60.0f32, 12u32)
+        let cy = pw.position(bob).unwrap_or(math.Vec3.new(0.0f32, 5.0f32, 0.0f32)).y
+        if cy < min_y { min_y = cy }
+    }
+    let bp = pw.position(bob).unwrap_or(math.Vec3.ZERO)
+    let p_dist = bp.sub(math.Vec3.new(0.0f32, 5.0f32, 0.0f32)).length()
+    assert bp.is_finite() && std.f32.abs(p_dist - 2.0f32) < 0.25f32 && min_y < 3.4f32 && bp.x < 0.0f32
+
+    // Fixed joint welds bob2 tightly to a moving kinematic/static frame.
+    let fw = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 64u64, 64u64)
+    fw.use_tgs_solver = true
+    let base_f = fw.spawn(Body3DDef.static_box(math.Vec3.new(0.0f32, 4.0f32, 0.0f32), math.Vec3.splat(0.3f32)))
+    let child_f = fw.spawn(Body3DDef.box_dyn(math.Vec3.new(1.0f32, 4.0f32, 0.0f32), math.Vec3.splat(0.3f32), 1.0f32))
+    let j_fix = fw.add_fixed_joint(base_f, child_f, math.Vec3.new(1.0f32, 0.0f32, 0.0f32), math.Vec3.ZERO)
+    assert !j_fix.is_none()
+    for _ in 0..60u64 {
+        let _ = fw.step(1.0f32 / 60.0f32, 12u32)
+    }
+    let cf = fw.position(child_f).unwrap_or(math.Vec3.ZERO)
+    assert cf.sub(math.Vec3.new(1.0f32, 4.0f32, 0.0f32)).length() < 0.12f32
+
+    // 2. Per-axis DOF locks (lock X & Z linear, lock all angular).
+    let dw = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 32u64, 16u64)
+    dw.use_tgs_solver = true
+    let lock_b = dw.spawn(Body3DDef.box_dyn(math.Vec3.new(1.0f32, 3.0f32, 2.0f32), math.Vec3.splat(0.4f32), 1.0f32))
+    assert dw.set_body_dof_locks(lock_b, 5u8, 7u8)
+    let (lm, am) = dw.body_dof_locks(lock_b)
+    assert lm == 5u8 && am == 7u8
+    dw.apply_impulse(lock_b, math.Vec3.new(10.0f32, 0.0f32, -8.0f32))
+    for _ in 0..20u64 {
+        let _ = dw.step(1.0f32 / 60.0f32, 8u32)
+    }
+    let lp = dw.position(lock_b).unwrap_or(math.Vec3.ZERO)
+    assert std.f32.abs(lp.x - 1.0f32) < 1e-4f32 && std.f32.abs(lp.z - 2.0f32) < 1e-4f32 && lp.y < 2.9f32
+
+    // 3. Slider + PD servo, SwingTwist cone/twist limits, Generic6Dof, and Breakable joint event.
+    let aw = PhysicsWorld3D.new(math.Vec3.ZERO, 64u64, 64u64)
+    aw.use_tgs_solver = true
+    aw.set_gravity(math.Vec3.ZERO)
+    let s_base = aw.spawn(Body3DDef.static_box(math.Vec3.ZERO, math.Vec3.splat(0.25f32)))
+    let s_car = aw.spawn(Body3DDef.box_dyn(math.Vec3.new(0.0f32, 0.0f32, 0.0f32), math.Vec3.splat(0.25f32), 1.0f32))
+    let _js = aw.add_joint(Joint3DDef {
+        kind: .Slider,
+        body_a: s_base,
+        body_b: s_car,
+        local_anchor_a: math.Vec3.ZERO,
+        local_anchor_b: math.Vec3.ZERO,
+        local_axis_a: math.Vec3.X,
+        local_axis_b: math.Vec3.X,
+        lower_lin: math.Vec3.new(-1.0f32, 0.0f32, 0.0f32),
+        upper_lin: math.Vec3.new(1.5f32, 0.0f32, 0.0f32),
+        servo_enabled: true,
+        servo_target: 1.0f32,
+        servo_stiffness: 40.0f32,
+        servo_damping: 8.0f32,
+    })
+    let st_base = aw.spawn(Body3DDef.static_sphere(math.Vec3.new(0.0f32, 0.0f32, 5.0f32), 0.2f32))
+    let st_arm = aw.spawn(Body3DDef.box_dyn(math.Vec3.new(0.0f32, -1.0f32, 5.0f32), math.Vec3.new(0.2f32, 0.5f32, 0.2f32), 1.0f32))
+    let _jst = aw.add_swing_twist_joint(st_base, st_arm, math.Vec3.ZERO, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), math.Vec3.new(0.0f32, -1.0f32, 0.0f32), 0.5f32, 0.5f32, -0.4f32, 0.4f32)
+    let d6_base = aw.spawn(Body3DDef.static_box(math.Vec3.new(0.0f32, 0.0f32, -5.0f32), math.Vec3.splat(0.2f32)))
+    let d6_body = aw.spawn(Body3DDef.box_dyn(math.Vec3.new(0.0f32, 0.0f32, -5.0f32), math.Vec3.splat(0.2f32), 1.0f32))
+    let _jd6 = aw.add_d6_joint(d6_base, d6_body, math.Vec3.ZERO, math.Vec3.ZERO, 7u8, 6u8)
+    let br_base = aw.spawn(Body3DDef.static_box(math.Vec3.new(5.0f32, 0.0f32, 0.0f32), math.Vec3.splat(0.2f32)))
+    let br_child = aw.spawn(Body3DDef.box_dyn(math.Vec3.new(6.0f32, 0.0f32, 0.0f32), math.Vec3.splat(0.2f32), 1.0f32))
+    let j_brk = aw.add_joint(Joint3DDef {
+        kind: .Fixed,
+        body_a: br_base,
+        body_b: br_child,
+        local_anchor_a: math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+        local_anchor_b: math.Vec3.ZERO,
+        break_force: 2.0f32,
+        break_torque: 0.0f32,
+    })
+    aw.apply_impulse(br_child, math.Vec3.new(25.0f32, 0.0f32, 0.0f32))
+    aw.set_angular_velocity(st_arm, math.Vec3.new(12.0f32, 8.0f32, 0.0f32))
+    let saw_broken = false
+    for _ in 0..90u64 {
+        let _ = aw.step(1.0f32 / 60.0f32, 12u32)
+        if aw.broken_joint_event_count() > 0u64 {
+            let evs = aw.broken_joint_events()
+            assert evs[0u64].joint == j_brk
+            saw_broken = true
+        }
+    }
+    let sp = aw.position(s_car).unwrap_or(math.Vec3.ZERO)
+    assert sp.x > 0.3f32 && sp.x <= 1.65f32 && std.f32.abs(sp.y) < 0.1f32 && std.f32.abs(sp.z) < 0.1f32
+    assert saw_broken && !aw.is_joint_valid(j_brk)
+    assert aw.position(st_arm).unwrap_or(math.Vec3.ZERO).is_finite()
+    assert aw.position(d6_body).unwrap_or(math.Vec3.ZERO).is_finite()
+
+    // 4. 8 humanoid Ragdoll3Ds (80 limbs) settle to 80/80 sleeping within <= 360 frames.
+    let rw = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 128u64, 1024u64)
+    rw.use_tgs_solver = true
+    rw.enable_sleep = true
+    let _rfloor = rw.spawn(Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(40.0f32, 0.5f32, 40.0f32)))
+    let rags: Vec<Ragdoll3D> = Vec.with_capacity(8u64)
+    for ri in 0..8u64 {
+        let px = (ri % 4u64).to_f32() * 3.5f32 - 5.25f32
+        let pz = (ri / 4u64).to_f32() * 3.5f32 - 1.75f32
+        rags.push(Ragdoll3D.spawn_humanoid_preset(mut rw, math.Vec3.new(px, 1.35f32, pz), math.Quat.IDENTITY, 1.0f32, true))
+    }
+    for _ in 0..360u64 {
+        let _ = rw.step(1.0f32 / 60.0f32, 12u32)
+    }
+    let total_limbs = 0u64
+    let sleeping_limbs = 0u64
+    let min_y = 99.0f32
+    for ri in 0..8u64 {
+        let lc = rags[ri].limb_count()
+        total_limbs = total_limbs + lc
+        for li in 0..lc {
+            let bid = rags[ri].limb_id(li)
+            let p = rw.position(bid).unwrap_or(math.Vec3.new(0.0f32, -99.0f32, 0.0f32))
+            assert p.is_finite()
+            if p.y < min_y { min_y = p.y }
+            if rw.is_body_sleeping(bid) {
+                sleeping_limbs = sleeping_limbs + 1u64
+            }
+        }
+    }
+    assert total_limbs == 80u64
+    assert sleeping_limbs == 80u64
+    assert min_y >= 0.05f32
+}
+
+test "M90B-1 Cylinder, TaperedCapsule, dynamic Compound PAT, 4 B/tri TriMesh, and trace_hull_all/collide_shape_all/distance_shape" {
+    // 1. Compact 4 B/tri TriMeshNeighbors3D verification.
+    let q_pos: [math.Vec3; 9] = [
+        math.Vec3.new(-2.0f32, 0.0f32, -2.0f32), math.Vec3.new(0.0f32, 0.0f32, -2.0f32), math.Vec3.new(2.0f32, 0.0f32, -2.0f32),
+        math.Vec3.new(-2.0f32, 0.0f32,  0.0f32), math.Vec3.new(0.0f32, 0.0f32,  0.0f32), math.Vec3.new(2.0f32, 0.0f32,  0.0f32),
+        math.Vec3.new(-2.0f32, 0.0f32,  2.0f32), math.Vec3.new(0.0f32, 0.0f32,  2.0f32), math.Vec3.new(2.0f32, 0.0f32,  2.0f32),
+    ]
+    let q_idx: [u32; 24] = [
+        0u32, 3u32, 1u32,  1u32, 3u32, 4u32,
+        1u32, 4u32, 2u32,  2u32, 4u32, 5u32,
+        3u32, 6u32, 4u32,  4u32, 6u32, 7u32,
+        4u32, 7u32, 5u32,  5u32, 7u32, 8u32,
+    ]
+    let bvh = Bvh3D.build_triangles(q_pos, q_idx)
+    let nbr = build_trimesh_neighbors(bvh)
+    assert nbr.tri_count == 8u64 && nbr.memory_bytes() == 4u64 * nbr.tri_count
+    let (gv, gn) = filter_trimesh_contact_ghost(bvh, nbr, 1u32, math.Vec3.new(0.0f32, 0.0f32, -1.0f32), math.Vec3.new(0.3f32, 0.95f32, 0.0f32))
+    assert gv == .Snap && gn.y > 0.99f32
+
+    // 2. Cylinder & TaperedCapsule in CollisionWorld3D: raycast, point_project, sweep, multi-hit, overlap, distance.
+    let cw = CollisionWorld3D.new(64u64)
+    let cyl_id = cw.spawn(Collider3DDef.static_cylinder(math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 0.6f32, 1.0f32))
+    let tc_id = cw.spawn(Collider3DDef.static_tapered_capsule(math.Vec3.new(3.5f32, 1.0f32, 0.0f32), 0.7f32, 0.3f32, 0.8f32))
+    let sph_id = cw.spawn(Collider3DDef.static_sphere(math.Vec3.new(7.0f32, 1.0f32, 0.0f32), 0.5f32))
+    cw.sync_broadphase()
+    let qf = QueryFilter3D.default()
+
+    let rc = cw.trace_ray(math.Vec3.new(-3.0f32, 1.0f32, 0.0f32), math.Vec3.X, 10.0f32, qf)
+    assert rc.hit && rc.collider == cyl_id && approx_eq(rc.distance, 2.4f32, 0.03f32)
+    let rtc = cw.trace_ray(math.Vec3.new(3.5f32, 4.0f32, 0.0f32), math.Vec3.new(0.0f32, -1.0f32, 0.0f32), 6.0f32, qf)
+    assert rtc.hit && rtc.collider == tc_id && approx_eq(rtc.point.y, 2.1f32, 0.04f32)
+
+    let pp_cyl = cw.point_project(math.Vec3.new(0.0f32, 2.5f32, 0.0f32), qf)
+    assert pp_cyl.hit && !pp_cyl.inside && approx_eq(pp_cyl.distance, 0.5f32, 0.03f32)
+    let pp_tc = cw.point_project(math.Vec3.new(3.5f32, 1.0f32, 0.0f32), qf)
+    assert pp_tc.hit && pp_tc.inside && pp_tc.collider == tc_id
+
+    let hits: [TraceResult3D; 4] = [TraceResult3D.MISS, TraceResult3D.MISS, TraceResult3D.MISS, TraceResult3D.MISS]
+    let hn = cw.trace_hull_all_into(.Sphere { radius: 0.25f32 }, math.Vec3.new(-2.0f32, 1.0f32, 0.0f32), math.Quat.IDENTITY, math.Vec3.new(12.0f32, 0.0f32, 0.0f32), qf, mut hits)
+    assert hn == 3u64 && hits[0u64].collider == cyl_id && hits[1u64].collider == tc_id && hits[2u64].collider == sph_id
+    assert hits[0u64].fraction < hits[1u64].fraction && hits[1u64].fraction < hits[2u64].fraction
+
+    let contacts: [ShapeContact3D; 4] = [ShapeContact3D.MISS; 4]
+    let cn = cw.collide_shape_all_into(.Cylinder { radius: 0.5f32, half_height: 0.5f32 }, math.Vec3.new(0.7f32, 1.0f32, 0.0f32), math.Quat.IDENTITY, qf, mut contacts)
+    assert cn >= 1u64 && contacts[0u64].collider == cyl_id && contacts[0u64].penetration > 0.2f32
+
+    let dr_sep = cw.distance_shape(.Sphere { radius: 0.3f32 }, math.Vec3.new(-1.5f32, 1.0f32, 0.0f32), math.Quat.IDENTITY, 5.0f32, qf)
+    assert dr_sep.hit && !dr_sep.overlapping && dr_sep.collider == cyl_id && approx_eq(dr_sep.distance, 0.6f32, 0.04f32)
+    let dr_ov = cw.distance_shape(.TaperedCapsule { bottom_radius: 0.3f32, top_radius: 0.2f32, half_height: 0.4f32 }, math.Vec3.new(3.5f32, 1.0f32, 0.0f32), math.Quat.IDENTITY, 5.0f32, qf)
+    assert dr_ov.hit && dr_ov.overlapping && dr_ov.collider == tc_id
+
+    // 3. Dynamic Compound PAT inertia + unregister rejection while live + step_with_collision mirror.
+    let pw = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 32u64, 64u64)
+    pw.use_tgs_solver = true
+    let comp = CompoundShape3D.new()
+    assert comp.add_part(.Box { half_extents: math.Vec3.new(0.8f32, 0.2f32, 0.3f32) }, math.Vec3.new(-0.6f32, 0.0f32, 0.0f32), math.Quat.IDENTITY, SurfacePropId.DEFAULT)
+    assert comp.add_part(.Cylinder { radius: 0.35f32, half_height: 0.4f32 }, math.Vec3.new(0.6f32, 0.0f32, 0.0f32), math.Quat.IDENTITY, SurfacePropId.DEFAULT)
+    let cid_pw = pw.register_compound(move comp)
+    assert !cid_pw.is_none() && pw.is_compound_valid(cid_pw)
+    let cbody = pw.spawn(Body3DDef.compound(math.Vec3.new(-4.0f32, 3.0f32, 0.0f32), cid_pw, 2.0f32))
+    assert !pw.unregister_compound(cid_pw)
+    let cmir = cw.spawn_from_body3d(pw, cbody, CollisionFilter.prop(), SurfacePropId.DEFAULT)
+    assert !cmir.is_none()
+    let _fl = cw.spawn(Collider3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(10.0f32, 0.5f32, 10.0f32)))
+    cw.sync_broadphase()
+    for _ in 0..90u64 {
+        let _ = pw.step_with_collision(mut cw, 1.0f32 / 60.0f32, 8u32)
+    }
+    let cpos = pw.position(cbody).unwrap_or(math.Vec3.ZERO)
+    assert cpos.is_finite() && cpos.y > 0.1f32 && cpos.y < 1.0f32
+    assert pw.despawn(cbody)
+    let _ = cw.sync_from_physics3d(pw)
+    assert !cw.is_alive(cmir)
+    assert pw.unregister_compound(cid_pw)
 }
