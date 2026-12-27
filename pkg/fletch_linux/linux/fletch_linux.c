@@ -21,6 +21,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "fletch_spsc_audio.h"
+
 // Library link flags are declared directly in `libs:` of pkg/fletch_linux/package.blood;
 // avoid GNU file-scope `__asm__(".section .deplibs,...")` so Blood external `.Git` builds (`-fno-gnu-inline-asm`) succeed.
 #define FLETCH_LINUX_DEP_LIB(lib) extern int fletch_linux_deplib_unused(void)
@@ -312,20 +314,20 @@ typedef struct FletchLinuxWindow {
 } FletchLinuxWindow;
 
 typedef struct FletchLinuxAudio {
-    pthread_mutex_t mu;
     pthread_t worker;
+    pthread_t pull_worker;
     int worker_started;
-    int stop_req;
-    float *ring;
-    uint32_t cap_frames;
-    uint32_t read_pos;
-    uint32_t write_pos;
-    uint32_t count_frames;
-    uint32_t pa_latency_frames;
+    int pull_started;
+    _Atomic int32_t stop_req;
+    _Atomic int32_t audio_live;
+    _Atomic uint32_t pa_latency_frames;
+    FletchSpscRing spsc;
     uint32_t sample_rate;
+    uint32_t target_fill;
     int32_t headless;
-    int32_t audio_live;
     int32_t had_live;
+    uint64_t pull_ctx;
+    fletch_audio_pull_cb_t pull_cb;
 #if FLETCH_HAVE_PULSE
     pa_simple *pa;
 #endif
@@ -2311,7 +2313,119 @@ uint32_t fletch_linux_poll_events(uint64_t handle, FletchLinuxEvent *out_events,
 }
 
 
+static void *linux_audio_pull_worker(void *arg) {
+    FletchLinuxAudio *ac = (FletchLinuxAudio *)arg;
+    float tmp[512];
+    struct timespec idle_slp = { .tv_sec = 0, .tv_nsec = 2000000L };
+    struct timespec busy_slp = { .tv_sec = 0, .tv_nsec = 500000L };
+    while (!atomic_load_explicit(&ac->stop_req, memory_order_acquire)) {
+        uint32_t q = fletch_spsc_queued(&ac->spsc);
+        if (q < ac->target_fill && ac->pull_cb != NULL) {
+            uint32_t want = ac->target_fill - q;
+            if (want > 256u) want = 256u;
+            uint32_t got = ac->pull_cb(ac->pull_ctx, tmp, (size_t)want * 2u);
+            if (got > 0u) {
+                if (got > want) got = want;
+                (void)fletch_spsc_push(&ac->spsc, tmp, got);
+            } else {
+                (void)nanosleep(&busy_slp, NULL);
+            }
+        } else {
+            (void)nanosleep(&idle_slp, NULL);
+        }
+    }
+    return NULL;
+}
+
 #if FLETCH_HAVE_PULSE || FLETCH_HAVE_ALSA
+static void linux_audio_close_backend(FletchLinuxAudio *ac) {
+#if FLETCH_HAVE_PULSE
+    if (ac->pa != NULL) {
+        pa_simple_free(ac->pa);
+        ac->pa = NULL;
+    }
+#endif
+#if FLETCH_HAVE_ALSA
+    if (ac->alsa != NULL) {
+        snd_pcm_close(ac->alsa);
+        ac->alsa = NULL;
+    }
+#endif
+    atomic_store_explicit(&ac->pa_latency_frames, 0u, memory_order_release);
+}
+
+static int linux_audio_open_backend(FletchLinuxAudio *ac) {
+    uint32_t sr = ac->sample_rate;
+#if FLETCH_HAVE_PULSE
+    pa_sample_spec spec = {
+        .format = PA_SAMPLE_FLOAT32LE,
+        .rate = sr,
+        .channels = 2,
+    };
+    int pa_err = 0;
+    uint32_t tlen_frames = (uint32_t)(((uint64_t)sr * 512ULL) / 48000ULL);
+    if (tlen_frames < 128u) tlen_frames = 128u;
+    uint32_t tlength = tlen_frames * 2u * (uint32_t)sizeof(float);
+    uint32_t minreq = (tlength / 2u) & ~7u;
+    if (minreq < 1024u) minreq = 1024u;
+    pa_buffer_attr attr = {
+        .maxlength = tlength * 2u,
+        .tlength = tlength,
+        .prebuf = (uint32_t)-1,
+        .minreq = minreq,
+        .fragsize = (uint32_t)-1,
+    };
+    ac->pa = pa_simple_new(NULL, "fletch", PA_STREAM_PLAYBACK, NULL, "audio", &spec, NULL, &attr, &pa_err);
+    if (ac->pa != NULL) {
+        atomic_store_explicit(&ac->audio_live, 1, memory_order_release);
+        return 1;
+    }
+#endif
+#if FLETCH_HAVE_ALSA
+    snd_pcm_t *pcm = NULL;
+    if (snd_pcm_open(&pcm, "default", SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK) == 0 && pcm != NULL) {
+        if (snd_pcm_set_params(
+                pcm,
+                SND_PCM_FORMAT_FLOAT_LE,
+                SND_PCM_ACCESS_RW_INTERLEAVED,
+                2u,
+                sr,
+                1,
+                12000u
+            ) == 0) {
+            ac->alsa = pcm;
+            atomic_store_explicit(&ac->audio_live, 1, memory_order_release);
+            return 1;
+        }
+        snd_pcm_close(pcm);
+    }
+#endif
+    atomic_store_explicit(&ac->audio_live, 0, memory_order_release);
+    return 0;
+}
+
+static int linux_audio_recover(FletchLinuxAudio *ac) {
+    atomic_store_explicit(&ac->audio_live, 0, memory_order_release);
+    linux_audio_close_backend(ac);
+    fletch_spsc_clear_consumer(&ac->spsc);
+    if (!ac->had_live) {
+        return 0;
+    }
+    struct timespec tick = { .tv_sec = 0, .tv_nsec = 10000000L };
+    while (!atomic_load_explicit(&ac->stop_req, memory_order_acquire)) {
+        for (int i = 0; i < 10; i++) {
+            if (atomic_load_explicit(&ac->stop_req, memory_order_acquire)) {
+                return 0;
+            }
+            (void)nanosleep(&tick, NULL);
+        }
+        if (linux_audio_open_backend(ac)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void *linux_audio_worker(void *arg) {
     FletchLinuxAudio *ac = (FletchLinuxAudio *)arg;
     float buf[512];
@@ -2322,21 +2436,12 @@ static void *linux_audio_worker(void *arg) {
     uint32_t pa_nodata_streak = 0u;
     uint32_t last_lat_frames = 0u;
 #endif
-    for (;;) {
-        (void)pthread_mutex_lock(&ac->mu);
-        if (ac->stop_req) {
-            (void)pthread_mutex_unlock(&ac->mu);
-            break;
+    while (!atomic_load_explicit(&ac->stop_req, memory_order_acquire)) {
+        uint32_t avail = fletch_spsc_queued(&ac->spsc);
+        uint32_t take = avail < 256u ? avail : 256u;
+        if (take > 0u) {
+            take = fletch_spsc_pop(&ac->spsc, buf, take);
         }
-        uint32_t take = ac->count_frames < 256u ? ac->count_frames : 256u;
-        for (uint32_t i = 0u; i < take; i++) {
-            uint32_t src = ac->read_pos * 2u;
-            buf[i * 2u] = ac->ring[src];
-            buf[i * 2u + 1u] = ac->ring[src + 1u];
-            ac->read_pos = (ac->read_pos + 1u) % ac->cap_frames;
-        }
-        ac->count_frames -= take;
-        (void)pthread_mutex_unlock(&ac->mu);
         if (take == 0u) {
 #if FLETCH_HAVE_PULSE
             if (ac->pa != NULL && pa_has_written && last_lat_frames > 0u) {
@@ -2346,31 +2451,24 @@ static void *linux_audio_worker(void *arg) {
                     int lat_err = 0;
                     pa_usec_t lat = pa_simple_get_latency(ac->pa, &lat_err);
                     if (lat == (pa_usec_t)-1 && lat_err != 0 && lat_err != PA_ERR_NODATA) {
-                        (void)pthread_mutex_lock(&ac->mu);
-                        ac->audio_live = 0;
-                        ac->pa_latency_frames = 0u;
-                        ac->count_frames = 0u;
-                        ac->read_pos = 0u;
-                        ac->write_pos = 0u;
-                        (void)pthread_mutex_unlock(&ac->mu);
-                        break;
+                        pa_has_written = 0;
+                        last_lat_frames = 0u;
+                        pa_nodata_streak = 0u;
+                        if (!linux_audio_recover(ac)) break;
+                        continue;
                     }
                     if (lat != (pa_usec_t)-1) {
                         uint64_t lf = ((uint64_t)lat * (uint64_t)ac->sample_rate) / 1000000ULL;
                         uint32_t lat_frames = (lf > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)lf;
                         pa_nodata_streak = 0u;
                         last_lat_frames = lat_frames;
-                        (void)pthread_mutex_lock(&ac->mu);
-                        ac->pa_latency_frames = lat_frames;
-                        (void)pthread_mutex_unlock(&ac->mu);
+                        atomic_store_explicit(&ac->pa_latency_frames, lat_frames, memory_order_release);
                     } else {
                         pa_nodata_streak += 1u;
                         if (pa_nodata_streak >= 25u) {
                             pa_nodata_streak = 0u;
                             last_lat_frames = 0u;
-                            (void)pthread_mutex_lock(&ac->mu);
-                            ac->pa_latency_frames = 0u;
-                            (void)pthread_mutex_unlock(&ac->mu);
+                            atomic_store_explicit(&ac->pa_latency_frames, 0u, memory_order_release);
                         }
                     }
                 }
@@ -2383,44 +2481,34 @@ static void *linux_audio_worker(void *arg) {
         if (ac->pa != NULL) {
             int pa_err = 0;
             if (pa_simple_write(ac->pa, buf, (size_t)take * 2u * sizeof(float), &pa_err) < 0) {
-                (void)pthread_mutex_lock(&ac->mu);
-                ac->audio_live = 0;
-                ac->pa_latency_frames = 0u;
-                ac->count_frames = 0u;
-                ac->read_pos = 0u;
-                ac->write_pos = 0u;
-                (void)pthread_mutex_unlock(&ac->mu);
-                break;
+                pa_has_written = 0;
+                last_lat_frames = 0u;
+                pa_nodata_streak = 0u;
+                if (!linux_audio_recover(ac)) break;
+                continue;
             }
             pa_has_written = 1;
             idle_ticks = 0u;
             int lat_err = 0;
             pa_usec_t lat = pa_simple_get_latency(ac->pa, &lat_err);
             if (lat == (pa_usec_t)-1 && lat_err != 0 && lat_err != PA_ERR_NODATA) {
-                (void)pthread_mutex_lock(&ac->mu);
-                ac->audio_live = 0;
-                ac->pa_latency_frames = 0u;
-                ac->count_frames = 0u;
-                ac->read_pos = 0u;
-                ac->write_pos = 0u;
-                (void)pthread_mutex_unlock(&ac->mu);
-                break;
+                pa_has_written = 0;
+                last_lat_frames = 0u;
+                pa_nodata_streak = 0u;
+                if (!linux_audio_recover(ac)) break;
+                continue;
             }
             if (lat != (pa_usec_t)-1) {
                 pa_nodata_streak = 0u;
                 uint64_t lf = ((uint64_t)lat * (uint64_t)ac->sample_rate) / 1000000ULL;
                 uint32_t lat_frames = (lf > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)lf;
                 last_lat_frames = lat_frames;
-                (void)pthread_mutex_lock(&ac->mu);
-                ac->pa_latency_frames = lat_frames;
-                (void)pthread_mutex_unlock(&ac->mu);
+                atomic_store_explicit(&ac->pa_latency_frames, lat_frames, memory_order_release);
             } else {
                 if (pa_nodata_streak < 25u) pa_nodata_streak += 1u;
                 if (pa_nodata_streak >= 25u) {
                     last_lat_frames = 0u;
-                    (void)pthread_mutex_lock(&ac->mu);
-                    ac->pa_latency_frames = 0u;
-                    (void)pthread_mutex_unlock(&ac->mu);
+                    atomic_store_explicit(&ac->pa_latency_frames, 0u, memory_order_release);
                 }
             }
             continue;
@@ -2430,17 +2518,9 @@ static void *linux_audio_worker(void *arg) {
         if (ac->alsa != NULL) {
             uint32_t off = 0u;
             int fatal = 0;
-            while (off < take) {
-                (void)pthread_mutex_lock(&ac->mu);
-                int stop = ac->stop_req;
-                (void)pthread_mutex_unlock(&ac->mu);
-                if (stop) break;
+            while (off < take && !atomic_load_explicit(&ac->stop_req, memory_order_acquire)) {
                 snd_pcm_sframes_t written = snd_pcm_writei(ac->alsa, buf + (size_t)off * 2u, (snd_pcm_uframes_t)(take - off));
                 if (written == -EINTR) {
-                    continue;
-                }
-                if (written == 0) {
-                    (void)nanosleep(&slp, NULL);
                     continue;
                 }
                 if (written == -EPIPE) {
@@ -2462,25 +2542,18 @@ static void *linux_audio_worker(void *arg) {
                     }
                     continue;
                 }
-                if (written == -EAGAIN) {
-                    (void)nanosleep(&slp, NULL);
+                if (written == -EAGAIN || written == 0) {
+                    (void)snd_pcm_wait(ac->alsa, 10);
                     continue;
                 }
-                if (written <= 0) {
+                if (written < 0) {
                     fatal = 1;
                     break;
                 }
                 off += (uint32_t)written;
             }
             if (fatal) {
-                (void)pthread_mutex_lock(&ac->mu);
-                ac->audio_live = 0;
-                ac->pa_latency_frames = 0u;
-                ac->count_frames = 0u;
-                ac->read_pos = 0u;
-                ac->write_pos = 0u;
-                (void)pthread_mutex_unlock(&ac->mu);
-                break;
+                if (!linux_audio_recover(ac)) break;
             }
         }
 #endif
@@ -2495,83 +2568,28 @@ uint64_t fletch_linux_audio_create(uint32_t sample_rate, int32_t headless_null) 
     if (ac == NULL) {
         return 0u;
     }
-    if (pthread_mutex_init(&ac->mu, NULL) != 0) {
-        free(ac);
-        return 0u;
-    }
+    atomic_init(&ac->stop_req, 0);
+    atomic_init(&ac->audio_live, 0);
+    atomic_init(&ac->pa_latency_frames, 0u);
     ac->sample_rate = sr;
     ac->headless = headless_null;
-    ac->cap_frames = sr;
-    ac->ring = calloc((size_t)ac->cap_frames * 2u, sizeof(float));
-    if (ac->ring == NULL) {
-        (void)pthread_mutex_destroy(&ac->mu);
+    uint32_t usable_cap = headless_null ? sr : 1024u;
+    ac->target_fill = (usable_cap < 1024u) ? (usable_cap / 2u) : 512u;
+    if (ac->target_fill < 128u) ac->target_fill = usable_cap;
+    if (!fletch_spsc_init(&ac->spsc, usable_cap)) {
         free(ac);
         return 0u;
     }
 
     if (!headless_null) {
-#if FLETCH_HAVE_PULSE
-        pa_sample_spec spec = {
-            .format = PA_SAMPLE_FLOAT32LE,
-            .rate = sr,
-            .channels = 2,
-        };
-        int pa_err = 0;
-        uint32_t target_bytes = (sr * 2u * (uint32_t)sizeof(float)) / 20u;
-        target_bytes &= ~7u;
-        if (target_bytes < 1024u) target_bytes = 1024u;
-        pa_buffer_attr attr = {
-            .maxlength = target_bytes * 2u,
-            .tlength = target_bytes,
-            .prebuf = (uint32_t)-1,
-            .minreq = (uint32_t)-1,
-            .fragsize = (uint32_t)-1,
-        };
-        ac->pa = pa_simple_new(NULL, "fletch", PA_STREAM_PLAYBACK, NULL, "audio", &spec, NULL, &attr, &pa_err);
-        if (ac->pa != NULL) {
-            ac->audio_live = 1;
-        }
-#endif
-#if FLETCH_HAVE_ALSA
-        if (!ac->audio_live) {
-            snd_pcm_t *pcm = NULL;
-            if (snd_pcm_open(&pcm, "default", SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK) == 0 && pcm != NULL) {
-                if (snd_pcm_set_params(
-                        pcm,
-                        SND_PCM_FORMAT_FLOAT_LE,
-                        SND_PCM_ACCESS_RW_INTERLEAVED,
-                        2u,
-                        sr,
-                        1,
-                        50000u
-                    ) == 0) {
-                    ac->alsa = pcm;
-                    ac->audio_live = 1;
-                } else {
-                    snd_pcm_close(pcm);
-                }
-            }
-        }
-#endif
 #if FLETCH_HAVE_PULSE || FLETCH_HAVE_ALSA
-        if (ac->audio_live) {
+        if (linux_audio_open_backend(ac)) {
             if (pthread_create(&ac->worker, NULL, linux_audio_worker, ac) == 0) {
                 ac->worker_started = 1;
                 ac->had_live = 1;
             } else {
-#if FLETCH_HAVE_PULSE
-                if (ac->pa != NULL) {
-                    pa_simple_free(ac->pa);
-                    ac->pa = NULL;
-                }
-#endif
-#if FLETCH_HAVE_ALSA
-                if (ac->alsa != NULL) {
-                    snd_pcm_close(ac->alsa);
-                    ac->alsa = NULL;
-                }
-#endif
-                ac->audio_live = 0;
+                linux_audio_close_backend(ac);
+                atomic_store_explicit(&ac->audio_live, 0, memory_order_release);
             }
         }
 #endif
@@ -2579,34 +2597,46 @@ uint64_t fletch_linux_audio_create(uint32_t sample_rate, int32_t headless_null) 
     return (uint64_t)(uintptr_t)ac;
 }
 
+__attribute__((weak)) extern uint32_t fletch_linux_audio_pull_cb(uint64_t ctx, float *out_pcm, size_t sample_count);
+
+int32_t fletch_linux_audio_start_pull(uint64_t handle, uint64_t ctx) {
+    if (handle == 0u || ctx == 0u || fletch_linux_audio_pull_cb == NULL) {
+        return 0;
+    }
+    FletchLinuxAudio *ac = (FletchLinuxAudio *)(uintptr_t)handle;
+    if (ac->pull_started) {
+        return 1;
+    }
+    ac->pull_ctx = ctx;
+    ac->pull_cb = fletch_linux_audio_pull_cb;
+    if (pthread_create(&ac->pull_worker, NULL, linux_audio_pull_worker, ac) == 0) {
+        ac->pull_started = 1;
+        return 1;
+    }
+    ac->pull_ctx = 0u;
+    ac->pull_cb = NULL;
+    return 0;
+}
+
 void fletch_linux_audio_destroy(uint64_t handle) {
     if (handle == 0u) {
         return;
     }
     FletchLinuxAudio *ac = (FletchLinuxAudio *)(uintptr_t)handle;
-    (void)pthread_mutex_lock(&ac->mu);
-    ac->stop_req = 1;
-    (void)pthread_mutex_unlock(&ac->mu);
+    atomic_store_explicit(&ac->stop_req, 1, memory_order_release);
+    if (ac->pull_started) {
+        (void)pthread_join(ac->pull_worker, NULL);
+        ac->pull_started = 0;
+    }
     if (ac->worker_started) {
         (void)pthread_join(ac->worker, NULL);
         ac->worker_started = 0;
     }
-#if FLETCH_HAVE_PULSE
-    if (ac->pa != NULL) {
-        pa_simple_free(ac->pa);
-        ac->pa = NULL;
-    }
+#if FLETCH_HAVE_PULSE || FLETCH_HAVE_ALSA
+    linux_audio_close_backend(ac);
 #endif
-#if FLETCH_HAVE_ALSA
-    if (ac->alsa != NULL) {
-        snd_pcm_close(ac->alsa);
-        ac->alsa = NULL;
-    }
-#endif
-    ac->audio_live = 0;
-    (void)pthread_mutex_destroy(&ac->mu);
-    free(ac->ring);
-    ac->ring = NULL;
+    atomic_store_explicit(&ac->audio_live, 0, memory_order_release);
+    fletch_spsc_destroy(&ac->spsc);
     free(ac);
 }
 
@@ -2615,25 +2645,12 @@ uint32_t fletch_linux_audio_push(uint64_t handle, const float *pcm, size_t sampl
         return 0u;
     }
     FletchLinuxAudio *ac = (FletchLinuxAudio *)(uintptr_t)handle;
-    size_t req_sz = sample_count / 2u;
-    uint32_t req = (req_sz > (size_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)req_sz;
-    // Always stage into the ring buffer so queued_frames() is exact and live Pulse/ALSA never blocks render (H01).
-    (void)pthread_mutex_lock(&ac->mu);
-    if (!ac->headless && ac->had_live && !ac->audio_live) {
-        (void)pthread_mutex_unlock(&ac->mu);
+    if (!ac->headless && ac->had_live && !atomic_load_explicit(&ac->audio_live, memory_order_acquire)) {
         return 0u;
     }
-    uint32_t space = ac->cap_frames - ac->count_frames;
-    uint32_t take = (req < space) ? req : space;
-    for (uint32_t i = 0u; i < take; i++) {
-        uint32_t dst = ac->write_pos * 2u;
-        ac->ring[dst] = pcm[i * 2u];
-        ac->ring[dst + 1u] = pcm[i * 2u + 1u];
-        ac->write_pos = (ac->write_pos + 1u) % ac->cap_frames;
-    }
-    ac->count_frames += take;
-    (void)pthread_mutex_unlock(&ac->mu);
-    return take;
+    size_t req_sz = sample_count / 2u;
+    uint32_t req = (req_sz > (size_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)req_sz;
+    return fletch_spsc_push(&ac->spsc, pcm, req);
 }
 
 uint32_t fletch_linux_audio_pull_test(uint64_t handle, float *out_pcm, size_t sample_count) {
@@ -2641,43 +2658,24 @@ uint32_t fletch_linux_audio_pull_test(uint64_t handle, float *out_pcm, size_t sa
     FletchLinuxAudio *ac = (FletchLinuxAudio *)(uintptr_t)handle;
     size_t req_sz = sample_count / 2u;
     uint32_t frames = (req_sz > (size_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)req_sz;
-    (void)pthread_mutex_lock(&ac->mu);
-    uint32_t avail = ac->count_frames;
-    uint32_t take = (frames < avail) ? frames : avail;
-    for (uint32_t i = 0u; i < take; i++) {
-        uint32_t src = ac->read_pos * 2u;
-        out_pcm[i * 2u] = ac->ring[src];
-        out_pcm[i * 2u + 1u] = ac->ring[src + 1u];
-        ac->read_pos = (ac->read_pos + 1u) % ac->cap_frames;
-    }
-    ac->count_frames -= take;
-    (void)pthread_mutex_unlock(&ac->mu);
-    if (take < frames) {
-        memset(out_pcm + (size_t)take * 2u, 0, (size_t)(frames - take) * 2u * sizeof(float));
-    }
-    return take;
+    return fletch_spsc_pop(&ac->spsc, out_pcm, frames);
 }
 
 uint32_t fletch_linux_audio_queued_frames(uint64_t handle) {
     if (handle == 0u) return 0u;
     FletchLinuxAudio *ac = (FletchLinuxAudio *)(uintptr_t)handle;
-    (void)pthread_mutex_lock(&ac->mu);
-    if (!ac->headless && ac->had_live && !ac->audio_live) {
-        (void)pthread_mutex_unlock(&ac->mu);
+    if (!ac->headless && ac->had_live && !atomic_load_explicit(&ac->audio_live, memory_order_acquire)) {
         return 0u;
     }
-    uint64_t q = (uint64_t)ac->count_frames + (uint64_t)ac->pa_latency_frames;
-    (void)pthread_mutex_unlock(&ac->mu);
+    uint64_t q = (uint64_t)fletch_spsc_queued(&ac->spsc) +
+        (uint64_t)atomic_load_explicit(&ac->pa_latency_frames, memory_order_acquire);
     return (q > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)q;
 }
 
 int32_t fletch_linux_audio_is_live(uint64_t handle) {
     if (handle == 0u) return 0;
     FletchLinuxAudio *ac = (FletchLinuxAudio *)(uintptr_t)handle;
-    (void)pthread_mutex_lock(&ac->mu);
-    int32_t live = ac->audio_live;
-    (void)pthread_mutex_unlock(&ac->mu);
-    return live;
+    return atomic_load_explicit(&ac->audio_live, memory_order_acquire);
 }
 
 int32_t fletch_linux_has_wayland(void) { return FLETCH_HAVE_WAYLAND; }

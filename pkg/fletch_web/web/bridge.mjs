@@ -628,15 +628,33 @@ export function createAudioStreamer(getAudioCtx, renderInterleavedFn, fallbackFn
   let epoch = 0;
   let activeRate = 48000;
   let consecutiveErrors = 0;
-  const chunkFrames = 4096;
+  const chunkFrames = 1024;
 
   let fellBack = false;
   let activeFallbackRate = 48000;
   let activeCtxRef = null;
+  let stateListenerCtx = null;
+  function onCtxStateChange() {
+    if (!active || disposed || !stateListenerCtx) return;
+    if ((stateListenerCtx.state === "suspended" || stateListenerCtx.state === "interrupted") &&
+        typeof stateListenerCtx.resume === "function") {
+      try {
+        const p = stateListenerCtx.resume();
+        if (p && typeof p.catch === "function") p.catch(() => {});
+      } catch {}
+    }
+  }
+  function detachStateListener() {
+    if (stateListenerCtx && typeof stateListenerCtx.removeEventListener === "function") {
+      try { stateListenerCtx.removeEventListener("statechange", onCtxStateChange); } catch {}
+    }
+    stateListenerCtx = null;
+  }
   function stop(isDispose = false) {
     epoch += 1;
     active = false;
     consecutiveErrors = 0;
+    detachStateListener();
     if (isDispose) disposed = true;
     startPromise = null;
     if (node) {
@@ -782,6 +800,11 @@ export function createAudioStreamer(getAudioCtx, renderInterleavedFn, fallbackFn
           };
           node = created;
           active = true;
+          if (typeof ctx.addEventListener === "function") {
+            detachStateListener();
+            stateListenerCtx = ctx;
+            try { ctx.addEventListener("statechange", onCtxStateChange); } catch { stateListenerCtx = null; }
+          }
           node.port.onmessage = (ev) => {
             if (ev.data && ev.data.type === "need" && active && !disposed) {
               pushChunk(activeRate);

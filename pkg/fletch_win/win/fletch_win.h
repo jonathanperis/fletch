@@ -394,6 +394,7 @@ int32_t fletch_win_end_frame(uint64_t handle);
 
 uint64_t fletch_win_audio_create(uint32_t sample_rate, int32_t headless_null);
 void fletch_win_audio_destroy(uint64_t handle);
+int32_t fletch_win_audio_start_pull(uint64_t handle, uint64_t ctx);
 uint32_t fletch_win_audio_push(uint64_t handle, const float *pcm, size_t sample_count);
 uint32_t fletch_win_audio_pull_test(uint64_t handle, float *out_pcm, size_t sample_count);
 uint32_t fletch_win_audio_queued_frames(uint64_t handle);

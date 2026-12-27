@@ -734,6 +734,68 @@ test "M36B Linux audio partial-push carry respects frames cap" {
 }
 
 @target(os: "linux")
+test "M92C Linux SPSC pull thread and @c_fn callback concurrent stress" {
+    let sr: u32 = 48000u32
+    provide { LinuxSys } {
+        let handle = LinuxSys.audio_create(sr, 1)
+        assert handle != 0u64
+        let key = std.hot.box_key<fletch.Mixer>()
+        let m0 = fletch.Mixer.new(sr)
+        let sid = m0.load_sound(fletch.SoundClip.sine(sr, 440.0f32, 1.0f32, 0.35f32))
+        assert m0.play(sid, 0.8f32, 0.0f32, 1.0f32, true) >= 0
+        let raw_box = match std.hot.try_box_new_shared_with_key(move m0, key) {
+            .Ok(r) => r,
+            .Err(_) => {
+                assert false
+                0u64
+            }
+        }
+        assert LinuxSys.audio_start_pull(handle, raw_box) != 0
+        let out: Vec<f32> = Vec.filled(512u64, 0.0f32)
+        let pulled_total: u64 = 0u64
+        let peak: f32 = 0.0f32
+        let mut_step: u64 = 0u64
+        while pulled_total < 4096u64 && mut_step < 5000000u64 {
+            mut_step += 1u64
+            if mut_step % 512u64 == 0u64 {
+                match std.hot.try_box_lease(raw_box, key) {
+                    .Claimed { value: (lease, m) } => {
+                        let vol = if (mut_step % 1024u64) == 0u64 { 0.7f32 } else { 0.9f32 }
+                        m.set_master_volume(vol)
+                        let v2 = m.play_priority(sid, 0.3f32, -0.2f32, 1.0f32, false, 1)
+                        if v2 >= 0 { m.stop_voice(v2) }
+                        std.hot.box_restore(move lease, move m)
+                    }
+                    .Busy | .Invalid => {}
+                }
+            }
+            if LinuxSys.audio_queued_frames(handle) > 0u32 {
+                let got = LinuxSys.audio_pull_test(handle, mut out).to_u64()
+                if got > 0u64 {
+                    pulled_total = pulled_total + got
+                    for i in 0..(got * 2u64) {
+                        assert std.f32.is_finite(out[i])
+                        let a = if out[i] < 0.0f32 { -out[i] } else { out[i] }
+                        if a > peak { peak = a }
+                    }
+                }
+            }
+        }
+        LinuxSys.audio_destroy(handle)
+        match std.hot.try_box_lease(raw_box, key) {
+            .Claimed { value: (lease, _m) } => {
+                std.hot.box_retire(move lease)
+            }
+            .Busy | .Invalid => {
+                assert false
+            }
+        }
+        assert pulled_total >= 4096u64
+        assert peak > 0.05f32
+    }
+}
+
+@target(os: "linux")
 test "M54 retained GpuMeshId parity vs Headless.Software on Linux Vulkan" {
     let floor_m = fletch.gen_mesh_plane(16.0f32, 16.0f32, fletch.Rgba.rgb(210u8, 210u8, 210u8))
     let cube_m = fletch.gen_mesh_cube(1.4f32, 1.4f32, 1.4f32, fletch.Rgba.rgb(225u8, 120u8, 75u8))

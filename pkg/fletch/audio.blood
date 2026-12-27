@@ -402,6 +402,7 @@ priv enum MusicKind {
     Qoa
     Wav
     Mp3
+    Ogg
 }
 
 /// Audio mixing sub-bus categories for independent gain and ducking control.
@@ -475,6 +476,28 @@ pub fn audio_clamp_stereo_simd(mut buf: [f32], count: u64) -> u64 {
         i = i + 1u64
     }
     n
+}
+
+/// Selects the best active voice slot to steal for a request with priority `req_priority`.
+/// Picks the lowest priority `<= req_priority`, breaking ties by smallest `ages[i]` (oldest).
+/// Returns `-1` when no slot qualifies. Verified bounds-safe under `--prove` (`0 checked`).
+pub fn audio_select_steal_victim(priorities: [i32], ages: [u64], req_priority: i32) -> i32 {
+    let n = std.num.min(priorities.len(), ages.len())
+    let best: i32 = -1
+    let best_prio: i32 = 0
+    let best_age: u64 = 0u64
+    for i in 0..n {
+        let p = priorities[i]
+        let a = ages[i]
+        if p <= req_priority {
+            if best < 0 || p < best_prio || (p == best_prio && a < best_age) {
+                best = i.to_i32()
+                best_prio = p
+                best_age = a
+            }
+        }
+    }
+    best
 }
 
 /// Applies a linear stereo gain ramp across `frames` interleaved `(L, R)` samples in place.
@@ -551,6 +574,7 @@ priv struct MusicSlot {
     qoa_loop_head_frames: u64 = 0u64
     qoa: Option<QoaStream> = .None
     mp3: Option<Mp3Stream> = .None
+    ogg: Option<OggStream> = .None
     wav: Option<SoundClip> = .None
 }
 
@@ -564,6 +588,7 @@ priv fn music_stream_pos_frames(slot: view MusicSlot) -> u64 {
     match slot.kind {
         .Qoa => match slot.qoa { .Some(st) => st.pos_frames, .None => 0u64 },
         .Mp3 => match slot.mp3 { .Some(st) => st.pos_frames, .None => 0u64 },
+        .Ogg => match slot.ogg { .Some(st) => st.pos_frames, .None => 0u64 },
         _ => 0u64,
     }
 }
@@ -592,6 +617,17 @@ priv fn music_stream_seek(mut slot: MusicSlot, target_f: u64) -> bool {
                 .None => false,
             }
         }
+        .Ogg => {
+            let prev = std.mem.replace(mut slot.ogg, .None)
+            match prev {
+                .Some(stream) => {
+                    let ok = stream.seek_frame(target_f)
+                    slot.ogg = .Some(move stream)
+                    ok
+                }
+                .None => false,
+            }
+        }
         _ => false,
     }
 }
@@ -614,6 +650,16 @@ priv fn music_stream_rewind(mut slot: MusicSlot) {
                 .Some(stream) => {
                     stream.rewind()
                     slot.mp3 = .Some(move stream)
+                }
+                .None => {}
+            }
+        }
+        .Ogg => {
+            let prev = std.mem.replace(mut slot.ogg, .None)
+            match prev {
+                .Some(stream) => {
+                    stream.rewind()
+                    slot.ogg = .Some(move stream)
                 }
                 .None => {}
             }
@@ -646,6 +692,17 @@ priv fn music_stream_decode_buf_head(mut slot: MusicSlot) -> u64 {
                 .None => 0u64,
             }
         }
+        .Ogg => {
+            let prev = std.mem.replace(mut slot.ogg, .None)
+            match prev {
+                .Some(stream) => {
+                    let got = stream.decode_next_frame(mut slot.pcm_buf)
+                    slot.ogg = .Some(move stream)
+                    got
+                }
+                .None => 0u64,
+            }
+        }
         _ => 0u64,
     }
 }
@@ -669,6 +726,17 @@ priv fn music_stream_decode_buf_tail(mut slot: MusicSlot) -> u64 {
                 .Some(stream) => {
                     let got = stream.decode_next_frame(mut slot.pcm_buf[2u64..])
                     slot.mp3 = .Some(move stream)
+                    got
+                }
+                .None => 0u64,
+            }
+        }
+        .Ogg => {
+            let prev = std.mem.replace(mut slot.ogg, .None)
+            match prev {
+                .Some(stream) => {
+                    let got = stream.decode_next_frame(mut slot.pcm_buf[2u64..])
+                    slot.ogg = .Some(move stream)
                     got
                 }
                 .None => 0u64,
@@ -714,7 +782,7 @@ priv fn music_stream_seek_and_fill(mut slot: MusicSlot, target_u: u64) -> bool {
 }
 
 priv fn refill_music_stream(mut slot: MusicSlot) -> bool {
-    if slot.kind != .Qoa && slot.kind != .Mp3 { return false }
+    if slot.kind != .Qoa && slot.kind != .Mp3 && slot.kind != .Ogg { return false }
     let got = music_stream_decode_buf_head(mut slot)
     if got == 0u64 && slot.looping {
         let ls = slot.loop_start_frame
@@ -1053,9 +1121,14 @@ priv struct VoiceRamp {
     cur_gain_l: f32 = 0.0f32
     cur_gain_r: f32 = 0.0f32
     gain_init: bool = false
+    last_out_l: f32 = 0.0f32
+    last_out_r: f32 = 0.0f32
     declick_l: f32 = 0.0f32
     declick_r: f32 = 0.0f32
+    declick_bus: AudioBus = .Sfx
     declick_rem: u64 = 0u64
+    priority: i32 = 0
+    age_seq: u64 = 0u64
 }
 
 @derive(Copy)
@@ -1084,6 +1157,8 @@ pub struct Mixer {
     pub bus_volumes: [f32; 3]
     bus_cur_volumes: [f32; 3]
     volumes_init: bool = false
+    pub voice_stealing: bool = true
+    next_voice_seq: u64 = 1u64
     pub duck_bus: AudioBus
     pub duck_enabled: bool
     pub duck_manual_active: bool
@@ -1126,6 +1201,8 @@ pub fn Mixer.new(raw_sr: u32) -> Mixer {
         bus_volumes: [1.0f32; 3],
         bus_cur_volumes: [1.0f32; 3],
         volumes_init: false,
+        voice_stealing: true,
+        next_voice_seq: 1u64,
         duck_bus: .Music,
         duck_enabled: false,
         duck_manual_active: false,
@@ -1204,6 +1281,107 @@ pub fn Mixer.get_bus_duck_gain(m: Mixer) -> f32 {
     m.duck_cur_gain
 }
 
+priv fn snapshot_voice_declick(mut v: Voice, mut r: VoiceRamp, force: bool) {
+    if v.active && !v.paused && (force || r.declick_rem == 0u64) {
+        r.declick_l = r.last_out_l
+        r.declick_r = r.last_out_r
+        r.declick_bus = v.bus
+        r.declick_rem = DECLICK_FRAMES
+    }
+}
+
+pub fn Mixer.set_voice_stealing(mut m: Mixer, enabled: bool) {
+    m.voice_stealing = enabled
+}
+
+pub fn Mixer.set_voice_priority(mut m: Mixer, voice_idx: i32, priority: i32) {
+    if voice_idx < 0 || voice_idx.to_u64() >= MAX_VOICES { return }
+    let u = voice_idx.to_u64()
+    if m.voices[u].active {
+        m.voice_ramp[u].priority = priority
+    }
+}
+
+pub fn Mixer.play_on_bus_priority(
+    mut m: Mixer,
+    id: SoundId,
+    bus: AudioBus,
+    volume: f32,
+    pan: f32,
+    pitch: f32,
+    looping: bool,
+    priority: i32,
+) -> i32 {
+    if !m.sounds.is_valid(id) || id.frames == 0u32 { return -1 }
+    let clamped_pitch = safe_clamp(pitch, 0.05f32, 8.0f32, 1.0f32)
+    let clamped_vol = safe_clamp(volume, 0.0f32, 2.0f32, 1.0f32)
+    let clamped_pan = safe_clamp(pan, -1.0f32, 1.0f32, 0.0f32)
+    for pass in 0..2u64 {
+        for i in 0..MAX_VOICES {
+            let can_use = !m.voices[i].active && (pass == 1u64 || m.voice_ramp[i].declick_rem == 0u64)
+            if can_use {
+                let seq = m.next_voice_seq
+                m.next_voice_seq = seq + 1u64
+                m.voices[i] = Voice {
+                    active: true,
+                    sound: id,
+                    bus,
+                    pos_frames: 0.0,
+                    volume: clamped_vol,
+                    pan: clamped_pan,
+                    pitch: clamped_pitch,
+                    looping,
+                    paused: false,
+                }
+                if m.voice_ramp[i].declick_rem > 0u64 {
+                    m.voice_ramp[i].cur_gain_l = 0.0f32
+                    m.voice_ramp[i].cur_gain_r = 0.0f32
+                    m.voice_ramp[i].gain_init = true
+                    m.voice_ramp[i].last_out_l = 0.0f32
+                    m.voice_ramp[i].last_out_r = 0.0f32
+                    m.voice_ramp[i].priority = priority
+                    m.voice_ramp[i].age_seq = seq
+                } else {
+                    m.voice_ramp[i] = VoiceRamp { priority, age_seq: seq }
+                }
+                return i.to_i32()
+            }
+        }
+    }
+    if !m.voice_stealing { return -1 }
+    let prios: [i32; 32] = [0; 32]
+    let ages: [u64; 32] = [0u64; 32]
+    for i in 0..MAX_VOICES {
+        prios[i] = m.voice_ramp[i].priority
+        ages[i] = m.voice_ramp[i].age_seq
+    }
+    let victim = audio_select_steal_victim(prios, ages, priority)
+    if victim < 0 { return -1 }
+    let u = victim.to_u64()
+    snapshot_voice_declick(mut m.voices[u], mut m.voice_ramp[u], true)
+    let seq = m.next_voice_seq
+    m.next_voice_seq = seq + 1u64
+    m.voices[u] = Voice {
+        active: true,
+        sound: id,
+        bus,
+        pos_frames: 0.0,
+        volume: clamped_vol,
+        pan: clamped_pan,
+        pitch: clamped_pitch,
+        looping,
+        paused: false,
+    }
+    m.voice_ramp[u].cur_gain_l = 0.0f32
+    m.voice_ramp[u].cur_gain_r = 0.0f32
+    m.voice_ramp[u].gain_init = true
+    m.voice_ramp[u].last_out_l = 0.0f32
+    m.voice_ramp[u].last_out_r = 0.0f32
+    m.voice_ramp[u].priority = priority
+    m.voice_ramp[u].age_seq = seq
+    victim
+}
+
 pub fn Mixer.play_on_bus(
     mut m: Mixer,
     id: SoundId,
@@ -1213,29 +1391,19 @@ pub fn Mixer.play_on_bus(
     pitch: f32,
     looping: bool,
 ) -> i32 {
-    if !m.sounds.is_valid(id) || id.frames == 0u32 { return -1 }
-    let clamped_pitch = safe_clamp(pitch, 0.05f32, 8.0f32, 1.0f32)
-    for pass in 0..2u64 {
-        for i in 0..MAX_VOICES {
-            let can_use = !m.voices[i].active && (pass == 1u64 || m.voice_ramp[i].declick_rem == 0u64)
-            if can_use {
-                m.voices[i] = Voice {
-                    active: true,
-                    sound: id,
-                    bus,
-                    pos_frames: 0.0,
-                    volume: safe_clamp(volume, 0.0f32, 2.0f32, 1.0f32),
-                    pan: safe_clamp(pan, -1.0f32, 1.0f32, 0.0f32),
-                    pitch: clamped_pitch,
-                    looping,
-                    paused: false,
-                }
-                m.voice_ramp[i] = VoiceRamp {}
-                return i.to_i32()
-            }
-        }
-    }
-    -1
+    m.play_on_bus_priority(id, bus, volume, pan, pitch, looping, 0)
+}
+
+pub fn Mixer.play_priority(
+    mut m: Mixer,
+    id: SoundId,
+    volume: f32,
+    pan: f32,
+    pitch: f32,
+    looping: bool,
+    priority: i32,
+) -> i32 {
+    m.play_on_bus_priority(id, .Sfx, volume, pan, pitch, looping, priority)
 }
 
 pub fn Mixer.play(
@@ -1246,24 +1414,20 @@ pub fn Mixer.play(
     pitch: f32,
     looping: bool,
 ) -> i32 {
-    m.play_on_bus(id, .Sfx, volume, pan, pitch, looping)
+    m.play_on_bus_priority(id, .Sfx, volume, pan, pitch, looping, 0)
 }
 
 pub fn Mixer.stop_voice(mut m: Mixer, voice_idx: i32) {
     if voice_idx < 0 || voice_idx.to_u64() >= MAX_VOICES { return }
     let u = voice_idx.to_u64()
-    if m.voices[u].active && !m.voices[u].paused && m.voice_ramp[u].declick_rem == 0u64 {
-        m.voice_ramp[u].declick_rem = DECLICK_FRAMES
-    }
+    snapshot_voice_declick(mut m.voices[u], mut m.voice_ramp[u], false)
     m.voices[u].active = false
 }
 
 pub fn Mixer.stop_sound(mut m: Mixer, id: SoundId) {
     for i in 0..MAX_VOICES {
         if m.voices[i].active && m.voices[i].sound == id {
-            if !m.voices[i].paused && m.voice_ramp[i].declick_rem == 0u64 {
-                m.voice_ramp[i].declick_rem = DECLICK_FRAMES
-            }
+            snapshot_voice_declick(mut m.voices[i], mut m.voice_ramp[i], false)
             m.voices[i].active = false
         }
     }
@@ -1271,9 +1435,7 @@ pub fn Mixer.stop_sound(mut m: Mixer, id: SoundId) {
 
 pub fn Mixer.stop_all(mut m: Mixer) {
     for i in 0..MAX_VOICES {
-        if m.voices[i].active && !m.voices[i].paused && m.voice_ramp[i].declick_rem == 0u64 {
-            m.voice_ramp[i].declick_rem = DECLICK_FRAMES
-        }
+        snapshot_voice_declick(mut m.voices[i], mut m.voice_ramp[i], false)
         m.voices[i].active = false
     }
 }
@@ -1282,9 +1444,7 @@ pub fn Mixer.pause_voice(mut m: Mixer, voice_idx: i32) {
     if voice_idx < 0 || voice_idx.to_u64() >= MAX_VOICES { return }
     let u = voice_idx.to_u64()
     if m.voices[u].active && !m.voices[u].paused {
-        if m.voice_ramp[u].declick_rem == 0u64 {
-            m.voice_ramp[u].declick_rem = DECLICK_FRAMES
-        }
+        snapshot_voice_declick(mut m.voices[u], mut m.voice_ramp[u], false)
         m.voices[u].paused = true
     }
 }
@@ -1297,6 +1457,8 @@ pub fn Mixer.resume_voice(mut m: Mixer, voice_idx: i32) {
         m.voice_ramp[u].cur_gain_l = 0.0f32
         m.voice_ramp[u].cur_gain_r = 0.0f32
         m.voice_ramp[u].gain_init = true
+        m.voice_ramp[u].last_out_l = 0.0f32
+        m.voice_ramp[u].last_out_r = 0.0f32
         m.voice_ramp[u].declick_rem = 0u64
         m.voice_ramp[u].declick_l = 0.0f32
         m.voice_ramp[u].declick_r = 0.0f32
@@ -1343,18 +1505,19 @@ pub fn Mixer.set_listener_3d(mut m: Mixer, listener: AudioListener3D) {
     m.listener = listener
 }
 
-pub fn Mixer.play_3d_on_bus(
+pub fn Mixer.play_3d_on_bus_priority(
     mut m: Mixer,
     id: SoundId,
     bus: AudioBus,
     source: AudioSource3D,
     volume: f32,
     looping: bool,
+    priority: i32,
 ) -> i32 {
     if !m.sounds.is_valid(id) || id.frames == 0u32 { return -1 }
     let sm = compute_spatial_params(m.listener, source)
     let base_vol = safe_clamp(volume, 0.0f32, 2.0f32, 1.0f32)
-    let vi = m.play_on_bus(id, bus, base_vol * sm.gain, sm.pan, sm.pitch_scale, looping)
+    let vi = m.play_on_bus_priority(id, bus, base_vol * sm.gain, sm.pan, sm.pitch_scale, looping, priority)
     if vi >= 0 {
         let u = vi.to_u64()
         m.voices[u].base_volume = base_vol
@@ -1366,6 +1529,28 @@ pub fn Mixer.play_3d_on_bus(
     vi
 }
 
+pub fn Mixer.play_3d_on_bus(
+    mut m: Mixer,
+    id: SoundId,
+    bus: AudioBus,
+    source: AudioSource3D,
+    volume: f32,
+    looping: bool,
+) -> i32 {
+    m.play_3d_on_bus_priority(id, bus, source, volume, looping, 0)
+}
+
+pub fn Mixer.play_3d_priority(
+    mut m: Mixer,
+    id: SoundId,
+    source: AudioSource3D,
+    volume: f32,
+    looping: bool,
+    priority: i32,
+) -> i32 {
+    m.play_3d_on_bus_priority(id, .Sfx, source, volume, looping, priority)
+}
+
 pub fn Mixer.play_3d(
     mut m: Mixer,
     id: SoundId,
@@ -1373,7 +1558,7 @@ pub fn Mixer.play_3d(
     volume: f32,
     looping: bool,
 ) -> i32 {
-    m.play_3d_on_bus(id, .Sfx, source, volume, looping)
+    m.play_3d_on_bus_priority(id, .Sfx, source, volume, looping, 0)
 }
 
 pub fn Mixer.update_voice_3d(mut m: Mixer, voice_idx: i32, source: AudioSource3D) {
@@ -1414,6 +1599,7 @@ priv fn reset_music_slot(mut slot: MusicSlot, kind: MusicKind, sr: u32, total: u
     let buf: Vec<f32> = match kind {
         .Qoa => Vec.filled((QOA_FRAME_LEN + 1u64) * 2u64, 0.0f32),
         .Mp3 => Vec.filled((MP3_MAX_FRAME_LEN + 1u64) * 2u64, 0.0f32),
+        .Ogg => Vec.filled((OGG_MAX_FRAME_LEN + 1u64) * 2u64, 0.0f32),
         _ => [],
     }
     let head: Vec<f32> = []
@@ -1454,6 +1640,7 @@ priv fn reset_music_slot(mut slot: MusicSlot, kind: MusicKind, sr: u32, total: u
     slot.qoa_loop_head_frames = 0u64
     slot.qoa = .None
     slot.mp3 = .None
+    slot.ogg = .None
     slot.wav = .None
 }
 
@@ -1493,19 +1680,23 @@ pub fn Mixer.load_music_wav(mut m: Mixer, bytes: [u8]) -> MusicId fails { AudioE
     fail AudioError.InvalidMusic
 }
 
-pub fn Mixer.load_music_ogg(mut m: Mixer, bytes: [u8]) -> MusicId fails { AudioError } {
-    let clip = decode_ogg_vorbis(bytes)?
-    let sr = clip.sample_rate
-    let total = clip.samples.len() / 2u64
+pub fn Mixer.insert_music_ogg(mut m: Mixer, move stream: OggStream) -> MusicId fails { AudioError } {
+    let sr = stream.sample_rate
+    let total = stream.total_frames
     for i in 0..m.music.len() {
         if !m.music[i].alive {
             let gen = m.music[i].gen
-            reset_music_slot(mut m.music[i], .Wav, sr, total)
-            m.music[i].wav = .Some(move clip)
+            reset_music_slot(mut m.music[i], .Ogg, sr, total)
+            m.music[i].ogg = .Some(move stream)
             return MusicId { id: i.to_u32(), gen, sample_rate: sr, total_frames: total.to_u32() }
         }
     }
     fail AudioError.InvalidMusic
+}
+
+pub fn Mixer.load_music_ogg(mut m: Mixer, bytes: [u8]) -> MusicId fails { AudioError } {
+    let stream = OggStream.open(bytes)?
+    m.insert_music_ogg(move stream)?
 }
 
 pub fn Mixer.insert_music_mp3(mut m: Mixer, move stream: Mp3Stream) -> MusicId fails { AudioError } {
@@ -1542,6 +1733,7 @@ pub fn Mixer.unload_music(mut m: Mixer, id: MusicId) -> bool {
     m.music[idx].paused = false
     m.music[idx].qoa = .None
     m.music[idx].mp3 = .None
+    m.music[idx].ogg = .None
     m.music[idx].wav = .None
     let empty_buf: Vec<f32> = []
     m.music[idx].pcm_buf = move empty_buf
@@ -1572,7 +1764,7 @@ pub fn Mixer.play_music(mut m: Mixer, id: MusicId) {
     m.music[idx].declick_rem = 0u64
     m.music[idx].declick_l = 0.0f32
     m.music[idx].declick_r = 0.0f32
-    if (m.music[idx].kind == .Qoa || m.music[idx].kind == .Mp3) && m.music[idx].buf_frames == 0u64 {
+    if (m.music[idx].kind == .Qoa || m.music[idx].kind == .Mp3 || m.music[idx].kind == .Ogg) && m.music[idx].buf_frames == 0u64 {
         if !refill_music_stream(mut m.music[idx]) {
             m.music[idx].playing = false
         }
@@ -1593,7 +1785,7 @@ pub fn Mixer.play_music_sync(mut m: Mixer, ids: [MusicId]) -> u32 {
         m.music[idx].played_frames = 0.0
         m.music[idx].buf_pos = 0.0
         m.music[idx].buf_frames = 0u64
-        if m.music[idx].kind == .Qoa || m.music[idx].kind == .Mp3 {
+        if m.music[idx].kind == .Qoa || m.music[idx].kind == .Mp3 || m.music[idx].kind == .Ogg {
             music_stream_rewind(mut m.music[idx])
         }
         m.play_music(id)
@@ -1679,7 +1871,7 @@ pub fn Mixer.set_music_loop_points(
     m.music[idx].loop_end_frame = le
     m.music[idx].loop_xfade_frames = xf
     m.music[idx].loop_xf_rem = 0u64
-    if m.music[idx].kind == .Qoa || m.music[idx].kind == .Mp3 {
+    if m.music[idx].kind == .Qoa || m.music[idx].kind == .Mp3 || m.music[idx].kind == .Ogg {
         let head: Vec<f32> = []
         let head_frames: u64 = 0u64
         if xf > 0u64 {
@@ -1722,6 +1914,17 @@ pub fn Mixer.set_music_loop_points(
                             .None => {}
                         }
                         m.music[idx].qoa = .Some(move stream)
+                    }
+                    .None => {}
+                }
+            } else if m.music[idx].kind == .Ogg {
+                let prev = std.mem.replace(mut m.music[idx].ogg, .None)
+                match prev {
+                    .Some(stream) => {
+                        let res = stream.extract_loop_head(ls, want)
+                        head = res.0
+                        head_frames = res.1
+                        m.music[idx].ogg = .Some(move stream)
                     }
                     .None => {}
                 }
@@ -1848,7 +2051,7 @@ pub fn Mixer.crossfade_music(
         m.music[ti].loop_xf_rem = 0u64
         m.music[ti].playing = true
         m.music[ti].paused = false
-        if m.music[ti].kind == .Qoa || m.music[ti].kind == .Mp3 {
+        if m.music[ti].kind == .Qoa || m.music[ti].kind == .Mp3 || m.music[ti].kind == .Ogg {
             if !music_stream_seek_and_fill(mut m.music[ti], ls) {
                 music_stream_rewind(mut m.music[ti])
                 let got = music_stream_decode_buf_head(mut m.music[ti])
@@ -1886,7 +2089,7 @@ pub fn Mixer.seek_music(mut m: Mixer, id: MusicId, seconds: f32) -> bool {
     let max_f = if m.music[idx].total_frames > 0u64 { m.music[idx].total_frames - 1u64 } else { 0u64 }
     let target_u = std.num.min(target_f.to_u64(), max_f)
     match m.music[idx].kind {
-        .Qoa | .Mp3 => {
+        .Qoa | .Mp3 | .Ogg => {
             music_stream_seek_and_fill(mut m.music[idx], target_u)
         }
         .Wav => {
@@ -2058,30 +2261,30 @@ pub fn Mixer.render_interleaved(mut m: Mixer, mut out: [f32]) -> u64 {
             std.f32.min(duck_goal, duck_start + duck_rate * chunk_frames.to_f32())
         }
 
-        // 1. Mix active voices (and pause/stop de-click tails) into per-bus buffers.
+        // 1. Mix any active de-click tails (including stolen voices) and active voices into per-bus buffers.
         for vi in 0..MAX_VOICES {
-            let bi = audio_bus_index(m.voices[vi].bus)
-            if !m.voices[vi].active || m.voices[vi].paused {
-                if m.voice_ramp[vi].declick_rem > 0u64 {
-                    let dn = std.num.min(m.voice_ramp[vi].declick_rem, chunk_frames)
-                    let rem = m.voice_ramp[vi].declick_rem
-                    let dl0 = m.voice_ramp[vi].declick_l
-                    let dr0 = m.voice_ramp[vi].declick_r
-                    let inv_dc = 1.0f32 / DECLICK_FRAMES.to_f32()
-                    for fi in 0..dn {
-                        let k = rem - fi
-                        let env = k.to_f32() * inv_dc
-                        let base = fi * 2u64
-                        m.bus_bufs[bi][base] = dsp_flush(m.bus_bufs[bi][base] + dl0 * env)
-                        m.bus_bufs[bi][base + 1u64] = dsp_flush(m.bus_bufs[bi][base + 1u64] + dr0 * env)
-                    }
-                    m.voice_ramp[vi].declick_rem = rem - dn
-                    if m.voice_ramp[vi].declick_rem == 0u64 {
-                        m.voice_ramp[vi].declick_l = 0.0f32
-                        m.voice_ramp[vi].declick_r = 0.0f32
-                    }
+            if m.voice_ramp[vi].declick_rem > 0u64 {
+                let dbi = audio_bus_index(m.voice_ramp[vi].declick_bus)
+                let dn = std.num.min(m.voice_ramp[vi].declick_rem, chunk_frames)
+                let rem = m.voice_ramp[vi].declick_rem
+                let dl0 = m.voice_ramp[vi].declick_l
+                let dr0 = m.voice_ramp[vi].declick_r
+                let inv_dc = 1.0f32 / DECLICK_FRAMES.to_f32()
+                for fi in 0..dn {
+                    let k = rem - fi
+                    let env = k.to_f32() * inv_dc
+                    let base = fi * 2u64
+                    m.bus_bufs[dbi][base] = dsp_flush(m.bus_bufs[dbi][base] + dl0 * env)
+                    m.bus_bufs[dbi][base + 1u64] = dsp_flush(m.bus_bufs[dbi][base + 1u64] + dr0 * env)
                 }
-            } else {
+                m.voice_ramp[vi].declick_rem = rem - dn
+                if m.voice_ramp[vi].declick_rem == 0u64 {
+                    m.voice_ramp[vi].declick_l = 0.0f32
+                    m.voice_ramp[vi].declick_r = 0.0f32
+                }
+            }
+            if m.voices[vi].active && !m.voices[vi].paused {
+                let bi = audio_bus_index(m.voices[vi].bus)
                 let sid = m.voices[vi].sound
                 let idx = sid.id.to_u64()
                 if sid.gen == 0u32 || idx >= m.sounds.slots.len() ||
@@ -2168,8 +2371,8 @@ pub fn Mixer.render_interleaved(mut m: Mixer, mut out: [f32]) -> u64 {
                                 m.voice_ramp[vi].cur_gain_l = tgt_gl
                                 m.voice_ramp[vi].cur_gain_r = tgt_gr
                                 m.voice_ramp[vi].gain_init = true
-                                m.voice_ramp[vi].declick_l = last_l
-                                m.voice_ramp[vi].declick_r = last_r
+                                m.voice_ramp[vi].last_out_l = last_l
+                                m.voice_ramp[vi].last_out_r = last_r
                             }
                         }
                         .None => {
@@ -2332,7 +2535,7 @@ pub fn Mixer.render_interleaved(mut m: Mixer, mut out: [f32]) -> u64 {
                         }
                     }
                 }
-                .Qoa | .Mp3 => {
+                .Qoa | .Mp3 | .Ogg => {
                     let bpos = m.music[mi].buf_pos
                     let bframes = m.music[mi].buf_frames
                     let played = m.music[mi].played_frames
@@ -2686,6 +2889,10 @@ pub service Audio {
     fn set_music_loop_points(id: MusicId, start_sec: f32, end_sec: f32, xfade_sec: f32) -> bool
     fn fade_music(id: MusicId, target_volume: f32, duration_sec: f32, stop_on_end: bool) -> bool
     fn crossfade_music(from_id: MusicId, to_id: MusicId, duration_sec: f32) -> bool
+    fn play_sound_priority(id: SoundId, bus: AudioBus, volume: f32, pan: f32, pitch: f32, looping: bool, priority: i32) -> i32
+    fn play_sound_3d_priority(id: SoundId, bus: AudioBus, source: AudioSource3D, volume: f32, looping: bool, priority: i32) -> i32
+    fn set_voice_priority(voice_idx: i32, priority: i32)
+    fn set_voice_stealing(enabled: bool)
     fn active_voices() -> u32
 }
 
@@ -2759,6 +2966,18 @@ pub fn fade_music(id: MusicId, target_volume: f32, duration_sec: f32, stop_on_en
 pub fn crossfade_music(from_id: MusicId, to_id: MusicId, duration_sec: f32) -> bool needs { Audio } {
     Audio.crossfade_music(from_id, to_id, duration_sec)
 }
+pub fn play_sound_priority(id: SoundId, bus: AudioBus, volume: f32, pan: f32, pitch: f32, looping: bool, priority: i32) -> i32 needs { Audio } {
+    Audio.play_sound_priority(id, bus, volume, pan, pitch, looping, priority)
+}
+pub fn play_sound_3d_priority(id: SoundId, bus: AudioBus, source: AudioSource3D, volume: f32, looping: bool, priority: i32) -> i32 needs { Audio } {
+    Audio.play_sound_3d_priority(id, bus, source, volume, looping, priority)
+}
+pub fn set_voice_priority(voice_idx: i32, priority: i32) needs { Audio } {
+    Audio.set_voice_priority(voice_idx, priority)
+}
+pub fn set_voice_stealing(enabled: bool) needs { Audio } {
+    Audio.set_voice_stealing(enabled)
+}
 pub fn active_voices() -> u32 needs { Audio } { Audio.active_voices() }
 
 /// Control service paired with `fletch.Headless.Audio` for deterministic PCM rendering tests.
@@ -2831,7 +3050,10 @@ pub layer fletch.Headless.Audio(sample_rate: u32): Audio, fletch.Headless.AudioC
     fn update_voice_3d(voice_idx: i32, source: AudioSource3D) { Shared.with_mutex(state) { mut m => m.update_voice_3d(voice_idx, source) } }
     fn load_music_qoa(bytes: [u8]) -> MusicId fails { AudioError } { Shared.with_mutex(state) { mut m => m.load_music_qoa(bytes)? } }
     fn load_music_wav(bytes: [u8]) -> MusicId fails { AudioError } { Shared.with_mutex(state) { mut m => m.load_music_wav(bytes)? } }
-    fn load_music_ogg(bytes: [u8]) -> MusicId fails { AudioError } { Shared.with_mutex(state) { mut m => m.load_music_ogg(bytes)? } }
+    fn load_music_ogg(bytes: [u8]) -> MusicId fails { AudioError } {
+        let stream = OggStream.open(bytes)?
+        Shared.with_mutex(state) { mut m => m.insert_music_ogg(move stream)? }
+    }
     fn load_music_mp3(bytes: [u8]) -> MusicId fails { AudioError } {
         let stream = Mp3Stream.open(bytes)?
         Shared.with_mutex(state) { mut m => m.insert_music_mp3(move stream)? }
@@ -2881,6 +3103,18 @@ pub layer fletch.Headless.Audio(sample_rate: u32): Audio, fletch.Headless.AudioC
     }
     fn crossfade_music(from_id: MusicId, to_id: MusicId, duration_sec: f32) -> bool {
         Shared.with_mutex(state) { mut m => m.crossfade_music(from_id, to_id, duration_sec) }
+    }
+    fn play_sound_priority(id: SoundId, bus: AudioBus, volume: f32, pan: f32, pitch: f32, looping: bool, priority: i32) -> i32 {
+        Shared.with_mutex(state) { mut m => m.play_on_bus_priority(id, bus, volume, pan, pitch, looping, priority) }
+    }
+    fn play_sound_3d_priority(id: SoundId, bus: AudioBus, source: AudioSource3D, volume: f32, looping: bool, priority: i32) -> i32 {
+        Shared.with_mutex(state) { mut m => m.play_3d_on_bus_priority(id, bus, source, volume, looping, priority) }
+    }
+    fn set_voice_priority(voice_idx: i32, priority: i32) {
+        Shared.with_mutex(state) { mut m => m.set_voice_priority(voice_idx, priority) }
+    }
+    fn set_voice_stealing(enabled: bool) {
+        Shared.with_mutex(state) { mut m => m.set_voice_stealing(enabled) }
     }
     fn active_voices() -> u32 {
         Shared.with_mutex(state) { m => m.active_voice_count() }
