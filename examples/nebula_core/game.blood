@@ -563,6 +563,43 @@ priv fn render_nebula_pip(g: NebulaState, a: NebulaAssets) needs { fletch.Draw }
     }
 }
 
+priv fn neb_tile_hash(x: u32, y: u32, seed: u32) -> f32 {
+    let h0 = x.wrapping_mul(374761393u32)
+        .wrapping_add(y.wrapping_mul(668265263u32))
+        .wrapping_add(seed.wrapping_mul(2147483647u32))
+    let h1 = (h0 ^ (h0 >> 13u32)).wrapping_mul(1274126177u32)
+    let h2 = h1 ^ (h1 >> 16u32)
+    (h2 & 0xFFFFu32).to_f32() / 65535.0f32
+}
+
+priv fn neb_vnoise_tile(u: f32, v: f32, period: u32, seed: u32) -> f32 {
+    let pf = period.to_f32()
+    let fx = u * pf
+    let fy = v * pf
+    let ix = std.f32.floor(fx).to_u32() % period
+    let iy = std.f32.floor(fy).to_u32() % period
+    let nx = (ix + 1u32) % period
+    let ny = (iy + 1u32) % period
+    let tx = fx - std.f32.floor(fx)
+    let ty = fy - std.f32.floor(fy)
+    let sx = tx * tx * tx * (tx * (tx * 6.0f32 - 15.0f32) + 10.0f32)
+    let sy = ty * ty * ty * (ty * (ty * 6.0f32 - 15.0f32) + 10.0f32)
+    let n00 = neb_tile_hash(ix, iy, seed)
+    let n10 = neb_tile_hash(nx, iy, seed)
+    let n01 = neb_tile_hash(ix, ny, seed)
+    let n11 = neb_tile_hash(nx, ny, seed)
+    let lx0 = n00 + (n10 - n00) * sx
+    let lx1 = n01 + (n11 - n01) * sx
+    lx0 + (lx1 - lx0) * sy
+}
+
+priv fn neb_fbm_tile(u: f32, v: f32) -> f32 {
+    0.50f32 * neb_vnoise_tile(u, v, 4u32, 19u32)
+        + 0.25f32 * neb_vnoise_tile(u, v, 8u32, 41u32)
+        + 0.15f32 * neb_vnoise_tile(u, v, 16u32, 73u32)
+        + 0.10f32 * neb_vnoise_tile(u, v, 32u32, 109u32)
+}
+
 priv fn make_volcanic_canyon_pbr() -> (image.Image, image.Image, image.Image, image.Image) {
     let csz: u32 = 128u32
     let n = csz.to_u64() * csz.to_u64() * 4u64
@@ -571,34 +608,29 @@ priv fn make_volcanic_canyon_pbr() -> (image.Image, image.Image, image.Image, im
     let mra: Vec<u8> = Vec.filled(n, 255u8)
     let ems: Vec<u8> = Vec.filled(n, 0u8)
     for py in 0..csz {
-        let ay = (py.to_f32() + 0.5f32) / csz.to_f32() * std.f32.TAU
+        let v = (py.to_f32() + 0.5f32) / csz.to_f32()
         for px in 0..csz {
-            let ax = (px.to_f32() + 0.5f32) / csz.to_f32() * std.f32.TAU
-            // Seamless periodic fractured obsidian/indigo basalt rock (diagonal grain, zero zebra ripples)
-            let warp_x = std.f32.sin(ax * 2.0f32 + std.f32.cos(ay * 3.0f32) * 0.9f32) * 0.65f32
-            let warp_y = std.f32.cos(ay * 2.0f32 - std.f32.sin(ax * 3.0f32) * 0.8f32) * 0.55f32
-            let strata = 0.5f32 + 0.5f32 * std.f32.sin(ay * 3.0f32 + ax * 2.0f32 + warp_x * 2.8f32)
-            let diag_a = 0.5f32 + 0.5f32 * std.f32.sin(ax * 5.0f32 + ay * 4.0f32 + warp_y * 2.2f32)
-            let diag_b = 0.5f32 + 0.5f32 * std.f32.cos(ax * 8.0f32 - ay * 6.0f32 + warp_x * 1.9f32)
-            let crag = 0.5f32 + 0.5f32 * std.f32.sin(ax * 11.0f32 - ay * 9.0f32) * std.f32.cos(ax * 7.0f32 + ay * 13.0f32)
-            let micro = 0.5f32 + 0.5f32 * std.f32.sin(ax * 19.0f32 + ay * 17.0f32)
-            let h_val = strata * 0.25f32 + diag_a * 0.28f32 + diag_b * 0.22f32 + crag * 0.17f32 + micro * 0.08f32
+            let u = (px.to_f32() + 0.5f32) / csz.to_f32()
+            // Crisp isotropic ridged volcanic obsidian-indigo basalt (zero directional sine worms)
+            let f0 = neb_fbm_tile(u, v)
+            let ridge = 1.0f32 - std.f32.abs(2.0f32 * neb_vnoise_tile(u, v, 8u32, 137u32) - 1.0f32)
+            let h_val = f0 * 0.62f32 + ridge * 0.38f32
             let off = (py.to_u64() * csz.to_u64() + px.to_u64()) * 4u64
-            let r = 18.0f32 + strata * 6.0f32 + diag_a * 7.0f32 + diag_b * 6.0f32 + crag * 5.0f32
-            let g = 16.0f32 + strata * 5.0f32 + diag_a * 6.0f32 + diag_b * 5.0f32 + crag * 4.0f32 + micro * 2.0f32
-            let b = 38.0f32 + strata * 10.0f32 + diag_a * 11.0f32 + diag_b * 8.0f32 + crag * 5.0f32 + micro * 2.0f32
+            let r = 14.0f32 + f0 * 14.0f32 + ridge * 8.0f32
+            let g = 12.0f32 + f0 * 14.0f32 + ridge * 8.0f32
+            let b = 32.0f32 + f0 * 24.0f32 + ridge * 12.0f32
             cpx[off] = std.f32.clamp(r, 0.0f32, 255.0f32).to_u8()
             cpx[off + 1u64] = std.f32.clamp(g, 0.0f32, 255.0f32).to_u8()
             cpx[off + 2u64] = std.f32.clamp(b, 0.0f32, 255.0f32).to_u8()
             let hb = std.f32.clamp(h_val * 255.0f32, 0.0f32, 255.0f32).to_u8()
             hgt[off] = hb; hgt[off + 1u64] = hb; hgt[off + 2u64] = hb
-            mra[off] = std.f32.clamp(160.0f32 + h_val * 92.0f32, 110.0f32, 255.0f32).to_u8()
-            mra[off + 1u64] = std.f32.clamp(188.0f32 - diag_b * 52.0f32, 112.0f32, 204.0f32).to_u8()
-            mra[off + 2u64] = std.f32.clamp(24.0f32 + crag * 48.0f32, 24.0f32, 72.0f32).to_u8()
+            mra[off] = std.f32.clamp(158.0f32 + h_val * 94.0f32, 110.0f32, 255.0f32).to_u8()
+            mra[off + 1u64] = std.f32.clamp(198.0f32 - ridge * 68.0f32, 108.0f32, 198.0f32).to_u8()
+            mra[off + 2u64] = std.f32.clamp(28.0f32 + ridge * 56.0f32, 28.0f32, 84.0f32).to_u8()
             ems[off] = 0u8; ems[off + 1u64] = 0u8; ems[off + 2u64] = 0u8; ems[off + 3u64] = 255u8
         }
     }
-    let norm = fletch.image_height_to_normal(image.Image { w: csz, h: csz, pixels: hgt }, 1.6f32)
+    let norm = fletch.image_height_to_normal(image.Image { w: csz, h: csz, pixels: hgt }, 1.45f32)
     (image.Image { w: csz, h: csz, pixels: cpx }, norm, image.Image { w: csz, h: csz, pixels: mra }, image.Image { w: csz, h: csz, pixels: ems })
 }
 
@@ -630,7 +662,13 @@ priv fn scale_mesh_uvs(src: view fletch.Mesh3D, sx: f32, sy: f32) -> fletch.Mesh
     let verts: Vec<fletch.Vertex3D> = Vec.with_capacity(n)
     for vi in 0..n {
         let v = src.vertices[vi]
-        verts.push(fletch.Vertex3D.new(v.pos, v.normal, math.Vec2.new(v.uv.x * sx, v.uv.y * sy), v.color))
+        let t_y = std.f32.clamp((v.pos.y + 0.5f32) / 4.2f32, 0.0f32, 1.0f32)
+        let col = fletch.Rgba.rgb(
+            (148.0f32 + (225.0f32 - 148.0f32) * t_y).to_u8(),
+            (152.0f32 + (220.0f32 - 152.0f32) * t_y).to_u8(),
+            (188.0f32 + (255.0f32 - 188.0f32) * t_y).to_u8(),
+        )
+        verts.push(fletch.Vertex3D.new(v.pos, v.normal, math.Vec2.new(v.uv.x * sx, v.uv.y * sy), col))
     }
     let idxs: Vec<u32> = Vec.with_capacity(src.indices.len())
     for ii in 0..src.indices.len() { idxs.push(src.indices[ii]) }
@@ -697,12 +735,12 @@ priv fn draw_nebula_world(
         a.brass_mat
     }
     let v2_hazard_mat = fletch.Material3D {
-        albedo: fletch.Rgba.rgb(242u8, 42u8, 68u8),
+        albedo: fletch.Rgba.rgb(210u8, 18u8, 42u8),
         metallic: 0.18f32,
         roughness: 0.16f32,
         specular: 1.0f32,
-        emissive: fletch.Rgba.rgb(255u8, 42u8, 72u8),
-        emissive_strength: 3.4f32,
+        emissive: fletch.Rgba.rgb(255u8, 18u8, 42u8),
+        emissive_strength: 2.05f32,
     }
     let amber_nav = fletch.Material3D {
         albedo: fletch.WHITE,
@@ -744,8 +782,9 @@ priv fn draw_nebula_world(
     if draw_sky {
         let scroll = g.time * g.speed
         let z_off = scroll - std.f32.floor(scroll / 8.0f32) * 8.0f32
-        for pi in 0..5u64 {
-            let pz = -2.0f32 - pi.to_f32() * 8.0f32 + z_off
+        for pi in 0..6u64 {
+            let pz = -4.8f32 - pi.to_f32() * 8.0f32 + z_off
+            if pz > -1.8f32 { continue }
             for si in 0..2u64 {
                 let side_s = if si == 0u64 { -1.0f32 } else { 1.0f32 }
                 let px = side_s * 4.6f32
@@ -1141,7 +1180,7 @@ pub fn render_nebula_frame_v2(
         normal_map: c_norm_tex,
         metallic_roughness_map: c_mra_tex,
         emissive_map: fletch.TextureId.NONE,
-        normal_scale: 0.82f32,
+        normal_scale: 0.78f32,
         occlusion_strength: 0.90f32,
         use_mr_ao: true,
     }
