@@ -2411,17 +2411,29 @@ struct SkyVary {
   let t_sky = select(0.0, su.fx_params.z, abs(su.fx_params.z) < 1e7);
   if (su.fx_params.x > 0.0 && d.y > -0.05) {
     let sd = clamp(su.fx_params.x, 0.0, 1.0);
-    let ix = floor(d.x * 96.0);
-    let iy = floor(d.y * 96.0);
-    let iz = floor(d.z * 96.0);
-    let sraw = sin(ix * 127.1 + iy * 311.7 + iz * 74.7) * 43758.5453;
-    let h = sraw - floor(sraw);
-    let thr = 1.0 - sd * 0.04;
-    if (h > thr) {
-      let tw = 0.65 + 0.35 * sin(t_sky * 2.5 + h * 120.0);
+    let p = d * 190.0;
+    let cell = floor(p);
+    let f = p - cell - vec3f(0.5);
+    let r1 = sin(cell.x * 127.1 + cell.y * 311.7 + cell.z * 74.7) * 43758.5453;
+    let r2 = sin(cell.x * 269.5 + cell.y * 183.3 + cell.z * 246.1) * 43758.5453;
+    let r3 = sin(cell.x * 113.5 + cell.y * 271.9 + cell.z * 124.6) * 43758.5453;
+    let h1 = r1 - floor(r1);
+    let h2 = r2 - floor(r2);
+    let h3 = r3 - floor(r3);
+    let thr = 1.0 - sd * 0.08;
+    if (h1 > thr) {
+      let h4 = (h1 * 17.3) - floor(h1 * 17.3);
+      let ofs = (vec3f(h2, h3, h4) - vec3f(0.5)) * 0.56;
+      let dist = length(f - ofs);
+      let raw = clamp((0.24 - dist) / 0.20, 0.0, 1.0);
+      let pin = raw * raw * (3.0 - 2.0 * raw);
+      let core = pin * pin;
+      let tw = 0.70 + 0.30 * sin(t_sky * 2.5 + h1 * 120.0);
       let hf = clamp((d.y + 0.05) * 4.0, 0.0, 1.0);
-      let sb = ((h - thr) / max(1.0 - thr, 0.0001)) * tw * hf * 1.4;
-      col += vec3f(sb, sb * 0.97, sb * 1.08);
+      let mag = (h1 - thr) / max(1.0 - thr, 0.0001);
+      let sb = (0.35 + 1.65 * mag * mag) * core * tw * hf;
+      let st = mix(vec3f(1.0, 0.86, 0.68), vec3f(0.76, 0.90, 1.08), h2);
+      col += st * sb;
     }
   }
   if (su.fx_params.y > 0.0 && d.y > 0.02) {
@@ -3368,17 +3380,29 @@ void main() {
   float tSky = (abs(u_sky[5].z) < 1e7) ? u_sky[5].z : 0.0;
   if (u_sky[5].x > 0.0 && d.y > -0.05) {
     float sd = clamp(u_sky[5].x, 0.0, 1.0);
-    float ix = floor(d.x * 96.0);
-    float iy = floor(d.y * 96.0);
-    float iz = floor(d.z * 96.0);
-    float sraw = sin(ix * 127.1 + iy * 311.7 + iz * 74.7) * 43758.5453;
-    float h = sraw - floor(sraw);
-    float thr = 1.0 - sd * 0.04;
-    if (h > thr) {
-      float tw = 0.65 + 0.35 * sin(tSky * 2.5 + h * 120.0);
+    vec3 p = d * 190.0;
+    vec3 cell = floor(p);
+    vec3 f = p - cell - vec3(0.5);
+    float r1 = sin(cell.x * 127.1 + cell.y * 311.7 + cell.z * 74.7) * 43758.5453;
+    float r2 = sin(cell.x * 269.5 + cell.y * 183.3 + cell.z * 246.1) * 43758.5453;
+    float r3 = sin(cell.x * 113.5 + cell.y * 271.9 + cell.z * 124.6) * 43758.5453;
+    float h1 = r1 - floor(r1);
+    float h2 = r2 - floor(r2);
+    float h3 = r3 - floor(r3);
+    float thr = 1.0 - sd * 0.08;
+    if (h1 > thr) {
+      float h4 = (h1 * 17.3) - floor(h1 * 17.3);
+      vec3 ofs = (vec3(h2, h3, h4) - vec3(0.5)) * 0.56;
+      float dist = length(f - ofs);
+      float raw = clamp((0.24 - dist) / 0.20, 0.0, 1.0);
+      float pin = raw * raw * (3.0 - 2.0 * raw);
+      float core = pin * pin;
+      float tw = 0.70 + 0.30 * sin(tSky * 2.5 + h1 * 120.0);
       float hf = clamp((d.y + 0.05) * 4.0, 0.0, 1.0);
-      float sb = ((h - thr) / max(1.0 - thr, 0.0001)) * tw * hf * 1.4;
-      col += vec3(sb, sb * 0.97, sb * 1.08);
+      float mag = (h1 - thr) / max(1.0 - thr, 0.0001);
+      float sb = (0.35 + 1.65 * mag * mag) * core * tw * hf;
+      vec3 st = mix(vec3(1.0, 0.86, 0.68), vec3(0.76, 0.90, 1.08), h2);
+      col += st * sb;
     }
   }
   if (u_sky[5].y > 0.0 && d.y > 0.02) {
@@ -6319,7 +6343,7 @@ function createM15WebGl2Backend(canvas, width, height) {
           const shC3dTag = (item.targetRt >>> 8) & 0xFF;
           const shC3dIdx1 = shC3dTag > 0 ? ((item.flags & 0xFFFF) || shC3dTag) : 0;
           gl.viewport(casc * shadowSize, 0, shadowSize, shadowSize);
-          const shEnv = casc === 1 ? envArrC1 : envArr;
+          const shEnv = casc === 1 ? envArrC1 : envRaw;
           if (shC3dIdx1 > 0 && shC3dIdx1 <= c3dCount) {
             const cBase = (shC3dIdx1 - 1) * M15_C3D_DRAW_BYTES;
             const cU = new Uint32Array(c3dDrawsStaging.buffer, c3dDrawsStaging.byteOffset + cBase, 12);
@@ -6510,7 +6534,7 @@ function createM15WebGl2Backend(canvas, width, height) {
               gl.uniform4fv(loc.epar, sf.subarray(68, 72));
               if (loc.rig) gl.uniform4fv(loc.rig, sf.subarray(72, 120));
               if (loc.params) gl.uniform4fv(loc.params, pf);
-              if (loc.env) gl.uniform4fv(loc.env, envArr);
+              if (loc.env) gl.uniform4fv(loc.env, envRaw);
               ext3dF32[42] = vpW;
               ext3dF32[43] = vpH;
               if (loc.ext) gl.uniform4fv(loc.ext, ext3dF32);
@@ -6567,7 +6591,6 @@ function createM15WebGl2Backend(canvas, width, height) {
           if (item.instanceCount > 0) {
             gl.useProgram(prog3Inst);
             gl.uniform4fv(locs.p3IData, uArr);
-            gl.uniform4fv(locs.p3IEnv, envArr);
             gl.uniform4fv(locs.p3IExt, ext3dF32);
             gl.uniform1f(locs.p3IFlip, flipY);
             gl.uniform1i(locs.p3ITex, 0);
@@ -6615,7 +6638,7 @@ function createM15WebGl2Backend(canvas, width, height) {
           gl.disable(gl.BLEND);
           gl.useProgram(progSky);
           gl.uniform4fv(locs.skyData, skyArr);
-          gl.uniform4fv(locs.skyEnv, envArr);
+          gl.uniform4fv(locs.skyEnv, envRaw);
           gl.uniform1f(locs.skyFlip, flipY);
           gl.bindVertexArray(vaoSky);
           gl.drawArrays(gl.TRIANGLES, 0, 3);
