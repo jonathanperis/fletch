@@ -280,7 +280,44 @@ priv fn tile_cylinder_top_uvs(mut m: fletch.Mesh3D, tile: f32) {
     }
 }
 
-/// Generates seamless sleek dark brushed architectural basalt floor PBR maps.
+priv fn arena_tile_hash(x: u32, y: u32, seed: u32) -> f32 {
+    let h0 = x.wrapping_mul(374761393u32)
+        .wrapping_add(y.wrapping_mul(668265263u32))
+        .wrapping_add(seed.wrapping_mul(2147483647u32))
+    let h1 = (h0 ^ (h0 >> 13u32)).wrapping_mul(1274126177u32)
+    let h2 = h1 ^ (h1 >> 16u32)
+    (h2 & 0xFFFFu32).to_f32() / 65535.0f32
+}
+
+priv fn arena_vnoise_tile(u: f32, v: f32, period: u32, seed: u32) -> f32 {
+    let pf = period.to_f32()
+    let fx = u * pf
+    let fy = v * pf
+    let ix = std.f32.floor(fx).to_u32() % period
+    let iy = std.f32.floor(fy).to_u32() % period
+    let nx = (ix + 1u32) % period
+    let ny = (iy + 1u32) % period
+    let tx = fx - std.f32.floor(fx)
+    let ty = fy - std.f32.floor(fy)
+    let sx = tx * tx * tx * (tx * (tx * 6.0f32 - 15.0f32) + 10.0f32)
+    let sy = ty * ty * ty * (ty * (ty * 6.0f32 - 15.0f32) + 10.0f32)
+    let n00 = arena_tile_hash(ix, iy, seed)
+    let n10 = arena_tile_hash(nx, iy, seed)
+    let n01 = arena_tile_hash(ix, ny, seed)
+    let n11 = arena_tile_hash(nx, ny, seed)
+    let lx0 = n00 + (n10 - n00) * sx
+    let lx1 = n01 + (n11 - n01) * sx
+    lx0 + (lx1 - lx0) * sy
+}
+
+priv fn arena_fbm_tile(u: f32, v: f32) -> f32 {
+    0.50f32 * arena_vnoise_tile(u, v, 4u32, 17u32)
+        + 0.25f32 * arena_vnoise_tile(u, v, 8u32, 37u32)
+        + 0.15f32 * arena_vnoise_tile(u, v, 16u32, 67u32)
+        + 0.10f32 * arena_vnoise_tile(u, v, 32u32, 103u32)
+}
+
+/// Generates seamless dark brushed obsidian-slate architectural flagstone floor PBR maps.
 priv fn make_arena_floor_pbr() -> (image.Image, image.Image, image.Image, image.Image) {
     let sz: u32 = 128u32
     let n = sz.to_u64() * sz.to_u64() * 4u64
@@ -292,47 +329,32 @@ priv fn make_arena_floor_pbr() -> (image.Image, image.Image, image.Image, image.
         for px in 0..sz {
             let u = (px.to_f32() + 0.5f32) / sz.to_f32()
             let v = (py.to_f32() + 0.5f32) / sz.to_f32()
-            // Seamless periodic wide hexagonal dark brushed basalt slabs (2x1 per tile)
-            let sx = u * 2.0f32
-            let sy = v * 1.0f32
-            let rx = sx - std.f32.floor(sx) - 0.5f32
-            let ry = sy - std.f32.floor(sy) - 0.5f32
-            let a_dx = std.f32.abs(rx)
-            let a_dy = std.f32.abs(ry)
-            let d_a = std.f32.max(a_dx, a_dx * 0.5f32 + a_dy * 0.866f32)
-            let sx2 = sx + 0.5f32
-            let sy2 = sy + 0.5f32
-            let rx2 = sx2 - std.f32.floor(sx2) - 0.5f32
-            let ry2 = sy2 - std.f32.floor(sy2) - 0.5f32
-            let b_dx = std.f32.abs(rx2)
-            let b_dy = std.f32.abs(ry2)
-            let d_b = std.f32.max(b_dx, b_dx * 0.5f32 + b_dy * 0.866f32)
-            let use_b = d_b < d_a
-            let hex_d = std.f32.min(d_a, d_b)
-            let mortar = smooth01(0.455f32, 0.495f32, hex_d)
-            let bevel = smooth01(0.420f32, 0.455f32, hex_d) * (1.0f32 - mortar)
-            // Subtle brushed mineral grain + satin variation (zero single-pixel specular fireflies)
-            let ax = u * TAU_F32
-            let ay = v * TAU_F32
-            let grain = std.f32.sin(ax * 5.0f32 + std.f32.cos(ay * 4.0f32) * 0.8f32) * 0.5f32
-                + std.f32.cos(ay * 6.0f32 - std.f32.sin(ax * 4.0f32) * 0.6f32) * 0.5f32
-            let sheen_n = std.f32.sin(ax * 2.0f32 + std.f32.cos(ay * 2.0f32) * 0.9f32) * 0.5f32
-                + std.f32.cos(ax * 1.0f32 - ay * 2.0f32) * 0.5f32
-            let satin = smooth01(0.05f32, 0.65f32, sheen_n) * (1.0f32 - mortar * 0.4f32)
-            let tid = if use_b { 1.0f32 } else { 0.0f32 }
-            let base = (40.0f32 + tid * 7.0f32 + grain * 3.5f32 + bevel * 5.0f32) * (1.0f32 - mortar * 0.48f32)
-            let hv = std.f32.clamp(192.0f32 + grain * 8.0f32 - bevel * 16.0f32 - mortar * 72.0f32, 0.0f32, 255.0f32).to_u8()
-            let ao = std.f32.clamp((1.0f32 - mortar * 0.42f32) * 255.0f32, 0.0f32, 255.0f32).to_u8()
-            let rough = std.f32.clamp((0.46f32 - satin * 0.16f32 + mortar * 0.08f32 - bevel * 0.04f32) * 255.0f32, 76.0f32, 138.0f32).to_u8()
-            let metal = (18.0f32 + bevel * 24.0f32).to_u8()
-            let em_seam = if mortar > 0.78f32 && ((px + py) % 32u32) < 6u32 { (satin * 14.0f32).to_u8() } else { 0u8 }
+            // Clean 2x2 chamfered square architectural obsidian-slate flagstones
+            let tu = u * 2.0f32 - std.f32.floor(u * 2.0f32)
+            let tv = v * 2.0f32 - std.f32.floor(v * 2.0f32)
+            let d_m = std.f32.min(std.f32.min(tu, 1.0f32 - tu), std.f32.min(tv, 1.0f32 - tv))
+            let grout = 1.0f32 - smooth01(0.010f32, 0.024f32, d_m)
+            let bevel = (1.0f32 - smooth01(0.024f32, 0.056f32, d_m)) * (1.0f32 - grout)
+            let cx = std.f32.min(tu, 1.0f32 - tu) - 0.072f32
+            let cy = std.f32.min(tv, 1.0f32 - tv) - 0.072f32
+            let rivet = if (cx * cx + cy * cy) < 0.00038f32 { 1.0f32 } else { 0.0f32 }
+            let grain = arena_fbm_tile(u, v)
+            let tile_id = (((px / 64u32) + (py / 64u32)) % 2u32).to_f32()
+            let base = (36.0f32 + tile_id * 5.0f32 + (grain - 0.5f32) * 14.0f32 + bevel * 5.0f32) * (1.0f32 - grout * 0.52f32)
+            let r_s = base * (1.0f32 - rivet) + 178.0f32 * rivet
+            let g_s = (base + 3.0f32) * (1.0f32 - rivet) + 142.0f32 * rivet
+            let b_s = (base + 10.0f32) * (1.0f32 - rivet) + 74.0f32 * rivet
+            let hv = std.f32.clamp(196.0f32 + (grain - 0.5f32) * 18.0f32 - bevel * 24.0f32 - grout * 92.0f32 - rivet * 18.0f32, 0.0f32, 255.0f32).to_u8()
+            let ao = std.f32.clamp((1.0f32 - grout * 0.44f32 - rivet * 0.14f32) * 255.0f32, 0.0f32, 255.0f32).to_u8()
+            let rough = std.f32.clamp((0.46f32 - grain * 0.14f32 + grout * 0.06f32 - rivet * 0.22f32) * 255.0f32, 82.0f32, 122.0f32).to_u8()
+            let metal = std.f32.clamp(22.0f32 + rivet * 212.0f32, 0.0f32, 255.0f32).to_u8()
             let off = (py.to_u64() * sz.to_u64() + px.to_u64()) * 4u64
-            alb[off] = std.f32.clamp(base, 0.0f32, 255.0f32).to_u8()
-            alb[off + 1u64] = std.f32.clamp(base + 4.0f32, 0.0f32, 255.0f32).to_u8()
-            alb[off + 2u64] = std.f32.clamp(base + 11.0f32, 0.0f32, 255.0f32).to_u8()
+            alb[off] = std.f32.clamp(r_s, 0.0f32, 255.0f32).to_u8()
+            alb[off + 1u64] = std.f32.clamp(g_s, 0.0f32, 255.0f32).to_u8()
+            alb[off + 2u64] = std.f32.clamp(b_s, 0.0f32, 255.0f32).to_u8()
             hgt[off] = hv; hgt[off + 1u64] = hv; hgt[off + 2u64] = hv
             mra[off] = ao; mra[off + 1u64] = rough; mra[off + 2u64] = metal
-            ems[off] = em_seam / 3u8; ems[off + 1u64] = em_seam; ems[off + 2u64] = em_seam; ems[off + 3u64] = 255u8
+            ems[off] = 0u8; ems[off + 1u64] = 0u8; ems[off + 2u64] = 0u8; ems[off + 3u64] = 255u8
         }
     }
     let norm = fletch.image_height_to_normal(image.Image { w: sz, h: sz, pixels: hgt }, 1.1f32)
@@ -394,7 +416,7 @@ priv fn make_citadel_block_pbr() -> (image.Image, image.Image, image.Image, imag
     (image.Image { w: sz, h: sz, pixels: alb }, norm, image.Image { w: sz, h: sz, pixels: mra }, image.Image { w: sz, h: sz, pixels: ems })
 }
 
-/// Generates brushed-titanium normal + MR-AO maps for the electromagnetic railgun and columns.
+/// Generates satin brushed-titanium normal + MR-AO maps for the electromagnetic railgun and columns.
 priv fn make_brushed_metal_pbr() -> (image.Image, image.Image) {
     let sz: u32 = 128u32
     let n = sz.to_u64() * sz.to_u64() * 4u64
@@ -402,33 +424,33 @@ priv fn make_brushed_metal_pbr() -> (image.Image, image.Image) {
     let mra: Vec<u8> = Vec.filled(n, 255u8)
     for py in 0..sz {
         for px in 0..sz {
-            let u = px.to_f32() / 128.0f32
-            let v = py.to_f32() / 128.0f32
-            let brush = std.f32.sin(v * TAU_F32 * 28.0f32 + std.f32.sin(u * TAU_F32 * 2.0f32)) * 12.0f32
-            let seam = if px < 2u32 || py < 2u32 || px == 64u32 || py == 64u32 { 1.0f32 } else { 0.0f32 }
-            let hv = std.f32.clamp(168.0f32 + brush - seam * 112.0f32, 0.0f32, 255.0f32).to_u8()
+            let u = (px.to_f32() + 0.5f32) / 128.0f32
+            let v = (py.to_f32() + 0.5f32) / 128.0f32
+            let grain = (arena_vnoise_tile(u, v, 32u32, 71u32) - 0.5f32) * 10.0f32
+            let seam = if py < 2u32 || py == 64u32 { 1.0f32 } else { 0.0f32 }
+            let hv = std.f32.clamp(176.0f32 + grain - seam * 84.0f32, 0.0f32, 255.0f32).to_u8()
             let off = (py.to_u64() * sz.to_u64() + px.to_u64()) * 4u64
             hgt[off] = hv; hgt[off + 1u64] = hv; hgt[off + 2u64] = hv
-            mra[off] = (255.0f32 - seam * 140.0f32).to_u8()
-            mra[off + 1u64] = std.f32.clamp(58.0f32 + brush * 1.4f32 + seam * 120.0f32, 32.0f32, 220.0f32).to_u8()
-            mra[off + 2u64] = (232.0f32 - seam * 96.0f32).to_u8()
+            mra[off] = (255.0f32 - seam * 116.0f32).to_u8()
+            mra[off + 1u64] = std.f32.clamp(74.0f32 + grain * 1.4f32 + seam * 96.0f32, 50.0f32, 204.0f32).to_u8()
+            mra[off + 2u64] = (228.0f32 - seam * 76.0f32).to_u8()
         }
     }
-    let norm = fletch.image_height_to_normal(image.Image { w: sz, h: sz, pixels: hgt }, 1.8f32)
+    let norm = fletch.image_height_to_normal(image.Image { w: sz, h: sz, pixels: hgt }, 0.65f32)
     (norm, image.Image { w: sz, h: sz, pixels: mra })
 }
 
 priv fn make_skybox(t: f32) -> fletch.Skybox3D {
     let sun = math.Vec3.new(0.45f32, 0.38f32, 0.80f32).normalize_or_zero()
     fletch.Skybox3D {
-        zenith: fletch.Rgba.rgb(2u8, 5u8, 22u8),
-        horizon: fletch.Rgba.rgb(14u8, 16u8, 42u8),
+        zenith: fletch.Rgba.rgb(1u8, 3u8, 18u8),
+        horizon: fletch.Rgba.rgb(10u8, 12u8, 36u8),
         ground: fletch.Rgba.rgb(3u8, 5u8, 12u8),
         sun_dir: sun,
         ibl_strength: 0.42f32,
         sun_glow: 0.12f32,
         star_density: 0.92f32,
-        aurora_strength: 0.78f32,
+        aurora_strength: 0.92f32,
         aurora_color_a: fletch.Rgba.rgb(28u8, 238u8, 198u8),
         aurora_color_b: fletch.Rgba.rgb(154u8, 72u8, 255u8),
         time_sec: t,
@@ -1634,7 +1656,7 @@ priv fn render_arena_frame(s: view WebArenaState, w: u32, h: u32, live_contacts:
         normal_map: floor_norm_tex,
         metallic_roughness_map: floor_mra_tex,
         emissive_map: floor_em_tex,
-        normal_scale: 0.72f32,
+        normal_scale: 0.68f32,
         occlusion_strength: 0.90f32,
         use_mr_ao: true,
     }
@@ -1677,7 +1699,7 @@ priv fn render_arena_frame(s: view WebArenaState, w: u32, h: u32, live_contacts:
         normal_map: metal_norm_tex,
         metallic_roughness_map: metal_mra_tex,
         emissive_map: fletch.TextureId.NONE,
-        normal_scale: 0.85f32,
+        normal_scale: 0.42f32,
         occlusion_strength: 0.85f32,
         use_mr_ao: true,
     }
@@ -1794,7 +1816,7 @@ priv fn render_arena_frame(s: view WebArenaState, w: u32, h: u32, live_contacts:
         fletch.begin_texture_mode(rt_ssr)
         fletch.clear_background(fletch.BLANK)
         fletch.draw_postfx_depth(
-            fletch.PostFxPass.ssr(0.14f32, 36.0f32, 0.015f32, 2.4f32),
+            fletch.PostFxPass.ssr(0.09f32, 22.0f32, 0.015f32, 3.2f32),
             fletch.render_texture_color(rt_ao),
             fletch.render_texture_depth(rt_scene),
             full_dst,
