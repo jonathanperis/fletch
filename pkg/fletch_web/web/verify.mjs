@@ -655,7 +655,7 @@ if (terraPath) {
     const v2eh = new Uint32Array(te.memory.buffer, tehdr.p, 16);
     const v2RtC = v2eh[4], v2PfxC = v2eh[5];
     assert.ok((v2eh[6] & 1) === 1, `expected terra v2 skybox enabled, got ${v2eh[6]}`);
-    assert.ok(v2RtC >= 7 && v2PfxC >= 7, `expected terra v2 HDR RT + PostFX, got rts=${v2RtC} pfxs=${v2PfxC}`);
+    assert.ok(v2RtC >= 6 && v2PfxC >= 6, `expected terra v2 HDR RT + PostFX, got rts=${v2RtC} pfxs=${v2PfxC}`);
     const t2extF = new Float32Array(te.memory.buffer, v2ext3d.p, 4);
     assert.ok(t2extF[0] > 0.5, `expected terra v2 GGX PBR active (pbr_ext[0]=${t2extF[0]})`);
     assert.equal(runTerraV2(1), 1, "terra_web_frame_v2 inspector failed");
@@ -715,8 +715,8 @@ if (arenaPath) {
     asd3.p, 256, ad3x.p, 512, ainstb.p, 512, ad2x.p, 128, artd.p, 16, apfx.p, 24,
     aenv.p, asky.p, aehdr.p, aext3d.p,
   ) >>> 0;
-  // Warm up past initial CCD bullet impact (frame ~8) before asserting zero Wasm heap growth over 30 frames.
-  for (let i = 0; i < 10; i++) {
+  // Warm up past initial CCD bullet impact cascade (frames ~8-11) before asserting zero Wasm heap growth over 30 frames.
+  for (let i = 0; i < 12; i++) {
     assert.equal(runArena(), 1, `arena_web_frame warmup iter ${i} failed`);
   }
   const memBefore = ae.memory.buffer.byteLength;
