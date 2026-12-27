@@ -2796,7 +2796,7 @@ priv fn subshape_subshape_contact(
                 if c.hit { GjkContact3D { hit: true, normal: c.normal.neg(), point_a: c.point_b, point_b: c.point_a, point: c.point, penetration: c.penetration } } else { GjkContact3D.MISS }
             },
             .ConvexHull { hull: hb } => if w.is_hull_valid(hb) {
-                gjk_collide_box_hull(pa, qa, hea, w.hulls[hb.id.to_u64()].hull, pb, qb)
+                gjk_collide_box_hull_sat_reject(pa, qa, hea, w.hulls[hb.id.to_u64()].hull, pb, qb)
             } else { GjkContact3D.MISS },
         },
         .Capsule { radius: ra, half_height: hha } => match sb {
@@ -2822,7 +2822,7 @@ priv fn subshape_subshape_contact(
                     if c.hit { GjkContact3D { hit: true, normal: c.normal.neg(), point_a: c.point_b, point_b: c.point_a, point: c.point, penetration: c.penetration } } else { GjkContact3D.MISS }
                 },
                 .Box { half_extents: heb } => {
-                    let c = gjk_collide_box_hull(pb, qb, heb, h_a, pa, qa)
+                    let c = gjk_collide_box_hull_sat_reject(pb, qb, heb, h_a, pa, qa)
                     if c.hit { GjkContact3D { hit: true, normal: c.normal.neg(), point_a: c.point_b, point_b: c.point_a, point: c.point, penetration: c.penetration } } else { GjkContact3D.MISS }
                 },
                 .Capsule { radius: rb, half_height: hhb } => {
@@ -2830,7 +2830,7 @@ priv fn subshape_subshape_contact(
                     if c.hit { GjkContact3D { hit: true, normal: c.normal.neg(), point_a: c.point_b, point_b: c.point_a, point: c.point, penetration: c.penetration } } else { GjkContact3D.MISS }
                 },
                 .ConvexHull { hull: hb } => if w.is_hull_valid(hb) {
-                    gjk_collide_hulls(h_a, pa, qa, w.hulls[hb.id.to_u64()].hull, pb, qb)
+                    gjk_collide_hulls_sat_reject(h_a, pa, qa, w.hulls[hb.id.to_u64()].hull, pb, qb)
                 } else { GjkContact3D.MISS },
             }
         },
@@ -3199,9 +3199,37 @@ pub fn CollisionWorld3D.sync_and_detect_events(mut w: CollisionWorld3D) -> u64 {
     w.sensor_events.clear()
     w.sensor_truncated = false
 
-    // 1. Dynamic vs Dynamic sensor pairs via proved SAP kernel (with inline fallback on scratch saturation).
-    let pn = collision3d_sap_pair_candidates(w.dyn_entries, w.dyn_count, mut w.pair_scratch)
-    if pn < w.pair_scratch.len() {
+    // 1. Dynamic vs Dynamic sensor pairs via DynamicBvh3D (querying only dynamic sensors; SAP fallback if unavailable).
+    if !w.dyn_dirty && w.dyn_bvh.root != DYN_BVH_NONE && w.dyn_bvh.nodes.len() > 0u64 {
+        let lim = std.num.min(w.dyn_count, w.dyn_entries.len())
+        for i in 0..lim {
+            let sa = w.dyn_entries[i].slot.to_u64()
+            if sa >= w.slots.len() || !w.slots[sa].alive { continue }
+            let ca = w.slots[sa]
+            let a_sens = (ca.filter.flags & (CFLAG_SENSOR | CFLAG_SENSOR_EVENTS)) == (CFLAG_SENSOR | CFLAG_SENSOR_EVENTS)
+            if !a_sens { continue }
+            let nc = collision3d_dyn_bvh_aabb_candidates(w.dyn_bvh.nodes, w.dyn_bvh.root, ca.aabb_min, ca.aabb_max, mut w.cand_scratch)
+            for ci in 0..nc {
+                let sb = w.cand_scratch[ci].to_u64()
+                if sb == sa || sb >= w.slots.len() || !w.slots[sb].alive { continue }
+                let cb = w.slots[sb]
+                let b_sens = (cb.filter.flags & (CFLAG_SENSOR | CFLAG_SENSOR_EVENTS)) == (CFLAG_SENSOR | CFLAG_SENSOR_EVENTS)
+                if b_sens && sb < sa { continue }
+                if !ca.filter.can_detect(cb.filter) { continue }
+                let id_a = Collider3DId { id: sa.to_u32(), gen: ca.gen }
+                let id_b = Collider3DId { id: sb.to_u32(), gen: cb.gen }
+                if w.collide_pair(id_a, id_b).hit {
+                    if w.cur_sensors.len() < MAX_COL3D_SENSOR_PAIRS { w.cur_sensors.push(SensorPair3D { sensor: id_a, other: id_b }) }
+                    else { w.sensor_truncated = true }
+                    if b_sens {
+                        if w.cur_sensors.len() < MAX_COL3D_SENSOR_PAIRS { w.cur_sensors.push(SensorPair3D { sensor: id_b, other: id_a }) }
+                        else { w.sensor_truncated = true }
+                    }
+                }
+            }
+        }
+    } else if collision3d_sap_pair_candidates(w.dyn_entries, w.dyn_count, mut w.pair_scratch) < w.pair_scratch.len() {
+        let pn = collision3d_sap_pair_candidates(w.dyn_entries, w.dyn_count, mut w.pair_scratch)
         for pi in 0..pn {
             let pk = w.pair_scratch[pi]
             let sa = pk >> 32u64
@@ -3674,7 +3702,21 @@ pub fn CollisionWorld3D.trace_ray(
             } else {
                 let pair = node.child_or_slot.to_u64()
                 if pair > 0u64 && pair + 1u64 < d_len && d_sp + 2u64 <= 64u64 {
-                    d_stack[d_sp] = (pair + 1u64).to_u32(); d_stack[d_sp + 1u64] = pair.to_u32(); d_sp = d_sp + 2u64
+                    let lnd = w.dyn_bvh.nodes[pair]
+                    let rnd = w.dyn_bvh.nodes[pair + 1u64]
+                    let (lh, lt, _) = col_ray_aabb_slab_f64(o64, ud, dv_from_v3(lnd.min), dv_from_v3(lnd.max), best)
+                    let (rh, rt, _) = col_ray_aabb_slab_f64(o64, ud, dv_from_v3(rnd.min), dv_from_v3(rnd.max), best)
+                    if lh && rh {
+                        if lt <= rt {
+                            d_stack[d_sp] = (pair + 1u64).to_u32(); d_stack[d_sp + 1u64] = pair.to_u32(); d_sp = d_sp + 2u64
+                        } else {
+                            d_stack[d_sp] = pair.to_u32(); d_stack[d_sp + 1u64] = (pair + 1u64).to_u32(); d_sp = d_sp + 2u64
+                        }
+                    } else if lh {
+                        d_stack[d_sp] = pair.to_u32(); d_sp = d_sp + 1u64
+                    } else if rh {
+                        d_stack[d_sp] = (pair + 1u64).to_u32(); d_sp = d_sp + 1u64
+                    }
                 }
             }
         }
@@ -3796,7 +3838,34 @@ pub fn CollisionWorld3D.trace_ray_all_into(
         }
     }
 
-    if !w.dyn_dirty {
+    if !w.dyn_dirty && w.dyn_bvh.root != DYN_BVH_NONE && w.dyn_bvh.nodes.len() > 0u64 {
+        let d_stack: [u32; 64] = [0u32; 64]
+        d_stack[0u64] = w.dyn_bvh.root
+        let d_sp = 1u64
+        let d_len = w.dyn_bvh.nodes.len()
+        while d_sp > 0u64 && d_sp <= COL3D_BVH_STACK_CAP {
+            d_sp = d_sp - 1u64
+            let ni = d_stack[d_sp].to_u64()
+            if ni >= d_len { continue }
+            let node = w.dyn_bvh.nodes[ni]
+            let (eh, _, _) = col_ray_aabb_slab_f64(o64, ud, dv_from_v3(node.min), dv_from_v3(node.max), cur_max)
+            if !eh { continue }
+            if (node.flags & DYN_BVH_LEAF) != 0u32 {
+                let si = node.child_or_slot.to_u64()
+                if si >= w.slots.len() || !slot_matches_qfilter(w.slots[si], si, qf) { continue }
+                let cand = ray_vs_slot(w, o64, ud, si, cur_max)
+                if cand.hit {
+                    cand.fraction = std.f32.clamp(cand.distance / max_dist, 0.0f32, 1.0f32)
+                    cur_max = insert_ray_hit3d(mut out, mut count, move cand, cur_max)
+                }
+            } else {
+                let pair = node.child_or_slot.to_u64()
+                if pair > 0u64 && pair + 1u64 < d_len && d_sp + 2u64 <= 64u64 {
+                    d_stack[d_sp] = (pair + 1u64).to_u32(); d_stack[d_sp + 1u64] = pair.to_u32(); d_sp = d_sp + 2u64
+                }
+            }
+        }
+    } else if !w.dyn_dirty {
         for i in 0..w.dyn_count {
             if i >= w.dyn_entries.len() { break }
             let e = w.dyn_entries[i]
@@ -4355,7 +4424,21 @@ pub fn CollisionWorld3D.trace_hull(
                 } else {
                     let pair = node.child_or_slot.to_u64()
                     if pair > 0u64 && pair + 1u64 < d_len && d_sp + 2u64 <= 64u64 {
-                        d_stack[d_sp] = (pair + 1u64).to_u32(); d_stack[d_sp + 1u64] = pair.to_u32(); d_sp = d_sp + 2u64
+                        let lnd = w.dyn_bvh.nodes[pair]
+                        let rnd = w.dyn_bvh.nodes[pair + 1u64]
+                        let (lh, lt, _) = col_ray_aabb_slab_f64(c0, d64, dv_sub(dv_from_v3(lnd.min), he), dv_add(dv_from_v3(lnd.max), he), best_frac)
+                        let (rh, rt, _) = col_ray_aabb_slab_f64(c0, d64, dv_sub(dv_from_v3(rnd.min), he), dv_add(dv_from_v3(rnd.max), he), best_frac)
+                        if lh && rh {
+                            if lt <= rt {
+                                d_stack[d_sp] = (pair + 1u64).to_u32(); d_stack[d_sp + 1u64] = pair.to_u32(); d_sp = d_sp + 2u64
+                            } else {
+                                d_stack[d_sp] = pair.to_u32(); d_stack[d_sp + 1u64] = (pair + 1u64).to_u32(); d_sp = d_sp + 2u64
+                            }
+                        } else if lh {
+                            d_stack[d_sp] = pair.to_u32(); d_sp = d_sp + 1u64
+                        } else if rh {
+                            d_stack[d_sp] = (pair + 1u64).to_u32(); d_sp = d_sp + 1u64
+                        }
                     }
                 }
             }
@@ -4682,7 +4765,32 @@ priv fn point_contents_inner(
         }
     }
 
-    if !w.dyn_dirty {
+    if !w.dyn_dirty && w.dyn_bvh.root != DYN_BVH_NONE && w.dyn_bvh.nodes.len() > 0u64 {
+        let d_stack: [u32; 64] = [0u32; 64]
+        d_stack[0u64] = w.dyn_bvh.root
+        let d_sp = 1u64
+        let d_len = w.dyn_bvh.nodes.len()
+        while d_sp > 0u64 && d_sp <= COL3D_BVH_STACK_CAP {
+            d_sp = d_sp - 1u64
+            let ni = d_stack[d_sp].to_u64()
+            if ni >= d_len { continue }
+            let node = w.dyn_bvh.nodes[ni]
+            if point.x < node.min.x || point.x > node.max.x || point.y < node.min.y || point.y > node.max.y || point.z < node.min.z || point.z > node.max.z {
+                continue
+            }
+            if (node.flags & DYN_BVH_LEAF) != 0u32 {
+                let si = node.child_or_slot.to_u64()
+                if si < w.slots.len() {
+                    point_contents_slot(w, point, si, use_qf, qf, mut mask, mut primary_surf, mut primary_id, mut primary_solid)
+                }
+            } else {
+                let pair = node.child_or_slot.to_u64()
+                if pair > 0u64 && pair + 1u64 < d_len && d_sp + 2u64 <= 64u64 {
+                    d_stack[d_sp] = (pair + 1u64).to_u32(); d_stack[d_sp + 1u64] = pair.to_u32(); d_sp = d_sp + 2u64
+                }
+            }
+        }
+    } else if !w.dyn_dirty {
         for i in 0..w.dyn_count {
             if i >= w.dyn_entries.len() { break }
             let si = w.dyn_entries[i].slot.to_u64()
@@ -4933,7 +5041,33 @@ pub fn CollisionWorld3D.point_project(w: view CollisionWorld3D, point: math.Vec3
         }
     }
 
-    if !w.dyn_dirty {
+    if !w.dyn_dirty && w.dyn_bvh.root != DYN_BVH_NONE && w.dyn_bvh.nodes.len() > 0u64 {
+        let d_stack: [u32; 64] = [0u32; 64]
+        d_stack[0u64] = w.dyn_bvh.root
+        let d_sp = 1u64
+        let d_len = w.dyn_bvh.nodes.len()
+        while d_sp > 0u64 && d_sp <= COL3D_BVH_STACK_CAP {
+            d_sp = d_sp - 1u64
+            let ni = d_stack[d_sp].to_u64()
+            if ni >= d_len { continue }
+            let node = w.dyn_bvh.nodes[ni]
+            let dx = if p64.x < node.min.x.to_f64() { node.min.x.to_f64() - p64.x } else if p64.x > node.max.x.to_f64() { p64.x - node.max.x.to_f64() } else { 0.0 }
+            let dy = if p64.y < node.min.y.to_f64() { node.min.y.to_f64() - p64.y } else if p64.y > node.max.y.to_f64() { p64.y - node.max.y.to_f64() } else { 0.0 }
+            let dz = if p64.z < node.min.z.to_f64() { node.min.z.to_f64() - p64.z } else if p64.z > node.max.z.to_f64() { p64.z - node.max.z.to_f64() } else { 0.0 }
+            if dx * dx + dy * dy + dz * dz > best_d2 { continue }
+            if (node.flags & DYN_BVH_LEAF) != 0u32 {
+                let si = node.child_or_slot.to_u64()
+                if si < w.slots.len() {
+                    point_project_slot(w, point, p64, si, qf, mut best, mut best_d2)
+                }
+            } else {
+                let pair = node.child_or_slot.to_u64()
+                if pair > 0u64 && pair + 1u64 < d_len && d_sp + 2u64 <= 64u64 {
+                    d_stack[d_sp] = (pair + 1u64).to_u32(); d_stack[d_sp + 1u64] = pair.to_u32(); d_sp = d_sp + 2u64
+                }
+            }
+        }
+    } else if !w.dyn_dirty {
         for i in 0..w.dyn_count {
             if i >= w.dyn_entries.len() { break }
             let si = w.dyn_entries[i].slot.to_u64()
@@ -5036,7 +5170,9 @@ pub fn CollisionWorld3D.overlap_aabb_into(
             } else {
                 let pair = node.child_or_slot.to_u64()
                 if pair > 0u64 && pair + 1u64 < d_len && d_sp + 2u64 <= 64u64 {
-                    d_stack[d_sp] = (pair + 1u64).to_u32(); d_stack[d_sp + 1u64] = pair.to_u32(); d_sp = d_sp + 2u64
+                    d_stack[d_sp] = pair.to_u32()
+                    d_stack[d_sp + 1u64] = (pair + 1u64).to_u32()
+                    d_sp = d_sp + 2u64
                 }
             }
         }
@@ -5163,7 +5299,9 @@ pub fn CollisionWorld3D.overlap_shape_into(
             } else {
                 let pair = node.child_or_slot.to_u64()
                 if pair > 0u64 && pair + 1u64 < d_len && d_sp + 2u64 <= 64u64 {
-                    d_stack[d_sp] = (pair + 1u64).to_u32(); d_stack[d_sp + 1u64] = pair.to_u32(); d_sp = d_sp + 2u64
+                    d_stack[d_sp] = pair.to_u32()
+                    d_stack[d_sp + 1u64] = (pair + 1u64).to_u32()
+                    d_sp = d_sp + 2u64
                 }
             }
         }
@@ -5329,7 +5467,29 @@ pub fn CollisionWorld3D.collide_mover_into(
     }
 
     if count < out_planes.len() {
-        if !w.dyn_dirty {
+        if !w.dyn_dirty && w.dyn_bvh.root != DYN_BVH_NONE && w.dyn_bvh.nodes.len() > 0u64 {
+            let d_stack: [u32; 64] = [0u32; 64]
+            d_stack[0u64] = w.dyn_bvh.root
+            let d_sp = 1u64
+            let d_len = w.dyn_bvh.nodes.len()
+            while d_sp > 0u64 && d_sp <= COL3D_BVH_STACK_CAP && count < out_planes.len() {
+                d_sp = d_sp - 1u64
+                let ni = d_stack[d_sp].to_u64()
+                if ni >= d_len { continue }
+                let node = w.dyn_bvh.nodes[ni]
+                if node.max.x < smn.x || node.min.x > smx.x || node.max.y < smn.y || node.min.y > smx.y || node.max.z < smn.z || node.min.z > smx.z {
+                    continue
+                }
+                if (node.flags & DYN_BVH_LEAF) != 0u32 {
+                    collect_mover_plane_slot(w, cap, pos, delta, d64, len, smn, smx, node.child_or_slot.to_u64(), qf, mut out_planes, mut count)
+                } else {
+                    let pair = node.child_or_slot.to_u64()
+                    if pair > 0u64 && pair + 1u64 < d_len && d_sp + 2u64 <= 64u64 {
+                        d_stack[d_sp] = (pair + 1u64).to_u32(); d_stack[d_sp + 1u64] = pair.to_u32(); d_sp = d_sp + 2u64
+                    }
+                }
+            }
+        } else if !w.dyn_dirty {
             for i in 0..w.dyn_count {
                 if i >= w.dyn_entries.len() || count >= out_planes.len() { break }
                 collect_mover_plane_slot(w, cap, pos, delta, d64, len, smn, smx, w.dyn_entries[i].slot.to_u64(), qf, mut out_planes, mut count)
