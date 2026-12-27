@@ -36,7 +36,7 @@ All timed loops are warmed and include printed checksum sinks so LLVM cannot dea
 | Subsystem | Workload | Time | Note |
 |---|---|---:|---|
 | `Bvh3D.build_mesh` | 48×24 torus (`2,304` tris, `1,415` nodes) | 0.849 ms | flat iterative stack |
-| `Bvh3D.raycast` | 2,000 rays vs 2,304-tri torus | **3.373 ms** | **22.50× speedup** vs `75.870 ms` |
+| `Bvh3D.raycast` | 2,000 rays vs 2,304-tri torus | **3.373 ms** | **22.50× vs brute** (`75.870 ms`) |
 | `fletch.cull_boxes` | 10,000 AABBs × 100 passes | **6.971 ms** | `0.070 ms`/10k pass |
 | `ParticleEmitter2D.update` | 4,096 cap × 100 ticks | **1.214 ms** | `12.14 µs`/tick, zero alloc |
 | `ParticleEmitter3D.update` | 4,096 cap × 100 ticks | **1.480 ms** | `14.80 µs`/tick, zero alloc |
@@ -50,7 +50,7 @@ All timed loops are warmed and include printed checksum sinks so LLVM cannot dea
 | `SpringVec3.step` + `ease` | 4,096 springs × 100 ticks | **8.850 ms** | `88.5 µs`/4,096 |
 | `TileMap2D.move_and_slide` | 100,000 swept AABB moves | **1.773 ms** | `17.7 ns`/move |
 | `PhysicsWorld2D.step` | 128 circles/boxes × 200 | **7.534 ms** | `37.7 µs`/step |
-| `PhysicsWorld2D.step_broadphase` | 512 bodies × 100 (`SpatialGrid2D`) | **2.901 ms** | **9.26× speedup** (`3529/3529` parity) |
+| `PhysicsWorld2D.step_broadphase` | 512 bodies × 100 (`SpatialGrid2D`) | **2.901 ms** | **9.26× vs O(N²) brute** (`3529/3529` parity) |
 | `PhysicsWorld2D` + joints | 128 bodies + 128 joints × 200 | **7.864 ms** | `39.3 µs`/step |
 | `step_sprite_animators` | 4,096 animators × 200 ticks | **6.465 ms** | `7.9 ns`/animator |
 | `CharacterState3D.step` | 2,000 BVH capsule steps | **4.169 ms** | `2.08 µs`/step |
@@ -63,7 +63,7 @@ All timed loops are warmed and include printed checksum sinks so LLVM cannot dea
 | `ribbon3d_build_mesh_into` | 128-pt ribbon × 1,000 rebuilds | **3.521 ms** | **`3.52 µs`/rebuild** |
 | `gen_prop_scatter` | 128 props × 500 rebuilds | **25.592 ms** | `51.2 µs`/rebuild |
 | `decal_build_terrain_mesh_into` | 64 decals × 1,000 rebuilds | **45.351 ms** | `45.4 µs`/rebuild |
-| `PhysicsWorld3D.step` (SAP) | 256 mixed bodies × 100 | **73.124 ms** | **1.93× speedup** (`55,648/55,648` parity) |
+| `PhysicsWorld3D.step` (SAP) | 256 mixed bodies × 100 | **73.124 ms** | **1.93× vs O(N²) brute** (`55,648/55,648` parity) |
 | `PhysicsWorld3D.step` (GJK+EPA) | 128 staggered Sphere/Box/Capsule/Hull + floor × 100 (35-step warmup) | **129.953 ms** | `1.300 ms`/step (`31,784` contacts) |
 | `PhysicsWorld3D.step_on_terrain` | 64 mixed bodies × 100 | **7.852 ms** | `78.5 µs`/step |
 | `PhysicsWorld3D` + joints | 64 bodies, 8×8-link chains × 100 | **12.298 ms** | `123.0 µs`/step |
@@ -72,8 +72,8 @@ All timed loops are warmed and include printed checksum sinks so LLVM cannot dea
 | `Ragdoll3D` (`8×10` humanoids) | 80 limbs, 72 joints × 100 | **50.782 ms** | `0.508 ms`/step |
 | `NavMesh3D` (`find_path_into`) | 32×32 terrain + obs (`932` polys) × 200 | **4.773 ms** | **`23.9 µs`/query** (`200/200` reached) |
 | `Cloth3D` (XPBD + mesh) | 16×16 (`256` p, `1,378` c) × 100 | **47.925 ms** | `0.479 ms`/frame |
-| `CollisionWorld3D` (mixed traces) | 256 rotated static + 32 dynamic (2k distinct rays, 500 distinct GJK-cast hulls, 200 movers) | **1.971 ms** | **11.10× speedup** (`655/655` parity, `hull500=3.043 ms` — **`58×` faster**, `7.60 µs`/mover) |
-| `CollisionWorld2D` (mixed traces) | 256 static (incl. `Chain2D`/`TileGrid2D`) + 32 dyn (2k distinct rays, 500 distinct CA hulls, 500 movers) | **1.201 ms** | **28.02× speedup** (`902/902` parity, `hull500=0.615 ms`, `1.42 µs`/mover) |
+| `CollisionWorld3D` (mixed traces) | 256 rotated static + 32 dynamic (2k distinct rays, 500 distinct GJK-cast hulls, 200 movers) | **1.971 ms** | **11.10× vs brute** (`655/655` parity, `hull500=3.043 ms` — **`58.1×` vs initial marched sweeps**, `7.60 µs`/mover) |
+| `CollisionWorld2D` (mixed traces) | 256 static (incl. `Chain2D`/`TileGrid2D`) + 32 dyn (2k distinct rays, 500 distinct CA hulls, 500 movers) | **1.201 ms** | **28.02× vs brute** (`902/902` parity, `hull500=0.615 ms`, `1.42 µs`/mover) |
 | `world_synergy_3d_64x100` (unified world) | 64 staggered mixed dynamic bodies + 4 joints + mover + 3D particles + cloth + decals × 100 (10-step warmup) | **97.837 ms** | **`0.978 ms`/frame** (`body_c=10,474`, `world_c=5,859`, `sensor_ev=14`, `sink=869`) |
 | `agx_tonemap_256x256_50` (CPU fallback) | 256×256 linear HDR `RGBA` → `RGBA8` AgX × 50 | **442.282 ms** | `8.85 ms`/frame CPU fallback (GPU runs in hardware shader) |
 | `pbr_ggx_fog_4096_100` (CPU GGX + fog) | 4,096 verts × 100 (`GGX` + clearcoat + wrap-SSS + fog) | **20.432 ms** | `204.3 µs`/pass (`eval_pbr_ggx_fog_batch` `12/0` proved) |
@@ -83,7 +83,7 @@ All timed loops are warmed and include printed checksum sinks so LLVM cannot dea
 
 | Workload | Scene | `stream` | `retained` | FPS | Note |
 |---|---|---:|---:|---:|---|
-| `gpumesh_307k` | `256,000` static + `51,200` shadow = `307,200` tris/frame, `800×600` (both paths 3-slot warmed, parity asserted) | 1.367 ms | **1.176 ms** | **850** | **`1.16×` faster** (`stream_ck == ret_ck`) |
+| `gpumesh_307k` | `256,000` static + `51,200` shadow = `307,200` tris/frame, `800×600` (both paths 3-slot warmed, parity asserted) | 1.367 ms | **1.176 ms** | **850** | **`1.16×` vs internal streaming** (`stream_ck == ret_ck`) |
 
 ## All 67 Statically Proved Kernels (`0 checked`)
 
