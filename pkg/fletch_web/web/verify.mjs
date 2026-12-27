@@ -349,7 +349,7 @@ for (const b of [mv3, mi3, md3, mu3, mv2, mi2, md2, mtd, mtp, mhdr, msd3, md3x, 
   const sv3t = must(16384 * 16), stmd = must(8 * 16), stmt = must(16384 * 16), stc = must(16);
   for (const flags of [0, 3]) {
     const okShow = e.fletch_web_build_showcase_frame(
-      320, 240, 1.5, 0.45, 0.38, 9.8, flags,
+      320, 240, 1.5, 0.45, 0.21, 9.4, flags,
       sv3.p, 32768, si3.p, 98304, sd3.p, 256, su3.p, 256,
       sv2.p, 8192, si2.p, 24576, sd2.p, 128, std.p, 64, stp.p, 1048576, shdr.p,
       ssd3.p, 128, sd3x.p, 256, sinst.p, 256, sd2x.p, 128, srtd.p, 12, spfx.p, 16,
@@ -699,13 +699,16 @@ if (arenaPath) {
   const asd3 = am(128 * 32), ad3x = am(256 * 32), ainstb = am(256 * 80), ad2x = am(128 * 32);
   const artd = am(12 * 32), apfx = am(16 * 64), aenv = am(144), asky = am(128), aehdr = am(64);
   const runArena = () => ae.arena_web_frame(
-    st.p, inp.p, 0.016, 320, 240, 0.44, 0.36, 0.0,
+    st.p, inp.p, 0.016, 320, 240, 0.48, 0.20, 0.0,
     av3.p, 32768, ai3.p, 98304, ad3.p, 256, au3.p, 256,
     av2.p, 8192, ai2.p, 24576, ad2.p, 128, atd.p, 64, atp.p, 1048576, ahdr.p,
     asd3.p, 128, ad3x.p, 256, ainstb.p, 256, ad2x.p, 128, artd.p, 12, apfx.p, 16,
     aenv.p, asky.p, aehdr.p,
   ) >>> 0;
-  assert.equal(runArena(), 1, "arena_web_frame warmup iter failed");
+  // Warm up past initial CCD bullet impact (frame ~8) before asserting zero Wasm heap growth over 30 frames.
+  for (let i = 0; i < 10; i++) {
+    assert.equal(runArena(), 1, `arena_web_frame warmup iter ${i} failed`);
+  }
   const memBefore = ae.memory.buffer.byteLength;
   for (let i = 0; i < 30; i++) {
     assert.equal(runArena(), 1, `arena_web_frame iter ${i} failed`);
