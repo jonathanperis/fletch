@@ -439,10 +439,32 @@ pub struct CharacterConfig3D {
     pub coyote_time: f32 = 0.12f32
     pub jump_buffer_time: f32 = 0.12f32
     pub jump_speed: f32 = 8.5f32
+    pub up_axis: math.Vec3 = math.Vec3.Y
+    pub mass: f32 = 75.0f32
+    pub max_push_strength: f32 = 120.0f32
+    pub stick_to_floor_dist: f32 = 0.28f32
 }
 
 pub fn CharacterConfig3D.default() -> CharacterConfig3D {
     CharacterConfig3D {}
+}
+
+/// Computes the shortest-arc quaternion rotating `+Y` onto normalized `up_axis`.
+priv fn quat_from_y_to_up(up_axis: math.Vec3) -> math.Quat {
+    let u = if up_axis.is_finite() && up_axis.length_sq() > 1e-8f32 {
+        up_axis.normalize_or_zero()
+    } else {
+        math.Vec3.Y
+    }
+    let d = u.y
+    if d > 0.99999f32 {
+        return math.Quat.IDENTITY
+    }
+    if d < -0.99999f32 {
+        return math.Quat.from_xyzw(1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    let ax = math.Vec3.Y.cross(u)
+    math.Quat.from_xyzw(ax.x, ax.y, ax.z, 1.0f32 + d).normalize_or_identity()
 }
 
 /// Per-frame player intent passed to `CharacterState3D.step`.
@@ -455,8 +477,7 @@ pub struct CharacterInput3D {
 
 pub const CharacterInput3D.IDLE: CharacterInput3D = CharacterInput3D {}
 
-/// Kinematic state of a 3D capsule character controller (`Copy`).
-@derive(Copy)
+/// Kinematic state of a 3D capsule character controller.
 pub struct CharacterState3D {
     pub pos: math.Vec3
     pub vel: math.Vec3
@@ -468,6 +489,11 @@ pub struct CharacterState3D {
     pub jump_buffer: f32
     pub stepped_up: bool
     pub hit_count: u32
+    pub ground_body: Body3DId = Body3DId.NONE
+    pub platform_vel: math.Vec3 = math.Vec3.ZERO
+    pub platform_ang_vel: math.Vec3 = math.Vec3.ZERO
+    pub platform_yaw_delta: f32 = 0.0f32
+    pub current_height: f32 = 0.0f32
 }
 
 pub fn CharacterState3D.at(pos: math.Vec3) -> CharacterState3D {
@@ -483,11 +509,28 @@ pub fn CharacterState3D.at(pos: math.Vec3) -> CharacterState3D {
         jump_buffer: 0.0f32,
         stepped_up: false,
         hit_count: 0u32,
+        ground_body: Body3DId.NONE,
+        platform_vel: math.Vec3.ZERO,
+        platform_ang_vel: math.Vec3.ZERO,
+        platform_yaw_delta: 0.0f32,
+        current_height: 0.0f32,
+    }
+}
+
+pub fn CharacterState3D.effective_height(st: CharacterState3D, config: CharacterConfig3D) -> f32 {
+    let r = if std.f32.is_finite(config.radius) && config.radius > 0.01f32 && config.radius <= 1.0e4f32 { config.radius } else { 0.35f32 }
+    let min_h = r * 2.0f32
+    if std.f32.is_finite(st.current_height) && st.current_height >= min_h && st.current_height <= 2.0e4f32 {
+        st.current_height
+    } else if std.f32.is_finite(config.height) && config.height >= min_h && config.height <= 2.0e4f32 {
+        config.height
+    } else {
+        min_h
     }
 }
 
 pub fn CharacterState3D.capsule(st: CharacterState3D, config: CharacterConfig3D) -> Capsule3D {
-    Capsule3D.new(st.pos, config.height, config.radius)
+    Capsule3D.new(st.pos, st.effective_height(config), config.radius)
 }
 
 priv fn tri_face_normal_y_abs(bvh: view Bvh3D, tri_index: u32) -> f32 {

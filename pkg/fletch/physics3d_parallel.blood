@@ -1,0 +1,979 @@
+namespace fletch
+
+// M90B-2: Disjoint island-partitioned 3D solver + optional `std.tasks` parallel execution.
+// `step_islands` requires zero capabilities; `step_parallel` declares `needs { std.tasks.Tasks }`
+// (runs multi-core under `PoolTasks`, fibers under `Tasks.Deterministic`, inline on Wasm32).
+// Both produce bit-identical state checksums via canonical root-order scatter.
+
+priv struct IslandJob3D {
+    bodies: Vec<Body3D>
+    world_body_idx: Vec<u32>
+    is_dyn_member: Vec<bool>
+    contacts: Vec<Contact3D>
+    contact_orig: Vec<u32>
+    warm_hit: Vec<bool>
+    warm_jn: Vec<f32>
+    warm_jtx: Vec<f32>
+    warm_jty: Vec<f32>
+    warm_jtz: Vec<f32>
+    cache_key: Vec<u64>
+    cache_gen_a: Vec<u32>
+    cache_gen_b: Vec<u32>
+    joints: Vec<Joint3D>
+    joint_orig: Vec<u32>
+    joint_states: Vec<JointSolverState3D>
+    joint_ext: Vec<JointExtState3D>
+    color_scratch: SolverColorScratch3D
+    prep_tgs: PrepTgsScratch3D
+    body_counts: Vec<u32>
+    body_inv_i: Vec<InvInertia3D>
+    b_vx: Vec<f32>
+    b_vy: Vec<f32>
+    b_vz: Vec<f32>
+    b_wx: Vec<f32>
+    b_wy: Vec<f32>
+    b_wz: Vec<f32>
+    out_jn: Vec<f32>
+    out_jt1: Vec<f32>
+    out_jt2: Vec<f32>
+    out_rest: Vec<f32>
+    out_jtx_w: Vec<f32>
+    out_jty_w: Vec<f32>
+    out_jtz_w: Vec<f32>
+    out_lbx: Vec<f32>
+    out_lby: Vec<f32>
+    out_lbz: Vec<f32>
+    dt: f32
+    iterations: u32
+    terrain_restitution: f32
+    terrain_friction: f32
+}
+
+priv fn IslandJob3D.new(dt: f32, iterations: u32, t_rest: f32, t_fric: f32) -> IslandJob3D {
+    IslandJob3D {
+        bodies: [], world_body_idx: [], is_dyn_member: [],
+        contacts: [], contact_orig: [],
+        warm_hit: [], warm_jn: [], warm_jtx: [], warm_jty: [], warm_jtz: [],
+        cache_key: [], cache_gen_a: [], cache_gen_b: [],
+        joints: [], joint_orig: [], joint_states: [], joint_ext: [],
+        color_scratch: SolverColorScratch3D.new(8u64, 8u64),
+        prep_tgs: PrepTgsScratch3D.new(8u64),
+        body_counts: [], body_inv_i: [],
+        b_vx: [], b_vy: [], b_vz: [], b_wx: [], b_wy: [], b_wz: [],
+        out_jn: [], out_jt1: [], out_jt2: [], out_rest: [],
+        out_jtx_w: [], out_jty_w: [], out_jtz_w: [],
+        out_lbx: [], out_lby: [], out_lbz: [],
+        dt, iterations, terrain_restitution: t_rest, terrain_friction: t_fric,
+    }
+}
+
+priv fn solve_island_job_3d(mut job: IslandJob3D) {
+    let b_len = job.bodies.len()
+    let n = job.contacts.len()
+    let n_j = job.joints.len()
+    if b_len == 0u64 || (n == 0u64 && n_j == 0u64) { return }
+    let dt = job.dt
+    if !std.f32.is_finite(dt) || dt <= 0.0f32 { return }
+    let iters = std.num.clamp(job.iterations, 1u32, 32u32)
+    let h = std.f32.clamp(dt, 1e-4f32, 0.05f32)
+    let dt64 = h.to_f64()
+    let inv_dt = 1.0f32 / h
+    let inv_dt64 = 1.0 / dt64
+    let t_fric = if std.f32.is_finite(job.terrain_friction) { std.f32.clamp(job.terrain_friction, 0.0f32, 2.0f32) } else { 0.65f32 }
+    let t_rest = if std.f32.is_finite(job.terrain_restitution) { std.f32.clamp(job.terrain_restitution, 0.0f32, 1.0f32) } else { 0.15f32 }
+
+    if job.color_scratch.color_of.len() < n || job.color_scratch.body_bits.len() < b_len {
+        job.color_scratch = SolverColorScratch3D.new(b_len, std.num.max(n, 8u64))
+    }
+    if job.prep_tgs.ia.len() < n {
+        job.prep_tgs = PrepTgsScratch3D.new(std.num.max(n, 8u64))
+    }
+    job.body_counts.clear(); job.body_inv_i.clear()
+    job.b_vx.clear(); job.b_vy.clear(); job.b_vz.clear()
+    job.b_wx.clear(); job.b_wy.clear(); job.b_wz.clear()
+    for _i in 0..b_len {
+        job.body_counts.push(0u32)
+        job.body_inv_i.push(InvInertia3D.zero())
+        job.b_vx.push(0.0f32); job.b_vy.push(0.0f32); job.b_vz.push(0.0f32)
+        job.b_wx.push(0.0f32); job.b_wy.push(0.0f32); job.b_wz.push(0.0f32)
+    }
+
+    let counts = if n > 0u64 {
+        physics3d_color_constraints(job.bodies, job.contacts, n, mut job.color_scratch)
+    } else {
+        [0u32; 12]
+    }
+    let off = 0u64
+    for col in 0..PHYSICS3D_COLOR_COUNT {
+        job.prep_tgs.col_start[col] = off.to_u32()
+        job.prep_tgs.col_count[col] = 0u32
+        off = off + counts[col].to_u64()
+    }
+
+    for col in 0..PHYSICS3D_COLOR_COUNT {
+        let c_start = job.color_scratch.color_offsets[col].to_u64()
+        let c_cnt = job.color_scratch.color_counts[col].to_u64()
+        let dst = job.prep_tgs.col_start[col].to_u64()
+        let dst0 = dst
+        for oi in 0..c_cnt {
+            let ord_i = c_start + oi
+            if ord_i >= job.color_scratch.color_order.len() { break }
+            let ci = job.color_scratch.color_order[ord_i].to_u64()
+            if ci >= n { continue }
+            let c = job.contacts[ci]
+            if c.is_sensor || !c.normal.is_finite() || !c.point.is_finite() || !std.f32.is_finite(c.penetration) { continue }
+            let nls = c.normal.length_sq()
+            if !std.f32.is_finite(nls) || nls <= 1e-8f32 { continue }
+            let unit_n = c.normal.normalize_or_zero()
+            let ib = c.body_b.id.to_u64()
+            if c.body_b.is_none() || ib >= b_len || !job.bodies[ib].alive || job.bodies[ib].gen != c.body_b.gen { continue }
+            let is_terrain = c.body_a.is_none()
+            let ia = if is_terrain { 0u64 } else { c.body_a.id.to_u64() }
+            if !is_terrain && (ia >= b_len || ia == ib || !job.bodies[ia].alive || job.bodies[ia].gen != c.body_a.gen) { continue }
+            let inv_ma = if is_terrain { 0.0f32 } else { job.bodies[ia].inv_mass }
+            let inv_mb = job.bodies[ib].inv_mass
+            if !std.f32.is_finite(inv_ma) || !std.f32.is_finite(inv_mb) || inv_ma + inv_mb <= 0.0f32 { continue }
+
+            if job.body_counts[ib] == 0u32 {
+                job.body_inv_i[ib] = apply_ang_lock_inv_i(inv_inertia_3d_from_body(job.bodies[ib].rot, job.bodies[ib].inv_inertia_local), job.bodies[ib].lock_ang_axes)
+                let vb0 = apply_axis_lock_v3(job.bodies[ib].vel, job.bodies[ib].lock_lin_axes)
+                let wb0 = apply_axis_lock_v3(job.bodies[ib].ang_vel, job.bodies[ib].lock_ang_axes)
+                job.b_vx[ib] = vb0.x; job.b_vy[ib] = vb0.y; job.b_vz[ib] = vb0.z
+                job.b_wx[ib] = wb0.x; job.b_wy[ib] = wb0.y; job.b_wz[ib] = wb0.z
+            }
+            if job.body_counts[ib] < 0xFFFFFFFFu32 { job.body_counts[ib] = job.body_counts[ib] + 1u32 }
+            if !is_terrain {
+                if job.body_counts[ia] == 0u32 {
+                    job.body_inv_i[ia] = apply_ang_lock_inv_i(inv_inertia_3d_from_body(job.bodies[ia].rot, job.bodies[ia].inv_inertia_local), job.bodies[ia].lock_ang_axes)
+                    let va0 = apply_axis_lock_v3(job.bodies[ia].vel, job.bodies[ia].lock_lin_axes)
+                    let wa0 = apply_axis_lock_v3(job.bodies[ia].ang_vel, job.bodies[ia].lock_ang_axes)
+                    job.b_vx[ia] = va0.x; job.b_vy[ia] = va0.y; job.b_vz[ia] = va0.z
+                    job.b_wx[ia] = wa0.x; job.b_wy[ia] = wa0.y; job.b_wz[ia] = wa0.z
+                }
+                if job.body_counts[ia] < 0xFFFFFFFFu32 { job.body_counts[ia] = job.body_counts[ia] + 1u32 }
+            }
+
+            let ra = if is_terrain { math.Vec3.ZERO } else { c.point.sub(job.bodies[ia].pos) }
+            let rb = c.point.sub(job.bodies[ib].pos)
+            let inv_ia = if is_terrain { InvInertia3D.zero() } else { job.body_inv_i[ia] }
+            let inv_ib = job.body_inv_i[ib]
+            let rn_a = if is_terrain { math.Vec3.ZERO } else { ra.cross(unit_n) }
+            let rn_b = rb.cross(unit_n)
+            let irn_a = if is_terrain { math.Vec3.ZERO } else { inv_inertia_3d_mul(inv_ia, rn_a) }
+            let irn_b = inv_inertia_3d_mul(inv_ib, rn_b)
+            let kn = inv_ma + inv_mb + rn_a.dot(irn_a) + rn_b.dot(irn_b)
+            if kn <= 1e-8f32 || !std.f32.is_finite(kn) { continue }
+            let (t1, t2) = tangent_basis(unit_n)
+            let rt1_a = if is_terrain { math.Vec3.ZERO } else { ra.cross(t1) }
+            let rt1_b = rb.cross(t1)
+            let irt1_a = if is_terrain { math.Vec3.ZERO } else { inv_inertia_3d_mul(inv_ia, rt1_a) }
+            let irt1_b = inv_inertia_3d_mul(inv_ib, rt1_b)
+            let kt1 = inv_ma + inv_mb + rt1_a.dot(irt1_a) + rt1_b.dot(irt1_b)
+            let rt2_a = if is_terrain { math.Vec3.ZERO } else { ra.cross(t2) }
+            let rt2_b = rb.cross(t2)
+            let irt2_a = if is_terrain { math.Vec3.ZERO } else { inv_inertia_3d_mul(inv_ia, rt2_a) }
+            let irt2_b = inv_inertia_3d_mul(inv_ib, rt2_b)
+            let kt2 = inv_ma + inv_mb + rt2_a.dot(irt2_a) + rt2_b.dot(irt2_b)
+
+            let va = if is_terrain { math.Vec3.ZERO } else { job.bodies[ia].vel }
+            let wa = if is_terrain { math.Vec3.ZERO } else { job.bodies[ia].ang_vel }
+            let vn0 = job.bodies[ib].vel.add(job.bodies[ib].ang_vel.cross(rb)).sub(va.add(wa.cross(ra))).dot(unit_n)
+            let rest_a = if is_terrain { t_rest } else { job.bodies[ia].restitution }
+            let rest_b = if std.f32.is_finite(vn0) && vn0 < -1.0f32 {
+                -std.f32.min(rest_a, job.bodies[ib].restitution) * vn0
+            } else { 0.0f32 }
+            let fa = if is_terrain { t_fric } else { job.bodies[ia].friction }
+            let mu = std.f32.sqrt(std.f32.max(fa * job.bodies[ib].friction, 0.0f32))
+            let sep = if c.penetration >= 0.0f32 { -std.f32.max(c.penetration - 0.002f32, 0.0f32) } else { -c.penetration }
+            let local_b = job.bodies[ib].rot.conjugate().mul_vec3(rb)
+
+            let w_jn = 0.0f32; let w_jt1 = 0.0f32; let w_jt2 = 0.0f32
+            if c.penetration >= 0.0f32 && rest_b == 0.0f32 && job.warm_hit[ci] && job.warm_jn[ci] > 0.0f32 {
+                w_jn = job.warm_jn[ci]
+                let jt_w = math.Vec3.new(job.warm_jtx[ci], job.warm_jty[ci], job.warm_jtz[ci])
+                w_jt1 = jt_w.dot(t1); w_jt2 = jt_w.dot(t2)
+                let max_jt = w_jn * mu
+                let cl2 = w_jt1 * w_jt1 + w_jt2 * w_jt2
+                if cl2 > max_jt * max_jt && cl2 > 1e-12f32 {
+                    let sc = max_jt / std.f32.sqrt(cl2)
+                    w_jt1 = w_jt1 * sc; w_jt2 = w_jt2 * sc
+                }
+                let imp_w = unit_n.scale(w_jn).add(t1.scale(w_jt1)).add(t2.scale(w_jt2))
+                if imp_w.is_finite() {
+                    job.b_vx[ib] = job.b_vx[ib] + imp_w.x * inv_mb
+                    job.b_vy[ib] = job.b_vy[ib] + imp_w.y * inv_mb
+                    job.b_vz[ib] = job.b_vz[ib] + imp_w.z * inv_mb
+                    let dwb = irn_b.scale(w_jn).add(irt1_b.scale(w_jt1)).add(irt2_b.scale(w_jt2))
+                    job.b_wx[ib] = job.b_wx[ib] + dwb.x
+                    job.b_wy[ib] = job.b_wy[ib] + dwb.y
+                    job.b_wz[ib] = job.b_wz[ib] + dwb.z
+                    if !is_terrain && inv_ma > 0.0f32 {
+                        job.b_vx[ia] = job.b_vx[ia] - imp_w.x * inv_ma
+                        job.b_vy[ia] = job.b_vy[ia] - imp_w.y * inv_ma
+                        job.b_vz[ia] = job.b_vz[ia] - imp_w.z * inv_ma
+                        let dwa = irn_a.scale(w_jn).add(irt1_a.scale(w_jt1)).add(irt2_a.scale(w_jt2))
+                        job.b_wx[ia] = job.b_wx[ia] - dwa.x
+                        job.b_wy[ia] = job.b_wy[ia] - dwa.y
+                        job.b_wz[ia] = job.b_wz[ia] - dwa.z
+                    }
+                } else { w_jn = 0.0f32; w_jt1 = 0.0f32; w_jt2 = 0.0f32 }
+            }
+
+            job.prep_tgs.ia[dst] = if is_terrain { 0xFFFFFFFFu32 } else { ia.to_u32() }
+            job.prep_tgs.ib[dst] = ib.to_u32()
+            job.prep_tgs.inv_ma[dst] = inv_ma; job.prep_tgs.inv_mb[dst] = inv_mb
+            job.prep_tgs.nx[dst] = unit_n.x; job.prep_tgs.ny[dst] = unit_n.y; job.prep_tgs.nz[dst] = unit_n.z
+            job.prep_tgs.t1x[dst] = t1.x; job.prep_tgs.t1y[dst] = t1.y; job.prep_tgs.t1z[dst] = t1.z
+            job.prep_tgs.t2x[dst] = t2.x; job.prep_tgs.t2y[dst] = t2.y; job.prep_tgs.t2z[dst] = t2.z
+            job.prep_tgs.rn_ax[dst] = rn_a.x; job.prep_tgs.rn_ay[dst] = rn_a.y; job.prep_tgs.rn_az[dst] = rn_a.z
+            job.prep_tgs.rn_bx[dst] = rn_b.x; job.prep_tgs.rn_by[dst] = rn_b.y; job.prep_tgs.rn_bz[dst] = rn_b.z
+            job.prep_tgs.rt1_ax[dst] = rt1_a.x; job.prep_tgs.rt1_ay[dst] = rt1_a.y; job.prep_tgs.rt1_az[dst] = rt1_a.z
+            job.prep_tgs.rt1_bx[dst] = rt1_b.x; job.prep_tgs.rt1_by[dst] = rt1_b.y; job.prep_tgs.rt1_bz[dst] = rt1_b.z
+            job.prep_tgs.rt2_ax[dst] = rt2_a.x; job.prep_tgs.rt2_ay[dst] = rt2_a.y; job.prep_tgs.rt2_az[dst] = rt2_a.z
+            job.prep_tgs.rt2_bx[dst] = rt2_b.x; job.prep_tgs.rt2_by[dst] = rt2_b.y; job.prep_tgs.rt2_bz[dst] = rt2_b.z
+            job.prep_tgs.irn_ax[dst] = irn_a.x; job.prep_tgs.irn_ay[dst] = irn_a.y; job.prep_tgs.irn_az[dst] = irn_a.z
+            job.prep_tgs.irn_bx[dst] = irn_b.x; job.prep_tgs.irn_by[dst] = irn_b.y; job.prep_tgs.irn_bz[dst] = irn_b.z
+            job.prep_tgs.irt1_ax[dst] = irt1_a.x; job.prep_tgs.irt1_ay[dst] = irt1_a.y; job.prep_tgs.irt1_az[dst] = irt1_a.z
+            job.prep_tgs.irt1_bx[dst] = irt1_b.x; job.prep_tgs.irt1_by[dst] = irt1_b.y; job.prep_tgs.irt1_bz[dst] = irt1_b.z
+            job.prep_tgs.irt2_ax[dst] = irt2_a.x; job.prep_tgs.irt2_ay[dst] = irt2_a.y; job.prep_tgs.irt2_az[dst] = irt2_a.z
+            job.prep_tgs.irt2_bx[dst] = irt2_b.x; job.prep_tgs.irt2_by[dst] = irt2_b.y; job.prep_tgs.irt2_bz[dst] = irt2_b.z
+            job.prep_tgs.inv_kn[dst] = 1.0f32 / kn
+            job.prep_tgs.inv_kt1[dst] = if kt1 > 1e-8f32 && std.f32.is_finite(kt1) { 1.0f32 / kt1 } else { 0.0f32 }
+            job.prep_tgs.inv_kt2[dst] = if kt2 > 1e-8f32 && std.f32.is_finite(kt2) { 1.0f32 / kt2 } else { 0.0f32 }
+            job.prep_tgs.sep[dst] = sep; job.prep_tgs.mu[dst] = mu; job.prep_tgs.rest_bias[dst] = rest_b
+            job.prep_tgs.jn[dst] = w_jn; job.prep_tgs.jt1[dst] = w_jt1; job.prep_tgs.jt2[dst] = w_jt2
+            job.prep_tgs.local_bx[dst] = local_b.x; job.prep_tgs.local_by[dst] = local_b.y; job.prep_tgs.local_bz[dst] = local_b.z
+            job.prep_tgs.orig_ci[dst] = ci.to_u32()
+            dst = dst + 1u64
+        }
+        job.prep_tgs.col_count[col] = (dst - dst0).to_u32()
+    }
+
+    for ji in 0..n_j {
+        job.joint_states[ji] = empty_joint_solver_state_3d()
+        job.joint_ext[ji].j_swing = 0.0; job.joint_ext[ji].j_twist = 0.0; job.joint_ext[ji].j_servo = 0.0
+        job.joint_ext[ji].lin_x = 0.0; job.joint_ext[ji].lin_y = 0.0; job.joint_ext[ji].lin_z = 0.0
+        job.joint_ext[ji].ang_x = 0.0; job.joint_ext[ji].ang_y = 0.0; job.joint_ext[ji].ang_z = 0.0
+        job.joint_ext[ji].last_force = 0.0f32; job.joint_ext[ji].last_torque = 0.0f32
+        job.joint_ext[ji].initialized = true
+    }
+
+    let (vel_bias, vel_ms, vel_is, vel_max_push): (f32, f32, f32, f32) = if n_j > 0u64 {
+        let om = 6.2831853f32 * 10.0f32
+        let a1 = 2.0f32 + h * om
+        let a2 = h * om * a1
+        let is_v = 1.0f32 / (1.0f32 + a2)
+        (om / a1, a2 * is_v, is_v, 2.0f32)
+    } else {
+        (0.0f32, 1.0f32, 0.0f32, 4.0f32)
+    }
+
+    let color_seq_fwd: [u64; 12] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 11u64, 10u64]
+    let color_seq_rev: [u64; 12] = [10u64, 11u64, 9u64, 8u64, 7u64, 6u64, 5u64, 4u64, 3u64, 2u64, 1u64, 0u64]
+    for it in 0..iters {
+        let use_fwd = ((iters - 1u32 - it) & 1u32) == 0u32
+        for si in 0..PHYSICS3D_COLOR_COUNT {
+            let col = if use_fwd { color_seq_fwd[si] } else { color_seq_rev[si] }
+            let start = job.prep_tgs.col_start[col].to_u64()
+            let cnt = job.prep_tgs.col_count[col].to_u64()
+            if cnt == 0u64 { continue }
+            if col == PHYSICS3D_OVERFLOW_COLOR {
+                for pi in start..(start + cnt) {
+                    let _ = physics3d_solve_aosoa_block_x8(
+                        job.prep_tgs.ia, job.prep_tgs.ib, job.prep_tgs.inv_ma, job.prep_tgs.inv_mb,
+                        job.prep_tgs.nx, job.prep_tgs.ny, job.prep_tgs.nz,
+                        job.prep_tgs.rn_ax, job.prep_tgs.rn_ay, job.prep_tgs.rn_az,
+                        job.prep_tgs.rn_bx, job.prep_tgs.rn_by, job.prep_tgs.rn_bz,
+                        job.prep_tgs.rt1_ax, job.prep_tgs.rt1_ay, job.prep_tgs.rt1_az,
+                        job.prep_tgs.rt1_bx, job.prep_tgs.rt1_by, job.prep_tgs.rt1_bz,
+                        job.prep_tgs.rt2_ax, job.prep_tgs.rt2_ay, job.prep_tgs.rt2_az,
+                        job.prep_tgs.rt2_bx, job.prep_tgs.rt2_by, job.prep_tgs.rt2_bz,
+                        job.prep_tgs.t1x, job.prep_tgs.t1y, job.prep_tgs.t1z,
+                        job.prep_tgs.t2x, job.prep_tgs.t2y, job.prep_tgs.t2z,
+                        job.prep_tgs.irn_ax, job.prep_tgs.irn_ay, job.prep_tgs.irn_az,
+                        job.prep_tgs.irn_bx, job.prep_tgs.irn_by, job.prep_tgs.irn_bz,
+                        job.prep_tgs.irt1_ax, job.prep_tgs.irt1_ay, job.prep_tgs.irt1_az,
+                        job.prep_tgs.irt1_bx, job.prep_tgs.irt1_by, job.prep_tgs.irt1_bz,
+                        job.prep_tgs.irt2_ax, job.prep_tgs.irt2_ay, job.prep_tgs.irt2_az,
+                        job.prep_tgs.irt2_bx, job.prep_tgs.irt2_by, job.prep_tgs.irt2_bz,
+                        job.prep_tgs.inv_kn, job.prep_tgs.inv_kt1, job.prep_tgs.inv_kt2,
+                        job.prep_tgs.sep, job.prep_tgs.mu, job.prep_tgs.rest_bias,
+                        mut job.prep_tgs.jn, mut job.prep_tgs.jt1, mut job.prep_tgs.jt2,
+                        mut job.b_vx, mut job.b_vy, mut job.b_vz,
+                        mut job.b_wx, mut job.b_wy, mut job.b_wz,
+                        pi, 1u64, vel_bias, vel_ms, vel_is, inv_dt, vel_max_push, true,
+                    )
+                }
+            } else {
+                let _ = physics3d_solve_aosoa_block_x8(
+                    job.prep_tgs.ia, job.prep_tgs.ib, job.prep_tgs.inv_ma, job.prep_tgs.inv_mb,
+                    job.prep_tgs.nx, job.prep_tgs.ny, job.prep_tgs.nz,
+                    job.prep_tgs.rn_ax, job.prep_tgs.rn_ay, job.prep_tgs.rn_az,
+                    job.prep_tgs.rn_bx, job.prep_tgs.rn_by, job.prep_tgs.rn_bz,
+                    job.prep_tgs.rt1_ax, job.prep_tgs.rt1_ay, job.prep_tgs.rt1_az,
+                    job.prep_tgs.rt1_bx, job.prep_tgs.rt1_by, job.prep_tgs.rt1_bz,
+                    job.prep_tgs.rt2_ax, job.prep_tgs.rt2_ay, job.prep_tgs.rt2_az,
+                    job.prep_tgs.rt2_bx, job.prep_tgs.rt2_by, job.prep_tgs.rt2_bz,
+                    job.prep_tgs.t1x, job.prep_tgs.t1y, job.prep_tgs.t1z,
+                    job.prep_tgs.t2x, job.prep_tgs.t2y, job.prep_tgs.t2z,
+                    job.prep_tgs.irn_ax, job.prep_tgs.irn_ay, job.prep_tgs.irn_az,
+                    job.prep_tgs.irn_bx, job.prep_tgs.irn_by, job.prep_tgs.irn_bz,
+                    job.prep_tgs.irt1_ax, job.prep_tgs.irt1_ay, job.prep_tgs.irt1_az,
+                    job.prep_tgs.irt1_bx, job.prep_tgs.irt1_by, job.prep_tgs.irt1_bz,
+                    job.prep_tgs.irt2_ax, job.prep_tgs.irt2_ay, job.prep_tgs.irt2_az,
+                    job.prep_tgs.irt2_bx, job.prep_tgs.irt2_by, job.prep_tgs.irt2_bz,
+                    job.prep_tgs.inv_kn, job.prep_tgs.inv_kt1, job.prep_tgs.inv_kt2,
+                    job.prep_tgs.sep, job.prep_tgs.mu, job.prep_tgs.rest_bias,
+                    mut job.prep_tgs.jn, mut job.prep_tgs.jt1, mut job.prep_tgs.jt2,
+                    mut job.b_vx, mut job.b_vy, mut job.b_vz,
+                    mut job.b_wx, mut job.b_wy, mut job.b_wz,
+                    start, cnt, vel_bias, vel_ms, vel_is, inv_dt, vel_max_push, true,
+                )
+            }
+        }
+        if n_j > 0u64 {
+            for i in 0..b_len {
+                if job.body_counts[i] > 0u32 && job.bodies[i].inv_mass > 0.0f32 {
+                    job.bodies[i].vel = math.Vec3.new(job.b_vx[i], job.b_vy[i], job.b_vz[i])
+                    job.bodies[i].ang_vel = math.Vec3.new(job.b_wx[i], job.b_wy[i], job.b_wz[i])
+                }
+            }
+            for ji in 0..n_j {
+                let jnt: view Joint3D = job.joints[ji]
+                let st = job.joint_states[ji]
+                let (_did, nst) = solve_single_joint_vel_ex(jnt, mut st, mut job.joint_ext[ji], mut job.bodies, dt64, inv_dt64)
+                job.joint_states[ji] = nst
+            }
+            for i in 0..b_len {
+                if job.body_counts[i] > 0u32 && job.bodies[i].inv_mass > 0.0f32 {
+                    let vl = apply_axis_lock_v3(job.bodies[i].vel, job.bodies[i].lock_lin_axes)
+                    let wl = apply_axis_lock_v3(job.bodies[i].ang_vel, job.bodies[i].lock_ang_axes)
+                    job.b_vx[i] = vl.x; job.b_vy[i] = vl.y; job.b_vz[i] = vl.z
+                    job.b_wx[i] = wl.x; job.b_wy[i] = wl.y; job.b_wz[i] = wl.z
+                }
+            }
+        }
+    }
+
+    for i in 0..b_len {
+        if job.body_counts[i] > 0u32 && job.bodies[i].inv_mass > 0.0f32 {
+            let nv = apply_axis_lock_v3(math.Vec3.new(job.b_vx[i], job.b_vy[i], job.b_vz[i]), job.bodies[i].lock_lin_axes)
+            let nw = apply_axis_lock_v3(math.Vec3.new(job.b_wx[i], job.b_wy[i], job.b_wz[i]), job.bodies[i].lock_ang_axes)
+            if nv.is_finite() && nw.is_finite() {
+                job.bodies[i].vel = nv
+                job.bodies[i].ang_vel = nw
+            }
+        }
+    }
+
+    job.out_jn.clear(); job.out_jt1.clear(); job.out_jt2.clear(); job.out_rest.clear()
+    job.out_jtx_w.clear(); job.out_jty_w.clear(); job.out_jtz_w.clear()
+    job.out_lbx.clear(); job.out_lby.clear(); job.out_lbz.clear()
+    for _ci in 0..n {
+        job.out_jn.push(0.0f32); job.out_jt1.push(0.0f32); job.out_jt2.push(0.0f32); job.out_rest.push(0.0f32)
+        job.out_jtx_w.push(0.0f32); job.out_jty_w.push(0.0f32); job.out_jtz_w.push(0.0f32)
+        job.out_lbx.push(0.0f32); job.out_lby.push(0.0f32); job.out_lbz.push(0.0f32)
+    }
+    for col in 0..PHYSICS3D_COLOR_COUNT {
+        let start = job.prep_tgs.col_start[col].to_u64()
+        let cnt = job.prep_tgs.col_count[col].to_u64()
+        for pi in start..(start + cnt) {
+            let ci = job.prep_tgs.orig_ci[pi].to_u64()
+            if ci < n {
+                let jn_v = job.prep_tgs.jn[pi]
+                let jt1_v = job.prep_tgs.jt1[pi]
+                let jt2_v = job.prep_tgs.jt2[pi]
+                job.out_jn[ci] = jn_v; job.out_jt1[ci] = jt1_v; job.out_jt2[ci] = jt2_v
+                job.out_rest[ci] = job.prep_tgs.rest_bias[pi]
+                job.out_jtx_w[ci] = job.prep_tgs.t1x[pi] * jt1_v + job.prep_tgs.t2x[pi] * jt2_v
+                job.out_jty_w[ci] = job.prep_tgs.t1y[pi] * jt1_v + job.prep_tgs.t2y[pi] * jt2_v
+                job.out_jtz_w[ci] = job.prep_tgs.t1z[pi] * jt1_v + job.prep_tgs.t2z[pi] * jt2_v
+                job.out_lbx[ci] = job.prep_tgs.local_bx[pi]
+                job.out_lby[ci] = job.prep_tgs.local_by[pi]
+                job.out_lbz[ci] = job.prep_tgs.local_bz[pi]
+            }
+        }
+    }
+
+    if n_j == 0u64 {
+        for i in 0..b_len {
+            if job.body_counts[i] > 0u32 {
+                job.b_vx[i] = 0.0f32; job.b_vy[i] = 0.0f32; job.b_vz[i] = 0.0f32
+                job.b_wx[i] = 0.0f32; job.b_wy[i] = 0.0f32; job.b_wz[i] = 0.0f32
+            }
+        }
+        for col in 0..PHYSICS3D_COLOR_COUNT {
+            let start = job.prep_tgs.col_start[col].to_u64()
+            let cnt = job.prep_tgs.col_count[col].to_u64()
+            for pi in start..(start + cnt) {
+                job.prep_tgs.jn[pi] = 0.0f32; job.prep_tgs.jt1[pi] = 0.0f32; job.prep_tgs.jt2[pi] = 0.0f32; job.prep_tgs.mu[pi] = 0.0f32
+            }
+        }
+        let split_bias_rate = 0.25f32 * inv_dt
+        for sit in 0..2u32 {
+            let use_fwd = (sit & 1u32) == 1u32
+            for si in 0..PHYSICS3D_COLOR_COUNT {
+                let col = if use_fwd { color_seq_fwd[si] } else { color_seq_rev[si] }
+                let start = job.prep_tgs.col_start[col].to_u64()
+                let cnt = job.prep_tgs.col_count[col].to_u64()
+                if cnt == 0u64 { continue }
+                if col == PHYSICS3D_OVERFLOW_COLOR {
+                    for pi in start..(start + cnt) {
+                        let _ = physics3d_solve_aosoa_block_x8(
+                            job.prep_tgs.ia, job.prep_tgs.ib, job.prep_tgs.inv_ma, job.prep_tgs.inv_mb,
+                            job.prep_tgs.nx, job.prep_tgs.ny, job.prep_tgs.nz,
+                            job.prep_tgs.rn_ax, job.prep_tgs.rn_ay, job.prep_tgs.rn_az,
+                            job.prep_tgs.rn_bx, job.prep_tgs.rn_by, job.prep_tgs.rn_bz,
+                            job.prep_tgs.rt1_ax, job.prep_tgs.rt1_ay, job.prep_tgs.rt1_az,
+                            job.prep_tgs.rt1_bx, job.prep_tgs.rt1_by, job.prep_tgs.rt1_bz,
+                            job.prep_tgs.rt2_ax, job.prep_tgs.rt2_ay, job.prep_tgs.rt2_az,
+                            job.prep_tgs.rt2_bx, job.prep_tgs.rt2_by, job.prep_tgs.rt2_bz,
+                            job.prep_tgs.t1x, job.prep_tgs.t1y, job.prep_tgs.t1z,
+                            job.prep_tgs.t2x, job.prep_tgs.t2y, job.prep_tgs.t2z,
+                            job.prep_tgs.irn_ax, job.prep_tgs.irn_ay, job.prep_tgs.irn_az,
+                            job.prep_tgs.irn_bx, job.prep_tgs.irn_by, job.prep_tgs.irn_bz,
+                            job.prep_tgs.irt1_ax, job.prep_tgs.irt1_ay, job.prep_tgs.irt1_az,
+                            job.prep_tgs.irt1_bx, job.prep_tgs.irt1_by, job.prep_tgs.irt1_bz,
+                            job.prep_tgs.irt2_ax, job.prep_tgs.irt2_ay, job.prep_tgs.irt2_az,
+                            job.prep_tgs.irt2_bx, job.prep_tgs.irt2_by, job.prep_tgs.irt2_bz,
+                            job.prep_tgs.inv_kn, job.prep_tgs.inv_kt1, job.prep_tgs.inv_kt2,
+                            job.prep_tgs.sep, job.prep_tgs.mu, job.prep_tgs.rest_bias,
+                            mut job.prep_tgs.jn, mut job.prep_tgs.jt1, mut job.prep_tgs.jt2,
+                            mut job.b_vx, mut job.b_vy, mut job.b_vz,
+                            mut job.b_wx, mut job.b_wy, mut job.b_wz,
+                            pi, 1u64, split_bias_rate, 1.0f32, 0.0f32, inv_dt, 4.0f32, false,
+                        )
+                    }
+                } else {
+                    let _ = physics3d_solve_aosoa_block_x8(
+                        job.prep_tgs.ia, job.prep_tgs.ib, job.prep_tgs.inv_ma, job.prep_tgs.inv_mb,
+                        job.prep_tgs.nx, job.prep_tgs.ny, job.prep_tgs.nz,
+                        job.prep_tgs.rn_ax, job.prep_tgs.rn_ay, job.prep_tgs.rn_az,
+                        job.prep_tgs.rn_bx, job.prep_tgs.rn_by, job.prep_tgs.rn_bz,
+                        job.prep_tgs.rt1_ax, job.prep_tgs.rt1_ay, job.prep_tgs.rt1_az,
+                        job.prep_tgs.rt1_bx, job.prep_tgs.rt1_by, job.prep_tgs.rt1_bz,
+                        job.prep_tgs.rt2_ax, job.prep_tgs.rt2_ay, job.prep_tgs.rt2_az,
+                        job.prep_tgs.rt2_bx, job.prep_tgs.rt2_by, job.prep_tgs.rt2_bz,
+                        job.prep_tgs.t1x, job.prep_tgs.t1y, job.prep_tgs.t1z,
+                        job.prep_tgs.t2x, job.prep_tgs.t2y, job.prep_tgs.t2z,
+                        job.prep_tgs.irn_ax, job.prep_tgs.irn_ay, job.prep_tgs.irn_az,
+                        job.prep_tgs.irn_bx, job.prep_tgs.irn_by, job.prep_tgs.irn_bz,
+                        job.prep_tgs.irt1_ax, job.prep_tgs.irt1_ay, job.prep_tgs.irt1_az,
+                        job.prep_tgs.irt1_bx, job.prep_tgs.irt1_by, job.prep_tgs.irt1_bz,
+                        job.prep_tgs.irt2_ax, job.prep_tgs.irt2_ay, job.prep_tgs.irt2_az,
+                        job.prep_tgs.irt2_bx, job.prep_tgs.irt2_by, job.prep_tgs.irt2_bz,
+                        job.prep_tgs.inv_kn, job.prep_tgs.inv_kt1, job.prep_tgs.inv_kt2,
+                        job.prep_tgs.sep, job.prep_tgs.mu, job.prep_tgs.rest_bias,
+                        mut job.prep_tgs.jn, mut job.prep_tgs.jt1, mut job.prep_tgs.jt2,
+                        mut job.b_vx, mut job.b_vy, mut job.b_vz,
+                        mut job.b_wx, mut job.b_wy, mut job.b_wz,
+                        start, cnt, split_bias_rate, 1.0f32, 0.0f32, inv_dt, 4.0f32, false,
+                    )
+                }
+            }
+        }
+        for i in 0..b_len {
+            if job.body_counts[i] > 0u32 && job.bodies[i].inv_mass > 0.0f32 {
+                let dp = apply_axis_lock_v3(math.Vec3.new(job.b_vx[i], job.b_vy[i], job.b_vz[i]).scale(h), job.bodies[i].lock_lin_axes)
+                let np = job.bodies[i].pos.add(dp)
+                if np.is_finite() { job.bodies[i].pos = np }
+            }
+        }
+    }
+    for ji in 0..n_j {
+        let jnt: view Joint3D = job.joints[ji]
+        project_single_joint_pos(jnt, mut job.bodies)
+    }
+
+    physics3d_integrate_pos(mut job.bodies, dt)
+
+    if n_j > 0u64 {
+        for i in 0..b_len {
+            if job.body_counts[i] > 0u32 && job.bodies[i].inv_mass > 0.0f32 {
+                let v0 = apply_axis_lock_v3(job.bodies[i].vel, job.bodies[i].lock_lin_axes)
+                let w0 = apply_axis_lock_v3(job.bodies[i].ang_vel, job.bodies[i].lock_ang_axes)
+                job.b_vx[i] = v0.x; job.b_vy[i] = v0.y; job.b_vz[i] = v0.z
+                job.b_wx[i] = w0.x; job.b_wy[i] = w0.y; job.b_wz[i] = w0.z
+            }
+        }
+        for _rit in 0..3u32 {
+            for si in 0..PHYSICS3D_COLOR_COUNT {
+                let col = color_seq_fwd[si]
+                let start = job.prep_tgs.col_start[col].to_u64()
+                let cnt = job.prep_tgs.col_count[col].to_u64()
+                if cnt == 0u64 { continue }
+                if col == PHYSICS3D_OVERFLOW_COLOR {
+                    for pi in start..(start + cnt) {
+                        let _ = physics3d_solve_aosoa_block_x8(
+                            job.prep_tgs.ia, job.prep_tgs.ib, job.prep_tgs.inv_ma, job.prep_tgs.inv_mb,
+                            job.prep_tgs.nx, job.prep_tgs.ny, job.prep_tgs.nz,
+                            job.prep_tgs.rn_ax, job.prep_tgs.rn_ay, job.prep_tgs.rn_az,
+                            job.prep_tgs.rn_bx, job.prep_tgs.rn_by, job.prep_tgs.rn_bz,
+                            job.prep_tgs.rt1_ax, job.prep_tgs.rt1_ay, job.prep_tgs.rt1_az,
+                            job.prep_tgs.rt1_bx, job.prep_tgs.rt1_by, job.prep_tgs.rt1_bz,
+                            job.prep_tgs.rt2_ax, job.prep_tgs.rt2_ay, job.prep_tgs.rt2_az,
+                            job.prep_tgs.rt2_bx, job.prep_tgs.rt2_by, job.prep_tgs.rt2_bz,
+                            job.prep_tgs.t1x, job.prep_tgs.t1y, job.prep_tgs.t1z,
+                            job.prep_tgs.t2x, job.prep_tgs.t2y, job.prep_tgs.t2z,
+                            job.prep_tgs.irn_ax, job.prep_tgs.irn_ay, job.prep_tgs.irn_az,
+                            job.prep_tgs.irn_bx, job.prep_tgs.irn_by, job.prep_tgs.irn_bz,
+                            job.prep_tgs.irt1_ax, job.prep_tgs.irt1_ay, job.prep_tgs.irt1_az,
+                            job.prep_tgs.irt1_bx, job.prep_tgs.irt1_by, job.prep_tgs.irt1_bz,
+                            job.prep_tgs.irt2_ax, job.prep_tgs.irt2_ay, job.prep_tgs.irt2_az,
+                            job.prep_tgs.irt2_bx, job.prep_tgs.irt2_by, job.prep_tgs.irt2_bz,
+                            job.prep_tgs.inv_kn, job.prep_tgs.inv_kt1, job.prep_tgs.inv_kt2,
+                            job.prep_tgs.sep, job.prep_tgs.mu, job.prep_tgs.rest_bias,
+                            mut job.prep_tgs.jn, mut job.prep_tgs.jt1, mut job.prep_tgs.jt2,
+                            mut job.b_vx, mut job.b_vy, mut job.b_vz,
+                            mut job.b_wx, mut job.b_wy, mut job.b_wz,
+                            pi, 1u64, 0.0f32, 1.0f32, 0.0f32, inv_dt, 0.0f32, false,
+                        )
+                    }
+                } else {
+                    let _ = physics3d_solve_aosoa_block_x8(
+                        job.prep_tgs.ia, job.prep_tgs.ib, job.prep_tgs.inv_ma, job.prep_tgs.inv_mb,
+                        job.prep_tgs.nx, job.prep_tgs.ny, job.prep_tgs.nz,
+                        job.prep_tgs.rn_ax, job.prep_tgs.rn_ay, job.prep_tgs.rn_az,
+                        job.prep_tgs.rn_bx, job.prep_tgs.rn_by, job.prep_tgs.rn_bz,
+                        job.prep_tgs.rt1_ax, job.prep_tgs.rt1_ay, job.prep_tgs.rt1_az,
+                        job.prep_tgs.rt1_bx, job.prep_tgs.rt1_by, job.prep_tgs.rt1_bz,
+                        job.prep_tgs.rt2_ax, job.prep_tgs.rt2_ay, job.prep_tgs.rt2_az,
+                        job.prep_tgs.rt2_bx, job.prep_tgs.rt2_by, job.prep_tgs.rt2_bz,
+                        job.prep_tgs.t1x, job.prep_tgs.t1y, job.prep_tgs.t1z,
+                        job.prep_tgs.t2x, job.prep_tgs.t2y, job.prep_tgs.t2z,
+                        job.prep_tgs.irn_ax, job.prep_tgs.irn_ay, job.prep_tgs.irn_az,
+                        job.prep_tgs.irn_bx, job.prep_tgs.irn_by, job.prep_tgs.irn_bz,
+                        job.prep_tgs.irt1_ax, job.prep_tgs.irt1_ay, job.prep_tgs.irt1_az,
+                        job.prep_tgs.irt1_bx, job.prep_tgs.irt1_by, job.prep_tgs.irt1_bz,
+                        job.prep_tgs.irt2_ax, job.prep_tgs.irt2_ay, job.prep_tgs.irt2_az,
+                        job.prep_tgs.irt2_bx, job.prep_tgs.irt2_by, job.prep_tgs.irt2_bz,
+                        job.prep_tgs.inv_kn, job.prep_tgs.inv_kt1, job.prep_tgs.inv_kt2,
+                        job.prep_tgs.sep, job.prep_tgs.mu, job.prep_tgs.rest_bias,
+                        mut job.prep_tgs.jn, mut job.prep_tgs.jt1, mut job.prep_tgs.jt2,
+                        mut job.b_vx, mut job.b_vy, mut job.b_vz,
+                        mut job.b_wx, mut job.b_wy, mut job.b_wz,
+                        start, cnt, 0.0f32, 1.0f32, 0.0f32, inv_dt, 0.0f32, false,
+                    )
+                }
+            }
+            for i in 0..b_len {
+                if job.body_counts[i] > 0u32 && job.bodies[i].inv_mass > 0.0f32 {
+                    job.bodies[i].vel = math.Vec3.new(job.b_vx[i], job.b_vy[i], job.b_vz[i])
+                    job.bodies[i].ang_vel = math.Vec3.new(job.b_wx[i], job.b_wy[i], job.b_wz[i])
+                }
+            }
+            for ji in 0..n_j {
+                let jnt: view Joint3D = job.joints[ji]
+                let st = job.joint_states[ji]
+                let sf = job.joint_ext[ji].last_force
+                let stq = job.joint_ext[ji].last_torque
+                let (_did, nst) = solve_single_joint_vel_ex(jnt, mut st, mut job.joint_ext[ji], mut job.bodies, dt64, inv_dt64)
+                job.joint_states[ji] = nst
+                job.joint_ext[ji].last_force = sf
+                job.joint_ext[ji].last_torque = stq
+            }
+            for i in 0..b_len {
+                if job.body_counts[i] > 0u32 && job.bodies[i].inv_mass > 0.0f32 {
+                    let vl = apply_axis_lock_v3(job.bodies[i].vel, job.bodies[i].lock_lin_axes)
+                    let wl = apply_axis_lock_v3(job.bodies[i].ang_vel, job.bodies[i].lock_ang_axes)
+                    job.b_vx[i] = vl.x; job.b_vy[i] = vl.y; job.b_vz[i] = vl.z
+                    job.b_wx[i] = wl.x; job.b_wy[i] = wl.y; job.b_wz[i] = wl.z
+                }
+            }
+        }
+        for i in 0..b_len {
+            if job.body_counts[i] > 0u32 && job.bodies[i].inv_mass > 0.0f32 {
+                let nv = apply_axis_lock_v3(math.Vec3.new(job.b_vx[i], job.b_vy[i], job.b_vz[i]), job.bodies[i].lock_lin_axes)
+                let nw = apply_axis_lock_v3(math.Vec3.new(job.b_wx[i], job.b_wy[i], job.b_wz[i]), job.bodies[i].lock_ang_axes)
+                if nv.is_finite() && nw.is_finite() {
+                    job.bodies[i].vel = nv
+                    job.bodies[i].ang_vel = nw
+                }
+            }
+        }
+    }
+}
+
+priv fn island_job_local_body(
+    mut job: IslandJob3D,
+    mut world_to_local: [u32],
+    w_bodies: [Body3D],
+    wi: u64,
+    is_dyn: bool,
+) -> u32 {
+    let existing = world_to_local[wi]
+    if existing != 0xFFFFFFFFu32 { return existing }
+    let li = job.bodies.len().to_u32()
+    world_to_local[wi] = li
+    job.bodies.push(w_bodies[wi].duplicate())
+    job.world_body_idx.push(wi.to_u32())
+    job.is_dyn_member.push(is_dyn)
+    li
+}
+
+priv fn prepare_island_jobs(mut w: PhysicsWorld3D, out_n: u64, dt: f32, iterations: u32) -> (u64, Vec<bool>) {
+    let b_len = w.bodies.len()
+    let in_job: Vec<bool> = Vec.filled(b_len, false)
+    if b_len == 0u64 || !w.use_tgs_solver { return (0u64, in_job) }
+    let parent: Vec<u32> = Vec.with_capacity(b_len)
+    for i in 0..b_len { parent.push(i.to_u32()) }
+    for ci in 0..out_n {
+        let c = w.contacts_buf[ci]
+        if c.is_sensor || c.body_a.is_none() || c.body_b.is_none() { continue }
+        let ia = c.body_a.id.to_u64()
+        let ib = c.body_b.id.to_u64()
+        if ia < b_len && ib < b_len && w.bodies[ia].alive && w.bodies[ib].alive
+            && body_is_dynamic(w.bodies[ia].kind) && body_is_dynamic(w.bodies[ib].kind)
+            && !(w.enable_sleep && w.bodies[ia].is_sleeping && w.bodies[ib].is_sleeping)
+        {
+            uf_union_iter(mut parent, ia.to_u32(), ib.to_u32())
+        }
+    }
+    for ji in 0..w.joints.len() {
+        let j: view Joint3D = w.joints[ji]
+        if !j.alive || j.body_a.is_none() || j.body_b.is_none() { continue }
+        let ia = j.body_a.id.to_u64()
+        let ib = j.body_b.id.to_u64()
+        if ia < b_len && ib < b_len && w.bodies[ia].alive && w.bodies[ib].alive
+            && body_is_dynamic(w.bodies[ia].kind) && body_is_dynamic(w.bodies[ib].kind)
+            && !(w.enable_sleep && w.bodies[ia].is_sleeping && w.bodies[ib].is_sleeping)
+        {
+            uf_union_iter(mut parent, ia.to_u32(), ib.to_u32())
+        }
+    }
+
+    let root_to_job: Vec<u32> = Vec.filled(b_len, 0xFFFFFFFFu32)
+    let dyn_root_cnt = 0u64
+    let is_active_root: Vec<bool> = Vec.filled(b_len, false)
+    for ci in 0..out_n {
+        let c = w.contacts_buf[ci]
+        if c.is_sensor || c.body_b.is_none() { continue }
+        let ib = c.body_b.id.to_u64()
+        let ia = c.body_a.id.to_u64()
+        let pick = if ib < b_len && w.bodies[ib].alive && body_is_dynamic(w.bodies[ib].kind) && !(w.enable_sleep && w.bodies[ib].is_sleeping) {
+            ib
+        } else if !c.body_a.is_none() && ia < b_len && w.bodies[ia].alive && body_is_dynamic(w.bodies[ia].kind) && !(w.enable_sleep && w.bodies[ia].is_sleeping) {
+            ia
+        } else {
+            b_len
+        }
+        if pick < b_len {
+            let r = uf_find_iter(mut parent, pick.to_u32()).to_u64()
+            if r < b_len && !is_active_root[r] {
+                is_active_root[r] = true
+                dyn_root_cnt = dyn_root_cnt + 1u64
+            }
+        }
+    }
+    for ji in 0..w.joints.len() {
+        let j: view Joint3D = w.joints[ji]
+        if !j.alive || j.body_b.is_none() { continue }
+        let ib = j.body_b.id.to_u64()
+        let ia = j.body_a.id.to_u64()
+        let pick = if ib < b_len && w.bodies[ib].alive && body_is_dynamic(w.bodies[ib].kind) && !(w.enable_sleep && w.bodies[ib].is_sleeping) {
+            ib
+        } else if !j.body_a.is_none() && ia < b_len && w.bodies[ia].alive && body_is_dynamic(w.bodies[ia].kind) && !(w.enable_sleep && w.bodies[ia].is_sleeping) {
+            ia
+        } else {
+            b_len
+        }
+        if pick < b_len {
+            let r = uf_find_iter(mut parent, pick.to_u32()).to_u64()
+            if r < b_len && !is_active_root[r] {
+                is_active_root[r] = true
+                dyn_root_cnt = dyn_root_cnt + 1u64
+            }
+        }
+    }
+    if dyn_root_cnt < 2u64 { return (dyn_root_cnt, in_job) }
+
+    // Canonical ascending root order guarantees deterministic job layout while reusing scratch buffers.
+    let job_n = 0u64
+    for r in 0..b_len {
+        if is_active_root[r] {
+            root_to_job[r] = job_n.to_u32()
+            if job_n >= w.island_jobs.len() {
+                w.island_jobs.push(IslandJob3D.new(dt, iterations, 0.15f32, 0.65f32))
+            } else {
+                w.island_jobs[job_n].bodies.clear()
+                w.island_jobs[job_n].world_body_idx.clear()
+                w.island_jobs[job_n].is_dyn_member.clear()
+                w.island_jobs[job_n].contacts.clear()
+                w.island_jobs[job_n].contact_orig.clear()
+                w.island_jobs[job_n].warm_hit.clear()
+                w.island_jobs[job_n].warm_jn.clear()
+                w.island_jobs[job_n].warm_jtx.clear()
+                w.island_jobs[job_n].warm_jty.clear()
+                w.island_jobs[job_n].warm_jtz.clear()
+                w.island_jobs[job_n].cache_key.clear()
+                w.island_jobs[job_n].cache_gen_a.clear()
+                w.island_jobs[job_n].cache_gen_b.clear()
+                w.island_jobs[job_n].joints.clear()
+                w.island_jobs[job_n].joint_orig.clear()
+                w.island_jobs[job_n].joint_states.clear()
+                w.island_jobs[job_n].joint_ext.clear()
+                w.island_jobs[job_n].dt = dt
+                w.island_jobs[job_n].iterations = iterations
+                w.island_jobs[job_n].terrain_restitution = 0.15f32
+                w.island_jobs[job_n].terrain_friction = 0.65f32
+            }
+            job_n = job_n + 1u64
+        }
+    }
+    let world_to_local: Vec<Vec<u32>> = Vec.with_capacity(job_n)
+    for _j in 0..job_n { world_to_local.push(Vec.filled(b_len, 0xFFFFFFFFu32)) }
+
+    for ci in 0..out_n {
+        let c = w.contacts_buf[ci]
+        if c.is_sensor || c.body_b.is_none() { continue }
+        let ib = c.body_b.id.to_u64()
+        let ia = c.body_a.id.to_u64()
+        let a_dyn = !c.body_a.is_none() && ia < b_len && w.bodies[ia].alive && body_is_dynamic(w.bodies[ia].kind)
+        let b_dyn = ib < b_len && w.bodies[ib].alive && body_is_dynamic(w.bodies[ib].kind)
+        if w.enable_sleep && a_dyn && b_dyn && w.bodies[ia].is_sleeping && w.bodies[ib].is_sleeping { continue }
+        if w.enable_sleep && a_dyn && !b_dyn && w.bodies[ia].is_sleeping { continue }
+        if w.enable_sleep && !a_dyn && b_dyn && w.bodies[ib].is_sleeping { continue }
+        let pick = if b_dyn { ib } else if a_dyn { ia } else { b_len }
+        if pick >= b_len { continue }
+        let r = uf_find_iter(mut parent, pick.to_u32()).to_u64()
+        let jid = root_to_job[r].to_u64()
+        if jid >= job_n { continue }
+        let local_b = island_job_local_body(mut w.island_jobs[jid], mut world_to_local[jid], w.bodies, ib, b_dyn)
+        if b_dyn { in_job[ib] = true }
+        let local_a_id = if c.body_a.is_none() {
+            Body3DId.NONE
+        } else {
+            let la = island_job_local_body(mut w.island_jobs[jid], mut world_to_local[jid], w.bodies, ia, a_dyn)
+            if a_dyn { in_job[ia] = true }
+            Body3DId { id: la, gen: w.bodies[ia].gen }
+        }
+        let pair_key = (c.body_a.id.to_u64() << 32u64) | c.body_b.id.to_u64()
+        let ga = c.body_a.gen
+        let gb = c.body_b.gen
+        let rb = c.point.sub(w.bodies[ib].pos)
+        let local_pt_b = w.bodies[ib].rot.conjugate().mul_vec3(rb)
+        let (whit, pjn, pjtx, pjty, pjtz) = w.manifold_cache.lookup_point(pair_key, ga, gb, local_pt_b)
+        w.island_jobs[jid].contacts.push(Contact3D {
+            body_a: local_a_id,
+            body_b: Body3DId { id: local_b, gen: w.bodies[ib].gen },
+            normal: c.normal, point: c.point, penetration: c.penetration, is_sensor: false,
+        })
+        w.island_jobs[jid].contact_orig.push(ci.to_u32())
+        w.island_jobs[jid].warm_hit.push(whit)
+        w.island_jobs[jid].warm_jn.push(pjn)
+        w.island_jobs[jid].warm_jtx.push(pjtx)
+        w.island_jobs[jid].warm_jty.push(pjty)
+        w.island_jobs[jid].warm_jtz.push(pjtz)
+        w.island_jobs[jid].cache_key.push(pair_key)
+        w.island_jobs[jid].cache_gen_a.push(ga)
+        w.island_jobs[jid].cache_gen_b.push(gb)
+    }
+
+    for ji in 0..w.joints.len() {
+        let j: view Joint3D = w.joints[ji]
+        if !j.alive || j.body_b.is_none() { continue }
+        let ib = j.body_b.id.to_u64()
+        let ia = j.body_a.id.to_u64()
+        let a_dyn = !j.body_a.is_none() && ia < b_len && w.bodies[ia].alive && body_is_dynamic(w.bodies[ia].kind)
+        let b_dyn = ib < b_len && w.bodies[ib].alive && body_is_dynamic(w.bodies[ib].kind)
+        if w.enable_sleep && a_dyn && b_dyn && w.bodies[ia].is_sleeping && w.bodies[ib].is_sleeping { continue }
+        if w.enable_sleep && a_dyn && !b_dyn && w.bodies[ia].is_sleeping { continue }
+        if w.enable_sleep && !a_dyn && b_dyn && w.bodies[ib].is_sleeping { continue }
+        let pick = if b_dyn { ib } else if a_dyn { ia } else { b_len }
+        if pick >= b_len { continue }
+        let r = uf_find_iter(mut parent, pick.to_u32()).to_u64()
+        let jid = root_to_job[r].to_u64()
+        if jid >= job_n { continue }
+        let local_b = island_job_local_body(mut w.island_jobs[jid], mut world_to_local[jid], w.bodies, ib, b_dyn)
+        if b_dyn { in_job[ib] = true }
+        let local_a_id = if j.body_a.is_none() {
+            Body3DId.NONE
+        } else {
+            let la = island_job_local_body(mut w.island_jobs[jid], mut world_to_local[jid], w.bodies, ia, a_dyn)
+            if a_dyn { in_job[ia] = true }
+            Body3DId { id: la, gen: w.bodies[ia].gen }
+        }
+        let lj = duplicate_joint_3d(j)
+        lj.body_a = local_a_id
+        lj.body_b = Body3DId { id: local_b, gen: w.bodies[ib].gen }
+        w.island_jobs[jid].joints.push(move lj)
+        w.island_jobs[jid].joint_orig.push(ji.to_u32())
+        w.island_jobs[jid].joint_states.push(w.joint_states[ji])
+        w.island_jobs[jid].joint_ext.push(duplicate_joint_ext_state_3d(w.joint_ext_states[ji]))
+    }
+    (job_n, in_job)
+}
+
+priv fn commit_island_jobs(mut w: PhysicsWorld3D, job_n: u64, in_job: [bool], out_n: u64, dt: f32) {
+    let b_len = w.bodies.len()
+    if out_n > 0u64 { w.manifold_cache.advance_stamp() }
+    for jid in 0..job_n {
+        let job: view IslandJob3D = w.island_jobs[jid]
+        for li in 0..job.bodies.len() {
+            if job.is_dyn_member[li] {
+                let wi = job.world_body_idx[li].to_u64()
+                if wi < b_len {
+                    w.bodies[wi] = job.bodies[li].duplicate()
+                }
+            }
+        }
+        for lji in 0..job.joints.len() {
+            let wji = job.joint_orig[lji].to_u64()
+            if wji < w.joints.len() {
+                w.joint_states[wji] = job.joint_states[lji]
+                w.joint_ext_states[wji] = duplicate_joint_ext_state_3d(job.joint_ext[lji])
+            }
+        }
+        for lci in 0..job.contacts.len() {
+            let wci = job.contact_orig[lci].to_u64()
+            if wci < w.solver_states.len() && lci < job.out_jn.len() {
+                let jn_v = job.out_jn[lci]
+                w.solver_states[wci] = ContactSolverState3D {
+                    jn_acc: jn_v,
+                    jt1_acc: job.out_jt1[lci],
+                    jt2_acc: job.out_jt2[lci],
+                    rest_bias: job.out_rest[lci],
+                }
+                if job.contacts[lci].penetration >= 0.0f32 && jn_v > 0.0f32 {
+                    let lb = math.Vec3.new(job.out_lbx[lci], job.out_lby[lci], job.out_lbz[lci])
+                    w.manifold_cache.store_point(job.cache_key[lci], job.cache_gen_a[lci], job.cache_gen_b[lci], lb, jn_v, job.out_jtx_w[lci], job.out_jty_w[lci], job.out_jtz_w[lci])
+                }
+            }
+        }
+    }
+    // Integrate free-falling dynamic bodies not belonging to any contact/joint island.
+    for wi in 0..b_len {
+        if wi < in_job.len() && !in_job[wi] && w.bodies[wi].alive && body_is_dynamic(w.bodies[wi].kind) && !w.bodies[wi].is_sleeping {
+            let np = w.bodies[wi].pos.add(w.bodies[wi].vel.scale(dt))
+            if np.is_finite() { w.bodies[wi].pos = np }
+            let av = w.bodies[wi].ang_vel
+            let av2 = av.length_sq()
+            if av.is_finite() && std.f32.is_finite(av2) && av2 > 1e-12f32 {
+                let dq = math.Quat.from_xyzw(av.x * dt * 0.5f32, av.y * dt * 0.5f32, av.z * dt * 0.5f32, 0.0f32).mul(w.bodies[wi].rot)
+                let nq = math.Quat.from_xyzw(w.bodies[wi].rot.x + dq.x, w.bodies[wi].rot.y + dq.y, w.bodies[wi].rot.z + dq.z, w.bodies[wi].rot.w + dq.w).normalize_or_identity()
+                if nq.is_finite() { w.bodies[wi].rot = nq }
+            }
+        }
+    }
+    if w.live_joints > 0u32 {
+        check_and_break_joints(mut w)
+    }
+}
+
+priv fn step_islands_broad_narrow(mut w: PhysicsWorld3D, dt: f32) -> (u32, u64, u32) {
+    w.broken_joints.clear()
+    if w.joint_partner_dirty { rebuild_joint_partners(mut w) }
+    snapshot_bullet_prev_poses(mut w)
+    let active = if w.use_tgs_solver {
+        physics3d_integrate_vel(mut w.bodies, w.gravity_v, dt)
+    } else {
+        let a = physics3d_integrate(mut w.bodies, w.gravity_v, dt)
+        apply_bullet_ccd_bodies(mut w)
+        a
+    }
+    let out_n = 0u64
+    let sensor_n = 0u32
+    let pair_n = physics3d_quad_bvh_pairs(mut w)
+    if pair_n >= w.sap_pairs.len() {
+        w.recycle_cache.invalidate()
+        let b_len = w.bodies.len()
+        for ia in 0..b_len {
+            if out_n >= w.contacts_buf.len() { break }
+            if !w.bodies[ia].alive { continue }
+            for ib in (ia + 1u64)..b_len {
+                if out_n >= w.contacts_buf.len() { break }
+                if !w.bodies[ib].alive { continue }
+                if w.enable_sleep && pair_can_skip_sleeping(w.bodies[ia], w.bodies[ib]) { continue }
+                let dyn_ok = body_is_dynamic(w.bodies[ia].kind) || body_is_dynamic(w.bodies[ib].kind)
+                let filt_ok = (w.bodies[ia].layer & w.bodies[ib].mask) != 0u32 && (w.bodies[ib].layer & w.bodies[ia].mask) != 0u32
+                if !dyn_ok || !filt_ok || pair_blocked_by_joint(w, ia, ib) { continue }
+                emit_pair_contacts_spec(w.bodies, w.hulls, w.compounds, ia, ib, w.speculative_margin_val, mut w.contacts_buf, mut out_n, mut sensor_n)
+            }
+        }
+    } else {
+        emit_pairs_with_recycle(mut w, pair_n, mut out_n, mut sensor_n)
+    }
+    w.active_contacts = out_n
+    (active, out_n, sensor_n)
+}
+
+priv fn step_islands_fallback_solve(mut w: PhysicsWorld3D, out_n: u64, dt: f32, iterations: u32) {
+    if w.use_tgs_solver {
+        let with_j = w.live_joints > 0u32 && has_active_dynamic_joint(w)
+        physics3d_solve_colored_tgs_aosoa(mut w, out_n, with_j, dt, iterations, 0.15f32, 0.65f32, false)
+        physics3d_integrate_pos(mut w.bodies, dt)
+        if with_j { physics3d_relax_colored_tgs(mut w, dt) }
+    } else if w.live_joints > 0u32 && has_active_dynamic_joint(w) {
+        physics3d_solve_coupled(mut w.bodies, w.joints, mut w.joint_states, w.contacts_buf, out_n, dt, iterations, 0.15f32, 0.65f32, mut w.solver_states, mut w.body_counts)
+    } else {
+        physics3d_solve_contacts(mut w.bodies, w.contacts_buf, out_n, iterations, 0.15f32, 0.65f32, mut w.solver_states, mut w.body_counts)
+    }
+}
+
+/// Steps `PhysicsWorld3D` by partitioning awake dynamic bodies into disjoint sorted islands
+/// (pure `caps: []`, zero `Tasks` requirement). Produces bit-identical results to `step_parallel`.
+pub fn PhysicsWorld3D.step_islands(mut w: PhysicsWorld3D, dt: f32, iterations: u32) -> Physics3DStats {
+    if !std.f32.is_finite(dt) || dt <= 0.0f32 {
+        clear_forces_and_contacts(mut w)
+        return Physics3DStats { body_count: w.live_count, active_count: 0u32, contact_count: 0u32, terrain_contact_count: 0u32, sensor_count: 0u32 }
+    }
+    if w.enable_sleep && w.world_all_asleep {
+        w.active_contacts = 0u64
+        return Physics3DStats { body_count: w.live_count, active_count: 0u32, contact_count: 0u32, terrain_contact_count: 0u32, sensor_count: 0u32 }
+    }
+    let (active, out_n, sensor_n) = step_islands_broad_narrow(mut w, dt)
+    let (job_n, in_job) = prepare_island_jobs(mut w, out_n, dt, iterations)
+    if job_n >= 2u64 {
+        for ji in 0..job_n {
+            solve_island_job_3d(mut w.island_jobs[ji])
+        }
+        commit_island_jobs(mut w, job_n, in_job, out_n, dt)
+    } else {
+        step_islands_fallback_solve(mut w, out_n, dt, iterations)
+    }
+    if w.use_tgs_solver { apply_bullet_ccd_bodies(mut w) }
+    update_sleep_islands(mut w, out_n, dt)
+    w.awake_dirty = true
+    Physics3DStats {
+        body_count: w.live_count,
+        active_count: active,
+        contact_count: out_n.to_u32(),
+        terrain_contact_count: 0u32,
+        sensor_count: sensor_n,
+    }
+}
+
+/// Steps `PhysicsWorld3D` across disjoint awake islands in parallel via `std.tasks.par_for_chunks_mut`
+/// (multi-core under `PoolTasks`, deterministic fibers under `Tasks.Deterministic`, inline on Wasm32).
+pub fn PhysicsWorld3D.step_parallel(mut w: PhysicsWorld3D, dt: f32, iterations: u32) -> Physics3DStats needs { std.tasks.Tasks } {
+    if !std.f32.is_finite(dt) || dt <= 0.0f32 {
+        clear_forces_and_contacts(mut w)
+        return Physics3DStats { body_count: w.live_count, active_count: 0u32, contact_count: 0u32, terrain_contact_count: 0u32, sensor_count: 0u32 }
+    }
+    if w.enable_sleep && w.world_all_asleep {
+        w.active_contacts = 0u64
+        return Physics3DStats { body_count: w.live_count, active_count: 0u32, contact_count: 0u32, terrain_contact_count: 0u32, sensor_count: 0u32 }
+    }
+    let (active, out_n, sensor_n) = step_islands_broad_narrow(mut w, dt)
+    let (job_n, in_job) = prepare_island_jobs(mut w, out_n, dt, iterations)
+    if job_n >= 2u64 {
+        std.tasks.par_for_chunks_mut(mut w.island_jobs[0..job_n], 1u64) { _ci, mut chunk =>
+            if chunk.len() > 0u64 {
+                solve_island_job_3d(mut chunk[0u64])
+            }
+        }
+        commit_island_jobs(mut w, job_n, in_job, out_n, dt)
+    } else {
+        step_islands_fallback_solve(mut w, out_n, dt, iterations)
+    }
+    if w.use_tgs_solver { apply_bullet_ccd_bodies(mut w) }
+    update_sleep_islands(mut w, out_n, dt)
+    w.awake_dirty = true
+    Physics3DStats {
+        body_count: w.live_count,
+        active_count: active,
+        contact_count: out_n.to_u32(),
+        terrain_contact_count: 0u32,
+        sensor_count: sensor_n,
+    }
+}
