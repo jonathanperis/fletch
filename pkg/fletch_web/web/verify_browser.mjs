@@ -9,17 +9,19 @@ import { spawn } from "node:child_process";
 
 const args = process.argv.slice(2);
 if (args.length < 1) {
-  console.error("usage: node verify_browser.mjs <fletch_web.wasm> [--nebula <nebula_drift_web.wasm>] [--terra <terra_bot_web.wasm>] [out-dir]");
+  console.error("usage: node verify_browser.mjs <fletch_web.wasm> [--nebula <nebula_drift_web.wasm>] [--terra <terra_bot_web.wasm>] [--arena <collision_arena_web.wasm>] [out-dir]");
   process.exit(2);
 }
 
 const wasmPath = path.resolve(args[0]);
 let nebulaPath = null;
 let terraPath = null;
+let arenaPath = null;
 let outDir = "/tmp";
 for (let i = 1; i < args.length; i++) {
   if (args[i] === "--nebula" && args[i + 1]) nebulaPath = path.resolve(args[++i]);
   else if (args[i] === "--terra" && args[i + 1]) terraPath = path.resolve(args[++i]);
+  else if (args[i] === "--arena" && args[i + 1]) arenaPath = path.resolve(args[++i]);
   else outDir = path.resolve(args[i]);
 }
 
@@ -45,6 +47,7 @@ const server = http.createServer((req, res) => {
   if (urlPath === "/fletch_web.wasm") filePath = wasmPath;
   else if (urlPath === "/nebula_drift_web.wasm" && nebulaPath) filePath = nebulaPath;
   else if (urlPath === "/terra_bot_web.wasm" && terraPath) filePath = terraPath;
+  else if (urlPath === "/collision_arena_web.wasm" && arenaPath) filePath = arenaPath;
   else {
     const resolvedWebDir = fs.realpathSync(path.resolve(webDir));
     const candidate = path.resolve(resolvedWebDir, urlPath === "/" ? "index.html" : urlPath.replace(/^\/+/, ""));
@@ -844,11 +847,19 @@ try {
   await runM57DioramaCase("m57-diorama-webgl2", "webgl2", "fletch_m57_diorama_webgl2.png");
   await runM85Case("m85-webgpu", "webgpu", "fletch_m85_webgpu.png");
   await runM85Case("m85-webgl2", "webgl2", "fletch_m85_webgl2.png");
+  await runCase("showcase-webgpu", "mode=showcase&backend=webgpu&poster=1", "poster-pbr-diorama.png", false, 40);
+  await runCase("showcase-webgl2", "mode=showcase&backend=webgl2&poster=1", "showcase-webgl2.png", false, 40);
+  if (arenaPath) {
+    await runCase("collision-arena-webgpu", "mode=arena&backend=webgpu&poster=1", "poster-collision-arena.png", false, 40);
+    await runCase("collision-arena-webgl2", "mode=arena&backend=webgl2&poster=1", "collision-arena-webgl2.png", false, 40);
+  }
   if (nebulaPath) {
+    await runCase("nebula-poster-webgpu", "mode=nebula&backend=webgpu&poster=1", "poster-nebula-drift.png", false, 40);
     await runCase("nebula-webgpu", "mode=nebula&backend=webgpu", "nebula-web-webgpu.png", true, 40);
     await runCase("nebula-webgl2", "mode=nebula&backend=webgl2", "nebula-web-webgl2.png", true, 40);
   }
   if (terraPath) {
+    await runCase("terra-poster-webgpu", "mode=terra&backend=webgpu&poster=1", "poster-terra-bot.png", false, 40);
     await runCase("terra-webgpu", "mode=terra&backend=webgpu", "terra-web-webgpu.png", false, 40, true);
     await runCase("terra-webgl2", "mode=terra&backend=webgl2", "terra-web-webgl2.png", false, 40, true);
   }

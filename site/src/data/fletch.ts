@@ -56,7 +56,7 @@ export interface BackendTarget {
 }
 
 export interface WasmDemo {
-  id: 'terra' | 'nebula' | 'gpu';
+  id: 'arena' | 'terra' | 'nebula' | 'showcase';
   tabLabel: string;
   title: string;
   sizeLabel: string;
@@ -66,6 +66,7 @@ export interface WasmDemo {
   poster: string;
   wasm: string;
   source: string;
+  actions: { id: string; label: string }[];
   snippet: string[];
 }
 
@@ -81,10 +82,14 @@ const fmtKb = (b: number) => `${Math.round(b / 1000)} KB`;
 const fmtBytes = (b: number) => `${b.toLocaleString('en-US')} B`;
 const nebulaPctVsBaseline = Math.abs(Math.round(((wasmSizes.nebula - 718244) / 718244) * 1000) / 10);
 
+const arenaBytes = (wasmSizes as { arena?: number }).arena ?? 0;
+
 export const WASM_METRICS = {
+  arenaBytes,
   m15Bytes: wasmSizes.m15,
   nebulaBytes: wasmSizes.nebula,
   terraBytes: wasmSizes.terra,
+  arenaKb: fmtKb(arenaBytes),
   m15Kb: fmtKb(wasmSizes.m15),
   nebulaKb: fmtKb(wasmSizes.nebula),
   terraKb: fmtKb(wasmSizes.terra),
@@ -579,27 +584,62 @@ export const BACKEND_TARGETS: BackendTarget[] = [
 
 export const WASM_DEMOS: WasmDemo[] = [
   {
+    id: 'arena',
+    tabLabel: `Collision Arena (${WASM_METRICS.arenaKb})`,
+    title: 'Collision Arena — Flagship Physics & CCD',
+    sizeLabel: WASM_METRICS.arenaKb,
+    bytes: fmtBytes(arenaBytes),
+    summary: '4 live interactive collision scenarios in pure Blood: supersonic bullet CCD waking sleeping stone towers, ghost-edge TriMesh ramp + capsule mover, 8-wide SIMD convex hull SAT avalanche, and humanoid ragdoll + wrecking ball + XPBD cloth banner — rendered with HDR SSAO, volumetric mist, Dual-Kawase bloom, and AgX.',
+    controls: '1–4 scenario · Space fire · V inspector · P pause · T slow-mo · R reset · Drag orbit',
+    poster: '/posters/collision-arena.png',
+    wasm: '/wasm/collision_arena_web.wasm',
+    source: 'examples/collision_arena_web/',
+    actions: [
+      { id: 'scenario0', label: '1 Tower CCD' },
+      { id: 'scenario1', label: '2 Ghost-Edge' },
+      { id: 'scenario2', label: '3 Hull SAT' },
+      { id: 'scenario3', label: '4 Ragdoll' },
+      { id: 'fire', label: 'Fire / Impulse' },
+      { id: 'inspector', label: 'Inspector' },
+      { id: 'reset', label: 'Reset' },
+    ],
+    snippet: [
+      '// examples/collision_arena_web — pure Blood, 0 JS imports',
+      'let bdef = fletch.Body3DDef.sphere(pos, 0.30f32, 5.2f32).with_bullet(true)',
+      'let _ = pw.step_with_collision(mut cw, step_dt, 8u32)',
+      'if show_inspector {',
+      '    pw.debug_draw(AMBER, CYAN, EMERALD)',
+      '    cw.debug_draw(CYAN, EMERALD, BLUE)',
+      '}',
+    ],
+  },
+  {
     id: 'terra',
     tabLabel: `Terra Bot (${WASM_METRICS.terraKb})`,
     title: 'Terra Bot — 3D Sandbox',
     sizeLabel: WASM_METRICS.terraKb,
     bytes: fmtBytes(wasmSizes.terra),
-    summary: 'Heightfield terrain, 4-leg two-bone IK gait, FABRIK arm, FlowField boids, 3D rigid bodies + tow spring & coupling rod joints, instanced boulders/pines, decals, and 512×512 PCF shadows — zero-import Wasm32.',
-    controls: 'WASD move · Q/E turn · C camera · H shadows · R reset',
+    summary: 'Highland heightfield terrain, armored multi-part hex-bot with 4-leg two-bone IK gait and FABRIK arm, twin-wing recon drones, 3D rigid bodies + joints, alpine pines, shockwave impulse, Physics/IK Inspector, and HDR SSAO + Mist + Bloom + AgX.',
+    controls: 'WASD move · Q/E turn · Space shockwave · C cam · H shadows · V inspector · Drag orbit',
     poster: '/posters/terra-bot.png',
     wasm: '/wasm/terra_bot_web.wasm',
     source: 'examples/terra_bot_web/',
+    actions: [
+      { id: 'shockwave', label: 'Shockwave' },
+      { id: 'cam', label: 'Camera' },
+      { id: 'shadows', label: 'Shadows' },
+      { id: 'inspector', label: 'Inspector' },
+      { id: 'reset', label: 'Reset' },
+    ],
     snippet: [
       '// examples/terra_bot_web — pure Blood, 0 JS imports',
       'pub fn step_and_draw(game: mut TerraGame, dt: f32)',
       '    needs { fletch.Draw, fletch.Draw3D, fletch.Collision3D } {',
       '    terra_core.step_fixed(game, dt)',
-      '    fletch.begin_shadow_pass(game.sun, game.shadow_rt)',
+      '    fletch.begin_shadow_pass_3d(scfg)',
       '    terra_core.draw_casters(game)',
-      '    fletch.end_shadow_pass()',
-      '    fletch.begin_mode_3d(game.camera)',
-      '    terra_core.draw_terrain_ik_and_boids(game)',
-      '    fletch.end_mode_3d()',
+      '    fletch.end_shadow_pass_3d()',
+      '    terra_core.render_terra_frame_v2(game, ...)',
       '}',
     ],
   },
@@ -609,47 +649,51 @@ export const WASM_DEMOS: WasmDemo[] = [
     title: 'Nebula Drift — Canyon Flyer',
     sizeLabel: WASM_METRICS.nebulaKb,
     bytes: fmtBytes(wasmSizes.nebula),
-    summary: 'Pure-Blood canyon runner sharing one simulation core across Metal, Vulkan, D3D11, and zero-import Wasm32. Offscreen GPU PIP radar, procedural Perlin textures, brass PBR rings, and live stereo DSP audio.',
-    controls: 'WASD/Arrows steer · Space boost · C camera · F DSP filter',
+    summary: 'Sculpted V-shaped cosmic canyon with sedimentary crystal veins, multi-part delta starfighter with glowing twin thruster trails, metallic gold portals, hardware starfield + dual-curtain aurora Skybox3D in HDR Bloom + AgX, swept collision corridor overlay, and live stereo DSP audio.',
+    controls: 'WASD/Arrows steer · Space boost · C cam · F DSP · V corridor · R reset',
     poster: '/posters/nebula-drift.png',
     wasm: '/wasm/nebula_drift_web.wasm',
     source: 'examples/nebula_drift_web/',
+    actions: [
+      { id: 'cam', label: 'Camera' },
+      { id: 'dsp', label: 'DSP Filter' },
+      { id: 'inspector', label: 'Corridor' },
+      { id: 'reset', label: 'Reset' },
+    ],
     snippet: [
       '// examples/nebula_drift_web — shared core across 7 targets',
-      'pub fn render_frame(sim: view NebulaSim)',
-      '    needs { fletch.Draw, fletch.Draw3D, fletch.Audio } {',
-      '    fletch.begin_texture_mode(sim.radar_rt)',
-      '    nebula_core.draw_radar_pip(sim)',
+      'pub fn render_nebula_frame_v2(g: NebulaState, a: NebulaAssets, ...)',
+      '    needs { fletch.Draw, fletch.Draw3D } {',
+      '    fletch.begin_texture_mode(rt_scene)',
+      '    fletch.draw_skybox_3d(aurora_sky)',
+      '    draw_nebula_world(g, a, aurora_sky, true, inspector)',
       '    fletch.end_texture_mode()',
-      '    fletch.begin_mode_3d(sim.chase_cam)',
-      '    nebula_core.draw_canyon_and_rings(sim)',
-      '    fletch.end_mode_3d()',
-      '    fletch.draw_texture_pro(sim.radar_rt, hud_src, hud_dst)',
       '}',
     ],
   },
   {
-    id: 'gpu',
-    tabLabel: `Modern GPU (${WASM_METRICS.m15Kb})`,
-    title: 'Modern GPU — PBR, Shadows & PostFX',
+    id: 'showcase',
+    tabLabel: `PBR Diorama (${WASM_METRICS.m15Kb})`,
+    title: 'PBR & Shader Diorama',
     sizeLabel: WASM_METRICS.m15Kb,
     bytes: fmtBytes(wasmSizes.m15),
-    summary: 'Compact hardware-parity scene driving 3×3 PCF directional shadows, skybox hemisphere/reflection IBL, 80B GPU instancing, PBR material maps, offscreen RenderTexture2D passes, blend/scissor modes, and WGSL post-FX.',
-    controls: 'Auto-orbiting showcase · switch WebGPU / WebGL2 host',
-    poster: '/posters/gpu-showcase.png',
+    summary: 'Carved travertine temple island above animated Shader3D water, rotating clearcoat golden astrolabe reflecting equirectangular sky IBL, tangent-space normal-mapped monoliths, 2-cascade CSM soft shadows, 8 local accent lights, Golden Hour / Aurora Night toggle, and CollisionWorld3D debug overlay.',
+    controls: 'L golden/aurora · V colliders · R reset · Drag orbit · Scroll zoom',
+    poster: '/posters/pbr-diorama.png',
     wasm: '/wasm/fletch_web.wasm',
     source: 'examples/fletch_web_demo/',
+    actions: [
+      { id: 'lighting', label: 'Golden / Aurora' },
+      { id: 'colliders', label: 'Colliders' },
+      { id: 'reset', label: 'Reset' },
+    ],
     snippet: [
-      '// examples/fletch_web_demo — universal 400B PBR ABI',
-      'provide {',
-      '    fletch_web.GpuPassCanvas(800u32, 600u32),',
-      '    fletch.Collision3D.World(256u64),',
-      '} {',
-      '    fletch.set_skybox_ibl(env_cubemap, 0.42f32)',
-      '    fletch.draw_mesh_gpu_instanced(pillar_id, pillars, mat)',
-      '    fletch.draw_mesh_gpu(torus_id, torus_xf, gold_pbr)',
-      '    fletch.apply_postfx(hdr_rt, fletch.PostFxKind.AgxTonemap)',
-      '}',
+      '// examples/fletch_web_demo — HDR + CSM + Shader3D + IBL',
+      'fletch.set_env_map_3d(env_tex)',
+      'fletch.set_material_ext_3d(fletch.Material3DExt.clearcoat(0.9f32, 0.14f32))',
+      'fletch.begin_shader_mode_3d(water_sh, t)',
+      'fletch.draw_mesh_3d(water_m, water_tf, fletch.TextureId.NONE, fletch.WHITE)',
+      'fletch.end_shader_mode_3d()',
     ],
   },
 ];

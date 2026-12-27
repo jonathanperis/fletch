@@ -5,16 +5,18 @@ import { allocM15Scratch, freeM15Scratch, readM15MeshDescs, readM15Ext3D, readM1
 
 const args = process.argv.slice(2);
 if (args.length < 1) {
-  console.error("usage: node verify.mjs <fletch_web.wasm> [--nebula <nebula_drift_web.wasm>] [--terra <terra_bot_web.wasm>]");
+  console.error("usage: node verify.mjs <fletch_web.wasm> [--nebula <nebula_drift_web.wasm>] [--terra <terra_bot_web.wasm>] [--arena <collision_arena_web.wasm>]");
   process.exit(2);
 }
 
 let nebulaPath = null;
 let terraPath = null;
+let arenaPath = null;
 const wasmPath = args[0];
 for (let i = 1; i < args.length; i++) {
   if (args[i] === "--nebula" && args[i + 1]) nebulaPath = args[++i];
   else if (args[i] === "--terra" && args[i + 1]) terraPath = args[++i];
+  else if (args[i] === "--arena" && args[i + 1]) arenaPath = args[++i];
 }
 
 const bytes = fs.readFileSync(wasmPath);
@@ -336,7 +338,36 @@ for (const b of [mv3, mi3, md3, mu3, mv2, mi2, md2, mtd, mtp, mhdr, msd3, md3x, 
   for (const b of [mv3, mi3, md3, mu3, mv2, mi2, md2, mtd, mtp, mhdr, msd3, md3x, minst, md2x, mrtd, mpfx, menv, msky, mehdr, mext3, mcdesc, mcdraw, mcsrc, mc2desc, mc2draw, mc2src, mv3t, mtmd, mtmt, mtc]) e.blood_free(b.p, b.n);
 }
 
-console.log(`ok: ${wasmPath} (${bytes.length} bytes, 0 imports, fnv1a=${sum1}, peak=${peak.toFixed(3)}, gpu=${v3Count}v3/${i3Count}i3/${c3Count}c3/${v2Count}v2/${c2Count}c2, m15=${sd3C}sh/${d3xC}d3/${instC}inst/${d2xC}d2/${rtC}rt/${pfxC}pfx, gpumesh=ok, hdr_diorama=ok, m57_diorama=ok, m85=ok, helpers=ok)`);
+// 10. Verify flagship PBR & Shader Diorama showcase export (Golden Hour & Aurora Night + Colliders).
+{
+  const sv3 = must(32768 * 36), si3 = must(98304 * 4), sd3 = must(256 * 16), su3 = must(256 * 400);
+  const sv2 = must(8192 * 20), si2 = must(24576 * 4), sd2 = must(128 * 16), std = must(64 * 16), stp = must(1048576), shdr = must(64);
+  const ssd3 = must(128 * 32), sd3x = must(256 * 32), sinst = must(256 * 80), sd2x = must(128 * 32);
+  const srtd = must(12 * 32), spfx = must(16 * 64), senv = must(144), ssky = must(128), sehdr = must(64);
+  const sext3 = must(944), scdesc = must(8 * 40), scdraw = must(8 * 1552), scsrc = must(131072);
+  const sc2desc = must(8 * 32), sc2draw = must(8 * 352), sc2src = must(65536);
+  const sv3t = must(16384 * 16), stmd = must(8 * 16), stmt = must(16384 * 16), stc = must(16);
+  for (const flags of [0, 3]) {
+    const okShow = e.fletch_web_build_showcase_frame(
+      320, 240, 1.5, 0.45, 0.38, 9.8, flags,
+      sv3.p, 32768, si3.p, 98304, sd3.p, 256, su3.p, 256,
+      sv2.p, 8192, si2.p, 24576, sd2.p, 128, std.p, 64, stp.p, 1048576, shdr.p,
+      ssd3.p, 128, sd3x.p, 256, sinst.p, 256, sd2x.p, 128, srtd.p, 12, spfx.p, 16,
+      senv.p, ssky.p, sehdr.p,
+      sext3.p, scdesc.p, 8, scdraw.p, 8, scsrc.p, 131072,
+      sc2desc.p, 8, sc2draw.p, 8, sc2src.p, 65536,
+      sv3t.p, 16384 * 4, stmd.p, 8 * 4, stmt.p, 16384 * 4, stc.p, 4,
+    ) >>> 0;
+    assert.equal(okShow, 1, `fletch_web_build_showcase_frame failed (flags=${flags})`);
+    const seh = new Uint32Array(e.memory.buffer, sehdr.p, 16);
+    assert.ok(seh[1] >= 12 && seh[4] >= 5 && seh[5] >= 5, `showcase counts low: ${Array.from(seh).slice(0, 8)}`);
+    assert.ok((seh[6] & 1) === 1 && (seh[6] >>> 8) >= 1, `expected HDR RT skybox bit in showcase has_skybox=${seh[6]}`);
+    assert.ok(seh[10] >= 2 && seh[11] >= 2, `expected water + monolith custom 3D shaders, got ${seh[10]}/${seh[11]}`);
+  }
+  for (const b of [sv3, si3, sd3, su3, sv2, si2, sd2, std, stp, shdr, ssd3, sd3x, sinst, sd2x, srtd, spfx, senv, ssky, sehdr, sext3, scdesc, scdraw, scsrc, sc2desc, sc2draw, sc2src, sv3t, stmd, stmt, stc]) e.blood_free(b.p, b.n);
+}
+
+console.log(`ok: ${wasmPath} (${bytes.length} bytes, 0 imports, fnv1a=${sum1}, peak=${peak.toFixed(3)}, gpu=${v3Count}v3/${i3Count}i3/${c3Count}c3/${v2Count}v2/${c2Count}c2, m15=${sd3C}sh/${d3xC}d3/${instC}inst/${d2xC}d2/${rtC}rt/${pfxC}pfx, gpumesh=ok, hdr_diorama=ok, m57_diorama=ok, m85=ok, showcase=ok, helpers=ok)`);
 
 if (nebulaPath) {
   const nb = fs.readFileSync(nebulaPath);
@@ -354,13 +385,13 @@ if (nebulaPath) {
   const stBytes = ne.nebula_web_state_bytes() >>> 0;
   const st = nm(stBytes), inp = nm(32);
   ne.nebula_web_init(42, st.p);
-  const nv3 = nm(8192 * 36), ni3 = nm(24576 * 4), nd3 = nm(64 * 16), nu3 = nm(64 * 400);
+  const nv3 = nm(32768 * 36), ni3 = nm(98304 * 4), nd3 = nm(64 * 16), nu3 = nm(64 * 400);
   const nv2 = nm(8192 * 20), ni2 = nm(24576 * 4), nd2 = nm(128 * 16), ntd = nm(32 * 16), ntp = nm(262144), nhdr = nm(64);
   const nsd3 = nm(32 * 32), nd3x = nm(64 * 32), ninstb = nm(64 * 80), nd2x = nm(128 * 32);
   const nrtd = nm(8 * 32), npfx = nm(16 * 64), nenv = nm(144), nsky = nm(128), nehdr = nm(64);
   const okN = ne.nebula_web_frame(
     st.p, inp.p, 0.016, 320, 240,
-    nv3.p, 8192, ni3.p, 24576, nd3.p, 64, nu3.p, 64,
+    nv3.p, 32768, ni3.p, 98304, nd3.p, 64, nu3.p, 64,
     nv2.p, 8192, ni2.p, 24576, nd2.p, 128, ntd.p, 32, ntp.p, 262144, nhdr.p,
     nsd3.p, 32, nd3x.p, 64, ninstb.p, 64, nd2x.p, 128, nrtd.p, 8, npfx.p, 16,
     nenv.p, nsky.p, nehdr.p,
@@ -371,7 +402,7 @@ if (nebulaPath) {
   const [nv3C, , nd3C, nu3C, nv2C, , nd2C, ntexC, ntexBytesC] = hu;
   assert.ok(nv3C > 0 && nd3C >= 3 && nu3C >= 3 && nv2C > 0 && nd2C >= 2, `unexpected nebula_web_frame hdr: ${Array.from(hu).join(",")}`);
   assert.equal(ntexC, 2, `expected exactly 2 CPU texture uploads (bg_tex + canyon_tex, no CPU pip_rt), got ${ntexC}`);
-  assert.equal(ntexBytesC, 53248, `expected exactly 53248 uploaded texture bytes (128x96x4 + 32x32x4), got ${ntexBytesC}`);
+  assert.equal(ntexBytesC, 114688, `expected exactly 114688 uploaded texture bytes (128x96x4 + 128x128x4), got ${ntexBytesC}`);
   const [, d3xCount, , d2xCount, rtCount] = ehu;
   assert.equal(rtCount, 1, `expected 1 GPU RenderTexture (pip_rt), got ${rtCount}`);
   assert.ok(d3xCount >= 4 && d2xCount >= 3, `expected d3x >= 4 && d2x >= 3, got ${d3xCount}/${d2xCount}`);
@@ -410,7 +441,7 @@ if (nebulaPath) {
   for (let fi = 0; fi < 30; fi++) {
     const okF = ne.nebula_web_frame(
       st.p, inp.p, 0.016, 320, 240,
-      nv3.p, 8192, ni3.p, 24576, nd3.p, 64, nu3.p, 64,
+      nv3.p, 32768, ni3.p, 98304, nd3.p, 64, nu3.p, 64,
       nv2.p, 8192, ni2.p, 24576, nd2.p, 128, ntd.p, 32, ntp.p, 262144, nhdr.p,
       nsd3.p, 32, nd3x.p, 64, ninstb.p, 64, nd2x.p, 128, nrtd.p, 8, npfx.p, 16,
       nenv.p, nsky.p, nehdr.p,
@@ -423,6 +454,19 @@ if (nebulaPath) {
   }
   const memBytesAfter31 = ne.memory.buffer.byteLength;
   assert.equal(memBytesAfter31, memBytesAfter1, `Wasm memory grew across 30 frames: ${memBytesAfter1} -> ${memBytesAfter31}`);
+  // Verify nebula_web_frame_v2 HDR skybox + bloom + AgX export when present.
+  if (typeof ne.nebula_web_frame_v2 === "function") {
+    const okN2 = ne.nebula_web_frame_v2(
+      st.p, inp.p, 0.016, 320, 240, 1,
+      nv3.p, 32768, ni3.p, 98304, nd3.p, 64, nu3.p, 64,
+      nv2.p, 8192, ni2.p, 24576, nd2.p, 128, ntd.p, 32, ntp.p, 262144, nhdr.p,
+      nsd3.p, 32, nd3x.p, 64, ninstb.p, 64, nd2x.p, 128, nrtd.p, 8, npfx.p, 16,
+      nenv.p, nsky.p, nehdr.p,
+    ) >>> 0;
+    assert.equal(okN2, 1, "nebula_web_frame_v2 failed");
+    const neh2 = new Uint32Array(ne.memory.buffer, nehdr.p, 16);
+    assert.ok(neh2[4] >= 4 && neh2[5] >= 4 && (neh2[6] & 1) === 1, `unexpected nebula_v2 hdr: ${Array.from(neh2).slice(0, 8)}`);
+  }
   for (const b of [st, inp, nv3, ni3, nd3, nu3, nv2, ni2, nd2, ntd, ntp, nhdr, nsd3, nd3x, ninstb, nd2x, nrtd, npfx, nenv, nsky, nehdr, apcm]) ne.blood_free(b.p, b.n);
   console.log(`ok: ${nebulaPath} (${nb.length} bytes, 0 imports, st=${stBytes}B, gpu=${nv3C}v3/${nd3C}d3/${nu3C}u3/${nv2C}v2/${nd2C}d2/${ntexC}tex/${rtCount}rt/${d3xCount}d3x/${d2xCount}d2x, audio_peak=${apeak.toFixed(3)}, stable30=ok)`);
 }
@@ -587,8 +631,30 @@ if (terraPath) {
     assert.equal(fh[7], 2, `terra iter ${fi}: expected 2 uploaded textures, got ${fh[7]}`);
   }
   assert.equal(te.memory.buffer.byteLength, memBytesAfter1, `terra Wasm memory grew across 30 frames`);
+  let terraV2Tag = "";
+  if (typeof te.terra_web_frame_v2 === "function") {
+    const v2v3 = tm(32768 * 36), v2i3 = tm(98304 * 4), v2d3 = tm(256 * 16), v2u3 = tm(256 * 400);
+    const v2v2 = tm(8192 * 20), v2i2 = tm(24576 * 4), v2d2 = tm(128 * 16), v2td = tm(64 * 16), v2tp = tm(1048576);
+    const v2sd3 = tm(128 * 32), v2d3x = tm(256 * 32), v2inst = tm(256 * 80), v2d2x = tm(128 * 32), v2rt = tm(12 * 32), v2pfx = tm(16 * 64);
+    const runTerraV2 = (extraFlags) => te.terra_web_frame_v2(
+      st.p, inp.p, 0.016, 640, 480, 0.0, 0.0, 1.0, extraFlags,
+      v2v3.p, 32768, v2i3.p, 98304, v2d3.p, 256, v2u3.p, 256,
+      v2v2.p, 8192, v2i2.p, 24576, v2d2.p, 128, v2td.p, 64, v2tp.p, 1048576, thdr.p,
+      v2sd3.p, 128, v2d3x.p, 256, v2inst.p, 256, v2d2x.p, 128, v2rt.p, 12, v2pfx.p, 16,
+      tenv.p, tsky.p, tehdr.p,
+    ) >>> 0;
+    assert.equal(runTerraV2(0), 1, "terra_web_frame_v2 base failed");
+    const v2eh = new Uint32Array(te.memory.buffer, tehdr.p, 16);
+    const v2RtC = v2eh[4], v2PfxC = v2eh[5];
+    assert.ok((v2eh[6] & 1) === 1, `expected terra v2 skybox enabled, got ${v2eh[6]}`);
+    assert.ok(v2RtC >= 1 && v2PfxC >= 1, `expected terra v2 HDR RT + PostFX, got rts=${v2RtC} pfxs=${v2PfxC}`);
+    assert.equal(runTerraV2(1), 1, "terra_web_frame_v2 inspector failed");
+    assert.equal(runTerraV2(2), 1, "terra_web_frame_v2 shockwave failed");
+    terraV2Tag = `, v2=${v2RtC}rt/${v2PfxC}pfx`;
+    for (const b of [v2v3, v2i3, v2d3, v2u3, v2v2, v2i2, v2d2, v2td, v2tp, v2sd3, v2d3x, v2inst, v2d2x, v2rt, v2pfx]) te.blood_free(b.p, b.n);
+  }
   for (const b of [st, inp, tv3, ti3, td3, tu3, tv2, ti2, td2, ttd, ttp, thdr, tsd3, td3x, tinstb, td2x, trtd, tpfx, tenv, tsky, tehdr, apcm]) te.blood_free(b.p, b.n);
-  console.log(`ok: ${terraPath} (${tb.length} bytes, 0 imports, st=${stBytes}B, gpu=${tv3C}v3/${ti3C}i3/${tsd3C}sd3/${td3xC}d3x/${td2xC}d2x/${ttexC}tex, audio_peak=${apeak.toFixed(3)}, max_jump=${amaxJump.toFixed(4)}, stable30=ok)`);
+  console.log(`ok: ${terraPath} (${tb.length} bytes, 0 imports, st=${stBytes}B, gpu=${tv3C}v3/${ti3C}i3/${tsd3C}sd3/${td3xC}d3x/${td2xC}d2x/${ttexC}tex, audio_peak=${apeak.toFixed(3)}, max_jump=${amaxJump.toFixed(4)}${terraV2Tag}, stable30=ok)`);
 }
 
 // M61 host helper checks: 82-key DOM mapping, CSS cursor shapes, and backingScale clamp.
@@ -610,6 +676,62 @@ if (terraPath) {
   assert.ok(Number.isFinite(sc) && sc >= 0.25 && sc <= 8);
   assert.equal(typeof createAudioStreamer, "function");
   assert.equal(typeof h.openFilePicker, "function");
+}
+
+if (arenaPath) {
+  const ab = fs.readFileSync(arenaPath);
+  const amod = new WebAssembly.Module(ab);
+  const aimp = WebAssembly.Module.imports(amod);
+  assert.equal(aimp.length, 0, `expected 0 Wasm imports in collision_arena_web, got ${JSON.stringify(aimp)}`);
+  const ainst = new WebAssembly.Instance(amod, {});
+  const ae = ainst.exports;
+  if (typeof ae.__wasm_call_ctors === "function") ae.__wasm_call_ctors();
+  const am = (n) => {
+    const p = ae.blood_alloc(n, 16) >>> 0;
+    assert.ok(p, `arena blood_alloc(${n}) failed`);
+    return { p, n };
+  };
+  const stBytes = ae.arena_web_state_bytes() >>> 0;
+  const st = am(stBytes), inp = am(32);
+  ae.arena_web_init(42, st.p);
+  const av3 = am(32768 * 36), ai3 = am(98304 * 4), ad3 = am(256 * 16), au3 = am(256 * 400);
+  const av2 = am(8192 * 20), ai2 = am(24576 * 4), ad2 = am(128 * 16), atd = am(64 * 16), atp = am(1048576), ahdr = am(64);
+  const asd3 = am(128 * 32), ad3x = am(256 * 32), ainstb = am(256 * 80), ad2x = am(128 * 32);
+  const artd = am(12 * 32), apfx = am(16 * 64), aenv = am(144), asky = am(128), aehdr = am(64);
+  const runArena = () => ae.arena_web_frame(
+    st.p, inp.p, 0.016, 320, 240, 0.44, 0.36, 0.0,
+    av3.p, 32768, ai3.p, 98304, ad3.p, 256, au3.p, 256,
+    av2.p, 8192, ai2.p, 24576, ad2.p, 128, atd.p, 64, atp.p, 1048576, ahdr.p,
+    asd3.p, 128, ad3x.p, 256, ainstb.p, 256, ad2x.p, 128, artd.p, 12, apfx.p, 16,
+    aenv.p, asky.p, aehdr.p,
+  ) >>> 0;
+  assert.equal(runArena(), 1, "arena_web_frame warmup iter failed");
+  const memBefore = ae.memory.buffer.byteLength;
+  for (let i = 0; i < 30; i++) {
+    assert.equal(runArena(), 1, `arena_web_frame iter ${i} failed`);
+  }
+  const memAfter = ae.memory.buffer.byteLength;
+  assert.equal(memAfter, memBefore, `arena Wasm memory grew across 30 frames: ${memBefore} -> ${memAfter}`);
+  const stU = new Uint32Array(ae.memory.buffer, st.p, 16);
+  const sleepAfter30 = stU[6];
+  assert.ok(sleepAfter30 < 15, `expected CCD bullet to wake sleeping tower blocks (sleep=${sleepAfter30})`);
+  const aeh = new Uint32Array(ae.memory.buffer, aehdr.p, 16);
+  assert.ok(aeh[1] > 10 && aeh[4] >= 5 && aeh[5] >= 5 && (aeh[6] & 1) === 1, `unexpected arena hdr: ${Array.from(aeh).slice(0, 8)}`);
+  for (const bit of [2, 4, 8]) {
+    new Uint32Array(ae.memory.buffer, inp.p, 8)[1] = bit | 32;
+    assert.equal(runArena(), 1, `arena scenario bit ${bit} failed`);
+  }
+  const apcm = am(256 * 2 * 4);
+  assert.equal(ae.arena_web_mix_audio(st.p, 48000, apcm.p, 256 * 2) >>> 0, 256);
+  const af = new Float32Array(ae.memory.buffer, apcm.p, 256 * 2);
+  let apeak = 0;
+  for (let i = 0; i < af.length; i++) {
+    assert.ok(Number.isFinite(af[i]), `non-finite arena audio at ${i}`);
+    apeak = Math.max(apeak, Math.abs(af[i]));
+  }
+  assert.ok(apeak > 0.01, `arena audio peak too low: ${apeak}`);
+  for (const b of [st, inp, av3, ai3, ad3, au3, av2, ai2, ad2, atd, atp, ahdr, asd3, ad3x, ainstb, ad2x, artd, apfx, aenv, asky, aehdr, apcm]) ae.blood_free(b.p, b.n);
+  console.log(`ok: ${arenaPath} (${ab.length} bytes, 0 imports, st=${stBytes}B, sleepAfter30=${sleepAfter30}/15, audio_peak=${apeak.toFixed(3)}, stable30=ok)`);
 }
 
 // M72 host helper, touch, 4-gamepad, keyboard/modifier, and rumble checks.

@@ -1033,3 +1033,469 @@ pub fn fletch_web_build_m85_scene(
         if ok_base == 1u32 && ok_ext == 1u32 && ok_e3d == 1u32 && ok_c3d == 1u32 && ok_c2d == 1u32 && ok_t == 1u32 { 1u32 } else { 0u32 }
     }
 }
+
+priv fn make_temple_stone_tex() -> image.Image {
+    let sz: u32 = 128u32
+    let pixels: Vec<u8> = Vec.filled(sz.to_u64() * sz.to_u64() * 4u64, 255u8)
+    for py in 0..sz {
+        for px in 0..sz {
+            let u = (px.to_f32() + 0.5f32) / sz.to_f32()
+            let v = (py.to_f32() + 0.5f32) / sz.to_f32()
+            let cx = u - 0.5f32
+            let cy = v - 0.5f32
+            let rad = std.f32.sqrt(cx * cx + cy * cy)
+            let ang = std.f32.atan2(cy, cx)
+            let grain = std.f32.sin(u * 42.0f32 + std.f32.cos(v * 35.0f32)) * 0.5f32
+                + std.f32.cos(rad * 64.0f32 - ang * 4.0f32) * 0.5f32
+            let r = 204.0f32 + grain * 14.0f32
+            let g = 194.0f32 + grain * 12.0f32
+            let b = 178.0f32 + grain * 10.0f32
+            let rings = std.f32.abs(rad - 0.42f32) < 0.014f32 || std.f32.abs(rad - 0.25f32) < 0.011f32 || std.f32.abs(rad - 0.11f32) < 0.008f32
+            let radial_seam = std.f32.abs(std.f32.sin(ang * 6.0f32)) < 0.035f32 && rad > 0.11f32 && rad < 0.42f32
+            if rings {
+                r = 228.0f32; g = 182.0f32; b = 88.0f32
+            } else if radial_seam {
+                r = r * 0.68f32; g = g * 0.66f32; b = b * 0.64f32
+            }
+            if rad > 0.46f32 {
+                r = 54.0f32 + grain * 8.0f32
+                g = 62.0f32 + grain * 8.0f32
+                b = 76.0f32 + grain * 10.0f32
+            }
+            let off = (py.to_u64() * sz.to_u64() + px.to_u64()) * 4u64
+            pixels[off] = std.f32.clamp(r, 0.0f32, 255.0f32).to_u8()
+            pixels[off + 1u64] = std.f32.clamp(g, 0.0f32, 255.0f32).to_u8()
+            pixels[off + 2u64] = std.f32.clamp(b, 0.0f32, 255.0f32).to_u8()
+            pixels[off + 3u64] = 255u8
+        }
+    }
+    image.Image { w: sz, h: sz, pixels }
+}
+
+/// Builds the flagship PBR & Shader Diorama showcase: carved stone temple island above animated
+/// `Shader3D` water, rotating clearcoat golden astrolabe with equirect sky IBL, tangent-mapped
+/// monoliths, 2-cascade CSM + PCSS soft shadows, 8 local accent lights, HDR SSAO + Mist + Bloom + AgX,
+/// and toggleable Golden Hour/Aurora lighting (`flags & 1`) + `CollisionWorld3D.debug_draw` (`flags & 2`).
+@export("fletch_web_build_showcase_frame")
+pub fn fletch_web_build_showcase_frame(
+    w: u32,
+    h: u32,
+    time_sec: f32,
+    orbit_yaw: f32,
+    orbit_pitch: f32,
+    orbit_zoom: f32,
+    flags: u32,
+    mut out_v3: [fletch_web.WebVertex3D],
+    mut out_i3: [u32],
+    mut out_d3: [fletch_web.WebDraw3DItem],
+    mut out_u3: [fletch_web.WebUniforms3D],
+    mut out_v2: [fletch_web.WebVertex2D],
+    mut out_i2: [u32],
+    mut out_d2: [fletch_web.WebDraw2DItem],
+    mut out_tex_desc: [fletch_web.WebTexUpload],
+    mut out_tex_px: [u8],
+    mut out_hdr: fletch_web.WebSceneHeader,
+    mut out_shadow_d3: [fletch_web.WebDraw3DExItem],
+    mut out_d3_ex: [fletch_web.WebDraw3DExItem],
+    mut out_inst: [fletch_web.WebInstance3D],
+    mut out_d2_ex: [fletch_web.WebDraw2DExItem],
+    mut out_rt_desc: [fletch_web.WebRtDesc],
+    mut out_postfx: [fletch_web.WebPostFxCmd],
+    mut out_env: fletch_web.WebEnvShadowUniforms,
+    mut out_sky: fletch_web.WebSkyboxUniforms,
+    mut out_ext_hdr: fletch_web.WebM15ExtHeader,
+    mut out_ext3d: fletch_web.WebExt3DUniforms,
+    mut out_c3d_descs: [fletch_web.WebShader3DDesc],
+    mut out_c3d_draws: [fletch_web.WebShader3DDraw],
+    mut out_c3d_src: [u8],
+    mut out_c2d_descs: [fletch_web.WebShader2DDesc],
+    mut out_c2d_draws: [fletch_web.WebShader2DDraw],
+    mut out_c2d_src: [u8],
+    mut out_v3_tangs: [f32],
+    mut out_mesh_tang_descs: [u32],
+    mut out_mesh_tangs: [f32],
+    mut out_tang_counts: [u32],
+) -> u32 {
+    if w == 0u32 || h == 0u32 || w > 16384u32 || h > 16384u32 { return 0u32 }
+    let t = if std.f32.is_finite(time_sec) { time_sec } else { 0.0f32 }
+    let aurora_mode = (flags & 1u32) != 0u32
+    let show_colliders = (flags & 2u32) != 0u32
+    let yaw = if std.f32.is_finite(orbit_yaw) { std.f32.clamp(orbit_yaw, -12.0f32, 12.0f32) } else { 0.45f32 }
+    let pitch = if std.f32.is_finite(orbit_pitch) { std.f32.clamp(orbit_pitch, 0.14f32, 1.22f32) } else { 0.38f32 }
+    let zoom = if std.f32.is_finite(orbit_zoom) && orbit_zoom > 0.0f32 { std.f32.clamp(orbit_zoom, 5.5f32, 18.0f32) } else { 9.8f32 }
+
+    provide { fletch_web.GpuPassCanvas(w, h) } {
+        let ld = if aurora_mode {
+            math.Vec3.new(-0.42f32, 0.56f32, -0.71f32).normalize_or_zero()
+        } else {
+            math.Vec3.new(0.56f32, 0.46f32, 0.69f32).normalize_or_zero()
+        }
+        let sky = if aurora_mode {
+            fletch.Skybox3D {
+                zenith: fletch.Rgba.rgb(6u8, 10u8, 28u8),
+                horizon: fletch.Rgba.rgb(22u8, 34u8, 68u8),
+                ground: fletch.Rgba.rgb(8u8, 12u8, 22u8),
+                sun_dir: ld,
+                ibl_strength: 0.68f32,
+                sun_glow: 0.38f32,
+                star_density: 0.88f32,
+                aurora_strength: 0.92f32,
+                aurora_color_a: fletch.Rgba.rgb(42u8, 255u8, 178u8),
+                aurora_color_b: fletch.Rgba.rgb(138u8, 92u8, 255u8),
+                time_sec: t,
+            }
+        } else {
+            fletch.Skybox3D {
+                zenith: fletch.Rgba.rgb(20u8, 42u8, 92u8),
+                horizon: fletch.Rgba.rgb(236u8, 168u8, 114u8),
+                ground: fletch.Rgba.rgb(28u8, 40u8, 56u8),
+                sun_dir: ld,
+                ibl_strength: 0.78f32,
+                sun_glow: 0.95f32,
+                star_density: 0.18f32,
+                aurora_strength: 0.0f32,
+                time_sec: t,
+            }
+        }
+        let sp = std.f32.sin_cos(pitch)
+        let sy = std.f32.sin_cos(yaw)
+        let tgt = math.Vec3.new(0.0f32, 1.55f32, 0.0f32)
+        let cam = fletch.Camera3D {
+            position: math.Vec3.new(tgt.x + sy.0 * sp.1 * zoom, tgt.y + sp.0 * zoom, tgt.z + sy.1 * sp.1 * zoom),
+            target: tgt,
+            up: math.Vec3.Y,
+            fovy: 42.0f32,
+            projection: .Perspective,
+            z_near: 0.25f32,
+            z_far: 90.0f32,
+        }
+
+        let water_sh = try {
+            fletch.load_shader_3d_wgsl("showcase_water", fletch.SHADER_3D_WATER_WGSL)?
+        } catch {
+            fletch.ShaderError.CompileFailed { .. } | fletch.ShaderError.InvalidShader | fletch.ShaderError.RenderFailed { .. } => return 0u32,
+        }
+        let _ = fletch.set_shader_3d_vec4(water_sh, "deep_color", if aurora_mode { math.Vec4.new(0.02f32, 0.09f32, 0.18f32, 1.0f32) } else { math.Vec4.new(0.04f32, 0.16f32, 0.28f32, 1.0f32) })
+        let _ = fletch.set_shader_3d_vec4(water_sh, "shallow_color", if aurora_mode { math.Vec4.new(0.10f32, 0.42f32, 0.48f32, 1.0f32) } else { math.Vec4.new(0.18f32, 0.48f32, 0.56f32, 1.0f32) })
+        let _ = fletch.set_shader_3d_f32(water_sh, "wave_amp", 0.12f32)
+        let _ = fletch.set_shader_3d_f32(water_sh, "wave_freq", 0.65f32)
+        let _ = fletch.set_shader_3d_f32(water_sh, "wave_speed", 1.35f32)
+        let _ = fletch.set_shader_3d_f32(water_sh, "foam_strength", 0.24f32)
+
+        let mono_wgsl = "fn shade_3d(wpos: vec3f, normal: vec3f, uv: vec2f, color: vec4f) -> vec4f {\n  let wt = vertex_tangent();\n  let bx = sin(uv.x * 31.41592) * 0.42 + cos(uv.y * 18.8495) * 0.18;\n  let by = cos(uv.y * 37.6991) * 0.42;\n  let n = tangent_to_world(normalize(vec3f(bx, by, 1.0)));\n  let l = normalize(u3d.light_dir.xyz);\n  let v = normalize(u3d.camera_pos.xyz - wpos);\n  let diff = max(dot(n, l), 0.16);\n  let spec = pow(max(dot(n, normalize(l + v)), 0.0), 32.0) * 0.55;\n  let carve = 0.82 + 0.18 * sin(uv.y * 24.0 + wt.w * 0.0 + normal.y * 0.0);\n  let base = color.rgb * carve;\n  return vec4f(apply_fog(base * diff + u3d.light_color.xyz * spec, wpos), 1.0);\n}\n"
+        let mono_sh = try {
+            fletch.load_shader_3d_wgsl("showcase_mono", mono_wgsl)?
+        } catch {
+            fletch.ShaderError.CompileFailed { .. } | fletch.ShaderError.InvalidShader | fletch.ShaderError.RenderFailed { .. } => {
+                let _ = fletch.unload_shader_3d(water_sh)
+                return 0u32
+            }
+        }
+
+        let env_tex = fletch.load_texture_from_image(fletch.gen_env_equirect_from_skybox(sky, 64u32, 32u32))
+        fletch.set_texture_filter(env_tex, .Bilinear)
+        fletch.set_texture_wrap(env_tex, .Repeat)
+        let stone_tex = fletch.load_texture_from_image(make_temple_stone_tex())
+        fletch.set_texture_filter(stone_tex, .Bilinear)
+        fletch.set_texture_wrap(stone_tex, .Clamp)
+
+        let water_m = fletch.gen_mesh_plane(42.0f32, 42.0f32, fletch.WHITE)
+        let island_top = fletch.gen_mesh_cylinder(4.6f32, 0.72f32, 32u32, fletch.WHITE)
+        let island_base = fletch.gen_mesh_cylinder(5.2f32, 0.88f32, 24u32, fletch.Rgba.rgb(48u8, 54u8, 68u8))
+        let ped_m = fletch.gen_mesh_cylinder(0.88f32, 1.35f32, 16u32, fletch.Rgba.rgb(228u8, 222u8, 212u8))
+        let ped_cap = fletch.gen_mesh_cylinder(1.12f32, 0.18f32, 16u32, fletch.Rgba.rgb(226u8, 184u8, 92u8))
+        let ring_m = fletch.gen_mesh_torus(1.22f32, 0.085f32, 28u32, 12u32, fletch.WHITE)
+        let core_m = fletch.gen_mesh_sphere(0.36f32, 16u32, 14u32, fletch.WHITE)
+        let mono_m = fletch.gen_mesh_cube(0.76f32, 2.55f32, 0.56f32, fletch.Rgba.rgb(198u8, 190u8, 178u8))
+        mono_m.compute_tangents()
+        let brazier_m = fletch.gen_mesh_sphere(0.19f32, 10u32, 10u32, fletch.WHITE)
+
+        // Register colliders so V draws exact CollisionWorld3D.debug_draw wireframes over the temple
+        let cw = fletch.CollisionWorld3D.new(24u64)
+        let island_shape: fletch.ColliderShape3D = match fletch.ConvexHull3D.prism(4.6f32, 0.36f32, 12u32) {
+            .Some(ph) => .ConvexHull { hull: cw.register_hull(move ph) },
+            .None => .Box { half_extents: math.Vec3.new(4.0f32, 0.36f32, 4.0f32) },
+        }
+        let _ = cw.spawn(fletch.Collider3DDef {
+            shape: island_shape,
+            pos: math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+            rot: math.Quat.IDENTITY,
+            motion: .Static,
+            filter: fletch.CollisionFilter.world_solid(),
+            surface: fletch.SurfacePropId.CONCRETE,
+            owner_body: fletch.Body3DId.NONE,
+            owner_node: fletch.NodeId.NONE,
+            user_tag: 1u64,
+        })
+        let _ = cw.spawn(fletch.Collider3DDef {
+            shape: .Sphere { radius: 1.25f32 },
+            pos: math.Vec3.new(0.0f32, 2.38f32, 0.0f32),
+            rot: math.Quat.IDENTITY,
+            motion: .Kinematic,
+            filter: fletch.CollisionFilter.world_solid(),
+            surface: fletch.SurfacePropId.METAL,
+            owner_body: fletch.Body3DId.NONE,
+            owner_node: fletch.NodeId.NONE,
+            user_tag: 2u64,
+        })
+        for mi in 0..6u64 {
+            let ang = mi.to_f32() * 1.0471976f32 + 0.5235988f32
+            let sc = std.f32.sin_cos(ang)
+            let mx = sc.1 * 3.55f32
+            let mz = sc.0 * 3.55f32
+            let _ = cw.spawn(fletch.Collider3DDef {
+                shape: .Box { half_extents: math.Vec3.new(0.38f32, 1.28f32, 0.28f32) },
+                pos: math.Vec3.new(mx, 1.62f32, mz),
+                rot: math.Quat.from_rotation_y(-ang).normalize_or_identity(),
+                motion: .Static,
+                filter: fletch.CollisionFilter.world_solid(),
+                surface: fletch.SurfacePropId.CONCRETE,
+                owner_body: fletch.Body3DId.NONE,
+                owner_node: fletch.NodeId.NONE,
+                user_tag: 10u64 + mi,
+            })
+        }
+
+        let csm = fletch.CsmShadowConfig.ortho_cascades(ld, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 6.2f32, 16.0f32, 14.0f32, 512u32, 0.006f32, 0.65f32, 2.5f32)
+        let fog = fletch.Fog3D.height_mist(
+            if aurora_mode { fletch.Rgba.rgb(24u8, 36u8, 68u8) } else { fletch.Rgba.rgb(214u8, 178u8, 148u8) },
+            12.0f32,
+            42.0f32,
+            -0.5f32,
+            0.38f32,
+            0.35f32,
+        )
+        let extra = fletch.ExtraLights3D.empty()
+        for li in 0..6u64 {
+            let ang = li.to_f32() * 1.0471976f32 + 0.5235988f32
+            let sc = std.f32.sin_cos(ang)
+            let col = if aurora_mode {
+                if (li % 2u64) == 0u64 { fletch.Rgba.rgb(72u8, 255u8, 204u8) } else { fletch.Rgba.rgb(154u8, 118u8, 255u8) }
+            } else {
+                if (li % 2u64) == 0u64 { fletch.Rgba.rgb(255u8, 186u8, 92u8) } else { fletch.Rgba.rgb(88u8, 212u8, 255u8) }
+            }
+            let _ = extra.push(fletch.Light3D.point(math.Vec3.new(sc.1 * 3.55f32, 3.22f32, sc.0 * 3.55f32), col, 5.5f32, 1.35f32))
+        }
+        let _ = extra.push(fletch.Light3D.point(math.Vec3.new(0.0f32, 2.38f32, 0.0f32), fletch.Rgba.rgb(255u8, 214u8, 128u8), 6.5f32, 2.2f32))
+        let _ = extra.push(fletch.Light3D.point(math.Vec3.new(0.0f32, 0.6f32, 3.0f32), fletch.Rgba.rgb(142u8, 198u8, 255u8), 7.5f32, 0.85f32))
+
+        let gold_mat = fletch.Material3D {
+            albedo: fletch.Rgba.rgb(248u8, 202u8, 96u8),
+            metallic: 0.95f32,
+            roughness: 0.16f32,
+            specular: 1.0f32,
+            emissive: fletch.Rgba.rgb(92u8, 62u8, 14u8),
+            emissive_strength: 0.22f32,
+        }
+        let stone_mat = fletch.Material3D {
+            albedo: fletch.WHITE,
+            metallic: 0.08f32,
+            roughness: 0.62f32,
+            specular: 0.38f32,
+            emissive: fletch.BLANK,
+            emissive_strength: 0.0f32,
+        }
+        let obs_mat = fletch.Material3D {
+            albedo: fletch.Rgba.rgb(54u8, 62u8, 78u8),
+            metallic: 0.56f32,
+            roughness: 0.30f32,
+            specular: 0.78f32,
+            emissive: fletch.BLANK,
+            emissive_strength: 0.0f32,
+        }
+        let core_mat = fletch.Material3D {
+            albedo: fletch.WHITE,
+            metallic: 0.15f32,
+            roughness: 0.12f32,
+            specular: 1.0f32,
+            emissive: if aurora_mode { fletch.Rgba.rgb(72u8, 255u8, 204u8) } else { fletch.Rgba.rgb(255u8, 196u8, 92u8) },
+            emissive_strength: 6.2f32,
+        }
+        let teal_brazier = fletch.Material3D {
+            albedo: fletch.WHITE,
+            metallic: 0.1f32,
+            roughness: 0.15f32,
+            specular: 1.0f32,
+            emissive: fletch.Rgba.rgb(72u8, 232u8, 255u8),
+            emissive_strength: 4.5f32,
+        }
+
+        // 2-cascade CSM shadow pass (cascade 0 near, cascade 1 far)
+        fletch.begin_shadow_cascade_3d(0u32, csm)
+        fletch.draw_mesh_3d(island_top, math.Mat4.IDENTITY, fletch.TextureId.NONE, fletch.WHITE)
+        fletch.draw_mesh_3d(ped_m, math.Mat4.from_translation(math.Vec3.new(0.0f32, 1.02f32, 0.0f32)), fletch.TextureId.NONE, fletch.WHITE)
+        for mi in 0..6u64 {
+            let ang = mi.to_f32() * 1.0471976f32 + 0.5235988f32
+            let sc = std.f32.sin_cos(ang)
+            let tf = math.Mat4.from_translation(math.Vec3.new(sc.1 * 3.55f32, 1.62f32, sc.0 * 3.55f32))
+                .mul(math.Mat4.from_rotation_y(-ang))
+            fletch.draw_mesh_3d(mono_m, tf, fletch.TextureId.NONE, fletch.WHITE)
+        }
+        fletch.end_shadow_pass_3d()
+        fletch.begin_shadow_cascade_3d(1u32, csm)
+        fletch.draw_mesh_3d(island_top, math.Mat4.IDENTITY, fletch.TextureId.NONE, fletch.WHITE)
+        for mi in 0..6u64 {
+            let ang = mi.to_f32() * 1.0471976f32 + 0.5235988f32
+            let sc = std.f32.sin_cos(ang)
+            let tf = math.Mat4.from_translation(math.Vec3.new(sc.1 * 3.55f32, 1.62f32, sc.0 * 3.55f32))
+                .mul(math.Mat4.from_rotation_y(-ang))
+            fletch.draw_mesh_3d(mono_m, tf, fletch.TextureId.NONE, fletch.WHITE)
+        }
+        fletch.end_shadow_pass_3d()
+
+        let rt_scene = fletch.load_render_texture_hdr(w, h, 1u32)
+        let rt_ao = fletch.load_render_texture_hdr(w, h, 1u32)
+        let rt_fx = fletch.load_render_texture_hdr(w, h, 1u32)
+        let rt_bloom_a = fletch.load_render_texture_hdr(std.num.max(w / 2u32, 1u32), std.num.max(h / 2u32, 1u32), 1u32)
+        let rt_bloom_b = fletch.load_render_texture_hdr(std.num.max(w / 4u32, 1u32), std.num.max(h / 4u32, 1u32), 1u32)
+        let use_hdr = !rt_scene.is_none() && !rt_ao.is_none() && !rt_fx.is_none() && !rt_bloom_a.is_none() && !rt_bloom_b.is_none()
+        if !use_hdr {
+            let _ = fletch.unload_texture(stone_tex)
+            let _ = fletch.unload_texture(env_tex)
+            let _ = fletch.unload_shader_3d(mono_sh)
+            let _ = fletch.unload_shader_3d(water_sh)
+            return 0u32
+        }
+        let full_dst = fletch.RectF.new(0.0f32, 0.0f32, w.to_f32(), h.to_f32())
+        let half_dst = fletch.RectF.new(0.0f32, 0.0f32, rt_bloom_a.width.to_f32(), rt_bloom_a.height.to_f32())
+        let qtr_dst = fletch.RectF.new(0.0f32, 0.0f32, rt_bloom_b.width.to_f32(), rt_bloom_b.height.to_f32())
+
+        fletch.begin_texture_mode(rt_scene)
+        fletch.clear_background(if aurora_mode { fletch.Rgba.rgb(8u8, 12u8, 30u8) } else { fletch.Rgba.rgb(18u8, 32u8, 66u8) })
+        fletch.begin_mode_3d(cam)
+        fletch.draw_skybox_3d(sky)
+        fletch.set_ibl_3d(sky)
+        fletch.set_env_map_3d(env_tex)
+        fletch.set_fog_3d(fog)
+        fletch.set_extra_lights_3d(extra)
+        fletch.set_light_3d(fletch.DirLight { dir: ld, color: if aurora_mode { fletch.Rgba.rgb(192u8, 224u8, 255u8) } else { fletch.Rgba.rgb(255u8, 232u8, 198u8) }, ambient: 0.22f32, intensity: if aurora_mode { 0.85f32 } else { 1.35f32 } })
+
+        // Temple island + obsidian plinth
+        fletch.set_material_ext_3d(fletch.Material3DExt.ggx())
+        fletch.set_material_3d(stone_mat)
+        fletch.draw_mesh_3d(island_top, math.Mat4.IDENTITY, stone_tex, fletch.WHITE)
+        fletch.set_material_3d(obs_mat)
+        fletch.draw_mesh_3d(island_base, math.Mat4.from_translation(math.Vec3.new(0.0f32, -0.78f32, 0.0f32)), fletch.TextureId.NONE, fletch.WHITE)
+
+        // Central fluted pedestal with clearcoat brass cap
+        fletch.set_material_3d(stone_mat)
+        fletch.draw_mesh_3d(ped_m, math.Mat4.from_translation(math.Vec3.new(0.0f32, 1.02f32, 0.0f32)), fletch.TextureId.NONE, fletch.WHITE)
+        fletch.set_material_ext_3d(fletch.Material3DExt.clearcoat(0.9f32, 0.14f32))
+        fletch.set_material_3d(gold_mat)
+        fletch.draw_mesh_3d(ped_cap, math.Mat4.from_translation(math.Vec3.new(0.0f32, 1.72f32, 0.0f32)), fletch.TextureId.NONE, fletch.WHITE)
+
+        // Rotating clearcoat golden astrolabe rings + glowing crystal core
+        let center_a = math.Vec3.new(0.0f32, 2.52f32 + std.f32.sin(t * 1.1f32) * 0.08f32, 0.0f32)
+        let r1 = math.Mat4.from_translation(center_a)
+            .mul(math.Mat4.from_rotation_y(t * 0.52f32))
+            .mul(math.Mat4.from_rotation_x(0.42f32))
+        let r2 = math.Mat4.from_translation(center_a)
+            .mul(math.Mat4.from_rotation_y(-t * 0.74f32))
+            .mul(math.Mat4.from_rotation_z(1.12f32))
+            .mul(math.Mat4.from_scale(math.Vec3.splat(0.76f32)))
+        let r3 = math.Mat4.from_translation(center_a)
+            .mul(math.Mat4.from_rotation_x(t * 0.96f32))
+            .mul(math.Mat4.from_rotation_z(0.55f32))
+            .mul(math.Mat4.from_scale(math.Vec3.splat(0.52f32)))
+        fletch.draw_mesh_3d(ring_m, r1, fletch.TextureId.NONE, fletch.WHITE)
+        fletch.draw_mesh_3d(ring_m, r2, fletch.TextureId.NONE, fletch.WHITE)
+        fletch.draw_mesh_3d(ring_m, r3, fletch.TextureId.NONE, fletch.WHITE)
+        fletch.set_material_3d(core_mat)
+        fletch.draw_mesh_3d(core_m, math.Mat4.from_translation(center_a), fletch.TextureId.NONE, fletch.WHITE)
+
+        // Tangent-space normal-mapped monoliths & glowing lantern braziers
+        fletch.set_material_ext_3d(fletch.Material3DExt.ggx())
+        fletch.begin_shader_mode_3d(mono_sh, t)
+        for mi in 0..6u64 {
+            let ang = mi.to_f32() * 1.0471976f32 + 0.5235988f32
+            let sc = std.f32.sin_cos(ang)
+            let tf = math.Mat4.from_translation(math.Vec3.new(sc.1 * 3.55f32, 1.62f32, sc.0 * 3.55f32))
+                .mul(math.Mat4.from_rotation_y(-ang))
+            fletch.draw_mesh_3d(mono_m, tf, fletch.TextureId.NONE, fletch.WHITE)
+        }
+        fletch.end_shader_mode_3d()
+        for mi in 0..6u64 {
+            let ang = mi.to_f32() * 1.0471976f32 + 0.5235988f32
+            let sc = std.f32.sin_cos(ang)
+            fletch.set_material_3d(if (mi % 2u64) == 0u64 { core_mat } else { teal_brazier })
+            fletch.draw_mesh_3d(brazier_m, math.Mat4.from_translation(math.Vec3.new(sc.1 * 3.55f32, 3.12f32, sc.0 * 3.55f32)), fletch.TextureId.NONE, fletch.WHITE)
+        }
+
+        // Animated custom Shader3D water plane surrounding the temple island
+        fletch.begin_shader_mode_3d(water_sh, t)
+        fletch.draw_mesh_3d(water_m, math.Mat4.from_translation(math.Vec3.new(0.0f32, -0.52f32, 0.0f32)), fletch.TextureId.NONE, fletch.WHITE)
+        fletch.end_shader_mode_3d()
+
+        if show_colliders {
+            cw.debug_draw(fletch.Rgba.new(88u8, 224u8, 255u8, 210u8), fletch.Rgba.new(64u8, 255u8, 168u8, 190u8), fletch.Rgba.new(64u8, 164u8, 255u8, 190u8))
+        }
+        fletch.end_mode_3d()
+        fletch.end_texture_mode()
+
+        // HDR PostFX chain: SSAO + Dual-Kawase Bloom + Volumetric Mist + linearized AgX
+        fletch.begin_texture_mode(rt_ao)
+        fletch.clear_background(fletch.BLANK)
+        fletch.draw_postfx_depth(fletch.PostFxPass.ssao_contact(4.8f32, 0.004f32, 1.25f32, 0.85f32), fletch.render_texture_color(rt_scene), fletch.render_texture_depth(rt_scene), full_dst, t)
+        fletch.end_texture_mode()
+
+        fletch.begin_texture_mode(rt_bloom_a)
+        fletch.clear_background(fletch.BLANK)
+        fletch.draw_postfx(fletch.PostFxPass.dual_kawase_down(1.12f32, 0.45f32, 1.4f32), fletch.render_texture_color(rt_scene), half_dst, t)
+        fletch.end_texture_mode()
+
+        fletch.begin_texture_mode(rt_bloom_b)
+        fletch.clear_background(fletch.BLANK)
+        fletch.draw_postfx(fletch.PostFxPass.dual_kawase_down(0.0f32, 0.0f32, 1.6f32), fletch.render_texture_color(rt_bloom_a), qtr_dst, t)
+        fletch.end_texture_mode()
+
+        fletch.begin_texture_mode(rt_fx)
+        fletch.clear_background(fletch.BLANK)
+        fletch.draw_postfx_depth(
+            fletch.PostFxPass.volumetric_mist(0.32f32, 0.92f32, 0.16f32, 2.8f32, if aurora_mode { fletch.Rgba.rgb(42u8, 56u8, 98u8) } else { fletch.Rgba.rgb(168u8, 128u8, 102u8) }),
+            fletch.render_texture_color(rt_ao),
+            fletch.render_texture_depth(rt_scene),
+            full_dst,
+            t,
+        )
+        fletch.begin_blend_mode(.Additive)
+        fletch.draw_postfx(fletch.PostFxPass.dual_kawase_up(0.46f32, 1.6f32), fletch.render_texture_color(rt_bloom_b), full_dst, t)
+        fletch.end_blend_mode()
+        fletch.end_texture_mode()
+
+        fletch.clear_background(fletch.BLACK)
+        fletch.draw_postfx(fletch.PostFxPass.agx(1.18f32, 1.16f32, 2.2f32, 1.14f32), fletch.render_texture_color(rt_fx), full_dst, t)
+
+        if w >= 320u32 {
+            let l_lbl = if aurora_mode { "AURORA NIGHT" } else { "GOLDEN HOUR" }
+            let c_lbl = if show_colliders { "ON" } else { "OFF" }
+            fletch.draw_rectangle(14, 14, 248, 40, fletch.Rgba.new(12u8, 16u8, 28u8, 148u8))
+            fletch.draw_rectangle_lines(14, 14, 248, 40, fletch.Rgba.new(236u8, 186u8, 96u8, 110u8))
+            fletch.draw_text("PBR & SHADER DIORAMA", 22, 21, 8, fletch.RAYWHITE)
+            fletch.draw_text("${l_lbl}  AGX + CSM + IBL", 22, 33, 8, fletch.Rgba.rgb(246u8, 198u8, 96u8))
+            fletch.draw_text("WATER + TANGENT + COL ${c_lbl}", 22, 44, 8, fletch.SKYBLUE)
+        }
+
+        let ok_base = fletch_web.FrameControl.export_frame(
+            mut out_v3, mut out_i3, mut out_d3, mut out_u3,
+            mut out_v2, mut out_i2, mut out_d2, mut out_tex_desc, mut out_tex_px, mut out_hdr,
+        )
+        let ok_ext = fletch_web.FrameControl.export_m15_ext(
+            mut out_shadow_d3, mut out_d3_ex, mut out_inst, mut out_d2_ex,
+            mut out_rt_desc, mut out_postfx, mut out_env, mut out_sky, mut out_ext_hdr,
+        )
+        let ok_e3d = fletch_web.FrameControl.export_ext_3d(mut out_ext3d)
+        let ok_c3d = fletch_web.FrameControl.export_custom_shaders_3d(mut out_c3d_descs, mut out_c3d_draws, mut out_c3d_src)
+        let ok_c2d = fletch_web.FrameControl.export_custom_shaders_2d(mut out_c2d_descs, mut out_c2d_draws, mut out_c2d_src)
+        let ok_t = fletch_web.FrameControl.export_tangents_3d(mut out_v3_tangs, mut out_mesh_tang_descs, mut out_mesh_tangs, mut out_tang_counts)
+        let _ = fletch.unload_render_texture(rt_bloom_b)
+        let _ = fletch.unload_render_texture(rt_bloom_a)
+        let _ = fletch.unload_render_texture(rt_fx)
+        let _ = fletch.unload_render_texture(rt_ao)
+        let _ = fletch.unload_render_texture(rt_scene)
+        let _ = fletch.unload_texture(stone_tex)
+        let _ = fletch.unload_texture(env_tex)
+        let _ = fletch.unload_shader_3d(mono_sh)
+        let _ = fletch.unload_shader_3d(water_sh)
+        if ok_base == 1u32 && ok_ext == 1u32 && ok_e3d == 1u32 && ok_c3d == 1u32 && ok_c2d == 1u32 && ok_t == 1u32 { 1u32 } else { 0u32 }
+    }
+}
