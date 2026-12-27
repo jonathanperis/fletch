@@ -1,6 +1,8 @@
-# Fletch Competitive Audit & M90–M95 Roadmap
+# Fletch Competitive Audit & Revised Roadmap (Post-M91 Repositioning)
 
-**Audited Baseline:** Fletch `v0.1.0-beta.8` (`35e8199c888cb9e49df6a784a68763e195cea5f5`) · Blood `0.0.22` · `pkg/fletch` (`caps: []`, zero FFI) · `67/67` strict `--prove` kernels (`0 checked`) · `291` Linux tests · `66` VM `std.Tape` properties · `0`-import Wasm32 (`299–1,360 KB`, `0.75–3.10 ms/f` CPU)
+> **Course Correction (2026-12-27, post-`v0.1.0-beta.10`):** Blanket autonomous expansion through M95 is paused. Fletch is repositioning back to its core strengths: **lean Raylib-class ergonomics, pure `caps: []` Blood core, `--prove` determinism, and a fast native + web runtime**. We are narrowing M92 to real latency/throughput fixes plus shared C/Obj-C core deduplication, **cutting M95 completely**, **trimming M93–M94** to real-game-driven essentials, and inserting a **Modularize & Validate Honestly** gate immediately after M92 (splitting `pkg/fletch`'s `122,032` LOC / `2,852` `pub` symbols, freezing physics feature expansion, and running head-to-head benchmarks against real Box2D v3.1, Jolt 5.x, and Raylib binaries). Every feature after that must come from real friction in Super Mango Whimsy or another real playable game.
+
+**Audited Baseline:** Fletch `v0.1.0-beta.8` (`35e8199c888cb9e49df6a784a68763e195cea5f5`) *(subsequently shipped `v0.1.0-beta.9` / M90 and `v0.1.0-beta.10` / M91 at `90326a7e`, `90/90` CI `--prove` kernels at `0 checked`)* · Blood `0.0.22` · `pkg/fletch` (`caps: []`, zero FFI) · `0`-import Wasm32 (`.wasm` `299–1,363 KB` + `bridge.mjs` `356,010 B` raw / `72,434 B` gzip)
 
 **Competitors Benchmarked:**
 - **7 Game Engines:** SDL3 (`SDL_GPU` + `SDL_Renderer`), raylib 5.5/6.0, LÖVE 12, MonoGame/FNA, Godot 4 (4.4–4.5), Bevy 0.16, and Unity 2D (URP 2D — the actual engine behind *Ori*, *Hollow Knight*, and *Cuphead*), plus Defold/Spine workflow notes.
@@ -142,73 +144,61 @@ At the same time, line-by-line inspection uncovered **5 structural bottlenecks**
 
 ---
 
-## 5. Quantified Performance & Craft Targets
+## 5. Quantified Performance & Honest Status Check
 
-| Metric | Current (`v0.1.0-beta.8`) | Target (After M90–M95) | Milestone |
-|---|---:|---:|---|
-| 3D Mixed Pile (512 bodies, 8 iters) | `1.890 ms` (TGS) / `1.388 ms` (SI) | **`< 0.55 ms/step`** (`>2.5×` faster than SI, AoSoA 8-wide TGS) | M90 |
-| 3D Sleeping World (512 bodies, `0` contacts) | `81.63 µs/step` | **`< 2.0 µs/step`** (`>40×` via `QuadBvh3D` + active list) | M90 |
-| 3D `Ragdoll3D` `8×10` Sleep Settling | `0 / 80` settled (`0.696 ms`) | **`80 / 80` settled (`< 0.25 ms` active)** | M90 |
-| 3D `TriMeshNeighbors3D` Memory | `~72+ B/tri` | **`<= 12 B/tri`** (1-byte active-edge flags + quantized BVH) | M90 |
-| 3D `Cloth3D` (`16×16`, 4×4 iters) | `0.479 ms/frame` (scalar, 1-way) | **`< 0.10 ms/frame`** (8-wide colored SIMD, 2-way coupled) | M90 |
-| 2D Rigid-Body Solver (512 3-DOF boxes) | N/A (2-DOF only, no rotation) | **`< 0.35 ms/step`** (8-wide colored Soft Step TGS + warm-start + `0 checked`) | M91 |
-| 2D Sleeping World (1,024 bodies) | N/A (no sleep) | **`< 2.0 µs/step`** (union-find `Island2D` skip) | M91 |
-| Linux/Android Vulkan 2D Batch Overhead | Per-batch `vkWaitForFences` stall | **3-frame-in-flight ring, `0` mid-frame waits** (`5–20×` FPS lift) | M92 |
-| Native Desktop Audio Latency | `50–100 ms` manual `pump_audio` | **`5–12 ms` auto pull-thread + hot-plug + voice stealing** | M92 |
-| GPU SDF Text Draw Calls (100 glyphs) | `100` separate draw calls | **`1` batched draw call** (`begin_shader_mode` on 2D batch) | M93 |
-| Ori / Hollow Knight / Cuphead Readiness | `4.5 / 5.0 / 4.5` out of `10` | **`9.5 / 9.5 / 9.5` out of `10`** | M93–M94 |
-| Wasm32 Core & Flagship 2D/2.5D Demo | `299–1,360 KB`, `0` imports, `0.75–3.10 ms/f` | **`< 450 KB` demo, `0` imports, `< 1.0 ms/f` @ `1280×720`** | M94 |
+> **Honest reporting rule:** Internal numbers alone do not establish wins over Box2D v3.1, Jolt 5.x, or Raylib. Post-M92 benchmarking will test Fletch head-to-head against real competitor binaries on the same machine. For web payload comparisons (e.g., against Three.js), always report **total transfer** including `pkg/fletch_web/web/bridge.mjs` (`356,010 B` / `~348 KiB` raw, `72,434 B` / `~72 KB` gzip) alongside `.wasm`.
+
+| Metric | Baseline (`v0.1.0-beta.8`) | Original Target | Measured Status / Revised Scope | Milestone |
+|---|---:|---:|---:|---|
+| 3D Mixed Pile (512 bodies, 8 iters) | `1.890 ms` (TGS) / `1.388 ms` (SI) | `< 0.55 ms/step` | **Missed in M90 (`1.318 ms` — `2.4×` over target)**; physics frozen for honest external benchmarking | M90 (measured) |
+| 3D Sleeping World (512 bodies, `0` contacts) | `81.63 µs/step` | `< 2.0 µs/step` | Improved in M90; validate head-to-head vs Jolt 5.x | M90 / Post-M92 |
+| 3D `Ragdoll3D` `8×10` Sleep Settling | `0 / 80` settled (`0.696 ms`) | `80 / 80` (`< 0.25 ms` active) | **Settling met (`80/80`), active speed missed in M90 (`0.623 ms` — `2.5×` over target)** | M90 (measured) |
+| 3D `TriMeshNeighbors3D` Memory | `~72+ B/tri` | `<= 12 B/tri` | Compacted (`4 B/tri` flags) in M90 | M90 |
+| 3D `Cloth3D` (`16×16`, 4×4 iters) | `0.479 ms/frame` (scalar, 1-way) | `< 0.10 ms/frame` | **Missed in M90 (`0.352 ms` — `3.5×` over target)** | M90 (measured) |
+| 2D Rigid-Body Solver (512 3-DOF boxes) | N/A (2-DOF only) | `< 0.35 ms/step` | Shipped in M91 (`v0.1.0-beta.10`); validate head-to-head vs Box2D v3.1 | M91 / Post-M92 |
+| 2D Sleeping World (1,024 bodies) | N/A (no sleep) | `< 2.0 µs/step` | Shipped in M91 (`121.48 ns/step`, `1,024/1,024` asleep) | M91 |
+| Linux/Android Vulkan 2D Batch Overhead | Per-batch `vkWaitForFences` stall | **3-frame-in-flight ring, `0` mid-frame waits** | Active in narrowed M92 | M92 |
+| Native Desktop Audio Latency | `50–100 ms` manual `pump_audio` | **`5–12 ms` auto pull-thread + hot-plug + voice stealing** | Active in narrowed M92 | M92 |
+| GPU SDF Text Draw Calls (100 glyphs) | `100` separate draw calls | **`1` batched draw call** | Kept in trimmed M93 | M93 (trimmed) |
+| Total Web Payload (`.wasm` + `bridge.mjs`) | `.wasm` `299–1,363 KB` + `bridge.mjs` `356,010 B` (`72,434 B` gz) | Report total payload honestly (no `.wasm`-only comparisons) | Disclosed in `docs/BENCHMARKS.md` | M92 / Post-M92 |
 
 ---
 
-## 6. Prioritized Execution Roadmap (`M90` → `M95`)
+## 6. Revised Execution Roadmap (`M90` → Trimmed `M94`; `M95` Cut)
 
-### **M90 — 3D Collision & Physics King** *(Release `v0.1.0-beta.9`)*
-Beat Jolt, Rapier 3D, BepuPhysics v2, and PhysX 5 on single-thread pure-Blood throughput, memory safety, and `0 checked` determinism:
-1. **True AoSoA 8-Wide SIMD TGS Softness + Warm-Start + Contact Recycling:** Velocity-first Box2D-v3/Jolt pipeline (`integrate_vel -> warm_start -> solve_vel(Softness3D.new) -> integrate_pos -> relax_vel(bias=0)`), precomputed per-body `I^-1_w` (6 floats), packed `PrepContactBlock8` per color with full 3D normal + sequential post-normal tangent updates in `std.simd.f32x8` (`--prove` `0 checked`), open-addressed `ContactManifoldCache` for warm-starting, wired `physics3d_recycle_contacts_x8`, unified `step_with_collision` (removing double/triple `sync_broadphase`).
-2. **4-Wide SIMD Dual-Tree `QuadBvh3D` Replacing SAP Everywhere:** Binned-SAH 4-wide `f32x4` `QuadBvhNode3D` (`--prove` `0 checked`), split Static/Sleeping + Awake Dynamic trees + dense active-body list, replacing `physics3d_sap_pairs` in `PhysicsWorld3D.{step, step_on_terrain, step_with_collision}`, powering `PhysicsWorld3D.{raycast, sphere_cast, query_aabb}`, `apply_bullet_ccd_bodies`, and all 5 bypassed `CollisionWorld3D` queries (near-to-far child order), local AABB wake replacing `wake_all()`, precomputed `inv_dir` in `Bvh3D.raycast`.
-3. **Wired Half-Edge Polyhedral SAT + Face Clipping + Speculative Contacts + Heightfield Triangles:** Wire `gjk_collide_hulls_sat`, `gjk_collide_box_hull_sat`, and `wide_support_x8`; merge coplanar faces into convex polygons with half-edge adjacency + `convex_radius` bevel + Sutherland-Hodgman hull-hull clipping; emit speculative contacts (`0 <= sep <= vel * dt + margin`); route `step_on_terrain` / HF boxes & hulls through triangle narrowphase + `filter_heightfield_contact_ghost`.
-4. **Island-Partitioned & `std.tasks` Parallel Execution:** Compact awake islands into contiguous slices, optional `step_parallel(...) needs { std.tasks.Tasks }` (inline fallback on Wasm32, `caps: []` preserved on core `step`), large-island color chunk splitting, `O(1)` per-body joint-partner exclusion replacing `O(J)` `pair_blocked_by_joint`.
-5. **Full Articulated Joint Suite + `Ragdoll3D` `80/80` Settling:** Add `SwingTwist`/`ConeTwist`, `Fixed`, `Slider`/`Prismatic`, `Generic6Dof` (D6), position-target PD servo motors, breakable force/torque thresholds + events, `Body3D` per-axis DOF locks, joint warm-starting with `Softness3D` compliance, and upgrade `Ragdoll3D.spawn_humanoid_preset` + `O(N)` `sync_to_pose_into`.
-6. **Dynamic `CompoundShape3D` + Shapes + Compact 1-Byte Active-Edge `TriMesh` + Queries:** Add `.Compound` (sub-BVH >4 parts + PAT inertia), `.Cylinder`, `.TaperedCapsule` to `Shape3D` & `ColliderShape3D`; pack `TriMeshNeighbors3D` to 1 byte/tri active-edge flags; add `trace_hull_all_into`, `collide_shape_all_into`, and `distance_shape`.
-7. **`CharacterVirtual`-Grade `CharacterState3D`:** Moving-platform velocity/omega/yaw inheritance, mass-clamped dynamic rigid-body pushing (`step_in_physics_world`), downhill floor-snap in `move_and_slide_capsule`, arbitrary `up_axis`, crouch `try_resize_capsule`.
-8. **Deterministic `PhysicsSnapshot3D` + 8-Wide SIMD Colored Two-Way `Cloth3D`:** `capture_into`/`restore`/`to_bytes`/`from_bytes` + state checksum; checkerboard/greedy colored `std.simd.f32x8` XPBD cloth (`--prove` `0 checked`), cached local colliders (killing `2,048` `point_project` calls/frame), body-attached pins, two-way impulse feedback, dihedral bending.
+### **M90 — 3D Collision & Physics** *(Done — `v0.1.0-beta.9`, `030d61bb`)*
+Shipped AoSoA 8-wide SIMD TGS Softness + warm-starting, dual-tree `QuadBvh3D`, Gauss-map SAT + face clipping + speculative contacts, island-partitioned stepping, expanded joints (`Ragdoll3D` `80/80` settling), `CompoundShape3D`/`Cylinder`/`TaperedCapsule`/`4 B/tri` `TriMeshNeighbors3D`, `CharacterState3D`, SIMD-colored `Cloth3D`, and `"FPS3"` `PhysicsSnapshot3D` (`77/77` CI proofs at `0 checked`).
+- **Honest gap vs original M90 targets:** `1.318 ms` vs `0.55 ms` 3D pile, `0.623 ms` vs `0.25 ms` active ragdoll, and `0.352 ms` vs `0.10 ms` cloth. Further physics feature expansion is frozen until after modularization and real external benchmarks.
 
-### **M91 — 2D Collision & Physics King** *(Release `v0.1.0-beta.10`)*
-Turn Fletch 2D into a faster, safer, deterministic Box2D v3.1 + Rapier 2D successor:
-1. Full 3-DOF `Body2D` (`angle`, cached `(rot_c, rot_s)`, `ang_vel`, `inv_inertia`, `torque`, `fixed_rotation`) + all 6 shapes + `Compound2D` + unified 3-tier `CollisionFilter` + `O(N)` `body_mirror_scratch`.
-2. 2-point Sutherland-Hodgman clipped manifolds + feature IDs + warm-starting + 12-color **8-wide `std.simd.f32x8` Box2D-v3 Soft Step TGS** (`--prove` `0 checked`) + 8-wide contact recycling (replacing broken non-accumulated GS).
-3. 3-tree `DynamicBvh2D` (static/kinematic/dynamic) with fat AABBs, displacement margin, SAH rotations, moved-proxy dirty list, `f32x4`/`f32x8` SIMD traversal, and per-segment `Chain2D` proxies (replacing `SpatialGrid2D` overflow cliff & `O(N)` dynamic SAP).
-4. Exact Voronoi ghost-vertex elimination + convex-corner cone clamping + multi-contact (`<= 4`) emission + `TileGrid2D.bake_chains()` collinear edge merging.
-5. Union-find `Island2D` sleeping with zero-cost broadphase/narrowphase/solver skip.
-6. Speculative contacts + bilateral bullet CCD / TOI (reusing `ca_sweep_convex_pair_2d`).
-7. Full 2D joint suite inside TGS loop (Revolute, Prismatic, Weld, Wheel, Motor/Mouse, Rope/Inequality Distance, Filter, breakable thresholds, `collide_connected=false`, reaction impulses).
-8. Box2D v3 `collide_mover_2d`/`solve_planes_2d` + first-class `CharacterState2D` (slopes, downhill snap, stop-on-slope, moving platforms, ceiling corner-correction, crouch sweep, one-way drop-through, coyote/buffer) + `ContactEventKind.{Begin, End, Hit}` + public `shape_distance_2d` & `trace_hull_all_into`.
+### **M91 — 2D Collision & Physics** *(Done — `v0.1.0-beta.10`, `90326a7e`)*
+Shipped 3-DOF `PhysicsWorld2D`, 2-point clipped manifolds + warm-starting + 12-color 8-wide SIMD Soft Step TGS, 3-tree `DynamicBvh2D` + `QuadBvh2D` `Chain2D` proxies, Voronoi anti-ghost + `TileGrid2D.bake_chains()`, `Island2D` sleeping (`121.48 ns/step`), speculative contacts + bullet CCD, 9 joints, `CharacterState2D`, `ContactEvent2D`, and `"FPS2"` `PhysicsSnapshot2D` (`90/90` CI proofs at `0 checked`).
 
-### **M92 — Feather-Light GPU & Low-Latency Audio Overhaul**
-1. Vulkan 3-frame-in-flight command buffers + linear staging arena (eliminating every mid-frame `vkWaitForFences` stall in `fletch_linux.c` & `fletch_android.c`).
-2. Zero-mutex 2D staging rings on Linux/Windows/Android (matching Metal's fast path).
-3. Metal 2D `activeEnc` coalescing + async staging blit texture updates (killing `sync_gpu_before_tex_mutate` stalls).
-4. GPU-instanced `SpriteBatch2D` (36–40 B/sprite vertex-expanded quad, deferred sort, retained mode) + `TextureArrayId`.
-5. Automatic OS pull-thread audio (`AudioUnit`, event-driven `WASAPI`/`IAudioClient3`, PipeWire/Pulse async/ALSA mmap, `AAudio` callback) via lock-free SPSC command ring + device hot-plug recovery + priority voice stealing + true streaming Ogg Vorbis + procedural `AudioStream`.
+### **M92 — Narrowed Latency/Throughput Fixes & Shared C/Obj-C Cores** *(Active — `v0.1.0-beta.11`)*
+Focused strictly on real latency/throughput stalls and stopping copy-paste drift across Metal/Vulkan shims:
+1. **Shared C/Obj-C cores (`c_shared/` synced & CI-checked via `scripts/sync_shims.sh --check`):**
+   - `fletch_vk_core.inc` shared by `pkg/fletch_linux` and `pkg/fletch_android` (no dual maintenance of 19k LOC).
+   - `fletch_metal_core.inc` shared by `pkg/fletch_mac` and `pkg/fletch_ios` (no dual maintenance of 13k LOC; brings macOS's `FletchEpoch` mesh ring to iOS).
+   - `fletch_spsc_audio.h` shared across all 5 native OS audio backends.
+2. **Vulkan 3-frame-in-flight command buffers + linear staging arena** (eliminating every mid-frame `vkWaitForFences` stall).
+3. **Zero-mutex 2D staging rings** on Linux, Windows, and Android (matching macOS/iOS).
+4. **Metal 2D `activeEnc` coalescing + async staging blit texture updates** (eliminating `sync_gpu_before_tex_mutate` stalls).
+5. **Automatic OS pull-thread audio** (`AudioUnit`, event-driven `WASAPI`, PulseAudio async / ALSA `snd_pcm_wait`, lock-free `AAudio`) via lock-free SPSC ring + device hot-plug recovery + priority voice stealing + true streaming `OggStream` + reduced Web AudioWorklet latency (`4096 -> 1024`).
+- **Explicitly deferred out of M92:** `TextureArrayId`, GPU-instanced `SpriteBatch2D`, and procedural `AudioStream` (avoid adding new cross-backend GPU primitives across 7 shims unless a real game requires them).
+- **Approval gate:** Stop and report back after M92 (`v0.1.0-beta.11`) ships before starting the package split or trimmed M93.
 
-### **M93 — *Ori* / *Hollow Knight* / *Cuphead* 2D/2.5D Renderer & 2D Radiance Cascades GI**
-1. Batched per-sprite 2D WGSL shaders (`SpriteMaterial2D`, HDR `hdr_mul`, `flash_color`/`flash_amount`, 4-slot `set_shader_texture_slot`) fixing `draw_text_sdf_gpu` to **1 draw call**.
-2. Extended `BlendMode` (`Screen`, `Subtract`, `Min`, `Max`, custom `BlendSpec`), `Depth24Stencil8` `StencilMode`, and `copy_render_texture_color` / `sample_screen`.
-3. `LightWorld2D` (point/spot/dir/cookie lights, `Chain2D`/`TileGrid2D` occluders, sprite normal maps) + **2D Radiance Cascades GI (JFA SDF + ping-pong passes)** across all 6 GPU backends (incl. WebGPU/WebGL2).
-4. True 2.5D parity in `Draw3D`: `alpha_cutoff`, alpha-cutout shadow casters, `InstanceSprite3D` (per-instance UV/frame/HDR tint), `SortQueue25D`, interleaved WebGPU pass sequence markers.
-5. `SpriteShape2D` organic spline terrain (tiled fill UVs + angle-classified edge caps + auto-synced `Chain2D`).
-6. Cinema PostFX v2: `ColorLut3D` (biome blending), `FilmGrainVintage` (grain/dust/flicker/halation), `RadialChromaticAberration`, parameterized `VolumetricMist` sun UV.
+### **Post-M92 Priority 1 — Modularize, Freeze Physics & Validate Honestly** *(Next after approval)*
+1. **Split `pkg/fletch` (`122,032` LOC, `2,852` `pub` symbols in one flat namespace)** into clean, composable packages (`fletch_core`, `fletch_2d`, `fletch_3d`, `fletch_physics2d`, `fletch_physics3d`, `fletch_audio`, `fletch_ui`) so 2D games get Raylib-level learnability and don't pull 33k LOC of 3D physics + QEM LOD + NavMesh3D.
+2. **Freeze physics feature expansion:** Stop widening the split-world gap (`PhysicsWorld` vs `CollisionWorld` + `world_synergy`).
+3. **Real head-to-head external benchmarks:** Run this machine against actual Box2D v3.1, Jolt 5.x, and Raylib binaries (same scenes, compiler flags, hardware), and update `docs/BENCHMARKS.md`, `docs/COMPETITIVE_AUDIT.md`, and `site/` honestly — including total web transfer (`bridge.mjs` raw/gzip + `.wasm`).
+4. **Real-game-driven rule:** After M92 + package split + honest benchmarks, every new feature must come from real friction in Super Mango Whimsy or another real playable game — not a competitor checklist.
 
-### **M94 — Production 2D Animation, Game Feel, Input & Flagship 2D/2.5D Wasm32 Demo**
-1. Multi-page trimmed/rotated `Atlas2D` + TexturePacker/Aseprite/Spine JSON parsers + frame-synced hitbox/hurtbox/parry sockets + `--prove` `skin_mesh_2d_into` 2D skeletal/FFD deformation + Basis UASTC KTX2.
-2. Upgraded `ParticleEmitter2D` (HDR color, sub-UV flipbooks, velocity-stretched sparks, emission shapes, curl turbulence) + `WindBendField2D` interactive grass/vines.
-3. `Camera2DRig` (deadzone, lookahead, room zones, parallax projection, trauma² shake) + `HitstopClock` + `InputMap`/`InputBuffer` (8-way lock-aim) + `SfxPool` + `ReverbZone2D` + beat-quantized music transitions.
-4. SDL3-grade input polish: `Scancode`/`Keycode` split, full keyboard, Win32 `WM_INPUT`/`WM_MOUSEHWHEEL`/`WM_POINTER`, pen pressure/tilt, embedded GameControllerDB + HID/evdev + gyro, `set_ime_cursor_rect` across all OSes + Web DOM composition events.
-5. New `1280×720` zero-import Wasm32 2D/2.5D flagship demo combining Radiance Cascades GI, hit-flash combat, `SpriteShape2D`, `CharacterState2D`, trimmed atlas animation, and cinema PostFX at `< 1.0 ms/f`.
+### **M93 (Trimmed) — Core 2D Game Essentials Only** *(Planned after split & approval)*
+- **Keep:** Batched per-sprite custom shader / HDR tint / hit-flash (fixing `draw_text_sdf_gpu` to **1 draw call**), `Screen`/`Subtract` blend modes, stencil masking, and screen-color grab (`sample_screen`).
+- **Cut/defer:** 2D Radiance Cascades GI (JFA SDF) across 7 backends, `SpriteShape2D`, `ColorLut3D`, `FilmGrainVintage`, and 2.5D pipeline sprawl.
 
-### **M95 — Compute Shaders (`@compute` WGSL), `GpuBufferId` (SSBO/Indirect), MRT, Multi-Window & `AssetWatch` Hot-Reload**
-1. `@compute @workgroup_size(...)` single-source WGSL → MSL/GLSL 450/HLSL 5.0/WebGPU + deterministic CPU workgroup loop.
-2. `GpuBufferId` (`Storage`, `Vertex`, `Index`, `Indirect`) + `dispatch_compute` + `draw_indirect` + 4-target MRT `load_render_texture_mrt`.
-3. `WindowConfig`, `MonitorInfo`, `PresentMode` (`VSync`/`Mailbox`/`Immediate`), HDR swapchain output, multi-window `WindowId`.
-4. Pure `service AssetWatch` (with `Headless.AssetWatch` + thin OS watchers) + handle-preserving `reload_shader_wgsl`/`reload_texture`.
+### **M94 (Trimmed) — Real-Game-Driven Pure-Blood Feel Helpers** *(Deferred unless requested by a real game)*
+- **Keep only as needed by a real consumer game:** small pure-Blood helpers (`Atlas2D`, `Camera2DRig`, `HitstopClock`, `InputMap`).
+- **Cut/defer:** Basis UASTC, 2D skeletal/FFD, GameControllerDB/HID/gyro, pen input, and IME caret rect unless a real game blocks on them.
+
+### **M95 — Cut Completely**
+- Do **not** build a hand-rolled `@compute` WGSL → MSL/GLSL/HLSL/WebGPU/CPU transpiler, SSBO/Indirect, 4-target MRT, multi-window, HDR swapchain, or `AssetWatch`. We are not reimplementing Naga/Tint inside a Blood `0.0.22` engine.

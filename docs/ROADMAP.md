@@ -512,14 +512,24 @@
 - Full 3-DOF `PhysicsWorld2D` + all 6 shapes/`CompoundShape2D` + unified 3-tier `CollisionFilter`, 2-point clipped manifolds + persistent `ContactManifoldCache2D` warm-starting + proved 8-wide `std.simd.f32x8` 12-color Box2D-v3 Soft Step TGS (`TgsDispatch2D.Scalar` color-11 overflow), 3-tree `DynamicBvh2D` with SAH rotations & axis-aligned SIMD queries + per-segment 4-wide SIMD `QuadBvh2D` `Chain2D` proxies, exact Voronoi anti-ghost + multi-contact + `TileGrid2D.bake_chains()`, union-find `Island2D` sleeping (`1,024/1,024` asleep at `121.48 ns/step`), speculative contacts + bilateral bullet CCD, 9 articulated 2D joints + breakable events, plane-solving `CharacterState2D` (`0.859 µs/step`), `ContactEventKind.{Begin, End, Hit}`, and deterministic `"FPS2"` `PhysicsSnapshot2D` (`20.21 µs/roundtrip`, zero-alloc `restore -> bool`).
 - Completed **Adversarial Review #26** ([ADVERSARIAL-REVIEW-M91.md](ADVERSARIAL-REVIEW-M91.md), 4 axes / 83 findings resolved), expanded strict 3-OS CI `--prove` coverage to **`90/90` kernels (`0 checked`)**, recorded `--release` 2D benchmarks (`docs/BENCHMARKS.md` Section 10: `512` active boxes `6.23×` vs brute, `1,000`-seg `QuadBvh2D` `9.88×` vs linear), verified `316/316` tests + `69/69` 64-seed properties + byte-exact `+0 B` zero-import Wasm32, and shipped `v0.1.0-beta.10`.
 
-## M92 — Feather-Light GPU & Low-Latency Audio Overhaul *(Planned)*
-- Vulkan 3-frame-in-flight command buffers & staging arena (eliminating `vk_end_once` fence stalls), lock-free 2D staging rings on Linux/Windows/Android, Metal 2D `activeEnc` coalescing + async staging blit, GPU-instanced `SpriteBatch2D` + `TextureArrayId`, and automatic OS pull-thread audio (`AudioUnit`/event-WASAPI/PipeWire-Pulse/AAudio) with hot-plug recovery, priority voice stealing, true streaming Ogg, and procedural `AudioStream`.
+## M92 — Narrowed Latency/Throughput Fixes & Shared C/Obj-C Cores *(In Progress — `v0.1.0-beta.11`)*
+- Shared canonical C/Obj-C cores under `c_shared/` synced & CI-checked (`scripts/sync_shims.sh --check`): `fletch_vk_core.inc` (Linux + Android), `fletch_metal_core.inc` (macOS + iOS, bringing `FletchEpoch` mesh rings to iOS), and `fletch_spsc_audio.h` (all 5 native OSes).
+- Vulkan 3-frame-in-flight command buffers & linear staging arena (eliminating every mid-frame `vkWaitForFences` stall), zero-mutex 2D staging rings on Linux/Windows/Android, Metal 2D `activeEnc` coalescing + async staging blit uploads (eliminating `sync_gpu_before_tex_mutate` stalls), and automatic OS pull-thread audio (`AudioUnit`, event-driven `WASAPI`, PulseAudio async / ALSA `snd_pcm_wait`, lock-free `AAudio`) with device hot-plug recovery, priority voice stealing, true streaming `OggStream`, and lower Web AudioWorklet latency (`4096 -> 1024`).
+- Deferred out of M92: `TextureArrayId`, GPU-instanced `SpriteBatch2D`, and procedural `AudioStream` (avoiding speculative 7-backend primitive sprawl).
 
-## M93 — *Ori* / *Hollow Knight* / *Cuphead* 2D/2.5D Renderer & 2D Radiance Cascades GI *(Planned)*
-- Batched per-sprite 2D WGSL shaders (`SpriteMaterial2D`, HDR `hdr_mul`, 4 texture slots, 1-draw-call SDF text), `Screen`/`Subtract`/`Min`/`Max` + custom `BlendSpec` + `Depth24Stencil8` `StencilMode` + `copy_render_texture_color`/`sample_screen`, `LightWorld2D` + 2D Radiance Cascades GI (JFA SDF) across all 6 GPU backends, `Draw3D` 2.5D `alpha_cutoff`/cutout shadows/`InstanceSprite3D`/`SortQueue25D` (plus `WebGpuRecorder` / `bridge.mjs` pass-instance RT versioning so ping-pong PostFX RT reuse and multi-mip `DualKawaseBloomChain` upsampling work natively on Web), `SpriteShape2D` spline terrain synced to `Chain2D`, and Cinema PostFX (`ColorLut3D`, `FilmGrainVintage`, `RadialChromaticAberration`, parameterized `VolumetricMist`).
+## Post-M92 Priority 1 — Modularize, Freeze Physics & Validate Honestly *(Approval Gate)*
+- Split `pkg/fletch` (`122,032` LOC, `2,852` `pub` symbols) into clean composable packages (`fletch_core`, `fletch_2d`, `fletch_3d`, `fletch_physics2d`, `fletch_physics3d`, `fletch_audio`, `fletch_ui`).
+- Freeze physics feature expansion (stop widening `PhysicsWorld` vs `CollisionWorld` + `world_synergy`).
+- Run real head-to-head benchmarks on this machine against actual Box2D v3.1, Jolt 5.x, and Raylib binaries, and update `docs/BENCHMARKS.md`, `docs/COMPETITIVE_AUDIT.md`, and `site/` honestly (noting M90's misses: `1.318 ms` vs `0.55 ms` 3D pile, `0.623 ms` vs `0.25 ms` ragdoll, `0.352 ms` vs `0.10 ms` cloth; reporting total web payload including `bridge.mjs` `356,010 B` raw / `72,434 B` gzip).
+- Every new feature afterward must come from real friction in Super Mango Whimsy or another real playable game.
 
-## M94 — Production 2D Animation, Game Feel, Input & Flagship 2D/2.5D Wasm32 Demo *(Planned)*
-- Multi-page trimmed/rotated `Atlas2D` (TexturePacker/Aseprite/Spine JSON + hitbox/parry sockets) + `--prove` `skin_mesh_2d_into` 2D skeletal/FFD, upgraded `ParticleEmitter2D` + `WindBendField2D`, `Camera2DRig` + `HitstopClock` + `InputMap`/`InputBuffer` + `SfxPool` + `ReverbZone2D` + beat-quantized music, SDL3-grade input (`Scancode`/`Keycode`, `WM_INPUT`/pen, GameControllerDB/HID/evdev, `set_ime_cursor_rect`), and a new `1280×720` zero-import Wasm32 2D/2.5D showcase demo.
+## M93 (Trimmed) — Core 2D Game Essentials Only *(Planned)*
+- Keep: batched per-sprite custom shader / HDR tint / hit-flash (fixing `draw_text_sdf_gpu` to 1 draw call), `Screen`/`Subtract` blend modes, stencil masking, and screen-color grab (`sample_screen`).
+- Cut/defer: 2D Radiance Cascades GI (JFA SDF), `SpriteShape2D`, `ColorLut3D`, `FilmGrainVintage`, and 2.5D pipeline sprawl.
 
-## M95 — Compute Shaders, SSBO/Indirect, MRT, Multi-Window & `AssetWatch` Hot-Reload *(Planned)*
-- Single-source `@compute` WGSL (GPU backends + deterministic CPU loop), `GpuBufferId` (SSBO/Indirect), 4-target MRT `load_render_texture_mrt`, `WindowConfig`/`MonitorInfo`/`PresentMode`/HDR swapchain/multi-window `WindowId`, and pure `service AssetWatch` + handle-preserving shader/texture hot-reload.
+## M94 (Trimmed) — Real-Game-Driven Pure-Blood Helpers *(Deferred unless needed)*
+- Keep only small pure-Blood game-feel helpers blocked by a real consumer game (`Atlas2D`, `Camera2DRig`, `HitstopClock`, `InputMap`).
+- Cut/defer: Basis UASTC, 2D skeletal/FFD, GameControllerDB/HID/gyro, pen input, and IME caret rect unless a real game blocks on them.
+
+## M95 — Cut Completely
+- Cancelled: no hand-rolled `@compute` WGSL transpiler, SSBO/Indirect, 4-target MRT, multi-window, HDR swapchain, or `AssetWatch`.
