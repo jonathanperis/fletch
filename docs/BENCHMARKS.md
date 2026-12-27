@@ -299,3 +299,18 @@ Measured on `2026-12-26` (Linux `6.8.0-155-generic x86_64`, AMD EPYC 9355P 4 vCP
 *(Note: sleeping resting grids already skip integration completely and cut step time by ~1.31–1.35×; remaining per-step cost is narrowphase/solver still evaluating awake-free sleeping-vs-static contacts.)*
 
 New strict `--prove` kernels (`67/67` total, `0 checked`): `fletch.collision3d_dyn_bvh_aabb_candidates`, `fletch.wide_support_x8`, `fletch.physics3d_recycle_contacts_x8`, `fletch.physics3d_solve_contacts_wide_tgs`.
+
+## 8. M85–M86A Review #24 Remediation Micro-Benchmarks (`--release`)
+
+Measured on `2026-12-27` (Linux `6.8.0-155-generic x86_64`, AMD EPYC 9355P 4 vCPU, 15 GiB RAM, `blood 0.0.22` `--release`, warmed with printed checksum sinks; note: `set_body_sleep_state` puts resting bodies straight to sleep prior to timing).
+
+| Workload | Configuration | Total Time | Per-Op / Note |
+|---|---|---:|---|
+| Sleeping grid (`128` boxes, TGS) | `100` steps, `enable_sleep = true` | **`0.825 ms`** | **`8.25 µs/step`** (`contacts=0`) |
+| Sleeping grid (`256` boxes, TGS) | `100` steps, `enable_sleep = true` | **`2.478 ms`** | **`24.78 µs/step`** (`contacts=0`) |
+| Sleeping grid (`512` boxes, TGS) | `100` steps, `enable_sleep = true` | **`8.163 ms`** | **`81.63 µs/step`** (`contacts=0`) |
+| `compute_mesh_tangents` | `1,617`-vert sphere × `50` builds | **`2.450 ms`** | **`49.0 µs/mesh`** (area-weighted, overflow-safe; `sink=80,850`) |
+| `prefilter_env_equirect` | `128×64`, roughness `0.35`, `32` Fibonacci taps | **`458.297 ms`** | One-time bake (`px=32,768`, capped `<= 512`) |
+| `agx_tonemap_buffer` | `256×256` linear HDR → `RGBA8` × `20` frames | **`766.628 ms`** | `38.33 ms/frame` CPU fallback (`sink=4,280`; GPU runs in shader) |
+
+All `67/67` strict `--prove` kernels remain at **`0 checked`**.
