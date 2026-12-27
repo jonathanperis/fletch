@@ -897,3 +897,139 @@ pub fn fletch_web_build_m57_diorama_frame(
         if ok_base == 1u32 && ok_ext == 1u32 && ok_e3d == 1u32 && ok_c3d == 1u32 { 1u32 } else { 0u32 }
     }
 }
+
+/// Builds an M85 verification scene exercising 128 B Skybox3D starfield + dual-curtain aurora,
+/// vec4 vertex tangents (`vertex_tangent` / `tangent_to_world`) in `Shader3D`, and R5-03
+/// custom 2D/PostFX `draw_shader_texture_depth` (`sample_tex` + `sample_depth` + `sample_shadow`).
+@export("fletch_web_build_m85_scene")
+pub fn fletch_web_build_m85_scene(
+    w: u32,
+    h: u32,
+    tick: u32,
+    mut out_v3: [fletch_web.WebVertex3D],
+    mut out_i3: [u32],
+    mut out_d3: [fletch_web.WebDraw3DItem],
+    mut out_u3: [fletch_web.WebUniforms3D],
+    mut out_v2: [fletch_web.WebVertex2D],
+    mut out_i2: [u32],
+    mut out_d2: [fletch_web.WebDraw2DItem],
+    mut out_tex_desc: [fletch_web.WebTexUpload],
+    mut out_tex_px: [u8],
+    mut out_hdr: fletch_web.WebSceneHeader,
+    mut out_shadow_d3: [fletch_web.WebDraw3DExItem],
+    mut out_d3_ex: [fletch_web.WebDraw3DExItem],
+    mut out_inst: [fletch_web.WebInstance3D],
+    mut out_d2_ex: [fletch_web.WebDraw2DExItem],
+    mut out_rt_desc: [fletch_web.WebRtDesc],
+    mut out_postfx: [fletch_web.WebPostFxCmd],
+    mut out_env: fletch_web.WebEnvShadowUniforms,
+    mut out_sky: fletch_web.WebSkyboxUniforms,
+    mut out_ext_hdr: fletch_web.WebM15ExtHeader,
+    mut out_ext3d: fletch_web.WebExt3DUniforms,
+    mut out_c3d_descs: [fletch_web.WebShader3DDesc],
+    mut out_c3d_draws: [fletch_web.WebShader3DDraw],
+    mut out_c3d_src: [u8],
+    mut out_c2d_descs: [fletch_web.WebShader2DDesc],
+    mut out_c2d_draws: [fletch_web.WebShader2DDraw],
+    mut out_c2d_src: [u8],
+    mut out_v3_tangs: [f32],
+    mut out_mesh_tang_descs: [u32],
+    mut out_mesh_tangs: [f32],
+    mut out_tang_counts: [u32],
+) -> u32 {
+    if w == 0u32 || h == 0u32 || w > 16384u32 || h > 16384u32 { return 0u32 }
+    provide { fletch_web.GpuPassCanvas(w, h) } {
+        let t = tick.to_f32() * 0.12f32 + 1.25f32
+        let ld = math.Vec3.new(0.45f32, 0.72f32, 0.52f32).normalize_or_zero()
+        let sky = fletch.Skybox3D {
+            zenith: fletch.Rgba.rgb(8u8, 12u8, 34u8),
+            horizon: fletch.Rgba.rgb(22u8, 36u8, 68u8),
+            ground: fletch.Rgba.rgb(10u8, 12u8, 22u8),
+            sun_dir: ld,
+            ibl_strength: 0.35f32,
+            sun_glow: 0.2f32,
+            star_density: 0.75f32,
+            aurora_strength: 0.9f32,
+            aurora_color_a: fletch.Rgba.rgb(42u8, 255u8, 168u8),
+            aurora_color_b: fletch.Rgba.rgb(122u8, 108u8, 255u8),
+            time_sec: t,
+        }
+        let cam = fletch.Camera3D {
+            position: math.Vec3.new(0.0f32, 1.8f32, 6.2f32),
+            target: math.Vec3.new(0.0f32, 0.9f32, 0.0f32),
+            up: math.Vec3.Y,
+            fovy: 46.0f32,
+            projection: .Perspective,
+            z_near: 0.2f32,
+            z_far: 60.0f32,
+        }
+        let tang_wgsl = "fn shade_3d(wpos: vec3f, normal: vec3f, uv: vec2f, color: vec4f) -> vec4f {\n  let wt = vertex_tangent();\n  let bx = sin(uv.x * 25.13274) * 0.55;\n  let by = cos(uv.y * 25.13274) * 0.55;\n  let n = tangent_to_world(normalize(vec3f(bx, by, 1.0)));\n  let l = normalize(u3d.light_dir.xyz);\n  let diff = max(dot(n, l), 0.14);\n  let spec = pow(max(dot(n, normalize(l + normalize(u3d.camera_pos.xyz - wpos))), 0.0), 24.0) * 0.45;\n  let rim = abs(wt.w) * 0.0 + normal.y * 0.0;\n  let base = color.rgb * vec3f(0.85 + 0.15 * n.x, 0.72 + 0.2 * n.y, 0.6 + 0.25 * n.z);\n  return vec4f(clamp(base * diff + vec3f(spec + rim), vec3f(0.0), vec3f(1.0)), 1.0);\n}\n"
+        let post_wgsl = "struct Params {\n  tint: vec4f,\n}\n\nfn shade(uv: vec2f, px: vec2f) -> vec4f {\n  let k = px.x * 0.0;\n  let c = sample_tex(uv);\n  let d = sample_depth(uv);\n  let s = sample_shadow(uv);\n  let edge = clamp((1.0 - d) * 1.4, 0.0, 1.0);\n  let mixc = mix(c.rgb, params.tint.rgb * (0.4 + 0.6 * s), edge * 0.45 + k);\n  return vec4f(clamp(mixc, vec3f(0.0), vec3f(1.0)), 0.92);\n}\n"
+        let t_sh = try {
+            fletch.load_shader_3d_wgsl("m85_tang", tang_wgsl)?
+        } catch {
+            fletch.ShaderError.CompileFailed { .. } | fletch.ShaderError.InvalidShader | fletch.ShaderError.RenderFailed { .. } => return 0u32,
+        }
+        let p_sh = try {
+            fletch.load_shader_wgsl("m85_r503", post_wgsl)?
+        } catch {
+            fletch.ShaderError.CompileFailed { .. } | fletch.ShaderError.InvalidShader | fletch.ShaderError.RenderFailed { .. } => {
+                let _ = fletch.unload_shader_3d(t_sh)
+                return 0u32
+            }
+        }
+        let _ = fletch.set_shader_vec4(p_sh, "tint", math.Vec4.new(0.22f32, 0.92f32, 0.72f32, 1.0f32))
+        let hero_m = fletch.gen_mesh_sphere(1.05f32, 20u32, 16u32, fletch.Rgba.rgb(245u8, 178u8, 92u8))
+        hero_m.compute_tangents()
+        let plinth_m = fletch.gen_mesh_cube(3.2f32, 0.45f32, 3.2f32, fletch.Rgba.rgb(122u8, 134u8, 164u8))
+        plinth_m.compute_tangents()
+
+        let sh_cfg = fletch.ShadowConfig.ortho_for_light(ld, math.Vec3.ZERO, 6.0f32, 0.5f32, 16.0f32, 256u32, 0.008f32, 0.65f32)
+        fletch.begin_shadow_pass_3d(sh_cfg)
+        fletch.draw_mesh_3d(hero_m, math.Mat4.from_translation(math.Vec3.new(0.0f32, 1.15f32, 0.0f32)), fletch.TextureId.NONE, fletch.WHITE)
+        fletch.end_shadow_pass_3d()
+
+        let rt = fletch.load_render_texture_hdr(96u32, 72u32, 1u32)
+        fletch.begin_texture_mode(rt)
+        fletch.clear_background(fletch.Rgba.rgb(12u8, 18u8, 42u8))
+        fletch.begin_mode_3d(cam)
+        fletch.set_light_3d(fletch.DirLight { dir: ld, color: fletch.WHITE, ambient: 0.2f32, intensity: 1.1f32 })
+        fletch.draw_mesh_3d(plinth_m, math.Mat4.from_translation(math.Vec3.new(0.0f32, -0.25f32, 0.0f32)), fletch.TextureId.NONE, fletch.WHITE)
+        fletch.begin_shader_mode_3d(t_sh, t)
+        fletch.draw_mesh_3d(hero_m, math.Mat4.from_translation(math.Vec3.new(0.0f32, 1.15f32, 0.0f32)), fletch.TextureId.NONE, fletch.WHITE)
+        fletch.end_shader_mode_3d()
+        fletch.end_mode_3d()
+        fletch.end_texture_mode()
+
+        fletch.clear_background(fletch.Rgba.rgb(8u8, 12u8, 32u8))
+        fletch.begin_mode_3d(cam)
+        fletch.draw_skybox_3d(sky)
+        fletch.set_ibl_3d(sky)
+        fletch.set_light_3d(fletch.DirLight { dir: ld, color: fletch.WHITE, ambient: 0.18f32, intensity: 1.15f32 })
+        fletch.set_material_ext_3d(fletch.Material3DExt.ggx())
+        fletch.draw_mesh_3d(plinth_m, math.Mat4.from_translation(math.Vec3.new(0.0f32, -0.25f32, 0.0f32)), fletch.TextureId.NONE, fletch.WHITE)
+        fletch.begin_shader_mode_3d(t_sh, t)
+        fletch.draw_mesh_3d(hero_m, math.Mat4.from_translation(math.Vec3.new(0.0f32, 1.15f32, 0.0f32)), fletch.TextureId.NONE, fletch.WHITE)
+        fletch.end_shader_mode_3d()
+        fletch.end_mode_3d()
+        fletch.draw_shader_texture_depth(p_sh, rt.texture, rt.depth_texture, fletch.RectF.new(8.0f32, 8.0f32, 96.0f32, 72.0f32), t, 0.0f32)
+        fletch.draw_text("M85 SKY + TANG + R5-03", 10, h.to_i32() - 18, 8, fletch.RAYWHITE)
+
+        let ok_base = fletch_web.FrameControl.export_frame(
+            mut out_v3, mut out_i3, mut out_d3, mut out_u3,
+            mut out_v2, mut out_i2, mut out_d2, mut out_tex_desc, mut out_tex_px, mut out_hdr,
+        )
+        let ok_ext = fletch_web.FrameControl.export_m15_ext(
+            mut out_shadow_d3, mut out_d3_ex, mut out_inst, mut out_d2_ex,
+            mut out_rt_desc, mut out_postfx, mut out_env, mut out_sky, mut out_ext_hdr,
+        )
+        let ok_e3d = fletch_web.FrameControl.export_ext_3d(mut out_ext3d)
+        let ok_c3d = fletch_web.FrameControl.export_custom_shaders_3d(mut out_c3d_descs, mut out_c3d_draws, mut out_c3d_src)
+        let ok_c2d = fletch_web.FrameControl.export_custom_shaders_2d(mut out_c2d_descs, mut out_c2d_draws, mut out_c2d_src)
+        let ok_t = fletch_web.FrameControl.export_tangents_3d(mut out_v3_tangs, mut out_mesh_tang_descs, mut out_mesh_tangs, mut out_tang_counts)
+        let _ = fletch.unload_render_texture(rt)
+        let _ = fletch.unload_shader(p_sh)
+        let _ = fletch.unload_shader_3d(t_sh)
+        if ok_base == 1u32 && ok_ext == 1u32 && ok_e3d == 1u32 && ok_c3d == 1u32 && ok_c2d == 1u32 && ok_t == 1u32 { 1u32 } else { 0u32 }
+    }
+}

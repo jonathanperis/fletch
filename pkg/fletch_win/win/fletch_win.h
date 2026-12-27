@@ -122,9 +122,12 @@ FLETCH_WIN_SA(sizeof(FletchWinShader3DScene) == 480, shader3d_scene_480);
 typedef struct FletchWinSkyboxUniforms {
     float inv_vp[16];
     float cam_pos[4];
+    float fx_params[4];
+    float aurora_a[4];
+    float aurora_b[4];
 } FletchWinSkyboxUniforms;
 
-FLETCH_WIN_SA(sizeof(FletchWinSkyboxUniforms) == 80, skybox_u_80);
+FLETCH_WIN_SA(sizeof(FletchWinSkyboxUniforms) == 128, skybox_u_128);
 
 typedef struct FletchWinInstance3D {
     float model[16];
@@ -336,6 +339,8 @@ uint64_t fletch_win_mesh_create(
 );
 int32_t fletch_win_mesh_destroy(uint64_t handle, uint32_t slot, uint32_t gen);
 int32_t fletch_win_mesh_valid(uint64_t handle, uint32_t slot, uint32_t gen);
+void fletch_win_set_pending_tangents(uint64_t handle, const float *tangs, size_t float_count);
+int32_t fletch_win_mesh_set_tangents(uint64_t handle, uint32_t slot, uint32_t gen, const float *tangs, size_t float_count);
 int32_t fletch_win_submit_mesh_3d(
     uint64_t handle,
     uint32_t mesh_slot,

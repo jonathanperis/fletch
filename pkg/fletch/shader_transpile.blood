@@ -1177,6 +1177,74 @@ pub fn transpile_msl_to_glsl450(msl: str) -> str {
     out
 }
 
+/// Transpiles `pkg/shader` emitted MSL 3.x into WebGL2 GLSL ES 3.00 fragment source.
+pub fn transpile_msl_to_glsl_es300(msl: str) -> str {
+    let parts = extract_msl_parts(msl)
+    let params = parse_msl_params(msl)
+    let raw_body = parts.body
+    let tex_decl = "uniform sampler2D _src_tex;\nuniform sampler2D _depth_tex;\nuniform sampler2D _shadow_tex;\n"
+    if find_sample_tex_fn(raw_body) is .Some(tex_fn) {
+        if fn_def_span(raw_body, tex_fn) is .Some((_st, lp, rp, _ep)) {
+            let arg_name = first_param_name(raw_body[lp + 1u64..rp])
+            raw_body = replace_sample_tex_def(
+                raw_body,
+                tex_fn,
+                "static float4 $tex_fn(float2 $arg_name) { return texture(_src_tex, clamp($arg_name, float2(0.0f), float2(1.0f))); }",
+            )
+        }
+    }
+    if find_sample_depth_fn(raw_body) is .Some(depth_fn) {
+        if fn_def_span_typed(raw_body, "float", depth_fn) is .Some((_st, lp, rp, _ep)) {
+            let arg_name = first_param_name(raw_body[lp + 1u64..rp])
+            raw_body = replace_depth_fn_def(
+                raw_body,
+                depth_fn,
+                "static float $depth_fn(float2 $arg_name) { return texture(_depth_tex, clamp($arg_name, float2(0.0f), float2(1.0f))).r; }",
+            )
+        }
+    }
+    if find_sample_shadow_fn(raw_body) is .Some(shadow_fn) {
+        if fn_def_span_typed(raw_body, "float", shadow_fn) is .Some((_st, lp, rp, _ep)) {
+            let arg_name = first_param_name(raw_body[lp + 1u64..rp])
+            raw_body = replace_depth_fn_def(
+                raw_body,
+                shadow_fn,
+                "static float $shadow_fn(float2 $arg_name) { return texture(_shadow_tex, clamp($arg_name, float2(0.0f), float2(1.0f))).r; }",
+            )
+        }
+    }
+    let body = rewrite_tokens(rewrite_param_refs(rewrite_line_prefixes(raw_body, false)), false)
+    let call_args = "v_uv, v_uv * _f_ubo.resolution"
+    if parts.uses_frame { call_args.push(", _f_ubo") }
+    if parts.uses_params { call_args.push(", _p_ubo") }
+    if parts.uses_budget { call_args.push(", _b") }
+    let budget_init = if parts.uses_budget { "  uint _b = 0u;\n" } else { "" }
+
+    let out = "#version 300 es\nprecision highp float;\n"
+    out.push("struct Frame { vec2 resolution; float time; float dpr; vec2 pointer; float seed; float pad0; };\n")
+    out.push("layout(std140) uniform UFrame { Frame _f_ubo; };\n")
+    out.push("struct Params {\n")
+    if params.fields.len() == 0u64 {
+        out.push("  vec4 pad0;\n")
+    } else {
+        for i in 0..params.fields.len() {
+            let ty = glsl_type_name(params.fields[i].ty)
+            let name = params.fields[i].name.clone()
+            out.push("  $ty $name;\n")
+        }
+    }
+    out.push("};\nlayout(std140) uniform UParams { Params _p_ubo; };\n\n")
+    out.push(tex_decl)
+    out.push("in vec2 v_uv;\n")
+    out.push(GLSL_HELPERS)
+    out.push("\n")
+    out.push(body)
+    out.push("\nout vec4 o_col;\nvoid main() {\n")
+    out.push(budget_init)
+    out.push("  o_col = clamp(${parts.entry_call}($call_args), vec4(0.0), vec4(65504.0, 65504.0, 65504.0, 1.0));\n}\n")
+    out
+}
+
 /// Transpiles `pkg/shader` emitted MSL 3.x into D3D11 HLSL 5.0 (`vs_main` + `ps_main`).
 pub fn transpile_msl_to_hlsl50(msl: str) -> str {
     let parts = extract_msl_parts(msl)

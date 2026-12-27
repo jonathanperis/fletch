@@ -147,10 +147,14 @@ typedef struct FletchVkMeshSlot {
     VkDeviceMemory vmem;
     VkBuffer ibuf;
     VkDeviceMemory imem;
+    VkBuffer tbuf;
+    VkDeviceMemory tmem;
     size_t vbuf_cap;
     size_t ibuf_cap;
+    size_t tbuf_cap;
     uint32_t vert_count;
     uint32_t index_count;
+    uint32_t tang_count;
     uint32_t gen;
     uint32_t alive;
 } FletchVkMeshSlot;
@@ -211,6 +215,7 @@ typedef struct FletchVkShader3DSlot {
     VkShaderModule fs_mod;
     uint32_t gen;
     uint32_t alive;
+    uint32_t uses_tangent;
 } FletchVkShader3DSlot;
 
 typedef struct FletchVkDynPipeKey {
@@ -411,6 +416,18 @@ typedef struct FletchAndroidWindow {
     VkDeviceMemory vk_dyn_vb_mem;
     void *vk_dyn_vb_ptr;
     VkDeviceSize vk_dyn_vb_cap;
+    VkBuffer vk_dyn_tb;
+    VkDeviceMemory vk_dyn_tb_mem;
+    void *vk_dyn_tb_ptr;
+    VkDeviceSize vk_dyn_tb_cap;
+    VkBuffer vk_fb_tb;
+    VkDeviceMemory vk_fb_tb_mem;
+    void *vk_fb_tb_ptr;
+    VkDeviceSize vk_fb_tb_cap;
+    size_t vk_fb_tb_count;
+    float *vk_pending_tangs;
+    size_t vk_pending_tang_count;
+    size_t vk_pending_tang_cap;
     VkBuffer vk_dyn_ib;
     VkDeviceMemory vk_dyn_ib_mem;
     void *vk_dyn_ib_ptr;
@@ -1828,6 +1845,7 @@ static const char *const kFletchVkFsSkybox =
     "} env;\n"
     "layout(set=1, binding=3, std140) uniform SkyU {\n"
     "    vec4 ivp_x; vec4 ivp_y; vec4 ivp_z; vec4 ivp_w; vec4 cam_pos;\n"
+    "    vec4 fx_params; vec4 aurora_a; vec4 aurora_b;\n"
     "} su;\n"
     "layout(location=0) in vec2 v_ndc;\n"
     "layout(location=0) out vec4 o_col;\n"
@@ -1851,6 +1869,34 @@ static const char *const kFletchVkFsSkybox =
     "        col += vec3(1.0, 0.96, 0.85) * (g32 * sg);\n"
     "    }\n"
     "    float sky_max = (su.cam_pos.w > 1.5) ? 65504.0 : 1.0;\n"
+    "    float star_density = su.fx_params.x;\n"
+    "    float aurora_strength = su.fx_params.y;\n"
+    "    float t_sky = (isnan(su.fx_params.z) || isinf(su.fx_params.z)) ? 0.0 : su.fx_params.z;\n"
+    "    if (star_density > 0.0 && d.y > -0.05) {\n"
+    "        float sd = clamp(star_density, 0.0, 1.0);\n"
+    "        float ix = floor(d.x * 96.0), iy = floor(d.y * 96.0), iz = floor(d.z * 96.0);\n"
+    "        float sraw = sin(ix * 127.1 + iy * 311.7 + iz * 74.7) * 43758.5453;\n"
+    "        float h = sraw - floor(sraw);\n"
+    "        float thr = 1.0 - sd * 0.04;\n"
+    "        if (h > thr) {\n"
+    "            float tw = 0.65 + 0.35 * sin(t_sky * 2.5 + h * 120.0);\n"
+    "            float hf = clamp((d.y + 0.05) * 4.0, 0.0, 1.0);\n"
+    "            float sb = ((h - thr) / max(1.0 - thr, 0.0001)) * tw * hf * 1.4;\n"
+    "            col += vec3(sb, sb * 0.97, sb * 1.08);\n"
+    "        }\n"
+    "    }\n"
+    "    if (aurora_strength > 0.0 && d.y > 0.02) {\n"
+    "        float ast = max(aurora_strength, 0.0);\n"
+    "        float inv_y = 1.0 / max(d.y, 0.08);\n"
+    "        float px = d.x * inv_y, pz = d.z * inv_y;\n"
+    "        float w1 = sin(px * 1.4 + t_sky * 0.35 + sin(pz * 0.9 - t_sky * 0.2) * 1.2);\n"
+    "        float w2 = sin(pz * 1.8 - t_sky * 0.28 + cos(px * 1.1 + t_sky * 0.22) * 1.1);\n"
+    "        float bw = max(0.0, 0.5 + 0.5 * w1) * max(0.0, 0.5 + 0.5 * w2);\n"
+    "        float band = bw * bw * sqrt(bw);\n"
+    "        float env_a = clamp((d.y - 0.02) * 4.0, 0.0, 1.0) * clamp((1.0 - d.y) * 1.8, 0.0, 1.0);\n"
+    "        float mk = clamp(0.5 + 0.5 * sin(px * 0.8 + pz * 0.6 + t_sky * 0.18), 0.0, 1.0);\n"
+    "        col += mix(su.aurora_a.xyz, su.aurora_b.xyz, mk) * (band * env_a * ast);\n"
+    "    }\n"
     "    o_col = vec4(clamp(col, 0.0, sky_max), 1.0);\n"
     "}\n";
 
@@ -2376,7 +2422,7 @@ static VkRenderPass vk_create_shadow_rp(FletchAndroidWindow *win, int load_exist
     return rp;
 }
 
-static VkPipeline vk_create_pipeline_ex(
+static VkPipeline vk_create_pipeline_tang(
     FletchAndroidWindow *win,
     VkShaderModule vs,
     VkShaderModule fs,
@@ -2390,7 +2436,8 @@ static VkPipeline vk_create_pipeline_ex(
     VkBool32 depth_test,
     VkBool32 depth_write,
     VkCompareOp depth_cmp,
-    VkCullModeFlags cull_mode
+    VkCullModeFlags cull_mode,
+    int uses_tangent
 ) {
     VkPipelineShaderStageCreateInfo stages[2];
     uint32_t stage_count = 0u;
@@ -2408,27 +2455,28 @@ static VkPipeline vk_create_pipeline_ex(
             .pName = "main",
         };
     }
-    VkVertexInputBindingDescription bind = {
-        .binding = 0u,
-        .stride = is_3d ? (uint32_t)sizeof(FletchAndroidVertex3D) : (uint32_t)sizeof(FletchAndroidVertex2D),
-        .inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
+    VkVertexInputBindingDescription binds[2] = {
+        { .binding = 0u, .stride = is_3d ? (uint32_t)sizeof(FletchAndroidVertex3D) : (uint32_t)sizeof(FletchAndroidVertex2D), .inputRate = VK_VERTEX_INPUT_RATE_VERTEX },
+        { .binding = 1u, .stride = 16u, .inputRate = VK_VERTEX_INPUT_RATE_VERTEX },
     };
     VkVertexInputAttributeDescription attrs_2d[3] = {
         { .location = 0u, .binding = 0u, .format = VK_FORMAT_R32G32_SFLOAT, .offset = 0u },
         { .location = 1u, .binding = 0u, .format = VK_FORMAT_R32G32_SFLOAT, .offset = 8u },
         { .location = 2u, .binding = 0u, .format = VK_FORMAT_R8G8B8A8_UNORM, .offset = 16u },
     };
-    VkVertexInputAttributeDescription attrs_3d[4] = {
+    VkVertexInputAttributeDescription attrs_3d[5] = {
         { .location = 0u, .binding = 0u, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 0u },
         { .location = 1u, .binding = 0u, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 12u },
         { .location = 2u, .binding = 0u, .format = VK_FORMAT_R32G32_SFLOAT, .offset = 24u },
         { .location = 3u, .binding = 0u, .format = VK_FORMAT_R8G8B8A8_UNORM, .offset = 32u },
+        { .location = 9u, .binding = 1u, .format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = 0u },
     };
+    int with_t = (is_3d && !no_vertex && uses_tangent);
     VkPipelineVertexInputStateCreateInfo vi = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
-        .vertexBindingDescriptionCount = no_vertex ? 0u : 1u,
-        .pVertexBindingDescriptions = no_vertex ? NULL : &bind,
-        .vertexAttributeDescriptionCount = no_vertex ? 0u : (is_3d ? 4u : 3u),
+        .vertexBindingDescriptionCount = no_vertex ? 0u : (with_t ? 2u : 1u),
+        .pVertexBindingDescriptions = no_vertex ? NULL : binds,
+        .vertexAttributeDescriptionCount = no_vertex ? 0u : (is_3d ? (with_t ? 5u : 4u) : 3u),
         .pVertexAttributeDescriptions = no_vertex ? NULL : (is_3d ? attrs_3d : attrs_2d),
     };
     VkPipelineInputAssemblyStateCreateInfo ia = {
@@ -2490,6 +2538,25 @@ static VkPipeline vk_create_pipeline_ex(
     return pipe;
 }
 
+static VkPipeline vk_create_pipeline_ex(
+    FletchAndroidWindow *win,
+    VkShaderModule vs,
+    VkShaderModule fs,
+    int is_3d,
+    int no_vertex,
+    int has_color,
+    uint32_t blend_mode,
+    VkSampleCountFlagBits samples,
+    VkPipelineLayout layout,
+    VkRenderPass rp,
+    VkBool32 depth_test,
+    VkBool32 depth_write,
+    VkCompareOp depth_cmp,
+    VkCullModeFlags cull_mode
+) {
+    return vk_create_pipeline_tang(win, vs, fs, is_3d, no_vertex, has_color, blend_mode, samples, layout, rp, depth_test, depth_write, depth_cmp, cull_mode, 0);
+}
+
 static VkPipeline vk_create_pipeline(FletchAndroidWindow *win, VkShaderModule vs, VkShaderModule fs, int is_3d, uint32_t blend_mode) {
     return vk_create_pipeline_ex(
         win, vs, fs, is_3d, 0, 1, blend_mode, VK_SAMPLE_COUNT_1_BIT,
@@ -2533,12 +2600,14 @@ static VkPipeline vk_get_or_create_3d_pipe(
     }
     VkShaderModule vs = VK_NULL_HANDLE;
     VkShaderModule fs = VK_NULL_HANDLE;
+    int uses_tang = 0;
     if (use_c3d) {
         if ((size_t)sh_slot >= win->vk_sh3d_len) return VK_NULL_HANDLE;
         FletchVkShader3DSlot *cs = &win->vk_shaders_3d[sh_slot];
         if (!cs->alive || cs->gen != sh_gen) return VK_NULL_HANDLE;
         vs = has_inst ? cs->vsi_mod : cs->vs_mod;
         fs = cs->fs_mod;
+        uses_tang = cs->uses_tangent ? 1 : 0;
     } else {
         vs = has_inst ? win->vk_vs3i : win->vk_vs3;
         fs = win->vk_fs3;
@@ -2555,7 +2624,7 @@ static VkPipeline vk_get_or_create_3d_pipe(
     VkBool32 dw = key.depth_no_write ? VK_FALSE : VK_TRUE;
     VkCullModeFlags cm = (key.cull_mode == 1u) ? VK_CULL_MODE_BACK_BIT
         : (key.cull_mode == 2u) ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_NONE;
-    VkPipeline pipe = vk_create_pipeline_ex(win, vs, fs, 1, 0, 1, key.blend_mode, samples, win->vk_pipe_layout_3d, rp, VK_TRUE, dw, cmp, cm);
+    VkPipeline pipe = vk_create_pipeline_tang(win, vs, fs, 1, 0, 1, key.blend_mode, samples, win->vk_pipe_layout_3d, rp, VK_TRUE, dw, cmp, cm, uses_tang);
     if (pipe == VK_NULL_HANDLE) return VK_NULL_HANDLE;
     if (win->vk_dyn_pipes_len == win->vk_dyn_pipes_cap) {
         size_t nc = win->vk_dyn_pipes_cap == 0u ? 16u : win->vk_dyn_pipes_cap * 2u;
@@ -3302,6 +3371,8 @@ static void vk_destroy_renderer(FletchAndroidWindow *win) {
         for (size_t i = 0u; i < win->vk_mesh_len; i++) {
             if (win->vk_meshes[i].ibuf != VK_NULL_HANDLE) vkDestroyBuffer(win->vk_dev, win->vk_meshes[i].ibuf, NULL);
             if (win->vk_meshes[i].imem != VK_NULL_HANDLE) vkFreeMemory(win->vk_dev, win->vk_meshes[i].imem, NULL);
+            if (win->vk_meshes[i].tbuf != VK_NULL_HANDLE) vkDestroyBuffer(win->vk_dev, win->vk_meshes[i].tbuf, NULL);
+            if (win->vk_meshes[i].tmem != VK_NULL_HANDLE) vkFreeMemory(win->vk_dev, win->vk_meshes[i].tmem, NULL);
             if (win->vk_meshes[i].vbuf != VK_NULL_HANDLE) vkDestroyBuffer(win->vk_dev, win->vk_meshes[i].vbuf, NULL);
             if (win->vk_meshes[i].vmem != VK_NULL_HANDLE) vkFreeMemory(win->vk_dev, win->vk_meshes[i].vmem, NULL);
         }
@@ -3345,6 +3416,19 @@ static void vk_destroy_renderer(FletchAndroidWindow *win) {
     if (win->vk_dyn_vb != VK_NULL_HANDLE) { vkDestroyBuffer(win->vk_dev, win->vk_dyn_vb, NULL); win->vk_dyn_vb = VK_NULL_HANDLE; }
     if (win->vk_dyn_vb_mem != VK_NULL_HANDLE) { vkFreeMemory(win->vk_dev, win->vk_dyn_vb_mem, NULL); win->vk_dyn_vb_mem = VK_NULL_HANDLE; }
     win->vk_dyn_vb_cap = 0u;
+    if (win->vk_dyn_tb_ptr != NULL) { vkUnmapMemory(win->vk_dev, win->vk_dyn_tb_mem); win->vk_dyn_tb_ptr = NULL; }
+    if (win->vk_dyn_tb != VK_NULL_HANDLE) { vkDestroyBuffer(win->vk_dev, win->vk_dyn_tb, NULL); win->vk_dyn_tb = VK_NULL_HANDLE; }
+    if (win->vk_dyn_tb_mem != VK_NULL_HANDLE) { vkFreeMemory(win->vk_dev, win->vk_dyn_tb_mem, NULL); win->vk_dyn_tb_mem = VK_NULL_HANDLE; }
+    win->vk_dyn_tb_cap = 0u;
+    if (win->vk_fb_tb_ptr != NULL) { vkUnmapMemory(win->vk_dev, win->vk_fb_tb_mem); win->vk_fb_tb_ptr = NULL; }
+    if (win->vk_fb_tb != VK_NULL_HANDLE) { vkDestroyBuffer(win->vk_dev, win->vk_fb_tb, NULL); win->vk_fb_tb = VK_NULL_HANDLE; }
+    if (win->vk_fb_tb_mem != VK_NULL_HANDLE) { vkFreeMemory(win->vk_dev, win->vk_fb_tb_mem, NULL); win->vk_fb_tb_mem = VK_NULL_HANDLE; }
+    win->vk_fb_tb_cap = 0u;
+    win->vk_fb_tb_count = 0u;
+    free(win->vk_pending_tangs);
+    win->vk_pending_tangs = NULL;
+    win->vk_pending_tang_count = 0u;
+    win->vk_pending_tang_cap = 0u;
     if (win->vk_dummy_inst_buf != VK_NULL_HANDLE) { vkDestroyBuffer(win->vk_dev, win->vk_dummy_inst_buf, NULL); win->vk_dummy_inst_buf = VK_NULL_HANDLE; }
     if (win->vk_dummy_inst_mem != VK_NULL_HANDLE) { vkFreeMemory(win->vk_dev, win->vk_dummy_inst_mem, NULL); win->vk_dummy_inst_mem = VK_NULL_HANDLE; }
     if (win->vk_sky_ptr != NULL) { vkUnmapMemory(win->vk_dev, win->vk_sky_mem); win->vk_sky_ptr = NULL; }
@@ -4018,6 +4102,52 @@ static uint32_t vk_active_msaa(FletchAndroidWindow *win) {
     return 1u;
 }
 
+static int vk_bytes_contains(const uint8_t *hay, size_t hay_len, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (hay == NULL || nlen == 0u || hay_len < nlen) return 0;
+    for (size_t i = 0u; i + nlen <= hay_len; i++) {
+        if (hay[i] == (uint8_t)needle[0] && memcmp(hay + i, needle, nlen) == 0) return 1;
+    }
+    return 0;
+}
+
+static VkBuffer vk_resolve_tang_buf(
+    FletchAndroidWindow *win,
+    size_t vert_count,
+    int use_static,
+    VkBuffer static_tb,
+    uint32_t static_tang_count
+) {
+    if (vert_count == 0u) return VK_NULL_HANDLE;
+    if (use_static && static_tb != VK_NULL_HANDLE && (size_t)static_tang_count >= vert_count) {
+        return static_tb;
+    }
+    if (!use_static && win->vk_pending_tangs != NULL && win->vk_pending_tang_count >= vert_count &&
+        vert_count <= SIZE_MAX / (4u * sizeof(float))) {
+        size_t tbytes = vert_count * 4u * sizeof(float);
+        if (vk_ensure_dyn_buf(win, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, 4096u, (VkDeviceSize)tbytes,
+                &win->vk_dyn_tb, &win->vk_dyn_tb_mem, &win->vk_dyn_tb_ptr, &win->vk_dyn_tb_cap)) {
+            memcpy(win->vk_dyn_tb_ptr, win->vk_pending_tangs, tbytes);
+            return win->vk_dyn_tb;
+        }
+    }
+    if (win->vk_fb_tb != VK_NULL_HANDLE && win->vk_fb_tb_count >= vert_count) return win->vk_fb_tb;
+    size_t nc = vert_count < 64u ? 64u : vert_count;
+    if (nc > SIZE_MAX / (4u * sizeof(float))) return VK_NULL_HANDLE;
+    size_t nbytes = nc * 4u * sizeof(float);
+    if (!vk_ensure_dyn_buf(win, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, 4096u, (VkDeviceSize)nbytes,
+            &win->vk_fb_tb, &win->vk_fb_tb_mem, &win->vk_fb_tb_ptr, &win->vk_fb_tb_cap)) {
+        return VK_NULL_HANDLE;
+    }
+    size_t alloc_verts = (size_t)win->vk_fb_tb_cap / (4u * sizeof(float));
+    float *p = (float *)win->vk_fb_tb_ptr;
+    for (size_t i = 0u; i < alloc_verts; i++) {
+        p[i * 4u + 0u] = 1.0f; p[i * 4u + 1u] = 0.0f; p[i * 4u + 2u] = 0.0f; p[i * 4u + 3u] = 1.0f;
+    }
+    win->vk_fb_tb_count = alloc_verts;
+    return win->vk_fb_tb;
+}
+
 static int vk_submit_common(
     FletchAndroidWindow *win,
     int is_3d,
@@ -4031,9 +4161,12 @@ static int vk_submit_common(
     size_t instance_count,
     const FletchAndroidUniforms3D *uniforms,
     VkBuffer static_vb,
-    VkBuffer static_ib
+    VkBuffer static_ib,
+    VkBuffer static_tb,
+    uint32_t static_tang_count
 ) {
     int use_static = (static_vb != VK_NULL_HANDLE && static_ib != VK_NULL_HANDLE);
+    size_t draw_verts = (is_3d && sizeof(FletchAndroidVertex3D) > 0u) ? (vert_bytes / sizeof(FletchAndroidVertex3D)) : 0u;
     if (is_3d && win->vk_shadow_active && win->vk_shadow_fb != VK_NULL_HANDLE) {
         if ((!use_static && index_count > SIZE_MAX / sizeof(uint32_t)) || (instances != NULL && instance_count > SIZE_MAX / sizeof(FletchAndroidInstance3D))) return 0;
         if (vert_bytes == 0u || index_count == 0u) return 1;
@@ -4150,7 +4283,17 @@ static int vk_submit_common(
             VkDescriptorSet sets[2] = { win->vk_white.desc, win->vk_env_desc };
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, win->vk_pipe_layout_3d, 0u, 2u, sets, 0u, NULL);
             VkDeviceSize off = 0u;
-            vkCmdBindVertexBuffers(cb, 0u, 1u, &vb, &off);
+            if (use_c3d_sh && win->vk_shaders_3d[win->vk_c3d_slot].uses_tangent) {
+                VkBuffer tb = vk_resolve_tang_buf(win, draw_verts, use_static, static_tb, static_tang_count);
+                win->vk_pending_tang_count = 0u;
+                if (tb == VK_NULL_HANDLE) { vkCmdEndRenderPass(cb); (void)vk_end_once(win, cb); return 0; }
+                VkBuffer vbs[2] = { vb, tb };
+                VkDeviceSize offs[2] = { 0u, 0u };
+                vkCmdBindVertexBuffers(cb, 0u, 2u, vbs, offs);
+            } else {
+                win->vk_pending_tang_count = 0u;
+                vkCmdBindVertexBuffers(cb, 0u, 1u, &vb, &off);
+            }
             vkCmdBindIndexBuffer(cb, ib, 0u, VK_INDEX_TYPE_UINT32);
             uint32_t ic = has_inst ? (uint32_t)instance_count : 1u;
             for (size_t i = 0u; i < cmd_count; i++) {
@@ -4413,7 +4556,17 @@ static int vk_submit_common(
     float pc[2] = { (float)aw, (float)ah };
     vkCmdPushConstants(cb, play, VK_SHADER_STAGE_VERTEX_BIT, 0u, 8u, pc);
     VkDeviceSize off = 0u;
-    vkCmdBindVertexBuffers(cb, 0u, 1u, &vb, &off);
+    if (is_3d && use_c3d && win->vk_shaders_3d[win->vk_c3d_slot].uses_tangent) {
+        VkBuffer tb = vk_resolve_tang_buf(win, draw_verts, use_static, static_tb, static_tang_count);
+        win->vk_pending_tang_count = 0u;
+        if (tb == VK_NULL_HANDLE) { vkCmdEndRenderPass(cb); (void)vk_end_once(win, cb); return 0; }
+        VkBuffer vbs[2] = { vb, tb };
+        VkDeviceSize offs[2] = { 0u, 0u };
+        vkCmdBindVertexBuffers(cb, 0u, 2u, vbs, offs);
+    } else {
+        if (is_3d) win->vk_pending_tang_count = 0u;
+        vkCmdBindVertexBuffers(cb, 0u, 1u, &vb, &off);
+    }
     vkCmdBindIndexBuffer(cb, ib, 0u, VK_INDEX_TYPE_UINT32);
     if (is_3d) {
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, play, 1u, 1u, &win->vk_env_desc, 0u, NULL);
@@ -6085,7 +6238,7 @@ int32_t fletch_android_submit_batch(
 #if FLETCH_HAVE_VK_RENDER
     if (win->vk_ready) {
         if (vert_count > SIZE_MAX / sizeof(FletchAndroidVertex2D)) return 0;
-        return vk_submit_common(win, 0, verts, vert_count * sizeof(FletchAndroidVertex2D), indices, index_count, cmds, cmd_count, NULL, 0u, NULL, VK_NULL_HANDLE, VK_NULL_HANDLE);
+        return vk_submit_common(win, 0, verts, vert_count * sizeof(FletchAndroidVertex2D), indices, index_count, cmds, cmd_count, NULL, 0u, NULL, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, 0u);
     }
 #endif
     return 1;
@@ -6112,7 +6265,7 @@ int32_t fletch_android_submit_batch_3d(
 #if FLETCH_HAVE_VK_RENDER
     if (win->vk_ready) {
         if (vert_count > SIZE_MAX / sizeof(FletchAndroidVertex3D)) return 0;
-        return vk_submit_common(win, 1, verts, vert_count * sizeof(FletchAndroidVertex3D), indices, index_count, cmds, cmd_count, NULL, 0u, uniforms, VK_NULL_HANDLE, VK_NULL_HANDLE);
+        return vk_submit_common(win, 1, verts, vert_count * sizeof(FletchAndroidVertex3D), indices, index_count, cmds, cmd_count, NULL, 0u, uniforms, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, 0u);
     }
 #endif
     return 1;
@@ -6398,25 +6551,27 @@ uint64_t fletch_android_shader3d_create(
     }
     FletchVkShader3DSlot ns;
     memset(&ns, 0, sizeof(ns));
+    int uses_tang = vk_bytes_contains(vs_src, vs_len, "layout(location=9) in vec4 a_tang");
+    ns.uses_tangent = uses_tang ? 1u : 0u;
     int ok = 1;
-    ns.pipe_shadow = vk_create_pipeline_ex(win, m_vs, VK_NULL_HANDLE, 1, 0, 0, 0u, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_shadow_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE);
-    ns.pipe_shadow_inst = vk_create_pipeline_ex(win, m_vsi, VK_NULL_HANDLE, 1, 0, 0, 0u, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_shadow_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE);
+    ns.pipe_shadow = vk_create_pipeline_tang(win, m_vs, VK_NULL_HANDLE, 1, 0, 0, 0u, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_shadow_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang);
+    ns.pipe_shadow_inst = vk_create_pipeline_tang(win, m_vsi, VK_NULL_HANDLE, 1, 0, 0, 0u, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_shadow_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang);
     if (ns.pipe_shadow == VK_NULL_HANDLE || ns.pipe_shadow_inst == VK_NULL_HANDLE) ok = 0;
     for (uint32_t b = 0u; b < 4u && ok; b++) {
-        ns.pipes[b] = vk_create_pipeline_ex(win, m_vs, m_fs, 1, 0, 1, b, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE);
-        ns.pipes_inst[b] = vk_create_pipeline_ex(win, m_vsi, m_fs, 1, 0, 1, b, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE);
+        ns.pipes[b] = vk_create_pipeline_tang(win, m_vs, m_fs, 1, 0, 1, b, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang);
+        ns.pipes_inst[b] = vk_create_pipeline_tang(win, m_vsi, m_fs, 1, 0, 1, b, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang);
         if (ns.pipes[b] == VK_NULL_HANDLE || ns.pipes_inst[b] == VK_NULL_HANDLE) ok = 0;
         if (ok && win->vk_msaa_max > VK_SAMPLE_COUNT_1_BIT && win->vk_rp_msaa_load != VK_NULL_HANDLE) {
-            ns.pipes_msaa[b] = vk_create_pipeline_ex(win, m_vs, m_fs, 1, 0, 1, b, win->vk_msaa_max, win->vk_pipe_layout_3d, win->vk_rp_msaa_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE);
-            ns.pipes_inst_msaa[b] = vk_create_pipeline_ex(win, m_vsi, m_fs, 1, 0, 1, b, win->vk_msaa_max, win->vk_pipe_layout_3d, win->vk_rp_msaa_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE);
+            ns.pipes_msaa[b] = vk_create_pipeline_tang(win, m_vs, m_fs, 1, 0, 1, b, win->vk_msaa_max, win->vk_pipe_layout_3d, win->vk_rp_msaa_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang);
+            ns.pipes_inst_msaa[b] = vk_create_pipeline_tang(win, m_vsi, m_fs, 1, 0, 1, b, win->vk_msaa_max, win->vk_pipe_layout_3d, win->vk_rp_msaa_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang);
         }
         if (ok && win->vk_hdr_ok && win->vk_rp_hdr_load != VK_NULL_HANDLE) {
-            ns.pipes_hdr[b] = vk_create_pipeline_ex(win, m_vs, m_fs, 1, 0, 1, b, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_hdr_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE);
-            ns.pipes_inst_hdr[b] = vk_create_pipeline_ex(win, m_vsi, m_fs, 1, 0, 1, b, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_hdr_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE);
+            ns.pipes_hdr[b] = vk_create_pipeline_tang(win, m_vs, m_fs, 1, 0, 1, b, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_hdr_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang);
+            ns.pipes_inst_hdr[b] = vk_create_pipeline_tang(win, m_vsi, m_fs, 1, 0, 1, b, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_hdr_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang);
             if (ns.pipes_hdr[b] == VK_NULL_HANDLE || ns.pipes_inst_hdr[b] == VK_NULL_HANDLE) ok = 0;
             if (ok && win->vk_msaa_max > VK_SAMPLE_COUNT_1_BIT && win->vk_rp_hdr_msaa_load != VK_NULL_HANDLE) {
-                ns.pipes_msaa_hdr[b] = vk_create_pipeline_ex(win, m_vs, m_fs, 1, 0, 1, b, win->vk_msaa_max, win->vk_pipe_layout_3d, win->vk_rp_hdr_msaa_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE);
-                ns.pipes_inst_msaa_hdr[b] = vk_create_pipeline_ex(win, m_vsi, m_fs, 1, 0, 1, b, win->vk_msaa_max, win->vk_pipe_layout_3d, win->vk_rp_hdr_msaa_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE);
+                ns.pipes_msaa_hdr[b] = vk_create_pipeline_tang(win, m_vs, m_fs, 1, 0, 1, b, win->vk_msaa_max, win->vk_pipe_layout_3d, win->vk_rp_hdr_msaa_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang);
+                ns.pipes_inst_msaa_hdr[b] = vk_create_pipeline_tang(win, m_vsi, m_fs, 1, 0, 1, b, win->vk_msaa_max, win->vk_pipe_layout_3d, win->vk_rp_hdr_msaa_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang);
             }
         }
     }
@@ -6728,7 +6883,7 @@ int32_t fletch_android_submit_batch_3d_inst(
 #if FLETCH_HAVE_VK_RENDER
     if (win->vk_ready) {
         if (vert_count > SIZE_MAX / sizeof(FletchAndroidVertex3D)) return 0;
-        return vk_submit_common(win, 1, verts, vert_count * sizeof(FletchAndroidVertex3D), indices, index_count, cmds, cmd_count, instances, instance_count, uniforms, VK_NULL_HANDLE, VK_NULL_HANDLE);
+        return vk_submit_common(win, 1, verts, vert_count * sizeof(FletchAndroidVertex3D), indices, index_count, cmds, cmd_count, instances, instance_count, uniforms, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, 0u);
     }
 #endif
     return 1;
@@ -6922,6 +7077,10 @@ int32_t fletch_android_mesh_update(
     }
     ms->vbuf = vbuf; ms->vmem = vmem; ms->vbuf_cap = vcap;
     ms->ibuf = ibuf; ms->imem = imem; ms->ibuf_cap = icap;
+    if (ms->tbuf != VK_NULL_HANDLE) { vkDestroyBuffer(win->vk_dev, ms->tbuf, NULL); ms->tbuf = VK_NULL_HANDLE; }
+    if (ms->tmem != VK_NULL_HANDLE) { vkFreeMemory(win->vk_dev, ms->tmem, NULL); ms->tmem = VK_NULL_HANDLE; }
+    ms->tbuf_cap = 0u;
+    ms->tang_count = 0u;
     ms->vert_count = (uint32_t)vert_count;
     ms->index_count = (uint32_t)index_count;
     return 1;
@@ -6948,12 +7107,16 @@ int32_t fletch_android_mesh_destroy(uint64_t handle, uint32_t slot, uint32_t gen
     }
     if (ms->ibuf != VK_NULL_HANDLE) { vkDestroyBuffer(win->vk_dev, ms->ibuf, NULL); ms->ibuf = VK_NULL_HANDLE; }
     if (ms->imem != VK_NULL_HANDLE) { vkFreeMemory(win->vk_dev, ms->imem, NULL); ms->imem = VK_NULL_HANDLE; }
+    if (ms->tbuf != VK_NULL_HANDLE) { vkDestroyBuffer(win->vk_dev, ms->tbuf, NULL); ms->tbuf = VK_NULL_HANDLE; }
+    if (ms->tmem != VK_NULL_HANDLE) { vkFreeMemory(win->vk_dev, ms->tmem, NULL); ms->tmem = VK_NULL_HANDLE; }
     if (ms->vbuf != VK_NULL_HANDLE) { vkDestroyBuffer(win->vk_dev, ms->vbuf, NULL); ms->vbuf = VK_NULL_HANDLE; }
     if (ms->vmem != VK_NULL_HANDLE) { vkFreeMemory(win->vk_dev, ms->vmem, NULL); ms->vmem = VK_NULL_HANDLE; }
     ms->vert_count = 0u;
     ms->index_count = 0u;
+    ms->tang_count = 0u;
     ms->vbuf_cap = 0u;
     ms->ibuf_cap = 0u;
+    ms->tbuf_cap = 0u;
     ms->alive = 0u;
     ms->gen = (ms->gen == 0xFFFFFFFFu) ? 1u : (ms->gen + 1u);
     if (win->vk_mesh_free_len == win->vk_mesh_free_cap) {
@@ -6986,6 +7149,66 @@ int32_t fletch_android_mesh_valid(uint64_t handle, uint32_t slot, uint32_t gen) 
 #endif
 }
 
+void fletch_android_set_pending_tangents(uint64_t handle, const float *tangs, size_t float_count) {
+#if FLETCH_HAVE_VK_RENDER
+    if (handle == 0u) return;
+    FletchAndroidWindow *win = (FletchAndroidWindow *)(uintptr_t)handle;
+    if (tangs == NULL || float_count < 4u) {
+        win->vk_pending_tang_count = 0u;
+        return;
+    }
+    size_t vcount = float_count / 4u;
+    size_t nfloats = vcount * 4u;
+    if (nfloats > SIZE_MAX / sizeof(float)) return;
+    if (nfloats > win->vk_pending_tang_cap) {
+        float *nf = realloc(win->vk_pending_tangs, nfloats * sizeof(float));
+        if (nf == NULL) { win->vk_pending_tang_count = 0u; return; }
+        win->vk_pending_tangs = nf;
+        win->vk_pending_tang_cap = nfloats;
+    }
+    memcpy(win->vk_pending_tangs, tangs, nfloats * sizeof(float));
+    win->vk_pending_tang_count = vcount;
+#else
+    (void)handle; (void)tangs; (void)float_count;
+#endif
+}
+
+int32_t fletch_android_mesh_set_tangents(uint64_t handle, uint32_t slot, uint32_t gen, const float *tangs, size_t float_count) {
+#if FLETCH_HAVE_VK_RENDER
+    if (handle == 0u || gen == 0u) return 0;
+    FletchAndroidWindow *win = (FletchAndroidWindow *)(uintptr_t)handle;
+    if (!win->vk_ready || win->vk_lost || slot >= win->vk_mesh_len) return 0;
+    FletchVkMeshSlot *ms = &win->vk_meshes[slot];
+    if (!ms->alive || ms->gen != gen) return 0;
+    VkResult wr = vkDeviceWaitIdle(win->vk_dev);
+    if (wr != VK_SUCCESS) return 0;
+    if (tangs == NULL || float_count < 4u) {
+        if (ms->tbuf != VK_NULL_HANDLE) { vkDestroyBuffer(win->vk_dev, ms->tbuf, NULL); ms->tbuf = VK_NULL_HANDLE; }
+        if (ms->tmem != VK_NULL_HANDLE) { vkFreeMemory(win->vk_dev, ms->tmem, NULL); ms->tmem = VK_NULL_HANDLE; }
+        ms->tbuf_cap = 0u;
+        ms->tang_count = 0u;
+        return 1;
+    }
+    size_t vcount = float_count / 4u;
+    if (vcount > SIZE_MAX / (4u * sizeof(float))) return 0;
+    size_t tbytes = vcount * 4u * sizeof(float);
+    VkBuffer tb = VK_NULL_HANDLE;
+    VkDeviceMemory tm = VK_NULL_HANDLE;
+    void *ptr = NULL;
+    VkDeviceSize cap = 0u;
+    if (!vk_ensure_dyn_buf(win, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, tbytes, (VkDeviceSize)tbytes, &tb, &tm, &ptr, &cap)) return 0;
+    memcpy(ptr, tangs, tbytes);
+    vkUnmapMemory(win->vk_dev, tm);
+    if (ms->tbuf != VK_NULL_HANDLE) vkDestroyBuffer(win->vk_dev, ms->tbuf, NULL);
+    if (ms->tmem != VK_NULL_HANDLE) vkFreeMemory(win->vk_dev, ms->tmem, NULL);
+    ms->tbuf = tb; ms->tmem = tm; ms->tbuf_cap = (size_t)cap; ms->tang_count = (uint32_t)vcount;
+    return 1;
+#else
+    (void)handle; (void)slot; (void)gen; (void)tangs; (void)float_count;
+    return 0;
+#endif
+}
+
 int32_t fletch_android_submit_mesh_3d(
     uint64_t handle,
     uint32_t mesh_slot,
@@ -7006,7 +7229,7 @@ int32_t fletch_android_submit_mesh_3d(
     FletchVkMeshSlot *ms = &win->vk_meshes[mesh_slot];
     if (!ms->alive || ms->gen != mesh_gen || ms->vbuf == VK_NULL_HANDLE || ms->ibuf == VK_NULL_HANDLE) return 1;
     FletchAndroidDrawCmd cmd = { 0u, ms->index_count, tex_slot, tex_gen };
-    return vk_submit_common(win, 1, NULL, (size_t)ms->vert_count * sizeof(FletchAndroidVertex3D), NULL, ms->index_count, &cmd, 1u, instances, instance_count, uniforms, ms->vbuf, ms->ibuf);
+    return vk_submit_common(win, 1, NULL, (size_t)ms->vert_count * sizeof(FletchAndroidVertex3D), NULL, ms->index_count, &cmd, 1u, instances, instance_count, uniforms, ms->vbuf, ms->ibuf, ms->tbuf, ms->tang_count);
 #else
     (void)handle; (void)mesh_slot; (void)mesh_gen; (void)tex_slot; (void)tex_gen; (void)instances; (void)instance_count; (void)uniforms;
     return 0;
