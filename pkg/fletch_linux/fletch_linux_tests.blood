@@ -1307,3 +1307,71 @@ test "M85A Linux Vulkan F0-tinted Fresnel IBL and set_env_map_3d parity" {
         assert (ve.r.to_i32() - se.r.to_i32()).abs() <= 6
     }
 }
+
+test "M85B Vulkan vec4 tangents, skybox starfield/aurora, and custom sky_shader dome" {
+    let cam = fletch.Camera3D {
+        position: math.Vec3.new(0.0f32, 0.5f32, 4.0f32),
+        target: math.Vec3.ZERO,
+        up: math.Vec3.Y,
+        fovy: 50.0f32,
+        projection: .Perspective,
+        z_near: 0.1f32,
+        z_far: 50.0f32,
+    }
+    let sphere = fletch.gen_mesh_sphere(1.0f32, 16u32, 12u32, fletch.Rgba.rgb(220u8, 180u8, 120u8))
+    sphere.compute_tangents()
+    let tang_src = "fn shade_3d(wpos: vec3f, normal: vec3f, uv: vec2f, color: vec4f) -> vec4f {\n  let wt = vertex_tangent();\n  let n = tangent_to_world(normalize(vec3f(0.6, 0.0, 0.8)));\n  let k = (wpos.x + normal.x + uv.x + color.r + abs(wt.w)) * 0.0;\n  return vec4f(clamp(n * 0.5 + vec3f(0.5) + vec3f(k), vec3f(0.0), vec3f(1.0)), 1.0);\n}\n"
+    let sky_src = "fn shade_3d(wpos: vec3f, normal: vec3f, uv: vec2f, color: vec4f) -> vec4f {\n  let k = (wpos.x + normal.x + uv.x + color.r) * 0.0;\n  return vec4f(0.15 + k, 0.72, 0.55, 1.0);\n}\n"
+    let sky_fx = fletch.Skybox3D {
+        zenith: fletch.Rgba.rgb(8u8, 12u8, 36u8),
+        horizon: fletch.Rgba.rgb(24u8, 38u8, 72u8),
+        ground: fletch.Rgba.rgb(10u8, 12u8, 24u8),
+        sun_dir: math.Vec3.Y,
+        ibl_strength: 0.0f32,
+        sun_glow: 0.0f32,
+        star_density: 0.85f32,
+        aurora_strength: 0.9f32,
+        aurora_color_a: fletch.Rgba.rgb(40u8, 255u8, 160u8),
+        aurora_color_b: fletch.Rgba.rgb(120u8, 90u8, 255u8),
+        time_sec: 1.5f32,
+    }
+    let (vk_on, img_tang, img_fx, img_dome) = provide { LinuxSys, fletch_linux.Offscreen(48u32, 48u32) } {
+        let on = fletch_linux.OffscreenControl.vulkan_is_active()
+        let tsh = fletch.load_shader_3d_wgsl("m85b_vk_tang", tang_src)?
+        let ssh = fletch.load_shader_3d_wgsl("m85b_vk_sky", sky_src)?
+        fletch.clear_background(fletch.BLACK)
+        fletch.begin_mode_3d(cam)
+        fletch.begin_shader_mode_3d(tsh, 0.0f32)
+        fletch.draw_mesh_3d(sphere, math.Mat4.IDENTITY, fletch.TextureId.NONE, fletch.WHITE)
+        fletch.end_shader_mode_3d()
+        fletch.end_mode_3d()
+        let it = fletch_linux.OffscreenControl.snapshot_image()
+
+        fletch.clear_background(fletch.BLACK)
+        fletch.begin_mode_3d(cam)
+        fletch.draw_skybox_3d(sky_fx)
+        fletch.end_mode_3d()
+        let ifx = fletch_linux.OffscreenControl.snapshot_image()
+
+        let sky_custom = sky_fx
+        sky_custom.sky_shader = ssh
+        fletch.clear_background(fletch.BLACK)
+        fletch.begin_mode_3d(cam)
+        fletch.draw_skybox_3d(sky_custom)
+        fletch.end_mode_3d()
+        let id = fletch_linux.OffscreenControl.snapshot_image()
+
+        let _ = fletch.unload_shader_3d(ssh)
+        let _ = fletch.unload_shader_3d(tsh)
+        assert !fletch_linux.OffscreenControl.last_frame_failed()
+        (on, it, ifx, id)
+    }
+    if vk_on {
+        let pt = fletch.image_get_pixel(img_tang, 24u32, 24u32)
+        assert pt.r < 90u8 && pt.g > 100u8 && pt.b > 180u8
+        let pf = fletch.image_get_pixel(img_fx, 24u32, 8u32)
+        assert pf.g > 15u8 || pf.b > 35u8
+        let pd = fletch.image_get_pixel(img_dome, 24u32, 8u32)
+        assert pd.g > 140u8 && pd.b > 100u8 && pd.r < 90u8
+    }
+}

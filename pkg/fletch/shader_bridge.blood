@@ -205,6 +205,39 @@ pub fn ShaderSlotMap.emit_hlsl50_source(mut m: ShaderSlotMap, id: ShaderId) -> s
     transpile_msl_to_hlsl50(raw)
 }
 
+/// Lazily type-checks and transpiles GLSL ES 3.00 for WebGL2 (caching raw MSL on the slot).
+pub fn ShaderSlotMap.emit_glsl_es300_source(mut m: ShaderSlotMap, id: ShaderId) -> str fails { ShaderError } {
+    let raw = shader_raw_msl_mut(mut m, id)?
+    transpile_msl_to_glsl_es300(raw)
+}
+
+/// Emits a complete WebGPU WGSL fullscreen-quad shader module for custom 2D/PostFX `ShaderId` draws.
+pub fn ShaderSlotMap.emit_wgsl_2d_source(mut m: ShaderSlotMap, id: ShaderId) -> str fails { ShaderError } {
+    if !m.is_valid(id) { fail ShaderError.InvalidShader }
+    let idx = id.id.to_u64()
+    let has_params = m.slots[idx].vals.len() > 0u64
+    let out = shader.WGSL_HOST.clone()
+    out.push(shader.WGSL_PRELUDE)
+    out.push("@group(0) @binding(2) var _src_tex: texture_2d<f32>;\n")
+    out.push("@group(0) @binding(3) var _src_samp: sampler;\n")
+    out.push("@group(0) @binding(4) var _depth_tex: texture_depth_2d;\n")
+    out.push("@group(0) @binding(5) var _shadow_tex: texture_depth_2d;\n")
+    out.push("fn sample_tex(uv: vec2f) -> vec4f {\n  return textureSampleLevel(_src_tex, _src_samp, clamp(uv, vec2f(0.0), vec2f(1.0)), 0.0);\n}\n")
+    out.push("fn sample_depth(uv: vec2f) -> f32 {\n  let dim = textureDimensions(_depth_tex, 0);\n  let c = clamp(uv, vec2f(0.0), vec2f(1.0));\n  let ix = min(u32(c.x * f32(dim.x)), max(dim.x, 1u) - 1u);\n  let iy = min(u32(c.y * f32(dim.y)), max(dim.y, 1u) - 1u);\n  return textureLoad(_depth_tex, vec2i(i32(ix), i32(iy)), 0);\n}\n")
+    out.push("fn sample_shadow(uv: vec2f) -> f32 {\n  let dim = textureDimensions(_shadow_tex, 0);\n  let c = clamp(uv, vec2f(0.0), vec2f(1.0));\n  let ix = min(u32(c.x * f32(dim.x)), max(dim.x, 1u) - 1u);\n  let iy = min(u32(c.y * f32(dim.y)), max(dim.y, 1u) - 1u);\n  return textureLoad(_shadow_tex, vec2i(i32(ix), i32(iy)), 0);\n}\n")
+    if !has_params && !m.slots[idx].wgsl_source.contains("struct Params") {
+        out.push("struct Params {\n  pad0: vec4f,\n}\n")
+    }
+    out.push(m.slots[idx].wgsl_source.clone())
+    if !m.slots[idx].wgsl_source.contains("var<uniform> params") {
+        out.push("\n@group(0) @binding(1) var<uniform> params: Params;\n")
+    }
+    out.push("\nstruct C2dVary {\n  @builtin(position) pos: vec4f,\n  @location(0) uv: vec2f,\n}\n")
+    out.push("@vertex fn vs_c2d(@location(0) p: vec2f, @location(1) uv: vec2f) -> C2dVary {\n  var o: C2dVary; o.pos = vec4f(p, 0.0, 1.0); o.uv = uv; return o;\n}\n")
+    out.push("@fragment fn fs_c2d(in: C2dVary) -> @location(0) vec4f {\n  return clamp(shade(in.uv, in.uv * frame.resolution), vec4f(0.0), vec4f(65504.0, 65504.0, 65504.0, 1.0));\n}\n")
+    out
+}
+
 pub fn ShaderSlotMap.msl_source(m: ShaderSlotMap, id: ShaderId) -> Option<str> {
     let raw = shader_raw_msl(m, id)?
     let idx = id.id.to_u64()

@@ -111,9 +111,12 @@ _Static_assert(sizeof(FletchAndroidShader3DScene) == 480, "FletchAndroidShader3D
 typedef struct FletchAndroidSkyboxUniforms {
     float inv_vp[16];
     float cam_pos[4];
+    float fx_params[4];
+    float aurora_a[4];
+    float aurora_b[4];
 } FletchAndroidSkyboxUniforms;
 
-_Static_assert(sizeof(FletchAndroidSkyboxUniforms) == 80, "FletchAndroidSkyboxUniforms must be 80 bytes");
+_Static_assert(sizeof(FletchAndroidSkyboxUniforms) == 128, "FletchAndroidSkyboxUniforms must be 128 bytes");
 
 typedef struct FletchAndroidInstance3D {
     float model[16];
@@ -337,6 +340,8 @@ int32_t fletch_android_mesh_update(
 );
 int32_t fletch_android_mesh_destroy(uint64_t handle, uint32_t slot, uint32_t gen);
 int32_t fletch_android_mesh_valid(uint64_t handle, uint32_t slot, uint32_t gen);
+void fletch_android_set_pending_tangents(uint64_t handle, const float *tangs, size_t float_count);
+int32_t fletch_android_mesh_set_tangents(uint64_t handle, uint32_t slot, uint32_t gen, const float *tangs, size_t float_count);
 int32_t fletch_android_submit_mesh_3d(
     uint64_t handle,
     uint32_t mesh_slot,

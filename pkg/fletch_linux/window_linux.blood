@@ -17,6 +17,7 @@ pub struct LinuxContext {
     pub shaders_3d: fletch.Shader3DSlotMap
     pub active_shader_3d: fletch.Shader3DId = fletch.Shader3DId.NONE
     pub active_shader_3d_time: f32 = 0.0f32
+    pub render_state_3d: fletch.RenderState3D = fletch.RenderState3D.default()
     pub postfx_cache: [fletch.ShaderId; 15]
     pub shadow_cfg: fletch.ShadowConfig
     pub csm_cfg: fletch.CsmShadowConfig
@@ -414,6 +415,15 @@ pub fn LinuxContext.set_env_map_3d(mut ctx: LinuxContext, tex: fletch.TextureId)
     }
 }
 
+priv fn pack_tangents_f32(tangs: [math.Vec4]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(tangs.len() * 4u64)
+    for i in 0..tangs.len() {
+        let t = tangs[i]
+        out.push(t.x); out.push(t.y); out.push(t.z); out.push(t.w)
+    }
+    out
+}
+
 pub fn LinuxContext.draw_skybox_3d(mut ctx: LinuxContext, sky: fletch.Skybox3D) needs { LinuxSys } {
     if ctx.frame_failed || ctx.shadow_failed { return }
     ctx.flush_3d()
@@ -423,6 +433,24 @@ pub fn LinuxContext.draw_skybox_3d(mut ctx: LinuxContext, sky: fletch.Skybox3D) 
         return
     }
     let .Some(cam) = ctx.batch3d.camera else { return }
+    if !sky.sky_shader.is_none() && ctx.shaders_3d.is_valid(sky.sky_shader) {
+        let saved_rs = ctx.render_state_3d
+        let saved_sh = ctx.active_shader_3d
+        let saved_t = ctx.active_shader_3d_time
+        let s = std.f32.max(cam.z_far * 0.85f32, 10.0f32)
+        let dome = fletch.gen_sky_dome_mesh(16u32, 32u32)
+        let xf = math.Mat4.from_scale_rotation_translation(math.Vec3.new(s, s, s), math.Quat.IDENTITY, cam.position)
+        let insts: [fletch.Instance3D; 1] = [fletch.Instance3D.from_transform(xf, fletch.WHITE)]
+        ctx.begin_render_state_3d(fletch.RenderState3D { depth_test: .LessEqual, depth_write: false, cull_mode: .None })
+        ctx.active_shader_3d = sky.sky_shader
+        ctx.active_shader_3d_time = sky.time_sec
+        ctx.draw_mesh_instanced_3d(dome, insts, fletch.TextureId.NONE)
+        ctx.flush_3d()
+        ctx.active_shader_3d = saved_sh
+        ctx.active_shader_3d_time = saved_t
+        ctx.begin_render_state_3d(saved_rs)
+        return
+    }
     let sz = ctx.active_size()
     if sz.0 == 0u32 || sz.1 == 0u32 { return }
     let .Some(inv_vp) = cam.view_projection(sz.0.to_f32() / sz.1.to_f32()).try_inverse() else { return }
@@ -432,6 +460,9 @@ pub fn LinuxContext.draw_skybox_3d(mut ctx: LinuxContext, sky: fletch.Skybox3D) 
         inv_vp_z: [inv_vp.z_axis.x, inv_vp.z_axis.y, inv_vp.z_axis.z, inv_vp.z_axis.w],
         inv_vp_w: [inv_vp.w_axis.x, inv_vp.w_axis.y, inv_vp.w_axis.z, inv_vp.w_axis.w],
         cam_pos: [cam.position.x, cam.position.y, cam.position.z, 1.0f32],
+        fx_params: [sky.star_density, sky.aurora_strength, sky.time_sec, 0.0f32],
+        aurora_a: [sky.aurora_color_a.r.to_f32() / 255.0f32, sky.aurora_color_a.g.to_f32() / 255.0f32, sky.aurora_color_a.b.to_f32() / 255.0f32, 1.0f32],
+        aurora_b: [sky.aurora_color_b.r.to_f32() / 255.0f32, sky.aurora_color_b.g.to_f32() / 255.0f32, sky.aurora_color_b.b.to_f32() / 255.0f32, 1.0f32],
     }
     let env = pack_linux_env(ctx.shadow_cfg, sky, true, ctx.batch3d.pbr_maps.occlusion_strength)
     if LinuxSys.draw_skybox_3d(ctx.handle, sky_u, env) == 0 {
@@ -526,6 +557,10 @@ pub fn LinuxContext.draw_mesh_instanced_3d(
         tex_slot: texture.id,
         tex_gen: texture.gen,
     }]
+    if !ctx.active_shader_3d.is_none() && ctx.shaders_3d.uses_tangent(ctx.active_shader_3d) && mesh.tangents.len() == mesh.vertices.len() && mesh.tangents.len() > 0u64 {
+        let tf = pack_tangents_f32(mesh.tangents)
+        LinuxSys.set_pending_tangents(ctx.handle, tf)
+    }
     if LinuxSys.submit_batch_3d_inst(ctx.handle, ctx.v3_scratch, mesh.indices, cmds, instances, u) == 0 {
         ctx.frame_failed = true
     }
@@ -553,6 +588,10 @@ pub fn LinuxContext.load_mesh_gpu(mut ctx: LinuxContext, mesh: fletch.Mesh3D) ->
     let slot = (packed & 0xFFFFFFFFu64).to_u32()
     let gen = (packed >> 32u64).to_u32()
     if gen == 0u32 { return fletch.GpuMeshId.NONE }
+    if mesh.tangents.len() == mesh.vertices.len() && mesh.tangents.len() > 0u64 {
+        let tf = pack_tangents_f32(mesh.tangents)
+        let _ = LinuxSys.mesh_set_tangents(ctx.handle, slot, gen, tf)
+    }
     fletch.GpuMeshId {
         id: slot,
         gen,
@@ -580,11 +619,17 @@ pub fn LinuxContext.update_mesh_gpu(mut ctx: LinuxContext, id: fletch.GpuMeshId,
             rgba: pack_rgba_u32(v.color),
         })
     }
-    LinuxSys.mesh_update(ctx.handle, id.id, id.gen, ctx.v3_scratch, mesh.indices) != 0
+    let ok = LinuxSys.mesh_update(ctx.handle, id.id, id.gen, ctx.v3_scratch, mesh.indices) != 0
+    if ok && mesh.tangents.len() == mesh.vertices.len() && mesh.tangents.len() > 0u64 {
+        let tf = pack_tangents_f32(mesh.tangents)
+        let _ = LinuxSys.mesh_set_tangents(ctx.handle, id.id, id.gen, tf)
+    }
+    ok
 }
 
 pub fn LinuxContext.begin_render_state_3d(mut ctx: LinuxContext, rs: fletch.RenderState3D) needs { LinuxSys } {
     ctx.flush_3d()
+    ctx.render_state_3d = rs
     if ctx.handle != 0u64 {
         LinuxSys.set_render_state_3d(ctx.handle, rs.depth_test.code(), if rs.depth_write { 1u32 } else { 0u32 }, rs.cull_mode.code())
     }
@@ -592,6 +637,7 @@ pub fn LinuxContext.begin_render_state_3d(mut ctx: LinuxContext, rs: fletch.Rend
 
 pub fn LinuxContext.end_render_state_3d(mut ctx: LinuxContext) needs { LinuxSys } {
     ctx.flush_3d()
+    ctx.render_state_3d = fletch.RenderState3D.default()
     if ctx.handle != 0u64 {
         LinuxSys.set_render_state_3d(ctx.handle, 0u32, 1u32, 0u32)
     }
@@ -819,6 +865,10 @@ pub fn LinuxContext.flush_3d(mut ctx: LinuxContext) needs { LinuxSys } {
         l3_dir_range: pack_linux_light_dir_range(l3),
         l3_color_int: pack_linux_light_color_int(l3),
         l3_cone: [l3.inner_cos, l3.outer_cos, live_maps.sanitized_occlusion(), 0.0f32],
+    }
+    if !ctx.active_shader_3d.is_none() && ctx.shaders_3d.uses_tangent(ctx.active_shader_3d) && ctx.batch3d.tangents.len() == ctx.batch3d.vertices.len() && ctx.batch3d.tangents.len() > 0u64 {
+        let tf = pack_tangents_f32(ctx.batch3d.tangents)
+        LinuxSys.set_pending_tangents(ctx.handle, tf)
     }
     if LinuxSys.submit_batch_3d(ctx.handle, ctx.v3_scratch, ctx.batch3d.indices, ctx.cmd_scratch, u) == 0 {
         ctx.frame_failed = true
@@ -1606,6 +1656,7 @@ pub layer fletch_linux.Offscreen(width: u32, height: u32): fletch.Draw, fletch.D
         Shared.with_mutex(state) { mut ctx =>
             ctx.flush_3d()
             ctx.active_shader_3d = fletch.Shader3DId.NONE
+            ctx.render_state_3d = fletch.RenderState3D.default()
             ctx.batch3d.set_material_maps(fletch.PbrMaterialMaps.default())
             ctx.batch3d.set_material_ext(fletch.Material3DExt.default())
             ctx.batch3d.set_material(fletch.Material3D.default())
@@ -1992,6 +2043,7 @@ pub layer fletch_linux.Window(title: str, width: u32, height: u32): fletch.Draw,
         Shared.with_mutex(state) { mut ctx =>
             ctx.flush_3d()
             ctx.active_shader_3d = fletch.Shader3DId.NONE
+            ctx.render_state_3d = fletch.RenderState3D.default()
             ctx.batch3d.set_material_maps(fletch.PbrMaterialMaps.default())
             ctx.batch3d.set_material_ext(fletch.Material3DExt.default())
             ctx.batch3d.set_material(fletch.Material3D.default())
