@@ -100,7 +100,7 @@ export const WASM_METRICS = {
 
 export const SITE_META = {
   name: 'Fletch',
-  version: 'v0.1.0-beta.6',
+  version: 'v0.1.0-beta.7',
   bloodVersion: '0.0.22',
   repoUrl: 'https://github.com/jonathanperis/fletch',
   releasesUrl: 'https://github.com/jonathanperis/fletch/releases',
@@ -110,7 +110,7 @@ export const SITE_META = {
   authorGithub: 'https://github.com/jonathanperis',
   bmcUrl: 'https://buymeacoffee.com/jonathanperis',
   pixKey: '19362f78-50ac-49fc-ad02-a67527d15e5a',
-  testCount: 288,
+  testCount: 289,
   propertyCount: 66,
   proofCount: 67,
   workloadCount: 44,
@@ -589,7 +589,7 @@ export const WASM_DEMOS: WasmDemo[] = [
     title: 'Collision Arena — Flagship Physics & CCD',
     sizeLabel: WASM_METRICS.arenaKb,
     bytes: fmtBytes(arenaBytes),
-    summary: '4 live interactive collision scenarios in pure Blood: supersonic bullet CCD waking sleeping stone towers, ghost-edge TriMesh ramp + capsule mover, 8-wide SIMD convex hull SAT avalanche, and humanoid ragdoll + wrecking ball + XPBD cloth banner — rendered with HDR SSAO, volumetric mist, Dual-Kawase bloom, and AgX.',
+    summary: '4 live interactive collision scenarios in pure Blood: supersonic bullet CCD waking sleeping obsidian-slate stone towers, ghost-edge TriMesh ramp + capsule mover, 8-wide SIMD convex hull SAT avalanche, and humanoid ragdoll + wrecking ball + persistent XPBD cloth banner under northern lights — rendered in HDR SSAO, volumetric mist, Dual-Kawase bloom, and AgX.',
     controls: '1–4 scenario · Space fire · V inspector · P pause · T slow-mo · R reset · Drag orbit',
     poster: '/posters/collision-arena.png',
     wasm: '/wasm/collision_arena_web.wasm',
@@ -619,7 +619,7 @@ export const WASM_DEMOS: WasmDemo[] = [
     title: 'Terra Bot — 3D Sandbox',
     sizeLabel: WASM_METRICS.terraKb,
     bytes: fmtBytes(wasmSizes.terra),
-    summary: 'Highland heightfield terrain, armored multi-part hex-bot with 4-leg two-bone IK gait and FABRIK arm, twin-wing recon drones, 3D rigid bodies + joints, alpine pines, shockwave impulse, Physics/IK Inspector, and HDR SSAO + Mist + Bloom + AgX.',
+    summary: 'Alpine heightfield terrain under a cobalt Swiss sky and pointed mountain ring, armored multi-part hex-bot with 4-leg two-bone IK gait and FABRIK arm, twin-wing recon drones, 5-tier pines, 3D rigid bodies + joints, shockwave impulse, Physics/IK Inspector, and HDR SSAO + Mist + Bloom + AgX.',
     controls: 'WASD move · Q/E turn · Space shockwave · C cam · H shadows · V inspector · Drag orbit',
     poster: '/posters/terra-bot.png',
     wasm: '/wasm/terra_bot_web.wasm',
@@ -649,7 +649,7 @@ export const WASM_DEMOS: WasmDemo[] = [
     title: 'Nebula Drift — Canyon Flyer',
     sizeLabel: WASM_METRICS.nebulaKb,
     bytes: fmtBytes(wasmSizes.nebula),
-    summary: 'Sculpted V-shaped cosmic canyon with sedimentary crystal veins, multi-part delta starfighter with glowing twin thruster trails, metallic gold portals, hardware starfield + dual-curtain aurora Skybox3D in HDR Bloom + AgX, swept collision corridor overlay, and live stereo DSP audio.',
+    summary: 'Sculpted V-shaped tectonic basalt canyon, multi-part delta starfighter with glowing twin thruster trails, gold portals and deep ruby hazard orbs, hardware starfield + dual-curtain aurora Skybox3D in HDR Bloom + AgX, swept collision corridor overlay, and live stereo DSP audio.',
     controls: 'WASD/Arrows steer · Space boost · C cam · F DSP · V corridor · R reset',
     poster: '/posters/nebula-drift.png',
     wasm: '/wasm/nebula_drift_web.wasm',
@@ -677,7 +677,7 @@ export const WASM_DEMOS: WasmDemo[] = [
     title: 'PBR & Shader Diorama',
     sizeLabel: WASM_METRICS.m15Kb,
     bytes: fmtBytes(wasmSizes.m15),
-    summary: 'Carved travertine temple island above animated Shader3D water, rotating clearcoat golden astrolabe reflecting equirectangular sky IBL, tangent-space normal-mapped monoliths, 2-cascade CSM soft shadows, 8 local accent lights, Golden Hour / Aurora Night toggle, and CollisionWorld3D debug overlay.',
+    summary: 'Carved travertine and veined Roman marble temple island above animated Gerstner Shader3D water, celestial astrolabe lanterns and rotating clearcoat golden orrery reflecting equirectangular sky IBL, tangent-space normal-mapped monoliths, 2-cascade CSM soft shadows, 8 local accent lights, Golden Hour / Aurora Night toggle, and CollisionWorld3D debug overlay.',
     controls: 'L golden/aurora · V colliders · R reset · Drag orbit · Scroll zoom',
     poster: '/posters/pbr-diorama.png',
     wasm: '/wasm/fletch_web.wasm',
@@ -699,12 +699,12 @@ export const WASM_DEMOS: WasmDemo[] = [
 ];
 
 export const DOCS_NAV: DocNavEntry[] = [
-  { slug: '', title: 'Getting Started', section: 'Start', order: 1, shortDesc: 'Install Blood 0.0.22, add v0.1.0-beta.6, run tests, and render your first headless or native frame.' },
+  { slug: '', title: 'Getting Started', section: 'Start', order: 1, shortDesc: 'Install Blood 0.0.22, add v0.1.0-beta.7, run tests, and render your first headless or native frame.' },
   { slug: 'architecture', title: 'Architecture & Effects', section: 'Start', order: 2, shortDesc: 'caps: [] core boundary, service/layer/provide, generational handles, and 400B PBR ABI.' },
   { slug: 'rendering', title: 'Rendering & Shaders', section: 'Core Engine', order: 3, shortDesc: '2D batcher, SIMD software rasterizer, Path2D analytic vector paths, retained GpuMeshId, sRGB/Linear color, RenderState3D, custom 3D WGSL shaders, HDR RGBA16F & Depth32F, GGX/clearcoat/SSS PBR, fog, CSM/PCSS, 16 lights, 15 PostFX passes, KTX2/meshopt, Studio UI kit, models, LOD, and TTF/OTF/TTC fonts.' },
   { slug: 'simulation', title: 'Simulation & Physics', section: 'Core Engine', order: 4, shortDesc: 'FixedStepLoop, world_synergy unified step_with_collision, CollisionWorld2D/3D, PhysicsWorld2D/3D (GJK+EPA), Ragdoll3D, Cloth3D & IK.' },
   { slug: 'world-ai', title: 'World, Terrain & AI', section: 'Core Engine', order: 5, shortDesc: 'TerrainField DDA, decals, prop scatter, TileMap2D, GridAStar, FlowField2D, NavMesh3D & Bvh3D.' },
   { slug: 'audio-input', title: 'Audio, Input & Replays', section: 'Core Engine', order: 6, shortDesc: 'WAV/QOA/FLAC/Ogg/MP3 codecs, SIMD mixer, sub-buses, ducking, loop crossfade, 3D spatial audio, zero-alloc DSP, 82 keys, MouseCursor, async FileDialog, Clipboard/Shell/drops/IME, gestures, and FRPL replays.' },
   { slug: 'backends', title: 'Backends & Wasm32', section: 'Platform & Proof', order: 7, shortDesc: '7 hardware targets, OS platform layers, GpuPassCanvas/GpuPassCanvasLite, AudioWorklet, and zero-import Wasm32 ThinLTO builds.' },
-  { slug: 'verification', title: 'Verification & Benchmarks', section: 'Platform & Proof', order: 8, shortDesc: '67/67 proved kernels, 66 std.Tape properties, macOS + Linux ASan suites, and v0.1.0-beta.6 benchmarks.' },
+  { slug: 'verification', title: 'Verification & Benchmarks', section: 'Platform & Proof', order: 8, shortDesc: '67/67 proved kernels, 66 std.Tape properties, macOS + Linux ASan suites, and v0.1.0-beta.7 benchmarks.' },
 ];
