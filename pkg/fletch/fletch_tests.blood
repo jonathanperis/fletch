@@ -17948,6 +17948,77 @@ test "M91C zero-alloc hot paths: PhysicsWorld2D.step, PhysicsSnapshot2D capture/
     assert cs.pos.is_finite()
 }
 
+test "M91C PR #14 Bugbot regressions: CharacterState2D resting ground and Broadphase2D awake pairs" {
+    // 1. Idle resting character with snap_distance == 0 stays grounded for 20 consecutive frames.
+    let cw = CollisionWorld2D.new(16u64)
+    let _ = cw.spawn(Collider2DDef.static_box(math.Vec2.new(0.0f32, 1.0f32), 20.0f32, 1.0f32))
+    cw.sync_broadphase()
+    let cfg = CharacterConfig2D.default()
+    cfg.snap_distance = 0.0f32
+    let qf = QueryFilter2D.default()
+    let dt = 1.0f32 / 60.0f32
+    let st = CharacterState2D.at(math.Vec2.new(0.0f32, -0.85f32))
+    for _f in 0..10u64 { st.step(cfg, CharacterInput2D.IDLE, cw, qf, dt) }
+    assert st.grounded
+    for _f in 0..20u64 {
+        st.step(cfg, CharacterInput2D.IDLE, cw, qf, dt)
+        assert st.grounded
+    }
+
+    // 2. Broadphase2D.query_awake_pairs mid-body truncation rollback (mi > 0) loses zero pairs.
+    let bp = Broadphase2D.new(16u64)
+    for i in 0..5u32 {
+        bp.update_body(i, BP2D_TREE_DYNAMIC, 0.0f32, 0.0f32, 2.0f32, 2.0f32, 0.0f32, 0.0f32, true)
+    }
+    let oa: Vec<u32> = Vec.with_capacity(64u64)
+    let ob: Vec<u32> = Vec.with_capacity(64u64)
+    let seen: [bool; 25] = [false; 25]
+    let n1 = bp.query_awake_pairs(mut oa, mut ob, 5u64)
+    assert n1 == 4u64
+    for k in 0..n1 {
+        let a = oa[k].to_u64(); let b = ob[k].to_u64()
+        assert a < b && a < 5u64 && b < 5u64
+        seen[a * 5u64 + b] = true
+    }
+    assert bp.moved_bodies.len() == 4u64
+    let n2 = bp.query_awake_pairs(mut oa, mut ob, 64u64)
+    assert n2 >= 6u64
+    for k in 0..n2 {
+        let a = oa[k].to_u64(); let b = ob[k].to_u64()
+        assert a < b && a < 5u64 && b < 5u64
+        seen[a * 5u64 + b] = true
+    }
+    assert bp.moved_bodies.len() == 0u64
+    for a in 0..5u64 {
+        for b in (a + 1u64)..5u64 {
+            assert seen[a * 5u64 + b]
+        }
+    }
+
+    // 3. Moved kinematic emits (kinematic, static) and (kinematic, kinematic); moved static emits (static, kinematic) without static-static.
+    let bp_ks = Broadphase2D.new(16u64)
+    bp_ks.update_body(0u32, BP2D_TREE_STATIC, 0.0f32, 0.0f32, 2.0f32, 2.0f32, 0.0f32, 0.0f32, true)
+    bp_ks.update_body(1u32, BP2D_TREE_KINEMATIC, 0.0f32, 0.0f32, 2.0f32, 2.0f32, 0.0f32, 0.0f32, true)
+    let _ = bp_ks.query_awake_pairs(mut oa, mut ob, 64u64)
+    bp_ks.update_body(2u32, BP2D_TREE_KINEMATIC, 0.1f32, 0.1f32, 2.1f32, 2.1f32, 0.0f32, 0.0f32, true)
+    let nk = bp_ks.query_awake_pairs(mut oa, mut ob, 64u64)
+    assert nk == 2u64
+    let saw_02 = false; let saw_12 = false
+    for k in 0..nk {
+        if oa[k] == 0u32 && ob[k] == 2u32 { saw_02 = true }
+        if oa[k] == 1u32 && ob[k] == 2u32 { saw_12 = true }
+    }
+    assert saw_02 && saw_12
+
+    let bp_sk = Broadphase2D.new(16u64)
+    bp_sk.update_body(1u32, BP2D_TREE_KINEMATIC, 0.0f32, 0.0f32, 2.0f32, 2.0f32, 0.0f32, 0.0f32, true)
+    bp_sk.update_body(2u32, BP2D_TREE_STATIC, 0.0f32, 0.0f32, 2.0f32, 2.0f32, 0.0f32, 0.0f32, true)
+    let _ = bp_sk.query_awake_pairs(mut oa, mut ob, 64u64)
+    bp_sk.update_body(0u32, BP2D_TREE_STATIC, 0.1f32, 0.1f32, 2.1f32, 2.1f32, 0.0f32, 0.0f32, true)
+    let ns = bp_sk.query_awake_pairs(mut oa, mut ob, 64u64)
+    assert ns == 1u64 && oa[0u64] == 0u32 && ob[0u64] == 1u32
+}
+
 test "property: M91A 3-DOF PhysicsWorld2D, DynamicBvh2D, and QuadBvh2D stay finite, bounded, and match brute force" (seed: u64, mut random: std.Tape) {
     let _seed = seed
     let db = DynamicBvh2D.new(32u64)
