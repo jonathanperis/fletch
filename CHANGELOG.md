@@ -44,7 +44,7 @@ blood pkg fetch
 - Standalone `--prove`: **`67/67`** kernels at `0 checked`.
 - Super Mango Whimsy real-asset `round4_probe`: **`9/9` passed** (`0` lint findings).
 - Deterministic `hello_frame.main`: `fnv1a=14484642444526898942`.
-- Wasm32 `--release --opt z`: `collision_arena_web` **`695,342 B`**, `terra_bot_web` **`607,436 B`**, `nebula_drift_web` **`299,112 B`**, `fletch_web` **`1,359,768 B`** (`0` imports, `sleepAfter30=4/21`, `texBytes=0` & `env_slot>0` cached check, `stable30=ok`, `helpers=ok`).
+- Wasm32 `--release --opt z`: `collision_arena_web` **`695,351 B`**, `terra_bot_web` **`607,435 B`**, `nebula_drift_web` **`299,111 B`**, `fletch_web` **`1,359,776 B`** (`0` imports, `sleepAfter30=4/21`, `texBytes=0` & `env_slot>0` cached check, `stable30=ok`, `helpers=ok`).
 - Mac Mini hardware Metal Chrome 159 CDP (`1280×720`): **`24/24` passed** (`0` console/WebGPU/AudioWorklet errors).
 
 ## [0.1.0-beta.7] - 2026-12-27

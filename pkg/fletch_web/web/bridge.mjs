@@ -7825,6 +7825,7 @@ export async function mountShowcaseWeb({
   let rafId = 0;
   let disposed = false;
   let texWarm = false;
+  let lastEnvMode = -1;
   let smoothWasmMs = 0;
 
   const onKeyDown = (ev) => {
@@ -7849,6 +7850,8 @@ export async function mountShowcaseWeb({
     lastTs = ts;
     simTime += dt;
     if (autoOrbit) yaw += dt * 0.16;
+    const envMode = flags & 1;
+    if (envMode !== lastEnvMode) texWarm = false;
     const callFlags = ((flags & 0x7FFFFFFF) | (texWarm ? 0x80000000 : 0)) >>> 0;
     const wt0 = performance.now();
     const ok = e.fletch_web_build_showcase_frame(
@@ -7888,6 +7891,7 @@ export async function mountShowcaseWeb({
         const wt = performance.now() - wt0;
         smoothWasmMs = smoothWasmMs === 0 ? wt : smoothWasmMs * 0.8 + wt * 0.2;
         texWarm = true;
+        lastEnvMode = envMode;
         if (onFrame) onFrame({ ...out.d, wasmMs: smoothWasmMs });
       }
     }
