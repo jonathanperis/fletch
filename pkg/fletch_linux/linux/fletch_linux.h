@@ -393,6 +393,7 @@ int32_t fletch_linux_shell_open_url(const char *url);
 int32_t fletch_linux_app_data_dir(const char *app_name, uint8_t *out_utf8, size_t cap);
 int32_t fletch_linux_poll_dropped_file(uint64_t handle, uint8_t *out_utf8, size_t cap);
 int32_t fletch_linux_get_ime_preedit(uint64_t handle, uint8_t *out_utf8, size_t cap, uint32_t *cursor_out, size_t cursor_out_len);
+void fletch_linux_set_env_map_3d(uint64_t handle, uint32_t slot, uint32_t gen);
 
 #ifdef __cplusplus
 }

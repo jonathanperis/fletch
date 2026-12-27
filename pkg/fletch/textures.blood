@@ -382,6 +382,77 @@ pub fn TextureSlotMap.sample_rgba_f32(m: TextureSlotMap, id: TextureId, u: f32, 
     (c.r.to_f32() / 255.0f32, c.g.to_f32() / 255.0f32, c.b.to_f32() / 255.0f32, c.a.to_f32() / 255.0f32)
 }
 
+/// Bilinearly samples an equirectangular environment texture (wrap-U, clamp-V), returning linear RGB.
+pub fn TextureSlotMap.sample_equirect_f32(m: TextureSlotMap, id: TextureId, u: f32, v: f32) -> (f32, f32, f32) {
+    if !m.is_valid(id) { return (0.0f32, 0.0f32, 0.0f32) }
+    let idx = id.id.to_u64()
+    let w = id.width
+    let h = id.height
+    if w == 0u32 || h == 0u32 { return (0.0f32, 0.0f32, 0.0f32) }
+    let cu = u - std.f32.floor(u)
+    let cv = std.f32.clamp(v, 0.0f32, 1.0f32)
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    let wu = w.to_u64()
+    let fx = cu * w.to_f32() - 0.5f32
+    let fy = cv * h.to_f32() - 0.5f32
+    let x0i = std.f32.floor(fx).to_i64()
+    let y0i = std.f32.floor(fy).to_i64()
+    let tx_f = fx - x0i.to_f32()
+    let ty_f = fy - y0i.to_f32()
+    let x0 = (((x0i % wi) + wi) % wi).to_u64()
+    let x1 = ((((x0i + 1i64) % wi) + wi) % wi).to_u64()
+    let y0 = std.num.clamp(y0i, 0i64, hi - 1i64).to_u64()
+    let y1 = std.num.clamp(y0i + 1i64, 0i64, hi - 1i64).to_u64()
+    let w00 = (1.0f32 - tx_f) * (1.0f32 - ty_f)
+    let w10 = tx_f * (1.0f32 - ty_f)
+    let w01 = (1.0f32 - tx_f) * ty_f
+    let w11 = tx_f * ty_f
+    if m.slots[idx].hdr_pixels.len() >= wu * h.to_u64() * 4u64 {
+        let b00 = (y0 * wu + x0) * 4u64
+        let b10 = (y0 * wu + x1) * 4u64
+        let b01 = (y1 * wu + x0) * 4u64
+        let b11 = (y1 * wu + x1) * 4u64
+        return (
+            m.slots[idx].hdr_pixels[b00] * w00 + m.slots[idx].hdr_pixels[b10] * w10 + m.slots[idx].hdr_pixels[b01] * w01 + m.slots[idx].hdr_pixels[b11] * w11,
+            m.slots[idx].hdr_pixels[b00 + 1u64] * w00 + m.slots[idx].hdr_pixels[b10 + 1u64] * w10 + m.slots[idx].hdr_pixels[b01 + 1u64] * w01 + m.slots[idx].hdr_pixels[b11 + 1u64] * w11,
+            m.slots[idx].hdr_pixels[b00 + 2u64] * w00 + m.slots[idx].hdr_pixels[b10 + 2u64] * w10 + m.slots[idx].hdr_pixels[b01 + 2u64] * w01 + m.slots[idx].hdr_pixels[b11 + 2u64] * w11,
+        )
+    }
+    let .Some(img) = m.slots[idx].img else { return (0.0f32, 0.0f32, 0.0f32) }
+    if img.pixels.len() < wu * h.to_u64() * 4u64 { return (0.0f32, 0.0f32, 0.0f32) }
+    let inv = 1.0f32 / 255.0f32
+    let is_srgb = m.slots[idx].color_space == .Srgb
+    let b00 = (y0 * wu + x0) * 4u64
+    let b10 = (y0 * wu + x1) * 4u64
+    let b01 = (y1 * wu + x0) * 4u64
+    let b11 = (y1 * wu + x1) * 4u64
+    let c00r = img.pixels[b00].to_f32() * inv
+    let c10r = img.pixels[b10].to_f32() * inv
+    let c01r = img.pixels[b01].to_f32() * inv
+    let c11r = img.pixels[b11].to_f32() * inv
+    let c00g = img.pixels[b00 + 1u64].to_f32() * inv
+    let c10g = img.pixels[b10 + 1u64].to_f32() * inv
+    let c01g = img.pixels[b01 + 1u64].to_f32() * inv
+    let c11g = img.pixels[b11 + 1u64].to_f32() * inv
+    let c00b = img.pixels[b00 + 2u64].to_f32() * inv
+    let c10b = img.pixels[b10 + 2u64].to_f32() * inv
+    let c01b = img.pixels[b01 + 2u64].to_f32() * inv
+    let c11b = img.pixels[b11 + 2u64].to_f32() * inv
+    if is_srgb {
+        return (
+            srgb_to_linear_f32(c00r) * w00 + srgb_to_linear_f32(c10r) * w10 + srgb_to_linear_f32(c01r) * w01 + srgb_to_linear_f32(c11r) * w11,
+            srgb_to_linear_f32(c00g) * w00 + srgb_to_linear_f32(c10g) * w10 + srgb_to_linear_f32(c01g) * w01 + srgb_to_linear_f32(c11g) * w11,
+            srgb_to_linear_f32(c00b) * w00 + srgb_to_linear_f32(c10b) * w10 + srgb_to_linear_f32(c01b) * w01 + srgb_to_linear_f32(c11b) * w11,
+        )
+    }
+    (
+        c00r * w00 + c10r * w10 + c01r * w01 + c11r * w11,
+        c00g * w00 + c10g * w10 + c01g * w01 + c11g * w11,
+        c00b * w00 + c10b * w10 + c01b * w01 + c11b * w11,
+    )
+}
+
 /// Samples a `Depth32F` texture (nearest clamped in `[0, 1]`), returning `1.0` when absent or invalid.
 pub fn TextureSlotMap.sample_depth_f32(m: TextureSlotMap, id: TextureId, u: f32, v: f32) -> f32 {
     if id.is_none() || !m.is_valid(id) { return 1.0f32 }

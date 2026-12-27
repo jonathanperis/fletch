@@ -1650,6 +1650,16 @@ struct Vary3D {
 @group(1) @binding(5) var samp_norm: sampler;
 @group(1) @binding(6) var samp_mr: sampler;
 @group(1) @binding(7) var samp_em: sampler;
+@group(1) @binding(8) var env_tex: texture_2d<f32>;
+@group(1) @binding(9) var samp_env: sampler;
+fn sample_env_equirect(dir: vec3f, max_rgb: f32) -> vec3f {
+  let dl = length(dir);
+  let d = select(vec3f(0.0, 1.0, 0.0), dir / dl, dl > 1e-8);
+  var u = atan2(d.z, d.x) * 0.15915494 + 0.5;
+  u = u - floor(u);
+  let v = acos(clamp(d.y, -1.0, 1.0)) * 0.31830989;
+  return clamp(textureSampleLevel(env_tex, samp_env, vec2f(u, v), 0.0).xyz, vec3f(0.0), vec3f(max_rgb));
+}
 struct Ext3D {
   pbr_ext: vec4f,
   sss_color_wrap: vec4f,
@@ -2053,12 +2063,24 @@ fn shade_3d_vert(wpos: vec3f, n: vec3f, uv: vec2f, vcol: vec4f) -> Vary3D {
     }
     let hdr_max_p = select(1.0, 65504.0, u3.l3_cone.w > 0.5);
     if (env.sky_zenith.w > 0.5 && env.sky_horizon.w > 0.0) {
-      let hemi = eval_sky_rgb(nn, env, hdr_max_p);
+      let use_env_t = env.sky_zenith.w > 1.5;
+      let hemi = select(eval_sky_rgb(nn, env, hdr_max_p), sample_env_equirect(nn, hdr_max_p), use_env_t);
       let refl = nn * (2.0 * dot(nn, vdir)) - vdir;
-      let env_s = eval_sky_rgb(refl, env, hdr_max_p);
-      let cc_boost = select(0.0, ext.pbr_ext.y * (1.0 - ext.pbr_ext.z) * 0.5, ext.pbr_ext.y > 0.0);
-      let sw = (0.25 + 0.75 * eff_metal) * sm + cc_boost;
-      lit_pbr += (base_rgb * hemi * 0.5 * ao + env_s * sw) * env.sky_horizon.w;
+      let env_s = select(eval_sky_rgb(refl, env, hdr_max_p), sample_env_equirect(refl, hdr_max_p), use_env_t);
+      if (ggx_on) {
+        let ndv_i = max(dot(nn, vdir), 0.001);
+        let f0_d = 0.04 * clamp(ext.extra_meta.y, 0.0, 2.0);
+        let f0 = mix(vec3f(f0_d), base_rgb, eff_metal);
+        let om_v = 1.0 - ndv_i; let om_v2 = om_v * om_v; let sch_v = om_v2 * om_v2 * om_v;
+        let f_ibl = f0 + (max(vec3f(sm), f0) - f0) * sch_v;
+        let kd_ibl = (vec3f(1.0) - f_ibl) * (1.0 - eff_metal);
+        let cc_ibl = select(0.0, ext.pbr_ext.y * (1.0 - clamp(ext.pbr_ext.z, 0.04, 1.0)) * (0.04 + 0.96 * sch_v) * 0.5, ext.pbr_ext.y > 0.0);
+        lit_pbr += (base_rgb * kd_ibl * hemi * 0.5 * ao + env_s * (f_ibl * (0.15 + 0.85 * sm * sm) + vec3f(cc_ibl)) * ao) * env.sky_horizon.w;
+      } else {
+        let cc_boost = select(0.0, ext.pbr_ext.y * (1.0 - ext.pbr_ext.z) * 0.5, ext.pbr_ext.y > 0.0);
+        let sw = (0.25 + 0.75 * eff_metal) * sm + cc_boost;
+        lit_pbr += (base_rgb * hemi * 0.5 * ao + env_s * sw) * env.sky_horizon.w;
+      }
     }
     var em = select(u3.mat_emissive.xyz, srgb_to_linear3(u3.mat_emissive.xyz), ggx_on) * u3.mat_pbr.w;
     if ((pbr_flags & 4) != 0) {
@@ -2073,14 +2095,15 @@ fn shade_3d_vert(wpos: vec3f, n: vec3f, uv: vec2f, vcol: vec4f) -> Vary3D {
   let hdr_max = select(1.0, 65504.0, u3.l3_cone.w > 0.5);
   var lit = in.other + in.dir0 * sh;
   if (env.sky_zenith.w > 0.5 && env.sky_horizon.w > 0.0) {
+    let use_env_t = env.sky_zenith.w > 1.5;
     let nlen = length(in.wnrm);
     let wn = select(vec3f(0.0, 1.0, 0.0), in.wnrm / nlen, nlen > 1e-8);
-    let hemi = eval_sky_rgb(wn, env, hdr_max);
+    let hemi = select(eval_sky_rgb(wn, env, hdr_max), sample_env_equirect(wn, hdr_max), use_env_t);
     let vd = u3.camera_pos.xyz - in.wpos;
     let vl = length(vd);
     let vdir = select(vec3f(0.0, 0.0, 1.0), vd / vl, vl > 1e-8);
     let refl = wn * (2.0 * dot(wn, vdir)) - vdir;
-    let env_s = eval_sky_rgb(refl, env, hdr_max);
+    let env_s = select(eval_sky_rgb(refl, env, hdr_max), sample_env_equirect(refl, hdr_max), use_env_t);
     let metal = clamp(u3.mat_pbr.x, 0.0, 1.0);
     let sm = clamp(1.0 - u3.mat_pbr.y, 0.0, 1.0);
     let spec_w = (0.25 + 0.75 * metal) * sm;
@@ -2285,11 +2308,14 @@ fn bloom_tap(uv: vec2f, thr: f32) -> vec3f {
         sig.r * 1.19687901 - sig.g * 0.09802088 - sig.b * 0.09902974,
         -sig.r * 0.05289685 + sig.g * 1.15190313 - sig.b * 0.09896118,
         -sig.r * 0.05297164 - sig.g * 0.09804345 + sig.b * 1.15107367);
-      let pun = pow(max(outs, vec3f(0.00001)), vec3f(pfx.p.w));
+      let outs_c = max(outs, vec3f(0.0));
+      let lin = select(vec3f(0.0), pow(max(outs_c, vec3f(0.00000001)), vec3f(2.2)), outs_c > vec3f(0.0));
+      let pun = select(vec3f(0.0), pow(max(lin, vec3f(0.00000001)), vec3f(pfx.p.w)), lin > vec3f(0.0));
       let lum = pun.r * 0.2126 + pun.g * 0.7152 + pun.b * 0.0722;
       let sat = clamp(mix(vec3f(lum), pun, pfx.p.y) * tr, vec3f(0.0), vec3f(1.0));
       let inv_g = 1.0 / max(pfx.p.z, 0.1);
-      col = vec4f(clamp(pow(max(sat, vec3f(0.00001)), vec3f(inv_g)), vec3f(0.0), vec3f(1.0)), src.a);
+      let out_rgb = select(vec3f(0.0), pow(max(sat, vec3f(0.00000001)), vec3f(inv_g)), sat > vec3f(0.0));
+      col = vec4f(clamp(out_rgb, vec3f(0.0), vec3f(1.0)), src.a);
     }
     case 8: {
       let h = vec2f(pfx.p.z / fw, pfx.p.z / fh);
@@ -2667,7 +2693,16 @@ uniform sampler2D u_shadow_tex;
 uniform sampler2D u_normal_tex;
 uniform sampler2D u_mr_tex;
 uniform sampler2D u_em_tex;
+uniform sampler2D u_env_tex;
 out vec4 o_col;
+vec3 sampleEnvEquirectGl(vec3 dir, float maxRgb) {
+  float dl = length(dir);
+  vec3 d = (dl > 1e-8) ? (dir / dl) : vec3(0.0, 1.0, 0.0);
+  float u = atan(d.z, d.x) * 0.15915494 + 0.5;
+  u = u - floor(u);
+  float v = acos(clamp(d.y, -1.0, 1.0)) * 0.31830989;
+  return clamp(texture(u_env_tex, vec2(u, v)).rgb, 0.0, maxRgb);
+}
 ` + GLSL_M15_SKY_HELPER + `
 vec3 evalLightFs(vec3 wpos, vec3 nn, vec3 vdir, vec3 baseRgb, float diffFactor, vec3 specTint, float shininess, float matSpec, vec4 pk, vec4 dr, vec4 ci, vec4 cp) {
   int kind = int(pk.w + 0.5);
@@ -2955,12 +2990,24 @@ void main() {
     }
     float hdrMaxP = (u_data[24].w > 0.5) ? 65504.0 : 1.0;
     if (u_env[5].w > 0.5 && u_env[6].w > 0.0) {
-      vec3 hemi = evalSkyRgb(nn, u_env[5], u_env[6], u_env[7], u_env[8], hdrMaxP);
+      bool useEnvT = u_env[5].w > 1.5;
+      vec3 hemi = useEnvT ? sampleEnvEquirectGl(nn, hdrMaxP) : evalSkyRgb(nn, u_env[5], u_env[6], u_env[7], u_env[8], hdrMaxP);
       vec3 refl = nn * (2.0 * dot(nn, vdir)) - vdir;
-      vec3 envS = evalSkyRgb(refl, u_env[5], u_env[6], u_env[7], u_env[8], hdrMaxP);
-      float ccBoost = (u_ext[0].y > 0.0) ? (u_ext[0].y * (1.0 - u_ext[0].z) * 0.5) : 0.0;
-      float sw = (0.25 + 0.75 * effMetal) * sm + ccBoost;
-      litPbr += (baseRgb * hemi * 0.5 * ao + envS * sw) * u_env[6].w;
+      vec3 envS = useEnvT ? sampleEnvEquirectGl(refl, hdrMaxP) : evalSkyRgb(refl, u_env[5], u_env[6], u_env[7], u_env[8], hdrMaxP);
+      if (ggxOn) {
+        float ndvI = max(dot(nn, vdir), 0.001);
+        float f0D = 0.04 * clamp(u_ext[10].y, 0.0, 2.0);
+        vec3 f0 = mix(vec3(f0D), baseRgb, effMetal);
+        float omV = 1.0 - ndvI; float omV2 = omV * omV; float schV = omV2 * omV2 * omV;
+        vec3 fIbl = f0 + (max(vec3(sm), f0) - f0) * schV;
+        vec3 kdIbl = (vec3(1.0) - fIbl) * (1.0 - effMetal);
+        float ccIbl = (u_ext[0].y > 0.0) ? (u_ext[0].y * (1.0 - clamp(u_ext[0].z, 0.04, 1.0)) * (0.04 + 0.96 * schV) * 0.5) : 0.0;
+        litPbr += (baseRgb * kdIbl * hemi * 0.5 * ao + envS * (fIbl * (0.15 + 0.85 * sm * sm) + vec3(ccIbl)) * ao) * u_env[6].w;
+      } else {
+        float ccBoost = (u_ext[0].y > 0.0) ? (u_ext[0].y * (1.0 - u_ext[0].z) * 0.5) : 0.0;
+        float sw = (0.25 + 0.75 * effMetal) * sm + ccBoost;
+        litPbr += (baseRgb * hemi * 0.5 * ao + envS * sw) * u_env[6].w;
+      }
     }
     vec3 em = (ggxOn ? srgbToLin3(u_data[8].xyz) : u_data[8].xyz) * u_data[7].w;
     if ((pbrFlags & 4) != 0) {
@@ -2976,14 +3023,15 @@ void main() {
   float hdrMax = (u_data[24].w > 0.5) ? 65504.0 : 1.0;
   vec3 lit = v_other + v_dir0 * sh;
   if (u_env[5].w > 0.5 && u_env[6].w > 0.0) {
+    bool useEnvT = u_env[5].w > 1.5;
     float nl = length(v_wnrm);
     vec3 wn = (nl > 1e-8) ? (v_wnrm / nl) : vec3(0.0, 1.0, 0.0);
-    vec3 hemi = evalSkyRgb(wn, u_env[5], u_env[6], u_env[7], u_env[8], hdrMax);
+    vec3 hemi = useEnvT ? sampleEnvEquirectGl(wn, hdrMax) : evalSkyRgb(wn, u_env[5], u_env[6], u_env[7], u_env[8], hdrMax);
     vec3 vd = u_data[4].xyz - v_wpos;
     float vl = length(vd);
     vec3 vdir = (vl > 1e-8) ? (vd / vl) : vec3(0.0, 0.0, 1.0);
     vec3 refl = wn * (2.0 * dot(wn, vdir)) - vdir;
-    vec3 envS = evalSkyRgb(refl, u_env[5], u_env[6], u_env[7], u_env[8], hdrMax);
+    vec3 envS = useEnvT ? sampleEnvEquirectGl(refl, hdrMax) : evalSkyRgb(refl, u_env[5], u_env[6], u_env[7], u_env[8], hdrMax);
     float metal = clamp(u_data[7].x, 0.0, 1.0);
     float sm = clamp(1.0 - u_data[7].y, 0.0, 1.0);
     float specW = (0.25 + 0.75 * metal) * sm;
@@ -3155,11 +3203,14 @@ void main() {
       sig.r * 1.19687901 - sig.g * 0.09802088 - sig.b * 0.09902974,
       -sig.r * 0.05289685 + sig.g * 1.15190313 - sig.b * 0.09896118,
       -sig.r * 0.05297164 - sig.g * 0.09804345 + sig.b * 1.15107367);
-    vec3 pun = pow(max(outs, vec3(0.00001)), vec3(u_p.w));
+    vec3 oc = max(outs, vec3(0.0));
+    vec3 lin = vec3(oc.r > 0.0 ? pow(max(oc.r, 1e-8), 2.2) : 0.0, oc.g > 0.0 ? pow(max(oc.g, 1e-8), 2.2) : 0.0, oc.b > 0.0 ? pow(max(oc.b, 1e-8), 2.2) : 0.0);
+    vec3 pun = vec3(lin.r > 0.0 ? pow(max(lin.r, 1e-8), u_p.w) : 0.0, lin.g > 0.0 ? pow(max(lin.g, 1e-8), u_p.w) : 0.0, lin.b > 0.0 ? pow(max(lin.b, 1e-8), u_p.w) : 0.0);
     float lum = pun.r * 0.2126 + pun.g * 0.7152 + pun.b * 0.0722;
     vec3 sat = clamp(mix(vec3(lum), pun, u_p.y) * tr, 0.0, 1.0);
     float invG = 1.0 / max(u_p.z, 0.1);
-    col = vec4(clamp(pow(max(sat, vec3(0.00001)), vec3(invG)), 0.0, 1.0), src.a);
+    vec3 outRgb = vec3(sat.r > 0.0 ? pow(max(sat.r, 1e-8), invG) : 0.0, sat.g > 0.0 ? pow(max(sat.g, 1e-8), invG) : 0.0, sat.b > 0.0 ? pow(max(sat.b, 1e-8), invG) : 0.0);
+    col = vec4(clamp(outRgb, 0.0, 1.0), src.a);
   } else if (kind == 8) {
     vec2 h = vec2(u_p.z / fw, u_p.z / fh);
     vec3 c0 = sampleClamped(v_uv).rgb * 4.0;
@@ -3398,6 +3449,7 @@ function readM15ExtHdr(memory, ptr) {
     c3dDescCount: u[10],
     c3dDrawCount: u[11],
     c3dSrcBytes: u[12],
+    envMapSlot: u[13],
   };
 }
 
@@ -3615,6 +3667,8 @@ async function createM15WebGpuBackend(canvas, width, height) {
       { binding: 5, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
       { binding: 6, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
       { binding: 7, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+      { binding: 8, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+      { binding: 9, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
     ],
   });
   const bglEnv = device.createBindGroupLayout({
@@ -3843,6 +3897,7 @@ async function createM15WebGpuBackend(canvas, width, height) {
   const sampLin = device.createSampler({ magFilter: "linear", minFilter: "linear", mipmapFilter: "linear", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" });
   const sampNearRep = device.createSampler({ magFilter: "nearest", minFilter: "nearest", mipmapFilter: "nearest", addressModeU: "repeat", addressModeV: "repeat" });
   const sampLinRep = device.createSampler({ magFilter: "linear", minFilter: "linear", mipmapFilter: "linear", addressModeU: "repeat", addressModeV: "repeat" });
+  const sampEnv = device.createSampler({ magFilter: "linear", minFilter: "linear", mipmapFilter: "nearest", addressModeU: "repeat", addressModeV: "clamp-to-edge" });
   const samplersByFlag = [sampNear, sampLin, sampNearRep, sampLinRep];
   const gpuAnisoLevels = [1, 2, 4, 8, 16];
   const gpuAnisoSamplers = new Map();
@@ -3879,6 +3934,8 @@ async function createM15WebGpuBackend(canvas, width, height) {
         { binding: 5, resource: sampNear },
         { binding: 6, resource: sampNear },
         { binding: 7, resource: sampNear },
+        { binding: 8, resource: whiteView },
+        { binding: 9, resource: sampEnv },
       ],
     }),
     bgPfx: device.createBindGroup({
@@ -4319,6 +4376,11 @@ async function createM15WebGpuBackend(canvas, width, height) {
       }
       device.queue.writeBuffer(ub2, 0, vpStaging);
       envStaging.set(mv.u8.subarray(s.env.p, s.env.p + M15_ENV_BYTES), 0);
+      const envEntActive = ex.envMapSlot !== 0 ? (texMap.get(ex.envMapSlot) || null) : null;
+      if (envEntActive) {
+        const ef32 = new Float32Array(envStaging.buffer, envStaging.byteOffset, 36);
+        if (ef32[23] > 0.5) ef32[23] = 2.0;
+      }
       device.queue.writeBuffer(ubEnv, 0, envStaging);
       if (!ex.hasExt3d && !hasExt3dPending) {
         ext3dStaging.fill(0);
@@ -4595,14 +4657,15 @@ async function createM15WebGpuBackend(canvas, width, height) {
           const mAniso = ms !== 0 ? (texAnisoMap.get(ms) || 0) : 0;
           const eAniso = es !== 0 ? (texAnisoMap.get(es) || 0) : 0;
           let bg3 = ent.bg3;
-          if (pbrMask !== 0 || texSflags !== 0 || texAniso !== 0 || nAniso !== 0 || mAniso !== 0 || eAniso !== 0) {
+          const envBindEnt = (envEntActive && envEntActive.viewId !== (selfTex ? (rtMap.get(rtSlot)?.ent.viewId || -1) : -1)) ? envEntActive : whiteEnt;
+          if (pbrMask !== 0 || texSflags !== 0 || texAniso !== 0 || nAniso !== 0 || mAniso !== 0 || eAniso !== 0 || envBindEnt !== whiteEnt) {
             const nSf = ns !== 0 ? ((item.texSlot >>> 18) & 3) : 0;
             const mSf = ms !== 0 ? ((item.texSlot >>> 20) & 3) : 0;
             const eSf = es !== 0 ? ((item.texSlot >>> 22) & 3) : 0;
             const nEnt = ns !== 0 ? (texMap.get(ns) || whiteEnt) : whiteEnt;
             const mEnt = ms !== 0 ? (texMap.get(ms) || whiteEnt) : whiteEnt;
             const eEnt = es !== 0 ? (texMap.get(es) || whiteEnt) : whiteEnt;
-            const key = `${ent.viewId}:${texSflags}:${texAniso}:${nEnt.viewId}:${nSf}:${nAniso}:${mEnt.viewId}:${mSf}:${mAniso}:${eEnt.viewId}:${eSf}:${eAniso}`;
+            const key = `${ent.viewId}:${texSflags}:${texAniso}:${nEnt.viewId}:${nSf}:${nAniso}:${mEnt.viewId}:${mSf}:${mAniso}:${eEnt.viewId}:${eSf}:${eAniso}:${envBindEnt.viewId}`;
             let cached = pbrBgCache.get(key);
             if (!cached) {
               cached = device.createBindGroup({
@@ -4616,6 +4679,8 @@ async function createM15WebGpuBackend(canvas, width, height) {
                   { binding: 5, resource: getGpuSampler(nSf, nAniso) },
                   { binding: 6, resource: getGpuSampler(mSf, mAniso) },
                   { binding: 7, resource: getGpuSampler(eSf, eAniso) },
+                  { binding: 8, resource: envBindEnt.view },
+                  { binding: 9, resource: sampEnv },
                 ],
               });
               pbrBgCache.set(key, cached);
@@ -4922,8 +4987,8 @@ function createM15WebGl2Backend(canvas, width, height) {
   const locs = {
     shEnv: gl.getUniformLocation(progSh, "u_env"),
     shIEnv: gl.getUniformLocation(progShInst, "u_env"),
-    p3Data: gl.getUniformLocation(prog3, "u_data"), p3Env: gl.getUniformLocation(prog3, "u_env"), p3Ext: gl.getUniformLocation(prog3, "u_ext"), p3Flip: gl.getUniformLocation(prog3, "u_flip_y"), p3Tex: gl.getUniformLocation(prog3, "u_tex"), p3Sh: gl.getUniformLocation(prog3, "u_shadow_tex"), p3Norm: gl.getUniformLocation(prog3, "u_normal_tex"), p3Mr: gl.getUniformLocation(prog3, "u_mr_tex"), p3Em: gl.getUniformLocation(prog3, "u_em_tex"),
-    p3IData: gl.getUniformLocation(prog3Inst, "u_data"), p3IEnv: gl.getUniformLocation(prog3Inst, "u_env"), p3IExt: gl.getUniformLocation(prog3Inst, "u_ext"), p3IFlip: gl.getUniformLocation(prog3Inst, "u_flip_y"), p3ITex: gl.getUniformLocation(prog3Inst, "u_tex"), p3ISh: gl.getUniformLocation(prog3Inst, "u_shadow_tex"), p3INorm: gl.getUniformLocation(prog3Inst, "u_normal_tex"), p3IMr: gl.getUniformLocation(prog3Inst, "u_mr_tex"), p3IEm: gl.getUniformLocation(prog3Inst, "u_em_tex"),
+    p3Data: gl.getUniformLocation(prog3, "u_data"), p3Env: gl.getUniformLocation(prog3, "u_env"), p3Ext: gl.getUniformLocation(prog3, "u_ext"), p3Flip: gl.getUniformLocation(prog3, "u_flip_y"), p3Tex: gl.getUniformLocation(prog3, "u_tex"), p3Sh: gl.getUniformLocation(prog3, "u_shadow_tex"), p3Norm: gl.getUniformLocation(prog3, "u_normal_tex"), p3Mr: gl.getUniformLocation(prog3, "u_mr_tex"), p3Em: gl.getUniformLocation(prog3, "u_em_tex"), p3EnvTex: gl.getUniformLocation(prog3, "u_env_tex"),
+    p3IData: gl.getUniformLocation(prog3Inst, "u_data"), p3IEnv: gl.getUniformLocation(prog3Inst, "u_env"), p3IExt: gl.getUniformLocation(prog3Inst, "u_ext"), p3IFlip: gl.getUniformLocation(prog3Inst, "u_flip_y"), p3ITex: gl.getUniformLocation(prog3Inst, "u_tex"), p3ISh: gl.getUniformLocation(prog3Inst, "u_shadow_tex"), p3INorm: gl.getUniformLocation(prog3Inst, "u_normal_tex"), p3IMr: gl.getUniformLocation(prog3Inst, "u_mr_tex"), p3IEm: gl.getUniformLocation(prog3Inst, "u_em_tex"), p3IEnvTex: gl.getUniformLocation(prog3Inst, "u_env_tex"),
     skyData: gl.getUniformLocation(progSky, "u_sky"), skyEnv: gl.getUniformLocation(progSky, "u_env"), skyFlip: gl.getUniformLocation(progSky, "u_flip_y"),
     p2Vp: gl.getUniformLocation(prog2, "u_viewport"), p2Flip: gl.getUniformLocation(prog2, "u_flip_y"), p2Tex: gl.getUniformLocation(prog2, "u_tex"),
     pfxVp: gl.getUniformLocation(progPfx, "u_vp"), pfxFlip: gl.getUniformLocation(progPfx, "u_flip_y"), pfxMeta: gl.getUniformLocation(progPfx, "u_meta"), pfxP: gl.getUniformLocation(progPfx, "u_p"), pfxTint: gl.getUniformLocation(progPfx, "u_tint"), pfxSrc: gl.getUniformLocation(progPfx, "u_src"), pfxDepth: gl.getUniformLocation(progPfx, "u_depth"),
@@ -5057,6 +5122,11 @@ function createM15WebGl2Backend(canvas, width, height) {
     mkGlSampler(false, true, 0, false),
     mkGlSampler(true, true, 0, false),
   ];
+  const glEnvSampler = gl.createSampler();
+  gl.samplerParameteri(glEnvSampler, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.samplerParameteri(glEnvSampler, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.samplerParameteri(glEnvSampler, gl.TEXTURE_WRAP_S, gl.REPEAT);
+  gl.samplerParameteri(glEnvSampler, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   const glAnisoSamplers = new Map();
   const getGlSampler = (sflags, anisoBucket, useMipmap = false) => {
     const sf = sflags & 3;
@@ -5320,7 +5390,7 @@ function createM15WebGl2Backend(canvas, width, height) {
       const d2x = readM15D2Ex(e.memory, s.d2x.p, ex.d2ExCount);
       const rtds = readM15RtDescs(e.memory, s.rtd.p, ex.rtCount);
       const pfxs = readM15PostFx(e.memory, s.pfx.p, ex.postfxCount);
-      const envArr = mv.f32.subarray(s.env.p >>> 2, (s.env.p >>> 2) + 36);
+      const envRaw = mv.f32.subarray(s.env.p >>> 2, (s.env.p >>> 2) + 36);
       const skyArr = mv.f32.subarray(s.sky.p >>> 2, (s.sky.p >>> 2) + 20);
       if (!ex.hasExt3d && !hasExt3dPending) {
         ext3dF32.fill(0);
@@ -5328,8 +5398,6 @@ function createM15WebGl2Backend(canvas, width, height) {
         ext3dF32[18] = 1.0;
         ext3dF32[41] = 1.0;
       }
-      envArrC1.set(envArr, 0);
-      if (ex.csmEnabled) envArrC1.set(ext3dF32.subarray(20, 36), 0);
       const c3dCount = Math.floor(c3dDrawsStaging.byteLength / M15_C3D_DRAW_BYTES);
 
       const seenTexSlots = new Set();
@@ -5388,6 +5456,11 @@ function createM15WebGl2Backend(canvas, width, height) {
         rtSelfTex.set(rt.rtSlot, rt.texSlot);
         if (rt.depthTexSlot > 0) rtSelfDepth.set(rt.rtSlot, rt.depthTexSlot);
       }
+      const envGlTex = ex.envMapSlot !== 0 ? (texMap.get(ex.envMapSlot) || null) : null;
+      const envArr = envGlTex ? envRaw.slice() : envRaw;
+      if (envGlTex && envArr[23] > 0.5) envArr[23] = 2.0;
+      envArrC1.set(envArr, 0);
+      if (ex.csmEnabled) envArrC1.set(ext3dF32.subarray(20, 36), 0);
 
       gl.bindBuffer(gl.ARRAY_BUFFER, vb3);
       if (d.v3Count > 0) {
@@ -5641,6 +5714,12 @@ function createM15WebGl2Backend(canvas, width, height) {
             gl.uniform1i(locs.p3INorm, 2);
             gl.uniform1i(locs.p3IMr, 3);
             gl.uniform1i(locs.p3IEm, 4);
+            gl.activeTexture(gl.TEXTURE5);
+            const safeEnvGl = (selfTex !== 0 && ex.envMapSlot === selfTex) ? null : envGlTex;
+            gl.bindTexture(gl.TEXTURE_2D, safeEnvGl || whiteTex);
+            gl.bindSampler(5, glEnvSampler);
+            gl.uniform1i(locs.p3IEnvTex, 5);
+            gl.activeTexture(gl.TEXTURE0);
             gl.bindVertexArray(gm ? gm.vao3Inst : vao3Inst);
             bindInstBase(item.firstInstance);
             gl.drawElementsInstanced(gl.TRIANGLES, item.indexCount, gl.UNSIGNED_INT, item.firstIndex * 4, item.instanceCount);
@@ -5655,6 +5734,12 @@ function createM15WebGl2Backend(canvas, width, height) {
             gl.uniform1i(locs.p3Norm, 2);
             gl.uniform1i(locs.p3Mr, 3);
             gl.uniform1i(locs.p3Em, 4);
+            gl.activeTexture(gl.TEXTURE5);
+            const safeEnvGl = (selfTex !== 0 && ex.envMapSlot === selfTex) ? null : envGlTex;
+            gl.bindTexture(gl.TEXTURE_2D, safeEnvGl || whiteTex);
+            gl.bindSampler(5, glEnvSampler);
+            gl.uniform1i(locs.p3EnvTex, 5);
+            gl.activeTexture(gl.TEXTURE0);
             gl.bindVertexArray(gm ? gm.vao3 : vao3);
             gl.drawElements(gl.TRIANGLES, item.indexCount, gl.UNSIGNED_INT, item.firstIndex * 4);
           }
