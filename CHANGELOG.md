@@ -2,6 +2,60 @@
 
 All notable changes to **Fletch** are documented in this file.
 
+## [0.1.0-beta.9] - 2026-12-27
+
+Ships the **M90 3D Collision & Physics King** overhaul plus full **Adversarial Review #25** remediation (`51/51` findings closed or documented across Batch A and Batch B): AoSoA 8-wide SIMD TGS Softness, 4-wide SIMD dual-tree `QuadBvh3D`, persistent `ContactManifoldCache3D` warm-starting & contact recycling, full articulated joints (`Fixed`, `Slider`, `SwingTwist`, `Generic6Dof`, breakable events, implicit PD servos, `Ragdoll3D` `80/80` settling), `Cylinder`/`TaperedCapsule`/dynamic `CompoundShape3D` PAT inertia & CCD, SIMD-colored two-way `Cloth3D` with dihedral bend (`2.35×` faster), deterministic `"FPS3"` `PhysicsSnapshot3D`, compact `4 B/tri` `TriMeshNeighbors3D`, and **`77/77` statically proved kernels (`0 checked`)**.
+
+### Install
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.9 --path pkg/fletch
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.9 --path pkg/fletch_web   # zero --allow-ffi
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.9 --path pkg/fletch_mac --allow-ffi
+blood pkg add math
+blood pkg add image
+blood pkg lock
+blood pkg fetch
+```
+
+### Breaking Changes
+
+- **`TriMeshNeighbors3D` `4 B/tri` Compaction (`pkg/fletch/collision3d.blood`, `A4-07`):** Removed 6 `pub` fields (`face_normals`, `edges`, `welded_verts`, `vert_avg_normals`, `vert_min_dot`, `vert_tri_count`) and replaced them with packed `active_edge_flags: Vec<u8>` (`1 B/tri`) and `edge_dihedral: Vec<u8>` (`3 B/tri`), plus `TriMeshNeighbors3D.memory_bytes()`. Callers reading the removed fields directly should use `filter_trimesh_contact_ghost` / `memory_bytes()`.
+
+### Changes
+
+- **AoSoA 8-Wide SIMD TGS, `QuadBvh3D`, Recycling & Sleep (`physics3d.blood`, `physics3d_tgs.blood`, `physics3d_parallel.blood`, `quad_bvh3d.blood`):**
+  - Dual-tree 4-wide SIMD `QuadBvh3D` broadphase with NaN-isolated range bounds, bounded query depth, and `(Kinematic, sleeping Dynamic)` pair wake coverage.
+  - Contact recycling pinned to un-drifted reference poses with `pc > 0`, `lin_slop = 0.004`, static-aware midpoint shifting, and `-0.005` OBB face clip tolerance so 10- and 20-box stacks remain flat and upright.
+  - `ContactManifoldCache3D` tightened to `6.0 cm` matching radius (`0.0036`) with 8-probe linear lookup (`lookup_point` `32/0`, `store_point` `38/0`).
+  - Zero-alloc `prepare_island_jobs` / `step_islands` (hoisted `w.island_*` scratch arrays + reverse-pushed ascending linked lists + stamp-indexed `w2l`, `advance_stamp()` before lookup, kinematic and non-island dynamic integration, relaxation `use_rest = true` / `relax_only = true`).
+  - Bounded sphere rolling resistance, quiet awake `sleep_timer` preservation, kinematic `1e-12` sleep guard, half-sleeping jointed pair wake, and symmetric `inv_mb > 0.0` write-back guards (`2_sleep_512` settles `512/512` at **`63.5 ns/step`**).
+- **Articulated Joints, `Ragdoll3D`, `Compound3D`, `Cloth3D`, `CharacterState3D` & `PhysicsSnapshot3D`:**
+  - Canonical `+X/+Y/+Z` `add_d6_joint` frame, vector reaction force/torque accumulation, `d6_jl0..2`/`d6_ja0..2` accumulated limit clamping, Box2D v3 Softness (`- cfm_frac * j_acc` outside `/ k`, zero slop deadband when `cfm_frac > 0`), once-per-step `apply_all_joint_angular_damping`, implicit PD servos on `Hinge`/`SwingTwist`/`Slider`, per-axis DOF lock masking (`eff_inv_m_along`, `k_point_col_locked`), and non-TGS solver joint breaking + axis locks.
+  - `Ragdoll3D` hip limits corrected (`y=0.65, z=1.10`), `joint_damping: 12.0`, scale-invariant `hz = clamp(10 / sqrt(s), 6, 30)` — **`80/80` limbs sleep cleanly by frame 360** (`0.623 ms/step`).
+  - `Compound3D` guards `w.compounds` in `unregister_convex_hull`, normalizes/rotates `local_rot` before PAT inertia, preserves off-center hull AABBs, and routes `.Compound` through `ccd_cast_body_pair` / `ccd_cast_prim_vs_body`.
+  - `Cloth3D` fixes dihedral rest angle (`PI`), NaN-safe SIMD `c_lam`, sequential color-15 overflow, and scratch reuse (**`0.352 ms/frame`**, `2.35×` faster).
+  - `CharacterState3D` restores `@derive(Copy)` (64 B), fixes moving-platform jumps and `stick_to_floor_dist == 0` opt-out; `PhysicsSnapshot3D` validates `contacts_buf`, `free_list`, `joint_free`, `broken_joints`, and `manifold_cache`.
+- **Benchmarks (`docs/BENCHMARKS.md` Section 9, AMD EPYC 9355P `--release`):**
+  - `1_pile_512_mixed`: **`1.318 ms/step`** (`-30.3%` vs M83 `1.890 ms/step`).
+  - `2_sleep_512`: **`512/512` asleep**, **`63.5 ns/step`** (`0` contacts).
+  - `3_stack_256_4x4x16`: **`0.438 ms/step`** (`99,661` contacts).
+  - `4_ragdoll_8x10`: **`0.623 ms/step`**, **`80/80` asleep by frame 360**.
+  - `5_cloth_16x16_4x4`: **`0.352 ms/frame`** (`2.35×` faster than initial M90).
+  - `6_snapshot_128`: **`0.050 ms/roundtrip`**.
+  - `7_parallel_8x16`: `step` **`0.225 ms/step`** vs inline zero-alloc `step_islands` **`0.334 ms/step`**.
+
+### Verification
+
+- `blood check`: `ok: check`; `blood lint pkg/ examples/`: `ok: 0 lint findings`.
+- `blood test --skip-tag display`: Linux **`304/304`** (`70` skipped, `0` failed, `0` refused).
+- `blood test --seeds 0:64 -k 'property:'`: **`67/67` passed**.
+- Standalone `--prove`: **`77/77`** kernels at `0 checked` (enforced across `linux`, `macos`, and `windows` CI).
+- Super Mango Whimsy real-asset `round4_probe` (read-only temp copy): **`9/9` passed** (`224/224` combined workspace, `0` lint findings).
+- Deterministic `hello_frame.main`: `fnv1a=14484642444526898942`.
+- Wasm32 `--release --opt z` (`clang 18` / `lld 18`): `collision_arena_web` **`910,509 B`** (`sleepAfter30=4/21`, `audio_peak=0.238`), `terra_bot_web` **`761,355 B`** (`audio_peak=0.170`, `v2=6rt/7pfx`), `nebula_drift_web` **`299,111 B`** (`audio_peak=0.200`), `fletch_web` **`1,362,657 B`** (`m85=ok`, `showcase=ok`, `helpers=ok`) — all **`0` imports**, `stable30=ok`.
+
 ## [0.1.0-beta.8] - 2026-12-27
 
 Adds `Skybox3D.elevation_bias` across CPU and all 6 GPU backends (zero ABI break), engine-level zero-redundant-upload GPU texture caching for WebGPU/WebGL2, `WebGpuRecorder.env_map_slot` retention across `unload_texture` before `export_m15_ext`, hardware-instanced rendering across all 4 `1280×720` flagship zero-import Wasm32 demos (**3.5×–15.0× faster steady-state CPU frame times, `0 B/frame` GPU texture uploads**), and polished horizon-matched ocean fade, smooth snow-capped alpine peaks, and stipple-free terrain PBR.

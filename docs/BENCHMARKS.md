@@ -79,10 +79,10 @@ All timed loops include printed checksum sinks so LLVM cannot dead-code-eliminat
 
 | Artifact | Raw Size | Wasm Imports | Live Chrome 159 Audio / Render Check |
 |---|---:|---:|---|
-| `collision_arena_web-optz.wasm` | **695,351 B** *(`v0.1.0-beta.8` Linux `clang 18`; flagship 4-scenario CCD/TriMesh/hull SAT/ragdoll + persistent cloth + HDR SSAO/Mist/Bloom/AgX, cached+instanced)* | **0** | Node `sleepAfter30=4/21`, `texBytes=0` cached, `env_slot>0`, `audio_peak=0.237`, `stable30=ok` |
-| `terra_bot_web-optz.wasm` | **607,435 B** *(`v0.1.0-beta.8` Linux `clang 18`; `GpuPassCanvasLite`, `st=800 B`, `v2=6rt/7pfx`, smooth `96×6` Alps + stipple-free terrain PBR + HDR, cached+instanced)* | **0** | Node `stable30=ok`, `audio_peak=0.170`, `max_jump=0.0073` |
-| `nebula_drift_web-optz.wasm` | **299,111 B** *(`v0.1.0-beta.8` Linux `clang 18`; `GpuPassCanvasLite`, `-58.4%` from M18 `718,244 B`, tectonic basalt strata + ruby orbs HDR, cached+instanced)* | **0** | Node `stable30=ok`, `audio_peak=0.200` |
-| `fletch_web-optz.wasm` | **1,359,776 B** *(`v0.1.0-beta.8` Linux `clang 18`; full `GpuPassCanvas` + 3 live WGSL `Shader3D` + seamless sunset horizon + astrolabe lanterns + Gerstner ocean, cached+instanced)* | **0** | Node `m85=ok`, `showcase=ok`, `helpers=ok` |
+| `collision_arena_web-optz.wasm` | **910,509 B** *(`v0.1.0-beta.9` Linux `clang 18`; flagship 4-scenario CCD/TriMesh/hull SAT/ragdoll + persistent cloth + HDR SSAO/Mist/Bloom/AgX, cached+instanced)* | **0** | Node `sleepAfter30=4/21`, `audio_peak=0.238`, `stable30=ok` |
+| `terra_bot_web-optz.wasm` | **761,355 B** *(`v0.1.0-beta.9` Linux `clang 18`; `GpuPassCanvasLite`, `st=800 B`, `v2=6rt/7pfx`, smooth `96×6` Alps + stipple-free terrain PBR + HDR, cached+instanced)* | **0** | Node `stable30=ok`, `audio_peak=0.170`, `max_jump=0.0073` |
+| `nebula_drift_web-optz.wasm` | **299,111 B** *(`v0.1.0-beta.9` Linux `clang 18`; `GpuPassCanvasLite`, `-58.4%` from M18 `718,244 B`, tectonic basalt strata + ruby orbs HDR, cached+instanced)* | **0** | Node `stable30=ok`, `audio_peak=0.200` |
+| `fletch_web-optz.wasm` | **1,362,657 B** *(`v0.1.0-beta.9` Linux `clang 18`; full `GpuPassCanvas` + 3 live WGSL `Shader3D` + seamless sunset horizon + astrolabe lanterns + Gerstner ocean, cached+instanced)* | **0** | Node `m85=ok`, `showcase=ok`, `helpers=ok` |
 
 ### Steady-State Cached + Instanced Wasm32 Frame Timing (`1280×720`, Node V8, 5 warmup + 50 frames)
 
@@ -324,3 +324,19 @@ Measured on `2026-12-27` (Linux `6.8.0-155-generic x86_64`, AMD EPYC 9355P 4 vCP
 | `agx_tonemap_buffer` | `256×256` linear HDR → `RGBA8` × `20` frames | **`766.628 ms`** | `38.33 ms/frame` CPU fallback (`sink=4,280`; GPU runs in shader) |
 
 All `67/67` strict `--prove` kernels remain at **`0 checked`**.
+
+## 9. M90 + Review #25 3D Physics, Sleep, Cloth3D & Snapshot Benchmarks (`--release`)
+
+Measured on `2026-12-27` (Linux `6.8.0-155-generic x86_64`, AMD EPYC 9355P 4 vCPU, 15 GiB RAM, `blood 0.0.22` `--release`, warmed with `BENCH_SINK=335094`).
+
+| Scenario | Configuration | Total Time | Per Step / Frame | Notes |
+|---|---|---:|---:|---|
+| `1_pile_512_mixed` | 512 spheres/boxes/capsules/hulls, 100 steps (30-step warm) | `131.833 ms` | **`1.318 ms/step`** | `120,291` contacts (`-30.3%` vs M83 `1.890 ms/step`) |
+| `2_sleep_512` | 512 resting boxes, natural 180-step settle + 100 steps | **`0.0063 ms`** | **`63.5 ns/step`** | **`512/512` sleeping**, `contacts=0` (`world_all_asleep` fast-path) |
+| `3_stack_256_4x4x16` | 16 towers × 16 boxes (`256` boxes), 100 steps (20-step warm) | `43.844 ms` | **`0.438 ms/step`** | `99,661` contacts |
+| `4_ragdoll_8x10` | 8 humanoid ragdolls (`80` limbs, `72` joints), 100 steps (40-step warm) | `62.266 ms` | **`0.623 ms/step`** | `12,352` contacts, **`80/80` sleeping by frame 360** (vs `0/80` in M83) |
+| `5_cloth_16x16_4x4` | `16×16` XPBD cloth (`4` substeps × `4` iters), dihedral bend + sphere, 100 frames | `35.216 ms` | **`0.352 ms/frame`** | **`2.35×` faster** than initial M90 (`0.828 ms/frame`) |
+| `6_snapshot_128` | Capture + restore + FNV-1a checksum (`128` bodies), 100 round-trips | `5.028 ms` | **`0.050 ms/rt`** | Full `"FPS3"` validation incl. `contacts_buf` & joint accumulators |
+| `7_parallel_8x16` | 8 separated 16-box stacks (`128` bodies), `step` vs zero-alloc `step_islands` | `22.461 / 33.428 ms` | **`0.225 / 0.334 ms/step`** | `50,116 / 50,064` contacts (`step_islands` runs inline on pure `caps: []`) |
+
+**77/77 strict `--prove` kernels (`0 checked`)** across `linux`, `macos`, and `windows` CI (replaced `solve_single_joint_vel` with `fletch.solve_single_joint_vel_ex` `40/0`, added `physics3d_integrate_vel` `32/0`, `physics3d_integrate_pos` `13/0`, `cloth_xpbd_solve_dihedral_bend` `45/0`, `hull_clip_faces_into` `4/0`, `ContactManifoldCache3D.store_point` `38/0`, `ContactManifoldCache3D.lookup_point` `32/0`, plus M90A/B `QuadBvh3D`/`AoSoA`/`Cloth` kernels).
