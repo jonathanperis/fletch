@@ -1,11 +1,12 @@
 namespace fletch
 
-// M90B-2: Disjoint island-partitioned 3D solver + optional `std.tasks` parallel execution.
-// `step_islands` requires zero capabilities; `step_parallel` declares `needs { std.tasks.Tasks }`
-// (runs multi-core under `PoolTasks`, fibers under `Tasks.Deterministic`, inline on Wasm32).
-// Both produce bit-identical state checksums via canonical root-order scatter.
+// M90B-2: Disjoint island-partitioned 3D solver (pure `caps: []`, zero `.Scheduler` requirement).
+// `step_islands` and the 3-phase `begin_island_step` / `IslandJob3D.solve` / `finish_island_step`
+// API let callers with `std.tasks.Tasks` run `par_for_chunks_mut` in their own package while keeping
+// `pkg/fletch` 100% pure for `caps: []` and Wasm32 consumers. Both produce bit-identical state
+// checksums via canonical root-order scatter.
 
-priv struct IslandJob3D {
+pub struct IslandJob3D {
     bodies: Vec<Body3D>
     world_body_idx: Vec<u32>
     is_dyn_member: Vec<bool>
@@ -994,70 +995,72 @@ priv fn step_islands_fallback_solve(mut w: PhysicsWorld3D, out_n: u64, dt: f32, 
     }
 }
 
-/// Steps `PhysicsWorld3D` by partitioning awake dynamic bodies into disjoint sorted islands
-/// (pure `caps: []`, zero `Tasks` requirement). Produces bit-identical results to `step_parallel`.
-pub fn PhysicsWorld3D.step_islands(mut w: PhysicsWorld3D, dt: f32, iterations: u32) -> Physics3DStats {
+@derive(Copy)
+pub struct IslandStep3D {
+    pub active: u32
+    pub contact_count: u64
+    pub sensor_count: u32
+    pub job_count: u64
+    pub dt: f32
+    pub iterations: u32
+    pub early_exit: bool
+}
+
+/// Solves one disjoint island job produced by `PhysicsWorld3D.begin_island_step`.
+pub fn IslandJob3D.solve(mut job: IslandJob3D) {
+    solve_island_job_3d(mut job)
+}
+
+/// Phase 1 of disjoint island stepping: broadphase, narrowphase, and island job preparation.
+/// Pure `caps: []` — callers owning `std.tasks.Tasks` may solve `w.island_jobs[0..st.job_count]`
+/// concurrently via `std.tasks.par_for_chunks_mut`, then call `finish_island_step`.
+pub fn PhysicsWorld3D.begin_island_step(mut w: PhysicsWorld3D, dt: f32, iterations: u32) -> IslandStep3D {
     if !std.f32.is_finite(dt) || dt <= 0.0f32 {
         clear_forces_and_contacts(mut w)
-        return Physics3DStats { body_count: w.live_count, active_count: 0u32, contact_count: 0u32, terrain_contact_count: 0u32, sensor_count: 0u32 }
+        return IslandStep3D { active: 0u32, contact_count: 0u64, sensor_count: 0u32, job_count: 0u64, dt, iterations, early_exit: true }
     }
     if w.enable_sleep && w.world_all_asleep {
         w.active_contacts = 0u64
-        return Physics3DStats { body_count: w.live_count, active_count: 0u32, contact_count: 0u32, terrain_contact_count: 0u32, sensor_count: 0u32 }
+        return IslandStep3D { active: 0u32, contact_count: 0u64, sensor_count: 0u32, job_count: 0u64, dt, iterations, early_exit: true }
     }
     let (active, out_n, sensor_n) = step_islands_broad_narrow(mut w, dt)
     let job_n = prepare_island_jobs(mut w, out_n, dt, iterations)
+    IslandStep3D { active, contact_count: out_n, sensor_count: sensor_n, job_count: job_n, dt, iterations, early_exit: false }
+}
+
+/// Phase 3 of disjoint island stepping: canonical root-order scatter, fallback solve, CCD, and sleep update.
+pub fn PhysicsWorld3D.finish_island_step(mut w: PhysicsWorld3D, st: IslandStep3D) -> Physics3DStats {
+    if st.early_exit || !std.f32.is_finite(st.dt) || st.dt <= 0.0f32 {
+        return Physics3DStats { body_count: w.live_count, active_count: 0u32, contact_count: 0u32, terrain_contact_count: 0u32, sensor_count: 0u32 }
+    }
+    let out_n = if st.contact_count <= w.contacts_buf.len() { st.contact_count } else { w.contacts_buf.len() }
+    let job_n = if st.job_count <= w.island_jobs.len() { st.job_count } else { w.island_jobs.len() }
     if job_n >= 2u64 {
-        for ji in 0..job_n {
-            solve_island_job_3d(mut w.island_jobs[ji])
-        }
-        commit_island_jobs(mut w, job_n, dt)
+        commit_island_jobs(mut w, job_n, st.dt)
     } else {
-        step_islands_fallback_solve(mut w, out_n, dt, iterations)
+        step_islands_fallback_solve(mut w, out_n, st.dt, st.iterations)
     }
     if w.use_tgs_solver { apply_bullet_ccd_bodies(mut w) }
-    update_sleep_islands(mut w, out_n, dt)
+    update_sleep_islands(mut w, out_n, st.dt)
     w.awake_dirty = true
     Physics3DStats {
         body_count: w.live_count,
-        active_count: active,
+        active_count: st.active,
         contact_count: out_n.to_u32(),
         terrain_contact_count: 0u32,
-        sensor_count: sensor_n,
+        sensor_count: st.sensor_count,
     }
 }
 
-/// Steps `PhysicsWorld3D` across disjoint awake islands in parallel via `std.tasks.par_for_chunks_mut`
-/// (multi-core under `PoolTasks`, deterministic fibers under `Tasks.Deterministic`, inline on Wasm32).
-pub fn PhysicsWorld3D.step_parallel(mut w: PhysicsWorld3D, dt: f32, iterations: u32) -> Physics3DStats needs { std.tasks.Tasks } {
-    if !std.f32.is_finite(dt) || dt <= 0.0f32 {
-        clear_forces_and_contacts(mut w)
-        return Physics3DStats { body_count: w.live_count, active_count: 0u32, contact_count: 0u32, terrain_contact_count: 0u32, sensor_count: 0u32 }
-    }
-    if w.enable_sleep && w.world_all_asleep {
-        w.active_contacts = 0u64
-        return Physics3DStats { body_count: w.live_count, active_count: 0u32, contact_count: 0u32, terrain_contact_count: 0u32, sensor_count: 0u32 }
-    }
-    let (active, out_n, sensor_n) = step_islands_broad_narrow(mut w, dt)
-    let job_n = prepare_island_jobs(mut w, out_n, dt, iterations)
-    if job_n >= 2u64 {
-        std.tasks.par_for_chunks_mut(mut w.island_jobs[0..job_n], 1u64) { _ci, mut chunk =>
-            if chunk.len() > 0u64 {
-                solve_island_job_3d(mut chunk[0u64])
-            }
+/// Steps `PhysicsWorld3D` by partitioning awake dynamic bodies into disjoint sorted islands
+/// (pure `caps: []`, zero `Tasks` requirement). Produces bit-identical results to parallel
+/// `begin_island_step` + `IslandJob3D.solve` + `finish_island_step`.
+pub fn PhysicsWorld3D.step_islands(mut w: PhysicsWorld3D, dt: f32, iterations: u32) -> Physics3DStats {
+    let st = w.begin_island_step(dt, iterations)
+    if !st.early_exit && st.job_count >= 2u64 {
+        for ji in 0..st.job_count {
+            w.island_jobs[ji].solve()
         }
-        commit_island_jobs(mut w, job_n, dt)
-    } else {
-        step_islands_fallback_solve(mut w, out_n, dt, iterations)
     }
-    if w.use_tgs_solver { apply_bullet_ccd_bodies(mut w) }
-    update_sleep_islands(mut w, out_n, dt)
-    w.awake_dirty = true
-    Physics3DStats {
-        body_count: w.live_count,
-        active_count: active,
-        contact_count: out_n.to_u32(),
-        terrain_contact_count: 0u32,
-        sensor_count: sensor_n,
-    }
+    w.finish_island_step(st)
 }
