@@ -1010,7 +1010,7 @@ priv fn emit_obb_face_contacts(
         if ci >= 8u64 { break }
         let rel = poly_a[ci]
         let depth = -dv_dot(rel, ref_n_out)
-        if depth >= -1e-5 {
+        if depth >= -0.005 {
             let world_pt = dv_add(face_center, rel)
             let dup = for di in 0..cand_n {
                 if di < 8u64 && dv_len_sq(dv_sub(cand_pt[di], world_pt)) < 1e-10 {
@@ -2741,6 +2741,12 @@ priv struct JointExtState3D {
     body_a_gen: u32
     body_b_gen: u32
     initialized: bool
+    d6_jl0: f64 = 0.0
+    d6_jl1: f64 = 0.0
+    d6_jl2: f64 = 0.0
+    d6_ja0: f64 = 0.0
+    d6_ja1: f64 = 0.0
+    d6_ja2: f64 = 0.0
 }
 
 priv fn duplicate_joint_ext_state_3d(e: view JointExtState3D) -> JointExtState3D {
@@ -2750,6 +2756,8 @@ priv fn duplicate_joint_ext_state_3d(e: view JointExtState3D) -> JointExtState3D
         j_swing: e.j_swing, j_twist: e.j_twist, j_servo: e.j_servo,
         last_force: e.last_force, last_torque: e.last_torque,
         body_a_gen: e.body_a_gen, body_b_gen: e.body_b_gen, initialized: e.initialized,
+        d6_jl0: e.d6_jl0, d6_jl1: e.d6_jl1, d6_jl2: e.d6_jl2,
+        d6_ja0: e.d6_ja0, d6_ja1: e.d6_ja1, d6_ja2: e.d6_ja2,
     }
 }
 
@@ -2760,7 +2768,18 @@ priv fn empty_joint_ext_state_3d() -> JointExtState3D {
         j_swing: 0.0, j_twist: 0.0, j_servo: 0.0,
         last_force: 0.0f32, last_torque: 0.0f32,
         body_a_gen: 0u32, body_b_gen: 0u32, initialized: false,
+        d6_jl0: 0.0, d6_jl1: 0.0, d6_jl2: 0.0,
+        d6_ja0: 0.0, d6_ja1: 0.0, d6_ja2: 0.0,
     }
+}
+
+priv fn reset_joint_ext_step_3d(mut e: JointExtState3D) {
+    e.lin_x = 0.0; e.lin_y = 0.0; e.lin_z = 0.0
+    e.ang_x = 0.0; e.ang_y = 0.0; e.ang_z = 0.0
+    e.j_swing = 0.0; e.j_twist = 0.0; e.j_servo = 0.0
+    e.last_force = 0.0f32; e.last_torque = 0.0f32
+    e.d6_jl0 = 0.0; e.d6_jl1 = 0.0; e.d6_jl2 = 0.0
+    e.d6_ja0 = 0.0; e.d6_ja1 = 0.0; e.d6_ja2 = 0.0
 }
 
 priv fn duplicate_joint_3d(j: view Joint3D) -> Joint3D {
@@ -2946,19 +2965,25 @@ priv fn dv_inv_inertia_mul_locked(q: math.Quat, inv_local: math.Vec3, v: P3DVec,
 }
 
 priv fn k_point_col_locked(
-    inv_m: f64,
+    inv_ma: f64,
+    lock_la: u8,
     qa: math.Quat,
     inv_ia: math.Vec3,
     ra: P3DVec,
     has_a: bool,
     lock_aa: u8,
+    inv_mb: f64,
+    lock_lb: u8,
     qb: math.Quat,
     inv_ib: math.Vec3,
     rb: P3DVec,
     lock_ab: u8,
     axis: P3DVec,
 ) -> P3DVec {
-    let res = dv_scale(axis, inv_m)
+    let res = dv_add(
+        apply_axis_lock_d3(dv_scale(axis, inv_ma), lock_la),
+        apply_axis_lock_d3(dv_scale(axis, inv_mb), lock_lb),
+    )
     if has_a {
         let ta = dv_cross(dv_inv_inertia_mul_locked(qa, inv_ia, dv_cross(ra, axis), lock_aa), ra)
         res = dv_add(res, ta)
@@ -2976,7 +3001,7 @@ priv fn joint_softness_params(hz: f32, zeta: f32, dt64: f64) -> (f64, f64) {
     let a1 = 2.0 * z + dt64 * omega
     let a2 = dt64 * omega * a1
     let cfm_frac = 1.0 / (1.0 + a2)
-    let bias_rate = (omega / a1) * (1.0 - cfm_frac)
+    let bias_rate = omega / a1
     (bias_rate, cfm_frac)
 }
 
@@ -3010,6 +3035,7 @@ priv fn apply_angular_3d_constraint(
     mut wb: P3DVec,
     bias_rate: f64,
     cfm_frac: f64,
+    j_acc: P3DVec,
 ) -> P3DVec {
     let rw = dv_sub(wb, wa)
     let rhs = dv_sub(dv_scale(err_vec, bias_rate), rw)
@@ -3026,13 +3052,8 @@ priv fn apply_angular_3d_constraint(
         if dyn_a { dv_inv_inertia_mul_locked(qa, inv_ia, ax_z, lock_aa) } else { dv(0.0, 0.0, 0.0) },
         if dyn_b { dv_inv_inertia_mul_locked(qb, inv_ib, ax_z, lock_ab) } else { dv(0.0, 0.0, 0.0) },
     )
-    if cfm_frac > 0.0 {
-        let diag = (c0.x + c1.y + c2.z) * (cfm_frac / 3.0)
-        c0 = dv(c0.x + diag, c0.y, c0.z)
-        c1 = dv(c1.x, c1.y + diag, c1.z)
-        c2 = dv(c2.x, c2.y, c2.z + diag)
-    }
-    let j_ang = solve_3x3_sym(c0, c1, c2, rhs)
+    let u = solve_3x3_sym(c0, c1, c2, rhs)
+    let j_ang = dv_sub(dv_scale(u, 1.0 - cfm_frac), dv_scale(j_acc, cfm_frac))
     if dv_is_finite(j_ang) {
         if dyn_a { wa = dv_sub(wa, dv_inv_inertia_mul_locked(qa, inv_ia, j_ang, lock_aa)) }
         if dyn_b { wb = dv_add(wb, dv_inv_inertia_mul_locked(qb, inv_ib, j_ang, lock_ab)) }
@@ -3081,6 +3102,115 @@ priv fn apply_joint_angular_damping(
     }
 }
 
+priv fn apply_all_joint_angular_damping(joints: [Joint3D], mut bodies: [Body3D], dt64: f64) {
+    if !std.f64.is_finite(dt64) || dt64 <= 0.0 { return }
+    let b_len = bodies.len()
+    for ji in 0..joints.len() {
+        let jnt: view Joint3D = joints[ji]
+        if !jnt.alive || !std.f32.is_finite(jnt.joint_damping) || jnt.joint_damping <= 0.0f32 { continue }
+        let damped_kind = jnt.kind == .Hinge || jnt.kind == .SwingTwist || jnt.kind == .Generic6Dof
+        if !damped_kind { continue }
+        let ib = jnt.body_b.id.to_u64()
+        if jnt.body_b.is_none() || ib >= b_len || !bodies[ib].alive || bodies[ib].gen != jnt.body_b.gen { continue }
+        let is_world = jnt.body_a.is_none()
+        let raw_ia = jnt.body_a.id.to_u64()
+        let ia = 0u64
+        if !is_world {
+            if raw_ia >= b_len || raw_ia == ib || !bodies[raw_ia].alive || bodies[raw_ia].gen != jnt.body_a.gen { continue }
+            ia = raw_ia
+        }
+        let dyn_a = !is_world && body_is_dynamic(bodies[ia].kind)
+        let dyn_b = body_is_dynamic(bodies[ib].kind)
+        if !dyn_a && !dyn_b { continue }
+        let qa = if is_world { math.Quat.IDENTITY } else { bodies[ia].rot }
+        let inv_ia = if dyn_a { bodies[ia].inv_inertia_local } else { math.Vec3.ZERO }
+        let lock_aa = if dyn_a { bodies[ia].lock_ang_axes } else { 0u8 }
+        let wa = if is_world || bodies[ia].kind == .Static { dv(0.0, 0.0, 0.0) } else { dv_from_v3(bodies[ia].ang_vel) }
+        let qb = bodies[ib].rot
+        let inv_ib = if dyn_b { bodies[ib].inv_inertia_local } else { math.Vec3.ZERO }
+        let lock_ab = if dyn_b { bodies[ib].lock_ang_axes } else { 0u8 }
+        let wb = if bodies[ib].kind == .Static { dv(0.0, 0.0, 0.0) } else { dv_from_v3(bodies[ib].ang_vel) }
+        apply_joint_angular_damping(jnt.joint_damping, dt64, qa, inv_ia, dyn_a, lock_aa, qb, inv_ib, dyn_b, lock_ab, mut wa, mut wb)
+        if dyn_a && bodies[ia].inv_mass > 0.0f32 {
+            let nwa = apply_axis_lock_v3(dv_to_v3(wa), lock_aa)
+            if nwa.is_finite() { bodies[ia].ang_vel = nwa }
+        }
+        if dyn_b && bodies[ib].inv_mass > 0.0f32 {
+            let nwb = apply_axis_lock_v3(dv_to_v3(wb), lock_ab)
+            if nwb.is_finite() { bodies[ib].ang_vel = nwb }
+        }
+    }
+}
+
+priv fn eff_inv_m_along(inv_m: f32, lock_lin: u8, dir: math.Vec3) -> f32 {
+    if lock_lin == 0u8 { return inv_m }
+    let dl = apply_axis_lock_v3(dir, lock_lin)
+    inv_m * dl.dot(dl)
+}
+
+priv fn apply_sphere_rolling_resistance(
+    bodies: [Body3D],
+    body_inv_i: [InvInertia3D],
+    ia_arr: [u32],
+    ib_arr: [u32],
+    sep_arr: [f32],
+    mu_arr: [f32],
+    jn_arr: [f32],
+    col_start: [u32; 12],
+    col_count: [u32; 12],
+    mut b_wx: [f32],
+    mut b_wy: [f32],
+    mut b_wz: [f32],
+) {
+    let b_len = std.num.min(bodies.len(), std.num.min(body_inv_i.len(), std.num.min(b_wx.len(), std.num.min(b_wy.len(), b_wz.len()))))
+    let p_cap = std.num.min(ia_arr.len(), std.num.min(ib_arr.len(), std.num.min(sep_arr.len(), std.num.min(mu_arr.len(), jn_arr.len()))))
+    for col in 0..PHYSICS3D_COLOR_COUNT {
+        let start = col_start[col].to_u64()
+        let cnt = col_count[col].to_u64()
+        for pi in start..(start + cnt) {
+            if pi >= p_cap { break }
+            let jn_v = jn_arr[pi]
+            if jn_v <= 0.0f32 || sep_arr[pi] > 0.0f32 { continue }
+            let ib = ib_arr[pi].to_u64()
+            if ib >= b_len { continue }
+            let ia = ia_arr[pi].to_u64()
+            let has_a = ia_arr[pi] != 0xFFFFFFFFu32 && ia < b_len
+            let roll_r = match bodies[ib].shape {
+                .Sphere { radius } => radius,
+                _ => if has_a { match bodies[ia].shape { .Sphere { radius } => radius, _ => 0.0f32 } } else { 0.0f32 },
+            }
+            if roll_r <= 0.0f32 { continue }
+            let wx_b = b_wx[ib]; let wy_b = b_wy[ib]; let wz_b = b_wz[ib]
+            let wx_a = if has_a { b_wx[ia] } else { 0.0f32 }
+            let wy_a = if has_a { b_wy[ia] } else { 0.0f32 }
+            let wz_a = if has_a { b_wz[ia] } else { 0.0f32 }
+            let rwx = wx_b - wx_a; let rwy = wy_b - wy_a; let rwz = wz_b - wz_a
+            let rw2 = rwx * rwx + rwy * rwy + rwz * rwz
+            if !std.f32.is_finite(rw2) || rw2 <= 1e-10f32 { continue }
+            let rw_len = std.f32.sqrt(rw2)
+            let max_jr = jn_v * mu_arr[pi] * roll_r * 0.05f32
+            if !std.f32.is_finite(max_jr) || max_jr <= 0.0f32 { continue }
+            let dir_x = rwx / rw_len; let dir_y = rwy / rw_len; let dir_z = rwz / rw_len
+            let dir_v = math.Vec3.new(dir_x, dir_y, dir_z)
+            let da_i = if has_a && body_is_dynamic(bodies[ia].kind) { inv_inertia_3d_mul(body_inv_i[ia], dir_v) } else { math.Vec3.ZERO }
+            let db_i = if body_is_dynamic(bodies[ib].kind) { inv_inertia_3d_mul(body_inv_i[ib], dir_v) } else { math.Vec3.ZERO }
+            let k_r = da_i.add(db_i).dot(dir_v)
+            if !std.f32.is_finite(k_r) || k_r <= 1e-8f32 { continue }
+            let jr = std.f32.min(max_jr, rw_len / k_r)
+            if body_is_dynamic(bodies[ib].kind) {
+                b_wx[ib] = wx_b - db_i.x * jr
+                b_wy[ib] = wy_b - db_i.y * jr
+                b_wz[ib] = wz_b - db_i.z * jr
+            }
+            if has_a && body_is_dynamic(bodies[ia].kind) {
+                b_wx[ia] = wx_a + da_i.x * jr
+                b_wy[ia] = wy_a + da_i.y * jr
+                b_wz[ia] = wz_a + da_i.z * jr
+            }
+        }
+    }
+}
+
 priv fn vec_at_axis(v: math.Vec3, k: u64) -> f64 {
     match k { 0u64 => v.x.to_f64(), 1u64 => v.y.to_f64(), _ => v.z.to_f64() }
 }
@@ -3093,7 +3223,7 @@ priv fn solve_single_joint_vel(
     inv_dt: f64,
 ) -> (bool, JointSolverState3D) {
     let ext = empty_joint_ext_state_3d()
-    solve_single_joint_vel_ex(jnt, mut st, mut ext, mut bodies, dt64, inv_dt)
+    solve_single_joint_vel_ex(jnt, mut st, mut ext, mut bodies, dt64, inv_dt, false)
 }
 
 priv fn solve_single_joint_vel_ex(
@@ -3103,8 +3233,10 @@ priv fn solve_single_joint_vel_ex(
     mut bodies: [Body3D],
     dt64: f64,
     inv_dt: f64,
+    relax_only: bool,
 ) -> (bool, JointSolverState3D) {
     if !jnt.alive { return (false, st) }
+    if relax_only && jnt.kind == .Spring { return (false, st) }
     let ib = jnt.body_b.id.to_u64()
     if jnt.body_b.is_none() || ib >= bodies.len() || !bodies[ib].alive || bodies[ib].gen != jnt.body_b.gen { return (false, st) }
     let is_world = jnt.body_a.is_none()
@@ -3143,9 +3275,13 @@ priv fn solve_single_joint_vel_ex(
     let rb = dquat_rot_vec(qb, dv_from_v3(jnt.local_anchor_b))
     let pb_w = dv_add(pb_c, rb)
 
-    let (bias_rate, cfm_frac) = joint_softness_params(jnt.softness_hz, jnt.softness_zeta, dt64)
-    let step_lin_imp = dv(0.0, 0.0, 0.0)
-    let step_ang_imp = dv(0.0, 0.0, 0.0)
+    let (raw_bias, raw_cfm) = joint_softness_params(jnt.softness_hz, jnt.softness_zeta, dt64)
+    let bias_rate = if relax_only { 0.0 } else { raw_bias }
+    let cfm_frac = if relax_only { 0.0 } else { raw_cfm }
+    let ms = 1.0 - cfm_frac
+    let orig_lx = ext.lin_x; let orig_ly = ext.lin_y; let orig_lz = ext.lin_z
+    let orig_ax = ext.ang_x; let orig_ay = ext.ang_y; let orig_az = ext.ang_z
+    let orig_f = ext.last_force; let orig_tq = ext.last_torque
 
     match jnt.kind {
         .Spring => {
@@ -3174,7 +3310,7 @@ priv fn solve_single_joint_vel_ex(
                     if std.f64.is_finite(dj) && std.f64.abs(dj) > 0.0 {
                         st.j_lin = st.j_lin + dj
                         let imp = dv_scale(u, dj)
-                        step_lin_imp = imp
+                        ext.lin_x = ext.lin_x + imp.x; ext.lin_y = ext.lin_y + imp.y; ext.lin_z = ext.lin_z + imp.z
                         if dyn_a && inv_ma > 0.0 {
                             va = dv_sub(va, apply_axis_lock_d3(dv_scale(imp, inv_ma), lock_la))
                             wa = dv_sub(wa, dv_inv_inertia_mul_locked(qa, inv_ia, dv_cross(ra, imp), lock_aa))
@@ -3207,23 +3343,22 @@ priv fn solve_single_joint_vel_ex(
                         + (if dyn_a { dv_dot(r_a_u, dv_inv_inertia_mul_locked(qa, inv_ia, r_a_u, lock_aa)) } else { 0.0 })
                         + (if dyn_b { dv_dot(r_b_u, dv_inv_inertia_mul_locked(qb, inv_ib, r_b_u, lock_ab)) } else { 0.0 })
                     if k_lin > 1e-18 && std.f64.is_finite(k_lin) {
-                        let k_eff = k_lin * (1.0 + cfm_frac)
                         let dj = 0.0
                         if bilateral {
                             let c_err = dist - rest_l
-                            let raw_dj = -(vn + bias_rate * c_err) / k_eff
+                            let raw_dj = ms * (-(vn + bias_rate * c_err)) / k_lin - cfm_frac * st.j_lin
                             let new_j = st.j_lin + raw_dj
                             dj = new_j - st.j_lin
                             st.j_lin = new_j
                         } else if dist >= rest_l {
                             let c_err = dist - rest_l
-                            let raw_dj = -(vn + bias_rate * c_err) / k_eff
+                            let raw_dj = ms * (-(vn + bias_rate * c_err)) / k_lin - cfm_frac * st.j_lin
                             let new_j = std.f64.min(0.0, st.j_lin + raw_dj)
                             dj = new_j - st.j_lin
                             st.j_lin = new_j
                         } else if dist <= min_l {
                             let c_err = dist - min_l
-                            let raw_dj = -(vn + bias_rate * c_err) / k_eff
+                            let raw_dj = ms * (-(vn + bias_rate * c_err)) / k_lin - cfm_frac * st.j_lin
                             let new_j = std.f64.max(0.0, st.j_lin + raw_dj)
                             dj = new_j - st.j_lin
                             st.j_lin = new_j
@@ -3232,7 +3367,7 @@ priv fn solve_single_joint_vel_ex(
                         }
                         if std.f64.is_finite(dj) && std.f64.abs(dj) > 0.0 {
                             let imp = dv_scale(u, dj)
-                            step_lin_imp = imp
+                            ext.lin_x = ext.lin_x + imp.x; ext.lin_y = ext.lin_y + imp.y; ext.lin_z = ext.lin_z + imp.z
                             if dyn_a && inv_ma > 0.0 {
                                 va = dv_sub(va, apply_axis_lock_d3(dv_scale(imp, inv_ma), lock_la))
                                 wa = dv_sub(wa, dv_inv_inertia_mul_locked(qa, inv_ia, dv_cross(ra, imp), lock_aa))
@@ -3249,22 +3384,15 @@ priv fn solve_single_joint_vel_ex(
         .BallSocket | .Hinge | .Fixed | .SwingTwist => {
             let err = dv_sub(pb_w, pa_w)
             let err_l = std.f64.sqrt(dv_len_sq(err))
-            let slop_err = if err_l > 0.004 { dv_scale(err, (err_l - 0.004) / err_l) } else { dv(0.0, 0.0, 0.0) }
+            let slop_err = if cfm_frac > 0.0 { err } else if err_l > 0.004 { dv_scale(err, (err_l - 0.004) / err_l) } else { dv(0.0, 0.0, 0.0) }
             let rv = dv_sub(dv_add(vb, dv_cross(wb, rb)), dv_add(va, dv_cross(wa, ra)))
             let rhs = dv_scale(dv_add(rv, dv_scale(slop_err, bias_rate)), -1.0)
-            let inv_m = inv_ma + inv_mb
-            let c0 = k_point_col_locked(inv_m, qa, inv_ia, ra, dyn_a, lock_aa, qb, inv_ib, rb, lock_ab, dv(1.0, 0.0, 0.0))
-            let c1 = k_point_col_locked(inv_m, qa, inv_ia, ra, dyn_a, lock_aa, qb, inv_ib, rb, lock_ab, dv(0.0, 1.0, 0.0))
-            let c2 = k_point_col_locked(inv_m, qa, inv_ia, ra, dyn_a, lock_aa, qb, inv_ib, rb, lock_ab, dv(0.0, 0.0, 1.0))
-            if cfm_frac > 0.0 {
-                let d_cfm = (c0.x + c1.y + c2.z) * (cfm_frac / 3.0)
-                c0 = dv(c0.x + d_cfm, c0.y, c0.z)
-                c1 = dv(c1.x, c1.y + d_cfm, c1.z)
-                c2 = dv(c2.x, c2.y, c2.z + d_cfm)
-            }
-            let imp = solve_3x3_sym(c0, c1, c2, rhs)
+            let c0 = k_point_col_locked(inv_ma, lock_la, qa, inv_ia, ra, dyn_a, lock_aa, inv_mb, lock_lb, qb, inv_ib, rb, lock_ab, dv(1.0, 0.0, 0.0))
+            let c1 = k_point_col_locked(inv_ma, lock_la, qa, inv_ia, ra, dyn_a, lock_aa, inv_mb, lock_lb, qb, inv_ib, rb, lock_ab, dv(0.0, 1.0, 0.0))
+            let c2 = k_point_col_locked(inv_ma, lock_la, qa, inv_ia, ra, dyn_a, lock_aa, inv_mb, lock_lb, qb, inv_ib, rb, lock_ab, dv(0.0, 0.0, 1.0))
+            let u = solve_3x3_sym(c0, c1, c2, rhs)
+            let imp = dv_sub(dv_scale(u, ms), dv_scale(dv(ext.lin_x, ext.lin_y, ext.lin_z), cfm_frac))
             if dv_is_finite(imp) {
-                step_lin_imp = dv_add(step_lin_imp, imp)
                 ext.lin_x = ext.lin_x + imp.x
                 ext.lin_y = ext.lin_y + imp.y
                 ext.lin_z = ext.lin_z + imp.z
@@ -3280,8 +3408,7 @@ priv fn solve_single_joint_vel_ex(
             if jnt.kind == .Fixed {
                 let q_target = qa.mul(jnt.ref_q_rel).normalize_or_identity()
                 let err_w = quat_err_rotvec_f64(qb, q_target)
-                let j_a = apply_angular_3d_constraint(err_w, qa, inv_ia, dyn_a, lock_aa, qb, inv_ib, dyn_b, lock_ab, mut wa, mut wb, bias_rate, cfm_frac)
-                step_ang_imp = dv_add(step_ang_imp, j_a)
+                let j_a = apply_angular_3d_constraint(err_w, qa, inv_ia, dyn_a, lock_aa, qb, inv_ib, dyn_b, lock_ab, mut wa, mut wb, bias_rate, cfm_frac, dv(ext.ang_x, ext.ang_y, ext.ang_z))
                 ext.ang_x = ext.ang_x + j_a.x
                 ext.ang_y = ext.ang_y + j_a.y
                 ext.ang_z = ext.ang_z + j_a.z
@@ -3312,7 +3439,7 @@ priv fn solve_single_joint_vel_ex(
                     let j2 = (-k01 * rhs1 + k00 * rhs2) * inv_d2
                     let j_ang = dv_add(dv_scale(b1, j1), dv_scale(b2, j2))
                     if dv_is_finite(j_ang) {
-                        step_ang_imp = dv_add(step_ang_imp, j_ang)
+                        ext.ang_x = ext.ang_x + j_ang.x; ext.ang_y = ext.ang_y + j_ang.y; ext.ang_z = ext.ang_z + j_ang.z
                         if dyn_a { wa = dv_sub(wa, dv_inv_inertia_mul_locked(qa, inv_ia, j_ang, lock_aa)) }
                         if dyn_b { wb = dv_add(wb, dv_inv_inertia_mul_locked(qb, inv_ib, j_ang, lock_ab)) }
                     }
@@ -3327,22 +3454,28 @@ priv fn solve_single_joint_vel_ex(
                     let ref_b_w = parallel_transport_perp(ref_b_raw, ax_b, ax_a)
                     let perp_a = dv_cross(ax_a, ref_a_w)
                     let ang = std.f64.atan2(dv_dot(ref_b_w, perp_a), dv_dot(ref_b_w, ref_a_w))
-                    if jnt.servo_enabled && jnt.max_motor_torque > 0.0f32 {
+                    if !relax_only && jnt.servo_enabled && jnt.max_motor_torque > 0.0f32 {
                         let pi = 3.141592653589793
                         let err_s = jnt.servo_target.to_f64() - ang
                         if err_s > pi { err_s = err_s - 2.0 * pi } else if err_s < -pi { err_s = err_s + 2.0 * pi }
-                        let w_rel = dv_dot(dv_sub(wb, wa), ax_a)
-                        let tgt_w = jnt.servo_stiffness.to_f64() * err_s - jnt.servo_damping.to_f64() * w_rel
-                        let dj_s = (tgt_w - w_rel) / k_ax
-                        let max_j = jnt.max_motor_torque.to_f64() * dt64
-                        let new_js = std.f64.clamp(ext.j_servo + dj_s, -max_j, max_j)
-                        let apply_js = new_js - ext.j_servo
-                        ext.j_servo = new_js
-                        let js_v = dv_scale(ax_a, apply_js)
-                        step_ang_imp = dv_add(step_ang_imp, js_v)
-                        if dyn_a { wa = dv_sub(wa, dv_inv_inertia_mul_locked(qa, inv_ia, js_v, lock_aa)) }
-                        if dyn_b { wb = dv_add(wb, dv_inv_inertia_mul_locked(qb, inv_ib, js_v, lock_ab)) }
-                    } else if jnt.max_motor_torque > 0.0f32 {
+                        let kp = jnt.servo_stiffness.to_f64()
+                        let kd = jnt.servo_damping.to_f64()
+                        let denom_pd = dt64 * (kd + dt64 * kp)
+                        if denom_pd > 1e-12 && std.f64.is_finite(denom_pd) {
+                            let gamma_pd = 1.0 / denom_pd
+                            let beta_pd = (dt64 * kp) / (kd + dt64 * kp)
+                            let w_rel = dv_dot(dv_sub(wb, wa), ax_a)
+                            let dj_s = (beta_pd * inv_dt * err_s - w_rel - gamma_pd * ext.j_servo) / (k_ax + gamma_pd)
+                            let max_j = jnt.max_motor_torque.to_f64() * dt64
+                            let new_js = std.f64.clamp(ext.j_servo + dj_s, -max_j, max_j)
+                            let apply_js = new_js - ext.j_servo
+                            ext.j_servo = new_js
+                            let js_v = dv_scale(ax_a, apply_js)
+                            ext.ang_x = ext.ang_x + js_v.x; ext.ang_y = ext.ang_y + js_v.y; ext.ang_z = ext.ang_z + js_v.z
+                            if dyn_a { wa = dv_sub(wa, dv_inv_inertia_mul_locked(qa, inv_ia, js_v, lock_aa)) }
+                            if dyn_b { wb = dv_add(wb, dv_inv_inertia_mul_locked(qb, inv_ib, js_v, lock_ab)) }
+                        }
+                    } else if !relax_only && jnt.max_motor_torque > 0.0f32 {
                         let w_rel = dv_dot(dv_sub(wb, wa), ax_a)
                         let dj_m = (jnt.motor_speed.to_f64() - w_rel) / k_ax
                         let max_j = jnt.max_motor_torque.to_f64() * dt64
@@ -3350,7 +3483,7 @@ priv fn solve_single_joint_vel_ex(
                         let apply_jm = new_jm - st.j_motor
                         st.j_motor = new_jm
                         let jm_v = dv_scale(ax_a, apply_jm)
-                        step_ang_imp = dv_add(step_ang_imp, jm_v)
+                        ext.ang_x = ext.ang_x + jm_v.x; ext.ang_y = ext.ang_y + jm_v.y; ext.ang_z = ext.ang_z + jm_v.z
                         if dyn_a { wa = dv_sub(wa, dv_inv_inertia_mul_locked(qa, inv_ia, jm_v, lock_aa)) }
                         if dyn_b { wb = dv_add(wb, dv_inv_inertia_mul_locked(qb, inv_ib, jm_v, lock_ab)) }
                     }
@@ -3364,31 +3497,31 @@ priv fn solve_single_joint_vel_ex(
                         if rel > pi { rel = rel - 2.0 * pi } else if rel < -pi { rel = rel + 2.0 * pi }
                         let w_rel_l = dv_dot(dv_sub(wb, wa), ax_a)
                         if half <= 1e-6 {
-                            let dj_l = (bias_rate * (-rel) - w_rel_l) / k_ax
+                            let dj_l = ms * (bias_rate * (-rel) - w_rel_l) / k_ax - cfm_frac * st.j_lim
                             let new_jl = st.j_lim + dj_l
                             let apply_jl = new_jl - st.j_lim
                             st.j_lim = new_jl
                             let jl_v = dv_scale(ax_a, apply_jl)
-                            step_ang_imp = dv_add(step_ang_imp, jl_v)
+                            ext.ang_x = ext.ang_x + jl_v.x; ext.ang_y = ext.ang_y + jl_v.y; ext.ang_z = ext.ang_z + jl_v.z
                             if dyn_a { wa = dv_sub(wa, dv_inv_inertia_mul_locked(qa, inv_ia, jl_v, lock_aa)) }
                             if dyn_b { wb = dv_add(wb, dv_inv_inertia_mul_locked(qb, inv_ib, jl_v, lock_ab)) }
                         } else if half < pi - 1e-6 {
                             if rel <= -half {
-                                let dj_l = (bias_rate * (-half - rel) - w_rel_l) / k_ax
+                                let dj_l = ms * (bias_rate * (-half - rel) - w_rel_l) / k_ax - cfm_frac * st.j_lim
                                 let new_jl = std.f64.max(0.0, st.j_lim + dj_l)
                                 let apply_jl = new_jl - st.j_lim
                                 st.j_lim = new_jl
                                 let jl_v = dv_scale(ax_a, apply_jl)
-                                step_ang_imp = dv_add(step_ang_imp, jl_v)
+                                ext.ang_x = ext.ang_x + jl_v.x; ext.ang_y = ext.ang_y + jl_v.y; ext.ang_z = ext.ang_z + jl_v.z
                                 if dyn_a { wa = dv_sub(wa, dv_inv_inertia_mul_locked(qa, inv_ia, jl_v, lock_aa)) }
                                 if dyn_b { wb = dv_add(wb, dv_inv_inertia_mul_locked(qb, inv_ib, jl_v, lock_ab)) }
                             } else if rel >= half {
-                                let dj_l = (bias_rate * (half - rel) - w_rel_l) / k_ax
+                                let dj_l = ms * (bias_rate * (half - rel) - w_rel_l) / k_ax - cfm_frac * st.j_lim
                                 let new_jl = std.f64.min(0.0, st.j_lim + dj_l)
                                 let apply_jl = new_jl - st.j_lim
                                 st.j_lim = new_jl
                                 let jl_v = dv_scale(ax_a, apply_jl)
-                                step_ang_imp = dv_add(step_ang_imp, jl_v)
+                                ext.ang_x = ext.ang_x + jl_v.x; ext.ang_y = ext.ang_y + jl_v.y; ext.ang_z = ext.ang_z + jl_v.z
                                 if dyn_a { wa = dv_sub(wa, dv_inv_inertia_mul_locked(qa, inv_ia, jl_v, lock_aa)) }
                                 if dyn_b { wb = dv_add(wb, dv_inv_inertia_mul_locked(qb, inv_ib, jl_v, lock_ab)) }
                             } else {
@@ -3399,7 +3532,6 @@ priv fn solve_single_joint_vel_ex(
                         }
                     }
                 }
-                apply_joint_angular_damping(jnt.joint_damping, dt64, qa, inv_ia, dyn_a, lock_aa, qb, inv_ib, dyn_b, lock_ab, mut wa, mut wb)
             } else if jnt.kind == .SwingTwist {
                 let ax_a = dv_norm_or(dquat_rot_vec(qa, dv_from_v3(jnt.local_axis_a)), dv(0.0, 1.0, 0.0))
                 let ax_b = dv_norm_or(dquat_rot_vec(qb, dv_from_v3(jnt.local_axis_b)), dv(0.0, 1.0, 0.0))
@@ -3424,19 +3556,19 @@ priv fn solve_single_joint_vel_ex(
                         let grad_local_y = ey / lim_y
                         let grad_local_z = ez / lim_z
                         let corr_ax = dv_norm_or(dv_add(dv_scale(ref_a_w, grad_local_y), dv_scale(bin_a_w, grad_local_z)), s_axis)
-                        let s_err = std.f64.max(0.0, (ell - 1.0) * std.f64.min(lim_y, lim_z) - 0.02)
+                        let s_err = if cfm_frac > 0.0 { (ell - 1.0) * std.f64.min(lim_y, lim_z) } else { std.f64.max(0.0, (ell - 1.0) * std.f64.min(lim_y, lim_z) - 0.02) }
                         let k_sw = dv_dot(corr_ax, dv_add(
                             if dyn_a { dv_inv_inertia_mul_locked(qa, inv_ia, corr_ax, lock_aa) } else { dv(0.0, 0.0, 0.0) },
                             if dyn_b { dv_inv_inertia_mul_locked(qb, inv_ib, corr_ax, lock_ab) } else { dv(0.0, 0.0, 0.0) },
                         ))
                         if k_sw > 1e-18 && std.f64.is_finite(k_sw) {
                             let w_sw = dv_dot(dv_sub(wb, wa), corr_ax)
-                            let dj_sw = (-bias_rate * s_err - w_sw) / (k_sw * (1.0 + cfm_frac))
+                            let dj_sw = ms * (-bias_rate * s_err - w_sw) / k_sw - cfm_frac * ext.j_swing
                             let new_jsw = std.f64.min(0.0, ext.j_swing + dj_sw)
                             let app_sw = new_jsw - ext.j_swing
                             ext.j_swing = new_jsw
                             let jv = dv_scale(corr_ax, app_sw)
-                            step_ang_imp = dv_add(step_ang_imp, jv)
+                            ext.ang_x = ext.ang_x + jv.x; ext.ang_y = ext.ang_y + jv.y; ext.ang_z = ext.ang_z + jv.z
                             if dyn_a { wa = dv_sub(wa, dv_inv_inertia_mul_locked(qa, inv_ia, jv, lock_aa)) }
                             if dyn_b { wb = dv_add(wb, dv_inv_inertia_mul_locked(qb, inv_ib, jv, lock_ab)) }
                         }
@@ -3456,46 +3588,55 @@ priv fn solve_single_joint_vel_ex(
                     if dyn_b { dv_inv_inertia_mul_locked(qb, inv_ib, ax_a, lock_ab) } else { dv(0.0, 0.0, 0.0) },
                 ))
                 if k_tw > 1e-18 && std.f64.is_finite(k_tw) {
-                    if jnt.servo_enabled && jnt.max_motor_torque > 0.0f32 {
-                        let w_tw = dv_dot(dv_sub(wb, wa), ax_a)
-                        let tgt_w = jnt.servo_stiffness.to_f64() * (jnt.servo_target.to_f64() - tw_ang) - jnt.servo_damping.to_f64() * w_tw
-                        let dj_s = (tgt_w - w_tw) / k_tw
-                        let max_j = jnt.max_motor_torque.to_f64() * dt64
-                        let new_js = std.f64.clamp(ext.j_servo + dj_s, -max_j, max_j)
-                        let app_s = new_js - ext.j_servo
-                        ext.j_servo = new_js
-                        let sv = dv_scale(ax_a, app_s)
-                        step_ang_imp = dv_add(step_ang_imp, sv)
-                        if dyn_a { wa = dv_sub(wa, dv_inv_inertia_mul_locked(qa, inv_ia, sv, lock_aa)) }
-                        if dyn_b { wb = dv_add(wb, dv_inv_inertia_mul_locked(qb, inv_ib, sv, lock_ab)) }
+                    if !relax_only && jnt.servo_enabled && jnt.max_motor_torque > 0.0f32 {
+                        let pi = 3.141592653589793
+                        let err_s = jnt.servo_target.to_f64() - tw_ang
+                        if err_s > pi { err_s = err_s - 2.0 * pi } else if err_s < -pi { err_s = err_s + 2.0 * pi }
+                        let kp = jnt.servo_stiffness.to_f64()
+                        let kd = jnt.servo_damping.to_f64()
+                        let denom_pd = dt64 * (kd + dt64 * kp)
+                        if denom_pd > 1e-12 && std.f64.is_finite(denom_pd) {
+                            let gamma_pd = 1.0 / denom_pd
+                            let beta_pd = (dt64 * kp) / (kd + dt64 * kp)
+                            let w_tw = dv_dot(dv_sub(wb, wa), ax_a)
+                            let dj_s = (beta_pd * inv_dt * err_s - w_tw - gamma_pd * ext.j_servo) / (k_tw + gamma_pd)
+                            let max_j = jnt.max_motor_torque.to_f64() * dt64
+                            let new_js = std.f64.clamp(ext.j_servo + dj_s, -max_j, max_j)
+                            let app_s = new_js - ext.j_servo
+                            ext.j_servo = new_js
+                            let sv = dv_scale(ax_a, app_s)
+                            ext.ang_x = ext.ang_x + sv.x; ext.ang_y = ext.ang_y + sv.y; ext.ang_z = ext.ang_z + sv.z
+                            if dyn_a { wa = dv_sub(wa, dv_inv_inertia_mul_locked(qa, inv_ia, sv, lock_aa)) }
+                            if dyn_b { wb = dv_add(wb, dv_inv_inertia_mul_locked(qb, inv_ib, sv, lock_ab)) }
+                        }
                     }
                     if tw_lo <= tw_hi {
                         let w_tw = dv_dot(dv_sub(wb, wa), ax_a)
                         if tw_hi - tw_lo <= 1e-6 {
-                            let dj_t = (bias_rate * (tw_lo - tw_ang) - w_tw) / (k_tw * (1.0 + cfm_frac))
+                            let dj_t = ms * (bias_rate * (tw_lo - tw_ang) - w_tw) / k_tw - cfm_frac * ext.j_twist
                             let new_jt = ext.j_twist + dj_t
                             let app_t = new_jt - ext.j_twist
                             ext.j_twist = new_jt
                             let tv = dv_scale(ax_a, app_t)
-                            step_ang_imp = dv_add(step_ang_imp, tv)
+                            ext.ang_x = ext.ang_x + tv.x; ext.ang_y = ext.ang_y + tv.y; ext.ang_z = ext.ang_z + tv.z
                             if dyn_a { wa = dv_sub(wa, dv_inv_inertia_mul_locked(qa, inv_ia, tv, lock_aa)) }
                             if dyn_b { wb = dv_add(wb, dv_inv_inertia_mul_locked(qb, inv_ib, tv, lock_ab)) }
                         } else if tw_ang < tw_lo {
-                            let dj_t = (bias_rate * (tw_lo - tw_ang) - w_tw) / (k_tw * (1.0 + cfm_frac))
+                            let dj_t = ms * (bias_rate * (tw_lo - tw_ang) - w_tw) / k_tw - cfm_frac * ext.j_twist
                             let new_jt = std.f64.max(0.0, ext.j_twist + dj_t)
                             let app_t = new_jt - ext.j_twist
                             ext.j_twist = new_jt
                             let tv = dv_scale(ax_a, app_t)
-                            step_ang_imp = dv_add(step_ang_imp, tv)
+                            ext.ang_x = ext.ang_x + tv.x; ext.ang_y = ext.ang_y + tv.y; ext.ang_z = ext.ang_z + tv.z
                             if dyn_a { wa = dv_sub(wa, dv_inv_inertia_mul_locked(qa, inv_ia, tv, lock_aa)) }
                             if dyn_b { wb = dv_add(wb, dv_inv_inertia_mul_locked(qb, inv_ib, tv, lock_ab)) }
                         } else if tw_ang > tw_hi {
-                            let dj_t = (bias_rate * (tw_hi - tw_ang) - w_tw) / (k_tw * (1.0 + cfm_frac))
+                            let dj_t = ms * (bias_rate * (tw_hi - tw_ang) - w_tw) / k_tw - cfm_frac * ext.j_twist
                             let new_jt = std.f64.min(0.0, ext.j_twist + dj_t)
                             let app_t = new_jt - ext.j_twist
                             ext.j_twist = new_jt
                             let tv = dv_scale(ax_a, app_t)
-                            step_ang_imp = dv_add(step_ang_imp, tv)
+                            ext.ang_x = ext.ang_x + tv.x; ext.ang_y = ext.ang_y + tv.y; ext.ang_z = ext.ang_z + tv.z
                             if dyn_a { wa = dv_sub(wa, dv_inv_inertia_mul_locked(qa, inv_ia, tv, lock_aa)) }
                             if dyn_b { wb = dv_add(wb, dv_inv_inertia_mul_locked(qb, inv_ib, tv, lock_ab)) }
                         } else {
@@ -3503,7 +3644,6 @@ priv fn solve_single_joint_vel_ex(
                         }
                     }
                 }
-                apply_joint_angular_damping(jnt.joint_damping, dt64, qa, inv_ia, dyn_a, lock_aa, qb, inv_ib, dyn_b, lock_ab, mut wa, mut wb)
             }
         }
         .Slider => {
@@ -3517,13 +3657,15 @@ priv fn solve_single_joint_vel_ex(
                 let ax = perp_axes[pi]
                 let ra_x = dv_cross(ra, ax)
                 let rb_x = dv_cross(rb, ax)
-                let k_p = inv_ma + inv_mb
+                let m_a = dv_dot(apply_axis_lock_d3(ax, lock_la), ax) * inv_ma
+                let m_b = dv_dot(apply_axis_lock_d3(ax, lock_lb), ax) * inv_mb
+                let k_p = m_a + m_b
                     + (if dyn_a { dv_dot(ra_x, dv_inv_inertia_mul_locked(qa, inv_ia, ra_x, lock_aa)) } else { 0.0 })
                     + (if dyn_b { dv_dot(rb_x, dv_inv_inertia_mul_locked(qb, inv_ib, rb_x, lock_ab)) } else { 0.0 })
                 if k_p > 1e-18 && std.f64.is_finite(k_p) {
                     let dj = -(dv_dot(rv, ax) + bias_rate * dv_dot(err, ax)) / (k_p * (1.0 + cfm_frac))
                     let imp = dv_scale(ax, dj)
-                    step_lin_imp = dv_add(step_lin_imp, imp)
+                    ext.lin_x = ext.lin_x + imp.x; ext.lin_y = ext.lin_y + imp.y; ext.lin_z = ext.lin_z + imp.z
                     if dyn_a && inv_ma > 0.0 {
                         va = dv_sub(va, apply_axis_lock_d3(dv_scale(imp, inv_ma), lock_la))
                         wa = dv_sub(wa, dv_inv_inertia_mul_locked(qa, inv_ia, dv_cross(ra, imp), lock_aa))
@@ -3539,36 +3681,45 @@ priv fn solve_single_joint_vel_ex(
             let slide_pos = dv_dot(err, ax_a)
             let ra_s = dv_cross(ra, ax_a)
             let rb_s = dv_cross(rb, ax_a)
-            let k_s = inv_ma + inv_mb
+            let ms_a = dv_dot(apply_axis_lock_d3(ax_a, lock_la), ax_a) * inv_ma
+            let ms_b = dv_dot(apply_axis_lock_d3(ax_a, lock_lb), ax_a) * inv_mb
+            let k_s = ms_a + ms_b
                 + (if dyn_a { dv_dot(ra_s, dv_inv_inertia_mul_locked(qa, inv_ia, ra_s, lock_aa)) } else { 0.0 })
                 + (if dyn_b { dv_dot(rb_s, dv_inv_inertia_mul_locked(qb, inv_ib, rb_s, lock_ab)) } else { 0.0 })
             if k_s > 1e-18 && std.f64.is_finite(k_s) {
-                if jnt.servo_enabled && jnt.max_motor_torque > 0.0f32 {
-                    let v_s = dv_dot(rv, ax_a)
-                    let tgt_v = jnt.servo_stiffness.to_f64() * (jnt.servo_target.to_f64() - slide_pos) - jnt.servo_damping.to_f64() * v_s
-                    let dj_s = (tgt_v - v_s) / k_s
-                    let max_j = jnt.max_motor_torque.to_f64() * dt64
-                    let new_js = std.f64.clamp(ext.j_servo + dj_s, -max_j, max_j)
-                    let imp = dv_scale(ax_a, new_js - ext.j_servo)
-                    ext.j_servo = new_js
-                    step_lin_imp = dv_add(step_lin_imp, imp)
-                    if dyn_a && inv_ma > 0.0 {
-                        va = dv_sub(va, apply_axis_lock_d3(dv_scale(imp, inv_ma), lock_la))
-                        wa = dv_sub(wa, dv_inv_inertia_mul_locked(qa, inv_ia, dv_cross(ra, imp), lock_aa))
+                if !relax_only && jnt.servo_enabled && jnt.max_motor_torque > 0.0f32 {
+                    let kp = jnt.servo_stiffness.to_f64()
+                    let kd = jnt.servo_damping.to_f64()
+                    let denom_pd = dt64 * (kd + dt64 * kp)
+                    if denom_pd > 1e-12 && std.f64.is_finite(denom_pd) {
+                        let gamma_pd = 1.0 / denom_pd
+                        let beta_pd = (dt64 * kp) / (kd + dt64 * kp)
+                        let v_s = dv_dot(rv, ax_a)
+                        let err_s = jnt.servo_target.to_f64() - slide_pos
+                        let dj_s = (beta_pd * inv_dt * err_s - v_s - gamma_pd * ext.j_servo) / (k_s + gamma_pd)
+                        let max_j = jnt.max_motor_torque.to_f64() * dt64
+                        let new_js = std.f64.clamp(ext.j_servo + dj_s, -max_j, max_j)
+                        let imp = dv_scale(ax_a, new_js - ext.j_servo)
+                        ext.j_servo = new_js
+                        ext.lin_x = ext.lin_x + imp.x; ext.lin_y = ext.lin_y + imp.y; ext.lin_z = ext.lin_z + imp.z
+                        if dyn_a && inv_ma > 0.0 {
+                            va = dv_sub(va, apply_axis_lock_d3(dv_scale(imp, inv_ma), lock_la))
+                            wa = dv_sub(wa, dv_inv_inertia_mul_locked(qa, inv_ia, dv_cross(ra, imp), lock_aa))
+                        }
+                        if dyn_b && inv_mb > 0.0 {
+                            vb = dv_add(vb, apply_axis_lock_d3(dv_scale(imp, inv_mb), lock_lb))
+                            wb = dv_add(wb, dv_inv_inertia_mul_locked(qb, inv_ib, dv_cross(rb, imp), lock_ab))
+                        }
+                        rv = dv_sub(dv_add(vb, dv_cross(wb, rb)), dv_add(va, dv_cross(wa, ra)))
                     }
-                    if dyn_b && inv_mb > 0.0 {
-                        vb = dv_add(vb, apply_axis_lock_d3(dv_scale(imp, inv_mb), lock_lb))
-                        wb = dv_add(wb, dv_inv_inertia_mul_locked(qb, inv_ib, dv_cross(rb, imp), lock_ab))
-                    }
-                    rv = dv_sub(dv_add(vb, dv_cross(wb, rb)), dv_add(va, dv_cross(wa, ra)))
-                } else if jnt.max_motor_torque > 0.0f32 {
+                } else if !relax_only && jnt.max_motor_torque > 0.0f32 {
                     let v_s = dv_dot(rv, ax_a)
                     let dj_m = (jnt.motor_speed.to_f64() - v_s) / k_s
                     let max_j = jnt.max_motor_torque.to_f64() * dt64
                     let new_jm = std.f64.clamp(st.j_motor + dj_m, -max_j, max_j)
                     let imp = dv_scale(ax_a, new_jm - st.j_motor)
                     st.j_motor = new_jm
-                    step_lin_imp = dv_add(step_lin_imp, imp)
+                    ext.lin_x = ext.lin_x + imp.x; ext.lin_y = ext.lin_y + imp.y; ext.lin_z = ext.lin_z + imp.z
                     if dyn_a && inv_ma > 0.0 {
                         va = dv_sub(va, apply_axis_lock_d3(dv_scale(imp, inv_ma), lock_la))
                         wa = dv_sub(wa, dv_inv_inertia_mul_locked(qa, inv_ia, dv_cross(ra, imp), lock_aa))
@@ -3584,11 +3735,11 @@ priv fn solve_single_joint_vel_ex(
                     let hi = jnt.upper_lin.x.to_f64()
                     let v_s = dv_dot(rv, ax_a)
                     if slide_pos < lo {
-                        let dj = (bias_rate * (lo - slide_pos) - v_s) / (k_s * (1.0 + cfm_frac))
+                        let dj = ms * (bias_rate * (lo - slide_pos) - v_s) / k_s - cfm_frac * st.j_lim
                         let new_j = std.f64.max(0.0, st.j_lim + dj)
                         let imp = dv_scale(ax_a, new_j - st.j_lim)
                         st.j_lim = new_j
-                        step_lin_imp = dv_add(step_lin_imp, imp)
+                        ext.lin_x = ext.lin_x + imp.x; ext.lin_y = ext.lin_y + imp.y; ext.lin_z = ext.lin_z + imp.z
                         if dyn_a && inv_ma > 0.0 {
                             va = dv_sub(va, apply_axis_lock_d3(dv_scale(imp, inv_ma), lock_la))
                             wa = dv_sub(wa, dv_inv_inertia_mul_locked(qa, inv_ia, dv_cross(ra, imp), lock_aa))
@@ -3598,11 +3749,11 @@ priv fn solve_single_joint_vel_ex(
                             wb = dv_add(wb, dv_inv_inertia_mul_locked(qb, inv_ib, dv_cross(rb, imp), lock_ab))
                         }
                     } else if slide_pos > hi {
-                        let dj = (bias_rate * (hi - slide_pos) - v_s) / (k_s * (1.0 + cfm_frac))
+                        let dj = ms * (bias_rate * (hi - slide_pos) - v_s) / k_s - cfm_frac * st.j_lim
                         let new_j = std.f64.min(0.0, st.j_lim + dj)
                         let imp = dv_scale(ax_a, new_j - st.j_lim)
                         st.j_lim = new_j
-                        step_lin_imp = dv_add(step_lin_imp, imp)
+                        ext.lin_x = ext.lin_x + imp.x; ext.lin_y = ext.lin_y + imp.y; ext.lin_z = ext.lin_z + imp.z
                         if dyn_a && inv_ma > 0.0 {
                             va = dv_sub(va, apply_axis_lock_d3(dv_scale(imp, inv_ma), lock_la))
                             wa = dv_sub(wa, dv_inv_inertia_mul_locked(qa, inv_ia, dv_cross(ra, imp), lock_aa))
@@ -3619,8 +3770,8 @@ priv fn solve_single_joint_vel_ex(
             // Lock all 3 rotational DOFs to initial relative orientation.
             let q_target = qa.mul(jnt.ref_q_rel).normalize_or_identity()
             let err_w = quat_err_rotvec_f64(qb, q_target)
-            let j_a = apply_angular_3d_constraint(err_w, qa, inv_ia, dyn_a, lock_aa, qb, inv_ib, dyn_b, lock_ab, mut wa, mut wb, bias_rate, cfm_frac)
-            step_ang_imp = dv_add(step_ang_imp, j_a)
+            let j_a = apply_angular_3d_constraint(err_w, qa, inv_ia, dyn_a, lock_aa, qb, inv_ib, dyn_b, lock_ab, mut wa, mut wb, bias_rate, cfm_frac, dv(0.0, 0.0, 0.0))
+            ext.ang_x = ext.ang_x + j_a.x; ext.ang_y = ext.ang_y + j_a.y; ext.ang_z = ext.ang_z + j_a.z
         }
         .Generic6Dof => {
             let ax0 = dv_norm_or(dquat_rot_vec(qa, dv_from_v3(jnt.local_axis_a)), dv(1.0, 0.0, 0.0))
@@ -3640,25 +3791,38 @@ priv fn solve_single_joint_vel_ex(
                 let vn = dv_dot(rv, ax)
                 let ra_x = dv_cross(ra, ax)
                 let rb_x = dv_cross(rb, ax)
-                let k_l = inv_ma + inv_mb
+                let mk_a = dv_dot(apply_axis_lock_d3(ax, lock_la), ax) * inv_ma
+                let mk_b = dv_dot(apply_axis_lock_d3(ax, lock_lb), ax) * inv_mb
+                let k_l = mk_a + mk_b
                     + (if dyn_a { dv_dot(ra_x, dv_inv_inertia_mul_locked(qa, inv_ia, ra_x, lock_aa)) } else { 0.0 })
                     + (if dyn_b { dv_dot(rb_x, dv_inv_inertia_mul_locked(qb, inv_ib, rb_x, lock_ab)) } else { 0.0 })
                 if k_l <= 1e-18 || !std.f64.is_finite(k_l) { continue }
+                let old_jl = match k { 0u64 => ext.d6_jl0, 1u64 => ext.d6_jl1, _ => ext.d6_jl2 }
+                let new_jl = old_jl
                 let dj = 0.0
                 if is_locked {
-                    dj = -(vn + bias_rate * disp) / (k_l * (1.0 + cfm_frac))
+                    let raw = ms * (-(vn + bias_rate * disp)) / k_l - cfm_frac * old_jl
+                    new_jl = old_jl + raw
+                    dj = new_jl - old_jl
                 } else {
                     let lo = vec_at_axis(jnt.lower_lin, k)
                     let hi = vec_at_axis(jnt.upper_lin, k)
                     if disp < lo {
-                        dj = std.f64.max(0.0, (bias_rate * (lo - disp) - vn) / (k_l * (1.0 + cfm_frac)))
+                        let raw = ms * (bias_rate * (lo - disp) - vn) / k_l - cfm_frac * old_jl
+                        new_jl = std.f64.max(0.0, old_jl + raw)
+                        dj = new_jl - old_jl
                     } else if disp > hi {
-                        dj = std.f64.min(0.0, (bias_rate * (hi - disp) - vn) / (k_l * (1.0 + cfm_frac)))
+                        let raw = ms * (bias_rate * (hi - disp) - vn) / k_l - cfm_frac * old_jl
+                        new_jl = std.f64.min(0.0, old_jl + raw)
+                        dj = new_jl - old_jl
+                    } else {
+                        new_jl = 0.0
                     }
                 }
+                match k { 0u64 => ext.d6_jl0 = new_jl, 1u64 => ext.d6_jl1 = new_jl, _ => ext.d6_jl2 = new_jl }
                 if std.f64.abs(dj) > 0.0 {
                     let imp = dv_scale(ax, dj)
-                    step_lin_imp = dv_add(step_lin_imp, imp)
+                    ext.lin_x = ext.lin_x + imp.x; ext.lin_y = ext.lin_y + imp.y; ext.lin_z = ext.lin_z + imp.z
                     if dyn_a && inv_ma > 0.0 {
                         va = dv_sub(va, apply_axis_lock_d3(dv_scale(imp, inv_ma), lock_la))
                         wa = dv_sub(wa, dv_inv_inertia_mul_locked(qa, inv_ia, dv_cross(ra, imp), lock_aa))
@@ -3685,33 +3849,49 @@ priv fn solve_single_joint_vel_ex(
                 let a_err = dv_dot(err_w, ax) // moves cur -> ref
                 let rel_ang = -a_err
                 let w_rel = dv_dot(dv_sub(wb, wa), ax)
+                let old_ja = match k { 0u64 => ext.d6_ja0, 1u64 => ext.d6_ja1, _ => ext.d6_ja2 }
+                let new_ja = old_ja
                 let dj = 0.0
                 if is_locked {
-                    dj = (bias_rate * a_err - w_rel) / (k_a * (1.0 + cfm_frac))
+                    let raw = ms * (bias_rate * a_err - w_rel) / k_a - cfm_frac * old_ja
+                    new_ja = old_ja + raw
+                    dj = new_ja - old_ja
                 } else {
                     let lo = match k { 0u64 => jnt.lower_angle.to_f64(), 1u64 => -jnt.swing_limit_y.to_f64(), _ => -jnt.swing_limit_z.to_f64() }
                     let hi = match k { 0u64 => jnt.upper_angle.to_f64(), 1u64 => jnt.swing_limit_y.to_f64(), _ => jnt.swing_limit_z.to_f64() }
                     if rel_ang < lo {
-                        dj = std.f64.max(0.0, (bias_rate * (lo - rel_ang) - w_rel) / (k_a * (1.0 + cfm_frac)))
+                        let raw = ms * (bias_rate * (lo - rel_ang) - w_rel) / k_a - cfm_frac * old_ja
+                        new_ja = std.f64.max(0.0, old_ja + raw)
+                        dj = new_ja - old_ja
                     } else if rel_ang > hi {
-                        dj = std.f64.min(0.0, (bias_rate * (hi - rel_ang) - w_rel) / (k_a * (1.0 + cfm_frac)))
+                        let raw = ms * (bias_rate * (hi - rel_ang) - w_rel) / k_a - cfm_frac * old_ja
+                        new_ja = std.f64.min(0.0, old_ja + raw)
+                        dj = new_ja - old_ja
+                    } else {
+                        new_ja = 0.0
                     }
                 }
+                match k { 0u64 => ext.d6_ja0 = new_ja, 1u64 => ext.d6_ja1 = new_ja, _ => ext.d6_ja2 = new_ja }
                 if std.f64.abs(dj) > 0.0 {
                     let jv = dv_scale(ax, dj)
-                    step_ang_imp = dv_add(step_ang_imp, jv)
+                    ext.ang_x = ext.ang_x + jv.x; ext.ang_y = ext.ang_y + jv.y; ext.ang_z = ext.ang_z + jv.z
                     if dyn_a { wa = dv_sub(wa, dv_inv_inertia_mul_locked(qa, inv_ia, jv, lock_aa)) }
                     if dyn_b { wb = dv_add(wb, dv_inv_inertia_mul_locked(qb, inv_ib, jv, lock_ab)) }
                 }
             }
-            apply_joint_angular_damping(jnt.joint_damping, dt64, qa, inv_ia, dyn_a, lock_aa, qb, inv_ib, dyn_b, lock_ab, mut wa, mut wb)
         }
     }
 
-    let lin_mag = std.f64.sqrt(dv_len_sq(step_lin_imp))
-    let ang_mag = std.f64.sqrt(dv_len_sq(step_ang_imp))
-    if std.f64.is_finite(lin_mag) { ext.last_force = ext.last_force + (lin_mag * inv_dt).to_f32() }
-    if std.f64.is_finite(ang_mag) { ext.last_torque = ext.last_torque + (ang_mag * inv_dt).to_f32() }
+    if relax_only {
+        ext.lin_x = orig_lx; ext.lin_y = orig_ly; ext.lin_z = orig_lz
+        ext.ang_x = orig_ax; ext.ang_y = orig_ay; ext.ang_z = orig_az
+        ext.last_force = orig_f; ext.last_torque = orig_tq
+    } else {
+        let lin_mag = std.f64.sqrt(ext.lin_x * ext.lin_x + ext.lin_y * ext.lin_y + ext.lin_z * ext.lin_z)
+        let ang_mag = std.f64.sqrt(ext.ang_x * ext.ang_x + ext.ang_y * ext.ang_y + ext.ang_z * ext.ang_z)
+        if std.f64.is_finite(lin_mag) { ext.last_force = (lin_mag * inv_dt).to_f32() }
+        if std.f64.is_finite(ang_mag) { ext.last_torque = (ang_mag * inv_dt).to_f32() }
+    }
 
     if dyn_a && inv_ma > 0.0 {
         let nva = apply_axis_lock_v3(dv_to_v3(va), lock_la)
@@ -3857,6 +4037,7 @@ priv fn physics3d_solve_coupled(
     mut bodies: [Body3D],
     joints: [Joint3D],
     mut joint_states: [JointSolverState3D],
+    mut joint_ext_states: [JointExtState3D],
     contacts: [Contact3D],
     contact_count: u64,
     dt: f32,
@@ -3870,9 +4051,18 @@ priv fn physics3d_solve_coupled(
     let dt64 = std.f64.clamp(dt.to_f64(), 1e-4, 0.25)
     let inv_dt = 1.0 / dt64
     let iters = std.num.clamp(iterations, 1u32, 32u32)
-    let n_j = std.num.min(joints.len(), joint_states.len())
+    let n_j = std.num.min(joints.len(), std.num.min(joint_states.len(), joint_ext_states.len()))
     for ji in 0..n_j {
         joint_states[ji] = empty_joint_solver_state_3d()
+        reset_joint_ext_step_3d(mut joint_ext_states[ji])
+        joint_ext_states[ji].initialized = true
+        if joints[ji].alive {
+            joint_ext_states[ji].body_a_gen = if joints[ji].body_a.is_none() { 0u32 } else { joints[ji].body_a.gen }
+            joint_ext_states[ji].body_b_gen = joints[ji].body_b.gen
+        }
+    }
+    if n_j > 0u64 {
+        apply_all_joint_angular_damping(joints, mut bodies, dt64)
     }
     let c_len = contacts.len()
     let s_len = solver_states.len()
@@ -3939,6 +4129,10 @@ priv fn physics3d_solve_coupled(
             let inv_ma = if is_terrain { 0.0f32 } else { bodies[ia].inv_mass }
             let inv_mb = bodies[ib].inv_mass
             if inv_ma + inv_mb <= 0.0f32 { continue }
+            let lock_la = if is_terrain { 0u8 } else { bodies[ia].lock_lin_axes }
+            let lock_aa = if is_terrain { 0u8 } else { bodies[ia].lock_ang_axes }
+            let lock_lb = bodies[ib].lock_lin_axes
+            let lock_ab = bodies[ib].lock_ang_axes
             let pa = if is_terrain { c.point } else { bodies[ia].pos }
             let qa = if is_terrain { math.Quat.IDENTITY } else { bodies[ia].rot }
             let va = if is_terrain { math.Vec3.ZERO } else { bodies[ia].vel }
@@ -3955,34 +4149,34 @@ priv fn physics3d_solve_coupled(
             let rb = c.point.sub(pb)
             let vn = vb.add(wb.cross(rb)).sub(va.add(wa.cross(ra))).dot(unit_n)
             if !std.f32.is_finite(vn) { continue }
-            let ang_ta = if is_terrain { 0.0f32 } else { world_inv_inertia_mul(qa, inv_ia, ra.cross(unit_n)).cross(ra).dot(unit_n) }
-            let ang_tb = world_inv_inertia_mul(qb, inv_ib, rb.cross(unit_n)).cross(rb).dot(unit_n)
-            let denom = inv_ma + inv_mb + ang_ta + ang_tb
+            let ang_ta = if is_terrain { 0.0f32 } else { apply_axis_lock_v3(world_inv_inertia_mul(qa, inv_ia, apply_axis_lock_v3(ra.cross(unit_n), lock_aa)), lock_aa).cross(ra).dot(unit_n) }
+            let ang_tb = apply_axis_lock_v3(world_inv_inertia_mul(qb, inv_ib, apply_axis_lock_v3(rb.cross(unit_n), lock_ab)), lock_ab).cross(rb).dot(unit_n)
+            let denom = eff_inv_m_along(inv_ma, lock_la, unit_n) + eff_inv_m_along(inv_mb, lock_lb, unit_n) + ang_ta + ang_tb
             if denom <= 1e-8f32 || !std.f32.is_finite(denom) { continue }
             let old_jn = solver_states[ci].jn_acc
             let new_jn = std.f32.max(old_jn + (-(vn - solver_states[ci].rest_bias) / denom), 0.0f32)
             let imp = unit_n.scale(new_jn - old_jn)
-            let nva = va.sub(imp.scale(inv_ma))
-            let nwa = if is_terrain { math.Vec3.ZERO } else { wa.sub(world_inv_inertia_mul(qa, inv_ia, ra.cross(imp))) }
-            let nvb = vb.add(imp.scale(inv_mb))
-            let nwb = wb.add(world_inv_inertia_mul(qb, inv_ib, rb.cross(imp)))
+            let nva = apply_axis_lock_v3(va.sub(apply_axis_lock_v3(imp.scale(inv_ma), lock_la)), lock_la)
+            let nwa = if is_terrain { math.Vec3.ZERO } else { apply_axis_lock_v3(wa.sub(apply_axis_lock_v3(world_inv_inertia_mul(qa, inv_ia, apply_axis_lock_v3(ra.cross(imp), lock_aa)), lock_aa)), lock_aa) }
+            let nvb = apply_axis_lock_v3(vb.add(apply_axis_lock_v3(imp.scale(inv_mb), lock_lb)), lock_lb)
+            let nwb = apply_axis_lock_v3(wb.add(apply_axis_lock_v3(world_inv_inertia_mul(qb, inv_ib, apply_axis_lock_v3(rb.cross(imp), lock_ab)), lock_ab)), lock_ab)
             let new_jt1 = solver_states[ci].jt1_acc
             let new_jt2 = solver_states[ci].jt2_acc
             if new_jn > 0.0f32 {
                 let max_jt = new_jn * std.f32.sqrt(std.f32.max(fric_a * fric_b, 0.0f32))
                 let (t1, t2) = tangent_basis(unit_n)
-                let d1 = inv_ma + inv_mb
-                    + (if is_terrain { 0.0f32 } else { world_inv_inertia_mul(qa, inv_ia, ra.cross(t1)).cross(ra).dot(t1) })
-                    + world_inv_inertia_mul(qb, inv_ib, rb.cross(t1)).cross(rb).dot(t1)
+                let d1 = eff_inv_m_along(inv_ma, lock_la, t1) + eff_inv_m_along(inv_mb, lock_lb, t1)
+                    + (if is_terrain { 0.0f32 } else { apply_axis_lock_v3(world_inv_inertia_mul(qa, inv_ia, apply_axis_lock_v3(ra.cross(t1), lock_aa)), lock_aa).cross(ra).dot(t1) })
+                    + apply_axis_lock_v3(world_inv_inertia_mul(qb, inv_ib, apply_axis_lock_v3(rb.cross(t1), lock_ab)), lock_ab).cross(rb).dot(t1)
                 let djt1 = if d1 > 1e-8f32 { -nvb.add(nwb.cross(rb)).sub(nva.add(nwa.cross(ra))).dot(t1) / d1 } else { 0.0f32 }
                 let tmp_f1 = t1.scale(djt1)
-                let tva = nva.sub(tmp_f1.scale(inv_ma))
-                let twa = if is_terrain { math.Vec3.ZERO } else { nwa.sub(world_inv_inertia_mul(qa, inv_ia, ra.cross(tmp_f1))) }
-                let tvb = nvb.add(tmp_f1.scale(inv_mb))
-                let twb = nwb.add(world_inv_inertia_mul(qb, inv_ib, rb.cross(tmp_f1)))
-                let d2 = inv_ma + inv_mb
-                    + (if is_terrain { 0.0f32 } else { world_inv_inertia_mul(qa, inv_ia, ra.cross(t2)).cross(ra).dot(t2) })
-                    + world_inv_inertia_mul(qb, inv_ib, rb.cross(t2)).cross(rb).dot(t2)
+                let tva = nva.sub(apply_axis_lock_v3(tmp_f1.scale(inv_ma), lock_la))
+                let twa = if is_terrain { math.Vec3.ZERO } else { nwa.sub(apply_axis_lock_v3(world_inv_inertia_mul(qa, inv_ia, apply_axis_lock_v3(ra.cross(tmp_f1), lock_aa)), lock_aa)) }
+                let tvb = nvb.add(apply_axis_lock_v3(tmp_f1.scale(inv_mb), lock_lb))
+                let twb = nwb.add(apply_axis_lock_v3(world_inv_inertia_mul(qb, inv_ib, apply_axis_lock_v3(rb.cross(tmp_f1), lock_ab)), lock_ab))
+                let d2 = eff_inv_m_along(inv_ma, lock_la, t2) + eff_inv_m_along(inv_mb, lock_lb, t2)
+                    + (if is_terrain { 0.0f32 } else { apply_axis_lock_v3(world_inv_inertia_mul(qa, inv_ia, apply_axis_lock_v3(ra.cross(t2), lock_aa)), lock_aa).cross(ra).dot(t2) })
+                    + apply_axis_lock_v3(world_inv_inertia_mul(qb, inv_ib, apply_axis_lock_v3(rb.cross(t2), lock_ab)), lock_ab).cross(rb).dot(t2)
                 let djt2 = if d2 > 1e-8f32 { -tvb.add(twb.cross(rb)).sub(tva.add(twa.cross(ra))).dot(t2) / d2 } else { 0.0f32 }
                 let cand1 = new_jt1 + djt1
                 let cand2 = new_jt2 + djt2
@@ -3994,10 +4188,10 @@ priv fn physics3d_solve_coupled(
                 }
                 let f_imp = t1.scale(cand1 - new_jt1).add(t2.scale(cand2 - new_jt2))
                 if f_imp.is_finite() {
-                    nva = nva.sub(f_imp.scale(inv_ma))
-                    if !is_terrain { nwa = nwa.sub(world_inv_inertia_mul(qa, inv_ia, ra.cross(f_imp))) }
-                    nvb = nvb.add(f_imp.scale(inv_mb))
-                    nwb = nwb.add(world_inv_inertia_mul(qb, inv_ib, rb.cross(f_imp)))
+                    nva = apply_axis_lock_v3(nva.sub(apply_axis_lock_v3(f_imp.scale(inv_ma), lock_la)), lock_la)
+                    if !is_terrain { nwa = apply_axis_lock_v3(nwa.sub(apply_axis_lock_v3(world_inv_inertia_mul(qa, inv_ia, apply_axis_lock_v3(ra.cross(f_imp), lock_aa)), lock_aa)), lock_aa) }
+                    nvb = apply_axis_lock_v3(nvb.add(apply_axis_lock_v3(f_imp.scale(inv_mb), lock_lb)), lock_lb)
+                    nwb = apply_axis_lock_v3(nwb.add(apply_axis_lock_v3(world_inv_inertia_mul(qb, inv_ib, apply_axis_lock_v3(rb.cross(f_imp), lock_ab)), lock_ab)), lock_ab)
                     new_jt1 = cand1
                     new_jt2 = cand2
                 }
@@ -4017,7 +4211,7 @@ priv fn physics3d_solve_coupled(
         for ji in 0..n_j {
             let jnt: view Joint3D = joints[ji]
             let st = joint_states[ji]
-            let (_did, nst) = solve_single_joint_vel(jnt, mut st, mut bodies, dt64, inv_dt)
+            let (_did, nst) = solve_single_joint_vel_ex(jnt, mut st, mut joint_ext_states[ji], mut bodies, dt64, inv_dt, false)
             joint_states[ji] = nst
         }
     }
@@ -4043,14 +4237,16 @@ priv fn physics3d_solve_coupled(
         if ia >= bodies.len() { continue }
         let inv_ma = if is_terrain { 0.0f32 } else { bodies[ia].inv_mass }
         let inv_mb = bodies[ib].inv_mass
-        let inv_sum = inv_ma + inv_mb
+        let lock_la = if is_terrain { 0u8 } else { bodies[ia].lock_lin_axes }
+        let lock_lb = bodies[ib].lock_lin_axes
+        let inv_sum = eff_inv_m_along(inv_ma, lock_la, unit_n) + eff_inv_m_along(inv_mb, lock_lb, unit_n)
         if inv_sum <= 0.0f32 { continue }
         let cnt_b = if inv_mb > 0.0f32 && ib < body_counts.len() && body_counts[ib] > 0u32 { body_counts[ib] } else { 1u32 }
         let cnt_a = if !is_terrain && inv_ma > 0.0f32 && ia < body_counts.len() && body_counts[ia] > 0u32 { body_counts[ia] } else { 1u32 }
         let corr = unit_n.scale((std.f32.min(depth * 0.45f32, 0.25f32) / std.num.max(cnt_a, cnt_b).to_f32()) / inv_sum)
         if !corr.is_finite() { continue }
-        let npb = bodies[ib].pos.add(corr.scale(inv_mb))
-        let npa = if is_terrain { math.Vec3.ZERO } else { bodies[ia].pos.sub(corr.scale(inv_ma)) }
+        let npb = bodies[ib].pos.add(apply_axis_lock_v3(corr.scale(inv_mb), lock_lb))
+        let npa = if is_terrain { math.Vec3.ZERO } else { bodies[ia].pos.sub(apply_axis_lock_v3(corr.scale(inv_ma), lock_la)) }
         if npb.is_finite() && (is_terrain || npa.is_finite()) {
             bodies[ib].pos = npb
             if !is_terrain { bodies[ia].pos = npa }
@@ -4130,6 +4326,17 @@ pub struct PhysicsWorld3D {
     recycle_cache: ContactRecycleCache3D
     contact_mu_buf: Vec<f32>
     island_jobs: Vec<IslandJob3D>
+    island_in_job: Vec<bool>
+    island_parent: Vec<u32>
+    island_root_to_job: Vec<u32>
+    island_active_root: Vec<bool>
+    island_w2l: Vec<u32>
+    island_w2l_stamp: Vec<u32>
+    island_stamp_cur: u32
+    island_c_head: Vec<u32>
+    island_c_next: Vec<u32>
+    island_j_head: Vec<u32>
+    island_j_next: Vec<u32>
 }
 
 pub fn PhysicsWorld3D.new(gravity: math.Vec3, max_bodies: u64, max_contacts: u64) -> PhysicsWorld3D {
@@ -4210,6 +4417,17 @@ pub fn PhysicsWorld3D.new(gravity: math.Vec3, max_bodies: u64, max_contacts: u64
         recycle_cache: ContactRecycleCache3D.new(max_pairs, mc),
         contact_mu_buf: Vec.filled(mc, 0.5f32),
         island_jobs: [],
+        island_in_job: Vec.filled(mb, false),
+        island_parent: Vec.filled(mb, 0u32),
+        island_root_to_job: Vec.filled(mb, 0xFFFFFFFFu32),
+        island_active_root: Vec.filled(mb, false),
+        island_w2l: Vec.filled(mb, 0xFFFFFFFFu32),
+        island_w2l_stamp: Vec.filled(mb, 0u32),
+        island_stamp_cur: 0u32,
+        island_c_head: Vec.filled(mb, 0xFFFFFFFFu32),
+        island_c_next: Vec.filled(mc, 0xFFFFFFFFu32),
+        island_j_head: Vec.filled(mb, 0xFFFFFFFFu32),
+        island_j_next: Vec.filled(mj, 0xFFFFFFFFu32),
     }
 }
 
@@ -4244,13 +4462,22 @@ pub fn PhysicsWorld3D.hull_count(w: view PhysicsWorld3D) -> u64 {
     c
 }
 
-/// Removes a registered `ConvexHull3D` if no live body currently references it.
+/// Removes a registered `ConvexHull3D` if no live body or compound shape currently references it.
 pub fn PhysicsWorld3D.unregister_convex_hull(mut w: PhysicsWorld3D, id: ConvexHullId) -> bool {
     if !w.is_hull_valid(id) { return false }
     for i in 0..w.bodies.len() {
         if !w.bodies[i].alive { continue }
         if w.bodies[i].shape is .ConvexHull { hull } && hull == id {
             return false
+        }
+    }
+    for ci in 0..w.compounds.len() {
+        if !w.compounds[ci].alive { continue }
+        let parts: [CompoundPart3D] = w.compounds[ci].comp.parts
+        for pi in 0..parts.len() {
+            if parts[pi].shape is .ConvexHull { hull } && hull == id {
+                return false
+            }
         }
     }
     let idx = id.id.to_u64()
@@ -4270,15 +4497,21 @@ priv fn compute_subshape_aabb_and_inertia(
     part: CompoundPart3D,
     hulls: [ConvexHullSlot],
 ) -> Option<(math.Vec3, math.Vec3, f64, P3DVec)> {
+    if !part.local_pos.is_finite() || !part.local_rot.is_finite() || part.local_rot.length_sq() <= 1e-8f32 {
+        return .None
+    }
     let lp = dv_from_v3(part.local_pos)
-    let ax = dquat_axes(part.local_rot)
-    let (he, mass_est, i_local) = match part.shape {
+    let q_loc = part.local_rot.normalize_or_identity()
+    let ax = dquat_axes(q_loc)
+    let pat_off = lp
+    let (mn, mx, mass_est, i_local) = match part.shape {
         .Sphere { radius } => {
             if !std.f32.is_finite(radius) || radius <= 0.0f32 { return .None }
             let r = radius.to_f64()
             let vol = (4.0 / 3.0) * 3.141592653589793 * r * r * r
             let iv = 0.4 * r * r
-            (dv(r, r, r), std.f64.max(vol, 1e-4), dv(iv, iv, iv))
+            let he = dv(r, r, r)
+            (dv_sub(lp, he), dv_add(lp, he), std.f64.max(vol, 1e-4), dv(iv, iv, iv))
         }
         .Box { half_extents } => {
             if !half_extents.is_finite() || half_extents.x <= 0.0f32 || half_extents.y <= 0.0f32 || half_extents.z <= 0.0f32 { return .None }
@@ -4287,7 +4520,8 @@ priv fn compute_subshape_aabb_and_inertia(
             let ex = std.f64.abs(ax[0u64].x) * hx + std.f64.abs(ax[1u64].x) * hy + std.f64.abs(ax[2u64].x) * hz
             let ey = std.f64.abs(ax[0u64].y) * hx + std.f64.abs(ax[1u64].y) * hy + std.f64.abs(ax[2u64].y) * hz
             let ez = std.f64.abs(ax[0u64].z) * hx + std.f64.abs(ax[1u64].z) * hy + std.f64.abs(ax[2u64].z) * hz
-            (dv(ex, ey, ez), std.f64.max(vol, 1e-4), dv((hy * hy + hz * hz) / 3.0, (hx * hx + hz * hz) / 3.0, (hx * hx + hy * hy) / 3.0))
+            let he = dv(ex, ey, ez)
+            (dv_sub(lp, he), dv_add(lp, he), std.f64.max(vol, 1e-4), dv((hy * hy + hz * hz) / 3.0, (hx * hx + hz * hz) / 3.0, (hx * hx + hy * hy) / 3.0))
         }
         .Capsule { radius, half_height } => {
             if !std.f32.is_finite(radius) || radius <= 0.0f32 || !std.f32.is_finite(half_height) || half_height < 0.0f32 { return .None }
@@ -4298,7 +4532,8 @@ priv fn compute_subshape_aabb_and_inertia(
             let ez = std.f64.abs(ax[1u64].z) * hh + r
             let ix = (4.0 * hh * hh) / 12.0 + r * r * 0.4
             let iy = 0.45 * r * r
-            (dv(ex, ey, ez), std.f64.max(vol, 1e-4), dv(ix, iy, ix))
+            let he = dv(ex, ey, ez)
+            (dv_sub(lp, he), dv_add(lp, he), std.f64.max(vol, 1e-4), dv(ix, iy, ix))
         }
         .Cylinder { radius, half_height } => {
             if !std.f32.is_finite(radius) || radius <= 0.0f32 || !std.f32.is_finite(half_height) || half_height <= 0.0f32 { return .None }
@@ -4312,7 +4547,8 @@ priv fn compute_subshape_aabb_and_inertia(
             let ez = std.f64.abs(ax[1u64].z) * hh + r * sz
             let ix = (3.0 * r * r + 4.0 * hh * hh) / 12.0
             let iy = 0.5 * r * r
-            (dv(ex, ey, ez), std.f64.max(vol, 1e-4), dv(ix, iy, ix))
+            let he = dv(ex, ey, ez)
+            (dv_sub(lp, he), dv_add(lp, he), std.f64.max(vol, 1e-4), dv(ix, iy, ix))
         }
         .TaperedCapsule { bottom_radius, top_radius, half_height } => {
             if !std.f32.is_finite(bottom_radius) || bottom_radius <= 0.0f32 || !std.f32.is_finite(top_radius) || top_radius <= 0.0f32 || !std.f32.is_finite(half_height) || half_height < 0.0f32 { return .None }
@@ -4323,25 +4559,29 @@ priv fn compute_subshape_aabb_and_inertia(
             let ey = std.f64.abs(ax[1u64].y) * hh + rm
             let ez = std.f64.abs(ax[1u64].z) * hh + rm
             let r_avg = 0.5 * (rb + rt)
-            (dv(ex, ey, ez), std.f64.max(vol, 1e-4), dv((4.0 * hh * hh) / 12.0 + r_avg * r_avg * 0.35, 0.45 * r_avg * r_avg, (4.0 * hh * hh) / 12.0 + r_avg * r_avg * 0.35))
+            let he = dv(ex, ey, ez)
+            (dv_sub(lp, he), dv_add(lp, he), std.f64.max(vol, 1e-4), dv((4.0 * hh * hh) / 12.0 + r_avg * r_avg * 0.35, 0.45 * r_avg * r_avg, (4.0 * hh * hh) / 12.0 + r_avg * r_avg * 0.35))
         }
         .ConvexHull { hull } => {
             let hi = lookup_hull_idx(hulls, hull)
             if hi >= hulls.len() { return .None }
             let h: view ConvexHull3D = hulls[hi].hull
-            let (mn, mx) = convex_hull_world_aabb(h.vertices, math.Vec3.ZERO, part.local_rot)
-            let he_v = dv_scale(dv_sub(dv_from_v3(mx), dv_from_v3(mn)), 0.5)
+            let (hmn, hmx) = convex_hull_world_aabb(h.vertices, math.Vec3.ZERO, q_loc)
+            let hmn_d = dv_from_v3(hmn); let hmx_d = dv_from_v3(hmx)
+            let he_v = dv_scale(dv_sub(hmx_d, hmn_d), 0.5)
             let vol = std.f64.max(8.0 * he_v.x * he_v.y * he_v.z * 0.5, 1e-4)
-            (he_v, vol, dv_from_v3(h.inertia_unit_mass))
+            pat_off = dv_add(lp, dquat_rot_vec(q_loc, dv_from_v3(h.centroid)))
+            (dv_add(lp, hmn_d), dv_add(lp, hmx_d), vol, dv_from_v3(h.inertia_unit_mass))
         }
     }
-    let mn = dv_sub(lp, he)
-    let mx = dv_add(lp, he)
-    // Parallel Axis Theorem diagonal contribution around body origin.
-    let r2 = dv_len_sq(lp)
-    let ix_tot = mass_est * (i_local.x + (r2 - lp.x * lp.x))
-    let iy_tot = mass_est * (i_local.y + (r2 - lp.y * lp.y))
-    let iz_tot = mass_est * (i_local.z + (r2 - lp.z * lp.z))
+    // Rotate diagonal local inertia into body frame: diag(R * diag(i_local) * R^T), then apply Parallel Axis Theorem.
+    let ix_r = ax[0u64].x * ax[0u64].x * i_local.x + ax[1u64].x * ax[1u64].x * i_local.y + ax[2u64].x * ax[2u64].x * i_local.z
+    let iy_r = ax[0u64].y * ax[0u64].y * i_local.x + ax[1u64].y * ax[1u64].y * i_local.y + ax[2u64].y * ax[2u64].y * i_local.z
+    let iz_r = ax[0u64].z * ax[0u64].z * i_local.x + ax[1u64].z * ax[1u64].z * i_local.y + ax[2u64].z * ax[2u64].z * i_local.z
+    let r2 = dv_len_sq(pat_off)
+    let ix_tot = mass_est * (ix_r + (r2 - pat_off.x * pat_off.x))
+    let iy_tot = mass_est * (iy_r + (r2 - pat_off.y * pat_off.y))
+    let iz_tot = mass_est * (iz_r + (r2 - pat_off.z * pat_off.z))
     .Some((dv_to_v3(mn), dv_to_v3(mx), mass_est, dv(ix_tot, iy_tot, iz_tot)))
 }
 
@@ -4357,6 +4597,7 @@ pub fn PhysicsWorld3D.register_compound(mut w: PhysicsWorld3D, move comp: Compou
         let .Some((pmn, pmx, pm, pi_pat)) = compute_subshape_aabb_and_inertia(comp.parts[pi], w.hulls) else {
             return Compound3DId.NONE
         }
+        comp.parts[pi].local_rot = comp.parts[pi].local_rot.normalize_or_identity()
         mn = dv(std.num.min(mn.x, pmn.x.to_f64()), std.num.min(mn.y, pmn.y.to_f64()), std.num.min(mn.z, pmn.z.to_f64()))
         mx = dv(std.num.max(mx.x, pmx.x.to_f64()), std.num.max(mx.y, pmx.y.to_f64()), std.num.max(mx.z, pmx.z.to_f64()))
         m_tot = m_tot + pm
@@ -4753,7 +4994,7 @@ priv fn update_sleep_islands(mut w: PhysicsWorld3D, contact_count: u64, dt: f32)
                 }
                 uf_union_iter(mut w.uf_parent, ia.to_u32(), ib.to_u32())
             } else if a_dyn && w.bodies[ib].kind == .Kinematic {
-                let k_moving = w.bodies[ib].vel.length_sq() > lin2 || w.bodies[ib].ang_vel.length_sq() > ang2
+                let k_moving = w.bodies[ib].vel.length_sq() > 1e-12f32 || w.bodies[ib].ang_vel.length_sq() > 1e-12f32
                 if k_moving || c.penetration > 0.01f32 {
                     w.bodies[ia].is_sleeping = false
                     w.bodies[ia].sleep_timer = 0.0f32
@@ -4761,7 +5002,7 @@ priv fn update_sleep_islands(mut w: PhysicsWorld3D, contact_count: u64, dt: f32)
                     if pid < b_len { w.prev_island_woke[pid] = true }
                 }
             } else if b_dyn && w.bodies[ia].kind == .Kinematic {
-                let k_moving = w.bodies[ia].vel.length_sq() > lin2 || w.bodies[ia].ang_vel.length_sq() > ang2
+                let k_moving = w.bodies[ia].vel.length_sq() > 1e-12f32 || w.bodies[ia].ang_vel.length_sq() > 1e-12f32
                 if k_moving || c.penetration > 0.01f32 {
                     w.bodies[ib].is_sleeping = false
                     w.bodies[ib].sleep_timer = 0.0f32
@@ -4780,6 +5021,16 @@ priv fn update_sleep_islands(mut w: PhysicsWorld3D, contact_count: u64, dt: f32)
             && w.bodies[ia].gen == jnt.body_a.gen && w.bodies[ib].gen == jnt.body_b.gen
             && body_is_dynamic(w.bodies[ia].kind) && body_is_dynamic(w.bodies[ib].kind)
         {
+            if w.bodies[ia].is_sleeping != w.bodies[ib].is_sleeping {
+                let pa = w.prev_island_ids[ia].to_u64()
+                let pb = w.prev_island_ids[ib].to_u64()
+                if pa < b_len { w.prev_island_woke[pa] = true }
+                if pb < b_len { w.prev_island_woke[pb] = true }
+                w.bodies[ia].is_sleeping = false
+                w.bodies[ib].is_sleeping = false
+                w.bodies[ia].sleep_timer = 0.0f32
+                w.bodies[ib].sleep_timer = 0.0f32
+            }
             uf_union_iter(mut w.uf_parent, ia.to_u32(), ib.to_u32())
         }
     }
@@ -4805,7 +5056,7 @@ priv fn update_sleep_islands(mut w: PhysicsWorld3D, contact_count: u64, dt: f32)
             w.bodies[i].sleep_timer = 0.0f32
             if ri < b_len { w.island_awake[ri] = true }
         } else if !w.bodies[i].is_sleeping {
-            w.bodies[i].sleep_timer = w.bodies[i].sleep_timer + safe_dt
+            w.bodies[i].sleep_timer = std.f32.min(w.bodies[i].sleep_timer + safe_dt, w.sleep_time_threshold)
         }
         if ri < b_len {
             let eff_t = if w.bodies[i].is_sleeping { w.sleep_time_threshold } else { w.bodies[i].sleep_timer }
@@ -4820,7 +5071,7 @@ priv fn update_sleep_islands(mut w: PhysicsWorld3D, contact_count: u64, dt: f32)
     for i in 0..b_len {
         if !w.bodies[i].alive { continue }
         if w.bodies[i].kind == .Kinematic {
-            if w.bodies[i].vel.length_sq() > lin2 || w.bodies[i].ang_vel.length_sq() > ang2 || w.bodies[i].is_sensor {
+            if w.bodies[i].vel.length_sq() > 1e-12f32 || w.bodies[i].ang_vel.length_sq() > 1e-12f32 || w.bodies[i].is_sensor {
                 any_awake = true
             }
             continue
@@ -4833,7 +5084,6 @@ priv fn update_sleep_islands(mut w: PhysicsWorld3D, contact_count: u64, dt: f32)
         if ri < b_len {
             if w.island_awake[ri] {
                 w.bodies[i].is_sleeping = false
-                w.bodies[i].sleep_timer = 0.0f32
             } else if w.island_min_sleep[ri] >= w.sleep_time_threshold {
                 w.bodies[i].is_sleeping = true
                 w.bodies[i].vel = math.Vec3.ZERO
@@ -4930,6 +5180,11 @@ pub fn PhysicsWorld3D.add_joint(mut w: PhysicsWorld3D, def: Joint3DDef) -> Joint
         let wa = dv_norm_or(dquat_rot_vec(qa, dv_from_v3(ax_a)), dv(0.0, 1.0, 0.0))
         let wb = dv_norm_or(dquat_rot_vec(qb, dv_from_v3(ax_b)), dv(0.0, 1.0, 0.0))
         let (rb1, _rb2) = dv_basis(wa)
+        if def.kind == .Generic6Dof && std.f32.abs(ax_a.x) > 0.99f32 {
+            let wy = dquat_rot_vec(qa, dv(0.0, 1.0, 0.0))
+            let yp = dv_sub(wy, dv_scale(wa, dv_dot(wy, wa)))
+            if dv_len_sq(yp) > 1e-12 { rb1 = dv_norm_or(yp, rb1) }
+        }
         // Parallel-transport rb1 onto wb's orthogonal plane so bind twist angle is 0 even when axes differ or bodies start tilted (J01).
         let rb1_b = parallel_transport_perp(rb1, wa, wb)
         ref_a = dv_to_v3(dv_norm_or(dquat_rot_vec(qa.conjugate(), rb1), dv(1.0, 0.0, 0.0)))
@@ -5178,6 +5433,9 @@ pub fn PhysicsWorld3D.add_d6_joint(
         local_anchor_b,
         local_axis_a: math.Vec3.X,
         local_axis_b: math.Vec3.X,
+        use_explicit_refs: true,
+        ref_a: math.Vec3.Y,
+        ref_b: math.Vec3.Y,
         lin_locked_mask,
         ang_locked_mask,
         collide_connected: false,
@@ -5629,6 +5887,147 @@ priv fn physics3d_quad_bvh_pairs(mut w: PhysicsWorld3D) -> u64 {
     pair_n
 }
 
+priv fn body_subshape_to_gjk_prim(shape: SubShape3D, pos: math.Vec3, rot: math.Quat) -> GjkPrim {
+    match shape {
+        .Sphere { radius } => make_prim_sphere_f64(dv_from_v3(pos), radius.to_f64()),
+        .Box { half_extents } => make_prim_box_f64(dv_from_v3(pos), rot, dv_from_v3(half_extents)),
+        .Capsule { radius, half_height } => make_prim_capsule_f64(dv_from_v3(pos), rot, radius.to_f64(), half_height.to_f64()),
+        .Cylinder { radius, half_height } => make_prim_cylinder_f64(dv_from_v3(pos), rot, radius.to_f64(), half_height.to_f64()),
+        .TaperedCapsule { bottom_radius, top_radius, half_height } => make_prim_tapered_capsule_f64(dv_from_v3(pos), rot, bottom_radius.to_f64(), top_radius.to_f64(), half_height.to_f64()),
+        .ConvexHull { .. } => make_prim_hull_f64(dv_from_v3(pos), rot),
+    }
+}
+
+priv fn ccd_cast_prim_vs_body(
+    hulls: [ConvexHullSlot],
+    compounds: [CompoundSlot3D],
+    empty_v: [math.Vec3],
+    ba_sphere_r: f32,
+    p0_a: math.Vec3,
+    prim_a: GjkPrim,
+    verts_a: [math.Vec3],
+    bb: view Body3D,
+    bp0: math.Vec3,
+    bq0: math.Quat,
+    rel_delta: math.Vec3,
+    best_t: f64,
+) -> Option<(f64, P3DVec)> {
+    match bb.shape {
+        .Compound { compound } => {
+            let ci = lookup_compound_idx(compounds, compound)
+            if ci >= compounds.len() { return .None }
+            let parts: [CompoundPart3D] = compounds[ci].comp.parts
+            let loc_best = best_t
+            let loc_n = dv(0.0, 1.0, 0.0)
+            let hit_any = false
+            for pi in 0..parts.len() {
+                let prt = parts[pi]
+                let wp = bp0.add(bq0.mul_vec3(prt.local_pos))
+                let wq = bq0.mul(prt.local_rot).normalize_or_identity()
+                let pb = body_subshape_to_gjk_prim(prt.shape, wp, wq)
+                let vb: [math.Vec3] = match prt.shape {
+                    .ConvexHull { hull } => {
+                        let hi = lookup_hull_idx(hulls, hull)
+                        if hi < hulls.len() { hulls[hi].hull.vertices } else { empty_v }
+                    },
+                    _ => empty_v,
+                }
+                if gjk_cast_prims_f64(prim_a, verts_a, dv_from_v3(rel_delta), pb, vb, 0.0, loc_best) is .Some((t, n, _pt)) {
+                    if t >= 0.0 && t < loc_best {
+                        loc_best = t
+                        loc_n = n
+                        hit_any = true
+                    }
+                }
+            }
+            if hit_any { .Some((loc_best, loc_n)) } else { .None }
+        },
+        .ConvexHull { hull: hb } => {
+            let hbi = lookup_hull_idx(hulls, hb)
+            if hbi >= hulls.len() { return .None }
+            if ba_sphere_r > 0.0f32 {
+                let qb_inv = bq0.conjugate()
+                let lp0 = qb_inv.mul_vec3(p0_a.sub(bp0))
+                let lp1 = qb_inv.mul_vec3(p0_a.add(rel_delta).sub(bp0))
+                if sphere_clears_hull_x8(hulls[hbi].hull.soa_vx, hulls[hbi].hull.soa_vy, hulls[hbi].hull.soa_vz, hulls[hbi].hull.vertices.len(), lp0, lp1, ba_sphere_r) {
+                    return .None
+                }
+            }
+            let prim_b = body_to_gjk_prim(bb, bp0, bq0)
+            if gjk_cast_prims_f64(prim_a, verts_a, dv_from_v3(rel_delta), prim_b, hulls[hbi].hull.vertices, 0.0, best_t) is .Some((t, n, _pt)) {
+                if t >= 0.0 && t < best_t { return .Some((t, n)) }
+            }
+            .None
+        },
+        _ => {
+            let prim_b = body_to_gjk_prim(bb, bp0, bq0)
+            if gjk_cast_prims_f64(prim_a, verts_a, dv_from_v3(rel_delta), prim_b, empty_v, 0.0, best_t) is .Some((t, n, _pt)) {
+                if t >= 0.0 && t < best_t { return .Some((t, n)) }
+            }
+            .None
+        },
+    }
+}
+
+priv fn ccd_cast_body_pair(
+    hulls: [ConvexHullSlot],
+    compounds: [CompoundSlot3D],
+    empty_v: [math.Vec3],
+    ba: view Body3D,
+    p0: math.Vec3,
+    q0: math.Quat,
+    bb: view Body3D,
+    bp0: math.Vec3,
+    bq0: math.Quat,
+    rel_delta: math.Vec3,
+    best_t: f64,
+) -> Option<(f64, P3DVec)> {
+    match ba.shape {
+        .Compound { compound } => {
+            let ci = lookup_compound_idx(compounds, compound)
+            if ci >= compounds.len() { return .None }
+            let parts: [CompoundPart3D] = compounds[ci].comp.parts
+            let loc_best = best_t
+            let loc_n = dv(0.0, 1.0, 0.0)
+            let hit_any = false
+            for pi in 0..parts.len() {
+                let prt = parts[pi]
+                let wp = p0.add(q0.mul_vec3(prt.local_pos))
+                let wq = q0.mul(prt.local_rot).normalize_or_identity()
+                let pa = body_subshape_to_gjk_prim(prt.shape, wp, wq)
+                let (va, sr): ([math.Vec3], f32) = match prt.shape {
+                    .ConvexHull { hull } => {
+                        let hi = lookup_hull_idx(hulls, hull)
+                        (if hi < hulls.len() { hulls[hi].hull.vertices } else { empty_v }, 0.0f32)
+                    },
+                    .Sphere { radius } => (empty_v, radius),
+                    _ => (empty_v, 0.0f32),
+                }
+                if ccd_cast_prim_vs_body(hulls, compounds, empty_v, sr, wp, pa, va, bb, bp0, bq0, rel_delta, loc_best) is .Some((t, n)) {
+                    if t >= 0.0 && t < loc_best {
+                        loc_best = t
+                        loc_n = n
+                        hit_any = true
+                    }
+                }
+            }
+            if hit_any { .Some((loc_best, loc_n)) } else { .None }
+        },
+        _ => {
+            let prim_a = body_to_gjk_prim(ba, p0, q0)
+            let (verts_a, sr): ([math.Vec3], f32) = match ba.shape {
+                .ConvexHull { hull } => {
+                    let hi = lookup_hull_idx(hulls, hull)
+                    (if hi < hulls.len() { hulls[hi].hull.vertices } else { empty_v }, 0.0f32)
+                },
+                .Sphere { radius } => (empty_v, radius),
+                _ => (empty_v, 0.0f32),
+            }
+            ccd_cast_prim_vs_body(hulls, compounds, empty_v, sr, p0, prim_a, verts_a, bb, bp0, bq0, rel_delta, best_t)
+        },
+    }
+}
+
 priv fn apply_bullet_ccd_bodies(mut w: PhysicsWorld3D) {
     if w.bullet_count == 0u32 { return }
     let b_len = std.num.min(w.bodies.len(), std.num.min(w.prev_pos.len(), std.num.min(w.prev_rot.len(), w.ccd_pos_scratch.len())))
@@ -5650,14 +6049,6 @@ priv fn apply_bullet_ccd_bodies(mut w: PhysicsWorld3D) {
         if d_len_sq <= thresh * thresh { continue }
         let da64 = dv_from_v3(delta_a)
         let q0 = w.prev_rot[bi]
-        let prim_a = body_to_gjk_prim(ba, p0, q0)
-        let verts_a: [math.Vec3] = match ba.shape {
-            .ConvexHull { hull } => {
-                let hi = lookup_hull_idx(w.hulls, hull)
-                if hi < w.hulls.len() { w.hulls[hi].hull.vertices } else { empty_v }
-            },
-            _ => empty_v,
-        }
         let (mn0, mx0) = body_world_aabb(p0, q0, ba.shape, ba.bound_center_local, ba.bound_half_extents)
         let (mn1, mx1) = body_world_aabb(p1, ba.rot, ba.shape, ba.bound_center_local, ba.bound_half_extents)
         let smin = math.Vec3.new(std.f32.min(mn0.x, mn1.x) - 0.5f32, std.f32.min(mn0.y, mn1.y) - 0.5f32, std.f32.min(mn0.z, mn1.z) - 0.5f32)
@@ -5678,39 +6069,12 @@ priv fn apply_bullet_ccd_bodies(mut w: PhysicsWorld3D) {
                     if !bb.alive || bb.is_sensor { continue }
                     if (ba.layer & bb.mask) == 0u32 || (bb.layer & ba.mask) == 0u32 { continue }
                     if pair_blocked_by_joint(w, bi, bj) { continue }
-                    let bp0 = w.prev_pos[bj]
-                    let bp1 = bb.pos
-                    let bq0 = w.prev_rot[bj]
-                    let rel_delta = delta_a.sub(bp1.sub(bp0))
+                    let rel_delta = delta_a.sub(bb.pos.sub(w.prev_pos[bj]))
                     if !rel_delta.is_finite() { continue }
-                    match (ba.shape, bb.shape) {
-                        (.Sphere { radius }, .ConvexHull { hull: hb }) => {
-                            let hbi = lookup_hull_idx(w.hulls, hb)
-                            if hbi < w.hulls.len() {
-                                let qb_inv = bq0.conjugate()
-                                let lp0 = qb_inv.mul_vec3(p0.sub(bp0))
-                                let lp1 = qb_inv.mul_vec3(p0.add(rel_delta).sub(bp0))
-                                if sphere_clears_hull_x8(w.hulls[hbi].hull.soa_vx, w.hulls[hbi].hull.soa_vy, w.hulls[hbi].hull.soa_vz, w.hulls[hbi].hull.vertices.len(), lp0, lp1, radius) {
-                                    continue
-                                }
-                            }
-                        },
-                        _ => {},
-                    }
-                    let prim_b = body_to_gjk_prim(bb, bp0, bq0)
-                    let verts_b: [math.Vec3] = match bb.shape {
-                        .ConvexHull { hull } => {
-                            let hi = lookup_hull_idx(w.hulls, hull)
-                            if hi < w.hulls.len() { w.hulls[hi].hull.vertices } else { empty_v }
-                        },
-                        _ => empty_v,
-                    }
-                    if gjk_cast_prims_f64(prim_a, verts_a, dv_from_v3(rel_delta), prim_b, verts_b, 0.0, best_t) is .Some((t, n, _pt)) {
-                        if t >= 0.0 && t < best_t {
-                            best_t = t
-                            hit_n = n
-                            found = true
-                        }
+                    if ccd_cast_body_pair(w.hulls, w.compounds, empty_v, ba, p0, q0, bb, w.prev_pos[bj], w.prev_rot[bj], rel_delta, best_t) is .Some((t, n)) {
+                        best_t = t
+                        hit_n = n
+                        found = true
                     }
                 }
             }
@@ -5722,39 +6086,12 @@ priv fn apply_bullet_ccd_bodies(mut w: PhysicsWorld3D) {
                 if !bb.alive || bb.is_sensor { continue }
                 if (ba.layer & bb.mask) == 0u32 || (bb.layer & ba.mask) == 0u32 { continue }
                 if pair_blocked_by_joint(w, bi, bj) { continue }
-                let bp0 = w.prev_pos[bj]
-                let bp1 = bb.pos
-                let bq0 = w.prev_rot[bj]
-                let rel_delta = delta_a.sub(bp1.sub(bp0))
+                let rel_delta = delta_a.sub(bb.pos.sub(w.prev_pos[bj]))
                 if !rel_delta.is_finite() { continue }
-                match (ba.shape, bb.shape) {
-                    (.Sphere { radius }, .ConvexHull { hull: hb }) => {
-                        let hbi = lookup_hull_idx(w.hulls, hb)
-                        if hbi < w.hulls.len() {
-                            let qb_inv = bq0.conjugate()
-                            let lp0 = qb_inv.mul_vec3(p0.sub(bp0))
-                            let lp1 = qb_inv.mul_vec3(p0.add(rel_delta).sub(bp0))
-                            if sphere_clears_hull_x8(w.hulls[hbi].hull.soa_vx, w.hulls[hbi].hull.soa_vy, w.hulls[hbi].hull.soa_vz, w.hulls[hbi].hull.vertices.len(), lp0, lp1, radius) {
-                                continue
-                            }
-                        }
-                    },
-                    _ => {},
-                }
-                let prim_b = body_to_gjk_prim(bb, bp0, bq0)
-                let verts_b: [math.Vec3] = match bb.shape {
-                    .ConvexHull { hull } => {
-                        let hi = lookup_hull_idx(w.hulls, hull)
-                        if hi < w.hulls.len() { w.hulls[hi].hull.vertices } else { empty_v }
-                    },
-                    _ => empty_v,
-                }
-                if gjk_cast_prims_f64(prim_a, verts_a, dv_from_v3(rel_delta), prim_b, verts_b, 0.0, best_t) is .Some((t, n, _pt)) {
-                    if t >= 0.0 && t < best_t {
-                        best_t = t
-                        hit_n = n
-                        found = true
-                    }
+                if ccd_cast_body_pair(w.hulls, w.compounds, empty_v, ba, p0, q0, bb, w.prev_pos[bj], w.prev_rot[bj], rel_delta, best_t) is .Some((t, n)) {
+                    best_t = t
+                    hit_n = n
+                    found = true
                 }
             }
         } else {
@@ -5766,39 +6103,12 @@ priv fn apply_bullet_ccd_bodies(mut w: PhysicsWorld3D) {
                 if !bb.alive || bb.is_sensor { continue }
                 if (ba.layer & bb.mask) == 0u32 || (bb.layer & ba.mask) == 0u32 { continue }
                 if pair_blocked_by_joint(w, bi, bj) { continue }
-                let bp0 = w.prev_pos[bj]
-                let bp1 = bb.pos
-                let bq0 = w.prev_rot[bj]
-                let rel_delta = delta_a.sub(bp1.sub(bp0))
+                let rel_delta = delta_a.sub(bb.pos.sub(w.prev_pos[bj]))
                 if !rel_delta.is_finite() { continue }
-                match (ba.shape, bb.shape) {
-                    (.Sphere { radius }, .ConvexHull { hull: hb }) => {
-                        let hbi = lookup_hull_idx(w.hulls, hb)
-                        if hbi < w.hulls.len() {
-                            let qb_inv = bq0.conjugate()
-                            let lp0 = qb_inv.mul_vec3(p0.sub(bp0))
-                            let lp1 = qb_inv.mul_vec3(p0.add(rel_delta).sub(bp0))
-                            if sphere_clears_hull_x8(w.hulls[hbi].hull.soa_vx, w.hulls[hbi].hull.soa_vy, w.hulls[hbi].hull.soa_vz, w.hulls[hbi].hull.vertices.len(), lp0, lp1, radius) {
-                                continue
-                            }
-                        }
-                    },
-                    _ => {},
-                }
-                let prim_b = body_to_gjk_prim(bb, bp0, bq0)
-                let verts_b: [math.Vec3] = match bb.shape {
-                    .ConvexHull { hull } => {
-                        let hi = lookup_hull_idx(w.hulls, hull)
-                        if hi < w.hulls.len() { w.hulls[hi].hull.vertices } else { empty_v }
-                    },
-                    _ => empty_v,
-                }
-                if gjk_cast_prims_f64(prim_a, verts_a, dv_from_v3(rel_delta), prim_b, verts_b, 0.0, best_t) is .Some((t, n, _pt)) {
-                    if t >= 0.0 && t < best_t {
-                        best_t = t
-                        hit_n = n
-                        found = true
-                    }
+                if ccd_cast_body_pair(w.hulls, w.compounds, empty_v, ba, p0, q0, bb, w.prev_pos[bj], w.prev_rot[bj], rel_delta, best_t) is .Some((t, n)) {
+                    best_t = t
+                    hit_n = n
+                    found = true
                 }
             }
         }
@@ -7318,6 +7628,23 @@ priv fn speculative_sphere_obb_3d(
     .Some((dv_to_v3(dv_scale(n_box_to_sph, -1.0)), dv_to_v3(closest_world), (r - dist).to_f32()))
 }
 
+priv fn obb_support_d3(c: P3DVec, ax: [P3DVec; 3], h: P3DVec, dir: P3DVec) -> P3DVec {
+    let sx = if dv_dot(dir, ax[0u64]) >= 0.0 { h.x } else { -h.x }
+    let sy = if dv_dot(dir, ax[1u64]) >= 0.0 { h.y } else { -h.y }
+    let sz = if dv_dot(dir, ax[2u64]) >= 0.0 { h.z } else { -h.z }
+    dv_add(c, dv_add(dv_scale(ax[0u64], sx), dv_add(dv_scale(ax[1u64], sy), dv_scale(ax[2u64], sz))))
+}
+
+priv fn obb_edge_mid_d3(c: P3DVec, ax: [P3DVec; 3], h: P3DVec, edge_i: u64, dir: P3DVec) -> P3DVec {
+    let p = c
+    for k in 0..3u64 {
+        if k == edge_i { continue }
+        let s = if dv_dot(dir, ax[k]) >= 0.0 { dvec_at(h, k) } else { -dvec_at(h, k) }
+        p = dv_add(p, dv_scale(ax[k], s))
+    }
+    p
+}
+
 priv fn speculative_obb_obb_into(
     id_a: Body3DId,
     pa: math.Vec3,
@@ -7344,17 +7671,20 @@ priv fn speculative_obb_obb_into(
     let lim = -margin.to_f64()
     let best_pen = 1e300
     let best_axis = dv(0.0, 1.0, 0.0)
+    let best_kind: u8 = 0u8
+    let best_i = 0u64
+    let best_j = 0u64
     for i in 0..3u64 {
         let axis = ax_a[i]
         let pen = dvec_at(ha, i) + obb_proj_radius(ax_b, hb, axis) - std.f64.abs(dv_dot(t_vec, axis))
         if !std.f64.is_finite(pen) || pen <= lim { return }
-        if pen < best_pen { best_pen = pen; best_axis = axis }
+        if pen < best_pen { best_pen = pen; best_axis = axis; best_kind = 0u8; best_i = i }
     }
     for j in 0..3u64 {
         let axis = ax_b[j]
         let pen = obb_proj_radius(ax_a, ha, axis) + dvec_at(hb, j) - std.f64.abs(dv_dot(t_vec, axis))
         if !std.f64.is_finite(pen) || pen <= lim { return }
-        if pen < best_pen { best_pen = pen; best_axis = axis }
+        if pen < best_pen { best_pen = pen; best_axis = axis; best_kind = 1u8; best_j = j }
     }
     for i in 0..3u64 {
         for j in 0..3u64 {
@@ -7364,13 +7694,24 @@ priv fn speculative_obb_obb_into(
             let axis = dv_scale(raw, 1.0 / std.f64.sqrt(lsq))
             let pen = obb_proj_radius(ax_a, ha, axis) + obb_proj_radius(ax_b, hb, axis) - std.f64.abs(dv_dot(t_vec, axis))
             if !std.f64.is_finite(pen) || pen <= lim { return }
-            if pen < best_pen { best_pen = pen; best_axis = axis }
+            if pen < best_pen { best_pen = pen; best_axis = axis; best_kind = 2u8; best_i = i; best_j = j }
         }
     }
     if best_pen <= 0.0 {
-        let n_ab = if dv_dot(t_vec, best_axis) < 0.0 { dv_scale(best_axis, -1.0) } else { best_axis }
-        let mid = dv_scale(dv_add(ca, cb), 0.5)
-        out[out_n] = Contact3D { body_a: id_a, body_b: id_b, normal: dv_to_v3(dv_norm_or(n_ab, dv(0.0, 1.0, 0.0))), point: dv_to_v3(mid), penetration: best_pen.to_f32(), is_sensor }
+        let n_ab = dv_norm_or(if dv_dot(t_vec, best_axis) < 0.0 { dv_scale(best_axis, -1.0) } else { best_axis }, dv(0.0, 1.0, 0.0))
+        let half_gap = 0.5 * (-best_pen)
+        let pt = if best_kind == 0u8 {
+            let sb = obb_support_d3(cb, ax_b, hb, dv_scale(n_ab, -1.0))
+            dv_sub(sb, dv_scale(n_ab, half_gap))
+        } else if best_kind == 1u8 {
+            let sa = obb_support_d3(ca, ax_a, ha, n_ab)
+            dv_add(sa, dv_scale(n_ab, half_gap))
+        } else {
+            let ea = obb_edge_mid_d3(ca, ax_a, ha, best_i, n_ab)
+            let eb = obb_edge_mid_d3(cb, ax_b, hb, best_j, dv_scale(n_ab, -1.0))
+            dv_scale(dv_add(ea, eb), 0.5)
+        }
+        out[out_n] = Contact3D { body_a: id_a, body_b: id_b, normal: dv_to_v3(n_ab), point: dv_to_v3(pt), penetration: best_pen.to_f32(), is_sensor }
         out_n = out_n + 1u64
     }
 }
@@ -7476,7 +7817,7 @@ priv fn emit_pairs_with_recycle(
             if pj < prev_n && w.recycle_cache.prev_keys[pj] == key {
                 let ps = w.recycle_cache.prev_start[pj].to_u64()
                 let pc = w.recycle_cache.prev_cnt[pj].to_u64()
-                if ps + pc <= w.recycle_cache.prev_contact_count {
+                if pc > 0u64 && ps + pc <= w.recycle_cache.prev_contact_count {
                     w.recycle_cache.chk_ax[pi] = ba.pos.x; w.recycle_cache.chk_ay[pi] = ba.pos.y; w.recycle_cache.chk_az[pi] = ba.pos.z
                     w.recycle_cache.chk_bx[pi] = bb.pos.x; w.recycle_cache.chk_by[pi] = bb.pos.y; w.recycle_cache.chk_bz[pi] = bb.pos.z
                     w.recycle_cache.chk_cax[pi] = w.recycle_cache.prev_ax[pj]; w.recycle_cache.chk_cay[pi] = w.recycle_cache.prev_ay[pj]; w.recycle_cache.chk_caz[pi] = w.recycle_cache.prev_az[pj]
@@ -7499,7 +7840,7 @@ priv fn emit_pairs_with_recycle(
         )
     }
     let out_cap = w.contacts_buf.len()
-    let prev_cc_cap = w.recycle_cache.prev_contacts.len()
+    let cur_cc_cap = w.recycle_cache.cur_contacts.len()
     let store_ok = true
     for pi in 0..pair_n {
         let key = w.sap_pairs[pi]
@@ -7527,6 +7868,7 @@ priv fn emit_pairs_with_recycle(
             continue
         }
         let before = out_n
+        let reused_pair = false
         if w.recycle_cache.chk_reuse[pi] != 0u8 {
             let p_idx = w.recycle_cache.chk_prev_i[pi].to_u64()
             let ps = w.recycle_cache.prev_start[p_idx].to_u64()
@@ -7536,8 +7878,14 @@ priv fn emit_pairs_with_recycle(
             let da = ba.pos.sub(math.Vec3.new(w.recycle_cache.prev_ax[p_idx], w.recycle_cache.prev_ay[p_idx], w.recycle_cache.prev_az[p_idx]))
             let db = bb.pos.sub(math.Vec3.new(w.recycle_cache.prev_bx[p_idx], w.recycle_cache.prev_by[p_idx], w.recycle_cache.prev_bz[p_idx]))
             let drel = db.sub(da)
-            let mid_shift = da.add(db).scale(0.5f32)
-            let reuse_ok = out_n + pc <= out_cap && for k in 0..pc {
+            let shift = if !body_is_dynamic(ba.kind) {
+                db
+            } else if !body_is_dynamic(bb.kind) {
+                da
+            } else {
+                da.add(db).scale(0.5f32)
+            }
+            let reuse_ok = pc > 0u64 && out_n + pc <= out_cap && out_n + pc <= cur_cc_cap && for k in 0..pc {
                 let c = w.recycle_cache.prev_contacts[ps + k]
                 let new_pen = c.penetration - drel.dot(c.normal)
                 if c.body_a != id_a || c.body_b != id_b || c.penetration > 0.015f32 || !std.f32.is_finite(new_pen) || new_pen <= 0.0f32 {
@@ -7545,24 +7893,40 @@ priv fn emit_pairs_with_recycle(
                 }
             } else { true }
             if reuse_ok {
+                // Keep original un-drifted reference pose and contacts so drift stays strictly bounded.
+                w.recycle_cache.cur_ax[pi] = w.recycle_cache.prev_ax[p_idx]
+                w.recycle_cache.cur_ay[pi] = w.recycle_cache.prev_ay[p_idx]
+                w.recycle_cache.cur_az[pi] = w.recycle_cache.prev_az[p_idx]
+                w.recycle_cache.cur_bx[pi] = w.recycle_cache.prev_bx[p_idx]
+                w.recycle_cache.cur_by[pi] = w.recycle_cache.prev_by[p_idx]
+                w.recycle_cache.cur_bz[pi] = w.recycle_cache.prev_bz[p_idx]
+                w.recycle_cache.cur_qa[pi] = w.recycle_cache.prev_qa[p_idx]
+                w.recycle_cache.cur_qb[pi] = w.recycle_cache.prev_qb[p_idx]
                 for k in 0..pc {
                     let c = w.recycle_cache.prev_contacts[ps + k]
                     let new_pen = c.penetration - drel.dot(c.normal)
+                    w.recycle_cache.cur_contacts[out_n] = c
                     w.contacts_buf[out_n] = Contact3D {
                         body_a: c.body_a,
                         body_b: c.body_b,
                         normal: c.normal,
-                        point: c.point.add(mid_shift),
+                        point: c.point.add(shift),
                         penetration: new_pen,
                         is_sensor: c.is_sensor,
                     }
                     out_n = out_n + 1u64
                 }
+                reused_pair = true
             } else {
                 emit_pair_contacts(w.bodies, w.hulls, w.compounds, ia, ib, mut w.contacts_buf, mut out_n, mut sensor_n)
             }
         } else {
             emit_pair_contacts(w.bodies, w.hulls, w.compounds, ia, ib, mut w.contacts_buf, mut out_n, mut sensor_n)
+        }
+        if !reused_pair && out_n <= cur_cc_cap {
+            for ci in before..out_n {
+                w.recycle_cache.cur_contacts[ci] = w.contacts_buf[ci]
+            }
         }
         let emitted = out_n - before
         if emitted <= 255u64 {
@@ -7572,10 +7936,8 @@ priv fn emit_pairs_with_recycle(
             store_ok = false
         }
     }
-    if store_ok && out_n <= prev_cc_cap {
-        for ci in 0..out_n {
-            w.recycle_cache.prev_contacts[ci] = w.contacts_buf[ci]
-        }
+    if store_ok && out_n <= cur_cc_cap {
+        std.mem.swap(mut w.recycle_cache.prev_contacts, mut w.recycle_cache.cur_contacts)
         std.mem.swap(mut w.recycle_cache.prev_keys, mut w.recycle_cache.cur_keys)
         std.mem.swap(mut w.recycle_cache.prev_start, mut w.recycle_cache.cur_start)
         std.mem.swap(mut w.recycle_cache.prev_cnt, mut w.recycle_cache.cur_cnt)
@@ -7630,7 +7992,11 @@ priv fn physics3d_solve_colored_tgs_aosoa(
     if n > 0u64 {
         w.manifold_cache.advance_stamp()
     }
+    if with_joints {
+        apply_all_joint_angular_damping(w.joints, mut w.bodies, dt64)
+    }
     for i in 0..std.num.min(b_len, w.body_counts.len()) { w.body_counts[i] = 0u32 }
+    let any_lin_lock = false
 
     // Precompute world inverse inertia and mirror velocities lazily for touched bodies only.
     for col in 0..PHYSICS3D_COLOR_COUNT {
@@ -7656,6 +8022,9 @@ priv fn physics3d_solve_colored_tgs_aosoa(
             let inv_ma = if is_terrain { 0.0f32 } else { w.bodies[ia].inv_mass }
             let inv_mb = w.bodies[ib].inv_mass
             if !std.f32.is_finite(inv_ma) || !std.f32.is_finite(inv_mb) || inv_ma + inv_mb <= 0.0f32 { continue }
+            let lock_la = if is_terrain { 0u8 } else { w.bodies[ia].lock_lin_axes }
+            let lock_lb = w.bodies[ib].lock_lin_axes
+            if lock_la != 0u8 || lock_lb != 0u8 { any_lin_lock = true }
 
             if w.body_counts[ib] == 0u32 {
                 w.body_inv_i[ib] = apply_ang_lock_inv_i(inv_inertia_3d_from_body(w.bodies[ib].rot, w.bodies[ib].inv_inertia_local), w.bodies[ib].lock_ang_axes)
@@ -7684,7 +8053,7 @@ priv fn physics3d_solve_colored_tgs_aosoa(
             let rn_b = rb.cross(unit_n)
             let irn_a = if is_terrain { math.Vec3.ZERO } else { inv_inertia_3d_mul(inv_ia, rn_a) }
             let irn_b = inv_inertia_3d_mul(inv_ib, rn_b)
-            let kn = inv_ma + inv_mb + rn_a.dot(irn_a) + rn_b.dot(irn_b)
+            let kn = eff_inv_m_along(inv_ma, lock_la, unit_n) + eff_inv_m_along(inv_mb, lock_lb, unit_n) + rn_a.dot(irn_a) + rn_b.dot(irn_b)
             if kn <= 1e-8f32 || !std.f32.is_finite(kn) { continue }
 
             let (t1, t2) = tangent_basis(unit_n)
@@ -7692,12 +8061,12 @@ priv fn physics3d_solve_colored_tgs_aosoa(
             let rt1_b = rb.cross(t1)
             let irt1_a = if is_terrain { math.Vec3.ZERO } else { inv_inertia_3d_mul(inv_ia, rt1_a) }
             let irt1_b = inv_inertia_3d_mul(inv_ib, rt1_b)
-            let kt1 = inv_ma + inv_mb + rt1_a.dot(irt1_a) + rt1_b.dot(irt1_b)
+            let kt1 = eff_inv_m_along(inv_ma, lock_la, t1) + eff_inv_m_along(inv_mb, lock_lb, t1) + rt1_a.dot(irt1_a) + rt1_b.dot(irt1_b)
             let rt2_a = if is_terrain { math.Vec3.ZERO } else { ra.cross(t2) }
             let rt2_b = rb.cross(t2)
             let irt2_a = if is_terrain { math.Vec3.ZERO } else { inv_inertia_3d_mul(inv_ia, rt2_a) }
             let irt2_b = inv_inertia_3d_mul(inv_ib, rt2_b)
-            let kt2 = inv_ma + inv_mb + rt2_a.dot(irt2_a) + rt2_b.dot(irt2_b)
+            let kt2 = eff_inv_m_along(inv_ma, lock_la, t2) + eff_inv_m_along(inv_mb, lock_lb, t2) + rt2_a.dot(irt2_a) + rt2_b.dot(irt2_b)
 
             let va = if is_terrain { math.Vec3.ZERO } else { w.bodies[ia].vel }
             let wa = if is_terrain { math.Vec3.ZERO } else { w.bodies[ia].ang_vel }
@@ -7766,8 +8135,8 @@ priv fn physics3d_solve_colored_tgs_aosoa(
 
             w.prep_tgs.ia[dst] = if is_terrain { 0xFFFFFFFFu32 } else { ia.to_u32() }
             w.prep_tgs.ib[dst] = ib.to_u32()
-            w.prep_tgs.inv_ma[dst] = inv_ma
-            w.prep_tgs.inv_mb[dst] = inv_mb
+            w.prep_tgs.inv_ma[dst] = if lock_la == 7u8 { 0.0f32 } else { inv_ma }
+            w.prep_tgs.inv_mb[dst] = if lock_lb == 7u8 { 0.0f32 } else { inv_mb }
             w.prep_tgs.nx[dst] = unit_n.x; w.prep_tgs.ny[dst] = unit_n.y; w.prep_tgs.nz[dst] = unit_n.z
             w.prep_tgs.t1x[dst] = t1.x; w.prep_tgs.t1y[dst] = t1.y; w.prep_tgs.t1z[dst] = t1.z
             w.prep_tgs.t2x[dst] = t2.x; w.prep_tgs.t2y[dst] = t2.y; w.prep_tgs.t2z[dst] = t2.z
@@ -7823,17 +8192,7 @@ priv fn physics3d_solve_colored_tgs_aosoa(
         } else {
             // Reset per-frame accumulators because cached impulses are not pre-applied before iteration 0.
             w.joint_states[ji] = empty_joint_solver_state_3d()
-            w.joint_ext_states[ji].j_swing = 0.0
-            w.joint_ext_states[ji].j_twist = 0.0
-            w.joint_ext_states[ji].j_servo = 0.0
-            w.joint_ext_states[ji].lin_x = 0.0
-            w.joint_ext_states[ji].lin_y = 0.0
-            w.joint_ext_states[ji].lin_z = 0.0
-            w.joint_ext_states[ji].ang_x = 0.0
-            w.joint_ext_states[ji].ang_y = 0.0
-            w.joint_ext_states[ji].ang_z = 0.0
-            w.joint_ext_states[ji].last_force = 0.0f32
-            w.joint_ext_states[ji].last_torque = 0.0f32
+            reset_joint_ext_step_3d(mut w.joint_ext_states[ji])
         }
     }
 
@@ -7920,7 +8279,7 @@ priv fn physics3d_solve_colored_tgs_aosoa(
             for ji in 0..n_j {
                 let jnt: view Joint3D = w.joints[ji]
                 let st = w.joint_states[ji]
-                let (_did, nst) = solve_single_joint_vel_ex(jnt, mut st, mut w.joint_ext_states[ji], mut w.bodies, dt64, inv_dt64)
+                let (_did, nst) = solve_single_joint_vel_ex(jnt, mut st, mut w.joint_ext_states[ji], mut w.bodies, dt64, inv_dt64, false)
                 w.joint_states[ji] = nst
             }
             for i in 0..b_len {
@@ -7931,7 +8290,21 @@ priv fn physics3d_solve_colored_tgs_aosoa(
                     w.b_wx[i] = wl.x; w.b_wy[i] = wl.y; w.b_wz[i] = wl.z
                 }
             }
+        } else if any_lin_lock {
+            for i in 0..b_len {
+                if w.body_counts[i] > 0u32 && w.bodies[i].lock_lin_axes != 0u8 {
+                    let vl = apply_axis_lock_v3(math.Vec3.new(w.b_vx[i], w.b_vy[i], w.b_vz[i]), w.bodies[i].lock_lin_axes)
+                    w.b_vx[i] = vl.x; w.b_vy[i] = vl.y; w.b_vz[i] = vl.z
+                }
+            }
         }
+    }
+
+    if n > 0u64 {
+        apply_sphere_rolling_resistance(
+            w.bodies, w.body_inv_i, w.prep_tgs.ia, w.prep_tgs.ib, w.prep_tgs.sep, w.prep_tgs.mu, w.prep_tgs.jn,
+            w.prep_tgs.col_start, w.prep_tgs.col_count, mut w.b_wx, mut w.b_wy, mut w.b_wz,
+        )
     }
 
     // Flush touched velocities back and persist warm-start impulses into the manifold cache.
@@ -8118,7 +8491,7 @@ priv fn physics3d_relax_colored_tgs(mut w: PhysicsWorld3D, dt: f32) {
                         mut w.prep_tgs.jn, mut w.prep_tgs.jt1, mut w.prep_tgs.jt2,
                         mut w.b_vx, mut w.b_vy, mut w.b_vz,
                         mut w.b_wx, mut w.b_wy, mut w.b_wz,
-                        pi, 1u64, 0.0f32, 1.0f32, 0.0f32, inv_dt, 0.0f32, false,
+                        pi, 1u64, 0.0f32, 1.0f32, 0.0f32, inv_dt, 0.0f32, true,
                     )
                 }
             } else {
@@ -8144,7 +8517,7 @@ priv fn physics3d_relax_colored_tgs(mut w: PhysicsWorld3D, dt: f32) {
                     mut w.prep_tgs.jn, mut w.prep_tgs.jt1, mut w.prep_tgs.jt2,
                     mut w.b_vx, mut w.b_vy, mut w.b_vz,
                     mut w.b_wx, mut w.b_wy, mut w.b_wz,
-                    start, cnt, 0.0f32, 1.0f32, 0.0f32, inv_dt, 0.0f32, false,
+                    start, cnt, 0.0f32, 1.0f32, 0.0f32, inv_dt, 0.0f32, true,
                 )
             }
         }
@@ -8157,12 +8530,8 @@ priv fn physics3d_relax_colored_tgs(mut w: PhysicsWorld3D, dt: f32) {
         for ji in 0..n_j {
             let jnt: view Joint3D = w.joints[ji]
             let st = w.joint_states[ji]
-            let saved_f = w.joint_ext_states[ji].last_force
-            let saved_t = w.joint_ext_states[ji].last_torque
-            let (_did, nst) = solve_single_joint_vel_ex(jnt, mut st, mut w.joint_ext_states[ji], mut w.bodies, dt64, inv_dt64)
+            let (_did, nst) = solve_single_joint_vel_ex(jnt, mut st, mut w.joint_ext_states[ji], mut w.bodies, dt64, inv_dt64, true)
             w.joint_states[ji] = nst
-            w.joint_ext_states[ji].last_force = saved_f
-            w.joint_ext_states[ji].last_torque = saved_t
         }
         for i in 0..b_lim {
             if w.body_counts[i] > 0u32 && w.bodies[i].inv_mass > 0.0f32 {
@@ -8281,7 +8650,8 @@ priv fn step_impl(
         }
         apply_bullet_ccd_bodies(mut w)
     } else if w.live_joints > 0u32 && has_active_dynamic_joint(w) {
-        physics3d_solve_coupled(mut w.bodies, w.joints, mut w.joint_states, w.contacts_buf, out_n, dt, iterations, 0.15f32, 0.65f32, mut w.solver_states, mut w.body_counts)
+        physics3d_solve_coupled(mut w.bodies, w.joints, mut w.joint_states, mut w.joint_ext_states, w.contacts_buf, out_n, dt, iterations, 0.15f32, 0.65f32, mut w.solver_states, mut w.body_counts)
+        check_and_break_joints(mut w)
     } else {
         physics3d_solve_contacts(mut w.bodies, w.contacts_buf, out_n, iterations, 0.15f32, 0.65f32, mut w.solver_states, mut w.body_counts)
     }
@@ -8410,7 +8780,8 @@ pub fn PhysicsWorld3D.step_on_terrain(
         apply_bullet_ccd_bodies(mut w)
         apply_terrain_bullet_ccd(mut w, terrain)
     } else if w.live_joints > 0u32 && has_active_dynamic_joint(w) {
-        physics3d_solve_coupled(mut w.bodies, w.joints, mut w.joint_states, w.contacts_buf, out_n, dt, iterations, 0.18f32, 0.68f32, mut w.solver_states, mut w.body_counts)
+        physics3d_solve_coupled(mut w.bodies, w.joints, mut w.joint_states, mut w.joint_ext_states, w.contacts_buf, out_n, dt, iterations, 0.18f32, 0.68f32, mut w.solver_states, mut w.body_counts)
+        check_and_break_joints(mut w)
     } else {
         physics3d_solve_contacts(mut w.bodies, w.contacts_buf, out_n, iterations, 0.18f32, 0.68f32, mut w.solver_states, mut w.body_counts)
     }
