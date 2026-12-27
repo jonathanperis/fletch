@@ -200,6 +200,27 @@ Every kernel below is verified in `linux`, `macos`, and `windows` CI jobs agains
 | Bullet CCD thin-wall stop (`240 m/s` vs `0.05 m` wall) | — | `100/100` | **Zero tunneling** |
 | Resting grid (`128` / `256` / `512` boxes, colored TGS) | `1.622` / `3.175` / `6.792 ms` | **`1.219` / `2.356` / `5.171 ms`** | **`1.31–1.35×` faster** (`100%` asleep) |
 
+## Head-to-Head Benchmarks vs Box2D `v3.1.1`, Jolt `v5.7.0` & Raylib `5.5`
+
+Measured on the same **AMD EPYC 9355P** (4 vCPU, Ubuntu 24.04, Clang 18.1.3 `-O3 -march=x86-64-v3`, AVX2, no AVX-512; `blood 0.0.22 --release`), `1` warmup + `5` timed runs (median reported). Jolt used default CMake `Release` (`-DJPH_PROFILE_ENABLED` on).
+
+| Workload | Fletch `v0.1.0-beta.11` | Competitor | Ratio (`Fletch / Comp.`) |
+|---|---:|---:|---:|
+| `2D-1 pile_512` vs Box2D `v3.1.1` (`1T`, `subStep=4`) | `0.3183 ms/step` | **`0.1473 ms/step`** | `2.16×` slower |
+| `2D-2 sleep_1024` vs Box2D `v3.1.1` (`1T`) | **`76.3 ns/step`** | `335.7 ns/step` | **`4.40×` faster** *(early-exit)* |
+| `2D-3 stack_10` vs Box2D `v3.1.1` (`1T`) | `2.984 µs/step` | **`1.220 µs/step`** | `2.45×` slower |
+| `2D-4b raycast_2000` (`Coll2D` BVH) vs Box2D `v3.1.1` | `673.7 µs` | **`482.1 µs`** | `1.40×` slower |
+| `3D-1a pile_256` vs Jolt `v5.7.0` (`1T 4v/2p`) | `0.1778 ms/step` (`4i`) | **`0.0710 ms/step`** | `2.50×` slower |
+| `3D-1b pile_512` vs Jolt `v5.7.0` (`1T` / `4T 10v/2p`) | `0.6978 ms` (`4i`) / `0.7475` (`8i`) | **`0.3425 ms`** (`1T`) / **`0.1677 ms`** (`4T`) | `2.04–2.18×` slower `1T` (`4.16–4.46×` vs `4T`) |
+| `3D-2 sleep_512` vs Jolt `v5.7.0` (`1T`) | **`2.443 ns/step`** | `247.6 ns/step` | **`101×` faster** *(early-exit)* |
+| `3D-3 ragdoll_8x10` vs Jolt `v5.7.0` (`1T`) | `0.3461 ms/step` (`80/80` asleep) | **`0.1178 ms/step`** (`10/80` asleep) | `2.94×` slower |
+| `3D-4a raycast_2000` (`Phys3D`) vs Jolt `v5.7.0` | `209.5 µs` (`601` hits) | **`180.7 µs`** (`601` hits) | `1.16×` slower *(exact parity)* |
+| `RL-1 collision_100k` vs Raylib `5.5` C | `933.6 µs` | **`842.2 µs`** | `1.11×` slower *(exact parity)* |
+| `RL-2a image_800x600` (opaque) vs Raylib `5.5` C | `0.0446 ms/iter` | **`0.0270 ms/iter`** | `1.65×` slower |
+| `RL-3 batch_50k` (`Batcher`) vs C `Vertex2D` | `0.5765 ms/frame` | **`0.1834 ms/frame`** | `3.14×` slower |
+
+**Bottom line:** Fletch is competitive with mature C/C++ libraries on BVH 3D raycasts (`1.16×` of Jolt), 2D shape collision (`1.11×` of Raylib), and sleeping-world early-exits, while trailing Box2D `v3.1.1` (`2.16–2.45×`), Jolt `v5.7.0` (`1.88–2.94×` `1T`, `4.16–4.46×` `4T`), and raw C image/batch loops (`1.65–3.14×`). Full details and parity notes live in `docs/BENCHMARKS.md` Section 12.
+
 ## Reproduce Benchmarks Locally
 
 ```sh
