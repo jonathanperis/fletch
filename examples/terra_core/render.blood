@@ -154,22 +154,36 @@ priv fn make_bright_terrain_tex() -> image.Image {
     image.Image { w: raw.w, h: raw.h, pixels }
 }
 
-pub fn TerraAssets.create(w: view TerraWorld) -> TerraAssets needs { fletch.Draw } {
-    let n_chunks = w.chunk_metas.len()
-    let chunk_meshes: Vec<fletch.Mesh3D> = Vec.with_capacity(n_chunks)
-    for ci in 0..n_chunks {
-        chunk_meshes.push(w.terrain.build_chunk_mesh(w.chunk_metas[ci], fletch.WHITE))
+/// Pre-created PBR texture pack for `render_terra_frame_v2_cached` (enables zero-upload Wasm32 frames).
+pub struct TerraV2TexPack {
+    pub terrain_tex: fletch.TextureId
+    pub terrain_maps: fletch.PbrMaterialMaps
+    pub crate_tex: fletch.TextureId
+    pub crate_maps: fletch.PbrMaterialMaps
+    pub mech_maps: fletch.PbrMaterialMaps
+    pub env_tex: fletch.TextureId
+}
+
+pub fn terra_v2_sky(time_sec: f32) -> fletch.Skybox3D {
+    let sun_dir = math.Vec3.new(-0.78f32, 0.44f32, -0.44f32).normalize_or_zero()
+    fletch.Skybox3D {
+        zenith: fletch.Rgba.rgb(10u8, 48u8, 168u8),
+        horizon: fletch.Rgba.rgb(132u8, 192u8, 246u8),
+        ground: fletch.Rgba.rgb(22u8, 42u8, 30u8),
+        sun_dir,
+        ibl_strength: 0.52f32,
+        sun_glow: 0.55f32,
+        star_density: 0.0f32,
+        aurora_strength: 0.0f32,
+        time_sec,
+        elevation_bias: 0.24f32,
     }
-    let vis_scratch: Vec<u8> = Vec.filled(n_chunks, 0u8)
+}
 
-    let terrain_tex = fletch.load_texture_from_image(make_bright_terrain_tex())
-    fletch.set_texture_wrap(terrain_tex, .Repeat)
-    fletch.set_texture_filter(terrain_tex, .Bilinear)
-
+pub fn make_dust_image() -> image.Image {
     let dust_pixels: Vec<u8> = Vec.filled(16u64 * 16u64 * 4u64, 0u8)
     for dy in 0..16u32 {
         for dx in 0..16u32 {
-            // Smoothstep radial alpha reaching 0 cleanly before the outer texel ring (no 59->0 cliff, D07).
             let ux = (dx.to_f32() + 0.5f32) / 8.0f32 - 1.0f32
             let uy = (dy.to_f32() + 0.5f32) / 8.0f32 - 1.0f32
             let dist = std.f32.sqrt(ux * ux + uy * uy)
@@ -183,15 +197,22 @@ pub fn TerraAssets.create(w: view TerraWorld) -> TerraAssets needs { fletch.Draw
             dust_pixels[off + 3u64] = alpha
         }
     }
-    let dust_img = image.Image { w: 16u32, h: 16u32, pixels: dust_pixels }
-    let dust_tex = fletch.load_texture_from_image(dust_img)
-    fletch.set_texture_filter(dust_tex, .Bilinear)
+    image.Image { w: 16u32, h: 16u32, pixels: dust_pixels }
+}
+
+priv fn terra_assets_build(w: view TerraWorld, terrain_tex: fletch.TextureId, dust_tex: fletch.TextureId, v2_mode: bool) -> TerraAssets {
+    let n_chunks = w.chunk_metas.len()
+    let chunk_meshes: Vec<fletch.Mesh3D> = Vec.with_capacity(n_chunks)
+    for ci in 0..n_chunks {
+        chunk_meshes.push(w.terrain.build_chunk_mesh(w.chunk_metas[ci], fletch.WHITE))
+    }
+    let vis_scratch: Vec<u8> = Vec.filled(n_chunks, 0u8)
 
     let cube_mesh = gen_terra_beveled_box(0.06f32, fletch.WHITE)
     let sphere_mesh = fletch.gen_mesh_sphere(1.0f32, 10u32, 12u32, fletch.WHITE)
     let drone_mesh = fletch.gen_mesh_cone(0.18f32, 0.48f32, 8u32, fletch.WHITE)
     let rock_mesh = fletch.gen_mesh_sphere(0.42f32, 6u32, 8u32, fletch.WHITE)
-    let spire_mesh = gen_alpine_pine_mesh()
+    let spire_mesh = if v2_mode { fletch.Mesh3D { vertices: [], indices: [] } } else { gen_alpine_pine_mesh() }
 
     // Single shared scatter pass strictly outside WALKER_LIMIT_XZ=8.2 so props never clip walker or each other (D06).
     let dummy_inst = fletch.Instance3D.from_transform(math.Mat4.IDENTITY, fletch.WHITE)
@@ -371,100 +392,155 @@ pub fn TerraAssets.create(w: view TerraWorld) -> TerraAssets needs { fletch.Draw
     }
 }
 
+pub fn TerraAssets.create(w: view TerraWorld) -> TerraAssets needs { fletch.Draw } {
+    let terrain_tex = fletch.load_texture_from_image(make_bright_terrain_tex())
+    fletch.set_texture_wrap(terrain_tex, .Repeat)
+    fletch.set_texture_filter(terrain_tex, .Bilinear)
+    let dust_tex = fletch.load_texture_from_image(make_dust_image())
+    fletch.set_texture_filter(dust_tex, .Bilinear)
+    terra_assets_build(w, terrain_tex, dust_tex, false)
+}
+
+/// Asset builder for v2 HDR Wasm32 path: skips unused v1 Perlin terrain map generation.
+pub fn TerraAssets.create_v2(w: view TerraWorld, dust_tex_override: fletch.TextureId) -> TerraAssets {
+    terra_assets_build(w, fletch.TextureId.NONE, dust_tex_override, true)
+}
+
 pub fn TerraAssets.destroy(move a: TerraAssets) needs { fletch.Draw } {
-    let _ = fletch.unload_texture(a.terrain_tex)
-    let _ = fletch.unload_texture(a.dust_tex)
+    if !a.terrain_tex.is_none() { let _ = fletch.unload_texture(a.terrain_tex) }
+    if !a.dust_tex.is_none() { let _ = fletch.unload_texture(a.dust_tex) }
 }
 
 priv fn gen_alpine_pine_v2_mesh() -> fletch.Mesh3D {
     let out = fletch.Mesh3D { vertices: [], indices: [] }
-    let trunk = fletch.gen_mesh_cylinder(0.09f32, 0.78f32, 7u32, fletch.WHITE)
-    let t1 = fletch.gen_mesh_cone(0.68f32, 0.66f32, 8u32, fletch.WHITE)
-    let t2 = fletch.gen_mesh_cone(0.56f32, 0.60f32, 8u32, fletch.WHITE)
-    let t3 = fletch.gen_mesh_cone(0.44f32, 0.54f32, 7u32, fletch.WHITE)
-    let t4 = fletch.gen_mesh_cone(0.31f32, 0.48f32, 7u32, fletch.WHITE)
-    let t5 = fletch.gen_mesh_cone(0.18f32, 0.42f32, 7u32, fletch.WHITE)
-    append_mesh(mut out, trunk, -0.34f32, fletch.Rgba.rgb(58u8, 38u8, 24u8))
-    append_mesh(mut out, t1, -0.02f32, fletch.Rgba.rgb(18u8, 48u8, 26u8))
-    append_mesh(mut out, t2, 0.28f32, fletch.Rgba.rgb(24u8, 60u8, 32u8))
-    append_mesh(mut out, t3, 0.56f32, fletch.Rgba.rgb(30u8, 72u8, 38u8))
-    append_mesh(mut out, t4, 0.82f32, fletch.Rgba.rgb(38u8, 84u8, 44u8))
-    append_mesh(mut out, t5, 1.06f32, fletch.Rgba.rgb(48u8, 96u8, 52u8))
+    let trunk = fletch.gen_mesh_cylinder(0.085f32, 0.86f32, 6u32, fletch.WHITE)
+    append_mesh(mut out, trunk, -0.34f32, fletch.Rgba.rgb(54u8, 36u8, 22u8))
+    let radii: [f32; 6] = [0.74f32, 0.62f32, 0.50f32, 0.38f32, 0.27f32, 0.16f32]
+    let heights: [f32; 6] = [0.58f32, 0.54f32, 0.50f32, 0.46f32, 0.42f32, 0.38f32]
+    let ys: [f32; 6] = [-0.04f32, 0.24f32, 0.50f32, 0.74f32, 0.96f32, 1.16f32]
+    let cols: [fletch.Rgba; 6] = [
+        fletch.Rgba.rgb(16u8, 44u8, 24u8),
+        fletch.Rgba.rgb(22u8, 56u8, 30u8),
+        fletch.Rgba.rgb(28u8, 68u8, 36u8),
+        fletch.Rgba.rgb(36u8, 82u8, 42u8),
+        fletch.Rgba.rgb(46u8, 96u8, 50u8),
+        fletch.Rgba.rgb(58u8, 112u8, 60u8),
+    ]
+    for ti in 0..6u64 {
+        let tier = fletch.gen_mesh_cone(radii[ti], heights[ti], 7u32, fletch.WHITE)
+        let yaw = if (ti % 2u64) == 0u64 { 0.0f32 } else { 0.4363323f32 }
+        let xf = math.Mat4.from_scale_rotation_translation(
+            math.Vec3.ONE,
+            math.Quat.from_rotation_y(yaw).normalize_or_identity(),
+            math.Vec3.new(0.0f32, ys[ti], 0.0f32),
+        )
+        append_transformed_mesh(mut out, tier, xf, cols[ti])
+    }
     out
 }
 
-priv fn add_mtn_tri(mut dst: fletch.Mesh3D, a: math.Vec3, b: math.Vec3, c: math.Vec3, col: fletch.Rgba) {
-    let mid = a.add(b).add(c).scale(1.0f32 / 3.0f32)
-    let inward = math.Vec3.new(-mid.x, 0.35f32, -mid.z)
-    let raw_n = b.sub(a).cross(c.sub(a))
-    let (v1, v2, n) = if raw_n.dot(inward) < 0.0f32 {
-        (c, b, raw_n.neg().normalize_or_zero())
-    } else {
-        (b, c, raw_n.normalize_or_zero())
-    }
-    let base = dst.vertices.len().to_u32()
-    dst.vertices.push(fletch.Vertex3D.new(a, n, math.Vec2.new(0.0f32, 0.0f32), col))
-    dst.vertices.push(fletch.Vertex3D.new(v1, n, math.Vec2.new(1.0f32, 0.0f32), col))
-    dst.vertices.push(fletch.Vertex3D.new(v2, n, math.Vec2.new(0.5f32, 1.0f32), col))
-    dst.indices.push(base); dst.indices.push(base + 1u32); dst.indices.push(base + 2u32)
+priv fn ridge_noise_ang(ang: f32, freq: f32, seed: u32) -> f32 {
+    let sc = std.f32.sin_cos(ang)
+    let u = 0.5f32 + sc.1 * 0.49f32
+    let v = 0.5f32 + sc.0 * 0.49f32
+    let n = terra_vnoise_tile(u, v, freq.to_u32(), seed)
+    let r = 1.0f32 - std.f32.abs(n * 2.0f32 - 1.0f32)
+    r * r
 }
 
 priv fn gen_alpine_mountain_ring_mesh() -> fletch.Mesh3D {
     let out = fletch.Mesh3D { vertices: [], indices: [] }
-    let segs: u64 = 64u64
+    let segs: u64 = 96u64
+    let rings: u64 = 6u64
     let tau: f32 = 6.2831853f32
-    let inner: Vec<math.Vec3> = Vec.with_capacity(segs)
-    let mid_r: Vec<math.Vec3> = Vec.with_capacity(segs)
-    let peaks: Vec<math.Vec3> = Vec.with_capacity(segs)
-    let pk_h: Vec<f32> = Vec.with_capacity(segs)
-    for si in 0..segs {
-        let ang = si.to_f32() * (tau / segs.to_f32())
-        let sc = std.f32.sin_cos(ang)
-        let ridge1 = 1.0f32 - std.f32.abs(std.f32.sin(ang * 3.5f32 + 0.3f32))
-        let ridge2 = 1.0f32 - std.f32.abs(std.f32.cos(ang * 7.0f32 - 0.6f32))
-        let crag = 0.5f32 + 0.5f32 * std.f32.sin(ang * 13.0f32 + 0.2f32)
-        let sharp1 = ridge1 * ridge1
-        let sharp2 = ridge2 * ridge2
-        let h_pk = if (si % 2u64) == 1u64 {
-            6.2f32 + sharp1 * 6.8f32 + crag * 1.4f32
-        } else {
-            2.0f32 + sharp2 * 2.8f32 + crag * 0.6f32
+    let radii: [f32; 6] = [21.5f32, 24.4f32, 27.8f32, 32.0f32, 37.5f32, 44.5f32]
+    let total = rings * segs
+    let pos: Vec<math.Vec3> = Vec.filled(total, math.Vec3.ZERO)
+    let nrm: Vec<math.Vec3> = Vec.filled(total, math.Vec3.ZERO)
+    let uv_a: Vec<math.Vec2> = Vec.filled(total, math.Vec2.ZERO)
+    let sun_dir = math.Vec3.new(-0.78f32, 0.36f32, -0.44f32).normalize_or_zero()
+
+    for ri in 0..rings {
+        for si in 0..segs {
+            let ang = si.to_f32() * (tau / segs.to_f32())
+            let sc = std.f32.sin_cos(ang)
+            let r1 = ridge_noise_ang(ang + 0.14f32, 5.0f32, 13u32)
+            let r2 = ridge_noise_ang(ang - 0.22f32, 11.0f32, 41u32)
+            let r3 = ridge_noise_ang(ang + 0.08f32, 23.0f32, 89u32)
+            let r4 = ridge_noise_ang(ang - 0.11f32, 47.0f32, 157u32)
+            let massif = 0.46f32 * (r1 * r1) + 0.28f32 * (r2 * r2) + 0.16f32 * (r3 * r3 * r3) + 0.10f32 * r4
+            let swell = 0.5f32 + 0.5f32 * std.f32.sin(ang * 3.0f32 + 0.5f32)
+            let rad_wob = (r2 - 0.5f32) * 2.4f32 + (r3 - 0.5f32) * 1.1f32
+            let r = radii[ri] + rad_wob
+            let h = match ri {
+                0u64 => -2.4f32,
+                1u64 => 0.4f32 + massif * 4.2f32 + swell * 0.8f32,
+                2u64 => 3.0f32 + massif * 8.6f32 + swell * 1.6f32,
+                3u64 => 5.4f32 + massif * 13.4f32 + swell * 2.1f32,
+                4u64 => 4.2f32 + massif * 9.8f32 + r1 * 1.5f32,
+                _ => -2.8f32,
+            }
+            pos[ri * segs + si] = math.Vec3.new(sc.1 * r, h, sc.0 * r)
+            uv_a[ri * segs + si] = math.Vec2.new(ang * 10.0f32 / tau, ri.to_f32() * 0.65f32)
         }
-        let snow_max = std.f32.max(h_pk - 0.15f32, 1.0f32)
-        let snow_h = std.f32.clamp(4.8f32 + std.f32.sin(ang * 5.0f32) * 0.7f32, 1.0f32, snow_max)
-        let r_in = 23.0f32 + std.f32.sin(ang * 5.0f32 + 0.4f32) * 2.0f32 + std.f32.cos(ang * 9.0f32) * 1.2f32
-        let r_pk = 34.5f32 + std.f32.cos(ang * 6.0f32 - 0.8f32) * 2.8f32 + std.f32.sin(ang * 11.0f32) * 1.6f32
-        let frac = std.f32.clamp((snow_h + 1.8f32) / std.f32.max(h_pk + 1.8f32, 0.5f32), 0.25f32, 0.82f32)
-        let r_md = r_in + (r_pk - r_in) * frac
-        inner.push(math.Vec3.new(sc.1 * r_in, -1.8f32, sc.0 * r_in))
-        mid_r.push(math.Vec3.new(sc.1 * r_md, snow_h, sc.0 * r_md))
-        peaks.push(math.Vec3.new(sc.1 * r_pk, h_pk, sc.0 * r_pk))
-        pk_h.push(h_pk)
     }
-    let rock_dark = fletch.Rgba.rgb(52u8, 66u8, 92u8)
-    let rock_lit = fletch.Rgba.rgb(78u8, 92u8, 120u8)
-    let snow_sun = fletch.Rgba.rgb(232u8, 236u8, 244u8)
-    let snow_shade = fletch.Rgba.rgb(138u8, 162u8, 198u8)
-    let sun_xz = math.Vec3.new(-0.78f32, 0.22f32, -0.44f32).normalize_or_zero()
-    for si in 0..segs {
-        let sj = (si + 1u64) % segs
-        let edge_dir = peaks[sj].sub(peaks[si])
-        let mid_p = mid_r[si].add(mid_r[sj]).scale(0.5f32)
-        let face_n = edge_dir.cross(peaks[si].sub(inner[si])).normalize_or_zero()
-        let inward = math.Vec3.new(-mid_p.x, 0.35f32, -mid_p.z)
-        let oriented_n = if face_n.dot(inward) < 0.0f32 { face_n.neg() } else { face_n }
-        let sunlit = oriented_n.dot(sun_xz) > 0.0f32
-        let base_c = if sunlit { rock_lit } else { rock_dark }
-        let has_snow = pk_h[si] > 5.0f32 || pk_h[sj] > 5.0f32
-        let top_c = if has_snow {
-            if sunlit { snow_sun } else { snow_shade }
-        } else {
-            if sunlit { rock_lit } else { rock_dark }
+    // Pass 1: accumulate smooth vertex normals across quads
+    for ri in 0..(rings - 1u64) {
+        for si in 0..segs {
+            let sj = (si + 1u64) % segs
+            let i00 = ri * segs + si
+            let i01 = ri * segs + sj
+            let i10 = (ri + 1u64) * segs + si
+            let i11 = (ri + 1u64) * segs + sj
+            let mid = pos[i00].add(pos[i01]).add(pos[i10]).add(pos[i11]).scale(0.25f32)
+            let inward = math.Vec3.new(-mid.x, 4.5f32, -mid.z)
+            let fn1 = pos[i01].sub(pos[i00]).cross(pos[i11].sub(pos[i00]))
+            let (a, b, c, d) = if fn1.dot(inward) < 0.0f32 { (i00, i10, i11, i01) } else { (i00, i01, i11, i10) }
+            let na = pos[b].sub(pos[a]).cross(pos[c].sub(pos[a])).normalize_or_zero()
+            let nb = pos[c].sub(pos[a]).cross(pos[d].sub(pos[a])).normalize_or_zero()
+            nrm[a] = nrm[a].add(na); nrm[b] = nrm[b].add(na); nrm[c] = nrm[c].add(na)
+            nrm[a] = nrm[a].add(nb); nrm[c] = nrm[c].add(nb); nrm[d] = nrm[d].add(nb)
         }
-        add_mtn_tri(mut out, inner[si], inner[sj], mid_r[sj], base_c)
-        add_mtn_tri(mut out, inner[si], mid_r[sj], mid_r[si], rock_dark)
-        add_mtn_tri(mut out, mid_r[si], mid_r[sj], peaks[sj], top_c)
-        add_mtn_tri(mut out, mid_r[si], peaks[sj], peaks[si], if sunlit { snow_sun } else { top_c })
+    }
+    // Pass 2: emit shared smooth-normal alpine vertices (576 verts vs 3,456 flat-shaded)
+    for k in 0..total {
+        let p = pos[k]
+        let n = if nrm[k].length_sq() > 1e-6f32 { nrm[k].normalize_or_zero() } else { math.Vec3.Y }
+        let sunlit = std.f32.clamp(n.dot(sun_dir) * 0.5f32 + 0.5f32, 0.0f32, 1.0f32)
+        let snow_elev = terra_smooth01(4.2f32, 7.6f32, p.y)
+        let snow_slope = terra_smooth01(0.32f32, 0.66f32, n.y)
+        let snow = std.f32.clamp(snow_elev * (0.38f32 + 0.62f32 * snow_slope), 0.0f32, 1.0f32)
+        let rock_r = 44.0f32 + sunlit * 76.0f32
+        let rock_g = 58.0f32 + sunlit * 72.0f32
+        let rock_b = 86.0f32 + sunlit * 58.0f32
+        let snow_r = 136.0f32 + sunlit * 106.0f32
+        let snow_g = 172.0f32 + sunlit * 74.0f32
+        let snow_b = 218.0f32 + sunlit * 37.0f32
+        let cr = rock_r + (snow_r - rock_r) * snow
+        let cg = rock_g + (snow_g - rock_g) * snow
+        let cb = rock_b + (snow_b - rock_b) * snow
+        let tree_m = 1.0f32 - terra_smooth01(0.2f32, 2.8f32, p.y)
+        let col = fletch.Rgba.rgb(
+            std.f32.clamp(cr * (1.0f32 - tree_m * 0.30f32) + 42.0f32 * (tree_m * 0.30f32), 0.0f32, 255.0f32).to_u8(),
+            std.f32.clamp(cg * (1.0f32 - tree_m * 0.25f32) + 78.0f32 * (tree_m * 0.25f32), 0.0f32, 255.0f32).to_u8(),
+            std.f32.clamp(cb * (1.0f32 - tree_m * 0.22f32) + 52.0f32 * (tree_m * 0.22f32), 0.0f32, 255.0f32).to_u8(),
+        )
+        out.vertices.push(fletch.Vertex3D.new(p, n, uv_a[k], col))
+    }
+    for ri in 0..(rings - 1u64) {
+        for si in 0..segs {
+            let sj = (si + 1u64) % segs
+            let i00 = ri * segs + si
+            let i01 = ri * segs + sj
+            let i10 = (ri + 1u64) * segs + si
+            let i11 = (ri + 1u64) * segs + sj
+            let mid = pos[i00].add(pos[i01]).add(pos[i10]).add(pos[i11]).scale(0.25f32)
+            let inward = math.Vec3.new(-mid.x, 4.5f32, -mid.z)
+            let fn1 = pos[i01].sub(pos[i00]).cross(pos[i11].sub(pos[i00]))
+            let (a, b, c, d) = if fn1.dot(inward) < 0.0f32 { (i00, i10, i11, i01) } else { (i00, i01, i11, i10) }
+            out.indices.push(a.to_u32()); out.indices.push(b.to_u32()); out.indices.push(c.to_u32())
+            out.indices.push(a.to_u32()); out.indices.push(c.to_u32()); out.indices.push(d.to_u32())
+        }
     }
     out
 }
@@ -588,13 +664,13 @@ priv fn tint_and_tile_chunk_v2(src: view fletch.Mesh3D, uv_tile: f32) -> fletch.
         let py = v.pos.y
         // Smooth meadow -> alpine moss -> granite cliff -> frosted ridge ramp (zero hard contour bands)
         let elev_t = terra_smooth01(0.10f32, 1.65f32, py)
-        let gr_r = 62.0f32 + (94.0f32 - 62.0f32) * elev_t
-        let gr_g = 128.0f32 + (148.0f32 - 128.0f32) * elev_t
-        let gr_b = 50.0f32 + (66.0f32 - 50.0f32) * elev_t
-        let cliff = 1.0f32 - terra_smooth01(0.74f32, 0.91f32, ny)
-        let r0 = gr_r + (132.0f32 - gr_r) * cliff
-        let g0 = gr_g + (136.0f32 - gr_g) * cliff
-        let b0 = gr_b + (140.0f32 - gr_b) * cliff
+        let gr_r = 48.0f32 + (86.0f32 - 48.0f32) * elev_t
+        let gr_g = 104.0f32 + (128.0f32 - 104.0f32) * elev_t
+        let gr_b = 42.0f32 + (52.0f32 - 42.0f32) * elev_t
+        let cliff = 1.0f32 - terra_smooth01(0.65f32, 0.88f32, ny)
+        let r0 = gr_r + (98.0f32 - gr_r) * cliff
+        let g0 = gr_g + (102.0f32 - gr_g) * cliff
+        let b0 = gr_b + (112.0f32 - gr_b) * cliff
         let frost = terra_smooth01(1.65f32, 2.55f32, py) * (0.35f32 + 0.65f32 * terra_smooth01(0.78f32, 0.95f32, ny))
         let col = fletch.Rgba.rgb(
             std.f32.clamp(r0 + (188.0f32 - r0) * frost, 0.0f32, 255.0f32).to_u8(),
@@ -608,7 +684,7 @@ priv fn tint_and_tile_chunk_v2(src: view fletch.Mesh3D, uv_tile: f32) -> fletch.
     fletch.Mesh3D { vertices: verts, indices: idxs }
 }
 
-priv fn make_alpine_crate_pbr() -> (image.Image, image.Image, image.Image) {
+pub fn make_alpine_crate_pbr() -> (image.Image, image.Image, image.Image) {
     let sz: u32 = 128u32
     let n = sz.to_u64() * sz.to_u64() * 4u64
     let alb: Vec<u8> = Vec.filled(n, 255u8)
@@ -616,33 +692,40 @@ priv fn make_alpine_crate_pbr() -> (image.Image, image.Image, image.Image) {
     let mra: Vec<u8> = Vec.filled(n, 255u8)
     for py in 0..sz {
         for px in 0..sz {
-            let border = px < 10u32 || px >= 118u32 || py < 10u32 || py >= 118u32
-            let seam = px == 10u32 || px == 117u32 || py == 10u32 || py == 117u32
-            let d1 = std.num.max(px, py) - std.num.min(px, py)
-            let d2 = if px + py > 127u32 { px + py - 127u32 } else { 127u32 - (px + py) }
-            let brace = !border && (d1 < 6u32 || d2 < 6u32)
-            let rivet = (px == 18u32 || px == 109u32) && (py == 18u32 || py == 109u32)
-            let grain = std.f32.sin(px.to_f32() * 0.45f32) * std.f32.cos(py.to_f32() * 0.45f32) * 8.0f32
-            let (cv, hv, ao, rough, metal) = if rivet {
-                (148.0f32, 248.0f32, 255.0f32, 54.0f32, 240.0f32)
+            let u = (px.to_f32() + 0.5f32) / 128.0f32
+            let v = (py.to_f32() + 0.5f32) / 128.0f32
+            let mx = std.num.min(px, 127u32 - px)
+            let my = std.num.min(py, 127u32 - py)
+            let edge = std.num.min(mx, my)
+            let frame = edge < 12u32
+            let corner_cap = mx < 22u32 && my < 22u32 && edge < 16u32
+            let seam = edge >= 12u32 && edge < 15u32
+            let rib = !frame && !corner_cap && (my == 42u32 || my == 43u32 || my == 44u32 || my == 84u32 || my == 85u32 || my == 86u32)
+            let latch = (mx >= 8u32 && mx <= 16u32) && (my >= 54u32 && my <= 73u32)
+            let fbm = terra_fbm_tile(u, v)
+            let (r, g, b, hv, ao, rough, metal) = if latch {
+                (238.0f32, 198.0f32, 108.0f32, 248.0f32, 255.0f32, 42.0f32, 244.0f32)
             } else if seam {
-                (72.0f32, 42.0f32, 108.0f32, 212.0f32, 40.0f32)
-            } else if border {
-                (212.0f32 + grain * 0.4f32, 216.0f32, 244.0f32, 76.0f32, 218.0f32)
-            } else if brace {
-                (198.0f32 + grain * 0.5f32, 194.0f32, 232.0f32, 92.0f32, 184.0f32)
+                (38.0f32, 42.0f32, 50.0f32, 46.0f32, 98.0f32, 208.0f32, 42.0f32)
+            } else if frame || corner_cap {
+                let gv = 94.0f32 + (fbm - 0.5f32) * 20.0f32
+                (gv, gv + 6.0f32, gv + 16.0f32, 218.0f32, 246.0f32, 74.0f32, 224.0f32)
+            } else if rib {
+                (212.0f32, 118.0f32, 42.0f32, 188.0f32, 232.0f32, 94.0f32, 110.0f32)
             } else {
-                (184.0f32 + grain, 128.0f32 + grain * 2.0f32, 224.0f32, 148.0f32, 32.0f32)
+                let ov = 224.0f32 + (fbm - 0.5f32) * 22.0f32
+                (ov, ov * 0.58f32, ov * 0.22f32, 140.0f32 + (fbm - 0.5f32) * 18.0f32, 228.0f32, 118.0f32, 52.0f32)
             }
             let off = (py.to_u64() * sz.to_u64() + px.to_u64()) * 4u64
-            let cb = std.f32.clamp(cv, 0.0f32, 255.0f32).to_u8()
+            alb[off] = std.f32.clamp(r, 0.0f32, 255.0f32).to_u8()
+            alb[off + 1u64] = std.f32.clamp(g, 0.0f32, 255.0f32).to_u8()
+            alb[off + 2u64] = std.f32.clamp(b, 0.0f32, 255.0f32).to_u8()
             let hb = std.f32.clamp(hv, 0.0f32, 255.0f32).to_u8()
-            alb[off] = cb; alb[off + 1u64] = cb; alb[off + 2u64] = cb
             hgt[off] = hb; hgt[off + 1u64] = hb; hgt[off + 2u64] = hb
             mra[off] = ao.to_u8(); mra[off + 1u64] = rough.to_u8(); mra[off + 2u64] = metal.to_u8()
         }
     }
-    let norm = fletch.image_height_to_normal(image.Image { w: sz, h: sz, pixels: hgt }, 2.6f32)
+    let norm = fletch.image_height_to_normal(image.Image { w: sz, h: sz, pixels: hgt }, 2.1f32)
     (image.Image { w: sz, h: sz, pixels: alb }, norm, image.Image { w: sz, h: sz, pixels: mra })
 }
 
@@ -683,7 +766,7 @@ priv fn terra_fbm_tile(u: f32, v: f32) -> f32 {
         + 0.10f32 * terra_vnoise_tile(u, v, 32u32, 97u32)
 }
 
-priv fn make_alpine_terrain_pbr() -> (image.Image, image.Image, image.Image) {
+pub fn make_alpine_terrain_pbr() -> (image.Image, image.Image, image.Image) {
     let sz: u32 = 128u32
     let n = sz.to_u64() * sz.to_u64() * 4u64
     let alb: Vec<u8> = Vec.filled(n, 255u8)
@@ -695,23 +778,23 @@ priv fn make_alpine_terrain_pbr() -> (image.Image, image.Image, image.Image) {
             let v = (py.to_f32() + 0.5f32) / sz.to_f32()
             let h = terra_fbm_tile(u, v)
             let detail = terra_vnoise_tile(u, v, 32u32, 131u32)
-            let val = 164.0f32 + h * 76.0f32 + detail * 14.0f32
+            let val = 196.0f32 + h * 46.0f32 + detail * 6.0f32
             let off = (py.to_u64() * sz.to_u64() + px.to_u64()) * 4u64
             alb[off] = std.f32.clamp(val + 6.0f32, 0.0f32, 255.0f32).to_u8()
             alb[off + 1u64] = std.f32.clamp(val + 10.0f32, 0.0f32, 255.0f32).to_u8()
             alb[off + 2u64] = std.f32.clamp(val - 12.0f32, 0.0f32, 255.0f32).to_u8()
-            let hb = std.f32.clamp((h * 0.78f32 + detail * 0.22f32) * 255.0f32, 0.0f32, 255.0f32).to_u8()
+            let hb = std.f32.clamp((h * 0.92f32 + detail * 0.08f32) * 255.0f32, 0.0f32, 255.0f32).to_u8()
             hgt[off] = hb; hgt[off + 1u64] = hb; hgt[off + 2u64] = hb
-            mra[off] = std.f32.clamp(198.0f32 + h * 52.0f32, 175.0f32, 255.0f32).to_u8()
+            mra[off] = std.f32.clamp(214.0f32 + h * 38.0f32, 192.0f32, 255.0f32).to_u8()
             mra[off + 1u64] = std.f32.clamp(224.0f32 - detail * 26.0f32, 180.0f32, 248.0f32).to_u8()
             mra[off + 2u64] = 4u8
         }
     }
-    let norm = fletch.image_height_to_normal(image.Image { w: sz, h: sz, pixels: hgt }, 1.15f32)
+    let norm = fletch.image_height_to_normal(image.Image { w: sz, h: sz, pixels: hgt }, 1.45f32)
     (image.Image { w: sz, h: sz, pixels: alb }, norm, image.Image { w: sz, h: sz, pixels: mra })
 }
 
-priv fn make_mech_metal_pbr() -> (image.Image, image.Image) {
+pub fn make_mech_metal_pbr() -> (image.Image, image.Image) {
     let sz: u32 = 128u32
     let n = sz.to_u64() * sz.to_u64() * 4u64
     let hgt: Vec<u8> = Vec.filled(n, 255u8)
@@ -775,7 +858,7 @@ priv fn draw_terra_geometry(
         for ci in 0..n_chunks {
             if !in_shadow_pass && a.vis_scratch[ci] == 0u8 { continue }
             if v2_style && !in_shadow_pass {
-                let tiled = tint_and_tile_chunk_v2(a.chunk_meshes[ci], 8.0f32)
+                let tiled = tint_and_tile_chunk_v2(a.chunk_meshes[ci], 5.0f32)
                 fletch.draw_mesh_3d(tiled, math.Mat4.IDENTITY, t_tex, fletch.WHITE)
             } else {
                 fletch.draw_mesh_3d(a.chunk_meshes[ci], math.Mat4.IDENTITY, t_tex, fletch.WHITE)
@@ -783,14 +866,14 @@ priv fn draw_terra_geometry(
         }
     }
 
-    // 1a. Distant snow-capped alpine mountain ridge ring (v2 main pass only).
+    // 1a. Distant snow-capped smooth alpine mountain ridge ring (v2 main pass only, pure vertex-lit snow/granite).
     if v2_style && !in_shadow_pass {
         fletch.set_material_maps_3d(fletch.PbrMaterialMaps.default())
         fletch.set_material_3d(fletch.Material3D {
             albedo: fletch.WHITE,
-            metallic: 0.02f32,
-            roughness: 0.92f32,
-            specular: 0.14f32,
+            metallic: 0.0f32,
+            roughness: 0.94f32,
+            specular: 0.06f32,
             emissive: fletch.BLANK,
             emissive_strength: 0.0f32,
         })
@@ -886,7 +969,7 @@ priv fn draw_terra_geometry(
             let wt = b.world_transform()
             if w.crate_is_box[pi] && c_n < a.crate_buf.len() {
                 let tf = wt.mul(math.Mat4.from_scale(math.Vec3.splat(0.72f32)))
-                let col = if pi == 0u64 { fletch.Rgba.rgb(228u8, 128u8, 44u8) } else if pi == 1u64 { fletch.Rgba.rgb(208u8, 148u8, 72u8) } else { fletch.Rgba.rgb(186u8, 108u8, 42u8) }
+                let col = if v2_style { fletch.WHITE } else if pi == 0u64 { fletch.Rgba.rgb(228u8, 128u8, 44u8) } else if pi == 1u64 { fletch.Rgba.rgb(208u8, 148u8, 72u8) } else { fletch.Rgba.rgb(186u8, 108u8, 42u8) }
                 a.crate_buf[c_n] = fletch.Instance3D.from_transform(tf, col)
                 c_n = c_n + 1u64
             } else if !w.crate_is_box[pi] && b_n < a.boulder_buf.len() {
@@ -980,14 +1063,18 @@ priv fn draw_terra_geometry(
             fletch.set_material_3d(orange_armor_mat)
             let cap_tf = root_m.mul(math.Mat4.from_translation(math.Vec3.new(0.0f32, 0.22f32, 0.0f32))).mul(math.Mat4.from_scale(math.Vec3.new(1.42f32, 0.14f32, 1.38f32)))
             fletch.draw_mesh_3d(a.cube_mesh, cap_tf, fletch.TextureId.NONE, fletch.WHITE)
-            // Twin rear hydraulic canister packs on chassis deck
+            // Twin rear hydraulic canister packs & beveled dorsal armor ribs on chassis deck
             fletch.set_material_ext_3d(fletch.Material3DExt.ggx())
             fletch.set_material_maps_3d(mech_maps)
             fletch.set_material_3d(gunmetal_mat)
             let pack_l = root_m.mul(math.Mat4.from_translation(math.Vec3.new(-0.36f32, 0.30f32, 0.56f32))).mul(math.Mat4.from_scale(math.Vec3.new(0.28f32, 0.26f32, 0.44f32)))
             let pack_r = root_m.mul(math.Mat4.from_translation(math.Vec3.new(0.36f32, 0.30f32, 0.56f32))).mul(math.Mat4.from_scale(math.Vec3.new(0.28f32, 0.26f32, 0.44f32)))
+            let rib_l = root_m.mul(math.Mat4.from_translation(math.Vec3.new(-0.52f32, 0.30f32, -0.06f32))).mul(math.Mat4.from_scale(math.Vec3.new(0.16f32, 0.09f32, 0.96f32)))
+            let rib_r = root_m.mul(math.Mat4.from_translation(math.Vec3.new(0.52f32, 0.30f32, -0.06f32))).mul(math.Mat4.from_scale(math.Vec3.new(0.16f32, 0.09f32, 0.96f32)))
             fletch.draw_mesh_3d(a.cube_mesh, pack_l, fletch.TextureId.NONE, fletch.WHITE)
             fletch.draw_mesh_3d(a.cube_mesh, pack_r, fletch.TextureId.NONE, fletch.WHITE)
+            fletch.draw_mesh_3d(a.cube_mesh, rib_l, fletch.TextureId.NONE, fletch.WHITE)
+            fletch.draw_mesh_3d(a.cube_mesh, rib_r, fletch.TextureId.NONE, fletch.WHITE)
             fletch.set_material_maps_3d(fletch.PbrMaterialMaps.default())
             fletch.set_material_ext_3d(fletch.Material3DExt.clearcoat(0.94f32, 0.08f32))
             fletch.set_material_3d(orange_armor_mat)
@@ -1115,6 +1202,7 @@ priv fn draw_terra_geometry(
         a.drone_mat
     }
     for bi in 0..w.boids.len() {
+        if v2_style && in_shadow_pass { break }
         let b = w.boids[bi]
         let by = w.terrain.sample_height_clamped(b.pos.x, b.pos.y) + (if v2_style { 3.45f32 } else { 2.85f32 }) + std.f32.sin(w.sim_time * 3.0f32 + bi.to_f32() * 0.9f32) * 0.28f32
         let bpos = math.Vec3.new(b.pos.x, by, b.pos.y)
@@ -1251,7 +1339,9 @@ pub fn render_terra_frame(
 
 /// HDR RGBA16F + SSAO + Volumetric Mist + Dual-Kawase Bloom + linearized AgX renderer with
 /// optional orbit camera override and live `PhysicsWorld3D` + IK inspector overlay.
-pub fn render_terra_frame_v2(
+/// HDR RGBA16F + hardware Skybox3D + 2-cascade CSM + Dual-Kawase Bloom + linearized AgX renderer
+/// consuming caller-supplied `TerraV2TexPack` (caller owns and unloads pack textures).
+pub fn render_terra_frame_v2_cached(
     w: view TerraWorld,
     mut a: TerraAssets,
     screen_w: u32,
@@ -1260,6 +1350,7 @@ pub fn render_terra_frame_v2(
     orbit_pitch: f32,
     orbit_zoom: f32,
     inspector: bool,
+    pack: TerraV2TexPack,
 ) -> u32 needs { fletch.Draw, fletch.Draw3D } {
     let base_cam = w.active_camera()
     let cam = if std.f32.is_finite(orbit_zoom) && orbit_zoom > 0.0f32 {
@@ -1299,19 +1390,8 @@ pub fn render_terra_frame_v2(
     let frustum = fletch.Frustum3D.from_camera(cam, aspect)
     let vis_chunks = fletch.cull_terrain_chunks(w.chunk_metas, frustum, mut a.vis_scratch)
 
-    let sun_dir = math.Vec3.new(-0.78f32, 0.44f32, -0.44f32).normalize_or_zero()
     let key_dir = math.Vec3.new(-0.36f32, 0.72f32, 0.58f32).normalize_or_zero()
-    let alpine_sky = fletch.Skybox3D {
-        zenith: fletch.Rgba.rgb(2u8, 14u8, 124u8),
-        horizon: fletch.Rgba.rgb(24u8, 86u8, 198u8),
-        ground: fletch.Rgba.rgb(22u8, 42u8, 30u8),
-        sun_dir,
-        ibl_strength: 0.48f32,
-        sun_glow: 0.48f32,
-        star_density: 0.0f32,
-        aurora_strength: 0.0f32,
-        time_sec: w.sim_time,
-    }
+    let alpine_sky = terra_v2_sky(w.sim_time)
     let rig = fletch.LightRig {
         lights: [
             fletch.Light3D.directional(key_dir, fletch.Rgba.rgb(255u8, 234u8, 198u8), 2.65f32),
@@ -1334,79 +1414,13 @@ pub fn render_terra_frame_v2(
     let _ = extra.push(fletch.Light3D.point(math.Vec3.new(w.walker_pos.x, w.body_y + 0.8f32, w.walker_pos.y - 0.9f32), fletch.Rgba.rgb(88u8, 224u8, 255u8), 5.0f32, 0.95f32))
     let _ = extra.push(fletch.Light3D.point(math.Vec3.new(w.walker_pos.x - 4.5f32, w.body_y + 3.2f32, w.walker_pos.y - 4.0f32), fletch.Rgba.rgb(168u8, 212u8, 255u8), 14.0f32, 0.85f32))
 
-    let (t_alb_img, t_norm_img, t_mra_img) = make_alpine_terrain_pbr()
-    let terrain_v2_tex = fletch.load_texture_srgb(t_alb_img)
-    fletch.set_texture_wrap(terrain_v2_tex, .Repeat)
-    fletch.set_texture_filter(terrain_v2_tex, .Trilinear)
-    fletch.set_texture_anisotropy(terrain_v2_tex, 16u32)
-    let t_norm_tex = fletch.load_texture_from_image(t_norm_img)
-    fletch.set_texture_wrap(t_norm_tex, .Repeat)
-    fletch.set_texture_filter(t_norm_tex, .Trilinear)
-    fletch.set_texture_anisotropy(t_norm_tex, 16u32)
-    let t_mra_tex = fletch.load_texture_from_image(t_mra_img)
-    fletch.set_texture_wrap(t_mra_tex, .Repeat)
-    fletch.set_texture_filter(t_mra_tex, .Trilinear)
-    fletch.set_texture_anisotropy(t_mra_tex, 16u32)
-    let terrain_maps = fletch.PbrMaterialMaps {
-        normal_map: t_norm_tex,
-        metallic_roughness_map: t_mra_tex,
-        emissive_map: fletch.TextureId.NONE,
-        normal_scale: 0.78f32,
-        occlusion_strength: 0.88f32,
-        use_mr_ao: true,
-    }
-
-    let (c_alb_img, c_norm_img, c_mra_img) = make_alpine_crate_pbr()
-    let crate_v2_tex = fletch.load_texture_srgb(c_alb_img)
-    fletch.set_texture_wrap(crate_v2_tex, .Repeat)
-    fletch.set_texture_filter(crate_v2_tex, .Trilinear)
-    fletch.set_texture_anisotropy(crate_v2_tex, 16u32)
-    let c_norm_tex = fletch.load_texture_from_image(c_norm_img)
-    fletch.set_texture_wrap(c_norm_tex, .Repeat)
-    fletch.set_texture_filter(c_norm_tex, .Trilinear)
-    fletch.set_texture_anisotropy(c_norm_tex, 16u32)
-    let c_mra_tex = fletch.load_texture_from_image(c_mra_img)
-    fletch.set_texture_wrap(c_mra_tex, .Repeat)
-    fletch.set_texture_filter(c_mra_tex, .Trilinear)
-    fletch.set_texture_anisotropy(c_mra_tex, 16u32)
-    let crate_maps = fletch.PbrMaterialMaps {
-        normal_map: c_norm_tex,
-        metallic_roughness_map: c_mra_tex,
-        emissive_map: fletch.TextureId.NONE,
-        normal_scale: 1.05f32,
-        occlusion_strength: 0.90f32,
-        use_mr_ao: true,
-    }
-
-    let (m_norm_img, m_mra_img) = make_mech_metal_pbr()
-    let m_norm_tex = fletch.load_texture_from_image(m_norm_img)
-    fletch.set_texture_wrap(m_norm_tex, .Repeat)
-    fletch.set_texture_filter(m_norm_tex, .Trilinear)
-    fletch.set_texture_anisotropy(m_norm_tex, 16u32)
-    let m_mra_tex = fletch.load_texture_from_image(m_mra_img)
-    fletch.set_texture_wrap(m_mra_tex, .Repeat)
-    fletch.set_texture_filter(m_mra_tex, .Trilinear)
-    fletch.set_texture_anisotropy(m_mra_tex, 16u32)
-    let mech_maps = fletch.PbrMaterialMaps {
-        normal_map: m_norm_tex,
-        metallic_roughness_map: m_mra_tex,
-        emissive_map: fletch.TextureId.NONE,
-        normal_scale: 0.45f32,
-        occlusion_strength: 0.85f32,
-        use_mr_ao: true,
-    }
-
-    let env_tex = fletch.load_texture_from_image(fletch.gen_env_equirect_from_skybox(alpine_sky, 128u32, 64u32))
-    fletch.set_texture_wrap(env_tex, .Repeat)
-    fletch.set_texture_filter(env_tex, .Bilinear)
-
     if w.shadows_enabled {
         let csm = fletch.CsmShadowConfig.ortho_cascades(key_dir, math.Vec3.new(w.walker_pos.x, w.body_y, w.walker_pos.y), 9.5f32, 22.0f32, 14.0f32, 1024u32, 0.008f32, 0.72f32, 1.5f32)
         fletch.begin_shadow_cascade_3d(0u32, csm)
-        draw_terra_geometry(w, mut a, cam, screen_w, screen_h, true, true, false, terrain_v2_tex, crate_v2_tex, terrain_maps, crate_maps, mech_maps)
+        draw_terra_geometry(w, mut a, cam, screen_w, screen_h, true, true, false, pack.terrain_tex, pack.crate_tex, pack.terrain_maps, pack.crate_maps, pack.mech_maps)
         fletch.end_shadow_pass_3d()
         fletch.begin_shadow_cascade_3d(1u32, csm)
-        draw_terra_geometry(w, mut a, cam, screen_w, screen_h, true, true, false, terrain_v2_tex, crate_v2_tex, terrain_maps, crate_maps, mech_maps)
+        draw_terra_geometry(w, mut a, cam, screen_w, screen_h, true, true, false, pack.terrain_tex, pack.crate_tex, pack.terrain_maps, pack.crate_maps, pack.mech_maps)
         fletch.end_shadow_pass_3d()
     } else {
         fletch.clear_shadow_map_3d()
@@ -1430,12 +1444,12 @@ pub fn render_terra_frame_v2(
         fletch.begin_mode_3d(cam)
         fletch.draw_skybox_3d(alpine_sky)
         fletch.set_ibl_3d(alpine_sky)
-        fletch.set_env_map_3d(env_tex)
-        fletch.set_fog_3d(fletch.Fog3D.height_mist(fletch.Rgba.rgb(34u8, 92u8, 186u8), 22.0f32, 68.0f32, 0.2f32, 0.18f32, 0.14f32))
+        fletch.set_env_map_3d(pack.env_tex)
+        fletch.set_fog_3d(fletch.Fog3D.height_mist(fletch.Rgba.rgb(34u8, 92u8, 186u8), 38.0f32, 118.0f32, 0.2f32, 0.10f32, 0.14f32))
         fletch.set_extra_lights_3d(extra)
         fletch.set_light_rig_3d(rig)
         fletch.set_material_ext_3d(fletch.Material3DExt.ggx())
-        draw_terra_geometry(w, mut a, cam, screen_w, screen_h, false, true, inspector, terrain_v2_tex, crate_v2_tex, terrain_maps, crate_maps, mech_maps)
+        draw_terra_geometry(w, mut a, cam, screen_w, screen_h, false, true, inspector, pack.terrain_tex, pack.crate_tex, pack.terrain_maps, pack.crate_maps, pack.mech_maps)
         if inspector {
             fletch.set_material_maps_3d(fletch.PbrMaterialMaps.default())
             w.physics.debug_draw(fletch.Rgba.new(255u8, 198u8, 64u8, 220u8), fletch.Rgba.new(92u8, 198u8, 255u8, 180u8), fletch.Rgba.new(72u8, 255u8, 168u8, 180u8))
@@ -1509,6 +1523,84 @@ pub fn render_terra_frame_v2(
     if !rt_fx.is_none() { let _ = fletch.unload_render_texture(rt_fx) }
     if !rt_ao.is_none() { let _ = fletch.unload_render_texture(rt_ao) }
     if !rt_scene.is_none() { let _ = fletch.unload_render_texture(rt_scene) }
+    vis_chunks
+}
+
+pub fn render_terra_frame_v2(
+    w: view TerraWorld,
+    mut a: TerraAssets,
+    screen_w: u32,
+    screen_h: u32,
+    orbit_yaw: f32,
+    orbit_pitch: f32,
+    orbit_zoom: f32,
+    inspector: bool,
+) -> u32 needs { fletch.Draw, fletch.Draw3D } {
+    let alpine_sky = terra_v2_sky(w.sim_time)
+    let (t_alb_img, t_norm_img, t_mra_img) = make_alpine_terrain_pbr()
+    let terrain_v2_tex = fletch.load_texture_srgb(t_alb_img)
+    fletch.set_texture_wrap(terrain_v2_tex, .Repeat)
+    fletch.set_texture_filter(terrain_v2_tex, .Trilinear)
+    fletch.set_texture_anisotropy(terrain_v2_tex, 16u32)
+    let t_norm_tex = fletch.load_texture_from_image(t_norm_img)
+    fletch.set_texture_wrap(t_norm_tex, .Repeat)
+    fletch.set_texture_filter(t_norm_tex, .Trilinear)
+    fletch.set_texture_anisotropy(t_norm_tex, 16u32)
+    let t_mra_tex = fletch.load_texture_from_image(t_mra_img)
+    fletch.set_texture_wrap(t_mra_tex, .Repeat)
+    fletch.set_texture_filter(t_mra_tex, .Trilinear)
+    fletch.set_texture_anisotropy(t_mra_tex, 16u32)
+    let terrain_maps = fletch.PbrMaterialMaps {
+        normal_map: t_norm_tex,
+        metallic_roughness_map: t_mra_tex,
+        emissive_map: fletch.TextureId.NONE,
+        normal_scale: 0.18f32,
+        occlusion_strength: 0.88f32,
+        use_mr_ao: true,
+    }
+    let (c_alb_img, c_norm_img, c_mra_img) = make_alpine_crate_pbr()
+    let crate_v2_tex = fletch.load_texture_srgb(c_alb_img)
+    fletch.set_texture_wrap(crate_v2_tex, .Repeat)
+    fletch.set_texture_filter(crate_v2_tex, .Trilinear)
+    fletch.set_texture_anisotropy(crate_v2_tex, 16u32)
+    let c_norm_tex = fletch.load_texture_from_image(c_norm_img)
+    fletch.set_texture_wrap(c_norm_tex, .Repeat)
+    fletch.set_texture_filter(c_norm_tex, .Trilinear)
+    fletch.set_texture_anisotropy(c_norm_tex, 16u32)
+    let c_mra_tex = fletch.load_texture_from_image(c_mra_img)
+    fletch.set_texture_wrap(c_mra_tex, .Repeat)
+    fletch.set_texture_filter(c_mra_tex, .Trilinear)
+    fletch.set_texture_anisotropy(c_mra_tex, 16u32)
+    let crate_maps = fletch.PbrMaterialMaps {
+        normal_map: c_norm_tex,
+        metallic_roughness_map: c_mra_tex,
+        emissive_map: fletch.TextureId.NONE,
+        normal_scale: 1.05f32,
+        occlusion_strength: 0.90f32,
+        use_mr_ao: true,
+    }
+    let (m_norm_img, m_mra_img) = make_mech_metal_pbr()
+    let m_norm_tex = fletch.load_texture_from_image(m_norm_img)
+    fletch.set_texture_wrap(m_norm_tex, .Repeat)
+    fletch.set_texture_filter(m_norm_tex, .Trilinear)
+    fletch.set_texture_anisotropy(m_norm_tex, 16u32)
+    let m_mra_tex = fletch.load_texture_from_image(m_mra_img)
+    fletch.set_texture_wrap(m_mra_tex, .Repeat)
+    fletch.set_texture_filter(m_mra_tex, .Trilinear)
+    fletch.set_texture_anisotropy(m_mra_tex, 16u32)
+    let mech_maps = fletch.PbrMaterialMaps {
+        normal_map: m_norm_tex,
+        metallic_roughness_map: m_mra_tex,
+        emissive_map: fletch.TextureId.NONE,
+        normal_scale: 0.45f32,
+        occlusion_strength: 0.85f32,
+        use_mr_ao: true,
+    }
+    let env_tex = fletch.load_texture_from_image(fletch.gen_env_equirect_from_skybox(alpine_sky, 64u32, 32u32))
+    fletch.set_texture_wrap(env_tex, .Repeat)
+    fletch.set_texture_filter(env_tex, .Bilinear)
+    let pack = TerraV2TexPack { terrain_tex: terrain_v2_tex, terrain_maps, crate_tex: crate_v2_tex, crate_maps, mech_maps, env_tex }
+    let vc = render_terra_frame_v2_cached(w, mut a, screen_w, screen_h, orbit_yaw, orbit_pitch, orbit_zoom, inspector, pack)
     let _ = fletch.unload_texture(env_tex)
     let _ = fletch.unload_texture(m_mra_tex)
     let _ = fletch.unload_texture(m_norm_tex)
@@ -1518,5 +1610,5 @@ pub fn render_terra_frame_v2(
     let _ = fletch.unload_texture(t_mra_tex)
     let _ = fletch.unload_texture(t_norm_tex)
     let _ = fletch.unload_texture(terrain_v2_tex)
-    vis_chunks
+    vc
 }

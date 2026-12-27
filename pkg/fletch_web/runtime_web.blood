@@ -102,7 +102,7 @@ priv fn pack_web_skybox_uniforms(inv: math.Mat4, cam_pos: math.Vec3, sky: fletch
         inv_vp_z: [inv.z_axis.x, inv.z_axis.y, inv.z_axis.z, inv.z_axis.w],
         inv_vp_w: [inv.w_axis.x, inv.w_axis.y, inv.w_axis.z, inv.w_axis.w],
         cam_pos: [cam_pos.x, cam_pos.y, cam_pos.z, if is_hdr { 2.0f32 } else { 1.0f32 }],
-        fx_params: [sky.star_density, sky.aurora_strength, sky.time_sec, 0.0f32],
+        fx_params: [sky.star_density, sky.aurora_strength, sky.time_sec, sky.elevation_bias],
         aurora_a: [sky.aurora_color_a.r.to_f32() / 255.0f32, sky.aurora_color_a.g.to_f32() / 255.0f32, sky.aurora_color_a.b.to_f32() / 255.0f32, 1.0f32],
         aurora_b: [sky.aurora_color_b.r.to_f32() / 255.0f32, sky.aurora_color_b.g.to_f32() / 255.0f32, sky.aurora_color_b.b.to_f32() / 255.0f32, 1.0f32],
     }
@@ -517,11 +517,12 @@ priv fn pack_tex_upload_bits(r: WebGpuRecorder, tid: fletch.TextureId, masked: u
 priv fn WebGpuRecorder.pack_tex_upload_slot(r: WebGpuRecorder, raw_slot: u32) -> u32 {
     let masked = raw_slot & 0xFFFFFFu32
     if masked == 0u32 { return raw_slot }
+    let hi_bits = raw_slot & 0xC0000000u32
     for idx in 0..r.tex_id_to_slot.len() {
         let entry = r.tex_id_to_slot[idx]
         if entry.0 != 0u32 && entry.1 == masked {
             let tid = fletch.TextureId { id: idx.to_u32(), gen: entry.0, width: 1u32, height: 1u32 }
-            return pack_tex_upload_bits(r, tid, masked)
+            return pack_tex_upload_bits(r, tid, masked) | hi_bits
         }
     }
     raw_slot
@@ -570,6 +571,18 @@ priv fn WebGpuRecorder.has_pending_tex_upload(r: WebGpuRecorder, raw_slot: u32) 
     false
 }
 
+priv fn WebGpuRecorder.is_cached_tex_slot(r: WebGpuRecorder, raw_slot: u32) -> bool {
+    let masked = raw_slot & 0xFFFFFFu32
+    if masked == 0u32 { return false }
+    for ui in 0..r.tex_uploads.len() {
+        let u = r.tex_uploads[ui]
+        if (u.slot & 0xFFFFFFu32) == masked && (u.slot & 0x40000000u32) != 0u32 && u.width == 0u32 && u.height == 0u32 {
+            return true
+        }
+    }
+    false
+}
+
 priv fn WebGpuRecorder.stamp_tex_upload_flags(mut r: WebGpuRecorder, id: fletch.TextureId, raw_slot: u32) {
     let masked = raw_slot & 0xFFFFFFu32
     if masked == 0u32 { return }
@@ -577,7 +590,8 @@ priv fn WebGpuRecorder.stamp_tex_upload_flags(mut r: WebGpuRecorder, id: fletch.
     for ui in 0..r.tex_uploads.len() {
         let u = r.tex_uploads[ui]
         if (u.slot & 0xFFFFFFu32) == masked {
-            r.tex_uploads[ui] = WebTexUpload { slot: packed, width: u.width, height: u.height, byte_offset: u.byte_offset }
+            let keep_hi = u.slot & 0xC0000000u32
+            r.tex_uploads[ui] = WebTexUpload { slot: packed | keep_hi, width: u.width, height: u.height, byte_offset: u.byte_offset }
         }
     }
 }
@@ -704,6 +718,7 @@ pub struct WebGpuRecorder {
     pub sky_target_rt: u32
     pub has_ibl: bool
     pub env_map_tex: fletch.TextureId
+    pub env_map_slot: u32
     pub blend_mode: fletch.BlendMode
     pub render_state_3d: fletch.RenderState3D
     pub scissor: Option<fletch.Rect>
@@ -776,6 +791,7 @@ pub fn WebGpuRecorder.new(width: u32, height: u32) -> WebGpuRecorder {
         sky_target_rt: 0u32,
         has_ibl: false,
         env_map_tex: fletch.TextureId.NONE,
+        env_map_slot: 0u32,
         blend_mode: .Alpha,
         render_state_3d: fletch.RenderState3D.default(),
         scissor: .None,
@@ -949,6 +965,21 @@ priv fn WebGpuRecorder.stage_compressed_texture(
     })
     let id = r.textures.insert_placeholder(width, height)
     r.record_tex_id(id, gpu_slot)
+    id
+}
+
+pub fn WebGpuRecorder.reuse_cached_texture(mut r: WebGpuRecorder, width: u32, height: u32, srgb: bool) -> fletch.TextureId {
+    let gpu_slot = if r.free_tex_slots.len() > 0u64 {
+        r.free_tex_slots.try_pop() ?? 1u32
+    } else {
+        let s = r.next_tex_slot
+        r.next_tex_slot = r.next_tex_slot + 1u32
+        s
+    }
+    let id = r.textures.insert_placeholder(width, height)
+    r.record_tex_id(id, gpu_slot)
+    let flags = 0x40000000u32 | (if srgb { 0x80000000u32 } else { 0u32 })
+    r.tex_uploads.push(WebTexUpload { slot: gpu_slot | flags, width: 0u32, height: 0u32, byte_offset: 0u32 })
     id
 }
 
@@ -1224,12 +1255,17 @@ priv fn WebGpuRecorder.compact_tex_pixels(mut r: WebGpuRecorder) {
     let total: u64 = 0u64
     for i in 0..r.tex_uploads.len() {
         let u = r.tex_uploads[i]
+        if (u.slot & 0x40000000u32) != 0u32 && u.width == 0u32 && u.height == 0u32 { continue }
         total = total + u.width.to_u64() * u.height.to_u64() * 4u64
     }
     let next_px: Vec<u8> = Vec.with_capacity_u8(total)
     let next_uploads: Vec<WebTexUpload> = Vec.with_capacity(r.tex_uploads.len())
     for i in 0..r.tex_uploads.len() {
         let u = r.tex_uploads[i]
+        if (u.slot & 0x40000000u32) != 0u32 && u.width == 0u32 && u.height == 0u32 {
+            next_uploads.push(WebTexUpload { slot: u.slot, width: 0u32, height: 0u32, byte_offset: 0u32 })
+            continue
+        }
         let sz = u.width.to_u64() * u.height.to_u64() * 4u64
         let bo = u.byte_offset.to_u64()
         if sz > 0u64 && bo <= r.tex_pixels.len() && sz <= r.tex_pixels.len() - bo {
@@ -1250,6 +1286,7 @@ priv fn WebGpuRecorder.is_tex_slot_referenced(r: WebGpuRecorder, slot: u32) -> b
         let entry = r.tex_id_to_slot[i]
         if entry.0 != 0u32 && entry.1 == slot { return true }
     }
+    if r.env_map_slot != 0u32 && r.env_map_slot == slot { return true }
     for i in 0..r.d2.len() {
         if r.d2[i].tex_slot == slot { return true }
     }
@@ -1699,6 +1736,7 @@ pub fn WebGpuRecorder.reset_frame(mut r: WebGpuRecorder) {
     r.shadow_cascade = 0u32
     r.last_ext3d = WebExt3DUniforms.default()
     r.has_ext3d_frame = false
+    r.env_map_slot = 0u32
     r.c3d_tex_refs.clear()
     r.batch3d.material_ext = fletch.Material3DExt.default()
     r.batch3d.fog = fletch.Fog3D.off()
@@ -3846,6 +3884,7 @@ priv fn WebGpuRecorder.draw_mesh_slot_legacy_gpu_c3d(
 pub service fletch_web.FrameControl {
     fn enable_gpu_passes()
     fn enable_gpu_meshes()
+    fn reuse_cached_texture(width: u32, height: u32, srgb: bool) -> fletch.TextureId
     fn reset_frame()
     fn export_gpu_meshes(
         mut out_desc: [WebMeshDesc],
@@ -4044,6 +4083,7 @@ pub layer fletch_web.GpuPassCanvasLite(width: u32, height: u32): fletch.Draw, fl
         Shared.with_mutex(state) { mut r =>
             r.flush_3d_gpu()
             r.env_map_tex = tex
+            r.env_map_slot = r.map_tex_slot(tex)
         }
     }
     fn draw_skybox_3d(sky: fletch.Skybox3D) {
@@ -4220,14 +4260,15 @@ pub layer fletch_web.GpuPassCanvasLite(width: u32, height: u32): fletch.Draw, fl
             if r.textures.is_placeholder(id) {
                 let idx = id.id.to_u64()
                 let old_slot: u32 = if idx < r.tex_id_to_slot.len() && r.tex_id_to_slot[idx].0 == id.gen { r.tex_id_to_slot[idx].1 } else { 0u32 }
-                if old_slot == 0u32 || !r.is_compressed_tex_slot(old_slot) { return false }
+                if old_slot == 0u32 || (!r.is_compressed_tex_slot(old_slot) && !r.is_cached_tex_slot(old_slot)) { return false }
             }
             r.flush_3d_gpu()
             r.flush_2d_gpu()
             let idx = id.id.to_u64()
             let old_slot: u32 = if idx < r.tex_id_to_slot.len() && r.tex_id_to_slot[idx].0 == id.gen { r.tex_id_to_slot[idx].1 } else { 0u32 }
             let is_comp = old_slot != 0u32 && r.is_compressed_tex_slot(old_slot)
-            if r.textures.is_placeholder(id) && !is_comp { return false }
+            let is_cached = old_slot != 0u32 && r.is_cached_tex_slot(old_slot)
+            if r.textures.is_placeholder(id) && !is_comp && !is_cached { return false }
             if old_slot != 0u32 {
                 r.stamp_tex_upload_flags(id, old_slot)
                 if is_comp { r.stamp_comp_tex_pad(id, old_slot) }
@@ -4248,7 +4289,14 @@ pub layer fletch_web.GpuPassCanvasLite(width: u32, height: u32): fletch.Draw, fl
                     }
                 }
                 r.prune_unused_textures()
-                if old_slot != 0u32 && !is_comp { r.recycle_tex_slot(old_slot) }
+                if old_slot != 0u32 && !is_comp {
+                    if r.is_tex_slot_referenced(old_slot) {
+                        let already_p = for s in r.pending_free_tex_slots { if s == old_slot { break true } } else { false }
+                        if !already_p { r.pending_free_tex_slots.push(old_slot) }
+                    } else {
+                        r.recycle_tex_slot(old_slot)
+                    }
+                }
                 else if old_slot != 0u32 && !r.is_tex_slot_referenced(old_slot) { r.recycle_tex_slot(old_slot) }
             }
             ok
@@ -4389,6 +4437,9 @@ pub layer fletch_web.GpuPassCanvasLite(width: u32, height: u32): fletch.Draw, fl
     fn enable_gpu_passes() {}
     fn enable_gpu_meshes() {
         Shared.with_mutex(state) { mut r => r.gpu_mesh_export_enabled = true }
+    }
+    fn reuse_cached_texture(width: u32, height: u32, srgb: bool) -> fletch.TextureId {
+        Shared.with_mutex(state) { mut r => r.reuse_cached_texture(width, height, srgb) }
     }
     fn export_gpu_meshes(
         mut out_desc: [WebMeshDesc],
@@ -4603,7 +4654,7 @@ pub layer fletch_web.GpuPassCanvasLite(width: u32, height: u32): fletch.Draw, fl
             }
             out_env = pack_web_env(r.shadow_cfg, env_sky, r.has_ibl, 1.0f32)
             out_sky = r.sky_uniforms
-            let env_slot = r.map_tex_slot(r.env_map_tex)
+            let env_slot = if r.env_map_slot != 0u32 { r.env_map_slot } else { r.map_tex_slot(r.env_map_tex) }
             let p0 = (if r.has_ext3d_frame { 1u32 } else { 0u32 }) | (if r.csm_cfg.enabled { 2u32 } else { 0u32 })
             out_ext_hdr = WebM15ExtHeader {
                 shadow_d3_count: r.shadow_d3.len().to_u32(),
@@ -4843,6 +4894,7 @@ pub layer fletch_web.GpuPassCanvas(width: u32, height: u32): fletch.Draw, fletch
         Shared.with_mutex(state) { mut r =>
             Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d) }
             r.env_map_tex = tex
+            r.env_map_slot = r.map_tex_slot(tex)
         }
     }
     fn draw_skybox_3d(sky: fletch.Skybox3D) {
@@ -5056,14 +5108,15 @@ pub layer fletch_web.GpuPassCanvas(width: u32, height: u32): fletch.Draw, fletch
             if r.textures.is_placeholder(id) {
                 let idx = id.id.to_u64()
                 let old_slot: u32 = if idx < r.tex_id_to_slot.len() && r.tex_id_to_slot[idx].0 == id.gen { r.tex_id_to_slot[idx].1 } else { 0u32 }
-                if old_slot == 0u32 || !r.is_compressed_tex_slot(old_slot) { return false }
+                if old_slot == 0u32 || (!r.is_compressed_tex_slot(old_slot) && !r.is_cached_tex_slot(old_slot)) { return false }
             }
             Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d) }
             r.flush_2d_gpu()
             let idx = id.id.to_u64()
             let old_slot: u32 = if idx < r.tex_id_to_slot.len() && r.tex_id_to_slot[idx].0 == id.gen { r.tex_id_to_slot[idx].1 } else { 0u32 }
             let is_comp = old_slot != 0u32 && r.is_compressed_tex_slot(old_slot)
-            if r.textures.is_placeholder(id) && !is_comp { return false }
+            let is_cached = old_slot != 0u32 && r.is_cached_tex_slot(old_slot)
+            if r.textures.is_placeholder(id) && !is_comp && !is_cached { return false }
             if old_slot != 0u32 {
                 r.stamp_tex_upload_flags(id, old_slot)
                 if is_comp { r.stamp_comp_tex_pad(id, old_slot) }
@@ -5084,7 +5137,14 @@ pub layer fletch_web.GpuPassCanvas(width: u32, height: u32): fletch.Draw, fletch
                     }
                 }
                 r.prune_unused_textures()
-                if old_slot != 0u32 && !is_comp { r.recycle_tex_slot(old_slot) }
+                if old_slot != 0u32 && !is_comp {
+                    if r.is_tex_slot_referenced(old_slot) {
+                        let already_p = for s in r.pending_free_tex_slots { if s == old_slot { break true } } else { false }
+                        if !already_p { r.pending_free_tex_slots.push(old_slot) }
+                    } else {
+                        r.recycle_tex_slot(old_slot)
+                    }
+                }
                 else if old_slot != 0u32 && !r.is_tex_slot_referenced(old_slot) { r.recycle_tex_slot(old_slot) }
             }
             ok
@@ -5327,6 +5387,9 @@ pub layer fletch_web.GpuPassCanvas(width: u32, height: u32): fletch.Draw, fletch
     fn enable_gpu_meshes() {
         Shared.with_mutex(state) { mut r => r.gpu_mesh_export_enabled = true }
     }
+    fn reuse_cached_texture(width: u32, height: u32, srgb: bool) -> fletch.TextureId {
+        Shared.with_mutex(state) { mut r => r.reuse_cached_texture(width, height, srgb) }
+    }
     fn export_gpu_meshes(
         mut out_desc: [WebMeshDesc],
         mut out_verts: [WebVertex3D],
@@ -5552,7 +5615,7 @@ pub layer fletch_web.GpuPassCanvas(width: u32, height: u32): fletch.Draw, fletch
                 s2d.ensure_sources()
                 (s2d.c2d_descs.len().to_u32(), s2d.c2d_draws.len().to_u32(), s2d.c2d_src_bytes.len().to_u32())
             }
-            let env_slot = r.map_tex_slot(r.env_map_tex)
+            let env_slot = if r.env_map_slot != 0u32 { r.env_map_slot } else { r.map_tex_slot(r.env_map_tex) }
             let p0 = (if r.has_ext3d_frame { 1u32 } else { 0u32 }) | (if r.csm_cfg.enabled { 2u32 } else { 0u32 })
             out_ext_hdr = WebM15ExtHeader {
                 shadow_d3_count: r.shadow_d3.len().to_u32(),
@@ -5973,6 +6036,7 @@ pub layer fletch_web.GpuCanvas(width: u32, height: u32): fletch.Draw, fletch.Dra
         Shared.with_mutex(state) { mut r =>
             Shared.with_mutex(s3d_state) { mut s3d => flush_3d_with_s3d(mut r, mut s3d) }
             r.env_map_tex = tex
+            r.env_map_slot = r.map_tex_slot(tex)
         }
     }
     fn draw_skybox_3d(sky: fletch.Skybox3D) {
@@ -6277,14 +6341,15 @@ pub layer fletch_web.GpuCanvas(width: u32, height: u32): fletch.Draw, fletch.Dra
             if r.textures.is_placeholder(id) {
                 let idx = id.id.to_u64()
                 let old_slot: u32 = if idx < r.tex_id_to_slot.len() && r.tex_id_to_slot[idx].0 == id.gen { r.tex_id_to_slot[idx].1 } else { 0u32 }
-                if old_slot == 0u32 || !r.is_compressed_tex_slot(old_slot) { return false }
+                if old_slot == 0u32 || (!r.is_compressed_tex_slot(old_slot) && !r.is_cached_tex_slot(old_slot)) { return false }
             }
             Shared.with_mutex(s3d_state) { mut s3d => flush_3d_with_s3d(mut r, mut s3d) }
             r.flush_2d()
             let idx = id.id.to_u64()
             let old_slot: u32 = if idx < r.tex_id_to_slot.len() && r.tex_id_to_slot[idx].0 == id.gen { r.tex_id_to_slot[idx].1 } else { 0u32 }
             let is_comp = old_slot != 0u32 && r.is_compressed_tex_slot(old_slot)
-            if r.textures.is_placeholder(id) && !is_comp { return false }
+            let is_cached = old_slot != 0u32 && r.is_cached_tex_slot(old_slot)
+            if r.textures.is_placeholder(id) && !is_comp && !is_cached { return false }
             if old_slot != 0u32 {
                 r.stamp_tex_upload_flags(id, old_slot)
                 if is_comp { r.stamp_comp_tex_pad(id, old_slot) }
@@ -6305,7 +6370,14 @@ pub layer fletch_web.GpuCanvas(width: u32, height: u32): fletch.Draw, fletch.Dra
                     }
                 }
                 r.prune_unused_textures()
-                if old_slot != 0u32 && !is_comp { r.recycle_tex_slot(old_slot) }
+                if old_slot != 0u32 && !is_comp {
+                    if r.is_tex_slot_referenced(old_slot) {
+                        let already_p = for s in r.pending_free_tex_slots { if s == old_slot { break true } } else { false }
+                        if !already_p { r.pending_free_tex_slots.push(old_slot) }
+                    } else {
+                        r.recycle_tex_slot(old_slot)
+                    }
+                }
                 else if old_slot != 0u32 && !r.is_tex_slot_referenced(old_slot) { r.recycle_tex_slot(old_slot) }
             }
             ok
@@ -6687,6 +6759,9 @@ pub layer fletch_web.GpuCanvas(width: u32, height: u32): fletch.Draw, fletch.Dra
     fn enable_gpu_meshes() {
         Shared.with_mutex(state) { mut r => r.gpu_mesh_export_enabled = true }
     }
+    fn reuse_cached_texture(width: u32, height: u32, srgb: bool) -> fletch.TextureId {
+        Shared.with_mutex(state) { mut r => r.reuse_cached_texture(width, height, srgb) }
+    }
     fn export_gpu_meshes(
         mut out_desc: [WebMeshDesc],
         mut out_verts: [WebVertex3D],
@@ -6922,7 +6997,7 @@ pub layer fletch_web.GpuCanvas(width: u32, height: u32): fletch.Draw, fletch.Dra
                     (0u32, 0u32, 0u32)
                 }
             }
-            let env_slot = r.map_tex_slot(r.env_map_tex)
+            let env_slot = if r.env_map_slot != 0u32 { r.env_map_slot } else { r.map_tex_slot(r.env_map_tex) }
             let p0 = (if r.has_ext3d_frame { 1u32 } else { 0u32 }) | (if r.csm_cfg.enabled { 2u32 } else { 0u32 })
             out_ext_hdr = WebM15ExtHeader {
                 shadow_d3_count: r.shadow_d3.len().to_u32(),

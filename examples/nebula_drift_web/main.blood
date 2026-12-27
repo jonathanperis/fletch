@@ -240,9 +240,56 @@ pub fn nebula_web_frame_v2(
     let _ = g.step_pure(sx, sy, boost, dt)
     state = pack_state(g, state.audio_phase, state.lp_l, state.lp_r)
 
+    let tex_cached = (input.key_mask & 0x80000000u32) != 0u32
     let ok = provide { fletch_web.GpuPassCanvasLite(w, h) } {
-        let assets = nebula_core.NebulaAssets.create_procedural_at(g.time)
-        nebula_core.render_nebula_frame_v2(g, assets, w, h, (extra_flags & 1u32) != 0u32)
+        let assets = nebula_core.NebulaAssets.create_procedural_v2()
+        let (canyon_v2_tex, c_norm_tex, c_mra_tex, h_norm_tex, h_mra_tex, env_tex) = if tex_cached {
+            (
+                fletch_web.FrameControl.reuse_cached_texture(128u32, 128u32, true),
+                fletch_web.FrameControl.reuse_cached_texture(128u32, 128u32, false),
+                fletch_web.FrameControl.reuse_cached_texture(128u32, 128u32, false),
+                fletch_web.FrameControl.reuse_cached_texture(128u32, 128u32, false),
+                fletch_web.FrameControl.reuse_cached_texture(128u32, 128u32, false),
+                fletch_web.FrameControl.reuse_cached_texture(64u32, 32u32, false),
+            )
+        } else {
+            let (c_alb_img, c_norm_img, c_mra_img, _c_em_img) = nebula_core.make_volcanic_canyon_pbr()
+            let (h_norm_img, h_mra_img) = nebula_core.make_ship_hull_pbr()
+            let sky_env = nebula_core.nebula_v2_sky(g.time)
+            sky_env.star_density = 0.0f32
+            (
+                fletch.load_texture_srgb(c_alb_img),
+                fletch.load_texture_from_image(c_norm_img),
+                fletch.load_texture_from_image(c_mra_img),
+                fletch.load_texture_from_image(h_norm_img),
+                fletch.load_texture_from_image(h_mra_img),
+                fletch.load_texture_from_image(fletch.gen_env_equirect_from_skybox(sky_env, 64u32, 32u32)),
+            )
+        }
+        fletch.set_texture_wrap(canyon_v2_tex, .Repeat)
+        fletch.set_texture_filter(canyon_v2_tex, .Trilinear)
+        fletch.set_texture_anisotropy(canyon_v2_tex, 16u32)
+        fletch.set_texture_wrap(c_norm_tex, .Repeat)
+        fletch.set_texture_filter(c_norm_tex, .Trilinear)
+        fletch.set_texture_anisotropy(c_norm_tex, 16u32)
+        fletch.set_texture_wrap(c_mra_tex, .Repeat)
+        fletch.set_texture_filter(c_mra_tex, .Trilinear)
+        fletch.set_texture_anisotropy(c_mra_tex, 16u32)
+        fletch.set_texture_wrap(h_norm_tex, .Repeat)
+        fletch.set_texture_filter(h_norm_tex, .Trilinear)
+        fletch.set_texture_anisotropy(h_norm_tex, 16u32)
+        fletch.set_texture_wrap(h_mra_tex, .Repeat)
+        fletch.set_texture_filter(h_mra_tex, .Trilinear)
+        fletch.set_texture_anisotropy(h_mra_tex, 16u32)
+        fletch.set_texture_wrap(env_tex, .Repeat)
+        fletch.set_texture_filter(env_tex, .Bilinear)
+        let pack = nebula_core.NebulaV2TexPack {
+            canyon_tex: canyon_v2_tex,
+            canyon_maps: fletch.PbrMaterialMaps { normal_map: c_norm_tex, metallic_roughness_map: c_mra_tex, emissive_map: fletch.TextureId.NONE, normal_scale: 0.52f32, occlusion_strength: 0.90f32, use_mr_ao: true },
+            hull_maps: fletch.PbrMaterialMaps { normal_map: h_norm_tex, metallic_roughness_map: h_mra_tex, emissive_map: fletch.TextureId.NONE, normal_scale: 0.45f32, occlusion_strength: 0.85f32, use_mr_ao: true },
+            env_tex,
+        }
+        nebula_core.render_nebula_frame_v2_cached(g, assets, w, h, (extra_flags & 1u32) != 0u32, pack)
         let ok_base = fletch_web.FrameControl.export_frame(
             mut out_v3, mut out_i3, mut out_d3, mut out_u3,
             mut out_v2, mut out_i2, mut out_d2, mut out_tex_desc, mut out_tex_px, mut out_hdr,
@@ -260,6 +307,12 @@ pub fn nebula_web_frame_v2(
         } else {
             0u32
         }
+        let _ = fletch.unload_texture(env_tex)
+        let _ = fletch.unload_texture(h_mra_tex)
+        let _ = fletch.unload_texture(h_norm_tex)
+        let _ = fletch.unload_texture(c_mra_tex)
+        let _ = fletch.unload_texture(c_norm_tex)
+        let _ = fletch.unload_texture(canyon_v2_tex)
         assets.destroy_procedural()
         if ok_base != 0u32 && ok_ext != 0u32 && ok_e3d != 0u32 { 1u32 } else { 0u32 }
     }
