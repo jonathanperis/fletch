@@ -1651,8 +1651,8 @@ export async function mountCollisionArenaWeb({
   }
 
   let pressedMask = 0;
-  let orbitYaw = 0.44;
-  let orbitPitch = 0.36;
+  let orbitYaw = 0.48;
+  let orbitPitch = 0.20;
   let orbitZoom = 0;
   let dragging = false;
   let lastX = 0;
@@ -1672,10 +1672,10 @@ export async function mountCollisionArenaWeb({
       default: break;
     }
   };
-  const onDown = (ev) => { if (ev.button === 0) { dragging = true; lastX = ev.clientX; lastY = ev.clientY; if (orbitZoom <= 0) orbitZoom = 9.8; } };
+  const onDown = (ev) => { if (ev.button === 0) { dragging = true; lastX = ev.clientX; lastY = ev.clientY; if (orbitZoom <= 0) orbitZoom = 9.4; } };
   const onMove = (ev) => { if (!dragging) return; orbitYaw -= (ev.clientX - lastX) * 0.008; orbitPitch = Math.max(0.16, Math.min(1.22, orbitPitch + (ev.clientY - lastY) * 0.006)); lastX = ev.clientX; lastY = ev.clientY; };
   const onUp = () => { dragging = false; };
-  const onWheel = (ev) => { ev.preventDefault(); if (orbitZoom <= 0) orbitZoom = 9.8; orbitZoom = Math.max(5.4, Math.min(16.0, orbitZoom + ev.deltaY * 0.01)); };
+  const onWheel = (ev) => { ev.preventDefault(); if (orbitZoom <= 0) orbitZoom = 9.4; orbitZoom = Math.max(5.4, Math.min(16.0, orbitZoom + ev.deltaY * 0.01)); };
   window.addEventListener("keydown", onKeyDown);
   canvas.addEventListener("pointerdown", onDown);
   window.addEventListener("pointermove", onMove);
@@ -7667,8 +7667,8 @@ export async function mountShowcaseWeb({
 
   let flags = 0;
   let yaw = 0.45;
-  let pitch = 0.38;
-  let zoom = 9.8;
+  let pitch = 0.21;
+  let zoom = 9.4;
   let autoOrbit = true;
   let dragging = false;
   let lastX = 0;
@@ -7682,7 +7682,7 @@ export async function mountShowcaseWeb({
     if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
     if (ev.code === "KeyL") flags ^= 1;
     else if (ev.code === "KeyV") flags ^= 2;
-    else if (ev.code === "KeyR") { yaw = 0.45; pitch = 0.38; zoom = 9.8; autoOrbit = true; }
+    else if (ev.code === "KeyR") { yaw = 0.45; pitch = 0.21; zoom = 9.4; autoOrbit = true; }
   };
   const onDown = (ev) => { if (ev.button === 0) { dragging = true; autoOrbit = false; lastX = ev.clientX; lastY = ev.clientY; } };
   const onMove = (ev) => { if (!dragging) return; yaw -= (ev.clientX - lastX) * 0.008; pitch = Math.max(0.14, Math.min(1.20, pitch + (ev.clientY - lastY) * 0.006)); lastX = ev.clientX; lastY = ev.clientY; };
@@ -7761,7 +7761,7 @@ export async function mountShowcaseWeb({
   const sendAction = (action) => {
     if (action === "lighting") flags ^= 1;
     else if (action === "colliders") flags ^= 2;
-    else if (action === "reset") { yaw = 0.45; pitch = 0.38; zoom = 9.8; autoOrbit = true; }
+    else if (action === "reset") { yaw = 0.45; pitch = 0.21; zoom = 9.4; autoOrbit = true; }
   };
   return { backend: backend.name, sendAction, dispose };
 }
