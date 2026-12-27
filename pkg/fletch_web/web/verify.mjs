@@ -732,6 +732,22 @@ if (arenaPath) {
   assert.ok(aextF[0] > 0.5, `expected arena GGX PBR active (pbr_ext[0]=${aextF[0]})`);
   const aeh = new Uint32Array(ae.memory.buffer, aehdr.p, 16);
   assert.ok(aeh[1] > 10 && aeh[4] >= 5 && aeh[5] >= 5 && (aeh[6] & 1) === 1, `unexpected arena hdr: ${Array.from(aeh).slice(0, 8)}`);
+  // Cached-texture steady-state frame (key_mask bit 31 = 0x80000000): zero pixel uploads, bit-30 reuse descriptors.
+  new Uint32Array(ae.memory.buffer, inp.p, 8)[0] = 0x80000000 >>> 0;
+  new Uint32Array(ae.memory.buffer, inp.p, 8)[1] = 0;
+  assert.equal(runArena(), 1, "arena cached-texture frame failed");
+  const chdr = new Uint32Array(ae.memory.buffer, ahdr.p, 16);
+  assert.equal(chdr[8], 0, `expected 0 texBytes on cached arena frame, got ${chdr[8]}`);
+  assert.ok(chdr[7] >= 11, `expected cached arena tex descriptors >= 11 (10 PBR + env), got ${chdr[7]}`);
+  const ceh = new Uint32Array(ae.memory.buffer, aehdr.p, 16);
+  assert.ok(ceh[13] > 0, `expected non-zero env_slot (eh[13]) on cached arena frame, got ${ceh[13]}`);
+  for (let ti = 0; ti < chdr[7]; ti++) {
+    const tdU = new Uint32Array(ae.memory.buffer, atd.p + ti * 16, 4);
+    assert.equal((tdU[0] >>> 30) & 1, 1, `expected bit-30 reuse flag on arena tex ${ti}`);
+    assert.equal(tdU[1], 0, `expected width=0 on cached arena tex ${ti}`);
+    assert.equal(tdU[2], 0, `expected height=0 on cached arena tex ${ti}`);
+  }
+  new Uint32Array(ae.memory.buffer, inp.p, 8)[0] = 0;
   for (const bit of [2, 4, 8]) {
     new Uint32Array(ae.memory.buffer, inp.p, 8)[1] = bit | 32;
     assert.equal(runArena(), 1, `arena scenario bit ${bit} failed`);

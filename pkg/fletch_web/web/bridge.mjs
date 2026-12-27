@@ -1036,6 +1036,27 @@ function freeNebulaScratch(e, s) {
   }
 }
 
+function hashRgbaWords(u8, byteOff, byteLen) {
+  let h1 = 0x811c9dc5 | 0;
+  let h2 = 0x9e3779b9 | 0;
+  const end = byteOff + byteLen;
+  if (((u8.byteOffset + byteOff) & 3) === 0 && (byteLen & 3) === 0) {
+    const u32 = new Uint32Array(u8.buffer, u8.byteOffset + byteOff, byteLen >>> 2);
+    for (let i = 0; i < u32.length; i++) {
+      const v = u32[i] | 0;
+      h1 = Math.imul(h1 ^ v, 0x01000193) | 0;
+      h2 = Math.imul(h2 ^ ((v << 13) | (v >>> 19)), 0x85ebca6b) | 0;
+    }
+  } else {
+    for (let i = byteOff; i < end; i++) {
+      const v = u8[i] | 0;
+      h1 = Math.imul(h1 ^ v, 0x01000193) | 0;
+      h2 = Math.imul(h2 ^ (v + (i & 255)), 0x85ebca6b) | 0;
+    }
+  }
+  return [h1 >>> 0, h2 >>> 0];
+}
+
 function readSceneHdr(memory, ptr) {
   const u = new Uint32Array(memory.buffer, ptr, 16);
   return {
@@ -1109,6 +1130,8 @@ export async function mountNebulaWeb({
 
   let keyMask = 0;
   let pressedMask = 0;
+  let texWarm = false;
+  let smoothWasmMs = 0;
   let nebExtraFlags = 0;
   const keyBit = (code) => {
     switch (code) {
@@ -1201,7 +1224,7 @@ export async function mountNebulaWeb({
     if (!getInputViews) getInputViews = makeMemViews(e.memory);
     const mv = getInputViews();
     const io = s.input.p >>> 2;
-    mv.u32[io + 0] = (keyMask | touchSteerMask) >>> 0;
+    mv.u32[io + 0] = ((keyMask | touchSteerMask) | (texWarm ? 0x80000000 : 0)) >>> 0;
     mv.u32[io + 1] = pressedMask;
     mv.f32[io + 2] = touchX; mv.f32[io + 3] = touchY;
     mv.u32[io + 4] = touchDown ? 1 : 0;
@@ -1209,12 +1232,18 @@ export async function mountNebulaWeb({
     mv.u32[io + 7] = gpBtns;
     pressedMask = 0;
 
+    const wt0 = performance.now();
     if (callNebulaFrame(e, s, dt, width, height, nebExtraFlags)) {
+      const wt = performance.now() - wt0;
+      smoothWasmMs = smoothWasmMs === 0 ? wt : smoothWasmMs * 0.8 + wt * 0.2;
       if (typeof e.nebula_web_frame_v2 === "function" && backend.setExt3D) {
         backend.setExt3D(readM15Ext3D(e.memory, s.ext3d.p));
       }
       const out = backend.renderPrepared(e, s);
-      if (out && onFrame) onFrame(out.d);
+      if (out) {
+        texWarm = true;
+        if (onFrame) onFrame({ ...out.d, wasmMs: smoothWasmMs });
+      }
     }
     if (disposed) return;
     rafId = requestAnimationFrame(stepFrame);
@@ -1382,6 +1411,8 @@ export async function mountTerraWeb({
 
   let keyMask = 0;
   let pressedMask = 0;
+  let texWarm = false;
+  let smoothWasmMs = 0;
   let terraInspector = 0;
   let terraShockwave = 0;
   let terraYaw = 0.45;
@@ -1499,7 +1530,7 @@ export async function mountTerraWeb({
     if (!getInputViews) getInputViews = makeMemViews(e.memory);
     const mv = getInputViews();
     const io = s.input.p >>> 2;
-    mv.u32[io + 0] = frameKeyMask;
+    mv.u32[io + 0] = (frameKeyMask | (texWarm ? 0x80000000 : 0)) >>> 0;
     mv.u32[io + 1] = framePressedMask;
     mv.f32[io + 2] = tTouchX; mv.f32[io + 3] = tTouchY;
     mv.u32[io + 4] = tTouchDown ? 1 : 0;
@@ -1509,12 +1540,18 @@ export async function mountTerraWeb({
 
     const tFlags = terraInspector | terraShockwave;
     terraShockwave = 0;
+    const wt0 = performance.now();
     if (callTerraFrame(e, s, dt, width, height, terraYaw, terraPitch, terraZoom, tFlags)) {
+      const wt = performance.now() - wt0;
+      smoothWasmMs = smoothWasmMs === 0 ? wt : smoothWasmMs * 0.8 + wt * 0.2;
       if (typeof e.terra_web_frame_v2 === "function" && backend.setExt3D) {
         backend.setExt3D(readM15Ext3D(e.memory, s.ext3d.p));
       }
       const out = backend.renderPrepared(e, s);
-      if (out && onFrame) onFrame(out.d);
+      if (out) {
+        texWarm = true;
+        if (onFrame) onFrame({ ...out.d, wasmMs: smoothWasmMs });
+      }
     }
     if (disposed) return;
     rafId = requestAnimationFrame(stepFrame);
@@ -1660,6 +1697,8 @@ export async function mountCollisionArenaWeb({
   }
 
   let pressedMask = 0;
+  let texWarm = false;
+  let smoothWasmMs = 0;
   let orbitYaw = 0.48;
   let orbitPitch = 0.20;
   let orbitZoom = 0;
@@ -1704,12 +1743,13 @@ export async function mountCollisionArenaWeb({
     if (!getInputViews) getInputViews = makeMemViews(e.memory);
     const mv = getInputViews();
     const io = s.input.p >>> 2;
-    mv.u32[io + 0] = 0;
+    mv.u32[io + 0] = (texWarm ? 0x80000000 : 0) >>> 0;
     mv.u32[io + 1] = pressedMask >>> 0;
     mv.f32[io + 2] = 0; mv.f32[io + 3] = 0; mv.u32[io + 4] = 0;
     mv.f32[io + 5] = 0; mv.f32[io + 6] = 0; mv.u32[io + 7] = 0;
     pressedMask = 0;
     const lim = s.lim || M15_DEFAULT_LIMITS;
+    const wt0 = performance.now();
     const ok = e.arena_web_frame(
       s.state.p, s.input.p, dt, width >>> 0, height >>> 0, orbitYaw, orbitPitch, orbitZoom,
       s.v3.p, lim.maxV3, s.i3.p, lim.maxI3, s.d3.p, lim.maxD3, s.u3.p, lim.maxU3,
@@ -1720,9 +1760,14 @@ export async function mountCollisionArenaWeb({
       s.env.p, s.sky.p, s.ehdr.p, s.ext3d.p,
     ) >>> 0;
     if (ok) {
+      const wt = performance.now() - wt0;
+      smoothWasmMs = smoothWasmMs === 0 ? wt : smoothWasmMs * 0.8 + wt * 0.2;
       if (backend.setExt3D) backend.setExt3D(readM15Ext3D(e.memory, s.ext3d.p));
       const out = backend.renderPrepared(e, s);
-      if (out && onFrame) onFrame(out.d);
+      if (out) {
+        texWarm = true;
+        if (onFrame) onFrame({ ...out.d, wasmMs: smoothWasmMs });
+      }
     }
     if (disposed) return;
     rafId = requestAnimationFrame(stepFrame);
@@ -2426,11 +2471,27 @@ struct SkyVary {
   let far_p = select(vec3f(0.0, 1.0, 0.0), far_h.xyz / far_h.w, abs(far_h.w) > 1e-6);
   let dir = far_p - su.cam_pos.xyz;
   let hdr_max = select(1.0, 65504.0, su.cam_pos.w > 1.5);
-  var col = eval_sky_rgb(dir, env, hdr_max);
   let dl = length(dir);
   let d = select(vec3f(0.0), dir / dl, dl > 1e-8);
+  let eb = select(0.0, clamp(su.fx_params.w, -0.5, 0.85), abs(su.fx_params.w) < 1e7);
+  let ey = clamp(d.y + eb, -1.0, 1.0);
+  let up = clamp(ey, 0.0, 1.0);
+  let dn = clamp(-ey, 0.0, 1.0);
+  let mid = 1.0 - up - dn;
+  var col = env.sky_horizon.xyz * mid + env.sky_zenith.xyz * up + env.sky_ground.xyz * dn;
+  let sun_glow = env.sun_dir_ibl.w;
+  if (sun_glow > 0.0) {
+    let sl = length(env.sun_dir_ibl.xyz);
+    let sdir = select(vec3f(0.0, 1.0, 0.0), env.sun_dir_ibl.xyz / sl, sl > 1e-8);
+    let sd = max(dot(d, sdir), 0.0);
+    let g2 = sd * sd;
+    let g8 = g2 * g2 * g2 * g2;
+    let g32 = g8 * g8 * g8 * g8;
+    col += vec3f(1.0, 0.96, 0.85) * (g32 * sun_glow);
+  }
+  col = clamp(col, vec3f(0.0), vec3f(hdr_max));
   let t_sky = select(0.0, su.fx_params.z, abs(su.fx_params.z) < 1e7);
-  if (su.fx_params.x > 0.0 && d.y > -0.05) {
+  if (su.fx_params.x > 0.0 && ey > -0.05) {
     let sd = clamp(su.fx_params.x, 0.0, 1.0);
     let p = d * 190.0;
     let cell = floor(p);
@@ -2450,23 +2511,23 @@ struct SkyVary {
       let pin = raw * raw * (3.0 - 2.0 * raw);
       let core = pin * pin;
       let tw = 0.70 + 0.30 * sin(t_sky * 2.5 + h1 * 120.0);
-      let hf = clamp((d.y + 0.05) * 4.0, 0.0, 1.0);
+      let hf = clamp((ey + 0.05) * 4.0, 0.0, 1.0);
       let mag = (h1 - thr) / max(1.0 - thr, 0.0001);
       let sb = (0.35 + 1.65 * mag * mag) * core * tw * hf;
       let st = mix(vec3f(1.0, 0.86, 0.68), vec3f(0.76, 0.90, 1.08), h2);
       col += st * sb;
     }
   }
-  if (su.fx_params.y > 0.0 && d.y > 0.02) {
+  if (su.fx_params.y > 0.0 && ey > 0.02) {
     let ast = max(su.fx_params.y, 0.0);
-    let inv_y = 1.0 / max(d.y, 0.08);
+    let inv_y = 1.0 / max(ey, 0.08);
     let px = d.x * inv_y;
     let pz = d.z * inv_y;
     let w1 = sin(px * 1.4 + t_sky * 0.35 + sin(pz * 0.9 - t_sky * 0.2) * 1.2);
     let w2 = sin(pz * 1.8 - t_sky * 0.28 + cos(px * 1.1 + t_sky * 0.22) * 1.1);
     let bw = max(0.0, 0.5 + 0.5 * w1) * max(0.0, 0.5 + 0.5 * w2);
     let band = bw * bw * sqrt(bw);
-    let env_a = clamp((d.y - 0.02) * 4.0, 0.0, 1.0) * clamp((1.0 - d.y) * 1.8, 0.0, 1.0);
+    let env_a = clamp((ey - 0.02) * 4.0, 0.0, 1.0) * clamp((1.0 - ey) * 1.8, 0.0, 1.0);
     let mk = clamp(0.5 + 0.5 * sin(px * 0.8 + pz * 0.6 + t_sky * 0.18), 0.0, 1.0);
     let acol = mix(su.aurora_a.xyz, su.aurora_b.xyz, mk);
     col += acol * (band * env_a * ast);
@@ -3404,11 +3465,27 @@ void main() {
   vec3 farP = (abs(farH.w) > 1e-6) ? (farH.xyz / farH.w) : vec3(0.0, 1.0, 0.0);
   vec3 dir = farP - u_sky[4].xyz;
   float hdrMax = (u_sky[4].w > 1.5) ? 65504.0 : 1.0;
-  vec3 col = evalSkyRgb(dir, u_env[5], u_env[6], u_env[7], u_env[8], hdrMax);
   float dl = length(dir);
   vec3 d = (dl > 1e-8) ? (dir / dl) : vec3(0.0);
+  float eb = (abs(u_sky[5].w) < 1e7) ? clamp(u_sky[5].w, -0.5, 0.85) : 0.0;
+  float ey = clamp(d.y + eb, -1.0, 1.0);
+  float up = clamp(ey, 0.0, 1.0);
+  float dn = clamp(-ey, 0.0, 1.0);
+  float mid = 1.0 - up - dn;
+  vec3 col = u_env[6].xyz * mid + u_env[5].xyz * up + u_env[7].xyz * dn;
+  float sunGlow = u_env[8].w;
+  if (sunGlow > 0.0) {
+    float sl = length(u_env[8].xyz);
+    vec3 sdir = (sl > 1e-8) ? (u_env[8].xyz / sl) : vec3(0.0, 1.0, 0.0);
+    float sd = max(dot(d, sdir), 0.0);
+    float g2 = sd * sd;
+    float g8 = g2 * g2 * g2 * g2;
+    float g32 = g8 * g8 * g8 * g8;
+    col += vec3(1.0, 0.96, 0.85) * (g32 * sunGlow);
+  }
+  col = clamp(col, 0.0, hdrMax);
   float tSky = (abs(u_sky[5].z) < 1e7) ? u_sky[5].z : 0.0;
-  if (u_sky[5].x > 0.0 && d.y > -0.05) {
+  if (u_sky[5].x > 0.0 && ey > -0.05) {
     float sd = clamp(u_sky[5].x, 0.0, 1.0);
     vec3 p = d * 190.0;
     vec3 cell = floor(p);
@@ -3428,23 +3505,23 @@ void main() {
       float pin = raw * raw * (3.0 - 2.0 * raw);
       float core = pin * pin;
       float tw = 0.70 + 0.30 * sin(tSky * 2.5 + h1 * 120.0);
-      float hf = clamp((d.y + 0.05) * 4.0, 0.0, 1.0);
+      float hf = clamp((ey + 0.05) * 4.0, 0.0, 1.0);
       float mag = (h1 - thr) / max(1.0 - thr, 0.0001);
       float sb = (0.35 + 1.65 * mag * mag) * core * tw * hf;
       vec3 st = mix(vec3(1.0, 0.86, 0.68), vec3(0.76, 0.90, 1.08), h2);
       col += st * sb;
     }
   }
-  if (u_sky[5].y > 0.0 && d.y > 0.02) {
+  if (u_sky[5].y > 0.0 && ey > 0.02) {
     float ast = max(u_sky[5].y, 0.0);
-    float invY = 1.0 / max(d.y, 0.08);
+    float invY = 1.0 / max(ey, 0.08);
     float px = d.x * invY;
     float pz = d.z * invY;
     float w1 = sin(px * 1.4 + tSky * 0.35 + sin(pz * 0.9 - tSky * 0.2) * 1.2);
     float w2 = sin(pz * 1.8 - tSky * 0.28 + cos(px * 1.1 + tSky * 0.22) * 1.1);
     float bw = max(0.0, 0.5 + 0.5 * w1) * max(0.0, 0.5 + 0.5 * w2);
     float band = bw * bw * sqrt(bw);
-    float envA = clamp((d.y - 0.02) * 4.0, 0.0, 1.0) * clamp((1.0 - d.y) * 1.8, 0.0, 1.0);
+    float envA = clamp((ey - 0.02) * 4.0, 0.0, 1.0) * clamp((1.0 - ey) * 1.8, 0.0, 1.0);
     float mk = clamp(0.5 + 0.5 * sin(px * 0.8 + pz * 0.6 + tSky * 0.18), 0.0, 1.0);
     vec3 acol = mix(u_sky[6].xyz, u_sky[7].xyz, mk);
     col += acol * (band * envA * ast);
@@ -4836,33 +4913,52 @@ async function createM15WebGpuBackend(canvas, width, height) {
         const slot = rawSlot & 0xFFFFFF;
         const aniso = (rawSlot >>> 24) & 7;
         const hasMips = ((rawSlot >>> 27) & 1) !== 0;
+        const reuseCached = ((rawSlot >>> 30) & 1) !== 0;
         const srgb = (rawSlot >>> 31) !== 0;
         const tw = mv.u32[tdBase + i * 4 + 1];
         const th = mv.u32[tdBase + i * 4 + 2];
         const off = mv.u32[tdBase + i * 4 + 3];
-        if (!slot || !validTexDims(tw, th, off, d.texBytes)) continue;
+        if (!slot) continue;
+        if (reuseCached && tw === 0 && th === 0) {
+          const cached = texCache.get(slot);
+          if (cached && !cached.isCompressed) {
+            seenTexSlots.add(slot);
+            cached.aniso = aniso;
+            texMap.set(slot, cached.ent);
+            texAnisoMap.set(slot, aniso);
+          }
+          continue;
+        }
+        if (!validTexDims(tw, th, off, d.texBytes)) continue;
         seenTexSlots.add(slot);
         const wantMips = (hasMips || aniso > 0) && (tw > 1 || th > 1);
         const mipCount = wantMips ? (Math.floor(Math.log2(Math.max(tw, th))) + 1) : 1;
+        const byteLen = tw * th * 4;
+        const [h1, h2] = hashRgbaWords(mv.u8, s.tp.p + off, byteLen);
         let cached = texCache.get(slot);
         if (!cached || cached.isCompressed || cached.w !== tw || cached.h !== th || Boolean(cached.srgb) !== srgb || (cached.mipCount || 1) !== mipCount) {
           if (cached) cached.tex.destroy();
           const t = device.createTexture({ size: [tw, th], mipLevelCount: mipCount, format: srgb ? "rgba8unorm-srgb" : "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
           const tv = t.createView();
-          cached = { tex: t, view: tv, w: tw, h: th, srgb, aniso, mipCount, ent: makeTexEntries(tv) };
+          cached = { tex: t, view: tv, w: tw, h: th, srgb, aniso, mipCount, ent: makeTexEntries(tv), h1: 0, h2: 0, byteLen: -1 };
           texCache.set(slot, cached);
           invalidatePbr = true;
         } else {
           cached.aniso = aniso;
         }
-        const mip0 = mv.u8.subarray(s.tp.p + off, s.tp.p + off + tw * th * 4);
-        device.queue.writeTexture({ texture: cached.tex, mipLevel: 0 }, mip0, { bytesPerRow: tw * 4 }, [tw, th]);
-        if (mipCount > 1) {
-          let prev = { data: mip0, w: tw, h: th };
-          for (let lv = 1; lv < mipCount; lv++) {
-            prev = buildMipLevelRgba(prev.data, prev.w, prev.h, srgb);
-            device.queue.writeTexture({ texture: cached.tex, mipLevel: lv }, prev.data, { bytesPerRow: prev.w * 4 }, [prev.w, prev.h]);
+        if (cached.byteLen !== byteLen || cached.h1 !== h1 || cached.h2 !== h2) {
+          const mip0 = mv.u8.subarray(s.tp.p + off, s.tp.p + off + byteLen);
+          device.queue.writeTexture({ texture: cached.tex, mipLevel: 0 }, mip0, { bytesPerRow: tw * 4 }, [tw, th]);
+          if (mipCount > 1) {
+            let prev = { data: mip0, w: tw, h: th };
+            for (let lv = 1; lv < mipCount; lv++) {
+              prev = buildMipLevelRgba(prev.data, prev.w, prev.h, srgb);
+              device.queue.writeTexture({ texture: cached.tex, mipLevel: lv }, prev.data, { bytesPerRow: prev.w * 4 }, [prev.w, prev.h]);
+            }
           }
+          cached.h1 = h1;
+          cached.h2 = h2;
+          cached.byteLen = byteLen;
         }
         texMap.set(slot, cached.ent);
         texAnisoMap.set(slot, aniso);
@@ -6230,18 +6326,33 @@ function createM15WebGl2Backend(canvas, width, height) {
         const slot = rawSlot & 0xFFFFFF;
         const aniso = (rawSlot >>> 24) & 7;
         const hasMips = ((rawSlot >>> 27) & 1) !== 0;
+        const reuseCached = ((rawSlot >>> 30) & 1) !== 0;
         const srgb = (rawSlot >>> 31) !== 0;
         const tw = mv.u32[tdBase + i * 4 + 1];
         const th = mv.u32[tdBase + i * 4 + 2];
         const off = mv.u32[tdBase + i * 4 + 3];
-        if (!slot || !validTexDims(tw, th, off, d.texBytes)) continue;
+        if (!slot) continue;
+        if (reuseCached && tw === 0 && th === 0) {
+          const cached = texCache.get(slot);
+          if (cached && !cached.isCompressed) {
+            seenTexSlots.add(slot);
+            cached.aniso = aniso;
+            texMap.set(slot, cached.tex);
+            texAnisoMap.set(slot, aniso);
+            if (cached.hasMips) texHasMips.add(slot);
+          }
+          continue;
+        }
+        if (!validTexDims(tw, th, off, d.texBytes)) continue;
         seenTexSlots.add(slot);
         const wantMips = (hasMips || aniso > 0) && (tw > 1 || th > 1);
-        const px = mv.u8.subarray(s.tp.p + off, s.tp.p + off + tw * th * 4);
+        const byteLen = tw * th * 4;
+        const [h1, h2] = hashRgbaWords(mv.u8, s.tp.p + off, byteLen);
         let cached = texCache.get(slot);
         if (!cached || cached.isCompressed || cached.w !== tw || cached.h !== th || Boolean(cached.srgb) !== srgb || Boolean(cached.hasMips) !== wantMips) {
           if (cached) gl.deleteTexture(cached.tex);
-          cached = { tex: mkTex(tw, th, px, false, false, srgb), w: tw, h: th, srgb, aniso, hasMips: wantMips };
+          const px = mv.u8.subarray(s.tp.p + off, s.tp.p + off + byteLen);
+          cached = { tex: mkTex(tw, th, px, false, false, srgb), w: tw, h: th, srgb, aniso, hasMips: wantMips, h1, h2, byteLen };
           texCache.set(slot, cached);
           if (wantMips) {
             gl.bindTexture(gl.TEXTURE_2D, cached.tex);
@@ -6249,9 +6360,15 @@ function createM15WebGl2Backend(canvas, width, height) {
           }
         } else {
           cached.aniso = aniso;
-          gl.bindTexture(gl.TEXTURE_2D, cached.tex);
-          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, tw, th, gl.RGBA, gl.UNSIGNED_BYTE, px);
-          if (wantMips) gl.generateMipmap(gl.TEXTURE_2D);
+          if (cached.byteLen !== byteLen || cached.h1 !== h1 || cached.h2 !== h2) {
+            const px = mv.u8.subarray(s.tp.p + off, s.tp.p + off + byteLen);
+            gl.bindTexture(gl.TEXTURE_2D, cached.tex);
+            gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, tw, th, gl.RGBA, gl.UNSIGNED_BYTE, px);
+            if (wantMips) gl.generateMipmap(gl.TEXTURE_2D);
+            cached.h1 = h1;
+            cached.h2 = h2;
+            cached.byteLen = byteLen;
+          }
         }
         texMap.set(slot, cached.tex);
         texAnisoMap.set(slot, aniso);
@@ -7707,10 +7824,12 @@ export async function mountShowcaseWeb({
   let lastTs = performance.now();
   let rafId = 0;
   let disposed = false;
+  let texWarm = false;
+  let smoothWasmMs = 0;
 
   const onKeyDown = (ev) => {
     if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
-    if (ev.code === "KeyL") flags ^= 1;
+    if (ev.code === "KeyL") { flags ^= 1; texWarm = false; }
     else if (ev.code === "KeyV") flags ^= 2;
     else if (ev.code === "KeyR") { yaw = 0.45; pitch = 0.21; zoom = 9.4; autoOrbit = true; }
   };
@@ -7730,8 +7849,10 @@ export async function mountShowcaseWeb({
     lastTs = ts;
     simTime += dt;
     if (autoOrbit) yaw += dt * 0.16;
+    const callFlags = ((flags & 0x7FFFFFFF) | (texWarm ? 0x80000000 : 0)) >>> 0;
+    const wt0 = performance.now();
     const ok = e.fletch_web_build_showcase_frame(
-      width >>> 0, height >>> 0, simTime, yaw, pitch, zoom, flags >>> 0,
+      width >>> 0, height >>> 0, simTime, yaw, pitch, zoom, callFlags,
       s.v3.p, lim.maxV3, s.i3.p, lim.maxI3, s.d3.p, lim.maxD3, s.u3.p, lim.maxU3,
       s.v2.p, lim.maxV2, s.i2.p, lim.maxI2, s.d2.p, lim.maxD2,
       s.td.p, lim.maxTd, s.tp.p, lim.maxTp, s.hdr.p,
@@ -7763,7 +7884,12 @@ export async function mountShowcaseWeb({
       backend.syncShaders2D(descs2, src2, draws2);
       backend.syncTangents3D(v3Tangs, mDescs, mTangs);
       const out = backend.renderPrepared(e, s);
-      if (out && onFrame) onFrame(out.d);
+      if (out) {
+        const wt = performance.now() - wt0;
+        smoothWasmMs = smoothWasmMs === 0 ? wt : smoothWasmMs * 0.8 + wt * 0.2;
+        texWarm = true;
+        if (onFrame) onFrame({ ...out.d, wasmMs: smoothWasmMs });
+      }
     }
     if (disposed) return;
     rafId = requestAnimationFrame(stepFrame);
@@ -7789,7 +7915,7 @@ export async function mountShowcaseWeb({
     throw err;
   }
   const sendAction = (action) => {
-    if (action === "lighting") flags ^= 1;
+    if (action === "lighting") { flags ^= 1; texWarm = false; }
     else if (action === "colliders") flags ^= 2;
     else if (action === "reset") { yaw = 0.45; pitch = 0.21; zoom = 9.4; autoOrbit = true; }
   };

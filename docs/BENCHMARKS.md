@@ -79,10 +79,19 @@ All timed loops include printed checksum sinks so LLVM cannot dead-code-eliminat
 
 | Artifact | Raw Size | Wasm Imports | Live Chrome 159 Audio / Render Check |
 |---|---:|---:|---|
-| `collision_arena_web-optz.wasm` | **680,066 B** *(`v0.1.0-beta.7` Linux `clang 18`; flagship 4-scenario CCD/TriMesh/hull SAT/ragdoll + persistent cloth + HDR SSAO/Mist/Bloom/AgX)* | **0** | Node `sleepAfter30=5/21`, `audio_peak=0.237`, `stable30=ok` |
-| `terra_bot_web-optz.wasm` | **602,923 B** *(`v0.1.0-beta.7` Linux `clang 18`; `GpuPassCanvasLite`, `st=800 B`, `v2=6rt/7pfx`, Swiss cobalt sky + Matterhorn ring + HDR)* | **0** | Node `stable30=ok`, `audio_peak=0.170`, `max_jump=0.0073` |
-| `nebula_drift_web-optz.wasm` | **284,689 B** *(`v0.1.0-beta.7` Linux `clang 18`; `GpuPassCanvasLite`, `-60.4%` from M18 `718,244 B`, tectonic basalt strata + ruby orbs HDR)* | **0** | Node `stable30=ok`, `audio_peak=0.200` |
-| `fletch_web-optz.wasm` | **1,357,824 B** *(`v0.1.0-beta.7` Linux `clang 18`; full `GpuPassCanvas` + `Shader3D` + veined marble + astrolabe lanterns + Gerstner ocean)* | **0** | Node `m85=ok`, `showcase=ok`, `helpers=ok` |
+| `collision_arena_web-optz.wasm` | **695,342 B** *(`v0.1.0-beta.8` Linux `clang 18`; flagship 4-scenario CCD/TriMesh/hull SAT/ragdoll + persistent cloth + HDR SSAO/Mist/Bloom/AgX, cached+instanced)* | **0** | Node `sleepAfter30=4/21`, `texBytes=0` cached, `env_slot>0`, `audio_peak=0.237`, `stable30=ok` |
+| `terra_bot_web-optz.wasm` | **607,436 B** *(`v0.1.0-beta.8` Linux `clang 18`; `GpuPassCanvasLite`, `st=800 B`, `v2=6rt/7pfx`, smooth `96×6` Alps + stipple-free terrain PBR + HDR, cached+instanced)* | **0** | Node `stable30=ok`, `audio_peak=0.170`, `max_jump=0.0073` |
+| `nebula_drift_web-optz.wasm` | **299,112 B** *(`v0.1.0-beta.8` Linux `clang 18`; `GpuPassCanvasLite`, `-58.4%` from M18 `718,244 B`, tectonic basalt strata + ruby orbs HDR, cached+instanced)* | **0** | Node `stable30=ok`, `audio_peak=0.200` |
+| `fletch_web-optz.wasm` | **1,359,768 B** *(`v0.1.0-beta.8` Linux `clang 18`; full `GpuPassCanvas` + 3 live WGSL `Shader3D` + seamless sunset horizon + astrolabe lanterns + Gerstner ocean, cached+instanced)* | **0** | Node `m85=ok`, `showcase=ok`, `helpers=ok` |
+
+### Steady-State Cached + Instanced Wasm32 Frame Timing (`1280×720`, Node V8, 5 warmup + 50 frames)
+
+| Demo | Pre-Cache Baseline | `v0.1.0-beta.8` Median (Avg) | CPU FPS | Speedup | Texture Upload / Frame | Geometry Reduction |
+|---|---:|---:|---:|---:|---:|---|
+| `nebula_drift_web` | `11.26 ms` (`432 KiB/f`) | **`0.75 ms`** (`1.32 ms`) | **1,333** | **`15.0×`** | **`0 B`** (`6` cached) | `v3` `16,768 → 4,309` (`-74%`), `d3x` `74 → 21` (`-72%`), `inst=153` |
+| `collision_arena_web` | `11.92 ms` (`640 KiB/f`) | **`1.55 ms`** (`1.94 ms`) | **643** | **`7.7×`** | **`0 B`** (`11` cached) | `v3` `23,881 → 9,162` (`-62%`), `d3x` `68 → 34` (`-50%`), `inst=151` |
+| `terra_bot_web` | `10.58 ms` (`577 KiB/f`) | **`3.03 ms`** (`3.79 ms`) | **330** | **`3.5×`** | **`0 B`** (`10` cached) | `inst=76` + smooth `576`-vert shared alpine ring |
+| `fletch_web` showcase | *(no baseline)* | **`3.10 ms`** (`3.85 ms`) | **323** | — | **`0 B`** (`6` cached) | `v3=13,883`, `d3x=31`, `inst=90` (incl. 3 live WGSL `Shader3D`) |
 
 - *Historical reference (M24B Wasm32 frame timing, Node `v26.13.1`, 100 warmed frames at `640×480`, `GpuPassCanvas` + `export_m15_ext`):* `1.142 ms/frame` (`53,248 B` uploaded = `bg_tex` + `canyon_tex` only).
 
