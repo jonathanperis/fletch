@@ -100,7 +100,7 @@ export const WASM_METRICS = {
 
 export const SITE_META = {
   name: 'Fletch',
-  version: 'v0.1.0-beta.10',
+  version: 'v0.1.0-beta.11',
   bloodVersion: '0.0.22',
   repoUrl: 'https://github.com/jonathanperis/fletch',
   releasesUrl: 'https://github.com/jonathanperis/fletch/releases',
@@ -110,9 +110,9 @@ export const SITE_META = {
   authorGithub: 'https://github.com/jonathanperis',
   bmcUrl: 'https://buymeacoffee.com/jonathanperis',
   pixKey: '19362f78-50ac-49fc-ad02-a67527d15e5a',
-  testCount: 304,
-  propertyCount: 67,
-  proofCount: 77,
+  testCount: 321,
+  propertyCount: 69,
+  proofCount: 92,
   workloadCount: 44,
   sectionCount: 40,
 } as const;
@@ -521,6 +521,21 @@ export const PROVED_KERNELS: ProvedKernel[] = [
   { fn: 'fletch.hull_clip_faces_into', module: 'physics3d_tgs.blood', proved: 4, category: 'Physics', note: 'face-to-face hull clipping kernel' },
   { fn: 'fletch.ContactManifoldCache3D.store_point', module: 'physics3d_tgs.blood', proved: 38, category: 'Physics', note: '8-probe manifold cache insert' },
   { fn: 'fletch.ContactManifoldCache3D.lookup_point', module: 'physics3d_tgs.blood', proved: 32, category: 'Physics', note: '8-probe manifold cache lookup' },
+  { fn: 'fletch.dyn_bvh2d_query_aabb', module: 'dyn_bvh2d.blood', proved: 10, category: 'Physics', note: '3-tree DynamicBvh2D AABB query' },
+  { fn: 'fletch.dyn_bvh2d_query_ray', module: 'dyn_bvh2d.blood', proved: 10, category: 'Physics', note: '3-tree DynamicBvh2D ray query' },
+  { fn: 'fletch.quad_bvh2d_query_aabb', module: 'dyn_bvh2d.blood', proved: 11, category: 'Physics', note: '4-wide SIMD QuadBvh2D AABB query' },
+  { fn: 'fletch.quad_bvh2d_query_ray', module: 'dyn_bvh2d.blood', proved: 11, category: 'Physics', note: '4-wide SIMD QuadBvh2D ray query' },
+  { fn: 'fletch.ContactManifoldCache2D.lookup_point', module: 'physics2d_tgs.blood', proved: 33, category: 'Physics', note: '2D manifold cache lookup' },
+  { fn: 'fletch.ContactManifoldCache2D.store_point', module: 'physics2d_tgs.blood', proved: 29, category: 'Physics', note: '2D manifold cache insert' },
+  { fn: 'fletch.physics2d_recycle_contacts_x8', module: 'physics2d_tgs.blood', proved: 41, category: 'Physics', note: '8-wide 2D dirty-pose contact recycle' },
+  { fn: 'fletch.physics2d_solve_aosoa_block_x8', module: 'physics2d_tgs.blood', proved: 103, category: 'Physics', note: 'AoSoA 8-wide SIMD 2D TGS solver' },
+  { fn: 'fletch.physics2d_integrate_vel', module: 'physics2d.blood', proved: 29, category: 'Physics', note: '3-DOF 2D TGS velocity integration' },
+  { fn: 'fletch.physics2d_integrate_pos', module: 'physics2d.blood', proved: 13, category: 'Physics', note: '3-DOF 2D TGS position integration' },
+  { fn: 'fletch.physics2d_solve_single_joint_vel', module: 'physics2d.blood', proved: 14, category: 'Physics', note: '2D articulated joint velocity solve' },
+  { fn: 'fletch.solve_planes_2d', module: 'character2d.blood', proved: 7, category: 'Physics', note: '2D plane-solving character mover' },
+  { fn: 'fletch.clip_vector_2d', module: 'character2d.blood', proved: 3, category: 'Physics', note: '2D acute-wedge velocity clipping' },
+  { fn: 'fletch.audio_select_steal_victim', module: 'audio.blood', proved: 3, category: 'Rendering & Anim', note: 'priority voice-steal selection' },
+  { fn: 'fletch.ogg_overlap_add_stereo', module: 'ogg_vorbis.blood', proved: 39, category: 'Rendering & Anim', note: 'guarded Ogg Vorbis overlap-add' },
 ];
 
 export const PROOF_SAMPLE = {
@@ -530,7 +545,7 @@ export const PROOF_SAMPLE = {
 43 proved, 0 checked (100.0% loop-proved)
 
 # CI strict gate across ubuntu-24.04 · macos-15 · windows-2022:
-grep -Eq '(^|[^0-9])0 checked([^0-9]|$)'   # 90 / 90 kernels pass`,
+grep -Eq '(^|[^0-9])0 checked([^0-9]|$)'   # 92 / 92 kernels pass`,
 } as const;
 
 export const BACKEND_TARGETS: BackendTarget[] = [
@@ -546,7 +561,7 @@ export const BACKEND_TARGETS: BackendTarget[] = [
     pkg: 'pkg/fletch_mac',
     platform: 'macOS arm64',
     gpu: 'Metal (AppKit / CAMetalLayer)',
-    audio: 'CoreAudio AudioQueue',
+    audio: 'CoreAudio AudioUnit pull',
     input: 'NSEvent + GameController',
     ci: 'macos-15 + ASan',
   },
@@ -554,7 +569,7 @@ export const BACKEND_TARGETS: BackendTarget[] = [
     pkg: 'pkg/fletch_ios',
     platform: 'iOS arm64 / Sim',
     gpu: 'Metal (UIKit / CAMetalLayer)',
-    audio: 'CoreAudio AudioQueue',
+    audio: 'CoreAudio AudioUnit pull',
     input: 'UITouch (10) + GCController',
     ci: 'staticlib + ASan',
   },
@@ -562,7 +577,7 @@ export const BACKEND_TARGETS: BackendTarget[] = [
     pkg: 'pkg/fletch_linux',
     platform: 'Linux x64',
     gpu: 'Vulkan 1.0 + shaderc (Wayland/X11)',
-    audio: 'PulseAudio / ALSA',
+    audio: 'PulseAudio / ALSA pull',
     input: 'xdg-shell / X11 + evdev',
     ci: 'Lavapipe + Weston',
   },
@@ -570,7 +585,7 @@ export const BACKEND_TARGETS: BackendTarget[] = [
     pkg: 'pkg/fletch_android',
     platform: 'Android arm64',
     gpu: 'Vulkan 1.0/1.1 + shaderc (NDK)',
-    audio: 'AAudio ring',
+    audio: 'AAudio pull + recovery',
     input: 'AMotionEvent + AKeyEvent',
     ci: 'NDK C23 + Lavapipe',
   },
@@ -578,7 +593,7 @@ export const BACKEND_TARGETS: BackendTarget[] = [
     pkg: 'pkg/fletch_win',
     platform: 'Windows x64',
     gpu: 'Direct3D 11 (WARP fallback)',
-    audio: 'WASAPI event',
+    audio: 'WASAPI event pull',
     input: 'Win32 + XInput',
     ci: 'windows-2022',
   },
@@ -586,7 +601,7 @@ export const BACKEND_TARGETS: BackendTarget[] = [
     pkg: 'pkg/fletch_web',
     platform: 'Wasm32 (0 imports)',
     gpu: 'WebGPU · WebGL2 · Canvas2D',
-    audio: 'AudioWorklet',
+    audio: 'AudioWorklet (1024-f)',
     input: 'DOM / Touch / Gamepad',
     ci: 'ThinLTO + verify.mjs',
   },
@@ -709,12 +724,12 @@ export const WASM_DEMOS: WasmDemo[] = [
 ];
 
 export const DOCS_NAV: DocNavEntry[] = [
-  { slug: '', title: 'Getting Started', section: 'Start', order: 1, shortDesc: 'Install Blood 0.0.22, add v0.1.0-beta.10, run tests, and render your first headless or native frame.' },
+  { slug: '', title: 'Getting Started', section: 'Start', order: 1, shortDesc: 'Install Blood 0.0.22, add v0.1.0-beta.11, run tests, and render your first headless or native frame.' },
   { slug: 'architecture', title: 'Architecture & Effects', section: 'Start', order: 2, shortDesc: 'caps: [] core boundary, service/layer/provide, generational handles, and 400B PBR ABI.' },
   { slug: 'rendering', title: 'Rendering & Shaders', section: 'Core Engine', order: 3, shortDesc: '2D batcher, SIMD software rasterizer, Path2D analytic vector paths, retained GpuMeshId, sRGB/Linear color, RenderState3D, custom 3D WGSL shaders, HDR RGBA16F & Depth32F, GGX/clearcoat/SSS PBR, fog, CSM/PCSS, 16 lights, 15 PostFX passes, KTX2/meshopt, Studio UI kit, models, LOD, and TTF/OTF/TTC fonts.' },
   { slug: 'simulation', title: 'Simulation & Physics', section: 'Core Engine', order: 4, shortDesc: 'FixedStepLoop, world_synergy unified step_with_collision, CollisionWorld2D/3D, PhysicsWorld2D/3D (GJK+EPA), Ragdoll3D, Cloth3D & IK.' },
   { slug: 'world-ai', title: 'World, Terrain & AI', section: 'Core Engine', order: 5, shortDesc: 'TerrainField DDA, decals, prop scatter, TileMap2D, GridAStar, FlowField2D, NavMesh3D & Bvh3D.' },
-  { slug: 'audio-input', title: 'Audio, Input & Replays', section: 'Core Engine', order: 6, shortDesc: 'WAV/QOA/FLAC/Ogg/MP3 codecs, SIMD mixer, sub-buses, ducking, loop crossfade, 3D spatial audio, zero-alloc DSP, 82 keys, MouseCursor, async FileDialog, Clipboard/Shell/drops/IME, gestures, and FRPL replays.' },
-  { slug: 'backends', title: 'Backends & Wasm32', section: 'Platform & Proof', order: 7, shortDesc: '7 hardware targets, OS platform layers, GpuPassCanvas/GpuPassCanvasLite, AudioWorklet, and zero-import Wasm32 ThinLTO builds.' },
-  { slug: 'verification', title: 'Verification & Benchmarks', section: 'Platform & Proof', order: 8, shortDesc: '90/90 proved kernels, 69 std.Tape properties, macOS + Linux ASan suites, and v0.1.0-beta.10 benchmarks.' },
+  { slug: 'audio-input', title: 'Audio, Input & Replays', section: 'Core Engine', order: 6, shortDesc: 'WAV/QOA/FLAC/OggStream/MP3 codecs, priority voice stealing, OS pull-thread audio + hot-plug recovery, SIMD mixer, sub-buses, ducking, loop crossfade, 3D spatial audio, zero-alloc DSP, 82 keys, MouseCursor, async FileDialog, Clipboard/Shell/drops/IME, gestures, and FRPL replays.' },
+  { slug: 'backends', title: 'Backends & Wasm32', section: 'Platform & Proof', order: 7, shortDesc: '7 hardware targets, shared c_shared/ shims, allow_callbacks note, GpuPassCanvas/GpuPassCanvasLite, 1024-frame AudioWorklet, and zero-import Wasm32 ThinLTO builds.' },
+  { slug: 'verification', title: 'Verification & Benchmarks', section: 'Platform & Proof', order: 8, shortDesc: '92/92 proved kernels, 69 std.Tape properties, macOS + Linux ASan suites, total web payload, and v0.1.0-beta.11 benchmarks.' },
 ];

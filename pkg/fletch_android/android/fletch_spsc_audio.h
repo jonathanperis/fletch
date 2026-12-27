@@ -43,10 +43,10 @@ static inline void fletch_spsc_store_rel(fletch_spsc_idx_t *p, uint32_t v) {
 #define FLETCH_SPSC_ALIGN64 __attribute__((aligned(64)))
 typedef _Atomic uint32_t fletch_spsc_idx_t;
 static inline uint32_t fletch_spsc_load_acq(const fletch_spsc_idx_t *p) {
-    return atomic_load_explicit((_Atomic uint32_t *)p, memory_order_acquire);
+    return atomic_load_explicit(p, memory_order_acquire);
 }
 static inline uint32_t fletch_spsc_load_rlx(const fletch_spsc_idx_t *p) {
-    return atomic_load_explicit((_Atomic uint32_t *)p, memory_order_relaxed);
+    return atomic_load_explicit(p, memory_order_relaxed);
 }
 static inline void fletch_spsc_store_rel(fletch_spsc_idx_t *p, uint32_t v) {
     atomic_store_explicit(p, v, memory_order_release);

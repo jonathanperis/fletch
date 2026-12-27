@@ -1195,7 +1195,8 @@ typedef struct FletchWinAudio {
     volatile LONG audio_live;
     volatile LONG stop_req;
     volatile LONG device_changed;
-    int32_t had_live;
+    volatile LONG had_live;
+    volatile LONG pull_started;
     uint64_t pull_ctx;
     HANDLE worker;
     HANDLE pull_worker;
@@ -2644,6 +2645,7 @@ static int32_t win_tex_destroy_internal(uint64_t handle, uint32_t slot, uint32_t
     if (!c->d3d_ready || slot >= c->tex_len) return 0;
     FletchWinTexSlot *s = &c->tex[slot];
     if (!s->alive || s->gen != gen || (!allow_rt_owned && s->rt_owned)) return 0;
+    (void)fletch_win_flush_2d(handle);
     ID3D11ShaderResourceView *null_srv = NULL;
     ID3D11DeviceContext_PSSetShaderResources(c->ic, 0u, 1u, &null_srv);
     if (c->env_map_slot == slot && c->env_map_gen == gen) {
@@ -2852,6 +2854,7 @@ int32_t fletch_win_rt_destroy(uint64_t handle, uint32_t rt_slot, uint32_t rt_gen
     for (int32_t si = 0; si < c->rt_depth; si++) {
         if (c->rt_stack[si] == (int32_t)rt_slot) return 0;
     }
+    (void)fletch_win_flush_2d(handle);
     ID3D11DeviceContext_OMSetRenderTargets(c->ic, 0u, NULL, NULL);
     win_unbind_ps_srvs(c);
     if (rt->msaa_depth_srv != NULL) { ID3D11ShaderResourceView_Release(rt->msaa_depth_srv); rt->msaa_depth_srv = NULL; }
@@ -2931,7 +2934,7 @@ int32_t fletch_win_rt_end(uint64_t handle) {
         c->rt_depth--;
         return 0;
     }
-    (void)fletch_win_flush_2d(handle);
+    int flush_ok = fletch_win_flush_2d(handle);
     ID3D11DeviceContext_OMSetRenderTargets(c->ic, 0u, NULL, NULL);
     win_unbind_ps_srvs(c);
     int32_t rt_i = c->rt_stack[--c->rt_depth];
@@ -2969,7 +2972,7 @@ int32_t fletch_win_rt_end(uint64_t handle) {
             ID3D11DeviceContext_OMSetRenderTargets(c->ic, 0u, NULL, NULL);
         }
     }
-    return 1;
+    return flush_ok ? 1 : 0;
 }
 
 void fletch_win_rt_pop_discard(uint64_t handle) {
@@ -3653,9 +3656,11 @@ static int win_reserve_2d_cpu(FletchWinCtx *c, size_t add_v, size_t add_i) {
     if (c->staged_2d_vlen > SIZE_MAX - add_v || c->staged_2d_ilen > SIZE_MAX - add_i) return 0;
     size_t need_v = c->staged_2d_vlen + add_v;
     if (need_v > c->staged_2d_vcap) {
+        if (need_v > SIZE_MAX / sizeof(FletchWinVertex2D)) return 0;
+        size_t max_v = SIZE_MAX / sizeof(FletchWinVertex2D);
         size_t nc = c->staged_2d_vcap == 0u ? 1024u : c->staged_2d_vcap;
         while (nc < need_v) {
-            if (nc > SIZE_MAX / 2u) { nc = need_v; break; }
+            if (nc > max_v / 2u) { nc = need_v; break; }
             nc *= 2u;
         }
         FletchWinVertex2D *nv = realloc(c->staged_2d_verts, nc * sizeof(FletchWinVertex2D));
@@ -3665,9 +3670,11 @@ static int win_reserve_2d_cpu(FletchWinCtx *c, size_t add_v, size_t add_i) {
     }
     size_t need_i = c->staged_2d_ilen + add_i;
     if (need_i > c->staged_2d_icap) {
+        if (need_i > SIZE_MAX / sizeof(uint32_t)) return 0;
+        size_t max_i = SIZE_MAX / sizeof(uint32_t);
         size_t nc = c->staged_2d_icap == 0u ? 2048u : c->staged_2d_icap;
         while (nc < need_i) {
-            if (nc > SIZE_MAX / 2u) { nc = need_i; break; }
+            if (nc > max_i / 2u) { nc = need_i; break; }
             nc *= 2u;
         }
         uint32_t *ni = realloc(c->staged_2d_indices, nc * sizeof(uint32_t));
@@ -3688,7 +3695,9 @@ static int win_append_2d_cmd(FletchWinCtx *c, uint32_t tex_slot, uint32_t tex_ge
         }
     }
     if (c->staged_2d_clen >= c->staged_2d_ccap) {
-        size_t nc = c->staged_2d_ccap == 0u ? 256u : c->staged_2d_ccap * 2u;
+        size_t max_c = SIZE_MAX / sizeof(FletchWinDrawCmd);
+        if (c->staged_2d_clen >= max_c) return 0;
+        size_t nc = c->staged_2d_ccap == 0u ? 256u : (c->staged_2d_ccap > max_c / 2u ? max_c : c->staged_2d_ccap * 2u);
         FletchWinDrawCmd *nd = realloc(c->staged_2d_cmds, nc * sizeof(FletchWinDrawCmd));
         if (nd == NULL) return 0;
         c->staged_2d_cmds = nd;
@@ -3730,12 +3739,17 @@ void fletch_win_clear_camera_2d(uint64_t handle) {
     ((FletchWinCtx *)(uintptr_t)handle)->cam2d_active = 0;
 }
 
-void fletch_win_clear_2d(uint64_t handle) {
-    if (handle == 0u) return;
-    FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
+static void win_clear_2d_geometry(FletchWinCtx *c) {
     c->staged_2d_vlen = 0u;
     c->staged_2d_ilen = 0u;
     c->staged_2d_clen = 0u;
+}
+
+void fletch_win_clear_2d(uint64_t handle) {
+    if (handle == 0u) return;
+    FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
+    win_clear_2d_geometry(c);
+    c->cam2d_active = 0;
 }
 
 int32_t fletch_win_push_triangle_2d(
@@ -3809,14 +3823,14 @@ int32_t fletch_win_push_mesh_2d(
     uint32_t tex_gen
 ) {
     if (handle == 0u) return 0;
-    if (vert_count == 0u || index_count == 0u) return 1;
+    if (vert_count == 0u || index_count < 3u || (index_count % 3u) != 0u) return 1;
     if (verts == NULL || indices == NULL) return 0;
     FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
     if (!c->d3d_ready) return 1;
     if (vert_count > (size_t)UINT32_MAX || index_count > (size_t)UINT32_MAX) return 0;
     if (c->staged_2d_vlen > (size_t)UINT32_MAX - vert_count || c->staged_2d_ilen > (size_t)UINT32_MAX - index_count) return 0;
     for (size_t i = 0u; i < index_count; i++) {
-        if ((size_t)indices[i] >= vert_count) return 0;
+        if ((size_t)indices[i] >= vert_count) return 1;
     }
     if (!win_reserve_2d_cpu(c, vert_count, index_count)) return 0;
     uint32_t base = (uint32_t)c->staged_2d_vlen;
@@ -3868,8 +3882,8 @@ int32_t fletch_win_flush_2d(uint64_t handle) {
     if (vb_rec) c->ring_vb2d_off = 0u;
     if (ib_rec) c->ring_ib2d_off = 0u;
     int do_discard = (c->ring_2d_need_discard || vb_rec || ib_rec ||
-        c->ring_vb2d_off + vbytes > c->ring_vb2d_cap ||
-        c->ring_ib2d_off + ibytes > c->ring_ib2d_cap) ? 1 : 0;
+        c->ring_vb2d_off > c->ring_vb2d_cap || vbytes > c->ring_vb2d_cap - c->ring_vb2d_off ||
+        c->ring_ib2d_off > c->ring_ib2d_cap || ibytes > c->ring_ib2d_cap - c->ring_ib2d_off) ? 1 : 0;
     size_t voff = do_discard ? 0u : c->ring_vb2d_off;
     size_t ioff = do_discard ? 0u : c->ring_ib2d_off;
     D3D11_MAP map_mode = do_discard ? D3D11_MAP_WRITE_DISCARD : D3D11_MAP_WRITE_NO_OVERWRITE;
@@ -3884,9 +3898,17 @@ int32_t fletch_win_flush_2d(uint64_t handle) {
     }
     memcpy((uint8_t *)mi.pData + ioff, c->staged_2d_indices, ibytes);
     ID3D11DeviceContext_Unmap(c->ic, (ID3D11Resource *)c->ring_ib2d, 0u);
-    c->ring_vb2d_off = (voff + vbytes + 15u) & ~(size_t)15u;
-    c->ring_ib2d_off = (ioff + ibytes + 15u) & ~(size_t)15u;
-    c->ring_2d_need_discard = 0;
+    size_t v_end = voff + vbytes;
+    size_t i_end = ioff + ibytes;
+    if (v_end > SIZE_MAX - 15u || i_end > SIZE_MAX - 15u) {
+        c->ring_vb2d_off = 0u;
+        c->ring_ib2d_off = 0u;
+        c->ring_2d_need_discard = 1;
+    } else {
+        c->ring_vb2d_off = (v_end + 15u) & ~(size_t)15u;
+        c->ring_ib2d_off = (i_end + 15u) & ~(size_t)15u;
+        c->ring_2d_need_discard = 0;
+    }
 
     ID3D11ShaderResourceView *null_srv = NULL;
     win_unbind_ps_srvs(c);
@@ -3932,7 +3954,7 @@ int32_t fletch_win_flush_2d(uint64_t handle) {
         ID3D11DeviceContext_DrawIndexed(c->ic, c->staged_2d_cmds[i].index_count, c->staged_2d_cmds[i].first_index, 0);
     }
     ID3D11DeviceContext_PSSetShaderResources(c->ic, 0u, 1u, &null_srv);
-    fletch_win_clear_2d(handle);
+    win_clear_2d_geometry(c);
     return 1;
 }
 
@@ -5015,13 +5037,16 @@ uint32_t fletch_win_audio_pull_cb_fallback(uint64_t ctx, float *out_pcm, size_t 
 }
 #ifdef _MSC_VER
 #pragma comment(linker, "/alternatename:fletch_win_audio_pull_cb=fletch_win_audio_pull_cb_fallback")
-#endif
 extern uint32_t fletch_win_audio_pull_cb(uint64_t ctx, float *out_pcm, size_t sample_count);
+#else
+__attribute__((weak)) extern uint32_t fletch_win_audio_pull_cb(uint64_t ctx, float *out_pcm, size_t sample_count);
+#endif
 
 typedef struct FletchWinNotifClient {
     IMMNotificationClient iface;
+    SRWLOCK lock;
     volatile LONG ref_count;
-    void *volatile audio;
+    void *audio;
 } FletchWinNotifClient;
 
 static HRESULT STDMETHODCALLTYPE win_notif_qi(IMMNotificationClient *self, REFIID riid, void **ppv) {
@@ -5067,11 +5092,13 @@ static HRESULT STDMETHODCALLTYPE win_notif_default_changed(
     (void)id;
     if (flow == eRender && role == eConsole) {
         FletchWinNotifClient *c = (FletchWinNotifClient *)self;
-        FletchWinAudio *a = (FletchWinAudio *)InterlockedCompareExchangePointer((PVOID volatile *)&c->audio, NULL, NULL);
+        AcquireSRWLockShared(&c->lock);
+        FletchWinAudio *a = (FletchWinAudio *)c->audio;
         if (a != NULL) {
             InterlockedExchange(&a->device_changed, 1);
             if (a->reopen_ev != NULL) SetEvent(a->reopen_ev);
         }
+        ReleaseSRWLockShared(&c->lock);
     }
     return S_OK;
 }
@@ -5224,11 +5251,12 @@ static DWORD WINAPI fletch_win_audio_worker(LPVOID arg) {
     if (SUCCEEDED(CoCreateInstance(&kFletchClsidMMDeviceEnumerator, NULL, CLSCTX_ALL, &kFletchIidIMMDeviceEnumerator, (void **)&en)) && en != NULL) {
         started = win_audio_open_client(a, en, buf_ev, &mm_dev, &client, &render, &bf, &use_event);
         if (started) {
-            a->had_live = 1;
+            InterlockedExchange(&a->had_live, 1);
             InterlockedExchange(&a->audio_live, 1);
             notif = (FletchWinNotifClient *)calloc(1u, sizeof(FletchWinNotifClient));
             if (notif != NULL) {
                 notif->iface.lpVtbl = &kFletchWinNotifVtbl;
+                InitializeSRWLock(&notif->lock);
                 notif->ref_count = 1;
                 notif->audio = a;
                 if (SUCCEEDED(IMMDeviceEnumerator_RegisterEndpointNotificationCallback(en, &notif->iface))) {
@@ -5243,7 +5271,6 @@ static DWORD WINAPI fletch_win_audio_worker(LPVOID arg) {
     }
 
     if (started && en != NULL) {
-        float tmp[2048];
         while (InterlockedCompareExchange(&a->stop_req, 0, 0) == 0) {
             if (InterlockedExchange(&a->device_changed, 0) != 0) {
                 InterlockedExchange(&a->audio_live, 0);
@@ -5281,12 +5308,12 @@ static DWORD WINAPI fletch_win_audio_worker(LPVOID arg) {
             uint32_t take = queued < avail ? queued : avail;
             if (take > 1024u) take = 1024u;
             if (take > 0u) {
-                take = fletch_spsc_pop(&a->spsc, tmp, take);
                 BYTE *dst = NULL;
                 HRESULT buf_hr = IAudioRenderClient_GetBuffer(render, take, &dst);
                 if (SUCCEEDED(buf_hr) && dst != NULL) {
-                    memcpy(dst, tmp, (size_t)take * 2u * sizeof(float));
-                    HRESULT rel_hr = IAudioRenderClient_ReleaseBuffer(render, take, 0u);
+                    uint32_t popped = fletch_spsc_pop(&a->spsc, (float *)dst, take);
+                    DWORD flags = (popped == 0u) ? AUDCLNT_BUFFERFLAGS_SILENT : 0u;
+                    HRESULT rel_hr = IAudioRenderClient_ReleaseBuffer(render, take, flags);
                     if (FAILED(rel_hr)) {
                         if (win_wasapi_hr_fatal(rel_hr) || rel_hr == AUDCLNT_E_DEVICE_INVALIDATED) {
                             InterlockedExchange(&a->device_changed, 1);
@@ -5317,7 +5344,9 @@ static DWORD WINAPI fletch_win_audio_worker(LPVOID arg) {
     if (client != NULL) IAudioClient_Release(client);
     if (mm_dev != NULL) IMMDevice_Release(mm_dev);
     if (notif != NULL) {
-        InterlockedExchangePointer((PVOID volatile *)&notif->audio, NULL);
+        AcquireSRWLockExclusive(&notif->lock);
+        notif->audio = NULL;
+        ReleaseSRWLockExclusive(&notif->lock);
         if (notif_reg && en != NULL) {
             (void)IMMDeviceEnumerator_UnregisterEndpointNotificationCallback(en, &notif->iface);
         }
@@ -5367,14 +5396,17 @@ uint64_t fletch_win_audio_create(uint32_t sample_rate, int32_t headless_null) {
 }
 
 int32_t fletch_win_audio_start_pull(uint64_t handle, uint64_t ctx) {
-    if (handle == 0u || ctx == 0u) return 0;
+    if (handle == 0u || ctx == 0u || fletch_win_audio_pull_cb == NULL ||
+        fletch_win_audio_pull_cb == fletch_win_audio_pull_cb_fallback) return 0;
     FletchWinAudio *a = (FletchWinAudio *)(uintptr_t)handle;
-    if (a->pull_worker != NULL) return 1;
+    if (InterlockedCompareExchange(&a->pull_started, 0, 0) != 0) return 1;
     a->pull_ctx = ctx;
+    InterlockedExchange(&a->pull_started, 1);
     a->pull_worker = CreateThread(NULL, 0u, fletch_win_audio_pull_worker, a, 0u, NULL);
     if (a->pull_worker != NULL) {
         return 1;
     }
+    InterlockedExchange(&a->pull_started, 0);
     a->pull_ctx = 0u;
     return 0;
 }
@@ -5391,6 +5423,7 @@ void fletch_win_audio_destroy(uint64_t handle) {
         CloseHandle(a->pull_worker);
         a->pull_worker = NULL;
     }
+    InterlockedExchange(&a->pull_started, 0);
     if (a->worker != NULL) {
         WaitForSingleObject(a->worker, INFINITE);
         CloseHandle(a->worker);
@@ -5406,7 +5439,11 @@ void fletch_win_audio_destroy(uint64_t handle) {
 uint32_t fletch_win_audio_push(uint64_t handle, const float *pcm, size_t sample_count) {
     if (handle == 0u || pcm == NULL || sample_count < 2u) return 0u;
     FletchWinAudio *a = (FletchWinAudio *)(uintptr_t)handle;
-    if (!a->headless && a->had_live && InterlockedCompareExchange(&a->audio_live, 0, 0) == 0) {
+    if (InterlockedCompareExchange(&a->pull_started, 0, 0) != 0) {
+        return 0u;
+    }
+    if (!a->headless && InterlockedCompareExchange(&a->had_live, 0, 0) != 0 &&
+        InterlockedCompareExchange(&a->audio_live, 0, 0) == 0) {
         return 0u;
     }
     size_t req_sz = sample_count / 2u;
@@ -5417,6 +5454,7 @@ uint32_t fletch_win_audio_push(uint64_t handle, const float *pcm, size_t sample_
 uint32_t fletch_win_audio_pull_test(uint64_t handle, float *out_pcm, size_t sample_count) {
     if (handle == 0u || out_pcm == NULL || sample_count < 2u) return 0u;
     FletchWinAudio *a = (FletchWinAudio *)(uintptr_t)handle;
+    if (!a->headless) return 0u;
     size_t req_sz = sample_count / 2u;
     uint32_t req = (req_sz > (size_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)req_sz;
     return fletch_spsc_pop(&a->spsc, out_pcm, req);
@@ -5425,7 +5463,8 @@ uint32_t fletch_win_audio_pull_test(uint64_t handle, float *out_pcm, size_t samp
 uint32_t fletch_win_audio_queued_frames(uint64_t handle) {
     if (!handle) return 0u;
     FletchWinAudio *a = (FletchWinAudio *)(uintptr_t)handle;
-    if (!a->headless && a->had_live && InterlockedCompareExchange(&a->audio_live, 0, 0) == 0) {
+    if (!a->headless && InterlockedCompareExchange(&a->had_live, 0, 0) != 0 &&
+        InterlockedCompareExchange(&a->audio_live, 0, 0) == 0) {
         return 0u;
     }
     uint64_t q = (uint64_t)fletch_spsc_queued(&a->spsc) +
@@ -5946,10 +5985,10 @@ int32_t fletch_win_begin_frame(uint64_t h, uint8_t r, uint8_t g, uint8_t b, uint
 void fletch_win_set_camera_2d(uint64_t h, float tx, float ty, float ox, float oy, float z, float s, float cs) { (void)h; (void)tx; (void)ty; (void)ox; (void)oy; (void)z; (void)s; (void)cs; }
 void fletch_win_clear_camera_2d(uint64_t h) { (void)h; }
 void fletch_win_clear_2d(uint64_t h) { (void)h; }
-int32_t fletch_win_push_triangle_2d(uint64_t h, const FletchWinVertex2D *v0, const FletchWinVertex2D *v1, const FletchWinVertex2D *v2, uint32_t ts, uint32_t tg) { (void)h; (void)v0; (void)v1; (void)v2; (void)ts; (void)tg; return 0; }
-int32_t fletch_win_push_quad_2d(uint64_t h, const FletchWinVertex2D *v0, const FletchWinVertex2D *v1, const FletchWinVertex2D *v2, const FletchWinVertex2D *v3, uint32_t ts, uint32_t tg) { (void)h; (void)v0; (void)v1; (void)v2; (void)v3; (void)ts; (void)tg; return 0; }
-int32_t fletch_win_push_mesh_2d(uint64_t h, const FletchWinVertex2D *v, size_t vc, const uint32_t *i, size_t ic, uint32_t ts, uint32_t tg) { (void)h; (void)v; (void)vc; (void)i; (void)ic; (void)ts; (void)tg; return 0; }
-int32_t fletch_win_flush_2d(uint64_t h) { (void)h; return 0; }
+int32_t fletch_win_push_triangle_2d(uint64_t h, const FletchWinVertex2D *v0, const FletchWinVertex2D *v1, const FletchWinVertex2D *v2, uint32_t ts, uint32_t tg) { (void)h; (void)v0; (void)v1; (void)v2; (void)ts; (void)tg; return 1; }
+int32_t fletch_win_push_quad_2d(uint64_t h, const FletchWinVertex2D *v0, const FletchWinVertex2D *v1, const FletchWinVertex2D *v2, const FletchWinVertex2D *v3, uint32_t ts, uint32_t tg) { (void)h; (void)v0; (void)v1; (void)v2; (void)v3; (void)ts; (void)tg; return 1; }
+int32_t fletch_win_push_mesh_2d(uint64_t h, const FletchWinVertex2D *v, size_t vc, const uint32_t *i, size_t ic, uint32_t ts, uint32_t tg) { (void)h; (void)v; (void)vc; (void)i; (void)ic; (void)ts; (void)tg; return 1; }
+int32_t fletch_win_flush_2d(uint64_t h) { (void)h; return 1; }
 int32_t fletch_win_submit_batch(uint64_t h, const FletchWinVertex2D *v, size_t vc, const uint32_t *i, size_t ic, const FletchWinDrawCmd *c, size_t cc) { (void)h; (void)v; (void)vc; (void)i; (void)ic; (void)c; (void)cc; return 0; }
 int32_t fletch_win_submit_batch_3d(uint64_t h, const FletchWinVertex3D *v, size_t vc, const uint32_t *i, size_t ic, const FletchWinDrawCmd *c, size_t cc, const FletchWinUniforms3D *u) { (void)h; (void)v; (void)vc; (void)i; (void)ic; (void)c; (void)cc; (void)u; return 0; }
 int32_t fletch_win_shadow_begin(uint64_t h, uint32_t ms, const FletchWinEnvShadowUniforms *e) { (void)h; (void)ms; (void)e; return 0; }

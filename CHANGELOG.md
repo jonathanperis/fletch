@@ -2,6 +2,60 @@
 
 All notable changes to **Fletch** are documented in this file.
 
+## [0.1.0-beta.11] - 2026-12-27
+
+Ships the narrowed **M92 Feather GPU, Shared Shims & Low-Latency Audio** release plus full **Adversarial Review #27** remediation ([docs/ADVERSARIAL-REVIEW-M92.md](docs/ADVERSARIAL-REVIEW-M92.md), 4 axes / `2` P0, `10` P1, `17` P2, `17` P3 audited and fixed or explicitly documented): canonical C/Obj-C cores under `c_shared/` (`9/9` synced mirrors enforced in CI via `scripts/sync_shims.sh --check`), Vulkan 3-frame-in-flight command ring + linear staging arena, zero-mutex 2D staging rings on Linux/Android/Windows, Metal 2D `activeEnc` coalescing + 3-slot async texture staging blits + iOS `FletchEpoch` mesh ring, true streaming `OggStream` (`32 KiB` fixed PCM buffer), priority voice stealing, lock-free SPSC pull-thread audio with hot-plug recovery across all 5 native OS shims, lower-latency Web `AudioWorklet` (`1024`-frame low-water), and **`92/92` statically proved kernels (`0 checked`)**.
+
+### Install
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.11 --path pkg/fletch
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.11 --path pkg/fletch_web   # zero --allow-ffi
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.11 --path pkg/fletch_mac --allow-ffi --allow-callbacks fletch_mac_audio_pull_cb
+blood pkg add math
+blood pkg add image
+blood pkg lock
+blood pkg fetch
+```
+
+### Breaking Changes
+
+- **External `.Git` consumer `allow_callbacks` requirement (`A4-01`):** Native OS backends now export `@c_fn("fletch_<os>_audio_pull_cb")` for pull-thread audio. Every external `.Git` / `.Blood` consumer depending on `fletch_mac`, `fletch_linux`, `fletch_win`, `fletch_ios`, or `fletch_android` must add `allow_callbacks: ["fletch_<os>_audio_pull_cb"]` alongside `allow_ffi: true` in its `package.blood` (Blood `0.0.22` forbids `allow_callbacks` on workspace members, so in-repo `examples/` omit it).
+- **Removed public backend struct fields (`A4-04`):** Removed `pub mixer: fletch.Mixer` on `*AudioState` across all 5 native backends (replaced with private `mixer_box: u64` and `pub pull_active: bool`), and removed `pub batch: fletch.Batcher` / `pub v2_scratch: Vec<*Vertex2D>` on `{Linux,Android,Win}Context`.
+- **Additive `pub service Audio` methods (`pkg/fletch/audio.blood`):** Added `play_sound_priority`, `play_sound_3d_priority`, `set_voice_priority`, and `set_voice_stealing` (custom `service Audio` layer implementors must add these 4 methods).
+
+### Changes
+
+- **Shared Canonical C/Obj-C Cores (`c_shared/`, `scripts/sync_shims.sh`):**
+  - `c_shared/fletch_vk_core.inc` (mirrored to Linux & Android), `c_shared/fletch_metal_core.inc` (mirrored to macOS & iOS), and `c_shared/fletch_spsc_audio.h` (mirrored to all 5 native OSes), CI-checked via `bash scripts/sync_shims.sh --check` (`9/9` mirrors; fails hard on missing canonical files).
+- **GPU Latency & Throughput (M92A–M92B):**
+  - Vulkan 3-frame-in-flight command ring & linear staging arena (eliminating mid-frame `vkWaitForFences` stalls on Linux and Android) with hardened `vk_drain_gpu` / `vk_submit_frame_cb` error & device-lost handling, `sem_acq` recreate safety, overflow-safe `vk_align_up` / `uint64_t` pixel-byte checks (GCC `-Werror=type-limits` clean), and zero-mutex 2D staging rings on Linux, Android, and Windows (single-threaded `Draw` contract matching `fletch_mac`).
+  - Windows D3D11 CPU-staged 2D arrays + `ring_vb2d`/`ring_ib2d`, `win_clear_2d_geometry` vs `cam2d_active`, `tex_destroy`/`rt_destroy` 2D flush, `push_mesh_2d` parity with Vulkan, and `SIZE_MAX` realloc/ring guards.
+  - Metal 2D `activeEnc` coalescing across 2D/shader/3D/skybox/HUD, 3-slot async texture staging blits (`texStagePtr`, `copy_len = 0` growth, `maxBufferLength` clamp, offset rollback), iOS `FletchEpoch` 3-slot dynamic mesh ring, `#if !TARGET_OS_IPHONE` BC/ASTC guards (fixing iOS `-Werror,-Wunused-function`), `submit_batch` `flush_2d`, synchronous one-time `tex_gen_mipmaps` storage swap, `offscreen_readback` ordering/guards, and `frameEncoderCount` parity.
+- **Streaming Audio, Voice Stealing & Hot-Plug Pull Threads (M92C):**
+  - True streaming `OggStream` (`MusicKind.Ogg`, `OggStream.extract_loop_head`, `seek_frame` packet-start walk, `granule > 0i64` fix, short-buffer guard preserving `pos_frames`, guarded `ogg_overlap_add_stereo` **`39/0` proved**).
+  - Priority voice stealing (`audio_select_steal_victim` **`3/0` proved**, `VoiceRamp` side table keeping `fletch.Voice <= 64 B`, `Mixer.insert_music_{qoa,wav}` for out-of-lease decode across all 5 OS audio wrappers).
+  - Lock-free `fletch_spsc_audio.h` (`_Atomic uint32_t` / MSVC `ReadAcquire`/`WriteRelease`, `-Wcast-qual` clean, enforced SPSC single-producer/single-consumer guards across all 5 shims) + OS pull worker threads + `had_live`-guarded hot-plug recovery (`PulseAudio`/`ALSA`, `CoreAudio` `AudioUnit`, `AVAudioSession` notifications, event-driven `WASAPI` with `SRWLOCK`-guarded `IMMNotificationClient`, `GetBuffer`-before-pop, and non-MSVC weak fallback, lock-free `AAudio` with atomic `active_stream`/`had_live`).
+  - Web `AudioWorklet` `LOW_WATER_FRAMES` & `bridge.mjs` `chunkFrames` reduced `4096 -> 1024`, plus `stateResuming` latch + 3-attempt cap in `onCtxStateChange`.
+- **CI, Benchmarks & Total Web Payload (`docs/BENCHMARKS.md` Section 11):**
+  - `.github/workflows/ci.yml`: added `bash scripts/sync_shims.sh --check` (`linux`), `nm -g /tmp/libfletch_ios.a | grep -q fletch_ios_audio_pull_cb` (`macos`), and `92/92` `--prove` kernels across all 3 OSes.
+  - AMD EPYC `--release` (`BENCH_SINK=6683820`): `OggStream` fixed **`32,768 B`** PCM buffer vs eager **`70,560 B`** (`8,820`-frame fixture; `1.945 ms` stream vs `1.802 ms` eager), `audio_select_steal_victim` **`24.4 ns/call`**, `ogg_overlap_add_stereo` **`117.6 ns/call`**, Lavapipe Vulkan 2D `500` quads/frame **`0.302 ms/frame`** (incl. `offscreen_readback`).
+  - Wasm32 `--release --opt z` (`clang 18` / `lld 18`, **`+0 B` byte-exact parity**, all **`0` imports**): `collision_arena_web` **`910,509 B`** (`361,080` gz), `fletch_web` **`1,362,657 B`** (`476,986` gz), `nebula_drift_web` **`299,111 B`** (`114,868` gz), `terra_bot_web` **`761,355 B`** (`298,294` gz); shared JS host `bridge.mjs` **`357,495 B`** (`72,246` gz) + `audio_worklet.js` **`2,742 B`** (`871` gz).
+
+### Verification
+
+- `./scripts/sync_shims.sh --check`: `ok: 9 shared shim mirrors match c_shared/`.
+- Clang C23 (`-std=c23 -fno-gnu-inline-asm -Wall -Wextra -Werror`, `-Wcast-qual` on `fletch_spsc_audio.h`), GCC C11 (`-std=c11 -Wall -Wextra -Werror`), and `node --check`: all clean.
+- `blood check`: `ok: check`; `blood lint pkg/ examples/`: `ok: 0 lint findings`.
+- `blood test --skip-tag display`: Linux **`321/321`** (`71` skipped, `0` failed, `0` refused).
+- Lavapipe ASan+LSan: `fletch_linux` **`26/26`**, `fletch_android` **`12/12`**, `nebula_drift` **`1/1`**, `terra_bot` **`1/1`**; X11 + Wayland ASan swapchains: **`1/1`** each.
+- Standalone `--prove`: **`92/92`** kernels at `0 checked` (`audio_select_steal_victim` `3/0`, `ogg_overlap_add_stereo` `39/0`).
+- `blood test --seeds 0:64 -k 'property:'`: **`69/69` passed**.
+- Deterministic `hello_frame.main`: `fnv1a=14484642444526898942`.
+- `terra_bot_linux.main --dev`: `vulkan=155675B sw=140887B vis_chunks=10/10 mismatched=66`.
+- Super Mango Whimsy real-asset `round4_probe` (read-only temp copy): **`9/9` passed** (`0` lint findings).
+
 ## [0.1.0-beta.10] - 2026-12-27
 
 Ships the **M91 2D Collision & Physics King** overhaul plus full **Adversarial Review #26** remediation (`docs/ADVERSARIAL-REVIEW-M91.md`, 4 axes / 83 findings resolved): 3-DOF `PhysicsWorld2D` rigid bodies, 3-tree `DynamicBvh2D` + 4-wide SIMD `QuadBvh2D` per-segment `Chain2D` BVH, 2-point clipped manifolds with persistent `ContactManifoldCache2D` warm-starting, 8-wide SIMD 12-color Box2D-v3 Soft Step TGS (`TgsDispatch2D.Scalar` overflow on color 11), union-find sleep islands (`1,024/1,024` asleep at **`121.48 ns/step`**), anti-ghost `Chain2D` & `TileGrid2D.bake_chains()`, 9 articulated 2D joints + breakables, bilateral bullet CCD, `ContactEventKind.{Begin, End, Hit}`, plane-solving `CharacterState2D`, deterministic `"FPS2"` `PhysicsSnapshot2D`, and **`90/90` statically proved kernels (`0 checked`)**.

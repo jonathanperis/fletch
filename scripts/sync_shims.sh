@@ -28,6 +28,8 @@ for pair in "${pairs[@]}"; do
   src="$ROOT/${pair%%:*}"
   dst="$ROOT/${pair#*:}"
   if [ ! -f "$src" ]; then
+    echo "error: missing canonical shared shim ${pair%%:*}" >&2
+    status=1
     continue
   fi
   checked=$((checked + 1))
