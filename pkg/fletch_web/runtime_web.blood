@@ -1066,7 +1066,6 @@ pub fn WebGpuRecorder.sync_draw_seq_after_clear(mut r: WebGpuRecorder) {
         let s = r.postfx_cmds[i].flags >> 16u32
         if s > max_seq { max_seq = s }
     }
-    // Compact surviving upper-16-bit sequences densely before approaching 0xFFFF saturation (N03).
     if max_seq >= 0xFF00u32 {
         let seqs: Vec<u32> = []
         for i in 0..r.d2_ex.len() {
@@ -1111,6 +1110,87 @@ pub fn WebGpuRecorder.sync_draw_seq_after_clear(mut r: WebGpuRecorder) {
                 }
             }
             p.flags = (p.flags & 0xFFFFu32) | (mapped << 16u32)
+        }
+        r.draw_seq = if seqs.len() >= 0xFFFFu64 { 0xFFFFu32 } else { seqs.len().to_u32() }
+        return
+    }
+    r.draw_seq = max_seq + 1u32
+}
+
+pub fn WebGpuRecorder.sync_draw_seq_after_clear_with_c2d(mut r: WebGpuRecorder, mut s2d: WebShader2DState) {
+    let max_rt_seq: u32 = 0u32
+    for i in 0..r.rt_descs.len() {
+        if r.rt_descs[i].pad0 > max_rt_seq { max_rt_seq = r.rt_descs[i].pad0 }
+    }
+    r.rt_pass_seq = max_rt_seq
+    if r.d2_ex.len() == 0u64 && r.postfx_cmds.len() == 0u64 && s2d.c2d_draws.len() == 0u64 {
+        r.draw_seq = 0u32
+        return
+    }
+    let max_seq: u32 = 0u32
+    for i in 0..r.d2_ex.len() {
+        let s = r.d2_ex[i].flags >> 16u32
+        if s > max_seq { max_seq = s }
+    }
+    for i in 0..r.postfx_cmds.len() {
+        let s = r.postfx_cmds[i].flags >> 16u32
+        if s > max_seq { max_seq = s }
+    }
+    for i in 0..s2d.c2d_draws.len() {
+        let s = s2d.c2d_draws[i].flags >> 16u32
+        if s > max_seq { max_seq = s }
+    }
+    if max_seq >= 0xFF00u32 {
+        let seqs: Vec<u32> = []
+        for i in 0..r.d2_ex.len() {
+            let s = r.d2_ex[i].flags >> 16u32
+            let seen = for v in seqs { if v == s { break true } } else { false }
+            if !seen { seqs.push(s) }
+        }
+        for i in 0..r.postfx_cmds.len() {
+            let s = r.postfx_cmds[i].flags >> 16u32
+            let seen = for v in seqs { if v == s { break true } } else { false }
+            if !seen { seqs.push(s) }
+        }
+        for i in 0..s2d.c2d_draws.len() {
+            let s = s2d.c2d_draws[i].flags >> 16u32
+            let seen = for v in seqs { if v == s { break true } } else { false }
+            if !seen { seqs.push(s) }
+        }
+        for i in 0..seqs.len() {
+            let j = i + 1u64
+            while j < seqs.len() {
+                if seqs[j] < seqs[i] {
+                    let tmp = seqs[i]
+                    seqs[i] = seqs[j]
+                    seqs[j] = tmp
+                }
+                j = j + 1u64
+            }
+        }
+        for d in mut r.d2_ex {
+            let s = d.flags >> 16u32
+            let mapped: u32 = 0u32
+            for k in 0..seqs.len() {
+                if seqs[k] == s { mapped = k.to_u32(); break }
+            }
+            d.flags = (d.flags & 0xFFFFu32) | (mapped << 16u32)
+        }
+        for p in mut r.postfx_cmds {
+            let s = p.flags >> 16u32
+            let mapped: u32 = 0u32
+            for k in 0..seqs.len() {
+                if seqs[k] == s { mapped = k.to_u32(); break }
+            }
+            p.flags = (p.flags & 0xFFFFu32) | (mapped << 16u32)
+        }
+        for c in mut s2d.c2d_draws {
+            let s = c.flags >> 16u32
+            let mapped: u32 = 0u32
+            for k in 0..seqs.len() {
+                if seqs[k] == s { mapped = k.to_u32(); break }
+            }
+            c.flags = (c.flags & 0xFFFFu32) | (mapped << 16u32)
         }
         r.draw_seq = if seqs.len() >= 0xFFFFu64 { 0xFFFFu32 } else { seqs.len().to_u32() }
         return
@@ -1386,6 +1466,7 @@ priv fn compact_inst_range(
 priv fn WebGpuRecorder.compact_v3_after_clear(mut r: WebGpuRecorder) {
     if r.d3.len() == 0u64 && r.d3_ex.len() == 0u64 && r.shadow_d3.len() == 0u64 {
         r.v3.clear()
+        r.v3_tangs.clear()
         r.i3.clear()
         r.u3.clear()
         r.instances.clear()
@@ -1449,6 +1530,7 @@ priv fn WebGpuRecorder.compact_v3_after_clear(mut r: WebGpuRecorder) {
     }
     if !has_stream_valid && !has_retained {
         r.v3.clear()
+        r.v3_tangs.clear()
         r.i3.clear()
         r.u3.clear()
         r.instances.clear()
@@ -2234,15 +2316,19 @@ priv fn draw_sky_dome_with_s3d(mut r: WebGpuRecorder, mut s3d: WebShader3DState,
     let saved_rs = r.render_state_3d
     let saved_sh = s3d.active_shader_3d
     let saved_t = s3d.active_shader_3d_time
-    let s = std.f32.max(cam.z_far * 0.85f32, 10.0f32)
+    let saved_bm = r.blend_mode
+    let s_hi = std.f32.max(cam.z_far * 0.92f32, 0.5f32)
+    let s = std.f32.clamp(cam.z_far * 0.85f32, std.f32.min(std.f32.max(cam.z_near * 2.0f32, 0.5f32), s_hi), s_hi)
     let dome = fletch.gen_sky_dome_mesh(16u32, 32u32)
     let xf = math.Mat4.from_scale_rotation_translation(math.Vec3.new(s, s, s), math.Quat.IDENTITY, cam.position)
     let insts: [fletch.Instance3D; 1] = [fletch.Instance3D.from_transform(xf, fletch.WHITE)]
+    r.blend_mode = .Alpha
     r.render_state_3d = fletch.RenderState3D { depth_test: .LessEqual, depth_write: false, cull_mode: .None }
     s3d.active_shader_3d = sky.sky_shader
     s3d.active_shader_3d_time = sky.time_sec
     let c3d_idx1 = prepare_c3d_draw(mut r, mut s3d)
     r.draw_mesh_instanced_gpu_c3d(dome, insts, fletch.TextureId.NONE, c3d_idx1)
+    r.blend_mode = saved_bm
     r.render_state_3d = saved_rs
     s3d.active_shader_3d = saved_sh
     s3d.active_shader_3d_time = saved_t
@@ -2280,6 +2366,27 @@ priv fn release_web_s2d_state(move s: Shared<Mutex<WebShader2DState>>) {
 
 pub fn WebShader2DState.reset_frame(mut s: WebShader2DState) {
     s.c2d_draws.clear()
+}
+
+pub fn WebShader2DState.clear_rt_draws(mut s: WebShader2DState, rt_slot: u32) {
+    let old = std.mem.replace(mut s.c2d_draws, [])
+    let keep: Vec<WebShader2DDraw> = []
+    while old.len() > 0u64 {
+        match old.try_pop() {
+            .Some(cur) => {
+                if (cur.target_rt & 0xFFu32) != rt_slot { keep.push(cur) }
+            }
+            .None => {}
+        }
+    }
+    let ordered: Vec<WebShader2DDraw> = []
+    while keep.len() > 0u64 {
+        match keep.try_pop() {
+            .Some(cur) => ordered.push(cur),
+            .None => {}
+        }
+    }
+    s.c2d_draws = ordered
 }
 
 pub fn WebShader2DState.on_load(mut s: WebShader2DState, id: fletch.ShaderId) {
@@ -2409,6 +2516,7 @@ pub fn WebShader2DState.push_draw_from(
     let dw = std.num.clamp(std.f32.round(dst.w).to_u32(), 1u32, 4096u32)
     let dh = std.num.clamp(std.f32.round(dst.h).to_u32(), 1u32, 4096u32)
     let .Some((fbytes, pbytes)) = sm.pack_uniforms(id, dw, dh, time, 1.0f32, math.Vec2.new(0.5f32, 0.5f32), seed) else { return }
+    if pbytes.len() > 256u64 { return }
     let active_rt = r.active_rt_id()
     if active_rt > 0u32 { r.touch_active_rt_if_resumed() }
     let overlay_bit: u32 = if r.rt_has_3d_drawn(active_rt) { 1u32 } else { 0u32 }
@@ -4572,7 +4680,7 @@ pub layer fletch_web.GpuPassCanvasLite(width: u32, height: u32): fletch.Draw, fl
 }
 
 
-/// GPU-pass-only Wasm32 layer (zero CPU `Framebuffer`, software rasterizer, `apply_postfx_cpu`, or `ShaderSlotMap`).
+/// GPU-pass Wasm32 layer with runtime custom 2D/PostFX and 3D shaders (`GpuPassCanvasLite` excludes `ShaderSlotMap`).
 pub layer fletch_web.GpuPassCanvas(width: u32, height: u32): fletch.Draw, fletch.Draw3D, fletch_web.FrameControl {
     let state: Shared<Mutex<WebGpuRecorder>> = new_gpu_pass_recorder(width, height)
     let s3d_state: Shared<Mutex<WebShader3DState>> = new_web_s3d_state()
@@ -4585,7 +4693,12 @@ pub layer fletch_web.GpuPassCanvas(width: u32, height: u32): fletch.Draw, fletch
     fn height() -> u32 { Shared.with_mutex(state) { r => r.active_height() } }
     fn clear(c: fletch.Rgba) {
         Shared.with_mutex(state) { mut r =>
+            let clear_rt = r.active_rt_id()
             r.clear_gpu(c)
+            Shared.with_mutex(s2d_state) { mut s2d =>
+                s2d.clear_rt_draws(clear_rt)
+                r.sync_draw_seq_after_clear_with_c2d(mut s2d)
+            }
             if r.d3.len() == 0u64 && r.d3_ex.len() == 0u64 && r.shadow_d3.len() == 0u64 {
                 Shared.with_mutex(s3d_state) { mut s3d => s3d.clear_draws() }
             }
@@ -4741,6 +4854,7 @@ pub layer fletch_web.GpuPassCanvas(width: u32, height: u32): fletch.Draw, fletch
                     if s3d.is_valid(sky.sky_shader) {
                         flush_3d_gpu_with_s3d(mut r, mut s3d)
                         draw_sky_dome_with_s3d(mut r, mut s3d, sky, cam)
+                        if r.active_rt_id() == 0u32 { r.has_skybox = false; r.sky_draw_skybox = fletch.Skybox3D.default() }
                         true
                     } else {
                         false
@@ -5042,7 +5156,13 @@ pub layer fletch_web.GpuPassCanvas(width: u32, height: u32): fletch.Draw, fletch
                     if rt_idx < r.rt_id_to_slot.len() {
                         r.rt_id_to_slot[rt_idx] = (0u32, 0u32)
                     }
-                    if rt_slot > 0u32 { r.retire_rt_slot(rt_slot) }
+                    if rt_slot > 0u32 {
+                        r.retire_rt_slot(rt_slot)
+                        Shared.with_mutex(s2d_state) { mut s2d =>
+                            s2d.clear_rt_draws(rt_slot)
+                            r.sync_draw_seq_after_clear_with_c2d(mut s2d)
+                        }
+                    }
                     true
                 }
                 .None => false,
@@ -5638,7 +5758,10 @@ pub layer fletch_web.GpuCanvas(width: u32, height: u32): fletch.Draw, fletch.Dra
                         if r.sky_target_rt == rt_slot { r.has_skybox = false }
                         r.compact_v2_after_clear()
                         r.compact_v3_after_clear()
-                        r.sync_draw_seq_after_clear()
+                        Shared.with_mutex(s2d_state) { mut s2d =>
+                            s2d.clear_rt_draws(rt_slot)
+                            r.sync_draw_seq_after_clear_with_c2d(mut s2d)
+                        }
                         r.prune_unused_textures()
                     }
                     return
@@ -5684,12 +5807,16 @@ pub layer fletch_web.GpuCanvas(width: u32, height: u32): fletch.Draw, fletch.Dra
                 r.postfx_cmds = keep_pfx
                 r.compact_v2_after_clear()
                 r.compact_v3_after_clear()
-                r.sync_draw_seq_after_clear()
+                Shared.with_mutex(s2d_state) { mut s2d =>
+                    s2d.clear_rt_draws(0u32)
+                    r.sync_draw_seq_after_clear_with_c2d(mut s2d)
+                }
                 r.prune_unused_textures()
             } else {
                 r.v2.clear()
                 r.i2.clear()
                 r.v3.clear()
+                r.v3_tangs.clear()
                 r.i3.clear()
                 r.u3.clear()
                 r.instances.clear()
@@ -5699,7 +5826,10 @@ pub layer fletch_web.GpuCanvas(width: u32, height: u32): fletch.Draw, fletch.Dra
                 r.c3d_tex_refs.clear()
                 Shared.with_mutex(s3d_state) { mut s3d => s3d.clear_draws() }
                 r.postfx_cmds.clear()
-                r.sync_draw_seq_after_clear()
+                Shared.with_mutex(s2d_state) { mut s2d =>
+                    s2d.reset_frame()
+                    r.sync_draw_seq_after_clear_with_c2d(mut s2d)
+                }
                 r.prune_unused_textures()
             }
         }
@@ -5858,6 +5988,7 @@ pub layer fletch_web.GpuCanvas(width: u32, height: u32): fletch.Draw, fletch.Dra
                         if s3d.is_valid(sky.sky_shader) {
                             flush_3d_with_s3d(mut r, mut s3d)
                             draw_sky_dome_with_s3d(mut r, mut s3d, sky, cam)
+                            if r.active_rt_id() == 0u32 { r.has_skybox = false; r.sky_draw_skybox = fletch.Skybox3D.default() }
                             true
                         } else {
                             false
@@ -6275,6 +6406,10 @@ pub layer fletch_web.GpuCanvas(width: u32, height: u32): fletch.Draw, fletch.Dra
                     }
                     if r.gpu_rt_mode && rt_slot > 0u32 {
                         r.retire_rt_slot(rt_slot)
+                        Shared.with_mutex(s2d_state) { mut s2d =>
+                            s2d.clear_rt_draws(rt_slot)
+                            r.sync_draw_seq_after_clear_with_c2d(mut s2d)
+                        }
                     } else {
                         r.prune_unused_textures()
                         if old_tex_slot != 0u32 { r.recycle_tex_slot(old_tex_slot) }

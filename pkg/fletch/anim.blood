@@ -304,6 +304,30 @@ pub fn skin_mesh_into(
     }
 }
 
+priv fn safe_norm3(x: f32, y: f32, z: f32) -> (f32, f32, f32, bool) {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(z) {
+        return (1.0f32, 0.0f32, 0.0f32, false)
+    }
+    let m = std.f32.max(std.f32.abs(x), std.f32.max(std.f32.abs(y), std.f32.abs(z)))
+    if m <= 1e-8f32 {
+        return (1.0f32, 0.0f32, 0.0f32, false)
+    }
+    let sx = x / m
+    let sy = y / m
+    let sz = z / m
+    let len = std.f32.sqrt(sx * sx + sy * sy + sz * sz)
+    if !std.f32.is_finite(len) || len <= 1e-8f32 {
+        return (1.0f32, 0.0f32, 0.0f32, false)
+    }
+    (sx / len, sy / len, sz / len, true)
+}
+
+priv fn sanitize_tangent(bt: math.Vec4) -> math.Vec4 {
+    let hw = if std.f32.is_finite(bt.w) && bt.w < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    let sn = safe_norm3(bt.x, bt.y, bt.z)
+    if sn.3 { math.Vec4.new(sn.0, sn.1, sn.2, hw) } else { math.Vec4.new(1.0f32, 0.0f32, 0.0f32, hw) }
+}
+
 /// Zero-allocation linear-blend skinning for per-vertex tangent vectors (`xyz` + handedness `w = ±1`).
 pub fn skin_tangents_into(
     base_tangents: [math.Vec4],
@@ -317,7 +341,7 @@ pub fn skin_tangents_into(
     let scount = std.num.min(joints.len(), weights.len())
     let mcount = skin_mats.len()
     for i in 0..vcount {
-        let bt = base_tangents[i]
+        let bt = sanitize_tangent(base_tangents[i])
         if i >= scount || mcount == 0u64 {
             dst_tangents[i] = bt
             continue
@@ -339,23 +363,44 @@ pub fn skin_tangents_into(
         let tx: f32 = 0.0f32
         let ty: f32 = 0.0f32
         let tz: f32 = 0.0f32
+        let valid_w: f32 = 0.0f32
+        let bm00: f32 = 0.0f32; let bm01: f32 = 0.0f32; let bm02: f32 = 0.0f32
+        let bm10: f32 = 0.0f32; let bm11: f32 = 0.0f32; let bm12: f32 = 0.0f32
+        let bm20: f32 = 0.0f32; let bm21: f32 = 0.0f32; let bm22: f32 = 0.0f32
         for k in 0..4u64 {
             let wk = wf[k] * inv_w
             if wk <= 1e-6f32 { continue }
             let ji = j[k].to_u64()
             if ji >= mcount { continue }
-            let tt = skin_mats[ji].transform_vector3(tv)
+            let m = skin_mats[ji]
+            let tt = m.transform_vector3(tv)
             if tt.is_finite() {
                 tx = tx + tt.x * wk
                 ty = ty + tt.y * wk
                 tz = tz + tt.z * wk
+                valid_w = valid_w + wk
+                let c0 = m.x_axis
+                let c1 = m.y_axis
+                let c2 = m.z_axis
+                if c0.is_finite() && c1.is_finite() && c2.is_finite() {
+                    bm00 = bm00 + c0.x * wk; bm10 = bm10 + c0.y * wk; bm20 = bm20 + c0.z * wk
+                    bm01 = bm01 + c1.x * wk; bm11 = bm11 + c1.y * wk; bm21 = bm21 + c1.z * wk
+                    bm02 = bm02 + c2.x * wk; bm12 = bm12 + c2.y * wk; bm22 = bm22 + c2.z * wk
+                }
             }
         }
-        let out_t = math.Vec3.new(tx, ty, tz)
-        let hw = if std.f32.is_finite(bt.w) && bt.w < 0.0f32 { -1.0f32 } else { 1.0f32 }
-        if out_t.is_finite() && out_t.length_sq() > 1e-8f32 {
-            let tu = out_t.normalize_or_zero()
-            dst_tangents[i] = math.Vec4.new(tu.x, tu.y, tu.z, hw)
+        if valid_w <= 1e-6f32 {
+            dst_tangents[i] = bt
+            continue
+        }
+        let det = bm00 * (bm11 * bm22 - bm12 * bm21)
+            - bm01 * (bm10 * bm22 - bm12 * bm20)
+            + bm02 * (bm10 * bm21 - bm11 * bm20)
+        let det_sign = if std.f32.is_finite(det) && det < 0.0f32 { -1.0f32 } else { 1.0f32 }
+        let hw = bt.w * det_sign
+        let sn = safe_norm3(tx, ty, tz)
+        if sn.3 {
+            dst_tangents[i] = math.Vec4.new(sn.0, sn.1, sn.2, hw)
         } else {
             dst_tangents[i] = math.Vec4.new(1.0f32, 0.0f32, 0.0f32, hw)
         }

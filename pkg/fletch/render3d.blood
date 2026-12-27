@@ -428,7 +428,7 @@ pub fn eval_sky_rgb_hdr(sky: Skybox3D, dir: math.Vec3) -> (f32, f32, f32) {
         b = b + boost * 0.85f32
     }
     let t_sky = if std.f32.is_finite(sky.time_sec) { sky.time_sec } else { 0.0f32 }
-    if sky.star_density > 0.0f32 && d.y > -0.05f32 {
+    if std.f32.is_finite(sky.star_density) && sky.star_density > 0.0f32 && d.y > -0.05f32 {
         let sd = std.f32.clamp(sky.star_density, 0.0f32, 1.0f32)
         let ix = std.f32.floor(d.x * 96.0f32)
         let iy = std.f32.floor(d.y * 96.0f32)
@@ -445,7 +445,7 @@ pub fn eval_sky_rgb_hdr(sky: Skybox3D, dir: math.Vec3) -> (f32, f32, f32) {
             b = b + sb * 1.08f32
         }
     }
-    if sky.aurora_strength > 0.0f32 && d.y > 0.02f32 {
+    if std.f32.is_finite(sky.aurora_strength) && sky.aurora_strength > 0.0f32 && d.y > 0.02f32 {
         let ast = std.f32.max(sky.aurora_strength, 0.0f32)
         let inv_y = 1.0f32 / std.f32.max(d.y, 0.08f32)
         let px = d.x * inv_y
@@ -501,9 +501,9 @@ pub fn gen_env_equirect_from_skybox(sky: Skybox3D, width: u32, height: u32) -> i
             let u = (x.to_f32() + 0.5f32) / fw
             let dir = equirect_uv_to_dir(u, v)
             let rgb = eval_sky_rgb(sky, dir)
-            pixels.push((std.f32.clamp(rgb.0, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8())
-            pixels.push((std.f32.clamp(rgb.1, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8())
-            pixels.push((std.f32.clamp(rgb.2, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8())
+            pixels.push((std.f32.clamp(linear_to_srgb_f32(rgb.0), 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8())
+            pixels.push((std.f32.clamp(linear_to_srgb_f32(rgb.1), 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8())
+            pixels.push((std.f32.clamp(linear_to_srgb_f32(rgb.2), 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8())
             pixels.push(255u8)
         }
     }
@@ -562,18 +562,20 @@ pub fn prefilter_env_equirect(src: view image.Image, roughness: f32) -> image.Im
         return image.Image { w: 0u32, h: 0u32, pixels: [] }
     }
     let rr = std.f32.clamp(if std.f32.is_finite(roughness) { roughness } else { 0.0f32 }, 0.0f32, 1.0f32)
-    if rr <= 0.02f32 {
+    let out_w = std.num.min(w, 512u32)
+    let out_h = std.num.min(h, 512u32)
+    if rr <= 0.02f32 && out_w == w && out_h == h {
         return image.Image { w, h, pixels: src.pixels.clone() }
     }
-    let fw = w.to_f32()
-    let fh = h.to_f32()
+    let fw = out_w.to_f32()
+    let fh = out_h.to_f32()
     let spread = rr * rr
     let taps = 32u32
     let golden = 2.39996323f32
-    let pixels: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4u64)
-    for y in 0..h {
+    let pixels: Vec<u8> = Vec.with_capacity_u8(out_w.to_u64() * out_h.to_u64() * 4u64)
+    for y in 0..out_h {
         let v = (y.to_f32() + 0.5f32) / fh
-        for x in 0..w {
+        for x in 0..out_w {
             let u = (x.to_f32() + 0.5f32) / fw
             let n = equirect_uv_to_dir(u, v)
             let up = if std.f32.abs(n.y) < 0.99f32 { math.Vec3.new(0.0f32, 1.0f32, 0.0f32) } else { math.Vec3.new(1.0f32, 0.0f32, 0.0f32) }
@@ -602,7 +604,7 @@ pub fn prefilter_env_equirect(src: view image.Image, roughness: f32) -> image.Im
             pixels.push(255u8)
         }
     }
-    image.Image { w, h, pixels: move pixels }
+    image.Image { w: out_w, h: out_h, pixels: move pixels }
 }
 
 pub fn Skybox3D.eval(sky: Skybox3D, dir: math.Vec3) -> Rgba {
@@ -1583,11 +1585,27 @@ pub struct Mesh3D {
     pub tangents: Vec<math.Vec4> = []
 }
 
+priv fn safe_vec3_len(v: math.Vec3) -> f32 {
+    if !v.is_finite() { return 0.0f32 }
+    let m = std.f32.max(std.f32.abs(v.x), std.f32.max(std.f32.abs(v.y), std.f32.abs(v.z)))
+    if m <= 1e-30f32 { return 0.0f32 }
+    let sx = v.x / m
+    let sy = v.y / m
+    let sz = v.z / m
+    m * std.f32.sqrt(sx * sx + sy * sy + sz * sz)
+}
+
+priv fn safe_vec3_norm_or_y(v: math.Vec3) -> math.Vec3 {
+    let l = safe_vec3_len(v)
+    if l > 1e-8f32 { math.Vec3.new(v.x / l, v.y / l, v.z / l) } else { math.Vec3.Y }
+}
+
 priv fn fallback_tangent_for_normal(n: math.Vec3) -> math.Vec4 {
-    let un = if n.is_finite() && n.length_sq() > 1e-8f32 { n.normalize_or_zero() } else { math.Vec3.Y }
+    let un = safe_vec3_norm_or_y(n)
     let ref_axis = if std.f32.abs(un.x) < 0.9f32 { math.Vec3.X } else { math.Vec3.Z }
-    let t = ref_axis.sub(un.scale(un.dot(ref_axis))).normalize_or_zero()
-    let ft = if t.is_finite() && t.length_sq() > 1e-8f32 { t } else { math.Vec3.X }
+    let t_raw = ref_axis.sub(un.scale(un.dot(ref_axis)))
+    let tl = safe_vec3_len(t_raw)
+    let ft = if tl > 1e-8f32 { math.Vec3.new(t_raw.x / tl, t_raw.y / tl, t_raw.z / tl) } else { math.Vec3.X }
     math.Vec4.new(ft.x, ft.y, ft.z, 1.0f32)
 }
 
@@ -1618,9 +1636,10 @@ pub fn compute_mesh_tangents(vertices: [Vertex3D], indices: [u32]) -> Vec<math.V
         let dv2 = v2.uv.y - v0.uv.y
         let denom = du1 * dv2 - du2 * dv1
         if !std.f32.is_finite(denom) || std.f32.abs(denom) <= 1e-8f32 { continue }
-        let inv_d = 1.0f32 / denom
-        let sdir = dp1.scale(dv2).sub(dp2.scale(dv1)).scale(inv_d)
-        let tdir = dp2.scale(du1).sub(dp1.scale(du2)).scale(inv_d)
+        let sgn = if denom < 0.0f32 { -1.0f32 } else { 1.0f32 }
+        // Multiplying by sign(denom) weights by triangle geometric area without dividing by small UV area.
+        let sdir = dp1.scale(dv2).sub(dp2.scale(dv1)).scale(sgn)
+        let tdir = dp2.scale(du1).sub(dp1.scale(du2)).scale(sgn)
         if !sdir.is_finite() || !tdir.is_finite() { continue }
         t_acc[i0] = t_acc[i0].add(sdir)
         t_acc[i1] = t_acc[i1].add(sdir)
@@ -1630,18 +1649,15 @@ pub fn compute_mesh_tangents(vertices: [Vertex3D], indices: [u32]) -> Vec<math.V
         b_acc[i2] = b_acc[i2].add(tdir)
     }
     for i in 0..vn {
-        let n = if vertices[i].normal.is_finite() && vertices[i].normal.length_sq() > 1e-8f32 {
-            vertices[i].normal.normalize_or_zero()
-        } else {
-            math.Vec3.Y
-        }
+        let n = safe_vec3_norm_or_y(vertices[i].normal)
         let ta = t_acc[i]
         let ba = b_acc[i]
         let ortho = ta.sub(n.scale(n.dot(ta)))
-        if !ortho.is_finite() || ortho.length_sq() <= 1e-8f32 {
+        let ol = safe_vec3_len(ortho)
+        if ol <= 1e-8f32 {
             out.push(fallback_tangent_for_normal(n))
         } else {
-            let tu = ortho.normalize_or_zero()
+            let tu = math.Vec3.new(ortho.x / ol, ortho.y / ol, ortho.z / ol)
             let w = if n.cross(tu).dot(ba) < 0.0f32 { -1.0f32 } else { 1.0f32 }
             out.push(math.Vec4.new(tu.x, tu.y, tu.z, w))
         }
@@ -2130,8 +2146,9 @@ pub fn Batcher3D.push_mesh(
     }
     let base = base_u64.to_u32()
     let has_t = mesh.tangents.len() == v_len
+    let emit_t = has_t || b.tangents.len() > 0u64
     let det_sign = if transform.x_axis.truncate().dot(transform.y_axis.truncate().cross(transform.z_axis.truncate())) < 0.0f32 { -1.0f32 } else { 1.0f32 }
-    if has_t {
+    if emit_t {
         while b.tangents.len() < base_u64 {
             b.tangents.push(fallback_tangent_for_normal(b.vertices[b.tangents.len()].normal))
         }
@@ -2145,13 +2162,16 @@ pub fn Batcher3D.push_mesh(
             let tm = mesh.tangents[i]
             let tw_raw = transform.transform_vector3(math.Vec3.new(tm.x, tm.y, tm.z))
             let tw_o = tw_raw.sub(n.scale(n.dot(tw_raw)))
-            if tw_o.is_finite() && tw_o.length_sq() > 1e-8f32 {
-                let tu = tw_o.normalize_or_zero()
+            let ol = safe_vec3_len(tw_o)
+            if ol > 1e-8f32 {
+                let tu = math.Vec3.new(tw_o.x / ol, tw_o.y / ol, tw_o.z / ol)
                 let hw = (if tm.w < 0.0f32 { -1.0f32 } else { 1.0f32 }) * det_sign
                 b.tangents.push(math.Vec4.new(tu.x, tu.y, tu.z, hw))
             } else {
                 b.tangents.push(fallback_tangent_for_normal(n))
             }
+        } else if emit_t {
+            b.tangents.push(fallback_tangent_for_normal(n))
         }
     }
     for k in 0..i_len {

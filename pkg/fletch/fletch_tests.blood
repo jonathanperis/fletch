@@ -15702,3 +15702,101 @@ test "M85B vec4 tangents, skin_tangents_into, Shader3D TBN 5-target emitters, Sk
     assert pt.r < 90u8 && pt.g > 100u8 && pt.b > 180u8
     assert pd.g > 150u8 && pd.b > 60u8 && pd.r < 90u8
 }
+
+test "M86A Review #24 regressions (AgX NaN/Inf, mixed Batcher3D tangents, mirrored skin_tangents, equirect sRGB parity, Physics3D sleep wake)" {
+    // 1. AgX NaN/+Inf/-Inf + exposure=0.0 stay strictly zero & finite.
+    let nan = 0.0f32 / 0.0f32
+    let pinf = 1.0f32 / 0.0f32
+    let ninf = -1.0f32 / 0.0f32
+    let bad_hdr: [f32; 16] = [
+        nan, pinf, ninf, 1.0f32,
+        pinf, pinf, pinf, 1.0f32,
+        ninf, -5.0f32, 0.0f32, 1.0f32,
+        2.0f32, 4.0f32, 8.0f32, 1.0f32,
+    ]
+    let out_bad: [u8; 16] = [99u8; 16]
+    agx_tonemap_buffer(bad_hdr, mut out_bad, 4u64, 0.0f32, 1.0f32, 2.2f32, 1.0f32)
+    for pi in 0..4u64 {
+        let b = pi * 4u64
+        assert out_bad[b] == 0u8 && out_bad[b + 1u64] == 0u8 && out_bad[b + 2u64] == 0u8 && out_bad[b + 3u64] == 255u8
+    }
+
+    // 2. gen_env_equirect_from_skybox sRGB round-trip matches eval_sky_rgb in linear space & prefilter caps <= 512.
+    let sky = Skybox3D {
+        zenith: Rgba.rgb(40u8, 120u8, 220u8),
+        horizon: Rgba.rgb(200u8, 140u8, 90u8),
+        ground: Rgba.rgb(30u8, 40u8, 55u8),
+        sun_dir: math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        ibl_strength: 1.0f32,
+        sun_glow: 0.0f32,
+    }
+    let eq = gen_env_equirect_from_skybox(sky, 64u32, 32u32)
+    let dir = math.Vec3.new(0.2f32, 0.7f32, 0.68f32).normalize_or_zero()
+    let raw_sky = eval_sky_rgb(sky, dir)
+    let smp_sky = sample_env_equirect(eq, dir)
+    assert std.f32.abs(smp_sky.0 - raw_sky.0) < 0.03f32
+    assert std.f32.abs(smp_sky.1 - raw_sky.1) < 0.03f32
+    assert std.f32.abs(smp_sky.2 - raw_sky.2) < 0.03f32
+    let big_eq = gen_env_equirect_from_skybox(sky, 640u32, 320u32)
+    let pf_cap = prefilter_env_equirect(big_eq, 0.25f32)
+    assert pf_cap.w <= 512u32 && pf_cap.h <= 512u32
+
+    // 3. Batcher3D mixing tangent + non-tangent meshes preserves full finite unit tangent stream.
+    let sph = gen_mesh_sphere(1.0f32, 6u32, 6u32, WHITE)
+    sph.compute_tangents()
+    let plain_cube = gen_mesh_cube(1.0f32, 1.0f32, 1.0f32, WHITE)
+    assert plain_cube.tangents.len() == 0u64
+    let b3 = Batcher3D.new()
+    b3.push_mesh(sph, math.Mat4.IDENTITY, TextureId.NONE, WHITE)
+    b3.push_mesh(plain_cube, math.Mat4.from_translation(math.Vec3.new(3.0f32, 0.0f32, 0.0f32)), TextureId.NONE, WHITE)
+    assert b3.tangents.len() == b3.vertices.len()
+    for ti in 0..b3.tangents.len() {
+        let t = b3.tangents[ti]
+        assert t.is_finite() && std.f32.abs(t.x * t.x + t.y * t.y + t.z * t.z - 1.0f32) < 1e-3f32
+    }
+
+    // 4. skin_tangents_into flips handedness on mirrored bone & sanitizes NaN tangent.
+    let bt: [math.Vec4; 2] = [
+        math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32),
+        math.Vec4.new(nan, 0.0f32, 0.0f32, 1.0f32),
+    ]
+    let dst_t: [math.Vec4; 2] = [math.Vec4.ZERO; 2]
+    let sw = SkinWeights {
+        joints: [[0u16, 0u16, 0u16, 0u16], [0u16, 0u16, 0u16, 0u16]],
+        weights: [[1.0f32, 0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32, 0.0f32]],
+    }
+    let mirror = math.Mat4.from_scale_rotation_translation(math.Vec3.new(-1.0f32, 1.0f32, 1.0f32), math.Quat.IDENTITY, math.Vec3.ZERO)
+    skin_tangents_into(bt, sw, [mirror], mut dst_t)
+    assert dst_t[0].w == -1.0f32 && dst_t[0].x < -0.99f32
+    assert dst_t[1].is_finite() && dst_t[1].w == -1.0f32
+
+    // 5. Physics3D set_body_sleep_state, Kinematic velocity wake_all, and mixed island wake.
+    let pw = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 16u64, 64u64)
+    pw.enable_sleep = true
+    let floor = pw.spawn(Body3DDef.static_box(math.Vec3.new(0.0f32, -1.0f32, 0.0f32), math.Vec3.new(20.0f32, 1.0f32, 20.0f32)))
+    let _ = floor
+    let sleeper = pw.spawn(Body3DDef.box_dyn(math.Vec3.new(0.0f32, 0.5f32, 0.0f32), math.Vec3.new(0.5f32, 0.5f32, 0.5f32), 1.0f32))
+    let mover = pw.spawn(Body3DDef.box_dyn(math.Vec3.new(0.0f32, 1.45f32, 0.0f32), math.Vec3.new(0.5f32, 0.5f32, 0.5f32), 1.0f32))
+    let kin = pw.spawn(Body3DDef.box_dyn(math.Vec3.new(6.0f32, 0.5f32, 0.0f32), math.Vec3.new(0.5f32, 0.5f32, 0.5f32), 1.0f32))
+    assert pw.set_body_kind(kin, .Kinematic, 0.0f32)
+    pw.set_body_sleep_state(sleeper, true)
+    assert pw.is_body_sleeping(sleeper)
+    pw.set_velocity(mover, math.Vec3.new(0.0f32, -2.0f32, 0.0f32))
+    let _ = pw.step(1.0f32 / 60.0f32, 8u32)
+    assert !pw.is_body_sleeping(sleeper)
+    pw.set_body_sleep_state(sleeper, true)
+    assert pw.is_body_sleeping(sleeper)
+    pw.set_velocity(kin, math.Vec3.new(1.0f32, 0.0f32, 0.0f32))
+    assert !pw.is_body_sleeping(sleeper)
+
+    // 6. transpile_msl_to_glsl_es300 emits precision highp int; and emit_wgsl_2d_source strips comments.
+    let es_src = transpile_msl_to_glsl_es300("float4 shade(float2 uv, float2 px) { return float4(uv, 0.0f, 1.0f); }")
+    assert es_src.contains("precision highp int;")
+    let sm = ShaderSlotMap.new()
+    let csh = try {
+        sm.load_wgsl("m86a_comment_params", "// struct Params { x: f32 }\n/* var<uniform> params */\nfn shade(uv: vec2f, px: vec2f) -> vec4f { return vec4f(uv, 0.0, 1.0); }")?
+    } catch { ShaderError.InvalidShader | ShaderError.CompileFailed { .. } | ShaderError.RenderFailed => ShaderId.NONE }
+    assert !csh.is_none()
+    let wg2 = try { sm.emit_wgsl_2d_source(csh)? } catch { ShaderError.InvalidShader | ShaderError.CompileFailed { .. } | ShaderError.RenderFailed => "ERR" }
+    assert wg2.contains("struct Params") && wg2.contains("var<uniform> params: Params;")
+}

@@ -4168,16 +4168,16 @@ static int vk_submit_common(
     int use_static = (static_vb != VK_NULL_HANDLE && static_ib != VK_NULL_HANDLE);
     size_t draw_verts = (is_3d && sizeof(FletchAndroidVertex3D) > 0u) ? (vert_bytes / sizeof(FletchAndroidVertex3D)) : 0u;
     if (is_3d && win->vk_shadow_active && win->vk_shadow_fb != VK_NULL_HANDLE) {
-        if ((!use_static && index_count > SIZE_MAX / sizeof(uint32_t)) || (instances != NULL && instance_count > SIZE_MAX / sizeof(FletchAndroidInstance3D))) return 0;
-        if (vert_bytes == 0u || index_count == 0u) return 1;
+        if ((!use_static && index_count > SIZE_MAX / sizeof(uint32_t)) || (instances != NULL && instance_count > SIZE_MAX / sizeof(FletchAndroidInstance3D))) { win->vk_pending_tang_count = 0u; return 0; }
+        if (vert_bytes == 0u || index_count == 0u) { win->vk_pending_tang_count = 0u; return 1; }
         VkBuffer vb = static_vb;
         VkBuffer ib = static_ib;
         if (!use_static) {
             size_t idx_bytes = index_count * sizeof(uint32_t);
             if (!vk_ensure_dyn_buf(win, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, 65536u, (VkDeviceSize)vert_bytes,
-                    &win->vk_dyn_vb, &win->vk_dyn_vb_mem, &win->vk_dyn_vb_ptr, &win->vk_dyn_vb_cap)) return 0;
+                    &win->vk_dyn_vb, &win->vk_dyn_vb_mem, &win->vk_dyn_vb_ptr, &win->vk_dyn_vb_cap)) { win->vk_pending_tang_count = 0u; return 0; }
             if (!vk_ensure_dyn_buf(win, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, 32768u, (VkDeviceSize)idx_bytes,
-                    &win->vk_dyn_ib, &win->vk_dyn_ib_mem, &win->vk_dyn_ib_ptr, &win->vk_dyn_ib_cap)) return 0;
+                    &win->vk_dyn_ib, &win->vk_dyn_ib_mem, &win->vk_dyn_ib_ptr, &win->vk_dyn_ib_cap)) { win->vk_pending_tang_count = 0u; return 0; }
             memcpy(win->vk_dyn_vb_ptr, verts, vert_bytes);
             memcpy(win->vk_dyn_ib_ptr, indices, idx_bytes);
             vb = win->vk_dyn_vb;
@@ -4350,7 +4350,7 @@ static int vk_submit_common(
         FletchAndroidEnvShadowUniforms env_copy = win->vk_env3d;
         if (!use_c3d && win->env_map_gen != 0u && win->env_map_slot < win->vk_tex_len) {
             FletchVkTexSlot *ets = &win->vk_tex[win->env_map_slot];
-            if (ets->alive && ets->gen == win->env_map_gen && ets->view != VK_NULL_HANDLE && ets->image != img && !vk_is_active_rt_tex(win, win->env_map_slot, win->env_map_gen) && ets->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            if (ets->alive && ets->gen == win->env_map_gen && !ets->is_depth && ets->view != VK_NULL_HANDLE && ets->image != img && !vk_is_active_rt_tex(win, win->env_map_slot, win->env_map_gen) && ets->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
                 if (env_copy.sky_zenith[3] > 0.5f) env_copy.sky_zenith[3] = 2.0f;
             }
         }
@@ -4503,7 +4503,7 @@ static int vk_submit_common(
         VkImageView env_bv = win->vk_white.view;
         if (!use_c3d && win->env_map_gen != 0u && win->env_map_slot < win->vk_tex_len) {
             FletchVkTexSlot *ets = &win->vk_tex[win->env_map_slot];
-            if (ets->alive && ets->gen == win->env_map_gen && ets->view != VK_NULL_HANDLE && ets->image != img && !vk_is_active_rt_tex(win, win->env_map_slot, win->env_map_gen) && ets->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            if (ets->alive && ets->gen == win->env_map_gen && !ets->is_depth && ets->view != VK_NULL_HANDLE && ets->image != img && !vk_is_active_rt_tex(win, win->env_map_slot, win->env_map_gen) && ets->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
                 env_bv = ets->view;
             }
         }
@@ -6771,6 +6771,11 @@ void fletch_android_set_env_map_3d(uint64_t handle, uint32_t slot, uint32_t gen)
 #if FLETCH_HAVE_VK_RENDER
     if (handle == 0u) return;
     FletchAndroidWindow *win = (FletchAndroidWindow *)(uintptr_t)handle;
+    if (gen != 0u && (slot >= win->vk_tex_len || !win->vk_tex[slot].alive || win->vk_tex[slot].gen != gen || win->vk_tex[slot].is_depth)) {
+        win->env_map_slot = 0u;
+        win->env_map_gen = 0u;
+        return;
+    }
     win->env_map_slot = slot;
     win->env_map_gen = gen;
 #else
