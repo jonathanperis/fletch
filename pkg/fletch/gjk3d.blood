@@ -1099,6 +1099,8 @@ priv enum GjkPrimTag {
     Sphere
     Box
     Capsule
+    Cylinder
+    TaperedCapsule
     Hull
 }
 
@@ -1134,6 +1136,30 @@ priv fn prim_support_world(prim: GjkPrim, verts: [math.Vec3], dir_world: P3DVec)
             let ay = prim.axes[1u64]
             let end_s = if dv_dot(d, ay) >= 0.0 { prim.p1 } else { -prim.p1 }
             dv_add(dv_add(prim.pos, dv_scale(ay, end_s)), dv_scale(d, prim.p0))
+        }
+        .Cylinder => {
+            let ld = dv_to_local(prim.axes, d)
+            let ly = if ld.y >= 0.0 { prim.p1 } else { -prim.p1 }
+            let r2 = ld.x * ld.x + ld.z * ld.z
+            let lx = prim.p0
+            let lz = 0.0
+            if r2 > 1e-24 {
+                let s = prim.p0 / std.f64.sqrt(r2)
+                lx = ld.x * s
+                lz = ld.z * s
+            }
+            dv_to_world(prim.axes, prim.pos, dv(lx, ly, lz))
+        }
+        .TaperedCapsule => {
+            let ay = prim.axes[1u64]
+            let da = dv_dot(d, ay)
+            let top_dot = da * prim.p2 + prim.p1
+            let bot_dot = -da * prim.p2 + prim.p0
+            if top_dot >= bot_dot {
+                dv_add(dv_add(prim.pos, dv_scale(ay, prim.p2)), dv_scale(d, prim.p1))
+            } else {
+                dv_add(dv_sub(prim.pos, dv_scale(ay, prim.p2)), dv_scale(d, prim.p0))
+            }
         }
         .Hull => {
             let ld = dv_to_local(prim.axes, d)
@@ -1871,6 +1897,28 @@ priv fn make_prim_capsule_f64(pos: P3DVec, rot: math.Quat, radius: f64, half_hei
     }
 }
 
+priv fn make_prim_cylinder_f64(pos: P3DVec, rot: math.Quat, radius: f64, half_height: f64) -> GjkPrim {
+    GjkPrim {
+        tag: .Cylinder,
+        pos,
+        axes: dquat_axes(rot),
+        p0: radius,
+        p1: std.f64.max(half_height, 0.0),
+        p2: 0.0,
+    }
+}
+
+priv fn make_prim_tapered_capsule_f64(pos: P3DVec, rot: math.Quat, bottom_radius: f64, top_radius: f64, half_height: f64) -> GjkPrim {
+    GjkPrim {
+        tag: .TaperedCapsule,
+        pos,
+        axes: dquat_axes(rot),
+        p0: bottom_radius,
+        p1: top_radius,
+        p2: std.f64.max(half_height, 0.0),
+    }
+}
+
 priv fn make_prim_hull_f64(pos: P3DVec, rot: math.Quat) -> GjkPrim {
     GjkPrim {
         tag: .Hull,
@@ -1880,6 +1928,440 @@ priv fn make_prim_hull_f64(pos: P3DVec, rot: math.Quat) -> GjkPrim {
         p1: 0.0,
         p2: 0.0,
     }
+}
+
+/// Shape descriptor accepted by `gjk_collide_desc` and `gjk_distance_desc`.
+@derive(Copy)
+pub enum ConvexShapeDesc3D {
+    Sphere { radius: f32 }
+    Box { half_extents: math.Vec3 }
+    Capsule { radius: f32, half_height: f32 }
+    Cylinder { radius: f32, half_height: f32 }
+    TaperedCapsule { bottom_radius: f32, top_radius: f32, half_height: f32 }
+    Hull
+}
+
+priv fn make_prim_from_desc(sh: ConvexShapeDesc3D, pos: math.Vec3, rot: math.Quat, verts: [math.Vec3]) -> Option<GjkPrim> {
+    if !pos.is_finite() { return .None }
+    let p = dv_from_v3(pos)
+    match sh {
+        .Sphere { radius } => {
+            if !valid_nonneg_dim(radius) { return .None }
+            .Some(make_prim_sphere_f64(p, radius.to_f64()))
+        }
+        .Box { half_extents } => {
+            if !valid_box_he(half_extents) { return .None }
+            .Some(make_prim_box_f64(p, rot, dv_from_v3(half_extents)))
+        }
+        .Capsule { radius, half_height } => {
+            if !valid_pos_dim(radius) || !valid_nonneg_dim(half_height) { return .None }
+            .Some(make_prim_capsule_f64(p, rot, radius.to_f64(), half_height.to_f64()))
+        }
+        .Cylinder { radius, half_height } => {
+            if !valid_pos_dim(radius) || !valid_pos_dim(half_height) { return .None }
+            .Some(make_prim_cylinder_f64(p, rot, radius.to_f64(), half_height.to_f64()))
+        }
+        .TaperedCapsule { bottom_radius, top_radius, half_height } => {
+            if !valid_pos_dim(bottom_radius) || !valid_pos_dim(top_radius) || !valid_nonneg_dim(half_height) { return .None }
+            .Some(make_prim_tapered_capsule_f64(p, rot, bottom_radius.to_f64(), top_radius.to_f64(), half_height.to_f64()))
+        }
+        .Hull => {
+            if verts.len() == 0u64 { return .None }
+            .Some(make_prim_hull_f64(p, rot))
+        }
+    }
+}
+
+/// Zero-alloc GJK + EPA narrowphase for arbitrary convex descriptors (`normal` points `A -> B`).
+pub fn gjk_collide_desc(
+    sh_a: ConvexShapeDesc3D,
+    pos_a: math.Vec3,
+    rot_a: math.Quat,
+    verts_a: [math.Vec3],
+    sh_b: ConvexShapeDesc3D,
+    pos_b: math.Vec3,
+    rot_b: math.Quat,
+    verts_b: [math.Vec3],
+) -> GjkContact3D {
+    let .Some(pa) = make_prim_from_desc(sh_a, pos_a, rot_a, verts_a) else { return GjkContact3D.MISS }
+    let .Some(pb) = make_prim_from_desc(sh_b, pos_b, rot_b, verts_b) else { return GjkContact3D.MISS }
+    gjk_epa_prims(pa, verts_a, pb, verts_b)
+}
+
+priv fn gjk_dist_reduce(
+    mut sp: [P3DVec; 4],
+    mut sa: [P3DVec; 4],
+    mut sb: [P3DVec; 4],
+    mut n: u64,
+    mut bw: [f64; 4],
+) -> (bool, P3DVec) {
+    if n == 1u64 {
+        bw[0u64] = 1.0; bw[1u64] = 0.0; bw[2u64] = 0.0; bw[3u64] = 0.0
+        return (false, sp[0u64])
+    }
+    if n == 2u64 {
+        let a = sp[0u64]
+        let b = sp[1u64]
+        let ab = dv_sub(b, a)
+        let l2 = dv_len_sq(ab)
+        if l2 <= 1e-24 {
+            bw[0u64] = 1.0; bw[1u64] = 0.0; bw[2u64] = 0.0; bw[3u64] = 0.0
+            n = 1u64
+            return (false, a)
+        }
+        let t = std.f64.clamp(dv_dot(dv_neg(a), ab) / l2, 0.0, 1.0)
+        if t <= 1e-14 {
+            bw[0u64] = 1.0; bw[1u64] = 0.0; n = 1u64
+            return (false, a)
+        }
+        if t >= 1.0 - 1e-14 {
+            sp[0u64] = sp[1u64]; sa[0u64] = sa[1u64]; sb[0u64] = sb[1u64]
+            bw[0u64] = 1.0; bw[1u64] = 0.0; n = 1u64
+            return (false, sp[0u64])
+        }
+        bw[0u64] = 1.0 - t; bw[1u64] = t; bw[2u64] = 0.0; bw[3u64] = 0.0
+        return (false, dv_add(a, dv_scale(ab, t)))
+    }
+    if n == 3u64 {
+        let (u, v, w) = closest_bary_on_origin_tri(sp[0u64], sp[1u64], sp[2u64])
+        let tp: [P3DVec; 3] = [sp[0u64], sp[1u64], sp[2u64]]
+        let ta: [P3DVec; 3] = [sa[0u64], sa[1u64], sa[2u64]]
+        let tb: [P3DVec; 3] = [sb[0u64], sb[1u64], sb[2u64]]
+        let tw: [f64; 3] = [u, v, w]
+        let cp = dv_add(dv_scale(tp[0u64], u), dv_add(dv_scale(tp[1u64], v), dv_scale(tp[2u64], w)))
+        let out_n = 0u64
+        for i in 0..3u64 {
+            if tw[i] > 1e-14 {
+                sp[out_n] = tp[i]; sa[out_n] = ta[i]; sb[out_n] = tb[i]; bw[out_n] = tw[i]
+                out_n = out_n + 1u64
+            }
+        }
+        if out_n == 0u64 {
+            sp[0u64] = tp[0u64]; sa[0u64] = ta[0u64]; sb[0u64] = tb[0u64]; bw[0u64] = 1.0
+            n = 1u64
+        } else {
+            n = out_n
+        }
+        return (false, cp)
+    }
+    // Tetrahedron (n == 4): check interior first, else choose closest visible face.
+    let faces: [u64; 12] = [
+        0u64, 1u64, 2u64,
+        0u64, 2u64, 3u64,
+        0u64, 3u64, 1u64,
+        1u64, 3u64, 2u64,
+    ]
+    let opp: [u64; 4] = [3u64, 1u64, 2u64, 0u64]
+    let any_out = false
+    let best_d2 = 1e308
+    let best_p: [P3DVec; 3] = [dv(0.0, 0.0, 0.0); 3]
+    let best_a: [P3DVec; 3] = [dv(0.0, 0.0, 0.0); 3]
+    let best_b: [P3DVec; 3] = [dv(0.0, 0.0, 0.0); 3]
+    let best_w: [f64; 3] = [1.0, 0.0, 0.0]
+    let best_cp = dv(0.0, 0.0, 0.0)
+    for fi in 0..4u64 {
+        let i0 = faces[fi * 3u64]
+        let i1 = faces[fi * 3u64 + 1u64]
+        let i2 = faces[fi * 3u64 + 2u64]
+        let io = opp[fi]
+        let fn_v = dv_cross(dv_sub(sp[i1], sp[i0]), dv_sub(sp[i2], sp[i0]))
+        if dv_dot(fn_v, dv_sub(sp[io], sp[i0])) > 0.0 { fn_v = dv_neg(fn_v) }
+        if dv_dot(fn_v, dv_neg(sp[i0])) > 0.0 {
+            any_out = true
+            let (u, v, w) = closest_bary_on_origin_tri(sp[i0], sp[i1], sp[i2])
+            let cp = dv_add(dv_scale(sp[i0], u), dv_add(dv_scale(sp[i1], v), dv_scale(sp[i2], w)))
+            let d2 = dv_len_sq(cp)
+            if d2 < best_d2 {
+                best_d2 = d2
+                best_cp = cp
+                best_p = [sp[i0], sp[i1], sp[i2]]
+                best_a = [sa[i0], sa[i1], sa[i2]]
+                best_b = [sb[i0], sb[i1], sb[i2]]
+                best_w = [u, v, w]
+            }
+        }
+    }
+    if !any_out {
+        return (true, dv(0.0, 0.0, 0.0))
+    }
+    let out_n = 0u64
+    for i in 0..3u64 {
+        if best_w[i] > 1e-14 {
+            sp[out_n] = best_p[i]; sa[out_n] = best_a[i]; sb[out_n] = best_b[i]; bw[out_n] = best_w[i]
+            out_n = out_n + 1u64
+        }
+    }
+    if out_n == 0u64 {
+        sp[0u64] = best_p[0u64]; sa[0u64] = best_a[0u64]; sb[0u64] = best_b[0u64]; bw[0u64] = 1.0
+        n = 1u64
+    } else {
+        n = out_n
+    }
+    (false, best_cp)
+}
+
+/// Computes exact closest points and separation distance between two convex shapes using `f64` GJK.
+/// Returns `(separated, distance, pt_a, pt_b, normal_a_to_b)`. When overlapping, returns `(false, 0.0, pt, pt, normal)`.
+pub fn gjk_distance_desc(
+    sh_a: ConvexShapeDesc3D,
+    pos_a: math.Vec3,
+    rot_a: math.Quat,
+    verts_a: [math.Vec3],
+    sh_b: ConvexShapeDesc3D,
+    pos_b: math.Vec3,
+    rot_b: math.Quat,
+    verts_b: [math.Vec3],
+) -> (bool, f32, math.Vec3, math.Vec3, math.Vec3) {
+    let miss = (false, 0.0f32, math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.Y)
+    let .Some(pa) = make_prim_from_desc(sh_a, pos_a, rot_a, verts_a) else { return miss }
+    let .Some(pb) = make_prim_from_desc(sh_b, pos_b, rot_b, verts_b) else { return miss }
+    let sp: [P3DVec; 4] = [dv(0.0, 0.0, 0.0); 4]
+    let sa: [P3DVec; 4] = [dv(0.0, 0.0, 0.0); 4]
+    let sb: [P3DVec; 4] = [dv(0.0, 0.0, 0.0); 4]
+    let bw: [f64; 4] = [1.0, 0.0, 0.0, 0.0]
+    let init_dir = dv_norm_or(dv_sub(pb.pos, pa.pos), dv(1.0, 0.0, 0.0))
+    let s0 = minkowski_support(pa, verts_a, pb, verts_b, init_dir)
+    if !dv_is_finite(s0.p) { return miss }
+    sp[0u64] = s0.p; sa[0u64] = s0.a; sb[0u64] = s0.b
+    let n = 1u64
+    let closest = s0.p
+    let overlap = false
+    for _it in 0..32u64 {
+        let d2 = dv_len_sq(closest)
+        let scale = std.f64.max(1.0, d2)
+        if d2 <= 1e-20 * scale {
+            overlap = true
+            break
+        }
+        let d = std.f64.sqrt(d2)
+        let dir_n = dv_scale(closest, -1.0 / d)
+        let s = minkowski_support(pa, verts_a, pb, verts_b, dir_n)
+        if !dv_is_finite(s.p) { return miss }
+        let s_dot = dv_dot(s.p, dir_n)
+        if d + s_dot <= 1e-9 * std.f64.max(1.0, d) {
+            break
+        }
+        let dup = for vi in 0..n {
+            if vi < 4u64 && same_gjk_pt(sp[vi], s.p) { break true }
+        } else { false }
+        if dup { break }
+        if n >= 4u64 { break }
+        sp[n] = s.p; sa[n] = s.a; sb[n] = s.b
+        n = n + 1u64
+        let (inside, nc) = gjk_dist_reduce(mut sp, mut sa, mut sb, mut n, mut bw)
+        if inside {
+            overlap = true
+            break
+        }
+        closest = nc
+    }
+    if overlap {
+        let c = gjk_epa_prims(pa, verts_a, pb, verts_b)
+        return (false, 0.0f32, c.point, c.point, c.normal)
+    }
+    let pt_a = dv(0.0, 0.0, 0.0)
+    let pt_b = dv(0.0, 0.0, 0.0)
+    for i in 0..n {
+        pt_a = dv_add(pt_a, dv_scale(sa[i], bw[i]))
+        pt_b = dv_add(pt_b, dv_scale(sb[i], bw[i]))
+    }
+    let diff = dv_sub(pt_b, pt_a)
+    let dist = std.f64.sqrt(dv_len_sq(diff))
+    if !std.f64.is_finite(dist) || dist <= 1e-9 {
+        let c = gjk_epa_prims(pa, verts_a, pb, verts_b)
+        return (false, 0.0f32, c.point, c.point, c.normal)
+    }
+    let norm = dv_scale(diff, 1.0 / dist)
+    (true, dist.to_f32(), dv_to_v3(pt_a), dv_to_v3(pt_b), dv_to_v3(norm))
+}
+
+priv fn ray_sphere_local_f64(lo: P3DVec, ld: P3DVec, cy: f64, radius: f64, max_dist: f64) -> Option<(f64, P3DVec)> {
+    let oc = dv(lo.x, lo.y - cy, lo.z)
+    let b = dv_dot(oc, ld)
+    let c = dv_dot(oc, oc) - radius * radius
+    if c <= 0.0 {
+        return .Some((0.0, dv_neg(ld)))
+    }
+    let disc = b * b - c
+    if disc < 0.0 || !std.f64.is_finite(disc) { return .None }
+    let t = -b - std.f64.sqrt(disc)
+    if t < 0.0 || t > max_dist || !std.f64.is_finite(t) { return .None }
+    let pt = dv_add(lo, dv_scale(ld, t))
+    .Some((t, dv_norm_or(dv(pt.x, pt.y - cy, pt.z), dv_neg(ld))))
+}
+
+/// Analytic `f64` ray intersection against a Y-axis capped cylinder centered at `center`.
+pub fn ray_cylinder_3d(
+    origin: math.Vec3,
+    dir: math.Vec3,
+    center: math.Vec3,
+    rot: math.Quat,
+    radius: f32,
+    half_height: f32,
+    max_dist: f32,
+) -> Option<(f32, math.Vec3)> {
+    if !origin.is_finite() || !dir.is_finite() || !center.is_finite() || !valid_pos_dim(radius) || !valid_pos_dim(half_height) || !valid_nonneg_dim(max_dist) {
+        return .None
+    }
+    let ax = dquat_axes(rot)
+    let rel = dv_sub(dv_from_v3(origin), dv_from_v3(center))
+    let lo = dv_to_local(ax, rel)
+    let dn = dv_norm_or(dv_from_v3(dir), dv(0.0, 0.0, 1.0))
+    let ld = dv_to_local(ax, dn)
+    let r = radius.to_f64()
+    let hh = half_height.to_f64()
+    let md = max_dist.to_f64()
+    if lo.x * lo.x + lo.z * lo.z <= r * r && std.f64.abs(lo.y) <= hh {
+        return .Some((0.0f32, dv_to_v3(dv_neg(dn))))
+    }
+    let best_t = md + 1.0
+    let best_n = dv(0.0, 1.0, 0.0)
+    let a = ld.x * ld.x + ld.z * ld.z
+    if a > 1e-18 {
+        let b = lo.x * ld.x + lo.z * ld.z
+        let c = lo.x * lo.x + lo.z * lo.z - r * r
+        let disc = b * b - a * c
+        if disc >= 0.0 && std.f64.is_finite(disc) {
+            let t = (-b - std.f64.sqrt(disc)) / a
+            if t >= 0.0 && t <= md && t < best_t {
+                let py = lo.y + t * ld.y
+                if std.f64.abs(py) <= hh {
+                    let px = lo.x + t * ld.x
+                    let pz = lo.z + t * ld.z
+                    best_t = t
+                    best_n = dv_norm_or(dv(px, 0.0, pz), dv(1.0, 0.0, 0.0))
+                }
+            }
+        }
+    }
+    if ld.y < -1e-12 {
+        let t = (hh - lo.y) / ld.y
+        if t >= 0.0 && t <= md && t < best_t {
+            let px = lo.x + t * ld.x
+            let pz = lo.z + t * ld.z
+            if px * px + pz * pz <= r * r {
+                best_t = t
+                best_n = dv(0.0, 1.0, 0.0)
+            }
+        }
+    } else if ld.y > 1e-12 {
+        let t = (-hh - lo.y) / ld.y
+        if t >= 0.0 && t <= md && t < best_t {
+            let px = lo.x + t * ld.x
+            let pz = lo.z + t * ld.z
+            if px * px + pz * pz <= r * r {
+                best_t = t
+                best_n = dv(0.0, -1.0, 0.0)
+            }
+        }
+    }
+    if best_t <= md {
+        let wn = dv_add(dv_scale(ax[0u64], best_n.x), dv_add(dv_scale(ax[1u64], best_n.y), dv_scale(ax[2u64], best_n.z)))
+        return .Some((best_t.to_f32(), dv_to_v3(dv_norm_or(wn, dv_neg(dn)))))
+    }
+    .None
+}
+
+/// Analytic `f64` ray intersection against a Y-axis tapered capsule centered at `center`.
+pub fn ray_tapered_capsule_3d(
+    origin: math.Vec3,
+    dir: math.Vec3,
+    center: math.Vec3,
+    rot: math.Quat,
+    bottom_radius: f32,
+    top_radius: f32,
+    half_height: f32,
+    max_dist: f32,
+) -> Option<(f32, math.Vec3)> {
+    if !origin.is_finite() || !dir.is_finite() || !center.is_finite() || !valid_pos_dim(bottom_radius) || !valid_pos_dim(top_radius) || !valid_nonneg_dim(half_height) || !valid_nonneg_dim(max_dist) {
+        return .None
+    }
+    let ax = dquat_axes(rot)
+    let rel = dv_sub(dv_from_v3(origin), dv_from_v3(center))
+    let lo = dv_to_local(ax, rel)
+    let dn = dv_norm_or(dv_from_v3(dir), dv(0.0, 0.0, 1.0))
+    let ld = dv_to_local(ax, dn)
+    let rb = bottom_radius.to_f64()
+    let rt = top_radius.to_f64()
+    let hh = half_height.to_f64()
+    let md = max_dist.to_f64()
+    let best_t = md + 1.0
+    let best_n = dv(0.0, 1.0, 0.0)
+
+    if ray_sphere_local_f64(lo, ld, -hh, rb, md) is .Some((tb, nb)) {
+        if tb < best_t { best_t = tb; best_n = nb }
+    }
+    if ray_sphere_local_f64(lo, ld, hh, rt, md) is .Some((tt, nt)) {
+        if tt < best_t { best_t = tt; best_n = nt }
+    }
+    let dy = 2.0 * hh
+    let dr = rb - rt
+    if dy > 1e-12 && std.f64.abs(dr) < dy {
+        let sin_a = dr / dy
+        let cos_a = std.f64.sqrt(std.num.max(0.0, 1.0 - sin_a * sin_a))
+        let yb = -hh + rb * sin_a
+        let yt = hh + rt * sin_a
+        let rb0 = rb * cos_a
+        let rt0 = rt * cos_a
+        let span = yt - yb
+        if span > 1e-12 {
+            let m = (rt0 - rb0) / span
+            let r0 = rb0 - m * yb
+            if lo.y >= yb && lo.y <= yt {
+                let ry = r0 + m * lo.y
+                if lo.x * lo.x + lo.z * lo.z <= ry * ry {
+                    return .Some((0.0f32, dv_to_v3(dv_neg(dn))))
+                }
+            }
+            let rr = r0 + m * lo.y
+            let md_y = m * ld.y
+            let qa = ld.x * ld.x + ld.z * ld.z - md_y * md_y
+            let qb = lo.x * ld.x + lo.z * ld.z - rr * md_y
+            let qc = lo.x * lo.x + lo.z * lo.z - rr * rr
+            if std.f64.abs(qa) > 1e-18 {
+                let disc = qb * qb - qa * qc
+                if disc >= 0.0 && std.f64.is_finite(disc) {
+                    let s = std.f64.sqrt(disc)
+                    let ts: [f64; 2] = [(-qb - s) / qa, (-qb + s) / qa]
+                    for ti in 0..2u64 {
+                        let t = ts[ti]
+                        if t >= 0.0 && t <= md && t < best_t {
+                            let py = lo.y + t * ld.y
+                            if py >= yb && py <= yt {
+                                let pr = r0 + m * py
+                                if pr > 1e-12 {
+                                    let px = lo.x + t * ld.x
+                                    let pz = lo.z + t * ld.z
+                                    let pl = std.f64.sqrt(px * px + pz * pz)
+                                    let inv_pl = if pl > 1e-12 { 1.0 / pl } else { 0.0 }
+                                    best_t = t
+                                    best_n = dv_norm_or(dv(px * inv_pl * cos_a, sin_a, pz * inv_pl * cos_a), dv(0.0, 1.0, 0.0))
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if std.f64.abs(qb) > 1e-18 {
+                let t = -qc / (2.0 * qb)
+                if t >= 0.0 && t <= md && t < best_t {
+                    let py = lo.y + t * ld.y
+                    if py >= yb && py <= yt {
+                        let px = lo.x + t * ld.x
+                        let pz = lo.z + t * ld.z
+                        let pl = std.f64.sqrt(px * px + pz * pz)
+                        let inv_pl = if pl > 1e-12 { 1.0 / pl } else { 0.0 }
+                        best_t = t
+                        best_n = dv_norm_or(dv(px * inv_pl * cos_a, sin_a, pz * inv_pl * cos_a), dv(0.0, 1.0, 0.0))
+                    }
+                }
+            }
+        }
+    }
+    if best_t <= md {
+        let wn = dv_add(dv_scale(ax[0u64], best_n.x), dv_add(dv_scale(ax[1u64], best_n.y), dv_scale(ax[2u64], best_n.z)))
+        return .Some((best_t.to_f32(), dv_to_v3(dv_norm_or(wn, dv_neg(dn)))))
+    }
+    .None
 }
 
 priv fn valid_pos_dim(x: f32) -> bool {
