@@ -454,20 +454,25 @@ if (nebulaPath) {
   }
   const memBytesAfter31 = ne.memory.buffer.byteLength;
   assert.equal(memBytesAfter31, memBytesAfter1, `Wasm memory grew across 30 frames: ${memBytesAfter1} -> ${memBytesAfter31}`);
-  // Verify nebula_web_frame_v2 HDR skybox + bloom + AgX export when present.
+  // Verify nebula_web_frame_v2 HDR skybox + PBR maps + bloom + AgX + CAS export when present.
   if (typeof ne.nebula_web_frame_v2 === "function") {
+    const nv2v3 = nm(65536 * 36), nv2i3 = nm(196608 * 4), nv2d3 = nm(512 * 16), nv2u3 = nm(512 * 400);
+    const nv2v2 = nm(8192 * 20), nv2i2 = nm(24576 * 4), nv2d2 = nm(128 * 16), nv2td = nm(64 * 16), nv2tp = nm(4194304);
+    const nv2sd3 = nm(256 * 32), nv2d3x = nm(512 * 32), nv2inst = nm(512 * 80), nv2d2x = nm(128 * 32), nv2rt = nm(16 * 32), nv2pfx = nm(24 * 64);
     const next3d = nm(944);
     const okN2 = ne.nebula_web_frame_v2(
       st.p, inp.p, 0.016, 320, 240, 1,
-      nv3.p, 32768, ni3.p, 98304, nd3.p, 64, nu3.p, 64,
-      nv2.p, 8192, ni2.p, 24576, nd2.p, 128, ntd.p, 32, ntp.p, 262144, nhdr.p,
-      nsd3.p, 32, nd3x.p, 64, ninstb.p, 64, nd2x.p, 128, nrtd.p, 8, npfx.p, 16,
+      nv2v3.p, 65536, nv2i3.p, 196608, nv2d3.p, 512, nv2u3.p, 512,
+      nv2v2.p, 8192, nv2i2.p, 24576, nv2d2.p, 128, nv2td.p, 64, nv2tp.p, 4194304, nhdr.p,
+      nv2sd3.p, 256, nv2d3x.p, 512, nv2inst.p, 512, nv2d2x.p, 128, nv2rt.p, 16, nv2pfx.p, 24,
       nenv.p, nsky.p, nehdr.p, next3d.p,
     ) >>> 0;
     assert.equal(okN2, 1, "nebula_web_frame_v2 failed");
     const neh2 = new Uint32Array(ne.memory.buffer, nehdr.p, 16);
-    assert.ok(neh2[4] >= 4 && neh2[5] >= 4 && (neh2[6] & 1) === 1, `unexpected nebula_v2 hdr: ${Array.from(neh2).slice(0, 8)}`);
-    ne.blood_free(next3d.p, next3d.n);
+    assert.ok(neh2[4] >= 6 && neh2[5] >= 6 && (neh2[6] & 1) === 1, `unexpected nebula_v2 hdr: ${Array.from(neh2).slice(0, 8)}`);
+    const nextF = new Float32Array(ne.memory.buffer, next3d.p, 4);
+    assert.ok(nextF[0] > 0.5, `expected nebula v2 GGX PBR active (pbr_ext[0]=${nextF[0]})`);
+    for (const b of [nv2v3, nv2i3, nv2d3, nv2u3, nv2v2, nv2i2, nv2d2, nv2td, nv2tp, nv2sd3, nv2d3x, nv2inst, nv2d2x, nv2rt, nv2pfx, next3d]) ne.blood_free(b.p, b.n);
   }
   for (const b of [st, inp, nv3, ni3, nd3, nu3, nv2, ni2, nd2, ntd, ntp, nhdr, nsd3, nd3x, ninstb, nd2x, nrtd, npfx, nenv, nsky, nehdr, apcm]) ne.blood_free(b.p, b.n);
   console.log(`ok: ${nebulaPath} (${nb.length} bytes, 0 imports, st=${stBytes}B, gpu=${nv3C}v3/${nd3C}d3/${nu3C}u3/${nv2C}v2/${nd2C}d2/${ntexC}tex/${rtCount}rt/${d3xCount}d3x/${d2xCount}d2x, audio_peak=${apeak.toFixed(3)}, stable30=ok)`);
@@ -650,7 +655,9 @@ if (terraPath) {
     const v2eh = new Uint32Array(te.memory.buffer, tehdr.p, 16);
     const v2RtC = v2eh[4], v2PfxC = v2eh[5];
     assert.ok((v2eh[6] & 1) === 1, `expected terra v2 skybox enabled, got ${v2eh[6]}`);
-    assert.ok(v2RtC >= 1 && v2PfxC >= 1, `expected terra v2 HDR RT + PostFX, got rts=${v2RtC} pfxs=${v2PfxC}`);
+    assert.ok(v2RtC >= 7 && v2PfxC >= 7, `expected terra v2 HDR RT + PostFX, got rts=${v2RtC} pfxs=${v2PfxC}`);
+    const t2extF = new Float32Array(te.memory.buffer, v2ext3d.p, 4);
+    assert.ok(t2extF[0] > 0.5, `expected terra v2 GGX PBR active (pbr_ext[0]=${t2extF[0]})`);
     assert.equal(runTerraV2(1), 1, "terra_web_frame_v2 inspector failed");
     assert.equal(runTerraV2(2), 1, "terra_web_frame_v2 shockwave failed");
     terraV2Tag = `, v2=${v2RtC}rt/${v2PfxC}pfx`;
