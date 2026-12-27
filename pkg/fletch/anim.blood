@@ -304,6 +304,64 @@ pub fn skin_mesh_into(
     }
 }
 
+/// Zero-allocation linear-blend skinning for per-vertex tangent vectors (`xyz` + handedness `w = ±1`).
+pub fn skin_tangents_into(
+    base_tangents: [math.Vec4],
+    skin: view SkinWeights,
+    skin_mats: [math.Mat4],
+    mut dst_tangents: [math.Vec4],
+) {
+    let joints: [[u16; 4]] = skin.joints
+    let weights: [[f32; 4]] = skin.weights
+    let vcount = std.num.min(base_tangents.len(), dst_tangents.len())
+    let scount = std.num.min(joints.len(), weights.len())
+    let mcount = skin_mats.len()
+    for i in 0..vcount {
+        let bt = base_tangents[i]
+        if i >= scount || mcount == 0u64 {
+            dst_tangents[i] = bt
+            continue
+        }
+        let j = joints[i]
+        let w = weights[i]
+        let w0 = if j[0].to_u64() < mcount && std.f32.is_finite(w[0]) && w[0] > 0.0f32 { w[0] } else { 0.0f32 }
+        let w1 = if j[1].to_u64() < mcount && std.f32.is_finite(w[1]) && w[1] > 0.0f32 { w[1] } else { 0.0f32 }
+        let w2 = if j[2].to_u64() < mcount && std.f32.is_finite(w[2]) && w[2] > 0.0f32 { w[2] } else { 0.0f32 }
+        let w3 = if j[3].to_u64() < mcount && std.f32.is_finite(w[3]) && w[3] > 0.0f32 { w[3] } else { 0.0f32 }
+        let wf: [f32; 4] = [w0, w1, w2, w3]
+        let wsum = w0 + w1 + w2 + w3
+        if !std.f32.is_finite(wsum) || wsum <= 1e-6f32 {
+            dst_tangents[i] = bt
+            continue
+        }
+        let inv_w = 1.0f32 / wsum
+        let tv = math.Vec3.new(bt.x, bt.y, bt.z)
+        let tx: f32 = 0.0f32
+        let ty: f32 = 0.0f32
+        let tz: f32 = 0.0f32
+        for k in 0..4u64 {
+            let wk = wf[k] * inv_w
+            if wk <= 1e-6f32 { continue }
+            let ji = j[k].to_u64()
+            if ji >= mcount { continue }
+            let tt = skin_mats[ji].transform_vector3(tv)
+            if tt.is_finite() {
+                tx = tx + tt.x * wk
+                ty = ty + tt.y * wk
+                tz = tz + tt.z * wk
+            }
+        }
+        let out_t = math.Vec3.new(tx, ty, tz)
+        let hw = if std.f32.is_finite(bt.w) && bt.w < 0.0f32 { -1.0f32 } else { 1.0f32 }
+        if out_t.is_finite() && out_t.length_sq() > 1e-8f32 {
+            let tu = out_t.normalize_or_zero()
+            dst_tangents[i] = math.Vec4.new(tu.x, tu.y, tu.z, hw)
+        } else {
+            dst_tangents[i] = math.Vec4.new(1.0f32, 0.0f32, 0.0f32, hw)
+        }
+    }
+}
+
 /// Standalone entry point proved zero-overflow / loop-clean via `blood profile fletch.skin_mesh_hot_bench --prove`.
 priv fn skin_mesh_hot_bench() -> u64 {
     let base_verts: Vec<Vertex3D> = []

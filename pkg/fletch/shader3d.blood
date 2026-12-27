@@ -343,6 +343,7 @@ pub struct Shader3DProg {
     displace_world_nrm_idx: u32
     shade_idx: u32
     uses_derivatives: bool
+    uses_tangent: bool
 }
 
 priv fn s3d_type_from_name(name: str) -> u8 {
@@ -1029,6 +1030,14 @@ priv fn infer_expr_ty(mut prog: Shader3DProg, vars: [S3dTypeVar], eid: u32, dept
             let ct = s3d_type_from_name(nm)
             if ct != S3D_T_UNKNOWN { ty = ct }
             else if nm == "sample_albedo" || nm == "sample_aux" || nm == "sample_aux_lod" || nm == "varying_0" || nm == "varying_1" || nm == "v_aux0" || nm == "v_aux1" { ty = S3D_T_VEC4F }
+            else if nm == "vertex_tangent" {
+                prog.uses_tangent = true
+                ty = S3D_T_VEC4F
+            }
+            else if nm == "tangent_to_world" {
+                prog.uses_tangent = true
+                ty = S3D_T_VEC3F
+            }
             else if nm == "set_varying_0" || nm == "set_varying_1" { ty = S3D_T_VOID }
             else if nm == "sample_shadow" || nm == "sample_scene_depth" || nm == "dot" || nm == "length" || nm == "distance" { ty = S3D_T_FLOAT }
             else if nm == "screen_uv" { ty = S3D_T_VEC2F }
@@ -1283,6 +1292,7 @@ pub fn parse_shader_3d_wgsl(source: str) -> Shader3DProg fails { ShaderError } {
         displace_world_nrm_idx,
         shade_idx,
         uses_derivatives: false,
+        uses_tangent: false,
     }
     // Infer types for constants and all function bodies.
     let empty_vars: Vec<S3dTypeVar> = []
@@ -1374,6 +1384,18 @@ priv fn s3d_emit_normal_helper(tgt: u8) -> str {
     }
 }
 
+priv fn s3d_emit_tangent_helpers(tgt: u8) -> str {
+    if tgt == S3D_TGT_MSL {
+        "static inline float4 f3d_fallback_tang(float3 n) {\n  float nl = length(n); float3 un = (nl > 1e-8f) ? (n / nl) : float3(0.0f, 1.0f, 0.0f);\n  float3 ra = (fabs(un.x) < 0.9f) ? float3(1.0f, 0.0f, 0.0f) : float3(0.0f, 0.0f, 1.0f);\n  float3 t = ra - un * dot(un, ra); float tl = length(t); return float4((tl > 1e-8f) ? (t / tl) : float3(1.0f, 0.0f, 0.0f), 1.0f);\n}\nstatic inline float4 f3d_transform_tangent(float4x4 m, float4 t, float3 wn) {\n  float3 m0 = m[0].xyz; float3 m1 = m[1].xyz; float3 m2 = m[2].xyz;\n  float det = dot(m0, cross(m1, m2)); float3 tr = m0 * t.x + m1 * t.y + m2 * t.z;\n  float nl = length(wn); float3 n = (nl > 1e-8f) ? (wn / nl) : float3(0.0f, 1.0f, 0.0f);\n  float3 o = tr - n * dot(n, tr); float ol = length(o);\n  if (ol <= 1e-8f) return f3d_fallback_tang(n);\n  return float4(o / ol, ((t.w < 0.0f) ? -1.0f : 1.0f) * ((det < 0.0f) ? -1.0f : 1.0f));\n}\nstatic inline float3 f3d_tangent_to_world(float3 wn, float4 wt, float3 ts_n) {\n  float nl = length(wn); float3 n = (nl > 1e-8f) ? (wn / nl) : float3(0.0f, 1.0f, 0.0f);\n  float3 o = wt.xyz - n * dot(n, wt.xyz); float ol = length(o);\n  float3 t = (ol > 1e-8f) ? (o / ol) : f3d_fallback_tang(n).xyz;\n  float3 b = cross(n, t) * ((wt.w < 0.0f) ? -1.0f : 1.0f);\n  float3 r = t * ts_n.x + b * ts_n.y + n * ts_n.z; float rl = length(r);\n  return (rl > 1e-8f) ? (r / rl) : n;\n}\n"
+    } else if tgt == S3D_TGT_HLSL50 {
+        "float4 f3d_fallback_tang(float3 n) {\n  float nl = length(n); float3 un = (nl > 1e-8) ? (n / nl) : float3(0.0, 1.0, 0.0);\n  float3 ra = (abs(un.x) < 0.9) ? float3(1.0, 0.0, 0.0) : float3(0.0, 0.0, 1.0);\n  float3 t = ra - un * dot(un, ra); float tl = length(t); return float4((tl > 1e-8) ? (t / tl) : float3(1.0, 0.0, 0.0), 1.0);\n}\nfloat4 f3d_transform_tangent(column_major float4x4 m, float4 t, float3 wn) {\n  float4x4 mt = transpose(m); float3 m0 = mt[0].xyz; float3 m1 = mt[1].xyz; float3 m2 = mt[2].xyz;\n  float det = dot(m0, cross(m1, m2)); float3 tr = m0 * t.x + m1 * t.y + m2 * t.z;\n  float nl = length(wn); float3 n = (nl > 1e-8) ? (wn / nl) : float3(0.0, 1.0, 0.0);\n  float3 o = tr - n * dot(n, tr); float ol = length(o);\n  if (ol <= 1e-8) return f3d_fallback_tang(n);\n  return float4(o / ol, ((t.w < 0.0) ? -1.0 : 1.0) * ((det < 0.0) ? -1.0 : 1.0));\n}\nfloat3 f3d_tangent_to_world(float3 wn, float4 wt, float3 ts_n) {\n  float nl = length(wn); float3 n = (nl > 1e-8) ? (wn / nl) : float3(0.0, 1.0, 0.0);\n  float3 o = wt.xyz - n * dot(n, wt.xyz); float ol = length(o);\n  float3 t = (ol > 1e-8) ? (o / ol) : f3d_fallback_tang(n).xyz;\n  float3 b = cross(n, t) * ((wt.w < 0.0) ? -1.0 : 1.0);\n  float3 r = t * ts_n.x + b * ts_n.y + n * ts_n.z; float rl = length(r);\n  return (rl > 1e-8) ? (r / rl) : n;\n}\n"
+    } else if tgt == S3D_TGT_WGSL {
+        "fn f3d_fallback_tang(n: vec3f) -> vec4f {\n  let nl = length(n); let un = select(vec3f(0.0, 1.0, 0.0), n / nl, nl > 1e-8);\n  let ra = select(vec3f(0.0, 0.0, 1.0), vec3f(1.0, 0.0, 0.0), abs(un.x) < 0.9);\n  let t = ra - un * dot(un, ra); let tl = length(t); return vec4f(select(vec3f(1.0, 0.0, 0.0), t / tl, tl > 1e-8), 1.0);\n}\nfn f3d_transform_tangent(m: mat4x4f, t: vec4f, wn: vec3f) -> vec4f {\n  let m0 = m[0].xyz; let m1 = m[1].xyz; let m2 = m[2].xyz;\n  let det = dot(m0, cross(m1, m2)); let tr = m0 * t.x + m1 * t.y + m2 * t.z;\n  let nl = length(wn); let n = select(vec3f(0.0, 1.0, 0.0), wn / nl, nl > 1e-8);\n  let o = tr - n * dot(n, tr); let ol = length(o);\n  let w = select(1.0, -1.0, t.w < 0.0) * select(1.0, -1.0, det < 0.0);\n  return select(f3d_fallback_tang(n), vec4f(o / ol, w), ol > 1e-8);\n}\nfn f3d_tangent_to_world(wn: vec3f, wt: vec4f, ts_n: vec3f) -> vec3f {\n  let nl = length(wn); let n = select(vec3f(0.0, 1.0, 0.0), wn / nl, nl > 1e-8);\n  let o = wt.xyz - n * dot(n, wt.xyz); let ol = length(o);\n  let t = select(f3d_fallback_tang(n).xyz, o / ol, ol > 1e-8);\n  let b = cross(n, t) * select(1.0, -1.0, wt.w < 0.0);\n  let r = t * ts_n.x + b * ts_n.y + n * ts_n.z; let rl = length(r);\n  return select(n, r / rl, rl > 1e-8);\n}\n"
+    } else {
+        "vec4 f3d_fallback_tang(vec3 n) {\n  float nl = length(n); vec3 un = (nl > 1e-8) ? (n / nl) : vec3(0.0, 1.0, 0.0);\n  vec3 ra = (abs(un.x) < 0.9) ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 0.0, 1.0);\n  vec3 t = ra - un * dot(un, ra); float tl = length(t); return vec4((tl > 1e-8) ? (t / tl) : vec3(1.0, 0.0, 0.0), 1.0);\n}\nvec4 f3d_transform_tangent(mat4 m, vec4 t, vec3 wn) {\n  vec3 m0 = m[0].xyz; vec3 m1 = m[1].xyz; vec3 m2 = m[2].xyz;\n  float det = dot(m0, cross(m1, m2)); vec3 tr = m0 * t.x + m1 * t.y + m2 * t.z;\n  float nl = length(wn); vec3 n = (nl > 1e-8) ? (wn / nl) : vec3(0.0, 1.0, 0.0);\n  vec3 o = tr - n * dot(n, tr); float ol = length(o);\n  if (ol <= 1e-8) return f3d_fallback_tang(n);\n  return vec4(o / ol, ((t.w < 0.0) ? -1.0 : 1.0) * ((det < 0.0) ? -1.0 : 1.0));\n}\nvec3 f3d_tangent_to_world(vec3 wn, vec4 wt, vec3 ts_n) {\n  float nl = length(wn); vec3 n = (nl > 1e-8) ? (wn / nl) : vec3(0.0, 1.0, 0.0);\n  vec3 o = wt.xyz - n * dot(n, wt.xyz); float ol = length(o);\n  vec3 t = (ol > 1e-8) ? (o / ol) : f3d_fallback_tang(n).xyz;\n  vec3 b = cross(n, t) * ((wt.w < 0.0) ? -1.0 : 1.0);\n  vec3 r = t * ts_n.x + b * ts_n.y + n * ts_n.z; float rl = length(r);\n  return (rl > 1e-8) ? (r / rl) : n;\n}\n"
+    }
+}
+
 priv fn s3d_emit_lit(raw: str, ty: u8, tgt: u8) -> str {
     if ty == S3D_T_BOOL { return raw.clone() }
     let s = raw.clone()
@@ -1458,12 +1480,14 @@ priv fn s3d_is_entrypoint_name(nm: str) -> bool {
     nm == "displace" || nm == "displace_normal" || nm == "displace_world" || nm == "displace_world_normal" || nm == "shade_3d"
 }
 
-priv fn s3d_msl_vs_extra_params() -> str {
-    "constant C3dScene &u3d, constant C3dParams &params, texture2d<float> _aux0, sampler _aux0_s, texture2d<float> _aux1, sampler _aux1_s, texture2d<float> _aux2, sampler _aux2_s, texture2d<float> _aux3, sampler _aux3_s, texture2d<float> _aux4, sampler _aux4_s, texture2d<float> _aux5, sampler _aux5_s, texture2d<float> _aux6, sampler _aux6_s, texture2d<float> _aux7, sampler _aux7_s, float4x4 _inst_model, uint _iid, float3 _lpos, float3 _lnrm, thread float4 &_v_aux0, thread float4 &_v_aux1"
+priv fn s3d_msl_vs_extra_params(uses_tangent: bool) -> str {
+    let base = "constant C3dScene &u3d, constant C3dParams &params, texture2d<float> _aux0, sampler _aux0_s, texture2d<float> _aux1, sampler _aux1_s, texture2d<float> _aux2, sampler _aux2_s, texture2d<float> _aux3, sampler _aux3_s, texture2d<float> _aux4, sampler _aux4_s, texture2d<float> _aux5, sampler _aux5_s, texture2d<float> _aux6, sampler _aux6_s, texture2d<float> _aux7, sampler _aux7_s, float4x4 _inst_model, uint _iid, float3 _lpos, float3 _lnrm, thread float4 &_v_aux0, thread float4 &_v_aux1"
+    if uses_tangent { "${base}, float4 _ltang" } else { base }
 }
 
-priv fn s3d_msl_fs_extra_params() -> str {
-    "constant C3dScene &u3d, constant C3dParams &params, constant C3dEnv &env3d, constant C3dExt &ext3d, texture2d<float> _alb_tex, sampler _alb_samp, texture2d<float> _aux0, sampler _aux0_s, texture2d<float> _aux1, sampler _aux1_s, texture2d<float> _aux2, sampler _aux2_s, texture2d<float> _aux3, sampler _aux3_s, texture2d<float> _aux4, sampler _aux4_s, texture2d<float> _aux5, sampler _aux5_s, texture2d<float> _aux6, sampler _aux6_s, texture2d<float> _aux7, sampler _aux7_s, depth2d<float> _shadow_tex, depth2d<float> _sdepth_tex, float2 _screen_uv, float4 _v_aux0, float4 _v_aux1"
+priv fn s3d_msl_fs_extra_params(uses_tangent: bool) -> str {
+    let base = "constant C3dScene &u3d, constant C3dParams &params, constant C3dEnv &env3d, constant C3dExt &ext3d, texture2d<float> _alb_tex, sampler _alb_samp, texture2d<float> _aux0, sampler _aux0_s, texture2d<float> _aux1, sampler _aux1_s, texture2d<float> _aux2, sampler _aux2_s, texture2d<float> _aux3, sampler _aux3_s, texture2d<float> _aux4, sampler _aux4_s, texture2d<float> _aux5, sampler _aux5_s, texture2d<float> _aux6, sampler _aux6_s, texture2d<float> _aux7, sampler _aux7_s, depth2d<float> _shadow_tex, depth2d<float> _sdepth_tex, float2 _screen_uv, float4 _v_aux0, float4 _v_aux1"
+    if uses_tangent { "${base}, float3 _wnrm, float4 _wtang" } else { base }
 }
 
 priv fn s3d_msl_aux_args() -> str {
@@ -1683,6 +1707,15 @@ priv fn s3d_emit_expr(prog: view Shader3DProg, eid: u32, tgt: u8, is_fs: bool, d
             if nm == "varying_1" || nm == "v_aux1" {
                 return if tgt == S3D_TGT_MSL { "_v_aux1" } else { "g_f3d_vaux1" }
             }
+            if nm == "vertex_tangent" {
+                if tgt == S3D_TGT_MSL { return if is_fs { "_wtang" } else { "_ltang" } }
+                return if is_fs { "g_f3d_wtang" } else { "g_f3d_ltang" }
+            }
+            if nm == "tangent_to_world" && argv.len() >= 1u64 {
+                if !is_fs { return argv[0u64].clone() }
+                if tgt == S3D_TGT_MSL { return "f3d_tangent_to_world(_wnrm, _wtang, ${argv[0u64]})" }
+                return "f3d_tangent_to_world(g_f3d_wnrm, g_f3d_wtang, ${argv[0u64]})"
+            }
             if nm == "dFdx" || nm == "dpdx" || nm == "dFdy" || nm == "dpdy" || nm == "fwidth" {
                 if !is_fs { return s3d_splat(e.ty, "0.0", tgt) }
                 if nm == "dFdy" || nm == "dpdy" {
@@ -1775,10 +1808,12 @@ priv fn s3d_emit_expr(prog: view Shader3DProg, eid: u32, tgt: u8, is_fs: bool, d
                 if prog.funcs[fi].name_idx == e.a { break true }
             } else { false }
             if is_user && tgt == S3D_TGT_MSL {
+                let t_fs = if prog.uses_tangent { ", _wnrm, _wtang" } else { "" }
+                let t_vs = if prog.uses_tangent { ", _ltang" } else { "" }
                 let extra = if is_fs {
-                    "u3d, params, env3d, ext3d, _alb_tex, _alb_samp, ${s3d_msl_aux_args()}, _shadow_tex, _sdepth_tex, _screen_uv, _v_aux0, _v_aux1"
+                    "u3d, params, env3d, ext3d, _alb_tex, _alb_samp, ${s3d_msl_aux_args()}, _shadow_tex, _sdepth_tex, _screen_uv, _v_aux0, _v_aux1${t_fs}"
                 } else {
-                    "u3d, params, ${s3d_msl_aux_args()}, _inst_model, _iid, _lpos, _lnrm, _v_aux0, _v_aux1"
+                    "u3d, params, ${s3d_msl_aux_args()}, _inst_model, _iid, _lpos, _lnrm, _v_aux0, _v_aux1${t_vs}"
                 }
                 if join.len() > 0u64 { return "${nm}(${join}, ${extra})" }
                 return "${nm}(${extra})"
@@ -2036,7 +2071,7 @@ priv fn s3d_emit_func_sig(prog: view Shader3DProg, fi: u64, tgt: u8, is_fs: bool
     if tgt == S3D_TGT_WGSL {
         if f.ret_ty == S3D_T_VOID { "fn ${emit_nm}(${ps})" } else { "fn ${emit_nm}(${ps}) -> ${ret}" }
     } else if tgt == S3D_TGT_MSL {
-        let extra = if is_fs { s3d_msl_fs_extra_params() } else { s3d_msl_vs_extra_params() }
+        let extra = if is_fs { s3d_msl_fs_extra_params(prog.uses_tangent) } else { s3d_msl_vs_extra_params(prog.uses_tangent) }
         let full_p = if ps.len() > 0u64 { "${ps}, ${extra}" } else { extra }
         "static inline ${ret} ${emit_nm}(${full_p})"
     } else {
@@ -2210,7 +2245,8 @@ priv fn s3d_emit_common_pbr_helpers(tgt: u8) -> str {
 /// Emits complete MSL 3.x source for custom 3D vertex/fragment pipelines on macOS & iOS Metal.
 pub fn emit_msl_3d(prog: view Shader3DProg) -> str {
     let aux_args = s3d_msl_aux_args()
-    let vs_extra = "u3d, params, ${aux_args}, _inst_model, _iid, _lpos, _lnrm, _v_aux0, _v_aux1"
+    let t_vs_arg = if prog.uses_tangent { ", _ltang" } else { "" }
+    let vs_extra = "u3d, params, ${aux_args}, _inst_model, _iid, _lpos, _lnrm, _v_aux0, _v_aux1${t_vs_arg}"
     let disp_call = if prog.displace_idx != S3D_NONE { "displace(lp, ln, uv, vcol, ${vs_extra})" } else { "lp" }
     let disp_n_call = if prog.displace_nrm_idx != S3D_NONE { "displace_normal(lp, ln, uv, vcol, ${vs_extra})" } else { "ln" }
     let disp_w_call = if prog.displace_world_idx != S3D_NONE { "displace_world(wp.xyz, wn, uv, vcol, ${vs_extra})" } else { "wp.xyz" }
@@ -2222,9 +2258,10 @@ pub fn emit_msl_3d(prog: view Shader3DProg) -> str {
     out.push("struct C3dEnv {\n  float4x4 light_vp;\n  float4 shadow_params, sky_zenith, sky_horizon, sky_ground, sun_dir_ibl;\n};\n")
     out.push("struct C3dExt {\n  float4 pbr_ext, sss_color_wrap, fog_color_mode, fog_params, fog_height;\n  float4x4 light_vp1;\n  float4 csm_params, extra_meta;\n  float4 extra_lights[48];\n};\n")
     out.push("struct C3dParams {\n${s3d_emit_params_struct(prog, S3D_TGT_MSL)}};\n")
-    out.push("struct C3dVary { float4 position [[position]]; float3 wpos; float3 wnrm; float2 uv; float4 color; float4 v_aux0; float4 v_aux1; };\n")
+    out.push("struct C3dVary { float4 position [[position]]; float3 wpos; float3 wnrm; float2 uv; float4 color; float4 v_aux0; float4 v_aux1;${if prog.uses_tangent { " float4 wtang;" } else { "" }} };\n")
     out.push(s3d_emit_mod_helpers(S3D_TGT_MSL))
     out.push(s3d_emit_normal_helper(S3D_TGT_MSL))
+    if prog.uses_tangent { out.push(s3d_emit_tangent_helpers(S3D_TGT_MSL)) }
     out.push("static inline float4 f3d_sample_aux_lod(int slot, float2 uv, float lod, texture2d<float> a0, sampler s0, texture2d<float> a1, sampler s1, texture2d<float> a2, sampler s2, texture2d<float> a3, sampler s3, texture2d<float> a4, sampler s4, texture2d<float> a5, sampler s5, texture2d<float> a6, sampler s6, texture2d<float> a7, sampler s7) {\n")
     out.push("  if (slot == 1) return a1.sample(s1, uv, level(lod));\n  if (slot == 2) return a2.sample(s2, uv, level(lod));\n  if (slot == 3) return a3.sample(s3, uv, level(lod));\n  if (slot == 4) return a4.sample(s4, uv, level(lod));\n  if (slot == 5) return a5.sample(s5, uv, level(lod));\n  if (slot == 6) return a6.sample(s6, uv, level(lod));\n  if (slot == 7) return a7.sample(s7, uv, level(lod));\n  return a0.sample(s0, uv, level(lod));\n}\n")
     out.push("static inline float4 f3d_sample_aux(int slot, float2 uv, texture2d<float> a0, sampler s0, texture2d<float> a1, sampler s1, texture2d<float> a2, sampler s2, texture2d<float> a3, sampler s3, texture2d<float> a4, sampler s4, texture2d<float> a5, sampler s5, texture2d<float> a6, sampler s6, texture2d<float> a7, sampler s7) {\n")
@@ -2313,17 +2350,21 @@ pub fn emit_msl_3d(prog: view Shader3DProg) -> str {
     out.push(s3d_emit_consts(prog, S3D_TGT_MSL))
     out.push(s3d_emit_funcs_for_stage(prog, S3D_TGT_MSL, false))
     let vs_aux = "texture2d<float> _aux0 [[texture(0)]], texture2d<float> _aux1 [[texture(1)]], texture2d<float> _aux2 [[texture(2)]], texture2d<float> _aux3 [[texture(3)]], texture2d<float> _aux4 [[texture(4)]], texture2d<float> _aux5 [[texture(5)]], texture2d<float> _aux6 [[texture(6)]], texture2d<float> _aux7 [[texture(7)]], sampler _aux0_s [[sampler(0)]], sampler _aux1_s [[sampler(1)]], sampler _aux2_s [[sampler(2)]], sampler _aux3_s [[sampler(3)]], sampler _aux4_s [[sampler(4)]], sampler _aux5_s [[sampler(5)]], sampler _aux6_s [[sampler(6)]], sampler _aux7_s [[sampler(7)]]"
-    out.push("vertex C3dVary fletch_vs_c3d(uint vid [[vertex_id]], device const C3dVert *verts [[buffer(0)]], constant C3dScene &u3d [[buffer(1)]], constant C3dParams &params [[buffer(3)]], ${vs_aux}) {\n")
-    out.push("  C3dVert v = verts[vid]; float3 lp = float3(v.px, v.py, v.pz); float3 ln = float3(v.nx, v.ny, v.nz); float3 _lpos = lp; float3 _lnrm = ln;\n")
+    let msl_t_param = if prog.uses_tangent { ", device const float4 *_tangs [[buffer(4)]]" } else { "" }
+    let msl_t_decl = if prog.uses_tangent { "  float4 _ltang = _tangs[vid];\n" } else { "" }
+    let msl_t_out = if prog.uses_tangent { " o.wtang = f3d_transform_tangent(_inst_model, _ltang, wn);" } else { "" }
+    let msl_t_fs_arg = if prog.uses_tangent { ", in.wnrm, in.wtang" } else { "" }
+    out.push("vertex C3dVary fletch_vs_c3d(uint vid [[vertex_id]], device const C3dVert *verts [[buffer(0)]], constant C3dScene &u3d [[buffer(1)]], constant C3dParams &params [[buffer(3)]]${msl_t_param}, ${vs_aux}) {\n")
+    out.push("  C3dVert v = verts[vid]; float3 lp = float3(v.px, v.py, v.pz); float3 ln = float3(v.nx, v.ny, v.nz); float3 _lpos = lp; float3 _lnrm = ln;\n${msl_t_decl}")
     out.push("  float2 uv = float2(v.u, v.v); float4 vcol = float4(v.r, v.g, v.b, v.a) * (1.0f / 255.0f);\n")
     out.push("  float4x4 _inst_model = u3d.model; uint _iid = 0u; float4 _v_aux0 = float4(0.0f); float4 _v_aux1 = float4(0.0f);\n")
     out.push("  float3 dp = ${disp_call}; float3 dn = ${disp_n_call};\n")
     out.push("  float4 wp = _inst_model * float4(dp, 1.0f);\n")
     out.push("  float3 wn = f3d_transform_normal(_inst_model, dn);\n")
     out.push("  float3 wp3 = ${disp_w_call}; wp = float4(wp3, 1.0f); float3 wn2 = ${disp_wn_call}; float wnl = length(wn2); wn = (wnl > 1e-8f) ? (wn2 / wnl) : wn;\n")
-    out.push("  C3dVary o; o.position = u3d.vp * wp; o.wpos = wp.xyz; o.wnrm = wn; o.uv = uv; o.color = vcol; o.v_aux0 = _v_aux0; o.v_aux1 = _v_aux1; return o;\n}\n")
-    out.push("vertex C3dVary fletch_vs_c3d_inst(uint vid [[vertex_id]], uint iid [[instance_id]], device const C3dVert *verts [[buffer(0)]], constant C3dScene &u3d [[buffer(1)]], device const C3dInst *insts [[buffer(2)]], constant C3dParams &params [[buffer(3)]], ${vs_aux}) {\n")
-    out.push("  C3dVert v = verts[vid]; C3dInst ins = insts[iid]; float3 lp = float3(v.px, v.py, v.pz); float3 ln = float3(v.nx, v.ny, v.nz); float3 _lpos = lp; float3 _lnrm = ln;\n")
+    out.push("  C3dVary o; o.position = u3d.vp * wp; o.wpos = wp.xyz; o.wnrm = wn; o.uv = uv; o.color = vcol; o.v_aux0 = _v_aux0; o.v_aux1 = _v_aux1;${msl_t_out} return o;\n}\n")
+    out.push("vertex C3dVary fletch_vs_c3d_inst(uint vid [[vertex_id]], uint iid [[instance_id]], device const C3dVert *verts [[buffer(0)]], constant C3dScene &u3d [[buffer(1)]], device const C3dInst *insts [[buffer(2)]], constant C3dParams &params [[buffer(3)]]${msl_t_param}, ${vs_aux}) {\n")
+    out.push("  C3dVert v = verts[vid]; C3dInst ins = insts[iid]; float3 lp = float3(v.px, v.py, v.pz); float3 ln = float3(v.nx, v.ny, v.nz); float3 _lpos = lp; float3 _lnrm = ln;\n${msl_t_decl}")
     out.push("  float2 uv = float2(v.u, v.v); float4 vcol = float4(v.r, v.g, v.b, v.a) * (1.0f / 255.0f) * ins.tint;\n")
     out.push("  float4x4 _inst_model = float4x4(float4(ins.model[0], ins.model[1], ins.model[2], ins.model[3]), float4(ins.model[4], ins.model[5], ins.model[6], ins.model[7]), float4(ins.model[8], ins.model[9], ins.model[10], ins.model[11]), float4(ins.model[12], ins.model[13], ins.model[14], ins.model[15]));\n")
     out.push("  uint _iid = iid; float4 _v_aux0 = float4(0.0f); float4 _v_aux1 = float4(0.0f);\n")
@@ -2331,16 +2372,16 @@ pub fn emit_msl_3d(prog: view Shader3DProg) -> str {
     out.push("  float4 wp = _inst_model * float4(dp, 1.0f);\n")
     out.push("  float3 wn = f3d_transform_normal(_inst_model, dn);\n")
     out.push("  float3 wp3 = ${disp_w_call}; wp = float4(wp3, 1.0f); float3 wn2 = ${disp_wn_call}; float wnl = length(wn2); wn = (wnl > 1e-8f) ? (wn2 / wnl) : wn;\n")
-    out.push("  C3dVary o; o.position = u3d.vp * wp; o.wpos = wp.xyz; o.wnrm = wn; o.uv = uv; o.color = vcol; o.v_aux0 = _v_aux0; o.v_aux1 = _v_aux1; return o;\n}\n")
-    out.push("vertex float4 fletch_vs_c3d_shadow(uint vid [[vertex_id]], device const C3dVert *verts [[buffer(0)]], constant C3dScene &u3d [[buffer(1)]], constant C3dParams &params [[buffer(3)]], ${vs_aux}) {\n")
-    out.push("  C3dVert v = verts[vid]; float3 lp = float3(v.px, v.py, v.pz); float3 ln = float3(v.nx, v.ny, v.nz); float3 _lpos = lp; float3 _lnrm = ln;\n")
+    out.push("  C3dVary o; o.position = u3d.vp * wp; o.wpos = wp.xyz; o.wnrm = wn; o.uv = uv; o.color = vcol; o.v_aux0 = _v_aux0; o.v_aux1 = _v_aux1;${msl_t_out} return o;\n}\n")
+    out.push("vertex float4 fletch_vs_c3d_shadow(uint vid [[vertex_id]], device const C3dVert *verts [[buffer(0)]], constant C3dScene &u3d [[buffer(1)]], constant C3dParams &params [[buffer(3)]]${msl_t_param}, ${vs_aux}) {\n")
+    out.push("  C3dVert v = verts[vid]; float3 lp = float3(v.px, v.py, v.pz); float3 ln = float3(v.nx, v.ny, v.nz); float3 _lpos = lp; float3 _lnrm = ln;\n${msl_t_decl}")
     out.push("  float2 uv = float2(v.u, v.v); float4 vcol = float4(v.r, v.g, v.b, v.a) * (1.0f / 255.0f);\n")
     out.push("  float4x4 _inst_model = u3d.model; uint _iid = 0u; float4 _v_aux0 = float4(0.0f); float4 _v_aux1 = float4(0.0f);\n")
     out.push("  float3 dp = ${disp_call}; float3 dn = ${disp_n_call}; float4 wp = _inst_model * float4(dp, 1.0f);\n")
     out.push("  float3 wn = f3d_transform_normal(_inst_model, dn);\n")
     out.push("  float3 wp3 = ${disp_w_call}; return u3d.vp * float4(wp3, 1.0f);\n}\n")
-    out.push("vertex float4 fletch_vs_c3d_shadow_inst(uint vid [[vertex_id]], uint iid [[instance_id]], device const C3dVert *verts [[buffer(0)]], constant C3dScene &u3d [[buffer(1)]], device const C3dInst *insts [[buffer(2)]], constant C3dParams &params [[buffer(3)]], ${vs_aux}) {\n")
-    out.push("  C3dVert v = verts[vid]; C3dInst ins = insts[iid]; float3 lp = float3(v.px, v.py, v.pz); float3 ln = float3(v.nx, v.ny, v.nz); float3 _lpos = lp; float3 _lnrm = ln;\n")
+    out.push("vertex float4 fletch_vs_c3d_shadow_inst(uint vid [[vertex_id]], uint iid [[instance_id]], device const C3dVert *verts [[buffer(0)]], constant C3dScene &u3d [[buffer(1)]], device const C3dInst *insts [[buffer(2)]], constant C3dParams &params [[buffer(3)]]${msl_t_param}, ${vs_aux}) {\n")
+    out.push("  C3dVert v = verts[vid]; C3dInst ins = insts[iid]; float3 lp = float3(v.px, v.py, v.pz); float3 ln = float3(v.nx, v.ny, v.nz); float3 _lpos = lp; float3 _lnrm = ln;\n${msl_t_decl}")
     out.push("  float2 uv = float2(v.u, v.v); float4 vcol = float4(v.r, v.g, v.b, v.a) * (1.0f / 255.0f) * ins.tint;\n")
     out.push("  float4x4 _inst_model = float4x4(float4(ins.model[0], ins.model[1], ins.model[2], ins.model[3]), float4(ins.model[4], ins.model[5], ins.model[6], ins.model[7]), float4(ins.model[8], ins.model[9], ins.model[10], ins.model[11]), float4(ins.model[12], ins.model[13], ins.model[14], ins.model[15]));\n")
     out.push("  uint _iid = iid; float4 _v_aux0 = float4(0.0f); float4 _v_aux1 = float4(0.0f);\n")
@@ -2351,7 +2392,7 @@ pub fn emit_msl_3d(prog: view Shader3DProg) -> str {
     out.push("fragment float4 fletch_fs_c3d(C3dVary in [[stage_in]], constant C3dScene &u3d [[buffer(0)]], constant C3dParams &params [[buffer(1)]], constant C3dEnv &env3d [[buffer(2)]], constant C3dExt &ext3d [[buffer(3)]], texture2d<float> _alb_tex [[texture(0)]], depth2d<float> _shadow_tex [[texture(1)]], texture2d<float> _aux0 [[texture(2)]], texture2d<float> _aux1 [[texture(3)]], texture2d<float> _aux2 [[texture(4)]], texture2d<float> _aux3 [[texture(5)]], texture2d<float> _aux4 [[texture(6)]], texture2d<float> _aux5 [[texture(7)]], texture2d<float> _aux6 [[texture(8)]], texture2d<float> _aux7 [[texture(9)]], depth2d<float> _sdepth_tex [[texture(10)]], sampler _alb_samp [[sampler(0)]], sampler _aux0_s [[sampler(1)]], sampler _aux1_s [[sampler(2)]], sampler _aux2_s [[sampler(3)]], sampler _aux3_s [[sampler(4)]], sampler _aux4_s [[sampler(5)]], sampler _aux5_s [[sampler(6)]], sampler _aux6_s [[sampler(7)]], sampler _aux7_s [[sampler(8)]]) {\n")
     out.push("  float2 _vp_sz = (ext3d.extra_meta.z > 0.5f && ext3d.extra_meta.w > 0.5f) ? ext3d.extra_meta.zw : float2(float(max(_sdepth_tex.get_width(), 1u)), float(max(_sdepth_tex.get_height(), 1u)));\n")
     out.push("  float2 _screen_uv = in.position.xy / _vp_sz;\n")
-    out.push("  float4 c = shade_3d(in.wpos, in.wnrm, in.uv, in.color, u3d, params, env3d, ext3d, _alb_tex, _alb_samp, ${aux_args}, _shadow_tex, _sdepth_tex, _screen_uv, in.v_aux0, in.v_aux1);\n")
+    out.push("  float4 c = shade_3d(in.wpos, in.wnrm, in.uv, in.color, u3d, params, env3d, ext3d, _alb_tex, _alb_samp, ${aux_args}, _shadow_tex, _sdepth_tex, _screen_uv, in.v_aux0, in.v_aux1${msl_t_fs_arg});\n")
     out.push("  float mx = u3d.env_params.x;\n")
     out.push("  c = float4(clamp(c.xyz, 0.0f, mx), clamp(c.w, 0.0f, 1.0f));\n")
     out.push("  if (c.w <= 0.0f) discard_fragment();\n  return c;\n}\n")
@@ -2384,30 +2425,40 @@ pub fn emit_glsl450_3d(prog: view Shader3DProg) -> (str, str, str) {
     common_hdr.push("mat4 f3d_instance_model() { return g_f3d_mod; }\nuint f3d_instance_id() { return g_f3d_iid; }\nvoid f3d_set_varying_0(vec4 v) { g_f3d_vaux0 = v; }\nvoid f3d_set_varying_1(vec4 v) { g_f3d_vaux1 = v; }\n")
     common_hdr.push(s3d_emit_mod_helpers(S3D_TGT_GLSL450))
     common_hdr.push(s3d_emit_normal_helper(S3D_TGT_GLSL450))
+    if prog.uses_tangent {
+        common_hdr.push("vec4 g_f3d_ltang = vec4(1.0, 0.0, 0.0, 1.0); vec4 g_f3d_wtang = vec4(1.0, 0.0, 0.0, 1.0); vec3 g_f3d_wnrm = vec3(0.0, 1.0, 0.0);\n")
+        common_hdr.push(s3d_emit_tangent_helpers(S3D_TGT_GLSL450))
+    }
     common_hdr.push("vec4 f3d_sample_aux_lod(int slot, vec2 uv, float lod) {\n  if (slot == 1) return textureLod(_aux1, uv, lod);\n  if (slot == 2) return textureLod(_aux2, uv, lod);\n  if (slot == 3) return textureLod(_aux3, uv, lod);\n  if (slot == 4) return textureLod(_aux4, uv, lod);\n  if (slot == 5) return textureLod(_aux5, uv, lod);\n  if (slot == 6) return textureLod(_aux6, uv, lod);\n  if (slot == 7) return textureLod(_aux7, uv, lod);\n  return textureLod(_aux0, uv, lod);\n}\n")
     common_hdr.push(s3d_emit_consts(prog, S3D_TGT_GLSL450))
+    let g4_in_t = if prog.uses_tangent { "layout(location=9) in vec4 a_tang;\n" } else { "" }
+    let g4_out_t = if prog.uses_tangent { "layout(location=6) out vec4 o_wtang;\n" } else { "" }
+    let g4_set_t = if prog.uses_tangent { " g_f3d_ltang = a_tang;" } else { "" }
+    let g4_wt_out = if prog.uses_tangent { " o_wtang = f3d_transform_tangent(g_f3d_mod, g_f3d_ltang, wn);" } else { "" }
+    let g4_fs_in_t = if prog.uses_tangent { "layout(location=6) in vec4 i_wtang;\n" } else { "" }
+    let g4_fs_set_t = if prog.uses_tangent { " g_f3d_wtang = i_wtang; g_f3d_wnrm = v_wnrm;" } else { "" }
     let vs_fns = s3d_emit_funcs_for_stage(prog, S3D_TGT_GLSL450, false)
     let vs = "${common_hdr}${vs_fns}"
-    vs.push("layout(location=0) in vec3 a_pos;\nlayout(location=1) in vec3 a_nrm;\nlayout(location=2) in vec2 a_uv;\nlayout(location=3) in vec4 a_col;\n")
-    vs.push("layout(location=0) out vec3 v_wpos;\nlayout(location=1) out vec3 v_wnrm;\nlayout(location=2) out vec2 v_uv;\nlayout(location=3) out vec4 v_col;\nlayout(location=4) out vec4 o_vaux0;\nlayout(location=5) out vec4 o_vaux1;\n")
+    vs.push("layout(location=0) in vec3 a_pos;\nlayout(location=1) in vec3 a_nrm;\nlayout(location=2) in vec2 a_uv;\nlayout(location=3) in vec4 a_col;\n${g4_in_t}")
+    vs.push("layout(location=0) out vec3 v_wpos;\nlayout(location=1) out vec3 v_wnrm;\nlayout(location=2) out vec2 v_uv;\nlayout(location=3) out vec4 v_col;\nlayout(location=4) out vec4 o_vaux0;\nlayout(location=5) out vec4 o_vaux1;\n${g4_out_t}")
     vs.push("void main() {\n  vec3 lp = a_pos; vec3 ln = a_nrm; vec2 uv = a_uv; vec4 vcol = a_col;\n")
-    vs.push("  g_f3d_mod = u3d.model; g_f3d_iid = 0u; g_f3d_lpos = lp; g_f3d_lnrm = ln; g_f3d_vaux0 = vec4(0.0); g_f3d_vaux1 = vec4(0.0);\n")
+    vs.push("  g_f3d_mod = u3d.model; g_f3d_iid = 0u; g_f3d_lpos = lp; g_f3d_lnrm = ln; g_f3d_vaux0 = vec4(0.0); g_f3d_vaux1 = vec4(0.0);${g4_set_t}\n")
     vs.push("  vec3 dp = ${disp_call}; vec3 dn = ${disp_n_call};\n")
     vs.push("  vec4 wp = g_f3d_mod * vec4(dp, 1.0);\n")
     vs.push("  vec3 wn = f3d_transform_normal(g_f3d_mod, dn);\n")
     vs.push("  vec3 wp3 = ${disp_w_call}; wp = vec4(wp3, 1.0); vec3 wn2 = ${disp_wn_call}; float wnl = length(wn2); wn = (wnl > 1e-8) ? (wn2 / wnl) : wn;\n")
-    vs.push("  vec4 clip = u3d.vp * wp; clip.y = -clip.y; gl_Position = clip; v_wpos = wp.xyz; v_wnrm = wn; v_uv = uv; v_col = vcol; o_vaux0 = g_f3d_vaux0; o_vaux1 = g_f3d_vaux1;\n}\n")
+    vs.push("  vec4 clip = u3d.vp * wp; clip.y = -clip.y; gl_Position = clip; v_wpos = wp.xyz; v_wnrm = wn; v_uv = uv; v_col = vcol; o_vaux0 = g_f3d_vaux0; o_vaux1 = g_f3d_vaux1;${g4_wt_out}\n}\n")
 
     let vsi = "${common_hdr}struct Inst { mat4 model; vec4 tint; };\nlayout(set=1, binding=2, std430) readonly buffer Insts { Inst items[]; } insts;\n${vs_fns}"
-    vsi.push("layout(location=0) in vec3 a_pos;\nlayout(location=1) in vec3 a_nrm;\nlayout(location=2) in vec2 a_uv;\nlayout(location=3) in vec4 a_col;\n")
-    vsi.push("layout(location=0) out vec3 v_wpos;\nlayout(location=1) out vec3 v_wnrm;\nlayout(location=2) out vec2 v_uv;\nlayout(location=3) out vec4 v_col;\nlayout(location=4) out vec4 o_vaux0;\nlayout(location=5) out vec4 o_vaux1;\n")
+    vsi.push("layout(location=0) in vec3 a_pos;\nlayout(location=1) in vec3 a_nrm;\nlayout(location=2) in vec2 a_uv;\nlayout(location=3) in vec4 a_col;\n${g4_in_t}")
+    vsi.push("layout(location=0) out vec3 v_wpos;\nlayout(location=1) out vec3 v_wnrm;\nlayout(location=2) out vec2 v_uv;\nlayout(location=3) out vec4 v_col;\nlayout(location=4) out vec4 o_vaux0;\nlayout(location=5) out vec4 o_vaux1;\n${g4_out_t}")
     vsi.push("void main() {\n  Inst ins = insts.items[gl_InstanceIndex]; vec3 lp = a_pos; vec3 ln = a_nrm; vec2 uv = a_uv; vec4 vcol = a_col * ins.tint;\n")
-    vsi.push("  g_f3d_mod = ins.model; g_f3d_iid = uint(gl_InstanceIndex); g_f3d_lpos = lp; g_f3d_lnrm = ln; g_f3d_vaux0 = vec4(0.0); g_f3d_vaux1 = vec4(0.0);\n")
+    vsi.push("  g_f3d_mod = ins.model; g_f3d_iid = uint(gl_InstanceIndex); g_f3d_lpos = lp; g_f3d_lnrm = ln; g_f3d_vaux0 = vec4(0.0); g_f3d_vaux1 = vec4(0.0);${g4_set_t}\n")
     vsi.push("  vec3 dp = ${disp_call}; vec3 dn = ${disp_n_call};\n")
     vsi.push("  vec4 wp = g_f3d_mod * vec4(dp, 1.0);\n")
     vsi.push("  vec3 wn = f3d_transform_normal(g_f3d_mod, dn);\n")
     vsi.push("  vec3 wp3 = ${disp_w_call}; wp = vec4(wp3, 1.0); vec3 wn2 = ${disp_wn_call}; float wnl = length(wn2); wn = (wnl > 1e-8) ? (wn2 / wnl) : wn;\n")
-    vsi.push("  vec4 clip = u3d.vp * wp; clip.y = -clip.y; gl_Position = clip; v_wpos = wp.xyz; v_wnrm = wn; v_uv = uv; v_col = vcol; o_vaux0 = g_f3d_vaux0; o_vaux1 = g_f3d_vaux1;\n}\n")
+    vsi.push("  vec4 clip = u3d.vp * wp; clip.y = -clip.y; gl_Position = clip; v_wpos = wp.xyz; v_wnrm = wn; v_uv = uv; v_col = vcol; o_vaux0 = g_f3d_vaux0; o_vaux1 = g_f3d_vaux1;${g4_wt_out}\n}\n")
 
     let fs = "${common_hdr}"
     fs.push("layout(set=0, binding=1) uniform sampler2D _alb_tex;\n")
@@ -2492,8 +2543,8 @@ pub fn emit_glsl450_3d(prog: view Shader3DProg) -> (str, str, str) {
     fs.push("  if (sblend > 0.0) fcol = mix(fcol, clamp(f3d_eval_sky_raw(wpos - u3d.camera_pos.xyz, 0.0), vec3(0.0), vec3(u3d.env_params.x)), sblend);\n")
     fs.push("  return mix(col, fcol, ff);\n}\n")
     fs.push(s3d_emit_funcs_for_stage(prog, S3D_TGT_GLSL450, true))
-    fs.push("layout(location=0) in vec3 v_wpos;\nlayout(location=1) in vec3 v_wnrm;\nlayout(location=2) in vec2 v_uv;\nlayout(location=3) in vec4 v_col;\nlayout(location=4) in vec4 i_vaux0;\nlayout(location=5) in vec4 i_vaux1;\n")
-    fs.push("layout(location=0) out vec4 o_col;\nvoid main() {\n  g_f3d_vaux0 = i_vaux0; g_f3d_vaux1 = i_vaux1;\n  vec4 c = shade_3d(v_wpos, v_wnrm, v_uv, v_col);\n  float mx = u3d.env_params.x;\n")
+    fs.push("layout(location=0) in vec3 v_wpos;\nlayout(location=1) in vec3 v_wnrm;\nlayout(location=2) in vec2 v_uv;\nlayout(location=3) in vec4 v_col;\nlayout(location=4) in vec4 i_vaux0;\nlayout(location=5) in vec4 i_vaux1;\n${g4_fs_in_t}")
+    fs.push("layout(location=0) out vec4 o_col;\nvoid main() {\n  g_f3d_vaux0 = i_vaux0; g_f3d_vaux1 = i_vaux1;${g4_fs_set_t}\n  vec4 c = shade_3d(v_wpos, v_wnrm, v_uv, v_col);\n  float mx = u3d.env_params.x;\n")
     fs.push("  c = vec4(clamp(c.xyz, vec3(0.0), vec3(mx)), clamp(c.w, 0.0, 1.0));\n")
     fs.push("  if (c.w <= 0.0) discard;\n  o_col = c;\n}\n")
     (vs, vsi, fs)
@@ -2529,6 +2580,10 @@ pub fn emit_hlsl50_3d(prog: view Shader3DProg) -> str {
     out.push("static float4x4 g_f3d_mod = ((float4x4)0); static uint g_f3d_iid = 0u; static float3 g_f3d_lpos = ((float3)(0.0)); static float3 g_f3d_lnrm = ((float3)(0.0)); static float4 g_f3d_vaux0 = ((float4)(0.0)); static float4 g_f3d_vaux1 = ((float4)(0.0));\n")
     out.push("float4x4 f3d_instance_model() { return g_f3d_mod; }\nuint f3d_instance_id() { return g_f3d_iid; }\nvoid f3d_set_varying_0(float4 v) { g_f3d_vaux0 = v; }\nvoid f3d_set_varying_1(float4 v) { g_f3d_vaux1 = v; }\n")
     out.push(s3d_emit_normal_helper(S3D_TGT_HLSL50))
+    if prog.uses_tangent {
+        out.push("static float4 g_f3d_ltang = float4(1.0, 0.0, 0.0, 1.0); static float4 g_f3d_wtang = float4(1.0, 0.0, 0.0, 1.0); static float3 g_f3d_wnrm = float3(0.0, 1.0, 0.0);\n")
+        out.push(s3d_emit_tangent_helpers(S3D_TGT_HLSL50))
+    }
     out.push(s3d_emit_mod_helpers(S3D_TGT_HLSL50))
     out.push("float4 f3d_sample_albedo(float2 uv) { return u_tex.Sample(u_smp, uv); }\n")
     out.push("float4 f3d_sample_aux_lod(int slot, float2 uv, float lod) {\n  if (slot == 1) return u_aux1.SampleLevel(u_aux1_s, uv, lod);\n  if (slot == 2) return u_aux2.SampleLevel(u_aux2_s, uv, lod);\n  if (slot == 3) return u_aux3.SampleLevel(u_aux3_s, uv, lod);\n  if (slot == 4) return u_aux4.SampleLevel(u_aux4_s, uv, lod);\n  if (slot == 5) return u_aux5.SampleLevel(u_aux5_s, uv, lod);\n  if (slot == 6) return u_aux6.SampleLevel(u_aux6_s, uv, lod);\n  if (slot == 7) return u_aux7.SampleLevel(u_aux7_s, uv, lod);\n  return u_aux0.SampleLevel(u_aux0_s, uv, lod);\n}\n")
@@ -2613,35 +2668,40 @@ pub fn emit_hlsl50_3d(prog: view Shader3DProg) -> str {
     out.push(s3d_emit_consts(prog, S3D_TGT_HLSL50))
     out.push(s3d_emit_funcs_for_stage(prog, S3D_TGT_HLSL50, false))
     out.push(s3d_emit_funcs_for_stage(prog, S3D_TGT_HLSL50, true))
-    out.push("struct VSIn { float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0; float4 col : COLOR0; };\n")
-    out.push("struct PSIn { float4 pos : SV_Position; float3 wpos : TEXCOORD0; float3 wnrm : TEXCOORD1; float2 uv : TEXCOORD2; float4 col : COLOR0; float4 v_aux0 : TEXCOORD3; float4 v_aux1 : TEXCOORD4; };\n")
+    let hl_vs_t = if prog.uses_tangent { " float4 tang : TEXCOORD5;" } else { "" }
+    let hl_ps_t = if prog.uses_tangent { " float4 wtang : TEXCOORD5;" } else { "" }
+    let hl_set_t = if prog.uses_tangent { " g_f3d_ltang = vin.tang;" } else { "" }
+    let hl_wt_out = if prog.uses_tangent { " o.wtang = f3d_transform_tangent(g_f3d_mod, g_f3d_ltang, wn);" } else { "" }
+    let hl_fs_set_t = if prog.uses_tangent { " g_f3d_wtang = pin.wtang; g_f3d_wnrm = pin.wnrm;" } else { "" }
+    out.push("struct VSIn { float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0; float4 col : COLOR0;${hl_vs_t} };\n")
+    out.push("struct PSIn { float4 pos : SV_Position; float3 wpos : TEXCOORD0; float3 wnrm : TEXCOORD1; float2 uv : TEXCOORD2; float4 col : COLOR0; float4 v_aux0 : TEXCOORD3; float4 v_aux1 : TEXCOORD4;${hl_ps_t} };\n")
     out.push("PSIn vs_main(VSIn vin) {\n  float3 lp = vin.pos; float3 ln = vin.nrm; float2 uv = vin.uv; float4 vcol = vin.col;\n")
-    out.push("  g_f3d_mod = u3d.model; g_f3d_iid = 0u; g_f3d_lpos = lp; g_f3d_lnrm = ln; g_f3d_vaux0 = ((float4)(0.0)); g_f3d_vaux1 = ((float4)(0.0));\n")
+    out.push("  g_f3d_mod = u3d.model; g_f3d_iid = 0u; g_f3d_lpos = lp; g_f3d_lnrm = ln; g_f3d_vaux0 = ((float4)(0.0)); g_f3d_vaux1 = ((float4)(0.0));${hl_set_t}\n")
     out.push("  float3 dp = ${disp_call}; float3 dn = ${disp_n_call};\n")
     out.push("  float4 wp = mul(g_f3d_mod, float4(dp, 1.0));\n")
     out.push("  float3 wn = f3d_transform_normal(g_f3d_mod, dn);\n")
     out.push("  float3 wp3 = ${disp_w_call}; wp = float4(wp3, 1.0); float3 wn2 = ${disp_wn_call}; float wnl = length(wn2); wn = (wnl > 1e-8) ? (wn2 / wnl) : wn;\n")
-    out.push("  PSIn o; o.pos = mul(u3d.vp, wp); o.wpos = wp.xyz; o.wnrm = wn; o.uv = uv; o.col = vcol; o.v_aux0 = g_f3d_vaux0; o.v_aux1 = g_f3d_vaux1; return o;\n}\n")
+    out.push("  PSIn o; o.pos = mul(u3d.vp, wp); o.wpos = wp.xyz; o.wnrm = wn; o.uv = uv; o.col = vcol; o.v_aux0 = g_f3d_vaux0; o.v_aux1 = g_f3d_vaux1;${hl_wt_out} return o;\n}\n")
     out.push("PSIn vs_inst_main(VSIn vin, uint iid : SV_InstanceID) {\n  Inst ins = g_insts[iid]; float3 lp = vin.pos; float3 ln = vin.nrm; float2 uv = vin.uv; float4 vcol = vin.col * ins.tint;\n")
-    out.push("  g_f3d_mod = transpose(float4x4(ins.m0, ins.m1, ins.m2, ins.m3)); g_f3d_iid = iid; g_f3d_lpos = lp; g_f3d_lnrm = ln; g_f3d_vaux0 = ((float4)(0.0)); g_f3d_vaux1 = ((float4)(0.0));\n")
+    out.push("  g_f3d_mod = transpose(float4x4(ins.m0, ins.m1, ins.m2, ins.m3)); g_f3d_iid = iid; g_f3d_lpos = lp; g_f3d_lnrm = ln; g_f3d_vaux0 = ((float4)(0.0)); g_f3d_vaux1 = ((float4)(0.0));${hl_set_t}\n")
     out.push("  float3 dp = ${disp_call}; float3 dn = ${disp_n_call};\n")
     out.push("  float4 wp = mul(g_f3d_mod, float4(dp, 1.0));\n")
     out.push("  float3 wn = f3d_transform_normal(g_f3d_mod, dn);\n")
     out.push("  float3 wp3 = ${disp_w_call}; wp = float4(wp3, 1.0); float3 wn2 = ${disp_wn_call}; float wnl = length(wn2); wn = (wnl > 1e-8) ? (wn2 / wnl) : wn;\n")
-    out.push("  PSIn o; o.pos = mul(u3d.vp, wp); o.wpos = wp.xyz; o.wnrm = wn; o.uv = uv; o.col = vcol; o.v_aux0 = g_f3d_vaux0; o.v_aux1 = g_f3d_vaux1; return o;\n}\n")
+    out.push("  PSIn o; o.pos = mul(u3d.vp, wp); o.wpos = wp.xyz; o.wnrm = wn; o.uv = uv; o.col = vcol; o.v_aux0 = g_f3d_vaux0; o.v_aux1 = g_f3d_vaux1;${hl_wt_out} return o;\n}\n")
     out.push("float4 vs_shadow_main(VSIn vin) : SV_Position {\n  float3 lp = vin.pos; float3 ln = vin.nrm; float2 uv = vin.uv; float4 vcol = vin.col;\n")
-    out.push("  g_f3d_mod = u3d.model; g_f3d_iid = 0u; g_f3d_lpos = lp; g_f3d_lnrm = ln; g_f3d_vaux0 = ((float4)(0.0)); g_f3d_vaux1 = ((float4)(0.0));\n")
+    out.push("  g_f3d_mod = u3d.model; g_f3d_iid = 0u; g_f3d_lpos = lp; g_f3d_lnrm = ln; g_f3d_vaux0 = ((float4)(0.0)); g_f3d_vaux1 = ((float4)(0.0));${hl_set_t}\n")
     out.push("  float3 dp = ${disp_call}; float3 dn = ${disp_n_call}; float4 wp = mul(g_f3d_mod, float4(dp, 1.0));\n")
     out.push("  float3 wn = f3d_transform_normal(g_f3d_mod, dn);\n")
     out.push("  float3 wp3 = ${disp_w_call}; return mul(u3d.vp, float4(wp3, 1.0));\n}\n")
     out.push("float4 vs_shadow_inst_main(VSIn vin, uint iid : SV_InstanceID) : SV_Position {\n  Inst ins = g_insts[iid]; float3 lp = vin.pos; float3 ln = vin.nrm; float2 uv = vin.uv; float4 vcol = vin.col * ins.tint;\n")
-    out.push("  g_f3d_mod = transpose(float4x4(ins.m0, ins.m1, ins.m2, ins.m3)); g_f3d_iid = iid; g_f3d_lpos = lp; g_f3d_lnrm = ln; g_f3d_vaux0 = ((float4)(0.0)); g_f3d_vaux1 = ((float4)(0.0));\n")
+    out.push("  g_f3d_mod = transpose(float4x4(ins.m0, ins.m1, ins.m2, ins.m3)); g_f3d_iid = iid; g_f3d_lpos = lp; g_f3d_lnrm = ln; g_f3d_vaux0 = ((float4)(0.0)); g_f3d_vaux1 = ((float4)(0.0));${hl_set_t}\n")
     out.push("  float3 dp = ${disp_call}; float3 dn = ${disp_n_call}; float4 wp = mul(g_f3d_mod, float4(dp, 1.0));\n")
     out.push("  float3 wn = f3d_transform_normal(g_f3d_mod, dn);\n")
     out.push("  float3 wp3 = ${disp_w_call}; return mul(u3d.vp, float4(wp3, 1.0));\n}\n")
     out.push("float4 ps_main(PSIn pin) : SV_TARGET {\n")
     out.push("  uint dw = 1, dh = 1; u_sdepth.GetDimensions(dw, dh); float2 _vp_sz = (ext3d.extra_meta.z > 0.5 && ext3d.extra_meta.w > 0.5) ? ext3d.extra_meta.zw : float2((float)max(dw, 1u), (float)max(dh, 1u)); g_f3d_screen_uv = pin.pos.xy / _vp_sz;\n")
-    out.push("  g_f3d_vaux0 = pin.v_aux0; g_f3d_vaux1 = pin.v_aux1;\n")
+    out.push("  g_f3d_vaux0 = pin.v_aux0; g_f3d_vaux1 = pin.v_aux1;${hl_fs_set_t}\n")
     out.push("  float4 c = shade_3d(pin.wpos, pin.wnrm, pin.uv, pin.col);\n")
     out.push("  float mx = u3d.env_params.x;\n")
     out.push("  c = float4(clamp(c.xyz, ((float3)(0.0)), ((float3)(mx))), clamp(c.w, 0.0, 1.0));\n")
@@ -2659,7 +2719,7 @@ pub fn emit_wgsl_3d(prog: view Shader3DProg) -> str {
     out.push("struct C3dEnv {\n  light_vp: mat4x4f,\n  shadow_params: vec4f,\n  sky_zenith: vec4f,\n  sky_horizon: vec4f,\n  sky_ground: vec4f,\n  sun_dir_ibl: vec4f,\n};\n")
     out.push("struct C3dExt {\n  pbr_ext: vec4f,\n  sss_color_wrap: vec4f,\n  fog_color_mode: vec4f,\n  fog_params: vec4f,\n  fog_height: vec4f,\n  light_vp1: mat4x4f,\n  csm_params: vec4f,\n  extra_meta: vec4f,\n  extra_lights: array<vec4f, 48>,\n};\n")
     out.push("struct C3dParams {\n${s3d_emit_params_struct(prog, S3D_TGT_WGSL)}};\n")
-    out.push("struct C3dVary {\n  @builtin(position) pos: vec4f,\n  @location(0) wpos: vec3f,\n  @location(1) wnrm: vec3f,\n  @location(2) uv: vec2f,\n  @location(3) color: vec4f,\n  @location(4) v_aux0: vec4f,\n  @location(5) v_aux1: vec4f,\n};\n")
+    out.push("struct C3dVary {\n  @builtin(position) pos: vec4f,\n  @location(0) wpos: vec3f,\n  @location(1) wnrm: vec3f,\n  @location(2) uv: vec2f,\n  @location(3) color: vec4f,\n  @location(4) v_aux0: vec4f,\n  @location(5) v_aux1: vec4f,\n${if prog.uses_tangent { "  @location(6) wtang: vec4f,\n" } else { "" }}};\n")
     out.push("@group(0) @binding(0) var<uniform> u3d: C3dScene;\n")
     out.push("@group(0) @binding(1) var<uniform> params: C3dParams;\n")
     out.push("@group(0) @binding(2) var<uniform> env3d: C3dEnv;\n")
@@ -2790,33 +2850,41 @@ pub fn emit_wgsl_3d(prog: view Shader3DProg) -> str {
     out.push(s3d_emit_consts(prog, S3D_TGT_WGSL))
     out.push(s3d_emit_funcs_for_stage(prog, S3D_TGT_WGSL, false))
     out.push(s3d_emit_funcs_for_stage(prog, S3D_TGT_WGSL, true))
-    out.push("@vertex fn vs_c3d(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) rgba: u32) -> C3dVary {\n")
-    out.push("  let lp = p; let ln = n; let vcol = unpack_rgba_c3d(rgba);\n  g_f3d_mod = u3d.model; g_f3d_iid = 0u; g_f3d_lpos = lp; g_f3d_lnrm = ln; g_f3d_vaux0 = vec4f(0.0); g_f3d_vaux1 = vec4f(0.0);\n")
+    let wg_t_arg = if prog.uses_tangent { ", @location(9) t: vec4f" } else { "" }
+    let wg_set_t = if prog.uses_tangent { " g_f3d_ltang = t;" } else { "" }
+    let wg_wt_out = if prog.uses_tangent { " o.wtang = f3d_transform_tangent(g_f3d_mod, g_f3d_ltang, wn);" } else { "" }
+    let wg_fs_set_t = if prog.uses_tangent { " g_f3d_wtang = in.wtang; g_f3d_wnrm = in.wnrm;" } else { "" }
+    if prog.uses_tangent {
+        out.push("var<private> g_f3d_ltang: vec4f = vec4f(1.0, 0.0, 0.0, 1.0);\nvar<private> g_f3d_wtang: vec4f = vec4f(1.0, 0.0, 0.0, 1.0);\nvar<private> g_f3d_wnrm: vec3f = vec3f(0.0, 1.0, 0.0);\n")
+        out.push(s3d_emit_tangent_helpers(S3D_TGT_WGSL))
+    }
+    out.push("@vertex fn vs_c3d(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) rgba: u32${wg_t_arg}) -> C3dVary {\n")
+    out.push("  let lp = p; let ln = n; let vcol = unpack_rgba_c3d(rgba);\n  g_f3d_mod = u3d.model; g_f3d_iid = 0u; g_f3d_lpos = lp; g_f3d_lnrm = ln; g_f3d_vaux0 = vec4f(0.0); g_f3d_vaux1 = vec4f(0.0);${wg_set_t}\n")
     out.push("  let dp = ${disp_call}; let dn = ${disp_n_call};\n")
     out.push("  var wp = g_f3d_mod * vec4f(dp, 1.0);\n")
     out.push("  var wn = f3d_transform_normal(g_f3d_mod, dn);\n")
     out.push("  let wp3 = ${disp_w_call}; wp = vec4f(wp3, 1.0); let wn2 = ${disp_wn_call}; let wnl = length(wn2); wn = select(wn, wn2 / wnl, wnl > 1e-8);\n")
-    out.push("  var o: C3dVary; o.pos = u3d.vp * wp; o.wpos = wp.xyz; o.wnrm = wn; o.uv = uv; o.color = vcol; o.v_aux0 = g_f3d_vaux0; o.v_aux1 = g_f3d_vaux1; return o;\n}\n")
-    out.push("@vertex fn vs_c3d_inst(@builtin(instance_index) iid: u32, @location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) rgba: u32, @location(4) mx: vec4f, @location(5) my: vec4f, @location(6) mz: vec4f, @location(7) mw: vec4f, @location(8) tint: vec4f) -> C3dVary {\n")
-    out.push("  let lp = p; let ln = n; let vcol = unpack_rgba_c3d(rgba) * tint;\n  g_f3d_mod = mat4x4f(mx, my, mz, mw); g_f3d_iid = iid; g_f3d_lpos = lp; g_f3d_lnrm = ln; g_f3d_vaux0 = vec4f(0.0); g_f3d_vaux1 = vec4f(0.0);\n")
+    out.push("  var o: C3dVary; o.pos = u3d.vp * wp; o.wpos = wp.xyz; o.wnrm = wn; o.uv = uv; o.color = vcol; o.v_aux0 = g_f3d_vaux0; o.v_aux1 = g_f3d_vaux1;${wg_wt_out} return o;\n}\n")
+    out.push("@vertex fn vs_c3d_inst(@builtin(instance_index) iid: u32, @location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) rgba: u32, @location(4) mx: vec4f, @location(5) my: vec4f, @location(6) mz: vec4f, @location(7) mw: vec4f, @location(8) tint: vec4f${wg_t_arg}) -> C3dVary {\n")
+    out.push("  let lp = p; let ln = n; let vcol = unpack_rgba_c3d(rgba) * tint;\n  g_f3d_mod = mat4x4f(mx, my, mz, mw); g_f3d_iid = iid; g_f3d_lpos = lp; g_f3d_lnrm = ln; g_f3d_vaux0 = vec4f(0.0); g_f3d_vaux1 = vec4f(0.0);${wg_set_t}\n")
     out.push("  let dp = ${disp_call}; let dn = ${disp_n_call};\n")
     out.push("  var wp = g_f3d_mod * vec4f(dp, 1.0);\n")
     out.push("  var wn = f3d_transform_normal(g_f3d_mod, dn);\n")
     out.push("  let wp3 = ${disp_w_call}; wp = vec4f(wp3, 1.0); let wn2 = ${disp_wn_call}; let wnl = length(wn2); wn = select(wn, wn2 / wnl, wnl > 1e-8);\n")
-    out.push("  var o: C3dVary; o.pos = u3d.vp * wp; o.wpos = wp.xyz; o.wnrm = wn; o.uv = uv; o.color = vcol; o.v_aux0 = g_f3d_vaux0; o.v_aux1 = g_f3d_vaux1; return o;\n}\n")
-    out.push("@vertex fn vs_c3d_shadow(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) rgba: u32) -> @builtin(position) vec4f {\n")
-    out.push("  let lp = p; let ln = n; let vcol = unpack_rgba_c3d(rgba);\n  g_f3d_mod = u3d.model; g_f3d_iid = 0u; g_f3d_lpos = lp; g_f3d_lnrm = ln; g_f3d_vaux0 = vec4f(0.0); g_f3d_vaux1 = vec4f(0.0);\n")
+    out.push("  var o: C3dVary; o.pos = u3d.vp * wp; o.wpos = wp.xyz; o.wnrm = wn; o.uv = uv; o.color = vcol; o.v_aux0 = g_f3d_vaux0; o.v_aux1 = g_f3d_vaux1;${wg_wt_out} return o;\n}\n")
+    out.push("@vertex fn vs_c3d_shadow(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) rgba: u32${wg_t_arg}) -> @builtin(position) vec4f {\n")
+    out.push("  let lp = p; let ln = n; let vcol = unpack_rgba_c3d(rgba);\n  g_f3d_mod = u3d.model; g_f3d_iid = 0u; g_f3d_lpos = lp; g_f3d_lnrm = ln; g_f3d_vaux0 = vec4f(0.0); g_f3d_vaux1 = vec4f(0.0);${wg_set_t}\n")
     out.push("  let dp = ${disp_call}; let dn = ${disp_n_call}; let wp = g_f3d_mod * vec4f(dp, 1.0);\n")
     out.push("  let wn = f3d_transform_normal(g_f3d_mod, dn);\n")
     out.push("  let wp3 = ${disp_w_call}; return u3d.vp * vec4f(wp3, 1.0);\n}\n")
-    out.push("@vertex fn vs_c3d_shadow_inst(@builtin(instance_index) iid: u32, @location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) rgba: u32, @location(4) mx: vec4f, @location(5) my: vec4f, @location(6) mz: vec4f, @location(7) mw: vec4f, @location(8) tint: vec4f) -> @builtin(position) vec4f {\n")
-    out.push("  let lp = p; let ln = n; let vcol = unpack_rgba_c3d(rgba) * tint;\n  g_f3d_mod = mat4x4f(mx, my, mz, mw); g_f3d_iid = iid; g_f3d_lpos = lp; g_f3d_lnrm = ln; g_f3d_vaux0 = vec4f(0.0); g_f3d_vaux1 = vec4f(0.0);\n")
+    out.push("@vertex fn vs_c3d_shadow_inst(@builtin(instance_index) iid: u32, @location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) rgba: u32, @location(4) mx: vec4f, @location(5) my: vec4f, @location(6) mz: vec4f, @location(7) mw: vec4f, @location(8) tint: vec4f${wg_t_arg}) -> @builtin(position) vec4f {\n")
+    out.push("  let lp = p; let ln = n; let vcol = unpack_rgba_c3d(rgba) * tint;\n  g_f3d_mod = mat4x4f(mx, my, mz, mw); g_f3d_iid = iid; g_f3d_lpos = lp; g_f3d_lnrm = ln; g_f3d_vaux0 = vec4f(0.0); g_f3d_vaux1 = vec4f(0.0);${wg_set_t}\n")
     out.push("  let dp = ${disp_call}; let dn = ${disp_n_call}; let wp = g_f3d_mod * vec4f(dp, 1.0);\n")
     out.push("  let wn = f3d_transform_normal(g_f3d_mod, dn);\n")
     out.push("  let wp3 = ${disp_w_call}; return u3d.vp * vec4f(wp3, 1.0);\n}\n")
     out.push("@fragment fn fs_c3d(in: C3dVary) -> @location(0) vec4f {\n")
     out.push("  let sd_dims = select(vec2f(max(textureDimensions(sdepth_tex), vec2u(1u))), ext3d.extra_meta.zw, ext3d.extra_meta.z > 0.5 && ext3d.extra_meta.w > 0.5); g_f3d_screen_uv = in.pos.xy / sd_dims;\n")
-    out.push("  g_f3d_vaux0 = in.v_aux0; g_f3d_vaux1 = in.v_aux1;\n")
+    out.push("  g_f3d_vaux0 = in.v_aux0; g_f3d_vaux1 = in.v_aux1;${wg_fs_set_t}\n")
     out.push("  var c = shade_3d(in.wpos, in.wnrm, in.uv, in.color);\n")
     out.push("  let mx = u3d.env_params.x;\n")
     out.push("  c = vec4f(clamp(c.xyz, vec3f(0.0), vec3f(mx)), clamp(c.w, 0.0, 1.0));\n")
@@ -2832,31 +2900,37 @@ pub fn emit_glsl300_3d(prog: view Shader3DProg) -> (str, str, str) {
     let disp_wn_call = if prog.displace_world_nrm_idx != S3D_NONE { "displace_world_normal(wp.xyz, wn, uv, vcol)" } else { "wn" }
     let u_decl = "uniform mat4 u3d_vp;\nuniform mat4 u3d_model;\nuniform mat4 u3d_light_vp;\nuniform vec4 u3d_camera_pos;\nuniform vec4 u3d_light_dir;\nuniform vec4 u3d_light_color;\nuniform vec4 u3d_fog_color;\nuniform vec4 u3d_fog_params;\nuniform vec4 u3d_env_params;\nuniform vec4 u3d_rig_lights[12];\nuniform vec4 u_params[64];\nuniform vec4 u_env[9];\nuniform vec4 u_ext[59];\n"
     let aux_decl = "uniform sampler2D u_aux0;\nuniform sampler2D u_aux1;\nuniform sampler2D u_aux2;\nuniform sampler2D u_aux3;\nuniform sampler2D u_aux4;\nuniform sampler2D u_aux5;\nuniform sampler2D u_aux6;\nuniform sampler2D u_aux7;\nmat4 g_f3d_mod = mat4(1.0); uint g_f3d_iid = 0u; vec3 g_f3d_lpos = vec3(0.0); vec3 g_f3d_lnrm = vec3(0.0); vec4 g_f3d_vaux0 = vec4(0.0); vec4 g_f3d_vaux1 = vec4(0.0);\nmat4 f3d_instance_model() { return g_f3d_mod; }\nuint f3d_instance_id() { return g_f3d_iid; }\nvoid f3d_set_varying_0(vec4 v) { g_f3d_vaux0 = v; }\nvoid f3d_set_varying_1(vec4 v) { g_f3d_vaux1 = v; }\nvec4 f3d_sample_aux_lod(int slot, vec2 uv, float lod) {\n  if (slot == 1) return textureLod(u_aux1, uv, lod);\n  if (slot == 2) return textureLod(u_aux2, uv, lod);\n  if (slot == 3) return textureLod(u_aux3, uv, lod);\n  if (slot == 4) return textureLod(u_aux4, uv, lod);\n  if (slot == 5) return textureLod(u_aux5, uv, lod);\n  if (slot == 6) return textureLod(u_aux6, uv, lod);\n  if (slot == 7) return textureLod(u_aux7, uv, lod);\n  return textureLod(u_aux0, uv, lod);\n}\n"
-    let helpers = "${s3d_emit_mod_helpers(S3D_TGT_GLSL300)}${s3d_emit_normal_helper(S3D_TGT_GLSL300)}"
+    let helpers = "${s3d_emit_mod_helpers(S3D_TGT_GLSL300)}${s3d_emit_normal_helper(S3D_TGT_GLSL300)}${if prog.uses_tangent { "vec4 g_f3d_ltang = vec4(1.0, 0.0, 0.0, 1.0); vec4 g_f3d_wtang = vec4(1.0, 0.0, 0.0, 1.0); vec3 g_f3d_wnrm = vec3(0.0, 1.0, 0.0);\n${s3d_emit_tangent_helpers(S3D_TGT_GLSL300)}" } else { "" }}"
+    let g3_in_t = if prog.uses_tangent { "layout(location=9) in vec4 a_tang;\n" } else { "" }
+    let g3_out_t = if prog.uses_tangent { " out vec4 o_wtang;" } else { "" }
+    let g3_set_t = if prog.uses_tangent { " g_f3d_ltang = a_tang;" } else { "" }
+    let g3_wt_out = if prog.uses_tangent { " o_wtang = f3d_transform_tangent(g_f3d_mod, g_f3d_ltang, wn);" } else { "" }
+    let g3_fs_in_t = if prog.uses_tangent { " in vec4 o_wtang;" } else { "" }
+    let g3_fs_set_t = if prog.uses_tangent { " g_f3d_wtang = o_wtang; g_f3d_wnrm = v_wnrm;" } else { "" }
     let consts = s3d_emit_consts(prog, S3D_TGT_GLSL300)
     let vs_fns = s3d_emit_funcs_for_stage(prog, S3D_TGT_GLSL300, false)
     let vs = "#version 300 es\nprecision highp float;\nuniform float u_flip_y;\n${u_decl}${aux_decl}${helpers}${consts}${vs_fns}"
-    vs.push("layout(location=0) in vec3 a_pos;\nlayout(location=1) in vec3 a_nrm;\nlayout(location=2) in vec2 a_uv;\nlayout(location=3) in vec4 a_col;\n")
-    vs.push("out vec3 v_wpos; out vec3 v_wnrm; out vec2 v_uv; out vec4 v_col; out vec4 o_vaux0; out vec4 o_vaux1;\n")
+    vs.push("layout(location=0) in vec3 a_pos;\nlayout(location=1) in vec3 a_nrm;\nlayout(location=2) in vec2 a_uv;\nlayout(location=3) in vec4 a_col;\n${g3_in_t}")
+    vs.push("out vec3 v_wpos; out vec3 v_wnrm; out vec2 v_uv; out vec4 v_col; out vec4 o_vaux0; out vec4 o_vaux1;${g3_out_t}\n")
     vs.push("void main() {\n  vec3 lp = a_pos; vec3 ln = a_nrm; vec2 uv = a_uv; vec4 vcol = a_col;\n")
-    vs.push("  g_f3d_mod = u3d_model; g_f3d_iid = 0u; g_f3d_lpos = lp; g_f3d_lnrm = ln; g_f3d_vaux0 = vec4(0.0); g_f3d_vaux1 = vec4(0.0);\n")
+    vs.push("  g_f3d_mod = u3d_model; g_f3d_iid = 0u; g_f3d_lpos = lp; g_f3d_lnrm = ln; g_f3d_vaux0 = vec4(0.0); g_f3d_vaux1 = vec4(0.0);${g3_set_t}\n")
     vs.push("  vec3 dp = ${disp_call}; vec3 dn = ${disp_n_call};\n")
     vs.push("  vec4 wp = g_f3d_mod * vec4(dp, 1.0);\n")
     vs.push("  vec3 wn = f3d_transform_normal(g_f3d_mod, dn);\n")
     vs.push("  vec3 wp3 = ${disp_w_call}; wp = vec4(wp3, 1.0); vec3 wn2 = ${disp_wn_call}; float wnl = length(wn2); wn = (wnl > 1e-8) ? (wn2 / wnl) : wn;\n")
-    vs.push("  vec4 clip = u3d_vp * wp; clip.z = clip.z * 2.0 - clip.w; clip.y *= u_flip_y; gl_Position = clip; v_wpos = wp.xyz; v_wnrm = wn; v_uv = uv; v_col = vcol; o_vaux0 = g_f3d_vaux0; o_vaux1 = g_f3d_vaux1;\n}\n")
+    vs.push("  vec4 clip = u3d_vp * wp; clip.z = clip.z * 2.0 - clip.w; clip.y *= u_flip_y; gl_Position = clip; v_wpos = wp.xyz; v_wnrm = wn; v_uv = uv; v_col = vcol; o_vaux0 = g_f3d_vaux0; o_vaux1 = g_f3d_vaux1;${g3_wt_out}\n}\n")
 
     let vsi = "#version 300 es\nprecision highp float;\nuniform float u_flip_y;\n${u_decl}${aux_decl}${helpers}${consts}${vs_fns}"
     vsi.push("layout(location=0) in vec3 a_pos;\nlayout(location=1) in vec3 a_nrm;\nlayout(location=2) in vec2 a_uv;\nlayout(location=3) in vec4 a_col;\n")
-    vsi.push("layout(location=4) in vec4 i_mx;\nlayout(location=5) in vec4 i_my;\nlayout(location=6) in vec4 i_mz;\nlayout(location=7) in vec4 i_mw;\nlayout(location=8) in vec4 i_tint;\n")
-    vsi.push("out vec3 v_wpos; out vec3 v_wnrm; out vec2 v_uv; out vec4 v_col; out vec4 o_vaux0; out vec4 o_vaux1;\n")
+    vsi.push("layout(location=4) in vec4 i_mx;\nlayout(location=5) in vec4 i_my;\nlayout(location=6) in vec4 i_mz;\nlayout(location=7) in vec4 i_mw;\nlayout(location=8) in vec4 i_tint;\n${g3_in_t}")
+    vsi.push("out vec3 v_wpos; out vec3 v_wnrm; out vec2 v_uv; out vec4 v_col; out vec4 o_vaux0; out vec4 o_vaux1;${g3_out_t}\n")
     vsi.push("void main() {\n  vec3 lp = a_pos; vec3 ln = a_nrm; vec2 uv = a_uv; vec4 vcol = a_col * i_tint;\n")
-    vsi.push("  g_f3d_mod = mat4(i_mx, i_my, i_mz, i_mw); g_f3d_iid = uint(gl_InstanceID); g_f3d_lpos = lp; g_f3d_lnrm = ln; g_f3d_vaux0 = vec4(0.0); g_f3d_vaux1 = vec4(0.0);\n")
+    vsi.push("  g_f3d_mod = mat4(i_mx, i_my, i_mz, i_mw); g_f3d_iid = uint(gl_InstanceID); g_f3d_lpos = lp; g_f3d_lnrm = ln; g_f3d_vaux0 = vec4(0.0); g_f3d_vaux1 = vec4(0.0);${g3_set_t}\n")
     vsi.push("  vec3 dp = ${disp_call}; vec3 dn = ${disp_n_call};\n")
     vsi.push("  vec4 wp = g_f3d_mod * vec4(dp, 1.0);\n")
     vsi.push("  vec3 wn = f3d_transform_normal(g_f3d_mod, dn);\n")
     vsi.push("  vec3 wp3 = ${disp_w_call}; wp = vec4(wp3, 1.0); vec3 wn2 = ${disp_wn_call}; float wnl = length(wn2); wn = (wnl > 1e-8) ? (wn2 / wnl) : wn;\n")
-    vsi.push("  vec4 clip = u3d_vp * wp; clip.z = clip.z * 2.0 - clip.w; clip.y *= u_flip_y; gl_Position = clip; v_wpos = wp.xyz; v_wnrm = wn; v_uv = uv; v_col = vcol; o_vaux0 = g_f3d_vaux0; o_vaux1 = g_f3d_vaux1;\n}\n")
+    vsi.push("  vec4 clip = u3d_vp * wp; clip.z = clip.z * 2.0 - clip.w; clip.y *= u_flip_y; gl_Position = clip; v_wpos = wp.xyz; v_wnrm = wn; v_uv = uv; v_col = vcol; o_vaux0 = g_f3d_vaux0; o_vaux1 = g_f3d_vaux1;${g3_wt_out}\n}\n")
 
     let fs = "#version 300 es\nprecision highp float;\nuniform float u_flip_y;\n${u_decl}${aux_decl}${helpers}"
     fs.push("uniform sampler2D u_alb;\nuniform sampler2D u_shadow;\nuniform sampler2D u_sdepth;\n")
@@ -2940,8 +3014,8 @@ pub fn emit_glsl300_3d(prog: view Shader3DProg) -> (str, str, str) {
     fs.push("  return mix(col, fcol, ff);\n}\n")
     fs.push(consts)
     fs.push(s3d_emit_funcs_for_stage(prog, S3D_TGT_GLSL300, true))
-    fs.push("in vec3 v_wpos; in vec3 v_wnrm; in vec2 v_uv; in vec4 v_col; in vec4 o_vaux0; in vec4 o_vaux1;\n")
-    fs.push("out vec4 o_col;\nvoid main() {\n  g_f3d_vaux0 = o_vaux0; g_f3d_vaux1 = o_vaux1;\n  vec4 c = shade_3d(v_wpos, v_wnrm, v_uv, v_col);\n  float mx = u3d_env_params.x;\n")
+    fs.push("in vec3 v_wpos; in vec3 v_wnrm; in vec2 v_uv; in vec4 v_col; in vec4 o_vaux0; in vec4 o_vaux1;${g3_fs_in_t}\n")
+    fs.push("out vec4 o_col;\nvoid main() {\n  g_f3d_vaux0 = o_vaux0; g_f3d_vaux1 = o_vaux1;${g3_fs_set_t}\n  vec4 c = shade_3d(v_wpos, v_wnrm, v_uv, v_col);\n  float mx = u3d_env_params.x;\n")
     fs.push("  c = vec4(clamp(c.xyz, vec3(0.0), vec3(mx)), clamp(c.w, 0.0, 1.0));\n")
     fs.push("  if (c.w <= 0.0) discard;\n  o_col = c;\n}\n")
     (vs, vsi, fs)
@@ -3238,6 +3312,10 @@ priv struct S3dExecCtx {
     instance_id: u32
     local_pos: math.Vec3
     local_nrm: math.Vec3
+    local_tang: math.Vec4 = math.Vec4 { x: 1.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
+    world_nrm: math.Vec3 = math.Vec3 { x: 0.0f32, y: 1.0f32, z: 0.0f32 }
+    world_tang: math.Vec4 = math.Vec4 { x: 1.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
+    is_fs_stage: bool = false
     v_aux0: S3dVal
     v_aux1: S3dVal
     arr_pool: Vec<S3dVal>
@@ -3751,6 +3829,23 @@ priv fn s3d_eval_expr(prog: view Shader3DProg, mut ctx: S3dExecCtx, mut env: Vec
             }
             if nm == "local_pos" { return s3d_vf(S3D_T_VEC3F, ctx.local_pos.x, ctx.local_pos.y, ctx.local_pos.z, 0.0f32) }
             if nm == "local_normal" { return s3d_vf(S3D_T_VEC3F, ctx.local_nrm.x, ctx.local_nrm.y, ctx.local_nrm.z, 0.0f32) }
+            if nm == "vertex_tangent" {
+                let tv = if ctx.is_fs_stage { ctx.world_tang } else { ctx.local_tang }
+                return s3d_vf(S3D_T_VEC4F, tv.x, tv.y, tv.z, tv.w)
+            }
+            if nm == "tangent_to_world" && av.len() >= 1u64 {
+                let ts_n = math.Vec3.new(av[0u64].f0, av[0u64].f1, av[0u64].f2)
+                if !ctx.is_fs_stage { return s3d_vf(S3D_T_VEC3F, ts_n.x, ts_n.y, ts_n.z, 0.0f32) }
+                let n = if ctx.world_nrm.is_finite() && ctx.world_nrm.length_sq() > 1e-8f32 { ctx.world_nrm.normalize_or_zero() } else { math.Vec3.Y }
+                let wt3 = math.Vec3.new(ctx.world_tang.x, ctx.world_tang.y, ctx.world_tang.z)
+                let o = wt3.sub(n.scale(n.dot(wt3)))
+                let t = if o.is_finite() && o.length_sq() > 1e-8f32 { o.normalize_or_zero() } else { fallback_tangent_for_normal(n).truncate() }
+                let sgn = if ctx.world_tang.w < 0.0f32 { -1.0f32 } else { 1.0f32 }
+                let b = n.cross(t).scale(sgn)
+                let rw = t.scale(ts_n.x).add(b.scale(ts_n.y)).add(n.scale(ts_n.z))
+                let rn = if rw.is_finite() && rw.length_sq() > 1e-8f32 { rw.normalize_or_zero() } else { n }
+                return s3d_vf(S3D_T_VEC3F, rn.x, rn.y, rn.z, 0.0f32)
+            }
             if nm == "set_varying_0" && av.len() >= 1u64 { ctx.v_aux0 = s3d_vf(S3D_T_VEC4F, av[0u64].f0, av[0u64].f1, av[0u64].f2, av[0u64].f3); return s3d_vf(S3D_T_VOID, 0.0f32, 0.0f32, 0.0f32, 0.0f32) }
             if nm == "set_varying_1" && av.len() >= 1u64 { ctx.v_aux1 = s3d_vf(S3D_T_VEC4F, av[0u64].f0, av[0u64].f1, av[0u64].f2, av[0u64].f3); return s3d_vf(S3D_T_VOID, 0.0f32, 0.0f32, 0.0f32, 0.0f32) }
             if nm == "varying_0" || nm == "v_aux0" { return ctx.v_aux0 }
@@ -4396,6 +4491,14 @@ pub fn Shader3DSlotMap.uses_derivatives(m: view Shader3DSlotMap, id: Shader3DId)
     }
 }
 
+pub fn Shader3DSlotMap.uses_tangent(m: view Shader3DSlotMap, id: Shader3DId) -> bool {
+    if !m.is_valid(id) { return false }
+    match m.slots[id.id.to_u64()].prog {
+        .Some(ref_p) => ref_p.uses_tangent,
+        .None => false,
+    }
+}
+
 pub fn Shader3DSlotMap.set_backend_handle(mut m: Shader3DSlotMap, id: Shader3DId, slot: u32, gen: u32) -> bool {
     if !m.is_valid(id) { return false }
     let idx = id.id.to_u64()
@@ -4531,6 +4634,25 @@ pub fn Shader3DSlotMap.eval_vertex_ex(
     scene: Shader3DSceneUniforms,
     textures: view TextureSlotMap,
 ) -> (math.Vec3, math.Vec3, math.Vec4, math.Vec4) {
+    m.eval_vertex_ex_tang(
+        id, pos, normal, fallback_tangent_for_normal(normal), uv, color, model, instance_id, scene, textures,
+    )
+}
+
+/// Evaluates vertex hooks with an explicit local `vec4` tangent stream (`xyz` direction, `w` handedness).
+pub fn Shader3DSlotMap.eval_vertex_ex_tang(
+    m: view Shader3DSlotMap,
+    id: Shader3DId,
+    pos: math.Vec3,
+    normal: math.Vec3,
+    local_tang: math.Vec4,
+    uv: math.Vec2,
+    color: Rgba,
+    model: math.Mat4,
+    instance_id: u32,
+    scene: Shader3DSceneUniforms,
+    textures: view TextureSlotMap,
+) -> (math.Vec3, math.Vec3, math.Vec4, math.Vec4) {
     let wp0 = model.mul_vec4(pos.extend(1.0f32))
     let wn_def = s3d_transform_normal_cpu(model, normal)
     if !m.is_valid(id) { return (wp0.truncate(), wn_def, math.Vec4.ZERO, math.Vec4.ZERO) }
@@ -4560,6 +4682,10 @@ pub fn Shader3DSlotMap.eval_vertex_ex(
                 instance_id,
                 local_pos: pos,
                 local_nrm: normal,
+                local_tang,
+                world_nrm: wn_def,
+                world_tang: local_tang,
+                is_fs_stage: false,
                 v_aux0: s3d_vf(S3D_T_VEC4F, 0.0f32, 0.0f32, 0.0f32, 0.0f32),
                 v_aux1: s3d_vf(S3D_T_VEC4F, 0.0f32, 0.0f32, 0.0f32, 0.0f32),
                 arr_pool: [],
@@ -4657,6 +4783,34 @@ pub fn Shader3DSlotMap.eval_fragment_ex_full(
     v_aux1: math.Vec4,
     deriv_deltas: view S3dDerivDeltas,
 ) -> (f32, f32, f32, f32) {
+    m.eval_fragment_ex_full_tang(
+        id, wpos, normal, fallback_tangent_for_normal(normal), uv, color, scene, albedo_tex, textures,
+        shadow_val, screen_uv, sky, has_ibl, fog, mat_ext, extra_lights, v_aux0, v_aux1, deriv_deltas,
+    )
+}
+
+pub fn Shader3DSlotMap.eval_fragment_ex_full_tang(
+    m: view Shader3DSlotMap,
+    id: Shader3DId,
+    wpos: math.Vec3,
+    normal: math.Vec3,
+    world_tang: math.Vec4,
+    uv: math.Vec2,
+    color: (f32, f32, f32, f32),
+    scene: Shader3DSceneUniforms,
+    albedo_tex: TextureId,
+    textures: view TextureSlotMap,
+    shadow_val: f32,
+    screen_uv: math.Vec2,
+    sky: Skybox3D,
+    has_ibl: bool,
+    fog: Fog3D,
+    mat_ext: Material3DExt,
+    extra_lights: ExtraLights3D,
+    v_aux0: math.Vec4,
+    v_aux1: math.Vec4,
+    deriv_deltas: view S3dDerivDeltas,
+) -> (f32, f32, f32, f32) {
     if !m.is_valid(id) { return color }
     let idx = id.id.to_u64()
     match m.slots[idx].prog {
@@ -4685,6 +4839,10 @@ pub fn Shader3DSlotMap.eval_fragment_ex_full(
                 instance_id: 0u32,
                 local_pos: math.Vec3.ZERO,
                 local_nrm: math.Vec3.ZERO,
+                local_tang: world_tang,
+                world_nrm: normal,
+                world_tang,
+                is_fs_stage: true,
                 v_aux0: s3d_vf(S3D_T_VEC4F, v_aux0.x, v_aux0.y, v_aux0.z, v_aux0.w),
                 v_aux1: s3d_vf(S3D_T_VEC4F, v_aux1.x, v_aux1.y, v_aux1.z, v_aux1.w),
                 arr_pool: [],

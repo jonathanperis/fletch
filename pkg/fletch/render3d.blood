@@ -378,7 +378,7 @@ pub fn ShadowConfig.ortho_for_light(
     }
 }
 
-/// Analytic gradient + sun-glow skybox shared identically by CPU, Metal, Vulkan, and D3D11.
+/// Analytic gradient + sun-glow + optional procedural starfield/aurora skybox shared across CPU and GPU backends.
 @derive(Copy, Eq)
 pub struct Skybox3D {
     pub zenith: Rgba = Rgba { r: 28u8, g: 64u8, b: 148u8, a: 255u8 }
@@ -387,6 +387,12 @@ pub struct Skybox3D {
     pub sun_dir: math.Vec3 = math.Vec3 { x: 0.4f32, y: 0.8f32, z: 0.5f32 }
     pub ibl_strength: f32 = 0.0f32
     pub sun_glow: f32 = 0.0f32
+    pub star_density: f32 = 0.0f32
+    pub aurora_strength: f32 = 0.0f32
+    pub aurora_color_a: Rgba = Rgba { r: 40u8, g: 240u8, b: 168u8, a: 255u8 }
+    pub aurora_color_b: Rgba = Rgba { r: 138u8, g: 72u8, b: 255u8, a: 255u8 }
+    pub time_sec: f32 = 0.0f32
+    pub sky_shader: Shader3DId = Shader3DId.NONE
 }
 
 pub fn Skybox3D.default() -> Skybox3D {
@@ -420,6 +426,43 @@ pub fn eval_sky_rgb_hdr(sky: Skybox3D, dir: math.Vec3) -> (f32, f32, f32) {
         r = r + boost
         g = g + boost * 0.96f32
         b = b + boost * 0.85f32
+    }
+    let t_sky = if std.f32.is_finite(sky.time_sec) { sky.time_sec } else { 0.0f32 }
+    if sky.star_density > 0.0f32 && d.y > -0.05f32 {
+        let sd = std.f32.clamp(sky.star_density, 0.0f32, 1.0f32)
+        let ix = std.f32.floor(d.x * 96.0f32)
+        let iy = std.f32.floor(d.y * 96.0f32)
+        let iz = std.f32.floor(d.z * 96.0f32)
+        let sraw = std.f32.sin(ix * 127.1f32 + iy * 311.7f32 + iz * 74.7f32) * 43758.5453f32
+        let h = sraw - std.f32.floor(sraw)
+        let thr = 1.0f32 - sd * 0.04f32
+        if h > thr {
+            let tw = 0.65f32 + 0.35f32 * std.f32.sin(t_sky * 2.5f32 + h * 120.0f32)
+            let hf = std.f32.clamp((d.y + 0.05f32) * 4.0f32, 0.0f32, 1.0f32)
+            let sb = ((h - thr) / std.f32.max(1.0f32 - thr, 0.0001f32)) * tw * hf * 1.4f32
+            r = r + sb
+            g = g + sb * 0.97f32
+            b = b + sb * 1.08f32
+        }
+    }
+    if sky.aurora_strength > 0.0f32 && d.y > 0.02f32 {
+        let ast = std.f32.max(sky.aurora_strength, 0.0f32)
+        let inv_y = 1.0f32 / std.f32.max(d.y, 0.08f32)
+        let px = d.x * inv_y
+        let pz = d.z * inv_y
+        let w1 = std.f32.sin(px * 1.4f32 + t_sky * 0.35f32 + std.f32.sin(pz * 0.9f32 - t_sky * 0.2f32) * 1.2f32)
+        let w2 = std.f32.sin(pz * 1.8f32 - t_sky * 0.28f32 + std.f32.cos(px * 1.1f32 + t_sky * 0.22f32) * 1.1f32)
+        let bw = std.f32.max(0.0f32, 0.5f32 + 0.5f32 * w1) * std.f32.max(0.0f32, 0.5f32 + 0.5f32 * w2)
+        let band = bw * bw * std.f32.sqrt(bw)
+        let env = std.f32.clamp((d.y - 0.02f32) * 4.0f32, 0.0f32, 1.0f32) * std.f32.clamp((1.0f32 - d.y) * 1.8f32, 0.0f32, 1.0f32)
+        let mk = std.f32.clamp(0.5f32 + 0.5f32 * std.f32.sin(px * 0.8f32 + pz * 0.6f32 + t_sky * 0.18f32), 0.0f32, 1.0f32)
+        let ar = (sky.aurora_color_a.r.to_f32() * (1.0f32 - mk) + sky.aurora_color_b.r.to_f32() * mk) / 255.0f32
+        let ag = (sky.aurora_color_a.g.to_f32() * (1.0f32 - mk) + sky.aurora_color_b.g.to_f32() * mk) / 255.0f32
+        let ab = (sky.aurora_color_a.b.to_f32() * (1.0f32 - mk) + sky.aurora_color_b.b.to_f32() * mk) / 255.0f32
+        let ak = band * env * ast
+        r = r + ar * ak
+        g = g + ag * ak
+        b = b + ab * ak
     }
     (std.f32.clamp(r, 0.0f32, 65504.0f32), std.f32.clamp(g, 0.0f32, 65504.0f32), std.f32.clamp(b, 0.0f32, 65504.0f32))
 }
@@ -1533,10 +1576,114 @@ pub fn LightRig.shade_surface(
     }
 }
 
-/// Indexed triangle mesh in local object space.
+/// Indexed triangle mesh in local object space with optional per-vertex tangents (`xyz` + handedness `w = ±1`).
 pub struct Mesh3D {
     pub vertices: Vec<Vertex3D>
     pub indices: Vec<u32>
+    pub tangents: Vec<math.Vec4> = []
+}
+
+priv fn fallback_tangent_for_normal(n: math.Vec3) -> math.Vec4 {
+    let un = if n.is_finite() && n.length_sq() > 1e-8f32 { n.normalize_or_zero() } else { math.Vec3.Y }
+    let ref_axis = if std.f32.abs(un.x) < 0.9f32 { math.Vec3.X } else { math.Vec3.Z }
+    let t = ref_axis.sub(un.scale(un.dot(ref_axis))).normalize_or_zero()
+    let ft = if t.is_finite() && t.length_sq() > 1e-8f32 { t } else { math.Vec3.X }
+    math.Vec4.new(ft.x, ft.y, ft.z, 1.0f32)
+}
+
+/// Computes area-weighted, Gram-Schmidt orthogonalized per-vertex tangents (`xyz` + handedness `w = ±1`).
+/// Degenerate or non-finite UV triangles fall back deterministically to an orthonormal tangent frame.
+pub fn compute_mesh_tangents(vertices: [Vertex3D], indices: [u32]) -> Vec<math.Vec4> {
+    let vn = vertices.len()
+    let out: Vec<math.Vec4> = Vec.with_capacity(vn)
+    if vn == 0u64 { return out }
+    let t_acc: Vec<math.Vec3> = Vec.filled(vn, math.Vec3.ZERO)
+    let b_acc: Vec<math.Vec3> = Vec.filled(vn, math.Vec3.ZERO)
+    let tri_end = (indices.len() / 3u64) * 3u64
+    let ki: u64 = 0u64
+    while ki + 2u64 < tri_end {
+        let i0 = indices[ki].to_u64()
+        let i1 = indices[ki + 1u64].to_u64()
+        let i2 = indices[ki + 2u64].to_u64()
+        ki = ki + 3u64
+        if i0 >= vn || i1 >= vn || i2 >= vn { continue }
+        let v0 = vertices[i0]
+        let v1 = vertices[i1]
+        let v2 = vertices[i2]
+        let dp1 = v1.pos.sub(v0.pos)
+        let dp2 = v2.pos.sub(v0.pos)
+        let du1 = v1.uv.x - v0.uv.x
+        let dv1 = v1.uv.y - v0.uv.y
+        let du2 = v2.uv.x - v0.uv.x
+        let dv2 = v2.uv.y - v0.uv.y
+        let denom = du1 * dv2 - du2 * dv1
+        if !std.f32.is_finite(denom) || std.f32.abs(denom) <= 1e-8f32 { continue }
+        let inv_d = 1.0f32 / denom
+        let sdir = dp1.scale(dv2).sub(dp2.scale(dv1)).scale(inv_d)
+        let tdir = dp2.scale(du1).sub(dp1.scale(du2)).scale(inv_d)
+        if !sdir.is_finite() || !tdir.is_finite() { continue }
+        t_acc[i0] = t_acc[i0].add(sdir)
+        t_acc[i1] = t_acc[i1].add(sdir)
+        t_acc[i2] = t_acc[i2].add(sdir)
+        b_acc[i0] = b_acc[i0].add(tdir)
+        b_acc[i1] = b_acc[i1].add(tdir)
+        b_acc[i2] = b_acc[i2].add(tdir)
+    }
+    for i in 0..vn {
+        let n = if vertices[i].normal.is_finite() && vertices[i].normal.length_sq() > 1e-8f32 {
+            vertices[i].normal.normalize_or_zero()
+        } else {
+            math.Vec3.Y
+        }
+        let ta = t_acc[i]
+        let ba = b_acc[i]
+        let ortho = ta.sub(n.scale(n.dot(ta)))
+        if !ortho.is_finite() || ortho.length_sq() <= 1e-8f32 {
+            out.push(fallback_tangent_for_normal(n))
+        } else {
+            let tu = ortho.normalize_or_zero()
+            let w = if n.cross(tu).dot(ba) < 0.0f32 { -1.0f32 } else { 1.0f32 }
+            out.push(math.Vec4.new(tu.x, tu.y, tu.z, w))
+        }
+    }
+    out
+}
+
+/// Populates `m.tangents` with area-weighted orthonormal per-vertex tangents (`xyz` + `w = ±1`).
+pub fn Mesh3D.compute_tangents(mut m: Mesh3D) {
+    m.tangents = compute_mesh_tangents(m.vertices, m.indices)
+}
+
+/// Generates an inward-facing unit sphere sky dome mesh for custom `Skybox3D.sky_shader` rendering.
+pub fn gen_sky_dome_mesh(rings: u32, slices: u32) -> Mesh3D {
+    let rg = std.num.clamp(rings, 4u32, 48u32)
+    let sl = std.num.clamp(slices, 8u32, 64u32)
+    let verts: Vec<Vertex3D> = Vec.with_capacity((rg + 1u32).to_u64() * (sl + 1u32).to_u64())
+    let idxs: Vec<u32> = Vec.with_capacity(rg.to_u64() * sl.to_u64() * 6u64)
+    for ri in 0..(rg + 1u32) {
+        let v = ri.to_f32() / rg.to_f32()
+        let phi = v * std.f32.PI
+        let sp = std.f32.sin(phi)
+        let cp = std.f32.cos(phi)
+        for si in 0..(sl + 1u32) {
+            let u = si.to_f32() / sl.to_f32()
+            let theta = u * 2.0f32 * std.f32.PI
+            let d = math.Vec3.new(sp * std.f32.cos(theta), cp, sp * std.f32.sin(theta))
+            verts.push(Vertex3D.new(d, d, math.Vec2.new(u, v), WHITE))
+        }
+    }
+    let stride = sl + 1u32
+    for ri in 0..rg {
+        for si in 0..sl {
+            let i0 = ri * stride + si
+            let i1 = i0 + 1u32
+            let i2 = i0 + stride
+            let i3 = i2 + 1u32
+            idxs.push(i0); idxs.push(i1); idxs.push(i2)
+            idxs.push(i1); idxs.push(i3); idxs.push(i2)
+        }
+    }
+    Mesh3D { vertices: verts, indices: idxs }
 }
 
 priv fn push_face_quad(
@@ -1820,6 +1967,7 @@ pub fn get_mesh_bounding_box(mesh: view Mesh3D) -> math.Aabb {
 pub struct Batcher3D {
     pub vertices: Vec<Vertex3D>
     pub indices: Vec<u32>
+    pub tangents: Vec<math.Vec4>
     pub commands: Vec<DrawCmd>
     pub camera: Option<Camera3D> = .None
     pub light_rig: LightRig
@@ -1833,10 +1981,12 @@ pub struct Batcher3D {
 pub fn Batcher3D.with_capacity(max_verts: u64, max_indices: u64, max_cmds: u64) -> Batcher3D {
     let vertices: Vec<Vertex3D> = Vec.with_capacity(max_verts)
     let indices: Vec<u32> = Vec.with_capacity(max_indices)
+    let tangents: Vec<math.Vec4> = []
     let commands: Vec<DrawCmd> = Vec.with_capacity(max_cmds)
     Batcher3D {
         vertices,
         indices,
+        tangents,
         commands,
         camera: .None,
         light_rig: LightRig.default(),
@@ -1855,6 +2005,7 @@ pub fn Batcher3D.new() -> Batcher3D {
 pub fn Batcher3D.clear(mut b: Batcher3D) {
     b.vertices.clear()
     b.indices.clear()
+    b.tangents.clear()
     b.commands.clear()
     b.camera = .None
 }
@@ -1862,6 +2013,7 @@ pub fn Batcher3D.clear(mut b: Batcher3D) {
 pub fn Batcher3D.clear_geometry(mut b: Batcher3D) {
     b.vertices.clear()
     b.indices.clear()
+    b.tangents.clear()
     b.commands.clear()
 }
 
@@ -1977,11 +2129,30 @@ pub fn Batcher3D.push_mesh(
         if mesh.indices[k].to_u64() >= v_len { return }
     }
     let base = base_u64.to_u32()
+    let has_t = mesh.tangents.len() == v_len
+    let det_sign = if transform.x_axis.truncate().dot(transform.y_axis.truncate().cross(transform.z_axis.truncate())) < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    if has_t {
+        while b.tangents.len() < base_u64 {
+            b.tangents.push(fallback_tangent_for_normal(b.vertices[b.tangents.len()].normal))
+        }
+    }
     for i in 0..v_len {
         let v = mesh.vertices[i]
         let p = transform.transform_point3(v.pos)
         let n = transform.transform_vector3(v.normal).normalize_or_zero()
         b.vertices.push(Vertex3D.new(p, n, v.uv, v.color.tint(tint)))
+        if has_t {
+            let tm = mesh.tangents[i]
+            let tw_raw = transform.transform_vector3(math.Vec3.new(tm.x, tm.y, tm.z))
+            let tw_o = tw_raw.sub(n.scale(n.dot(tw_raw)))
+            if tw_o.is_finite() && tw_o.length_sq() > 1e-8f32 {
+                let tu = tw_o.normalize_or_zero()
+                let hw = (if tm.w < 0.0f32 { -1.0f32 } else { 1.0f32 }) * det_sign
+                b.tangents.push(math.Vec4.new(tu.x, tu.y, tu.z, hw))
+            } else {
+                b.tangents.push(fallback_tangent_for_normal(n))
+            }
+        }
     }
     for k in 0..i_len {
         b.indices.push(base + mesh.indices[k])
@@ -2495,7 +2666,13 @@ pub fn GpuMeshSlotMap.insert(mut map: GpuMeshSlotMap, mesh: Mesh3D) -> GpuMeshId
     for k in 0..i_len {
         idxs.push(mesh.indices[k])
     }
-    let copy_mesh = Mesh3D { vertices: move verts, indices: move idxs }
+    let tangs: Vec<math.Vec4> = []
+    if mesh.tangents.len() == v_len {
+        for ti in 0..v_len {
+            tangs.push(mesh.tangents[ti])
+        }
+    }
+    let copy_mesh = Mesh3D { vertices: move verts, indices: move idxs, tangents: move tangs }
     let slot_idx: u32 = if map.free_list.len() > 0u64 {
         try {
             map.free_list.pop()?
@@ -2561,8 +2738,14 @@ pub fn GpuMeshSlotMap.update(mut map: GpuMeshSlotMap, id: GpuMeshId, mesh: Mesh3
     for k in 0..i_len {
         idxs.push(mesh.indices[k])
     }
+    let tangs: Vec<math.Vec4> = []
+    if mesh.tangents.len() == v_len {
+        for ti in 0..v_len {
+            tangs.push(mesh.tangents[ti])
+        }
+    }
     let idx = id.id.to_u64()
-    map.slots[idx].mesh = .Some(Mesh3D { vertices: move verts, indices: move idxs })
+    map.slots[idx].mesh = .Some(Mesh3D { vertices: move verts, indices: move idxs, tangents: move tangs })
     true
 }
 
@@ -2602,6 +2785,28 @@ pub fn GpuMeshSlotMap.slot_vertex(map: GpuMeshSlotMap, idx: u64, vi: u64) -> Ver
         }
     }
     Vertex3D.new(math.Vec3.ZERO, math.Vec3.ZERO, math.Vec2.ZERO, BLANK)
+}
+
+pub fn GpuMeshSlotMap.slot_tangent(map: GpuMeshSlotMap, idx: u64, vi: u64) -> math.Vec4 {
+    if idx < map.slots.len() && map.slots[idx].alive {
+        match map.slots[idx].mesh {
+            .Some(ref_m) => {
+                if vi < ref_m.tangents.len() {
+                    return ref_m.tangents[vi]
+                }
+            }
+            .None => {}
+        }
+    }
+    math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32)
+}
+
+pub fn GpuMeshSlotMap.slot_has_tangents(map: GpuMeshSlotMap, idx: u64) -> bool {
+    if idx >= map.slots.len() || !map.slots[idx].alive { return false }
+    match map.slots[idx].mesh {
+        .Some(ref_m) => ref_m.tangents.len() == ref_m.vertices.len() && ref_m.tangents.len() > 0u64,
+        .None => false,
+    }
 }
 
 pub fn GpuMeshSlotMap.slot_index(map: GpuMeshSlotMap, idx: u64, ki: u64) -> u32 {
@@ -3504,6 +3709,7 @@ priv struct C3dClipVert {
     clip: math.Vec4
     wpos: math.Vec3
     wnrm: math.Vec3
+    wtang: math.Vec4
     uv: math.Vec2
     other: math.Vec3
     a: f32
@@ -3514,6 +3720,7 @@ priv struct C3dClipVert {
 priv fn zero_c3d_clip_vert() -> C3dClipVert {
     C3dClipVert {
         clip: math.Vec4.ZERO, wpos: math.Vec3.ZERO, wnrm: math.Vec3.ZERO,
+        wtang: math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32),
         uv: math.Vec2.ZERO, other: math.Vec3.ZERO, a: 0.0f32,
         v_aux0: math.Vec4.ZERO, v_aux1: math.Vec4.ZERO,
     }
@@ -3521,7 +3728,7 @@ priv fn zero_c3d_clip_vert() -> C3dClipVert {
 
 priv fn copy_c3d_clip_vert(v: view C3dClipVert) -> C3dClipVert {
     C3dClipVert {
-        clip: v.clip, wpos: v.wpos, wnrm: v.wnrm, uv: v.uv,
+        clip: v.clip, wpos: v.wpos, wnrm: v.wnrm, wtang: v.wtang, uv: v.uv,
         other: v.other, a: v.a, v_aux0: v.v_aux0, v_aux1: v.v_aux1,
     }
 }
@@ -3531,6 +3738,7 @@ priv fn lerp_c3d_clip(a: view C3dClipVert, b: view C3dClipVert, t: f32) -> C3dCl
         clip: math.Vec4.lerp(a.clip, b.clip, t),
         wpos: math.Vec3.lerp(a.wpos, b.wpos, t),
         wnrm: math.Vec3.lerp(a.wnrm, b.wnrm, t),
+        wtang: math.Vec4.lerp(a.wtang, b.wtang, t),
         uv: math.Vec2.lerp(a.uv, b.uv, t),
         other: math.Vec3.lerp(a.other, b.other, t),
         a: a.a + (b.a - a.a) * t,
@@ -3570,6 +3778,7 @@ priv struct C3dScreenVert {
     inv_w: f32
     wpos: math.Vec3
     wnrm: math.Vec3
+    wtang: math.Vec4
     uv: math.Vec2
     other: math.Vec3
     a: f32
@@ -3586,12 +3795,29 @@ priv fn project_c3d_vert(cv: view C3dClipVert, fw: f32, fh: f32) -> C3dScreenVer
         inv_w,
         wpos: cv.wpos,
         wnrm: cv.wnrm,
+        wtang: cv.wtang,
         uv: cv.uv,
         other: cv.other,
         a: cv.a,
         v_aux0: cv.v_aux0,
         v_aux1: cv.v_aux1,
     }
+}
+
+priv fn transform_tangent_world_cpu(model: math.Mat4, t: math.Vec4, wn: math.Vec3) -> math.Vec4 {
+    let m0 = model.x_axis.truncate()
+    let m1 = model.y_axis.truncate()
+    let m2 = model.z_axis.truncate()
+    let det = m0.dot(m1.cross(m2))
+    let tr = m0.scale(t.x).add(m1.scale(t.y)).add(m2.scale(t.z))
+    let n = if wn.length_sq() > 1e-16f32 { wn.normalize_or_zero() } else { math.Vec3.Y }
+    let o = tr.sub(n.scale(n.dot(tr)))
+    if !o.is_finite() || o.length_sq() <= 1e-16f32 {
+        return fallback_tangent_for_normal(n)
+    }
+    let u = o.normalize_or_zero()
+    let hw = (if t.w < 0.0f32 { -1.0f32 } else { 1.0f32 }) * (if det < 0.0f32 { -1.0f32 } else { 1.0f32 })
+    math.Vec4.new(u.x, u.y, u.z, hw)
 }
 
 priv fn rasterize_shadow_tris_3d_custom_atlas(
@@ -4316,6 +4542,7 @@ priv fn Framebuffer.rasterize_tris_3d_custom(
     vp: math.Mat4,
     scene: view Shader3DSceneUniforms,
     verts: [Vertex3D],
+    tangents: [math.Vec4],
     indices: [u32],
     first_index: u64,
     index_count: u64,
@@ -4341,8 +4568,10 @@ priv fn Framebuffer.rasterize_tris_3d_custom(
     let fh = fb.height.to_f32()
     let w_u64 = fb.width.to_u64()
     let v_len = verts.len()
+    let has_tangs = tangents.len() == v_len
     let i_len = indices.len()
     let need_deriv = shaders_3d.uses_derivatives(shader_id)
+    let need_tang = shaders_3d.uses_tangent(shader_id)
     let idx = first_index
     let end = first_index + index_count
     while idx + 2u64 < end && idx + 2u64 < i_len {
@@ -4353,16 +4582,22 @@ priv fn Framebuffer.rasterize_tris_3d_custom(
             let va = verts[i0]
             let vb = verts[i1]
             let vc = verts[i2]
+            let lta = if has_tangs { tangents[i0] } else { fallback_tangent_for_normal(va.normal) }
+            let ltb = if has_tangs { tangents[i1] } else { fallback_tangent_for_normal(vb.normal) }
+            let ltc = if has_tangs { tangents[i2] } else { fallback_tangent_for_normal(vc.normal) }
             let ca = va.color.tint(tint)
             let cb = vb.color.tint(tint)
             let cc = vc.color.tint(tint)
-            let (pa, na, va0, va1) = shaders_3d.eval_vertex_ex(shader_id, va.pos, va.normal, va.uv, ca, model, instance_id, scene, textures)
-            let (pb, nb, vb0, vb1) = shaders_3d.eval_vertex_ex(shader_id, vb.pos, vb.normal, vb.uv, cb, model, instance_id, scene, textures)
-            let (pc, nc, vc0, vc1) = shaders_3d.eval_vertex_ex(shader_id, vc.pos, vc.normal, vc.uv, cc, model, instance_id, scene, textures)
+            let (pa, na, va0, va1) = shaders_3d.eval_vertex_ex_tang(shader_id, va.pos, va.normal, lta, va.uv, ca, model, instance_id, scene, textures)
+            let (pb, nb, vb0, vb1) = shaders_3d.eval_vertex_ex_tang(shader_id, vb.pos, vb.normal, ltb, vb.uv, cb, model, instance_id, scene, textures)
+            let (pc, nc, vc0, vc1) = shaders_3d.eval_vertex_ex_tang(shader_id, vc.pos, vc.normal, ltc, vc.uv, cc, model, instance_id, scene, textures)
+            let wta = if need_tang { transform_tangent_world_cpu(model, lta, na) } else { math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32) }
+            let wtb = if need_tang { transform_tangent_world_cpu(model, ltb, nb) } else { math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32) }
+            let wtc = if need_tang { transform_tangent_world_cpu(model, ltc, nc) } else { math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32) }
             let poly: [C3dClipVert; 6] = [
-                C3dClipVert { clip: vp.mul_vec4(pa.extend(1.0f32)), wpos: pa, wnrm: na, uv: va.uv, other: math.Vec3.new(ca.r.to_f32() / 255.0f32, ca.g.to_f32() / 255.0f32, ca.b.to_f32() / 255.0f32), a: ca.a.to_f32() / 255.0f32, v_aux0: va0, v_aux1: va1 },
-                C3dClipVert { clip: vp.mul_vec4(pb.extend(1.0f32)), wpos: pb, wnrm: nb, uv: vb.uv, other: math.Vec3.new(cb.r.to_f32() / 255.0f32, cb.g.to_f32() / 255.0f32, cb.b.to_f32() / 255.0f32), a: cb.a.to_f32() / 255.0f32, v_aux0: vb0, v_aux1: vb1 },
-                C3dClipVert { clip: vp.mul_vec4(pc.extend(1.0f32)), wpos: pc, wnrm: nc, uv: vc.uv, other: math.Vec3.new(cc.r.to_f32() / 255.0f32, cc.g.to_f32() / 255.0f32, cc.b.to_f32() / 255.0f32), a: cc.a.to_f32() / 255.0f32, v_aux0: vc0, v_aux1: vc1 },
+                C3dClipVert { clip: vp.mul_vec4(pa.extend(1.0f32)), wpos: pa, wnrm: na, wtang: wta, uv: va.uv, other: math.Vec3.new(ca.r.to_f32() / 255.0f32, ca.g.to_f32() / 255.0f32, ca.b.to_f32() / 255.0f32), a: ca.a.to_f32() / 255.0f32, v_aux0: va0, v_aux1: va1 },
+                C3dClipVert { clip: vp.mul_vec4(pb.extend(1.0f32)), wpos: pb, wnrm: nb, wtang: wtb, uv: vb.uv, other: math.Vec3.new(cb.r.to_f32() / 255.0f32, cb.g.to_f32() / 255.0f32, cb.b.to_f32() / 255.0f32), a: cb.a.to_f32() / 255.0f32, v_aux0: vb0, v_aux1: vb1 },
+                C3dClipVert { clip: vp.mul_vec4(pc.extend(1.0f32)), wpos: pc, wnrm: nc, wtang: wtc, uv: vc.uv, other: math.Vec3.new(cc.r.to_f32() / 255.0f32, cc.g.to_f32() / 255.0f32, cc.b.to_f32() / 255.0f32), a: cc.a.to_f32() / 255.0f32, v_aux0: vc0, v_aux1: vc1 },
                 zero_c3d_clip_vert(), zero_c3d_clip_vert(), zero_c3d_clip_vert(),
             ]
             let buf1: [C3dClipVert; 6] = [zero_c3d_clip_vert(), zero_c3d_clip_vert(), zero_c3d_clip_vert(), zero_c3d_clip_vert(), zero_c3d_clip_vert(), zero_c3d_clip_vert()]
@@ -4454,7 +4689,17 @@ priv fn Framebuffer.rasterize_tris_3d_custom(
                                             }
                                             let sh = sample_shadow_csm_pcss(shadow_map, atlas_w, atlas_h, shadow_cfg, csm_cfg, wpos, cam_pos)
                                             let suv = math.Vec2.new(px / fw, py / fh)
-                                            let rgba = shaders_3d.eval_fragment_ex_full(shader_id, wpos, wn, uv, vc_col, scene, texture, textures, sh, suv, sky, has_ibl, fog, mat_ext, extra_lights, v0i, v1i, d_deltas)
+                                            let wt = if need_tang {
+                                                math.Vec4.new(
+                                                    a.wtang.x * pc0 + b.wtang.x * pc1 + c.wtang.x * pc2,
+                                                    a.wtang.y * pc0 + b.wtang.y * pc1 + c.wtang.y * pc2,
+                                                    a.wtang.z * pc0 + b.wtang.z * pc1 + c.wtang.z * pc2,
+                                                    a.wtang.w * pc0 + b.wtang.w * pc1 + c.wtang.w * pc2,
+                                                )
+                                            } else {
+                                                math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32)
+                                            }
+                                            let rgba = shaders_3d.eval_fragment_ex_full_tang(shader_id, wpos, wn, wt, uv, vc_col, scene, texture, textures, sh, suv, sky, has_ibl, fog, mat_ext, extra_lights, v0i, v1i, d_deltas)
                                             if rgba.3 > 0.0f32 {
                                                 if rs.depth_write { fb.depth[d_idx] = z }
                                                 if fb.hdr {
@@ -4507,8 +4752,46 @@ pub fn Framebuffer.rasterize_mesh_3d_custom(
     if fb.width == 0u32 || fb.height == 0u32 || !shaders_3d.is_valid(shader_id) { return }
     let vp = cam.view_projection(fb.width.to_f32() / fb.height.to_f32())
     let scene = Shader3DSceneUniforms.pack(vp, model, cam.position, time_sec, light_rig, shadow_cfg, fog, fb.hdr)
+    let empty_t: Vec<math.Vec4> = []
     fb.rasterize_tris_3d_custom(
-        cam.position, vp, scene, verts, indices, 0u64, indices.len(), model, instance_id,
+        cam.position, vp, scene, verts, empty_t, indices, 0u64, indices.len(), model, instance_id,
+        texture, tint, fog, mat_ext, extra_lights, shaders_3d, shader_id, textures,
+        shadow_map, atlas_w, atlas_h, shadow_cfg, csm_cfg, sky, has_ibl,
+    )
+}
+
+/// Depth-buffered custom 3D WGSL shader rasterization with explicit per-vertex `vec4` tangents.
+pub fn Framebuffer.rasterize_mesh_3d_custom_tang(
+    mut fb: Framebuffer,
+    cam: Camera3D,
+    verts: [Vertex3D],
+    tangents: [math.Vec4],
+    indices: [u32],
+    model: math.Mat4,
+    instance_id: u32,
+    texture: TextureId,
+    tint: Rgba,
+    light_rig: view LightRig,
+    fog: Fog3D,
+    mat_ext: Material3DExt,
+    extra_lights: view ExtraLights3D,
+    shaders_3d: view Shader3DSlotMap,
+    shader_id: Shader3DId,
+    time_sec: f32,
+    textures: TextureSlotMap,
+    shadow_map: [f32],
+    atlas_w: u32,
+    atlas_h: u32,
+    shadow_cfg: view ShadowConfig,
+    csm_cfg: view CsmShadowConfig,
+    sky: Skybox3D,
+    has_ibl: bool,
+) {
+    if fb.width == 0u32 || fb.height == 0u32 || !shaders_3d.is_valid(shader_id) { return }
+    let vp = cam.view_projection(fb.width.to_f32() / fb.height.to_f32())
+    let scene = Shader3DSceneUniforms.pack(vp, model, cam.position, time_sec, light_rig, shadow_cfg, fog, fb.hdr)
+    fb.rasterize_tris_3d_custom(
+        cam.position, vp, scene, verts, tangents, indices, 0u64, indices.len(), model, instance_id,
         texture, tint, fog, mat_ext, extra_lights, shaders_3d, shader_id, textures,
         shadow_map, atlas_w, atlas_h, shadow_cfg, csm_cfg, sky, has_ibl,
     )
@@ -4537,7 +4820,7 @@ pub fn Framebuffer.rasterize_batch_3d_custom(
     for ci in 0..batch.commands.len() {
         let cmd = batch.commands[ci]
         fb.rasterize_tris_3d_custom(
-            cam.position, vp, scene, batch.vertices, batch.indices, cmd.first_index.to_u64(), cmd.index_count.to_u64(),
+            cam.position, vp, scene, batch.vertices, batch.tangents, batch.indices, cmd.first_index.to_u64(), cmd.index_count.to_u64(),
             math.Mat4.IDENTITY, 0u32, cmd.texture, WHITE, batch.fog, batch.material_ext, batch.extra_lights,
             shaders_3d, shader_id, textures, shadow_map, atlas_w, atlas_h, shadow_cfg, csm_cfg, sky, has_ibl,
         )

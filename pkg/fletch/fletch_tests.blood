@@ -15583,3 +15583,122 @@ test "M85A physics3d Baumgarte divisor, sleep skip, linearized AgX, F0 sky IBL a
     assert pe.r > pe.b + 40u8
     assert pr.b > pr.r
 }
+
+test "M85B vec4 tangents, skin_tangents_into, Shader3D TBN 5-target emitters, Skybox3D FX/sky_shader, and 2D WGSL/GLSL ES 300 emitters" {
+    let sphere = gen_mesh_sphere(1.0f32, 12u32, 10u32, WHITE)
+    sphere.compute_tangents()
+    assert sphere.tangents.len() == sphere.vertices.len()
+    for i in 0..sphere.vertices.len() {
+        let t = sphere.tangents[i]
+        let n = sphere.vertices[i].normal.normalize_or_zero()
+        let tv = math.Vec3.new(t.x, t.y, t.z)
+        assert (tv.length() - 1.0f32).abs() < 0.01f32
+        assert tv.dot(n).abs() < 0.05f32
+        assert (t.w == 1.0f32 || t.w == -1.0f32)
+    }
+
+    // Degenerate zero-UV triangle must fall back cleanly to an orthonormal tangent.
+    let degen = Mesh3D {
+        vertices: [
+            Vertex3D { pos: math.Vec3.new(0.0f32, 0.0f32, 0.0f32), normal: math.Vec3.Y, uv: math.Vec2.ZERO, color: WHITE },
+            Vertex3D { pos: math.Vec3.new(1.0f32, 0.0f32, 0.0f32), normal: math.Vec3.Y, uv: math.Vec2.ZERO, color: WHITE },
+            Vertex3D { pos: math.Vec3.new(0.0f32, 0.0f32, 1.0f32), normal: math.Vec3.Y, uv: math.Vec2.ZERO, color: WHITE },
+        ],
+        indices: [0u32, 1u32, 2u32],
+    }
+    degen.compute_tangents()
+    assert degen.tangents.len() == 3u64
+    let dt0 = degen.tangents[0u64]
+    assert (math.Vec3.new(dt0.x, dt0.y, dt0.z).length() - 1.0f32).abs() < 0.01f32
+    assert math.Vec3.new(dt0.x, dt0.y, dt0.z).dot(math.Vec3.Y).abs() < 0.01f32
+
+    // skin_tangents_into rotates tangent xyz and preserves handedness w.
+    let skin = SkinWeights {
+        joints: [[0u16, 0u16, 0u16, 0u16]],
+        weights: [[1.0f32, 0.0f32, 0.0f32, 0.0f32]],
+    }
+    let rot_y = math.Mat4.from_rotation_y(1.5707963f32)
+    let base_t = [math.Vec4.new(1.0f32, 0.0f32, 0.0f32, -1.0f32)]
+    let dst_t = [math.Vec4.ZERO]
+    skin_tangents_into(base_t, skin, [rot_y], mut dst_t)
+    assert dst_t[0u64].x.abs() < 0.01f32 && dst_t[0u64].z.abs() > 0.99f32 && dst_t[0u64].w == -1.0f32
+
+    // Shader3D tangent helpers must emit across all 5 GPU targets.
+    let tang_wgsl = "fn shade_3d(wpos: vec3f, normal: vec3f, uv: vec2f, color: vec4f) -> vec4f {\n  let wt = vertex_tangent();\n  let n = tangent_to_world(normalize(vec3f(0.6, 0.0, 0.8)));\n  let k = (wpos.x + normal.x + uv.x + color.r + abs(wt.w)) * 0.0;\n  return vec4f(clamp(n * 0.5 + vec3f(0.5) + vec3f(k), vec3f(0.0), vec3f(1.0)), 1.0);\n}\n"
+    let s3m = Shader3DSlotMap.new()
+    let tid = s3m.load_wgsl("m85b_tbn", tang_wgsl)?
+    assert s3m.uses_tangent(tid)
+    let msl = s3m.emit_msl(tid) ?? ""
+    let .Some((gvs, _, gfs)) = s3m.emit_glsl450(tid) else { assert false; return }
+    let hlsl = s3m.emit_hlsl50(tid) ?? ""
+    let wgsl = s3m.emit_wgsl(tid) ?? ""
+    let .Some((e3vs, _, e3fs)) = s3m.emit_glsl300(tid) else { assert false; return }
+    assert msl.contains("_tangs [[buffer(4)]]") && msl.contains("f3d_tangent_to_world")
+    assert gvs.contains("layout(location=9) in vec4 a_tang") && gfs.contains("f3d_tangent_to_world")
+    assert hlsl.contains("TEXCOORD5") && hlsl.contains("f3d_tangent_to_world")
+    assert wgsl.contains("@location(9)") && wgsl.contains("f3d_tangent_to_world")
+    assert e3vs.contains("layout(location=9) in vec4 a_tang") && e3fs.contains("f3d_tangent_to_world")
+
+    // 2D ShaderId emitters: WGSL 2D + GLSL ES 3.00 with empty and non-empty Params.
+    let sm = ShaderSlotMap.new()
+    let empty_src = "fn shade(uv: vec2f, px: vec2f) -> vec4f { let c = sample_tex(uv); let d = sample_depth(uv); let s = sample_shadow(uv); return vec4f(c.rgb * d * s + vec3f(px.x * 0.0), 1.0); }"
+    let param_src = "struct Params { gain: f32, }\nfn shade(uv: vec2f, px: vec2f) -> vec4f { return vec4f(vec3f(params.gain * uv.x + px.y * 0.0), 1.0); }"
+    let sid_e = sm.load_wgsl("m85b_2d_empty", empty_src)?
+    let sid_p = sm.load_wgsl("m85b_2d_param", param_src)?
+    let w_e = sm.emit_wgsl_2d_source(sid_e)?
+    let w_p = sm.emit_wgsl_2d_source(sid_p)?
+    let g_e = sm.emit_glsl_es300_source(sid_e)?
+    let g_p = sm.emit_glsl_es300_source(sid_p)?
+    assert w_e.contains("pad0: vec4f") && w_e.contains("vs_c2d") && w_e.contains("fs_c2d") && w_e.contains("_depth_tex") && w_e.contains("_shadow_tex")
+    assert !w_p.contains("pad0: vec4f") && w_p.contains("struct Params") && w_p.contains("var<uniform> params: Params")
+    assert g_e.contains("#version 300 es") && g_e.contains("UFrame") && g_e.contains("UParams") && g_e.contains("_depth_tex") && g_e.contains("_shadow_tex")
+    assert g_p.contains("float f_0;")
+
+    // Skybox3D starfield/aurora + sky_shader dome on Headless.Software.
+    let sky_fx = Skybox3D {
+        zenith: Rgba.rgb(4u8, 6u8, 18u8),
+        horizon: Rgba.rgb(12u8, 18u8, 36u8),
+        ground: Rgba.rgb(4u8, 4u8, 10u8),
+        sun_dir: math.Vec3.Y,
+        ibl_strength: 0.0f32,
+        sun_glow: 0.0f32,
+        star_density: 0.85f32,
+        aurora_strength: 1.0f32,
+        aurora_color_a: Rgba.rgb(40u8, 255u8, 160u8),
+        aurora_color_b: Rgba.rgb(120u8, 90u8, 255u8),
+        time_sec: 1.25f32,
+    }
+    let e_base = eval_sky_rgb_hdr(Skybox3D { zenith: sky_fx.zenith, horizon: sky_fx.horizon, ground: sky_fx.ground, sun_dir: math.Vec3.Y, ibl_strength: 0.0f32, sun_glow: 0.0f32 }, math.Vec3.new(0.2f32, 0.5f32, 0.8f32))
+    let e_fx = eval_sky_rgb_hdr(sky_fx, math.Vec3.new(0.2f32, 0.5f32, 0.8f32))
+    assert e_fx.0 >= e_base.0 && e_fx.1 >= e_base.1 && e_fx.2 >= e_base.2
+    assert (e_fx.1 - e_base.1) > 0.01f32 || (e_fx.2 - e_base.2) > 0.01f32
+
+    let cam = Camera3D { position: math.Vec3.new(0.0f32, 0.5f32, 4.0f32), target: math.Vec3.ZERO, up: math.Vec3.Y, fovy: 50.0f32, projection: .Perspective, z_near: 0.1f32, z_far: 50.0f32 }
+    let sky_sh_src = "fn shade_3d(wpos: vec3f, normal: vec3f, uv: vec2f, color: vec4f) -> vec4f { return vec4f(0.1 + (wpos.x + normal.x + uv.x + color.r) * 0.0, 0.8, 0.4, 1.0); }"
+    let (sw_tang, sw_dome) = provide { Headless.Software(40u32, 40u32) } {
+        let tsh = load_shader_3d_wgsl("m85b_sw_t", tang_wgsl)?
+        let ssh = load_shader_3d_wgsl("m85b_sw_s", sky_sh_src)?
+        clear_background(BLACK)
+        begin_mode_3d(cam)
+        begin_shader_mode_3d(tsh, 0.0f32)
+        draw_mesh_3d(sphere, math.Mat4.IDENTITY, TextureId.NONE, WHITE)
+        end_shader_mode_3d()
+        end_mode_3d()
+        let it = Headless.snapshot_image()
+
+        let sky_custom = sky_fx
+        sky_custom.sky_shader = ssh
+        clear_background(BLACK)
+        begin_mode_3d(cam)
+        draw_skybox_3d(sky_custom)
+        end_mode_3d()
+        let id = Headless.snapshot_image()
+        let _ = unload_shader_3d(ssh)
+        let _ = unload_shader_3d(tsh)
+        (it, id)
+    }
+    let pt = image_get_pixel(sw_tang, 20u32, 20u32)
+    let pd = image_get_pixel(sw_dome, 20u32, 8u32)
+    assert pt.r < 90u8 && pt.g > 100u8 && pt.b > 180u8
+    assert pd.g > 150u8 && pd.b > 60u8 && pd.r < 90u8
+}

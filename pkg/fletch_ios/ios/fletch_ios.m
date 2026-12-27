@@ -250,6 +250,9 @@ static const char *const kFletchMetalShaderSource =
     "struct FletchSkyboxUniforms {\n"
     "    float inv_vp[16];\n"
     "    float4 cam_pos;\n"
+    "    float4 fx_params;\n"
+    "    float4 aurora_a;\n"
+    "    float4 aurora_b;\n"
     "};\n"
     "\n"
     "struct Varyings {\n"
@@ -785,7 +788,38 @@ static const char *const kFletchMetalShaderSource =
     "    float3 far_p = (abs(far_h.w) > 1e-6f) ? (far_h.xyz / far_h.w) : float3(0.0f, 1.0f, 0.0f);\n"
     "    float3 dir = far_p - su.cam_pos.xyz;\n"
     "    float sky_max = (su.cam_pos.w > 1.5f) ? 65504.0f : 1.0f;\n"
-    "    return float4(fletch_eval_sky_rgb(dir, env, sky_max), 1.0f);\n"
+    "    float3 col = fletch_eval_sky_rgb(dir, env, sky_max);\n"
+    "    float dl = length(dir);\n"
+    "    float3 d = (dl > 1e-8f) ? (dir / dl) : float3(0.0f);\n"
+    "    float star_density = su.fx_params.x;\n"
+    "    float aurora_strength = su.fx_params.y;\n"
+    "    float t_sky = isfinite(su.fx_params.z) ? su.fx_params.z : 0.0f;\n"
+    "    if (star_density > 0.0f && d.y > -0.05f) {\n"
+    "        float sd = clamp(star_density, 0.0f, 1.0f);\n"
+    "        float ix = floor(d.x * 96.0f), iy = floor(d.y * 96.0f), iz = floor(d.z * 96.0f);\n"
+    "        float sraw = sin(ix * 127.1f + iy * 311.7f + iz * 74.7f) * 43758.5453f;\n"
+    "        float h = sraw - floor(sraw);\n"
+    "        float thr = 1.0f - sd * 0.04f;\n"
+    "        if (h > thr) {\n"
+    "            float tw = 0.65f + 0.35f * sin(t_sky * 2.5f + h * 120.0f);\n"
+    "            float hf = clamp((d.y + 0.05f) * 4.0f, 0.0f, 1.0f);\n"
+    "            float sb = ((h - thr) / max(1.0f - thr, 0.0001f)) * tw * hf * 1.4f;\n"
+    "            col += float3(sb, sb * 0.97f, sb * 1.08f);\n"
+    "        }\n"
+    "    }\n"
+    "    if (aurora_strength > 0.0f && d.y > 0.02f) {\n"
+    "        float ast = max(aurora_strength, 0.0f);\n"
+    "        float inv_y = 1.0f / max(d.y, 0.08f);\n"
+    "        float px = d.x * inv_y, pz = d.z * inv_y;\n"
+    "        float w1 = sin(px * 1.4f + t_sky * 0.35f + sin(pz * 0.9f - t_sky * 0.2f) * 1.2f);\n"
+    "        float w2 = sin(pz * 1.8f - t_sky * 0.28f + cos(px * 1.1f + t_sky * 0.22f) * 1.1f);\n"
+    "        float bw = max(0.0f, 0.5f + 0.5f * w1) * max(0.0f, 0.5f + 0.5f * w2);\n"
+    "        float band = bw * bw * sqrt(bw);\n"
+    "        float env_a = clamp((d.y - 0.02f) * 4.0f, 0.0f, 1.0f) * clamp((1.0f - d.y) * 1.8f, 0.0f, 1.0f);\n"
+    "        float mk = clamp(0.5f + 0.5f * sin(px * 0.8f + pz * 0.6f + t_sky * 0.18f), 0.0f, 1.0f);\n"
+    "        col += mix(su.aurora_a.xyz, su.aurora_b.xyz, mk) * (band * env_a * ast);\n"
+    "    }\n"
+    "    return float4(clamp(col, 0.0f, sky_max), 1.0f);\n"
     "}\n";
 
 #if !TARGET_OS_IPHONE
@@ -896,8 +930,10 @@ typedef struct FletchTexSlot {
 typedef struct FletchMeshSlot {
     __strong id<MTLBuffer> vbuf;
     __strong id<MTLBuffer> ibuf;
+    __strong id<MTLBuffer> tbuf;
     uint32_t vertCount;
     uint32_t indexCount;
+    uint32_t tangCount;
     uint32_t gen;
     uint32_t alive;
 } FletchMeshSlot;
@@ -943,6 +979,7 @@ typedef struct FletchShader3DSlot {
     __strong id<MTLRenderPipelineState> psoShadowInst;
     uint32_t gen;
     uint32_t alive;
+    uint32_t usesTangent;
 } FletchShader3DSlot;
 
 #if TARGET_OS_IPHONE
@@ -1127,6 +1164,15 @@ typedef struct FletchShader3DSlot {
     size_t shader3dFreeLen;
     size_t shader3dFreeCap;
 
+    float *pendingTangs;
+    size_t pendingTangCount;
+    size_t pendingTangCap;
+    id<MTLBuffer> fallbackTangBuf;
+    size_t fallbackTangCount;
+    id<MTLBuffer> tbuf3d[FLETCH_RING_SLOTS];
+    size_t tbuf3dCap[FLETCH_RING_SLOTS];
+    size_t tbuf3dOff[FLETCH_RING_SLOTS];
+
     FletchIosEvent events[FLETCH_IOS_EV_CAP];
     uint32_t evHead;
     uint32_t evTail;
@@ -1208,12 +1254,19 @@ typedef struct FletchShader3DSlot {
         for (size_t i = 0; i < meshLen; i++) {
             meshSlots[i].vbuf = nil;
             meshSlots[i].ibuf = nil;
+            meshSlots[i].tbuf = nil;
         }
         free(meshSlots);
         meshSlots = NULL;
     }
     free(meshFree);
     meshFree = NULL;
+    free(pendingTangs);
+    pendingTangs = NULL;
+    fallbackTangBuf = nil;
+    for (int i = 0; i < FLETCH_RING_SLOTS; i++) {
+        tbuf3d[i] = nil;
+    }
     if (rtSlots != NULL) {
         for (size_t i = 0; i < rtLen; i++) {
             rtSlots[i].depthTex = nil;
@@ -4585,6 +4638,7 @@ uint64_t fletch_ios_shader3d_create(uint64_t handle, const uint8_t *msl_src, siz
         ctx->shader3dSlots[slot].psoShadowInst = psoShI;
         ctx->shader3dSlots[slot].gen = gen;
         ctx->shader3dSlots[slot].alive = 1u;
+        ctx->shader3dSlots[slot].usesTangent = (strstr(msl_source, "_tangs [[buffer(4)]]") != NULL) ? 1u : 0u;
         return ((uint64_t)gen << 32) | (uint64_t)slot;
     }
 }
@@ -4796,6 +4850,48 @@ int32_t fletch_ios_draw_skybox_3d(
     }
 }
 
+static id<MTLBuffer> ensure_fallback_tang_buf(FletchIosCtx *ctx, size_t vert_count) {
+    if (ctx->fallbackTangBuf != nil && ctx->fallbackTangCount >= vert_count) return ctx->fallbackTangBuf;
+    size_t nc = vert_count < 64u ? 64u : vert_count;
+    if (nc > SIZE_MAX / (4u * sizeof(float))) return nil;
+    size_t nbytes = nc * 4u * sizeof(float);
+    id<MTLBuffer> nb = [ctx->device newBufferWithLength:nbytes options:MTLResourceStorageModeShared];
+    if (nb == nil) return nil;
+    float *p = (float *)nb.contents;
+    for (size_t i = 0u; i < nc; i++) {
+        p[i * 4u + 0u] = 1.0f; p[i * 4u + 1u] = 0.0f; p[i * 4u + 2u] = 0.0f; p[i * 4u + 3u] = 1.0f;
+    }
+    ctx->fallbackTangBuf = nb;
+    ctx->fallbackTangCount = nc;
+    return nb;
+}
+
+static id<MTLBuffer> resolve_tang_buf_for_draw(
+    FletchIosCtx *ctx,
+    uint32_t ringSlot,
+    size_t vert_count,
+    int useStatic,
+    id<MTLBuffer> staticTbuf,
+    uint32_t staticTangCount,
+    size_t *outOff
+) {
+    *outOff = 0u;
+    if (useStatic && staticTbuf != nil && (size_t)staticTangCount >= vert_count) {
+        return staticTbuf;
+    }
+    if (!useStatic && ctx->pendingTangs != NULL && ctx->pendingTangCount >= vert_count &&
+        vert_count <= SIZE_MAX / (4u * sizeof(float))) {
+        size_t tbytes = vert_count * 4u * sizeof(float);
+        size_t toff = 0u;
+        if (ensure_ring_space(ctx->device, &ctx->tbuf3d[ringSlot], NULL, &ctx->tbuf3dCap[ringSlot], &ctx->tbuf3dOff[ringSlot], tbytes, &toff, ctx)) {
+            memcpy((uint8_t *)ctx->tbuf3d[ringSlot].contents + toff, ctx->pendingTangs, tbytes);
+            *outOff = toff;
+            return ctx->tbuf3d[ringSlot];
+        }
+    }
+    return ensure_fallback_tang_buf(ctx, vert_count);
+}
+
 static int32_t submit_batch_3d_impl(
     uint64_t handle,
     const FletchVertex3D *verts,
@@ -4808,15 +4904,18 @@ static int32_t submit_batch_3d_impl(
     size_t instance_count,
     const FletchUniforms3D *uniforms,
     id<MTLBuffer> staticVbuf,
-    id<MTLBuffer> staticIbuf
+    id<MTLBuffer> staticIbuf,
+    id<MTLBuffer> staticTbuf,
+    uint32_t staticTangCount
 ) {
     if (handle == 0u) return 0;
     if (!fletch_ios_flush_2d(handle)) {
         fletch_ios_clear_2d(handle);
         return 0;
     }
-    if (vert_count == 0u || index_count == 0u || cmd_count == 0u) return 1;
-    if (instances != NULL && instance_count == 0u) return 1;
+    FletchIosCtx *ctx_clr = (__bridge FletchIosCtx *)(void *)(uintptr_t)handle;
+    if (vert_count == 0u || index_count == 0u || cmd_count == 0u) { ctx_clr->pendingTangCount = 0u; return 1; }
+    if (instances != NULL && instance_count == 0u) { ctx_clr->pendingTangCount = 0u; return 1; }
     int useStatic = (staticVbuf != nil && staticIbuf != nil);
     if ((!useStatic && (verts == NULL || indices == NULL)) || cmds == NULL || uniforms == NULL) return 0;
     @autoreleasepool {
@@ -4879,6 +4978,13 @@ static int32_t submit_batch_3d_impl(
                     [enc setVertexBuffer:instBuf offset:instOff atIndex:2];
                 }
                 [enc setVertexBytes:ctx->customParams3d length:1024 atIndex:3];
+                if (cs->usesTangent) {
+                    size_t toff = 0u;
+                    id<MTLBuffer> tbuf = resolve_tang_buf_for_draw(ctx, slot, vert_count, useStatic, staticTbuf, staticTangCount, &toff);
+                    if (tbuf == nil) { ctx->pendingTangCount = 0u; return 0; }
+                    [enc setVertexBuffer:tbuf offset:toff atIndex:4];
+                }
+                ctx->pendingTangCount = 0u;
                 for (uint32_t ai = 0u; ai < 8u; ai++) {
                     id<MTLSamplerState> as = ctx->samplers[0];
                     id<MTLTexture> at = lookup_texture_and_sampler(ctx, ctx->customAuxSlot[ai], ctx->customAuxGen[ai], &as);
@@ -4953,6 +5059,13 @@ static int32_t submit_batch_3d_impl(
                 [enc setVertexBytes:&sc length:sizeof(FletchShader3DScene) atIndex:1];
                 if (instBuf != nil) [enc setVertexBuffer:instBuf offset:instOff atIndex:2];
                 [enc setVertexBytes:ctx->customParams3d length:1024 atIndex:3];
+                if (cs->usesTangent) {
+                    size_t toff = 0u;
+                    id<MTLBuffer> tbuf = resolve_tang_buf_for_draw(ctx, slot, vert_count, useStatic, staticTbuf, staticTangCount, &toff);
+                    if (tbuf == nil) { ctx->pendingTangCount = 0u; return 0; }
+                    [enc setVertexBuffer:tbuf offset:toff atIndex:4];
+                }
+                ctx->pendingTangCount = 0u;
                 [enc setFragmentBytes:&sc length:sizeof(FletchShader3DScene) atIndex:0];
                 [enc setFragmentBytes:ctx->customParams3d length:1024 atIndex:1];
                 [enc setFragmentBytes:&ctx->env3d length:sizeof(FletchEnvShadowUniforms) atIndex:2];
@@ -5119,7 +5232,7 @@ int32_t fletch_ios_submit_batch_3d_inst(
     if (handle == 0u) return 0;
     if (instance_count == 0u) return 1;
     if (instances == NULL) return 0;
-    return submit_batch_3d_impl(handle, verts, vert_count, indices, index_count, cmds, cmd_count, instances, instance_count, uniforms, nil, nil);
+    return submit_batch_3d_impl(handle, verts, vert_count, indices, index_count, cmds, cmd_count, instances, instance_count, uniforms, nil, nil, nil, 0u);
 }
 
 uint64_t fletch_ios_mesh_create(
@@ -5157,12 +5270,15 @@ uint64_t fletch_ios_mesh_create(
                 for (size_t i = 0u; i < ctx->meshLen; i++) {
                     next[i].vbuf = ctx->meshSlots[i].vbuf;
                     next[i].ibuf = ctx->meshSlots[i].ibuf;
+                    next[i].tbuf = ctx->meshSlots[i].tbuf;
                     next[i].vertCount = ctx->meshSlots[i].vertCount;
                     next[i].indexCount = ctx->meshSlots[i].indexCount;
+                    next[i].tangCount = ctx->meshSlots[i].tangCount;
                     next[i].gen = ctx->meshSlots[i].gen;
                     next[i].alive = ctx->meshSlots[i].alive;
                     ctx->meshSlots[i].vbuf = nil;
                     ctx->meshSlots[i].ibuf = nil;
+                    ctx->meshSlots[i].tbuf = nil;
                 }
                 free(ctx->meshSlots);
                 ctx->meshSlots = next;
@@ -5176,8 +5292,10 @@ uint64_t fletch_ios_mesh_create(
         if (s->gen == 0u) s->gen = 1u;
         s->vbuf = vb;
         s->ibuf = ib;
+        s->tbuf = nil;
         s->vertCount = (uint32_t)vert_count;
         s->indexCount = (uint32_t)index_count;
+        s->tangCount = 0u;
         s->alive = 1u;
         return (uint64_t)slot | ((uint64_t)s->gen << 32u);
     }
@@ -5228,6 +5346,8 @@ int32_t fletch_ios_mesh_update(
         } else {
             memcpy(s->ibuf.contents, indices, ib_bytes);
         }
+        s->tbuf = nil;
+        s->tangCount = 0u;
         s->vertCount = (uint32_t)vert_count;
         s->indexCount = (uint32_t)index_count;
         return 1;
@@ -5244,8 +5364,10 @@ int32_t fletch_ios_mesh_destroy(uint64_t handle, uint32_t slot, uint32_t gen) {
         end_active_encoder(ctx);
         s->vbuf = nil;
         s->ibuf = nil;
+        s->tbuf = nil;
         s->vertCount = 0u;
         s->indexCount = 0u;
+        s->tangCount = 0u;
         s->alive = 0u;
         s->gen = (s->gen == 0xFFFFFFFFu) ? 1u : (s->gen + 1u);
         if (ctx->meshFreeLen == ctx->meshFreeCap) {
@@ -5268,6 +5390,50 @@ int32_t fletch_ios_mesh_valid(uint64_t handle, uint32_t slot, uint32_t gen) {
     return (s->alive && s->gen == gen && s->vbuf != nil && s->ibuf != nil) ? 1 : 0;
 }
 
+void fletch_ios_set_pending_tangents(uint64_t handle, const float *tangs, size_t float_count) {
+    if (handle == 0u) return;
+    FletchIosCtx *ctx = (__bridge FletchIosCtx *)(void *)(uintptr_t)handle;
+    if (tangs == NULL || float_count < 4u) {
+        ctx->pendingTangCount = 0u;
+        return;
+    }
+    size_t vcount = float_count / 4u;
+    size_t nfloats = vcount * 4u;
+    if (nfloats > SIZE_MAX / sizeof(float)) return;
+    if (nfloats > ctx->pendingTangCap) {
+        float *nf = realloc(ctx->pendingTangs, nfloats * sizeof(float));
+        if (nf == NULL) { ctx->pendingTangCount = 0u; return; }
+        ctx->pendingTangs = nf;
+        ctx->pendingTangCap = nfloats;
+    }
+    memcpy(ctx->pendingTangs, tangs, nfloats * sizeof(float));
+    ctx->pendingTangCount = vcount;
+}
+
+int32_t fletch_ios_mesh_set_tangents(uint64_t handle, uint32_t slot, uint32_t gen, const float *tangs, size_t float_count) {
+    if (handle == 0u || gen == 0u) return 0;
+    @autoreleasepool {
+        FletchIosCtx *ctx = (__bridge FletchIosCtx *)(void *)(uintptr_t)handle;
+        if (ctx->device == nil || (size_t)slot >= ctx->meshLen) return 0;
+        FletchMeshSlot *s = &ctx->meshSlots[slot];
+        if (!s->alive || s->gen != gen) return 0;
+        if (tangs == NULL || float_count < 4u) {
+            s->tbuf = nil;
+            s->tangCount = 0u;
+            return 1;
+        }
+        size_t vcount = float_count / 4u;
+        if (vcount > SIZE_MAX / (4u * sizeof(float))) return 0;
+        size_t tbytes = vcount * 4u * sizeof(float);
+        sync_gpu_before_tex_mutate(ctx);
+        id<MTLBuffer> tb = [ctx->device newBufferWithBytes:tangs length:tbytes options:MTLResourceStorageModeShared];
+        if (tb == nil) return 0;
+        s->tbuf = tb;
+        s->tangCount = (uint32_t)vcount;
+        return 1;
+    }
+}
+
 int32_t fletch_ios_submit_mesh_3d(
     uint64_t handle,
     uint32_t mesh_slot,
@@ -5283,8 +5449,10 @@ int32_t fletch_ios_submit_mesh_3d(
     if (instances == NULL) return 0;
     id<MTLBuffer> vbuf = nil;
     id<MTLBuffer> ibuf = nil;
+    id<MTLBuffer> tbuf = nil;
     uint32_t vcount = 0u;
     uint32_t icount = 0u;
+    uint32_t tcount = 0u;
     @autoreleasepool {
         FletchIosCtx *ctx = (__bridge FletchIosCtx *)(void *)(uintptr_t)handle;
         if (!ctx) return 0;
@@ -5293,11 +5461,13 @@ int32_t fletch_ios_submit_mesh_3d(
         if (!s->alive || s->gen != mesh_gen || s->vbuf == nil || s->ibuf == nil) return 1;
         vbuf = s->vbuf;
         ibuf = s->ibuf;
+        tbuf = s->tbuf;
         vcount = s->vertCount;
         icount = s->indexCount;
+        tcount = s->tangCount;
     }
     FletchDrawCmd cmd = { 0u, icount, tex_slot, tex_gen };
-    return submit_batch_3d_impl(handle, NULL, vcount, NULL, icount, &cmd, 1u, instances, instance_count, uniforms, vbuf, ibuf);
+    return submit_batch_3d_impl(handle, NULL, vcount, NULL, icount, &cmd, 1u, instances, instance_count, uniforms, vbuf, ibuf, tbuf, tcount);
 }
 
 int32_t fletch_ios_end_frame(uint64_t handle) {

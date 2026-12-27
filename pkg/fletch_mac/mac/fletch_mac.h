@@ -416,9 +416,12 @@ void fletch_mac_set_material_maps(
 typedef struct FletchSkyboxUniforms {
     float inv_vp[16];
     float cam_pos[4];
+    float fx_params[4];
+    float aurora_a[4];
+    float aurora_b[4];
 } FletchSkyboxUniforms;
 
-_Static_assert(sizeof(FletchSkyboxUniforms) == 80, "FletchSkyboxUniforms must be 80 bytes");
+_Static_assert(sizeof(FletchSkyboxUniforms) == 128, "FletchSkyboxUniforms must be 128 bytes");
 
 int32_t fletch_mac_draw_skybox_3d(
     uint64_t handle,
@@ -446,6 +449,8 @@ uint64_t fletch_mac_mesh_create(
 );
 int32_t fletch_mac_mesh_destroy(uint64_t handle, uint32_t slot, uint32_t gen);
 int32_t fletch_mac_mesh_valid(uint64_t handle, uint32_t slot, uint32_t gen);
+void fletch_mac_set_pending_tangents(uint64_t handle, const float *tangs, size_t float_count);
+int32_t fletch_mac_mesh_set_tangents(uint64_t handle, uint32_t slot, uint32_t gen, const float *tangs, size_t float_count);
 int32_t fletch_mac_submit_mesh_3d(
     uint64_t handle,
     uint32_t mesh_slot,

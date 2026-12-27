@@ -111,9 +111,12 @@ _Static_assert(sizeof(FletchLinuxShader3DScene) == 480, "FletchLinuxShader3DScen
 typedef struct FletchLinuxSkyboxUniforms {
     float inv_vp[16];
     float cam_pos[4];
+    float fx_params[4];
+    float aurora_a[4];
+    float aurora_b[4];
 } FletchLinuxSkyboxUniforms;
 
-_Static_assert(sizeof(FletchLinuxSkyboxUniforms) == 80, "FletchLinuxSkyboxUniforms must be 80 bytes");
+_Static_assert(sizeof(FletchLinuxSkyboxUniforms) == 128, "FletchLinuxSkyboxUniforms must be 128 bytes");
 
 typedef struct FletchLinuxInstance3D {
     float model[16];
@@ -335,6 +338,8 @@ int32_t fletch_linux_mesh_update(
 );
 int32_t fletch_linux_mesh_destroy(uint64_t handle, uint32_t slot, uint32_t gen);
 int32_t fletch_linux_mesh_valid(uint64_t handle, uint32_t slot, uint32_t gen);
+void fletch_linux_set_pending_tangents(uint64_t handle, const float *tangs, size_t float_count);
+int32_t fletch_linux_mesh_set_tangents(uint64_t handle, uint32_t slot, uint32_t gen, const float *tangs, size_t float_count);
 int32_t fletch_linux_submit_mesh_3d(
     uint64_t handle,
     uint32_t mesh_slot,

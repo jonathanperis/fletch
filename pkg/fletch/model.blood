@@ -1126,6 +1126,13 @@ priv fn parse_glb_primitive(
         },
         .None => .None,
     }
+    let tan_opt: Option<GlbAccessor> = match attrs.get_view("TANGENT") {
+        .Some(v) => match v.as_u64() {
+            .Some(ai) => if ai < accs.len() && accs[ai].components == 4u64 && accs[ai].view_idx < bvs.len() { .Some(accs[ai]) } else { .None },
+            .None => .None,
+        },
+        .None => .None,
+    }
     let col_opt: Option<GlbAccessor> = match attrs.get_view("COLOR_0") {
         .Some(v) => match v.as_u64() {
             .Some(ai) => if ai < accs.len() && (accs[ai].components == 3u64 || accs[ai].components == 4u64) && accs[ai].view_idx < bvs.len() { .Some(accs[ai]) } else { .None },
@@ -1231,7 +1238,36 @@ priv fn parse_glb_primitive(
     ensure_flat_normals(mut verts, idxs)
 
     let morph_targets = parse_glb_morph_targets(prim, bin, decoded, bvs, accs, verts.len(), mut morph_deltas_used)?
-    ParsedGlbPrim { mesh: Mesh3D { vertices: verts, indices: idxs }, mat, morph_targets }
+    let tangs: Vec<math.Vec4> = []
+    if tan_opt is .Some(ta) {
+        let tbv = bvs[ta.view_idx]
+        let tsrc = bv_bytes(tbv, bin, decoded)
+        tangs = Vec.with_capacity(vcount)
+        for vi in 0..vcount {
+            if vi < ta.count {
+                let tx = read_acc_f32(tsrc, tbv, ta, vi, 0u64)?
+                let ty = read_acc_f32(tsrc, tbv, ta, vi, 1u64)?
+                let tz = read_acc_f32(tsrc, tbv, ta, vi, 2u64)?
+                let tw = read_acc_f32(tsrc, tbv, ta, vi, 3u64)?
+                let tv = math.Vec3.new(tx, ty, tz)
+                let tu = if tv.is_finite() && tv.length_sq() > 1e-8f32 { tv.normalize_or_zero() } else { math.Vec3.X }
+                let hw = if std.f32.is_finite(tw) && tw < 0.0f32 { -1.0f32 } else { 1.0f32 }
+                tangs.push(math.Vec4.new(tu.x, tu.y, tu.z, hw))
+            } else {
+                tangs.push(math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32))
+            }
+        }
+    }
+    ParsedGlbPrim { mesh: Mesh3D { vertices: verts, indices: idxs, tangents: tangs }, mat, morph_targets }
+}
+
+/// Computes missing per-vertex tangents on every part of a loaded `Model3D`.
+pub fn Model3D.compute_missing_tangents(mut m: Model3D) {
+    for i in 0..m.parts.len() {
+        if m.parts[i].mesh.tangents.len() != m.parts[i].mesh.vertices.len() {
+            m.parts[i].mesh.compute_tangents()
+        }
+    }
 }
 
 /// Pure-CPU binary glTF 2.0 (`.glb`) parser requiring zero `Draw` service (directly fuzzable under VM).
