@@ -70,11 +70,21 @@ pub fn QuadBvh3D.clear(mut tree: QuadBvh3D) {
     tree.leaf_count = 0u64
 }
 
+priv fn quad_mid(a: f32, b: f32) -> f32 {
+    a * 0.5f32 + b * 0.5f32
+}
+
+priv fn quad_item_finite(it: QuadBvhItem3D) -> bool {
+    std.f32.is_finite(it.min_x) && std.f32.is_finite(it.min_y) && std.f32.is_finite(it.min_z)
+        && std.f32.is_finite(it.max_x) && std.f32.is_finite(it.max_y) && std.f32.is_finite(it.max_z)
+        && it.min_x <= it.max_x && it.min_y <= it.max_y && it.min_z <= it.max_z
+}
+
 priv fn quad_item_center(it: QuadBvhItem3D, axis: u32) -> f32 {
     match axis {
-        0u32 => (it.min_x + it.max_x) * 0.5f32,
-        1u32 => (it.min_y + it.max_y) * 0.5f32,
-        _ => (it.min_z + it.max_z) * 0.5f32,
+        0u32 => quad_mid(it.min_x, it.max_x),
+        1u32 => quad_mid(it.min_y, it.max_y),
+        _ => quad_mid(it.min_z, it.max_z),
     }
 }
 
@@ -83,40 +93,41 @@ priv fn quad_range_bounds(items: [QuadBvhItem3D], s: u64, e: u64) -> (f32, f32, 
     if s >= e || s >= n {
         return (1e30f32, 1e30f32, 1e30f32, -1e30f32, -1e30f32, -1e30f32, 0u32)
     }
-    let first = items[s]
-    let mnx = first.min_x
-    let mny = first.min_y
-    let mnz = first.min_z
-    let mxx = first.max_x
-    let mxy = first.max_y
-    let mxz = first.max_z
-    let cx0 = (first.min_x + first.max_x) * 0.5f32
-    let cy0 = (first.min_y + first.max_y) * 0.5f32
-    let cz0 = (first.min_z + first.max_z) * 0.5f32
-    let cnx = cx0
-    let cny = cy0
-    let cnz = cz0
-    let cxx = cx0
-    let cxy = cy0
-    let cxz = cz0
     let lim = if e < n { e } else { n }
-    for k in (s + 1u64)..lim {
+    let init = false
+    let mnx = 0.0f32; let mny = 0.0f32; let mnz = 0.0f32
+    let mxx = 0.0f32; let mxy = 0.0f32; let mxz = 0.0f32
+    let cnx = 0.0f32; let cny = 0.0f32; let cnz = 0.0f32
+    let cxx = 0.0f32; let cxy = 0.0f32; let cxz = 0.0f32
+    for k in s..lim {
         let it = items[k]
-        if it.min_x < mnx { mnx = it.min_x }
-        if it.min_y < mny { mny = it.min_y }
-        if it.min_z < mnz { mnz = it.min_z }
-        if it.max_x > mxx { mxx = it.max_x }
-        if it.max_y > mxy { mxy = it.max_y }
-        if it.max_z > mxz { mxz = it.max_z }
-        let cx = (it.min_x + it.max_x) * 0.5f32
-        let cy = (it.min_y + it.max_y) * 0.5f32
-        let cz = (it.min_z + it.max_z) * 0.5f32
-        if cx < cnx { cnx = cx }
-        if cy < cny { cny = cy }
-        if cz < cnz { cnz = cz }
-        if cx > cxx { cxx = cx }
-        if cy > cxy { cxy = cy }
-        if cz > cxz { cxz = cz }
+        if !quad_item_finite(it) { continue }
+        let cx = quad_mid(it.min_x, it.max_x)
+        let cy = quad_mid(it.min_y, it.max_y)
+        let cz = quad_mid(it.min_z, it.max_z)
+        if !init {
+            mnx = it.min_x; mny = it.min_y; mnz = it.min_z
+            mxx = it.max_x; mxy = it.max_y; mxz = it.max_z
+            cnx = cx; cny = cy; cnz = cz
+            cxx = cx; cxy = cy; cxz = cz
+            init = true
+        } else {
+            if it.min_x < mnx { mnx = it.min_x }
+            if it.min_y < mny { mny = it.min_y }
+            if it.min_z < mnz { mnz = it.min_z }
+            if it.max_x > mxx { mxx = it.max_x }
+            if it.max_y > mxy { mxy = it.max_y }
+            if it.max_z > mxz { mxz = it.max_z }
+            if cx < cnx { cnx = cx }
+            if cy < cny { cny = cy }
+            if cz < cnz { cnz = cz }
+            if cx > cxx { cxx = cx }
+            if cy > cxy { cxy = cy }
+            if cz > cxz { cxz = cz }
+        }
+    }
+    if !init {
+        return (1e30f32, 1e30f32, 1e30f32, -1e30f32, -1e30f32, -1e30f32, 0u32)
     }
     let ex = cxx - cnx
     let ey = cxy - cny
@@ -125,20 +136,30 @@ priv fn quad_range_bounds(items: [QuadBvhItem3D], s: u64, e: u64) -> (f32, f32, 
     (mnx, mny, mnz, mxx, mxy, mxz, axis)
 }
 
-priv fn quad_partition_range(mut items: [QuadBvhItem3D], s: u64, e: u64, axis: u32) -> u64 {
+priv fn quad_partition_range(mut items: [QuadBvhItem3D], s: u64, e: u64, axis: u32, force_median: bool) -> u64 {
     let cnt = e - s
     if cnt <= 1u64 { return s }
     let fallback = s + cnt / 2u64
+    if force_median { return fallback }
     let n = items.len()
     if e > n { return fallback }
-    let cmin = quad_item_center(items[s], axis)
-    let cmax = cmin
-    for k in (s + 1u64)..e {
-        let c = quad_item_center(items[k], axis)
-        if c < cmin { cmin = c }
-        if c > cmax { cmax = c }
+    let init = false
+    let cmin = 0.0f32
+    let cmax = 0.0f32
+    for k in s..e {
+        let it = items[k]
+        if !quad_item_finite(it) { continue }
+        let c = quad_item_center(it, axis)
+        if !std.f32.is_finite(c) { continue }
+        if !init {
+            cmin = c; cmax = c; init = true
+        } else {
+            if c < cmin { cmin = c }
+            if c > cmax { cmax = c }
+        }
     }
-    let mid_val = (cmin + cmax) * 0.5f32
+    if !init { return fallback }
+    let mid_val = quad_mid(cmin, cmax)
     if !std.f32.is_finite(mid_val) || cmax <= cmin {
         return fallback
     }
@@ -154,13 +175,36 @@ priv fn quad_partition_range(mut items: [QuadBvhItem3D], s: u64, e: u64, axis: u
             items[ri] = tmp
         }
     }
-    if li > s && li < e { li } else { fallback }
+    // Fall back to equal-count median split if spatial skew exceeds 7:1 so depth stays strictly < 128.
+    let left_cnt = if li > s { li - s } else { 0u64 }
+    let right_cnt = if e > li { e - li } else { 0u64 }
+    if left_cnt == 0u64 || right_cnt == 0u64 || left_cnt > right_cnt * 7u64 || right_cnt > left_cnt * 7u64 {
+        fallback
+    } else {
+        li
+    }
 }
 
 /// Rebuilds `tree` top-down as a balanced 4-wide BVH over `tree.items` (`0` heap allocs inside capacity).
 pub fn QuadBvh3D.rebuild_from_items(mut tree: QuadBvh3D) {
     tree.nodes.clear()
-    let n = tree.items.len()
+    let raw_n = tree.items.len()
+    // Compact away non-finite or inverted AABBs so NaN bounds never poison sibling lanes.
+    let n = 0u64
+    for i in 0..raw_n {
+        let it = tree.items[i]
+        if quad_item_finite(it) {
+            if n != i { tree.items[n] = it }
+            n = n + 1u64
+        }
+    }
+    while tree.items.len() > n {
+        try {
+            let _ = tree.items.pop()?
+        } catch {
+            std.NotFound { .. } => { break }
+        }
+    }
     if n == 0u64 {
         tree.root = QUAD_BVH_NONE
         tree.leaf_count = 0u64
@@ -170,15 +214,18 @@ pub fn QuadBvh3D.rebuild_from_items(mut tree: QuadBvh3D) {
     let st_node: [u32; 128] = [0u32; 128]
     let st_s: [u32; 128] = [0u32; 128]
     let st_e: [u32; 128] = [0u32; 128]
+    let st_d: [u8; 128] = [0u8; 128]
     st_node[0u64] = 0u32
     st_s[0u64] = 0u32
     st_e[0u64] = n.to_u32()
+    st_d[0u64] = 0u8
     let sp = 1u64
     while sp > 0u64 {
         sp = sp - 1u64
         let ni = st_node[sp].to_u64()
         let s = st_s[sp].to_u64()
         let e = st_e[sp].to_u64()
+        let depth = st_d[sp]
         if ni >= tree.nodes.len() || s >= e || e > n { continue }
         let cnt = e - s
         let node = QuadBvhNode3D.empty()
@@ -197,12 +244,13 @@ pub fn QuadBvh3D.rebuild_from_items(mut tree: QuadBvh3D) {
             continue
         }
         // Split [s..e) into 2 halves, then split each half into up to 4 non-empty child ranges.
+        let force_med = depth >= 28u8
         let (_, _, _, _, _, _, ax0) = quad_range_bounds(tree.items, s, e)
-        let m1 = quad_partition_range(mut tree.items, s, e, ax0)
+        let m1 = quad_partition_range(mut tree.items, s, e, ax0, force_med)
         let (_, _, _, _, _, _, ax_l) = quad_range_bounds(tree.items, s, m1)
-        let ml = if m1 - s > 1u64 { quad_partition_range(mut tree.items, s, m1, ax_l) } else { s }
+        let ml = if m1 - s > 1u64 { quad_partition_range(mut tree.items, s, m1, ax_l, force_med) } else { s }
         let (_, _, _, _, _, _, ax_r) = quad_range_bounds(tree.items, m1, e)
-        let mr = if e - m1 > 1u64 { quad_partition_range(mut tree.items, m1, e, ax_r) } else { m1 }
+        let mr = if e - m1 > 1u64 { quad_partition_range(mut tree.items, m1, e, ax_r, force_med) } else { m1 }
 
         let gs: [u64; 4] = [0u64; 4]
         let ge: [u64; 4] = [0u64; 4]
@@ -212,7 +260,7 @@ pub fn QuadBvh3D.rebuild_from_items(mut tree: QuadBvh3D) {
         if mr > m1 { gs[gn] = m1; ge[gn] = mr; gn = gn + 1u64 }
         if e > mr { gs[gn] = mr; ge[gn] = e; gn = gn + 1u64 }
 
-        // Sort child order descending by size so largest pushes first and stack depth stays <= 32.
+        // Sort child order descending by size so largest pushes first and stack depth stays bounded.
         let ord: [u64; 4] = [0u64, 1u64, 2u64, 3u64]
         let ci = 0u64
         while ci < gn {
@@ -230,6 +278,7 @@ pub fn QuadBvh3D.rebuild_from_items(mut tree: QuadBvh3D) {
             ci = ci + 1u64
         }
 
+        let next_depth = if depth < 255u8 { depth + 1u8 } else { 255u8 }
         for lane in 0..gn {
             let gi = ord[lane]
             let cs = gs[gi]
@@ -259,6 +308,7 @@ pub fn QuadBvh3D.rebuild_from_items(mut tree: QuadBvh3D) {
                     st_node[sp] = child_idx
                     st_s[sp] = cs.to_u32()
                     st_e[sp] = ce.to_u32()
+                    st_d[sp] = next_depth
                     sp = sp + 1u64
                 }
             }

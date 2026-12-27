@@ -16479,11 +16479,18 @@ test "M90B-2 CharacterVirtual moving platform inheritance, dynamic push, downhil
     ch.ground_body = plat_b
     let dt = 1.0f32 / 60.0f32
     let x0 = ch.pos.x
-    let _s1 = ch.step_in_physics_world(cfg, CharacterInput3D.IDLE, mut pw, cw, qf, dt)
+    let s1 = ch.step_in_physics_world(cfg, CharacterInput3D.IDLE, mut pw, cw, qf, dt)
     assert ch.grounded && ch.pos.x > x0 + 0.02f32
-    assert std.f32.abs(ch.platform_yaw_delta - 1.5f32 * dt) < 0.01f32
+    assert std.f32.abs(s1.platform_yaw_delta - 1.5f32 * dt) < 0.01f32
+    // Verify CharacterState3D is Copy (64 bytes) and moving-platform jump preserves momentum next tick without 2x carry.
+    let ch_copy = ch
+    assert approx_eq(ch_copy.pos.x, ch.pos.x, 1e-6f32)
+    let x_pre_j = ch.pos.x
     let sj = ch.step_in_physics_world(cfg, CharacterInput3D { wish_vel: math.Vec3.ZERO, jump_pressed: true, jump_held: true }, mut pw, cw, qf, dt)
     assert sj.jumped && ch.vel.y > cfg.jump_speed * 0.5f32 && ch.vel.x > 1.0f32
+    assert (ch.pos.x - x_pre_j) < sj.platform_vel.x * dt * 1.35f32
+    let _s_air = ch.step_in_physics_world(cfg, CharacterInput3D { wish_vel: math.Vec3.ZERO, jump_pressed: false, jump_held: true }, mut pw, cw, qf, dt)
+    assert ch.vel.x > 1.0f32
 
     // 2. Dynamic rigid-body pushing (wakes sleeping crate and applies clamped impulse).
     pw.enable_sleep = true
@@ -16503,22 +16510,33 @@ test "M90B-2 CharacterVirtual moving platform inheritance, dynamic push, downhil
     let cv = pw2.velocity(crate_b).unwrap_or(math.Vec3.ZERO)
     assert cv.x > 0.05f32 && cv.is_finite()
 
-    // 3. Downhill ramp floor-snap keeps grounded == true while walking downhill.
+    // 3. Opt-in downhill ramp floor-snap keeps grounded == true while walking downhill; default 0.0 does NOT teleport airborne capsules.
     let cw3 = CollisionWorld3D.new(16u64)
     let ramp_q = math.Quat.from_rotation_z(-0.35f32)
     let _ramp = cw3.spawn(Collider3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(12.0f32, 0.5f32, 4.0f32)).with_rotation(ramp_q))
     cw3.sync_broadphase()
+    let cfg_snap = CharacterConfig3D { stick_to_floor_dist: 0.28f32 }
     let ch_d = CharacterState3D.at(math.Vec3.new(0.0f32, 0.5f32, 0.0f32))
     for _ in 0..25u64 {
-        let _ = ch_d.step_in_world(cfg, CharacterInput3D.IDLE, cw3, qf, dt)
+        let _ = ch_d.step_in_world(cfg_snap, CharacterInput3D.IDLE, cw3, qf, dt)
     }
     let was_g = ch_d.grounded
     let downhill_ok = true
     for _ in 0..20u64 {
-        let _ = ch_d.step_in_world(cfg, CharacterInput3D { wish_vel: math.Vec3.new(4.0f32, 0.0f32, 0.0f32), jump_pressed: false, jump_held: false }, cw3, qf, dt)
+        let _ = ch_d.step_in_world(cfg_snap, CharacterInput3D { wish_vel: math.Vec3.new(4.0f32, 0.0f32, 0.0f32), jump_pressed: false, jump_held: false }, cw3, qf, dt)
         if !ch_d.grounded { downhill_ok = false }
     }
     assert was_g && downhill_ok
+    // Verify airborne capsule with default stick_to_floor_dist == 0.0 does NOT teleport down by 0.06m.
+    let cw_air = CollisionWorld3D.new(8u64)
+    let _fl_air = cw_air.spawn(Collider3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(10.0f32, 0.5f32, 10.0f32)))
+    cw_air.sync_broadphase()
+    let out_p: [CharacterPushHit3D; 2] = [CharacterPushHit3D.NONE; 2]
+    let (air_mv, _) = cw_air.move_and_slide_capsule_ex(
+        math.Vec3.new(0.0f32, 0.93f32, 0.0f32), math.Vec3.new(0.0f32, 0.05f32, 0.0f32), dt,
+        0.35f32, 0.55f32, 46.0f32, 0.0f32, math.Vec3.Y, false, 0.0f32, qf, mut out_p,
+    )
+    assert air_mv.position.y >= 0.93f32
 
     // 4. Arbitrary up_axis = +X (sideways wall-walk).
     let cw4 = CollisionWorld3D.new(16u64)
@@ -16554,7 +16572,7 @@ test "M90B-2 Cloth3D 8-wide SIMD colored XPBD, dihedral bending, body pins, cach
     // 1. 16x16 colored 8-wide SIMD XPBD cloth settles cleanly with zero heap allocs.
     let cloth = Cloth3D.grid(16u32, 16u32, 0.12f32, math.Vec3.new(-0.9f32, 2.5f32, 0.0f32), math.Vec3.X, math.Vec3.NEG_Y, 0.0f32, 0.001f32, 0.01f32)
     cloth.pin_top_row()
-    let cfg = ClothConfig3D { wind: math.Vec3.new(0.0f32, 0.0f32, 2.5f32), dihedral_bend_compliance: 0.005f32 }
+    let cfg = ClothConfig3D { wind: math.Vec3.new(0.0f32, 0.0f32, 6.0f32), drag: 20.0f32, dihedral_bend_compliance: 0.05f32 }
     m90b2_cloth_step_zero_alloc(mut cloth, cfg)
     for _ in 0..30u64 {
         m90b2_cloth_step_zero_alloc(mut cloth, cfg)
@@ -16665,4 +16683,177 @@ test "property: PhysicsSnapshot3D.from_bytes never traps on arbitrary malformed 
     }
     let res = PhysicsSnapshot3D.from_bytes(buf)
     assert res is .None || len >= 16u64
+}
+
+@overflow(wrap)
+priv fn r25_recompute_fps3_crc(mut wire: Vec<u8>) {
+    let h = 14695981039346656037u64
+    for i in 16u64..wire.len() {
+        h = (h ^ wire[i].to_u64()) * 1099511628211u64
+    }
+    for k in 0..8u64 {
+        wire[8u64 + k] = ((h >> (k * 8u64)) & 255u64).to_u8()
+    }
+}
+
+test "R25-BatchA Axis1 Cylinder/TaperedCapsule collide_pair, asymmetric sweep, kinematic-vs-sleeping, QuadBvh3D NaN+skew, and TriMesh boundary" {
+    // 1. CollisionWorld3D.collide_pair supports Cylinder & TaperedCapsule + emits sensor events.
+    let cw = CollisionWorld3D.new(16u64)
+    let cyl_a = cw.spawn(Collider3DDef {
+        shape: .Cylinder { radius: 0.5f32, half_height: 0.5f32 },
+        pos: math.Vec3.ZERO,
+        rot: math.Quat.IDENTITY,
+        motion: .Static,
+        filter: CollisionFilter.world_solid(),
+        surface: SurfacePropId.DEFAULT,
+        owner_body: Body3DId.NONE,
+        owner_node: NodeId.NONE,
+        user_tag: 0u64,
+    })
+    let cyl_b = cw.spawn(Collider3DDef {
+        shape: .Cylinder { radius: 0.5f32, half_height: 0.5f32 },
+        pos: math.Vec3.new(0.6f32, 0.0f32, 0.0f32),
+        rot: math.Quat.IDENTITY,
+        motion: .Dynamic,
+        filter: CollisionFilter.trigger(),
+        surface: SurfacePropId.DEFAULT,
+        owner_body: Body3DId.NONE,
+        owner_node: NodeId.NONE,
+        user_tag: 0u64,
+    })
+    let tc_c = cw.spawn(Collider3DDef {
+        shape: .TaperedCapsule { bottom_radius: 1.0f32, top_radius: 0.1f32, half_height: 1.0f32 },
+        pos: math.Vec3.new(0.4f32, 0.2f32, 0.0f32),
+        rot: math.Quat.IDENTITY,
+        motion: .Dynamic,
+        filter: CollisionFilter.prop(),
+        surface: SurfacePropId.DEFAULT,
+        owner_body: Body3DId.NONE,
+        owner_node: NodeId.NONE,
+        user_tag: 0u64,
+    })
+    cw.sync_broadphase()
+    assert cw.collide_pair(cyl_a, cyl_b).hit
+    assert cw.collide_pair(cyl_a, tc_c).hit
+    assert cw.collide_pair(tc_c, cyl_b).hit
+    let ev_n = cw.sync_and_detect_events()
+    assert ev_n >= 1u64
+
+    // 2. Asymmetric TaperedCapsule sweep against TriMesh does NOT tunnel via wrong slab origin.
+    let fl_pos: [math.Vec3; 4] = [
+        math.Vec3.new(-6.0f32, -1.8f32, -6.0f32),
+        math.Vec3.new(6.0f32, -1.8f32, -6.0f32),
+        math.Vec3.new(6.0f32, -1.8f32, 6.0f32),
+        math.Vec3.new(-6.0f32, -1.8f32, 6.0f32),
+    ]
+    let fl_idx: [u32; 6] = [0u32, 2u32, 1u32, 0u32, 3u32, 2u32]
+    let tm_id = cw.register_trimesh(Bvh3D.build_triangles(fl_pos, fl_idx))
+    let _tm_col = cw.spawn(Collider3DDef {
+        shape: .TriMesh { mesh: tm_id },
+        pos: math.Vec3.ZERO,
+        rot: math.Quat.IDENTITY,
+        motion: .Static,
+        filter: CollisionFilter.world_solid(),
+        surface: SurfacePropId.DEFAULT,
+        owner_body: Body3DId.NONE,
+        owner_node: NodeId.NONE,
+        user_tag: 0u64,
+    })
+    cw.sync_broadphase()
+    let sw_hit = cw.trace_hull(
+        .TaperedCapsule { bottom_radius: 1.0f32, top_radius: 0.1f32, half_height: 1.0f32 },
+        math.Vec3.new(0.0f32, 0.3f32, 0.0f32), math.Quat.IDENTITY,
+        math.Vec3.new(2.0f32, -0.2f32, 0.0f32), QueryFilter3D.default(),
+    )
+    assert sw_hit.hit
+
+    // 3. Zero-dir analytic rays return None.
+    assert ray_cylinder_3d(math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.new(0.0f32, 0.0f32, 2.0f32), math.Quat.IDENTITY, 1.0f32, 1.0f32, 10.0f32) is .None
+    assert ray_tapered_capsule_3d(math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.new(0.0f32, 0.0f32, 2.0f32), math.Quat.IDENTITY, 1.0f32, 0.5f32, 1.0f32, 10.0f32) is .None
+
+    // 4. QuadBvh3D NaN item filtering + skewed 140-item depth safety.
+    let qb = QuadBvh3D.new(160u64)
+    let nan_v = 0.0f32 / 0.0f32
+    qb.items.push(QuadBvhItem3D { min_x: nan_v, min_y: 0.0f32, min_z: 0.0f32, max_x: 1.0f32, max_y: 1.0f32, max_z: 1.0f32, slot: 999u32 })
+    let px_exp = 1.0f32
+    for i in 0..140u32 {
+        qb.items.push(QuadBvhItem3D { min_x: px_exp, min_y: 0.0f32, min_z: 0.0f32, max_x: px_exp + 0.5f32, max_y: 0.5f32, max_z: 0.5f32, slot: i })
+        px_exp = if i < 60u32 { px_exp * 1.35f32 } else { px_exp + 1.0f32 }
+    }
+    qb.rebuild_from_items()
+    let q_out: Vec<u32> = Vec.filled(160u64, 0u32)
+    let q_found = quad_bvh3d_query_aabb(qb.nodes, qb.root, math.Vec3.new(0.0f32, -1.0f32, -1.0f32), math.Vec3.new(1e12f32, 2.0f32, 2.0f32), mut q_out)
+    assert q_found == 140u64
+
+    // 5. Dual-tree QuadBvh3D Kinematic body collides with & wakes sleeping Dynamic body.
+    let pw = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 16u64, 64u64)
+    pw.use_tgs_solver = true
+    pw.enable_sleep = true
+    let _fl = pw.spawn(Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(20.0f32, 0.5f32, 20.0f32)))
+    let box_b = pw.spawn(Body3DDef.box_dyn(math.Vec3.new(0.0f32, 0.5f32, 0.0f32), math.Vec3.splat(0.5f32), 1.0f32))
+    let pusher = pw.spawn(Body3DDef { kind: .Kinematic, shape: .Box { half_extents: math.Vec3.splat(0.5f32) }, pos: math.Vec3.new(-2.0f32, 0.5f32, 0.0f32), mass: 0.0f32 })
+    let dt = 1.0f32 / 60.0f32
+    for _ in 0..90u64 { let _ = pw.step(dt, 8u32) }
+    assert pw.is_body_sleeping(box_b)
+    pw.set_velocity(pusher, math.Vec3.new(4.0f32, 0.0f32, 0.0f32))
+    for _ in 0..35u64 { let _ = pw.step(dt, 8u32) }
+    assert !pw.is_body_sleeping(box_b) && pw.position(box_b).unwrap_or(math.Vec3.ZERO).x > 0.25f32
+
+    // 6. TriMeshNeighbors3D boundary corner does NOT set flat-vertex flag.
+    let q_bvh = Bvh3D.build_triangles(fl_pos, fl_idx)
+    let nbr = build_trimesh_neighbors(q_bvh)
+    assert (nbr.active_edge_flags[0u64] & 56u8) == 0u8
+}
+
+test "R25-BatchA Axis3 Cloth3D dihedral flat rest, NaN-safe SIMD c_lam, unpin pruning, and Snapshot3D hardening" {
+    // 1. Flat cloth with dihedral bending stays flat (rest_angle == PI, does NOT fold 180 deg).
+    let flat = Cloth3D.grid(6u32, 6u32, 0.2f32, math.Vec3.new(-0.5f32, 2.0f32, 0.0f32), math.Vec3.X, math.Vec3.NEG_Y, 0.0f32, 0.001f32, 0.001f32)
+    flat.pin_top_row()
+    let cfg_flat = ClothConfig3D { gravity: math.Vec3.ZERO, wind: math.Vec3.ZERO, dihedral_bend_compliance: 0.001f32 }
+    for _ in 0..20u64 { flat.step(1.0f32 / 60.0f32, cfg_flat, []) }
+    for i in 0..flat.particle_count() {
+        assert std.f32.abs(flat.position(i).unwrap_or(math.Vec3.ZERO).z) < 1e-3f32
+    }
+
+    // 2. cloth_xpbd_solve_color_x8 never poisons c_lam with NaN/Inf on extreme/invalid lanes.
+    let px: [f32; 8] = [0.0f32, 1.0f32, -1e20f32, 1e20f32, 0.0f32, 1.0f32, 0.0f32, 1.0f32]
+    let py: [f32; 8] = [0.0f32; 8]
+    let pz: [f32; 8] = [0.0f32; 8]
+    let wa: [f32; 8] = [1.0f32; 8]
+    let wb: [f32; 8] = [1.0f32; 8]
+    let ca: [u32; 8] = [0u32, 2u32, 4u32, 6u32, 0u32, 0u32, 0u32, 0u32]
+    let cb: [u32; 8] = [1u32, 3u32, 5u32, 7u32, 0u32, 0u32, 0u32, 0u32]
+    let rest: [f32; 8] = [1.0f32, 1.0f32, 0.0f32 / 0.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let comp: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 1e38f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let lam: [f32; 8] = [0.0f32; 8]
+    let _ = cloth_xpbd_solve_color_x8(mut px, mut py, mut pz, wa, wb, ca, cb, rest, comp, mut lam, 0u64, 8u64, 1e6f32)
+    for k in 0..8u64 {
+        assert std.f32.is_finite(lam[k])
+    }
+
+    // 3. Cloth3D.unpin removes body_pins entry.
+    let pw = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 16u64, 64u64)
+    pw.use_tgs_solver = true
+    let b0 = pw.spawn(Body3DDef.box_dyn(math.Vec3.ZERO, math.Vec3.splat(0.5f32), 1.0f32))
+    assert flat.attach_pin_to_body(0u64, b0, math.Vec3.ZERO)
+    assert flat.body_pin_count() == 1u64
+    assert flat.unpin(0u64, 1.0f32)
+    assert flat.body_pin_count() == 0u64
+
+    // 4. PhysicsSnapshot3D rejects crafted active_contacts > 32768, mismatched mc_cap, and tracks force/gravity in state_checksum.
+    let h0 = pw.state_checksum()
+    pw.apply_force(b0, math.Vec3.new(10.0f32, 0.0f32, 0.0f32))
+    assert pw.state_checksum() != h0
+    let snap = pw.capture_snapshot()
+    let wire = snap.to_bytes()
+    // Header layout: magic(4) + ver(4) + crc(8) + gravity(12) + lc/lj/ncj/bc(16) + es(1) + tols(12) + icv(4) + utgs/waa(2) + spm(4) = 67, then active_contacts(8).
+    let bad_ac: Vec<u8> = []
+    for i in 0..wire.len() { bad_ac.push(wire[i]) }
+    bad_ac[67u64] = 0xFFu8
+    bad_ac[68u64] = 0xFFu8
+    bad_ac[69u64] = 0x00u8
+    r25_recompute_fps3_crc(mut bad_ac)
+    assert PhysicsSnapshot3D.from_bytes(bad_ac) is .None
+    let w_small = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 16u64, 1024u64)
+    assert !w_small.restore_snapshot(snap)
 }

@@ -1049,7 +1049,7 @@ priv fn build_trimesh_neighbors(bvh: view Bvh3D) -> TriMeshNeighbors3D {
                     let conv_sin = dv_dot(in1, n0)
                     let code0 = if cos_a > 0.0 && std.f64.abs(conv_sin) <= NEIGHBOR_TOLERANCE {
                         1u8
-                    } else if conv_sin > NEIGHBOR_TOLERANCE {
+                    } else if conv_sin > 0.0 {
                         let theta_abs = std.f64.atan2(conv_sin, cos_a)
                         let q = std.num.clamp(std.f64.round(theta_abs / pi_val * 127.0), 0.0, 127.0).to_u8()
                         128u8 + q
@@ -1073,7 +1073,7 @@ priv fn build_trimesh_neighbors(bvh: view Bvh3D) -> TriMeshNeighbors3D {
                     let conv_sin1 = dv_dot(in0, n1)
                     let code1 = if cos_a > 0.0 && std.f64.abs(conv_sin1) <= NEIGHBOR_TOLERANCE {
                         1u8
-                    } else if conv_sin1 > NEIGHBOR_TOLERANCE {
+                    } else if conv_sin1 > 0.0 {
                         let theta_abs = std.f64.atan2(conv_sin1, cos_a)
                         let q = std.num.clamp(std.f64.round(theta_abs / pi_val * 127.0), 0.0, 127.0).to_u8()
                         128u8 + q
@@ -1119,6 +1119,25 @@ priv fn build_trimesh_neighbors(bvh: view Bvh3D) -> TriMeshNeighbors3D {
             }
         }
     }
+    let vert_has_boundary: Vec<bool> = Vec.filled(n_welded, false)
+    for ti in 0..tri_count {
+        let base = ti * 3u64
+        if base + 2u64 >= bvh.indices.len() { break }
+        for ei in 0..3u64 {
+            if edge_dihedral[base + ei] == 0u8 {
+                let (ea, eb) = tri_edge_verts(bvh.indices[base], bvh.indices[base + 1u64], bvh.indices[base + 2u64], ei.to_u32())
+                let ea_u = ea.to_u64(); let eb_u = eb.to_u64()
+                if ea_u < p_len {
+                    let wa = welded_verts[ea_u].to_u64()
+                    if wa < n_welded { vert_has_boundary[wa] = true }
+                }
+                if eb_u < p_len {
+                    let wb = welded_verts[eb_u].to_u64()
+                    if wb < n_welded { vert_has_boundary[wb] = true }
+                }
+            }
+        }
+    }
     for ti in 0..tri_count {
         let base = ti * 3u64
         if base + 2u64 >= bvh.indices.len() { break }
@@ -1135,7 +1154,7 @@ priv fn build_trimesh_neighbors(bvh: view Bvh3D) -> TriMeshNeighbors3D {
             let vi = bvh.indices[base + k].to_u64()
             if vi >= p_len { continue }
             let wi = welded_verts[vi].to_u64()
-            if wi < n_welded && vert_tri_count[wi] >= 2u32 && vert_min_dot[wi] >= 0.9985f32 {
+            if wi < n_welded && !vert_has_boundary[wi] && vert_tri_count[wi] >= 2u32 && vert_min_dot[wi] >= 0.9985f32 {
                 flags = flags | (1u8 << (3u8 + k.to_u8()))
             }
         }
@@ -1183,7 +1202,8 @@ priv fn eval_edge_voronoi_ghost(
     let eff_n1 = if back_side { dv_neg(n1) } else { n1 }
     let eff_ed = if back_side { dv_neg(ed) } else { ed }
     if (flags & TRI_EDGE_FLAG_FLAT) != 0u32 {
-        if !back_side && dv_dot(cn, n0) < -0.05 {
+        let raw_dot = dv_dot(cn, n0)
+        if raw_dot < -0.05 && raw_dot > -0.25 {
             return (.Drop, dv_to_v3(cn))
         }
         return (.Snap, dv_to_v3(eff_n0))
@@ -3289,6 +3309,8 @@ pub fn CollisionWorld3D.collide_pair(w: view CollisionWorld3D, a: Collider3DId, 
         .Sphere { radius } => subshape_vs_collider(w, .Sphere { radius }, sa.pos, sa.rot, sb).0,
         .Box { half_extents } => subshape_vs_collider(w, .Box { half_extents }, sa.pos, sa.rot, sb).0,
         .Capsule { radius, half_height } => subshape_vs_collider(w, .Capsule { radius, half_height }, sa.pos, sa.rot, sb).0,
+        .Cylinder { radius, half_height } => subshape_vs_collider(w, .Cylinder { radius, half_height }, sa.pos, sa.rot, sb).0,
+        .TaperedCapsule { bottom_radius, top_radius, half_height } => subshape_vs_collider(w, .TaperedCapsule { bottom_radius, top_radius, half_height }, sa.pos, sa.rot, sb).0,
         .ConvexHull { hull } => subshape_vs_collider(w, .ConvexHull { hull }, sa.pos, sa.rot, sb).0,
         .Compound { compound } => {
             if !w.is_compound_valid(compound) { return GjkContact3D.MISS }
@@ -3306,7 +3328,7 @@ pub fn CollisionWorld3D.collide_pair(w: view CollisionWorld3D, a: Collider3DId, 
             best
         },
         _ => match sb.shape {
-            .Sphere { .. } | .Box { .. } | .Capsule { .. } | .ConvexHull { .. } | .Compound { .. } => {
+            .Sphere { .. } | .Box { .. } | .Capsule { .. } | .Cylinder { .. } | .TaperedCapsule { .. } | .ConvexHull { .. } | .Compound { .. } => {
                 let rev = w.collide_pair(b, a)
                 if rev.hit { GjkContact3D { hit: true, normal: rev.normal.neg(), point_a: rev.point_b, point_b: rev.point_a, point: rev.point, penetration: rev.penetration } } else { GjkContact3D.MISS }
             },
@@ -3941,7 +3963,7 @@ priv fn insert_ray_hit3d(mut out: [TraceResult3D], mut count: u64, move cand: Tr
         pos = pos - 1u64
     }
     out[pos] = cand
-    if count == out.len() { out[out.len() - 1u64].distance.to_f64() } else { cur_max }
+    if count == out.len() { out[out.len() - 1u64].distance.to_f64() + 1e-6 } else { cur_max }
 }
 
 pub fn CollisionWorld3D.trace_ray_all_into(
@@ -4279,6 +4301,7 @@ priv fn sweep_subshape_vs_slot(
     if len <= 1e-9 || t_max < t_enter { return TraceResult3D.MISS }
 
     let (mn0, mx0) = subshape_world_aabb(w, shape, start, rot)
+    let c0 = dv((mn0.x.to_f64() + mx0.x.to_f64()) * 0.5, (mn0.y.to_f64() + mx0.y.to_f64()) * 0.5, (mn0.z.to_f64() + mx0.z.to_f64()) * 0.5)
     let he = dv((mx0.x - mn0.x).to_f64() * 0.5, (mx0.y - mn0.y).to_f64() * 0.5, (mx0.z - mn0.z).to_f64() * 0.5)
 
     let hit_opt: Option<(f64, P3DVec, P3DVec, SurfacePropId, u32)> = match slot.shape {
@@ -4316,7 +4339,7 @@ priv fn sweep_subshape_vs_slot(
                 let wp = dv_to_v3(dv_to_world(ax, p_w, dv_from_v3(pt.local_pos)))
                 let wr = slot.rot.mul(pt.local_rot).normalize_or_identity()
                 let (pmn, pmx) = subshape_world_aabb(w, pt.shape, wp, wr)
-                let (ph, pte, _) = col_ray_aabb_slab_f64(dv_from_v3(start), d64, dv_sub(dv_from_v3(pmn), he), dv_add(dv_from_v3(pmx), he), std.f64.min(t_max, best_t))
+                let (ph, pte, _) = col_ray_aabb_slab_f64(c0, d64, dv_sub(dv_from_v3(pmn), he), dv_add(dv_from_v3(pmx), he), std.f64.min(t_max, best_t))
                 if !ph { continue }
                 if cast_subshape_vs_subshape_f64(w, shape, start, rot, d64, len, pt.shape, wp, wr, pte, std.f64.min(t_max, best_t)) is .Some((t, n, hpt)) {
                     if t < best_t {
@@ -4341,6 +4364,7 @@ priv fn sweep_subshape_vs_slot(
             let ld = dv_to_local(tm_ax, d64)
             let lq = slot.rot.conjugate().mul(rot).normalize_or_identity()
             let (lmn, lmx) = subshape_world_aabb(w, shape, dv_to_v3(lp), lq)
+            let lc0 = dv((lmn.x.to_f64() + lmx.x.to_f64()) * 0.5, (lmn.y.to_f64() + lmx.y.to_f64()) * 0.5, (lmn.z.to_f64() + lmx.z.to_f64()) * 0.5)
             let lhe = dv((lmx.x - lmn.x).to_f64() * 0.5, (lmx.y - lmn.y).to_f64() * 0.5, (lmx.z - lmn.z).to_f64() * 0.5)
             let prim_a = make_gjk_prim_subshape(shape, lp, lq)
             let verts_a: [math.Vec3] = match shape { .ConvexHull { hull } => if w.is_hull_valid(hull) { w.hulls[hull.id.to_u64()].hull.vertices } else { w.empty_verts }, _ => w.empty_verts }
@@ -4358,7 +4382,7 @@ priv fn sweep_subshape_vs_slot(
                 let ni = stack[sp].to_u64()
                 if ni >= n_len { continue }
                 let node = bvh.nodes[ni]
-                let (nh, nte, _) = col_ray_aabb_slab_f64(lp, ld, dv_sub(dv_from_v3(node.bounds.min), lhe), dv_add(dv_from_v3(node.bounds.max), lhe), std.f64.min(t_max, best_t))
+                let (nh, nte, _) = col_ray_aabb_slab_f64(lc0, ld, dv_sub(dv_from_v3(node.bounds.min), lhe), dv_add(dv_from_v3(node.bounds.max), lhe), std.f64.min(t_max, best_t))
                 if !nh { continue }
                 if node.tri_count > 0u32 {
                     let st_i = node.first_or_right.to_u64()
@@ -4426,6 +4450,7 @@ priv fn sweep_subshape_vs_slot(
             let prim_a = make_gjk_prim_subshape(shape, lp, lq)
             let verts_a: [math.Vec3] = match shape { .ConvexHull { hull } => if w.is_hull_valid(hull) { w.hulls[hull.id.to_u64()].hull.vertices } else { w.empty_verts }, _ => w.empty_verts }
             let tri_prim = make_prim_hull_f64(dv(0.0, 0.0, 0.0), math.Quat.IDENTITY)
+            let lc0 = dv((lmn0.x.to_f64() + lmx0.x.to_f64()) * 0.5, (lmn0.y.to_f64() + lmx0.y.to_f64()) * 0.5, (lmn0.z.to_f64() + lmx0.z.to_f64()) * 0.5)
             let lhe = dv((lmx0.x - lmn0.x).to_f64() * 0.5, (lmx0.y - lmn0.y).to_f64() * 0.5, (lmx0.z - lmn0.z).to_f64() * 0.5)
             let best_t = t_max + 1.0
             let best_n = dv_norm_or(dv_neg(ld), dv(0.0, 1.0, 0.0))
@@ -4447,7 +4472,7 @@ priv fn sweep_subshape_vs_slot(
                     let h11 = (oy + tf.height_at_vertex(cx + 1u32, cz + 1u32).to_f64()).to_f32()
                     let c_mny = std.f32.min(std.f32.min(h00, h10), std.f32.min(h01, h11)).to_f64()
                     let c_mxy = std.f32.max(std.f32.max(h00, h10), std.f32.max(h01, h11)).to_f64()
-                    let (ch, cte, _) = col_ray_aabb_slab_f64(lp, ld, dv(x0.to_f64() - lhe.x, c_mny - lhe.y, z0.to_f64() - lhe.z), dv(x1.to_f64() + lhe.x, c_mxy + lhe.y, z1.to_f64() + lhe.z), std.f64.min(t_max, best_t))
+                    let (ch, cte, _) = col_ray_aabb_slab_f64(lc0, ld, dv(x0.to_f64() - lhe.x, c_mny - lhe.y, z0.to_f64() - lhe.z), dv(x1.to_f64() + lhe.x, c_mxy + lhe.y, z1.to_f64() + lhe.z), std.f64.min(t_max, best_t))
                     if ch {
                         let va = math.Vec3.new(x0, h00, z0)
                         let vb = math.Vec3.new(x1, h10, z0)
@@ -4870,16 +4895,17 @@ priv fn point_project_subshape(w: view CollisionWorld3D, pt: math.Vec3, shape: S
             let best_ln = dv(0.0, -1.0, 0.0)
             let nb = if db > 1e-12 { dv(lp.x / db, (lp.y + hh) / db, lp.z / db) } else { dv(0.0, -1.0, 0.0) }
             let dist_b = std.f64.abs(db - rb)
-            let valid_b = std.f64.abs(sin_a) >= 1.0 || (nb.y <= sin_a + 1e-9)
-            if valid_b || !inside {
+            let abs_sin = std.f64.abs(sin_a)
+            let use_b = if abs_sin >= 1.0 { rb >= rt } else { nb.y <= sin_a + 1e-9 || !inside }
+            if use_b {
                 best_d = dist_b
                 best_cl = dv_add(dv(0.0, -hh, 0.0), dv_scale(nb, rb))
                 best_ln = nb
             }
             let nt = if dt > 1e-12 { dv(lp.x / dt, (lp.y - hh) / dt, lp.z / dt) } else { dv(0.0, 1.0, 0.0) }
             let dist_t = std.f64.abs(dt - rt)
-            let valid_t = std.f64.abs(sin_a) >= 1.0 || (nt.y >= sin_a - 1e-9)
-            if (valid_t || !inside) && dist_t < best_d {
+            let use_t = if abs_sin >= 1.0 { rt > rb } else { nt.y >= sin_a - 1e-9 || !inside }
+            if use_t && dist_t < best_d {
                 best_d = dist_t
                 best_cl = dv_add(dv(0.0, hh, 0.0), dv_scale(nt, rt))
                 best_ln = nt
@@ -5965,20 +5991,6 @@ pub fn CollisionWorld3D.move_and_slide_capsule_ex(
         }
         hit_count = hit_count + 1u32
         let push_n = tr.normal.normalize_or_zero()
-        if !tr.body.is_none() && push_count < out_push_hits.len() && push_n.length_sq() > 0.25f32 {
-            let dup_b = for pi in 0..push_count {
-                if out_push_hits[pi].body == tr.body { break true }
-            } else { false }
-            if !dup_b {
-                out_push_hits[push_count] = CharacterPushHit3D {
-                    body: tr.body,
-                    collider: tr.collider,
-                    point: tr.point,
-                    normal: push_n,
-                }
-                push_count = push_count + 1u64
-            }
-        }
         let moved = false
         let rem_up = rem_delta.dot(up_u)
         let h_delta = rem_delta.sub(up_u.scale(rem_up))
@@ -6014,6 +6026,20 @@ pub fn CollisionWorld3D.move_and_slide_capsule_ex(
                             plane_count = 0u64
                             stepped_up = true
                             moved = true
+                            if !dn_tr.body.is_none() && push_count < out_push_hits.len() {
+                                let dup_d = for pi in 0..push_count {
+                                    if out_push_hits[pi].body == dn_tr.body { break true }
+                                } else { false }
+                                if !dup_d {
+                                    out_push_hits[push_count] = CharacterPushHit3D {
+                                        body: dn_tr.body,
+                                        collider: dn_tr.collider,
+                                        point: dn_tr.point,
+                                        normal: dn_tr.normal.normalize_or_zero(),
+                                    }
+                                    push_count = push_count + 1u64
+                                }
+                            }
                         } else if dn_tr.hit && !dn_tr.start_solid && dn_up > 0.15f32 && dn_tr.end_pos.sub(cur_pos).dot(up_u) > 0.005f32 {
                             let inv_hl = 1.0f32 / std.f32.sqrt(h_len_sq)
                             let h_dir = h_delta.scale(inv_hl)
@@ -6022,8 +6048,28 @@ pub fn CollisionWorld3D.move_and_slide_capsule_ex(
                             if tread_ray.hit && !tread_ray.start_solid && tread_ray.normal.dot(up_u) >= min_slope_cos {
                                 cur_pos = dn_tr.end_pos.add(dn_tr.normal.scale(0.002f32))
                                 rem_delta = rem_delta.scale(1.0f32 - fwd_tr.fraction)
+                                grounded = true
+                                ground_n = tread_ray.normal
+                                ground_id = tread_ray.collider
+                                ground_body = tread_ray.body
+                                ground_surf = tread_ray.surface
+                                plane_count = 0u64
                                 stepped_up = true
                                 moved = true
+                                if !tread_ray.body.is_none() && push_count < out_push_hits.len() {
+                                    let dup_t = for pi in 0..push_count {
+                                        if out_push_hits[pi].body == tread_ray.body { break true }
+                                    } else { false }
+                                    if !dup_t {
+                                        out_push_hits[push_count] = CharacterPushHit3D {
+                                            body: tread_ray.body,
+                                            collider: tread_ray.collider,
+                                            point: tread_ray.point,
+                                            normal: tread_ray.normal.normalize_or_zero(),
+                                        }
+                                        push_count = push_count + 1u64
+                                    }
+                                }
                             }
                         }
                     }
@@ -6031,6 +6077,21 @@ pub fn CollisionWorld3D.move_and_slide_capsule_ex(
             }
         }
         if moved { continue }
+
+        if !tr.body.is_none() && push_count < out_push_hits.len() && push_n.length_sq() > 0.25f32 {
+            let dup_b = for pi in 0..push_count {
+                if out_push_hits[pi].body == tr.body { break true }
+            } else { false }
+            if !dup_b {
+                out_push_hits[push_count] = CharacterPushHit3D {
+                    body: tr.body,
+                    collider: tr.collider,
+                    point: tr.point,
+                    normal: push_n,
+                }
+                push_count = push_count + 1u64
+            }
+        }
 
         if push_n.length_sq() <= 0.25f32 { break }
         if tr.start_solid {
@@ -6119,17 +6180,19 @@ pub fn CollisionWorld3D.move_and_slide_capsule_ex(
         }
     }
 
-    // Downhill floor-snap / stick-to-floor sweep along -up_axis.
+    // Opt-in downhill floor-snap / stick-to-floor sweep along -up_axis.
+    // When airborne or `stick_to_floor_dist == 0`, probe `0.06 m` strictly for ground detection (no teleport).
     let end_v_up = cur_vel.dot(up_u)
     if !grounded && end_v_up <= 0.1f32 {
-        let snap_d = if was_grounded && std.f32.is_finite(stick_to_floor_dist) {
+        let do_snap = was_grounded && std.f32.is_finite(stick_to_floor_dist) && stick_to_floor_dist > 0.0f32 && end_v_up <= 0.0f32
+        let snap_d = if do_snap {
             std.f32.clamp(stick_to_floor_dist, 0.06f32, 2.0f32)
         } else {
             0.06f32
         }
         let gp = w.trace_hull(cap, cur_pos, up_rot, up_u.scale(-snap_d), qf)
         if gp.hit && !gp.start_solid && gp.normal.dot(up_u) >= min_slope_cos {
-            if was_grounded || (gp.fraction > 0.0f32 && gp.fraction < 1.0f32) {
+            if do_snap {
                 cur_pos = gp.end_pos.add(gp.normal.scale(0.002f32))
                 if end_v_up < 0.0f32 {
                     cur_vel = cur_vel.sub(up_u.scale(end_v_up))
@@ -6140,6 +6203,20 @@ pub fn CollisionWorld3D.move_and_slide_capsule_ex(
             ground_id = gp.collider
             ground_body = gp.body
             ground_surf = gp.surface
+            if !gp.body.is_none() && push_count < out_push_hits.len() {
+                let dup_g = for pi in 0..push_count {
+                    if out_push_hits[pi].body == gp.body { break true }
+                } else { false }
+                if !dup_g {
+                    out_push_hits[push_count] = CharacterPushHit3D {
+                        body: gp.body,
+                        collider: gp.collider,
+                        point: gp.point,
+                        normal: gp.normal.normalize_or_zero(),
+                    }
+                    push_count = push_count + 1u64
+                }
+            }
         }
     }
     let (contents, _, _) = w.point_contents_filtered(cur_pos, qf)
@@ -6401,7 +6478,7 @@ priv fn insert_hull_hit3d(mut out: [TraceResult3D], mut count: u64, move cand: T
         pos = pos - 1u64
     }
     out[pos] = cand
-    if count == out.len() { out[out.len() - 1u64].fraction.to_f64() } else { cur_max }
+    if count == out.len() { out[out.len() - 1u64].fraction.to_f64() + 1e-6 } else { cur_max }
 }
 
 /// Sweeps `shape` from `start` by `delta` and collects hits sorted by `(fraction, collider.id)`.
@@ -6723,6 +6800,18 @@ priv fn col3d_aabb_dist_sq_aabb_f64(mn_a: math.Vec3, mx_a: math.Vec3, mn_b: math
     dx * dx + dy * dy + dz * dz
 }
 
+priv fn dist_cand_better(best: view DistanceResult3D, cand_ov: bool, cand_d: f64, best_d: f64, cand_id: u32) -> bool {
+    if !best.hit { return cand_ov || cand_d <= best_d }
+    if cand_ov {
+        if !best.overlapping { return true }
+        return cand_id < best.collider.id
+    }
+    if best.overlapping { return false }
+    if cand_d < best_d - 1e-12 { return true }
+    if std.f64.abs(cand_d - best_d) <= 1e-12 && cand_id < best.collider.id { return true }
+    false
+}
+
 priv fn distance_shape_vs_subshape(
     w: view CollisionWorld3D,
     da: ConvexShapeDesc3D,
@@ -6738,8 +6827,10 @@ priv fn distance_shape_vs_subshape(
         .ConvexHull { hull: hb } => if w.is_hull_valid(hb) { w.hulls[hb.id.to_u64()].hull.vertices } else { return (false, false, 0.0f32, math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.Y) },
         _ => w.empty_verts,
     }
-    let (sep, dist, pa, pb, n) = gjk_distance_desc(da, pos_a, rot_a, va, db, pos_b, rot_b, vb)
-    (true, !sep, dist, pa, pb, n)
+    match gjk_distance_desc_opt(da, pos_a, rot_a, va, db, pos_b, rot_b, vb) {
+        .Some((sep, dist, pa, pb, n)) => (true, !sep, dist, pa, pb, n),
+        .None => (false, false, 0.0f32, math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.Y),
+    }
 }
 
 priv fn distance_shape_slot(
@@ -6758,48 +6849,49 @@ priv fn distance_shape_slot(
 ) {
     let s = w.slots[si]
     if !slot_matches_qfilter(s, si, qf) { return }
+    let cid = Collider3DId { id: si.to_u32(), gen: s.gen }
+    if best.overlapping && cid.id >= best.collider.id { return }
     let ad2 = col3d_aabb_dist_sq_aabb_f64(mn_a, mx_a, s.aabb_min, s.aabb_max)
     if ad2 > best_d * best_d { return }
-    let cid = Collider3DId { id: si.to_u32(), gen: s.gen }
     match s.shape {
         .Sphere { radius } => {
             let (ok, ov, d, pa, pb, n) = distance_shape_vs_subshape(w, da, pos, rot, va, .Sphere { radius }, s.pos, s.rot)
-            if ok && (ov || d.to_f64() < best_d) {
+            if ok && dist_cand_better(best, ov, d.to_f64(), best_d, cid.id) {
                 best_d = if ov { 0.0 } else { d.to_f64() }
                 best = DistanceResult3D { hit: true, overlapping: ov, distance: if ov { 0.0f32 } else { d }, point_a: pa, point_b: pb, normal: n, collider: cid, surface: s.surface }
             }
         },
         .Box { half_extents } => {
             let (ok, ov, d, pa, pb, n) = distance_shape_vs_subshape(w, da, pos, rot, va, .Box { half_extents }, s.pos, s.rot)
-            if ok && (ov || d.to_f64() < best_d) {
+            if ok && dist_cand_better(best, ov, d.to_f64(), best_d, cid.id) {
                 best_d = if ov { 0.0 } else { d.to_f64() }
                 best = DistanceResult3D { hit: true, overlapping: ov, distance: if ov { 0.0f32 } else { d }, point_a: pa, point_b: pb, normal: n, collider: cid, surface: s.surface }
             }
         },
         .Capsule { radius, half_height } => {
             let (ok, ov, d, pa, pb, n) = distance_shape_vs_subshape(w, da, pos, rot, va, .Capsule { radius, half_height }, s.pos, s.rot)
-            if ok && (ov || d.to_f64() < best_d) {
+            if ok && dist_cand_better(best, ov, d.to_f64(), best_d, cid.id) {
                 best_d = if ov { 0.0 } else { d.to_f64() }
                 best = DistanceResult3D { hit: true, overlapping: ov, distance: if ov { 0.0f32 } else { d }, point_a: pa, point_b: pb, normal: n, collider: cid, surface: s.surface }
             }
         },
         .Cylinder { radius, half_height } => {
             let (ok, ov, d, pa, pb, n) = distance_shape_vs_subshape(w, da, pos, rot, va, .Cylinder { radius, half_height }, s.pos, s.rot)
-            if ok && (ov || d.to_f64() < best_d) {
+            if ok && dist_cand_better(best, ov, d.to_f64(), best_d, cid.id) {
                 best_d = if ov { 0.0 } else { d.to_f64() }
                 best = DistanceResult3D { hit: true, overlapping: ov, distance: if ov { 0.0f32 } else { d }, point_a: pa, point_b: pb, normal: n, collider: cid, surface: s.surface }
             }
         },
         .TaperedCapsule { bottom_radius, top_radius, half_height } => {
             let (ok, ov, d, pa, pb, n) = distance_shape_vs_subshape(w, da, pos, rot, va, .TaperedCapsule { bottom_radius, top_radius, half_height }, s.pos, s.rot)
-            if ok && (ov || d.to_f64() < best_d) {
+            if ok && dist_cand_better(best, ov, d.to_f64(), best_d, cid.id) {
                 best_d = if ov { 0.0 } else { d.to_f64() }
                 best = DistanceResult3D { hit: true, overlapping: ov, distance: if ov { 0.0f32 } else { d }, point_a: pa, point_b: pb, normal: n, collider: cid, surface: s.surface }
             }
         },
         .ConvexHull { hull } => {
             let (ok, ov, d, pa, pb, n) = distance_shape_vs_subshape(w, da, pos, rot, va, .ConvexHull { hull }, s.pos, s.rot)
-            if ok && (ov || d.to_f64() < best_d) {
+            if ok && dist_cand_better(best, ov, d.to_f64(), best_d, cid.id) {
                 best_d = if ov { 0.0 } else { d.to_f64() }
                 best = DistanceResult3D { hit: true, overlapping: ov, distance: if ov { 0.0f32 } else { d }, point_a: pa, point_b: pb, normal: n, collider: cid, surface: s.surface }
             }
@@ -6816,7 +6908,7 @@ priv fn distance_shape_slot(
                 let (pmn, pmx) = subshape_world_aabb(w, pt.shape, wp, wr)
                 if col3d_aabb_dist_sq_aabb_f64(mn_a, mx_a, pmn, pmx) > best_d * best_d { continue }
                 let (ok, ov, d, pa, pb, n) = distance_shape_vs_subshape(w, da, pos, rot, va, pt.shape, wp, wr)
-                if ok && (ov || d.to_f64() < best_d) {
+                if ok && dist_cand_better(best, ov, d.to_f64(), best_d, cid.id) {
                     best_d = if ov { 0.0 } else { d.to_f64() }
                     best = DistanceResult3D { hit: true, overlapping: ov, distance: if ov { 0.0f32 } else { d }, point_a: pa, point_b: pb, normal: n, collider: cid, surface: resolve_part_surface(pt.surface, s.surface) }
                     if ov { break }
@@ -6854,15 +6946,16 @@ priv fn distance_shape_slot(
                         let i2 = bvh.indices[base + 2u64].to_u64()
                         if i0 >= bvh.positions.len() || i1 >= bvh.positions.len() || i2 >= bvh.positions.len() { continue }
                         let tri_v: [math.Vec3; 3] = [bvh.positions[i0], bvh.positions[i1], bvh.positions[i2]]
-                        let (sep, d, lpa, lpb, ln) = gjk_distance_desc(da, lp, lq, va, .Hull, math.Vec3.ZERO, math.Quat.IDENTITY, tri_v)
-                        let ov = !sep
-                        if ov || d.to_f64() < best_d {
-                            best_d = if ov { 0.0 } else { d.to_f64() }
-                            let wpa = dv_to_v3(dv_to_world(ax, p_w, dv_from_v3(lpa)))
-                            let wpb = dv_to_v3(dv_to_world(ax, p_w, dv_from_v3(lpb)))
-                            let wn = dv_to_v3(dv_norm_or(dv_to_world(ax, dv(0.0, 0.0, 0.0), dv_from_v3(ln)), dv(0.0, 1.0, 0.0)))
-                            best = DistanceResult3D { hit: true, overlapping: ov, distance: if ov { 0.0f32 } else { d }, point_a: wpa, point_b: wpb, normal: wn, collider: cid, surface: s.surface }
-                            if ov { sp = 0u64; break }
+                        if gjk_distance_desc_opt(da, lp, lq, va, .Hull, math.Vec3.ZERO, math.Quat.IDENTITY, tri_v) is .Some((sep, d, lpa, lpb, ln)) {
+                            let ov = !sep
+                            if dist_cand_better(best, ov, d.to_f64(), best_d, cid.id) {
+                                best_d = if ov { 0.0 } else { d.to_f64() }
+                                let wpa = dv_to_v3(dv_to_world(ax, p_w, dv_from_v3(lpa)))
+                                let wpb = dv_to_v3(dv_to_world(ax, p_w, dv_from_v3(lpb)))
+                                let wn = dv_to_v3(dv_norm_or(dv_to_world(ax, dv(0.0, 0.0, 0.0), dv_from_v3(ln)), dv(0.0, 1.0, 0.0)))
+                                best = DistanceResult3D { hit: true, overlapping: ov, distance: if ov { 0.0f32 } else { d }, point_a: wpa, point_b: wpb, normal: wn, collider: cid, surface: s.surface }
+                                if ov { sp = 0u64; break }
+                            }
                         }
                     }
                 } else {
@@ -6892,7 +6985,22 @@ priv fn distance_shape_slot(
             let lp = dv_to_v3(dv_to_local(ax, dv_sub(dv_from_v3(pos), p_w)))
             let lq = s.rot.conjugate().mul(rot).normalize_or_identity()
             let (lmn, lmx) = subshape_world_aabb(w, sa, lp, lq)
-            let pad = std.f64.min(best_d, cs * 8.0)
+            // Underground check: treat shapes whose centroid lies beneath the heightfield surface as overlapping.
+            if tf.sample_height(lp.x, lp.z) is .Some(sh) {
+                let surf_y = org.y.to_f64() + sh.to_f64()
+                if lp.y.to_f64() <= surf_y && dist_cand_better(best, true, 0.0, best_d, cid.id) {
+                    let wp_s = dv_to_v3(dv_to_world(ax, p_w, dv(lp.x.to_f64(), surf_y, lp.z.to_f64())))
+                    let wn_s = dv_to_v3(dv_norm_or(dv_to_world(ax, dv(0.0, 0.0, 0.0), dv(0.0, 1.0, 0.0)), dv(0.0, 1.0, 0.0)))
+                    best_d = 0.0
+                    best = DistanceResult3D {
+                        hit: true, overlapping: true, distance: 0.0f32,
+                        point_a: pos, point_b: wp_s, normal: wn_s,
+                        collider: cid, surface: s.surface,
+                    }
+                    return
+                }
+            }
+            let pad = best_d
             let max_cx = (cols - 2u32).to_i64()
             let max_cz = (rows - 2u32).to_i64()
             let cx0 = std.num.clamp(std.f64.floor((lmn.x.to_f64() - pad - org.x.to_f64()) / cs).to_i64(), 0i64, max_cx).to_u32()
@@ -6918,30 +7026,32 @@ priv fn distance_shape_slot(
                         let tv_a = math.Vec3.new(x0, h00, z0); let tv_b = math.Vec3.new(x1, h10, z0)
                         let tv_d = math.Vec3.new(x0, h01, z1); let tv_e = math.Vec3.new(x1, h11, z1)
                         let t0: [math.Vec3; 3] = [tv_a, tv_d, tv_b]
-                        let (sep0, d0, lpa0, lpb0, ln0) = gjk_distance_desc(da, lp, lq, va, .Hull, math.Vec3.ZERO, math.Quat.IDENTITY, t0)
-                        if !sep0 || d0.to_f64() < best_d {
-                            best_d = if !sep0 { 0.0 } else { d0.to_f64() }
-                            best = DistanceResult3D {
-                                hit: true, overlapping: !sep0, distance: if !sep0 { 0.0f32 } else { d0 },
-                                point_a: dv_to_v3(dv_to_world(ax, p_w, dv_from_v3(lpa0))),
-                                point_b: dv_to_v3(dv_to_world(ax, p_w, dv_from_v3(lpb0))),
-                                normal: dv_to_v3(dv_norm_or(dv_to_world(ax, dv(0.0, 0.0, 0.0), dv_from_v3(ln0)), dv(0.0, 1.0, 0.0))),
-                                collider: cid, surface: s.surface,
+                        if gjk_distance_desc_opt(da, lp, lq, va, .Hull, math.Vec3.ZERO, math.Quat.IDENTITY, t0) is .Some((sep0, d0, lpa0, lpb0, ln0)) {
+                            if dist_cand_better(best, !sep0, d0.to_f64(), best_d, cid.id) {
+                                best_d = if !sep0 { 0.0 } else { d0.to_f64() }
+                                best = DistanceResult3D {
+                                    hit: true, overlapping: !sep0, distance: if !sep0 { 0.0f32 } else { d0 },
+                                    point_a: dv_to_v3(dv_to_world(ax, p_w, dv_from_v3(lpa0))),
+                                    point_b: dv_to_v3(dv_to_world(ax, p_w, dv_from_v3(lpb0))),
+                                    normal: dv_to_v3(dv_norm_or(dv_to_world(ax, dv(0.0, 0.0, 0.0), dv_from_v3(ln0)), dv(0.0, 1.0, 0.0))),
+                                    collider: cid, surface: s.surface,
+                                }
+                                if !sep0 { return }
                             }
-                            if !sep0 { return }
                         }
                         let t1: [math.Vec3; 3] = [tv_b, tv_d, tv_e]
-                        let (sep1, d1, lpa1, lpb1, ln1) = gjk_distance_desc(da, lp, lq, va, .Hull, math.Vec3.ZERO, math.Quat.IDENTITY, t1)
-                        if !sep1 || d1.to_f64() < best_d {
-                            best_d = if !sep1 { 0.0 } else { d1.to_f64() }
-                            best = DistanceResult3D {
-                                hit: true, overlapping: !sep1, distance: if !sep1 { 0.0f32 } else { d1 },
-                                point_a: dv_to_v3(dv_to_world(ax, p_w, dv_from_v3(lpa1))),
-                                point_b: dv_to_v3(dv_to_world(ax, p_w, dv_from_v3(lpb1))),
-                                normal: dv_to_v3(dv_norm_or(dv_to_world(ax, dv(0.0, 0.0, 0.0), dv_from_v3(ln1)), dv(0.0, 1.0, 0.0))),
-                                collider: cid, surface: s.surface,
+                        if gjk_distance_desc_opt(da, lp, lq, va, .Hull, math.Vec3.ZERO, math.Quat.IDENTITY, t1) is .Some((sep1, d1, lpa1, lpb1, ln1)) {
+                            if dist_cand_better(best, !sep1, d1.to_f64(), best_d, cid.id) {
+                                best_d = if !sep1 { 0.0 } else { d1.to_f64() }
+                                best = DistanceResult3D {
+                                    hit: true, overlapping: !sep1, distance: if !sep1 { 0.0f32 } else { d1 },
+                                    point_a: dv_to_v3(dv_to_world(ax, p_w, dv_from_v3(lpa1))),
+                                    point_b: dv_to_v3(dv_to_world(ax, p_w, dv_from_v3(lpb1))),
+                                    normal: dv_to_v3(dv_norm_or(dv_to_world(ax, dv(0.0, 0.0, 0.0), dv_from_v3(ln1)), dv(0.0, 1.0, 0.0))),
+                                    collider: cid, surface: s.surface,
+                                }
+                                if !sep1 { return }
                             }
-                            if !sep1 { return }
                         }
                     }
                     cx = cx + 1u32
@@ -6980,7 +7090,7 @@ pub fn CollisionWorld3D.distance_shape(
         let sp = 1u64
         let n_len = w.static_bvh_nodes.len()
         let s_len = w.static_slot_ids.len()
-        while sp > 0u64 && sp <= COL3D_BVH_STACK_CAP && !best.overlapping {
+        while sp > 0u64 && sp <= COL3D_BVH_STACK_CAP {
             sp = sp - 1u64
             let ni = stack[sp].to_u64()
             if ni >= n_len { continue }
@@ -6990,7 +7100,7 @@ pub fn CollisionWorld3D.distance_shape(
                 let st = node.first_or_right.to_u64()
                 for k in 0..node.count.to_u64() {
                     let sidx = st + k
-                    if sidx >= s_len || best.overlapping { break }
+                    if sidx >= s_len { break }
                     let si = w.static_slot_ids[sidx].to_u64()
                     if si < w.slots.len() {
                         distance_shape_slot(w, shape, da, pos, nrot, va, mn_a, mx_a, si, qf, mut best, mut best_d)
@@ -7011,54 +7121,50 @@ pub fn CollisionWorld3D.distance_shape(
         }
     } else if w.static_dirty {
         for i in 0..w.slots.len() {
-            if best.overlapping { break }
             if w.slots[i].motion == .Static {
                 distance_shape_slot(w, shape, da, pos, nrot, va, mn_a, mx_a, i, qf, mut best, mut best_d)
             }
         }
     }
 
-    if !best.overlapping {
-        if !w.dyn_dirty && w.dyn_bvh.root != DYN_BVH_NONE && w.dyn_bvh.nodes.len() > 0u64 {
-            let d_stack: [u32; 64] = [0u32; 64]
-            d_stack[0u64] = w.dyn_bvh.root
-            let d_sp = 1u64
-            let d_len = w.dyn_bvh.nodes.len()
-            while d_sp > 0u64 && d_sp <= COL3D_BVH_STACK_CAP && !best.overlapping {
-                d_sp = d_sp - 1u64
-                let ni = d_stack[d_sp].to_u64()
-                if ni >= d_len { continue }
-                let node = w.dyn_bvh.nodes[ni]
-                if col3d_aabb_dist_sq_aabb_f64(mn_a, mx_a, node.min, node.max) > best_d * best_d { continue }
-                if (node.flags & DYN_BVH_LEAF) != 0u32 {
-                    let si = node.child_or_slot.to_u64()
-                    if si < w.slots.len() {
-                        distance_shape_slot(w, shape, da, pos, nrot, va, mn_a, mx_a, si, qf, mut best, mut best_d)
-                    }
-                } else {
-                    let pair = node.child_or_slot.to_u64()
-                    if pair > 0u64 && pair + 1u64 < d_len && d_sp + 2u64 <= 64u64 {
-                        let dl = col3d_aabb_dist_sq_aabb_f64(mn_a, mx_a, w.dyn_bvh.nodes[pair].min, w.dyn_bvh.nodes[pair].max)
-                        let dr = col3d_aabb_dist_sq_aabb_f64(mn_a, mx_a, w.dyn_bvh.nodes[pair + 1u64].min, w.dyn_bvh.nodes[pair + 1u64].max)
-                        if dl <= dr { d_stack[d_sp] = (pair + 1u64).to_u32(); d_stack[d_sp + 1u64] = pair.to_u32(); d_sp = d_sp + 2u64 }
-                        else { d_stack[d_sp] = pair.to_u32(); d_stack[d_sp + 1u64] = (pair + 1u64).to_u32(); d_sp = d_sp + 2u64 }
-                    }
-                }
-            }
-        } else if !w.dyn_dirty {
-            for i in 0..w.dyn_count {
-                if i >= w.dyn_entries.len() || best.overlapping { break }
-                let si = w.dyn_entries[i].slot.to_u64()
+    if !w.dyn_dirty && w.dyn_bvh.root != DYN_BVH_NONE && w.dyn_bvh.nodes.len() > 0u64 {
+        let d_stack: [u32; 64] = [0u32; 64]
+        d_stack[0u64] = w.dyn_bvh.root
+        let d_sp = 1u64
+        let d_len = w.dyn_bvh.nodes.len()
+        while d_sp > 0u64 && d_sp <= COL3D_BVH_STACK_CAP {
+            d_sp = d_sp - 1u64
+            let ni = d_stack[d_sp].to_u64()
+            if ni >= d_len { continue }
+            let node = w.dyn_bvh.nodes[ni]
+            if col3d_aabb_dist_sq_aabb_f64(mn_a, mx_a, node.min, node.max) > best_d * best_d { continue }
+            if (node.flags & DYN_BVH_LEAF) != 0u32 {
+                let si = node.child_or_slot.to_u64()
                 if si < w.slots.len() {
                     distance_shape_slot(w, shape, da, pos, nrot, va, mn_a, mx_a, si, qf, mut best, mut best_d)
                 }
-            }
-        } else {
-            for i in 0..w.slots.len() {
-                if best.overlapping { break }
-                if w.slots[i].motion != .Static {
-                    distance_shape_slot(w, shape, da, pos, nrot, va, mn_a, mx_a, i, qf, mut best, mut best_d)
+            } else {
+                let pair = node.child_or_slot.to_u64()
+                if pair > 0u64 && pair + 1u64 < d_len && d_sp + 2u64 <= 64u64 {
+                    let dl = col3d_aabb_dist_sq_aabb_f64(mn_a, mx_a, w.dyn_bvh.nodes[pair].min, w.dyn_bvh.nodes[pair].max)
+                    let dr = col3d_aabb_dist_sq_aabb_f64(mn_a, mx_a, w.dyn_bvh.nodes[pair + 1u64].min, w.dyn_bvh.nodes[pair + 1u64].max)
+                    if dl <= dr { d_stack[d_sp] = (pair + 1u64).to_u32(); d_stack[d_sp + 1u64] = pair.to_u32(); d_sp = d_sp + 2u64 }
+                    else { d_stack[d_sp] = pair.to_u32(); d_stack[d_sp + 1u64] = (pair + 1u64).to_u32(); d_sp = d_sp + 2u64 }
                 }
+            }
+        }
+    } else if !w.dyn_dirty {
+        for i in 0..w.dyn_count {
+            if i >= w.dyn_entries.len() { break }
+            let si = w.dyn_entries[i].slot.to_u64()
+            if si < w.slots.len() {
+                distance_shape_slot(w, shape, da, pos, nrot, va, mn_a, mx_a, si, qf, mut best, mut best_d)
+            }
+        }
+    } else {
+        for i in 0..w.slots.len() {
+            if w.slots[i].motion != .Static {
+                distance_shape_slot(w, shape, da, pos, nrot, va, mn_a, mx_a, i, qf, mut best, mut best_d)
             }
         }
     }
