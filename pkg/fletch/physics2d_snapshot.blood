@@ -1,0 +1,856 @@
+namespace fletch
+
+// M91B: Deterministic `PhysicsSnapshot2D` rollback capture, zero-alloc restore,
+// canonical bit-exact FNV-1a `state_hash`, and strict bounds-checked `"FPS2"` LE wire format.
+
+priv const FPS2_MAGIC_0: u8 = 70u8 // 'F'
+priv const FPS2_MAGIC_1: u8 = 80u8 // 'P'
+priv const FPS2_MAGIC_2: u8 = 83u8 // 'S'
+priv const FPS2_MAGIC_3: u8 = 50u8 // '2'
+priv const FPS2_VERSION: u32 = 1u32
+priv const FPS2_MAX_WIRE_BYTES: u64 = 16777216u64
+
+@derive(Copy)
+priv struct Fps2Cursor {
+    pos: u64
+}
+
+priv fn fps2_fnv_u8(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()).wrapping_mul(1099511628211u64)
+}
+
+priv fn fps2_fnv_u32(h: u64, v: u32) -> u64 {
+    let x = fps2_fnv_u8(h, (v & 255u32).to_u8())
+    x = fps2_fnv_u8(x, ((v >> 8u32) & 255u32).to_u8())
+    x = fps2_fnv_u8(x, ((v >> 16u32) & 255u32).to_u8())
+    fps2_fnv_u8(x, ((v >> 24u32) & 255u32).to_u8())
+}
+
+priv fn fps2_fnv_u64(h: u64, v: u64) -> u64 {
+    fps2_fnv_u32(fps2_fnv_u32(h, (v & 0xFFFFFFFFu64).to_u32()), ((v >> 32u64) & 0xFFFFFFFFu64).to_u32())
+}
+
+priv fn fps2_fnv_f32(h: u64, v: f32) -> u64 {
+    let bits = if v == 0.0f32 { 0u32 } else { std.f32.to_bits(v) }
+    fps2_fnv_u32(h, bits)
+}
+
+priv fn fps2_push_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 24u32) & 255u32).to_u8())
+}
+
+priv fn fps2_push_u64(mut out: Vec<u8>, v: u64) {
+    fps2_push_u32(mut out, (v & 0xFFFFFFFFu64).to_u32())
+    fps2_push_u32(mut out, ((v >> 32u64) & 0xFFFFFFFFu64).to_u32())
+}
+
+priv fn fps2_push_f32(mut out: Vec<u8>, v: f32) {
+    fps2_push_u32(mut out, std.f32.to_bits(v))
+}
+
+priv fn fps2_push_v2(mut out: Vec<u8>, v: math.Vec2) {
+    fps2_push_f32(mut out, v.x); fps2_push_f32(mut out, v.y)
+}
+
+priv fn fps2_read_u8(bytes: [u8], mut cur: Fps2Cursor) -> Option<u8> {
+    if cur.pos >= bytes.len() { return .None }
+    let v = bytes[cur.pos]
+    cur.pos = cur.pos + 1u64
+    .Some(v)
+}
+
+priv fn fps2_read_bool(bytes: [u8], mut cur: Fps2Cursor) -> Option<bool> {
+    let .Some(b) = fps2_read_u8(bytes, mut cur) else { return .None }
+    if b > 1u8 { .None } else { .Some(b == 1u8) }
+}
+
+priv fn fps2_read_u32(bytes: [u8], mut cur: Fps2Cursor) -> Option<u32> {
+    if cur.pos + 4u64 > bytes.len() { return .None }
+    let v = bytes[cur.pos].to_u32()
+        | (bytes[cur.pos + 1u64].to_u32() << 8u32)
+        | (bytes[cur.pos + 2u64].to_u32() << 16u32)
+        | (bytes[cur.pos + 3u64].to_u32() << 24u32)
+    cur.pos = cur.pos + 4u64
+    .Some(v)
+}
+
+priv fn fps2_read_u64(bytes: [u8], mut cur: Fps2Cursor) -> Option<u64> {
+    let .Some(lo) = fps2_read_u32(bytes, mut cur) else { return .None }
+    let .Some(hi) = fps2_read_u32(bytes, mut cur) else { return .None }
+    .Some(lo.to_u64() | (hi.to_u64() << 32u64))
+}
+
+priv fn fps2_read_f32(bytes: [u8], mut cur: Fps2Cursor) -> Option<f32> {
+    let .Some(bits) = fps2_read_u32(bytes, mut cur) else { return .None }
+    let v = std.f32.from_bits(bits)
+    if !std.f32.is_finite(v) { .None } else { .Some(v) }
+}
+
+priv fn fps2_read_v2(bytes: [u8], mut cur: Fps2Cursor) -> Option<math.Vec2> {
+    let .Some(x) = fps2_read_f32(bytes, mut cur) else { return .None }
+    let .Some(y) = fps2_read_f32(bytes, mut cur) else { return .None }
+    .Some(math.Vec2.new(x, y))
+}
+
+priv fn fps2_dup_body(b: view Body2D) -> Body2D {
+    Body2D {
+        gen: b.gen, alive: b.alive, kind: b.kind, shape: b.shape,
+        pos: b.pos, vel: b.vel, inv_mass: b.inv_mass,
+        restitution: b.restitution, friction: b.friction,
+        linear_damping: b.linear_damping, gravity_scale: b.gravity_scale,
+        layer: b.layer, mask: b.mask, is_sensor: b.is_sensor,
+        angle: b.angle, rot_c: b.rot_c, rot_s: b.rot_s,
+        ang_vel: b.ang_vel, inv_inertia: b.inv_inertia,
+        angular_damping: b.angular_damping, fixed_rotation: b.fixed_rotation,
+        is_bullet: b.is_bullet, allow_sleep: b.allow_sleep,
+        is_sleeping: b.is_sleeping, sleep_timer: b.sleep_timer,
+        island_id: b.island_id, sub_group: b.sub_group, cgroup: b.cgroup,
+        solver_mask: b.solver_mask, cflags: b.cflags,
+    }
+}
+
+priv fn fps2_dup_joint(j: view Joint2D) -> Joint2D {
+    Joint2D {
+        gen: j.gen, alive: j.alive, kind: j.kind, body_a: j.body_a, body_b: j.body_b,
+        rest_length: j.rest_length, stiffness: j.stiffness, damping: j.damping,
+        local_anchor_a: j.local_anchor_a, local_anchor_b: j.local_anchor_b, local_axis_a: j.local_axis_a,
+        min_length: j.min_length, max_length: j.max_length, hertz: j.hertz, damping_ratio: j.damping_ratio,
+        enable_limit: j.enable_limit, lower_limit: j.lower_limit, upper_limit: j.upper_limit,
+        enable_motor: j.enable_motor, motor_speed: j.motor_speed,
+        max_motor_force: j.max_motor_force, max_motor_torque: j.max_motor_torque,
+        reference_angle: j.reference_angle, linear_offset: j.linear_offset,
+        angular_offset: j.angular_offset, correction_factor: j.correction_factor,
+        collide_connected: j.collide_connected, break_force: j.break_force, break_torque: j.break_torque,
+    }
+}
+
+priv fn fps2_body_kind_u8(k: Body2DKind) -> u8 {
+    match k { .Dynamic => 0u8, .Static => 1u8, .Kinematic => 2u8 }
+}
+
+priv fn fps2_u8_body_kind(b: u8) -> Option<Body2DKind> {
+    match b { 0u8 => .Some(.Dynamic), 1u8 => .Some(.Static), 2u8 => .Some(.Kinematic), _ => .None }
+}
+
+priv fn fps2_joint_kind_u8(k: Joint2DKind) -> u8 {
+    match k {
+        .Distance => 0u8, .Spring => 1u8, .Revolute => 2u8, .Prismatic => 3u8,
+        .Weld => 4u8, .Wheel => 5u8, .Motor => 6u8, .Rope => 7u8, .Filter => 8u8,
+    }
+}
+
+priv fn fps2_u8_joint_kind(b: u8) -> Option<Joint2DKind> {
+    match b {
+        0u8 => .Some(.Distance), 1u8 => .Some(.Spring), 2u8 => .Some(.Revolute), 3u8 => .Some(.Prismatic),
+        4u8 => .Some(.Weld), 5u8 => .Some(.Wheel), 6u8 => .Some(.Motor), 7u8 => .Some(.Rope), 8u8 => .Some(.Filter),
+        _ => .None,
+    }
+}
+
+priv fn fps2_push_shape(mut out: Vec<u8>, sh: Shape2D) {
+    match sh {
+        .Circle { radius } => { out.push(0u8); fps2_push_f32(mut out, radius) }
+        .Box { half_w, half_h } => { out.push(1u8); fps2_push_f32(mut out, half_w); fps2_push_f32(mut out, half_h) }
+        .Capsule { radius, half_height } => { out.push(2u8); fps2_push_f32(mut out, radius); fps2_push_f32(mut out, half_height) }
+        .ConvexPoly { poly } => { out.push(3u8); fps2_push_u32(mut out, poly.id); fps2_push_u32(mut out, poly.gen) }
+        .Compound { compound } => { out.push(4u8); fps2_push_u32(mut out, compound.id); fps2_push_u32(mut out, compound.gen) }
+    }
+}
+
+priv fn fps2_read_shape(bytes: [u8], mut cur: Fps2Cursor) -> Option<Shape2D> {
+    let .Some(tag) = fps2_read_u8(bytes, mut cur) else { return .None }
+    match tag {
+        0u8 => {
+            let .Some(radius) = fps2_read_f32(bytes, mut cur) else { return .None }
+            .Some(.Circle { radius })
+        }
+        1u8 => {
+            let .Some(half_w) = fps2_read_f32(bytes, mut cur) else { return .None }
+            let .Some(half_h) = fps2_read_f32(bytes, mut cur) else { return .None }
+            .Some(.Box { half_w, half_h })
+        }
+        2u8 => {
+            let .Some(radius) = fps2_read_f32(bytes, mut cur) else { return .None }
+            let .Some(half_height) = fps2_read_f32(bytes, mut cur) else { return .None }
+            .Some(.Capsule { radius, half_height })
+        }
+        3u8 => {
+            let .Some(id) = fps2_read_u32(bytes, mut cur) else { return .None }
+            let .Some(gen) = fps2_read_u32(bytes, mut cur) else { return .None }
+            .Some(.ConvexPoly { poly: ConvexPoly2DId { id, gen } })
+        }
+        4u8 => {
+            let .Some(id) = fps2_read_u32(bytes, mut cur) else { return .None }
+            let .Some(gen) = fps2_read_u32(bytes, mut cur) else { return .None }
+            .Some(.Compound { compound: Compound2DId { id, gen } })
+        }
+        _ => .None,
+    }
+}
+
+/// Complete deterministic snapshot of `PhysicsWorld2D` state for rollback netcode and replays.
+pub struct PhysicsSnapshot2D {
+    gravity: math.Vec2
+    solver_iterations: u32
+    contact_hertz: f32
+    contact_damping_ratio: f32
+    length_units_per_meter: f32
+    speculative_distance: f32
+    enable_sleeping: bool
+    sleep_time_threshold: f32
+    hit_event_threshold: f32
+    live_count: u64
+    joint_live_count: u64
+    no_collide_joints: u32
+    bullet_count: u32
+    awake_dyn_count: u64
+    moving_kin_count: u64
+    bodies: Vec<Body2D>
+    forces: Vec<math.Vec2>
+    torques: Vec<f32>
+    free_list: Vec<u32>
+    joints: Vec<Joint2D>
+    joint_states: Vec<JointSolverState2D>
+    joint_free: Vec<u32>
+    prev_contact_pairs: Vec<ContactPairKey2D>
+    mc_stamp: u32
+    mc_indices: Vec<u32>
+    mc_keys: Vec<u64>
+    mc_gen_a: Vec<u32>
+    mc_gen_b: Vec<u32>
+    mc_stamps: Vec<u32>
+    mc_cnt: Vec<u8>
+    mc_feat: Vec<u32>
+    mc_lx: Vec<f32>
+    mc_ly: Vec<f32>
+    mc_jn: Vec<f32>
+    mc_jt: Vec<f32>
+}
+
+pub fn PhysicsSnapshot2D.empty() -> PhysicsSnapshot2D {
+    PhysicsSnapshot2D {
+        gravity: math.Vec2.ZERO, solver_iterations: 6u32,
+        contact_hertz: 30.0f32, contact_damping_ratio: 1.0f32,
+        length_units_per_meter: 0.0f32, speculative_distance: 0.02f32,
+        enable_sleeping: true, sleep_time_threshold: 0.5f32, hit_event_threshold: 1.0f32,
+        live_count: 0u64, joint_live_count: 0u64, no_collide_joints: 0u32,
+        bullet_count: 0u32, awake_dyn_count: 0u64, moving_kin_count: 0u64,
+        bodies: [], forces: [], torques: [], free_list: [],
+        joints: [], joint_states: [], joint_free: [], prev_contact_pairs: [],
+        mc_stamp: 1u32, mc_indices: [], mc_keys: [], mc_gen_a: [], mc_gen_b: [],
+        mc_stamps: [], mc_cnt: [], mc_feat: [], mc_lx: [], mc_ly: [], mc_jn: [], mc_jt: [],
+    }
+}
+
+pub fn PhysicsSnapshot2D.with_capacity(max_bodies: u64, max_joints: u64, max_contacts: u64) -> PhysicsSnapshot2D {
+    let mb = std.num.clamp(max_bodies, 1u64, MAX_PHYSICS2D_BODIES)
+    let mj = std.num.clamp(max_joints, 1u64, MAX_PHYSICS2D_JOINTS)
+    let mc = std.num.clamp(max_contacts, 1u64, 32768u64)
+    PhysicsSnapshot2D {
+        gravity: math.Vec2.ZERO, solver_iterations: 6u32,
+        contact_hertz: 30.0f32, contact_damping_ratio: 1.0f32,
+        length_units_per_meter: 0.0f32, speculative_distance: 0.02f32,
+        enable_sleeping: true, sleep_time_threshold: 0.5f32, hit_event_threshold: 1.0f32,
+        live_count: 0u64, joint_live_count: 0u64, no_collide_joints: 0u32,
+        bullet_count: 0u32, awake_dyn_count: 0u64, moving_kin_count: 0u64,
+        bodies: Vec.with_capacity(mb), forces: Vec.with_capacity(mb),
+        torques: Vec.with_capacity(mb), free_list: Vec.with_capacity(mb),
+        joints: Vec.with_capacity(mj), joint_states: Vec.with_capacity(mj),
+        joint_free: Vec.with_capacity(mj), prev_contact_pairs: Vec.with_capacity(mc * 2u64),
+        mc_stamp: 1u32,
+        mc_indices: Vec.with_capacity(mc), mc_keys: Vec.with_capacity(mc),
+        mc_gen_a: Vec.with_capacity(mc), mc_gen_b: Vec.with_capacity(mc),
+        mc_stamps: Vec.with_capacity(mc), mc_cnt: Vec.with_capacity(mc),
+        mc_feat: Vec.with_capacity(mc * 2u64), mc_lx: Vec.with_capacity(mc * 2u64),
+        mc_ly: Vec.with_capacity(mc * 2u64), mc_jn: Vec.with_capacity(mc * 2u64),
+        mc_jt: Vec.with_capacity(mc * 2u64),
+    }
+}
+
+/// Captures complete deterministic state of `w` into `snap` (zero alloc once warmed).
+pub fn PhysicsSnapshot2D.capture_into(mut snap: PhysicsSnapshot2D, w: view PhysicsWorld2D) {
+    snap.gravity = w.gravity
+    snap.solver_iterations = w.solver_iterations
+    snap.contact_hertz = w.contact_hertz
+    snap.contact_damping_ratio = w.contact_damping_ratio
+    snap.length_units_per_meter = w.length_units_per_meter
+    snap.speculative_distance = w.speculative_distance
+    snap.enable_sleeping = w.enable_sleeping
+    snap.sleep_time_threshold = w.sleep_time_threshold
+    snap.hit_event_threshold = w.hit_event_threshold
+    snap.live_count = w.live_count
+    snap.joint_live_count = w.joint_live_count
+    snap.no_collide_joints = w.no_collide_joints
+    snap.bullet_count = w.bullet_count
+    snap.awake_dyn_count = w.awake_dyn_count
+    snap.moving_kin_count = w.moving_kin_count
+
+    snap.bodies.clear()
+    for i in 0..w.bodies.len() { snap.bodies.push(fps2_dup_body(w.bodies[i])) }
+    snap.forces.clear()
+    for i in 0..w.forces.len() { snap.forces.push(w.forces[i]) }
+    snap.torques.clear()
+    for i in 0..w.torques.len() { snap.torques.push(w.torques[i]) }
+    snap.free_list.clear()
+    for i in 0..w.free_list.len() { snap.free_list.push(w.free_list[i]) }
+
+    snap.joints.clear()
+    for i in 0..w.joints.len() { snap.joints.push(fps2_dup_joint(w.joints[i])) }
+    snap.joint_states.clear()
+    for i in 0..w.joint_states.len() { snap.joint_states.push(w.joint_states[i]) }
+    snap.joint_free.clear()
+    for i in 0..w.joint_free.len() { snap.joint_free.push(w.joint_free[i]) }
+    snap.prev_contact_pairs.clear()
+    for i in 0..w.prev_contact_pairs.len() { snap.prev_contact_pairs.push(w.prev_contact_pairs[i]) }
+
+    snap.mc_stamp = w.manifold_cache.cur_stamp
+    snap.mc_indices.clear(); snap.mc_keys.clear(); snap.mc_gen_a.clear(); snap.mc_gen_b.clear()
+    snap.mc_stamps.clear(); snap.mc_cnt.clear()
+    snap.mc_feat.clear(); snap.mc_lx.clear(); snap.mc_ly.clear(); snap.mc_jn.clear(); snap.mc_jt.clear()
+    let prev_st = if w.manifold_cache.cur_stamp > 1u32 { w.manifold_cache.cur_stamp - 1u32 } else { 0u32 }
+    for i in 0..w.manifold_cache.stamps.len() {
+        let s = w.manifold_cache.stamps[i]
+        if s != 0u32 && (s == w.manifold_cache.cur_stamp || (prev_st > 0u32 && s == prev_st)) {
+            snap.mc_indices.push(i.to_u32())
+            snap.mc_keys.push(w.manifold_cache.keys[i])
+            snap.mc_gen_a.push(w.manifold_cache.gen_a[i])
+            snap.mc_gen_b.push(w.manifold_cache.gen_b[i])
+            snap.mc_stamps.push(s)
+            snap.mc_cnt.push(w.manifold_cache.cnt[i])
+            let base = i * 2u64
+            for m in 0..2u64 {
+                snap.mc_feat.push(w.manifold_cache.feat[base + m])
+                snap.mc_lx.push(w.manifold_cache.lx[base + m])
+                snap.mc_ly.push(w.manifold_cache.ly[base + m])
+                snap.mc_jn.push(w.manifold_cache.jn[base + m])
+                snap.mc_jt.push(w.manifold_cache.jt[base + m])
+            }
+        }
+    }
+}
+
+/// Restores `w` from `snap` and rebuilds the 3-tree `Broadphase2D` so resumed steps match bit-for-bit.
+pub fn PhysicsSnapshot2D.restore(snap: view PhysicsSnapshot2D, mut w: PhysicsWorld2D) {
+    w.gravity = snap.gravity
+    w.solver_iterations = snap.solver_iterations
+    w.contact_hertz = snap.contact_hertz
+    w.contact_damping_ratio = snap.contact_damping_ratio
+    w.length_units_per_meter = snap.length_units_per_meter
+    w.speculative_distance = snap.speculative_distance
+    w.enable_sleeping = snap.enable_sleeping
+    w.sleep_time_threshold = snap.sleep_time_threshold
+    w.hit_event_threshold = snap.hit_event_threshold
+    w.live_count = snap.live_count
+    w.joint_live_count = snap.joint_live_count
+    w.no_collide_joints = snap.no_collide_joints
+    w.bullet_count = snap.bullet_count
+    w.awake_dyn_count = snap.awake_dyn_count
+    w.moving_kin_count = snap.moving_kin_count
+
+    w.bodies.clear()
+    for i in 0..snap.bodies.len() { w.bodies.push(fps2_dup_body(snap.bodies[i])) }
+    w.forces.clear()
+    for i in 0..snap.forces.len() { w.forces.push(snap.forces[i]) }
+    w.torques.clear()
+    for i in 0..snap.torques.len() { w.torques.push(snap.torques[i]) }
+    w.free_list.clear()
+    for i in 0..snap.free_list.len() { w.free_list.push(snap.free_list[i]) }
+    w.contacts.clear()
+    w.broken_joints.clear()
+    w.contact_events.clear()
+    w.cur_contact_pairs.clear()
+
+    w.joints.clear()
+    for i in 0..snap.joints.len() { w.joints.push(fps2_dup_joint(snap.joints[i])) }
+    w.joint_states.clear()
+    for i in 0..snap.joint_states.len() { w.joint_states.push(snap.joint_states[i]) }
+    w.joint_free.clear()
+    for i in 0..snap.joint_free.len() { w.joint_free.push(snap.joint_free[i]) }
+    w.prev_contact_pairs.clear()
+    for i in 0..snap.prev_contact_pairs.len() { w.prev_contact_pairs.push(snap.prev_contact_pairs[i]) }
+
+    w.manifold_cache.clear()
+    w.manifold_cache.cur_stamp = snap.mc_stamp
+    let mcap = w.manifold_cache.stamps.len()
+    for k in 0..snap.mc_indices.len() {
+        let idx = snap.mc_indices[k].to_u64()
+        if idx >= mcap { continue }
+        w.manifold_cache.keys[idx] = snap.mc_keys[k]
+        w.manifold_cache.gen_a[idx] = snap.mc_gen_a[k]
+        w.manifold_cache.gen_b[idx] = snap.mc_gen_b[k]
+        w.manifold_cache.stamps[idx] = snap.mc_stamps[k]
+        w.manifold_cache.cnt[idx] = snap.mc_cnt[k]
+        let dst = idx * 2u64
+        let src = k * 2u64
+        for m in 0..2u64 {
+            if src + m < snap.mc_jn.len() && dst + m < w.manifold_cache.jn.len() {
+                w.manifold_cache.feat[dst + m] = snap.mc_feat[src + m]
+                w.manifold_cache.lx[dst + m] = snap.mc_lx[src + m]
+                w.manifold_cache.ly[dst + m] = snap.mc_ly[src + m]
+                w.manifold_cache.jn[dst + m] = snap.mc_jn[src + m]
+                w.manifold_cache.jt[dst + m] = snap.mc_jt[src + m]
+            }
+        }
+    }
+
+    // Rebuild 3-tree Broadphase2D cleanly so proxy IDs and tree layout match deterministic history.
+    w.broadphase = Broadphase2D.new(std.num.max(w.bodies.len(), 64u64))
+    w.recycle_cache.invalidate()
+    for i in 0..w.bodies.len() {
+        if w.bodies[i].alive {
+            pw2d_sync_body_proxy(mut w, i)
+        }
+    }
+}
+
+priv fn fps2_hash_core(
+    gravity: math.Vec2,
+    live_count: u64,
+    joint_live_count: u64,
+    awake_dyn_count: u64,
+    bodies: [Body2D],
+    joints: [Joint2D],
+    joint_states: [JointSolverState2D],
+    mc_stamp: u32,
+) -> u64 {
+    let h = 14695981039346656037u64
+    h = fps2_fnv_f32(fps2_fnv_f32(h, gravity.x), gravity.y)
+    h = fps2_fnv_u64(h, live_count)
+    h = fps2_fnv_u64(h, joint_live_count)
+    h = fps2_fnv_u64(h, awake_dyn_count)
+    h = fps2_fnv_u32(h, mc_stamp)
+    for i in 0..bodies.len() {
+        let b = bodies[i]
+        h = fps2_fnv_u32(h, b.gen)
+        h = fps2_fnv_u8(h, if b.alive { 1u8 } else { 0u8 })
+        h = fps2_fnv_u8(h, fps2_body_kind_u8(b.kind))
+        if b.alive {
+            h = fps2_fnv_f32(fps2_fnv_f32(h, b.pos.x), b.pos.y)
+            h = fps2_fnv_f32(fps2_fnv_f32(h, b.vel.x), b.vel.y)
+            h = fps2_fnv_f32(fps2_fnv_f32(h, b.angle), b.ang_vel)
+            h = fps2_fnv_u8(h, if b.is_sleeping { 1u8 } else { 0u8 })
+            h = fps2_fnv_f32(h, b.sleep_timer)
+        }
+    }
+    for i in 0..joints.len() {
+        let j = joints[i]
+        h = fps2_fnv_u32(h, j.gen)
+        h = fps2_fnv_u8(h, if j.alive { 1u8 } else { 0u8 })
+        h = fps2_fnv_u8(h, fps2_joint_kind_u8(j.kind))
+        if j.alive && i < joint_states.len() {
+            let st = joint_states[i]
+            h = fps2_fnv_f32(h, st.jn)
+            h = fps2_fnv_f32(fps2_fnv_f32(h, st.jx), st.jy)
+            h = fps2_fnv_f32(h, st.j_ang)
+        }
+    }
+    h
+}
+
+/// Deterministic FNV-1a hash of `PhysicsWorld2D` simulation state (bodies, sleep, joints, cache).
+pub fn PhysicsWorld2D.state_hash(w: view PhysicsWorld2D) -> u64 {
+    let h = fps2_hash_core(
+        w.gravity, w.live_count, w.joint_live_count, w.awake_dyn_count,
+        w.bodies, w.joints, w.joint_states, w.manifold_cache.cur_stamp,
+    )
+    let prev_st = if w.manifold_cache.cur_stamp > 1u32 { w.manifold_cache.cur_stamp - 1u32 } else { 0u32 }
+    for i in 0..w.manifold_cache.stamps.len() {
+        let s = w.manifold_cache.stamps[i]
+        if s != 0u32 && (s == w.manifold_cache.cur_stamp || (prev_st > 0u32 && s == prev_st)) {
+            h = fps2_fnv_u32(h, i.to_u32())
+            h = fps2_fnv_u64(h, w.manifold_cache.keys[i])
+            h = fps2_fnv_u8(h, w.manifold_cache.cnt[i])
+            let b = i * 2u64
+            for m in 0..2u64 {
+                h = fps2_fnv_f32(fps2_fnv_f32(h, w.manifold_cache.jn[b + m]), w.manifold_cache.jt[b + m])
+            }
+        }
+    }
+    h
+}
+
+pub fn PhysicsSnapshot2D.checksum(snap: view PhysicsSnapshot2D) -> u64 {
+    let h = fps2_hash_core(
+        snap.gravity, snap.live_count, snap.joint_live_count, snap.awake_dyn_count,
+        snap.bodies, snap.joints, snap.joint_states, snap.mc_stamp,
+    )
+    for k in 0..snap.mc_indices.len() {
+        h = fps2_fnv_u32(h, snap.mc_indices[k])
+        h = fps2_fnv_u64(h, snap.mc_keys[k])
+        h = fps2_fnv_u8(h, snap.mc_cnt[k])
+        let b = k * 2u64
+        for m in 0..2u64 {
+            if b + m < snap.mc_jn.len() {
+                h = fps2_fnv_f32(fps2_fnv_f32(h, snap.mc_jn[b + m]), snap.mc_jt[b + m])
+            }
+        }
+    }
+    h
+}
+
+/// Encodes `snap` into explicit little-endian `"FPS2"` v1 wire bytes with FNV-1a payload checksum.
+pub fn PhysicsSnapshot2D.to_bytes(snap: view PhysicsSnapshot2D) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(256u64 + snap.bodies.len() * 128u64 + snap.joints.len() * 128u64)
+    out.push(FPS2_MAGIC_0); out.push(FPS2_MAGIC_1); out.push(FPS2_MAGIC_2); out.push(FPS2_MAGIC_3)
+    fps2_push_u32(mut out, FPS2_VERSION)
+    fps2_push_u64(mut out, 0u64) // checksum placeholder
+
+    fps2_push_v2(mut out, snap.gravity)
+    fps2_push_u32(mut out, snap.solver_iterations)
+    fps2_push_f32(mut out, snap.contact_hertz)
+    fps2_push_f32(mut out, snap.contact_damping_ratio)
+    fps2_push_f32(mut out, snap.length_units_per_meter)
+    fps2_push_f32(mut out, snap.speculative_distance)
+    out.push(if snap.enable_sleeping { 1u8 } else { 0u8 })
+    fps2_push_f32(mut out, snap.sleep_time_threshold)
+    fps2_push_f32(mut out, snap.hit_event_threshold)
+    fps2_push_u64(mut out, snap.live_count)
+    fps2_push_u64(mut out, snap.joint_live_count)
+    fps2_push_u32(mut out, snap.no_collide_joints)
+    fps2_push_u32(mut out, snap.bullet_count)
+    fps2_push_u64(mut out, snap.awake_dyn_count)
+    fps2_push_u64(mut out, snap.moving_kin_count)
+
+    fps2_push_u32(mut out, snap.bodies.len().to_u32())
+    for i in 0..snap.bodies.len() {
+        let b: view Body2D = snap.bodies[i]
+        fps2_push_u32(mut out, b.gen)
+        out.push(if b.alive { 1u8 } else { 0u8 })
+        out.push(fps2_body_kind_u8(b.kind))
+        fps2_push_shape(mut out, b.shape)
+        fps2_push_v2(mut out, b.pos); fps2_push_v2(mut out, b.vel)
+        fps2_push_f32(mut out, b.inv_mass)
+        fps2_push_f32(mut out, b.restitution); fps2_push_f32(mut out, b.friction)
+        fps2_push_f32(mut out, b.linear_damping); fps2_push_f32(mut out, b.gravity_scale)
+        fps2_push_u32(mut out, b.layer); fps2_push_u32(mut out, b.mask)
+        out.push(if b.is_sensor { 1u8 } else { 0u8 })
+        fps2_push_f32(mut out, b.angle); fps2_push_f32(mut out, b.rot_c); fps2_push_f32(mut out, b.rot_s)
+        fps2_push_f32(mut out, b.ang_vel); fps2_push_f32(mut out, b.inv_inertia)
+        fps2_push_f32(mut out, b.angular_damping)
+        out.push(if b.fixed_rotation { 1u8 } else { 0u8 })
+        out.push(if b.is_bullet { 1u8 } else { 0u8 })
+        out.push(if b.allow_sleep { 1u8 } else { 0u8 })
+        out.push(if b.is_sleeping { 1u8 } else { 0u8 })
+        fps2_push_f32(mut out, b.sleep_timer); fps2_push_u32(mut out, b.island_id)
+        fps2_push_u32(mut out, b.sub_group.to_u32()); out.push(b.cgroup)
+        fps2_push_u32(mut out, b.solver_mask); fps2_push_u32(mut out, b.cflags)
+    }
+    fps2_push_u32(mut out, snap.forces.len().to_u32())
+    for i in 0..snap.forces.len() { fps2_push_v2(mut out, snap.forces[i]) }
+    fps2_push_u32(mut out, snap.torques.len().to_u32())
+    for i in 0..snap.torques.len() { fps2_push_f32(mut out, snap.torques[i]) }
+    fps2_push_u32(mut out, snap.free_list.len().to_u32())
+    for i in 0..snap.free_list.len() { fps2_push_u32(mut out, snap.free_list[i]) }
+
+    fps2_push_u32(mut out, snap.joints.len().to_u32())
+    for i in 0..snap.joints.len() {
+        let j: view Joint2D = snap.joints[i]
+        fps2_push_u32(mut out, j.gen)
+        out.push(if j.alive { 1u8 } else { 0u8 })
+        out.push(fps2_joint_kind_u8(j.kind))
+        fps2_push_u32(mut out, j.body_a.id); fps2_push_u32(mut out, j.body_a.gen)
+        fps2_push_u32(mut out, j.body_b.id); fps2_push_u32(mut out, j.body_b.gen)
+        fps2_push_f32(mut out, j.rest_length); fps2_push_f32(mut out, j.stiffness); fps2_push_f32(mut out, j.damping)
+        fps2_push_v2(mut out, j.local_anchor_a); fps2_push_v2(mut out, j.local_anchor_b); fps2_push_v2(mut out, j.local_axis_a)
+        fps2_push_f32(mut out, j.min_length); fps2_push_f32(mut out, j.max_length)
+        fps2_push_f32(mut out, j.hertz); fps2_push_f32(mut out, j.damping_ratio)
+        out.push(if j.enable_limit { 1u8 } else { 0u8 })
+        fps2_push_f32(mut out, j.lower_limit); fps2_push_f32(mut out, j.upper_limit)
+        out.push(if j.enable_motor { 1u8 } else { 0u8 })
+        fps2_push_f32(mut out, j.motor_speed); fps2_push_f32(mut out, j.max_motor_force); fps2_push_f32(mut out, j.max_motor_torque)
+        fps2_push_f32(mut out, j.reference_angle); fps2_push_v2(mut out, j.linear_offset)
+        fps2_push_f32(mut out, j.angular_offset); fps2_push_f32(mut out, j.correction_factor)
+        out.push(if j.collide_connected { 1u8 } else { 0u8 })
+        fps2_push_f32(mut out, j.break_force); fps2_push_f32(mut out, j.break_torque)
+    }
+    fps2_push_u32(mut out, snap.joint_states.len().to_u32())
+    for i in 0..snap.joint_states.len() {
+        let s = snap.joint_states[i]
+        fps2_push_f32(mut out, s.jn); fps2_push_f32(mut out, s.jx); fps2_push_f32(mut out, s.jy)
+        fps2_push_f32(mut out, s.j_ang); fps2_push_f32(mut out, s.j_lim); fps2_push_f32(mut out, s.j_mot)
+        fps2_push_f32(mut out, s.j_spring); fps2_push_f32(mut out, s.reaction_force); fps2_push_f32(mut out, s.reaction_torque)
+    }
+    fps2_push_u32(mut out, snap.joint_free.len().to_u32())
+    for i in 0..snap.joint_free.len() { fps2_push_u32(mut out, snap.joint_free[i]) }
+    fps2_push_u32(mut out, snap.prev_contact_pairs.len().to_u32())
+    for i in 0..snap.prev_contact_pairs.len() {
+        let p = snap.prev_contact_pairs[i]
+        fps2_push_u32(mut out, p.ia); fps2_push_u32(mut out, p.ga)
+        fps2_push_u32(mut out, p.ib); fps2_push_u32(mut out, p.gb)
+        fps2_push_f32(mut out, p.px); fps2_push_f32(mut out, p.py)
+        fps2_push_f32(mut out, p.nx); fps2_push_f32(mut out, p.ny)
+        fps2_push_f32(mut out, p.approach_speed); out.push(p.is_sensor)
+    }
+
+    fps2_push_u32(mut out, snap.mc_stamp)
+    fps2_push_u32(mut out, snap.mc_indices.len().to_u32())
+    for k in 0..snap.mc_indices.len() {
+        fps2_push_u32(mut out, snap.mc_indices[k])
+        fps2_push_u64(mut out, snap.mc_keys[k])
+        fps2_push_u32(mut out, snap.mc_gen_a[k])
+        fps2_push_u32(mut out, snap.mc_gen_b[k])
+        fps2_push_u32(mut out, snap.mc_stamps[k])
+        out.push(snap.mc_cnt[k])
+        let base = k * 2u64
+        for m in 0..2u64 {
+            fps2_push_u32(mut out, snap.mc_feat[base + m])
+            fps2_push_f32(mut out, snap.mc_lx[base + m])
+            fps2_push_f32(mut out, snap.mc_ly[base + m])
+            fps2_push_f32(mut out, snap.mc_jn[base + m])
+            fps2_push_f32(mut out, snap.mc_jt[base + m])
+        }
+    }
+
+    let h = 14695981039346656037u64
+    for i in 16u64..out.len() { h = fps2_fnv_u8(h, out[i]) }
+    out[8u64] = (h & 255u64).to_u8()
+    out[9u64] = ((h >> 8u64) & 255u64).to_u8()
+    out[10u64] = ((h >> 16u64) & 255u64).to_u8()
+    out[11u64] = ((h >> 24u64) & 255u64).to_u8()
+    out[12u64] = ((h >> 32u64) & 255u64).to_u8()
+    out[13u64] = ((h >> 40u64) & 255u64).to_u8()
+    out[14u64] = ((h >> 48u64) & 255u64).to_u8()
+    out[15u64] = ((h >> 56u64) & 255u64).to_u8()
+    out
+}
+
+/// Strictly validates `"FPS2"` magic, version, FNV-1a checksum, bounds, enums, and finite floats.
+pub fn PhysicsSnapshot2D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot2D> {
+    if bytes.len() < 16u64 || bytes.len() > FPS2_MAX_WIRE_BYTES { return .None }
+    if bytes[0u64] != FPS2_MAGIC_0 || bytes[1u64] != FPS2_MAGIC_1 || bytes[2u64] != FPS2_MAGIC_2 || bytes[3u64] != FPS2_MAGIC_3 {
+        return .None
+    }
+    let cur = Fps2Cursor { pos: 4u64 }
+    let .Some(ver) = fps2_read_u32(bytes, mut cur) else { return .None }
+    if ver != FPS2_VERSION { return .None }
+    let .Some(want_h) = fps2_read_u64(bytes, mut cur) else { return .None }
+    let got_h = 14695981039346656037u64
+    for i in 16u64..bytes.len() { got_h = fps2_fnv_u8(got_h, bytes[i]) }
+    if got_h != want_h { return .None }
+
+    let snap = PhysicsSnapshot2D.empty()
+    let .Some(grav) = fps2_read_v2(bytes, mut cur) else { return .None }
+    let .Some(si) = fps2_read_u32(bytes, mut cur) else { return .None }
+    let .Some(ch) = fps2_read_f32(bytes, mut cur) else { return .None }
+    let .Some(cdr) = fps2_read_f32(bytes, mut cur) else { return .None }
+    let .Some(lupm) = fps2_read_f32(bytes, mut cur) else { return .None }
+    let .Some(sd) = fps2_read_f32(bytes, mut cur) else { return .None }
+    let .Some(es) = fps2_read_bool(bytes, mut cur) else { return .None }
+    let .Some(stt) = fps2_read_f32(bytes, mut cur) else { return .None }
+    let .Some(het) = fps2_read_f32(bytes, mut cur) else { return .None }
+    let .Some(lc) = fps2_read_u64(bytes, mut cur) else { return .None }
+    let .Some(jlc) = fps2_read_u64(bytes, mut cur) else { return .None }
+    let .Some(ncj) = fps2_read_u32(bytes, mut cur) else { return .None }
+    let .Some(bc) = fps2_read_u32(bytes, mut cur) else { return .None }
+    let .Some(adc) = fps2_read_u64(bytes, mut cur) else { return .None }
+    let .Some(mkc) = fps2_read_u64(bytes, mut cur) else { return .None }
+    if lc > MAX_PHYSICS2D_BODIES || jlc > MAX_PHYSICS2D_JOINTS || adc > MAX_PHYSICS2D_BODIES || mkc > MAX_PHYSICS2D_BODIES {
+        return .None
+    }
+    snap.gravity = grav; snap.solver_iterations = si
+    snap.contact_hertz = ch; snap.contact_damping_ratio = cdr
+    snap.length_units_per_meter = lupm; snap.speculative_distance = sd
+    snap.enable_sleeping = es; snap.sleep_time_threshold = stt; snap.hit_event_threshold = het
+    snap.live_count = lc; snap.joint_live_count = jlc; snap.no_collide_joints = ncj
+    snap.bullet_count = bc; snap.awake_dyn_count = adc; snap.moving_kin_count = mkc
+
+    let .Some(nb) = fps2_read_u32(bytes, mut cur) else { return .None }
+    if nb.to_u64() > MAX_PHYSICS2D_BODIES || nb.to_u64() > bytes.len() / 32u64 { return .None }
+    snap.bodies.reserve(nb.to_u64())
+    for _i in 0..nb.to_u64() {
+        let .Some(gen) = fps2_read_u32(bytes, mut cur) else { return .None }
+        let .Some(alive) = fps2_read_bool(bytes, mut cur) else { return .None }
+        let .Some(kb) = fps2_read_u8(bytes, mut cur) else { return .None }
+        let .Some(kind) = fps2_u8_body_kind(kb) else { return .None }
+        let .Some(shape) = fps2_read_shape(bytes, mut cur) else { return .None }
+        let .Some(pos) = fps2_read_v2(bytes, mut cur) else { return .None }
+        let .Some(vel) = fps2_read_v2(bytes, mut cur) else { return .None }
+        let .Some(im) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(rest) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(fric) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(ld) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(gs) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(layer) = fps2_read_u32(bytes, mut cur) else { return .None }
+        let .Some(mask) = fps2_read_u32(bytes, mut cur) else { return .None }
+        let .Some(is_sens) = fps2_read_bool(bytes, mut cur) else { return .None }
+        let .Some(angle) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(rc) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(rs) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(ang_vel) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(ii) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(ad) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(fr) = fps2_read_bool(bytes, mut cur) else { return .None }
+        let .Some(bul) = fps2_read_bool(bytes, mut cur) else { return .None }
+        let .Some(aslp) = fps2_read_bool(bytes, mut cur) else { return .None }
+        let .Some(slp) = fps2_read_bool(bytes, mut cur) else { return .None }
+        let .Some(st) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(isl) = fps2_read_u32(bytes, mut cur) else { return .None }
+        let .Some(sgu) = fps2_read_u32(bytes, mut cur) else { return .None }
+        let .Some(cg) = fps2_read_u8(bytes, mut cur) else { return .None }
+        let .Some(smask) = fps2_read_u32(bytes, mut cur) else { return .None }
+        let .Some(cflags) = fps2_read_u32(bytes, mut cur) else { return .None }
+        snap.bodies.push(Body2D {
+            gen, alive, kind, shape, pos, vel, inv_mass: im, restitution: rest, friction: fric,
+            linear_damping: ld, gravity_scale: gs, layer, mask, is_sensor: is_sens,
+            angle, rot_c: rc, rot_s: rs, ang_vel, inv_inertia: ii, angular_damping: ad,
+            fixed_rotation: fr, is_bullet: bul, allow_sleep: aslp, is_sleeping: slp,
+            sleep_timer: st, island_id: isl, sub_group: sgu.to_i32(), cgroup: cg,
+            solver_mask: smask, cflags,
+        })
+    }
+
+    let .Some(nf) = fps2_read_u32(bytes, mut cur) else { return .None }
+    if nf.to_u64() > MAX_PHYSICS2D_BODIES || nf.to_u64() > bytes.len() / 8u64 { return .None }
+    snap.forces.reserve(nf.to_u64())
+    for _i in 0..nf.to_u64() {
+        let .Some(f) = fps2_read_v2(bytes, mut cur) else { return .None }
+        snap.forces.push(f)
+    }
+    let .Some(nt) = fps2_read_u32(bytes, mut cur) else { return .None }
+    if nt.to_u64() > MAX_PHYSICS2D_BODIES || nt.to_u64() > bytes.len() / 4u64 { return .None }
+    snap.torques.reserve(nt.to_u64())
+    for _i in 0..nt.to_u64() {
+        let .Some(t) = fps2_read_f32(bytes, mut cur) else { return .None }
+        snap.torques.push(t)
+    }
+    let .Some(nfl) = fps2_read_u32(bytes, mut cur) else { return .None }
+    if nfl.to_u64() > MAX_PHYSICS2D_BODIES || nfl.to_u64() > bytes.len() / 4u64 { return .None }
+    snap.free_list.reserve(nfl.to_u64())
+    for _i in 0..nfl.to_u64() {
+        let .Some(idx) = fps2_read_u32(bytes, mut cur) else { return .None }
+        if idx.to_u64() >= nb.to_u64() { return .None }
+        snap.free_list.push(idx)
+    }
+
+    let .Some(nj) = fps2_read_u32(bytes, mut cur) else { return .None }
+    if nj.to_u64() > MAX_PHYSICS2D_JOINTS || nj.to_u64() > bytes.len() / 32u64 { return .None }
+    snap.joints.reserve(nj.to_u64())
+    for _i in 0..nj.to_u64() {
+        let .Some(gen) = fps2_read_u32(bytes, mut cur) else { return .None }
+        let .Some(alive) = fps2_read_bool(bytes, mut cur) else { return .None }
+        let .Some(kj) = fps2_read_u8(bytes, mut cur) else { return .None }
+        let .Some(kind) = fps2_u8_joint_kind(kj) else { return .None }
+        let .Some(ba_id) = fps2_read_u32(bytes, mut cur) else { return .None }
+        let .Some(ba_g) = fps2_read_u32(bytes, mut cur) else { return .None }
+        let .Some(bb_id) = fps2_read_u32(bytes, mut cur) else { return .None }
+        let .Some(bb_g) = fps2_read_u32(bytes, mut cur) else { return .None }
+        let .Some(rl) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(stf) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(dmp) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(la) = fps2_read_v2(bytes, mut cur) else { return .None }
+        let .Some(lb) = fps2_read_v2(bytes, mut cur) else { return .None }
+        let .Some(ax) = fps2_read_v2(bytes, mut cur) else { return .None }
+        let .Some(mnl) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(mxl) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(hz) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(dr) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(elim) = fps2_read_bool(bytes, mut cur) else { return .None }
+        let .Some(ll) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(ul) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(emot) = fps2_read_bool(bytes, mut cur) else { return .None }
+        let .Some(mspd) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(mmf) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(mmt) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(ra) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(lo) = fps2_read_v2(bytes, mut cur) else { return .None }
+        let .Some(ao) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(cf) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(cc) = fps2_read_bool(bytes, mut cur) else { return .None }
+        let .Some(bf) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(bt) = fps2_read_f32(bytes, mut cur) else { return .None }
+        snap.joints.push(Joint2D {
+            gen, alive, kind,
+            body_a: Body2DId { id: ba_id, gen: ba_g }, body_b: Body2DId { id: bb_id, gen: bb_g },
+            rest_length: rl, stiffness: stf, damping: dmp,
+            local_anchor_a: la, local_anchor_b: lb, local_axis_a: ax,
+            min_length: mnl, max_length: mxl, hertz: hz, damping_ratio: dr,
+            enable_limit: elim, lower_limit: ll, upper_limit: ul,
+            enable_motor: emot, motor_speed: mspd, max_motor_force: mmf, max_motor_torque: mmt,
+            reference_angle: ra, linear_offset: lo, angular_offset: ao, correction_factor: cf,
+            collide_connected: cc, break_force: bf, break_torque: bt,
+        })
+    }
+    let .Some(njs) = fps2_read_u32(bytes, mut cur) else { return .None }
+    if njs.to_u64() > MAX_PHYSICS2D_JOINTS || njs.to_u64() > bytes.len() / 36u64 { return .None }
+    snap.joint_states.reserve(njs.to_u64())
+    for _i in 0..njs.to_u64() {
+        let .Some(jn) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(jx) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(jy) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(ja) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(jl) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(jm) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(js) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(rf) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(rt) = fps2_read_f32(bytes, mut cur) else { return .None }
+        snap.joint_states.push(JointSolverState2D {
+            jn, jx, jy, j_ang: ja, j_lim: jl, j_mot: jm, j_spring: js, reaction_force: rf, reaction_torque: rt,
+        })
+    }
+    let .Some(njf) = fps2_read_u32(bytes, mut cur) else { return .None }
+    if njf.to_u64() > MAX_PHYSICS2D_JOINTS || njf.to_u64() > bytes.len() / 4u64 { return .None }
+    snap.joint_free.reserve(njf.to_u64())
+    for _i in 0..njf.to_u64() {
+        let .Some(idx) = fps2_read_u32(bytes, mut cur) else { return .None }
+        if idx.to_u64() >= nj.to_u64() { return .None }
+        snap.joint_free.push(idx)
+    }
+    let .Some(npcp) = fps2_read_u32(bytes, mut cur) else { return .None }
+    if npcp.to_u64() > 65536u64 || npcp.to_u64() > bytes.len() / 32u64 { return .None }
+    snap.prev_contact_pairs.reserve(npcp.to_u64())
+    for _i in 0..npcp.to_u64() {
+        let .Some(ia) = fps2_read_u32(bytes, mut cur) else { return .None }
+        let .Some(ga) = fps2_read_u32(bytes, mut cur) else { return .None }
+        let .Some(ib) = fps2_read_u32(bytes, mut cur) else { return .None }
+        let .Some(gb) = fps2_read_u32(bytes, mut cur) else { return .None }
+        let .Some(px) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(py) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(nx) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(ny) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(ap) = fps2_read_f32(bytes, mut cur) else { return .None }
+        let .Some(is_s) = fps2_read_u8(bytes, mut cur) else { return .None }
+        if is_s > 1u8 { return .None }
+        snap.prev_contact_pairs.push(ContactPairKey2D { ia, ga, ib, gb, px, py, nx, ny, approach_speed: ap, is_sensor: is_s })
+    }
+
+    let .Some(mcs) = fps2_read_u32(bytes, mut cur) else { return .None }
+    let .Some(nmc) = fps2_read_u32(bytes, mut cur) else { return .None }
+    if nmc.to_u64() > 16384u64 || nmc.to_u64() > bytes.len() / 32u64 { return .None }
+    snap.mc_stamp = mcs
+    snap.mc_indices.reserve(nmc.to_u64())
+    snap.mc_keys.reserve(nmc.to_u64())
+    snap.mc_gen_a.reserve(nmc.to_u64())
+    snap.mc_gen_b.reserve(nmc.to_u64())
+    snap.mc_stamps.reserve(nmc.to_u64())
+    snap.mc_cnt.reserve(nmc.to_u64())
+    snap.mc_feat.reserve(nmc.to_u64() * 2u64)
+    snap.mc_lx.reserve(nmc.to_u64() * 2u64)
+    snap.mc_ly.reserve(nmc.to_u64() * 2u64)
+    snap.mc_jn.reserve(nmc.to_u64() * 2u64)
+    snap.mc_jt.reserve(nmc.to_u64() * 2u64)
+    for _k in 0..nmc.to_u64() {
+        let .Some(idx) = fps2_read_u32(bytes, mut cur) else { return .None }
+        let .Some(key) = fps2_read_u64(bytes, mut cur) else { return .None }
+        let .Some(ga) = fps2_read_u32(bytes, mut cur) else { return .None }
+        let .Some(gb) = fps2_read_u32(bytes, mut cur) else { return .None }
+        let .Some(st) = fps2_read_u32(bytes, mut cur) else { return .None }
+        let .Some(cnt) = fps2_read_u8(bytes, mut cur) else { return .None }
+        if cnt > 2u8 { return .None }
+        snap.mc_indices.push(idx); snap.mc_keys.push(key)
+        snap.mc_gen_a.push(ga); snap.mc_gen_b.push(gb)
+        snap.mc_stamps.push(st); snap.mc_cnt.push(cnt)
+        for _m in 0..2u64 {
+            let .Some(ft) = fps2_read_u32(bytes, mut cur) else { return .None }
+            let .Some(lx) = fps2_read_f32(bytes, mut cur) else { return .None }
+            let .Some(ly) = fps2_read_f32(bytes, mut cur) else { return .None }
+            let .Some(jn) = fps2_read_f32(bytes, mut cur) else { return .None }
+            let .Some(jt) = fps2_read_f32(bytes, mut cur) else { return .None }
+            snap.mc_feat.push(ft); snap.mc_lx.push(lx); snap.mc_ly.push(ly); snap.mc_jn.push(jn); snap.mc_jt.push(jt)
+        }
+    }
+    if cur.pos != bytes.len() { return .None }
+    .Some(snap)
+}

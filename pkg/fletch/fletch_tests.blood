@@ -17273,6 +17273,386 @@ test "M91A 3-tree DynamicBvh2D & QuadBvh2D SIMD parity, ContactManifoldCache2D w
     assert ch.hit
 }
 
+test "M91B anti-ghost Chain2D/TileGrid2D, QuadBvh2D chain parity, bake_chains, multi-contact, shape_distance, trace_hull_all_into, start_solid" {
+    // 1. 20-segment flat Chain2D (triggers QuadBvh2D >= 8 segs): box & capsule slide smoothly under gravity.
+    let cw = CollisionWorld2D.new(64u64)
+    let pts: Vec<math.Vec2> = Vec.with_capacity(21u64)
+    for i in 0..21u64 {
+        pts.push(math.Vec2.new(i.to_f32() * 1.0f32, 0.0f32))
+    }
+    let .Some(flat_ch) = Chain2D.open(pts, true) else { assert false; return }
+    let ch_id = cw.register_chain(move flat_ch)
+    let ch_col = cw.spawn(Collider2DDef.static_chain(ch_id))
+    cw.sync_broadphase()
+
+    let qf = QueryFilter2D.default()
+    let bpos = math.Vec2.new(1.5f32, -0.505f32)
+    let bvel = math.Vec2.new(8.0f32, 4.0f32)
+    for _f in 0..60u64 {
+        let mr = cw.move_and_slide(.Box { half_w: 0.4f32, half_h: 0.5f32 }, bpos, 0.0f32, bvel, 1.0f32 / 60.0f32, .Slide, math.Vec2.new(0.0f32, -1.0f32), qf)
+        bpos = mr.position
+        bvel = math.Vec2.new(8.0f32, 4.0f32)
+    }
+    assert bpos.x > 8.0f32 && bpos.y < -0.45f32 && bpos.y > -0.65f32
+
+    let cpos = math.Vec2.new(1.5f32, -0.605f32)
+    let cvel = math.Vec2.new(8.0f32, 4.0f32)
+    for _f in 0..60u64 {
+        let mr = cw.move_and_slide(.Capsule { radius: 0.3f32, half_height: 0.3f32 }, cpos, 0.0f32, cvel, 1.0f32 / 60.0f32, .Slide, math.Vec2.new(0.0f32, -1.0f32), qf)
+        cpos = mr.position
+        cvel = math.Vec2.new(8.0f32, 4.0f32)
+    }
+    assert cpos.x > 8.0f32 && cpos.y < -0.55f32 && cpos.y > -0.75f32
+
+    // 2. Convex 90-degree corner Voronoi cone clamp + 32-segment QuadBvh2D ray/project parity.
+    let pts32: Vec<math.Vec2> = Vec.with_capacity(33u64)
+    for i in 0..33u64 {
+        let x = i.to_f32()
+        let y = if i <= 16u64 { 0.0f32 } else { (i - 16u64).to_f32() * 0.5f32 }
+        pts32.push(math.Vec2.new(x, y))
+    }
+    let .Some(ch32) = Chain2D.open(pts32, true) else { assert false; return }
+    let ch32_id = cw.register_chain(move ch32)
+    let ch32_col = cw.spawn(Collider2DDef.static_chain(ch32_id))
+    let _ = cw.despawn(ch_col)
+    cw.sync_broadphase()
+    let tr32 = cw.trace_ray(math.Vec2.new(10.5f32, -5.0f32), math.Vec2.new(0.0f32, 1.0f32), 10.0f32, qf)
+    assert tr32.hit && tr32.collider == ch32_col && approx_eq(tr32.point.y, 0.0f32, 0.02f32)
+    let pj32 = cw.point_project(math.Vec2.new(5.25f32, -2.0f32), qf)
+    assert pj32.hit && pj32.collider == ch32_col && approx_eq(pj32.distance, 2.0f32, 0.02f32)
+    let d_ch = cw.shape_distance(.Box { half_w: 0.5f32, half_h: 0.5f32 }, math.Vec2.new(5.0f32, -2.0f32), 0.0f32, ch32_col)
+    assert d_ch.valid && !d_ch.overlapping && approx_eq(d_ch.distance, 1.5f32, 0.02f32)
+
+    // 3. TileGrid2D.bake_chains() merges collinear edges and produces valid closed loops.
+    let tm = TileMap2D.new(5u32, 5u32, 1u32, 1u32)
+    tm.set_solid(1, 1, true); tm.set_solid(2, 1, true); tm.set_solid(3, 1, true)
+    tm.set_solid(1, 2, true)
+    tm.set_solid(3, 3, true) // disconnected diagonal tile tests checkerboard/multi-component handling
+    let tg = TileGrid2D.from_tilemap(move tm, math.Vec2.ZERO)
+    let baked = tg.bake_chains()
+    assert baked.len() == 2u64
+    assert baked[0u64].closed && baked[0u64].one_sided
+    assert baked[1u64].closed && baked[1u64].one_sided
+    assert baked[0u64].points.len() == 6u64 // L-shape has 6 merged corners
+    assert baked[1u64].points.len() == 4u64 // single tile has 4 corners
+
+    // 4. Multi-contact TileGrid2D stability in step_with_collision (box across tile seam stays level).
+    let tm2 = TileMap2D.new(8u32, 2u32, 1u32, 1u32)
+    for tx in 0..8 { tm2.set_solid(tx.to_i32(), 1, true) }
+    let tg2 = TileGrid2D.from_tilemap(move tm2, math.Vec2.ZERO)
+    let cw2 = CollisionWorld2D.new(32u64)
+    let tg2_id = cw2.register_tilegrid(move tg2)
+    let _ = cw2.spawn(Collider2DDef.static_tilegrid(tg2_id))
+    cw2.sync_broadphase()
+    let pw2 = PhysicsWorld2D.with_capacity(math.Vec2.new(0.0f32, 9.81f32), 16u64, 64u64)
+    let bd = Body2DDef.box_dyn(math.Vec2.new(3.0f32, 0.49f32), 1.2f32, 0.45f32, 1.0f32)
+    bd.restitution = 0.0f32
+    let bid = pw2.add_body(bd)
+    for _f in 0..60u64 { let _ = pw2.step_with_collision(mut cw2, 1.0f32 / 60.0f32) }
+    let .Some(b_end) = pw2.get_body(bid) else { assert false; return }
+    assert std.f32.abs(b_end.angle) < 0.05f32 && b_end.pos.y < 0.7f32 && b_end.pos.y > 0.35f32
+
+    // 5. shape_distance across Circle/Box/Capsule/ConvexPoly/Compound + trace_hull_all_into + start_solid push.
+    let cw3 = CollisionWorld2D.new(32u64)
+    let c_box = cw3.spawn(Collider2DDef.static_box(math.Vec2.new(3.0f32, 0.0f32), 0.5f32, 0.5f32))
+    let c_cir = cw3.spawn(Collider2DDef.static_circle(math.Vec2.new(6.0f32, 0.0f32), 0.5f32))
+    let c_cap = cw3.spawn(Collider2DDef.static_capsule(math.Vec2.new(9.0f32, 0.0f32), 0.3f32, 0.4f32))
+    let comp = CompoundShape2D.new()
+    comp.add_circle(math.Vec2.new(0.0f32, 0.0f32), 0.4f32, 1.0f32)
+    comp.add_box(math.Vec2.new(1.0f32, 0.0f32), 0.0f32, 0.3f32, 0.3f32, 1.0f32)
+    let comp_id = cw3.register_compound(move comp)
+    let c_cmp = cw3.spawn(Collider2DDef.static_compound(math.Vec2.new(12.0f32, 0.0f32), comp_id))
+    let tiny_c = cw3.spawn(Collider2DDef.static_circle(math.Vec2.new(0.0f32, 20.0f32), 0.02f32))
+    cw3.sync_broadphase()
+
+    let sd_sep = cw3.shape_distance(.Circle { radius: 0.5f32 }, math.Vec2.new(1.0f32, 0.0f32), 0.0f32, c_box)
+    assert sd_sep.valid && !sd_sep.overlapping && approx_eq(sd_sep.distance, 1.0f32, 0.02f32)
+    assert approx_eq(sd_sep.point_b.sub(sd_sep.point_a).dot(sd_sep.normal), sd_sep.distance, 0.02f32)
+    let sd_ov = cw3.shape_distance(.Circle { radius: 0.5f32 }, math.Vec2.new(2.3f32, 0.0f32), 0.0f32, c_box)
+    assert sd_ov.valid && sd_ov.overlapping && sd_ov.distance < 0.0f32
+    assert approx_eq(sd_ov.point_b.sub(sd_ov.point_a).dot(sd_ov.normal), sd_ov.distance, 0.02f32)
+    let sd_cir = cw3.shape_distance(.Circle { radius: 0.5f32 }, math.Vec2.new(4.5f32, 0.0f32), 0.0f32, c_cir)
+    assert sd_cir.valid && !sd_cir.overlapping && approx_eq(sd_cir.distance, 0.5f32, 0.02f32)
+    let sd_cap = cw3.shape_distance(.Circle { radius: 0.2f32 }, math.Vec2.new(8.0f32, 0.0f32), 0.0f32, c_cap)
+    assert sd_cap.valid && !sd_cap.overlapping && approx_eq(sd_cap.distance, 0.5f32, 0.02f32)
+    let sd_cmp = cw3.shape_distance(.Circle { radius: 0.2f32 }, math.Vec2.new(11.0f32, 0.0f32), 0.0f32, c_cmp)
+    assert sd_cmp.valid && !sd_cmp.overlapping && approx_eq(sd_cmp.distance, 0.4f32, 0.02f32)
+
+    let all_hits: [TraceResult2D; 8] = [TraceResult2D.miss(math.Vec2.ZERO, 0.0f32); 8]
+    let nh = cw3.trace_hull_all_into(.Circle { radius: 0.2f32 }, math.Vec2.new(0.0f32, 0.0f32), 0.0f32, math.Vec2.new(11.0f32, 0.0f32), math.Vec2.new(0.0f32, -1.0f32), qf, mut all_hits)
+    assert nh == 3u64
+    assert all_hits[0u64].collider == c_box && all_hits[1u64].collider == c_cir && all_hits[2u64].collider == c_cap
+    assert all_hits[0u64].fraction < all_hits[1u64].fraction && all_hits[1u64].fraction < all_hits[2u64].fraction
+
+    // Tiny overlapping circle (radius 0.02): scale-independent start_solid push stays small (< 0.02), never jumps 0.05.
+    let t_res = cw3.move_and_slide(.Circle { radius: 0.02f32 }, math.Vec2.new(0.03f32, 20.0f32), 0.0f32, math.Vec2.new(0.5f32, 0.0f32), 1.0f32 / 60.0f32, .Slide, math.Vec2.new(0.0f32, -1.0f32), qf)
+    assert t_res.position.x > 0.035f32 && t_res.position.x < 0.06f32
+    let _ = tiny_c
+}
+
+test "M91B 9 joint types, motors/limits/softness, breakable joints, collide_connected=false, bilateral bullet CCD, ContactEvent2D" {
+    let dt = 1.0f32 / 60.0f32
+
+    // 1. Revolute with motor & angular limits.
+    let w_rev = PhysicsWorld2D.with_capacities(math.Vec2.ZERO, 16u64, 32u64, 16u64)
+    let ra = w_rev.add_body(Body2DDef.static_box(math.Vec2.ZERO, 0.5f32, 0.5f32))
+    let rb = w_rev.add_body(Body2DDef.box_dyn(math.Vec2.new(1.0f32, 0.0f32), 0.5f32, 0.2f32, 1.0f32))
+    let rdef = Joint2DDef.revolute(ra, rb, math.Vec2.ZERO, math.Vec2.new(-1.0f32, 0.0f32))
+    rdef.enable_motor = true; rdef.motor_speed = 4.0f32; rdef.max_motor_torque = 20.0f32
+    rdef.enable_limit = true; rdef.lower_limit = -0.5f32; rdef.upper_limit = 0.5f32
+    let rj = w_rev.add_joint(rdef)
+    for _f in 0..40u64 { let _ = w_rev.step(dt) }
+    let .Some(b_rb) = w_rev.get_body(rb) else { assert false; return }
+    assert b_rb.angle <= 0.6f32 && b_rb.angle >= -0.6f32 && b_rb.pos.length() < 1.2f32
+    assert w_rev.joint_reaction(rj).is_some()
+
+    // 2. Prismatic with motor + linear limits + locked angular/perp DOFs.
+    let w_pr = PhysicsWorld2D.with_capacities(math.Vec2.ZERO, 16u64, 32u64, 16u64)
+    let pa = w_pr.add_body(Body2DDef.static_box(math.Vec2.ZERO, 0.2f32, 0.2f32))
+    let pb = w_pr.add_body(Body2DDef.box_dyn(math.Vec2.new(0.5f32, 0.0f32), 0.3f32, 0.3f32, 1.0f32))
+    let pdef = Joint2DDef.prismatic(pa, pb, math.Vec2.ZERO, math.Vec2.ZERO, math.Vec2.X)
+    pdef.enable_motor = true; pdef.motor_speed = 6.0f32; pdef.max_motor_force = 30.0f32
+    pdef.enable_limit = true; pdef.lower_limit = 0.0f32; pdef.upper_limit = 2.0f32
+    let _ = w_pr.add_joint(pdef)
+    for _f in 0..60u64 { let _ = w_pr.step(dt) }
+    let .Some(b_pb) = w_pr.get_body(pb) else { assert false; return }
+    assert b_pb.pos.x > 1.7f32 && b_pb.pos.x < 2.25f32 && std.f32.abs(b_pb.pos.y) < 0.08f32 && std.f32.abs(b_pb.angle) < 0.08f32
+
+    // 3. Weld, Wheel, Motor, Rope, Filter/collide_connected=false, and Breakable joint.
+    let w_all = PhysicsWorld2D.with_capacities(math.Vec2.new(0.0f32, 9.81f32), 32u64, 64u64, 32u64)
+    let anc = w_all.add_body(Body2DDef.static_box(math.Vec2.new(0.0f32, 0.0f32), 0.5f32, 0.5f32))
+    let wb = w_all.add_body(Body2DDef.box_dyn(math.Vec2.new(2.0f32, 0.0f32), 0.4f32, 0.4f32, 1.0f32))
+    let _ = w_all.add_joint(Joint2DDef.weld(anc, wb, math.Vec2.new(1.0f32, 0.0f32), math.Vec2.new(-1.0f32, 0.0f32)))
+
+    let wh_b = w_all.add_body(Body2DDef.circle(math.Vec2.new(5.0f32, 1.0f32), 0.4f32, 1.0f32))
+    let wh_d = Joint2DDef.wheel(anc, wh_b, math.Vec2.new(5.0f32, 0.0f32), math.Vec2.ZERO, math.Vec2.Y, 6.0f32, 0.7f32)
+    wh_d.enable_motor = true; wh_d.motor_speed = 5.0f32; wh_d.max_motor_torque = 15.0f32
+    let _ = w_all.add_joint(wh_d)
+
+    let mt_b = w_all.add_body(Body2DDef.box_dyn(math.Vec2.new(-4.0f32, 2.0f32), 0.3f32, 0.3f32, 1.0f32))
+    let mt_d = Joint2DDef.motor(anc, mt_b, 80.0f32, 20.0f32)
+    mt_d.linear_offset = math.Vec2.new(-4.0f32, 0.0f32)
+    let _ = w_all.add_joint(mt_d)
+
+    let rp_b = w_all.add_body(Body2DDef.circle(math.Vec2.new(10.0f32, 0.5f32), 0.3f32, 1.0f32))
+    let _ = w_all.add_joint(Joint2DDef.rope(anc, rp_b, math.Vec2.new(10.0f32, 0.0f32), math.Vec2.ZERO, 2.0f32))
+
+    // Overlapping pair excluded via Filter joint -> zero contact impulse.
+    let fa = w_all.add_body(Body2DDef.circle(math.Vec2.new(-12.0f32, 0.0f32), 0.6f32, 1.0f32))
+    let fb = w_all.add_body(Body2DDef.circle(math.Vec2.new(-11.8f32, 0.0f32), 0.6f32, 1.0f32))
+    let _ = w_all.add_joint(Joint2DDef.filter(fa, fb))
+
+    // Breakable joint snapped by heavy impulse.
+    let bk_b = w_all.add_body(Body2DDef.circle(math.Vec2.new(16.0f32, 0.0f32), 0.3f32, 1.0f32))
+    let bk_d = Joint2DDef.weld(anc, bk_b, math.Vec2.new(16.0f32, 0.0f32), math.Vec2.ZERO)
+    bk_d.break_force = 20.0f32
+    let bk_j = w_all.add_joint(bk_d)
+
+    for _f in 0..30u64 { let _ = w_all.step(dt) }
+    let .Some(b_wb) = w_all.get_body(wb) else { assert false; return }
+    assert std.f32.abs(b_wb.pos.x - 2.0f32) < 0.25f32 && std.f32.abs(b_wb.pos.y) < 0.25f32
+    let .Some(b_wh) = w_all.get_body(wh_b) else { assert false; return }
+    assert b_wh.ang_vel > 1.0f32
+    let .Some(b_mt) = w_all.get_body(mt_b) else { assert false; return }
+    assert b_mt.pos.y < 1.0f32
+    let .Some(b_rp) = w_all.get_body(rp_b) else { assert false; return }
+    assert b_rp.pos.y <= 2.3f32
+    let .Some(b_fa) = w_all.get_body(fa) else { assert false; return }
+    let .Some(b_fb) = w_all.get_body(fb) else { assert false; return }
+    assert std.f32.abs(b_fa.pos.x - (-12.0f32)) < 0.02f32 && std.f32.abs(b_fb.pos.x - (-11.8f32)) < 0.02f32
+
+    assert w_all.is_joint_valid(bk_j)
+    let _ = w_all.apply_impulse(bk_b, math.Vec2.new(50.0f32, 0.0f32))
+    let _ = w_all.step(dt)
+    assert !w_all.is_joint_valid(bk_j) && w_all.broken_joint_events().len() >= 1u64
+
+    // 4. Bilateral Bullet CCD: fast circle vs 0.05-thin wall & fast opposing dynamic target.
+    let wc = PhysicsWorld2D.with_capacity(math.Vec2.ZERO, 16u64, 32u64)
+    wc.hit_event_threshold = 2.0f32
+    let _ = wc.add_body(Body2DDef.static_box(math.Vec2.new(1.5f32, 0.0f32), 0.025f32, 3.0f32))
+    let bul_d = Body2DDef.circle(math.Vec2.new(0.0f32, 0.0f32), 0.2f32, 1.0f32).with_bullet(true)
+    bul_d.vel = math.Vec2.new(200.0f32, 0.0f32); bul_d.restitution = 0.5f32
+    let bul_id = wc.add_body(bul_d)
+    let _ = wc.step(dt)
+    let .Some(bul) = wc.get_body(bul_id) else { assert false; return }
+    assert bul.pos.x < 1.5f32 && bul.vel.x < 0.0f32
+    let saw_begin = false; let saw_hit = false
+    for ei in 0..wc.contact_event_count() {
+        if wc.contact_event_at(ei) is .Some(ev) {
+            if ev.kind == .Begin { saw_begin = true }
+            if ev.kind == .Hit && ev.approach_speed >= 2.0f32 { saw_hit = true }
+        }
+    }
+    assert saw_begin && saw_hit
+    // Step away -> End event fires.
+    let _ = wc.step(dt)
+    let saw_end = false
+    for ei in 0..wc.contact_event_count() {
+        if wc.contact_event_at(ei) is .Some(ev) {
+            if ev.kind == .End { saw_end = true }
+        }
+    }
+    assert saw_end
+
+    // Fast bullet vs fast opposing dynamic target.
+    let wb2 = PhysicsWorld2D.with_capacity(math.Vec2.ZERO, 16u64, 32u64)
+    let b1d = Body2DDef.circle(math.Vec2.new(0.0f32, 0.0f32), 0.2f32, 1.0f32).with_bullet(true)
+    b1d.vel = math.Vec2.new(120.0f32, 0.0f32); b1d.restitution = 1.0f32
+    let b2d = Body2DDef.circle(math.Vec2.new(2.0f32, 0.0f32), 0.2f32, 1.0f32)
+    b2d.vel = math.Vec2.new(-120.0f32, 0.0f32); b2d.restitution = 1.0f32
+    let b1i = wb2.add_body(b1d); let b2i = wb2.add_body(b2d)
+    let _ = wb2.step(dt)
+    let .Some(r1) = wb2.get_body(b1i) else { assert false; return }
+    let .Some(r2) = wb2.get_body(b2i) else { assert false; return }
+    assert r1.pos.x < r2.pos.x && r1.vel.x < 0.0f32 && r2.vel.x > 0.0f32
+}
+
+test "M91B CharacterController2D (solve_planes_2d, slopes, snap, ceiling corner-correction, moving platform, one-way drop-through, coyote/jump buffer, wall slide, crouch) & PhysicsSnapshot2D rollback" {
+    // 1. Direct solve_planes_2d + clip_vector_2d in 90-degree corner.
+    let planes: [CollisionPlane2D; 4] = [CollisionPlane2D.ZERO; 4]
+    planes[0u64] = CollisionPlane2D { normal: math.Vec2.new(0.0f32, -1.0f32), offset: -0.2f32, push_limit: 10.0f32, push: 0.0f32, clip_velocity: true }
+    planes[1u64] = CollisionPlane2D { normal: math.Vec2.new(-1.0f32, 0.0f32), offset: -0.1f32, push_limit: 10.0f32, push: 0.0f32, clip_velocity: true }
+    let ps = solve_planes_2d(math.Vec2.new(0.0f32, 0.0f32), mut planes, 2u64)
+    assert ps.translation.is_finite() && ps.translation.y <= -0.19f32 && ps.translation.x <= -0.09f32
+    let cv = clip_vector_2d(math.Vec2.new(5.0f32, 8.0f32), planes, 2u64)
+    assert approx_eq(cv.x, 0.0f32, 1e-3f32) && approx_eq(cv.y, 0.0f32, 1e-3f32)
+
+    // 2. CharacterState2D platformer capabilities.
+    let cw = CollisionWorld2D.new(32u64)
+    let _ = cw.spawn(Collider2DDef.static_box(math.Vec2.new(0.0f32, 1.0f32), 20.0f32, 1.0f32))
+    let _ = cw.spawn(Collider2DDef.one_way_box(math.Vec2.new(10.0f32, -1.5f32), 3.0f32, 0.2f32))
+    let _ = cw.spawn(Collider2DDef.static_box(math.Vec2.new(-10.0f32, -3.0f32), 0.5f32, 4.0f32))
+    let _ = cw.spawn(Collider2DDef.static_box(math.Vec2.new(5.0f32, -1.2f32), 2.0f32, 0.2f32)) // low ceiling for crouch
+    cw.sync_broadphase()
+    let cfg = CharacterConfig2D.default()
+    let qf = QueryFilter2D.default()
+    let dt = 1.0f32 / 60.0f32
+
+    // Settle on ground + moving platform delta inheritance.
+    let st = CharacterState2D.new(math.Vec2.new(0.0f32, -0.85f32))
+    for _f in 0..20u64 { st.step(cfg, CharacterInput2D {}, cw, qf, dt) }
+    assert st.grounded
+    let x0 = st.pos.x
+    st.step(cfg, CharacterInput2D { platform_delta: math.Vec2.new(0.5f32, 0.0f32) }, cw, qf, dt)
+    assert approx_eq(st.pos.x - x0, 0.5f32, 0.02f32)
+
+    // Wall slide clamps downward velocity against wall at x=-9.5.
+    let stw = CharacterState2D.new(math.Vec2.new(-9.14f32, -4.0f32))
+    stw.vel = math.Vec2.new(0.0f32, 20.0f32)
+    for _f in 0..10u64 { stw.step(cfg, CharacterInput2D { move_x: -4.0f32 }, cw, qf, dt) }
+    assert stw.wall_sliding && stw.vel.y <= cfg.wall_slide_max_speed + 0.2f32
+
+    // Crouch under low ceiling blocks uncrouch until clear.
+    let stc = CharacterState2D.new(math.Vec2.new(5.0f32, -0.55f32))
+    stc.step(cfg, CharacterInput2D { crouch_held: true }, cw, qf, dt)
+    assert stc.crouching
+    stc.step(cfg, CharacterInput2D { crouch_held: false }, cw, qf, dt)
+    assert stc.crouching // ceiling blocks standing up
+
+    // One-way drop-through falls below platform top (y = -1.7).
+    let sto = CharacterState2D.new(math.Vec2.new(10.0f32, -2.55f32))
+    for _f in 0..20u64 { sto.step(cfg, CharacterInput2D {}, cw, qf, dt) }
+    assert sto.grounded && sto.pos.y < -2.0f32
+    sto.step(cfg, CharacterInput2D { drop_through: true }, cw, qf, dt)
+    for _f in 0..20u64 { sto.step(cfg, CharacterInput2D {}, cw, qf, dt) }
+    assert sto.pos.y > -1.5f32
+
+    // 3. Coyote time jump works right after stepping off floor.
+    let stj = CharacterState2D.new(math.Vec2.new(0.0f32, -0.85f32))
+    for _f in 0..5u64 { stj.step(cfg, CharacterInput2D {}, cw, qf, dt) }
+    assert stj.grounded
+    stj.pos = math.Vec2.new(100.0f32, -0.85f32) // walked off ledge
+    stj.step(cfg, CharacterInput2D { jump_pressed: true, jump_held: true }, cw, qf, dt)
+    assert stj.vel.y < -5.0f32
+
+    // 4. PhysicsSnapshot2D deterministic rollback & strict wire validation.
+    let w_orig = PhysicsWorld2D.with_capacities(math.Vec2.new(0.0f32, 9.81f32), 24u64, 64u64, 16u64)
+    let fl = w_orig.add_body(Body2DDef.static_box(math.Vec2.new(0.0f32, 3.0f32), 10.0f32, 0.5f32))
+    let bx1 = w_orig.add_body(Body2DDef.box_dyn(math.Vec2.new(0.0f32, 0.0f32), 0.4f32, 0.4f32, 1.0f32).with_angle(0.2f32))
+    let bx2 = w_orig.add_body(Body2DDef.box_dyn(math.Vec2.new(1.2f32, 0.0f32), 0.4f32, 0.4f32, 1.0f32))
+    let _ = w_orig.add_joint(Joint2DDef.revolute(fl, bx1, math.Vec2.new(0.0f32, -3.0f32), math.Vec2.ZERO))
+    let _ = w_orig.add_distance_joint(bx1, bx2, 1.2f32)
+    for _f in 0..15u64 { let _ = w_orig.step(dt) }
+    let snap = PhysicsSnapshot2D.with_capacity(24u64, 16u64, 64u64)
+    snap.capture_into(w_orig)
+    assert snap.checksum() == w_orig.state_hash()
+    let wire = snap.to_bytes()
+    assert wire.len() > 32u64
+    let .Some(snap_rt) = PhysicsSnapshot2D.from_bytes(wire) else { assert false; return }
+    assert snap_rt.checksum() == w_orig.state_hash()
+    // Corrupted & truncated wire buffers are strictly rejected.
+    let bad = wire.clone()
+    bad[bad.len() - 1u64] = bad[bad.len() - 1u64] ^ 0xFFu8
+    assert PhysicsSnapshot2D.from_bytes(bad).is_none()
+    let trunc: Vec<u8> = Vec.with_capacity(10u64)
+    for i in 0..10u64 { trunc.push(wire[i]) }
+    assert PhysicsSnapshot2D.from_bytes(trunc).is_none()
+
+    let w_rest = PhysicsWorld2D.with_capacities(math.Vec2.ZERO, 8u64, 16u64, 4u64)
+    snap_rt.restore(mut w_rest)
+    assert w_rest.state_hash() == w_orig.state_hash()
+    for _f in 0..25u64 {
+        let _ = w_orig.step(dt)
+        let _ = w_rest.step(dt)
+    }
+    assert w_orig.state_hash() == w_rest.state_hash()
+}
+
+test "property: M91B solve_planes_2d, bake_chains, joints, bullet CCD, and PhysicsSnapshot2D.from_bytes stay finite and never trap" (seed: u64, mut random: std.Tape) {
+    let _seed = seed
+    // 1. solve_planes_2d + clip_vector_2d
+    let npl = 1u64 + random.pick(8u64)
+    let pls: [CollisionPlane2D; 8] = [CollisionPlane2D.ZERO; 8]
+    for i in 0..npl {
+        let ang = (random.pick(628u64).to_f32() - 314.0f32) * 0.01f32
+        pls[i] = CollisionPlane2D {
+            normal: math.Vec2.new(std.f32.cos(ang), std.f32.sin(ang)),
+            offset: (random.pick(200u64).to_f32() - 100.0f32) * 0.01f32,
+            push_limit: 5.0f32, push: 0.0f32, clip_velocity: true,
+        }
+    }
+    let tx = (random.pick(200u64).to_f32() - 100.0f32) * 0.02f32
+    let ty = (random.pick(200u64).to_f32() - 100.0f32) * 0.02f32
+    let pr = solve_planes_2d(math.Vec2.new(tx, ty), mut pls, npl)
+    assert pr.translation.is_finite() && pr.iteration_count <= 20u32
+    let cv = clip_vector_2d(math.Vec2.new(tx * 10.0f32, ty * 10.0f32), pls, npl)
+    assert cv.is_finite()
+
+    // 2. TileGrid2D.bake_chains on random 5x5 grid.
+    let tm = TileMap2D.new(5u32, 5u32, 1u32, 1u32)
+    for y in 0..5 {
+        for x in 0..5 {
+            tm.set_solid(x.to_i32(), y.to_i32(), random.pick(2u64) == 1u64)
+        }
+    }
+    let tg = TileGrid2D.from_tilemap(move tm, math.Vec2.ZERO)
+    let chains = tg.bake_chains()
+    for ci in 0..chains.len() {
+        assert chains[ci].points.len() >= (if chains[ci].closed { 3u64 } else { 2u64 })
+    }
+
+    // 3. Random PhysicsWorld2D with joints + bullet CCD + snapshot round-trip.
+    let pw = PhysicsWorld2D.with_capacities(math.Vec2.new(0.0f32, 9.81f32), 16u64, 64u64, 16u64)
+    let a = pw.add_body(Body2DDef.static_box(math.Vec2.new(0.0f32, 4.0f32), 10.0f32, 0.5f32))
+    let b = pw.add_body(Body2DDef.box_dyn(math.Vec2.new(0.0f32, 0.0f32), 0.4f32, 0.4f32, 1.0f32).with_bullet(random.pick(2u64) == 1u64))
+    let c = pw.add_body(Body2DDef.circle(math.Vec2.new(1.0f32, 0.0f32), 0.35f32, 1.0f32))
+    let _ = pw.add_joint(Joint2DDef.revolute(a, b, math.Vec2.new(0.0f32, -2.0f32), math.Vec2.ZERO))
+    let _ = pw.add_joint(Joint2DDef.rope(b, c, math.Vec2.ZERO, math.Vec2.ZERO, 1.5f32))
+    for _s in 0..8u64 { let _ = pw.step(1.0f32 / 60.0f32) }
+    let sn = PhysicsSnapshot2D.with_capacity(16u64, 16u64, 64u64)
+    sn.capture_into(pw)
+    let wire = sn.to_bytes()
+    assert PhysicsSnapshot2D.from_bytes(wire).is_some()
+    // Fuzz random mutated valid-header/re-checksummed bytes (must never trap).
+    let mut_w = wire.clone()
+    let mpos = 16u64 + random.pick(mut_w.len() - 16u64)
+    mut_w[mpos] = random.pick(256u64).to_u8()
+    let h = 14695981039346656037u64
+    for i in 16u64..mut_w.len() { h = (h ^ mut_w[i].to_u64()).wrapping_mul(1099511628211u64) }
+    for b_i in 0..8u64 { mut_w[8u64 + b_i] = ((h >> (b_i * 8u64)) & 255u64).to_u8() }
+    let _ = PhysicsSnapshot2D.from_bytes(mut_w)
+}
+
 test "property: M91A 3-DOF PhysicsWorld2D, DynamicBvh2D, and QuadBvh2D stay finite, bounded, and match brute force" (seed: u64, mut random: std.Tape) {
     let _seed = seed
     let db = DynamicBvh2D.new(32u64)
