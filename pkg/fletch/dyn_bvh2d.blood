@@ -1367,15 +1367,21 @@ pub fn Broadphase2D.query_awake_pairs(
     let processed_end = 0u64
     for mi in 0..m_len {
         if emitted >= max_pairs { break }
-        processed_end = mi + 1u64
         let ia = bp.moved_bodies[mi]
         let ia_u = ia.to_u64()
-        if ia_u >= bp.proxy_id.len() || ia_u >= bp.moved_marks.len() { continue }
-        if bp.moved_marks[ia_u] != 1u8 { continue }
+        if ia_u >= bp.proxy_id.len() || ia_u >= bp.moved_marks.len() || bp.moved_marks[ia_u] != 1u8 {
+            processed_end = mi + 1u64
+            continue
+        }
+        let body_start_emitted = emitted
+        let body_truncated = false
         bp.moved_marks[ia_u] = 2u8
         let pid = bp.proxy_id[ia_u]
         let tk = bp.proxy_tree[ia_u]
-        if pid == DYN_BVH2D_NONE || tk == BP2D_TREE_NONE { continue }
+        if pid == DYN_BVH2D_NONE || tk == BP2D_TREE_NONE {
+            processed_end = mi + 1u64
+            continue
+        }
         let (ok, x0, y0, x1, y1) = if tk == BP2D_TREE_STATIC {
             bp.static_tree.get_fat_aabb(pid)
         } else if tk == BP2D_TREE_KINEMATIC {
@@ -1383,45 +1389,72 @@ pub fn Broadphase2D.query_awake_pairs(
         } else {
             bp.dynamic_tree.get_fat_aabb(pid)
         }
-        if !ok { continue }
+        if !ok {
+            processed_end = mi + 1u64
+            continue
+        }
         let stamp = bp2d_advance_stamp(mut bp)
         bp.pair_stamp[ia_u] = stamp
 
         let nc_dyn = dyn_bvh2d_query_aabb(bp.dynamic_tree.nodes, bp.dynamic_tree.root, x0, y0, x1, y1, mut bp.cand_scratch)
         for ci in 0..nc_dyn {
-            if emitted >= max_pairs { break }
             let ib = bp.cand_scratch[ci]
             let ib_u = ib.to_u64()
             if ib == ia || ib_u >= bp.pair_stamp.len() || bp.pair_stamp[ib_u] == stamp { continue }
             if bp.moved_marks[ib_u] != 0u8 && ib < ia { continue }
+            if emitted >= max_pairs {
+                body_truncated = true
+                break
+            }
             bp.pair_stamp[ib_u] = stamp
             if ia < ib { out_a.push(ia); out_b.push(ib) } else { out_a.push(ib); out_b.push(ia) }
             emitted = emitted + 1u64
         }
-        if tk == BP2D_TREE_DYNAMIC {
+        if !body_truncated {
             let nc_kin = dyn_bvh2d_query_aabb(bp.kinematic_tree.nodes, bp.kinematic_tree.root, x0, y0, x1, y1, mut bp.cand_scratch)
             for ci in 0..nc_kin {
-                if emitted >= max_pairs { break }
                 let ib = bp.cand_scratch[ci]
                 let ib_u = ib.to_u64()
                 if ib == ia || ib_u >= bp.pair_stamp.len() || bp.pair_stamp[ib_u] == stamp { continue }
                 if bp.moved_marks[ib_u] != 0u8 && ib < ia { continue }
-                bp.pair_stamp[ib_u] = stamp
-                if ia < ib { out_a.push(ia); out_b.push(ib) } else { out_a.push(ib); out_b.push(ia) }
-                emitted = emitted + 1u64
-            }
-            let nc_st = dyn_bvh2d_query_aabb(bp.static_tree.nodes, bp.static_tree.root, x0, y0, x1, y1, mut bp.cand_scratch)
-            for ci in 0..nc_st {
-                if emitted >= max_pairs { break }
-                let ib = bp.cand_scratch[ci]
-                let ib_u = ib.to_u64()
-                if ib == ia || ib_u >= bp.pair_stamp.len() || bp.pair_stamp[ib_u] == stamp { continue }
-                if bp.moved_marks[ib_u] != 0u8 && ib < ia { continue }
+                if emitted >= max_pairs {
+                    body_truncated = true
+                    break
+                }
                 bp.pair_stamp[ib_u] = stamp
                 if ia < ib { out_a.push(ia); out_b.push(ib) } else { out_a.push(ib); out_b.push(ia) }
                 emitted = emitted + 1u64
             }
         }
+        if !body_truncated && tk != BP2D_TREE_STATIC {
+            let nc_st = dyn_bvh2d_query_aabb(bp.static_tree.nodes, bp.static_tree.root, x0, y0, x1, y1, mut bp.cand_scratch)
+            for ci in 0..nc_st {
+                let ib = bp.cand_scratch[ci]
+                let ib_u = ib.to_u64()
+                if ib == ia || ib_u >= bp.pair_stamp.len() || bp.pair_stamp[ib_u] == stamp { continue }
+                if bp.moved_marks[ib_u] != 0u8 && ib < ia { continue }
+                if emitted >= max_pairs {
+                    body_truncated = true
+                    break
+                }
+                bp.pair_stamp[ib_u] = stamp
+                if ia < ib { out_a.push(ia); out_b.push(ib) } else { out_a.push(ib); out_b.push(ia) }
+                emitted = emitted + 1u64
+            }
+        }
+        if body_truncated {
+            if mi > 0u64 {
+                while out_a.len() > body_start_emitted { let _ = out_a.try_pop() }
+                while out_b.len() > body_start_emitted { let _ = out_b.try_pop() }
+                emitted = body_start_emitted
+                bp.moved_marks[ia_u] = 1u8
+                processed_end = mi
+            } else {
+                processed_end = 1u64
+            }
+            break
+        }
+        processed_end = mi + 1u64
     }
     for mi in 0..processed_end {
         let ia_u = bp.moved_bodies[mi].to_u64()
