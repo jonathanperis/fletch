@@ -40,6 +40,12 @@ pub struct WebArenaState {
 }
 
 @derive(Copy)
+priv struct ArenaContactVis {
+    point: math.Vec3
+    normal: math.Vec3
+}
+
+@derive(Copy)
 priv struct TowerSpec {
     px: f32
     py: f32
@@ -329,18 +335,18 @@ priv fn make_crate_panel_image() -> image.Image {
 }
 
 priv fn make_skybox(t: f32) -> fletch.Skybox3D {
-    let sun = math.Vec3.new(-0.54f32, 0.12f32, -0.83f32).normalize_or_zero()
+    let sun = math.Vec3.new(-0.82f32, 0.22f32, -0.52f32).normalize_or_zero()
     fletch.Skybox3D {
-        zenith: fletch.Rgba.rgb(2u8, 6u8, 28u8),
-        horizon: fletch.Rgba.rgb(46u8, 24u8, 52u8),
+        zenith: fletch.Rgba.rgb(2u8, 5u8, 22u8),
+        horizon: fletch.Rgba.rgb(20u8, 18u8, 44u8),
         ground: fletch.Rgba.rgb(3u8, 5u8, 12u8),
         sun_dir: sun,
         ibl_strength: 0.30f32,
-        sun_glow: 2.5f32,
-        star_density: 0.72f32,
-        aurora_strength: 0.34f32,
-        aurora_color_a: fletch.Rgba.rgb(36u8, 208u8, 255u8),
-        aurora_color_b: fletch.Rgba.rgb(164u8, 72u8, 255u8),
+        sun_glow: 0.75f32,
+        star_density: 0.85f32,
+        aurora_strength: 0.65f32,
+        aurora_color_a: fletch.Rgba.rgb(32u8, 224u8, 255u8),
+        aurora_color_b: fletch.Rgba.rgb(154u8, 72u8, 255u8),
         time_sec: t,
     }
 }
@@ -638,7 +644,17 @@ priv fn build_ragdoll_world(s: view WebArenaState, fresh_init: bool) -> (fletch.
     (pw, cw, rag, ball_id, pend_j)
 }
 
-priv fn step_active_scenario(mut s: WebArenaState, fire_pressed: bool, dt: f32) {
+priv fn capture_live_contacts(pw: view fletch.PhysicsWorld3D, mut out_c: Vec<ArenaContactVis>) {
+    out_c.clear()
+    let cs = pw.contacts()
+    let max_n = std.num.min(cs.len(), 24u64)
+    for i in 0..max_n {
+        let c = cs[i]
+        out_c.push(ArenaContactVis { point: c.point, normal: c.normal })
+    }
+}
+
+priv fn step_active_scenario(mut s: WebArenaState, fire_pressed: bool, dt: f32, mut live_contacts: Vec<ArenaContactVis>) {
     let paused = (s.flags & FLAG_PAUSED) != 0u32
     let step_dt = if (s.flags & FLAG_SLOWMO) != 0u32 { dt * 0.25f32 } else { dt }
     let sc = s.scenario % 4u32
@@ -652,6 +668,7 @@ priv fn step_active_scenario(mut s: WebArenaState, fire_pressed: bool, dt: f32) 
                 for i in 0..16u64 { store_body(mut s, i, npw, nids[i]) }
                 s.body_count = 16u32
                 s.step_count = s.step_count + 1u32
+                live_contacts.clear()
                 return
             }
             let bid = ids[15u64]
@@ -670,6 +687,7 @@ priv fn step_active_scenario(mut s: WebArenaState, fire_pressed: bool, dt: f32) 
             let prev_bpos = pw.position(ids[15u64]) ?? math.Vec3.new(-4.1f32, 1.48f32, 0.0f32)
             let prev_bvel = pw.velocity(ids[15u64]) ?? math.Vec3.ZERO
             let _ = pw.step_with_collision(mut cw, step_dt, 8u32)
+            capture_live_contacts(pw, mut live_contacts)
             let cur_bpos = pw.position(ids[15u64]) ?? prev_bpos
             let cur_bvel = pw.velocity(ids[15u64]) ?? math.Vec3.ZERO
             s.bullet_prev = [prev_bpos.x, prev_bpos.y, prev_bpos.z, if cur_bvel.length_sq() > 9.0f32 { 1.0f32 } else { 0.25f32 }]
@@ -697,6 +715,7 @@ priv fn step_active_scenario(mut s: WebArenaState, fire_pressed: bool, dt: f32) 
         let (pw, cw, ids, _rm) = build_ramp_world(mut s, false)
         if !paused {
             let _ = pw.step_with_collision(mut cw, step_dt, 8u32)
+            capture_live_contacts(pw, mut live_contacts)
             // Drive articulated capsule mover back & forth smoothly across terraced TriMesh seams
             let mpos = math.Vec3.new(s.mover_pos[0u64], s.mover_pos[1u64], s.mover_pos[2u64])
             let mvel = math.Vec3.new(s.mover_vel[0u64], s.mover_vel[1u64] - 9.81f32 * step_dt, s.mover_vel[2u64])
@@ -744,6 +763,7 @@ priv fn step_active_scenario(mut s: WebArenaState, fire_pressed: bool, dt: f32) 
         }
         if !paused {
             let _ = pw.step_with_collision(mut cw, step_dt, 8u32)
+            capture_live_contacts(pw, mut live_contacts)
             for i in 0..14u64 {
                 if pw.position(ids[i]) is .Some(bp) {
                     if bp.y < -1.5f32 || std.f32.abs(bp.x) > 5.8f32 || std.f32.abs(bp.z) > 5.8f32 {
@@ -774,6 +794,7 @@ priv fn step_active_scenario(mut s: WebArenaState, fire_pressed: bool, dt: f32) 
         }
         if !paused {
             let _ = pw.step_with_collision(mut cw, step_dt, 8u32)
+            capture_live_contacts(pw, mut live_contacts)
             s.time_sec = s.time_sec + step_dt
             s.step_count = s.step_count + 1u32
         }
@@ -885,9 +906,9 @@ priv fn draw_arena_base(
         fletch.set_material_3d(cyan_rim_mat)
         fletch.draw_mesh_3d(thin_ring_m, math.Mat4.from_scale_rotation_translation(math.Vec3.new(6.26f32, 0.72f32, 6.26f32), math.Quat.IDENTITY, math.Vec3.new(0.0f32, 0.010f32, 0.0f32)), fletch.TextureId.NONE, fletch.WHITE)
     }
-    // 6 octagonal architectural perimeter pillars with flared capitals and framed lantern beacons
+    // 6 octagonal architectural perimeter pillars rotated so none clips the far-left frame edge
     for ci in 0..6u64 {
-        let ang = ci.to_f32() * 1.0471976f32 + 0.5235988f32
+        let ang = ci.to_f32() * 1.0471976f32 + 0.7835988f32
         let sc = std.f32.sin_cos(ang)
         let cx = sc.1 * 6.08f32
         let cz = sc.0 * 6.08f32
@@ -935,11 +956,10 @@ priv fn draw_arena_base(
     if !in_shadow { fletch.set_material_ext_3d(fletch.Material3DExt.ggx()) }
 }
 
-priv fn draw_contacts_inspector(pw: view fletch.PhysicsWorld3D, cw: view fletch.CollisionWorld3D, s: view WebArenaState, sphere_m: view fletch.Mesh3D) needs { fletch.Draw3D } {
+priv fn draw_contacts_inspector(pw: view fletch.PhysicsWorld3D, cw: view fletch.CollisionWorld3D, s: view WebArenaState, sphere_m: view fletch.Mesh3D, live_contacts: [ArenaContactVis]) needs { fletch.Draw3D } {
     pw.debug_draw(fletch.Rgba.new(255u8, 198u8, 64u8, 220u8), fletch.Rgba.new(92u8, 188u8, 255u8, 180u8), fletch.Rgba.new(64u8, 255u8, 168u8, 180u8))
     cw.debug_draw(fletch.Rgba.new(88u8, 210u8, 255u8, 160u8), fletch.Rgba.new(64u8, 255u8, 168u8, 160u8), fletch.Rgba.new(64u8, 164u8, 255u8, 160u8))
-    let cs = pw.contacts()
-    let max_c = std.num.min(cs.len(), 28u64)
+    let max_c = std.num.min(live_contacts.len(), 24u64)
     let hit_mat = fletch.Material3D {
         albedo: fletch.WHITE,
         metallic: 0.0f32,
@@ -950,7 +970,7 @@ priv fn draw_contacts_inspector(pw: view fletch.PhysicsWorld3D, cw: view fletch.
     }
     fletch.set_material_3d(hit_mat)
     for i in 0..max_c {
-        let c = cs[i]
+        let c = live_contacts[i]
         let p = c.point
         let p_end = p.add(c.normal.scale(0.55f32))
         fletch.draw_mesh_3d(
@@ -981,6 +1001,7 @@ priv fn draw_scenario_geometry(
     oct_m: view fletch.Mesh3D,
     prism_m: view fletch.Mesh3D,
     wedge_m: view fletch.Mesh3D,
+    live_contacts: [ArenaContactVis],
     in_shadow: bool,
 ) needs { fletch.Draw3D } {
     let asleep_mat = fletch.Material3D {
@@ -1016,10 +1037,10 @@ priv fn draw_scenario_geometry(
         emissive_strength: 5.5f32,
     }
     let iron_mat = fletch.Material3D {
-        albedo: fletch.Rgba.rgb(36u8, 42u8, 54u8),
-        metallic: 0.84f32,
-        roughness: 0.26f32,
-        specular: 0.90f32,
+        albedo: fletch.Rgba.rgb(24u8, 30u8, 42u8),
+        metallic: 0.88f32,
+        roughness: 0.24f32,
+        specular: 0.94f32,
         emissive: fletch.BLANK,
         emissive_strength: 0.0f32,
     }
@@ -1049,15 +1070,23 @@ priv fn draw_scenario_geometry(
             roughness: 0.12f32,
             specular: 1.0f32,
             emissive: fletch.Rgba.rgb(42u8, 224u8, 255u8),
-            emissive_strength: 3.8f32,
+            emissive_strength: 4.5f32,
         }
         let shock_mat = fletch.Material3D {
             albedo: fletch.WHITE,
             metallic: 0.1f32,
             roughness: 0.12f32,
             specular: 1.0f32,
-            emissive: fletch.Rgba.rgb(255u8, 174u8, 62u8),
-            emissive_strength: 3.2f32,
+            emissive: fletch.Rgba.rgb(64u8, 232u8, 255u8),
+            emissive_strength: 3.6f32,
+        }
+        let spark_streak_mat = fletch.Material3D {
+            albedo: fletch.WHITE,
+            metallic: 0.1f32,
+            roughness: 0.12f32,
+            specular: 1.0f32,
+            emissive: fletch.Rgba.rgb(255u8, 178u8, 58u8),
+            emissive_strength: 3.6f32,
         }
         let rot_z90 = math.Quat.from_rotation_z(1.5707963f32).normalize_or_identity()
         let cheek_rot = math.Quat.from_rotation_z(-0.22f32).normalize_or_identity()
@@ -1093,7 +1122,7 @@ priv fn draw_scenario_geometry(
         if !in_shadow {
             fletch.set_material_ext_3d(fletch.Material3DExt.ggx())
             fletch.set_material_3d(coil_mat)
-            fletch.draw_mesh_3d(bevel_m, math.Mat4.from_scale_rotation_translation(math.Vec3.new(1.52f32, 0.06f32, 0.07f32), math.Quat.IDENTITY, math.Vec3.new(-4.00f32, 1.48f32, 0.0f32)), fletch.TextureId.NONE, fletch.WHITE)
+            fletch.draw_mesh_3d(bevel_m, math.Mat4.from_scale_rotation_translation(math.Vec3.new(1.52f32, 0.08f32, 0.08f32), math.Quat.IDENTITY, math.Vec3.new(-4.00f32, 1.48f32, 0.0f32)), fletch.TextureId.NONE, fletch.WHITE)
             fletch.draw_mesh_3d(torus_m, math.Mat4.from_scale_rotation_translation(math.Vec3.new(0.18f32, 0.42f32, 0.18f32), rot_z90, math.Vec3.new(-4.62f32, 1.48f32, 0.54f32)), fletch.TextureId.NONE, fletch.WHITE)
             fletch.draw_mesh_3d(torus_m, math.Mat4.from_scale_rotation_translation(math.Vec3.new(0.18f32, 0.42f32, 0.18f32), rot_z90, math.Vec3.new(-4.62f32, 1.48f32, -0.54f32)), fletch.TextureId.NONE, fletch.WHITE)
         }
@@ -1148,55 +1177,55 @@ priv fn draw_scenario_geometry(
                 if s.last_impact[3u64] < 0.90f32 {
                     let ip = math.Vec3.new(s.last_impact[0u64], s.last_impact[1u64], s.last_impact[2u64])
                     let age = s.last_impact[3u64]
-                    let ring_s = 0.38f32 + age * 2.55f32
+                    let ring_s = 0.55f32 + age * 2.4f32
                     fletch.set_material_3d(shock_mat)
                     fletch.draw_mesh_3d(
                         torus_m,
-                        math.Mat4.from_scale_rotation_translation(math.Vec3.new(ring_s, 0.55f32, ring_s), rot_z90, ip),
+                        math.Mat4.from_scale_rotation_translation(math.Vec3.new(ring_s, 0.65f32, ring_s), rot_z90, ip),
                         fletch.TextureId.NONE,
                         fletch.WHITE,
                     )
                     // 8 radial glowing amber-gold spark streaks bursting perpendicular to impact
+                    fletch.set_material_3d(spark_streak_mat)
                     for si in 0..8u64 {
                         let sa = si.to_f32() * 0.7853982f32 + 0.35f32
                         let ssc = std.f32.sin_cos(sa)
                         let sdir = math.Vec3.new(-0.35f32, ssc.0 * 0.92f32, ssc.1 * 0.92f32).normalize_or_zero()
                         let r0 = 0.25f32 + age * 2.2f32
-                        let r1 = r0 + 0.32f32
+                        let r1 = r0 + 0.36f32
                         fletch.draw_mesh_3d(
                             bevel_m,
-                            fletch.ik_segment_transform(ip.add(sdir.scale(r0)), ip.add(sdir.scale(r1)), math.Vec3.Y, 0.022f32),
+                            fletch.ik_segment_transform(ip.add(sdir.scale(r0)), ip.add(sdir.scale(r1)), math.Vec3.Y, 0.025f32),
                             fletch.TextureId.NONE,
                             fletch.WHITE,
                         )
                     }
                 }
-                // Live contact manifold pips + outward normal needles (unmistakable collision solver showcase!)
+                // Live contact manifold pips + outward normal needles sourced from stepped PhysicsWorld3D
                 let spark_mat = fletch.Material3D {
                     albedo: fletch.WHITE,
                     metallic: 0.0f32,
                     roughness: 1.0f32,
                     specular: 0.0f32,
-                    emissive: fletch.Rgba.rgb(64u8, 255u8, 172u8),
-                    emissive_strength: 3.4f32,
+                    emissive: fletch.Rgba.rgb(48u8, 255u8, 178u8),
+                    emissive_strength: 3.8f32,
                 }
                 fletch.set_material_3d(spark_mat)
-                let cs = pw.contacts()
-                let show_n = std.num.min(cs.len(), 16u64)
+                let show_n = std.num.min(live_contacts.len(), 16u64)
                 for ci in 0..show_n {
-                    let c = cs[ci]
+                    let c = live_contacts[ci]
                     let n = if c.normal.length_sq() > 1e-6f32 { c.normal.normalize_or_zero() } else { math.Vec3.Y }
-                    let cp = c.point.add(n.scale(0.03f32))
-                    let cn_end = cp.add(n.scale(0.32f32))
+                    let cp = c.point.add(n.scale(0.05f32))
+                    let cn_end = cp.add(n.scale(0.42f32))
                     fletch.draw_mesh_3d(
                         sphere_m,
-                        math.Mat4.from_scale_rotation_translation(math.Vec3.splat(0.048f32), math.Quat.IDENTITY, cp),
+                        math.Mat4.from_scale_rotation_translation(math.Vec3.splat(0.062f32), math.Quat.IDENTITY, cp),
                         fletch.TextureId.NONE,
                         fletch.WHITE,
                     )
                     fletch.draw_mesh_3d(
                         bevel_m,
-                        fletch.ik_segment_transform(cp, cn_end, math.Vec3.X, 0.022f32),
+                        fletch.ik_segment_transform(cp, cn_end, math.Vec3.X, 0.026f32),
                         fletch.TextureId.NONE,
                         fletch.WHITE,
                     )
@@ -1334,11 +1363,11 @@ priv fn draw_scenario_geometry(
     }
 
     if !in_shadow && (s.flags & FLAG_INSPECTOR) != 0u32 {
-        draw_contacts_inspector(pw, cw, s, sphere_m)
+        draw_contacts_inspector(pw, cw, s, sphere_m, live_contacts)
     }
 }
 
-priv fn render_arena_frame(s: view WebArenaState, w: u32, h: u32) needs { fletch.Draw, fletch.Draw3D } {
+priv fn render_arena_frame(s: view WebArenaState, w: u32, h: u32, live_contacts: [ArenaContactVis]) needs { fletch.Draw, fletch.Draw3D } {
     let sc = s.scenario % 4u32
     let sky = make_skybox(s.time_sec)
     let yaw = clamp_finite(s.cam_yaw, -12.0f32, 12.0f32, 0.48f32)
@@ -1423,7 +1452,7 @@ priv fn render_arena_frame(s: view WebArenaState, w: u32, h: u32) needs { fletch
     let sh_cfg = fletch.ShadowConfig.ortho_for_light(math.Vec3.new(0.52f32, 0.74f32, 0.42f32).normalize_or_zero(), math.Vec3.new(0.0f32, 0.8f32, 0.0f32), 7.8f32, 0.5f32, 28.0f32, 1024u32, 0.004f32, 0.80f32)
     fletch.begin_shadow_pass_3d(sh_cfg)
     draw_arena_base(bevel_m, deck_m, plinth_m, oct_col_m, thin_ring_m, sphere_m, floor_tex, true)
-    draw_scenario_geometry(s, pw, cw, ids, bevel_m, cyl_m, sphere_m, torus_m, crate_tex, ramp_m, oct_m, prism_m, wedge_m, true)
+    draw_scenario_geometry(s, pw, cw, ids, bevel_m, cyl_m, sphere_m, torus_m, crate_tex, ramp_m, oct_m, prism_m, wedge_m, live_contacts, true)
     fletch.end_shadow_pass_3d()
 
     let rt_scene = fletch.load_render_texture_hdr(w, h, 1u32)
@@ -1446,7 +1475,7 @@ priv fn render_arena_frame(s: view WebArenaState, w: u32, h: u32) needs { fletch
         fletch.set_light_rig_3d(rig)
         fletch.set_material_ext_3d(fletch.Material3DExt.ggx())
         draw_arena_base(bevel_m, deck_m, plinth_m, oct_col_m, thin_ring_m, sphere_m, floor_tex, false)
-        draw_scenario_geometry(s, pw, cw, ids, bevel_m, cyl_m, sphere_m, torus_m, crate_tex, ramp_m, oct_m, prism_m, wedge_m, false)
+        draw_scenario_geometry(s, pw, cw, ids, bevel_m, cyl_m, sphere_m, torus_m, crate_tex, ramp_m, oct_m, prism_m, wedge_m, live_contacts, false)
         fletch.end_mode_3d()
         fletch.end_texture_mode()
 
@@ -1493,7 +1522,7 @@ priv fn render_arena_frame(s: view WebArenaState, w: u32, h: u32) needs { fletch
         fletch.set_ibl_3d(sky)
         fletch.set_light_rig_3d(rig)
         draw_arena_base(bevel_m, deck_m, plinth_m, oct_col_m, thin_ring_m, sphere_m, floor_tex, false)
-        draw_scenario_geometry(s, pw, cw, ids, bevel_m, cyl_m, sphere_m, torus_m, crate_tex, ramp_m, oct_m, prism_m, wedge_m, false)
+        draw_scenario_geometry(s, pw, cw, ids, bevel_m, cyl_m, sphere_m, torus_m, crate_tex, ramp_m, oct_m, prism_m, wedge_m, live_contacts, false)
         fletch.end_mode_3d()
     }
 
@@ -1654,13 +1683,14 @@ pub fn arena_web_frame(
         state.cam_yaw = state.cam_yaw + safe_d * 0.08f32
     }
 
+    let live_contacts: Vec<ArenaContactVis> = Vec.with_capacity(24u64)
     let safe_dt = if std.f32.is_finite(dt) && dt > 0.0f32 { std.f32.clamp(dt, 0.0f32, 0.05f32) } else { 0.0f32 }
     if safe_dt > 0.0f32 || (kp & 16u32) != 0u32 {
-        step_active_scenario(mut state, (kp & 16u32) != 0u32, if safe_dt > 0.0f32 { safe_dt } else { 1.0f32 / 60.0f32 })
+        step_active_scenario(mut state, (kp & 16u32) != 0u32, if safe_dt > 0.0f32 { safe_dt } else { 1.0f32 / 60.0f32 }, mut live_contacts)
     }
 
     let ok = provide { fletch_web.GpuPassCanvasLite(w, h) } {
-        render_arena_frame(state, w, h)
+        render_arena_frame(state, w, h, live_contacts)
         let ok_base = fletch_web.FrameControl.export_frame(
             mut out_v3, mut out_i3, mut out_d3, mut out_u3,
             mut out_v2, mut out_i2, mut out_d2, mut out_tex_desc, mut out_tex_px, mut out_hdr,
