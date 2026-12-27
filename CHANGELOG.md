@@ -33,8 +33,8 @@ blood pkg fetch
 - **Adversarial Review #24 (`docs/ADVERSARIAL-REVIEW-M86.md`):**
   - Remediated all `6` P0, `13` P1, and targeted P2/P3 findings across Metal/iOS `activeEnc`, linearized AgX GLSL emitters, `fletch_win_shader_destroy`, tangent buffers, CSM/RT transitions, equirect fallback, and Web `R5-03`.
 - **Flagship Zero-Import Wasm32 Demos (`examples/collision_arena_web/`, `terra_core`, `nebula_core`, `fletch_web_demo`):**
-  - Added **Collision Arena** (`collision_arena_web.wasm`, `610,644 B`, `0` imports, `caps: []`) as the default showcase tab: supersonic bullet CCD waking sleeping stone towers (`sleepAfter30=3/15`), ghost-edge `TriMesh` ramp + capsule mover, 8-wide SIMD convex hull SAT avalanche, 10-limb humanoid ragdoll + pendulum + XPBD cloth banner, `V` collision inspector, and HDR SSAO + volumetric mist + Dual-Kawase bloom + linearized AgX.
-  - Upgraded **Terra Bot** (`terra_web_frame_v2`, `527,448 B`), **Nebula Drift** (`nebula_web_frame_v2`, `243,742 B`), and **PBR & Shader Diorama** (`fletch_web_build_showcase_frame`, `1,328,935 B`) with HDR `RGBA16F`, skybox starfield/aurora, clearcoat astrolabe + equirect IBL, tangent-mapped monoliths, animated `Shader3D` water, 2-cascade CSM, orbit controls, and contextual action bars.
+  - Added **Collision Arena** (`collision_arena_web.wasm`, `621,850 B`, `0` imports, `caps: []`) as the default showcase tab: supersonic bullet CCD waking sleeping stone towers (`sleepAfter30=2/15`), ghost-edge `TriMesh` ramp + capsule mover, 8-wide SIMD convex hull SAT avalanche, 10-limb humanoid ragdoll + pendulum + XPBD cloth banner, `V` collision inspector, and HDR SSAO + volumetric mist + Dual-Kawase bloom + linearized AgX.
+  - Upgraded **Terra Bot** (`terra_web_frame_v2`, `548,615 B`), **Nebula Drift** (`nebula_web_frame_v2`, `264,267 B`), and **PBR & Shader Diorama** (`fletch_web_build_showcase_frame`, `1,338,899 B`) with HDR `RGBA16F`, skybox starfield/aurora, clearcoat astrolabe + equirect IBL, tangent-mapped monoliths, animated `Shader3D` water, 2-cascade CSM, orbit controls, and contextual action bars.
 - **Upgrade note (Super Mango Whimsy / consumers):** Remove any temporary `PostFxPass.agx` `gamma: 1.0` workaround and use `gamma: 2.2` / `PostFxPass.agx_default`.
 
 ### Verification
@@ -45,7 +45,8 @@ blood pkg fetch
 - Standalone `--prove`: **`67/67`** kernels at `0 checked` (`'(^|[^0-9])0 checked([^0-9]|$)'`).
 - Linux Lavapipe ASan: `collision_arena_web` `2/2`, `terra_bot_web` `1/1`, `fletch_linux` `23/23`, `fletch_android` `12/12` (`0` failed).
 - `hello_frame`: `fnv1a=14484642444526898942`.
-- Wasm32 `--emit cdylib --release --opt z` (`clang 18` / `lld 18`): `collision_arena_web` **`610,644 B`**, `terra_bot_web` **`527,448 B`**, `nebula_drift_web` **`243,742 B`**, `fletch_web` **`1,328,935 B`** — all `0` imports, `m85=ok`, `showcase=ok`, `v2=5rt/6pfx`, `sleepAfter30=3/15`, `stable30=ok`, `helpers=ok`.
+- Wasm32 `--emit cdylib --release --opt z` (`clang 18` / `lld 18`): `collision_arena_web` **`621,850 B`**, `terra_bot_web` **`548,615 B`**, `nebula_drift_web` **`264,267 B`**, `fletch_web` **`1,338,899 B`** — all `0` imports, `m85=ok`, `showcase=ok`, `v2=5rt/6pfx`, `sleepAfter30=2/15`, `stable30=ok`, `helpers=ok`.
+- Hardware Metal Chrome 159 CDP (`verify_browser.mjs`, Mac Mini): **`24/24` passed** (`0` console/WebGPU/AudioWorklet errors, `4/4` `800×600` WebGPU posters committed in `site/public/posters/`).
 
 ## [0.1.0-beta.5] - 2026-12-26
 

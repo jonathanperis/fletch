@@ -18,8 +18,8 @@ Measured on **`2026-12-26` (`v0.1.0-beta.6`)** on Apple M1 (`arm64`, Darwin `27.
 | Native ASan suites | Linux Lavapipe **`38` tests** (`2` Collision Arena, `1` Terra Bot, `23` Linux, `12` Android, `0` failed; CI also runs X11 + Wayland ASan and macOS ASan) |
 | Bare C23 / ObjC-ARC `-Wall -Wextra` | C23 `-fno-gnu-inline-asm -Werror` clean on `fletch_linux.c` & `fletch_android.c` + `bridge.mjs` `--check` clean |
 | Deterministic `hello_frame.main` | `128x96 RGBA8 draws=3 verts=760 png=1080B fnv1a=14484642444526898942` |
-| Wasm32 `--release --opt z` | `collision_arena_web` `610,644 B`, `terra_bot_web` `527,448 B`, `nebula_drift_web` `243,742 B`, `fletch_web` `1,328,935 B` (Linux `clang 18`) — all **`0` imports**, `m85=ok`, `showcase=ok`, `stable30=ok`, `helpers=ok` |
-| Chrome 159 CDP (`verify_browser.mjs`, Metal Mac Mini) | Verified pre-merge and post-merge on hardware Metal WebGPU + WebGL2 |
+| Wasm32 `--release --opt z` | `collision_arena_web` `621,850 B`, `terra_bot_web` `548,615 B`, `nebula_drift_web` `264,267 B`, `fletch_web` `1,338,899 B` (Linux `clang 18`) — all **`0` imports**, `m85=ok`, `showcase=ok`, `stable30=ok`, `helpers=ok` |
+| Chrome 159 CDP (`verify_browser.mjs`, Metal Mac Mini) | **`24/24` passed** (`0` console/WebGPU/AudioWorklet errors across hardware Metal WebGPU + WebGL2) |
 
 ## Metal 2D Throughput — BunnyMark (`--release`, 3-slot warmed)
 
