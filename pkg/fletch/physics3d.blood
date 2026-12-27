@@ -2182,10 +2182,9 @@ priv fn physics3d_solve_colored_tgs_impl(
     let dt64 = h.to_f64()
     let inv_dt = 1.0f32 / h
     let inv_dt64 = 1.0 / dt64
-    let soft_raw = Softness3D.new(30.0f32, 1.0f32, h)
     // `step_impl` integrates positions before solving and projects residual overlap afterward, so keep
-    // velocity-solve `bias_rate = 0.0` to avoid injecting un-integrated upward velocity into stacks.
-    let soft = Softness3D { bias_rate: 0.0f32, mass_scale: soft_raw.mass_scale, impulse_scale: soft_raw.impulse_scale }
+    // velocity-solve `bias_rate = 0.0` and use unit `mass_scale` / zero `impulse_scale` to avoid weight-dependent sag.
+    let soft = Softness3D { bias_rate: 0.0f32, mass_scale: 1.0f32, impulse_scale: 0.0f32 }
     let relax_soft = Softness3D { bias_rate: 0.0f32, mass_scale: 1.0f32, impulse_scale: 0.0f32 }
     let t_fric = if std.f32.is_finite(terrain_friction) { std.f32.clamp(terrain_friction, 0.0f32, 2.0f32) } else { 0.65f32 }
     let t_rest = if std.f32.is_finite(terrain_restitution) { std.f32.clamp(terrain_restitution, 0.0f32, 1.0f32) } else { 0.15f32 }
@@ -3479,6 +3478,16 @@ priv fn update_sleep_islands(mut w: PhysicsWorld3D, contact_count: u64, dt: f32)
             let a_dyn = body_is_dynamic(w.bodies[ia].kind)
             let b_dyn = body_is_dynamic(w.bodies[ib].kind)
             if a_dyn && b_dyn {
+                if w.bodies[ia].is_sleeping != w.bodies[ib].is_sleeping {
+                    let pa = w.prev_island_ids[ia].to_u64()
+                    let pb = w.prev_island_ids[ib].to_u64()
+                    if pa < b_len { w.prev_island_woke[pa] = true }
+                    if pb < b_len { w.prev_island_woke[pb] = true }
+                    w.bodies[ia].is_sleeping = false
+                    w.bodies[ib].is_sleeping = false
+                    w.bodies[ia].sleep_timer = 0.0f32
+                    w.bodies[ib].sleep_timer = 0.0f32
+                }
                 uf_union_iter(mut w.uf_parent, ia.to_u32(), ib.to_u32())
             } else if a_dyn && w.bodies[ib].kind == .Kinematic {
                 let k_moving = w.bodies[ib].vel.length_sq() > lin2 || w.bodies[ib].ang_vel.length_sq() > ang2
@@ -4128,16 +4137,45 @@ pub fn PhysicsWorld3D.set_rotation(mut w: PhysicsWorld3D, id: Body3DId, rot: mat
 pub fn PhysicsWorld3D.set_velocity(mut w: PhysicsWorld3D, id: Body3DId, vel: math.Vec3) {
     if w.is_alive(id) && vel.is_finite() {
         let idx = id.id.to_u64()
+        let prev = w.bodies[idx].vel
         w.bodies[idx].vel = vel
-        if vel.length_sq() > 0.0f32 { wake_body_idx(mut w, idx) }
+        if vel.length_sq() > 0.0f32 {
+            if w.bodies[idx].kind == .Kinematic && w.enable_sleep && (vel.sub(prev)).length_sq() > 0.0f32 {
+                w.wake_all()
+            } else {
+                wake_body_idx(mut w, idx)
+            }
+        }
     }
 }
 
 pub fn PhysicsWorld3D.set_angular_velocity(mut w: PhysicsWorld3D, id: Body3DId, ang_vel: math.Vec3) {
     if w.is_alive(id) && ang_vel.is_finite() {
         let idx = id.id.to_u64()
+        let prev = w.bodies[idx].ang_vel
         w.bodies[idx].ang_vel = ang_vel
-        if ang_vel.length_sq() > 0.0f32 { wake_body_idx(mut w, idx) }
+        if ang_vel.length_sq() > 0.0f32 {
+            if w.bodies[idx].kind == .Kinematic && w.enable_sleep && (ang_vel.sub(prev)).length_sq() > 0.0f32 {
+                w.wake_all()
+            } else {
+                wake_body_idx(mut w, idx)
+            }
+        }
+    }
+}
+
+/// Explicitly sleeps or wakes a live dynamic body (useful for staged setups in deterministic demos/tests).
+pub fn PhysicsWorld3D.set_body_sleep_state(mut w: PhysicsWorld3D, id: Body3DId, sleeping: bool) {
+    if !w.is_alive(id) { return }
+    let idx = id.id.to_u64()
+    if !body_is_dynamic(w.bodies[idx].kind) { return }
+    if sleeping {
+        w.bodies[idx].is_sleeping = true
+        w.bodies[idx].sleep_timer = w.sleep_time_threshold
+        w.bodies[idx].vel = math.Vec3.ZERO
+        w.bodies[idx].ang_vel = math.Vec3.ZERO
+    } else {
+        wake_body_idx(mut w, idx)
     }
 }
 

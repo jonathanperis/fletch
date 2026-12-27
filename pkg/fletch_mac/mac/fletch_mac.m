@@ -3626,6 +3626,7 @@ int32_t fletch_mac_rt_end(uint64_t handle) {
 void fletch_mac_rt_pop_discard(uint64_t handle) {
     if (handle == 0u) return;
     FletchMacCtx *ctx = (__bridge FletchMacCtx *)(void *)(uintptr_t)handle;
+    end_active_encoder(ctx);
     if (ctx->rtDepth <= 0) return;
     int32_t rti = ctx->rtStack[ctx->rtDepth - 1];
     if (rti >= 0 && (size_t)rti < ctx->rtLen) {
@@ -3992,7 +3993,6 @@ int32_t fletch_mac_clear_active(uint64_t handle, uint8_t r, uint8_t g, uint8_t b
     FletchMacCtx *ctx = (__bridge FletchMacCtx *)(void *)(uintptr_t)handle;
     end_active_encoder(ctx);
     if (ctx->rtDepth > 0) {
-        end_active_encoder(ctx);
         ctx->stagedVertCount = 0u;
         ctx->stagedIndexCount = 0u;
         ctx->stagedCmdLen = 0u;
@@ -4074,6 +4074,10 @@ int32_t fletch_mac_begin_frame(uint64_t handle, uint8_t r, uint8_t g, uint8_t b,
             ctx->stagedVertCount = 0u;
             ctx->stagedIndexCount = 0u;
             ctx->stagedCmdLen = 0u;
+            ctx->vbuf3dOff[slot] = 0u;
+            ctx->ibuf3dOff[slot] = 0u;
+            ctx->instBufOff[slot] = 0u;
+            ctx->tbuf3dOff[slot] = 0u;
             ctx->cam2dActive = NO;
             ctx->clearColor = MTLClearColorMake(
                 (double)r / 255.0,
@@ -4104,6 +4108,7 @@ int32_t fletch_mac_begin_frame(uint64_t handle, uint8_t r, uint8_t g, uint8_t b,
         ctx->vbuf3dOff[slot] = 0u;
         ctx->ibuf3dOff[slot] = 0u;
         ctx->instBufOff[slot] = 0u;
+        ctx->tbuf3dOff[slot] = 0u;
         ctx->stagedVStart = 0u;
         ctx->stagedIStart = 0u;
         ctx->stagedVertCount = 0u;
@@ -4732,7 +4737,9 @@ int32_t fletch_mac_begin_shadow_cascade_3d(
             sd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
             id<MTLTexture> nt = [ctx->device newTextureWithDescriptor:sd];
             if (nt == nil) {
+                end_active_encoder(ctx);
                 ctx->shadowActive = NO;
+                ctx->shadowPendingClear = NO;
                 ctx->shadowCsm = NO;
                 ctx->env3d.shadow_params[0] = 0.0f;
                 return 0;
@@ -4886,7 +4893,7 @@ uint64_t fletch_mac_shader3d_create(uint64_t handle, const uint8_t *msl_src, siz
         ctx->shader3dSlots[slot].psoShadowInst = psoShI;
         ctx->shader3dSlots[slot].gen = gen;
         ctx->shader3dSlots[slot].alive = 1u;
-        ctx->shader3dSlots[slot].usesTangent = (strstr(msl_source, "_tangs [[buffer(4)]]") != NULL) ? 1u : 0u;
+        ctx->shader3dSlots[slot].usesTangent = [src containsString:@"_tangs [[buffer(4)]]"] ? 1u : 0u;
         return ((uint64_t)gen << 32) | (uint64_t)slot;
     }
 }
@@ -4968,6 +4975,7 @@ int32_t fletch_mac_shadow_end(uint64_t handle) {
     if (handle == 0u) return 0;
     @autoreleasepool {
         FletchMacCtx *ctx = (__bridge FletchMacCtx *)(void *)(uintptr_t)handle;
+        end_active_encoder(ctx);
         if (ctx->shadowActive && ctx->shadowPendingClear && ctx->shadowTex != nil) {
             BOOL createdBuf = NO;
             if (ctx->currentCmdBuf == nil) {
@@ -5051,6 +5059,11 @@ void fletch_mac_set_material_maps(
 void fletch_mac_set_env_map_3d(uint64_t handle, uint32_t slot, uint32_t gen) {
     if (handle == 0u) return;
     FletchMacCtx *ctx = (__bridge FletchMacCtx *)(void *)(uintptr_t)handle;
+    if (gen != 0u && ((size_t)slot >= ctx->texLen || !ctx->texSlots[slot].alive || ctx->texSlots[slot].gen != gen || ctx->texSlots[slot].is_depth)) {
+        ctx->envMapSlot = 0u;
+        ctx->envMapGen = 0u;
+        return;
+    }
     ctx->envMapSlot = slot;
     ctx->envMapGen = gen;
 }
@@ -5192,10 +5205,25 @@ static int32_t submit_batch_3d_impl(
         size_t instOff = 0u;
         if (instances != NULL) {
             size_t instBytes = instance_count * sizeof(FletchInstance3D);
-            if (!ensure_ring_space(ctx->device, &ctx->instBuf[slot], NULL, &ctx->instBufCap[slot], &ctx->instBufOff[slot], instBytes, &instOff, ctx)) return 0;
+            if (!ensure_ring_space(ctx->device, &ctx->instBuf[slot], NULL, &ctx->instBufCap[slot], &ctx->instBufOff[slot], instBytes, &instOff, ctx)) { ctx->pendingTangCount = 0u; return 0; }
             memcpy((uint8_t *)ctx->instBuf[slot].contents + instOff, instances, instBytes);
             instBuf = ctx->instBuf[slot];
         }
+
+        // Pre-resolve dynamic tangent buffer BEFORE acquire_3d_encoder so any ring growth never ends an active encoder (A1-P0-3).
+        BOOL wantsTang = NO;
+        if (ctx->customShader3dActive && (size_t)ctx->customShader3dSlot < ctx->shader3dLen &&
+            ctx->shader3dSlots[ctx->customShader3dSlot].alive &&
+            ctx->shader3dSlots[ctx->customShader3dSlot].gen == ctx->customShader3dGen &&
+            ctx->shader3dSlots[ctx->customShader3dSlot].usesTangent) {
+            wantsTang = YES;
+        }
+        id<MTLBuffer> preTangBuf = nil;
+        size_t preTangOff = 0u;
+        if (wantsTang) {
+            preTangBuf = resolve_tang_buf_for_draw(ctx, slot, vert_count, useStatic, staticTbuf, staticTangCount, &preTangOff);
+        }
+        ctx->pendingTangCount = 0u;
 
         if (ctx->shadowActive && ctx->shadowTex != nil) {
             id<MTLRenderCommandEncoder> enc = acquire_3d_encoder(ctx, nil, ctx->shadowTex, YES, NULL);
@@ -5227,12 +5255,9 @@ static int32_t submit_batch_3d_impl(
                 }
                 [enc setVertexBytes:ctx->customParams3d length:1024 atIndex:3];
                 if (cs->usesTangent) {
-                    size_t toff = 0u;
-                    id<MTLBuffer> tbuf = resolve_tang_buf_for_draw(ctx, slot, vert_count, useStatic, staticTbuf, staticTangCount, &toff);
-                    if (tbuf == nil) { ctx->pendingTangCount = 0u; return 0; }
-                    [enc setVertexBuffer:tbuf offset:toff atIndex:4];
+                    if (preTangBuf == nil) return 0;
+                    [enc setVertexBuffer:preTangBuf offset:preTangOff atIndex:4];
                 }
-                ctx->pendingTangCount = 0u;
                 for (uint32_t ai = 0u; ai < 8u; ai++) {
                     id<MTLSamplerState> as = ctx->samplers[0];
                     id<MTLTexture> at = lookup_texture_and_sampler(ctx, ctx->customAuxSlot[ai], ctx->customAuxGen[ai], &as);
@@ -5308,12 +5333,9 @@ static int32_t submit_batch_3d_impl(
                 if (instBuf != nil) [enc setVertexBuffer:instBuf offset:instOff atIndex:2];
                 [enc setVertexBytes:ctx->customParams3d length:1024 atIndex:3];
                 if (cs->usesTangent) {
-                    size_t toff = 0u;
-                    id<MTLBuffer> tbuf = resolve_tang_buf_for_draw(ctx, slot, vert_count, useStatic, staticTbuf, staticTangCount, &toff);
-                    if (tbuf == nil) { ctx->pendingTangCount = 0u; return 0; }
-                    [enc setVertexBuffer:tbuf offset:toff atIndex:4];
+                    if (preTangBuf == nil) return 0;
+                    [enc setVertexBuffer:preTangBuf offset:preTangOff atIndex:4];
                 }
-                ctx->pendingTangCount = 0u;
                 [enc setFragmentBytes:&sc length:sizeof(FletchShader3DScene) atIndex:0];
                 [enc setFragmentBytes:ctx->customParams3d length:1024 atIndex:1];
                 [enc setFragmentBytes:&ctx->env3d length:sizeof(FletchEnvShadowUniforms) atIndex:2];
@@ -5408,6 +5430,7 @@ static int32_t submit_batch_3d_impl(
             id<MTLTexture> envTex = ctx->whiteTex;
             BOOL hasEnvTex = NO;
             if (ctx->envMapGen != 0u && (size_t)ctx->envMapSlot < ctx->texLen &&
+                !ctx->texSlots[ctx->envMapSlot].is_depth &&
                 !is_active_rt_tex_slot(ctx, ctx->envMapSlot, ctx->envMapGen)) {
                 id<MTLSamplerState> unusedEnvSmp = ctx->envSampler;
                 id<MTLTexture> candEnv = lookup_texture_and_sampler(ctx, ctx->envMapSlot, ctx->envMapGen, &unusedEnvSmp);
@@ -5462,7 +5485,7 @@ int32_t fletch_mac_submit_batch_3d(
     size_t cmd_count,
     const FletchUniforms3D *uniforms
 ) {
-    return submit_batch_3d_impl(handle, verts, vert_count, indices, index_count, cmds, cmd_count, NULL, 0u, uniforms, nil, nil);
+    return submit_batch_3d_impl(handle, verts, vert_count, indices, index_count, cmds, cmd_count, NULL, 0u, uniforms, nil, nil, nil, 0u);
 }
 
 int32_t fletch_mac_submit_batch_3d_inst(
@@ -5670,8 +5693,9 @@ int32_t fletch_mac_mesh_set_tangents(uint64_t handle, uint32_t slot, uint32_t ge
             s->tangCount = 0u;
             return 1;
         }
+        if (ctx->device == nil) return 0;
         size_t vcount = float_count / 4u;
-        if (vcount > SIZE_MAX / (4u * sizeof(float))) return 0;
+        if (vcount > UINT32_MAX || vcount > SIZE_MAX / (4u * sizeof(float))) return 0;
         size_t tbytes = vcount * 4u * sizeof(float);
         sync_gpu_before_tex_mutate(ctx);
         id<MTLBuffer> tb = [ctx->device newBufferWithBytes:tangs length:tbytes options:MTLResourceStorageModeShared];
