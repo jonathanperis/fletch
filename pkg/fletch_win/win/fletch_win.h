@@ -390,6 +390,7 @@ int32_t fletch_win_mesh_update(
     const uint32_t *indices,
     size_t index_count
 );
+void fletch_win_set_env_map_3d(uint64_t handle, uint32_t slot, uint32_t gen);
 
 #ifdef __cplusplus
 }

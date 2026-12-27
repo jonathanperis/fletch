@@ -15385,3 +15385,201 @@ test "M84 bugbot regressions: unmirrored hull bullet CCD and pre-CCD mirror sync
     let _ = pwb.step_with_collision(mut cwb, 1.0f32 / 60.0f32, 6u32)
     assert pwb.position(bb).unwrap_or(math.Vec3.new(99.0f32, 0.0f32, 0.0f32)).x < 1.0f32
 }
+
+test "M85A physics3d Baumgarte divisor, sleep skip, linearized AgX, F0 sky IBL and equirect env map" {
+    // 1. Static-excluded Baumgarte divisor: 100 boxes on one shared static floor settle
+    // identically to 1 box on its own static floor.
+    let w1 = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 4u64, 16u64)
+    let _f1 = w1.spawn(Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(200.0f32, 0.5f32, 200.0f32)))
+    let solo = w1.spawn(Body3DDef { kind: .Dynamic, shape: .Box { half_extents: math.Vec3.splat(0.5f32) }, pos: math.Vec3.new(0.0f32, 0.42f32, 0.0f32), mass: 1.0f32, restitution: 0.0f32, friction: 0.7f32 })
+    let w100 = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 128u64, 256u64)
+    let _f100 = w100.spawn(Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(200.0f32, 0.5f32, 200.0f32)))
+    let b0 = Body3DId.NONE
+    for k in 0..100u64 {
+        let bx = (k % 10u64).to_f32() * 3.0f32 - 13.5f32
+        let bz = (k / 10u64).to_f32() * 3.0f32 - 13.5f32
+        let id = w100.spawn(Body3DDef { kind: .Dynamic, shape: .Box { half_extents: math.Vec3.splat(0.5f32) }, pos: math.Vec3.new(bx, 0.42f32, bz), mass: 1.0f32, restitution: 0.0f32, friction: 0.7f32 })
+        if k == 0u64 { b0 = id }
+    }
+    for _t in 0..30u64 {
+        let _ = w1.step(1.0f32 / 60.0f32, 8u32)
+        let _ = w100.step(1.0f32 / 60.0f32, 8u32)
+    }
+    let y1 = w1.position(solo).unwrap_or(math.Vec3.ZERO).y
+    let y100 = w100.position(b0).unwrap_or(math.Vec3.ZERO).y
+    assert std.f32.abs(y1 - y100) < 0.02f32
+    assert y1 > 0.48f32 && y1 < 0.52f32
+
+    // 2. Sleeping narrowphase skip: 2-box TGS stack sleeps (island_count==1, contact_count==0),
+    // SAP matches brute, projectile wakes entire island same frame, 4x4 resting grid sleeps to 0 contacts,
+    // kinematic mover wakes sleeping box.
+    let ws = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 16u64, 64u64)
+    let wb = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 16u64, 64u64)
+    ws.set_tgs_solver_enabled(true)
+    wb.set_tgs_solver_enabled(true)
+    ws.set_sleep_enabled(true)
+    wb.set_sleep_enabled(true)
+    let _fs = ws.spawn(Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(20.0f32, 0.5f32, 20.0f32)))
+    let _fb = wb.spawn(Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(20.0f32, 0.5f32, 20.0f32)))
+    let s_ids: Vec<Body3DId> = []
+    let b_ids: Vec<Body3DId> = []
+    for k in 0..2u64 {
+        let def = Body3DDef { kind: .Dynamic, shape: .Box { half_extents: math.Vec3.splat(0.5f32) }, pos: math.Vec3.new(0.0f32, 0.5f32 + k.to_f32(), 0.0f32), mass: 1.0f32, restitution: 0.0f32, friction: 0.8f32 }
+        s_ids.push(ws.spawn(def))
+        b_ids.push(wb.spawn(def))
+    }
+    for _t in 0..120u64 {
+        let _ = ws.step(1.0f32 / 60.0f32, 8u32)
+        let _ = wb.step_brute(1.0f32 / 60.0f32, 8u32)
+    }
+    for k in 0..2u64 {
+        assert ws.is_body_sleeping(s_ids[k])
+        assert wb.is_body_sleeping(b_ids[k])
+    }
+    assert ws.island_count() == 1u32 && wb.island_count() == 1u32
+    assert ws.contact_count() == 0u64 && wb.contact_count() == 0u64
+
+    // Projectile wakes entire sleeping stack on the same frame.
+    let proj = ws.spawn(Body3DDef { kind: .Dynamic, shape: .Sphere { radius: 0.35f32 }, pos: math.Vec3.new(-0.95f32, 1.5f32, 0.0f32), vel: math.Vec3.new(12.0f32, 0.0f32, 0.0f32), mass: 2.0f32, restitution: 0.2f32 })
+    let _ = ws.step(1.0f32 / 60.0f32, 8u32)
+    let _ = proj
+    for k in 0..2u64 {
+        assert !ws.is_body_sleeping(s_ids[k])
+    }
+
+    // 4x4 resting grid sleeps down to 0 narrowphase contacts.
+    let wg = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 24u64, 128u64)
+    wg.set_tgs_solver_enabled(true)
+    wg.set_sleep_enabled(true)
+    let _fg = wg.spawn(Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(25.0f32, 0.5f32, 25.0f32)))
+    for gy in 0..4u64 {
+        for gx in 0..4u64 {
+            let _ = wg.spawn(Body3DDef {
+                kind: .Dynamic,
+                shape: .Box { half_extents: math.Vec3.splat(0.5f32) },
+                pos: math.Vec3.new(gx.to_f32() * 2.0f32 - 3.0f32, 0.5f32, gy.to_f32() * 2.0f32 - 3.0f32),
+                mass: 1.0f32,
+                restitution: 0.0f32,
+                friction: 0.8f32,
+            })
+        }
+    }
+    for _t in 0..100u64 { let _ = wg.step(1.0f32 / 60.0f32, 8u32) }
+    assert wg.contact_count() == 0u64
+
+    // Kinematic mover wakes sleeping box.
+    let wk = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 8u64, 32u64)
+    wk.set_sleep_enabled(true)
+    let _fk = wk.spawn(Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(20.0f32, 0.5f32, 20.0f32)))
+    let kbox = wk.spawn(Body3DDef { kind: .Dynamic, shape: .Box { half_extents: math.Vec3.splat(0.5f32) }, pos: math.Vec3.new(0.0f32, 0.5f32, 0.0f32), mass: 1.0f32, friction: 0.6f32 })
+    let kin = wk.spawn(Body3DDef { kind: .Kinematic, shape: .Box { half_extents: math.Vec3.splat(0.5f32) }, pos: math.Vec3.new(5.0f32, 0.5f32, 0.0f32) })
+    for _t in 0..100u64 { let _ = wk.step(1.0f32 / 60.0f32, 8u32) }
+    assert wk.is_body_sleeping(kbox)
+    wk.set_position(kin, math.Vec3.new(0.8f32, 0.5f32, 0.0f32))
+    let _ = wk.step(1.0f32 / 60.0f32, 8u32)
+    assert !wk.is_body_sleeping(kbox)
+
+    // Terrain sleeping body skips terrain contacts and wakes on impulse.
+    let terr = TerrainField.flat(8u32, 8u32, 2.0f32, math.Vec3.new(-8.0f32, 0.0f32, -8.0f32), 0.0f32)
+    let wt = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 8u64, 32u64)
+    wt.set_sleep_enabled(true)
+    let tbox = wt.spawn(Body3DDef { kind: .Dynamic, shape: .Box { half_extents: math.Vec3.splat(0.5f32) }, pos: math.Vec3.new(0.0f32, 0.5f32, 0.0f32), mass: 1.0f32, friction: 0.8f32 })
+    for _t in 0..120u64 { let _ = wt.step_on_terrain(terr, 1.0f32 / 60.0f32, 8u32) }
+    assert wt.is_body_sleeping(tbox)
+    assert wt.contact_count() == 0u64
+    wt.apply_impulse(tbox, math.Vec3.new(2.0f32, 3.0f32, 0.0f32))
+    let _ = wt.step_on_terrain(terr, 1.0f32 / 60.0f32, 8u32)
+    assert !wt.is_body_sleeping(tbox)
+
+    // 3. Linearized AgX tonemap: exact black zero, deep shadows, monotonicity, gamma=1.0 vs gamma=2.2, agx_default.
+    let hdr_in: Vec<f32> = [
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        0.01f32, 0.01f32, 0.01f32, 1.0f32,
+        0.18f32, 0.18f32, 0.18f32, 1.0f32,
+        1.0f32, 1.0f32, 1.0f32, 1.0f32,
+        4.0f32, 4.0f32, 4.0f32, 1.0f32,
+        10.0f32, 10.0f32, 10.0f32, 1.0f32,
+    ]
+    let out_g22: Vec<u8> = Vec.filled(24u64, 0u8)
+    let out_g10: Vec<u8> = Vec.filled(24u64, 0u8)
+    agx_tonemap_buffer(hdr_in, mut out_g22, 6u64, 1.0f32, 1.0f32, 2.2f32, 1.0f32)
+    agx_tonemap_buffer(hdr_in, mut out_g10, 6u64, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+    assert out_g22[0u64] == 0u8 && out_g22[1u64] == 0u8 && out_g22[2u64] == 0u8
+    assert out_g22[4u64] < 30u8
+    let prev: u8 = 0u8
+    for p in 0..6u64 {
+        let v = out_g22[p * 4u64]
+        assert v >= prev
+        prev = v
+        let lin_from_g22 = std.f32.pow(v.to_f32() / 255.0f32, 2.2f32) * 255.0f32
+        assert std.f32.abs(lin_from_g22 - out_g10[p * 4u64].to_f32()) <= 2.5f32
+    }
+    let agx_def = PostFxPass.agx_default(1.25f32)
+    let agx_exp = PostFxPass.agx(1.25f32, 1.0f32, 2.2f32, 1.0f32)
+    assert agx_def.p0 == agx_exp.p0 && agx_def.p1 == agx_exp.p1 && agx_def.p2 == agx_exp.p2 && agx_def.p3 == agx_exp.p3 && agx_def.tint == agx_exp.tint
+
+    // 4. F0-tinted Fresnel sky IBL + equirect env map helpers and Software set_env_map_3d.
+    let blue_sky = Skybox3D {
+        zenith: Rgba.rgb(20u8, 80u8, 255u8),
+        horizon: Rgba.rgb(60u8, 120u8, 255u8),
+        ground: Rgba.rgb(10u8, 16u8, 40u8),
+        sun_dir: math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        ibl_strength: 1.0f32,
+        sun_glow: 0.0f32,
+    }
+    let eq = gen_env_equirect_from_skybox(blue_sky, 32u32, 16u32)
+    let pf = prefilter_env_equirect(eq, 0.35f32)
+    let s_up = sample_env_equirect(eq, math.Vec3.Y)
+    let s_pf = sample_env_equirect(pf, math.Vec3.Y)
+    assert s_up.2 > s_up.0 && s_pf.2 > s_pf.0
+
+    let warm_env = gen_image_color(16u32, 8u32, Rgba.rgb(255u8, 80u8, 10u8))
+    let cam = Camera3D { position: math.Vec3.new(0.0f32, 0.0f32, 4.0f32), target: math.Vec3.ZERO, fovy: 45.0f32 }
+    let cube = gen_mesh_cube(2.0f32, 2.0f32, 2.0f32, WHITE)
+    let (img_gold, img_dielec, img_env, img_reset) = provide { Headless.Software(32u32, 32u32) } {
+        let etex = load_texture_from_image(warm_env)
+        set_light_3d(DirLight { dir: math.Vec3.new(0.0f32, 1.0f32, 0.0f32), color: WHITE, ambient: 0.0f32, intensity: 0.0f32 })
+        set_material_ext_3d(Material3DExt.ggx())
+        set_ibl_3d(blue_sky)
+
+        clear_background(BLACK)
+        begin_mode_3d(cam)
+        set_material_3d(Material3D { albedo: Rgba.rgb(255u8, 196u8, 40u8), metallic: 0.95f32, roughness: 0.25f32 })
+        draw_mesh_3d(cube, math.Mat4.IDENTITY, TextureId.NONE, WHITE)
+        end_mode_3d()
+        let ig = Headless.snapshot_image()
+
+        clear_background(BLACK)
+        begin_mode_3d(cam)
+        set_material_3d(Material3D { albedo: Rgba.rgb(20u8, 20u8, 24u8), metallic: 0.0f32, roughness: 0.9f32 })
+        draw_mesh_3d(cube, math.Mat4.IDENTITY, TextureId.NONE, WHITE)
+        end_mode_3d()
+        let idl = Headless.snapshot_image()
+
+        clear_background(BLACK)
+        begin_mode_3d(cam)
+        set_material_3d(Material3D { albedo: WHITE, metallic: 0.8f32, roughness: 0.2f32 })
+        set_env_map_3d(etex)
+        draw_mesh_3d(cube, math.Mat4.IDENTITY, TextureId.NONE, WHITE)
+        end_mode_3d()
+        let ienv = Headless.snapshot_image()
+
+        clear_background(BLACK)
+        begin_mode_3d(cam)
+        set_env_map_3d(TextureId.NONE)
+        draw_mesh_3d(cube, math.Mat4.IDENTITY, TextureId.NONE, WHITE)
+        end_mode_3d()
+        let irst = Headless.snapshot_image()
+
+        let _ = unload_texture(etex)
+        (ig, idl, ienv, irst)
+    }
+    let pg = image_get_pixel(img_gold, 16u32, 16u32)
+    let pd = image_get_pixel(img_dielec, 16u32, 16u32)
+    let pe = image_get_pixel(img_env, 16u32, 16u32)
+    let pr = image_get_pixel(img_reset, 16u32, 16u32)
+    assert pg.r > pg.b && pg.r > 20u8
+    assert pd.r < 60u8 && pd.g < 60u8 && pd.b < 80u8
+    assert pe.r > pe.b + 40u8
+    assert pr.b > pr.r
+}

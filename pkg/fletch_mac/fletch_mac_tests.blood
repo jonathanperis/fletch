@@ -2332,3 +2332,57 @@ test "R3-09 macOS audio partial-push carry respects frames cap and bus DSP" {
         assert fletch.unload_sound(sid)
     }
 }
+
+@target(os: "macos")
+test "M85A Metal activeEnc coalescing and scissor reset parity" {
+    let cam = fletch.Camera3D { position: math.Vec3.new(0.0f32, 2.0f32, 10.0f32), target: math.Vec3.ZERO, fovy: 45.0f32 }
+    let cube = fletch.gen_mesh_cube(0.6f32, 0.6f32, 0.6f32, fletch.Rgba.rgb(220u8, 140u8, 60u8))
+    let sky = fletch.Skybox3D { ibl_strength: 0.3f32, sun_glow: 0.25f32 }
+    let sw_img = provide { fletch.Headless.Software(64u32, 64u32) } {
+        fletch.clear_background(fletch.BLACK)
+        fletch.begin_mode_3d(cam)
+        fletch.set_ibl_3d(sky)
+        for i in 0..20u64 {
+            let x = (i % 5u64).to_f32() * 1.2f32 - 2.4f32
+            let y = (i / 5u64).to_f32() * 1.1f32 - 1.6f32
+            fletch.set_material_3d(fletch.Material3D { albedo: fletch.WHITE, roughness: 0.2f32 + (i.to_f32() * 0.03f32), metallic: if (i & 1u64) == 0u64 { 0.1f32 } else { 0.7f32 } })
+            fletch.draw_mesh_3d(cube, math.Mat4.from_translation(math.Vec3.new(x, y, 0.0f32)), fletch.TextureId.NONE, fletch.WHITE)
+        }
+        fletch.draw_skybox_3d(sky)
+        fletch.end_mode_3d()
+        fletch.Headless.snapshot_image()
+    }
+    let (mtl_img, enc_count, sc_img) = provide { MacSys, fletch_mac.Offscreen(64u32, 64u32) } {
+        fletch.clear_background(fletch.BLACK)
+        fletch.begin_mode_3d(cam)
+        fletch.set_ibl_3d(sky)
+        for i in 0..20u64 {
+            let x = (i % 5u64).to_f32() * 1.2f32 - 2.4f32
+            let y = (i / 5u64).to_f32() * 1.1f32 - 1.6f32
+            fletch.set_material_3d(fletch.Material3D { albedo: fletch.WHITE, roughness: 0.2f32 + (i.to_f32() * 0.03f32), metallic: if (i & 1u64) == 0u64 { 0.1f32 } else { 0.7f32 } })
+            fletch.draw_mesh_3d(cube, math.Mat4.from_translation(math.Vec3.new(x, y, 0.0f32)), fletch.TextureId.NONE, fletch.WHITE)
+        }
+        fletch.draw_skybox_3d(sky)
+        fletch.end_mode_3d()
+        let img = fletch_mac.Offscreen.snapshot_image()
+        let ec = fletch_mac.Offscreen.last_frame_encoder_count()
+        assert !fletch_mac.Offscreen.last_frame_failed()
+
+        // Interleaved scissored -> unscissored 3D draw must not leak scissor clip into the second cube.
+        fletch.clear_background(fletch.BLACK)
+        fletch.begin_mode_3d(cam)
+        fletch.begin_scissor_mode(0, 0, 16, 64)
+        fletch.draw_mesh_3d(cube, math.Mat4.from_translation(math.Vec3.new(-3.0f32, 0.0f32, 0.0f32)), fletch.TextureId.NONE, fletch.RED)
+        fletch.end_scissor_mode()
+        fletch.draw_mesh_3d(cube, math.Mat4.from_translation(math.Vec3.new(3.0f32, 0.0f32, 0.0f32)), fletch.TextureId.NONE, fletch.GREEN)
+        fletch.end_mode_3d()
+        let si = fletch_mac.Offscreen.snapshot_image()
+        assert !fletch_mac.Offscreen.last_frame_failed()
+        (img, ec, si)
+    }
+    assert enc_count == 1u32
+    let diff = image.diff(sw_img, mtl_img, image.DiffOptions.within(8u8))?
+    assert diff.mismatched < 120u64
+    let pr = fletch.image_get_pixel(sc_img, 54u32, 32u32)
+    assert pr.g > pr.r + 30u8
+}

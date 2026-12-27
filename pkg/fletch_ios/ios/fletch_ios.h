@@ -478,6 +478,8 @@ int32_t fletch_ios_mesh_update(
     const uint32_t *indices,
     size_t index_count
 );
+void fletch_ios_set_env_map_3d(uint64_t handle, uint32_t slot, uint32_t gen);
+uint32_t fletch_ios_last_frame_encoder_count(uint64_t handle);
 int32_t fletch_ios_end_frame(uint64_t handle);
 int32_t fletch_ios_offscreen_readback(uint64_t handle, uint8_t *out_rgba, size_t out_len);
 int32_t fletch_ios_window_readback(uint64_t handle, uint8_t *out_rgba, size_t out_len);
