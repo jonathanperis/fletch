@@ -2452,3 +2452,102 @@ test "M85B Metal vec4 tangents, skybox starfield/aurora, and custom sky_shader d
     let pd = fletch.image_get_pixel(img_dome, 24u32, 8u32)
     assert pd.g > 140u8 && pd.b > 100u8 && pd.r < 90u8
 }
+
+@target(os: "macos")
+test "M92B Metal 2D/shader/3D/skybox/HUD single encoder coalescing and async staging blits" {
+    let cam = fletch.Camera3D {
+        position: math.Vec3.new(0.0f32, 1.0f32, 5.0f32),
+        target: math.Vec3.ZERO,
+        up: math.Vec3.Y,
+        fovy: 50.0f32,
+        projection: .Perspective,
+        z_near: 0.1f32,
+        z_far: 50.0f32,
+    }
+    let sky = fletch.Skybox3D {
+        zenith: fletch.Rgba.rgb(24u8, 42u8, 92u8),
+        horizon: fletch.Rgba.rgb(80u8, 110u8, 160u8),
+        ground: fletch.Rgba.rgb(30u8, 28u8, 24u8),
+        sun_dir: math.Vec3.Y,
+        ibl_strength: 0.0f32,
+        sun_glow: 0.0f32,
+    }
+    let (enc_count, img_pre, img_upd, img_mip) = provide { MacSys, fletch_mac.Offscreen(64u32, 48u32) } {
+        // Pre-frame async texture update + mipgen (no waitUntilCompleted).
+        let pre_tex = fletch.load_texture_from_image(fletch.gen_image_color(8u32, 8u32, fletch.RED))
+        assert !pre_tex.is_none()
+        let green_img = fletch.gen_image_color(8u32, 8u32, fletch.Rgba.rgb(20u8, 230u8, 60u8))
+        assert fletch.update_texture(pre_tex, green_img)
+        assert fletch.gen_texture_mipmaps(pre_tex)
+        fletch.set_texture_filter(pre_tex, .Trilinear)
+        fletch.clear_background(fletch.BLACK)
+        fletch.draw_texture_pro(
+            pre_tex,
+            fletch.RectF.new(0.0f32, 0.0f32, 8.0f32, 8.0f32),
+            fletch.RectF.new(0.0f32, 0.0f32, 32.0f32, 32.0f32),
+            math.Vec2.ZERO,
+            0.0f32,
+            fletch.WHITE,
+        )
+        let ipre = fletch_mac.Offscreen.snapshot_image()
+
+        // Interleaved 2D bg + custom shader + 3D + skybox + HUD on one target must coalesce into 1 encoder.
+        let tint_src = "fn shade(uv: vec2f, px: vec2f) -> vec4f { return vec4f(0.1 + (uv.x + px.x) * 0.0, 0.2 + (uv.y + px.y) * 0.0, 0.85, 0.25); }\n"
+        let sh2d = fletch.load_shader_wgsl("m92b_sh2d", tint_src)?
+        fletch.clear_background(fletch.Rgba.rgb(12u8, 16u8, 24u8))
+        fletch.draw_rectangle(0, 0, 64, 48, fletch.Rgba.rgb(20u8, 30u8, 60u8))
+        fletch.begin_mode_3d(cam)
+        fletch.draw_skybox_3d(sky)
+        fletch.draw_cube(math.Vec3.ZERO, 1.4f32, 1.4f32, 1.4f32, fletch.GOLD)
+        fletch.end_mode_3d()
+        fletch.begin_blend_mode(.Alpha)
+        fletch.draw_shader(sh2d, 0.0f32, 0.0f32)
+        fletch.end_blend_mode()
+        fletch.draw_rectangle(4, 4, 16, 12, fletch.WHITE)
+        let imip = fletch_mac.Offscreen.snapshot_image()
+        let ec = fletch_mac.Offscreen.last_frame_encoder_count()
+        assert !fletch_mac.Offscreen.last_frame_failed()
+
+        // Mid-frame async update_texture + update_texture_rec between two draws.
+        let blue_full = fletch.gen_image_color(8u32, 8u32, fletch.Rgba.rgb(20u8, 60u8, 240u8))
+        let red_patch: Vec<u8> = Vec.with_capacity_u8(64u64)
+        for _p in 0..16 {
+            red_patch.push(240u8); red_patch.push(30u8); red_patch.push(30u8); red_patch.push(255u8)
+        }
+        fletch.clear_background(fletch.BLACK)
+        fletch.draw_texture_pro(
+            pre_tex,
+            fletch.RectF.new(0.0f32, 0.0f32, 8.0f32, 8.0f32),
+            fletch.RectF.new(0.0f32, 0.0f32, 32.0f32, 32.0f32),
+            math.Vec2.ZERO,
+            0.0f32,
+            fletch.WHITE,
+        )
+        assert fletch.update_texture(pre_tex, blue_full)
+        assert fletch.update_texture_rec(pre_tex, fletch.Rect { x: 2, y: 2, w: 4, h: 4 }, red_patch)
+        fletch.draw_texture_pro(
+            pre_tex,
+            fletch.RectF.new(0.0f32, 0.0f32, 8.0f32, 8.0f32),
+            fletch.RectF.new(32.0f32, 0.0f32, 32.0f32, 32.0f32),
+            math.Vec2.ZERO,
+            0.0f32,
+            fletch.WHITE,
+        )
+        let iupd = fletch_mac.Offscreen.snapshot_image()
+        assert !fletch_mac.Offscreen.last_frame_failed()
+        assert fletch.unload_shader(sh2d)
+        assert fletch.unload_texture(pre_tex)
+        (ec, ipre, iupd, imip)
+    }
+    assert enc_count == 1u32
+    let p_pre = fletch.image_get_pixel(img_pre, 16u32, 16u32)
+    assert p_pre.g > 180u8 && p_pre.r < 90u8
+    let p_l = fletch.image_get_pixel(img_upd, 16u32, 16u32)
+    let p_re = fletch.image_get_pixel(img_upd, 34u32, 2u32)
+    let p_rc = fletch.image_get_pixel(img_upd, 48u32, 16u32)
+    assert p_l.g > 180u8 && p_l.r < 90u8
+    assert p_re.b > 180u8 && p_re.r < 90u8
+    assert p_rc.r > 180u8 && p_rc.b < 90u8
+    let p_hud = fletch.image_get_pixel(img_mip, 8u32, 8u32)
+    assert p_hud.r > 220u8 && p_hud.g > 220u8 && p_hud.b > 220u8
+}
