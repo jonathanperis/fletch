@@ -13,9 +13,10 @@ Fletch handles decoding, mixing, spatialization, DSP effects, input gestures, an
   - `WAV` pure-Blood PCM / IEEE-float decoder (`audio.blood`)
   - `FLAC` via Blood's RFC 9639 `pkg/flac`
   - `QOA` encoder & zero-alloc streaming frame decoder (`qoa.blood`)
-  - `Ogg Vorbis I` streaming decoder with Floor 1, Residue 0/1/2, FFT IMDCT (`ogg_vorbis.blood`)
+  - `Ogg Vorbis I` streaming (`OggStream`, `MusicKind.Ogg`, fixed `32 KiB` PCM buffer, `seek_frame`, `extract_loop_head`, `ogg_overlap_add_stereo` `39/0` proved) & clip decoder with Floor 1, Residue 0/1/2, FFT IMDCT (`ogg_vorbis.blood`)
   - `MPEG-1/2/2.5 Layer III` MP3 streaming (`Mp3Stream`, `load_music_mp3`) & clip decoder with bit reservoir, Xing/LAME priming/padding trim, and ID3 skipping (`mp3.blood`)
 - **Arcade SFX (`sfx.blood`):** Deterministic 8-preset synthesizer (`Laser`, `Jump`, `Coin`, `Explosion`, `Powerup`, `Hit`, `Blip`, `Alarm`) with ADSR, pitch sweep, vibrato, and xorshift64* noise.
+- **Priority voice stealing, OS pull-thread audio & hot-plug recovery:** `play_sound_priority`, `play_sound_3d_priority`, `set_voice_priority`, `set_voice_stealing`, and proved `audio_select_steal_victim` (`3/0`, keeping `Voice <= 64 B`). Pre-decoded `insert_music_{qoa,wav,ogg,mp3}` helpers keep heavy decoding outside mixer leases. Native backends stream over a lock-free `c_shared/fletch_spsc_audio.h` ring via `@c_fn("fletch_<os>_audio_pull_cb")` pull worker threads with automatic output hot-plug recovery (`CoreAudio` `AudioUnit`, `AVAudioSession` notifications, `PulseAudio`/`ALSA`, event-driven `WASAPI` + `IMMNotificationClient`, `AAudio`). Web `AudioWorklet` runs at `1024`-frame low-water with guarded `statechange` auto-resume.
 - **Sub-buses, ducking, multi-stem sync, SIMD mixer & seamless crossfade:** `Music`/`Sfx`/`Ambience` sub-bus gains, `AudioDuckMode` (`Off`, `Manual`, `AutoOnSfx`), portable `std.simd.f32x4` mix-accumulate & clamp (`audio_mix_accumulate_simd` `9/0` proved, finite/denormal flush matching `dsp_flush`), sample-accurate loop points with persisted QOA crossfade state, equal-power BGM crossfade, atomic frame-0 aligned `play_music_sync(ids: [MusicId])` for layered stems, and proved kernel `audio_apply_bus_gain_ramp_stereo` (`9/0`).
 - **Handles:** Generational `SoundId` and `MusicId` (backed by `Mixer.music: Vec<MusicSlot>`) inside `SoundSlotMap`.
 

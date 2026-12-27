@@ -634,14 +634,30 @@ export function createAudioStreamer(getAudioCtx, renderInterleavedFn, fallbackFn
   let activeFallbackRate = 48000;
   let activeCtxRef = null;
   let stateListenerCtx = null;
+  let stateResuming = false;
+  let stateResumeAttempts = 0;
   function onCtxStateChange() {
     if (!active || disposed || !stateListenerCtx) return;
+    if (stateListenerCtx.state === "running") {
+      stateResumeAttempts = 0;
+      return;
+    }
     if ((stateListenerCtx.state === "suspended" || stateListenerCtx.state === "interrupted") &&
-        typeof stateListenerCtx.resume === "function") {
+        typeof stateListenerCtx.resume === "function" &&
+        !stateResuming &&
+        stateResumeAttempts < 3) {
+      stateResuming = true;
+      stateResumeAttempts += 1;
       try {
         const p = stateListenerCtx.resume();
-        if (p && typeof p.catch === "function") p.catch(() => {});
-      } catch {}
+        if (p && typeof p.then === "function") {
+          p.then(() => { stateResumeAttempts = 0; }, () => {}).finally(() => { stateResuming = false; });
+        } else {
+          stateResuming = false;
+        }
+      } catch {
+        stateResuming = false;
+      }
     }
   }
   function detachStateListener() {
@@ -649,6 +665,8 @@ export function createAudioStreamer(getAudioCtx, renderInterleavedFn, fallbackFn
       try { stateListenerCtx.removeEventListener("statechange", onCtxStateChange); } catch {}
     }
     stateListenerCtx = null;
+    stateResuming = false;
+    stateResumeAttempts = 0;
   }
   function stop(isDispose = false) {
     epoch += 1;

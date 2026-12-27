@@ -11,6 +11,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include <dispatch/dispatch.h>
+#include <TargetConditionals.h>
 #include <mach/mach_time.h>
 #include <math.h>
 #include <os/lock.h>
@@ -1319,7 +1320,7 @@ __attribute__((weak_import)) extern uint32_t fletch_mac_audio_pull_cb(uint64_t c
 typedef struct FletchAudioCtx {
     FletchSpscRing spsc;
     pthread_t pull_worker;
-    int pull_started;
+    _Atomic int32_t pull_started;
     _Atomic int32_t stopping;
     _Atomic int32_t audio_live;
     uint32_t sample_rate;
@@ -1497,14 +1498,15 @@ int32_t fletch_mac_audio_start_pull(uint64_t handle, uint64_t ctx) {
         return 0;
     }
     FletchAudioCtx *ac = (FletchAudioCtx *)(uintptr_t)handle;
-    if (ac->pull_started) {
+    if (atomic_load_explicit(&ac->pull_started, memory_order_acquire)) {
         return 1;
     }
     ac->pull_ctx = ctx;
+    atomic_store_explicit(&ac->pull_started, 1, memory_order_release);
     if (pthread_create(&ac->pull_worker, NULL, fletch_mac_audio_pull_worker, ac) == 0) {
-        ac->pull_started = 1;
         return 1;
     }
+    atomic_store_explicit(&ac->pull_started, 0, memory_order_release);
     ac->pull_ctx = 0u;
     return 0;
 }
@@ -1523,9 +1525,9 @@ void fletch_mac_audio_destroy(uint64_t handle) {
         dispatch_sync(rq, ^{});
         ac->route_listener_added = 0;
     }
-    if (ac->pull_started) {
+    if (atomic_load_explicit(&ac->pull_started, memory_order_acquire)) {
         (void)pthread_join(ac->pull_worker, NULL);
-        ac->pull_started = 0;
+        atomic_store_explicit(&ac->pull_started, 0, memory_order_release);
     }
     fletch_mac_close_unit(ac);
     if (ac->route_block != NULL) {
@@ -1553,6 +1555,9 @@ uint32_t fletch_mac_audio_push(uint64_t handle, const float *pcm, size_t sample_
         return 0u;
     }
     FletchAudioCtx *ac = (FletchAudioCtx *)(uintptr_t)handle;
+    if (atomic_load_explicit(&ac->pull_started, memory_order_acquire)) {
+        return 0u;
+    }
     if (!ac->headless && ac->had_live && !atomic_load_explicit(&ac->audio_live, memory_order_acquire)) {
         return 0u;
     }
@@ -1566,6 +1571,9 @@ uint32_t fletch_mac_audio_pull_test(uint64_t handle, float *out_pcm, size_t samp
         return 0u;
     }
     FletchAudioCtx *ac = (FletchAudioCtx *)(uintptr_t)handle;
+    if (!ac->headless) {
+        return 0u;
+    }
     size_t req_sz = sample_count / 2u;
     uint32_t req_frames = (req_sz > (size_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)req_sz;
     return fletch_spsc_pop(&ac->spsc, out_pcm, req_frames);

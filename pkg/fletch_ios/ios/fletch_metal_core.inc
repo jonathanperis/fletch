@@ -1312,6 +1312,9 @@ static BOOL init_metal_common(FLETCH_MTL_CTX *ctx, MTLPixelFormat colorFormat) {
     ctx->dummyShadowTex = dst;
     memset(&ctx->env3d, 0, sizeof(ctx->env3d));
     ctx->frameSem = dispatch_semaphore_create(FLETCH_RING_SLOTS);
+    if (ctx->frameSem == nil) {
+        return nil;
+    }
     ctx->ringIndex = 0u;
     ctx->epochObj = [[FletchEpoch alloc] init];
     ctx->epochObj->completed = 0u;
@@ -1680,6 +1683,7 @@ static BOOL encode_empty_clear(FLETCH_MTL_CTX *ctx) {
         return NO;
     }
     [enc endEncoding];
+    ctx->frameEncoderCount += 1u;
     mark_active_cleared(ctx);
     return YES;
 }
@@ -1765,7 +1769,7 @@ static MTLPixelFormat metal_compressed_fmt(uint32_t fmt) {
     switch (fmt) {
         case 0u: return MTLPixelFormatRGBA8Unorm;
         case 1u: return MTLPixelFormatRGBA8Unorm_sRGB;
-#if !FLETCH_MTL_IS_IOS
+#if !TARGET_OS_IPHONE
         case 2u: return MTLPixelFormatBC3_RGBA;
         case 3u: return MTLPixelFormatBC3_RGBA_sRGB;
         case 4u: return MTLPixelFormatBC7_RGBAUnorm;
@@ -1781,9 +1785,11 @@ static int32_t metal_fmt_is_block(uint32_t fmt) {
     return fmt >= 2u && fmt <= 7u;
 }
 
+#if !TARGET_OS_IPHONE
 static int32_t metal_fmt_is_bc(uint32_t fmt) {
     return fmt >= 2u && fmt <= 5u;
 }
+#endif
 
 static int32_t metal_fmt_is_astc(uint32_t fmt) {
     return fmt == 6u || fmt == 7u;
@@ -1795,7 +1801,7 @@ int32_t FLETCH_MTL_FN(supports_compressed_texture)(uint64_t handle, uint32_t fmt
         FLETCH_MTL_CTX *ctx = (__bridge FLETCH_MTL_CTX *)(void *)(uintptr_t)handle;
         if (ctx->device == nil) return 0;
         if (fmt <= 1u) return 1;
-#if !FLETCH_MTL_IS_IOS
+#if !TARGET_OS_IPHONE
         if (metal_fmt_is_bc(fmt)) {
             if (@available(macOS 11.0, *)) {
                 return [ctx->device supportsBCTextureCompression] ? 1 : 0;
@@ -1804,7 +1810,7 @@ int32_t FLETCH_MTL_FN(supports_compressed_texture)(uint64_t handle, uint32_t fmt
         }
 #endif
         if (metal_fmt_is_astc(fmt)) {
-#if FLETCH_MTL_IS_IOS
+#if TARGET_OS_IPHONE
             return [ctx->device supportsFamily:MTLGPUFamilyApple1] ? 1 : 0;
 #else
             if (@available(macOS 11.0, *)) {
@@ -1879,14 +1885,13 @@ uint64_t FLETCH_MTL_FN(tex_create_compressed)(
     }
 }
 
-static BOOL ensure_ring_space(
+static BOOL grow_ring_buffer(
     id<MTLDevice> device,
     id<MTLBuffer> __strong *buf,
     uint8_t **ptr_out,
     size_t *cap,
-    size_t *off,
-    size_t needed,
-    size_t *out_offset,
+    size_t copy_len,
+    size_t required_total,
     FLETCH_MTL_CTX *ctx
 );
 
@@ -1903,18 +1908,34 @@ static int32_t metal_encode_tex_blit(
     NSUInteger bpr = (NSUInteger)w * 4u;
     if (ctx->frameOpen) {
         uint32_t slot = ctx->ringIndex;
-        size_t off = 0u;
-        if (!ensure_ring_space(ctx->device, &ctx->texStageBuf[slot], &ctx->texStagePtr[slot], &ctx->texStageCap[slot], &ctx->texStageOff[slot], needed, &off, ctx)) {
-            return 0;
+        size_t prevOff = ctx->texStageOff[slot];
+        if (prevOff > SIZE_MAX - 15u) return 0;
+        size_t off = (prevOff + 15u) & ~((size_t)15u);
+        if (needed > SIZE_MAX - off) return 0;
+        size_t total = off + needed;
+        if (ctx->texStageBuf[slot] == nil || ctx->texStagePtr[slot] == NULL || total > ctx->texStageCap[slot]) {
+            if (!grow_ring_buffer(ctx->device, &ctx->texStageBuf[slot], &ctx->texStagePtr[slot], &ctx->texStageCap[slot], 0u, needed, ctx)) {
+                return 0;
+            }
+            prevOff = 0u;
+            off = 0u;
+            total = needed;
         }
-        memcpy((uint8_t *)ctx->texStageBuf[slot].contents + off, rgba, needed);
+        ctx->texStageOff[slot] = total;
+        memcpy(ctx->texStagePtr[slot] + off, rgba, needed);
         end_active_encoder(ctx);
         if (ctx->currentCmdBuf == nil) {
             ctx->currentCmdBuf = [ctx->queue commandBuffer];
         }
-        if (ctx->currentCmdBuf == nil) return 0;
+        if (ctx->currentCmdBuf == nil) {
+            ctx->texStageOff[slot] = prevOff;
+            return 0;
+        }
         id<MTLBlitCommandEncoder> blit = [ctx->currentCmdBuf blitCommandEncoder];
-        if (blit == nil) return 0;
+        if (blit == nil) {
+            ctx->texStageOff[slot] = prevOff;
+            return 0;
+        }
         [blit copyFromBuffer:ctx->texStageBuf[slot]
                 sourceOffset:off
            sourceBytesPerRow:bpr
@@ -1962,7 +1983,10 @@ int32_t FLETCH_MTL_FN(tex_update)(
     size_t len
 ) {
     if (handle == 0u || gen == 0u || rgba == NULL) return 0;
-    (void)FLETCH_MTL_FN(flush_2d)(handle);
+    if (!FLETCH_MTL_FN(flush_2d)(handle)) {
+        FLETCH_MTL_FN(clear_2d)(handle);
+        return 0;
+    }
     @autoreleasepool {
         FLETCH_MTL_CTX *ctx = (__bridge FLETCH_MTL_CTX *)(void *)(uintptr_t)handle;
         if ((size_t)slot >= ctx->texLen) return 0;
@@ -1986,7 +2010,10 @@ int32_t FLETCH_MTL_FN(tex_update_rec)(
     size_t len
 ) {
     if (handle == 0u || gen == 0u || rgba == NULL || w == 0u || h == 0u) return 0;
-    (void)FLETCH_MTL_FN(flush_2d)(handle);
+    if (!FLETCH_MTL_FN(flush_2d)(handle)) {
+        FLETCH_MTL_FN(clear_2d)(handle);
+        return 0;
+    }
     @autoreleasepool {
         FLETCH_MTL_CTX *ctx = (__bridge FLETCH_MTL_CTX *)(void *)(uintptr_t)handle;
         if ((size_t)slot >= ctx->texLen) return 0;
@@ -2011,7 +2038,10 @@ void FLETCH_MTL_FN(tex_set_filter)(uint64_t handle, uint32_t slot, uint32_t gen,
 
 int32_t FLETCH_MTL_FN(tex_gen_mipmaps)(uint64_t handle, uint32_t slot, uint32_t gen) {
     if (handle == 0u || gen == 0u) return 0;
-    (void)FLETCH_MTL_FN(flush_2d)(handle);
+    if (!FLETCH_MTL_FN(flush_2d)(handle)) {
+        FLETCH_MTL_FN(clear_2d)(handle);
+        return 0;
+    }
     @autoreleasepool {
         FLETCH_MTL_CTX *ctx = (__bridge FLETCH_MTL_CTX *)(void *)(uintptr_t)handle;
         if ((size_t)slot >= ctx->texLen) return 0;
@@ -2037,7 +2067,7 @@ int32_t FLETCH_MTL_FN(tex_gen_mipmaps)(uint64_t handle, uint32_t slot, uint32_t 
             target = [ctx->device newTextureWithDescriptor:md];
             if (target == nil) return 0;
         }
-        if (ctx->frameOpen) {
+        if (ctx->frameOpen && !needCopy) {
             end_active_encoder(ctx);
             if (ctx->currentCmdBuf == nil) {
                 ctx->currentCmdBuf = [ctx->queue commandBuffer];
@@ -2045,21 +2075,14 @@ int32_t FLETCH_MTL_FN(tex_gen_mipmaps)(uint64_t handle, uint32_t slot, uint32_t 
             if (ctx->currentCmdBuf == nil) return 0;
             id<MTLBlitCommandEncoder> blit = [ctx->currentCmdBuf blitCommandEncoder];
             if (blit == nil) return 0;
-            if (needCopy) {
-                [blit copyFromTexture:src
-                          sourceSlice:0
-                          sourceLevel:0
-                         sourceOrigin:MTLOriginMake(0, 0, 0)
-                           sourceSize:MTLSizeMake(s->width, s->height, 1)
-                            toTexture:target
-                     destinationSlice:0
-                     destinationLevel:0
-                    destinationOrigin:MTLOriginMake(0, 0, 0)];
-            }
             [blit generateMipmapsForTexture:target];
             [blit endEncoding];
-            if (needCopy) s->tex = target;
             return 1;
+        }
+        if (ctx->frameOpen && needCopy) {
+            // One-time storage swap: finish pending writes before copying so
+            // abort_frame/failed end_frame cannot leave s->tex uninitialized.
+            sync_gpu_before_tex_mutate(ctx);
         }
         id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
         if (cb == nil) return 0;
@@ -2079,8 +2102,14 @@ int32_t FLETCH_MTL_FN(tex_gen_mipmaps)(uint64_t handle, uint32_t slot, uint32_t 
         [blit generateMipmapsForTexture:target];
         [blit endEncoding];
         [cb commit];
+        if (needCopy) {
+            [cb waitUntilCompleted];
+            ctx->lastSubmittedCmdBuf = nil;
+            if (cb.status != MTLCommandBufferStatusCompleted) return 0;
+            s->tex = target;
+            return 1;
+        }
         ctx->lastSubmittedCmdBuf = cb;
-        if (needCopy) s->tex = target;
         return 1;
     }
 }
@@ -2446,6 +2475,7 @@ int32_t FLETCH_MTL_FN(rt_end)(uint64_t handle) {
                         okResolve = NO;
                     } else {
                         [enc endEncoding];
+                        ctx->frameEncoderCount += 1u;
                     }
                 }
             }
@@ -2816,9 +2846,7 @@ int32_t FLETCH_MTL_FN(clear_active)(uint64_t handle, uint8_t r, uint8_t g, uint8
     FLETCH_MTL_CTX *ctx = (__bridge FLETCH_MTL_CTX *)(void *)(uintptr_t)handle;
     end_active_encoder(ctx);
     if (ctx->rtDepth > 0) {
-        ctx->stagedVertCount = 0u;
-        ctx->stagedIndexCount = 0u;
-        ctx->stagedCmdLen = 0u;
+        FLETCH_MTL_FN(clear_2d)(handle);
         FletchRtSlot *rt = &ctx->rtSlots[ctx->rtStack[ctx->rtDepth - 1]];
         rt->clearColor = MTLClearColorMake((double)r / 255.0, (double)g / 255.0, (double)b / 255.0, (double)a / 255.0);
         rt->pendingClear = YES;
@@ -2901,7 +2929,7 @@ int32_t FLETCH_MTL_FN(begin_frame)(uint64_t handle, uint8_t r, uint8_t g, uint8_
             ctx->ibuf3dOff[slot] = 0u;
             ctx->instBufOff[slot] = 0u;
             ctx->tbuf3dOff[slot] = 0u;
-            ctx->texStageOff[slot] = 0u;
+        ctx->texStageOff[slot] = 0u;
             ctx->cam2dActive = NO;
             ctx->clearColor = MTLClearColorMake(
                 (double)r / 255.0,
@@ -2934,7 +2962,7 @@ int32_t FLETCH_MTL_FN(begin_frame)(uint64_t handle, uint8_t r, uint8_t g, uint8_
         ctx->ibuf3dOff[slot] = 0u;
         ctx->instBufOff[slot] = 0u;
         ctx->tbuf3dOff[slot] = 0u;
-            ctx->texStageOff[slot] = 0u;
+        ctx->texStageOff[slot] = 0u;
         ctx->stagedVStart = 0u;
         ctx->stagedIStart = 0u;
         ctx->stagedVertCount = 0u;
@@ -2984,6 +3012,10 @@ static BOOL grow_ring_buffer(
             [ctx->lastSubmittedCmdBuf waitUntilCompleted];
             ctx->lastSubmittedCmdBuf = nil;
         }
+        size_t maxLen = (size_t)device.maxBufferLength;
+        if (maxLen > 0u && required_total > maxLen) {
+            return NO;
+        }
         size_t nextCap = (*cap == 0u) ? 65536u : *cap;
         while (nextCap < required_total) {
             if (nextCap > SIZE_MAX / 2u) {
@@ -2991,6 +3023,9 @@ static BOOL grow_ring_buffer(
                 break;
             }
             nextCap *= 2u;
+        }
+        if (maxLen > 0u && nextCap > maxLen) {
+            nextCap = maxLen;
         }
         id<MTLBuffer> nb = [device newBufferWithLength:nextCap options:MTLResourceStorageModeShared];
         if (nb == nil) {
@@ -3383,6 +3418,10 @@ int32_t FLETCH_MTL_FN(submit_batch)(
         return 1;
     }
     if (verts == NULL || indices == NULL || cmds == NULL) {
+        return 0;
+    }
+    if (!FLETCH_MTL_FN(flush_2d)(handle)) {
+        FLETCH_MTL_FN(clear_2d)(handle);
         return 0;
     }
     @autoreleasepool {
@@ -3796,6 +3835,7 @@ int32_t FLETCH_MTL_FN(shadow_end)(uint64_t handle) {
                 return 0;
             }
             [enc endEncoding];
+            ctx->frameEncoderCount += 1u;
             ctx->shadowPendingClear = NO;
         }
         end_active_encoder(ctx);
@@ -4637,6 +4677,7 @@ int32_t FLETCH_MTL_FN(end_frame)(uint64_t handle) {
                     }];
                 }
                 [cb commit];
+                ctx->frameSeq += 1u;
                 ctx->lastSubmittedCmdBuf = cb;
             }
         } else {
@@ -4662,8 +4703,10 @@ int32_t FLETCH_MTL_FN(offscreen_readback)(uint64_t handle, uint8_t *out_rgba, si
     }
     @autoreleasepool {
         FLETCH_MTL_CTX *ctx = (__bridge FLETCH_MTL_CTX *)(void *)(uintptr_t)handle;
-        end_active_encoder(ctx);
-        if (!ctx->offscreen || ctx->offscreenTex == nil) {
+        if (!ctx->offscreen || ctx->offscreenTex == nil || ctx->rtDepth > 0) {
+            return 0;
+        }
+        if (ctx->width == 0u || ctx->height == 0u || (size_t)ctx->width > SIZE_MAX / 4u || (size_t)ctx->height > SIZE_MAX / 4u / (size_t)ctx->width) {
             return 0;
         }
         size_t rowBytes = (size_t)ctx->width * 4u;
@@ -4675,6 +4718,8 @@ int32_t FLETCH_MTL_FN(offscreen_readback)(uint64_t handle, uint8_t *out_rgba, si
             if (!FLETCH_MTL_FN(end_frame)(handle)) {
                 return 0;
             }
+        } else {
+            end_active_encoder(ctx);
         }
         if (ctx->lastSubmittedCmdBuf != nil) {
             [ctx->lastSubmittedCmdBuf waitUntilCompleted];
