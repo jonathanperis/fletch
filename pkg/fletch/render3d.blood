@@ -430,6 +430,138 @@ pub fn eval_sky_rgb(sky: Skybox3D, dir: math.Vec3) -> (f32, f32, f32) {
     (std.f32.clamp(rgb.0, 0.0f32, 1.0f32), std.f32.clamp(rgb.1, 0.0f32, 1.0f32), std.f32.clamp(rgb.2, 0.0f32, 1.0f32))
 }
 
+priv fn dir_to_equirect_uv(dir: math.Vec3) -> (f32, f32) {
+    let d = dir.normalize_or_zero()
+    let u_raw = std.f32.atan2(d.z, d.x) / (2.0f32 * std.f32.PI) + 0.5f32
+    let u = u_raw - std.f32.floor(u_raw)
+    let v = std.f32.acos(std.f32.clamp(d.y, -1.0f32, 1.0f32)) / std.f32.PI
+    (u, std.f32.clamp(v, 0.0f32, 1.0f32))
+}
+
+priv fn equirect_uv_to_dir(u: f32, v: f32) -> math.Vec3 {
+    let phi = (u - 0.5f32) * (2.0f32 * std.f32.PI)
+    let theta = std.f32.clamp(v, 0.0f32, 1.0f32) * std.f32.PI
+    let st = std.f32.sin(theta)
+    math.Vec3.new(st * std.f32.cos(phi), std.f32.cos(theta), st * std.f32.sin(phi))
+}
+
+/// Generates an equirectangular environment map (`RGBA8` sRGB) from an analytic `Skybox3D`.
+pub fn gen_env_equirect_from_skybox(sky: Skybox3D, width: u32, height: u32) -> image.Image {
+    let w = std.num.clamp(width, 8u32, 2048u32)
+    let h = std.num.clamp(height, 8u32, 2048u32)
+    let fw = w.to_f32()
+    let fh = h.to_f32()
+    let pixels: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0..h {
+        let v = (y.to_f32() + 0.5f32) / fh
+        for x in 0..w {
+            let u = (x.to_f32() + 0.5f32) / fw
+            let dir = equirect_uv_to_dir(u, v)
+            let rgb = eval_sky_rgb(sky, dir)
+            pixels.push((std.f32.clamp(rgb.0, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8())
+            pixels.push((std.f32.clamp(rgb.1, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8())
+            pixels.push((std.f32.clamp(rgb.2, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8())
+            pixels.push(255u8)
+        }
+    }
+    image.Image { w, h, pixels: move pixels }
+}
+
+/// Bilinearly samples an equirectangular `RGBA8` image (wrap-U, clamp-V), returning linear RGB.
+pub fn sample_env_equirect(img: view image.Image, dir: math.Vec3) -> (f32, f32, f32) {
+    if img.w == 0u32 || img.h == 0u32 || img.pixels.len() < img.w.to_u64() * img.h.to_u64() * 4u64 {
+        return (0.0f32, 0.0f32, 0.0f32)
+    }
+    let (u, v) = dir_to_equirect_uv(dir)
+    let wi = img.w.to_i64()
+    let hi = img.h.to_i64()
+    let wu = img.w.to_u64()
+    let fx = u * img.w.to_f32() - 0.5f32
+    let fy = v * img.h.to_f32() - 0.5f32
+    let x0i = std.f32.floor(fx).to_i64()
+    let y0i = std.f32.floor(fy).to_i64()
+    let tx = fx - x0i.to_f32()
+    let ty = fy - y0i.to_f32()
+    let x0 = (((x0i % wi) + wi) % wi).to_u64()
+    let x1 = ((((x0i + 1i64) % wi) + wi) % wi).to_u64()
+    let y0 = std.num.clamp(y0i, 0i64, hi - 1i64).to_u64()
+    let y1 = std.num.clamp(y0i + 1i64, 0i64, hi - 1i64).to_u64()
+    let inv = 1.0f32 / 255.0f32
+    let b00 = (y0 * wu + x0) * 4u64
+    let b10 = (y0 * wu + x1) * 4u64
+    let b01 = (y1 * wu + x0) * 4u64
+    let b11 = (y1 * wu + x1) * 4u64
+    let w00 = (1.0f32 - tx) * (1.0f32 - ty)
+    let w10 = tx * (1.0f32 - ty)
+    let w01 = (1.0f32 - tx) * ty
+    let w11 = tx * ty
+    let r = srgb_to_linear_f32(img.pixels[b00].to_f32() * inv) * w00
+        + srgb_to_linear_f32(img.pixels[b10].to_f32() * inv) * w10
+        + srgb_to_linear_f32(img.pixels[b01].to_f32() * inv) * w01
+        + srgb_to_linear_f32(img.pixels[b11].to_f32() * inv) * w11
+    let g = srgb_to_linear_f32(img.pixels[b00 + 1u64].to_f32() * inv) * w00
+        + srgb_to_linear_f32(img.pixels[b10 + 1u64].to_f32() * inv) * w10
+        + srgb_to_linear_f32(img.pixels[b01 + 1u64].to_f32() * inv) * w01
+        + srgb_to_linear_f32(img.pixels[b11 + 1u64].to_f32() * inv) * w11
+    let b = srgb_to_linear_f32(img.pixels[b00 + 2u64].to_f32() * inv) * w00
+        + srgb_to_linear_f32(img.pixels[b10 + 2u64].to_f32() * inv) * w10
+        + srgb_to_linear_f32(img.pixels[b01 + 2u64].to_f32() * inv) * w01
+        + srgb_to_linear_f32(img.pixels[b11 + 2u64].to_f32() * inv) * w11
+    (r, g, b)
+}
+
+/// Prefilters an equirectangular environment map for the given roughness (`[0, 1]`)
+/// using deterministic Fibonacci-lobe averaging in linear RGB.
+pub fn prefilter_env_equirect(src: view image.Image, roughness: f32) -> image.Image {
+    let w = src.w
+    let h = src.h
+    if w == 0u32 || h == 0u32 || src.pixels.len() < w.to_u64() * h.to_u64() * 4u64 {
+        return image.Image { w: 0u32, h: 0u32, pixels: [] }
+    }
+    let rr = std.f32.clamp(if std.f32.is_finite(roughness) { roughness } else { 0.0f32 }, 0.0f32, 1.0f32)
+    if rr <= 0.02f32 {
+        return image.Image { w, h, pixels: src.pixels.clone() }
+    }
+    let fw = w.to_f32()
+    let fh = h.to_f32()
+    let spread = rr * rr
+    let taps = 32u32
+    let golden = 2.39996323f32
+    let pixels: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0..h {
+        let v = (y.to_f32() + 0.5f32) / fh
+        for x in 0..w {
+            let u = (x.to_f32() + 0.5f32) / fw
+            let n = equirect_uv_to_dir(u, v)
+            let up = if std.f32.abs(n.y) < 0.99f32 { math.Vec3.new(0.0f32, 1.0f32, 0.0f32) } else { math.Vec3.new(1.0f32, 0.0f32, 0.0f32) }
+            let t = up.cross(n).normalize_or_zero()
+            let bt = n.cross(t)
+            let acc_r = 0.0f32
+            let acc_g = 0.0f32
+            let acc_b = 0.0f32
+            let wsum = 0.0f32
+            for si in 0..taps {
+                let f = (si.to_f32() + 0.5f32) / taps.to_f32()
+                let phi = si.to_f32() * golden
+                let sin_t = std.f32.sqrt(f) * spread
+                let cos_t = std.f32.sqrt(std.f32.max(1.0f32 - sin_t * sin_t, 0.0f32))
+                let dir = t.scale(std.f32.cos(phi) * sin_t).add(bt.scale(std.f32.sin(phi) * sin_t)).add(n.scale(cos_t))
+                let c = sample_env_equirect(src, dir)
+                acc_r = acc_r + c.0 * cos_t
+                acc_g = acc_g + c.1 * cos_t
+                acc_b = acc_b + c.2 * cos_t
+                wsum = wsum + cos_t
+            }
+            let inv_w = if wsum > 1e-6f32 { 1.0f32 / wsum } else { 1.0f32 }
+            pixels.push((std.f32.clamp(linear_to_srgb_f32(acc_r * inv_w), 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8())
+            pixels.push((std.f32.clamp(linear_to_srgb_f32(acc_g * inv_w), 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8())
+            pixels.push((std.f32.clamp(linear_to_srgb_f32(acc_b * inv_w), 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8())
+            pixels.push(255u8)
+        }
+    }
+    image.Image { w, h, pixels: move pixels }
+}
+
 pub fn Skybox3D.eval(sky: Skybox3D, dir: math.Vec3) -> Rgba {
     let rgb = eval_sky_rgb(sky, dir)
     Rgba.rgb(unit_to_u8(rgb.0), unit_to_u8(rgb.1), unit_to_u8(rgb.2))
@@ -2521,6 +2653,7 @@ pub service Draw3D {
     fn end_shadow_pass_3d()
     fn clear_shadow_map_3d()
     fn set_ibl_3d(sky: Skybox3D)
+    fn set_env_map_3d(tex: TextureId)
     fn draw_skybox_3d(sky: Skybox3D)
     fn draw_mesh_instanced_3d(mesh: Mesh3D, instances: [Instance3D], texture: TextureId)
     fn load_mesh_gpu(mesh: Mesh3D) -> GpuMeshId
@@ -2566,6 +2699,8 @@ pub fn begin_shadow_cascade_3d(cascade: u32, config: CsmShadowConfig) needs { Dr
 pub fn end_shadow_pass_3d() needs { Draw3D } { Draw3D.end_shadow_pass_3d() }
 pub fn clear_shadow_map_3d() needs { Draw3D } { Draw3D.clear_shadow_map_3d() }
 pub fn set_ibl_3d(sky: Skybox3D) needs { Draw3D } { Draw3D.set_ibl_3d(sky) }
+/// Binds an optional equirectangular environment map texture for PBR IBL reflections (`TextureId.NONE` restores analytic skybox).
+pub fn set_env_map_3d(tex: TextureId) needs { Draw3D } { Draw3D.set_env_map_3d(tex) }
 pub fn draw_skybox_3d(sky: Skybox3D) needs { Draw3D } { Draw3D.draw_skybox_3d(sky) }
 pub fn draw_mesh_instanced_3d(mesh: Mesh3D, instances: [Instance3D], texture: TextureId) needs { Draw3D } {
     Draw3D.draw_mesh_instanced_3d(mesh, instances, texture)
@@ -3745,6 +3880,7 @@ priv fn rasterize_env_screen_tri_ext(
     csm_cfg: view CsmShadowConfig,
     sky: Skybox3D,
     has_ibl: bool,
+    env_map_tex: TextureId,
     view_pos: math.Vec3,
     rig: LightRig,
     mat: Material3D,
@@ -3781,6 +3917,7 @@ priv fn rasterize_env_screen_tri_ext(
     let has_nm = textures.is_valid(pbr_maps.normal_map)
     let has_mr = textures.is_valid(pbr_maps.metallic_roughness_map)
     let has_em = textures.is_valid(pbr_maps.emissive_map)
+    let has_env_map = textures.is_valid(env_map_tex)
     let ext_on = mat_ext.is_active()
     let fog_on = fog.is_active()
     let extra_cnt = std.num.min(extra.count, 12u32).to_u64()
@@ -3902,16 +4039,53 @@ priv fn rasterize_env_screen_tri_ext(
                                 }
                             }
                             if has_ibl && sky.ibl_strength > 0.0f32 {
-                                let hemi = if fb.hdr { eval_sky_rgb_hdr(sky, wn) } else { eval_sky_rgb(sky, wn) }
-                                let ndv = wn.dot(vdir)
-                                let refl = wn.scale(2.0f32 * ndv).sub(vdir)
-                                let env_s = if fb.hdr { eval_sky_rgb_hdr(sky, refl) } else { eval_sky_rgb(sky, refl) }
-                                let cc_boost = if mat_ext.clearcoat > 0.0f32 { mat_ext.clearcoat * (1.0f32 - mat_ext.clearcoat_roughness) * 0.5f32 } else { 0.0f32 }
-                                let sw = (0.25f32 + 0.75f32 * eff_metal) * eff_sm + cc_boost
+                                let hemi = if has_env_map {
+                                    let (eu, ev) = dir_to_equirect_uv(wn)
+                                    textures.sample_equirect_f32(env_map_tex, eu, ev)
+                                } else if fb.hdr {
+                                    eval_sky_rgb_hdr(sky, wn)
+                                } else {
+                                    eval_sky_rgb(sky, wn)
+                                }
+                                let ndv_raw = wn.dot(vdir)
+                                let refl = wn.scale(2.0f32 * ndv_raw).sub(vdir)
+                                let env_s = if has_env_map {
+                                    let (eu, ev) = dir_to_equirect_uv(refl)
+                                    textures.sample_equirect_f32(env_map_tex, eu, ev)
+                                } else if fb.hdr {
+                                    eval_sky_rgb_hdr(sky, refl)
+                                } else {
+                                    eval_sky_rgb(sky, refl)
+                                }
                                 let k = sky.ibl_strength
-                                lit_r = lit_r + (base_rgb.x * hemi.0 * 0.5f32 * ao + env_s.0 * sw) * k
-                                lit_g = lit_g + (base_rgb.y * hemi.1 * 0.5f32 * ao + env_s.1 * sw) * k
-                                lit_b = lit_b + (base_rgb.z * hemi.2 * 0.5f32 * ao + env_s.2 * sw) * k
+                                if ext_on {
+                                    let ndv = std.f32.max(ndv_raw, 0.001f32)
+                                    let f0_d = 0.04f32 * std.f32.clamp(mat_ext.specular_ior, 0.0f32, 2.0f32)
+                                    let f0_r = f0_d + (base_rgb.x - f0_d) * eff_metal
+                                    let f0_g = f0_d + (base_rgb.y - f0_d) * eff_metal
+                                    let f0_b = f0_d + (base_rgb.z - f0_d) * eff_metal
+                                    let om = 1.0f32 - ndv
+                                    let om2 = om * om
+                                    let sch = om2 * om2 * om
+                                    let fi_r = f0_r + (std.f32.max(eff_sm, f0_r) - f0_r) * sch
+                                    let fi_g = f0_g + (std.f32.max(eff_sm, f0_g) - f0_g) * sch
+                                    let fi_b = f0_b + (std.f32.max(eff_sm, f0_b) - f0_b) * sch
+                                    let spec_atten = 0.15f32 + 0.85f32 * eff_sm * eff_sm
+                                    let cc_ibl = if mat_ext.clearcoat > 0.0f32 {
+                                        mat_ext.clearcoat * (1.0f32 - std.f32.clamp(mat_ext.clearcoat_roughness, 0.04f32, 1.0f32)) * (0.04f32 + 0.96f32 * sch) * 0.5f32
+                                    } else {
+                                        0.0f32
+                                    }
+                                    lit_r = lit_r + (base_rgb.x * (1.0f32 - fi_r) * (1.0f32 - eff_metal) * hemi.0 * 0.5f32 * ao + env_s.0 * (fi_r * spec_atten + cc_ibl) * ao) * k
+                                    lit_g = lit_g + (base_rgb.y * (1.0f32 - fi_g) * (1.0f32 - eff_metal) * hemi.1 * 0.5f32 * ao + env_s.1 * (fi_g * spec_atten + cc_ibl) * ao) * k
+                                    lit_b = lit_b + (base_rgb.z * (1.0f32 - fi_b) * (1.0f32 - eff_metal) * hemi.2 * 0.5f32 * ao + env_s.2 * (fi_b * spec_atten + cc_ibl) * ao) * k
+                                } else {
+                                    let cc_boost = if mat_ext.clearcoat > 0.0f32 { mat_ext.clearcoat * (1.0f32 - mat_ext.clearcoat_roughness) * 0.5f32 } else { 0.0f32 }
+                                    let sw = (0.25f32 + 0.75f32 * eff_metal) * eff_sm + cc_boost
+                                    lit_r = lit_r + (base_rgb.x * hemi.0 * 0.5f32 * ao + env_s.0 * sw) * k
+                                    lit_g = lit_g + (base_rgb.y * hemi.1 * 0.5f32 * ao + env_s.1 * sw) * k
+                                    lit_b = lit_b + (base_rgb.z * hemi.2 * 0.5f32 * ao + env_s.2 * sw) * k
+                                }
                             }
                             let em_r = (if ext_on { srgb_to_linear_f32(mat.emissive.r.to_f32() / 255.0f32) } else { mat.emissive.r.to_f32() / 255.0f32 }) * mat.emissive_strength
                             let em_g = (if ext_on { srgb_to_linear_f32(mat.emissive.g.to_f32() / 255.0f32) } else { mat.emissive.g.to_f32() / 255.0f32 }) * mat.emissive_strength
@@ -3937,10 +4111,24 @@ priv fn rasterize_env_screen_tri_ext(
                                 let base_r = a.base_rgb.x * pc0 + b.base_rgb.x * pc1 + c.base_rgb.x * pc2
                                 let base_g = a.base_rgb.y * pc0 + b.base_rgb.y * pc1 + c.base_rgb.y * pc2
                                 let base_b = a.base_rgb.z * pc0 + b.base_rgb.z * pc1 + c.base_rgb.z * pc2
-                                let hemi = if fb.hdr { eval_sky_rgb_hdr(sky, wn) } else { eval_sky_rgb(sky, wn) }
+                                let hemi = if has_env_map {
+                                    let (eu, ev) = dir_to_equirect_uv(wn)
+                                    textures.sample_equirect_f32(env_map_tex, eu, ev)
+                                } else if fb.hdr {
+                                    eval_sky_rgb_hdr(sky, wn)
+                                } else {
+                                    eval_sky_rgb(sky, wn)
+                                }
                                 let vdir = view_pos.sub(wpos).normalize_or_zero()
                                 let refl = wn.scale(2.0f32 * wn.dot(vdir)).sub(vdir)
-                                let env_s = if fb.hdr { eval_sky_rgb_hdr(sky, refl) } else { eval_sky_rgb(sky, refl) }
+                                let env_s = if has_env_map {
+                                    let (eu, ev) = dir_to_equirect_uv(refl)
+                                    textures.sample_equirect_f32(env_map_tex, eu, ev)
+                                } else if fb.hdr {
+                                    eval_sky_rgb_hdr(sky, refl)
+                                } else {
+                                    eval_sky_rgb(sky, refl)
+                                }
                                 let k = sky.ibl_strength
                                 lr = lr + (base_r * hemi.0 * 0.5f32 + env_s.0 * spec_weight) * k
                                 lg = lg + (base_g * hemi.1 * 0.5f32 + env_s.1 * spec_weight) * k
@@ -4017,8 +4205,8 @@ priv fn to_env_clip_vert(
     }
 }
 
-/// Depth-buffered 3D rasterization with PBR GGX/clearcoat/wrap-SSS, fog, 16 lights, and 2-cascade CSM/PCSS.
-pub fn Framebuffer.rasterize_batch_3d_env_ext(
+/// Depth-buffered 3D rasterization with PBR GGX/clearcoat/wrap-SSS, fog, 16 lights, 2-cascade CSM/PCSS, and optional equirectangular env map.
+pub fn Framebuffer.rasterize_batch_3d_env_ext_map(
     mut fb: Framebuffer,
     batch: Batcher3D,
     textures: TextureSlotMap,
@@ -4029,6 +4217,7 @@ pub fn Framebuffer.rasterize_batch_3d_env_ext(
     csm_cfg: view CsmShadowConfig,
     sky: Skybox3D,
     has_ibl: bool,
+    env_map_tex: TextureId,
 ) {
     let .Some(cam) = batch.camera else { return }
     if fb.width == 0u32 || fb.height == 0u32 { return }
@@ -4076,7 +4265,7 @@ pub fn Framebuffer.rasterize_batch_3d_env_ext(
                                 let p2 = project_env_vert(buf2[k + 1u64], fw, fh)
                                 rasterize_env_screen_tri_ext(
                                     mut fb, p0, p1, p2, textures, cmd.texture,
-                                    shadow_map, atlas_w, atlas_h, shadow_cfg, csm_cfg, sky, has_ibl,
+                                    shadow_map, atlas_w, atlas_h, shadow_cfg, csm_cfg, sky, has_ibl, env_map_tex,
                                     cam.position, batch.light_rig, batch.material, batch.pbr_maps,
                                     batch.material_ext, batch.fog, batch.extra_lights,
                                 )
@@ -4088,6 +4277,22 @@ pub fn Framebuffer.rasterize_batch_3d_env_ext(
             idx += 3u64
         }
     }
+}
+
+/// Depth-buffered 3D rasterization with PBR GGX/clearcoat/wrap-SSS, fog, 16 lights, and 2-cascade CSM/PCSS.
+pub fn Framebuffer.rasterize_batch_3d_env_ext(
+    mut fb: Framebuffer,
+    batch: Batcher3D,
+    textures: TextureSlotMap,
+    shadow_map: [f32],
+    atlas_w: u32,
+    atlas_h: u32,
+    shadow_cfg: view ShadowConfig,
+    csm_cfg: view CsmShadowConfig,
+    sky: Skybox3D,
+    has_ibl: bool,
+) {
+    fb.rasterize_batch_3d_env_ext_map(batch, textures, shadow_map, atlas_w, atlas_h, shadow_cfg, csm_cfg, sky, has_ibl, TextureId.NONE)
 }
 
 /// Depth-buffered 3D rasterization with per-pixel 3x3 PCF shadow occlusion and skybox IBL.

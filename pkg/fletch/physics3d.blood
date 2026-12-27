@@ -1300,10 +1300,10 @@ pub fn physics3d_solve_contacts(
             if raw_ia >= b_len || raw_ia == ib || !bodies[raw_ia].alive || bodies[raw_ia].gen != c.body_a.gen { continue }
             ia = raw_ia
         }
-        if ib < bc_len && body_counts[ib] < 0xFFFFFFFFu32 {
+        if ib < bc_len && bodies[ib].inv_mass > 0.0f32 && body_counts[ib] < 0xFFFFFFFFu32 {
             body_counts[ib] = body_counts[ib].wrapping_add(1u32)
         }
-        if !is_terrain && ia < bc_len && body_counts[ia] < 0xFFFFFFFFu32 {
+        if !is_terrain && ia < bc_len && bodies[ia].inv_mass > 0.0f32 && body_counts[ia] < 0xFFFFFFFFu32 {
             body_counts[ia] = body_counts[ia].wrapping_add(1u32)
         }
         let pa = if is_terrain { c.point } else { bodies[ia].pos }
@@ -1468,8 +1468,8 @@ pub fn physics3d_solve_contacts(
         let inv_mb = bodies[ib].inv_mass
         let inv_sum = inv_ma + inv_mb
         if inv_sum <= 0.0f32 { continue }
-        let cnt_b = if ib < bc_len && body_counts[ib] > 0u32 { body_counts[ib] } else { 1u32 }
-        let cnt_a = if !is_terrain && ia < bc_len && body_counts[ia] > 0u32 { body_counts[ia] } else { 1u32 }
+        let cnt_b = if inv_mb > 0.0f32 && ib < bc_len && body_counts[ib] > 0u32 { body_counts[ib] } else { 1u32 }
+        let cnt_a = if !is_terrain && inv_ma > 0.0f32 && ia < bc_len && body_counts[ia] > 0u32 { body_counts[ia] } else { 1u32 }
         let div = std.num.max(cnt_a, cnt_b).to_f32()
         let corr_mag = (std.f32.min(depth * 0.45f32, 0.25f32) / div) / inv_sum
         let corr = unit_n.scale(corr_mag)
@@ -1937,7 +1937,7 @@ priv fn solve_tgs_color_chunk(
             let rest_b = if use_rest { solver_states[ci].rest_bias } else { 0.0f32 }
             wide.vn[packed] = rv.dot(unit_n) - rest_b
             wide.inv_k[packed] = 1.0f32 / denom
-            wide.sep[packed] = -(c.penetration - 0.005f32)
+            wide.sep[packed] = if c.penetration >= 0.0f32 { -std.f32.max(c.penetration - 0.005f32, 0.0f32) } else { -c.penetration }
             wide.bias_rate[packed] = soft.bias_rate
             wide.mass_scale[packed] = soft.mass_scale
             wide.impulse_scale[packed] = soft.impulse_scale
@@ -2088,7 +2088,7 @@ priv fn solve_tgs_overflow_seq(
             + world_inv_inertia_mul(qb, inv_ib, rb.cross(unit_n)).cross(rb).dot(unit_n)
         if denom <= 1e-8f32 || !std.f32.is_finite(denom) { continue }
         let rest_b = if use_rest { solver_states[ci].rest_bias } else { 0.0f32 }
-        let s = -(c.penetration - 0.005f32)
+        let s = if c.penetration >= 0.0f32 { -std.f32.max(c.penetration - 0.005f32, 0.0f32) } else { -c.penetration }
         let bias = if s < 0.0f32 { std.f32.min(-s * soft.bias_rate, 4.0f32) } else { -s * inv_dt }
         let old_j = solver_states[ci].jn_acc
         let raw_d = soft.mass_scale * (bias - (rv.dot(unit_n) - rest_b)) / denom - soft.impulse_scale * old_j
@@ -2182,7 +2182,10 @@ priv fn physics3d_solve_colored_tgs_impl(
     let dt64 = h.to_f64()
     let inv_dt = 1.0f32 / h
     let inv_dt64 = 1.0 / dt64
-    let soft = Softness3D.new(30.0f32, 1.0f32, h)
+    let soft_raw = Softness3D.new(30.0f32, 1.0f32, h)
+    // `step_impl` integrates positions before solving and projects residual overlap afterward, so keep
+    // velocity-solve `bias_rate = 0.0` to avoid injecting un-integrated upward velocity into stacks.
+    let soft = Softness3D { bias_rate: 0.0f32, mass_scale: soft_raw.mass_scale, impulse_scale: soft_raw.impulse_scale }
     let relax_soft = Softness3D { bias_rate: 0.0f32, mass_scale: 1.0f32, impulse_scale: 0.0f32 }
     let t_fric = if std.f32.is_finite(terrain_friction) { std.f32.clamp(terrain_friction, 0.0f32, 2.0f32) } else { 0.65f32 }
     let t_rest = if std.f32.is_finite(terrain_restitution) { std.f32.clamp(terrain_restitution, 0.0f32, 1.0f32) } else { 0.15f32 }
@@ -2234,16 +2237,19 @@ priv fn physics3d_solve_colored_tgs_impl(
             joint_states[ji] = nst
         }
     }
-    // Single bias-free relax pass (keeping rest_bias) prevents positional TGS bias from causing artificial rebound.
-    for si in 0..PHYSICS3D_COLOR_COUNT {
-        let col = color_seq[si]
-        let start = colors.color_offsets[col].to_u64()
-        let cnt = colors.color_counts[col].to_u64()
-        if cnt == 0u64 { continue }
-        if col == PHYSICS3D_OVERFLOW_COLOR {
-            solve_tgs_overflow_seq(mut bodies, contacts, n, start, cnt, relax_soft, inv_dt, t_fric, true, mut solver_states, colors)
-        } else {
-            solve_tgs_color_chunk(mut bodies, contacts, n, start, cnt, relax_soft, inv_dt, t_fric, true, mut solver_states, colors, mut wide)
+    // Two bias-free relax passes (keeping rest_bias) clear the residual impulse_scale sag cleanly.
+    let relax_iters = 2u32
+    for _rit in 0..relax_iters {
+        for si in 0..PHYSICS3D_COLOR_COUNT {
+            let col = color_seq[si]
+            let start = colors.color_offsets[col].to_u64()
+            let cnt = colors.color_counts[col].to_u64()
+            if cnt == 0u64 { continue }
+            if col == PHYSICS3D_OVERFLOW_COLOR {
+                solve_tgs_overflow_seq(mut bodies, contacts, n, start, cnt, relax_soft, inv_dt, t_fric, true, mut solver_states, colors)
+            } else {
+                solve_tgs_color_chunk(mut bodies, contacts, n, start, cnt, relax_soft, inv_dt, t_fric, true, mut solver_states, colors, mut wide)
+            }
         }
     }
     // Count-normalized Baumgarte positional projection resolves residual overlap after bias-free relax.
@@ -2950,8 +2956,8 @@ priv fn physics3d_solve_coupled(
             ia = raw_ia
         }
         if ia >= bodies.len() { continue }
-        if ib < body_counts.len() && body_counts[ib] < 0xFFFFFFFFu32 { body_counts[ib] = body_counts[ib].wrapping_add(1u32) }
-        if !is_terrain && ia < body_counts.len() && body_counts[ia] < 0xFFFFFFFFu32 { body_counts[ia] = body_counts[ia].wrapping_add(1u32) }
+        if ib < body_counts.len() && bodies[ib].inv_mass > 0.0f32 && body_counts[ib] < 0xFFFFFFFFu32 { body_counts[ib] = body_counts[ib].wrapping_add(1u32) }
+        if !is_terrain && ia < body_counts.len() && bodies[ia].inv_mass > 0.0f32 && body_counts[ia] < 0xFFFFFFFFu32 { body_counts[ia] = body_counts[ia].wrapping_add(1u32) }
         let pa = if is_terrain { c.point } else { bodies[ia].pos }
         let va = if is_terrain { math.Vec3.ZERO } else { bodies[ia].vel }
         let wa = if is_terrain { math.Vec3.ZERO } else { bodies[ia].ang_vel }
@@ -3095,8 +3101,8 @@ priv fn physics3d_solve_coupled(
         let inv_mb = bodies[ib].inv_mass
         let inv_sum = inv_ma + inv_mb
         if inv_sum <= 0.0f32 { continue }
-        let cnt_b = if ib < body_counts.len() && body_counts[ib] > 0u32 { body_counts[ib] } else { 1u32 }
-        let cnt_a = if !is_terrain && ia < body_counts.len() && body_counts[ia] > 0u32 { body_counts[ia] } else { 1u32 }
+        let cnt_b = if inv_mb > 0.0f32 && ib < body_counts.len() && body_counts[ib] > 0u32 { body_counts[ib] } else { 1u32 }
+        let cnt_a = if !is_terrain && inv_ma > 0.0f32 && ia < body_counts.len() && body_counts[ia] > 0u32 { body_counts[ia] } else { 1u32 }
         let corr = unit_n.scale((std.f32.min(depth * 0.45f32, 0.25f32) / std.num.max(cnt_a, cnt_b).to_f32()) / inv_sum)
         if !corr.is_finite() { continue }
         let npb = bodies[ib].pos.add(corr.scale(inv_mb))
@@ -3145,6 +3151,8 @@ pub struct PhysicsWorld3D {
     uf_parent: Vec<u32>
     island_awake: Vec<bool>
     island_min_sleep: Vec<f32>
+    prev_island_ids: Vec<u32>
+    prev_island_woke: Vec<bool>
     island_count_val: u32
     use_tgs_solver: bool
     color_scratch: SolverColorScratch3D
@@ -3195,6 +3203,8 @@ pub fn PhysicsWorld3D.new(gravity: math.Vec3, max_bodies: u64, max_contacts: u64
         uf_parent: Vec.filled(mb, 0u32),
         island_awake: Vec.filled(mb, false),
         island_min_sleep: Vec.filled(mb, 0.0f32),
+        prev_island_ids: Vec.filled(mb, 0xFFFFFFFFu32),
+        prev_island_woke: Vec.filled(mb, false),
         island_count_val: 0u32,
         use_tgs_solver: false,
         color_scratch: SolverColorScratch3D.new(mb, mc),
@@ -3391,14 +3401,71 @@ priv fn uf_union_iter(mut parent: [u32], a: u32, b: u32) {
     }
 }
 
+priv fn pair_can_skip_sleeping(ba: Body3D, bb: Body3D) -> bool {
+    (ba.is_sleeping || ba.kind == .Static)
+        && (bb.is_sleeping || bb.kind == .Static)
+        && !ba.is_sensor
+        && !bb.is_sensor
+}
+
 priv fn update_sleep_islands(mut w: PhysicsWorld3D, contact_count: u64, dt: f32) {
     if !w.enable_sleep { return }
-    let b_len = std.num.min(w.bodies.len(), std.num.min(w.uf_parent.len(), std.num.min(w.island_awake.len(), w.island_min_sleep.len())))
+    let b_len = std.num.min(
+        w.bodies.len(),
+        std.num.min(
+            w.uf_parent.len(),
+            std.num.min(
+                w.island_awake.len(),
+                std.num.min(w.island_min_sleep.len(), std.num.min(w.prev_island_ids.len(), w.prev_island_woke.len())),
+            ),
+        ),
+    )
     if b_len == 0u64 { return }
+    let lin2 = w.sleep_lin_tol * w.sleep_lin_tol
+    let ang2 = w.sleep_ang_tol * w.sleep_ang_tol
     for i in 0..b_len {
         w.uf_parent[i] = i.to_u32()
         w.island_awake[i] = false
         w.island_min_sleep[i] = 1e30f32
+        w.prev_island_woke[i] = false
+        let pid = if w.bodies[i].alive && body_is_dynamic(w.bodies[i].kind) { w.bodies[i].island_id } else { 0xFFFFFFFFu32 }
+        w.prev_island_ids[i] = pid
+    }
+    // Track which previous islands actually contain sleeping members so awake settling islands
+    // still accumulate `sleep_timer` instead of being cleared every frame.
+    for i in 0..b_len {
+        if !w.bodies[i].alive || !body_is_dynamic(w.bodies[i].kind) || !w.bodies[i].is_sleeping { continue }
+        let p_idx = w.prev_island_ids[i].to_u64()
+        if p_idx < b_len {
+            w.island_awake[p_idx] = true
+        }
+    }
+    // Detect any sleeping island that received an impact or external wake so the whole island wakes on the same frame.
+    for i in 0..b_len {
+        if !w.bodies[i].alive || !body_is_dynamic(w.bodies[i].kind) { continue }
+        let pid = w.prev_island_ids[i]
+        let p_idx = pid.to_u64()
+        if p_idx >= b_len || !w.island_awake[p_idx] { continue }
+        let vel_fin = w.bodies[i].vel.is_finite() && w.bodies[i].ang_vel.is_finite()
+        let moving = !vel_fin || w.bodies[i].vel.length_sq() > lin2 || w.bodies[i].ang_vel.length_sq() > ang2
+        if moving || !w.bodies[i].is_sleeping || !w.bodies[p_idx].alive {
+            w.prev_island_woke[p_idx] = true
+        }
+    }
+    for i in 0..b_len {
+        w.island_awake[i] = false
+    }
+    // Preserve previous island grouping for still-sleeping bodies whose internal contacts were skipped.
+    for i in 0..b_len {
+        if !w.bodies[i].alive || !body_is_dynamic(w.bodies[i].kind) || !w.bodies[i].is_sleeping { continue }
+        let pid = w.prev_island_ids[i]
+        let p_idx = pid.to_u64()
+        if p_idx < b_len && !w.prev_island_woke[p_idx] && w.bodies[p_idx].alive
+            && body_is_dynamic(w.bodies[p_idx].kind) && w.bodies[p_idx].is_sleeping
+            && w.prev_island_ids[p_idx] == pid
+        {
+            uf_union_iter(mut w.uf_parent, i.to_u32(), pid)
+        }
     }
     let c_len = std.num.min(contact_count, w.contacts_buf.len())
     for ci in 0..c_len {
@@ -3408,9 +3475,28 @@ priv fn update_sleep_islands(mut w: PhysicsWorld3D, contact_count: u64, dt: f32)
         let ib = c.body_b.id.to_u64()
         if ia < b_len && ib < b_len && w.bodies[ia].alive && w.bodies[ib].alive
             && w.bodies[ia].gen == c.body_a.gen && w.bodies[ib].gen == c.body_b.gen
-            && body_is_dynamic(w.bodies[ia].kind) && body_is_dynamic(w.bodies[ib].kind)
         {
-            uf_union_iter(mut w.uf_parent, ia.to_u32(), ib.to_u32())
+            let a_dyn = body_is_dynamic(w.bodies[ia].kind)
+            let b_dyn = body_is_dynamic(w.bodies[ib].kind)
+            if a_dyn && b_dyn {
+                uf_union_iter(mut w.uf_parent, ia.to_u32(), ib.to_u32())
+            } else if a_dyn && w.bodies[ib].kind == .Kinematic {
+                let k_moving = w.bodies[ib].vel.length_sq() > lin2 || w.bodies[ib].ang_vel.length_sq() > ang2
+                if k_moving || c.penetration > 0.01f32 {
+                    w.bodies[ia].is_sleeping = false
+                    w.bodies[ia].sleep_timer = 0.0f32
+                    let pid = w.prev_island_ids[ia].to_u64()
+                    if pid < b_len { w.prev_island_woke[pid] = true }
+                }
+            } else if b_dyn && w.bodies[ia].kind == .Kinematic {
+                let k_moving = w.bodies[ia].vel.length_sq() > lin2 || w.bodies[ia].ang_vel.length_sq() > ang2
+                if k_moving || c.penetration > 0.01f32 {
+                    w.bodies[ib].is_sleeping = false
+                    w.bodies[ib].sleep_timer = 0.0f32
+                    let pid = w.prev_island_ids[ib].to_u64()
+                    if pid < b_len { w.prev_island_woke[pid] = true }
+                }
+            }
         }
     }
     for ji in 0..w.joints.len() {
@@ -3425,8 +3511,6 @@ priv fn update_sleep_islands(mut w: PhysicsWorld3D, contact_count: u64, dt: f32)
             uf_union_iter(mut w.uf_parent, ia.to_u32(), ib.to_u32())
         }
     }
-    let lin2 = w.sleep_lin_tol * w.sleep_lin_tol
-    let ang2 = w.sleep_ang_tol * w.sleep_ang_tol
     let safe_dt = if std.f32.is_finite(dt) && dt > 0.0f32 { std.f32.clamp(dt, 0.0f32, 0.05f32) } else { 0.0f32 }
     for i in 0..b_len {
         if !w.bodies[i].alive || !body_is_dynamic(w.bodies[i].kind) {
@@ -3436,9 +3520,11 @@ priv fn update_sleep_islands(mut w: PhysicsWorld3D, contact_count: u64, dt: f32)
         let r = uf_find_iter(mut w.uf_parent, i.to_u32())
         w.bodies[i].island_id = r
         let ri = r.to_u64()
+        let p_idx = w.prev_island_ids[i].to_u64()
+        let prev_woke = p_idx < b_len && w.prev_island_woke[p_idx]
         let vel_fin = w.bodies[i].vel.is_finite() && w.bodies[i].ang_vel.is_finite()
         // Inspect velocity on ALL dynamic bodies (even sleeping ones) so impacts wake targets immediately.
-        let moving = !vel_fin || w.bodies[i].vel.length_sq() > lin2 || w.bodies[i].ang_vel.length_sq() > ang2
+        let moving = prev_woke || !vel_fin || w.bodies[i].vel.length_sq() > lin2 || w.bodies[i].ang_vel.length_sq() > ang2
         if !std.f32.is_finite(w.bodies[i].sleep_timer) {
             w.bodies[i].sleep_timer = 0.0f32
         }
@@ -4866,6 +4952,7 @@ priv fn emit_terrain_contacts(
     bodies: [Body3D],
     hulls: [ConvexHullSlot],
     terrain: view TerrainField,
+    skip_sleeping: bool,
     mut out: [Contact3D],
     mut out_n: u64,
 ) -> u32 {
@@ -4880,6 +4967,7 @@ priv fn emit_terrain_contacts(
     for i in 0..bodies.len() {
         if out_n >= max_out { break }
         if !bodies[i].alive || !body_is_dynamic(bodies[i].kind) || bodies[i].is_sensor { continue }
+        if skip_sleeping && bodies[i].is_sleeping { continue }
         let id = Body3DId { id: i.to_u32(), gen: bodies[i].gen }
         let p = bodies[i].pos
         let q = bodies[i].rot
@@ -5183,6 +5271,7 @@ priv fn step_impl(
                 let key = w.sap_pairs[pi]
                 let ia = key >> 32u64
                 let ib = key & 0xFFFFFFFFu64
+                if w.enable_sleep && pair_can_skip_sleeping(w.bodies[ia], w.bodies[ib]) { continue }
                 if pair_blocked_by_joint(w, ia, ib) { continue }
                 emit_pair_contacts(w.bodies, w.hulls, ia, ib, mut w.contacts_buf, mut out_n, mut sensor_n)
             }
@@ -5196,6 +5285,7 @@ priv fn step_impl(
             for ib in (ia + 1u64)..b_len {
                 if out_n >= w.contacts_buf.len() { break }
                 if !w.bodies[ib].alive { continue }
+                if w.enable_sleep && pair_can_skip_sleeping(w.bodies[ia], w.bodies[ib]) { continue }
                 let dyn_ok = body_is_dynamic(w.bodies[ia].kind) || body_is_dynamic(w.bodies[ib].kind)
                 let filt_ok = (w.bodies[ia].layer & w.bodies[ib].mask) != 0u32 && (w.bodies[ib].layer & w.bodies[ia].mask) != 0u32
                 if !dyn_ok || !filt_ok || pair_blocked_by_joint(w, ia, ib) { continue }
@@ -5279,7 +5369,7 @@ pub fn PhysicsWorld3D.step_on_terrain(
     let out_n = 0u64
     let sensor_n = 0u32
     // Emit terrain contacts first so dense body-body/sensor piles never starve ground support (S05).
-    let terr_n = emit_terrain_contacts(w.bodies, w.hulls, terrain, mut w.contacts_buf, mut out_n)
+    let terr_n = emit_terrain_contacts(w.bodies, w.hulls, terrain, w.enable_sleep, mut w.contacts_buf, mut out_n)
     let pair_n = physics3d_sap_pairs(w.bodies, mut w.sap_entries, mut w.sap_pairs)
     if pair_n >= w.sap_pairs.len() {
         let b_len = w.bodies.len()
@@ -5289,6 +5379,7 @@ pub fn PhysicsWorld3D.step_on_terrain(
             for ib in (ia + 1u64)..b_len {
                 if out_n >= w.contacts_buf.len() { break }
                 if !w.bodies[ib].alive { continue }
+                if w.enable_sleep && pair_can_skip_sleeping(w.bodies[ia], w.bodies[ib]) { continue }
                 let dyn_ok = body_is_dynamic(w.bodies[ia].kind) || body_is_dynamic(w.bodies[ib].kind)
                 let filt_ok = (w.bodies[ia].layer & w.bodies[ib].mask) != 0u32 && (w.bodies[ib].layer & w.bodies[ia].mask) != 0u32
                 if !dyn_ok || !filt_ok || pair_blocked_by_joint(w, ia, ib) { continue }
@@ -5301,6 +5392,7 @@ pub fn PhysicsWorld3D.step_on_terrain(
             let key = w.sap_pairs[pi]
             let ia = key >> 32u64
             let ib = key & 0xFFFFFFFFu64
+            if w.enable_sleep && pair_can_skip_sleeping(w.bodies[ia], w.bodies[ib]) { continue }
             if pair_blocked_by_joint(w, ia, ib) { continue }
             emit_pair_contacts(w.bodies, w.hulls, ia, ib, mut w.contacts_buf, mut out_n, mut sensor_n)
         }

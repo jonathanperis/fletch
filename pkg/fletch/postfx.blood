@@ -120,6 +120,12 @@ pub fn PostFxPass.agx(exposure: f32, saturation: f32, gamma: f32, punch: f32) ->
     }
 }
 
+/// Authentic display-ready AgX preset (`saturation = 1.0`, `gamma = 2.2`, `punch = 1.0`).
+/// Outputs exact zero for pure black inputs; use `gamma = 1.0` for linear output.
+pub fn PostFxPass.agx_default(exposure: f32) -> PostFxPass {
+    PostFxPass.agx(exposure, 1.0f32, 2.2f32, 1.0f32)
+}
+
 /// Dual-Kawase 5-tap downsample pass with optional soft-knee HDR bright-pass (`threshold > 0`).
 pub fn PostFxPass.dual_kawase_down(threshold: f32, knee: f32, offset: f32) -> PostFxPass {
     PostFxPass {
@@ -466,6 +472,10 @@ pub fn postfx_wgsl_source(kind: PostFxKind) -> str {
             out.push("  let x4 = x2 * x2;\n")
             out.push("  return x4 * x2 * 15.5 - x4 * x * 40.14 + x4 * 31.96 - x2 * x * 6.868 + x2 * 0.4298 + x * 0.1191 - vec3f(0.00232);\n")
             out.push("}\n")
+            out.push("fn safe_pow3(x: vec3f, e: f32) -> vec3f {\n")
+            out.push("  let cx = max(x, vec3f(0.0));\n")
+            out.push("  return select(vec3f(0.0), pow(max(cx, vec3f(0.00000001)), vec3f(e)), cx > vec3f(0.0));\n")
+            out.push("}\n")
             out.push("fn shade(uv: vec2f, px: vec2f) -> vec4f {\n")
             out.push("  let k = px.x * 0.0;\n")
             out.push("  let src = sample_tex(uv);\n")
@@ -480,11 +490,12 @@ pub fn postfx_wgsl_source(kind: PostFxKind) -> str {
             out.push("    sig.r * 1.19687901 - sig.g * 0.09802088 - sig.b * 0.09902974,\n")
             out.push("    -sig.r * 0.05289685 + sig.g * 1.15190313 - sig.b * 0.09896118,\n")
             out.push("    -sig.r * 0.05297164 - sig.g * 0.09804345 + sig.b * 1.15107367);\n")
-            out.push("  let pun = pow(max(outs, vec3f(0.00001)), vec3f(params.p3));\n")
+            out.push("  let lin = safe_pow3(outs, 2.2);\n")
+            out.push("  let pun = safe_pow3(lin, params.p3);\n")
             out.push("  let lum = pun.r * 0.2126 + pun.g * 0.7152 + pun.b * 0.0722;\n")
             out.push("  let sat = clamp(mix(vec3f(lum), pun, params.p1) * params.tint, vec3f(0.0), vec3f(1.0));\n")
             out.push("  let inv_g = 1.0 / max(params.p2, 0.1);\n")
-            out.push("  let mapped = clamp(pow(max(sat, vec3f(0.00001)), vec3f(inv_g)) + vec3f(k), vec3f(0.0), vec3f(1.0));\n")
+            out.push("  let mapped = clamp(safe_pow3(sat, inv_g) + vec3f(k), vec3f(0.0), vec3f(1.0));\n")
             out.push("  return vec4f(mapped, src.a);\n")
             out.push("}\n")
         }
@@ -712,6 +723,10 @@ priv fn agx_poly_scalar(x: f32) -> f32 {
     x4 * x2 * 15.5f32 - x4 * x * 40.14f32 + x4 * 31.96f32 - x2 * x * 6.868f32 + x2 * 0.4298f32 + x * 0.1191f32 - 0.00232f32
 }
 
+priv fn safe_pow_scalar(x: f32, e: f32) -> f32 {
+    if x <= 0.0f32 { 0.0f32 } else { std.f32.pow(x, e) }
+}
+
 priv fn agx_tonemap_rgb(
     r: f32, g: f32, b: f32,
     exposure: f32, saturation: f32, gamma: f32, punch: f32,
@@ -732,18 +747,22 @@ priv fn agx_tonemap_rgb(
     let or = sr * 1.19687901f32 - sg * 0.09802088f32 - sb * 0.09902974f32
     let og = -sr * 0.05289685f32 + sg * 1.15190313f32 - sb * 0.09896118f32
     let ob = -sr * 0.05297164f32 - sg * 0.09804345f32 + sb * 1.15107367f32
-    let pr = std.f32.pow(std.f32.max(or, 0.00001f32), punch)
-    let pg = std.f32.pow(std.f32.max(og, 0.00001f32), punch)
-    let pb = std.f32.pow(std.f32.max(ob, 0.00001f32), punch)
+    // agx_poly outputs display-encoded [0, 1]; linearize before look punch/saturation and final gamma.
+    let lin_r = safe_pow_scalar(or, 2.2f32)
+    let lin_g = safe_pow_scalar(og, 2.2f32)
+    let lin_b = safe_pow_scalar(ob, 2.2f32)
+    let pr = safe_pow_scalar(lin_r, punch)
+    let pg = safe_pow_scalar(lin_g, punch)
+    let pb = safe_pow_scalar(lin_b, punch)
     let lum = pr * 0.2126f32 + pg * 0.7152f32 + pb * 0.0722f32
     let cr = std.f32.clamp((lum + (pr - lum) * saturation) * tr, 0.0f32, 1.0f32)
     let cg = std.f32.clamp((lum + (pg - lum) * saturation) * tg, 0.0f32, 1.0f32)
     let cb = std.f32.clamp((lum + (pb - lum) * saturation) * tb, 0.0f32, 1.0f32)
     let inv_g = 1.0f32 / std.f32.max(gamma, 0.1f32)
     (
-        std.f32.clamp(std.f32.pow(std.f32.max(cr, 0.00001f32), inv_g), 0.0f32, 1.0f32),
-        std.f32.clamp(std.f32.pow(std.f32.max(cg, 0.00001f32), inv_g), 0.0f32, 1.0f32),
-        std.f32.clamp(std.f32.pow(std.f32.max(cb, 0.00001f32), inv_g), 0.0f32, 1.0f32),
+        std.f32.clamp(safe_pow_scalar(cr, inv_g), 0.0f32, 1.0f32),
+        std.f32.clamp(safe_pow_scalar(cg, inv_g), 0.0f32, 1.0f32),
+        std.f32.clamp(safe_pow_scalar(cb, inv_g), 0.0f32, 1.0f32),
     )
 }
 

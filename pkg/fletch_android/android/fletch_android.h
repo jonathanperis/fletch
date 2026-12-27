@@ -373,5 +373,6 @@ int32_t fletch_android_handle_input_event(uint64_t handle, const struct AInputEv
 #ifdef __cplusplus
 }
 #endif
+void fletch_android_set_env_map_3d(uint64_t handle, uint32_t slot, uint32_t gen);
 
 #endif // FLETCH_ANDROID_H

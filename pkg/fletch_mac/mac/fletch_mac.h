@@ -508,6 +508,8 @@ int32_t fletch_mac_mesh_update(
     const uint32_t *indices,
     size_t index_count
 );
+void fletch_mac_set_env_map_3d(uint64_t handle, uint32_t slot, uint32_t gen);
+uint32_t fletch_mac_last_frame_encoder_count(uint64_t handle);
 
 #ifdef __cplusplus
 }
