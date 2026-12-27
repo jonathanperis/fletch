@@ -1,0 +1,422 @@
+namespace fletch
+
+// Pure-Blood 4-wide SIMD QuadBvh3D (`caps: []`, zero alloc per rebuild/query once pre-sized).
+// Packs up to 4 child AABBs per node in SoA layout for simultaneous `std.simd.f32x4` slab testing.
+
+pub const QUAD_BVH_NONE: u32 = 0xFFFFFFFFu32
+pub const QUAD_BVH_LEAF_BIT: u32 = 0x80000000u32
+priv const QUAD_BVH_SLOT_MASK: u32 = 0x7FFFFFFFu32
+priv const QUAD_BVH_STACK_CAP: u64 = 128u64
+
+/// 4-wide SoA BVH node (112 B). Empty lanes store `min = +1e30`, `max = -1e30`, `child = QUAD_BVH_NONE`.
+/// Leaf lanes set bit 31 (`QUAD_BVH_LEAF_BIT`) and store the item slot in the low 31 bits.
+pub struct QuadBvhNode3D {
+    pub min_x: [f32; 4]
+    pub max_x: [f32; 4]
+    pub min_y: [f32; 4]
+    pub max_y: [f32; 4]
+    pub min_z: [f32; 4]
+    pub max_z: [f32; 4]
+    pub child: [u32; 4]
+}
+
+pub fn QuadBvhNode3D.empty() -> QuadBvhNode3D {
+    QuadBvhNode3D {
+        min_x: [1e30f32; 4],
+        max_x: [-1e30f32; 4],
+        min_y: [1e30f32; 4],
+        max_y: [-1e30f32; 4],
+        min_z: [1e30f32; 4],
+        max_z: [-1e30f32; 4],
+        child: [QUAD_BVH_NONE; 4],
+    }
+}
+
+/// Input AABB entry stored inside `QuadBvh3D.items`.
+@derive(Copy)
+pub struct QuadBvhItem3D {
+    pub min_x: f32
+    pub min_y: f32
+    pub min_z: f32
+    pub max_x: f32
+    pub max_y: f32
+    pub max_z: f32
+    pub slot: u32
+}
+
+/// Pre-allocated 4-wide SIMD BVH rebuilt iteratively with zero heap allocations inside capacity.
+pub struct QuadBvh3D {
+    pub nodes: Vec<QuadBvhNode3D>
+    pub items: Vec<QuadBvhItem3D>
+    pub root: u32
+    pub leaf_count: u64
+}
+
+pub fn QuadBvh3D.new(max_items: u64) -> QuadBvh3D {
+    let cap = std.num.max(max_items, 16u64)
+    // Worst-case internal node count for 4-way split with `<= 4` leaves is at most `cap` (with room to spare).
+    QuadBvh3D {
+        nodes: Vec.with_capacity(cap),
+        items: Vec.with_capacity(cap),
+        root: QUAD_BVH_NONE,
+        leaf_count: 0u64,
+    }
+}
+
+pub fn QuadBvh3D.clear(mut tree: QuadBvh3D) {
+    tree.nodes.clear()
+    tree.items.clear()
+    tree.root = QUAD_BVH_NONE
+    tree.leaf_count = 0u64
+}
+
+priv fn quad_item_center(it: QuadBvhItem3D, axis: u32) -> f32 {
+    match axis {
+        0u32 => (it.min_x + it.max_x) * 0.5f32,
+        1u32 => (it.min_y + it.max_y) * 0.5f32,
+        _ => (it.min_z + it.max_z) * 0.5f32,
+    }
+}
+
+priv fn quad_range_bounds(items: [QuadBvhItem3D], s: u64, e: u64) -> (f32, f32, f32, f32, f32, f32, u32) {
+    let n = items.len()
+    if s >= e || s >= n {
+        return (1e30f32, 1e30f32, 1e30f32, -1e30f32, -1e30f32, -1e30f32, 0u32)
+    }
+    let first = items[s]
+    let mnx = first.min_x
+    let mny = first.min_y
+    let mnz = first.min_z
+    let mxx = first.max_x
+    let mxy = first.max_y
+    let mxz = first.max_z
+    let cx0 = (first.min_x + first.max_x) * 0.5f32
+    let cy0 = (first.min_y + first.max_y) * 0.5f32
+    let cz0 = (first.min_z + first.max_z) * 0.5f32
+    let cnx = cx0
+    let cny = cy0
+    let cnz = cz0
+    let cxx = cx0
+    let cxy = cy0
+    let cxz = cz0
+    let lim = if e < n { e } else { n }
+    for k in (s + 1u64)..lim {
+        let it = items[k]
+        if it.min_x < mnx { mnx = it.min_x }
+        if it.min_y < mny { mny = it.min_y }
+        if it.min_z < mnz { mnz = it.min_z }
+        if it.max_x > mxx { mxx = it.max_x }
+        if it.max_y > mxy { mxy = it.max_y }
+        if it.max_z > mxz { mxz = it.max_z }
+        let cx = (it.min_x + it.max_x) * 0.5f32
+        let cy = (it.min_y + it.max_y) * 0.5f32
+        let cz = (it.min_z + it.max_z) * 0.5f32
+        if cx < cnx { cnx = cx }
+        if cy < cny { cny = cy }
+        if cz < cnz { cnz = cz }
+        if cx > cxx { cxx = cx }
+        if cy > cxy { cxy = cy }
+        if cz > cxz { cxz = cz }
+    }
+    let ex = cxx - cnx
+    let ey = cxy - cny
+    let ez = cxz - cnz
+    let axis = if ex >= ey && ex >= ez { 0u32 } else if ey >= ez { 1u32 } else { 2u32 }
+    (mnx, mny, mnz, mxx, mxy, mxz, axis)
+}
+
+priv fn quad_partition_range(mut items: [QuadBvhItem3D], s: u64, e: u64, axis: u32) -> u64 {
+    let cnt = e - s
+    if cnt <= 1u64 { return s }
+    let fallback = s + cnt / 2u64
+    let n = items.len()
+    if e > n { return fallback }
+    let cmin = quad_item_center(items[s], axis)
+    let cmax = cmin
+    for k in (s + 1u64)..e {
+        let c = quad_item_center(items[k], axis)
+        if c < cmin { cmin = c }
+        if c > cmax { cmax = c }
+    }
+    let mid_val = (cmin + cmax) * 0.5f32
+    if !std.f32.is_finite(mid_val) || cmax <= cmin {
+        return fallback
+    }
+    let li = s
+    let ri = e
+    while li < ri {
+        if quad_item_center(items[li], axis) < mid_val {
+            li = li + 1u64
+        } else {
+            ri = ri - 1u64
+            let tmp = items[li]
+            items[li] = items[ri]
+            items[ri] = tmp
+        }
+    }
+    if li > s && li < e { li } else { fallback }
+}
+
+/// Rebuilds `tree` top-down as a balanced 4-wide BVH over `tree.items` (`0` heap allocs inside capacity).
+pub fn QuadBvh3D.rebuild_from_items(mut tree: QuadBvh3D) {
+    tree.nodes.clear()
+    let n = tree.items.len()
+    if n == 0u64 {
+        tree.root = QUAD_BVH_NONE
+        tree.leaf_count = 0u64
+        return
+    }
+    tree.nodes.push(QuadBvhNode3D.empty())
+    let st_node: [u32; 128] = [0u32; 128]
+    let st_s: [u32; 128] = [0u32; 128]
+    let st_e: [u32; 128] = [0u32; 128]
+    st_node[0u64] = 0u32
+    st_s[0u64] = 0u32
+    st_e[0u64] = n.to_u32()
+    let sp = 1u64
+    while sp > 0u64 {
+        sp = sp - 1u64
+        let ni = st_node[sp].to_u64()
+        let s = st_s[sp].to_u64()
+        let e = st_e[sp].to_u64()
+        if ni >= tree.nodes.len() || s >= e || e > n { continue }
+        let cnt = e - s
+        let node = QuadBvhNode3D.empty()
+        if cnt <= 4u64 {
+            for k in 0..cnt {
+                let it = tree.items[s + k]
+                node.min_x[k] = it.min_x
+                node.max_x[k] = it.max_x
+                node.min_y[k] = it.min_y
+                node.max_y[k] = it.max_y
+                node.min_z[k] = it.min_z
+                node.max_z[k] = it.max_z
+                node.child[k] = QUAD_BVH_LEAF_BIT | (it.slot & QUAD_BVH_SLOT_MASK)
+            }
+            tree.nodes[ni] = node
+            continue
+        }
+        // Split [s..e) into 2 halves, then split each half into up to 4 non-empty child ranges.
+        let (_, _, _, _, _, _, ax0) = quad_range_bounds(tree.items, s, e)
+        let m1 = quad_partition_range(mut tree.items, s, e, ax0)
+        let (_, _, _, _, _, _, ax_l) = quad_range_bounds(tree.items, s, m1)
+        let ml = if m1 - s > 1u64 { quad_partition_range(mut tree.items, s, m1, ax_l) } else { s }
+        let (_, _, _, _, _, _, ax_r) = quad_range_bounds(tree.items, m1, e)
+        let mr = if e - m1 > 1u64 { quad_partition_range(mut tree.items, m1, e, ax_r) } else { m1 }
+
+        let gs: [u64; 4] = [0u64; 4]
+        let ge: [u64; 4] = [0u64; 4]
+        let gn = 0u64
+        if ml > s { gs[gn] = s; ge[gn] = ml; gn = gn + 1u64 }
+        if m1 > ml { gs[gn] = ml; ge[gn] = m1; gn = gn + 1u64 }
+        if mr > m1 { gs[gn] = m1; ge[gn] = mr; gn = gn + 1u64 }
+        if e > mr { gs[gn] = mr; ge[gn] = e; gn = gn + 1u64 }
+
+        // Sort child order descending by size so largest pushes first and stack depth stays <= 32.
+        let ord: [u64; 4] = [0u64, 1u64, 2u64, 3u64]
+        let ci = 0u64
+        while ci < gn {
+            let cj = ci + 1u64
+            while cj < gn {
+                let sz_i = ge[ord[ci]] - gs[ord[ci]]
+                let sz_j = ge[ord[cj]] - gs[ord[cj]]
+                if sz_j > sz_i {
+                    let tmp = ord[ci]
+                    ord[ci] = ord[cj]
+                    ord[cj] = tmp
+                }
+                cj = cj + 1u64
+            }
+            ci = ci + 1u64
+        }
+
+        for lane in 0..gn {
+            let gi = ord[lane]
+            let cs = gs[gi]
+            let ce = ge[gi]
+            let c_cnt = ce - cs
+            if c_cnt == 1u64 {
+                let it = tree.items[cs]
+                node.min_x[lane] = it.min_x
+                node.max_x[lane] = it.max_x
+                node.min_y[lane] = it.min_y
+                node.max_y[lane] = it.max_y
+                node.min_z[lane] = it.min_z
+                node.max_z[lane] = it.max_z
+                node.child[lane] = QUAD_BVH_LEAF_BIT | (it.slot & QUAD_BVH_SLOT_MASK)
+            } else {
+                let (bmnx, bmny, bmnz, bmxx, bmxy, bmxz, _) = quad_range_bounds(tree.items, cs, ce)
+                let child_idx = tree.nodes.len().to_u32()
+                tree.nodes.push(QuadBvhNode3D.empty())
+                node.min_x[lane] = bmnx
+                node.max_x[lane] = bmxx
+                node.min_y[lane] = bmny
+                node.max_y[lane] = bmxy
+                node.min_z[lane] = bmnz
+                node.max_z[lane] = bmxz
+                node.child[lane] = child_idx
+                if sp < QUAD_BVH_STACK_CAP {
+                    st_node[sp] = child_idx
+                    st_s[sp] = cs.to_u32()
+                    st_e[sp] = ce.to_u32()
+                    sp = sp + 1u64
+                }
+            }
+        }
+        tree.nodes[ni] = node
+    }
+    tree.root = 0u32
+    tree.leaf_count = n
+}
+
+/// 4-wide SIMD AABB query against `QuadBvh3D` (`0 checked` proved kernel #68).
+/// Writes overlapping leaf slot indices into `out_slots` and returns candidate count (capped at `out_slots.len()`).
+pub fn quad_bvh3d_query_aabb(
+    nodes: [QuadBvhNode3D],
+    root: u32,
+    qmin: math.Vec3,
+    qmax: math.Vec3,
+    mut out_slots: [u32],
+) -> u64 {
+    let n_len = nodes.len()
+    let out_cap = out_slots.len()
+    if n_len == 0u64 || out_cap == 0u64 || root == QUAD_BVH_NONE || root.to_u64() >= n_len {
+        return 0u64
+    }
+    if !qmin.is_finite() || !qmax.is_finite() || qmin.x > qmax.x || qmin.y > qmax.y || qmin.z > qmax.z {
+        return 0u64
+    }
+    let qmnx = std.simd.f32x4.splat(qmin.x)
+    let qmxx = std.simd.f32x4.splat(qmax.x)
+    let qmny = std.simd.f32x4.splat(qmin.y)
+    let qmxy = std.simd.f32x4.splat(qmax.y)
+    let qmnz = std.simd.f32x4.splat(qmin.z)
+    let qmxz = std.simd.f32x4.splat(qmax.z)
+    let stack: [u32; 128] = [0u32; 128]
+    stack[0u64] = root
+    let sp: u64 = 1u64
+    let out_n: u64 = 0u64
+    while sp > 0u64 && sp <= QUAD_BVH_STACK_CAP && out_n < out_cap {
+        sp = sp - 1u64
+        let ni = stack[sp].to_u64()
+        if ni >= n_len { continue }
+        let nd = nodes[ni]
+        let mnx = std.simd.f32x4.from_array(nd.min_x)
+        let mxx = std.simd.f32x4.from_array(nd.max_x)
+        let mny = std.simd.f32x4.from_array(nd.min_y)
+        let mxy = std.simd.f32x4.from_array(nd.max_y)
+        let mnz = std.simd.f32x4.from_array(nd.min_z)
+        let mxz = std.simd.f32x4.from_array(nd.max_z)
+        let hit_m = (mnx <= qmxx) & (mxx >= qmnx) & (mny <= qmxy) & (mxy >= qmny) & (mnz <= qmxz) & (mxz >= qmnz)
+        let mask = std.simd.boolx4.bitmask(hit_m)
+        if mask == 0u32 { continue }
+        for k in 0..4u64 {
+            if ((mask >> k.to_u32()) & 1u32) == 0u32 { continue }
+            let ch = nd.child[k]
+            if ch == QUAD_BVH_NONE { continue }
+            if (ch & QUAD_BVH_LEAF_BIT) != 0u32 {
+                if out_n < out_cap {
+                    out_slots[out_n] = ch & QUAD_BVH_SLOT_MASK
+                    out_n = out_n + 1u64
+                }
+            } else if ch.to_u64() < n_len && sp < QUAD_BVH_STACK_CAP {
+                stack[sp] = ch
+                sp = sp + 1u64
+            }
+        }
+    }
+    out_n
+}
+
+/// 4-wide SIMD ray-slab query against `QuadBvh3D` (`0 checked` proved kernel #69).
+/// Writes candidate leaf slot indices intersecting `[0, max_t]` into `out_slots` and returns candidate count.
+pub fn quad_bvh3d_query_ray(
+    nodes: [QuadBvhNode3D],
+    root: u32,
+    origin: math.Vec3,
+    dir: math.Vec3,
+    max_t: f32,
+    mut out_slots: [u32],
+) -> u64 {
+    let n_len = nodes.len()
+    let out_cap = out_slots.len()
+    if n_len == 0u64 || out_cap == 0u64 || root == QUAD_BVH_NONE || root.to_u64() >= n_len {
+        return 0u64
+    }
+    if !origin.is_finite() || !dir.is_finite() || !std.f32.is_finite(max_t) || max_t <= 0.0f32 {
+        return 0u64
+    }
+    let zx = std.f32.abs(dir.x) < 1e-20f32
+    let zy = std.f32.abs(dir.y) < 1e-20f32
+    let zz = std.f32.abs(dir.z) < 1e-20f32
+    if zx && zy && zz { return 0u64 }
+    let ox_v = std.simd.f32x4.splat(origin.x)
+    let oy_v = std.simd.f32x4.splat(origin.y)
+    let oz_v = std.simd.f32x4.splat(origin.z)
+    let inv_dx_s = if zx { 0.0f32 } else { 1.0f32 / dir.x }
+    let inv_dy_s = if zy { 0.0f32 } else { 1.0f32 / dir.y }
+    let inv_dz_s = if zz { 0.0f32 } else { 1.0f32 / dir.z }
+    let idx_v = std.simd.f32x4.splat(inv_dx_s)
+    let idy_v = std.simd.f32x4.splat(inv_dy_s)
+    let idz_v = std.simd.f32x4.splat(inv_dz_s)
+    let zero_v = std.simd.f32x4.splat(0.0f32)
+    let max_t_v = std.simd.f32x4.splat(max_t)
+    let all_true = std.simd.boolx4.splat(true)
+
+    let stack: [u32; 128] = [0u32; 128]
+    stack[0u64] = root
+    let sp: u64 = 1u64
+    let out_n: u64 = 0u64
+    while sp > 0u64 && sp <= QUAD_BVH_STACK_CAP && out_n < out_cap {
+        sp = sp - 1u64
+        let ni = stack[sp].to_u64()
+        if ni >= n_len { continue }
+        let nd = nodes[ni]
+        let mnx = std.simd.f32x4.from_array(nd.min_x)
+        let mxx = std.simd.f32x4.from_array(nd.max_x)
+        let mny = std.simd.f32x4.from_array(nd.min_y)
+        let mxy = std.simd.f32x4.from_array(nd.max_y)
+        let mnz = std.simd.f32x4.from_array(nd.min_z)
+        let mxz = std.simd.f32x4.from_array(nd.max_z)
+
+        let tx0 = std.simd.f32x4.mul(std.simd.f32x4.sub(mnx, ox_v), idx_v)
+        let tx1 = std.simd.f32x4.mul(std.simd.f32x4.sub(mxx, ox_v), idx_v)
+        let tmin_x = if zx { zero_v } else { std.simd.f32x4.min(tx0, tx1) }
+        let tmax_x = if zx { max_t_v } else { std.simd.f32x4.max(tx0, tx1) }
+        let ok_x = if zx { (ox_v >= mnx) & (ox_v <= mxx) } else { all_true }
+
+        let ty0 = std.simd.f32x4.mul(std.simd.f32x4.sub(mny, oy_v), idy_v)
+        let ty1 = std.simd.f32x4.mul(std.simd.f32x4.sub(mxy, oy_v), idy_v)
+        let tmin_y = if zy { zero_v } else { std.simd.f32x4.min(ty0, ty1) }
+        let tmax_y = if zy { max_t_v } else { std.simd.f32x4.max(ty0, ty1) }
+        let ok_y = if zy { (oy_v >= mny) & (oy_v <= mxy) } else { all_true }
+
+        let tz0 = std.simd.f32x4.mul(std.simd.f32x4.sub(mnz, oz_v), idz_v)
+        let tz1 = std.simd.f32x4.mul(std.simd.f32x4.sub(mxz, oz_v), idz_v)
+        let tmin_z = if zz { zero_v } else { std.simd.f32x4.min(tz0, tz1) }
+        let tmax_z = if zz { max_t_v } else { std.simd.f32x4.max(tz0, tz1) }
+        let ok_z = if zz { (oz_v >= mnz) & (oz_v <= mxz) } else { all_true }
+
+        let tmin = std.simd.f32x4.max(std.simd.f32x4.max(tmin_x, tmin_y), std.simd.f32x4.max(tmin_z, zero_v))
+        let tmax = std.simd.f32x4.min(std.simd.f32x4.min(tmax_x, tmax_y), std.simd.f32x4.min(tmax_z, max_t_v))
+        let non_empty = (mnx <= mxx) & (mny <= mxy) & (mnz <= mxz)
+        let hit_m = non_empty & ok_x & ok_y & ok_z & (tmax >= tmin)
+        let mask = std.simd.boolx4.bitmask(hit_m)
+        if mask == 0u32 { continue }
+        for k in 0..4u64 {
+            if ((mask >> k.to_u32()) & 1u32) == 0u32 { continue }
+            let ch = nd.child[k]
+            if ch == QUAD_BVH_NONE { continue }
+            if (ch & QUAD_BVH_LEAF_BIT) != 0u32 {
+                if out_n < out_cap {
+                    out_slots[out_n] = ch & QUAD_BVH_SLOT_MASK
+                    out_n = out_n + 1u64
+                }
+            } else if ch.to_u64() < n_len && sp < QUAD_BVH_STACK_CAP {
+                stack[sp] = ch
+                sp = sp + 1u64
+            }
+        }
+    }
+    out_n
+}

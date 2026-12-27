@@ -224,6 +224,36 @@ priv fn bvh_slab_axis(orig: f32, dir: f32, bmin: f32, bmax: f32, tmin: f32, tmax
     (ntmax >= ntmin, ntmin, ntmax)
 }
 
+priv fn bvh_slab_axis_pre(orig: f64, is_zero: bool, inv_d: f64, bmin: f32, bmax: f32, tmin: f32, tmax: f32) -> (bool, f32, f32) {
+    if is_zero {
+        if orig < bmin.to_f64() || orig > bmax.to_f64() { return (false, tmin, tmax) }
+        return (true, tmin, tmax)
+    }
+    let t0 = (bmin.to_f64() - orig) * inv_d
+    let t1 = (bmax.to_f64() - orig) * inv_d
+    let lo = if t0 < t1 { t0 } else { t1 }
+    let hi = if t0 > t1 { t0 } else { t1 }
+    let ntmin = if tmin.to_f64() > lo { tmin } else { lo.to_f32() }
+    let ntmax = if tmax.to_f64() < hi { tmax } else { hi.to_f32() }
+    (ntmax >= ntmin, ntmin, ntmax)
+}
+
+priv fn bvh_ray_aabb_pre(
+    ox: f64, oy: f64, oz: f64,
+    zx: bool, zy: bool, zz: bool,
+    idx: f64, idy: f64, idz: f64,
+    box: math.Aabb,
+    max_dist: f32,
+) -> (bool, f32) {
+    let sx = bvh_slab_axis_pre(ox, zx, idx, box.min.x, box.max.x, 0.0f32, max_dist)
+    if !sx.0 { return (false, 0.0f32) }
+    let sy = bvh_slab_axis_pre(oy, zy, idy, box.min.y, box.max.y, sx.1, sx.2)
+    if !sy.0 { return (false, 0.0f32) }
+    let sz = bvh_slab_axis_pre(oz, zz, idz, box.min.z, box.max.z, sy.1, sy.2)
+    if !sz.0 { return (false, 0.0f32) }
+    (std.f32.is_finite(sz.1), sz.1)
+}
+
 priv fn bvh_ray_aabb(ray: math.Ray, box: math.Aabb, max_dist: f32) -> (bool, f32) {
     let sx = bvh_slab_axis(ray.origin.x, ray.dir.x, box.min.x, box.max.x, 0.0f32, max_dist)
     if !sx.0 { return (false, 0.0f32) }
@@ -313,7 +343,16 @@ pub fn Bvh3D.raycast(bvh: view Bvh3D, ray: math.Ray, max_dist: f32) -> BvhHit {
     let tris: [u32] = bvh.tri_indices
     let idxs: [u32] = bvh.indices
     let pos: [math.Vec3] = bvh.positions
-    let root_hit = bvh_ray_aabb(ray, nodes[0u64].bounds, max_dist)
+    let ox = ray.origin.x.to_f64()
+    let oy = ray.origin.y.to_f64()
+    let oz = ray.origin.z.to_f64()
+    let zx = ray.dir.x == 0.0f32
+    let zy = ray.dir.y == 0.0f32
+    let zz = ray.dir.z == 0.0f32
+    let inv_dx = if zx { 0.0 } else { 1.0 / ray.dir.x.to_f64() }
+    let inv_dy = if zy { 0.0 } else { 1.0 / ray.dir.y.to_f64() }
+    let inv_dz = if zz { 0.0 } else { 1.0 / ray.dir.z.to_f64() }
+    let root_hit = bvh_ray_aabb_pre(ox, oy, oz, zx, zy, zz, inv_dx, inv_dy, inv_dz, nodes[0u64].bounds, max_dist)
     if !root_hit.0 { return BvhHit.MISS }
 
     let stack: [u32; 64] = [0u32; 64]
@@ -331,7 +370,7 @@ pub fn Bvh3D.raycast(bvh: view Bvh3D, ray: math.Ray, max_dist: f32) -> BvhHit {
         let ni = stack[sp].to_u64()
         if ni >= nodes.len() { continue }
         let node = nodes[ni]
-        let box_hit = bvh_ray_aabb(ray, node.bounds, best_t)
+        let box_hit = bvh_ray_aabb_pre(ox, oy, oz, zx, zy, zz, inv_dx, inv_dy, inv_dz, node.bounds, best_t)
         if !box_hit.0 { continue }
 
         if node.tri_count > 0u32 {
@@ -361,8 +400,8 @@ pub fn Bvh3D.raycast(bvh: view Bvh3D, ray: math.Ray, max_dist: f32) -> BvhHit {
         } else {
             let li = ni + 1u64
             let ri = node.first_or_right.to_u64()
-            let lh = if li < nodes.len() { bvh_ray_aabb(ray, nodes[li].bounds, best_t) } else { (false, 0.0f32) }
-            let rh = if ri > ni && ri < nodes.len() { bvh_ray_aabb(ray, nodes[ri].bounds, best_t) } else { (false, 0.0f32) }
+            let lh = if li < nodes.len() { bvh_ray_aabb_pre(ox, oy, oz, zx, zy, zz, inv_dx, inv_dy, inv_dz, nodes[li].bounds, best_t) } else { (false, 0.0f32) }
+            let rh = if ri > ni && ri < nodes.len() { bvh_ray_aabb_pre(ox, oy, oz, zx, zy, zz, inv_dx, inv_dy, inv_dz, nodes[ri].bounds, best_t) } else { (false, 0.0f32) }
             if lh.0 && rh.0 {
                 // Push farther child first so nearer child is popped and pruned earlier.
                 if lh.1 <= rh.1 {
@@ -399,7 +438,16 @@ priv fn bvh_raycast_min_t(bvh: view Bvh3D, ray: math.Ray, min_t: f64, max_dist: 
     let tris: [u32] = bvh.tri_indices
     let idxs: [u32] = bvh.indices
     let pos: [math.Vec3] = bvh.positions
-    let root_hit = bvh_ray_aabb(ray, nodes[0u64].bounds, max_dist)
+    let ox = ray.origin.x.to_f64()
+    let oy = ray.origin.y.to_f64()
+    let oz = ray.origin.z.to_f64()
+    let zx = ray.dir.x == 0.0f32
+    let zy = ray.dir.y == 0.0f32
+    let zz = ray.dir.z == 0.0f32
+    let inv_dx = if zx { 0.0 } else { 1.0 / ray.dir.x.to_f64() }
+    let inv_dy = if zy { 0.0 } else { 1.0 / ray.dir.y.to_f64() }
+    let inv_dz = if zz { 0.0 } else { 1.0 / ray.dir.z.to_f64() }
+    let root_hit = bvh_ray_aabb_pre(ox, oy, oz, zx, zy, zz, inv_dx, inv_dy, inv_dz, nodes[0u64].bounds, max_dist)
     if !root_hit.0 { return BvhHit.MISS }
     let stack: [u32; 64] = [0u32; 64]
     let sp: u64 = 1u64
@@ -415,7 +463,7 @@ priv fn bvh_raycast_min_t(bvh: view Bvh3D, ray: math.Ray, min_t: f64, max_dist: 
         let ni = stack[sp].to_u64()
         if ni >= nodes.len() { continue }
         let node = nodes[ni]
-        let box_hit = bvh_ray_aabb(ray, node.bounds, best_t)
+        let box_hit = bvh_ray_aabb_pre(ox, oy, oz, zx, zy, zz, inv_dx, inv_dy, inv_dz, node.bounds, best_t)
         if !box_hit.0 { continue }
         if node.tri_count > 0u32 {
             let start = node.first_or_right.to_u64()
@@ -444,8 +492,8 @@ priv fn bvh_raycast_min_t(bvh: view Bvh3D, ray: math.Ray, min_t: f64, max_dist: 
         } else {
             let li = ni + 1u64
             let ri = node.first_or_right.to_u64()
-            let lh = if li < nodes.len() { bvh_ray_aabb(ray, nodes[li].bounds, best_t) } else { (false, 0.0f32) }
-            let rh = if ri > ni && ri < nodes.len() { bvh_ray_aabb(ray, nodes[ri].bounds, best_t) } else { (false, 0.0f32) }
+            let lh = if li < nodes.len() { bvh_ray_aabb_pre(ox, oy, oz, zx, zy, zz, inv_dx, inv_dy, inv_dz, nodes[li].bounds, best_t) } else { (false, 0.0f32) }
+            let rh = if ri > ni && ri < nodes.len() { bvh_ray_aabb_pre(ox, oy, oz, zx, zy, zz, inv_dx, inv_dy, inv_dz, nodes[ri].bounds, best_t) } else { (false, 0.0f32) }
             if lh.0 && rh.0 {
                 if lh.1 <= rh.1 {
                     if sp < BVH_STACK_CAP { stack[sp] = ri.to_u32(); sp += 1u64 }

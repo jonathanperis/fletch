@@ -583,7 +583,7 @@ priv fn emit_body_vs_world_prim_3d(
         },
         (.Box { half_extents: heb }, .ConvexHull { hull: hw }) => {
             if col_hull_valid(cw_hulls, hw) {
-                let c = gjk_collide_box_hull(bp, bq, heb, cw_hulls[hw.id.to_u64()].hull, wp, wq)
+                let c = gjk_collide_box_hull_sat_reject(bp, bq, heb, cw_hulls[hw.id.to_u64()].hull, wp, wq)
                 if c.hit {
                     let ch = GjkContact3D { hit: true, normal: c.normal.neg(), point_a: c.point_b, point_b: c.point_a, point: c.point, penetration: c.penetration }
                     emit_hull_box_manifold_into(cw_hulls[hw.id.to_u64()].hull, wp, wq, bp, bq, heb, ch, Body3DId.NONE, b_id, false, false, mut tmp, mut tmp_n)
@@ -641,7 +641,7 @@ priv fn emit_body_vs_world_prim_3d(
         (.ConvexHull { hull: hb }, .Box { half_extents: hew }) => {
             let hbi = lookup_hull_idx(pw_hulls, hb)
             if hbi < pw_hulls.len() {
-                let c = gjk_collide_box_hull(wp, wq, hew, pw_hulls[hbi].hull, bp, bq)
+                let c = gjk_collide_box_hull_sat_reject(wp, wq, hew, pw_hulls[hbi].hull, bp, bq)
                 if c.hit {
                     let ch = GjkContact3D { hit: true, normal: c.normal.neg(), point_a: c.point_b, point_b: c.point_a, point: c.point, penetration: c.penetration }
                     emit_hull_box_manifold_into(pw_hulls[hbi].hull, bp, bq, wp, wq, hew, ch, Body3DId.NONE, b_id, true, false, mut tmp, mut tmp_n)
@@ -665,7 +665,7 @@ priv fn emit_body_vs_world_prim_3d(
         (.ConvexHull { hull: hb }, .ConvexHull { hull: hw }) => {
             let hbi = lookup_hull_idx(pw_hulls, hb)
             if hbi < pw_hulls.len() && col_hull_valid(cw_hulls, hw) {
-                let c = gjk_collide_hulls(cw_hulls[hw.id.to_u64()].hull, wp, wq, pw_hulls[hbi].hull, bp, bq)
+                let c = gjk_collide_hulls_sat_reject(cw_hulls[hw.id.to_u64()].hull, wp, wq, pw_hulls[hbi].hull, bp, bq)
                 if c.hit {
                     emit_hull_hull_manifold_into(cw_hulls[hw.id.to_u64()].hull, wp, wq, pw_hulls[hbi].hull, bp, bq, c, Body3DId.NONE, b_id, false, mut tmp, mut tmp_n)
                     for k in 0..tmp_n {
@@ -1369,37 +1369,7 @@ priv fn physics3d_solve_unified(
     }
 }
 
-/// Unified Source-style 3D physics + collision step (`VPhysics` + `IEngineTrace`).
-/// Solves body-body contacts, joints, and body-vs-world static/kinematic/unowned-dynamic contacts
-/// (`Box`, `Sphere`, `Capsule`, `ConvexHull`, `TriMesh`, `Heightfield`, `Compound`) with `SurfaceProp`
-/// combined friction/restitution, then updates post-solve sensor Begin/End events. Zero heap allocations once warmed.
-pub fn PhysicsWorld3D.step_with_collision(
-    mut pw: PhysicsWorld3D,
-    mut cw: CollisionWorld3D,
-    raw_dt: f32,
-    iterations: u32,
-) -> Physics3DWorldStats {
-    cw.world_contacts_scratch.clear()
-    if !std.f32.is_finite(raw_dt) || raw_dt <= 0.0f32 {
-        clear_forces_and_contacts(mut pw)
-        cw.sensor_events.clear()
-        return Physics3DWorldStats {
-            body_count: pw.live_count,
-            active_count: 0u32,
-            body_contact_count: 0u32,
-            world_contact_count: 0u32,
-            sensor_event_count: 0u32,
-            world_contacts_truncated: false,
-        }
-    }
-    let dt = std.f32.clamp(raw_dt, 0.0f32, 0.05f32)
-    snapshot_bullet_prev_poses(mut pw)
-    let active = physics3d_integrate(mut pw.bodies, pw.gravity_v, dt)
-    apply_bullet_ccd_bodies(mut pw)
-    // Sync mirrors before world bullet CCD so kinematic/dynamic blockers reflect current poses.
-    let _ = cw.sync_from_physics3d(pw)
-    cw.sync_broadphase()
-    populate_body_mirror_scratch(mut cw, pw)
+priv fn apply_world_bullet_ccd(mut pw: PhysicsWorld3D, mut cw: CollisionWorld3D) {
     if pw.bullet_count > 0u32 {
         let any_world_ccd_hit = false
         let m_lim = std.num.min(pw.bodies.len(), std.num.min(pw.prev_pos.len(), pw.prev_rot.len()))
@@ -1495,11 +1465,74 @@ pub fn PhysicsWorld3D.step_with_collision(
             cw.sync_broadphase()
         }
     }
+}
 
-    // 1. Body-body contacts via SAP (with inline brute fallback on pair scratch saturation).
+/// Unified Source-style 3D physics + collision step (`VPhysics` + `IEngineTrace`).
+/// Solves body-body contacts, joints, and body-vs-world static/kinematic/unowned-dynamic contacts
+/// (`Box`, `Sphere`, `Capsule`, `ConvexHull`, `TriMesh`, `Heightfield`, `Compound`) with `SurfaceProp`
+/// combined friction/restitution, then updates post-solve sensor Begin/End events. Zero heap allocations once warmed.
+pub fn PhysicsWorld3D.step_with_collision(
+    mut pw: PhysicsWorld3D,
+    mut cw: CollisionWorld3D,
+    raw_dt: f32,
+    iterations: u32,
+) -> Physics3DWorldStats {
+    cw.world_contacts_scratch.clear()
+    if !std.f32.is_finite(raw_dt) || raw_dt <= 0.0f32 {
+        clear_forces_and_contacts(mut pw)
+        cw.sensor_events.clear()
+        return Physics3DWorldStats {
+            body_count: pw.live_count,
+            active_count: 0u32,
+            body_contact_count: 0u32,
+            world_contact_count: 0u32,
+            sensor_event_count: 0u32,
+            world_contacts_truncated: false,
+        }
+    }
+    let cw_mutated_after_sync = (cw.static_dirty && cw.static_bvh_nodes.len() > 0u64) || (cw.dyn_dirty && cw.dyn_bvh.nodes.len() > 0u64)
+    if pw.enable_sleep && cw_mutated_after_sync {
+        pw.wake_all()
+    }
+    if pw.enable_sleep && pw.world_all_asleep {
+        pw.active_contacts = 0u64
+        cw.sensor_events.clear()
+        return Physics3DWorldStats {
+            body_count: pw.live_count,
+            active_count: 0u32,
+            body_contact_count: 0u32,
+            world_contact_count: 0u32,
+            sensor_event_count: 0u32,
+            world_contacts_truncated: false,
+        }
+    }
+    if pw.joint_partner_dirty { rebuild_joint_partners(mut pw) }
+    let dt = std.f32.clamp(raw_dt, 0.0f32, 0.05f32)
+    snapshot_bullet_prev_poses(mut pw)
+    let active = if pw.use_tgs_solver {
+        let a = physics3d_integrate_vel(mut pw.bodies, pw.gravity_v, dt)
+        if cw.static_dirty || cw.dyn_dirty {
+            let _ = cw.sync_from_physics3d(pw)
+            cw.sync_broadphase()
+        }
+        populate_body_mirror_scratch(mut cw, pw)
+        a
+    } else {
+        let a = physics3d_integrate(mut pw.bodies, pw.gravity_v, dt)
+        apply_bullet_ccd_bodies(mut pw)
+        if pw.bullet_count > 0u32 || cw.static_dirty || cw.dyn_dirty {
+            let _ = cw.sync_from_physics3d(pw)
+            cw.sync_broadphase()
+        }
+        populate_body_mirror_scratch(mut cw, pw)
+        apply_world_bullet_ccd(mut pw, mut cw)
+        a
+    }
+
+    // 1. Body-body contacts via dual-tree QuadBvh3D (with inline brute fallback on pair scratch saturation).
     let out_n = 0u64
     let unused_sensor_n = 0u32
-    let pair_n = physics3d_sap_pairs(pw.bodies, mut pw.sap_entries, mut pw.sap_pairs)
+    let pair_n = physics3d_quad_bvh_pairs(mut pw)
     let need_brute = pair_n >= pw.sap_pairs.len()
     let m_len = cw.body_mirror_scratch.len()
     if !need_brute {
@@ -1508,6 +1541,7 @@ pub fn PhysicsWorld3D.step_with_collision(
             let key = pw.sap_pairs[pi]
             let ia = key >> 32u64
             let ib = key & 0xFFFFFFFFu64
+            if pw.enable_sleep && pair_can_skip_sleeping(pw.bodies[ia], pw.bodies[ib]) { continue }
             if pair_blocked_by_joint(pw, ia, ib) { continue }
             let sa = if ia < m_len { cw.body_mirror_scratch[ia] } else { 0xFFFFFFFFu32 }
             let sb = if ib < m_len { cw.body_mirror_scratch[ib] } else { 0xFFFFFFFFu32 }
@@ -1519,7 +1553,7 @@ pub fn PhysicsWorld3D.step_with_collision(
                 if !fa.can_solve(fb) { force_sensor = true }
             }
             let prev_n = out_n
-            emit_pair_contacts(pw.bodies, pw.hulls, ia, ib, mut pw.contacts_buf, mut out_n, mut unused_sensor_n)
+            emit_pair_contacts_spec(pw.bodies, pw.hulls, ia, ib, pw.speculative_margin_val, mut pw.contacts_buf, mut out_n, mut unused_sensor_n)
             if force_sensor {
                 for k in prev_n..out_n {
                     pw.contacts_buf[k].is_sensor = true
@@ -1534,6 +1568,7 @@ pub fn PhysicsWorld3D.step_with_collision(
             for ib in (ia + 1u64)..b_len {
                 if out_n >= pw.contacts_buf.len() { break }
                 if !pw.bodies[ib].alive { continue }
+                if pw.enable_sleep && pair_can_skip_sleeping(pw.bodies[ia], pw.bodies[ib]) { continue }
                 let dyn_ok = body_is_dynamic(pw.bodies[ia].kind) || body_is_dynamic(pw.bodies[ib].kind)
                 let filt_ok = (pw.bodies[ia].layer & pw.bodies[ib].mask) != 0u32 && (pw.bodies[ib].layer & pw.bodies[ia].mask) != 0u32
                 if !dyn_ok || !filt_ok || pair_blocked_by_joint(pw, ia, ib) { continue }
@@ -1547,7 +1582,7 @@ pub fn PhysicsWorld3D.step_with_collision(
                     if !fa.can_solve(fb) { force_sensor = true }
                 }
                 let prev_n = out_n
-                emit_pair_contacts(pw.bodies, pw.hulls, ia, ib, mut pw.contacts_buf, mut out_n, mut unused_sensor_n)
+                emit_pair_contacts_spec(pw.bodies, pw.hulls, ia, ib, pw.speculative_margin_val, mut pw.contacts_buf, mut out_n, mut unused_sensor_n)
                 if force_sensor {
                     for k in prev_n..out_n {
                         pw.contacts_buf[k].is_sensor = true
@@ -1566,7 +1601,7 @@ pub fn PhysicsWorld3D.step_with_collision(
     let wc_truncated = false
     for bi in 0..pw.bodies.len() {
         let b = pw.bodies[bi]
-        if !b.alive || b.kind != .Dynamic || b.is_sensor { continue }
+        if !b.alive || b.kind != .Dynamic || b.is_sensor || (pw.enable_sleep && b.is_sleeping) { continue }
         let (bmin, bmax) = match b.shape {
             .ConvexHull { hull } => {
                 let hi = lookup_hull_idx(pw.hulls, hull)
@@ -1615,8 +1650,68 @@ pub fn PhysicsWorld3D.step_with_collision(
     }
 
     let world_n = cw.world_contacts_scratch.len()
-    physics3d_solve_unified(mut pw, mut cw, out_n, world_n, dt, iterations)
+    if pw.use_tgs_solver {
+        let total_n = out_n
+        let c_cap = std.num.min(pw.contacts_buf.len(), std.num.min(pw.solver_states.len(), pw.contact_mu_buf.len()))
+        for ci in 0..std.num.min(out_n, c_cap) {
+            pw.solver_states[ci] = empty_solver_state_3d()
+            let c = pw.contacts_buf[ci]
+            if c.is_sensor || !c.normal.is_finite() || !c.point.is_finite() { continue }
+            let unit_n = c.normal.normalize_or_zero()
+            let ia = c.body_a.id.to_u64()
+            let ib = c.body_b.id.to_u64()
+            if c.body_a.is_none() || c.body_b.is_none() || ia >= pw.bodies.len() || ib >= pw.bodies.len() || ia == ib { continue }
+            if !pw.bodies[ia].alive || pw.bodies[ia].gen != c.body_a.gen || !pw.bodies[ib].alive || pw.bodies[ib].gen != c.body_b.gen { continue }
+            let (fa_eff, ra_eff) = effective_body_props(pw.bodies, ia, cw.body_mirror_scratch, cw.slots, cw.surfaces)
+            let (fb_eff, rb_eff) = effective_body_props(pw.bodies, ib, cw.body_mirror_scratch, cw.slots, cw.surfaces)
+            pw.contact_mu_buf[ci] = combine_fric_pair(fa_eff, fb_eff)
+            let ra = c.point.sub(pw.bodies[ia].pos)
+            let rb = c.point.sub(pw.bodies[ib].pos)
+            let vn0 = pw.bodies[ib].vel.add(pw.bodies[ib].ang_vel.cross(rb)).sub(pw.bodies[ia].vel.add(pw.bodies[ia].ang_vel.cross(ra))).dot(unit_n)
+            if std.f32.is_finite(vn0) && vn0 < -1.0f32 {
+                pw.solver_states[ci].rest_bias = -combine_rest_pair(ra_eff, rb_eff) * vn0
+            }
+        }
+        for wi in 0..world_n {
+            if total_n >= c_cap {
+                wc_truncated = true
+                break
+            }
+            let wc = cw.world_contacts_scratch[wi]
+            let ib = wc.body_idx.to_u64()
+            if wc.body_gen == 0u32 || ib >= pw.bodies.len() || !pw.bodies[ib].alive || pw.bodies[ib].gen != wc.body_gen { continue }
+            pw.contacts_buf[total_n] = Contact3D {
+                body_a: Body3DId.NONE,
+                body_b: Body3DId { id: wc.body_idx, gen: wc.body_gen },
+                normal: wc.normal,
+                point: wc.point,
+                penetration: wc.penetration,
+                is_sensor: false,
+            }
+            pw.contact_mu_buf[total_n] = wc.combined_friction
+            pw.solver_states[total_n] = empty_solver_state_3d()
+            let rb = wc.point.sub(pw.bodies[ib].pos)
+            let vn0 = pw.bodies[ib].vel.add(pw.bodies[ib].ang_vel.cross(rb)).dot(wc.normal)
+            if std.f32.is_finite(vn0) && vn0 < -1.0f32 {
+                pw.solver_states[total_n].rest_bias = -wc.combined_restitution * vn0
+            }
+            total_n = total_n + 1u64
+        }
+        let with_j = pw.live_joints > 0u32 && has_active_dynamic_joint(pw)
+        physics3d_solve_colored_tgs_aosoa(mut pw, total_n, with_j, dt, iterations, 0.15f32, 0.65f32, true)
+        physics3d_integrate_pos(mut pw.bodies, dt)
+        if pw.bullet_count > 0u32 {
+            apply_bullet_ccd_bodies(mut pw)
+            let _ = cw.sync_from_physics3d(pw)
+            cw.sync_broadphase()
+            populate_body_mirror_scratch(mut cw, pw)
+            apply_world_bullet_ccd(mut pw, mut cw)
+        }
+    } else {
+        physics3d_solve_unified(mut pw, mut cw, out_n, world_n, dt, iterations)
+    }
     update_sleep_islands(mut pw, out_n, dt)
+    pw.awake_dirty = true
 
     // 3. Post-solve transform sync & Begin/End sensor event dispatch.
     let _ = cw.sync_from_physics3d(pw)
