@@ -1,78 +1,73 @@
 ---
 title: Simulation & Physics
-description: Fixed-step loops, scene graphs, embedded Source-inspired CollisionWorld2D/3D, 2D/3D rigid-body physics with joints, Ragdoll3D, XPBD Cloth3D, skeletal animation, IK, particles, and trails.
-section: Core Engine
-order: 4
+description: Fixed-step loops, scene graphs, fletch_physics2d (3-DOF TGS, Chain2D, CharacterState2D, FPS2), and fletch_physics3d (QuadBvh3D, ghost-edge elimination, 8-wide hull SAT, GJK/EPA, CCD, pure 3-phase island stepping, Ragdoll3D, XPBD Cloth3D, FPS3).
+section: Physics & World
+order: 7
 ---
 
-Every simulation subsystem in `pkg/fletch` is zero-allocation in its steady-state hot loop and deterministically reproducible across native and Wasm32 targets.
+All physics and collision packages stay strictly pure (`caps: []`, zero FFI, zero graphics dependencies for `fletch_physics2d`), with zero heap allocations in steady-state hot loops and deterministic replay across native and Wasm32 targets.
 
-## Fixed-Step Loop & Scene Graph (`scene.blood`)
+## Fixed-Step Loop & Scene Graph (`fletch_core`)
 
-- **`FixedStepLoop`:** Clamps frame `dt`, prevents spiral-of-death accumulation, exposes interpolation `alpha`, and clears `NaN` accumulators.
-- **`TransformGraph3D`:** Generational `NodeId` hierarchy with intrusive child lists, bounded cycle rejection, `despawn_subtree`, dirty-subtree pruning, and `update_world_transforms` (`27/0` loop-proved, **`47.1 ns`/node** on 4,096 nodes).
+- **`FixedStepLoop`:** Clamps frame `dt`, prevents spiral-of-death accumulation, exposes interpolation `alpha`, and guards against `NaN` accumulators.
+- **`TransformGraph3D`:** Generational `NodeId` hierarchy with intrusive child lists, cycle rejection, `despawn_subtree`, dirty-subtree pruning, and `update_world_transforms` (`27/0` proved, **`47.1 ns`/node** on 4,096 nodes).
 
-## 2D Physics & Broadphase (`physics2d.blood`, `spatial.blood`)
+## 2D Collision & Physics (`fletch_physics2d`)
 
-- **Fixed-capacity `PhysicsWorld2D`:** Generational `Body2DId`, 64-byte `Body2D`, `Circle`/`Box` narrowphase (SAT + interior closest-point), `Dynamic`/`Static`/`Kinematic`, sensors, layer/mask filtering, sequential impulse solver with restitution & Coulomb friction, exact `f64` Minkowski `circle_cast`, and `raycast`.
-- **Joints:** Generational `Joint2DId` supporting `Distance` and backward-Euler `Spring` joints (`physics2d_solve_joints` `17/0` proved).
-- **`SpatialGrid2D`:** Flat counting-sort CSR broadphase (`rebuild` `58/0`, `query_pairs` `36/0`, `query_active_pairs` `40/0`, `query_aabb` `25/0`, `query_radius` `25/0`). Yields **`9.26×` speedup** on 512 dynamic bodies with **bit-for-bit `3,529/3,529` contact parity** vs `O(N²)`.
+`fletch_physics2d` depends only on `fletch_core` and `math` — ideal for headless servers, deterministic rollback fighters, and 2D platformers.
 
-## Embedded 2D Collision & Unified Physics (`collision2d.blood`)
+- **6 Unified Shapes:** `Circle`, rotated `Box` (OBB), rotated `Capsule`, rounded `ConvexPoly2D` (up to 8 verts via `f64` Andrew's monotone chain), anti-ghost `Chain2D` (open/closed, one-sided/two-sided), and `TileGrid2D` (`TileGrid2D.bake_chains()` emits merged anti-ghost chains with per-tile `SurfacePropId`).
+- **3-Tree Broadphase & 4-Wide SIMD BVH:** `DynamicBvh2D` (static, kinematic, and dynamic trees) plus 4-wide SIMD `QuadBvh2D` per-segment `Chain2D` BVH (`dyn_bvh2d_query_aabb` `10/0`, `quad_bvh2d_query_ray` `11/0` proved). `10k` AABB queries run **`9.88×` faster** than linear scan (`0.330 ms`).
+- **3-DOF Soft-Step TGS Solver:** 8-wide SIMD 12-color TGS (`physics2d_solve_aosoa_block_x8`, `103/0` proved; scalar overflow fallback on color 11), 2-point clipped manifolds with `ContactManifoldCache2D` warm-starting, union-find sleep islands (`1,024/1,024` asleep in `34` frames at **`121.48 ns/step`**), 9 articulated joints + breakables, bilateral bullet CCD, and `ContactEventKind.{Begin, End, Hit}`.
+- **Plane-Solving Mover (`CharacterState2D`):** Zero-alloc swept mover with platform carry, crouch clearance, corner slide, and ground snapping (`solve_planes_2d` `7/0`, `clip_vector_2d` `3/0` proved, **`0.859 µs/step`**).
+- **Unified World & `"FPS2"` Rollback:** `CollisionWorld2D.spawn_tilemap` registers a `fletch_core.TileMap2D` directly. `PhysicsSnapshot2D` captures/restores the full world with zero heap allocs after warmup (`20.21 µs/roundtrip`, strict `"FPS2"` wire validation, **`15,621 B`** for 128 bodies).
+- **Immediate-Mode Service:** `service fletch_physics2d.Collision2D` backed by `layer fletch_physics2d.Collision2D.World(max_colliders)`. For debug rendering, call `fletch.debug_draw_collision2d` / `fletch.debug_draw_physics2d` from the umbrella package.
 
-Sharing `collision_common.blood` (`SurfacePropTable`, `CONTENTS_*`/`MASK_*`, `CollisionFilter`), `CollisionWorld2D` brings Box2D v3, Rapier, and `bump.lua` ergonomics into one zero-alloc 2D world:
+```blood
+let cw = fletch_physics2d.CollisionWorld2D.new(512u64)
+let pw = fletch_physics2d.PhysicsWorld2D.new(256u64)
+let _ = cw.spawn_tilemap(move tilemap, math.Vec2.ZERO, fletch_core.CollisionFilter.SOLID, fletch_core.SurfacePropId.DEFAULT)
 
-- **6 Unified Shapes:** `Circle`, rotated `Box` (OBB), rotated `Capsule`, rounded `ConvexPoly2D` (`<=8` verts via `f64` Andrew's monotone chain), anti-ghost `Chain2D` (open/closed, one-sided/two-sided), and `TileGrid2D` (`TileMap2D` with anti-internal-edge suppression and per-tile `SurfacePropId`).
-- **Broadphase & Queries:** Split preorder static BVH + dynamic SAP (`collision2d_bvh_ray_candidates` `16/0`, `collision2d_bvh_aabb_candidates` `16/0`, `collision2d_sap_pair_candidates` `9/0` proved), `trace_ray`/`trace_ray_all_into`, exact continuous conservative-advancement `trace_hull`/`trace_hull_with_up` (zero tunneling at any speed + analytical Circle cast + one-way platforms), `point_contents`, exposed-edge `point_project`, `overlap_aabb_into`, `overlap_shape_into`, and decoupled Begin/End sensors.
-- **`bump`-Style Mover & Effect Layer:** `move_and_slide`/`move_and_slide_into` (`Slide`, `Touch`, multi-hit `Cross`, `Bounce`), one-way platforms (`CFLAG_ONE_WAY`), `service Collision2D` + `layer fletch.Collision2D.World(max_colliders)`.
-- **`PhysicsWorld2D` Unification:** `spawn_from_body2d`, `sync_from_physics2d` (with dead-body reaping), `sync_to_physics2d`, `surface_table()`, `is_tilegrid_valid`, `shape()`, and zero-alloc `PhysicsWorld2D.step_with_collision` solve body-body and body-vs-world static/kinematic/unowned-dynamic contacts together with `SurfacePropTable` combined friction/restitution, `CFLAG_ONE_WAY`, and sensor events (keeping `Body2D` at 64 bytes).
-- **Measured:** 256 static (incl. `Chain2D`/`TileGrid2D`) + 32 dynamic colliders, 2,000 distinct multi-angle rays hitting `TileGrid2D` **`1.201 ms` BVH vs `33.653 ms` brute (`28.02×` speedup, `902/902` exact parity)**; `hull500=0.615 ms (482/500)`; `move_and_slide` **`1.42 µs`/step** (`0.711 ms`/500).
+// Each fixed tick (zero heap allocations after warmup):
+let stats = pw.step_with_collision(mut cw, 1.0f32 / 60.0f32)
+```
 
-## Embedded 3D Collision & Traces (`collision_common.blood`, `collision3d.blood`)
+## 3D Collision & Traces (`fletch_physics3d`)
 
-Inspired by Valve's Source Engine (`IEngineTrace` / `SurfaceProp` / `CONTENTS_*`) alongside Box2D v3, Rapier, and Jolt ergonomics, Fletch provides a standalone zero-dynamics collision world that also exposes immediate-mode typed effects:
+`CollisionWorld3D` pairs Source-engine-inspired trace ergonomics (`SurfacePropTable`, `CONTENTS_*` / `MASK_*`, `CollisionFilter`) with Jolt/Box2D-v3-style broadphase and narrowphase primitives:
 
-- **Surface Properties & Filtering (`collision_common.blood`):** `SurfacePropId` (12 presets `DEFAULT..RUBBER`), `SURF_*` flags, `SurfacePropTable` (`surface_combine_friction`/`surface_combine_restitution`), Source `CONTENTS_*` (`EMPTY..ONE_WAY`) and `MASK_*` (`ALL`, `SOLID`, `PLAYERSOLID`, `NPCSOLID`, `SHOT`, `OPAQUE`, `WATER`), `CGROUP_*`, `CollisionFilter` (`can_detect`, `can_solve`, `matches_query`, presets + `with_sub_group`), and `OverlapEventKind`/`ContactEventKind`.
-- **`CollisionWorld3D` (`collision3d.blood`):** Opaque generational IDs (`Collider3DId`, `TriMesh3DId`, `Heightfield3DId`, `Compound3DId`), 7 shapes (`Sphere`, `Box`, `Capsule`, `ConvexHull`, `TriMesh`, `Heightfield`, `Compound`), directed half-edge ghost-edge elimination (`TriMeshNeighbors3D`, `GhostVerdict`, single-sided heightfield seam filtering), split preorder static BVH + paired-child dynamic BVH (`DynamicBvh3D`, `collision3d_dyn_bvh_aabb_candidates` `13/0`, `collision3d_bvh_ray_candidates` `16/0`, `collision3d_bvh_aabb_candidates` `16/0`, `collision3d_sap_pair_candidates` `9/0` proved), and decoupled Begin/End sensor event tracking across Static/Kinematic/Dynamic colliders.
-- **Traces & Mover Queries:** `trace_ray`, `trace_ray_all_into`, exact zero-alloc `f64` Gino van den Bergen GJK-Raycast `trace_hull` + Minkowski near-to-far slab BVH, `point_contents`, `point_project`, `overlap_aabb_into`, `overlap_shape_into`, `collide_pair`, `collide_mover_into`, `solve_mover_planes`, `move_and_slide_capsule` (5-plane crease/pinch + tread-verified stair step-up), and shape-accurate `debug_draw`.
-- **Effect Layer (`service Collision3D`):** `layer fletch.Collision3D.World(max_colliders)` backs immediate-mode calls (`trace_ray_3d`, `trace_hull_3d`, `point_contents_3d`, `point_project_3d`, `move_and_slide_3d`, `get_surface_prop_3d`) plus `trace_ray_all_into`/`overlap_*_into` and resource registries with zero ambient globals.
-- **Measured:** 256 rotated static + 32 dynamic colliders, 2,000 distinct multi-angle rays **`1.971 ms` BVH vs `21.879 ms` brute (`11.10×` speedup, `655/655` parity)**; `hull500=3.043 ms (372/500)` (**`58.08×` faster** than initial marched sweeps); `move_and_slide_capsule` **`7.60 µs`/step** (`1.519 ms`/200).
+- **7 Unified Shapes:** `Sphere`, oriented `Box`, `Capsule`, `ConvexHull3D` (up to 64 verts / 128 faces), `TriMesh` (compact `4 B/tri` `TriMeshNeighbors3D` directed half-edge ghost-edge elimination), `Heightfield`, and `Compound`.
+- **Dual-Tree 4-Wide SIMD `QuadBvh3D` & `DynamicBvh3D`:** Split preorder static BVH + dynamic BVH (`quad_bvh3d_query_aabb` `11/0`, `quad_bvh3d_query_ray` `11/0`, `collision3d_dyn_bvh_aabb_candidates` `13/0` proved).
+- **Exact Sweeps & Hull SAT:** Zero-alloc `f64` Gino van den Bergen GJK-Raycast (`trace_hull` **`58×` faster** than marched sweeps), 8-wide SIMD hull support (`wide_support_x8` `13/0`, **`5.82×` faster**), and `gjk_collide_hulls_sat` (**`20.41×` faster** on near-pairs).
+- **Mover & Typed Effect Layer:** `CharacterState3D.step_in_world` (water buoyancy/drag, `SURF_SLIPPERY`, `SURF_CLIMBABLE`, stair step-up) and `service fletch_physics3d.Collision3D` (`layer fletch_physics3d.Collision3D.World(max_colliders)`).
+- **Measured:** 256 rotated static + 32 dynamic colliders, 2,000 rays **`1.971 ms` vs `21.879 ms` brute (`11.10×`, `655/655` parity)**; unified 64-body 3D world **`0.978 ms/frame`**.
 
-## Unified Source-Engine World Synergy (`world_synergy.blood`)
+## 3D Rigid-Body Physics, CCD & Pure 3-Phase Island Stepping
 
-- **`PhysicsWorld3D.step_with_collision`:** Solves body-body contacts (SAP + brute fallback + mirrored `CollisionFilter`), joints, and body-vs-world contacts (static BVH + unowned `dyn_entries` across all 7 shapes with `SurfacePropTable` combined friction/restitution and multi-point manifolds), exposes `world_contact_count()` / `world_contact_at(idx)` (plus `body_id()`), then dispatches post-solve Begin/End sensor events (`world3d_count_body_contacts` `15/0` proved). Mirrors via `spawn_from_body3d`, `spawn_from_body3d_with_hull`, `sync_from_physics3d` (with zombie reaping), `sync_to_physics3d`, and `sync_to_physics3d_with_dt`.
-- **Scene, Mover & Subsystems:** `sync_from_graph3d`/`sync_to_graph3d`, `spawn_mesh_collider`, `CharacterState3D.step_in_world` (water buoyancy/drag, `SURF_SLIPPERY` inertia, `SURF_CLIMBABLE`, stair-lip slide), `spawn_decal_from_trace3d` (`SURF_NO_DECALS` guard), `ParticleEmitter3D/2D.update_in_world` (surface-prop bounce/friction), `Cloth3D.{aabb, project_world_contacts, step_in_world}`, `Ragdoll3D.{bind_to_collision_world, apply_trace_impulse}`, `NavMesh3D.from_collision_terrain`, and `CollisionWorld2D.spawn_tilemap`.
-- **Measured (`v0.1.0-beta.10`):** 64 staggered mixed dynamic bodies + 4 joints + `CharacterState3D.step_in_world` + `ParticleEmitter3D.update_in_world` + `Cloth3D.step_in_world` + `spawn_decal_from_trace3d` against floor/wood & ice pillars/ramp/ridged heightfield/live trigger crossings in **`97.837 ms`/100 frames (`0.978 ms`/frame, `body_c=10,474`, `world_c=5,859`, `sensor_ev=14`, zero alloc)**; `TriMesh` sliding retains `100.00%` velocity across 20 coplanar triangles. M90 adds 3D AoSoA 8-wide SIMD TGS Softness (`1_pile_512_mixed` `1.318 ms/step`, `2_sleep_512` `512/512` asleep at `63.5 ns/step`), `Ragdoll3D` `80/80` settling (`0.623 ms/step`), SIMD dihedral-bend `Cloth3D` (`0.352 ms/frame`), and `"FPS3"` `PhysicsSnapshot3D` (`0.050 ms/roundtrip`). **M91 adds 3-DOF 2D Collision & Physics King:** 3-tree `DynamicBvh2D` + 4-wide SIMD `QuadBvh2D` `Chain2D` (`9.88×` vs linear), 8-wide SIMD 12-color TGS (`512` active boxes **`0.239 ms/step`**, **`6.23×`** vs brute), union-find sleep (`1,024/1,024` asleep at **`121.48 ns/step`**), anti-ghost `Chain2D`/`TileGrid2D.bake_chains()`, 9 joints + breakables, bilateral bullet CCD, plane-solving `CharacterState2D` (**`0.859 µs/step`**), and strict `"FPS2"` `PhysicsSnapshot2D` (**`20.21 µs/roundtrip`**, `15,621 B` wire).
+`PhysicsWorld3D` supports all 16 shape pairs, `ContactManifoldCache3D` warm-starting (`6.0 cm` matching radius), AoSoA 8-wide SIMD TGS Softness (`physics3d_solve_aosoa_block_x8`, `218/0` proved), articulated joints (`Fixed`, `Slider`, `Hinge`, `SwingTwist`, `Generic6Dof` + implicit PD servos + break events), bullet CCD (`100/100` thin-wall stops at `240 m/s`), and deterministic **`"FPS3"` `PhysicsSnapshot3D`** (`0.050 ms/roundtrip`).
 
-## 3D Rigid-Body Physics (`physics3d.blood`)
+```blood
+// Unified rigid bodies + static/kinematic CollisionWorld3D + bullet CCD:
+let bdef = fletch_physics3d.Body3DDef.sphere(pos, 0.30f32, 5.2f32).with_bullet(true)
+let bid = pw.spawn_body(bdef)
+let _ = cw.spawn_from_body3d(pw, bid, fletch_core.CollisionFilter.SOLID, fletch_core.SurfacePropId.DEFAULT)
+let _ = pw.step_with_collision(mut cw, 1.0f32 / 60.0f32, 8u32)
+```
 
-- **Shapes & Narrowphase (`physics3d.blood`, `gjk3d.blood`):** `Sphere`, oriented `Box` (OBB), Y-axis `Capsule`, and `ConvexHull` (`ConvexHull3D`, up to 64 verts / 128 faces: `from_points`, `from_mesh`, `box_hull`, `wedge`, `prism`, `regular_octahedron`, `recenter`). Covers all 16 shape pairs with exact `f64` Sphere–Sphere, Sphere–OBB, 15-axis OBB–OBB SAT, analytical Capsule–Sphere & 2-contact parallel Capsule–Capsule, zero-alloc `f64` **GJK + EPA** plus portable 8-wide `std.simd` SoA hull support/SAT (`wide_support_x8` `13/0` **`5.82×` faster**, `gjk_collide_hulls_sat` **`20.41×` faster**, `sphere_clears_hull_x8`, `gauss_map_edges_build_minkowski`), permutation-stable 4-point max-area contact manifold clustering (`cluster_manifold_points_4`), and direct heightfield terrain contacts.
-- **Hull Pool, Broadphase & Solvers:** Generational `ConvexHullId` pool (`register_convex_hull(move hull)` persists across `clear()`, alive-body `unregister_convex_hull` guard). Cached local bounds keep sweep-and-prune (`physics3d_sap_pairs` `43/0`) hull-slice-free (`1.93×` speedup on 256 mixed bodies, `55,648/55,648` parity). Ships both classic Erin Catto sequential impulse (`physics3d_solve_contacts` `72/0`) and opt-in union-find sleep islands + static-last graph-colored wide SIMD TGS `Softness` solver (`physics3d_recycle_contacts_x8` `43/0`, `physics3d_solve_contacts_wide_tgs` `51/0`, post-normal sequential `t1`/`t2` friction, bias-free relax pass, `1.31–1.35×` faster sleeping on `128`/`256`/`512`-box resting grids).
-- **Bullet CCD & Transitions:** Opt-in `Body3DDef.with_bullet` / `set_body_bullet` relative-motion continuous collision detection across `step`, `step_on_terrain`, and `step_with_collision` (`100/100` thin-wall stops at `240 m/s`), `raycast`, `sphere_cast`, `query_aabb`, `set_body_kind`, and `debug_draw`.
+To keep `fletch_physics3d` strictly `caps: []` and Wasm32-clean without leaking `std.tasks.Tasks`, parallel island solving uses a pure **3-phase split API**:
 
-## Articulated Ragdolls (`ragdoll.blood`)
+```blood
+let step = pw.begin_island_step(dt, 8u32)
+// Pure single-threaded fallback (or dispatch step.island_jobs via std.tasks.par_for_chunks_mut):
+for i in 0..step.island_jobs.len() {
+    step.island_jobs[i].solve()
+}
+let stats = pw.finish_island_step(step)
+```
 
-Composes `PhysicsWorld3D`, `Skeleton`, and `SkeletonPose` without duplicating physics state:
+## Articulated Ragdolls (`Ragdoll3D`) & XPBD `Cloth3D`
 
-- `spawn_from_defs` (supports `.Sphere`, `.Box`, `.Capsule`, and `.ConvexHull` limbs) and symmetric 10-limb/9-joint `spawn_humanoid_preset` + `humanoid_skeleton`.
-- Velocity-tracking `set_kinematic_pose` (zero double-integration across `w.step()`).
-- Dynamic promotion (`activate_dynamic`) and kinematic recovery (`deactivate_kinematic`) with cached pose momentum transfer.
-- Strictly zero-alloc `sync_to_pose_into` supporting arbitrary non-topological parent ordering and bone-local offsets.
-- Measured: **8×10-limb humanoids (`80` limbs, `72` joints) in `0.508 ms`/step**.
+- **`Ragdoll3D`:** Composes `PhysicsWorld3D` and `fletch_3d.Skeleton` with `spawn_from_defs` and 10-limb/9-joint `Ragdoll3D.spawn_humanoid_preset`, velocity-tracking kinematic pose blending, dynamic promotion, and zero-alloc `sync_to_pose_into`. **`8×10`-limb humanoids (`80` limbs, `72` joints) settle `80/80` asleep by frame 360 (`0.623 ms/step`).**
+- **`Cloth3D`:** Zero-alloc XPBD grids and ropes with 8-wide SIMD graph-colored distance/shear constraints (`cloth_xpbd_solve_color_x8`, `71/0` proved) and dihedral bending (`cloth_xpbd_solve_dihedral_bend`, `45/0` proved), aerodynamic wind, heightfield/world collision, and smooth double-sided `build_mesh_into`. **`16×16` patch runs in `0.352 ms/frame`.**
 
-## XPBD 3D Cloth & Rope (`cloth.blood`)
-
-Zero-alloc Extended Position-Based Dynamics soft bodies with proved kernels (`cloth_xpbd_predict` `10/0`, `cloth_xpbd_solve_constraints` `5/0`, `cloth_solve_one_constraint` `6/0`):
-
-- **`Cloth3D.grid`:** Stretch, diagonal shear, and 2-hop bend constraints with collinear basis rejection.
-- **`Cloth3D.rope`:** 1D chain with stretch and 2-hop bend constraints.
-- **Forces & Colliders:** Exponential substep-invariant damping, aerodynamic triangle wind + wrapped turbulence, dimensionless Coulomb friction (`friction * pen / vt_len`), all 4 `ClothCollider3D` primitives (`Sphere`, `Capsule`, `Plane`, `Aabb`), and `step_with_terrain` heightfield drape.
-- **Mesh Output:** Zero-alloc `build_mesh_into` with smooth vertex normals and optional double-sided winding.
-- Measured: **16×16 patch (`256` particles, `1,378` constraints + wind + sphere + double-sided mesh) in `0.479 ms`/frame**.
-
-## Animation, IK, Sprites, Particles & Trails
-
-- **Skeletal Animation (`anim.blood`):** TRS/slerp sampling, `skin_mesh_into` (`30/0` proved, mirrored-bone cofactor normals), `blend_morph_targets_into` (`12/0` proved), `SkeletonPose`, `blend_skeleton_poses_into` (`17/0` proved, masked shortest-path slerp), `apply_masked_layer_into`, and `AnimBlender3D` crossfade state machine.
-- **Inverse Kinematics (`ik.blood`):** Exact `f64` Law-of-Cosines `solve_two_bone_ik_3d`/`2d`, pole-stabilized zero-alloc `solve_fabrik_3d` (`67/0` proved, **`243 ns`/solve**), and antiparallel-safe `solve_aim_ik_3d`.
-- **2D Sprites (`sprite_anim.blood`):** `SpriteSheet`, `SpriteClip` (`Once`/`Loop`/`PingPong`), `SpriteAnimator`, `SpriteStateMachine`, and `step_sprite_animators` (`5/0` proved, **`7.9 ns`/animator**).
-- **Particles & Trails (`particles.blood`, `trails.blood`):** Fixed-capacity swap-remove `ParticleEmitter2D`/`3D` (`update` `9/0` proved) and ring-buffered `Trail2D` (`66/0`) + camera-facing `RibbonTrail3D` (`50/0`).
+See [Verification & Benchmarks](/fletch/docs/verification/) for full Apple M1, AMD EPYC, and honest head-to-head Box2D `v3.1.1` / Jolt `v5.7.0` comparisons.

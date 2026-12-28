@@ -1,25 +1,37 @@
 import type { APIRoute } from 'astro';
 import { getCollection } from 'astro:content';
-import { BACKEND_TARGETS, PROVED_KERNELS, SITE_META, WASM_METRICS } from '../data/fletch';
+import { BACKEND_TARGETS, PROVED_KERNELS, SITE_META, WASM_DEMOS } from '../data/fletch';
+import apiData from '../data/api-index.json';
 
 export const GET: APIRoute = async () => {
   const docs = (await getCollection('docs')).sort((a, b) => a.data.order - b.data.order);
+  const purePkgs = apiData.packages.filter((p) => p.tier === 'pure');
+  const totalPureLoc = purePkgs.reduce((acc, p) => acc + p.libLoc, 0);
+  const totalPureSyms = purePkgs.reduce((acc, p) => acc + p.symbolCount, 0);
+
   const header = `# Fletch — Complete Documentation Reference
 
-> Native 2D/3D game and graphics engine written in Blood ${SITE_META.bloodVersion}. Pure core (caps: []), Source-inspired embedded collision, zero-import Wasm32 WebGPU/WebGL2, 7 hardware targets, ${SITE_META.proofCount} statically proved zero-bounds-check kernels.
+> Native 2D/3D game and graphics engine written in Blood ${SITE_META.bloodVersion}. Acyclic 8-package pure DAG (${totalPureLoc.toLocaleString('en-US')} lib LOC, ${totalPureSyms} pub symbols, caps: []), embedded Source-inspired collision, zero-import Wasm32 WebGPU/WebGL2, 7 hardware targets, and ${PROVED_KERNELS.length} statically proved zero-bounds-check kernels.
 
 Release: ${SITE_META.version} (${SITE_META.releasesUrl})
 Site: ${SITE_META.siteUrl}
 Repository: ${SITE_META.repoUrl}
 Author: ${SITE_META.authorName} (${SITE_META.authorUrl})
 Pinned toolchain: Blood ${SITE_META.bloodVersion}
-Snapshot: ${SITE_META.testCount}/${SITE_META.testCount} tests, ${SITE_META.propertyCount}/${SITE_META.propertyCount} std.Tape properties, ${SITE_META.proofCount}/${SITE_META.proofCount} strict --prove kernels, 8/8 macOS ASan suites, 0 Wasm32 imports.
+Snapshot: ${SITE_META.testCount}/${SITE_META.testCount} Linux tests, ${SITE_META.propertyCount}/${SITE_META.propertyCount} std.Tape properties (seeds 0:64), ${PROVED_KERNELS.length}/${PROVED_KERNELS.length} strict --prove kernels (0 checked), 4/4 external .Git caps:[] consumers, 0 Wasm32 imports.
 
 ## Wasm32 Artifacts (--release --opt z, ThinLTO)
 
-- terra_bot_web.wasm: ${WASM_METRICS.terraBytes.toLocaleString('en-US')} B (0 imports)
-- nebula_drift_web.wasm: ${WASM_METRICS.nebulaBytes.toLocaleString('en-US')} B (0 imports)
-- fletch_web.wasm: ${WASM_METRICS.m15Bytes.toLocaleString('en-US')} B (0 imports)
+${WASM_DEMOS.map((d) => `- ${d.wasm.replace('/wasm/', '')}: ${d.bytes} (0 imports) — ${d.title}`).join('\n')}
+
+## 14 Packages (${purePkgs.length} Pure + ${apiData.packages.length - purePkgs.length} Backends)
+
+${apiData.packages
+  .map(
+    (p) =>
+      `- ${p.name} (${p.tier}, ${p.libLoc.toLocaleString('en-US')} LOC, ${p.symbolCount} pub syms, deps: [${p.deps.map((d) => d.name).join(', ')}]): ${p.tagline}`,
+  )
+  .join('\n')}
 
 ## Hardware Backends
 
