@@ -350,7 +350,7 @@ static const char *const kFletchMetalShaderSource =
     "    return out;\n"
     "}\n"
     "\n"
-    "vertex Varyings3D fletch_vs_3d_env(\n"
+    "static inline Varyings3D fletch_shade_3d_vert(\n"
     "    float3 wpos,\n"
     "    float3 n,\n"
     "    float2 uv,\n"
