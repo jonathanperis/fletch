@@ -15,10 +15,20 @@ pub fn fletch_mac_audio_pull_cb(ctx: u64, mut out_pcm: [f32]) -> u32 {
 }
 
 priv fn acquire_mac_mixer(raw: u64, key: std.hot.BoxKey<fletch_audio.Mixer>) -> (std.hot.BoxLease<fletch_audio.Mixer>, fletch_audio.Mixer) {
+    let spins: u32 = 0u32
     loop {
         match std.hot.try_box_lease(raw, key) {
             .Claimed { value: (lease, mixer) } => { return (move lease, move mixer) }
-            .Busy => { std.sync.fence(.Acquire) }
+            .Busy => {
+                if spins < 64u32 {
+                    spins += 1u32
+                    std.sync.fence(.Acquire)
+                } else {
+                    let wf = std.sync.WaitFlag.new()
+                    let _ = wf.wait_timeout(50_000u64)
+                    wf.close()
+                }
+            }
             .Invalid => {
                 assert false
             }
@@ -26,8 +36,11 @@ priv fn acquire_mac_mixer(raw: u64, key: std.hot.BoxKey<fletch_audio.Mixer>) -> 
     }
 }
 
-priv fn get_mac_mixer_box(state: view Shared<Mutex<MacAudioState>>) -> (u64, std.hot.BoxKey<fletch_audio.Mixer>) {
-    Shared.with_mutex(state) { s => (s.mixer_box, s.mixer_key) }
+priv fn with_mac_mixer<R: ?Discard>(raw: u64, key: std.hot.BoxKey<fletch_audio.Mixer>, f: |mut fletch_audio.Mixer| -> R from { f }) -> R {
+    let (lease, m) = acquire_mac_mixer(raw, key)
+    let out = f(mut m)
+    std.hot.box_restore(move lease, move m)
+    out
 }
 
 pub struct MacAudioState {
@@ -44,7 +57,6 @@ pub struct MacAudioState {
 pub fn MacAudioState.new(sample_rate: u32, headless: bool) -> MacAudioState needs { MacSys } {
     let sr = if sample_rate == 0u32 { 48000u32 } else { sample_rate }
     let handle = MacSys.audio_create(sr, if headless { 1 } else { 0 })
-    let scratch: Vec<f32> = Vec.filled(2048u64, 0.0f32)
     let live = handle != 0u64 && MacSys.audio_is_live(handle) != 0
     let mixer_key = std.hot.box_key<fletch_audio.Mixer>()
     let mixer_box: u64 = match std.hot.try_box_new_shared_with_key(fletch_audio.Mixer.new(sr), mixer_key) {
@@ -59,16 +71,8 @@ pub fn MacAudioState.new(sample_rate: u32, headless: bool) -> MacAudioState need
     } else {
         false
     }
-    MacAudioState {
-        handle,
-        mixer_box,
-        mixer_key,
-        scratch,
-        pending_off: 0u64,
-        pending_len: 0u64,
-        was_live: live,
-        pull_active,
-    }
+    let scratch: Vec<f32> = Vec.filled(2048u64, 0.0f32)
+    MacAudioState { handle, mixer_box, mixer_key, scratch, pending_off: 0u64, pending_len: 0u64, was_live: live, pull_active }
 }
 
 pub fn MacAudioState.destroy(move s: MacAudioState) needs { MacSys } {
@@ -129,7 +133,6 @@ pub fn MacAudioState.pump(mut s: MacAudioState, frames: u64) -> u64 needs { MacS
     total_pushed
 }
 
-/// Control service paired with `fletch_mac.CoreAudio`.
 pub service fletch_mac.AudioControl {
     fn pump_audio(frames: u64) -> u64
     fn queued_frames() -> u32
@@ -137,168 +140,92 @@ pub service fletch_mac.AudioControl {
     fn pull_test_frames(frames: u64) -> Vec<f32>
 }
 
-priv fn new_audio_state(sample_rate: u32, headless: bool) -> Shared<Mutex<MacAudioState>> needs { MacSys } {
-    Shared.new_mutex(MacAudioState.new(sample_rate, headless))
+priv struct MacAudioEnv {
+    mixer_box: u64
+    mixer_key: std.hot.BoxKey<fletch_audio.Mixer>
+    mixer_sr: u32
+    state: Shared<Mutex<MacAudioState>>
 }
 
-priv fn release_audio_state(move s: Shared<Mutex<MacAudioState>>) needs { MacSys } {
-    Shared.release_mutex_with(move s) { move a => a.destroy() }
+priv fn new_mac_audio_env(sample_rate: u32, headless: bool) -> MacAudioEnv needs { MacSys } {
+    let sr: u32 = if sample_rate == 0u32 { 48000u32 } else { sample_rate }
+    let a = MacAudioState.new(sr, headless)
+    let mixer_box = a.mixer_box
+    let mixer_key = a.mixer_key
+    let state = Shared.new_mutex(move a)
+    MacAudioEnv { mixer_box, mixer_key, mixer_sr: sr, state }
+}
+
+priv fn release_mac_audio_env(move env: MacAudioEnv) needs { MacSys } {
+    Shared.release_mutex_with(move env.state) { move a => a.destroy() }
 }
 
 /// CoreAudio `AudioUnit` output layer with lock-free SPSC ring and pull-thread mixing.
 pub layer fletch_mac.CoreAudio(sample_rate: u32, headless: bool): fletch_audio.Audio, fletch_mac.AudioControl needs { MacSys } {
-    let state: Shared<Mutex<MacAudioState>> = new_audio_state(sample_rate, headless)
-    defer release_audio_state(move state)
+    let env: MacAudioEnv = new_mac_audio_env(sample_rate, headless)
+    defer release_mac_audio_env(move env)
+
     fn load_sound_wav(bytes: [u8]) -> fletch_audio.SoundId fails { fletch_audio.AudioError } {
         let clip = fletch_audio.SoundClip.from_wav_bytes(bytes)?
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
+        let (lease, m) = acquire_mac_mixer(env.mixer_box, env.mixer_key)
         let id = m.load_sound(move clip)
         std.hot.box_restore(move lease, move m)
         id
     }
     fn load_sound_qoa(bytes: [u8]) -> fletch_audio.SoundId fails { fletch_audio.AudioError } {
         let clip = fletch_audio.SoundClip.from_qoa_bytes(bytes)?
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
+        let (lease, m) = acquire_mac_mixer(env.mixer_box, env.mixer_key)
         let id = m.load_sound(move clip)
         std.hot.box_restore(move lease, move m)
         id
     }
     fn load_sound_flac(bytes: [u8]) -> fletch_audio.SoundId fails { fletch_audio.AudioError } {
         let clip = fletch_audio.SoundClip.from_flac_bytes(bytes)?
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
+        let (lease, m) = acquire_mac_mixer(env.mixer_box, env.mixer_key)
         let id = m.load_sound(move clip)
         std.hot.box_restore(move lease, move m)
         id
     }
     fn load_sound_ogg(bytes: [u8]) -> fletch_audio.SoundId fails { fletch_audio.AudioError } {
         let clip = fletch_audio.SoundClip.from_ogg_bytes(bytes)?
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
+        let (lease, m) = acquire_mac_mixer(env.mixer_box, env.mixer_key)
         let id = m.load_sound(move clip)
         std.hot.box_restore(move lease, move m)
         id
     }
     fn load_sound_mp3(bytes: [u8]) -> fletch_audio.SoundId fails { fletch_audio.AudioError } {
         let clip = fletch_audio.SoundClip.from_mp3_bytes(bytes)?
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
+        let (lease, m) = acquire_mac_mixer(env.mixer_box, env.mixer_key)
         let id = m.load_sound(move clip)
         std.hot.box_restore(move lease, move m)
         id
     }
     fn load_sound_clip(clip: fletch_audio.SoundClip) -> fletch_audio.SoundId {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        let id = m.load_sound_clone(clip)
+        let owned = clip.clone()
+        let (lease, m) = acquire_mac_mixer(env.mixer_box, env.mixer_key)
+        let id = m.load_sound(move owned)
         std.hot.box_restore(move lease, move m)
         id
     }
     fn unload_sound(id: fletch_audio.SoundId) -> bool {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        let ok = m.unload_sound(id)
-        std.hot.box_restore(move lease, move m)
-        ok
+        let retired = with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.take_unload_sound(id) }
+        retired is .Some(_)
     }
-    fn is_sound_valid(id: fletch_audio.SoundId) -> bool {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        let ok = m.is_sound_valid(id)
-        std.hot.box_restore(move lease, move m)
-        ok
-    }
-    fn play_sound(id: fletch_audio.SoundId) -> i32 {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        let vi = m.play(id, 1.0f32, 0.0f32, 1.0f32, false)
-        std.hot.box_restore(move lease, move m)
-        vi
-    }
-    fn play_sound_ex(id: fletch_audio.SoundId, volume: f32, pan: f32, pitch: f32, looping: bool) -> i32 {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        let vi = m.play(id, volume, pan, pitch, looping)
-        std.hot.box_restore(move lease, move m)
-        vi
-    }
-    fn stop_sound(id: fletch_audio.SoundId) {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        m.stop_sound(id)
-        std.hot.box_restore(move lease, move m)
-    }
-    fn stop_all_sounds() {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        m.stop_all()
-        std.hot.box_restore(move lease, move m)
-    }
-    fn pause_voice(voice_idx: i32) {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        m.pause_voice(voice_idx)
-        std.hot.box_restore(move lease, move m)
-    }
-    fn resume_voice(voice_idx: i32) {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        m.resume_voice(voice_idx)
-        std.hot.box_restore(move lease, move m)
-    }
-    fn is_voice_playing(voice_idx: i32) -> bool {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        let ok = m.is_voice_playing(voice_idx)
-        std.hot.box_restore(move lease, move m)
-        ok
-    }
-    fn is_sound_playing(id: fletch_audio.SoundId) -> bool {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        let ok = m.is_sound_playing(id)
-        std.hot.box_restore(move lease, move m)
-        ok
-    }
-    fn set_voice_volume(voice_idx: i32, volume: f32) {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        m.set_voice_volume(voice_idx, volume)
-        std.hot.box_restore(move lease, move m)
-    }
-    fn set_voice_pan(voice_idx: i32, pan: f32) {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        m.set_voice_pan(voice_idx, pan)
-        std.hot.box_restore(move lease, move m)
-    }
-    fn set_voice_pitch(voice_idx: i32, pitch: f32) {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        m.set_voice_pitch(voice_idx, pitch)
-        std.hot.box_restore(move lease, move m)
-    }
-    fn set_listener_3d(listener: fletch_audio.AudioListener3D) {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        m.set_listener_3d(listener)
-        std.hot.box_restore(move lease, move m)
-    }
-    fn play_sound_3d(id: fletch_audio.SoundId, source: fletch_audio.AudioSource3D, volume: f32, looping: bool) -> i32 {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        let vi = m.play_3d(id, source, volume, looping)
-        std.hot.box_restore(move lease, move m)
-        vi
-    }
-    fn update_voice_3d(voice_idx: i32, source: fletch_audio.AudioSource3D) {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        m.update_voice_3d(voice_idx, source)
-        std.hot.box_restore(move lease, move m)
-    }
+    fn is_sound_valid(id: fletch_audio.SoundId) -> bool { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.is_sound_valid(id) } }
+    fn play_sound(id: fletch_audio.SoundId) -> i32 { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.play(id, 1.0f32, 0.0f32, 1.0f32, false) } }
+    fn play_sound_ex(id: fletch_audio.SoundId, volume: f32, pan: f32, pitch: f32, looping: bool) -> i32 { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.play(id, volume, pan, pitch, looping) } }
+    fn stop_sound(id: fletch_audio.SoundId) { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.stop_sound(id) } }
+    fn stop_all_sounds() { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.stop_all() } }
+    fn pause_voice(voice_idx: i32) { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.pause_voice(voice_idx) } }
+    fn resume_voice(voice_idx: i32) { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.resume_voice(voice_idx) } }
+    fn is_voice_playing(voice_idx: i32) -> bool { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.is_voice_playing(voice_idx) } }
+    fn is_sound_playing(id: fletch_audio.SoundId) -> bool { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.is_sound_playing(id) } }
+    fn set_voice_volume(voice_idx: i32, volume: f32) { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.set_voice_volume(voice_idx, volume) } }
+    fn set_voice_pan(voice_idx: i32, pan: f32) { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.set_voice_pan(voice_idx, pan) } }
+    fn set_voice_pitch(voice_idx: i32, pitch: f32) { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.set_voice_pitch(voice_idx, pitch) } }
+    fn set_listener_3d(listener: fletch_audio.AudioListener3D) { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.set_listener_3d(listener) } }
+    fn play_sound_3d(id: fletch_audio.SoundId, source: fletch_audio.AudioSource3D, volume: f32, looping: bool) -> i32 { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.play_3d(id, source, volume, looping) } }
+    fn update_voice_3d(voice_idx: i32, source: fletch_audio.AudioSource3D) { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.update_voice_3d(voice_idx, source) } }
     fn load_music_qoa(bytes: [u8]) -> fletch_audio.MusicId fails { fletch_audio.AudioError } {
         let stream = try {
             fletch_audio.QoaStream.open(bytes)?
@@ -307,295 +234,110 @@ pub layer fletch_mac.CoreAudio(sample_rate: u32, headless: bool): fletch_audio.A
                 fail fletch_audio.AudioError.InvalidQoa
             }
         }
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        let res: Result<fletch_audio.MusicId, fletch_audio.AudioError> = try { .Ok(m.insert_music_qoa(move stream)?) } catch { e => .Err(e) }
+        let buf = fletch_audio.Mixer.prepare_qoa_pcm_buf()
+        let (lease, m) = acquire_mac_mixer(env.mixer_box, env.mixer_key)
+        let res: Result<fletch_audio.MusicId, fletch_audio.AudioError> = try { .Ok(m.insert_music_qoa_with_buf(move stream, move buf)?) } catch { e => .Err(e) }
         std.hot.box_restore(move lease, move m)
         match res { .Ok(id) => id, .Err(e) => fail e }
     }
     fn load_music_wav(bytes: [u8]) -> fletch_audio.MusicId fails { fletch_audio.AudioError } {
         let clip = fletch_audio.SoundClip.from_wav_bytes(bytes)?
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
+        let (lease, m) = acquire_mac_mixer(env.mixer_box, env.mixer_key)
         let res: Result<fletch_audio.MusicId, fletch_audio.AudioError> = try { .Ok(m.insert_music_wav(move clip)?) } catch { e => .Err(e) }
         std.hot.box_restore(move lease, move m)
         match res { .Ok(id) => id, .Err(e) => fail e }
     }
     fn load_music_ogg(bytes: [u8]) -> fletch_audio.MusicId fails { fletch_audio.AudioError } {
         let stream = fletch_audio.OggStream.open(bytes)?
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        let res: Result<fletch_audio.MusicId, fletch_audio.AudioError> = try { .Ok(m.insert_music_ogg(move stream)?) } catch { e => .Err(e) }
+        let buf = fletch_audio.Mixer.prepare_ogg_pcm_buf()
+        let (lease, m) = acquire_mac_mixer(env.mixer_box, env.mixer_key)
+        let res: Result<fletch_audio.MusicId, fletch_audio.AudioError> = try { .Ok(m.insert_music_ogg_with_buf(move stream, move buf)?) } catch { e => .Err(e) }
         std.hot.box_restore(move lease, move m)
         match res { .Ok(id) => id, .Err(e) => fail e }
     }
     fn load_music_mp3(bytes: [u8]) -> fletch_audio.MusicId fails { fletch_audio.AudioError } {
         let stream = fletch_audio.Mp3Stream.open(bytes)?
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        let res: Result<fletch_audio.MusicId, fletch_audio.AudioError> = try { .Ok(m.insert_music_mp3(move stream)?) } catch { e => .Err(e) }
+        let buf = fletch_audio.Mixer.prepare_mp3_pcm_buf()
+        let (lease, m) = acquire_mac_mixer(env.mixer_box, env.mixer_key)
+        let res: Result<fletch_audio.MusicId, fletch_audio.AudioError> = try { .Ok(m.insert_music_mp3_with_buf(move stream, move buf)?) } catch { e => .Err(e) }
         std.hot.box_restore(move lease, move m)
         match res { .Ok(id) => id, .Err(e) => fail e }
     }
     fn unload_music(id: fletch_audio.MusicId) -> bool {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        let ok = m.unload_music(id)
-        std.hot.box_restore(move lease, move m)
-        ok
+        let retired = with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.take_unload_music(id) }
+        retired is .Some(_)
     }
-    fn is_music_valid(id: fletch_audio.MusicId) -> bool {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        let ok = m.is_music_valid(id)
-        std.hot.box_restore(move lease, move m)
-        ok
-    }
-    fn play_music(id: fletch_audio.MusicId) {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        m.play_music(id)
-        std.hot.box_restore(move lease, move m)
-    }
-    fn play_music_sync(ids: [fletch_audio.MusicId]) -> u32 {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        let n = m.play_music_sync(ids)
-        std.hot.box_restore(move lease, move m)
-        n
-    }
-    fn pause_music(id: fletch_audio.MusicId) {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        m.pause_music(id)
-        std.hot.box_restore(move lease, move m)
-    }
-    fn resume_music(id: fletch_audio.MusicId) {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        m.resume_music(id)
-        std.hot.box_restore(move lease, move m)
-    }
-    fn stop_music(id: fletch_audio.MusicId) {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        m.stop_music(id)
-        std.hot.box_restore(move lease, move m)
-    }
-    fn seek_music(id: fletch_audio.MusicId, seconds: f32) -> bool {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        let ok = m.seek_music(id, seconds)
-        std.hot.box_restore(move lease, move m)
-        ok
-    }
-    fn is_music_playing(id: fletch_audio.MusicId) -> bool {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        let ok = m.is_music_playing(id)
-        std.hot.box_restore(move lease, move m)
-        ok
-    }
-    fn set_music_volume(id: fletch_audio.MusicId, volume: f32) {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        m.set_music_volume(id, volume)
-        std.hot.box_restore(move lease, move m)
-    }
-    fn set_music_pitch(id: fletch_audio.MusicId, pitch: f32) {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        m.set_music_pitch(id, pitch)
-        std.hot.box_restore(move lease, move m)
-    }
-    fn set_music_pan(id: fletch_audio.MusicId, pan: f32) {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        m.set_music_pan(id, pan)
-        std.hot.box_restore(move lease, move m)
-    }
-    fn set_music_looping(id: fletch_audio.MusicId, looping: bool) {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        m.set_music_looping(id, looping)
-        std.hot.box_restore(move lease, move m)
-    }
-    fn get_music_time_length(id: fletch_audio.MusicId) -> f32 {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        let t = m.get_music_time_length(id)
-        std.hot.box_restore(move lease, move m)
-        t
-    }
-    fn get_music_time_played(id: fletch_audio.MusicId) -> f32 {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        let t = m.get_music_time_played(id)
-        std.hot.box_restore(move lease, move m)
-        t
-    }
-    fn update_music_stream(id: fletch_audio.MusicId) {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        m.update_music_stream(id)
-        std.hot.box_restore(move lease, move m)
-    }
+    fn is_music_valid(id: fletch_audio.MusicId) -> bool { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.is_music_valid(id) } }
+    fn play_music(id: fletch_audio.MusicId) { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.play_music(id) } }
+    fn play_music_sync(ids: [fletch_audio.MusicId]) -> u32 { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.play_music_sync(ids) } }
+    fn pause_music(id: fletch_audio.MusicId) { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.pause_music(id) } }
+    fn resume_music(id: fletch_audio.MusicId) { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.resume_music(id) } }
+    fn stop_music(id: fletch_audio.MusicId) { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.stop_music(id) } }
+    fn seek_music(id: fletch_audio.MusicId, seconds: f32) -> bool { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.seek_music(id, seconds) } }
+    fn is_music_playing(id: fletch_audio.MusicId) -> bool { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.is_music_playing(id) } }
+    fn set_music_volume(id: fletch_audio.MusicId, volume: f32) { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.set_music_volume(id, volume) } }
+    fn set_music_pitch(id: fletch_audio.MusicId, pitch: f32) { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.set_music_pitch(id, pitch) } }
+    fn set_music_pan(id: fletch_audio.MusicId, pan: f32) { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.set_music_pan(id, pan) } }
+    fn set_music_looping(id: fletch_audio.MusicId, looping: bool) { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.set_music_looping(id, looping) } }
+    fn get_music_time_length(id: fletch_audio.MusicId) -> f32 { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.get_music_time_length(id) } }
+    fn get_music_time_played(id: fletch_audio.MusicId) -> f32 { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.get_music_time_played(id) } }
+    fn update_music_stream(id: fletch_audio.MusicId) { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.update_music_stream(id) } }
     fn set_master_effect(slot: u32, effect: fletch_audio.AudioEffect) {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        m.set_master_effect(slot, effect)
+        let bufs = fletch_audio.Mixer.prepare_effect_bufs(env.mixer_sr, effect)
+        let (lease, m) = acquire_mac_mixer(env.mixer_box, env.mixer_key)
+        let _old = m.set_master_effect_with_bufs(slot, effect, move bufs)
         std.hot.box_restore(move lease, move m)
     }
-    fn clear_master_effects() {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        m.clear_master_effects()
-        std.hot.box_restore(move lease, move m)
-    }
+    fn clear_master_effects() { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.clear_master_effects() } }
     fn set_bus_effect(bus: fletch_audio.AudioBus, slot: u32, effect: fletch_audio.AudioEffect) {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        m.set_bus_effect(bus, slot, effect)
+        let bufs = fletch_audio.Mixer.prepare_effect_bufs(env.mixer_sr, effect)
+        let (lease, m) = acquire_mac_mixer(env.mixer_box, env.mixer_key)
+        let _old = m.set_bus_effect_with_bufs(bus, slot, effect, move bufs)
         std.hot.box_restore(move lease, move m)
     }
-    fn clear_bus_effects(bus: fletch_audio.AudioBus) {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        m.clear_bus_effects(bus)
-        std.hot.box_restore(move lease, move m)
-    }
-    fn get_bus_duck_gain() -> f32 {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        let g = m.get_bus_duck_gain()
-        std.hot.box_restore(move lease, move m)
-        g
-    }
-    fn set_master_volume(volume: f32) {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        m.set_master_volume(volume)
-        std.hot.box_restore(move lease, move m)
-    }
-    fn set_bus_volume(bus: fletch_audio.AudioBus, volume: f32) {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        m.set_bus_volume(bus, volume)
-        std.hot.box_restore(move lease, move m)
-    }
-    fn get_bus_volume(bus: fletch_audio.AudioBus) -> f32 {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        let v = m.get_bus_volume(bus)
-        std.hot.box_restore(move lease, move m)
-        v
-    }
-    fn play_sound_on_bus(id: fletch_audio.SoundId, bus: fletch_audio.AudioBus, volume: f32, pan: f32, pitch: f32, looping: bool) -> i32 {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        let vi = m.play_on_bus(id, bus, volume, pan, pitch, looping)
-        std.hot.box_restore(move lease, move m)
-        vi
-    }
-    fn play_sound_3d_on_bus(id: fletch_audio.SoundId, bus: fletch_audio.AudioBus, source: fletch_audio.AudioSource3D, volume: f32, looping: bool) -> i32 {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        let vi = m.play_3d_on_bus(id, bus, source, volume, looping)
-        std.hot.box_restore(move lease, move m)
-        vi
-    }
-    fn set_music_bus(id: fletch_audio.MusicId, bus: fletch_audio.AudioBus) {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        m.set_music_bus(id, bus)
-        std.hot.box_restore(move lease, move m)
-    }
-    fn set_bus_ducking(bus: fletch_audio.AudioBus, mode: fletch_audio.AudioDuckMode, target_gain: f32, attack_sec: f32, release_sec: f32) {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        m.set_bus_ducking(bus, mode, target_gain, attack_sec, release_sec)
-        std.hot.box_restore(move lease, move m)
-    }
-    fn trigger_bus_duck(active: bool) {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        m.trigger_bus_duck(active)
-        std.hot.box_restore(move lease, move m)
-    }
-    fn set_music_loop_points(id: fletch_audio.MusicId, start_sec: f32, end_sec: f32, xfade_sec: f32) -> bool {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        let ok = m.set_music_loop_points(id, start_sec, end_sec, xfade_sec)
-        std.hot.box_restore(move lease, move m)
-        ok
-    }
-    fn fade_music(id: fletch_audio.MusicId, target_volume: f32, duration_sec: f32, stop_on_end: bool) -> bool {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        let ok = m.fade_music(id, target_volume, duration_sec, stop_on_end)
-        std.hot.box_restore(move lease, move m)
-        ok
-    }
-    fn crossfade_music(from_id: fletch_audio.MusicId, to_id: fletch_audio.MusicId, duration_sec: f32) -> bool {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        let ok = m.crossfade_music(from_id, to_id, duration_sec)
-        std.hot.box_restore(move lease, move m)
-        ok
-    }
-    fn play_sound_priority(id: fletch_audio.SoundId, bus: fletch_audio.AudioBus, volume: f32, pan: f32, pitch: f32, looping: bool, priority: i32) -> i32 {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        let vi = m.play_on_bus_priority(id, bus, volume, pan, pitch, looping, priority)
-        std.hot.box_restore(move lease, move m)
-        vi
-    }
-    fn play_sound_3d_priority(id: fletch_audio.SoundId, bus: fletch_audio.AudioBus, source: fletch_audio.AudioSource3D, volume: f32, looping: bool, priority: i32) -> i32 {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        let vi = m.play_3d_on_bus_priority(id, bus, source, volume, looping, priority)
-        std.hot.box_restore(move lease, move m)
-        vi
-    }
-    fn set_voice_priority(voice_idx: i32, priority: i32) {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        m.set_voice_priority(voice_idx, priority)
-        std.hot.box_restore(move lease, move m)
-    }
-    fn set_voice_stealing(enabled: bool) {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        m.set_voice_stealing(enabled)
-        std.hot.box_restore(move lease, move m)
-    }
-    fn active_voices() -> u32 {
-        let (raw, key) = get_mac_mixer_box(state)
-        let (lease, m) = acquire_mac_mixer(raw, key)
-        let n = m.active_voice_count()
-        std.hot.box_restore(move lease, move m)
-        n
-    }
+    fn clear_bus_effects(bus: fletch_audio.AudioBus) { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.clear_bus_effects(bus) } }
+    fn get_bus_duck_gain() -> f32 { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.get_bus_duck_gain() } }
+    fn set_master_volume(volume: f32) { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.set_master_volume(volume) } }
+    fn set_bus_volume(bus: fletch_audio.AudioBus, volume: f32) { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.set_bus_volume(bus, volume) } }
+    fn get_bus_volume(bus: fletch_audio.AudioBus) -> f32 { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.get_bus_volume(bus) } }
+    fn play_sound_on_bus(id: fletch_audio.SoundId, bus: fletch_audio.AudioBus, volume: f32, pan: f32, pitch: f32, looping: bool) -> i32 { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.play_on_bus(id, bus, volume, pan, pitch, looping) } }
+    fn play_sound_3d_on_bus(id: fletch_audio.SoundId, bus: fletch_audio.AudioBus, source: fletch_audio.AudioSource3D, volume: f32, looping: bool) -> i32 { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.play_3d_on_bus(id, bus, source, volume, looping) } }
+    fn set_music_bus(id: fletch_audio.MusicId, bus: fletch_audio.AudioBus) { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.set_music_bus(id, bus) } }
+    fn set_bus_ducking(bus: fletch_audio.AudioBus, mode: fletch_audio.AudioDuckMode, target_gain: f32, attack_sec: f32, release_sec: f32) { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.set_bus_ducking(bus, mode, target_gain, attack_sec, release_sec) } }
+    fn trigger_bus_duck(active: bool) { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.trigger_bus_duck(active) } }
+    fn set_music_loop_points(id: fletch_audio.MusicId, start_sec: f32, end_sec: f32, xfade_sec: f32) -> bool { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.set_music_loop_points(id, start_sec, end_sec, xfade_sec) } }
+    fn fade_music(id: fletch_audio.MusicId, target_volume: f32, duration_sec: f32, stop_on_end: bool) -> bool { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.fade_music(id, target_volume, duration_sec, stop_on_end) } }
+    fn crossfade_music(from_id: fletch_audio.MusicId, to_id: fletch_audio.MusicId, duration_sec: f32) -> bool { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.crossfade_music(from_id, to_id, duration_sec) } }
+    fn play_sound_priority(id: fletch_audio.SoundId, bus: fletch_audio.AudioBus, volume: f32, pan: f32, pitch: f32, looping: bool, priority: i32) -> i32 { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.play_on_bus_priority(id, bus, volume, pan, pitch, looping, priority) } }
+    fn play_sound_3d_priority(id: fletch_audio.SoundId, bus: fletch_audio.AudioBus, source: fletch_audio.AudioSource3D, volume: f32, looping: bool, priority: i32) -> i32 { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.play_3d_on_bus_priority(id, bus, source, volume, looping, priority) } }
+    fn set_voice_priority(voice_idx: i32, priority: i32) { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.set_voice_priority(voice_idx, priority) } }
+    fn set_voice_stealing(enabled: bool) { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.set_voice_stealing(enabled) } }
+    fn active_voices() -> u32 { with_mac_mixer(env.mixer_box, env.mixer_key) { mut m => m.active_voice_count() } }
     fn pump_audio(frames: u64) -> u64 {
-        Shared.with_mutex(state) { mut s => s.pump(frames) }
+        Shared.with_mutex(env.state) { mut s => s.pump(frames) }
+    }
+    fn pull_test_frames(frames: u64) -> Vec<f32> {
+        let out: Vec<f32> = Vec.filled(frames * 2u64, 0.0f32)
+        let got = Shared.with_mutex(env.state) { s =>
+            if s.handle != 0u64 { MacSys.audio_pull_test(s.handle, mut out).to_u64() } else { 0u64 }
+        }
+        if got >= frames {
+            return out
+        }
+        let trimmed: Vec<f32> = Vec.with_capacity(got * 2u64)
+        for i in 0..(got * 2u64) {
+            trimmed.push(out[i])
+        }
+        trimmed
     }
     fn queued_frames() -> u32 {
-        Shared.with_mutex(state) { s =>
+        Shared.with_mutex(env.state) { s =>
             if s.handle != 0u64 { MacSys.audio_queued_frames(s.handle) } else { 0u32 }
         }
     }
     fn is_audio_live() -> bool {
-        Shared.with_mutex(state) { s =>
+        Shared.with_mutex(env.state) { s =>
             s.handle != 0u64 && MacSys.audio_is_live(s.handle) != 0
-        }
-    }
-    fn pull_test_frames(frames: u64) -> Vec<f32> {
-        Shared.with_mutex(state) { s =>
-            let out: Vec<f32> = Vec.filled(frames * 2u64, 0.0f32)
-            if s.handle != 0u64 {
-                let _ = MacSys.audio_pull_test(s.handle, mut out)
-            }
-            out
         }
     }
 }
