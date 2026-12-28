@@ -10,6 +10,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -239,6 +240,7 @@ typedef struct FletchLinuxWindow {
     uint32_t wl_rep_key;
     uint32_t wl_rep_cp;
     uint64_t wl_rep_next_ns;
+    uint8_t wl_key_down[256];
     struct {
         uint32_t id;
         struct wl_output *obj;
@@ -640,7 +642,18 @@ static void wl_kb_enter(
     struct wl_surface *surface,
     struct wl_array *keys
 ) {
-    (void)data; (void)kb; (void)serial; (void)surface; (void)keys;
+    (void)kb; (void)serial; (void)surface;
+    FletchLinuxWindow *win = (FletchLinuxWindow *)data;
+    if (win == NULL || keys == NULL || keys->data == NULL) return;
+    const uint32_t *arr = (const uint32_t *)keys->data;
+    size_t count = keys->size / sizeof(uint32_t);
+    for (size_t i = 0u; i < count; i++) {
+        uint32_t k = arr[i];
+        if (k < 256u && !win->wl_key_down[k]) {
+            win->wl_key_down[k] = 1u;
+            linux_push_event(win, FLETCH_EV_KEY_DOWN, k, 0.0f, 0.0f);
+        }
+    }
 }
 
 static void linux_stop_all_rumble(FletchLinuxWindow *win);
@@ -654,6 +667,12 @@ static void wl_kb_leave(
     (void)kb; (void)serial; (void)surface;
     FletchLinuxWindow *win = (FletchLinuxWindow *)data;
     if (win != NULL) {
+        for (uint32_t k = 0u; k < 256u; k++) {
+            if (win->wl_key_down[k]) {
+                win->wl_key_down[k] = 0u;
+                linux_push_event(win, FLETCH_EV_KEY_UP, k, 0.0f, 0.0f);
+            }
+        }
         win->wl_rep_active = 0;
         linux_stop_all_rumble(win);
     }
@@ -669,6 +688,7 @@ static void wl_kb_key(
 ) {
     (void)kb; (void)serial; (void)time_ms;
     FletchLinuxWindow *win = (FletchLinuxWindow *)data;
+    if (key < 256u) win->wl_key_down[key] = (state != 0u) ? 1u : 0u;
     linux_push_event(win, state != 0u ? FLETCH_EV_KEY_DOWN : FLETCH_EV_KEY_UP, key, 0.0f, 0.0f);
     if (state == 0u) {
         if (win->wl_rep_active && win->wl_rep_key == key) win->wl_rep_active = 0;
@@ -833,12 +853,21 @@ static void wl_ptr_axis(
     }
 }
 
+static void wl_ptr_frame(void *d, struct wl_pointer *p) { (void)d; (void)p; }
+static void wl_ptr_axis_source(void *d, struct wl_pointer *p, uint32_t s) { (void)d; (void)p; (void)s; }
+static void wl_ptr_axis_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t a) { (void)d; (void)p; (void)t; (void)a; }
+static void wl_ptr_axis_discrete(void *d, struct wl_pointer *p, uint32_t a, int32_t v) { (void)d; (void)p; (void)a; (void)v; }
+
 static const struct wl_pointer_listener k_wl_ptr_listener = {
     .enter = wl_ptr_enter,
     .leave = wl_ptr_leave,
     .motion = wl_ptr_motion,
     .button = wl_ptr_button,
     .axis = wl_ptr_axis,
+    .frame = wl_ptr_frame,
+    .axis_source = wl_ptr_axis_source,
+    .axis_stop = wl_ptr_axis_stop,
+    .axis_discrete = wl_ptr_axis_discrete,
 };
 
 static void wl_touch_down(
@@ -1123,10 +1152,21 @@ static void wl_dnd_drop(void *data, struct wl_data_device *dev) {
             uint8_t buf[8192];
             size_t total = 0u;
             struct pollfd pf = { .fd = pfd[0], .events = POLLIN, .revents = 0 };
-            for (int iter = 0; iter < 20 && total < sizeof(buf) - 1u; iter++) {
-                int pr = poll(&pf, 1, 25);
+            int eintr = 0;
+            for (int iter = 0; iter < 5 && total < sizeof(buf) - 1u; iter++) {
+                int pr = poll(&pf, 1, 10);
+                if (pr < 0 && errno == EINTR) {
+                    if (++eintr > 16) break;
+                    iter--;
+                    continue;
+                }
                 if (pr <= 0) break;
                 ssize_t r = read(pfd[0], buf + total, sizeof(buf) - 1u - total);
+                if (r < 0 && errno == EINTR) {
+                    if (++eintr > 16) break;
+                    iter--;
+                    continue;
+                }
                 if (r <= 0) break;
                 total += (size_t)r;
             }
@@ -1275,8 +1315,11 @@ static void wl_seat_caps(void *data, struct wl_seat *seat, uint32_t caps) {
     }
 }
 
+static void wl_seat_name(void *d, struct wl_seat *s, const char *name) { (void)d; (void)s; (void)name; }
+
 static const struct wl_seat_listener k_wl_seat_listener = {
     .capabilities = wl_seat_caps,
+    .name = wl_seat_name,
 };
 
 static void wl_output_geom(void *d, struct wl_output *o, int32_t x, int32_t y, int32_t pw, int32_t ph, int32_t sp, const char *mk, const char *md, int32_t tr) {
@@ -1907,6 +1950,8 @@ uint64_t fletch_linux_window_create(const char *title, uint32_t w, uint32_t h) {
     win->width = w;
     win->height = h;
     win->backend = FLETCH_BACKEND_HEADLESS;
+    win->clear_rgba[3] = 255u;
+    win->pending_clear = 1;
 #if FLETCH_HAVE_JOYSTICK
     for (int i = 0; i < 4; i++) {
         win->js_fds[i] = -1;
@@ -3110,6 +3155,15 @@ static int32_t fletch_linux_run_stdin(char *const argv[], const uint8_t *data, s
         _exit(127);
     }
     (void)close(pfd[0]);
+    sigset_t sp_set, sp_old, sp_pend;
+    sigemptyset(&sp_set);
+    sigaddset(&sp_set, SIGPIPE);
+    int sp_masked = (pthread_sigmask(SIG_BLOCK, &sp_set, &sp_old) == 0);
+    int sp_was_pending = 0;
+    if (sp_masked) {
+        sigemptyset(&sp_pend);
+        if (sigpending(&sp_pend) == 0 && sigismember(&sp_pend, SIGPIPE)) sp_was_pending = 1;
+    }
     size_t sent = 0u;
     while (sent < len) {
         ssize_t n = write(pfd[1], data + sent, len - sent);
@@ -3122,6 +3176,13 @@ static int32_t fletch_linux_run_stdin(char *const argv[], const uint8_t *data, s
         }
     }
     (void)close(pfd[1]);
+    if (sp_masked) {
+        if (!sp_was_pending) {
+            struct timespec ts = { 0, 0 };
+            (void)sigtimedwait(&sp_set, NULL, &ts);
+        }
+        (void)pthread_sigmask(SIG_SETMASK, &sp_old, NULL);
+    }
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
@@ -4160,16 +4221,22 @@ float fletch_linux_backing_scale(uint64_t handle) {
         if (win->backend == FLETCH_BACKEND_X11 && win->x11_display != NULL) {
             char *rms = XResourceManagerString(win->x11_display);
             if (rms != NULL) {
-                const char *dpi_p = strstr(rms, "Xft.dpi:");
-                if (dpi_p != NULL) {
-                    float dpi = strtof(dpi_p + 8, NULL);
-                    if (dpi >= 48.0f && dpi <= 480.0f) {
-                        float sc = dpi / 96.0f;
-                        if (sc < 0.5f) sc = 0.5f;
-                        if (sc > 4.0f) sc = 4.0f;
-                        win->backing_scale = sc;
-                        return sc;
+                const char *line = rms;
+                while (*line != '\0') {
+                    if (strncmp(line, "Xft.dpi:", 8u) == 0) {
+                        float dpi = strtof(line + 8, NULL);
+                        if (dpi >= 48.0f && dpi <= 480.0f) {
+                            float sc = dpi / 96.0f;
+                            if (sc < 0.5f) sc = 0.5f;
+                            if (sc > 4.0f) sc = 4.0f;
+                            win->backing_scale = sc;
+                            return sc;
+                        }
+                        break;
                     }
+                    const char *nl = strchr(line, '\n');
+                    if (nl == NULL) break;
+                    line = nl + 1;
                 }
             }
         }

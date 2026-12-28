@@ -1607,20 +1607,23 @@ int32_t fletch_android_handle_input_event(uint64_t handle, const AInputEvent *ev
         if (masked == AMOTION_EVENT_ACTION_MOVE) {
             for (size_t i = 0u; i < count; i++) {
                 int32_t pid = AMotionEvent_getPointerId(ev, i);
-                linux_push_event(win, FLETCH_EV_TOUCH_MOVE, (uint32_t)(pid + 1), AMotionEvent_getX(ev, i), AMotionEvent_getY(ev, i));
+                if (pid >= 0 && pid < INT32_MAX) {
+                    linux_push_event(win, FLETCH_EV_TOUCH_MOVE, (uint32_t)pid + 1u, AMotionEvent_getX(ev, i), AMotionEvent_getY(ev, i));
+                }
             }
             return 1;
         }
         if (ptr_idx < count) {
             int32_t pid = AMotionEvent_getPointerId(ev, ptr_idx);
+            if (pid < 0 || pid >= INT32_MAX) return 0;
             float x = AMotionEvent_getX(ev, ptr_idx);
             float y = AMotionEvent_getY(ev, ptr_idx);
             if (masked == AMOTION_EVENT_ACTION_DOWN || masked == AMOTION_EVENT_ACTION_POINTER_DOWN) {
-                linux_push_event(win, FLETCH_EV_TOUCH_DOWN, (uint32_t)(pid + 1), x, y);
+                linux_push_event(win, FLETCH_EV_TOUCH_DOWN, (uint32_t)pid + 1u, x, y);
                 return 1;
             }
             if (masked == AMOTION_EVENT_ACTION_UP || masked == AMOTION_EVENT_ACTION_POINTER_UP) {
-                linux_push_event(win, FLETCH_EV_TOUCH_UP, (uint32_t)(pid + 1), x, y);
+                linux_push_event(win, FLETCH_EV_TOUCH_UP, (uint32_t)pid + 1u, x, y);
                 return 1;
             }
         }
