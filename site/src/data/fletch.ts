@@ -883,15 +883,15 @@ export const PRODUCTION_SHOWCASE: ProductionShowcase = {
 };
 
 export const DOCS_NAV: DocNavEntry[] = [
-  { slug: '', title: 'Getting Started', section: 'Start', order: 1, shortDesc: 'Install Blood 0.0.22, pick pure packages, render a headless frame, and launch a live native window.' },
-  { slug: 'packages', title: 'Packages & Migration', section: 'Start', order: 2, shortDesc: 'Acyclic 8-package DAG, granular .Git recipes, allow_callbacks rules, and full beta.11 → beta.12 migration guide.' },
-  { slug: 'architecture', title: 'Architecture & Effects', section: 'Start', order: 3, shortDesc: 'caps: [] core boundary, service/layer/provide swap example, generational handles, and 400B PBR ABI.' },
-  { slug: 'rendering-2d', title: '2D Rendering, Paths & PostFX', section: 'Rendering & UI', order: 4, shortDesc: 'Camera2D, Batcher, KTX2/mipmaps, HDR/MSAA RTs, Path2D AA, 16 PostFX presets, sprites, particles, and trails.' },
-  { slug: 'rendering', title: '3D Rendering & Shaders', section: 'Rendering & UI', order: 5, shortDesc: 'Camera3D, 16-light PBR GGX/clearcoat/SSS, CSM/PCSS, Skybox3D/IBL, WGSL Shader3D, GpuMeshId, glTF, and QEM LOD.' },
-  { slug: 'ui-typography', title: 'Studio UI & Typography', section: 'Rendering & UI', order: 6, shortDesc: 'Immediate-mode UiContext, Studio editor widgets, modals, gamepad focus, TTF/TTC/CFF1/SDF, GSUB/GPOS, and bidi.' },
-  { slug: 'simulation', title: 'Simulation & Physics', section: 'Physics & World', order: 7, shortDesc: 'fletch_physics2d (Chain2D, 12-color TGS, FPS2) and fletch_physics3d (QuadBvh3D, CCD, 3-phase islands, Ragdoll3D, Cloth3D, FPS3).' },
-  { slug: 'world-ai', title: 'World, Terrain & AI', section: 'Physics & World', order: 8, shortDesc: 'TerrainField DDA, decals, prop scatter, Bvh3D, NavMesh3D funnel, TileMap2D, GridAStar, FlowField2D, boids, and IK.' },
-  { slug: 'audio-input', title: 'Audio, Input & Replays', section: 'Audio, Platform & Proof', order: 9, shortDesc: 'fletch_audio (WAV/FLAC/QOA/Ogg/MP3, voice stealing, pull threads, DSP), 82-key Input, OS services, and FRPL replays.' },
-  { slug: 'backends', title: 'Backends & Wasm32', section: 'Audio, Platform & Proof', order: 10, shortDesc: '7 targets, shared c_shared/ cores, allow_callbacks rules, GpuPassCanvas, 1024-f AudioWorklet, and 4-demo ThinLTO builds.' },
-  { slug: 'verification', title: 'Verification & Benchmarks', section: 'Audio, Platform & Proof', order: 11, shortDesc: '92/92 proved kernels, headless testing, property fuzzing, and honest Box2D/Jolt/Raylib head-to-head results.' },
+  { slug: '', title: 'Quick Start', section: 'Start', order: 1, shortDesc: 'Install Blood and Fletch, render a deterministic headless frame, and launch a live native window.' },
+  { slug: 'packages', title: 'Packages & Project Setup', section: 'Start', order: 2, shortDesc: 'Modular 8-package pure DAG, granular manifests, allow_callbacks rules, and upgrade guide.' },
+  { slug: 'architecture', title: 'Architecture & Effects', section: 'Start', order: 3, shortDesc: 'Pure caps:[] core, service/layer/provide effects, coordinates, handles, and GPU ABI.' },
+  { slug: 'rendering-2d', title: '2D Rendering & PostFX', section: 'Rendering & UI', order: 4, shortDesc: 'Batcher, Camera2D, KTX2/mipmaps, HDR/MSAA RTs, Path2D AA, 16 PostFX passes, sprites, and trails.' },
+  { slug: 'rendering', title: '3D Rendering, PBR & Shaders', section: 'Rendering & UI', order: 5, shortDesc: 'Camera3D, 16-light PBR, CSM/PCSS shadows, Skybox3D/IBL, GpuMeshId, GPU skinning, glTF, and Shader3D.' },
+  { slug: 'ui-typography', title: 'UI & Typography', section: 'Rendering & UI', order: 6, shortDesc: 'Immediate-mode UiContext, Studio widgets, modals, gamepad focus, TTF/CFF1/SDF, and OpenType shaping.' },
+  { slug: 'simulation', title: 'Physics & Collision', section: 'Physics & World', order: 7, shortDesc: 'CollisionWorld vs PhysicsWorld, 2D TGS/Chain2D/FPS2, 3D GJK/CCD/islands, Ragdoll3D, Cloth3D, and FPS3.' },
+  { slug: 'world-ai', title: 'Terrain, Navigation & AI', section: 'Physics & World', order: 8, shortDesc: 'TerrainField DDA, scatter, decals, Bvh3D, IK, TileMap2D, GridAStar, FlowField2D, and NavMesh3D.' },
+  { slug: 'audio-input', title: 'Audio, Input & Replays', section: 'Audio, Platform & Proof', order: 9, shortDesc: 'Standalone audio codecs, voice stealing, pull threads, DSP, input/IME/OS services, and FRPL replays.' },
+  { slug: 'backends', title: 'Backends & Web Deployment', section: 'Audio, Platform & Proof', order: 10, shortDesc: 'Tier-1/Tier-2 target matrix, native linking, zero-import Wasm32, WebGPU/WebGL2 fallback, and ThinLTO.' },
+  { slug: 'verification', title: 'Testing, Proofs & Benchmarks', section: 'Audio, Platform & Proof', order: 11, shortDesc: 'Headless testing, FRPL replays, property fuzzing, 92 proved kernels, and honest head-to-head benchmarks.' },
 ];
