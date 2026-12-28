@@ -30,7 +30,7 @@ An objective engineering comparison of Fletch (`v0.1.0-beta.15`) against establi
 - **MonoGame / FNA:** Mature C# cross-platform frameworks with broad console/tooling ecosystems and strong 2D/3D batching; require a .NET runtime/GC (larger web exports) compared to Fletch's zero-import Wasm32 and pure `caps: []` simulation core.
 - **Sokol (`sokol_gfx` / `sokol_app`):** Minimal single-header C libraries with tiny binaries and direct Metal/D3D11/Vulkan/WebGPU/GL ergonomics. Sokol intentionally stops at thin OS/GFX wrappers, whereas Fletch bundles physics, collision, UI, typography, codecs, and single-source WGSL translation.
 - **Macroquad:** Ergonomic single-crate Rust 2D/3D engine with zero-setup native + Wasm32 builds; lightweight rendering scope without Fletch's split physics/collision stack, CSM/PBR/skinning pipeline, or `--prove` static bounds verification.
-- **Bones (`fishfolk/bones`):** Pure deterministic ECS/Bevy-aligned game-logic core engineered for rollback netcode and headless simulation; closest philosophical peer to Fletch's pure core, while Fletch adds integrated 2D/3D rendering, native backends, and Wasm32 delivery in one workspace.
+- **Bones (`spacemandev-git/bones-games-engine`):** Blood-native AI-first game engine targeting native and WebGPU from a single source without a traditional visual editor. Fletch differs in emphasizing Raylib-style explicit immediate-mode APIs, a 10-package pure `caps: []` DAG, `92` statically proved hot-loop kernels, and built-in collision/physics/typography/audio codecs. *(Distinct from `fishfolk/bones`, the Rust/Bevy rollback meta-engine.)*
 
 ## Physics & Collision Comparison
 

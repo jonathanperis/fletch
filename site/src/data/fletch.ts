@@ -717,7 +717,7 @@ export const PROVED_KERNELS: ProvedKernel[] = [
   { fn: 'fletch_physics2d.quad_bvh2d_query_aabb', module: 'dyn_bvh2d.blood', proved: 11, category: 'Physics', note: '4-wide SIMD QuadBvh2D AABB query' },
   { fn: 'fletch_physics2d.quad_bvh2d_query_ray', module: 'dyn_bvh2d.blood', proved: 11, category: 'Physics', note: '4-wide SIMD QuadBvh2D ray query' },
   { fn: 'fletch_physics2d.ContactManifoldCache2D.lookup_point', module: 'physics2d_tgs.blood', proved: 33, category: 'Physics', note: '2D manifold cache lookup' },
-  { fn: 'fletch_physics2d.ContactManifoldCache2D.store_point', module: 'physics2d_tgs.blood', proved: 29, category: 'Physics', note: '2D manifold cache insert' },
+  { fn: 'fletch_physics2d.ContactManifoldCache2D.store_point', module: 'physics2d_tgs.blood', proved: 33, category: 'Physics', note: '2D manifold cache insert' },
   { fn: 'fletch_physics2d.physics2d_recycle_contacts_x8', module: 'physics2d_tgs.blood', proved: 41, category: 'Physics', note: '8-wide 2D dirty-pose contact recycle' },
   { fn: 'fletch_physics2d.physics2d_solve_aosoa_block_x8', module: 'physics2d_tgs.blood', proved: 103, category: 'Physics', note: 'AoSoA 8-wide SIMD 2D TGS solver' },
   { fn: 'fletch_physics2d.physics2d_integrate_vel', module: 'physics2d.blood', proved: 29, category: 'Physics', note: '3-DOF 2D TGS velocity integration' },
