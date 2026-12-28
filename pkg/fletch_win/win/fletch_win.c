@@ -1178,6 +1178,7 @@ typedef struct FletchWinRtSlot {
 
 typedef struct FletchWinShaderSlot {
     ID3D11VertexShader *vs;
+    ID3D11VertexShader *vs_quad;
     ID3D11PixelShader *ps;
     uint32_t gen;
     uint32_t alive;
@@ -1309,6 +1310,9 @@ typedef struct FletchWinCtx {
     ID3D11Buffer *cb_sky;
     ID3D11Buffer *cb_sh_frame;
     ID3D11Buffer *cb_sh_params;
+    ID3D11InputLayout *il_sh_quad;
+    ID3D11Buffer *vb_sh_quad;
+    size_t vb_sh_quad_cap;
     ID3D11RasterizerState *rs;
     ID3D11RasterizerState *rs3d[3];
     ID3D11DepthStencilState *ds2d;
@@ -2535,11 +2539,14 @@ void fletch_win_destroy(uint64_t handle) {
     if (c->shaders != NULL) {
         for (size_t i = 0u; i < c->sh_len; i++) {
             if (c->shaders[i].ps != NULL) ID3D11PixelShader_Release(c->shaders[i].ps);
+            if (c->shaders[i].vs_quad != NULL) ID3D11VertexShader_Release(c->shaders[i].vs_quad);
             if (c->shaders[i].vs != NULL) ID3D11VertexShader_Release(c->shaders[i].vs);
         }
         free(c->shaders);
     }
     free(c->sh_free);
+    if (c->vb_sh_quad != NULL) ID3D11Buffer_Release(c->vb_sh_quad);
+    if (c->il_sh_quad != NULL) ID3D11InputLayout_Release(c->il_sh_quad);
     if (c->cb_sh_params != NULL) ID3D11Buffer_Release(c->cb_sh_params);
     if (c->cb_sh_frame != NULL) ID3D11Buffer_Release(c->cb_sh_frame);
     if (c->cb_sky != NULL) ID3D11Buffer_Release(c->cb_sky);
@@ -5395,28 +5402,59 @@ int32_t fletch_win_offscreen_readback(uint64_t handle, uint8_t *out_rgba, size_t
     return 1;
 }
 
+static int win_bytes_contains(const uint8_t *buf, size_t len, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0u || nlen > len) return 0;
+    for (size_t i = 0u; i + nlen <= len; i++) {
+        if (memcmp(buf + i, needle, nlen) == 0) return 1;
+    }
+    return 0;
+}
+
 uint64_t fletch_win_shader_create(uint64_t handle, const uint8_t *hlsl_src, size_t hlsl_len) {
     if (handle == 0u || hlsl_src == NULL || hlsl_len == 0u || hlsl_len >= 16u * 1024u * 1024u) return 0u;
     FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
     if (!c->d3d_ready) return 0u;
-    ID3DBlob *vsb = NULL, *psb = NULL;
+    ID3DBlob *vsb = NULL, *psb = NULL, *vqsb = NULL;
     int compiled = win_compile_hlsl_len((const char *)hlsl_src, hlsl_len, "vs_main", "vs_5_0", &vsb) &&
                    win_compile_hlsl_len((const char *)hlsl_src, hlsl_len, "ps_main", "ps_5_0", &psb);
+    int has_quad = win_bytes_contains(hlsl_src, hlsl_len, "vs_quad_main");
+    if (compiled && has_quad) {
+        compiled = win_compile_hlsl_len((const char *)hlsl_src, hlsl_len, "vs_quad_main", "vs_5_0", &vqsb);
+    }
     if (!compiled) {
         if (vsb != NULL) ID3D10Blob_Release(vsb);
         if (psb != NULL) ID3D10Blob_Release(psb);
+        if (vqsb != NULL) ID3D10Blob_Release(vqsb);
         return 0u;
     }
     ID3D11VertexShader *vs = NULL;
+    ID3D11VertexShader *vs_quad = NULL;
     ID3D11PixelShader *ps = NULL;
     HRESULT hrv = ID3D11Device_CreateVertexShader(c->dev, ID3D10Blob_GetBufferPointer(vsb), ID3D10Blob_GetBufferSize(vsb), NULL, &vs);
     HRESULT hrp = ID3D11Device_CreatePixelShader(c->dev, ID3D10Blob_GetBufferPointer(psb), ID3D10Blob_GetBufferSize(psb), NULL, &ps);
+    HRESULT hrvq = S_OK;
+    if (vqsb != NULL) {
+        hrvq = ID3D11Device_CreateVertexShader(c->dev, ID3D10Blob_GetBufferPointer(vqsb), ID3D10Blob_GetBufferSize(vqsb), NULL, &vs_quad);
+        if (SUCCEEDED(hrvq) && c->il_sh_quad == NULL) {
+            D3D11_INPUT_ELEMENT_DESC qdesc[4] = {
+                { "TEXCOORD", 0u, DXGI_FORMAT_R32G32B32A32_FLOAT, 0u, 0u, D3D11_INPUT_PER_INSTANCE_DATA, 1u },
+                { "TEXCOORD", 1u, DXGI_FORMAT_R32G32B32A32_FLOAT, 0u, 16u, D3D11_INPUT_PER_INSTANCE_DATA, 1u },
+                { "TEXCOORD", 2u, DXGI_FORMAT_R32G32B32A32_FLOAT, 0u, 32u, D3D11_INPUT_PER_INSTANCE_DATA, 1u },
+                { "TEXCOORD", 3u, DXGI_FORMAT_R32G32B32A32_FLOAT, 0u, 48u, D3D11_INPUT_PER_INSTANCE_DATA, 1u },
+            };
+            (void)ID3D11Device_CreateInputLayout(c->dev, qdesc, 4u, ID3D10Blob_GetBufferPointer(vqsb), ID3D10Blob_GetBufferSize(vqsb), &c->il_sh_quad);
+        }
+        ID3D10Blob_Release(vqsb);
+    }
     ID3D10Blob_Release(vsb);
     ID3D10Blob_Release(psb);
     int okv = win_check_hr(c, hrv);
     int okp = win_check_hr(c, hrp);
-    if (!okv || !okp || vs == NULL || ps == NULL) {
+    int okvq = win_check_hr(c, hrvq);
+    if (!okv || !okp || !okvq || vs == NULL || ps == NULL || (has_quad && (vs_quad == NULL || c->il_sh_quad == NULL))) {
         if (vs != NULL) ID3D11VertexShader_Release(vs);
+        if (vs_quad != NULL) ID3D11VertexShader_Release(vs_quad);
         if (ps != NULL) ID3D11PixelShader_Release(ps);
         return 0u;
     }
@@ -5429,6 +5467,7 @@ uint64_t fletch_win_shader_create(uint64_t handle, const uint8_t *hlsl_src, size
             FletchWinShaderSlot *ns = (FletchWinShaderSlot *)realloc(c->shaders, nc * sizeof(FletchWinShaderSlot));
             if (ns == NULL) {
                 ID3D11VertexShader_Release(vs);
+                if (vs_quad != NULL) ID3D11VertexShader_Release(vs_quad);
                 ID3D11PixelShader_Release(ps);
                 return 0u;
             }
@@ -5439,6 +5478,7 @@ uint64_t fletch_win_shader_create(uint64_t handle, const uint8_t *hlsl_src, size
         c->shaders[slot].gen = 1u;
     }
     c->shaders[slot].vs = vs;
+    c->shaders[slot].vs_quad = vs_quad;
     c->shaders[slot].ps = ps;
     c->shaders[slot].alive = 1u;
     return (uint64_t)slot | ((uint64_t)c->shaders[slot].gen << 32u);
@@ -5451,6 +5491,7 @@ int32_t fletch_win_shader_destroy(uint64_t handle, uint32_t slot, uint32_t gen) 
     FletchWinShaderSlot *ss = &c->shaders[slot];
     if (!ss->alive || ss->gen != gen) return 0;
     if (ss->ps != NULL) { ID3D11PixelShader_Release(ss->ps); ss->ps = NULL; }
+    if (ss->vs_quad != NULL) { ID3D11VertexShader_Release(ss->vs_quad); ss->vs_quad = NULL; }
     if (ss->vs != NULL) { ID3D11VertexShader_Release(ss->vs); ss->vs = NULL; }
     ss->alive = 0u;
     ss->gen = (ss->gen == 0xFFFFFFFFu) ? 1u : ss->gen + 1u;
@@ -5460,6 +5501,113 @@ int32_t fletch_win_shader_destroy(uint64_t handle, uint32_t slot, uint32_t gen) 
         if (nf != NULL) { c->sh_free = nf; c->sh_free_cap = nc; }
     }
     if (c->sh_free_len < c->sh_free_cap) c->sh_free[c->sh_free_len++] = slot;
+    return 1;
+}
+
+int32_t fletch_win_shader_draw_quads(
+    uint64_t handle,
+    uint32_t slot,
+    uint32_t gen,
+    uint32_t tex_slot,
+    uint32_t tex_gen,
+    const uint8_t *frame_bytes,
+    size_t frame_len,
+    const uint8_t *params_bytes,
+    size_t params_len,
+    const float *quads_f32,
+    size_t quads_f32_len
+) {
+    if (handle == 0u || gen == 0u || frame_bytes == NULL || frame_len < 32u) return 0;
+    size_t quad_count = quads_f32_len / 16u;
+    if (quad_count == 0u || quads_f32 == NULL) return 1;
+    if (!fletch_win_flush_2d(handle)) return 0;
+    FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
+    if (!c->d3d_ready || slot >= c->sh_len || c->il_sh_quad == NULL) return 0;
+    FletchWinShaderSlot *ss = &c->shaders[slot];
+    if (!ss->alive || ss->gen != gen || ss->vs_quad == NULL) return 0;
+    ID3D11RenderTargetView *rtv = NULL;
+    ID3D11DepthStencilView *dsv = NULL;
+    uint32_t aw = 0u, ah = 0u;
+    win_active_target(c, &rtv, &dsv, &aw, &ah);
+    if (rtv == NULL || aw == 0u || ah == 0u) return 0;
+
+    int64_t x0 = 0, y0 = 0, x1 = (int64_t)aw, y1 = (int64_t)ah;
+    if (c->scissor_enabled) {
+        int64_t sx0 = (int64_t)c->scissor_x, sy0 = (int64_t)c->scissor_y;
+        int64_t sx1 = sx0 + (int64_t)c->scissor_w, sy1 = sy0 + (int64_t)c->scissor_h;
+        if (sx0 > x0) x0 = sx0;
+        if (sy0 > y0) y0 = sy0;
+        if (sx1 < x1) x1 = sx1;
+        if (sy1 < y1) y1 = sy1;
+    }
+    if (x1 <= x0 || y1 <= y0) return 1;
+    D3D11_RECT sc;
+    sc.left = (LONG)x0; sc.top = (LONG)y0; sc.right = (LONG)x1; sc.bottom = (LONG)y1;
+
+    size_t quad_bytes = quad_count * 64u;
+    if (c->vb_sh_quad == NULL || quad_bytes > c->vb_sh_quad_cap) {
+        size_t nc = c->vb_sh_quad_cap < 4096u ? 4096u : c->vb_sh_quad_cap;
+        while (nc < quad_bytes) nc *= 2u;
+        if (c->vb_sh_quad != NULL) { ID3D11Buffer_Release(c->vb_sh_quad); c->vb_sh_quad = NULL; c->vb_sh_quad_cap = 0u; }
+        D3D11_BUFFER_DESC bd;
+        memset(&bd, 0, sizeof(bd));
+        bd.ByteWidth = (UINT)nc;
+        bd.Usage = D3D11_USAGE_DYNAMIC;
+        bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (!win_check_hr(c, ID3D11Device_CreateBuffer(c->dev, &bd, NULL, &c->vb_sh_quad)) || c->vb_sh_quad == NULL) return 0;
+        c->vb_sh_quad_cap = nc;
+    }
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    memset(&mapped, 0, sizeof(mapped));
+    if (!win_check_hr(c, ID3D11DeviceContext_Map(c->ic, (ID3D11Resource *)c->vb_sh_quad, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return 0;
+    memcpy(mapped.pData, quads_f32, quad_bytes);
+    ID3D11DeviceContext_Unmap(c->ic, (ID3D11Resource *)c->vb_sh_quad, 0u);
+
+    uint8_t params_buf[4096];
+    memset(params_buf, 0, sizeof(params_buf));
+    size_t copy_n = (params_bytes != NULL && params_len > 0u) ? (params_len < sizeof(params_buf) ? params_len : sizeof(params_buf)) : 0u;
+    if (copy_n > 0u) memcpy(params_buf, params_bytes, copy_n);
+    ID3D11DeviceContext_UpdateSubresource(c->ic, (ID3D11Resource *)c->cb_sh_frame, 0u, NULL, frame_bytes, 0u, 0u);
+    ID3D11DeviceContext_UpdateSubresource(c->ic, (ID3D11Resource *)c->cb_sh_params, 0u, NULL, params_buf, 0u, 0u);
+
+    ID3D11ShaderResourceView *src_srv = c->white_srv;
+    ID3D11SamplerState *src_samp = c->samplers[0];
+    if (tex_gen != 0u && tex_slot < c->tex_len && !win_is_active_rt_tex(c, tex_slot, tex_gen)) {
+        FletchWinTexSlot *ts = &c->tex[tex_slot];
+        if (ts->alive && ts->gen == tex_gen && ts->srv != NULL) {
+            src_srv = ts->srv;
+            src_samp = win_tex_sampler(c, ts);
+        }
+    }
+    win_unbind_ps_srvs(c);
+    ID3D11DeviceContext_OMSetRenderTargets(c->ic, 1u, &rtv, dsv);
+    D3D11_VIEWPORT vp;
+    vp.TopLeftX = 0.0f; vp.TopLeftY = 0.0f; vp.Width = (float)aw; vp.Height = (float)ah;
+    vp.MinDepth = 0.0f; vp.MaxDepth = 1.0f;
+    ID3D11DeviceContext_RSSetViewports(c->ic, 1u, &vp);
+    ID3D11DeviceContext_RSSetScissorRects(c->ic, 1u, &sc);
+    ID3D11DeviceContext_RSSetState(c->ic, c->rs);
+    float bf[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    uint32_t bm = c->blend_mode < 4u ? c->blend_mode : 0u;
+    ID3D11DeviceContext_OMSetBlendState(c->ic, c->blend[bm], bf, 0xFFFFFFFFu);
+    ID3D11DeviceContext_OMSetDepthStencilState(c->ic, c->ds2d, 0u);
+    UINT stride = 64u, off0 = 0u;
+    ID3D11DeviceContext_IASetInputLayout(c->ic, c->il_sh_quad);
+    ID3D11DeviceContext_IASetVertexBuffers(c->ic, 0u, 1u, &c->vb_sh_quad, &stride, &off0);
+    ID3D11DeviceContext_IASetPrimitiveTopology(c->ic, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D11DeviceContext_VSSetShader(c->ic, ss->vs_quad, NULL, 0u);
+    ID3D11DeviceContext_PSSetShader(c->ic, ss->ps, NULL, 0u);
+    ID3D11Buffer *cbs[2] = { c->cb_sh_frame, c->cb_sh_params };
+    ID3D11DeviceContext_VSSetConstantBuffers(c->ic, 0u, 1u, &c->cb_sh_frame);
+    ID3D11DeviceContext_PSSetConstantBuffers(c->ic, 0u, 2u, cbs);
+    ID3D11ShaderResourceView *sh_srv = (!c->shadow_active && c->env3d.shadow_params[0] > 0.5f && c->shadow_srv != NULL) ? c->shadow_srv : c->dummy_shadow_srv;
+    ID3D11ShaderResourceView *srvs[3] = { src_srv, c->dummy_shadow_srv, sh_srv };
+    ID3D11SamplerState *smps[3] = { src_samp, c->shadow_sampler, c->shadow_sampler };
+    ID3D11DeviceContext_PSSetShaderResources(c->ic, 0u, 3u, srvs);
+    ID3D11DeviceContext_PSSetSamplers(c->ic, 0u, 3u, smps);
+    ID3D11DeviceContext_DrawInstanced(c->ic, 6u, (UINT)quad_count, 0u, 0u);
+    win_unbind_ps_srvs(c);
     return 1;
 }
 
@@ -5487,6 +5635,23 @@ int32_t fletch_win_shader_draw_tex_depth(
     if (!c->d3d_ready || slot >= c->sh_len) return 0;
     FletchWinShaderSlot *ss = &c->shaders[slot];
     if (!ss->alive || ss->gen != gen) return 0;
+    if (ss->vs_quad != NULL && depth_gen == 0u) {
+        float fw = 0.0f, fh = 0.0f;
+        memcpy(&fw, frame_bytes, sizeof(float));
+        memcpy(&fh, frame_bytes + 4u, sizeof(float));
+        float qx = has_dst ? dst_x : 0.0f;
+        float qy = has_dst ? dst_y : 0.0f;
+        float qw = has_dst ? dst_w : fw;
+        float qh = has_dst ? dst_h : fh;
+        if (!isfinite(qx) || !isfinite(qy) || !isfinite(qw) || !isfinite(qh) || qw <= 0.0f || qh <= 0.0f) return 1;
+        float single_quad[16] = {
+            qx, qy, qw, qh,
+            0.0f, 0.0f, 1.0f, 1.0f,
+            1.0f, 1.0f, 1.0f, 1.0f,
+            0.0f, 0.0f, 0.0f, 0.0f,
+        };
+        return fletch_win_shader_draw_quads(handle, slot, gen, tex_slot, tex_gen, frame_bytes, frame_len, params_bytes, params_len, single_quad, 16u);
+    }
     ID3D11RenderTargetView *rtv = NULL;
     ID3D11DepthStencilView *dsv = NULL;
     uint32_t aw = 0u, ah = 0u;
@@ -6595,6 +6760,7 @@ int32_t fletch_win_shader_destroy(uint64_t h, uint32_t s, uint32_t g) { (void)h;
 int32_t fletch_win_shader_draw(uint64_t h, uint32_t s, uint32_t g, const uint8_t *f, size_t fl, const uint8_t *p, size_t pl, int32_t hd, float x, float y, float w, float ht) { (void)h; (void)s; (void)g; (void)f; (void)fl; (void)p; (void)pl; (void)hd; (void)x; (void)y; (void)w; (void)ht; return 0; }
 int32_t fletch_win_shader_draw_tex(uint64_t h, uint32_t s, uint32_t g, uint32_t ts, uint32_t tg, const uint8_t *f, size_t fl, const uint8_t *p, size_t pl, int32_t hd, float x, float y, float w, float ht) { (void)h; (void)s; (void)g; (void)ts; (void)tg; (void)f; (void)fl; (void)p; (void)pl; (void)hd; (void)x; (void)y; (void)w; (void)ht; return 0; }
 int32_t fletch_win_shader_draw_tex_depth(uint64_t h, uint32_t s, uint32_t g, uint32_t ts, uint32_t tg, uint32_t ds, uint32_t dg, const uint8_t *f, size_t fl, const uint8_t *p, size_t pl, int32_t hd, float x, float y, float w, float ht) { (void)h; (void)s; (void)g; (void)ts; (void)tg; (void)ds; (void)dg; (void)f; (void)fl; (void)p; (void)pl; (void)hd; (void)x; (void)y; (void)w; (void)ht; return 0; }
+int32_t fletch_win_shader_draw_quads(uint64_t h, uint32_t s, uint32_t g, uint32_t ts, uint32_t tg, const uint8_t *f, size_t fl, const uint8_t *p, size_t pl, const float *q, size_t ql) { (void)h; (void)s; (void)g; (void)ts; (void)tg; (void)f; (void)fl; (void)p; (void)pl; (void)q; (void)ql; return 0; }
 int32_t fletch_win_begin_frame(uint64_t h, uint8_t r, uint8_t g, uint8_t b, uint8_t a) { (void)h; (void)r; (void)g; (void)b; (void)a; return 0; }
 void fletch_win_set_camera_2d(uint64_t h, float tx, float ty, float ox, float oy, float z, float s, float cs) { (void)h; (void)tx; (void)ty; (void)ox; (void)oy; (void)z; (void)s; (void)cs; }
 void fletch_win_clear_camera_2d(uint64_t h) { (void)h; }
