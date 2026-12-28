@@ -1,0 +1,158 @@
+namespace lantern_hollow_core
+
+test "lantern_hollow_core deterministic fixed-timestep simulation" {
+    let a = LanternHollowSim.new(42u64)
+    let b = LanternHollowSim.new(42u64)
+    let dt = 1.0f32 / 60.0f32
+    for t in 0..300 {
+        let inp = LanternInput {
+            move_x: if t < 90 { 1.0f32 } else if t < 180 { -0.5f32 } else { 1.0f32 },
+            jump_pressed: t == 20 || t == 110 || t == 200,
+            jump_held: (t >= 20 && t < 38) || (t >= 110 && t < 128),
+            drop_through: false,
+            pulse_pressed: t == 60,
+            swing_pressed: t == 75 || t == 145,
+        }
+        a.step_pure(inp, dt)
+        b.step_pure(inp, dt)
+    }
+    assert a.player.pos.x == b.player.pos.x
+    assert a.player.pos.y == b.player.pos.y
+    assert a.platform_pos.x == b.platform_pos.x
+    assert a.score == b.score
+    assert a.hp == b.hp
+    assert a.ticks == 300u64
+}
+
+test "lantern_hollow_core pulse shockwave, swing hit-stop, and moving platform" {
+    let sim = LanternHollowSim.new(7u64)
+    let dt = 1.0f32 / 60.0f32
+    let start_plat_x = sim.platform_pos.x
+    for _i in 0..30 { sim.step_pure(LanternInput.idle(), dt) }
+    assert std.f32.abs(sim.platform_pos.x - start_plat_x) > 0.2f32
+
+    // Trigger lantern pulse shockwave.
+    sim.step_pure(LanternInput { pulse_pressed: true }, dt)
+    assert sim.pulse.active && sim.pulse_env > 0.5f32
+    for _i in 0..15 { sim.step_pure(LanternInput.idle(), dt) }
+    assert sim.pulse.radius > 1.0f32
+
+    // Position first wisp directly inside swing reach and confirm hit-stop + flash + score.
+    sim.enemies[0u64].pos = math.Vec2.new(sim.player.pos.x + 1.0f32, sim.player.pos.y)
+    sim.facing = 1.0f32
+    sim.step_pure(LanternInput { swing_pressed: true }, dt)
+    assert sim.hit_stop_timer > 0.0f32
+    assert sim.enemies[0u64].flash_timer > 0.0f32
+    assert sim.score >= 50
+    assert sim.popups.len() >= 1u64
+}
+
+test "lantern_hollow_core phase-continuous procedural audio has no clicks" {
+    let sim = LanternHollowSim.new(99u64)
+    let buf: [f32; 4096] = [0.0f32; 4096]
+    sim.step_pure(LanternInput { pulse_pressed: true, swing_pressed: true }, 1.0f32 / 60.0f32)
+    sim.chime_env = 1.0f32
+    sim.step_audio_into(mut buf, 48000.0f32)
+    let max_delta = 0.0f32
+    for i in 1..2048u64 {
+        let dl = std.f32.abs(buf[i * 2u64] - buf[(i - 1u64) * 2u64])
+        let dr = std.f32.abs(buf[i * 2u64 + 1u64] - buf[(i - 1u64) * 2u64 + 1u64])
+        if dl > max_delta { max_delta = dl }
+        if dr > max_delta { max_delta = dr }
+        assert std.f32.is_finite(buf[i * 2u64]) && std.f32.is_finite(buf[i * 2u64 + 1u64])
+    }
+    assert max_delta < 0.08f32
+}
+
+test "lantern_hollow_core render_plan shaders transpile across 5 targets and render on CPU" {
+    let sm = fletch_2d.ShaderSlotMap.new()
+    let sp_id = sm.load_wgsl("lh_sprite", LANTERN_SPRITE_WGSL)?
+    let hz_id = sm.load_wgsl("lh_haze", LANTERN_HAZE_WGSL)?
+    assert sm.uses_quad(sp_id) && !sm.uses_screen(sp_id)
+    assert sm.uses_screen(hz_id) && !sm.uses_quad(hz_id)
+
+    assert sm.emit_msl_source(sp_id)?.contains("_FletchQuadIn")
+    assert sm.emit_glsl450_source(sp_id)?.contains("layout(location=1) in vec2 _q_uv;")
+    assert sm.emit_glsl_es300_source(sp_id)?.contains("in vec2 _q_uv;")
+    assert sm.emit_hlsl50_source(sp_id)?.contains("_FletchQuadIn vs_main(")
+    assert sm.emit_wgsl_2d_source(sp_id)?.contains("@location(5) q_aux: vec4f")
+
+    assert sm.emit_msl_source(hz_id)?.contains("texture(3)")
+    assert sm.emit_glsl450_source(hz_id)?.contains("binding=5")
+    assert sm.emit_glsl_es300_source(hz_id)?.contains("uniform sampler2D _screen_tex;")
+    assert sm.emit_hlsl50_source(hz_id)?.contains("register(t3)")
+    assert sm.emit_wgsl_2d_source(hz_id)?.contains("@binding(6) var _screen_tex")
+
+    let sim = LanternHollowSim.new(12u64)
+    sim.step_pure(LanternInput { swing_pressed: true, pulse_pressed: true }, 1.0f32 / 60.0f32)
+    sim.flash_timer = 0.18f32
+    let quads: Vec<fletch_2d.ShaderQuad2D> = []
+    sim.build_sprite_quads(64.0f32, 32.0f32, mut quads)
+    assert quads.len() >= 28u64
+
+    let sp_prog = fletch_2d.parse_textured_wgsl(LANTERN_SPRITE_WGSL)?
+    let .Some((sp_sc, sp_p)) = sm.schema_and_vals(sp_id) else { assert false; return }
+    let tmap = fletch_2d.TextureSlotMap.new()
+    let fb = fletch_2d.Framebuffer.new_hdr(64u32, 32u32)
+    fb.clear(fletch_core.SLATE)
+    for qi in 0..quads.len() {
+        assert fletch_2d.eval_shader_quad_wgsl_to_fb(sp_prog, sp_sc, sp_p, tmap, fletch_core.TextureId.NONE, quads[qi], 0.5f32, 1.0f32, math.Vec2.ZERO, 0.0f32, mut fb)
+    }
+    let swing_path = fletch_2d.Path2D.new()
+    assert sim.build_swing_path(64.0f32, 32.0f32, mut swing_path)
+    let pscratch = fletch_2d.PathScratch.new()
+    let sstyle = fletch_2d.StrokeStyle { width: 2.0f32, cap: .Round, join: .Round, miter_limit: 4.0f32 }
+    fb.stroke_path_aa(swing_path, sstyle, fletch_core.Rgba.new(255u8, 220u8, 120u8, 180u8), mut pscratch)
+    let bg_tex = tmap.insert(fb.to_image())
+
+    let _ = sm.set_vec4(hz_id, "pulse", math.Vec4.new(0.5f32, 0.5f32, 0.15f32, 1.0f32))
+    let _ = sm.set_vec4(hz_id, "info", math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 0.0f32))
+    let hz_prog = fletch_2d.parse_textured_wgsl(LANTERN_HAZE_WGSL)?
+    let .Some((hz_sc, hz_p)) = sm.schema_and_vals(hz_id) else { assert false; return }
+    let out_fb = fletch_2d.Framebuffer.new_hdr(64u32, 32u32)
+    assert fletch_2d.eval_textured_wgsl_to_fb_screen(hz_prog, hz_sc, hz_p, tmap, fletch_core.TextureId.NONE, fletch_core.TextureId.NONE, bg_tex, fletch_core.RectF.new(0.0f32, 0.0f32, 64.0f32, 32.0f32), 0.5f32, 1.0f32, math.Vec2.ZERO, 0.0f32, mut out_fb)
+    let lit = 0u32
+    for y in 0..32u32 {
+        for x in 0..64u32 {
+            let c = out_fb.get_pixel(x, y)
+            if c.r > 60u8 || c.g > 60u8 || c.b > 60u8 { lit = lit + 1u32 }
+        }
+    }
+    assert lit > 20u32
+}
+
+test "lantern_hollow_core full scene and SDF HUD render cleanly on Headless.Software" {
+    let sim = LanternHollowSim.new(42u64)
+    sim.pulse = LanternPulse { pos: math.Vec2.new(10.5f32, 8.2f32), radius: 1.65f32, max_radius: 5.5f32, strength: 0.85f32, active: true }
+    sim.swing = SwingArc { origin: sim.player.pos, facing: 1.0f32, timer: 0.12f32, duration: 0.18f32, hit_applied: false }
+    sim.enemies[0u64].flash_timer = 0.10f32
+    sim.popups.push(DamagePopup { pos: math.Vec2.new(9.5f32, 8.0f32), vel_y: -1.0f32, life: 0.6f32, max_life: 0.75f32, value: 50, is_heal: false })
+
+    let img = provide { fletch.Headless.Software(160u32, 90u32) } {
+        let sp_sh = fletch_2d.load_shader_wgsl("lh_sprite_sw", LANTERN_SPRITE_WGSL)?
+        let hz_sh = fletch_2d.load_shader_wgsl("lh_haze_sw", LANTERN_HAZE_WGSL)?
+        let sdf_sh = fletch_2d.load_sdf_shader()?
+        let atlas = build_lantern_sdf_font_atlas()
+        let _ = atlas.upload()
+        let quads: Vec<fletch_2d.ShaderQuad2D> = []
+        let swing_p = fletch_2d.Path2D.new()
+        let cloak_p = fletch_2d.Path2D.new()
+        let pscratch = fletch_2d.PathScratch.new()
+        fletch_2d.clear_background(fletch_core.BLACK)
+        draw_lantern_hollow_scene(sim, sp_sh, hz_sh, 160.0f32, 90.0f32, mut quads, mut swing_p, mut cloak_p, mut pscratch)
+        draw_lantern_hollow_hud(sim, atlas, sdf_sh, 160.0f32, 90.0f32, true)
+        let _ = atlas.unload()
+        let _ = fletch_2d.unload_shader(sdf_sh)
+        let _ = fletch_2d.unload_shader(hz_sh)
+        let _ = fletch_2d.unload_shader(sp_sh)
+        fletch.Headless.snapshot_image()
+    }
+    let lit = 0u32
+    for y in 0..90u32 {
+        for x in 0..160u32 {
+            let c = fletch_2d.image_get_pixel(img, x, y)
+            if c.r > 40u8 || c.g > 60u8 || c.b > 70u8 { lit = lit + 1u32 }
+        }
+    }
+    assert lit > 200u32
+}

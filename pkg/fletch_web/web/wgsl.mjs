@@ -1223,7 +1223,52 @@ export function webgpuDepthStencil2d(stMode) {
   return { format: "stencil8", stencilFront: { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "keep" }, stencilBack: { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "keep" } };
 }
 
-export function createWebGpuLayouts(device, sz) {
+const srgbToLinLut = new Float32Array(256);
+for (let i = 0; i < 256; i++) {
+  const c = i / 255;
+  srgbToLinLut[i] = c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+}
+const linToSrgbU8 = (c) => {
+  const cl = c < 0 ? 0 : (c > 1 ? 1 : c);
+  const s = cl <= 0.0031308 ? cl * 12.92 : 1.055 * Math.pow(cl, 1 / 2.4) - 0.055;
+  return Math.min(255, Math.max(0, Math.round(s * 255)));
+};
+
+export function buildMipLevelRgba(prev, pw, ph, srgb) {
+  const nw = Math.max(1, pw >>> 1);
+  const nh = Math.max(1, ph >>> 1);
+  const out = new Uint8Array(nw * nh * 4);
+  for (let y = 0; y < nh; y++) {
+    const y0 = Math.min(ph - 1, y * 2);
+    const y1 = Math.min(ph - 1, y0 + 1);
+    for (let x = 0; x < nw; x++) {
+      const x0 = Math.min(pw - 1, x * 2);
+      const x1 = Math.min(pw - 1, x0 + 1);
+      const i00 = (y0 * pw + x0) * 4;
+      const i10 = (y0 * pw + x1) * 4;
+      const i01 = (y1 * pw + x0) * 4;
+      const i11 = (y1 * pw + x1) * 4;
+      const d = (y * nw + x) * 4;
+      if (srgb) {
+        out[d] = linToSrgbU8(0.25 * (srgbToLinLut[prev[i00]] + srgbToLinLut[prev[i10]] + srgbToLinLut[prev[i01]] + srgbToLinLut[prev[i11]]));
+        out[d + 1] = linToSrgbU8(0.25 * (srgbToLinLut[prev[i00 + 1]] + srgbToLinLut[prev[i10 + 1]] + srgbToLinLut[prev[i01 + 1]] + srgbToLinLut[prev[i11 + 1]]));
+        out[d + 2] = linToSrgbU8(0.25 * (srgbToLinLut[prev[i00 + 2]] + srgbToLinLut[prev[i10 + 2]] + srgbToLinLut[prev[i01 + 2]] + srgbToLinLut[prev[i11 + 2]]));
+      } else {
+        out[d] = (prev[i00] + prev[i10] + prev[i01] + prev[i11] + 2) >>> 2;
+        out[d + 1] = (prev[i00 + 1] + prev[i10 + 1] + prev[i01 + 1] + prev[i11 + 1] + 2) >>> 2;
+        out[d + 2] = (prev[i00 + 2] + prev[i10 + 2] + prev[i01 + 2] + prev[i11 + 2] + 2) >>> 2;
+      }
+      out[d + 3] = (prev[i00 + 3] + prev[i10 + 3] + prev[i01 + 3] + prev[i11 + 3] + 2) >>> 2;
+    }
+  }
+  return { data: out, w: nw, h: nh };
+}
+
+export function createM15WebGpuLayouts(device, sizes) {
+  const {
+    UNIFORMS_3D_BYTES, M15_ENV_BYTES, M15_EXT3D_BYTES,
+    M15_C3D_SCENE_BYTES, M15_C3D_PARAMS_BYTES, M15_BONES_BYTES, M15_SKY_BYTES,
+  } = sizes;
   const v3Layout = {
     arrayStride: 36,
     attributes: [
@@ -1281,35 +1326,40 @@ export function createWebGpuLayouts(device, sz) {
     ],
   };
   const pfxVLayout = { arrayStride: 16, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x2" }, { shaderLocation: 1, offset: 8, format: "float32x2" }] };
+  const gpuDepthCmps = ["less", "less-equal", "always"];
+  const gpuCullModes = ["none", "back", "front"];
 
   const SV = GPUShaderStage.VERTEX, SF = GPUShaderStage.FRAGMENT, SVF = SV | SF;
   const mkBgl = (entries) => device.createBindGroupLayout({ entries });
+  const mkBg = (layout, entries) => device.createBindGroup({ layout, entries: entries.map((resource, binding) => ({ binding, resource })) });
   const bufE = (b, v, minBindingSize, dyn = false) => ({ binding: b, visibility: v, buffer: minBindingSize ? (dyn ? { type: "uniform", hasDynamicOffset: true, minBindingSize } : { type: "uniform", minBindingSize }) : { type: "uniform" } });
   const texE = (b, v, sampleType = "float") => ({ binding: b, visibility: v, texture: { sampleType } });
   const smpE = (b, v) => ({ binding: b, visibility: v, sampler: { type: "filtering" } });
   const bglShadow = mkBgl([bufE(0, SV, 0)]);
-  const bglU3 = mkBgl([bufE(0, SVF, sz.u3, true)]);
+  const bglU3 = mkBgl([bufE(0, SVF, UNIFORMS_3D_BYTES, true)]);
   const bglPfxTex = mkBgl([smpE(0, SF), texE(1, SF), texE(2, SF, "depth")]);
   const bglTex3 = mkBgl([smpE(0, SF), texE(1, SF), texE(2, SF), texE(3, SF), texE(4, SF), smpE(5, SF), smpE(6, SF), smpE(7, SF), texE(8, SF), smpE(9, SF)]);
-  const bglEnv = mkBgl([bufE(0, SVF, sz.env), texE(1, SF, "depth"), bufE(2, SVF, sz.ext3d, true)]);
-  const bglC3dU = mkBgl([bufE(0, SVF, sz.c3dScene, true), bufE(1, SVF, sz.c3dParams, true), bufE(2, SF, sz.env), bufE(3, SF, sz.ext3d, true)]);
+  const bglEnv = mkBgl([bufE(0, SVF, M15_ENV_BYTES), texE(1, SF, "depth"), bufE(2, SVF, M15_EXT3D_BYTES, true)]);
+  const bglC3dU = mkBgl([bufE(0, SVF, M15_C3D_SCENE_BYTES, true), bufE(1, SVF, M15_C3D_PARAMS_BYTES, true), bufE(2, SF, M15_ENV_BYTES), bufE(3, SF, M15_EXT3D_BYTES, true)]);
   const c3dTexEntries = [smpE(0, SF), texE(1, SF)];
   for (let i = 0; i < 8; i++) c3dTexEntries.push(texE(2 + i * 2, SVF), smpE(3 + i * 2, SVF));
   const bglC3dTex = mkBgl(c3dTexEntries);
   const bglC3dSh = mkBgl([texE(0, SF, "depth"), texE(1, SF, "depth"), texE(2, SF), smpE(3, SF)]);
-  const bglBones = mkBgl([bufE(0, SV, sz.bones, true)]);
-  const bglSky = mkBgl([bufE(0, SF, sz.sky)]);
+  const bglBones = mkBgl([bufE(0, SV, M15_BONES_BYTES, true)]);
+  const bglSky = mkBgl([bufE(0, SF, M15_SKY_BYTES)]);
   const bgl2 = mkBgl([bufE(0, SV, 16, true), smpE(1, SF), texE(2, SF)]);
   const bglPfxU = mkBgl([bufE(0, SVF, 64, true)]);
-  const bglC2d = mkBgl([
-    bufE(0, SVF, 32, true),
-    bufE(1, SVF, 256, true),
-    texE(2, SF),
-    smpE(3, SF),
-    texE(4, SF, "depth"),
-    texE(5, SF, "depth"),
-    texE(6, SF),
-  ]);
+  const bglC2d = device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: SVF, buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: 32 } },
+      { binding: 1, visibility: SVF, buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: 256 } },
+      { binding: 2, visibility: SF, texture: { sampleType: "float" } },
+      { binding: 3, visibility: SF, sampler: { type: "filtering" } },
+      { binding: 4, visibility: SF, texture: { sampleType: "depth" } },
+      { binding: 5, visibility: SF, texture: { sampleType: "depth" } },
+      { binding: 6, visibility: SF, texture: { sampleType: "float" } },
+    ],
+  });
   const c3dPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [bglC3dU, bglC3dTex, bglC3dSh] });
   const c3dSkinPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [bglC3dU, bglC3dTex, bglC3dSh, bglBones] });
   const c2dPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [bglC2d] });
@@ -1322,8 +1372,142 @@ export function createWebGpuLayouts(device, sz) {
   const pipePfxLayout = device.createPipelineLayout({ bindGroupLayouts: [bglPfxU, bglPfxTex] });
   return {
     v3Layout, instLayout, v2Layout, tangLayout, skinLayout, c2dVLayout, c2dQuadVLayout, pfxVLayout,
+    gpuDepthCmps, gpuCullModes, mkBg,
     bglShadow, bglU3, bglPfxTex, bglTex3, bglEnv, bglC3dU, bglC3dTex, bglC3dSh, bglBones, bglSky, bgl2, bglPfxU, bglC2d,
     c3dPipeLayout, c3dSkinPipeLayout, c2dPipeLayout, shadowPipeLayout, shadowSkinPipeLayout,
     dynPipe3Layout, dynSkinPipe3Layout, pipeSkyLayout, pipe2Layout, pipePfxLayout,
   };
+}
+
+export function createM15WebGpuPipelines(device, mods, layouts) {
+  const { modShadow, modShadowSkin, mod3, modSky, mod2, modPfx } = mods;
+  const {
+    v3Layout, instLayout, v2Layout, skinLayout, pfxVLayout,
+    gpuDepthCmps, gpuCullModes,
+    shadowPipeLayout, shadowSkinPipeLayout,
+    dynPipe3Layout, dynSkinPipe3Layout, pipeSkyLayout, pipe2Layout, pipePfxLayout,
+  } = layouts;
+  const shadowPipes = [null, null, null];
+  const getShadowPipe = (mode = 0) => {
+    if (!shadowPipes[mode]) {
+      const skin = mode === 2;
+      shadowPipes[mode] = device.createRenderPipeline({
+        layout: skin ? shadowSkinPipeLayout : shadowPipeLayout,
+        vertex: {
+          module: skin ? modShadowSkin : modShadow,
+          entryPoint: skin ? "vs_shadow_skin_inst" : (mode ? "vs_shadow_inst" : "vs_shadow"),
+          buffers: skin ? [v3Layout, instLayout, skinLayout] : (mode ? [v3Layout, instLayout] : [v3Layout]),
+        },
+        primitive: { topology: "triangle-list", cullMode: "none" },
+        depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less" },
+      });
+    }
+    return shadowPipes[mode];
+  };
+  const dynPipe3Cache = new Map();
+  const getDynPipe3 = (fmt, depthFmt, hasInst, blendIdx, dt, dnw, cm, isSkinned = false) => {
+    const key = `${fmt}:${depthFmt}:${hasInst ? 1 : 0}:${blendIdx}:${dt}:${dnw}:${cm}:${isSkinned ? 1 : 0}`;
+    let p = dynPipe3Cache.get(key);
+    if (!p) {
+      const entryPt = isSkinned ? "vs_3d_skin_inst" : (hasInst ? "vs_3d_inst" : "vs_3d");
+      const bufs = isSkinned ? [v3Layout, instLayout, skinLayout] : (hasInst ? [v3Layout, instLayout] : [v3Layout]);
+      p = device.createRenderPipeline({
+        layout: isSkinned ? dynSkinPipe3Layout : dynPipe3Layout,
+        vertex: { module: mod3, entryPoint: entryPt, buffers: bufs },
+        fragment: { module: mod3, entryPoint: "fs_3d", targets: [blendIdx === 4 ? { format: fmt } : { format: fmt, blend: M15_WEBGPU_BLENDS[blendIdx] }] },
+        primitive: { topology: "triangle-list", frontFace: "ccw", cullMode: gpuCullModes[cm] || "none" },
+        depthStencil: { format: depthFmt, depthWriteEnabled: !dnw, depthCompare: gpuDepthCmps[dt] || "less" },
+      });
+      dynPipe3Cache.set(key, p);
+    }
+    return p;
+  };
+  const pipeCache = new Map();
+  const getPipesForFormat = (fmt, depthFmt = "depth24plus") => {
+    const key = `${fmt}:${depthFmt}`;
+    let holder = pipeCache.get(key);
+    if (!holder) {
+      const p2 = [null, null, null, null, null, null, null];
+      const p2St = new Map();
+      const pPfx = [null, null, null, null, null, null, null];
+      const pPfxSt = new Map();
+      let pSky = null;
+      holder = {
+        fmt,
+        depthFmt,
+        getP3: (bi) => getDynPipe3(fmt, depthFmt, false, bi & 3, 0, 0, 0, false),
+        getP3Inst: (bi) => getDynPipe3(fmt, depthFmt, true, bi & 3, 0, 0, 0, false),
+        getP3SkinInst: (bi) => getDynPipe3(fmt, depthFmt, true, bi & 3, 0, 0, 0, true),
+        getPSky() {
+          if (!pSky) {
+            pSky = device.createRenderPipeline({
+              layout: pipeSkyLayout,
+              vertex: { module: modSky, entryPoint: "vs_sky" },
+              fragment: { module: modSky, entryPoint: "fs_sky", targets: [{ format: fmt }] },
+              primitive: { topology: "triangle-list", cullMode: "none" },
+              depthStencil: { format: depthFmt, depthWriteEnabled: false, depthCompare: "less-equal" },
+            });
+          }
+          return pSky;
+        },
+        getP2(blendIdx, stMode = -1) {
+          const bi = (blendIdx >= 0 && blendIdx < 7) ? blendIdx : 0;
+          if (stMode >= 0) {
+            const sm = (stMode >= 1 && stMode <= 4) ? stMode : 0;
+            const k = `${bi}:${sm}`;
+            let p = p2St.get(k);
+            if (!p) {
+              p = device.createRenderPipeline({
+                layout: pipe2Layout,
+                vertex: { module: mod2, entryPoint: "vs_2d", buffers: [v2Layout] },
+                fragment: { module: mod2, entryPoint: "fs_main", targets: [webgpuColorTarget2d(fmt, bi, sm)] },
+                primitive: { topology: "triangle-list", cullMode: "none" },
+                depthStencil: webgpuDepthStencil2d(sm),
+              });
+              p2St.set(k, p);
+            }
+            return p;
+          }
+          if (!p2[bi]) {
+            p2[bi] = device.createRenderPipeline({
+              layout: pipe2Layout,
+              vertex: { module: mod2, entryPoint: "vs_2d", buffers: [v2Layout] },
+              fragment: { module: mod2, entryPoint: "fs_main", targets: [webgpuColorTarget2d(fmt, bi, 0)] },
+              primitive: { topology: "triangle-list", cullMode: "none" },
+            });
+          }
+          return p2[bi];
+        },
+        getPPfx(blendIdx, withStencil = false) {
+          const bi = (blendIdx >= 0 && blendIdx < 7) ? blendIdx : 0;
+          if (withStencil) {
+            let p = pPfxSt.get(bi);
+            if (!p) {
+              p = device.createRenderPipeline({
+                layout: pipePfxLayout,
+                vertex: { module: modPfx, entryPoint: "vs_pfx", buffers: [pfxVLayout] },
+                fragment: { module: modPfx, entryPoint: "fs_pfx", targets: [webgpuColorTarget2d(fmt, bi, 0)] },
+                primitive: { topology: "triangle-list", cullMode: "none" },
+                depthStencil: webgpuDepthStencil2d(0),
+              });
+              pPfxSt.set(bi, p);
+            }
+            return p;
+          }
+          if (!pPfx[bi]) {
+            pPfx[bi] = device.createRenderPipeline({
+              layout: pipePfxLayout,
+              vertex: { module: modPfx, entryPoint: "vs_pfx", buffers: [pfxVLayout] },
+              fragment: { module: modPfx, entryPoint: "fs_pfx", targets: [webgpuColorTarget2d(fmt, bi, 0)] },
+              primitive: { topology: "triangle-list", cullMode: "none" },
+            });
+          }
+          return pPfx[bi];
+        },
+      };
+      pipeCache.set(key, holder);
+    }
+    return holder;
+  };
+  return { getShadowPipe, getDynPipe3, getPipesForFormat };
 }
