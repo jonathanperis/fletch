@@ -3,8 +3,9 @@ namespace fletch_audio
 // Pure-Blood MPEG-1/2/2.5 Layer III (MP3) decoder (`caps: []`, zero FFI).
 // Bounds-checked everywhere; returns `AudioError.InvalidMp3` / `UnsupportedFormat` on hostile input.
 
-priv const MP3_MAX_FRAMES: u64 = 16384u64
-priv const MP3_MAX_OUT_SAMPLES: u64 = 48000u64 * 120u64 * 2u64
+priv const MP3_MAX_FRAMES: u64 = 65536u64
+priv const MP3_MAX_OUT_SAMPLES: u64 = 48000u64 * 1200u64 * 2u64
+priv const MP3_EAGER_MAX_FRAMES: u64 = 48000u64 * 600u64
 priv const MP3_MAX_RESERVOIR: u64 = 511u64
 priv const MP3_MAX_PAYLOAD: u64 = 1440u64
 priv const MP3_MAINDATA_CAP: u64 = MP3_MAX_RESERVOIR + MP3_MAX_PAYLOAD
@@ -1322,7 +1323,8 @@ priv fn mp3_stream_open_impl(bytes: [u8], trim_bounds: bool) -> Mp3Stream fails 
     let last_nch: u64 = 1u64
 
     let pos = start
-    while pos + 4u64 <= end && offsets.len() < MP3_MAX_FRAMES {
+    while pos + 4u64 <= end {
+        if offsets.len() >= MP3_MAX_FRAMES { fail AudioError.UnsupportedFormat }
         if !mp3_hdr_valid(bytes[pos], bytes[pos + 1u64], bytes[pos + 2u64]) {
             pos += 1u64
             continue
@@ -1359,7 +1361,7 @@ priv fn mp3_stream_open_impl(bytes: [u8], trim_bounds: bool) -> Mp3Stream fails 
         }
 
         let fsamps = mp3_hdr_frame_samples(h1)
-        if raw_total + fsamps > MP3_MAX_OUT_SAMPLES / 2u64 { break }
+        if raw_total + fsamps > MP3_MAX_OUT_SAMPLES / 2u64 { fail AudioError.UnsupportedFormat }
         offsets.push(pos - start)
         sizes.push(fsize)
         raw_starts.push(raw_total)
@@ -1602,255 +1604,19 @@ pub fn Mp3Stream.decode_next_frame(mut s: Mp3Stream, mut out_stereo: [f32]) -> u
 }
 
 /// Decodes MPEG-1/2/2.5 Layer III (MP3) bytes into interleaved stereo `f32` PCM (`[-1.0, 1.0]`).
-/// Rejects malformed or unsupported data with `AudioError.InvalidMp3` / `UnsupportedFormat`; never traps.
+/// Delegates directly to `Mp3Stream` so eager and streaming decode stay bit-identical.
 pub fn SoundClip.from_mp3_bytes(bytes: [u8]) -> SoundClip fails { AudioError } {
-    let start = mp3_skip_id3v2(bytes)
-    let end = bytes.len()
-    if end >= start + 128u64 && bytes[end - 128u64] == 'T' && bytes[end - 127u64] == 'A' && bytes[end - 126u64] == 'G' {
-        end -= 128u64
+    let st = Mp3Stream.open(bytes)?
+    if st.total_frames > MP3_EAGER_MAX_FRAMES { fail AudioError.UnsupportedFormat }
+    let out_samples: Vec<f32> = Vec.with_capacity(st.total_frames * 2u64)
+    let frame_buf: Vec<f32> = Vec.filled(MP3_MAX_FRAME_LEN * 2u64, 0.0f32)
+    while st.pos_frames < st.total_frames {
+        let got = st.decode_next_frame(mut frame_buf)
+        if got == 0u64 { break }
+        for i in 0..(got * 2u64) {
+            out_samples.push(frame_buf[i])
+        }
     }
-    if end <= start + 4u64 { fail AudioError.InvalidMp3 }
-
-    let qmf: Vec<f32> = Vec.filled(960u64, 0.0f32)
-    let mdct_ovl: Vec<f32> = Vec.filled(2u64 * 32u64 * 9u64, 0.0f32)
-    let grbuf: Vec<f32> = Vec.filled(2u64 * 576u64, 0.0f32)
-    let scf: Vec<f32> = Vec.filled(40u64, 0.0f32)
-    let lins: Vec<f32> = Vec.filled((15u64 + 18u64) * 64u64, 0.0f32)
-    let ist_pos: Vec<u8> = Vec.filled(2u64 * 39u64, 0u8)
-    let reserv: Vec<u8> = []
-    let out_samples: Vec<f32> = []
-    let out_sr: u32 = 0u32
-    let frame_count: u64 = 0u64
-    let saw_vbr_tag = false
-    let has_lame_trim = false
-    let lame_delay: u32 = 0u32
-    let lame_padding: u32 = 0u32
-    let last_nch: u64 = 1u64
-
-    let pos = start
-    while pos + 4u64 <= end && frame_count < MP3_MAX_FRAMES {
-        if !mp3_hdr_valid(bytes[pos], bytes[pos + 1u64], bytes[pos + 2u64]) {
-            pos += 1u64
-            continue
-        }
-        let h1 = bytes[pos + 1u64]
-        let h2 = bytes[pos + 2u64]
-        let h3 = bytes[pos + 3u64]
-        let sr = mp3_hdr_sr(h1, h2)
-        let fbytes = mp3_hdr_frame_bytes(h1, h2)
-        let fsize = fbytes + mp3_hdr_pad(h2)
-        if sr == 0u32 || fsize < 20u64 || pos + fsize > end {
-            pos += 1u64
-            continue
-        }
-        if out_sr == 0u32 {
-            out_sr = sr
-        } else if sr != out_sr {
-            break
-        }
-        let nch: u64 = if mp3_hdr_mono(h3) { 1u64 } else { 2u64 }
-        let ngr: u64 = if mp3_hdr_mpeg1(h1) { 2u64 } else { 1u64 }
-        let hdr_sz: u64 = if mp3_hdr_crc(h1) { 6u64 } else { 4u64 }
-        if hdr_sz >= fsize { pos += fsize; continue }
-
-        if frame_count == 0u64 && !saw_vbr_tag {
-            let side_sz: u64 = if mp3_hdr_mpeg1(h1) {
-                if nch == 1u64 { 17u64 } else { 32u64 }
-            } else {
-                if nch == 1u64 { 9u64 } else { 17u64 }
-            }
-            let xing_off = pos + hdr_sz + side_sz
-            let matched_xing = xing_off + 8u64 <= pos + fsize && (
-                (bytes[xing_off] == 'X' && bytes[xing_off + 1u64] == 'i' && bytes[xing_off + 2u64] == 'n' && bytes[xing_off + 3u64] == 'g') ||
-                (bytes[xing_off] == 'I' && bytes[xing_off + 1u64] == 'n' && bytes[xing_off + 2u64] == 'f' && bytes[xing_off + 3u64] == 'o')
-            )
-            if !matched_xing && hdr_sz == 6u64 {
-                let alt_off = pos + 4u64 + side_sz
-                if alt_off + 8u64 <= pos + fsize && (
-                    (bytes[alt_off] == 'X' && bytes[alt_off + 1u64] == 'i' && bytes[alt_off + 2u64] == 'n' && bytes[alt_off + 3u64] == 'g') ||
-                    (bytes[alt_off] == 'I' && bytes[alt_off + 1u64] == 'n' && bytes[alt_off + 2u64] == 'f' && bytes[alt_off + 3u64] == 'o')
-                ) {
-                    xing_off = alt_off
-                    matched_xing = true
-                }
-            }
-            if matched_xing {
-                let f_end = pos + fsize
-                let flags = (bytes[xing_off + 4u64].to_u32() << 24u32) |
-                    (bytes[xing_off + 5u64].to_u32() << 16u32) |
-                    (bytes[xing_off + 6u64].to_u32() << 8u32) |
-                    bytes[xing_off + 7u64].to_u32()
-                let cur = xing_off + 8u64
-                if (flags & 1u32) != 0u32 && cur <= f_end && f_end - cur >= 4u64 { cur += 4u64 }
-                if (flags & 2u32) != 0u32 && cur <= f_end && f_end - cur >= 4u64 { cur += 4u64 }
-                if (flags & 4u32) != 0u32 && cur <= f_end && f_end - cur >= 100u64 { cur += 100u64 }
-                if (flags & 8u32) != 0u32 && cur <= f_end && f_end - cur >= 4u64 { cur += 4u64 }
-                if cur <= f_end && f_end - cur >= 24u64 {
-                    let is_lame = bytes[cur] == 'L' && bytes[cur + 1u64] == 'A' && bytes[cur + 2u64] == 'M' && bytes[cur + 3u64] == 'E'
-                    let is_lavc = bytes[cur] == 'L' && bytes[cur + 1u64] == 'a' && bytes[cur + 2u64] == 'v' && (bytes[cur + 3u64] == 'c' || bytes[cur + 3u64] == 'f')
-                    if is_lame || is_lavc {
-                        let b21 = bytes[cur + 21u64].to_u32()
-                        let b22 = bytes[cur + 22u64].to_u32()
-                        let b23 = bytes[cur + 23u64].to_u32()
-                        lame_delay = (b21 << 4u32) | (b22 >> 4u32)
-                        lame_padding = ((b22 & 0x0Fu32) << 8u32) | b23
-                        has_lame_trim = lame_delay > 0u32 || lame_padding > 0u32
-                    }
-                }
-                saw_vbr_tag = true
-                pos += fsize
-                continue
-            }
-            let vbri_off = pos + 36u64
-            if vbri_off + 26u64 <= pos + fsize &&
-               bytes[vbri_off] == 'V' && bytes[vbri_off + 1u64] == 'B' &&
-               bytes[vbri_off + 2u64] == 'R' && bytes[vbri_off + 3u64] == 'I' {
-                saw_vbr_tag = true
-                pos += fsize
-                continue
-            }
-        }
-
-        let side_vec: Vec<u8> = Vec.with_capacity(fsize - hdr_sz)
-        for bi in hdr_sz..fsize { side_vec.push(bytes[pos + bi]) }
-        let side_bs = Mp3Bs { buf: side_vec, pos: 0i64, limit: ((fsize - hdr_sz) * 8u64).to_i64() }
-        let grs: Vec<Mp3GrInfo> = Vec.filled(4u64, mp3_gr_zero())
-        let .Some(main_data_begin) = mp3_read_side_info(mut side_bs, h1, h2, h3, mut grs) else {
-            pos += fsize
-            continue
-        }
-
-        let side_used = if side_bs.pos >= 0i64 { (side_bs.pos / 8i64).to_u64() } else { 0u64 }
-        let frame_main_len = if fsize - hdr_sz > side_used { fsize - hdr_sz - side_used } else { 0u64 }
-        let mdb = main_data_begin.to_u64()
-        let bytes_have = std.num.min(reserv.len(), mdb)
-        let r_start = if reserv.len() > mdb { reserv.len() - mdb } else { 0u64 }
-        let maindata: Vec<u8> = Vec.with_capacity(std.num.min(bytes_have + frame_main_len, MP3_MAINDATA_CAP))
-        for ri in 0..bytes_have {
-            if r_start + ri < reserv.len() { maindata.push(reserv[r_start + ri]) }
-        }
-        for fi in 0..frame_main_len {
-            if pos + hdr_sz + side_used + fi < end {
-                maindata.push(bytes[pos + hdr_sz + side_used + fi])
-            }
-        }
-        let main_bs = Mp3Bs { buf: maindata, pos: 0i64, limit: (maindata.len() * 8u64).to_i64() }
-
-        let can_decode = reserv.len() >= mdb
-        if can_decode {
-            let fsamps = mp3_hdr_frame_samples(h1)
-            if out_samples.len() + fsamps * 2u64 > MP3_MAX_OUT_SAMPLES { break }
-            let frame_pcm: Vec<f32> = Vec.filled(fsamps * nch, 0.0f32)
-            for gr_i in 0..ngr {
-                let gbase = gr_i * nch
-                for ch in 0..nch {
-                    let g = grs[gbase + ch]
-                    let lim = main_bs.pos + g.part_23_length.to_i64()
-                    mp3_decode_scalefactors(h1, h3, mut ist_pos, ch * 39u64, mut main_bs, g, mut scf, ch)
-                    mp3_huffman(mut grbuf, ch * 576u64, mut main_bs, g, scf, lim)
-                }
-                if nch == 2u64 {
-                    if mp3_hdr_i_stereo(h3) {
-                        mp3_intensity_stereo(mut grbuf, mut ist_pos, grs[gbase], grs[gbase + 1u64], h1, h3)
-                    } else if mp3_hdr_ms(h3) {
-                        mp3_midside_stereo(mut grbuf, 0u64, 576u64)
-                    }
-                }
-                for ch in 0..nch {
-                    let g = grs[gbase + ch]
-                    let n_long: u64 = if g.mixed_block_flag != 0u8 {
-                        if mp3_hdr_my_sr(h1, h2) == 2u8 { 2u64 } else { 2u64 }
-                    } else { 0u64 }
-                    let aa_bands: i32 = 31
-                    if g.n_short_sfb != 0u8 {
-                        aa_bands = n_long.to_i32() - 1
-                        mp3_reorder(mut grbuf, ch * 576u64 + n_long * 18u64, mut lins, g)
-                    }
-                    mp3_antialias(mut grbuf, ch * 576u64, aa_bands)
-                    let ovl_base = ch * 288u64
-                    if n_long > 0u64 {
-                        mp3_imdct36(mut grbuf, ch * 576u64, mut mdct_ovl, ovl_base, false, n_long)
-                    }
-                    if g.block_type == MP3_SHORT_BLOCK {
-                        mp3_imdct_short(mut grbuf, ch * 576u64 + n_long * 18u64, mut mdct_ovl, ovl_base + n_long * 9u64, 32u64 - n_long)
-                    } else {
-                        mp3_imdct36(mut grbuf, ch * 576u64 + n_long * 18u64, mut mdct_ovl, ovl_base + n_long * 9u64, g.block_type == MP3_STOP_BLOCK, 32u64 - n_long)
-                    }
-                    mp3_change_sign(mut grbuf, ch * 576u64)
-                }
-                mp3_synth_granule(mut qmf, mut grbuf, 18u64, nch, mut frame_pcm, gr_i * 576u64 * nch, mut lins)
-            }
-            if nch == 1u64 {
-                for si in 0..fsamps {
-                    let s = frame_pcm[si]
-                    out_samples.push(s)
-                    out_samples.push(s)
-                }
-            } else {
-                for si in 0..(fsamps * 2u64) {
-                    out_samples.push(frame_pcm[si])
-                }
-            }
-            frame_count += 1u64
-            last_nch = nch
-        }
-
-        // Save trailing bytes into the bit reservoir.
-        let r_pos: u64 = if main_bs.pos >= 0i64 { ((main_bs.pos + 7i64) / 8i64).to_u64() } else { 0u64 }
-        let rem: u64 = if main_bs.buf.len() > r_pos { main_bs.buf.len() - r_pos } else { 0u64 }
-        if rem > MP3_MAX_RESERVOIR {
-            r_pos += rem - MP3_MAX_RESERVOIR
-            rem = MP3_MAX_RESERVOIR
-        }
-        let next_res: Vec<u8> = Vec.with_capacity(rem)
-        for ri in 0..rem {
-            next_res.push(main_bs.buf[r_pos + ri])
-        }
-        reserv = move next_res
-        pos += fsize
-    }
-
-    if out_sr == 0u32 || out_samples.len() == 0u64 {
-        fail AudioError.InvalidMp3
-    }
-    if has_lame_trim {
-        let dec_delay: u64 = 529u64
-        let trim_start = lame_delay.to_u64() + dec_delay
-        let trim_end: u64 = if lame_padding.to_u64() < dec_delay {
-            for k in 0..(2u64 * 576u64) { grbuf[k] = 0.0f32 }
-            for ch in 0..last_nch {
-                mp3_imdct36(mut grbuf, ch * 576u64, mut mdct_ovl, ch * 288u64, false, 32u64)
-                mp3_change_sign(mut grbuf, ch * 576u64)
-            }
-            let flush_pcm: Vec<f32> = Vec.filled(576u64 * last_nch, 0.0f32)
-            mp3_synth_granule(mut qmf, mut grbuf, 18u64, last_nch, mut flush_pcm, 0u64, mut lins)
-            if last_nch == 1u64 {
-                for si in 0..576u64 {
-                    let s = flush_pcm[si]
-                    out_samples.push(s)
-                    out_samples.push(s)
-                }
-            } else {
-                for si in 0..(576u64 * 2u64) {
-                    out_samples.push(flush_pcm[si])
-                }
-            }
-            lame_padding.to_u64() + 576u64 - dec_delay
-        } else {
-            lame_padding.to_u64() - dec_delay
-        }
-        let total_f = out_samples.len() / 2u64
-        if trim_start + trim_end >= total_f {
-            fail AudioError.InvalidMp3
-        }
-        let keep_f = total_f - trim_start - trim_end
-        let trimmed: Vec<f32> = Vec.with_capacity(keep_f * 2u64)
-        let s0 = trim_start * 2u64
-        let s1 = (total_f - trim_end) * 2u64
-        for si in s0..s1 {
-            trimmed.push(out_samples[si])
-        }
-        return SoundClip { sample_rate: out_sr, channels: 2u32, samples: trimmed }
-    }
-    SoundClip { sample_rate: out_sr, channels: 2u32, samples: out_samples }
+    if out_samples.len() == 0u64 { fail AudioError.InvalidMp3 }
+    SoundClip { sample_rate: st.sample_rate, channels: 2u32, samples: out_samples }
 }

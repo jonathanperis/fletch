@@ -11,6 +11,7 @@ class FletchAudioProcessor extends AudioWorkletProcessor {
     this.readPos = 0;
     this.writePos = 0;
     this.queued = 0;
+    this.droppedFrames = 0;
     this.needPending = false;
     this.stopped = false;
     this.port.onmessage = (ev) => {
@@ -32,6 +33,7 @@ class FletchAudioProcessor extends AudioWorkletProcessor {
         this.readPos = 0;
         this.writePos = 0;
         this.queued = 0;
+        this.droppedFrames = 0;
         this.needPending = false;
         return;
       }
@@ -39,19 +41,35 @@ class FletchAudioProcessor extends AudioWorkletProcessor {
         this.needPending = false;
         return;
       }
-      if (msg.type === "push" && !this.stopped && this.left && this.right && msg.left && msg.right) {
+      if (msg.type === "push" && !this.stopped && this.left && this.right) {
         const l = msg.left;
         const r = msg.right;
-        const count = Math.min(l.length, r.length, RING_FRAMES - this.queued);
-        for (let i = 0; i < count; i++) {
-          const idx = (this.writePos + i) & RING_MASK;
-          this.left[idx] = l[i];
-          this.right[idx] = r[i];
+        if (!ArrayBuffer.isView(l) || !ArrayBuffer.isView(r) || typeof l.length !== "number" || typeof r.length !== "number") {
+          return;
         }
-        this.writePos = (this.writePos + count) & RING_MASK;
-        this.queued += count;
+        const req = Math.min(l.length | 0, r.length | 0);
+        if (req <= 0) return;
+        const space = RING_FRAMES - this.queued;
+        const count = Math.min(req, space);
+        if (count < req) {
+          this.droppedFrames += req - count;
+        }
+        if (count > 0) {
+          const first = Math.min(count, RING_FRAMES - this.writePos);
+          this.left.set(l.subarray(0, first), this.writePos);
+          this.right.set(r.subarray(0, first), this.writePos);
+          const second = count - first;
+          if (second > 0) {
+            this.left.set(l.subarray(first, count), 0);
+            this.right.set(r.subarray(first, count), 0);
+          }
+          this.writePos = (this.writePos + count) & RING_MASK;
+          this.queued += count;
+        }
         this.needPending = false;
-        if (msg.ack) this.port.postMessage({ type: "ack", queued: this.queued });
+        if (msg.ack) {
+          this.port.postMessage({ type: "ack", queued: this.queued, dropped: this.droppedFrames });
+        }
       }
     };
   }
@@ -64,17 +82,22 @@ class FletchAudioProcessor extends AudioWorkletProcessor {
     const outR = out.length > 1 ? out[1] : null;
     const n = outL.length;
     const take = Math.min(n, this.queued);
-    for (let i = 0; i < take; i++) {
-      const idx = (this.readPos + i) & RING_MASK;
-      outL[i] = this.left[idx];
-      if (outR) outR[i] = this.right[idx];
+    if (take > 0) {
+      const first = Math.min(take, RING_FRAMES - this.readPos);
+      outL.set(this.left.subarray(this.readPos, this.readPos + first), 0);
+      if (outR) outR.set(this.right.subarray(this.readPos, this.readPos + first), 0);
+      const second = take - first;
+      if (second > 0) {
+        outL.set(this.left.subarray(0, second), first);
+        if (outR) outR.set(this.right.subarray(0, second), first);
+      }
+      this.readPos = (this.readPos + take) & RING_MASK;
+      this.queued -= take;
     }
-    for (let i = take; i < n; i++) {
-      outL[i] = 0;
-      if (outR) outR[i] = 0;
+    if (take < n) {
+      outL.fill(0, take);
+      if (outR) outR.fill(0, take);
     }
-    this.readPos = (this.readPos + take) & RING_MASK;
-    this.queued -= take;
     if (this.queued < LOW_WATER_FRAMES && !this.needPending) {
       this.needPending = true;
       this.port.postMessage({ type: "need", queued: this.queued });
