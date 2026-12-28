@@ -81,5 +81,5 @@ fi
 echo "ok: no internal audit/progress-note docs in docs/"
 
 if command -v node >/dev/null 2>&1; then
-  node site/scripts/gen-api-docs.mjs --check
+  node site/scripts/gen-api-docs.mjs --check --require-type-docs
 fi
