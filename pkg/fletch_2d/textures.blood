@@ -493,7 +493,7 @@ pub fn TextureSlotMap.update(mut m: TextureSlotMap, id: fletch_core.TextureId, i
     m.slots[idx].hdr_pixels = []
     m.slots[idx].depth_pixels = []
     if m.slots[idx].mipmaps.len() > 0u64 {
-        m.slots[idx].mipmaps = gen_image_mipmaps(img)
+        m.slots[idx].mipmaps = gen_image_mipmaps_ex(img, m.slots[idx].color_space == .Srgb)
     }
     true
 }
@@ -524,9 +524,11 @@ pub fn TextureSlotMap.update_rec(mut m: TextureSlotMap, id: fletch_core.TextureI
                     }
                 }
             }
+            m.slots[idx].hdr_pixels = []
+            m.slots[idx].depth_pixels = []
             let regen = m.slots[idx].mipmaps.len() > 0u64
             if regen {
-                m.slots[idx].mipmaps = gen_image_mipmaps(img)
+                m.slots[idx].mipmaps = gen_image_mipmaps_ex(img, m.slots[idx].color_space == .Srgb)
             }
             m.slots[idx].img = .Some(move img)
             true
@@ -535,48 +537,81 @@ pub fn TextureSlotMap.update_rec(mut m: TextureSlotMap, id: fletch_core.TextureI
     }
 }
 
-/// Generates a deterministic box-filtered mipmap chain (`level 1..N`, down to `1x1`).
-pub fn gen_image_mipmaps(img: view image.Image) -> Vec<image.Image> {
+priv fn gen_mip_level_from(prev: view image.Image, srgb: bool) -> image.Image {
+    let pw = prev.w
+    let ph = prev.h
+    let nw = std.num.max(pw / 2u32, 1u32)
+    let nh = std.num.max(ph / 2u32, 1u32)
+    let npx: Vec<u8> = Vec.with_capacity_u8(nw.to_u64() * nh.to_u64() * 4u64)
+    let pw64 = pw.to_u64()
+    let inv255 = 1.0f32 / 255.0f32
+    for y in 0..nh {
+        let y0 = std.num.min(y * 2u32, ph - 1u32).to_u64()
+        let y1 = std.num.min(y * 2u32 + 1u32, ph - 1u32).to_u64()
+        for x in 0..nw {
+            let x0 = std.num.min(x * 2u32, pw - 1u32).to_u64()
+            let x1 = std.num.min(x * 2u32 + 1u32, pw - 1u32).to_u64()
+            let b00 = (y0 * pw64 + x0) * 4u64
+            let b10 = (y0 * pw64 + x1) * 4u64
+            let b01 = (y1 * pw64 + x0) * 4u64
+            let b11 = (y1 * pw64 + x1) * 4u64
+            let a00 = prev.pixels[b00 + 3u64].to_f32() * inv255
+            let a10 = prev.pixels[b10 + 3u64].to_f32() * inv255
+            let a01 = prev.pixels[b01 + 3u64].to_f32() * inv255
+            let a11 = prev.pixels[b11 + 3u64].to_f32() * inv255
+            let a_sum = a00 + a10 + a01 + a11
+            let a_out = std.f32.clamp(a_sum * 0.25f32, 0.0f32, 1.0f32)
+            for c in 0..3u64 {
+                let v00 = prev.pixels[b00 + c].to_f32() * inv255
+                let v10 = prev.pixels[b10 + c].to_f32() * inv255
+                let v01 = prev.pixels[b01 + c].to_f32() * inv255
+                let v11 = prev.pixels[b11 + c].to_f32() * inv255
+                if srgb {
+                    v00 = srgb_to_linear_f32(v00)
+                    v10 = srgb_to_linear_f32(v10)
+                    v01 = srgb_to_linear_f32(v01)
+                    v11 = srgb_to_linear_f32(v11)
+                }
+                let lin = if a_sum > 1e-6f32 {
+                    (v00 * a00 + v10 * a10 + v01 * a01 + v11 * a11) / a_sum
+                } else {
+                    (v00 + v10 + v01 + v11) * 0.25f32
+                }
+                let out_f = if srgb { linear_to_srgb_f32(lin) } else { lin }
+                npx.push(std.f32.clamp(out_f * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).to_u8())
+            }
+            npx.push(std.f32.clamp(a_out * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).to_u8())
+        }
+    }
+    image.Image { w: nw, h: nh, pixels: move npx }
+}
+
+/// Generates a deterministic box-filtered mipmap chain (`level 1..N`, down to `1x1`) using
+/// premultiplied-alpha weighting and optional IEC 61966-2-1 sRGB-linear filtering.
+pub fn gen_image_mipmaps_ex(img: view image.Image, srgb: bool) -> Vec<image.Image> {
     let out: Vec<image.Image> = []
     if img.w <= 1u32 && img.h <= 1u32 { return out }
-    let prev_w = img.w
-    let prev_h = img.h
-    let prev_px = img.pixels.clone()
-    while prev_w > 1u32 || prev_h > 1u32 {
-        let nw = std.num.max(prev_w / 2u32, 1u32)
-        let nh = std.num.max(prev_h / 2u32, 1u32)
-        let npx: Vec<u8> = Vec.with_capacity_u8(nw.to_u64() * nh.to_u64() * 4u64)
-        for y in 0..nh {
-            let y0 = std.num.min(y * 2u32, prev_h - 1u32).to_u64()
-            let y1 = std.num.min(y * 2u32 + 1u32, prev_h - 1u32).to_u64()
-            for x in 0..nw {
-                let x0 = std.num.min(x * 2u32, prev_w - 1u32).to_u64()
-                let x1 = std.num.min(x * 2u32 + 1u32, prev_w - 1u32).to_u64()
-                let pw = prev_w.to_u64()
-                let b00 = (y0 * pw + x0) * 4u64
-                let b10 = (y0 * pw + x1) * 4u64
-                let b01 = (y1 * pw + x0) * 4u64
-                let b11 = (y1 * pw + x1) * 4u64
-                for c in 0..4u64 {
-                    let s = prev_px[b00 + c].to_u64() + prev_px[b10 + c].to_u64() + prev_px[b01 + c].to_u64() + prev_px[b11 + c].to_u64()
-                    npx.push(((s + 2u64) / 4u64).to_u8())
-                }
-            }
-        }
-        prev_w = nw
-        prev_h = nh
-        prev_px = npx.clone()
-        out.push(image.Image { w: nw, h: nh, pixels: move npx })
+    let next_lv = gen_mip_level_from(img, srgb)
+    out.push(move next_lv)
+    while out[out.len() - 1u64].w > 1u32 || out[out.len() - 1u64].h > 1u32 {
+        let lv = gen_mip_level_from(out[out.len() - 1u64], srgb)
+        out.push(move lv)
     }
     out
+}
+
+/// Generates a deterministic box-filtered mipmap chain (`level 1..N`, down to `1x1`).
+pub fn gen_image_mipmaps(img: view image.Image) -> Vec<image.Image> {
+    gen_image_mipmaps_ex(img, false)
 }
 
 pub fn TextureSlotMap.gen_mipmaps(mut m: TextureSlotMap, id: fletch_core.TextureId) -> bool {
     if !m.is_valid(id) { return false }
     let idx = id.id.to_u64()
     if m.slots[idx].placeholder { return false }
+    let is_srgb = m.slots[idx].color_space == .Srgb
     let mips_opt: Option<Vec<image.Image>> = match m.slots[idx].img {
-        .Some(ref_img) => .Some(gen_image_mipmaps(ref_img)),
+        .Some(ref_img) => .Some(gen_image_mipmaps_ex(ref_img, is_srgb)),
         .None => .None,
     }
     match mips_opt {
@@ -623,11 +658,17 @@ pub fn TextureSlotMap.sample_lod(m: TextureSlotMap, id: fletch_core.TextureId, u
     let wrap = m.slots[idx].wrap
     let wu = match wrap {
         .Clamp => std.f32.clamp(u, 0.0f32, 1.0f32),
-        .Repeat => u - std.f32.floor(u),
+        .Repeat => {
+            let f = u - std.f32.floor(u)
+            if f >= 1.0f32 || f < 0.0f32 { 0.0f32 } else { f }
+        }
     }
     let wv = match wrap {
         .Clamp => std.f32.clamp(v, 0.0f32, 1.0f32),
-        .Repeat => v - std.f32.floor(v),
+        .Repeat => {
+            let f = v - std.f32.floor(v)
+            if f >= 1.0f32 || f < 0.0f32 { 0.0f32 } else { f }
+        }
     }
     let max_lod = mips_len.to_f32()
     let cl = std.f32.clamp(lod, 0.0f32, max_lod)
@@ -1099,12 +1140,25 @@ pub fn draw_texture_npatch(
     rotation: f32,
     tint: fletch_core.Rgba,
 ) needs { Draw } {
-    if tex.is_none() || dst.w <= 0.0f32 || dst.h <= 0.0f32 { return }
+    if tex.is_none() || tex.width == 0u32 || tex.height == 0u32 || dst.w <= 0.0f32 || dst.h <= 0.0f32 { return }
     let s = info.source
-    let sl = std.f32.max(info.left, 0.0f32)
-    let st = std.f32.max(info.top, 0.0f32)
-    let sr = std.f32.max(info.right, 0.0f32)
-    let sb = std.f32.max(info.bottom, 0.0f32)
+    if !s.x.is_finite() || !s.y.is_finite() || !s.w.is_finite() || !s.h.is_finite() || s.w <= 0.0f32 || s.h <= 0.0f32 { return }
+    if !dst.x.is_finite() || !dst.y.is_finite() || !dst.w.is_finite() || !dst.h.is_finite() { return }
+    if !origin.x.is_finite() || !origin.y.is_finite() || !rotation.is_finite() { return }
+    let sl = if std.f32.is_finite(info.left) { std.f32.max(info.left, 0.0f32) } else { 0.0f32 }
+    let st = if std.f32.is_finite(info.top) { std.f32.max(info.top, 0.0f32) } else { 0.0f32 }
+    let sr = if std.f32.is_finite(info.right) { std.f32.max(info.right, 0.0f32) } else { 0.0f32 }
+    let sb = if std.f32.is_finite(info.bottom) { std.f32.max(info.bottom, 0.0f32) } else { 0.0f32 }
+    if sl + sr > s.w {
+        let sc_x = s.w / (sl + sr)
+        sl = sl * sc_x
+        sr = sr * sc_x
+    }
+    if st + sb > s.h {
+        let sc_y = s.h / (st + sb)
+        st = st * sc_y
+        sb = sb * sc_y
+    }
     let dl = std.f32.min(sl, dst.w * 0.5f32)
     let dr = std.f32.min(sr, dst.w * 0.5f32)
     let dt = std.f32.min(st, dst.h * 0.5f32)

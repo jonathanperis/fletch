@@ -958,9 +958,47 @@ priv fn tl_is_space(cp: u32) -> bool {
     cp == 0x0020u32 || cp == 0x0009u32
 }
 
-/// Breaks UTF-8 text into wrapped lines, applies lightweight bidi reordering, attaches combining
-/// marks over their base glyph, and computes aligned glyph coordinates inside `options.max_width`.
-pub fn layout_text_boxed(atlas: FontAtlas, text: str, options: TextLayoutOptions) -> TextLayout {
+/// Applies `rules` to mapped glyph IDs inside `para` when rules are non-empty.
+priv fn tl_apply_ligs_to_para(atlas: FontAtlas, para: [u32], rules: [LigatureRule]) -> Vec<u32> {
+    if rules.len() == 0u64 || para.len() < 2u64 {
+        let out: Vec<u32> = Vec.with_capacity(para.len())
+        for i in 0..para.len() { out.push(para[i]) }
+        return out
+    }
+    let gids: Vec<u16> = Vec.with_capacity(para.len())
+    let ok = for i in 0..para.len() {
+        if tl_find_glyph(atlas, para[i]) is .Some(gi) && gi <= 0xFFFFu64 {
+            gids.push(gi.to_u16())
+        } else {
+            break false
+        }
+    } else {
+        true
+    }
+    if !ok {
+        let out: Vec<u32> = Vec.with_capacity(para.len())
+        for i in 0..para.len() { out.push(para[i]) }
+        return out
+    }
+    let lig_gids = apply_ligature_rules(gids, rules)
+    let out: Vec<u32> = Vec.with_capacity(lig_gids.len())
+    for i in 0..lig_gids.len() {
+        let gi = lig_gids[i].to_u64()
+        if gi < atlas.glyphs.len() {
+            out.push(atlas.glyphs[gi].codepoint)
+        }
+    }
+    out
+}
+
+/// Breaks UTF-8 text into wrapped lines, applies optional OpenType ligatures, lightweight bidi
+/// reordering, combining-mark attachment, and computes aligned glyph coordinates inside `options.max_width`.
+pub fn layout_text_boxed_with_ligatures(
+    atlas: FontAtlas,
+    text: str,
+    options: TextLayoutOptions,
+    rules: [LigatureRule],
+) -> TextLayout {
     let raw: [u8] = text
     let all_lines_cps: Vec<Vec<u32>> = []
     let hard_break: Vec<bool> = []
@@ -992,6 +1030,9 @@ pub fn layout_text_boxed(atlas: FontAtlas, text: str, options: TextLayoutOptions
         }
         if cp == cr { continue }
         if cp == nl || at_end {
+            if rules.len() > 0u64 && para.len() >= 2u64 {
+                para = tl_apply_ligs_to_para(atlas, para, rules)
+            }
             if wrap_w <= 0.0f32 || para.len() == 0u64 {
                 let reordered = reorder_bidi_line(para, options.direction)
                 all_lines_cps.push(move reordered)
@@ -1119,7 +1160,7 @@ pub fn layout_text_boxed(atlas: FontAtlas, text: str, options: TextLayoutOptions
     let li: u64 = 0u64
     while li < all_lines_cps.len() {
         let lcps: [u32] = all_lines_cps[li]
-        let lw = tl_measure_line_cps(atlas, lcps, options.letter_spacing)
+        let lw = tl_measure_line_cps(atlas, lcps, ls)
         line_widths.push(lw)
         if lw > max_line_w { max_line_w = lw }
 
@@ -1163,7 +1204,7 @@ pub fn layout_text_boxed(atlas: FontAtlas, text: str, options: TextLayoutOptions
                     })
                 } else {
                     if prev_cp != TL_NO_GLYPH {
-                        pen_x = pen_x + tl_kern_amount(atlas, prev_cp, cp) + options.letter_spacing
+                        pen_x = pen_x + tl_kern_amount(atlas, prev_cp, cp) + ls
                     }
                     last_base_x = pen_x
                     glyphs.push(PositionedGlyph {
@@ -1196,6 +1237,13 @@ pub fn layout_text_boxed(atlas: FontAtlas, text: str, options: TextLayoutOptions
     }
 }
 
+/// Breaks UTF-8 text into wrapped lines, applies lightweight bidi reordering, attaches combining
+/// marks over their base glyph, and computes aligned glyph coordinates inside `options.max_width`.
+pub fn layout_text_boxed(atlas: FontAtlas, text: str, options: TextLayoutOptions) -> TextLayout {
+    let empty_rules: [LigatureRule] = []
+    layout_text_boxed_with_ligatures(atlas, text, options, empty_rules)
+}
+
 /// Measures wrapped multi-line text bounds using `layout_text_boxed`.
 pub fn measure_text_wrapped(atlas: FontAtlas, text: str, options: TextLayoutOptions) -> math.Vec2 {
     layout_text_boxed(atlas, text, options).bounds
@@ -1214,7 +1262,7 @@ pub fn draw_text_boxed(
         align: options.align,
         direction: options.direction,
         line_height_scale: options.line_height_scale,
-        letter_spacing: options.letter_spacing,
+        letter_spacing: if std.f32.is_finite(options.letter_spacing) { options.letter_spacing } else { 0.0f32 },
     }
     let layout = layout_text_boxed(atlas, text, eff)
     let i: u64 = 0u64

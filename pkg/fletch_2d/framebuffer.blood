@@ -566,7 +566,6 @@ pub fn Framebuffer.set_pixel_hdr_3d(mut fb: Framebuffer, x: i32, y: i32, r: f32,
             let sg = if std.f32.is_finite(g) { std.f32.clamp(g, 0.0f32, 65504.0f32) } else { 0.0f32 }
             let sb = if std.f32.is_finite(b) { std.f32.clamp(b, 0.0f32, 65504.0f32) } else { 0.0f32 }
             let sa = if std.f32.is_finite(a) { std.f32.clamp(a, 0.0f32, 1.0f32) } else { 0.0f32 }
-            if sa <= 0.0f32 { return }
             let base = (uy * fb.width.to_u64() + ux) * 4u64
             if !fb.hdr || base + 3u64 >= fb.hdr_pixels.len() {
                 fb.pixels[base] = (std.f32.clamp(sr, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8()
@@ -617,7 +616,6 @@ pub fn Framebuffer.set_pixel_3d(mut fb: Framebuffer, x: i32, y: i32, c: fletch_c
             if fb.scissor is .Some(sc) {
                 if !sc.contains(x, y) { return }
             }
-            if c.a == 0u8 { return }
             if fb.hdr && fb.hdr_pixels.len() >= fb.width.to_u64() * fb.height.to_u64() * 4u64 {
                 fb.set_pixel_hdr_3d(x, y, c.r.to_f32() / 255.0f32, c.g.to_f32() / 255.0f32, c.b.to_f32() / 255.0f32, c.a.to_f32() / 255.0f32)
                 return
@@ -701,7 +699,9 @@ pub fn Framebuffer.set_pixel(mut fb: Framebuffer, x: i32, y: i32, c: fletch_core
 }
 
 pub fn Framebuffer.get_pixel(fb: Framebuffer, x: u32, y: u32) -> fletch_core.Rgba {
+    if x >= fb.width || y >= fb.height { return fletch_core.BLANK }
     let base = (y.to_u64() * fb.width.to_u64() + x.to_u64()) * 4u64
+    if base + 3u64 >= fb.pixels.len() { return fletch_core.BLANK }
     fletch_core.Rgba {
         r: fb.pixels[base],
         g: fb.pixels[base + 1u64],
@@ -776,20 +776,30 @@ pub fn Framebuffer.draw_rect_lines(mut fb: Framebuffer, r: fletch_core.Rect, c: 
 }
 
 pub fn Framebuffer.draw_circle_filled(mut fb: Framebuffer, cx: i32, cy: i32, radius: i32, c: fletch_core.Rgba) {
-    if radius < 0 { return }
-    let r2 = radius.to_i64() * radius.to_i64()
-    let y = -radius
-    while y <= radius {
-        let dy = y.to_i64()
-        let x = -radius
-        while x <= radius {
-            let dx = x.to_i64()
-            if dx * dx + dy * dy <= r2 {
-                fb.set_pixel(cx + x, cy + y, c)
+    if radius < 0 || fb.width == 0u32 || fb.height == 0u32 { return }
+    let fw = fb.width.to_i64()
+    let fh = fb.height.to_i64()
+    let cx64 = cx.to_i64()
+    let cy64 = cy.to_i64()
+    let r64 = radius.to_i64()
+    let r2 = r64 * r64
+    let y0 = std.num.max(cy64 - r64, 0i64)
+    let y1 = std.num.min(cy64 + r64, fh - 1i64)
+    let x0 = std.num.max(cx64 - r64, 0i64)
+    let x1 = std.num.min(cx64 + r64, fw - 1i64)
+    let py = y0
+    while py <= y1 {
+        let dy = py - cy64
+        let dy2 = dy * dy
+        let px = x0
+        while px <= x1 {
+            let dx = px - cx64
+            if dx * dx + dy2 <= r2 {
+                fb.set_pixel(px.to_i32(), py.to_i32(), c)
             }
-            x += 1
+            px += 1i64
         }
-        y += 1
+        py += 1i64
     }
 }
 
@@ -1090,7 +1100,9 @@ pub fn RenderTextureSlotMap.insert_ex(
     let clamped_samples = if samples >= 2u32 { 4u32 } else { 1u32 }
     let fb = if hdr { Framebuffer.new_hdr(width, height) } else { Framebuffer.new(width, height) }
     let msaa_fb: Option<Framebuffer> = if clamped_samples >= 2u32 {
-        .Some(if hdr { Framebuffer.new_hdr(width * 2u32, height * 2u32) } else { Framebuffer.new(width * 2u32, height * 2u32) })
+        let mw = std.num.min(width.to_u64() * 2u64, 16384u64).to_u32()
+        let mh = std.num.min(height.to_u64() * 2u64, 16384u64).to_u32()
+        .Some(if hdr { Framebuffer.new_hdr(mw, mh) } else { Framebuffer.new(mw, mh) })
     } else {
         .None
     }

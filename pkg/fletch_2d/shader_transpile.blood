@@ -33,6 +33,10 @@ bvec2 _s_select(bvec2 a, bvec2 b, bvec2 c) { return bvec2(c.x ? b.x : a.x, c.y ?
 bvec3 _s_select(bvec3 a, bvec3 b, bvec3 c) { return bvec3(c.x ? b.x : a.x, c.y ? b.y : a.y, c.z ? b.z : a.z); }
 bvec4 _s_select(bvec4 a, bvec4 b, bvec4 c) { return bvec4(c.x ? b.x : a.x, c.y ? b.y : a.y, c.z ? b.z : a.z, c.w ? b.w : a.w); }
 float _s_mod(float a, float b) { return a - b * trunc(a / b); }
+float _s_fma(float a, float b, float c) { return a * b + c; }
+vec2 _s_fma(vec2 a, vec2 b, vec2 c) { return a * b + c; }
+vec3 _s_fma(vec3 a, vec3 b, vec3 c) { return a * b + c; }
+vec4 _s_fma(vec4 a, vec4 b, vec4 c) { return a * b + c; }
 vec2 _s_mod(vec2 a, vec2 b) { return a - b * trunc(a / b); }
 vec3 _s_mod(vec3 a, vec3 b) { return a - b * trunc(a / b); }
 vec4 _s_mod(vec4 a, vec4 b) { return a - b * trunc(a / b); }
@@ -482,6 +486,23 @@ priv fn rewrite_tokens(src: str, is_hlsl: bool) -> str {
     let n = src.len()
     while i < n {
         let c = src.byte(i)
+        if c == '/' && i + 1u64 < n && src.byte(i + 1u64) == '/' {
+            let start = i
+            i = i + 2u64
+            while i < n && src.byte(i) != '\n' { i = i + 1u64 }
+            out.push(src[start..i])
+            continue
+        }
+        if c == '/' && i + 1u64 < n && src.byte(i + 1u64) == '*' {
+            let start = i
+            i = i + 2u64
+            while i + 1u64 < n && !(src.byte(i) == '*' && src.byte(i + 1u64) == '/') {
+                i = i + 1u64
+            }
+            if i + 1u64 < n { i = i + 2u64 } else { i = n }
+            out.push(src[start..i])
+            continue
+        }
         if is_id_start(c) {
             let start = i
             while i < n && is_id_cont(src.byte(i)) { i = i + 1u64 }
@@ -547,6 +568,7 @@ priv fn rewrite_tokens(src: str, is_hlsl: bool) -> str {
                     "atan2" => "atan",
                     "rint" => "roundEven",
                     "rsqrt" => "inversesqrt",
+                    "fma" => "_s_fma",
                     "popcount" => "bitCount",
                     "reverse_bits" => "bitfieldReverse",
                     _ => tok.clone(),
@@ -587,8 +609,16 @@ priv fn rewrite_tokens(src: str, is_hlsl: bool) -> str {
             i = i + 1u64
             continue
         }
-        out.push(src[i..i + 1u64])
+        let start = i
         i = i + 1u64
+        while i < n {
+            let nc = src.byte(i)
+            if is_id_start(nc) || nc == '{' || nc == '}' || nc == ')' || (nc == '/' && i + 1u64 < n && (src.byte(i + 1u64) == '/' || src.byte(i + 1u64) == '*')) {
+                break
+            }
+            i = i + 1u64
+        }
+        out.push(src[start..i])
     }
     out
 }
@@ -933,6 +963,23 @@ priv fn rewrite_msl_fn_args(src: str, targets: [str], def_extra: str, call_extra
     let prev_def = false
     while i < n {
         let c = src.byte(i)
+        if c == '/' && i + 1u64 < n && src.byte(i + 1u64) == '/' {
+            let start = i
+            i = i + 2u64
+            while i < n && src.byte(i) != '\n' { i = i + 1u64 }
+            out.push(src[start..i])
+            continue
+        }
+        if c == '/' && i + 1u64 < n && src.byte(i + 1u64) == '*' {
+            let start = i
+            i = i + 2u64
+            while i + 1u64 < n && !(src.byte(i) == '*' && src.byte(i + 1u64) == '/') {
+                i = i + 1u64
+            }
+            if i + 1u64 < n { i = i + 2u64 } else { i = n }
+            out.push(src[start..i])
+            continue
+        }
         if is_id_start(c) {
             let start = i
             while i < n && is_id_cont(src.byte(i)) { i = i + 1u64 }
@@ -988,6 +1035,13 @@ priv fn collect_callers(body: str, defs: [(str, u64, u64, u64)], seed_fn: str) -
 }
 
 /// Rewrites `pkg/shader` emitted MSL 3.x to bind `sample_tex` (`texture(0)`),
+priv fn str_vec_contains(xs: [str], target: view str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
 /// `sample_depth` (`texture(1)` as `depth2d<float>`), and/or `sample_shadow` (`texture(2)` as `depth2d<float>`),
 /// and widens RGB output clamp for HDR targets.
 pub fn rewrite_msl_with_texture(msl: str) -> str {
@@ -1048,24 +1102,30 @@ pub fn rewrite_msl_with_texture(msl: str) -> str {
         let defs_t = find_sf_defs(updated_body)
         let need_t = collect_callers(updated_body, defs_t, tex_fn)
         updated_body = rewrite_msl_fn_args(updated_body, need_t, "texture2d<float> _src_tex, sampler _src_samp", "_src_tex, _src_samp", 0u32)
-        entry_extra_sig.push(", texture2d<float> _src_tex [[texture(0)]], sampler _src_samp [[sampler(0)]]")
-        entry_extra_call.push("_src_tex, _src_samp")
+        if str_vec_contains(need_t, parts.entry_call) {
+            entry_extra_sig.push(", texture2d<float> _src_tex [[texture(0)]], sampler _src_samp [[sampler(0)]]")
+            entry_extra_call.push("_src_tex, _src_samp")
+        }
     }
     if has_depth {
         let defs_d = find_sf_defs(updated_body)
         let need_d = collect_callers(updated_body, defs_d, depth_fn)
         updated_body = rewrite_msl_fn_args(updated_body, need_d, "depth2d<float> _depth_tex, sampler _depth_samp", "_depth_tex, _depth_samp", 0u32)
-        entry_extra_sig.push(", depth2d<float> _depth_tex [[texture(1)]], sampler _depth_samp [[sampler(1)]]")
-        if entry_extra_call.len() > 0u64 { entry_extra_call.push(", ") }
-        entry_extra_call.push("_depth_tex, _depth_samp")
+        if str_vec_contains(need_d, parts.entry_call) {
+            entry_extra_sig.push(", depth2d<float> _depth_tex [[texture(1)]], sampler _depth_samp [[sampler(1)]]")
+            if entry_extra_call.len() > 0u64 { entry_extra_call.push(", ") }
+            entry_extra_call.push("_depth_tex, _depth_samp")
+        }
     }
     if has_shadow {
         let defs_s = find_sf_defs(updated_body)
         let need_s = collect_callers(updated_body, defs_s, shadow_fn)
         updated_body = rewrite_msl_fn_args(updated_body, need_s, "depth2d<float> _shadow_tex, sampler _shadow_samp", "_shadow_tex, _shadow_samp", 0u32)
-        entry_extra_sig.push(", depth2d<float> _shadow_tex [[texture(2)]], sampler _shadow_samp [[sampler(2)]]")
-        if entry_extra_call.len() > 0u64 { entry_extra_call.push(", ") }
-        entry_extra_call.push("_shadow_tex, _shadow_samp")
+        if str_vec_contains(need_s, parts.entry_call) {
+            entry_extra_sig.push(", depth2d<float> _shadow_tex [[texture(2)]], sampler _shadow_samp [[sampler(2)]]")
+            if entry_extra_call.len() > 0u64 { entry_extra_call.push(", ") }
+            entry_extra_call.push("_shadow_tex, _shadow_samp")
+        }
     }
     let tail = msl[body_end..msl.len()].clone()
 

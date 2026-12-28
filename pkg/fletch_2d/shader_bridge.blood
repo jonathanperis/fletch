@@ -44,12 +44,81 @@ priv fn next_shader_gen(gen: u32) -> u32 {
     if gen == 0xFFFFFFFFu32 { 1u32 } else { gen + 1u32 }
 }
 
+priv fn is_wgsl_id_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn has_wgsl_call(src: view str, name: view str) -> bool {
+    let sn = src.len()
+    let nn = name.len()
+    if nn == 0u64 || nn >= sn { return false }
+    let i: u64 = 0u64
+    while i + nn <= sn {
+        let ok = true
+        if i > 0u64 && is_wgsl_id_byte(src.byte(i - 1u64)) {
+            ok = false
+        }
+        if ok {
+            for j in 0..nn {
+                if src.byte(i + j) != name.byte(j) {
+                    ok = false
+                    break
+                }
+            }
+        }
+        if ok {
+            let k = i + nn
+            while k < sn && (src.byte(k) == ' ' || src.byte(k) == '\t' || src.byte(k) == '\r' || src.byte(k) == '\n') {
+                k += 1u64
+            }
+            if k < sn && src.byte(k) == '(' { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn has_wgsl_params_binding(src: view str) -> bool {
+    let sn = src.len()
+    let kw = "var<uniform>"
+    let kn = kw.len()
+    let i: u64 = 0u64
+    while i + kn <= sn {
+        let ok = true
+        if i > 0u64 && is_wgsl_id_byte(src.byte(i - 1u64)) { ok = false }
+        if ok {
+            for j in 0..kn {
+                if src.byte(i + j) != kw.byte(j) {
+                    ok = false
+                    break
+                }
+            }
+        }
+        if ok {
+            let k = i + kn
+            while k < sn && (src.byte(k) == ' ' || src.byte(k) == '\t' || src.byte(k) == '\r' || src.byte(k) == '\n') {
+                k += 1u64
+            }
+            let pn = 6u64
+            if k + pn <= sn && src[k..(k + pn)] == "params" {
+                let after = k + pn
+                if after >= sn || !is_wgsl_id_byte(src.byte(after)) {
+                    return true
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
 /// Parses and validates a WGSL fragment shader (`pkg/shader`).
 /// MSL 3.x, GLSL 450, and HLSL 5.0 codegen run lazily on demand via `*_source()` so CPU/Wasm builds avoid unused emitter weight.
 pub fn ShaderSlotMap.load_wgsl(mut m: ShaderSlotMap, id: str, source: str) -> fletch_core.ShaderId fails { ShaderError } {
-    let uses_texture = source.contains("sample_tex(")
-    let uses_depth = source.contains("sample_depth(")
-    let uses_shadow = source.contains("sample_shadow(")
+    let stripped_src = strip_wgsl_comments(source)
+    let uses_texture = has_wgsl_call(stripped_src, "sample_tex")
+    let uses_depth = has_wgsl_call(stripped_src, "sample_depth")
+    let uses_shadow = has_wgsl_call(stripped_src, "sample_shadow")
     let prefix = ""
     let extra_head: u64 = 0u64
     if uses_texture {
@@ -263,7 +332,7 @@ pub fn ShaderSlotMap.emit_wgsl_2d_source(mut m: ShaderSlotMap, id: fletch_core.S
         out.push("struct Params {\n  pad0: vec4f,\n}\n")
     }
     out.push(m.slots[idx].wgsl_source.clone())
-    if !stripped.contains("var<uniform> params") {
+    if !has_wgsl_params_binding(stripped) {
         out.push("\n@group(0) @binding(1) var<uniform> params: Params;\n")
     }
     out.push("\nstruct C2dVary {\n  @builtin(position) pos: vec4f,\n  @location(0) uv: vec2f,\n}\n")
@@ -384,16 +453,16 @@ pub fn ShaderSlotMap.set_color(mut m: ShaderSlotMap, id: fletch_core.ShaderId, n
     false
 }
 
-/// Packs the 32-byte `Frame` uniform buffer (`[[buffer(0)]]`) matching `shader.pack_frame`.
-pub fn pack_shader_frame_bytes(
+/// Packs the 32-byte `Frame` uniform buffer into a stack array with zero heap allocation.
+pub fn pack_shader_frame_arr(
     w: u32,
     h: u32,
     time: f32,
     dpr: f32,
     ptr: math.Vec2,
     seed: f32,
-) -> Vec<u8> {
-    let out: Vec<u8> = Vec.filled(32u64, 0u8)
+) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
     let fs: [f32; 8] = [w.to_f32(), h.to_f32(), time, dpr, ptr.x, ptr.y, seed, 0.0f32]
     for i in 0..8u64 {
         let bits = std.f32.to_bits(fs[i])
@@ -405,29 +474,47 @@ pub fn pack_shader_frame_bytes(
     out
 }
 
+/// Packs the 32-byte `Frame` uniform buffer (`[[buffer(0)]]`) matching `shader.pack_frame`.
+pub fn pack_shader_frame_bytes(
+    w: u32,
+    h: u32,
+    time: f32,
+    dpr: f32,
+    ptr: math.Vec2,
+    seed: f32,
+) -> Vec<u8> {
+    let arr = pack_shader_frame_arr(w, h, time, dpr, ptr, seed)
+    let out: Vec<u8> = Vec.with_capacity_u8(32u64)
+    for i in 0..32u64 { out.push(arr[i]) }
+    out
+}
+
 priv fn align_up_u64(v: u64, align: u64) -> u64 {
     let rem = v % align
     if rem == 0u64 { v } else { v + (align - rem) }
 }
 
-/// Packs WGSL `struct Params` values (`[[buffer(1)]]`) using standard WGSL uniform alignment rules.
-pub fn pack_shader_params_bytes(vals: [shader.V]) -> Vec<u8> {
+/// Packs WGSL `struct Params` values (`[[buffer(1)]]`) into `out` reusing its capacity (zero extra `offsets` allocation).
+pub fn pack_shader_params_into(vals: [shader.V], mut out: Vec<u8>) {
     let cursor: u64 = 0u64
-    let offsets: Vec<u64> = Vec.with_capacity(vals.len())
     for i in 0..vals.len() {
         let n = vals[i].n
         let align: u64 = if n <= 1u8 { 4u64 } else if n == 2u8 { 8u64 } else { 16u64 }
         let size: u64 = if n <= 1u8 { 4u64 } else if n == 2u8 { 8u64 } else if n == 3u8 { 12u64 } else { 16u64 }
-        cursor = align_up_u64(cursor, align)
-        offsets.push(cursor)
-        cursor = cursor + size
+        cursor = align_up_u64(cursor, align) + size
     }
     let total = align_up_u64(if cursor == 0u64 { 16u64 } else { cursor }, 16u64)
-    let out: Vec<u8> = Vec.filled(total, 0u8)
+    out.clear()
+    for _i in 0..total { out.push(0u8) }
+    let write_cur: u64 = 0u64
     for i in 0..vals.len() {
         let v = vals[i]
-        let base = offsets[i]
-        let lanes = std.num.clamp(v.n.to_u64(), 1u64, 4u64)
+        let n = v.n
+        let align: u64 = if n <= 1u8 { 4u64 } else if n == 2u8 { 8u64 } else { 16u64 }
+        let size: u64 = if n <= 1u8 { 4u64 } else if n == 2u8 { 8u64 } else if n == 3u8 { 12u64 } else { 16u64 }
+        let base = align_up_u64(write_cur, align)
+        write_cur = base + size
+        let lanes = std.num.clamp(n.to_u64(), 1u64, 4u64)
         for li in 0..lanes {
             let bits: u32 = if v.k == shader.K_F {
                 std.f32.to_bits(v.f(li.to_u8()))
@@ -443,6 +530,12 @@ pub fn pack_shader_params_bytes(vals: [shader.V]) -> Vec<u8> {
             }
         }
     }
+}
+
+/// Packs WGSL `struct Params` values (`[[buffer(1)]]`) using standard WGSL uniform alignment rules.
+pub fn pack_shader_params_bytes(vals: [shader.V]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    pack_shader_params_into(vals, mut out)
     out
 }
 
@@ -477,6 +570,9 @@ pub fn ShaderSlotMap.render_cpu(
 ) fails { ShaderError } {
     if !m.is_valid(id) { fail ShaderError.InvalidShader }
     let idx = id.id.to_u64()
+    if m.slots[idx].uses_texture || m.slots[idx].uses_depth || m.slots[idx].uses_shadow {
+        fail ShaderError.RenderFailed { message: "render_cpu does not support sample_tex/sample_depth/sample_shadow; use eval_textured_wgsl_to_fb*" }
+    }
     match m.slots[idx].shader_obj {
         .Some(sh) => {
             let frame = shader.frame_values(w.to_u64(), h.to_u64(), time, dpr, ptr.x, ptr.y, seed)

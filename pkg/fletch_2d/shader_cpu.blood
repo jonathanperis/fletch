@@ -613,6 +613,14 @@ priv fn tsw_swizzle(v: shader.V, field: str) -> shader.V {
             shader.vint(v.k, 1u8, v.u(li), 0u32, 0u32, 0u32)
         }
     }
+    if v.k != shader.K_F && v.k != shader.K_AF && v.k != shader.K_A {
+        let out = shader.vint(v.k, n.to_u8(), 0u32, 0u32, 0u32, 0u32)
+        for i in 0..n {
+            let .Some(li) = tsw_lane_idx(field.byte(i)) else { return v }
+            out.set_u(i.to_u8(), v.u(li))
+        }
+        return out
+    }
     let out = shader.vf(n.to_u8(), 0.0f32, 0.0f32, 0.0f32, 0.0f32)
     for i in 0..n {
         let .Some(li) = tsw_lane_idx(field.byte(i)) else { return v }
@@ -675,6 +683,27 @@ priv fn tsw_eval_vec_ctor(lanes: u8, args: [shader.V]) -> shader.V {
     out
 }
 
+priv fn tsw_eval_ivec_ctor(kind: u8, lanes: u8, args: [shader.V]) -> shader.V {
+    let out = shader.vint(kind, lanes, 0u32, 0u32, 0u32, 0u32)
+    if args.len() == 0u64 { return out }
+    if args.len() == 1u64 && args[0u64].n == 1u8 {
+        let s = args[0u64].to_kind(kind).u(0u8)
+        for i in 0..lanes { out.set_u(i, s) }
+        return out
+    }
+    let dst_i: u8 = 0u8
+    for ai in 0..args.len() {
+        let a = args[ai].to_kind(kind)
+        for li in 0..a.n {
+            if dst_i < lanes {
+                out.set_u(dst_i, a.u(li))
+                dst_i += 1u8
+            }
+        }
+    }
+    out
+}
+
 priv fn tsw_sample_shadow_f32(shadow_map: [f32], shadow_w: u32, shadow_h: u32, u: f32, v: f32) -> f32 {
     if shadow_w == 0u32 || shadow_h == 0u32 { return 1.0f32 }
     let need = shadow_w.to_u64() * shadow_h.to_u64()
@@ -720,19 +749,13 @@ priv fn tsw_eval_builtin(
     if name == "vec3f" { return tsw_eval_vec_ctor(3u8, args) }
     if name == "vec4f" { return tsw_eval_vec_ctor(4u8, args) }
     if name == "vec2i" || name == "vec2u" {
-        let v = tsw_eval_vec_ctor(2u8, args)
-        let k = if name == "vec2u" { shader.K_U } else { shader.K_I }
-        return v.to_kind(k)
+        return tsw_eval_ivec_ctor(if name == "vec2u" { shader.K_U } else { shader.K_I }, 2u8, args)
     }
     if name == "vec3i" || name == "vec3u" {
-        let v = tsw_eval_vec_ctor(3u8, args)
-        let k = if name == "vec3u" { shader.K_U } else { shader.K_I }
-        return v.to_kind(k)
+        return tsw_eval_ivec_ctor(if name == "vec3u" { shader.K_U } else { shader.K_I }, 3u8, args)
     }
     if name == "vec4i" || name == "vec4u" {
-        let v = tsw_eval_vec_ctor(4u8, args)
-        let k = if name == "vec4u" { shader.K_U } else { shader.K_I }
-        return v.to_kind(k)
+        return tsw_eval_ivec_ctor(if name == "vec4u" { shader.K_U } else { shader.K_I }, 4u8, args)
     }
     if name == "f32" { return shader.vf1(if args.len() > 0u64 { args[0u64].as_f(0u8) } else { 0.0f32 }) }
     if name == "i32" { return (if args.len() > 0u64 { args[0u64] } else { shader.vzero() }).to_kind(shader.K_I) }
@@ -873,7 +896,35 @@ priv fn tsw_eval_bin(op: str, a: shader.V, b: shader.V) -> shader.V {
         return shader.vb1(tsw_truthy(a, 0u8) || tsw_truthy(b, 0u8))
     }
     if op == "<" || op == "<=" || op == ">" || op == ">=" || op == "==" || op == "!=" {
+        let a_int_cmp = a.k == shader.K_I || a.k == shader.K_U || a.k == shader.K_A || a.k == shader.K_B
+        let b_int_cmp = b.k == shader.K_I || b.k == shader.K_U || b.k == shader.K_A || b.k == shader.K_B
         let out = shader.vint(shader.K_B, n, 0u32, 0u32, 0u32, 0u32)
+        if a_int_cmp && b_int_cmp {
+            let use_signed = (a.k == shader.K_I || b.k == shader.K_I) && a.k != shader.K_U && b.k != shader.K_U
+            for i in 0..n {
+                let hit = if use_signed {
+                    let xi = a.u(i).to_i32()
+                    let yi = b.u(i).to_i32()
+                    if op == "<" { xi < yi }
+                        else if op == "<=" { xi <= yi }
+                        else if op == ">" { xi > yi }
+                        else if op == ">=" { xi >= yi }
+                        else if op == "==" { xi == yi }
+                        else { xi != yi }
+                } else {
+                    let xu = a.u(i)
+                    let yu = b.u(i)
+                    if op == "<" { xu < yu }
+                        else if op == "<=" { xu <= yu }
+                        else if op == ">" { xu > yu }
+                        else if op == ">=" { xu >= yu }
+                        else if op == "==" { xu == yu }
+                        else { xu != yu }
+                }
+                out.set_u(i, if hit { 1u32 } else { 0u32 })
+            }
+            return out
+        }
         for i in 0..n {
             let x = a.as_f(i)
             let y = b.as_f(i)
@@ -1104,8 +1155,24 @@ priv fn tsw_apply_assign(
         }
         vm.locals[li].val = eff
     } else {
-        let updated = shader.vf(std.num.max(cur.n, 1u8), cur.as_f(0u8), cur.as_f(1u8), cur.as_f(2u8), cur.as_f(3u8))
+        let lanes_n = std.num.max(cur.n, 1u8)
         let bin_op = if op == "+=" { "+" } else if op == "-=" { "-" } else if op == "*=" { "*" } else if op == "/=" { "/" } else { "%" }
+        if cur.k == shader.K_I || cur.k == shader.K_U || cur.k == shader.K_B {
+            let updated = shader.vint(cur.k, lanes_n, cur.u(0u8), cur.u(1u8), cur.u(2u8), cur.u(3u8))
+            for si in 0..swz.len() {
+                if tsw_lane_idx(swz.byte(si)) is .Some(dst_lane) {
+                    let src_val = if op == "=" {
+                        rhs.to_kind(cur.k).u(si.to_u8())
+                    } else {
+                        tsw_eval_bin(bin_op, shader.vint(cur.k, 1u8, cur.u(dst_lane), 0u32, 0u32, 0u32), shader.vint(cur.k, 1u8, rhs.to_kind(cur.k).u(si.to_u8()), 0u32, 0u32, 0u32)).u(0u8)
+                    }
+                    updated.set_u(dst_lane, src_val)
+                }
+            }
+            vm.locals[li].val = updated
+            return
+        }
+        let updated = shader.vf(lanes_n, cur.as_f(0u8), cur.as_f(1u8), cur.as_f(2u8), cur.as_f(3u8))
         for si in 0..swz.len() {
             if tsw_lane_idx(swz.byte(si)) is .Some(dst_lane) {
                 let rv = rhs.as_f(si.to_u8())
@@ -1208,8 +1275,8 @@ priv fn tsw_exec_stmt(
     flow
 }
 
-/// Evaluates `prog` across `dst` with color (`sample_tex`), depth (`sample_depth`), and shadow (`sample_shadow`) inputs.
-pub fn eval_textured_wgsl_to_fb_depth_shadow(
+/// Evaluates `prog` across `dst`, returning `true` if the full rect completed within the step budget.
+pub fn eval_textured_wgsl_to_fb_depth_shadow_checked(
     prog: TexShaderProg,
     schema: shader.Schema,
     params: [shader.V],
@@ -1225,10 +1292,10 @@ pub fn eval_textured_wgsl_to_fb_depth_shadow(
     ptr: math.Vec2,
     seed: f32,
     mut fb: Framebuffer,
-) {
+) -> bool {
     let fw = fb.width.to_f32()
     let fh = fb.height.to_f32()
-    if fw <= 0.0f32 || fh <= 0.0f32 || dst.w <= 0.0f32 || dst.h <= 0.0f32 { return }
+    if fw <= 0.0f32 || fh <= 0.0f32 || dst.w <= 0.0f32 || dst.h <= 0.0f32 { return true }
     let frame = shader.frame_values(fb.width.to_u64(), fb.height.to_u64(), time, dpr, ptr.x, ptr.y, seed)
     let const_vals: Vec<shader.V> = []
     let vm = TswVm {
@@ -1251,13 +1318,22 @@ pub fn eval_textured_wgsl_to_fb_depth_shadow(
     let max_x = std.num.min(std.f32.ceil(dst.x + dst.w).to_i32(), fb.width.to_i32())
     let max_y = std.num.min(std.f32.ceil(dst.y + dst.h).to_i32(), fb.height.to_i32())
     let total_steps: u64 = 0u64
-    let frame_budget: u64 = 4000000u64
+    let frame_budget: u64 = 64000000u64
+    let completed = true
     let y = min_y
-    while y < max_y && total_steps < frame_budget {
+    while y < max_y {
+        if total_steps >= frame_budget {
+            completed = false
+            break
+        }
         let py = y.to_f32() + 0.5f32
         let v = py / fh
         let x = min_x
-        while x < max_x && total_steps < frame_budget {
+        while x < max_x {
+            if total_steps >= frame_budget {
+                completed = false
+                break
+            }
             let px = x.to_f32() + 0.5f32
             let u = px / fw
             vm.steps = 0u64
@@ -1290,6 +1366,30 @@ pub fn eval_textured_wgsl_to_fb_depth_shadow(
         }
         y += 1
     }
+    completed
+}
+
+/// Evaluates `prog` across `dst` with color (`sample_tex`), depth (`sample_depth`), and shadow (`sample_shadow`) inputs.
+pub fn eval_textured_wgsl_to_fb_depth_shadow(
+    prog: TexShaderProg,
+    schema: shader.Schema,
+    params: [shader.V],
+    textures: TextureSlotMap,
+    tex: fletch_core.TextureId,
+    depth_tex: fletch_core.TextureId,
+    shadow_map: [f32],
+    shadow_w: u32,
+    shadow_h: u32,
+    dst: fletch_core.RectF,
+    time: f32,
+    dpr: f32,
+    ptr: math.Vec2,
+    seed: f32,
+    mut fb: Framebuffer,
+) {
+    let _ = eval_textured_wgsl_to_fb_depth_shadow_checked(
+        prog, schema, params, textures, tex, depth_tex, shadow_map, shadow_w, shadow_h, dst, time, dpr, ptr, seed, mut fb,
+    )
 }
 
 /// Evaluates `prog` across `dst` with both color (`sample_tex`) and depth (`sample_depth`) inputs.
