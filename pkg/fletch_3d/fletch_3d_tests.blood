@@ -2104,3 +2104,448 @@ test "M94 Shader3D 5-target emitters support GPU skinning with and without tange
         assert str_contains_3d(g3.1, "FLETCH_SKINNED") && str_contains_3d(g3.1, "SkinBones") && str_contains_3d(g3.1, "location=10") && str_contains_3d(g3.1, "location=11")
     }
 }
+
+priv fn pr3b1_read_slotmap_via_view(map: view GpuMeshSlotMap, gid: fletch_core.GpuMeshId) -> bool {
+    let idx = gid.id.to_u64()
+    let mut_ok = map.slot_count() > idx && map.slot_is_alive(idx) && map.slot_gen(idx) == gid.gen
+    let cnts = map.slot_counts(idx)
+    let _v = map.slot_vertex(idx, 0u64)
+    let _t = map.slot_tangent(idx, 0u64)
+    let _ht = map.slot_has_tangents(idx)
+    let _ix = map.slot_index(idx, 0u64)
+    let _hs = map.slot_has_skin(idx)
+    let _sj = map.slot_skin_joint_u8(idx, 0u64)
+    let _sw = map.slot_skin_weight_f32(idx, 0u64)
+    let batch = Batcher3D.new()
+    map.push_to_batch(gid, mut batch, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE)
+    mut_ok && cnts.0 == 3u64 && cnts.1 == 3u64 && batch.vertices.len() == 3u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pr3b1_eval_deep_skel_zero_alloc(
+    skel: view Skeleton,
+    mut lt: [math.Vec3],
+    mut lr: [math.Quat],
+    mut ls: [math.Vec3],
+    mut lm: [math.Mat4],
+    mut wm: [math.Mat4],
+    mut sm: [math.Mat4],
+) {
+    evaluate_skeleton_pose(skel, .None, 0.0f32, false, mut lt, mut lr, mut ls, mut lm, mut wm, mut sm)
+}
+
+test "PR 3B-1 render3d spot, ortho shadow, cofactor normals, atlas scissor, linear fog, and view slotmap" {
+    let nan = 0.0f32 / 0.0f32
+    let sp1 = Light3D.spot(math.Vec3.ZERO, math.Vec3.new(0.0f32, -1.0f32, 0.0f32), fletch_core.WHITE, 1.0f32, 10.0f32, 95.0f32, 40.0f32)
+    assert std.f32.is_finite(sp1.inner_cos) && std.f32.is_finite(sp1.outer_cos) && sp1.inner_cos >= sp1.outer_cos
+    let sp2 = Light3D.spot(math.Vec3.ZERO, math.Vec3.Y, fletch_core.WHITE, 1.0f32, 10.0f32, nan, nan)
+    assert std.f32.is_finite(sp2.inner_cos) && std.f32.is_finite(sp2.outer_cos) && sp2.inner_cos >= sp2.outer_cos
+
+    let sh_z = ShadowConfig.ortho_for_light(math.Vec3.ZERO, math.Vec3.ZERO, 10.0f32, 0.1f32, 20.0f32, 64u32, 0.01f32, 0.5f32)
+    assert sh_z.light_vp.x_axis.is_finite() && sh_z.light_vp.y_axis.is_finite() && sh_z.light_vp.z_axis.is_finite() && sh_z.light_vp.w_axis.is_finite()
+
+    // Non-uniform scale (2, 1, 1) transforms normal (1, 1, 0) via inverse-transpose to (0.5, 1, 0).normalize().
+    let n_in = math.Vec3.new(1.0f32, 1.0f32, 0.0f32).normalize_or_zero()
+    let tri_v: [Vertex3D; 3] = [
+        Vertex3D.new(math.Vec3.new(0.0f32, 0.0f32, 0.0f32), n_in, math.Vec2.ZERO, fletch_core.WHITE),
+        Vertex3D.new(math.Vec3.new(1.0f32, 0.0f32, 0.0f32), n_in, math.Vec2.new(1.0f32, 0.0f32), fletch_core.WHITE),
+        Vertex3D.new(math.Vec3.new(0.0f32, 1.0f32, 0.0f32), n_in, math.Vec2.new(0.0f32, 1.0f32), fletch_core.WHITE),
+    ]
+    let tri_i: [u32; 3] = [0u32, 1u32, 2u32]
+    let b = Batcher3D.new()
+    let nu = math.Mat4.from_scale_rotation_translation(math.Vec3.new(2.0f32, 1.0f32, 1.0f32), math.Quat.IDENTITY, math.Vec3.ZERO)
+    b.push_raw_mesh(tri_v, [], tri_i, nu, fletch_core.TextureId.NONE, fletch_core.WHITE)
+    let expected_n = math.Vec3.new(0.5f32, 1.0f32, 0.0f32).normalize_or_zero()
+    assert b.vertices[0u64].normal.distance(expected_n) < 1e-4f32
+    let mir = math.Mat4.from_scale_rotation_translation(math.Vec3.new(-2.0f32, 1.0f32, 1.0f32), math.Quat.IDENTITY, math.Vec3.ZERO)
+    b.push_raw_mesh(tri_v, [], tri_i, mir, fletch_core.TextureId.NONE, fletch_core.WHITE)
+    assert b.vertices[3u64].normal.distance(math.Vec3.new(-0.5f32, 1.0f32, 0.0f32).normalize_or_zero()) < 1e-4f32
+    let nan_m = math.Mat4.from_translation(math.Vec3.new(nan, 0.0f32, 0.0f32))
+    b.push_raw_mesh(tri_v, [], tri_i, nan_m, fletch_core.TextureId.NONE, fletch_core.WHITE)
+    assert b.vertices.len() == 6u64
+
+    // Atlas scissor clamps y against min(tile_size, atlas_h) when tile_size < atlas_h.
+    let smap: Vec<f32> = Vec.filled(16u64 * 32u64, 1.0f32)
+    let sv0 = Vertex3D.solid(math.Vec3.new(-2.0f32, -2.0f32, 0.5f32), math.Vec3.Z, fletch_core.WHITE)
+    let sv1 = Vertex3D.solid(math.Vec3.new(2.0f32, -2.0f32, 0.5f32), math.Vec3.Z, fletch_core.WHITE)
+    let sv2 = Vertex3D.solid(math.Vec3.new(0.0f32, 2.0f32, 0.5f32), math.Vec3.Z, fletch_core.WHITE)
+    rasterize_shadow_tri_atlas(mut smap, 16u32, 32u32, 0u32, 16u32, sv0, sv1, sv2, math.Mat4.IDENTITY)
+    for y in 16u64..32u64 {
+        for x in 0u64..16u64 {
+            assert smap[y * 16u64 + x] == 1.0f32
+        }
+    }
+
+    // eval_pbr_ggx_fog_batch decodes mid-gray sRGB fog (128 -> ~0.2159 linear, not 0.502).
+    let fog = Fog3D {
+        mode: .Linear,
+        color: fletch_core.Rgba.new(128u8, 128u8, 128u8, 255u8),
+        start: 0.0f32,
+        end: 1.0f32,
+        density: 1.0f32,
+        height_falloff: 0.0f32,
+        base_height: 0.0f32,
+        height_density: 0.0f32,
+        max_opacity: 1.0f32,
+        sky_blend: 0.0f32,
+    }
+    let out_rgb: [f32; 3] = [0.0f32; 3]
+    let _ = m57_pbr_ggx_fog_zero_alloc(
+        [math.Vec3.new(0.0f32, 0.0f32, -10.0f32)],
+        [math.Vec3.Y],
+        [fletch_core.BLACK],
+        math.Vec3.ZERO,
+        math.Vec3.Y,
+        math.Vec3.ZERO,
+        Material3D.default(),
+        Material3DExt.ggx(),
+        fog,
+        mut out_rgb,
+    )
+    assert std.f32.abs(out_rgb[0u64] - fletch_2d.srgb_to_linear_f32(128.0f32 / 255.0f32)) < 1e-4f32
+
+    // GpuMeshSlotMap read accessors accept view GpuMeshSlotMap and set_skin_checked rejects >= 64 joints.
+    let gmap = GpuMeshSlotMap.new()
+    let gid = gmap.insert(Mesh3D { vertices: [tri_v[0], tri_v[1], tri_v[2]], indices: [0u32, 1u32, 2u32] })
+    assert pr3b1_read_slotmap_via_view(gmap, gid)
+    let bad_len = try {
+        let _ = gmap.set_skin_checked(gid, [0u8, 0u8], [1.0f32, 0.0f32])?
+        false
+    } catch {
+        SkinPackError.LengthMismatch => true,
+        SkinPackError.TooManyBones => false,
+    }
+    assert bad_len
+    let bad_j: [u8; 12] = [64u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let bad_w: [f32; 12] = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let bad_bone = try {
+        let _ = gmap.set_skin_checked(gid, bad_j, bad_w)?
+        false
+    } catch {
+        SkinPackError.TooManyBones => true,
+        SkinPackError.LengthMismatch => false,
+    }
+    assert bad_bone
+}
+
+test "PR 3B-1 anim deep/cyclic rigs, non-uniform parity, >64 checks, binary search, shortest slerp, CubicSpline" {
+    // Deep 48-bone chain (> 32 cap) in both evaluate_skeleton_pose (zero-alloc) and compute_skin_matrices_into.
+    let d_nodes: Vec<JointNode> = []
+    let d_joints: Vec<u32> = []
+    let d_ibms: Vec<math.Mat4> = []
+    for i in 0..48u64 {
+        d_nodes.push(JointNode {
+            parent: if i == 0u64 { -1 } else { (i - 1u64).to_i32() },
+            translation: math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+            rotation: math.Quat.IDENTITY,
+            scale: math.Vec3.ONE,
+            has_matrix: false,
+            local_matrix: math.Mat4.IDENTITY,
+        })
+        d_joints.push(i.to_u32())
+        d_ibms.push(math.Mat4.IDENTITY)
+    }
+    let deep_skel = Skeleton { nodes: d_nodes, joint_nodes: d_joints, inverse_bind_matrices: d_ibms }
+    let lt: [math.Vec3; 48] = [math.Vec3.ZERO; 48]
+    let lr: [math.Quat; 48] = [math.Quat.IDENTITY; 48]
+    let ls: [math.Vec3; 48] = [math.Vec3.ONE; 48]
+    let lm: [math.Mat4; 48] = [math.Mat4.IDENTITY; 48]
+    let wm: [math.Mat4; 48] = [math.Mat4.IDENTITY; 48]
+    let sm: [math.Mat4; 48] = [math.Mat4.IDENTITY; 48]
+    pr3b1_eval_deep_skel_zero_alloc(deep_skel, mut lt, mut lr, mut ls, mut lm, mut wm, mut sm)
+    assert std.f32.abs(wm[47u64].w_axis.y - 48.0f32) < 1e-4f32
+    assert std.f32.abs(sm[47u64].w_axis.y - 48.0f32) < 1e-4f32
+    let pose = SkeletonPose.for_skeleton(deep_skel)
+    compute_skin_matrices_into(deep_skel, pose, mut lm, mut wm, mut sm)
+    assert std.f32.abs(wm[47u64].w_axis.y - 48.0f32) < 1e-4f32
+
+    // Cyclic parent graph terminates cleanly with finite matrices in evaluate_skeleton_pose.
+    let c_nodes: Vec<JointNode> = [
+        JointNode { parent: 2, translation: math.Vec3.new(1.0f32, 0.0f32, 0.0f32), rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, has_matrix: false, local_matrix: math.Mat4.IDENTITY },
+        JointNode { parent: 0, translation: math.Vec3.new(0.0f32, 1.0f32, 0.0f32), rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, has_matrix: false, local_matrix: math.Mat4.IDENTITY },
+        JointNode { parent: 1, translation: math.Vec3.new(0.0f32, 0.0f32, 1.0f32), rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, has_matrix: false, local_matrix: math.Mat4.IDENTITY },
+    ]
+    let cyc_skel = Skeleton { nodes: c_nodes, joint_nodes: [0u32, 1u32, 2u32], inverse_bind_matrices: [math.Mat4.IDENTITY, math.Mat4.IDENTITY, math.Mat4.IDENTITY] }
+    let clt: [math.Vec3; 3] = [math.Vec3.ZERO; 3]
+    let clr: [math.Quat; 3] = [math.Quat.IDENTITY; 3]
+    let cls: [math.Vec3; 3] = [math.Vec3.ONE; 3]
+    let clm: [math.Mat4; 3] = [math.Mat4.IDENTITY; 3]
+    let cwm: [math.Mat4; 3] = [math.Mat4.IDENTITY; 3]
+    let csm: [math.Mat4; 3] = [math.Mat4.IDENTITY; 3]
+    evaluate_skeleton_pose(cyc_skel, .None, 0.0f32, false, mut clt, mut clr, mut cls, mut clm, mut cwm, mut csm)
+    for i in 0..3u64 {
+        assert cwm[i].x_axis.is_finite() && cwm[i].w_axis.is_finite()
+        assert csm[i].x_axis.is_finite() && csm[i].w_axis.is_finite()
+    }
+
+    // skin_mesh_into vs skin_packed_mesh_into parity under non-uniform scale (3, 0.5, 1) and mirror (-2, 1, 1).
+    let base_m = Mesh3D {
+        vertices: [
+            Vertex3D.new(math.Vec3.new(1.0f32, 2.0f32, 0.5f32), math.Vec3.new(0.6f32, 0.8f32, 0.0f32), math.Vec2.ZERO, fletch_core.WHITE),
+        ],
+        indices: [0u32, 0u32, 0u32],
+        tangents: [math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32)],
+    }
+    let s_nu = SkinWeights { joints: [[0u16, 1u16, 0u16, 0u16]], weights: [[0.4f32, 0.6f32, 0.0f32, 0.0f32]] }
+    let smats: [math.Mat4; 2] = [
+        math.Mat4.from_scale_rotation_translation(math.Vec3.new(3.0f32, 0.5f32, 1.0f32), math.Quat.IDENTITY, math.Vec3.ZERO),
+        math.Mat4.from_scale_rotation_translation(math.Vec3.new(-2.0f32, 1.0f32, 1.0f32), math.Quat.from_rotation_z(0.5f32).normalize_or_identity(), math.Vec3.new(1.0f32, 0.0f32, 0.0f32)),
+    ]
+    let oj: [u8; 4] = [0u8; 4]
+    let ow: [f32; 4] = [0.0f32; 4]
+    let pal: [f32; 1024] = [0.0f32; 1024]
+    let _ = pack_skin_weights_into(s_nu, mut oj, mut ow)
+    let _ = pack_skin_palette_into(smats, mut pal)
+    let d_ref: Vec<Vertex3D> = [base_m.vertices[0u64]]
+    let d_pk: Vec<Vertex3D> = [base_m.vertices[0u64]]
+    let d_tg: Vec<math.Vec4> = [math.Vec4.ZERO]
+    skin_mesh_into(base_m, s_nu, smats, mut d_ref)
+    skin_packed_mesh_into(base_m.vertices, base_m.tangents, oj, ow, pal, mut d_pk, mut d_tg)
+    assert d_ref[0u64].pos.distance(d_pk[0u64].pos) < 1e-4f32
+    assert d_ref[0u64].normal.distance(d_pk[0u64].normal) < 1e-4f32
+
+    // > MAX_BONES detection and checked packers.
+    let over_skin = SkinWeights { joints: [[65u16, 0u16, 0u16, 0u16]], weights: [[1.0f32, 0.0f32, 0.0f32, 0.0f32]] }
+    assert over_skin.max_joint_index() == 65u16
+    assert over_skin.exceeds_max_bones()
+    let rej_w = try {
+        let _ = pack_skin_weights_checked(over_skin, mut oj, mut ow)?
+        false
+    } catch {
+        SkinPackError.TooManyBones => true,
+        SkinPackError.LengthMismatch => false,
+    }
+    assert rej_w
+    let big_mats: Vec<math.Mat4> = Vec.filled(70u64, math.Mat4.IDENTITY)
+    let rej_p = try {
+        let _ = pack_skin_palette_checked(big_mats, mut pal)?
+        false
+    } catch {
+        SkinPackError.TooManyBones => true,
+        SkinPackError.LengthMismatch => false,
+    }
+    assert rej_p
+
+    // Binary search keyframe span with duplicates and shortest-arc slerp.
+    let kt: [f32; 5] = [0.0f32, 1.0f32, 1.0f32, 2.0f32, 4.0f32]
+    assert find_keyframe_span(kt, -1.0f32).0 == 0u64
+    assert find_keyframe_span(kt, 5.0f32).0 == 4u64
+    let sp_dup = find_keyframe_span(kt, 1.0f32)
+    assert sp_dup.0 == 2u64 && sp_dup.1 == 3u64 && sp_dup.2 == 0.0f32
+    let sp_mid = find_keyframe_span(kt, 3.0f32)
+    assert sp_mid.0 == 3u64 && sp_mid.1 == 4u64 && std.f32.abs(sp_mid.2 - 0.5f32) < 1e-5f32
+    let qs = shortest_slerp(math.Quat.IDENTITY, math.Quat.from_xyzw(0.0f32, 0.0f32, 0.0f32, -1.0f32), 0.5f32)
+    assert std.f32.abs(qs.w) > 0.99f32
+
+    // CubicSpline Hermite evaluation on Translation, Rotation, and Weights.
+    let cs_clip = AnimationClip {
+        name: "cs",
+        duration: 1.0f32,
+        channels: [
+            AnimChannel {
+                target_node: 0u32,
+                path: .Translation,
+                interp: .CubicSpline,
+                times: [0.0f32, 1.0f32],
+                vec_values: [
+                    math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.new(4.0f32, 0.0f32, 0.0f32),
+                    math.Vec3.new(-4.0f32, 0.0f32, 0.0f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32), math.Vec3.ZERO,
+                ],
+                quat_values: [],
+                scalar_values: [],
+            },
+            AnimChannel {
+                target_node: 0u32,
+                path: .Rotation,
+                interp: .CubicSpline,
+                times: [0.0f32, 1.0f32],
+                vec_values: [],
+                quat_values: [
+                    math.Quat.from_xyzw(0.0f32, 0.0f32, 0.0f32, 0.0f32), math.Quat.IDENTITY, math.Quat.from_xyzw(0.0f32, 1.0f32, 0.0f32, 0.0f32),
+                    math.Quat.from_xyzw(0.0f32, 0.0f32, 0.0f32, 0.0f32), math.Quat.from_xyzw(0.0f32, 0.0f32, 0.0f32, -1.0f32), math.Quat.from_xyzw(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+                ],
+                scalar_values: [],
+            },
+            AnimChannel {
+                target_node: 0u32,
+                path: .Weights,
+                interp: .CubicSpline,
+                times: [0.0f32, 1.0f32],
+                vec_values: [],
+                quat_values: [],
+                scalar_values: [0.0f32, 0.0f32, 4.0f32, -4.0f32, 1.0f32, 0.0f32],
+            },
+        ],
+    }
+    let cs_pose = SkeletonPose.for_skeleton(cyc_skel)
+    sample_skeleton_pose_into(cyc_skel, .Some(cs_clip), 0.5f32, false, mut cs_pose)
+    // Hermite at s=0.5 with p0=0, m0=4, p1=1, m1=-4 -> 0.5 + 0.125*4 - 0.125*(-4) = 1.5.
+    assert std.f32.abs(cs_pose.translations[0u64].x - 1.5f32) < 1e-4f32
+    assert cs_pose.rotations[0u64].is_finite() && std.f32.abs(cs_pose.rotations[0u64].y) > 0.1f32
+    let mw_out: [f32; 1] = [0.0f32; 1]
+    evaluate_morph_weights(.Some(cs_clip), 0, [0.0f32], 0.5f32, false, mut mw_out)
+    assert std.f32.abs(mw_out[0u64] - 1.5f32) < 1e-4f32
+}
+
+priv fn make_pr3b1_glb(json: str, bin: [u8]) -> Vec<u8> {
+    let jb = std.bytes.of_str(json)
+    let jpad = (4u64 - (jb.len() % 4u64)) % 4u64
+    let jchunk_len = jb.len() + jpad
+    let bpad = (4u64 - (bin.len() % 4u64)) % 4u64
+    let bchunk_len = bin.len() + bpad
+    let total = 12u64 + 8u64 + jchunk_len + 8u64 + bchunk_len
+    let out: Vec<u8> = []
+    m7_u32_le(mut out, 0x46546C67u32); m7_u32_le(mut out, 2u32); m7_u32_le(mut out, total.to_u32())
+    m7_u32_le(mut out, jchunk_len.to_u32()); m7_u32_le(mut out, 0x4E4F534Au32)
+    for i in 0..jb.len() { out.push(jb[i]) }
+    for _k in 0..jpad { out.push(0x20u8) }
+    m7_u32_le(mut out, bchunk_len.to_u32()); m7_u32_le(mut out, 0x004E4942u32)
+    for i in 0..bin.len() { out.push(bin[i]) }
+    for _k in 0..bpad { out.push(0u8) }
+    out
+}
+
+test "PR 3B-1 model extreme exponents, scenes filter, multi-skin, and CUBICSPLINE GLB" {
+    let obj_src = std.bytes.of_str("v 0.001e39 1000e-39 0.0\nv 1.0 0.0 0.0\nv 0.0 1.0 0.0\nf 1 2 3\n")
+    let obj = load_obj_bytes(obj_src)?
+    let p0 = obj.parts[0u64].mesh.vertices[0u64].pos
+    assert std.f32.is_finite(p0.x) && p0.x > 1e35f32 && p0.x < 1e37f32
+    assert std.f32.is_finite(p0.y) && p0.y > 1e-37f32 && p0.y < 1e-35f32
+
+    // Animated GLB: scenes[0].nodes = [0] hides node 1; 2 skins with node 0 using skin 1; CUBICSPLINE T+R.
+    let bin: Vec<u8> = []
+    let p_off = bin.len()
+    m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32)
+    m7_f32_le(mut bin, 1.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32)
+    m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 1.0f32); m7_f32_le(mut bin, 0.0f32)
+    let t_off = bin.len()
+    m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 1.0f32)
+    let tv_off = bin.len()
+    // 2 keyframes x 3 triplets (in, val, out) VEC3
+    m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32)
+    m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32)
+    m7_f32_le(mut bin, 4.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32)
+    m7_f32_le(mut bin, -4.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32)
+    m7_f32_le(mut bin, 1.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32)
+    m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32)
+    let rv_off = bin.len()
+    // 2 keyframes x 3 triplets VEC4 (non-unit tangent preserved)
+    m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32)
+    m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 1.0f32)
+    m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 2.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32)
+    m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32)
+    m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 1.0f32)
+    m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32)
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":${bin.len()}}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":${p_off},\"byteLength\":36},{\"buffer\":0,\"byteOffset\":${t_off},\"byteLength\":8},{\"buffer\":0,\"byteOffset\":${tv_off},\"byteLength\":72},{\"buffer\":0,\"byteOffset\":${rv_off},\"byteLength\":96}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\"},{\"bufferView\":2,\"componentType\":5126,\"count\":6,\"type\":\"VEC3\"},{\"bufferView\":3,\"componentType\":5126,\"count\":6,\"type\":\"VEC4\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"skins\":[{\"joints\":[0]},{\"joints\":[1]}],\"nodes\":[{\"mesh\":0,\"skin\":1},{\"mesh\":0,\"skin\":0}],\"scenes\":[{\"nodes\":[0]}],\"scene\":0,\"animations\":[{\"name\":\"cs_anim\",\"samplers\":[{\"input\":1,\"output\":2,\"interpolation\":\"CUBICSPLINE\"},{\"input\":1,\"output\":3,\"interpolation\":\"CUBICSPLINE\"}],\"channels\":[{\"sampler\":0,\"target\":{\"node\":0,\"path\":\"translation\"}},{\"sampler\":1,\"target\":{\"node\":0,\"path\":\"rotation\"}}]}]}"
+    let parsed = parse_glb_animated_bytes(make_pr3b1_glb(json, bin))?
+    assert parsed.parts.len() == 1u64
+    assert parsed.parts[0u64].node_index == 0
+    assert parsed.parts[0u64].skin_index == 1
+    assert parsed.skins.len() == 2u64
+    assert parsed.clips.len() == 1u64
+    assert parsed.clips[0u64].channels.len() == 2u64
+    assert parsed.clips[0u64].channels[0u64].interp == .CubicSpline
+    assert parsed.clips[0u64].channels[1u64].interp == .CubicSpline
+    // Unnormalized out_tangent preserved at index 2 (y == 2.0).
+    assert std.f32.abs(parsed.clips[0u64].channels[1u64].quat_values[2u64].y - 2.0f32) < 1e-5f32
+    let .Some(skel0) = parsed.skeleton else { assert false; return }
+    let apose = SkeletonPose.for_skeleton(skel0)
+    sample_skeleton_pose_into(skel0, .Some(parsed.clips[0u64]), 0.5f32, false, mut apose)
+    assert std.f32.abs(apose.translations[0u64].x - 1.5f32) < 1e-4f32
+}
+
+test "PR 3B-1 particles exp drag/cone, decal ring wrap, meshopt guard, lod UV/floors, bvh tiny dir" {
+    // Exponential drag is frame-rate independent (1x0.2s == 4x0.05s).
+    let cfg = Emitter3DConfig {
+        origin: math.Vec3.ZERO,
+        gravity: math.Vec3.ZERO,
+        direction: math.Vec3.Y,
+        spread_rad: 0.0f32,
+        speed_min: 10.0f32,
+        speed_max: 10.0f32,
+        life_min: 5.0f32,
+        life_max: 5.0f32,
+        drag: 2.0f32,
+    }
+    let e1 = ParticleEmitter3D.with_capacity(4u64, 7u64, cfg)
+    let e2 = ParticleEmitter3D.with_capacity(4u64, 7u64, cfg)
+    let _ = e1.emit_burst(1u32)
+    let _ = e2.emit_burst(1u32)
+    e1.update(0.2f32)
+    for _i in 0..4u32 { e2.update(0.05f32) }
+    assert std.f32.abs(e1.particles[0u64].vel.y - e2.particles[0u64].vel.y) < 1e-4f32
+
+    // Uniform solid-angle cone sampling over full sphere stays near isotropic mean dot ~ 0.
+    let c_cfg = Emitter3DConfig {
+        gravity: math.Vec3.ZERO,
+        direction: math.Vec3.Y,
+        spread_rad: std.f32.PI,
+        speed_min: 1.0f32,
+        speed_max: 1.0f32,
+        life_min: 5.0f32,
+        life_max: 5.0f32,
+    }
+    let ec = ParticleEmitter3D.with_capacity(256u64, 99u64, c_cfg)
+    assert ec.emit_burst(256u32) == 256u32
+    let dot_sum: f32 = 0.0f32
+    for i in 0..256u64 { dot_sum = dot_sum + ec.particles[i].vel.y }
+    assert std.f32.abs(dot_sum / 256.0f32) < 0.2f32
+
+    // DecalPool3D O(1) ring wrap preserves exact chronological order and in-place compaction.
+    let pool = DecalPool3D.with_capacity(4u64)
+    for i in 0..7u32 {
+        assert pool.spawn(Decal3D { pos: math.Vec3.new(i.to_f32(), 0.0f32, 0.0f32), normal: math.Vec3.Y, size: 1.0f32, yaw: 0.0f32, age: 0.0f32, lifetime: if i == 3u32 { 0.2f32 } else { 2.0f32 }, color: fletch_core.WHITE })
+    }
+    assert pool.count() == 4u64
+    for i in 0..4u64 {
+        let .Some(d) = pool.at(i) else { assert false; return }
+        assert std.f32.abs(d.pos.x - (i + 3u64).to_f32()) < 1e-4f32
+    }
+    pool.update(0.5f32)
+    assert pool.count() == 3u64
+    for i in 0..3u64 {
+        let .Some(d) = pool.at(i) else { assert false; return }
+        assert std.f32.abs(d.pos.x - (i + 4u64).to_f32()) < 1e-4f32
+    }
+
+    // Meshopt encoder rejects invalid params cleanly.
+    let m_bad = try {
+        let _ = meshopt_encode_index_buffer([0u32, 1u32])?
+        false
+    } catch {
+        MeshoptError.InvalidParams => true,
+        MeshoptError.OutputLimitExceeded | MeshoptError.InvalidHeader | MeshoptError.UnsupportedVersion | MeshoptError.Truncated | MeshoptError.TrailingData => false,
+    }
+    assert m_bad
+
+    // LOD small ratios stay strictly descending and UV interpolation preserves [0, 1] grid range.
+    let grid = make_open_grid_mesh(6u32, 6u32, 6.0f32)
+    let simp = simplify_mesh_3d(grid, 20u32, -1.0f32)
+    assert simp.indices.len() / 3u64 < grid.indices.len() / 3u64
+    let uv_ok = true
+    for vi in 0..simp.vertices.len() {
+        let uv = simp.vertices[vi].uv
+        if !uv.is_finite() || uv.x < -1e-4f32 || uv.x > 1.0001f32 || uv.y < -1e-4f32 || uv.y > 1.0001f32 {
+            uv_ok = false
+        }
+    }
+    assert uv_ok
+    let lods = generate_lod_chain(grid, [0.5f32, 0.05f32, 0.02f32, 0.01f32], -1.0f32)
+    assert lods.level_count() == 5u64
+    for li in 1..lods.level_count() {
+        assert lods.levels[li].min_screen_fraction < lods.levels[li - 1u64].min_screen_fraction
+    }
+
+    // BVH f64 slab math avoids reciprocal f32 overflow on tiny ray.dir component.
+    let quad_m = Mesh3D {
+        vertices: [
+            Vertex3D.solid(math.Vec3.new(-2.0f32, -2.0f32, 5.0f32), math.Vec3.new(0.0f32, 0.0f32, -1.0f32), fletch_core.WHITE),
+            Vertex3D.solid(math.Vec3.new(2.0f32, -2.0f32, 5.0f32), math.Vec3.new(0.0f32, 0.0f32, -1.0f32), fletch_core.WHITE),
+            Vertex3D.solid(math.Vec3.new(0.0f32, 2.0f32, 5.0f32), math.Vec3.new(0.0f32, 0.0f32, -1.0f32), fletch_core.WHITE),
+        ],
+        indices: [0u32, 1u32, 2u32],
+    }
+    let bvh = Bvh3D.build_mesh(quad_m)
+    let hit = bvh.raycast(math.Ray.new(math.Vec3.ZERO, math.Vec3.new(1e-38f32, 0.0f32, 1.0f32)), 10.0f32)
+    assert hit.hit && std.f32.abs(hit.distance - 5.0f32) < 1e-3f32
+}
