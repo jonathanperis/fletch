@@ -224,7 +224,7 @@ let dbgPort = 0;
 try {
 chrome = spawn(chromePath, chromeArgs, { stdio: ["ignore", "pipe", "pipe"] });
 await new Promise((resolve, reject) => {
-  const timer = setTimeout(() => reject(new Error("timed out reading Chrome debug port")), 10000);
+  const timer = setTimeout(() => reject(new Error("timed out reading Chrome debug port")), ciSoftware ? 30000 : 10000);
   const onData = (buf) => {
     const m = /DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//.exec(String(buf));
     if (m) { dbgPort = Number(m[1]); clearTimeout(timer); resolve(); }

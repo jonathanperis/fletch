@@ -2546,3 +2546,68 @@ test "WebGpuRecorder retains custom 2D shader draws when sampled RT is unloaded 
         assert fletch_2d.unload_shader(sh)
     }
 }
+
+test "WebGpuRecorder record_ext3d preserves extra_lights when a later draw clears them" {
+    provide { fletch_web.GpuPassCanvas(64u32, 64u32) } {
+        let cam = fletch_3d.Camera3D { position: math.Vec3.new(0.0f32, 2.0f32, 5.0f32), target: math.Vec3.ZERO, up: math.Vec3.Y, fovy: 45.0f32, projection: .Perspective, z_near: 0.2f32, z_far: 40.0f32 }
+        let cube = fletch_3d.gen_mesh_cube(1.0f32, 1.0f32, 1.0f32, fletch_core.WHITE)
+        let extra = fletch_3d.ExtraLights3D.empty()
+        let _ = extra.push(fletch_3d.Light3D.point(math.Vec3.new(1.0f32, 2.0f32, 1.0f32), fletch_core.GOLD, 5.0f32, 1.0f32))
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.set_extra_lights_3d(extra)
+        fletch_3d.draw_mesh_3d(cube, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE)
+        fletch_3d.set_extra_lights_3d(fletch_3d.ExtraLights3D.empty())
+        fletch_3d.set_fog_3d(fletch_3d.Fog3D.linear(fletch_core.SKYBLUE, 4.0f32, 24.0f32))
+        fletch_3d.draw_mesh_3d(cube, math.Mat4.from_translation(math.Vec3.new(2.0f32, 0.0f32, 0.0f32)), fletch_core.TextureId.NONE, fletch_core.WHITE)
+        fletch_3d.end_mode_3d()
+        let ext3 = WebExt3DUniforms.default()
+        assert FrameControl.export_ext_3d(mut ext3) == 1u32
+        assert ext3.extra_meta[0u64] >= 1.0f32
+        assert ext3.fog_color_mode[3u64] > 0.0f32
+    }
+}
+
+test "WebGpuRecorder export_tangents_3d exports cold, reuses warm with bit 31, and invalidates on update" {
+    provide { fletch_web.GpuPassCanvas(64u32, 64u32) } {
+        FrameControl.enable_gpu_meshes()
+        let cube = fletch_3d.gen_mesh_cube(1.0f32, 1.0f32, 1.0f32, fletch_core.WHITE)
+        cube.compute_tangents()
+        let vc = cube.vertices.len()
+        let ic = cube.indices.len()
+        let gid = fletch_3d.load_mesh_gpu(cube)
+        assert fletch_3d.is_mesh_gpu_valid(gid)
+
+        let mdesc: Vec<WebMeshDesc> = [WebMeshDesc { mesh_slot: 0u32, gen: 0u32, vert_off: 0u32, vert_count: 0u32, idx_off: 0u32, idx_count: 0u32, flags: 0u32, pad0: 0u32 }]
+        let mverts: Vec<WebVertex3D> = Vec.filled(vc, WebVertex3D { px: 0.0f32, py: 0.0f32, pz: 0.0f32, nx: 0.0f32, ny: 0.0f32, nz: 0.0f32, u: 0.0f32, v: 0.0f32, rgba: 0u32 })
+        let midx: Vec<u32> = Vec.filled(ic, 0u32)
+        let mcnt: Vec<u32> = [0u32, 0u32, 0u32, 0u32]
+        assert FrameControl.export_gpu_meshes(mut mdesc, mut mverts, mut midx, mut mcnt) == 1u32
+
+        let vt: Vec<f32> = Vec.filled(4u64, 0.0f32)
+        let md: Vec<u32> = Vec.filled(4u64, 0u32)
+        let mt: Vec<f32> = Vec.filled(vc * 4u64, 0.0f32)
+        let tc: Vec<u32> = [0u32, 0u32, 0u32, 0u32]
+        // Cold export sends full tangent array without bit 31.
+        assert FrameControl.export_tangents_3d(mut vt, mut md, mut mt, mut tc) == 1u32
+        assert tc[1u64] == 1u32 && tc[2u64] == (vc * 4u64).to_u32()
+        assert (md[3u64] & 0x80000000u32) == 0u32
+        assert md[2u64] == (vc * 4u64).to_u32()
+
+        // Warm export emits 0 tangent floats and sets bit 31 reuse flag.
+        let empty_mt: Vec<f32> = []
+        assert FrameControl.export_tangents_3d(mut vt, mut md, mut empty_mt, mut tc) == 1u32
+        assert tc[1u64] == 1u32 && tc[2u64] == 0u32
+        assert (md[3u64] & 0x80000000u32) != 0u32
+        assert md[2u64] == 0u32
+
+        // Updating mesh invalidates cached tangent generation and re-exports floats.
+        let cube2 = fletch_3d.gen_mesh_cube(2.0f32, 2.0f32, 2.0f32, fletch_core.GOLD)
+        cube2.compute_tangents()
+        assert fletch_3d.update_mesh_gpu(gid, cube2)
+        assert FrameControl.export_gpu_meshes(mut mdesc, mut mverts, mut midx, mut mcnt) == 1u32
+        assert FrameControl.export_tangents_3d(mut vt, mut md, mut mt, mut tc) == 1u32
+        assert tc[1u64] == 1u32 && tc[2u64] == (vc * 4u64).to_u32()
+        assert (md[3u64] & 0x80000000u32) == 0u32
+        assert fletch_3d.unload_mesh_gpu(gid)
+    }
+}

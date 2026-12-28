@@ -1320,11 +1320,17 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
         if (!md || !md.slot) continue;
         const entry = meshCache.get(md.slot);
         if (!entry) continue;
+        const rawGen = md.gen >>> 0;
+        const cleanGen = rawGen & 0x7FFFFFFF;
+        if ((rawGen & 0x80000000) !== 0) {
+          if (entry.tbuf && entry.tGen === cleanGen) seen.add(md.slot);
+          continue;
+        }
         const vc = Math.floor((md.fCount >>> 0) / 4);
         if (vc === 0 || !meshTangsF32 || !inRange(md.fOff >>> 0, vc * 4, meshTangsF32.length)) continue;
         seen.add(md.slot);
         const bytes = vc * 16;
-        if (entry.tbuf && entry.tGen === (md.gen >>> 0) && entry.tVertCount === vc) continue;
+        if (entry.tbuf && entry.tGen === cleanGen && entry.tVertCount === vc) continue;
         if (!entry.tbuf || bytes > entry.tCap) {
           if (entry.tbuf) entry.tbuf.destroy();
           entry.tbuf = device.createBuffer({ size: Math.max(16, bytes), usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
@@ -1332,7 +1338,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
         }
         device.queue.writeBuffer(entry.tbuf, 0, meshTangsF32.buffer, meshTangsF32.byteOffset + (md.fOff >>> 0) * 4, bytes);
         entry.tVertCount = vc;
-        entry.tGen = md.gen >>> 0;
+        entry.tGen = cleanGen;
       }
       for (const [slot, entry] of meshCache.entries()) {
         if (!seen.has(slot) && entry.tbuf) {
@@ -2345,9 +2351,15 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
       const isBlk = cd.fmt >= 2;
       if (isBlk && ((cd.width & 3) !== 0 || (cd.height & 3) !== 0)) continue;
       seen.add(cd.slot);
+      const [h1, h2] = hashRgbaWords(bytes, cd.byteOffset, cd.byteLen);
       let cached = texCache.get(cd.slot);
       const cAniso = ((cd.pad || 0) >>> 2) & 7;
       const cSflags = (cd.pad || 0) & 3;
+      if (cached && cached.isCompressed && cached.w === cd.width && cached.h === cd.height && cached.fmt === cd.fmt && (cached.mipCount || 1) === cd.mipCount && cached.byteLen === cd.byteLen && cached.h1 === h1 && cached.h2 === h2) {
+        cached.aniso = cAniso;
+        cached.sflags = cSflags;
+        continue;
+      }
       if (!cached || !cached.isCompressed || cached.w !== cd.width || cached.h !== cd.height || cached.fmt !== cd.fmt || (cached.mipCount || 1) !== cd.mipCount) {
         if (cached) { cached.tex.destroy(); invalidated = true; }
         const t = device.createTexture({
@@ -2357,11 +2369,14 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
           usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
         });
         const tv = t.createView();
-        cached = { tex: t, view: tv, w: cd.width, h: cd.height, fmt: cd.fmt, mipCount: cd.mipCount, aniso: cAniso, sflags: cSflags, isCompressed: true, ent: makeTexEntries(tv) };
+        cached = { tex: t, view: tv, w: cd.width, h: cd.height, fmt: cd.fmt, mipCount: cd.mipCount, byteLen: cd.byteLen, h1, h2, aniso: cAniso, sflags: cSflags, isCompressed: true, ent: makeTexEntries(tv) };
         texCache.set(cd.slot, cached);
       } else {
         cached.aniso = cAniso;
         cached.sflags = cSflags;
+        cached.byteLen = cd.byteLen;
+        cached.h1 = h1;
+        cached.h2 = h2;
       }
       let cur = cd.byteOffset;
       for (let lv = 0; lv < cd.mipCount; lv++) {
