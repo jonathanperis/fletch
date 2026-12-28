@@ -210,7 +210,7 @@ const chromeArgs = [
   "--enable-unsafe-webgpu",
   "--autoplay-policy=no-user-gesture-required",
   ...(process.platform === "darwin" ? ["--use-angle=metal"] : []),
-  ...(ciSoftware && process.platform === "linux" ? ["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"] : []),
+  ...(ciSoftware && process.platform === "linux" ? ["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--mute-audio"] : []),
   "--ignore-gpu-blocklist",
   "--remote-debugging-port=0",
   `--user-data-dir=${userDataDir}`,
@@ -246,6 +246,7 @@ async function runCase(label, query, outName, sendKeys = false, minBuckets = 4, 
   await cdp.send("Page.navigate", { url: `http://127.0.0.1:${port}/index.html?${query}` });
   await loaded;
   await cdp.send("Page.bringToFront");
+  await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true });
 
   const minInitFrames = ciSoftware ? 2 : 4;
   const initTries = ciSoftware ? 200 : 60;
@@ -263,7 +264,31 @@ async function runCase(label, query, outName, sendKeys = false, minBuckets = 4, 
   if (expectedBackend !== "auto" && st.backend !== expectedBackend) {
     throw new Error(`${label}: expected backend=${expectedBackend}, got actual=${st.backend}`);
   }
+  const readKeyDiag = async () => {
+    const r = await cdp.send("Runtime.evaluate", {
+      expression: "({ hasFocus: document.hasFocus(), vis: document.visibilityState, keys: (window.__fletchCdpKeys || []).slice(-12) })",
+      returnByValue: true,
+    });
+    return r.result.value || { hasFocus: false, vis: "unknown", keys: [] };
+  };
   const dispatchKeys = async (keys) => {
+    const focusRes = await cdp.send("Runtime.evaluate", {
+      expression: `(() => {
+        if (!window.__fletchCdpKeyListener) {
+          window.__fletchCdpKeys = [];
+          window.__fletchCdpKeyListener = (ev) => { window.__fletchCdpKeys.push(ev.type + ":" + ev.code); };
+          window.addEventListener("keydown", window.__fletchCdpKeyListener, true);
+          window.addEventListener("keyup", window.__fletchCdpKeyListener, true);
+        }
+        window.focus();
+        return document.hasFocus();
+      })()`,
+      returnByValue: true,
+    });
+    if (!focusRes.result.value) {
+      await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: 4, y: 4, button: "left", clickCount: 1 });
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: 4, y: 4, button: "left", clickCount: 1 });
+    }
     const mapKey = (code) => {
       if (code.startsWith("Key")) { const ch = code.slice(3); return { key: ch.toLowerCase(), vk: ch.charCodeAt(0) }; }
       if (code.startsWith("Digit")) { const ch = code.slice(5); return { key: ch, vk: ch.charCodeAt(0) }; }
@@ -278,10 +303,12 @@ async function runCase(label, query, outName, sendKeys = false, minBuckets = 4, 
     };
     for (const code of keys) {
       const { key, vk } = mapKey(code);
-      await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", code, key, windowsVirtualKeyCode: vk });
-      await new Promise((r) => setTimeout(r, 80));
-      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", code, key, windowsVirtualKeyCode: vk });
+      await cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", code, key, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk });
+      await new Promise((r) => setTimeout(r, 100));
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", code, key, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk });
     }
+    const postKeySt = await cdp.send("Runtime.evaluate", { expression: "window.__fletchStatus", returnByValue: true });
+    st = postKeySt.result.value;
     const targetFrames = st.frames + (ciSoftware ? 2 : 3);
     const waitTries = ciSoftware ? 300 : 40;
     for (let i = 0; i < waitTries; i++) {
@@ -303,7 +330,8 @@ async function runCase(label, query, outName, sendKeys = false, minBuckets = 4, 
     const beforeFrames = st.frames;
     await dispatchKeys(["KeyW", "KeyC", "KeyH"]);
     if (st.camMode !== 1 || st.dspPreset !== 0) {
-      throw new Error(`${label}: KeyC/KeyH did not advance cam/shd (${st.camMode}/${st.dspPreset}) frames=${beforeFrames}->${st.frames}`);
+      const diag = await readKeyDiag();
+      throw new Error(`${label}: KeyC/KeyH did not advance cam/shd (${st.camMode}/${st.dspPreset}) frames=${beforeFrames}->${st.frames} focus=${diag.hasFocus} vis=${diag.vis} keys=${JSON.stringify(diag.keys)}`);
     }
     const shotOff = await cdp.send("Page.captureScreenshot", { format: "png" });
     const diffPx = countPngDiffPx(pngBuf, Buffer.from(shotOff.data, "base64"), 3);
@@ -311,7 +339,8 @@ async function runCase(label, query, outName, sendKeys = false, minBuckets = 4, 
     const beforeResetFrames = st.frames;
     await dispatchKeys(["KeyR"]);
     if (st.camMode !== 0 || st.dspPreset !== 1) {
-      throw new Error(`${label}: KeyR did not reset cam=0 dsp=1 (got ${st.camMode}/${st.dspPreset}) frames=${beforeResetFrames}->${st.frames}`);
+      const diag = await readKeyDiag();
+      throw new Error(`${label}: KeyR did not reset cam=0 dsp=1 (got ${st.camMode}/${st.dspPreset}) frames=${beforeResetFrames}->${st.frames} focus=${diag.hasFocus} vis=${diag.vis} keys=${JSON.stringify(diag.keys)}`);
     }
     extraNote = ` toggleDiff=${diffPx} reset=ok`;
   } else if (sendKeys) {
@@ -321,7 +350,8 @@ async function runCase(label, query, outName, sendKeys = false, minBuckets = 4, 
     const keys = Array.isArray(sendKeys) ? sendKeys : ["KeyD", "KeyC", "KeyF"];
     await dispatchKeys(keys);
     if (st.camMode === beforeCam || st.dspPreset === beforeDsp) {
-      throw new Error(`${label}: CDP key input did not advance cam/dsp (${beforeCam}->${st.camMode}, ${beforeDsp}->${st.dspPreset}) frames=${beforeFrames}->${st.frames}`);
+      const diag = await readKeyDiag();
+      throw new Error(`${label}: CDP key input did not advance cam/dsp (${beforeCam}->${st.camMode}, ${beforeDsp}->${st.dspPreset}) frames=${beforeFrames}->${st.frames} focus=${diag.hasFocus} vis=${diag.vis} keys=${JSON.stringify(diag.keys)}`);
     }
   }
   if (!pngBuf) {
