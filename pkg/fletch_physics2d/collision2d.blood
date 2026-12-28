@@ -4501,6 +4501,11 @@ priv fn sweep_subshape_vs_slot_2d(
                                         if tilegrid_cell_solid(g, tx, ty + sdy) { skip = true }
                                         else { hn = v2d(0.0, sdy.to_f64()) }
                                     } else { skip = true }
+                                } else if std.f64.abs(hn.y) > 1e-4 {
+                                    let sdy = if hn.y > 0.0 { 1i64 } else { -1i64 }
+                                    if tilegrid_cell_solid(g, tx, ty + sdy) {
+                                        hn = v2d(sdx.to_f64(), 0.0)
+                                    }
                                 }
                             } else {
                                 let sdy = if hn.y > 0.0 { 1i64 } else { -1i64 }
@@ -5666,7 +5671,42 @@ pub fn CollisionWorld2D.spawn_from_body2d(
         .Circle { radius } => .Circle { radius },
         .Box { half_w, half_h } => .Box { half_w, half_h },
         .Capsule { radius, half_height } => .Capsule { radius, half_height },
-        _ => return Collider2DId.NONE,
+        .ConvexPoly { poly } => {
+            let .Some(pi) = pw2d_get_poly_slot(pw, poly) else { return Collider2DId.NONE }
+            let cp = pw.polys[pi].poly
+            let cid = cw.register_poly(move cp)
+            if cid.is_none() { return Collider2DId.NONE }
+            .ConvexPoly { poly: cid }
+        }
+        .Compound { compound } => {
+            let .Some(ci) = pw2d_get_compound_slot(pw, compound) else { return Collider2DId.NONE }
+            let src_parts = pw.compounds[ci].compound.parts
+            let dst = CompoundShape2D { parts: Vec.with_capacity(src_parts.len()) }
+            for k in 0..src_parts.len() {
+                let pt = src_parts[k]
+                let mapped: SubShape2D = match pt.shape {
+                    .Circle { radius } => .Circle { radius },
+                    .Box { half_w, half_h } => .Box { half_w, half_h },
+                    .Capsule { radius, half_height } => .Capsule { radius, half_height },
+                    .ConvexPoly { poly } => {
+                        let .Some(pi) = pw2d_get_poly_slot(pw, poly) else { return Collider2DId.NONE }
+                        let cp = pw.polys[pi].poly
+                        let cid = cw.register_poly(move cp)
+                        if cid.is_none() { return Collider2DId.NONE }
+                        .ConvexPoly { poly: cid }
+                    }
+                }
+                dst.parts.push(CompoundPart2D {
+                    shape: mapped,
+                    local_pos: pt.local_pos,
+                    local_rot: pt.local_rot,
+                    density: pt.density,
+                })
+            }
+            let cid = cw.register_compound(move dst)
+            if cid.is_none() { return Collider2DId.NONE }
+            .Compound { compound: cid }
+        }
     }
     let motion: fletch_core.ColliderMotion = match b.kind {
         .Static => .Static,
@@ -5748,19 +5788,15 @@ pub fn CollisionWorld2D.sync_to_physics2d(cw: view CollisionWorld2D, mut pw: Phy
             let old_ab = pw2d_body_aabb(pw, pw.bodies[bi])
             pw2d_wake_aabb(mut pw, old_ab)
             pw.bodies[bi].pos = s.pos
-            pw.bodies[bi].vel = math.Vec2.ZERO
             pw.bodies[bi].angle = s.rot
             pw.bodies[bi].rot_c = std.f64.cos(s.rot.to_f64()).to_f32()
             pw.bodies[bi].rot_s = std.f64.sin(s.rot.to_f64()).to_f32()
-            pw.bodies[bi].ang_vel = 0.0f32
             pw2d_sync_body_proxy(mut pw, bi)
             pw2d_wake_aabb(mut pw, pw2d_body_aabb(pw, pw.bodies[bi]))
             updated = updated + 1u64
-        } else {
-            pw.bodies[bi].vel = math.Vec2.ZERO
-            pw.bodies[bi].ang_vel = 0.0f32
         }
     }
+    if updated > 0u64 { pw2d_refresh_counts(mut pw) }
     updated
 }
 
@@ -5873,20 +5909,30 @@ pub fn PhysicsWorld2D.step_with_collision(
         for elem in mut pw.torques { elem = 0.0f32 }
         return Physics2DStats { body_count: pw.live_count().to_u32(), active_count: 0u32, contact_count: 0u32, sensor_count: 0u32 }
     }
+    if pw.enable_sleeping && pw.awake_dyn_count == 0u64 && pw.moving_kin_count == 0u64 {
+        for elem in mut pw.forces { elem = math.Vec2.ZERO }
+        for elem in mut pw.torques { elem = 0.0f32 }
+        if pw.events_dirty {
+            pw2d_emit_contact_events(mut pw, pw.gravity, std.f32.clamp(raw_dt, 0.0f32, 0.05f32))
+            pw.events_dirty = false
+        }
+        cw.sensor_events.clear()
+        return Physics2DStats { body_count: pw.live_count().to_u32(), active_count: 0u32, contact_count: 0u32, sensor_count: 0u32 }
+    }
     let dt = std.f32.clamp(raw_dt, 0.0f32, 0.05f32)
-    let inv_dt = if dt > 1e-6f32 { 1.0f32 / dt } else { 0.0f32 }
     let grav = if pw.gravity.is_finite() { pw.gravity } else { math.Vec2.ZERO }
     let up_dir = if grav.length_sq() > 1e-6f32 { v2d_norm_or(v2d_from(grav.neg()), v2d(0.0, -1.0)) } else { v2d(0.0, -1.0) }
     pw2d_wake_jointed_kinematics(mut pw)
     let active_count = physics2d_integrate_vel(mut pw.bodies, mut pw.forces, mut pw.torques, grav, dt)
-    if pw.bullet_count > 0u32 { pw2d_bullet_ccd(mut pw, dt) }
-    let sensor_count = physics2d_narrowphase_brute(mut pw, n_bodies)
+    if pw.bullet_count > 0u32 { pw2d_bullet_ccd(mut pw, grav, dt) }
+    let sensor_count = pw2d_collect_broadphase_contacts(mut pw, grav, dt)
     sort_contacts_canonical_2d(mut pw.contacts)
+    pw2d_wake_contact_partners(mut pw, dt)
     pw2d_capture_pre_solve_vn(mut pw)
 
     let _ = cw.sync_from_physics2d(pw)
     cw.sync_broadphase()
-    let max_wc = std.num.min(cw.max_colliders * 4u64, 1024u64)
+    let max_wc = std.num.clamp(cw.max_colliders * 4u64, 1024u64, 65536u64)
 
     // Collect dynamic body-vs-world contacts using O(1) body_mirror_scratch lookup.
     for bi in 0..n_bodies {
@@ -5946,257 +5992,18 @@ pub fn PhysicsWorld2D.step_with_collision(
         }
     }
 
-    // 3-DOF sequential impulse solve across body-body (2-pt clipped), body-world, and all 9 joints.
     let n_body_c = pw.contacts.len()
     let n_world_c = cw.world_contacts_scratch.len()
-    let has_joints = pw.joint_live_count > 0u64
-    let iters = std.num.clamp(pw.solver_iterations, 1u32, 32u32)
-    let g_mag = std.f64.sqrt(grav.x.to_f64() * grav.x.to_f64() + grav.y.to_f64() * grav.y.to_f64())
-    let rest_thresh = (g_mag * dt.to_f64() * 1.5).to_f32()
-    let scale = pw2d_world_scale(pw, grav)
-    let slop = 0.005f32 * scale
-    let max_push_vel = 3.0f32 * scale
-
-    // Reuse world scratch buffers (zero allocations once warmed).
-    if cw.world_jn_scratch.len() < n_world_c {
-        cw.world_jn_scratch.reserve(n_world_c - cw.world_jn_scratch.len())
-        while cw.world_jn_scratch.len() < n_world_c { cw.world_jn_scratch.push(0.0f32) }
-    }
-    if cw.world_jt_scratch.len() < n_world_c {
-        cw.world_jt_scratch.reserve(n_world_c - cw.world_jt_scratch.len())
-        while cw.world_jt_scratch.len() < n_world_c { cw.world_jt_scratch.push(0.0f32) }
-    }
-    if cw.world_rb_scratch.len() < n_world_c {
-        cw.world_rb_scratch.reserve(n_world_c - cw.world_rb_scratch.len())
-        while cw.world_rb_scratch.len() < n_world_c { cw.world_rb_scratch.push(0.0f32) }
-    }
-    for wi in 0..n_world_c {
-        cw.world_jn_scratch[wi] = 0.0f32
-        cw.world_jt_scratch[wi] = 0.0f32
-        cw.world_rb_scratch[wi] = 0.0f32
-    }
-    if cw.body_wc_count_scratch.len() < n_bodies {
-        cw.body_wc_count_scratch.reserve(n_bodies - cw.body_wc_count_scratch.len())
-        while cw.body_wc_count_scratch.len() < n_bodies { cw.body_wc_count_scratch.push(0u32) }
-    }
-    for bi in 0..n_bodies { cw.body_wc_count_scratch[bi] = 0u32 }
-    for wi in 0..n_world_c {
-        let bi = cw.world_contacts_scratch[wi].body_idx.to_u64()
-        if bi < n_bodies { cw.body_wc_count_scratch[bi] = cw.body_wc_count_scratch[bi] + 1u32 }
-    }
-
-    // Reuse PhysicsWorld2D tgs_scratch for body-body impulses & joint velocity rows.
-    pw.tgs_scratch.ensure_caps(n_bodies, std.num.max(n_body_c, 1u64))
-    for ci in 0..n_body_c {
-        if ci < pw.tgs_scratch.jn.len() {
-            pw.tgs_scratch.jn[ci] = 0.0f32
-            pw.tgs_scratch.jt[ci] = 0.0f32
-            pw.tgs_scratch.rest_bias[ci] = 0.0f32
-        }
-    }
-    for bi in 0..n_bodies {
-        if bi < pw.tgs_scratch.b_vx.len() {
-            pw.tgs_scratch.b_vx[bi] = pw.bodies[bi].vel.x
-            pw.tgs_scratch.b_vy[bi] = pw.bodies[bi].vel.y
-            pw.tgs_scratch.b_w[bi] = pw.bodies[bi].ang_vel
-        }
-    }
-
-    for it in 0..iters {
-        for ci in 0..n_body_c {
-            let c = pw.contacts[ci]
-            if c.is_sensor || c.separation > 0.0f32 { continue }
-            let ia = c.body_a.id.to_u64()
-            let ib = c.body_b.id.to_u64()
-            if ia >= n_bodies || ib >= n_bodies { continue }
-            let ba = pw.bodies[ia]; let bb = pw.bodies[ib]
-            let ima = ba.inv_mass; let imb = bb.inv_mass
-            let iia = if ba.fixed_rotation { 0.0f32 } else { ba.inv_inertia }
-            let iib = if bb.fixed_rotation { 0.0f32 } else { bb.inv_inertia }
-            if ima + imb <= 0.0f32 { continue }
-            let vxa = pw.tgs_scratch.b_vx[ia]; let vya = pw.tgs_scratch.b_vy[ia]; let wa = pw.tgs_scratch.b_w[ia]
-            let vxb = pw.tgs_scratch.b_vx[ib]; let vyb = pw.tgs_scratch.b_vy[ib]; let wb = pw.tgs_scratch.b_w[ib]
-            let nx = c.normal.x; let ny = c.normal.y
-            let tx = -ny; let ty = nx
-            let rax = c.point.x - ba.pos.x; let ray = c.point.y - ba.pos.y
-            let rbx = c.point.x - bb.pos.x; let rby = c.point.y - bb.pos.y
-            let rna = rax * ny - ray * nx; let rnb = rbx * ny - rby * nx
-            let rta = rax * ty - ray * tx; let rtb = rbx * ty - rby * tx
-            let kn = ima + imb + rna * rna * iia + rnb * rnb * iib
-            if kn <= 1e-12f32 { continue }
-            let rvx = (vxb - wb * rby) - (vxa - wa * ray)
-            let rvy = (vyb + wb * rbx) - (vya + wa * rax)
-            let vn = rvx * nx + rvy * ny
-            let rb = 0.0f32
-            if it == 0u32 {
-                let e = std.f32.max(ba.restitution, bb.restitution)
-                rb = if -vn >= rest_thresh { e * (-vn) } else { 0.0f32 }
-                if ci < pw.tgs_scratch.rest_bias.len() { pw.tgs_scratch.rest_bias[ci] = rb }
-            } else if ci < pw.tgs_scratch.rest_bias.len() {
-                rb = pw.tgs_scratch.rest_bias[ci]
-            }
-            let old_jn = if ci < pw.tgs_scratch.jn.len() { pw.tgs_scratch.jn[ci] } else { 0.0f32 }
-            let new_jn = std.f32.max(old_jn + (rb - vn) / kn, 0.0f32)
-            let djn = new_jn - old_jn
-            if std.f32.is_finite(new_jn) && std.f32.is_finite(djn) {
-                if ci < pw.tgs_scratch.jn.len() { pw.tgs_scratch.jn[ci] = new_jn }
-                vxa = vxa - nx * djn * ima; vya = vya - ny * djn * ima; wa = wa - rna * djn * iia
-                vxb = vxb + nx * djn * imb; vyb = vyb + ny * djn * imb; wb = wb + rnb * djn * iib
-            }
-            let kt = ima + imb + rta * rta * iia + rtb * rtb * iib
-            if kt > 1e-12f32 && new_jn > 0.0f32 && std.f32.is_finite(new_jn) {
-                let tvx = (vxb - wb * rby) - (vxa - wa * ray)
-                let tvy = (vyb + wb * rbx) - (vya + wa * rax)
-                let vt = tvx * tx + tvy * ty
-                let mu = if ba.friction > 0.0f32 && bb.friction > 0.0f32 { std.f32.sqrt(ba.friction * bb.friction) } else { 0.0f32 }
-                let old_jt = if ci < pw.tgs_scratch.jt.len() { pw.tgs_scratch.jt[ci] } else { 0.0f32 }
-                let max_f = mu * new_jn
-                let new_jt = std.f32.clamp(old_jt - vt / kt, -max_f, max_f)
-                let djt = new_jt - old_jt
-                if std.f32.is_finite(new_jt) && std.f32.is_finite(djt) {
-                    if ci < pw.tgs_scratch.jt.len() { pw.tgs_scratch.jt[ci] = new_jt }
-                    vxa = vxa - tx * djt * ima; vya = vya - ty * djt * ima; wa = wa - rta * djt * iia
-                    vxb = vxb + tx * djt * imb; vyb = vyb + ty * djt * imb; wb = wb + rtb * djt * iib
-                }
-            }
-            if std.f32.is_finite(vxa) && std.f32.is_finite(vya) { pw.tgs_scratch.b_vx[ia] = vxa; pw.tgs_scratch.b_vy[ia] = vya }
-            if std.f32.is_finite(vxb) && std.f32.is_finite(vyb) { pw.tgs_scratch.b_vx[ib] = vxb; pw.tgs_scratch.b_vy[ib] = vyb }
-            if std.f32.is_finite(wa) && !ba.fixed_rotation { pw.tgs_scratch.b_w[ia] = wa }
-            if std.f32.is_finite(wb) && !bb.fixed_rotation { pw.tgs_scratch.b_w[ib] = wb }
-        }
-        for wi in 0..n_world_c {
-            let wc = cw.world_contacts_scratch[wi]
-            let bi = wc.body_idx.to_u64()
-            if bi >= n_bodies || !pw.bodies[bi].alive || pw.bodies[bi].gen != wc.body_gen { continue }
-            let b = pw.bodies[bi]
-            let im = b.inv_mass
-            let ii = if b.fixed_rotation { 0.0f32 } else { b.inv_inertia }
-            if !std.f32.is_finite(im) || im <= 0.0f32 { continue }
-            let vx = pw.tgs_scratch.b_vx[bi]; let vy = pw.tgs_scratch.b_vy[bi]; let av = pw.tgs_scratch.b_w[bi]
-            let nx = wc.normal.x; let ny = wc.normal.y
-            let tx = -ny; let ty = nx
-            let rx = wc.point.x - b.pos.x; let ry = wc.point.y - b.pos.y
-            let rn = rx * ny - ry * nx; let rt = rx * ty - ry * tx
-            let kn = im + rn * rn * ii
-            if kn <= 1e-12f32 { continue }
-            let vn = (vx - av * ry) * nx + (vy + av * rx) * ny
-            let rb = 0.0f32
-            if it == 0u32 {
-                rb = if vn >= rest_thresh { wc.combined_restitution * vn } else { 0.0f32 }
-                cw.world_rb_scratch[wi] = rb
-            } else {
-                rb = cw.world_rb_scratch[wi]
-            }
-            let old_jn = cw.world_jn_scratch[wi]
-            let new_jn = std.f32.max(old_jn + (vn + rb) / kn, 0.0f32)
-            let djn = new_jn - old_jn
-            if std.f32.is_finite(new_jn) && std.f32.is_finite(djn) {
-                cw.world_jn_scratch[wi] = new_jn
-                vx = vx - nx * djn * im; vy = vy - ny * djn * im; av = av - rn * djn * ii
-            }
-            let kt = im + rt * rt * ii
-            if kt > 1e-12f32 && new_jn > 0.0f32 && std.f32.is_finite(new_jn) {
-                let vt = (vx - av * ry) * tx + (vy + av * rx) * ty
-                let old_jt = cw.world_jt_scratch[wi]
-                let max_f = wc.combined_friction * new_jn
-                let new_jt = std.f32.clamp(old_jt - vt / kt, -max_f, max_f)
-                let djt = new_jt - old_jt
-                if std.f32.is_finite(new_jt) && std.f32.is_finite(djt) {
-                    cw.world_jt_scratch[wi] = new_jt
-                    vx = vx + tx * djt * im; vy = vy + ty * djt * im; av = av + rt * djt * ii
-                }
-            }
-            if std.f32.is_finite(vx) && std.f32.is_finite(vy) { pw.tgs_scratch.b_vx[bi] = vx; pw.tgs_scratch.b_vy[bi] = vy }
-            if std.f32.is_finite(av) && !b.fixed_rotation { pw.tgs_scratch.b_w[bi] = av }
-        }
-        if has_joints {
-            for ji in 0..pw.joints.len() {
-                if !pw.joints[ji].alive || ji >= pw.joint_states.len() { continue }
-                pw.joint_states[ji] = physics2d_solve_single_joint_vel(
-                    pw.joints[ji], pw.bodies,
-                    mut pw.tgs_scratch.b_vx, mut pw.tgs_scratch.b_vy, mut pw.tgs_scratch.b_w,
-                    pw.joint_states[ji], dt, inv_dt, max_push_vel, true,
-                )
-            }
-        }
-    }
-
-    // Joint relaxation pass (bias = false) matches PhysicsWorld2D.step.
-    if has_joints {
-        for _rit in 0..2u64 {
-            for ji in 0..pw.joints.len() {
-                if !pw.joints[ji].alive || ji >= pw.joint_states.len() { continue }
-                pw.joint_states[ji] = physics2d_solve_single_joint_vel(
-                    pw.joints[ji], pw.bodies,
-                    mut pw.tgs_scratch.b_vx, mut pw.tgs_scratch.b_vy, mut pw.tgs_scratch.b_w,
-                    pw.joint_states[ji], dt, inv_dt, 0.0f32, false,
-                )
-            }
-        }
-    }
-
-    // Commit solved velocities & body-body contact impulses back to PhysicsWorld2D.
-    for bi in 0..n_bodies {
-        if pw.bodies[bi].alive && pw.bodies[bi].kind == .Dynamic && !pw.bodies[bi].is_sleeping {
-            let vx = pw.tgs_scratch.b_vx[bi]; let vy = pw.tgs_scratch.b_vy[bi]; let av = pw.tgs_scratch.b_w[bi]
-            if std.f32.is_finite(vx) && std.f32.is_finite(vy) { pw.bodies[bi].vel = math.Vec2.new(vx, vy) }
-            if std.f32.is_finite(av) && !pw.bodies[bi].fixed_rotation {
-                pw.bodies[bi].ang_vel = std.f32.clamp(av, -60.0f32, 60.0f32)
-            }
-        }
-    }
-    for ci in 0..n_body_c {
-        if ci < pw.tgs_scratch.jn.len() {
-            pw.contacts[ci].normal_impulse = pw.tgs_scratch.jn[ci]
-            pw.contacts[ci].tangent_impulse = pw.tgs_scratch.jt[ci]
-        }
-    }
-    if has_joints {
-        pw2d_finalize_joints(mut pw, inv_dt)
-    }
-
-    physics2d_integrate_pos(mut pw.bodies, dt)
-    pw2d_apply_ccd_pos_correction(mut pw, dt)
-
-    for ci in 0..n_body_c {
-        let c = pw.contacts[ci]
-        if c.is_sensor { continue }
-        let ia = c.body_a.id.to_u64()
-        let ib = c.body_b.id.to_u64()
-        if ia >= n_bodies || ib >= n_bodies { continue }
-        let ba = pw.bodies[ia]; let bb = pw.bodies[ib]
-        let ima = if ba.is_sleeping { 0.0f32 } else { ba.inv_mass }
-        let imb = if bb.is_sleeping { 0.0f32 } else { bb.inv_mass }
-        let inv_sum = ima + imb
-        if !std.f32.is_finite(inv_sum) || inv_sum <= 0.0f32 { continue }
-        let pen = c.penetration - slop
-        if !std.f32.is_finite(pen) || pen <= 0.0f32 { continue }
-        let corr = c.normal.scale(pen * 0.4f32)
-        if ima > 0.0f32 {
-            let npa = ba.pos.sub(corr.scale(ima / inv_sum))
-            if npa.is_finite() { pw.bodies[ia].pos = npa }
-        }
-        if imb > 0.0f32 {
-            let npb = bb.pos.add(corr.scale(imb / inv_sum))
-            if npb.is_finite() { pw.bodies[ib].pos = npb }
-        }
-    }
-    for wi in 0..n_world_c {
-        let wc = cw.world_contacts_scratch[wi]
-        let bi = wc.body_idx.to_u64()
-        if bi >= n_bodies || !pw.bodies[bi].alive || pw.bodies[bi].gen != wc.body_gen { continue }
-        let pen = wc.penetration - slop
-        if std.f32.is_finite(pen) && pen > 0.0f32 {
-            let wc_cnt = if bi < cw.body_wc_count_scratch.len() && cw.body_wc_count_scratch[bi] > 0u32 {
-                cw.body_wc_count_scratch[bi].to_f32()
-            } else { 1.0f32 }
-            let np = pw.bodies[bi].pos.sub(wc.normal.scale(pen * 0.6f32 / wc_cnt))
-            if np.is_finite() { pw.bodies[bi].pos = np }
-        }
+    if n_body_c + n_world_c > 0u64 || pw.joint_live_count > 0u64 {
+        pw2d_run_tgs_solver_ex(mut pw, grav, dt, cw.world_contacts_scratch)
+    } else {
+        physics2d_integrate_pos(mut pw.bodies, dt)
+        pw2d_apply_ccd_pos_correction(mut pw, dt)
     }
 
     pw2d_record_contact_events_from_contacts(mut pw)
     pw2d_emit_contact_events(mut pw, grav, dt)
+    pw.events_dirty = false
     for bi in 0..n_bodies {
         let b = pw.bodies[bi]
         if b.alive && ((b.kind == .Dynamic && !b.is_sleeping) || (b.kind == .Kinematic && (b.vel.x != 0.0f32 || b.vel.y != 0.0f32 || b.ang_vel != 0.0f32))) {
