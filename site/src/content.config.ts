@@ -6,7 +6,7 @@ const docs = defineCollection({
   schema: z.object({
     title: z.string(),
     description: z.string(),
-    section: z.enum(['Start', 'Core Engine', 'Platform & Proof']),
+    section: z.enum(['Start', 'Rendering & UI', 'Physics & World', 'Audio, Platform & Proof']),
     order: z.number(),
   }),
 });

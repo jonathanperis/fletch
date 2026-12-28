@@ -73,9 +73,24 @@ export interface WasmDemo {
 export interface DocNavEntry {
   slug: string;
   title: string;
-  section: 'Start' | 'Core Engine' | 'Platform & Proof';
+  section: 'Start' | 'Rendering & UI' | 'Physics & World' | 'Audio, Platform & Proof';
   order: number;
   shortDesc: string;
+}
+
+export interface ProductionMetric {
+  label: string;
+  value: string;
+}
+
+export interface ProductionShowcase {
+  name: string;
+  subtitle: string;
+  description: string;
+  liveUrl: string;
+  editorUrl: string;
+  repoUrl: string;
+  metrics: ProductionMetric[];
 }
 
 const fmtKb = (b: number) => `${Math.round(b / 1000)} KB`;
@@ -166,6 +181,89 @@ export const BENCH_TABS: BenchTab[] = [
         baselineVal: '1.37 ms',
         gain: '1.16× stream',
         barPct: 86.0,
+      },
+    ],
+  },
+  {
+    id: 'head-to-head',
+    label: 'Head-to-Head',
+    headlineStamp: '1.16×',
+    headlineCopy: 'of Jolt v5.7.0 on 3D BVH raycasts and 1.11× of Raylib 5.5 on 2D collision (AMD EPYC 9355P, 1T, Clang 18 -O3) — competitive on queries and sleep early-exits, honestly trailing C/C++ active solvers by 2.04–2.94×.',
+    leftHead: 'workload (epyc 9355p, 1t median)',
+    fletchHead: 'fletch',
+    baselineHead: 'competitor',
+    rows: [
+      {
+        label: '2D pile_512 vs Box2D v3.1.1',
+        sub: 'subStep=4 · 1 thread',
+        fletchVal: '0.318 ms',
+        baselineVal: '0.147 ms',
+        gain: '2.16× slower',
+        barPct: 100.0,
+      },
+      {
+        label: '2D sleep_1024 vs Box2D v3.1.1',
+        sub: 'all asleep · early-exit',
+        fletchVal: '76.3 ns',
+        baselineVal: '335.7 ns',
+        gain: '4.40× faster',
+        barPct: 22.7,
+      },
+      {
+        label: '2D stack_10 vs Box2D v3.1.1',
+        sub: '10-box stack · 1 thread',
+        fletchVal: '2.984 µs',
+        baselineVal: '1.220 µs',
+        gain: '2.45× slower',
+        barPct: 100.0,
+      },
+      {
+        label: '3D pile_512 vs Jolt v5.7.0',
+        sub: '1T (Jolt 4T = 0.168 ms)',
+        fletchVal: '0.698 ms',
+        baselineVal: '0.343 ms',
+        gain: '2.04× slower',
+        barPct: 100.0,
+      },
+      {
+        label: '3D sleep_512 vs Jolt v5.7.0',
+        sub: 'all asleep · early-exit',
+        fletchVal: '2.44 ns',
+        baselineVal: '247.6 ns',
+        gain: '101× faster',
+        barPct: 1.0,
+      },
+      {
+        label: '3D ragdoll_8x10 vs Jolt v5.7.0',
+        sub: '80/80 asleep vs 10/80',
+        fletchVal: '0.346 ms',
+        baselineVal: '0.118 ms',
+        gain: '2.94× slower',
+        barPct: 100.0,
+      },
+      {
+        label: '3D raycast_2000 vs Jolt v5.7.0',
+        sub: '601/601 exact hit parity',
+        fletchVal: '209.5 µs',
+        baselineVal: '180.7 µs',
+        gain: '1.16× of Jolt',
+        barPct: 100.0,
+      },
+      {
+        label: '2D collision_100k vs Raylib 5.5',
+        sub: 'exact hit parity',
+        fletchVal: '933.6 µs',
+        baselineVal: '842.2 µs',
+        gain: '1.11× of RL',
+        barPct: 100.0,
+      },
+      {
+        label: 'Batcher 50k vs C Vertex2D',
+        sub: 'raw CPU push loop',
+        fletchVal: '0.577 ms',
+        baselineVal: '0.183 ms',
+        gain: '3.14× slower',
+        barPct: 100.0,
       },
     ],
   },
@@ -313,7 +411,7 @@ export const BENCH_TABS: BenchTab[] = [
         barPct: 57.5,
       },
       {
-        label: 'fletch.cull_boxes (10k × 100)',
+        label: 'fletch_3d.cull_boxes (10k × 100)',
         sub: 'ZO [0,1] frustum planes · 5/0 proved',
         fletchVal: '6.97 ms',
         baselineVal: '—',
@@ -630,7 +728,7 @@ export const WASM_DEMOS: WasmDemo[] = [
     ],
     snippet: [
       '// examples/collision_arena_web — pure Blood, 0 JS imports',
-      'let bdef = fletch.Body3DDef.sphere(pos, 0.30f32, 5.2f32).with_bullet(true)',
+      'let bdef = fletch_physics3d.Body3DDef.sphere(pos, 0.30f32, 5.2f32).with_bullet(true)',
       'let _ = pw.step_with_collision(mut cw, step_dt, 8u32)',
       'if show_inspector {',
       '    pw.debug_draw(AMBER, CYAN, EMERALD)',
@@ -659,11 +757,11 @@ export const WASM_DEMOS: WasmDemo[] = [
     snippet: [
       '// examples/terra_bot_web — pure Blood, 0 JS imports',
       'pub fn step_and_draw(game: mut TerraGame, dt: f32)',
-      '    needs { fletch.Draw, fletch.Draw3D, fletch.Collision3D } {',
+      '    needs { fletch_2d.Draw, fletch_3d.Draw3D, fletch_physics3d.Collision3D } {',
       '    terra_core.step_fixed(game, dt)',
-      '    fletch.begin_shadow_pass_3d(scfg)',
+      '    fletch_3d.begin_shadow_pass_3d(scfg)',
       '    terra_core.draw_casters(game)',
-      '    fletch.end_shadow_pass_3d()',
+      '    fletch_3d.end_shadow_pass_3d()',
       '    terra_core.render_terra_frame_v2(game, ...)',
       '}',
     ],
@@ -688,11 +786,11 @@ export const WASM_DEMOS: WasmDemo[] = [
     snippet: [
       '// examples/nebula_drift_web — shared core across 7 targets',
       'pub fn render_nebula_frame_v2(g: NebulaState, a: NebulaAssets, ...)',
-      '    needs { fletch.Draw, fletch.Draw3D } {',
-      '    fletch.begin_texture_mode(rt_scene)',
-      '    fletch.draw_skybox_3d(aurora_sky)',
+      '    needs { fletch_2d.Draw, fletch_3d.Draw3D } {',
+      '    fletch_2d.begin_texture_mode(rt_scene)',
+      '    fletch_3d.draw_skybox_3d(aurora_sky)',
       '    draw_nebula_world(g, a, aurora_sky, true, inspector)',
-      '    fletch.end_texture_mode()',
+      '    fletch_2d.end_texture_mode()',
       '}',
     ],
   },
@@ -714,22 +812,41 @@ export const WASM_DEMOS: WasmDemo[] = [
     ],
     snippet: [
       '// examples/fletch_web_demo — HDR + CSM + Shader3D + IBL',
-      'fletch.set_env_map_3d(env_tex)',
-      'fletch.set_material_ext_3d(fletch.Material3DExt.clearcoat(0.9f32, 0.14f32))',
-      'fletch.begin_shader_mode_3d(water_sh, t)',
-      'fletch.draw_mesh_3d(water_m, water_tf, fletch.TextureId.NONE, fletch.WHITE)',
-      'fletch.end_shader_mode_3d()',
+      'fletch_3d.set_env_map_3d(env_tex)',
+      'fletch_3d.set_material_ext_3d(fletch_3d.Material3DExt.clearcoat(0.9f32, 0.14f32))',
+      'fletch_3d.begin_shader_mode_3d(water_sh, t)',
+      'fletch_3d.draw_mesh_3d(water_m, water_tf, fletch_core.TextureId.NONE, fletch_core.WHITE)',
+      'fletch_3d.end_shader_mode_3d()',
     ],
   },
 ];
 
+export const PRODUCTION_SHOWCASE: ProductionShowcase = {
+  name: 'Super Mango Whimsy',
+  subtitle: 'Production 3D Platformer & Level Studio',
+  description:
+    'A full 7-world, 35-stage 3D platformer and built-in level editor running pure Blood on Fletch across native Apple Silicon Metal, Linux Vulkan, and zero-import Wasm32 WebGPU/WebGL2 — driving real engine improvements instead of synthetic benchmarks.',
+  liveUrl: 'https://jonathanperis.dev/super-mango-whimsy/',
+  editorUrl: 'https://jonathanperis.dev/super-mango-whimsy/editor/',
+  repoUrl: 'https://github.com/jonathanperis/super-mango-whimsy',
+  metrics: [
+    { label: 'WebGPU / WebGL2 (M1)', value: '60.09 / 60.02 fps' },
+    { label: 'Native Metal (M1)', value: '68.8 fps' },
+    { label: 'Wasm32 (0 imports)', value: '3.53 MB raw' },
+    { label: 'JS Bundle / Heap', value: '−92.7% · 3.84 MB' },
+  ],
+};
+
 export const DOCS_NAV: DocNavEntry[] = [
-  { slug: '', title: 'Getting Started', section: 'Start', order: 1, shortDesc: 'Install Blood 0.0.22, add v0.1.0-beta.12, run tests, and render your first headless or native frame.' },
-  { slug: 'architecture', title: 'Architecture & Effects', section: 'Start', order: 2, shortDesc: 'caps: [] core boundary, service/layer/provide, generational handles, and 400B PBR ABI.' },
-  { slug: 'rendering', title: 'Rendering & Shaders', section: 'Core Engine', order: 3, shortDesc: '2D batcher, SIMD software rasterizer, Path2D analytic vector paths, retained GpuMeshId, sRGB/Linear color, RenderState3D, custom 3D WGSL shaders, HDR RGBA16F & Depth32F, GGX/clearcoat/SSS PBR, fog, CSM/PCSS, 16 lights, 15 PostFX passes, KTX2/meshopt, Studio UI kit, models, LOD, and TTF/OTF/TTC fonts.' },
-  { slug: 'simulation', title: 'Simulation & Physics', section: 'Core Engine', order: 4, shortDesc: 'FixedStepLoop, world_synergy unified step_with_collision, CollisionWorld2D/3D, PhysicsWorld2D/3D (GJK+EPA), Ragdoll3D, Cloth3D & IK.' },
-  { slug: 'world-ai', title: 'World, Terrain & AI', section: 'Core Engine', order: 5, shortDesc: 'TerrainField DDA, decals, prop scatter, TileMap2D, GridAStar, FlowField2D, NavMesh3D & Bvh3D.' },
-  { slug: 'audio-input', title: 'Audio, Input & Replays', section: 'Core Engine', order: 6, shortDesc: 'WAV/QOA/FLAC/OggStream/MP3 codecs, priority voice stealing, OS pull-thread audio + hot-plug recovery, SIMD mixer, sub-buses, ducking, loop crossfade, 3D spatial audio, zero-alloc DSP, 82 keys, MouseCursor, async FileDialog, Clipboard/Shell/drops/IME, gestures, and FRPL replays.' },
-  { slug: 'backends', title: 'Backends & Wasm32', section: 'Platform & Proof', order: 7, shortDesc: '7 hardware targets, shared c_shared/ shims, allow_callbacks note, GpuPassCanvas/GpuPassCanvasLite, 1024-frame AudioWorklet, and zero-import Wasm32 ThinLTO builds.' },
-  { slug: 'verification', title: 'Verification & Benchmarks', section: 'Platform & Proof', order: 8, shortDesc: '92/92 proved kernels, 69 std.Tape properties, macOS + Linux ASan suites, total web payload, and v0.1.0-beta.12 benchmarks.' },
+  { slug: '', title: 'Getting Started', section: 'Start', order: 1, shortDesc: 'Install Blood 0.0.22, pick pure packages, render a headless frame, and launch a live native window.' },
+  { slug: 'packages', title: 'Packages & Migration', section: 'Start', order: 2, shortDesc: 'Acyclic 8-package DAG, granular .Git recipes, allow_callbacks rules, and full beta.11 → beta.12 migration guide.' },
+  { slug: 'architecture', title: 'Architecture & Effects', section: 'Start', order: 3, shortDesc: 'caps: [] core boundary, service/layer/provide swap example, generational handles, and 400B PBR ABI.' },
+  { slug: 'rendering-2d', title: '2D Rendering, Paths & PostFX', section: 'Rendering & UI', order: 4, shortDesc: 'Camera2D, Batcher, KTX2/mipmaps, HDR/MSAA RTs, Path2D AA, 15 PostFX presets, sprites, particles, and trails.' },
+  { slug: 'rendering', title: '3D Rendering & Shaders', section: 'Rendering & UI', order: 5, shortDesc: 'Camera3D, 16-light PBR GGX/clearcoat/SSS, CSM/PCSS, Skybox3D/IBL, WGSL Shader3D, GpuMeshId, glTF, and QEM LOD.' },
+  { slug: 'ui-typography', title: 'Studio UI & Typography', section: 'Rendering & UI', order: 6, shortDesc: 'Immediate-mode UiContext, Studio editor widgets, modals, gamepad focus, TTF/TTC/CFF1/SDF, GSUB/GPOS, and bidi.' },
+  { slug: 'simulation', title: 'Simulation & Physics', section: 'Physics & World', order: 7, shortDesc: 'fletch_physics2d (Chain2D, 12-color TGS, FPS2) and fletch_physics3d (QuadBvh3D, CCD, 3-phase islands, Ragdoll3D, Cloth3D, FPS3).' },
+  { slug: 'world-ai', title: 'World, Terrain & AI', section: 'Physics & World', order: 8, shortDesc: 'TerrainField DDA, decals, prop scatter, Bvh3D, NavMesh3D funnel, TileMap2D, GridAStar, FlowField2D, boids, and IK.' },
+  { slug: 'audio-input', title: 'Audio, Input & Replays', section: 'Audio, Platform & Proof', order: 9, shortDesc: 'fletch_audio (WAV/FLAC/QOA/Ogg/MP3, voice stealing, pull threads, DSP), 82-key Input, OS services, and FRPL replays.' },
+  { slug: 'backends', title: 'Backends & Wasm32', section: 'Audio, Platform & Proof', order: 10, shortDesc: '7 targets, shared c_shared/ cores, allow_callbacks rules, GpuPassCanvas, 1024-f AudioWorklet, and 4-demo ThinLTO builds.' },
+  { slug: 'verification', title: 'Verification & Benchmarks', section: 'Audio, Platform & Proof', order: 11, shortDesc: '92/92 proved kernels, 323 tests, 69 properties, 4/4 .Git consumers, and honest Box2D/Jolt/Raylib head-to-head results.' },
 ];
