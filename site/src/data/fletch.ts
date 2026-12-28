@@ -1,4 +1,5 @@
 import wasmSizes from './wasm-sizes.json';
+import webHostSizes from './web-host-sizes.json';
 
 export interface BenchRow {
   label: string;
@@ -98,16 +99,36 @@ const fmtBytes = (b: number) => `${b.toLocaleString('en-US')} B`;
 const nebulaPctVsBaseline = Math.abs(Math.round(((wasmSizes.nebula - 718244) / 718244) * 1000) / 10);
 
 const arenaBytes = (wasmSizes as { arena?: number }).arena ?? 0;
+const hostRawBytes = webHostSizes.initialWebGpuBytes;
+const hostGzBytes = webHostSizes.initialWebGpuGzBytes;
+const maxWasmRowBytes = Math.max(wasmSizes.m15, arenaBytes, wasmSizes.terra, wasmSizes.nebula, webHostSizes.totalBytes);
+const wasmBarPct = (b: number) => Math.round((b / maxWasmRowBytes) * 1000) / 10;
 
 export const WASM_METRICS = {
   arenaBytes,
   m15Bytes: wasmSizes.m15,
   nebulaBytes: wasmSizes.nebula,
   terraBytes: wasmSizes.terra,
+  bridgeBytes: webHostSizes.bridgeBytes,
+  bridgeGzBytes: webHostSizes.bridgeGzBytes,
+  wgslBytes: webHostSizes.wgslBytes,
+  webgl2Bytes: webHostSizes.webgl2Bytes,
+  demosBytes: webHostSizes.demosBytes,
+  audioWorkletBytes: webHostSizes.audioWorkletBytes,
+  audioWorkletGzBytes: webHostSizes.audioWorkletGzBytes,
+  hostRawBytes,
+  hostGzBytes,
+  hostTotalBytes: webHostSizes.totalBytes,
+  hostTotalGzBytes: webHostSizes.totalGzBytes,
   arenaKb: fmtKb(arenaBytes),
   m15Kb: fmtKb(wasmSizes.m15),
   nebulaKb: fmtKb(wasmSizes.nebula),
   terraKb: fmtKb(wasmSizes.terra),
+  bridgeKb: fmtKb(webHostSizes.bridgeBytes),
+  hostRawKb: fmtKb(hostRawBytes),
+  hostGzKb: fmtKb(hostGzBytes),
+  hostTotalKb: fmtKb(webHostSizes.totalBytes),
+  hostTotalGzKb: fmtKb(webHostSizes.totalGzBytes),
   nebulaPctVsBaseline: `${nebulaPctVsBaseline}%`,
   clangMajor: wasmSizes.clangMajor,
   lldMajor: wasmSizes.lldMajor,
@@ -127,7 +148,7 @@ export const SITE_META = {
   pixKey: '19362f78-50ac-49fc-ad02-a67527d15e5a',
   testCount: 337,
   propertyCount: 69,
-  proofCount: 95,
+  proofCount: 92,
   workloadCount: 44,
   sectionCount: 40,
 } as const;
@@ -137,7 +158,7 @@ export const BENCH_TABS: BenchTab[] = [
     id: 'metal',
     label: 'Metal 2D/3D',
     headlineStamp: '1.70×',
-    headlineCopy: 'faster than Raylib v6.2 at 250k bunnies (1M verts/frame) on Apple M1 Metal (1.58×–2.04× across 50k–250k) — plus 307.2k-tri retained GpuMeshId scenes at 850 fps (1.16× vs internal streaming).',
+    headlineCopy: 'faster than Raylib v6.2 at 250k bunnies (1M verts/frame) on Apple M1 (Fletch Metal vs macOS OpenGL, unpinned pending apples-to-apples repro) — plus 307.2k-tri retained GpuMeshId scenes at 850 fps (1.16× vs internal streaming).',
     leftHead: 'workload (apple m1, --release)',
     fletchHead: 'fletch',
     baselineHead: 'reference',
@@ -188,7 +209,7 @@ export const BENCH_TABS: BenchTab[] = [
     id: 'head-to-head',
     label: 'Head-to-Head',
     headlineStamp: '1.16×',
-    headlineCopy: 'of Jolt v5.7.0 on 3D BVH raycasts and 1.11× of Raylib 5.5 on 2D collision (AMD EPYC 9355P, 1T, Clang 18 -O3) — competitive on queries and sleep early-exits, honestly trailing C/C++ active solvers by 2.04–2.94×.',
+    headlineCopy: 'of Jolt v5.7.0 on 3D BVH raycasts and 1.11× of Raylib 5.5 on 2D collision (AMD EPYC 9355P, 1T, Clang 18 -O3; Jolt with -DJPH_PROFILE_ENABLED ON). Bars scale proportionally to 3.14× (worst ratio).',
     leftHead: 'workload (epyc 9355p, 1t median)',
     fletchHead: 'fletch',
     baselineHead: 'competitor',
@@ -199,15 +220,15 @@ export const BENCH_TABS: BenchTab[] = [
         fletchVal: '0.318 ms',
         baselineVal: '0.147 ms',
         gain: '2.16× slower',
-        barPct: 100.0,
+        barPct: 68.8,
       },
       {
         label: '2D sleep_1024 vs Box2D v3.1.1',
-        sub: 'all asleep · early-exit',
+        sub: 'O(1) all-asleep early-exit',
         fletchVal: '76.3 ns',
         baselineVal: '335.7 ns',
-        gain: '4.40× faster',
-        barPct: 22.7,
+        gain: '4.40× early-exit',
+        barPct: 7.2,
       },
       {
         label: '2D stack_10 vs Box2D v3.1.1',
@@ -215,7 +236,7 @@ export const BENCH_TABS: BenchTab[] = [
         fletchVal: '2.984 µs',
         baselineVal: '1.220 µs',
         gain: '2.45× slower',
-        barPct: 100.0,
+        barPct: 78.0,
       },
       {
         label: '3D pile_512 vs Jolt v5.7.0',
@@ -223,15 +244,15 @@ export const BENCH_TABS: BenchTab[] = [
         fletchVal: '0.698 ms',
         baselineVal: '0.343 ms',
         gain: '2.04× slower',
-        barPct: 100.0,
+        barPct: 65.0,
       },
       {
         label: '3D sleep_512 vs Jolt v5.7.0',
-        sub: 'all asleep · early-exit',
+        sub: 'O(1) all-asleep early-exit',
         fletchVal: '2.44 ns',
         baselineVal: '247.6 ns',
-        gain: '101× faster',
-        barPct: 1.0,
+        gain: '101× early-exit',
+        barPct: 0.5,
       },
       {
         label: '3D ragdoll_8x10 vs Jolt v5.7.0',
@@ -239,7 +260,7 @@ export const BENCH_TABS: BenchTab[] = [
         fletchVal: '0.346 ms',
         baselineVal: '0.118 ms',
         gain: '2.94× slower',
-        barPct: 100.0,
+        barPct: 93.6,
       },
       {
         label: '3D raycast_2000 vs Jolt v5.7.0',
@@ -247,7 +268,7 @@ export const BENCH_TABS: BenchTab[] = [
         fletchVal: '209.5 µs',
         baselineVal: '180.7 µs',
         gain: '1.16× of Jolt',
-        barPct: 100.0,
+        barPct: 36.9,
       },
       {
         label: '2D collision_100k vs Raylib 5.5',
@@ -255,7 +276,7 @@ export const BENCH_TABS: BenchTab[] = [
         fletchVal: '933.6 µs',
         baselineVal: '842.2 µs',
         gain: '1.11× of RL',
-        barPct: 100.0,
+        barPct: 35.4,
       },
       {
         label: 'Batcher 50k vs C Vertex2D',
@@ -459,34 +480,58 @@ export const BENCH_TABS: BenchTab[] = [
     id: 'wasm',
     label: 'Wasm32',
     headlineStamp: WASM_METRICS.nebulaPctVsBaseline,
-    headlineCopy: 'smaller Nebula Drift binary via lazy shader emission & ThinLTO — all three browser modules link with zero JS host imports.',
+    headlineCopy: `smaller Nebula Drift binary via lazy shader emission & ThinLTO — all four browser modules link with zero JS host imports (initial WebGPU JS host: ${WASM_METRICS.hostRawKb} raw / ${WASM_METRICS.hostGzKb} gz; lazy WebGL2 + demos: ${WASM_METRICS.hostTotalKb} total raw).`,
     leftHead: 'artifact (--release --opt z, thinlto)',
     fletchHead: 'raw size',
-    baselineHead: 'unoptimized',
+    baselineHead: 'notes / share',
     rows: [
       {
         label: 'nebula_drift_web.wasm',
         sub: 'playable 3D canyon flyer · 0 imports',
         fletchVal: WASM_METRICS.nebulaKb,
-        baselineVal: '718 KB',
+        baselineVal: '718 KB prev',
         gain: `−${WASM_METRICS.nebulaPctVsBaseline}`,
-        barPct: Math.round((wasmSizes.nebula / 718244) * 1000) / 10,
-      },
-      {
-        label: 'fletch_web.wasm',
-        sub: 'WebGPU + WebGL2 + 2D + PostFX · 0 imports',
-        fletchVal: WASM_METRICS.m15Kb,
-        baselineVal: '718 KB',
-        gain: '0 imports',
-        barPct: Math.round((wasmSizes.m15 / 718244) * 1000) / 10,
+        barPct: wasmBarPct(wasmSizes.nebula),
       },
       {
         label: 'terra_bot_web.wasm',
         sub: 'full 3D sandbox + GJK/EPA · 0 imports',
         fletchVal: WASM_METRICS.terraKb,
-        baselineVal: '718 KB',
+        baselineVal: fmtBytes(wasmSizes.terra),
         gain: '0 imports',
-        barPct: Math.round((wasmSizes.terra / 718244) * 1000) / 10,
+        barPct: wasmBarPct(wasmSizes.terra),
+      },
+      {
+        label: 'collision_arena_web.wasm',
+        sub: '4-scene CCD / SAT / ragdoll · 0 imports',
+        fletchVal: WASM_METRICS.arenaKb,
+        baselineVal: fmtBytes(arenaBytes),
+        gain: '0 imports',
+        barPct: wasmBarPct(arenaBytes),
+      },
+      {
+        label: 'fletch_web.wasm',
+        sub: 'WebGPU + WebGL2 + 2D + PostFX · 0 imports',
+        fletchVal: WASM_METRICS.m15Kb,
+        baselineVal: fmtBytes(wasmSizes.m15),
+        gain: '0 imports',
+        barPct: wasmBarPct(wasmSizes.m15),
+      },
+      {
+        label: 'WebGPU JS host (initial)',
+        sub: 'bridge.mjs + wgsl.mjs + audio_worklet.js',
+        fletchVal: WASM_METRICS.hostRawKb,
+        baselineVal: `${WASM_METRICS.hostGzKb} gz`,
+        gain: 'shared host',
+        barPct: wasmBarPct(hostRawBytes),
+      },
+      {
+        label: 'All JS host modules (incl. lazy)',
+        sub: '+ lazy webgl2.mjs + demos.mjs',
+        fletchVal: WASM_METRICS.hostTotalKb,
+        baselineVal: `${WASM_METRICS.hostTotalGzKb} gz`,
+        gain: 'fallback',
+        barPct: wasmBarPct(webHostSizes.totalBytes),
       },
     ],
   },
@@ -509,7 +554,7 @@ export const ABI_STRUCTS: AbiStruct[] = [
       { name: 'l0', type: '4 × vec4<f32>', offset: '0x090', bytes: 64, tone: 'light', note: 'light 0: Dir / Point / Spot + range + cone' },
       { name: 'l1', type: '4 × vec4<f32>', offset: '0x0D0', bytes: 64, tone: 'light', note: 'light 1: Dir / Point / Spot + range + cone' },
       { name: 'l2', type: '4 × vec4<f32>', offset: '0x110', bytes: 64, tone: 'light', note: 'light 2: Dir / Point / Spot + range + cone' },
-      { name: 'l3', type: '4 × vec4<f32>', offset: '0x150', bytes: 64, tone: 'light', note: 'light 3: Dir / Point / Spot · cone[2] occl' },
+      { name: 'l3', type: '4 × vec4<f32>', offset: '0x150', bytes: 64, tone: 'light', note: 'light 3 (+12 lights via ExtraLights3D = 16 total)' },
     ],
   },
   {
@@ -550,8 +595,6 @@ export const PROVED_KERNELS: ProvedKernel[] = [
   { fn: 'fletch_core.GridAStar.find_path', module: 'tilemap.blood', proved: 36, category: 'World & Nav', note: 'indexed binary heap A*' },
   { fn: 'fletch_physics2d.PhysicsWorld2D.step', module: 'physics2d.blood', proved: 3, category: 'Physics', note: 'outer 2D step loop' },
   { fn: 'fletch_physics2d.PhysicsWorld2D.step_broadphase', module: 'physics2d.blood', proved: 13, category: 'Physics', note: 'CSR broadphase step' },
-  { fn: 'fletch_physics2d.physics2d_integrate', module: 'physics2d.blood', proved: 11, category: 'Physics', note: 'semi-implicit 2D integration' },
-  { fn: 'fletch_physics2d.physics2d_solve_and_correct', module: 'physics2d.blood', proved: 13, category: 'Physics', note: 'sequential impulse solver' },
   { fn: 'fletch_physics2d.physics2d_narrowphase_brute', module: 'physics2d.blood', proved: 6, category: 'Physics', note: 'O(N²) fallback loop' },
   { fn: 'fletch_core.SpatialGrid2D.rebuild', module: 'spatial.blood', proved: 58, category: 'Cloth & Spatial', note: 'counting-sort CSR build' },
   { fn: 'fletch_core.SpatialGrid2D.query_pairs', module: 'spatial.blood', proved: 36, category: 'Cloth & Spatial', note: 'flat pair emission' },
@@ -562,7 +605,6 @@ export const PROVED_KERNELS: ProvedKernel[] = [
   { fn: 'fletch_core.TransformGraph3D.update_world_transforms', module: 'scene.blood', proved: 27, category: 'Rendering & Anim', note: 'dirty-pruned hierarchy pass' },
   { fn: 'fletch_2d.FlowField2D.build_from_goals', module: 'nav.blood', proved: 122, category: 'World & Nav', note: 'multi-goal BFS + gradients' },
   { fn: 'fletch_2d.step_flock_2d', module: 'nav.blood', proved: 22, category: 'World & Nav', note: 'spatial boids steering' },
-  { fn: 'fletch_physics2d.physics2d_solve_joints', module: 'physics2d.blood', proved: 17, category: 'Physics', note: 'distance & spring joints' },
   { fn: 'fletch_3d.terrain_build_grid_into', module: 'terrain.blood', proved: 70, category: 'World & Nav', note: 'chunk mesh builder' },
   { fn: 'fletch_3d.cull_terrain_chunks', module: 'terrain.blood', proved: 5, category: 'World & Nav', note: 'frustum chunk culling' },
   { fn: 'fletch_3d.solve_fabrik_3d', module: 'ik.blood', proved: 67, category: 'Rendering & Anim', note: 'pole-stabilized FABRIK IK' },
@@ -608,7 +650,7 @@ export const PROVED_KERNELS: ProvedKernel[] = [
   { fn: 'fletch_physics3d.collision3d_dyn_bvh_aabb_candidates', module: 'collision3d.blood', proved: 13, category: 'Cloth & Spatial', note: 'paired-child dynamic BVH AABB scan' },
   { fn: 'fletch_physics3d.wide_support_x8', module: 'gjk3d.blood', proved: 13, category: 'Physics', note: '8-wide SIMD hull support index' },
   { fn: 'fletch_physics3d.physics3d_recycle_contacts_x8', module: 'physics3d.blood', proved: 43, category: 'Physics', note: '8-wide dirty-pose contact recycle' },
-  { fn: 'fletch_physics3d.physics3d_solve_contacts_wide_tgs', module: 'physics3d.blood', proved: 51, category: 'Physics', note: '8-wide SIMD TGS contact solver' },
+  { fn: 'fletch_physics3d.sphere_clears_hull_x8', module: 'gjk3d.blood', proved: 17, category: 'Physics', note: '8-wide SIMD sphere-hull reject' },
   { fn: 'fletch_physics3d.quad_bvh3d_query_aabb', module: 'quad_bvh3d.blood', proved: 11, category: 'Cloth & Spatial', note: '4-wide SIMD QuadBvh3D AABB traversal' },
   { fn: 'fletch_physics3d.quad_bvh3d_query_ray', module: 'quad_bvh3d.blood', proved: 11, category: 'Cloth & Spatial', note: '4-wide SIMD QuadBvh3D ray traversal' },
   { fn: 'fletch_physics3d.physics3d_solve_aosoa_block_x8', module: 'physics3d_tgs.blood', proved: 218, category: 'Physics', note: 'AoSoA 8-wide SIMD TGS block solver' },
@@ -634,11 +676,14 @@ export const PROVED_KERNELS: ProvedKernel[] = [
   { fn: 'fletch_physics2d.clip_vector_2d', module: 'character2d.blood', proved: 3, category: 'Physics', note: '2D acute-wedge velocity clipping' },
   { fn: 'fletch_audio.audio_select_steal_victim', module: 'audio.blood', proved: 3, category: 'Rendering & Anim', note: 'priority voice-steal selection' },
   { fn: 'fletch_audio.ogg_overlap_add_stereo', module: 'ogg_vorbis.blood', proved: 39, category: 'Rendering & Anim', note: 'guarded Ogg Vorbis overlap-add' },
+  { fn: 'fletch_audio.audio_apply_biquad_stereo', module: 'audio.blood', proved: 9, category: 'Rendering & Anim', note: 'stereo biquad filter kernel' },
+  { fn: 'fletch_3d.pack_skin_weights_into', module: 'anim.blood', proved: 70, category: 'Rendering & Anim', note: 'GPU skin weight packer (20 B/vert)' },
+  { fn: 'fletch_3d.pack_skin_palette_into', module: 'anim.blood', proved: 40, category: 'Rendering & Anim', note: 'GPU bone matrix palette packer' },
 ];
 
 export const PROOF_SAMPLE = {
   fn: 'fletch_physics3d.physics3d_sap_pairs',
-  file: 'pkg/fletch_physics3d/physics3d.blood:1115',
+  file: 'pkg/fletch_physics3d/physics3d.blood:1418',
   output: `$ blood profile fletch_physics3d.physics3d_sap_pairs --prove
 43 proved, 0 checked (100.0% loop-proved)
 
@@ -665,11 +710,11 @@ export const BACKEND_TARGETS: BackendTarget[] = [
   },
   {
     pkg: 'pkg/fletch_ios',
-    platform: 'iOS arm64 / Sim',
+    platform: 'iOS arm64 / Sim (Tier-2 Exp.)',
     gpu: 'Metal (UIKit / CAMetalLayer)',
     audio: 'CoreAudio AudioUnit pull',
     input: 'UITouch (10) + GCController',
-    ci: 'staticlib + ASan',
+    ci: 'compile/link + host ASan',
   },
   {
     pkg: 'pkg/fletch_linux',
@@ -681,11 +726,11 @@ export const BACKEND_TARGETS: BackendTarget[] = [
   },
   {
     pkg: 'pkg/fletch_android',
-    platform: 'Android arm64',
+    platform: 'Android arm64 (Tier-2 Exp.)',
     gpu: 'Vulkan 1.0/1.1 + shaderc (NDK)',
     audio: 'AAudio pull + recovery',
     input: 'AMotionEvent + AKeyEvent',
-    ci: 'NDK C23 + Lavapipe',
+    ci: 'NDK C23 compile + host Lavapipe',
   },
   {
     pkg: 'pkg/fletch_win',
@@ -841,12 +886,12 @@ export const DOCS_NAV: DocNavEntry[] = [
   { slug: '', title: 'Getting Started', section: 'Start', order: 1, shortDesc: 'Install Blood 0.0.22, pick pure packages, render a headless frame, and launch a live native window.' },
   { slug: 'packages', title: 'Packages & Migration', section: 'Start', order: 2, shortDesc: 'Acyclic 8-package DAG, granular .Git recipes, allow_callbacks rules, and full beta.11 → beta.12 migration guide.' },
   { slug: 'architecture', title: 'Architecture & Effects', section: 'Start', order: 3, shortDesc: 'caps: [] core boundary, service/layer/provide swap example, generational handles, and 400B PBR ABI.' },
-  { slug: 'rendering-2d', title: '2D Rendering, Paths & PostFX', section: 'Rendering & UI', order: 4, shortDesc: 'Camera2D, Batcher, KTX2/mipmaps, HDR/MSAA RTs, Path2D AA, 15 PostFX presets, sprites, particles, and trails.' },
+  { slug: 'rendering-2d', title: '2D Rendering, Paths & PostFX', section: 'Rendering & UI', order: 4, shortDesc: 'Camera2D, Batcher, KTX2/mipmaps, HDR/MSAA RTs, Path2D AA, 16 PostFX presets, sprites, particles, and trails.' },
   { slug: 'rendering', title: '3D Rendering & Shaders', section: 'Rendering & UI', order: 5, shortDesc: 'Camera3D, 16-light PBR GGX/clearcoat/SSS, CSM/PCSS, Skybox3D/IBL, WGSL Shader3D, GpuMeshId, glTF, and QEM LOD.' },
   { slug: 'ui-typography', title: 'Studio UI & Typography', section: 'Rendering & UI', order: 6, shortDesc: 'Immediate-mode UiContext, Studio editor widgets, modals, gamepad focus, TTF/TTC/CFF1/SDF, GSUB/GPOS, and bidi.' },
   { slug: 'simulation', title: 'Simulation & Physics', section: 'Physics & World', order: 7, shortDesc: 'fletch_physics2d (Chain2D, 12-color TGS, FPS2) and fletch_physics3d (QuadBvh3D, CCD, 3-phase islands, Ragdoll3D, Cloth3D, FPS3).' },
   { slug: 'world-ai', title: 'World, Terrain & AI', section: 'Physics & World', order: 8, shortDesc: 'TerrainField DDA, decals, prop scatter, Bvh3D, NavMesh3D funnel, TileMap2D, GridAStar, FlowField2D, boids, and IK.' },
   { slug: 'audio-input', title: 'Audio, Input & Replays', section: 'Audio, Platform & Proof', order: 9, shortDesc: 'fletch_audio (WAV/FLAC/QOA/Ogg/MP3, voice stealing, pull threads, DSP), 82-key Input, OS services, and FRPL replays.' },
   { slug: 'backends', title: 'Backends & Wasm32', section: 'Audio, Platform & Proof', order: 10, shortDesc: '7 targets, shared c_shared/ cores, allow_callbacks rules, GpuPassCanvas, 1024-f AudioWorklet, and 4-demo ThinLTO builds.' },
-  { slug: 'verification', title: 'Verification & Benchmarks', section: 'Audio, Platform & Proof', order: 11, shortDesc: '92/92 proved kernels, 323 tests, 69 properties, 4/4 .Git consumers, and honest Box2D/Jolt/Raylib head-to-head results.' },
+  { slug: 'verification', title: 'Verification & Benchmarks', section: 'Audio, Platform & Proof', order: 11, shortDesc: '92/92 proved kernels, headless testing, property fuzzing, and honest Box2D/Jolt/Raylib head-to-head results.' },
 ];

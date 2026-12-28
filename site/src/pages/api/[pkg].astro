@@ -12,6 +12,19 @@ export function getStaticPaths() {
 }
 
 type Pkg = (typeof apiData.packages)[number];
+type Sym = Pkg['modules'][number]['symbols'][number] & {
+  ownerType?: string;
+  attrs?: string[];
+  opaque?: boolean;
+  fields?: { name: string; type: string; doc?: string }[];
+  variants?: { name: string; payload?: string; doc?: string }[];
+  ops?: { name: string; signature: string; fails?: string[]; doc?: string }[];
+  implements?: string[];
+  implementors?: { pkg: string; name: string; anchor: string }[];
+  needs?: string[];
+  fails?: string[];
+};
+
 const { pkg } = Astro.props as { pkg: Pkg };
 const pkgNames = new Set(apiData.packages.map((p) => p.name));
 
@@ -21,6 +34,34 @@ const installCmd = pkg.allowFfi
 
 const kinds = ['all', 'struct', 'enum', 'service', 'layer', 'fn', 'const'] as const;
 const ghPkgUrl = `${SITE_META.repoUrl}/tree/main/pkg/${pkg.name}`;
+const guideHref = withBase(pkg.guideSlug ? `/docs/${pkg.guideSlug}/` : '/docs/');
+const docPct = Math.round(((pkg.docCount ?? 0) * 100) / Math.max(1, pkg.symbolCount));
+
+// Group `Type.method` functions under their owning struct/enum/service declared in this package
+const ownerTypeNames = new Set<string>();
+const typeIndex: { name: string; kind: string; anchor: string }[] = [];
+for (const mod of pkg.modules) {
+  for (const s of mod.symbols as Sym[]) {
+    if (s.kind === 'struct' || s.kind === 'enum' || s.kind === 'service' || s.kind === 'layer') {
+      ownerTypeNames.add(s.name);
+      typeIndex.push({ name: s.name, kind: s.kind, anchor: s.anchor });
+    }
+  }
+}
+
+const methodsByOwner = new Map<string, Sym[]>();
+for (const mod of pkg.modules) {
+  for (const s of mod.symbols as Sym[]) {
+    if (s.kind === 'fn' && s.ownerType && ownerTypeNames.has(s.ownerType)) {
+      const list = methodsByOwner.get(s.ownerType) || [];
+      list.push(s);
+      methodsByOwner.set(s.ownerType, list);
+    }
+  }
+}
+
+const splitParas = (txt: string) =>
+  txt ? txt.split(/\n\n+/).map((p) => p.trim()).filter(Boolean) : [];
 ---
 
 <BaseLayout
@@ -29,9 +70,26 @@ const ghPkgUrl = `${SITE_META.repoUrl}/tree/main/pkg/${pkg.name}`;
   activeNav="api"
 >
   <div class="api-shell">
-    <aside class="docs-sidebar api-sidebar" aria-label="Package modules">
-      <a class="api-back-link" href={withBase('/api/')}>← all 14 packages</a>
-      <p class="docs-group-title" style="margin-top: 18px;">{pkg.name} modules</p>
+    <aside class="docs-sidebar api-sidebar" aria-label="Package navigation">
+      <a class="api-back-link" href={withBase('/api/')}>← all {apiData.packages.length} packages</a>
+
+      {typeIndex.length > 0 && (
+        <div style="margin-top: 18px;">
+          <p class="docs-group-title">Types &amp; Effects</p>
+          <ul class="docs-nav-list api-type-nav">
+            {typeIndex.slice(0, 60).map((t) => (
+              <li>
+                <a href={`#${t.anchor}`}>
+                  <span>{t.name}</span>
+                  <span class={`api-dot-kind kind-${t.kind}`} title={t.kind}></span>
+                </a>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      <p class="docs-group-title" style="margin-top: 18px;">Modules</p>
       <ul class="docs-nav-list">
         {pkg.modules.map((m) => (
           <li>
@@ -46,9 +104,12 @@ const ghPkgUrl = `${SITE_META.repoUrl}/tree/main/pkg/${pkg.name}`;
 
     <main class="api-main api-page">
       <p class="doc-kicker">
-        <a href={withBase('/api/')}>api</a> / {pkg.name} · v{pkg.version} · {pkg.tier === 'pure' ? 'caps: [] · 0 FFI' : pkg.platform}
+        <a href={withBase('/api/')}>api</a> / {pkg.name} · v{pkg.version} · {pkg.tier === 'pure' ? 'caps: [] · 0 FFI' : (pkg.tierLabel || pkg.platform)}
       </p>
-      <h1 class="api-h1">{pkg.name}</h1>
+      <div class="api-title-row">
+        <h1 class="api-h1">{pkg.name}</h1>
+        <a class="api-guide-btn" href={guideHref}>Read the Guide →</a>
+      </div>
       <p class="api-lead">{pkg.tagline}</p>
 
       <div class="api-install-strip">
@@ -62,10 +123,21 @@ const ghPkgUrl = `${SITE_META.repoUrl}/tree/main/pkg/${pkg.name}`;
         </p>
       )}
 
+      {pkg.example && (
+        <div class="api-example-box">
+          <div class="pre-bar">
+            <span class="pre-lang">quick example · blood</span>
+            <button type="button" class="pre-copy" data-copy={pkg.example}>copy</button>
+          </div>
+          <pre class="api-sym-sig"><code>{pkg.example}</code></pre>
+        </div>
+      )}
+
       <div class="api-meta-strip">
         <div><span>lib loc</span><strong>{pkg.libLoc.toLocaleString('en-US')}</strong></div>
         <div><span>modules</span><strong>{pkg.libFileCount}</strong></div>
         <div><span>public syms</span><strong>{pkg.symbolCount}</strong></div>
+        <div><span>documented</span><strong>{docPct}%</strong></div>
         <div><span>tests</span><strong>{pkg.testCount}{pkg.propertyCount ? ` (${pkg.propertyCount} prop)` : ''}</strong></div>
         <div><span>source</span><strong><a href={ghPkgUrl} target="_blank" rel="noopener noreferrer">GitHub ↗</a></strong></div>
       </div>
@@ -106,50 +178,166 @@ const ghPkgUrl = `${SITE_META.repoUrl}/tree/main/pkg/${pkg.name}`;
         <span class="api-filter-count" id="pkg-sym-count">{pkg.symbolCount} shown</span>
       </div>
 
-      {pkg.modules.map((mod) => (
-        <section
-          class="api-mod-section"
-          id={`mod-${mod.file.replace(/[^a-z0-9]+/gi, '-')}`}
-          data-mod-section
-        >
-          <div class="api-mod-head">
-            <h2>{mod.file}</h2>
-            <a href={`${SITE_META.repoUrl}/blob/main/${mod.path}`} target="_blank" rel="noopener noreferrer">
-              {mod.loc.toLocaleString('en-US')} lines · {mod.symbols.length} symbols ↗
-            </a>
-          </div>
-          {mod.symbols.length === 0 ? (
-            <p class="api-empty-mod">Internal helper module (zero public top-level exports).</p>
-          ) : (
-            <div class="api-sym-list">
-              {mod.symbols.map((sym) => (
-                <article
-                  class="api-sym-card"
-                  id={sym.anchor}
-                  data-sym-card
-                  data-kind={sym.kind}
-                  data-hay={`${sym.name} ${sym.signature} ${sym.doc} ${mod.file}`.toLowerCase()}
-                >
-                  <div class="api-sym-top">
-                    <span class={`api-kind-chip kind-${sym.kind}`}>{sym.kind}</span>
-                    <a class="api-sym-name" href={`#${sym.anchor}`}>{sym.name}</a>
-                    <a
-                      class="api-sym-src"
-                      href={`${SITE_META.repoUrl}/blob/main/${sym.file}#L${sym.line}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                    >
-                      L{sym.line} ↗
-                    </a>
-                  </div>
-                  <pre class="api-sym-sig"><code>{sym.signature}</code></pre>
-                  {sym.doc && <p class="api-sym-doc">{sym.doc}</p>}
-                </article>
-              ))}
+      {pkg.modules.map((mod) => {
+        const modSyms = (mod.symbols as Sym[]).filter(
+          (s) => !(s.kind === 'fn' && s.ownerType && ownerTypeNames.has(s.ownerType)),
+        );
+        return (
+          <section
+            class="api-mod-section"
+            id={`mod-${mod.file.replace(/[^a-z0-9]+/gi, '-')}`}
+            data-mod-section
+          >
+            <div class="api-mod-head">
+              <h2>{mod.file}</h2>
+              <a href={`${SITE_META.repoUrl}/blob/main/${mod.path}`} target="_blank" rel="noopener noreferrer">
+                {mod.loc.toLocaleString('en-US')} lines · {mod.symbols.length} symbols ↗
+              </a>
             </div>
-          )}
-        </section>
-      ))}
+            {(mod as { doc?: string }).doc && (
+              <p class="api-mod-doc">{(mod as { doc?: string }).doc}</p>
+            )}
+            {modSyms.length === 0 ? (
+              <p class="api-empty-mod">Methods grouped under owning types above, or internal helper module.</p>
+            ) : (
+              <div class="api-sym-list">
+                {modSyms.map((sym) => {
+                  const ownedMethods = methodsByOwner.get(sym.name) || [];
+                  const paras = splitParas(sym.doc);
+                  return (
+                    <article
+                      class="api-sym-card"
+                      id={sym.anchor}
+                      data-sym-card
+                      data-kind={sym.kind}
+                      data-hay={`${sym.name} ${sym.signature} ${sym.doc} ${mod.file} ${ownedMethods.map((m) => `${m.name} ${m.doc}`).join(' ')}`.toLowerCase()}
+                    >
+                      <div class="api-sym-top">
+                        <span class={`api-kind-chip kind-${sym.kind}`}>{sym.kind}</span>
+                        <a class="api-sym-name" href={`#${sym.anchor}`}>{sym.name}</a>
+                        {sym.needs && sym.needs.map((n) => (
+                          <span class="api-eff-pill needs">needs {n}</span>
+                        ))}
+                        {sym.fails && sym.fails.map((f) => (
+                          <span class="api-eff-pill fails">fails {f}</span>
+                        ))}
+                        <a
+                          class="api-sym-src"
+                          href={`${SITE_META.repoUrl}/blob/main/${sym.file}#L${sym.line}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          L{sym.line} ↗
+                        </a>
+                      </div>
+                      <pre class="api-sym-sig"><code>{sym.signature}</code></pre>
+                      {paras.map((p) => (
+                        <p class="api-sym-doc">{p}</p>
+                      ))}
+
+                      {sym.kind === 'struct' && sym.opaque && (
+                        <p class="api-opaque-note">Opaque struct — construct and manipulate via its methods.</p>
+                      )}
+
+                      {sym.fields && sym.fields.length > 0 && (
+                        <div class="api-subblock">
+                          <p class="api-subhead">Fields</p>
+                          <table class="api-table">
+                            <tbody>
+                              {sym.fields.map((f) => (
+                                <tr>
+                                  <td><code>{f.name}</code></td>
+                                  <td><code>{f.type}</code></td>
+                                  <td>{f.doc || ''}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+
+                      {sym.variants && sym.variants.length > 0 && (
+                        <div class="api-subblock">
+                          <p class="api-subhead">Variants</p>
+                          <table class="api-table">
+                            <tbody>
+                              {sym.variants.map((v) => (
+                                <tr>
+                                  <td><code>.{v.name}</code></td>
+                                  <td>{v.payload ? <code>{v.payload}</code> : ''}</td>
+                                  <td>{v.doc || ''}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+
+                      {sym.ops && sym.ops.length > 0 && (
+                        <div class="api-subblock">
+                          <p class="api-subhead">Operations ({sym.ops.length})</p>
+                          <table class="api-table">
+                            <tbody>
+                              {sym.ops.map((op) => (
+                                <tr>
+                                  <td><code>{op.signature}</code></td>
+                                  <td>{op.doc || ''}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+
+                      {sym.implements && sym.implements.length > 0 && (
+                        <p class="api-impl-row">
+                          <span>implements:</span>{' '}
+                          {sym.implements.map((svc) => <code>{svc}</code>)}
+                        </p>
+                      )}
+
+                      {sym.implementors && sym.implementors.length > 0 && (
+                        <p class="api-impl-row">
+                          <span>layers:</span>{' '}
+                          {sym.implementors.map((imp) => (
+                            <a class="api-dep-pill internal" href={withBase(`/api/${imp.pkg}/#${imp.anchor}`)}>
+                              {imp.name}
+                            </a>
+                          ))}
+                        </p>
+                      )}
+
+                      {ownedMethods.length > 0 && (
+                        <div class="api-subblock">
+                          <p class="api-subhead">Methods ({ownedMethods.length})</p>
+                          <div class="api-method-list">
+                            {ownedMethods.map((m) => (
+                              <div class="api-method-item" id={m.anchor} data-sym-method data-kind="fn">
+                                <div class="api-method-head">
+                                  <a href={`#${m.anchor}`}><code>{m.signature}</code></a>
+                                  <a
+                                    class="api-sym-src"
+                                    href={`${SITE_META.repoUrl}/blob/main/${m.file}#L${m.line}`}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                  >
+                                    L{m.line} ↗
+                                  </a>
+                                </div>
+                                {m.doc && <p class="api-method-doc">{m.doc}</p>}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        );
+      })}
     </main>
   </div>
 </BaseLayout>
@@ -166,7 +354,8 @@ const ghPkgUrl = `${SITE_META.repoUrl}/tree/main/pkg/${pkg.name}`;
     const q = (input?.value || '').trim().toLowerCase();
     let shown = 0;
     cards.forEach((c) => {
-      const okKind = activeKind === 'all' || c.dataset.kind === activeKind;
+      const hasMatchingMethod = activeKind === 'fn' && c.querySelector('[data-sym-method]') !== null;
+      const okKind = activeKind === 'all' || c.dataset.kind === activeKind || hasMatchingMethod;
       const okQ = !q || (c.dataset.hay || '').includes(q);
       const vis = okKind && okQ;
       c.hidden = !vis;

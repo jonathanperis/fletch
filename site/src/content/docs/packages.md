@@ -13,14 +13,14 @@ Pick the exact slice your project needs, or depend on `pkg/fletch` as an umbrell
 
 | Package | Lib LOC | `pub` Symbols | Direct Dependencies | Purpose |
 |---|---:|---:|---|---|
-| [`fletch_core`](/fletch/api/fletch_core/) | 6,014 | 587 | `math`, `color`, `image` | Core types, 82-key `Input`, `Time`, `Camera2D`, `Replay`, `TileMap2D`, `GridAStar`, `SpatialGrid2D`, `TransformGraph3D`, `SurfacePropTable`, `RenderState3D` |
-| [`fletch_audio`](/fletch/api/fletch_audio/) | 7,656 | 214 | `math`, `flac` | Standalone WAV/FLAC/QOA/streaming Ogg & MP3 codecs, `Mixer`, priority voice stealing, 3D spatial voices, ducking, SFX synth, DSP |
-| [`fletch_physics2d`](/fletch/api/fletch_physics2d/) | 15,522 | 369 | `fletch_core`, `math` | Zero-graphics 3-DOF `PhysicsWorld2D`, 3-tree `DynamicBvh2D`, `QuadBvh2D`, anti-ghost `Chain2D`/`TileGrid2D`, 12-color TGS, `CharacterState2D`, `"FPS2"` snapshots |
-| [`fletch_2d`](/fletch/api/fletch_2d/) | 17,561 | 521 | `fletch_core`, `math`, `color`, `image`, `shader`, `noise` | `Draw`, `Batcher`, shapes, textures/KTX2, `Path2D` AA, TrueType/CFF1/SDF/OpenType text, 15 `PostFxKind` presets, sprites, particles, `Framebuffer` |
-| [`fletch_ui`](/fletch/api/fletch_ui/) | 3,556 | 76 | `fletch_core`, `fletch_2d`, `math` | Zero-global `UiContext`, widgets, modals, gamepad focus ring, split panes, virtual lists, color picker, multiline clipboard editor |
-| [`fletch_3d`](/fletch/api/fletch_3d/) | 21,354 | 526 | `fletch_core`, `fletch_2d`, `math`, `color`, `image`, `shader`, `materials` | `Draw3D`, `Camera3D`, PBR GGX/clearcoat/SSS, CSM/PCSS, `Skybox3D`/IBL, WGSL `Shader3D`, `GpuMeshId`, glTF/OBJ, `AnimBlender3D`, `TerrainField`, `NavMesh3D` |
-| [`fletch_physics3d`](/fletch/api/fletch_physics3d/) | 31,224 | 509 | `fletch_core`, `fletch_3d`, `math` | `QuadBvh3D`, `DynamicBvh3D`, ghost-edge elimination, 8-wide hull SAT/GJK+EPA, bullet CCD, sleep islands, wide TGS, `Ragdoll3D`, `Cloth3D`, `"FPS3"` snapshots |
-| [`fletch`](/fletch/api/fletch/) | 1,872 | 83 | all 7 above + `math`, `color`, `image`, `materials` | Thin umbrella + `Headless.Software`, `debug_draw_collision2d`, `debug_draw_physics2d`, `update_particles_2d_in_world` |
+| [`fletch_core`](/fletch/api/fletch_core/) | 6,173 | 591 | `math`, `color`, `image` | Core types, 82-key `Input`, `Time`, `Camera2D`, `Replay`, `TileMap2D`, `GridAStar`, `SpatialGrid2D`, `TransformGraph3D`, `SurfacePropTable`, `RenderState3D` |
+| [`fletch_audio`](/fletch/api/fletch_audio/) | 7,789 | 215 | `math`, `flac` | Standalone WAV/FLAC/QOA/streaming Ogg & MP3 codecs, `Mixer`, priority voice stealing, 3D spatial voices, ducking, SFX synth, DSP |
+| [`fletch_physics2d`](/fletch/api/fletch_physics2d/) | 15,519 | 369 | `fletch_core`, `math` | Zero-graphics 3-DOF `PhysicsWorld2D`, 3-tree `DynamicBvh2D`, `QuadBvh2D`, anti-ghost `Chain2D`/`TileGrid2D`, 12-color TGS, `CharacterState2D`, `"FPS2"` snapshots |
+| [`fletch_2d`](/fletch/api/fletch_2d/) | 18,004 | 527 | `fletch_core`, `math`, `color`, `image`, `shader`, `noise` | `Draw`, `Batcher`, shapes, textures/KTX2, `Path2D` AA, TrueType/CFF1/SDF/OpenType text, 16 `PostFxKind` presets, sprites, particles, `Framebuffer` |
+| [`fletch_ui`](/fletch/api/fletch_ui/) | 3,570 | 79 | `fletch_core`, `fletch_2d`, `math` | Zero-global `UiContext`, widgets, modals, gamepad focus ring, split panes, virtual lists, color picker, multiline clipboard editor |
+| [`fletch_3d`](/fletch/api/fletch_3d/) | 22,517 | 550 | `fletch_core`, `fletch_2d`, `math`, `color`, `image`, `shader`, `materials` | `Draw3D`, `Camera3D`, PBR GGX/clearcoat/SSS, CSM/PCSS, `Skybox3D`/IBL, WGSL `Shader3D`, `GpuMeshId`, glTF/OBJ, `AnimBlender3D`, `TerrainField`, `NavMesh3D` |
+| [`fletch_physics3d`](/fletch/api/fletch_physics3d/) | 31,133 | 505 | `fletch_core`, `fletch_3d`, `math` | `QuadBvh3D`, `DynamicBvh3D`, ghost-edge elimination, 8-wide hull SAT/GJK+EPA, bullet CCD, sleep islands, wide TGS, `Ragdoll3D`, `Cloth3D`, `"FPS3"` snapshots |
+| [`fletch`](/fletch/api/fletch/) | 2,066 | 86 | all 7 above + `math`, `color`, `image`, `materials` | Thin umbrella + `Headless.Software`, `debug_draw_collision2d`, `debug_draw_physics2d`, `update_particles_2d_in_world` |
 
 > Need only audio in a CLI tool or server? Depend on `fletch_audio` — it locks only `flac`, `fletch_audio`, and `math`. Need only headless 2D physics on a rollback server? Depend on `fletch_physics2d` — it locks only `color`, `fletch_core`, `fletch_physics2d`, `image`, and `math`.
 
