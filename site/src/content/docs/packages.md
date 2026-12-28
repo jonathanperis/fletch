@@ -30,7 +30,7 @@ Pick the exact slice your project needs, or depend on `pkg/fletch` as an umbrell
 
 ```blood
 deps: [
-    Dep { name: "fletch_audio", source: .Git, url: "https://github.com/jonathanperis/fletch", tag: "v0.1.0-beta.13", path: "pkg/fletch_audio" },
+    Dep { name: "fletch_audio", source: .Git, url: "https://github.com/jonathanperis/fletch", tag: "v0.1.0-beta.14", path: "pkg/fletch_audio" },
     Dep { name: "math", source: .Std },
     Dep { name: "flac", source: .Std },
 ]
@@ -40,10 +40,10 @@ deps: [
 
 ```blood
 deps: [
-    Dep { name: "fletch_core", source: .Git, url: "https://github.com/jonathanperis/fletch", tag: "v0.1.0-beta.13", path: "pkg/fletch_core" },
-    Dep { name: "fletch_2d", source: .Git, url: "https://github.com/jonathanperis/fletch", tag: "v0.1.0-beta.13", path: "pkg/fletch_2d" },
-    Dep { name: "fletch_ui", source: .Git, url: "https://github.com/jonathanperis/fletch", tag: "v0.1.0-beta.13", path: "pkg/fletch_ui" },
-    Dep { name: "fletch_web", source: .Git, url: "https://github.com/jonathanperis/fletch", tag: "v0.1.0-beta.13", path: "pkg/fletch_web" },
+    Dep { name: "fletch_core", source: .Git, url: "https://github.com/jonathanperis/fletch", tag: "v0.1.0-beta.14", path: "pkg/fletch_core" },
+    Dep { name: "fletch_2d", source: .Git, url: "https://github.com/jonathanperis/fletch", tag: "v0.1.0-beta.14", path: "pkg/fletch_2d" },
+    Dep { name: "fletch_ui", source: .Git, url: "https://github.com/jonathanperis/fletch", tag: "v0.1.0-beta.14", path: "pkg/fletch_ui" },
+    Dep { name: "fletch_web", source: .Git, url: "https://github.com/jonathanperis/fletch", tag: "v0.1.0-beta.14", path: "pkg/fletch_web" },
 ]
 ```
 
@@ -53,12 +53,12 @@ Native OS backends export `@c_fn("fletch_<os>_audio_pull_cb")` for lock-free OS 
 
 ```blood
 deps: [
-    Dep { name: "fletch", source: .Git, url: "https://github.com/jonathanperis/fletch", tag: "v0.1.0-beta.13", path: "pkg/fletch" },
+    Dep { name: "fletch", source: .Git, url: "https://github.com/jonathanperis/fletch", tag: "v0.1.0-beta.14", path: "pkg/fletch" },
     Dep {
         name: "fletch_mac",
         source: .Git,
         url: "https://github.com/jonathanperis/fletch",
-        tag: "v0.1.0-beta.13",
+        tag: "v0.1.0-beta.14",
         path: "pkg/fletch_mac",
         allow_ffi: true,
         allow_callbacks: ["fletch_mac_audio_pull_cb"],

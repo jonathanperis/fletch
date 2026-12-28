@@ -532,8 +532,8 @@ Grounded strictly in real friction reported by Super Mango Whimsy (Rounds 11–1
 - **Round 12 Metal #2 (Done):** Fixed HDR untextured vertex-color linear decode (`lin_col = ggx_on || hdr_on`) across Metal, Vulkan, D3D11, WebGPU, WebGL2, and `Headless.Software` without double-linearizing GGX or changing legacy LDR `RGBA8`.
 - **Round 12 Metal #3 (Done):** Ported M88 slope-scaled PCSS + PCF shadow bias (`sh_tan`, `slope_bias`, per-tap `sb`) and cascade-1 bias selection to Metal, Vulkan, D3D11, and all 5 `Shader3D` `f3d_sample_shadow` emitters.
 
-## Post-M92 Track 4 — Hardware GPU Skeletal Skinning (`v0.1.0-beta.14`, *Next*)
-- **Round 11 P1 #4:** GPU skeletal skinning (`MAX_BONES = 64` palette per draw across all 6 GPU backends + `Headless.Software`).
+## Post-M92 Track 4 — Hardware GPU Skeletal Skinning (`v0.1.0-beta.14`, *Done*)
+- **Round 11 P1 #4 (Done):** Hardware GPU skeletal skinning (`MAX_BONES = 64`, `4 KiB` palette per draw, `20 B/vert` `u8x4`/`f32x4` attribute stream) across all 6 GPU backends (`Metal`, `iOS Metal`, `Vulkan`, `Android Vulkan`, `D3D11`, `WebGPU`/`WebGL2`) and `Headless.Software`, covering main color/PBR passes, shadow-map passes, and custom tangent-aware `Shader3D` instanced draws. Added `pack_skin_weights_into` (`70/0` proved), `pack_skin_palette_into` (`40/0` proved), and `skin_packed_mesh_into` (`95/95` strict CI `--prove` kernels at `0 checked`).
 
 ## M93 (Trimmed) — Core 2D Game Essentials Only *(Planned)*
 - Keep: batched per-sprite custom shader / HDR tint / hit-flash (fixing `draw_text_sdf_gpu` to 1 draw call), `Screen`/`Subtract` blend modes, stencil masking, and screen-color grab (`sample_screen`).

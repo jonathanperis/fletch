@@ -1132,6 +1132,69 @@ pub fn MacContext.draw_mesh_gpu_instanced(
     }
 }
 
+pub fn MacContext.set_mesh_gpu_skin(
+    mut ctx: MacContext,
+    id: fletch_core.GpuMeshId,
+    joints: [u8],
+    weights: [f32],
+) -> bool needs { MacSys } {
+    if ctx.handle == 0u64 || id.gen == 0u32 { return false }
+    MacSys.mesh_set_skin(ctx.handle, id.id, id.gen, joints, weights) != 0
+}
+
+pub fn MacContext.draw_mesh_gpu_skinned(
+    mut ctx: MacContext,
+    id: fletch_core.GpuMeshId,
+    transform: math.Mat4,
+    texture: fletch_core.TextureId,
+    tint: fletch_core.Rgba,
+    skin_mats: [math.Mat4],
+) needs { MacSys } {
+    let insts: [fletch_3d.Instance3D; 1] = [fletch_3d.Instance3D.from_transform(transform, tint)]
+    ctx.draw_mesh_gpu_skinned_instanced(id, insts, texture, skin_mats)
+}
+
+pub fn MacContext.draw_mesh_gpu_skinned_instanced(
+    mut ctx: MacContext,
+    id: fletch_core.GpuMeshId,
+    instances: [fletch_3d.Instance3D],
+    texture: fletch_core.TextureId,
+    skin_mats: [math.Mat4],
+) needs { MacSys } {
+    if skin_mats.len() == 0u64 {
+        ctx.draw_mesh_gpu_instanced(id, instances, texture)
+        return
+    }
+    if ctx.handle == 0u64 || ctx.frame_failed || ctx.shadow_failed || id.gen == 0u32 || instances.len() == 0u64 { return }
+    if MacSys.mesh_valid(ctx.handle, id.id, id.gen) == 0 { return }
+    let cam = match ctx.batch3d.camera {
+        .Some(c) => c,
+        .None => if ctx.shadow_active { fletch_3d.Camera3D { position: math.Vec3.ZERO } } else { return },
+    }
+    ctx.flush()
+    if ctx.frame_failed { return }
+    if !ctx.frame_open {
+        let c = ctx.clear_color
+        if MacSys.begin_frame(ctx.handle, c.r, c.g, c.b, c.a) == 0 {
+            ctx.frame_failed = true
+            return
+        }
+        ctx.frame_open = true
+    }
+    let aw = MacSys.width(ctx.handle)
+    let ah = MacSys.height(ctx.handle)
+    ctx.sync_ext_3d()
+    ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, aw, ah)
+    let live = live_metal_pbr_maps(ctx.handle, ctx.batch3d.pbr_maps)
+    let u = uniforms_from_camera(cam, ctx.batch3d.light_rig, ctx.batch3d.material, live, aw, ah)
+    let pal: [f32; 1024] = [0.0f32; 1024]
+    let _ = fletch_3d.pack_skin_palette_into(skin_mats, mut pal)
+    MacSys.set_pending_skin_palette(ctx.handle, pal)
+    if MacSys.submit_mesh_3d(ctx.handle, id.id, id.gen, texture.id, texture.gen, instances, u) == 0 {
+        ctx.frame_failed = true
+    }
+}
+
 pub fn MacContext.push_triangle_3d(
     mut ctx: MacContext,
     v0: fletch_3d.Vertex3D,
@@ -1723,6 +1786,15 @@ pub layer fletch_mac.Offscreen(width: u32, height: u32): fletch_2d.Draw, fletch_
     fn draw_mesh_gpu_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) {
         Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_instanced(id, instances, texture) }
     }
+    fn set_mesh_gpu_skin(id: fletch_core.GpuMeshId, joints: [u8], weights: [f32]) -> bool {
+        Shared.with_mutex(state) { mut ctx => ctx.set_mesh_gpu_skin(id, joints, weights) }
+    }
+    fn draw_mesh_gpu_skinned(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba, skin_mats: [math.Mat4]) {
+        Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_skinned(id, transform, texture, tint, skin_mats) }
+    }
+    fn draw_mesh_gpu_skinned_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId, skin_mats: [math.Mat4]) {
+        Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_skinned_instanced(id, instances, texture, skin_mats) }
+    }
     fn begin_render_state_3d(rs: fletch_core.RenderState3D) {
         Shared.with_mutex(state) { mut ctx => ctx.begin_render_state_3d(rs) }
     }
@@ -2048,6 +2120,15 @@ pub layer fletch_mac.Window(title: str, width: u32, height: u32): fletch_2d.Draw
     }
     fn draw_mesh_gpu_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) {
         Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_instanced(id, instances, texture) }
+    }
+    fn set_mesh_gpu_skin(id: fletch_core.GpuMeshId, joints: [u8], weights: [f32]) -> bool {
+        Shared.with_mutex(state) { mut ctx => ctx.set_mesh_gpu_skin(id, joints, weights) }
+    }
+    fn draw_mesh_gpu_skinned(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba, skin_mats: [math.Mat4]) {
+        Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_skinned(id, transform, texture, tint, skin_mats) }
+    }
+    fn draw_mesh_gpu_skinned_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId, skin_mats: [math.Mat4]) {
+        Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_skinned_instanced(id, instances, texture, skin_mats) }
     }
     fn begin_render_state_3d(rs: fletch_core.RenderState3D) {
         Shared.with_mutex(state) { mut ctx => ctx.begin_render_state_3d(rs) }

@@ -1930,3 +1930,92 @@ test "M93 WebGPU recorder packs BlendMode3D, PostFxPass.fxaa() (15), and sample_
         assert fletch_2d.unload_render_texture(rt)
     }
 }
+
+test "M94 Web export_skins_3d roundtrip, clear removal, compact remap, and GpuPassCanvasLite" {
+    let qm = fletch_3d.gen_mesh_cube(1.0f32, 1.0f32, 1.0f32, fletch_core.GOLD)
+    let vc = qm.vertices.len()
+    let skin = fletch_3d.SkinWeights {
+        joints: Vec.filled(vc, [0u16, 1u16, 0u16, 0u16]),
+        weights: Vec.filled(vc, [0.5f32, 0.5f32, 0.0f32, 0.0f32]),
+    }
+    let bone1 = math.Mat4.from_translation(math.Vec3.new(1.5f32, 0.0f32, 0.0f32))
+    let mats: Vec<math.Mat4> = [math.Mat4.IDENTITY, bone1]
+    provide { GpuPassCanvasLite(64u32, 48u32) } {
+        let md: [u32; 4] = [0u32; 4]
+        let sj: [u8; 4] = [0u8; 4]
+        let sw: [f32; 4] = [0.0f32; 4]
+        let sp: [f32; 1024] = [0.0f32; 1024]
+        let sb: [u32; 3] = [0u32; 3]
+        let sc: [u32; 4] = [0u32; 4]
+        assert FrameControl.export_skins_3d(mut md, mut sj, mut sw, mut sp, mut sb, mut sc) == 0u32
+    }
+    provide { GpuPassCanvas(64u32, 48u32) } {
+        FrameControl.enable_gpu_meshes()
+        let gm = fletch_3d.load_mesh_gpu_skinned(qm, skin)
+        assert fletch_3d.is_mesh_gpu_valid(gm)
+        let cam = fletch_3d.Camera3D { position: math.Vec3.new(0.0f32, 1.0f32, 5.0f32), target: math.Vec3.ZERO, up: math.Vec3.Y, fovy: 45.0f32, projection: .Perspective, z_near: 0.1f32, z_far: 20.0f32 }
+        let sh_cfg = fletch_3d.ShadowConfig.ortho_for_light(math.Vec3.new(0.4f32, 0.8f32, 0.3f32), math.Vec3.ZERO, 4.0f32, 0.1f32, 12.0f32, 64u32, 0.01f32, 0.5f32)
+        fletch_3d.begin_shadow_pass_3d(sh_cfg)
+        fletch_3d.draw_mesh_gpu_skinned(gm, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE, mats)
+        fletch_3d.end_shadow_pass_3d()
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.draw_mesh_gpu_skinned_instanced(gm, [fletch_3d.Instance3D.from_transform(math.Mat4.IDENTITY, fletch_core.WHITE)], fletch_core.TextureId.NONE, mats)
+        fletch_3d.end_mode_3d()
+        let md: [u32; 8] = [0u32; 8]
+        let sj: Vec<u8> = Vec.filled(vc * 4u64, 0u8)
+        let sw: Vec<f32> = Vec.filled(vc * 4u64, 0.0f32)
+        let sp: Vec<f32> = Vec.filled(2048u64, 0.0f32)
+        let sb: [u32; 12] = [0u32; 12]
+        let sc: [u32; 4] = [0u32; 4]
+        assert FrameControl.export_skins_3d(mut md, mut sj, mut sw, mut sp, mut sb, mut sc) == 1u32
+        assert sc[0u64] == 1u32 && sc[1u64] == vc.to_u32() && sc[2u64] == 2u32 && sc[3u64] == 2u32
+        assert md[0u64] > 0u32 && md[2u64] == vc.to_u32()
+        assert sb[0u64] == 1u32 && sb[3u64] == 0u32
+        assert std.f32.abs(sp[28u64] - 1.5f32) < 1e-5f32
+        // Clearing skin removes descriptor.
+        assert fletch_3d.set_mesh_gpu_skin(gm, [], [])
+        assert FrameControl.export_skins_3d(mut md, mut sj, mut sw, mut sp, mut sb, mut sc) == 1u32
+        assert sc[0u64] == 0u32 && sc[1u64] == 0u32
+        assert fletch_3d.unload_mesh_gpu(gm)
+    }
+    provide { GpuCanvas(64u32, 48u32) } {
+        FrameControl.enable_gpu_passes()
+        FrameControl.enable_gpu_meshes()
+        let gm = fletch_3d.load_mesh_gpu_skinned(qm, skin)
+        assert fletch_3d.is_mesh_gpu_valid(gm)
+        let cam = fletch_3d.Camera3D { position: math.Vec3.new(0.0f32, 1.0f32, 5.0f32), target: math.Vec3.ZERO, up: math.Vec3.Y, fovy: 45.0f32, projection: .Perspective, z_near: 0.1f32, z_far: 20.0f32 }
+        let sh_cfg = fletch_3d.ShadowConfig.ortho_for_light(math.Vec3.new(0.4f32, 0.8f32, 0.3f32), math.Vec3.ZERO, 4.0f32, 0.1f32, 12.0f32, 64u32, 0.01f32, 0.5f32)
+        // Shadow pass then clear_shadow_map_3d must strip stale shadow skin bindings (tag == 1).
+        fletch_3d.begin_shadow_pass_3d(sh_cfg)
+        fletch_3d.draw_mesh_gpu_skinned(gm, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE, mats)
+        fletch_3d.end_shadow_pass_3d()
+        fletch_3d.clear_shadow_map_3d()
+        // Main RT draw 0 (palette A), then offscreen RT 1 draw 1 (palette B).
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.draw_mesh_gpu_skinned(gm, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE, mats)
+        fletch_3d.end_mode_3d()
+        let rt = fletch_2d.load_render_texture(32u32, 24u32)
+        let mats_b: Vec<math.Mat4> = [math.Mat4.IDENTITY, math.Mat4.from_translation(math.Vec3.new(3.25f32, 0.0f32, 0.0f32))]
+        fletch_2d.begin_texture_mode(rt)
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.draw_mesh_gpu_skinned(gm, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE, mats_b)
+        fletch_3d.end_mode_3d()
+        fletch_2d.end_texture_mode()
+        // Clearing main RT 0 drops draw 0 and must remap RT 1's skin binding to d3_ex[0] with palette B (3.25).
+        fletch_2d.clear_background(fletch_core.BLACK)
+        // Same-frame unload_mesh_gpu on referenced skinned mesh must keep skin export alive via pending_retire_meshes.
+        assert fletch_3d.unload_mesh_gpu(gm)
+        let md: [u32; 8] = [0u32; 8]
+        let sj: Vec<u8> = Vec.filled(vc * 4u64, 0u8)
+        let sw: Vec<f32> = Vec.filled(vc * 4u64, 0.0f32)
+        let sp: Vec<f32> = Vec.filled(2048u64, 0.0f32)
+        let sb: [u32; 12] = [0u32; 12]
+        let sc: [u32; 4] = [0u32; 4]
+        assert FrameControl.export_skins_3d(mut md, mut sj, mut sw, mut sp, mut sb, mut sc) == 1u32
+        assert sc[0u64] == 1u32 && sc[3u64] == 1u32
+        assert sb[0u64] == 0u32 && sb[1u64] == 0u32
+        let p_off = sb[2u64].to_u64() * 1024u64 + 28u64
+        assert std.f32.abs(sp[p_off] - 3.25f32) < 1e-5f32
+        assert fletch_2d.unload_render_texture(rt)
+    }
+}

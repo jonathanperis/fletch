@@ -59,6 +59,9 @@ pub struct SoftwareRenderer {
     pub batch3d: fletch_3d.Batcher3D
     pub textures: fletch_2d.TextureSlotMap
     gpu_meshes: fletch_3d.GpuMeshSlotMap
+    skin_verts_scratch: Vec<fletch_3d.Vertex3D>
+    skin_tangs_scratch: Vec<math.Vec4>
+    skin_palette_scratch: [f32; 1024]
     pub render_targets: fletch_2d.RenderTextureSlotMap
     pub target_stack: Vec<fletch_core.RenderTextureId>
     pub shaders: fletch_2d.ShaderSlotMap
@@ -96,6 +99,9 @@ pub fn SoftwareRenderer.new(width: u32, height: u32) -> SoftwareRenderer {
         batch3d: fletch_3d.Batcher3D.new(),
         textures: fletch_2d.TextureSlotMap.new(),
         gpu_meshes: fletch_3d.GpuMeshSlotMap.new(),
+        skin_verts_scratch: [],
+        skin_tangs_scratch: [],
+        skin_palette_scratch: [0.0f32; 1024],
         render_targets: fletch_2d.RenderTextureSlotMap.new(),
         target_stack,
         shaders: fletch_2d.ShaderSlotMap.new(),
@@ -585,6 +591,134 @@ pub fn SoftwareRenderer.draw_mesh_gpu_instanced(
     }
     r.batch3d.set_material(saved_mat)
     r.flush_3d()
+}
+
+pub fn SoftwareRenderer.set_mesh_gpu_skin(
+    mut r: SoftwareRenderer,
+    id: fletch_core.GpuMeshId,
+    joints: [u8],
+    weights: [f32],
+) -> bool {
+    r.gpu_meshes.set_skin(id, joints, weights)
+}
+
+priv fn SoftwareRenderer.prepare_skinned_slot(
+    mut r: SoftwareRenderer,
+    id: fletch_core.GpuMeshId,
+    skin_mats: [math.Mat4],
+) -> bool {
+    if skin_mats.len() == 0u64 || !r.gpu_meshes.is_valid(id) { return false }
+    let idx = id.id.to_u64()
+    if !r.gpu_meshes.slot_has_skin(idx) { return false }
+    let (v_len, _) = r.gpu_meshes.slot_counts(idx)
+    if v_len == 0u64 { return false }
+    let _ = fletch_3d.pack_skin_palette_into(skin_mats, mut r.skin_palette_scratch)
+    if r.skin_verts_scratch.len() != v_len {
+        r.skin_verts_scratch = Vec.filled(v_len, fletch_3d.Vertex3D.new(math.Vec3.ZERO, math.Vec3.Z, math.Vec2.ZERO, fletch_core.WHITE))
+    }
+    let has_tangs = r.gpu_meshes.slot_has_tangents(idx)
+    if has_tangs && r.skin_tangs_scratch.len() != v_len {
+        r.skin_tangs_scratch = Vec.filled(v_len, math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32))
+    } else if !has_tangs && r.skin_tangs_scratch.len() != 0u64 {
+        r.skin_tangs_scratch = []
+    }
+    let saved_m = std.mem.replace(mut r.gpu_meshes.slots[idx].mesh, .None)
+    let saved_j = std.mem.replace(mut r.gpu_meshes.slots[idx].skin_joints, [])
+    let saved_w = std.mem.replace(mut r.gpu_meshes.slots[idx].skin_weights, [])
+    match saved_m {
+        .Some(ref_m) => {
+            fletch_3d.skin_packed_mesh_into(
+                ref_m.vertices,
+                ref_m.tangents,
+                saved_j,
+                saved_w,
+                r.skin_palette_scratch,
+                mut r.skin_verts_scratch,
+                mut r.skin_tangs_scratch,
+            )
+            r.gpu_meshes.slots[idx].mesh = .Some(move ref_m)
+        }
+        .None => {}
+    }
+    r.gpu_meshes.slots[idx].skin_joints = move saved_j
+    r.gpu_meshes.slots[idx].skin_weights = move saved_w
+    true
+}
+
+pub fn SoftwareRenderer.draw_mesh_gpu_skinned(
+    mut r: SoftwareRenderer,
+    id: fletch_core.GpuMeshId,
+    transform: math.Mat4,
+    texture: fletch_core.TextureId,
+    tint: fletch_core.Rgba,
+    skin_mats: [math.Mat4],
+) {
+    if !r.prepare_skinned_slot(id, skin_mats) {
+        r.draw_mesh_gpu(id, transform, texture, tint)
+        return
+    }
+    let idx = id.id.to_u64()
+    let use_custom = !r.active_shader_3d.is_none() && r.shaders_3d.is_valid(r.active_shader_3d)
+    let saved_v = std.mem.replace(mut r.skin_verts_scratch, [])
+    let saved_t = std.mem.replace(mut r.skin_tangs_scratch, [])
+    let saved_m = std.mem.replace(mut r.gpu_meshes.slots[idx].mesh, .None)
+    match saved_m {
+        .Some(ref_m) => {
+            if use_custom {
+                r.flush_3d()
+                r.render_custom_mesh_3d(saved_v, saved_t, ref_m.indices, transform, 0u32, texture, tint)
+            } else {
+                r.batch3d.push_raw_mesh(saved_v, saved_t, ref_m.indices, transform, texture, tint)
+            }
+            r.gpu_meshes.slots[idx].mesh = .Some(move ref_m)
+        }
+        .None => {}
+    }
+    r.skin_verts_scratch = move saved_v
+    r.skin_tangs_scratch = move saved_t
+}
+
+pub fn SoftwareRenderer.draw_mesh_gpu_skinned_instanced(
+    mut r: SoftwareRenderer,
+    id: fletch_core.GpuMeshId,
+    instances: [fletch_3d.Instance3D],
+    texture: fletch_core.TextureId,
+    skin_mats: [math.Mat4],
+) {
+    if instances.len() == 0u64 || !r.gpu_meshes.is_valid(id) || id.index_count == 0u32 { return }
+    if !r.prepare_skinned_slot(id, skin_mats) {
+        r.draw_mesh_gpu_instanced(id, instances, texture)
+        return
+    }
+    r.flush_3d()
+    let idx = id.id.to_u64()
+    let use_custom = !r.active_shader_3d.is_none() && r.shaders_3d.is_valid(r.active_shader_3d)
+    let saved_v = std.mem.replace(mut r.skin_verts_scratch, [])
+    let saved_t = std.mem.replace(mut r.skin_tangs_scratch, [])
+    let saved_m = std.mem.replace(mut r.gpu_meshes.slots[idx].mesh, .None)
+    match saved_m {
+        .Some(ref_m) => {
+            if use_custom {
+                for i in 0..instances.len() {
+                    r.render_custom_mesh_3d(saved_v, saved_t, ref_m.indices, instances[i].to_mat4(), i.to_u32(), texture, instances[i].to_tint())
+                }
+            } else {
+                let saved_mat = r.batch3d.material
+                for i in 0..instances.len() {
+                    r.batch3d.push_raw_mesh(saved_v, saved_t, ref_m.indices, instances[i].to_mat4(), texture, instances[i].to_tint())
+                    if r.batch3d.vertex_count() > 16384u64 {
+                        r.flush_3d()
+                    }
+                }
+                r.batch3d.set_material(saved_mat)
+                r.flush_3d()
+            }
+            r.gpu_meshes.slots[idx].mesh = .Some(move ref_m)
+        }
+        .None => {}
+    }
+    r.skin_verts_scratch = move saved_v
+    r.skin_tangs_scratch = move saved_t
 }
 
 pub fn SoftwareRenderer.push_triangle_3d(
@@ -1475,6 +1609,15 @@ pub layer fletch.Headless.Software(width: u32, height: u32): fletch_2d.Draw, fle
     }
     fn draw_mesh_gpu_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) {
         Shared.with_mutex(state) { mut r => r.draw_mesh_gpu_instanced(id, instances, texture) }
+    }
+    fn set_mesh_gpu_skin(id: fletch_core.GpuMeshId, joints: [u8], weights: [f32]) -> bool {
+        Shared.with_mutex(state) { mut r => r.set_mesh_gpu_skin(id, joints, weights) }
+    }
+    fn draw_mesh_gpu_skinned(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba, skin_mats: [math.Mat4]) {
+        Shared.with_mutex(state) { mut r => r.draw_mesh_gpu_skinned(id, transform, texture, tint, skin_mats) }
+    }
+    fn draw_mesh_gpu_skinned_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId, skin_mats: [math.Mat4]) {
+        Shared.with_mutex(state) { mut r => r.draw_mesh_gpu_skinned_instanced(id, instances, texture, skin_mats) }
     }
     fn begin_render_state_3d(rs: fletch_core.RenderState3D) {
         Shared.with_mutex(state) { mut r => r.begin_render_state_3d(rs) }

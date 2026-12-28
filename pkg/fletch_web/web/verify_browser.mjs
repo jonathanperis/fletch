@@ -833,6 +833,132 @@ async function runM85Case(label, backendName, outName) {
   console.log(`OK ${label}: actual=${v.backend} c3d=${v.c3d} c2d=${v.c2d}/${v.c2dDraws} tFloats=${v.tFloats} centerColorBuckets=${stats.buckets} png=${outPng}`);
 }
 
+async function runSkinCase(label, backendName, outName) {
+  const targets = await waitForPort(`http://127.0.0.1:${dbgPort}/json/list`);
+  const page = targets.find((t) => t.type === "page");
+  const cdp = makeCdp(page.webSocketDebuggerUrl);
+  await cdp.open;
+  await cdp.send("Page.enable");
+  await cdp.send("Runtime.enable");
+  await cdp.send("Log.enable");
+  await cdp.send("Emulation.setDeviceMetricsOverride", { width: 320, height: 240, deviceScaleFactor: 1, mobile: false });
+  const loaded = cdp.onceEvent("Page.loadEventFired");
+  await cdp.send("Page.navigate", { url: `http://127.0.0.1:${port}/index.html?mode=demo&backend=canvas2d` });
+  await loaded;
+  const setupExpr = `(async () => {
+    const {
+      allocM15Scratch, freeM15Scratch, readM15Ext3D,
+      readM15Shader3DDescs, readM15Shader3DDraws,
+      readM15MeshDescs, readM15TangentMeshDescs,
+      readM15SkinMeshDescs, readM15SkinBindings,
+      createM15WebRenderer,
+    } = await import("./bridge.mjs");
+    document.body.innerHTML = "";
+    document.body.style.margin = "0";
+    document.body.style.padding = "0";
+    document.body.style.background = "#000";
+    const canvas = document.createElement("canvas");
+    canvas.width = 320;
+    canvas.height = 240;
+    canvas.style.display = "block";
+    canvas.style.width = "320px";
+    canvas.style.height = "240px";
+    document.body.appendChild(canvas);
+    const res = await fetch("./fletch_web.wasm");
+    const { instance } = await WebAssembly.instantiate(await res.arrayBuffer(), {});
+    const e = instance.exports;
+    if (typeof e.__wasm_call_ctors === "function") e.__wasm_call_ctors();
+    const s = allocM15Scratch(e);
+    const must = (n) => ({ p: e.blood_alloc(n, 16) >>> 0, n });
+    const ext3 = must(944);
+    const cdesc = must(8 * 40), cdraw = must(16 * 1552), csrc = must(131072);
+    const md = must(8 * 32), mv = must(4096 * 36), mi = must(12288 * 4), mc = must(4 * 4);
+    const v3t = must(4096 * 16), tmd = must(8 * 16), tmt = must(4096 * 16), tc = must(4 * 4);
+    const sdesc = must(8 * 16), sj = must(4096 * 4), sw = must(4096 * 16), spal = must(16 * 4096), sbind = must(32 * 12), scnt = must(4 * 4);
+    const renderer = await createM15WebRenderer({ canvas, width: 320, height: 240, preferredBackend: "${backendName}" });
+    const cleanup = () => {
+      renderer.dispose();
+      for (const b of [ext3, cdesc, cdraw, csrc, md, mv, mi, mc, v3t, tmd, tmt, tc, sdesc, sj, sw, spal, sbind, scnt]) e.blood_free(b.p, b.n);
+      freeM15Scratch(e, s);
+    };
+    window.__skinCleanup = cleanup;
+    window.__skinRenderPose = async (pose) => {
+      const ok = e.fletch_web_build_skin_frame(
+        320, 240, pose >>> 0,
+        s.v3.p, s.lim.maxV3, s.i3.p, s.lim.maxI3, s.d3.p, s.lim.maxD3, s.u3.p, s.lim.maxU3,
+        s.v2.p, s.lim.maxV2, s.i2.p, s.lim.maxI2, s.d2.p, s.lim.maxD2, s.td.p, s.lim.maxTd, s.tp.p, s.lim.maxTp, s.hdr.p,
+        s.sd3.p, s.lim.maxSd3, s.d3x.p, s.lim.maxD3x, s.inst.p, s.lim.maxInst, s.d2x.p, s.lim.maxD2x,
+        s.rtd.p, s.lim.maxRtd, s.pfx.p, s.lim.maxPfx, s.env.p, s.sky.p, s.ehdr.p,
+        ext3.p, cdesc.p, 8, cdraw.p, 16, csrc.p, 131072,
+        md.p, 8, mv.p, 4096, mi.p, 12288, mc.p, 4,
+        v3t.p, 4096 * 4, tmd.p, 8 * 4, tmt.p, 4096 * 4, tc.p, 4,
+        sdesc.p, 8 * 4, sj.p, 4096 * 4, sw.p, 4096 * 4, spal.p, 16 * 1024, sbind.p, 32 * 3, scnt.p, 4,
+      ) >>> 0;
+      if (ok !== 1) throw new Error("fletch_web_build_skin_frame(" + pose + ") failed");
+      const eh = new Uint32Array(e.memory.buffer, s.ehdr.p, 16);
+      const mCounts = new Uint32Array(e.memory.buffer, mc.p, 4);
+      const tCounts = new Uint32Array(e.memory.buffer, tc.p, 4);
+      const sCounts = new Uint32Array(e.memory.buffer, scnt.p, 4);
+      const mDescs = readM15MeshDescs(e.memory, md.p, mCounts[0]);
+      const mVerts = new Uint8Array(e.memory.buffer, mv.p, mCounts[1] * 36).slice();
+      const mIdxs = new Uint8Array(e.memory.buffer, mi.p, mCounts[2] * 4).slice();
+      const extBytes = readM15Ext3D(e.memory, ext3.p);
+      const descs = readM15Shader3DDescs(e.memory, cdesc.p, eh[10]);
+      const draws = readM15Shader3DDraws(e.memory, cdraw.p, eh[11]);
+      const src = new Uint8Array(e.memory.buffer, csrc.p, eh[12]).slice();
+      const v3Tangs = tCounts[0] > 0 ? new Float32Array(e.memory.buffer, v3t.p, tCounts[0]).slice() : new Float32Array(0);
+      const tmDescs = tCounts[1] > 0 ? readM15TangentMeshDescs(e.memory, tmd.p, tCounts[1]) : [];
+      const tmTangs = tCounts[2] > 0 ? new Float32Array(e.memory.buffer, tmt.p, tCounts[2]).slice() : new Float32Array(0);
+      const skDescs = sCounts[0] > 0 ? readM15SkinMeshDescs(e.memory, sdesc.p, sCounts[0]) : [];
+      const skJ = sCounts[1] > 0 ? new Uint8Array(e.memory.buffer, sj.p, sCounts[1] * 4).slice() : new Uint8Array(0);
+      const skW = sCounts[1] > 0 ? new Float32Array(e.memory.buffer, sw.p, sCounts[1] * 4).slice() : new Float32Array(0);
+      const skP = sCounts[2] > 0 ? new Float32Array(e.memory.buffer, spal.p, sCounts[2] * 1024).slice() : new Float32Array(0);
+      const skB = sCounts[3] > 0 ? readM15SkinBindings(e.memory, sbind.p, sCounts[3]) : [];
+      renderer.syncMeshes(mDescs, mVerts, mIdxs);
+      renderer.setExt3D(extBytes);
+      renderer.syncShaders3D(descs, src, draws);
+      renderer.syncTangents3D(v3Tangs, tmDescs, tmTangs);
+      renderer.syncSkins3D(skDescs, skJ, skW, skP, skB);
+      const out = renderer.renderPrepared(e, s);
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      return { backend: renderer.backend, ok: Boolean(out), meshes: mCounts[0], skins: sCounts[0], pals: sCounts[2], binds: sCounts[3] };
+    };
+    return await window.__skinRenderPose(0);
+  })()`;
+  const r0 = await cdp.send("Runtime.evaluate", { expression: setupExpr, awaitPromise: true, returnByValue: true });
+  if (r0.exceptionDetails) {
+    cdp.close();
+    throw new Error(`${label} pose=0 exception: ${r0.exceptionDetails.exception?.description || r0.exceptionDetails.text}`);
+  }
+  const v0 = r0.result.value;
+  if (!v0 || !v0.ok || v0.backend !== backendName || v0.skins < 1 || v0.pals !== 4 || v0.binds !== 4) {
+    await cdp.send("Runtime.evaluate", { expression: "window.__skinCleanup && window.__skinCleanup()" });
+    cdp.close();
+    throw new Error(`${label} pose=0 unexpected result: ${JSON.stringify(v0)}`);
+  }
+  const shotRest = await cdp.send("Page.captureScreenshot", { format: "png" });
+  const pngRest = Buffer.from(shotRest.data, "base64");
+  const r1 = await cdp.send("Runtime.evaluate", { expression: "window.__skinRenderPose(1)", awaitPromise: true, returnByValue: true });
+  if (r1.exceptionDetails) {
+    await cdp.send("Runtime.evaluate", { expression: "window.__skinCleanup && window.__skinCleanup()" });
+    cdp.close();
+    throw new Error(`${label} pose=1 exception: ${r1.exceptionDetails.exception?.description || r1.exceptionDetails.text}`);
+  }
+  const shotPosed = await cdp.send("Page.captureScreenshot", { format: "png" });
+  await cdp.send("Runtime.evaluate", { expression: "window.__skinCleanup && window.__skinCleanup()" });
+  const pngPosed = Buffer.from(shotPosed.data, "base64");
+  const outPng = path.join(outDir, outName);
+  fs.writeFileSync(outPng, pngPosed);
+  const diffPx = countPngDiffPx(pngRest, pngPosed, 4);
+  const stats = countCenterColorBuckets(pngPosed);
+  const filteredIssues = cdp.issues.filter((s) => !s.includes("favicon.ico"));
+  cdp.close();
+  if (filteredIssues.length > 0) throw new Error(`${label}: browser issues: ${filteredIssues.join(" | ")}`);
+  if (stats.buckets < 12) throw new Error(`${label}: center canvas looks flat (${stats.buckets} color buckets)`);
+  if (diffPx < 400) throw new Error(`${label}: rest vs posed diff too small (${diffPx} px)`);
+  console.log(`OK ${label}: actual=${v0.backend} meshes=${v0.meshes} skins=${v0.skins} pals=${v0.pals} binds=${v0.binds} poseDiff=${diffPx} centerColorBuckets=${stats.buckets} png=${outPng}`);
+}
+
 try {
   await runCase("webgpu", "mode=demo&backend=webgpu", "fletch-web-webgpu.png", false, 40);
   await runCase("webgl2", "mode=demo&backend=webgl2", "fletch-web-webgl2.png", false, 40);
@@ -847,6 +973,8 @@ try {
   await runM57DioramaCase("m57-diorama-webgl2", "webgl2", "fletch_m57_diorama_webgl2.png");
   await runM85Case("m85-webgpu", "webgpu", "fletch_m85_webgpu.png");
   await runM85Case("m85-webgl2", "webgl2", "fletch_m85_webgl2.png");
+  await runSkinCase("skin-webgpu", "webgpu", "fletch_skin_webgpu.png");
+  await runSkinCase("skin-webgl2", "webgl2", "fletch_skin_webgl2.png");
   await runCase("showcase-webgpu", "mode=showcase&backend=webgpu&poster=1&w=1280&h=720", "poster-pbr-diorama.png", false, 40, false, 1280, 720);
   await runCase("showcase-webgl2", "mode=showcase&backend=webgl2&poster=1", "showcase-webgl2.png", false, 40);
   if (arenaPath) {

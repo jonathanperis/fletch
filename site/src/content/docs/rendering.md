@@ -72,7 +72,13 @@ fletch_3d.end_shader_mode_3d()
 ## Models, Skeletal Animation & QEM LOD
 
 - **`.obj` & binary glTF 2.0 `.glb`:** Loads meshes, PBR texture maps, `KHR_materials_clearcoat`, `KHR_materials_specular`, `KHR_materials_emissive_strength`, `EXT_meshopt_compression` (`meshopt_reconstruct_vertex_plane`, `8/0` proved), skins, morph targets (up to 16/primitive), and animations.
-- **Skeletal animation:** TRS/slerp sampling, `skin_mesh_into` (`30/0` proved, mirrored-bone cofactor normals), `blend_morph_targets_into` (`12/0` proved), `blend_skeleton_poses_into` (`17/0` proved, masked shortest-path slerp), and `AnimBlender3D` crossfade state machine.
+- **Skeletal animation (CPU + hardware GPU):** TRS/slerp sampling, `skin_mesh_into` (`30/0` proved, mirrored-bone cofactor normals), `blend_morph_targets_into` (`12/0` proved), `blend_skeleton_poses_into` (`17/0` proved, masked shortest-path slerp), and `AnimBlender3D` crossfade state machine. For hardware skinning (`MAX_BONES = 64`, `4 KiB` bone palette, `20 B/vert` `u8x4`/`f32x4` attribute stream across main, shadow, and custom tangent-aware `Shader3D` passes on all 6 GPU backends + `Headless.Software`), use `load_mesh_gpu_skinned`, `set_mesh_gpu_skin`, `draw_mesh_gpu_skinned`, `draw_mesh_gpu_skinned_instanced`, `pack_skin_weights_into` (`70/0` proved), `pack_skin_palette_into` (`40/0` proved), and `skin_packed_mesh_into`:
+
+```blood
+let skinned = fletch_3d.load_mesh_gpu_skinned(base_mesh, skin_weights)
+fletch_3d.draw_mesh_gpu_skinned(skinned, xf, albedo_tex, fletch_core.WHITE, bone_mats)
+fletch_3d.draw_mesh_gpu_skinned_instanced(skinned, instances, albedo_tex, bone_mats)
+```
 - **Garland-Heckbert QEM LOD:** Position-welded crack-free UV-seam edge collapse (`simplify_mesh_3d`, `lod_accumulate_quadrics` `19/0` proved) with `f64` symmetric quadrics and hysteresis selection via `LodGroup3D.select_lod`.
 
 > For CPU software rasterization against `fletch_2d.Framebuffer`, use the free functions `fletch_3d.rasterize_triangle_3d(mut fb, ...)`, `fletch_3d.rasterize_batch_3d*(mut fb, ...)`, `fletch_3d.rasterize_mesh_3d_custom*(mut fb, ...)`, and `fletch_3d.draw_skybox(mut fb, ...)`.
