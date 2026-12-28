@@ -38,7 +38,7 @@ Nest offscreen `fletch_core.RenderTextureId` targets for post-processing, minima
 - **LDR `RGBA8`:** `load_render_texture(w, h)`.
 - **MSAA:** `load_render_texture_msaa(w, h, samples)` (`4×` hardware resolve on GPU backends; `2×2` supersampled resolve in `Headless.Software`).
 - **Linear HDR `RGBA16F` + readable `Depth32F`:** `load_render_texture_hdr(w, h, samples)` exposes both `render_texture_color(rt)` and `render_texture_depth(rt)` (plus `copy_render_texture_depth` for mid-pass reads).
-- **Blend & scissor:** `begin_blend_mode(.Alpha | .Additive | .Multiply | .Premultiplied)` and pixel-space `begin_scissor_mode` / `end_scissor_mode`.
+- **Blend & scissor:** `begin_blend_mode(.Alpha | .Additive | .Multiply | .Premultiplied | .Screen | .Subtract)` and pixel-space `begin_scissor_mode` / `end_scissor_mode`.
 
 ## Analytic Vector Paths (`Path2D`)
 
@@ -84,6 +84,25 @@ fletch_2d.draw_postfx(fletch_2d.PostFxPass.agx(1.0f32, 1.0f32), fletch_2d.render
 ```
 
 > Pass `gamma: 1.0f32` to `PostFxPass.agx` when targeting an sRGB swapchain or already-encoded framebuffer so shadows are not double-gamma-encoded.
+
+## Shader Quads, Stencil Masking & Screen Sampling
+
+For layered 2D scenes — soft volumetric lights, light-cone cutouts, heat haze, water refraction, and rim-lit sprites — combine instanced WGSL shader quads, 2D stencil masks, and screen-color snapshots across all 6 GPU backends and `Headless.Software`:
+
+- **Instanced shader quads (`ShaderQuad2D`):** batch per-instance transforms, UVs, tints, and custom parameters in a single draw with `fletch_2d.draw_shader_quads(shader_id, tex_id, quads, time, seed)`.
+- **Blend modes:** `BlendMode.Screen` softens moonlight beams and bloom halos without clipping highlights; `BlendMode.Subtract` carves atmospheric shadow pools.
+- **2D stencil masking:** define arbitrary vector or sprite mask regions with `begin_stencil_mask()` / `begin_stencil_mask_ref(ref_val, clear)`, filter subsequent draws with `begin_stencil_test()` / `begin_stencil_test_ref(ref_val, invert)`, and restore default state with `end_stencil_mode()`.
+- **Screen-space refraction (`sample_screen(uv)`):** custom 2D fragment shaders calling `sample_screen(uv)` automatically trigger a prior color snapshot on active render targets. Copy between offscreen color attachments explicitly with `copy_render_texture_color(src, dst)`.
+
+```blood
+fletch_2d.begin_stencil_mask_ref(1u8, true)
+fletch_2d.draw_path_fill(mask_path, fletch_core.WHITE, .NonZero)
+fletch_2d.begin_stencil_test_ref(1u8, false)
+fletch_2d.begin_blend_mode(.Screen)
+fletch_2d.draw_shader_quads(lantern_shader, white_tex, quads, t, 0.0f32)
+fletch_2d.end_blend_mode()
+fletch_2d.end_stencil_mode()
+```
 
 ## Sprites, Particles & Trails
 
