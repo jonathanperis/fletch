@@ -916,6 +916,16 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
       { shaderLocation: 1, offset: 8, format: "float32x2" },
     ],
   };
+  const c2dQuadVLayout = {
+    arrayStride: 64,
+    stepMode: "instance",
+    attributes: [
+      { shaderLocation: 2, offset: 0, format: "float32x4" },
+      { shaderLocation: 3, offset: 16, format: "float32x4" },
+      { shaderLocation: 4, offset: 32, format: "float32x4" },
+      { shaderLocation: 5, offset: 48, format: "float32x4" },
+    ],
+  };
 
   const shadowPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [bglShadow] });
   const shadowSkinPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [bglShadow, bglBones] });
@@ -1048,6 +1058,9 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
   let fallbackTangBuf = null;
   let fallbackTangVerts = 0;
   let vbC2d = device.createBuffer({ size: 8 * 6 * 16, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+  const vbUnitQuad = device.createBuffer({ size: 6 * 16, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+  device.queue.writeBuffer(vbUnitQuad, 0, new Float32Array([0, 0, 0, 0, 0, 1, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 1, 0]));
+  let vbC2dQuads = device.createBuffer({ size: 8 * 64, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
   let ubC2dFrame = device.createBuffer({ size: 8 * M15_C2D_FRAME_STRIDE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   let ubC2dParams = device.createBuffer({ size: 8 * M15_C2D_PARAMS_STRIDE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
 
@@ -1237,7 +1250,9 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
   const c2dShaderCache = new Map();
   const c2dBgCache = new Map();
   let c2dDrawsStaging = new Uint8Array(0);
+  let c2dSrcStaging = new Uint8Array(0);
   let c2dVStaging = new Float32Array(8 * 24);
+  let c2dQuadsStaging = new Uint8Array(8 * 64);
   let c2dFrameStaging = new Uint8Array(8 * M15_C2D_FRAME_STRIDE);
   let c2dParamsStaging = new Uint8Array(8 * M15_C2D_PARAMS_STRIDE);
   const ensureFallbackTang = (minVerts) => {
@@ -1433,7 +1448,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
     if (!p) {
       p = device.createRenderPipeline({
         layout: c2dPipeLayout,
-        vertex: { module: entry.mod, entryPoint: "vs_c2d", buffers: [c2dVLayout] },
+        vertex: { module: entry.mod, entryPoint: "vs_c2d", buffers: entry.isQuad ? [c2dVLayout, c2dQuadVLayout] : [c2dVLayout] },
         fragment: { module: entry.mod, entryPoint: "fs_c2d", targets: [{ format: fmt, blend: M15_WEBGPU_BLENDS[blendIdx] }] },
         primitive: { topology: "triangle-list", cullMode: "none" },
       });
@@ -1456,7 +1471,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
             const code = c3dDecoder.decode(src.subarray(d.wgslOff, d.wgslOff + d.wgslLen));
             const mod = device.createShaderModule({ code });
             checkShaderInfo(mod, `shader2d[${skey}]`);
-            c2dShaderCache.set(skey, { mod, pipes: new Map() });
+            c2dShaderCache.set(skey, { mod, isQuad: (d.flags & 8) !== 0, pipes: new Map() });
           }
         }
       }
@@ -1464,6 +1479,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
     for (const skey of c2dShaderCache.keys()) {
       if (!alive.has(skey)) c2dShaderCache.delete(skey);
     }
+    c2dSrcStaging = src;
     c2dDrawsStaging = drawsBytes ? (drawsBytes instanceof Uint8Array ? drawsBytes : new Uint8Array(drawsBytes)) : new Uint8Array(0);
     const c2Buf = (c2dDrawsStaging.byteOffset & 3) === 0 ? c2dDrawsStaging : c2dDrawsStaging.slice();
     const c2Len = c2Buf.byteLength >>> 2;
@@ -1918,6 +1934,15 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
         if (c2dCount * 24 > c2dVStaging.length) c2dVStaging = new Float32Array(c2dCount * 24);
         if (c2dCount * M15_C2D_FRAME_STRIDE > c2dFrameStaging.length) c2dFrameStaging = new Uint8Array(c2dCount * M15_C2D_FRAME_STRIDE);
         if (c2dCount * M15_C2D_PARAMS_STRIDE > c2dParamsStaging.length) c2dParamsStaging = new Uint8Array(c2dCount * M15_C2D_PARAMS_STRIDE);
+        let quadByteCursor = 0;
+        const growQuads = (needBytes) => {
+          if (needBytes <= c2dQuadsStaging.byteLength) return;
+          let nc = Math.max(512, c2dQuadsStaging.byteLength);
+          while (nc < needBytes) nc *= 2;
+          const next = new Uint8Array(nc);
+          next.set(c2dQuadsStaging.subarray(0, quadByteCursor));
+          c2dQuadsStaging = next;
+        };
         for (let ci = 0; ci < c2dCount; ci++) {
           const b4 = ci * (M15_C2D_DRAW_BYTES >>> 2);
           const u = c2dDrawsU32.subarray(b4, b4 + 16);
@@ -1933,12 +1958,32 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
           c2dVStaging.set([nx0, ny0, 0, 0, nx0, ny1, 0, 1, nx1, ny1, 1, 1, nx0, ny0, 0, 0, nx1, ny1, 1, 1, nx1, ny0, 1, 0], ci * 24);
           c2dFrameStaging.set(c2dDrawsStaging.subarray(ci * M15_C2D_DRAW_BYTES + 64, ci * M15_C2D_DRAW_BYTES + 96), ci * M15_C2D_FRAME_STRIDE);
           c2dParamsStaging.set(c2dDrawsStaging.subarray(ci * M15_C2D_DRAW_BYTES + 96, ci * M15_C2D_DRAW_BYTES + 352), ci * M15_C2D_PARAMS_STRIDE);
+          const ent = c2dShaderCache.get(`${u[0]}:${u[1]}`);
+          let quadByteOff = 0, quadCount = 0;
+          if (ent && ent.isQuad) {
+            const qOff = u[10], qCnt = u[11];
+            if (qCnt > 0 && qOff + qCnt * 64 <= c2dSrcStaging.byteLength) {
+              const qb = qCnt * 64;
+              growQuads(quadByteCursor + qb);
+              c2dQuadsStaging.set(c2dSrcStaging.subarray(qOff, qOff + qb), quadByteCursor);
+              quadByteOff = quadByteCursor; quadCount = qCnt; quadByteCursor += qb;
+            } else {
+              growQuads(quadByteCursor + 64);
+              const qf = new Float32Array(c2dQuadsStaging.buffer, c2dQuadsStaging.byteOffset + quadByteCursor, 16);
+              qf.set([f[12], f[13], f[14], f[15], 0, 0, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0]);
+              quadByteOff = quadByteCursor; quadCount = 1; quadByteCursor += 64;
+            }
+          }
           c2ds.push({
             idx: ci, slot: u[0], gen: u[1], srcTexSlot: u[2], depthTexSlot: u[3], targetRt, flags: u[5],
-            scX: i32[6], scY: i32[7], scW: i32[8], scH: i32[9],
+            scX: i32[6], scY: i32[7], scW: i32[8], scH: i32[9], quadByteOff, quadCount,
           });
         }
         vbC2d = ensureGpuBuf(vbC2d, c2dCount * 24 * 4, GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST).buf;
+        if (quadByteCursor > 0) {
+          vbC2dQuads = ensureGpuBuf(vbC2dQuads, quadByteCursor, GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST).buf;
+          device.queue.writeBuffer(vbC2dQuads, 0, c2dQuadsStaging, 0, quadByteCursor);
+        }
         const gf = ensureGpuBuf(ubC2dFrame, c2dCount * M15_C2D_FRAME_STRIDE, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
         ubC2dFrame = gf.buf;
         const gp = ensureGpuBuf(ubC2dParams, c2dCount * M15_C2D_PARAMS_STRIDE, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
@@ -2289,10 +2334,16 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
               });
               c2dBgCache.set(bgKey, c2Bg);
             }
-            pass.setVertexBuffer(0, vbC2d);
             pass.setPipeline(cPipe);
             pass.setBindGroup(0, c2Bg, [c2.idx * M15_C2D_FRAME_STRIDE, c2.idx * M15_C2D_PARAMS_STRIDE]);
-            pass.draw(6, 1, c2.idx * 6, 0);
+            if (c2.quadCount > 0) {
+              pass.setVertexBuffer(0, vbUnitQuad);
+              pass.setVertexBuffer(1, vbC2dQuads, c2.quadByteOff);
+              pass.draw(6, c2.quadCount, 0, 0);
+            } else {
+              pass.setVertexBuffer(0, vbC2d);
+              pass.draw(6, 1, c2.idx * 6, 0);
+            }
           }
         }
       };
@@ -2517,7 +2568,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
       rtCache.clear();
       vb3.destroy(); ib3.destroy(); tb3.destroy(); if (fallbackTangBuf) fallbackTangBuf.destroy(); instBuf.destroy(); ub3.destroy(); ubBones.destroy();
       vb2.destroy(); ib2.destroy(); ub2.destroy();
-      vbC2d.destroy(); ubC2dFrame.destroy(); ubC2dParams.destroy();
+      vbC2d.destroy(); vbUnitQuad.destroy(); vbC2dQuads.destroy(); ubC2dFrame.destroy(); ubC2dParams.destroy();
       c3dShaderCache.clear(); c3dTexBgCache.clear(); c3dShBgCache.clear();
       ubEnv.destroy(); ubEnvNoTex.destroy(); ubEnvC1.destroy(); ubEnvC3d.destroy(); ubExt3d.destroy();
       ubC3dScene.destroy(); ubC3dParams.destroy();

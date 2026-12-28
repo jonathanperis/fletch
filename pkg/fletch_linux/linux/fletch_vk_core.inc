@@ -193,6 +193,8 @@ typedef struct FletchVkShaderSlot {
     VkPipeline pipes_msaa_hdr[4];
     uint32_t gen;
     uint32_t alive;
+    uint8_t is_quad;
+    uint8_t pad_sh[3];
 } FletchVkShaderSlot;
 
 typedef struct FletchVkShader3DSlot {
@@ -270,6 +272,7 @@ typedef struct FletchVkDynPipe {
     VkDescriptorSetLayout vk_sh_dsl; \
     VkPipelineLayout vk_sh_layout; \
     VkShaderModule vk_sh_vs; \
+    VkShaderModule vk_sh_quad_vs; \
     FletchVkShaderSlot *vk_shaders; \
     size_t vk_sh_len; \
     size_t vk_sh_cap; \
@@ -3840,6 +3843,32 @@ static const char *const kFletchVkVsFsq =
     "    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
     "}\n";
 
+static const char *const kFletchVkShQuadVs =
+    "#version 450\n"
+    "layout(location=0) in vec4 a_qpos;\n"
+    "layout(location=1) in vec4 a_quv;\n"
+    "layout(location=2) in vec4 a_qcol;\n"
+    "layout(location=3) in vec4 a_qaux;\n"
+    "layout(set=0, binding=0, std140) uniform UFrame { vec2 resolution; float time; float dpr; vec2 pointer; float seed; float pad0; } _f_ubo;\n"
+    "layout(location=1) out vec2 _q_uv;\n"
+    "layout(location=2) out vec2 _q_size;\n"
+    "layout(location=3) out vec2 _q_atlas_uv;\n"
+    "layout(location=4) out vec4 _q_tint;\n"
+    "layout(location=5) out vec4 _q_aux;\n"
+    "void main() {\n"
+    "    vec2 corners[6] = vec2[6](vec2(0.0, 0.0), vec2(0.0, 1.0), vec2(1.0, 1.0), vec2(0.0, 0.0), vec2(1.0, 1.0), vec2(1.0, 0.0));\n"
+    "    vec2 p = corners[gl_VertexIndex % 6];\n"
+    "    vec2 vp = max(_f_ubo.resolution, vec2(1.0));\n"
+    "    vec2 px = a_qpos.xy + p * a_qpos.zw;\n"
+    "    vec2 ndc = vec2((px.x / vp.x) * 2.0 - 1.0, (px.y / vp.y) * 2.0 - 1.0);\n"
+    "    gl_Position = vec4(ndc, 0.0, 1.0);\n"
+    "    _q_uv = p;\n"
+    "    _q_size = a_qpos.zw;\n"
+    "    _q_atlas_uv = a_quv.xy + p * a_quv.zw;\n"
+    "    _q_tint = a_qcol;\n"
+    "    _q_aux = a_qaux;\n"
+    "}\n";
+
 static const char *const kFletchVkFsDepthResolve =
     "#version 450\n"
     "layout(set=0, binding=0) uniform sampler2DMS u_msaa_depth;\n"
@@ -3910,12 +3939,25 @@ static VkPipeline vk_create_depth_resolve_pipe(FLETCH_VK_WIN *win, VkShaderModul
     return pipe;
 }
 
-static VkPipeline vk_create_shader_pipe_rp(FLETCH_VK_WIN *win, VkShaderModule fs, uint32_t blend_mode, VkSampleCountFlagBits samples, VkRenderPass rp) {
+static VkPipeline vk_create_shader_pipe_rp_ex(FLETCH_VK_WIN *win, VkShaderModule fs, uint32_t blend_mode, VkSampleCountFlagBits samples, VkRenderPass rp, int is_quad) {
     VkPipelineShaderStageCreateInfo stages[2] = {
-        { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = win->vk_sh_vs, .pName = "main" },
+        { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = is_quad ? win->vk_sh_quad_vs : win->vk_sh_vs, .pName = "main" },
         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs, .pName = "main" },
     };
-    VkPipelineVertexInputStateCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+    VkVertexInputBindingDescription qbind = { .binding = 0u, .stride = 64u, .inputRate = VK_VERTEX_INPUT_RATE_INSTANCE };
+    VkVertexInputAttributeDescription qattrs[4] = {
+        { .location = 0u, .binding = 0u, .format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = 0u },
+        { .location = 1u, .binding = 0u, .format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = 16u },
+        { .location = 2u, .binding = 0u, .format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = 32u },
+        { .location = 3u, .binding = 0u, .format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = 48u },
+    };
+    VkPipelineVertexInputStateCreateInfo vi = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+        .vertexBindingDescriptionCount = is_quad ? 1u : 0u,
+        .pVertexBindingDescriptions = is_quad ? &qbind : NULL,
+        .vertexAttributeDescriptionCount = is_quad ? 4u : 0u,
+        .pVertexAttributeDescriptions = is_quad ? qattrs : NULL,
+    };
     VkPipelineInputAssemblyStateCreateInfo ia = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
         .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
@@ -3973,12 +4015,6 @@ static VkPipeline vk_create_shader_pipe_rp(FLETCH_VK_WIN *win, VkShaderModule fs
     (void)vkCreateGraphicsPipelines(win->vk_dev, win->vk_pipe_cache, 1u, &pci, NULL, &pipe);
     return pipe;
 }
-
-static VkPipeline vk_create_shader_pipe(FLETCH_VK_WIN *win, VkShaderModule fs, uint32_t blend_mode, int is_msaa) {
-    return vk_create_shader_pipe_rp(win, fs, blend_mode, is_msaa ? win->vk_msaa_max : VK_SAMPLE_COUNT_1_BIT, is_msaa ? win->vk_rp_msaa_load : win->vk_rp_load);
-}
-
-
 
 static void vk_destroy_renderer(FLETCH_VK_WIN *win) {
     if (win->vk_dev == VK_NULL_HANDLE) return;
@@ -4073,6 +4109,7 @@ static void vk_destroy_renderer(FLETCH_VK_WIN *win) {
     if (win->vk_depth_res_dsl != VK_NULL_HANDLE) { vkDestroyDescriptorSetLayout(win->vk_dev, win->vk_depth_res_dsl, NULL); win->vk_depth_res_dsl = VK_NULL_HANDLE; }
     if (win->vk_shaderc != NULL) { shaderc_compiler_release(win->vk_shaderc); win->vk_shaderc = NULL; }
     if (win->vk_sh_vs != VK_NULL_HANDLE) { vkDestroyShaderModule(win->vk_dev, win->vk_sh_vs, NULL); win->vk_sh_vs = VK_NULL_HANDLE; }
+    if (win->vk_sh_quad_vs != VK_NULL_HANDLE) { vkDestroyShaderModule(win->vk_dev, win->vk_sh_quad_vs, NULL); win->vk_sh_quad_vs = VK_NULL_HANDLE; }
     if (win->vk_sh_layout != VK_NULL_HANDLE) { vkDestroyPipelineLayout(win->vk_dev, win->vk_sh_layout, NULL); win->vk_sh_layout = VK_NULL_HANDLE; }
     if (win->vk_sh_dsl != VK_NULL_HANDLE) { vkDestroyDescriptorSetLayout(win->vk_dev, win->vk_sh_dsl, NULL); win->vk_sh_dsl = VK_NULL_HANDLE; }
     if (win->vk_rt != NULL) {
@@ -4503,10 +4540,11 @@ static int vk_init_renderer(FLETCH_VK_WIN *win, VkPhysicalDevice phys, uint32_t 
     VkShaderModule fs3 = vk_compile_glsl(win, win->vk_shaderc, kFletchVkFs3D, shaderc_glsl_fragment_shader);
     VkShaderModule fssky = vk_compile_glsl(win, win->vk_shaderc, kFletchVkFsSkybox, shaderc_glsl_fragment_shader);
     win->vk_sh_vs = vk_compile_glsl(win, win->vk_shaderc, kFletchVkVsFsq, shaderc_glsl_vertex_shader);
+    win->vk_sh_quad_vs = vk_compile_glsl(win, win->vk_shaderc, kFletchVkShQuadVs, shaderc_glsl_vertex_shader);
     if (vs2 == VK_NULL_HANDLE || vs3 == VK_NULL_HANDLE || vs3i == VK_NULL_HANDLE ||
         vssh == VK_NULL_HANDLE || vsshi == VK_NULL_HANDLE || vssky == VK_NULL_HANDLE ||
         fs == VK_NULL_HANDLE || fs3 == VK_NULL_HANDLE || fssky == VK_NULL_HANDLE ||
-        win->vk_sh_vs == VK_NULL_HANDLE) {
+        win->vk_sh_vs == VK_NULL_HANDLE || win->vk_sh_quad_vs == VK_NULL_HANDLE) {
         if (vs2 != VK_NULL_HANDLE) vkDestroyShaderModule(win->vk_dev, vs2, NULL);
         if (vs3 != VK_NULL_HANDLE) vkDestroyShaderModule(win->vk_dev, vs3, NULL);
         if (vs3i != VK_NULL_HANDLE) vkDestroyShaderModule(win->vk_dev, vs3i, NULL);
@@ -4690,7 +4728,7 @@ static int vk_init_renderer(FLETCH_VK_WIN *win, VkPhysicalDevice phys, uint32_t 
     win->vk_bound_shadow_view = win->vk_dummy_shadow_view;
 
     VkDescriptorSetLayoutBinding sh_bindings[5] = {
-        { .binding = 0u, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1u, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
+        { .binding = 0u, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1u, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT },
         { .binding = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1u, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
         { .binding = 2u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1u, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
         { .binding = 3u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1u, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
@@ -8157,6 +8195,7 @@ uint64_t FLETCH_VK_FN(shader_create)(uint64_t handle, const uint8_t *glsl_src, s
         win->vk_shaderc = shaderc_compiler_initialize();
     }
     if (win->vk_shaderc == NULL) { free(zsrc); return 0u; }
+    int is_quad = (strstr(zsrc, "in vec2 _q_uv;") != NULL) ? 1 : 0;
     VkShaderModule fs = vk_compile_glsl(win, win->vk_shaderc, zsrc, shaderc_glsl_fragment_shader);
     free(zsrc);
     if (fs == VK_NULL_HANDLE) return 0u;
@@ -8176,20 +8215,21 @@ uint64_t FLETCH_VK_FN(shader_create)(uint64_t handle, const uint8_t *glsl_src, s
         win->vk_shaders[slot].gen = 1u;
     }
     FletchVkShaderSlot *ss = &win->vk_shaders[slot];
+    ss->is_quad = (uint8_t)is_quad;
     int ok = 1;
     for (uint32_t b = 0u; b < 4u; b++) {
-        ss->pipes[b] = vk_create_shader_pipe(win, fs, b, 0);
+        ss->pipes[b] = vk_create_shader_pipe_rp_ex(win, fs, b, VK_SAMPLE_COUNT_1_BIT, win->vk_rp_load, is_quad);
         if (ss->pipes[b] == VK_NULL_HANDLE) ok = 0;
         if (win->vk_rp_msaa_load != VK_NULL_HANDLE) {
-            ss->pipes_msaa[b] = vk_create_shader_pipe(win, fs, b, 1);
+            ss->pipes_msaa[b] = vk_create_shader_pipe_rp_ex(win, fs, b, win->vk_msaa_max, win->vk_rp_msaa_load, is_quad);
             if (ss->pipes_msaa[b] == VK_NULL_HANDLE) ok = 0;
         }
         if (win->vk_rp_hdr_load != VK_NULL_HANDLE) {
-            ss->pipes_hdr[b] = vk_create_shader_pipe_rp(win, fs, b, VK_SAMPLE_COUNT_1_BIT, win->vk_rp_hdr_load);
+            ss->pipes_hdr[b] = vk_create_shader_pipe_rp_ex(win, fs, b, VK_SAMPLE_COUNT_1_BIT, win->vk_rp_hdr_load, is_quad);
             if (ss->pipes_hdr[b] == VK_NULL_HANDLE) ok = 0;
         }
         if (win->vk_rp_hdr_msaa_load != VK_NULL_HANDLE) {
-            ss->pipes_msaa_hdr[b] = vk_create_shader_pipe_rp(win, fs, b, win->vk_msaa_max, win->vk_rp_hdr_msaa_load);
+            ss->pipes_msaa_hdr[b] = vk_create_shader_pipe_rp_ex(win, fs, b, win->vk_msaa_max, win->vk_rp_hdr_msaa_load, is_quad);
             if (ss->pipes_msaa_hdr[b] == VK_NULL_HANDLE) ok = 0;
         }
     }
@@ -8245,6 +8285,170 @@ int32_t FLETCH_VK_FN(shader_destroy)(uint64_t handle, uint32_t slot, uint32_t ge
 #endif
 }
 
+int32_t FLETCH_VK_FN(shader_draw_quads)(
+    uint64_t handle,
+    uint32_t slot,
+    uint32_t gen,
+    uint32_t tex_slot,
+    uint32_t tex_gen,
+    const uint8_t *frame_bytes,
+    size_t frame_len,
+    const uint8_t *params_bytes,
+    size_t params_len,
+    const float *quads_f32,
+    size_t quads_f32_len
+) {
+#if FLETCH_HAVE_VK_RENDER
+    if (handle == 0u || gen == 0u || frame_bytes == NULL || frame_len < 32u) return 0;
+    size_t quad_count = quads_f32_len / 16u;
+    if (quad_count == 0u || quads_f32 == NULL) return 1;
+    FLETCH_VK_WIN *win = (FLETCH_VK_WIN *)(uintptr_t)handle;
+    if (!win->vk_ready || slot >= win->vk_sh_len) return 0;
+    FletchVkShaderSlot *ss = &win->vk_shaders[slot];
+    if (!ss->alive || ss->gen != gen || !ss->is_quad) return 0;
+    if (!vk_flush_2d_internal(win)) return 0;
+
+    VkImage img = VK_NULL_HANDLE;
+    VkImageLayout *layout = NULL;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    uint32_t aw = 0u, ah = 0u;
+    int32_t *pend_clear = NULL;
+    uint8_t *clr = NULL;
+    vk_active_target(win, &img, &layout, &fb, &aw, &ah, &pend_clear, &clr);
+    if (fb == VK_NULL_HANDLE || aw == 0u || ah == 0u) return 0;
+
+    double scx = (win->vk_rt_depth == 0 && win->width > 0u) ? ((double)aw / (double)win->width) : 1.0;
+    double scy = (win->vk_rt_depth == 0 && win->height > 0u) ? ((double)ah / (double)win->height) : 1.0;
+    int64_t x0 = 0, y0 = 0, x1 = (int64_t)aw, y1 = (int64_t)ah;
+    if (win->scissor_enabled) {
+        int64_t sx0 = (int64_t)floor((double)win->scissor_x * scx);
+        int64_t sy0 = (int64_t)floor((double)win->scissor_y * scy);
+        int64_t sx1 = (int64_t)ceil(((double)win->scissor_x + (double)win->scissor_w) * scx);
+        int64_t sy1 = (int64_t)ceil(((double)win->scissor_y + (double)win->scissor_h) * scy);
+        if (sx0 > x0) x0 = sx0;
+        if (sy0 > y0) y0 = sy0;
+        if (sx1 < x1) x1 = sx1;
+        if (sy1 < y1) y1 = sy1;
+    }
+    if (x1 <= x0 || y1 <= y0) return 1;
+    VkRect2D sc = { .offset = { .x = (int32_t)x0, .y = (int32_t)y0 }, .extent = { .width = (uint32_t)(x1 - x0), .height = (uint32_t)(y1 - y0) } };
+
+    VkImageView src_view = win->vk_white.view;
+    VkSampler src_samp = win->vk_samplers[0];
+    FletchVkTexSlot *ts_slot = NULL;
+    if (tex_gen != 0u && tex_slot < win->vk_tex_len) {
+        FletchVkTexSlot *cand = &win->vk_tex[tex_slot];
+        if (cand->alive && cand->gen == tex_gen && cand->view != VK_NULL_HANDLE && cand->image != img && !vk_is_active_rt_tex(win, tex_slot, tex_gen)) {
+            src_view = cand->view;
+            src_samp = vk_tex_sampler(win, cand);
+            ts_slot = cand;
+        }
+    }
+    VkImageView sh_bv = (win->vk_bound_shadow_view != VK_NULL_HANDLE) ? win->vk_bound_shadow_view : win->vk_dummy_shadow_view;
+
+    size_t quad_bytes = quad_count * 64u;
+    VkBuffer frame_buf = VK_NULL_HANDLE, params_buf = VK_NULL_HANDLE, quad_buf = VK_NULL_HANDLE;
+    VkDeviceSize frame_off = 0u, params_off = 0u, quad_off = 0u;
+    void *frame_ptr = NULL, *params_ptr = NULL, *quad_ptr = NULL;
+    if (!vk_arena_alloc(win, 32u, win->vk_ubo_align, &frame_buf, &frame_off, &frame_ptr) ||
+        !vk_arena_alloc(win, 4096u, win->vk_ubo_align, &params_buf, &params_off, &params_ptr) ||
+        !vk_arena_alloc(win, (VkDeviceSize)quad_bytes, 16u, &quad_buf, &quad_off, &quad_ptr)) return 0;
+    uint8_t frame_copy[32];
+    memcpy(frame_copy, frame_bytes, 32u);
+    if (!FLETCH_VK_IS_ANDROID && win->vk_rt_depth == 0) {
+        float res_wh[2] = { (float)aw, (float)ah };
+        memcpy(frame_copy, res_wh, sizeof(res_wh));
+    }
+    memcpy(frame_ptr, frame_copy, 32u);
+    size_t copy_n = (params_bytes != NULL && params_len > 0u) ? (params_len < 4096u ? params_len : 4096u) : 0u;
+    memset(params_ptr, 0, 4096u);
+    if (copy_n > 0u) memcpy(params_ptr, params_bytes, copy_n);
+    if (scx != 1.0 || scy != 1.0) {
+        float *qd = (float *)quad_ptr;
+        float fx = (float)scx;
+        float fy = (float)scy;
+        for (size_t qi = 0u; qi < quad_count; qi++) {
+            size_t b = qi * 16u;
+            memcpy(qd + b, quads_f32 + b, 64u);
+            qd[b + 0u] *= fx;
+            qd[b + 1u] *= fy;
+            qd[b + 2u] *= fx;
+            qd[b + 3u] *= fy;
+        }
+    } else {
+        memcpy(quad_ptr, quads_f32, quad_bytes);
+    }
+
+    VkDescriptorSet sh_ds = VK_NULL_HANDLE;
+    if (!vk_alloc_frame_desc(win, win->vk_sh_dsl, &sh_ds)) return 0;
+    VkDescriptorBufferInfo fbi = { .buffer = frame_buf, .offset = frame_off, .range = 32u };
+    VkDescriptorBufferInfo pbi = { .buffer = params_buf, .offset = params_off, .range = 4096u };
+    VkDescriptorImageInfo sii = { .sampler = src_samp, .imageView = src_view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkDescriptorImageInfo dii = { .sampler = win->vk_shadow_sampler, .imageView = win->vk_dummy_shadow_view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkDescriptorImageInfo sh_ii = { .sampler = win->vk_shadow_sampler, .imageView = sh_bv, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkWriteDescriptorSet ws[5] = {
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sh_ds, .dstBinding = 0u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &fbi },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sh_ds, .dstBinding = 1u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &pbi },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sh_ds, .dstBinding = 2u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &sii },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sh_ds, .dstBinding = 3u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &dii },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sh_ds, .dstBinding = 4u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &sh_ii },
+    };
+    vkUpdateDescriptorSets(win->vk_dev, 5u, ws, 0u, NULL);
+
+    VkCommandBuffer cb = vk_ensure_frame_cb(win);
+    if (cb == VK_NULL_HANDLE) return 0;
+    if (ts_slot != NULL && ts_slot->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        vk_transition_image(cb, ts_slot->image, ts_slot->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        ts_slot->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+    int is_hdr = vk_active_is_hdr(win);
+    int do_clear = (*pend_clear || *layout == VK_IMAGE_LAYOUT_UNDEFINED);
+    if (!do_clear) vk_transition_image(cb, img, *layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    vk_prepare_active_rt_depth(win, cb, do_clear);
+    VkClearValue clears[2];
+    clears[0].color.float32[0] = (float)clr[0] / 255.0f;
+    clears[0].color.float32[1] = (float)clr[1] / 255.0f;
+    clears[0].color.float32[2] = (float)clr[2] / 255.0f;
+    clears[0].color.float32[3] = (float)clr[3] / 255.0f;
+    clears[1].depthStencil.depth = 1.0f;
+    clears[1].depthStencil.stencil = 0u;
+    uint32_t bm = win->blend_mode < 4u ? win->blend_mode : 0u;
+    VkPipeline pipe_ms = is_hdr ? ss->pipes_msaa_hdr[bm] : ss->pipes_msaa[bm];
+    VkPipeline pipe_1x = is_hdr ? ss->pipes_hdr[bm] : ss->pipes[bm];
+    int is_msaa = (vk_active_msaa(win) > 1u && pipe_ms != VK_NULL_HANDLE);
+    VkRenderPass sh_rp = vk_active_rp(win, do_clear, is_msaa, is_hdr);
+    VkRenderPassBeginInfo rpbi = {
+        .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+        .renderPass = sh_rp,
+        .framebuffer = fb,
+        .renderArea = { .offset = { 0, 0 }, .extent = { aw, ah } },
+        .clearValueCount = do_clear ? 2u : 0u,
+        .pClearValues = do_clear ? clears : NULL,
+    };
+    vkCmdBeginRenderPass(cb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, is_msaa ? pipe_ms : pipe_1x);
+    VkViewport vp = { .x = 0.0f, .y = 0.0f, .width = (float)aw, .height = (float)ah, .minDepth = 0.0f, .maxDepth = 1.0f };
+    vkCmdSetViewport(cb, 0u, 1u, &vp);
+    vkCmdSetScissor(cb, 0u, 1u, &sc);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, win->vk_sh_layout, 0u, 1u, &sh_ds, 0u, NULL);
+    VkBuffer qbufs[1] = { quad_buf };
+    VkDeviceSize qoffs[1] = { quad_off };
+    vkCmdBindVertexBuffers(cb, 0u, 1u, qbufs, qoffs);
+    vkCmdDraw(cb, 6u, (uint32_t)quad_count, 0u, 0u);
+    vkCmdEndRenderPass(cb);
+    *layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    *pend_clear = 0;
+    vk_mark_active_rt_depth_attached(win);
+    win->vk_frame_has_cmds = 1;
+    return 1;
+#else
+    (void)handle; (void)slot; (void)gen; (void)tex_slot; (void)tex_gen;
+    (void)frame_bytes; (void)frame_len; (void)params_bytes; (void)params_len;
+    (void)quads_f32; (void)quads_f32_len;
+    return 0;
+#endif
+}
+
 int32_t FLETCH_VK_FN(shader_draw_tex_depth)(
     uint64_t handle,
     uint32_t slot,
@@ -8269,6 +8473,23 @@ int32_t FLETCH_VK_FN(shader_draw_tex_depth)(
     if (!win->vk_ready || slot >= win->vk_sh_len) return 0;
     FletchVkShaderSlot *ss = &win->vk_shaders[slot];
     if (!ss->alive || ss->gen != gen) return 0;
+    if (ss->is_quad && depth_gen == 0u) {
+        float fw = 0.0f, fh = 0.0f;
+        memcpy(&fw, frame_bytes, sizeof(float));
+        memcpy(&fh, frame_bytes + 4u, sizeof(float));
+        float qx = has_dst ? dst_x : 0.0f;
+        float qy = has_dst ? dst_y : 0.0f;
+        float qw = has_dst ? dst_w : fw;
+        float qh = has_dst ? dst_h : fh;
+        if (!isfinite(qx) || !isfinite(qy) || !isfinite(qw) || !isfinite(qh) || qw <= 0.0f || qh <= 0.0f) return 1;
+        float single_quad[16] = {
+            qx, qy, qw, qh,
+            0.0f, 0.0f, 1.0f, 1.0f,
+            1.0f, 1.0f, 1.0f, 1.0f,
+            0.0f, 0.0f, 0.0f, 0.0f,
+        };
+        return FLETCH_VK_FN(shader_draw_quads)(handle, slot, gen, tex_slot, tex_gen, frame_bytes, frame_len, params_bytes, params_len, single_quad, 16u);
+    }
     if (!vk_flush_2d_internal(win)) return 0;
 
     VkImage img = VK_NULL_HANDLE;

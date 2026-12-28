@@ -772,6 +772,36 @@ void main() {
   v_ndc = a_pos;
 }`;
 
+const GLSL_M15_VS_C2D_QUAD = `#version 300 es
+precision highp float;
+layout(location=0) in vec2 a_p;
+layout(location=1) in vec4 a_qpos;
+layout(location=2) in vec4 a_quv;
+layout(location=3) in vec4 a_qcol;
+layout(location=4) in vec4 a_qaux;
+uniform float u_flip_y;
+uniform vec2 u_res;
+out vec2 v_uv;
+out vec2 v_ndc;
+out vec2 _q_uv;
+out vec2 _q_size;
+out vec2 _q_atlas_uv;
+out vec4 _q_tint;
+out vec4 _q_aux;
+void main() {
+  vec2 vp = max(u_res, vec2(1.0));
+  vec2 px = a_qpos.xy + a_p * a_qpos.zw;
+  vec2 ndc = vec2((px.x / vp.x) * 2.0 - 1.0, 1.0 - (px.y / vp.y) * 2.0);
+  gl_Position = vec4(ndc.x, ndc.y * u_flip_y, 0.0, 1.0);
+  v_uv = a_p;
+  v_ndc = ndc;
+  _q_uv = a_p;
+  _q_size = a_qpos.zw;
+  _q_atlas_uv = a_quv.xy + a_p * a_quv.zw;
+  _q_tint = a_qcol;
+  _q_aux = a_qaux;
+}`;
+
 const GLSL_M15_VS_2D = `#version 300 es
 precision highp float;
 layout(location=0) in vec2 a_pos;
@@ -1231,6 +1261,22 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
   gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 16, 0);
   gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8);
   gl.bindVertexArray(null);
+  const vaoC2dQuad = gl.createVertexArray();
+  const vbUnitQuadGl = gl.createBuffer();
+  const vbC2dQuadsGl = gl.createBuffer();
+  let vbC2dQuadsGlCap = 8 * 64;
+  gl.bindVertexArray(vaoC2dQuad);
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbUnitQuadGl);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 0, 1, 1, 1, 0, 0, 1, 1, 1, 0]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0); gl.vertexAttribDivisor(0, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbC2dQuadsGl);
+  gl.bufferData(gl.ARRAY_BUFFER, vbC2dQuadsGlCap, gl.DYNAMIC_DRAW);
+  for (let qi = 0; qi < 4; qi++) {
+    gl.enableVertexAttribArray(1 + qi);
+    gl.vertexAttribPointer(1 + qi, 4, gl.FLOAT, false, 64, qi * 16);
+    gl.vertexAttribDivisor(1 + qi, 1);
+  }
+  gl.bindVertexArray(null);
   const ubC2dFrame = gl.createBuffer();
   const ubC2dParams = gl.createBuffer();
   let ubC2dFrameCap = 8 * uboAlign;
@@ -1520,7 +1566,9 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
   let c3dDrawsStaging = new Uint8Array(0);
   const c2dProgCache = new Map();
   let c2dDrawsStaging = new Uint8Array(0);
+  let c2dSrcStaging = new Uint8Array(0);
   let c2dVStaging = new Float32Array(8 * 24);
+  let c2dQuadsStaging = new Uint8Array(8 * 64);
   let c2dFrameStaging = new Uint8Array(8 * uboAlign);
   let c2dParamsStaging = new Uint8Array(8 * uboAlign);
   const texCache = new Map();
@@ -1651,14 +1699,17 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
         if (!c2dProgCache.has(skey)) {
           if (d.glslLen > 0 && d.glslOff + d.glslLen <= src.byteLength) {
             const fs = c3dDecoder.decode(src.subarray(d.glslOff, d.glslOff + d.glslLen));
-            const prog = compileGlProgram(gl, GLSL_M15_VS_C2D, fs);
+            const isQuad = (d.flags & 8) !== 0;
+            const prog = compileGlProgram(gl, isQuad ? GLSL_M15_VS_C2D_QUAD : GLSL_M15_VS_C2D, fs);
             const fIdx = gl.getUniformBlockIndex(prog, "UFrame");
             if (fIdx !== gl.INVALID_INDEX) gl.uniformBlockBinding(prog, fIdx, 0);
             const pIdx = gl.getUniformBlockIndex(prog, "UParams");
             if (pIdx !== gl.INVALID_INDEX) gl.uniformBlockBinding(prog, pIdx, 1);
             c2dProgCache.set(skey, {
               prog,
+              isQuad,
               flip: gl.getUniformLocation(prog, "u_flip_y"),
+              res: gl.getUniformLocation(prog, "u_res"),
               srcTex: gl.getUniformLocation(prog, "_src_tex"),
               depthTex: gl.getUniformLocation(prog, "_depth_tex"),
               shadowTex: gl.getUniformLocation(prog, "_shadow_tex"),
@@ -1673,6 +1724,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
         c2dProgCache.delete(skey);
       }
     }
+    c2dSrcStaging = src;
     c2dDrawsStaging = drawsBytes ? (drawsBytes instanceof Uint8Array ? drawsBytes : new Uint8Array(drawsBytes)) : new Uint8Array(0);
   };
 
@@ -1935,6 +1987,15 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
         if (c2dCount * 24 > c2dVStaging.length) c2dVStaging = new Float32Array(c2dCount * 24);
         if (c2dCount * uboAlign > c2dFrameStaging.length) c2dFrameStaging = new Uint8Array(c2dCount * uboAlign);
         if (c2dCount * uboAlign > c2dParamsStaging.length) c2dParamsStaging = new Uint8Array(c2dCount * uboAlign);
+        let quadByteCursor = 0;
+        const growQuadsGl = (needBytes) => {
+          if (needBytes <= c2dQuadsStaging.byteLength) return;
+          let nc = Math.max(512, c2dQuadsStaging.byteLength);
+          while (nc < needBytes) nc *= 2;
+          const next = new Uint8Array(nc);
+          next.set(c2dQuadsStaging.subarray(0, quadByteCursor));
+          c2dQuadsStaging = next;
+        };
         for (let ci = 0; ci < c2dCount; ci++) {
           const base = c2dDrawsStaging.byteOffset + ci * M15_C2D_DRAW_BYTES;
           const u = new Uint32Array(c2dDrawsStaging.buffer, base, 16);
@@ -1954,13 +2015,34 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
           c2dVStaging.set([nx0, ny0, 0, 0, nx0, ny1, 0, 1, nx1, ny1, 1, 1, nx0, ny0, 0, 0, nx1, ny1, 1, 1, nx1, ny0, 1, 0], ci * 24);
           c2dFrameStaging.set(c2dDrawsStaging.subarray(ci * M15_C2D_DRAW_BYTES + 64, ci * M15_C2D_DRAW_BYTES + 96), ci * uboAlign);
           c2dParamsStaging.set(c2dDrawsStaging.subarray(ci * M15_C2D_DRAW_BYTES + 96, ci * M15_C2D_DRAW_BYTES + 352), ci * uboAlign);
+          const cEnt = c2dProgCache.get(`${u[0]}:${u[1]}`);
+          let quadByteOff = 0, quadCount = 0;
+          if (cEnt && cEnt.isQuad) {
+            const qOff = u[10], qCnt = u[11];
+            if (qCnt > 0 && qOff + qCnt * 64 <= c2dSrcStaging.byteLength) {
+              const qb = qCnt * 64;
+              growQuadsGl(quadByteCursor + qb);
+              c2dQuadsStaging.set(c2dSrcStaging.subarray(qOff, qOff + qb), quadByteCursor);
+              quadByteOff = quadByteCursor; quadCount = qCnt; quadByteCursor += qb;
+            } else {
+              growQuadsGl(quadByteCursor + 64);
+              const qf = new Float32Array(c2dQuadsStaging.buffer, c2dQuadsStaging.byteOffset + quadByteCursor, 16);
+              qf.set([f[12], f[13], f[14], f[15], 0, 0, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0]);
+              quadByteOff = quadByteCursor; quadCount = 1; quadByteCursor += 64;
+            }
+          }
           c2ds.push({
             idx: ci, slot: u[0], gen: u[1], srcTexSlot: u[2], depthTexSlot: u[3], targetRt, flags: u[5],
-            scX: i32[6], scY: i32[7], scW: i32[8], scH: i32[9],
+            scX: i32[6], scY: i32[7], scW: i32[8], scH: i32[9], quadByteOff, quadCount,
           });
         }
         gl.bindBuffer(gl.ARRAY_BUFFER, vbC2d);
         gl.bufferData(gl.ARRAY_BUFFER, c2dVStaging.subarray(0, c2dCount * 24), gl.DYNAMIC_DRAW);
+        if (quadByteCursor > 0) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, vbC2dQuadsGl);
+          vbC2dQuadsGlCap = ensureGlCap(vbC2dQuadsGl, gl.ARRAY_BUFFER, vbC2dQuadsGlCap, quadByteCursor);
+          gl.bufferSubData(gl.ARRAY_BUFFER, 0, c2dQuadsStaging.subarray(0, quadByteCursor));
+        }
         gl.bindBuffer(gl.UNIFORM_BUFFER, ubC2dFrame);
         ubC2dFrameCap = ensureGlCap(ubC2dFrame, gl.UNIFORM_BUFFER, ubC2dFrameCap, c2dCount * uboAlign);
         gl.bufferSubData(gl.UNIFORM_BUFFER, 0, c2dFrameStaging.subarray(0, c2dCount * uboAlign));
@@ -2475,8 +2557,18 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
             gl.bindTexture(gl.TEXTURE_2D, st);
             gl.bindBufferRange(gl.UNIFORM_BUFFER, 0, ubC2dFrame, c2.idx * uboAlign, 32);
             gl.bindBufferRange(gl.UNIFORM_BUFFER, 1, ubC2dParams, c2.idx * uboAlign, 256);
-            gl.bindVertexArray(vaoC2d);
-            gl.drawArrays(gl.TRIANGLES, c2.idx * 6, 6);
+            if (cEnt.isQuad && c2.quadCount > 0) {
+              if (cEnt.res) gl.uniform2f(cEnt.res, vpW, vpH);
+              gl.bindVertexArray(vaoC2dQuad);
+              gl.bindBuffer(gl.ARRAY_BUFFER, vbC2dQuadsGl);
+              for (let qi = 0; qi < 4; qi++) {
+                gl.vertexAttribPointer(1 + qi, 4, gl.FLOAT, false, 64, c2.quadByteOff + qi * 16);
+              }
+              gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, c2.quadCount);
+            } else {
+              gl.bindVertexArray(vaoC2d);
+              gl.drawArrays(gl.TRIANGLES, c2.idx * 6, 6);
+            }
             gl.bindSampler(0, null);
             gl.disable(gl.SCISSOR_TEST);
           }
@@ -2738,9 +2830,9 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
       gl.deleteProgram(progSky); gl.deleteProgram(prog2); gl.deleteProgram(progPfx);
       gl.deleteBuffer(vb3); gl.deleteBuffer(tb3); gl.deleteBuffer(ib3); gl.deleteBuffer(instBuf);
       gl.deleteBuffer(vb2); gl.deleteBuffer(ib2); gl.deleteBuffer(vbPfx);
-      gl.deleteBuffer(vbC2d); gl.deleteBuffer(ubC2dFrame); gl.deleteBuffer(ubC2dParams); gl.deleteBuffer(glBonesUbo);
+      gl.deleteBuffer(vbC2d); gl.deleteBuffer(vbUnitQuadGl); gl.deleteBuffer(vbC2dQuadsGl); gl.deleteBuffer(ubC2dFrame); gl.deleteBuffer(ubC2dParams); gl.deleteBuffer(glBonesUbo);
       gl.deleteVertexArray(vao3); gl.deleteVertexArray(vao3Inst); gl.deleteVertexArray(vaoSky);
-      gl.deleteVertexArray(vao2); gl.deleteVertexArray(vaoPfx); gl.deleteVertexArray(vaoC2d);
+      gl.deleteVertexArray(vao2); gl.deleteVertexArray(vaoPfx); gl.deleteVertexArray(vaoC2d); gl.deleteVertexArray(vaoC2dQuad);
       if (shadowFbo) gl.deleteFramebuffer(shadowFbo);
       if (shadowTex) gl.deleteTexture(shadowTex);
       for (const smp of glSamplers) gl.deleteSampler(smp);
