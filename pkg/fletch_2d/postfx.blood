@@ -19,6 +19,7 @@ pub enum PostFxKind {
     VolumetricMist
     CasSharpen
     Ssr
+    Fxaa
 }
 
 /// Parameters for a single fullscreen or regional post-FX pass.
@@ -237,6 +238,23 @@ pub fn PostFxPass.ssr(intensity: f32, max_distance_px: f32, thickness: f32, edge
     }
 }
 
+/// Simplified single-step perceptual-luma FXAA edge antialiasing pass (no edge-endpoint span search; expects sRGB/display-encoded color).
+pub fn PostFxPass.fxaa(edge_threshold: f32, subpixel_quality: f32) -> PostFxPass {
+    PostFxPass {
+        kind: .Fxaa,
+        p0: std.f32.clamp(edge_threshold, 0.0312f32, 0.5f32),
+        p1: std.f32.clamp(subpixel_quality, 0.0f32, 1.0f32),
+        p2: 0.0312f32,
+        p3: 1.0f32,
+        tint: fletch_core.WHITE,
+    }
+}
+
+/// Default balanced single-step perceptual-luma FXAA pass (`edge_threshold = 0.125`, `subpixel_quality = 0.75`).
+pub fn PostFxPass.fxaa_default() -> PostFxPass {
+    PostFxPass.fxaa(0.125f32, 0.75f32)
+}
+
 /// Multi-mip Dual-Kawase HDR bloom pyramid allocating `1..5` half-resolution `RGBA16F` targets.
 pub struct DualKawaseBloomChain {
     pub mips: Vec<fletch_core.RenderTextureId>
@@ -331,7 +349,7 @@ pub fn DualKawaseBloomChain.composite(
     end_blend_mode()
 }
 
-/// Stable integer index `0..14` used by backend lazy shader caches.
+/// Stable integer index `0..15` used by backend lazy shader caches.
 pub fn PostFxKind.code(k: PostFxKind) -> u32 {
     match k {
         .Passthrough => 0u32,
@@ -349,10 +367,11 @@ pub fn PostFxKind.code(k: PostFxKind) -> u32 {
         .VolumetricMist => 12u32,
         .CasSharpen => 13u32,
         .Ssr => 14u32,
+        .Fxaa => 15u32,
     }
 }
 
-pub const POSTFX_KIND_COUNT: u64 = 15u64
+pub const POSTFX_KIND_COUNT: u64 = 16u64
 
 pub fn postfx_kind_from_code(code: u32) -> PostFxKind {
     match code {
@@ -370,6 +389,7 @@ pub fn postfx_kind_from_code(code: u32) -> PostFxKind {
         12u32 => .VolumetricMist,
         13u32 => .CasSharpen,
         14u32 => .Ssr,
+        15u32 => .Fxaa,
         _ => .Passthrough,
     }
 }
@@ -702,6 +722,60 @@ pub fn postfx_wgsl_source(kind: PostFxKind) -> str {
       out.push("  return vec4f(rgb, c0.a);\n")
       out.push("}\n")
     }
+        .Fxaa => {
+            out.push("fn fxaa_luma(c: vec3f) -> f32 {\n")
+            out.push("  return c.r * 0.299 + c.g * 0.587 + c.b * 0.114;\n")
+            out.push("}\n")
+            out.push("fn shade(uv: vec2f, px: vec2f) -> vec4f {\n")
+            out.push("  let k = px.x * 0.0;\n")
+            out.push("  let tx = 1.0 / max(frame.resolution.x, 1.0);\n")
+            out.push("  let ty = 1.0 / max(frame.resolution.y, 1.0);\n")
+            out.push("  let cM = sample_tex(uv);\n")
+            out.push("  let cN = sample_tex(uv + vec2f(0.0, -ty)).rgb;\n")
+            out.push("  let cS = sample_tex(uv + vec2f(0.0, ty)).rgb;\n")
+            out.push("  let cW = sample_tex(uv + vec2f(-tx, 0.0)).rgb;\n")
+            out.push("  let cE = sample_tex(uv + vec2f(tx, 0.0)).rgb;\n")
+            out.push("  let lM = fxaa_luma(cM.rgb);\n")
+            out.push("  let lN = fxaa_luma(cN);\n")
+            out.push("  let lS = fxaa_luma(cS);\n")
+            out.push("  let lW = fxaa_luma(cW);\n")
+            out.push("  let lE = fxaa_luma(cE);\n")
+            out.push("  let lMin = min(lM, min(min(lN, lS), min(lW, lE)));\n")
+            out.push("  let lMax = max(lM, max(max(lN, lS), max(lW, lE)));\n")
+            out.push("  let range = lMax - lMin;\n")
+            out.push("  let thr = max(params.p2, lMax * params.p0);\n")
+            out.push("  if (range < thr || params.p3 <= 0.0) {\n")
+            out.push("    return vec4f(clamp(cM.rgb * params.tint + vec3f(k), vec3f(0.0), vec3f(1.0)), cM.a);\n")
+            out.push("  }\n")
+            out.push("  let lNW = fxaa_luma(sample_tex(uv + vec2f(-tx, -ty)).rgb);\n")
+            out.push("  let lNE = fxaa_luma(sample_tex(uv + vec2f(tx, -ty)).rgb);\n")
+            out.push("  let lSW = fxaa_luma(sample_tex(uv + vec2f(-tx, ty)).rgb);\n")
+            out.push("  let lSE = fxaa_luma(sample_tex(uv + vec2f(tx, ty)).rgb);\n")
+            out.push("  let edgeH = abs(lNW - 2.0 * lW + lSW) + 2.0 * abs(lN - 2.0 * lM + lS) + abs(lNE - 2.0 * lE + lSE);\n")
+            out.push("  let edgeV = abs(lNW - 2.0 * lN + lNE) + 2.0 * abs(lW - 2.0 * lM + lE) + abs(lSW - 2.0 * lS + lSE);\n")
+            out.push("  let isH = edgeH >= edgeV;\n")
+            out.push("  let l1 = select(lW, lN, isH);\n")
+            out.push("  let l2 = select(lE, lS, isH);\n")
+            out.push("  let g1 = abs(l1 - lM);\n")
+            out.push("  let g2 = abs(l2 - lM);\n")
+            out.push("  let stepSign = select(-1.0, 1.0, g2 > g1);\n")
+            out.push("  let perp = select(vec2f(tx * stepSign, 0.0), vec2f(0.0, ty * stepSign), isH);\n")
+            out.push("  let tang = select(vec2f(0.0, ty), vec2f(tx, 0.0), isH);\n")
+            out.push("  let lAvg = (2.0 * (lN + lS + lW + lE) + (lNW + lNE + lSW + lSE)) / 12.0;\n")
+            out.push("  let subBase = clamp(abs(lAvg - lM) / max(range, 0.0001), 0.0, 1.0);\n")
+            out.push("  let subSm = subBase * subBase * (3.0 - 2.0 * subBase);\n")
+            out.push("  let subBlend = subSm * subSm * clamp(params.p1, 0.0, 1.0);\n")
+            out.push("  let cEdge = sample_tex(uv + perp * 0.5).rgb;\n")
+            out.push("  let cA = sample_tex(uv + perp * 0.5 - tang).rgb;\n")
+            out.push("  let cB = sample_tex(uv + perp * 0.5 + tang).rgb;\n")
+            out.push("  let eMix = cEdge * 0.5 + (cA + cB) * 0.25;\n")
+            out.push("  let gMax = max(g1, g2);\n")
+            out.push("  let edgeW = clamp(gMax / max(range, 0.0001) * 0.5, 0.0, 0.5);\n")
+            out.push("  let w = clamp(max(edgeW, subBlend) * params.p3, 0.0, 1.0);\n")
+            out.push("  let rgb = clamp(mix(cM.rgb, eMix, w) * params.tint + vec3f(k), vec3f(0.0), vec3f(1.0));\n")
+            out.push("  return vec4f(rgb, cM.a);\n")
+            out.push("}\n")
+        }
     }
     out
 }
@@ -1159,6 +1233,68 @@ pub fn apply_postfx_cpu_depth(
                         out_g = std.f32.clamp(c0.1 + (hc.1 * tg - c0.1) * hw, 0.0f32, 65504.0f32)
                         out_b = std.f32.clamp(c0.2 + (hc.2 * tb - c0.2) * hw, 0.0f32, 65504.0f32)
                         out_a = c0.3
+                    }
+                }
+                .Fxaa => {
+                    let tx = 1.0f32 / fw
+                    let ty = 1.0f32 / fh
+                    let c_m = postfx_sample_rgb(textures, tex, u, v)
+                    let c_n = postfx_sample_rgb(textures, tex, u, v - ty)
+                    let c_s = postfx_sample_rgb(textures, tex, u, v + ty)
+                    let c_w = postfx_sample_rgb(textures, tex, u - tx, v)
+                    let c_e = postfx_sample_rgb(textures, tex, u + tx, v)
+                    let l_m = luma_rgb(c_m.0, c_m.1, c_m.2)
+                    let l_n = luma_rgb(c_n.0, c_n.1, c_n.2)
+                    let l_s = luma_rgb(c_s.0, c_s.1, c_s.2)
+                    let l_w = luma_rgb(c_w.0, c_w.1, c_w.2)
+                    let l_e = luma_rgb(c_e.0, c_e.1, c_e.2)
+                    let l_min = std.f32.min(l_m, std.f32.min(std.f32.min(l_n, l_s), std.f32.min(l_w, l_e)))
+                    let l_max = std.f32.max(l_m, std.f32.max(std.f32.max(l_n, l_s), std.f32.max(l_w, l_e)))
+                    let range = l_max - l_min
+                    let thr = std.f32.max(pass.p2, l_max * pass.p0)
+                    if range < thr || pass.p3 <= 0.0f32 {
+                        out_r = std.f32.clamp(c_m.0 * tr, 0.0f32, 1.0f32)
+                        out_g = std.f32.clamp(c_m.1 * tg, 0.0f32, 1.0f32)
+                        out_b = std.f32.clamp(c_m.2 * tb, 0.0f32, 1.0f32)
+                        out_a = c_m.3
+                    } else {
+                        let c_nw = postfx_sample_rgb(textures, tex, u - tx, v - ty)
+                        let c_ne = postfx_sample_rgb(textures, tex, u + tx, v - ty)
+                        let c_sw = postfx_sample_rgb(textures, tex, u - tx, v + ty)
+                        let c_se = postfx_sample_rgb(textures, tex, u + tx, v + ty)
+                        let l_nw = luma_rgb(c_nw.0, c_nw.1, c_nw.2)
+                        let l_ne = luma_rgb(c_ne.0, c_ne.1, c_ne.2)
+                        let l_sw = luma_rgb(c_sw.0, c_sw.1, c_sw.2)
+                        let l_se = luma_rgb(c_se.0, c_se.1, c_se.2)
+                        let edge_h = std.f32.abs(l_nw - 2.0f32 * l_w + l_sw) + 2.0f32 * std.f32.abs(l_n - 2.0f32 * l_m + l_s) + std.f32.abs(l_ne - 2.0f32 * l_e + l_se)
+                        let edge_v = std.f32.abs(l_nw - 2.0f32 * l_n + l_ne) + 2.0f32 * std.f32.abs(l_w - 2.0f32 * l_m + l_e) + std.f32.abs(l_sw - 2.0f32 * l_s + l_se)
+                        let is_h = edge_h >= edge_v
+                        let l1 = if is_h { l_n } else { l_w }
+                        let l2 = if is_h { l_s } else { l_e }
+                        let g1 = std.f32.abs(l1 - l_m)
+                        let g2 = std.f32.abs(l2 - l_m)
+                        let step_sign = if g2 > g1 { 1.0f32 } else { -1.0f32 }
+                        let px_u = if is_h { 0.0f32 } else { tx * step_sign }
+                        let px_v = if is_h { ty * step_sign } else { 0.0f32 }
+                        let tu = if is_h { tx } else { 0.0f32 }
+                        let tv = if is_h { 0.0f32 } else { ty }
+                        let l_avg = (2.0f32 * (l_n + l_s + l_w + l_e) + (l_nw + l_ne + l_sw + l_se)) / 12.0f32
+                        let sub_base = std.f32.clamp(std.f32.abs(l_avg - l_m) / std.f32.max(range, 0.0001f32), 0.0f32, 1.0f32)
+                        let sub_sm = sub_base * sub_base * (3.0f32 - 2.0f32 * sub_base)
+                        let sub_blend = sub_sm * sub_sm * std.f32.clamp(pass.p1, 0.0f32, 1.0f32)
+                        let c_edge = postfx_sample_rgb(textures, tex, u + px_u * 0.5f32, v + px_v * 0.5f32)
+                        let c_a = postfx_sample_rgb(textures, tex, u + px_u * 0.5f32 - tu, v + px_v * 0.5f32 - tv)
+                        let c_b = postfx_sample_rgb(textures, tex, u + px_u * 0.5f32 + tu, v + px_v * 0.5f32 + tv)
+                        let em_r = c_edge.0 * 0.5f32 + (c_a.0 + c_b.0) * 0.25f32
+                        let em_g = c_edge.1 * 0.5f32 + (c_a.1 + c_b.1) * 0.25f32
+                        let em_b = c_edge.2 * 0.5f32 + (c_a.2 + c_b.2) * 0.25f32
+                        let g_max = std.f32.max(g1, g2)
+                        let edge_w = std.f32.clamp(g_max / std.f32.max(range, 0.0001f32) * 0.5f32, 0.0f32, 0.5f32)
+                        let w = std.f32.clamp(std.f32.max(edge_w, sub_blend) * pass.p3, 0.0f32, 1.0f32)
+                        out_r = std.f32.clamp((c_m.0 + (em_r - c_m.0) * w) * tr, 0.0f32, 1.0f32)
+                        out_g = std.f32.clamp((c_m.1 + (em_g - c_m.1) * w) * tg, 0.0f32, 1.0f32)
+                        out_b = std.f32.clamp((c_m.2 + (em_b - c_m.2) * w) * tb, 0.0f32, 1.0f32)
+                        out_a = c_m.3
                     }
                 }
             }

@@ -28,7 +28,7 @@ fletch_2d.end_mode_2d()
 - **Generational handles:** `fletch_core.TextureId` backed by `TextureSlotMap`.
 - **Explicit color space:** `load_texture_srgb` / `TextureColorSpace.{Srgb, Linear}` with proved sRGB-to-linear decode (`srgb_rgba8_to_linear_batch`, `18/0` proved).
 - **Updates & filtering:** `update_texture`, `update_texture_rec`, `Nearest`/`Bilinear`/`Trilinear` filtering with automatic mip regeneration, `1x`–`16x` anisotropy, and `Clamp`/`Repeat` wrapping.
-- **Compressed textures:** KTX2 v2 (`BC3`, `BC7`, `ASTC4x4`, sRGB variants) uploaded directly on hardware backends.
+- **Compressed textures:** KTX2 v2 (`BC3`, `BC7`, `ASTC4x4`, sRGB variants) uploaded directly on hardware backends, with §3.11 `"KTXorientation"` (`"ru"`/`"rd"` -> `orientation_y_up`), `Ktx2Texture.flip_y()` (`Rgba8*` and `Bc3*`, returning `false` without mutating for multi-block non-multiple-of-4 `Bc3*`/`Bc7*`/`Astc4x4*`), and `encode_ktx2_with_orientation`.
 - **Procedural generators:** `gen_image_checked`, gradients, and deterministic `pkg/noise` Perlin/Simplex/Cellular helpers.
 
 ## Render Targets, HDR & Blend/Scissor Modes
@@ -57,13 +57,13 @@ fletch_2d.draw_path_fill(p, fletch_core.GOLD, .NonZero)
 fletch_2d.draw_path_stroke(p, 2.5f32, .Round, .Round, fletch_core.RAYWHITE)
 ```
 
-## 15 Built-In `PostFxKind` Passes & Custom WGSL 2D Shaders
+## 16 Built-In `PostFxKind` Passes & Custom WGSL 2D Shaders
 
 Write fragment shaders once in WGSL via `pkg/shader`. Codegen is lazy per backend — unused emitters are stripped by LLVM ThinLTO.
 
 | Category | `PostFxKind` Presets |
 |---|---|
-| Tone & Grade | `Passthrough`, `AgxTonemap` (`agx_tonemap_buffer` `18/0` proved), `VignetteGrade`, `CasSharpen` (AMD FidelityFX CAS) |
+| Tone & Grade | `Passthrough`, `AgxTonemap` (`agx_tonemap_buffer` `18/0` proved), `VignetteGrade`, `CasSharpen` (AMD FidelityFX CAS), `Fxaa` (simplified single-step perceptual-luma FXAA) |
 | Bloom & Glow | `Bloom`, `DualKawaseDown`, `DualKawaseUp` (`DualKawaseBloomChain`) |
 | Depth & Diorama | `TiltShiftDof`, `SsaoContactShadow`, `VolumetricMist`, `Ssr` (Screen-Space Reflections) |
 | Stylized & Screen | `CrtScanline`, `ChromaticAberration`, `WaterRipple`, `EdgeDetect` |

@@ -165,6 +165,7 @@ static int32_t map_mac_keycode(unsigned short keycode) {
     uint32_t depthTest3d;
     uint32_t depthWrite3d;
     uint32_t cullMode3d;
+    uint32_t blendMode3d;
     BOOL scissorEnabled;
     int32_t scissorX;
     int32_t scissorY;
@@ -574,6 +575,11 @@ static int32_t map_mac_keycode(unsigned short keycode) {
 #endif
 
 static void configure_blend(MTLRenderPipelineColorAttachmentDescriptor *att, uint32_t blendMode) {
+    if (blendMode == 4u) { // Opaque (blending disabled)
+        att.blendingEnabled = NO;
+        att.writeMask = MTLColorWriteMaskAll;
+        return;
+    }
     att.blendingEnabled = YES;
     att.rgbBlendOperation = MTLBlendOperationAdd;
     att.alphaBlendOperation = MTLBlendOperationAdd;

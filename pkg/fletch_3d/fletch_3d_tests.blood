@@ -1907,3 +1907,61 @@ priv fn m7_u32_le(mut out: Vec<u8>, v: u32) {
     out.push(((v >> 16u32) & 0xFFu32).to_u8())
     out.push(((v >> 24u32) & 0xFFu32).to_u8())
 }
+
+priv fn str_contains_3d(hay: str, needle: str) -> bool {
+    let hl = hay.len()
+    let nl = needle.len()
+    if nl == 0u64 { return true }
+    if nl > hl { return false }
+    let limit = hl - nl + 1u64
+    for i in 0..limit {
+        let ok = true
+        for j in 0..nl {
+            if std.text.byte(hay, i + j) != std.text.byte(needle, j) {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+test "M93 Shader3D sample_env_map and slope-scaled shadow bias across 5 GPU emitters and CPU" {
+    let src = "fn shade_3d(wpos: vec3f, wnrm: vec3f, uv: vec2f, vcol: vec4f) -> vec4f {\n  let sh = sample_shadow(wpos);\n  let env = sample_env_map(normalize(wnrm), 0.25);\n  return vec4f(env * sh + vcol.rgb * 0.0 + vec3f(uv.x * 0.0), 1.0);\n}\n"
+    let s3d = Shader3DSlotMap.new()
+    let sid = s3d.load_wgsl("m93_env_sh", src)?
+    let .Some(prog) = s3d.slots[sid.id.to_u64()].prog else { assert false; return }
+    let msl = emit_msl_3d(prog)
+    let g4 = emit_glsl450_3d(prog)
+    let hl = emit_hlsl50_3d(prog)
+    let wg = emit_wgsl_3d(prog)
+    let g3 = emit_glsl300_3d(prog)
+
+    assert str_contains_3d(msl, "f3d_sample_env_map") && str_contains_3d(msl, "texture(11)") && str_contains_3d(msl, "sampler(9)") && str_contains_3d(msl, "slope_bias")
+    assert str_contains_3d(g4.2, "f3d_sample_env_map") && str_contains_3d(g4.2, "binding=14") && str_contains_3d(g4.2, "slope_bias") && str_contains_3d(g4.2, "g_f3d_wnrm = v_wnrm")
+    assert str_contains_3d(hl, "f3d_sample_env_map") && str_contains_3d(hl, "register(t12)") && str_contains_3d(hl, "register(s10)") && str_contains_3d(hl, "slope_bias") && str_contains_3d(hl, "g_f3d_wnrm = pin.wnrm")
+    assert str_contains_3d(wg, "f3d_sample_env_map") && str_contains_3d(wg, "@group(2) @binding(2)") && str_contains_3d(wg, "textureSampleLevel(env_tex") && str_contains_3d(wg, "slope_bias") && str_contains_3d(wg, "g_f3d_wnrm = in.wnrm")
+    assert str_contains_3d(g3.2, "f3d_sample_env_map") && str_contains_3d(g3.2, "uniform sampler2D u_env_tex") && str_contains_3d(g3.2, "slope_bias") && str_contains_3d(g3.2, "g_f3d_wnrm = v_wnrm")
+
+    // CPU sample_env_map with env texture (has_ibl=false AND has_ibl=true) + fallback to sky IBL.
+    let tmap = fletch_2d.TextureSlotMap.new()
+    let env_img = fletch_2d.gen_image_color(8u32, 4u32, fletch_core.Rgba.rgb(0u8, 255u8, 128u8))
+    let env_tid = tmap.insert(move env_img)
+    let sky = Skybox3D {
+        zenith: fletch_core.Rgba.rgb(255u8, 0u8, 0u8),
+        horizon: fletch_core.Rgba.rgb(255u8, 0u8, 0u8),
+        ground: fletch_core.Rgba.rgb(255u8, 0u8, 0u8),
+        sun_dir: math.Vec3.Y,
+        ibl_strength: 0.5f32,
+        sun_glow: 0.0f32,
+    }
+    let scene = Shader3DSceneUniforms.pack(math.Mat4.IDENTITY, math.Mat4.IDENTITY, math.Vec3.ZERO, 0.0f32, LightRig.default(), ShadowConfig.default(), Fog3D.off(), true)
+    let dd = S3dDerivDeltas.none()
+    let c_no_ibl = s3d.eval_fragment_ex_full_tang_env(sid, math.Vec3.ZERO, math.Vec3.Y, math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32), math.Vec2.ZERO, (1.0f32, 1.0f32, 1.0f32, 1.0f32), scene, fletch_core.TextureId.NONE, tmap, 1.0f32, math.Vec2.ZERO, sky, false, env_tid, Fog3D.off(), Material3DExt.default(), ExtraLights3D.empty(), math.Vec4.ZERO, math.Vec4.ZERO, dd)
+    assert c_no_ibl.1 > 0.9f32 && c_no_ibl.0 < 0.05f32
+    let c_with_ibl = s3d.eval_fragment_ex_full_tang_env(sid, math.Vec3.ZERO, math.Vec3.Y, math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32), math.Vec2.ZERO, (1.0f32, 1.0f32, 1.0f32, 1.0f32), scene, fletch_core.TextureId.NONE, tmap, 1.0f32, math.Vec2.ZERO, sky, true, env_tid, Fog3D.off(), Material3DExt.default(), ExtraLights3D.empty(), math.Vec4.ZERO, math.Vec4.ZERO, dd)
+    assert c_with_ibl.1 > 0.4f32 && c_with_ibl.1 < 0.6f32 && c_with_ibl.0 < 0.05f32
+    let c_fallback = s3d.eval_fragment_ex_full_tang_env(sid, math.Vec3.ZERO, math.Vec3.Y, math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32), math.Vec2.ZERO, (1.0f32, 1.0f32, 1.0f32, 1.0f32), scene, fletch_core.TextureId.NONE, tmap, 1.0f32, math.Vec2.ZERO, sky, false, fletch_core.TextureId.NONE, Fog3D.off(), Material3DExt.default(), ExtraLights3D.empty(), math.Vec4.ZERO, math.Vec4.ZERO, dd)
+    assert c_fallback.0 > 0.9f32 && c_fallback.1 < 0.05f32
+}

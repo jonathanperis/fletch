@@ -2,6 +2,27 @@
 
 All notable changes to **Fletch** are documented in this file.
 
+## [0.1.0-beta.13] - 2026-12-27
+
+Real-game-driven parity release clearing Super Mango Whimsy's Round 11–13 rendering, audio, and texture asks across all 6 GPU backends (`Metal`, `iOS Metal`, `Vulkan`, `Android Vulkan`, `D3D11`, `WebGPU`/`WebGL2`) and `Headless.Software`, with zero physics/collision API expansion and zero speculative features.
+
+### Added
+- **`BlendMode3D` in `fletch_core.RenderState3D`:** Added `.Inherit` (default, `code() == 0`), `.Alpha` (`1`), `.Additive` (`2`), and `.Opaque` (`3`) (`RenderState3D.opaque()`, `.opaque_backface()` -> `.Opaque`; `.additive()` -> `.Additive`; `.default()`, `.translucent()`, `.overlay_gizmo()` -> `.Inherit`) across all 6 GPU backends and `Headless.Software`. `.Inherit` preserves inner `begin_blend_mode(...)` scopes inside `begin_render_state_3d(...)`.
+- **`sample_env_map(dir, roughness)` in `Shader3D`:** Available across the CPU evaluator and all 5 GPU emitters (MSL `texture(11)`/`sampler(9)`, GLSL 450 `set=1,binding=14`, HLSL 5.0 `t12`/`s10`, WGSL `@group(2) @binding(2/3)` `textureSampleLevel`, GLSL ES 300 `u_env_tex`), working with or without `set_skybox_3d` and falling back to sky IBL when no env map is bound.
+- **`PostFxPass.fxaa()` / `fxaa_default()`:** Simplified single-step perceptual-luma FXAA edge antialiasing (no edge-endpoint span search; `PostFxKind.Fxaa = 15`, `POSTFX_KIND_COUNT = 16`) across CPU, 5 transpiler targets, WebGPU, and WebGL2.
+- **`AudioEffect.LowPassQ` & `AudioEffect.HighShelf`:** Zero-alloc RBJ DF2T stereo biquad filters (`fletch_audio.audio_apply_biquad_stereo`, proved with `0 checked` — **`93/93` CI `--prove` kernels**).
+- **KTX2 `KTXorientation` support:** Parses §3.11 KVD `"KTXorientation\0"` (`"ru"`/`"rd"` -> `Ktx2Texture.orientation_y_up`), adds `Ktx2Texture.flip_y()` for `Rgba8*` and `Bc3*` (including single-block partial heights `1..4`, safely returning `false` without mutating for multi-block non-multiple-of-4 `Bc3*`, `Bc7*`, and `Astc4x4*`), and adds `encode_ktx2_with_orientation`.
+
+### Fixed
+- **HDR untextured vertex-color linear decode:** Enabled `lin_col = ggx_on || hdr_on` (`l3_cone.w > 0.5`) across Metal, Vulkan, D3D11, WebGPU, WebGL2, and `Headless.Software` (vertex-lit, PBR, and sky-IBL paths) so untextured surfaces no longer wash out on `RGBA16F` targets while avoiding double-linearization with GGX and preserving legacy LDR `RGBA8`.
+- **Slope-scaled PCSS + PCF shadow bias parity:** Ported the M88 WebGPU slope-scaled bias (`sh_tan`, `slope_bias`, per-tap `sb = slope_bias + r_off * sh_tan * 1.6`) to Metal, Vulkan, D3D11, and all 5 `Shader3D` `f3d_sample_shadow` emitters, plus fixed cascade-1 bias selection in Vulkan and D3D11 built-in 3D shaders.
+- **Metal `draw_skybox_3d` / encoder accounting:** Fixed `draw_skybox_3d` restoring `render_state_3d_active` cleanly, added a Metal regression test proving mid-pass `BlendMode3D` switches add `0` extra encoders (`enc_base == 1 && enc_switched == 1`), and documented that `beta.8` counted only 3D/shadow encoders (`4`) whereas `beta.11` unified 2D/PostFX/MSAA-resolve onto `activeEnc` and counts all passes (`13`).
+- **Native `postfx_cache` sizing:** Widened `postfx_cache` from `[ShaderId; 15]` to `[ShaderId; 16]` across all 5 native wrappers to match `POSTFX_KIND_COUNT = 16`.
+
+### Notes
+- Charlie microfiber `sheen` was intentionally omitted (already solved downstream in SMW PR #30).
+- Hardware GPU skeletal skinning (`MAX_BONES = 64`) ships separately in `v0.1.0-beta.14`.
+
 ## [0.1.0-beta.12] - 2026-12-27
 
 Modularizes the former monolithic `pkg/fletch` (`122,700` LOC / `2,852` `pub` symbols) into an **acyclic 8-package pure-Blood DAG** (`caps: []`, `test_caps: []`, zero FFI, zero cross-namespace declarations, zero `needs { std.* }`), slimming `pkg/fletch` down to a `1,872`-LOC thin umbrella/integration package (`Headless.Software`, `debug_draw_2d`, `synergy_bridge`). Physics feature expansion remained strictly frozen throughout this release.
