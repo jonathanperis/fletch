@@ -15,6 +15,27 @@ import {
   readM15TangentMeshDescs,
 } from "./bridge.mjs";
 
+async function instantiateDemoWasm(wasmUrl) {
+  if (typeof wasmUrl !== "string" || wasmUrl.length === 0) {
+    throw new Error("invalid wasmUrl");
+  }
+  let fetchTarget = wasmUrl;
+  if (typeof globalThis.location?.href === "string") {
+    const u = new URL(wasmUrl, globalThis.location.href);
+    if ((u.protocol !== "http:" && u.protocol !== "https:") || u.origin !== globalThis.location.origin || !u.pathname.endsWith(".wasm")) {
+      throw new Error(`refused non-same-origin wasm URL: ${u.href}`);
+    }
+    fetchTarget = u.href;
+  }
+  const res = await fetch(fetchTarget);
+  if (!res.ok) throw new Error(`fetch ${fetchTarget} failed (${res.status})`);
+  const bytes = await res.arrayBuffer();
+  const { instance } = await WebAssembly.instantiate(bytes, {});
+  const e = instance.exports;
+  if (typeof e.__wasm_call_ctors === "function") e.__wasm_call_ctors();
+  return e;
+}
+
 function makePcmScratch(e) {
   let ptr = 0;
   let capBytes = 0;
@@ -110,12 +131,7 @@ export async function mountNebulaWeb({
   onFrame = null,
   onAudioStop = null,
 }) {
-  const res = await fetch(wasmUrl);
-  if (!res.ok) throw new Error(`fetch ${wasmUrl} failed (${res.status})`);
-  const bytes = await res.arrayBuffer();
-  const { instance } = await WebAssembly.instantiate(bytes, {});
-  const e = instance.exports;
-  if (typeof e.__wasm_call_ctors === "function") e.__wasm_call_ctors();
+  const e = await instantiateDemoWasm(wasmUrl);
 
   canvas.width = width;
   canvas.height = height;
@@ -378,12 +394,7 @@ export async function mountTerraWeb({
   onFrame = null,
   onAudioStop = null,
 }) {
-  const res = await fetch(wasmUrl);
-  if (!res.ok) throw new Error(`fetch ${wasmUrl} failed (${res.status})`);
-  const bytes = await res.arrayBuffer();
-  const { instance } = await WebAssembly.instantiate(bytes, {});
-  const e = instance.exports;
-  if (typeof e.__wasm_call_ctors === "function") e.__wasm_call_ctors();
+  const e = await instantiateDemoWasm(wasmUrl);
 
   canvas.width = width;
   canvas.height = height;
@@ -652,12 +663,7 @@ export async function mountCollisionArenaWeb({
   onFrame = null,
   onAudioStop = null,
 }) {
-  const res = await fetch(wasmUrl);
-  if (!res.ok) throw new Error(`fetch ${wasmUrl} failed (${res.status})`);
-  const bytes = await res.arrayBuffer();
-  const { instance } = await WebAssembly.instantiate(bytes, {});
-  const e = instance.exports;
-  if (typeof e.__wasm_call_ctors === "function") e.__wasm_call_ctors();
+  const e = await instantiateDemoWasm(wasmUrl);
 
   canvas.width = width;
   canvas.height = height;
@@ -818,12 +824,7 @@ export async function mountShowcaseWeb({
   preferredBackend = "auto",
   onFrame = null,
 }) {
-  const res = await fetch(wasmUrl);
-  if (!res.ok) throw new Error(`fetch ${wasmUrl} failed (${res.status})`);
-  const bytes = await res.arrayBuffer();
-  const { instance } = await WebAssembly.instantiate(bytes, {});
-  const e = instance.exports;
-  if (typeof e.__wasm_call_ctors === "function") e.__wasm_call_ctors();
+  const e = await instantiateDemoWasm(wasmUrl);
 
   canvas.width = width;
   canvas.height = height;
