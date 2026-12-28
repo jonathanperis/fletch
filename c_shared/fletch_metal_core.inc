@@ -1010,10 +1010,14 @@ typedef struct FletchRtSlot {
 
 typedef struct FletchShaderSlot {
     __strong id<MTLFunction> vs;
+    __strong id<MTLFunction> vsQuad;
     __strong id<MTLFunction> fs;
     __strong id<MTLRenderPipelineState> pso[3][4];
     __strong id<MTLRenderPipelineState> psoMsaa[4];
     __strong id<MTLRenderPipelineState> psoMsaaHdr[4];
+    __strong id<MTLRenderPipelineState> psoQuad[3][4];
+    __strong id<MTLRenderPipelineState> psoQuadMsaa[4];
+    __strong id<MTLRenderPipelineState> psoQuadMsaaHdr[4];
     uint32_t gen;
     uint32_t alive;
 } FletchShaderSlot;
@@ -1969,6 +1973,24 @@ static id<MTLRenderPipelineState> get_shader2d_pso(FLETCH_MTL_CTX *ctx, FletchSh
     return ss->pso[fi][bi];
 }
 
+static id<MTLRenderPipelineState> get_shader2d_quad_pso(FLETCH_MTL_CTX *ctx, FletchShaderSlot *ss, uint32_t fi, uint32_t bi, uint32_t msaa, BOOL useHdr) {
+    if (ss->vsQuad == nil) return nil;
+    if (bi >= 4u) bi = 0u;
+    if (msaa > 1u && ctx->supportsMsaa4) {
+        __strong id<MTLRenderPipelineState> *slot = useHdr ? &ss->psoQuadMsaaHdr[bi] : &ss->psoQuadMsaa[bi];
+        if (*slot == nil) {
+            MTLPixelFormat fmt = useHdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
+            *slot = build_render_pso(ctx, ss->vsQuad, ss->fs, fmt, bi, 4u, YES, "shader2d_quad_msaa");
+        }
+        if (*slot != nil) return *slot;
+    }
+    if (fi > 2u) fi = 0u;
+    if (ss->psoQuad[fi][bi] == nil) {
+        ss->psoQuad[fi][bi] = build_render_pso(ctx, ss->vsQuad, ss->fs, fletch_mtl_format_for_idx(ctx, fi), bi, 1u, YES, "shader2d_quad");
+    }
+    return ss->psoQuad[fi][bi];
+}
+
 static id<MTLRenderPipelineState> get_shader3d_pso(FLETCH_MTL_CTX *ctx, FletchShader3DSlot *cs, uint32_t kind, uint32_t fi, uint32_t bi, uint32_t msaa, BOOL useHdr) {
     if (bi >= 5u) bi = 0u;
     id<MTLFunction> vsFn = (kind == 2u) ? cs->vsSkinInst : ((kind == 1u) ? cs->vsInst : cs->vs);
@@ -2814,6 +2836,7 @@ uint64_t FLETCH_MTL_FN(shader_create)(uint64_t handle, const uint8_t *msl_src, s
             return 0u;
         }
         id<MTLFunction> vs = [lib newFunctionWithName:@"shader_vs"];
+        id<MTLFunction> vsQuad = [lib newFunctionWithName:@"shader_quad_vs"];
         id<MTLFunction> fs = [lib newFunctionWithName:@"shader_fs"];
         if (vs == nil || fs == nil) {
             NSLog(@"fletch_metal: shader_create missing shader_vs/shader_fs");
@@ -2833,13 +2856,19 @@ uint64_t FLETCH_MTL_FN(shader_create)(uint64_t handle, const uint8_t *msl_src, s
                 for (size_t i = 0; i < ctx->shaderCap; i++) {
                     next[i] = ctx->shaderSlots[i];
                     ctx->shaderSlots[i].vs = nil;
+                    ctx->shaderSlots[i].vsQuad = nil;
                     ctx->shaderSlots[i].fs = nil;
                     for (int f = 0; f < 3; f++) {
-                        for (int b = 0; b < 4; b++) ctx->shaderSlots[i].pso[f][b] = nil;
+                        for (int b = 0; b < 4; b++) {
+                            ctx->shaderSlots[i].pso[f][b] = nil;
+                            ctx->shaderSlots[i].psoQuad[f][b] = nil;
+                        }
                     }
                     for (int b = 0; b < 4; b++) {
                         ctx->shaderSlots[i].psoMsaa[b] = nil;
                         ctx->shaderSlots[i].psoMsaaHdr[b] = nil;
+                        ctx->shaderSlots[i].psoQuadMsaa[b] = nil;
+                        ctx->shaderSlots[i].psoQuadMsaaHdr[b] = nil;
                     }
                 }
                 free(ctx->shaderSlots);
@@ -2851,15 +2880,19 @@ uint64_t FLETCH_MTL_FN(shader_create)(uint64_t handle, const uint8_t *msl_src, s
             gen = 1u;
         }
         ctx->shaderSlots[slot].vs = vs;
+        ctx->shaderSlots[slot].vsQuad = vsQuad;
         ctx->shaderSlots[slot].fs = fs;
         for (int f = 0; f < 3; f++) {
             for (int b = 0; b < 4; b++) {
                 ctx->shaderSlots[slot].pso[f][b] = nil;
+                ctx->shaderSlots[slot].psoQuad[f][b] = nil;
             }
         }
         for (int b = 0; b < 4; b++) {
             ctx->shaderSlots[slot].psoMsaa[b] = nil;
             ctx->shaderSlots[slot].psoMsaaHdr[b] = nil;
+            ctx->shaderSlots[slot].psoQuadMsaa[b] = nil;
+            ctx->shaderSlots[slot].psoQuadMsaaHdr[b] = nil;
         }
         ctx->shaderSlots[slot].gen = gen;
         ctx->shaderSlots[slot].alive = 1u;
@@ -2876,13 +2909,19 @@ int32_t FLETCH_MTL_FN(shader_destroy)(uint64_t handle, uint32_t slot, uint32_t g
         FletchShaderSlot *ss = &ctx->shaderSlots[slot];
         if (!ss->alive || ss->gen != gen) return 0;
         ss->vs = nil;
+        ss->vsQuad = nil;
         ss->fs = nil;
         for (int f = 0; f < 3; f++) {
-            for (int b = 0; b < 4; b++) ss->pso[f][b] = nil;
+            for (int b = 0; b < 4; b++) {
+                ss->pso[f][b] = nil;
+                ss->psoQuad[f][b] = nil;
+            }
         }
         for (int b = 0; b < 4; b++) {
             ss->psoMsaa[b] = nil;
             ss->psoMsaaHdr[b] = nil;
+            ss->psoQuadMsaa[b] = nil;
+            ss->psoQuadMsaaHdr[b] = nil;
         }
         ss->alive = 0u;
         ss->gen = (ss->gen == UINT32_MAX) ? 1u : (ss->gen + 1u);
@@ -2898,6 +2937,92 @@ int32_t FLETCH_MTL_FN(shader_destroy)(uint64_t handle, uint32_t slot, uint32_t g
         }
         ctx->shaderFree[ctx->shaderFreeLen] = slot;
         ctx->shaderFreeLen += 1u;
+        return 1;
+    }
+}
+
+int32_t FLETCH_MTL_FN(shader_draw_quads)(
+    uint64_t handle,
+    uint32_t slot,
+    uint32_t gen,
+    uint32_t tex_slot,
+    uint32_t tex_gen,
+    const uint8_t *frame_bytes,
+    size_t frame_len,
+    const uint8_t *params_bytes,
+    size_t params_len,
+    const float *quads_f32,
+    size_t quads_f32_len
+) {
+    if (handle == 0u || gen == 0u || frame_bytes == NULL || frame_len < 32u) return 0;
+    size_t quad_count = quads_f32_len / 16u;
+    if (quad_count == 0u || quads_f32 == NULL) return 1;
+    if (!FLETCH_MTL_FN(flush_2d)(handle)) {
+        FLETCH_MTL_FN(clear_2d)(handle);
+        return 0;
+    }
+    @autoreleasepool {
+        FLETCH_MTL_CTX *ctx = (__bridge FLETCH_MTL_CTX *)(void *)(uintptr_t)handle;
+        if ((size_t)slot >= ctx->shaderLen) return 0;
+        FletchShaderSlot *ss = &ctx->shaderSlots[slot];
+        if (!ss->alive || ss->gen != gen || ss->vsQuad == nil) return 0;
+        id<MTLTexture> target = active_target_texture(ctx);
+        id<MTLTexture> depth = ensure_depth_texture(ctx, target);
+        if (target == nil || depth == nil) return 0;
+        if (params_bytes != NULL && params_len > 4096u) return 0;
+        id<MTLRenderCommandEncoder> enc = acquire_render_encoder(ctx, target, depth, NO, NULL);
+        if (enc == nil) return 0;
+        MTLViewport vp = { 0.0, 0.0, (double)target.width, (double)target.height, 0.0, 1.0 };
+        [enc setViewport:vp];
+        uint32_t fi = active_format_index(ctx);
+        uint32_t bi = ctx->blendMode & 3u;
+        uint32_t msaa = active_msaa_samples(ctx);
+        id<MTLRenderPipelineState> shPso = get_shader2d_quad_pso(ctx, ss, fi, bi, msaa, active_is_hdr(ctx));
+        if (shPso == nil) return 0;
+        [enc setRenderPipelineState:shPso];
+        [enc setDepthStencilState:ctx->depthState2d];
+        [enc setCullMode:MTLCullModeNone];
+        if (apply_scissor_rect(ctx, enc, target, NO, 0, 0, 0, 0)) {
+            uint8_t dummyParams[16] = {0};
+            id<MTLSamplerState> srcSamp = nil;
+            id<MTLTexture> srcTex = lookup_texture_and_sampler(ctx, tex_slot, tex_gen, &srcSamp);
+            if (srcTex == target || is_active_rt_tex_slot(ctx, tex_slot, tex_gen)) {
+                srcTex = ctx->whiteTex;
+                srcSamp = ctx->samplers[0];
+            }
+            float frameFixed[8];
+            memcpy(frameFixed, frame_bytes, 32u);
+            frameFixed[0] = (float)target.width;
+            frameFixed[1] = (float)target.height;
+            frameFixed[3] = active_backing_scale(ctx);
+            float qframe[8];
+            memcpy(qframe, frameFixed, 32u);
+            qframe[0] = active_viewport_w(ctx);
+            qframe[1] = active_viewport_h(ctx);
+            size_t quad_bytes = quad_count * 64u;
+            [enc setVertexBytes:qframe length:32u atIndex:0];
+            if (quad_bytes <= 4096u) {
+                [enc setVertexBytes:quads_f32 length:quad_bytes atIndex:1];
+            } else {
+                id<MTLBuffer> qbuf = [ctx->device newBufferWithBytes:quads_f32 length:quad_bytes options:MTLResourceStorageModeShared];
+                if (qbuf == nil) return 0;
+                [enc setVertexBuffer:qbuf offset:0u atIndex:1];
+            }
+            [enc setFragmentBytes:frameFixed length:32u atIndex:0];
+            if (params_bytes != NULL && params_len >= 16u) {
+                [enc setFragmentBytes:params_bytes length:params_len atIndex:1];
+            } else {
+                [enc setFragmentBytes:dummyParams length:16u atIndex:1];
+            }
+            [enc setFragmentTexture:srcTex atIndex:0];
+            [enc setFragmentSamplerState:srcSamp atIndex:0];
+            [enc setFragmentTexture:ctx->dummyShadowTex atIndex:1];
+            [enc setFragmentSamplerState:ctx->samplers[0] atIndex:1];
+            id<MTLTexture> shTex = (!ctx->shadowActive && ctx->env3d.shadow_params[0] > 0.5f && ctx->shadowTex != nil) ? ctx->shadowTex : ctx->dummyShadowTex;
+            [enc setFragmentTexture:shTex atIndex:2];
+            [enc setFragmentSamplerState:ctx->samplers[0] atIndex:2];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:(NSUInteger)quad_count];
+        }
         return 1;
     }
 }
@@ -2937,6 +3062,22 @@ int32_t FLETCH_MTL_FN(shader_draw_tex_depth)(
         id<MTLTexture> depth = ensure_depth_texture(ctx, target);
         if (target == nil || depth == nil) return 0;
         if (params_bytes != NULL && params_len > 4096u) return 0;
+        if (ss->vsQuad != nil && depth_gen == 0u) {
+            float qx = (has_dst != 0) ? dst_x : 0.0f;
+            float qy = (has_dst != 0) ? dst_y : 0.0f;
+            float qw = (has_dst != 0) ? dst_w : active_viewport_w(ctx);
+            float qh = (has_dst != 0) ? dst_h : active_viewport_h(ctx);
+            if (!isfinite(qx) || !isfinite(qy) || !isfinite(qw) || !isfinite(qh) || qw <= 0.0f || qh <= 0.0f) {
+                return 1;
+            }
+            float single_quad[16] = {
+                qx, qy, qw, qh,
+                0.0f, 0.0f, 1.0f, 1.0f,
+                1.0f, 1.0f, 1.0f, 1.0f,
+                0.0f, 0.0f, 0.0f, 0.0f,
+            };
+            return FLETCH_MTL_FN(shader_draw_quads)(handle, slot, gen, tex_slot, tex_gen, frame_bytes, frame_len, params_bytes, params_len, single_quad, 16u);
+        }
         BOOL useExtra = (has_dst != 0);
         int32_t ex = 0, ey = 0, ew = 0, eh = 0;
         if (useExtra) {

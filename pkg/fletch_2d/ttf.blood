@@ -88,8 +88,8 @@ pub fn FontStack.unload_all(mut stack: FontStack) needs { Draw } {
     }
 }
 
-/// WGSL fragment shader rendering crisp thresholded glyphs from an SDF atlas texture.
-pub const SDF_GLYPH_WGSL: str = "struct Params {\n  uv_rect: vec4f,\n  dst_rect: vec4f,\n  tint: vec4f,\n  edge: vec4f,\n}\n\nfn shade(uv: vec2f, px: vec2f) -> vec4f {\n  let k = uv.x * 0.0;\n  let luv = (px - params.dst_rect.xy) / max(params.dst_rect.zw, vec2f(1.0, 1.0));\n  let tuv = params.uv_rect.xy + clamp(luv, vec2f(0.0), vec2f(1.0)) * params.uv_rect.zw;\n  let d = sample_tex(tuv).a;\n  let lo = max(params.edge.x - params.edge.y, 0.0);\n  let hi = min(params.edge.x + params.edge.y, 1.0);\n  let cov = smoothstep(lo, max(hi, lo + 0.0001), d);\n  return vec4f(params.tint.rgb + vec3f(k), params.tint.a * cov);\n}\n"
+/// WGSL fragment shader rendering crisp thresholded glyphs from an SDF atlas texture via batched `ShaderQuad2D`.
+pub const SDF_GLYPH_WGSL: str = "fn shade(uv: vec2f, px: vec2f) -> vec4f {\n  let k = (uv.x + px.x) * 0.0;\n  let auv = quad_atlas_uv();\n  let tint = quad_tint();\n  let aux = quad_aux();\n  let d = sample_tex(auv).a;\n  let lo = max(aux.x - aux.y, 0.0);\n  let hi = min(aux.x + aux.y, 1.0);\n  let cov = smoothstep(lo, max(hi, lo + 0.0001), d);\n  return vec4f(tint.rgb + vec3f(k), tint.a * cov);\n}\n"
 
 priv const TTF_NO_GLYPH: u32 = 0xFFFFFFFFu32
 priv const MAX_COMPOUND_DEPTH: u32 = 8u32
@@ -2148,7 +2148,7 @@ pub fn draw_text_sdf(
     }
 }
 
-/// GPU shader path for SDF text rendering on Metal/Vulkan/D3D11 using `SDF_GLYPH_WGSL`.
+/// GPU shader path for SDF text rendering using `SDF_GLYPH_WGSL` and batched `draw_shader_quads` (1 draw call per atlas page).
 pub fn draw_text_sdf_gpu(
     atlas: FontAtlas,
     sdf_shader: fletch_core.ShaderId,
@@ -2160,9 +2160,12 @@ pub fn draw_text_sdf_gpu(
     if !is_shader_valid(sdf_shader) { return }
     let s = std.f32.max(scale, 0.05f32)
     let smoothing = std.f32.clamp(0.18f32 / std.f32.max(s * std.f32.max(atlas.sdf_spread, 1.0f32), 0.5f32), 0.01f32, 0.25f32)
-    let _ = set_shader_vec4(sdf_shader, "tint", math.Vec4.new(tint.r.to_f32() / 255.0f32, tint.g.to_f32() / 255.0f32, tint.b.to_f32() / 255.0f32, tint.a.to_f32() / 255.0f32))
-    let _ = set_shader_vec4(sdf_shader, "edge", math.Vec4.new(0.5f32, smoothing, 0.0f32, 0.0f32))
+    let tint_f: [f32; 4] = [tint.r.to_f32() / 255.0f32, tint.g.to_f32() / 255.0f32, tint.b.to_f32() / 255.0f32, tint.a.to_f32() / 255.0f32]
+    let edge_f: [f32; 4] = [0.5f32, smoothing, 0.0f32, 0.0f32]
     let bytes: [u8] = text
+    let page_keys: Vec<u32> = []
+    let page_texs: Vec<fletch_core.TextureId> = []
+    let page_quads: Vec<Vec<ShaderQuad2D>> = []
     let pen_x = pos.x
     let baseline_y = pos.y + atlas.ascent * s
     let prev_cp: u32 = TTF_NO_GLYPH
@@ -2187,24 +2190,46 @@ pub fn draw_text_sdf_gpu(
                 if g.width > 0u32 && g.height > 0u32 && !ptex.is_none() && ptex.width > 0u32 && ptex.height > 0u32 {
                     let iw = ptex.width.to_f32()
                     let ih = ptex.height.to_f32()
-                    let _ = set_shader_vec4(
-                        sdf_shader,
-                        "uv_rect",
-                        math.Vec4.new(g.atlas_x.to_f32() / iw, g.atlas_y.to_f32() / ih, g.width.to_f32() / iw, g.height.to_f32() / ih),
+                    let q = ShaderQuad2D.new(
+                        fletch_core.RectF.new(
+                            pen_x + g.bearing_x.to_f32() * s,
+                            baseline_y + g.bearing_y.to_f32() * s,
+                            g.width.to_f32() * s,
+                            g.height.to_f32() * s,
+                        ),
+                        fletch_core.RectF.new(
+                            g.atlas_x.to_f32() / iw,
+                            g.atlas_y.to_f32() / ih,
+                            g.width.to_f32() / iw,
+                            g.height.to_f32() / ih,
+                        ),
+                        tint_f,
+                        edge_f,
                     )
-                    let dst = fletch_core.RectF.new(
-                        pen_x + g.bearing_x.to_f32() * s,
-                        baseline_y + g.bearing_y.to_f32() * s,
-                        g.width.to_f32() * s,
-                        g.height.to_f32() * s,
-                    )
-                    let _ = set_shader_vec4(sdf_shader, "dst_rect", math.Vec4.new(dst.x, dst.y, dst.w, dst.h))
-                    draw_shader_texture(sdf_shader, ptex, dst, 0.0f32, 0.0f32)
+                    let pi: u64 = page_keys.len()
+                    for k in 0..page_keys.len() {
+                        if page_keys[k] == g.page {
+                            pi = k
+                            break
+                        }
+                    }
+                    if pi == page_keys.len() {
+                        page_keys.push(g.page)
+                        page_texs.push(ptex)
+                        let fresh: Vec<ShaderQuad2D> = []
+                        fresh.push(q)
+                        page_quads.push(move fresh)
+                    } else {
+                        page_quads[pi].push(q)
+                    }
                 }
                 pen_x = pen_x + g.advance * s
             }
             prev_cp = cp
         }
+    }
+    for pi in 0..page_texs.len() {
+        draw_shader_quads(sdf_shader, page_texs[pi], page_quads[pi], 0.0f32, 0.0f32)
     }
 }
 
