@@ -240,8 +240,8 @@ pub fn ui_dropdown_ex(
             return false
         }
         let s = ui.style
-        let row_h = std.num.max(bounds.h, ui.line_height() + ui_pad(s) * 2)
-        let content_h = row_h * count
+        let row_h = std.num.max(bounds.h, clamp_i64_to_i32(ui.line_height().to_i64() + ui_pad(s).to_i64() * 2i64))
+        let content_h = clamp_i64_to_i32(row_h.to_i64() * count.to_i64())
         let vis_h = std.num.min(content_h, std.num.max(row_h, max_height_px))
         let raw_list_r = fletch_core.Rect {
             x: bounds.x,
@@ -339,7 +339,6 @@ pub fn ui_dropdown_ex(
                     ui.popup_consumed_click = true
                     ui.mouse_pressed = false
                     ui.mouse_released = false
-                    ui.mouse_down = false
                 }
             } else if !just_toggled && (ui.mouse_pressed || ui.right_pressed) {
                 open = false
@@ -393,7 +392,10 @@ pub fn ui_tabs(
     if active_tab < 0 { active_tab = 0 }
     if active_tab >= count { active_tab = count - 1 }
     let changed = false
-    if id != 0u32 && !ui_is_blocked_by_modal(ui) && !ui_is_blocked_by_popup(ui) {
+    if id != 0u32 {
+        ui_register_focusable(mut ui, id, bounds)
+    }
+    if id != 0u32 && !ui_is_blocked_by_modal(ui) && !ui_is_blocked_by_popup(ui) && (ui.nav_focus_id == id || !ui.gamepad_mode || ui.focus_order.len() <= 1u64) {
         if ui.nav_prev_tab && active_tab > 0 {
             active_tab = active_tab - 1
             changed = true
@@ -537,13 +539,13 @@ pub fn ui_context_menu(
     let s = ui.style
     let fh = ui.line_height()
     let pad = ui_pad(s)
-    let row_h = std.num.max(16, fh + pad * 2)
+    let row_h = std.num.max(16, clamp_i64_to_i32(fh.to_i64() + pad.to_i64() * 2i64))
     let max_w = 120
     for i in 0..items.len() {
-        let tw = ui.measure_text(items[i]) + pad * 2
+        let tw = clamp_i64_to_i32(ui.measure_text(items[i]).to_i64() + pad.to_i64() * 2i64)
         if tw > max_w { max_w = tw }
     }
-    let content_h = row_h * count
+    let content_h = clamp_i64_to_i32(row_h.to_i64() * count.to_i64())
     let max_h = if viewport.h > 16 { std.num.max(row_h, viewport.h - 8) } else { content_h }
     let vis_h = std.num.min(content_h, max_h)
     let px = state.anchor.x.to_i32()
@@ -643,7 +645,6 @@ pub fn ui_context_menu(
                 ui.popup_consumed_click = true
                 ui.mouse_pressed = false
                 ui.mouse_released = false
-                ui.mouse_down = false
             }
         } else if ui.mouse_pressed || (ui.right_pressed && ui.prev_popup_active && ui.prev_popup_id == id) {
             state.open = false
@@ -678,7 +679,7 @@ pub fn ui_draw_pending_popup(mut ui: UiContext, viewport: fletch_core.Rect) need
     let pad = ui_pad(s)
     let fh = ui.line_height()
     let row_h = std.num.max(8, ui.popup_row_h)
-    let content_h = row_h * ui.popup_items.len().to_i32()
+    let content_h = clamp_i64_to_i32(row_h.to_i64() * ui.popup_items.len().to_i64())
     let r = ui_resolve_popup_rect(ui.popup_rect, ui.popup_anchor_h, row_h, viewport)
     if viewport.w > 0 && viewport.h > 0 {
         ui.last_viewport = viewport
@@ -830,15 +831,6 @@ priv fn cp_hex_idx_at_x(ui: view UiContext, s: UiColorPickerState, rel_x: f32) -
         }
     }
     best.to_u8()
-}
-
-priv fn cp_has_paste_typed(ui: view UiContext) -> bool {
-    if !ui.modifiers.primary_shortcut() { return false }
-    for i in 0..ui.typed_len {
-        let cp = ui.typed_chars[i]
-        if cp == 'v' || cp == 'V' { return true }
-    }
-    false
 }
 
 priv fn color_picker_core(
@@ -1189,8 +1181,8 @@ pub fn ui_color_picker_clipboard(
     mut color: fletch_core.Rgba,
     mut state: UiColorPickerState,
 ) -> bool needs { fletch_2d.Draw, fletch_core.Clipboard } {
-    let is_focused = id != 0u32 && state.hex_editing && ui.focus_id == id && !ui_is_blocked_by_modal(ui)
-    let want_paste = is_focused && (ui.shortcut_paste || cp_has_paste_typed(ui))
+    let is_focused = id != 0u32 && state.hex_editing && ui.focus_id == id && !ui_is_blocked_by_modal(ui) && !ui_is_blocked_by_popup(ui)
+    let want_paste = is_focused && (ui.shortcut_paste || ui_has_paste_typed(ui))
     let paste_opt: Option<str> = if want_paste { .Some(fletch_core.clipboard_get_text()) } else { .None }
     let res = color_picker_core(mut ui, id, bounds, mut color, mut state, paste_opt, true)
     if res.2 {
@@ -1205,49 +1197,6 @@ pub fn ui_color_picker_clipboard(
     res.0
 }
 
-priv fn prev_utf8_boundary(s: str, pos: u64) -> u64 {
-    let p = std.num.min(pos, s.len())
-    if p == 0u64 { return 0u64 }
-    let i = p - 1u64
-    while i > 0u64 && (s.byte(i) & 0xC0u8) == 0x80u8 {
-        i = i - 1u64
-    }
-    i
-}
-
-priv fn next_utf8_boundary(s: str, pos: u64) -> u64 {
-    let n = s.len()
-    let p = std.num.min(pos, n)
-    if p >= n { return n }
-    let i = p + 1u64
-    while i < n && (s.byte(i) & 0xC0u8) == 0x80u8 {
-        i = i + 1u64
-    }
-    i
-}
-
-priv fn multiline_replace_range(text: str, lo: u64, hi: u64, ins: str, max_bytes: u64) -> (str, u64, bool) {
-    let n = text.len()
-    let slo = snap_utf8_boundary(text, lo)
-    let shi = snap_utf8_boundary(text, std.num.max(slo, hi))
-    if ins.len() > 0u64 && n - (shi - slo) + ins.len() > max_bytes { return (text.clone(), slo, false) }
-    let out = ""
-    if slo > 0u64 { out.push(text[0u64..slo]) }
-    if ins.len() > 0u64 { out.push(ins) }
-    if shi < n { out.push(text[shi..n]) }
-    (out, slo + ins.len(), ins.len() > 0u64 || shi > slo)
-}
-
-priv fn ml_line_bounds(text: str, pos: u64) -> (u64, u64) {
-    let n = text.len()
-    let p = std.num.min(pos, n)
-    let start = p
-    while start > 0u64 && text.byte(start - 1u64) != '\n' { start = start - 1u64 }
-    let end = p
-    while end < n && text.byte(end) != '\n' { end = end + 1u64 }
-    (start, end)
-}
-
 priv fn ml_build_visual_lines(ui: view UiContext, text: str, max_w: i32, wrap: bool) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
     let n = text.len()
@@ -1255,26 +1204,46 @@ priv fn ml_build_visual_lines(ui: view UiContext, text: str, max_w: i32, wrap: b
     while true {
         let end = start
         while end < n && text.byte(end) != '\n' { end = end + 1u64 }
-        if !wrap || max_w <= 8 || end == start {
+        if !wrap || max_w <= 8 || end == start || ui.measure_text(text[start..end]) <= max_w {
             out.push((start, end))
         } else {
             let ls = start
             while ls < end {
-                let le = ls
-                let last_sp = end + 1u64
-                while le < end {
-                    let np = next_utf8_boundary(text, le)
-                    let w = ui.measure_text(text[ls..np])
-                    if w > max_w && le > ls { break }
-                    if text.byte(le) == ' ' { last_sp = np }
-                    le = np
+                // Binary search the longest UTF-8 prefix from `ls` that fits in `max_w`.
+                let lo = ls
+                let hi = end
+                while lo < hi {
+                    let mid_raw = lo + (hi - lo) / 2u64
+                    let mid = snap_utf8_boundary(text, mid_raw)
+                    let mid_next = tb_next_utf8(text, mid)
+                    if ui.measure_text(text[ls..mid_next]) <= max_w {
+                        lo = mid_next
+                    } else {
+                        hi = mid
+                    }
                 }
-                if le < end && last_sp <= end && last_sp > ls {
-                    out.push((ls, last_sp))
-                    ls = last_sp
+                let le = if lo > ls { lo } else { tb_next_utf8(text, ls) }
+                if le < end {
+                    let sp = le
+                    let found_sp = end + 1u64
+                    while sp > ls {
+                        let ps = tb_prev_utf8(text, sp)
+                        if text.byte(ps) == ' ' {
+                            found_sp = sp
+                            break
+                        }
+                        sp = ps
+                    }
+                    if found_sp <= end && found_sp > ls {
+                        out.push((ls, found_sp))
+                        ls = found_sp
+                    } else {
+                        out.push((ls, le))
+                        ls = le
+                    }
                 } else {
-                    out.push((ls, le))
-                    ls = le
+                    out.push((ls, end))
+                    ls = end
                 }
             }
         }
@@ -1283,22 +1252,6 @@ priv fn ml_build_visual_lines(ui: view UiContext, text: str, max_w: i32, wrap: b
     }
     if out.len() == 0u64 { out.push((0u64, 0u64)) }
     out
-}
-
-priv fn ml_byte_at_x(ui: view UiContext, text: str, ls: u64, le: u64, rel_x: f32) -> u64 {
-    if le <= ls || rel_x <= 0.0f32 { return ls }
-    let best = ls
-    let best_d = rel_x.abs()
-    let p = ls
-    while p < le {
-        let np = next_utf8_boundary(text, p)
-        let wx = ui.measure_text(text[ls..np]).to_f32()
-        let d = (wx - rel_x).abs()
-        if d <= best_d { best_d = d; best = np }
-        if wx > rel_x + best_d { break }
-        p = np
-    }
-    best
 }
 
 priv fn ml_visual_row_of(lines: [(u64, u64)], cursor: u64, wrap_end: bool) -> u64 {
@@ -1337,6 +1290,7 @@ priv fn multiline_edit_core(
     state.cursor_byte = snap_utf8_boundary(text, state.cursor_byte)
     state.anchor_byte = snap_utf8_boundary(text, state.anchor_byte)
     let vlines = ml_build_visual_lines(ui, text, inner_w, state.word_wrap)
+    let text_dirty = false
     let hovered = ui_point_in_ctx(ui, bounds, ui.mouse)
     if id != 0u32 { ui_register_focusable(mut ui, id, bounds) }
     if id != 0u32 && hovered {
@@ -1344,7 +1298,7 @@ priv fn multiline_edit_core(
         ui.hot_sub = 0u8
     }
     let caret_moved = false
-    if ui.mouse_pressed && !ui_is_blocked_by_modal(ui) {
+    if ui.mouse_pressed && !ui_is_blocked_by_modal(ui) && !ui_is_blocked_by_popup(ui) && !ui.popup_consumed_click {
         if id != 0u32 && hovered && ui.active_id == 0u32 {
             ui.focus_id = id
             ui.active_id = id
@@ -1353,7 +1307,7 @@ priv fn multiline_edit_core(
             let row_i = std.num.clamp(((ui.mouse.y - ly0) / row_h.to_f32()).to_i64(), 0i64, (vlines.len() - 1u64).to_i64()).to_u64()
             let sp = vlines[row_i]
             let rx = ui.mouse.x - (bounds.x + pad).to_f32() + (if state.word_wrap { 0.0f32 } else { state.scroll_x })
-            let pos = ml_byte_at_x(ui, text, sp.0, sp.1, rx)
+            let pos = tb_byte_at_range_x(ui, text, sp.0, sp.1, rx)
             state.wrap_end_affinity = row_i + 1u64 < vlines.len() && vlines[row_i + 1u64].0 == sp.1 && pos == sp.1 && sp.1 > sp.0
             state.set_caret(pos, ui.modifiers.shift)
             state.preferred_col_x = -1
@@ -1370,7 +1324,7 @@ priv fn multiline_edit_core(
             let row_i = std.num.clamp(((ui.mouse.y - ly0) / row_h.to_f32()).to_i64(), 0i64, (vlines.len() - 1u64).to_i64()).to_u64()
             let sp = vlines[row_i]
             let rx = ui.mouse.x - (bounds.x + pad).to_f32() + (if state.word_wrap { 0.0f32 } else { state.scroll_x })
-            let pos = ml_byte_at_x(ui, text, sp.0, sp.1, rx)
+            let pos = tb_byte_at_range_x(ui, text, sp.0, sp.1, rx)
             state.wrap_end_affinity = row_i + 1u64 < vlines.len() && vlines[row_i + 1u64].0 == sp.1 && pos == sp.1 && sp.1 > sp.0
             state.set_caret(pos, true)
             state.preferred_col_x = -1
@@ -1432,7 +1386,7 @@ priv fn multiline_edit_core(
                 let rng = state.selection_range(text.len())
                 if rng.1 > rng.0 {
                     cut_slice = text[rng.0..rng.1].clone()
-                    let rep = multiline_replace_range(text, rng.0, rng.1, "", max_bytes)
+                    let rep = tb_replace_range(text, rng.0, rng.1, "", max_bytes)
                     if rep.2 {
                         text = rep.0
                         state.set_caret(rep.1, false)
@@ -1447,7 +1401,7 @@ priv fn multiline_edit_core(
             }
             if clip_text_opt is .Some(pasted) {
                 let rng = state.selection_range(text.len())
-                let res = multiline_replace_range(text, rng.0, rng.1, pasted, max_bytes)
+                let res = tb_replace_range(text, rng.0, rng.1, pasted, max_bytes)
                 if res.2 {
                     text = res.0
                     state.set_caret(res.1, false)
@@ -1461,7 +1415,7 @@ priv fn multiline_edit_core(
             if !ime_on {
                 if ui.key_left {
                     let rng = state.selection_range(text.len())
-                    let np = if rng.1 > rng.0 && !ui.modifiers.shift { rng.0 } else { prev_utf8_boundary(text, state.cursor_byte) }
+                    let np = if rng.1 > rng.0 && !ui.modifiers.shift { rng.0 } else { tb_prev_utf8(text, state.cursor_byte) }
                     state.set_caret(np, ui.modifiers.shift)
                     state.wrap_end_affinity = false
                     state.preferred_col_x = -1
@@ -1469,7 +1423,7 @@ priv fn multiline_edit_core(
                 }
                 if ui.key_right {
                     let rng = state.selection_range(text.len())
-                    let np = if rng.1 > rng.0 && !ui.modifiers.shift { rng.1 } else { next_utf8_boundary(text, state.cursor_byte) }
+                    let np = if rng.1 > rng.0 && !ui.modifiers.shift { rng.1 } else { tb_next_utf8(text, state.cursor_byte) }
                     state.set_caret(np, ui.modifiers.shift)
                     state.wrap_end_affinity = false
                     state.preferred_col_x = -1
@@ -1489,7 +1443,7 @@ priv fn multiline_edit_core(
                         std.num.min(vlines.len() - 1u64, cur_row + step_rows)
                     }
                     let tsp = vlines[tgt_row]
-                    let np = ml_byte_at_x(ui, text, tsp.0, tsp.1, state.preferred_col_x.to_f32())
+                    let np = tb_byte_at_range_x(ui, text, tsp.0, tsp.1, state.preferred_col_x.to_f32())
                     state.wrap_end_affinity = tgt_row + 1u64 < vlines.len() && vlines[tgt_row + 1u64].0 == tsp.1 && np == tsp.1 && tsp.1 > tsp.0
                     state.set_caret(np, ui.modifiers.shift)
                     caret_moved = true
@@ -1521,12 +1475,12 @@ priv fn multiline_edit_core(
                 if ui.key_backspace {
                     let rng = state.selection_range(text.len())
                     if rng.1 > rng.0 {
-                        let res = multiline_replace_range(text, rng.0, rng.1, "", max_bytes)
-                        if res.2 { text = res.0; state.set_caret(res.1, false); changed = true }
+                        let res = tb_replace_range(text, rng.0, rng.1, "", max_bytes)
+                        if res.2 { text = res.0; state.set_caret(res.1, false); changed = true; text_dirty = true }
                     } else if state.cursor_byte > 0u64 {
-                        let prev_p = prev_utf8_boundary(text, state.cursor_byte)
-                        let res = multiline_replace_range(text, prev_p, state.cursor_byte, "", max_bytes)
-                        if res.2 { text = res.0; state.set_caret(res.1, false); changed = true }
+                        let prev_p = tb_prev_utf8(text, state.cursor_byte)
+                        let res = tb_replace_range(text, prev_p, state.cursor_byte, "", max_bytes)
+                        if res.2 { text = res.0; state.set_caret(res.1, false); changed = true; text_dirty = true }
                     }
                     state.wrap_end_affinity = false
                     state.preferred_col_x = -1
@@ -1535,21 +1489,21 @@ priv fn multiline_edit_core(
                 if ui.key_delete {
                     let rng = state.selection_range(text.len())
                     if rng.1 > rng.0 {
-                        let res = multiline_replace_range(text, rng.0, rng.1, "", max_bytes)
-                        if res.2 { text = res.0; state.set_caret(res.1, false); changed = true }
+                        let res = tb_replace_range(text, rng.0, rng.1, "", max_bytes)
+                        if res.2 { text = res.0; state.set_caret(res.1, false); changed = true; text_dirty = true }
                         state.wrap_end_affinity = false
                     } else if state.cursor_byte < text.len() {
-                        let next_p = next_utf8_boundary(text, state.cursor_byte)
-                        let res = multiline_replace_range(text, state.cursor_byte, next_p, "", max_bytes)
-                        if res.2 { text = res.0; state.set_caret(res.1, false); changed = true }
+                        let next_p = tb_next_utf8(text, state.cursor_byte)
+                        let res = tb_replace_range(text, state.cursor_byte, next_p, "", max_bytes)
+                        if res.2 { text = res.0; state.set_caret(res.1, false); changed = true; text_dirty = true }
                     }
                     state.preferred_col_x = -1
                     caret_moved = true
                 }
                 if ui.key_enter {
                     let rng = state.selection_range(text.len())
-                    let res = multiline_replace_range(text, rng.0, rng.1, "\n", max_bytes)
-                    if res.2 { text = res.0; state.set_caret(res.1, false); state.wrap_end_affinity = false; state.preferred_col_x = -1; changed = true; caret_moved = true }
+                    let res = tb_replace_range(text, rng.0, rng.1, "\n", max_bytes)
+                    if res.2 { text = res.0; state.set_caret(res.1, false); state.wrap_end_affinity = false; state.preferred_col_x = -1; changed = true; text_dirty = true; caret_moved = true }
                 }
             }
             if !ui.modifiers.primary_shortcut() {
@@ -1558,14 +1512,16 @@ priv fn multiline_edit_core(
                     if cp >= 32u32 && cp != 127u32 && fletch_core.is_valid_input_scalar(cp) {
                         let ch = std.text.from_scalar(cp)
                         let rng = state.selection_range(text.len())
-                        let res = multiline_replace_range(text, rng.0, rng.1, ch, max_bytes)
-                        if res.2 { text = res.0; state.set_caret(res.1, false); state.wrap_end_affinity = false; state.preferred_col_x = -1; changed = true; caret_moved = true }
+                        let res = tb_replace_range(text, rng.0, rng.1, ch, max_bytes)
+                        if res.2 { text = res.0; state.set_caret(res.1, false); state.wrap_end_affinity = false; state.preferred_col_x = -1; changed = true; text_dirty = true; caret_moved = true }
                     }
                 }
             }
         }
     }
-    vlines = ml_build_visual_lines(ui, text, inner_w, state.word_wrap)
+    if text_dirty {
+        vlines = ml_build_visual_lines(ui, text, inner_w, state.word_wrap)
+    }
     let caret_row = ml_visual_row_of(vlines, state.cursor_byte, state.wrap_end_affinity)
     let show_ime = focused && ime_on
     let ime_w_i = if show_ime { ui.measure_text(ui.ime.preedit) } else { 0 }
@@ -1611,7 +1567,15 @@ priv fn multiline_edit_core(
     let rng = state.selection_range(text.len())
     let sx_off = if state.word_wrap { 0 } else { state.scroll_x.to_i32() }
     let ly = bounds.y + pad - state.scroll_y.to_i32()
+    let clip_top = eff_clip.y
+    let clip_bot = clamp_i64_to_i32(eff_clip.y.to_i64() + eff_clip.h.to_i64())
     for i in 0..vlines.len() {
+        let row_bot = clamp_i64_to_i32(ly.to_i64() + row_h.to_i64())
+        if row_bot <= clip_top {
+            ly = clamp_i64_to_i32(ly.to_i64() + row_h.to_i64())
+            continue
+        }
+        if ly >= clip_bot { break }
         let sp = vlines[i]
         if rng.1 > rng.0 {
             let lo = std.num.max(sp.0, rng.0)
@@ -1648,9 +1612,9 @@ priv fn multiline_edit_core(
                 fletch_2d.draw_rectangle(cx, ly, 2, fh, s.accent)
             }
         }
-        ly = ly + row_h
+        ly = clamp_i64_to_i32(ly.to_i64() + row_h.to_i64())
     }
-    if ui.clip_depth > 0u64 {
+    if ui.clip_depth > 0u64 && ui.clip_depth <= ui.clip_stack.len() {
         let parent = ui.clip_stack[ui.clip_depth - 1u64]
         fletch_2d.begin_scissor_mode(parent.x, parent.y, parent.w, parent.h)
     } else {
@@ -1683,7 +1647,7 @@ pub fn ui_multiline_textbox_clipboard(
     max_bytes: u64,
     paste_requested: bool,
 ) -> bool needs { fletch_2d.Draw, fletch_core.Clipboard } {
-    let is_focused = id != 0u32 && ui.focus_id == id && !ui_is_blocked_by_modal(ui)
+    let is_focused = id != 0u32 && ui.focus_id == id && !ui_is_blocked_by_modal(ui) && !ui_is_blocked_by_popup(ui)
     let want_paste = is_focused && (paste_requested || ui.shortcut_paste || ui_has_paste_typed(ui))
     let paste_opt: Option<str> = if want_paste { .Some(fletch_core.clipboard_get_text()) } else { .None }
     let res = multiline_edit_core(mut ui, id, bounds, mut text, mut state, max_bytes, paste_opt, true)
@@ -1763,29 +1727,32 @@ pub fn ui_virtual_list(
     let vr = ui_virtual_list_range(items.len(), bounds.h, row_h, scroll_y)
     scroll_y = ui_begin_scroll(mut ui, id, bounds, vr.content_h, scroll_y)
     let vr2 = ui_virtual_list_range(items.len(), bounds.h, row_h, scroll_y)
-    let offset_y = (scroll_y.to_i64() - vr2.first_row.to_i64() * row_h.to_i64()).to_i32()
-    let y0 = bounds.y - offset_y
+    let offset_y = clamp_i64_to_i32(scroll_y.to_i64() - vr2.first_row.to_i64() * row_h.to_i64())
+    let y0 = clamp_i64_to_i32(bounds.y.to_i64() - offset_y.to_i64())
     let vis_count = vr2.end_row - vr2.first_row
-    let rects: Vec<fletch_core.Rect> = []
-    for _i in 0..vis_count {
-        rects.push(fletch_core.Rect { x: 0, y: 0, w: 0, h: 0 })
+    if ui.virtual_row_rects.len() < vis_count {
+        let grow = vis_count - ui.virtual_row_rects.len()
+        for _i in 0..grow {
+            ui.virtual_row_rects.push(fletch_core.Rect { x: 0, y: 0, w: 0, h: 0 })
+        }
     }
-    let built = ui_compute_virtual_row_rects(vr2.first_row, vr2.end_row, bounds.x, y0, bounds.w, row_h, mut rects)
+    let built = ui_compute_virtual_row_rects(vr2.first_row, vr2.end_row, bounds.x, y0, bounds.w, row_h, mut ui.virtual_row_rects)
     let changed = false
     for i in 0..built {
         let row_idx = vr2.first_row + i
-        let r = rects[i]
+        let r = ui.virtual_row_rects[i]
         let hovered = ui_point_in_ctx(ui, r, ui.mouse)
         let is_sel = selected == row_idx.to_i64()
         if id != 0u32 && hovered && ui.mouse_pressed && ui.active_id == 0u32 {
             ui.active_id = id
-            ui.active_sub = (i & 0xFFu64).to_u8()
+            ui.active_sub = 0u8
+            ui.virtual_active_row = row_idx.to_i64()
         }
         if is_sel || hovered {
             fletch_2d.draw_rectangle(r.x, r.y, r.w, r.h, if is_sel { s.selection_bg } else { s.control_hover })
         }
         ui.draw_text_at(items[row_idx], r.x + pad, r.y + (r.h - fh) / 2, s.text)
-        if id != 0u32 && ui.active_id == id && ui.active_sub == (i & 0xFFu64).to_u8() && hovered && ui.mouse_released {
+        if id != 0u32 && ui.active_id == id && ui.virtual_active_row == row_idx.to_i64() && hovered && ui.mouse_released {
             if selected != row_idx.to_i64() {
                 selected = row_idx.to_i64()
                 changed = true
@@ -1834,14 +1801,15 @@ pub fn ui_outline_row(
     let chev_r = fletch_core.Rect { x: gx, y: bounds.y, w: 14, h: bounds.h }
     let chev_clicked = false
     let pressed_here = id != 0u32 && ui.active_id == id
+    let nav_here = id != 0u32 && ui.gamepad_mode && ui.nav_focus_id == id && !ui_is_blocked_by_modal(ui) && !ui_is_blocked_by_popup(ui)
     if row.has_children {
         let chev = if row.expanded { "v" } else { ">" }
         ui.draw_text_at(chev, gx + 2, bounds.y + (bounds.h - fh) / 2, s.accent)
-        if pressed_here && ui.active_sub == 1u8 && ui_point_in_ctx(ui, chev_r, ui.mouse) && ui.mouse_released {
+        if (pressed_here && ui.active_sub == 1u8 && ui_point_in_ctx(ui, chev_r, ui.mouse) && ui.mouse_released) || (nav_here && ui.nav_left && row.expanded) || (nav_here && ui.nav_right && !row.expanded) {
             row.expanded = !row.expanded
             chev_clicked = true
         }
     }
     ui.draw_text_at(label, gx + 16, bounds.y + (bounds.h - fh) / 2, s.text)
-    !chev_clicked && pressed_here && ui.active_sub == 0u8 && hovered && ui.mouse_released
+    (!chev_clicked && pressed_here && ui.active_sub == 0u8 && hovered && ui.mouse_released) || (nav_here && ui.nav_confirm)
 }

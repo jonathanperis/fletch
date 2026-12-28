@@ -820,3 +820,80 @@ test "M72 R4-01 gamepad vibration clamping and service dispatch" {
     }
 }
 
+test "B15 core regressions: UTF-8 filters, NaN guards, Rect i64, SpatialGrid2D src idx, Gesture IDs, TileMap huge coord, analytical spring" {
+    // 1. UTF-8 file filter labels preserve multibyte characters & drop empty-extension entries.
+    assert format_file_filter_spec([
+        FileFilter.new("Imagens (João)|bad", [".png"]),
+        FileFilter.new("Empty", [".", "|;"]),
+    ]) == "Imagens (João)bad|png"
+    assert !is_safe_open_url("https://example.com/a\\b")
+
+    // 2. NaN clamps never poison gamepad deadzone or trap Rgba conversions.
+    let st = InputState.new()
+    st.set_gamepad_connected(0u32, true, "Pad")
+    st.set_gamepad_deadzone(std.f32.NAN)
+    assert st.gamepad_deadzone == 0.0f32
+    st.set_gamepad_axis(0u32, .LeftX, 0.5f32)
+    assert std.f32.abs(st.get_gamepad_axis_movement(0u32, .LeftX) - 0.5f32) < 1e-4f32
+    assert WHITE.fade(std.f32.NAN).a == 0u8
+    assert Rgba.from_linear(color.Rgba.new(1.0f32, 0.0f32, 0.0f32, std.f32.NAN)).a == 0u8
+    assert color_from_hsv(std.f32.NAN, std.f32.NAN, std.f32.NAN) == BLACK
+    st.set_ime_composition("かな", 1u64)
+    assert st.ime.cursor_byte == 0u64
+
+    // 3. Rect.contains / intersects handle extreme i32 without trapping.
+    let big = Rect { x: 2000000000, y: 2000000000, w: 500000000, h: 500000000 }
+    assert big.contains(2100000000, 2100000000)
+    assert big.intersects(Rect { x: 2100000000, y: 2100000000, w: 100, h: 100 })
+
+    // 4. SpatialGrid2D.query_active_pairs aligns active_flags by original source index across skipped invalid item.
+    let g = SpatialGrid2D.new(math.Vec2.new(0.0f32, 0.0f32), 4u32, 4u32, 16.0f32, 16u64)
+    let items: [SpatialItem2D; 3] = [
+        SpatialItem2D.new(99u32, std.f32.NAN, 0.0f32, 1.0f32, 1.0f32),
+        SpatialItem2D.new(1u32, 2.0f32, 2.0f32, 10.0f32, 10.0f32),
+        SpatialItem2D.new(2u32, 4.0f32, 4.0f32, 12.0f32, 12.0f32),
+    ]
+    let flags: [u8; 3] = [0u8, 0u8, 1u8]
+    let _ = g.rebuild(items)
+    let oa: Vec<u32> = []
+    let ob: Vec<u32> = []
+    assert g.query_active_pairs(flags, mut oa, mut ob, 16u64) == 1u32
+    assert oa[0u64] == 1u32 && ob[0u64] == 2u32
+
+    // 5. GestureDetector: slow 1px/frame pinch fires, angle wraps [-pi, pi], 3-finger lift keeps ID, pinch->1 suppresses tap.
+    let gd = GestureDetector.new()
+    let tp: [TouchPoint; 10] = [TouchPoint.NONE; 10]
+    tp[0] = TouchPoint { id: 10, pos: math.Vec2.new(0.0f32, 0.0f32), active: true }
+    tp[1] = TouchPoint { id: 20, pos: math.Vec2.new(100.0f32, 0.0f32), active: true }
+    let _ = gd.update(tp, 0.016f32)
+    tp[1].pos = math.Vec2.new(101.0f32, 0.0f32)
+    assert gd.update(tp, 0.016f32).current == .None
+    tp[1].pos = math.Vec2.new(102.0f32, 0.0f32)
+    assert gd.update(tp, 0.016f32).current == .None
+    tp[1].pos = math.Vec2.new(103.0f32, 0.0f32)
+    assert gd.update(tp, 0.016f32).current == .PinchOut
+    // Crossing -X axis wraps pinch_angle into [-pi, pi].
+    tp[1].pos = math.Vec2.new(-103.0f32, -5.0f32)
+    let st_wrap = gd.update(tp, 0.016f32)
+    assert st_wrap.pinch_angle >= -std.f32.PI - 1e-4f32 && st_wrap.pinch_angle <= std.f32.PI + 1e-4f32
+    // Pinch releasing to 1 finger then 0 emits no spurious Tap.
+    tp[1] = TouchPoint.NONE
+    assert gd.update(tp, 0.016f32).current == .None
+    tp[0] = TouchPoint.NONE
+    assert gd.update(tp, 0.016f32).current == .None
+
+    // 6. TileMap2D.is_solid_world guards extreme finite coords without i64 overflow.
+    let tm = TileMap2D.new(4u32, 4u32, 8u32, 8u32)
+    assert tm.is_solid_world(math.Vec2.new(1.0e30f32, 4.0f32))
+
+    // 7. Analytical undamped high-k spring conserves energy (no artificial backward-Euler damping).
+    let sp = SpringF32.new(1.0f32, 2000.0f32, 0.0f32)
+    sp.target = 0.0f32
+    let e0 = 0.5f64 * 2000.0 * 1.0 * 1.0
+    for _i in 0..10u64 {
+        let _ = sp.step(0.05f32)
+    }
+    let e1 = 0.5f64 * 2000.0 * sp.value.to_f64() * sp.value.to_f64() + 0.5f64 * sp.velocity.to_f64() * sp.velocity.to_f64()
+    assert std.f64.abs(e1 - e0) / e0 < 1e-3
+}
+

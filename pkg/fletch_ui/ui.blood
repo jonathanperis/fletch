@@ -185,7 +185,9 @@ pub struct UiContext {
     pub modal_rect: fletch_core.Rect
     pub prev_modal_rect: fletch_core.Rect
     top_modal_rect: fletch_core.Rect = fletch_core.Rect { x: 0, y: 0, w: 0, h: 0 }
-    modal_rect_stack: [fletch_core.Rect; 8]
+    modal_rect_stack: Vec<fletch_core.Rect>
+    virtual_row_rects: Vec<fletch_core.Rect>
+    virtual_active_row: i64
     pub pending_tooltip: str
     pub pending_tooltip_anchor: fletch_core.Rect
     pub popup_active: bool
@@ -216,14 +218,15 @@ pub struct UiContext {
     stick_down_held: bool
     stick_left_held: bool
     stick_right_held: bool
-    clip_stack: [fletch_core.Rect; 8]
+    clip_stack: Vec<fletch_core.Rect>
     clip_depth: u64
 }
 
 pub fn UiContext.new(style: UiStyle) -> UiContext {
     let chars: [u32; 16] = [0u32; 16]
-    let clips: [fletch_core.Rect; 8] = [fletch_core.Rect { x: 0, y: 0, w: 0, h: 0 }; 8]
-    let mrects: [fletch_core.Rect; 8] = [fletch_core.Rect { x: 0, y: 0, w: 0, h: 0 }; 8]
+    let clips: Vec<fletch_core.Rect> = []
+    let mrects: Vec<fletch_core.Rect> = []
+    let vrects: Vec<fletch_core.Rect> = []
     let focus_order: Vec<u32> = []
     let focus_bounds: Vec<fletch_core.Rect> = []
     UiContext {
@@ -288,6 +291,8 @@ pub fn UiContext.new(style: UiStyle) -> UiContext {
         prev_modal_rect: fletch_core.Rect { x: 0, y: 0, w: 0, h: 0 },
         top_modal_rect: fletch_core.Rect { x: 0, y: 0, w: 0, h: 0 },
         modal_rect_stack: mrects,
+        virtual_row_rects: vrects,
+        virtual_active_row: -1i64,
         pending_tooltip: "",
         pending_tooltip_anchor: fletch_core.Rect { x: 0, y: 0, w: 0, h: 0 },
         popup_active: false,
@@ -447,6 +452,8 @@ priv fn apply_raw_input(mut ui: UiContext, inp: UiRawInput, chars: [u32], char_n
     ui.hot_id = 0u32
     ui.hot_sub = 0u8
     ui.clip_depth = 0u64
+    ui.clip_stack.clear()
+    ui.modal_rect_stack.clear()
     ui.prev_modal_max_depth = ui.modal_max_depth
     ui.prev_modal_active = ui.prev_modal_max_depth > 0u32
     ui.prev_modal_rect = ui.top_modal_rect
@@ -719,8 +726,10 @@ pub fn ui_begin_modal(mut ui: UiContext, bounds: fletch_core.Rect, title: str, v
         fletch_2d.draw_rectangle(viewport.x, viewport.y, viewport.w, viewport.h, fletch_core.Rgba.new(0u8, 0u8, 0u8, 140u8))
         ui.last_viewport = viewport
     }
-    if ui.modal_depth < 8u32 {
+    if ui.modal_depth.to_u64() < ui.modal_rect_stack.len() {
         ui.modal_rect_stack[ui.modal_depth.to_u64()] = bounds
+    } else {
+        ui.modal_rect_stack.push(bounds)
     }
     ui.modal_depth = ui.modal_depth + 1u32
     if ui.modal_depth > ui.modal_max_depth {
@@ -758,7 +767,7 @@ pub fn ui_end_modal(mut ui: UiContext) {
         ui.modal_depth = ui.modal_depth - 1u32
     }
     ui.in_modal = ui.modal_depth > 0u32
-    if ui.modal_depth > 0u32 && ui.modal_depth <= 8u32 {
+    if ui.modal_depth > 0u32 && (ui.modal_depth - 1u32).to_u64() < ui.modal_rect_stack.len() {
         ui.modal_rect = ui.modal_rect_stack[(ui.modal_depth - 1u32).to_u64()]
     } else if ui.modal_depth == 0u32 {
         ui.modal_rect = fletch_core.Rect { x: 0, y: 0, w: 0, h: 0 }
@@ -813,22 +822,27 @@ priv fn rect_intersect_i64(a: fletch_core.Rect, b: fletch_core.Rect) -> fletch_c
     }
 }
 
-priv fn ui_point_in_ctx(ui: view UiContext, bounds: fletch_core.Rect, p: math.Vec2) -> bool {
+priv fn ui_point_in_ctx_ex(ui: view UiContext, id: u32, bounds: fletch_core.Rect, p: math.Vec2) -> bool {
     if ui_is_blocked_by_modal(ui) { return false }
+    let is_popup_owner = id != 0u32 && (id == ui.prev_popup_id || id == ui.popup_id)
     if ui.prev_popup_active && ui.modal_depth <= ui.prev_popup_modal_depth {
         if rect_contains_i64(ui.prev_popup_rect, p) { return false }
-        if ui.mouse_pressed || ui.mouse_released || ui.right_pressed { return false }
+        if !is_popup_owner { return false }
     }
     if ui.popup_active && ui.modal_depth <= ui.popup_modal_depth {
         if rect_contains_i64(ui.popup_rect, p) { return false }
-        if ui.mouse_pressed || ui.mouse_released || ui.right_pressed { return false }
+        if !is_popup_owner { return false }
     }
     if !rect_contains_i64(bounds, p) { return false }
-    if ui.clip_depth > 0u64 {
+    if ui.clip_depth > 0u64 && ui.clip_depth <= ui.clip_stack.len() {
         let top = ui.clip_stack[ui.clip_depth - 1u64]
         if !rect_contains_i64(top, p) { return false }
     }
     true
+}
+
+priv fn ui_point_in_ctx(ui: view UiContext, bounds: fletch_core.Rect, p: math.Vec2) -> bool {
+    ui_point_in_ctx_ex(ui, 0u32, bounds, p)
 }
 
 priv fn ui_draw_border(bounds: fletch_core.Rect, thick: i32, col: fletch_core.Rgba) needs { fletch_2d.Draw } {
@@ -844,9 +858,9 @@ pub fn ui_panel(ui: view UiContext, bounds: fletch_core.Rect, title: str) needs 
     let pad = ui_pad(s)
     fletch_2d.draw_rectangle(bounds.x, bounds.y, bounds.w, bounds.h, s.panel_bg)
     if title.len() > 0u64 {
-        let bar_h = std.num.min(bounds.h, fh + pad * 2)
+        let bar_h = std.num.min(bounds.h, clamp_i64_to_i32(fh.to_i64() + pad.to_i64() * 2i64))
         fletch_2d.draw_rectangle(bounds.x, bounds.y, bounds.w, bar_h, s.control_bg)
-        ui.draw_text_at(title, bounds.x + pad, bounds.y + (bar_h - fh) / 2, s.text)
+        ui.draw_text_at(title, clamp_i64_to_i32(bounds.x.to_i64() + pad.to_i64()), bounds.y + (bar_h - fh) / 2, s.text)
     }
     ui_draw_border(bounds, s.border_width, s.border)
 }
@@ -881,7 +895,7 @@ pub fn ui_progress_bar(ui: view UiContext, bounds: fletch_core.Rect, value_raw: 
 
 priv fn ui_button_sub(mut ui: UiContext, id: u32, sub: u8, bounds: fletch_core.Rect, label: str) -> bool needs { fletch_2d.Draw } {
     if bounds.w <= 0 || bounds.h <= 0 { return false }
-    let hovered = ui_point_in_ctx(ui, bounds, ui.mouse)
+    let hovered = ui_point_in_ctx_ex(ui, id, bounds, ui.mouse)
     let is_valid_id = id != 0u32
     if is_valid_id && sub == 0u8 {
         ui_register_focusable(mut ui, id, bounds)
@@ -1091,37 +1105,29 @@ priv fn trim_last_utf8_char(s: str) -> str {
     s[0u64..keep]
 }
 
-priv fn textbox_visible_tail(text: str, inner_w: i32, font_px: i32) -> str {
+priv fn textbox_visible_tail(ui: view UiContext, text: str, inner_w: i32) -> str {
     if inner_w <= 0 || text.len() == 0u64 { return "" }
-    let clean = ""
-    let n = text.len()
-    let run_start = 0u64
-    for i in 0..n {
-        let b = text.byte(i)
-        if b == '\n' || b == '\r' {
-            if i > run_start {
-                clean.push(text[run_start..i])
-            }
-            run_start = i + 1u64
+    let clean = strip_newlines_single_line(text)
+    let n = clean.len()
+    if n == 0u64 || ui.measure_text(clean) <= inner_w { return clean }
+    let bounds: Vec<u64> = []
+    let p = 0u64
+    while p < n {
+        bounds.push(p)
+        p = tb_next_utf8(clean, p)
+    }
+    let lo = 0u64
+    let hi = bounds.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let s_off = bounds[mid]
+        if ui.measure_text(clean[s_off..n]) <= inner_w {
+            hi = mid
+        } else {
+            lo = mid + 1u64
         }
     }
-    if n > run_start {
-        clean.push(text[run_start..n])
-    }
-    let scale = fletch_2d.font_scale_for_size(font_px)
-    let glyph_step = fletch_2d.FONT_GLYPH_W * scale
-    if glyph_step <= 0 { return clean }
-    let max_chars = (inner_w / glyph_step).to_u64()
-    if max_chars == 0u64 { return "" }
-    if clean.len() <= max_chars {
-        clean
-    } else {
-        let start = clean.len() - max_chars
-        while start < clean.len() && (clean.byte(start) & 0xC0u8) == 0x80u8 {
-            start = start + 1u64
-        }
-        clean[start..clean.len()].clone()
-    }
+    if lo >= bounds.len() { "" } else { clean[bounds[lo]..n].clone() }
 }
 
 /// Persistent caret, selection, and horizontal scroll state for `ui_textbox_ex` / `ui_textbox_clipboard`.
@@ -1178,24 +1184,33 @@ priv fn tb_next_utf8(s: str, pos: u64) -> u64 {
     i
 }
 
-priv fn tb_byte_at_x(ui: view UiContext, line: str, rel_x: f32) -> u64 {
-    let n = line.len()
-    if n == 0u64 || rel_x <= 0.0f32 { return 0u64 }
-    let best = 0u64
-    let best_d = rel_x.abs()
-    let p = 0u64
-    while p < n {
-        let np = tb_next_utf8(line, p)
-        let wx = ui.measure_text(line[0u64..np]).to_f32()
-        let d = (wx - rel_x).abs()
-        if d <= best_d {
-            best_d = d
-            best = np
+priv fn tb_byte_at_range_x(ui: view UiContext, text: str, ls: u64, le: u64, rel_x: f32) -> u64 {
+    if le <= ls || rel_x <= 0.0f32 { return ls }
+    let total_w = ui.measure_text(text[ls..le]).to_f32()
+    if rel_x >= total_w { return le }
+    let lo = ls
+    let hi = le
+    while lo < hi {
+        let mid_raw = lo + (hi - lo) / 2u64
+        let mid = snap_utf8_boundary(text, mid_raw)
+        let mid_next = std.num.min(tb_next_utf8(text, mid), hi)
+        if mid_next <= lo { break }
+        let wm = ui.measure_text(text[ls..mid_next]).to_f32()
+        if wm < rel_x {
+            lo = mid_next
+        } else {
+            hi = mid
         }
-        if wx > rel_x + best_d { break }
-        p = np
     }
-    best
+    let left_b = std.num.max(ls, snap_utf8_boundary(text, lo))
+    let right_b = if left_b < le { std.num.min(tb_next_utf8(text, left_b), le) } else { le }
+    let wl = ui.measure_text(text[ls..left_b]).to_f32()
+    let wr = ui.measure_text(text[ls..right_b]).to_f32()
+    if (rel_x - wl).abs() < (wr - rel_x).abs() { left_b } else { right_b }
+}
+
+priv fn tb_byte_at_x(ui: view UiContext, line: str, rel_x: f32) -> u64 {
+    tb_byte_at_range_x(ui, line, 0u64, line.len(), rel_x)
 }
 
 /// Clamps `pos` to `s.len()` and walks back to the nearest UTF-8 scalar boundary.
@@ -1244,7 +1259,7 @@ priv fn tb_replace_range(text: str, lo: u64, hi: u64, ins: str, max_bytes: u64) 
     let shi = snap_utf8_boundary(text, std.num.max(slo, hi))
     let kept = n - (shi - slo)
     let out = ""
-    if ins.len() > 0u64 && kept + ins.len() > max_bytes { return (text.clone(), slo, false) }
+    if ins.len() > 0u64 && (ins.len() > max_bytes || kept > max_bytes - ins.len()) { return (text.clone(), slo, false) }
     if slo > 0u64 { out.push(text[0u64..slo]) }
     if ins.len() > 0u64 { out.push(ins) }
     if shi < n { out.push(text[shi..n]) }
@@ -1275,7 +1290,7 @@ priv fn textbox_ex_core(
     let is_valid_id = id != 0u32
     if is_valid_id { ui_register_focusable(mut ui, id, bounds) }
     if is_valid_id && hovered { ui.hot_id = id; ui.hot_sub = 0u8 }
-    if ui.mouse_pressed && !ui_is_blocked_by_modal(ui) {
+    if ui.mouse_pressed && !ui_is_blocked_by_modal(ui) && !ui_is_blocked_by_popup(ui) && !ui.popup_consumed_click {
         if is_valid_id && hovered && ui.active_id == 0u32 {
             ui.focus_id = id
             ui.active_id = id
@@ -1501,7 +1516,7 @@ pub fn ui_textbox_clipboard(
     mut state: UiTextboxState,
     max_bytes: u64,
 ) -> bool needs { fletch_2d.Draw, fletch_core.Clipboard } {
-    let is_focused = id != 0u32 && ui.focus_id == id && !ui_is_blocked_by_modal(ui)
+    let is_focused = id != 0u32 && ui.focus_id == id && !ui_is_blocked_by_modal(ui) && !ui_is_blocked_by_popup(ui)
     let want_paste = is_focused && (ui.shortcut_paste || ui_has_paste_typed(ui))
     let paste_opt: Option<str> = if want_paste { .Some(fletch_core.clipboard_get_text()) } else { .None }
     let res = textbox_ex_core(mut ui, id, bounds, mut text, mut state, max_bytes, paste_opt, true)
@@ -1533,7 +1548,7 @@ pub fn ui_textbox(
         ui.hot_id = id
         ui.hot_sub = 0u8
     }
-    if ui.mouse_pressed && !ui_is_blocked_by_modal(ui) {
+    if ui.mouse_pressed && !ui_is_blocked_by_modal(ui) && !ui_is_blocked_by_popup(ui) && !ui.popup_consumed_click {
         if is_valid_id && hovered && ui.active_id == 0u32 {
             ui.focus_id = id
             ui.active_id = id
@@ -1559,7 +1574,7 @@ pub fn ui_textbox(
             ui.focus_id = 0u32
             focused = false
         } else {
-            if !ime_on && (ui.key_backspace || ui.key_delete) {
+            if !ime_on && ui.key_backspace {
                 let next_text = trim_last_utf8_char(text).clone()
                 text = next_text
             }
@@ -1568,7 +1583,7 @@ pub fn ui_textbox(
                     let cp = ui.typed_chars[i]
                     if cp >= 32u32 && cp != 127u32 && fletch_core.is_valid_input_scalar(cp) {
                         let ch = std.text.from_scalar(cp)
-                        if text.len() + ch.len() <= max_bytes {
+                        if ch.len() <= max_bytes && text.len() <= max_bytes - ch.len() {
                             text.push(ch)
                         }
                     }
@@ -1589,7 +1604,7 @@ pub fn ui_textbox(
     ui_draw_focus_ring(ui, id, bounds)
     let inner_w = std.num.max(0, bounds.w - pad * 2)
     let show_ime = focused && ime_on
-    let shown = textbox_visible_tail(text, inner_w, ui_font_px(s))
+    let shown = textbox_visible_tail(ui, text, inner_w)
     let ty = clamp_i64_to_i32(bounds.y.to_i64() + (bounds.h.to_i64() - fh.to_i64()) / 2i64)
     if show_ime {
         let clip_r = fletch_core.Rect { x: bounds.x + pad, y: bounds.y + 1, w: inner_w, h: std.num.max(0, bounds.h - 2) }
@@ -1676,10 +1691,12 @@ pub fn ui_begin_scroll(
     } else {
         clean_r
     }
-    if ui.clip_depth < 8u64 {
+    if ui.clip_depth < ui.clip_stack.len() {
         ui.clip_stack[ui.clip_depth] = clip_r
-        ui.clip_depth = ui.clip_depth + 1u64
+    } else {
+        ui.clip_stack.push(clip_r)
     }
+    ui.clip_depth = ui.clip_depth + 1u64
     fletch_2d.begin_scissor_mode(clip_r.x, clip_r.y, clip_r.w, clip_r.h)
     sy
 }
@@ -1689,10 +1706,48 @@ pub fn ui_end_scroll(mut ui: UiContext) needs { fletch_2d.Draw } {
     if ui.clip_depth > 0u64 {
         ui.clip_depth = ui.clip_depth - 1u64
     }
-    if ui.clip_depth > 0u64 {
+    if ui.clip_depth > 0u64 && ui.clip_depth <= ui.clip_stack.len() {
         let parent = ui.clip_stack[ui.clip_depth - 1u64]
         fletch_2d.begin_scissor_mode(parent.x, parent.y, parent.w, parent.h)
     } else {
         fletch_2d.end_scissor_mode()
     }
+}
+
+/// Shrinks `r` on all sides by `pad` pixels (clamped non-negative, overflow-safe).
+pub fn ui_rect_inset(r: fletch_core.Rect, pad: i32) -> fletch_core.Rect {
+    let p = std.num.max(0, pad).to_i64()
+    let x = clamp_i64_to_i32(r.x.to_i64() + p)
+    let y = clamp_i64_to_i32(r.y.to_i64() + p)
+    let w = clamp_i64_to_i32(std.num.max(0i64, r.w.to_i64() - p * 2i64))
+    let h = clamp_i64_to_i32(std.num.max(0i64, r.h.to_i64() - p * 2i64))
+    fletch_core.Rect { x, y, w, h }
+}
+
+/// Returns the `idx`-th rectangle in an equal-width horizontal row of `count` cells inside `bounds`.
+pub fn ui_layout_row(bounds: fletch_core.Rect, idx: i32, count: i32, gap: i32) -> fletch_core.Rect {
+    if count <= 0 || idx < 0 || idx >= count || bounds.w <= 0 || bounds.h <= 0 {
+        return fletch_core.Rect { x: bounds.x, y: bounds.y, w: 0, h: 0 }
+    }
+    let g = std.num.max(0, gap).to_i64()
+    let total_gap = g * (count - 1).to_i64()
+    let avail = std.num.max(0i64, bounds.w.to_i64() - total_gap)
+    let cell_w = avail / count.to_i64()
+    let x0 = bounds.x.to_i64() + idx.to_i64() * (cell_w + g)
+    let w = if idx + 1 == count { std.num.max(0i64, bounds.x.to_i64() + bounds.w.to_i64() - x0) } else { cell_w }
+    fletch_core.Rect { x: clamp_i64_to_i32(x0), y: bounds.y, w: clamp_i64_to_i32(w), h: bounds.h }
+}
+
+/// Returns the `idx`-th rectangle in an equal-height vertical column of `count` cells inside `bounds`.
+pub fn ui_layout_col(bounds: fletch_core.Rect, idx: i32, count: i32, gap: i32) -> fletch_core.Rect {
+    if count <= 0 || idx < 0 || idx >= count || bounds.w <= 0 || bounds.h <= 0 {
+        return fletch_core.Rect { x: bounds.x, y: bounds.y, w: 0, h: 0 }
+    }
+    let g = std.num.max(0, gap).to_i64()
+    let total_gap = g * (count - 1).to_i64()
+    let avail = std.num.max(0i64, bounds.h.to_i64() - total_gap)
+    let cell_h = avail / count.to_i64()
+    let y0 = bounds.y.to_i64() + idx.to_i64() * (cell_h + g)
+    let h = if idx + 1 == count { std.num.max(0i64, bounds.y.to_i64() + bounds.h.to_i64() - y0) } else { cell_h }
+    fletch_core.Rect { x: bounds.x, y: clamp_i64_to_i32(y0), w: bounds.w, h: clamp_i64_to_i32(h) }
 }

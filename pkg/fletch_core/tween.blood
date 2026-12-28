@@ -403,20 +403,55 @@ priv fn step_spring_scalar(pos: f32, vel: f32, target: f32, stiffness: f32, damp
     let p0 = if pos.is_finite() { pos } else { 0.0f32 }
     let v0 = if vel.is_finite() { vel } else { 0.0f32 }
     let tgt = if target.is_finite() { target } else { p0 }
-    let k = std.f32.clamp(if stiffness.is_finite() { stiffness } else { 100.0f32 }, 0.0f32, 2000.0f32)
-    let c = std.f32.clamp(if damping.is_finite() { damping } else { 20.0f32 }, 0.0f32, 200.0f32)
-    let dt = std.f32.clamp(if dt_raw.is_finite() { dt_raw } else { 0.0f32 }, 0.0f32, 0.05f32)
-    if dt <= 0.0f32 { return (p0, v0) }
-    // Implicit backward Euler is unconditionally L-stable for all stiffness k >= 0 and damping c >= 0.
-    let sub_steps: u32 = if k > 400.0f32 || c > 80.0f32 { 4u32 } else { 2u32 }
-    let h = dt / sub_steps.to_f32()
-    let p = p0
-    let v = v0
-    for _i in 0..sub_steps {
-        let denom = 1.0f32 + h * c + h * h * k
-        v = (v + h * k * (tgt - p)) / denom
-        p = p + h * v
+    let k = std.f32.clamp(if stiffness.is_finite() { stiffness } else { 100.0f32 }, 0.0f32, 2000.0f32).to_f64()
+    let c = std.f32.clamp(if damping.is_finite() { damping } else { 20.0f32 }, 0.0f32, 200.0f32).to_f64()
+    let dt = std.f32.clamp(if dt_raw.is_finite() { dt_raw } else { 0.0f32 }, 0.0f32, 0.05f32).to_f64()
+    if dt <= 0.0 { return (p0, v0) }
+    // Exact analytical damped harmonic oscillator (zero artificial high-k numerical damping).
+    let x0 = p0.to_f64() - tgt.to_f64()
+    let vd0 = v0.to_f64()
+    let x_out = x0
+    let v_out = vd0
+    if k <= 1e-12 {
+        if c <= 1e-12 {
+            x_out = x0 + vd0 * dt
+            v_out = vd0
+        } else {
+            let e = std.f64.exp(-c * dt)
+            x_out = x0 + (vd0 / c) * (1.0 - e)
+            v_out = vd0 * e
+        }
+    } else {
+        let omega = std.f64.sqrt(k)
+        let zeta = c / (2.0 * omega)
+        if zeta < 1.0 - 1e-6 {
+            let wd = omega * std.f64.sqrt(1.0 - zeta * zeta)
+            let alpha = zeta * omega
+            let e = std.f64.exp(-alpha * dt)
+            let cs = std.f64.cos(wd * dt)
+            let sn = std.f64.sin(wd * dt)
+            let b = (vd0 + alpha * x0) / wd
+            x_out = e * (x0 * cs + b * sn)
+            v_out = e * ((b * wd - x0 * alpha) * cs - (x0 * wd + b * alpha) * sn)
+        } else if zeta <= 1.0 + 1e-6 {
+            let e = std.f64.exp(-omega * dt)
+            let b = vd0 + omega * x0
+            x_out = e * (x0 + b * dt)
+            v_out = e * (vd0 - b * omega * dt)
+        } else {
+            let s = omega * std.f64.sqrt(zeta * zeta - 1.0)
+            let r1 = -zeta * omega + s
+            let r2 = -zeta * omega - s
+            let c1 = (vd0 - r2 * x0) / (r1 - r2)
+            let c2 = x0 - c1
+            let e1 = std.f64.exp(r1 * dt)
+            let e2 = std.f64.exp(r2 * dt)
+            x_out = c1 * e1 + c2 * e2
+            v_out = c1 * r1 * e1 + c2 * r2 * e2
+        }
     }
+    let p = (tgt.to_f64() + x_out).to_f32()
+    let v = v_out.to_f32()
     if !p.is_finite() || !v.is_finite() { (tgt, 0.0f32) } else { (p, v) }
 }
 
