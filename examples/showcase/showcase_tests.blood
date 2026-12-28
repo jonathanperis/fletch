@@ -160,3 +160,48 @@ test "Metal ASan stress: 5000 bunnies and 15-frame cellular automata texture chu
         assert fletch_mac.Offscreen.checksum() != 0u64
     }
 }
+
+test "B15 multi-threaded std.tasks.PoolTasks IslandJob3D bit-exact determinism" {
+    let wa = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 24u64, 96u64)
+    let wb = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 24u64, 96u64)
+    wa.use_tgs_solver = true
+    wb.use_tgs_solver = true
+    wa.enable_sleep = true
+    wb.enable_sleep = true
+    let _fa = wa.spawn(fletch_physics3d.Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(40.0f32, 0.5f32, 40.0f32)))
+    let _fb = wb.spawn(fletch_physics3d.Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(40.0f32, 0.5f32, 40.0f32)))
+    for isl in 0..4u64 {
+        let ox = isl.to_f32() * 6.0f32 - 9.0f32
+        let a0 = wa.spawn(fletch_physics3d.Body3DDef.box_dyn(math.Vec3.new(ox, 0.5f32, 0.0f32), math.Vec3.splat(0.45f32), 1.0f32))
+        let a1 = wa.spawn(fletch_physics3d.Body3DDef.box_dyn(math.Vec3.new(ox, 1.45f32, 0.0f32), math.Vec3.splat(0.45f32), 1.0f32))
+        let _a2 = wa.spawn(fletch_physics3d.Body3DDef.box_dyn(math.Vec3.new(ox, 2.4f32, 0.0f32), math.Vec3.splat(0.45f32), 1.0f32))
+        let b0 = wb.spawn(fletch_physics3d.Body3DDef.box_dyn(math.Vec3.new(ox, 0.5f32, 0.0f32), math.Vec3.splat(0.45f32), 1.0f32))
+        let b1 = wb.spawn(fletch_physics3d.Body3DDef.box_dyn(math.Vec3.new(ox, 1.45f32, 0.0f32), math.Vec3.splat(0.45f32), 1.0f32))
+        let _b2 = wb.spawn(fletch_physics3d.Body3DDef.box_dyn(math.Vec3.new(ox, 2.4f32, 0.0f32), math.Vec3.splat(0.45f32), 1.0f32))
+        if isl < 2u64 {
+            let _ja = wa.add_distance_joint(a0, a1, math.Vec3.new(0.0f32, 0.45f32, 0.0f32), math.Vec3.new(0.0f32, -0.45f32, 0.0f32), 0.1f32)
+            let _jb = wb.add_distance_joint(b0, b1, math.Vec3.new(0.0f32, 0.45f32, 0.0f32), math.Vec3.new(0.0f32, -0.45f32, 0.0f32), 0.1f32)
+        }
+    }
+    let dt = 1.0f32 / 60.0f32
+    let max_jobs: u64 = 0u64
+    for _tick in 0..20u64 {
+        let _ = wa.step_islands(dt, 6u32)
+        provide { std.tasks.PoolTasks } {
+            let st = wb.begin_island_step(dt, 6u32)
+            if st.job_count > max_jobs {
+                max_jobs = st.job_count
+            }
+            if !st.early_exit && st.job_count >= 2u64 {
+                std.tasks.par_for_chunks_mut(mut wb.island_jobs[0..st.job_count], 1u64) { _ci, mut chunk =>
+                    if chunk.len() > 0u64 {
+                        chunk[0u64].solve()
+                    }
+                }
+            }
+            let _ = wb.finish_island_step(st)
+        }
+    }
+    assert max_jobs >= 4u64
+    assert wa.state_checksum() == wb.state_checksum()
+}

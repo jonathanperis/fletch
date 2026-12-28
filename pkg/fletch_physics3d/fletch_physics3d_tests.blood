@@ -4116,3 +4116,134 @@ test "PR1D2 physics3d sim: 16-gon hull clip, dt parity, island softness, snapsho
     let cmp_id = w_rr.register_compound(move cmp)
     assert body_shape_min_extent(w_rr.hulls, w_rr.compounds, .Compound { compound: cmp_id }) < 0.2f32
 }
+
+test "B15 WorldBvhCursor3D unsynced dynamic parity, static counters, and expanded Collision3D service" {
+    let cw = CollisionWorld3D.new(32u64)
+    let hf = fletch_3d.TerrainField.flat(4u32, 4u32, 2.0f32, math.Vec3.ZERO, 0.0f32)
+    let hf_id = cw.register_heightfield(move hf)
+    let hf_col = cw.spawn(Collider3DDef {
+        shape: .Heightfield { field: hf_id },
+        pos: math.Vec3.ZERO,
+        rot: math.Quat.IDENTITY,
+        motion: .Static,
+        filter: fletch_core.CollisionFilter.world_solid(),
+        surface: fletch_core.SurfacePropId.DEFAULT,
+        owner_body: Body3DId.NONE,
+        owner_node: fletch_core.NodeId.NONE,
+        user_tag: 1u64,
+    })
+    assert cw.static_hf_collider_count == 1u64
+    // Dirty static heightfield must still report CONTENTS_SOLID for points deep underground.
+    let (ug_c, _, ug_id) = cw.point_contents(math.Vec3.new(2.0f32, -10.0f32, 2.0f32))
+    assert (ug_c & fletch_core.CONTENTS_SOLID) != 0u32 && ug_id == hf_col
+    let sb = cw.spawn(Collider3DDef.static_box(math.Vec3.new(0.0f32, 1.0f32, 0.0f32), math.Vec3.new(1.0f32, 1.0f32, 1.0f32)))
+    let _ = cw.spawn(Collider3DDef.static_box(math.Vec3.new(4.0f32, 1.0f32, 0.0f32), math.Vec3.new(1.0f32, 1.0f32, 1.0f32)))
+    let sens_filter = fletch_core.CollisionFilter.trigger()
+    assert cw.static_sensor_count == 0u64
+    assert cw.set_filter(sb, sens_filter)
+    assert cw.static_sensor_count == 1u64
+    assert cw.set_filter(sb, fletch_core.CollisionFilter.world_solid())
+    assert cw.static_sensor_count == 0u64
+
+    let dyn_b = cw.spawn(Collider3DDef {
+        shape: .Box { half_extents: math.Vec3.splat(0.5f32) },
+        pos: math.Vec3.new(10.0f32, 2.0f32, 0.0f32),
+        rot: math.Quat.IDENTITY,
+        motion: .Dynamic,
+        filter: fletch_core.CollisionFilter.prop(),
+        surface: fletch_core.SurfacePropId.DEFAULT,
+        owner_body: Body3DId.NONE,
+        owner_node: fletch_core.NodeId.NONE,
+        user_tag: 99u64,
+    })
+    cw.sync_broadphase()
+    // Move dynamic collider WITHOUT calling sync_broadphase() — live DynamicBvh3D must serve all 11 queries!
+    let moved_p = math.Vec3.new(-4.0f32, 1.0f32, 0.0f32)
+    assert cw.set_transform(dyn_b, moved_p, math.Quat.IDENTITY)
+    let qf = QueryFilter3D.default()
+    let tr = cw.trace_ray(math.Vec3.new(-8.0f32, 1.0f32, 0.0f32), math.Vec3.X, 20.0f32, qf)
+    assert tr.hit && tr.collider == dyn_b
+    let rbuf: [TraceResult3D; 4] = [TraceResult3D.MISS, TraceResult3D.MISS, TraceResult3D.MISS, TraceResult3D.MISS]
+    assert cw.trace_ray_all_into(math.Vec3.new(-8.0f32, 1.0f32, 0.0f32), math.Vec3.X, 20.0f32, qf, mut rbuf) == 3u64
+    assert rbuf[0u64].collider == dyn_b
+    let th = cw.trace_hull(.Sphere { radius: 0.25f32 }, math.Vec3.new(-8.0f32, 1.0f32, 0.0f32), math.Quat.IDENTITY, math.Vec3.new(20.0f32, 0.0f32, 0.0f32), qf)
+    assert th.hit && th.collider == dyn_b
+    assert cw.trace_hull_all_into(.Sphere { radius: 0.25f32 }, math.Vec3.new(-8.0f32, 1.0f32, 0.0f32), math.Quat.IDENTITY, math.Vec3.new(20.0f32, 0.0f32, 0.0f32), qf, mut rbuf) == 3u64
+    assert rbuf[0u64].collider == dyn_b
+    let (wc, _, wid) = cw.point_contents(moved_p)
+    assert (wc & fletch_core.CONTENTS_MOVEABLE) != 0u32 && wid == dyn_b
+    let pp = cw.point_project(math.Vec3.new(-4.0f32, 2.0f32, 0.0f32), qf)
+    assert pp.hit && pp.collider == dyn_b
+    let obuf: [Collider3DId; 4] = [Collider3DId.NONE; 4]
+    assert cw.overlap_aabb_into(math.Vec3.new(-4.6f32, 0.4f32, -0.6f32), math.Vec3.new(-3.4f32, 1.6f32, 0.6f32), qf, mut obuf) == 1u64
+    assert obuf[0u64] == dyn_b
+    assert cw.overlap_shape_into(.Sphere { radius: 0.4f32 }, moved_p, math.Quat.IDENTITY, qf, mut obuf) == 1u64
+    assert obuf[0u64] == dyn_b
+    let pbuf: [MoverPlane3D; 4] = [MoverPlane3D { normal: math.Vec3.Y, offset: 0.0f32, collider: Collider3DId.NONE, surface: fletch_core.SurfacePropId.DEFAULT }; 4]
+    assert cw.collide_mover_into(0.25f32, 0.25f32, math.Vec3.new(-6.0f32, 1.0f32, 0.0f32), math.Vec3.new(3.0f32, 0.0f32, 0.0f32), qf, mut pbuf) >= 1u64
+    let scbuf: [ShapeContact3D; 4] = [ShapeContact3D.MISS; 4]
+    assert cw.collide_shape_all_into(.Sphere { radius: 0.4f32 }, moved_p, math.Quat.IDENTITY, qf, mut scbuf) == 1u64
+    assert scbuf[0u64].collider == dyn_b
+    let ds = cw.distance_shape(.Sphere { radius: 0.25f32 }, math.Vec3.new(-6.0f32, 1.0f32, 0.0f32), math.Quat.IDENTITY, 10.0f32, qf)
+    assert ds.hit && ds.collider == dyn_b && std.f32.abs(ds.distance - 1.25f32) < 0.05f32
+
+    assert cw.despawn(hf_col)
+    assert cw.static_hf_collider_count == 0u64
+    assert cw.unregister_heightfield(hf_id)
+
+    provide { Collision3D.World(16u64) } {
+        let a = Collision3D.Control.spawn(Collider3DDef.static_box(math.Vec3.ZERO, math.Vec3.splat(1.0f32)))
+        Collision3D.sync_broadphase()
+        let qf2 = QueryFilter3D.default()
+        let (c_all, _, _) = Collision3D.point_contents_filtered(math.Vec3.ZERO, qf2)
+        assert (c_all & fletch_core.CONTENTS_SOLID) != 0u32
+        let qf_ign = QueryFilter3D { mask: fletch_core.MASK_ALL, ignore_collider: a, ignore_body: Body3DId.NONE, ignore_sub_group: 0, include_sensors: true }
+        let (c_ign, _, _) = Collision3D.point_contents_filtered(math.Vec3.ZERO, qf_ign)
+        assert c_ign == fletch_core.CONTENTS_EMPTY
+        let h_buf: [TraceResult3D; 4] = [TraceResult3D.MISS, TraceResult3D.MISS, TraceResult3D.MISS, TraceResult3D.MISS]
+        let sc_buf: [ShapeContact3D; 4] = [ShapeContact3D.MISS; 4]
+        let pl_buf: [MoverPlane3D; 4] = [MoverPlane3D { normal: math.Vec3.Y, offset: 0.0f32, collider: Collider3DId.NONE, surface: fletch_core.SurfacePropId.DEFAULT }; 4]
+        let ph_buf: [CharacterPushHit3D; 4] = [CharacterPushHit3D.NONE; 4]
+        let nh = Collision3D.trace_hull_all_into(.Sphere { radius: 0.25f32 }, math.Vec3.new(-3.0f32, 0.0f32, 0.0f32), math.Quat.IDENTITY, math.Vec3.new(6.0f32, 0.0f32, 0.0f32), qf2, mut h_buf)
+        assert nh == 1u64
+        let nc = Collision3D.collide_shape_all_into(.Sphere { radius: 0.5f32 }, math.Vec3.ZERO, math.Quat.IDENTITY, qf2, mut sc_buf)
+        assert nc == 1u64
+        let np = Collision3D.collide_mover_into(0.3f32, 0.3f32, math.Vec3.new(-2.0f32, 0.0f32, 0.0f32), math.Vec3.new(2.0f32, 0.0f32, 0.0f32), qf2, mut pl_buf)
+        assert np >= 1u64
+        let d_res = Collision3D.distance_shape(.Sphere { radius: 0.25f32 }, math.Vec3.new(3.0f32, 0.0f32, 0.0f32), math.Quat.IDENTITY, 5.0f32, qf2)
+        assert d_res.hit
+        let (mr, _phn) = Collision3D.move_and_slide_capsule_ex(math.Vec3.new(-1.35f32, 0.0f32, 0.0f32), math.Vec3.new(30.0f32, 0.0f32, 0.0f32), 1.0f32 / 60.0f32, 0.25f32, 0.25f32, 45.0f32, 0.2f32, math.Vec3.Y, false, 0.0f32, qf2, mut ph_buf)
+        assert mr.on_wall && mr.hit_count > 0u32
+    }
+
+    // 256-box static grid: QuadBvh3D trace_ray fast-path must match trace_ray_brute exactly.
+    let grid_w = CollisionWorld3D.new(288u64)
+    for gx in 0..16u64 {
+        for gz in 0..16u64 {
+            let px = (gx.to_f32() - 7.5f32) * 3.0f32
+            let pz = (gz.to_f32() - 7.5f32) * 3.0f32
+            let py = ((gx * 7u64 + gz * 3u64) % 5u64).to_f32() * 0.4f32
+            let _ = grid_w.spawn(Collider3DDef.static_box(math.Vec3.new(px, py, pz), math.Vec3.new(0.6f32, 0.8f32, 0.6f32)))
+        }
+    }
+    grid_w.sync_broadphase()
+    let qf_g = QueryFilter3D.default()
+    let grid_hits = 0u64
+    for ri in 0..120u64 {
+        let ang = ri.to_f32() * 0.173f32
+        let ox = std.f32.cos(ang) * 32.0f32
+        let oz = std.f32.sin(ang) * 32.0f32
+        let oy = ((ri % 7u64).to_f32() - 2.0f32) * 0.5f32
+        let orig = math.Vec3.new(ox, oy, oz)
+        let dir = math.Vec3.new(-ox + (ri % 5u64).to_f32() - 2.0f32, 0.25f32 - oy * 0.4f32, -oz).normalize_or_zero()
+        let h_fast = grid_w.trace_ray(orig, dir, 80.0f32, qf_g)
+        let h_brute = grid_w.trace_ray_brute(orig, dir, 80.0f32, qf_g)
+        assert h_fast.hit == h_brute.hit
+        if h_fast.hit {
+            grid_hits = grid_hits + 1u64
+            assert h_fast.collider == h_brute.collider
+            assert std.f32.abs(h_fast.distance - h_brute.distance) <= 1e-4f32
+        }
+    }
+    assert grid_hits > 15u64
+}
