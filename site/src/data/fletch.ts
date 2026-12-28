@@ -115,7 +115,7 @@ export const WASM_METRICS = {
 
 export const SITE_META = {
   name: 'Fletch',
-  version: 'v0.1.0-beta.12',
+  version: 'v0.1.0-beta.13',
   bloodVersion: '0.0.22',
   repoUrl: 'https://github.com/jonathanperis/fletch',
   releasesUrl: 'https://github.com/jonathanperis/fletch/releases',
@@ -125,9 +125,9 @@ export const SITE_META = {
   authorGithub: 'https://github.com/jonathanperis',
   bmcUrl: 'https://buymeacoffee.com/jonathanperis',
   pixKey: '19362f78-50ac-49fc-ad02-a67527d15e5a',
-  testCount: 323,
+  testCount: 330,
   propertyCount: 69,
-  proofCount: 92,
+  proofCount: 93,
   workloadCount: 44,
   sectionCount: 40,
 } as const;

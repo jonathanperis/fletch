@@ -522,17 +522,18 @@
 - **Track 1 (Done, PR #16 `1e7f33d2`):** Real head-to-head local benchmarks against Box2D `v3.1.1`, Jolt Physics `v5.7.0`, and Raylib `5.5` published honestly in `docs/BENCHMARKS.md` Section 12, `docs/COMPETITIVE_AUDIT.md` Section 5/5b, and `site/src/content/docs/verification.md`.
 - **Track 2 (Done, `v0.1.0-beta.12`):** Split monolithic `pkg/fletch` (`122,700` LOC, `2,852` `pub` symbols) into an acyclic 8-package pure-Blood DAG (`fletch_core`, `fletch_audio`, `fletch_physics2d`, `fletch_2d`, `fletch_ui`, `fletch_3d`, `fletch_physics3d`, plus `1,872`-LOC umbrella `fletch`), keeping physics feature expansion frozen, verified with `4/4` external `.Git` `caps: []` consumers, `92/92` strict `--prove` kernels (`0 checked`), `323/323` tests, and smaller zero-import Wasm32 builds.
 
-## Post-M92 Track 3 — Real-Game-Driven SMW Parity (`v0.1.0-beta.13`, *Queued*)
-Grounded strictly in real friction reported by Super Mango Whimsy (Rounds 11 & 12):
-- **Round 11 P0 #2:** `BlendMode3D` (`Alpha`, `Additive`, `Opaque`) in `RenderState3D` across all 6 GPU backends + Software.
-- **Round 11 P0 #3:** `sample_env_map(dir, roughness)` inside custom WGSL `Shader3D` (`shader3d.blood` + 6 backends).
-- **Round 11 P1 #4:** GPU skeletal skinning (`MAX_BONES = 64` palette per draw across all 6 backends).
-- **Round 11 P1 #5:** Charlie microfiber `sheen` (`sheen`, `sheen_roughness`, `sheen_color`) in `Material3DExt`.
-- **Round 11 P1 #6:** `PostFxPass.fxaa()` (perceptual sRGB FXAA 3.11 for non-MSAA / WebGL2 fallback).
-- **Round 11 P2 #7:** `AudioEffect.LowPassQ { cutoff_hz, q }` + `AudioEffect.HighShelf { freq_hz, gain_db }` + KTX2 `KTXorientation` (`ru`/`rd` -> `flip_y` / vertical flip).
-- **Round 12 Metal #1:** Investigate `encoders=13` on `beta.11` vs `encoders=4` on `beta.8` in SMW `--capture-1-1` (`render_ms` improved `4.34 -> 4.00 ms`).
-- **Round 12 Metal #2:** Fix untextured vertex-color / `Material3D.albedo` wash-out on Metal vs WebGPU (suspected MSL vs WGSL sRGB-to-linear decode mismatch).
-- **Round 12 Metal #3:** Fix Metal terrain overhang/snow-cap high-frequency dark stippling vs WebGPU (`1_1_spawn.png` left cliff lip `Y<70`: `6.86% -> 19.84%`; `6_1.png` snow cap `Y<150`: `0.00% -> 54.88%`).
+## Post-M92 Track 3 — Real-Game-Driven SMW Parity (`v0.1.0-beta.13`, *Done*)
+Grounded strictly in real friction reported by Super Mango Whimsy (Rounds 11–13; Charlie microfiber `sheen` omitted because SMW solved it in PR #30, GPU skeletal skinning split into `v0.1.0-beta.14`):
+- **Round 11 P0 #2 (Done):** `BlendMode3D` (`Inherit`, `Alpha`, `Additive`, `Opaque`) in `fletch_core.RenderState3D` across all 6 GPU backends + `Headless.Software` (`.Inherit` default preserves inner `begin_blend_mode(...)` scopes).
+- **Round 11 P0 #3 (Done):** `sample_env_map(dir, roughness)` inside custom WGSL `Shader3D` (`shader3d.blood` + 5 GPU emitters + CPU, working with or without `set_skybox_3d`).
+- **Round 11 P1 #6 (Done):** `PostFxPass.fxaa()` / `fxaa_default()` (simplified single-step perceptual-luma FXAA, no span search; `PostFxKind.Fxaa = 15`, `POSTFX_KIND_COUNT = 16`).
+- **Round 11 P2 #7 (Done):** `AudioEffect.LowPassQ { cutoff_hz, q }` + `AudioEffect.HighShelf { freq_hz, gain_db }` (zero-alloc DF2T stereo biquad, proved kernel `fletch_audio.audio_apply_biquad_stereo`, `93/93` CI proofs) + KTX2 `KTXorientation` (`ru`/`rd` -> `orientation_y_up`, `flip_y`, `encode_ktx2_with_orientation`).
+- **Round 12 Metal #1 (Done):** Audited `set_render_state_3d`/`set_blend_mode` (`activeEnc` never split) with a Metal encoder-count regression test (`enc_base == 1 && enc_switched == 1`); `encoders=13` vs `4` reflects `beta.11` counting all passes instead of only 3D/shadow encoders.
+- **Round 12 Metal #2 (Done):** Fixed HDR untextured vertex-color linear decode (`lin_col = ggx_on || hdr_on`) across Metal, Vulkan, D3D11, WebGPU, WebGL2, and `Headless.Software` without double-linearizing GGX or changing legacy LDR `RGBA8`.
+- **Round 12 Metal #3 (Done):** Ported M88 slope-scaled PCSS + PCF shadow bias (`sh_tan`, `slope_bias`, per-tap `sb`) and cascade-1 bias selection to Metal, Vulkan, D3D11, and all 5 `Shader3D` `f3d_sample_shadow` emitters.
+
+## Post-M92 Track 4 — Hardware GPU Skeletal Skinning (`v0.1.0-beta.14`, *Next*)
+- **Round 11 P1 #4:** GPU skeletal skinning (`MAX_BONES = 64` palette per draw across all 6 GPU backends + `Headless.Software`).
 
 ## M93 (Trimmed) — Core 2D Game Essentials Only *(Planned)*
 - Keep: batched per-sprite custom shader / HDR tint / hit-flash (fixing `draw_text_sdf_gpu` to 1 draw call), `Screen`/`Subtract` blend modes, stencil masking, and screen-color grab (`sample_screen`).

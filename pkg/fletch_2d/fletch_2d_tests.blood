@@ -1007,3 +1007,173 @@ priv fn pad4(mut out: Vec<u8>) {
         out.push(0u8)
     }
 }
+
+priv fn str_contains_2d(hay: str, needle: str) -> bool {
+    let hl = hay.len()
+    let nl = needle.len()
+    if nl == 0u64 { return true }
+    if nl > hl { return false }
+    let limit = hl - nl + 1u64
+    for i in 0..limit {
+        let ok = true
+        for j in 0..nl {
+            if std.text.byte(hay, i + j) != std.text.byte(needle, j) {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn make_bc3_pattern_block(r0: u8, r1: u8, r2: u8, r3: u8, a0_idx: u64, a1_idx: u64, a2_idx: u64, a3_idx: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(16u64, 0u8)
+    b[0u64] = 255u8
+    b[1u64] = 0u8
+    let abits: u64 = (a0_idx & 0xFFFu64)
+        | ((a1_idx & 0xFFFu64) << 12u64)
+        | ((a2_idx & 0xFFFu64) << 24u64)
+        | ((a3_idx & 0xFFFu64) << 36u64)
+    for ai in 0..6u64 {
+        b[2u64 + ai] = ((abits >> (ai * 8u64)) & 0xFFu64).to_u8()
+    }
+    b[8u64] = 0x1Fu8; b[9u64] = 0xF8u8
+    b[10u64] = 0u8; b[11u64] = 0u8
+    b[12u64] = r0; b[13u64] = r1; b[14u64] = r2; b[15u64] = r3
+    b
+}
+
+test "M93 KTX2 KTXorientation KVD parsing, flip_y (RGBA8/BC3/partial/reject), and PostFxPass.fxaa()" {
+    // 1. RGBA8 encode_ktx2_with_orientation roundtrip ("ru" vs "rd") + flip_y.
+    let px: Vec<u8> = Vec.with_capacity_u8(16u64)
+    // Row 0: red, green; Row 1: blue, white
+    px.push(255u8); px.push(0u8); px.push(0u8); px.push(255u8)
+    px.push(0u8); px.push(255u8); px.push(0u8); px.push(255u8)
+    px.push(0u8); px.push(0u8); px.push(255u8); px.push(255u8)
+    px.push(255u8); px.push(255u8); px.push(255u8); px.push(255u8)
+    let lv: Vec<Ktx2MipLevel> = [Ktx2MipLevel { width: 2u32, height: 2u32, data: px }]
+    let k_up_bytes = encode_ktx2_with_orientation(2u32, 2u32, .Rgba8Unorm, lv, true)?
+    let k_dn_bytes = encode_ktx2_with_orientation(2u32, 2u32, .Rgba8Unorm, lv, false)?
+    let k_up = parse_ktx2_bytes(k_up_bytes)?
+    let k_dn = parse_ktx2_bytes(k_dn_bytes)?
+    assert k_up.orientation_y_up
+    assert !k_dn.orientation_y_up
+    assert k_up.flip_y()
+    assert !k_up.orientation_y_up
+    assert k_up.levels[0u64].data[0u64] == 0u8 && k_up.levels[0u64].data[2u64] == 255u8
+    assert k_up.levels[0u64].data[8u64] == 255u8 && k_up.levels[0u64].data[10u64] == 0u8
+
+    // Absent KVD defaults to orientation_y_up == false.
+    let k_abs = parse_ktx2_bytes(k_dn.to_ktx2_bytes(false)?)?
+    assert !k_abs.orientation_y_up
+
+    // Truncated / OOB KVD rejected safely.
+    let bad_kvd = encode_ktx2_with_orientation(2u32, 2u32, .Rgba8Unorm, lv, true)?
+    bad_kvd[60u64] = 0xFFu8; bad_kvd[61u64] = 0xFFu8; bad_kvd[62u64] = 0xFFu8; bad_kvd[63u64] = 0x00u8
+    let bad_oob = try { let _ = parse_ktx2_bytes(bad_kvd)?; false } catch {
+        Ktx2Error.OutOfBounds => true,
+        Ktx2Error.InvalidMagic | Ktx2Error.UnsupportedFormat | Ktx2Error.UnsupportedSupercompression | Ktx2Error.InvalidDimensions | Ktx2Error.Truncated | Ktx2Error.DecompressFailed | Ktx2Error.OutputLimitExceeded => false,
+    }
+    assert bad_oob
+    let bad_trunc = encode_ktx2_with_orientation(2u32, 2u32, .Rgba8Unorm, lv, true)?
+    bad_trunc[60u64] = 2u8; bad_trunc[61u64] = 0u8; bad_trunc[62u64] = 0u8; bad_trunc[63u64] = 0u8
+    let bad_tr_ok = try { let _ = parse_ktx2_bytes(bad_trunc)?; false } catch {
+        Ktx2Error.Truncated => true,
+        Ktx2Error.InvalidMagic | Ktx2Error.UnsupportedFormat | Ktx2Error.UnsupportedSupercompression | Ktx2Error.InvalidDimensions | Ktx2Error.OutOfBounds | Ktx2Error.DecompressFailed | Ktx2Error.OutputLimitExceeded => false,
+    }
+    assert bad_tr_ok
+
+    // 2. BC3 flip_y: 4x4 single block reverses all 4 color & alpha rows.
+    let b4 = make_bc3_pattern_block(0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x001u64, 0x002u64, 0x003u64, 0x004u64)
+    let k_bc3_4 = Ktx2Texture { width: 4u32, height: 4u32, format: .Bc3Unorm, levels: [Ktx2MipLevel { width: 4u32, height: 4u32, data: b4 }], orientation_y_up: true }
+    assert k_bc3_4.flip_y()
+    assert !k_bc3_4.orientation_y_up
+    assert k_bc3_4.levels[0u64].data[12u64] == 0x44u8 && k_bc3_4.levels[0u64].data[13u64] == 0x33u8 && k_bc3_4.levels[0u64].data[14u64] == 0x22u8 && k_bc3_4.levels[0u64].data[15u64] == 0x11u8
+    // Verify flipped 12-bit alpha rows (0x004 in row 0, 0x003 in row 1, 0x002 in row 2, 0x001 in row 3).
+    let a4_lo = k_bc3_4.levels[0u64].data[2u64].to_u64() | (k_bc3_4.levels[0u64].data[3u64].to_u64() << 8u64) | (k_bc3_4.levels[0u64].data[4u64].to_u64() << 16u64)
+    let a4_hi = k_bc3_4.levels[0u64].data[5u64].to_u64() | (k_bc3_4.levels[0u64].data[6u64].to_u64() << 8u64) | (k_bc3_4.levels[0u64].data[7u64].to_u64() << 16u64)
+    assert (a4_lo & 0xFFFu64) == 0x004u64 && ((a4_lo >> 12u64) & 0xFFFu64) == 0x003u64
+    assert (a4_hi & 0xFFFu64) == 0x002u64 && ((a4_hi >> 12u64) & 0xFFFu64) == 0x001u64
+
+    // BC3 8x8 swaps block rows AND flips rows inside every block.
+    let b8: Vec<u8> = Vec.with_capacity_u8(64u64)
+    let blk_tl = make_bc3_pattern_block(0x01u8, 0x02u8, 0x03u8, 0x04u8, 1u64, 2u64, 3u64, 4u64)
+    let blk_tr = make_bc3_pattern_block(0x11u8, 0x12u8, 0x13u8, 0x14u8, 1u64, 2u64, 3u64, 4u64)
+    let blk_bl = make_bc3_pattern_block(0x21u8, 0x22u8, 0x23u8, 0x24u8, 1u64, 2u64, 3u64, 4u64)
+    let blk_br = make_bc3_pattern_block(0x31u8, 0x32u8, 0x33u8, 0x34u8, 1u64, 2u64, 3u64, 4u64)
+    for i in 0..16u64 { b8.push(blk_tl[i]) }
+    for i in 0..16u64 { b8.push(blk_tr[i]) }
+    for i in 0..16u64 { b8.push(blk_bl[i]) }
+    for i in 0..16u64 { b8.push(blk_br[i]) }
+    let k_bc3_8 = Ktx2Texture { width: 8u32, height: 8u32, format: .Bc3Unorm, levels: [Ktx2MipLevel { width: 8u32, height: 8u32, data: b8 }], orientation_y_up: true }
+    assert k_bc3_8.flip_y()
+    assert k_bc3_8.levels[0u64].data[12u64] == 0x24u8 && k_bc3_8.levels[0u64].data[15u64] == 0x21u8
+    assert k_bc3_8.levels[0u64].data[48u64 + 12u64] == 0x14u8 && k_bc3_8.levels[0u64].data[48u64 + 15u64] == 0x11u8
+
+    // BC3 4x2 partial single block reverses only rows 0..1.
+    let b4x2 = make_bc3_pattern_block(0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 1u64, 2u64, 3u64, 4u64)
+    let k_bc3_p = Ktx2Texture { width: 4u32, height: 2u32, format: .Bc3Unorm, levels: [Ktx2MipLevel { width: 4u32, height: 2u32, data: b4x2 }], orientation_y_up: true }
+    assert k_bc3_p.flip_y()
+    assert k_bc3_p.levels[0u64].data[12u64] == 0xBBu8 && k_bc3_p.levels[0u64].data[13u64] == 0xAAu8
+    assert k_bc3_p.levels[0u64].data[14u64] == 0xCCu8 && k_bc3_p.levels[0u64].data[15u64] == 0xDDu8
+
+    // BC3 8x6 multi-block non-multiple-of-4 rejects without mutating.
+    let b8x6: Vec<u8> = Vec.filled(64u64, 0x5Au8)
+    b8x6[12u64] = 0x77u8
+    let k_bc3_bad = Ktx2Texture { width: 8u32, height: 6u32, format: .Bc3Unorm, levels: [Ktx2MipLevel { width: 8u32, height: 6u32, data: b8x6 }], orientation_y_up: true }
+    assert !k_bc3_bad.flip_y()
+    assert k_bc3_bad.orientation_y_up && k_bc3_bad.levels[0u64].data[12u64] == 0x77u8
+
+    // Multi-mip Rgba8 flip_y rejects without mutating mip 0 when mip 1 is truncated.
+    let m0: Vec<u8> = [1u8, 0u8, 0u8, 255u8, 2u8, 0u8, 0u8, 255u8, 3u8, 0u8, 0u8, 255u8, 4u8, 0u8, 0u8, 255u8]
+    let m1_short: Vec<u8> = [9u8, 0u8, 0u8, 255u8]
+    let k_rgba_bad = Ktx2Texture {
+        width: 2u32, height: 2u32, format: .Rgba8Unorm,
+        levels: [Ktx2MipLevel { width: 2u32, height: 2u32, data: m0 }, Ktx2MipLevel { width: 1u32, height: 2u32, data: m1_short }],
+        orientation_y_up: true,
+    }
+    assert !k_rgba_bad.flip_y()
+    assert k_rgba_bad.orientation_y_up && k_rgba_bad.levels[0u64].data[0u64] == 1u8 && k_rgba_bad.levels[0u64].data[8u64] == 3u8
+    assert k_bc3_bad.orientation_y_up
+    assert k_bc3_bad.levels[0u64].data[12u64] == 0x77u8
+
+    // BC7 & ASTC4x4 return false without mutating.
+    let k_bc7 = Ktx2Texture { width: 4u32, height: 4u32, format: .Bc7Unorm, levels: [Ktx2MipLevel { width: 4u32, height: 4u32, data: Vec.filled(16u64, 1u8) }], orientation_y_up: true }
+    assert !k_bc7.flip_y() && k_bc7.orientation_y_up
+    let k_astc = Ktx2Texture { width: 4u32, height: 4u32, format: .Astc4x4Unorm, levels: [Ktx2MipLevel { width: 4u32, height: 4u32, data: Vec.filled(16u64, 2u8) }], orientation_y_up: true }
+    assert !k_astc.flip_y() && k_astc.orientation_y_up
+
+    // 3. PostFxPass.fxaa() / fxaa_default() transpile across 5 targets + CPU smoothing vs flat preservation.
+    assert POSTFX_KIND_COUNT == 16u64
+    assert PostFxKind.Fxaa.code() == 15u32
+    assert postfx_kind_from_code(15u32) == .Fxaa
+    let sm = ShaderSlotMap.new()
+    let fx_src = postfx_wgsl_source(.Fxaa)
+    assert str_contains_2d(fx_src, "fxaa_luma")
+    let sid = sm.load_wgsl("m93_fxaa", fx_src)?
+    let msl = sm.emit_msl_source(sid)?
+    let g4 = sm.emit_glsl450_source(sid)?
+    let hl = sm.emit_hlsl50_source(sid)?
+    let wg = sm.emit_wgsl_2d_source(sid)?
+    let g3 = sm.emit_glsl_es300_source(sid)?
+    assert msl.len() > 40u64 && g4.len() > 40u64 && hl.len() > 40u64 && wg.len() > 40u64 && g3.len() > 40u64
+
+    let tmap = TextureSlotMap.new()
+    let img = gen_image_color(16u32, 16u32, fletch_core.Rgba.rgb(20u8, 20u8, 20u8))
+    for y in 0..16u32 {
+        for x in 0..16u32 {
+            // Diagonal staircase in top-left/bottom-right, flat gray region in bottom-left
+            if x >= y && !(x < 6u32 && y >= 10u32) {
+                image_set_pixel(mut img, x, y, fletch_core.Rgba.rgb(230u8, 230u8, 230u8))
+            }
+        }
+    }
+    let tid = tmap.insert(move img)
+    let fb = Framebuffer.new(16u32, 16u32)
+    apply_postfx_cpu_depth(mut fb, tmap, tid, fletch_core.TextureId.NONE, fletch_core.RectF.new(0.0f32, 0.0f32, 16.0f32, 16.0f32), PostFxPass.fxaa_default(), 0.0f32)
+    let p_flat = fb.get_pixel(2u32, 13u32)
+    assert p_flat.r == 20u8 && p_flat.g == 20u8 && p_flat.b == 20u8
+    let p_edge = fb.get_pixel(8u32, 8u32)
+    assert p_edge.r < 225u8 && p_edge.r > 30u8
+}

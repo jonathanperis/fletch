@@ -26,6 +26,7 @@ pub struct Ktx2Texture {
     pub height: u32
     pub format: fletch_core.CompressedTextureFormat
     pub levels: Vec<Ktx2MipLevel>
+    pub orientation_y_up: bool = false
 }
 
 pub const KTX2_MAX_DIMENSION: u32 = 16384u32
@@ -131,6 +132,8 @@ pub fn parse_ktx2_bytes(bytes: [u8]) -> Ktx2Texture fails { Ktx2Error } {
     let supercomp = read_ktx_u32(bytes, 44u64)
     let dfd_off = read_ktx_u32(bytes, 48u64)
     let dfd_len = read_ktx_u32(bytes, 52u64)
+    let kvd_off = read_ktx_u32(bytes, 56u64)
+    let kvd_len = read_ktx_u32(bytes, 60u64)
 
     let .Some(format) = ktx2_vk_to_format(vk_fmt) else {
         fail Ktx2Error.UnsupportedFormat
@@ -159,6 +162,7 @@ pub fn parse_ktx2_bytes(bytes: [u8]) -> Ktx2Texture fails { Ktx2Error } {
             fail Ktx2Error.OutOfBounds
         }
     }
+    let orientation_y_up = parse_ktx2_kvd_orientation(bytes, kvd_off.to_u64(), kvd_len.to_u64(), 80u64 + idx_bytes)?
 
     let levels: Vec<Ktx2MipLevel> = Vec.with_capacity(level_count.to_u64())
     let total_bytes: u64 = 0u64
@@ -208,7 +212,159 @@ pub fn parse_ktx2_bytes(bytes: [u8]) -> Ktx2Texture fails { Ktx2Error } {
             levels.push(Ktx2MipLevel { width: mw, height: mh, data: move dec })
         }
     }
-    Ktx2Texture { width, height, format, levels }
+    Ktx2Texture { width, height, format, levels, orientation_y_up }
+}
+
+priv fn ktx2_match_orient_key(bytes: [u8], pos: u64, kv_len: u64) -> bool {
+    if kv_len < 15u64 { return false }
+    let key: [u8; 15] = [
+        0x4Bu8, 0x54u8, 0x58u8, 0x6Fu8, 0x72u8, 0x69u8, 0x65u8, 0x6Eu8,
+        0x74u8, 0x61u8, 0x74u8, 0x69u8, 0x6Fu8, 0x6Eu8, 0x00u8,
+    ]
+    for i in 0..15u64 {
+        if bytes[pos + i] != key[i] { return false }
+    }
+    true
+}
+
+/// Scans KTX2 spec §3.11 Key/Value Data for `"KTXorientation\0"` and returns `true` when Y points up (`'u'`).
+priv fn parse_ktx2_kvd_orientation(bytes: [u8], kvd_off: u64, kvd_len: u64, min_off: u64) -> bool fails { Ktx2Error } {
+    if kvd_len == 0u64 { return false }
+    if kvd_off < min_off || kvd_off > bytes.len() || kvd_len > bytes.len() - kvd_off {
+        fail Ktx2Error.OutOfBounds
+    }
+    let end = kvd_off + kvd_len
+    let pos = kvd_off
+    let y_up = false
+    while pos < end {
+        if end - pos < 4u64 {
+            fail Ktx2Error.Truncated
+        }
+        let kv_len = read_ktx_u32(bytes, pos).to_u64()
+        pos = pos + 4u64
+        if kv_len > end - pos {
+            fail Ktx2Error.OutOfBounds
+        }
+        if ktx2_match_orient_key(bytes, pos, kv_len) {
+            let val_len = kv_len - 15u64
+            if val_len >= 2u64 {
+                let y_ch = bytes[pos + 16u64]
+                if y_ch == 0x75u8 { y_up = true } else if y_ch == 0x64u8 { y_up = false }
+            }
+        }
+        let pad = (4u64 - (kv_len & 3u64)) & 3u64
+        if pad > end - pos - kv_len {
+            fail Ktx2Error.Truncated
+        }
+        pos = pos + kv_len + pad
+    }
+    y_up
+}
+
+priv fn bc3_flip_block_rows(mut data: [u8], boff: u64, vis_rows: u64) {
+    if vis_rows <= 1u64 { return }
+    let abits: u64 = 0u64
+    for ai in 0..6u64 {
+        abits = abits | (data[boff + 2u64 + ai].to_u64() << (ai * 8u64))
+    }
+    let ar: [u64; 4] = [
+        abits & 0xFFFu64,
+        (abits >> 12u64) & 0xFFFu64,
+        (abits >> 24u64) & 0xFFFu64,
+        (abits >> 36u64) & 0xFFFu64,
+    ]
+    let cr: [u8; 4] = [
+        data[boff + 12u64],
+        data[boff + 13u64],
+        data[boff + 14u64],
+        data[boff + 15u64],
+    ]
+    let new_abits: u64 = 0u64
+    for py in 0..4u64 {
+        let src_row = if py < vis_rows { vis_rows - 1u64 - py } else { py }
+        new_abits = new_abits | (ar[src_row] << (py * 12u64))
+        data[boff + 12u64 + py] = cr[src_row]
+    }
+    for ai in 0..6u64 {
+        data[boff + 2u64 + ai] = ((new_abits >> (ai * 8u64)) & 0xFFu64).to_u8()
+    }
+}
+
+/// Flips every mip level vertically in-place and toggles `orientation_y_up`.
+/// Supports `Rgba8*` and `Bc3*` (returning `false` without mutating for `Bc7*`, `Astc4x4*`, or
+/// multi-block `Bc3*` textures whose height is not a multiple of 4).
+pub fn Ktx2Texture.flip_y(mut t: Ktx2Texture) -> bool {
+    if t.levels.len() == 0u64 { return false }
+    let max_dim = KTX2_MAX_DIMENSION.to_u64()
+    match t.format {
+        .Rgba8Unorm | .Rgba8Srgb => {
+            for li in 0..t.levels.len() {
+                let mw = t.levels[li].width.to_u64()
+                let mh = t.levels[li].height.to_u64()
+                if mw > max_dim || mh > max_dim { return false }
+                let row_bytes = mw * 4u64
+                if mh <= 1u64 || row_bytes == 0u64 { continue }
+                if t.levels[li].data.len() < row_bytes * mh { return false }
+            }
+            for li in 0..t.levels.len() {
+                let mw = t.levels[li].width.to_u64()
+                let mh = t.levels[li].height.to_u64()
+                let row_bytes = mw * 4u64
+                if mh <= 1u64 || row_bytes == 0u64 { continue }
+                let half = mh / 2u64
+                for ry in 0..half {
+                    let top = ry * row_bytes
+                    let bot = (mh - 1u64 - ry) * row_bytes
+                    for x in 0..row_bytes {
+                        let tmp = t.levels[li].data[top + x]
+                        t.levels[li].data[top + x] = t.levels[li].data[bot + x]
+                        t.levels[li].data[bot + x] = tmp
+                    }
+                }
+            }
+            t.orientation_y_up = !t.orientation_y_up
+            true
+        }
+        .Bc3Unorm | .Bc3Srgb => {
+            for li in 0..t.levels.len() {
+                let mw = t.levels[li].width.to_u64()
+                let mh = t.levels[li].height.to_u64()
+                if mw > max_dim || mh > max_dim { return false }
+                if mh > 4u64 && (mh & 3u64) != 0u64 { return false }
+                let bx_count = (mw + 3u64) / 4u64
+                let by_count = (mh + 3u64) / 4u64
+                if t.levels[li].data.len() < bx_count * by_count * 16u64 { return false }
+            }
+            for li in 0..t.levels.len() {
+                let mw = t.levels[li].width.to_u64()
+                let mh = t.levels[li].height.to_u64()
+                if mh <= 1u64 { continue }
+                let bx_count = (mw + 3u64) / 4u64
+                let by_count = (mh + 3u64) / 4u64
+                let row_bytes = bx_count * 16u64
+                let half = by_count / 2u64
+                for by in 0..half {
+                    let top = by * row_bytes
+                    let bot = (by_count - 1u64 - by) * row_bytes
+                    for i in 0..row_bytes {
+                        let tmp = t.levels[li].data[top + i]
+                        t.levels[li].data[top + i] = t.levels[li].data[bot + i]
+                        t.levels[li].data[bot + i] = tmp
+                    }
+                }
+                let vis_rows = if by_count == 1u64 { mh } else { 4u64 }
+                for by in 0..by_count {
+                    for bx in 0..bx_count {
+                        let boff = (by * bx_count + bx) * 16u64
+                        bc3_flip_block_rows(mut t.levels[li].data, boff, vis_rows)
+                    }
+                }
+            }
+            t.orientation_y_up = !t.orientation_y_up
+            true
+        }
+        .Bc7Unorm | .Bc7Srgb | .Astc4x4Unorm | .Astc4x4Srgb => false,
+    }
 }
 
 priv fn push_dfd_sample(mut out: Vec<u8>, bit_off: u32, bit_len_m1: u32, chan_and_qual: u32, upper: u32) {
@@ -260,47 +416,73 @@ priv fn build_ktx2_dfd(fmt: fletch_core.CompressedTextureFormat) -> Vec<u8> {
     out
 }
 
-/// Serializes a `Ktx2Texture` into a valid 2D KTX2 container (optionally Zstd-supercompressed per mip)
-/// with a Khronos KDF v1.3 Data Format Descriptor (DFD).
-pub fn Ktx2Texture.to_ktx2_bytes(k: view Ktx2Texture, use_zstd: bool) -> Vec<u8> fails { Ktx2Error } {
-    if k.width == 0u32 || k.height == 0u32 || k.width > KTX2_MAX_DIMENSION || k.height > KTX2_MAX_DIMENSION {
+priv fn build_ktx2_orientation_kvd(y_up: bool) -> Vec<u8> {
+    // KTX 2.0 §3.11: keyAndValueByteLength (18) + "KTXorientation\0" (15) + "ru\0"/"rd\0" (3) + 2 bytes pad.
+    let out: Vec<u8> = Vec.with_capacity_u8(24u64)
+    push_ktx_u32(mut out, 18u32)
+    let key: [u8; 15] = [
+        0x4Bu8, 0x54u8, 0x58u8, 0x6Fu8, 0x72u8, 0x69u8, 0x65u8, 0x6Eu8,
+        0x74u8, 0x61u8, 0x74u8, 0x69u8, 0x6Fu8, 0x6Eu8, 0x00u8,
+    ]
+    for i in 0..15u64 { out.push(key[i]) }
+    out.push(0x72u8)
+    out.push(if y_up { 0x75u8 } else { 0x64u8 })
+    out.push(0x00u8)
+    out.push(0u8)
+    out.push(0u8)
+    out
+}
+
+priv fn encode_ktx2_impl(
+    width: u32,
+    height: u32,
+    format: fletch_core.CompressedTextureFormat,
+    levels: [Ktx2MipLevel],
+    use_zstd: bool,
+    write_kvd: bool,
+    y_up: bool,
+) -> Vec<u8> fails { Ktx2Error } {
+    if width == 0u32 || height == 0u32 || width > KTX2_MAX_DIMENSION || height > KTX2_MAX_DIMENSION {
         fail Ktx2Error.InvalidDimensions
     }
-    if k.levels.len() == 0u64 || k.levels.len() > KTX2_MAX_LEVELS.to_u64() {
+    if levels.len() == 0u64 || levels.len() > KTX2_MAX_LEVELS.to_u64() {
         fail Ktx2Error.InvalidDimensions
     }
-    let level_count = k.levels.len().to_u32()
-    let payloads: Vec<Vec<u8>> = Vec.with_capacity(k.levels.len())
-    let uncomp_sizes: Vec<u64> = Vec.with_capacity(k.levels.len())
-    for i in 0..k.levels.len() {
-        let mw = mip_dim(k.width, i.to_u32())
-        let mh = mip_dim(k.height, i.to_u32())
-        let .Some(expected) = k.format.mip_byte_size(mw, mh) else {
+    let level_count = levels.len().to_u32()
+    let payloads: Vec<Vec<u8>> = Vec.with_capacity(levels.len())
+    let uncomp_sizes: Vec<u64> = Vec.with_capacity(levels.len())
+    for i in 0..levels.len() {
+        let mw = mip_dim(width, i.to_u32())
+        let mh = mip_dim(height, i.to_u32())
+        let .Some(expected) = format.mip_byte_size(mw, mh) else {
             fail Ktx2Error.InvalidDimensions
         }
-        if k.levels[i].data.len() != expected {
+        if levels[i].data.len() != expected {
             fail Ktx2Error.OutOfBounds
         }
         uncomp_sizes.push(expected)
         if use_zstd {
-            let comp = fletch_core.zstd_compress(k.levels[i].data)
+            let comp = fletch_core.zstd_compress(levels[i].data)
             payloads.push(move comp)
         } else {
             let raw: Vec<u8> = Vec.with_capacity_u8(expected)
             for bi in 0..expected {
-                raw.push(k.levels[i].data[bi])
+                raw.push(levels[i].data[bi])
             }
             payloads.push(move raw)
         }
     }
 
-    let dfd = build_ktx2_dfd(k.format)
-    let dfd_off = 80u64 + k.levels.len() * 24u64
+    let dfd = build_ktx2_dfd(format)
+    let dfd_off = 80u64 + levels.len() * 24u64
     let after_dfd = dfd_off + dfd.len()
+    let kvd: Vec<u8> = if write_kvd { build_ktx2_orientation_kvd(y_up) } else { Vec.with_capacity_u8(0u64) }
+    let kvd_off = if kvd.len() > 0u64 { after_dfd } else { 0u64 }
+    let after_kvd = after_dfd + kvd.len()
     // KTX 2.0 §3.7–§3.8: zero mipPadding for Zstd, 4B for RGBA8, 16B for BCn; store mips smallest (N-1) -> largest (0).
     let align: u64 = if use_zstd {
         1u64
-    } else if k.format == .Rgba8Unorm || k.format == .Rgba8Srgb {
+    } else if format == .Rgba8Unorm || format == .Rgba8Srgb {
         4u64
     } else {
         16u64
@@ -308,7 +490,7 @@ pub fn Ktx2Texture.to_ktx2_bytes(k: view Ktx2Texture, use_zstd: bool) -> Vec<u8>
     let align_up = align - 1u64
     let offsets: Vec<u64> = Vec.filled(payloads.len(), 0u64)
     let pads: Vec<u64> = Vec.filled(payloads.len(), 0u64)
-    let cursor = after_dfd
+    let cursor = after_kvd
     let rev_i = payloads.len()
     while rev_i > 0u64 {
         rev_i = rev_i - 1u64
@@ -321,18 +503,17 @@ pub fn Ktx2Texture.to_ktx2_bytes(k: view Ktx2Texture, use_zstd: bool) -> Vec<u8>
     for i in 0..12u64 {
         out.push(ktx2_magic_byte(i))
     }
-    push_ktx_u32(mut out, ktx2_format_to_vk(k.format))
+    push_ktx_u32(mut out, ktx2_format_to_vk(format))
     push_ktx_u32(mut out, 1u32)
-    push_ktx_u32(mut out, k.width)
-    push_ktx_u32(mut out, k.height)
+    push_ktx_u32(mut out, width)
+    push_ktx_u32(mut out, height)
     push_ktx_u32(mut out, 0u32)
     push_ktx_u32(mut out, 0u32)
     push_ktx_u32(mut out, 1u32)
     push_ktx_u32(mut out, level_count)
     push_ktx_u32(mut out, if use_zstd { KTX2_SUPERCOMP_ZSTD } else { KTX2_SUPERCOMP_NONE })
-    // dfd present; kvd and sgd omitted (0 offset / 0 length)
     push_ktx_u32(mut out, dfd_off.to_u32()); push_ktx_u32(mut out, dfd.len().to_u32())
-    push_ktx_u32(mut out, 0u32); push_ktx_u32(mut out, 0u32)
+    push_ktx_u32(mut out, kvd_off.to_u32()); push_ktx_u32(mut out, kvd.len().to_u32())
     push_ktx_u64(mut out, 0u64); push_ktx_u64(mut out, 0u64)
 
     for i in 0..payloads.len() {
@@ -342,6 +523,9 @@ pub fn Ktx2Texture.to_ktx2_bytes(k: view Ktx2Texture, use_zstd: bool) -> Vec<u8>
     }
     for bi in 0..dfd.len() {
         out.push(dfd[bi])
+    }
+    for bi in 0..kvd.len() {
+        out.push(kvd[bi])
     }
     let emit_i = payloads.len()
     while emit_i > 0u64 {
@@ -355,6 +539,23 @@ pub fn Ktx2Texture.to_ktx2_bytes(k: view Ktx2Texture, use_zstd: bool) -> Vec<u8>
         }
     }
     out
+}
+
+/// Serializes a `Ktx2Texture` into a valid 2D KTX2 container (optionally Zstd-supercompressed per mip)
+/// with a Khronos KDF v1.3 Data Format Descriptor (DFD).
+pub fn Ktx2Texture.to_ktx2_bytes(k: view Ktx2Texture, use_zstd: bool) -> Vec<u8> fails { Ktx2Error } {
+    encode_ktx2_impl(k.width, k.height, k.format, k.levels, use_zstd, k.orientation_y_up, k.orientation_y_up)?
+}
+
+/// Encodes a 2D KTX2 container with an explicit `"KTXorientation"` KVD entry (`"ru\0"` or `"rd\0"`).
+pub fn encode_ktx2_with_orientation(
+    width: u32,
+    height: u32,
+    format: fletch_core.CompressedTextureFormat,
+    levels: [Ktx2MipLevel],
+    y_up: bool,
+) -> Vec<u8> fails { Ktx2Error } {
+    encode_ktx2_impl(width, height, format, levels, false, true, y_up)?
 }
 
 priv fn expand_565_rgb(c: u16) -> (u32, u32, u32) {

@@ -1,27 +1,27 @@
 ---
 title: Verification & Benchmarks
-description: Canonical v0.1.0-beta.12 verification snapshot — 8-package pure DAG, 92/92 loop-proved kernels, 323 Linux tests, 69 VM properties, ASan suites, 4/4 external .Git consumers, Wasm32 payloads, and honest Box2D/Jolt/Raylib head-to-head benchmarks.
+description: Canonical v0.1.0-beta.13 verification snapshot — 8-package pure DAG, 93/93 loop-proved kernels, Linux/macOS/Windows/ASan suites, 4/4 external .Git consumers, Wasm32 payloads, and honest Box2D/Jolt/Raylib head-to-head benchmarks.
 section: Audio, Platform & Proof
 order: 11
 ---
 
-Measured on **`2026-12-27` (`v0.1.0-beta.12`)** on Apple M1 (`arm64`, Darwin `27.3.0`), `ubuntu-24.04` (AMD EPYC `9355P`), and `windows-2022` (`blood 0.0.22`). This page stays synchronized with `.github/workflows/ci.yml` and `docs/BENCHMARKS.md`.
+Measured on **`2026-12-27` (`v0.1.0-beta.13`)** on Apple M1 (`arm64`, Darwin `27.3.0`), `ubuntu-24.04` (AMD EPYC `9355P`), and `windows-2022` (`blood 0.0.22`). This page stays synchronized with `.github/workflows/ci.yml` and `docs/BENCHMARKS.md`.
 
-## Verification Summary (`v0.1.0-beta.12`)
+## Verification Summary (`v0.1.0-beta.13`)
 
 | Gate | Result |
 |---|---|
 | `scripts/sync_shims.sh --check` | `ok: 9 shared shim mirrors match c_shared/` (CI-enforced) |
 | `blood check` & `blood lint pkg/ examples/` | `ok: check`, `0` lint findings |
-| `blood test --skip-tag display` | Linux **`323/323`** (`71` skipped, `0` failed, `0` refused; CI gates `linux`, `macos`, `windows`) |
+| `blood test --skip-tag display` | Linux **`330/330`** (`72` skipped, `0` failed, `0` refused; CI gates `linux`, `macos`, `windows`) |
 | `blood test --seeds 0:64 -k property:` | **`69/69` passed** (VM `std.Tape` shrinking fuzzers) |
-| Standalone `--prove` kernels | **`92/92` at `0 checked`** (strict regex `'(^|[^0-9])0 checked([^0-9]|$)'` across Linux, macOS, Windows CI) |
+| Standalone `--prove` kernels | **`93/93` at `0 checked`** (strict regex `'(^|[^0-9])0 checked([^0-9]|$)'` across Linux, macOS, Windows CI) |
 | External `.Git` `caps: []` consumers | **`4/4` passed** (`audio_only`, `physics2d_only`, `pure_2d_ui`, `umbrella_all`) |
-| Native ASan+LSan suites | Lavapipe `fletch_linux` `26/26`, `fletch_android` `12/12`, `nebula_drift` `1/1`, `terra_bot` `1/1` (`0` leaks) |
+| Native ASan+LSan suites | Lavapipe `fletch_linux` `27/27`, `fletch_android` `13/13` (`0` leaks; CI also gates `nebula_drift`, `terra_bot`) |
 | Bare C23 / GCC C11 `-Wall -Wextra -Werror` | Clang C23 (incl. `-Wcast-qual` on `fletch_spsc_audio.h`), GCC C11, and `node --check` all clean |
 | Deterministic `hello_frame.main` | `128x96 RGBA8 draws=3 verts=760 png=1080B fnv1a=14484642444526898942` |
-| Wasm32 `--release --opt z` (`clang 18` / `lld 18`) | `collision_arena_web` **`910,401 B`** (`-108 B`), `terra_bot_web` **`761,170 B`** (`-185 B`), `nebula_drift_web` **`298,757 B`** (`-354 B`), `fletch_web` **`1,356,341 B`** (`-6,316 B`) — all **`0` imports** |
-| Shared JS web host payload | `bridge.mjs` **`357,495 B` raw / `72,246 B` gz** + `audio_worklet.js` **`2,742 B` raw / `871 B` gz** (`360,237 B` / `73,117 B` gz) |
+| Wasm32 `--release --opt z` (`clang 18` / `lld 18`) | `collision_arena_web` **`913,605 B`** (`+3,204 B`), `terra_bot_web` **`764,374 B`** (`+3,204 B`), `nebula_drift_web` **`298,825 B`** (`+68 B`), `fletch_web` **`1,369,556 B`** (`+13,215 B`) — all **`0` imports** |
+| Shared JS web host payload | `bridge.mjs` **`366,387 B` raw / `73,956 B` gz** + `audio_worklet.js` **`2,742 B` raw / `871 B` gz** (`369,129 B` / `74,827 B` gz) |
 
 ## Head-to-Head Benchmarks vs Box2D `v3.1.1`, Jolt `v5.7.0` & Raylib `5.5`
 
@@ -99,7 +99,7 @@ All timed loops are warmed and include printed checksum sinks so LLVM cannot dea
 | Lavapipe Vulkan 2D ring | 500 quads/frame × 100 | **0.302 ms/frame** | incl. `offscreen_readback` |
 | `ui_studio_virtual_list_100k_1000` | 100k-row virtual range × 1,000 | **0.015 ms** | `14.8 ns`/pass |
 
-## All 92 Statically Proved Kernels (`0 checked`)
+## All 93 Statically Proved Kernels (`0 checked`)
 
 Blood's `--prove` pass is intraprocedural per function and runs standalone (never mixed with other flags). Every kernel below is verified in `linux`, `macos`, and `windows` CI jobs against `'(^|[^0-9])0 checked([^0-9]|$)'`:
 
@@ -116,7 +116,7 @@ blood profile fletch_audio.audio_select_steal_victim --prove
 
 - **World & Nav (10, `fletch_core` / `fletch_2d` / `fletch_3d` / `fletch_physics3d`):** `fletch_3d.Bvh3D.raycast` (`36/0`), `fletch_core.GridAStar.find_path` (`36/0`), `fletch_2d.FlowField2D.build_from_goals` (`122/0`), `fletch_2d.step_flock_2d` (`22/0`), `fletch_3d.terrain_build_grid_into` (`70/0`), `fletch_3d.cull_terrain_chunks` (`5/0`), `fletch_physics3d.terrain_collide_capsule_cells` (`43/0`), `fletch_3d.gen_prop_scatter` (`8/0`), `fletch_3d.decal_build_terrain_mesh_into` (`76/0`), `fletch_3d.nav3d_compute_poly_bounds` (`11/0`).
 - **Physics (39, `fletch_physics2d` / `fletch_physics3d`):** `fletch_physics2d.{PhysicsWorld2D.step, PhysicsWorld2D.step_broadphase, physics2d_integrate, physics2d_integrate_vel, physics2d_integrate_pos, physics2d_solve_and_correct, physics2d_narrowphase_brute, physics2d_solve_joints, physics2d_solve_single_joint_vel, physics2d_recycle_contacts_x8, physics2d_solve_aosoa_block_x8, ContactManifoldCache2D.lookup_point, ContactManifoldCache2D.store_point, dyn_bvh2d_query_aabb, dyn_bvh2d_query_ray, quad_bvh2d_query_aabb, quad_bvh2d_query_ray, solve_planes_2d, clip_vector_2d}` and `fletch_physics3d.{physics3d_integrate, physics3d_integrate_vel, physics3d_integrate_pos, physics3d_sap_pairs, physics3d_solve_contacts, physics3d_solve_joints, solve_single_joint_vel_ex, project_single_joint_pos, gjk3d_support_index, convex_hull_world_aabb, epa_find_closest_face, epa_vis_has_edge, world3d_count_body_contacts, wide_support_x8, physics3d_recycle_contacts_x8, physics3d_solve_contacts_wide_tgs, physics3d_solve_aosoa_block_x8, hull_clip_faces_into, ContactManifoldCache3D.store_point, ContactManifoldCache3D.lookup_point}`.
-- **Rendering, UI, Audio & Anim (24, `fletch_core` / `fletch_2d` / `fletch_3d` / `fletch_ui` / `fletch_audio`):** `fletch_2d.{ParticleEmitter2D.update, step_sprite_animators, trail2d_build_mesh_into, agx_tonemap_buffer, srgb_rgba8_to_linear_batch, fb_blend_span_alpha_simd, glyph_scanline_accumulate_band, path2d_tessellate_stroke_quads}`, `fletch_3d.{skin_mesh_into, blend_morph_targets_into, cull_boxes, solve_fabrik_3d, ribbon3d_build_mesh_into, blend_skeleton_poses_into, lod_accumulate_quadrics, validate_gpu_mesh_indices, eval_pbr_ggx_fog_batch, meshopt_reconstruct_vertex_plane}`, `fletch_core.TransformGraph3D.update_world_transforms`, `fletch_ui.ui_compute_virtual_row_rects`, and `fletch_audio.{audio_apply_bus_gain_ramp_stereo, audio_mix_accumulate_simd, audio_select_steal_victim, ogg_overlap_add_stereo}`.
+- **Rendering, UI, Audio & Anim (25, `fletch_core` / `fletch_2d` / `fletch_3d` / `fletch_ui` / `fletch_audio`):** `fletch_2d.{ParticleEmitter2D.update, step_sprite_animators, trail2d_build_mesh_into, agx_tonemap_buffer, srgb_rgba8_to_linear_batch, fb_blend_span_alpha_simd, glyph_scanline_accumulate_band, path2d_tessellate_stroke_quads}`, `fletch_3d.{skin_mesh_into, blend_morph_targets_into, cull_boxes, solve_fabrik_3d, ribbon3d_build_mesh_into, blend_skeleton_poses_into, lod_accumulate_quadrics, validate_gpu_mesh_indices, eval_pbr_ggx_fog_batch, meshopt_reconstruct_vertex_plane}`, `fletch_core.TransformGraph3D.update_world_transforms`, `fletch_ui.ui_compute_virtual_row_rects`, and `fletch_audio.{audio_apply_bus_gain_ramp_stereo, audio_mix_accumulate_simd, audio_select_steal_victim, ogg_overlap_add_stereo, audio_apply_biquad_stereo}`.
 - **Cloth & Spatial (19, `fletch_core` / `fletch_physics2d` / `fletch_physics3d`):** `fletch_core.SpatialGrid2D.{rebuild, query_pairs, query_active_pairs, query_aabb, query_radius}`, `fletch_physics3d.{cloth_xpbd_predict, cloth_xpbd_solve_constraints, cloth_solve_one_constraint, cloth_xpbd_solve_color_x8, cloth_xpbd_solve_dihedral_bend, collision3d_bvh_ray_candidates, collision3d_bvh_aabb_candidates, collision3d_sap_pair_candidates, collision3d_dyn_bvh_aabb_candidates, quad_bvh3d_query_aabb, quad_bvh3d_query_ray}`, and `fletch_physics2d.{collision2d_bvh_ray_candidates, collision2d_bvh_aabb_candidates, collision2d_sap_pair_candidates}`.
 
 ## Reproduce Benchmarks Locally

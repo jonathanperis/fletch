@@ -434,6 +434,10 @@ static const char *const kFletchVkVs3D =
     "layout(location=4) out vec3 v_wnrm;\n"
     "layout(location=5) out vec3 v_base_rgb;\n"
     "layout(location=6) out float v_alpha;\n"
+    "vec3 srgbToLin3(vec3 c) {\n"
+    "    vec3 cl = clamp(c, 0.0, 1.0);\n"
+    "    return mix(cl / 12.92, pow((cl + vec3(0.055)) / 1.055, vec3(2.4)), step(vec3(0.04045), cl));\n"
+    "}\n"
     "vec3 evalLight(vec3 wpos, vec3 nn, vec3 vdir, vec3 baseRgb, float diffFactor, vec3 specTint, float shininess, float matSpec, vec4 pk, vec4 dr, vec4 ci, vec4 cp) {\n"
     "    int kind = int(pk.w + 0.5);\n"
     "    if (kind == 0) return vec3(0.0);\n"
@@ -491,21 +495,24 @@ static const char *const kFletchVkVs3D =
     "    float sm = clamp(1.0 - u.mat_pbr.y, 0.0, 1.0);\n"
     "    float shininess = 4.0 + 124.0 * sm * sm;\n"
     "    float diffFactor = 1.0 - 0.5 * metal;\n"
-    "    vec3 specTint = vec3(1.0) + (baseRgb - vec3(1.0)) * metal;\n"
     "    int vs_pbr_flags = int(u.camera_pos.w + 0.5);\n"
     "    if (vs_pbr_flags != 0 || extIsActive()) {\n"
     "        v_other = vec3(0.0);\n"
     "        v_dir0 = vec3(0.0);\n"
     "    } else {\n"
-    "        vec3 other = baseRgb * (u.ambient.rgb * u.ambient.w);\n"
-    "        vec3 dir0 = evalLight(a_pos, nn, vdir, baseRgb, diffFactor, specTint, shininess, u.mat_pbr.z, u.l0_pk, u.l0_dr, u.l0_ci, u.l0_cp);\n"
-    "        other += evalLight(a_pos, nn, vdir, baseRgb, diffFactor, specTint, shininess, u.mat_pbr.z, u.l1_pk, u.l1_dr, u.l1_ci, u.l1_cp);\n"
-    "        other += evalLight(a_pos, nn, vdir, baseRgb, diffFactor, specTint, shininess, u.mat_pbr.z, u.l2_pk, u.l2_dr, u.l2_ci, u.l2_cp);\n"
-    "        other += evalLight(a_pos, nn, vdir, baseRgb, diffFactor, specTint, shininess, u.mat_pbr.z, u.l3_pk, u.l3_dr, u.l3_ci, u.l3_cp);\n"
-    "        other += u.mat_emissive.rgb * u.mat_pbr.w;\n"
+    "        bool vHdr = (u.l3_cp.w > 0.5);\n"
+    "        vec3 vBase = vHdr ? srgbToLin3(baseRgb) : baseRgb;\n"
+    "        vec3 vEm = vHdr ? srgbToLin3(u.mat_emissive.rgb) : u.mat_emissive.rgb;\n"
+    "        vec3 specTint = vec3(1.0) + (vBase - vec3(1.0)) * metal;\n"
+    "        vec3 other = vBase * (u.ambient.rgb * u.ambient.w);\n"
+    "        vec3 dir0 = evalLight(a_pos, nn, vdir, vBase, diffFactor, specTint, shininess, u.mat_pbr.z, u.l0_pk, u.l0_dr, u.l0_ci, u.l0_cp);\n"
+    "        other += evalLight(a_pos, nn, vdir, vBase, diffFactor, specTint, shininess, u.mat_pbr.z, u.l1_pk, u.l1_dr, u.l1_ci, u.l1_cp);\n"
+    "        other += evalLight(a_pos, nn, vdir, vBase, diffFactor, specTint, shininess, u.mat_pbr.z, u.l2_pk, u.l2_dr, u.l2_ci, u.l2_cp);\n"
+    "        other += evalLight(a_pos, nn, vdir, vBase, diffFactor, specTint, shininess, u.mat_pbr.z, u.l3_pk, u.l3_dr, u.l3_ci, u.l3_cp);\n"
+    "        other += vEm * u.mat_pbr.w;\n"
     "        if (env.shadow_params.x < 0.5) {\n"
     "            vec3 sum = other + dir0;\n"
-    "            float v_max = (u.l3_cp.w > 0.5) ? 65504.0 : 1.0;\n"
+    "            float v_max = vHdr ? 65504.0 : 1.0;\n"
     "            v_other = (env.sky_zenith.w > 0.5 && env.sky_horizon.w > 0.0) ? sum : clamp(sum, 0.0, v_max);\n"
     "            v_dir0 = vec3(0.0);\n"
     "        } else {\n"
@@ -568,6 +575,10 @@ static const char *const kFletchVkVs3DInst =
     "layout(location=4) out vec3 v_wnrm;\n"
     "layout(location=5) out vec3 v_base_rgb;\n"
     "layout(location=6) out float v_alpha;\n"
+    "vec3 srgbToLin3(vec3 c) {\n"
+    "    vec3 cl = clamp(c, 0.0, 1.0);\n"
+    "    return mix(cl / 12.92, pow((cl + vec3(0.055)) / 1.055, vec3(2.4)), step(vec3(0.04045), cl));\n"
+    "}\n"
     "vec3 evalLight(vec3 wpos, vec3 nn, vec3 vdir, vec3 baseRgb, float diffFactor, vec3 specTint, float shininess, float matSpec, vec4 pk, vec4 dr, vec4 ci, vec4 cp) {\n"
     "    int kind = int(pk.w + 0.5);\n"
     "    if (kind == 0) return vec3(0.0);\n"
@@ -630,21 +641,24 @@ static const char *const kFletchVkVs3DInst =
     "    float sm = clamp(1.0 - u.mat_pbr.y, 0.0, 1.0);\n"
     "    float shininess = 4.0 + 124.0 * sm * sm;\n"
     "    float diffFactor = 1.0 - 0.5 * metal;\n"
-    "    vec3 specTint = vec3(1.0) + (baseRgb - vec3(1.0)) * metal;\n"
     "    int vs_pbr_flags = int(u.camera_pos.w + 0.5);\n"
     "    if (vs_pbr_flags != 0 || extIsActive()) {\n"
     "        v_other = vec3(0.0);\n"
     "        v_dir0 = vec3(0.0);\n"
     "    } else {\n"
-    "        vec3 other = baseRgb * (u.ambient.rgb * u.ambient.w);\n"
-    "        vec3 dir0 = evalLight(wpos, nn, vdir, baseRgb, diffFactor, specTint, shininess, u.mat_pbr.z, u.l0_pk, u.l0_dr, u.l0_ci, u.l0_cp);\n"
-    "        other += evalLight(wpos, nn, vdir, baseRgb, diffFactor, specTint, shininess, u.mat_pbr.z, u.l1_pk, u.l1_dr, u.l1_ci, u.l1_cp);\n"
-    "        other += evalLight(wpos, nn, vdir, baseRgb, diffFactor, specTint, shininess, u.mat_pbr.z, u.l2_pk, u.l2_dr, u.l2_ci, u.l2_cp);\n"
-    "        other += evalLight(wpos, nn, vdir, baseRgb, diffFactor, specTint, shininess, u.mat_pbr.z, u.l3_pk, u.l3_dr, u.l3_ci, u.l3_cp);\n"
-    "        other += u.mat_emissive.rgb * u.mat_pbr.w;\n"
+    "        bool vHdr = (u.l3_cp.w > 0.5);\n"
+    "        vec3 vBase = vHdr ? srgbToLin3(baseRgb) : baseRgb;\n"
+    "        vec3 vEm = vHdr ? srgbToLin3(u.mat_emissive.rgb) : u.mat_emissive.rgb;\n"
+    "        vec3 specTint = vec3(1.0) + (vBase - vec3(1.0)) * metal;\n"
+    "        vec3 other = vBase * (u.ambient.rgb * u.ambient.w);\n"
+    "        vec3 dir0 = evalLight(wpos, nn, vdir, vBase, diffFactor, specTint, shininess, u.mat_pbr.z, u.l0_pk, u.l0_dr, u.l0_ci, u.l0_cp);\n"
+    "        other += evalLight(wpos, nn, vdir, vBase, diffFactor, specTint, shininess, u.mat_pbr.z, u.l1_pk, u.l1_dr, u.l1_ci, u.l1_cp);\n"
+    "        other += evalLight(wpos, nn, vdir, vBase, diffFactor, specTint, shininess, u.mat_pbr.z, u.l2_pk, u.l2_dr, u.l2_ci, u.l2_cp);\n"
+    "        other += evalLight(wpos, nn, vdir, vBase, diffFactor, specTint, shininess, u.mat_pbr.z, u.l3_pk, u.l3_dr, u.l3_ci, u.l3_cp);\n"
+    "        other += vEm * u.mat_pbr.w;\n"
     "        if (env.shadow_params.x < 0.5) {\n"
     "            vec3 sum = other + dir0;\n"
-    "            float v_max = (u.l3_cp.w > 0.5) ? 65504.0 : 1.0;\n"
+    "            float v_max = vHdr ? 65504.0 : 1.0;\n"
     "            v_other = (env.sky_zenith.w > 0.5 && env.sky_horizon.w > 0.0) ? sum : clamp(sum, 0.0, v_max);\n"
     "            v_dir0 = vec3(0.0);\n"
     "        } else {\n"
@@ -901,41 +915,53 @@ static const char *const kFletchVkFs3D =
     "                float uOff = useCsm ? (useC1 ? 0.5 : 0.0) : 0.0;\n"
     "                float uScale = useCsm ? 0.5 : 1.0;\n"
     "                float invSz = env.shadow_params.w;\n"
-    "                float bias = env.shadow_params.y;\n"
+    "                float halfTx = useCsm ? (0.25 * invSz) : (0.5 * invSz);\n"
+    "                float uMin = useCsm ? (useC1 ? (0.5 + halfTx) : halfTx) : halfTx;\n"
+    "                float uMax = useCsm ? (useC1 ? (1.0 - halfTx) : (0.5 - halfTx)) : (1.0 - halfTx);\n"
+    "                float bias = useC1 ? ext.csm_params.w : env.shadow_params.y;\n"
+    "                float sh_nl = length(v_wnrm);\n"
+    "                vec3 sh_n = (sh_nl > 1e-8) ? (v_wnrm / sh_nl) : vec3(0.0, 1.0, 0.0);\n"
+    "                float sh_ll = length(u.l0_dr.xyz);\n"
+    "                vec3 sh_l = (sh_ll > 1e-8) ? (u.l0_dr.xyz / sh_ll) : vec3(0.0, 1.0, 0.0);\n"
+    "                float sh_ndl = clamp(dot(sh_n, sh_l), 0.0, 1.0);\n"
+    "                float sh_tan = min(sqrt(max(1.0 - sh_ndl * sh_ndl, 0.0)) / max(sh_ndl, 0.22), 3.0);\n"
+    "                float slope_bias = bias * (1.0 + 2.2 * (1.0 - sh_ndl));\n"
     "                float pcss = ext.csm_params.z;\n"
     "                if (pcss > 0.0) {\n"
     "                    float rot = fract(sin(dot(v_wpos.xz, vec2(12.9898, 78.233))) * 43758.5453) * 6.2831853;\n"
+    "                    float sr = pcss * invSz;\n"
     "                    float blkSum = 0.0;\n"
     "                    float blkCnt = 0.0;\n"
     "                    for (int bi = 0; bi < 8; bi++) {\n"
-    "                        vec2 vo = vogel(bi, 8, rot) * (invSz * 6.0);\n"
-    "                        float su = clamp(uxLoc + vo.x, 0.0, 1.0) * uScale + uOff;\n"
-    "                        float sv = clamp(uvy + vo.y, 0.0, 1.0);\n"
+    "                        vec2 off = vogel(bi, 8, rot);\n"
+    "                        float sb = slope_bias + length(off) * sr * sh_tan * 1.6;\n"
+    "                        float su = clamp(uxLoc * uScale + uOff + off.x * sr * uScale, uMin, uMax);\n"
+    "                        float sv = clamp(uvy + off.y * sr, 0.0, 1.0);\n"
     "                        float md = texture(u_shadow, vec2(su, sv)).r;\n"
-    "                        if (ndc.z - bias > md) { blkSum += md; blkCnt += 1.0; }\n"
+    "                        if (ndc.z - sb > md) { blkSum += md; blkCnt += 1.0; }\n"
     "                    }\n"
-    "                    float rad = 1.0;\n"
     "                    if (blkCnt > 0.0) {\n"
     "                        float avg = blkSum / blkCnt;\n"
-    "                        rad = clamp(((ndc.z - avg) / max(avg, 0.001)) * pcss * 6.0, 1.0, 8.0);\n"
+    "                        float pen = clamp((ndc.z - avg) / max(avg, 0.02), 0.15, 1.5) * sr;\n"
+    "                        float occ = 0.0;\n"
+    "                        for (int pi = 0; pi < 16; pi++) {\n"
+    "                            vec2 off = vogel(pi, 16, rot);\n"
+    "                            float sb = slope_bias + length(off) * pen * sh_tan * 1.6;\n"
+    "                            float su = clamp(uxLoc * uScale + uOff + off.x * pen * uScale, uMin, uMax);\n"
+    "                            float sv = clamp(uvy + off.y * pen, 0.0, 1.0);\n"
+    "                            float md = texture(u_shadow, vec2(su, sv)).r;\n"
+    "                            if (ndc.z - sb > md) occ += 1.0;\n"
+    "                        }\n"
+    "                        sh = 1.0 - (occ / 16.0) * env.shadow_params.z;\n"
     "                    }\n"
-    "                    float occ = 0.0;\n"
-    "                    for (int pi = 0; pi < 16; pi++) {\n"
-    "                        vec2 vo = vogel(pi, 16, rot + 1.1) * (invSz * rad);\n"
-    "                        float su = clamp(uxLoc + vo.x, 0.0, 1.0) * uScale + uOff;\n"
-    "                        float sv = clamp(uvy + vo.y, 0.0, 1.0);\n"
-    "                        float md = texture(u_shadow, vec2(su, sv)).r;\n"
-    "                        if (ndc.z - bias > md) occ += 1.0;\n"
-    "                    }\n"
-    "                    sh = 1.0 - (occ / 16.0) * env.shadow_params.z;\n"
     "                } else {\n"
     "                    float occ = 0.0;\n"
     "                    for (int dy = -1; dy <= 1; dy++) {\n"
     "                        for (int dx = -1; dx <= 1; dx++) {\n"
-    "                            float su = clamp(uxLoc + float(dx) * invSz, 0.0, 1.0) * uScale + uOff;\n"
+    "                            float su = clamp(uxLoc * uScale + uOff + float(dx) * invSz * uScale, uMin, uMax);\n"
     "                            float sv = clamp(uvy + float(dy) * invSz, 0.0, 1.0);\n"
     "                            float md = texture(u_shadow, vec2(su, sv)).r;\n"
-    "                            if (ndc.z - bias > md) occ += 1.0;\n"
+    "                            if (ndc.z - slope_bias > md) occ += 1.0;\n"
     "                        }\n"
     "                    }\n"
     "                    sh = 1.0 - (occ / 9.0) * env.shadow_params.z;\n"
@@ -943,13 +969,15 @@ static const char *const kFletchVkFs3D =
     "            }\n"
     "        }\n"
     "    }\n"
-    "    float max_rgb = (u.l3_cp.w > 0.5) ? 65504.0 : 1.0;\n"
+    "    bool hdrOn = (u.l3_cp.w > 0.5);\n"
+    "    float max_rgb = hdrOn ? 65504.0 : 1.0;\n"
     "    int pbr_flags = int(u.camera_pos.w + 0.5);\n"
     "    bool useExt = extIsActive();\n"
     "    bool ggxOn = (ext.pbr_ext.x > 0.5 || ext.pbr_ext.y > 0.0 || ext.pbr_ext.w > 0.0);\n"
+    "    bool linCol = ggxOn || hdrOn;\n"
     "    if (pbr_flags != 0 || useExt) {\n"
     "        vec4 alb = texture(u_tex, v_uv);\n"
-    "        vec3 base_rgb = (ggxOn ? srgbToLin3(v_base_rgb) : v_base_rgb) * alb.rgb;\n"
+    "        vec3 base_rgb = (linCol ? srgbToLin3(v_base_rgb) : v_base_rgb) * alb.rgb;\n"
     "        float nlen = length(v_wnrm);\n"
     "        vec3 nn = (nlen > 1e-8) ? (v_wnrm / nlen) : vec3(0.0, 1.0, 0.0);\n"
     "        if ((pbr_flags & 1) != 0) {\n"
@@ -1047,7 +1075,7 @@ static const char *const kFletchVkFs3D =
     "                lit += (base_rgb * hemi * 0.5 * ao + env_s * sw) * env.sky_horizon.w;\n"
     "            }\n"
     "        }\n"
-    "        vec3 em = (ggxOn ? srgbToLin3(u.mat_emissive.rgb) : u.mat_emissive.rgb) * u.mat_pbr.w;\n"
+    "        vec3 em = (linCol ? srgbToLin3(u.mat_emissive.rgb) : u.mat_emissive.rgb) * u.mat_pbr.w;\n"
     "        if ((pbr_flags & 4) != 0) {\n"
     "            em *= texture(u_em_tex, v_uv).rgb;\n"
     "        }\n"
@@ -1071,7 +1099,8 @@ static const char *const kFletchVkFs3D =
     "        float metal = clamp(u.mat_pbr.x, 0.0, 1.0);\n"
     "        float sm = clamp(1.0 - u.mat_pbr.y, 0.0, 1.0);\n"
     "        float spec_w = (0.25 + 0.75 * metal) * sm;\n"
-    "        lit += (v_base_rgb * hemi * 0.5 + env_s * spec_w) * env.sky_horizon.w;\n"
+    "        vec3 vBaseIbl = hdrOn ? srgbToLin3(v_base_rgb) : v_base_rgb;\n"
+    "        lit += (vBaseIbl * hemi * 0.5 + env_s * spec_w) * env.sky_horizon.w;\n"
     "    }\n"
     "    o_col = texture(u_tex, v_uv) * vec4(clamp(lit, 0.0, max_rgb), v_alpha);\n"
     "    if (o_col.a <= 0.0) discard;\n"
@@ -2085,6 +2114,12 @@ static VkShaderModule vk_compile_glsl(FLETCH_VK_WIN *win, shaderc_compiler_t com
 }
 
 static VkPipelineColorBlendAttachmentState vk_blend_state(uint32_t mode) {
+    if (mode == 4u) { // Opaque (blending disabled)
+        return (VkPipelineColorBlendAttachmentState){
+            .blendEnable = VK_FALSE,
+            .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
+        };
+    }
     VkPipelineColorBlendAttachmentState b = {
         .blendEnable = VK_TRUE,
         .colorBlendOp = VK_BLEND_OP_ADD,
@@ -2410,7 +2445,7 @@ static VkPipeline vk_get_or_create_3d_pipe(
     memset(&key, 0, sizeof(key));
     key.sh_slot = use_c3d ? sh_slot : 0u;
     key.sh_gen = use_c3d ? sh_gen : 0u;
-    key.blend_mode = (uint8_t)(bm < 4u ? bm : 0u);
+    key.blend_mode = (uint8_t)(bm <= 4u ? bm : 0u);
     key.has_inst = has_inst ? 1u : 0u;
     key.is_hdr = is_hdr ? 1u : 0u;
     key.is_msaa = is_msaa ? 1u : 0u;
@@ -4261,11 +4296,13 @@ static int vk_submit_common(
     int use_c3d = (is_3d && win->vk_c3d_active && (size_t)win->vk_c3d_slot < win->vk_sh3d_len &&
         win->vk_shaders_3d[win->vk_c3d_slot].alive && win->vk_shaders_3d[win->vk_c3d_slot].gen == win->vk_c3d_gen);
     VkPipeline pipe = VK_NULL_HANDLE;
-    uint32_t bm = win->blend_mode < 4u ? win->blend_mode : 0u;
+    uint32_t bm = is_3d
+        ? ((win->rs3d_blend_mode == 1u) ? 0u : (win->rs3d_blend_mode == 2u) ? 1u : (win->rs3d_blend_mode == 3u) ? 4u : (win->blend_mode < 4u ? win->blend_mode : 0u))
+        : (win->blend_mode < 4u ? win->blend_mode : 0u);
     int is_msaa = (vk_active_msaa(win) > 1u);
     int is_hdr = vk_active_is_hdr(win);
     if (is_3d) {
-        if (win->rs3d_depth_test != 0u || win->rs3d_depth_no_write != 0u || win->rs3d_cull_mode != 0u) {
+        if (bm >= 4u || win->rs3d_depth_test != 0u || win->rs3d_depth_no_write != 0u || win->rs3d_cull_mode != 0u) {
             pipe = vk_get_or_create_3d_pipe(win, use_c3d, win->vk_c3d_slot, win->vk_c3d_gen, bm, has_inst, is_hdr, is_msaa,
                 win->rs3d_depth_test, win->rs3d_depth_no_write, win->rs3d_cull_mode);
         } else if (use_c3d) {
@@ -4328,10 +4365,14 @@ static int vk_submit_common(
         }
         FLETCH_VK_TYPE(EnvShadowUniforms) env_copy = win->vk_env3d;
         VkImageView env_bv = win->vk_white.view;
-        if (!use_c3d && win->env_map_gen != 0u && win->env_map_slot < win->vk_tex_len) {
+        if (win->env_map_gen != 0u && win->env_map_slot < win->vk_tex_len) {
             FletchVkTexSlot *ets = &win->vk_tex[win->env_map_slot];
             if (ets->alive && ets->gen == win->env_map_gen && !ets->is_depth && ets->view != VK_NULL_HANDLE && ets->image != img && !vk_is_active_rt_tex(win, win->env_map_slot, win->env_map_gen) && ets->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
-                if (env_copy.sky_zenith[3] > 0.5f) env_copy.sky_zenith[3] = 2.0f;
+                if (use_c3d) {
+                    env_copy.sky_zenith[3] = (env_copy.sky_zenith[3] > 0.5f) ? 2.0f : -1.0f;
+                } else if (env_copy.sky_zenith[3] > 0.5f) {
+                    env_copy.sky_zenith[3] = 2.0f;
+                }
                 env_bv = ets->view;
             }
         }
@@ -5569,12 +5610,13 @@ void FLETCH_VK_FN(set_blend_mode)(uint64_t handle, uint32_t mode) {
     win->blend_mode = nm;
 }
 
-void FLETCH_VK_FN(set_render_state_3d)(uint64_t handle, uint32_t depth_test, uint32_t depth_write, uint32_t cull_mode) {
+void FLETCH_VK_FN(set_render_state_3d)(uint64_t handle, uint32_t depth_test, uint32_t depth_write, uint32_t cull_mode, uint32_t blend_mode) {
     if (handle == 0u) return;
     FLETCH_VK_WIN *win = (FLETCH_VK_WIN *)(uintptr_t)handle;
     win->rs3d_depth_test = depth_test <= 2u ? depth_test : 0u;
     win->rs3d_depth_no_write = depth_write ? 0u : 1u;
     win->rs3d_cull_mode = cull_mode <= 2u ? cull_mode : 0u;
+    win->rs3d_blend_mode = blend_mode <= 3u ? blend_mode : 0u;
 }
 
 

@@ -143,6 +143,10 @@ static const char *const kFletchHlsl3D =
     "    float3 base_rgb : TEXCOORD5;\n"
     "    float  alpha : TEXCOORD6;\n"
     "};\n"
+    "float3 srgb_to_lin3(float3 c) {\n"
+    "    float3 cl = saturate(c);\n"
+    "    return float3(cl.x <= 0.04045 ? cl.x / 12.92 : pow((cl.x + 0.055) / 1.055, 2.4), cl.y <= 0.04045 ? cl.y / 12.92 : pow((cl.y + 0.055) / 1.055, 2.4), cl.z <= 0.04045 ? cl.z / 12.92 : pow((cl.z + 0.055) / 1.055, 2.4));\n"
+    "}\n"
     "float3 eval_light(float3 wpos, float3 nn, float3 vdir, float3 base_rgb, float diff_factor, float3 spec_tint, float shininess, float mat_spec, float4 pk, float4 dr, float4 ci, float4 cp) {\n"
     "    int kind = (int)(pk.w + 0.5);\n"
     "    if (kind == 0) return float3(0.0, 0.0, 0.0);\n"
@@ -198,21 +202,24 @@ static const char *const kFletchHlsl3D =
     "    float sm = saturate(1.0 - mat_pbr.y);\n"
     "    float shininess = 4.0 + 124.0 * sm * sm;\n"
     "    float diff_factor = 1.0 - 0.5 * metal;\n"
-    "    float3 spec_tint = float3(1.0, 1.0, 1.0) + (base_rgb - float3(1.0, 1.0, 1.0)) * metal;\n"
     "    int vs_pbr_flags = (int)(camera_pos.w + 0.5);\n"
     "    if (vs_pbr_flags != 0 || ext_is_active()) {\n"
     "        o.other = float3(0.0, 0.0, 0.0);\n"
     "        o.dir0 = float3(0.0, 0.0, 0.0);\n"
     "    } else {\n"
-    "        float3 other = base_rgb * (ambient.rgb * ambient.w);\n"
-    "        float3 dir0 = eval_light(v.pos, nn, vdir, base_rgb, diff_factor, spec_tint, shininess, mat_pbr.z, l0_pk, l0_dr, l0_ci, l0_cp);\n"
-    "        other += eval_light(v.pos, nn, vdir, base_rgb, diff_factor, spec_tint, shininess, mat_pbr.z, l1_pk, l1_dr, l1_ci, l1_cp);\n"
-    "        other += eval_light(v.pos, nn, vdir, base_rgb, diff_factor, spec_tint, shininess, mat_pbr.z, l2_pk, l2_dr, l2_ci, l2_cp);\n"
-    "        other += eval_light(v.pos, nn, vdir, base_rgb, diff_factor, spec_tint, shininess, mat_pbr.z, l3_pk, l3_dr, l3_ci, l3_cp);\n"
-    "        other += mat_emissive.rgb * mat_pbr.w;\n"
+    "        bool v_hdr = (l3_cp.w > 0.5);\n"
+    "        float3 v_base = v_hdr ? srgb_to_lin3(base_rgb) : base_rgb;\n"
+    "        float3 v_em = v_hdr ? srgb_to_lin3(mat_emissive.rgb) : mat_emissive.rgb;\n"
+    "        float3 spec_tint = float3(1.0, 1.0, 1.0) + (v_base - float3(1.0, 1.0, 1.0)) * metal;\n"
+    "        float3 other = v_base * (ambient.rgb * ambient.w);\n"
+    "        float3 dir0 = eval_light(v.pos, nn, vdir, v_base, diff_factor, spec_tint, shininess, mat_pbr.z, l0_pk, l0_dr, l0_ci, l0_cp);\n"
+    "        other += eval_light(v.pos, nn, vdir, v_base, diff_factor, spec_tint, shininess, mat_pbr.z, l1_pk, l1_dr, l1_ci, l1_cp);\n"
+    "        other += eval_light(v.pos, nn, vdir, v_base, diff_factor, spec_tint, shininess, mat_pbr.z, l2_pk, l2_dr, l2_ci, l2_cp);\n"
+    "        other += eval_light(v.pos, nn, vdir, v_base, diff_factor, spec_tint, shininess, mat_pbr.z, l3_pk, l3_dr, l3_ci, l3_cp);\n"
+    "        other += v_em * mat_pbr.w;\n"
     "        if (shadow_params.x < 0.5) {\n"
     "            float3 sum = other + dir0;\n"
-    "            float v_max = (l3_cp.w > 0.5) ? 65504.0 : 1.0;\n"
+    "            float v_max = v_hdr ? 65504.0 : 1.0;\n"
     "            o.other = (sky_zenith.w > 0.5 && sky_horizon.w > 0.0) ? sum : clamp(sum, 0.0, v_max);\n"
     "            o.dir0 = float3(0.0, 0.0, 0.0);\n"
     "        } else {\n"
@@ -277,6 +284,10 @@ static const char *const kFletchHlsl3DInst =
     "    float3 base_rgb : TEXCOORD5;\n"
     "    float  alpha : TEXCOORD6;\n"
     "};\n"
+    "float3 srgb_to_lin3(float3 c) {\n"
+    "    float3 cl = saturate(c);\n"
+    "    return float3(cl.x <= 0.04045 ? cl.x / 12.92 : pow((cl.x + 0.055) / 1.055, 2.4), cl.y <= 0.04045 ? cl.y / 12.92 : pow((cl.y + 0.055) / 1.055, 2.4), cl.z <= 0.04045 ? cl.z / 12.92 : pow((cl.z + 0.055) / 1.055, 2.4));\n"
+    "}\n"
     "float3 eval_light(float3 wpos, float3 nn, float3 vdir, float3 base_rgb, float diff_factor, float3 spec_tint, float shininess, float mat_spec, float4 pk, float4 dr, float4 ci, float4 cp) {\n"
     "    int kind = (int)(pk.w + 0.5);\n"
     "    if (kind == 0) return float3(0.0, 0.0, 0.0);\n"
@@ -336,21 +347,24 @@ static const char *const kFletchHlsl3DInst =
     "    float sm = saturate(1.0 - mat_pbr.y);\n"
     "    float shininess = 4.0 + 124.0 * sm * sm;\n"
     "    float diff_factor = 1.0 - 0.5 * metal;\n"
-    "    float3 spec_tint = float3(1.0, 1.0, 1.0) + (base_rgb - float3(1.0, 1.0, 1.0)) * metal;\n"
     "    int vs_pbr_flags = (int)(camera_pos.w + 0.5);\n"
     "    if (vs_pbr_flags != 0 || ext_is_active()) {\n"
     "        o.other = float3(0.0, 0.0, 0.0);\n"
     "        o.dir0 = float3(0.0, 0.0, 0.0);\n"
     "    } else {\n"
-    "        float3 other = base_rgb * (ambient.rgb * ambient.w);\n"
-    "        float3 dir0 = eval_light(wpos, nn, vdir, base_rgb, diff_factor, spec_tint, shininess, mat_pbr.z, l0_pk, l0_dr, l0_ci, l0_cp);\n"
-    "        other += eval_light(wpos, nn, vdir, base_rgb, diff_factor, spec_tint, shininess, mat_pbr.z, l1_pk, l1_dr, l1_ci, l1_cp);\n"
-    "        other += eval_light(wpos, nn, vdir, base_rgb, diff_factor, spec_tint, shininess, mat_pbr.z, l2_pk, l2_dr, l2_ci, l2_cp);\n"
-    "        other += eval_light(wpos, nn, vdir, base_rgb, diff_factor, spec_tint, shininess, mat_pbr.z, l3_pk, l3_dr, l3_ci, l3_cp);\n"
-    "        other += mat_emissive.rgb * mat_pbr.w;\n"
+    "        bool v_hdr = (l3_cp.w > 0.5);\n"
+    "        float3 v_base = v_hdr ? srgb_to_lin3(base_rgb) : base_rgb;\n"
+    "        float3 v_em = v_hdr ? srgb_to_lin3(mat_emissive.rgb) : mat_emissive.rgb;\n"
+    "        float3 spec_tint = float3(1.0, 1.0, 1.0) + (v_base - float3(1.0, 1.0, 1.0)) * metal;\n"
+    "        float3 other = v_base * (ambient.rgb * ambient.w);\n"
+    "        float3 dir0 = eval_light(wpos, nn, vdir, v_base, diff_factor, spec_tint, shininess, mat_pbr.z, l0_pk, l0_dr, l0_ci, l0_cp);\n"
+    "        other += eval_light(wpos, nn, vdir, v_base, diff_factor, spec_tint, shininess, mat_pbr.z, l1_pk, l1_dr, l1_ci, l1_cp);\n"
+    "        other += eval_light(wpos, nn, vdir, v_base, diff_factor, spec_tint, shininess, mat_pbr.z, l2_pk, l2_dr, l2_ci, l2_cp);\n"
+    "        other += eval_light(wpos, nn, vdir, v_base, diff_factor, spec_tint, shininess, mat_pbr.z, l3_pk, l3_dr, l3_ci, l3_cp);\n"
+    "        other += v_em * mat_pbr.w;\n"
     "        if (shadow_params.x < 0.5) {\n"
     "            float3 sum = other + dir0;\n"
-    "            float v_max = (l3_cp.w > 0.5) ? 65504.0 : 1.0;\n"
+    "            float v_max = v_hdr ? 65504.0 : 1.0;\n"
     "            o.other = (sky_zenith.w > 0.5 && sky_horizon.w > 0.0) ? sum : clamp(sum, 0.0, v_max);\n"
     "            o.dir0 = float3(0.0, 0.0, 0.0);\n"
     "        } else {\n"
@@ -611,41 +625,53 @@ static const char *const kFletchHlslPs3D =
     "                float u_off = use_csm ? (use_c1 ? 0.5 : 0.0) : 0.0;\n"
     "                float u_scale = use_csm ? 0.5 : 1.0;\n"
     "                float inv_sz = shadow_params.w;\n"
-    "                float bias = shadow_params.y;\n"
+    "                float half_tx = use_csm ? (0.25 * inv_sz) : (0.5 * inv_sz);\n"
+    "                float u_min = use_csm ? (use_c1 ? (0.5 + half_tx) : half_tx) : half_tx;\n"
+    "                float u_max = use_csm ? (use_c1 ? (1.0 - half_tx) : (0.5 - half_tx)) : (1.0 - half_tx);\n"
+    "                float bias = use_c1 ? ext_csm_params.w : shadow_params.y;\n"
+    "                float sh_nl = length(i.wnrm);\n"
+    "                float3 sh_n = (sh_nl > 1e-8) ? (i.wnrm / sh_nl) : float3(0.0, 1.0, 0.0);\n"
+    "                float sh_ll = length(l0_dr.xyz);\n"
+    "                float3 sh_l = (sh_ll > 1e-8) ? (l0_dr.xyz / sh_ll) : float3(0.0, 1.0, 0.0);\n"
+    "                float sh_ndl = clamp(dot(sh_n, sh_l), 0.0, 1.0);\n"
+    "                float sh_tan = min(sqrt(max(1.0 - sh_ndl * sh_ndl, 0.0)) / max(sh_ndl, 0.22), 3.0);\n"
+    "                float slope_bias = bias * (1.0 + 2.2 * (1.0 - sh_ndl));\n"
     "                float pcss = ext_csm_params.z;\n"
     "                if (pcss > 0.0) {\n"
     "                    float rot = frac(sin(dot(i.wpos.xz, float2(12.9898, 78.233))) * 43758.5453) * 6.2831853;\n"
+    "                    float sr = pcss * inv_sz;\n"
     "                    float blk_sum = 0.0;\n"
     "                    float blk_cnt = 0.0;\n"
     "                    for (int bi = 0; bi < 8; bi++) {\n"
-    "                        float2 vo = vogel(bi, 8, rot) * (inv_sz * 6.0);\n"
-    "                        float su = saturate(ux_loc + vo.x) * u_scale + u_off;\n"
-    "                        float sv = saturate(uvy + vo.y);\n"
+    "                        float2 off = vogel(bi, 8, rot);\n"
+    "                        float sb = slope_bias + length(off) * sr * sh_tan * 1.6;\n"
+    "                        float su = clamp(ux_loc * u_scale + u_off + off.x * sr * u_scale, u_min, u_max);\n"
+    "                        float sv = saturate(uvy + off.y * sr);\n"
     "                        float md = g_shadow.SampleLevel(g_sh_smp, float2(su, sv), 0.0);\n"
-    "                        if (ndc.z - bias > md) { blk_sum += md; blk_cnt += 1.0; }\n"
+    "                        if (ndc.z - sb > md) { blk_sum += md; blk_cnt += 1.0; }\n"
     "                    }\n"
-    "                    float rad = 1.0;\n"
     "                    if (blk_cnt > 0.0) {\n"
     "                        float avg = blk_sum / blk_cnt;\n"
-    "                        rad = clamp(((ndc.z - avg) / max(avg, 0.001)) * pcss * 6.0, 1.0, 8.0);\n"
+    "                        float pen = clamp((ndc.z - avg) / max(avg, 0.02), 0.15, 1.5) * sr;\n"
+    "                        float occ = 0.0;\n"
+    "                        for (int pi = 0; pi < 16; pi++) {\n"
+    "                            float2 off = vogel(pi, 16, rot);\n"
+    "                            float sb = slope_bias + length(off) * pen * sh_tan * 1.6;\n"
+    "                            float su = clamp(ux_loc * u_scale + u_off + off.x * pen * u_scale, u_min, u_max);\n"
+    "                            float sv = saturate(uvy + off.y * pen);\n"
+    "                            float md = g_shadow.SampleLevel(g_sh_smp, float2(su, sv), 0.0);\n"
+    "                            if (ndc.z - sb > md) occ += 1.0;\n"
+    "                        }\n"
+    "                        sh = 1.0 - (occ / 16.0) * shadow_params.z;\n"
     "                    }\n"
-    "                    float occ = 0.0;\n"
-    "                    for (int pi = 0; pi < 16; pi++) {\n"
-    "                        float2 vo = vogel(pi, 16, rot + 1.1) * (inv_sz * rad);\n"
-    "                        float su = saturate(ux_loc + vo.x) * u_scale + u_off;\n"
-    "                        float sv = saturate(uvy + vo.y);\n"
-    "                        float md = g_shadow.SampleLevel(g_sh_smp, float2(su, sv), 0.0);\n"
-    "                        if (ndc.z - bias > md) occ += 1.0;\n"
-    "                    }\n"
-    "                    sh = 1.0 - (occ / 16.0) * shadow_params.z;\n"
     "                } else {\n"
     "                    float occ = 0.0;\n"
     "                    for (int dy = -1; dy <= 1; dy++) {\n"
     "                        for (int dx = -1; dx <= 1; dx++) {\n"
-    "                            float su = saturate(ux_loc + (float)dx * inv_sz) * u_scale + u_off;\n"
+    "                            float su = clamp(ux_loc * u_scale + u_off + (float)dx * inv_sz * u_scale, u_min, u_max);\n"
     "                            float sv = saturate(uvy + (float)dy * inv_sz);\n"
     "                            float md = g_shadow.SampleLevel(g_sh_smp, float2(su, sv), 0.0);\n"
-    "                            if (ndc.z - bias > md) occ += 1.0;\n"
+    "                            if (ndc.z - slope_bias > md) occ += 1.0;\n"
     "                        }\n"
     "                    }\n"
     "                    sh = 1.0 - (occ / 9.0) * shadow_params.z;\n"
@@ -653,13 +679,15 @@ static const char *const kFletchHlslPs3D =
     "            }\n"
     "        }\n"
     "    }\n"
-    "    float max_rgb = (l3_cp.w > 0.5) ? 65504.0 : 1.0;\n"
+    "    bool hdr_on = (l3_cp.w > 0.5);\n"
+    "    float max_rgb = hdr_on ? 65504.0 : 1.0;\n"
     "    int pbr_flags = (int)(camera_pos.w + 0.5);\n"
     "    bool ggx_on = (ext_pbr.x > 0.5 || ext_pbr.y > 0.0 || ext_pbr.w > 0.0);\n"
+    "    bool lin_col = ggx_on || hdr_on;\n"
     "    if (pbr_flags != 0 || ext_is_active()) {\n"
     "        float4 alb = u_tex.Sample(u_smp, i.uv);\n"
     "        float3 bx = saturate(i.base_rgb);\n"
-    "        float3 lin_base = ggx_on ? float3(bx.x <= 0.04045 ? bx.x / 12.92 : pow((bx.x + 0.055) / 1.055, 2.4), bx.y <= 0.04045 ? bx.y / 12.92 : pow((bx.y + 0.055) / 1.055, 2.4), bx.z <= 0.04045 ? bx.z / 12.92 : pow((bx.z + 0.055) / 1.055, 2.4)) : i.base_rgb;\n"
+    "        float3 lin_base = lin_col ? float3(bx.x <= 0.04045 ? bx.x / 12.92 : pow((bx.x + 0.055) / 1.055, 2.4), bx.y <= 0.04045 ? bx.y / 12.92 : pow((bx.y + 0.055) / 1.055, 2.4), bx.z <= 0.04045 ? bx.z / 12.92 : pow((bx.z + 0.055) / 1.055, 2.4)) : i.base_rgb;\n"
     "        float3 base_rgb = lin_base * alb.xyz;\n"
     "        float nl = length(i.wnrm);\n"
     "        float3 nn = (nl > 1e-8) ? (i.wnrm / nl) : float3(0.0, 1.0, 0.0);\n"
@@ -759,7 +787,7 @@ static const char *const kFletchHlslPs3D =
     "            }\n"
     "        }\n"
     "        float3 ex = saturate(mat_emissive.xyz);\n"
-    "        float3 lin_em = ggx_on ? float3(ex.x <= 0.04045 ? ex.x / 12.92 : pow((ex.x + 0.055) / 1.055, 2.4), ex.y <= 0.04045 ? ex.y / 12.92 : pow((ex.y + 0.055) / 1.055, 2.4), ex.z <= 0.04045 ? ex.z / 12.92 : pow((ex.z + 0.055) / 1.055, 2.4)) : mat_emissive.xyz;\n"
+    "        float3 lin_em = lin_col ? float3(ex.x <= 0.04045 ? ex.x / 12.92 : pow((ex.x + 0.055) / 1.055, 2.4), ex.y <= 0.04045 ? ex.y / 12.92 : pow((ex.y + 0.055) / 1.055, 2.4), ex.z <= 0.04045 ? ex.z / 12.92 : pow((ex.z + 0.055) / 1.055, 2.4)) : mat_emissive.xyz;\n"
     "        float3 em = lin_em * mat_pbr.w;\n"
     "        if ((pbr_flags & 4) != 0) {\n"
     "            em *= g_emissive.Sample(g_em_smp, i.uv).xyz;\n"
@@ -767,7 +795,7 @@ static const char *const kFletchHlslPs3D =
     "        lit += em;\n"
     "        lit = apply_fog_ps(lit, i.wpos, camera_pos.xyz, max_rgb);\n"
     "        float4 out_pbr = float4(clamp(lit, 0.0, max_rgb), saturate(i.alpha * alb.w));\n"
-    "        clip(out_pbr.a - 0.0001);\n"
+    "        if (out_pbr.a <= 0.0) discard;\n"
     "        return out_pbr;\n"
     "    }\n"
     "    float3 lit = i.other + i.dir0 * sh;\n"
@@ -784,10 +812,12 @@ static const char *const kFletchHlslPs3D =
     "        float metal = saturate(mat_pbr.x);\n"
     "        float sm = saturate(1.0 - mat_pbr.y);\n"
     "        float spec_w = (0.25 + 0.75 * metal) * sm;\n"
-    "        lit += (i.base_rgb * hemi * 0.5 + env_s * spec_w) * sky_horizon.w;\n"
+    "        float3 vx = saturate(i.base_rgb);\n"
+    "        float3 v_base_ibl = hdr_on ? float3(vx.x <= 0.04045 ? vx.x / 12.92 : pow((vx.x + 0.055) / 1.055, 2.4), vx.y <= 0.04045 ? vx.y / 12.92 : pow((vx.y + 0.055) / 1.055, 2.4), vx.z <= 0.04045 ? vx.z / 12.92 : pow((vx.z + 0.055) / 1.055, 2.4)) : i.base_rgb;\n"
+    "        lit += (v_base_ibl * hemi * 0.5 + env_s * spec_w) * sky_horizon.w;\n"
     "    }\n"
     "    float4 out_col = u_tex.Sample(u_smp, i.uv) * float4(clamp(lit, 0.0, max_rgb), i.alpha);\n"
-    "    clip(out_col.a - 0.0001);\n"
+    "    if (out_col.a <= 0.0) discard;\n"
     "    return out_col;\n"
     "}\n";
 
@@ -1009,6 +1039,7 @@ typedef struct FletchWinCtx {
     uint32_t depth_test_3d;
     uint32_t depth_write_3d;
     uint32_t cull_mode_3d;
+    uint32_t blend_mode_3d;
     int32_t scissor_enabled;
     int32_t scissor_x;
     int32_t scissor_y;
@@ -1067,7 +1098,7 @@ typedef struct FletchWinCtx {
     ID3D11DepthStencilState *ds3d_states[3][2];
     ID3D11DepthStencilState *ds_sky;
     ID3D11DepthStencilState *ds_depth_res;
-    ID3D11BlendState *blend[4];
+    ID3D11BlendState *blend[5];
     ID3D11SamplerState *samplers[30];
     ID3D11SamplerState *shadow_sampler;
     ID3D11SamplerState *env_sampler;
@@ -1835,6 +1866,7 @@ static int win_init_d3d(FletchWinCtx *c, HWND hwnd, uint32_t w, uint32_t h) {
     c->depth_test_3d = 0u;
     c->depth_write_3d = 1u;
     c->cull_mode_3d = 0u;
+    c->blend_mode_3d = 0u;
     dsd.DepthEnable = TRUE;
     dsd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
     dsd.DepthFunc = D3D11_COMPARISON_LESS_EQUAL;
@@ -1844,10 +1876,16 @@ static int win_init_d3d(FletchWinCtx *c, HWND hwnd, uint32_t w, uint32_t h) {
     dsd.DepthFunc = D3D11_COMPARISON_ALWAYS;
     (void)ID3D11Device_CreateDepthStencilState(c->dev, &dsd, &c->ds_depth_res);
 
-    for (uint32_t m = 0u; m < 4u; m++) {
+    for (uint32_t m = 0u; m < 5u; m++) {
         D3D11_BLEND_DESC bd;
         memset(&bd, 0, sizeof(bd));
         D3D11_RENDER_TARGET_BLEND_DESC *rt = &bd.RenderTarget[0];
+        if (m == 4u) {
+            rt->BlendEnable = FALSE;
+            rt->RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+            if (FAILED(ID3D11Device_CreateBlendState(c->dev, &bd, &c->blend[m]))) return 0;
+            continue;
+        }
         rt->BlendEnable = TRUE;
         rt->BlendOp = D3D11_BLEND_OP_ADD;
         rt->BlendOpAlpha = D3D11_BLEND_OP_ADD;
@@ -2034,8 +2072,8 @@ static int win_is_active_rt_tex(const FletchWinCtx *c, uint32_t slot, uint32_t g
 }
 
 static void win_unbind_ps_srvs(FletchWinCtx *c) {
-    ID3D11ShaderResourceView *nulls[12] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
-    ID3D11DeviceContext_PSSetShaderResources(c->ic, 0u, 12u, nulls);
+    ID3D11ShaderResourceView *nulls[13] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
+    ID3D11DeviceContext_PSSetShaderResources(c->ic, 0u, 13u, nulls);
 }
 
 static void win_unbind_vs_srvs(FletchWinCtx *c) {
@@ -2185,7 +2223,7 @@ void fletch_win_destroy(uint64_t handle) {
     for (int i = 0; i < 30; i++) {
         if (c->samplers[i] != NULL) ID3D11SamplerState_Release(c->samplers[i]);
     }
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         if (c->blend[i] != NULL) ID3D11BlendState_Release(c->blend[i]);
     }
     if (c->ds_depth_res != NULL) ID3D11DepthStencilState_Release(c->ds_depth_res);
@@ -2994,12 +3032,13 @@ void fletch_win_set_blend_mode(uint64_t handle, uint32_t mode) {
     }
 }
 
-void fletch_win_set_render_state_3d(uint64_t handle, uint32_t depth_test, uint32_t depth_write, uint32_t cull_mode) {
+void fletch_win_set_render_state_3d(uint64_t handle, uint32_t depth_test, uint32_t depth_write, uint32_t cull_mode, uint32_t blend_mode) {
     if (handle == 0u) return;
     FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
     c->depth_test_3d = (depth_test <= 2u) ? depth_test : 0u;
     c->depth_write_3d = (depth_write != 0u) ? 1u : 0u;
     c->cull_mode_3d = (cull_mode <= 2u) ? cull_mode : 0u;
+    c->blend_mode_3d = (blend_mode <= 3u) ? blend_mode : 0u;
 }
 
 void fletch_win_set_scissor(uint64_t handle, int32_t enabled, int32_t x, int32_t y, int32_t w, int32_t h) {
@@ -3385,7 +3424,11 @@ static int win_submit_common(
     ID3D11DeviceContext_RSSetState(c->ic, (is_3d && !depth_only) ? c->rs3d[c->cull_mode_3d <= 2u ? c->cull_mode_3d : 0u] : c->rs);
 
     float bf[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    uint32_t bm = (!depth_only && c->blend_mode < 4u) ? c->blend_mode : 0u;
+    uint32_t bm = depth_only
+        ? 0u
+        : (is_3d
+            ? ((c->blend_mode_3d == 1u) ? 0u : (c->blend_mode_3d == 2u) ? 1u : (c->blend_mode_3d == 3u) ? 4u : (c->blend_mode < 4u ? c->blend_mode : 0u))
+            : (c->blend_mode < 4u ? c->blend_mode : 0u));
     ID3D11DeviceContext_OMSetBlendState(c->ic, c->blend[bm], bf, 0xFFFFFFFFu);
     ID3D11DeviceContext_OMSetDepthStencilState(c->ic, is_3d ? (depth_only ? c->ds3d : c->ds3d_states[c->depth_test_3d <= 2u ? c->depth_test_3d : 0u][c->depth_write_3d ? 1u : 0u]) : c->ds2d, 0u);
     ID3D11DeviceContext_IASetPrimitiveTopology(c->ic, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -3471,10 +3514,22 @@ static int win_submit_common(
             sc_copy.env_params[0] = win_active_is_hdr(c) ? 65504.0f : 1.0f;
             ID3D11DeviceContext_UpdateSubresource(c->ic, (ID3D11Resource *)c->cb_c3d_scene, 0u, NULL, &sc_copy, 0u, 0u);
             ID3D11DeviceContext_UpdateSubresource(c->ic, (ID3D11Resource *)c->cb_c3d_params, 0u, NULL, c->c3d_params, 0u, 0u);
-            if (c->env_dirty) {
-                ID3D11DeviceContext_UpdateSubresource(c->ic, (ID3D11Resource *)c->cb_env, 0u, NULL, &c->env3d, 0u, 0u);
-                c->env_dirty = 0;
+            ID3D11ShaderResourceView *c_env_srv = c->white_srv;
+            int c_has_env = 0;
+            if (c->env_map_gen != 0u && c->env_map_slot < c->tex_len &&
+                !win_is_active_rt_tex(c, c->env_map_slot, c->env_map_gen) &&
+                c->tex[c->env_map_slot].alive && c->tex[c->env_map_slot].gen == c->env_map_gen && !c->tex[c->env_map_slot].is_depth && c->tex[c->env_map_slot].srv != NULL) {
+                c_env_srv = c->tex[c->env_map_slot].srv;
+                c_has_env = 1;
             }
+            FletchWinEnvShadowUniforms c_env_copy = c->env3d;
+            if (c_has_env) {
+                c_env_copy.sky_zenith[3] = (c_env_copy.sky_zenith[3] > 0.5f) ? 2.0f : -1.0f;
+            }
+            ID3D11DeviceContext_UpdateSubresource(c->ic, (ID3D11Resource *)c->cb_env, 0u, NULL, &c_env_copy, 0u, 0u);
+            if (!c_has_env) c->env_dirty = 0;
+            ID3D11DeviceContext_PSSetShaderResources(c->ic, 12u, 1u, &c_env_srv);
+            ID3D11DeviceContext_PSSetSamplers(c->ic, 10u, 1u, &c->env_sampler);
             FletchWinExt3DUniforms ext_copy = c->ext3d;
             ext_copy.extra_meta[2] = (float)aw;
             ext_copy.extra_meta[3] = (float)ah;
@@ -5965,7 +6020,7 @@ int32_t fletch_win_rt_begin(uint64_t h, uint32_t s, uint32_t g) { (void)h; (void
 int32_t fletch_win_rt_end(uint64_t h) { (void)h; return 0; }
 void fletch_win_rt_pop_discard(uint64_t h) { (void)h; }
 void fletch_win_set_blend_mode(uint64_t h, uint32_t m) { (void)h; (void)m; }
-void fletch_win_set_render_state_3d(uint64_t h, uint32_t dt, uint32_t dw, uint32_t cm) { (void)h; (void)dt; (void)dw; (void)cm; }
+void fletch_win_set_render_state_3d(uint64_t h, uint32_t dt, uint32_t dw, uint32_t cm, uint32_t bm) { (void)h; (void)dt; (void)dw; (void)cm; (void)bm; }
 void fletch_win_set_scissor(uint64_t h, int32_t e, int32_t x, int32_t y, int32_t w, int32_t ht) { (void)h; (void)e; (void)x; (void)y; (void)w; (void)ht; }
 void fletch_win_set_cursor_visible(uint64_t h, int32_t v) { (void)h; (void)v; }
 void fletch_win_set_cursor_locked(uint64_t h, int32_t l) { (void)h; (void)l; }

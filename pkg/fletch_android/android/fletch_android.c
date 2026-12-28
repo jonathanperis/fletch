@@ -147,6 +147,7 @@ typedef struct FletchAndroidWindow {
     uint32_t rs3d_depth_test;
     uint32_t rs3d_depth_no_write;
     uint32_t rs3d_cull_mode;
+    uint32_t rs3d_blend_mode;
     int32_t scissor_enabled;
     int32_t scissor_x;
     int32_t scissor_y;

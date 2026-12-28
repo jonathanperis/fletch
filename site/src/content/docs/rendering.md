@@ -19,13 +19,14 @@ order: 5
 - **Materials:** `Material3D` composes Blood's OpenPBR 1.0 `pkg/materials.MatSpec`; `PbrMaterialMaps` binds dedicated per-map samplers (`normal_map`, `metallic_roughness_map`, `emissive_map`) with per-vertex `vec4` tangents (`TBN`, handedness in `.w`) across CPU and all 6 GPU backends.
 - **Shading models:** `ShadingModel3D` (`.BlinnPhong`, `.PbrGgx`, `.ClaySss`) paired with `Material3DExt` (`clearcoat`, `wrap_sss`, `specular`).
 - **Atmospheric fog:** Distance + height `Fog3D` via `set_fog_3d`. CPU batch reference `eval_pbr_ggx_fog_batch` is `12/0` loop-proved.
-- **Per-draw state:** `begin_render_state_3d(state)` / `end_render_state_3d()` controls `depth_test`, `depth_write`, and `cull_mode` via `fletch_core.RenderState3D`.
+- **Per-draw state:** `begin_render_state_3d(state)` / `end_render_state_3d()` controls `depth_test`, `depth_write`, `cull_mode`, and `blend_mode` (`BlendMode3D.{Inherit, Alpha, Additive, Opaque}`) via `fletch_core.RenderState3D` across all 6 GPU backends and `Headless.Software` (`.Inherit` is the default and preserves inner `begin_blend_mode(...)` scopes).
 
 ## CSM / PCSS Shadows, `Skybox3D` & Equirectangular IBL
 
 - **Single & cascaded shadows:** `begin_shadow_pass_3d` / `end_shadow_pass_3d` runs 3×3 PCF directional shadows; `CsmShadowConfig` + `begin_shadow_cascade_3d` enables 2-cascade CSM with PCSS soft penumbras.
 - **Procedural sky & aurora:** Trig-free `Skybox3D` supports horizon `elevation_bias`, starfields, and dual-curtain aurora layers.
-- **F0-tinted IBL:** Bake a skybox into an equirectangular environment texture once and bind it for metallic Fresnel reflections across all 6 GPU backends:
+- **F0-tinted IBL & custom `Shader3D`:** Bake a skybox into an equirectangular environment texture once and bind it via `set_env_map_3d(env_tex)` for metallic Fresnel reflections and custom `Shader3D` `sample_env_map(dir, roughness)` (working with or without `set_skybox_3d`, falling back to sky IBL when unbound) across all 6 GPU backends and CPU.
+- **HDR linear decode & slope-scaled shadows:** Linear `RGBA16F` targets decode untextured vertex/material colors from sRGB to linear (`lin_col = ggx_on || hdr_on`) without double-linearizing GGX, and PCSS/PCF shadow sampling applies consistent slope-scaled bias (`sh_tan`, `slope_bias`) across Metal, Vulkan, D3D11, WebGPU, WebGL2, and all 5 `Shader3D` emitters.
 
 ```blood
 let env_img = fletch_3d.gen_env_equirect_from_skybox(sky, 64u32, 32u32)
