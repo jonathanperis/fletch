@@ -1465,3 +1465,106 @@ test "PR 3A-2a2-core ShaderQuad2D, quad_* 5-target lowering, screen-space ES300/
     assert px.g >= 138u8 && px.g <= 142u8
     assert px.b >= 151u8 && px.b <= 155u8
 }
+
+test "PR 3A-2b-core sample_screen 5-target + CPU eval, Framebuffer StencilMode, and Screen/Subtract math" {
+    // 1. sample_screen lowers across all 5 GPU targets without leaking into non-screen shaders.
+    let sm = ShaderSlotMap.new()
+    let sc_src = "fn shade(uv: vec2f, px: vec2f) -> vec4f {\n  let c = sample_screen(uv + px * 0.0);\n  return c;\n}\n"
+    let sc_id = sm.load_wgsl("pr3a2b_screen", sc_src)?
+    assert sm.uses_screen(sc_id)
+    assert str_contains_2d(sm.emit_msl_source(sc_id)?, "texture2d<float> _screen_tex [[texture(3)]]")
+    assert str_contains_2d(sm.emit_glsl450_source(sc_id)?, "layout(set=0, binding=5) uniform sampler2D _screen_tex;")
+    assert str_contains_2d(sm.emit_glsl_es300_source(sc_id)?, "uniform sampler2D _screen_tex;")
+    assert str_contains_2d(sm.emit_hlsl50_source(sc_id)?, "Texture2D _screen_tex : register(t3);")
+    assert str_contains_2d(sm.emit_wgsl_2d_source(sc_id)?, "@group(0) @binding(6) var _screen_tex: texture_2d<f32>;")
+
+    let plain_src = "fn shade(uv: vec2f, px: vec2f) -> vec4f { return vec4f(uv, px.x * 0.0, 1.0); }\n"
+    let pl_id = sm.load_wgsl("pr3a2b_plain", plain_src)?
+    assert !sm.uses_screen(pl_id)
+    assert !str_contains_2d(sm.emit_msl_source(pl_id)?, "_screen_tex")
+    assert !str_contains_2d(sm.emit_glsl450_source(pl_id)?, "_screen_tex")
+    assert !str_contains_2d(sm.emit_glsl_es300_source(pl_id)?, "_screen_tex")
+    assert !str_contains_2d(sm.emit_hlsl50_source(pl_id)?, "_screen_tex")
+    assert !str_contains_2d(sm.emit_wgsl_2d_source(pl_id)?, "_screen_tex")
+
+    // render_cpu rejects sample_screen cleanly.
+    let rej = try {
+        let out_b: Vec<u8> = []
+        sm.render_cpu(sc_id, 2u32, 2u32, 0.0f32, 1.0f32, math.Vec2.ZERO, 0.0f32, mut out_b)?
+        false
+    } catch {
+        ShaderError.RenderFailed { message: _ } => true,
+        ShaderError.CompileFailed { message: _ } | ShaderError.InvalidShader => false,
+    }
+    assert rej
+
+    // 2. CPU eval samples screen_tex accurately.
+    let tmap = TextureSlotMap.new()
+    let sc_tex = tmap.insert(gen_image_color(4u32, 4u32, fletch_core.Rgba.rgb(40u8, 120u8, 200u8)))
+    let .Some((empty_sc, empty_p)) = sm.schema_and_vals(sc_id) else { assert false; return }
+    let prog = parse_textured_wgsl(sc_src)?
+    let fb = Framebuffer.new(4u32, 4u32)
+    assert eval_textured_wgsl_to_fb_screen(prog, empty_sc, empty_p, tmap, fletch_core.TextureId.NONE, fletch_core.TextureId.NONE, sc_tex, fletch_core.RectF.new(0.0f32, 0.0f32, 4.0f32, 4.0f32), 0.0f32, 1.0f32, math.Vec2.ZERO, 0.0f32, mut fb)
+    let sp = fb.get_pixel(2u32, 2u32)
+    assert sp.r == 40u8 && sp.g == 120u8 && sp.b == 200u8
+
+    // 3. Framebuffer StencilMode: MaskWrite suppresses color & writes stencil; TestEq/TestNeq/TestNeqWrite gate fills & blits.
+    let sfb = Framebuffer.new(8u32, 8u32)
+    sfb.clear(fletch_core.BLACK)
+    sfb.clear_stencil(0u8)
+    sfb.set_stencil_mode(.MaskWrite { ref_val: 1u8 })
+    sfb.fill_rect(fletch_core.Rect { x: 2, y: 2, w: 4, h: 4 }, fletch_core.RED)
+    assert sfb.get_stencil(3u32, 3u32) == 1u8
+    assert sfb.get_stencil(0u32, 0u32) == 0u8
+    assert sfb.get_pixel(3u32, 3u32) == fletch_core.BLACK
+
+    sfb.set_stencil_mode(.TestEq { ref_val: 1u8 })
+    sfb.fill_rect(fletch_core.Rect { x: 0, y: 0, w: 8, h: 8 }, fletch_core.BLUE)
+    assert sfb.get_pixel(3u32, 3u32) == fletch_core.BLUE
+    assert sfb.get_pixel(0u32, 0u32) == fletch_core.BLACK
+
+    sfb.set_stencil_mode(.TestNeq { ref_val: 1u8 })
+    sfb.blit_image(gen_image_color(8u32, 8u32, fletch_core.GREEN), fletch_core.Rect { x: 0, y: 0, w: 8, h: 8 }, 0, 0, fletch_core.WHITE)
+    assert sfb.get_pixel(3u32, 3u32) == fletch_core.BLUE
+    assert sfb.get_pixel(0u32, 0u32) == fletch_core.GREEN
+
+    // TestNeqWrite writes once per pixel (no double-alpha seam).
+    sfb.clear(fletch_core.BLACK)
+    sfb.clear_stencil(0u8)
+    sfb.set_stencil_mode(.TestNeqWrite { ref_val: 2u8 })
+    let half_red = fletch_core.Rgba.new(255u8, 0u8, 0u8, 128u8)
+    sfb.fill_rect(fletch_core.Rect { x: 0, y: 0, w: 4, h: 4 }, half_red)
+    sfb.fill_rect(fletch_core.Rect { x: 0, y: 0, w: 4, h: 4 }, half_red)
+    assert sfb.get_pixel(1u32, 1u32).r == 128u8
+    assert sfb.get_stencil(1u32, 1u32) == 2u8
+
+    // set_pixel_hdr on a non-HDR Framebuffer delegates to set_pixel without double-running TestNeqWrite.
+    sfb.clear(fletch_core.BLACK)
+    sfb.clear_stencil(0u8)
+    sfb.set_stencil_mode(.TestNeqWrite { ref_val: 3u8 })
+    sfb.set_pixel_hdr(2, 2, 1.0f32, 0.0f32, 0.0f32, 0.5f32)
+    sfb.set_pixel_hdr(2, 2, 1.0f32, 0.0f32, 0.0f32, 0.5f32)
+    assert sfb.get_pixel(2u32, 2u32).r == 128u8
+    assert sfb.get_stencil(2u32, 2u32) == 3u8
+
+    // fill_path_aa honors Framebuffer.stencil_mode.
+    sfb.clear(fletch_core.BLACK)
+    sfb.clear_stencil(0u8)
+    sfb.set_stencil_mode(.MaskWrite { ref_val: 1u8 })
+    sfb.fill_rect(fletch_core.Rect { x: 0, y: 0, w: 4, h: 8 }, fletch_core.WHITE)
+    sfb.set_stencil_mode(.TestEq { ref_val: 1u8 })
+    let spath = Path2D.new()
+    spath.rect(0.0f32, 0.0f32, 8.0f32, 8.0f32)
+    let sscratch = PathScratch.new()
+    sfb.fill_path_aa(spath, .NonZero, fletch_core.GOLD, mut sscratch)
+    assert sfb.get_pixel(2u32, 4u32) == fletch_core.GOLD
+    assert sfb.get_pixel(6u32, 4u32) == fletch_core.BLACK
+
+    // 4. Screen and Subtract channel math match GPU equations bit-for-bit.
+    assert screen_blend_chan(0u8, 128u8) == 128u8
+    assert screen_blend_chan(255u8, 128u8) == 255u8
+    assert screen_blend_chan(128u8, 128u8) == 192u8
+    assert subtract_blend_chan(200u8, 100u8, 255u64) == 100u8
+    assert subtract_blend_chan(50u8, 100u8, 255u64) == 0u8
+    assert subtract_blend_chan(200u8, 100u8, 128u64) == 150u8
+}
