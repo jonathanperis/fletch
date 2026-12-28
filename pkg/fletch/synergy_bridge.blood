@@ -1,0 +1,91 @@
+namespace fletch
+
+/// Updates 2D particles with zero-alloc `CollisionWorld2D.trace_ray` bounce & surface-prop friction.
+pub fn update_particles_2d_in_world(
+    mut e: fletch_2d.ParticleEmitter2D,
+    dt: f32,
+    cw: view fletch_physics2d.CollisionWorld2D,
+    qf: fletch_physics2d.QueryFilter2D,
+    bounce_scale: f32,
+) -> u32 {
+    if !std.f32.is_finite(dt) || dt <= 0.0f32 { return 0u32 }
+    let step = std.f32.min(dt, 0.25f32)
+    let grav = if e.config.gravity.is_finite() { e.config.gravity } else { math.Vec2.ZERO }
+    let drag_f = if std.f32.is_finite(e.config.drag) {
+        std.f32.clamp(1.0f32 - std.f32.max(e.config.drag, 0.0f32) * step, 0.0f32, 1.0f32)
+    } else {
+        1.0f32
+    }
+    let b_mul = if std.f32.is_finite(bounce_scale) { std.f32.clamp(bounce_scale, 0.0f32, 2.0f32) } else { 1.0f32 }
+    let p_len = e.particles.len()
+    let active = std.num.min(e.active_count, p_len)
+    let bounces = 0u32
+    let i: u64 = 0u64
+    while i < active && i < p_len {
+        let p = e.particles[i]
+        let new_age = p.age + step
+        if !(new_age < p.life) || !std.f32.is_finite(new_age) {
+            active -= 1u64
+            if i < active && active < p_len { e.particles[i] = e.particles[active] }
+            continue
+        }
+        let vx = (p.vel.x + grav.x * step) * drag_f
+        let vy = (p.vel.y + grav.y * step) * drag_f
+        let next_vel = math.Vec2.new(vx, vy)
+        let disp = math.Vec2.new(vx * step, vy * step)
+        let next_pos = p.pos.add(disp)
+        if !next_pos.is_finite() || !next_vel.is_finite() {
+            active -= 1u64
+            if i < active && active < p_len { e.particles[i] = e.particles[active] }
+            continue
+        }
+        let dlen = disp.length()
+        if std.f32.is_finite(dlen) && dlen > 1e-5f32 {
+            let dir = disp.scale(1.0f32 / dlen)
+            let tr = cw.trace_ray(p.pos, dir, dlen, qf)
+            if tr.hit && tr.normal.is_finite() {
+                let n = tr.normal.normalize_or_zero()
+                if n.length_sq() > 0.25f32 {
+                    let sp = cw.surface_prop(tr.surface)
+                    let e_rest = std.f32.clamp(sp.restitution * b_mul, 0.0f32, 1.0f32)
+                    let vn = next_vel.dot(n)
+                    let skin = std.f32.min(0.02f32, dlen * 0.5f32)
+                    if vn < 0.0f32 {
+                        let vt = next_vel.sub(n.scale(vn))
+                        let fric_keep = std.f32.clamp(1.0f32 - sp.friction * 0.5f32, 0.0f32, 1.0f32)
+                        next_vel = vt.scale(fric_keep).add(n.scale(-vn * e_rest))
+                        if -vn > 0.5f32 { bounces = bounces + 1u32 }
+                    }
+                    next_pos = if tr.start_solid {
+                        p.pos.add(n.scale(std.f32.max(skin, 0.05f32)))
+                    } else {
+                        tr.point.add(n.scale(skin))
+                    }
+                }
+            }
+        }
+        let raw_rot = p.rot + p.rot_vel * step
+        let safe_rot = if std.f32.is_finite(raw_rot) {
+            raw_rot - std.f32.floor(raw_rot / 6.2831853f32) * 6.2831853f32
+        } else {
+            0.0f32
+        }
+        e.particles[i] = fletch_2d.Particle2D {
+            pos: next_pos,
+            vel: next_vel,
+            age: new_age,
+            life: p.life,
+            size_start: p.size_start,
+            size_end: p.size_end,
+            color_start: p.color_start,
+            color_end: p.color_end,
+            rot: safe_rot,
+            rot_vel: p.rot_vel,
+        }
+        i += 1u64
+    }
+    e.active_count = active
+    bounces
+}
+
+// ---------------------------------------------------------------------------
