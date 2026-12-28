@@ -18,6 +18,7 @@ pub struct Decal3D {
 pub struct DecalPool3D {
     priv items: Vec<Decal3D>
     priv cap: u64
+    priv head: u64
     priv count: u64
     priv v_scratch: Vec<Vertex3D>
     priv i_scratch: Vec<u32>
@@ -40,17 +41,18 @@ pub fn DecalPool3D.with_capacity(capacity: u64) -> DecalPool3D {
     let items = Vec.filled(cap, blank_decal())
     let v_scratch = Vec.filled(cap * 9u64, Vertex3D.solid(math.Vec3.ZERO, math.Vec3.Y, fletch_core.WHITE))
     let i_scratch = Vec.filled(cap * 24u64, 0u32)
-    DecalPool3D { items, cap, count: 0u64, v_scratch, i_scratch }
+    DecalPool3D { items, cap, head: 0u64, count: 0u64, v_scratch, i_scratch }
 }
 
 /// Allocates a decal pool without internal mesh scratch buffers (for callers using `draw_on_terrain_with_scratch`).
 pub fn DecalPool3D.without_scratch(capacity: u64) -> DecalPool3D {
     let cap = std.num.clamp(capacity, 1u64, MAX_DECALS_CAP)
     let items = Vec.filled(cap, blank_decal())
-    DecalPool3D { items, cap, count: 0u64, v_scratch: [], i_scratch: [] }
+    DecalPool3D { items, cap, head: 0u64, count: 0u64, v_scratch: [], i_scratch: [] }
 }
 
 pub fn DecalPool3D.clear(mut p: DecalPool3D) {
+    p.head = 0u64
     p.count = 0u64
 }
 
@@ -63,10 +65,14 @@ pub fn DecalPool3D.capacity(p: view DecalPool3D) -> u64 {
 }
 
 pub fn DecalPool3D.at(p: view DecalPool3D, idx: u64) -> Option<Decal3D> {
-    if idx >= p.count || idx >= p.items.len() {
+    if idx >= p.count || p.cap == 0u64 || p.items.len() == 0u64 {
         return .None
     }
-    .Some(p.items[idx])
+    let slot = (p.head + idx) % p.cap
+    if slot >= p.items.len() {
+        return .None
+    }
+    .Some(p.items[slot])
 }
 
 /// Spawns a decal at `d.pos`. When full, drops the oldest entry while keeping chronological order.
@@ -90,14 +96,12 @@ pub fn DecalPool3D.spawn(mut p: DecalPool3D, d: Decal3D) -> bool {
         color: d.color,
     }
     if p.count < p.cap {
-        p.items[p.count] = clean
+        let slot = (p.head + p.count) % p.cap
+        p.items[slot] = clean
         p.count = p.count + 1u64
     } else {
-        let last = p.cap - 1u64
-        for i in 0..last {
-            p.items[i] = p.items[i + 1u64]
-        }
-        p.items[last] = clean
+        p.items[p.head] = clean
+        p.head = (p.head + 1u64) % p.cap
     }
     true
 }
@@ -128,17 +132,23 @@ pub fn DecalPool3D.spawn_on_terrain(
     })
 }
 
-/// Advances decal ages and compacts expired decals in place with zero heap allocation.
+/// Advances decal ages and compacts expired decals in place preserving ring order with zero heap allocation.
 pub fn DecalPool3D.update(mut p: DecalPool3D, raw_dt: f32) {
-    if !std.f32.is_finite(raw_dt) || raw_dt <= 0.0f32 || p.count == 0u64 { return }
+    if !std.f32.is_finite(raw_dt) || raw_dt <= 0.0f32 || p.count == 0u64 || p.cap == 0u64 { return }
     let dt = std.f32.clamp(raw_dt, 0.0f32, 10.0f32)
+    let i_len = p.items.len()
+    let cap = std.num.min(p.cap, i_len)
+    if cap == 0u64 { return }
+    let head = p.head % cap
     let dst = 0u64
-    let n = std.num.min(p.count, p.items.len())
+    let n = std.num.min(p.count, cap)
     for src in 0..n {
-        let d = p.items[src]
+        let s_idx = (head + src) % cap
+        let d = p.items[s_idx]
         let next_age = d.age + dt
         if std.f32.is_finite(next_age) && next_age < d.lifetime {
-            p.items[dst] = Decal3D {
+            let d_idx = (head + dst) % cap
+            p.items[d_idx] = Decal3D {
                 pos: d.pos,
                 normal: d.normal,
                 size: d.size,
@@ -150,6 +160,7 @@ pub fn DecalPool3D.update(mut p: DecalPool3D, raw_dt: f32) {
             dst = dst + 1u64
         }
     }
+    p.head = if dst == 0u64 { 0u64 } else { head }
     p.count = dst
 }
 
@@ -185,9 +196,9 @@ pub fn decal_build_terrain_mesh_into(
     let t_orig = terrain.origin()
     let t_max_x = t_orig.x + terrain.world_width()
     let t_max_z = t_orig.z + terrain.world_depth()
-    // Monotonic non-wrapping layer offset capped strictly inside [base_bias, base_bias + 0.012m] (D01).
+    // Monotonic non-wrapping layer offset capped strictly inside [base_bias, base_bias + 0.048m] (D01).
     let lift_step = if n > 1u64 {
-        std.f32.min(0.00035f32, 0.012f32 / (n - 1u64).to_f32())
+        std.f32.min(0.0005f32, 0.048f32 / (n - 1u64).to_f32())
     } else {
         0.0f32
     }
@@ -314,6 +325,8 @@ pub fn decal_build_terrain_mesh_into(
 
 priv fn emit_decals_into_draw3d(
     items: [Decal3D],
+    head: u64,
+    cap: u64,
     count: u64,
     terrain: view TerrainField,
     texture: fletch_core.TextureId,
@@ -321,28 +334,87 @@ priv fn emit_decals_into_draw3d(
     mut v_scratch: [Vertex3D],
     mut i_scratch: [u32],
 ) needs { Draw3D } {
-    if count == 0u64 || items.len() == 0u64 { return }
+    let i_len = items.len()
+    if count == 0u64 || i_len == 0u64 || cap == 0u64 { return }
+    let eff_cap = std.num.min(cap, i_len)
     let max_fit = std.num.min(v_scratch.len() / 9u64, i_scratch.len() / 24u64)
     if max_fit == 0u64 { return }
-    let live_n = std.num.min(count, items.len())
+    let live_n = std.num.min(count, eff_cap)
     // Prefer newest decals when caller scratch holds fewer entries than live_n (D04).
-    let start = if live_n > max_fit { live_n - max_fit } else { 0u64 }
-    let view_n = live_n - start
-    let (nv, ni) = decal_build_terrain_mesh_into(
-        items[start..live_n], view_n, terrain, y_bias, mut v_scratch, mut i_scratch,
+    let start_rel = if live_n > max_fit { live_n - max_fit } else { 0u64 }
+    let view_n = live_n - start_rel
+    let first_idx = (head + start_rel) % eff_cap
+    if first_idx + view_n <= eff_cap {
+        let (nv, ni) = decal_build_terrain_mesh_into(
+            items[first_idx..(first_idx + view_n)], view_n, terrain, y_bias, mut v_scratch, mut i_scratch,
+        )
+        let nv64 = nv.to_u64()
+        let ni64 = ni.to_u64()
+        if nv64 == 0u64 || ni64 < 3u64 { return }
+        let t = 0u64
+        while t + 2u64 < ni64 {
+            let i0 = i_scratch[t].to_u64()
+            let i1 = i_scratch[t + 1u64].to_u64()
+            let i2 = i_scratch[t + 2u64].to_u64()
+            if i0 < nv64 && i1 < nv64 && i2 < nv64 {
+                Draw3D.push_triangle_3d(v_scratch[i0], v_scratch[i1], v_scratch[i2], texture)
+            }
+            t = t + 3u64
+        }
+        return
+    }
+    let n1 = eff_cap - first_idx
+    let n2 = view_n - n1
+    let (nv1, ni1) = decal_build_terrain_mesh_into(
+        items[first_idx..eff_cap], n1, terrain, y_bias, mut v_scratch, mut i_scratch,
     )
-    let nv64 = nv.to_u64()
-    let ni64 = ni.to_u64()
-    if nv64 == 0u64 || ni64 < 3u64 { return }
-    let t = 0u64
-    while t + 2u64 < ni64 {
-        let i0 = i_scratch[t].to_u64()
-        let i1 = i_scratch[t + 1u64].to_u64()
-        let i2 = i_scratch[t + 2u64].to_u64()
-        if i0 < nv64 && i1 < nv64 && i2 < nv64 {
+    let nv1_64 = nv1.to_u64()
+    let ni1_64 = ni1.to_u64()
+    let t1 = 0u64
+    while t1 + 2u64 < ni1_64 {
+        let i0 = i_scratch[t1].to_u64()
+        let i1 = i_scratch[t1 + 1u64].to_u64()
+        let i2 = i_scratch[t1 + 2u64].to_u64()
+        if i0 < nv1_64 && i1 < nv1_64 && i2 < nv1_64 {
             Draw3D.push_triangle_3d(v_scratch[i0], v_scratch[i1], v_scratch[i2], texture)
         }
-        t = t + 3u64
+        t1 = t1 + 3u64
+    }
+    let v_len = v_scratch.len()
+    let i_len = i_scratch.len()
+    if n2 == 0u64 || nv1_64 >= v_len || ni1_64 >= i_len { return }
+    let base_bias = if std.f32.is_finite(y_bias) && y_bias > 0.0f32 {
+        std.f32.clamp(y_bias, 0.002f32, 0.5f32)
+    } else {
+        0.025f32
+    }
+    let lift_step = if view_n > 1u64 {
+        std.f32.min(0.0005f32, 0.048f32 / (view_n - 1u64).to_f32())
+    } else {
+        0.0f32
+    }
+    let y_bias2 = std.f32.clamp(base_bias + n1.to_f32() * lift_step, 0.002f32, 0.5f32)
+    let (nv2, ni2) = decal_build_terrain_mesh_into(
+        items[0u64..n2], n2, terrain, y_bias2,
+        mut v_scratch[nv1_64..v_len],
+        mut i_scratch[ni1_64..i_len],
+    )
+    let nv2_64 = nv2.to_u64()
+    let ni2_64 = ni2.to_u64()
+    let t2 = 0u64
+    while t2 + 2u64 < ni2_64 {
+        let i0 = i_scratch[ni1_64 + t2].to_u64()
+        let i1 = i_scratch[ni1_64 + t2 + 1u64].to_u64()
+        let i2 = i_scratch[ni1_64 + t2 + 2u64].to_u64()
+        if i0 < nv2_64 && i1 < nv2_64 && i2 < nv2_64 {
+            Draw3D.push_triangle_3d(
+                v_scratch[nv1_64 + i0],
+                v_scratch[nv1_64 + i1],
+                v_scratch[nv1_64 + i2],
+                texture,
+            )
+        }
+        t2 = t2 + 3u64
     }
 }
 
@@ -355,7 +427,7 @@ pub fn DecalPool3D.draw_on_terrain_with_scratch(
     mut v_scratch: [Vertex3D],
     mut i_scratch: [u32],
 ) needs { Draw3D } {
-    emit_decals_into_draw3d(p.items, p.count, terrain, texture, y_bias, mut v_scratch, mut i_scratch)
+    emit_decals_into_draw3d(p.items, p.head, p.cap, p.count, terrain, texture, y_bias, mut v_scratch, mut i_scratch)
 }
 
 /// Streams all live terrain decals directly into `Draw3D` with zero heap allocation.
@@ -365,7 +437,7 @@ pub fn DecalPool3D.draw_on_terrain(
     texture: fletch_core.TextureId,
     y_bias: f32,
 ) needs { Draw3D } {
-    emit_decals_into_draw3d(p.items, p.count, terrain, texture, y_bias, mut p.v_scratch, mut p.i_scratch)
+    emit_decals_into_draw3d(p.items, p.head, p.cap, p.count, terrain, texture, y_bias, mut p.v_scratch, mut p.i_scratch)
 }
 
 /// Streams all live decals as surface-aligned oriented quads lifted along `d.normal`
@@ -375,20 +447,21 @@ pub fn DecalPool3D.draw_oriented(
     texture: fletch_core.TextureId,
     bias: f32,
 ) needs { Draw3D } {
-    let n = std.num.min(p.count, p.items.len())
-    if n == 0u64 { return }
+    let eff_cap = std.num.min(p.cap, p.items.len())
+    let n = std.num.min(p.count, eff_cap)
+    if n == 0u64 || eff_cap == 0u64 { return }
     let base_bias = if std.f32.is_finite(bias) && bias > 0.0f32 {
         std.f32.clamp(bias, 0.001f32, 0.5f32)
     } else {
         0.005f32
     }
     let lift_step = if n > 1u64 {
-        std.f32.min(0.0002f32, 0.008f32 / (n - 1u64).to_f32())
+        std.f32.min(0.0003f32, 0.032f32 / (n - 1u64).to_f32())
     } else {
         0.0f32
     }
     for di in 0..n {
-        let d = p.items[di]
+        let d = p.items[(p.head + di) % eff_cap]
         if !d.pos.is_finite() || !std.f32.is_finite(d.size) || d.size <= 1e-4f32 || !std.f32.is_finite(d.lifetime) || d.lifetime <= 1e-4f32 {
             continue
         }

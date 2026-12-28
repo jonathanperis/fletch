@@ -134,11 +134,12 @@ pub fn ParticleEmitter3D.emit_burst(mut e: ParticleEmitter3D, count: u32) -> u32
         let spd = particle3d_lerp_f32(s_min, s_max, particle3d_rand_01(mut e.rng_state))
         let life = particle3d_lerp_f32(l_min, l_max, particle3d_rand_01(mut e.rng_state))
         let phi = particle3d_rand_01(mut e.rng_state) * std.f32.TAU
-        let theta = particle3d_rand_01(mut e.rng_state) * spread
         let sc_p = std.f32.sin_cos(phi)
-        let sc_t = std.f32.sin_cos(theta)
-        let radial = tangent.scale(sc_p.1).add(bitangent.scale(sc_p.0)).scale(sc_t.0)
-        let vel = dir_n.scale(sc_t.1).add(radial).normalize_or_zero().scale(spd)
+        let cos_max = std.f32.cos(spread)
+        let cos_t = 1.0f32 - particle3d_rand_01(mut e.rng_state) * (1.0f32 - cos_max)
+        let sin_t = std.f32.sqrt(std.f32.max(0.0f32, 1.0f32 - cos_t * cos_t))
+        let radial = tangent.scale(sc_p.1).add(bitangent.scale(sc_p.0)).scale(sin_t)
+        let vel = dir_n.scale(cos_t).add(radial).normalize_or_zero().scale(spd)
         e.particles[e.active_count] = Particle3D {
             pos: origin,
             vel,
@@ -159,8 +160,8 @@ pub fn ParticleEmitter3D.update(mut e: ParticleEmitter3D, dt: f32) {
     if !std.f32.is_finite(dt) || dt <= 0.0f32 { return }
     let step = std.f32.min(dt, 0.25f32)
     let grav = if e.config.gravity.is_finite() { e.config.gravity } else { math.Vec3.ZERO }
-    let drag_f = if std.f32.is_finite(e.config.drag) {
-        std.f32.clamp(1.0f32 - std.f32.max(e.config.drag, 0.0f32) * step, 0.0f32, 1.0f32)
+    let drag_f = if std.f32.is_finite(e.config.drag) && e.config.drag > 0.0f32 {
+        std.f32.exp(-e.config.drag * step)
     } else {
         1.0f32
     }
@@ -204,48 +205,37 @@ pub fn ParticleEmitter3D.update(mut e: ParticleEmitter3D, dt: f32) {
     e.active_count = active
 }
 
-pub fn ParticleEmitter3D.draw_billboards(
-    e: view ParticleEmitter3D,
-    cam: Camera3D,
-    texture: fletch_core.TextureId,
-) needs { Draw3D } {
-    let n = std.num.min(e.active_count, e.particles.len())
-    if n == 0u64 { return }
-    // Sort translucent billboards back-to-front on the stack (zero heap alloc) so swap-remove never creates depth-write cutouts.
-    if n <= 128u64 {
-        let order: [u64; 128] = [0u64; 128]
-        let dists: [f32; 128] = [0.0f32; 128]
-        for i in 0..n {
-            let p = e.particles[i]
-            let d = if p.pos.is_finite() { p.pos.sub(cam.position).length_sq() } else { -1.0f32 }
-            order[i] = i
-            dists[i] = if std.f32.is_finite(d) { d } else { -1.0f32 }
-        }
-        for i in 1..n {
+priv fn particle3d_shellsort_desc(mut order: [u32], mut dists: [f32], n: u64) {
+    let gaps: [u64; 8] = [701u64, 301u64, 132u64, 57u64, 23u64, 10u64, 4u64, 1u64]
+    for gi in 0..8u64 {
+        let gap = gaps[gi]
+        if gap >= n { continue }
+        let i = gap
+        while i < n {
             let key_idx = order[i]
             let key_d = dists[i]
             let j = i
-            while j > 0u64 && dists[j - 1u64] < key_d {
-                order[j] = order[j - 1u64]
-                dists[j] = dists[j - 1u64]
-                j -= 1u64
+            while j >= gap && dists[j - gap] < key_d {
+                order[j] = order[j - gap]
+                dists[j] = dists[j - gap]
+                j -= gap
             }
             order[j] = key_idx
             dists[j] = key_d
+            i += 1u64
         }
-        for k in 0..n {
-            let p = e.particles[order[k]]
-            let t = std.f32.clamp(p.age / std.f32.max(p.life, 0.0001f32), 0.0f32, 1.0f32)
-            let sz = particle3d_lerp_f32(p.size_start, p.size_end, t)
-            if !std.f32.is_finite(sz) || !(sz > 0.001f32) || !p.pos.is_finite() { continue }
-            let col = particle3d_lerp_rgba(p.color_start, p.color_end, t)
-            if col.a == 0u8 { continue }
-            draw_billboard_3d(cam, texture, p.pos, math.Vec2.new(sz, sz), col)
-        }
-        return
     }
-    for i in 0..n {
-        let p = e.particles[i]
+}
+
+priv fn draw_sorted_particles(
+    particles: [Particle3D],
+    order: [u32],
+    n: u64,
+    cam: Camera3D,
+    texture: fletch_core.TextureId,
+) needs { Draw3D } {
+    for k in 0..n {
+        let p = particles[order[k].to_u64()]
         let t = std.f32.clamp(p.age / std.f32.max(p.life, 0.0001f32), 0.0f32, 1.0f32)
         let sz = particle3d_lerp_f32(p.size_start, p.size_end, t)
         if !std.f32.is_finite(sz) || !(sz > 0.001f32) || !p.pos.is_finite() { continue }
@@ -253,5 +243,39 @@ pub fn ParticleEmitter3D.draw_billboards(
         if col.a == 0u8 { continue }
         draw_billboard_3d(cam, texture, p.pos, math.Vec2.new(sz, sz), col)
     }
+}
+
+pub fn ParticleEmitter3D.draw_billboards(
+    e: view ParticleEmitter3D,
+    cam: Camera3D,
+    texture: fletch_core.TextureId,
+) needs { Draw3D } {
+    let n = std.num.min(e.active_count, e.particles.len())
+    if n == 0u64 { return }
+    // Sort translucent billboards back-to-front so swap-remove never causes depth-write cutouts.
+    // Stack-allocated Ciura shellsort covers up to 1024 active particles with zero heap alloc.
+    if n <= 1024u64 {
+        let order: [u32; 1024] = [0u32; 1024]
+        let dists: [f32; 1024] = [0.0f32; 1024]
+        for i in 0..n {
+            let p = e.particles[i]
+            let d = if p.pos.is_finite() { p.pos.sub(cam.position).length_sq() } else { -1.0f32 }
+            order[i] = i.to_u32()
+            dists[i] = if std.f32.is_finite(d) { d } else { -1.0f32 }
+        }
+        particle3d_shellsort_desc(mut order, mut dists, n)
+        draw_sorted_particles(e.particles, order, n, cam, texture)
+        return
+    }
+    let order_h: Vec<u32> = Vec.with_capacity(n)
+    let dists_h: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let p = e.particles[i]
+        let d = if p.pos.is_finite() { p.pos.sub(cam.position).length_sq() } else { -1.0f32 }
+        order_h.push(i.to_u32())
+        dists_h.push(if std.f32.is_finite(d) { d } else { -1.0f32 })
+    }
+    particle3d_shellsort_desc(mut order_h, mut dists_h, n)
+    draw_sorted_particles(e.particles, order_h, n, cam, texture)
 }
 

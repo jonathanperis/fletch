@@ -208,23 +208,7 @@ pub fn Bvh3D.bounds(bvh: view Bvh3D) -> math.Aabb {
     if bvh.nodes.len() == 0u64 { math.Aabb.EMPTY } else { bvh.nodes[0u64].bounds }
 }
 
-priv fn bvh_slab_axis(orig: f32, dir: f32, bmin: f32, bmax: f32, tmin: f32, tmax: f32) -> (bool, f32, f32) {
-    if dir == 0.0f32 {
-        if orig < bmin || orig > bmax { return (false, tmin, tmax) }
-        return (true, tmin, tmax)
-    }
-    let orig64 = orig.to_f64()
-    let inv = 1.0 / dir.to_f64()
-    let t0 = (bmin.to_f64() - orig64) * inv
-    let t1 = (bmax.to_f64() - orig64) * inv
-    let lo = if t0 < t1 { t0 } else { t1 }
-    let hi = if t0 > t1 { t0 } else { t1 }
-    let ntmin = if tmin.to_f64() > lo { tmin } else { lo.to_f32() }
-    let ntmax = if tmax.to_f64() < hi { tmax } else { hi.to_f32() }
-    (ntmax >= ntmin, ntmin, ntmax)
-}
-
-priv fn bvh_slab_axis_pre(orig: f64, is_zero: bool, inv_d: f64, bmin: f32, bmax: f32, tmin: f32, tmax: f32) -> (bool, f32, f32) {
+priv fn bvh_slab_axis_pre(orig: f64, is_zero: bool, inv_d: f64, bmin: f32, bmax: f32, tmin: f64, tmax: f64) -> (bool, f64, f64) {
     if is_zero {
         if orig < bmin.to_f64() || orig > bmax.to_f64() { return (false, tmin, tmax) }
         return (true, tmin, tmax)
@@ -233,8 +217,8 @@ priv fn bvh_slab_axis_pre(orig: f64, is_zero: bool, inv_d: f64, bmin: f32, bmax:
     let t1 = (bmax.to_f64() - orig) * inv_d
     let lo = if t0 < t1 { t0 } else { t1 }
     let hi = if t0 > t1 { t0 } else { t1 }
-    let ntmin = if tmin.to_f64() > lo { tmin } else { lo.to_f32() }
-    let ntmax = if tmax.to_f64() < hi { tmax } else { hi.to_f32() }
+    let ntmin = if tmin > lo { tmin } else { lo }
+    let ntmax = if tmax < hi { tmax } else { hi }
     (ntmax >= ntmin, ntmin, ntmax)
 }
 
@@ -245,23 +229,17 @@ priv fn bvh_ray_aabb_pre(
     box: math.Aabb,
     max_dist: f32,
 ) -> (bool, f32) {
-    let sx = bvh_slab_axis_pre(ox, zx, idx, box.min.x, box.max.x, 0.0f32, max_dist)
+    let max_d64 = max_dist.to_f64()
+    let sx = bvh_slab_axis_pre(ox, zx, idx, box.min.x, box.max.x, 0.0, max_d64)
     if !sx.0 { return (false, 0.0f32) }
     let sy = bvh_slab_axis_pre(oy, zy, idy, box.min.y, box.max.y, sx.1, sx.2)
     if !sy.0 { return (false, 0.0f32) }
     let sz = bvh_slab_axis_pre(oz, zz, idz, box.min.z, box.max.z, sy.1, sy.2)
-    if !sz.0 { return (false, 0.0f32) }
-    (std.f32.is_finite(sz.1), sz.1)
-}
-
-priv fn bvh_ray_aabb(ray: math.Ray, box: math.Aabb, max_dist: f32) -> (bool, f32) {
-    let sx = bvh_slab_axis(ray.origin.x, ray.dir.x, box.min.x, box.max.x, 0.0f32, max_dist)
-    if !sx.0 { return (false, 0.0f32) }
-    let sy = bvh_slab_axis(ray.origin.y, ray.dir.y, box.min.y, box.max.y, sx.1, sx.2)
-    if !sy.0 { return (false, 0.0f32) }
-    let sz = bvh_slab_axis(ray.origin.z, ray.dir.z, box.min.z, box.max.z, sy.1, sy.2)
-    if !sz.0 { return (false, 0.0f32) }
-    (std.f32.is_finite(sz.1), sz.1)
+    if !sz.0 || !std.f64.is_finite(sz.1) || !std.f64.is_finite(sz.2) || sz.1 > max_d64 {
+        return (false, 0.0f32)
+    }
+    let hit_t = if sz.1 <= 0.0 { 0.0f32 } else { sz.1.to_f32() }
+    (std.f32.is_finite(hit_t), hit_t)
 }
 
 priv fn normalize_cross_f64(e1x: f64, e1y: f64, e1z: f64, e2x: f64, e2y: f64, e2z: f64) -> math.Vec3 {
@@ -323,109 +301,9 @@ priv fn bvh_ray_triangle_min_t(
     }
 }
 
-priv fn bvh_ray_triangle(
-    ray: math.Ray,
-    p0: math.Vec3,
-    p1: math.Vec3,
-    p2: math.Vec3,
-) -> (bool, f32, math.Vec3) {
-    bvh_ray_triangle_min_t(ray, p0, p1, p2, 1e-6)
-}
-
 /// Zero-allocation iterative raycast returning the closest hit within `[1e-6, max_dist]`.
 pub fn Bvh3D.raycast(bvh: view Bvh3D, ray: math.Ray, max_dist: f32) -> BvhHit {
-    let n_len = bvh.nodes.len()
-    if n_len == 0u64 || !ray.is_finite() || !std.f32.is_finite(max_dist) || max_dist <= 0.0f32 {
-        return BvhHit.MISS
-    }
-    let nodes: [BvhNode] = bvh.nodes
-    if nodes.len() == 0u64 { return BvhHit.MISS }
-    let tris: [u32] = bvh.tri_indices
-    let idxs: [u32] = bvh.indices
-    let pos: [math.Vec3] = bvh.positions
-    let ox = ray.origin.x.to_f64()
-    let oy = ray.origin.y.to_f64()
-    let oz = ray.origin.z.to_f64()
-    let zx = ray.dir.x == 0.0f32
-    let zy = ray.dir.y == 0.0f32
-    let zz = ray.dir.z == 0.0f32
-    let inv_dx = if zx { 0.0 } else { 1.0 / ray.dir.x.to_f64() }
-    let inv_dy = if zy { 0.0 } else { 1.0 / ray.dir.y.to_f64() }
-    let inv_dz = if zz { 0.0 } else { 1.0 / ray.dir.z.to_f64() }
-    let root_hit = bvh_ray_aabb_pre(ox, oy, oz, zx, zy, zz, inv_dx, inv_dy, inv_dz, nodes[0u64].bounds, max_dist)
-    if !root_hit.0 { return BvhHit.MISS }
-
-    let stack: [u32; 64] = [0u32; 64]
-    let sp: u64 = 1u64
-    let best_t = max_dist
-    let hit = false
-    let best_tri: u32 = 0u32
-    let best_nrm = math.Vec3.ZERO
-    let t_len = tris.len()
-    let i_len = idxs.len()
-    let p_len = pos.len()
-
-    while sp > 0u64 && sp <= BVH_STACK_CAP {
-        sp -= 1u64
-        let ni = stack[sp].to_u64()
-        if ni >= nodes.len() { continue }
-        let node = nodes[ni]
-        let box_hit = bvh_ray_aabb_pre(ox, oy, oz, zx, zy, zz, inv_dx, inv_dy, inv_dz, node.bounds, best_t)
-        if !box_hit.0 { continue }
-
-        if node.tri_count > 0u32 {
-            let start = node.first_or_right.to_u64()
-            let count = node.tri_count.to_u64()
-            for k in 0..count {
-                let slot = start + k
-                if slot < t_len {
-                    let ti = tris[slot].to_u64()
-                    let base = ti * 3u64
-                    if base + 2u64 < i_len {
-                        let i0 = idxs[base].to_u64()
-                        let i1 = idxs[base + 1u64].to_u64()
-                        let i2 = idxs[base + 2u64].to_u64()
-                        if i0 < p_len && i1 < p_len && i2 < p_len {
-                            let res = bvh_ray_triangle(ray, pos[i0], pos[i1], pos[i2])
-                            if res.0 && res.1 <= best_t {
-                                best_t = res.1
-                                best_tri = ti.to_u32()
-                                best_nrm = res.2
-                                hit = true
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            let li = ni + 1u64
-            let ri = node.first_or_right.to_u64()
-            let lh = if li < nodes.len() { bvh_ray_aabb_pre(ox, oy, oz, zx, zy, zz, inv_dx, inv_dy, inv_dz, nodes[li].bounds, best_t) } else { (false, 0.0f32) }
-            let rh = if ri > ni && ri < nodes.len() { bvh_ray_aabb_pre(ox, oy, oz, zx, zy, zz, inv_dx, inv_dy, inv_dz, nodes[ri].bounds, best_t) } else { (false, 0.0f32) }
-            if lh.0 && rh.0 {
-                // Push farther child first so nearer child is popped and pruned earlier.
-                if lh.1 <= rh.1 {
-                    if sp < BVH_STACK_CAP { stack[sp] = ri.to_u32(); sp += 1u64 }
-                    if sp < BVH_STACK_CAP { stack[sp] = li.to_u32(); sp += 1u64 }
-                } else {
-                    if sp < BVH_STACK_CAP { stack[sp] = li.to_u32(); sp += 1u64 }
-                    if sp < BVH_STACK_CAP { stack[sp] = ri.to_u32(); sp += 1u64 }
-                }
-            } else if lh.0 {
-                if sp < BVH_STACK_CAP { stack[sp] = li.to_u32(); sp += 1u64 }
-            } else if rh.0 {
-                if sp < BVH_STACK_CAP { stack[sp] = ri.to_u32(); sp += 1u64 }
-            }
-        }
-    }
-    if !hit { return BvhHit.MISS }
-    BvhHit {
-        hit: true,
-        distance: best_t,
-        point: ray.at(best_t),
-        normal: best_nrm,
-        tri_index: best_tri,
-    }
+    bvh_raycast_min_t(bvh, ray, 1e-6, max_dist)
 }
 
 priv fn bvh_raycast_min_t(bvh: view Bvh3D, ray: math.Ray, min_t: f64, max_dist: f32) -> BvhHit {

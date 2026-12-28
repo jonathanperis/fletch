@@ -27,6 +27,13 @@ pub struct Skeleton {
 pub enum AnimInterp {
     Step
     Linear
+    CubicSpline
+}
+
+@derive(Copy, Eq, Show)
+pub enum SkinPackError {
+    TooManyBones
+    LengthMismatch
 }
 
 @derive(Copy, Eq, Show)
@@ -73,12 +80,14 @@ pub struct SkinnedPart {
     pub texture: fletch_core.TextureId
     pub transform: math.Mat4
     pub node_index: i32
+    pub skin_index: i32 = -1
 }
 
 /// Animated glTF 2.0 model containing static/skinned parts, optional skeleton, and animation clips.
 pub struct AnimatedModel3D {
     pub parts: Vec<SkinnedPart>
     pub skeleton: Option<Skeleton>
+    pub skins: Vec<Skeleton> = []
     pub clips: Vec<AnimationClip>
     pub owned_textures: Vec<fletch_core.TextureId>
 }
@@ -100,11 +109,13 @@ pub struct ParsedAnimatedGlbPart {
     pub material_ext: Material3DExt = Material3DExt.default()
     pub transform: math.Mat4
     pub node_index: i32
+    pub skin_index: i32 = -1
 }
 
 pub struct ParsedAnimatedGlb {
     pub parts: Vec<ParsedAnimatedGlbPart>
     pub skeleton: Option<Skeleton>
+    pub skins: Vec<Skeleton> = []
     pub clips: Vec<AnimationClip>
     pub images: Vec<image.Image>
 }
@@ -114,19 +125,291 @@ priv fn find_keyframe_span(times: [f32], t: f32) -> (u64, u64, f32) {
     if n == 0u64 { return (0u64, 0u64, 0.0f32) }
     if n == 1u64 || t <= times[0u64] { return (0u64, 0u64, 0.0f32) }
     if t >= times[n - 1u64] { return (n - 1u64, n - 1u64, 0.0f32) }
-    let i: u64 = 0u64
-    while i + 1u64 < n {
-        let t0 = times[i]
-        let t1 = times[i + 1u64]
-        if t >= t0 && t <= t1 {
-            let span = t1 - t0
-            let alpha = if std.f32.is_finite(span) && span > 1e-6f32 { (t - t0) / span } else { 0.0f32 }
-            let safe_a = if std.f32.is_finite(alpha) { std.f32.clamp(alpha, 0.0f32, 1.0f32) } else { 0.0f32 }
-            return (i, i + 1u64, safe_a)
+    let lo: u64 = 0u64
+    let hi: u64 = n - 1u64
+    while lo + 1u64 < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if times[mid] <= t {
+            lo = mid
+        } else {
+            hi = mid
         }
-        i = i + 1u64
     }
-    (n - 1u64, n - 1u64, 0.0f32)
+    let t0 = times[lo]
+    let t1 = times[hi]
+    let span = t1 - t0
+    let alpha = if std.f32.is_finite(span) && span > 1e-6f32 { (t - t0) / span } else { 0.0f32 }
+    let safe_a = if std.f32.is_finite(alpha) { std.f32.clamp(alpha, 0.0f32, 1.0f32) } else { 0.0f32 }
+    (lo, hi, safe_a)
+}
+
+priv fn shortest_slerp(q0: math.Quat, q1: math.Quat, a: f32) -> math.Quat {
+    let dot_q = q0.x * q1.x + q0.y * q1.y + q0.z * q1.z + q0.w * q1.w
+    let q1_s = if dot_q < 0.0f32 {
+        math.Quat.from_xyzw(-q1.x, -q1.y, -q1.z, -q1.w)
+    } else {
+        q1
+    }
+    math.Quat.slerp(q0, q1_s, a).normalize_or_identity()
+}
+
+priv fn eval_hermite_f32(p0: f32, m0: f32, p1: f32, m1: f32, dt: f32, s: f32) -> f32 {
+    let s2 = s * s
+    let s3 = s2 * s
+    let h00 = 2.0f32 * s3 - 3.0f32 * s2 + 1.0f32
+    let h10 = s3 - 2.0f32 * s2 + s
+    let h01 = -2.0f32 * s3 + 3.0f32 * s2
+    let h11 = s3 - s2
+    h00 * p0 + h10 * (dt * m0) + h01 * p1 + h11 * (dt * m1)
+}
+
+priv fn eval_hermite_vec3(p0: math.Vec3, m0: math.Vec3, p1: math.Vec3, m1: math.Vec3, dt: f32, s: f32) -> math.Vec3 {
+    math.Vec3.new(
+        eval_hermite_f32(p0.x, m0.x, p1.x, m1.x, dt, s),
+        eval_hermite_f32(p0.y, m0.y, p1.y, m1.y, dt, s),
+        eval_hermite_f32(p0.z, m0.z, p1.z, m1.z, dt, s),
+    )
+}
+
+priv fn eval_hermite_quat(p0: math.Quat, m0: math.Quat, p1: math.Quat, m1: math.Quat, dt: f32, s: f32) -> math.Quat {
+    let dot_q = p0.x * p1.x + p0.y * p1.y + p0.z * p1.z + p0.w * p1.w
+    let p1s = if dot_q < 0.0f32 { math.Quat.from_xyzw(-p1.x, -p1.y, -p1.z, -p1.w) } else { p1 }
+    let m1s = if dot_q < 0.0f32 { math.Quat.from_xyzw(-m1.x, -m1.y, -m1.z, -m1.w) } else { m1 }
+    math.Quat.from_xyzw(
+        eval_hermite_f32(p0.x, m0.x, p1s.x, m1s.x, dt, s),
+        eval_hermite_f32(p0.y, m0.y, p1s.y, m1s.y, dt, s),
+        eval_hermite_f32(p0.z, m0.z, p1s.z, m1s.z, dt, s),
+        eval_hermite_f32(p0.w, m0.w, p1s.w, m1s.w, dt, s),
+    ).normalize_or_identity()
+}
+
+priv fn sample_skeleton_slices_into(
+    skel: view Skeleton,
+    clip: Option<view AnimationClip>,
+    time_sec: f32,
+    looping: bool,
+    mut out_t: [math.Vec3],
+    mut out_r: [math.Quat],
+    mut out_s: [math.Vec3],
+    mut out_trs_active: [bool],
+) -> u64 {
+    let node_count = std.num.min(
+        skel.nodes.len(),
+        std.num.min(out_t.len(), std.num.min(out_r.len(), out_s.len())),
+    )
+    if node_count == 0u64 { return 0u64 }
+    let ta_len = out_trs_active.len()
+    for i in 0..node_count {
+        let nd: view JointNode = skel.nodes[i]
+        out_t[i] = if nd.translation.is_finite() { nd.translation } else { math.Vec3.ZERO }
+        out_r[i] = if nd.rotation.is_finite() { nd.rotation.normalize_or_identity() } else { math.Quat.IDENTITY }
+        out_s[i] = if nd.scale.is_finite() { nd.scale } else { math.Vec3.ONE }
+        if i < ta_len { out_trs_active[i] = !nd.has_matrix }
+    }
+    let .Some(c) = clip else { return node_count }
+    let t = wrap_clip_time(c, time_sec, looping)
+    for ci in 0..c.channels.len() {
+        let ch = c.channels[ci]
+        let ni = ch.target_node.to_u64()
+        let kcount = ch.times.len()
+        if ni >= node_count || kcount == 0u64 { continue }
+        let (i0, i1, alpha) = find_keyframe_span(ch.times, t)
+        let dt = ch.times[i1] - ch.times[i0]
+        match ch.path {
+            .Translation => {
+                let v_ok = false
+                let v = math.Vec3.ZERO
+                match ch.interp {
+                    .Step => {
+                        if i0 < ch.vec_values.len() { v = ch.vec_values[i0]; v_ok = true }
+                    }
+                    .Linear => {
+                        if i0 < ch.vec_values.len() && (alpha <= 0.0f32 || i1 < ch.vec_values.len()) {
+                            v = if alpha <= 0.0f32 {
+                                ch.vec_values[i0]
+                            } else if alpha >= 1.0f32 {
+                                ch.vec_values[i1]
+                            } else {
+                                safe_vec3_lerp(ch.vec_values[i0], ch.vec_values[i1], alpha)
+                            }
+                            v_ok = true
+                        }
+                    }
+                    .CubicSpline => {
+                        let b0 = i0 * 3u64
+                        let b1 = i1 * 3u64
+                        if b0 + 2u64 < ch.vec_values.len() && b1 + 1u64 < ch.vec_values.len() {
+                            v = if i0 == i1 || !std.f32.is_finite(dt) || dt <= 1e-6f32 || alpha <= 0.0f32 {
+                                ch.vec_values[b0 + 1u64]
+                            } else if alpha >= 1.0f32 {
+                                ch.vec_values[b1 + 1u64]
+                            } else {
+                                eval_hermite_vec3(ch.vec_values[b0 + 1u64], ch.vec_values[b0 + 2u64], ch.vec_values[b1 + 1u64], ch.vec_values[b1], dt, alpha)
+                            }
+                            v_ok = true
+                        }
+                    }
+                }
+                if v_ok && v.is_finite() {
+                    out_t[ni] = v
+                    if ni < ta_len { out_trs_active[ni] = true }
+                }
+            }
+            .Scale => {
+                let v_ok = false
+                let v = math.Vec3.ONE
+                match ch.interp {
+                    .Step => {
+                        if i0 < ch.vec_values.len() { v = ch.vec_values[i0]; v_ok = true }
+                    }
+                    .Linear => {
+                        if i0 < ch.vec_values.len() && (alpha <= 0.0f32 || i1 < ch.vec_values.len()) {
+                            v = if alpha <= 0.0f32 {
+                                ch.vec_values[i0]
+                            } else if alpha >= 1.0f32 {
+                                ch.vec_values[i1]
+                            } else {
+                                safe_vec3_lerp(ch.vec_values[i0], ch.vec_values[i1], alpha)
+                            }
+                            v_ok = true
+                        }
+                    }
+                    .CubicSpline => {
+                        let b0 = i0 * 3u64
+                        let b1 = i1 * 3u64
+                        if b0 + 2u64 < ch.vec_values.len() && b1 + 1u64 < ch.vec_values.len() {
+                            v = if i0 == i1 || !std.f32.is_finite(dt) || dt <= 1e-6f32 || alpha <= 0.0f32 {
+                                ch.vec_values[b0 + 1u64]
+                            } else if alpha >= 1.0f32 {
+                                ch.vec_values[b1 + 1u64]
+                            } else {
+                                eval_hermite_vec3(ch.vec_values[b0 + 1u64], ch.vec_values[b0 + 2u64], ch.vec_values[b1 + 1u64], ch.vec_values[b1], dt, alpha)
+                            }
+                            v_ok = true
+                        }
+                    }
+                }
+                if v_ok && v.is_finite() {
+                    out_s[ni] = v
+                    if ni < ta_len { out_trs_active[ni] = true }
+                }
+            }
+            .Rotation => {
+                let q_ok = false
+                let qr = math.Quat.IDENTITY
+                match ch.interp {
+                    .Step => {
+                        if i0 < ch.quat_values.len() { qr = ch.quat_values[i0].normalize_or_identity(); q_ok = true }
+                    }
+                    .Linear => {
+                        if i0 < ch.quat_values.len() && (alpha <= 0.0f32 || i1 < ch.quat_values.len()) {
+                            let q0 = ch.quat_values[i0].normalize_or_identity()
+                            qr = if alpha <= 0.0f32 {
+                                q0
+                            } else if alpha >= 1.0f32 {
+                                ch.quat_values[i1].normalize_or_identity()
+                            } else {
+                                let q1 = ch.quat_values[i1].normalize_or_identity()
+                                shortest_slerp(q0, q1, alpha)
+                            }
+                            q_ok = true
+                        }
+                    }
+                    .CubicSpline => {
+                        let b0 = i0 * 3u64
+                        let b1 = i1 * 3u64
+                        if b0 + 2u64 < ch.quat_values.len() && b1 + 1u64 < ch.quat_values.len() {
+                            qr = if i0 == i1 || !std.f32.is_finite(dt) || dt <= 1e-6f32 || alpha <= 0.0f32 {
+                                ch.quat_values[b0 + 1u64].normalize_or_identity()
+                            } else if alpha >= 1.0f32 {
+                                ch.quat_values[b1 + 1u64].normalize_or_identity()
+                            } else {
+                                eval_hermite_quat(ch.quat_values[b0 + 1u64], ch.quat_values[b0 + 2u64], ch.quat_values[b1 + 1u64], ch.quat_values[b1], dt, alpha)
+                            }
+                            q_ok = true
+                        }
+                    }
+                }
+                if q_ok && qr.is_finite() {
+                    out_r[ni] = qr
+                    if ni < ta_len { out_trs_active[ni] = true }
+                }
+            }
+            .Weights => {}
+        }
+    }
+    node_count
+}
+
+priv fn compute_world_and_skin_mats(
+    skel: view Skeleton,
+    local_mats: [math.Mat4],
+    mut world_mats: [math.Mat4],
+    mut skin_mats: [math.Mat4],
+) {
+    let node_count = skel.nodes.len()
+    if node_count == 0u64 || local_mats.len() < node_count || world_mats.len() < node_count { return }
+    if node_count <= 256u64 {
+        let state: [u8; 256] = [0u8; 256]
+        let chain: [u32; 256] = [0u32; 256]
+        for i in 0..node_count {
+            if state[i] == 2u8 { continue }
+            let clen: u64 = 0u64
+            let cur: i32 = i.to_i32()
+            while cur >= 0 && cur.to_u64() < node_count && clen < 256u64 {
+                let cu = cur.to_u64()
+                if state[cu] != 0u8 { break }
+                state[cu] = 1u8
+                chain[clen] = cu.to_u32()
+                clen = clen + 1u64
+                cur = skel.nodes[cu].parent
+            }
+            while clen > 0u64 {
+                clen = clen - 1u64
+                let idx = chain[clen].to_u64()
+                let p = skel.nodes[idx].parent
+                let wm = if p >= 0 && p.to_u64() < node_count && state[p.to_u64()] == 2u8 {
+                    world_mats[p.to_u64()].mul(local_mats[idx])
+                } else {
+                    local_mats[idx]
+                }
+                world_mats[idx] = if mat4_is_finite(wm) { wm } else { math.Mat4.IDENTITY }
+                state[idx] = 2u8
+            }
+        }
+    } else {
+        // Large skeletons (> 256 nodes): zero-alloc Floyd tortoise-and-hare cycle detection with full node_count depth.
+        for i in 0..node_count {
+            let acc = local_mats[i]
+            let p = skel.nodes[i].parent
+            let slow = i.to_i32()
+            let fast = p
+            let steps: u64 = 0u64
+            while p >= 0 && p.to_u64() < node_count && steps < node_count {
+                if fast == slow { break }
+                let cand = local_mats[p.to_u64()].mul(acc)
+                acc = if mat4_is_finite(cand) { cand } else { math.Mat4.IDENTITY }
+                p = skel.nodes[p.to_u64()].parent
+                slow = if slow >= 0 && slow.to_u64() < node_count { skel.nodes[slow.to_u64()].parent } else { -1 }
+                let f1 = if fast >= 0 && fast.to_u64() < node_count { skel.nodes[fast.to_u64()].parent } else { -1 }
+                fast = if f1 >= 0 && f1.to_u64() < node_count { skel.nodes[f1.to_u64()].parent } else { -1 }
+                steps = steps + 1u64
+            }
+            world_mats[i] = if mat4_is_finite(acc) { acc } else { math.Mat4.IDENTITY }
+        }
+    }
+    let jcount = std.num.min(skel.joint_nodes.len(), skin_mats.len())
+    for j in 0..jcount {
+        let ni = skel.joint_nodes[j].to_u64()
+        let wm = if ni < node_count { world_mats[ni] } else { math.Mat4.IDENTITY }
+        let ibm = if j < skel.inverse_bind_matrices.len() && mat4_is_finite(skel.inverse_bind_matrices[j]) {
+            skel.inverse_bind_matrices[j]
+        } else {
+            math.Mat4.IDENTITY
+        }
+        let sm = wm.mul(ibm)
+        skin_mats[j] = if mat4_is_finite(sm) { sm } else { math.Mat4.IDENTITY }
+    }
 }
 
 /// Evaluates `clip` at `time_sec` into caller-owned `local_mats`, `world_mats`, and `skin_mats`
@@ -149,89 +432,97 @@ pub fn evaluate_skeleton_pose(
        local_mats.len() < node_count || world_mats.len() < node_count {
         return
     }
+    let trs_active: [bool; 256] = [false; 256]
+    let use_active = node_count <= 256u64
+    let _ = sample_skeleton_slices_into(skel, clip, time_sec, looping, mut local_t, mut local_r, mut local_s, mut trs_active)
     for i in 0..node_count {
         let nd: view JointNode = skel.nodes[i]
-        local_t[i] = nd.translation
-        local_r[i] = nd.rotation
-        local_s[i] = nd.scale
-        local_mats[i] = if nd.has_matrix {
+        let keep_matrix = nd.has_matrix && (!use_active || !trs_active[i])
+        let m = if keep_matrix {
             nd.local_matrix
         } else {
-            math.Mat4.from_scale_rotation_translation(nd.scale, nd.rotation, nd.translation)
+            math.Mat4.from_scale_rotation_translation(local_s[i], local_r[i], local_t[i])
         }
+        local_mats[i] = if mat4_is_finite(m) { m } else { math.Mat4.IDENTITY }
     }
-
-    if clip is .Some(c) {
-        let t = if std.f32.is_finite(time_sec) { time_sec } else { 0.0f32 }
-        if c.duration > 1e-6f32 && std.f32.is_finite(c.duration) {
-            if looping {
-                let dur64 = c.duration.to_f64()
-                let t64 = t.to_f64()
-                let cycles = std.f64.floor(t64 / dur64)
-                let rem = t64 - cycles * dur64
-                t = if std.f64.is_finite(rem) { std.f32.clamp(rem.to_f32(), 0.0f32, c.duration) } else { 0.0f32 }
-            } else {
-                t = std.f32.clamp(t, 0.0f32, c.duration)
-            }
-        } else {
-            t = 0.0f32
-        }
-        for ci in 0..c.channels.len() {
-            let ch = c.channels[ci]
-            let ni = ch.target_node.to_u64()
-            if ni >= node_count || ch.times.len() == 0u64 { continue }
-            let (i0, i1, alpha) = find_keyframe_span(ch.times, t)
-            let a = match ch.interp { .Step => 0.0f32, .Linear => alpha }
-            match ch.path {
-                .Translation => {
-                    if i0 < ch.vec_values.len() && i1 < ch.vec_values.len() {
-                        local_t[ni] = math.Vec3.lerp(ch.vec_values[i0], ch.vec_values[i1], a)
-                        local_mats[ni] = math.Mat4.from_scale_rotation_translation(local_s[ni], local_r[ni], local_t[ni])
-                    }
-                }
-                .Scale => {
-                    if i0 < ch.vec_values.len() && i1 < ch.vec_values.len() {
-                        local_s[ni] = math.Vec3.lerp(ch.vec_values[i0], ch.vec_values[i1], a)
-                        local_mats[ni] = math.Mat4.from_scale_rotation_translation(local_s[ni], local_r[ni], local_t[ni])
-                    }
-                }
-                .Rotation => {
-                    if i0 < ch.quat_values.len() && i1 < ch.quat_values.len() {
-                        let q0 = ch.quat_values[i0].normalize_or_identity()
-                        let q1 = ch.quat_values[i1].normalize_or_identity()
-                        local_r[ni] = math.Quat.slerp(q0, q1, a).normalize_or_identity()
-                        local_mats[ni] = math.Mat4.from_scale_rotation_translation(local_s[ni], local_r[ni], local_t[ni])
-                    }
-                }
-                .Weights => {}
-            }
-        }
-    }
-
-    // Iterative parent-before-child propagation bounded by max depth 32 to avoid cycles/recursion.
-    for i in 0..node_count {
-        let acc = local_mats[i]
-        let p = skel.nodes[i].parent
-        let depth: u32 = 0u32
-        while p >= 0 && p.to_u64() < node_count && depth < 32u32 {
-            acc = local_mats[p.to_u64()].mul(acc)
-            p = skel.nodes[p.to_u64()].parent
-            depth = depth + 1u32
-        }
-        world_mats[i] = acc
-    }
-
-    let jcount = std.num.min(skel.joint_nodes.len(), skin_mats.len())
-    for j in 0..jcount {
-        let ni = skel.joint_nodes[j].to_u64()
-        let wm = if ni < node_count { world_mats[ni] } else { math.Mat4.IDENTITY }
-        let ibm = if j < skel.inverse_bind_matrices.len() { skel.inverse_bind_matrices[j] } else { math.Mat4.IDENTITY }
-        skin_mats[j] = wm.mul(ibm)
-    }
+    compute_world_and_skin_mats(skel, local_mats, mut world_mats, mut skin_mats)
 }
 
 /// Maximum bone palette size supported by hardware GPU skeletal skinning (`64 * Mat4 = 4 KiB`).
+/// Use `SkinWeights.exceeds_max_bones`, `Skeleton.exceeds_max_bones`, `pack_skin_weights_checked`,
+/// or `pack_skin_palette_checked` to detect rigs exceeding this limit explicitly instead of truncating.
 pub const MAX_BONES: u64 = 64u64
+
+/// Returns the largest joint index referenced by a finite positive skin weight (`0` if none).
+pub fn SkinWeights.max_joint_index(skin: view SkinWeights) -> u16 {
+    let n = std.num.min(skin.joints.len(), skin.weights.len())
+    let best: u16 = 0u16
+    for i in 0..n {
+        let j = skin.joints[i]
+        let w = skin.weights[i]
+        for k in 0..4u64 {
+            if std.f32.is_finite(w[k]) && w[k] > 0.0f32 && j[k] > best {
+                best = j[k]
+            }
+        }
+    }
+    best
+}
+
+/// Returns `true` if any active finite positive weight references a joint index `>= MAX_BONES` (`64`).
+pub fn SkinWeights.exceeds_max_bones(skin: view SkinWeights) -> bool {
+    let n = std.num.min(skin.joints.len(), skin.weights.len())
+    for i in 0..n {
+        let j = skin.joints[i]
+        let w = skin.weights[i]
+        for k in 0..4u64 {
+            if std.f32.is_finite(w[k]) && w[k] > 0.0f32 && j[k].to_u64() >= MAX_BONES {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` if the skeleton defines more than `MAX_BONES` (`64`) joints.
+pub fn Skeleton.exceeds_max_bones(skel: view Skeleton) -> bool {
+    skel.joint_nodes.len() > MAX_BONES
+}
+
+/// Checked variant of `pack_skin_weights_into` that rejects mismatched input/output sizes
+/// (`LengthMismatch`) and active weights targeting joint index `>= MAX_BONES` (`TooManyBones`).
+pub fn pack_skin_weights_checked(
+    skin: view SkinWeights,
+    mut out_joints: [u8],
+    mut out_weights: [f32],
+) -> u64 fails { SkinPackError } {
+    if skin.joints.len() != skin.weights.len() {
+        fail SkinPackError.LengthMismatch
+    }
+    let need = skin.joints.len() * 4u64
+    if out_joints.len() < need || out_weights.len() < need {
+        fail SkinPackError.LengthMismatch
+    }
+    if skin.exceeds_max_bones() {
+        fail SkinPackError.TooManyBones
+    }
+    pack_skin_weights_into(skin, mut out_joints, mut out_weights)
+}
+
+/// Checked variant of `pack_skin_palette_into` that rejects palettes exceeding `MAX_BONES` (`64`)
+/// or under-sized output buffers.
+pub fn pack_skin_palette_checked(
+    skin_mats: [math.Mat4],
+    mut out_floats: [f32],
+) -> u32 fails { SkinPackError } {
+    if skin_mats.len() > MAX_BONES {
+        fail SkinPackError.TooManyBones
+    }
+    if out_floats.len() < skin_mats.len() * 16u64 {
+        fail SkinPackError.LengthMismatch
+    }
+    pack_skin_palette_into(skin_mats, mut out_floats)
+}
 
 /// Packs `SkinWeights` (`[u16; 4]` joints + `[f32; 4]` weights) into GPU vertex streams
 /// (`out_joints` = `4 * u8` per vertex, `out_weights` = `4 * f32` per vertex, `20 B/vert`).
@@ -455,39 +746,35 @@ pub fn skin_mesh_into(
             continue
         }
         let inv_w = 1.0f32 / wsum
-        let px: f32 = 0.0f32
-        let py: f32 = 0.0f32
-        let pz: f32 = 0.0f32
-        let nx: f32 = 0.0f32
-        let ny: f32 = 0.0f32
-        let nz: f32 = 0.0f32
+        let c0 = math.Vec3.ZERO
+        let c1 = math.Vec3.ZERO
+        let c2 = math.Vec3.ZERO
+        let c3 = math.Vec3.ZERO
         for k in 0..4u64 {
             let wk = wf[k] * inv_w
             if wk <= 1e-6f32 { continue }
             let ji = j[k].to_u64()
             if ji >= mcount { continue }
             let m = skin_mats[ji]
-            let tp = m.transform_point3(bv.pos)
-            // Upper-3x3 cofactor matrix preserves exact normal direction under non-uniform bone scale.
-            let c0 = m.x_axis.truncate()
-            let c1 = m.y_axis.truncate()
-            let c2 = m.z_axis.truncate()
-            let cof0 = c1.cross(c2)
-            let cof1 = c2.cross(c0)
-            let cof2 = c0.cross(c1)
-            let det = c0.dot(cof0)
-            let tn_raw = cof0.scale(bv.normal.x).add(cof1.scale(bv.normal.y)).add(cof2.scale(bv.normal.z))
-            let tn_u = tn_raw.normalize_or_zero()
-            let tn = if det < 0.0f32 { tn_u.scale(-1.0f32) } else { tn_u }
-            px = px + tp.x * wk
-            py = py + tp.y * wk
-            pz = pz + tp.z * wk
-            nx = nx + tn.x * wk
-            ny = ny + tn.y * wk
-            nz = nz + tn.z * wk
+            c0 = c0.add(m.x_axis.truncate().scale(wk))
+            c1 = c1.add(m.y_axis.truncate().scale(wk))
+            c2 = c2.add(m.z_axis.truncate().scale(wk))
+            c3 = c3.add(m.w_axis.truncate().scale(wk))
         }
-        let out_pos = math.Vec3.new(px, py, pz)
-        let out_n = math.Vec3.new(nx, ny, nz).normalize_or_zero()
+        // Blend the 4 bone matrices first and take the cofactor of the blended upper 3x3
+        // so CPU skinning matches `skin_packed_mesh_into` and all 6 GPU vertex shaders.
+        let out_pos = c0.scale(bv.pos.x).add(c1.scale(bv.pos.y)).add(c2.scale(bv.pos.z)).add(c3)
+        let cof0 = c1.cross(c2)
+        let cof1 = c2.cross(c0)
+        let cof2 = c0.cross(c1)
+        let det = c0.dot(cof0)
+        let sn_raw = cof0.scale(bv.normal.x).add(cof1.scale(bv.normal.y)).add(cof2.scale(bv.normal.z))
+        let sn_flip = if det < 0.0f32 { sn_raw.scale(-1.0f32) } else { sn_raw }
+        let out_n = if sn_flip.is_finite() && sn_flip.length_sq() > 1e-12f32 {
+            sn_flip.normalize_or_zero()
+        } else {
+            bv.normal
+        }
         dst_verts[i] = Vertex3D {
             pos: if out_pos.is_finite() { out_pos } else { bv.pos },
             normal: if out_n.is_finite() && out_n.length_sq() > 1e-6f32 { out_n } else { bv.normal },
@@ -663,25 +950,60 @@ pub fn evaluate_morph_weights(
         match ch.path {
             .Weights => {
                 let kcount = ch.times.len()
-                if ch.scalar_values.len() % kcount != 0u64 { continue }
-                let tcount = ch.scalar_values.len() / kcount
-                if tcount == 0u64 { continue }
                 let (i0, i1, alpha) = find_keyframe_span(ch.times, t)
-                let a = match ch.interp { .Step => 0.0f32, .Linear => alpha }
-                let lim = std.num.min(n, tcount)
-                let b0 = i0 * tcount
-                let b1 = i1 * tcount
-                for wi in 0..lim {
-                    let v0 = ch.scalar_values[b0 + wi]
-                    let v1 = ch.scalar_values[b1 + wi]
-                    let blended = if a == 0.0f32 {
-                        v0
-                    } else if a == 1.0f32 {
-                        v1
-                    } else {
-                        v0 * (1.0f32 - a) + v1 * a
+                let dt = ch.times[i1] - ch.times[i0]
+                match ch.interp {
+                    .CubicSpline => {
+                        let stride = kcount * 3u64
+                        if stride == 0u64 || ch.scalar_values.len() % stride != 0u64 { continue }
+                        let tcount = ch.scalar_values.len() / stride
+                        if tcount == 0u64 { continue }
+                        let lim = std.num.min(n, tcount)
+                        let b0_in = i0 * 3u64 * tcount
+                        let b0_val = (i0 * 3u64 + 1u64) * tcount
+                        let b0_out = (i0 * 3u64 + 2u64) * tcount
+                        let b1_in = i1 * 3u64 * tcount
+                        let b1_val = (i1 * 3u64 + 1u64) * tcount
+                        let _ = b0_in
+                        for wi in 0..lim {
+                            let blended = if i0 == i1 || !std.f32.is_finite(dt) || dt <= 1e-6f32 || alpha <= 0.0f32 {
+                                ch.scalar_values[b0_val + wi]
+                            } else if alpha >= 1.0f32 {
+                                ch.scalar_values[b1_val + wi]
+                            } else {
+                                eval_hermite_f32(
+                                    ch.scalar_values[b0_val + wi],
+                                    ch.scalar_values[b0_out + wi],
+                                    ch.scalar_values[b1_val + wi],
+                                    ch.scalar_values[b1_in + wi],
+                                    dt,
+                                    alpha,
+                                )
+                            }
+                            out_weights[wi] = if std.f32.is_finite(blended) { blended } else { 0.0f32 }
+                        }
                     }
-                    out_weights[wi] = if std.f32.is_finite(blended) { blended } else { 0.0f32 }
+                    .Step | .Linear => {
+                        if ch.scalar_values.len() % kcount != 0u64 { continue }
+                        let tcount = ch.scalar_values.len() / kcount
+                        if tcount == 0u64 { continue }
+                        let a = match ch.interp { .Step => 0.0f32, _ => alpha }
+                        let lim = std.num.min(n, tcount)
+                        let b0 = i0 * tcount
+                        let b1 = i1 * tcount
+                        for wi in 0..lim {
+                            let v0 = ch.scalar_values[b0 + wi]
+                            let v1 = ch.scalar_values[b1 + wi]
+                            let blended = if a == 0.0f32 {
+                                v0
+                            } else if a == 1.0f32 {
+                                v1
+                            } else {
+                                v0 * (1.0f32 - a) + v1 * a
+                            }
+                            out_weights[wi] = if std.f32.is_finite(blended) { blended } else { 0.0f32 }
+                        }
+                    }
                 }
             }
             _ => {}
@@ -852,78 +1174,16 @@ pub fn sample_skeleton_pose_into(
     looping: bool,
     mut out_pose: SkeletonPose,
 ) {
-    let node_count = std.num.min(
-        skel.nodes.len(),
-        std.num.min(out_pose.translations.len(), std.num.min(out_pose.rotations.len(), out_pose.scales.len())),
+    let _ = sample_skeleton_slices_into(
+        skel,
+        clip,
+        time_sec,
+        looping,
+        mut out_pose.translations,
+        mut out_pose.rotations,
+        mut out_pose.scales,
+        mut out_pose.trs_active,
     )
-    if node_count == 0u64 { return }
-    let ta_len = out_pose.trs_active.len()
-    for i in 0..node_count {
-        let nd: view JointNode = skel.nodes[i]
-        out_pose.translations[i] = if nd.translation.is_finite() { nd.translation } else { math.Vec3.ZERO }
-        out_pose.rotations[i] = if nd.rotation.is_finite() { nd.rotation.normalize_or_identity() } else { math.Quat.IDENTITY }
-        out_pose.scales[i] = if nd.scale.is_finite() { nd.scale } else { math.Vec3.ONE }
-        if i < ta_len { out_pose.trs_active[i] = !nd.has_matrix }
-    }
-    let .Some(c) = clip else { return }
-    let t = wrap_clip_time(c, time_sec, looping)
-    for ci in 0..c.channels.len() {
-        let ch = c.channels[ci]
-        let ni = ch.target_node.to_u64()
-        if ni >= node_count || ch.times.len() == 0u64 { continue }
-        let (i0, i1, alpha) = find_keyframe_span(ch.times, t)
-        let a = match ch.interp { .Step => 0.0f32, .Linear => alpha }
-        match ch.path {
-            .Translation => {
-                if i0 < ch.vec_values.len() && (a <= 0.0f32 || i1 < ch.vec_values.len()) {
-                    let v = if a <= 0.0f32 {
-                        ch.vec_values[i0]
-                    } else if a >= 1.0f32 {
-                        ch.vec_values[i1]
-                    } else {
-                        safe_vec3_lerp(ch.vec_values[i0], ch.vec_values[i1], a)
-                    }
-                    if v.is_finite() {
-                        out_pose.translations[ni] = v
-                        if ni < ta_len { out_pose.trs_active[ni] = true }
-                    }
-                }
-            }
-            .Scale => {
-                if i0 < ch.vec_values.len() && (a <= 0.0f32 || i1 < ch.vec_values.len()) {
-                    let v = if a <= 0.0f32 {
-                        ch.vec_values[i0]
-                    } else if a >= 1.0f32 {
-                        ch.vec_values[i1]
-                    } else {
-                        safe_vec3_lerp(ch.vec_values[i0], ch.vec_values[i1], a)
-                    }
-                    if v.is_finite() {
-                        out_pose.scales[ni] = v
-                        if ni < ta_len { out_pose.trs_active[ni] = true }
-                    }
-                }
-            }
-            .Rotation => {
-                if i0 < ch.quat_values.len() && (a <= 0.0f32 || i1 < ch.quat_values.len()) {
-                    let q0 = ch.quat_values[i0].normalize_or_identity()
-                    let qr = if a <= 0.0f32 {
-                        q0
-                    } else if a >= 1.0f32 {
-                        ch.quat_values[i1].normalize_or_identity()
-                    } else {
-                        let q1 = ch.quat_values[i1].normalize_or_identity()
-                        math.Quat.slerp(q0, q1, a).normalize_or_identity()
-                    }
-                    if qr.is_finite() {
-                        out_pose.rotations[ni] = qr
-                        if ni < ta_len { out_pose.trs_active[ni] = true }
-                    }
-                }
-            }
-            .Weights => {}
-        }
-    }
 }
 
 /// Zero-allocation masked skeletal pose blend kernel (`100.0%` loop-proved).
@@ -1022,43 +1282,7 @@ pub fn compute_skin_matrices_into(
         }
         local_mats[i] = if mat4_is_finite(m) { m } else { math.Mat4.IDENTITY }
     }
-    for i in 0..node_count {
-        let acc = local_mats[i]
-        let p = skel.nodes[i].parent
-        let visited: [i32; 32] = [-1; 32]
-        visited[0u64] = i.to_i32()
-        let v_n = 1u64
-        let depth: u32 = 0u32
-        while p >= 0 && p.to_u64() < node_count && depth < 32u32 {
-            let seen = for vi in 0..v_n {
-                if vi < 32u64 && visited[vi] == p { break true }
-            } else {
-                false
-            }
-            if seen { break }
-            if v_n < 32u64 {
-                visited[v_n] = p
-                v_n = v_n + 1u64
-            }
-            let cand = local_mats[p.to_u64()].mul(acc)
-            acc = if mat4_is_finite(cand) { cand } else { math.Mat4.IDENTITY }
-            p = skel.nodes[p.to_u64()].parent
-            depth = depth + 1u32
-        }
-        world_mats[i] = if mat4_is_finite(acc) { acc } else { math.Mat4.IDENTITY }
-    }
-    let jcount = std.num.min(skel.joint_nodes.len(), skin_mats.len())
-    for j in 0..jcount {
-        let ni = skel.joint_nodes[j].to_u64()
-        let wm = if ni < node_count { world_mats[ni] } else { math.Mat4.IDENTITY }
-        let ibm = if j < skel.inverse_bind_matrices.len() && mat4_is_finite(skel.inverse_bind_matrices[j]) {
-            skel.inverse_bind_matrices[j]
-        } else {
-            math.Mat4.IDENTITY
-        }
-        let sm = wm.mul(ibm)
-        skin_mats[j] = if mat4_is_finite(sm) { sm } else { math.Mat4.IDENTITY }
-    }
+    compute_world_and_skin_mats(skel, local_mats, mut world_mats, mut skin_mats)
 }
 
 /// Non-promoting zero-allocation masked layer overlay (e.g., upper-body aim/wave layered on locomotion, A04).

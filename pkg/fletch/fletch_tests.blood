@@ -8531,3 +8531,137 @@ test "B15 SoftwareRenderer MSAA custom shader fills full 2x target and unload_sh
         assert fletch_2d.unload_render_texture(rt)
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn pr3b1_decal_wrap_draw_zero_alloc(mut p: fletch_3d.DecalPool3D, t: view fletch_3d.TerrainField) needs { fletch_3d.Draw3D } {
+    p.draw_on_terrain(t, fletch_core.TextureId.NONE, 0.03f32)
+}
+
+test "PR 3B-1 Headless ortho skybox, shared sRGB+Linear GLB, particles >128 sort, and decal wrap draw" {
+    // 1. Orthographic draw_skybox uses parallel rays (top row == bottom row).
+    let sky = fletch_3d.Skybox3D {
+        zenith: fletch_core.Rgba.new(0u8, 0u8, 255u8, 255u8),
+        horizon: fletch_core.Rgba.new(128u8, 128u8, 128u8, 255u8),
+        ground: fletch_core.Rgba.new(255u8, 0u8, 0u8, 255u8),
+        sun_dir: math.Vec3.Y,
+        ibl_strength: 0.0f32,
+        sun_glow: 0.0f32,
+    }
+    let ortho_cam = fletch_3d.Camera3D {
+        position: math.Vec3.new(0.0f32, 0.0f32, 5.0f32),
+        target: math.Vec3.ZERO,
+        up: math.Vec3.Y,
+        fovy: 10.0f32,
+        projection: .Orthographic,
+        z_near: 0.1f32,
+        z_far: 50.0f32,
+    }
+    let sky_img = provide { Headless.Software(16u32, 16u32) } {
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(ortho_cam)
+        fletch_3d.draw_skybox_3d(sky)
+        fletch_3d.end_mode_3d()
+        Headless.snapshot_image()
+    }
+    let top_i = (1u64 * 16u64 + 8u64) * 4u64
+    let bot_i = (14u64 * 16u64 + 8u64) * 4u64
+    assert sky_img.pixels[top_i] == sky_img.pixels[bot_i]
+    assert sky_img.pixels[top_i + 1u64] == sky_img.pixels[bot_i + 1u64]
+    assert sky_img.pixels[top_i + 2u64] == sky_img.pixels[bot_i + 2u64]
+
+    // 2. Single embedded KTX2 image referenced as both baseColor (sRGB) and metallicRoughness (Linear) uploads 2 distinct views.
+    let bin: Vec<u8> = []
+    push_test_f32_le(mut bin, 0.0f32); push_test_f32_le(mut bin, 0.0f32); push_test_f32_le(mut bin, 0.0f32)
+    push_test_f32_le(mut bin, 1.0f32); push_test_f32_le(mut bin, 0.0f32); push_test_f32_le(mut bin, 0.0f32)
+    push_test_f32_le(mut bin, 0.0f32); push_test_f32_le(mut bin, 1.0f32); push_test_f32_le(mut bin, 0.0f32)
+    let ktx_lv: Vec<u8> = [4u8, 254u8, 7u8, 0u8, 0u8, 0u8, 254u8, 7u8, 0u8, 0u8, 0u8, 254u8, 7u8, 0u8, 0u8, 0u8]
+    let ktx_tex = fletch_2d.Ktx2Texture {
+        width: 4u32,
+        height: 4u32,
+        format: .Bc7Srgb,
+        levels: [fletch_2d.Ktx2MipLevel { width: 4u32, height: 4u32, data: move ktx_lv }],
+    }
+    let ktx_bytes = ktx_tex.to_ktx2_bytes(true)?
+    let ktx_off = bin.len()
+    for bi in 0..ktx_bytes.len() { bin.push(ktx_bytes[bi]) }
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":${bin.len()}}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":${ktx_off},\"byteLength\":${ktx_bytes.len()}}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}],\"images\":[{\"bufferView\":1,\"mimeType\":\"image/ktx2\"}],\"textures\":[{\"extensions\":{\"KHR_texture_basisu\":{\"source\":0}}}],\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0},\"metallicRoughnessTexture\":{\"index\":0}}}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"material\":0}]}]}"
+    let glb = make_test_glb(json, bin)
+    provide { Headless.Software(16u32, 16u32) } {
+        let mdl = fletch_3d.load_glb_bytes(glb)?
+        assert mdl.owned_textures.len() == 2u64
+        assert !mdl.parts[0u64].texture.is_none()
+        assert !mdl.parts[0u64].pbr_maps.metallic_roughness_map.is_none()
+        assert mdl.parts[0u64].texture != mdl.parts[0u64].pbr_maps.metallic_roughness_map
+        fletch_3d.unload_model(mdl)
+        let amdl = fletch_3d.load_animated_glb_bytes(glb)?
+        assert amdl.owned_textures.len() == 2u64
+        assert amdl.parts[0u64].texture != amdl.parts[0u64].pbr_maps.metallic_roughness_map
+        fletch_3d.unload_animated_model(amdl)
+    }
+
+    // 3. ParticleEmitter3D with >128 active particles sorts back-to-front (near blue covers far red).
+    let em = fletch_3d.ParticleEmitter3D.with_capacity(200u64, 1u64, fletch_3d.Emitter3DConfig.default())
+    let _ = em.emit_burst(200u32)
+    for i in 0..200u64 {
+        em.particles[i] = fletch_3d.Particle3D {
+            pos: if i == 0u64 { math.Vec3.new(0.0f32, 0.0f32, 2.0f32) } else { math.Vec3.new(0.0f32, 0.0f32, -2.0f32) },
+            vel: math.Vec3.ZERO,
+            age: 0.0f32,
+            life: 10.0f32,
+            size_start: 4.0f32,
+            size_end: 4.0f32,
+            color_start: if i == 0u64 { fletch_core.Rgba.new(0u8, 0u8, 255u8, 255u8) } else { fletch_core.Rgba.new(255u8, 0u8, 0u8, 255u8) },
+            color_end: if i == 0u64 { fletch_core.Rgba.new(0u8, 0u8, 255u8, 255u8) } else { fletch_core.Rgba.new(255u8, 0u8, 0u8, 255u8) },
+        }
+    }
+    let p_cam = fletch_3d.Camera3D {
+        position: math.Vec3.new(0.0f32, 0.0f32, 6.0f32),
+        target: math.Vec3.ZERO,
+        up: math.Vec3.Y,
+        fovy: 50.0f32,
+        projection: .Perspective,
+        z_near: 0.1f32,
+        z_far: 30.0f32,
+    }
+    let p_img = provide { Headless.Software(32u32, 32u32) } {
+        fletch_2d.clear_background(fletch_core.BLACK)
+        let wimg = fletch_2d.gen_image_color(2u32, 2u32, fletch_core.WHITE)
+        let wtex = fletch_2d.load_texture_from_image(wimg)
+        fletch_3d.begin_mode_3d(p_cam)
+        em.draw_billboards(p_cam, wtex)
+        fletch_3d.end_mode_3d()
+        Headless.snapshot_image()
+    }
+    let ci = (16u64 * 32u64 + 16u64) * 4u64
+    // Default DirLight shades unaligned billboard down from 255; blue >> red proves near particle drew last.
+    assert p_img.pixels[ci + 2u64] > 140u8 && p_img.pixels[ci] < 40u8
+
+    // 4. Wrapped DecalPool3D draws terrain decals in chronological order with zero heap allocations.
+    let flat = fletch_3d.TerrainField.flat(9u32, 9u32, 1.0f32, math.Vec3.new(-4.0f32, 0.0f32, -4.0f32), 0.0f32)
+    let pool = fletch_3d.DecalPool3D.with_capacity(4u64)
+    for i in 0..6u32 {
+        let _ = pool.spawn_on_terrain(flat, (i.to_f32() - 2.5f32) * 0.5f32, 0.0f32, 1.0f32, 0.0f32, 4.0f32, fletch_core.GOLD)
+    }
+    let d_img = provide { Headless.Software(48u32, 48u32) } {
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(fletch_3d.Camera3D {
+            position: math.Vec3.new(0.0f32, 3.0f32, 4.0f32),
+            target: math.Vec3.ZERO,
+            up: math.Vec3.Y,
+            fovy: 50.0f32,
+            projection: .Perspective,
+            z_near: 0.1f32,
+            z_far: 20.0f32,
+        })
+        pr3b1_decal_wrap_draw_zero_alloc(mut pool, flat)
+        fletch_3d.end_mode_3d()
+        Headless.snapshot_image()
+    }
+    let lit = 0u64
+    let pi = 0u64
+    while pi + 3u64 < d_img.pixels.len() {
+        if d_img.pixels[pi] > 10u8 || d_img.pixels[pi + 1u64] > 10u8 { lit = lit + 1u64 }
+        pi = pi + 4u64
+    }
+    assert lit > 40u64
+}
