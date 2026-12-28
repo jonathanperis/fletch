@@ -24,12 +24,12 @@ All six hardware GPU backends support `PbrMaterialMaps` with dedicated per-map s
 ## Installing a Backend
 
 ```sh
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.14 --path pkg/fletch_mac --allow-ffi
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.14 --path pkg/fletch_linux --allow-ffi
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.14 --path pkg/fletch_win --allow-ffi
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.14 --path pkg/fletch_ios --allow-ffi
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.14 --path pkg/fletch_android --allow-ffi
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.14 --path pkg/fletch_web
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.15 --path pkg/fletch_mac --allow-ffi
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.15 --path pkg/fletch_linux --allow-ffi
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.15 --path pkg/fletch_win --allow-ffi
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.15 --path pkg/fletch_ios --allow-ffi
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.15 --path pkg/fletch_android --allow-ffi
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.15 --path pkg/fletch_web
 ```
 
 External `.Git` consumers of native OS backends must declare `allow_callbacks: ["fletch_<os>_audio_pull_cb"]` alongside `allow_ffi: true` in `package.blood`.
