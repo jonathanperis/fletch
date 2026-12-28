@@ -2088,40 +2088,8 @@ test "M82 sleep islands, dirty-pose contact recycling x8, and static-last colori
     assert cnts[0u64] == 1u32 && cnts[PHYSICS3D_STATIC_TOP_COLOR] == 1u32
 }
 
-test "M82 wide SIMD TGS solver, 20-box stack, 128-body pile, zero-alloc step, and replay determinism" {
-    // 1. Direct differential test of wide TGS kernel (n=19: 2x8 SIMD + 3 scalar tail).
-    let wn: u64 = 19u64
-    let ws = WideTgsScratch3D.new(wn)
-    for i in 0..wn {
-        ws.vn[i] = -1.5f32 + i.to_f32() * 0.05f32
-        ws.inv_k[i] = 0.5f32
-        ws.sep[i] = if (i % 3u64) == 0u64 { 0.01f32 } else { -0.02f32 }
-        ws.bias_rate[i] = 10.0f32
-        ws.mass_scale[i] = 0.9f32
-        ws.impulse_scale[i] = 0.1f32
-        ws.jn_acc[i] = 0.2f32
-        ws.mu[i] = 0.5f32
-        ws.vt1[i] = 2.0f32
-        ws.vt2[i] = -1.0f32
-        ws.inv_kt1[i] = 0.5f32
-        ws.inv_kt2[i] = 0.5f32
-        ws.jt1_acc[i] = 0.0f32
-        ws.jt2_acc[i] = 0.0f32
-    }
-    let solved = physics3d_solve_contacts_wide_tgs(
-        ws.vn, ws.inv_k, ws.sep, ws.bias_rate, ws.mass_scale, ws.impulse_scale,
-        mut ws.jn_acc, ws.mu, ws.vt1, ws.vt2, ws.inv_kt1, ws.inv_kt2,
-        mut ws.jt1_acc, mut ws.jt2_acc, 60.0f32, 4.0f32, wn,
-        mut ws.djn_out, mut ws.djt1_out, mut ws.djt2_out,
-    )
-    assert solved == wn
-    for i in 0..wn {
-        assert ws.jn_acc[i] >= 0.0f32
-        let tlen = std.f32.sqrt(ws.jt1_acc[i] * ws.jt1_acc[i] + ws.jt2_acc[i] * ws.jt2_acc[i])
-        assert tlen <= ws.jn_acc[i] * ws.mu[i] + 1e-4f32
-    }
-
-    // 2. Tall 20-box stack with static-last colored TGS solver + deterministic replay parity.
+test "M82 colored TGS solver, 20-box stack, 128-body pile, zero-alloc step, and replay determinism" {
+    // 1. Tall 20-box stack with static-last colored TGS solver + deterministic replay parity.
     let w_a = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 64u64, 512u64)
     let w_b = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 64u64, 512u64)
     w_a.set_tgs_solver_enabled(true); w_a.set_sleep_enabled(true)
@@ -2352,29 +2320,15 @@ test "M83 review23 regressions: SIMD support/clears, bullet CCD, sleep wakes, co
     let _ = wh.step(1.0f32 / 60.0f32, 6u32)
     assert wh.position(ba).unwrap_or(math.Vec3.new(99.0f32, 0.0f32, 0.0f32)).x < wh.position(bb).unwrap_or(math.Vec3.new(-99.0f32, 0.0f32, 0.0f32)).x
 
-    // 7. P1: Wide TGS NaN/negative/tail parity + Softness3D overflow + recycle invalid slop zeroing.
+    // 7. P1: Softness3D overflow + recycle invalid slop zeroing.
     let soft_big = Softness3D.new(1e38f32, 1.0f32, 1.0f32 / 60.0f32)
     assert std.f32.is_finite(soft_big.bias_rate) && std.f32.is_finite(soft_big.mass_scale) && std.f32.is_finite(soft_big.impulse_scale)
-    let ws = WideTgsScratch3D.new(16u64)
-    ws.sep[0u64] = 0.0f32 / 0.0f32
-    ws.mu[0u64] = -1.0f32
-    ws.mu[1u64] = 0.0f32
-    ws.vt1[1u64] = 1e-7f32
-    ws.inv_kt1[1u64] = 1.0f32
-    ws.mu[8u64] = 0.0f32
-    ws.vt1[8u64] = 1e-7f32
-    ws.inv_kt1[8u64] = 1.0f32
-    ws.inv_k[0u64] = 1.0f32; ws.inv_k[1u64] = 1.0f32; ws.inv_k[8u64] = 1.0f32
-    ws.vn[0u64] = -1.0f32; ws.vn[1u64] = -1.0f32; ws.vn[8u64] = -1.0f32
-    assert physics3d_solve_contacts_wide_tgs(ws.vn, ws.inv_k, ws.sep, ws.bias_rate, ws.mass_scale, ws.impulse_scale, mut ws.jn_acc, ws.mu, ws.vt1, ws.vt2, ws.inv_kt1, ws.inv_kt2, mut ws.jt1_acc, mut ws.jt2_acc, -60.0f32, 4.0f32, 9u64, mut ws.djn_out, mut ws.djt1_out, mut ws.djt2_out) == 0u64
-    let _ = physics3d_solve_contacts_wide_tgs(ws.vn, ws.inv_k, ws.sep, ws.bias_rate, ws.mass_scale, ws.impulse_scale, mut ws.jn_acc, ws.mu, ws.vt1, ws.vt2, ws.inv_kt1, ws.inv_kt2, mut ws.jt1_acc, mut ws.jt2_acc, 60.0f32, 4.0f32, 9u64, mut ws.djn_out, mut ws.djt1_out, mut ws.djt2_out)
-    assert std.f32.is_finite(ws.jn_acc[0u64]) && ws.jt1_acc[1u64] == 0.0f32 && ws.jt1_acc[8u64] == 0.0f32
     let r_zero = Vec.filled(8u64, 1u8)
     let r_ax = Vec.filled(8u64, 0.0f32); let r_fl = Vec.filled(8u64, 0u32)
     assert physics3d_recycle_contacts_x8(r_ax, r_ax, r_ax, r_ax, r_ax, r_ax, r_ax, r_ax, r_ax, r_ax, r_ax, r_ax, r_ax, r_fl, 8u64, -1.0f32, mut r_zero) == 0u64
     assert r_zero[0u64] == 0u8 && r_zero[7u64] == 0u8
 
-    // 8. P1: physics3d_solve_colored_tgs packed_ci prevents pi scatter drift when a heavy contact precedes a normal contact.
+    // 8. P1: physics3d_solve_colored_tgs_aosoa isolates a heavy contact preceding a normal contact.
     let wp = PhysicsWorld3D.new(math.Vec3.ZERO, 8u64, 8u64)
     let h1 = wp.spawn(Body3DDef.sphere(math.Vec3.new(0.0f32, 0.0f32, 0.0f32), 0.5f32, 1e10f32))
     let h2 = wp.spawn(Body3DDef.sphere(math.Vec3.new(1.0f32, 0.0f32, 0.0f32), 0.5f32, 1e10f32))
@@ -2384,7 +2338,7 @@ test "M83 review23 regressions: SIMD support/clears, bullet CCD, sleep wakes, co
     wp.set_velocity(n2, math.Vec3.new(-5.0f32, 0.0f32, 0.0f32))
     wp.contacts_buf[0u64] = Contact3D { body_a: h1, body_b: h2, normal: math.Vec3.X, point: math.Vec3.new(0.5f32, 0.0f32, 0.0f32), penetration: 0.01f32, is_sensor: false }
     wp.contacts_buf[1u64] = Contact3D { body_a: n1, body_b: n2, normal: math.Vec3.X, point: math.Vec3.new(10.5f32, 0.0f32, 0.0f32), penetration: 0.01f32, is_sensor: false }
-    physics3d_solve_colored_tgs(mut wp.bodies, wp.contacts_buf, 2u64, 1.0f32 / 60.0f32, 4u32, 0.5f32, mut wp.solver_states, mut wp.color_scratch, mut wp.tgs_scratch)
+    physics3d_solve_colored_tgs_aosoa(mut wp, 2u64, false, 1.0f32 / 60.0f32, 4u32, 0.15f32, 0.65f32, false)
     assert wp.velocity(n1).unwrap_or(math.Vec3.X).x <= 0.1f32
     assert wp.velocity(n2).unwrap_or(math.Vec3.X.neg()).x >= -0.1f32
 
@@ -3894,4 +3848,271 @@ test "B15 collision3d/gjk3d/quad_bvh3d/character3d regressions" {
     let s_bj = ch_bj.step_in_physics_world(cfg_mp, CharacterInput3D { wish_vel: math.Vec3.ZERO, jump_pressed: false, jump_held: true }, mut pw_mp, cw_mp, qf, dt)
     assert s_bj.jumped
     assert (ch_bj.pos.x - x_pre) < 6.0f32 * dt * 1.35f32
+}
+
+test "PR1D2 physics3d sim: 16-gon hull clip, dt parity, island softness, snapshot v2, synergy, ragdoll/cloth, limits/rolling/compound" {
+    let dt: f32 = 1.0f32 / 60.0f32
+    let qf = QueryFilter3D.default()
+
+    // (a) 16-sided convex prism hull clipping (>8 coplanar cap triangles) settles upright.
+    let w_prism = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 8u64, 64u64)
+    w_prism.set_tgs_solver_enabled(true)
+    let _fp = w_prism.spawn(Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(10.0f32, 0.5f32, 10.0f32)))
+    let prism_pts: Vec<math.Vec3> = Vec.with_capacity(32u64)
+    for k in 0..16u64 {
+        let ang = k.to_f32() * 6.2831853f32 / 16.0f32
+        let px = std.f32.cos(ang) * 0.8f32
+        let pz = std.f32.sin(ang) * 0.8f32
+        prism_pts.push(math.Vec3.new(px, -0.5f32, pz))
+        prism_pts.push(math.Vec3.new(px, 0.5f32, pz))
+    }
+    let .Some(phull) = ConvexHull3D.from_points(prism_pts) else { assert false; return }
+    let ph_id = w_prism.register_convex_hull(move phull)
+    let prism_b = w_prism.spawn(Body3DDef {
+        kind: .Dynamic,
+        shape: .ConvexHull { hull: ph_id },
+        pos: math.Vec3.new(0.0f32, 0.55f32, 0.0f32),
+        mass: 2.0f32,
+        restitution: 0.0f32,
+        friction: 0.7f32,
+    })
+    for _s in 0..90u64 { let _ = w_prism.step(dt, 8u32) }
+    let pp = w_prism.position(prism_b).unwrap_or(math.Vec3.ZERO)
+    let pv = w_prism.velocity(prism_b).unwrap_or(math.Vec3.new(99.0f32, 0.0f32, 0.0f32))
+    let pr = w_prism.rotation(prism_b).unwrap_or(math.Quat.IDENTITY)
+    let p_up = pr.mul_vec3(math.Vec3.Y)
+    assert pp.is_finite() && std.f32.abs(pp.y - 0.5f32) < 0.04f32
+    assert pv.is_finite() && pv.length() < 0.2f32
+    assert p_up.y > 0.98f32
+
+    // (b) dt = 0.15f32 parity (clamped to 0.05) + physics3d_integrate 250.0 speed clamp.
+    let w_dt = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -10.0f32, 0.0f32), 4u64, 16u64)
+    let b_dt = w_dt.spawn(Body3DDef.sphere(math.Vec3.new(0.0f32, 10.0f32, 0.0f32), 0.5f32, 1.0f32))
+    let _ = w_dt.step(0.15f32, 4u32)
+    let vy_dt = w_dt.velocity(b_dt).unwrap_or(math.Vec3.ZERO).y
+    assert std.f32.abs(vy_dt - (-0.5f32)) < 0.05f32
+    w_dt.set_velocity(b_dt, math.Vec3.new(1000.0f32, 0.0f32, 0.0f32))
+    let _ = physics3d_integrate(mut w_dt.bodies, math.Vec3.ZERO, dt)
+    assert w_dt.velocity(b_dt).unwrap_or(math.Vec3.ZERO).length() <= 250.05f32
+
+    // (c) Mixed scene: tall 10-box stack + unrelated distant hinge joint (no global 10 Hz softening) + joint warm-start.
+    let w_ctrl = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 32u64, 256u64)
+    let w_mix = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 32u64, 256u64)
+    w_ctrl.set_tgs_solver_enabled(true)
+    w_mix.set_tgs_solver_enabled(true)
+    let _fc = w_ctrl.spawn(Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(40.0f32, 0.5f32, 40.0f32)))
+    let _fm = w_mix.spawn(Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(40.0f32, 0.5f32, 40.0f32)))
+    let top_c = Body3DId.NONE
+    let top_m = Body3DId.NONE
+    for k in 0..10u64 {
+        let p = math.Vec3.new(0.0f32, 0.5f32 + k.to_f32() * 1.0f32, 0.0f32)
+        let def = Body3DDef { kind: .Dynamic, shape: .Box { half_extents: math.Vec3.splat(0.5f32) }, pos: p, mass: 1.0f32, restitution: 0.0f32, friction: 0.7f32 }
+        top_c = w_ctrl.spawn(def)
+        top_m = w_mix.spawn(def)
+    }
+    let pend_a = w_mix.spawn(Body3DDef { kind: .Dynamic, shape: .Box { half_extents: math.Vec3.splat(0.4f32) }, pos: math.Vec3.new(25.0f32, 4.0f32, 0.0f32), mass: 5.0f32 })
+    let _hj = w_mix.add_hinge_joint(Body3DId.NONE, pend_a, math.Vec3.new(25.0f32, 6.0f32, 0.0f32), math.Vec3.new(0.0f32, 2.0f32, 0.0f32), math.Vec3.Z, math.Vec3.Z)
+    for _s in 0..60u64 {
+        let _ = w_ctrl.step(dt, 8u32)
+        let _ = w_mix.step(dt, 8u32)
+    }
+    let top_yc = w_ctrl.position(top_c).unwrap_or(math.Vec3.ZERO).y
+    let top_ym = w_mix.position(top_m).unwrap_or(math.Vec3.ZERO).y
+    assert top_ym > 9.2f32 && std.f32.abs(top_ym - top_yc) < 0.05f32
+    let pa_anchor = w_mix.position(pend_a).unwrap_or(math.Vec3.ZERO).add(w_mix.rotation(pend_a).unwrap_or(math.Quat.IDENTITY).mul_vec3(math.Vec3.new(0.0f32, 2.0f32, 0.0f32)))
+    assert pa_anchor.sub(math.Vec3.new(25.0f32, 6.0f32, 0.0f32)).length() < 0.06f32
+
+    // (d) PhysicsSnapshot3D v2 D6 wire round-trip, expanded checksum sensitivity, and invalid restore rejection.
+    let w_sn = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 8u64, 32u64)
+    let sb = w_sn.spawn(Body3DDef.box_dyn(math.Vec3.new(0.0f32, 2.0f32, 0.0f32), math.Vec3.splat(0.5f32), 1.0f32))
+    let _d6 = w_sn.add_d6_joint(Body3DId.NONE, sb, math.Vec3.new(0.0f32, 4.0f32, 0.0f32), math.Vec3.new(0.0f32, 2.0f32, 0.0f32), 7u8, 0u8)
+    let _ = w_sn.step(dt, 4u32)
+    let snap = w_sn.capture_snapshot()
+    snap.joint_ext_states[0u64].d6_jl0 = 1.25
+    let wire = snap.to_bytes()
+    let .Some(snap_rt) = PhysicsSnapshot3D.from_bytes(wire) else { assert false; return }
+    assert std.f64.abs(snap_rt.joint_ext_states[0u64].d6_jl0 - 1.25) < 1e-12
+    let base_h = snap.checksum()
+    let snap_tgs = w_sn.capture_snapshot()
+    snap_tgs.use_tgs_solver = !snap_tgs.use_tgs_solver
+    assert snap_tgs.checksum() != base_h
+    let snap_pp = w_sn.capture_snapshot()
+    snap_pp.prev_pos[0u64] = snap_pp.prev_pos[0u64].add(math.Vec3.new(0.25f32, 0.0f32, 0.0f32))
+    assert snap_pp.checksum() != base_h
+    let snap_bj = w_sn.capture_snapshot()
+    snap_bj.broken_joints.push(BrokenJointEvent3D { joint: Joint3DId { id: 0u32, gen: 1u32 }, body_a: Body3DId.NONE, body_b: sb, force: 10.0f32, torque: 1.0f32 })
+    assert snap_bj.checksum() != base_h
+    let snap_bad_j = w_sn.capture_snapshot()
+    snap_bad_j.joints[0u64].body_a = Body3DId { id: 99u32, gen: 1u32 }
+    assert !w_sn.restore_snapshot(snap_bad_j)
+    let snap_bad_mc = w_sn.capture_snapshot()
+    if snap_bad_mc.mc_cap >= 2u64 {
+        snap_bad_mc.mc_indices.clear(); snap_bad_mc.mc_keys.clear(); snap_bad_mc.mc_gen_a.clear(); snap_bad_mc.mc_gen_b.clear()
+        snap_bad_mc.mc_stamps.clear(); snap_bad_mc.mc_cnt.clear()
+        snap_bad_mc.mc_lx.clear(); snap_bad_mc.mc_ly.clear(); snap_bad_mc.mc_lz.clear()
+        snap_bad_mc.mc_jn.clear(); snap_bad_mc.mc_jtx.clear(); snap_bad_mc.mc_jty.clear(); snap_bad_mc.mc_jtz.clear()
+        for _d in 0..2u64 {
+            snap_bad_mc.mc_indices.push(0u32); snap_bad_mc.mc_keys.push(1u64)
+            snap_bad_mc.mc_gen_a.push(0u32); snap_bad_mc.mc_gen_b.push(1u32)
+            snap_bad_mc.mc_stamps.push(1u32); snap_bad_mc.mc_cnt.push(0u8)
+            for _m in 0..4u64 {
+                snap_bad_mc.mc_lx.push(0.0f32); snap_bad_mc.mc_ly.push(0.0f32); snap_bad_mc.mc_lz.push(0.0f32)
+                snap_bad_mc.mc_jn.push(0.0f32); snap_bad_mc.mc_jtx.push(0.0f32); snap_bad_mc.mc_jty.push(0.0f32); snap_bad_mc.mc_jtz.push(0.0f32)
+            }
+        }
+        assert !w_sn.restore_snapshot(snap_bad_mc)
+    }
+    let snap_bad_rc = w_sn.capture_snapshot()
+    snap_bad_rc.rc_pair_count = 2u64
+    snap_bad_rc.rc_keys.clear()
+    snap_bad_rc.rc_keys.push(20u64)
+    snap_bad_rc.rc_keys.push(10u64)
+    assert !w_sn.restore_snapshot(snap_bad_rc)
+
+    // (e) Multi-static-collider corner manifold (TGS on & off) + non-TGS step_with_collision SwingTwist.
+    for tgs_mode in 0..2u32 {
+        let pwc = PhysicsWorld3D.new(math.Vec3.new(-4.0f32, -9.81f32, 0.0f32), 8u64, 64u64)
+        pwc.set_tgs_solver_enabled(tgs_mode == 1u32)
+        let cwc = CollisionWorld3D.new(8u64)
+        let _gf = cwc.spawn(Collider3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(10.0f32, 0.5f32, 10.0f32)))
+        let _gw = cwc.spawn(Collider3DDef.static_box(math.Vec3.new(-0.5f32, 5.0f32, 0.0f32), math.Vec3.new(0.5f32, 5.0f32, 10.0f32)))
+        cwc.sync_broadphase()
+        let cb = pwc.spawn(Body3DDef.box_dyn(math.Vec3.new(0.55f32, 0.55f32, 0.0f32), math.Vec3.splat(0.5f32), 1.0f32))
+        for _s in 0..45u64 { let _ = pwc.step_with_collision(mut cwc, dt, 8u32) }
+        let cp = pwc.position(cb).unwrap_or(math.Vec3.ZERO)
+        assert cp.is_finite() && cp.y > 0.45f32 && cp.x > 0.45f32
+    }
+    let pw_nt = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 8u64, 32u64)
+    pw_nt.set_tgs_solver_enabled(false)
+    let cw_nt = CollisionWorld3D.new(4u64)
+    cw_nt.sync_broadphase()
+    let st_b = pw_nt.spawn(Body3DDef.box_dyn(math.Vec3.new(1.0f32, 3.0f32, 0.0f32), math.Vec3.splat(0.35f32), 1.0f32))
+    let _stj = pw_nt.add_joint(Joint3DDef {
+        kind: .SwingTwist,
+        body_a: Body3DId.NONE,
+        body_b: st_b,
+        local_anchor_a: math.Vec3.new(0.0f32, 3.0f32, 0.0f32),
+        local_anchor_b: math.Vec3.new(-1.0f32, 0.0f32, 0.0f32),
+        local_axis_a: math.Vec3.X,
+        local_axis_b: math.Vec3.X,
+        enable_limits: true,
+        swing_limit_y: 0.4f32,
+        swing_limit_z: 0.4f32,
+        twist_lower: -0.3f32,
+        twist_upper: 0.3f32,
+    })
+    for _s in 0..45u64 { let _ = pw_nt.step_with_collision(mut cw_nt, dt, 8u32) }
+    let st_p = pw_nt.position(st_b).unwrap_or(math.Vec3.ZERO)
+    let st_q = pw_nt.rotation(st_b).unwrap_or(math.Quat.IDENTITY)
+    assert st_p.is_finite() && st_p.add(st_q.mul_vec3(math.Vec3.new(-1.0f32, 0.0f32, 0.0f32))).length() > 0.0f32
+    assert st_p.add(st_q.mul_vec3(math.Vec3.new(-1.0f32, 0.0f32, 0.0f32))).sub(math.Vec3.new(0.0f32, 3.0f32, 0.0f32)).length() < 0.15f32
+
+    // (f) Ragdoll 40-bone depth & scale preservation + cloth signed dihedral mountain/valley + CSR pin tension.
+    let sk_nodes: Vec<fletch_3d.JointNode> = Vec.with_capacity(40u64)
+    for ni in 0..40u64 {
+        let sc = if ni == 10u64 || ni == 39u64 { math.Vec3.new(1.5f32, 2.0f32, 0.75f32) } else { math.Vec3.ONE }
+        sk_nodes.push(fletch_3d.JointNode {
+            parent: if ni == 0u64 { -1 } else { (ni - 1u64).to_i32() },
+            translation: if ni == 0u64 { math.Vec3.ZERO } else { math.Vec3.new(0.0f32, 0.25f32, 0.0f32) },
+            rotation: math.Quat.IDENTITY,
+            scale: sc,
+            has_matrix: false,
+            local_matrix: math.Mat4.IDENTITY,
+        })
+    }
+    let skel40 = fletch_3d.Skeleton { nodes: sk_nodes, joint_nodes: [], inverse_bind_matrices: [] }
+    let pose40 = fletch_3d.SkeletonPose.for_skeleton(skel40)
+    pose40.reset_to_bind(skel40)
+    let w_rd = PhysicsWorld3D.new(math.Vec3.ZERO, 8u64, 16u64)
+    let rd_limbs: [RagdollLimbDef; 2] = [
+        RagdollLimbDef { bone_node: 0u32, shape: .Sphere { radius: 0.1f32 }, rest_pos: math.Vec3.ZERO, local_offset: math.Vec3.ZERO, mass: 1.0f32, restitution: 0.0f32, friction: 0.5f32 },
+        RagdollLimbDef { bone_node: 39u32, shape: .Sphere { radius: 0.1f32 }, rest_pos: math.Vec3.new(0.0f32, 10.0f32, 0.0f32), local_offset: math.Vec3.ZERO, mass: 1.0f32, restitution: 0.0f32, friction: 0.5f32 },
+    ]
+    let rd_joints: [RagdollJointDef; 0] = []
+    let rd = Ragdoll3D.spawn_from_defs(mut w_rd, rd_limbs, rd_joints, math.Vec3.ZERO, math.Quat.IDENTITY, false)
+    w_rd.set_position(rd.limb_id(1u64), math.Vec3.new(2.0f32, 10.0f32, 0.0f32))
+    let rd_ws: Vec<math.Mat4> = Vec.filled(40u64, math.Mat4.IDENTITY)
+    let _ = rd.sync_to_pose_into(w_rd, skel40, math.Vec3.ZERO, math.Quat.IDENTITY, mut pose40, mut rd_ws)
+    assert pose40.translations[39u64].is_finite() && pose40.translations[39u64].length() > 0.1f32
+    assert approx_eq(pose40.scales[10u64].x, 1.5f32, 1e-5f32) && approx_eq(pose40.scales[10u64].y, 2.0f32, 1e-5f32)
+    assert approx_eq(pose40.scales[39u64].z, 0.75f32, 1e-5f32)
+
+    let quad_flat: [ClothBendQuad3D; 1] = [ClothBendQuad3D { i0: 0u32, i1: 1u32, i2: 2u32, i3: 3u32, rest_angle: 0.0f32, compliance: 0.0f32 }]
+    let q_im: [f32; 4] = [0.0f32, 0.0f32, 1.0f32, 1.0f32]
+    let m_px: [f32; 4] = [0.0f32, 1.0f32, 0.0f32, 0.0f32]
+    let m_py: [f32; 4] = [0.0f32, 0.0f32, 1.0f32, -1.0f32]
+    let m_pz: [f32; 4] = [0.0f32, 0.0f32, 0.35f32, 0.35f32]
+    let m_lam: [f32; 1] = [0.0f32]
+    cloth_xpbd_solve_dihedral_bend(mut m_px, mut m_py, mut m_pz, q_im, quad_flat, mut m_lam, 0.0f32, 3600.0f32)
+    let v_px: [f32; 4] = [0.0f32, 1.0f32, 0.0f32, 0.0f32]
+    let v_py: [f32; 4] = [0.0f32, 0.0f32, 1.0f32, -1.0f32]
+    let v_pz: [f32; 4] = [0.0f32, 0.0f32, -0.35f32, -0.35f32]
+    let v_lam: [f32; 1] = [0.0f32]
+    cloth_xpbd_solve_dihedral_bend(mut v_px, mut v_py, mut v_pz, q_im, quad_flat, mut v_lam, 0.0f32, 3600.0f32)
+    assert m_pz[2u64] < 0.35f32 && v_pz[2u64] > -0.35f32
+    let quad_pos: [ClothBendQuad3D; 1] = [ClothBendQuad3D { i0: 0u32, i1: 1u32, i2: 2u32, i3: 3u32, rest_angle: 0.4f32, compliance: 0.0f32 }]
+    let quad_neg: [ClothBendQuad3D; 1] = [ClothBendQuad3D { i0: 0u32, i1: 1u32, i2: 2u32, i3: 3u32, rest_angle: -0.4f32, compliance: 0.0f32 }]
+    let fpz: [f32; 4] = [0.0f32; 4]
+    let npz: [f32; 4] = [0.0f32; 4]
+    let lam_p: [f32; 1] = [0.0f32]
+    let lam_n: [f32; 1] = [0.0f32]
+    cloth_xpbd_solve_dihedral_bend(mut m_px, mut m_py, mut fpz, q_im, quad_pos, mut lam_p, 0.0f32, 3600.0f32)
+    cloth_xpbd_solve_dihedral_bend(mut m_px, mut m_py, mut npz, q_im, quad_neg, mut lam_n, 0.0f32, 3600.0f32)
+    assert fpz[2u64] < -0.01f32 && npz[2u64] > 0.01f32
+
+    let pw_cl = PhysicsWorld3D.new(math.Vec3.ZERO, 8u64, 32u64)
+    let cw_cl = CollisionWorld3D.new(4u64)
+    cw_cl.sync_broadphase()
+    let pin_b = pw_cl.spawn(Body3DDef.box_dyn(math.Vec3.new(0.0f32, 2.0f32, 0.0f32), math.Vec3.splat(0.25f32), 0.5f32))
+    let cloth = Cloth3D.grid(3u32, 3u32, 0.4f32, math.Vec3.new(0.0f32, 2.0f32, 0.0f32), math.Vec3.X, math.Vec3.Y.neg(), 0.01f32, 0.01f32, 0.0f32)
+    assert cloth.attach_pin_to_body(0u64, pin_b, math.Vec3.ZERO)
+    let cl_cfg = ClothConfig3D.default()
+    for _s in 0..8u64 { cloth.step_in_physics_world(dt, cl_cfg, mut pw_cl, cw_cl, qf, 0.25f32) }
+    assert pw_cl.velocity(pin_b).unwrap_or(math.Vec3.ZERO).y < -0.001f32
+
+    // (g) SwingTwist enable_limits: false + rolling resistance preserves normal spin + Compound body_shape_min_extent.
+    let w_sw = PhysicsWorld3D.new(math.Vec3.ZERO, 4u64, 16u64)
+    let sw_b = w_sw.spawn(Body3DDef.box_dyn(math.Vec3.new(0.0f32, 0.0f32, 0.0f32), math.Vec3.splat(0.3f32), 1.0f32))
+    let _swj = w_sw.add_joint(Joint3DDef {
+        kind: .SwingTwist,
+        body_a: Body3DId.NONE,
+        body_b: sw_b,
+        local_anchor_a: math.Vec3.ZERO,
+        local_anchor_b: math.Vec3.ZERO,
+        local_axis_a: math.Vec3.Y,
+        local_axis_b: math.Vec3.Y,
+        enable_limits: false,
+        swing_limit_y: 0.05f32,
+        swing_limit_z: 0.05f32,
+        twist_lower: -0.05f32,
+        twist_upper: 0.05f32,
+    })
+    w_sw.set_angular_velocity(sw_b, math.Vec3.new(4.0f32, 4.0f32, 0.0f32))
+    for _s in 0..15u64 { let _ = w_sw.step(dt, 8u32) }
+    let sw_up = w_sw.rotation(sw_b).unwrap_or(math.Quat.IDENTITY).mul_vec3(math.Vec3.Y)
+    assert std.f32.acos(std.f32.clamp(sw_up.y, -1.0f32, 1.0f32)) > 0.3f32
+
+    let w_rr = PhysicsWorld3D.new(math.Vec3.ZERO, 4u64, 8u64)
+    let rs = w_rr.spawn(Body3DDef.sphere(math.Vec3.ZERO, 0.5f32, 1.0f32))
+    let r_inv_i: [InvInertia3D; 1] = [inv_inertia_3d_from_body(math.Quat.IDENTITY, w_rr.bodies[0u64].inv_inertia_local)]
+    let r_ia: [u32; 1] = [0xFFFFFFFFu32]
+    let r_ib: [u32; 1] = [0u32]
+    let r_nx: [f32; 1] = [0.0f32]; let r_ny: [f32; 1] = [1.0f32]; let r_nz: [f32; 1] = [0.0f32]
+    let r_sep: [f32; 1] = [0.0f32]; let r_mu: [f32; 1] = [0.8f32]; let r_jn: [f32; 1] = [100.0f32]
+    let r_cs: [u32; 12] = [0u32; 12]
+    let r_cc: [u32; 12] = [0u32; 12]
+    r_cc[0u64] = 1u32
+    let r_wx: [f32; 1] = [0.0f32]; let r_wy: [f32; 1] = [10.0f32]; let r_wz: [f32; 1] = [0.0f32]
+    apply_sphere_rolling_resistance(w_rr.bodies, r_inv_i, r_ia, r_ib, r_nx, r_ny, r_nz, r_sep, r_mu, r_jn, r_cs, r_cc, mut r_wx, mut r_wy, mut r_wz)
+    assert r_wy[0u64] == 10.0f32
+    let r_wx2: [f32; 1] = [10.0f32]; let r_wy2: [f32; 1] = [10.0f32]; let r_wz2: [f32; 1] = [0.0f32]
+    apply_sphere_rolling_resistance(w_rr.bodies, r_inv_i, r_ia, r_ib, r_nx, r_ny, r_nz, r_sep, r_mu, r_jn, r_cs, r_cc, mut r_wx2, mut r_wy2, mut r_wz2)
+    assert r_wx2[0u64] < 10.0f32 && r_wy2[0u64] == 10.0f32
+
+    let _ = rs
+    let cmp = CompoundShape3D.new()
+    assert cmp.add_part(.Box { half_extents: math.Vec3.splat(0.1f32) }, math.Vec3.ZERO, math.Quat.IDENTITY, fletch_core.SurfacePropId.DEFAULT)
+    assert cmp.add_part(.Sphere { radius: 2.0f32 }, math.Vec3.new(0.0f32, 2.0f32, 0.0f32), math.Quat.IDENTITY, fletch_core.SurfacePropId.DEFAULT)
+    let cmp_id = w_rr.register_compound(move cmp)
+    assert body_shape_min_extent(w_rr.hulls, w_rr.compounds, .Compound { compound: cmp_id }) < 0.2f32
 }

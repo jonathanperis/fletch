@@ -1363,243 +1363,6 @@ priv fn try_push_world_slot_3d(
     }
 }
 
-priv fn physics3d_solve_unified(
-    mut pw: PhysicsWorld3D,
-    mut cw: CollisionWorld3D,
-    body_c: u64,
-    world_c: u64,
-    dt: f32,
-    iterations: u32,
-) {
-    let iters = std.num.clamp(iterations, 1u32, 32u32)
-    let solve_joints = pw.live_joints > 0u32 && has_active_dynamic_joint(pw)
-    let n_j = if solve_joints { std.num.min(pw.joints.len(), pw.joint_states.len()) } else { 0u64 }
-    let dt64 = std.f64.clamp(dt.to_f64(), 1e-4, 0.25)
-    let inv_dt = 1.0 / dt64
-    for ji in 0..n_j {
-        pw.joint_states[ji] = empty_joint_solver_state_3d()
-    }
-
-    let n_b = std.num.min(body_c, std.num.min(pw.contacts_buf.len(), pw.solver_states.len()))
-    let n_w = std.num.min(world_c, std.num.min(cw.world_contacts_scratch.len(), cw.world_solver_scratch.len()))
-    world3d_count_body_contacts(pw.contacts_buf, n_b, cw.world_contacts_scratch, n_w, mut pw.body_counts)
-
-    for ci in 0..n_b {
-        pw.solver_states[ci] = empty_solver_state_3d()
-        let c = pw.contacts_buf[ci]
-        if c.is_sensor || !c.normal.is_finite() || !c.point.is_finite() { continue }
-        let nls = c.normal.length_sq()
-        if !std.f32.is_finite(nls) || nls <= 1e-8f32 { continue }
-        let unit_n = c.normal.normalize_or_zero()
-        let ia = c.body_a.id.to_u64()
-        let ib = c.body_b.id.to_u64()
-        if c.body_a.is_none() || c.body_b.is_none() || ia >= pw.bodies.len() || ib >= pw.bodies.len() || ia == ib { continue }
-        if !pw.bodies[ia].alive || pw.bodies[ia].gen != c.body_a.gen || !pw.bodies[ib].alive || pw.bodies[ib].gen != c.body_b.gen { continue }
-        let ra = c.point.sub(pw.bodies[ia].pos)
-        let rb = c.point.sub(pw.bodies[ib].pos)
-        let vn0 = pw.bodies[ib].vel.add(pw.bodies[ib].ang_vel.cross(rb)).sub(pw.bodies[ia].vel.add(pw.bodies[ia].ang_vel.cross(ra))).dot(unit_n)
-        if std.f32.is_finite(vn0) && vn0 < -1.0f32 {
-            let (_fa, ra_eff) = effective_body_props(pw.bodies, ia, cw.body_mirror_scratch, cw.slots, cw.surfaces)
-            let (_fb, rb_eff) = effective_body_props(pw.bodies, ib, cw.body_mirror_scratch, cw.slots, cw.surfaces)
-            pw.solver_states[ci].rest_bias = -combine_rest_pair(ra_eff, rb_eff) * vn0
-        }
-    }
-    for wi in 0..n_w {
-        cw.world_solver_scratch[wi] = empty_solver_state_3d()
-        let wc = cw.world_contacts_scratch[wi]
-        let ib = wc.body_idx.to_u64()
-        if wc.body_gen == 0u32 || ib >= pw.bodies.len() || !pw.bodies[ib].alive || pw.bodies[ib].gen != wc.body_gen { continue }
-        let rb = wc.point.sub(pw.bodies[ib].pos)
-        let vn0 = pw.bodies[ib].vel.add(pw.bodies[ib].ang_vel.cross(rb)).dot(wc.normal)
-        if std.f32.is_finite(vn0) && vn0 < -1.0f32 {
-            cw.world_solver_scratch[wi].rest_bias = -wc.combined_restitution * vn0
-        }
-    }
-
-    for _it in 0..iters {
-        for ci in 0..n_b {
-            let c = pw.contacts_buf[ci]
-            if c.is_sensor || !c.normal.is_finite() || !c.point.is_finite() { continue }
-            let nls = c.normal.length_sq()
-            if !std.f32.is_finite(nls) || nls <= 1e-8f32 { continue }
-            let unit_n = c.normal.normalize_or_zero()
-            let ia = c.body_a.id.to_u64()
-            let ib = c.body_b.id.to_u64()
-            if c.body_a.is_none() || c.body_b.is_none() || ia >= pw.bodies.len() || ib >= pw.bodies.len() || ia == ib { continue }
-            if !pw.bodies[ia].alive || pw.bodies[ia].gen != c.body_a.gen || !pw.bodies[ib].alive || pw.bodies[ib].gen != c.body_b.gen { continue }
-            let inv_ma = pw.bodies[ia].inv_mass
-            let inv_mb = pw.bodies[ib].inv_mass
-            if !std.f32.is_finite(inv_ma) || !std.f32.is_finite(inv_mb) || inv_ma + inv_mb <= 0.0f32 { continue }
-            let pa = pw.bodies[ia].pos; let qa = pw.bodies[ia].rot; let va = pw.bodies[ia].vel; let wa = pw.bodies[ia].ang_vel; let inv_ia = pw.bodies[ia].inv_inertia_local
-            let pb = pw.bodies[ib].pos; let qb = pw.bodies[ib].rot; let vb = pw.bodies[ib].vel; let wb = pw.bodies[ib].ang_vel; let inv_ib = pw.bodies[ib].inv_inertia_local
-            let ra = c.point.sub(pa); let rb = c.point.sub(pb)
-            let vn = vb.add(wb.cross(rb)).sub(va.add(wa.cross(ra))).dot(unit_n)
-            if !std.f32.is_finite(vn) { continue }
-            let denom = inv_ma + inv_mb + world_inv_inertia_mul(qa, inv_ia, ra.cross(unit_n)).cross(ra).dot(unit_n) + world_inv_inertia_mul(qb, inv_ib, rb.cross(unit_n)).cross(rb).dot(unit_n)
-            if denom <= 1e-8f32 || !std.f32.is_finite(denom) { continue }
-            let old_jn = pw.solver_states[ci].jn_acc
-            let new_jn = std.f32.max(old_jn + (-(vn - pw.solver_states[ci].rest_bias) / denom), 0.0f32)
-            let imp = unit_n.scale(new_jn - old_jn)
-            let nva = va.sub(imp.scale(inv_ma))
-            let nwa = wa.sub(world_inv_inertia_mul(qa, inv_ia, ra.cross(imp)))
-            let nvb = vb.add(imp.scale(inv_mb))
-            let nwb = wb.add(world_inv_inertia_mul(qb, inv_ib, rb.cross(imp)))
-            let new_jt1 = pw.solver_states[ci].jt1_acc
-            let new_jt2 = pw.solver_states[ci].jt2_acc
-            if new_jn > 0.0f32 || new_jt1 != 0.0f32 || new_jt2 != 0.0f32 {
-                let (t1, t2) = tangent_basis(unit_n)
-                let cand1 = 0.0f32
-                let cand2 = 0.0f32
-                if new_jn > 0.0f32 {
-                    let (fa_eff, _ra_e) = effective_body_props(pw.bodies, ia, cw.body_mirror_scratch, cw.slots, cw.surfaces)
-                    let (fb_eff, _rb_e) = effective_body_props(pw.bodies, ib, cw.body_mirror_scratch, cw.slots, cw.surfaces)
-                    let mu = combine_fric_pair(fa_eff, fb_eff)
-                    let max_jt = new_jn * mu
-                    let d1 = inv_ma + inv_mb + world_inv_inertia_mul(qa, inv_ia, ra.cross(t1)).cross(ra).dot(t1) + world_inv_inertia_mul(qb, inv_ib, rb.cross(t1)).cross(rb).dot(t1)
-                    let djt1 = if d1 > 1e-8f32 { -nvb.add(nwb.cross(rb)).sub(nva.add(nwa.cross(ra))).dot(t1) / d1 } else { 0.0f32 }
-                    let f1 = t1.scale(djt1)
-                    let d2 = inv_ma + inv_mb + world_inv_inertia_mul(qa, inv_ia, ra.cross(t2)).cross(ra).dot(t2) + world_inv_inertia_mul(qb, inv_ib, rb.cross(t2)).cross(rb).dot(t2)
-                    let tva = nva.sub(f1.scale(inv_ma)); let twa = nwa.sub(world_inv_inertia_mul(qa, inv_ia, ra.cross(f1)))
-                    let tvb = nvb.add(f1.scale(inv_mb)); let twb = nwb.add(world_inv_inertia_mul(qb, inv_ib, rb.cross(f1)))
-                    let djt2 = if d2 > 1e-8f32 { -tvb.add(twb.cross(rb)).sub(tva.add(twa.cross(ra))).dot(t2) / d2 } else { 0.0f32 }
-                    cand1 = new_jt1 + djt1; cand2 = new_jt2 + djt2
-                    let cl2 = cand1 * cand1 + cand2 * cand2
-                    if cl2 > max_jt * max_jt && cl2 > 1e-12f32 {
-                        let sc = max_jt / std.f32.sqrt(cl2)
-                        cand1 = cand1 * sc; cand2 = cand2 * sc
-                    }
-                }
-                let f_imp = t1.scale(cand1 - new_jt1).add(t2.scale(cand2 - new_jt2))
-                if f_imp.is_finite() {
-                    nva = nva.sub(f_imp.scale(inv_ma)); nwa = nwa.sub(world_inv_inertia_mul(qa, inv_ia, ra.cross(f_imp)))
-                    nvb = nvb.add(f_imp.scale(inv_mb)); nwb = nwb.add(world_inv_inertia_mul(qb, inv_ib, rb.cross(f_imp)))
-                    new_jt1 = cand1; new_jt2 = cand2
-                }
-            }
-            if nva.is_finite() && nwa.is_finite() && nvb.is_finite() && nwb.is_finite() {
-                pw.bodies[ia].vel = nva; pw.bodies[ia].ang_vel = nwa
-                pw.bodies[ib].vel = nvb; pw.bodies[ib].ang_vel = nwb
-                pw.solver_states[ci].jn_acc = new_jn
-                pw.solver_states[ci].jt1_acc = new_jt1
-                pw.solver_states[ci].jt2_acc = new_jt2
-            }
-        }
-        for wi in 0..n_w {
-            let wc = cw.world_contacts_scratch[wi]
-            let ib = wc.body_idx.to_u64()
-            if wc.body_gen == 0u32 || ib >= pw.bodies.len() || !pw.bodies[ib].alive || pw.bodies[ib].gen != wc.body_gen { continue }
-            let inv_mb = pw.bodies[ib].inv_mass
-            if !std.f32.is_finite(inv_mb) || inv_mb <= 0.0f32 { continue }
-            let pb = pw.bodies[ib].pos; let qb = pw.bodies[ib].rot; let vb = pw.bodies[ib].vel; let wb = pw.bodies[ib].ang_vel; let inv_ib = pw.bodies[ib].inv_inertia_local
-            let rb = wc.point.sub(pb)
-            let unit_n = wc.normal
-            let vn = vb.add(wb.cross(rb)).dot(unit_n)
-            if !std.f32.is_finite(vn) { continue }
-            let denom = inv_mb + world_inv_inertia_mul(qb, inv_ib, rb.cross(unit_n)).cross(rb).dot(unit_n)
-            if denom <= 1e-8f32 || !std.f32.is_finite(denom) { continue }
-            let old_jn = cw.world_solver_scratch[wi].jn_acc
-            let new_jn = std.f32.max(old_jn + (-(vn - cw.world_solver_scratch[wi].rest_bias) / denom), 0.0f32)
-            let imp = unit_n.scale(new_jn - old_jn)
-            let nvb = vb.add(imp.scale(inv_mb))
-            let nwb = wb.add(world_inv_inertia_mul(qb, inv_ib, rb.cross(imp)))
-            let new_jt1 = cw.world_solver_scratch[wi].jt1_acc
-            let new_jt2 = cw.world_solver_scratch[wi].jt2_acc
-            if new_jn > 0.0f32 || new_jt1 != 0.0f32 || new_jt2 != 0.0f32 {
-                let (t1, t2) = tangent_basis(unit_n)
-                let cand1 = 0.0f32
-                let cand2 = 0.0f32
-                if new_jn > 0.0f32 {
-                    let max_jt = new_jn * wc.combined_friction
-                    let d1 = inv_mb + world_inv_inertia_mul(qb, inv_ib, rb.cross(t1)).cross(rb).dot(t1)
-                    let djt1 = if d1 > 1e-8f32 { -nvb.add(nwb.cross(rb)).dot(t1) / d1 } else { 0.0f32 }
-                    let f1 = t1.scale(djt1)
-                    let tvb = nvb.add(f1.scale(inv_mb)); let twb = nwb.add(world_inv_inertia_mul(qb, inv_ib, rb.cross(f1)))
-                    let d2 = inv_mb + world_inv_inertia_mul(qb, inv_ib, rb.cross(t2)).cross(rb).dot(t2)
-                    let djt2 = if d2 > 1e-8f32 { -tvb.add(twb.cross(rb)).dot(t2) / d2 } else { 0.0f32 }
-                    cand1 = new_jt1 + djt1; cand2 = new_jt2 + djt2
-                    let cl2 = cand1 * cand1 + cand2 * cand2
-                    if cl2 > max_jt * max_jt && cl2 > 1e-12f32 {
-                        let sc = max_jt / std.f32.sqrt(cl2)
-                        cand1 = cand1 * sc; cand2 = cand2 * sc
-                    }
-                }
-                let f_imp = t1.scale(cand1 - new_jt1).add(t2.scale(cand2 - new_jt2))
-                if f_imp.is_finite() {
-                    nvb = nvb.add(f_imp.scale(inv_mb)); nwb = nwb.add(world_inv_inertia_mul(qb, inv_ib, rb.cross(f_imp)))
-                    new_jt1 = cand1; new_jt2 = cand2
-                }
-            }
-            if nvb.is_finite() && nwb.is_finite() {
-                pw.bodies[ib].vel = nvb; pw.bodies[ib].ang_vel = nwb
-                cw.world_solver_scratch[wi].jn_acc = new_jn
-                cw.world_solver_scratch[wi].jt1_acc = new_jt1
-                cw.world_solver_scratch[wi].jt2_acc = new_jt2
-            }
-        }
-        for ji in 0..n_j {
-            let jnt: view Joint3D = pw.joints[ji]
-            let st = pw.joint_states[ji]
-            let (_did, nst) = solve_single_joint_vel(jnt, mut st, mut pw.bodies, dt64, inv_dt)
-            pw.joint_states[ji] = nst
-        }
-    }
-
-    // Incident-count-normalized Baumgarte positional projection.
-    for ci in 0..n_b {
-        let c = pw.contacts_buf[ci]
-        if c.is_sensor || !c.normal.is_finite() || !std.f32.is_finite(c.penetration) { continue }
-        let depth = c.penetration - 0.005f32
-        if depth <= 0.0f32 { continue }
-        let nls = c.normal.length_sq()
-        if !std.f32.is_finite(nls) || nls <= 1e-8f32 { continue }
-        let unit_n = c.normal.normalize_or_zero()
-        let ia = c.body_a.id.to_u64()
-        let ib = c.body_b.id.to_u64()
-        if c.body_a.is_none() || c.body_b.is_none() || ia >= pw.bodies.len() || ib >= pw.bodies.len() || ia == ib { continue }
-        if !pw.bodies[ia].alive || pw.bodies[ia].gen != c.body_a.gen || !pw.bodies[ib].alive || pw.bodies[ib].gen != c.body_b.gen { continue }
-        let inv_ma = pw.bodies[ia].inv_mass; let inv_mb = pw.bodies[ib].inv_mass
-        if !std.f32.is_finite(inv_ma) || !std.f32.is_finite(inv_mb) { continue }
-        let inv_sum = inv_ma + inv_mb
-        if inv_sum <= 0.0f32 { continue }
-        let cnt_a = if ia < pw.body_counts.len() && pw.body_counts[ia] > 0u32 { pw.body_counts[ia] } else { 1u32 }
-        let cnt_b = if ib < pw.body_counts.len() && pw.body_counts[ib] > 0u32 { pw.body_counts[ib] } else { 1u32 }
-        // Exclude static/kinematic bodies so floor contact count never crushes dynamic push-out (WS1-09).
-        let denom_cnt = if inv_ma > 0.0f32 && inv_mb > 0.0f32 {
-            std.num.max(cnt_a, cnt_b)
-        } else if inv_ma > 0.0f32 {
-            cnt_a
-        } else {
-            cnt_b
-        }
-        let corr = unit_n.scale((std.f32.min(depth * 0.45f32, 0.25f32) / denom_cnt.to_f32()) / inv_sum)
-        if !corr.is_finite() { continue }
-        let npa = pw.bodies[ia].pos.sub(corr.scale(inv_ma))
-        let npb = pw.bodies[ib].pos.add(corr.scale(inv_mb))
-        if npa.is_finite() && npb.is_finite() {
-            pw.bodies[ia].pos = npa; pw.bodies[ib].pos = npb
-        }
-    }
-    for wi in 0..n_w {
-        let wc = cw.world_contacts_scratch[wi]
-        let depth = wc.penetration - 0.005f32
-        if depth <= 0.0f32 { continue }
-        let ib = wc.body_idx.to_u64()
-        if wc.body_gen == 0u32 || ib >= pw.bodies.len() || !pw.bodies[ib].alive || pw.bodies[ib].gen != wc.body_gen { continue }
-        let inv_mb = pw.bodies[ib].inv_mass
-        if !std.f32.is_finite(inv_mb) || inv_mb <= 0.0f32 { continue }
-        let cnt_b = if ib < pw.body_counts.len() && pw.body_counts[ib] > 0u32 { pw.body_counts[ib] } else { 1u32 }
-        let corr = wc.normal.scale(std.f32.min(depth * 0.50f32, 0.25f32) / cnt_b.to_f32())
-        if corr.is_finite() {
-            let npb = pw.bodies[ib].pos.add(corr)
-            if npb.is_finite() { pw.bodies[ib].pos = npb }
-        }
-    }
-    for ji in 0..n_j {
-        let jnt: view Joint3D = pw.joints[ji]
-        project_single_joint_pos(jnt, mut pw.bodies)
-    }
-}
-
 priv fn apply_world_bullet_ccd(mut pw: PhysicsWorld3D, mut cw: CollisionWorld3D) {
     if pw.bullet_count > 0u32 {
         let any_world_ccd_hit = false
@@ -1612,7 +1375,7 @@ priv fn apply_world_bullet_ccd(mut pw: PhysicsWorld3D, mut cw: CollisionWorld3D)
             let delta = p1.sub(p0)
             let d_lsq = delta.length_sq()
             if !std.f32.is_finite(d_lsq) { continue }
-            let min_ext = std.f32.max(0.01f32, body_shape_min_extent(pw.hulls, ba.shape))
+            let min_ext = std.f32.max(0.01f32, body_shape_min_extent(pw.hulls, pw.compounds, ba.shape))
             if d_lsq <= (0.5f32 * min_ext) * (0.5f32 * min_ext) { continue }
             let body_id = Body3DId { id: bi.to_u32(), gen: ba.gen }
             let q0 = pw.prev_rot[bi]
@@ -1905,53 +1668,55 @@ pub fn PhysicsWorld3D.step_with_collision(
     }
 
     let world_n = cw.world_contacts_scratch.len()
+    let total_n = out_n
+    ensure_contact_capacity_3d(mut pw, std.num.min(out_n + world_n, max_wc))
+    let c_cap = std.num.min(pw.contacts_buf.len(), std.num.min(pw.solver_states.len(), pw.contact_mu_buf.len()))
+    for ci in 0..std.num.min(out_n, c_cap) {
+        pw.solver_states[ci] = empty_solver_state_3d()
+        let c = pw.contacts_buf[ci]
+        if c.is_sensor || !c.normal.is_finite() || !c.point.is_finite() { continue }
+        let unit_n = c.normal.normalize_or_zero()
+        let ia = c.body_a.id.to_u64()
+        let ib = c.body_b.id.to_u64()
+        if c.body_a.is_none() || c.body_b.is_none() || ia >= pw.bodies.len() || ib >= pw.bodies.len() || ia == ib { continue }
+        if !pw.bodies[ia].alive || pw.bodies[ia].gen != c.body_a.gen || !pw.bodies[ib].alive || pw.bodies[ib].gen != c.body_b.gen { continue }
+        let (fa_eff, ra_eff) = effective_body_props(pw.bodies, ia, cw.body_mirror_scratch, cw.slots, cw.surfaces)
+        let (fb_eff, rb_eff) = effective_body_props(pw.bodies, ib, cw.body_mirror_scratch, cw.slots, cw.surfaces)
+        pw.contact_mu_buf[ci] = combine_fric_pair(fa_eff, fb_eff)
+        let ra = c.point.sub(pw.bodies[ia].pos)
+        let rb = c.point.sub(pw.bodies[ib].pos)
+        let vn0 = pw.bodies[ib].vel.add(pw.bodies[ib].ang_vel.cross(rb)).sub(pw.bodies[ia].vel.add(pw.bodies[ia].ang_vel.cross(ra))).dot(unit_n)
+        if std.f32.is_finite(vn0) && vn0 < -1.0f32 {
+            pw.solver_states[ci].rest_bias = -combine_rest_pair(ra_eff, rb_eff) * vn0
+        }
+    }
+    for wi in 0..world_n {
+        if total_n >= c_cap {
+            wc_truncated = true
+            break
+        }
+        let wc = cw.world_contacts_scratch[wi]
+        let ib = wc.body_idx.to_u64()
+        if wc.body_gen == 0u32 || ib >= pw.bodies.len() || !pw.bodies[ib].alive || pw.bodies[ib].gen != wc.body_gen { continue }
+        pw.contacts_buf[total_n] = Contact3D {
+            body_a: Body3DId { id: wc.collider.id, gen: 0u32 },
+            body_b: Body3DId { id: wc.body_idx, gen: wc.body_gen },
+            normal: wc.normal,
+            point: wc.point,
+            penetration: wc.penetration,
+            is_sensor: false,
+        }
+        pw.contact_mu_buf[total_n] = wc.combined_friction
+        pw.solver_states[total_n] = empty_solver_state_3d()
+        let rb = wc.point.sub(pw.bodies[ib].pos)
+        let vn0 = pw.bodies[ib].vel.add(pw.bodies[ib].ang_vel.cross(rb)).dot(wc.normal)
+        if std.f32.is_finite(vn0) && vn0 < -1.0f32 {
+            pw.solver_states[total_n].rest_bias = -wc.combined_restitution * vn0
+        }
+        total_n = total_n + 1u64
+    }
+    pw.active_contacts = total_n
     if pw.use_tgs_solver {
-        let total_n = out_n
-        let c_cap = std.num.min(pw.contacts_buf.len(), std.num.min(pw.solver_states.len(), pw.contact_mu_buf.len()))
-        for ci in 0..std.num.min(out_n, c_cap) {
-            pw.solver_states[ci] = empty_solver_state_3d()
-            let c = pw.contacts_buf[ci]
-            if c.is_sensor || !c.normal.is_finite() || !c.point.is_finite() { continue }
-            let unit_n = c.normal.normalize_or_zero()
-            let ia = c.body_a.id.to_u64()
-            let ib = c.body_b.id.to_u64()
-            if c.body_a.is_none() || c.body_b.is_none() || ia >= pw.bodies.len() || ib >= pw.bodies.len() || ia == ib { continue }
-            if !pw.bodies[ia].alive || pw.bodies[ia].gen != c.body_a.gen || !pw.bodies[ib].alive || pw.bodies[ib].gen != c.body_b.gen { continue }
-            let (fa_eff, ra_eff) = effective_body_props(pw.bodies, ia, cw.body_mirror_scratch, cw.slots, cw.surfaces)
-            let (fb_eff, rb_eff) = effective_body_props(pw.bodies, ib, cw.body_mirror_scratch, cw.slots, cw.surfaces)
-            pw.contact_mu_buf[ci] = combine_fric_pair(fa_eff, fb_eff)
-            let ra = c.point.sub(pw.bodies[ia].pos)
-            let rb = c.point.sub(pw.bodies[ib].pos)
-            let vn0 = pw.bodies[ib].vel.add(pw.bodies[ib].ang_vel.cross(rb)).sub(pw.bodies[ia].vel.add(pw.bodies[ia].ang_vel.cross(ra))).dot(unit_n)
-            if std.f32.is_finite(vn0) && vn0 < -1.0f32 {
-                pw.solver_states[ci].rest_bias = -combine_rest_pair(ra_eff, rb_eff) * vn0
-            }
-        }
-        for wi in 0..world_n {
-            if total_n >= c_cap {
-                wc_truncated = true
-                break
-            }
-            let wc = cw.world_contacts_scratch[wi]
-            let ib = wc.body_idx.to_u64()
-            if wc.body_gen == 0u32 || ib >= pw.bodies.len() || !pw.bodies[ib].alive || pw.bodies[ib].gen != wc.body_gen { continue }
-            pw.contacts_buf[total_n] = Contact3D {
-                body_a: Body3DId.NONE,
-                body_b: Body3DId { id: wc.body_idx, gen: wc.body_gen },
-                normal: wc.normal,
-                point: wc.point,
-                penetration: wc.penetration,
-                is_sensor: false,
-            }
-            pw.contact_mu_buf[total_n] = wc.combined_friction
-            pw.solver_states[total_n] = empty_solver_state_3d()
-            let rb = wc.point.sub(pw.bodies[ib].pos)
-            let vn0 = pw.bodies[ib].vel.add(pw.bodies[ib].ang_vel.cross(rb)).dot(wc.normal)
-            if std.f32.is_finite(vn0) && vn0 < -1.0f32 {
-                pw.solver_states[total_n].rest_bias = -wc.combined_restitution * vn0
-            }
-            total_n = total_n + 1u64
-        }
         let with_j = pw.live_joints > 0u32 && has_active_dynamic_joint(pw)
         physics3d_solve_colored_tgs_aosoa(mut pw, total_n, with_j, dt, iterations, 0.15f32, 0.65f32, true)
         physics3d_integrate_pos(mut pw.bodies, dt)
@@ -1966,7 +1731,14 @@ pub fn PhysicsWorld3D.step_with_collision(
             apply_world_bullet_ccd(mut pw, mut cw)
         }
     } else {
-        physics3d_solve_unified(mut pw, mut cw, out_n, world_n, dt, iterations)
+        let with_j = pw.live_joints > 0u32 && has_active_dynamic_joint(pw)
+        let empty_j: [Joint3D; 0] = []
+        if with_j {
+            physics3d_solve_coupled(mut pw.bodies, pw.joints, mut pw.joint_states, mut pw.joint_ext_states, pw.contacts_buf, total_n, dt, iterations, 0.15f32, 0.65f32, mut pw.solver_states, mut pw.body_counts, true, pw.contact_mu_buf)
+            check_and_break_joints(mut pw)
+        } else {
+            physics3d_solve_coupled(mut pw.bodies, empty_j, mut pw.joint_states, mut pw.joint_ext_states, pw.contacts_buf, total_n, dt, iterations, 0.15f32, 0.65f32, mut pw.solver_states, mut pw.body_counts, true, pw.contact_mu_buf)
+        }
     }
     update_sleep_islands(mut pw, out_n, dt)
     pw.awake_dirty = true
@@ -2917,7 +2689,10 @@ pub fn Cloth3D.step_in_physics_world(
             }
         }
     }
-    // Tension pull from active pinned body-attached vertices back onto dynamic owning bodies.
+    // Tension pull from active pinned body-attached vertices back onto dynamic owning bodies (O(pins * degree) via CSR).
+    if c.body_pins.len() > 0u64 {
+        cloth_ensure_pin_csr(mut c)
+    }
     for pi in 0..c.body_pins.len() {
         let pin = c.body_pins[pi]
         if pin.body.is_none() || !pw.is_alive(pin.body) { continue }
@@ -2927,8 +2702,10 @@ pub fn Cloth3D.step_in_physics_world(
         if p_idx >= pn || c.inv_mass[p_idx] > 0.0f32 { continue }
         let anchor = c.pos[p_idx]
         let pull = math.Vec3.ZERO
-        for ci in 0..c.constraints.len() {
-            let cs = c.constraints[ci]
+        let csr_s = c.pin_csr_offsets[p_idx].to_u64()
+        let csr_e = c.pin_csr_offsets[p_idx + 1u64].to_u64()
+        for ki in csr_s..csr_e {
+            let cs = c.constraints[c.pin_csr_constraints[ki].to_u64()]
             let other = if cs.a.to_u64() == p_idx {
                 cs.b.to_u64()
             } else if cs.b.to_u64() == p_idx {
