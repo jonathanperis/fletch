@@ -395,6 +395,8 @@ static void fletch_mac_stop_haptic_player(id __strong *slot);
     rtFree = NULL;
     if (shaderSlots != NULL) {
         for (size_t i = 0; i < shaderLen; i++) {
+            shaderSlots[i].vs = nil;
+            shaderSlots[i].fs = nil;
             for (int f = 0; f < 3; f++) {
                 for (int b = 0; b < 4; b++) {
                     shaderSlots[i].pso[f][b] = nil;
@@ -412,6 +414,13 @@ static void fletch_mac_stop_haptic_player(id __strong *slot);
     shaderFree = NULL;
     if (shader3dSlots != NULL) {
         for (size_t i = 0; i < shader3dLen; i++) {
+            shader3dSlots[i].vs = nil;
+            shader3dSlots[i].vsInst = nil;
+            shader3dSlots[i].vsSkinInst = nil;
+            shader3dSlots[i].vsShadow = nil;
+            shader3dSlots[i].vsShadowInst = nil;
+            shader3dSlots[i].vsShadowSkinInst = nil;
+            shader3dSlots[i].fs = nil;
             for (int f = 0; f < 3; f++) {
                 for (int b = 0; b < 5; b++) {
                     shader3dSlots[i].pso[f][b] = nil;
@@ -1003,7 +1012,11 @@ uint64_t fletch_mac_window_create(const char *title, uint32_t w, uint32_t h) {
             s = 1.0;
         }
         layer.contentsScale = s;
-        layer.drawableSize = CGSizeMake((CGFloat)w * s, (CGFloat)h * s);
+        uint32_t dw = (uint32_t)((double)w * (double)s + 0.5);
+        uint32_t dh = (uint32_t)((double)h * (double)s + 0.5);
+        if (dw < 1u) dw = 1u;
+        if (dh < 1u) dh = 1u;
+        layer.drawableSize = CGSizeMake((CGFloat)dw, (CGFloat)dh);
         win.contentView = view;
         [win center];
         [win makeKeyAndOrderFront:nil];

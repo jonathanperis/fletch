@@ -527,22 +527,22 @@ static const char *const kFletchMetalShaderSource =
     "    return fletch_shade_3d_vert(wpos, wn, float2(v.u, v.v), vcol, u, env, ext);\n"
     "}\n"
     "\n"
-    "fragment float4 fletch_fs_3d(\n"
-    "    Varyings3D in [[stage_in]],\n"
-    "    texture2d<float> tex [[texture(0)]],\n"
-    "    depth2d<float> shadow_tex [[texture(1)]],\n"
-    "    texture2d<float> normal_tex [[texture(2)]],\n"
-    "    texture2d<float> mr_tex [[texture(3)]],\n"
-    "    texture2d<float> em_tex [[texture(4)]],\n"
-    "    texture2d<float> env_tex [[texture(5)]],\n"
-    "    sampler s [[sampler(0)]],\n"
-    "    sampler s_norm [[sampler(1)]],\n"
-    "    sampler s_mr [[sampler(2)]],\n"
-    "    sampler s_em [[sampler(3)]],\n"
-    "    sampler s_env [[sampler(4)]],\n"
-    "    constant FletchEnvShadowUniforms &env [[buffer(0)]],\n"
-    "    constant FletchUniforms3D &u [[buffer(1)]],\n"
-    "    constant FletchExt3DUniforms &ext [[buffer(2)]]\n"
+    "static inline float4 fletch_fs_3d_body(\n"
+    "    Varyings3D in,\n"
+    "    texture2d<float> tex,\n"
+    "    depth2d<float> shadow_tex,\n"
+    "    texture2d<float> normal_tex,\n"
+    "    texture2d<float> mr_tex,\n"
+    "    texture2d<float> em_tex,\n"
+    "    texture2d<float> env_tex,\n"
+    "    sampler s,\n"
+    "    sampler s_norm,\n"
+    "    sampler s_mr,\n"
+    "    sampler s_em,\n"
+    "    sampler s_env,\n"
+    "    constant FletchEnvShadowUniforms &env,\n"
+    "    constant FletchUniforms3D &u,\n"
+    "    constant FletchExt3DUniforms &ext\n"
     ") {\n"
     "    float sh = 1.0f;\n"
     "    if (env.shadow_params.x > 0.5f) {\n"
@@ -725,7 +725,6 @@ static const char *const kFletchMetalShaderSource =
     "        lit += em;\n"
     "        lit = fletch_apply_fog(lit, in.wpos, u.camera_pos.xyz, ext, env, max_rgb);\n"
     "        float4 out_pbr = float4(clamp(lit, 0.0f, max_rgb), clamp(in.alpha * alb.w, 0.0f, 1.0f));\n"
-    "        if (out_pbr.a <= 0.0f) discard_fragment();\n"
     "        return out_pbr;\n"
     "    }\n"
     "    float3 lit = in.other + in.dir0 * sh;\n"
@@ -745,7 +744,47 @@ static const char *const kFletchMetalShaderSource =
     "        float3 v_base_ibl = hdr_on ? fletch_srgb_to_linear3(in.base_rgb) : in.base_rgb;\n"
     "        lit += (v_base_ibl * hemi * 0.5f + env_s * spec_w) * env.sky_horizon.w;\n"
     "    }\n"
-    "    float4 out_col = tex.sample(s, in.uv) * float4(clamp(lit, 0.0f, max_rgb), in.alpha);\n"
+    "    return tex.sample(s, in.uv) * float4(clamp(lit, 0.0f, max_rgb), in.alpha);\n"
+    "}\n"
+    "\n"
+    "fragment float4 fletch_fs_3d_opaque(\n"
+    "    Varyings3D in [[stage_in]],\n"
+    "    texture2d<float> tex [[texture(0)]],\n"
+    "    depth2d<float> shadow_tex [[texture(1)]],\n"
+    "    texture2d<float> normal_tex [[texture(2)]],\n"
+    "    texture2d<float> mr_tex [[texture(3)]],\n"
+    "    texture2d<float> em_tex [[texture(4)]],\n"
+    "    texture2d<float> env_tex [[texture(5)]],\n"
+    "    sampler s [[sampler(0)]],\n"
+    "    sampler s_norm [[sampler(1)]],\n"
+    "    sampler s_mr [[sampler(2)]],\n"
+    "    sampler s_em [[sampler(3)]],\n"
+    "    sampler s_env [[sampler(4)]],\n"
+    "    constant FletchEnvShadowUniforms &env [[buffer(0)]],\n"
+    "    constant FletchUniforms3D &u [[buffer(1)]],\n"
+    "    constant FletchExt3DUniforms &ext [[buffer(2)]]\n"
+    ") {\n"
+    "    return fletch_fs_3d_body(in, tex, shadow_tex, normal_tex, mr_tex, em_tex, env_tex, s, s_norm, s_mr, s_em, s_env, env, u, ext);\n"
+    "}\n"
+    "\n"
+    "fragment float4 fletch_fs_3d(\n"
+    "    Varyings3D in [[stage_in]],\n"
+    "    texture2d<float> tex [[texture(0)]],\n"
+    "    depth2d<float> shadow_tex [[texture(1)]],\n"
+    "    texture2d<float> normal_tex [[texture(2)]],\n"
+    "    texture2d<float> mr_tex [[texture(3)]],\n"
+    "    texture2d<float> em_tex [[texture(4)]],\n"
+    "    texture2d<float> env_tex [[texture(5)]],\n"
+    "    sampler s [[sampler(0)]],\n"
+    "    sampler s_norm [[sampler(1)]],\n"
+    "    sampler s_mr [[sampler(2)]],\n"
+    "    sampler s_em [[sampler(3)]],\n"
+    "    sampler s_env [[sampler(4)]],\n"
+    "    constant FletchEnvShadowUniforms &env [[buffer(0)]],\n"
+    "    constant FletchUniforms3D &u [[buffer(1)]],\n"
+    "    constant FletchExt3DUniforms &ext [[buffer(2)]]\n"
+    ") {\n"
+    "    float4 out_col = fletch_fs_3d_body(in, tex, shadow_tex, normal_tex, mr_tex, em_tex, env_tex, s, s_norm, s_mr, s_em, s_env, env, u, ext);\n"
     "    if (out_col.a <= 0.0f) discard_fragment();\n"
     "    return out_col;\n"
     "}\n"
@@ -957,7 +996,7 @@ typedef struct FletchRtSlot {
     uint32_t depth_tex_slot;
     uint32_t depth_tex_gen;
     uint8_t hdr;
-    uint8_t pad_rt0;
+    uint8_t msaaMemoryless;
     uint8_t pad_rt1;
     uint8_t pad_rt2;
     uint32_t gen;
@@ -970,6 +1009,8 @@ typedef struct FletchRtSlot {
 } FletchRtSlot;
 
 typedef struct FletchShaderSlot {
+    __strong id<MTLFunction> vs;
+    __strong id<MTLFunction> fs;
     __strong id<MTLRenderPipelineState> pso[3][4];
     __strong id<MTLRenderPipelineState> psoMsaa[4];
     __strong id<MTLRenderPipelineState> psoMsaaHdr[4];
@@ -978,6 +1019,13 @@ typedef struct FletchShaderSlot {
 } FletchShaderSlot;
 
 typedef struct FletchShader3DSlot {
+    __strong id<MTLFunction> vs;
+    __strong id<MTLFunction> vsInst;
+    __strong id<MTLFunction> vsSkinInst;
+    __strong id<MTLFunction> vsShadow;
+    __strong id<MTLFunction> vsShadowInst;
+    __strong id<MTLFunction> vsShadowSkinInst;
+    __strong id<MTLFunction> fs;
     __strong id<MTLRenderPipelineState> pso[3][5];
     __strong id<MTLRenderPipelineState> psoInst[3][5];
     __strong id<MTLRenderPipelineState> psoSkinInst[3][5];
@@ -1017,6 +1065,20 @@ static void fletch_epoch_advance(FletchEpoch *ep, uint64_t seq) {
 #define FLETCH_MTL_COMMON_IVARS \
     id<MTLDevice> device; \
     id<MTLCommandQueue> queue; \
+    MTLPixelFormat mainColorFormat; \
+    BOOL supportsMsaa4; \
+    id<MTLFunction> fnVs; \
+    id<MTLFunction> fnFs; \
+    id<MTLFunction> fnVs3d; \
+    id<MTLFunction> fnVs3dInst; \
+    id<MTLFunction> fnVs3dSkinInst; \
+    id<MTLFunction> fnFs3d; \
+    id<MTLFunction> fnFs3dOpaque; \
+    id<MTLFunction> fnVsShadow; \
+    id<MTLFunction> fnVsShadowInst; \
+    id<MTLFunction> fnVsShadowSkinInst; \
+    id<MTLFunction> fnVsSky; \
+    id<MTLFunction> fnFsSky; \
     id<MTLRenderPipelineState> pipeline2d[3][4]; \
     id<MTLRenderPipelineState> pipeline3d[3][5]; \
     id<MTLRenderPipelineState> pipeline3dInst[3][5]; \
@@ -1196,6 +1258,21 @@ static BOOL init_metal_common(FLETCH_MTL_CTX *ctx, MTLPixelFormat colorFormat) {
     NSError *err = nil;
     NSString *src = [NSString stringWithUTF8String:kFletchMetalShaderSource];
     MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+#if (defined(__IPHONE_18_0) || defined(__MAC_15_0))
+    if (@available(iOS 18.0, macOS 15.0, *)) {
+        opts.mathMode = MTLMathModeSafe;
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        opts.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+    }
+#else
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    opts.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+#endif
     id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
     if (lib == nil) {
         NSLog(@"fletch_metal: builtin MSL library compile failed: %@", err.localizedDescription);
@@ -1211,129 +1288,28 @@ static BOOL init_metal_common(FLETCH_MTL_CTX *ctx, MTLPixelFormat colorFormat) {
     id<MTLFunction> vsSky = [lib newFunctionWithName:@"fletch_vs_skybox"];
     id<MTLFunction> fs = [lib newFunctionWithName:@"fletch_fs"];
     id<MTLFunction> fs3d = [lib newFunctionWithName:@"fletch_fs_3d"];
+    id<MTLFunction> fs3dOpaque = [lib newFunctionWithName:@"fletch_fs_3d_opaque"];
     id<MTLFunction> fsSky = [lib newFunctionWithName:@"fletch_fs_skybox"];
     if (vs == nil || vs3d == nil || vs3dInst == nil || vs3dSkinInst == nil || vsShadow == nil || vsShadowInst == nil ||
-        vsShadowSkinInst == nil || vsSky == nil || fs == nil || fs3d == nil || fsSky == nil) {
+        vsShadowSkinInst == nil || vsSky == nil || fs == nil || fs3d == nil || fs3dOpaque == nil || fsSky == nil) {
+        NSLog(@"fletch_metal: builtin MSL missing required entry point");
         return NO;
     }
 
-    MTLPixelFormat fmts[3] = { colorFormat, MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA16Float };
-    for (int f = 0; f < 3; f++) {
-        for (uint32_t b = 0u; b < 5u; b++) {
-            if (b < 4u) {
-                MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
-                desc.vertexFunction = vs;
-                desc.fragmentFunction = fs;
-                desc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-                MTLRenderPipelineColorAttachmentDescriptor *att = desc.colorAttachments[0];
-                att.pixelFormat = fmts[f];
-                configure_blend(att, b);
-                ctx->pipeline2d[f][b] = [dev newRenderPipelineStateWithDescriptor:desc error:&err];
-                if (ctx->pipeline2d[f][b] == nil) return NO;
-            }
-
-            MTLRenderPipelineDescriptor *desc3d = [[MTLRenderPipelineDescriptor alloc] init];
-            desc3d.vertexFunction = vs3d;
-            desc3d.fragmentFunction = fs3d;
-            desc3d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-            MTLRenderPipelineColorAttachmentDescriptor *att3d = desc3d.colorAttachments[0];
-            att3d.pixelFormat = fmts[f];
-            configure_blend(att3d, b);
-            ctx->pipeline3d[f][b] = [dev newRenderPipelineStateWithDescriptor:desc3d error:&err];
-            if (ctx->pipeline3d[f][b] == nil) return NO;
-
-            MTLRenderPipelineDescriptor *desc3dI = [[MTLRenderPipelineDescriptor alloc] init];
-            desc3dI.vertexFunction = vs3dInst;
-            desc3dI.fragmentFunction = fs3d;
-            desc3dI.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-            MTLRenderPipelineColorAttachmentDescriptor *att3dI = desc3dI.colorAttachments[0];
-            att3dI.pixelFormat = fmts[f];
-            configure_blend(att3dI, b);
-            ctx->pipeline3dInst[f][b] = [dev newRenderPipelineStateWithDescriptor:desc3dI error:&err];
-            if (ctx->pipeline3dInst[f][b] == nil) return NO;
-
-            desc3dI.vertexFunction = vs3dSkinInst;
-            ctx->pipeline3dSkinInst[f][b] = [dev newRenderPipelineStateWithDescriptor:desc3dI error:&err];
-            if (ctx->pipeline3dSkinInst[f][b] == nil) return NO;
-        }
-        MTLRenderPipelineDescriptor *skyDesc = [[MTLRenderPipelineDescriptor alloc] init];
-        skyDesc.vertexFunction = vsSky;
-        skyDesc.fragmentFunction = fsSky;
-        skyDesc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-        skyDesc.colorAttachments[0].pixelFormat = fmts[f];
-        ctx->pipelineSkybox[f] = [dev newRenderPipelineStateWithDescriptor:skyDesc error:&err];
-        if (ctx->pipelineSkybox[f] == nil) return NO;
-    }
-
-    if ([dev supportsTextureSampleCount:4]) {
-        for (uint32_t b = 0u; b < 5u; b++) {
-            if (b < 4u) {
-                MTLRenderPipelineDescriptor *d2 = [[MTLRenderPipelineDescriptor alloc] init];
-                d2.rasterSampleCount = 4;
-                d2.vertexFunction = vs;
-                d2.fragmentFunction = fs;
-                d2.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-                d2.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
-                configure_blend(d2.colorAttachments[0], b);
-                ctx->pipeline2dMsaa[b] = [dev newRenderPipelineStateWithDescriptor:d2 error:&err];
-                d2.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
-                ctx->pipeline2dMsaaHdr[b] = [dev newRenderPipelineStateWithDescriptor:d2 error:&err];
-            }
-
-            MTLRenderPipelineDescriptor *d3 = [[MTLRenderPipelineDescriptor alloc] init];
-            d3.rasterSampleCount = 4;
-            d3.vertexFunction = vs3d;
-            d3.fragmentFunction = fs3d;
-            d3.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-            d3.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
-            configure_blend(d3.colorAttachments[0], b);
-            ctx->pipeline3dMsaa[b] = [dev newRenderPipelineStateWithDescriptor:d3 error:&err];
-            d3.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
-            ctx->pipeline3dMsaaHdr[b] = [dev newRenderPipelineStateWithDescriptor:d3 error:&err];
-
-            MTLRenderPipelineDescriptor *d3i = [[MTLRenderPipelineDescriptor alloc] init];
-            d3i.rasterSampleCount = 4;
-            d3i.vertexFunction = vs3dInst;
-            d3i.fragmentFunction = fs3d;
-            d3i.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-            d3i.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
-            configure_blend(d3i.colorAttachments[0], b);
-            ctx->pipeline3dInstMsaa[b] = [dev newRenderPipelineStateWithDescriptor:d3i error:&err];
-            d3i.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
-            ctx->pipeline3dInstMsaaHdr[b] = [dev newRenderPipelineStateWithDescriptor:d3i error:&err];
-
-            d3i.vertexFunction = vs3dSkinInst;
-            d3i.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
-            ctx->pipeline3dSkinInstMsaa[b] = [dev newRenderPipelineStateWithDescriptor:d3i error:&err];
-            d3i.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
-            ctx->pipeline3dSkinInstMsaaHdr[b] = [dev newRenderPipelineStateWithDescriptor:d3i error:&err];
-        }
-        MTLRenderPipelineDescriptor *ds = [[MTLRenderPipelineDescriptor alloc] init];
-        ds.rasterSampleCount = 4;
-        ds.vertexFunction = vsSky;
-        ds.fragmentFunction = fsSky;
-        ds.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-        ds.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
-        ctx->pipelineSkyboxMsaa = [dev newRenderPipelineStateWithDescriptor:ds error:&err];
-        ds.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
-        ctx->pipelineSkyboxMsaaHdr = [dev newRenderPipelineStateWithDescriptor:ds error:&err];
-    }
-
-    MTLRenderPipelineDescriptor *shd = [[MTLRenderPipelineDescriptor alloc] init];
-    shd.vertexFunction = vsShadow;
-    shd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-    ctx->pipelineShadow = [dev newRenderPipelineStateWithDescriptor:shd error:&err];
-    if (ctx->pipelineShadow == nil) return NO;
-
-    MTLRenderPipelineDescriptor *shdi = [[MTLRenderPipelineDescriptor alloc] init];
-    shdi.vertexFunction = vsShadowInst;
-    shdi.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-    ctx->pipelineShadowInst = [dev newRenderPipelineStateWithDescriptor:shdi error:&err];
-    if (ctx->pipelineShadowInst == nil) return NO;
-
-    shdi.vertexFunction = vsShadowSkinInst;
-    ctx->pipelineShadowSkinInst = [dev newRenderPipelineStateWithDescriptor:shdi error:&err];
-    if (ctx->pipelineShadowSkinInst == nil) return NO;
+    ctx->mainColorFormat = colorFormat;
+    ctx->supportsMsaa4 = [dev supportsTextureSampleCount:4];
+    ctx->fnVs = vs;
+    ctx->fnFs = fs;
+    ctx->fnVs3d = vs3d;
+    ctx->fnVs3dInst = vs3dInst;
+    ctx->fnVs3dSkinInst = vs3dSkinInst;
+    ctx->fnFs3d = fs3d;
+    ctx->fnFs3dOpaque = fs3dOpaque;
+    ctx->fnVsShadow = vsShadow;
+    ctx->fnVsShadowInst = vsShadowInst;
+    ctx->fnVsShadowSkinInst = vsShadowSkinInst;
+    ctx->fnVsSky = vsSky;
+    ctx->fnFsSky = fsSky;
 
     const NSUInteger anisoVals[5] = { 1u, 2u, 4u, 8u, 16u };
     for (uint32_t fi = 0u; fi < 3u; fi++) {
@@ -1721,6 +1697,48 @@ static void end_active_encoder(FLETCH_MTL_CTX *ctx) {
     ctx->activeEncIsShadow = NO;
 }
 
+static void configure_msaa_resolve_pass(
+    FLETCH_MTL_CTX *ctx,
+    MTLRenderPassDescriptor *rp,
+    BOOL clearColor,
+    BOOL clearDepth
+) {
+    if (ctx->rtDepth > 0) {
+        int32_t rti = ctx->rtStack[ctx->rtDepth - 1];
+        if (rti >= 0 && (size_t)rti < ctx->rtLen && ctx->rtSlots[rti].alive) {
+            FletchRtSlot *rt = &ctx->rtSlots[rti];
+            if (rt->msaaSamples > 1u && rt->msaaColorTex != nil) {
+                id<MTLTexture> resolveTex = ((size_t)rt->tex_slot < ctx->texLen &&
+                                             ctx->texSlots[rt->tex_slot].alive &&
+                                             ctx->texSlots[rt->tex_slot].gen == rt->tex_gen)
+                                                ? ctx->texSlots[rt->tex_slot].tex
+                                                : nil;
+                rp.colorAttachments[0].resolveTexture = resolveTex;
+                if (rt->msaaDepthTex != nil && rt->depthTex != nil) {
+                    rp.depthAttachment.resolveTexture = rt->depthTex;
+                    rp.depthAttachment.depthResolveFilter = MTLMultisampleDepthResolveFilterSample0;
+                }
+                if (rt->msaaMemoryless) {
+                    rp.colorAttachments[0].loadAction = clearColor ? MTLLoadActionClear : MTLLoadActionDontCare;
+                    rp.colorAttachments[0].storeAction = (resolveTex != nil) ? MTLStoreActionMultisampleResolve : MTLStoreActionDontCare;
+                    rp.depthAttachment.loadAction = clearDepth ? MTLLoadActionClear : MTLLoadActionDontCare;
+                    rp.depthAttachment.storeAction = (rt->depthTex != nil) ? MTLStoreActionMultisampleResolve : MTLStoreActionDontCare;
+                } else {
+                    rp.colorAttachments[0].loadAction = clearColor ? MTLLoadActionClear : MTLLoadActionLoad;
+                    rp.colorAttachments[0].storeAction = (resolveTex != nil) ? MTLStoreActionStoreAndMultisampleResolve : MTLStoreActionStore;
+                    rp.depthAttachment.loadAction = clearDepth ? MTLLoadActionClear : MTLLoadActionLoad;
+                    rp.depthAttachment.storeAction = (rt->depthTex != nil) ? MTLStoreActionStoreAndMultisampleResolve : MTLStoreActionStore;
+                }
+                return;
+            }
+        }
+    }
+    rp.colorAttachments[0].loadAction = clearColor ? MTLLoadActionClear : MTLLoadActionLoad;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rp.depthAttachment.loadAction = clearDepth ? MTLLoadActionClear : MTLLoadActionLoad;
+    rp.depthAttachment.storeAction = MTLStoreActionStore;
+}
+
 static id<MTLRenderCommandEncoder> acquire_render_encoder(
     FLETCH_MTL_CTX *ctx,
     id<MTLTexture> target,
@@ -1752,13 +1770,10 @@ static id<MTLRenderCommandEncoder> acquire_render_encoder(
         rp.depthAttachment.clearDepth = 1.0;
     } else {
         rp.colorAttachments[0].texture = target;
-        rp.colorAttachments[0].loadAction = active_pending_clear(ctx) ? MTLLoadActionClear : MTLLoadActionLoad;
-        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
         rp.colorAttachments[0].clearColor = active_clear_color(ctx);
         rp.depthAttachment.texture = depth;
-        rp.depthAttachment.loadAction = active_pending_depth_clear(ctx) ? MTLLoadActionClear : MTLLoadActionLoad;
-        rp.depthAttachment.storeAction = MTLStoreActionStore;
         rp.depthAttachment.clearDepth = 1.0;
+        configure_msaa_resolve_pass(ctx, rp, active_pending_clear(ctx), active_pending_depth_clear(ctx));
     }
     id<MTLRenderCommandEncoder> enc = [ctx->currentCmdBuf renderCommandEncoderWithDescriptor:rp];
     if (enc == nil) {
@@ -1795,13 +1810,10 @@ static BOOL encode_empty_clear(FLETCH_MTL_CTX *ctx) {
     }
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture = target;
-    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
-    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     rp.colorAttachments[0].clearColor = active_clear_color(ctx);
     rp.depthAttachment.texture = depth;
-    rp.depthAttachment.loadAction = MTLLoadActionClear;
-    rp.depthAttachment.storeAction = MTLStoreActionStore;
     rp.depthAttachment.clearDepth = 1.0;
+    configure_msaa_resolve_pass(ctx, rp, YES, YES);
     id<MTLRenderCommandEncoder> enc = [ctx->currentCmdBuf renderCommandEncoderWithDescriptor:rp];
     if (enc == nil) {
         if (createdBuf) {
@@ -1831,6 +1843,166 @@ static void sync_gpu_before_tex_mutate(FLETCH_MTL_CTX *ctx) {
     }
     fletch_epoch_advance(ctx->epochObj, ctx->frameSeq);
     ctx->frameSeq += 1u;
+}
+
+static MTLPixelFormat fletch_mtl_format_for_idx(FLETCH_MTL_CTX *ctx, uint32_t fi) {
+    if (fi == 1u) return MTLPixelFormatRGBA8Unorm;
+    if (fi == 2u) return MTLPixelFormatRGBA16Float;
+    return ctx->mainColorFormat;
+}
+
+static id<MTLRenderPipelineState> build_render_pso(
+    FLETCH_MTL_CTX *ctx,
+    id<MTLFunction> vsFn,
+    id<MTLFunction> fsFn,
+    MTLPixelFormat colorFmt,
+    uint32_t blendMode,
+    uint32_t sampleCount,
+    BOOL hasBlend,
+    const char *label
+) {
+    if (vsFn == nil) return nil;
+    MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
+    desc.vertexFunction = vsFn;
+    desc.fragmentFunction = fsFn;
+    desc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    if (sampleCount > 1u) {
+        desc.rasterSampleCount = sampleCount;
+    }
+    if (colorFmt != MTLPixelFormatInvalid) {
+        MTLRenderPipelineColorAttachmentDescriptor *att = desc.colorAttachments[0];
+        att.pixelFormat = colorFmt;
+        if (hasBlend) {
+            configure_blend(att, blendMode);
+        }
+    }
+    NSError *err = nil;
+    id<MTLRenderPipelineState> pso = [ctx->device newRenderPipelineStateWithDescriptor:desc error:&err];
+    if (pso == nil) {
+        NSLog(@"fletch_metal: %s PSO failed: %@", label, err.localizedDescription);
+    }
+    return pso;
+}
+
+static id<MTLRenderPipelineState> get_builtin_2d_pso(FLETCH_MTL_CTX *ctx, uint32_t fi, uint32_t bi, uint32_t msaa, BOOL useHdr) {
+    if (bi >= 4u) bi = 0u;
+    if (msaa > 1u && ctx->supportsMsaa4) {
+        __strong id<MTLRenderPipelineState> *slot = useHdr ? &ctx->pipeline2dMsaaHdr[bi] : &ctx->pipeline2dMsaa[bi];
+        if (*slot == nil) {
+            MTLPixelFormat fmt = useHdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
+            *slot = build_render_pso(ctx, ctx->fnVs, ctx->fnFs, fmt, bi, 4u, YES, "builtin2d_msaa");
+        }
+        if (*slot != nil) return *slot;
+    }
+    if (fi > 2u) fi = 0u;
+    if (ctx->pipeline2d[fi][bi] == nil) {
+        ctx->pipeline2d[fi][bi] = build_render_pso(ctx, ctx->fnVs, ctx->fnFs, fletch_mtl_format_for_idx(ctx, fi), bi, 1u, YES, "builtin2d");
+    }
+    return ctx->pipeline2d[fi][bi];
+}
+
+static id<MTLRenderPipelineState> get_builtin_3d_pso(FLETCH_MTL_CTX *ctx, uint32_t kind, uint32_t fi, uint32_t bi, uint32_t msaa, BOOL useHdr) {
+    if (bi >= 5u) bi = 0u;
+    id<MTLFunction> vsFn = (kind == 2u) ? ctx->fnVs3dSkinInst : ((kind == 1u) ? ctx->fnVs3dInst : ctx->fnVs3d);
+    id<MTLFunction> fsFn = (bi == 4u) ? ctx->fnFs3dOpaque : ctx->fnFs3d;
+    if (msaa > 1u && ctx->supportsMsaa4) {
+        __strong id<MTLRenderPipelineState> *slot =
+            (kind == 2u) ? (useHdr ? &ctx->pipeline3dSkinInstMsaaHdr[bi] : &ctx->pipeline3dSkinInstMsaa[bi]) :
+            (kind == 1u) ? (useHdr ? &ctx->pipeline3dInstMsaaHdr[bi] : &ctx->pipeline3dInstMsaa[bi]) :
+                           (useHdr ? &ctx->pipeline3dMsaaHdr[bi] : &ctx->pipeline3dMsaa[bi]);
+        if (*slot == nil) {
+            MTLPixelFormat fmt = useHdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
+            *slot = build_render_pso(ctx, vsFn, fsFn, fmt, bi, 4u, YES, "builtin3d_msaa");
+        }
+        if (*slot != nil) return *slot;
+    }
+    if (fi > 2u) fi = 0u;
+    __strong id<MTLRenderPipelineState> *slot =
+        (kind == 2u) ? &ctx->pipeline3dSkinInst[fi][bi] :
+        (kind == 1u) ? &ctx->pipeline3dInst[fi][bi] :
+                       &ctx->pipeline3d[fi][bi];
+    if (*slot == nil) {
+        *slot = build_render_pso(ctx, vsFn, fsFn, fletch_mtl_format_for_idx(ctx, fi), bi, 1u, YES, "builtin3d");
+    }
+    return *slot;
+}
+
+static id<MTLRenderPipelineState> get_builtin_shadow_pso(FLETCH_MTL_CTX *ctx, uint32_t kind) {
+    __strong id<MTLRenderPipelineState> *slot = (kind == 2u) ? &ctx->pipelineShadowSkinInst : ((kind == 1u) ? &ctx->pipelineShadowInst : &ctx->pipelineShadow);
+    if (*slot == nil) {
+        id<MTLFunction> vsFn = (kind == 2u) ? ctx->fnVsShadowSkinInst : ((kind == 1u) ? ctx->fnVsShadowInst : ctx->fnVsShadow);
+        *slot = build_render_pso(ctx, vsFn, nil, MTLPixelFormatInvalid, 0u, 1u, NO, "builtin_shadow");
+    }
+    return *slot;
+}
+
+static id<MTLRenderPipelineState> get_builtin_skybox_pso(FLETCH_MTL_CTX *ctx, uint32_t fi, uint32_t msaa, BOOL useHdr) {
+    if (msaa > 1u && ctx->supportsMsaa4) {
+        __strong id<MTLRenderPipelineState> *slot = useHdr ? &ctx->pipelineSkyboxMsaaHdr : &ctx->pipelineSkyboxMsaa;
+        if (*slot == nil) {
+            MTLPixelFormat fmt = useHdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
+            *slot = build_render_pso(ctx, ctx->fnVsSky, ctx->fnFsSky, fmt, 0u, 4u, NO, "builtin_skybox_msaa");
+        }
+        if (*slot != nil) return *slot;
+    }
+    if (fi > 2u) fi = 0u;
+    if (ctx->pipelineSkybox[fi] == nil) {
+        ctx->pipelineSkybox[fi] = build_render_pso(ctx, ctx->fnVsSky, ctx->fnFsSky, fletch_mtl_format_for_idx(ctx, fi), 0u, 1u, NO, "builtin_skybox");
+    }
+    return ctx->pipelineSkybox[fi];
+}
+
+static id<MTLRenderPipelineState> get_shader2d_pso(FLETCH_MTL_CTX *ctx, FletchShaderSlot *ss, uint32_t fi, uint32_t bi, uint32_t msaa, BOOL useHdr) {
+    if (bi >= 4u) bi = 0u;
+    if (msaa > 1u && ctx->supportsMsaa4) {
+        __strong id<MTLRenderPipelineState> *slot = useHdr ? &ss->psoMsaaHdr[bi] : &ss->psoMsaa[bi];
+        if (*slot == nil) {
+            MTLPixelFormat fmt = useHdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
+            *slot = build_render_pso(ctx, ss->vs, ss->fs, fmt, bi, 4u, YES, "shader2d_msaa");
+        }
+        if (*slot != nil) return *slot;
+    }
+    if (fi > 2u) fi = 0u;
+    if (ss->pso[fi][bi] == nil) {
+        ss->pso[fi][bi] = build_render_pso(ctx, ss->vs, ss->fs, fletch_mtl_format_for_idx(ctx, fi), bi, 1u, YES, "shader2d");
+    }
+    return ss->pso[fi][bi];
+}
+
+static id<MTLRenderPipelineState> get_shader3d_pso(FLETCH_MTL_CTX *ctx, FletchShader3DSlot *cs, uint32_t kind, uint32_t fi, uint32_t bi, uint32_t msaa, BOOL useHdr) {
+    if (bi >= 5u) bi = 0u;
+    id<MTLFunction> vsFn = (kind == 2u) ? cs->vsSkinInst : ((kind == 1u) ? cs->vsInst : cs->vs);
+    if (vsFn == nil) return nil;
+    if (msaa > 1u && ctx->supportsMsaa4) {
+        __strong id<MTLRenderPipelineState> *slot =
+            (kind == 2u) ? (useHdr ? &cs->psoSkinInstMsaaHdr[bi] : &cs->psoSkinInstMsaa[bi]) :
+            (kind == 1u) ? (useHdr ? &cs->psoInstMsaaHdr[bi] : &cs->psoInstMsaa[bi]) :
+                           (useHdr ? &cs->psoMsaaHdr[bi] : &cs->psoMsaa[bi]);
+        if (*slot == nil) {
+            MTLPixelFormat fmt = useHdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
+            *slot = build_render_pso(ctx, vsFn, cs->fs, fmt, bi, 4u, YES, "shader3d_msaa");
+        }
+        if (*slot != nil) return *slot;
+    }
+    if (fi > 2u) fi = 0u;
+    __strong id<MTLRenderPipelineState> *slot =
+        (kind == 2u) ? &cs->psoSkinInst[fi][bi] :
+        (kind == 1u) ? &cs->psoInst[fi][bi] :
+                       &cs->pso[fi][bi];
+    if (*slot == nil) {
+        *slot = build_render_pso(ctx, vsFn, cs->fs, fletch_mtl_format_for_idx(ctx, fi), bi, 1u, YES, "shader3d");
+    }
+    return *slot;
+}
+
+static id<MTLRenderPipelineState> get_shader3d_shadow_pso(FLETCH_MTL_CTX *ctx, FletchShader3DSlot *cs, uint32_t kind) {
+    id<MTLFunction> vsFn = (kind == 2u) ? cs->vsShadowSkinInst : ((kind == 1u) ? cs->vsShadowInst : cs->vsShadow);
+    if (vsFn == nil) return nil;
+    __strong id<MTLRenderPipelineState> *slot = (kind == 2u) ? &cs->psoShadowSkinInst : ((kind == 1u) ? &cs->psoShadowInst : &cs->psoShadow);
+    if (*slot == nil) {
+        *slot = build_render_pso(ctx, vsFn, nil, MTLPixelFormatInvalid, 0u, 1u, NO, "shader3d_shadow");
+    }
+    return *slot;
 }
 
 static uint64_t mac_tex_create_impl(
@@ -2285,8 +2457,7 @@ uint64_t FLETCH_MTL_FN(rt_create_ex)(uint64_t handle, uint32_t w, uint32_t h, ui
         FLETCH_MTL_CTX *ctx = (__bridge FLETCH_MTL_CTX *)(void *)(uintptr_t)handle;
         BOOL useHdr = (hdr != 0);
         MTLPixelFormat colorFmt = useHdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
-        id<MTLRenderPipelineState> msaaProbe = useHdr ? ctx->pipeline2dMsaaHdr[0] : ctx->pipeline2dMsaa[0];
-        uint32_t msaa = (samples >= 2u && [ctx->device supportsTextureSampleCount:4] && msaaProbe != nil) ? 4u : 1u;
+        uint32_t msaa = (samples >= 2u && ctx->supportsMsaa4) ? 4u : 1u;
         MTLTextureDescriptor *td =
             [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:colorFmt
                                                              width:w
@@ -2309,7 +2480,11 @@ uint64_t FLETCH_MTL_FN(rt_create_ex)(uint64_t handle, uint32_t w, uint32_t h, ui
 
         id<MTLTexture> msaaColor = nil;
         id<MTLTexture> msaaDepth = nil;
+        BOOL useMemoryless = NO;
         if (msaa > 1u) {
+            if (@available(macOS 11.0, iOS 13.0, *)) {
+                useMemoryless = [ctx->device supportsFamily:MTLGPUFamilyApple1];
+            }
             MTLTextureDescriptor *mc =
                 [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:colorFmt
                                                                  width:w
@@ -2317,7 +2492,7 @@ uint64_t FLETCH_MTL_FN(rt_create_ex)(uint64_t handle, uint32_t w, uint32_t h, ui
                                                              mipmapped:NO];
             mc.textureType = MTLTextureType2DMultisample;
             mc.sampleCount = msaa;
-            mc.storageMode = MTLStorageModePrivate;
+            mc.storageMode = useMemoryless ? MTLStorageModeMemoryless : MTLStorageModePrivate;
             mc.usage = MTLTextureUsageRenderTarget;
             msaaColor = [ctx->device newTextureWithDescriptor:mc];
 
@@ -2328,11 +2503,12 @@ uint64_t FLETCH_MTL_FN(rt_create_ex)(uint64_t handle, uint32_t w, uint32_t h, ui
                                                              mipmapped:NO];
             md.textureType = MTLTextureType2DMultisample;
             md.sampleCount = msaa;
-            md.storageMode = MTLStorageModePrivate;
+            md.storageMode = useMemoryless ? MTLStorageModeMemoryless : MTLStorageModePrivate;
             md.usage = MTLTextureUsageRenderTarget;
             msaaDepth = [ctx->device newTextureWithDescriptor:md];
             if (msaaColor == nil || msaaDepth == nil) {
                 msaa = 1u;
+                useMemoryless = NO;
                 msaaColor = nil;
                 msaaDepth = nil;
             }
@@ -2394,6 +2570,7 @@ uint64_t FLETCH_MTL_FN(rt_create_ex)(uint64_t handle, uint32_t w, uint32_t h, ui
         ctx->rtSlots[rtSlot].depth_tex_slot = ds;
         ctx->rtSlots[rtSlot].depth_tex_gen = dg;
         ctx->rtSlots[rtSlot].hdr = useHdr ? 1u : 0u;
+        ctx->rtSlots[rtSlot].msaaMemoryless = (msaa > 1u && useMemoryless) ? 1u : 0u;
         ctx->rtSlots[rtSlot].gen = rtGen;
         ctx->rtSlots[rtSlot].alive = 1u;
         ctx->rtSlots[rtSlot].width = w;
@@ -2478,13 +2655,16 @@ int32_t FLETCH_MTL_FN(rt_destroy)(uint64_t handle, uint32_t rt_slot, uint32_t rt
     @autoreleasepool {
         FLETCH_MTL_CTX *ctx = (__bridge FLETCH_MTL_CTX *)(void *)(uintptr_t)handle;
         if ((size_t)rt_slot >= ctx->rtLen) return 0;
-        end_active_encoder(ctx);
         FletchRtSlot *rt = &ctx->rtSlots[rt_slot];
         if (!rt->alive || rt->gen != rt_gen) return 0;
         for (int32_t si = 0; si < ctx->rtDepth; si++) {
             if (ctx->rtStack[si] == (int32_t)rt_slot) return 0;
         }
-        sync_gpu_before_tex_mutate(ctx);
+        id<MTLTexture> rtColorTex = ((size_t)rt->tex_slot < ctx->texLen) ? ctx->texSlots[rt->tex_slot].tex : nil;
+        if (ctx->activeEncColor == rtColorTex || ctx->activeEncColor == rt->msaaColorTex ||
+            ctx->activeEncDepth == rt->depthTex || ctx->activeEncDepth == rt->msaaDepthTex) {
+            end_active_encoder(ctx);
+        }
         (void)tex_destroy_internal(handle, rt->tex_slot, rt->tex_gen, 1);
         if (rt->depth_tex_gen != 0u) {
             (void)tex_destroy_internal(handle, rt->depth_tex_slot, rt->depth_tex_gen, 1);
@@ -2492,6 +2672,7 @@ int32_t FLETCH_MTL_FN(rt_destroy)(uint64_t handle, uint32_t rt_slot, uint32_t rt
         rt->depth_tex_slot = 0u;
         rt->depth_tex_gen = 0u;
         rt->hdr = 0u;
+        rt->msaaMemoryless = 0u;
         rt->depthTex = nil;
         rt->msaaColorTex = nil;
         rt->msaaDepthTex = nil;
@@ -2558,56 +2739,6 @@ int32_t FLETCH_MTL_FN(rt_end)(uint64_t handle) {
                 ctx->rtSlots[rti].pendingClear = NO;
                 ctx->rtSlots[rti].pendingDepthClear = NO;
             }
-            ctx->rtDepth -= 1;
-            return 0;
-        }
-    }
-    int32_t rti = ctx->rtStack[ctx->rtDepth - 1];
-    if (rti >= 0 && (size_t)rti < ctx->rtLen && ctx->rtSlots[rti].alive &&
-        ctx->rtSlots[rti].msaaSamples > 1u && ctx->rtSlots[rti].msaaColorTex != nil) {
-        BOOL okResolve = YES;
-        @autoreleasepool {
-            FletchRtSlot *rt = &ctx->rtSlots[rti];
-            id<MTLTexture> resolveTex = ((size_t)rt->tex_slot < ctx->texLen &&
-                                         ctx->texSlots[rt->tex_slot].alive &&
-                                         ctx->texSlots[rt->tex_slot].gen == rt->tex_gen)
-                                            ? ctx->texSlots[rt->tex_slot].tex
-                                            : nil;
-            if (resolveTex != nil) {
-                BOOL createdResolveBuf = NO;
-                if (ctx->currentCmdBuf == nil) {
-                    ctx->currentCmdBuf = [ctx->queue commandBuffer];
-                    createdResolveBuf = (ctx->currentCmdBuf != nil);
-                }
-                if (ctx->currentCmdBuf == nil) {
-                    okResolve = NO;
-                } else {
-                    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-                    rp.colorAttachments[0].texture = rt->msaaColorTex;
-                    rp.colorAttachments[0].resolveTexture = resolveTex;
-                    rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
-                    rp.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
-                    if (rt->msaaDepthTex != nil && rt->depthTex != nil) {
-                        rp.depthAttachment.texture = rt->msaaDepthTex;
-                        rp.depthAttachment.resolveTexture = rt->depthTex;
-                        rp.depthAttachment.depthResolveFilter = MTLMultisampleDepthResolveFilterSample0;
-                        rp.depthAttachment.loadAction = MTLLoadActionLoad;
-                        rp.depthAttachment.storeAction = MTLStoreActionMultisampleResolve;
-                    }
-                    id<MTLRenderCommandEncoder> enc = [ctx->currentCmdBuf renderCommandEncoderWithDescriptor:rp];
-                    if (enc == nil) {
-                        if (createdResolveBuf) {
-                            ctx->currentCmdBuf = nil;
-                        }
-                        okResolve = NO;
-                    } else {
-                        [enc endEncoding];
-                        ctx->frameEncoderCount += 1u;
-                    }
-                }
-            }
-        }
-        if (!okResolve) {
             ctx->rtDepth -= 1;
             return 0;
         }
@@ -2684,43 +2815,9 @@ uint64_t FLETCH_MTL_FN(shader_create)(uint64_t handle, const uint8_t *msl_src, s
         }
         id<MTLFunction> vs = [lib newFunctionWithName:@"shader_vs"];
         id<MTLFunction> fs = [lib newFunctionWithName:@"shader_fs"];
-        if (vs == nil || fs == nil) return 0u;
-
-        MTLPixelFormat mainFmt = ctx->offscreen ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatBGRA8Unorm;
-        MTLPixelFormat fmts[3] = { mainFmt, MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA16Float };
-        id<MTLRenderPipelineState> psos[3][4];
-        for (int f = 0; f < 3; f++) {
-            for (uint32_t b = 0u; b < 4u; b++) {
-                MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
-                desc.vertexFunction = vs;
-                desc.fragmentFunction = fs;
-                desc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-                MTLRenderPipelineColorAttachmentDescriptor *att = desc.colorAttachments[0];
-                att.pixelFormat = fmts[f];
-                configure_blend(att, b);
-                psos[f][b] = [ctx->device newRenderPipelineStateWithDescriptor:desc error:&err];
-                if (psos[f][b] == nil) {
-                    NSLog(@"fletch_metal: shader_create PSO failed: %@", err.localizedDescription);
-                    return 0u;
-                }
-            }
-        }
-        id<MTLRenderPipelineState> psosMsaa[4] = { nil, nil, nil, nil };
-        id<MTLRenderPipelineState> psosMsaaHdr[4] = { nil, nil, nil, nil };
-        if ([ctx->device supportsTextureSampleCount:4]) {
-            for (uint32_t b = 0u; b < 4u; b++) {
-                MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
-                desc.vertexFunction = vs;
-                desc.fragmentFunction = fs;
-                desc.rasterSampleCount = 4u;
-                desc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-                MTLRenderPipelineColorAttachmentDescriptor *att = desc.colorAttachments[0];
-                att.pixelFormat = MTLPixelFormatRGBA8Unorm;
-                configure_blend(att, b);
-                psosMsaa[b] = [ctx->device newRenderPipelineStateWithDescriptor:desc error:&err];
-                att.pixelFormat = MTLPixelFormatRGBA16Float;
-                psosMsaaHdr[b] = [ctx->device newRenderPipelineStateWithDescriptor:desc error:&err];
-            }
+        if (vs == nil || fs == nil) {
+            NSLog(@"fletch_metal: shader_create missing shader_vs/shader_fs");
+            return 0u;
         }
         uint32_t slot = 0u;
         uint32_t gen = 1u;
@@ -2735,6 +2832,8 @@ uint64_t FLETCH_MTL_FN(shader_create)(uint64_t handle, const uint8_t *msl_src, s
                 if (next == NULL) return 0u;
                 for (size_t i = 0; i < ctx->shaderCap; i++) {
                     next[i] = ctx->shaderSlots[i];
+                    ctx->shaderSlots[i].vs = nil;
+                    ctx->shaderSlots[i].fs = nil;
                     for (int f = 0; f < 3; f++) {
                         for (int b = 0; b < 4; b++) ctx->shaderSlots[i].pso[f][b] = nil;
                     }
@@ -2751,14 +2850,16 @@ uint64_t FLETCH_MTL_FN(shader_create)(uint64_t handle, const uint8_t *msl_src, s
             ctx->shaderLen += 1u;
             gen = 1u;
         }
+        ctx->shaderSlots[slot].vs = vs;
+        ctx->shaderSlots[slot].fs = fs;
         for (int f = 0; f < 3; f++) {
             for (int b = 0; b < 4; b++) {
-                ctx->shaderSlots[slot].pso[f][b] = psos[f][b];
+                ctx->shaderSlots[slot].pso[f][b] = nil;
             }
         }
         for (int b = 0; b < 4; b++) {
-            ctx->shaderSlots[slot].psoMsaa[b] = psosMsaa[b];
-            ctx->shaderSlots[slot].psoMsaaHdr[b] = psosMsaaHdr[b];
+            ctx->shaderSlots[slot].psoMsaa[b] = nil;
+            ctx->shaderSlots[slot].psoMsaaHdr[b] = nil;
         }
         ctx->shaderSlots[slot].gen = gen;
         ctx->shaderSlots[slot].alive = 1u;
@@ -2774,7 +2875,8 @@ int32_t FLETCH_MTL_FN(shader_destroy)(uint64_t handle, uint32_t slot, uint32_t g
         if ((size_t)slot >= ctx->shaderLen) return 0;
         FletchShaderSlot *ss = &ctx->shaderSlots[slot];
         if (!ss->alive || ss->gen != gen) return 0;
-        sync_gpu_before_tex_mutate(ctx);
+        ss->vs = nil;
+        ss->fs = nil;
         for (int f = 0; f < 3; f++) {
             for (int b = 0; b < 4; b++) ss->pso[f][b] = nil;
         }
@@ -2855,8 +2957,8 @@ int32_t FLETCH_MTL_FN(shader_draw_tex_depth)(
         uint32_t fi = active_format_index(ctx);
         uint32_t bi = ctx->blendMode & 3u;
         uint32_t msaa = active_msaa_samples(ctx);
-        id<MTLRenderPipelineState> msaaSh = active_is_hdr(ctx) ? ss->psoMsaaHdr[bi] : ss->psoMsaa[bi];
-        id<MTLRenderPipelineState> shPso = (msaa > 1u && msaaSh != nil) ? msaaSh : ss->pso[fi][bi];
+        id<MTLRenderPipelineState> shPso = get_shader2d_pso(ctx, ss, fi, bi, msaa, active_is_hdr(ctx));
+        if (shPso == nil) return 0;
         [enc setRenderPipelineState:shPso];
         [enc setDepthStencilState:ctx->depthState2d];
         [enc setCullMode:MTLCullModeNone];
@@ -3001,7 +3103,9 @@ static int32_t tex_destroy_internal(uint64_t handle, uint32_t slot, uint32_t gen
         if (!s->alive || s->gen != gen || (!allow_rt_owned && s->rt_owned)) {
             return 0;
         }
-        end_active_encoder(ctx);
+        if (ctx->activeEncColor == s->tex || ctx->activeEncDepth == s->tex) {
+            end_active_encoder(ctx);
+        }
         if (ctx->envMapSlot == slot && ctx->envMapGen == gen) {
             ctx->envMapSlot = 0u;
             ctx->envMapGen = 0u;
@@ -3497,8 +3601,8 @@ int32_t FLETCH_MTL_FN(flush_2d)(uint64_t handle) {
         uint32_t fi = active_format_index(ctx);
         uint32_t bi = ctx->blendMode & 3u;
         uint32_t msaa = active_msaa_samples(ctx);
-        id<MTLRenderPipelineState> p2dMsaa = active_is_hdr(ctx) ? ctx->pipeline2dMsaaHdr[bi] : ctx->pipeline2dMsaa[bi];
-        id<MTLRenderPipelineState> p2d = (msaa > 1u && p2dMsaa != nil) ? p2dMsaa : ctx->pipeline2d[fi][bi];
+        id<MTLRenderPipelineState> p2d = get_builtin_2d_pso(ctx, fi, bi, msaa, active_is_hdr(ctx));
+        if (p2d == nil) return 0;
         [enc setRenderPipelineState:p2d];
         [enc setDepthStencilState:ctx->depthState2d];
         [enc setCullMode:MTLCullModeNone];
@@ -3598,8 +3702,8 @@ int32_t FLETCH_MTL_FN(submit_batch)(
         uint32_t fi = active_format_index(ctx);
         uint32_t bi = ctx->blendMode & 3u;
         uint32_t msaa = active_msaa_samples(ctx);
-        id<MTLRenderPipelineState> p2dMsaa = active_is_hdr(ctx) ? ctx->pipeline2dMsaaHdr[bi] : ctx->pipeline2dMsaa[bi];
-        id<MTLRenderPipelineState> p2d = (msaa > 1u && p2dMsaa != nil) ? p2dMsaa : ctx->pipeline2d[fi][bi];
+        id<MTLRenderPipelineState> p2d = get_builtin_2d_pso(ctx, fi, bi, msaa, active_is_hdr(ctx));
+        if (p2d == nil) return 0;
         [enc setRenderPipelineState:p2d];
         [enc setDepthStencilState:ctx->depthState2d];
         [enc setCullMode:MTLCullModeNone];
@@ -3775,86 +3879,9 @@ uint64_t FLETCH_MTL_FN(shader3d_create)(uint64_t handle, const uint8_t *msl_src,
         id<MTLFunction> vsShI = [lib newFunctionWithName:@"fletch_vs_c3d_shadow_inst"];
         id<MTLFunction> vsShSkinI = [lib newFunctionWithName:@"f3d_vs_shadow_skin_inst"];
         id<MTLFunction> fs = [lib newFunctionWithName:@"fletch_fs_c3d"];
-        if (vs == nil || vsi == nil || fs == nil) return 0u;
-        id<MTLRenderPipelineState> psoSh = nil;
-        id<MTLRenderPipelineState> psoShI = nil;
-        id<MTLRenderPipelineState> psoShSkinI = nil;
-        if (vsSh != nil) {
-            MTLRenderPipelineDescriptor *sd = [[MTLRenderPipelineDescriptor alloc] init];
-            sd.vertexFunction = vsSh;
-            sd.fragmentFunction = nil;
-            sd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-            psoSh = [ctx->device newRenderPipelineStateWithDescriptor:sd error:&err];
-            if (vsShI != nil) {
-                sd.vertexFunction = vsShI;
-                psoShI = [ctx->device newRenderPipelineStateWithDescriptor:sd error:&err];
-            }
-            if (vsShSkinI != nil) {
-                sd.vertexFunction = vsShSkinI;
-                psoShSkinI = [ctx->device newRenderPipelineStateWithDescriptor:sd error:&err];
-            }
-        }
-        MTLPixelFormat mainFmt = ctx->offscreen ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatBGRA8Unorm;
-        MTLPixelFormat fmts[3] = { mainFmt, MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA16Float };
-        id<MTLRenderPipelineState> psos[3][5];
-        id<MTLRenderPipelineState> psoInsts[3][5];
-        id<MTLRenderPipelineState> psoSkinInsts[3][5];
-        for (int f = 0; f < 3; f++) {
-            for (uint32_t b = 0u; b < 5u; b++) {
-                MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
-                d.vertexFunction = vs; d.fragmentFunction = fs;
-                d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-                d.colorAttachments[0].pixelFormat = fmts[f];
-                configure_blend(d.colorAttachments[0], b);
-                psos[f][b] = [ctx->device newRenderPipelineStateWithDescriptor:d error:&err];
-                if (psos[f][b] == nil) {
-                    NSLog(@"fletch_metal: shader3d_create PSO failed: %@", err.localizedDescription);
-                    return 0u;
-                }
-                d.vertexFunction = vsi;
-                psoInsts[f][b] = [ctx->device newRenderPipelineStateWithDescriptor:d error:&err];
-                if (psoInsts[f][b] == nil) {
-                    NSLog(@"fletch_metal: shader3d_create inst PSO failed: %@", err.localizedDescription);
-                    return 0u;
-                }
-                if (vsSkinI != nil) {
-                    d.vertexFunction = vsSkinI;
-                    psoSkinInsts[f][b] = [ctx->device newRenderPipelineStateWithDescriptor:d error:&err];
-                } else {
-                    psoSkinInsts[f][b] = nil;
-                }
-            }
-        }
-        id<MTLRenderPipelineState> pm[5] = { nil, nil, nil, nil, nil };
-        id<MTLRenderPipelineState> pim[5] = { nil, nil, nil, nil, nil };
-        id<MTLRenderPipelineState> psim[5] = { nil, nil, nil, nil, nil };
-        id<MTLRenderPipelineState> pmh[5] = { nil, nil, nil, nil, nil };
-        id<MTLRenderPipelineState> pimh[5] = { nil, nil, nil, nil, nil };
-        id<MTLRenderPipelineState> psimh[5] = { nil, nil, nil, nil, nil };
-        if ([ctx->device supportsTextureSampleCount:4]) {
-            for (uint32_t b = 0u; b < 5u; b++) {
-                MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
-                d.vertexFunction = vs; d.fragmentFunction = fs; d.rasterSampleCount = 4u;
-                d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-                d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
-                configure_blend(d.colorAttachments[0], b);
-                pm[b] = [ctx->device newRenderPipelineStateWithDescriptor:d error:&err];
-                d.vertexFunction = vsi;
-                pim[b] = [ctx->device newRenderPipelineStateWithDescriptor:d error:&err];
-                if (vsSkinI != nil) {
-                    d.vertexFunction = vsSkinI;
-                    psim[b] = [ctx->device newRenderPipelineStateWithDescriptor:d error:&err];
-                }
-                d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
-                d.vertexFunction = vs;
-                pmh[b] = [ctx->device newRenderPipelineStateWithDescriptor:d error:&err];
-                d.vertexFunction = vsi;
-                pimh[b] = [ctx->device newRenderPipelineStateWithDescriptor:d error:&err];
-                if (vsSkinI != nil) {
-                    d.vertexFunction = vsSkinI;
-                    psimh[b] = [ctx->device newRenderPipelineStateWithDescriptor:d error:&err];
-                }
-            }
+        if (vs == nil || vsi == nil || fs == nil) {
+            NSLog(@"fletch_metal: shader3d_create missing required entry point");
+            return 0u;
         }
         uint32_t slot = 0u, gen = 1u;
         if (ctx->shader3dFreeLen > 0u) {
@@ -3867,6 +3894,13 @@ uint64_t FLETCH_MTL_FN(shader3d_create)(uint64_t handle, const uint8_t *msl_src,
                 if (next == NULL) return 0u;
                 for (size_t i = 0; i < ctx->shader3dLen; i++) {
                     next[i] = ctx->shader3dSlots[i];
+                    ctx->shader3dSlots[i].vs = nil;
+                    ctx->shader3dSlots[i].vsInst = nil;
+                    ctx->shader3dSlots[i].vsSkinInst = nil;
+                    ctx->shader3dSlots[i].vsShadow = nil;
+                    ctx->shader3dSlots[i].vsShadowInst = nil;
+                    ctx->shader3dSlots[i].vsShadowSkinInst = nil;
+                    ctx->shader3dSlots[i].fs = nil;
                     for (int f = 0; f < 3; f++) for (int b = 0; b < 5; b++) {
                         ctx->shader3dSlots[i].pso[f][b] = nil;
                         ctx->shader3dSlots[i].psoInst[f][b] = nil;
@@ -3891,22 +3925,29 @@ uint64_t FLETCH_MTL_FN(shader3d_create)(uint64_t handle, const uint8_t *msl_src,
             slot = (uint32_t)ctx->shader3dLen++;
             gen = 1u;
         }
+        ctx->shader3dSlots[slot].vs = vs;
+        ctx->shader3dSlots[slot].vsInst = vsi;
+        ctx->shader3dSlots[slot].vsSkinInst = vsSkinI;
+        ctx->shader3dSlots[slot].vsShadow = vsSh;
+        ctx->shader3dSlots[slot].vsShadowInst = vsShI;
+        ctx->shader3dSlots[slot].vsShadowSkinInst = vsShSkinI;
+        ctx->shader3dSlots[slot].fs = fs;
         for (int f = 0; f < 3; f++) for (int b = 0; b < 5; b++) {
-            ctx->shader3dSlots[slot].pso[f][b] = psos[f][b];
-            ctx->shader3dSlots[slot].psoInst[f][b] = psoInsts[f][b];
-            ctx->shader3dSlots[slot].psoSkinInst[f][b] = psoSkinInsts[f][b];
+            ctx->shader3dSlots[slot].pso[f][b] = nil;
+            ctx->shader3dSlots[slot].psoInst[f][b] = nil;
+            ctx->shader3dSlots[slot].psoSkinInst[f][b] = nil;
         }
         for (int b = 0; b < 5; b++) {
-            ctx->shader3dSlots[slot].psoMsaa[b] = pm[b];
-            ctx->shader3dSlots[slot].psoInstMsaa[b] = pim[b];
-            ctx->shader3dSlots[slot].psoSkinInstMsaa[b] = psim[b];
-            ctx->shader3dSlots[slot].psoMsaaHdr[b] = pmh[b];
-            ctx->shader3dSlots[slot].psoInstMsaaHdr[b] = pimh[b];
-            ctx->shader3dSlots[slot].psoSkinInstMsaaHdr[b] = psimh[b];
+            ctx->shader3dSlots[slot].psoMsaa[b] = nil;
+            ctx->shader3dSlots[slot].psoInstMsaa[b] = nil;
+            ctx->shader3dSlots[slot].psoSkinInstMsaa[b] = nil;
+            ctx->shader3dSlots[slot].psoMsaaHdr[b] = nil;
+            ctx->shader3dSlots[slot].psoInstMsaaHdr[b] = nil;
+            ctx->shader3dSlots[slot].psoSkinInstMsaaHdr[b] = nil;
         }
-        ctx->shader3dSlots[slot].psoShadow = psoSh;
-        ctx->shader3dSlots[slot].psoShadowInst = psoShI;
-        ctx->shader3dSlots[slot].psoShadowSkinInst = psoShSkinI;
+        ctx->shader3dSlots[slot].psoShadow = nil;
+        ctx->shader3dSlots[slot].psoShadowInst = nil;
+        ctx->shader3dSlots[slot].psoShadowSkinInst = nil;
         ctx->shader3dSlots[slot].gen = gen;
         ctx->shader3dSlots[slot].alive = 1u;
         ctx->shader3dSlots[slot].usesTangent = [src containsString:@"_tangs [[buffer(4)]]"] ? 1u : 0u;
@@ -3921,7 +3962,13 @@ int32_t FLETCH_MTL_FN(shader3d_destroy)(uint64_t handle, uint32_t slot, uint32_t
         if ((size_t)slot >= ctx->shader3dLen) return 0;
         FletchShader3DSlot *cs = &ctx->shader3dSlots[slot];
         if (!cs->alive || cs->gen != gen) return 0;
-        sync_gpu_before_tex_mutate(ctx);
+        cs->vs = nil;
+        cs->vsInst = nil;
+        cs->vsSkinInst = nil;
+        cs->vsShadow = nil;
+        cs->vsShadowInst = nil;
+        cs->vsShadowSkinInst = nil;
+        cs->fs = nil;
         for (int f = 0; f < 3; f++) for (int b = 0; b < 5; b++) { cs->pso[f][b] = nil; cs->psoInst[f][b] = nil; cs->psoSkinInst[f][b] = nil; }
         for (int b = 0; b < 5; b++) { cs->psoMsaa[b] = nil; cs->psoInstMsaa[b] = nil; cs->psoSkinInstMsaa[b] = nil; cs->psoMsaaHdr[b] = nil; cs->psoInstMsaaHdr[b] = nil; cs->psoSkinInstMsaaHdr[b] = nil; }
         cs->psoShadow = nil;
@@ -4032,7 +4079,9 @@ int32_t FLETCH_MTL_FN(shadow_end)(uint64_t handle) {
 void FLETCH_MTL_FN(shadow_clear)(uint64_t handle) {
     if (handle == 0u) return;
     FLETCH_MTL_CTX *ctx = (__bridge FLETCH_MTL_CTX *)(void *)(uintptr_t)handle;
-    end_active_encoder(ctx);
+    if (ctx->activeEncIsShadow) {
+        end_active_encoder(ctx);
+    }
     ctx->shadowActive = NO;
     ctx->shadowPendingClear = NO;
     ctx->shadowCsm = NO;
@@ -4113,8 +4162,8 @@ int32_t FLETCH_MTL_FN(draw_skybox_3d)(
         [enc setViewport:vp];
         uint32_t fi = active_format_index(ctx);
         uint32_t msaa = active_msaa_samples(ctx);
-        id<MTLRenderPipelineState> skyMsaa = active_is_hdr(ctx) ? ctx->pipelineSkyboxMsaaHdr : ctx->pipelineSkyboxMsaa;
-        id<MTLRenderPipelineState> pso = (msaa > 1u && skyMsaa != nil) ? skyMsaa : ctx->pipelineSkybox[fi];
+        id<MTLRenderPipelineState> pso = get_builtin_skybox_pso(ctx, fi, msaa, active_is_hdr(ctx));
+        if (pso == nil) return 0;
         [enc setRenderPipelineState:pso];
         [enc setDepthStencilState:ctx->depthStateSkybox];
         [enc setCullMode:MTLCullModeNone];
@@ -4290,12 +4339,14 @@ static int32_t submit_batch_3d_impl(
             BOOL useC3dSh = (ctx->customShader3dActive && (size_t)ctx->customShader3dSlot < ctx->shader3dLen &&
                 ctx->shader3dSlots[ctx->customShader3dSlot].alive &&
                 ctx->shader3dSlots[ctx->customShader3dSlot].gen == ctx->customShader3dGen &&
-                ctx->shader3dSlots[ctx->customShader3dSlot].psoShadow != nil);
+                ctx->shader3dSlots[ctx->customShader3dSlot].vsShadow != nil);
             const FletchEnvShadowUniforms *senv = (ctx->shadowCsm && ctx->shadowCascade) ? &ctx->shadowVp1 : &ctx->env3d;
             if (useC3dSh) {
                 FletchShader3DSlot *cs = &ctx->shader3dSlots[ctx->customShader3dSlot];
-                BOOL bindSkinSh = (useSkin && cs->psoShadowSkinInst != nil);
-                id<MTLRenderPipelineState> shPso = bindSkinSh ? cs->psoShadowSkinInst : ((instances != NULL && cs->psoShadowInst != nil) ? cs->psoShadowInst : cs->psoShadow);
+                BOOL bindSkinSh = (useSkin && cs->vsShadowSkinInst != nil);
+                uint32_t shKind = bindSkinSh ? 2u : ((instances != NULL && cs->vsShadowInst != nil) ? 1u : 0u);
+                id<MTLRenderPipelineState> shPso = get_shader3d_shadow_pso(ctx, cs, shKind);
+                if (shPso == nil) return 0;
                 [enc setRenderPipelineState:shPso];
                 [enc setDepthStencilState:ctx->depthState3d];
                 [enc setCullMode:MTLCullModeNone];
@@ -4332,7 +4383,10 @@ static int32_t submit_batch_3d_impl(
                     [enc setVertexSamplerState:as atIndex:ai];
                 }
             } else {
-                [enc setRenderPipelineState:(useSkin ? ctx->pipelineShadowSkinInst : (instances != NULL ? ctx->pipelineShadowInst : ctx->pipelineShadow))];
+                uint32_t shKind = useSkin ? 2u : (instances != NULL ? 1u : 0u);
+                id<MTLRenderPipelineState> shPso = get_builtin_shadow_pso(ctx, shKind);
+                if (shPso == nil) return 0;
+                [enc setRenderPipelineState:shPso];
                 [enc setDepthStencilState:ctx->depthState3d];
                 [enc setCullMode:MTLCullModeNone];
                 if (ctx->shadowCsm) {
@@ -4381,18 +4435,10 @@ static int32_t submit_batch_3d_impl(
             ctx->shader3dSlots[ctx->customShader3dSlot].alive &&
             ctx->shader3dSlots[ctx->customShader3dSlot].gen == ctx->customShader3dGen) {
             FletchShader3DSlot *cs = &ctx->shader3dSlots[ctx->customShader3dSlot];
-            BOOL bindSkinCustom = (useSkin && cs->psoSkinInst[fi][bi] != nil);
-            id<MTLRenderPipelineState> cpso = nil;
-            if (bindSkinCustom) {
-                id<MTLRenderPipelineState> pm = useHdr ? cs->psoSkinInstMsaaHdr[bi] : cs->psoSkinInstMsaa[bi];
-                cpso = (msaa > 1u && pm != nil) ? pm : cs->psoSkinInst[fi][bi];
-            } else if (instances != NULL) {
-                id<MTLRenderPipelineState> pm = useHdr ? cs->psoInstMsaaHdr[bi] : cs->psoInstMsaa[bi];
-                cpso = (msaa > 1u && pm != nil) ? pm : cs->psoInst[fi][bi];
-            } else {
-                id<MTLRenderPipelineState> pm = useHdr ? cs->psoMsaaHdr[bi] : cs->psoMsaa[bi];
-                cpso = (msaa > 1u && pm != nil) ? pm : cs->pso[fi][bi];
-            }
+            BOOL bindSkinCustom = (useSkin && cs->vsSkinInst != nil);
+            uint32_t kind = bindSkinCustom ? 2u : (instances != NULL ? 1u : 0u);
+            id<MTLRenderPipelineState> cpso = get_shader3d_pso(ctx, cs, kind, fi, bi, msaa, useHdr);
+            if (cpso == nil) return 0;
             [enc setRenderPipelineState:cpso];
             [enc setDepthStencilState:ctx->depthStates3d[ctx->depthTest3d <= 2u ? ctx->depthTest3d : 0u][ctx->depthWrite3d ? 1u : 0u]];
             [enc setFrontFacingWinding:MTLWindingCounterClockwise];
@@ -4476,17 +4522,9 @@ static int32_t submit_batch_3d_impl(
             }
             return 1;
         }
-        id<MTLRenderPipelineState> pso = nil;
-        if (useSkin) {
-            id<MTLRenderPipelineState> pm = useHdr ? ctx->pipeline3dSkinInstMsaaHdr[bi] : ctx->pipeline3dSkinInstMsaa[bi];
-            pso = (msaa > 1u && pm != nil) ? pm : ctx->pipeline3dSkinInst[fi][bi];
-        } else if (instances != NULL) {
-            id<MTLRenderPipelineState> pm = useHdr ? ctx->pipeline3dInstMsaaHdr[bi] : ctx->pipeline3dInstMsaa[bi];
-            pso = (msaa > 1u && pm != nil) ? pm : ctx->pipeline3dInst[fi][bi];
-        } else {
-            id<MTLRenderPipelineState> pm = useHdr ? ctx->pipeline3dMsaaHdr[bi] : ctx->pipeline3dMsaa[bi];
-            pso = (msaa > 1u && pm != nil) ? pm : ctx->pipeline3d[fi][bi];
-        }
+        uint32_t kind = useSkin ? 2u : (instances != NULL ? 1u : 0u);
+        id<MTLRenderPipelineState> pso = get_builtin_3d_pso(ctx, kind, fi, bi, msaa, useHdr);
+        if (pso == nil) return 0;
         [enc setRenderPipelineState:pso];
         [enc setDepthStencilState:ctx->depthStates3d[ctx->depthTest3d <= 2u ? ctx->depthTest3d : 0u][ctx->depthWrite3d ? 1u : 0u]];
         [enc setFrontFacingWinding:MTLWindingCounterClockwise];
@@ -4781,7 +4819,6 @@ int32_t FLETCH_MTL_FN(mesh_destroy)(uint64_t handle, uint32_t slot, uint32_t gen
         if ((size_t)slot >= ctx->meshLen) return 0;
         FletchMeshSlot *s = &ctx->meshSlots[slot];
         if (!s->alive || s->gen != gen) return 0;
-        end_active_encoder(ctx);
         s->vbuf = nil;
         s->ibuf = nil;
         s->tbuf = nil;
@@ -5240,14 +5277,12 @@ int32_t FLETCH_MTL_FN(window_readback)(uint64_t handle, uint8_t *out_rgba, size_
         id<MTLTexture> target = active_target_texture(ctx);
         if (target == nil) return 0;
         id<MTLTexture> readTex = target;
-        id<MTLTexture> msaaResolveSrc = nil;
         if (ctx->rtDepth > 0) {
             int32_t rti = ctx->rtStack[ctx->rtDepth - 1];
             if (rti >= 0 && (size_t)rti < ctx->rtLen && ctx->rtSlots[rti].alive) {
                 FletchRtSlot *rt = &ctx->rtSlots[rti];
                 if (rt->msaaSamples > 1u && rt->msaaColorTex != nil &&
                     (size_t)rt->tex_slot < ctx->texLen && ctx->texSlots[rt->tex_slot].alive) {
-                    msaaResolveSrc = rt->msaaColorTex;
                     readTex = ctx->texSlots[rt->tex_slot].tex;
                 }
             }
@@ -5261,27 +5296,8 @@ int32_t FLETCH_MTL_FN(window_readback)(uint64_t handle, uint8_t *out_rgba, size_
         if (active_pending_clear(ctx) || (ctx->rtDepth == 0 && !ctx->hasSubmitted)) {
             if (!encode_empty_clear(ctx)) return 0;
         }
-        if (ctx->currentCmdBuf == nil && (msaaResolveSrc != nil || (!ctx->offscreen && ctx->currentDrawable != nil))) {
+        if (ctx->currentCmdBuf == nil && !ctx->offscreen && ctx->currentDrawable != nil) {
             ctx->currentCmdBuf = [ctx->queue commandBuffer];
-        }
-        if (msaaResolveSrc != nil && ctx->currentCmdBuf == nil) {
-            return 0;
-        }
-        if (msaaResolveSrc != nil && ctx->currentCmdBuf != nil) {
-            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-            rp.colorAttachments[0].texture = msaaResolveSrc;
-            rp.colorAttachments[0].resolveTexture = readTex;
-            rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
-            rp.colorAttachments[0].storeAction = MTLStoreActionStoreAndMultisampleResolve;
-            id<MTLRenderCommandEncoder> renc = [ctx->currentCmdBuf renderCommandEncoderWithDescriptor:rp];
-            if (renc == nil) {
-                id<MTLCommandBuffer> stale = ctx->currentCmdBuf;
-                ctx->currentCmdBuf = nil;
-                [stale commit];
-                [stale waitUntilCompleted];
-                return 0;
-            }
-            [renc endEncoding];
         }
         if (ctx->currentCmdBuf != nil) {
             id<MTLCommandBuffer> cb = ctx->currentCmdBuf;
