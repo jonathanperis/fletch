@@ -775,6 +775,56 @@ priv fn find_sample_tex_fn(body: str) -> Option<str> {
     .None
 }
 
+priv struct SentinelSpec {
+    ret_type: str
+    m0: str
+    m1: str
+}
+
+priv fn find_sentinel_fn(body: str, spec: SentinelSpec) -> Option<str> {
+    let prefix = "static ${spec.ret_type} _sf_"
+    let search_pos: u64 = 0u64
+    while search_pos < body.len() {
+        let marker = find_substr(body, spec.m0, search_pos) ?? return .None
+        let back = marker
+        while back > 0u64 {
+            let p = back - 1u64
+            if body[p..body.len()].starts_with(prefix) {
+                let name_start = p + prefix.len() - 4u64
+                let ne = name_start
+                while ne < body.len() && is_id_cont(body.byte(ne)) { ne = ne + 1u64 }
+                let slice_end = std.num.min(marker + 64u64, body.len())
+                if find_substr(body[p..slice_end], spec.m1, 0u64) is .Some(_) {
+                    return .Some(body[name_start..ne].clone())
+                }
+                break
+            }
+            back = p
+        }
+        search_pos = marker + 1u64
+    }
+    .None
+}
+
+priv fn find_quad_uv_fn(body: str) -> Option<str> { find_sentinel_fn(body, SentinelSpec { ret_type: "float2", m0: "0.0009765625", m1: "0.171875" }) }
+priv fn find_quad_size_fn(body: str) -> Option<str> { find_sentinel_fn(body, SentinelSpec { ret_type: "float2", m0: "0.001953125", m1: "0.234375" }) }
+priv fn find_quad_atlas_uv_fn(body: str) -> Option<str> { find_sentinel_fn(body, SentinelSpec { ret_type: "float2", m0: "0.00390625", m1: "0.296875" }) }
+priv fn find_quad_tint_fn(body: str) -> Option<str> { find_sentinel_fn(body, SentinelSpec { ret_type: "float4", m0: "0.0078125", m1: "0.359375" }) }
+priv fn find_quad_aux_fn(body: str) -> Option<str> { find_sentinel_fn(body, SentinelSpec { ret_type: "float4", m0: "0.015625", m1: "0.484375" }) }
+
+priv struct FnDefSpanTarget {
+    ret_type: str
+    fn_name: str
+}
+
+priv fn replace_typed_fn_def(body: str, target: FnDefSpanTarget, new_fn_decl: str) -> str {
+    let .Some((start, _lp, _rp, end_p)) = fn_def_span_typed(body, target.ret_type, target.fn_name) else { return body.clone() }
+    let out = body[0u64..start].clone()
+    out.push(new_fn_decl)
+    out.push(body[end_p..body.len()])
+    out
+}
+
 priv fn find_sample_depth_fn(body: str) -> Option<str> {
     let search_pos: u64 = 0u64
     while search_pos < body.len() {
@@ -1049,13 +1099,20 @@ pub fn rewrite_msl_with_texture(msl: str) -> str {
     let tex_fn_opt = find_sample_tex_fn(parts.body)
     let depth_fn_opt = find_sample_depth_fn(parts.body)
     let shadow_fn_opt = find_sample_shadow_fn(parts.body)
-    if tex_fn_opt.is_none() && depth_fn_opt.is_none() && shadow_fn_opt.is_none() {
+    let quv_opt = find_quad_uv_fn(parts.body)
+    let qsz_opt = find_quad_size_fn(parts.body)
+    let qauv_opt = find_quad_atlas_uv_fn(parts.body)
+    let qtint_opt = find_quad_tint_fn(parts.body)
+    let qaux_opt = find_quad_aux_fn(parts.body)
+    let any_quad_opt = quv_opt.is_some() || qsz_opt.is_some() || qauv_opt.is_some() || qtint_opt.is_some() || qaux_opt.is_some()
+    if tex_fn_opt.is_none() && depth_fn_opt.is_none() && shadow_fn_opt.is_none() && !any_quad_opt {
         return widen_msl_hdr_clamp(msl)
     }
     let body = parts.body.clone()
     let has_tex = false
     let has_depth = false
     let has_shadow = false
+    let quad_seeds: Vec<str> = []
     let tex_fn = ""
     let depth_fn = ""
     let shadow_fn = ""
@@ -1086,7 +1143,28 @@ pub fn rewrite_msl_with_texture(msl: str) -> str {
             has_shadow = true
         }
     }
-    if !has_tex && !has_depth && !has_shadow {
+    if quv_opt is .Some(fn_nm) {
+        body = replace_typed_fn_def(body, FnDefSpanTarget { ret_type: "float2", fn_name: fn_nm.clone() }, "static inline float2 $fn_nm() { return _q.q_uv; }")
+        quad_seeds.push(fn_nm)
+    }
+    if qsz_opt is .Some(fn_nm) {
+        body = replace_typed_fn_def(body, FnDefSpanTarget { ret_type: "float2", fn_name: fn_nm.clone() }, "static inline float2 $fn_nm() { return _q.q_size; }")
+        quad_seeds.push(fn_nm)
+    }
+    if qauv_opt is .Some(fn_nm) {
+        body = replace_typed_fn_def(body, FnDefSpanTarget { ret_type: "float2", fn_name: fn_nm.clone() }, "static inline float2 $fn_nm() { return _q.a_uv; }")
+        quad_seeds.push(fn_nm)
+    }
+    if qtint_opt is .Some(fn_nm) {
+        body = replace_typed_fn_def(body, FnDefSpanTarget { ret_type: "float4", fn_name: fn_nm.clone() }, "static inline float4 $fn_nm() { return _q.tint; }")
+        quad_seeds.push(fn_nm)
+    }
+    if qaux_opt is .Some(fn_nm) {
+        body = replace_typed_fn_def(body, FnDefSpanTarget { ret_type: "float4", fn_name: fn_nm.clone() }, "static inline float4 $fn_nm() { return _q.aux; }")
+        quad_seeds.push(fn_nm)
+    }
+    let has_quad = quad_seeds.len() > 0u64
+    if !has_tex && !has_depth && !has_shadow && !has_quad {
         return widen_msl_hdr_clamp(msl)
     }
 
@@ -1127,7 +1205,44 @@ pub fn rewrite_msl_with_texture(msl: str) -> str {
             entry_extra_call.push("_shadow_tex, _shadow_samp")
         }
     }
+    if has_quad {
+        let defs_q = find_sf_defs(updated_body)
+        let need_q: Vec<str> = []
+        for qi in 0..quad_seeds.len() {
+            let sub = collect_callers(updated_body, defs_q, quad_seeds[qi])
+            for si in 0..sub.len() {
+                if !list_has_str(need_q, sub[si]) { need_q.push(sub[si].clone()) }
+            }
+        }
+        updated_body = rewrite_msl_fn_args(updated_body, need_q, "_FletchQuadIn _q", "_q", 0u32)
+        if str_vec_contains(need_q, parts.entry_call) {
+            entry_extra_sig.push(", _FletchQuadIn _q [[stage_in]]")
+            if entry_extra_call.len() > 0u64 { entry_extra_call.push(", ") }
+            entry_extra_call.push("_q")
+        }
+        let qstruct = "struct _FletchQuadIn {\n  float2 q_uv [[user(locn1)]];\n  float2 q_size [[user(locn2)]];\n  float2 a_uv [[user(locn3)]];\n  float4 tint [[user(locn4)]];\n  float4 aux [[user(locn5)]];\n};\n\n"
+        updated_body = "${qstruct}${updated_body}"
+    }
     let tail = msl[body_end..msl.len()].clone()
+    if has_quad {
+        if find_substr(tail, "vertex float4 shader_vs(", 0u64) is .Some(vpos) {
+            if find_substr(tail, "{", vpos) is .Some(vob) {
+                let vdepth: u32 = 1u32
+                let ve = vob + 1u64
+                while ve < tail.len() && vdepth > 0u32 {
+                    let c = tail.byte(ve)
+                    if c == '{' { vdepth = vdepth + 1u32 }
+                    else if c == '}' { vdepth = vdepth - 1u32 }
+                    ve = ve + 1u64
+                }
+                let qvs = "struct _FletchQuadOut {\n  float4 pos [[position]];\n  float2 q_uv [[user(locn1)]];\n  float2 q_size [[user(locn2)]];\n  float2 a_uv [[user(locn3)]];\n  float4 tint [[user(locn4)]];\n  float4 aux [[user(locn5)]];\n};\n\nvertex _FletchQuadOut shader_vs(uint i [[vertex_id]]) {\n  float2 p = float2(float((i << 1u) & 2u), float(i & 2u));\n  _FletchQuadOut o;\n  o.pos = float4(p * 2.0f - 1.0f, 0.0f, 1.0f);\n  o.q_uv = p;\n  o.q_size = float2(1.0f);\n  o.a_uv = p;\n  o.tint = float4(1.0f);\n  o.aux = float4(0.0f);\n  return o;\n}"
+                let new_tail = tail[0u64..vpos].clone()
+                new_tail.push(qvs)
+                new_tail.push(tail[ve..tail.len()])
+                tail = new_tail
+            }
+        }
+    }
 
     let out_tail = ""
     let tp: u64 = 0u64
@@ -1216,8 +1331,32 @@ pub fn transpile_msl_to_glsl450(msl: str) -> str {
             tex_decl.push("layout(set=0, binding=4) uniform sampler2D _shadow_tex;\n")
         }
     }
+    let has_quad = false
+    if find_quad_uv_fn(raw_body) is .Some(fn_nm) {
+        raw_body = replace_typed_fn_def(raw_body, FnDefSpanTarget { ret_type: "float2", fn_name: fn_nm.clone() }, "static float2 $fn_nm() { return _q_uv; }")
+        has_quad = true
+    }
+    if find_quad_size_fn(raw_body) is .Some(fn_nm) {
+        raw_body = replace_typed_fn_def(raw_body, FnDefSpanTarget { ret_type: "float2", fn_name: fn_nm.clone() }, "static float2 $fn_nm() { return _q_size; }")
+        has_quad = true
+    }
+    if find_quad_atlas_uv_fn(raw_body) is .Some(fn_nm) {
+        raw_body = replace_typed_fn_def(raw_body, FnDefSpanTarget { ret_type: "float2", fn_name: fn_nm.clone() }, "static float2 $fn_nm() { return _q_atlas_uv; }")
+        has_quad = true
+    }
+    if find_quad_tint_fn(raw_body) is .Some(fn_nm) {
+        raw_body = replace_typed_fn_def(raw_body, FnDefSpanTarget { ret_type: "float4", fn_name: fn_nm.clone() }, "static float4 $fn_nm() { return _q_tint; }")
+        has_quad = true
+    }
+    if find_quad_aux_fn(raw_body) is .Some(fn_nm) {
+        raw_body = replace_typed_fn_def(raw_body, FnDefSpanTarget { ret_type: "float4", fn_name: fn_nm.clone() }, "static float4 $fn_nm() { return _q_aux; }")
+        has_quad = true
+    }
+    if has_quad {
+        tex_decl.push("layout(location=1) in vec2 _q_uv;\nlayout(location=2) in vec2 _q_size;\nlayout(location=3) in vec2 _q_atlas_uv;\nlayout(location=4) in vec4 _q_tint;\nlayout(location=5) in vec4 _q_aux;\n")
+    }
     let body = rewrite_tokens(rewrite_param_refs(rewrite_line_prefixes(raw_body, false)), false)
-    let call_args = "gl_FragCoord.xy / _f_ubo.resolution, gl_FragCoord.xy"
+    let call_args = "gl_FragCoord.xy / max(_f_ubo.resolution, vec2(1.0)), gl_FragCoord.xy"
     if parts.uses_frame { call_args.push(", _f_ubo") }
     if parts.uses_params { call_args.push(", _p_ubo") }
     if parts.uses_budget { call_args.push(", _b") }
@@ -1273,8 +1412,29 @@ pub fn transpile_msl_to_glsl_es300(msl: str) -> str {
             )
         }
     }
+    let has_quad = false
+    if find_quad_uv_fn(raw_body) is .Some(fn_nm) {
+        raw_body = replace_typed_fn_def(raw_body, FnDefSpanTarget { ret_type: "float2", fn_name: fn_nm.clone() }, "static float2 $fn_nm() { return _q_uv; }")
+        has_quad = true
+    }
+    if find_quad_size_fn(raw_body) is .Some(fn_nm) {
+        raw_body = replace_typed_fn_def(raw_body, FnDefSpanTarget { ret_type: "float2", fn_name: fn_nm.clone() }, "static float2 $fn_nm() { return _q_size; }")
+        has_quad = true
+    }
+    if find_quad_atlas_uv_fn(raw_body) is .Some(fn_nm) {
+        raw_body = replace_typed_fn_def(raw_body, FnDefSpanTarget { ret_type: "float2", fn_name: fn_nm.clone() }, "static float2 $fn_nm() { return _q_atlas_uv; }")
+        has_quad = true
+    }
+    if find_quad_tint_fn(raw_body) is .Some(fn_nm) {
+        raw_body = replace_typed_fn_def(raw_body, FnDefSpanTarget { ret_type: "float4", fn_name: fn_nm.clone() }, "static float4 $fn_nm() { return _q_tint; }")
+        has_quad = true
+    }
+    if find_quad_aux_fn(raw_body) is .Some(fn_nm) {
+        raw_body = replace_typed_fn_def(raw_body, FnDefSpanTarget { ret_type: "float4", fn_name: fn_nm.clone() }, "static float4 $fn_nm() { return _q_aux; }")
+        has_quad = true
+    }
     let body = rewrite_tokens(rewrite_param_refs(rewrite_line_prefixes(raw_body, false)), false)
-    let call_args = "v_uv, v_uv * _f_ubo.resolution"
+    let call_args = "_uv, _px"
     if parts.uses_frame { call_args.push(", _f_ubo") }
     if parts.uses_params { call_args.push(", _p_ubo") }
     if parts.uses_budget { call_args.push(", _b") }
@@ -1295,11 +1455,16 @@ pub fn transpile_msl_to_glsl_es300(msl: str) -> str {
     }
     out.push("};\nlayout(std140) uniform UParams { Params _p_ubo; };\n\n")
     out.push(tex_decl)
-    out.push("in vec2 v_uv;\n")
+    out.push("in vec2 v_uv;\nin vec2 v_ndc;\n")
+    if has_quad {
+        out.push("in vec2 _q_uv;\nin vec2 _q_size;\nin vec2 _q_atlas_uv;\nin vec4 _q_tint;\nin vec4 _q_aux;\n")
+    }
     out.push(GLSL_HELPERS)
     out.push("\n")
     out.push(body)
     out.push("\nout vec4 o_col;\nvoid main() {\n")
+    out.push("  vec2 _px = vec2(v_ndc.x * 0.5 + 0.5, 0.5 - v_ndc.y * 0.5) * _f_ubo.resolution;\n")
+    out.push("  vec2 _uv = _px / max(_f_ubo.resolution, vec2(1.0));\n")
     out.push(budget_init)
     out.push("  o_col = clamp(${parts.entry_call}($call_args), vec4(0.0), vec4(65504.0, 65504.0, 65504.0, 1.0));\n}\n")
     out
@@ -1344,8 +1509,32 @@ pub fn transpile_msl_to_hlsl50(msl: str) -> str {
             tex_decl.push("Texture2D<float> _shadow_tex : register(t2);\nSamplerState _shadow_samp : register(s2);\n")
         }
     }
+    let has_quad = false
+    if find_quad_uv_fn(raw_body) is .Some(fn_nm) {
+        raw_body = replace_typed_fn_def(raw_body, FnDefSpanTarget { ret_type: "float2", fn_name: fn_nm.clone() }, "static float2 $fn_nm() { return _q_uv; }")
+        has_quad = true
+    }
+    if find_quad_size_fn(raw_body) is .Some(fn_nm) {
+        raw_body = replace_typed_fn_def(raw_body, FnDefSpanTarget { ret_type: "float2", fn_name: fn_nm.clone() }, "static float2 $fn_nm() { return _q_size; }")
+        has_quad = true
+    }
+    if find_quad_atlas_uv_fn(raw_body) is .Some(fn_nm) {
+        raw_body = replace_typed_fn_def(raw_body, FnDefSpanTarget { ret_type: "float2", fn_name: fn_nm.clone() }, "static float2 $fn_nm() { return _q_atlas_uv; }")
+        has_quad = true
+    }
+    if find_quad_tint_fn(raw_body) is .Some(fn_nm) {
+        raw_body = replace_typed_fn_def(raw_body, FnDefSpanTarget { ret_type: "float4", fn_name: fn_nm.clone() }, "static float4 $fn_nm() { return _q_tint; }")
+        has_quad = true
+    }
+    if find_quad_aux_fn(raw_body) is .Some(fn_nm) {
+        raw_body = replace_typed_fn_def(raw_body, FnDefSpanTarget { ret_type: "float4", fn_name: fn_nm.clone() }, "static float4 $fn_nm() { return _q_aux; }")
+        has_quad = true
+    }
+    if has_quad {
+        tex_decl.push("static float2 _q_uv;\nstatic float2 _q_size;\nstatic float2 _q_atlas_uv;\nstatic float4 _q_tint;\nstatic float4 _q_aux;\nstruct _FletchQuadIn {\n  float4 pos : SV_Position;\n  float2 q_uv : TEXCOORD0;\n  float2 q_size : TEXCOORD1;\n  float2 a_uv : TEXCOORD2;\n  float4 tint : COLOR0;\n  float4 aux : COLOR1;\n};\n")
+    }
     let body = rewrite_tokens(rewrite_param_refs(rewrite_line_prefixes(raw_body, true)), true)
-    let call_args = "pos.xy / _f_cb.resolution, pos.xy"
+    let call_args = if has_quad { "_qin.pos.xy / max(_f_cb.resolution, float2(1.0, 1.0)), _qin.pos.xy" } else { "pos.xy / max(_f_cb.resolution, float2(1.0, 1.0)), pos.xy" }
     if parts.uses_frame { call_args.push(", _f_cb") }
     if parts.uses_params { call_args.push(", _p_cb") }
     if parts.uses_budget { call_args.push(", _b") }
@@ -1358,10 +1547,25 @@ pub fn transpile_msl_to_hlsl50(msl: str) -> str {
     out.push(HLSL_HELPERS)
     out.push("\n")
     out.push(body)
-    out.push("\nfloat4 vs_main(uint i : SV_VertexID) : SV_Position {\n")
-    out.push("  float2 p = float2((float)((i << 1) & 2), (float)(i & 2));\n")
-    out.push("  return float4(p * 2.0 - 1.0, 0.0, 1.0);\n}\n\n")
-    out.push("float4 ps_main(float4 pos : SV_Position) : SV_TARGET {\n")
+    if has_quad {
+        out.push("\n_FletchQuadIn vs_main(uint i : SV_VertexID) {\n")
+        out.push("  float2 p = float2((float)((i << 1) & 2), (float)(i & 2));\n")
+        out.push("  _FletchQuadIn o;\n")
+        out.push("  o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0);\n")
+        out.push("  o.q_uv = p;\n")
+        out.push("  o.q_size = max(_f_cb.resolution, float2(1.0, 1.0));\n")
+        out.push("  o.a_uv = p;\n")
+        out.push("  o.tint = float4(1.0, 1.0, 1.0, 1.0);\n")
+        out.push("  o.aux = float4(0.0, 0.0, 0.0, 0.0);\n")
+        out.push("  return o;\n}\n\n")
+        out.push("float4 ps_main(_FletchQuadIn _qin) : SV_TARGET {\n")
+        out.push("  _q_uv = _qin.q_uv; _q_size = _qin.q_size; _q_atlas_uv = _qin.a_uv; _q_tint = _qin.tint; _q_aux = _qin.aux;\n")
+    } else {
+        out.push("\nfloat4 vs_main(uint i : SV_VertexID) : SV_Position {\n")
+        out.push("  float2 p = float2((float)((i << 1) & 2), (float)(i & 2));\n")
+        out.push("  return float4(p * 2.0 - 1.0, 0.0, 1.0);\n}\n\n")
+        out.push("float4 ps_main(float4 pos : SV_Position) : SV_TARGET {\n")
+    }
     out.push(budget_init)
     out.push("  return clamp(${parts.entry_call}($call_args), ((float4)(0.0)), float4(65504.0, 65504.0, 65504.0, 1.0));\n}\n")
     out
