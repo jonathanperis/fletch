@@ -1,0 +1,505 @@
+namespace fletch_audio
+
+// Shared pure host-side audio preparation & box-lease helpers (caps: [], zero FFI).
+// Moves heavy compressed stream opens, seeks, pre-rolls, and loop-head decoding outside
+// the real-time audio pull lock across all 5 native platform backends.
+
+/// Shared immutable byte backing for a loaded music stream (cloned outside the audio lock).
+pub struct MusicSourceEntry {
+    pub gen: u32 = 0u32
+    pub kind: MusicKind = .None
+    pub sample_rate: u32 = 0u32
+    pub total_frames: u64 = 0u64
+    pub bytes: Vec<u8>
+}
+
+/// Host-side side table mirroring loaded music slots so `seek_music` and `set_music_loop_points`
+/// never open/decode compressed streams while holding the real-time mixer `BoxLease`.
+pub struct HostAudioSources {
+    slots: Vec<MusicSourceEntry>
+}
+
+pub fn HostAudioSources.new() -> HostAudioSources {
+    let slots: Vec<MusicSourceEntry> = []
+    HostAudioSources { slots }
+}
+
+pub fn HostAudioSources.record(mut h: HostAudioSources, id: MusicId, kind: MusicKind, bytes: [u8]) {
+    let idx = id.id.to_u64()
+    while h.slots.len() <= idx {
+        let empty: Vec<u8> = []
+        h.slots.push(MusicSourceEntry { bytes: empty })
+    }
+    let copied: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0..bytes.len() { copied.push(bytes[i]) }
+    h.slots[idx] = MusicSourceEntry {
+        gen: id.gen,
+        kind,
+        sample_rate: id.sample_rate,
+        total_frames: id.total_frames.to_u64(),
+        bytes: copied,
+    }
+}
+
+pub fn HostAudioSources.remove(mut h: HostAudioSources, id: MusicId) {
+    let idx = id.id.to_u64()
+    if idx < h.slots.len() && h.slots[idx].gen == id.gen {
+        let empty: Vec<u8> = []
+        h.slots[idx] = MusicSourceEntry { bytes: empty }
+    }
+}
+
+pub fn HostAudioSources.get(h: view HostAudioSources, id: MusicId) -> Option<(MusicKind, u32, u64, Vec<u8>)> {
+    let idx = id.id.to_u64()
+    if id.gen == 0u32 || idx >= h.slots.len() || h.slots[idx].gen != id.gen || h.slots[idx].kind == .None || h.slots[idx].kind == .Wav {
+        return .None
+    }
+    .Some((h.slots[idx].kind, h.slots[idx].sample_rate, h.slots[idx].total_frames, h.slots[idx].bytes.clone()))
+}
+
+/// Pre-decoded stream + PCM buffer prepared completely outside the real-time audio lock.
+pub struct PreparedSeek {
+    pub kind: MusicKind
+    pub qoa: Option<QoaStream>
+    pub mp3: Option<Mp3Stream>
+    pub ogg: Option<OggStream>
+    pub pcm_buf: Vec<f32>
+    pub buf_frames: u64
+    pub buf_pos: f64
+    pub played_frames: f64
+}
+
+/// Pre-decoded loop crossfade head + `O(1)` loop-wrap PCM/cursor snapshot prepared outside the lock.
+pub struct PreparedLoopPoints {
+    pub ls: u64
+    pub le: u64
+    pub xf: u64
+    pub head: Vec<f32>
+    pub head_frames: u64
+    pub wrap_ready: bool
+    pub wrap_target: u64
+    pub wrap_start_f: u64
+    pub wrap_pcm: Vec<f32>
+    pub wrap_pcm_frames: u64
+    pub wrap_qoa: QoaCursor
+    pub wrap_ogg: OggCursor
+    pub wrap_mp3: Mp3Cursor
+}
+
+priv fn open_music_slot_from_bytes(kind: MusicKind, bytes: [u8]) -> Option<MusicSlot> {
+    match kind {
+        .Qoa => {
+            let st: Option<QoaStream> = try { .Some(QoaStream.open(bytes)?) } catch {
+                QoaError.InvalidHeader | QoaError.InvalidFrame | QoaError.Truncated | QoaError.UnsupportedChannels => .None,
+            }
+            match st {
+                .Some(s) => {
+                    let slot = new_music_slot()
+                    let buf = Mixer.prepare_qoa_pcm_buf()
+                    reset_music_slot_with_buf(mut slot, .Qoa, s.sample_rate, s.total_frames, move buf)
+                    slot.qoa = .Some(move s)
+                    .Some(move slot)
+                }
+                .None => .None,
+            }
+        }
+        .Ogg => {
+            let st: Option<OggStream> = try { .Some(OggStream.open(bytes)?) } catch {
+                AudioError.InvalidWav | AudioError.InvalidQoa | AudioError.InvalidFlac | AudioError.InvalidOgg | AudioError.InvalidMp3 | AudioError.InvalidMusic | AudioError.UnsupportedFormat | AudioError.InvalidSound => .None,
+            }
+            match st {
+                .Some(s) => {
+                    let slot = new_music_slot()
+                    let buf = Mixer.prepare_ogg_pcm_buf()
+                    reset_music_slot_with_buf(mut slot, .Ogg, s.sample_rate, s.total_frames, move buf)
+                    slot.ogg = .Some(move s)
+                    .Some(move slot)
+                }
+                .None => .None,
+            }
+        }
+        .Mp3 => {
+            let st: Option<Mp3Stream> = try { .Some(Mp3Stream.open(bytes)?) } catch {
+                AudioError.InvalidWav | AudioError.InvalidQoa | AudioError.InvalidFlac | AudioError.InvalidOgg | AudioError.InvalidMp3 | AudioError.InvalidMusic | AudioError.UnsupportedFormat | AudioError.InvalidSound => .None,
+            }
+            match st {
+                .Some(s) => {
+                    let slot = new_music_slot()
+                    let buf = Mixer.prepare_mp3_pcm_buf()
+                    reset_music_slot_with_buf(mut slot, .Mp3, s.sample_rate, s.total_frames, move buf)
+                    slot.mp3 = .Some(move s)
+                    .Some(move slot)
+                }
+                .None => .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
+/// Opens, seeks, and pre-fills a compressed music stream outside `BoxLease`.
+pub fn prepare_music_seek(kind: MusicKind, sr: u32, total: u64, bytes: [u8], seconds: f32) -> Option<PreparedSeek> {
+    if sr == 0u32 { return .None }
+    let target_f = std.f32.clamp(seconds, 0.0f32, 1000000.0f32) * sr.to_f32()
+    let max_f = if total > 0u64 { total - 1u64 } else { 0u64 }
+    let target_u = std.num.min(target_f.to_u64(), max_f)
+    let .Some(slot) = open_music_slot_from_bytes(kind, bytes) else { return .None }
+    if !music_stream_seek_and_fill(mut slot, target_u) { return .None }
+    let qoa = std.mem.replace(mut slot.qoa, .None)
+    let mp3 = std.mem.replace(mut slot.mp3, .None)
+    let ogg = std.mem.replace(mut slot.ogg, .None)
+    let empty_buf: Vec<f32> = []
+    let pcm_buf = std.mem.replace(mut slot.pcm_buf, move empty_buf)
+    .Some(PreparedSeek {
+        kind, qoa, mp3, ogg, pcm_buf,
+        buf_frames: slot.buf_frames,
+        buf_pos: slot.buf_pos,
+        played_frames: slot.played_frames,
+    })
+}
+
+/// Atomically swaps a pre-primed compressed stream into `m` in `O(1)` time; returns retired buffers to drop outside the lock.
+pub fn Mixer.commit_prepared_seek(mut m: Mixer, id: MusicId, move prep: PreparedSeek) -> (bool, Option<RetiredMusic>) {
+    if !m.is_music_valid(id) { return (false, .None) }
+    let idx = id.id.to_u64()
+    if m.music[idx].kind != prep.kind { return (false, .None) }
+    m.music[idx].loop_xf_rem = 0u64
+    let old_qoa = std.mem.replace(mut m.music[idx].qoa, move prep.qoa)
+    let old_mp3 = std.mem.replace(mut m.music[idx].mp3, move prep.mp3)
+    let old_ogg = std.mem.replace(mut m.music[idx].ogg, move prep.ogg)
+    let old_pcm = std.mem.replace(mut m.music[idx].pcm_buf, move prep.pcm_buf)
+    m.music[idx].buf_frames = prep.buf_frames
+    m.music[idx].buf_pos = prep.buf_pos
+    m.music[idx].played_frames = prep.played_frames
+    let empty_h: Vec<f32> = []
+    let empty_w: Vec<f32> = []
+    (true, .Some(RetiredMusic {
+        qoa: old_qoa, mp3: old_mp3, ogg: old_ogg, wav: .None,
+        pcm_buf: old_pcm, qoa_loop_head: empty_h, loop_wrap_pcm: empty_w,
+        loop_wrap_ogg: OggCursor.empty(), loop_wrap_mp3: Mp3Cursor.empty(),
+    }))
+}
+
+/// Decodes loop crossfade head and snapshots the `O(1)` wrap PCM + cursor outside `BoxLease`.
+pub fn prepare_music_loop_points(
+    kind: MusicKind,
+    sr_u: u32,
+    total: u64,
+    bytes: [u8],
+    start_sec: f32,
+    end_sec: f32,
+    xfade_sec: f32,
+) -> Option<PreparedLoopPoints> {
+    let sr = sr_u.to_f32()
+    if sr <= 0.0f32 || total == 0u64 { return .None }
+    let s_sec = safe_clamp(start_sec, 0.0f32, 1000000.0f32, 0.0f32)
+    let e_sec = safe_clamp(end_sec, 0.0f32, 1000000.0f32, 0.0f32)
+    let xf_sec = safe_clamp(xfade_sec, 0.0f32, 60.0f32, 0.0f32)
+    let ls = std.num.min((s_sec * sr).to_u64(), total - 1u64)
+    let le = if e_sec <= 0.0f32 { total } else { std.num.min((e_sec * sr).to_u64(), total) }
+    if le <= ls { return .None }
+    let span = le - ls
+    let xf = std.num.min((xf_sec * sr).to_u64(), span / 2u64)
+    let head: Vec<f32> = []
+    let head_frames: u64 = 0u64
+    let .Some(slot) = open_music_slot_from_bytes(kind, bytes) else { return .None }
+    if xf > 0u64 {
+        let want = xf + 1u64
+        head = Vec.with_capacity(want * 2u64)
+        let skip_rem: u64 = 0u64
+        if kind == .Ogg {
+            let prev = std.mem.replace(mut slot.ogg, .None)
+            match prev {
+                .Some(stream) => {
+                    let res = stream.extract_loop_head(ls, want)
+                    head = res.0
+                    head_frames = res.1
+                    slot.ogg = .Some(move stream)
+                }
+                .None => {}
+            }
+        } else if music_stream_seek(mut slot, ls) {
+            let cur_pos = music_stream_pos_frames(slot)
+            skip_rem = if ls >= cur_pos { ls - cur_pos } else { 0u64 }
+            while head_frames < want {
+                let got = music_stream_decode_buf_head(mut slot)
+                if got == 0u64 { break }
+                push_loop_head_frames(mut head, mut head_frames, want, mut skip_rem, slot.pcm_buf, got)
+            }
+        }
+    }
+    // Pre-decode loop wrap target (ls + xfade when crossfading, else ls) for O(1) pull-thread wrap.
+    let wrap_target = if xf > 0u64 { ls + xf } else { ls }
+    let wrap_ready = false
+    let wrap_start_f: u64 = 0u64
+    let wrap_pcm: Vec<f32> = []
+    let wrap_pcm_frames: u64 = 0u64
+    let wrap_qoa = QoaCursor {}
+    let wrap_ogg = OggCursor.empty()
+    let wrap_mp3 = Mp3Cursor.empty()
+    if music_stream_seek_and_fill(mut slot, wrap_target) && slot.buf_frames > 0u64 {
+        let p_end = music_stream_pos_frames(slot)
+        wrap_start_f = if p_end >= slot.buf_frames { p_end - slot.buf_frames } else { 0u64 }
+        wrap_pcm_frames = slot.buf_frames
+        let n_copy = std.num.min(wrap_pcm_frames * 2u64, slot.pcm_buf.len())
+        wrap_pcm = Vec.with_capacity(n_copy)
+        for i in 0..n_copy { wrap_pcm.push(slot.pcm_buf[i]) }
+        match kind {
+            .Qoa => match slot.qoa { .Some(st) => { wrap_qoa = st.snapshot_cursor() }, .None => {} },
+            .Ogg => match slot.ogg { .Some(st) => { wrap_ogg = st.snapshot_cursor() }, .None => {} },
+            .Mp3 => match slot.mp3 { .Some(st) => { wrap_mp3 = st.snapshot_cursor() }, .None => {} },
+            _ => {}
+        }
+        wrap_ready = true
+    }
+    .Some(PreparedLoopPoints {
+        ls, le, xf, head, head_frames,
+        wrap_ready, wrap_target, wrap_start_f, wrap_pcm, wrap_pcm_frames,
+        wrap_qoa, wrap_ogg, wrap_mp3,
+    })
+}
+
+/// Atomically installs prepared loop-head and `O(1)` wrap cursor inside `m`; returns retired buffers to drop outside the lock.
+pub fn Mixer.commit_prepared_loop_points(mut m: Mixer, id: MusicId, move prep: PreparedLoopPoints) -> (bool, Option<RetiredMusic>) {
+    if !m.is_music_valid(id) { return (false, .None) }
+    let idx = id.id.to_u64()
+    m.music[idx].loop_start_frame = prep.ls
+    m.music[idx].loop_end_frame = prep.le
+    m.music[idx].loop_xfade_frames = prep.xf
+    m.music[idx].loop_xf_rem = 0u64
+    let old_head = std.mem.replace(mut m.music[idx].qoa_loop_head, move prep.head)
+    let old_wpcm = std.mem.replace(mut m.music[idx].loop_wrap_pcm, move prep.wrap_pcm)
+    let old_wogg = std.mem.replace(mut m.music[idx].loop_wrap_ogg, move prep.wrap_ogg)
+    let old_wmp3 = std.mem.replace(mut m.music[idx].loop_wrap_mp3, move prep.wrap_mp3)
+    m.music[idx].qoa_loop_head_frames = prep.head_frames
+    m.music[idx].loop_wrap_ready = prep.wrap_ready
+    m.music[idx].loop_wrap_target = prep.wrap_target
+    m.music[idx].loop_wrap_start_f = prep.wrap_start_f
+    m.music[idx].loop_wrap_pcm_frames = prep.wrap_pcm_frames
+    m.music[idx].loop_wrap_qoa = prep.wrap_qoa
+    let empty_buf: Vec<f32> = []
+    (true, .Some(RetiredMusic {
+        qoa: .None, mp3: .None, ogg: .None, wav: .None,
+        pcm_buf: empty_buf, qoa_loop_head: old_head, loop_wrap_pcm: old_wpcm,
+        loop_wrap_ogg: old_wogg, loop_wrap_mp3: old_wmp3,
+    }))
+}
+
+/// Shared pull-callback body for all 5 native OS audio threads (`O(1)` try-lease; returns 0 on contention).
+pub fn audio_pull_mixer_cb(ctx: u64, mut out_pcm: [f32]) -> u32 {
+    if ctx == 0u64 || out_pcm.len() < 2u64 { return 0u32 }
+    let key = std.hot.box_key<Mixer>()
+    match std.hot.try_box_lease(ctx, key) {
+        .Claimed { value: (lease, mixer) } => {
+            let frames = mixer.render_interleaved(mut out_pcm)
+            std.hot.box_restore(move lease, move mixer)
+            frames.to_u32()
+        }
+        .Busy | .Invalid => 0u32,
+    }
+}
+
+/// Acquires the shared mixer box with bounded spin backoff and a single reused `WaitFlag` (zero per-iter flag churn).
+pub fn acquire_mixer_box(raw: u64, key: std.hot.BoxKey<Mixer>) -> (std.hot.BoxLease<Mixer>, Mixer) {
+    let spins: u32 = 0u32
+    let wf_opt: Option<std.sync.WaitFlag> = .None
+    loop {
+        match std.hot.try_box_lease(raw, key) {
+            .Claimed { value: (lease, mixer) } => {
+                match wf_opt { .Some(wf) => wf.close(), .None => {} }
+                return (move lease, move mixer)
+            }
+            .Busy => {
+                if spins < 64u32 {
+                    spins += 1u32
+                    std.sync.fence(.Acquire)
+                } else {
+                    match wf_opt {
+                        .Some(wf) => {
+                            let _ = wf.wait_timeout(50_000u64)
+                            wf_opt = .Some(move wf)
+                        }
+                        .None => {
+                            let wf = std.sync.WaitFlag.new()
+                            let _ = wf.wait_timeout(50_000u64)
+                            wf_opt = .Some(move wf)
+                        }
+                    }
+                }
+            }
+            .Invalid => {
+                match wf_opt { .Some(wf) => wf.close(), .None => {} }
+                assert false
+            }
+        }
+    }
+}
+
+/// Runs `f` while holding `acquire_mixer_box`, always restoring the lease.
+pub fn with_mixer_box<R: ?Discard>(raw: u64, key: std.hot.BoxKey<Mixer>, f: |mut Mixer| -> R from { f }) -> R {
+    let (lease, m) = acquire_mixer_box(raw, key)
+    let out = f(mut m)
+    std.hot.box_restore(move lease, move m)
+    out
+}
+
+/// Shared off-lock sound loaders used by all 5 native platform backends.
+pub fn host_load_sound_wav(raw: u64, key: std.hot.BoxKey<Mixer>, bytes: [u8]) -> SoundId fails { AudioError } {
+    let clip = SoundClip.from_wav_bytes(bytes)?
+    let (lease, m) = acquire_mixer_box(raw, key)
+    let id = m.load_sound(move clip)
+    std.hot.box_restore(move lease, move m)
+    id
+}
+
+pub fn host_load_sound_qoa(raw: u64, key: std.hot.BoxKey<Mixer>, bytes: [u8]) -> SoundId fails { AudioError } {
+    let clip = SoundClip.from_qoa_bytes(bytes)?
+    let (lease, m) = acquire_mixer_box(raw, key)
+    let id = m.load_sound(move clip)
+    std.hot.box_restore(move lease, move m)
+    id
+}
+
+pub fn host_load_sound_flac(raw: u64, key: std.hot.BoxKey<Mixer>, bytes: [u8]) -> SoundId fails { AudioError } {
+    let clip = SoundClip.from_flac_bytes(bytes)?
+    let (lease, m) = acquire_mixer_box(raw, key)
+    let id = m.load_sound(move clip)
+    std.hot.box_restore(move lease, move m)
+    id
+}
+
+pub fn host_load_sound_ogg(raw: u64, key: std.hot.BoxKey<Mixer>, bytes: [u8]) -> SoundId fails { AudioError } {
+    let clip = SoundClip.from_ogg_bytes(bytes)?
+    let (lease, m) = acquire_mixer_box(raw, key)
+    let id = m.load_sound(move clip)
+    std.hot.box_restore(move lease, move m)
+    id
+}
+
+pub fn host_load_sound_mp3(raw: u64, key: std.hot.BoxKey<Mixer>, bytes: [u8]) -> SoundId fails { AudioError } {
+    let clip = SoundClip.from_mp3_bytes(bytes)?
+    let (lease, m) = acquire_mixer_box(raw, key)
+    let id = m.load_sound(move clip)
+    std.hot.box_restore(move lease, move m)
+    id
+}
+
+pub fn host_load_sound_clip(raw: u64, key: std.hot.BoxKey<Mixer>, clip: SoundClip) -> SoundId {
+    let owned = clip.clone()
+    let (lease, m) = acquire_mixer_box(raw, key)
+    let id = m.load_sound(move owned)
+    std.hot.box_restore(move lease, move m)
+    id
+}
+
+/// Shared off-lock music loaders/unloader/seek/loop-points/DSP swaps used by all 5 native backends.
+pub fn host_load_music_qoa(raw: u64, key: std.hot.BoxKey<Mixer>, sources: Shared<Mutex<HostAudioSources>>, bytes: [u8]) -> MusicId fails { AudioError } {
+    let stream = try {
+        QoaStream.open(bytes)?
+    } catch {
+        QoaError.InvalidHeader | QoaError.InvalidFrame | QoaError.Truncated | QoaError.UnsupportedChannels => {
+            fail AudioError.InvalidQoa
+        }
+    }
+    let buf = Mixer.prepare_qoa_pcm_buf()
+    let (lease, m) = acquire_mixer_box(raw, key)
+    let res: Result<MusicId, AudioError> = try { .Ok(m.insert_music_qoa_with_buf(move stream, move buf)?) } catch { e => .Err(e) }
+    std.hot.box_restore(move lease, move m)
+    match res {
+        .Ok(id) => {
+            Shared.with_mutex(sources) { mut src => src.record(id, .Qoa, bytes) }
+            id
+        }
+        .Err(e) => fail e,
+    }
+}
+
+pub fn host_load_music_wav(raw: u64, key: std.hot.BoxKey<Mixer>, bytes: [u8]) -> MusicId fails { AudioError } {
+    let clip = SoundClip.from_wav_bytes(bytes)?
+    let (lease, m) = acquire_mixer_box(raw, key)
+    let res: Result<MusicId, AudioError> = try { .Ok(m.insert_music_wav(move clip)?) } catch { e => .Err(e) }
+    std.hot.box_restore(move lease, move m)
+    match res { .Ok(id) => id, .Err(e) => fail e }
+}
+
+pub fn host_load_music_ogg(raw: u64, key: std.hot.BoxKey<Mixer>, sources: Shared<Mutex<HostAudioSources>>, bytes: [u8]) -> MusicId fails { AudioError } {
+    let stream = OggStream.open(bytes)?
+    let buf = Mixer.prepare_ogg_pcm_buf()
+    let (lease, m) = acquire_mixer_box(raw, key)
+    let res: Result<MusicId, AudioError> = try { .Ok(m.insert_music_ogg_with_buf(move stream, move buf)?) } catch { e => .Err(e) }
+    std.hot.box_restore(move lease, move m)
+    match res {
+        .Ok(id) => {
+            Shared.with_mutex(sources) { mut src => src.record(id, .Ogg, bytes) }
+            id
+        }
+        .Err(e) => fail e,
+    }
+}
+
+pub fn host_load_music_mp3(raw: u64, key: std.hot.BoxKey<Mixer>, sources: Shared<Mutex<HostAudioSources>>, bytes: [u8]) -> MusicId fails { AudioError } {
+    let stream = Mp3Stream.open(bytes)?
+    let buf = Mixer.prepare_mp3_pcm_buf()
+    let (lease, m) = acquire_mixer_box(raw, key)
+    let res: Result<MusicId, AudioError> = try { .Ok(m.insert_music_mp3_with_buf(move stream, move buf)?) } catch { e => .Err(e) }
+    std.hot.box_restore(move lease, move m)
+    match res {
+        .Ok(id) => {
+            Shared.with_mutex(sources) { mut src => src.record(id, .Mp3, bytes) }
+            id
+        }
+        .Err(e) => fail e,
+    }
+}
+
+pub fn host_unload_music(raw: u64, key: std.hot.BoxKey<Mixer>, sources: Shared<Mutex<HostAudioSources>>, id: MusicId) -> bool {
+    let retired = with_mixer_box(raw, key) { mut m => m.take_unload_music(id) }
+    if retired is .Some(_) {
+        Shared.with_mutex(sources) { mut src => src.remove(id) }
+        true
+    } else { false }
+}
+
+pub fn host_seek_music(raw: u64, key: std.hot.BoxKey<Mixer>, sources: Shared<Mutex<HostAudioSources>>, id: MusicId, seconds: f32) -> bool {
+    let src_opt = Shared.with_mutex(sources) { src => src.get(id) }
+    match src_opt {
+        .Some((kind, sr, total, bytes)) => {
+            let .Some(prep) = prepare_music_seek(kind, sr, total, bytes, seconds) else { return false }
+            let (lease, m) = acquire_mixer_box(raw, key)
+            let (ok, retired) = m.commit_prepared_seek(id, move prep)
+            std.hot.box_restore(move lease, move m)
+            let _drop_outside = retired
+            ok
+        }
+        .None => with_mixer_box(raw, key) { mut m => m.seek_music(id, seconds) },
+    }
+}
+
+pub fn host_set_music_loop_points(raw: u64, key: std.hot.BoxKey<Mixer>, sources: Shared<Mutex<HostAudioSources>>, id: MusicId, start_sec: f32, end_sec: f32, xfade_sec: f32) -> bool {
+    let src_opt = Shared.with_mutex(sources) { src => src.get(id) }
+    match src_opt {
+        .Some((kind, sr, total, bytes)) => {
+            let .Some(prep) = prepare_music_loop_points(kind, sr, total, bytes, start_sec, end_sec, xfade_sec) else { return false }
+            let (lease, m) = acquire_mixer_box(raw, key)
+            let (ok, retired) = m.commit_prepared_loop_points(id, move prep)
+            std.hot.box_restore(move lease, move m)
+            let _drop_outside = retired
+            ok
+        }
+        .None => with_mixer_box(raw, key) { mut m => m.set_music_loop_points(id, start_sec, end_sec, xfade_sec) },
+    }
+}
+
+pub fn host_set_master_effect(raw: u64, key: std.hot.BoxKey<Mixer>, sr: u32, slot: u32, effect: AudioEffect) {
+    let bufs = Mixer.prepare_effect_bufs(sr, effect)
+    let (lease, m) = acquire_mixer_box(raw, key)
+    let _old = m.set_master_effect_with_bufs(slot, effect, move bufs)
+    std.hot.box_restore(move lease, move m)
+}
+
+pub fn host_set_bus_effect(raw: u64, key: std.hot.BoxKey<Mixer>, sr: u32, bus: AudioBus, slot: u32, effect: AudioEffect) {
+    let bufs = Mixer.prepare_effect_bufs(sr, effect)
+    let (lease, m) = acquire_mixer_box(raw, key)
+    let _old = m.set_bus_effect_with_bufs(bus, slot, effect, move bufs)
+    std.hot.box_restore(move lease, move m)
+}
