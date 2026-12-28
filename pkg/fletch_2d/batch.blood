@@ -31,13 +31,27 @@ pub struct Batcher {
     pub indices: Vec<u32>
     pub commands: Vec<DrawCmd>
     pub camera: Option<fletch_core.Camera2D> = .None
+    last_tex: fletch_core.TextureId = fletch_core.TextureId.NONE
+    last_cmd_idx: u64 = 0u64
+    has_cmd: bool = false
 }
 
 pub fn Batcher.with_capacity(max_verts: u64, max_indices: u64, max_cmds: u64) -> Batcher {
     let vertices: Vec<Vertex2D> = Vec.with_capacity(max_verts)
     let indices: Vec<u32> = Vec.with_capacity(max_indices)
     let commands: Vec<DrawCmd> = Vec.with_capacity(max_cmds)
-    Batcher { vertices, indices, commands, camera: .None }
+    Batcher { vertices, indices, commands, camera: .None, last_tex: fletch_core.TextureId.NONE, last_cmd_idx: 0u64, has_cmd: false }
+}
+
+pub fn Batcher.reserve_quads(mut b: Batcher, quad_count: u64) {
+    let need_v = quad_count * 4u64
+    let need_i = quad_count * 6u64
+    if b.vertices.len() + need_v > b.vertices.cap() {
+        b.vertices.reserve(need_v)
+    }
+    if b.indices.len() + need_i > b.indices.cap() {
+        b.indices.reserve(need_i)
+    }
 }
 
 pub fn Batcher.new() -> Batcher {
@@ -50,6 +64,9 @@ pub fn Batcher.clear(mut b: Batcher) {
     b.indices.clear()
     b.commands.clear()
     b.camera = .None
+    b.last_tex = fletch_core.TextureId.NONE
+    b.last_cmd_idx = 0u64
+    b.has_cmd = false
 }
 
 /// Clears geometry and commands while preserving the active `Camera2D` (used during mid-mode flushes).
@@ -57,6 +74,9 @@ pub fn Batcher.clear_geometry(mut b: Batcher) {
     b.vertices.clear()
     b.indices.clear()
     b.commands.clear()
+    b.last_tex = fletch_core.TextureId.NONE
+    b.last_cmd_idx = 0u64
+    b.has_cmd = false
 }
 
 pub fn Batcher.begin_camera(mut b: Batcher, cam: fletch_core.Camera2D) {
@@ -90,17 +110,17 @@ priv fn apply_camera(v: Vertex2D, cam: Option<fletch_core.Camera2D>) -> Vertex2D
     }
 }
 
+@overflow(wrap)
 priv fn append_cmd(mut b: Batcher, texture: fletch_core.TextureId, added_indices: u32) {
     if added_indices == 0u32 { return }
-    let cmd_len = b.commands.len()
-    if cmd_len > 0u64 {
-        let last_idx = cmd_len - 1u64
-        if b.commands[last_idx].texture == texture {
-            b.commands[last_idx].index_count = b.commands[last_idx].index_count + added_indices
-            return
-        }
+    if b.has_cmd && b.last_tex == texture {
+        b.commands[b.last_cmd_idx].index_count = b.commands[b.last_cmd_idx].index_count + added_indices
+        return
     }
     let first = (b.indices.len() - added_indices.to_u64()).to_u32()
+    b.last_cmd_idx = b.commands.len()
+    b.last_tex = texture
+    b.has_cmd = true
     b.commands.push(DrawCmd { first_index: first, index_count: added_indices, texture })
 }
 
@@ -123,6 +143,7 @@ pub fn Batcher.push_triangle(mut b: Batcher, v0: Vertex2D, v1: Vertex2D, v2: Ver
     append_cmd(mut b, texture, 3u32)
 }
 
+@overflow(wrap)
 pub fn Batcher.push_quad(
     mut b: Batcher,
     v0: Vertex2D,
@@ -132,7 +153,8 @@ pub fn Batcher.push_quad(
     texture: fletch_core.TextureId,
 ) {
     let base_u64 = b.vertices.len()
-    if base_u64 + 4u64 > 0xFFFFFFFFu64 || b.indices.len() + 6u64 > 0xFFFFFFFFu64 { return }
+    let idx_u64 = b.indices.len()
+    if base_u64 + 4u64 > 0xFFFFFFFFu64 || idx_u64 + 6u64 > 0xFFFFFFFFu64 { return }
     let base = base_u64.to_u32()
     if b.camera is .Some(c) {
         b.vertices.push(Vertex2D { pos: c.world_to_screen(v0.pos), uv: v0.uv, color: v0.color })
@@ -152,6 +174,45 @@ pub fn Batcher.push_quad(
     b.indices.push(base + 2u32)
     b.indices.push(base + 3u32)
     append_cmd(mut b, texture, 6u32)
+}
+
+/// Fast-path axis-aligned textured quad avoiding rotation trig and origin offsets.
+@overflow(wrap)
+pub fn Batcher.push_textured_quad_axis(
+    mut b: Batcher,
+    tex: fletch_core.TextureId,
+    u0: f32,
+    v0: f32,
+    u1: f32,
+    v1: f32,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    tint: fletch_core.Rgba,
+) {
+    let base_u64 = b.vertices.len()
+    let idx_u64 = b.indices.len()
+    if base_u64 + 4u64 > 0xFFFFFFFFu64 || idx_u64 + 6u64 > 0xFFFFFFFFu64 { return }
+    let base = base_u64.to_u32()
+    if b.camera is .Some(c) {
+        b.vertices.push(Vertex2D { pos: c.world_to_screen(math.Vec2.new(x0, y0)), uv: math.Vec2.new(u0, v0), color: tint })
+        b.vertices.push(Vertex2D { pos: c.world_to_screen(math.Vec2.new(x1, y0)), uv: math.Vec2.new(u1, v0), color: tint })
+        b.vertices.push(Vertex2D { pos: c.world_to_screen(math.Vec2.new(x1, y1)), uv: math.Vec2.new(u1, v1), color: tint })
+        b.vertices.push(Vertex2D { pos: c.world_to_screen(math.Vec2.new(x0, y1)), uv: math.Vec2.new(u0, v1), color: tint })
+    } else {
+        b.vertices.push(Vertex2D { pos: math.Vec2.new(x0, y0), uv: math.Vec2.new(u0, v0), color: tint })
+        b.vertices.push(Vertex2D { pos: math.Vec2.new(x1, y0), uv: math.Vec2.new(u1, v0), color: tint })
+        b.vertices.push(Vertex2D { pos: math.Vec2.new(x1, y1), uv: math.Vec2.new(u1, v1), color: tint })
+        b.vertices.push(Vertex2D { pos: math.Vec2.new(x0, y1), uv: math.Vec2.new(u0, v1), color: tint })
+    }
+    b.indices.push(base)
+    b.indices.push(base + 1u32)
+    b.indices.push(base + 2u32)
+    b.indices.push(base)
+    b.indices.push(base + 2u32)
+    b.indices.push(base + 3u32)
+    append_cmd(mut b, tex, 6u32)
 }
 
 pub fn Batcher.push_mesh(mut b: Batcher, vertices: [Vertex2D], indices: [u32], texture: fletch_core.TextureId) {
@@ -239,9 +300,10 @@ pub fn Batcher.push_textured_quad(
     tint: fletch_core.Rgba,
 ) {
     if tex.is_none() || tex.width == 0u32 || tex.height == 0u32 { return }
-    if !src.x.is_finite() || !src.y.is_finite() || !src.w.is_finite() || !src.h.is_finite() { return }
-    if !dst.x.is_finite() || !dst.y.is_finite() || !dst.w.is_finite() || !dst.h.is_finite() { return }
-    if !origin.x.is_finite() || !origin.y.is_finite() || !rotation.is_finite() { return }
+    let fin = (src.x * 0.0f32 + src.y * 0.0f32 + src.w * 0.0f32 + src.h * 0.0f32)
+        + (dst.x * 0.0f32 + dst.y * 0.0f32 + dst.w * 0.0f32 + dst.h * 0.0f32)
+        + (origin.x * 0.0f32 + origin.y * 0.0f32 + rotation * 0.0f32)
+    if fin != 0.0f32 { return }
     let inv_tw = 1.0f32 / tex.width.to_f32()
     let inv_th = 1.0f32 / tex.height.to_f32()
     let flip_x = src.w < 0.0f32
@@ -266,10 +328,19 @@ pub fn Batcher.push_textured_quad(
     let s = sc.0
     let c = sc.1
 
-    let p0 = math.Vec2.new(dst.x + lx0 * c - ly0 * s, dst.y + lx0 * s + ly0 * c)
-    let p1 = math.Vec2.new(dst.x + lx1 * c - ly0 * s, dst.y + lx1 * s + ly0 * c)
-    let p2 = math.Vec2.new(dst.x + lx1 * c - ly1 * s, dst.y + lx1 * s + ly1 * c)
-    let p3 = math.Vec2.new(dst.x + lx0 * c - ly1 * s, dst.y + lx0 * s + ly1 * c)
+    let x0c = lx0 * c
+    let x0s = lx0 * s
+    let x1c = lx1 * c
+    let x1s = lx1 * s
+    let y0c = ly0 * c
+    let y0s = ly0 * s
+    let y1c = ly1 * c
+    let y1s = ly1 * s
+
+    let p0 = math.Vec2.new(dst.x + x0c - y0s, dst.y + x0s + y0c)
+    let p1 = math.Vec2.new(dst.x + x1c - y0s, dst.y + x1s + y0c)
+    let p2 = math.Vec2.new(dst.x + x1c - y1s, dst.y + x1s + y1c)
+    let p3 = math.Vec2.new(dst.x + x0c - y1s, dst.y + x0s + y1c)
 
     b.push_quad(
         Vertex2D.textured(p0, math.Vec2.new(u0, v0), tint),
