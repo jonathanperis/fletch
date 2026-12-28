@@ -106,6 +106,6 @@ Every GPU backend (`fletch_mac`, `fletch_ios`, `fletch_linux`, `fletch_android`,
 | `Instance3D` | 80 B | 4×4 model matrix columns + RGBA tint |
 | `*SkyboxUniforms` | 80 B | Procedural skybox, horizon bias, aurora/stars |
 | `EnvShadowUniforms` | 144 B | Light-space matrix, PCF/CSM flags, IBL sky/ground |
-| `*Uniforms3D` | 400 B | MVP, camera + `pbr_flags`, material PBR, 4× `Light3D` |
+| `*Uniforms3D` | 400 B | MVP, camera + `pbr_flags`, material PBR, 4× `Light3D` (+12 via `ExtraLights3D` = 16 total) |
 
 `PbrMaterialMaps` packs texture-presence flags into unused `.w`/`.z` lanes (`camera_pos[3]`, `mat_emissive[3]`, `l3_cone[2]`), so untextured vertex-lit draws keep their lean fast path when `pbr_flags == 0`.

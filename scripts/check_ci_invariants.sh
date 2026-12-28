@@ -73,3 +73,13 @@ echo "ok: all ${#pure_pkgs[@]} pure packages enforce caps: [], test_caps: [], ze
 
 bash -n scripts/sync_shims.sh scripts/build-site-wasm.sh scripts/verify_prove_kernels.sh scripts/check_ci_invariants.sh
 echo "ok: shell script syntax verified"
+
+if ls docs/ADVERSARIAL-REVIEW-*.md docs/GAP-AUDIT-*.md docs/RAYLIB-PARITY-SPIKE.md >/dev/null 2>&1; then
+  echo "::error::Internal audit/progress-note docs are forbidden under docs/" >&2
+  exit 1
+fi
+echo "ok: no internal audit/progress-note docs in docs/"
+
+if command -v node >/dev/null 2>&1; then
+  node site/scripts/gen-api-docs.mjs --check
+fi

@@ -1,49 +1,9 @@
 ---
-import { DOCS_NAV, PROVED_KERNELS, WASM_DEMOS } from '../data/fletch';
-import apiData from '../data/api-index.json';
-import apiSearch from '../data/api-search.json';
 import { withBase } from '../lib/url';
-
-const items = [
-  ...DOCS_NAV.map((d) => ({
-    kind: 'doc' as const,
-    title: d.title,
-    sub: d.shortDesc,
-    href: withBase(d.slug ? `/docs/${d.slug}/` : '/docs/'),
-    tag: d.section,
-  })),
-  ...apiData.packages.map((p) => ({
-    kind: 'pkg' as const,
-    title: p.name,
-    sub: `${p.title} · ${p.libLoc.toLocaleString('en-US')} LOC · ${p.symbolCount} pub syms`,
-    href: withBase(`/api/${p.name}/`),
-    tag: p.tier === 'pure' ? 'Pure Package' : 'Backend Package',
-  })),
-  ...WASM_DEMOS.map((d) => ({
-    kind: 'demo' as const,
-    title: d.title,
-    sub: d.summary,
-    href: withBase(`/demos/?demo=${d.id}`),
-    tag: `Wasm32 · ${d.sizeLabel}`,
-  })),
-  ...PROVED_KERNELS.map((k) => ({
-    kind: 'kernel' as const,
-    title: k.fn,
-    sub: `${k.module} · ${k.note} · ${k.proved} proved, 0 checked`,
-    href: withBase('/docs/verification/'),
-    tag: 'Proved Kernel',
-  })),
-  ...apiSearch.map((s) => ({
-    kind: 'api' as const,
-    title: s.name,
-    sub: `${s.pkg}/${s.file}${s.doc ? ` · ${s.doc}` : ''}`,
-    href: withBase(`/api/${s.pkg}/#${s.anchor}`),
-    tag: `API · ${s.kind}`,
-  })),
-];
+const searchIndexUrl = withBase('/search-index.json');
 ---
 
-<dialog id="fletch-search-dialog" class="search-dialog" aria-label="Search documentation and kernels" data-search-items={JSON.stringify(items)}>
+<dialog id="fletch-search-dialog" class="search-dialog" aria-label="Search documentation and kernels" data-search-url={searchIndexUrl}>
   <div class="search-box">
     <div class="search-input-row">
       <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
@@ -81,17 +41,41 @@ const items = [
   const input = document.getElementById('fletch-search-input') as HTMLInputElement | null;
   const list = document.getElementById('fletch-search-results') as HTMLUListElement | null;
   if (dialog && input && list) {
-    const items: SearchItem[] = JSON.parse(dialog.dataset.searchItems || '[]');
-    let matches: SearchItem[] = items.slice(0, 10);
+    const indexUrl = dialog.dataset.searchUrl || '/fletch/search-index.json';
+    let items: SearchItem[] | null = null;
+    let loading: Promise<SearchItem[]> | null = null;
+    let matches: SearchItem[] = [];
     let activeIdx = 0;
+
+    const loadItems = (): Promise<SearchItem[]> => {
+      if (items) return Promise.resolve(items);
+      if (!loading) {
+        loading = fetch(indexUrl)
+          .then((r) => (r.ok ? r.json() : []))
+          .then((data: SearchItem[]) => {
+            items = Array.isArray(data) ? data : [];
+            return items;
+          })
+          .catch(() => {
+            loading = null;
+            return [];
+          });
+      }
+      return loading;
+    };
+
+    const renderMessage = (msg: string) => {
+      list.innerHTML = '';
+      const li = document.createElement('li');
+      li.className = 'search-empty';
+      li.textContent = msg;
+      list.appendChild(li);
+    };
 
     const render = () => {
       list.innerHTML = '';
       if (matches.length === 0) {
-        const li = document.createElement('li');
-        li.className = 'search-empty';
-        li.textContent = 'No matching docs, demos, or kernels.';
-        list.appendChild(li);
+        renderMessage('No matching docs, demos, or kernels.');
         return;
       }
       matches.forEach((m, i) => {
@@ -115,6 +99,11 @@ const items = [
     };
 
     const filter = (q: string) => {
+      if (!items) {
+        renderMessage('Loading search index...');
+        void loadItems().then(() => filter(input.value));
+        return;
+      }
       const needle = q.trim().toLowerCase();
       if (!needle) {
         matches = items.slice(0, 10);
