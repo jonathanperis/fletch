@@ -778,6 +778,14 @@ priv struct MusicSlot {
     pcm_buf: Vec<f32>
     qoa_loop_head: Vec<f32>
     qoa_loop_head_frames: u64 = 0u64
+    loop_wrap_ready: bool = false
+    loop_wrap_target: u64 = 0u64
+    loop_wrap_start_f: u64 = 0u64
+    loop_wrap_pcm: Vec<f32>
+    loop_wrap_pcm_frames: u64 = 0u64
+    loop_wrap_qoa: QoaCursor = QoaCursor {}
+    loop_wrap_ogg: OggCursor
+    loop_wrap_mp3: Mp3Cursor
     qoa: Option<QoaStream> = .None
     mp3: Option<Mp3Stream> = .None
     ogg: Option<OggStream> = .None
@@ -787,7 +795,88 @@ priv struct MusicSlot {
 priv fn new_music_slot() -> MusicSlot {
     let empty_buf: Vec<f32> = []
     let empty_head: Vec<f32> = []
-    MusicSlot { pcm_buf: empty_buf, qoa_loop_head: empty_head }
+    let empty_wpcm: Vec<f32> = []
+    MusicSlot {
+        pcm_buf: empty_buf,
+        qoa_loop_head: empty_head,
+        loop_wrap_pcm: empty_wpcm,
+        loop_wrap_ogg: OggCursor.empty(),
+        loop_wrap_mp3: Mp3Cursor.empty(),
+    }
+}
+
+priv fn push_loop_head_frames(
+    mut head: Vec<f32>,
+    mut head_frames: u64,
+    want: u64,
+    mut skip_rem: u64,
+    scratch: [f32],
+    got: u64,
+) {
+    let start_i = if skip_rem >= got {
+        skip_rem = skip_rem - got
+        got
+    } else {
+        let si = skip_rem
+        skip_rem = 0u64
+        si
+    }
+    for fi in start_i..got {
+        if head_frames >= want { break }
+        head.push(dsp_flush(scratch[fi * 2u64]))
+        head.push(dsp_flush(scratch[fi * 2u64 + 1u64]))
+        head_frames += 1u64
+    }
+}
+
+priv fn music_try_restore_loop_wrap(mut slot: MusicSlot, target_f: u64, target_d: f64) -> bool {
+    if !slot.loop_wrap_ready || target_f != slot.loop_wrap_target || slot.loop_wrap_pcm_frames == 0u64 {
+        return false
+    }
+    let copy_n = std.num.min(slot.loop_wrap_pcm_frames * 2u64, std.num.min(slot.loop_wrap_pcm.len(), slot.pcm_buf.len()))
+    if copy_n < 2u64 { return false }
+    for i in 0..copy_n { slot.pcm_buf[i] = slot.loop_wrap_pcm[i] }
+    match slot.kind {
+        .Qoa => {
+            let prev = std.mem.replace(mut slot.qoa, .None)
+            match prev {
+                .Some(st) => {
+                    st.restore_cursor(slot.loop_wrap_qoa)
+                    slot.qoa = .Some(move st)
+                }
+                .None => { return false }
+            }
+        }
+        .Ogg => {
+            let prev = std.mem.replace(mut slot.ogg, .None)
+            match prev {
+                .Some(st) => {
+                    st.restore_cursor(slot.loop_wrap_ogg)
+                    slot.ogg = .Some(move st)
+                }
+                .None => { return false }
+            }
+        }
+        .Mp3 => {
+            let prev = std.mem.replace(mut slot.mp3, .None)
+            match prev {
+                .Some(st) => {
+                    st.restore_cursor(slot.loop_wrap_mp3)
+                    slot.mp3 = .Some(move st)
+                }
+                .None => { return false }
+            }
+        }
+        _ => { return false }
+    }
+    let got = slot.loop_wrap_pcm_frames
+    let in_f = if target_f >= slot.loop_wrap_start_f { target_f - slot.loop_wrap_start_f } else { 0u64 }
+    let max_in = if got > 0u64 { got - 1u64 } else { 0u64 }
+    slot.buf_frames = got
+    let frac = std.f64.max(0.0, target_d - std.f64.floor(target_d))
+    slot.buf_pos = std.num.min(in_f, max_in).to_f64() + frac
+    slot.played_frames = target_d
+    true
 }
 
 priv fn music_stream_pos_frames(slot: view MusicSlot) -> u64 {
@@ -1094,6 +1183,9 @@ pub struct RetiredMusic {
     wav: Option<SoundClip>
     pcm_buf: Vec<f32>
     qoa_loop_head: Vec<f32>
+    loop_wrap_pcm: Vec<f32>
+    loop_wrap_ogg: OggCursor
+    loop_wrap_mp3: Mp3Cursor
 }
 
 priv fn DspChain.set_effect_with_bufs(
@@ -1169,10 +1261,6 @@ priv fn DspChain.set_effect_with_bufs(
     }
     c.has_active = active
     move ret
-}
-
-priv fn DspChain.set_effect(mut c: DspChain, slot: u32, effect: AudioEffect, reverb_total: u64) {
-    let _ = c.set_effect_with_bufs(slot, effect, reverb_total, DspEffectBufs.empty())
 }
 
 priv fn DspChain.clear(mut c: DspChain) {
@@ -2065,6 +2153,15 @@ priv fn reset_music_slot_with_buf(mut slot: MusicSlot, kind: MusicKind, sr: u32,
     slot.pcm_buf = move buf
     slot.qoa_loop_head = move head
     slot.qoa_loop_head_frames = 0u64
+    slot.loop_wrap_ready = false
+    slot.loop_wrap_target = 0u64
+    slot.loop_wrap_start_f = 0u64
+    let empty_wpcm: Vec<f32> = []
+    slot.loop_wrap_pcm = move empty_wpcm
+    slot.loop_wrap_pcm_frames = 0u64
+    slot.loop_wrap_qoa = QoaCursor {}
+    slot.loop_wrap_ogg = OggCursor.empty()
+    slot.loop_wrap_mp3 = Mp3Cursor.empty()
     slot.qoa = .None
     slot.mp3 = .None
     slot.ogg = .None
@@ -2200,11 +2297,19 @@ pub fn Mixer.take_unload_music(mut m: Mixer, id: MusicId) -> Option<RetiredMusic
     let pcm_buf = std.mem.replace(mut m.music[idx].pcm_buf, move empty_buf)
     let empty_head: Vec<f32> = []
     let qoa_loop_head = std.mem.replace(mut m.music[idx].qoa_loop_head, move empty_head)
+    let empty_wpcm: Vec<f32> = []
+    let loop_wrap_pcm = std.mem.replace(mut m.music[idx].loop_wrap_pcm, move empty_wpcm)
+    let loop_wrap_ogg = std.mem.replace(mut m.music[idx].loop_wrap_ogg, OggCursor.empty())
+    let loop_wrap_mp3 = std.mem.replace(mut m.music[idx].loop_wrap_mp3, Mp3Cursor.empty())
     m.music[idx].qoa_loop_head_frames = 0u64
+    m.music[idx].loop_wrap_ready = false
+    m.music[idx].loop_wrap_target = 0u64
+    m.music[idx].loop_wrap_start_f = 0u64
+    m.music[idx].loop_wrap_pcm_frames = 0u64
     m.music[idx].loop_xf_rem = 0u64
     m.music[idx].declick_rem = 0u64
     m.music[idx].gen = next_sound_gen(m.music[idx].gen)
-    .Some(RetiredMusic { qoa, mp3, ogg, wav, pcm_buf, qoa_loop_head })
+    .Some(RetiredMusic { qoa, mp3, ogg, wav, pcm_buf, qoa_loop_head, loop_wrap_pcm, loop_wrap_ogg, loop_wrap_mp3 })
 }
 
 pub fn Mixer.unload_music(mut m: Mixer, id: MusicId) -> bool {
@@ -2359,20 +2464,7 @@ pub fn Mixer.set_music_loop_points(
                                     while head_frames < want {
                                         let got = tmp_s.decode_next_frame(mut scratch)
                                         if got == 0u64 { break }
-                                        let start_i = if skip_rem >= got {
-                                            skip_rem = skip_rem - got
-                                            got
-                                        } else {
-                                            let si = skip_rem
-                                            skip_rem = 0u64
-                                            si
-                                        }
-                                        for fi in start_i..got {
-                                            if head_frames >= want { break }
-                                            head.push(dsp_flush(scratch[fi * 2u64]))
-                                            head.push(dsp_flush(scratch[fi * 2u64 + 1u64]))
-                                            head_frames += 1u64
-                                        }
+                                        push_loop_head_frames(mut head, mut head_frames, want, mut skip_rem, scratch, got)
                                     }
                                 }
                             }
@@ -2411,20 +2503,7 @@ pub fn Mixer.set_music_loop_points(
                                     while head_frames < want {
                                         let got = tmp_s.decode_next_frame(mut scratch)
                                         if got == 0u64 { break }
-                                        let start_i = if skip_rem >= got {
-                                            skip_rem = skip_rem - got
-                                            got
-                                        } else {
-                                            let si = skip_rem
-                                            skip_rem = 0u64
-                                            si
-                                        }
-                                        for fi in start_i..got {
-                                            if head_frames >= want { break }
-                                            head.push(dsp_flush(scratch[fi * 2u64]))
-                                            head.push(dsp_flush(scratch[fi * 2u64 + 1u64]))
-                                            head_frames += 1u64
-                                        }
+                                        push_loop_head_frames(mut head, mut head_frames, want, mut skip_rem, scratch, got)
                                     }
                                 }
                             }
@@ -3035,7 +3114,13 @@ pub fn Mixer.render_interleaved(mut m: Mixer, mut out: [f32]) -> u64 {
                                     ls_f + (ov - std.f64.floor(ov / sp_f) * sp_f)
                                 }
                                 let tf = std.f64.floor(target).to_u64()
-                                if music_stream_seek(mut m.music[mi], tf) {
+                                if music_try_restore_loop_wrap(mut m.music[mi], tf, target) {
+                                    bframes = m.music[mi].buf_frames
+                                    bpos = m.music[mi].buf_pos
+                                    played = target
+                                    eof_reached = false
+                                    q_xf_rem = 0u64
+                                } else if music_stream_seek(mut m.music[mi], tf) {
                                     let got = music_stream_decode_buf_head(mut m.music[mi])
                                     let p_end = music_stream_pos_frames(m.music[mi])
                                     let start_f = if p_end >= got { p_end - got } else { 0u64 }
@@ -3060,7 +3145,12 @@ pub fn Mixer.render_interleaved(mut m: Mixer, mut out: [f32]) -> u64 {
                                 let got = music_stream_decode_buf_head(mut m.music[mi])
                                 if got == 0u64 {
                                     if looping {
-                                        if ls > 0u64 && music_stream_seek_and_fill(mut m.music[mi], ls) {
+                                        if music_try_restore_loop_wrap(mut m.music[mi], ls, ls.to_f64()) {
+                                            bframes = m.music[mi].buf_frames
+                                            bpos = m.music[mi].buf_pos
+                                            played = m.music[mi].played_frames
+                                            got = bframes
+                                        } else if ls > 0u64 && music_stream_seek_and_fill(mut m.music[mi], ls) {
                                             bframes = m.music[mi].buf_frames
                                             bpos = m.music[mi].buf_pos
                                             played = m.music[mi].played_frames
@@ -3094,7 +3184,11 @@ pub fn Mixer.render_interleaved(mut m: Mixer, mut out: [f32]) -> u64 {
                                         ls_f + (ov - std.f64.floor(ov / sp_f) * sp_f)
                                     }
                                     let tf = std.f64.floor(target).to_u64()
-                                    if tf > 0u64 && music_stream_seek_and_fill(mut m.music[mi], tf) {
+                                    if music_try_restore_loop_wrap(mut m.music[mi], tf, target) {
+                                        bframes = m.music[mi].buf_frames
+                                        bpos = m.music[mi].buf_pos
+                                        played = target
+                                    } else if tf > 0u64 && music_stream_seek_and_fill(mut m.music[mi], tf) {
                                         bframes = m.music[mi].buf_frames
                                         bpos = m.music[mi].buf_pos
                                         played = target
@@ -3138,7 +3232,11 @@ pub fn Mixer.render_interleaved(mut m: Mixer, mut out: [f32]) -> u64 {
                                             ls_f + (ov - std.f64.floor(ov / sp_f) * sp_f)
                                         }
                                         let tf = std.f64.floor(target).to_u64()
-                                        if tf > 0u64 && music_stream_seek_and_fill(mut m.music[mi], tf) {
+                                        if music_try_restore_loop_wrap(mut m.music[mi], tf, target) {
+                                            bframes = m.music[mi].buf_frames
+                                            bpos = m.music[mi].buf_pos
+                                            played = target
+                                        } else if tf > 0u64 && music_stream_seek_and_fill(mut m.music[mi], tf) {
                                             bframes = m.music[mi].buf_frames
                                             bpos = m.music[mi].buf_pos
                                             played = target

@@ -276,6 +276,22 @@ pub fn QoaStream.is_at_end(s: view QoaStream) -> bool {
     s.byte_pos + 8u64 > s.data.len()
 }
 
+/// Snapshot of a `QoaStream` playback cursor for `O(1)` zero-allocation loop wraps.
+@derive(Copy)
+pub struct QoaCursor {
+    pub pos_frames: u64 = 0u64
+    pub byte_pos: u64 = 8u64
+}
+
+pub fn QoaStream.snapshot_cursor(s: view QoaStream) -> QoaCursor {
+    QoaCursor { pos_frames: s.pos_frames, byte_pos: s.byte_pos }
+}
+
+pub fn QoaStream.restore_cursor(mut s: QoaStream, c: QoaCursor) {
+    s.pos_frames = c.pos_frames
+    s.byte_pos = c.byte_pos
+}
+
 pub fn QoaStream.rewind(mut s: QoaStream) {
     s.byte_pos = 8u64
     s.pos_frames = 0u64
@@ -428,7 +444,10 @@ pub fn QoaStream.decode_next_frame(mut s: QoaStream, mut out_stereo: [f32]) -> u
     fsamples
 }
 
-/// Decodes an entire QOA byte buffer into a stereo `SoundClip`.
+/// Maximum stereo frames decoded eagerly into RAM by `SoundClip.from_qoa_bytes` (10 min at 48 kHz).
+pub const MAX_EAGER_QOA_FRAMES: u64 = 48000u64 * 600u64
+
+/// Decodes an entire QOA byte buffer into a stereo `SoundClip` (capped at `MAX_EAGER_QOA_FRAMES`).
 pub fn SoundClip.from_qoa_bytes(bytes: [u8]) -> SoundClip fails { AudioError } {
     let stream = try {
         QoaStream.open(bytes)?
@@ -441,16 +460,20 @@ pub fn SoundClip.from_qoa_bytes(bytes: [u8]) -> SoundClip fails { AudioError } {
     let max_slices = (bytes.len() - 8u64) / (ch64 * 8u64)
     let max_possible = std.num.max(QOA_FRAME_LEN, max_slices * QOA_SLICE_LEN) * 2u64
     let prealloc_cap = if stream.total_frames > max_possible / 2u64 { max_possible } else { stream.total_frames * 2u64 }
-    let hard_cap: u64 = 16777216u64
+    let hard_cap: u64 = std.num.min(16777216u64, MAX_EAGER_QOA_FRAMES * 2u64)
     let safe_cap = if prealloc_cap > hard_cap { hard_cap } else { prealloc_cap }
     let samples: Vec<f32> = Vec.with_capacity(safe_cap)
     let frame_buf: Vec<f32> = Vec.filled(QOA_FRAME_LEN * 2u64, 0.0f32)
-    while !stream.is_at_end() {
+    let frames_decoded: u64 = 0u64
+    while !stream.is_at_end() && frames_decoded < MAX_EAGER_QOA_FRAMES {
         let got = stream.decode_next_frame(mut frame_buf)
         if got == 0u64 { break }
-        for i in 0..(got * 2u64) {
+        let rem = MAX_EAGER_QOA_FRAMES - frames_decoded
+        let take = std.num.min(got, rem)
+        for i in 0..(take * 2u64) {
             samples.push(frame_buf[i])
         }
+        frames_decoded = frames_decoded + take
     }
     if samples.len() == 0u64 { fail AudioError.InvalidQoa }
     SoundClip { sample_rate: stream.sample_rate, channels: 2u32, samples }
