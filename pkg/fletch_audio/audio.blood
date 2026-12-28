@@ -375,6 +375,10 @@ pub fn SoundSlotMap.insert(mut m: SoundSlotMap, move clip: SoundClip) -> SoundId
     }
     let idx = m.slots.len().to_u32()
     let gen = 1u32
+    let need_free = m.slots.len() + 1u64
+    if m.free_list.cap() < need_free {
+        m.free_list.reserve(need_free - m.free_list.len())
+    }
     m.slots.push(SoundSlot { gen, alive: true, clip: .Some(move clip) })
     m.live_count = m.live_count + 1u64
     SoundId { id: idx, gen, sample_rate, frames }
@@ -384,17 +388,21 @@ pub fn SoundSlotMap.insert_clone(mut m: SoundSlotMap, clip: SoundClip) -> SoundI
     m.insert(clip.clone())
 }
 
-pub fn SoundSlotMap.remove(mut m: SoundSlotMap, id: SoundId) -> bool {
-    if id.gen == 0u32 { return false }
+pub fn SoundSlotMap.take_remove(mut m: SoundSlotMap, id: SoundId) -> Option<SoundClip> {
+    if id.gen == 0u32 { return .None }
     let idx = id.id.to_u64()
-    if idx >= m.slots.len() { return false }
-    if !m.slots[idx].alive || m.slots[idx].gen != id.gen { return false }
+    if idx >= m.slots.len() { return .None }
+    if !m.slots[idx].alive || m.slots[idx].gen != id.gen { return .None }
     m.slots[idx].alive = false
-    m.slots[idx].clip = .None
+    let prev = std.mem.replace(mut m.slots[idx].clip, .None)
     m.slots[idx].gen = next_sound_gen(m.slots[idx].gen)
     m.free_list.push(id.id)
     m.live_count = m.live_count - 1u64
-    true
+    prev
+}
+
+pub fn SoundSlotMap.remove(mut m: SoundSlotMap, id: SoundId) -> bool {
+    m.take_remove(id) is .Some(_)
 }
 
 pub fn SoundSlotMap.is_valid(m: SoundSlotMap, id: SoundId) -> bool {
@@ -1062,14 +1070,50 @@ priv fn DspChain.new() -> DspChain {
     }
 }
 
-priv fn DspChain.set_effect(mut c: DspChain, slot: u32, effect: AudioEffect, reverb_total: u64) {
+/// Pre-allocated DSP scratch buffers created outside the audio-thread lock and swapped in O(1).
+pub struct DspEffectBufs {
+    delay: Vec<f32>
+    reverb: Vec<f32>
+    chorus: Vec<f32>
+}
+
+pub fn DspEffectBufs.empty() -> DspEffectBufs {
+    let d: Vec<f32> = []
+    let r: Vec<f32> = []
+    let c: Vec<f32> = []
+    DspEffectBufs { delay: d, reverb: r, chorus: c }
+}
+
+/// Opaque handle holding retired music buffers/streams so callers can drop them outside the audio lock.
+pub struct RetiredMusic {
+    qoa: Option<QoaStream>
+    mp3: Option<Mp3Stream>
+    ogg: Option<OggStream>
+    wav: Option<SoundClip>
+    pcm_buf: Vec<f32>
+    qoa_loop_head: Vec<f32>
+}
+
+priv fn DspChain.set_effect_with_bufs(
+    mut c: DspChain,
+    slot: u32,
+    effect: AudioEffect,
+    reverb_total: u64,
+    move bufs: DspEffectBufs,
+) -> DspEffectBufs {
     let idx = slot.to_u64()
-    if idx >= MAX_EFFECT_SLOTS { return }
+    if idx >= MAX_EFFECT_SLOTS { return move bufs }
+    let ret = move bufs
     let same = effect_tag(c.effects[idx].effect) == effect_tag(effect)
     match effect {
         .Delay { .. } => {
             if c.delay_bufs[idx].len() < DELAY_BUF_FLOATS {
-                c.delay_bufs[idx] = Vec.filled(DELAY_BUF_FLOATS, 0.0f32)
+                if ret.delay.len() >= DELAY_BUF_FLOATS {
+                    let old = std.mem.replace(mut c.delay_bufs[idx], move ret.delay)
+                    ret.delay = move old
+                } else {
+                    c.delay_bufs[idx] = Vec.filled(DELAY_BUF_FLOATS, 0.0f32)
+                }
                 c.delay_writes[idx] = 0u64
             } else if !same {
                 for elem in mut c.delay_bufs[idx] { elem = 0.0f32 }
@@ -1078,7 +1122,12 @@ priv fn DspChain.set_effect(mut c: DspChain, slot: u32, effect: AudioEffect, rev
         }
         .Reverb { .. } => {
             if c.reverb_bufs[idx].len() < reverb_total {
-                c.reverb_bufs[idx] = Vec.filled(reverb_total, 0.0f32)
+                if ret.reverb.len() >= reverb_total {
+                    let old = std.mem.replace(mut c.reverb_bufs[idx], move ret.reverb)
+                    ret.reverb = move old
+                } else {
+                    c.reverb_bufs[idx] = Vec.filled(reverb_total, 0.0f32)
+                }
                 c.reverb_pos[idx] = [0u64; 12]
                 c.reverb_lp[idx] = [0.0f32; 8]
             } else if !same {
@@ -1089,7 +1138,12 @@ priv fn DspChain.set_effect(mut c: DspChain, slot: u32, effect: AudioEffect, rev
         }
         .Chorus { .. } => {
             if c.chorus_bufs[idx].len() < CHORUS_BUF_FLOATS {
-                c.chorus_bufs[idx] = Vec.filled(CHORUS_BUF_FLOATS, 0.0f32)
+                if ret.chorus.len() >= CHORUS_BUF_FLOATS {
+                    let old = std.mem.replace(mut c.chorus_bufs[idx], move ret.chorus)
+                    ret.chorus = move old
+                } else {
+                    c.chorus_bufs[idx] = Vec.filled(CHORUS_BUF_FLOATS, 0.0f32)
+                }
                 c.chorus_writes[idx] = 0u64
                 c.chorus_phases[idx] = 0.0f32
             } else if !same {
@@ -1112,6 +1166,11 @@ priv fn DspChain.set_effect(mut c: DspChain, slot: u32, effect: AudioEffect, rev
         if effect_tag(c.effects[i].effect) != 0u8 { active = true }
     }
     c.has_active = active
+    move ret
+}
+
+priv fn DspChain.set_effect(mut c: DspChain, slot: u32, effect: AudioEffect, reverb_total: u64) {
+    let _ = c.set_effect_with_bufs(slot, effect, reverb_total, DspEffectBufs.empty())
 }
 
 priv fn DspChain.clear(mut c: DspChain) {
@@ -1550,9 +1609,14 @@ pub fn Mixer.load_sound_clone(mut m: Mixer, clip: SoundClip) -> SoundId {
     m.sounds.insert_clone(clip)
 }
 
-pub fn Mixer.unload_sound(mut m: Mixer, id: SoundId) -> bool {
+/// Detaches a loaded sound clip so callers can free its PCM buffer outside the audio lock.
+pub fn Mixer.take_unload_sound(mut m: Mixer, id: SoundId) -> Option<SoundClip> {
     m.stop_sound(id)
-    m.sounds.remove(id)
+    m.sounds.take_remove(id)
+}
+
+pub fn Mixer.unload_sound(mut m: Mixer, id: SoundId) -> bool {
+    m.take_unload_sound(id) is .Some(_)
 }
 
 pub fn Mixer.is_sound_valid(m: Mixer, id: SoundId) -> bool {
@@ -1903,20 +1967,44 @@ pub fn Mixer.update_voice_3d(mut m: Mixer, voice_idx: i32, source: AudioSource3D
     m.voices[u].lpf_alpha = sm.lpf_alpha
 }
 
-pub fn Mixer.set_master_effect(mut m: Mixer, slot: u32, effect: AudioEffect) {
+/// Pre-allocates backing storage required by `effect` so callers can swap it in under zero-alloc lock.
+pub fn Mixer.prepare_effect_bufs(sample_rate: u32, effect: AudioEffect) -> DspEffectBufs {
+    let sr = if sample_rate == 0u32 { 48000u32 } else { std.num.clamp(sample_rate, 8000u32, 192000u32) }
+    let reverb_total = scale_reverb_lengths(sr).2
+    let bufs = DspEffectBufs.empty()
+    match effect {
+        .Delay { .. } => { bufs.delay = Vec.filled(DELAY_BUF_FLOATS, 0.0f32) }
+        .Reverb { .. } => { bufs.reverb = Vec.filled(reverb_total, 0.0f32) }
+        .Chorus { .. } => { bufs.chorus = Vec.filled(CHORUS_BUF_FLOATS, 0.0f32) }
+        .None | .Gain { .. } | .LowPass { .. } | .HighPass { .. } | .SoftClip { .. } | .LowPassQ { .. } | .HighShelf { .. } => {}
+    }
+    move bufs
+}
+
+pub fn Mixer.set_master_effect_with_bufs(mut m: Mixer, slot: u32, effect: AudioEffect, move bufs: DspEffectBufs) -> DspEffectBufs {
     let rt = m.reverb_total
-    m.master_dsp.set_effect(slot, effect, rt)
+    m.master_dsp.set_effect_with_bufs(slot, effect, rt, move bufs)
+}
+
+pub fn Mixer.set_master_effect(mut m: Mixer, slot: u32, effect: AudioEffect) {
+    let bufs = Mixer.prepare_effect_bufs(m.sample_rate, effect)
+    let _ = m.set_master_effect_with_bufs(slot, effect, move bufs)
 }
 
 pub fn Mixer.clear_master_effects(mut m: Mixer) {
     m.master_dsp.clear()
 }
 
-pub fn Mixer.set_bus_effect(mut m: Mixer, bus: AudioBus, slot: u32, effect: AudioEffect) {
+pub fn Mixer.set_bus_effect_with_bufs(mut m: Mixer, bus: AudioBus, slot: u32, effect: AudioEffect, move bufs: DspEffectBufs) -> DspEffectBufs {
     let bi = audio_bus_index(bus)
-    if bi >= m.bus_dsp.len() { return }
+    if bi >= m.bus_dsp.len() { return move bufs }
     let rt = m.reverb_total
-    m.bus_dsp[bi].set_effect(slot, effect, rt)
+    m.bus_dsp[bi].set_effect_with_bufs(slot, effect, rt, move bufs)
+}
+
+pub fn Mixer.set_bus_effect(mut m: Mixer, bus: AudioBus, slot: u32, effect: AudioEffect) {
+    let bufs = Mixer.prepare_effect_bufs(m.sample_rate, effect)
+    let _ = m.set_bus_effect_with_bufs(bus, slot, effect, move bufs)
 }
 
 pub fn Mixer.clear_bus_effects(mut m: Mixer, bus: AudioBus) {
@@ -1925,13 +2013,19 @@ pub fn Mixer.clear_bus_effects(mut m: Mixer, bus: AudioBus) {
     m.bus_dsp[bi].clear()
 }
 
-priv fn reset_music_slot(mut slot: MusicSlot, kind: MusicKind, sr: u32, total: u64) {
-    let buf: Vec<f32> = match kind {
-        .Qoa => Vec.filled((QOA_FRAME_LEN + 1u64) * 2u64, 0.0f32),
-        .Mp3 => Vec.filled((MP3_MAX_FRAME_LEN + 1u64) * 2u64, 0.0f32),
-        .Ogg => Vec.filled((OGG_MAX_FRAME_LEN + 1u64) * 2u64, 0.0f32),
-        _ => [],
-    }
+pub fn Mixer.prepare_qoa_pcm_buf() -> Vec<f32> {
+    Vec.filled((QOA_FRAME_LEN + 1u64) * 2u64, 0.0f32)
+}
+
+pub fn Mixer.prepare_mp3_pcm_buf() -> Vec<f32> {
+    Vec.filled((MP3_MAX_FRAME_LEN + 1u64) * 2u64, 0.0f32)
+}
+
+pub fn Mixer.prepare_ogg_pcm_buf() -> Vec<f32> {
+    Vec.filled((OGG_MAX_FRAME_LEN + 1u64) * 2u64, 0.0f32)
+}
+
+priv fn reset_music_slot_with_buf(mut slot: MusicSlot, kind: MusicKind, sr: u32, total: u64, move buf: Vec<f32>) {
     let head: Vec<f32> = []
     slot.alive = true
     slot.kind = kind
@@ -1974,18 +2068,33 @@ priv fn reset_music_slot(mut slot: MusicSlot, kind: MusicKind, sr: u32, total: u
     slot.wav = .None
 }
 
-pub fn Mixer.insert_music_qoa(mut m: Mixer, move stream: QoaStream) -> MusicId fails { AudioError } {
+priv fn reset_music_slot(mut slot: MusicSlot, kind: MusicKind, sr: u32, total: u64) {
+    let buf: Vec<f32> = match kind {
+        .Qoa => Mixer.prepare_qoa_pcm_buf(),
+        .Mp3 => Mixer.prepare_mp3_pcm_buf(),
+        .Ogg => Mixer.prepare_ogg_pcm_buf(),
+        _ => [],
+    }
+    reset_music_slot_with_buf(mut slot, kind, sr, total, move buf)
+}
+
+pub fn Mixer.insert_music_qoa_with_buf(mut m: Mixer, move stream: QoaStream, move buf: Vec<f32>) -> MusicId fails { AudioError } {
     let sr = stream.sample_rate
     let total = stream.total_frames
     for i in 0..m.music.len() {
         if !m.music[i].alive {
             let gen = m.music[i].gen
-            reset_music_slot(mut m.music[i], .Qoa, sr, total)
+            reset_music_slot_with_buf(mut m.music[i], .Qoa, sr, total, move buf)
             m.music[i].qoa = .Some(move stream)
             return MusicId { id: i.to_u32(), gen, sample_rate: sr, total_frames: sat_u32(total) }
         }
     }
     fail AudioError.InvalidMusic
+}
+
+pub fn Mixer.insert_music_qoa(mut m: Mixer, move stream: QoaStream) -> MusicId fails { AudioError } {
+    let buf = Mixer.prepare_qoa_pcm_buf()
+    m.insert_music_qoa_with_buf(move stream, move buf)?
 }
 
 pub fn Mixer.load_music_qoa(mut m: Mixer, bytes: [u8]) -> MusicId fails { AudioError } {
@@ -2018,13 +2127,13 @@ pub fn Mixer.load_music_wav(mut m: Mixer, bytes: [u8]) -> MusicId fails { AudioE
     m.insert_music_wav(move clip)?
 }
 
-pub fn Mixer.insert_music_ogg(mut m: Mixer, move stream: OggStream) -> MusicId fails { AudioError } {
+pub fn Mixer.insert_music_ogg_with_buf(mut m: Mixer, move stream: OggStream, move buf: Vec<f32>) -> MusicId fails { AudioError } {
     let sr = stream.sample_rate
     let total = stream.total_frames
     for i in 0..m.music.len() {
         if !m.music[i].alive {
             let gen = m.music[i].gen
-            reset_music_slot(mut m.music[i], .Ogg, sr, total)
+            reset_music_slot_with_buf(mut m.music[i], .Ogg, sr, total, move buf)
             m.music[i].ogg = .Some(move stream)
             return MusicId { id: i.to_u32(), gen, sample_rate: sr, total_frames: sat_u32(total) }
         }
@@ -2032,23 +2141,33 @@ pub fn Mixer.insert_music_ogg(mut m: Mixer, move stream: OggStream) -> MusicId f
     fail AudioError.InvalidMusic
 }
 
+pub fn Mixer.insert_music_ogg(mut m: Mixer, move stream: OggStream) -> MusicId fails { AudioError } {
+    let buf = Mixer.prepare_ogg_pcm_buf()
+    m.insert_music_ogg_with_buf(move stream, move buf)?
+}
+
 pub fn Mixer.load_music_ogg(mut m: Mixer, bytes: [u8]) -> MusicId fails { AudioError } {
     let stream = OggStream.open(bytes)?
     m.insert_music_ogg(move stream)?
 }
 
-pub fn Mixer.insert_music_mp3(mut m: Mixer, move stream: Mp3Stream) -> MusicId fails { AudioError } {
+pub fn Mixer.insert_music_mp3_with_buf(mut m: Mixer, move stream: Mp3Stream, move buf: Vec<f32>) -> MusicId fails { AudioError } {
     let sr = stream.sample_rate
     let total = stream.total_frames
     for i in 0..m.music.len() {
         if !m.music[i].alive {
             let gen = m.music[i].gen
-            reset_music_slot(mut m.music[i], .Mp3, sr, total)
+            reset_music_slot_with_buf(mut m.music[i], .Mp3, sr, total, move buf)
             m.music[i].mp3 = .Some(move stream)
             return MusicId { id: i.to_u32(), gen, sample_rate: sr, total_frames: sat_u32(total) }
         }
     }
     fail AudioError.InvalidMusic
+}
+
+pub fn Mixer.insert_music_mp3(mut m: Mixer, move stream: Mp3Stream) -> MusicId fails { AudioError } {
+    let buf = Mixer.prepare_mp3_pcm_buf()
+    m.insert_music_mp3_with_buf(move stream, move buf)?
 }
 
 pub fn Mixer.load_music_mp3(mut m: Mixer, bytes: [u8]) -> MusicId fails { AudioError } {
@@ -2062,26 +2181,31 @@ pub fn Mixer.is_music_valid(m: Mixer, id: MusicId) -> bool {
     idx < m.music.len() && m.music[idx].alive && m.music[idx].gen == id.gen
 }
 
-pub fn Mixer.unload_music(mut m: Mixer, id: MusicId) -> bool {
-    if !m.is_music_valid(id) { return false }
+/// Detaches a music slot's buffers and stream so callers can free heap memory outside the audio lock.
+pub fn Mixer.take_unload_music(mut m: Mixer, id: MusicId) -> Option<RetiredMusic> {
+    if !m.is_music_valid(id) { return .None }
     let idx = id.id.to_u64()
     m.music[idx].alive = false
     m.music[idx].kind = .None
     m.music[idx].playing = false
     m.music[idx].paused = false
-    m.music[idx].qoa = .None
-    m.music[idx].mp3 = .None
-    m.music[idx].ogg = .None
-    m.music[idx].wav = .None
+    let qoa = std.mem.replace(mut m.music[idx].qoa, .None)
+    let mp3 = std.mem.replace(mut m.music[idx].mp3, .None)
+    let ogg = std.mem.replace(mut m.music[idx].ogg, .None)
+    let wav = std.mem.replace(mut m.music[idx].wav, .None)
     let empty_buf: Vec<f32> = []
-    m.music[idx].pcm_buf = move empty_buf
+    let pcm_buf = std.mem.replace(mut m.music[idx].pcm_buf, move empty_buf)
     let empty_head: Vec<f32> = []
-    m.music[idx].qoa_loop_head = move empty_head
+    let qoa_loop_head = std.mem.replace(mut m.music[idx].qoa_loop_head, move empty_head)
     m.music[idx].qoa_loop_head_frames = 0u64
     m.music[idx].loop_xf_rem = 0u64
     m.music[idx].declick_rem = 0u64
     m.music[idx].gen = next_sound_gen(m.music[idx].gen)
-    true
+    .Some(RetiredMusic { qoa, mp3, ogg, wav, pcm_buf, qoa_loop_head })
+}
+
+pub fn Mixer.unload_music(mut m: Mixer, id: MusicId) -> bool {
+    m.take_unload_music(id) is .Some(_)
 }
 
 pub fn Mixer.play_music(mut m: Mixer, id: MusicId) {

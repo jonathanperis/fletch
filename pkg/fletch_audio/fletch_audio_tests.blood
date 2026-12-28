@@ -1238,4 +1238,52 @@ test "property: B15 header-mutating codec fuzz never traps" (seed: u64, mut rand
     assert ok_o && ok_m && ok_q
 }
 
+@budget(max_heap_allocs: 0)
+priv fn swap_effects_zero_alloc(
+    mut m: Mixer,
+    move delay_bufs: DspEffectBufs,
+    move reverb_bufs: DspEffectBufs,
+    move chorus_bufs: DspEffectBufs,
+    move bus_bufs: DspEffectBufs,
+) -> (DspEffectBufs, DspEffectBufs, DspEffectBufs, DspEffectBufs) {
+    let old0 = m.set_master_effect_with_bufs(0u32, AudioEffect.Delay { delay_ms: 80.0f32, feedback: 0.3f32, mix: 0.25f32 }, move delay_bufs)
+    let old1 = m.set_master_effect_with_bufs(1u32, AudioEffect.Reverb { room_size: 0.5f32, damping: 0.3f32, mix: 0.2f32 }, move reverb_bufs)
+    let old2 = m.set_master_effect_with_bufs(2u32, AudioEffect.Chorus { rate_hz: 1.5f32, depth_ms: 5.0f32, mix: 0.2f32 }, move chorus_bufs)
+    let old3 = m.set_bus_effect_with_bufs(.Sfx, 0u32, AudioEffect.Delay { delay_ms: 40.0f32, feedback: 0.2f32, mix: 0.2f32 }, move bus_bufs)
+    (move old0, move old1, move old2, move old3)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn take_unload_zero_alloc(mut m: Mixer, sid: SoundId, mid: MusicId) -> (Option<SoundClip>, Option<RetiredMusic>) {
+    let s = m.take_unload_sound(sid)
+    let mu = m.take_unload_music(mid)
+    (move s, move mu)
+}
+
+test "B15 off-lock DSP effect swap and take_unload execute with zero heap allocations" {
+    let m = Mixer.new(48000u32)
+    let clip = SoundClip.sine(48000u32, 440.0f32, 0.05f32, 0.5f32)
+    let sid = m.load_sound_clone(clip)
+    let mid = m.insert_music_wav(move clip)?
+    let d_buf = Mixer.prepare_effect_bufs(48000u32, AudioEffect.Delay { delay_ms: 80.0f32, feedback: 0.3f32, mix: 0.25f32 })
+    let r_buf = Mixer.prepare_effect_bufs(48000u32, AudioEffect.Reverb { room_size: 0.5f32, damping: 0.3f32, mix: 0.2f32 })
+    let c_buf = Mixer.prepare_effect_bufs(48000u32, AudioEffect.Chorus { rate_hz: 1.5f32, depth_ms: 5.0f32, mix: 0.2f32 })
+    let b_buf = Mixer.prepare_effect_bufs(48000u32, AudioEffect.Delay { delay_ms: 40.0f32, feedback: 0.2f32, mix: 0.2f32 })
+    let _olds = swap_effects_zero_alloc(mut m, move d_buf, move r_buf, move c_buf, move b_buf)
+    let _ = m.play(sid, 0.8f32, 0.0f32, 1.0f32, false)
+    let out: Vec<f32> = Vec.filled(1024u64, 0.0f32)
+    assert mixer_render_dsp_zero_alloc(mut m, mut out) == 512u64
+    let peak: f32 = 0.0f32
+    for i in 0..out.len() {
+        assert std.f32.is_finite(out[i])
+        peak = std.f32.max(peak, std.f32.abs(out[i]))
+    }
+    assert peak > 0.05f32
+    let retired = take_unload_zero_alloc(mut m, sid, mid)
+    assert retired.0 is .Some(_)
+    assert retired.1 is .Some(_)
+    assert !m.is_sound_valid(sid)
+    assert !m.is_music_valid(mid)
+}
+
 
