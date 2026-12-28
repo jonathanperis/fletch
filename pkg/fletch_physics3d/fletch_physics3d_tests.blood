@@ -2021,6 +2021,20 @@ test "property: M81 wide_support_x8, SAT hull collision, and bullet CCD stay fin
     let w_i = wide_support_x8(vx, vy, vz, n, dir)
     assert w_i < n
     assert approx_eq(pts[s_i].dot(dir), pts[w_i].dot(dir), 1e-3f32)
+    // Also exercise SAT box-hull collision and fast bullet non-tunneling inside this property test.
+    if ConvexHull3D.from_points(pts) is .Some(hull) {
+        let off = math.Vec3.new((random.pick(60u64).to_f32() - 30.0f32) * 0.2f32, 0.0f32, 0.0f32)
+        let hc = gjk_collide_box_hull_sat_reject(math.Vec3.ZERO, math.Quat.IDENTITY, math.Vec3.splat(0.4f32), hull, off, math.Quat.IDENTITY)
+        assert hc.normal.is_finite() && std.f32.is_finite(hc.penetration)
+    }
+    let bpw = PhysicsWorld3D.new(math.Vec3.ZERO, 8u64, 16u64)
+    let _wall = bpw.spawn(Body3DDef.static_box(math.Vec3.new(2.0f32, 0.0f32, 0.0f32), math.Vec3.new(0.05f32, 2.0f32, 2.0f32)))
+    let spd = 200.0f32 + random.pick(300u64).to_f32()
+    let bul = bpw.spawn(Body3DDef { kind: .Dynamic, shape: .Sphere { radius: 0.15f32 }, pos: math.Vec3.new(0.0f32, 0.0f32, 0.0f32), vel: math.Vec3.new(spd, 0.0f32, 0.0f32), mass: 1.0f32, is_bullet: true })
+    let _ = bpw.step(1.0f32 / 60.0f32, 4u32)
+    if bpw.position(bul) is .Some(bp) {
+        assert bp.is_finite() && bp.x < 2.0f32
+    }
     let _ = seed
 }
 
@@ -3787,4 +3801,97 @@ priv fn test_bvh_ray_aabb(ray: math.Ray, box: math.Aabb, max_dist: f32) -> (bool
         }
     }
     (std.f32.is_finite(tmin), tmin)
+}
+
+test "B15 collision3d/gjk3d/quad_bvh3d/character3d regressions" {
+    let dt = 1.0f32 / 60.0f32
+    let qf = QueryFilter3D.default()
+
+    // 1. Heightfield origin.y != 0: distance_shape must NOT double-add origin.y.
+    let cw_hf = CollisionWorld3D.new(8u64)
+    let tf = fletch_3d.TerrainField.flat(8u32, 8u32, 2.0f32, math.Vec3.new(-8.0f32, 50.0f32, -8.0f32), 0.0f32)
+    let hf_id = cw_hf.register_heightfield(move tf)
+    let _hf_c = cw_hf.spawn(Collider3DDef.static_heightfield(math.Vec3.ZERO, hf_id))
+    cw_hf.sync_broadphase()
+    let d_above = cw_hf.distance_shape(.Sphere { radius: 0.5f32 }, math.Vec3.new(0.0f32, 60.0f32, 0.0f32), math.Quat.IDENTITY, 20.0f32, qf)
+    assert d_above.hit && !d_above.overlapping && approx_eq(d_above.distance, 9.5f32, 0.05f32)
+    let d_below = cw_hf.distance_shape(.Sphere { radius: 0.5f32 }, math.Vec3.new(0.0f32, 49.0f32, 0.0f32), math.Quat.IDENTITY, 20.0f32, qf)
+    assert d_below.hit && d_below.overlapping && d_below.distance == 0.0f32
+
+    // 2. QuadBvh3D SAH rebuild, dir = 1e-19 reciprocal guard, max_t == 0, and front-to-back parity.
+    let qb = QuadBvh3D.new(32u64)
+    for k in 0..24u32 {
+        let fx = k.to_f32() * 2.0f32
+        qb.items.push(QuadBvhItem3D { min_x: fx - 0.5f32, min_y: -0.5f32, min_z: -0.5f32, max_x: fx + 0.5f32, max_y: 0.5f32, max_z: 0.5f32, slot: k })
+    }
+    qb.rebuild_from_items()
+    let hits: [u32; 32] = [0u32; 32]
+    let n_tiny = quad_bvh3d_query_ray(qb.nodes, qb.root, math.Vec3.new(0.0f32, 0.0f32, -5.0f32), math.Vec3.new(1e-19f32, 0.0f32, 1.0f32), 20.0f32, mut hits)
+    assert n_tiny == 1u64 && hits[0u64] == 0u32
+    let n_zero_t = quad_bvh3d_query_ray(qb.nodes, qb.root, math.Vec3.new(4.0f32, 0.0f32, 0.0f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32), 0.0f32, mut hits)
+    assert n_zero_t >= 1u64
+    let saw_2 = for hi in 0..n_zero_t { if hits[hi] == 2u32 { break true } } else { false }
+    assert saw_2
+    let n_ray = quad_bvh3d_query_ray(qb.nodes, qb.root, math.Vec3.new(-2.0f32, 0.0f32, 0.0f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32), 100.0f32, mut hits)
+    assert n_ray == 24u64
+
+    // 3. Tiny-scale (1e-3 m) ConvexHull3D inertia & GJK/EPA + rotated flat-face hull trace.
+    let s = 0.001f32
+    let tiny_pts: [math.Vec3; 8] = [
+        math.Vec3.new(-s, -s, -s), math.Vec3.new(s, -s, -s), math.Vec3.new(-s, s, -s), math.Vec3.new(s, s, -s),
+        math.Vec3.new(-s, -s, s), math.Vec3.new(s, -s, s), math.Vec3.new(-s, s, s), math.Vec3.new(s, s, s),
+    ]
+    let .Some(th) = ConvexHull3D.from_points(tiny_pts) else { assert false; return }
+    assert th.inertia_unit_mass.x < 1e-4f32 && th.inertia_unit_mass.x > 0.0f32
+    let c_tiny = gjk_collide_hulls_sat_reject(th, math.Vec3.ZERO, math.Quat.IDENTITY, th, math.Vec3.new(0.005f32, 0.0f32, 0.0f32), math.Quat.IDENTITY)
+    assert !c_tiny.hit
+
+    let cw_rot = CollisionWorld3D.new(8u64)
+    let unit_pts: [math.Vec3; 8] = [
+        math.Vec3.new(-1.0f32, -1.0f32, -1.0f32), math.Vec3.new(1.0f32, -1.0f32, -1.0f32),
+        math.Vec3.new(-1.0f32, 1.0f32, -1.0f32), math.Vec3.new(1.0f32, 1.0f32, -1.0f32),
+        math.Vec3.new(-1.0f32, -1.0f32, 1.0f32), math.Vec3.new(1.0f32, -1.0f32, 1.0f32),
+        math.Vec3.new(-1.0f32, 1.0f32, 1.0f32), math.Vec3.new(1.0f32, 1.0f32, 1.0f32),
+    ]
+    let .Some(uh) = ConvexHull3D.from_points(unit_pts) else { assert false; return }
+    let uh_id = cw_rot.register_hull(move uh)
+    let _ = cw_rot.spawn(Collider3DDef.static_hull(math.Vec3.ZERO, uh_id).with_rotation(math.Quat.from_rotation_y(0.35f32)))
+    cw_rot.sync_broadphase()
+    let tr_rot = cw_rot.trace_hull(.Box { half_extents: math.Vec3.splat(0.4f32) }, math.Vec3.new(0.0f32, 4.0f32, 0.0f32), math.Quat.from_rotation_y(0.35f32), math.Vec3.new(0.0f32, -8.0f32, 0.0f32), qf)
+    assert tr_rot.hit && tr_rot.normal.y > 0.9f32 && tr_rot.normal.is_finite()
+    // Initial overlap in trace_hull returns a valid opposing normal (never stale -delta_a if separating).
+    let tr_ov = cw_rot.trace_hull(.Sphere { radius: 0.5f32 }, math.Vec3.new(0.0f32, 1.2f32, 0.0f32), math.Quat.IDENTITY, math.Vec3.new(0.0f32, -1.0f32, 0.0f32), qf)
+    assert tr_ov.hit && tr_ov.normal.is_finite() && tr_ov.normal.dot(math.Vec3.new(0.0f32, -1.0f32, 0.0f32)) < 0.0f32
+
+    // 4. CharacterState3D.step clears stale ground_body handle.
+    let ep: [math.Vec3; 3] = [math.Vec3.new(-1.0f32, -10.0f32, -1.0f32), math.Vec3.new(1.0f32, -10.0f32, -1.0f32), math.Vec3.new(0.0f32, -10.0f32, 1.0f32)]
+    let ei: [u32; 3] = [0u32, 1u32, 2u32]
+    let bvh_empty = fletch_3d.Bvh3D.build_triangles(ep, ei)
+    let ws = CharacterWorkspace3D.with_capacity(16u64)
+    let st_c = CharacterState3D.at(math.Vec3.ZERO)
+    st_c.ground_body = Body3DId { id: 3u32, gen: 1u32 }
+    st_c.step(CharacterConfig3D.default(), CharacterInput3D.IDLE, bvh_empty, mut ws, dt)
+    assert st_c.ground_body.is_none()
+
+    // 5. Moving platform buffered jump does NOT double-apply platform velocity in one tick.
+    let pw_mp = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 16u64, 64u64)
+    let cw_mp = CollisionWorld3D.new(16u64)
+    let plat = pw_mp.spawn(Body3DDef {
+        kind: .Kinematic,
+        shape: .Box { half_extents: math.Vec3.new(4.0f32, 0.5f32, 4.0f32) },
+        pos: math.Vec3.new(0.0f32, -0.5f32, 0.0f32),
+        vel: math.Vec3.new(6.0f32, 0.0f32, 0.0f32),
+        mass: 0.0f32,
+    })
+    let _pc = cw_mp.spawn_from_body3d(pw_mp, plat, fletch_core.CollisionFilter.world_solid(), fletch_core.SurfacePropId.DEFAULT)
+    cw_mp.sync_broadphase()
+    let cfg_mp = CharacterConfig3D.default()
+    let ch_bj = CharacterState3D.at(math.Vec3.new(0.0f32, 0.0f32, 0.0f32))
+    ch_bj.grounded = true
+    ch_bj.ground_body = plat
+    ch_bj.jump_buffer = 0.05f32
+    let x_pre = ch_bj.pos.x
+    let s_bj = ch_bj.step_in_physics_world(cfg_mp, CharacterInput3D { wish_vel: math.Vec3.ZERO, jump_pressed: false, jump_held: true }, mut pw_mp, cw_mp, qf, dt)
+    assert s_bj.jumped
+    assert (ch_bj.pos.x - x_pre) < 6.0f32 * dt * 1.35f32
 }

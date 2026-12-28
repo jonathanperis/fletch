@@ -32,7 +32,7 @@ pub fn QuadBvhNode3D.empty() -> QuadBvhNode3D {
     }
 }
 
-/// fletch_core.Input AABB entry stored inside `QuadBvh3D.items`.
+/// Input AABB entry stored inside `QuadBvh3D.items`.
 @derive(Copy)
 pub struct QuadBvhItem3D {
     pub min_x: f32
@@ -136,6 +136,14 @@ priv fn quad_range_bounds(items: [QuadBvhItem3D], s: u64, e: u64) -> (f32, f32, 
     (mnx, mny, mnz, mxx, mxy, mxz, axis)
 }
 
+priv fn quad_sah_area(mnx: f32, mny: f32, mnz: f32, mxx: f32, mxy: f32, mxz: f32) -> f32 {
+    if mnx > mxx || mny > mxy || mnz > mxz { return 0.0f32 }
+    let dx = mxx - mnx
+    let dy = mxy - mny
+    let dz = mxz - mnz
+    dx * dy + dy * dz + dz * dx
+}
+
 priv fn quad_partition_range(mut items: [QuadBvhItem3D], s: u64, e: u64, axis: u32, force_median: bool) -> u64 {
     let cnt = e - s
     if cnt <= 1u64 { return s }
@@ -163,10 +171,72 @@ priv fn quad_partition_range(mut items: [QuadBvhItem3D], s: u64, e: u64, axis: u
     if !std.f32.is_finite(mid_val) || cmax <= cmin {
         return fallback
     }
+    // 8-bin binned SAH split selection when range is non-trivial.
+    let split_val = mid_val
+    if cnt >= 8u64 {
+        let b_cnt: [u32; 8] = [0u32; 8]
+        let b_mnx: [f32; 8] = [1e30f32; 8]; let b_mny: [f32; 8] = [1e30f32; 8]; let b_mnz: [f32; 8] = [1e30f32; 8]
+        let b_mxx: [f32; 8] = [-1e30f32; 8]; let b_mxy: [f32; 8] = [-1e30f32; 8]; let b_mxz: [f32; 8] = [-1e30f32; 8]
+        let inv_span = 8.0f32 / (cmax - cmin)
+        if std.f32.is_finite(inv_span) {
+            for k in s..e {
+                let it = items[k]
+                if !quad_item_finite(it) { continue }
+                let c = quad_item_center(it, axis)
+                let bi = std.num.clamp(((c - cmin) * inv_span).to_i64(), 0i64, 7i64).to_u64()
+                b_cnt[bi] = b_cnt[bi] + 1u32
+                if it.min_x < b_mnx[bi] { b_mnx[bi] = it.min_x }
+                if it.min_y < b_mny[bi] { b_mny[bi] = it.min_y }
+                if it.min_z < b_mnz[bi] { b_mnz[bi] = it.min_z }
+                if it.max_x > b_mxx[bi] { b_mxx[bi] = it.max_x }
+                if it.max_y > b_mxy[bi] { b_mxy[bi] = it.max_y }
+                if it.max_z > b_mxz[bi] { b_mxz[bi] = it.max_z }
+            }
+            let best_cost = 1e30f32
+            let best_bin = 4u64
+            for sb in 1u64..8u64 {
+                let lc = 0u32; let rc = 0u32
+                let lnx = 1e30f32; let lny = 1e30f32; let lnz = 1e30f32
+                let lxx = -1e30f32; let lxy = -1e30f32; let lxz = -1e30f32
+                let rnx = 1e30f32; let rny = 1e30f32; let rnz = 1e30f32
+                let rxx = -1e30f32; let rxy = -1e30f32; let rxz = -1e30f32
+                for bi in 0..8u64 {
+                    if b_cnt[bi] == 0u32 { continue }
+                    if bi < sb {
+                        lc = lc + b_cnt[bi]
+                        if b_mnx[bi] < lnx { lnx = b_mnx[bi] }
+                        if b_mny[bi] < lny { lny = b_mny[bi] }
+                        if b_mnz[bi] < lnz { lnz = b_mnz[bi] }
+                        if b_mxx[bi] > lxx { lxx = b_mxx[bi] }
+                        if b_mxy[bi] > lxy { lxy = b_mxy[bi] }
+                        if b_mxz[bi] > lxz { lxz = b_mxz[bi] }
+                    } else {
+                        rc = rc + b_cnt[bi]
+                        if b_mnx[bi] < rnx { rnx = b_mnx[bi] }
+                        if b_mny[bi] < rny { rny = b_mny[bi] }
+                        if b_mnz[bi] < rnz { rnz = b_mnz[bi] }
+                        if b_mxx[bi] > rxx { rxx = b_mxx[bi] }
+                        if b_mxy[bi] > rxy { rxy = b_mxy[bi] }
+                        if b_mxz[bi] > rxz { rxz = b_mxz[bi] }
+                    }
+                }
+                if lc == 0u32 || rc == 0u32 { continue }
+                let cost = lc.to_f32() * quad_sah_area(lnx, lny, lnz, lxx, lxy, lxz)
+                    + rc.to_f32() * quad_sah_area(rnx, rny, rnz, rxx, rxy, rxz)
+                if std.f32.is_finite(cost) && cost < best_cost {
+                    best_cost = cost
+                    best_bin = sb
+                }
+            }
+            if best_cost < 1e29f32 {
+                split_val = cmin + (cmax - cmin) * (best_bin.to_f32() * 0.125f32)
+            }
+        }
+    }
     let li = s
     let ri = e
     while li < ri {
-        if quad_item_center(items[li], axis) < mid_val {
+        if quad_item_center(items[li], axis) < split_val {
             li = li + 1u64
         } else {
             ri = ri - 1u64
@@ -393,12 +463,12 @@ pub fn quad_bvh3d_query_ray(
     if n_len == 0u64 || out_cap == 0u64 || root == QUAD_BVH_NONE || root.to_u64() >= n_len {
         return 0u64
     }
-    if !origin.is_finite() || !dir.is_finite() || !std.f32.is_finite(max_t) || max_t <= 0.0f32 {
+    if !origin.is_finite() || !dir.is_finite() || !std.f32.is_finite(max_t) || max_t < 0.0f32 {
         return 0u64
     }
-    let zx = std.f32.abs(dir.x) < 1e-20f32
-    let zy = std.f32.abs(dir.y) < 1e-20f32
-    let zz = std.f32.abs(dir.z) < 1e-20f32
+    let zx = std.f32.abs(dir.x) < 1e-12f32
+    let zy = std.f32.abs(dir.y) < 1e-12f32
+    let zz = std.f32.abs(dir.z) < 1e-12f32
     if zx && zy && zz { return 0u64 }
     let ox_v = std.simd.f32x4.splat(origin.x)
     let oy_v = std.simd.f32x4.splat(origin.y)
@@ -406,11 +476,15 @@ pub fn quad_bvh3d_query_ray(
     let inv_dx_s = if zx { 0.0f32 } else { 1.0f32 / dir.x }
     let inv_dy_s = if zy { 0.0f32 } else { 1.0f32 / dir.y }
     let inv_dz_s = if zz { 0.0f32 } else { 1.0f32 / dir.z }
+    if !std.f32.is_finite(inv_dx_s) { inv_dx_s = 0.0f32; zx = true }
+    if !std.f32.is_finite(inv_dy_s) { inv_dy_s = 0.0f32; zy = true }
+    if !std.f32.is_finite(inv_dz_s) { inv_dz_s = 0.0f32; zz = true }
     let idx_v = std.simd.f32x4.splat(inv_dx_s)
     let idy_v = std.simd.f32x4.splat(inv_dy_s)
     let idz_v = std.simd.f32x4.splat(inv_dz_s)
     let zero_v = std.simd.f32x4.splat(0.0f32)
     let max_t_v = std.simd.f32x4.splat(max_t)
+    let gamma3_v = std.simd.f32x4.splat(1.0000004f32)
     let all_true = std.simd.boolx4.splat(true)
 
     let stack: [u32; 128] = [0u32; 128]
@@ -448,11 +522,16 @@ pub fn quad_bvh3d_query_ray(
         let ok_z = if zz { (oz_v >= mnz) & (oz_v <= mxz) } else { all_true }
 
         let tmin = std.simd.f32x4.max(std.simd.f32x4.max(tmin_x, tmin_y), std.simd.f32x4.max(tmin_z, zero_v))
-        let tmax = std.simd.f32x4.min(std.simd.f32x4.min(tmax_x, tmax_y), std.simd.f32x4.min(tmax_z, max_t_v))
+        let tmax = std.simd.f32x4.mul(std.simd.f32x4.min(std.simd.f32x4.min(tmax_x, tmax_y), std.simd.f32x4.min(tmax_z, max_t_v)), gamma3_v)
         let non_empty = (mnx <= mxx) & (mny <= mxy) & (mnz <= mxz)
         let hit_m = non_empty & ok_x & ok_y & ok_z & (tmax >= tmin)
         let mask = std.simd.boolx4.bitmask(hit_m)
         if mask == 0u32 { continue }
+        // Push hit internal children far-to-near so stack top visits nearest lane first.
+        let tmin_arr = std.simd.f32x4.to_array(tmin)
+        let pend_c: [u32; 4] = [0u32; 4]
+        let pend_t: [f32; 4] = [0.0f32; 4]
+        let pend_n = 0u64
         for k in 0..4u64 {
             if ((mask >> k.to_u32()) & 1u32) == 0u32 { continue }
             let ch = nd.child[k]
@@ -462,8 +541,32 @@ pub fn quad_bvh3d_query_ray(
                     out_slots[out_n] = ch & QUAD_BVH_SLOT_MASK
                     out_n = out_n + 1u64
                 }
-            } else if ch.to_u64() < n_len && sp < QUAD_BVH_STACK_CAP {
-                stack[sp] = ch
+            } else if ch.to_u64() < n_len && pend_n < 4u64 {
+                pend_c[pend_n] = ch
+                pend_t[pend_n] = tmin_arr[k]
+                pend_n = pend_n + 1u64
+            }
+        }
+        for i in 1u64..pend_n {
+            if i >= 4u64 { break }
+            let kc = pend_c[i]
+            let kt = pend_t[i]
+            let j = i
+            while j > 0u64 && j < 4u64 {
+                let p = j - 1u64
+                if pend_t[p] >= kt { break }
+                pend_c[j] = pend_c[p]
+                pend_t[j] = pend_t[p]
+                j = p
+            }
+            if j < 4u64 {
+                pend_c[j] = kc
+                pend_t[j] = kt
+            }
+        }
+        for pi in 0..pend_n {
+            if pi < 4u64 && sp < QUAD_BVH_STACK_CAP {
+                stack[sp] = pend_c[pi]
                 sp = sp + 1u64
             }
         }
