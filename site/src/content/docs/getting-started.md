@@ -5,7 +5,7 @@ section: Start
 order: 1
 ---
 
-Fletch is a modular 2D/3D game and graphics engine written in **Blood `0.0.22`**. All eight engine packages declare zero capabilities (`caps: []`) and zero FFI, so game logic compiles and tests identically in headless CI, native desktop windows, and zero-import Wasm32 browsers.
+Fletch is a modular 2D/3D game and graphics engine written in **Blood `0.0.22`**. All ten pure packages declare zero capabilities (`caps: []`) and zero FFI, so game logic compiles and tests identically in headless CI, native desktop windows, and zero-import Wasm32 browsers.
 
 ## Prerequisites
 

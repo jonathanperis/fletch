@@ -25,7 +25,7 @@ Fletch separates **geometric queries & character movement** (`CollisionWorld2D` 
 
 ```blood
 let cw = fletch_physics2d.CollisionWorld2D.new(512u64)
-let pw = fletch_physics2d.PhysicsWorld2D.new(256u64)
+let pw = fletch_physics2d.PhysicsWorld2D.new(math.Vec2.new(0.0f32, 980.0f32))
 let _ = cw.spawn_tilemap(
     move tilemap,
     math.Vec2.ZERO,
@@ -74,4 +74,4 @@ let stats = pw.finish_island_step(step)
 - **[`Ragdoll3D`](/fletch/api/fletch_physics3d/#ragdoll3d):** pairs `PhysicsWorld3D` with `fletch_3d.Skeleton` (`spawn_from_defs` and 10-limb/9-joint `spawn_humanoid_preset`), supporting kinematic pose tracking, dynamic promotion, clean sleep settling, and zero-alloc `sync_to_pose_into`.
 - **[`Cloth3D`](/fletch/api/fletch_physics3d/#cloth3d):** zero-alloc XPBD cloth and rope with 8-wide SIMD graph-colored distance/shear constraints, dihedral bending, wind, sphere/heightfield/world collision, and double-sided `build_mesh_into`.
 
-See [Testing, Proofs & Benchmarks](/fletch/docs/verification/) for verified head-to-head results against Box2D `v3.1.1` and Jolt Physics `v5.7.0`.
+See [Testing, Proofs & Benchmarks](/fletch/docs/verification/) for verified head-to-head results against Box2D `v3.2.0` and Jolt Physics `v5.7.0`.

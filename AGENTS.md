@@ -23,7 +23,7 @@ Native 2D/3D game and graphics engine written in **Blood `0.0.22`** *(earlier Be
 - **Run demo:** `blood run hello_frame.main`.
 - **Hot-loop proof:** `blood profile <fn> --prove` (standalone — cannot mix with `--fn`/`--static`/`--asm`/`--release`).
 - **Shared native cores:** Edit Metal, Vulkan, and SPSC ring logic only in `c_shared/`, then run `bash scripts/sync_shims.sh && bash scripts/sync_shims.sh --check` (`9/9` mirrors).
-- **Pure package boundary:** All pure packages (`fletch_core`, `fletch_audio`, `fletch_physics2d`, `fletch_2d`, `fletch_ui`, `fletch_3d`, `fletch_physics3d`, `fletch`) keep `caps: []`, `test_caps: []`, zero FFI, and zero `std.*` effect leaks.
+- **Pure package boundary:** All pure packages (`fletch_core`, `fletch_audio`, `fletch_physics2d`, `fletch_2d`, `fletch_ui`, `fletch_3d`, `fletch_vk`, `fletch_metal_core`, `fletch_physics3d`, `fletch`) keep `caps: []`, `test_caps: []`, zero FFI, and zero `std.*` effect leaks.
 
 ## Non-Negotiable Conventions
 

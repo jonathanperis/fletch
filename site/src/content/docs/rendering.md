@@ -61,7 +61,7 @@ Write vertex and fragment shaders once in WGSL and compile lazily to MSL 3.x, GL
 - `SHADER_3D_CLAY_STRATA_WGSL` — procedural tri-planar rock/clay strata
 
 ```blood
-let water_sh = fletch_3d.load_shader_3d_wgsl(fletch_3d.SHADER_3D_WATER_WGSL)?
+let water_sh = fletch_3d.load_shader_3d_wgsl("water", fletch_3d.SHADER_3D_WATER_WGSL)?
 fletch_3d.begin_shader_mode_3d(water_sh, time_sec)
 fletch_3d.draw_mesh_3d(water_mesh, water_xf, fletch_core.TextureId.NONE, fletch_core.WHITE)
 fletch_3d.end_shader_mode_3d()

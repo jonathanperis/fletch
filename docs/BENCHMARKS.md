@@ -9,51 +9,65 @@ All benchmarks run with release optimization (`--release`, LLVM `-O3`, ThinLTO f
 - **Methodology:** Head-to-head runs perform `1` warmup + `5` timed runs and report the **median**. External competitor binaries are pinned at exact commits and built from source on the same machine and ISA.
 
 Pinned competitor baselines used in Section 2:
-- **Box2D `v3.1.1`** (`8c661469c9507d3ad6fbd2fea3f1aa71669c2fe3`), `BOX2D_AVX2=ON`, `workerCount=1`, `subStepCount=4`.
-- **Jolt Physics `v5.7.0`** (`cf16769bb0ede9c45d57d06068ff0689e9702f5c`), CMake `Release` (`USE_AVX2=ON`, `USE_AVX512=OFF`, default profiler/debug-renderer flags left on), `1T` and `4T`.
-- **Raylib `5.5`** (`c1ab645ca298a2801097931d1079b10ff7eb9df8`), unmodified shape collision and RGBA8 image routines, plus a standalone C `Vertex2D` + `u32` quad staging baseline. *(Section 3 compares Metal BunnyMark against official Raylib `v6.2` numbers on Apple M1.)*
+- **Box2D `v3.2.0`** (`178495ba35695aefe9c321e569d2277f06db3b90`), `BOX2D_AVX2=ON`, `workerCount=1`, `subStepCount=4`.
+- **Jolt Physics `v5.7.0`** (`cf16769bb0ede9c45d57d06068ff0689e9702f5c`), CMake `Release` (`-DPROFILER_IN_DEBUG_AND_RELEASE=OFF -DDEBUG_RENDERER_IN_DEBUG_AND_RELEASE=OFF -DUSE_ASSERTS=OFF`, `USE_AVX2=ON`, `USE_AVX512=OFF`), `JobSystemSingleThreaded` (`1T`) and `JobSystemThreadPool(..., 3)` (`4T`).
+- **Raylib `6.2`** (`02566453880e06bec97f5b8160fa6fe1e98397ca`), unmodified shape collision and RGBA8 image routines, plus a standalone C `sinf`/`cosf` `Vertex2D` + `u32` quad staging baseline. *(Section 3 compares Fletch direct-to-Metal BunnyMark against Raylib `v6.2` on macOS OpenGL, which uses a different graphics API and unpinned build flags.)*
 
 ## 2. Head-to-Head vs Box2D, Jolt Physics & Raylib
 
-Measured on AMD EPYC 9355P (`1T` for Fletch `v0.1.0-beta.11`). An updated matched-seed refresh (with Jolt profilers and asserts disabled and latest engine optimizations) is planned after the backend and batcher work completes.
+Measured on AMD EPYC 9355P (4 distinct physical cores, `Thread(s) per core: 1`, `taskset -c 0-3` for MT runs, Fletch commit `c5193cae`).
 
-### 2D Physics & Queries (`fletch_physics2d` vs Box2D `v3.1.1`)
+### 2D Physics & Queries (`fletch_physics2d` vs Box2D `v3.2.0`)
 
-| Workload | Fletch | Box2D `v3.1.1` (`1T`) | Ratio (`Fletch / Box2D`) | Notes |
+| Workload | Fletch (`c5193cae`) | Box2D `v3.2.0` (`1T`) | Ratio (`Fletch / Box2D`) | Notes |
 |---|---:|---:|---:|---|
-| `2D-1 pile_512` (`16×32` boxes, `120` steps) | `0.3183 ms/step` | **`0.1473 ms/step`** | `2.16×` slower | `512/512` awake in both |
-| `2D-2 sleep_1024` (`1,024` resting, `1,000` steps) | **`76.3 ns/step`** | `335.7 ns/step` | **`4.40×` faster** | `1,024/1,024` asleep (`awake == 0` early-exit) |
-| `2D-3 stack_10` (`10`-box tower, `180` steps) | `2.984 µs/step` | **`1.220 µs/step`** | `2.45×` slower | Comparable top settle height |
-| `2D-4a raycast_2000` (`PhysicsWorld2D`, `256` boxes) | `1,444.1 µs` | **`482.1 µs`** | `3.00×` slower | Includes rays starting inside boxes |
-| `2D-4b raycast_2000` (`CollisionWorld2D` BVH) | `673.7 µs` | **`482.1 µs`** | `1.40×` slower | `sync_broadphase()` active; `!start_solid` |
+| `2D-1 pile_512` (`16×32` boxes) | `0.5677 ms/step` | **`0.0954 ms/step`** | `5.95×` slower | `512/512` awake in both |
+| `2D-2 sleep_1024` (`1,024` resting) | **`86.23 ns/step`** | `460.6 ns/step` | **`5.34×` faster** | `0/1024` awake (`O(1)` early-exit) |
+| `2D-3 stack_10` (`10`-box tower) | `3.119 µs/step` | **`1.146 µs/step`** | `2.72×` slower | `top=-0.0063 vs 0.0062` |
+| `2D-4a raycast_2000` (`PhysicsWorld2D`) | `1,533.9 µs` | **`407.3 µs`** | `3.77×` slower | `hits=1758 vs 1655` |
+| `2D-4b raycast_2000` (`CollisionWorld2D` BVH) | `643.8 µs` | **`407.3 µs`** | `1.58×` slower | `hits=1758 vs 1655` |
 
-### 3D Physics & Queries (`fletch_physics3d` vs Jolt Physics `v5.7.0`)
+### 3D Physics & Queries (`fletch_physics3d` vs Jolt Physics `v5.7.0`, profilers/asserts OFF)
 
-| Workload | Fletch (`1T`) | Jolt `v5.7.0` (`1T` / `4T`) | Ratio (`Fletch / Jolt 1T`) | Notes |
+| Workload | Fletch (`1T`, `c5193cae`) | Jolt `v5.7.0` (`1T` / `4T`) | Ratio (`Fletch / Jolt 1T`) | Notes |
 |---|---:|---:|---:|---|
-| `3D-1a pile_256` (`8×4×8` boxes, `120` steps) | `0.1778 ms` (`4i`) / `0.1679` (`8i`) | **`0.0710 ms`** (`4v/2p`) / `0.0720` (`10v/2p`) | `2.50×` / `2.33×` slower | `0/256` awake at step 120 in both |
-| `3D-1b pile_512` (`8×8×8` boxes, `120` steps) | `0.6978 ms` (`4i`) / `0.7475` (`8i`) | **`0.3720`** (`1T 4v/2p`) / **`0.3425`** (`1T 10v/2p`) / **`0.1677`** (`4T`) | `1.88–2.18×` slower (`4.16–4.46×` vs `4T`) | Awake at 120: Fletch `512/512`, Jolt `96/512` |
-| `3D-2 sleep_512` (`512` resting, `1,000` steps) | **`2.443 ns/step`** | `247.6 ns/step` (`1T`) | **`101×` faster** | `512/512` asleep (`world_all_asleep` early-exit) |
-| `3D-3 ragdoll_8x10` (`80` limbs, `72` joints, `180` steps) | `0.3461 ms/step` (`8i`) | **`0.1178 ms/step`** (`1T 10v/2p`) | `2.94×` slower | Asleep at 180: Fletch `80/80`, Jolt `10/80` |
-| `3D-4a raycast_2000` (`PhysicsWorld3D`, `256` boxes) | `209.5 µs` | **`180.7 µs`** | `1.16×` slower | Exact `601/2,000` hit parity (`sink=282889`) |
-| `3D-4b raycast_2000` (`CollisionWorld3D` BVH) | `728.6 µs` | **`180.7 µs`** | `4.03×` slower | `555/2,000` (`!start_solid`) |
+| `3D-1a pile_256` (`8×4×8` boxes) | `0.827 ms` (`4i`) / `0.936 ms` (`8i`) | **`0.112 ms`** / **`0.110 ms`** (`1T`, asleep) | — | Jolt asleep vs active contacts `1303/1295` |
+| `3D-1b pile_512` (`8×8×8` boxes) | `1.490 ms` (`4i`) / `2.818 ms` (`8i`) | **`0.616 ms`** (`4v/2p` awake) / **`0.663 ms`** (`10v/2p` asleep) / **`0.444 ms`** (`4T`) | `2.42×` slower (`4i`) | `contacts=2331/2604` |
+| `3D-2 sleep_512` (`512` resting) | **`106.42 ns/step`** | `321.3 ns/step` (`1T`) | **`3.02×` faster** | `512/512` asleep (`O(1)` early-exit) |
+| `3D-3 ragdoll_8x10` (`80` limbs, `72` joints) | `0.3616 ms/step` (`8i`) | **`0.1281 ms/step`** (`1T 10v/2p`) | `2.82×` slower | `asleep=0/80` exact |
+| `3D-4a raycast_2000` (`PhysicsWorld3D`) | `394.1 µs` | **`331.2 µs`** | `1.19×` slower | Exact `hits=1758, sink=127.9` |
+| `3D-4b raycast_2000` (`CollisionWorld3D` BVH) | `478.5 µs` | **`331.2 µs`** | `1.44×` slower | `1.21×` of `Phys3D`; exact parity |
 
-### 2D CPU Primitives (Pure Blood vs Raylib `5.5` C)
+### Multi-Island 4T MT Scaling (`IslandJob3D` vs Jolt `v5.7.0`, `taskset -c 0-3`)
 
-| Workload | Fletch | Raylib `5.5` / C | Ratio (`Fletch / C`) | Notes |
+Fletch uses `begin_island_step` + solve loop (`1T`) vs `provide { std.tasks.PoolTasks }` with `par_for_chunks_mut` (`4T`, `chunk_len = 1` vs static adaptive chunking) + `finish_island_step`. Median of 5 runs after 1 warmup. All `1T` vs `4T` `state_checksum()` values match bit-for-bit.
+
+| Workload | Fletch `1T` (begin / solve / finish) | Fletch `4T c=1` (begin / solve / finish) | Fletch `4T adapt` | Solve Speedup (`c=1`) | Total Speedup (`c=1`) | Jolt `1T` / `4T` | Ratio (`1T` / `4T c=1`) | Checksum |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `3D-1c pile_4x128` (`4i` vs `4v/2p`) | `1.560 ms` (`0.573` / `0.867` / `0.069`) | `0.959 ms` (`0.518` / `0.383` / `0.061`) | `1.525 ms` (`solve=0.865`) | **`2.26×`** | `1.63×` | `1.319` / `0.623 ms` | `1.18×` / `1.54×` | `9282299817187259304` |
+| `3D-1c pile_4x128` (`8i` vs `10v/2p`) | `1.757 ms` (`0.544` / `1.145` / `0.066`) | `1.148 ms` (`0.529` / `0.522` / `0.070`) | `1.509 ms` (`solve=0.743`) | **`2.19×`** | `1.53×` | `0.763` / `0.343 ms` | `2.30×` / `3.34×` | `13447037827676823624` |
+| `3D-3b ragdoll_8x10` (`8i` vs `10v/2p`) | `0.399 ms` (`0.082` / `0.312` / `0.005`) | `0.218 ms` (`0.082` / `0.131` / `0.006`) | `0.282 ms` (`solve=0.172`) | **`2.39×`** | `1.83×` | `0.144` / `0.111 ms` | `2.77×` / `1.96×` | `12015123591022467863` |
+
+`chunk_len = 1` work-stealing spreads the 4 heavy piles evenly across all 4 physical cores (`2.19–2.39×` solve speedup); remaining serial share in `pile_4x128` is `begin_island_step` (`~0.52–0.57 ms`).
+
+### 2D CPU Primitives (Pure Blood vs Raylib `6.2` C)
+
+| Workload | Fletch (`c5193cae`) | Raylib `6.2` / C | Ratio (`Fletch / C`) | Notes |
 |---|---:|---:|---:|---|
-| `RL-1 collision_100k` (`100k` rec-rec + `100k` circle-rec) | `933.6 µs` | **`842.2 µs`** | `1.11×` slower | Exact hit parity (`3798` / `5777`) |
-| `RL-2a image_800x600` (opaque clear + `600×400` rect) | `0.0446 ms/iter` | **`0.0270 ms/iter`** | `1.65×` slower | Matches overwrite semantics |
-| `RL-2b image_800x600` (clear + `alpha=128` SIMD blend) | `0.0795 ms/iter` | — | — | Raylib overwrites instead of blending |
-| `RL-3 batch_50k` (`50k` rotated/tinted quads) | `0.5765 ms/frame` | **`0.1834 ms/frame`** *(C `Vertex2D`)* | `3.14×` slower | Checked bounds + `DrawCmd` coalescing |
+| `RL-1 collision_100k` | `332.67 µs` | **`151.9 µs`** | `2.19×` slower | `hits_rr=723, hits_cr=886` exact |
+| `RL-2a image_800x600` (opaque) | `0.0542 ms/iter` | **`0.0388 ms/iter`** | `1.40×` slower | `sink=1320` exact |
+| `RL-2b image_800x600_a128` (SIMD blend) | `0.0873 ms/iter` | — | — | `sink=714` |
+| `RL-3 batch_50k` (`50k` rotated/tinted quads) | `0.7072 ms/frame` | **`0.4988 ms/frame`** *(raw C `sinf`/`cosf`)* | `1.42×` slower | `sink=300000000.0` |
 
-**Summary:** Fletch is competitive with mature C/C++ libraries on BVH raycasts (`1.16×` of Jolt, `1.40×` of Box2D), 2D shape collision (`1.11×` of Raylib C), and sleeping-world early-exits. Mature C/C++ solvers remain `1.9–2.9×` faster single-threaded (and `4.2–4.5×` at `4T`) on active rigid-body piles and ragdolls, and unchecked C leads on raw CPU fills and quad staging.
+**Summary:** Fletch stays close to mature C/C++ libraries on BVH raycasts (`1.19×` of Jolt `5.7.0`, `1.44×` `Coll3D`, `1.58×` of Box2D `3.2.0` `Coll2D`), raw CPU fills/batcher (`1.40–1.42×`), `O(1)` sleeping-world early-exits (`3.02–5.34×`), and bit-exact `4T` multi-island scaling (`2.19–2.39×` solve speedup). Active rigid-body piles remain `2.42–5.95×` behind Box2D `3.2.0` and Jolt `5.7.0` (`1T`, profilers/asserts OFF), and `1.54–3.34×` behind Jolt `4T`.
 
 ## 3. GPU Throughput
 
 ### Metal 2D BunnyMark (Apple M1, `--release`, 3-slot warmed ring)
 
-| Bunnies | Vertices | `step` | `per_quad` | `bulk` | `bulk` FPS | Raylib `v6.2` |
+> *Note:* The Raylib `v6.2` column below is a macOS **OpenGL** reference with unpinned commit/flags compared against Fletch direct-to-**Metal**; treat it as directional rather than an apples-to-apples cross-API benchmark.
+
+| Bunnies | Vertices | `step` | `per_quad` | `bulk` | `bulk` FPS | Raylib `v6.2` *(OpenGL, unpinned)* |
 |---:|---:|---:|---:|---:|---:|---:|
 | 50,000 | 200,000 | 0.138 ms | 2.733 ms | 2.199 ms | 454 | 4.49 ms (223 fps) |
 | 100,000 | 400,000 | 0.299 ms | 4.664 ms | 4.048 ms | 247 | 7.64 ms (131 fps) |
@@ -76,13 +90,13 @@ Always account for **total transfer** (`.wasm` plus shared modular JS host modul
 | `terra_bot_web.wasm` | `767,062 B` | — | **0** | Playable 3D sandbox |
 | `collision_arena_web.wasm` | `916,269 B` | — | **0** | 4-scenario 3D physics & CCD showcase |
 | `fletch_web.wasm` | `1,448,407 B` | — | **0** | PBR diorama + GPU skeletal skinning demo |
-| `bridge.mjs` *(initial WebGPU host)* | `145,153 B` | `32,600 B` | — | Core WebGPU + input + audio host |
-| `wgsl.mjs` *(initial WebGPU shaders)* | `52,771 B` | `11,703 B` | — | WGSL shader modules |
+| `bridge.mjs` *(initial WebGPU host)* | `143,303 B` | `32,774 B` | — | Core WebGPU + input + audio host |
+| `wgsl.mjs` *(initial WebGPU shaders)* | `69,963 B` | `15,249 B` | — | WGSL shader modules |
 | `audio_worklet.js` *(initial audio)* | `3,695 B` | `1,058 B` | — | `1024`-frame low-water AudioWorklet ring |
-| `webgl2.mjs` *(lazy fallback)* | `131,513 B` | `26,877 B` | — | Loaded only when WebGPU is unavailable |
-| `demos.mjs` *(demo harness)* | `35,382 B` | `6,065 B` | — | Site demo switcher & UI glue |
+| `webgl2.mjs` *(lazy fallback)* | `143,529 B` | `29,090 B` | — | Loaded only when WebGPU is unavailable |
+| `demos.mjs` *(demo harness)* | `41,598 B` | `6,456 B` | — | Site demo switcher & UI glue |
 
-**Shared initial WebGPU JS payload:** `201,619 B` raw / `45,361 B` gzip (excludes lazy `webgl2.mjs` and site-only `demos.mjs`). Exact live sizes are regenerated in `site/src/data/web-host-sizes.json` by `site/scripts/gen-api-docs.mjs`.
+**Shared initial WebGPU JS payload:** `216,961 B` raw / `49,081 B` gzip (`402,088 B` / `84,627 B` gzip incl. lazy `webgl2.mjs` and site-only `demos.mjs`). Exact live sizes are regenerated in `site/src/data/web-host-sizes.json` by `site/scripts/gen-api-docs.mjs`.
 
 ### Steady-State Wasm32 CPU Frame Timing (`1280×720`, Node V8, 5 warmup + 50 frames)
 
@@ -94,6 +108,8 @@ Always account for **total transfer** (`.wasm` plus shared modular JS host modul
 | `fletch_web` diorama | **`3.10 ms`** (`3.85 ms`) | `323` | `0 B/frame` (`6` cached) |
 
 ## 5. Pure-Blood Subsystem Microbenchmarks (`--release`)
+
+> *Note:* Subsystem microbenchmarks below were captured on mixed-shape/earlier revisions and differ in iteration count and scene setup from the matched-seed head-to-head workloads in Section 2.
 
 ### Physics (`fletch_physics2d`, `fletch_physics3d`)
 
@@ -213,9 +229,19 @@ BLOOD_CC=clang BLOOD_WASM_LD=wasm-ld \
   blood build terra_bot_web.root --target wasm32-unknown-unknown --emit cdylib --release --opt z -o /tmp/terra_bot_web.wasm
 BLOOD_CC=clang BLOOD_WASM_LD=wasm-ld \
   blood build collision_arena_web.root --target wasm32-unknown-unknown --emit cdylib --release --opt z -o /tmp/collision_arena_web.wasm
+BLOOD_CC=clang BLOOD_WASM_LD=wasm-ld \
+  blood build lantern_hollow_web.root --target wasm32-unknown-unknown --emit cdylib --release --opt z -o /tmp/lantern_hollow_web.wasm
 
 node pkg/fletch_web/web/verify.mjs /tmp/fletch_web.wasm \
   --nebula /tmp/nebula_drift_web.wasm \
   --terra /tmp/terra_bot_web.wasm \
-  --arena /tmp/collision_arena_web.wasm
+  --arena /tmp/collision_arena_web.wasm \
+  --lantern /tmp/lantern_hollow_web.wasm
+
+node pkg/fletch_web/web/verify_browser.mjs /tmp/fletch_web.wasm \
+  --nebula /tmp/nebula_drift_web.wasm \
+  --terra /tmp/terra_bot_web.wasm \
+  --arena /tmp/collision_arena_web.wasm \
+  --lantern /tmp/lantern_hollow_web.wasm \
+  --ci-software /tmp/fletch_ci_browser
 ```

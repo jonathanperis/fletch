@@ -62,11 +62,14 @@ BLOOD_CC=clang BLOOD_WASM_LD=wasm-ld \
   blood build nebula_drift_web.root --target wasm32-unknown-unknown --emit cdylib --release --opt z -o /tmp/nebula_drift_web.wasm
 BLOOD_CC=clang BLOOD_WASM_LD=wasm-ld \
   blood build terra_bot_web.root --target wasm32-unknown-unknown --emit cdylib --release --opt z -o /tmp/terra_bot_web.wasm
+BLOOD_CC=clang BLOOD_WASM_LD=wasm-ld \
+  blood build lantern_hollow_web.root --target wasm32-unknown-unknown --emit cdylib --release --opt z -o /tmp/lantern_hollow_web.wasm
 
 node pkg/fletch_web/web/verify.mjs /tmp/fletch_web.wasm \
   --nebula /tmp/nebula_drift_web.wasm \
   --terra /tmp/terra_bot_web.wasm \
-  --arena /tmp/collision_arena_web.wasm
+  --arena /tmp/collision_arena_web.wasm \
+  --lantern /tmp/lantern_hollow_web.wasm
 ```
 
 To rebuild all site Wasm binaries and JS host assets together, run `./scripts/build-site-wasm.sh`.

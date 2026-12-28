@@ -12,8 +12,8 @@ Fletch pairs Raylib-style immediate-mode ergonomics with a strictly pure core (`
 
 ## Key Highlights
 
-- **Pure-core architecture (`caps: []`):** All 8 engine packages declare zero capabilities, zero FFI, and zero `std.*` effect leaks. Games test deterministically with `Headless.Software`, `Headless.Audio`, `std.Tape` property shrinking, and binary `"FRPL"` input replays without a window server or GPU.
-- **Modular 8-package DAG:** Depend only on what you ship — `fletch_audio` locks only `math` and `flac`; `fletch_physics2d` locks only `fletch_core` and `math`; or depend on the thin `pkg/fletch` umbrella for everything.
+- **Pure-core architecture (`caps: []`):** All 10 pure packages declare zero capabilities, zero FFI, and zero `std.*` effect leaks. Games test deterministically with `Headless.Software`, `Headless.Audio`, `std.Tape` property shrinking, and binary `"FRPL"` input replays without a window server or GPU.
+- **Modular 10-package pure DAG:** Depend only on what you ship — `fletch_audio` locks only `math` and `flac`; `fletch_physics2d` locks only `fletch_core` and `math`; `fletch_vk` and `fletch_metal_core` share pure GPU renderer wrappers across desktop/mobile backends; or depend on the thin `pkg/fletch` umbrella for everything.
 - **Single-source WGSL shaders:** Write 2D post-FX and 3D vertex/fragment shaders once in WGSL and emit MSL 3.x, GLSL 450, HLSL 5.0, WGSL, and GLSL ES 3.00 alongside CPU evaluation.
 - **Zero-import Wasm32:** Freestanding browser builds instantiate with `WebAssembly.instantiate(bytes, {})` — zero JS host imports, automatic WebGPU → WebGL2 → Canvas2D fallback, and streaming `AudioWorklet` output.
 - **Static loop proofs:** Hot loops across physics, broadphase, cloth, rendering, typography, navigation, and audio are verified with `blood profile <fn> --prove` (`0 checked`) on Linux, macOS, and Windows CI.
@@ -93,7 +93,7 @@ Callback names by backend: `fletch_mac_audio_pull_cb`, `fletch_ios_audio_pull_cb
 
 ## Package Architecture
 
-All 8 pure packages declare `caps: []`, `test_caps: []`, and zero FFI. See the live [API Reference](https://jonathanperis.dev/fletch/api/) for exact module breakdowns, signatures, and doc comments.
+All 10 pure packages declare `caps: []`, `test_caps: []`, and zero FFI. See the live [API Reference](https://jonathanperis.dev/fletch/api/) for exact module breakdowns, signatures, and doc comments.
 
 | Package | Role | Direct Dependencies |
 |---|---|---|
@@ -104,7 +104,9 @@ All 8 pure packages declare `caps: []`, `test_caps: []`, and zero FFI. See the l
 | `pkg/fletch_ui` | Zero-global immediate-mode `UiContext`, widgets, modals, split panes, virtual lists, color picker, clipboard editor, gamepad focus ring | `fletch_core`, `fletch_2d`, `math` |
 | `pkg/fletch_3d` | `Draw3D`, `Camera3D`, 16-light PBR GGX/clearcoat/SSS, CSM/PCSS shadows, `Skybox3D`/IBL, WGSL `Shader3D`, retained `GpuMeshId`, GPU skeletal skinning, glTF/OBJ, QEM LOD, `TerrainField`, `NavMesh3D`, IK | `fletch_core`, `fletch_2d`, `math`, `color`, `image`, `shader`, `materials` |
 | `pkg/fletch_physics3d` | `QuadBvh3D`, `DynamicBvh3D`, ghost-edge elimination, 8-wide SIMD hull SAT/GJK+EPA, bullet CCD, sleep islands, pure 3-phase island stepping, `Ragdoll3D`, XPBD `Cloth3D`, `CharacterState3D`, `"FPS3"` snapshots | `fletch_core`, `fletch_3d`, `math` |
-| `pkg/fletch` | Thin umbrella integrating all 7 pure packages plus `Headless.Software` and 2D debug/particle bridges | all 7 above + `math`, `color`, `image`, `materials` |
+| `pkg/fletch` | Thin umbrella integrating all 7 pure engine packages plus `Headless.Software` and 2D debug/particle bridges | all 7 above + `math`, `color`, `image`, `materials` |
+| `pkg/fletch_vk` | Pure shared Vulkan renderer core wrapper used by `fletch_linux` and `fletch_android` | `fletch_core`, `fletch_2d`, `fletch_3d`, `math`, `image`, `abi` |
+| `pkg/fletch_metal_core` | Pure shared Metal renderer core wrapper used by `fletch_mac` and `fletch_ios` | `fletch_core`, `fletch_2d`, `fletch_3d`, `math`, `image`, `abi` |
 
 ## Examples & Demos
 
@@ -118,6 +120,7 @@ All 8 pure packages declare `caps: []`, `test_caps: []`, and zero FFI. See the l
 | `examples/nebula_drift/` + `nebula_drift_web/` | Canyon flyer 3D game sharing `examples/nebula_core/` across native & Wasm32 |
 | `examples/terra_bot/` + `terra_bot_{linux,win,web}/` | 3D sandbox (terrain, IK, physics, decals) sharing `examples/terra_core/` |
 | `examples/collision_arena_web/` | Interactive 3D physics, CCD, ghost-edge, hull SAT, ragdoll & cloth web showcase |
+| `examples/lantern_hollow_core/` + `lantern_hollow_web/` | 2D craft showcase (`ShaderQuad2D`, `BlendMode.Screen`/`.Subtract`, stencil masking, `sample_screen`, SDF HUD) |
 | `examples/fletch_web_demo/` | Standalone PBR & WGSL shader diorama web showcase |
 
 ## Building & Testing from Source
