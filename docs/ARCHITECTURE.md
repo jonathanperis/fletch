@@ -27,7 +27,7 @@ Every pure package declares `caps: []` and `test_caps: []`, carries zero `ffi:` 
 | `noise` | Deterministic Perlin, Simplex, and Cellular noise |
 | `materials` | OpenPBR 1.0 `MatSpec` material catalog |
 | `flac` | RFC 9639 lossless FLAC decoder |
-| `abi` | Backend-only `@derive(abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)` layout verification |
+| `abi` | Shared/backend `@derive(abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)` layout verification |
 
 Because `fletch_core` through `fletch_physics3d` have zero OS or GPU bindings, games and servers can lock only the slice they need and run identical logic in headless CI and freestanding Wasm32.
 
@@ -79,7 +79,7 @@ To prevent drift across platform shims, canonical C and Objective-C implementati
 | `EnvShadowUniforms` | 144 B | Light-space matrix, PCF/CSM flags, IBL sky/ground |
 | `Uniforms3D` | 400 B | MVP, camera + PBR flags, material PBR, 4 core `Light3D` entries |
 
-`PbrMaterialMaps` packs texture presence flags into existing `.w`/`.z` vector lanes so untextured vertex-lit draws avoid unnecessary sampler work. Dedicated per-map samplers bind across Metal, Vulkan, D3D11, WebGPU, and WebGL2. Hardware skeletal skinning streams `20 B/vert` (`JOINTS_0: u8x4`, `WEIGHTS_0: f32x4`) with a `64`-bone (`4 KiB`) palette across main, shadow, and custom `Shader3D` passes.
+`PbrMaterialMaps` packs texture presence flags into existing `.w`/`.z` vector lanes so untextured vertex-lit draws avoid unnecessary sampler work. Dedicated per-map samplers bind across all 6 hardware GPU backends (Tier-1 CI + Tier-2 Experimental). Hardware skeletal skinning streams `20 B/vert` (`JOINTS_0: u8x4`, `WEIGHTS_0: f32x4`) with a `64`-bone (`4 KiB`) palette across main, shadow, and custom `Shader3D` passes.
 
 ## 5. Single-Source WGSL Shader Pipeline
 

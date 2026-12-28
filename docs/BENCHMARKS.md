@@ -24,8 +24,8 @@ Measured on AMD EPYC 9355P (4 distinct physical cores, `Thread(s) per core: 1`, 
 | `2D-1 pile_512` (`16×32` boxes) | `0.5677 ms/step` | **`0.0954 ms/step`** | `5.95×` slower | `512/512` awake in both |
 | `2D-2 sleep_1024` (`1,024` resting) | **`86.23 ns/step`** | `460.6 ns/step` | **`5.34×` faster** | `0/1024` awake (`O(1)` early-exit) |
 | `2D-3 stack_10` (`10`-box tower) | `3.119 µs/step` | **`1.146 µs/step`** | `2.72×` slower | `top=-0.0063 vs 0.0062` |
-| `2D-4a raycast_2000` (`PhysicsWorld2D`) | `1,533.9 µs` | **`407.3 µs`** | `3.77×` slower | `hits=1758 vs 1655` |
-| `2D-4b raycast_2000` (`CollisionWorld2D` BVH) | `643.8 µs` | **`407.3 µs`** | `1.58×` slower | `hits=1758 vs 1655` |
+| `2D-4a raycast_2000` (`PhysicsWorld2D`) | `1,533.9 µs` | **`407.3 µs`** | `3.77×` slower | Shared seeded ray-grid (`hits=1758 vs 1655`) |
+| `2D-4b raycast_2000` (`CollisionWorld2D` BVH) | `643.8 µs` | **`407.3 µs`** | `1.58×` slower | Shared seeded ray-grid (`hits=1758 vs 1655`) |
 
 ### 3D Physics & Queries (`fletch_physics3d` vs Jolt Physics `v5.7.0`, profilers/asserts OFF)
 
@@ -35,8 +35,8 @@ Measured on AMD EPYC 9355P (4 distinct physical cores, `Thread(s) per core: 1`, 
 | `3D-1b pile_512` (`8×8×8` boxes) | `1.490 ms` (`4i`) / `2.818 ms` (`8i`) | **`0.616 ms`** (`4v/2p` awake) / **`0.663 ms`** (`10v/2p` asleep) / **`0.444 ms`** (`4T`) | `2.42×` slower (`4i`) | `contacts=2331/2604` |
 | `3D-2 sleep_512` (`512` resting) | **`106.42 ns/step`** | `321.3 ns/step` (`1T`) | **`3.02×` faster** | `512/512` asleep (`O(1)` early-exit) |
 | `3D-3 ragdoll_8x10` (`80` limbs, `72` joints) | `0.3616 ms/step` (`8i`) | **`0.1281 ms/step`** (`1T 10v/2p`) | `2.82×` slower | `asleep=0/80` exact |
-| `3D-4a raycast_2000` (`PhysicsWorld3D`) | `394.1 µs` | **`331.2 µs`** | `1.19×` slower | Exact `hits=1758, sink=127.9` |
-| `3D-4b raycast_2000` (`CollisionWorld3D` BVH) | `478.5 µs` | **`331.2 µs`** | `1.44×` slower | `1.21×` of `Phys3D`; exact parity |
+| `3D-4a raycast_2000` (`PhysicsWorld3D`) | `394.1 µs` | **`331.2 µs`** | `1.19×` slower | Shared seeded ray-grid; exact `hits=1758, sink=127.9` |
+| `3D-4b raycast_2000` (`CollisionWorld3D` BVH) | `478.5 µs` | **`331.2 µs`** | `1.44×` slower | Shared seeded ray-grid; `1.21×` of `Phys3D`; exact parity |
 
 ### Multi-Island 4T MT Scaling (`IslandJob3D` vs Jolt `v5.7.0`, `taskset -c 0-3`)
 
@@ -67,11 +67,13 @@ Fletch uses `begin_island_step` + solve loop (`1T`) vs `provide { std.tasks.Pool
 
 > *Note:* The Raylib `v6.2` column below is a macOS **OpenGL** reference with unpinned commit/flags compared against Fletch direct-to-**Metal**; treat it as directional rather than an apples-to-apples cross-API benchmark.
 
-| Bunnies | Vertices | `step` | `per_quad` | `bulk` | `bulk` FPS | Raylib `v6.2` *(OpenGL, unpinned)* |
-|---:|---:|---:|---:|---:|---:|---:|
-| 50,000 | 200,000 | 0.138 ms | 2.733 ms | 2.199 ms | 454 | 4.49 ms (223 fps) |
-| 100,000 | 400,000 | 0.299 ms | 4.664 ms | 4.048 ms | 247 | 7.64 ms (131 fps) |
-| 250,000 | 1,000,000 | 0.832 ms | **10.702 ms** | **9.933 ms** | **100** | 16.86 ms (59 fps) |
+| Bunnies | Vertices | `step` | `per_quad` | `bulk` | `bulk` FPS |
+|---:|---:|---:|---:|---:|---:|
+| 50,000 | 200,000 | 0.138 ms | 2.733 ms | 2.199 ms | 454 |
+| 100,000 | 400,000 | 0.299 ms | 4.664 ms | 4.048 ms | 247 |
+| 250,000 | 1,000,000 | 0.832 ms | **10.702 ms** | **9.933 ms** | **100** |
+
+*Directional cross-API footnote:* An unpinned Raylib `v6.2` macOS **OpenGL** build measured `4.49 ms` (`223 fps`), `7.64 ms` (`131 fps`), and `16.86 ms` (`59 fps`) at `50k` / `100k` / `250k` bunnies respectively. Because the graphics API and compiler flags differ, it is excluded from the Metal table above.
 
 ### Retained 3D Static Mesh & Vulkan 2D Ring
 
@@ -87,17 +89,17 @@ Always account for **total transfer** (`.wasm` plus shared modular JS host modul
 | Artifact | Raw Bytes | Gzip (`-9`) | Imports | Notes |
 |---|---:|---:|---:|---|
 | `nebula_drift_web.wasm` | `305,907 B` | `118,055 B` | **0** | Playable 3D canyon flyer |
-| `terra_bot_web.wasm` | `799,679 B` | `311,590 B` | **0** | Playable 3D sandbox |
-| `collision_arena_web.wasm` | `958,059 B` | `376,598 B` | **0** | 4-scenario 3D physics & CCD showcase |
-| `lantern_hollow_web.wasm` | `1,331,173 B` | `476,098 B` | **0** | 2D indie craft showcase: ShaderQuad2D, stencil masking, sample_screen refraction |
-| `fletch_web.wasm` | `1,668,235 B` | `568,124 B` | **0** | PBR diorama + GPU skeletal skinning demo |
+| `terra_bot_web.wasm` | `801,053 B` | `312,025 B` | **0** | Playable 3D sandbox |
+| `collision_arena_web.wasm` | `959,943 B` | `377,046 B` | **0** | 4-scenario 3D physics & CCD showcase |
+| `lantern_hollow_web.wasm` | `1,338,573 B` | `478,801 B` | **0** | 2D indie craft showcase: ShaderQuad2D, stencil masking, sample_screen refraction |
+| `fletch_web.wasm` | `1,675,699 B` | `570,571 B` | **0** | PBR diorama + GPU skeletal skinning demo |
 | `bridge.mjs` *(initial WebGPU host)* | `143,303 B` | `32,774 B` | — | Core WebGPU + input + audio host |
-| `wgsl.mjs` *(initial WebGPU shaders)* | `69,963 B` | `15,249 B` | — | WGSL shader modules |
+| `wgsl.mjs` *(initial WebGPU shaders)* | `70,003 B` | `15,271 B` | — | WGSL shader modules |
 | `audio_worklet.js` *(initial audio)* | `3,695 B` | `1,058 B` | — | `1024`-frame low-water AudioWorklet ring |
-| `webgl2.mjs` *(lazy fallback)* | `143,529 B` | `29,090 B` | — | Loaded only when WebGPU is unavailable |
-| `demos.mjs` *(demo harness)* | `41,598 B` | `6,456 B` | — | Site demo switcher & UI glue |
+| `webgl2.mjs` *(lazy fallback)* | `143,569 B` | `29,113 B` | — | Loaded only when WebGPU is unavailable |
+| `demos.mjs` *(demo harness)* | `40,342 B` | `6,614 B` | — | Site demo switcher & UI glue |
 
-**Shared initial WebGPU JS payload:** `216,961 B` raw / `49,081 B` gzip (`402,088 B` / `84,627 B` gzip incl. lazy `webgl2.mjs` and site-only `demos.mjs`). Exact live sizes are regenerated in `site/src/data/web-host-sizes.json` by `site/scripts/gen-api-docs.mjs`.
+**Shared initial WebGPU JS payload:** `217,001 B` raw / `49,103 B` gzip (`400,912 B` / `84,830 B` gzip incl. lazy `webgl2.mjs` and site-only `demos.mjs`). Exact live sizes are regenerated in `site/src/data/web-host-sizes.json` by `site/scripts/gen-api-docs.mjs`.
 
 ### Steady-State Wasm32 CPU Frame Timing (`1280×720`, Node V8, 5 warmup + 50 frames)
 
@@ -107,6 +109,7 @@ Always account for **total transfer** (`.wasm` plus shared modular JS host modul
 | `collision_arena_web` | **`1.55 ms`** (`1.94 ms`) | `643` | `0 B/frame` (`11` cached) |
 | `terra_bot_web` | **`3.03 ms`** (`3.79 ms`) | `330` | `0 B/frame` (`10` cached) |
 | `fletch_web` diorama | **`3.10 ms`** (`3.85 ms`) | `323` | `0 B/frame` (`6` cached) |
+| `lantern_hollow_web` | **`7.24 ms`** (`7.31 ms`) | `138` | `0 B/frame` (`warmTexBytes=0`) |
 
 ## 5. Pure-Blood Subsystem Microbenchmarks (`--release`)
 
@@ -246,3 +249,6 @@ node pkg/fletch_web/web/verify_browser.mjs /tmp/fletch_web.wasm \
   --lantern /tmp/lantern_hollow_web.wasm \
   --ci-software /tmp/fletch_ci_browser
 ```
+
+- **Section 2 head-to-head harness:** Built externally with pinned upstream commits listed in Section 1 (Box2D `v3.2.0` `BOX2D_AVX2=ON`, Jolt `v5.7.0` with profilers/debug/asserts OFF, Raylib `6.2` unmodified C collision/image routines) and run under `taskset -c 0-3` for `4T` runs, reporting the median of `5` runs after `1` warmup.
+- **Section 5 microbenchmarks:** Captured via `blood build showcase.main --release` (`FLETCH_BENCH_ENGINE=1`) and package-level release drivers; individual rows reflect mixed-shape/earlier revisions noted in Section 5 and are separate from the matched-seed head-to-head comparisons in Section 2.

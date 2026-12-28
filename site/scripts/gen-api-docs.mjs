@@ -643,15 +643,18 @@ for (const pkgName of orderedNames) {
           }
         }
       }
-      const isTopFreeFn = s.kind === 'fn' && !s.name.includes('.') && !s.name.startsWith('priv_');
-      if (isTypeOrEffect || (isTopFreeFn && s.doc)) {
+      const isPubFn = s.kind === 'fn' && !s.name.startsWith('priv_');
+      if (isTypeOrEffect || isPubFn) {
+        const docSummary = s.doc
+          ? s.doc.split('\n\n')[0].slice(0, 140)
+          : s.signature.slice(0, 140);
         searchSymbols.push({
           pkg: pkgName,
           name: s.name,
           kind: s.kind,
           anchor: s.anchor,
           file: fname,
-          doc: s.doc.split('\n\n')[0].slice(0, 140),
+          doc: docSummary,
         });
       }
     }
@@ -777,7 +780,6 @@ if (checkOnly) {
   if (requireTypeDocs) {
     const missingTypes = [];
     for (const p of packages) {
-      if (p.tier !== 'pure') continue;
       for (const m of p.modules) {
         for (const s of m.symbols) {
           if (['struct', 'enum', 'service', 'layer'].includes(s.kind) && !s.doc) {
@@ -787,7 +789,7 @@ if (checkOnly) {
       }
     }
     if (missingTypes.length > 0) {
-      console.error(`gen-api-docs --require-type-docs: ${missingTypes.length} undocumented pure types/effects:\n  ${missingTypes.slice(0, 20).join('\n  ')}`);
+      console.error(`gen-api-docs --require-type-docs: ${missingTypes.length} undocumented types/effects:\n  ${missingTypes.slice(0, 20).join('\n  ')}`);
       process.exit(1);
     }
   }
