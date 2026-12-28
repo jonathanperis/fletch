@@ -1811,11 +1811,17 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
         if (!md || !md.slot) continue;
         const entry = meshCache.get(md.slot);
         if (!entry) continue;
+        const rawGen = md.gen >>> 0;
+        const cleanGen = rawGen & 0x7FFFFFFF;
+        if ((rawGen & 0x80000000) !== 0) {
+          if (entry.tbuf && entry.tGen === cleanGen) seen.add(md.slot);
+          continue;
+        }
         const vc = Math.floor((md.fCount >>> 0) / 4);
         if (vc === 0 || !meshTangsF32 || !inRange(md.fOff >>> 0, vc * 4, meshTangsF32.length)) continue;
         seen.add(md.slot);
         const bytes = vc * 16;
-        if (entry.tbuf && entry.tGen === (md.gen >>> 0) && entry.tVertCount === vc) continue;
+        if (entry.tbuf && entry.tGen === cleanGen && entry.tVertCount === vc) continue;
         if (!entry.tbuf) entry.tbuf = gl.createBuffer();
         gl.bindBuffer(gl.ARRAY_BUFFER, entry.tbuf);
         const slice = new Uint8Array(meshTangsF32.buffer, meshTangsF32.byteOffset + (md.fOff >>> 0) * 4, bytes);
@@ -1826,7 +1832,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
           gl.bufferSubData(gl.ARRAY_BUFFER, 0, slice);
         }
         entry.tVertCount = vc;
-        entry.tGen = md.gen >>> 0;
+        entry.tGen = cleanGen;
       }
       for (const [slot, entry] of meshCache.entries()) {
         if (!seen.has(slot) && entry.tbuf) {
@@ -2861,20 +2867,29 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
       const intFmt = glIntFmts[cd.fmt];
       if (!intFmt) continue;
       seen.add(cd.slot);
+      const [h1, h2] = hashRgbaWords(bytes, cd.byteOffset, cd.byteLen);
       let cached = texCache.get(cd.slot);
       const cAniso = ((cd.pad || 0) >>> 2) & 7;
       const cSflags = (cd.pad || 0) & 3;
+      if (cached && cached.isCompressed && cached.w === cd.width && cached.h === cd.height && cached.fmt === cd.fmt && (cached.mipCount || 1) === cd.mipCount && cached.byteLen === cd.byteLen && cached.h1 === h1 && cached.h2 === h2) {
+        cached.aniso = cAniso;
+        cached.sflags = cSflags;
+        continue;
+      }
       if (cached && (!cached.isCompressed || cached.w !== cd.width || cached.h !== cd.height || cached.fmt !== cd.fmt || (cached.mipCount || 1) !== cd.mipCount)) {
         gl.deleteTexture(cached.tex);
         cached = null;
       }
       if (!cached) {
         const t = gl.createTexture();
-        cached = { tex: t, w: cd.width, h: cd.height, fmt: cd.fmt, mipCount: cd.mipCount, aniso: cAniso, sflags: cSflags, isCompressed: true };
+        cached = { tex: t, w: cd.width, h: cd.height, fmt: cd.fmt, mipCount: cd.mipCount, byteLen: cd.byteLen, h1, h2, aniso: cAniso, sflags: cSflags, isCompressed: true };
         texCache.set(cd.slot, cached);
       } else {
         cached.aniso = cAniso;
         cached.sflags = cSflags;
+        cached.byteLen = cd.byteLen;
+        cached.h1 = h1;
+        cached.h2 = h2;
       }
       gl.bindTexture(gl.TEXTURE_2D, cached.tex);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, cd.mipCount > 1 ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR);

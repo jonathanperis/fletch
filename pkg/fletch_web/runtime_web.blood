@@ -815,6 +815,7 @@ pub struct WebGpuRecorder {
     pub gpu_meshes: fletch_3d.GpuMeshSlotMap
     pub mesh_gpu_slots: Vec<u32>
     pub mesh_uploaded_gen: Vec<u32>
+    pub mesh_tangs_uploaded_gen: Vec<u32>
     pub mesh_skin_gen: Vec<u32>
     pub free_mesh_gpu_slots: Vec<u32>
     pub next_mesh_gpu_slot: u32
@@ -895,6 +896,7 @@ pub fn WebGpuRecorder.new(width: u32, height: u32) -> WebGpuRecorder {
         gpu_meshes: fletch_3d.GpuMeshSlotMap.new(),
         mesh_gpu_slots: [],
         mesh_uploaded_gen: [],
+        mesh_tangs_uploaded_gen: [],
         mesh_skin_gen: [],
         free_mesh_gpu_slots: [],
         next_mesh_gpu_slot: 1u32,
@@ -2273,11 +2275,17 @@ priv fn WebGpuRecorder.record_ext3d(mut r: WebGpuRecorder) {
             let prev_pbr = r.last_ext3d.pbr_ext
             let prev_sss = r.last_ext3d.sss_color_wrap
             let prev_ior = r.last_ext3d.extra_meta[1]
+            let prev_extra_cnt = r.last_ext3d.extra_meta[0]
+            let prev_extra_lights = r.last_ext3d.extra_lights
             r.last_ext3d = next
             if keep_pbr && !next_pbr {
                 r.last_ext3d.pbr_ext = prev_pbr
                 r.last_ext3d.sss_color_wrap = prev_sss
                 r.last_ext3d.extra_meta[1] = prev_ior
+            }
+            if prev_extra_cnt > 0.5f32 && r.last_ext3d.extra_meta[0] <= 0.5f32 {
+                r.last_ext3d.extra_meta[0] = prev_extra_cnt
+                r.last_ext3d.extra_lights = prev_extra_lights
             }
         }
     }
@@ -2703,9 +2711,13 @@ priv fn export_tangents_3d_impl(
             for idx in 0..r.mesh_gpu_slots.len() {
                 let slot = r.mesh_gpu_slots[idx]
                 if slot > 0u32 && r.gpu_meshes.slot_has_tangents(idx) {
-                    let vc = r.gpu_meshes.slot_counts(idx).0
+                    let raw_gen = if idx < r.mesh_uploaded_gen.len() { r.mesh_uploaded_gen[idx] & 0x7FFFFFFFu32 } else { 0u32 }
+                    let already_sent = raw_gen != 0u32 && idx < r.mesh_tangs_uploaded_gen.len() && r.mesh_tangs_uploaded_gen[idx] == raw_gen
                     need_md = need_md + 4u64
-                    need_mt = need_mt + vc * 4u64
+                    if !already_sent {
+                        let vc = r.gpu_meshes.slot_counts(idx).0
+                        need_mt = need_mt + vc * 4u64
+                    }
                 }
             }
             for p in 0..r.pending_retire_meshes.len() {
@@ -2730,22 +2742,41 @@ priv fn export_tangents_3d_impl(
             for idx in 0..r.mesh_gpu_slots.len() {
                 let slot = r.mesh_gpu_slots[idx]
                 if slot > 0u32 && r.gpu_meshes.slot_has_tangents(idx) {
-                    let vc = r.gpu_meshes.slot_counts(idx).0
-                    let foff = mt_cur.to_u32()
-                    let fcnt = (vc * 4u64).to_u32()
-                    let gen = if idx < r.mesh_uploaded_gen.len() { r.mesh_uploaded_gen[idx] } else { 0u32 }
-                    out_mesh_descs[md_cur] = slot
-                    out_mesh_descs[md_cur + 1u64] = foff
-                    out_mesh_descs[md_cur + 2u64] = fcnt
-                    out_mesh_descs[md_cur + 3u64] = gen
-                    md_cur = md_cur + 4u64
-                    for vi in 0..vc {
-                        let t = r.gpu_meshes.slot_tangent(idx, vi)
-                        out_mesh_tangs[mt_cur] = t.x
-                        out_mesh_tangs[mt_cur + 1u64] = t.y
-                        out_mesh_tangs[mt_cur + 2u64] = t.z
-                        out_mesh_tangs[mt_cur + 3u64] = t.w
-                        mt_cur = mt_cur + 4u64
+                    let raw_gen = if idx < r.mesh_uploaded_gen.len() { r.mesh_uploaded_gen[idx] & 0x7FFFFFFFu32 } else { 0u32 }
+                    let already_sent = raw_gen != 0u32 && idx < r.mesh_tangs_uploaded_gen.len() && r.mesh_tangs_uploaded_gen[idx] == raw_gen
+                    if already_sent {
+                        out_mesh_descs[md_cur] = slot
+                        out_mesh_descs[md_cur + 1u64] = 0u32
+                        out_mesh_descs[md_cur + 2u64] = 0u32
+                        out_mesh_descs[md_cur + 3u64] = raw_gen | 0x80000000u32
+                        md_cur = md_cur + 4u64
+                    } else {
+                        let vc = r.gpu_meshes.slot_counts(idx).0
+                        let foff = mt_cur.to_u32()
+                        let fcnt = (vc * 4u64).to_u32()
+                        out_mesh_descs[md_cur] = slot
+                        out_mesh_descs[md_cur + 1u64] = foff
+                        out_mesh_descs[md_cur + 2u64] = fcnt
+                        out_mesh_descs[md_cur + 3u64] = raw_gen
+                        md_cur = md_cur + 4u64
+                        for vi in 0..vc {
+                            let t = r.gpu_meshes.slot_tangent(idx, vi)
+                            out_mesh_tangs[mt_cur] = t.x
+                            out_mesh_tangs[mt_cur + 1u64] = t.y
+                            out_mesh_tangs[mt_cur + 2u64] = t.z
+                            out_mesh_tangs[mt_cur + 3u64] = t.w
+                            mt_cur = mt_cur + 4u64
+                        }
+                        if raw_gen != 0u32 {
+                            let need = idx + 1u64
+                            if r.mesh_tangs_uploaded_gen.len() < need {
+                                r.mesh_tangs_uploaded_gen.reserve(need - r.mesh_tangs_uploaded_gen.len())
+                                while r.mesh_tangs_uploaded_gen.len() < need {
+                                    r.mesh_tangs_uploaded_gen.push(0u32)
+                                }
+                            }
+                            r.mesh_tangs_uploaded_gen[idx] = raw_gen
+                        }
                     }
                 }
             }
@@ -4325,9 +4356,13 @@ pub fn WebGpuRecorder.load_mesh_gpu(mut r: WebGpuRecorder, mesh: fletch_3d.Mesh3
     while r.mesh_gpu_slots.len() <= idx {
         r.mesh_gpu_slots.push(0u32)
         r.mesh_uploaded_gen.push(0u32)
+        r.mesh_tangs_uploaded_gen.push(0u32)
     }
     r.mesh_gpu_slots[idx] = gpu_slot
     r.mesh_uploaded_gen[idx] = 0u32
+    if idx < r.mesh_tangs_uploaded_gen.len() {
+        r.mesh_tangs_uploaded_gen[idx] = 0u32
+    }
     id
 }
 
@@ -4415,6 +4450,9 @@ pub fn WebGpuRecorder.update_mesh_gpu(mut r: WebGpuRecorder, id: fletch_core.Gpu
         }
         r.mesh_gpu_slots[idx] = new_slot
         r.mesh_uploaded_gen[idx] = 0u32
+        if idx < r.mesh_tangs_uploaded_gen.len() {
+            r.mesh_tangs_uploaded_gen[idx] = 0u32
+        }
         if idx < r.mesh_skin_gen.len() {
             if r.gpu_meshes.slot_has_skin(idx) {
                 if r.mesh_skin_gen[idx] > 0u32 {
@@ -4429,6 +4467,9 @@ pub fn WebGpuRecorder.update_mesh_gpu(mut r: WebGpuRecorder, id: fletch_core.Gpu
     if !r.gpu_meshes.update(id, mesh) { return false }
     if idx < r.mesh_uploaded_gen.len() {
         r.mesh_uploaded_gen[idx] = 0u32
+    }
+    if idx < r.mesh_tangs_uploaded_gen.len() {
+        r.mesh_tangs_uploaded_gen[idx] = 0u32
     }
     if idx < r.mesh_skin_gen.len() && !r.gpu_meshes.slot_has_skin(idx) {
         r.mesh_skin_gen[idx] = 0u32
@@ -4514,6 +4555,9 @@ pub fn WebGpuRecorder.unload_mesh_gpu(mut r: WebGpuRecorder, id: fletch_core.Gpu
         if idx < r.mesh_gpu_slots.len() {
             r.mesh_gpu_slots[idx] = 0u32
             r.mesh_uploaded_gen[idx] = 0u32
+            if idx < r.mesh_tangs_uploaded_gen.len() {
+                r.mesh_tangs_uploaded_gen[idx] = 0u32
+            }
         }
         if idx < r.mesh_skin_gen.len() {
             r.mesh_skin_gen[idx] = 0u32
@@ -4528,6 +4572,9 @@ pub fn WebGpuRecorder.unload_mesh_gpu(mut r: WebGpuRecorder, id: fletch_core.Gpu
         }
         r.mesh_gpu_slots[idx] = 0u32
         r.mesh_uploaded_gen[idx] = 0u32
+        if idx < r.mesh_tangs_uploaded_gen.len() {
+            r.mesh_tangs_uploaded_gen[idx] = 0u32
+        }
     }
     if idx < r.mesh_skin_gen.len() {
         r.mesh_skin_gen[idx] = 0u32
