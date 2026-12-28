@@ -1705,3 +1705,91 @@ test "M93 Linux Vulkan BlendMode3D, HDR untextured linear decode, sample_env_map
         }
     }
 }
+
+priv fn b14_linux_diff_px(a: image.Image, b: image.Image) -> u32 {
+    let diff: u32 = 0u32
+    let w = std.num.min(a.w, b.w)
+    let h = std.num.min(a.h, b.h)
+    for y in 0..h {
+        for x in 0..w {
+            let pa = fletch_2d.image_get_pixel(a, x, y)
+            let pb = fletch_2d.image_get_pixel(b, x, y)
+            let dr = if pa.r >= pb.r { pa.r - pb.r } else { pb.r - pa.r }
+            let dg = if pa.g >= pb.g { pa.g - pb.g } else { pb.g - pa.g }
+            let db = if pa.b >= pb.b { pa.b - pb.b } else { pb.b - pa.b }
+            if dr > 8u8 || dg > 8u8 || db > 8u8 { diff = diff + 1u32 }
+        }
+    }
+    diff
+}
+
+@target(os: "linux")
+test "M94 Linux Vulkan GPU skeletal skinning, shadow, custom Shader3D, and clear fallback" {
+    let qm = fletch_3d.Mesh3D {
+        vertices: [
+            fletch_3d.Vertex3D.new(math.Vec3.new(-0.45f32, -0.45f32, 0.0f32), math.Vec3.Z, math.Vec2.new(0.0f32, 0.0f32), fletch_core.Rgba.rgb(248u8, 168u8, 64u8)),
+            fletch_3d.Vertex3D.new(math.Vec3.new(0.45f32, -0.45f32, 0.0f32), math.Vec3.Z, math.Vec2.new(1.0f32, 0.0f32), fletch_core.Rgba.rgb(248u8, 168u8, 64u8)),
+            fletch_3d.Vertex3D.new(math.Vec3.new(0.45f32, 0.45f32, 0.0f32), math.Vec3.Z, math.Vec2.new(1.0f32, 1.0f32), fletch_core.Rgba.rgb(248u8, 168u8, 64u8)),
+            fletch_3d.Vertex3D.new(math.Vec3.new(-0.45f32, 0.45f32, 0.0f32), math.Vec3.Z, math.Vec2.new(0.0f32, 1.0f32), fletch_core.Rgba.rgb(248u8, 168u8, 64u8)),
+        ],
+        indices: [0u32, 1u32, 2u32, 0u32, 2u32, 3u32],
+        tangents: [],
+    }
+    qm.compute_tangents()
+    let skin = fletch_3d.SkinWeights {
+        joints: Vec.filled(4u64, [1u16, 0u16, 0u16, 0u16]),
+        weights: Vec.filled(4u64, [1.0f32, 0.0f32, 0.0f32, 0.0f32]),
+    }
+    let rest_mats: Vec<math.Mat4> = [math.Mat4.IDENTITY, math.Mat4.IDENTITY]
+    let pose_mats: Vec<math.Mat4> = [math.Mat4.IDENTITY, math.Mat4.from_translation(math.Vec3.new(1.0f32, 0.0f32, 0.0f32))]
+    let cam = fletch_3d.Camera3D { position: math.Vec3.new(0.0f32, 0.0f32, 3.0f32), target: math.Vec3.ZERO, up: math.Vec3.Y, fovy: 3.2f32, projection: .Orthographic, z_near: 0.1f32, z_far: 10.0f32 }
+    provide { LinuxSys, fletch_linux.Offscreen(48u32, 32u32) } {
+        let vk_on = fletch_linux.OffscreenControl.vulkan_is_active()
+        assert !fletch_3d.set_mesh_gpu_skin(fletch_core.GpuMeshId.NONE, [], [])
+        let gm = fletch_3d.load_mesh_gpu_skinned(qm, skin)
+        assert fletch_3d.is_mesh_gpu_valid(gm)
+        let sh = fletch_3d.load_shader_3d_wgsl("b14_vk_sk", "fn shade_3d(wpos: vec3f, wnrm: vec3f, uv: vec2f, vcol: vec4f) -> vec4f { let wt = vertex_tangent(); let n = tangent_to_world(vec3f(0.0, 0.0, 1.0)); return vec4f(vcol.rgb * (0.4 + 0.6 * abs(n.z)) + vec3f(wt.w * 0.0 + wpos.x * 0.0 + wnrm.y * 0.0 + uv.x * 0.0), 1.0); }\n")?
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.draw_mesh_gpu_skinned(gm, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE, rest_mats)
+        fletch_3d.end_mode_3d()
+        let img_rest = fletch_linux.OffscreenControl.snapshot_image()
+        assert !fletch_linux.OffscreenControl.last_frame_failed()
+
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.draw_mesh_gpu_skinned(gm, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE, pose_mats)
+        fletch_3d.end_mode_3d()
+        let img_posed = fletch_linux.OffscreenControl.snapshot_image()
+        assert !fletch_linux.OffscreenControl.last_frame_failed()
+
+        let sh_cfg = fletch_3d.ShadowConfig.ortho_for_light(math.Vec3.new(0.0f32, 0.2f32, 1.0f32), math.Vec3.ZERO, 3.0f32, 0.1f32, 10.0f32, 64u32, 0.01f32, 0.5f32)
+        fletch_3d.begin_shadow_pass_3d(sh_cfg)
+        fletch_3d.draw_mesh_gpu_skinned_instanced(gm, [fletch_3d.Instance3D.from_transform(math.Mat4.IDENTITY, fletch_core.WHITE)], fletch_core.TextureId.NONE, pose_mats)
+        fletch_3d.end_shadow_pass_3d()
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.begin_shader_mode_3d(sh, 0.0f32)
+        fletch_3d.draw_mesh_gpu_skinned_instanced(gm, [fletch_3d.Instance3D.from_transform(math.Mat4.IDENTITY, fletch_core.WHITE)], fletch_core.TextureId.NONE, pose_mats)
+        fletch_3d.end_shader_mode_3d()
+        fletch_3d.end_mode_3d()
+        let img_c3d = fletch_linux.OffscreenControl.snapshot_image()
+        assert !fletch_linux.OffscreenControl.last_frame_failed()
+
+        assert fletch_3d.set_mesh_gpu_skin(gm, [], [])
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.draw_mesh_gpu_skinned(gm, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE, pose_mats)
+        fletch_3d.end_mode_3d()
+        let img_clr = fletch_linux.OffscreenControl.snapshot_image()
+        assert !fletch_linux.OffscreenControl.last_frame_failed()
+
+        assert fletch_3d.unload_shader_3d(sh)
+        assert fletch_3d.unload_mesh_gpu(gm)
+        if vk_on {
+            assert b14_linux_diff_px(img_rest, img_posed) >= 40u32
+            assert b14_linux_diff_px(img_rest, img_c3d) >= 40u32
+            assert b14_linux_diff_px(img_rest, img_clr) == 0u32
+        }
+    }
+}

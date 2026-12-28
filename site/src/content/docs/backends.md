@@ -5,23 +5,23 @@ section: Audio, Platform & Proof
 order: 10
 ---
 
-All OS, GPU, and audio FFI lives strictly inside thin backend packages. Every one of the 14 packages (8 pure modular packages + 6 backends) declares `version: "0.1.0-beta.13"`, `caps: []`, and `test_caps: []` with zero `pkg/audio` dependency (`pkg/fletch_web` is a pure library with zero `ffi:`). Canonical C/Obj-C cores live in `c_shared/` (`9/9` mirrors CI-checked via `scripts/sync_shims.sh --check`).
+All OS, GPU, and audio FFI lives strictly inside thin backend packages. Every one of the 14 packages (8 pure modular packages + 6 backends) declares `version: "0.1.0-beta.14"`, `caps: []`, and `test_caps: []` with zero `pkg/audio` dependency (`pkg/fletch_web` is a pure library with zero `ffi:`). Canonical C/Obj-C cores live in `c_shared/` (`9/9` mirrors CI-checked via `scripts/sync_shims.sh --check`).
 
-## Adding a Backend (`v0.1.0-beta.13`)
+## Adding a Backend (`v0.1.0-beta.14`)
 
 ```sh
 # macOS (Metal + CoreAudio)
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.13 --path pkg/fletch_mac --allow-ffi
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.14 --path pkg/fletch_mac --allow-ffi
 # Linux (Vulkan 1.0 + shaderc + Wayland/X11 + Pulse/ALSA)
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.13 --path pkg/fletch_linux --allow-ffi
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.14 --path pkg/fletch_linux --allow-ffi
 # Windows (D3D11 + WASAPI + XInput)
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.13 --path pkg/fletch_win --allow-ffi
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.14 --path pkg/fletch_win --allow-ffi
 # iOS (staticlib linked by Xcode host)
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.13 --path pkg/fletch_ios --allow-ffi
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.14 --path pkg/fletch_ios --allow-ffi
 # Android (NDK Vulkan host)
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.13 --path pkg/fletch_android --allow-ffi
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.14 --path pkg/fletch_android --allow-ffi
 # Wasm32 (pure library, zero JS host imports, zero --allow-ffi)
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.13 --path pkg/fletch_web
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.14 --path pkg/fletch_web
 ```
 
 > **External `.Git` consumer requirement:** Native backends register `@c_fn("fletch_<os>_audio_pull_cb")` for OS pull-thread audio. Add `allow_callbacks: ["fletch_<os>_audio_pull_cb"]` alongside `allow_ffi: true` on each external native `Dep` in `package.blood` (for example `"fletch_mac_audio_pull_cb"`, `"fletch_linux_audio_pull_cb"`, `"fletch_win_audio_pull_cb"`). Workspace-member deps omit `allow_callbacks`.
@@ -41,7 +41,7 @@ blood pkg add github:jonathanperis/fletch@v0.1.0-beta.13 --path pkg/fletch_web
 | [`pkg/fletch_win`](/fletch/api/fletch_win/) | Windows x64 | Direct3D 11 (WARP fallback, 2D staging ring) | WASAPI event pull + `IMMNotificationClient` | Win32 + XInput | `windows-2022` WARP |
 | [`pkg/fletch_web`](/fletch/api/fletch_web/) | Wasm32 | WebGPU · WebGL2 · Canvas2D | `AudioWorklet` (`1024`-frame low-water) | DOM KB/Mouse/Touch/Gamepad | ThinLTO + `verify.mjs` |
 
-All 6 hardware GPU backends implement identical `PbrMaterialMaps` shading with dedicated per-map samplers, Cook-Torrance GGX / clearcoat / wrap-SSS (`ShadingModel3D`, `Material3DExt`), distance + height fog (`Fog3D`), 16 local lights (`LightRig` + `ExtraLights3D`), 2-cascade CSM / PCSS soft shadows (`CsmShadowConfig`, `begin_shadow_cascade_3d`), custom 3D vertex/fragment WGSL shaders (`Shader3DId` across MSL, GLSL 450, HLSL 5.0, WGSL, and GLSL ES 3.00), procedural skybox IBL, GPU instancing, blend/scissor modes, and all 15 `PostFxKind` presets. Linear HDR `RGBA16F` render targets, readable `Depth32F` textures, automatic mip regeneration, and `4×` MSAA offscreen render targets work across all 5 native GPU backends (with HDR/depth fallback and `2×2` supersampled resolve in `Headless.Software`, plus WebGPU/WebGL2 HDR/depth with `RGBA8` fallback where float attachments are unavailable).
+All 6 hardware GPU backends implement identical `PbrMaterialMaps` shading with dedicated per-map samplers, Cook-Torrance GGX / clearcoat / wrap-SSS (`ShadingModel3D`, `Material3DExt`), distance + height fog (`Fog3D`), 16 local lights (`LightRig` + `ExtraLights3D`), 2-cascade CSM / PCSS soft shadows (`CsmShadowConfig`, `begin_shadow_cascade_3d`), custom 3D vertex/fragment WGSL shaders (`Shader3DId` across MSL, GLSL 450, HLSL 5.0, WGSL, and GLSL ES 3.00), hardware GPU skeletal skinning (`MAX_BONES = 64`, `20 B/vert` `u8x4`/`f32x4` attribute stream across main, shadow, and custom `Shader3D` passes), procedural skybox IBL, GPU instancing, blend/scissor modes, and all 15 `PostFxKind` presets. Linear HDR `RGBA16F` render targets, readable `Depth32F` textures, automatic mip regeneration, and `4×` MSAA offscreen render targets work across all 5 native GPU backends (with HDR/depth fallback and `2×2` supersampled resolve in `Headless.Software`, plus WebGPU/WebGL2 HDR/depth with `RGBA8` fallback where float attachments are unavailable).
 
 ## Zero-Import Wasm32 Architecture (`pkg/fletch_web`)
 

@@ -2114,23 +2114,25 @@ pub fn Batcher3D.push_quad(
     append_cmd_3d(mut b, texture, 6u32)
 }
 
-pub fn Batcher3D.push_mesh(
+pub fn Batcher3D.push_raw_mesh(
     mut b: Batcher3D,
-    mesh: Mesh3D,
+    vertices: [Vertex3D],
+    tangents: [math.Vec4],
+    indices: [u32],
     transform: math.Mat4,
     texture: fletch_core.TextureId,
     tint: fletch_core.Rgba,
 ) {
-    let v_len = mesh.vertices.len()
-    let i_len = mesh.indices.len()
+    let v_len = vertices.len()
+    let i_len = indices.len()
     if v_len == 0u64 || i_len < 3u64 || i_len % 3u64 != 0u64 { return }
     let base_u64 = b.vertices.len()
     if base_u64 + v_len > 0xFFFFFFFFu64 || b.indices.len() + i_len > 0xFFFFFFFFu64 { return }
     for k in 0..i_len {
-        if mesh.indices[k].to_u64() >= v_len { return }
+        if indices[k].to_u64() >= v_len { return }
     }
     let base = base_u64.to_u32()
-    let has_t = mesh.tangents.len() == v_len
+    let has_t = tangents.len() == v_len
     let emit_t = has_t || b.tangents.len() > 0u64
     let det_sign = if transform.x_axis.truncate().dot(transform.y_axis.truncate().cross(transform.z_axis.truncate())) < 0.0f32 { -1.0f32 } else { 1.0f32 }
     if emit_t {
@@ -2139,12 +2141,12 @@ pub fn Batcher3D.push_mesh(
         }
     }
     for i in 0..v_len {
-        let v = mesh.vertices[i]
+        let v = vertices[i]
         let p = transform.transform_point3(v.pos)
         let n = transform.transform_vector3(v.normal).normalize_or_zero()
         b.vertices.push(Vertex3D.new(p, n, v.uv, v.color.tint(tint)))
         if has_t {
-            let tm = mesh.tangents[i]
+            let tm = tangents[i]
             let tw_raw = transform.transform_vector3(math.Vec3.new(tm.x, tm.y, tm.z))
             let tw_o = tw_raw.sub(n.scale(n.dot(tw_raw)))
             let ol = safe_vec3_len(tw_o)
@@ -2160,9 +2162,19 @@ pub fn Batcher3D.push_mesh(
         }
     }
     for k in 0..i_len {
-        b.indices.push(base + mesh.indices[k])
+        b.indices.push(base + indices[k])
     }
     append_cmd_3d(mut b, texture, i_len.to_u32())
+}
+
+pub fn Batcher3D.push_mesh(
+    mut b: Batcher3D,
+    mesh: Mesh3D,
+    transform: math.Mat4,
+    texture: fletch_core.TextureId,
+    tint: fletch_core.Rgba,
+) {
+    b.push_raw_mesh(mesh.vertices, mesh.tangents, mesh.indices, transform, texture, tint)
 }
 
 pub fn Batcher3D.push_cube(mut b: Batcher3D, center: math.Vec3, size: math.Vec3, c: fletch_core.Rgba) {
@@ -2642,6 +2654,8 @@ priv struct GpuMeshSlot {
     gen: u32
     alive: bool
     mesh: Option<Mesh3D>
+    skin_joints: Vec<u8>
+    skin_weights: Vec<f32>
 }
 
 /// Generational slotmap retaining CPU-owned `Mesh3D` copies for `Headless.Software` and `fletch_web`.
@@ -2689,7 +2703,7 @@ pub fn GpuMeshSlotMap.insert(mut map: GpuMeshSlotMap, mesh: Mesh3D) -> fletch_co
             return fletch_core.GpuMeshId.NONE
         }
         let s = map.slots.len().to_u32()
-        map.slots.push(GpuMeshSlot { gen: 1u32, alive: false, mesh: .None })
+        map.slots.push(GpuMeshSlot { gen: 1u32, alive: false, mesh: .None, skin_joints: [], skin_weights: [] })
         s
     }
     let idx = slot_idx.to_u64()
@@ -2719,6 +2733,8 @@ pub fn GpuMeshSlotMap.remove(mut map: GpuMeshSlotMap, id: fletch_core.GpuMeshId)
     let idx = id.id.to_u64()
     map.slots[idx].alive = false
     map.slots[idx].mesh = .None
+    map.slots[idx].skin_joints = []
+    map.slots[idx].skin_weights = []
     let next_gen = if map.slots[idx].gen == 0xFFFFFFFFu32 { 1u32 } else { map.slots[idx].gen + 1u32 }
     map.slots[idx].gen = next_gen
     map.free_list.push(id.id)
@@ -2750,8 +2766,100 @@ pub fn GpuMeshSlotMap.update(mut map: GpuMeshSlotMap, id: fletch_core.GpuMeshId,
         }
     }
     let idx = id.id.to_u64()
+    let old_v_len = match map.slots[idx].mesh {
+        .Some(ref_m) => ref_m.vertices.len(),
+        .None => 0u64,
+    }
+    if old_v_len != v_len {
+        map.slots[idx].skin_joints = []
+        map.slots[idx].skin_weights = []
+    }
     map.slots[idx].mesh = .Some(Mesh3D { vertices: move verts, indices: move idxs, tangents: move tangs })
     true
+}
+
+/// Attaches packed GPU skinning streams (`4 * u8` joints + `4 * f32` weights per vertex) to a live `GpuMeshId`.
+/// Passing empty `joints` and `weights` clears attached skinning data.
+pub fn GpuMeshSlotMap.set_skin(mut map: GpuMeshSlotMap, id: fletch_core.GpuMeshId, joints: [u8], weights: [f32]) -> bool {
+    if !map.is_valid(id) { return false }
+    let idx = id.id.to_u64()
+    let v_len = match map.slots[idx].mesh {
+        .Some(ref_m) => ref_m.vertices.len(),
+        .None => return false,
+    }
+    if v_len == 0u64 { return false }
+    if joints.len() == 0u64 && weights.len() == 0u64 {
+        map.slots[idx].skin_joints = []
+        map.slots[idx].skin_weights = []
+        return true
+    }
+    let need = v_len * 4u64
+    if joints.len() != need || weights.len() != need {
+        return false
+    }
+    let sj: Vec<u8> = Vec.with_capacity(need)
+    let sw: Vec<f32> = Vec.with_capacity(need)
+    for vi in 0..v_len {
+        let b = vi * 4u64
+        let j0r = joints[b]
+        let j1r = joints[b + 1u64]
+        let j2r = joints[b + 2u64]
+        let j3r = joints[b + 3u64]
+        let w0r = weights[b]
+        let w1r = weights[b + 1u64]
+        let w2r = weights[b + 2u64]
+        let w3r = weights[b + 3u64]
+        let ok0 = j0r < 64u8 && std.f32.is_finite(w0r) && w0r > 0.0f32
+        let ok1 = j1r < 64u8 && std.f32.is_finite(w1r) && w1r > 0.0f32
+        let ok2 = j2r < 64u8 && std.f32.is_finite(w2r) && w2r > 0.0f32
+        let ok3 = j3r < 64u8 && std.f32.is_finite(w3r) && w3r > 0.0f32
+        let j0: u8 = if ok0 { j0r } else { 0u8 }
+        let j1: u8 = if ok1 { j1r } else { 0u8 }
+        let j2: u8 = if ok2 { j2r } else { 0u8 }
+        let j3: u8 = if ok3 { j3r } else { 0u8 }
+        let w0: f32 = if ok0 { w0r } else { 0.0f32 }
+        let w1: f32 = if ok1 { w1r } else { 0.0f32 }
+        let w2: f32 = if ok2 { w2r } else { 0.0f32 }
+        let w3: f32 = if ok3 { w3r } else { 0.0f32 }
+        let wsum = w0 + w1 + w2 + w3
+        if std.f32.is_finite(wsum) && wsum > 1e-6f32 {
+            let inv_w = 1.0f32 / wsum
+            sj.push(j0); sj.push(j1); sj.push(j2); sj.push(j3)
+            sw.push(w0 * inv_w); sw.push(w1 * inv_w); sw.push(w2 * inv_w); sw.push(w3 * inv_w)
+        } else {
+            sj.push(0u8); sj.push(0u8); sj.push(0u8); sj.push(0u8)
+            sw.push(0.0f32); sw.push(0.0f32); sw.push(0.0f32); sw.push(0.0f32)
+        }
+    }
+    map.slots[idx].skin_joints = move sj
+    map.slots[idx].skin_weights = move sw
+    true
+}
+
+pub fn GpuMeshSlotMap.slot_has_skin(map: GpuMeshSlotMap, idx: u64) -> bool {
+    if idx >= map.slots.len() || !map.slots[idx].alive { return false }
+    let v_len = match map.slots[idx].mesh {
+        .Some(ref_m) => ref_m.vertices.len(),
+        .None => 0u64,
+    }
+    let need = v_len * 4u64
+    v_len > 0u64 && map.slots[idx].skin_joints.len() == need && map.slots[idx].skin_weights.len() == need
+}
+
+pub fn GpuMeshSlotMap.slot_skin_joint_u8(map: GpuMeshSlotMap, idx: u64, si: u64) -> u8 {
+    if idx < map.slots.len() && map.slots[idx].alive && si < map.slots[idx].skin_joints.len() {
+        map.slots[idx].skin_joints[si]
+    } else {
+        0u8
+    }
+}
+
+pub fn GpuMeshSlotMap.slot_skin_weight_f32(map: GpuMeshSlotMap, idx: u64, si: u64) -> f32 {
+    if idx < map.slots.len() && map.slots[idx].alive && si < map.slots[idx].skin_weights.len() {
+        map.slots[idx].skin_weights[si]
+    } else {
+        0.0f32
+    }
 }
 
 pub fn GpuMeshSlotMap.live_count(map: view GpuMeshSlotMap) -> u64 {
@@ -2872,6 +2980,9 @@ pub service Draw3D {
     fn is_mesh_gpu_valid(id: fletch_core.GpuMeshId) -> bool
     fn draw_mesh_gpu(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba)
     fn draw_mesh_gpu_instanced(id: fletch_core.GpuMeshId, instances: [Instance3D], texture: fletch_core.TextureId)
+    fn set_mesh_gpu_skin(id: fletch_core.GpuMeshId, joints: [u8], weights: [f32]) -> bool
+    fn draw_mesh_gpu_skinned(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba, skin_mats: [math.Mat4])
+    fn draw_mesh_gpu_skinned_instanced(id: fletch_core.GpuMeshId, instances: [Instance3D], texture: fletch_core.TextureId, skin_mats: [math.Mat4])
     fn begin_render_state_3d(state: fletch_core.RenderState3D)
     fn end_render_state_3d()
     fn load_shader_3d_wgsl(id: str, source: str) -> fletch_core.Shader3DId fails { fletch_2d.ShaderError }
@@ -2932,6 +3043,35 @@ pub fn draw_mesh_gpu(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: f
 }
 pub fn draw_mesh_gpu_instanced(id: fletch_core.GpuMeshId, instances: [Instance3D], texture: fletch_core.TextureId) needs { Draw3D } {
     Draw3D.draw_mesh_gpu_instanced(id, instances, texture)
+}
+/// Attaches packed GPU skinning streams (`4 * u8` joints + `4 * f32` weights per vertex) to a live `GpuMeshId`.
+pub fn set_mesh_gpu_skin(id: fletch_core.GpuMeshId, joints: [u8], weights: [f32]) -> bool needs { Draw3D } {
+    Draw3D.set_mesh_gpu_skin(id, joints, weights)
+}
+/// Uploads a `Mesh3D` and packs/attaches its `SkinWeights` for hardware GPU skeletal skinning (`MAX_BONES = 64`).
+pub fn load_mesh_gpu_skinned(mesh: Mesh3D, skin: view SkinWeights) -> fletch_core.GpuMeshId needs { Draw3D } {
+    let v_len = mesh.vertices.len()
+    if v_len == 0u64 || skin.joints.len() != v_len || skin.weights.len() != v_len {
+        return fletch_core.GpuMeshId.NONE
+    }
+    let id = Draw3D.load_mesh_gpu(mesh)
+    if id.gen == 0u32 { return fletch_core.GpuMeshId.NONE }
+    let joints: Vec<u8> = Vec.filled(v_len * 4u64, 0u8)
+    let weights: Vec<f32> = Vec.filled(v_len * 4u64, 0.0f32)
+    let packed = pack_skin_weights_into(skin, mut joints, mut weights)
+    if packed != v_len || !Draw3D.set_mesh_gpu_skin(id, joints, weights) {
+        let _ = Draw3D.unload_mesh_gpu(id)
+        return fletch_core.GpuMeshId.NONE
+    }
+    id
+}
+/// Draws a GPU-skinned mesh with up to `MAX_BONES` (`64`) column-major bone matrices.
+pub fn draw_mesh_gpu_skinned(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba, skin_mats: [math.Mat4]) needs { Draw3D } {
+    Draw3D.draw_mesh_gpu_skinned(id, transform, texture, tint, skin_mats)
+}
+/// Draws instances of a GPU-skinned mesh sharing one bone palette (`MAX_BONES = 64`).
+pub fn draw_mesh_gpu_skinned_instanced(id: fletch_core.GpuMeshId, instances: [Instance3D], texture: fletch_core.TextureId, skin_mats: [math.Mat4]) needs { Draw3D } {
+    Draw3D.draw_mesh_gpu_skinned_instanced(id, instances, texture, skin_mats)
 }
 pub fn begin_render_state_3d(state: fletch_core.RenderState3D) needs { Draw3D } {
     Draw3D.begin_render_state_3d(state)

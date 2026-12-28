@@ -99,7 +99,7 @@ examples/
   fletch_web_demo/ # standalone Wasm32 demo exports split out of pkg/fletch_web (PKG-04)
   terra_bot_web/   # playable zero-import Wasm32 web build of Terra Bot
 site/              # canonical Astro docs, benchmarks, and live Wasm32 demos (jonathanperis.dev/fletch/)
-CHANGELOG.md       # SemVer release notes starting at v0.1.0-alpha.1 (latest: v0.1.0-beta.13)
+CHANGELOG.md       # SemVer release notes starting at v0.1.0-alpha.1 (latest: v0.1.0-beta.14)
 docs/
   BENCHMARKS.md    # M20B/M44A–M92 + Track 1 head-to-head release benchmarks (vs Box2D v3.1.1, Jolt v5.7.0, Raylib 5.5)
   ADVERSARIAL-REVIEW-M19.md # Review #3 (M17B–M19) findings and M20A/M20B remediation log

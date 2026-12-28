@@ -753,6 +753,116 @@ pub fn LinuxContext.draw_mesh_gpu_instanced(
     }
 }
 
+pub fn LinuxContext.set_mesh_gpu_skin(
+    mut ctx: LinuxContext,
+    id: fletch_core.GpuMeshId,
+    joints: [u8],
+    weights: [f32],
+) -> bool needs { LinuxSys } {
+    if !ctx.vk_active {
+        return ctx.gpu_meshes.set_skin(id, joints, weights)
+    }
+    if !is_vk_live(ctx) || id.gen == 0u32 { return false }
+    LinuxSys.mesh_set_skin(ctx.handle, id.id, id.gen, joints, weights) != 0
+}
+
+pub fn LinuxContext.draw_mesh_gpu_skinned(
+    mut ctx: LinuxContext,
+    id: fletch_core.GpuMeshId,
+    transform: math.Mat4,
+    texture: fletch_core.TextureId,
+    tint: fletch_core.Rgba,
+    skin_mats: [math.Mat4],
+) needs { LinuxSys } {
+    let insts: [fletch_3d.Instance3D; 1] = [fletch_3d.Instance3D.from_transform(transform, tint)]
+    ctx.draw_mesh_gpu_skinned_instanced(id, insts, texture, skin_mats)
+}
+
+pub fn LinuxContext.draw_mesh_gpu_skinned_instanced(
+    mut ctx: LinuxContext,
+    id: fletch_core.GpuMeshId,
+    instances: [fletch_3d.Instance3D],
+    texture: fletch_core.TextureId,
+    skin_mats: [math.Mat4],
+) needs { LinuxSys } {
+    if skin_mats.len() == 0u64 {
+        ctx.draw_mesh_gpu_instanced(id, instances, texture)
+        return
+    }
+    if ctx.frame_failed || ctx.shadow_failed || id.gen == 0u32 || instances.len() == 0u64 { return }
+    if !is_vk_live(ctx) {
+        if ctx.vk_active { ctx.frame_failed = true }
+        return
+    }
+    if !ctx.is_mesh_gpu_valid(id) { return }
+    let cam = match ctx.batch3d.camera {
+        .Some(c) => c,
+        .None => if ctx.shadow_active { fletch_3d.Camera3D { position: math.Vec3.ZERO } } else { return },
+    }
+    ctx.flush_3d()
+    if ctx.frame_failed { return }
+    let sz = ctx.active_size()
+    let aspect = if sz.1 > 0u32 { sz.0.to_f32() / sz.1.to_f32() } else { 1.0f32 }
+    let vp = cam.view_projection(aspect)
+    let rig = ctx.batch3d.light_rig
+    let mat = ctx.batch3d.material
+    let l0 = rig.lights[0u64]
+    let l1 = rig.lights[1u64]
+    let l2 = rig.lights[2u64]
+    let l3 = rig.lights[3u64]
+    let live_maps = live_linux_pbr_maps(ctx.handle, is_vk_live(ctx), ctx.batch3d.pbr_maps)
+    ctx.sync_ext_3d()
+    ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, sz.0, sz.1)
+    let u = LinuxUniforms3D {
+        mvp_x: [vp.x_axis.x, vp.x_axis.y, vp.x_axis.z, vp.x_axis.w],
+        mvp_y: [vp.y_axis.x, vp.y_axis.y, vp.y_axis.z, vp.y_axis.w],
+        mvp_z: [vp.z_axis.x, vp.z_axis.y, vp.z_axis.z, vp.z_axis.w],
+        mvp_w: [vp.w_axis.x, vp.w_axis.y, vp.w_axis.z, vp.w_axis.w],
+        camera_pos: [cam.position.x, cam.position.y, cam.position.z, live_maps.flags_f32()],
+        ambient: [
+            rig.ambient_color.r.to_f32() / 255.0f32,
+            rig.ambient_color.g.to_f32() / 255.0f32,
+            rig.ambient_color.b.to_f32() / 255.0f32,
+            rig.ambient_strength,
+        ],
+        mat_albedo: [
+            mat.albedo.r.to_f32() / 255.0f32,
+            mat.albedo.g.to_f32() / 255.0f32,
+            mat.albedo.b.to_f32() / 255.0f32,
+            mat.albedo.a.to_f32() / 255.0f32,
+        ],
+        mat_pbr: [mat.metallic, mat.roughness, mat.specular, mat.emissive_strength],
+        mat_emissive: [
+            mat.emissive.r.to_f32() / 255.0f32,
+            mat.emissive.g.to_f32() / 255.0f32,
+            mat.emissive.b.to_f32() / 255.0f32,
+            live_maps.sanitized_normal_scale(),
+        ],
+        l0_pos_kind: pack_linux_light_pos_kind(l0),
+        l0_dir_range: pack_linux_light_dir_range(l0),
+        l0_color_int: pack_linux_light_color_int(l0),
+        l0_cone: [l0.inner_cos, l0.outer_cos, 0.0f32, 0.0f32],
+        l1_pos_kind: pack_linux_light_pos_kind(l1),
+        l1_dir_range: pack_linux_light_dir_range(l1),
+        l1_color_int: pack_linux_light_color_int(l1),
+        l1_cone: [l1.inner_cos, l1.outer_cos, 0.0f32, 0.0f32],
+        l2_pos_kind: pack_linux_light_pos_kind(l2),
+        l2_dir_range: pack_linux_light_dir_range(l2),
+        l2_color_int: pack_linux_light_color_int(l2),
+        l2_cone: [l2.inner_cos, l2.outer_cos, 0.0f32, 0.0f32],
+        l3_pos_kind: pack_linux_light_pos_kind(l3),
+        l3_dir_range: pack_linux_light_dir_range(l3),
+        l3_color_int: pack_linux_light_color_int(l3),
+        l3_cone: [l3.inner_cos, l3.outer_cos, live_maps.sanitized_occlusion(), 0.0f32],
+    }
+    let pal: [f32; 1024] = [0.0f32; 1024]
+    let _ = fletch_3d.pack_skin_palette_into(skin_mats, mut pal)
+    LinuxSys.set_pending_skin_palette(ctx.handle, pal)
+    if LinuxSys.submit_mesh_3d(ctx.handle, id.id, id.gen, texture.id, texture.gen, instances, u) == 0 {
+        ctx.frame_failed = true
+    }
+}
+
 priv fn wrap_code(w: fletch_core.TextureWrap) -> u32 {
     match w {
         .Clamp => 0u32,
@@ -1775,6 +1885,15 @@ pub layer fletch_linux.Offscreen(width: u32, height: u32): fletch_2d.Draw, fletc
     fn draw_mesh_gpu_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) {
         Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_instanced(id, instances, texture) }
     }
+    fn set_mesh_gpu_skin(id: fletch_core.GpuMeshId, joints: [u8], weights: [f32]) -> bool {
+        Shared.with_mutex(state) { mut ctx => ctx.set_mesh_gpu_skin(id, joints, weights) }
+    }
+    fn draw_mesh_gpu_skinned(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba, skin_mats: [math.Mat4]) {
+        Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_skinned(id, transform, texture, tint, skin_mats) }
+    }
+    fn draw_mesh_gpu_skinned_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId, skin_mats: [math.Mat4]) {
+        Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_skinned_instanced(id, instances, texture, skin_mats) }
+    }
     fn begin_render_state_3d(rs: fletch_core.RenderState3D) {
         Shared.with_mutex(state) { mut ctx => ctx.begin_render_state_3d(rs) }
     }
@@ -2164,6 +2283,15 @@ pub layer fletch_linux.Window(title: str, width: u32, height: u32): fletch_2d.Dr
     }
     fn draw_mesh_gpu_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) {
         Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_instanced(id, instances, texture) }
+    }
+    fn set_mesh_gpu_skin(id: fletch_core.GpuMeshId, joints: [u8], weights: [f32]) -> bool {
+        Shared.with_mutex(state) { mut ctx => ctx.set_mesh_gpu_skin(id, joints, weights) }
+    }
+    fn draw_mesh_gpu_skinned(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba, skin_mats: [math.Mat4]) {
+        Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_skinned(id, transform, texture, tint, skin_mats) }
+    }
+    fn draw_mesh_gpu_skinned_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId, skin_mats: [math.Mat4]) {
+        Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_skinned_instanced(id, instances, texture, skin_mats) }
     }
     fn begin_render_state_3d(rs: fletch_core.RenderState3D) {
         Shared.with_mutex(state) { mut ctx => ctx.begin_render_state_3d(rs) }

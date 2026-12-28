@@ -1,27 +1,27 @@
 ---
 title: Verification & Benchmarks
-description: Canonical v0.1.0-beta.13 verification snapshot — 8-package pure DAG, 93/93 loop-proved kernels, Linux/macOS/Windows/ASan suites, 4/4 external .Git consumers, Wasm32 payloads, and honest Box2D/Jolt/Raylib head-to-head benchmarks.
+description: Canonical v0.1.0-beta.14 verification snapshot — 8-package pure DAG, 95/95 loop-proved kernels, Linux/macOS/Windows/ASan suites, 4/4 external .Git consumers, Wasm32 payloads, and honest Box2D/Jolt/Raylib head-to-head benchmarks.
 section: Audio, Platform & Proof
 order: 11
 ---
 
-Measured on **`2026-12-27` (`v0.1.0-beta.13`)** on Apple M1 (`arm64`, Darwin `27.3.0`), `ubuntu-24.04` (AMD EPYC `9355P`), and `windows-2022` (`blood 0.0.22`). This page stays synchronized with `.github/workflows/ci.yml` and `docs/BENCHMARKS.md`.
+Measured on **`2026-12-28` (`v0.1.0-beta.14`)** on Apple M1 (`arm64`, Darwin `27.3.0`), `ubuntu-24.04` (AMD EPYC `9355P`), and `windows-2022` (`blood 0.0.22`). This page stays synchronized with `.github/workflows/ci.yml` and `docs/BENCHMARKS.md`.
 
-## Verification Summary (`v0.1.0-beta.13`)
+## Verification Summary (`v0.1.0-beta.14`)
 
 | Gate | Result |
 |---|---|
 | `scripts/sync_shims.sh --check` | `ok: 9 shared shim mirrors match c_shared/` (CI-enforced) |
 | `blood check` & `blood lint pkg/ examples/` | `ok: check`, `0` lint findings |
-| `blood test --skip-tag display` | Linux **`330/330`** (`72` skipped, `0` failed, `0` refused; CI gates `linux`, `macos`, `windows`) |
+| `blood test --skip-tag display` | Linux **`337/337`** (`74` skipped, `0` failed, `0` refused; CI gates `linux`, `macos`, `windows`) |
 | `blood test --seeds 0:64 -k property:` | **`69/69` passed** (VM `std.Tape` shrinking fuzzers) |
-| Standalone `--prove` kernels | **`93/93` at `0 checked`** (strict regex `'(^|[^0-9])0 checked([^0-9]|$)'` across Linux, macOS, Windows CI) |
+| Standalone `--prove` kernels | **`95/95` at `0 checked`** (strict regex `'(^|[^0-9])0 checked([^0-9]|$)'` across Linux, macOS, Windows CI) |
 | External `.Git` `caps: []` consumers | **`4/4` passed** (`audio_only`, `physics2d_only`, `pure_2d_ui`, `umbrella_all`) |
-| Native ASan+LSan suites | Lavapipe `fletch_linux` `27/27`, `fletch_android` `13/13` (`0` leaks; CI also gates `nebula_drift`, `terra_bot`) |
+| Native ASan+LSan suites | Lavapipe `fletch_linux` `28/28`, `fletch_android` `14/14` (`0` leaks; CI also gates `nebula_drift`, `terra_bot`) |
 | Bare C23 / GCC C11 `-Wall -Wextra -Werror` | Clang C23 (incl. `-Wcast-qual` on `fletch_spsc_audio.h`), GCC C11, and `node --check` all clean |
 | Deterministic `hello_frame.main` | `128x96 RGBA8 draws=3 verts=760 png=1080B fnv1a=14484642444526898942` |
-| Wasm32 `--release --opt z` (`clang 18` / `lld 18`) | `collision_arena_web` **`913,605 B`** (`+3,204 B`), `terra_bot_web` **`764,374 B`** (`+3,204 B`), `nebula_drift_web` **`298,825 B`** (`+68 B`), `fletch_web` **`1,369,556 B`** (`+13,215 B`) — all **`0` imports** |
-| Shared JS web host payload | `bridge.mjs` **`366,387 B` raw / `73,956 B` gz** + `audio_worklet.js` **`2,742 B` raw / `871 B` gz** (`369,129 B` / `74,827 B` gz) |
+| Wasm32 `--release --opt z` (`clang 18` / `lld 18`) | `collision_arena_web` **`916,269 B`** (`+2,664 B`), `terra_bot_web` **`767,062 B`** (`+2,688 B`), `nebula_drift_web` **`300,976 B`** (`+2,151 B`), `fletch_web` **`1,448,407 B`** (`+78,851 B`, incl. GPU skinning demo) — all **`0` imports**, `skin=ok` |
+| Shared JS web host payload | `bridge.mjs` **`393,439 B` raw / `77,928 B` gz** + `audio_worklet.js` **`2,742 B` raw / `871 B` gz** (`396,181 B` / `78,799 B` gz) |
 
 ## Head-to-Head Benchmarks vs Box2D `v3.1.1`, Jolt `v5.7.0` & Raylib `5.5`
 

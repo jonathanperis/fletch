@@ -1,18 +1,18 @@
 ---
 title: Getting Started
-description: Install Blood 0.0.22, pick pure Fletch v0.1.0-beta.13 packages, render a deterministic headless frame, and launch a native Metal, Vulkan, or D3D11 window.
+description: Install Blood 0.0.22, pick pure Fletch v0.1.0-beta.14 packages, render a deterministic headless frame, and launch a native Metal, Vulkan, or D3D11 window.
 section: Start
 order: 1
 ---
 
-Fletch is a modular, pure-core 2D/3D game engine written in **Blood `0.0.22`** (`v0.1.0-beta.13`). Its 8 core packages declare `caps: []` and zero FFI, so you can build, test, and verify deterministic frames on any CI runner without a window server or GPU driver.
+Fletch is a modular, pure-core 2D/3D game engine written in **Blood `0.0.22`** (`v0.1.0-beta.14`). Its 8 core packages declare `caps: []` and zero FFI, so you can build, test, and verify deterministic frames on any CI runner without a window server or GPU driver.
 
 ## Requirements
 
 - **Blood `0.0.22`** installed under `~/.blood/bin` (`export PATH="$HOME/.blood/bin:$PATH"`).
 - **Platform SDKs only when compiling hardware backends:** macOS Xcode/Metal, Linux Vulkan + `shaderc` + Wayland/X11, Windows MSVC/D3D11, or matching Clang/LLD major versions for Wasm32 release ThinLTO.
 
-## Install into a Project (`v0.1.0-beta.13`)
+## Install into a Project (`v0.1.0-beta.14`)
 
 Pin either individual pure packages or the thin `pkg/fletch` umbrella (`1,872` lib LOC, depends on all 7 siblings) plus your target backend:
 
@@ -21,17 +21,17 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood new my_game && cd my_game
 
 # Option A: Full pure engine umbrella (caps: [], zero FFI)
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.13 --path pkg/fletch
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.14 --path pkg/fletch
 
 # Option B: Granular pure packages (only locks what you use)
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.13 --path pkg/fletch_audio
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.13 --path pkg/fletch_physics2d
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.14 --path pkg/fletch_audio
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.14 --path pkg/fletch_physics2d
 
 # Browser target: pure zero-FFI Wasm32 library (0 JS host imports)
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.13 --path pkg/fletch_web
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.14 --path pkg/fletch_web
 
 # Native desktop target (macOS Metal + CoreAudio example)
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.13 --path pkg/fletch_mac --allow-ffi
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.14 --path pkg/fletch_mac --allow-ffi
 blood pkg lock && blood pkg fetch
 ```
 
