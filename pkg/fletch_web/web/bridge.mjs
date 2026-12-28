@@ -839,144 +839,23 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
   const modSky = device.createShaderModule({ code: wgsl.WGSL_M15_SKYBOX });
   const mod2 = device.createShaderModule({ code: wgsl.WGSL_2D });
   const modPfx = device.createShaderModule({ code: wgsl.WGSL_M15_POSTFX });
-
-  const { M15_WEBGPU_BLENDS, webgpuColorTarget2d, webgpuDepthStencil2d } = wgsl;
-  const {
-    v3Layout, instLayout, v2Layout, tangLayout, skinLayout, c2dVLayout, c2dQuadVLayout, pfxVLayout,
-    bglShadow, bglU3, bglPfxTex, bglTex3, bglEnv, bglC3dU, bglC3dTex, bglC3dSh, bglBones, bglSky, bgl2, bglPfxU, bglC2d,
-    c3dPipeLayout, c3dSkinPipeLayout, c2dPipeLayout, shadowPipeLayout, shadowSkinPipeLayout,
-    dynPipe3Layout, dynSkinPipe3Layout, pipeSkyLayout, pipe2Layout, pipePfxLayout,
-  } = wgsl.createWebGpuLayouts(device, {
-    u3: UNIFORMS_3D_BYTES, env: M15_ENV_BYTES, ext3d: M15_EXT3D_BYTES,
-    c3dScene: M15_C3D_SCENE_BYTES, c3dParams: M15_C3D_PARAMS_BYTES,
-    bones: M15_BONES_BYTES, sky: M15_SKY_BYTES,
+  const { M15_WEBGPU_BLENDS, webgpuColorTarget2d, webgpuDepthStencil2d, buildMipLevelRgba } = wgsl;
+  const layouts = wgsl.createM15WebGpuLayouts(device, {
+    UNIFORMS_3D_BYTES, M15_ENV_BYTES, M15_EXT3D_BYTES,
+    M15_C3D_SCENE_BYTES, M15_C3D_PARAMS_BYTES, M15_BONES_BYTES, M15_SKY_BYTES,
   });
-  const mkBg = (layout, entries) => device.createBindGroup({ layout, entries: entries.map((resource, binding) => ({ binding, resource })) });
-  const shadowPipes = [null, null, null];
-  const getShadowPipe = (mode = 0) => {
-    if (!shadowPipes[mode]) {
-      const skin = mode === 2;
-      shadowPipes[mode] = device.createRenderPipeline({
-        layout: skin ? shadowSkinPipeLayout : shadowPipeLayout,
-        vertex: {
-          module: skin ? modShadowSkin : modShadow,
-          entryPoint: skin ? "vs_shadow_skin_inst" : (mode ? "vs_shadow_inst" : "vs_shadow"),
-          buffers: skin ? [v3Layout, instLayout, skinLayout] : (mode ? [v3Layout, instLayout] : [v3Layout]),
-        },
-        primitive: { topology: "triangle-list", cullMode: "none" },
-        depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less" },
-      });
-    }
-    return shadowPipes[mode];
-  };
-  const dynPipe3Cache = new Map();
+  const {
+    v3Layout, instLayout, tangLayout, skinLayout, c2dVLayout, c2dQuadVLayout,
+    gpuDepthCmps, gpuCullModes, mkBg,
+    bglShadow, bglU3, bglPfxTex, bglTex3, bglEnv, bglC3dU, bglC3dTex, bglC3dSh, bglBones, bglSky, bgl2, bglPfxU, bglC2d,
+    c3dPipeLayout, c3dSkinPipeLayout, c2dPipeLayout,
+  } = layouts;
   const c3dDynPipeCache = new Map();
-  const gpuDepthCmps = ["less", "less-equal", "always"];
-  const gpuCullModes = ["none", "back", "front"];
-  const getDynPipe3 = (fmt, depthFmt, hasInst, blendIdx, dt, dnw, cm, isSkinned = false) => {
-    const key = `${fmt}:${depthFmt}:${hasInst ? 1 : 0}:${blendIdx}:${dt}:${dnw}:${cm}:${isSkinned ? 1 : 0}`;
-    let p = dynPipe3Cache.get(key);
-    if (!p) {
-      const entryPt = isSkinned ? "vs_3d_skin_inst" : (hasInst ? "vs_3d_inst" : "vs_3d");
-      const bufs = isSkinned ? [v3Layout, instLayout, skinLayout] : (hasInst ? [v3Layout, instLayout] : [v3Layout]);
-      p = device.createRenderPipeline({
-        layout: isSkinned ? dynSkinPipe3Layout : dynPipe3Layout,
-        vertex: { module: mod3, entryPoint: entryPt, buffers: bufs },
-        fragment: { module: mod3, entryPoint: "fs_3d", targets: [blendIdx === 4 ? { format: fmt } : { format: fmt, blend: M15_WEBGPU_BLENDS[blendIdx] }] },
-        primitive: { topology: "triangle-list", frontFace: "ccw", cullMode: gpuCullModes[cm] || "none" },
-        depthStencil: { format: depthFmt, depthWriteEnabled: !dnw, depthCompare: gpuDepthCmps[dt] || "less" },
-      });
-      dynPipe3Cache.set(key, p);
-    }
-    return p;
-  };
-  const pipeCache = new Map();
-  const getPipesForFormat = (fmt, depthFmt = "depth24plus") => {
-    const key = `${fmt}:${depthFmt}`;
-    let holder = pipeCache.get(key);
-    if (!holder) {
-      const p2 = [null, null, null, null, null, null, null];
-      const p2St = new Map();
-      const pPfx = [null, null, null, null, null, null, null];
-      const pPfxSt = new Map();
-      let pSky = null;
-      holder = {
-        fmt,
-        depthFmt,
-        getP3: (bi) => getDynPipe3(fmt, depthFmt, false, bi & 3, 0, 0, 0, false),
-        getP3Inst: (bi) => getDynPipe3(fmt, depthFmt, true, bi & 3, 0, 0, 0, false),
-        getP3SkinInst: (bi) => getDynPipe3(fmt, depthFmt, true, bi & 3, 0, 0, 0, true),
-        getPSky() {
-          if (!pSky) {
-            pSky = device.createRenderPipeline({
-              layout: pipeSkyLayout,
-              vertex: { module: modSky, entryPoint: "vs_sky" },
-              fragment: { module: modSky, entryPoint: "fs_sky", targets: [{ format: fmt }] },
-              primitive: { topology: "triangle-list", cullMode: "none" },
-              depthStencil: { format: depthFmt, depthWriteEnabled: false, depthCompare: "less-equal" },
-            });
-          }
-          return pSky;
-        },
-        getP2(blendIdx, stMode = -1) {
-          const bi = (blendIdx >= 0 && blendIdx < 7) ? blendIdx : 0;
-          if (stMode >= 0) {
-            const sm = (stMode >= 1 && stMode <= 4) ? stMode : 0;
-            const k = `${bi}:${sm}`;
-            let p = p2St.get(k);
-            if (!p) {
-              p = device.createRenderPipeline({
-                layout: pipe2Layout,
-                vertex: { module: mod2, entryPoint: "vs_2d", buffers: [v2Layout] },
-                fragment: { module: mod2, entryPoint: "fs_main", targets: [webgpuColorTarget2d(fmt, bi, sm)] },
-                primitive: { topology: "triangle-list", cullMode: "none" },
-                depthStencil: webgpuDepthStencil2d(sm),
-              });
-              p2St.set(k, p);
-            }
-            return p;
-          }
-          if (!p2[bi]) {
-            p2[bi] = device.createRenderPipeline({
-              layout: pipe2Layout,
-              vertex: { module: mod2, entryPoint: "vs_2d", buffers: [v2Layout] },
-              fragment: { module: mod2, entryPoint: "fs_main", targets: [webgpuColorTarget2d(fmt, bi, 0)] },
-              primitive: { topology: "triangle-list", cullMode: "none" },
-            });
-          }
-          return p2[bi];
-        },
-        getPPfx(blendIdx, withStencil = false) {
-          const bi = (blendIdx >= 0 && blendIdx < 7) ? blendIdx : 0;
-          if (withStencil) {
-            let p = pPfxSt.get(bi);
-            if (!p) {
-              p = device.createRenderPipeline({
-                layout: pipePfxLayout,
-                vertex: { module: modPfx, entryPoint: "vs_pfx", buffers: [pfxVLayout] },
-                fragment: { module: modPfx, entryPoint: "fs_pfx", targets: [webgpuColorTarget2d(fmt, bi, 0)] },
-                primitive: { topology: "triangle-list", cullMode: "none" },
-                depthStencil: webgpuDepthStencil2d(0),
-              });
-              pPfxSt.set(bi, p);
-            }
-            return p;
-          }
-          if (!pPfx[bi]) {
-            pPfx[bi] = device.createRenderPipeline({
-              layout: pipePfxLayout,
-              vertex: { module: modPfx, entryPoint: "vs_pfx", buffers: [pfxVLayout] },
-              fragment: { module: modPfx, entryPoint: "fs_pfx", targets: [webgpuColorTarget2d(fmt, bi, 0)] },
-              primitive: { topology: "triangle-list", cullMode: "none" },
-            });
-          }
-          return pPfx[bi];
-        },
-      };
-      pipeCache.set(key, holder);
-    }
-    return holder;
-  };
+  const { getShadowPipe, getDynPipe3, getPipesForFormat } = wgsl.createM15WebGpuPipelines(
+    device,
+    { modShadow, modShadowSkin, mod3, modSky, mod2, modPfx },
+    layouts,
+  );
 
   let vb3 = device.createBuffer({ size: M15_MAX_V3 * 36, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
   let ib3 = device.createBuffer({ size: M15_MAX_I3 * 4, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
@@ -1149,45 +1028,6 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
   const ext3dStaging = new Uint8Array(M15_EXT3D_BUF_BYTES);
   let ext3dPerRtStaging = new Uint8Array((1 + M15_MAX_RTD) * M15_EXT3D_STRIDE);
   let ext3dPerRtF32 = new Float32Array(ext3dPerRtStaging.buffer);
-  const srgbToLinLut = new Float32Array(256);
-  for (let i = 0; i < 256; i++) {
-    const c = i / 255;
-    srgbToLinLut[i] = c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
-  }
-  const linToSrgbU8 = (c) => {
-    const cl = c < 0 ? 0 : (c > 1 ? 1 : c);
-    const s = cl <= 0.0031308 ? cl * 12.92 : 1.055 * Math.pow(cl, 1 / 2.4) - 0.055;
-    return Math.min(255, Math.max(0, Math.round(s * 255)));
-  };
-  const buildMipLevelRgba = (prev, pw, ph, srgb) => {
-    const nw = Math.max(1, pw >>> 1);
-    const nh = Math.max(1, ph >>> 1);
-    const out = new Uint8Array(nw * nh * 4);
-    for (let y = 0; y < nh; y++) {
-      const y0 = Math.min(ph - 1, y * 2);
-      const y1 = Math.min(ph - 1, y0 + 1);
-      for (let x = 0; x < nw; x++) {
-        const x0 = Math.min(pw - 1, x * 2);
-        const x1 = Math.min(pw - 1, x0 + 1);
-        const i00 = (y0 * pw + x0) * 4;
-        const i10 = (y0 * pw + x1) * 4;
-        const i01 = (y1 * pw + x0) * 4;
-        const i11 = (y1 * pw + x1) * 4;
-        const d = (y * nw + x) * 4;
-        if (srgb) {
-          out[d] = linToSrgbU8(0.25 * (srgbToLinLut[prev[i00]] + srgbToLinLut[prev[i10]] + srgbToLinLut[prev[i01]] + srgbToLinLut[prev[i11]]));
-          out[d + 1] = linToSrgbU8(0.25 * (srgbToLinLut[prev[i00 + 1]] + srgbToLinLut[prev[i10 + 1]] + srgbToLinLut[prev[i01 + 1]] + srgbToLinLut[prev[i11 + 1]]));
-          out[d + 2] = linToSrgbU8(0.25 * (srgbToLinLut[prev[i00 + 2]] + srgbToLinLut[prev[i10 + 2]] + srgbToLinLut[prev[i01 + 2]] + srgbToLinLut[prev[i11 + 2]]));
-        } else {
-          out[d] = (prev[i00] + prev[i10] + prev[i01] + prev[i11] + 2) >>> 2;
-          out[d + 1] = (prev[i00 + 1] + prev[i10 + 1] + prev[i01 + 1] + prev[i11 + 1] + 2) >>> 2;
-          out[d + 2] = (prev[i00 + 2] + prev[i10 + 2] + prev[i01 + 2] + prev[i11 + 2] + 2) >>> 2;
-        }
-        out[d + 3] = (prev[i00 + 3] + prev[i10 + 3] + prev[i01 + 3] + prev[i11 + 3] + 2) >>> 2;
-      }
-    }
-    return { data: out, w: nw, h: nh };
-  };
   let hasExt3dPending = false;
   const c3dDecoder = new TextDecoder();
   const c3dShaderCache = new Map();

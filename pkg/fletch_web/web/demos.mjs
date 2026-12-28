@@ -968,3 +968,183 @@ export async function mountShowcaseWeb({
   };
   return { backend: backend.name, sendAction, dispose };
 }
+
+export async function mountLanternHollowWeb({
+  wasmUrl,
+  canvas,
+  width = 800,
+  height = 600,
+  preferredBackend = "auto",
+  onFrame = null,
+  onAudioStop = null,
+}) {
+  const e = await instantiateDemoWasm(wasmUrl);
+
+  canvas.width = width;
+  canvas.height = height;
+  const lim = SHOWCASE_DEMO_LIMITS;
+  const s = allocM15Scratch(e, lim);
+  const extras = [];
+  const must = (n) => {
+    const p = e.blood_alloc(n, 16) >>> 0;
+    if (!p) throw new Error(`blood_alloc(${n}) failed`);
+    const b = { p, bytes: n };
+    extras.push(b);
+    return b;
+  };
+  let state, input, c2desc, c2draw, c2src;
+  let backend = null;
+  try {
+    const stateBytes = e.lantern_web_state_bytes() >>> 0;
+    state = must(stateBytes);
+    input = must(NEB_INPUT_BYTES);
+    c2desc = must(16 * 32);
+    c2draw = must(32 * 352);
+    c2src = must(131072);
+    e.lantern_web_init(42, state.p);
+    backend = await createM15WebRenderer({ canvas, width, height, preferredBackend });
+  } catch (err) {
+    for (const b of extras) e.blood_free(b.p, b.bytes);
+    freeM15Scratch(e, s);
+    throw err;
+  }
+
+  let heldMask = 0;
+  let pressedMask = 0;
+  let texWarm = false;
+  let smoothWasmMs = 0;
+  let lastTs = performance.now();
+  let rafId = 0;
+  let audioCtx = null;
+  let getInputViews = null;
+  let disposed = false;
+  const pcmScratch = makePcmScratch(e);
+
+  const keyBit = (code) => {
+    switch (code) {
+      case "KeyA": case "ArrowLeft": return 1;
+      case "KeyD": case "ArrowRight": return 2;
+      case "KeyW": case "ArrowUp": case "KeyZ": return 4;
+      case "KeyS": case "ArrowDown": return 8;
+      case "KeyJ": case "KeyX": return 16;
+      case "Space": case "KeyK": return 32;
+      case "KeyV": return 64;
+      case "KeyR": return 128;
+      default: return 0;
+    }
+  };
+  const onKeyDown = (ev) => {
+    if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+    const bit = keyBit(ev.code);
+    if (!bit) return;
+    if (ev.code === "Space" || ev.code.startsWith("Arrow")) ev.preventDefault();
+    if (!ev.repeat && (heldMask & bit) === 0) pressedMask |= bit;
+    if (bit <= 16) heldMask |= bit;
+  };
+  const onKeyUp = (ev) => {
+    const bit = keyBit(ev.code);
+    if (bit && bit <= 16) heldMask &= ~bit;
+  };
+  const onDown = (ev) => { if (ev.button === 0) pressedMask |= 16; };
+  const onVis = () => { if (document.hidden) { heldMask = 0; pressedMask = 0; } };
+  window.addEventListener("keydown", onKeyDown);
+  window.addEventListener("keyup", onKeyUp);
+  document.addEventListener("visibilitychange", onVis);
+  canvas.addEventListener("pointerdown", onDown);
+
+  function stepFrame(ts) {
+    if (disposed) return;
+    const dt = Math.min(Math.max((ts - lastTs) / 1000, 0.004), 0.05);
+    lastTs = ts;
+    if (!getInputViews) getInputViews = makeMemViews(e.memory);
+    const mv = getInputViews();
+    const io = input.p >>> 2;
+    mv.u32[io + 0] = ((heldMask & 0x7FFFFFFF) | (texWarm ? 0x80000000 : 0)) >>> 0;
+    mv.u32[io + 1] = pressedMask >>> 0;
+    mv.f32[io + 2] = 0; mv.f32[io + 3] = 0; mv.u32[io + 4] = 0;
+    mv.f32[io + 5] = 0; mv.f32[io + 6] = 0; mv.u32[io + 7] = 0;
+    pressedMask = 0;
+    const wt0 = performance.now();
+    const ok = e.lantern_web_frame(
+      state.p, input.p, dt, width >>> 0, height >>> 0,
+      s.v3.p, lim.maxV3, s.i3.p, lim.maxI3, s.d3.p, lim.maxD3, s.u3.p, lim.maxU3,
+      s.v2.p, lim.maxV2, s.i2.p, lim.maxI2, s.d2.p, lim.maxD2,
+      s.td.p, lim.maxTd, s.tp.p, lim.maxTp, s.hdr.p,
+      s.sd3.p, lim.maxSd3, s.d3x.p, lim.maxD3x, s.inst.p, lim.maxInst,
+      s.d2x.p, lim.maxD2x, s.rtd.p, lim.maxRtd, s.pfx.p, lim.maxPfx,
+      s.env.p, s.sky.p, s.ehdr.p,
+      c2desc.p, 16, c2draw.p, 32, c2src.p, 131072,
+    ) >>> 0;
+    if (ok) {
+      const eh = new Uint32Array(e.memory.buffer, s.ehdr.p, 16);
+      const c2dDescC = eh[14] & 0xFFFF;
+      const c2dDrawC = eh[14] >>> 16;
+      const c2dSrcB = eh[15];
+      const descs2 = c2dDescC > 0 ? readM15Shader2DDescs(e.memory, c2desc.p, c2dDescC) : [];
+      const draws2 = c2dDrawC > 0 ? readM15Shader2DDraws(e.memory, c2draw.p, c2dDrawC) : new Uint8Array(0);
+      const src2 = c2dSrcB > 0 ? new Uint8Array(e.memory.buffer, c2src.p, c2dSrcB).slice() : new Uint8Array(0);
+      if (backend.syncShaders2D) backend.syncShaders2D(descs2, src2, draws2);
+      const out = backend.renderPrepared(e, s);
+      if (out) {
+        const wt = performance.now() - wt0;
+        smoothWasmMs = smoothWasmMs === 0 ? wt : smoothWasmMs * 0.8 + wt * 0.2;
+        texWarm = true;
+        if (onFrame) onFrame({ ...out.d, wasmMs: smoothWasmMs });
+      }
+    }
+    if (disposed) return;
+    rafId = requestAnimationFrame(stepFrame);
+  }
+
+  function mixLanternAudio(frames = 4096, sampleRate = 48000) {
+    return disposed ? null : pcmScratch.mix(e.lantern_web_mix_audio, state.p, sampleRate, frames * 2);
+  }
+
+  const audioStreamer = createAudioStreamer(
+    (sr) => { if (!audioCtx) audioCtx = new AudioContext({ sampleRate: sr }); return audioCtx; },
+    (frames, sr) => mixLanternAudio(frames, sr),
+    () => {},
+    onAudioStop,
+  );
+
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    cancelAnimationFrame(rafId);
+    audioStreamer.stop(true);
+    window.removeEventListener("keydown", onKeyDown);
+    window.removeEventListener("keyup", onKeyUp);
+    document.removeEventListener("visibilitychange", onVis);
+    canvas.removeEventListener("pointerdown", onDown);
+    backend.dispose();
+    pcmScratch.free();
+    for (const b of extras) e.blood_free(b.p, b.bytes);
+    freeM15Scratch(e, s);
+    if (audioCtx) { try { Promise.resolve(audioCtx.close()).catch(() => {}); } catch {} audioCtx = null; }
+  };
+
+  try {
+    stepFrame(lastTs);
+  } catch (err) {
+    dispose();
+    throw err;
+  }
+
+  const sendAction = (action) => {
+    switch (action) {
+      case "swing": pressedMask |= 16; break;
+      case "pulse": pressedMask |= 32; break;
+      case "inspector": pressedMask |= 64; break;
+      case "reset": pressedMask |= 128; break;
+      default: break;
+    }
+  };
+  return {
+    backend: backend.name,
+    sendAction,
+    startAudioStream: (sr = 48000) => audioStreamer.start(sr),
+    stopAudioStream: () => audioStreamer.stop(),
+    isAudioStreaming: () => audioStreamer.isStreaming(),
+    dispose,
+  };
+}

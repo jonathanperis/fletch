@@ -1,0 +1,499 @@
+namespace lantern_hollow_web
+
+priv const MAX_ENEMIES: u64 = 3u64
+priv const MAX_PICKUPS: u64 = 4u64
+priv const MAX_POPUPS: u64 = 8u64
+
+priv const FLAG_INSPECTOR: u32 = 1u32
+priv const FLAG_INTERACTED: u32 = 2u32
+
+/// Caller-allocated flat simulation and audio state for zero-import freestanding Wasm32.
+@repr(C)
+@derive(abi.C, abi.Wgsl)
+pub struct WebLanternState {
+    pub player_pos: [f32; 2]
+    pub player_vel: [f32; 2]
+    pub player_grounded: u32
+    pub coyote_timer: f32
+    pub jump_buffer_timer: f32
+    pub facing: f32
+    pub platform_pos: [f32; 2]
+    pub platform_delta: [f32; 2]
+    pub hp: i32
+    pub max_hp: i32
+    pub score: i32
+    pub hit_stop_timer: f32
+    pub invuln_timer: f32
+    pub flash_timer: f32
+    pub pulse_cooldown: f32
+    pub pulse_pos: [f32; 2]
+    pub pulse_radius: f32
+    pub pulse_strength: f32
+    pub pulse_active: u32
+    pub swing_origin: [f32; 2]
+    pub swing_facing: f32
+    pub swing_timer: f32
+    pub swing_hit_applied: u32
+    pub enemy_pos: [f32; 6]
+    pub enemy_vel: [f32; 6]
+    pub enemy_bounds: [f32; 6]
+    pub enemy_hp: [i32; 3]
+    pub enemy_alive: [u32; 3]
+    pub enemy_flash: [f32; 3]
+    pub enemy_bob: [f32; 3]
+    pub pickup_pos: [f32; 8]
+    pub pickup_collected: [u32; 4]
+    pub pickup_bob: [f32; 4]
+    pub popup_count: u32
+    pub popup_pos: [f32; 16]
+    pub popup_vel_y: [f32; 8]
+    pub popup_life: [f32; 8]
+    pub popup_max_life: [f32; 8]
+    pub popup_value: [i32; 8]
+    pub popup_heal: [u32; 8]
+    pub time_sec: f32
+    pub ticks_lo: u32
+    pub ticks_hi: u32
+    pub rng_lo: u32
+    pub rng_hi: u32
+    pub drone_phase_a: f32
+    pub drone_phase_b: f32
+    pub lfo_phase: f32
+    pub chime_phase: f32
+    pub chime_freq: f32
+    pub chime_env: f32
+    pub pulse_phase: f32
+    pub pulse_env: f32
+    pub swing_phase: f32
+    pub swing_env: f32
+    pub flags: u32
+    pub attract_timer: f32
+    pub seed: u32
+    pub pad0: u32
+}
+
+priv fn pack_state(
+    sim: lantern_hollow_core.LanternHollowSim,
+    flags: u32,
+    attract_timer: f32,
+    seed: u32,
+) -> WebLanternState {
+    let e_pos: [f32; 6] = [0.0f32; 6]
+    let e_vel: [f32; 6] = [0.0f32; 6]
+    let e_bnd: [f32; 6] = [0.0f32; 6]
+    let e_hp: [i32; 3] = [0; 3]
+    let e_alive: [u32; 3] = [0u32; 3]
+    let e_flash: [f32; 3] = [0.0f32; 3]
+    let e_bob: [f32; 3] = [0.0f32; 3]
+    for i in 0..MAX_ENEMIES {
+        if i < sim.enemies.len() {
+            let en = sim.enemies[i]
+            e_pos[i * 2u64] = en.pos.x
+            e_pos[i * 2u64 + 1u64] = en.pos.y
+            e_vel[i * 2u64] = en.vel.x
+            e_vel[i * 2u64 + 1u64] = en.vel.y
+            e_bnd[i * 2u64] = en.min_x
+            e_bnd[i * 2u64 + 1u64] = en.max_x
+            e_hp[i] = en.hp
+            e_alive[i] = if en.alive { 1u32 } else { 0u32 }
+            e_flash[i] = en.flash_timer
+            e_bob[i] = en.bob_phase
+        }
+    }
+    let pk_pos: [f32; 8] = [0.0f32; 8]
+    let pk_col: [u32; 4] = [0u32; 4]
+    let pk_bob: [f32; 4] = [0.0f32; 4]
+    for i in 0..MAX_PICKUPS {
+        if i < sim.pickups.len() {
+            let pk = sim.pickups[i]
+            pk_pos[i * 2u64] = pk.pos.x
+            pk_pos[i * 2u64 + 1u64] = pk.pos.y
+            pk_col[i] = if pk.collected { 1u32 } else { 0u32 }
+            pk_bob[i] = pk.bob_phase
+        }
+    }
+    let pop_n = std.num.min(sim.popups.len(), MAX_POPUPS)
+    let pp_pos: [f32; 16] = [0.0f32; 16]
+    let pp_vy: [f32; 8] = [0.0f32; 8]
+    let pp_life: [f32; 8] = [0.0f32; 8]
+    let pp_max: [f32; 8] = [0.0f32; 8]
+    let pp_val: [i32; 8] = [0; 8]
+    let pp_heal: [u32; 8] = [0u32; 8]
+    for i in 0..pop_n {
+        let pp = sim.popups[i]
+        pp_pos[i * 2u64] = pp.pos.x
+        pp_pos[i * 2u64 + 1u64] = pp.pos.y
+        pp_vy[i] = pp.vel_y
+        pp_life[i] = pp.life
+        pp_max[i] = pp.max_life
+        pp_val[i] = pp.value
+        pp_heal[i] = if pp.is_heal { 1u32 } else { 0u32 }
+    }
+    WebLanternState {
+        player_pos: [sim.player.pos.x, sim.player.pos.y],
+        player_vel: [sim.player.vel.x, sim.player.vel.y],
+        player_grounded: if sim.player.grounded { 1u32 } else { 0u32 },
+        coyote_timer: sim.player.coyote_timer,
+        jump_buffer_timer: sim.player.jump_buffer,
+        facing: sim.facing,
+        platform_pos: [sim.platform_pos.x, sim.platform_pos.y],
+        platform_delta: [sim.platform_delta.x, sim.platform_delta.y],
+        hp: sim.hp,
+        max_hp: sim.max_hp,
+        score: sim.score,
+        hit_stop_timer: sim.hit_stop_timer,
+        invuln_timer: sim.invuln_timer,
+        flash_timer: sim.flash_timer,
+        pulse_cooldown: sim.pulse_cooldown,
+        pulse_pos: [sim.pulse.pos.x, sim.pulse.pos.y],
+        pulse_radius: sim.pulse.radius,
+        pulse_strength: sim.pulse.strength,
+        pulse_active: if sim.pulse.active { 1u32 } else { 0u32 },
+        swing_origin: [sim.swing.origin.x, sim.swing.origin.y],
+        swing_facing: sim.swing.facing,
+        swing_timer: sim.swing.timer,
+        swing_hit_applied: if sim.swing.hit_applied { 1u32 } else { 0u32 },
+        enemy_pos: e_pos,
+        enemy_vel: e_vel,
+        enemy_bounds: e_bnd,
+        enemy_hp: e_hp,
+        enemy_alive: e_alive,
+        enemy_flash: e_flash,
+        enemy_bob: e_bob,
+        pickup_pos: pk_pos,
+        pickup_collected: pk_col,
+        pickup_bob: pk_bob,
+        popup_count: pop_n.to_u32(),
+        popup_pos: pp_pos,
+        popup_vel_y: pp_vy,
+        popup_life: pp_life,
+        popup_max_life: pp_max,
+        popup_value: pp_val,
+        popup_heal: pp_heal,
+        time_sec: sim.time_sec,
+        ticks_lo: (sim.ticks & 0xFFFFFFFFu64).to_u32(),
+        ticks_hi: (sim.ticks >> 32u64).to_u32(),
+        rng_lo: (sim.rng_state & 0xFFFFFFFFu64).to_u32(),
+        rng_hi: (sim.rng_state >> 32u64).to_u32(),
+        drone_phase_a: sim.drone_phase_a,
+        drone_phase_b: sim.drone_phase_b,
+        lfo_phase: sim.lfo_phase,
+        chime_phase: sim.chime_phase,
+        chime_freq: sim.chime_freq,
+        chime_env: sim.chime_env,
+        pulse_phase: sim.pulse_phase,
+        pulse_env: sim.pulse_env,
+        swing_phase: sim.swing_phase,
+        swing_env: sim.swing_env,
+        flags,
+        attract_timer,
+        seed,
+        pad0: 0u32,
+    }
+}
+
+priv fn unpack_state(s: WebLanternState) -> lantern_hollow_core.LanternHollowSim {
+    let sim = lantern_hollow_core.LanternHollowSim.new(if s.seed == 0u32 { 42u64 } else { s.seed.to_u64() })
+    sim.player.pos = math.Vec2.new(s.player_pos[0u64], s.player_pos[1u64])
+    sim.player.vel = math.Vec2.new(s.player_vel[0u64], s.player_vel[1u64])
+    sim.player.grounded = s.player_grounded != 0u32
+    sim.player.coyote_timer = s.coyote_timer
+    sim.player.jump_buffer = s.jump_buffer_timer
+    sim.facing = if s.facing < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    sim.platform_pos = math.Vec2.new(s.platform_pos[0u64], s.platform_pos[1u64])
+    sim.platform_delta = math.Vec2.new(s.platform_delta[0u64], s.platform_delta[1u64])
+    let _ = sim.world.set_transform(sim.platform_id, sim.platform_pos, 0.0f32)
+    sim.hp = s.hp
+    sim.max_hp = if s.max_hp > 0 { s.max_hp } else { 5 }
+    sim.score = s.score
+    sim.hit_stop_timer = s.hit_stop_timer
+    sim.invuln_timer = s.invuln_timer
+    sim.flash_timer = s.flash_timer
+    sim.pulse_cooldown = s.pulse_cooldown
+    sim.pulse = lantern_hollow_core.LanternPulse {
+        pos: math.Vec2.new(s.pulse_pos[0u64], s.pulse_pos[1u64]),
+        radius: s.pulse_radius,
+        max_radius: 5.5f32,
+        strength: s.pulse_strength,
+        active: s.pulse_active != 0u32,
+    }
+    sim.swing = lantern_hollow_core.SwingArc {
+        origin: math.Vec2.new(s.swing_origin[0u64], s.swing_origin[1u64]),
+        facing: if s.swing_facing < 0.0f32 { -1.0f32 } else { 1.0f32 },
+        timer: s.swing_timer,
+        duration: 0.30f32,
+        hit_applied: s.swing_hit_applied != 0u32,
+    }
+    for i in 0..MAX_ENEMIES {
+        if i < sim.enemies.len() {
+            sim.enemies[i] = lantern_hollow_core.WispEnemy {
+                pos: math.Vec2.new(s.enemy_pos[i * 2u64], s.enemy_pos[i * 2u64 + 1u64]),
+                vel: math.Vec2.new(s.enemy_vel[i * 2u64], s.enemy_vel[i * 2u64 + 1u64]),
+                min_x: s.enemy_bounds[i * 2u64],
+                max_x: s.enemy_bounds[i * 2u64 + 1u64],
+                hp: s.enemy_hp[i],
+                alive: s.enemy_alive[i] != 0u32,
+                flash_timer: s.enemy_flash[i],
+                bob_phase: s.enemy_bob[i],
+            }
+        }
+    }
+    for i in 0..MAX_PICKUPS {
+        if i < sim.pickups.len() {
+            sim.pickups[i] = lantern_hollow_core.LanternPickup {
+                pos: math.Vec2.new(s.pickup_pos[i * 2u64], s.pickup_pos[i * 2u64 + 1u64]),
+                collected: s.pickup_collected[i] != 0u32,
+                bob_phase: s.pickup_bob[i],
+            }
+        }
+    }
+    sim.popups.clear()
+    let pop_n = std.num.min(s.popup_count.to_u64(), MAX_POPUPS)
+    for i in 0..pop_n {
+        sim.popups.push(lantern_hollow_core.DamagePopup {
+            pos: math.Vec2.new(s.popup_pos[i * 2u64], s.popup_pos[i * 2u64 + 1u64]),
+            vel_y: s.popup_vel_y[i],
+            life: s.popup_life[i],
+            max_life: s.popup_max_life[i],
+            value: s.popup_value[i],
+            is_heal: s.popup_heal[i] != 0u32,
+        })
+    }
+    sim.time_sec = s.time_sec
+    sim.ticks = s.ticks_lo.to_u64() | (s.ticks_hi.to_u64() << 32u64)
+    sim.rng_state = s.rng_lo.to_u64() | (s.rng_hi.to_u64() << 32u64)
+    sim.drone_phase_a = s.drone_phase_a
+    sim.drone_phase_b = s.drone_phase_b
+    sim.lfo_phase = s.lfo_phase
+    sim.chime_phase = s.chime_phase
+    sim.chime_freq = if s.chime_freq > 10.0f32 { s.chime_freq } else { 523.25f32 }
+    sim.chime_env = s.chime_env
+    sim.pulse_phase = s.pulse_phase
+    sim.pulse_env = s.pulse_env
+    sim.swing_phase = s.swing_phase
+    sim.swing_env = s.swing_env
+    sim
+}
+
+/// Returns the exact byte size of `WebLanternState` for caller-allocated Wasm32 scratch buffers.
+@export("lantern_web_state_bytes")
+pub fn lantern_web_state_bytes() -> u32 {
+    std.mem.size_of<WebLanternState>().to_u32()
+}
+
+/// Initializes a deterministic Lantern Hollow state with an active shockwave and swing arc
+/// so Frame 1 and poster captures immediately display every 2D craft primitive.
+@export("lantern_web_init")
+pub fn lantern_web_init(seed: u32, mut out_state: WebLanternState) {
+    let eff_seed = if seed == 0u32 { 42u32 } else { seed }
+    let sim = lantern_hollow_core.LanternHollowSim.new(eff_seed.to_u64())
+    sim.player.pos = math.Vec2.new(7.4f32, 9.25f32)
+    sim.player.grounded = true
+    sim.facing = 1.0f32
+    sim.score = 50
+    sim.enemies[0u64].pos = math.Vec2.new(10.3f32, 8.70f32)
+    sim.enemies[0u64].min_x = 9.0f32
+    sim.enemies[0u64].max_x = 11.4f32
+    sim.enemies[0u64].flash_timer = 0.06f32
+    sim.enemies[2u64].pos = math.Vec2.new(3.9f32, 6.20f32)
+    sim.enemies[2u64].min_x = 3.2f32
+    sim.enemies[2u64].max_x = 4.9f32
+    sim.pickups[0u64].pos = math.Vec2.new(6.1f32, 6.3f32)
+    sim.pulse = lantern_hollow_core.LanternPulse {
+        pos: math.Vec2.new(10.5f32, 7.6f32),
+        radius: 1.65f32,
+        max_radius: 5.5f32,
+        strength: 0.85f32,
+        active: true,
+    }
+    sim.swing = lantern_hollow_core.SwingArc {
+        origin: sim.player.pos,
+        facing: 1.0f32,
+        timer: 0.30f32,
+        duration: 0.30f32,
+        hit_applied: false,
+    }
+    sim.popups.push(lantern_hollow_core.DamagePopup {
+        pos: math.Vec2.new(10.3f32, 7.65f32),
+        vel_y: -0.9f32,
+        life: 0.7f32,
+        max_life: 0.75f32,
+        value: 50,
+        is_heal: false,
+    })
+    out_state = pack_state(sim, 0u32, 1.4f32, eff_seed)
+}
+
+/// Key bits (`key_mask` held / `key_pressed_mask` edge):
+/// 1=Left/A, 2=Right/D, 4=Jump(W/Up/Z), 8=Drop(S/Down), 16=Swing(J/X/Click),
+/// 32=Pulse(Space/K), 64=Inspector(V), 128=Reset(R).
+/// Bit 31 (`0x80000000`) of `key_mask` indicates the procedural SDF font atlas is cached host-side.
+@export("lantern_web_frame")
+pub fn lantern_web_frame(
+    mut state: WebLanternState,
+    input: fletch_web.WebInputPacket,
+    dt: f32,
+    w: u32,
+    h: u32,
+    mut out_v3: [fletch_web.WebVertex3D],
+    mut out_i3: [u32],
+    mut out_d3: [fletch_web.WebDraw3DItem],
+    mut out_u3: [fletch_web.WebUniforms3D],
+    mut out_v2: [fletch_web.WebVertex2D],
+    mut out_i2: [u32],
+    mut out_d2: [fletch_web.WebDraw2DItem],
+    mut out_tex_desc: [fletch_web.WebTexUpload],
+    mut out_tex_px: [u8],
+    mut out_hdr: fletch_web.WebSceneHeader,
+    mut out_shadow_d3: [fletch_web.WebDraw3DExItem],
+    mut out_d3_ex: [fletch_web.WebDraw3DExItem],
+    mut out_inst: [fletch_web.WebInstance3D],
+    mut out_d2_ex: [fletch_web.WebDraw2DExItem],
+    mut out_rt_desc: [fletch_web.WebRtDesc],
+    mut out_postfx: [fletch_web.WebPostFxCmd],
+    mut out_env: fletch_web.WebEnvShadowUniforms,
+    mut out_sky: fletch_web.WebSkyboxUniforms,
+    mut out_ext_hdr: fletch_web.WebM15ExtHeader,
+    mut out_c2d_descs: [fletch_web.WebShader2DDesc],
+    mut out_c2d_draws: [fletch_web.WebShader2DDraw],
+    mut out_c2d_src: [u8],
+) -> u32 {
+    if w == 0u32 || h == 0u32 || w > 16384u32 || h > 16384u32 { return 0u32 }
+    let km = input.key_mask
+    let kp = input.key_pressed_mask
+    let tex_cached = (km & 0x80000000u32) != 0u32
+
+    if (kp & 128u32) != 0u32 {
+        lantern_web_init(state.seed, mut state)
+    }
+
+    let flags = state.flags
+    let attract_timer = state.attract_timer
+    if (kp & 64u32) != 0u32 { flags = flags ^ FLAG_INSPECTOR }
+    let user_act = ((km & 0x3Fu32) != 0u32) || ((kp & 0x3Fu32) != 0u32)
+    if user_act { flags = flags | FLAG_INTERACTED }
+
+    let sim = unpack_state(state)
+    let move_x: f32 = (if (km & 2u32) != 0u32 { 1.0f32 } else { 0.0f32 }) - (if (km & 1u32) != 0u32 { 1.0f32 } else { 0.0f32 })
+    let pulse_pressed = (kp & 32u32) != 0u32
+    let swing_pressed = (kp & 16u32) != 0u32
+    let safe_dt = if std.f32.is_finite(dt) && dt > 0.0f32 { std.f32.clamp(dt, 0.0f32, 0.05f32) } else { 0.0f32 }
+
+    // Keep live poster/site showcase subtly pulsing before the player takes control.
+    if (flags & FLAG_INTERACTED) == 0u32 && safe_dt > 0.0f32 {
+        attract_timer = attract_timer + safe_dt
+        if attract_timer >= 2.8f32 {
+            attract_timer = 0.0f32
+            pulse_pressed = true
+        }
+    }
+
+    let inp = lantern_hollow_core.LanternInput {
+        move_x,
+        jump_pressed: (kp & 4u32) != 0u32,
+        jump_held: (km & 4u32) != 0u32,
+        drop_through: (km & 8u32) != 0u32,
+        pulse_pressed,
+        swing_pressed,
+    }
+    if safe_dt > 0.0f32 {
+        sim.step_pure(inp, safe_dt)
+    }
+
+    let show_inspector = (flags & FLAG_INSPECTOR) != 0u32
+    let ok = provide { fletch_web.GpuPassCanvas(w, h) } {
+        let sp_sh = try {
+            fletch_2d.load_shader_wgsl("lh_sprite", lantern_hollow_core.LANTERN_SPRITE_WGSL)?
+        } catch {
+            fletch_2d.ShaderError.CompileFailed { .. } | fletch_2d.ShaderError.InvalidShader | fletch_2d.ShaderError.RenderFailed { .. } => return 0u32,
+        }
+        let hz_sh = try {
+            fletch_2d.load_shader_wgsl("lh_haze", lantern_hollow_core.LANTERN_HAZE_WGSL)?
+        } catch {
+            fletch_2d.ShaderError.CompileFailed { .. } | fletch_2d.ShaderError.InvalidShader | fletch_2d.ShaderError.RenderFailed { .. } => {
+                let _ = fletch_2d.unload_shader(sp_sh)
+                return 0u32
+            }
+        }
+        let sdf_sh = try {
+            fletch_2d.load_sdf_shader()?
+        } catch {
+            fletch_2d.ShaderError.CompileFailed { .. } | fletch_2d.ShaderError.InvalidShader | fletch_2d.ShaderError.RenderFailed { .. } => {
+                let _ = fletch_2d.unload_shader(hz_sh)
+                let _ = fletch_2d.unload_shader(sp_sh)
+                return 0u32
+            }
+        }
+        let (sdf_tex, sdf_atlas) = if tex_cached {
+            let ct = fletch_web.FrameControl.reuse_cached_texture(
+                lantern_hollow_core.SDF_ATLAS_W,
+                lantern_hollow_core.SDF_ATLAS_H,
+                false,
+            )
+            fletch_2d.set_texture_filter(ct, .Bilinear)
+            (ct, lantern_hollow_core.build_lantern_sdf_font_atlas_meta(ct))
+        } else {
+            let atlas = lantern_hollow_core.build_lantern_sdf_font_atlas()
+            let ct = atlas.upload()
+            (ct, atlas)
+        }
+        lantern_hollow_core.render_lantern_hollow_frame_hdr(sim, sp_sh, hz_sh, sdf_sh, sdf_atlas, w, h, show_inspector)
+        let ok_base = fletch_web.FrameControl.export_frame(
+            mut out_v3, mut out_i3, mut out_d3, mut out_u3,
+            mut out_v2, mut out_i2, mut out_d2, mut out_tex_desc, mut out_tex_px, mut out_hdr,
+        )
+        let ok_ext = if ok_base != 0u32 {
+            fletch_web.FrameControl.export_m15_ext(
+                mut out_shadow_d3, mut out_d3_ex, mut out_inst, mut out_d2_ex,
+                mut out_rt_desc, mut out_postfx, mut out_env, mut out_sky, mut out_ext_hdr,
+            )
+        } else {
+            0u32
+        }
+        let ok_c2d = if ok_base != 0u32 && ok_ext != 0u32 {
+            fletch_web.FrameControl.export_custom_shaders_2d(mut out_c2d_descs, mut out_c2d_draws, mut out_c2d_src)
+        } else {
+            0u32
+        }
+        let _ = fletch_2d.unload_texture(sdf_tex)
+        let _ = fletch_2d.unload_shader(sdf_sh)
+        let _ = fletch_2d.unload_shader(hz_sh)
+        let _ = fletch_2d.unload_shader(sp_sh)
+        if ok_base != 0u32 && ok_ext != 0u32 && ok_c2d != 0u32 { 1u32 } else { 0u32 }
+    }
+    state = pack_state(sim, flags, attract_timer, state.seed)
+    if ok != 0u32 {
+        out_hdr.score = if sim.score > 0 { sim.score.to_u32() } else { 0u32 }
+        out_hdr.shield_pct = if sim.hp > 0 { sim.hp.to_u32() } else { 0u32 }
+        out_hdr.cam_mode = if show_inspector { 1u32 } else { 0u32 }
+        out_hdr.dsp_preset = if sim.pulse.active { 1u32 } else { 0u32 }
+    }
+    ok
+}
+
+/// Mixes phase-continuous stereo ambient drone plus chime/pulse/swing DSP synchronized to `WebLanternState`.
+@export("lantern_web_mix_audio")
+pub fn lantern_web_mix_audio(
+    mut state: WebLanternState,
+    sample_rate: u32,
+    mut out_pcm: [f32],
+) -> u32 {
+    let frames = out_pcm.len() / 2u64
+    if frames == 0u64 { return 0u32 }
+    let sr = if sample_rate == 0u32 { 48000u32 } else { std.num.clamp(sample_rate, 8000u32, 192000u32) }
+    let sim = unpack_state(state)
+    sim.step_audio_into(mut out_pcm, sr.to_f32())
+    state.drone_phase_a = sim.drone_phase_a
+    state.drone_phase_b = sim.drone_phase_b
+    state.lfo_phase = sim.lfo_phase
+    state.chime_phase = sim.chime_phase
+    state.chime_freq = sim.chime_freq
+    state.chime_env = sim.chime_env
+    state.pulse_phase = sim.pulse_phase
+    state.pulse_env = sim.pulse_env
+    state.swing_phase = sim.swing_phase
+    state.swing_env = sim.swing_env
+    frames.to_u32()
+}
+
+pub fn root() {}

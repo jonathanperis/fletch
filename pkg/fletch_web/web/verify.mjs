@@ -5,18 +5,20 @@ import { allocM15Scratch, freeM15Scratch, readM15MeshDescs, readM15Ext3D, readM1
 
 const args = process.argv.slice(2);
 if (args.length < 1) {
-  console.error("usage: node verify.mjs <fletch_web.wasm> [--nebula <nebula_drift_web.wasm>] [--terra <terra_bot_web.wasm>] [--arena <collision_arena_web.wasm>]");
+  console.error("usage: node verify.mjs <fletch_web.wasm> [--nebula <nebula_drift_web.wasm>] [--terra <terra_bot_web.wasm>] [--arena <collision_arena_web.wasm>] [--lantern <lantern_hollow_web.wasm>]");
   process.exit(2);
 }
 
 let nebulaPath = null;
 let terraPath = null;
 let arenaPath = null;
+let lanternPath = null;
 const wasmPath = args[0];
 for (let i = 1; i < args.length; i++) {
   if (args[i] === "--nebula" && args[i + 1]) nebulaPath = args[++i];
   else if (args[i] === "--terra" && args[i + 1]) terraPath = args[++i];
   else if (args[i] === "--arena" && args[i + 1]) arenaPath = args[++i];
+  else if (args[i] === "--lantern" && args[i + 1]) lanternPath = args[++i];
 }
 
 const bytes = fs.readFileSync(wasmPath);
@@ -807,6 +809,91 @@ if (arenaPath) {
   console.log(`ok: ${arenaPath} (${ab.length} bytes, 0 imports, st=${stBytes}B, sleepAfter30=${sleepAfter30}/21, audio_peak=${apeak.toFixed(3)}, stable30=ok)`);
 }
 
+if (lanternPath) {
+  const lb = fs.readFileSync(lanternPath);
+  const lmod = new WebAssembly.Module(lb);
+  const limp = WebAssembly.Module.imports(lmod);
+  assert.equal(limp.length, 0, `expected 0 Wasm imports in lantern_hollow_web, got ${JSON.stringify(limp)}`);
+  const linst = new WebAssembly.Instance(lmod, {});
+  const le = linst.exports;
+  if (typeof le.__wasm_call_ctors === "function") le.__wasm_call_ctors();
+  const lm = (n) => {
+    const p = le.blood_alloc(n, 16) >>> 0;
+    assert.ok(p, `lantern blood_alloc(${n}) failed`);
+    return { p, n };
+  };
+  const stBytes = le.lantern_web_state_bytes() >>> 0;
+  assert.ok(stBytes > 0, "expected lantern_web_state_bytes > 0");
+  const st = lm(stBytes), inp = lm(32);
+  le.lantern_web_init(42, st.p);
+  const lv3 = lm(65536 * 36), li3 = lm(196608 * 4), ld3 = lm(512 * 16), lu3 = lm(512 * 400);
+  const lv2 = lm(8192 * 20), li2 = lm(24576 * 4), ld2 = lm(128 * 16), ltd = lm(64 * 16), ltp = lm(4194304), lhdr = lm(64);
+  const lsd3 = lm(256 * 32), ld3x = lm(512 * 32), linstb = lm(512 * 80), ld2x = lm(128 * 32);
+  const lrtd = lm(16 * 32), lpfx = lm(24 * 64), lenv = lm(144), lsky = lm(192), lehdr = lm(64);
+  const lc2desc = lm(16 * 32), lc2draw = lm(32 * 352), lc2src = lm(131072);
+  const runLantern = () => le.lantern_web_frame(
+    st.p, inp.p, 1 / 60, 800, 600,
+    lv3.p, 65536, li3.p, 196608, ld3.p, 512, lu3.p, 512,
+    lv2.p, 8192, li2.p, 24576, ld2.p, 128, ltd.p, 64, ltp.p, 4194304, lhdr.p,
+    lsd3.p, 256, ld3x.p, 512, linstb.p, 512, ld2x.p, 128, lrtd.p, 16, lpfx.p, 24,
+    lenv.p, lsky.p, lehdr.p,
+    lc2desc.p, 16, lc2draw.p, 32, lc2src.p, 131072,
+  ) >>> 0;
+
+  // Cold frame: builds and uploads procedural SDF font atlas + exports c2d/rt/pfx.
+  new Uint32Array(le.memory.buffer, inp.p, 8).fill(0);
+  assert.equal(runLantern(), 1, "lantern cold frame failed");
+  const hdrCold = new Uint32Array(le.memory.buffer, lhdr.p, 16);
+  const ehCold = new Uint32Array(le.memory.buffer, lehdr.p, 16);
+  const c2dDescCold = ehCold[14] & 0xFFFF;
+  const c2dDrawCold = ehCold[14] >>> 16;
+  const c2dSrcCold = ehCold[15];
+  assert.ok(ehCold[3] > 0, `expected d2_ex > 0 on lantern cold frame, got ${ehCold[3]}`);
+  assert.ok(ehCold[4] >= 3, `expected rtd >= 3 on lantern cold frame, got ${ehCold[4]}`);
+  assert.ok(ehCold[5] >= 3, `expected pfx >= 3 on lantern cold frame, got ${ehCold[5]}`);
+  assert.ok(c2dDescCold >= 3 && c2dDrawCold >= 5 && c2dSrcCold > 100, `expected c2d >= 3/5 (sprites+water+pulse+HUD) on lantern cold frame, got ${c2dDescCold}/${c2dDrawCold}/${c2dSrcCold}`);
+  assert.ok(hdrCold[8] >= 256 * 96 * 4, `expected SDF atlas upload on lantern cold frame, got texBytes=${hdrCold[8]}`);
+
+  // Warm frame (key_mask bit 31): zero texture pixel uploads, bit-30 reuse flag on SDF atlas.
+  const inpU = new Uint32Array(le.memory.buffer, inp.p, 8);
+  inpU[0] = 0x80000000 >>> 0;
+  inpU[1] = 0;
+  assert.equal(runLantern(), 1, "lantern warm frame failed");
+  const hdrWarm = new Uint32Array(le.memory.buffer, lhdr.p, 16);
+  assert.equal(hdrWarm[8], 0, `expected 0 texBytes on warm lantern frame, got ${hdrWarm[8]}`);
+  assert.ok(hdrWarm[7] >= 1, `expected cached SDF tex descriptor on warm lantern frame, got ${hdrWarm[7]}`);
+  const td0 = new Uint32Array(le.memory.buffer, ltd.p, 4);
+  assert.equal((td0[0] >>> 30) & 1, 1, "expected bit-30 reuse flag on warm lantern SDF atlas");
+
+  // Interactive input: move right + trigger pulse + swing and confirm player position moves.
+  const pxBefore = new Float32Array(le.memory.buffer, st.p, 2)[0];
+  inpU[0] = (0x80000000 | 2) >>> 0;
+  inpU[1] = 16 | 32;
+  assert.equal(runLantern(), 1, "lantern input pulse/swing frame failed");
+  for (let i = 0; i < 6; i++) {
+    inpU[0] = (0x80000000 | 2) >>> 0;
+    inpU[1] = 0;
+    assert.equal(runLantern(), 1, `lantern move iter ${i} failed`);
+  }
+  const pxAfter = new Float32Array(le.memory.buffer, st.p, 2)[0];
+  assert.ok(pxAfter > pxBefore + 0.1, `expected player x to advance right (${pxBefore} -> ${pxAfter})`);
+
+  // Phase-continuous stereo audio check.
+  const lpcm = lm(1024 * 2 * 4);
+  assert.equal(le.lantern_web_mix_audio(st.p, 48000, lpcm.p, 1024 * 2) >>> 0, 1024);
+  const lf = new Float32Array(le.memory.buffer, lpcm.p, 1024 * 2);
+  let lpeak = 0, lmaxDelta = 0;
+  for (let i = 0; i < lf.length; i++) {
+    assert.ok(Number.isFinite(lf[i]), `non-finite lantern audio at ${i}`);
+    lpeak = Math.max(lpeak, Math.abs(lf[i]));
+    if (i >= 2) lmaxDelta = Math.max(lmaxDelta, Math.abs(lf[i] - lf[i - 2]));
+  }
+  assert.ok(lpeak > 0.01, `lantern audio peak too low: ${lpeak}`);
+  assert.ok(lmaxDelta < 0.12, `lantern audio discontinuity too large: ${lmaxDelta}`);
+  for (const b of [st, inp, lv3, li3, ld3, lu3, lv2, li2, ld2, ltd, ltp, lhdr, lsd3, ld3x, linstb, ld2x, lrtd, lpfx, lenv, lsky, lehdr, lc2desc, lc2draw, lc2src, lpcm]) le.blood_free(b.p, b.n);
+  console.log(`ok: ${lanternPath} (${lb.length} bytes, 0 imports, st=${stBytes}B, c2d=${c2dDescCold}/${c2dDrawCold}, rtd=${ehCold[4]}, pfx=${ehCold[5]}, warmTexBytes=0, audio_peak=${lpeak.toFixed(3)}, maxDelta=${lmaxDelta.toFixed(4)})`);
+}
+
 // M72 host helper, touch, 4-gamepad, keyboard/modifier, and rumble checks.
 {
   assert.equal(WEB_INPUT_PACKET_EX_BYTES, 308);
@@ -1033,7 +1120,7 @@ if (arenaPath) {
     const gl2Mod = await import("./webgl2.mjs");
     assert.equal(typeof gl2Mod.createM15WebGl2Backend, "function", "webgl2.mjs missing createM15WebGl2Backend");
     const demosMod = await import("./demos.mjs");
-    for (const sym of ["mountNebulaWeb", "mountTerraWeb", "mountCollisionArenaWeb", "mountShowcaseWeb"]) {
+    for (const sym of ["mountNebulaWeb", "mountTerraWeb", "mountCollisionArenaWeb", "mountShowcaseWeb", "mountLanternHollowWeb"]) {
       assert.equal(typeof demosMod[sym], "function", `demos.mjs missing ${sym}`);
     }
     for (const [code, expected] of [
