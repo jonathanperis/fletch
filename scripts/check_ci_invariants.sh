@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+bash scripts/sync_shims.sh --check
+
+LIST="ci/prove_kernels.txt"
+if [ ! -f "$LIST" ]; then
+  echo "::error::Missing ${LIST}" >&2
+  exit 1
+fi
+
+kernel_count="$(grep -vE '^[[:space:]]*(#|$)' "$LIST" | wc -l | tr -d ' ')"
+unique_count="$(grep -vE '^[[:space:]]*(#|$)' "$LIST" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' | sort -u | wc -l | tr -d ' ')"
+if [ "$kernel_count" -lt 95 ]; then
+  echo "::error::Expected >= 95 kernels in ${LIST}, found ${kernel_count}" >&2
+  exit 1
+fi
+if [ "$unique_count" -ne "$kernel_count" ]; then
+  echo "::error::Duplicate entries in ${LIST} (${unique_count} unique of ${kernel_count})" >&2
+  exit 1
+fi
+echo "ok: ${LIST} has ${kernel_count} unique kernels"
+
+expected_ver=""
+for manifest in pkg/*/package.blood; do
+  ver="$(sed -nE 's/^[[:space:]]*version:[[:space:]]*"([^"]+)".*/\1/p' "$manifest" | head -n 1)"
+  if [ -z "$ver" ]; then
+    echo "::error::Missing version in ${manifest}" >&2
+    exit 1
+  fi
+  if [ -z "$expected_ver" ]; then
+    expected_ver="$ver"
+  elif [ "$ver" != "$expected_ver" ]; then
+    echo "::error::Version mismatch in ${manifest}: got ${ver}, expected ${expected_ver}" >&2
+    exit 1
+  fi
+done
+echo "ok: all pkg/*/package.blood manifests match version ${expected_ver}"
+
+pure_pkgs=(
+  fletch
+  fletch_core
+  fletch_2d
+  fletch_3d
+  fletch_physics2d
+  fletch_physics3d
+  fletch_audio
+  fletch_ui
+)
+for pkg in "${pure_pkgs[@]}"; do
+  manifest="pkg/${pkg}/package.blood"
+  if [ ! -f "$manifest" ]; then
+    echo "::error::Missing pure package manifest ${manifest}" >&2
+    exit 1
+  fi
+  grep -Eq '^[[:space:]]*caps:[[:space:]]*\[\][[:space:]]*$' "$manifest" || {
+    echo "::error::Pure package ${manifest} must declare caps: []" >&2
+    exit 1
+  }
+  grep -Eq '^[[:space:]]*test_caps:[[:space:]]*\[\][[:space:]]*$' "$manifest" || {
+    echo "::error::Pure package ${manifest} must declare test_caps: []" >&2
+    exit 1
+  }
+  if grep -Eq '^[[:space:]]*ffi:' "$manifest"; then
+    echo "::error::Pure package ${manifest} must not declare an ffi: block" >&2
+    exit 1
+  fi
+done
+echo "ok: all ${#pure_pkgs[@]} pure packages enforce caps: [], test_caps: [], zero ffi:"
+
+bash -n scripts/sync_shims.sh scripts/build-site-wasm.sh scripts/verify_prove_kernels.sh scripts/check_ci_invariants.sh
+echo "ok: shell script syntax verified"
