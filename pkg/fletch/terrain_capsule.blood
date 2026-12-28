@@ -1,0 +1,229 @@
+namespace fletch
+
+priv fn terrain_cap_dims_valid(cols: u32, rows: u32, cell_size: f32, origin: math.Vec3) -> bool {
+    if cols < 2u32 || rows < 2u32 || cols > fletch_3d.MAX_TERRAIN_DIM || rows > fletch_3d.MAX_TERRAIN_DIM {
+        return false
+    }
+    if !std.f32.is_finite(cell_size) || cell_size <= 1e-4f32 || !origin.is_finite() {
+        return false
+    }
+    let cells_x = (cols - 1u32).to_u64()
+    let cells_z = (rows - 1u32).to_u64()
+    if cells_z > fletch_3d.MAX_TERRAIN_CELLS / cells_x {
+        return false
+    }
+    let ww = (cols - 1u32).to_f32() * cell_size
+    let wd = (rows - 1u32).to_f32() * cell_size
+    if !std.f32.is_finite(ww) || !std.f32.is_finite(wd) {
+        return false
+    }
+    std.f32.is_finite(origin.x + ww) && std.f32.is_finite(origin.z + wd)
+}
+
+/// Zero-allocation exact capsule-vs-heightfield cell scan (`100.0%` loop-proved kernel).
+/// Matches `terrain_build_grid_into` triangle split `(a, d, b)` and `(b, d, e)`.
+pub fn terrain_collide_capsule_cells(
+    heights: [f32],
+    cols: u32,
+    rows: u32,
+    cell_size: f32,
+    origin: math.Vec3,
+    cap: Capsule3D,
+    skin: f32,
+) -> fletch_3d.TerrainContact3D {
+    if !terrain_cap_dims_valid(cols, rows, cell_size, origin) {
+        return fletch_3d.TerrainContact3D.MISS
+    }
+    if !cap.base.is_finite() || !std.f32.is_finite(cap.height) || !std.f32.is_finite(cap.radius) || cap.radius <= 0.0f32 || cap.radius > 1.0e38f32 || cap.height > 2.5e38f32 {
+        return fletch_3d.TerrainContact3D.MISS
+    }
+    let cu = cols.to_u64()
+    let ru = rows.to_u64()
+    let h_len = heights.len()
+    if cu < 2u64 || ru < 2u64 || ru > h_len / cu {
+        return fletch_3d.TerrainContact3D.MISS
+    }
+    let safe_skin = if std.f32.is_finite(skin) && skin > 0.0f32 { std.f32.clamp(skin, 0.0f32, 0.25f32) } else { 0.0f32 }
+    let box = cap.aabb()
+    let pad = safe_skin.to_f64()
+    let ox64 = origin.x.to_f64()
+    let oz64 = origin.z.to_f64()
+    let cs64 = cell_size.to_f64()
+    let max_cx = cols - 2u32
+    let max_cz = rows - 2u32
+    let exact_max_x = ox64 + (cols - 1u32).to_f64() * cs64
+    let exact_max_z = oz64 + (rows - 1u32).to_f64() * cs64
+    let f32_max_x = (origin.x + (cols - 1u32).to_f32() * cell_size).to_f64()
+    let f32_max_z = (origin.z + (rows - 1u32).to_f32() * cell_size).to_f64()
+    let max_x_world = if f32_max_x > exact_max_x { f32_max_x } else { exact_max_x }
+    let max_z_world = if f32_max_z > exact_max_z { f32_max_z } else { exact_max_z }
+    let min_bx = box.min.x.to_f64() - pad
+    let max_bx = box.max.x.to_f64() + pad
+    let min_bz = box.min.z.to_f64() - pad
+    let max_bz = box.max.z.to_f64() + pad
+    if max_bx < ox64 || min_bx > max_x_world || max_bz < oz64 || min_bz > max_z_world {
+        return fletch_3d.TerrainContact3D.MISS
+    }
+    let gx0 = std.f64.clamp(std.f64.floor((min_bx - ox64) / cs64), 0.0, max_cx.to_f64())
+    let gx1 = std.f64.clamp(std.f64.floor((max_bx - ox64) / cs64), 0.0, max_cx.to_f64())
+    let gz0 = std.f64.clamp(std.f64.floor((min_bz - oz64) / cs64), 0.0, max_cz.to_f64())
+    let gz1 = std.f64.clamp(std.f64.floor((max_bz - oz64) / cs64), 0.0, max_cz.to_f64())
+    let cx0 = std.num.min(gx0.to_u32(), max_cx)
+    let cx1 = std.num.min(gx1.to_u32(), max_cx)
+    let cz0 = std.num.min(gz0.to_u32(), max_cz)
+    let cz1 = std.num.min(gz1.to_u32(), max_cz)
+    let test_cap = Capsule3D {
+        base: math.Vec3.new(cap.base.x, cap.base.y - safe_skin, cap.base.z),
+        height: cap.height + safe_skin * 2.0f32,
+        radius: cap.radius + safe_skin,
+    }
+    let best = fletch_3d.TerrainContact3D.MISS
+    let oy = origin.y
+    let end_cz = cz1 + 1u32
+    let end_cx = cx1 + 1u32
+    for cz in cz0..end_cz {
+        if cz + 1u32 >= rows { break }
+        let z0_w = origin.z + cz.to_f32() * cell_size
+        let z1_w = origin.z + (cz + 1u32).to_f32() * cell_size
+        let czu = cz.to_u64()
+        for cx in cx0..end_cx {
+            if cx + 1u32 >= cols { break }
+            let cxu = cx.to_u64()
+            let a = czu * cu + cxu
+            let d = a + cu
+            if a + 1u64 < h_len && d + 1u64 < h_len {
+                let raw_a = heights[a]
+                let raw_b = heights[a + 1u64]
+                let raw_d = heights[d]
+                let raw_e = heights[d + 1u64]
+                let ha = if std.f32.is_finite(raw_a) && std.f32.is_finite(oy + raw_a) { oy + raw_a } else { oy }
+                let hb = if std.f32.is_finite(raw_b) && std.f32.is_finite(oy + raw_b) { oy + raw_b } else { oy }
+                let hd = if std.f32.is_finite(raw_d) && std.f32.is_finite(oy + raw_d) { oy + raw_d } else { oy }
+                let he = if std.f32.is_finite(raw_e) && std.f32.is_finite(oy + raw_e) { oy + raw_e } else { oy }
+                let x0_w = origin.x + cx.to_f32() * cell_size
+                let x1_w = origin.x + (cx + 1u32).to_f32() * cell_size
+                let pa = math.Vec3.new(x0_w, ha, z0_w)
+                let pb = math.Vec3.new(x1_w, hb, z0_w)
+                let pd = math.Vec3.new(x0_w, hd, z1_w)
+                let pe = math.Vec3.new(x1_w, he, z1_w)
+                let max_y = std.f32.max(std.f32.max(ha, hb), std.f32.max(hd, he))
+                let ref_above = math.Vec3.new(cap.base.x, max_y + 2.0f32, cap.base.z)
+                let h0 = capsule_triangle_hit_oriented(test_cap, ref_above, pa, pd, pb, 0u32)
+                if h0.hit && h0.penetration > best.penetration {
+                    best = fletch_3d.TerrainContact3D {
+                        hit: true,
+                        normal: h0.normal,
+                        point: h0.point,
+                        penetration: h0.penetration,
+                        cell_x: cx,
+                        cell_z: cz,
+                    }
+                }
+                let h1 = capsule_triangle_hit_oriented(test_cap, ref_above, pb, pd, pe, 1u32)
+                if h1.hit && h1.penetration > best.penetration {
+                    best = fletch_3d.TerrainContact3D {
+                        hit: true,
+                        normal: h1.normal,
+                        point: h1.point,
+                        penetration: h1.penetration,
+                        cell_x: cx,
+                        cell_z: cz,
+                    }
+                }
+            }
+        }
+    }
+    // Underground safety fallback using exact normal-projected penetration (T01/T05).
+    let wx64 = cap.base.x.to_f64()
+    let wz64 = cap.base.z.to_f64()
+    if wx64 >= ox64 && wz64 >= oz64 && wx64 <= max_x_world && wz64 <= max_z_world {
+        let gx = std.f64.clamp((wx64 - ox64) / cs64, 0.0, (cols - 1u32).to_f64())
+        let gz = std.f64.clamp((wz64 - oz64) / cs64, 0.0, (rows - 1u32).to_f64())
+        let scx = if std.f64.floor(gx) >= (cols - 1u32).to_f64() { cols - 2u32 } else { std.f64.floor(gx).to_u32() }
+        let scz = if std.f64.floor(gz) >= (rows - 1u32).to_f64() { rows - 2u32 } else { std.f64.floor(gz).to_u32() }
+        let sa = scz.to_u64() * cu + scx.to_u64()
+        let sd = sa + cu
+        if sa + 1u64 < h_len && sd + 1u64 < h_len {
+            let fx = std.f64.clamp(gx - scx.to_f64(), 0.0, 1.0)
+            let fz = std.f64.clamp(gz - scz.to_f64(), 0.0, 1.0)
+            let raw_sa = heights[sa]
+            let raw_sb = heights[sa + 1u64]
+            let raw_sd = heights[sd]
+            let raw_se = heights[sd + 1u64]
+            let ha = if std.f32.is_finite(raw_sa) && std.f32.is_finite(oy + raw_sa) { raw_sa.to_f64() } else { 0.0 }
+            let hb = if std.f32.is_finite(raw_sb) && std.f32.is_finite(oy + raw_sb) { raw_sb.to_f64() } else { 0.0 }
+            let hd = if std.f32.is_finite(raw_sd) && std.f32.is_finite(oy + raw_sd) { raw_sd.to_f64() } else { 0.0 }
+            let he = if std.f32.is_finite(raw_se) && std.f32.is_finite(oy + raw_se) { raw_se.to_f64() } else { 0.0 }
+            let surf_y = oy.to_f64() + tc_sample_cell_height_f64(ha, hb, hd, he, fx, fz)
+            if std.f64.is_finite(surf_y) && cap.base.y.to_f64() < surf_y + safe_skin.to_f64() {
+                let n = tc_sample_cell_normal_f64(ha, hb, hd, he, cs64, fx, fz)
+                let ny = std.f64.clamp(n.y.to_f64(), 0.0, 1.0)
+                let r64 = cap.radius.to_f64()
+                let pen64 = (surf_y - cap.base.y.to_f64()) * ny + r64 * (1.0 - ny) + safe_skin.to_f64()
+                let pen = pen64.to_f32()
+                if std.f32.is_finite(pen) && pen > best.penetration {
+                    best = fletch_3d.TerrainContact3D {
+                        hit: true,
+                        normal: n,
+                        point: math.Vec3.new(cap.base.x, surf_y.to_f32(), cap.base.z),
+                        penetration: pen,
+                        cell_x: scx,
+                        cell_z: scz,
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+pub fn terrain_collide_capsule(t: view fletch_3d.TerrainField, cap: Capsule3D, skin: f32) -> fletch_3d.TerrainContact3D {
+    if !t.is_valid() || !cap.base.is_finite() || !std.f32.is_finite(cap.radius) || cap.radius <= 0.0f32 {
+        return fletch_3d.TerrainContact3D.MISS
+    }
+    let safe_skin = if std.f32.is_finite(skin) && skin > 0.0f32 { std.f32.clamp(skin, 0.0f32, 0.25f32) } else { 0.0f32 }
+    let b = t.bounds()
+    let cb = cap.aabb()
+    if cb.max.x + safe_skin < b.min.x || cb.min.x - safe_skin > b.max.x || cb.max.z + safe_skin < b.min.z || cb.min.z - safe_skin > b.max.z {
+        return fletch_3d.TerrainContact3D.MISS
+    }
+    if cb.min.y - safe_skin > b.max.y {
+        return fletch_3d.TerrainContact3D.MISS
+    }
+    terrain_collide_capsule_cells(t.heights_slice(), t.cols(), t.rows(), t.cell_size(), t.origin(), cap, safe_skin)
+}
+
+pub fn terrain_collide_sphere(t: view fletch_3d.TerrainField, center: math.Vec3, radius: f32) -> fletch_3d.TerrainContact3D {
+    if !center.is_finite() || !std.f32.is_finite(radius) || radius < 0.001f32 || radius > 1.0e38f32 {
+        return fletch_3d.TerrainContact3D.MISS
+    }
+    let base_y = center.y - radius
+    if !std.f32.is_finite(base_y) { return fletch_3d.TerrainContact3D.MISS }
+    let cap = Capsule3D {
+        base: math.Vec3.new(center.x, base_y, center.z),
+        height: radius * 2.0f32,
+        radius,
+    }
+    terrain_collide_capsule(t, cap, 0.0f32)
+}
+
+
+priv fn tc_sample_cell_height_f64(ha: f64, hb: f64, hd: f64, he: f64, fx: f64, fz: f64) -> f64 {
+    if fx + fz <= 1.0 {
+        ha + fx * (hb - ha) + fz * (hd - ha)
+    } else {
+        he + (1.0 - fx) * (hd - he) + (1.0 - fz) * (hb - he)
+    }
+}
+
+priv fn tc_sample_cell_normal_f64(ha: f64, hb: f64, hd: f64, he: f64, cs: f64, fx: f64, fz: f64) -> math.Vec3 {
+    let nx = if fx + fz <= 1.0 { ha - hb } else { hd - he }
+    let nz = if fx + fz <= 1.0 { ha - hd } else { hb - he }
+    let len = std.f64.sqrt(nx * nx + cs * cs + nz * nz)
+    if !std.f64.is_finite(len) || len <= 1e-18 {
+        return math.Vec3.Y
+    }
+    let inv = 1.0 / len
+    let n = math.Vec3.new((nx * inv).to_f32(), (cs * inv).to_f32(), (nz * inv).to_f32())
+    if n.is_finite() { n } else { math.Vec3.Y }
+}
