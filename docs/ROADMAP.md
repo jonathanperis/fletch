@@ -14,9 +14,10 @@ Fletch focuses on a clear product lane: **lean immediate-mode ergonomics, a pure
 ## Near-Term Priorities
 
 1. **Product-grade documentation & API reference:** Keep `site/src/content/docs/` and `site/scripts/gen-api-docs.mjs` as the single source of truth with thorough `///` doc coverage across all public symbols and drift checks in CI.
-2. **Real-game-driven PBR & post-FX upgrades:** Built-in Charlie velvet sheen in `Material3DExt`, multi-texture 2D aux bindings (`sample_aux(0..3)`), and 12–16 tap Golden-Angle Vogel DoF.
-3. **Backend decoupling & mobile CI:** Decouple native backend packages from the thin `pkg/fletch` umbrella, and graduate iOS/Android from Tier-2 Experimental once Simulator/Emulator runtime CI is funded.
+2. **Real-game-driven PBR & post-FX upgrades:** Built-in Charlie velvet sheen in `Material3DExt`, multi-texture 2D aux bindings (`sample_aux(0..3)`), and 12–16 tap Golden-Angle Vogel DoF — prioritized directly from real shipping game feedback (*Super Mango Whimsy*).
+3. **Mobile runtime CI:** Graduate iOS and Android from Tier-2 Experimental once Simulator/Emulator runtime CI is funded.
 4. **Rigid-body solver speed:** Narrow remaining active rigid-body pile gaps against Box2D and Jolt Physics without sacrificing pure `caps: []` safety or bit-exact `IslandJob3D` determinism.
+5. **Blood `0.0.22` pre-alpha toolchain risk:** Track upstream Blood compiler upgrades deliberately (pinned `toolchain: "0.0.22"` in `workspace.blood`) because Blood carries no pre-`1.0` backwards-compatibility guarantee and known ownership soundness gaps; keep FFI shims minimal and verified with `--asan`.
 
 ## Explicit Non-Goals
 
