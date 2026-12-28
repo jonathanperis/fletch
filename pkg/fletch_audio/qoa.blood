@@ -165,6 +165,14 @@ pub fn qoa_encode_stereo_f32(sample_rate: u32, stereo: [f32]) -> Vec<u8> {
                 let best_w2 = w[cb + 2u64]
                 let best_w3 = w[cb + 3u64]
 
+                let slice_samps: [i64; 20] = [0i64; 20]
+                for si in 0..slen {
+                    let f_idx = (pos + slice_off + si) * 2u64 + c
+                    let raw_f = stereo[f_idx]
+                    let sf32 = if std.f32.is_finite(raw_f) { std.f32.clamp(raw_f, -1.0f32, 1.0f32) } else { 0.0f32 }
+                    slice_samps[si] = qoa_clamp_i16((sf32 * 32767.0f32).to_i64()).to_i64()
+                }
+
                 for sf in 0..16u64 {
                     let th0 = h[cb]
                     let th1 = h[cb + 1u64]
@@ -177,10 +185,7 @@ pub fn qoa_encode_stereo_f32(sample_rate: u32, stereo: [f32]) -> Vec<u8> {
                     let slice: u64 = sf
                     let err: i64 = 0i64
                     for si in 0..slen {
-                        let f_idx = (pos + slice_off + si) * 2u64 + c
-                        let raw_f = stereo[f_idx]
-                        let sf32 = if std.f32.is_finite(raw_f) { std.f32.clamp(raw_f, -1.0f32, 1.0f32) } else { 0.0f32 }
-                        let sample = qoa_clamp_i16((sf32 * 32767.0f32).to_i64()).to_i64()
+                        let sample = slice_samps[si]
                         let pred = qoa_lms_predict(th0, th1, th2, th3, tw0, tw1, tw2, tw3)
                         let residual = sample - pred
                         let scaled = qoa_div(residual, sf)
@@ -244,12 +249,16 @@ pub fn QoaStream.open(bytes: [u8]) -> QoaStream fails { QoaError } {
     let sr = (bytes[9u64].to_u32() << 16u32) | (bytes[10u64].to_u32() << 8u32) | bytes[11u64].to_u32()
     let fsamples = (qoa_read_u16_be(bytes, 12u64) ?? 0u16).to_u64()
     let fsize = (qoa_read_u16_be(bytes, 14u64) ?? 0u16).to_u64()
-    if sr == 0u32 || fsamples == 0u64 || fsamples > QOA_FRAME_LEN || fsize < 8u64 + ch.to_u64() * 16u64 {
+    let num_slices = (fsamples + QOA_SLICE_LEN - 1u64) / QOA_SLICE_LEN
+    let expected = 8u64 + ch.to_u64() * 16u64 + num_slices * ch.to_u64() * 8u64
+    if sr == 0u32 || fsamples == 0u64 || fsamples > QOA_FRAME_LEN || fsize < expected || fsize > bytes.len() - 8u64 {
         fail QoaError.InvalidFrame
     }
     let data: Vec<u8> = Vec.with_capacity_u8(bytes.len())
     for i in 0..bytes.len() { data.push(bytes[i]) }
-    let max_frames_from_bytes = ((bytes.len() - 8u64) / 32u64 + 1u64) * QOA_FRAME_LEN
+    let payload_bytes = bytes.len() - 8u64
+    let max_slices = payload_bytes / (ch.to_u64() * 8u64)
+    let max_frames_from_bytes = std.num.max(fsamples, max_slices * QOA_SLICE_LEN)
     let raw_total = if declared_frames > 0u64 { declared_frames } else { fsamples }
     let total = if raw_total > max_frames_from_bytes { max_frames_from_bytes } else { raw_total }
     QoaStream {
@@ -328,6 +337,13 @@ pub fn QoaStream.decode_next_frame(mut s: QoaStream, mut out_stereo: [f32]) -> u
         }
     }
 
+    if ch > 2u64 {
+        for fi in 0..fsamples {
+            let base = fi * 2u64
+            out_stereo[base] = 0.0f32
+            out_stereo[base + 1u64] = 0.0f32
+        }
+    }
     let sample_off = 0u64
     while sample_off < fsamples {
         let slen = std.num.min(fsamples - sample_off, QOA_SLICE_LEN)
@@ -360,17 +376,50 @@ pub fn QoaStream.decode_next_frame(mut s: QoaStream, mut out_stereo: [f32]) -> u
 
                 let out_f = recon.to_f32() / 32768.0f32
                 let base = (sample_off + si) * 2u64
-                if c == 0u64 {
+                if ch == 1u64 {
                     out_stereo[base] = out_f
-                    if ch == 1u64 { out_stereo[base + 1u64] = out_f }
-                } else if c == 1u64 {
                     out_stereo[base + 1u64] = out_f
+                } else if ch == 2u64 {
+                    if c == 0u64 { out_stereo[base] = out_f } else { out_stereo[base + 1u64] = out_f }
+                } else {
+                    // Downmix >2ch QOA streams into stereo preserving center/surround/LFE energy.
+                    let inv_g = 1.0f32 / (1.0f32 + 0.70710678f32 * ((ch - 2u64).to_f32() * 0.5f32))
+                    if c == 0u64 {
+                        out_stereo[base] = out_stereo[base] + out_f * inv_g
+                    } else if c == 1u64 {
+                        out_stereo[base + 1u64] = out_stereo[base + 1u64] + out_f * inv_g
+                    } else if ch == 3u64 {
+                        let cw = out_f * (0.70710678f32 * inv_g)
+                        out_stereo[base] = out_stereo[base] + cw
+                        out_stereo[base + 1u64] = out_stereo[base + 1u64] + cw
+                    } else if ch == 5u64 || ch == 6u64 {
+                        if c == 2u64 || c == 3u64 {
+                            let w_c = (if c == 2u64 { 0.70710678f32 } else { 0.5f32 }) * inv_g
+                            out_stereo[base] = out_stereo[base] + out_f * w_c
+                            out_stereo[base + 1u64] = out_stereo[base + 1u64] + out_f * w_c
+                        } else if (c & 1u64) == 0u64 {
+                            out_stereo[base] = out_stereo[base] + out_f * (0.70710678f32 * inv_g)
+                        } else {
+                            out_stereo[base + 1u64] = out_stereo[base + 1u64] + out_f * (0.70710678f32 * inv_g)
+                        }
+                    } else if (c & 1u64) == 0u64 {
+                        out_stereo[base] = out_stereo[base] + out_f * (0.70710678f32 * inv_g)
+                    } else {
+                        out_stereo[base + 1u64] = out_stereo[base + 1u64] + out_f * (0.70710678f32 * inv_g)
+                    }
                 }
             }
             h[cb] = h0; h[cb + 1u64] = h1; h[cb + 2u64] = h2; h[cb + 3u64] = h3
             w[cb] = w0; w[cb + 1u64] = w1; w[cb + 2u64] = w2; w[cb + 3u64] = w3
         }
         sample_off = sample_off + slen
+    }
+    if ch > 2u64 {
+        for fi in 0..fsamples {
+            let base = fi * 2u64
+            out_stereo[base] = std.f32.clamp(out_stereo[base], -1.0f32, 1.0f32)
+            out_stereo[base + 1u64] = std.f32.clamp(out_stereo[base + 1u64], -1.0f32, 1.0f32)
+        }
     }
 
     s.byte_pos = pos + fsize
@@ -387,7 +436,9 @@ pub fn SoundClip.from_qoa_bytes(bytes: [u8]) -> SoundClip fails { AudioError } {
             fail AudioError.InvalidQoa
         }
     }
-    let max_possible = ((bytes.len() - 8u64) / 32u64 + 1u64) * QOA_FRAME_LEN * 2u64
+    let ch64 = stream.channels.to_u64()
+    let max_slices = (bytes.len() - 8u64) / (ch64 * 8u64)
+    let max_possible = std.num.max(QOA_FRAME_LEN, max_slices * QOA_SLICE_LEN) * 2u64
     let prealloc_cap = if stream.total_frames > max_possible / 2u64 { max_possible } else { stream.total_frames * 2u64 }
     let hard_cap: u64 = 16777216u64
     let safe_cap = if prealloc_cap > hard_cap { hard_cap } else { prealloc_cap }

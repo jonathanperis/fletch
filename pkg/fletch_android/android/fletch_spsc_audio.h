@@ -98,6 +98,9 @@ static inline int fletch_spsc_init(FletchSpscRing *r, uint32_t usable_cap) {
     return 1;
 }
 
+// Frees ring storage and resets metadata.
+// Precondition: caller MUST stop both producer and consumer threads (e.g., stop/close the audio
+// device unit or join the pull thread) before calling `fletch_spsc_destroy`.
 static inline void fletch_spsc_destroy(FletchSpscRing *r) {
     if (r == NULL) {
         return;
@@ -168,7 +171,10 @@ static inline uint32_t fletch_spsc_pop(FletchSpscRing *r, float *out_pcm, uint32
     return take;
 }
 
-// Loads tail BEFORE head so a concurrent third-thread reader never underflows `h - t`.
+// Advisory snapshot of queued frames clamped to `usable_cap`.
+// Loads tail BEFORE head; under heavy third-thread preemption `h - t` may momentarily over-report
+// (safely clamped to `usable_cap`). Precondition: `r` must remain initialized (`fletch_spsc_destroy`
+// must not run concurrently).
 static inline uint32_t fletch_spsc_queued(const FletchSpscRing *r) {
     if (r == NULL || r->buf == NULL) {
         return 0u;
@@ -180,6 +186,8 @@ static inline uint32_t fletch_spsc_queued(const FletchSpscRing *r) {
 }
 
 // Consumer-only drain used on output device disconnect / route recovery.
+// Precondition: MUST execute on the consumer thread itself, OR after stopping/closing the consumer
+// callback/unit so it never races with `fletch_spsc_pop` (which would overwrite `tail`).
 static inline void fletch_spsc_clear_consumer(FletchSpscRing *r) {
     if (r == NULL || r->buf == NULL) {
         return;
