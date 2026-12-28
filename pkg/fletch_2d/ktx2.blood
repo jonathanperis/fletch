@@ -148,12 +148,26 @@ pub fn parse_ktx2_bytes(bytes: [u8]) -> Ktx2Texture fails { Ktx2Error } {
         fail Ktx2Error.UnsupportedFormat
     }
     let level_count = if raw_levels == 0u32 { 1u32 } else { raw_levels }
-    if level_count > KTX2_MAX_LEVELS {
+    let max_dim_lv = std.num.max(width, height)
+    let max_possible_levels: u32 = 1u32
+    let dim_tmp = max_dim_lv
+    while dim_tmp > 1u32 {
+        dim_tmp = dim_tmp / 2u32
+        max_possible_levels = max_possible_levels + 1u32
+    }
+    if level_count > KTX2_MAX_LEVELS || level_count > max_possible_levels {
         fail Ktx2Error.InvalidDimensions
     }
     let idx_bytes = level_count.to_u64() * 24u64
     if bytes.len() - 80u64 < idx_bytes {
         fail Ktx2Error.Truncated
+    }
+    let sgd_off = read_ktx_u64(bytes, 64u64)
+    let sgd_len = read_ktx_u64(bytes, 72u64)
+    if sgd_len > 0u64 {
+        if sgd_off < 80u64 + idx_bytes || sgd_off > bytes.len() || sgd_len > bytes.len() - sgd_off {
+            fail Ktx2Error.OutOfBounds
+        }
     }
     if dfd_len > 0u32 {
         let dfd_off_u = dfd_off.to_u64()
@@ -247,10 +261,24 @@ priv fn parse_ktx2_kvd_orientation(bytes: [u8], kvd_off: u64, kvd_len: u64, min_
         }
         if ktx2_match_orient_key(bytes, pos, kv_len) {
             let val_len = kv_len - 15u64
-            if val_len >= 2u64 {
-                let y_ch = bytes[pos + 16u64]
-                if y_ch == 0x75u8 { y_up = true } else if y_ch == 0x64u8 { y_up = false }
+            if val_len < 2u64 {
+                fail Ktx2Error.InvalidDimensions
             }
+            let x_ch = bytes[pos + 15u64]
+            let y_ch = bytes[pos + 16u64]
+            if x_ch != 0x72u8 && x_ch != 0x6Cu8 {
+                fail Ktx2Error.InvalidDimensions
+            }
+            if y_ch != 0x75u8 && y_ch != 0x64u8 {
+                fail Ktx2Error.InvalidDimensions
+            }
+            if val_len >= 3u64 {
+                let z_ch = bytes[pos + 17u64]
+                if z_ch != 0u8 && z_ch != 0x69u8 && z_ch != 0x6Fu8 {
+                    fail Ktx2Error.InvalidDimensions
+                }
+            }
+            if y_ch == 0x75u8 { y_up = true } else { y_up = false }
         }
         let pad = (4u64 - (kv_len & 3u64)) & 3u64
         if pad > end - pos - kv_len {
@@ -954,10 +982,28 @@ pub fn Ktx2Texture.decode_rgba(k: view Ktx2Texture) -> image.Image fails { Ktx2E
     }
 }
 
+priv fn flip_image_y(mut img: image.Image) {
+    let row_bytes = img.w.to_u64() * 4u64
+    let mh = img.h.to_u64()
+    if mh <= 1u64 || row_bytes == 0u64 || img.pixels.len() < row_bytes * mh { return }
+    let half = mh / 2u64
+    for ry in 0..half {
+        let top = ry * row_bytes
+        let bot = (mh - 1u64 - ry) * row_bytes
+        for x in 0..row_bytes {
+            let tmp = img.pixels[top + x]
+            img.pixels[top + x] = img.pixels[bot + x]
+            img.pixels[bot + x] = tmp
+        }
+    }
+}
+
 /// Loads a KTX2 2D texture directly onto the active `Draw` backend (with CPU fallback for `Rgba8*`/`Bc3*`/`Bc7*`).
 pub fn load_texture_ktx2_bytes(bytes: [u8]) -> fletch_core.TextureId needs { Draw } fails { Ktx2Error } {
     let tex = parse_ktx2_bytes(bytes)?
-    if supports_compressed_texture(tex.format) {
+    let need_flip = tex.orientation_y_up
+    let flipped = if need_flip { tex.flip_y() } else { true }
+    if (!need_flip || flipped) && supports_compressed_texture(tex.format) {
         let total = 0u64
         for i in 0..tex.levels.len() {
             total = total + tex.levels[i].data.len()
@@ -982,10 +1028,12 @@ pub fn load_texture_ktx2_bytes(bytes: [u8]) -> fletch_core.TextureId needs { Dra
     match tex.format {
         .Rgba8Srgb | .Bc3Srgb | .Bc7Srgb => {
             let img = tex.decode_rgba()?
+            if need_flip && !flipped { flip_image_y(mut img) }
             load_texture_srgb(img)
         }
         .Rgba8Unorm | .Bc3Unorm | .Bc7Unorm => {
             let img = tex.decode_rgba()?
+            if need_flip && !flipped { flip_image_y(mut img) }
             load_texture_from_image(img)
         }
         .Astc4x4Unorm | .Astc4x4Srgb => {

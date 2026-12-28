@@ -1177,3 +1177,172 @@ test "M93 KTX2 KTXorientation KVD parsing, flip_y (RGBA8/BC3/partial/reject), an
     let p_edge = fb.get_pixel(8u32, 8u32)
     assert p_edge.r < 225u8 && p_edge.r > 30u8
 }
+
+test "PR 3A-1 render-2d shader, CPU eval, typography, KTX2, PostFX, and safety regressions" {
+    // 1. shader_bridge comment/identifier-boundary detection, whitespace-tolerant params, render_cpu rejection, zero-alloc packers.
+    let sm = ShaderSlotMap.new()
+    let false_pos_src = "// sample_tex(uv)\nfn my_sample_tex(p: vec2f) -> vec4f { return vec4f(p, 0.0, 1.0); }\nfn shade(uv: vec2f, px: vec2f) -> vec4f { return my_sample_tex(uv + px * 0.0); }\n"
+    let fp_id = sm.load_wgsl("pr3a1_fp", false_pos_src)?
+    assert !sm.uses_texture(fp_id) && !sm.uses_depth(fp_id) && !sm.uses_shadow(fp_id)
+
+    assert has_wgsl_params_binding("@group(0) @binding(1) var<uniform>  params: Params;")
+    assert has_wgsl_params_binding("var<uniform>\nparams: Params;")
+    assert !has_wgsl_params_binding("var<uniform> params_extra: Params;")
+    let ws_params_src = "struct Params { tint: vec4f, }\nfn shade(uv: vec2f, px: vec2f) -> vec4f { return vec4f(uv + px * 0.0, 0.0, 1.0) * params.tint; }\n"
+    let ws_id = sm.load_wgsl("pr3a1_ws_params", ws_params_src)?
+    let ws_wg = sm.emit_wgsl_2d_source(ws_id)?
+    assert str_contains_2d(ws_wg, "@group(0) @binding(1) var<uniform> params: Params;")
+
+    let tex_src = "fn shade(uv: vec2f, px: vec2f) -> vec4f { return sample_tex(uv + px * 0.0); }\n"
+    let tex_id = sm.load_wgsl("pr3a1_tex", tex_src)?
+    assert sm.uses_texture(tex_id)
+    let cpu_rejected = try {
+        let out_b: Vec<u8> = []
+        sm.render_cpu(tex_id, 2u32, 2u32, 0.0f32, 1.0f32, math.Vec2.ZERO, 0.0f32, mut out_b)?
+        false
+    } catch {
+        ShaderError.RenderFailed { message: _ } => true,
+        ShaderError.CompileFailed { message: _ } | ShaderError.InvalidShader => false,
+    }
+    assert cpu_rejected
+
+    let farr = pack_shader_frame_arr(320u32, 240u32, 1.5f32, 2.0f32, math.Vec2.new(4.0f32, 5.0f32), 7.0f32)
+    let fvec = pack_shader_frame_bytes(320u32, 240u32, 1.5f32, 2.0f32, math.Vec2.new(4.0f32, 5.0f32), 7.0f32)
+    assert fvec.len() == 32u64
+    for i in 0..32u64 { assert farr[i] == fvec[i] }
+    let pvals: Vec<shader.V> = [shader.vf1(2.5f32), shader.vf(3u8, 1.0f32, 2.0f32, 3.0f32, 0.0f32)]
+    let p_into: Vec<u8> = []
+    pack_shader_params_into(pvals, mut p_into)
+    let p_bytes = pack_shader_params_bytes(pvals)
+    assert p_into.len() == p_bytes.len()
+    for i in 0..p_bytes.len() { assert p_into[i] == p_bytes[i] }
+
+    // 2. shader_transpile: unused sample_depth helper does not leak into shader_fs; GLSL ES 3.00 maps fma; comments preserved.
+    let unused_d_src = "fn unused_d(p: vec2f) -> f32 { return sample_depth(p); }\nfn shade(uv: vec2f, px: vec2f) -> vec4f { // fma(a, b, c) select\n  return vec4f(fma(uv.x, 0.5, 0.25) + px.x * 0.0, 0.0, 0.0, 1.0);\n}\n"
+    let ud_id = sm.load_wgsl("pr3a1_unused_d", unused_d_src)?
+    let ud_msl = sm.emit_msl_source(ud_id)?
+    assert !str_contains_2d(ud_msl, "depth2d<float> _depth_tex [[texture(1)]]")
+    let ud_g3 = sm.emit_glsl_es300_source(ud_id)?
+    assert str_contains_2d(ud_g3, "_s_fma(")
+    assert str_contains_2d(ud_g3, "float _s_fma(float a, float b, float c)")
+    let ud_hl = sm.emit_hlsl50_source(ud_id)?
+    assert !str_contains_2d(ud_hl, "vec2 _s_fma(")
+
+    // 3. shader_cpu: exact u32/i32 swizzle, comparison > 2^24, integer swizzle assign, and checked return.
+    let cpu_int_src = "fn shade(uv: vec2f, px: vec2f) -> vec4f {\n  var u: vec2<u32> = vec2<u32>(16777217u, 16777216u);\n  let ctor_ok = u.x > u.y;\n  u.y = 16777217u;\n  let sw: vec2<u32> = u.yx;\n  var r: f32 = 0.0;\n  if (ctor_ok && sw.y > 16777216u) { r = 1.0; }\n  var g: f32 = 1.0;\n  if (sw.y == 16777216u) { g = 0.0; }\n  return vec4f(r + uv.x * 0.0 + px.x * 0.0, g, 0.0, 1.0);\n}\n"
+    let ci_id = sm.load_wgsl("pr3a1_ci", cpu_int_src)?
+    let .Some((empty_sc, empty_p)) = sm.schema_and_vals(ci_id) else { assert false; return }
+    let ci_prog = parse_textured_wgsl(cpu_int_src)?
+    let tmap = TextureSlotMap.new()
+    let ci_fb = Framebuffer.new(2u32, 2u32)
+    let empty_sh: [f32] = []
+    let done = eval_textured_wgsl_to_fb_depth_shadow_checked(
+        ci_prog, empty_sc, empty_p, tmap, fletch_core.TextureId.NONE, fletch_core.TextureId.NONE,
+        empty_sh, 0u32, 0u32, fletch_core.RectF.new(0.0f32, 0.0f32, 2.0f32, 2.0f32),
+        0.0f32, 1.0f32, math.Vec2.ZERO, 0.0f32, mut ci_fb,
+    )
+    assert done
+    let cp = ci_fb.get_pixel(0u32, 0u32)
+    assert cp.r == 255u8 && cp.g == 255u8
+
+    // 4. text_layout NaN/Inf letter_spacing + measure_text_ex overflow safety + ligatures.
+    let nan_ls = TextLayoutOptions { max_width: 100.0f32, align: .Left, direction: .Ltr, line_height_scale: 1.0f32, letter_spacing: 0.0f32 / 0.0f32 }
+    let g_a = GlyphMetrics { codepoint: 65u32, atlas_x: 0u32, atlas_y: 0u32, width: 4u32, height: 8u32, bearing_x: 0, bearing_y: -8, advance: 6.0f32, page: 0u32 }
+    let g_b = GlyphMetrics { codepoint: 66u32, atlas_x: 4u32, atlas_y: 0u32, width: 4u32, height: 8u32, bearing_x: 0, bearing_y: -8, advance: 6.0f32, page: 0u32 }
+    let g_lig = GlyphMetrics { codepoint: 0xFB01u32, atlas_x: 8u32, atlas_y: 0u32, width: 8u32, height: 8u32, bearing_x: 0, bearing_y: -8, advance: 10.0f32, page: 0u32 }
+    let blank_im = gen_image_color(16u32, 8u32, fletch_core.WHITE)
+    let amap: [u32; 128] = [TTF_NO_GLYPH; 128]
+    amap[65u64] = 0u32
+    amap[66u64] = 1u32
+    let atlas = FontAtlas {
+        size_px: 12.0f32, ascent: 8.0f32, descent: -2.0f32, line_gap: 0.0f32, line_height: 10.0f32,
+        glyphs: [g_a, g_b, g_lig], ascii_map: amap, kerning: [],
+        atlas_image: blank_im.clone(), texture: fletch_core.TextureId.NONE,
+        pages: [blank_im], page_textures: [fletch_core.TextureId.NONE],
+    }
+    let lay = layout_text_boxed(atlas, "AB", nan_ls)
+    assert lay.bounds.x.is_finite() && lay.bounds.y.is_finite() && lay.glyphs.len() == 2u64 && lay.glyphs[1u64].x.is_finite()
+    let lrules: [LigatureRule] = [LigatureRule { components: [0u16, 1u16], ligature_glyph: 2u16 }]
+    let lig_lay = layout_text_boxed_with_ligatures(atlas, "AB", TextLayoutOptions.defaults(100.0f32), lrules)
+    assert lig_lay.glyphs.len() == 1u64 && lig_lay.glyphs[0u64].codepoint == 0xFB01u32
+    let big_m = measure_text_ex("hello", 1000000000)
+    assert big_m.x.is_finite() && big_m.y.is_finite() && big_m.x > 0.0f32
+
+    // 5. KTX2 validation: excessive level_count, OOB sgd, invalid KTXorientation axis-0.
+    let bad_lv_px = Vec.filled(4u64, 255u8)
+    let bad_lv_bytes = encode_ktx2_with_orientation(1u32, 1u32, .Rgba8Unorm, [Ktx2MipLevel { width: 1u32, height: 1u32, data: bad_lv_px.clone() }], false)?
+    bad_lv_bytes[40u64] = 4u8
+    let lv_err = try { let _ = parse_ktx2_bytes(bad_lv_bytes)?; false } catch {
+        Ktx2Error.InvalidDimensions => true,
+        Ktx2Error.InvalidMagic | Ktx2Error.UnsupportedFormat | Ktx2Error.UnsupportedSupercompression | Ktx2Error.Truncated | Ktx2Error.OutOfBounds | Ktx2Error.DecompressFailed | Ktx2Error.OutputLimitExceeded => false,
+    }
+    assert lv_err
+
+    let bad_sgd_bytes = encode_ktx2_with_orientation(1u32, 1u32, .Rgba8Unorm, [Ktx2MipLevel { width: 1u32, height: 1u32, data: bad_lv_px.clone() }], false)?
+    bad_sgd_bytes[64u64] = 0xFFu8; bad_sgd_bytes[65u64] = 0x0Fu8
+    bad_sgd_bytes[72u64] = 16u8
+    let sgd_err = try { let _ = parse_ktx2_bytes(bad_sgd_bytes)?; false } catch {
+        Ktx2Error.OutOfBounds => true,
+        Ktx2Error.InvalidMagic | Ktx2Error.UnsupportedFormat | Ktx2Error.UnsupportedSupercompression | Ktx2Error.InvalidDimensions | Ktx2Error.Truncated | Ktx2Error.DecompressFailed | Ktx2Error.OutputLimitExceeded => false,
+    }
+    assert sgd_err
+
+    let bad_ori_bytes = encode_ktx2_with_orientation(1u32, 1u32, .Rgba8Unorm, [Ktx2MipLevel { width: 1u32, height: 1u32, data: bad_lv_px }], true)?
+    let kvd_off = bad_ori_bytes[56u64].to_u64() | (bad_ori_bytes[57u64].to_u64() << 8u64) | (bad_ori_bytes[58u64].to_u64() << 16u64) | (bad_ori_bytes[59u64].to_u64() << 24u64)
+    bad_ori_bytes[kvd_off + 19u64] = 0x78u8
+    let ori_err = try { let _ = parse_ktx2_bytes(bad_ori_bytes)?; false } catch {
+        Ktx2Error.InvalidDimensions => true,
+        Ktx2Error.InvalidMagic | Ktx2Error.UnsupportedFormat | Ktx2Error.UnsupportedSupercompression | Ktx2Error.Truncated | Ktx2Error.OutOfBounds | Ktx2Error.DecompressFailed | Ktx2Error.OutputLimitExceeded => false,
+    }
+    assert ori_err
+
+    // 6. PostFX HDR CasSharpen: sharpens bright highlight > 1.0 (WGSL + CPU).
+    let cas_wg = postfx_wgsl_source(.CasSharpen)
+    assert str_contains_2d(cas_wg, "let ceiling = max(1.0")
+    let hdr_img = gen_image_color(5u32, 5u32, fletch_core.WHITE)
+    let hdr_tid = tmap.insert_hdr(5u32, 5u32)
+    let hdr_buf: Vec<f32> = Vec.filled(5u64 * 5u64 * 4u64, 2.0f32)
+    let c_idx = (2u64 * 5u64 + 2u64) * 4u64
+    hdr_buf[c_idx] = 4.0f32; hdr_buf[c_idx + 1u64] = 4.0f32; hdr_buf[c_idx + 2u64] = 4.0f32
+    assert tmap.update_hdr(hdr_tid, hdr_buf, hdr_img)
+    let cas_fb = Framebuffer.new_hdr(5u32, 5u32)
+    apply_postfx_cpu_depth(mut cas_fb, tmap, hdr_tid, fletch_core.TextureId.NONE, fletch_core.RectF.new(0.0f32, 0.0f32, 5.0f32, 5.0f32), PostFxPass.cas_sharpen(1.0f32), 0.0f32)
+    let cas_mid = cas_fb.hdr_pixels[c_idx]
+    assert cas_mid > 4.01f32
+
+    // 7. Textures sRGB mipmaps avoid gamma darkening + update_rec clears HDR; Framebuffer safety; Particle2D exp drag.
+    let chk = gen_image_checked(2u32, 2u32, 1u32, 1u32, fletch_core.Rgba.rgb(255u8, 255u8, 255u8), fletch_core.Rgba.rgb(0u8, 0u8, 0u8))
+    let m_lin = gen_image_mipmaps_ex(chk, false)
+    let m_srgb = gen_image_mipmaps_ex(chk, true)
+    assert m_lin[0u64].pixels[0u64] >= 127u8 && m_lin[0u64].pixels[0u64] <= 129u8
+    assert m_srgb[0u64].pixels[0u64] >= 180u8
+    assert tmap.update_rec(hdr_tid, fletch_core.Rect { x: 0, y: 0, w: 1, h: 1 }, [255u8, 0u8, 0u8, 255u8])
+    assert tmap.slots[hdr_tid.id.to_u64()].hdr_pixels.len() == 0u64
+
+    let safe_fb = Framebuffer.new(8u32, 8u32)
+    assert safe_fb.get_pixel(99u32, 99u32) == fletch_core.BLANK
+    safe_fb.draw_circle_filled(0x7FFFFFFF, 0x7FFFFFFF, 5, fletch_core.RED)
+
+    let pcfg = Emitter2DConfig {
+        origin: math.Vec2.ZERO,
+        gravity: math.Vec2.ZERO,
+        speed_min: 100.0f32,
+        speed_max: 100.0f32,
+        angle_min: 0.0f32,
+        angle_max: 0.0f32,
+        life_min: 5.0f32,
+        life_max: 5.0f32,
+        size_start: 4.0f32,
+        size_end: 4.0f32,
+        color_start: fletch_core.WHITE,
+        color_end: fletch_core.WHITE,
+        drag: 2.0f32,
+    }
+    let e1 = ParticleEmitter2D.with_capacity(2u64, 11u64, pcfg)
+    let e2 = ParticleEmitter2D.with_capacity(2u64, 11u64, pcfg)
+    let _ = e1.emit_burst(1u32)
+    let _ = e2.emit_burst(1u32)
+    e1.update(0.2f32)
+    for _i in 0..4u32 { e2.update(0.05f32) }
+    assert std.f32.abs(e1.particles[0u64].vel.x - e2.particles[0u64].vel.x) < 1e-3f32
+}
