@@ -1087,7 +1087,7 @@ fn bloom_tap(uv: vec2f, thr: f32) -> vec3f {
       let h = sample_clamped(in.uv + vec2f(0.0, ty)).rgb;
       let mn = min(min(b, d), min(e, min(f, h)));
       let mx = max(max(b, d), max(e, max(f, h)));
-      let head = max(vec3f(1.0) - mx, vec3f(0.0));
+      let head = max(vec3f(max(1.0, max(mx.r, max(mx.g, mx.b)) * 1.05)) - mx, vec3f(0.0));
       let amp = sqrt(clamp(min(mn, head) / max(mx, vec3f(0.0001)), vec3f(0.0), vec3f(1.0)));
       let peak = -1.0 / mix(8.0, 5.0, clamp(pfx.p.x, 0.0, 1.0));
       let w = amp * peak;

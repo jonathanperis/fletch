@@ -1056,6 +1056,11 @@ priv fn tsw_eval_bin(op: str, a: shader.V, b: shader.V) -> shader.V {
     out
 }
 
+@overflow(wrap)
+priv fn tsw_neg_u32(x: u32) -> u32 {
+    0u32 - x
+}
+
 priv fn tsw_eval_expr(
     prog: TexShaderProg,
     mut vm: TswVm,
@@ -1121,9 +1126,15 @@ priv fn tsw_eval_expr(
         let op = prog.names[e.a.to_u64()]
         let v = tsw_eval_expr(prog, mut vm, local_base, e.b, frame, schema, params, textures, tex, depth_tex, shadow_map, shadow_w, shadow_h)
         if op == "-" {
-            let out = shader.vf(v.n, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
-            for i in 0..v.n { out.set_f(i, -v.as_f(i)) }
-            res = out
+            if v.k == shader.K_I || v.k == shader.K_U {
+                let out = shader.vint(v.k, v.n, 0u32, 0u32, 0u32, 0u32)
+                for i in 0..v.n { out.set_u(i, tsw_neg_u32(v.u(i))) }
+                res = out
+            } else {
+                let out = shader.vf(v.n, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+                for i in 0..v.n { out.set_f(i, -v.as_f(i)) }
+                res = out
+            }
         } else if op == "!" {
             let out = shader.vint(shader.K_B, v.n, 0u32, 0u32, 0u32, 0u32)
             for i in 0..v.n { out.set_u(i, if tsw_truthy(v, i) { 0u32 } else { 1u32 }) }
@@ -1371,6 +1382,8 @@ priv fn eval_textured_wgsl_impl(
     let entry = prog.funcs[prog.entry_idx.to_u64()]
     let p0_name = if entry.params.len() > 0u64 { entry.params[0u64] } else { "uv" }
     let p1_name = if entry.params.len() > 1u64 { entry.params[1u64] } else { "px" }
+    vm.locals.push(TswLocal { name: p0_name.clone(), val: shader.vf(2u8, 0.0f32, 0.0f32, 0.0f32, 0.0f32) })
+    vm.locals.push(TswLocal { name: p1_name.clone(), val: shader.vf(2u8, 0.0f32, 0.0f32, 0.0f32, 0.0f32) })
     let min_x = std.num.max(std.f32.floor(dst.x).to_i32(), 0)
     let min_y = std.num.max(std.f32.floor(dst.y).to_i32(), 0)
     let max_x = std.num.min(std.f32.ceil(dst.x + dst.w).to_i32(), fb.width.to_i32())
@@ -1402,15 +1415,17 @@ priv fn eval_textured_wgsl_impl(
             vm.loop_iters = 0u64
             vm.depth = 0u64
             vm.ret_val = shader.vzero()
-            vm.locals.clear()
+            while vm.locals.len() > 2u64 {
+                try { let _ = vm.locals.pop()? } catch { std.NotFound => break }
+            }
             vm.quad = TswQuadCtx {
                 uv_x: qu, uv_y: qv, w: dst.w, h: dst.h,
                 a_u: au, a_v: av,
                 tint_r: tint[0u64], tint_g: tint[1u64], tint_b: tint[2u64], tint_a: tint[3u64],
                 aux0: aux[0u64], aux1: aux[1u64], aux2: aux[2u64], aux3: aux[3u64],
             }
-            vm.locals.push(TswLocal { name: p0_name.clone(), val: shader.vf(2u8, u, v, 0.0f32, 0.0f32) })
-            vm.locals.push(TswLocal { name: p1_name.clone(), val: shader.vf(2u8, px, py, 0.0f32, 0.0f32) })
+            vm.locals[0u64].val = shader.vf(2u8, u, v, 0.0f32, 0.0f32)
+            vm.locals[1u64].val = shader.vf(2u8, px, py, 0.0f32, 0.0f32)
             let _ = tsw_exec_stmt(prog, mut vm, 0u64, entry.body, frame, schema, params, textures, tex, depth_tex, shadow_map, shadow_w, shadow_h)
             total_steps = total_steps + vm.steps
             let c = vm.ret_val
@@ -1561,6 +1576,7 @@ pub fn eval_shader_quad_wgsl_to_fb(
 }
 
 /// Evaluates `prog` across `dst` with color (`sample_tex`), depth (`sample_depth`), and shadow (`sample_shadow`) inputs.
+/// Discards step-budget completion status; use `eval_textured_wgsl_to_fb_depth_shadow_checked` when truncation matters.
 pub fn eval_textured_wgsl_to_fb_depth_shadow(
     prog: TexShaderProg,
     schema: shader.Schema,
@@ -1584,6 +1600,7 @@ pub fn eval_textured_wgsl_to_fb_depth_shadow(
 }
 
 /// Evaluates `prog` across `dst` with both color (`sample_tex`) and depth (`sample_depth`) inputs.
+/// Discards step-budget completion status; use `eval_textured_wgsl_to_fb_depth_shadow_checked` when truncation matters.
 pub fn eval_textured_wgsl_to_fb_depth(
     prog: TexShaderProg,
     schema: shader.Schema,

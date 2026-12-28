@@ -1041,7 +1041,7 @@ void main() {
     vec3 h = sampleClamped(v_uv + vec2(0.0, ty)).rgb;
     vec3 mn = min(min(b, d), min(e, min(f, h)));
     vec3 mx = max(max(b, d), max(e, max(f, h)));
-    vec3 head = max(vec3(1.0) - mx, vec3(0.0));
+    vec3 head = max(vec3(max(1.0, max(mx.r, max(mx.g, mx.b)) * 1.05)) - mx, vec3(0.0));
     vec3 amp = sqrt(clamp(min(mn, head) / max(mx, vec3(0.0001)), 0.0, 1.0));
     float peak = -1.0 / mix(8.0, 5.0, clamp(u_p.x, 0.0, 1.0));
     vec3 w = amp * peak;
