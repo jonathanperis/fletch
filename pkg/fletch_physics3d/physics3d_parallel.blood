@@ -113,6 +113,28 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
 
     if n_j > 0u64 {
         apply_all_joint_angular_damping(job.joints, mut job.bodies, dt64)
+        for ji in 0..n_j {
+            let jnt: view Joint3D = job.joints[ji]
+            let ga = if jnt.body_a.is_none() { 0u32 } else { jnt.body_a.gen }
+            let gb = jnt.body_b.gen
+            let ext: view JointExtState3D = job.joint_ext[ji]
+            if !ext.initialized || ext.body_a_gen != ga || ext.body_b_gen != gb {
+                job.joint_states[ji] = empty_joint_solver_state_3d()
+                job.joint_ext[ji] = JointExtState3D {
+                    lin_x: 0.0, lin_y: 0.0, lin_z: 0.0,
+                    ang_x: 0.0, ang_y: 0.0, ang_z: 0.0,
+                    j_swing: 0.0, j_twist: 0.0, j_servo: 0.0,
+                    last_force: 0.0f32, last_torque: 0.0f32,
+                    body_a_gen: ga, body_b_gen: gb, initialized: true,
+                    d6_jl0: 0.0, d6_jl1: 0.0, d6_jl2: 0.0,
+                    d6_ja0: 0.0, d6_ja1: 0.0, d6_ja2: 0.0,
+                }
+            } else {
+                let st = job.joint_states[ji]
+                let nst = warm_start_single_joint_3d(jnt, mut st, mut job.joint_ext[ji], mut job.bodies)
+                job.joint_states[ji] = nst
+            }
+        }
     }
     let any_lin_lock = false
     for col in 0..PHYSICS3D_COLOR_COUNT {
@@ -258,12 +280,6 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
         job.prep_tgs.col_count[col] = (dst - dst0).to_u32()
     }
 
-    for ji in 0..n_j {
-        job.joint_states[ji] = empty_joint_solver_state_3d()
-        reset_joint_ext_step_3d(mut job.joint_ext[ji])
-        job.joint_ext[ji].initialized = true
-    }
-
     let (vel_bias, vel_ms, vel_is, vel_max_push): (f32, f32, f32, f32) = if n_j > 0u64 {
         let om = 6.2831853f32 * 10.0f32
         let a1 = 2.0f32 + h * om
@@ -370,7 +386,9 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
 
     if n > 0u64 {
         apply_sphere_rolling_resistance(
-            job.bodies, job.body_inv_i, job.prep_tgs.ia, job.prep_tgs.ib, job.prep_tgs.sep, job.prep_tgs.mu, job.prep_tgs.jn,
+            job.bodies, job.body_inv_i, job.prep_tgs.ia, job.prep_tgs.ib,
+            job.prep_tgs.nx, job.prep_tgs.ny, job.prep_tgs.nz,
+            job.prep_tgs.sep, job.prep_tgs.mu, job.prep_tgs.jn,
             job.prep_tgs.col_start, job.prep_tgs.col_count, mut job.b_wx, mut job.b_wy, mut job.b_wz,
         )
     }
@@ -386,31 +404,33 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
         }
     }
 
-    job.out_jn.clear(); job.out_jt1.clear(); job.out_jt2.clear(); job.out_rest.clear()
-    job.out_jtx_w.clear(); job.out_jty_w.clear(); job.out_jtz_w.clear()
-    job.out_lbx.clear(); job.out_lby.clear(); job.out_lbz.clear()
-    for _ci in 0..n {
-        job.out_jn.push(0.0f32); job.out_jt1.push(0.0f32); job.out_jt2.push(0.0f32); job.out_rest.push(0.0f32)
-        job.out_jtx_w.push(0.0f32); job.out_jty_w.push(0.0f32); job.out_jtz_w.push(0.0f32)
-        job.out_lbx.push(0.0f32); job.out_lby.push(0.0f32); job.out_lbz.push(0.0f32)
-    }
-    for col in 0..PHYSICS3D_COLOR_COUNT {
-        let start = job.prep_tgs.col_start[col].to_u64()
-        let cnt = job.prep_tgs.col_count[col].to_u64()
-        for pi in start..(start + cnt) {
-            let ci = job.prep_tgs.orig_ci[pi].to_u64()
-            if ci < n {
-                let jn_v = job.prep_tgs.jn[pi]
-                let jt1_v = job.prep_tgs.jt1[pi]
-                let jt2_v = job.prep_tgs.jt2[pi]
-                job.out_jn[ci] = jn_v; job.out_jt1[ci] = jt1_v; job.out_jt2[ci] = jt2_v
-                job.out_rest[ci] = job.prep_tgs.rest_bias[pi]
-                job.out_jtx_w[ci] = job.prep_tgs.t1x[pi] * jt1_v + job.prep_tgs.t2x[pi] * jt2_v
-                job.out_jty_w[ci] = job.prep_tgs.t1y[pi] * jt1_v + job.prep_tgs.t2y[pi] * jt2_v
-                job.out_jtz_w[ci] = job.prep_tgs.t1z[pi] * jt1_v + job.prep_tgs.t2z[pi] * jt2_v
-                job.out_lbx[ci] = job.prep_tgs.local_bx[pi]
-                job.out_lby[ci] = job.prep_tgs.local_by[pi]
-                job.out_lbz[ci] = job.prep_tgs.local_bz[pi]
+    if n_j == 0u64 {
+        job.out_jn.clear(); job.out_jt1.clear(); job.out_jt2.clear(); job.out_rest.clear()
+        job.out_jtx_w.clear(); job.out_jty_w.clear(); job.out_jtz_w.clear()
+        job.out_lbx.clear(); job.out_lby.clear(); job.out_lbz.clear()
+        for _ci in 0..n {
+            job.out_jn.push(0.0f32); job.out_jt1.push(0.0f32); job.out_jt2.push(0.0f32); job.out_rest.push(0.0f32)
+            job.out_jtx_w.push(0.0f32); job.out_jty_w.push(0.0f32); job.out_jtz_w.push(0.0f32)
+            job.out_lbx.push(0.0f32); job.out_lby.push(0.0f32); job.out_lbz.push(0.0f32)
+        }
+        for col in 0..PHYSICS3D_COLOR_COUNT {
+            let start = job.prep_tgs.col_start[col].to_u64()
+            let cnt = job.prep_tgs.col_count[col].to_u64()
+            for pi in start..(start + cnt) {
+                let ci = job.prep_tgs.orig_ci[pi].to_u64()
+                if ci < n {
+                    let jn_v = job.prep_tgs.jn[pi]
+                    let jt1_v = job.prep_tgs.jt1[pi]
+                    let jt2_v = job.prep_tgs.jt2[pi]
+                    job.out_jn[ci] = jn_v; job.out_jt1[ci] = jt1_v; job.out_jt2[ci] = jt2_v
+                    job.out_rest[ci] = job.prep_tgs.rest_bias[pi]
+                    job.out_jtx_w[ci] = job.prep_tgs.t1x[pi] * jt1_v + job.prep_tgs.t2x[pi] * jt2_v
+                    job.out_jty_w[ci] = job.prep_tgs.t1y[pi] * jt1_v + job.prep_tgs.t2y[pi] * jt2_v
+                    job.out_jtz_w[ci] = job.prep_tgs.t1z[pi] * jt1_v + job.prep_tgs.t2z[pi] * jt2_v
+                    job.out_lbx[ci] = job.prep_tgs.local_bx[pi]
+                    job.out_lby[ci] = job.prep_tgs.local_by[pi]
+                    job.out_lbz[ci] = job.prep_tgs.local_bz[pi]
+                }
             }
         }
     }
@@ -506,7 +526,7 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
     }
 
     // Integrate only dynamic bodies owned by this island so static/kinematic mirrors stay frozen.
-    let safe_dt = std.f32.clamp(dt, 0.0f32, 0.25f32)
+    let safe_dt = std.f32.clamp(dt, 0.0f32, 0.05f32)
     for i in 0..b_len {
         if i >= job.is_dyn_member.len() || !job.is_dyn_member[i] || !job.bodies[i].alive || job.bodies[i].is_sleeping { continue }
         let v = apply_axis_lock_v3(safe_v3(job.bodies[i].vel, math.Vec3.ZERO), job.bodies[i].lock_lin_axes)
@@ -620,6 +640,35 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
                 if nv.is_finite() && nw.is_finite() {
                     job.bodies[i].vel = nv
                     job.bodies[i].ang_vel = nw
+                }
+            }
+        }
+        // Persist post-relaxation impulses so Baumgarte recovery velocity does not contaminate next frame's warm start.
+        job.out_jn.clear(); job.out_jt1.clear(); job.out_jt2.clear(); job.out_rest.clear()
+        job.out_jtx_w.clear(); job.out_jty_w.clear(); job.out_jtz_w.clear()
+        job.out_lbx.clear(); job.out_lby.clear(); job.out_lbz.clear()
+        for _ci in 0..n {
+            job.out_jn.push(0.0f32); job.out_jt1.push(0.0f32); job.out_jt2.push(0.0f32); job.out_rest.push(0.0f32)
+            job.out_jtx_w.push(0.0f32); job.out_jty_w.push(0.0f32); job.out_jtz_w.push(0.0f32)
+            job.out_lbx.push(0.0f32); job.out_lby.push(0.0f32); job.out_lbz.push(0.0f32)
+        }
+        for col in 0..PHYSICS3D_COLOR_COUNT {
+            let start = job.prep_tgs.col_start[col].to_u64()
+            let cnt = job.prep_tgs.col_count[col].to_u64()
+            for pi in start..(start + cnt) {
+                let ci = job.prep_tgs.orig_ci[pi].to_u64()
+                if ci < n {
+                    let jn_v = job.prep_tgs.jn[pi]
+                    let jt1_v = job.prep_tgs.jt1[pi]
+                    let jt2_v = job.prep_tgs.jt2[pi]
+                    job.out_jn[ci] = jn_v; job.out_jt1[ci] = jt1_v; job.out_jt2[ci] = jt2_v
+                    job.out_rest[ci] = job.prep_tgs.rest_bias[pi]
+                    job.out_jtx_w[ci] = job.prep_tgs.t1x[pi] * jt1_v + job.prep_tgs.t2x[pi] * jt2_v
+                    job.out_jty_w[ci] = job.prep_tgs.t1y[pi] * jt1_v + job.prep_tgs.t2y[pi] * jt2_v
+                    job.out_jtz_w[ci] = job.prep_tgs.t1z[pi] * jt1_v + job.prep_tgs.t2z[pi] * jt2_v
+                    job.out_lbx[ci] = job.prep_tgs.local_bx[pi]
+                    job.out_lby[ci] = job.prep_tgs.local_by[pi]
+                    job.out_lbz[ci] = job.prep_tgs.local_bz[pi]
                 }
             }
         }
@@ -834,7 +883,11 @@ priv fn prepare_island_jobs(mut w: PhysicsWorld3D, out_n: u64, dt: f32, iteratio
                 if a_dyn { w.island_in_job[ia] = true }
                 Body3DId { id: la, gen: w.bodies[ia].gen }
             }
-            let pair_key = (c.body_a.id.to_u64() << 32u64) | c.body_b.id.to_u64()
+            let pair_key = if c.body_a.is_none() {
+                ((0x80000000u64 | c.body_a.id.to_u64()) << 32u64) | c.body_b.id.to_u64()
+            } else {
+                (c.body_a.id.to_u64() << 32u64) | c.body_b.id.to_u64()
+            }
             let ga = c.body_a.gen
             let gb = c.body_b.gen
             let rb = c.point.sub(w.bodies[ib].pos)
@@ -925,7 +978,7 @@ priv fn commit_island_jobs(mut w: PhysicsWorld3D, job_n: u64, dt: f32) {
         }
     }
     // Integrate all awake kinematic bodies and free-falling dynamic bodies not belonging to any island job.
-    let safe_dt = std.f32.clamp(dt, 0.0f32, 0.25f32)
+    let safe_dt = std.f32.clamp(dt, 0.0f32, 0.05f32)
     for wi in 0..b_len {
         if !w.bodies[wi].alive || w.bodies[wi].is_sleeping { continue }
         let is_kin = w.bodies[wi].kind == .Kinematic
@@ -988,7 +1041,7 @@ priv fn step_islands_fallback_solve(mut w: PhysicsWorld3D, out_n: u64, dt: f32, 
         physics3d_integrate_pos(mut w.bodies, dt)
         if with_j { physics3d_relax_colored_tgs(mut w, dt) }
     } else if w.live_joints > 0u32 && has_active_dynamic_joint(w) {
-        physics3d_solve_coupled(mut w.bodies, w.joints, mut w.joint_states, mut w.joint_ext_states, w.contacts_buf, out_n, dt, iterations, 0.15f32, 0.65f32, mut w.solver_states, mut w.body_counts)
+        physics3d_solve_coupled(mut w.bodies, w.joints, mut w.joint_states, mut w.joint_ext_states, w.contacts_buf, out_n, dt, iterations, 0.15f32, 0.65f32, mut w.solver_states, mut w.body_counts, false, [])
         check_and_break_joints(mut w)
     } else {
         physics3d_solve_contacts(mut w.bodies, w.contacts_buf, out_n, iterations, 0.15f32, 0.65f32, mut w.solver_states, mut w.body_counts)
