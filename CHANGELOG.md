@@ -2,6 +2,77 @@
 
 All notable changes to **Fletch** are documented in this file.
 
+## [0.1.0-beta.12] - 2026-12-27
+
+Modularizes the former monolithic `pkg/fletch` (`122,700` LOC / `2,852` `pub` symbols) into an **acyclic 8-package pure-Blood DAG** (`caps: []`, `test_caps: []`, zero FFI, zero cross-namespace declarations, zero `needs { std.* }`), slimming `pkg/fletch` down to a `1,872`-LOC thin umbrella/integration package (`Headless.Software`, `debug_draw_2d`, `synergy_bridge`). Physics feature expansion remained strictly frozen throughout this release.
+
+### 8-Package Pure-Blood DAG
+
+| Package | Files | Lib LOC | Test LOC | `pub` Symbols | Direct Tests (Properties) | Direct Dependencies |
+|---|---:|---:|---:|---:|---:|---|
+| `pkg/fletch_core` | 12 | 6,014 | 822 | 587 | 25 (9) | `math`, `color`, `image` |
+| `pkg/fletch_audio` | 8 | 7,656 | 850 | 214 | 18 (7) | `math`, `flac` |
+| `pkg/fletch_physics2d` | 8 | 15,522 | 1,746 | 369 | 23 (5) | `fletch_core`, `math` |
+| `pkg/fletch_2d` | 21 | 17,561 | 1,009 | 521 | 16 (10) | `fletch_core`, `math`, `color`, `image`, `shader`, `noise` |
+| `pkg/fletch_ui` | 3 | 3,556 | 68 | 76 | 2 (1) | `fletch_core`, `fletch_2d`, `math` |
+| `pkg/fletch_3d` | 16 | 21,354 | 1,909 | 526 | 33 (20) | `fletch_core`, `fletch_2d`, `math`, `color`, `image`, `shader`, `materials` |
+| `pkg/fletch_physics3d` | 13 | 31,224 | 3,790 | 509 | 44 (11) | `fletch_core`, `fletch_3d`, `math` |
+| `pkg/fletch` *(umbrella)* | 4 | 1,872 | 8,887 | 83 | 71 (4) | all 7 above + `math`, `color`, `image`, `materials` |
+
+### Install
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+# Pick only the pure packages you need (or just pkg/fletch as umbrella):
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.12 --path pkg/fletch_audio
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.12 --path pkg/fletch_physics2d
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.12 --path pkg/fletch
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.12 --path pkg/fletch_web   # zero --allow-ffi
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.12 --path pkg/fletch_mac --allow-ffi
+# On external native deps, add allow_callbacks: ["fletch_<os>_audio_pull_cb"] in package.blood.
+blood pkg lock && blood pkg fetch
+```
+
+### Breaking Changes — Namespace & Free-Function Migration Guide
+
+Blood `0.0.22` forbids external packages from declaring public items or companion methods inside another package's namespace. Every moved symbol now lives under its owning package namespace, and cross-package helpers on foreign types became free functions:
+
+| Former (`v0.1.0-beta.11`) | New (`v0.1.0-beta.12`) |
+|---|---|
+| `fletch.{Rgba, Rect, RectF, Camera2D, TextureId, RenderTextureId, ShaderId, Input, Time, WindowControl, ReplayFrame, Headless.Replay, TransformGraph3D, TileMap2D, GridAStar, SpatialGrid2D, SurfacePropId, ColliderMotion, DepthTest3D, CullMode3D, RenderState3D}` | `fletch_core.*` |
+| `fletch.{Mixer, SoundSlotMap, OggStream, MusicStream, Audio, AudioControl, Headless.Audio, audio_*}` | `fletch_audio.*` |
+| `fletch.{DynamicBvh2D, QuadBvh2D, CollisionWorld2D, PhysicsWorld2D, PhysicsSnapshot2D, CharacterState2D, QueryFilter2D, physics2d_*}` | `fletch_physics2d.*` |
+| `fletch.{Draw, Framebuffer, RenderTextureSlot, RenderTextureSlotMap, Batcher, TextureSlotMap, ShaderSlotMap, PostFxPass, PostFxKind, Path2D, SpriteAnimator, FlowField2D, ParticleEmitter2D, Trail2D, fb_*, glyph_*, path2d_*}` | `fletch_2d.*` |
+| `fletch.{UiContext, UiStyle, UiTextboxState, UiMultilineState, UiColorPickerState, ui_*}` | `fletch_ui.*` |
+| `fletch.{Draw3D, Camera3D, Mesh3D, Model3D, LightRig, Material3D, Skybox3D, Bvh3D, Frustum3D, TerrainField, TerrainContact3D, LodGroup3D, DecalPool3D, NavMesh3D, ParticleEmitter3D, RibbonTrail3D, Shader3DSlotMap, skin_mesh_into, eval_pbr_ggx_fog_batch}` | `fletch_3d.*` |
+| `fletch.{QuadBvh3D, ConvexHull3D, CollisionWorld3D, PhysicsWorld3D, PhysicsSnapshot3D, CharacterState3D, Ragdoll3D, Cloth3D, Capsule3D, QueryFilter3D, physics3d_*, cloth_*, gjk3d_*}` | `fletch_physics3d.*` |
+| `fletch.Collision3D` / `fletch.Collision3D.Control` / `fletch.Collision3D.World` | `fletch_physics3d.Collision3D` / `fletch_physics3d.Collision3D.Control` / `fletch_physics3d.Collision3D.World` |
+| `tilemap.draw(...)` | `fletch_2d.draw_tilemap(map, ...)` |
+| `cw2d.debug_draw(...)` / `pw2d.debug_draw(...)` | `fletch.debug_draw_collision2d(...)` / `fletch.debug_draw_physics2d(...)` *(pure `collect_debug_draw_into(..., mut out: Vec<DebugDrawCmd2D>)` in `fletch_physics2d`)* |
+| `fb.rasterize_triangle_3d(...)` / `fb.rasterize_batch_3d*(...)` / `fb.rasterize_mesh_3d_custom*(...)` / `fb.draw_skybox(...)` | `fletch_3d.rasterize_triangle_3d(mut fb, ...)` / `fletch_3d.rasterize_batch_3d*(mut fb, ...)` / `fletch_3d.rasterize_mesh_3d_custom*(mut fb, ...)` / `fletch_3d.draw_skybox(mut fb, ...)` |
+| `terrain.collide_capsule(cap, skin)` / `terrain.collide_sphere(center, r)` | `fletch_physics3d.terrain_collide_capsule(terrain, cap, skin)` / `fletch_physics3d.terrain_collide_sphere(terrain, center, r)` |
+| `em3d.update_in_world(...)` | `fletch_physics3d.update_particles_3d_in_world(mut em3d, ...)` |
+| `NavMesh3D.from_collision_terrain(...)` | `fletch_physics3d.navmesh3d_from_collision_terrain(...)` |
+| `em2d.update_in_world(...)` | `fletch.update_particles_2d_in_world(mut em2d, ...)` |
+| `fletch.Headless.Software` / `fletch.Headless.Control` | `fletch.Headless.Software` / `fletch.Headless.Control` *(unchanged)* |
+
+### Verification
+
+- **Strict `--prove`:** **`92/92`** kernels across all namespaces in `.github/workflows/ci.yml` (`0 checked`, 1-to-1 synced with `site/src/data/fletch.ts`).
+- **Workspace tests & lint:** `blood check` (`ok: check`), `blood lint pkg/ examples/` (`ok: 0 lint findings`), `blood test --skip-tag display` **`323/323` passed** (`71` skipped, `0` failed, `0` refused), `blood test --seeds 0:64 -k property:` **`69/69` passed**.
+- **Lavapipe ASan+LSan:** `fletch_linux` **`26/26`**, `fletch_android` **`12/12`**, `nebula_drift` **`1/1`**, `terra_bot` **`1/1`** (`0` leaks).
+- **Determinism & shared shims:** `hello_frame.main` **`fnv1a=14484642444526898942`**, `terra_bot_linux.main --dev` ok, `./scripts/sync_shims.sh --check` **`9/9`** mirrors match.
+- **External `.Git` `caps: []` consumers (`BLOOD_PKG_ALLOW_LOCAL=1`):**
+  - `audio_only` (`fletch_audio`): locked ONLY `flac`, `fletch_audio`, `math` (`ok: load`, `ok: check`, `1/1` passed).
+  - `physics2d_only` (`fletch_physics2d`): locked ONLY `color`, `fletch_core`, `fletch_physics2d`, `image`, `math` (`ok: load`, `ok: check`, `1/1` passed).
+  - `pure_2d_ui` (`fletch_core` + `fletch_2d` + `fletch_ui`): locked ONLY `color`, `fletch_2d`, `fletch_core`, `fletch_ui`, `image`, `math`, `noise`, `shader` (`ok: load`, `ok: check`).
+  - `umbrella_all` (`fletch`): locked all 15 workspace + stdlib deps (`ok: load`, `ok: check`, zero `.Scheduler` or cross-namespace errors).
+- **Wasm32 `--release --opt z` (`clang 18` / `lld 18`, `4/4` `verify.mjs` `ok`, all `0` imports — every binary shrank vs `beta.11`):**
+  - `collision_arena_web.wasm`: **`910,401 B`** (`-108 B`, SHA-256 `ce04cd1ac08493c1157f883650d928b0129ac30d9229a3df22b56aadbfb26483`)
+  - `fletch_web.wasm`: **`1,356,341 B`** (`-6,316 B`, SHA-256 `a902cdc4fc07fbe2be7bf8425278f124510477ca324d98d8e0d4b151a99aef33`)
+  - `nebula_drift_web.wasm`: **`298,757 B`** (`-354 B`, SHA-256 `6c20a60e8695ee928a34ed72058aa00e3515d516b0427b59e3da5eeb6a479bb4`)
+  - `terra_bot_web.wasm`: **`761,170 B`** (`-185 B`, SHA-256 `de9f4c156f9700de3933263d3bc4cce0478fca99fe5a7be3611b6ce7498819e7`)
+
 ## [0.1.0-beta.11] - 2026-12-27
 
 Ships the narrowed **M92 Feather GPU, Shared Shims & Low-Latency Audio** release plus full **Adversarial Review #27** remediation ([docs/ADVERSARIAL-REVIEW-M92.md](docs/ADVERSARIAL-REVIEW-M92.md), 4 axes / `2` P0, `10` P1, `17` P2, `17` P3 audited and fixed or explicitly documented): canonical C/Obj-C cores under `c_shared/` (`9/9` synced mirrors enforced in CI via `scripts/sync_shims.sh --check`), Vulkan 3-frame-in-flight command ring + linear staging arena, zero-mutex 2D staging rings on Linux/Android/Windows, Metal 2D `activeEnc` coalescing + 3-slot async texture staging blits + iOS `FletchEpoch` mesh ring, true streaming `OggStream` (`32 KiB` fixed PCM buffer), priority voice stealing, lock-free SPSC pull-thread audio with hot-plug recovery across all 5 native OS shims, lower-latency Web `AudioWorklet` (`1024`-frame low-water), and **`92/92` statically proved kernels (`0 checked`)**.

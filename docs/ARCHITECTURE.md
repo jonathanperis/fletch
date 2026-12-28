@@ -37,59 +37,14 @@ Blood `0.0.22` already ships production-quality pure-Blood building blocks:
 
 ```text
 pkg/
-  fletch/          # pure Blood, caps: [], zero FFI
-    core.blood     # Rgba, Rect/RectF, Camera2D, TextureId/RenderTextureId/ShaderId, Blend/Filter/Wrap, Gamepad, Input/Time/Draw
-    batch.blood    # zero-alloc @repr(C) 20-byte Vertex2D & index/DrawCmd batcher
-    shapes.blood   # Immediate-mode 2D primitives, gradients, ellipses & collision helpers
-    text.blood     # embedded 8x8 ASCII bitmap font
-    textures.blood # generational TextureSlotMap, in-place updates, filter/wrap, NPatch, pkg/noise generators
-    shader_bridge.blood # pkg/shader WGSL -> CPU interpreter, MSL 3.x & GLSL 450/HLSL 5.0 uniform packing bridge
-    shader_cpu.blood # bounded WGSL sample_tex(uv) CPU evaluator matching WGSL_ENTRY UV semantics
-    shader_transpile.blood # pure-Blood WGSL/MSL -> GLSL 450 & HLSL SM 5.0 transpiler (caps: [])
-    postfx.blood     # 7 built-in PostFxKind WGSL presets + CPU evaluators
-    camera.blood     # rcamera-style CameraMode (Free/Orbital/FirstPerson/ThirdPerson) with gimbal clamp
-    gestures.blood   # pure-Blood multi-touch GestureDetector (Tap/DoubleTap/Hold/Drag/Swipe/Pinch)
-    ttf.blood        # pure-Blood TTF parser + strict UTF-8 + multi-page/SDF atlas + FontStack fallback
-    text_layout.blood # OpenType GSUB/GPOS parsers, ligatures, combining marks, bidi reorder, wrap/align/justify
-    qoa.blood        # pure-Blood QOA encoder & zero-alloc streaming frame decoder
-    ogg_vorbis.blood # pure-Blood Ogg Vorbis I streaming decoder (Floor 1, Residue 0/1/2, FFT IMDCT)
-    mp3_tables.blood # ISO/IEC 11172-3 & 13818-3 numeric tables for pure-Blood MP3 decoding
-    mp3.blood        # pure-Blood MPEG-1/2/2.5 Layer III decoder with bit reservoir & ID3 skipping
-    spatial_audio.blood # pure-Blood 3D attenuation, equal-power pan, Doppler, and occlusion LPF math
-    sfx.blood        # deterministic 8-preset arcade SFX synthesizer (ADSR, sweep, vibrato, noise)
-    audio.blood      # SoundSlotMap, WAV/QOA/FLAC/Ogg/MP3 decode, MusicStream, 3D spatial voices, zero-alloc master DSP (incl. Reverb/Chorus/SoftClip)
-    render3d.blood   # Camera3D, 4-light LightRig, Material3D (pkg/materials), PbrMaterialMaps, shadows, IBL skybox, instancing, Draw3D
-    frustum.blood    # ZO [0,1] Gribb-Hartmann Frustum3D, Plane3D, AABB/sphere culling, draw_model_culled helper
-    bvh.blood        # flat iterative Bvh3D raycast acceleration, transformed raycasts, AABB queries (zero-alloc)
-    particles.blood  # fixed-capacity swap-remove ParticleEmitter2D/3D with deterministic PRNG (zero-alloc)
-    replay.blood     # binary FRPL InputReplay, InputRecorder, and Headless.Replay deterministic layer
-    ui.blood         # zero-global immediate-mode UI (panel, button, checkbox, slider, stepper, textbox, scroll)
-    tween.blood      # 27 easing curves, typed tweens, sub-stepped springs, Bezier & Catmull-Rom splines
-    spatial.blood    # flat counting-sort CSR SpatialGrid2D broadphase and queries (zero-alloc)
-    sprite_anim.blood # SpriteSheet, SpriteClip, SpriteAnimator, state machine, batch ticker
-    scene.blood      # FixedStepLoop and generational TransformGraph3D hierarchy
-    tilemap.blood    # camera-culled TileMap2D, swept move_and_slide, and zero-alloc generation-stamped GridAStar
-    nav.blood        # FlowField2D multi-goal BFS, steering behaviors, and SpatialGrid2D boids
-    terrain.blood    # TerrainField heightfields, f64 DDA raycast, chunk meshing, capsule collision, prop scatter
-    character3d.blood # Capsule3D CharacterState3D controller over Bvh3D, TerrainField, or CollisionWorld3D
-    ik.blood         # Two-bone analytic IK, pole-stabilized FABRIK 3D, and Aim IK
-    trails.blood     # ring-buffered Trail2D and camera-facing RibbonTrail3D
-    decal.blood      # chronological DecalPool3D with terrain-conforming and oriented wall decals
-    lod.blood        # Garland-Heckbert QEM mesh simplification (simplify_mesh_3d)
-    physics2d.blood  # zero-alloc fixed-capacity 2D rigid-body impulse physics (Circle/Box, sensors, layers, raycast, debug_draw)
-    physics3d.blood  # zero-alloc 3D rigid-body physics (Sphere/OBB/Capsule/ConvexHull, SAP, joints, heightfield tumbling)
-    ragdoll.blood    # articulated Ragdoll3D over PhysicsWorld3D + Skeleton/SkeletonPose
-    gjk3d.blood      # ConvexHull3D Quickhull, exact f64 GJK+EPA, GJK-Raycast, and analytical capsule contacts
-    collision_common.blood # Source-inspired SurfacePropTable, SURF_*, CONTENTS_*/MASK_*, CGROUP_*, CollisionFilter
-    collision3d.blood # unified 7-shape 3D collision world (BVH+SAP, sensors, traces, mover, service Collision3D)
-    collision2d.blood # unified 6-shape 2D collision world (Chain2D, TileGrid2D, bump mover, service Collision2D, Physics2D)
-    world_synergy.blood # Physics3D.step_with_collision, Graph3D sync, Character3D, decals, particles, cloth, ragdoll, nav3d, tilemap
-    nav3d.blood    # pure-Blood 3D convex NavMesh, area masks, zero-alloc A* + SSFA funnel, raycast, surface slide
-    cloth.blood    # pure-Blood XPBD 3D cloth & rope (stretch/shear/bend, aero wind, 4 colliders + terrain drape + world step)
-    model.blood      # pure-Blood Wavefront .obj & binary glTF 2.0 .glb loader (PBR maps, morph targets, weights)
-    anim.blood       # glTF 2.0 skeletal animation, TRS/weights sampling, zero-alloc skinning & morph blending
-    software.blood   # pure-Blood RGBA8 Framebuffer + ZO depth buffer + 2x2 MSAA RT resolve + Headless.Software
-    fletch_tests.blood
+  fletch_core/     # pure foundation (caps: [], 6,014 LOC, 587 pub syms; deps: math, color, image)
+  fletch_audio/    # pure streaming audio/DSP (caps: [], 7,656 LOC, 214 pub syms; deps: math, flac)
+  fletch_physics2d/# pure 2D collision/physics (caps: [], 15,522 LOC, 369 pub syms; deps: fletch_core, math)
+  fletch_2d/       # pure 2D draw/text/Path2D/shaders/PostFX/particles/trails (caps: [], 17,561 LOC, 521 pub syms; deps: fletch_core, math, color, image, shader, noise)
+  fletch_ui/       # pure immediate-mode & Studio UI (caps: [], 3,556 LOC, 76 pub syms; deps: fletch_core, fletch_2d, math)
+  fletch_3d/       # pure 3D render/models/anim/BVH/terrain/IK/NavMesh3D (caps: [], 21,354 LOC, 526 pub syms; deps: fletch_core, fletch_2d, math, color, image, shader, materials)
+  fletch_physics3d/# pure 3D collision/physics/GJK/EPA/CCD/ragdoll/cloth (caps: [], 31,224 LOC, 509 pub syms; deps: fletch_core, fletch_3d, math)
+  fletch/          # thin umbrella & integration (caps: [], 1,872 LOC, 83 pub syms; Headless.Software, debug_draw_2d, synergy_bridge)
   fletch_mac/      # AppKit/CAMetalLayer + Metal 2D/3D (400B PBR, shadows, IBL, instancing, MSAA, post-FX) + CoreAudio + GameController
     mac/fletch_mac.{h,m}
     mac_ffi.blood  # @derive(abi.C, abi.Metal) structs + MacSys extern service
@@ -144,9 +99,9 @@ examples/
   fletch_web_demo/ # standalone Wasm32 demo exports split out of pkg/fletch_web (PKG-04)
   terra_bot_web/   # playable zero-import Wasm32 web build of Terra Bot
 site/              # canonical Astro docs, benchmarks, and live Wasm32 demos (jonathanperis.dev/fletch/)
-CHANGELOG.md       # SemVer release notes starting at v0.1.0-alpha.1 (latest: v0.1.0-alpha.3)
+CHANGELOG.md       # SemVer release notes starting at v0.1.0-alpha.1 (latest: v0.1.0-beta.12)
 docs/
-  BENCHMARKS.md    # M20B/M44A–M54 release benchmarks (Metal BunnyMark, 307.2k-tri GpuMeshId, 40 engine workloads, Wasm32 opt-z, 53/53 kernel --prove)
+  BENCHMARKS.md    # M20B/M44A–M92 + Track 1 head-to-head release benchmarks (vs Box2D v3.1.1, Jolt v5.7.0, Raylib 5.5)
   ADVERSARIAL-REVIEW-M19.md # Review #3 (M17B–M19) findings and M20A/M20B remediation log
   ADVERSARIAL-REVIEW-M48.md # Review #16 (M46–M48) findings and M49A/M49B remediation log
   ADVERSARIAL-REVIEW-M50.md # Review #17 (M49–M50 + packaging) findings and M51 remediation log
