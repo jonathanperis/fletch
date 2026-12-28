@@ -1702,6 +1702,7 @@ static int vk_slab_alloc(
     if (mt == UINT32_MAX) return 0;
     const VkDeviceSize slab_sz = FLETCH_VK_IS_ANDROID ? (16u * 1024u * 1024u) : (32u * 1024u * 1024u);
     uint8_t host_vis = ((mem_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0u) ? 1u : 0u;
+    // Oversized allocations bypass slabs and use dedicated VkDeviceMemory.
     if (req.size > slab_sz / 2u) {
         VkMemoryAllocateInfo mai = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
@@ -1714,6 +1715,7 @@ static int vk_slab_alloc(
         out_alloc->size = req.size;
         return 1;
     }
+    // First-fit aligned search across matching existing slabs (type, image/buffer class, host visibility).
     VkDeviceSize align = req.alignment > 0u ? req.alignment : 1u;
     for (size_t si = 0u; si < win->vk_slab_len; si++) {
         FletchVkSlab *sl = &win->vk_slabs[si];
@@ -1727,6 +1729,7 @@ static int vk_slab_alloc(
             if (end_req < off || end_req > r_end) continue;
             VkDeviceSize head = off - r.off;
             VkDeviceSize tail = r_end - end_req;
+            // Carve out [off, end_req) and keep any aligned head/tail remainder in the free list.
             if (head > 0u && tail > 0u) {
                 if (sl->free_len == sl->free_cap) {
                     size_t nc = sl->free_cap == 0u ? 16u : sl->free_cap * 2u;
@@ -1757,6 +1760,7 @@ static int vk_slab_alloc(
             return 1;
         }
     }
+    // No existing slab fit: grow the slab table and allocate a new 16/32 MiB slab.
     if (win->vk_slab_len == win->vk_slab_cap) {
         size_t nc = win->vk_slab_cap == 0u ? 8u : win->vk_slab_cap * 2u;
         FletchVkSlab *ns = realloc(win->vk_slabs, nc * sizeof(FletchVkSlab));
@@ -1772,6 +1776,7 @@ static int vk_slab_alloc(
     };
     VkDeviceMemory mem = VK_NULL_HANDLE;
     if (vkAllocateMemory(win->vk_dev, &mai, NULL, &mem) != VK_SUCCESS) return 0;
+    // Persistently map host-visible slabs once so sub-allocations avoid per-upload map/unmap overhead.
     void *mapped = NULL;
     if (host_vis) {
         if (vkMapMemory(win->vk_dev, mem, 0u, slab_sz, 0u, &mapped) != VK_SUCCESS || mapped == NULL) {
@@ -1785,6 +1790,7 @@ static int vk_slab_alloc(
         vkFreeMemory(win->vk_dev, mem, NULL);
         return 0;
     }
+    // Place the new allocation at offset 0 and record the trailing bytes as the initial free range.
     size_t idx = win->vk_slab_len++;
     FletchVkSlab *sl = &win->vk_slabs[idx];
     sl->mem = mem;
