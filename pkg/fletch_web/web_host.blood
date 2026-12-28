@@ -97,6 +97,11 @@ priv fn apply_web_pkt_to_state(mut s: fletch_core.InputState, pkt: WebInputPacke
     s.begin_frame()
     for i in 0..fletch_core.KEY_COUNT {
         let w = i / 32u64
+        if w >= 3u64 {
+            s.curr_keys[i] = false
+            s.curr_repeat_keys[i] = false
+            continue
+        }
         let b = (i % 32u64).to_u32()
         let down = ((pkt.keys_down[w] >> b) & 1u32) != 0u32
         let pressed = ((pkt.keys_pressed[w] >> b) & 1u32) != 0u32
@@ -273,7 +278,9 @@ pub layer fletch_web.Input: fletch_core.Input, fletch_web.InputControl {
 priv struct WebPlatformHostState {
     clipboard: str
     open_queue: Vec<str>
+    open_head: u64 = 0u64
     save_queue: Vec<str>
+    save_head: u64 = 0u64
     pending_urls: Vec<str>
     last_filter: str
     pending_status: fletch_core.FileDialogStatus = .Idle
@@ -297,13 +304,18 @@ priv fn release_web_platform_state(move s: Shared<Mutex<WebPlatformHostState>>) 
     Shared.release_mutex(move s)
 }
 
-priv fn pop_first_web_str(mut q: Vec<str>) -> Option<str> {
-    if q.len() == 0u64 { return .None }
-    let first = q[0u64].clone()
-    let rest: Vec<str> = []
-    for i in 1..q.len() { rest.push(q[i].clone()) }
-    q = rest
-    .Some(first)
+priv fn pop_web_str_queue(mut q: Vec<str>, head: u64) -> (Option<str>, u64) {
+    if head >= q.len() {
+        if q.len() > 0u64 { q.clear() }
+        return (.None, 0u64)
+    }
+    let first = q[head].clone()
+    let next_head = head + 1u64
+    if next_head >= q.len() {
+        q.clear()
+        return (.Some(first), 0u64)
+    }
+    (.Some(first), next_head)
 }
 
 /// Pure freestanding Wasm32 `Clipboard` / `FileDialog` / `Shell` layer bridged by `createWebHostHelpers()`.
@@ -322,21 +334,27 @@ pub layer fletch_web.Platform: fletch_core.Clipboard, fletch_core.FileDialog, fl
         let spec = fletch_core.format_file_filter_spec(filters)
         Shared.with_mutex(state) { mut s =>
             s.last_filter = spec
-            pop_first_web_str(mut s.open_queue)
+            let (out, nh) = pop_web_str_queue(mut s.open_queue, s.open_head)
+            s.open_head = nh
+            out
         }
     }
     fn save_file(_title: str, _default_dir: str, _default_name: str, filters: [fletch_core.FileFilter]) -> Option<str> {
         let spec = fletch_core.format_file_filter_spec(filters)
         Shared.with_mutex(state) { mut s =>
             s.last_filter = spec
-            pop_first_web_str(mut s.save_queue)
+            let (out, nh) = pop_web_str_queue(mut s.save_queue, s.save_head)
+            s.save_head = nh
+            out
         }
     }
     fn begin_open_file(_title: str, _default_dir: str, filters: [fletch_core.FileFilter]) -> bool {
         let spec = fletch_core.format_file_filter_spec(filters)
         Shared.with_mutex(state) { mut s =>
             s.last_filter = spec
-            match pop_first_web_str(mut s.open_queue) {
+            let (out, nh) = pop_web_str_queue(mut s.open_queue, s.open_head)
+            s.open_head = nh
+            match out {
                 .Some(p) => { s.pending_status = .Ready; s.pending_path = .Some(p) }
                 .None => { s.pending_status = .Cancelled; s.pending_path = .None }
             }
@@ -347,7 +365,9 @@ pub layer fletch_web.Platform: fletch_core.Clipboard, fletch_core.FileDialog, fl
         let spec = fletch_core.format_file_filter_spec(filters)
         Shared.with_mutex(state) { mut s =>
             s.last_filter = spec
-            match pop_first_web_str(mut s.save_queue) {
+            let (out, nh) = pop_web_str_queue(mut s.save_queue, s.save_head)
+            s.save_head = nh
+            match out {
                 .Some(p) => { s.pending_status = .Ready; s.pending_path = .Some(p) }
                 .None => { s.pending_status = .Cancelled; s.pending_path = .None }
             }
