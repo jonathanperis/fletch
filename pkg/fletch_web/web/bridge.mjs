@@ -744,8 +744,13 @@ function readM15D2Ex(memory, ptr, count) {
   const out = [];
   for (let i = 0; i < count; i++) {
     const b = i * 8;
+    const rawTex = u[b + 2];
     out.push({
-      firstIndex: u[b], indexCount: u[b + 1], texSlot: u[b + 2], flags: u[b + 3],
+      firstIndex: u[b], indexCount: u[b + 1],
+      texSlot: rawTex & 0xFFFF,
+      stencilMode: (rawTex >>> 16) & 0xFF,
+      stencilRef: (rawTex >>> 24) & 0xFF,
+      flags: u[b + 3],
       scX: iv[b + 4], scY: iv[b + 5], scW: iv[b + 6], scH: iv[b + 7],
     });
   }
@@ -797,7 +802,28 @@ const M15_WEBGPU_BLENDS = [
   { color: { srcFactor: "src-alpha", dstFactor: "one", operation: "add" }, alpha: { srcFactor: "zero", dstFactor: "one", operation: "add" } },
   { color: { srcFactor: "dst", dstFactor: "one-minus-src-alpha", operation: "add" }, alpha: { srcFactor: "zero", dstFactor: "one", operation: "add" } },
   { color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" }, alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" } },
+  null,
+  { color: { srcFactor: "one-minus-dst", dstFactor: "one", operation: "add" }, alpha: { srcFactor: "zero", dstFactor: "one", operation: "add" } },
+  { color: { srcFactor: "src-alpha", dstFactor: "one", operation: "reverse-subtract" }, alpha: { srcFactor: "zero", dstFactor: "one", operation: "add" } },
 ];
+
+function decodeBlend2d(flags) {
+  return ((flags >>> 3) & 3) | ((flags & 64) !== 0 ? 4 : 0);
+}
+
+function webgpuColorTarget2d(fmt, blendIdx, stMode) {
+  if (stMode === 1) return { format: fmt, writeMask: 0 };
+  const b = M15_WEBGPU_BLENDS[blendIdx];
+  return b ? { format: fmt, blend: b } : { format: fmt };
+}
+
+function webgpuDepthStencil2d(stMode) {
+  if (stMode === 1) return { format: "stencil8", stencilFront: { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "replace" }, stencilBack: { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "replace" } };
+  if (stMode === 2) return { format: "stencil8", stencilFront: { compare: "equal", failOp: "keep", depthFailOp: "keep", passOp: "keep" }, stencilBack: { compare: "equal", failOp: "keep", depthFailOp: "keep", passOp: "keep" } };
+  if (stMode === 3) return { format: "stencil8", stencilFront: { compare: "not-equal", failOp: "keep", depthFailOp: "keep", passOp: "keep" }, stencilBack: { compare: "not-equal", failOp: "keep", depthFailOp: "keep", passOp: "keep" } };
+  if (stMode === 4) return { format: "stencil8", stencilFront: { compare: "not-equal", failOp: "keep", depthFailOp: "keep", passOp: "replace" }, stencilBack: { compare: "not-equal", failOp: "keep", depthFailOp: "keep", passOp: "replace" } };
+  return { format: "stencil8", stencilFront: { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "keep" }, stencilBack: { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "keep" } };
+}
 
 async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
   if (!navigator.gpu) return null;
@@ -979,8 +1005,10 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
     const key = `${fmt}:${depthFmt}`;
     let holder = pipeCache.get(key);
     if (!holder) {
-      const p2 = [null, null, null, null];
-      const pPfx = [null, null, null, null];
+      const p2 = [null, null, null, null, null, null, null];
+      const p2St = new Map();
+      const pPfx = [null, null, null, null, null, null, null];
+      const pPfxSt = new Map();
       let pSky = null;
       holder = {
         fmt,
@@ -1000,25 +1028,55 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
           }
           return pSky;
         },
-        getP2(blendIdx) {
-          const bi = blendIdx & 3;
+        getP2(blendIdx, stMode = -1) {
+          const bi = (blendIdx >= 0 && blendIdx < 7) ? blendIdx : 0;
+          if (stMode >= 0) {
+            const sm = (stMode >= 1 && stMode <= 4) ? stMode : 0;
+            const k = `${bi}:${sm}`;
+            let p = p2St.get(k);
+            if (!p) {
+              p = device.createRenderPipeline({
+                layout: pipe2Layout,
+                vertex: { module: mod2, entryPoint: "vs_2d", buffers: [v2Layout] },
+                fragment: { module: mod2, entryPoint: "fs_main", targets: [webgpuColorTarget2d(fmt, bi, sm)] },
+                primitive: { topology: "triangle-list", cullMode: "none" },
+                depthStencil: webgpuDepthStencil2d(sm),
+              });
+              p2St.set(k, p);
+            }
+            return p;
+          }
           if (!p2[bi]) {
             p2[bi] = device.createRenderPipeline({
               layout: pipe2Layout,
               vertex: { module: mod2, entryPoint: "vs_2d", buffers: [v2Layout] },
-              fragment: { module: mod2, entryPoint: "fs_main", targets: [{ format: fmt, blend: M15_WEBGPU_BLENDS[bi] }] },
+              fragment: { module: mod2, entryPoint: "fs_main", targets: [webgpuColorTarget2d(fmt, bi, 0)] },
               primitive: { topology: "triangle-list", cullMode: "none" },
             });
           }
           return p2[bi];
         },
-        getPPfx(blendIdx) {
-          const bi = blendIdx & 3;
+        getPPfx(blendIdx, withStencil = false) {
+          const bi = (blendIdx >= 0 && blendIdx < 7) ? blendIdx : 0;
+          if (withStencil) {
+            let p = pPfxSt.get(bi);
+            if (!p) {
+              p = device.createRenderPipeline({
+                layout: pipePfxLayout,
+                vertex: { module: modPfx, entryPoint: "vs_pfx", buffers: [pfxVLayout] },
+                fragment: { module: modPfx, entryPoint: "fs_pfx", targets: [webgpuColorTarget2d(fmt, bi, 0)] },
+                primitive: { topology: "triangle-list", cullMode: "none" },
+                depthStencil: webgpuDepthStencil2d(0),
+              });
+              pPfxSt.set(bi, p);
+            }
+            return p;
+          }
           if (!pPfx[bi]) {
             pPfx[bi] = device.createRenderPipeline({
               layout: pipePfxLayout,
               vertex: { module: modPfx, entryPoint: "vs_pfx", buffers: [pfxVLayout] },
-              fragment: { module: modPfx, entryPoint: "fs_pfx", targets: [{ format: fmt, blend: M15_WEBGPU_BLENDS[bi] }] },
+              fragment: { module: modPfx, entryPoint: "fs_pfx", targets: [webgpuColorTarget2d(fmt, bi, 0)] },
               primitive: { topology: "triangle-list", cullMode: "none" },
             });
           }
@@ -1271,6 +1329,18 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
   };
   const texCache = new Map();
   const rtCache = new Map();
+  const stencilCache = new Map();
+  const stencilInited = new Set();
+  const ensureStencilView = (rtSlot, w, h) => {
+    let sc = stencilCache.get(rtSlot);
+    if (!sc || sc.w !== w || sc.h !== h) {
+      if (sc) sc.tex.destroy();
+      const tex = device.createTexture({ size: [w, h], format: "stencil8", usage: GPUTextureUsage.RENDER_ATTACHMENT });
+      sc = { tex, view: tex.createView(), w, h };
+      stencilCache.set(rtSlot, sc);
+    }
+    return sc.view;
+  };
   const meshCache = new Map();
   const pbrBgCache = new Map();
   const pfxTexBgCache = new Map();
@@ -1439,19 +1509,23 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
     c3dDrawsU32 = (c3dDrawsStaging.byteOffset & 3) === 0 ? new Uint32Array(c3dDrawsStaging.buffer, c3dDrawsStaging.byteOffset, c3dDrawsStaging.byteLength >>> 2) : new Uint32Array(c3dDrawsStaging.slice().buffer);
   };
 
-  const getC2dPipe = (slot, gen, fmt, blendIdx) => {
+  const getC2dPipe = (slot, gen, fmt, blendIdx, stMode = -1) => {
     const skey = `${slot}:${gen}`;
     const entry = c2dShaderCache.get(skey);
     if (!entry) return null;
-    const pkey = `${fmt}:${blendIdx}`;
+    const bi = (blendIdx >= 0 && blendIdx < 7) ? blendIdx : 0;
+    const sm = stMode >= 0 ? ((stMode >= 1 && stMode <= 4) ? stMode : 0) : -1;
+    const pkey = `${fmt}:${bi}:${sm}`;
     let p = entry.pipes.get(pkey);
     if (!p) {
-      p = device.createRenderPipeline({
+      const desc = {
         layout: c2dPipeLayout,
         vertex: { module: entry.mod, entryPoint: "vs_c2d", buffers: entry.isQuad ? [c2dVLayout, c2dQuadVLayout] : [c2dVLayout] },
-        fragment: { module: entry.mod, entryPoint: "fs_c2d", targets: [{ format: fmt, blend: M15_WEBGPU_BLENDS[blendIdx] }] },
+        fragment: { module: entry.mod, entryPoint: "fs_c2d", targets: [webgpuColorTarget2d(fmt, bi, sm >= 0 ? sm : 0)] },
         primitive: { topology: "triangle-list", cullMode: "none" },
-      });
+      };
+      if (sm >= 0) desc.depthStencil = webgpuDepthStencil2d(sm);
+      p = device.createRenderPipeline(desc);
       entry.pipes.set(pkey, p);
     }
     return p;
@@ -1804,6 +1878,8 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
           cached.colorTex.destroy();
           cached.depthTex.destroy();
           rtCache.delete(rtSlot);
+          const sc = stencilCache.get(rtSlot);
+          if (sc) { sc.tex.destroy(); stencilCache.delete(rtSlot); }
           invalidatePbr = true;
         }
       }
@@ -1948,7 +2024,10 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
           const u = c2dDrawsU32.subarray(b4, b4 + 16);
           const i32 = c2dDrawsI32.subarray(b4, b4 + 16);
           const f = c2dDrawsF32.subarray(b4, b4 + 16);
-          const targetRt = u[4] & 0xFF;
+          const rawRt = u[4];
+          const targetRt = rawRt & 0xFF;
+          const stencilMode = (rawRt >>> 16) & 0xFF;
+          const stencilRef = (rawRt >>> 24) & 0xFF;
           const vpW = targetRt === 0 ? curW : (rtMap.get(targetRt)?.desc.width || curW);
           const vpH = targetRt === 0 ? curH : (rtMap.get(targetRt)?.desc.height || curH);
           const nx0 = (f[12] / vpW) * 2 - 1;
@@ -1975,7 +2054,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
             }
           }
           c2ds.push({
-            idx: ci, slot: u[0], gen: u[1], srcTexSlot: u[2], depthTexSlot: u[3], targetRt, flags: u[5],
+            idx: ci, slot: u[0], gen: u[1], srcTexSlot: u[2], depthTexSlot: u[3], targetRt, stencilMode, stencilRef, flags: u[5],
             scX: i32[6], scY: i32[7], scW: i32[8], scH: i32[9], quadByteOff, quadCount,
           });
         }
@@ -2220,37 +2299,37 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
         }
       };
 
-      const emit2dAndPfx = (pass, pipes, rtSlot, vpW, vpH, overlayMode) => {
+      stencilInited.clear();
+      const emit2dAndPfx = (pass, pipes, rtSlot, vpW, vpH, overlayMode, useSt, cur) => {
         const selfTex = rtSlot > 0 ? (rtMap.get(rtSlot)?.desc.texSlot || 0) : 0;
         const selfDepth = rtSlot > 0 ? (rtMap.get(rtSlot)?.desc.depthTexSlot || 0) : 0;
         const vpOff = rtSlot * M15_VP_STRIDE;
-        let di = 0;
-        let pi = 0;
-        let ci = 0;
-        while (di < d2x.length || pi < pfxs.length || ci < c2ds.length) {
-          while (di < d2x.length) {
-            const it = d2x[di];
-            if (((it.flags >>> 8) & 255) === rtSlot && it.indexCount > 0 && inRange(it.firstIndex, it.indexCount, d.i2Count) &&
+        while (cur.di < d2x.length || cur.pi < pfxs.length || cur.ci < c2ds.length) {
+          while (cur.di < d2x.length) {
+            const it = d2x[cur.di];
+            const isClear = it.stencilMode === 5;
+            if (((it.flags >>> 8) & 255) === rtSlot && (isClear || (it.indexCount > 0 && inRange(it.firstIndex, it.indexCount, d.i2Count))) &&
                 (overlayMode === null || ((it.flags & 1) !== 0) === overlayMode)) break;
-            di += 1;
+            cur.di += 1;
           }
-          while (pi < pfxs.length) {
-            const pf = pfxs[pi];
+          while (cur.pi < pfxs.length) {
+            const pf = pfxs[cur.pi];
             if (pf.targetRt === rtSlot && (overlayMode === null || ((pf.flags & 1) !== 0) === overlayMode)) break;
-            pi += 1;
+            cur.pi += 1;
           }
-          while (ci < c2ds.length) {
-            const c2 = c2ds[ci];
+          while (cur.ci < c2ds.length) {
+            const c2 = c2ds[cur.ci];
             if (c2.targetRt === rtSlot && (overlayMode === null || ((c2.flags & 1) !== 0) === overlayMode)) break;
-            ci += 1;
+            cur.ci += 1;
           }
-          if (di >= d2x.length && pi >= pfxs.length && ci >= c2ds.length) break;
-          const dSeq = di < d2x.length ? (d2x[di].flags >>> 16) : 0x100000;
-          const pSeq = pi < pfxs.length ? (pfxs[pi].flags >>> 16) : 0x100000;
-          const cSeq = ci < c2ds.length ? (c2ds[ci].flags >>> 16) : 0x100000;
+          if (cur.di >= d2x.length && cur.pi >= pfxs.length && cur.ci >= c2ds.length) break;
+          const dSeq = cur.di < d2x.length ? (d2x[cur.di].flags >>> 16) : 0x100000;
+          const pSeq = cur.pi < pfxs.length ? (pfxs[cur.pi].flags >>> 16) : 0x100000;
+          const cSeq = cur.ci < c2ds.length ? (c2ds[cur.ci].flags >>> 16) : 0x100000;
           if (dSeq <= pSeq && dSeq <= cSeq) {
-            const item = d2x[di++];
-            const blendIdx = (item.flags >>> 3) & 3;
+            const item = d2x[cur.di++];
+            if (item.stencilMode === 5) return item.stencilRef;
+            const blendIdx = decodeBlend2d(item.flags);
             if ((item.flags & 32) !== 0) {
               const sc = clampScissor(item.scX, item.scY, item.scW, item.scH, vpW, vpH);
               if (sc.w <= 0 || sc.h <= 0) continue;
@@ -2265,15 +2344,17 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
             const sf2 = (lin ? 1 : 0) | (rep ? 2 : 0);
             const aniso2 = (lin && safeSlot !== 0) ? (texAnisoMap.get(safeSlot) || 0) : 0;
             const bg = getBg2(ent, sf2, aniso2);
+            const stArg = useSt ? ((item.stencilMode >= 1 && item.stencilMode <= 4) ? item.stencilMode : 0) : -1;
             pass.setVertexBuffer(0, vb2);
             pass.setIndexBuffer(ib2, "uint32");
-            pass.setPipeline(pipes.getP2(blendIdx));
+            pass.setPipeline(pipes.getP2(blendIdx, stArg));
+            if (useSt) pass.setStencilReference(stArg > 0 ? item.stencilRef : 0);
             pass.setBindGroup(0, bg, [vpOff]);
             pass.drawIndexed(item.indexCount, 1, item.firstIndex, 0, 0);
           } else if (pSeq <= cSeq) {
-            const pf = pfxs[pi];
-            const idx = pi++;
-            const blendIdx = (pf.flags >>> 3) & 3;
+            const pf = pfxs[cur.pi];
+            const idx = cur.pi++;
+            const blendIdx = decodeBlend2d(pf.flags);
             const safeSrc = (selfTex !== 0 && pf.srcTexSlot === selfTex) ? 0 : pf.srcTexSlot;
             const ent = texMap.get(safeSrc) || whiteEnt;
             const dEnt = pf.depthTexSlot !== 0 ? depthMap.get(pf.depthTexSlot) : null;
@@ -2295,14 +2376,16 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
             }
             pass.setScissorRect(0, 0, vpW, vpH);
             pass.setVertexBuffer(0, vbPfx);
-            pass.setPipeline(pipes.getPPfx(blendIdx));
+            pass.setPipeline(pipes.getPPfx(blendIdx, useSt));
+            if (useSt) pass.setStencilReference(0);
             pass.setBindGroup(0, pfxUBg, [idx * M15_PFX_STRIDE]);
             pass.setBindGroup(1, pfxBg);
             pass.draw(6, 1, idx * 6, 0);
           } else {
-            const c2 = c2ds[ci++];
-            const blendIdx = (c2.flags >>> 3) & 3;
-            const cPipe = getC2dPipe(c2.slot, c2.gen, pipes.fmt, blendIdx);
+            const c2 = c2ds[cur.ci++];
+            const blendIdx = decodeBlend2d(c2.flags);
+            const stArg = useSt ? ((c2.stencilMode >= 1 && c2.stencilMode <= 4) ? c2.stencilMode : 0) : -1;
+            const cPipe = getC2dPipe(c2.slot, c2.gen, pipes.fmt, blendIdx, stArg);
             if (!cPipe) continue;
             if ((c2.flags & 32) !== 0) {
               const sc = clampScissor(c2.scX, c2.scY, c2.scW, c2.scH, vpW, vpH);
@@ -2335,6 +2418,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
               c2dBgCache.set(bgKey, c2Bg);
             }
             pass.setPipeline(cPipe);
+            if (useSt) pass.setStencilReference(stArg > 0 ? c2.stencilRef : 0);
             pass.setBindGroup(0, c2Bg, [c2.idx * M15_C2D_FRAME_STRIDE, c2.idx * M15_C2D_PARAMS_STRIDE]);
             if (c2.quadCount > 0) {
               pass.setVertexBuffer(0, vbUnitQuad);
@@ -2345,6 +2429,33 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
               pass.draw(6, 1, c2.idx * 6, 0);
             }
           }
+        }
+        return null;
+      };
+
+      const run2dPass = (colorView, colorLoadOp, colorClear, pipes, rtSlot, vpW, vpH, overlayMode) => {
+        const useSt = d2x.some((it) => ((it.flags >>> 8) & 255) === rtSlot && (overlayMode === null || ((it.flags & 1) !== 0) === overlayMode) && it.stencilMode !== 0)
+          || c2ds.some((c2) => c2.targetRt === rtSlot && (overlayMode === null || ((c2.flags & 1) !== 0) === overlayMode) && c2.stencilMode !== 0);
+        const stView = useSt ? ensureStencilView(rtSlot, vpW, vpH) : null;
+        let stLoad = stencilInited.has(rtSlot) ? "load" : "clear";
+        let stClear = 0;
+        let cLoad = colorLoadOp;
+        const cur = { di: 0, pi: 0, ci: 0 };
+        while (true) {
+          const att = { view: colorView, loadOp: cLoad, storeOp: "store" };
+          if (cLoad === "clear") att.clearValue = colorClear;
+          const desc = { colorAttachments: [att] };
+          if (useSt) {
+            desc.depthStencilAttachment = { view: stView, stencilLoadOp: stLoad, stencilStoreOp: "store", stencilClearValue: stClear };
+            stencilInited.add(rtSlot);
+          }
+          const pass = enc.beginRenderPass(desc);
+          const clearReq = emit2dAndPfx(pass, pipes, rtSlot, vpW, vpH, overlayMode, useSt, cur);
+          pass.end();
+          if (clearReq === null) break;
+          cLoad = "load";
+          stLoad = "clear";
+          stClear = clearReq;
         }
       };
 
@@ -2368,11 +2479,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
         const entry = rtMap.get(rt.rtSlot);
         if (!entry) continue;
         const rtPipes = getPipesForFormat(rt.hdr ? "rgba16float" : "rgba8unorm", "depth32float");
-        const rp2 = enc.beginRenderPass({
-          colorAttachments: [{ view: entry.colorView, clearValue: unpackClear(rt.clearRgba), loadOp: "clear", storeOp: "store" }],
-        });
-        emit2dAndPfx(rp2, rtPipes, rt.rtSlot, rt.width, rt.height, false);
-        rp2.end();
+        run2dPass(entry.colorView, "clear", unpackClear(rt.clearRgba), rtPipes, rt.rtSlot, rt.width, rt.height, false);
         const has3dP0 = d3x.some((item) => (item.targetRt & 0xFF) === rt.rtSlot && (item.texSlot & 0x01000000) === 0);
         const has3dP1 = d3x.some((item) => (item.targetRt & 0xFF) === rt.rtSlot && (item.texSlot & 0x01000000) !== 0);
         const rtHasSky = (ex.hasSkybox & 1) !== 0 && (ex.hasSkybox >>> 8) === rt.rtSlot;
@@ -2417,11 +2524,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
         const hasRtOverlay2d = d2x.some((item) => ((item.flags >>> 8) & 255) === rt.rtSlot && (item.flags & 1) !== 0);
         const hasRtC2d = c2ds.some((c2) => c2.targetRt === rt.rtSlot && (c2.flags & 1) !== 0);
         if (hasRtPfx || hasRtOverlay2d || hasRtC2d) {
-          const rpp = enc.beginRenderPass({
-            colorAttachments: [{ view: entry.colorView, loadOp: "load", storeOp: "store" }],
-          });
-          emit2dAndPfx(rpp, rtPipes, rt.rtSlot, rt.width, rt.height, true);
-          rpp.end();
+          run2dPass(entry.colorView, "load", null, rtPipes, rt.rtSlot, rt.width, rt.height, true);
         }
         if (rt.texSlot !== 0) texMap.set(rt.texSlot, entry.ent);
       }
@@ -2429,11 +2532,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
       // 3. Main canvas pass (clear + bg 2D/PostFX -> depth-attached 3D + skybox -> overlay 2D/PostFX HUD).
       const mainPipes = getPipesForFormat(format, "depth24plus");
       const targetView = ctx.getCurrentTexture().createView();
-      const passMainBg = enc.beginRenderPass({
-        colorAttachments: [{ view: targetView, clearValue: unpackClear(d.clearRgba), loadOp: "clear", storeOp: "store" }],
-      });
-      emit2dAndPfx(passMainBg, mainPipes, 0, curW, curH, false);
-      passMainBg.end();
+      run2dPass(targetView, "clear", unpackClear(d.clearRgba), mainPipes, 0, curW, curH, false);
 
       const passMain3d = enc.beginRenderPass({
         colorAttachments: [{ view: targetView, loadOp: "load", storeOp: "store" }],
@@ -2443,11 +2542,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
       emit3dList(passMain3d, mainPipes, 0, mainHasSky);
       passMain3d.end();
 
-      const passMainHud = enc.beginRenderPass({
-        colorAttachments: [{ view: targetView, loadOp: "load", storeOp: "store" }],
-      });
-      emit2dAndPfx(passMainHud, mainPipes, 0, curW, curH, true);
-      passMainHud.end();
+      run2dPass(targetView, "load", null, mainPipes, 0, curW, curH, true);
 
       device.queue.submit([enc.finish()]);
       tb3VertCount = 0;
@@ -2533,6 +2628,8 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
     depthTex.destroy();
     depthTex = device.createTexture({ size: [curW, curH], format: "depth24plus", usage: GPUTextureUsage.RENDER_ATTACHMENT });
     depthView = depthTex.createView();
+    const mainSt = stencilCache.get(0);
+    if (mainSt) { mainSt.tex.destroy(); stencilCache.delete(0); }
     return { width: curW, height: curH };
   };
   return {
@@ -2566,6 +2663,8 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
       texCache.clear();
       for (const c of rtCache.values()) { c.colorTex.destroy(); c.depthTex.destroy(); }
       rtCache.clear();
+      for (const sc of stencilCache.values()) sc.tex.destroy();
+      stencilCache.clear();
       vb3.destroy(); ib3.destroy(); tb3.destroy(); if (fallbackTangBuf) fallbackTangBuf.destroy(); instBuf.destroy(); ub3.destroy(); ubBones.destroy();
       vb2.destroy(); ib2.destroy(); ub2.destroy();
       vbC2d.destroy(); vbUnitQuad.destroy(); vbC2dQuads.destroy(); ubC2dFrame.destroy(); ubC2dParams.destroy();

@@ -398,14 +398,18 @@ static void fletch_mac_stop_haptic_player(id __strong *slot);
             shaderSlots[i].vs = nil;
             shaderSlots[i].fs = nil;
             for (int f = 0; f < 3; f++) {
-                for (int b = 0; b < 4; b++) {
+                for (int b = 0; b < 8; b++) {
                     shaderSlots[i].pso[f][b] = nil;
+                    shaderSlots[i].psoQuad[f][b] = nil;
                 }
             }
-            for (int b = 0; b < 4; b++) {
+            for (int b = 0; b < 8; b++) {
                 shaderSlots[i].psoMsaa[b] = nil;
                 shaderSlots[i].psoMsaaHdr[b] = nil;
+                shaderSlots[i].psoQuadMsaa[b] = nil;
+                shaderSlots[i].psoQuadMsaaHdr[b] = nil;
             }
+            shaderSlots[i].vsQuad = nil;
         }
         free(shaderSlots);
         shaderSlots = NULL;
@@ -422,13 +426,13 @@ static void fletch_mac_stop_haptic_player(id __strong *slot);
             shader3dSlots[i].vsShadowSkinInst = nil;
             shader3dSlots[i].fs = nil;
             for (int f = 0; f < 3; f++) {
-                for (int b = 0; b < 5; b++) {
+                for (int b = 0; b < 7; b++) {
                     shader3dSlots[i].pso[f][b] = nil;
                     shader3dSlots[i].psoInst[f][b] = nil;
                     shader3dSlots[i].psoSkinInst[f][b] = nil;
                 }
             }
-            for (int b = 0; b < 5; b++) {
+            for (int b = 0; b < 7; b++) {
                 shader3dSlots[i].psoMsaa[b] = nil;
                 shader3dSlots[i].psoInstMsaa[b] = nil;
                 shader3dSlots[i].psoSkinInstMsaa[b] = nil;
@@ -902,7 +906,13 @@ static void configure_blend(MTLRenderPipelineColorAttachmentDescriptor *att, uin
         att.writeMask = MTLColorWriteMaskAll;
         return;
     }
+    if (blendMode == 7u) { // NoColorWrite (stencil mask write)
+        att.blendingEnabled = NO;
+        att.writeMask = MTLColorWriteMaskNone;
+        return;
+    }
     att.blendingEnabled = YES;
+    att.writeMask = MTLColorWriteMaskAll;
     att.rgbBlendOperation = MTLBlendOperationAdd;
     att.alphaBlendOperation = MTLBlendOperationAdd;
     switch (blendMode) {
@@ -923,6 +933,19 @@ static void configure_blend(MTLRenderPipelineColorAttachmentDescriptor *att, uin
             att.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
             att.sourceAlphaBlendFactor = MTLBlendFactorOne;
             att.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+            break;
+        case 5u: // Screen
+            att.sourceRGBBlendFactor = MTLBlendFactorOneMinusDestinationColor;
+            att.destinationRGBBlendFactor = MTLBlendFactorOne;
+            att.sourceAlphaBlendFactor = MTLBlendFactorZero;
+            att.destinationAlphaBlendFactor = MTLBlendFactorOne;
+            break;
+        case 6u: // Subtract
+            att.rgbBlendOperation = MTLBlendOperationReverseSubtract;
+            att.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+            att.destinationRGBBlendFactor = MTLBlendFactorOne;
+            att.sourceAlphaBlendFactor = MTLBlendFactorZero;
+            att.destinationAlphaBlendFactor = MTLBlendFactorOne;
             break;
         default: // Straight-alpha src-over matching fletch.Framebuffer.set_pixel.
             att.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
@@ -1116,22 +1139,32 @@ void fletch_mac_destroy(uint64_t handle) {
                 ctx->depthStates3d[dt][dw] = nil;
             }
         }
+        for (int sm = 0; sm < 5; sm++) {
+            ctx->depthState2dStencil[sm] = nil;
+        }
         ctx->depthStateSkybox = nil;
         for (int f = 0; f < 3; f++) {
-            for (int b = 0; b < 4; b++) {
+            for (int b = 0; b < 8; b++) {
                 ctx->pipeline2d[f][b] = nil;
+            }
+            for (int b = 0; b < 7; b++) {
                 ctx->pipeline3d[f][b] = nil;
                 ctx->pipeline3dInst[f][b] = nil;
+                ctx->pipeline3dSkinInst[f][b] = nil;
             }
             ctx->pipelineSkybox[f] = nil;
         }
-        for (int b = 0; b < 4; b++) {
+        for (int b = 0; b < 8; b++) {
             ctx->pipeline2dMsaa[b] = nil;
+            ctx->pipeline2dMsaaHdr[b] = nil;
+        }
+        for (int b = 0; b < 7; b++) {
             ctx->pipeline3dMsaa[b] = nil;
             ctx->pipeline3dInstMsaa[b] = nil;
-            ctx->pipeline2dMsaaHdr[b] = nil;
+            ctx->pipeline3dSkinInstMsaa[b] = nil;
             ctx->pipeline3dMsaaHdr[b] = nil;
             ctx->pipeline3dInstMsaaHdr[b] = nil;
+            ctx->pipeline3dSkinInstMsaaHdr[b] = nil;
         }
         ctx->pipelineSkyboxMsaa = nil;
         ctx->pipelineSkyboxMsaaHdr = nil;
