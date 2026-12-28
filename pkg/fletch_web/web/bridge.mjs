@@ -524,6 +524,10 @@ function compileGlProgram(gl, vsSrc, fsSrc) {
 function createWebGl2Backend(canvas, width, height) {
   const gl = canvas.getContext("webgl2", { antialias: false, depth: true });
   if (!gl) return null;
+  let lost = false;
+  let disposed = false;
+  const onContextLost = (ev) => { ev.preventDefault(); lost = true; };
+  canvas.addEventListener("webglcontextlost", onContextLost);
   const prog3 = compileGlProgram(gl, GLSL_VS_3D, GLSL_FS);
   const prog2 = compileGlProgram(gl, GLSL_VS_2D, GLSL_FS);
   const uDataLoc = gl.getUniformLocation(prog3, "u_data");
@@ -572,7 +576,9 @@ function createWebGl2Backend(canvas, width, height) {
 
   return {
     name: "webgl2",
+    isLost: () => lost || gl.isContextLost(),
     render(e, p, tick) {
+      if (lost || disposed || gl.isContextLost()) return;
       const ok = e.fletch_web_build_gpu_scene(width, height, tick >>> 0, p.v3, MAX_V3, p.i3, MAX_I3, p.c3, MAX_C3, p.u3, p.v2, MAX_V2, p.i2, MAX_I2, p.c2, MAX_C2, p.tex, TEX_BYTES, p.desc);
       if (!ok) return;
       const d = readDesc(e.memory, p.desc);
@@ -619,6 +625,9 @@ function createWebGl2Backend(canvas, width, height) {
       gl.bindVertexArray(null);
     },
     dispose() {
+      disposed = true;
+      lost = true;
+      canvas.removeEventListener("webglcontextlost", onContextLost);
       gl.deleteProgram(prog3); gl.deleteProgram(prog2);
       gl.deleteBuffer(vb3); gl.deleteBuffer(ib3); gl.deleteVertexArray(vao3);
       gl.deleteBuffer(vb2); gl.deleteBuffer(ib2); gl.deleteVertexArray(vao2);
@@ -1184,15 +1193,7 @@ export async function mountNebulaWeb({
   let backend = null;
   try {
     e.nebula_web_init(42, s.state.p);
-    if (preferredBackend === "auto" || preferredBackend === "webgpu") {
-      backend = await createM15WebGpuBackend(canvas, width, height);
-      if (!backend && preferredBackend === "webgpu") throw new Error("WebGPU requested but unavailable for nebula_drift_web");
-    }
-    if (!backend && (preferredBackend === "auto" || preferredBackend === "webgl2")) {
-      backend = createM15WebGl2Backend(canvas, width, height);
-      if (!backend && preferredBackend === "webgl2") throw new Error("WebGL2 requested but unavailable for nebula_drift_web");
-    }
-    if (!backend) throw new Error("neither WebGPU nor WebGL2 available for nebula_drift_web");
+    backend = await createM15WebRenderer({ canvas, width, height, preferredBackend });
   } catch (err) {
     freeNebulaScratch(e, s);
     throw err;
@@ -1465,15 +1466,7 @@ export async function mountTerraWeb({
   let backend = null;
   try {
     e.terra_web_init(42, s.state.p);
-    if (preferredBackend === "auto" || preferredBackend === "webgpu") {
-      backend = await createM15WebGpuBackend(canvas, width, height);
-      if (!backend && preferredBackend === "webgpu") throw new Error("WebGPU requested but unavailable for terra_bot_web");
-    }
-    if (!backend && (preferredBackend === "auto" || preferredBackend === "webgl2")) {
-      backend = createM15WebGl2Backend(canvas, width, height);
-      if (!backend && preferredBackend === "webgl2") throw new Error("WebGL2 requested but unavailable for terra_bot_web");
-    }
-    if (!backend) throw new Error("neither WebGPU nor WebGL2 available for terra_bot_web");
+    backend = await createM15WebRenderer({ canvas, width, height, preferredBackend });
   } catch (err) {
     freeNebulaScratch(e, s);
     throw err;
@@ -1752,15 +1745,7 @@ export async function mountCollisionArenaWeb({
   let backend = null;
   try {
     e.arena_web_init(42, s.state.p);
-    if (preferredBackend === "auto" || preferredBackend === "webgpu") {
-      backend = await createM15WebGpuBackend(canvas, width, height);
-      if (!backend && preferredBackend === "webgpu") throw new Error("WebGPU requested but unavailable for collision_arena_web");
-    }
-    if (!backend && (preferredBackend === "auto" || preferredBackend === "webgl2")) {
-      backend = createM15WebGl2Backend(canvas, width, height);
-      if (!backend && preferredBackend === "webgl2") throw new Error("WebGL2 requested but unavailable for collision_arena_web");
-    }
-    if (!backend) throw new Error("neither WebGPU nor WebGL2 available for collision_arena_web");
+    backend = await createM15WebRenderer({ canvas, width, height, preferredBackend });
   } catch (err) {
     freeNebulaScratch(e, s);
     throw err;
@@ -1942,7 +1927,7 @@ const M15_C3D_SCENE_STRIDE = 512;
 const M15_C3D_PARAMS_BYTES = 1024;
 const M15_C3D_DESC_BYTES = 40;
 const M15_C3D_DRAW_BYTES = 1552;
-const M15_SKY_BYTES = 128;
+const M15_SKY_BYTES = 192;
 const M15_C2D_DESC_BYTES = 32;
 const M15_C2D_DRAW_BYTES = 352;
 const M15_C2D_FRAME_STRIDE = 256;
@@ -2602,6 +2587,10 @@ struct SkyU {
   fx_params: vec4f,
   aurora_a: vec4f,
   aurora_b: vec4f,
+  sky_zenith: vec4f,
+  sky_horizon: vec4f,
+  sky_ground: vec4f,
+  sun_dir_glow: vec4f,
 };
 struct SkyVary {
   @builtin(position) pos: vec4f,
@@ -2609,7 +2598,6 @@ struct SkyVary {
 };
 
 @group(0) @binding(0) var<uniform> su: SkyU;
-@group(0) @binding(1) var<uniform> env: EnvU;
 
 @vertex fn vs_sky(@builtin(vertex_index) vid: u32) -> SkyVary {
   let x = select(-1.0, 3.0, vid == 1u);
@@ -2632,11 +2620,11 @@ struct SkyVary {
   let up = clamp(ey, 0.0, 1.0);
   let dn = clamp(-ey, 0.0, 1.0);
   let mid = 1.0 - up - dn;
-  var col = env.sky_horizon.xyz * mid + env.sky_zenith.xyz * up + env.sky_ground.xyz * dn;
-  let sun_glow = env.sun_dir_ibl.w;
+  var col = su.sky_horizon.xyz * mid + su.sky_zenith.xyz * up + su.sky_ground.xyz * dn;
+  let sun_glow = su.sun_dir_glow.w;
   if (sun_glow > 0.0) {
-    let sl = length(env.sun_dir_ibl.xyz);
-    let sdir = select(vec3f(0.0, 1.0, 0.0), env.sun_dir_ibl.xyz / sl, sl > 1e-8);
+    let sl = length(su.sun_dir_glow.xyz);
+    let sdir = select(vec3f(0.0, 1.0, 0.0), su.sun_dir_glow.xyz / sl, sl > 1e-8);
     let sd = max(dot(d, sdir), 0.0);
     let g2 = sd * sd;
     let g8 = g2 * g2 * g2 * g2;
@@ -3744,8 +3732,7 @@ void main() {
 const GLSL_M15_FS_SKY = `#version 300 es
 precision highp float;
 in vec2 v_ndc;
-uniform vec4 u_sky[8];
-uniform vec4 u_env[9];
+uniform vec4 u_sky[12];
 out vec4 o_col;
 ` + GLSL_M15_SKY_HELPER + `
 void main() {
@@ -3761,11 +3748,11 @@ void main() {
   float up = clamp(ey, 0.0, 1.0);
   float dn = clamp(-ey, 0.0, 1.0);
   float mid = 1.0 - up - dn;
-  vec3 col = u_env[6].xyz * mid + u_env[5].xyz * up + u_env[7].xyz * dn;
-  float sunGlow = u_env[8].w;
+  vec3 col = u_sky[9].xyz * mid + u_sky[8].xyz * up + u_sky[10].xyz * dn;
+  float sunGlow = u_sky[11].w;
   if (sunGlow > 0.0) {
-    float sl = length(u_env[8].xyz);
-    vec3 sdir = (sl > 1e-8) ? (u_env[8].xyz / sl) : vec3(0.0, 1.0, 0.0);
+    float sl = length(u_sky[11].xyz);
+    vec3 sdir = (sl > 1e-8) ? (u_sky[11].xyz / sl) : vec3(0.0, 1.0, 0.0);
     float sd = max(dot(d, sdir), 0.0);
     float g2 = sd * sd;
     float g8 = g2 * g2 * g2 * g2;
@@ -4490,6 +4477,8 @@ const M15_WEBGPU_BLENDS = [
 
 async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
   if (!navigator.gpu) return null;
+  let curW = Math.max(1, Math.min(8192, Math.round(width || 1)));
+  let curH = Math.max(1, Math.min(8192, Math.round(height || 1)));
   const adapter = await navigator.gpu.requestAdapter();
   if (!adapter || (!opts?.allowSoftwareAdapter && isSoftwareWebGpuAdapter(adapter))) return null;
   const reqFeatures = [];
@@ -4580,7 +4569,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
     entries: [
       { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform", minBindingSize: M15_ENV_BYTES } },
       { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "depth" } },
-      { binding: 2, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform", minBindingSize: M15_EXT3D_BYTES } },
+      { binding: 2, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: M15_EXT3D_BYTES } },
     ],
   });
   const bglC3dU = device.createBindGroupLayout({
@@ -4629,7 +4618,6 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
   const bglSky = device.createBindGroupLayout({
     entries: [
       { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform", minBindingSize: M15_SKY_BYTES } },
-      { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform", minBindingSize: M15_ENV_BYTES } },
     ],
   });
   const bgl2 = device.createBindGroupLayout({
@@ -4672,34 +4660,51 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
     ],
   };
 
-  const shadowPipe = device.createRenderPipeline({
-    layout: device.createPipelineLayout({ bindGroupLayouts: [bglShadow] }),
-    vertex: { module: modShadow, entryPoint: "vs_shadow", buffers: [v3Layout] },
-    primitive: { topology: "triangle-list", cullMode: "none" },
-    depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less" },
-  });
-  const shadowInstPipe = device.createRenderPipeline({
-    layout: device.createPipelineLayout({ bindGroupLayouts: [bglShadow] }),
-    vertex: { module: modShadow, entryPoint: "vs_shadow_inst", buffers: [v3Layout, instLayout] },
-    primitive: { topology: "triangle-list", cullMode: "none" },
-    depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less" },
-  });
-  const shadowSkinInstPipe = device.createRenderPipeline({
-    layout: device.createPipelineLayout({ bindGroupLayouts: [bglShadow, bglBones] }),
-    vertex: { module: modShadowSkin, entryPoint: "vs_shadow_skin_inst", buffers: [v3Layout, instLayout, skinLayout] },
-    primitive: { topology: "triangle-list", cullMode: "none" },
-    depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less" },
-  });
+  const shadowPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [bglShadow] });
+  const shadowSkinPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [bglShadow, bglBones] });
+  let shadowPipe = null;
+  let shadowInstPipe = null;
+  let shadowSkinInstPipe = null;
+  const getShadowPipe = () => {
+    if (!shadowPipe) {
+      shadowPipe = device.createRenderPipeline({
+        layout: shadowPipeLayout,
+        vertex: { module: modShadow, entryPoint: "vs_shadow", buffers: [v3Layout] },
+        primitive: { topology: "triangle-list", cullMode: "none" },
+        depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less" },
+      });
+    }
+    return shadowPipe;
+  };
+  const getShadowInstPipe = () => {
+    if (!shadowInstPipe) {
+      shadowInstPipe = device.createRenderPipeline({
+        layout: shadowPipeLayout,
+        vertex: { module: modShadow, entryPoint: "vs_shadow_inst", buffers: [v3Layout, instLayout] },
+        primitive: { topology: "triangle-list", cullMode: "none" },
+        depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less" },
+      });
+    }
+    return shadowInstPipe;
+  };
+  const getShadowSkinInstPipe = () => {
+    if (!shadowSkinInstPipe) {
+      shadowSkinInstPipe = device.createRenderPipeline({
+        layout: shadowSkinPipeLayout,
+        vertex: { module: modShadowSkin, entryPoint: "vs_shadow_skin_inst", buffers: [v3Layout, instLayout, skinLayout] },
+        primitive: { topology: "triangle-list", cullMode: "none" },
+        depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less" },
+      });
+    }
+    return shadowSkinInstPipe;
+  };
 
   const dynPipe3Layout = device.createPipelineLayout({ bindGroupLayouts: [bglU3, bglTex3, bglEnv] });
   const dynSkinPipe3Layout = device.createPipelineLayout({ bindGroupLayouts: [bglU3, bglTex3, bglEnv, bglBones] });
-  const mkPipe3 = (fmt, depthFmt, entry, bufs, layout = dynPipe3Layout) => M15_WEBGPU_BLENDS.map((blend) => device.createRenderPipeline({
-    layout,
-    vertex: { module: mod3, entryPoint: entry, buffers: bufs },
-    fragment: { module: mod3, entryPoint: "fs_3d", targets: [{ format: fmt, blend }] },
-    primitive: { topology: "triangle-list", frontFace: "ccw", cullMode: "none" },
-    depthStencil: { format: depthFmt, depthWriteEnabled: true, depthCompare: "less" },
-  }));
+  const pipeSkyLayout = device.createPipelineLayout({ bindGroupLayouts: [bglSky] });
+  const pipe2Layout = device.createPipelineLayout({ bindGroupLayouts: [bgl2] });
+  const pipePfxLayout = device.createPipelineLayout({ bindGroupLayouts: [bglPfxU, bglPfxTex] });
+  const pfxVLayout = { arrayStride: 16, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x2" }, { shaderLocation: 1, offset: 8, format: "float32x2" }] };
   const dynPipe3Cache = new Map();
   const c3dDynPipeCache = new Map();
   const gpuDepthCmps = ["less", "less-equal", "always"];
@@ -4721,46 +4726,100 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
     }
     return p;
   };
-  const mkPipeSky = (fmt, depthFmt) => device.createRenderPipeline({
-    layout: device.createPipelineLayout({ bindGroupLayouts: [bglSky] }),
-    vertex: { module: modSky, entryPoint: "vs_sky" },
-    fragment: { module: modSky, entryPoint: "fs_sky", targets: [{ format: fmt }] },
-    primitive: { topology: "triangle-list", cullMode: "none" },
-    depthStencil: { format: depthFmt, depthWriteEnabled: false, depthCompare: "less-equal" },
-  });
-  const mkPipe2Set = (fmt) => M15_WEBGPU_BLENDS.map((blend) => device.createRenderPipeline({
-    layout: device.createPipelineLayout({ bindGroupLayouts: [bgl2] }),
-    vertex: { module: mod2, entryPoint: "vs_2d", buffers: [v2Layout] },
-    fragment: { module: mod2, entryPoint: "fs_main", targets: [{ format: fmt, blend }] },
-    primitive: { topology: "triangle-list", cullMode: "none" },
-  }));
-  const mkPipePfxSet = (fmt) => M15_WEBGPU_BLENDS.map((blend) => device.createRenderPipeline({
-    layout: device.createPipelineLayout({ bindGroupLayouts: [bglPfxU, bglPfxTex] }),
-    vertex: { module: modPfx, entryPoint: "vs_pfx", buffers: [{ arrayStride: 16, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x2" }, { shaderLocation: 1, offset: 8, format: "float32x2" }] }] },
-    fragment: { module: modPfx, entryPoint: "fs_pfx", targets: [{ format: fmt, blend }] },
-    primitive: { topology: "triangle-list", cullMode: "none" },
-  }));
-
   const pipeCache = new Map();
   const getPipesForFormat = (fmt, depthFmt = "depth24plus") => {
     const key = `${fmt}:${depthFmt}`;
-    if (!pipeCache.has(key)) {
-      pipeCache.set(key, {
+    let holder = pipeCache.get(key);
+    if (!holder) {
+      const p3 = [null, null, null, null];
+      const p3Inst = [null, null, null, null];
+      const p3SkinInst = [null, null, null, null];
+      const p2 = [null, null, null, null];
+      const pPfx = [null, null, null, null];
+      let pSky = null;
+      holder = {
         fmt,
         depthFmt,
-        p3: mkPipe3(fmt, depthFmt, "vs_3d", [v3Layout]),
-        p3Inst: mkPipe3(fmt, depthFmt, "vs_3d_inst", [v3Layout, instLayout]),
-        p3SkinInst: mkPipe3(fmt, depthFmt, "vs_3d_skin_inst", [v3Layout, instLayout, skinLayout], dynSkinPipe3Layout),
-        pSky: mkPipeSky(fmt, depthFmt),
-        p2: mkPipe2Set(fmt),
-        pPfx: mkPipePfxSet(fmt),
-      });
+        getP3(blendIdx) {
+          const bi = blendIdx & 3;
+          if (!p3[bi]) {
+            p3[bi] = device.createRenderPipeline({
+              layout: dynPipe3Layout,
+              vertex: { module: mod3, entryPoint: "vs_3d", buffers: [v3Layout] },
+              fragment: { module: mod3, entryPoint: "fs_3d", targets: [{ format: fmt, blend: M15_WEBGPU_BLENDS[bi] }] },
+              primitive: { topology: "triangle-list", frontFace: "ccw", cullMode: "none" },
+              depthStencil: { format: depthFmt, depthWriteEnabled: true, depthCompare: "less" },
+            });
+          }
+          return p3[bi];
+        },
+        getP3Inst(blendIdx) {
+          const bi = blendIdx & 3;
+          if (!p3Inst[bi]) {
+            p3Inst[bi] = device.createRenderPipeline({
+              layout: dynPipe3Layout,
+              vertex: { module: mod3, entryPoint: "vs_3d_inst", buffers: [v3Layout, instLayout] },
+              fragment: { module: mod3, entryPoint: "fs_3d", targets: [{ format: fmt, blend: M15_WEBGPU_BLENDS[bi] }] },
+              primitive: { topology: "triangle-list", frontFace: "ccw", cullMode: "none" },
+              depthStencil: { format: depthFmt, depthWriteEnabled: true, depthCompare: "less" },
+            });
+          }
+          return p3Inst[bi];
+        },
+        getP3SkinInst(blendIdx) {
+          const bi = blendIdx & 3;
+          if (!p3SkinInst[bi]) {
+            p3SkinInst[bi] = device.createRenderPipeline({
+              layout: dynSkinPipe3Layout,
+              vertex: { module: mod3, entryPoint: "vs_3d_skin_inst", buffers: [v3Layout, instLayout, skinLayout] },
+              fragment: { module: mod3, entryPoint: "fs_3d", targets: [{ format: fmt, blend: M15_WEBGPU_BLENDS[bi] }] },
+              primitive: { topology: "triangle-list", frontFace: "ccw", cullMode: "none" },
+              depthStencil: { format: depthFmt, depthWriteEnabled: true, depthCompare: "less" },
+            });
+          }
+          return p3SkinInst[bi];
+        },
+        getPSky() {
+          if (!pSky) {
+            pSky = device.createRenderPipeline({
+              layout: pipeSkyLayout,
+              vertex: { module: modSky, entryPoint: "vs_sky" },
+              fragment: { module: modSky, entryPoint: "fs_sky", targets: [{ format: fmt }] },
+              primitive: { topology: "triangle-list", cullMode: "none" },
+              depthStencil: { format: depthFmt, depthWriteEnabled: false, depthCompare: "less-equal" },
+            });
+          }
+          return pSky;
+        },
+        getP2(blendIdx) {
+          const bi = blendIdx & 3;
+          if (!p2[bi]) {
+            p2[bi] = device.createRenderPipeline({
+              layout: pipe2Layout,
+              vertex: { module: mod2, entryPoint: "vs_2d", buffers: [v2Layout] },
+              fragment: { module: mod2, entryPoint: "fs_main", targets: [{ format: fmt, blend: M15_WEBGPU_BLENDS[bi] }] },
+              primitive: { topology: "triangle-list", cullMode: "none" },
+            });
+          }
+          return p2[bi];
+        },
+        getPPfx(blendIdx) {
+          const bi = blendIdx & 3;
+          if (!pPfx[bi]) {
+            pPfx[bi] = device.createRenderPipeline({
+              layout: pipePfxLayout,
+              vertex: { module: modPfx, entryPoint: "vs_pfx", buffers: [pfxVLayout] },
+              fragment: { module: modPfx, entryPoint: "fs_pfx", targets: [{ format: fmt, blend: M15_WEBGPU_BLENDS[bi] }] },
+              primitive: { topology: "triangle-list", cullMode: "none" },
+            });
+          }
+          return pPfx[bi];
+        },
+      };
+      pipeCache.set(key, holder);
     }
-    return pipeCache.get(key);
+    return holder;
   };
-  getPipesForFormat(format, "depth24plus");
-  getPipesForFormat("rgba8unorm", "depth32float");
-  getPipesForFormat("rgba16float", "depth32float");
 
   let vb3 = device.createBuffer({ size: M15_MAX_V3 * 36, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
   let ib3 = device.createBuffer({ size: M15_MAX_I3 * 4, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
@@ -4801,8 +4860,8 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
     return { buf: device.createBuffer({ size: cap, usage }), grown: true };
   };
 
-  const depthTex = device.createTexture({ size: [width, height], format: "depth24plus", usage: GPUTextureUsage.RENDER_ATTACHMENT });
-  const depthView = depthTex.createView();
+  let depthTex = device.createTexture({ size: [curW, curH], format: "depth24plus", usage: GPUTextureUsage.RENDER_ATTACHMENT });
+  let depthView = depthTex.createView();
   const dummyShadow = device.createTexture({ size: [1, 1], format: "depth32float", usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
   const dummyShadowView = dummyShadow.createView();
   {
@@ -4866,7 +4925,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
       { binding: 3, resource: { buffer: ubExt3d, size: M15_EXT3D_BYTES } },
     ],
   });
-  const skyBg = device.createBindGroup({ layout: bglSky, entries: [{ binding: 0, resource: { buffer: ubSky, size: M15_SKY_BYTES } }, { binding: 1, resource: { buffer: ubEnv, size: M15_ENV_BYTES } }] });
+  const skyBg = device.createBindGroup({ layout: bglSky, entries: [{ binding: 0, resource: { buffer: ubSky, size: M15_SKY_BYTES } }] });
   let u3Bg = device.createBindGroup({ layout: bglU3, entries: [{ binding: 0, resource: { buffer: ub3, offset: 0, size: UNIFORMS_3D_BYTES } }] });
   let pfxUBg = device.createBindGroup({ layout: bglPfxU, entries: [{ binding: 0, resource: { buffer: ubPfx, offset: 0, size: 64 } }] });
 
@@ -5008,6 +5067,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
   const meshCache = new Map();
   const pbrBgCache = new Map();
   const pfxTexBgCache = new Map();
+  const bg2AnisoCache = new Map();
   let getViews = null;
 
   const setExt3D = (bytes) => {
@@ -5027,29 +5087,48 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
     if (!entry.shadowPipes) {
       const shBufs = entry.usesTangent ? [v3Layout, tangLayout] : [v3Layout];
       const shInstBufs = entry.usesTangent ? [v3Layout, instLayout, tangLayout] : [v3Layout, instLayout];
-      const pSh = device.createRenderPipeline({
-        layout: c3dPipeLayout,
-        vertex: { module: entry.mod, entryPoint: "vs_c3d_shadow", buffers: shBufs },
-        primitive: { topology: "triangle-list", frontFace: "ccw", cullMode: "none" },
-        depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less" },
-      });
-      const pShInst = device.createRenderPipeline({
-        layout: c3dPipeLayout,
-        vertex: { module: entry.mod, entryPoint: "vs_c3d_shadow_inst", buffers: shInstBufs },
-        primitive: { topology: "triangle-list", frontFace: "ccw", cullMode: "none" },
-        depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less" },
-      });
+      const shSkinBufs = entry.usesTangent ? [v3Layout, instLayout, tangLayout, skinLayout] : [v3Layout, instLayout, skinLayout];
+      let pSh = null;
+      let pShInst = null;
       let pShSkinInst = null;
-      if (entry.hasSkin) {
-        const shSkinBufs = entry.usesTangent ? [v3Layout, instLayout, tangLayout, skinLayout] : [v3Layout, instLayout, skinLayout];
-        pShSkinInst = device.createRenderPipeline({
-          layout: c3dSkinPipeLayout,
-          vertex: { module: entry.mod, entryPoint: "vs_c3d_shadow_skin_inst", buffers: shSkinBufs },
-          primitive: { topology: "triangle-list", frontFace: "ccw", cullMode: "none" },
-          depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less" },
-        });
-      }
-      entry.shadowPipes = { p: pSh, pInst: pShInst, pSkinInst: pShSkinInst, usesTangent: entry.usesTangent };
+      entry.shadowPipes = {
+        usesTangent: entry.usesTangent,
+        hasSkin: entry.hasSkin,
+        getP() {
+          if (!pSh) {
+            pSh = device.createRenderPipeline({
+              layout: c3dPipeLayout,
+              vertex: { module: entry.mod, entryPoint: "vs_c3d_shadow", buffers: shBufs },
+              primitive: { topology: "triangle-list", frontFace: "ccw", cullMode: "none" },
+              depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less" },
+            });
+          }
+          return pSh;
+        },
+        getPInst() {
+          if (!pShInst) {
+            pShInst = device.createRenderPipeline({
+              layout: c3dPipeLayout,
+              vertex: { module: entry.mod, entryPoint: "vs_c3d_shadow_inst", buffers: shInstBufs },
+              primitive: { topology: "triangle-list", frontFace: "ccw", cullMode: "none" },
+              depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less" },
+            });
+          }
+          return pShInst;
+        },
+        getPSkinInst() {
+          if (!entry.hasSkin) return null;
+          if (!pShSkinInst) {
+            pShSkinInst = device.createRenderPipeline({
+              layout: c3dSkinPipeLayout,
+              vertex: { module: entry.mod, entryPoint: "vs_c3d_shadow_skin_inst", buffers: shSkinBufs },
+              primitive: { topology: "triangle-list", frontFace: "ccw", cullMode: "none" },
+              depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less" },
+            });
+          }
+          return pShSkinInst;
+        },
+      };
     }
     return entry.shadowPipes;
   };
@@ -5058,37 +5137,61 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
     const entry = c3dShaderCache.get(skey);
     if (!entry) return null;
     const pkey = `${fmt}:${depthFmt}`;
-    if (!entry.pipes.has(pkey)) {
+    let holder = entry.pipes.get(pkey);
+    if (!holder) {
       const bufs = entry.usesTangent ? [v3Layout, tangLayout] : [v3Layout];
       const instBufs = entry.usesTangent ? [v3Layout, instLayout, tangLayout] : [v3Layout, instLayout];
-      const p = M15_WEBGPU_BLENDS.map((blend) => device.createRenderPipeline({
-        layout: c3dPipeLayout,
-        vertex: { module: entry.mod, entryPoint: "vs_c3d", buffers: bufs },
-        fragment: { module: entry.mod, entryPoint: "fs_c3d", targets: [{ format: fmt, blend }] },
-        primitive: { topology: "triangle-list", frontFace: "ccw", cullMode: "none" },
-        depthStencil: { format: depthFmt, depthWriteEnabled: true, depthCompare: "less" },
-      }));
-      const pInst = M15_WEBGPU_BLENDS.map((blend) => device.createRenderPipeline({
-        layout: c3dPipeLayout,
-        vertex: { module: entry.mod, entryPoint: "vs_c3d_inst", buffers: instBufs },
-        fragment: { module: entry.mod, entryPoint: "fs_c3d", targets: [{ format: fmt, blend }] },
-        primitive: { topology: "triangle-list", frontFace: "ccw", cullMode: "none" },
-        depthStencil: { format: depthFmt, depthWriteEnabled: true, depthCompare: "less" },
-      }));
-      let pSkinInst = null;
-      if (entry.hasSkin) {
-        const skinBufs = entry.usesTangent ? [v3Layout, instLayout, tangLayout, skinLayout] : [v3Layout, instLayout, skinLayout];
-        pSkinInst = M15_WEBGPU_BLENDS.map((blend) => device.createRenderPipeline({
-          layout: c3dSkinPipeLayout,
-          vertex: { module: entry.mod, entryPoint: "vs_c3d_skin_inst", buffers: skinBufs },
-          fragment: { module: entry.mod, entryPoint: "fs_c3d", targets: [{ format: fmt, blend }] },
-          primitive: { topology: "triangle-list", frontFace: "ccw", cullMode: "none" },
-          depthStencil: { format: depthFmt, depthWriteEnabled: true, depthCompare: "less" },
-        }));
-      }
-      entry.pipes.set(pkey, { p, pInst, pSkinInst, usesTangent: entry.usesTangent });
+      const skinBufs = entry.usesTangent ? [v3Layout, instLayout, tangLayout, skinLayout] : [v3Layout, instLayout, skinLayout];
+      const p = [null, null, null, null];
+      const pInst = [null, null, null, null];
+      const pSkinInst = [null, null, null, null];
+      holder = {
+        usesTangent: entry.usesTangent,
+        hasSkin: entry.hasSkin,
+        getP(blendIdx) {
+          const bi = blendIdx & 3;
+          if (!p[bi]) {
+            p[bi] = device.createRenderPipeline({
+              layout: c3dPipeLayout,
+              vertex: { module: entry.mod, entryPoint: "vs_c3d", buffers: bufs },
+              fragment: { module: entry.mod, entryPoint: "fs_c3d", targets: [{ format: fmt, blend: M15_WEBGPU_BLENDS[bi] }] },
+              primitive: { topology: "triangle-list", frontFace: "ccw", cullMode: "none" },
+              depthStencil: { format: depthFmt, depthWriteEnabled: true, depthCompare: "less" },
+            });
+          }
+          return p[bi];
+        },
+        getPInst(blendIdx) {
+          const bi = blendIdx & 3;
+          if (!pInst[bi]) {
+            pInst[bi] = device.createRenderPipeline({
+              layout: c3dPipeLayout,
+              vertex: { module: entry.mod, entryPoint: "vs_c3d_inst", buffers: instBufs },
+              fragment: { module: entry.mod, entryPoint: "fs_c3d", targets: [{ format: fmt, blend: M15_WEBGPU_BLENDS[bi] }] },
+              primitive: { topology: "triangle-list", frontFace: "ccw", cullMode: "none" },
+              depthStencil: { format: depthFmt, depthWriteEnabled: true, depthCompare: "less" },
+            });
+          }
+          return pInst[bi];
+        },
+        getPSkinInst(blendIdx) {
+          if (!entry.hasSkin) return null;
+          const bi = blendIdx & 3;
+          if (!pSkinInst[bi]) {
+            pSkinInst[bi] = device.createRenderPipeline({
+              layout: c3dSkinPipeLayout,
+              vertex: { module: entry.mod, entryPoint: "vs_c3d_skin_inst", buffers: skinBufs },
+              fragment: { module: entry.mod, entryPoint: "fs_c3d", targets: [{ format: fmt, blend: M15_WEBGPU_BLENDS[bi] }] },
+              primitive: { topology: "triangle-list", frontFace: "ccw", cullMode: "none" },
+              depthStencil: { format: depthFmt, depthWriteEnabled: true, depthCompare: "less" },
+            });
+          }
+          return pSkinInst[bi];
+        },
+      };
+      entry.pipes.set(pkey, holder);
     }
-    return entry.pipes.get(pkey);
+    return holder;
   };
   const getC3dDynPipe = (slot, gen, fmt, depthFmt, hasInst, blendIdx, dt, dnw, cm, isSkinned = false) => {
     const skey = `${slot}:${gen}`;
@@ -5373,7 +5476,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
           entries: [
             { binding: 0, resource: { buffer: ubEnv, size: M15_ENV_BYTES } },
             { binding: 1, resource: dummyShadowView },
-            { binding: 2, resource: { buffer: ubExt3d, size: M15_EXT3D_BYTES } },
+            { binding: 2, resource: { buffer: ubExt3d, offset: 0, size: M15_EXT3D_BYTES } },
           ],
         });
       }
@@ -5383,7 +5486,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
           entries: [
             { binding: 0, resource: { buffer: ubEnvNoTex, size: M15_ENV_BYTES } },
             { binding: 1, resource: dummyShadowView },
-            { binding: 2, resource: { buffer: ubExt3d, size: M15_EXT3D_BYTES } },
+            { binding: 2, resource: { buffer: ubExt3d, offset: 0, size: M15_EXT3D_BYTES } },
           ],
         });
       }
@@ -5405,7 +5508,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
         entries: [
           { binding: 0, resource: { buffer: ubEnv, size: M15_ENV_BYTES } },
           { binding: 1, resource: shadowView },
-          { binding: 2, resource: { buffer: ubExt3d, size: M15_EXT3D_BYTES } },
+          { binding: 2, resource: { buffer: ubExt3d, offset: 0, size: M15_EXT3D_BYTES } },
         ],
       });
       envBgNoTex = device.createBindGroup({
@@ -5413,7 +5516,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
         entries: [
           { binding: 0, resource: { buffer: ubEnvNoTex, size: M15_ENV_BYTES } },
           { binding: 1, resource: shadowView },
-          { binding: 2, resource: { buffer: ubExt3d, size: M15_EXT3D_BYTES } },
+          { binding: 2, resource: { buffer: ubExt3d, offset: 0, size: M15_EXT3D_BYTES } },
         ],
       });
       c3dShBgCache.clear();
@@ -5434,6 +5537,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
           ex.shadowD3Count > lim.maxSd3 || ex.d3ExCount > lim.maxD3x || ex.instCount > lim.maxInst || ex.d2ExCount > lim.maxD2x || ex.rtCount > lim.maxRtd || ex.postfxCount > lim.maxPfx) {
         skinSd3Map.clear();
         skinD3xMap.clear();
+        hasExt3dPending = false;
         return null;
       }
       const sd3 = readM15D3Ex(e.memory, s.sd3.p, ex.shadowD3Count);
@@ -5519,7 +5623,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
       const seenRtSlots = new Set();
       const rtMap = new Map();
       const depthMap = new Map();
-      vpStaging[0] = width; vpStaging[1] = height;
+      vpStaging[0] = curW; vpStaging[1] = curH;
       for (const rt of rtds) {
         if (rt.rtSlot < 1 || rt.rtSlot > maxRtd || rt.width < 1 || rt.height < 1 || rt.width > 4096 || rt.height > 4096) continue;
         seenRtSlots.add(rt.rtSlot);
@@ -5553,6 +5657,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
       if (invalidatePbr || c3dTexBgCache.size > 128) c3dTexBgCache.clear();
       if (invalidatePbr || c3dShBgCache.size > 128) c3dShBgCache.clear();
       if (invalidatePbr || c2dBgCache.size > 128) c2dBgCache.clear();
+      if (invalidatePbr || bg2AnisoCache.size > 128) bg2AnisoCache.clear();
 
       if (d.v3Count > 0) {
         vb3 = ensureGpuBuf(vb3, d.v3Count * 36, GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST).buf;
@@ -5601,6 +5706,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
         pbrBgCache.clear();
         pfxTexBgCache.clear();
         c3dTexBgCache.clear();
+        bg2AnisoCache.clear();
       }
       device.queue.writeBuffer(ub2, 0, vpStaging);
       envStaging.set(mv.u8.subarray(s.env.p, s.env.p + M15_ENV_BYTES), 0);
@@ -5632,7 +5738,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
         mf[42] = vpW;
         mf[43] = vpH;
       };
-      writeExtSlice(0, width, height);
+      writeExtSlice(0, curW, curH);
       for (const rt of rtds) {
         if (rt.rtSlot >= 1 && rt.rtSlot <= maxRtd) writeExtSlice(rt.rtSlot, rt.width, rt.height);
       }
@@ -5661,7 +5767,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
           entries: [
             { binding: 0, resource: { buffer: ubEnv, size: M15_ENV_BYTES } },
             { binding: 1, resource: shadowView || dummyShadowView },
-            { binding: 2, resource: { buffer: ubExt3d, size: M15_EXT3D_BYTES } },
+            { binding: 2, resource: { buffer: ubExt3d, offset: 0, size: M15_EXT3D_BYTES } },
           ],
         });
         envBgNoTex = device.createBindGroup({
@@ -5669,7 +5775,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
           entries: [
             { binding: 0, resource: { buffer: ubEnvNoTex, size: M15_ENV_BYTES } },
             { binding: 1, resource: shadowView || dummyShadowView },
-            { binding: 2, resource: { buffer: ubExt3d, size: M15_EXT3D_BYTES } },
+            { binding: 2, resource: { buffer: ubExt3d, offset: 0, size: M15_EXT3D_BYTES } },
           ],
         });
       }
@@ -5720,8 +5826,8 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
         const x0 = pf.dstX, y0 = pf.dstY, x1 = pf.dstX + pf.dstW, y1 = pf.dstY + pf.dstH;
         const vb = pi * 24;
         pfxVStaging.set([x0, y0, 0, 0, x1, y0, 1, 0, x1, y1, 1, 1, x0, y0, 0, 0, x1, y1, 1, 1, x0, y1, 0, 1], vb);
-        const vpW = pf.targetRt === 0 ? width : (rtMap.get(pf.targetRt)?.desc.width || width);
-        const vpH = pf.targetRt === 0 ? height : (rtMap.get(pf.targetRt)?.desc.height || height);
+        const vpW = pf.targetRt === 0 ? curW : (rtMap.get(pf.targetRt)?.desc.width || curW);
+        const vpH = pf.targetRt === 0 ? curH : (rtMap.get(pf.targetRt)?.desc.height || curH);
         const ub = (pi * M15_PFX_STRIDE) / 4;
         pfxUStaging.set([vpW, vpH, pf.dstW, pf.dstH, pf.kind, pf.timeSec, 0, 0, pf.p0, pf.p1, pf.p2, pf.p3, pf.tintR, pf.tintG, pf.tintB, 1], ub);
       }
@@ -5746,8 +5852,8 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
           const i32 = new Int32Array(c2dDrawsStaging.buffer, base, 16);
           const f = new Float32Array(c2dDrawsStaging.buffer, base, 16);
           const targetRt = u[4] & 0xFF;
-          const vpW = targetRt === 0 ? width : (rtMap.get(targetRt)?.desc.width || width);
-          const vpH = targetRt === 0 ? height : (rtMap.get(targetRt)?.desc.height || height);
+          const vpW = targetRt === 0 ? curW : (rtMap.get(targetRt)?.desc.width || curW);
+          const vpH = targetRt === 0 ? curH : (rtMap.get(targetRt)?.desc.height || curH);
           const nx0 = (f[12] / vpW) * 2 - 1;
           const nx1 = ((f[12] + f[14]) / vpW) * 2 - 1;
           const ny0 = 1 - (f[13] / vpH) * 2;
@@ -5838,20 +5944,21 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
                   : null;
                 if (item.instanceCount > 0) {
                   if (!inRange(item.firstInstance, item.instanceCount, ex.instCount)) continue;
-                  if (shSkinned && shPipes.pSkinInst) {
-                    sp.setPipeline(shPipes.pSkinInst);
+                  if (shSkinned && shPipes.hasSkin) {
+                    const pShSk = shPipes.getPSkinInst();
+                    sp.setPipeline(pShSk);
                     sp.setVertexBuffer(1, instBuf);
                     if (shTangBuf) { sp.setVertexBuffer(2, shTangBuf); sp.setVertexBuffer(3, gm.sbuf); }
                     else { sp.setVertexBuffer(2, gm.sbuf); }
                     sp.setBindGroup(3, bonesBg, [shPalIdx * M15_BONES_BYTES]);
                   } else {
-                    sp.setPipeline(shPipes.pInst);
+                    sp.setPipeline(shPipes.getPInst());
                     sp.setVertexBuffer(1, instBuf);
                     if (shTangBuf) sp.setVertexBuffer(2, shTangBuf);
                   }
                   sp.drawIndexed(item.indexCount, item.instanceCount, item.firstIndex, 0, item.firstInstance);
                 } else {
-                  sp.setPipeline(shPipes.p);
+                  sp.setPipeline(shPipes.getP());
                   if (shTangBuf) sp.setVertexBuffer(1, shTangBuf);
                   sp.drawIndexed(item.indexCount, 1, item.firstIndex, 0, 0);
                 }
@@ -5866,17 +5973,17 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
             if (item.instanceCount > 0) {
               if (!inRange(item.firstInstance, item.instanceCount, ex.instCount)) continue;
               if (shSkinned) {
-                sp.setPipeline(shadowSkinInstPipe);
+                sp.setPipeline(getShadowSkinInstPipe());
                 sp.setVertexBuffer(1, instBuf);
                 sp.setVertexBuffer(2, gm.sbuf);
                 sp.setBindGroup(1, bonesBg, [shPalIdx * M15_BONES_BYTES]);
               } else {
-                sp.setPipeline(shadowInstPipe);
+                sp.setPipeline(getShadowInstPipe());
                 sp.setVertexBuffer(1, instBuf);
               }
               sp.drawIndexed(item.indexCount, item.instanceCount, item.firstIndex, 0, item.firstInstance);
             } else {
-              sp.setPipeline(shadowPipe);
+              sp.setPipeline(getShadowPipe());
               sp.drawIndexed(item.indexCount, 1, item.firstIndex, 0, 0);
             }
           }
@@ -5961,19 +6068,19 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
                 ? (gm ? ((gm.tbuf && gm.tVertCount >= gm.vertCount) ? gm.tbuf : ensureFallbackTang(gm.vertCount)) : ((tb3VertCount >= d.v3Count && tb3VertCount > 0) ? tb3 : ensureFallbackTang(d.v3Count)))
                 : null;
               if (item.instanceCount > 0) {
-                if (d3Skinned && cPipes.pSkinInst) {
-                  pass.setPipeline(useDynC3 ? (getC3dDynPipe(cU[0], cU[1], pipes.fmt, pipes.depthFmt, true, blendIdx, rsDt, rsDnw, rsCm, true) || cPipes.pSkinInst[blendIdx]) : cPipes.pSkinInst[blendIdx]);
+                if (d3Skinned && cPipes.hasSkin) {
+                  pass.setPipeline(useDynC3 ? (getC3dDynPipe(cU[0], cU[1], pipes.fmt, pipes.depthFmt, true, blendIdx, rsDt, rsDnw, rsCm, true) || cPipes.getPSkinInst(blendIdx)) : cPipes.getPSkinInst(blendIdx));
                   pass.setVertexBuffer(1, instBuf);
                   if (cTangBuf) { pass.setVertexBuffer(2, cTangBuf); pass.setVertexBuffer(3, gm.sbuf); }
                   else { pass.setVertexBuffer(2, gm.sbuf); }
                   pass.setBindGroup(3, bonesBg, [d3PalIdx * M15_BONES_BYTES]);
                 } else {
-                  pass.setPipeline(useDynC3 ? (getC3dDynPipe(cU[0], cU[1], pipes.fmt, pipes.depthFmt, true, blendIdx, rsDt, rsDnw, rsCm) || cPipes.pInst[blendIdx]) : cPipes.pInst[blendIdx]);
+                  pass.setPipeline(useDynC3 ? (getC3dDynPipe(cU[0], cU[1], pipes.fmt, pipes.depthFmt, true, blendIdx, rsDt, rsDnw, rsCm) || cPipes.getPInst(blendIdx)) : cPipes.getPInst(blendIdx));
                   pass.setVertexBuffer(1, instBuf);
                   if (cTangBuf) pass.setVertexBuffer(2, cTangBuf);
                 }
               } else {
-                pass.setPipeline(useDynC3 ? (getC3dDynPipe(cU[0], cU[1], pipes.fmt, pipes.depthFmt, false, blendIdx, rsDt, rsDnw, rsCm) || cPipes.p[blendIdx]) : cPipes.p[blendIdx]);
+                pass.setPipeline(useDynC3 ? (getC3dDynPipe(cU[0], cU[1], pipes.fmt, pipes.depthFmt, false, blendIdx, rsDt, rsDnw, rsCm) || cPipes.getP(blendIdx)) : cPipes.getP(blendIdx));
                 if (cTangBuf) pass.setVertexBuffer(1, cTangBuf);
               }
               pass.setBindGroup(0, cEnvBindEnt !== whiteEnt ? c3dUBg : c3dUBgNoEnv, [(c3dIdx1 - 1) * M15_C3D_SCENE_STRIDE, (c3dIdx1 - 1) * M15_C3D_PARAMS_BYTES, rtSlot * M15_EXT3D_STRIDE]);
@@ -6028,25 +6135,25 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
           const useDyn3 = rsOpaque || rsDt !== 0 || rsDnw !== 0 || rsCm !== 0;
           if (item.instanceCount > 0) {
             if (d3Skinned) {
-              pass.setPipeline(useDyn3 ? getDynPipe3(pipes.fmt, pipes.depthFmt, true, blendIdx, rsDt, rsDnw, rsCm, true) : pipes.p3SkinInst[blendIdx]);
+              pass.setPipeline(useDyn3 ? getDynPipe3(pipes.fmt, pipes.depthFmt, true, blendIdx, rsDt, rsDnw, rsCm, true) : pipes.getP3SkinInst(blendIdx));
               pass.setVertexBuffer(1, instBuf);
               pass.setVertexBuffer(2, gm.sbuf);
               pass.setBindGroup(3, bonesBg, [d3PalIdx * M15_BONES_BYTES]);
             } else {
-              pass.setPipeline(useDyn3 ? getDynPipe3(pipes.fmt, pipes.depthFmt, true, blendIdx, rsDt, rsDnw, rsCm) : pipes.p3Inst[blendIdx]);
+              pass.setPipeline(useDyn3 ? getDynPipe3(pipes.fmt, pipes.depthFmt, true, blendIdx, rsDt, rsDnw, rsCm) : pipes.getP3Inst(blendIdx));
               pass.setVertexBuffer(1, instBuf);
             }
           } else {
-            pass.setPipeline(useDyn3 ? getDynPipe3(pipes.fmt, pipes.depthFmt, false, blendIdx, rsDt, rsDnw, rsCm) : pipes.p3[blendIdx]);
+            pass.setPipeline(useDyn3 ? getDynPipe3(pipes.fmt, pipes.depthFmt, false, blendIdx, rsDt, rsDnw, rsCm) : pipes.getP3(blendIdx));
           }
           pass.setBindGroup(0, u3Bg, [item.uniformIdx * M15_U3_STRIDE]);
           pass.setBindGroup(1, bg3);
-          pass.setBindGroup(2, envBindEnt !== whiteEnt ? envBg : envBgNoTex);
+          pass.setBindGroup(2, envBindEnt !== whiteEnt ? envBg : envBgNoTex, [rtSlot * M15_EXT3D_STRIDE]);
           if (item.instanceCount > 0) pass.drawIndexed(item.indexCount, item.instanceCount, item.firstIndex, 0, item.firstInstance);
           else pass.drawIndexed(item.indexCount, 1, item.firstIndex, 0, 0);
         }
         if (drawSky) {
-          pass.setPipeline(pipes.pSky);
+          pass.setPipeline(pipes.getPSky());
           pass.setBindGroup(0, skyBg);
           pass.draw(3, 1, 0, 0);
         }
@@ -6094,10 +6201,27 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
             const ent = texMap.get(safeSlot) || whiteEnt;
             const lin = (item.flags & 2) !== 0;
             const rep = (item.flags & 4) !== 0;
-            const bg = rep ? (lin ? ent.bg2LinRep : ent.bg2NearRep) : (lin ? ent.bg2Lin : ent.bg2Near);
+            const sf2 = (lin ? 1 : 0) | (rep ? 2 : 0);
+            const aniso2 = (lin && safeSlot !== 0) ? (texAnisoMap.get(safeSlot) || 0) : 0;
+            let bg = rep ? (lin ? ent.bg2LinRep : ent.bg2NearRep) : (lin ? ent.bg2Lin : ent.bg2Near);
+            if (aniso2 > 0) {
+              const akey = `${ent.viewId}:${sf2}:${aniso2}`;
+              bg = bg2AnisoCache.get(akey);
+              if (!bg) {
+                bg = device.createBindGroup({
+                  layout: bgl2,
+                  entries: [
+                    { binding: 0, resource: { buffer: ub2, offset: 0, size: 16 } },
+                    { binding: 1, resource: getGpuSampler(sf2, aniso2) },
+                    { binding: 2, resource: ent.view },
+                  ],
+                });
+                bg2AnisoCache.set(akey, bg);
+              }
+            }
             pass.setVertexBuffer(0, vb2);
             pass.setIndexBuffer(ib2, "uint32");
-            pass.setPipeline(pipes.p2[blendIdx]);
+            pass.setPipeline(pipes.getP2(blendIdx));
             pass.setBindGroup(0, bg, [vpOff]);
             pass.drawIndexed(item.indexCount, 1, item.firstIndex, 0, 0);
           } else if (pSeq <= cSeq) {
@@ -6125,7 +6249,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
             }
             pass.setScissorRect(0, 0, vpW, vpH);
             pass.setVertexBuffer(0, vbPfx);
-            pass.setPipeline(pipes.pPfx[blendIdx]);
+            pass.setPipeline(pipes.getPPfx(blendIdx));
             pass.setBindGroup(0, pfxUBg, [idx * M15_PFX_STRIDE]);
             pass.setBindGroup(1, pfxBg);
             pass.draw(6, 1, idx * 6, 0);
@@ -6211,7 +6335,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
           });
           emit3dList(rp3, rtPipes, rt.rtSlot, rtHasSky, 0);
           rp3.end();
-        } else if (rt.depthTexSlot !== 0 && !isCopyDst) {
+        } else if (rt.depthTexSlot !== 0 && !copiedDepthRts.has(rt.rtSlot)) {
           const rpd = enc.beginRenderPass({
             colorAttachments: [],
             depthStencilAttachment: { view: entry.depthView, depthClearValue: 1.0, depthLoadOp: "clear", depthStoreOp: "store" },
@@ -6238,7 +6362,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
           emit3dList(rp3p1, rtPipes, rt.rtSlot, false, 1);
           rp3p1.end();
         }
-        if (rt.depthTexSlot !== 0 && !isCopyDst) depthMap.set(rt.depthTexSlot, { view: entry.depthView, viewId: entry.depthViewId });
+        if (rt.depthTexSlot !== 0 && !copiedDepthRts.has(rt.rtSlot)) depthMap.set(rt.depthTexSlot, { view: entry.depthView, viewId: entry.depthViewId });
         const hasRtPfx = pfxs.some((pf) => pf.targetRt === rt.rtSlot && (pf.flags & 1) !== 0);
         const hasRtOverlay2d = d2x.some((item) => ((item.flags >>> 8) & 255) === rt.rtSlot && (item.flags & 1) !== 0);
         const hasRtC2d = c2ds.some((c2) => c2.targetRt === rt.rtSlot && (c2.flags & 1) !== 0);
@@ -6258,7 +6382,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
       const passMainBg = enc.beginRenderPass({
         colorAttachments: [{ view: targetView, clearValue: unpackClear(d.clearRgba), loadOp: "clear", storeOp: "store" }],
       });
-      emit2dAndPfx(passMainBg, mainPipes, 0, width, height, false);
+      emit2dAndPfx(passMainBg, mainPipes, 0, curW, curH, false);
       passMainBg.end();
 
       const passMain3d = enc.beginRenderPass({
@@ -6272,19 +6396,21 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
       const passMainHud = enc.beginRenderPass({
         colorAttachments: [{ view: targetView, loadOp: "load", storeOp: "store" }],
       });
-      emit2dAndPfx(passMainHud, mainPipes, 0, width, height, true);
+      emit2dAndPfx(passMainHud, mainPipes, 0, curW, curH, true);
       passMainHud.end();
 
       device.queue.submit([enc.finish()]);
       tb3VertCount = 0;
       skinSd3Map.clear();
       skinD3xMap.clear();
+      hasExt3dPending = false;
       return { d, ex };
   };
   const syncCompressedTextures = (descs, bytes) => {
     if (lost || disposed) return;
     const gpuFmts = ["rgba8unorm", "rgba8unorm-srgb", "bc3-rgba-unorm", "bc3-rgba-unorm-srgb", "bc7-rgba-unorm", "bc7-rgba-unorm-srgb", "astc-4x4-unorm", "astc-4x4-unorm-srgb"];
     const seen = new Set();
+    let invalidated = false;
     for (const cd of descs || []) {
       if (!cd.slot || cd.fmt > 7 || (compressedTexMask & (1 << cd.fmt)) === 0) continue;
       if (cd.width < 1 || cd.height < 1 || cd.mipCount < 1 || cd.mipCount > 16) continue;
@@ -6299,7 +6425,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
       const cAniso = ((cd.pad || 0) >>> 2) & 7;
       const cSflags = (cd.pad || 0) & 3;
       if (!cached || !cached.isCompressed || cached.w !== cd.width || cached.h !== cd.height || cached.fmt !== cd.fmt || (cached.mipCount || 1) !== cd.mipCount) {
-        if (cached) cached.tex.destroy();
+        if (cached) { cached.tex.destroy(); invalidated = true; }
         const t = device.createTexture({
           size: [cd.width, cd.height],
           mipLevelCount: cd.mipCount,
@@ -6331,16 +6457,39 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
       if (cached.isCompressed && !seen.has(slot)) {
         cached.tex.destroy();
         texCache.delete(slot);
-        pbrBgCache.clear();
-        pfxTexBgCache.clear();
-        c3dTexBgCache.clear();
+        invalidated = true;
       }
     }
+    if (invalidated) {
+      pbrBgCache.clear();
+      pfxTexBgCache.clear();
+      c3dTexBgCache.clear();
+      c3dShBgCache.clear();
+      c2dBgCache.clear();
+      bg2AnisoCache.clear();
+    }
+  };
+  const resize = (newW, newH, dpr = 1) => {
+    const scale = (typeof dpr === "number" && Number.isFinite(dpr) && dpr > 0) ? dpr : 1;
+    const pw = Math.max(1, Math.min(8192, Math.round(newW * scale)));
+    const ph = Math.max(1, Math.min(8192, Math.round(newH * scale)));
+    if (lost || disposed) return { width: curW, height: curH };
+    if (pw === curW && ph === curH && canvas.width === pw && canvas.height === ph) return { width: curW, height: curH };
+    curW = pw;
+    curH = ph;
+    canvas.width = pw;
+    canvas.height = ph;
+    ctx.configure({ device, format, alphaMode: "opaque" });
+    depthTex.destroy();
+    depthTex = device.createTexture({ size: [curW, curH], format: "depth24plus", usage: GPUTextureUsage.RENDER_ATTACHMENT });
+    depthView = depthTex.createView();
+    return { width: curW, height: curH };
   };
   return {
     name: "webgpu",
     isLost: () => lost,
     compressedTexMask,
+    resize,
     syncMeshes,
     syncCompressedTextures,
     setExt3D,
@@ -6350,7 +6499,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
     syncSkins3D,
     renderPrepared: renderPreparedGpu,
     render(e, s, tick) {
-      if (!callM15Scene(e, s, width, height, tick)) return null;
+      if (!callM15Scene(e, s, curW, curH, tick)) return null;
       return renderPreparedGpu(e, s);
     },
     dispose() {
@@ -6359,6 +6508,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
       pbrBgCache.clear();
       pfxTexBgCache.clear();
       c2dBgCache.clear();
+      bg2AnisoCache.clear();
       c2dShaderCache.clear();
       for (const m of meshCache.values()) { m.vbuf.destroy(); m.ibuf.destroy(); if (m.tbuf) m.tbuf.destroy(); if (m.sbuf) m.sbuf.destroy(); }
       meshCache.clear();
@@ -6380,9 +6530,24 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
   };
 }
 
-function createM15WebGl2Backend(canvas, width, height) {
+function createM15WebGl2Backend(canvas, width, height, opts = {}) {
   const gl = canvas.getContext("webgl2", { antialias: false, depth: true });
   if (!gl) return null;
+  let curW = Math.max(1, Math.min(8192, Math.round(width || 1)));
+  let curH = Math.max(1, Math.min(8192, Math.round(height || 1)));
+  let lost = false;
+  let disposed = false;
+  const onContextLost = (ev) => {
+    ev.preventDefault();
+    lost = true;
+    if (!disposed && typeof opts?.onContextLost === "function") opts.onContextLost(ev);
+    if (!disposed && typeof opts?.onDeviceLost === "function") opts.onDeviceLost({ reason: "destroyed", message: "webglcontextlost" });
+  };
+  const onContextRestored = (ev) => {
+    if (!disposed && typeof opts?.onContextRestored === "function") opts.onContextRestored(ev);
+  };
+  canvas.addEventListener("webglcontextlost", onContextLost);
+  canvas.addEventListener("webglcontextrestored", onContextRestored);
   const hasHdrFbo = Boolean(gl.getExtension("EXT_color_buffer_float") || gl.getExtension("EXT_color_buffer_half_float"));
   const progSh = compileGlProgram(gl, GLSL_M15_VS_SHADOW, GLSL_M15_FS_SHADOW);
   const progShInst = compileGlProgram(gl, GLSL_M15_VS_SHADOW_INST, GLSL_M15_FS_SHADOW);
@@ -6407,7 +6572,7 @@ function createM15WebGl2Backend(canvas, width, height) {
     p3Data: gl.getUniformLocation(prog3, "u_data"), p3Env: gl.getUniformLocation(prog3, "u_env"), p3Ext: gl.getUniformLocation(prog3, "u_ext"), p3Flip: gl.getUniformLocation(prog3, "u_flip_y"), p3Tex: gl.getUniformLocation(prog3, "u_tex"), p3Sh: gl.getUniformLocation(prog3, "u_shadow_tex"), p3Norm: gl.getUniformLocation(prog3, "u_normal_tex"), p3Mr: gl.getUniformLocation(prog3, "u_mr_tex"), p3Em: gl.getUniformLocation(prog3, "u_em_tex"), p3EnvTex: gl.getUniformLocation(prog3, "u_env_tex"),
     p3IData: gl.getUniformLocation(prog3Inst, "u_data"), p3IEnv: gl.getUniformLocation(prog3Inst, "u_env"), p3IExt: gl.getUniformLocation(prog3Inst, "u_ext"), p3IFlip: gl.getUniformLocation(prog3Inst, "u_flip_y"), p3ITex: gl.getUniformLocation(prog3Inst, "u_tex"), p3ISh: gl.getUniformLocation(prog3Inst, "u_shadow_tex"), p3INorm: gl.getUniformLocation(prog3Inst, "u_normal_tex"), p3IMr: gl.getUniformLocation(prog3Inst, "u_mr_tex"), p3IEm: gl.getUniformLocation(prog3Inst, "u_em_tex"), p3IEnvTex: gl.getUniformLocation(prog3Inst, "u_env_tex"),
     p3SkinIData: gl.getUniformLocation(prog3SkinInst, "u_data"), p3SkinIEnv: gl.getUniformLocation(prog3SkinInst, "u_env"), p3SkinIExt: gl.getUniformLocation(prog3SkinInst, "u_ext"), p3SkinIFlip: gl.getUniformLocation(prog3SkinInst, "u_flip_y"), p3SkinITex: gl.getUniformLocation(prog3SkinInst, "u_tex"), p3SkinISh: gl.getUniformLocation(prog3SkinInst, "u_shadow_tex"), p3SkinINorm: gl.getUniformLocation(prog3SkinInst, "u_normal_tex"), p3SkinIMr: gl.getUniformLocation(prog3SkinInst, "u_mr_tex"), p3SkinIEm: gl.getUniformLocation(prog3SkinInst, "u_em_tex"), p3SkinIEnvTex: gl.getUniformLocation(prog3SkinInst, "u_env_tex"),
-    skyData: gl.getUniformLocation(progSky, "u_sky"), skyEnv: gl.getUniformLocation(progSky, "u_env"), skyFlip: gl.getUniformLocation(progSky, "u_flip_y"),
+    skyData: gl.getUniformLocation(progSky, "u_sky"), skyFlip: gl.getUniformLocation(progSky, "u_flip_y"),
     p2Vp: gl.getUniformLocation(prog2, "u_viewport"), p2Flip: gl.getUniformLocation(prog2, "u_flip_y"), p2Tex: gl.getUniformLocation(prog2, "u_tex"),
     pfxVp: gl.getUniformLocation(progPfx, "u_vp"), pfxFlip: gl.getUniformLocation(progPfx, "u_flip_y"), pfxMeta: gl.getUniformLocation(progPfx, "u_meta"), pfxP: gl.getUniformLocation(progPfx, "u_p"), pfxTint: gl.getUniformLocation(progPfx, "u_tint"), pfxSrc: gl.getUniformLocation(progPfx, "u_src"), pfxDepth: gl.getUniformLocation(progPfx, "u_depth"),
   };
@@ -6623,6 +6788,7 @@ function createM15WebGl2Backend(canvas, width, height) {
     return nc;
   };
   const syncMeshes = (descs, vertsBytes, indicesBytes) => {
+    if (lost || disposed || gl.isContextLost()) return;
     const alive = new Set();
     for (const m of descs) {
       if ((m.flags & 2) === 0 || !m.meshSlot) continue;
@@ -6815,6 +6981,7 @@ function createM15WebGl2Backend(canvas, width, height) {
   });
 
   const syncShaders3D = (descs, srcBytes, drawsBytes) => {
+    if (lost || disposed || gl.isContextLost()) return;
     const alive = new Set();
     const src = srcBytes ? (srcBytes instanceof Uint8Array ? srcBytes : new Uint8Array(srcBytes)) : new Uint8Array(0);
     if (Array.isArray(descs)) {
@@ -6871,6 +7038,7 @@ function createM15WebGl2Backend(canvas, width, height) {
   };
 
   const syncShaders2D = (descs, srcBytes, drawsBytes) => {
+    if (lost || disposed || gl.isContextLost()) return;
     const alive = new Set();
     const src = srcBytes ? (srcBytes instanceof Uint8Array ? srcBytes : new Uint8Array(srcBytes)) : new Uint8Array(0);
     if (Array.isArray(descs)) {
@@ -6907,6 +7075,7 @@ function createM15WebGl2Backend(canvas, width, height) {
   };
 
   const syncTangents3D = (v3TangsF32, meshDescs, meshTangsF32) => {
+    if (lost || disposed || gl.isContextLost()) return;
     gl.bindVertexArray(null);
     if (v3TangsF32 && v3TangsF32.length >= 4) {
       const vc = Math.floor(v3TangsF32.length / 4);
@@ -6954,6 +7123,7 @@ function createM15WebGl2Backend(canvas, width, height) {
   };
 
   const syncSkins3D = (meshDescs, jointsU8, weightsF32, palettesF32, bindings) => {
+    if (lost || disposed || gl.isContextLost()) return;
     gl.bindVertexArray(null);
     skinSd3Map.clear();
     skinD3xMap.clear();
@@ -7017,6 +7187,7 @@ function createM15WebGl2Backend(canvas, width, height) {
   };
 
   const renderPreparedGl = (e, s) => {
+      if (lost || disposed || gl.isContextLost()) return null;
       if (!getViews) getViews = makeMemViews(e.memory);
       const mv = getViews();
       const d = readSceneHdr(e.memory, s.hdr.p);
@@ -7027,6 +7198,7 @@ function createM15WebGl2Backend(canvas, width, height) {
           ex.shadowD3Count > lim.maxSd3 || ex.d3ExCount > lim.maxD3x || ex.instCount > lim.maxInst || ex.d2ExCount > lim.maxD2x || ex.rtCount > lim.maxRtd || ex.postfxCount > lim.maxPfx) {
         skinSd3Map.clear();
         skinD3xMap.clear();
+        hasExt3dPending = false;
         return null;
       }
       const sd3 = readM15D3Ex(e.memory, s.sd3.p, ex.shadowD3Count);
@@ -7035,7 +7207,7 @@ function createM15WebGl2Backend(canvas, width, height) {
       const rtds = readM15RtDescs(e.memory, s.rtd.p, ex.rtCount);
       const pfxs = readM15PostFx(e.memory, s.pfx.p, ex.postfxCount);
       const envRaw = mv.f32.subarray(s.env.p >>> 2, (s.env.p >>> 2) + 36);
-      const skyArr = mv.f32.subarray(s.sky.p >>> 2, (s.sky.p >>> 2) + 32);
+      const skyArr = mv.f32.subarray(s.sky.p >>> 2, (s.sky.p >>> 2) + 48);
       if (!ex.hasExt3d && !hasExt3dPending) {
         ext3dF32.fill(0);
         ext3dF32[2] = 0.2;
@@ -7171,7 +7343,7 @@ function createM15WebGl2Backend(canvas, width, height) {
           const i32 = new Int32Array(c2dDrawsStaging.buffer, base, 16);
           const f = new Float32Array(c2dDrawsStaging.buffer, base, 16);
           const targetRt = u[4] & 0xFF;
-          let vpW = width, vpH = height;
+          let vpW = curW, vpH = curH;
           if (targetRt > 0) {
             for (const rt of rtds) {
               if (rt.rtSlot === targetRt) { vpW = rt.width; vpH = rt.height; break; }
@@ -7335,6 +7507,8 @@ function createM15WebGl2Backend(canvas, width, height) {
 
       const emit3d = (rtSlot, vpW, vpH, flipY, drawSky, depthMapGl, phaseFilter = null) => {
         const selfTex = rtSlot > 0 ? (rtSelfTex.get(rtSlot) || 0) : 0;
+        ext3dF32[42] = vpW;
+        ext3dF32[43] = vpH;
         gl.enable(gl.DEPTH_TEST);
         gl.depthMask(true);
         gl.depthFunc(gl.LESS);
@@ -7577,7 +7751,6 @@ function createM15WebGl2Backend(canvas, width, height) {
           gl.disable(gl.BLEND);
           gl.useProgram(progSky);
           gl.uniform4fv(locs.skyData, skyArr);
-          gl.uniform4fv(locs.skyEnv, envRaw);
           gl.uniform1f(locs.skyFlip, flipY);
           gl.bindVertexArray(vaoSky);
           gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -7638,14 +7811,15 @@ function createM15WebGl2Backend(canvas, width, height) {
             gl.bindVertexArray(vao2);
             const safeSlot = (selfTex !== 0 && item.texSlot === selfTex) ? 0 : item.texSlot;
             const t = texMap.get(safeSlot) || whiteTex;
-            const f = (item.flags & 2) !== 0 ? gl.LINEAR : gl.NEAREST;
-            const wm = (item.flags & 4) !== 0 ? gl.REPEAT : gl.CLAMP_TO_EDGE;
+            const lin = (item.flags & 2) !== 0;
+            const rep = (item.flags & 4) !== 0;
+            const sf2 = (lin ? 1 : 0) | (rep ? 2 : 0);
+            const aniso2 = (lin && safeSlot !== 0) ? (texAnisoMap.get(safeSlot) || 0) : 0;
+            const hasMip2 = safeSlot !== 0 && texHasMips.has(safeSlot);
             gl.bindTexture(gl.TEXTURE_2D, t);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, f);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, f);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wm);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wm);
+            gl.bindSampler(0, getGlSampler(sf2, aniso2, hasMip2));
             gl.drawElements(gl.TRIANGLES, item.indexCount, gl.UNSIGNED_INT, item.firstIndex * 4);
+            gl.bindSampler(0, null);
             gl.disable(gl.SCISSOR_TEST);
           } else if (pSeq <= cSeq) {
             const pf = pfxs[pi];
@@ -7660,21 +7834,18 @@ function createM15WebGl2Backend(canvas, width, height) {
             const dt = (pf.depthTexSlot !== 0 && depthMapGl.get(pf.depthTexSlot)) || dummyDepthTex;
             gl.bindTexture(gl.TEXTURE_2D, dt);
             gl.activeTexture(gl.TEXTURE0);
-            gl.bindSampler(0, null);
+            gl.bindSampler(0, glSamplers[1]);
             gl.bindVertexArray(vaoPfx);
             setGlBlend((pf.flags >>> 3) & 3);
             const safeSrc = (selfTex !== 0 && pf.srcTexSlot === selfTex) ? 0 : pf.srcTexSlot;
             const t = texMap.get(safeSrc) || whiteTex;
             gl.bindTexture(gl.TEXTURE_2D, t);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
             gl.uniform4f(locs.pfxVp, vpW, vpH, pf.dstW, pf.dstH);
             gl.uniform4f(locs.pfxMeta, pf.kind, pf.timeSec, 0, 0);
             gl.uniform4f(locs.pfxP, pf.p0, pf.p1, pf.p2, pf.p3);
             gl.uniform4f(locs.pfxTint, pf.tintR, pf.tintG, pf.tintB, 1);
             gl.drawArrays(gl.TRIANGLES, idx * 6, 6);
+            gl.bindSampler(0, null);
           } else {
             const c2 = c2ds[ci++];
             const cEnt = c2dProgCache.get(`${c2.slot}:${c2.gen}`);
@@ -7777,14 +7948,13 @@ function createM15WebGl2Backend(canvas, width, height) {
         if (!seenRtSlots.has(rt.rtSlot)) continue;
         const cached = rtCache.get(rt.rtSlot);
         if (!cached) continue;
-        const isCopyDstGl = rt.copyDepthFromRt > 0;
         gl.bindFramebuffer(gl.FRAMEBUFFER, cached.fbo);
         const rc = unpackClear(rt.clearRgba);
         gl.viewport(0, 0, rt.width, rt.height);
         gl.disable(gl.SCISSOR_TEST);
         gl.clearColor(rc.r, rc.g, rc.b, rc.a);
         gl.clearDepth(1.0);
-        gl.clear(gl.COLOR_BUFFER_BIT | ((isCopyDstGl || copiedDepthRtsGl.has(rt.rtSlot)) ? 0 : gl.DEPTH_BUFFER_BIT));
+        gl.clear(gl.COLOR_BUFFER_BIT | (copiedDepthRtsGl.has(rt.rtSlot) ? 0 : gl.DEPTH_BUFFER_BIT));
         gl.bindFramebuffer(gl.FRAMEBUFFER, cached.colorFbo);
         emit2dAndPfxGl(rt.rtSlot, rt.width, rt.height, -1.0, false, depthMapGl);
         gl.bindFramebuffer(gl.FRAMEBUFFER, cached.fbo);
@@ -7811,7 +7981,7 @@ function createM15WebGl2Backend(canvas, width, height) {
         }
         // Bind color-only FBO during overlay PostFX so reading this RT's depthTex never triggers a GL feedback loop.
         gl.bindFramebuffer(gl.FRAMEBUFFER, cached.colorFbo);
-        if (rt.depthTexSlot !== 0 && !isCopyDstGl) depthMapGl.set(rt.depthTexSlot, cached.depthTex);
+        if (rt.depthTexSlot !== 0 && !copiedDepthRtsGl.has(rt.rtSlot)) depthMapGl.set(rt.depthTexSlot, cached.depthTex);
         emit2dAndPfxGl(rt.rtSlot, rt.width, rt.height, -1.0, true, depthMapGl);
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         if (rt.texSlot !== 0) texMap.set(rt.texSlot, cached.colorTex);
@@ -7819,19 +7989,20 @@ function createM15WebGl2Backend(canvas, width, height) {
 
       // 3. Main canvas pass.
       const mc = unpackClear(d.clearRgba);
-      gl.viewport(0, 0, width, height);
+      gl.viewport(0, 0, curW, curH);
       gl.disable(gl.SCISSOR_TEST);
       gl.clearColor(mc.r, mc.g, mc.b, mc.a);
       gl.clearDepth(1.0);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-      emit2dAndPfxGl(0, width, height, 1.0, false, depthMapGl);
+      emit2dAndPfxGl(0, curW, curH, 1.0, false, depthMapGl);
       const mainHasSkyGl = (ex.hasSkybox & 1) !== 0 && (ex.hasSkybox >>> 8) === 0;
-      emit3d(0, width, height, 1.0, mainHasSkyGl, depthMapGl);
-      emit2dAndPfxGl(0, width, height, 1.0, true, depthMapGl);
+      emit3d(0, curW, curH, 1.0, mainHasSkyGl, depthMapGl);
+      emit2dAndPfxGl(0, curW, curH, 1.0, true, depthMapGl);
       gl.bindVertexArray(null);
       tb3VertCount = 0;
       skinSd3Map.clear();
       skinD3xMap.clear();
+      hasExt3dPending = false;
       return { d, ex };
   };
   const extS3tc = gl.getExtension("WEBGL_compressed_texture_s3tc");
@@ -7844,6 +8015,7 @@ function createM15WebGl2Backend(canvas, width, height) {
     | (extBptc ? (1 << 4) | (1 << 5) : 0)
     | (extAstc ? (1 << 6) | (1 << 7) : 0);
   const syncCompressedTextures = (descs, bytes) => {
+    if (lost || disposed || gl.isContextLost()) return;
     const glIntFmts = [
       gl.RGBA8, gl.SRGB8_ALPHA8,
       extS3tc ? extS3tc.COMPRESSED_RGBA_S3TC_DXT5_EXT : 0,
@@ -7908,9 +8080,23 @@ function createM15WebGl2Backend(canvas, width, height) {
       }
     }
   };
+  const resize = (newW, newH, dpr = 1) => {
+    const scale = (typeof dpr === "number" && Number.isFinite(dpr) && dpr > 0) ? dpr : 1;
+    const pw = Math.max(1, Math.min(8192, Math.round(newW * scale)));
+    const ph = Math.max(1, Math.min(8192, Math.round(newH * scale)));
+    if (lost || disposed || gl.isContextLost()) return { width: curW, height: curH };
+    if (pw === curW && ph === curH && canvas.width === pw && canvas.height === ph) return { width: curW, height: curH };
+    curW = pw;
+    curH = ph;
+    canvas.width = pw;
+    canvas.height = ph;
+    return { width: curW, height: curH };
+  };
   return {
     name: "webgl2",
+    isLost: () => lost || gl.isContextLost(),
     compressedTexMask,
+    resize,
     syncMeshes,
     syncCompressedTextures,
     setExt3D,
@@ -7920,10 +8106,14 @@ function createM15WebGl2Backend(canvas, width, height) {
     syncSkins3D,
     renderPrepared: renderPreparedGl,
     render(e, s, tick) {
-      if (!callM15Scene(e, s, width, height, tick)) return null;
+      if (!callM15Scene(e, s, curW, curH, tick)) return null;
       return renderPreparedGl(e, s);
     },
     dispose() {
+      disposed = true;
+      lost = true;
+      canvas.removeEventListener("webglcontextlost", onContextLost);
+      canvas.removeEventListener("webglcontextrestored", onContextRestored);
       for (const m of meshCache.values()) {
         gl.deleteVertexArray(m.vao3);
         gl.deleteVertexArray(m.vao3Inst);
@@ -8462,35 +8652,83 @@ export async function createM15WebRenderer({
   height = 480,
   preferredBackend = "auto",
   allowSoftwareAdapter = false,
+  fallbackOnLost = true,
+  onFallback = null,
   onDeviceLost = null,
   onUncapturedError = null,
+  onContextLost = null,
+  onContextRestored = null,
 }) {
-  canvas.width = width;
-  canvas.height = height;
-  let backend = null;
+  let activeCanvas = canvas;
+  let curW = Math.max(1, Math.min(8192, Math.round(width || 1)));
+  let curH = Math.max(1, Math.min(8192, Math.round(height || 1)));
+  let disposed = false;
+  let active = null;
+  activeCanvas.width = curW;
+  activeCanvas.height = curH;
+  const glOpts = { onContextLost, onContextRestored, onDeviceLost };
+  const handleGpuLost = (info) => {
+    if (!disposed && preferredBackend === "auto" && fallbackOnLost && active && active.name === "webgpu") {
+      const prevCanvas = activeCanvas;
+      try { active.dispose(); } catch {}
+      let glBackend = createM15WebGl2Backend(activeCanvas, curW, curH, glOpts);
+      if (!glBackend && activeCanvas.parentNode && typeof document !== "undefined" && typeof document.createElement === "function") {
+        const nextCanvas = document.createElement("canvas");
+        nextCanvas.id = activeCanvas.id;
+        nextCanvas.className = activeCanvas.className;
+        nextCanvas.style.cssText = activeCanvas.style.cssText;
+        nextCanvas.width = curW;
+        nextCanvas.height = curH;
+        nextCanvas.tabIndex = activeCanvas.tabIndex;
+        if (activeCanvas.ariaLabel) nextCanvas.ariaLabel = activeCanvas.ariaLabel;
+        activeCanvas.parentNode.replaceChild(nextCanvas, activeCanvas);
+        activeCanvas = nextCanvas;
+        glBackend = createM15WebGl2Backend(activeCanvas, curW, curH, glOpts);
+      }
+      if (glBackend) {
+        active = glBackend;
+        if (typeof onFallback === "function") {
+          onFallback({ backend: "webgl2", canvas: activeCanvas, previousCanvas: prevCanvas, info });
+        }
+      }
+    }
+    if (typeof onDeviceLost === "function") onDeviceLost(info);
+  };
   if (preferredBackend === "auto" || preferredBackend === "webgpu") {
-    backend = await createM15WebGpuBackend(canvas, width, height, { allowSoftwareAdapter, onDeviceLost, onUncapturedError });
-    if (!backend && preferredBackend === "webgpu") throw new Error("WebGPU requested but unavailable for M15");
+    active = await createM15WebGpuBackend(activeCanvas, curW, curH, { allowSoftwareAdapter, onDeviceLost: handleGpuLost, onUncapturedError });
+    if (!active && preferredBackend === "webgpu") throw new Error("WebGPU requested but unavailable for M15");
   }
-  if (!backend && (preferredBackend === "auto" || preferredBackend === "webgl2")) {
-    backend = createM15WebGl2Backend(canvas, width, height);
-    if (!backend && preferredBackend === "webgl2") throw new Error("WebGL2 requested but unavailable for M15");
+  if (!active && (preferredBackend === "auto" || preferredBackend === "webgl2")) {
+    active = createM15WebGl2Backend(activeCanvas, curW, curH, glOpts);
+    if (!active && preferredBackend === "webgl2") throw new Error("WebGL2 requested but unavailable for M15");
   }
-  if (!backend) throw new Error("neither WebGPU nor WebGL2 available for M15");
+  if (!active) throw new Error("neither WebGPU nor WebGL2 available for M15");
   return {
-    backend: backend.name,
-    isLost: backend.isLost || (() => false),
-    compressedTexMask: backend.compressedTexMask || 3,
-    syncMeshes: backend.syncMeshes,
-    syncCompressedTextures: backend.syncCompressedTextures,
-    setExt3D: backend.setExt3D,
-    syncShaders3D: backend.syncShaders3D,
-    syncShaders2D: backend.syncShaders2D,
-    syncTangents3D: backend.syncTangents3D,
-    syncSkins3D: backend.syncSkins3D,
-    renderPrepared: backend.renderPrepared,
-    render: backend.render,
-    dispose: backend.dispose,
+    get name() { return active.name; },
+    get backend() { return active.name; },
+    get canvas() { return activeCanvas; },
+    get compressedTexMask() { return active.compressedTexMask || 3; },
+    isLost: () => (active.isLost ? active.isLost() : false),
+    resize(newW, newH, dpr = 1) {
+      const out = active.resize ? active.resize(newW, newH, dpr) : { width: curW, height: curH };
+      curW = out.width;
+      curH = out.height;
+      return out;
+    },
+    syncMeshes: (...args) => active.syncMeshes(...args),
+    syncCompressedTextures: (...args) => active.syncCompressedTextures(...args),
+    setExt3D: (...args) => active.setExt3D(...args),
+    syncShaders3D: (...args) => active.syncShaders3D(...args),
+    syncShaders2D: (...args) => active.syncShaders2D(...args),
+    syncTangents3D: (...args) => active.syncTangents3D(...args),
+    syncSkins3D: (...args) => active.syncSkins3D(...args),
+    renderPrepared: (...args) => active.renderPrepared(...args),
+    render: (...args) => active.render(...args),
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      active.dispose();
+    },
   };
 }
 
@@ -8501,8 +8739,13 @@ export async function mountM15Web({
   height = 480,
   preferredBackend = "auto",
   allowSoftwareAdapter = false,
+  fallbackOnLost = true,
+  onFallback = null,
   onDeviceLost = null,
   onUncapturedError = null,
+  onContextLost = null,
+  onContextRestored = null,
+  observeResize = false,
   limits = null,
   onBeforeRender = null,
   onFrame = null,
@@ -8514,24 +8757,28 @@ export async function mountM15Web({
   const e = instance.exports;
   if (typeof e.__wasm_call_ctors === "function") e.__wasm_call_ctors();
 
-  canvas.width = width;
-  canvas.height = height;
   const s = allocM15Scratch(e, limits);
-
   let backend = null;
   try {
-    if (preferredBackend === "auto" || preferredBackend === "webgpu") {
-      backend = await createM15WebGpuBackend(canvas, width, height, { allowSoftwareAdapter, onDeviceLost, onUncapturedError });
-      if (!backend && preferredBackend === "webgpu") throw new Error("WebGPU requested but unavailable for M15");
-    }
-    if (!backend && (preferredBackend === "auto" || preferredBackend === "webgl2")) {
-      backend = createM15WebGl2Backend(canvas, width, height);
-      if (!backend && preferredBackend === "webgl2") throw new Error("WebGL2 requested but unavailable for M15");
-    }
-    if (!backend) throw new Error("neither WebGPU nor WebGL2 available for M15");
+    backend = await createM15WebRenderer({
+      canvas, width, height, preferredBackend, allowSoftwareAdapter,
+      fallbackOnLost, onFallback, onDeviceLost, onUncapturedError,
+      onContextLost, onContextRestored,
+    });
   } catch (err) {
     freeM15Scratch(e, s);
     throw err;
+  }
+
+  let ro = null;
+  if (observeResize && typeof ResizeObserver === "function") {
+    ro = new ResizeObserver((entries) => {
+      const cr = entries && entries[0] && entries[0].contentRect;
+      if (cr && cr.width > 0 && cr.height > 0) {
+        backend.resize(cr.width, cr.height, (typeof window !== "undefined" && window.devicePixelRatio) || 1);
+      }
+    });
+    ro.observe(canvas);
   }
 
   let tick = 0;
@@ -8550,6 +8797,7 @@ export async function mountM15Web({
     if (disposed) return;
     disposed = true;
     cancelAnimationFrame(rafId);
+    if (ro) { ro.disconnect(); ro = null; }
     backend.dispose();
     freeM15Scratch(e, s);
   };
@@ -8561,9 +8809,11 @@ export async function mountM15Web({
   }
 
   return {
-    backend: backend.name,
-    isLost: backend.isLost || (() => false),
-    compressedTexMask: backend.compressedTexMask || 3,
+    get backend() { return backend.backend; },
+    get canvas() { return backend.canvas; },
+    get compressedTexMask() { return backend.compressedTexMask; },
+    isLost: () => backend.isLost(),
+    resize: (newW, newH, dpr = 1) => backend.resize(newW, newH, dpr),
     syncMeshes: backend.syncMeshes,
     syncCompressedTextures: backend.syncCompressedTextures,
     syncShaders2D: backend.syncShaders2D,
@@ -8607,15 +8857,7 @@ export async function mountShowcaseWeb({
     cdesc = must(16 * 40); cdraw = must(32 * 1552); csrc = must(262144);
     c2desc = must(8 * 32); c2draw = must(8 * 352); c2src = must(65536);
     v3t = must(lim.maxV3 * 16); tmd = must(8 * 16); tmt = must(lim.maxV3 * 16); tc = must(16);
-    if (preferredBackend === "auto" || preferredBackend === "webgpu") {
-      backend = await createM15WebGpuBackend(canvas, width, height);
-      if (!backend && preferredBackend === "webgpu") throw new Error("WebGPU requested but unavailable for showcase");
-    }
-    if (!backend && (preferredBackend === "auto" || preferredBackend === "webgl2")) {
-      backend = createM15WebGl2Backend(canvas, width, height);
-      if (!backend && preferredBackend === "webgl2") throw new Error("WebGL2 requested but unavailable for showcase");
-    }
-    if (!backend) throw new Error("neither WebGPU nor WebGL2 available for showcase");
+    backend = await createM15WebRenderer({ canvas, width, height, preferredBackend });
   } catch (err) {
     for (const b of extras) e.blood_free(b.p, b.n);
     freeM15Scratch(e, s);
