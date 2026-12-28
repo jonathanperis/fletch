@@ -194,8 +194,41 @@ static void fletch_mac_stop_haptic_player(id __strong *slot);
 @implementation FletchMacCtx
 
 - (void)pushEventKind:(uint32_t)kind code:(uint32_t)code a:(float)a b:(float)b {
+    if (kind == FLETCH_EV_MOUSE_MOVE && evCount > 0u) {
+        uint32_t last = (evTail + FLETCH_EV_CAP - 1u) % FLETCH_EV_CAP;
+        if (events[last].kind == FLETCH_EV_MOUSE_MOVE && events[last].code == code) {
+            if (code == 1u) {
+                events[last].a += a;
+                events[last].b += b;
+            } else {
+                events[last].a = a;
+                events[last].b = b;
+            }
+            return;
+        }
+    }
     if (evCount >= FLETCH_EV_CAP) {
-        return;
+        if (kind == FLETCH_EV_MOUSE_MOVE) {
+            return;
+        }
+        uint32_t dropIdx = FLETCH_EV_CAP;
+        for (uint32_t k = 0u; k < evCount; k++) {
+            uint32_t idx = (evHead + k) % FLETCH_EV_CAP;
+            if (events[idx].kind == FLETCH_EV_MOUSE_MOVE) {
+                dropIdx = k;
+                break;
+            }
+        }
+        if (dropIdx == FLETCH_EV_CAP) {
+            return;
+        }
+        for (uint32_t k = dropIdx; k + 1u < evCount; k++) {
+            uint32_t dst = (evHead + k) % FLETCH_EV_CAP;
+            uint32_t src = (evHead + k + 1u) % FLETCH_EV_CAP;
+            events[dst] = events[src];
+        }
+        evTail = (evTail + FLETCH_EV_CAP - 1u) % FLETCH_EV_CAP;
+        evCount -= 1u;
     }
     FletchMacEvent ev;
     ev.kind = kind;
@@ -239,7 +272,11 @@ static void fletch_mac_stop_haptic_player(id __strong *slot);
     height = newH;
     scale = (float)s;
     metalLayer.contentsScale = s;
-    metalLayer.drawableSize = CGSizeMake((CGFloat)newW * s, (CGFloat)newH * s);
+    uint32_t dw = (uint32_t)((double)newW * (double)s + 0.5);
+    uint32_t dh = (uint32_t)((double)newH * (double)s + 0.5);
+    if (dw < 1u) dw = 1u;
+    if (dh < 1u) dh = 1u;
+    metalLayer.drawableSize = CGSizeMake((CGFloat)dw, (CGFloat)dh);
     [self pushEventKind:FLETCH_EV_RESIZE code:0u a:(float)newW b:(float)newH];
 }
 
@@ -288,6 +325,14 @@ static void fletch_mac_stop_haptic_player(id __strong *slot);
     for (int hi = 0; hi < 4; hi++) {
         fletch_mac_stop_haptic_player(&hapticPlayersL[hi]);
         fletch_mac_stop_haptic_player(&hapticPlayersR[hi]);
+    }
+    if (cursorLocked) {
+        CGAssociateMouseAndMouseCursorPosition(true);
+        cursorLocked = NO;
+    }
+    if (cursorHidden) {
+        [NSCursor unhide];
+        cursorHidden = NO;
     }
     if (metalView != nil) {
         [metalView.inputContext discardMarkedText];
@@ -504,6 +549,10 @@ static uint32_t fletch_mac_utf8_snap_cursor(const char *s, size_t len, size_t cu
     if (event.type == NSEventTypeKeyDown && (event.modifierFlags & NSEventModifierFlagCommand) != 0) {
         int32_t key = map_mac_keycode(event.keyCode);
         if (key >= 0 && key < 82) {
+            NSEventModifierFlags extra = event.modifierFlags & (NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift);
+            if (extra == 0 && (key == 16 || key == 7 || key == 12)) {
+                return NO;
+            }
             c->cmdHeldKeys[key] = 1u;
             [c pushEventKind:(event.isARepeat ? FLETCH_EV_KEY_REPEAT : FLETCH_EV_KEY_DOWN)
                         code:(uint32_t)key
@@ -748,7 +797,7 @@ static uint32_t fletch_mac_utf8_snap_cursor(const char *s, size_t len, size_t cu
     FletchMacCtx *c = ctx;
     if (c == nil) return;
     NSPoint p = [self toTopLeft:event];
-    [c pushEventKind:FLETCH_EV_MOUSE_MOVE code:0u a:(float)p.x b:(float)p.y];
+    if (!c->cursorLocked) [c pushEventKind:FLETCH_EV_MOUSE_MOVE code:0u a:(float)p.x b:(float)p.y];
     [c pushEventKind:FLETCH_EV_MOUSE_DOWN code:0u a:(float)p.x b:(float)p.y];
 }
 
@@ -756,7 +805,7 @@ static uint32_t fletch_mac_utf8_snap_cursor(const char *s, size_t len, size_t cu
     FletchMacCtx *c = ctx;
     if (c == nil) return;
     NSPoint p = [self toTopLeft:event];
-    [c pushEventKind:FLETCH_EV_MOUSE_MOVE code:0u a:(float)p.x b:(float)p.y];
+    if (!c->cursorLocked) [c pushEventKind:FLETCH_EV_MOUSE_MOVE code:0u a:(float)p.x b:(float)p.y];
     [c pushEventKind:FLETCH_EV_MOUSE_UP code:0u a:(float)p.x b:(float)p.y];
 }
 
@@ -764,7 +813,7 @@ static uint32_t fletch_mac_utf8_snap_cursor(const char *s, size_t len, size_t cu
     FletchMacCtx *c = ctx;
     if (c == nil) return;
     NSPoint p = [self toTopLeft:event];
-    [c pushEventKind:FLETCH_EV_MOUSE_MOVE code:0u a:(float)p.x b:(float)p.y];
+    if (!c->cursorLocked) [c pushEventKind:FLETCH_EV_MOUSE_MOVE code:0u a:(float)p.x b:(float)p.y];
     [c pushEventKind:FLETCH_EV_MOUSE_DOWN code:1u a:(float)p.x b:(float)p.y];
 }
 
@@ -772,7 +821,7 @@ static uint32_t fletch_mac_utf8_snap_cursor(const char *s, size_t len, size_t cu
     FletchMacCtx *c = ctx;
     if (c == nil) return;
     NSPoint p = [self toTopLeft:event];
-    [c pushEventKind:FLETCH_EV_MOUSE_MOVE code:0u a:(float)p.x b:(float)p.y];
+    if (!c->cursorLocked) [c pushEventKind:FLETCH_EV_MOUSE_MOVE code:0u a:(float)p.x b:(float)p.y];
     [c pushEventKind:FLETCH_EV_MOUSE_UP code:1u a:(float)p.x b:(float)p.y];
 }
 
@@ -892,7 +941,7 @@ uint64_t fletch_mac_offscreen_create(uint32_t w, uint32_t h) {
                                                              width:w
                                                             height:h
                                                          mipmapped:NO];
-        td.storageMode = MTLStorageModeShared;
+        td.storageMode = MTLStorageModePrivate;
         td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
         id<MTLTexture> target = [ctx->device newTextureWithDescriptor:td];
         if (target == nil) {
@@ -1470,6 +1519,7 @@ uint64_t fletch_mac_audio_create(uint32_t sample_rate, int32_t headless_null) {
     }
     atomic_init(&ac->stopping, 0);
     atomic_init(&ac->audio_live, 0);
+    atomic_init(&ac->pull_started, 0);
     ac->sample_rate = sr;
     ac->headless = headless_null;
     uint32_t usable_cap = headless_null ? sr : 1024u;
@@ -1861,7 +1911,7 @@ int32_t fletch_mac_clipboard_get(uint8_t *out_utf8, size_t cap) {
         const char *utf8 = [s UTF8String];
         if (utf8 == NULL) return 0;
         size_t len = strlen(utf8);
-        size_t cp = len < cap ? len : cap;
+        size_t cp = fletch_mac_utf8_trunc_len(utf8, len, cap);
         if (cp > 0u) memcpy(out_utf8, utf8, cp);
         return (cp > (size_t)INT32_MAX) ? INT32_MAX : (int32_t)cp;
     }
@@ -1891,6 +1941,8 @@ static NSArray<NSString *> *fletch_mac_parse_filter_exts(const char *filter_spec
         NSString *list = [entry substringFromIndex:bar.location + 1u];
         for (NSString *raw in [list componentsSeparatedByString:@","]) {
             NSString *ext = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+            if ([ext hasPrefix:@"*."]) ext = [ext substringFromIndex:2u];
+            else if ([ext hasPrefix:@"."]) ext = [ext substringFromIndex:1u];
             if (ext.length > 0u && ![ext isEqualToString:@"*"]) {
                 [exts addObject:ext];
             }
@@ -2030,10 +2082,13 @@ int32_t fletch_mac_file_dialog_poll(uint8_t *out_utf8, size_t cap, int32_t *out_
     int32_t st = g_fletch_mac_dlg_status;
     int32_t wrote = 0;
     if (st == 2) {
-        size_t cp = (out_utf8 != NULL && g_fletch_mac_dlg_len <= cap) ? g_fletch_mac_dlg_len : 0u;
-        if (cp > 0u) {
-            memcpy(out_utf8, g_fletch_mac_dlg_path, cp);
-            wrote = (int32_t)cp;
+        if (g_fletch_mac_dlg_len > cap) {
+            NSLog(@"fletch_mac: selected file path length %zu exceeds buffer cap %zu", g_fletch_mac_dlg_len, cap);
+            st = 3;
+            wrote = -1;
+        } else if (out_utf8 != NULL && g_fletch_mac_dlg_len > 0u) {
+            memcpy(out_utf8, g_fletch_mac_dlg_path, g_fletch_mac_dlg_len);
+            wrote = (int32_t)g_fletch_mac_dlg_len;
         }
         g_fletch_mac_dlg_status = 0;
         g_fletch_mac_dlg_len = 0u;

@@ -350,54 +350,7 @@ static const char *const kFletchMetalShaderSource =
     "    return out;\n"
     "}\n"
     "\n"
-    "vertex Varyings fletch_vs_3d(\n"
-    "    uint vid [[vertex_id]],\n"
-    "    device const FletchVertex3D *verts [[buffer(0)]],\n"
-    "    constant FletchUniforms3D &u [[buffer(1)]]\n"
-    ") {\n"
-    "    FletchVertex3D v = verts[vid];\n"
-    "    float4x4 mvp = float4x4(\n"
-    "        float4(u.mvp[0], u.mvp[1], u.mvp[2], u.mvp[3]),\n"
-    "        float4(u.mvp[4], u.mvp[5], u.mvp[6], u.mvp[7]),\n"
-    "        float4(u.mvp[8], u.mvp[9], u.mvp[10], u.mvp[11]),\n"
-    "        float4(u.mvp[12], u.mvp[13], u.mvp[14], u.mvp[15])\n"
-    "    );\n"
-    "    Varyings out;\n"
-    "    float3 wpos = float3(v.px, v.py, v.pz);\n"
-    "    out.position = mvp * float4(wpos, 1.0f);\n"
-    "    out.uv = float2(v.u, v.v);\n"
-    "    float3 n = float3(v.nx, v.ny, v.nz);\n"
-    "    float nlen = length(n);\n"
-    "    float3 nn = (nlen > 1e-8f) ? (n / nlen) : float3(0.0f);\n"
-    "    float3 vd = u.camera_pos.xyz - wpos;\n"
-    "    float vlen = length(vd);\n"
-    "    float3 vdir = (vlen > 1e-8f) ? (vd / vlen) : float3(0.0f);\n"
-    "    float3 base_rgb = (float3(float(v.r), float(v.g), float(v.b)) * (1.0f / 255.0f)) * u.mat_albedo.xyz;\n"
-    "    float base_a = (float(v.a) * (1.0f / 255.0f)) * u.mat_albedo.w;\n"
-    "    float metal = clamp(u.mat_pbr.x, 0.0f, 1.0f);\n"
-    "    float smooth = clamp(1.0f - u.mat_pbr.y, 0.0f, 1.0f);\n"
-    "    float shininess = 4.0f + 124.0f * smooth * smooth;\n"
-    "    float diff_factor = 1.0f - 0.5f * metal;\n"
-    "    float3 spec_tint = float3(1.0f) + (base_rgb - float3(1.0f)) * metal;\n"
-    "    float3 lit = base_rgb * (u.ambient.xyz * u.ambient.w);\n"
-    "    lit += fletch_eval_light(wpos, nn, vdir, base_rgb, diff_factor, spec_tint, shininess, u.mat_pbr.z, u.l0_pos_kind, u.l0_dir_range, u.l0_color_int, u.l0_cone);\n"
-    "    lit += fletch_eval_light(wpos, nn, vdir, base_rgb, diff_factor, spec_tint, shininess, u.mat_pbr.z, u.l1_pos_kind, u.l1_dir_range, u.l1_color_int, u.l1_cone);\n"
-    "    lit += fletch_eval_light(wpos, nn, vdir, base_rgb, diff_factor, spec_tint, shininess, u.mat_pbr.z, u.l2_pos_kind, u.l2_dir_range, u.l2_color_int, u.l2_cone);\n"
-    "    lit += fletch_eval_light(wpos, nn, vdir, base_rgb, diff_factor, spec_tint, shininess, u.mat_pbr.z, u.l3_pos_kind, u.l3_dir_range, u.l3_color_int, u.l3_cone);\n"
-    "    lit += u.mat_emissive.xyz * u.mat_pbr.w;\n"
-    "    out.color = float4(clamp(lit, 0.0f, 1.0f), clamp(base_a, 0.0f, 1.0f));\n"
-    "    return out;\n"
-    "}\n"
-    "\n"
-    "fragment float4 fletch_fs(\n"
-    "    Varyings in [[stage_in]],\n"
-    "    texture2d<float> tex [[texture(0)]],\n"
-    "    sampler s [[sampler(0)]]\n"
-    ") {\n"
-    "    return tex.sample(s, in.uv) * in.color;\n"
-    "}\n"
-    "\n"
-    "static inline Varyings3D fletch_shade_3d_vert(\n"
+    "vertex Varyings3D fletch_vs_3d_env(\n"
     "    float3 wpos,\n"
     "    float3 n,\n"
     "    float2 uv,\n"
@@ -502,6 +455,19 @@ static const char *const kFletchMetalShaderSource =
     "    if (snl > 1e-6f) ln = sn / snl;\n"
     "}\n"
     "\n"
+    "static inline float3 fletch_transform_normal3(float4x4 mod, float3 ln) {\n"
+    "    float3 c0 = mod[0].xyz;\n"
+    "    float3 c1 = mod[1].xyz;\n"
+    "    float3 c2 = mod[2].xyz;\n"
+    "    float3 cof0 = cross(c1, c2);\n"
+    "    float3 cof1 = cross(c2, c0);\n"
+    "    float3 cof2 = cross(c0, c1);\n"
+    "    float det = dot(c0, cof0);\n"
+    "    float3 wn = cof0 * ln.x + cof1 * ln.y + cof2 * ln.z;\n"
+    "    if (det < 0.0f) wn = -wn;\n"
+    "    return wn;\n"
+    "}\n"
+    "\n"
     "vertex Varyings3D fletch_vs_3d_inst(\n"
     "    uint vid [[vertex_id]],\n"
     "    uint iid [[instance_id]],\n"
@@ -520,7 +486,7 @@ static const char *const kFletchMetalShaderSource =
     "        float4(ins.model[12], ins.model[13], ins.model[14], ins.model[15])\n"
     "    );\n"
     "    float3 wpos = (mod * float4(v.px, v.py, v.pz, 1.0f)).xyz;\n"
-    "    float3 wn = (mod * float4(v.nx, v.ny, v.nz, 0.0f)).xyz;\n"
+    "    float3 wn = fletch_transform_normal3(mod, float3(v.nx, v.ny, v.nz));\n"
     "    float4 vcol = (float4(float(v.r), float(v.g), float(v.b), float(v.a)) * (1.0f / 255.0f)) * ins.tint;\n"
     "    return fletch_shade_3d_vert(wpos, wn, float2(v.u, v.v), vcol, u, env, ext);\n"
     "}\n"
@@ -548,7 +514,7 @@ static const char *const kFletchMetalShaderSource =
     "        float4(ins.model[12], ins.model[13], ins.model[14], ins.model[15])\n"
     "    );\n"
     "    float3 wpos = (mod * float4(lp, 1.0f)).xyz;\n"
-    "    float3 wn = (mod * float4(ln, 0.0f)).xyz;\n"
+    "    float3 wn = fletch_transform_normal3(mod, ln);\n"
     "    float4 vcol = (float4(float(v.r), float(v.g), float(v.b), float(v.a)) * (1.0f / 255.0f)) * ins.tint;\n"
     "    return fletch_shade_3d_vert(wpos, wn, float2(v.u, v.v), vcol, u, env, ext);\n"
     "}\n"
@@ -600,7 +566,6 @@ static const char *const kFletchMetalShaderSource =
     "                float sh_ll = length(u.l0_dir_range.xyz);\n"
     "                float3 sh_l = (sh_ll > 1e-8f) ? (u.l0_dir_range.xyz / sh_ll) : float3(0.0f, 1.0f, 0.0f);\n"
     "                float sh_ndl = clamp(dot(sh_n, sh_l), 0.0f, 1.0f);\n"
-    "                float sh_tan = min(sqrt(max(1.0f - sh_ndl * sh_ndl, 0.0f)) / max(sh_ndl, 0.22f), 3.0f);\n"
     "                float slope_bias = bias * (1.0f + 2.2f * (1.0f - sh_ndl));\n"
     "                float half_tx = use_csm ? (0.25f * inv_sz) : (0.5f * inv_sz);\n"
     "                float u_min = use_csm ? (use_c1 ? (0.5f + half_tx) : half_tx) : half_tx;\n"
@@ -608,6 +573,7 @@ static const char *const kFletchMetalShaderSource =
     "                float uvx = use_csm ? ((use_c1 ? 0.5f : 0.0f) + ux_loc * 0.5f) : ux_loc;\n"
     "                float u_scale = use_csm ? 0.5f : 1.0f;\n"
     "                if (ext.csm_params.z > 0.0f) {\n"
+    "                    float sh_tan = min(sqrt(max(1.0f - sh_ndl * sh_ndl, 0.0f)) / max(sh_ndl, 0.22f), 3.0f);\n"
     "                    float h = fract(sin(in.wpos.x * 12.9898f + in.wpos.z * 78.233f) * 43758.5453f);\n"
     "                    float rot = h * 6.2831853f;\n"
     "                    float sr = ext.csm_params.z * inv_sz;\n"
@@ -1224,6 +1190,7 @@ static BOOL init_metal_common(FLETCH_MTL_CTX *ctx, MTLPixelFormat colorFormat) {
     MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
     id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
     if (lib == nil) {
+        NSLog(@"fletch_metal: builtin MSL library compile failed: %@", err.localizedDescription);
         return NO;
     }
     id<MTLFunction> vs = [lib newFunctionWithName:@"fletch_vs"];
@@ -2703,7 +2670,10 @@ uint64_t FLETCH_MTL_FN(shader_create)(uint64_t handle, const uint8_t *msl_src, s
 #endif
         NSError *err = nil;
         id<MTLLibrary> lib = [ctx->device newLibraryWithSource:src options:opts error:&err];
-        if (lib == nil) return 0u;
+        if (lib == nil) {
+            NSLog(@"fletch_metal: shader_create MSL compile failed: %@", err.localizedDescription);
+            return 0u;
+        }
         id<MTLFunction> vs = [lib newFunctionWithName:@"shader_vs"];
         id<MTLFunction> fs = [lib newFunctionWithName:@"shader_fs"];
         if (vs == nil || fs == nil) return 0u;
@@ -2722,6 +2692,7 @@ uint64_t FLETCH_MTL_FN(shader_create)(uint64_t handle, const uint8_t *msl_src, s
                 configure_blend(att, b);
                 psos[f][b] = [ctx->device newRenderPipelineStateWithDescriptor:desc error:&err];
                 if (psos[f][b] == nil) {
+                    NSLog(@"fletch_metal: shader_create PSO failed: %@", err.localizedDescription);
                     return 0u;
                 }
             }
@@ -3103,11 +3074,18 @@ int32_t FLETCH_MTL_FN(begin_frame)(uint64_t handle, uint8_t r, uint8_t g, uint8_
             ctx->currentCmdBuf = nil;
             ctx->currentDrawable = nil;
         }
-        if (!ctx->offscreen && !ctx->semAcquired && ctx->frameSem != nil) {
+        if (ctx->frameOpen && ctx->lastSubmittedCmdBuf != nil) {
+            [ctx->lastSubmittedCmdBuf waitUntilCompleted];
+            ctx->lastSubmittedCmdBuf = nil;
+        }
+        BOOL hadSem = ctx->semAcquired;
+        if (!ctx->offscreen && !hadSem && ctx->frameSem != nil) {
             dispatch_semaphore_wait(ctx->frameSem, DISPATCH_TIME_FOREVER);
             ctx->semAcquired = YES;
         }
-        ctx->ringIndex = (ctx->ringIndex + 1u) % FLETCH_RING_SLOTS;
+        if (ctx->offscreen || !hadSem) {
+            ctx->ringIndex = (ctx->ringIndex + 1u) % FLETCH_RING_SLOTS;
+        }
         ctx->frameSeq += 1u;
         uint32_t slot = ctx->ringIndex;
         ctx->vbufOff[slot] = 0u;
@@ -3778,7 +3756,10 @@ uint64_t FLETCH_MTL_FN(shader3d_create)(uint64_t handle, const uint8_t *msl_src,
 #endif
         NSError *err = nil;
         id<MTLLibrary> lib = [ctx->device newLibraryWithSource:src options:opts error:&err];
-        if (lib == nil) return 0u;
+        if (lib == nil) {
+            NSLog(@"fletch_metal: shader3d_create MSL compile failed: %@", err.localizedDescription);
+            return 0u;
+        }
         id<MTLFunction> vs = [lib newFunctionWithName:@"fletch_vs_c3d"];
         id<MTLFunction> vsi = [lib newFunctionWithName:@"fletch_vs_c3d_inst"];
         id<MTLFunction> vsSkinI = [lib newFunctionWithName:@"f3d_vs_skin_inst"];
@@ -3818,10 +3799,16 @@ uint64_t FLETCH_MTL_FN(shader3d_create)(uint64_t handle, const uint8_t *msl_src,
                 d.colorAttachments[0].pixelFormat = fmts[f];
                 configure_blend(d.colorAttachments[0], b);
                 psos[f][b] = [ctx->device newRenderPipelineStateWithDescriptor:d error:&err];
-                if (psos[f][b] == nil) return 0u;
+                if (psos[f][b] == nil) {
+                    NSLog(@"fletch_metal: shader3d_create PSO failed: %@", err.localizedDescription);
+                    return 0u;
+                }
                 d.vertexFunction = vsi;
                 psoInsts[f][b] = [ctx->device newRenderPipelineStateWithDescriptor:d error:&err];
-                if (psoInsts[f][b] == nil) return 0u;
+                if (psoInsts[f][b] == nil) {
+                    NSLog(@"fletch_metal: shader3d_create inst PSO failed: %@", err.localizedDescription);
+                    return 0u;
+                }
                 if (vsSkinI != nil) {
                     d.vertexFunction = vsSkinI;
                     psoSkinInsts[f][b] = [ctx->device newRenderPipelineStateWithDescriptor:d error:&err];
@@ -4221,6 +4208,7 @@ static int32_t submit_batch_3d_impl(
     if (handle == 0u) return 0;
     if (!FLETCH_MTL_FN(flush_2d)(handle)) {
         FLETCH_MTL_CTX *ctx_fail = (__bridge FLETCH_MTL_CTX *)(void *)(uintptr_t)handle;
+        ctx_fail->pendingTangCount = 0u;
         ctx_fail->pendingSkinCount = 0u;
         FLETCH_MTL_FN(clear_2d)(handle);
         return 0;
@@ -4229,12 +4217,13 @@ static int32_t submit_batch_3d_impl(
     if (vert_count == 0u || index_count == 0u || cmd_count == 0u) { ctx_clr->pendingTangCount = 0u; ctx_clr->pendingSkinCount = 0u; return 1; }
     if (instances != NULL && instance_count == 0u) { ctx_clr->pendingTangCount = 0u; ctx_clr->pendingSkinCount = 0u; return 1; }
     int useStatic = (staticVbuf != nil && staticIbuf != nil);
-    if ((!useStatic && (verts == NULL || indices == NULL)) || cmds == NULL || uniforms == NULL) { ctx_clr->pendingSkinCount = 0u; return 0; }
+    if ((!useStatic && (verts == NULL || indices == NULL)) || cmds == NULL || uniforms == NULL) { ctx_clr->pendingTangCount = 0u; ctx_clr->pendingSkinCount = 0u; return 0; }
     @autoreleasepool {
         FLETCH_MTL_CTX *ctx = (__bridge FLETCH_MTL_CTX *)(void *)(uintptr_t)handle;
         uint32_t slot = ctx->ringIndex;
         if ((!useStatic && (vert_count > SIZE_MAX / sizeof(FletchVertex3D) || index_count > SIZE_MAX / sizeof(uint32_t))) ||
             (instances != NULL && instance_count > SIZE_MAX / sizeof(FletchInstance3D))) {
+            ctx->pendingTangCount = 0u;
             ctx->pendingSkinCount = 0u;
             return 0;
         }
@@ -4245,8 +4234,8 @@ static int32_t submit_batch_3d_impl(
         if (!useStatic) {
             size_t vbytes = vert_count * sizeof(FletchVertex3D);
             size_t ibytes = index_count * sizeof(uint32_t);
-            if (!ensure_ring_space(ctx->device, &ctx->vbuf3d[slot], NULL, &ctx->vbuf3dCap[slot], &ctx->vbuf3dOff[slot], vbytes, &voff, ctx)) { ctx->pendingSkinCount = 0u; return 0; }
-            if (!ensure_ring_space(ctx->device, &ctx->ibuf3d[slot], NULL, &ctx->ibuf3dCap[slot], &ctx->ibuf3dOff[slot], ibytes, &ioff, ctx)) { ctx->pendingSkinCount = 0u; return 0; }
+            if (!ensure_ring_space(ctx->device, &ctx->vbuf3d[slot], NULL, &ctx->vbuf3dCap[slot], &ctx->vbuf3dOff[slot], vbytes, &voff, ctx)) { ctx->pendingTangCount = 0u; ctx->pendingSkinCount = 0u; return 0; }
+            if (!ensure_ring_space(ctx->device, &ctx->ibuf3d[slot], NULL, &ctx->ibuf3dCap[slot], &ctx->ibuf3dOff[slot], ibytes, &ioff, ctx)) { ctx->pendingTangCount = 0u; ctx->pendingSkinCount = 0u; return 0; }
             memcpy((uint8_t *)ctx->vbuf3d[slot].contents + voff, verts, vbytes);
             memcpy((uint8_t *)ctx->ibuf3d[slot].contents + ioff, indices, ibytes);
             vbuf = ctx->vbuf3d[slot];
@@ -4646,6 +4635,7 @@ uint64_t FLETCH_MTL_FN(mesh_create)(
                     next[i].vbuf = ctx->meshSlots[i].vbuf;
                     next[i].ibuf = ctx->meshSlots[i].ibuf;
                     next[i].tbuf = ctx->meshSlots[i].tbuf;
+                    next[i].sbuf = ctx->meshSlots[i].sbuf;
                     for (int r = 0; r < FLETCH_RING_SLOTS; r++) {
                         next[i].vbufRing[r] = ctx->meshSlots[i].vbufRing[r];
                         next[i].ibufRing[r] = ctx->meshSlots[i].ibufRing[r];
@@ -4657,11 +4647,13 @@ uint64_t FLETCH_MTL_FN(mesh_create)(
                     next[i].vertCount = ctx->meshSlots[i].vertCount;
                     next[i].indexCount = ctx->meshSlots[i].indexCount;
                     next[i].tangCount = ctx->meshSlots[i].tangCount;
+                    next[i].skinCount = ctx->meshSlots[i].skinCount;
                     next[i].gen = ctx->meshSlots[i].gen;
                     next[i].alive = ctx->meshSlots[i].alive;
                     ctx->meshSlots[i].vbuf = nil;
                     ctx->meshSlots[i].ibuf = nil;
                     ctx->meshSlots[i].tbuf = nil;
+                    ctx->meshSlots[i].sbuf = nil;
                 }
                 free(ctx->meshSlots);
                 ctx->meshSlots = next;
@@ -4850,7 +4842,6 @@ int32_t FLETCH_MTL_FN(mesh_set_tangents)(uint64_t handle, uint32_t slot, uint32_
             s->tangCount = 0u;
             return 1;
         }
-        if (ctx->device == nil) return 0;
         size_t vcount = float_count / 4u;
         if (vcount > UINT32_MAX || vcount > SIZE_MAX / (4u * sizeof(float))) return 0;
         size_t tbytes = vcount * 4u * sizeof(float);
@@ -5076,6 +5067,123 @@ int32_t FLETCH_MTL_FN(end_frame)(uint64_t handle) {
     }
 }
 
+static uint8_t fletch_f16_to_u8(uint16_t h) {
+    uint32_t sign = (uint32_t)(h >> 15);
+    uint32_t exp = (uint32_t)((h >> 10) & 0x1Fu);
+    uint32_t mant = (uint32_t)(h & 0x3FFu);
+    if (sign != 0u) return 0u;
+    if (exp == 31u) return (mant == 0u) ? 255u : 0u;
+    float f = 0.0f;
+    if (exp == 0u) {
+        if (mant == 0u) return 0u;
+        f = ldexpf((float)mant, -24);
+    } else {
+        f = ldexpf((float)(mant | 0x400u), (int)exp - 25);
+    }
+    if (f <= 0.0f) return 0u;
+    if (f >= 1.0f) return 255u;
+    return (uint8_t)(f * 255.0f + 0.5f);
+}
+
+static int32_t metal_readback_tex_rgba8(
+    FLETCH_MTL_CTX *ctx,
+    id<MTLTexture> readTex,
+    uint8_t *out_rgba,
+    size_t out_len
+) {
+    if (ctx == nil || readTex == nil || out_rgba == NULL || readTex.sampleCount > 1u) return 0;
+    if (readTex.storageMode == MTLStorageModeMemoryless) return 0;
+    NSUInteger tw = readTex.width;
+    NSUInteger th = readTex.height;
+    if (tw == 0u || th == 0u || (size_t)tw > SIZE_MAX / 4u || (size_t)th > SIZE_MAX / 4u / (size_t)tw) return 0;
+    size_t dstRowBytes = (size_t)tw * 4u;
+    size_t dstNeeded = dstRowBytes * (size_t)th;
+    if (out_len < dstNeeded) return 0;
+
+    MTLPixelFormat pf = readTex.pixelFormat;
+    size_t bpp = 0u;
+    if (pf == MTLPixelFormatRGBA8Unorm || pf == MTLPixelFormatBGRA8Unorm) {
+        bpp = 4u;
+    } else if (pf == MTLPixelFormatRGBA16Float) {
+        bpp = 8u;
+    } else {
+        return 0;
+    }
+    if ((size_t)tw > SIZE_MAX / bpp || (size_t)th > SIZE_MAX / bpp / (size_t)tw) return 0;
+    size_t srcRowBytes = (size_t)tw * bpp;
+    size_t srcNeeded = srcRowBytes * (size_t)th;
+
+    if (readTex.storageMode == MTLStorageModePrivate) {
+        id<MTLBuffer> stg = [ctx->device newBufferWithLength:srcNeeded options:MTLResourceStorageModeShared];
+        if (stg == nil) return 0;
+        id<MTLCommandBuffer> bcb = [ctx->queue commandBuffer];
+        if (bcb == nil) return 0;
+        id<MTLBlitCommandEncoder> blit = [bcb blitCommandEncoder];
+        if (blit == nil) return 0;
+        [blit copyFromTexture:readTex
+                  sourceSlice:0
+                  sourceLevel:0
+                 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(tw, th, 1)
+                     toBuffer:stg
+            destinationOffset:0
+       destinationBytesPerRow:srcRowBytes
+     destinationBytesPerImage:srcNeeded];
+        [blit endEncoding];
+        [bcb commit];
+        [bcb waitUntilCompleted];
+        if (bcb.status != MTLCommandBufferStatusCompleted) return 0;
+        if (bpp == 8u) {
+            const uint16_t *src = (const uint16_t *)stg.contents;
+            size_t count = (size_t)tw * (size_t)th * 4u;
+            for (size_t i = 0u; i < count; i++) out_rgba[i] = fletch_f16_to_u8(src[i]);
+        } else {
+            memcpy(out_rgba, stg.contents, dstNeeded);
+        }
+    } else {
+#if !TARGET_OS_IPHONE
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        if (readTex.storageMode == MTLStorageModeManaged) {
+            id<MTLCommandBuffer> bcb = [ctx->queue commandBuffer];
+            if (bcb == nil) return 0;
+            id<MTLBlitCommandEncoder> blit = [bcb blitCommandEncoder];
+            if (blit == nil) return 0;
+            [blit synchronizeResource:readTex];
+            [blit endEncoding];
+            [bcb commit];
+            [bcb waitUntilCompleted];
+            if (bcb.status != MTLCommandBufferStatusCompleted) return 0;
+        }
+#pragma clang diagnostic pop
+#endif
+        if (bpp == 8u) {
+            uint16_t *tmp = (uint16_t *)malloc(srcNeeded);
+            if (tmp == NULL) return 0;
+            [readTex getBytes:tmp
+                  bytesPerRow:srcRowBytes
+                   fromRegion:MTLRegionMake2D(0, 0, tw, th)
+                  mipmapLevel:0];
+            size_t count = (size_t)tw * (size_t)th * 4u;
+            for (size_t i = 0u; i < count; i++) out_rgba[i] = fletch_f16_to_u8(tmp[i]);
+            free(tmp);
+        } else {
+            [readTex getBytes:out_rgba
+                  bytesPerRow:srcRowBytes
+                   fromRegion:MTLRegionMake2D(0, 0, tw, th)
+                  mipmapLevel:0];
+        }
+    }
+    if (pf == MTLPixelFormatBGRA8Unorm) {
+        for (size_t i = 0u; i < dstNeeded; i += 4u) {
+            uint8_t tmp = out_rgba[i];
+            out_rgba[i] = out_rgba[i + 2u];
+            out_rgba[i + 2u] = tmp;
+        }
+    }
+    return 1;
+}
+
 int32_t FLETCH_MTL_FN(offscreen_readback)(uint64_t handle, uint8_t *out_rgba, size_t out_len) {
     if (handle == 0u || out_rgba == NULL) {
         return 0;
@@ -5088,8 +5196,7 @@ int32_t FLETCH_MTL_FN(offscreen_readback)(uint64_t handle, uint8_t *out_rgba, si
         if (ctx->width == 0u || ctx->height == 0u || (size_t)ctx->width > SIZE_MAX / 4u || (size_t)ctx->height > SIZE_MAX / 4u / (size_t)ctx->width) {
             return 0;
         }
-        size_t rowBytes = (size_t)ctx->width * 4u;
-        size_t needed = rowBytes * (size_t)ctx->height;
+        size_t needed = (size_t)ctx->width * 4u * (size_t)ctx->height;
         if (out_len < needed) {
             return 0;
         }
@@ -5104,11 +5211,7 @@ int32_t FLETCH_MTL_FN(offscreen_readback)(uint64_t handle, uint8_t *out_rgba, si
             [ctx->lastSubmittedCmdBuf waitUntilCompleted];
             ctx->lastSubmittedCmdBuf = nil;
         }
-        [ctx->offscreenTex getBytes:out_rgba
-                        bytesPerRow:rowBytes
-                         fromRegion:MTLRegionMake2D(0, 0, ctx->width, ctx->height)
-                        mipmapLevel:0];
-        return 1;
+        return metal_readback_tex_rgba8(ctx, ctx->offscreenTex, out_rgba, out_len);
     }
 }
 
@@ -5145,8 +5248,7 @@ int32_t FLETCH_MTL_FN(window_readback)(uint64_t handle, uint8_t *out_rgba, size_
         NSUInteger tw = readTex.width;
         NSUInteger th = readTex.height;
         if (tw == 0u || th == 0u || (size_t)tw > SIZE_MAX / 4u || (size_t)th > SIZE_MAX / 4u / (size_t)tw) return 0;
-        size_t rowBytes = (size_t)tw * 4u;
-        size_t needed = rowBytes * (size_t)th;
+        size_t needed = (size_t)tw * 4u * (size_t)th;
         if (out_len < needed) return 0;
         if (active_pending_clear(ctx) || (ctx->rtDepth == 0 && !ctx->hasSubmitted)) {
             if (!encode_empty_clear(ctx)) return 0;
@@ -5180,59 +5282,7 @@ int32_t FLETCH_MTL_FN(window_readback)(uint64_t handle, uint8_t *out_rgba, size_
             [cb waitUntilCompleted];
             if (cb.status != MTLCommandBufferStatusCompleted) return 0;
         }
-        if (readTex.storageMode == MTLStorageModeMemoryless) {
-            return 0;
-        } else if (readTex.storageMode == MTLStorageModePrivate) {
-            id<MTLBuffer> stg = [ctx->device newBufferWithLength:needed options:MTLResourceStorageModeShared];
-            if (stg == nil) return 0;
-            id<MTLCommandBuffer> bcb = [ctx->queue commandBuffer];
-            if (bcb == nil) return 0;
-            id<MTLBlitCommandEncoder> blit = [bcb blitCommandEncoder];
-            if (blit == nil) return 0;
-            [blit copyFromTexture:readTex
-                      sourceSlice:0
-                      sourceLevel:0
-                     sourceOrigin:MTLOriginMake(0, 0, 0)
-                       sourceSize:MTLSizeMake(tw, th, 1)
-                         toBuffer:stg
-                destinationOffset:0
-           destinationBytesPerRow:rowBytes
-         destinationBytesPerImage:needed];
-            [blit endEncoding];
-            [bcb commit];
-            [bcb waitUntilCompleted];
-            if (bcb.status != MTLCommandBufferStatusCompleted) return 0;
-            memcpy(out_rgba, stg.contents, needed);
-        } else {
-#if !TARGET_OS_IPHONE
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            if (readTex.storageMode == MTLStorageModeManaged) {
-                id<MTLCommandBuffer> bcb = [ctx->queue commandBuffer];
-                if (bcb == nil) return 0;
-                id<MTLBlitCommandEncoder> blit = [bcb blitCommandEncoder];
-                if (blit == nil) return 0;
-                [blit synchronizeResource:readTex];
-                [blit endEncoding];
-                [bcb commit];
-                [bcb waitUntilCompleted];
-                if (bcb.status != MTLCommandBufferStatusCompleted) return 0;
-            }
-#pragma clang diagnostic pop
-#endif
-            [readTex getBytes:out_rgba
-                  bytesPerRow:rowBytes
-                   fromRegion:MTLRegionMake2D(0, 0, tw, th)
-                  mipmapLevel:0];
-        }
-        if (readTex.pixelFormat == MTLPixelFormatBGRA8Unorm) {
-            for (size_t i = 0u; i < needed; i += 4u) {
-                uint8_t tmp = out_rgba[i];
-                out_rgba[i] = out_rgba[i + 2u];
-                out_rgba[i + 2u] = tmp;
-            }
-        }
-        return 1;
+        return metal_readback_tex_rgba8(ctx, readTex, out_rgba, out_len);
     }
 }
 

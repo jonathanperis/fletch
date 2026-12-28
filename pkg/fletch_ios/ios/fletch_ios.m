@@ -199,11 +199,65 @@ static int32_t map_mac_keycode(unsigned short keycode) {
 @end
 #endif
 
+static size_t fletch_ios_utf8_trunc_len(const char *s, size_t totalLen, size_t maxBytes) {
+    size_t n = totalLen < maxBytes ? totalLen : maxBytes;
+    if (n < totalLen && n > 0u) {
+        size_t back = n;
+        while (back > 0u && (((uint8_t)s[back]) & 0xC0u) == 0x80u) {
+            back -= 1u;
+        }
+        if (back < n) {
+            uint8_t lead = (uint8_t)s[back];
+            size_t need = 1u;
+            if ((lead & 0xE0u) == 0xC0u) need = 2u;
+            else if ((lead & 0xF0u) == 0xE0u) need = 3u;
+            else if ((lead & 0xF8u) == 0xF0u) need = 4u;
+            if (back + need > n) {
+                n = back;
+            }
+        }
+    }
+    return n;
+}
+
 @implementation FletchIosCtx
 
 - (void)pushEventKind:(uint32_t)kind code:(uint32_t)code a:(float)a b:(float)b {
+    if (kind == FLETCH_IOS_EV_MOUSE_MOVE && evCount > 0u) {
+        uint32_t last = (evTail + FLETCH_IOS_EV_CAP - 1u) % FLETCH_IOS_EV_CAP;
+        if (events[last].kind == FLETCH_IOS_EV_MOUSE_MOVE && events[last].code == code) {
+            if (code == 1u) {
+                events[last].a += a;
+                events[last].b += b;
+            } else {
+                events[last].a = a;
+                events[last].b = b;
+            }
+            return;
+        }
+    }
     if (evCount >= FLETCH_IOS_EV_CAP) {
-        return;
+        if (kind == FLETCH_IOS_EV_MOUSE_MOVE) {
+            return;
+        }
+        uint32_t dropIdx = FLETCH_IOS_EV_CAP;
+        for (uint32_t k = 0u; k < evCount; k++) {
+            uint32_t idx = (evHead + k) % FLETCH_IOS_EV_CAP;
+            if (events[idx].kind == FLETCH_IOS_EV_MOUSE_MOVE) {
+                dropIdx = k;
+                break;
+            }
+        }
+        if (dropIdx == FLETCH_IOS_EV_CAP) {
+            return;
+        }
+        for (uint32_t k = dropIdx; k + 1u < evCount; k++) {
+            uint32_t dst = (evHead + k) % FLETCH_IOS_EV_CAP;
+            uint32_t src = (evHead + k + 1u) % FLETCH_IOS_EV_CAP;
+            events[dst] = events[src];
+        }
+        evTail = (evTail + FLETCH_IOS_EV_CAP - 1u) % FLETCH_IOS_EV_CAP;
+        evCount -= 1u;
     }
     FletchIosEvent ev;
     ev.kind = kind;
@@ -238,7 +292,11 @@ static int32_t map_mac_keycode(unsigned short keycode) {
     height = newH;
     scale = (float)s;
     metalLayer.contentsScale = s;
-    metalLayer.drawableSize = CGSizeMake((CGFloat)newW * s, (CGFloat)newH * s);
+    uint32_t dw = (uint32_t)((double)newW * (double)s + 0.5);
+    uint32_t dh = (uint32_t)((double)newH * (double)s + 0.5);
+    if (dw < 1u) dw = 1u;
+    if (dh < 1u) dh = 1u;
+    metalLayer.drawableSize = CGSizeMake((CGFloat)dw, (CGFloat)dh);
     [self pushEventKind:FLETCH_IOS_EV_RESIZE code:0u a:(float)newW b:(float)newH];
 }
 #endif
@@ -506,7 +564,7 @@ static int32_t map_mac_keycode(unsigned short keycode) {
     FletchIosCtx *c = ctx;
     if (c == nil) return;
     NSPoint p = [self toTopLeft:event];
-    [c pushEventKind:FLETCH_IOS_EV_MOUSE_MOVE code:0u a:(float)p.x b:(float)p.y];
+    if (!c->cursorLocked) [c pushEventKind:FLETCH_IOS_EV_MOUSE_MOVE code:0u a:(float)p.x b:(float)p.y];
     [c pushEventKind:FLETCH_IOS_EV_MOUSE_DOWN code:0u a:(float)p.x b:(float)p.y];
 }
 
@@ -514,7 +572,7 @@ static int32_t map_mac_keycode(unsigned short keycode) {
     FletchIosCtx *c = ctx;
     if (c == nil) return;
     NSPoint p = [self toTopLeft:event];
-    [c pushEventKind:FLETCH_IOS_EV_MOUSE_MOVE code:0u a:(float)p.x b:(float)p.y];
+    if (!c->cursorLocked) [c pushEventKind:FLETCH_IOS_EV_MOUSE_MOVE code:0u a:(float)p.x b:(float)p.y];
     [c pushEventKind:FLETCH_IOS_EV_MOUSE_UP code:0u a:(float)p.x b:(float)p.y];
 }
 
@@ -522,7 +580,7 @@ static int32_t map_mac_keycode(unsigned short keycode) {
     FletchIosCtx *c = ctx;
     if (c == nil) return;
     NSPoint p = [self toTopLeft:event];
-    [c pushEventKind:FLETCH_IOS_EV_MOUSE_MOVE code:0u a:(float)p.x b:(float)p.y];
+    if (!c->cursorLocked) [c pushEventKind:FLETCH_IOS_EV_MOUSE_MOVE code:0u a:(float)p.x b:(float)p.y];
     [c pushEventKind:FLETCH_IOS_EV_MOUSE_DOWN code:1u a:(float)p.x b:(float)p.y];
 }
 
@@ -530,7 +588,7 @@ static int32_t map_mac_keycode(unsigned short keycode) {
     FletchIosCtx *c = ctx;
     if (c == nil) return;
     NSPoint p = [self toTopLeft:event];
-    [c pushEventKind:FLETCH_IOS_EV_MOUSE_MOVE code:0u a:(float)p.x b:(float)p.y];
+    if (!c->cursorLocked) [c pushEventKind:FLETCH_IOS_EV_MOUSE_MOVE code:0u a:(float)p.x b:(float)p.y];
     [c pushEventKind:FLETCH_IOS_EV_MOUSE_UP code:1u a:(float)p.x b:(float)p.y];
 }
 
@@ -636,7 +694,7 @@ uint64_t fletch_ios_offscreen_create(uint32_t w, uint32_t h) {
                                                              width:w
                                                             height:h
                                                          mipmapped:NO];
-        td.storageMode = MTLStorageModeShared;
+        td.storageMode = MTLStorageModePrivate;
         td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
         id<MTLTexture> target = [ctx->device newTextureWithDescriptor:td];
         if (target == nil) {
@@ -1234,6 +1292,7 @@ uint64_t fletch_ios_audio_create(uint32_t sample_rate, int32_t headless_null) {
     }
     atomic_init(&ac->stopping, 0);
     atomic_init(&ac->audio_live, 0);
+    atomic_init(&ac->pull_started, 0);
     ac->sample_rate = sr;
     ac->headless = headless_null;
     uint32_t usable_cap = headless_null ? sr : 1024u;
@@ -1665,9 +1724,9 @@ int32_t fletch_ios_clipboard_get(uint8_t *out_utf8, size_t cap) {
         const char *utf8 = [s UTF8String];
         if (utf8 == NULL) return 0;
         size_t len = strlen(utf8);
-        size_t cp = len < cap ? len : cap;
+        size_t cp = fletch_ios_utf8_trunc_len(utf8, len, cap);
         if (cp > 0u) memcpy(out_utf8, utf8, cp);
-        return (int32_t)cp;
+        return (cp > (size_t)INT32_MAX) ? INT32_MAX : (int32_t)cp;
     }
 }
 
