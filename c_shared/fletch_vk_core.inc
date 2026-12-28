@@ -1178,7 +1178,7 @@ static const char *const kFletchVkFs3D =
     "        fh = clamp(exp(-dy * ext.fog_params.w) * ext.fog_height.y * (1.0 - exp(-dist * 0.08)), 0.0, 1.0);\n"
     "    }\n"
     "    float ff = clamp(max(fd, fh), 0.0, ext.fog_height.z);\n"
-    "    vec3 fcol = ext.fog_color_mode.xyz;\n"
+    "    vec3 fcol = maxRgb > 1.5 ? srgbToLin3(ext.fog_color_mode.xyz) : ext.fog_color_mode.xyz;\n"
     "    if (ext.fog_height.w > 0.0) {\n"
     "        fcol = mix(fcol, evalSky(wpos - camPos, maxRgb), ext.fog_height.w);\n"
     "    }\n"

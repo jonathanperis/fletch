@@ -458,7 +458,7 @@ static size_t fletch_ios_utf8_trunc_len(const char *s, size_t totalLen, size_t m
     if (nw != c->width || nh != c->height || (float)s != c->scale) {
         c->width = nw; c->height = nh; c->scale = (float)s;
         c->metalLayer.contentsScale = s;
-        c->metalLayer.drawableSize = CGSizeMake((CGFloat)nw * s, (CGFloat)nh * s);
+        c->metalLayer.drawableSize = CGSizeMake(floor((CGFloat)nw * s + 0.5), floor((CGFloat)nh * s + 0.5));
         [c pushEventKind:FLETCH_IOS_EV_RESIZE code:0u a:(float)nw b:(float)nh];
     }
 }
@@ -1092,7 +1092,7 @@ void fletch_ios_set_size(uint64_t handle, uint32_t w, uint32_t h) {
                 CGFloat s = ctx->window.backingScaleFactor;
                 if (s <= 0.0) s = 1.0;
                 ctx->scale = (float)s;
-                ctx->metalLayer.drawableSize = CGSizeMake((CGFloat)w * s, (CGFloat)h * s);
+                ctx->metalLayer.drawableSize = CGSizeMake(floor((CGFloat)w * s + 0.5), floor((CGFloat)h * s + 0.5));
             }
         }
     }

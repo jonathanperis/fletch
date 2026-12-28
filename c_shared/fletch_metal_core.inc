@@ -210,7 +210,7 @@ static const char *const kFletchMetalShaderSource =
     "        fh = clamp(exp(-dy * ext.fog_params.w) * ext.fog_height.y * (1.0f - exp(-dist * 0.08f)), 0.0f, 1.0f);\n"
     "    }\n"
     "    float ff = clamp(max(fd, fh), 0.0f, ext.fog_height.z);\n"
-    "    float3 fcol = ext.fog_color_mode.xyz;\n"
+    "    float3 fcol = max_rgb > 1.5f ? fletch_srgb_to_linear3(ext.fog_color_mode.xyz) : ext.fog_color_mode.xyz;\n"
     "    if (ext.fog_height.w > 0.0f) {\n"
     "        float3 sc = fletch_eval_sky_rgb(wpos - cam_pos, env, max_rgb);\n"
     "        fcol = mix(fcol, sc, ext.fog_height.w);\n"

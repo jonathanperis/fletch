@@ -412,3 +412,118 @@ test "B15 ui_virtual_list >256 row disambiguation, zero-alloc steady state, ui_o
     let r1 = ui_layout_col(inset, 1, 2, 2)
     assert r0.h == 20 && r1.y + r1.h == inset.y + inset.h
 }
+
+test "ui_textbox, ui_textbox_ex Delete vs Backspace, ui_color_picker_clipboard, and ui_context_menu" {
+    let vp = fletch_core.Rect { x: 0, y: 0, w: 320, h: 240 }
+    let no_chars: [u32; 0] = []
+    provide { UiMockDraw(320u32, 240u32), fletch_core.Headless.Platform } {
+        let ui = UiContext.new(UiStyle.dark())
+        ui.set_viewport(vp)
+
+        // 1. ui_textbox: input, max_bytes clamp, Backspace, Enter commit.
+        let tb_r = fletch_core.Rect { x: 10, y: 10, w: 120, h: 24 }
+        let s = "ab"
+        ui.focus_id = 10u32
+        let chars_cd: [u32; 2] = ['c', 'd']
+        ui.begin_frame_raw(idle_input(), chars_cd)
+        assert !ui_textbox(mut ui, 10u32, tb_r, mut s, 3u64)
+        assert s == "abc"
+        let bs = UiRawInput {
+            mouse: math.Vec2.ZERO, wheel_y: 0.0f32, mouse_down: false, mouse_pressed: false, mouse_released: false,
+            key_backspace: true, key_enter: false, key_escape: false,
+        }
+        ui.begin_frame_raw(bs, no_chars)
+        let _ = ui_textbox(mut ui, 10u32, tb_r, mut s, 3u64)
+        assert s == "ab"
+        let ent = UiRawInput {
+            mouse: math.Vec2.ZERO, wheel_y: 0.0f32, mouse_down: false, mouse_pressed: false, mouse_released: false,
+            key_backspace: false, key_enter: true, key_escape: false,
+        }
+        ui.begin_frame_raw(ent, no_chars)
+        assert ui_textbox(mut ui, 10u32, tb_r, mut s, 3u64)
+
+        // 2. ui_textbox_ex: mid-string Delete removes next char, Backspace removes previous char.
+        let s2 = "abcd"
+        let tbs = UiTextboxState.new()
+        tbs.set_caret(2u64, false)
+        ui.focus_id = 11u32
+        let del = UiRawInput {
+            mouse: math.Vec2.ZERO, wheel_y: 0.0f32, mouse_down: false, mouse_pressed: false, mouse_released: false,
+            key_backspace: false, key_enter: false, key_escape: false, key_delete: true,
+        }
+        ui.begin_frame_raw(del, no_chars)
+        let _ = ui_textbox_ex(mut ui, 11u32, tb_r, mut s2, mut tbs, 32u64)
+        assert s2 == "abd" && tbs.cursor_byte == 2u64
+        ui.begin_frame_raw(bs, no_chars)
+        let _ = ui_textbox_ex(mut ui, 11u32, tb_r, mut s2, mut tbs, 32u64)
+        assert s2 == "ad" && tbs.cursor_byte == 1u64
+
+        // 3. ui_color_picker_clipboard: paste hex updates color and Enter commits, copy writes hex.
+        let cp_r = fletch_core.Rect { x: 10, y: 10, w: 180, h: 160 }
+        let col = fletch_core.Rgba.new(255u8, 0u8, 0u8, 255u8)
+        let cps = UiColorPickerState.new()
+        cps.hex_editing = true
+        cps.hex_cursor = 0u8
+        cps.hex_anchor = 0u8
+        cps.hex_has_sel = false
+        ui.focus_id = 12u32
+        let _ = fletch_core.clipboard_set_text("#112233FF")
+        ui.begin_frame_raw(idle_input(), no_chars)
+        ui.shortcut_paste = true
+        let _ = ui_color_picker_clipboard(mut ui, 12u32, cp_r, mut col, mut cps)
+        ui.begin_frame_raw(ent, no_chars)
+        assert ui_color_picker_clipboard(mut ui, 12u32, cp_r, mut col, mut cps)
+        assert col.r == 0x11u8 && col.g == 0x22u8 && col.b == 0x33u8 && col.a == 0xFFu8
+        let _ = fletch_core.clipboard_set_text("")
+        cps.hex_editing = true
+        ui.focus_id = 12u32
+        ui.begin_frame_raw(idle_input(), no_chars)
+        ui.shortcut_copy = true
+        let _ = ui_color_picker_clipboard(mut ui, 12u32, cp_r, mut col, mut cps)
+        assert fletch_core.clipboard_get_text() == "#112233FF"
+
+        // 4. ui_context_menu: right-click trigger opens, hover tracks row, click selects, click-outside closes.
+        let cm = UiContextMenuState.closed()
+        let items: [str; 3] = ["Cut", "Copy", "Paste"]
+        let rclick = UiRawInput {
+            mouse: math.Vec2.new(40.0f32, 40.0f32), wheel_y: 0.0f32,
+            mouse_down: false, mouse_pressed: false, mouse_released: false,
+            key_backspace: false, key_enter: false, key_escape: false,
+            right_pressed: true,
+        }
+        ui.begin_frame_raw(rclick, no_chars)
+        assert ui_context_menu_trigger(ui, vp, mut cm) && cm.open
+        ui.end_frame()
+
+        let row_h = std.num.max(16, ui.line_height() + ui_pad(ui.style) * 2)
+        let hover_row1 = UiRawInput {
+            mouse: math.Vec2.new(60.0f32, (40 + row_h + row_h / 2).to_f32()), wheel_y: 0.0f32,
+            mouse_down: false, mouse_pressed: false, mouse_released: false,
+            key_backspace: false, key_enter: false, key_escape: false,
+        }
+        ui.begin_frame_raw(hover_row1, no_chars)
+        assert ui_context_menu(mut ui, 20u32, items, mut cm, vp) == -1
+        assert ui.popup_nav_idx == 1
+        ui.end_frame()
+
+        let click_row1 = UiRawInput {
+            mouse: math.Vec2.new(60.0f32, (40 + row_h + row_h / 2).to_f32()), wheel_y: 0.0f32,
+            mouse_down: false, mouse_pressed: false, mouse_released: true,
+            key_backspace: false, key_enter: false, key_escape: false,
+        }
+        ui.begin_frame_raw(click_row1, no_chars)
+        assert ui_context_menu(mut ui, 20u32, items, mut cm, vp) == 1 && !cm.open
+        ui.end_frame()
+
+        cm.open = true
+        cm.anchor = math.Vec2.new(40.0f32, 40.0f32)
+        let click_out = UiRawInput {
+            mouse: math.Vec2.new(280.0f32, 220.0f32), wheel_y: 0.0f32,
+            mouse_down: true, mouse_pressed: true, mouse_released: false,
+            key_backspace: false, key_enter: false, key_escape: false,
+        }
+        ui.begin_frame_raw(click_out, no_chars)
+        assert ui_context_menu(mut ui, 20u32, items, mut cm, vp) == -1 && !cm.open
+        ui.end_frame()
+    }
+}
