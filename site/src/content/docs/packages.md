@@ -21,6 +21,7 @@ Choose only the slice your project needs, or depend on [`fletch`](/fletch/api/fl
 | [`fletch_3d`](/fletch/api/fletch_3d/) | `Draw3D`, `Camera3D`, 16-light PBR, CSM/PCSS shadows, `Skybox3D`/IBL, WGSL `Shader3D`, `GpuMeshId`, GPU skeletal skinning, glTF/OBJ, `TerrainField`, QEM LOD, IK, `NavMesh3D` | `fletch_core`, `fletch_2d`, `math`, `color`, `image`, `shader`, `materials` |
 | [`fletch_physics3d`](/fletch/api/fletch_physics3d/) | `CollisionWorld3D`, `PhysicsWorld3D`, `QuadBvh3D`, `DynamicBvh3D`, ghost-edge elimination, GJK/EPA, bullet CCD, pure 3-phase islands, `Ragdoll3D`, `Cloth3D`, `CharacterState3D`, `"FPS3"` snapshots | `fletch_core`, `fletch_3d`, `math` |
 | [`fletch`](/fletch/api/fletch/) | Thin umbrella adding `Headless.Software`, `debug_draw_collision2d`, `debug_draw_physics2d`, and `update_particles_2d_in_world` | all 7 above + `math`, `color`, `image`, `materials` |
+| [`fletch_vk`](/fletch/api/fletch_vk/) | Pure shared Vulkan ABI structs and `VkContext` renderer core (`service VkSys`) used by `fletch_linux` and `fletch_android` | `fletch_core`, `fletch_2d`, `fletch_3d`, `math`, `image`, `abi` |
 
 Live module counts, LOC, symbol totals, and doc coverage are tracked automatically in the [API Reference](/fletch/api/).
 

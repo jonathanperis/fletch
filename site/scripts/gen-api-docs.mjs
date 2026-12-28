@@ -17,6 +17,7 @@ const PURE_ORDER = [
   'fletch_2d',
   'fletch_ui',
   'fletch_3d',
+  'fletch_vk',
   'fletch_physics3d',
   'fletch',
 ];
@@ -126,6 +127,14 @@ let _ = pw.finish_island_step(step)`,
     fletch_2d.clear_background(fletch_core.SLATE)
     fletch.Headless.checksum()
 }`,
+  },
+  fletch_vk: {
+    title: 'Shared Vulkan Renderer Core',
+    tagline: 'Pure zero-FFI Vulkan ABI structs, event codes, and VkContext renderer core shared by fletch_linux and fletch_android via service VkSys.',
+    platform: 'Pure (Shared Core)',
+    tier: 'pure',
+    tierLabel: 'Pure · Shared',
+    guideSlug: 'backends',
   },
   fletch_mac: {
     title: 'macOS Metal & CoreAudio',
