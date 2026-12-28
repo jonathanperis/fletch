@@ -1,5 +1,15 @@
 namespace fletch_2d
 
+/// Pure-Blood stencil test/write mode matching GPU stencil masking across 2D draws.
+@derive(Copy, Eq, Show)
+pub enum StencilMode {
+    Off
+    MaskWrite { ref_val: u8 }
+    TestEq { ref_val: u8 }
+    TestNeq { ref_val: u8 }
+    TestNeqWrite { ref_val: u8 }
+}
+
 /// Pure-Blood RGBA8 framebuffer + ZO depth buffer backing deterministic headless rendering.
 pub struct Framebuffer {
     pub width: u32
@@ -12,6 +22,66 @@ pub struct Framebuffer {
     pub scissor: Option<fletch_core.Rect> = .None
     pub hdr: bool = false
     pub hdr_pixels: Vec<f32> = []
+    pub stencil: Vec<u8> = []
+    pub stencil_mode: StencilMode = .Off
+}
+
+priv fn Framebuffer.ensure_stencil(mut fb: Framebuffer) {
+    let need = fb.width.to_u64() * fb.height.to_u64()
+    if fb.stencil.len() < need {
+        fb.stencil = Vec.filled(need, 0u8)
+    }
+}
+
+pub fn Framebuffer.clear_stencil(mut fb: Framebuffer, val: u8) {
+    let need = fb.width.to_u64() * fb.height.to_u64()
+    if fb.stencil.len() < need {
+        if val == 0u8 { return }
+        fb.stencil = Vec.filled(need, val)
+        return
+    }
+    for s in mut fb.stencil { s = val }
+}
+
+pub fn Framebuffer.set_stencil_mode(mut fb: Framebuffer, mode: StencilMode) {
+    if mode != .Off { fb.ensure_stencil() }
+    fb.stencil_mode = mode
+}
+
+pub fn Framebuffer.get_stencil(fb: Framebuffer, x: u32, y: u32) -> u8 {
+    if x >= fb.width || y >= fb.height { return 0u8 }
+    let idx = y.to_u64() * fb.width.to_u64() + x.to_u64()
+    if idx >= fb.stencil.len() { 0u8 } else { fb.stencil[idx] }
+}
+
+priv fn Framebuffer.stencil_pass_and_update(mut fb: Framebuffer, ux: u64, uy: u64) -> bool {
+    match fb.stencil_mode {
+        .Off => true,
+        .MaskWrite { ref_val } => {
+            fb.ensure_stencil()
+            let idx = uy * fb.width.to_u64() + ux
+            if idx < fb.stencil.len() { fb.stencil[idx] = ref_val }
+            false
+        }
+        .TestEq { ref_val } => {
+            let idx = uy * fb.width.to_u64() + ux
+            let cur = if idx < fb.stencil.len() { fb.stencil[idx] } else { 0u8 }
+            cur == ref_val
+        }
+        .TestNeq { ref_val } => {
+            let idx = uy * fb.width.to_u64() + ux
+            let cur = if idx < fb.stencil.len() { fb.stencil[idx] } else { 0u8 }
+            cur != ref_val
+        }
+        .TestNeqWrite { ref_val } => {
+            fb.ensure_stencil()
+            let idx = uy * fb.width.to_u64() + ux
+            let cur = if idx < fb.stencil.len() { fb.stencil[idx] } else { 0u8 }
+            if cur == ref_val { return false }
+            if idx < fb.stencil.len() { fb.stencil[idx] = ref_val }
+            true
+        }
+    }
 }
 
 pub fn Framebuffer.new(width: u32, height: u32) -> Framebuffer {
@@ -473,6 +543,20 @@ priv fn premul_chan(dst: u8, src: u8, alpha: u64) -> u8 {
     std.num.min(v, 255u64).to_u8()
 }
 
+/// Screen blend channel matching GPU `(ONE_MINUS_DST_COLOR, ONE, ADD)` bit-for-bit.
+pub fn screen_blend_chan(dst: u8, src: u8) -> u8 {
+    let inv_dst = 255u64 - dst.to_u64()
+    let term = (src.to_u64() * inv_dst + 127u64) / 255u64
+    std.num.min(dst.to_u64() + term, 255u64).to_u8()
+}
+
+/// Subtract blend channel matching GPU `(SRC_ALPHA, ONE, REVERSE_SUBTRACT)` bit-for-bit.
+pub fn subtract_blend_chan(dst: u8, src: u8, alpha: u64) -> u8 {
+    let dec = (src.to_u64() * alpha + 127u64) / 255u64
+    let d = dst.to_u64()
+    if dec >= d { 0u8 } else { (d - dec).to_u8() }
+}
+
 /// Writes a linear HDR pixel (`[0, 65504]` RGB, `[0, 1]` A) with full `BlendMode` parity and updates RGBA8 preview.
 pub fn Framebuffer.set_pixel_hdr(mut fb: Framebuffer, x: i32, y: i32, r: f32, g: f32, b: f32, a: f32) {
     if x < 0 || y < 0 { return }
@@ -495,6 +579,9 @@ pub fn Framebuffer.set_pixel_hdr(mut fb: Framebuffer, x: i32, y: i32, r: f32, g:
             a: (sa * 255.0f32 + 0.5f32).to_u8(),
         })
         return
+    }
+    if fb.stencil_mode != .Off {
+        if !fb.stencil_pass_and_update(ux, uy) { return }
     }
     let dr = fb.hdr_pixels[base]
     let dg = fb.hdr_pixels[base + 1u64]
@@ -562,6 +649,9 @@ pub fn Framebuffer.set_pixel_hdr_3d(mut fb: Framebuffer, x: i32, y: i32, r: f32,
             if fb.scissor is .Some(sc) {
                 if !sc.contains(x, y) { return }
             }
+            if fb.stencil_mode != .Off {
+                if !fb.stencil_pass_and_update(ux, uy) { return }
+            }
             let sr = if std.f32.is_finite(r) { std.f32.clamp(r, 0.0f32, 65504.0f32) } else { 0.0f32 }
             let sg = if std.f32.is_finite(g) { std.f32.clamp(g, 0.0f32, 65504.0f32) } else { 0.0f32 }
             let sb = if std.f32.is_finite(b) { std.f32.clamp(b, 0.0f32, 65504.0f32) } else { 0.0f32 }
@@ -620,6 +710,9 @@ pub fn Framebuffer.set_pixel_3d(mut fb: Framebuffer, x: i32, y: i32, c: fletch_c
                 fb.set_pixel_hdr_3d(x, y, c.r.to_f32() / 255.0f32, c.g.to_f32() / 255.0f32, c.b.to_f32() / 255.0f32, c.a.to_f32() / 255.0f32)
                 return
             }
+            if fb.stencil_mode != .Off {
+                if !fb.stencil_pass_and_update(ux, uy) { return }
+            }
             let base = (uy * fb.width.to_u64() + ux) * 4u64
             fb.pixels[base] = c.r
             fb.pixels[base + 1u64] = c.g
@@ -655,6 +748,9 @@ pub fn Framebuffer.set_pixel(mut fb: Framebuffer, x: i32, y: i32, c: fletch_core
     if fb.hdr && fb.hdr_pixels.len() >= fb.width.to_u64() * fb.height.to_u64() * 4u64 {
         fb.set_pixel_hdr(x, y, c.r.to_f32() / 255.0f32, c.g.to_f32() / 255.0f32, c.b.to_f32() / 255.0f32, c.a.to_f32() / 255.0f32)
         return
+    }
+    if fb.stencil_mode != .Off {
+        if !fb.stencil_pass_and_update(ux, uy) { return }
     }
     let base = (uy * fb.width.to_u64() + ux) * 4u64
     match fb.blend {
@@ -727,7 +823,7 @@ pub fn Framebuffer.fill_rect(mut fb: Framebuffer, r: fletch_core.Rect, c: fletch
     let fw = fb.width.to_u64()
     let fh = fb.height.to_u64()
     let use_hdr = fb.hdr && fb.hdr_pixels.len() >= fw * fh * 4u64
-    if !use_hdr && fb.pixels.len() >= fw * fh * 4u64 {
+    if !use_hdr && fb.stencil_mode == .Off && fb.pixels.len() >= fw * fh * 4u64 {
         let span = (x1 - x0).to_u64()
         let span_bytes = span * 4u64
         let y = y0
@@ -871,7 +967,7 @@ pub fn Framebuffer.blit_image(
     }
     if dx0 >= dx1 || dy0 >= dy1 { return }
     let src_row_stride = src_img.w.to_u64() * 4u64
-    if !use_hdr && fb.pixels.len() >= fw * fh * 4u64 && src_img.pixels.len() >= src_row_stride * src_img.h.to_u64() {
+    if !use_hdr && fb.stencil_mode == .Off && fb.pixels.len() >= fw * fh * 4u64 && src_img.pixels.len() >= src_row_stride * src_img.h.to_u64() {
         let span = (dx1 - dx0).to_u64()
         let span_bytes = span * 4u64
         let dy = dy0
