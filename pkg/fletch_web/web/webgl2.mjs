@@ -463,7 +463,7 @@ vec3 applyFog3d(vec3 col, vec3 wpos, vec3 camPos, float hdrMax) {
     fh = clamp(exp(-dy * u_ext[3].w) * u_ext[4].y * (1.0 - exp(-dist * 0.08)), 0.0, 1.0);
   }
   float ff = clamp(max(fd, fh), 0.0, u_ext[4].z);
-  vec3 fcol = u_ext[2].xyz;
+  vec3 fcol = hdrMax > 1.5 ? srgbToLin3(u_ext[2].xyz) : u_ext[2].xyz;
   if (u_ext[4].w > 0.0) {
     fcol = mix(fcol, evalSkyRgb(wpos - camPos, u_env[5], u_env[6], u_env[7], u_env[8], hdrMax), u_ext[4].w);
   }

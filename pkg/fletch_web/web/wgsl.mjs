@@ -315,7 +315,7 @@ fn apply_fog_3d(col: vec3f, wpos: vec3f, cam_pos: vec3f, hdr_max: f32) -> vec3f 
     fh = clamp(exp(-dy * ext.fog_params.w) * ext.fog_height.y * (1.0 - exp(-dist * 0.08)), 0.0, 1.0);
   }
   let ff = clamp(max(fd, fh), 0.0, ext.fog_height.z);
-  var fcol = ext.fog_color_mode.xyz;
+  var fcol = select(ext.fog_color_mode.xyz, srgb_to_linear3(ext.fog_color_mode.xyz), hdr_max > 1.5);
   if (ext.fog_height.w > 0.0) {
     fcol = mix(fcol, eval_sky_rgb(wpos - cam_pos, env, hdr_max), ext.fog_height.w);
   }

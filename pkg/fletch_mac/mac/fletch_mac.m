@@ -1315,7 +1315,7 @@ void fletch_mac_set_size(uint64_t handle, uint32_t w, uint32_t h) {
                 if (s <= 0.0) s = 1.0;
                 ctx->scale = (float)s;
                 ctx->metalLayer.contentsScale = s;
-                ctx->metalLayer.drawableSize = CGSizeMake((CGFloat)w * s, (CGFloat)h * s);
+                ctx->metalLayer.drawableSize = CGSizeMake(floor((CGFloat)w * s + 0.5), floor((CGFloat)h * s + 0.5));
             }
         }
     }
