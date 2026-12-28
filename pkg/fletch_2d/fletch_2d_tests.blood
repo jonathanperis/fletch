@@ -1,0 +1,1009 @@
+namespace fletch_2d
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn push_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push((v >> 8u16).to_u8())
+    out.push((v & 0xFFu16).to_u8())
+}
+
+priv fn push_i16_be(mut out: Vec<u8>, v: i16) {
+    push_u16_be(mut out, v.to_u16())
+}
+
+priv fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push((v >> 24u32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push((v & 0xFFu32).to_u8())
+}
+
+priv fn push_tag(mut out: Vec<u8>, a: u8, b: u8, c: u8, d: u8) {
+    out.push(a)
+    out.push(b)
+    out.push(c)
+    out.push(d)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_batch_zero_alloc(mut b: Batcher, tex: fletch_core.TextureId, cam: fletch_core.Camera2D) {
+    b.clear()
+    b.begin_camera(cam)
+    b.push_rect(fletch_core.RectF { x: 4.0f32, y: 4.0f32, w: 20.0f32, h: 12.0f32 }, fletch_core.BLUE)
+    b.push_rect_lines(fletch_core.RectF { x: 4.0f32, y: 4.0f32, w: 20.0f32, h: 12.0f32 }, 2.0f32, fletch_core.RAYWHITE)
+    b.push_line_ex(math.Vec2.new(0.0f32, 0.0f32), math.Vec2.new(30.0f32, 20.0f32), 2.0f32, fletch_core.GOLD)
+    b.push_circle(math.Vec2.new(16.0f32, 16.0f32), 6.0f32, fletch_core.RED)
+    b.push_text("OK", 2, 2, 8, fletch_core.WHITE)
+    b.push_textured_quad(
+        tex,
+        fletch_core.RectF { x: 0.0f32, y: 0.0f32, w: tex.width.to_f32(), h: tex.height.to_f32() },
+        fletch_core.RectF { x: 8.0f32, y: 8.0f32, w: 8.0f32, h: 8.0f32 },
+        math.Vec2.ZERO,
+        0.0f32,
+        fletch_core.WHITE,
+    )
+    b.end_camera()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_raster_zero_alloc(mut fb: Framebuffer, b: Batcher, textures: TextureSlotMap) {
+    fb.clear(fletch_core.SLATE)
+    fb.rasterize_batch(b, textures)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sprite_anim_batch_zero_alloc(mut anims: [SpriteAnimator], clips: [SpriteClip]) -> u32 {
+    step_sprite_animators(mut anims, clips, 0.016f32)
+}
+
+priv fn cff_push_index(mut out: Vec<u8>, items: [Vec<u8>]) {
+    let n = items.len()
+    push_u16_be(mut out, n.to_u16())
+    if n == 0u64 { return }
+    out.push(2u8) // 2-byte offsets
+    let off: u16 = 1u16
+    push_u16_be(mut out, off)
+    for i in 0..n {
+        off = off + items[i].len().to_u16()
+        push_u16_be(mut out, off)
+    }
+    for i in 0..n {
+        for b in items[i] { out.push(b) }
+    }
+}
+
+priv fn cff_enc_int(mut out: Vec<u8>, v: i32) {
+    if v >= -107 && v <= 107 {
+        out.push((v + 139).to_u8())
+    } else {
+        out.push(28u8)
+        push_u16_be(mut out, v.to_i16().to_u16())
+    }
+}
+
+priv fn build_synthetic_cff_otf(is_cid: bool, fd_fmt3: bool) -> Vec<u8> {
+    // Minimal CFF1 OpenType ('OTTO') font with 2 glyphs: gid 0 (.notdef), gid 1 ('A').
+    // Includes BCD real FontMatrix [0.001 0 0 0.001 0 0], global/local subrs, and hflex/rlineto.
+    let head: Vec<u8> = Vec.filled(54u64, 0u8)
+    head[18] = 0x03u8; head[19] = 0xE8u8 // unitsPerEm = 1000
+    let hhea: Vec<u8> = Vec.filled(36u64, 0u8)
+    hhea[4] = 0x03u8; hhea[5] = 0x20u8 // ascent = 800
+    hhea[6] = 0xFFu8; hhea[7] = 0x38u8 // descent = -200
+    hhea[34] = 0x00u8; hhea[35] = 0x02u8 // numOfLongHorMetrics = 2
+    let maxp: Vec<u8> = Vec.filled(6u64, 0u8)
+    maxp[0] = 0x00u8; maxp[1] = 0x00u8; maxp[2] = 0x50u8; maxp[3] = 0x00u8 // v0.5
+    maxp[4] = 0x00u8; maxp[5] = 0x02u8 // numGlyphs = 2
+    let hmtx: Vec<u8> = []
+    push_u16_be(mut hmtx, 500u16); push_u16_be(mut hmtx, 0u16)
+    push_u16_be(mut hmtx, 600u16); push_u16_be(mut hmtx, 50u16)
+    // cmap fmt 4 mapping 'A' (65) -> gid 1
+    let cmap: Vec<u8> = []
+    push_u16_be(mut cmap, 0u16); push_u16_be(mut cmap, 1u16)
+    push_u16_be(mut cmap, 3u16); push_u16_be(mut cmap, 1u16); push_u32_be(mut cmap, 12u32)
+    push_u16_be(mut cmap, 4u16); push_u16_be(mut cmap, 32u16); push_u16_be(mut cmap, 0u16)
+    push_u16_be(mut cmap, 4u16); push_u16_be(mut cmap, 4u16); push_u16_be(mut cmap, 1u16); push_u16_be(mut cmap, 0u16)
+    push_u16_be(mut cmap, 65u16); push_u16_be(mut cmap, 0xFFFFu16)
+    push_u16_be(mut cmap, 0u16)
+    push_u16_be(mut cmap, 65u16); push_u16_be(mut cmap, 0xFFFFu16)
+    push_u16_be(mut cmap, 0xFFC0u16); push_u16_be(mut cmap, 1u16) // delta -64 -> 65-64=1
+    push_u16_be(mut cmap, 0u16); push_u16_be(mut cmap, 0u16)
+
+    // Global subr 0 (bias 107 -> call -107): draws a 100-tall horizontal flex wave, returns.
+    let gsubr0: Vec<u8> = []
+    cff_enc_int(mut gsubr0, 50); cff_enc_int(mut gsubr0, 50); cff_enc_int(mut gsubr0, 40)
+    cff_enc_int(mut gsubr0, 50); cff_enc_int(mut gsubr0, 50); cff_enc_int(mut gsubr0, 50); cff_enc_int(mut gsubr0, 50)
+    gsubr0.push(12u8); gsubr0.push(34u8) // hflex
+    gsubr0.push(11u8) // return
+    // Local subr 0 (bias 107 -> call -107): 400-tall vertical line, returns.
+    let lsubr0: Vec<u8> = []
+    cff_enc_int(mut lsubr0, 400); lsubr0.push(7u8); lsubr0.push(11u8)
+
+    // Charstring 0 (.notdef): endchar
+    let cs0: Vec<u8> = [14u8]
+    // Charstring 1 ('A'): move (100, 100), hlineto 300, call local subr (v 400), call global subr (hflex back? wait +x, so hline 300, vline 400, hline -300, vline -400 + hflex)
+    let cs1: Vec<u8> = []
+    cff_enc_int(mut cs1, 100); cff_enc_int(mut cs1, 100); cs1.push(21u8) // rmoveto
+    cff_enc_int(mut cs1, -107); cs1.push(29u8) // callgsubr 0 (dx = +300)
+    cff_enc_int(mut cs1, -107); cs1.push(10u8) // callsubr 0 (dy = +400)
+    cff_enc_int(mut cs1, -300); cs1.push(6u8)  // hlineto -300
+    cs1.push(14u8) // endchar
+
+    // Construct CFF1 with fixed placeholder offsets updated once sizes are known.
+    let names_arr: Vec<Vec<u8>> = []
+    names_arr.push([65u8, 66u8, 67u8]) // "ABC"
+    let empty_idx: Vec<Vec<u8>> = []
+    let gsubrs_arr: Vec<Vec<u8>> = [gsubr0]
+    let lsubrs_arr: Vec<Vec<u8>> = [lsubr0]
+    let cs_arr: Vec<Vec<u8>> = [cs0, cs1]
+
+    // Private DICT: op 19 (Subrs offset = 3 bytes from start of Private DICT: [28, hi, lo, 19] = 4 bytes)
+    let priv_dict: Vec<u8> = []
+    priv_dict.push(28u8); push_u16_be(mut priv_dict, 4u16); priv_dict.push(19u8)
+    let lsubr_bytes: Vec<u8> = []
+    cff_push_index(mut lsubr_bytes, lsubrs_arr)
+
+    // Helper BCD real 0.001: nibbles 0, '.', 0, 0, 1, 0xF -> 0x0A, 0x00, 0x1F
+    let top_dict: Vec<u8> = []
+    if is_cid {
+        // ROS (dummy 0, 0, 0)
+        cff_enc_int(mut top_dict, 0); cff_enc_int(mut top_dict, 0); cff_enc_int(mut top_dict, 0)
+        top_dict.push(12u8); top_dict.push(30u8)
+        // FDArray placeholder at off 0 (3 bytes: 28 hi lo + 2 byte op)
+        top_dict.push(28u8); let fda_pos = top_dict.len(); push_u16_be(mut top_dict, 0u16); top_dict.push(12u8); top_dict.push(36u8)
+        // FDSelect placeholder
+        top_dict.push(28u8); let fds_pos = top_dict.len(); push_u16_be(mut top_dict, 0u16); top_dict.push(12u8); top_dict.push(37u8)
+        // CharStrings placeholder
+        top_dict.push(28u8); let cs_pos = top_dict.len(); push_u16_be(mut top_dict, 0u16); top_dict.push(17u8)
+        // Build FD dict with FontMatrix [0.001 0 0 0.001 0 0] + Private
+        let fd_dict: Vec<u8> = []
+        fd_dict.push(30u8); fd_dict.push(0x0Au8); fd_dict.push(0x00u8); fd_dict.push(0x1Fu8)
+        cff_enc_int(mut fd_dict, 0); cff_enc_int(mut fd_dict, 0)
+        fd_dict.push(30u8); fd_dict.push(0x0Au8); fd_dict.push(0x00u8); fd_dict.push(0x1Fu8)
+        cff_enc_int(mut fd_dict, 0); cff_enc_int(mut fd_dict, 0)
+        fd_dict.push(12u8); fd_dict.push(7u8) // FontMatrix
+        fd_dict.push(28u8); push_u16_be(mut fd_dict, priv_dict.len().to_u16())
+        fd_dict.push(28u8); let fd_priv_pos = fd_dict.len(); push_u16_be(mut fd_dict, 0u16)
+        fd_dict.push(18u8) // Private
+
+        let top_arr: Vec<Vec<u8>> = [top_dict.clone()]
+        let cff: Vec<u8> = [1u8, 0u8, 4u8, 2u8]
+        cff_push_index(mut cff, names_arr)
+        let td_idx_start = cff.len()
+        cff_push_index(mut cff, top_arr)
+        cff_push_index(mut cff, empty_idx) // Strings
+        cff_push_index(mut cff, gsubrs_arr)
+        let cs_off = cff.len()
+        cff_push_index(mut cff, cs_arr)
+        let fds_off = cff.len()
+        if fd_fmt3 {
+            cff.push(3u8); push_u16_be(mut cff, 1u16)
+            push_u16_be(mut cff, 0u16); cff.push(0u8)
+            push_u16_be(mut cff, 2u16)
+        } else {
+            cff.push(0u8); cff.push(0u8); cff.push(0u8)
+        }
+        let fda_off = cff.len()
+        let fd_arr: Vec<Vec<u8>> = [fd_dict.clone()]
+        cff_push_index(mut cff, fd_arr)
+        let priv_off = cff.len()
+        for b in priv_dict { cff.push(b) }
+        for b in lsubr_bytes { cff.push(b) }
+        // Patch Top DICT (index data begins at td_idx_start + 2 + 1 + 4 = td_idx_start + 7)
+        let td_base = td_idx_start + 7u64
+        cff[td_base + fda_pos] = (fda_off >> 8u32).to_u8(); cff[td_base + fda_pos + 1u64] = (fda_off & 0xFFu64).to_u8()
+        cff[td_base + fds_pos] = (fds_off >> 8u32).to_u8(); cff[td_base + fds_pos + 1u64] = (fds_off & 0xFFu64).to_u8()
+        cff[td_base + cs_pos] = (cs_off >> 8u32).to_u8(); cff[td_base + cs_pos + 1u64] = (cs_off & 0xFFu64).to_u8()
+        // Patch FD DICT Private offset (index data begins at fda_off + 7)
+        let fd_base = fda_off + 7u64
+        cff[fd_base + fd_priv_pos] = (priv_off >> 8u32).to_u8(); cff[fd_base + fd_priv_pos + 1u64] = (priv_off & 0xFFu64).to_u8()
+
+        let out: Vec<u8> = []
+        push_u32_be(mut out, 0x4F54544Fu32) // 'OTTO'
+        push_u16_be(mut out, 6u16); push_u16_be(mut out, 64u16); push_u16_be(mut out, 2u16); push_u16_be(mut out, 32u16)
+        let off = 12u64 + 6u64 * 16u64
+        let tags = [0x43464620u32, 0x636D6170u32, 0x68656164u32, 0x68686561u32, 0x686D7478u32, 0x6D617870u32]
+        let tbls: [Vec<u8>; 6] = [cff, cmap, head, hhea, hmtx, maxp]
+        for ti in 0..6u64 {
+            push_u32_be(mut out, tags[ti]); push_u32_be(mut out, 0u32)
+            push_u32_be(mut out, off.to_u32()); push_u32_be(mut out, tbls[ti].len().to_u32())
+            off += tbls[ti].len()
+        }
+        for ti in 0..6u64 { for b in tbls[ti] { out.push(b) } }
+        return out
+    }
+    // Non-CID CFF1
+    top_dict.push(30u8); top_dict.push(0x0Au8); top_dict.push(0x00u8); top_dict.push(0x1Fu8)
+    cff_enc_int(mut top_dict, 0); cff_enc_int(mut top_dict, 0)
+    top_dict.push(30u8); top_dict.push(0x0Au8); top_dict.push(0x00u8); top_dict.push(0x1Fu8)
+    cff_enc_int(mut top_dict, 0); cff_enc_int(mut top_dict, 0)
+    top_dict.push(12u8); top_dict.push(7u8) // FontMatrix
+    top_dict.push(28u8); let cs_pos = top_dict.len(); push_u16_be(mut top_dict, 0u16); top_dict.push(17u8)
+    top_dict.push(28u8); push_u16_be(mut top_dict, priv_dict.len().to_u16())
+    top_dict.push(28u8); let priv_pos = top_dict.len(); push_u16_be(mut top_dict, 0u16); top_dict.push(18u8)
+    let top_arr: Vec<Vec<u8>> = [top_dict.clone()]
+    let cff: Vec<u8> = [1u8, 0u8, 4u8, 2u8]
+    cff_push_index(mut cff, names_arr)
+    let td_idx_start = cff.len()
+    cff_push_index(mut cff, top_arr)
+    cff_push_index(mut cff, empty_idx)
+    cff_push_index(mut cff, gsubrs_arr)
+    let cs_off = cff.len()
+    cff_push_index(mut cff, cs_arr)
+    let priv_off = cff.len()
+    for b in priv_dict { cff.push(b) }
+    for b in lsubr_bytes { cff.push(b) }
+    let td_base = td_idx_start + 7u64
+    cff[td_base + cs_pos] = (cs_off >> 8u32).to_u8(); cff[td_base + cs_pos + 1u64] = (cs_off & 0xFFu64).to_u8()
+    cff[td_base + priv_pos] = (priv_off >> 8u32).to_u8(); cff[td_base + priv_pos + 1u64] = (priv_off & 0xFFu64).to_u8()
+
+    let out: Vec<u8> = []
+    push_u32_be(mut out, 0x4F54544Fu32) // 'OTTO'
+    push_u16_be(mut out, 6u16); push_u16_be(mut out, 64u16); push_u16_be(mut out, 2u16); push_u16_be(mut out, 32u16)
+    let off = 12u64 + 6u64 * 16u64
+    let tags = [0x43464620u32, 0x636D6170u32, 0x68656164u32, 0x68686561u32, 0x686D7478u32, 0x6D617870u32]
+    let tbls: [Vec<u8>; 6] = [cff, cmap, head, hhea, hmtx, maxp]
+    for ti in 0..6u64 {
+        push_u32_be(mut out, tags[ti]); push_u32_be(mut out, 0u32)
+        push_u32_be(mut out, off.to_u32()); push_u32_be(mut out, tbls[ti].len().to_u32())
+        off += tbls[ti].len()
+    }
+    for ti in 0..6u64 { for b in tbls[ti] { out.push(b) } }
+    out
+}
+
+priv fn build_synthetic_gpos_fmt2_ext_sfnt() -> Vec<u8> {
+    // GPOS with ScriptList ('latn' -> kern -> Lookup 0), Lookup 0 Type 9 ExtensionPos -> PairPos Format 2
+    // ClassDef1 fmt 1: gid 1 -> class 1; ClassDef2 fmt 2: gid 2..=3 -> class 1. Value = -80 XAdvance.
+    let gpos: Vec<u8> = []
+    push_u16_be(mut gpos, 1u16); push_u16_be(mut gpos, 0u16)
+    push_u16_be(mut gpos, 10u16) // scriptList
+    push_u16_be(mut gpos, 30u16) // featureList
+    push_u16_be(mut gpos, 44u16) // lookupList
+    // ScriptList @10 (20B): 1 script 'latn' -> Script @8 -> defaultLangSys @4 -> feature 0
+    push_u16_be(mut gpos, 1u16)
+    push_u32_be(mut gpos, 0x6C61746Eu32); push_u16_be(mut gpos, 8u16) // @18
+    push_u16_be(mut gpos, 4u16); push_u16_be(mut gpos, 0u16) // Script @18
+    push_u16_be(mut gpos, 0u16); push_u16_be(mut gpos, 0xFFFFu16); push_u16_be(mut gpos, 1u16); push_u16_be(mut gpos, 0u16) // LangSys @22 (8B -> ends at 30)
+    // FeatureList @30 (14B): 1 feature 'kern' -> Feature @8 -> lookup 0
+    push_u16_be(mut gpos, 1u16)
+    push_u32_be(mut gpos, 0x6B65726Eu32); push_u16_be(mut gpos, 8u16) // @38
+    push_u16_be(mut gpos, 0u16); push_u16_be(mut gpos, 1u16); push_u16_be(mut gpos, 0u16) // @44 ends
+    // LookupList @44: 1 lookup @4 -> Lookup @48 Type 9 (ExtensionPos)
+    push_u16_be(mut gpos, 1u16); push_u16_be(mut gpos, 4u16)
+    push_u16_be(mut gpos, 9u16); push_u16_be(mut gpos, 0u16); push_u16_be(mut gpos, 1u16); push_u16_be(mut gpos, 8u16) // @48..56
+    // ExtensionPos fmt 1 @56 (8B): extType=2, extOff=8 -> PairPos @64
+    push_u16_be(mut gpos, 1u16); push_u16_be(mut gpos, 2u16); push_u32_be(mut gpos, 8u32) // @56..64
+    // PairPos Format 2 @64 (16B header + 4x2=8B matrix = 24B -> @88)
+    push_u16_be(mut gpos, 2u16) // format 2
+    push_u16_be(mut gpos, 24u16) // coverage @88
+    push_u16_be(mut gpos, 0x0004u16); push_u16_be(mut gpos, 0u16) // vf1=XAdv, vf2=0
+    push_u16_be(mut gpos, 30u16) // classDef1 @94
+    push_u16_be(mut gpos, 38u16) // classDef2 @102
+    push_u16_be(mut gpos, 2u16); push_u16_be(mut gpos, 2u16) // c1_count=2, c2_count=2
+    push_u16_be(mut gpos, 0u16); push_u16_be(mut gpos, 0u16) // row 0
+    push_u16_be(mut gpos, 0u16); push_u16_be(mut gpos, 0xFFB0u16) // row 1, col 1 = -80
+    // Coverage fmt 1 @88 (6B): [gid 1]
+    push_u16_be(mut gpos, 1u16); push_u16_be(mut gpos, 1u16); push_u16_be(mut gpos, 1u16)
+    // ClassDef1 fmt 1 @94 (8B): start=1, count=1 -> [1]
+    push_u16_be(mut gpos, 1u16); push_u16_be(mut gpos, 1u16); push_u16_be(mut gpos, 1u16); push_u16_be(mut gpos, 1u16)
+    // ClassDef2 fmt 2 @102 (10B): 1 range gid 2..=3 -> class 1
+    push_u16_be(mut gpos, 2u16); push_u16_be(mut gpos, 1u16)
+    push_u16_be(mut gpos, 2u16); push_u16_be(mut gpos, 3u16); push_u16_be(mut gpos, 1u16)
+
+    let out: Vec<u8> = []
+    push_u32_be(mut out, 0x00010000u32)
+    push_u16_be(mut out, 1u16); push_u16_be(mut out, 16u16); push_u16_be(mut out, 0u16); push_u16_be(mut out, 0u16)
+    push_u32_be(mut out, 0x47504F53u32); push_u32_be(mut out, 0u32)
+    push_u32_be(mut out, 28u32); push_u32_be(mut out, gpos.len().to_u32())
+    for b in gpos { out.push(b) }
+    out
+}
+
+priv fn build_synthetic_compound_mode_ttf(scaled_offset: bool, use_anchor: bool) -> Vec<u8> {
+    let head: Vec<u8> = Vec.filled(54u64, 0u8)
+    head[12] = 0x5Fu8; head[13] = 0x0Fu8; head[14] = 0x3Cu8; head[15] = 0xF5u8
+    head[18] = 0x03u8; head[19] = 0xE8u8 // unitsPerEm = 1000
+    head[50] = 0x00u8; head[51] = 0x01u8 // indexToLocFormat = 1 (u32)
+
+    let hhea: Vec<u8> = Vec.filled(36u64, 0u8)
+    hhea[0] = 0x00u8; hhea[1] = 0x01u8
+    hhea[4] = 0x03u8; hhea[5] = 0x20u8 // ascent = 800
+    hhea[6] = 0xFFu8; hhea[7] = 0x38u8 // descent = -200
+    hhea[34] = 0x00u8; hhea[35] = 0x03u8 // numberOfHMetrics = 3
+
+    let maxp: Vec<u8> = Vec.filled(32u64, 0u8)
+    maxp[0] = 0x00u8; maxp[1] = 0x01u8
+    maxp[4] = 0x00u8; maxp[5] = 0x03u8 // numGlyphs = 3 (0 .notdef, 1 rect, 2 compound)
+
+    let hmtx: Vec<u8> = []
+    push_u16_be(mut hmtx, 500u16); push_i16_be(mut hmtx, 0i16)
+    push_u16_be(mut hmtx, 500u16); push_i16_be(mut hmtx, 0i16)
+    push_u16_be(mut hmtx, 700u16); push_i16_be(mut hmtx, 0i16)
+
+    // cmap fmt 4: 'A' (65) -> gid 2
+    let cmap: Vec<u8> = []
+    push_u16_be(mut cmap, 0u16); push_u16_be(mut cmap, 1u16)
+    push_u16_be(mut cmap, 3u16); push_u16_be(mut cmap, 1u16); push_u32_be(mut cmap, 12u32)
+    push_u16_be(mut cmap, 4u16); push_u16_be(mut cmap, 32u16); push_u16_be(mut cmap, 0u16)
+    push_u16_be(mut cmap, 4u16); push_u16_be(mut cmap, 4u16); push_u16_be(mut cmap, 1u16); push_u16_be(mut cmap, 0u16)
+    push_u16_be(mut cmap, 65u16); push_u16_be(mut cmap, 0xFFFFu16)
+    push_u16_be(mut cmap, 0u16)
+    push_u16_be(mut cmap, 65u16); push_u16_be(mut cmap, 0xFFFFu16)
+    push_i16_be(mut cmap, -63i16); push_i16_be(mut cmap, 1i16)
+    push_u16_be(mut cmap, 0u16); push_u16_be(mut cmap, 0u16)
+
+    let glyf: Vec<u8> = []
+    let o0: u32 = glyf.len().to_u32() // gid 0 empty
+    let o1: u32 = glyf.len().to_u32() // gid 1: 200x200 square [100..300, 100..300]
+    append_simple_glyph(
+        mut glyf,
+        [3u16],
+        [100i16, 300i16, 300i16, 100i16],
+        [100i16, 100i16, 300i16, 300i16],
+        [true, true, true, true],
+        100i16, 100i16, 300i16, 300i16,
+    )
+    let o2: u32 = glyf.len().to_u32() // gid 2: compound
+    push_i16_be(mut glyf, -1i16)
+    push_i16_be(mut glyf, 0i16); push_i16_be(mut glyf, 0i16)
+    push_i16_be(mut glyf, 800i16); push_i16_be(mut glyf, 400i16)
+    if use_anchor {
+        // comp 1: gid 1 at (0, 0), MORE
+        push_u16_be(mut glyf, 0x0023u16) // WORDS | XY | MORE
+        push_u16_be(mut glyf, 1u16)
+        push_i16_be(mut glyf, 0i16); push_i16_be(mut glyf, 0i16)
+        // comp 2: gid 1 anchored to comp1 pt 1 (300, 100) via comp2 pt 0 (100, 100) -> +200 X!
+        push_u16_be(mut glyf, 0x0001u16) // WORDS, !XY (point-anchor matching)
+        push_u16_be(mut glyf, 1u16)
+        push_i16_be(mut glyf, if scaled_offset { 1i16 } else { 0i16 })
+        push_i16_be(mut glyf, 0i16)
+    } else {
+        let f: u16 = if scaled_offset { 0x080Bu16 } else { 0x000Bu16 } // WORDS | XY | SCALE (| SCALED_COMPONENT_OFFSET)
+        push_u16_be(mut glyf, f)
+        push_u16_be(mut glyf, 1u16)
+        push_i16_be(mut glyf, 400i16); push_i16_be(mut glyf, 0i16)
+        push_i16_be(mut glyf, 0x2000i16) // 0.5 scale
+    }
+    let o3: u32 = glyf.len().to_u32()
+
+    let loca: Vec<u8> = []
+    push_u32_be(mut loca, o0); push_u32_be(mut loca, o1); push_u32_be(mut loca, o2); push_u32_be(mut loca, o3)
+
+    let header_len: u32 = 12u32 + 7u32 * 16u32
+    let data: Vec<u8> = []
+    let off_cmap = header_len + data.len().to_u32()
+    for b in cmap { data.push(b) }; pad4(mut data)
+    let off_glyf = header_len + data.len().to_u32()
+    for b in glyf { data.push(b) }; pad4(mut data)
+    let off_head = header_len + data.len().to_u32()
+    for b in head { data.push(b) }; pad4(mut data)
+    let off_hhea = header_len + data.len().to_u32()
+    for b in hhea { data.push(b) }; pad4(mut data)
+    let off_hmtx = header_len + data.len().to_u32()
+    for b in hmtx { data.push(b) }; pad4(mut data)
+    let off_loca = header_len + data.len().to_u32()
+    for b in loca { data.push(b) }; pad4(mut data)
+    let off_maxp = header_len + data.len().to_u32()
+    for b in maxp { data.push(b) }; pad4(mut data)
+
+    let out: Vec<u8> = []
+    push_u32_be(mut out, 0x00010000u32)
+    push_u16_be(mut out, 7u16); push_u16_be(mut out, 64u16); push_u16_be(mut out, 2u16); push_u16_be(mut out, 48u16)
+    push_tag(mut out, 'c', 'm', 'a', 'p'); push_u32_be(mut out, 0u32); push_u32_be(mut out, off_cmap); push_u32_be(mut out, cmap.len().to_u32())
+    push_tag(mut out, 'g', 'l', 'y', 'f'); push_u32_be(mut out, 0u32); push_u32_be(mut out, off_glyf); push_u32_be(mut out, glyf.len().to_u32())
+    push_tag(mut out, 'h', 'e', 'a', 'd'); push_u32_be(mut out, 0u32); push_u32_be(mut out, off_head); push_u32_be(mut out, head.len().to_u32())
+    push_tag(mut out, 'h', 'h', 'e', 'a'); push_u32_be(mut out, 0u32); push_u32_be(mut out, off_hhea); push_u32_be(mut out, hhea.len().to_u32())
+    push_tag(mut out, 'h', 'm', 't', 'x'); push_u32_be(mut out, 0u32); push_u32_be(mut out, off_hmtx); push_u32_be(mut out, hmtx.len().to_u32())
+    push_tag(mut out, 'l', 'o', 'c', 'a'); push_u32_be(mut out, 0u32); push_u32_be(mut out, off_loca); push_u32_be(mut out, loca.len().to_u32())
+    push_tag(mut out, 'm', 'a', 'x', 'p'); push_u32_be(mut out, 0u32); push_u32_be(mut out, off_maxp); push_u32_be(mut out, maxp.len().to_u32())
+    for b in data { out.push(b) }
+    out
+}
+
+test "Batcher coalesces matching textures and runs frame batch+raster with zero heap allocs" {
+    let textures = TextureSlotMap.new()
+    let tex_a = textures.insert(gen_image_color(4u32, 4u32, fletch_core.WHITE))
+    let tex_b = textures.insert(gen_image_color(4u32, 4u32, fletch_core.GOLD))
+
+    let b = Batcher.with_capacity(2048u64, 3072u64, 64u64)
+    b.push_rect(fletch_core.RectF { x: 0.0f32, y: 0.0f32, w: 4.0f32, h: 4.0f32 }, fletch_core.RED)
+    b.push_rect(fletch_core.RectF { x: 4.0f32, y: 0.0f32, w: 4.0f32, h: 4.0f32 }, fletch_core.BLUE)
+    assert b.command_count() == 1u64
+    assert b.index_count() == 12u64
+
+    b.push_textured_quad(tex_a, fletch_core.RectF { x: 0.0f32, y: 0.0f32, w: 4.0f32, h: 4.0f32 }, fletch_core.RectF { x: 0.0f32, y: 4.0f32, w: 4.0f32, h: 4.0f32 }, math.Vec2.ZERO, 0.0f32, fletch_core.WHITE)
+    b.push_textured_quad(tex_a, fletch_core.RectF { x: 0.0f32, y: 0.0f32, w: 4.0f32, h: 4.0f32 }, fletch_core.RectF { x: 4.0f32, y: 4.0f32, w: 4.0f32, h: 4.0f32 }, math.Vec2.ZERO, 0.0f32, fletch_core.WHITE)
+    assert b.command_count() == 2u64
+
+    b.push_textured_quad(tex_b, fletch_core.RectF { x: 0.0f32, y: 0.0f32, w: 4.0f32, h: 4.0f32 }, fletch_core.RectF { x: 8.0f32, y: 4.0f32, w: 4.0f32, h: 4.0f32 }, math.Vec2.ZERO, 0.0f32, fletch_core.WHITE)
+    assert b.command_count() == 3u64
+
+    // Out-of-bounds mesh indices are rejected without mutating batch state or trapping.
+    let bad_verts = [Vertex2D.solid(math.Vec2.ZERO, fletch_core.RED)]
+    let bad_indices = [0u32, 1u32, 2u32]
+    let prev_verts = b.vertex_count()
+    b.push_mesh(bad_verts, bad_indices, fletch_core.TextureId.NONE)
+    assert b.vertex_count() == prev_verts
+
+    let fb = Framebuffer.new(48u32, 32u32)
+    let cam = fletch_core.Camera2D { offset: math.Vec2.new(24.0f32, 16.0f32), target: math.Vec2.new(16.0f32, 12.0f32), rotation: 0.0f32, zoom: 1.0f32 }
+    // Warm up then enforce strict zero heap allocations under @budget.
+    run_batch_zero_alloc(mut b, tex_a, cam)
+    run_raster_zero_alloc(mut fb, b, textures)
+    for _i in 0..4 {
+        run_batch_zero_alloc(mut b, tex_a, cam)
+        run_raster_zero_alloc(mut fb, b, textures)
+    }
+    assert !b.is_empty() && fb.pixels.len() == 48u64 * 32u64 * 4u64
+}
+
+test "Collision helpers cover inside, outside, tangent, degenerate, and CW/CCW cases" {
+    let r1 = fletch_core.RectF { x: 0.0f32, y: 0.0f32, w: 10.0f32, h: 10.0f32 }
+    let r2 = fletch_core.RectF { x: 5.0f32, y: 5.0f32, w: 10.0f32, h: 10.0f32 }
+    let r3 = fletch_core.RectF { x: 10.0f32, y: 0.0f32, w: 5.0f32, h: 5.0f32 }
+    let bad = fletch_core.RectF { x: 0.0f32, y: 0.0f32, w: -2.0f32, h: 5.0f32 }
+    assert check_collision_recs(r1, r2)
+    assert !check_collision_recs(r1, r3)
+    assert !check_collision_recs(r1, bad)
+    assert get_collision_rec(r1, r2) == .Some(fletch_core.RectF { x: 5.0f32, y: 5.0f32, w: 5.0f32, h: 5.0f32 })
+    assert get_collision_rec(r1, r3) == .None
+
+    assert check_collision_circles(math.Vec2.new(0.0f32, 0.0f32), 5.0f32, math.Vec2.new(10.0f32, 0.0f32), 5.0f32)
+    assert !check_collision_circles(math.Vec2.new(0.0f32, 0.0f32), 5.0f32, math.Vec2.new(10.1f32, 0.0f32), 5.0f32)
+    assert !check_collision_circles(math.Vec2.ZERO, -1.0f32, math.Vec2.ZERO, 2.0f32)
+
+    assert check_collision_circle_rec(math.Vec2.new(12.0f32, 5.0f32), 2.0f32, r1)
+    assert !check_collision_circle_rec(math.Vec2.new(13.0f32, 5.0f32), 2.0f32, r1)
+    assert !check_collision_circle_rec(math.Vec2.new(5.0f32, 5.0f32), 1.0f32, bad)
+
+    assert check_collision_point_rec(math.Vec2.new(0.0f32, 0.0f32), r1)
+    assert !check_collision_point_rec(math.Vec2.new(10.0f32, 5.0f32), r1)
+    assert check_collision_point_circle(math.Vec2.new(3.0f32, 4.0f32), math.Vec2.ZERO, 5.0f32)
+    assert !check_collision_point_circle(math.Vec2.new(3.0f32, 4.1f32), math.Vec2.ZERO, 5.0f32)
+
+    let a = math.Vec2.new(0.0f32, 0.0f32)
+    let b = math.Vec2.new(10.0f32, 0.0f32)
+    let c = math.Vec2.new(0.0f32, 10.0f32)
+    assert check_collision_point_triangle(math.Vec2.new(2.0f32, 2.0f32), a, b, c)
+    assert check_collision_point_triangle(math.Vec2.new(2.0f32, 2.0f32), a, c, b)
+    assert !check_collision_point_triangle(math.Vec2.new(8.0f32, 8.0f32), a, b, c)
+    assert !check_collision_point_triangle(math.Vec2.new(1.0f32, 0.0f32), a, b, math.Vec2.new(5.0f32, 0.0f32))
+}
+
+test "Framebuffer clips, blends alpha, draws Bresenham lines, and blits images" {
+    let fb = Framebuffer.new(32u32, 24u32)
+    fb.clear(fletch_core.SLATE)
+    assert fb.get_pixel(0u32, 0u32) == fletch_core.SLATE
+
+    fb.fill_rect(fletch_core.Rect { x: -4, y: -2, w: 10, h: 8 }, fletch_core.RED)
+    assert fb.get_pixel(0u32, 0u32) == fletch_core.RED
+    assert fb.get_pixel(5u32, 5u32) == fletch_core.RED
+    assert fb.get_pixel(6u32, 5u32) == fletch_core.SLATE
+
+    fb.draw_rect_lines(fletch_core.Rect { x: 10, y: 4, w: 12, h: 10 }, fletch_core.GOLD)
+    assert fb.get_pixel(10u32, 4u32) == fletch_core.GOLD
+    assert fb.get_pixel(21u32, 13u32) == fletch_core.GOLD
+    assert fb.get_pixel(15u32, 8u32) == fletch_core.SLATE
+
+    fb.draw_circle_filled(16, 12, 3, fletch_core.BLUE)
+    assert fb.get_pixel(16u32, 12u32) == fletch_core.BLUE
+    assert fb.get_pixel(19u32, 12u32) == fletch_core.BLUE
+
+    fb.draw_line(0, 23, 23, 0, fletch_core.LIME)
+    assert fb.get_pixel(0u32, 23u32) == fletch_core.LIME
+    assert fb.get_pixel(23u32, 0u32) == fletch_core.LIME
+
+    // Alpha blending over opaque destination.
+    fb.set_pixel(2, 20, fletch_core.BLACK)
+    fb.set_pixel(2, 20, fletch_core.Rgba.new(255u8, 0u8, 0u8, 128u8))
+    let px = fb.get_pixel(2u32, 20u32)
+    assert px.r == 128u8 && px.g == 0u8 && px.b == 0u8 && px.a == 255u8
+
+    // Blit tinted sprite region with clipping.
+    let sprite = gen_image_color(4u32, 4u32, fletch_core.WHITE)
+    fb.blit_image(sprite, fletch_core.Rect { x: -1, y: 0, w: 4, h: 4 }, 28, 20, fletch_core.GREEN)
+    assert fb.get_pixel(29u32, 20u32) == fletch_core.GREEN
+    assert fb.get_pixel(31u32, 23u32) == fletch_core.GREEN
+}
+
+test "property: random shapes and triangles never trap and preserve buffer length" (seed: u64, mut random: std.Tape) {
+    let _seed = seed
+    let w: u32 = 24u32
+    let h: u32 = 16u32
+    let expected_len = w.to_u64() * h.to_u64() * 4u64
+    let fb = Framebuffer.new(w, h)
+    fb.clear(fletch_core.SLATE)
+    let b = Batcher.with_capacity(128u64, 256u64, 32u64)
+    let textures = TextureSlotMap.new()
+    let tex = textures.insert(gen_image_checked(4u32, 4u32, 2u32, 2u32, fletch_core.RED, fletch_core.WHITE))
+
+    let ops = random.pick(8u64) + 1u64
+    for _i in 0..ops {
+        let kind = random.pick(4u64)
+        let x0 = random.int_span(-40i64, 60i64).to_i32()
+        let y0 = random.int_span(-40i64, 60i64).to_i32()
+        let x1 = random.int_span(-40i64, 60i64).to_i32()
+        let y1 = random.int_span(-40i64, 60i64).to_i32()
+        let x2 = random.int_span(-40i64, 60i64).to_i32()
+        let y2 = random.int_span(-40i64, 60i64).to_i32()
+        let c = fletch_core.Rgba.new(random.pick(256u64).to_u8(), random.pick(256u64).to_u8(), random.pick(256u64).to_u8(), random.pick(256u64).to_u8())
+        if kind == 0u64 {
+            fb.fill_rect(fletch_core.Rect { x: x0, y: y0, w: x1, h: y1 }, c)
+        } else if kind == 1u64 {
+            fb.draw_line(x0, y0, x1, y1, c)
+        } else if kind == 2u64 {
+            b.push_triangle(
+                Vertex2D.solid(math.Vec2.new(x0.to_f32(), y0.to_f32()), c),
+                Vertex2D.solid(math.Vec2.new(x1.to_f32(), y1.to_f32()), c),
+                Vertex2D.solid(math.Vec2.new(x2.to_f32(), y2.to_f32()), c),
+                fletch_core.TextureId.NONE,
+            )
+        } else {
+            b.push_textured_quad(
+                tex,
+                fletch_core.RectF { x: 0.0f32, y: 0.0f32, w: 4.0f32, h: 4.0f32 },
+                fletch_core.RectF { x: x0.to_f32(), y: y0.to_f32(), w: 8.0f32, h: 8.0f32 },
+                math.Vec2.ZERO,
+                random.int_span(-180i64, 180i64).to_f32(),
+                c,
+            )
+        }
+    }
+    fb.rasterize_batch(b, textures)
+    assert fb.pixels.len() == expected_len
+}
+
+test "property: TextureSlotMap keeps live count exact and retired handles invalid" (seed: u64, mut random: std.Tape) {
+    let _seed = seed
+    let map = TextureSlotMap.new()
+    let live: Vec<fletch_core.TextureId> = []
+    let retired: Vec<fletch_core.TextureId> = []
+    let steps = random.pick(20u64) + 1u64
+    for _i in 0..steps {
+        let do_insert = live.len() == 0u64 || random.bool()
+        if do_insert {
+            let id = map.insert(gen_image_color(1u32, 1u32, fletch_core.WHITE))
+            live.push(id)
+        } else {
+            let pick_i = random.pick(live.len())
+            let id = live.swap_remove(pick_i)?
+            assert map.remove(id)
+            retired.push(id)
+        }
+        assert map.len() == live.len()
+        for j in 0..live.len() {
+            assert map.is_valid(live[j])
+        }
+        for k in 0..retired.len() {
+            assert !map.is_valid(retired[k])
+        }
+    }
+}
+
+test "property: TrueType parser handles arbitrary malformed bytes without trapping" (seed: u64, mut random: std.Tape) {
+    let _seed = seed
+    let n = random.pick(96u64)
+    let junk: Vec<u8> = Vec.with_capacity_u8(n)
+    for _i in 0..n {
+        junk.push(random.pick(256u64).to_u8())
+    }
+    let r1 = try {
+        let info = parse_ttf_info(junk)?
+        info.units_per_em > 0u16
+    } catch {
+        TtfError.Truncated | TtfError.BadMagic | TtfError.MissingTable | TtfError.UnsupportedFormat | TtfError.InvalidGlyph | TtfError.AtlasFull => true,
+    }
+    let r2 = try {
+        let a = build_font_atlas_ascii(junk, 16.0f32)?
+        a.size_px > 0.0f32
+    } catch {
+        TtfError.Truncated | TtfError.BadMagic | TtfError.MissingTable | TtfError.UnsupportedFormat | TtfError.InvalidGlyph | TtfError.AtlasFull => true,
+    }
+    assert r1 && r2
+}
+
+test "property: M6 2D collision helpers never trap on arbitrary coordinates" (seed: u64, mut random: std.Tape) {
+    let _seed = seed
+    let a1 = math.Vec2.new(random.int_span(-100i64, 100i64).to_f32(), random.int_span(-100i64, 100i64).to_f32())
+    let a2 = math.Vec2.new(random.int_span(-100i64, 100i64).to_f32(), random.int_span(-100i64, 100i64).to_f32())
+    let b1 = math.Vec2.new(random.int_span(-100i64, 100i64).to_f32(), random.int_span(-100i64, 100i64).to_f32())
+    let b2 = math.Vec2.new(random.int_span(-100i64, 100i64).to_f32(), random.int_span(-100i64, 100i64).to_f32())
+    let p = math.Vec2.new(random.int_span(-100i64, 100i64).to_f32(), random.int_span(-100i64, 100i64).to_f32())
+    let r = random.pick(50u64).to_f32()
+    let hit = check_collision_lines(a1, a2, b1, b2)
+    if hit is .Some(pt) {
+        assert std.f32.is_finite(pt.x) && std.f32.is_finite(pt.y)
+    }
+    let _pl = check_collision_point_line(p, a1, a2, r)
+    assert check_collision_point_line(a1, a1, a2, r)
+    let _cl = check_collision_circle_line(p, r, b1, b2)
+    let poly: [math.Vec2; 4] = [a1, a2, b1, b2]
+    let _pp = check_collision_point_poly(p, poly)
+}
+
+test "property: GSUB/GPOS parsers handle arbitrary malformed bytes without trapping" (seed: u64, mut random: std.Tape) {
+    let _seed = seed
+    let n = random.pick(128u64)
+    let junk: Vec<u8> = []
+    for _i in 0..n { junk.push(random.pick(256u64).to_u8()) }
+    let r1 = try {
+        let rules = parse_gsub_ligatures(junk)?
+        rules.len() <= 512u64
+    } catch {
+        TtfError.Truncated | TtfError.BadMagic | TtfError.MissingTable | TtfError.UnsupportedFormat | TtfError.InvalidGlyph | TtfError.AtlasFull => true,
+    }
+    let r2 = try {
+        let pairs = parse_gpos_kerning(junk, 1000u16, 16.0f32)?
+        pairs.len() <= 1024u64
+    } catch {
+        TtfError.Truncated | TtfError.BadMagic | TtfError.MissingTable | TtfError.UnsupportedFormat | TtfError.InvalidGlyph | TtfError.AtlasFull => true,
+    }
+    assert r1 && r2
+}
+
+test "property: reorder_bidi_line preserves codepoint count for mixed scripts" (seed: u64, mut random: std.Tape) {
+    let _seed = seed
+    let n = random.pick(32u64)
+    let cps: Vec<u32> = []
+    for _i in 0..n {
+        let k = random.pick(5u64)
+        let cp: u32 = if k == 0u64 { 0x0041u32 + random.pick(26u64).to_u32() }
+            else if k == 1u64 { 0x05D0u32 + random.pick(27u64).to_u32() }
+            else if k == 2u64 { 0x0301u32 }
+            else if k == 3u64 { 0x0028u32 }
+            else { 0x0020u32 }
+        cps.push(cp)
+    }
+    let out = reorder_bidi_line(cps, .Auto)
+    assert out.len() == cps.len()
+}
+
+test "M25 SpriteSheet, SpriteClip modes, SpriteAnimator events, SpriteStateMachine transitions, and zero-alloc batch step" {
+    let fake_tex = fletch_core.TextureId { id: 1u32, gen: 1u32, width: 128u32, height: 64u32 }
+    let sheet = SpriteSheet.from_grid(fake_tex, 4u32, 2u32, 0.0f32, 0.0f32, math.Vec2.new(0.5f32, 1.0f32))
+    assert sheet.frame_count() == 8u64
+    let .Some(f5) = sheet.get_frame(5u32) else { assert false; return }
+    assert approx_eq(f5.src.x, 32.0f32, 0.01f32)
+    assert approx_eq(f5.src.y, 32.0f32, 0.01f32)
+
+    // Loop mode + event tag + huge dt wraps cleanly in O(n_frames).
+    let loop_clip = SpriteClip.from_range(0u32, 4u32, 10.0f32, .Loop)
+    assert loop_clip.set_frame_event(2u64, 77u32)
+    let anim = SpriteAnimator.new(0u32)
+    let ev = anim.update(loop_clip, 0.25f32)
+    assert anim.step == 2u32 && ev == 77u32
+    let _ = anim.update(loop_clip, 100.0f32)
+    assert anim.step < 4u32 && std.f32.is_finite(anim.elapsed) && anim.loop_count >= 250u32
+
+    // PingPong sequence: 0 -> 1 -> 2 -> 1 -> 0 (8 fps = exact 0.125s binary step).
+    let pp_clip = SpriteClip.from_range(0u32, 3u32, 8.0f32, .PingPong)
+    let ppa = SpriteAnimator.new(0u32)
+    let _ = ppa.update(pp_clip, 0.125f32); assert ppa.step == 1u32
+    let _ = ppa.update(pp_clip, 0.125f32); assert ppa.step == 2u32
+    let _ = ppa.update(pp_clip, 0.125f32); assert ppa.step == 1u32 && ppa.direction == -1
+    let _ = ppa.update(pp_clip, 0.125f32); assert ppa.step == 0u32 && ppa.direction == 1 && ppa.loop_count == 1u32
+
+    // State machine trigger + auto-transition on Once finish.
+    let sm = SpriteStateMachine.new()
+    let s_idle = sm.add_state(SpriteClip.from_range(0u32, 2u32, 10.0f32, .Loop))
+    let s_atk = sm.add_state(SpriteClip.from_range(2u32, 2u32, 10.0f32, .Once))
+    sm.add_transition(s_idle, s_atk, 1u32)
+    sm.add_auto_transition(s_atk, s_idle)
+    assert sm.current_state() == s_idle
+    assert sm.trigger(1u32)
+    assert sm.current_state() == s_atk
+    let _ = sm.update(0.25f32)
+    assert sm.current_state() == s_idle
+
+    // Zero-alloc batch update.
+    let clips: Vec<SpriteClip> = [SpriteClip.from_range(0u32, 4u32, 12.0f32, .Loop)]
+    let anims: Vec<SpriteAnimator> = Vec.filled(64u64, SpriteAnimator.new(0u32))
+    let _ = sprite_anim_batch_zero_alloc(mut anims, clips)
+    assert anims.len() == 64u64
+}
+
+test "property: SpriteAnimator stays finite, in-bounds, and deterministic for arbitrary dt" (seed: u64, mut random: std.Tape) {
+    let _seed = seed
+    let count = (random.pick(8u64) + 1u64).to_u32()
+    let mode_i = random.pick(3u64)
+    let mode = if mode_i == 0u64 { SpriteAnimMode.Once } else if mode_i == 1u64 { SpriteAnimMode.Loop } else { SpriteAnimMode.PingPong }
+    let fps = random.pick(60u64).to_f32() + 1.0f32
+    let clip = SpriteClip.from_range(0u32, count, fps, mode)
+    let a1 = SpriteAnimator.new(0u32)
+    let a2 = SpriteAnimator.new(0u32)
+    let steps = random.pick(12u64) + 1u64
+    for _s in 0..steps {
+        let dt = random.pick(5000u64).to_f32() * 0.001f32
+        let e1 = a1.update(clip, dt)
+        let e2 = a2.update(clip, dt)
+        assert e1 == e2
+        assert a1.step == a2.step
+        assert a1.step < count
+        assert std.f32.is_finite(a1.elapsed) && a1.elapsed >= 0.0f32
+    }
+}
+
+test "property: FlowField2D costs obey triangle inequality and flow descends toward goal" (seed: u64, mut random: std.Tape) {
+    let _seed = seed
+    let w: u32 = 8u32
+    let h: u32 = 8u32
+    let map = fletch_core.TileMap2D.new(w, h, 16u32, 16u32)
+    for y in 0..h {
+        for x in 0..w {
+            if random.pick(5u64) == 0u64 { map.set_solid(x.to_i32(), y.to_i32(), true) }
+        }
+    }
+    let gx = random.pick(w.to_u64()).to_i32()
+    let gy = random.pick(h.to_u64()).to_i32()
+    map.set_solid(gx, gy, false)
+    let ff = FlowField2D.new(w, h)
+    let _ = ff.build(map, fletch_core.GridCell.new(gx, gy))
+    assert ff.cost_at(gx, gy) == 0u32
+    for y in 0..h {
+        for x in 0..w {
+            let c = ff.cost_at(x.to_i32(), y.to_i32())
+            if c == FLOW_UNREACHABLE { continue }
+            if x + 1u32 < w && !map.is_solid(x.to_i32() + 1, y.to_i32()) {
+                let nc = ff.cost_at(x.to_i32() + 1, y.to_i32())
+                assert nc <= c + 1u32 && c <= nc + 1u32
+            }
+            if y + 1u32 < h && !map.is_solid(x.to_i32(), y.to_i32() + 1) {
+                let nc = ff.cost_at(x.to_i32(), y.to_i32() + 1)
+                assert nc <= c + 1u32 && c <= nc + 1u32
+            }
+            if c > 0u32 {
+                let d = ff.sample_cell(x.to_i32(), y.to_i32())
+                let sx: i32 = if d.x > 0.25f32 { 1 } else if d.x < -0.25f32 { -1 } else { 0 }
+                let sy: i32 = if d.y > 0.25f32 { 1 } else if d.y < -0.25f32 { -1 } else { 0 }
+                let nc = ff.cost_at(x.to_i32() + sx, y.to_i32() + sy)
+                assert nc < c
+            }
+        }
+    }
+}
+
+test "M76 typography leap: analytic scanline, GPOS Format 2 + Ext, TTC, composite anchors, CFF1/Type2 OTF" {
+    // 1. Analytic scanline sub-pixel coverage on a half-shifted 2x2 square + self-intersecting bow-tie.
+    let sq_edges: Vec<Edge> = [
+        Edge { x0: 0.5f32, y0: 0.5f32, x1: 2.5f32, y1: 0.5f32 },
+        Edge { x0: 2.5f32, y0: 0.5f32, x1: 2.5f32, y1: 2.5f32 },
+        Edge { x0: 2.5f32, y0: 2.5f32, x1: 0.5f32, y1: 2.5f32 },
+        Edge { x0: 0.5f32, y0: 2.5f32, x1: 0.5f32, y1: 0.5f32 },
+    ]
+    let rs = GlyphRasterScratch.new()
+    let sq = rasterize_edges_analytic(sq_edges, mut rs)
+    assert sq.0 == 3u32 && sq.1 == 3u32
+    // Corner pixel ~0.25 (64), edge pixel ~0.50 (128), center pixel 1.0 (255).
+    assert sq.4[0] >= 62u8 && sq.4[0] <= 66u8
+    assert sq.4[1] >= 126u8 && sq.4[1] <= 130u8
+    assert sq.4[4] == 255u8
+    // Bow-tie tests intra-row edge-edge crossing splits.
+    let bt_edges: Vec<Edge> = [
+        Edge { x0: 0.0f32, y0: 0.0f32, x1: 4.0f32, y1: 4.0f32 },
+        Edge { x0: 4.0f32, y0: 4.0f32, x1: 4.0f32, y1: 0.0f32 },
+        Edge { x0: 4.0f32, y0: 0.0f32, x1: 0.0f32, y1: 4.0f32 },
+        Edge { x0: 0.0f32, y0: 4.0f32, x1: 0.0f32, y1: 0.0f32 },
+    ]
+    let bt = rasterize_edges_analytic(bt_edges, mut rs)
+    assert bt.0 == 4u32 && bt.1 == 4u32 && bt.4[0] > 100u8
+
+    // 2. GPOS PairPos Format 2 + Lookup Type 9 ExtensionPos + 'latn' ScriptList.
+    let gpos2_sfnt = build_synthetic_gpos_fmt2_ext_sfnt()
+    let g2 = parse_gpos_kerning(gpos2_sfnt, 1000u16, 25.0f32)?
+    assert g2.len() == 2u64
+    assert g2[0].left_glyph == 1u16 && g2[0].right_glyph == 2u16 && approx_eq(g2[0].x_advance, -2.0f32, 0.01f32)
+    assert g2[1].left_glyph == 1u16 && g2[1].right_glyph == 3u16 && approx_eq(g2[1].x_advance, -2.0f32, 0.01f32)
+
+    // 2b. Sorted kerning binary search inside FontAtlas (multiple pairs).
+    let amap: [u32; 128] = [TTF_NO_GLYPH; 128]
+    amap[65] = 0u32; amap[66] = 1u32; amap[67] = 2u32
+    let k_atlas = FontAtlas {
+        size_px: 20.0f32,
+        ascent: 16.0f32,
+        descent: -4.0f32,
+        line_gap: 0.0f32,
+        line_height: 20.0f32,
+        glyphs: [
+            GlyphMetrics { codepoint: 65u32, atlas_x: 0u32, atlas_y: 0u32, width: 0u32, height: 0u32, bearing_x: 0, bearing_y: 0, advance: 10.0f32, page: 0u32 },
+            GlyphMetrics { codepoint: 66u32, atlas_x: 0u32, atlas_y: 0u32, width: 0u32, height: 0u32, bearing_x: 0, bearing_y: 0, advance: 10.0f32, page: 0u32 },
+            GlyphMetrics { codepoint: 67u32, atlas_x: 0u32, atlas_y: 0u32, width: 0u32, height: 0u32, bearing_x: 0, bearing_y: 0, advance: 10.0f32, page: 0u32 },
+        ],
+        ascii_map: amap,
+        kerning: [
+            KernPair { left: 65u32, right: 66u32, amount: -2.0f32 },
+            KernPair { left: 65u32, right: 67u32, amount: -4.0f32 },
+            KernPair { left: 66u32, right: 67u32, amount: -1.5f32 },
+        ],
+        atlas_image: gen_image_color(1u32, 1u32, fletch_core.BLANK),
+        texture: fletch_core.TextureId.NONE,
+        pages: [],
+        page_textures: [],
+    }
+    assert approx_eq(measure_text_ttf(k_atlas, "ABC").x, 26.5f32, 0.01f32)
+    assert approx_eq(measure_text_ttf(k_atlas, "AC").x, 16.0f32, 0.01f32)
+    assert approx_eq(measure_text_ttf(k_atlas, "CBA").x, 30.0f32, 0.01f32)
+
+    // 2c. TrueType composite SCALED_COMPONENT_OFFSET (0x0800) & point-anchor matching (!is_xy).
+    let ttf_unscaled = build_synthetic_compound_mode_ttf(false, false)
+    let ttf_scaled = build_synthetic_compound_mode_ttf(true, false)
+    let a_unscaled = build_font_atlas(ttf_unscaled, 100.0f32, [65u32])?
+    let a_scaled = build_font_atlas(ttf_scaled, 100.0f32, [65u32])?
+    // At 100px / 1000 upem = 0.1: unscaled dx=400 -> 40px, scaled dx=0.5*400=200 -> 20px (delta ~20px).
+    assert a_unscaled.glyphs[0].bearing_x - a_scaled.glyphs[0].bearing_x >= 18
+    assert a_unscaled.glyphs[0].bearing_x - a_scaled.glyphs[0].bearing_x <= 22
+    let ttf_anc0 = build_synthetic_compound_mode_ttf(false, true)
+    let ttf_anc1 = build_synthetic_compound_mode_ttf(true, true)
+    let a_anc0 = build_font_atlas(ttf_anc0, 100.0f32, [65u32])?
+    let a_anc1 = build_font_atlas(ttf_anc1, 100.0f32, [65u32])?
+    // Point anchor 1->0 shifts second 200-unit square right by 200 units (20px at 0.1 scale).
+    assert a_anc1.glyphs[0].width >= a_anc0.glyphs[0].width + 18u32
+
+    // 3. CFF1/Type 2 OTF: non-CID, CID FDSelect fmt 0, and CID FDSelect fmt 3 (all with [0.001...] FDArray FontMatrix!).
+    let otf_plain = build_synthetic_cff_otf(false, false)
+    let otf_cid0 = build_synthetic_cff_otf(true, false)
+    let otf_cid3 = build_synthetic_cff_otf(true, true)
+    let otfs: [Vec<u8>; 3] = [otf_plain, otf_cid0, otf_cid3]
+    for oi in 0..3u64 {
+        let info = parse_ttf_info(otfs[oi])?
+        assert info.units_per_em == 1000u16 && info.num_glyphs == 2u16
+        let atlas = build_font_atlas(otfs[oi], 24.0f32, [65u32])?
+        assert atlas.glyphs.len() == 1u64
+        assert atlas.glyphs[0].width > 0u32 && atlas.glyphs[0].height > 0u32
+        let sdf = build_font_atlas_sdf(otfs[oi], 24.0f32, [65u32], 3.0f32)?
+        assert sdf.is_sdf && sdf.glyphs[0].width > 0u32
+    }
+
+    // 4. TTC collection packing (tight, unpadded table lengths) + extraction round-trip.
+    let otf_for_ttc = build_synthetic_cff_otf(false, false)
+    let ttc: Vec<u8> = []
+    push_u32_be(mut ttc, 0x74746366u32) // 'ttcf'
+    push_u16_be(mut ttc, 1u16); push_u16_be(mut ttc, 0u16)
+    push_u32_be(mut ttc, 1u32) // 1 font
+    push_u32_be(mut ttc, 16u32) // offset to SFNT header
+    // Adjust table offsets by +16 inside embedded SFNT copy.
+    for b in otf_for_ttc { ttc.push(b) }
+    for ti in 0..6u64 {
+        let rec = 16u64 + 12u64 + ti * 16u64 + 8u64
+        let old_o = ((ttc[rec].to_u32() << 24u32) | (ttc[rec + 1u64].to_u32() << 16u32) | (ttc[rec + 2u64].to_u32() << 8u32) | ttc[rec + 3u64].to_u32()) + 16u32
+        ttc[rec] = (old_o >> 24u32).to_u8()
+        ttc[rec + 1u64] = (old_o >> 16u32).to_u8()
+        ttc[rec + 2u64] = (old_o >> 8u32).to_u8()
+        ttc[rec + 3u64] = old_o.to_u8()
+    }
+    assert parse_ttc_face_count(ttc)? == 1u32
+    let extracted = extract_ttc_face(ttc, 0u32)?
+    let ext_info = parse_ttf_info(extracted)?
+    assert ext_info.units_per_em == 1000u16
+    let ext_atlas = build_font_atlas(extracted, 20.0f32, [65u32])?
+    assert ext_atlas.glyphs[0].width > 0u32
+}
+
+test "property: M76 CFF1/Type2, TTC, GPOS2, and analytic glyph scanline never panic on arbitrary bytes" (seed: u64, mut random: std.Tape) {
+    let n = random.pick(97u64)
+    let junk: Vec<u8> = Vec.with_capacity_u8(n)
+    for _i in 0..n {
+        junk.push(random.pick(256u64).to_u8())
+    }
+    let _ = try { let _ = parse_ttc_face_count(junk)?; true } catch { TtfError.Truncated | TtfError.BadMagic | TtfError.MissingTable | TtfError.UnsupportedFormat | TtfError.InvalidGlyph | TtfError.AtlasFull => false }
+    let _ = try { let _ = extract_ttc_face(junk, 0u32)?; true } catch { TtfError.Truncated | TtfError.BadMagic | TtfError.MissingTable | TtfError.UnsupportedFormat | TtfError.InvalidGlyph | TtfError.AtlasFull => false }
+    // Prefix with valid 'OTTO' magic to exercise CFF1 path on fuzz bytes.
+    let otto: Vec<u8> = [0x4Fu8, 0x54u8, 0x54u8, 0x4Fu8]
+    for b in junk { otto.push(b) }
+    let _ = try { let _ = build_font_atlas(otto, 16.0f32, [65u32])?; true } catch { TtfError.Truncated | TtfError.BadMagic | TtfError.MissingTable | TtfError.UnsupportedFormat | TtfError.InvalidGlyph | TtfError.AtlasFull => false }
+    // Fuzz GPOS Format 2 + ExtensionPos parser directly on arbitrary bytes.
+    let _ = try { let _ = parse_gpos_kerning(junk, 1000u16, 20.0f32)?; true } catch { TtfError.Truncated | TtfError.BadMagic | TtfError.MissingTable | TtfError.UnsupportedFormat | TtfError.InvalidGlyph | TtfError.AtlasFull => false }
+    let cov: Vec<f64> = Vec.filled(8u64, 0.0)
+    let x0 = ((seed & 0xFFu64).to_f64() - 128.0) * 0.1
+    let x1 = (((seed >> 8u32) & 0xFFu64).to_f64() - 128.0) * 0.1
+    let _ = glyph_scanline_accumulate_band(mut cov, x0, x1, x1 + 1.0, x0 + 1.0, 0.5, 0i64, 8u64)
+    for i in 0..8u64 { assert std.f64.is_finite(cov[i]) }
+}
+
+test "property: M77 Path2D transforms, bounds, dashes, fills, strokes, and CPU AA stay finite and non-trapping" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let p = Path2D.new()
+    let n_ops = 1u64 + random.pick(8u64)
+    p.move_to(random.pick(64u64).to_f32(), random.pick(64u64).to_f32())
+    for _i in 0..n_ops {
+        let k = random.pick(5u64)
+        let x = random.pick(64u64).to_f32()
+        let y = random.pick(64u64).to_f32()
+        if k == 0u64 {
+            p.line_to(x, y)
+        } else if k == 1u64 {
+            p.quad_to(random.pick(64u64).to_f32(), random.pick(64u64).to_f32(), x, y)
+        } else if k == 2u64 {
+            p.cubic_to(random.pick(64u64).to_f32(), random.pick(64u64).to_f32(), random.pick(64u64).to_f32(), random.pick(64u64).to_f32(), x, y)
+        } else if k == 3u64 {
+            p.ellipse_arc(x, y, 1.0f32 + random.pick(16u64).to_f32(), 1.0f32 + random.pick(16u64).to_f32(), (random.pick(628u64).to_f32()) * 0.01f32, 0.0f32, (random.pick(628u64).to_f32()) * 0.01f32)
+        } else {
+            p.close()
+        }
+    }
+    let m = Affine2D {
+        a: (random.pick(400u64).to_f32() - 200.0f32) * 0.01f32,
+        b: (random.pick(400u64).to_f32() - 200.0f32) * 0.01f32,
+        c: (random.pick(400u64).to_f32() - 200.0f32) * 0.01f32,
+        d: (random.pick(400u64).to_f32() - 200.0f32) * 0.01f32,
+        tx: random.pick(40u64).to_f32(),
+        ty: random.pick(40u64).to_f32(),
+    }
+    assert p.transform(m)
+    if p.tight_bounds() is .Some(b) {
+        assert std.f32.is_finite(b.x) && std.f32.is_finite(b.y) && std.f32.is_finite(b.w) && std.f32.is_finite(b.h)
+        assert b.w >= 0.0f32 && b.h >= 0.0f32
+    }
+    let sc = PathScratch.new()
+    let dashed = Path2D.new()
+    dash_into(p, [4.0f32 + random.pick(8u64).to_f32(), 2.0f32 + random.pick(6u64).to_f32()], random.pick(20u64).to_f32(), mut dashed)
+    let fb = Framebuffer.new(32u32, 32u32)
+    let rule = if (random.pick(2u64) == 0u64) { FillRule.NonZero } else { FillRule.EvenOdd }
+    fb.fill_path_aa(p, rule, fletch_core.WHITE, mut sc)
+    let st = StrokeStyle {
+        width: 1.0f32 + random.pick(6u64).to_f32(),
+        cap: match random.pick(3u64) { 0u64 => .Butt, 1u64 => .Round, _ => .Square },
+        join: match random.pick(3u64) { 0u64 => .Miter, 1u64 => .Bevel, _ => .Round },
+        miter_limit: 0.5f32 + random.pick(10u64).to_f32(),
+    }
+    fb.stroke_path_aa(dashed, st, fletch_core.RED, mut sc)
+    path2d_tessellate_fill_into(p, rule, fletch_core.WHITE, mut sc)
+    path2d_tessellate_stroke_into(p, st, fletch_core.RED, mut sc)
+}
+
+test "M78 glyph extreme coordinates and closed-loop cubic regressions" {
+    // 5. Axis 2: extreme finite glyph coordinates must not trap ix1 - ix0 in analytic/SDF rasterizers.
+    let big_e: Vec<Edge> = [Edge { x0: -1.0e21f32, y0: -1.0e21f32, x1: 1.0e21f32, y1: 1.0e21f32 }]
+    let grs = GlyphRasterScratch.new()
+    let big_r = rasterize_edges_analytic(big_e, mut grs)
+    assert big_r.0 <= 256u32 && big_r.1 <= 256u32
+    let big_s = rasterize_edges_sdf(big_e, 4.0f32)
+    assert big_s.0 <= 256u32 && big_s.1 <= 256u32
+
+    // 6. Axis 2: CFF1 closed-loop cubic (p0 == p3) must NOT be dropped by Wang flatness.
+    let loop_e: Vec<Edge> = []
+    t2_emit_cubic_flat(0.0f32, 0.0f32, 0.0f32, 20.0f32, 20.0f32, 20.0f32, 0.0f32, 0.0f32, 0u32, mut loop_e)
+    assert loop_e.len() >= 2u64
+}
+
+priv fn append_simple_glyph(
+    mut glyf: Vec<u8>,
+    end_pts: [u16],
+    xs: [i16],
+    ys: [i16],
+    on_curve: [bool],
+    x_min: i16,
+    y_min: i16,
+    x_max: i16,
+    y_max: i16,
+) {
+    push_i16_be(mut glyf, end_pts.len().to_i16())
+    push_i16_be(mut glyf, x_min)
+    push_i16_be(mut glyf, y_min)
+    push_i16_be(mut glyf, x_max)
+    push_i16_be(mut glyf, y_max)
+    for i in 0..end_pts.len() {
+        push_u16_be(mut glyf, end_pts[i])
+    }
+    push_u16_be(mut glyf, 0u16) // instructionLength
+    for i in 0..xs.len() {
+        glyf.push(if on_curve[i] { 0x01u8 } else { 0x00u8 })
+    }
+    let prev_x: i16 = 0i16
+    for i in 0..xs.len() {
+        push_i16_be(mut glyf, xs[i] - prev_x)
+        prev_x = xs[i]
+    }
+    let prev_y: i16 = 0i16
+    for i in 0..ys.len() {
+        push_i16_be(mut glyf, ys[i] - prev_y)
+        prev_y = ys[i]
+    }
+}
+
+priv fn pad4(mut out: Vec<u8>) {
+    while (out.len() & 3u64) != 0u64 {
+        out.push(0u8)
+    }
+}
