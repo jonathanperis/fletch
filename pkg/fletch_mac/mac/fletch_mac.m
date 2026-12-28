@@ -380,6 +380,9 @@ static void fletch_mac_stop_haptic_player(id __strong *slot);
         texStagePtr[i] = NULL;
         texStageCap[i] = 0u;
         texStageOff[i] = 0u;
+        quadBuf[i] = nil;
+        quadBufCap[i] = 0u;
+        quadBufOff[i] = 0u;
     }
     epochObj = nil;
     if (rtSlots != NULL) {
@@ -1132,6 +1135,9 @@ void fletch_mac_destroy(uint64_t handle) {
             ctx->ibufPtr[i] = NULL;
             ctx->vbuf3d[i] = nil;
             ctx->ibuf3d[i] = nil;
+            ctx->quadBuf[i] = nil;
+            ctx->quadBufCap[i] = 0u;
+            ctx->quadBufOff[i] = 0u;
         }
         ctx->depthState2d = nil;
         ctx->depthState3d = nil;

@@ -997,7 +997,7 @@ typedef struct FletchRtSlot {
     uint32_t depth_tex_gen;
     uint8_t hdr;
     uint8_t msaaMemoryless;
-    uint8_t pad_rt1;
+    uint8_t msaaHasDrawn;
     uint8_t pad_rt2;
     uint32_t gen;
     uint32_t alive;
@@ -1255,7 +1255,10 @@ static void fletch_epoch_advance(FletchEpoch *ep, uint64_t seq) {
     id<MTLBuffer> texStageBuf[FLETCH_RING_SLOTS]; \
     uint8_t *texStagePtr[FLETCH_RING_SLOTS]; \
     size_t texStageCap[FLETCH_RING_SLOTS]; \
-    size_t texStageOff[FLETCH_RING_SLOTS];
+    size_t texStageOff[FLETCH_RING_SLOTS]; \
+    id<MTLBuffer> quadBuf[FLETCH_RING_SLOTS]; \
+    size_t quadBufCap[FLETCH_RING_SLOTS]; \
+    size_t quadBufOff[FLETCH_RING_SLOTS];
 
 #elif defined(FLETCH_MTL_IMPL_INIT)
 
@@ -1811,6 +1814,94 @@ static void configure_msaa_resolve_pass(
     rp.stencilAttachment.storeAction = MTLStoreActionStore;
 }
 
+static id<MTLRenderPipelineState> get_builtin_2d_pso(FLETCH_MTL_CTX *ctx, uint32_t fi, uint32_t bi, uint32_t msaa, BOOL useHdr);
+
+static void promote_active_rt_msaa_to_private(FLETCH_MTL_CTX *ctx, FletchRtSlot *rt) {
+    if (ctx == NULL || rt == NULL || !rt->msaaMemoryless || rt->msaaSamples <= 1u || rt->width == 0u || rt->height == 0u) {
+        return;
+    }
+    MTLPixelFormat colorFmt = rt->hdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
+    MTLTextureDescriptor *mc =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:colorFmt
+                                                         width:rt->width
+                                                        height:rt->height
+                                                     mipmapped:NO];
+    mc.textureType = MTLTextureType2DMultisample;
+    mc.sampleCount = rt->msaaSamples;
+    mc.storageMode = MTLStorageModePrivate;
+    mc.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> privColor = [ctx->device newTextureWithDescriptor:mc];
+
+    MTLTextureDescriptor *md =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
+                                                         width:rt->width
+                                                        height:rt->height
+                                                     mipmapped:NO];
+    md.textureType = MTLTextureType2DMultisample;
+    md.sampleCount = rt->msaaSamples;
+    md.storageMode = MTLStorageModePrivate;
+    md.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> privDepth = [ctx->device newTextureWithDescriptor:md];
+    if (privColor == nil || privDepth == nil) {
+        return;
+    }
+    id<MTLTexture> resolveTex = ((size_t)rt->tex_slot < ctx->texLen &&
+                                 ctx->texSlots[rt->tex_slot].alive &&
+                                 ctx->texSlots[rt->tex_slot].gen == rt->tex_gen)
+                                    ? ctx->texSlots[rt->tex_slot].tex
+                                    : nil;
+    rt->msaaColorTex = privColor;
+    rt->msaaDepthTex = privDepth;
+    rt->msaaMemoryless = 0u;
+    if (resolveTex == nil || ctx->currentCmdBuf == nil) {
+        return;
+    }
+    // Metal forbids blit copies across sample counts (1x -> 4x), so restore via an opaque fullscreen quad.
+    id<MTLRenderPipelineState> rpso = get_builtin_2d_pso(ctx, active_format_index(ctx), 4u, rt->msaaSamples, rt->hdr != 0u);
+    if (rpso == nil) {
+        return;
+    }
+    MTLRenderPassDescriptor *rrp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rrp.colorAttachments[0].texture = privColor;
+    rrp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rrp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rrp.depthAttachment.texture = privDepth;
+    rrp.depthAttachment.loadAction = MTLLoadActionDontCare;
+    rrp.depthAttachment.storeAction = MTLStoreActionStore;
+    rrp.stencilAttachment.texture = privDepth;
+    rrp.stencilAttachment.loadAction = MTLLoadActionDontCare;
+    rrp.stencilAttachment.storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> renc = [ctx->currentCmdBuf renderCommandEncoderWithDescriptor:rrp];
+    if (renc == nil) {
+        return;
+    }
+    float w = (float)rt->width;
+    float h = (float)rt->height;
+    FletchVertex2D quad[6] = {
+        { 0.0f, 0.0f, 0.0f, 0.0f, 255u, 255u, 255u, 255u },
+        { w,    0.0f, 1.0f, 0.0f, 255u, 255u, 255u, 255u },
+        { w,    h,    1.0f, 1.0f, 255u, 255u, 255u, 255u },
+        { 0.0f, 0.0f, 0.0f, 0.0f, 255u, 255u, 255u, 255u },
+        { w,    h,    1.0f, 1.0f, 255u, 255u, 255u, 255u },
+        { 0.0f, h,    0.0f, 1.0f, 255u, 255u, 255u, 255u },
+    };
+    FletchUniforms u = { .viewport_w = w, .viewport_h = h, .pad0 = 0.0f, .pad1 = 0.0f };
+    MTLViewport vp = { 0.0, 0.0, (double)rt->width, (double)rt->height, 0.0, 1.0 };
+    MTLScissorRect sr = { .x = 0u, .y = 0u, .width = rt->width, .height = rt->height };
+    [renc setViewport:vp];
+    [renc setScissorRect:sr];
+    [renc setRenderPipelineState:rpso];
+    [renc setDepthStencilState:ctx->depthState2d];
+    [renc setCullMode:MTLCullModeNone];
+    [renc setVertexBytes:quad length:sizeof(quad) atIndex:0];
+    [renc setVertexBytes:&u length:sizeof(u) atIndex:1];
+    [renc setFragmentTexture:resolveTex atIndex:0];
+    [renc setFragmentSamplerState:ctx->samplers[0] atIndex:0];
+    [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+    [renc endEncoding];
+    ctx->frameEncoderCount += 1u;
+}
+
 static id<MTLRenderCommandEncoder> acquire_render_encoder(
     FLETCH_MTL_CTX *ctx,
     id<MTLTexture> target,
@@ -1834,6 +1925,17 @@ static id<MTLRenderCommandEncoder> acquire_render_encoder(
         if (outCreatedBuf != NULL) *outCreatedBuf = createdBuf;
     }
     if (ctx->currentCmdBuf == nil) return nil;
+    if (!isShadow && ctx->rtDepth > 0) {
+        int32_t rti = ctx->rtStack[ctx->rtDepth - 1];
+        if (rti >= 0 && (size_t)rti < ctx->rtLen && ctx->rtSlots[rti].alive) {
+            FletchRtSlot *rt = &ctx->rtSlots[rti];
+            if (rt->msaaSamples > 1u && rt->msaaMemoryless && rt->msaaHasDrawn && !rt->pendingClear && rt->msaaColorTex != nil) {
+                promote_active_rt_msaa_to_private(ctx, rt);
+                target = rt->msaaColorTex;
+                depth = rt->msaaDepthTex;
+            }
+        }
+    }
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
     if (isShadow) {
         rp.depthAttachment.texture = depth;
@@ -1858,6 +1960,12 @@ static id<MTLRenderCommandEncoder> acquire_render_encoder(
         ctx->shadowPendingClear = NO;
     } else {
         mark_active_cleared(ctx);
+        if (ctx->rtDepth > 0) {
+            int32_t rti = ctx->rtStack[ctx->rtDepth - 1];
+            if (rti >= 0 && (size_t)rti < ctx->rtLen && ctx->rtSlots[rti].alive && ctx->rtSlots[rti].msaaSamples > 1u) {
+                ctx->rtSlots[rti].msaaHasDrawn = 1u;
+            }
+        }
     }
     ctx->activeEnc = enc;
     ctx->activeEncColor = target;
@@ -2668,6 +2776,7 @@ uint64_t FLETCH_MTL_FN(rt_create_ex)(uint64_t handle, uint32_t w, uint32_t h, ui
         ctx->rtSlots[rtSlot].depth_tex_gen = dg;
         ctx->rtSlots[rtSlot].hdr = useHdr ? 1u : 0u;
         ctx->rtSlots[rtSlot].msaaMemoryless = (msaa > 1u && useMemoryless) ? 1u : 0u;
+        ctx->rtSlots[rtSlot].msaaHasDrawn = 0u;
         ctx->rtSlots[rtSlot].gen = rtGen;
         ctx->rtSlots[rtSlot].alive = 1u;
         ctx->rtSlots[rtSlot].width = w;
@@ -2874,6 +2983,7 @@ int32_t FLETCH_MTL_FN(rt_destroy)(uint64_t handle, uint32_t rt_slot, uint32_t rt
         rt->depth_tex_gen = 0u;
         rt->hdr = 0u;
         rt->msaaMemoryless = 0u;
+        rt->msaaHasDrawn = 0u;
         rt->depthTex = nil;
         rt->msaaColorTex = nil;
         rt->msaaDepthTex = nil;
@@ -2957,6 +3067,7 @@ void FLETCH_MTL_FN(rt_pop_discard)(uint64_t handle) {
     if (rti >= 0 && (size_t)rti < ctx->rtLen) {
         ctx->rtSlots[rti].pendingClear = NO;
         ctx->rtSlots[rti].pendingDepthClear = NO;
+        ctx->rtSlots[rti].msaaHasDrawn = 0u;
     }
     ctx->rtDepth -= 1;
 }
@@ -3152,6 +3263,17 @@ int32_t FLETCH_MTL_FN(shader_draw_quads)(
         if (target == nil || depth == nil) return 0;
         if (params_bytes != NULL && params_len > 4096u) return 0;
         id<MTLTexture> scTex = ss->usesScreen ? capture_screen_grab(ctx, target, depth) : nil;
+        size_t quad_bytes = quad_count * 64u;
+        id<MTLBuffer> qbuf = nil;
+        size_t qoff = 0u;
+        if (quad_bytes > 4096u) {
+            uint32_t rslot = ctx->ringIndex;
+            if (!ensure_ring_space(ctx->device, &ctx->quadBuf[rslot], NULL, &ctx->quadBufCap[rslot], &ctx->quadBufOff[rslot], quad_bytes, &qoff, ctx)) {
+                return 0;
+            }
+            qbuf = ctx->quadBuf[rslot];
+            memcpy((uint8_t *)qbuf.contents + qoff, quads_f32, quad_bytes);
+        }
         id<MTLRenderCommandEncoder> enc = acquire_render_encoder(ctx, target, depth, NO, NULL);
         if (enc == nil) return 0;
         MTLViewport vp = { 0.0, 0.0, (double)target.width, (double)target.height, 0.0, 1.0 };
@@ -3183,14 +3305,11 @@ int32_t FLETCH_MTL_FN(shader_draw_quads)(
             memcpy(qframe, frameFixed, 32u);
             qframe[0] = active_viewport_w(ctx);
             qframe[1] = active_viewport_h(ctx);
-            size_t quad_bytes = quad_count * 64u;
             [enc setVertexBytes:qframe length:32u atIndex:0];
             if (quad_bytes <= 4096u) {
                 [enc setVertexBytes:quads_f32 length:quad_bytes atIndex:1];
             } else {
-                id<MTLBuffer> qbuf = [ctx->device newBufferWithBytes:quads_f32 length:quad_bytes options:MTLResourceStorageModeShared];
-                if (qbuf == nil) return 0;
-                [enc setVertexBuffer:qbuf offset:0u atIndex:1];
+                [enc setVertexBuffer:qbuf offset:qoff atIndex:1];
             }
             [enc setFragmentBytes:frameFixed length:32u atIndex:0];
             if (params_bytes != NULL && params_len >= 16u) {
@@ -3447,6 +3566,7 @@ int32_t FLETCH_MTL_FN(clear_active)(uint64_t handle, uint8_t r, uint8_t g, uint8
         rt->pendingDepthClear = YES;
         rt->pendingStencilClear = YES;
         rt->clearStencilVal = 0u;
+        rt->msaaHasDrawn = 0u;
         return 1;
     }
     return FLETCH_MTL_FN(begin_frame)(handle, r, g, b, a);
@@ -3529,6 +3649,7 @@ int32_t FLETCH_MTL_FN(begin_frame)(uint64_t handle, uint8_t r, uint8_t g, uint8_
             ctx->tbuf3dOff[slot] = 0u;
         ctx->skinBoneOff[slot] = 0u;
         ctx->texStageOff[slot] = 0u;
+        ctx->quadBufOff[slot] = 0u;
             ctx->cam2dActive = NO;
             ctx->clearColor = MTLClearColorMake(
                 (double)r / 255.0,
@@ -3572,6 +3693,7 @@ int32_t FLETCH_MTL_FN(begin_frame)(uint64_t handle, uint8_t r, uint8_t g, uint8_
         ctx->tbuf3dOff[slot] = 0u;
         ctx->skinBoneOff[slot] = 0u;
         ctx->texStageOff[slot] = 0u;
+        ctx->quadBufOff[slot] = 0u;
         ctx->stagedVStart = 0u;
         ctx->stagedIStart = 0u;
         ctx->stagedVertCount = 0u;
