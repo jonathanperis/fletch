@@ -1,0 +1,1899 @@
+namespace fletch_3d
+
+test "property: 3D near-plane clipping handles arbitrary vertices without trapping" (seed: u64, mut random: std.Tape) {
+    let _seed = seed
+    let cam = Camera3D {
+        position: math.Vec3.new(0.0f32, 1.0f32, 5.0f32),
+        target: math.Vec3.ZERO,
+        up: math.Vec3.Y,
+        fovy: 60.0f32,
+        projection: .Perspective,
+        z_near: 0.2f32,
+        z_far: 50.0f32,
+    }
+    let vp = cam.view_projection(4.0f32 / 3.0f32)
+    let light = DirLight.default()
+    let fb = fletch_2d.Framebuffer.new(24u32, 18u32)
+    fb.clear(fletch_core.SLATE)
+    let textures = fletch_2d.TextureSlotMap.new()
+    let n = random.pick(8u64) + 1u64
+    for _i in 0..n {
+        let p0 = math.Vec3.new(random.int_span(-10i64, 10i64).to_f32(), random.int_span(-10i64, 10i64).to_f32(), random.int_span(-10i64, 10i64).to_f32())
+        let p1 = math.Vec3.new(random.int_span(-10i64, 10i64).to_f32(), random.int_span(-10i64, 10i64).to_f32(), random.int_span(-10i64, 10i64).to_f32())
+        let p2 = math.Vec3.new(random.int_span(-10i64, 10i64).to_f32(), random.int_span(-10i64, 10i64).to_f32(), random.int_span(-10i64, 10i64).to_f32())
+        rasterize_triangle_3d(mut fb, 
+            Vertex3D.solid(p0, math.Vec3.Y, fletch_core.RED),
+            Vertex3D.solid(p1, math.Vec3.Y, fletch_core.GREEN),
+            Vertex3D.solid(p2, math.Vec3.Y, fletch_core.BLUE),
+            vp,
+            LightRig.from_dir_light(light),
+            cam.position,
+            Material3D.default(),
+            textures,
+            fletch_core.TextureId.NONE,
+        )
+    }
+    assert fb.depth.len() == 24u64 * 18u64
+}
+
+test "get_screen_to_world_ray and check_collision_ray_box pick centered cube and miss corners" {
+    let cam = Camera3D {
+        position: math.Vec3.new(0.0f32, 0.0f32, 5.0f32),
+        target: math.Vec3.ZERO,
+        up: math.Vec3.Y,
+        fovy: 50.0f32,
+        projection: .Perspective,
+        z_near: 0.1f32,
+        z_far: 100.0f32,
+    }
+    let cube = math.Aabb.new(
+        math.Vec3.new(-0.5f32, -0.5f32, -0.5f32),
+        math.Vec3.new(0.5f32, 0.5f32, 0.5f32),
+    )
+    let .Some(center_ray) = get_screen_to_world_ray(math.Vec2.new(400.0f32, 300.0f32), cam, 800u32, 600u32) else {
+        assert false
+        return
+    }
+    let .Some(t) = check_collision_ray_box(center_ray, cube) else {
+        assert false
+        return
+    }
+    assert t > 4.0f32 && t < 5.0f32
+
+    let .Some(corner_ray) = get_screen_to_world_ray(math.Vec2.new(4.0f32, 4.0f32), cam, 800u32, 600u32) else {
+        assert false
+        return
+    }
+    assert check_collision_ray_box(corner_ray, cube) == .None
+    assert get_screen_to_world_ray(math.Vec2.ZERO, cam, 0u32, 600u32) == .None
+}
+
+test "property: camera.blood movements and pitch clamping never produce NaN or collapse" (seed: u64, mut random: std.Tape) {
+    let _seed = seed
+    let cam = Camera3D {
+        position: math.Vec3.new(0.0f32, 2.0f32, 6.0f32),
+        target: math.Vec3.ZERO,
+        up: math.Vec3.Y,
+        fovy: 50.0f32,
+        projection: .Perspective,
+        z_near: 0.1f32,
+        z_far: 100.0f32,
+    }
+    let steps = random.pick(20u64) + 1u64
+    for _i in 0..steps {
+        let fwd = random.int_span(-5i64, 5i64).to_f32() * 0.4f32
+        let right = random.int_span(-5i64, 5i64).to_f32() * 0.4f32
+        let up = random.int_span(-3i64, 3i64).to_f32() * 0.3f32
+        let yaw = random.int_span(-180i64, 180i64).to_f32()
+        let pitch = random.int_span(-240i64, 240i64).to_f32()
+        let zoom = random.int_span(-20i64, 20i64).to_f32() * 0.5f32
+        update_camera_pro(mut cam, math.Vec3.new(fwd, right, up), math.Vec3.new(yaw, pitch, 0.0f32), zoom)
+        assert cam.position.is_finite()
+        assert cam.target.is_finite()
+        assert cam.up.is_finite()
+        assert cam.position.distance(cam.target) >= 0.04f32
+    }
+}
+
+test "property: OBJ parser handles arbitrary bytes without trapping" (seed: u64, mut random: std.Tape) {
+    let _seed = seed
+    let n = random.pick(96u64)
+    let buf: Vec<u8> = Vec.with_capacity_u8(n)
+    for _i in 0..n { buf.push(random.pick(256u64).to_u8()) }
+    let ok = try {
+        let m = load_obj_bytes(buf)?
+        m.parts.len() > 0u64
+    } catch {
+        ModelError.InvalidObj | ModelError.InvalidGlb | ModelError.InvalidJson | ModelError.UnsupportedFormat | ModelError.OutOfBounds | ModelError.ImageDecodeFailed => true,
+    }
+    assert ok
+}
+
+test "property: GLB parser handles arbitrary bytes without trapping" (seed: u64, mut random: std.Tape) {
+    let _seed = seed
+    let n = random.pick(96u64)
+    let buf: Vec<u8> = Vec.with_capacity_u8(n)
+    for _i in 0..n { buf.push(random.pick(256u64).to_u8()) }
+    let ok = try {
+        let m = parse_glb_bytes(buf)?
+        m.parts.len() > 0u64
+    } catch {
+        ModelError.InvalidObj | ModelError.InvalidGlb | ModelError.InvalidJson | ModelError.UnsupportedFormat | ModelError.OutOfBounds | ModelError.ImageDecodeFailed => true,
+    }
+    assert ok
+}
+
+test "property: 3D ray collisions never trap on arbitrary rays" (seed: u64, mut random: std.Tape) {
+    let _seed = seed
+    let ox = random.int_span(-50i64, 50i64).to_f32()
+    let oy = random.int_span(-50i64, 50i64).to_f32()
+    let oz = random.int_span(-50i64, 50i64).to_f32()
+    let dx = random.int_span(-10i64, 10i64).to_f32()
+    let dy = random.int_span(-10i64, 10i64).to_f32()
+    let dz = random.int_span(-10i64, 10i64).to_f32()
+    let ray = math.Ray.new(math.Vec3.new(ox, oy, oz), math.Vec3.new(dx, dy, dz).normalize_or_zero())
+    let r = random.pick(20u64).to_f32()
+    let hs = check_collision_ray_sphere(ray, math.Vec3.ZERO, r)
+    if hs is .Some(t) {
+        assert std.f32.is_finite(t) && t >= 0.0f32
+    }
+    let ht = check_collision_ray_triangle(ray, math.Vec3.new(-1.0f32, 0.0f32, 0.0f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32), math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+    if ht is .Some(t) {
+        assert std.f32.is_finite(t) && t >= 0.0f32
+    }
+}
+
+test "M11.1 glTF 2.0 2-bone skinned animation deforms tip vertex with zero heap allocs" {
+    let glb = build_minimal_skinned_glb_fixture()
+    let parsed = parse_glb_animated_bytes(glb)?
+    assert parsed.parts.len() == 1u64
+    assert parsed.clips.len() == 1u64
+    assert parsed.clips[0u64].name == "bend"
+    assert std.f32.abs(parsed.clips[0u64].duration - 0.5f32) < 1e-4f32
+    let .Some(skel) = parsed.skeleton else { fail ModelError.InvalidGlb }
+    assert skel.nodes.len() == 3u64
+    assert skel.joint_nodes.len() == 2u64
+    let part = parsed.parts[0u64]
+    let .Some(skin) = part.skin else { fail ModelError.InvalidGlb }
+    let clip = parsed.clips[0u64]
+
+    let lt: [math.Vec3; 3] = [math.Vec3.ZERO; 3]
+    let lr: [math.Quat; 3] = [math.Quat.IDENTITY; 3]
+    let ls: [math.Vec3; 3] = [math.Vec3.ONE; 3]
+    let lm: [math.Mat4; 3] = [math.Mat4.IDENTITY; 3]
+    let wm: [math.Mat4; 3] = [math.Mat4.IDENTITY; 3]
+    let sm: [math.Mat4; 2] = [math.Mat4.IDENTITY; 2]
+    let dst: [Vertex3D; 3] = [Vertex3D.new(math.Vec3.ZERO, math.Vec3.Z, math.Vec2.ZERO, fletch_core.WHITE); 3]
+
+    // t = 0.0: bind pose, tip at (0, 2, 0)
+    eval_and_skin_zero_alloc(skel, clip, 0.0f32, part.base_mesh, skin, mut lt, mut lr, mut ls, mut lm, mut wm, mut sm, mut dst)
+    assert std.f32.abs(dst[2].pos.x) < 1e-3f32
+    assert std.f32.abs(dst[2].pos.y - 2.0f32) < 1e-3f32
+    assert std.f32.abs(dst[0].pos.x + 0.2f32) < 1e-3f32
+
+    // t = 0.25: +45 deg around Z about pivot (0, 1, 0) -> (-0.7071, 1.7071, 0)
+    eval_and_skin_zero_alloc(skel, clip, 0.25f32, part.base_mesh, skin, mut lt, mut lr, mut ls, mut lm, mut wm, mut sm, mut dst)
+    assert std.f32.abs(dst[2].pos.x + 0.7071f32) < 1e-2f32
+    assert std.f32.abs(dst[2].pos.y - 1.7071f32) < 1e-2f32
+
+    // t = 0.5: +90 deg around Z about pivot (0, 1, 0) -> (-1, 1, 0)
+    eval_and_skin_zero_alloc(skel, clip, 0.5f32, part.base_mesh, skin, mut lt, mut lr, mut ls, mut lm, mut wm, mut sm, mut dst)
+    assert std.f32.abs(dst[2].pos.x + 1.0f32) < 1e-2f32
+    assert std.f32.abs(dst[2].pos.y - 1.0f32) < 1e-2f32
+    assert std.f32.abs(dst[0].pos.x + 0.2f32) < 1e-3f32
+}
+
+test "property: animated GLB parser handles arbitrary bytes without trapping" (seed: u64, mut random: std.Tape) {
+    let _seed = seed
+    let n = random.pick(96u64)
+    let buf: Vec<u8> = Vec.with_capacity_u8(n)
+    for _i in 0..n { buf.push(random.pick(256u64).to_u8()) }
+    let ok = try {
+        let m = parse_glb_animated_bytes(buf)?
+        m.parts.len() > 0u64
+    } catch {
+        ModelError.InvalidObj | ModelError.InvalidGlb | ModelError.InvalidJson | ModelError.UnsupportedFormat | ModelError.OutOfBounds | ModelError.ImageDecodeFailed => true,
+    }
+    assert ok
+}
+
+test "property: Frustum3D contains target and satisfies point-in-box implies intersects" (seed: u64, mut random: std.Tape) {
+    let _seed = seed
+    let cx = random.pick(20u64).to_f32() - 10.0f32
+    let cy = random.pick(20u64).to_f32() - 10.0f32
+    let cz = random.pick(20u64).to_f32() + 3.0f32
+    let cam = Camera3D {
+        position: math.Vec3.new(cx, cy, cz),
+        target: math.Vec3.new(cx * 0.25f32, cy * 0.25f32, cz - 5.0f32),
+        up: math.Vec3.Y,
+        fovy: 30.0f32 + random.pick(60u64).to_f32(),
+        projection: .Perspective,
+        z_near: 0.2f32,
+        z_far: 40.0f32,
+    }
+    let fr = Frustum3D.from_camera(cam, 1.333333f32)
+    assert fr.contains_point(cam.target)
+    // Behind camera always rejected.
+    let fwd = cam.target.sub(cam.position).normalize_or_zero()
+    assert !fr.contains_point(cam.position.sub(fwd.scale(2.0f32)))
+    // Random point inside an AABB implies intersects_box is true whenever contains_point is true.
+    let px = cam.target.x + (random.pick(10u64).to_f32() - 5.0f32) * 0.3f32
+    let py = cam.target.y + (random.pick(10u64).to_f32() - 5.0f32) * 0.3f32
+    let pz = cam.target.z + (random.pick(10u64).to_f32() - 5.0f32) * 0.3f32
+    let pt = math.Vec3.new(px, py, pz)
+    if fr.contains_point(pt) {
+        let half = 0.2f32 + random.pick(5u64).to_f32() * 0.1f32
+        let b = math.Aabb.new(pt.sub(math.Vec3.splat(half)), pt.add(math.Vec3.splat(half)))
+        assert fr.intersects_box(b)
+    }
+}
+
+test "M17B Bvh3D raycast, transformed raycast, and query_aabb match brute force" {
+    let empty = Bvh3D.build_triangles([], [])
+    assert empty.node_count() == 0u64 && empty.triangle_count() == 0u64
+    let miss_e = empty.raycast(math.Ray.new(math.Vec3.ZERO, math.Vec3.Z), 10.0f32)
+    assert !miss_e.hit
+
+    let torus = gen_mesh_torus(1.0f32, 0.35f32, 16u32, 12u32, fletch_core.WHITE)
+    let bvh = Bvh3D.build_mesh(torus)
+    assert bvh.node_count() > 1u64 && bvh.triangle_count() == torus.indices.len() / 3u64
+    let ray = math.Ray.new(math.Vec3.new(3.0f32, 0.05f32, 0.0f32), math.Vec3.NEG_X)
+    assert bvh_raycast_zero_alloc_wrapper(bvh, ray)
+    let hit = bvh.raycast(ray, 20.0f32)
+    let brute = check_collision_ray_mesh(ray, torus, math.Mat4.IDENTITY)
+    assert hit.hit
+    if brute is .Some(bt) {
+        assert approx_eq(hit.distance, bt, 0.0005f32)
+    } else {
+        assert false
+    }
+
+    let xf = math.Mat4.from_scale_rotation_translation(
+        math.Vec3.new(1.5f32, 1.0f32, 1.5f32),
+        math.Quat.from_rotation_y(0.6f32),
+        math.Vec3.new(2.0f32, -0.5f32, -1.0f32),
+    )
+    let wray = math.Ray.new(math.Vec3.new(2.0f32, -0.5f32, 5.0f32), math.Vec3.NEG_Z)
+    let thit = bvh.raycast_transformed(wray, xf, 25.0f32)
+    let tbrute = check_collision_ray_mesh(wray, torus, xf)
+    assert thit.hit == !tbrute.is_none()
+    if tbrute is .Some(bt) {
+        assert approx_eq(thit.distance, bt, 0.002f32)
+        assert thit.normal.is_finite() && thit.normal.length() > 0.5f32
+    }
+
+    let cands: Vec<u32> = []
+    let n_q = bvh.query_aabb(math.Aabb.new(math.Vec3.new(0.5f32, -0.5f32, -0.5f32), math.Vec3.new(1.5f32, 0.5f32, 0.5f32)), mut cands)
+    assert n_q > 0u64 && cands.len() == n_q
+    assert bvh_raycast_hot_bench() > 0u64
+}
+
+test "property: Bvh3D raycast matches check_collision_ray_mesh on arbitrary rays" (seed: u64, mut random: std.Tape) {
+    let _seed = seed
+    let mesh = gen_mesh_cube(2.0f32, 2.0f32, 2.0f32, fletch_core.WHITE)
+    let bvh = Bvh3D.build_mesh(mesh)
+    let ox = random.int_span(-50i64, 50i64).to_f32() / 10.0f32
+    let oy = random.int_span(-50i64, 50i64).to_f32() / 10.0f32
+    let oz = random.int_span(-50i64, 50i64).to_f32() / 10.0f32
+    let dx = random.int_span(-100i64, 100i64).to_f32() / 100.0f32
+    let dy = random.int_span(-100i64, 100i64).to_f32() / 100.0f32
+    let dz = random.int_span(-100i64, 100i64).to_f32() / 100.0f32
+    let ray = math.Ray.new(math.Vec3.new(ox, oy, oz), math.Vec3.new(dx, dy, dz))
+    let hit = bvh.raycast(ray, 1000.0f32)
+    let brute = check_collision_ray_mesh(ray, mesh, math.Mat4.IDENTITY)
+    match brute {
+        .Some(bt) => {
+            if bt <= 1000.0f32 {
+                assert hit.hit
+                assert approx_eq(hit.distance, bt, 0.002f32)
+                assert hit.point.is_finite() && hit.normal.is_finite()
+            } else {
+                assert !hit.hit
+            }
+        }
+        .None => assert !hit.hit,
+    }
+}
+
+test "property: ParticleEmitter2D and 3D stay bounded, finite, and deterministic" (seed: u64, mut random: std.Tape) {
+    let cap = random.pick(32u64) + 1u64
+    let e2 = fletch_2d.ParticleEmitter2D.with_capacity(cap, seed, fletch_2d.Emitter2DConfig.default())
+    let e3 = ParticleEmitter3D.with_capacity(cap, seed, Emitter3DConfig.default())
+    let steps = random.pick(12u64) + 1u64
+    for _i in 0..steps {
+        let burst = random.pick(16u64).to_u32()
+        let _ = e2.emit_burst(burst)
+        let _ = e3.emit_burst(burst)
+        let dt = (random.pick(50u64).to_f32() + 1.0f32) / 100.0f32
+        e2.update(dt)
+        e3.update(dt)
+        assert e2.active_count() <= cap && e3.active_count() <= cap
+    }
+    for i in 0..e2.active_count() {
+        assert e2.particles[i].pos.is_finite() && e2.particles[i].vel.is_finite()
+    }
+    for i in 0..e3.active_count() {
+        assert e3.particles[i].pos.is_finite() && e3.particles[i].vel.is_finite()
+    }
+}
+
+test "M20A bvh scale-invariant transformed raycast, query_aabb completeness, and NaN guard" {
+    let tiny_tri_mesh = Mesh3D {
+        vertices: [
+            Vertex3D.new(math.Vec3.new(-0.001f32, -0.001f32, 0.0f32), math.Vec3.Z, math.Vec2.ZERO, fletch_core.WHITE),
+            Vertex3D.new(math.Vec3.new(0.001f32, -0.001f32, 0.0f32), math.Vec3.Z, math.Vec2.ZERO, fletch_core.WHITE),
+            Vertex3D.new(math.Vec3.new(0.0f32, 0.001f32, 0.0f32), math.Vec3.Z, math.Vec2.ZERO, fletch_core.WHITE),
+        ],
+        indices: [0u32, 1u32, 2u32],
+    }
+    let tbvh = Bvh3D.build_mesh(tiny_tri_mesh)
+    let xf_big = math.Mat4.from_scale(math.Vec3.splat(1000.0f32))
+    let wray = math.Ray.new(math.Vec3.new(0.0f32, 0.0f32, 5.0f32), math.Vec3.NEG_Z)
+    let thit = tbvh.raycast_transformed(wray, xf_big, 20.0f32)
+    assert thit.hit && approx_eq(thit.distance, 5.0f32, 0.01f32)
+    assert !tbvh.raycast_transformed(wray, xf_big, 4.0f32).hit
+    assert !tbvh.raycast_transformed(wray, math.Mat4.from_scale(math.Vec3.ZERO), 20.0f32).hit
+
+    // Extreme ray origin must not produce NaN phantom hit.
+    let nan_mesh = Mesh3D {
+        vertices: [
+            Vertex3D.new(math.Vec3.new(0.0f32, 0.0f32, 0.0f32), math.Vec3.Z, math.Vec2.ZERO, fletch_core.WHITE),
+            Vertex3D.new(math.Vec3.new(1.0f32, 2.0f32, 0.0f32), math.Vec3.Z, math.Vec2.ZERO, fletch_core.WHITE),
+            Vertex3D.new(math.Vec3.new(0.0f32, 1.0f32, 1.0f32), math.Vec3.Z, math.Vec2.ZERO, fletch_core.WHITE),
+        ],
+        indices: [0u32, 1u32, 2u32],
+    }
+    let nbvh = Bvh3D.build_mesh(nan_mesh)
+    assert !nbvh.raycast(math.Ray.new(math.Vec3.new(1.5e38f32, 3.0e38f32, 0.05f32), math.Vec3.new(2.0f32, 5.0f32, 0.0f32)), 100.0f32).hit
+
+    // query_aabb completeness vs brute-force triangle bounds.
+    let torus = gen_mesh_torus(1.0f32, 0.35f32, 12u32, 8u32, fletch_core.WHITE)
+    let bvht = Bvh3D.build_mesh(torus)
+    let q = math.Aabb.new(math.Vec3.new(0.4f32, -0.4f32, -0.4f32), math.Vec3.new(1.5f32, 0.4f32, 0.4f32))
+    let cands: Vec<u32> = []
+    let _ = bvht.query_aabb(q, mut cands)
+    let tri_n = torus.indices.len() / 3u64
+    for t in 0..tri_n {
+        let p0 = torus.vertices[torus.indices[t * 3u64].to_u64()].pos
+        let p1 = torus.vertices[torus.indices[t * 3u64 + 1u64].to_u64()].pos
+        let p2 = torus.vertices[torus.indices[t * 3u64 + 2u64].to_u64()].pos
+        let tb = math.Aabb.new(math.Vec3.min(p0, math.Vec3.min(p1, p2)), math.Vec3.max(p0, math.Vec3.max(p1, p2)))
+        if tb.intersects(q) {
+            let found = false
+            for j in 0..cands.len() {
+                if cands[j].to_u64() == t { found = true }
+            }
+            assert found
+        }
+    }
+}
+
+test "M29 TerrainField sampling, DDA raycast, chunk culling, and zero-alloc mesh build" {
+    let cols = 9u32
+    let rows = 9u32
+    let heights: Vec<f32> = Vec.with_capacity(81u64)
+    for z in 0..rows {
+        for x in 0..cols {
+            let fx = x.to_f32() * 0.55f32
+            let fz = z.to_f32() * 0.45f32
+            heights.push(std.f32.sin(fx) * 1.2f32 + std.f32.cos(fz) * 0.8f32)
+        }
+    }
+    let origin = math.Vec3.new(-4.0f32, 0.5f32, -4.0f32)
+    let terrain = TerrainField.new(cols, rows, 1.0f32, origin, heights)
+    assert terrain.is_valid()
+    assert terrain.cols() == 9u32 && terrain.rows() == 9u32
+    assert std.f32.abs(terrain.world_width() - 8.0f32) < 1e-4f32
+    assert terrain.sample_height(-5.0f32, 0.0f32) is .None
+    assert terrain.sample_height(0.0f32, 0.0f32) is .Some(_)
+
+    // Vertical ray hits exact sampled height and matches full mesh raycast.
+    let mesh = terrain.build_full_mesh(fletch_core.WHITE)
+    assert mesh.vertices.len() == 81u64 && mesh.indices.len() == 384u64
+    let sample_x = -1.35f32
+    let sample_z = 1.65f32
+    let .Some(sh) = terrain.sample_height(sample_x, sample_z) else { assert false; return }
+    let vray = math.Ray.new(math.Vec3.new(sample_x, 20.0f32, sample_z), math.Vec3.new(0.0f32, -1.0f32, 0.0f32))
+    let vhit = terrain.raycast(vray, 50.0f32)
+    assert vhit.hit
+    assert std.f32.abs(vhit.point.y - sh) < 1e-3f32
+    assert vhit.normal.y > 0.1f32
+    assert std.f32.abs(terrain.sample_slope_cos(sample_x, sample_z) - terrain.sample_normal(sample_x, sample_z).y) < 1e-5f32
+    assert terrain.sample_smooth_normal(sample_x, sample_z).length() > 0.99f32
+
+    let oray = math.Ray.new(
+        math.Vec3.new(-6.0f32, 8.0f32, -6.0f32),
+        math.Vec3.new(1.0f32, -1.05f32, 1.0f32).normalize_or_zero(),
+    )
+    let ohit = terrain.raycast(oray, 40.0f32)
+    let .Some(mt) = check_collision_ray_mesh(oray, mesh, math.Mat4.IDENTITY) else { assert false; return }
+    assert ohit.hit && std.f32.abs(ohit.t - mt) < 2e-2f32
+
+    let miss_oray = math.Ray.new(
+        math.Vec3.new(-6.0f32, 8.0f32, -6.0f32),
+        math.Vec3.new(1.0f32, -0.7f32, 1.0f32).normalize_or_zero(),
+    )
+    assert !terrain.raycast(miss_oray, 40.0f32).hit
+    assert check_collision_ray_mesh(miss_oray, mesh, math.Mat4.IDENTITY) is .None
+
+    // Miss outside bounds and reject invalid inputs.
+    assert !terrain.raycast(math.Ray.new(math.Vec3.new(50.0f32, 10.0f32, 50.0f32), math.Vec3.NEG_Y), 20.0f32).hit
+    assert !terrain.raycast(vray, -1.0f32).hit
+    assert !TerrainField.new(1u32, 4u32, 1.0f32, math.Vec3.ZERO, [0.0f32, 0.0f32, 0.0f32, 0.0f32]).is_valid()
+
+    // Image constructor & chunk culling.
+    let img = fletch_2d.gen_image_color(5u32, 5u32, fletch_core.Rgba.rgb(128u8, 128u8, 128u8))
+    let from_img = TerrainField.from_image(img, 2.0f32, 10.0f32, math.Vec3.ZERO)
+    assert from_img.is_valid() && std.f32.abs(from_img.height_at_vertex(2u32, 2u32) - 5.02f32) < 0.2f32
+    assert from_img.set_height_at_vertex(2u32, 2u32, 9.0f32)
+    assert std.f32.abs(from_img.height_at_vertex(2u32, 2u32) - 9.0f32) < 1e-4f32
+    from_img.recompute_bounds()
+
+    let metas = terrain.build_chunk_metas(4u32)
+    assert metas.len() == 4u64
+    let cam = Camera3D {
+        position: math.Vec3.new(-6.0f32, 4.0f32, -6.0f32),
+        target: math.Vec3.new(4.0f32, 0.0f32, 4.0f32),
+        up: math.Vec3.Y,
+        fovy: 50.0f32,
+        projection: .Perspective,
+        z_near: 0.1f32,
+        z_far: 50.0f32,
+    }
+    let fr = Frustum3D.from_camera(cam, 1.333f32)
+    let vis = Vec.filled(metas.len(), 0u8)
+    assert cull_terrain_chunks(metas, fr, mut vis) >= 1u32
+
+    // Zero-alloc chunk mesh builder wrapper.
+    let vbuf = Vec.filled(81u64, Vertex3D.solid(math.Vec3.ZERO, math.Vec3.Y, fletch_core.WHITE))
+    let ibuf = Vec.filled(384u64, 0u32)
+    let (nv, ni) = budget_terrain_build_grid(heights, cols, rows, mut vbuf, mut ibuf)
+    assert nv == 81u32 && ni == 384u32
+}
+
+test "M29 IK solvers (TwoBone 3D/2D, FABRIK, Aim, Rotations) preserve lengths and stay zero-alloc" {
+    let root = math.Vec3.new(0.0f32, 1.5f32, 0.0f32)
+    let target = math.Vec3.new(1.1f32, 0.8f32, 0.6f32)
+    let pole = math.Vec3.new(0.0f32, 3.0f32, -2.0f32)
+    let ik = solve_two_bone_ik_3d(root, 1.2f32, 1.0f32, target, pole)
+    assert ik.reached
+    assert std.f32.abs(ik.mid.distance(root) - 1.2f32) < 1e-3f32
+    assert std.f32.abs(ik.tip.distance(ik.mid) - 1.0f32) < 1e-3f32
+    assert ik.tip.distance(target) < 1e-3f32
+
+    // Unreachable, collinear pole, and NaN guards.
+    let far = solve_two_bone_ik_3d(root, 1.0f32, 1.0f32, math.Vec3.new(0.0f32, 10.0f32, 0.0f32), math.Vec3.new(0.0f32, 5.0f32, 0.0f32))
+    assert !far.reached && far.mid.is_finite() && far.tip.is_finite()
+    assert std.f32.abs(far.tip.distance(root) - 2.0f32) < 1e-3f32
+    let nan_ik = solve_two_bone_ik_3d(root, 1.0f32, 1.0f32, math.Vec3.new(std.f32.NAN, 0.0f32, 0.0f32), pole)
+    assert !nan_ik.reached && nan_ik.tip.is_finite()
+
+    let (qu, ql) = solve_two_bone_rotations(math.Vec3.NEG_Y, math.Vec3.NEG_Y, ik)
+    assert qu.is_finite() && ql.is_finite()
+    let seg_m = ik_segment_transform(ik.root, ik.mid, math.Vec3.Y, 0.1f32)
+    assert seg_m.is_finite()
+
+    let ik2 = solve_two_bone_ik_2d(math.Vec2.ZERO, 40.0f32, 30.0f32, math.Vec2.new(50.0f32, 0.0f32), 1.0f32)
+    assert ik2.reached
+    assert std.f32.abs(ik2.mid.distance(ik2.root) - 40.0f32) < 1e-2f32
+    assert std.f32.abs(ik2.tip.distance(ik2.mid) - 30.0f32) < 1e-2f32
+    assert ik2.tip.distance(math.Vec2.new(50.0f32, 0.0f32)) < 1e-2f32
+
+    // FABRIK 4-bone reach + zero-alloc check + unreachable stretch.
+    let joints: [math.Vec3; 5] = [
+        math.Vec3.ZERO,
+        math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        math.Vec3.new(0.0f32, 2.0f32, 0.0f32),
+        math.Vec3.new(0.0f32, 3.0f32, 0.0f32),
+        math.Vec3.new(0.0f32, 4.0f32, 0.0f32),
+    ]
+    let lens: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let ftarget = math.Vec3.new(2.0f32, 1.5f32, 1.0f32)
+    let fres = budget_fabrik_solve(mut joints, lens, ftarget, math.Vec3.new(0.0f32, 3.0f32, -2.0f32))
+    assert fres.reached && fres.residual <= 2e-3f32
+    for i in 0..4u64 {
+        assert std.f32.abs(joints[i + 1u64].distance(joints[i]) - lens[i]) < 2e-3f32
+    }
+    let ures = solve_fabrik_3d(mut joints, lens, math.Vec3.new(10.0f32, 0.0f32, 0.0f32), math.Vec3.Y, 1e-3f32, 16u32)
+    assert !ures.reached && std.f32.abs(joints[4u64].x - 4.0f32) < 1e-2f32
+
+    // Aim IK clamping & antiparallel handling.
+    let aim_clamped = solve_aim_ik_3d(math.Vec3.ZERO, math.Vec3.Z, math.Vec3.X, math.Vec3.Y, 0.5f32)
+    let rotated = aim_clamped.mul_vec3(math.Vec3.Z)
+    assert std.f32.abs(rotated.dot(math.Vec3.Z) - std.f32.cos(0.5f32)) < 1e-2f32
+    let aim_back = solve_aim_ik_3d(math.Vec3.ZERO, math.Vec3.Z, math.Vec3.NEG_Z, math.Vec3.Y, std.f32.PI)
+    assert aim_back.mul_vec3(math.Vec3.Z).dot(math.Vec3.NEG_Z) > 0.99f32
+}
+
+test "M29 Trail2D and RibbonTrail3D ring wrap, expiration, and zero-alloc mesh builders" {
+    let t2 = fletch_2d.Trail2D.new(4u64, 0.5f32, 2.0f32)
+    t2.set_taper(0.25f32, true)
+    assert t2.is_empty() && t2.capacity() == 4u64
+    let v2 = Vec.filled(8u64, fletch_2d.Vertex2D.solid(math.Vec2.ZERO, fletch_core.WHITE))
+    let i2 = Vec.filled(18u64, 0u32)
+    assert t2.push(math.Vec2.new(0.0f32, 0.0f32), 10.0f32, fletch_core.SKYBLUE)
+    assert !t2.push(math.Vec2.new(0.5f32, 0.0f32), 10.0f32, fletch_core.SKYBLUE) // < min_dist
+    assert t2.push(math.Vec2.new(10.0f32, 0.0f32), 10.0f32, fletch_core.SKYBLUE)
+    assert t2.push(math.Vec2.new(20.0f32, 4.0f32), 10.0f32, fletch_core.SKYBLUE)
+    assert t2.push(math.Vec2.new(30.0f32, 8.0f32), 10.0f32, fletch_core.SKYBLUE)
+    let (nv2, ni2) = budget_trail2d_step_and_mesh(mut t2, math.Vec2.new(40.0f32, 12.0f32), mut v2, mut i2)
+    assert t2.count() == 4u64 && nv2 == 8u32 && ni2 == 18u32
+    assert v2[0u64].pos.is_finite() && v2[7u64].pos.is_finite()
+    t2.update(1.0f32)
+    assert t2.is_empty()
+
+    let t3 = RibbonTrail3D.new(4u64, 0.5f32, 0.1f32)
+    t3.set_taper(0.1f32, true)
+    let v3 = Vec.filled(8u64, Vertex3D.solid(math.Vec3.ZERO, math.Vec3.Y, fletch_core.WHITE))
+    let i3 = Vec.filled(18u64, 0u32)
+    assert t3.push(math.Vec3.new(0.0f32, 0.0f32, 0.0f32), 0.5f32, fletch_core.GOLD)
+    assert t3.push(math.Vec3.new(0.5f32, 0.2f32, 0.0f32), 0.5f32, fletch_core.GOLD)
+    assert t3.push(math.Vec3.new(1.0f32, 0.1f32, 0.4f32), 0.5f32, fletch_core.GOLD)
+    assert t3.push(math.Vec3.new(1.5f32, 0.3f32, 0.8f32), 0.5f32, fletch_core.GOLD)
+    let (nv3, ni3) = budget_ribbon3d_step_and_mesh(
+        mut t3, math.Vec3.new(2.0f32, 0.4f32, 1.0f32), math.Vec3.new(0.0f32, 3.0f32, 5.0f32), mut v3, mut i3,
+    )
+    assert t3.count() == 4u64 && nv3 == 8u32 && ni3 == 18u32
+    assert v3[0u64].pos.is_finite() && v3[0u64].normal.length() > 0.9f32
+    t3.update(1.0f32)
+    assert t3.is_empty()
+}
+
+test "property: TerrainField sample_height and DDA raycast match triangle mesh without trapping" (seed: u64, mut random: std.Tape) {
+    let _seed = seed
+    let cols = 6u32
+    let rows = 6u32
+    let hs: Vec<f32> = Vec.with_capacity(36u64)
+    for _i in 0..36u64 {
+        hs.push((random.pick(61u64).to_f32() - 30.0f32) * 0.1f32)
+    }
+    let ox = random.pick(11u64).to_f32() - 5.0f32
+    let oy = (random.pick(9u64).to_f32() - 4.0f32) * 0.5f32
+    let oz = random.pick(11u64).to_f32() - 5.0f32
+    let cs_table: [f32; 4] = [0.1f32, 0.3f32, 0.8f32, 1.25f32]
+    let cs = cs_table[random.pick(4u64)]
+    let terrain = TerrainField.new(cols, rows, cs, math.Vec3.new(ox, oy, oz), hs)
+    assert terrain.is_valid()
+    let b = terrain.bounds()
+    // Non-dyadic cell sizes must never snap `bounds().max` back to `origin.y` (T01).
+    let hc = terrain.sample_height_clamped(b.max.x + 1.0f32, b.max.z + 1.0f32)
+    assert std.f32.abs(hc - (oy + hs[35u64])) < 1e-3f32
+
+    // Oblique/all-octant/from-below ray exercising Amanatides-Woo DDA on every seed (T08).
+    let mesh = terrain.build_full_mesh(fletch_core.WHITE)
+    let tx = ox + (0.5f32 + random.pick(41u64).to_f32() * 0.1f32) * cs
+    let tz = oz + (0.5f32 + random.pick(41u64).to_f32() * 0.1f32) * cs
+    let .Some(ty) = terrain.sample_height(tx, tz) else { assert false; return }
+    let dx = (random.pick(21u64).to_f32() - 10.0f32) * 0.25f32
+    let dz = (random.pick(21u64).to_f32() - 10.0f32) * 0.25f32
+    let dy = if random.pick(2u64) == 0u64 { -1.5f32 - random.pick(10u64).to_f32() * 0.2f32 } else { 1.5f32 + random.pick(10u64).to_f32() * 0.2f32 }
+    let dir = math.Vec3.new(dx, dy, dz).normalize_or_zero()
+    let start = math.Vec3.new(tx - dir.x * (3.0f32 * cs + 2.0f32), ty - dir.y * (3.0f32 * cs + 2.0f32), tz - dir.z * (3.0f32 * cs + 2.0f32))
+    let ray = math.Ray.new(start, dir)
+    let max_d = 20.0f32 * cs + 20.0f32
+    let hit = terrain.raycast(ray, max_d)
+    let mhit = check_collision_ray_mesh(ray, mesh, math.Mat4.IDENTITY)
+    if mhit is .Some(mt) {
+        if mt <= max_d {
+            assert hit.hit && hit.point.is_finite() && hit.normal.is_finite() && hit.normal.y > 0.0f32
+            assert hit.t <= mt + 3e-2f32 * (cs + 1.0f32)
+        } else {
+            assert !hit.hit
+        }
+    } else {
+        assert !hit.hit || hit.point.is_finite()
+    }
+}
+
+test "property: Two-bone IK and FABRIK preserve bone lengths and reach targets within shell" (seed: u64, mut random: std.Tape) {
+    let _seed = seed
+    let root = math.Vec3.new(
+        (random.pick(21u64).to_f32() - 10.0f32) * 0.2f32,
+        (random.pick(21u64).to_f32() - 10.0f32) * 0.2f32,
+        (random.pick(21u64).to_f32() - 10.0f32) * 0.2f32,
+    )
+    let l1 = 0.4f32 + random.pick(21u64).to_f32() * 0.1f32
+    let l2 = 0.4f32 + random.pick(21u64).to_f32() * 0.1f32
+    let target = math.Vec3.new(
+        (random.pick(61u64).to_f32() - 30.0f32) * 0.1f32,
+        (random.pick(61u64).to_f32() - 30.0f32) * 0.1f32,
+        (random.pick(61u64).to_f32() - 30.0f32) * 0.1f32,
+    )
+    let pole = math.Vec3.new(
+        (random.pick(41u64).to_f32() - 20.0f32) * 0.2f32,
+        (random.pick(41u64).to_f32() - 20.0f32) * 0.2f32,
+        (random.pick(41u64).to_f32() - 20.0f32) * 0.2f32,
+    )
+    let ik = solve_two_bone_ik_3d(root, l1, l2, target, pole)
+    assert ik.mid.is_finite() && ik.tip.is_finite() && ik.bend_normal.is_finite()
+    assert std.f32.abs(ik.mid.distance(ik.root) - l1) < 2e-3f32
+    assert std.f32.abs(ik.tip.distance(ik.mid) - l2) < 2e-3f32
+    let d = target.distance(root)
+    if d >= std.f32.abs(l1 - l2) + 2e-3f32 && d <= l1 + l2 - 2e-3f32 {
+        assert ik.reached && ik.tip.distance(target) < 3e-3f32
+    } else if d < std.f32.abs(l1 - l2) - 2e-3f32 {
+        assert !ik.reached && std.f32.abs(ik.tip.distance(root) - std.f32.abs(l1 - l2)) < 3e-3f32
+    } else if d > l1 + l2 + 2e-3f32 {
+        assert !ik.reached && std.f32.abs(ik.tip.distance(root) - (l1 + l2)) < 3e-3f32
+    } else {
+        assert ik.tip.distance(root) <= l1 + l2 + 3e-3f32
+    }
+
+    let ik2 = solve_two_bone_ik_2d(math.Vec2.new(root.x, root.y), l1, l2, math.Vec2.new(target.x, target.y), if random.pick(2u64) == 0u64 { 1.0f32 } else { -1.0f32 })
+    assert ik2.mid.is_finite() && ik2.tip.is_finite()
+    assert std.f32.abs(ik2.mid.distance(ik2.root) - l1) < 2e-3f32
+    assert std.f32.abs(ik2.tip.distance(ik2.mid) - l2) < 2e-3f32
+
+    // FABRIK across n=2, n=3, and n=4 chains including asymmetric lengths.
+    let j2: [math.Vec3; 2] = [root, root.add(math.Vec3.new(0.0f32, 1.0f32, 0.0f32))]
+    let l_2: [f32; 1] = [l1]
+    let r2 = solve_fabrik_3d(mut j2, l_2, target, pole, 2e-3f32, 16u32)
+    assert j2[0u64].distance(root) < 1e-5f32 && j2[1u64].is_finite()
+    assert std.f32.abs(r2.residual - j2[1u64].distance(target)) < 2e-3f32
+
+    let j3: [math.Vec3; 3] = [root, root.add(math.Vec3.new(0.0f32, l1, 0.0f32)), root.add(math.Vec3.new(0.0f32, l1 + l2, 0.0f32))]
+    let l_3: [f32; 2] = [l1, l2]
+    let r3 = solve_fabrik_3d(mut j3, l_3, target, pole, 2e-3f32, 16u32)
+    assert j3[0u64].distance(root) < 1e-5f32 && j3[1u64].is_finite() && j3[2u64].is_finite()
+    assert std.f32.abs(r3.residual - j3[2u64].distance(target)) < 2e-3f32
+
+    let js: [math.Vec3; 4] = [
+        root,
+        root.add(math.Vec3.new(0.0f32, 1.0f32, 0.0f32)),
+        root.add(math.Vec3.new(0.0f32, 2.0f32, 0.0f32)),
+        root.add(math.Vec3.new(0.0f32, 3.0f32, 0.0f32)),
+    ]
+    let ls: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    let r4 = solve_fabrik_3d(mut js, ls, target, pole, 2e-3f32, 24u32)
+    assert js[0u64].distance(root) < 1e-5f32
+    assert std.f32.abs(r4.residual - js[3u64].distance(target)) < 3e-3f32
+    for i in 0..3u64 {
+        assert js[i + 1u64].is_finite()
+        assert std.f32.abs(js[i + 1u64].distance(js[i]) - ls[i]) < 3e-3f32
+    }
+
+    let aim_q = solve_aim_ik_3d(root, math.Vec3.Z, target, math.Vec3.Y, 1.0f32)
+    assert aim_q.is_finite() && std.f32.abs(aim_q.length() - 1.0f32) < 1e-3f32
+}
+
+test "property: Trail2D and RibbonTrail3D ring buffers stay bounded, finite, and expire cleanly" (seed: u64, mut random: std.Tape) {
+    let _seed = seed
+    let cap = 2u64 + random.pick(11u64)
+    let min_d = random.pick(4u64).to_f32() * 0.5f32
+    let t2 = fletch_2d.Trail2D.new(cap, 0.4f32, min_d)
+    let t3 = RibbonTrail3D.new(cap, 0.4f32, min_d)
+    let v2 = Vec.filled(cap * 2u64, fletch_2d.Vertex2D.solid(math.Vec2.ZERO, fletch_core.WHITE))
+    let i2 = Vec.filled((cap - 1u64) * 6u64, 0u32)
+    let v3 = Vec.filled(cap * 2u64, Vertex3D.solid(math.Vec3.ZERO, math.Vec3.Y, fletch_core.WHITE))
+    let i3 = Vec.filled((cap - 1u64) * 6u64, 0u32)
+    let steps = 1u64 + random.pick(20u64)
+    for s in 0..steps {
+        let fx = (s.to_f32() * 1.1f32) * (if random.pick(3u64) == 0u64 { -1.0f32 } else { 1.0f32 })
+        let fy = (random.pick(41u64).to_f32() - 20.0f32) * 0.25f32
+        let fz = (random.pick(41u64).to_f32() - 20.0f32) * 0.25f32
+        let _ = t2.push(math.Vec2.new(fx, fy), 4.0f32, fletch_core.WHITE)
+        let _ = t3.push(math.Vec3.new(fx, fy, fz), 0.3f32, fletch_core.GOLD)
+        let dt = 0.02f32 + random.pick(4u64).to_f32() * 0.03f32
+        t2.update(dt)
+        t3.update(dt)
+        assert t2.count() <= cap && t3.count() <= cap
+    }
+    let cam_pos = math.Vec3.new(
+        (random.pick(21u64).to_f32() - 10.0f32) * 0.5f32,
+        (random.pick(21u64).to_f32() - 10.0f32) * 0.5f32,
+        (random.pick(21u64).to_f32() - 10.0f32) * 0.5f32,
+    )
+    let (nv2, ni2) = t2.build_mesh_into(mut v2, mut i2)
+    let (nv3, ni3) = t3.build_mesh_into(cam_pos, mut v3, mut i3)
+    if t2.count() >= 2u64 {
+        assert nv2 == t2.count().to_u32() * 2u32 && ni2 == (t2.count() - 1u64).to_u32() * 6u32
+        for vi in 0..nv2.to_u64() {
+            assert v2[vi].pos.is_finite() && v2[vi].uv.is_finite()
+        }
+        for ii in 0..ni2.to_u64() {
+            assert i2[ii] < nv2
+        }
+    } else {
+        assert nv2 == 0u32 && ni2 == 0u32
+    }
+    if t3.count() >= 2u64 {
+        assert nv3 == t3.count().to_u32() * 2u32 && ni3 == (t3.count() - 1u64).to_u32() * 6u32
+        for vi in 0..nv3.to_u64() {
+            assert v3[vi].pos.is_finite() && v3[vi].normal.is_finite() && v3[vi].uv.is_finite()
+        }
+        for ii in 0..ni3.to_u64() {
+            assert i3[ii] < nv3
+        }
+    } else {
+        assert nv3 == 0u32 && ni3 == 0u32
+    }
+    t2.update(2.0f32)
+    t3.update(2.0f32)
+    assert t2.is_empty() && t3.is_empty()
+}
+
+test "M35 gen_prop_scatter filters slope, altitude, avoid radius, spacing, and NaN" {
+    let hs: Vec<f32> = Vec.with_capacity(81u64)
+    for rz in 0..9u64 {
+        for rx in 0..9u64 {
+            let h = if rx >= 7u64 { 6.0f32 } else { (rz.to_f32() - 4.0f32) * 0.25f32 }
+            hs.push(h)
+        }
+    }
+    let t = TerrainField.new(9u32, 9u32, 1.0f32, math.Vec3.new(-4.0f32, 0.0f32, -4.0f32), hs)
+    let cfg = PropScatterConfig {
+        seed: 1u64,
+        min_x: -3.5f32,
+        max_x: 3.5f32,
+        min_z: -3.5f32,
+        max_z: 3.5f32,
+        min_height: -0.5f32,
+        max_height: 0.8f32,
+        min_slope_cos: 0.85f32,
+        min_spacing: 1.4f32,
+        avoid_center: math.Vec2.ZERO,
+        avoid_radius: 1.2f32,
+        scale_min: 0.8f32,
+        scale_max: 1.2f32,
+        align_to_normal: 0.5f32,
+        sink_y: 0.0f32,
+        max_attempts: 512u32,
+        tint_a: fletch_core.GRAY,
+        tint_b: fletch_core.WHITE,
+    }
+    let dummy = Instance3D.from_transform(math.Mat4.IDENTITY, fletch_core.WHITE)
+    let out_a = Vec.filled(12u64, dummy.clone())
+    let out_b = Vec.filled(12u64, dummy)
+    let na = scatter_zero_alloc(t, cfg, mut out_a)
+    let nb = scatter_zero_alloc(t, cfg, mut out_b)
+    assert na == nb && na >= 3u32
+    // T08: small seed 1 must not pin first sample to (min_x, min_z).
+    assert !(out_a[0u64].model_w[0] == -3.5f32 && out_a[0u64].model_w[2] == -3.5f32)
+    for i in 0..na.to_u64() {
+        let a = out_a[i]
+        let b = out_b[i]
+        assert a.model_w[0] == b.model_w[0] && a.model_w[1] == b.model_w[1] && a.model_w[2] == b.model_w[2]
+        assert a.model_x[0] == b.model_x[0] && a.model_y[1] == b.model_y[1] && a.model_z[2] == b.model_z[2]
+        assert a.tint[0] == b.tint[0] && a.tint[1] == b.tint[1] && a.tint[2] == b.tint[2]
+        assert a.model_w[0] * a.model_w[0] + a.model_w[2] * a.model_w[2] >= 1.2f32 * 1.2f32 - 1e-4f32
+        assert a.model_w[1] >= -0.51f32 && a.model_w[1] <= 0.81f32
+        assert t.sample_slope_cos(a.model_w[0], a.model_w[2]) >= 0.85f32 - 1e-4f32
+        for j in (i + 1u64)..na.to_u64() {
+            let dx = a.model_w[0] - out_a[j].model_w[0]
+            let dz = a.model_w[2] - out_a[j].model_w[2]
+            assert dx * dx + dz * dz >= 1.4f32 * 1.4f32 - 1e-3f32
+        }
+    }
+    // NaN / inverted bounds and empty out rejected cleanly.
+    let bad = PropScatterConfig {
+        seed: 55u64, min_x: 0.0f32 / 0.0f32, max_x: 3.5f32, min_z: -3.5f32, max_z: 3.5f32,
+        min_height: -0.5f32, max_height: 0.8f32, min_slope_cos: 0.85f32, min_spacing: 1.4f32,
+        avoid_center: math.Vec2.ZERO, avoid_radius: 1.2f32, scale_min: 0.8f32, scale_max: 1.2f32,
+        align_to_normal: 0.5f32, sink_y: 0.0f32, max_attempts: 512u32, tint_a: fletch_core.GRAY, tint_b: fletch_core.WHITE,
+    }
+    let inv = PropScatterConfig {
+        seed: 55u64, min_x: 3.5f32, max_x: -3.5f32, min_z: -3.5f32, max_z: 3.5f32,
+        min_height: -0.5f32, max_height: 0.8f32, min_slope_cos: 0.85f32, min_spacing: 1.4f32,
+        avoid_center: math.Vec2.ZERO, avoid_radius: 1.2f32, scale_min: 0.8f32, scale_max: 1.2f32,
+        align_to_normal: 0.5f32, sink_y: 0.0f32, max_attempts: 512u32, tint_a: fletch_core.GRAY, tint_b: fletch_core.WHITE,
+    }
+    let empty_out: Vec<Instance3D> = []
+    assert gen_prop_scatter(t, bad, mut out_a) == 0u32
+    assert gen_prop_scatter(t, inv, mut out_a) == 0u32
+    assert gen_prop_scatter(t, cfg, mut empty_out) == 0u32
+}
+
+test "property: gen_prop_scatter obeys bounds, spacing, and determinism" (seed: u64, mut random: std.Tape) {
+    let hs: Vec<f32> = Vec.with_capacity(25u64)
+    for _i in 0..25u64 {
+        hs.push((random.pick(31u64).to_f32() - 15.0f32) * 0.05f32)
+    }
+    let t = TerrainField.new(5u32, 5u32, 1.0f32, math.Vec3.new(-2.0f32, 0.0f32, -2.0f32), hs)
+    let spacing = 0.5f32 + random.pick(10u64).to_f32() * 0.15f32
+    let avoid_r = random.pick(5u64).to_f32() * 0.2f32
+    let min_sl = 0.2f32 + random.pick(7u64).to_f32() * 0.1f32
+    let cfg = PropScatterConfig {
+        seed: seed + random.pick(1000u64),
+        min_x: -1.9f32,
+        max_x: 1.9f32,
+        min_z: -1.9f32,
+        max_z: 1.9f32,
+        min_height: -0.6f32,
+        max_height: 0.6f32,
+        min_slope_cos: min_sl,
+        min_spacing: spacing,
+        avoid_center: math.Vec2.ZERO,
+        avoid_radius: avoid_r,
+        scale_min: 0.7f32,
+        scale_max: 1.3f32,
+        align_to_normal: 0.5f32,
+        sink_y: 0.0f32,
+        max_attempts: 64u32,
+        tint_a: fletch_core.GRAY,
+        tint_b: fletch_core.WHITE,
+    }
+    let dummy = Instance3D.from_transform(math.Mat4.IDENTITY, fletch_core.WHITE)
+    let out1 = Vec.filled(8u64, dummy.clone())
+    let out2 = Vec.filled(8u64, dummy)
+    let n1 = gen_prop_scatter(t, cfg, mut out1)
+    let n2 = gen_prop_scatter(t, cfg, mut out2)
+    assert n1 == n2 && n1 <= 8u32
+    for i in 0..n1.to_u64() {
+        let p = out1[i]
+        let q = out2[i]
+        assert p.model_w[0] == q.model_w[0] && p.model_w[1] == q.model_w[1] && p.model_w[2] == q.model_w[2]
+        assert p.model_x[0] == q.model_x[0] && p.model_y[1] == q.model_y[1] && p.model_z[2] == q.model_z[2]
+        assert p.tint[0] == q.tint[0] && std.f32.is_finite(p.tint[0])
+        assert std.f32.is_finite(p.model_w[0]) && std.f32.is_finite(p.model_w[1]) && std.f32.is_finite(p.model_w[2])
+        assert p.model_w[0] >= -1.91f32 && p.model_w[0] <= 1.91f32
+        assert p.model_w[2] >= -1.91f32 && p.model_w[2] <= 1.91f32
+        assert p.model_w[1] >= -0.61f32 && p.model_w[1] <= 0.61f32
+        assert p.model_w[0] * p.model_w[0] + p.model_w[2] * p.model_w[2] >= avoid_r * avoid_r - 1e-3f32
+        assert t.sample_slope_cos(p.model_w[0], p.model_w[2]) >= min_sl - 1e-4f32
+        for j in (i + 1u64)..n1.to_u64() {
+            let dx = p.model_w[0] - out1[j].model_w[0]
+            let dz = p.model_w[2] - out1[j].model_w[2]
+            assert dx * dx + dz * dz >= spacing * spacing - 1e-3f32
+        }
+    }
+}
+
+test "property: DecalPool3D stays bounded, finite, and expires cleanly" (seed: u64, mut random: std.Tape) {
+    let _seed = seed
+    let t = TerrainField.flat(5u32, 5u32, 1.0f32, math.Vec3.new(-2.0f32, 0.0f32, -2.0f32), 0.0f32)
+    let p = DecalPool3D.with_capacity(8u64)
+    let ops = 1u64 + random.pick(20u64)
+    for _i in 0..ops {
+        let wx = (random.pick(39u64).to_f32() - 19.0f32) * 0.1f32
+        let wz = (random.pick(39u64).to_f32() - 19.0f32) * 0.1f32
+        let sz = 0.2f32 + random.pick(15u64).to_f32() * 0.1f32
+        let life = 0.2f32 + random.pick(10u64).to_f32() * 0.2f32
+        assert p.spawn_on_terrain(t, wx, wz, sz, random.pick(6u64).to_f32(), life, fletch_core.WHITE)
+        assert p.count() <= 8u64
+        p.update(random.pick(5u64).to_f32() * 0.1f32)
+        assert p.count() <= 8u64
+        let prev_age = 1.0e9f32
+        for di in 0..p.count() {
+            let .Some(d) = p.at(di) else { assert false; return }
+            assert d.pos.is_finite() && d.normal.is_finite() && std.f32.is_finite(d.age) && d.age <= prev_age + 1e-5f32
+            prev_age = d.age
+        }
+    }
+    p.update(5.0f32)
+    assert p.count() == 0u64
+}
+
+test "M39 SkeletonPose, blend_skeleton_poses_into masked blending, and AnimBlender3D zero-alloc crossfade" {
+    let nodes: Vec<JointNode> = [
+        JointNode { parent: -1, translation: math.Vec3.ZERO, rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, has_matrix: true, local_matrix: math.Mat4.from_translation(math.Vec3.new(10.0f32, 0.0f32, 0.0f32)) },
+        JointNode { parent: 0, translation: math.Vec3.new(0.0f32, 1.0f32, 0.0f32), rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, has_matrix: false, local_matrix: math.Mat4.IDENTITY },
+        JointNode { parent: 1, translation: math.Vec3.new(0.0f32, 1.0f32, 0.0f32), rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, has_matrix: false, local_matrix: math.Mat4.IDENTITY },
+        JointNode { parent: 2, translation: math.Vec3.new(0.0f32, 1.0f32, 0.0f32), rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, has_matrix: false, local_matrix: math.Mat4.IDENTITY },
+    ]
+    let ibm0 = math.Mat4.from_translation(math.Vec3.new(-2.0f32, 0.0f32, 0.0f32))
+    let skel = Skeleton {
+        nodes,
+        joint_nodes: [0u32, 1u32, 2u32, 3u32],
+        inverse_bind_matrices: [ibm0, math.Mat4.IDENTITY, math.Mat4.IDENTITY, math.Mat4.IDENTITY],
+    }
+    let ch0 = AnimChannel {
+        target_node: 1u32,
+        path: .Translation,
+        interp: .Linear,
+        times: [0.0f32, 1.0f32],
+        vec_values: [math.Vec3.new(0.0f32, 1.0f32, 0.0f32), math.Vec3.new(2.0f32, 1.0f32, 0.0f32)],
+        quat_values: [],
+        scalar_values: [],
+    }
+    let ch1 = AnimChannel {
+        target_node: 1u32,
+        path: .Translation,
+        interp: .Linear,
+        times: [0.0f32, 1.0f32],
+        vec_values: [math.Vec3.new(0.0f32, 3.0f32, 0.0f32), math.Vec3.new(0.0f32, 3.0f32, 0.0f32)],
+        quat_values: [],
+        scalar_values: [],
+    }
+    let qz_neg = math.Quat.from_rotation_z(1.0f32)
+    let ch1_r = AnimChannel {
+        target_node: 2u32,
+        path: .Rotation,
+        interp: .Linear,
+        times: [0.0f32, 1.0f32],
+        vec_values: [],
+        quat_values: [math.Quat.from_xyzw(-qz_neg.x, -qz_neg.y, -qz_neg.z, -qz_neg.w), math.Quat.from_xyzw(-qz_neg.x, -qz_neg.y, -qz_neg.z, -qz_neg.w)],
+        scalar_values: [],
+    }
+    let clips: Vec<AnimationClip> = [
+        AnimationClip { name: "a", duration: 1.0f32, channels: [ch0] },
+        AnimationClip { name: "b", duration: 1.0f32, channels: [ch1, ch1_r] },
+    ]
+    let pa = SkeletonPose.for_skeleton(skel)
+    let pb = SkeletonPose.for_skeleton(skel)
+    let po = SkeletonPose.for_skeleton(skel)
+    let p_layer = SkeletonPose.for_skeleton(skel)
+    let lm: Vec<math.Mat4> = Vec.filled(4u64, math.Mat4.IDENTITY)
+    let wm: Vec<math.Mat4> = Vec.filled(4u64, math.Mat4.IDENTITY)
+    let sm: Vec<math.Mat4> = Vec.filled(4u64, math.Mat4.IDENTITY)
+    let mask: [f32; 4] = [1.0f32, 1.0f32, 0.0f32, 1.0f32]
+    let blender = AnimBlender3D.new(0u32, true)
+    blender.crossfade_to(1u32, 0.4f32, true)
+    assert blender.is_blending()
+    blender.update(0.2f32, clips)
+    // Repeated per-frame crossfade_to(1) must be idempotent rather than stalling (A02).
+    blender.crossfade_to(1u32, 0.4f32, true)
+    assert std.f32.abs(blender.blend_alpha() - 0.5f32) < 1e-4f32
+    anim_blender_eval_zero_alloc(blender, skel, clips, mut pa, mut pb, mut po, mut lm, mut wm, mut sm)
+    // Node 0 had has_matrix=true (translate +10,0,0), untouched by animation -> preserved in wm[0], ibm0 applied in sm[0] (A01, T05).
+    assert std.f32.abs(wm[0u64].w_axis.x - 10.0f32) < 1e-3f32
+    assert std.f32.abs(sm[0u64].w_axis.x - 8.0f32) < 1e-3f32
+    // Node 1 blended at 0.5 between (0.4, 1.0, 0) and (0.0, 3.0, 0) -> (0.2, 2.0, 0) (T05).
+    assert std.f32.abs(po.translations[1u64].x - 0.2f32) < 1e-3f32
+    assert std.f32.abs(po.translations[1u64].y - 2.0f32) < 1e-3f32
+    // Node 2 antipodal quat slerps shortest arc at alpha=0.5 (~0.5 rad around Z).
+    assert std.f32.abs(po.rotations[2u64].z - std.f32.sin(0.25f32)) < 1e-2f32
+    // Masked layer overlay preserves node 2 identity rotation even when layer clip rotates it (A04).
+    apply_masked_layer_into(pa, skel, .Some(clips[1u64]), 0.2f32, true, mask, 1.0f32, mut pb, mut p_layer)
+    assert std.f32.abs(p_layer.rotations[2u64].w - 1.0f32) < 1e-3f32
+    assert std.f32.abs(p_layer.translations[1u64].y - 3.0f32) < 1e-3f32
+    // Speed 0 pauses crossfade advance (A05).
+    blender.set_speed(0.0f32)
+    blender.update(0.2f32, clips)
+    assert std.f32.abs(blender.blend_alpha() - 0.5f32) < 1e-4f32
+    blender.set_speed(1.0f32)
+    // Mid-blend reversal swaps smoothly at C0 continuity without popping (A02).
+    blender.crossfade_to(0u32, 0.4f32, true)
+    assert blender.current_clip == 1u32 && blender.next_clip == .Some(0u32)
+    assert std.f32.abs(blender.blend_alpha() - 0.5f32) < 1e-4f32
+    // Reverse back to clip 1 and finish crossfade.
+    blender.crossfade_to(1u32, 0.4f32, true)
+    blender.update(0.25f32, clips)
+    assert !blender.is_blending() && blender.current_clip == 1u32
+    // Post-completion evaluate_into matches clip 1 directly (T05).
+    anim_blender_eval_zero_alloc(blender, skel, clips, mut pa, mut pb, mut po, mut lm, mut wm, mut sm)
+    assert std.f32.abs(po.translations[1u64].y - 3.0f32) < 1e-3f32
+    assert std.f32.abs(wm[0u64].w_axis.x - 10.0f32) < 1e-3f32
+    // NaN dt & global weight safety.
+    let nan = 0.0f32 / 0.0f32
+    blender.update(nan, clips)
+    assert std.f32.is_finite(blender.current_time)
+    let _ = blend_skeleton_poses_into(pa.translations, pa.rotations, pa.scales, pb.translations, pb.rotations, pb.scales, mask, nan, mut po.translations, mut po.rotations, mut po.scales)
+    assert po.translations[1u64].is_finite() && std.f32.abs(po.rotations[2u64].length() - 1.0f32) < 1e-3f32
+}
+
+test "property: blend_skeleton_poses_into and AnimBlender3D keep unit rotations and finite TRS" (seed: u64, mut random: std.Tape) {
+    let _seed = seed
+    let n = 1u64 + random.pick(8u64)
+    let a_t: Vec<math.Vec3> = Vec.with_capacity(n)
+    let b_t: Vec<math.Vec3> = Vec.with_capacity(n)
+    let a_r: Vec<math.Quat> = Vec.with_capacity(n)
+    let b_r: Vec<math.Quat> = Vec.with_capacity(n)
+    let a_s: Vec<math.Vec3> = Vec.with_capacity(n)
+    let b_s: Vec<math.Vec3> = Vec.with_capacity(n)
+    let mask: Vec<f32> = Vec.with_capacity(n)
+    let nan = 0.0f32 / 0.0f32
+    for i in 0..n {
+        a_t.push(math.Vec3.new((random.pick(21u64).to_f32() - 10.0f32) * 0.2f32, 0.0f32, 0.0f32))
+        b_t.push(math.Vec3.new(0.0f32, (random.pick(21u64).to_f32() - 10.0f32) * 0.2f32, 0.0f32))
+        a_r.push(math.Quat.from_rotation_x((random.pick(63u64).to_f32() - 31.0f32) * 0.1f32))
+        let br0 = math.Quat.from_rotation_y((random.pick(63u64).to_f32() - 31.0f32) * 0.1f32)
+        b_r.push(if (i % 2u64) == 1u64 { math.Quat.from_xyzw(-br0.x, -br0.y, -br0.z, -br0.w) } else { br0 })
+        a_s.push(math.Vec3.ONE)
+        b_s.push(math.Vec3.splat(0.5f32 + random.pick(15u64).to_f32() * 0.1f32))
+        mask.push(if random.pick(10u64) == 0u64 { nan } else { random.pick(11u64).to_f32() * 0.1f32 })
+    }
+    let o_t: Vec<math.Vec3> = Vec.filled(n, math.Vec3.ZERO)
+    let o_r: Vec<math.Quat> = Vec.filled(n, math.Quat.IDENTITY)
+    let o_s: Vec<math.Vec3> = Vec.filled(n, math.Vec3.ONE)
+    let gw = if random.pick(8u64) == 0u64 { nan } else { random.pick(101u64).to_f32() * 0.01f32 }
+    let out_n = blend_skeleton_poses_into(a_t, a_r, a_s, b_t, b_r, b_s, mask, gw, mut o_t, mut o_r, mut o_s)
+    assert out_n == n
+    // Also check empty mask path cleanly uses gw across all bones (T06).
+    let out_n2 = blend_skeleton_poses_into(a_t, a_r, a_s, b_t, b_r, b_s, [], gw, mut o_t, mut o_r, mut o_s)
+    assert out_n2 == n
+    for i in 0..n {
+        assert o_t[i].is_finite() && o_s[i].is_finite() && o_r[i].is_finite()
+        assert std.f32.abs(o_r[i].length() - 1.0f32) < 1e-3f32
+    }
+    // Fuzz AnimBlender3D state transitions including mid-blend interrupts, negative/NaN dt, and OOB clips (T06).
+    let nodes: Vec<JointNode> = [
+        JointNode { parent: -1, translation: math.Vec3.ZERO, rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, has_matrix: false, local_matrix: math.Mat4.IDENTITY },
+        JointNode { parent: 0, translation: math.Vec3.new(0.0f32, 1.0f32, 0.0f32), rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, has_matrix: false, local_matrix: math.Mat4.IDENTITY },
+    ]
+    let skel = Skeleton { nodes, joint_nodes: [0u32, 1u32], inverse_bind_matrices: [math.Mat4.IDENTITY, math.Mat4.IDENTITY] }
+    let clips: Vec<AnimationClip> = [
+        AnimationClip { name: "c0", duration: 0.8f32, channels: [AnimChannel { target_node: 1u32, path: .Translation, interp: .Linear, times: [0.0f32, 0.8f32], vec_values: [math.Vec3.ZERO, math.Vec3.X], quat_values: [], scalar_values: [] }] },
+        AnimationClip { name: "c1", duration: 0.5f32, channels: [AnimChannel { target_node: 1u32, path: .Rotation, interp: .Linear, times: [0.0f32, 0.5f32], vec_values: [], quat_values: [math.Quat.IDENTITY, math.Quat.from_rotation_y(1.2f32)], scalar_values: [] }] },
+        AnimationClip { name: "c2", duration: 1.0f32, channels: [] },
+    ]
+    let pa = SkeletonPose.for_skeleton(skel)
+    let pb = SkeletonPose.for_skeleton(skel)
+    let po = SkeletonPose.for_skeleton(skel)
+    let lm: Vec<math.Mat4> = Vec.filled(2u64, math.Mat4.IDENTITY)
+    let wm: Vec<math.Mat4> = Vec.filled(2u64, math.Mat4.IDENTITY)
+    let sm: Vec<math.Mat4> = Vec.filled(2u64, math.Mat4.IDENTITY)
+    let b = AnimBlender3D.new(0u32, true)
+    let ops = 3u64 + random.pick(8u64)
+    for _k in 0..ops {
+        let op = random.pick(5u64)
+        if op == 0u64 {
+            let target = match random.pick(4u64) { 0u64 => 0u32, 1u64 => 1u32, 2u64 => 2u32, _ => 99u32 }
+            let dur = match random.pick(4u64) { 0u64 => nan, 1u64 => -0.2f32, 2u64 => 0.0f32, _ => 0.3f32 }
+            b.crossfade_to(target, dur, random.pick(2u64) == 0u64)
+        } else if op == 1u64 {
+            let spd = match random.pick(4u64) { 0u64 => nan, 1u64 => -1.0f32, 2u64 => 0.0f32, _ => 1.5f32 }
+            b.set_speed(spd)
+        } else {
+            let dt = match random.pick(5u64) { 0u64 => nan, 1u64 => -0.1f32, 2u64 => 0.0f32, 3u64 => 0.1f32, _ => 0.4f32 }
+            b.update(dt, clips)
+        }
+        b.evaluate_into(skel, clips, mut pa, mut pb, mut po, mut lm, mut wm, mut sm)
+        assert std.f32.is_finite(b.current_time) && std.f32.is_finite(b.blend_alpha())
+        assert b.blend_alpha() >= 0.0f32 && b.blend_alpha() <= 1.0f32
+        for bi in 0..2u64 {
+            assert po.translations[bi].is_finite() && po.scales[bi].is_finite() && po.rotations[bi].is_finite()
+            assert std.f32.abs(po.rotations[bi].length() - 1.0f32) < 1e-3f32
+            assert wm[bi].w_axis.is_finite() && sm[bi].w_axis.is_finite()
+        }
+    }
+}
+
+test "M41 QEM simplify_mesh_3d, LodGroup3D hysteresis, and degenerate inputs" {
+    // 1. Direct Quadric4 formula check (T18).
+    let pq = Quadric4.from_plane(0.0, 1.0, 0.0, -2.0)
+    assert pq.is_finite()
+    assert std.f64.abs(pq.eval(math.Vec3.new(5.0f32, 2.0f32, -3.0f32))) < 1e-10
+    assert std.f64.abs(pq.eval(math.Vec3.new(0.0f32, 5.0f32, 0.0f32)) - 9.0) < 1e-10
+    let (op, oe) = pq.optimal_pos(math.Vec3.new(0.0f32, 2.0f32, 0.0f32), math.Vec3.new(1.0f32, 4.0f32, 0.0f32))
+    assert op.is_finite() && oe < 1e-6
+
+    // 2. Torus 32x16 (1024 tris) simplified to 50% and 25%: watertight, bounded, UV [0,1], unit normals (T05).
+    let torus = gen_mesh_torus(1.0f32, 0.35f32, 32u32, 16u32, fletch_core.WHITE)
+    assert torus.indices.len() / 3u64 == 1024u64
+    let lod50 = simplify_mesh_3d(torus, 512u32, -1.0f32)
+    let tris50 = lod50.indices.len() / 3u64
+    assert tris50 >= 500u64 && tris50 <= 512u64
+    assert lod50.vertices.len() > 0u64 && lod50.vertices.len() <= torus.vertices.len()
+    for vi in 0..lod50.vertices.len() {
+        let v = lod50.vertices[vi]
+        assert v.pos.is_finite() && v.normal.is_finite() && v.uv.is_finite()
+        assert std.f32.abs(v.normal.length() - 1.0f32) < 0.05f32
+        assert v.uv.x >= -0.01f32 && v.uv.x <= 1.01f32 && v.uv.y >= -0.01f32 && v.uv.y <= 1.01f32
+    }
+    for ii in 0..lod50.indices.len() { assert lod50.indices[ii].to_u64() < lod50.vertices.len() }
+    assert check_welded_watertight(lod50)
+    let lod25 = simplify_mesh_3d(torus, 256u32, -1.0f32)
+    let tris25 = lod25.indices.len() / 3u64
+    assert tris25 >= 244u64 && tris25 <= 256u64
+    let max_x = -10.0f32; let min_x = 10.0f32
+    for vi in 0..lod25.vertices.len() {
+        let v = lod25.vertices[vi]
+        assert v.pos.is_finite() && v.normal.is_finite() && v.uv.is_finite()
+        assert std.f32.abs(v.normal.length() - 1.0f32) < 0.05f32
+        assert v.uv.x >= -0.01f32 && v.uv.x <= 1.01f32 && v.uv.y >= -0.01f32 && v.uv.y <= 1.01f32
+        if v.pos.x > max_x { max_x = v.pos.x }
+        if v.pos.x < min_x { min_x = v.pos.x }
+        assert v.pos.length() <= 1.6f32
+    }
+    assert max_x > 1.1f32 && min_x < -1.1f32
+    for ii in 0..lod25.indices.len() { assert lod25.indices[ii].to_u64() < lod25.vertices.len() }
+    assert check_welded_watertight(lod25)
+
+    // 3. Sphere & cube simplification (T03: real reduction, unit normals, cube bounds).
+    let sph = gen_mesh_sphere(1.0f32, 12u32, 16u32, fletch_core.WHITE)
+    let sph_s = simplify_mesh_3d(sph, (sph.indices.len() / 6u64).to_u32(), -1.0f32)
+    assert sph_s.indices.len() / 3u64 <= sph.indices.len() / 6u64 && sph_s.indices.len() / 3u64 > 64u64
+    let cube = gen_mesh_cube(1.0f32, 1.0f32, 1.0f32, fletch_core.WHITE)
+    let cube_s = simplify_mesh_3d(cube, 6u32, 10.0f32)
+    assert cube_s.indices.len() / 3u64 < 12u64 && cube_s.indices.len() / 3u64 >= 4u64
+    for vi in 0..cube_s.vertices.len() {
+        let v = cube_s.vertices[vi]
+        assert v.pos.is_finite() && std.f32.abs(v.normal.length() - 1.0f32) < 0.05f32
+        assert std.f32.abs(v.pos.x) <= 0.55f32 && std.f32.abs(v.pos.y) <= 0.55f32 && std.f32.abs(v.pos.z) <= 0.55f32
+    }
+    for ii in 0..cube_s.indices.len() { assert cube_s.indices[ii].to_u64() < cube_s.vertices.len() }
+
+    // 4. Open subdivided flat grid tests boundary preservation (T04) and coplanar max_error=1e-6 collapse (T06).
+    let grid = make_open_grid_mesh(8u32, 8u32, 4.0f32)
+    assert grid.indices.len() / 3u64 == 128u64
+    let grid_s = simplify_mesh_3d(grid, 32u32, 1e-6f32)
+    let g_tris = grid_s.indices.len() / 3u64
+    assert g_tris > 0u64 && g_tris <= 64u64 && g_tris < 128u64
+    let g_min_x = 10.0f32; let g_max_x = -10.0f32; let g_min_z = 10.0f32; let g_max_z = -10.0f32
+    for vi in 0..grid_s.vertices.len() {
+        let p = grid_s.vertices[vi].pos
+        assert p.is_finite() && std.f32.abs(p.y) < 1e-3f32
+        if p.x < g_min_x { g_min_x = p.x }; if p.x > g_max_x { g_max_x = p.x }
+        if p.z < g_min_z { g_min_z = p.z }; if p.z > g_max_z { g_max_z = p.z }
+    }
+    assert g_min_x <= -1.99f32 && g_max_x >= 1.99f32 && g_min_z <= -1.99f32 && g_max_z >= 1.99f32
+
+    // 5. Monotonic max_error enforcement on torus + NaN max_error returns sanitized unmodified copy (T06, L11).
+    let t0 = simplify_mesh_3d(torus, 64u32, 0.0f32).indices.len() / 3u64
+    let ts = simplify_mesh_3d(torus, 64u32, 1e-3f32).indices.len() / 3u64
+    let tu = simplify_mesh_3d(torus, 64u32, -1.0f32).indices.len() / 3u64
+    assert t0 >= ts && ts >= tu && t0 > 512u64
+    let nan = 0.0f32 / 0.0f32
+    let t_nan = simplify_mesh_3d(torus, 64u32, nan)
+    assert t_nan.indices.len() / 3u64 == 1024u64
+
+    // 6. Off-origin cube (1e6, 1e6, 1e6), NaN unreferenced vertex, and link-condition tetrahedron (L02, L03).
+    let far_cube = gen_mesh_cube(1.0f32, 1.0f32, 1.0f32, fletch_core.WHITE)
+    for i in 0..far_cube.vertices.len() {
+        far_cube.vertices[i].pos = far_cube.vertices[i].pos.add(math.Vec3.splat(1000000.0f32))
+    }
+    let far_s = simplify_mesh_3d(far_cube, 12u32, -1.0f32)
+    assert far_s.indices.len() / 3u64 == 12u64
+    // Unreferenced NaN vertex must not hijack finite origin-adjacent vertex (L02).
+    let nan_vert_mesh = Mesh3D {
+        vertices: [
+            Vertex3D.solid(math.Vec3.new(nan, 0.0f32, 0.0f32), math.Vec3.Y, fletch_core.WHITE),
+            Vertex3D.solid(math.Vec3.new(0.4f32, 0.4f32, 0.4f32), math.Vec3.Y, fletch_core.WHITE),
+            Vertex3D.solid(math.Vec3.new(10.0f32, 0.0f32, 0.0f32), math.Vec3.Y, fletch_core.WHITE),
+            Vertex3D.solid(math.Vec3.new(0.0f32, 10.0f32, 0.0f32), math.Vec3.Y, fletch_core.WHITE),
+        ],
+        indices: [1u32, 2u32, 3u32],
+    }
+    let nm_out = simplify_mesh_3d(nan_vert_mesh, 1u32, -1.0f32)
+    assert nm_out.indices.len() == 3u64
+    assert std.f32.abs(nm_out.vertices[0u64].pos.x - 0.4f32) < 1e-4f32
+    // Tetrahedron (4 tris): link condition prevents collapsing into duplicate opposite-winding faces (L03).
+    let tet = Mesh3D {
+        vertices: [
+            Vertex3D.solid(math.Vec3.new(0.0f32, 0.0f32, 0.0f32), math.Vec3.Y, fletch_core.WHITE),
+            Vertex3D.solid(math.Vec3.new(1.0f32, 0.0f32, 0.0f32), math.Vec3.Y, fletch_core.WHITE),
+            Vertex3D.solid(math.Vec3.new(0.5f32, 0.0f32, 1.0f32), math.Vec3.Y, fletch_core.WHITE),
+            Vertex3D.solid(math.Vec3.new(0.5f32, 1.0f32, 0.5f32), math.Vec3.Y, fletch_core.WHITE),
+        ],
+        indices: [0u32, 2u32, 1u32, 0u32, 1u32, 3u32, 1u32, 2u32, 3u32, 2u32, 0u32, 3u32],
+    }
+    let tet_s = simplify_mesh_3d(tet, 0u32, -1.0f32)
+    assert tet_s.indices.len() / 3u64 == 4u64
+
+    // 7. Empty / bad / sanitization early-return path (T18).
+    let empty = Mesh3D { vertices: [], indices: [] }
+    let e_out = simplify_mesh_3d(empty, 4u32, -1.0f32)
+    assert e_out.vertices.len() == 0u64 && e_out.indices.len() == 0u64
+    let unsan = Mesh3D {
+        vertices: [
+            Vertex3D.new(math.Vec3.new(0.0f32, 0.0f32, 0.0f32), math.Vec3.new(nan, 0.0f32, 0.0f32), math.Vec2.new(nan, 0.0f32), fletch_core.WHITE),
+            Vertex3D.solid(math.Vec3.new(1.0f32, 0.0f32, 0.0f32), math.Vec3.Y, fletch_core.WHITE),
+            Vertex3D.solid(math.Vec3.new(0.0f32, 1.0f32, 0.0f32), math.Vec3.Y, fletch_core.WHITE),
+        ],
+        indices: [0u32, 1u32, 2u32],
+    }
+    let us_out = simplify_mesh_3d(unsan, 4u32, -1.0f32)
+    assert us_out.indices.len() == 3u64 && us_out.vertices[0u64].normal.is_finite() && us_out.vertices[0u64].uv.is_finite()
+
+    // 8. generate_lod_chain unsorted/dup/NaN ratios + empty mesh + hysteresis upgrade/downgrade (T07, T18, L07, L08).
+    let messy_ratios: [f32; 5] = [0.25f32, nan, 1.5f32, 0.5f32, 0.5f32]
+    let group = generate_lod_chain(torus, messy_ratios, -1.0f32)
+    assert group.level_count() == 3u64
+    assert group.levels[0u64].mesh.indices.len() == torus.indices.len()
+    assert group.levels[1u64].mesh.indices.len() < group.levels[0u64].mesh.indices.len()
+    assert group.levels[2u64].mesh.indices.len() < group.levels[1u64].mesh.indices.len()
+    assert group.levels[2u64].min_screen_fraction == 0.0f32
+    let half_tan = std.f32.tan(22.5f32 * fletch_core.DEG_TO_RAD)
+    // Downgrade hysteresis around 0.30 (stay >= 0.276).
+    let down_edge = group.radius / (0.285f32 * half_tan)
+    assert group.select_lod(math.Vec3.new(0.0f32, 0.0f32, down_edge), math.Vec3.ZERO, 45.0f32, 0u64) == 0u64
+    assert group.select_lod(math.Vec3.new(0.0f32, 0.0f32, down_edge), math.Vec3.ZERO, 45.0f32, 1u64) == 1u64
+    // Upgrade hysteresis around 0.30 (need >= 0.324 to enter LOD 0) + step-up from LOD 2 -> LOD 1 (L07).
+    let up_stay = group.radius / (0.31f32 * half_tan)
+    assert group.select_lod(math.Vec3.new(0.0f32, 0.0f32, up_stay), math.Vec3.ZERO, 45.0f32, 1u64) == 1u64
+    assert group.select_lod(math.Vec3.new(0.0f32, 0.0f32, up_stay), math.Vec3.ZERO, 45.0f32, 2u64) == 1u64
+    let up_go = group.radius / (0.33f32 * half_tan)
+    assert group.select_lod(math.Vec3.new(0.0f32, 0.0f32, up_go), math.Vec3.ZERO, 45.0f32, 1u64) == 0u64
+    // OOB prev_lod returns raw candidate without hysteresis (L07).
+    assert group.select_lod(math.Vec3.new(0.0f32, 0.0f32, down_edge), math.Vec3.ZERO, 45.0f32, 99u64) == 1u64
+    // Empty/degenerate LodGroup3D (T07).
+    let empty_lg = LodGroup3D { levels: [], radius: nan, hysteresis: nan }
+    assert empty_lg.select_lod(math.Vec3.ZERO, math.Vec3.ZERO, nan, 5u64) == 0u64
+    assert lod_projected_fraction(math.Vec3.ZERO, math.Vec3.ZERO, 1.0f32, 45.0f32) == 100.0f32
+    let e_chain = generate_lod_chain(empty, messy_ratios, -1.0f32)
+    assert e_chain.level_count() == 3u64
+}
+
+test "property: simplify_mesh_3d stays finite, bounded, and non-trapping on noisy meshes" (seed: u64, mut random: std.Tape) {
+    let _seed = seed
+    let rx = 0.6f32 + random.pick(12u64).to_f32() * 0.1f32
+    let ry = 0.2f32 + random.pick(6u64).to_f32() * 0.05f32
+    let segs = 8u32 + random.pick(9u64).to_u32()
+    let sides = 6u32 + random.pick(5u64).to_u32()
+    let is_open = random.pick(3u64) == 0u64
+    let base = if is_open {
+        make_open_grid_mesh(4u32 + random.pick(5u64).to_u32(), 4u32 + random.pick(5u64).to_u32(), rx * 2.0f32)
+    } else {
+        gen_mesh_torus(rx, ry, segs, sides, fletch_core.WHITE)
+    }
+    for i in 0..base.vertices.len() {
+        let jx = (random.pick(11u64).to_f32() - 5.0f32) * 0.008f32
+        let jy = (random.pick(11u64).to_f32() - 5.0f32) * 0.008f32
+        let jz = (random.pick(11u64).to_f32() - 5.0f32) * 0.008f32
+        base.vertices[i].pos = base.vertices[i].pos.add(math.Vec3.new(jx, jy, jz))
+    }
+    let injected_nan = random.pick(8u64) == 0u64 && base.vertices.len() > 0u64
+    if injected_nan {
+        base.vertices[0u64].pos = math.Vec3.new(0.0f32 / 0.0f32, 0.0f32, 0.0f32)
+    }
+    let ratio = 0.25f32 + random.pick(60u64).to_f32() * 0.01f32
+    let orig_tris = base.indices.len() / 3u64
+    let tgt = std.f32.max(orig_tris.to_f32() * ratio, 4.0f32).to_u32()
+    let max_err = match random.pick(4u64) { 0u64 => -1.0f32, 1u64 => 0.0f32, 2u64 => 0.01f32, _ => 1.0f32 }
+    let out = simplify_mesh_3d(base, tgt, max_err)
+    assert out.indices.len() % 3u64 == 0u64
+    assert out.indices.len() / 3u64 <= orig_tris
+    if !injected_nan {
+        assert out.indices.len() > 0u64 && out.vertices.len() <= base.vertices.len()
+    }
+    let max_r = if is_open { rx * 1.6f32 + 0.5f32 } else { rx + ry + 0.5f32 }
+    for i in 0..out.vertices.len() {
+        let v = out.vertices[i]
+        assert v.pos.is_finite() && v.normal.is_finite() && v.uv.is_finite()
+        assert std.f32.abs(v.normal.length() - 1.0f32) < 0.05f32
+        assert v.pos.length() <= max_r
+    }
+    for i in 0..out.indices.len() {
+        assert out.indices[i].to_u64() < out.vertices.len()
+    }
+}
+
+test "property: NavMesh3D build, query, funnel, and raycast stay valid and finite" (seed: u64, mut random: std.Tape) {
+    let _seed = seed
+    let dim = 6u32 + random.pick(5u64).to_u32()
+    let hs: Vec<f32> = Vec.with_capacity(dim.to_u64() * dim.to_u64())
+    for _i in 0..(dim.to_u64() * dim.to_u64()) {
+        hs.push((random.pick(21u64).to_f32() - 10.0f32) * 0.08f32)
+    }
+    let half = (dim - 1u32).to_f32() * 0.5f32
+    let tf = TerrainField.new(dim, dim, 1.0f32, math.Vec3.new(-half, 0.0f32, -half), hs)
+    let obs: Vec<math.Aabb> = []
+    let n_obs = random.pick(3u64)
+    for _oi in 0..n_obs {
+        let cx = (random.pick(11u64).to_f32() - 5.0f32) * 0.4f32
+        let cz = (random.pick(11u64).to_f32() - 5.0f32) * 0.4f32
+        obs.push(math.Aabb.new(math.Vec3.new(cx - 0.6f32, -2.0f32, cz - 0.6f32), math.Vec3.new(cx + 0.6f32, 2.0f32, cz + 0.6f32)))
+    }
+    let nav = NavMesh3D.from_terrain_with_obstacles(tf, 55.0f32, 1u32, obs)
+    if nav.is_empty() { return }
+    let filter = NavFilter3D.default()
+    for pi in 0..nav.poly_count() {
+        let area = random.pick(4u64).to_u8()
+        let _ = nav.set_poly_area(pi.to_u32(), area)
+    }
+    filter.with_cost(1u8, 1.0f32 + random.pick(10u64).to_f32())
+    if random.pick(3u64) == 0u64 { filter.include_mask = 4294967295u32 ^ (1u32 << 3u32) }
+    let q = NavQuery3D.new(nav.poly_count())
+    let wp: Vec<math.Vec3> = Vec.with_capacity(nav.poly_count() + 8u64)
+    let ext = math.Vec3.new(3.0f32, 5.0f32, 3.0f32)
+    let nan = 0.0f32 / 0.0f32
+    // Verify neighbor link symmetry across all polygons (N15, T05).
+    for pi in 0..nav.poly_count() {
+        if nav.poly(pi.to_u32()) is .Some(p) {
+            for ei in 0..p.vert_count.to_u64() {
+                let nb = p.neighbors[ei]
+                if nb != NAV3D_NONE {
+                    let sym = false
+                    if nav.poly(nb) is .Some(np) {
+                        for nei in 0..np.vert_count.to_u64() {
+                            if np.neighbors[nei] == pi.to_u32() { sym = true }
+                        }
+                    }
+                    assert sym
+                }
+            }
+        }
+    }
+    let sx_nan = random.pick(12u64) == 0u64
+    let gx_nan = random.pick(12u64) == 0u64
+    let sx = if sx_nan { nan } else { (random.pick(21u64).to_f32() - 10.0f32) * 0.45f32 }
+    let sz = (random.pick(21u64).to_f32() - 10.0f32) * 0.45f32
+    let gx = if gx_nan { nan } else { (random.pick(21u64).to_f32() - 10.0f32) * 0.45f32 }
+    let gz = (random.pick(21u64).to_f32() - 10.0f32) * 0.45f32
+    let res = q.find_path_into(nav, math.Vec3.new(sx, 0.0f32, sz), math.Vec3.new(gx, 0.0f32, gz), ext, filter, mut wp)
+    assert res.waypoint_count == wp.len().to_u32()
+    assert std.f32.is_finite(res.total_cost) && res.total_cost >= 0.0f32
+    if sx_nan || gx_nan {
+        assert !res.reached && !res.partial && res.waypoint_count == 0u32 && wp.len() == 0u64
+    }
+    if res.reached {
+        assert !res.partial && res.poly_count >= 1u32
+    }
+    for i in 0..wp.len() { assert wp[i].is_finite() }
+    if nav.find_nearest_poly(math.Vec3.new(sx, 0.0f32, sz), ext, filter) is .Some(sp) {
+        let hit = nav3d_raycast(nav, sp, math.Vec3.new(gx, 0.0f32, gz), filter)
+        assert std.f32.is_finite(hit.t) && hit.t >= 0.0f32 && hit.t <= 1.0f32
+        if !hit.hit { assert hit.t == 1.0f32 }
+        assert hit.pos.is_finite() && hit.normal.is_finite()
+        if gx_nan {
+            assert !hit.hit && hit.end_poly == NAV3D_NONE
+        } else {
+            assert hit.end_poly < nav.poly_count().to_u32()
+        }
+        let slid = nav3d_move_along_surface(nav, sp, math.Vec3.new(gx, 0.0f32, gz), filter)
+        assert slid.is_valid() && slid.pos.is_finite()
+        assert slid.poly < nav.poly_count().to_u32()
+    }
+}
+
+test "property: GpuMeshSlotMap keeps live_count exact, validates indices, and retires stale handles" (seed: u64, mut random: std.Tape) {
+    let map = GpuMeshSlotMap.new()
+    let live: Vec<fletch_core.GpuMeshId> = []
+    let stale: Vec<fletch_core.GpuMeshId> = []
+    let base_mesh = gen_mesh_cube(1.0f32, 1.0f32, 1.0f32, fletch_core.WHITE)
+    let ops = 1u64 + random.pick(24u64)
+    for _i in 0..ops {
+        let act = random.pick(4u64)
+        if act == 0u64 || act == 1u64 {
+            let id = map.insert(base_mesh)
+            assert !id.is_none()
+            assert map.is_valid(id)
+            live.push(id)
+        } else if act == 2u64 && live.len() > 0u64 {
+            let idx = random.pick(live.len())
+            let id = live.remove(idx)?
+            assert map.is_valid(id)
+            assert map.remove(id)
+            assert !map.is_valid(id)
+            assert !map.remove(id)
+            stale.push(id)
+        } else {
+            let bad_i: Vec<u32> = [0u32, 1u32, (base_mesh.vertices.len() + random.pick(8u64)).to_u32()]
+            assert !validate_gpu_mesh_indices(bad_i, base_mesh.vertices.len())
+        }
+        assert map.live_count() == live.len()
+        for k in 0..stale.len() {
+            assert !map.is_valid(stale[k])
+        }
+    }
+    for k in 0..live.len() {
+        assert map.remove(live[k])
+    }
+    assert map.live_count() == 0u64
+}
+
+test "M57 GGX, clearcoat, wrap-SSS, fog, 16 lights, and CSM/PCSS math" {
+    assert std.mem.size_of<Ext3DUniforms>() == 944u64
+    assert std.mem.size_of<Shader3DSceneUniforms>() == 480u64
+
+    let n = math.Vec3.Y
+    let v = math.Vec3.new(0.0f32, 0.7f32, 0.714f32).normalize_or_zero()
+    let l = math.Vec3.new(0.0f32, 0.7f32, -0.714f32).normalize_or_zero()
+    let base = math.Vec3.new(0.8f32, 0.3f32, 0.2f32)
+    let lrgb = math.Vec3.new(1.2f32, 1.1f32, 1.0f32)
+    let plain = eval_pbr_ggx_light(n, v, l, base, lrgb, 0.0f32, 0.55f32, Material3DExt.ggx())
+    let coat = eval_pbr_ggx_light(n, v, l, base, lrgb, 0.0f32, 0.55f32, Material3DExt.clearcoat(1.0f32, 0.08f32))
+    assert coat.x > plain.x && coat.y > plain.y && coat.z > plain.z
+    let back_l = math.Vec3.new(0.0f32, -0.5f32, -0.866f32).normalize_or_zero()
+    let no_sss = eval_pbr_ggx_light(n, v, back_l, base, lrgb, 0.0f32, 0.5f32, Material3DExt.ggx())
+    let with_sss = eval_pbr_ggx_light(n, v, back_l, base, lrgb, 0.0f32, 0.5f32, Material3DExt.clay_sss(fletch_core.Rgba.rgb(255u8, 120u8, 80u8), 1.0f32, 0.5f32))
+    assert no_sss.x == 0.0f32 && with_sss.x > 0.01f32
+
+    let fog_l = Fog3D.linear(fletch_core.Rgba.rgb(200u8, 220u8, 240u8), 10.0f32, 50.0f32)
+    assert eval_fog_factor(fog_l, math.Vec3.new(0.0f32, 0.0f32, 5.0f32), math.Vec3.ZERO) == 0.0f32
+    let f_mid = eval_fog_factor(fog_l, math.Vec3.new(0.0f32, 0.0f32, 30.0f32), math.Vec3.ZERO)
+    assert std.f32.abs(f_mid - 0.5f32) < 1e-4f32
+    assert std.f32.abs(eval_fog_factor(fog_l, math.Vec3.new(0.0f32, 0.0f32, 80.0f32), math.Vec3.ZERO) - 1.0f32) < 1e-4f32
+    let fog_h = Fog3D.height_mist(fletch_core.SKYBLUE, 100.0f32, 200.0f32, 0.0f32, 0.8f32, 0.6f32)
+    let fh_low = eval_fog_factor(fog_h, math.Vec3.new(0.0f32, 0.1f32, 25.0f32), math.Vec3.ZERO)
+    let fh_high = eval_fog_factor(fog_h, math.Vec3.new(0.0f32, 12.0f32, 25.0f32), math.Vec3.ZERO)
+    assert fh_low > fh_high
+
+    let extra = ExtraLights3D.empty()
+    for i in 0..14u64 {
+        let added = extra.push(Light3D.point(math.Vec3.new(i.to_f32(), 1.0f32, 0.0f32), fletch_core.WHITE, 4.0f32, 1.0f32))
+        if i < 12u64 { assert added } else { assert !added }
+    }
+    assert extra.count == 12u32
+    let csm = CsmShadowConfig.ortho_cascades(math.Vec3.new(0.4f32, 0.8f32, 0.4f32), math.Vec3.ZERO, 6.0f32, 24.0f32, 14.0f32, 256u32, 0.008f32, 0.7f32, 2.0f32)
+    let packed = Ext3DUniforms.pack(Material3DExt.clearcoat(0.8f32, 0.1f32), fog_h, csm, extra)
+    assert packed.is_active()
+    assert packed.extra_meta[0] == 12.0f32
+    assert packed.csm_params[0] == 1.0f32 && packed.csm_params[2] == 2.0f32
+
+    let pos_arr: [math.Vec3; 2] = [math.Vec3.new(0.0f32, 0.0f32, 0.0f32), math.Vec3.new(0.0f32, 0.0f32, 40.0f32)]
+    let nrm_arr: [math.Vec3; 2] = [math.Vec3.Y, math.Vec3.Y]
+    let alb_arr: [fletch_core.Rgba; 2] = [fletch_core.Rgba.rgb(220u8, 120u8, 60u8), fletch_core.Rgba.rgb(220u8, 120u8, 60u8)]
+    let out_rgb: [f32; 6] = [0.0f32; 6]
+    let done = m57_pbr_ggx_fog_zero_alloc(
+        pos_arr, nrm_arr, alb_arr, math.Vec3.new(0.0f32, 3.0f32, 0.0f32),
+        math.Vec3.new(0.4f32, 0.8f32, 0.4f32), lrgb,
+        Material3D.default(), Material3DExt.clearcoat(0.9f32, 0.1f32), fog_l, mut out_rgb,
+    )
+    assert done == 2u64
+    assert out_rgb[5u64] > out_rgb[2u64]
+}
+
+test "M57 glTF KHR_materials_clearcoat and KHR_materials_specular parsing" {
+    let glb = build_glb_with_clearcoat_specular()
+    let parsed = parse_glb_bytes(glb)?
+    assert parsed.parts.len() == 1u64
+    let ext = parsed.parts[0u64].material_ext
+    assert std.f32.abs(ext.clearcoat - 0.75f32) < 1e-4f32
+    assert std.f32.abs(ext.clearcoat_roughness - 0.12f32) < 1e-4f32
+    assert std.f32.abs(ext.specular_ior - 1.35f32) < 1e-4f32
+    assert ext.is_active()
+}
+
+test "property: M57 GGX/clearcoat/fog monotonicity and finiteness" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let n = math.Vec3.Y
+    let v = math.Vec3.new(0.0f32, 0.7f32, 0.714f32).normalize_or_zero()
+    let l = math.Vec3.new(0.2f32, 0.75f32, -0.63f32).normalize_or_zero()
+    let r = (random.pick(255u64) + 1u64).to_f32() / 255.0f32
+    let g = (random.pick(255u64) + 1u64).to_f32() / 255.0f32
+    let b = (random.pick(255u64) + 1u64).to_f32() / 255.0f32
+    let metal = random.pick(100u64).to_f32() * 0.01f32
+    let rough = 0.04f32 + random.pick(96u64).to_f32() * 0.01f32
+    let cc = random.pick(100u64).to_f32() * 0.01f32
+    let sss = random.pick(150u64).to_f32() * 0.01f32
+    let base = math.Vec3.new(r, g, b)
+    let lrgb = math.Vec3.new(1.0f32, 0.95f32, 0.9f32)
+    let out_base = eval_pbr_ggx_light(n, v, l, base, lrgb, metal, rough, Material3DExt.ggx())
+    let out_ext = eval_pbr_ggx_light(n, v, l, base, lrgb, metal, rough, Material3DExt {
+        shading_model: .PbrGgx,
+        clearcoat: cc,
+        clearcoat_roughness: 0.1f32 + rough * 0.5f32,
+        sss_color: fletch_core.Rgba.rgb(255u8, 160u8, 120u8),
+        sss_strength: sss,
+        sss_wrap: 0.45f32,
+        specular_ior: 1.0f32,
+    })
+    assert std.f32.is_finite(out_base.x) && std.f32.is_finite(out_base.y) && std.f32.is_finite(out_base.z)
+    assert std.f32.is_finite(out_ext.x) && std.f32.is_finite(out_ext.y) && std.f32.is_finite(out_ext.z)
+    assert out_ext.x >= 0.0f32 && out_ext.y >= 0.0f32 && out_ext.z >= 0.0f32
+    let f_near = eval_fog_factor(Fog3D.exp2(fletch_core.SKYBLUE, 0.01f32 + random.pick(10u64).to_f32() * 0.01f32), math.Vec3.new(0.0f32, 0.0f32, 5.0f32), math.Vec3.ZERO)
+    let f_far = eval_fog_factor(Fog3D.exp2(fletch_core.SKYBLUE, 0.01f32 + random.pick(10u64).to_f32() * 0.01f32), math.Vec3.new(0.0f32, 0.0f32, 50.0f32), math.Vec3.ZERO)
+    assert f_near >= 0.0f32 && f_near <= 1.0f32 && f_far >= f_near && f_far <= 1.0f32
+}
+
+test "M59 EXT_meshopt_compression codecs, filters, zero-alloc kernel and GLB loader" {
+    // 1. Proved zero-alloc vertex-plane reconstruction kernel.
+    let deltas: [u8; 4] = [0u8, 2u8, 1u8, 4u8]
+    let dst: [u8; 48] = [0u8; 48]
+    let last_p = call_meshopt_plane_zero_alloc(deltas, 10u8, mut dst)
+    assert last_p == 12u8
+    assert dst[4u64] == 10u8 && dst[16u64] == 11u8 && dst[28u64] == 10u8 && dst[40u64] == 12u8
+
+    // 2. Vertex buffer + triangle index buffer + sequence roundtrips.
+    let raw_pos: Vec<u8> = []
+    push_test_f32_le(mut raw_pos, 0.0f32); push_test_f32_le(mut raw_pos, 0.0f32); push_test_f32_le(mut raw_pos, 0.0f32)
+    push_test_f32_le(mut raw_pos, 1.0f32); push_test_f32_le(mut raw_pos, 0.0f32); push_test_f32_le(mut raw_pos, 0.0f32)
+    push_test_f32_le(mut raw_pos, 1.0f32); push_test_f32_le(mut raw_pos, 1.0f32); push_test_f32_le(mut raw_pos, 0.0f32)
+    push_test_f32_le(mut raw_pos, 0.0f32); push_test_f32_le(mut raw_pos, 1.0f32); push_test_f32_le(mut raw_pos, 0.0f32)
+    let enc_v = meshopt_encode_vertex_buffer(4u64, 12u64, raw_pos)?
+    let dec_v = meshopt_decode_vertex_buffer(4u64, 12u64, enc_v)?
+    assert dec_v.len() == raw_pos.len()
+    for i in 0..raw_pos.len() { assert dec_v[i] == raw_pos[i] }
+
+    let raw_idx: [u32; 6] = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    let enc_i = meshopt_encode_index_buffer(raw_idx)?
+    let dec_i = meshopt_decode_index_buffer(6u64, 4u64, enc_i)?
+    assert dec_i.len() == 24u64
+    let dec_i16 = meshopt_decode_index_buffer(6u64, 2u64, enc_i)?
+    assert dec_i16.len() == 12u64
+    let enc_seq = meshopt_encode_index_sequence(raw_idx)
+    let dec_seq = meshopt_decode_index_sequence(6u64, 4u64, enc_seq)?
+    assert dec_seq.len() == 24u64
+    for i in 0..6u64 {
+        let off = i * 4u64
+        let v = dec_i[off].to_u32() | (dec_i[off + 1u64].to_u32() << 8u32) | (dec_i[off + 2u64].to_u32() << 16u32) | (dec_i[off + 3u64].to_u32() << 24u32)
+        assert v == raw_idx[i]
+        let vs = dec_seq[off].to_u32() | (dec_seq[off + 1u64].to_u32() << 8u32) | (dec_seq[off + 2u64].to_u32() << 16u32) | (dec_seq[off + 3u64].to_u32() << 24u32)
+        assert vs == raw_idx[i]
+    }
+
+    // 3. Post-decompression filters: Octahedral, Quaternion, Exponential.
+    let oct_buf: [u8; 4] = [0u8, 0u8, 127u8, 0u8]
+    meshopt_decode_filter_oct(mut oct_buf, 1u64, 4u64)?
+    assert oct_buf[0u64] == 0u8 && oct_buf[1u64] == 0u8 && oct_buf[2u64] == 127u8
+
+    let quat_buf: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8, 0u8]
+    meshopt_decode_filter_quat(mut quat_buf, 1u64, 8u64)?
+    let qw = quat_buf[6u64].to_u16() | (quat_buf[7u64].to_u16() << 8u16)
+    assert qw == 32767u16
+
+    // Exp word: mantissa=1, exp=2 -> 1 * 2^2 = 4.0f32.
+    let exp_buf: [u8; 4] = [1u8, 0u8, 0u8, 2u8]
+    meshopt_decode_filter_exp(mut exp_buf, 1u64, 4u64)?
+    let fbits = exp_buf[0u64].to_u32() | (exp_buf[1u64].to_u32() << 8u32) | (exp_buf[2u64].to_u32() << 16u32) | (exp_buf[3u64].to_u32() << 24u32)
+    assert std.f32.from_bits(fbits) == 4.0f32
+
+    // 4. End-to-end GLB with EXT_meshopt_compression bufferViews.
+    let bin: Vec<u8> = []
+    let v_off = 0u64
+    let v_len = enc_v.len()
+    for bi in 0..v_len { bin.push(enc_v[bi]) }
+    while (bin.len() % 4u64) != 0u64 { bin.push(0u8) }
+    let i_off = bin.len()
+    let i_len = enc_i.len()
+    for bi in 0..i_len { bin.push(enc_i[bi]) }
+    while (bin.len() % 4u64) != 0u64 { bin.push(0u8) }
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":${bin.len()}}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":48,\"byteStride\":12,\"extensions\":{\"EXT_meshopt_compression\":{\"buffer\":0,\"byteOffset\":${v_off},\"byteLength\":${v_len},\"byteStride\":12,\"count\":4,\"mode\":\"ATTRIBUTES\"}}},{\"buffer\":0,\"byteOffset\":0,\"byteLength\":24,\"extensions\":{\"EXT_meshopt_compression\":{\"buffer\":0,\"byteOffset\":${i_off},\"byteLength\":${i_len},\"byteStride\":4,\"count\":6,\"mode\":\"TRIANGLES\"}}}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5125,\"count\":6,\"type\":\"SCALAR\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1}]}]}"
+    let json_bytes: Vec<u8> = []
+    push_test_str(mut json_bytes, json)
+    while (json_bytes.len() % 4u64) != 0u64 { json_bytes.push(32u8) }
+    let total = 12u64 + 8u64 + json_bytes.len() + 8u64 + bin.len()
+    let glb: Vec<u8> = []
+    push_test_u32_le(mut glb, 0x46546C67u32)
+    push_test_u32_le(mut glb, 2u32)
+    push_test_u32_le(mut glb, total.to_u32())
+    push_test_u32_le(mut glb, json_bytes.len().to_u32())
+    push_test_u32_le(mut glb, 0x4E4F534Au32)
+    for bi in 0..json_bytes.len() { glb.push(json_bytes[bi]) }
+    push_test_u32_le(mut glb, bin.len().to_u32())
+    push_test_u32_le(mut glb, 0x004E4942u32)
+    for bi in 0..bin.len() { glb.push(bin[bi]) }
+    let parsed = parse_glb_bytes(glb)?
+    assert parsed.parts.len() == 1u64
+    assert parsed.parts[0u64].mesh.vertices.len() == 4u64
+    assert parsed.parts[0u64].mesh.indices.len() == 6u64
+    assert (parsed.parts[0u64].mesh.vertices[2u64].pos.x - 1.0f32).abs() < 1e-5f32
+    assert (parsed.parts[0u64].mesh.vertices[2u64].pos.y - 1.0f32).abs() < 1e-5f32
+    assert parsed.parts[0u64].mesh.indices[5u64] == 3u32
+}
+
+test "property: M60 sRGB monotonicity, anisotropy buckets, GGX bounds, and RenderState3D" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let a = random.pick(256u64).to_u8()
+    let b = random.pick(256u64).to_u8()
+    let lo = std.num.min(a, b)
+    let hi = std.num.max(a, b)
+    let l_lo = fletch_2d.srgb_to_linear_f32(lo.to_f32() / 255.0f32)
+    let l_hi = fletch_2d.srgb_to_linear_f32(hi.to_f32() / 255.0f32)
+    assert l_lo >= 0.0f32 && l_hi <= 1.0f32 && l_lo <= l_hi
+    let rt = fletch_2d.linear_to_srgb_f32(l_hi)
+    assert (rt - (hi.to_f32() / 255.0f32)).abs() < 0.001f32
+
+    let src: [u8; 8] = [lo, hi, a, b, hi, lo, b, a]
+    let out_lin: [f32; 8] = [0.0f32; 8]
+    assert fletch_2d.srgb_rgba8_to_linear_batch(src, mut out_lin, 2u64) == 2u64
+    assert (out_lin[0u64] - l_lo).abs() < 1e-6f32
+    assert (out_lin[1u64] - l_hi).abs() < 1e-6f32
+    assert (out_lin[3u64] - (b.to_f32() / 255.0f32)).abs() < 1e-6f32
+
+    let x = random.pick(32u64).to_u32()
+    let y = x + random.pick(32u64).to_u32()
+    let bx = fletch_2d.anisotropy_bucket(x)
+    let by = fletch_2d.anisotropy_bucket(y)
+    assert bx <= 4u32 && by <= 4u32 && bx <= by
+
+    let metal = random.pick(101u64).to_f32() / 100.0f32
+    let rough = 0.05f32 + random.pick(96u64).to_f32() / 100.0f32
+    let br = random.pick(101u64).to_f32() / 100.0f32
+    let bg = random.pick(101u64).to_f32() / 100.0f32
+    let bb = random.pick(101u64).to_f32() / 100.0f32
+    let cc = random.pick(101u64).to_f32() / 100.0f32
+    let ext = Material3DExt.clearcoat(cc, rough)
+    let lx = (random.pick(201u64).to_f32() - 100.0f32) / 100.0f32
+    let ly = (random.pick(201u64).to_f32() - 100.0f32) / 100.0f32
+    let lz = (random.pick(100u64).to_f32() + 1.0f32) / 100.0f32
+    let lvec = math.Vec3.new(lx, ly, lz).normalize_or_zero()
+    let c = eval_pbr_ggx_light(math.Vec3.Z, math.Vec3.Z, lvec, math.Vec3.new(br, bg, bb), math.Vec3.new(1.0f32, 1.0f32, 1.0f32), metal, rough, ext)
+    assert std.f32.is_finite(c.x) && std.f32.is_finite(c.y) && std.f32.is_finite(c.z)
+    assert c.x >= 0.0f32 && c.y >= 0.0f32 && c.z >= 0.0f32
+
+    let dt = random.pick(3u64).to_u32()
+    let cm = random.pick(3u64).to_u32()
+    let rs = fletch_core.RenderState3D {
+        depth_test: match dt { 1u32 => .LessEqual, 2u32 => .Always, _ => .Less },
+        depth_write: random.pick(2u64) == 1u64,
+        cull_mode: match cm { 1u32 => .Back, 2u32 => .Front, _ => .None },
+    }
+    assert rs.depth_test.code() == dt && rs.cull_mode.code() == cm
+}
+
+
+priv fn anim_blender_eval_zero_alloc(
+    b: AnimBlender3D,
+    skel: view Skeleton,
+    clips: [AnimationClip],
+    mut pa: SkeletonPose,
+    mut pb: SkeletonPose,
+    mut po: SkeletonPose,
+    mut lm: [math.Mat4],
+    mut wm: [math.Mat4],
+    mut sm: [math.Mat4],
+) {
+    b.evaluate_into(skel, clips, mut pa, mut pb, mut po, mut lm, mut wm, mut sm)
+}
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn budget_fabrik_solve(mut joints: [math.Vec3], lengths: [f32], target: math.Vec3, pole: math.Vec3) -> FabrikResult {
+    solve_fabrik_3d(mut joints, lengths, target, pole, 1e-3f32, 16u32)
+}
+
+priv fn budget_ribbon3d_step_and_mesh(
+    mut t: RibbonTrail3D,
+    pos: math.Vec3,
+    cam_pos: math.Vec3,
+    mut out_verts: [Vertex3D],
+    mut out_indices: [u32],
+) -> (u32, u32) {
+    let _ = t.push(pos, 0.4f32, fletch_core.GOLD)
+    t.update(0.016f32)
+    t.build_mesh_into(cam_pos, mut out_verts, mut out_indices)
+}
+
+priv fn budget_terrain_build_grid(
+    heights: [f32],
+    cols: u32,
+    rows: u32,
+    mut out_verts: [Vertex3D],
+    mut out_indices: [u32],
+) -> (u32, u32) {
+    terrain_build_grid_into(
+        heights, cols, rows, 1.0f32, math.Vec3.ZERO,
+        0u32, 0u32, cols - 1u32, rows - 1u32, fletch_core.WHITE,
+        mut out_verts, mut out_indices,
+    )
+}
+
+priv fn budget_trail2d_step_and_mesh(
+    mut t: fletch_2d.Trail2D,
+    pos: math.Vec2,
+    mut out_verts: [fletch_2d.Vertex2D],
+    mut out_indices: [u32],
+) -> (u32, u32) {
+    let _ = t.push(pos, 8.0f32, fletch_core.SKYBLUE)
+    t.update(0.016f32)
+    t.build_mesh_into(mut out_verts, mut out_indices)
+}
+
+priv fn build_glb_with_clearcoat_specular() -> Vec<u8> {
+    let bin: Vec<u8> = []
+    m7_f32_le(mut bin, -1.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32)
+    m7_f32_le(mut bin, 1.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32)
+    m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 1.0f32); m7_f32_le(mut bin, 0.0f32)
+    m7_u16_le(mut bin, 0u16); m7_u16_le(mut bin, 1u16); m7_u16_le(mut bin, 2u16)
+    while bin.len() % 4u64 != 0u64 { bin.push(0u8) }
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":${bin.len()}}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":6}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}],\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.9,0.5,0.3,1.0],\"metallicFactor\":0.1,\"roughnessFactor\":0.4},\"extensions\":{\"KHR_materials_clearcoat\":{\"clearcoatFactor\":0.75,\"clearcoatRoughnessFactor\":0.12},\"KHR_materials_specular\":{\"specularFactor\":1.35}}}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1,\"material\":0}]}],\"nodes\":[{\"mesh\":0}],\"scenes\":[{\"nodes\":[0]}],\"scene\":0}"
+    let jb = std.bytes.of_str(json)
+    let jpad = (4u64 - (jb.len() % 4u64)) % 4u64
+    let jchunk_len = jb.len() + jpad
+    let total = 12u64 + 8u64 + jchunk_len + 8u64 + bin.len()
+    let out: Vec<u8> = []
+    m7_u32_le(mut out, 0x46546C67u32); m7_u32_le(mut out, 2u32); m7_u32_le(mut out, total.to_u32())
+    m7_u32_le(mut out, jchunk_len.to_u32()); m7_u32_le(mut out, 0x4E4F534Au32)
+    for i in 0..jb.len() { out.push(jb[i]) }
+    for _k in 0..jpad { out.push(0x20u8) }
+    m7_u32_le(mut out, bin.len().to_u32()); m7_u32_le(mut out, 0x004E4942u32)
+    for i in 0..bin.len() { out.push(bin[i]) }
+    out
+}
+
+priv fn build_minimal_skinned_glb_fixture() -> Vec<u8> {
+    let bin: Vec<u8> = []
+    // acc 0: POSITION (3 x VEC3)
+    let p_off = bin.len()
+    m7_f32_le(mut bin, -0.2f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32)
+    m7_f32_le(mut bin,  0.2f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32)
+    m7_f32_le(mut bin,  0.0f32); m7_f32_le(mut bin, 2.0f32); m7_f32_le(mut bin, 0.0f32)
+    let p_len = bin.len() - p_off
+    // acc 1: NORMAL (3 x VEC3)
+    let n_off = bin.len()
+    m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 1.0f32)
+    m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 1.0f32)
+    m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 1.0f32)
+    let n_len = bin.len() - n_off
+    // acc 2: JOINTS_0 (3 x VEC4 UNSIGNED_BYTE)
+    let j_off = bin.len()
+    bin.push(0u8); bin.push(0u8); bin.push(0u8); bin.push(0u8)
+    bin.push(0u8); bin.push(0u8); bin.push(0u8); bin.push(0u8)
+    bin.push(1u8); bin.push(0u8); bin.push(0u8); bin.push(0u8)
+    let j_len = bin.len() - j_off
+    // acc 3: WEIGHTS_0 (3 x VEC4 FLOAT)
+    let w_off = bin.len()
+    m7_f32_le(mut bin, 1.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32)
+    m7_f32_le(mut bin, 1.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32)
+    m7_f32_le(mut bin, 1.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32)
+    let w_len = bin.len() - w_off
+    // acc 4: indices (3 x SCALAR UNSIGNED_SHORT)
+    let i_off = bin.len()
+    m7_u16_le(mut bin, 0u16); m7_u16_le(mut bin, 1u16); m7_u16_le(mut bin, 2u16)
+    let i_len = bin.len() - i_off
+    while (bin.len() & 3u64) != 0u64 { bin.push(0u8) }
+    // acc 5: inverseBindMatrices (2 x MAT4 FLOAT) — identity, then translate(0, -1, 0)
+    let ibm_off = bin.len()
+    let ibm0: [f32; 16] = [1.0f32, 0.0f32, 0.0f32, 0.0f32,  0.0f32, 1.0f32, 0.0f32, 0.0f32,  0.0f32, 0.0f32, 1.0f32, 0.0f32,  0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let ibm1: [f32; 16] = [1.0f32, 0.0f32, 0.0f32, 0.0f32,  0.0f32, 1.0f32, 0.0f32, 0.0f32,  0.0f32, 0.0f32, 1.0f32, 0.0f32,  0.0f32, -1.0f32, 0.0f32, 1.0f32]
+    for k in 0..16u64 { m7_f32_le(mut bin, ibm0[k]) }
+    for k in 0..16u64 { m7_f32_le(mut bin, ibm1[k]) }
+    let ibm_len = bin.len() - ibm_off
+    // acc 6: animation keyframe times (2 x SCALAR FLOAT)
+    let kt_off = bin.len()
+    m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.5f32)
+    let kt_len = bin.len() - kt_off
+    // acc 7: animation node 1 rotations (2 x VEC4 FLOAT) — identity -> +90 deg Z
+    let kr_off = bin.len()
+    m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 1.0f32)
+    m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.70710678f32); m7_f32_le(mut bin, 0.70710678f32)
+    let kr_len = bin.len() - kr_off
+    while (bin.len() & 3u64) != 0u64 { bin.push(0u8) }
+
+    let js = "{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"translation\":[0,0,0],\"children\":[1]},{\"translation\":[0,1,0]},{\"mesh\":0,\"skin\":0}],\"skins\":[{\"joints\":[0,1],\"inverseBindMatrices\":5}],\"animations\":[{\"name\":\"bend\",\"samplers\":[{\"input\":6,\"output\":7,\"interpolation\":\"LINEAR\"}],\"channels\":[{\"sampler\":0,\"target\":{\"node\":1,\"path\":\"rotation\"}}]}],\"buffers\":[{\"byteLength\":${bin.len()}}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":${p_off},\"byteLength\":${p_len}},{\"buffer\":0,\"byteOffset\":${n_off},\"byteLength\":${n_len}},{\"buffer\":0,\"byteOffset\":${j_off},\"byteLength\":${j_len}},{\"buffer\":0,\"byteOffset\":${w_off},\"byteLength\":${w_len}},{\"buffer\":0,\"byteOffset\":${i_off},\"byteLength\":${i_len}},{\"buffer\":0,\"byteOffset\":${ibm_off},\"byteLength\":${ibm_len}},{\"buffer\":0,\"byteOffset\":${kt_off},\"byteLength\":${kt_len}},{\"buffer\":0,\"byteOffset\":${kr_off},\"byteLength\":${kr_len}}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":2,\"componentType\":5121,\"count\":3,\"type\":\"VEC4\"},{\"bufferView\":3,\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"},{\"bufferView\":4,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"},{\"bufferView\":5,\"componentType\":5126,\"count\":2,\"type\":\"MAT4\"},{\"bufferView\":6,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\"},{\"bufferView\":7,\"componentType\":5126,\"count\":2,\"type\":\"VEC4\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"JOINTS_0\":2,\"WEIGHTS_0\":3},\"indices\":4}]}]}"
+    let jb: Vec<u8> = []
+    for i in 0..js.len() { jb.push(js.byte(i)) }
+    while (jb.len() & 3u64) != 0u64 { jb.push(32u8) }
+    let total = 12u64 + 8u64 + jb.len() + 8u64 + bin.len()
+    let out: Vec<u8> = []
+    m7_u32_le(mut out, 0x46546C67u32); m7_u32_le(mut out, 2u32); m7_u32_le(mut out, total.to_u32())
+    m7_u32_le(mut out, jb.len().to_u32()); m7_u32_le(mut out, 0x4E4F534Au32)
+    for i in 0..jb.len() { out.push(jb[i]) }
+    m7_u32_le(mut out, bin.len().to_u32()); m7_u32_le(mut out, 0x004E4942u32)
+    for i in 0..bin.len() { out.push(bin[i]) }
+    out
+}
+
+priv fn bvh_raycast_zero_alloc_wrapper(bvh: view Bvh3D, ray: math.Ray) -> bool {
+    bvh.raycast(ray, 50.0f32).hit
+}
+
+priv fn call_meshopt_plane_zero_alloc(deltas: [u8], prev: u8, mut dst: [u8]) -> u8 {
+    meshopt_reconstruct_vertex_plane(deltas, deltas.len(), 12u64, 4u64, prev, mut dst)
+}
+
+priv fn check_welded_watertight(mesh: view Mesh3D) -> bool {
+    let v_len = mesh.vertices.len()
+    let tris = mesh.indices.len() / 3u64
+    if v_len == 0u64 || tris == 0u64 { return false }
+    let vert_pos: Vec<u32> = Vec.filled(v_len, 0u32)
+    let coords: Vec<math.Vec3> = Vec.with_capacity(v_len)
+    for i in 0..v_len {
+        let p = mesh.vertices[i].pos
+        let found = false
+        let fid = 0u32
+        for j in 0..coords.len() {
+            if p.sub(coords[j]).length_sq() < 1e-8f32 {
+                found = true
+                fid = j.to_u32()
+                break
+            }
+        }
+        if !found {
+            fid = coords.len().to_u32()
+            coords.push(p)
+        }
+        vert_pos[i] = fid
+    }
+    let edges: Vec<u64> = Vec.with_capacity(tris * 3u64)
+    for t in 0..tris {
+        let b = t * 3u64
+        let p0 = vert_pos[mesh.indices[b].to_u64()]
+        let p1 = vert_pos[mesh.indices[b + 1u64].to_u64()]
+        let p2 = vert_pos[mesh.indices[b + 2u64].to_u64()]
+        let pairs: [(u32, u32); 3] = [(p0, p1), (p1, p2), (p2, p0)]
+        for k in 0..3u64 {
+            let a = pairs[k].0
+            let b2 = pairs[k].1
+            let lo = if a < b2 { a.to_u64() } else { b2.to_u64() }
+            let hi = if a < b2 { b2.to_u64() } else { a.to_u64() }
+            edges.push((lo << 32u64) | hi)
+        }
+    }
+    // Insertion/selection sort is fine for tiny test meshes (<= 3072 edges).
+    let n = edges.len()
+    let gap = n / 2u64
+    while gap > 0u64 {
+        for i in gap..n {
+            let key = edges[i]
+            let j = i
+            while j >= gap && edges[j - gap] > key {
+                edges[j] = edges[j - gap]
+                j = j - gap
+            }
+            edges[j] = key
+        }
+        gap = gap / 2u64
+    }
+    let ei = 0u64
+    while ei < n {
+        let k = edges[ei]
+        let run = 1u64
+        while ei + run < n && edges[ei + run] == k { run = run + 1u64 }
+        if run != 2u64 { return false }
+        ei = ei + run
+    }
+    true
+}
+
+priv fn eval_and_skin_zero_alloc(
+    skel: view Skeleton,
+    clip: view AnimationClip,
+    t: f32,
+    base_mesh: view Mesh3D,
+    skin: view SkinWeights,
+    mut lt: [math.Vec3],
+    mut lr: [math.Quat],
+    mut ls: [math.Vec3],
+    mut lm: [math.Mat4],
+    mut wm: [math.Mat4],
+    mut sm: [math.Mat4],
+    mut dst: [Vertex3D],
+) {
+    evaluate_skeleton_pose(skel, .Some(clip), t, false, mut lt, mut lr, mut ls, mut lm, mut wm, mut sm)
+    skin_mesh_into(base_mesh, skin, sm, mut dst)
+}
+
+priv fn m57_pbr_ggx_fog_zero_alloc(
+    positions: [math.Vec3],
+    normals: [math.Vec3],
+    albedos: [fletch_core.Rgba],
+    cam_pos: math.Vec3,
+    light_dir: math.Vec3,
+    light_rgb: math.Vec3,
+    mat: Material3D,
+    ext: Material3DExt,
+    fog: Fog3D,
+    mut out_rgb: [f32],
+) -> u64 {
+    eval_pbr_ggx_fog_batch(positions, normals, albedos, cam_pos, light_dir, light_rgb, mat, ext, fog, mut out_rgb)
+}
+
+priv fn make_open_grid_mesh(cols: u32, rows: u32, size: f32) -> Mesh3D {
+    let w = cols + 1u32
+    let h = rows + 1u32
+    let verts: Vec<Vertex3D> = Vec.with_capacity(w.to_u64() * h.to_u64())
+    let idxs: Vec<u32> = Vec.with_capacity(cols.to_u64() * rows.to_u64() * 6u64)
+    let half = size * 0.5f32
+    for rz in 0..h {
+        let vz = rz.to_f32() / rows.to_f32()
+        for cx in 0..w {
+            let ux = cx.to_f32() / cols.to_f32()
+            let px = -half + ux * size
+            let pz = -half + vz * size
+            verts.push(Vertex3D.new(math.Vec3.new(px, 0.0f32, pz), math.Vec3.Y, math.Vec2.new(ux, vz), fletch_core.WHITE))
+        }
+    }
+    for rz in 0..rows {
+        for cx in 0..cols {
+            let a = rz * w + cx
+            let b = a + 1u32
+            let c = (rz + 1u32) * w + cx
+            let d = c + 1u32
+            idxs.push(a); idxs.push(c); idxs.push(b)
+            idxs.push(b); idxs.push(c); idxs.push(d)
+        }
+    }
+    Mesh3D { vertices: verts, indices: idxs }
+}
+
+priv fn push_test_f32_le(mut out: Vec<u8>, v: f32) {
+    push_test_u32_le(mut out, v.to_bits())
+}
+
+priv fn push_test_str(mut out: Vec<u8>, s: str) {
+    for i in 0..s.len() {
+        out.push(std.text.byte(s, i))
+    }
+}
+
+priv fn push_test_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn scatter_zero_alloc(t: view TerrainField, config: view PropScatterConfig, mut out: [Instance3D]) -> u32 {
+    gen_prop_scatter(t, config, mut out)
+}
+
+priv fn m7_f32_le(mut out: Vec<u8>, v: f32) {
+    m7_u32_le(mut out, std.f32.to_bits(v))
+}
+
+priv fn m7_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn m7_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
