@@ -5,7 +5,7 @@ section: Start
 order: 2
 ---
 
-Starting in **`v0.1.0-beta.12`**, Fletch splits its former monolithic `pkg/fletch` (`122,700` LOC / `2,852` `pub` symbols) into an **acyclic 8-package pure-Blood DAG** alongside 6 thin platform backends. Every pure package declares `caps: []`, `test_caps: []`, zero FFI, zero cross-namespace declarations, and zero `needs { std.* }` dependencies.
+Starting in **`v0.1.0-beta.12`**, Fletch splits its former monolithic `pkg/fletch` (`122,700` total LOC incl. tests / `2,852` `pub` symbols) into an **acyclic 8-package pure-Blood DAG** alongside 6 thin platform backends. Every pure package declares `caps: []`, `test_caps: []`, zero FFI, zero cross-namespace declarations, and zero `needs { std.* }` dependencies.
 
 ## 8-Package Pure-Blood DAG
 
