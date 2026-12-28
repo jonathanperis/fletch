@@ -36,6 +36,74 @@ async function instantiateDemoWasm(wasmUrl) {
   return e;
 }
 
+function createDemoAudioHost(e, mixFn, getStatePtr, onAudioStop, { withSlice = false } = {}) {
+  let audioCtx = null;
+  const pcmScratch = makePcmScratch(e);
+  let closed = false;
+  const mix = (frames = 4096, sampleRate = 48000) =>
+    closed ? null : pcmScratch.mix(mixFn, getStatePtr(), sampleRate, frames * 2);
+  const ensureCtx = (sr) => {
+    if (!audioCtx) audioCtx = new AudioContext({ sampleRate: sr });
+    return audioCtx;
+  };
+  const playSlice = (frames = 24000, sampleRate = 48000) => {
+    if (closed) return;
+    const ctx = ensureCtx(sampleRate);
+    const pcm = mix(frames, sampleRate);
+    if (!pcm) return;
+    const buf = ctx.createBuffer(2, frames, sampleRate);
+    const l = buf.getChannelData(0), r = buf.getChannelData(1);
+    for (let i = 0; i < frames; i++) { l[i] = pcm[i * 2]; r[i] = pcm[i * 2 + 1]; }
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(ctx.destination);
+    src.start();
+  };
+  const streamer = createAudioStreamer(
+    ensureCtx,
+    (frames, sr) => mix(frames, sr),
+    withSlice ? (sr) => playSlice(24000, sr) : () => {},
+    onAudioStop,
+  );
+  return {
+    streamer,
+    playSlice,
+    dispose() {
+      if (closed) return;
+      closed = true;
+      streamer.stop(true);
+      pcmScratch.free();
+      if (audioCtx) {
+        try { Promise.resolve(audioCtx.close()).catch(() => {}); } catch {}
+        audioCtx = null;
+      }
+    },
+  };
+}
+
+function runDemoLoop(stepOnce, dispose, initialTs) {
+  let rafId = 0;
+  let stopped = false;
+  const tick = (ts) => {
+    if (stopped) return;
+    stepOnce(ts);
+    if (stopped) return;
+    rafId = requestAnimationFrame(tick);
+  };
+  try {
+    tick(initialTs);
+  } catch (err) {
+    stopped = true;
+    cancelAnimationFrame(rafId);
+    dispose();
+    throw err;
+  }
+  return () => {
+    stopped = true;
+    cancelAnimationFrame(rafId);
+  };
+}
+
 function makePcmScratch(e) {
   let ptr = 0;
   let capBytes = 0;
@@ -137,9 +205,14 @@ export async function mountNebulaWeb({
   canvas.height = height;
   const s = allocNebulaScratch(e);
   let backend = null;
+  let texWarm = false;
   try {
     e.nebula_web_init(42, s.state.p);
-    backend = await createM15WebRenderer({ canvas, width, height, preferredBackend });
+    backend = await createM15WebRenderer({
+      canvas, width, height, preferredBackend,
+      onContextRestored: () => { texWarm = false; },
+      onFallback: () => { texWarm = false; },
+    });
   } catch (err) {
     freeNebulaScratch(e, s);
     throw err;
@@ -147,7 +220,6 @@ export async function mountNebulaWeb({
 
   let keyMask = 0;
   let pressedMask = 0;
-  let texWarm = false;
   let smoothWasmMs = 0;
   let nebExtraFlags = 0;
   const keyBit = (code) => {
@@ -221,11 +293,9 @@ export async function mountNebulaWeb({
   canvas.addEventListener("touchcancel", onTouchCancel);
 
   let lastTs = performance.now();
-  let rafId = 0;
-  let audioCtx = null;
   let getInputViews = null;
   let disposed = false;
-  const pcmScratch = makePcmScratch(e);
+  const audioHost = createDemoAudioHost(e, e.nebula_web_mix_audio, () => s.state.p, onAudioStop, { withSlice: true });
 
   function stepFrame(ts) {
     if (disposed) return;
@@ -265,43 +335,14 @@ export async function mountNebulaWeb({
         if (onFrame) onFrame({ ...out.d, wasmMs: smoothWasmMs });
       }
     }
-    if (disposed) return;
-    rafId = requestAnimationFrame(stepFrame);
   }
 
-  function mixMusicInterleaved(frames = 4096, sampleRate = 48000) {
-    return disposed ? null : pcmScratch.mix(e.nebula_web_mix_audio, s.state.p, sampleRate, frames * 2);
-  }
-
-  function playMusicSlice(frames = 24000, sampleRate = 48000) {
-    if (disposed) return;
-    if (!audioCtx) audioCtx = new AudioContext({ sampleRate });
-    const pcm = mixMusicInterleaved(frames, sampleRate);
-    if (!pcm) return;
-    const buf = audioCtx.createBuffer(2, frames, sampleRate);
-    const l = buf.getChannelData(0), r = buf.getChannelData(1);
-    for (let i = 0; i < frames; i++) { l[i] = pcm[i * 2]; r[i] = pcm[i * 2 + 1]; }
-    const src = audioCtx.createBufferSource();
-    src.buffer = buf;
-    src.connect(audioCtx.destination);
-    src.start();
-  }
-
-  const audioStreamer = createAudioStreamer(
-    (sr) => {
-      if (!audioCtx) audioCtx = new AudioContext({ sampleRate: sr });
-      return audioCtx;
-    },
-    (frames, sr) => mixMusicInterleaved(frames, sr),
-    (sr) => playMusicSlice(24000, sr),
-    onAudioStop,
-  );
-
+  let stopLoop = () => {};
   const dispose = () => {
     if (disposed) return;
     disposed = true;
-    cancelAnimationFrame(rafId);
-    audioStreamer.stop(true);
+    stopLoop();
+    audioHost.dispose();
     window.removeEventListener("keydown", onKeyDown);
     window.removeEventListener("keyup", onKeyUp);
     window.removeEventListener("blur", onBlur);
@@ -311,16 +352,9 @@ export async function mountNebulaWeb({
     canvas.removeEventListener("touchend", onTouchEnd);
     canvas.removeEventListener("touchcancel", onTouchCancel);
     backend.dispose();
-    pcmScratch.free();
     freeNebulaScratch(e, s);
-    if (audioCtx) { try { Promise.resolve(audioCtx.close()).catch(() => {}); } catch {} audioCtx = null; }
   };
-  try {
-    stepFrame(lastTs);
-  } catch (err) {
-    dispose();
-    throw err;
-  }
+  stopLoop = runDemoLoop(stepFrame, dispose, lastTs);
   const sendAction = (action) => {
     if (action === "cam") pressedMask |= 32;
     else if (action === "dsp") pressedMask |= 64;
@@ -330,11 +364,11 @@ export async function mountNebulaWeb({
   };
   return {
     backend: backend.name,
-    playMusicSlice,
+    playMusicSlice: audioHost.playSlice,
     sendAction,
-    startAudioStream: (sr = 48000) => audioStreamer.start(sr),
-    stopAudioStream: () => audioStreamer.stop(),
-    isAudioStreaming: () => audioStreamer.isStreaming(),
+    startAudioStream: (sr = 48000) => audioHost.streamer.start(sr),
+    stopAudioStream: () => audioHost.streamer.stop(),
+    isAudioStreaming: () => audioHost.streamer.isStreaming(),
     dispose,
   };
 }
@@ -400,9 +434,14 @@ export async function mountTerraWeb({
   canvas.height = height;
   const s = allocTerraScratch(e);
   let backend = null;
+  let texWarm = false;
   try {
     e.terra_web_init(42, s.state.p);
-    backend = await createM15WebRenderer({ canvas, width, height, preferredBackend });
+    backend = await createM15WebRenderer({
+      canvas, width, height, preferredBackend,
+      onContextRestored: () => { texWarm = false; },
+      onFallback: () => { texWarm = false; },
+    });
   } catch (err) {
     freeNebulaScratch(e, s);
     throw err;
@@ -410,7 +449,6 @@ export async function mountTerraWeb({
 
   let keyMask = 0;
   let pressedMask = 0;
-  let texWarm = false;
   let smoothWasmMs = 0;
   let terraInspector = 0;
   let terraShockwave = 0;
@@ -496,11 +534,9 @@ export async function mountTerraWeb({
   canvas.addEventListener("touchcancel", onTTouchCancel);
 
   let lastTs = performance.now();
-  let rafId = 0;
-  let audioCtx = null;
   let getInputViews = null;
   let disposed = false;
-  const pcmScratch = makePcmScratch(e);
+  const audioHost = createDemoAudioHost(e, e.terra_web_mix_audio, () => s.state.p, onAudioStop, { withSlice: true });
 
   function stepFrame(ts) {
     if (disposed) return;
@@ -555,43 +591,14 @@ export async function mountTerraWeb({
         if (onFrame) onFrame({ ...out.d, wasmMs: smoothWasmMs });
       }
     }
-    if (disposed) return;
-    rafId = requestAnimationFrame(stepFrame);
   }
 
-  function mixTerraInterleaved(frames = 4096, sampleRate = 48000) {
-    return disposed ? null : pcmScratch.mix(e.terra_web_mix_audio, s.state.p, sampleRate, frames * 2);
-  }
-
-  function playTerraSlice(frames = 24000, sampleRate = 48000) {
-    if (disposed) return;
-    if (!audioCtx) audioCtx = new AudioContext({ sampleRate });
-    const pcm = mixTerraInterleaved(frames, sampleRate);
-    if (!pcm) return;
-    const buf = audioCtx.createBuffer(2, frames, sampleRate);
-    const l = buf.getChannelData(0), r = buf.getChannelData(1);
-    for (let i = 0; i < frames; i++) { l[i] = pcm[i * 2]; r[i] = pcm[i * 2 + 1]; }
-    const src = audioCtx.createBufferSource();
-    src.buffer = buf;
-    src.connect(audioCtx.destination);
-    src.start();
-  }
-
-  const audioStreamer = createAudioStreamer(
-    (sr) => {
-      if (!audioCtx) audioCtx = new AudioContext({ sampleRate: sr });
-      return audioCtx;
-    },
-    (frames, sr) => mixTerraInterleaved(frames, sr),
-    (sr) => playTerraSlice(24000, sr),
-    onAudioStop,
-  );
-
+  let stopLoop = () => {};
   const dispose = () => {
     if (disposed) return;
     disposed = true;
-    cancelAnimationFrame(rafId);
-    audioStreamer.stop(true);
+    stopLoop();
+    audioHost.dispose();
     window.removeEventListener("keydown", onKeyDown);
     window.removeEventListener("keyup", onKeyUp);
     window.removeEventListener("blur", onBlur);
@@ -605,16 +612,9 @@ export async function mountTerraWeb({
     canvas.removeEventListener("touchend", onTTouchEnd);
     canvas.removeEventListener("touchcancel", onTTouchCancel);
     backend.dispose();
-    pcmScratch.free();
     freeNebulaScratch(e, s);
-    if (audioCtx) { try { Promise.resolve(audioCtx.close()).catch(() => {}); } catch {} audioCtx = null; }
   };
-  try {
-    stepFrame(lastTs);
-  } catch (err) {
-    dispose();
-    throw err;
-  }
+  stopLoop = runDemoLoop(stepFrame, dispose, lastTs);
   const sendAction = (action) => {
     if (action === "cam") { pressedMask |= 64; terraZoom = 0; }
     else if (action === "shadows") pressedMask |= 128;
@@ -624,11 +624,11 @@ export async function mountTerraWeb({
   };
   return {
     backend: backend.name,
-    playMusicSlice: playTerraSlice,
+    playMusicSlice: audioHost.playSlice,
     sendAction,
-    startAudioStream: (sr = 48000) => audioStreamer.start(sr),
-    stopAudioStream: () => audioStreamer.stop(),
-    isAudioStreaming: () => audioStreamer.isStreaming(),
+    startAudioStream: (sr = 48000) => audioHost.streamer.start(sr),
+    stopAudioStream: () => audioHost.streamer.stop(),
+    isAudioStreaming: () => audioHost.streamer.isStreaming(),
     dispose,
   };
 }
@@ -669,16 +669,20 @@ export async function mountCollisionArenaWeb({
   canvas.height = height;
   const s = allocArenaScratch(e);
   let backend = null;
+  let texWarm = false;
   try {
     e.arena_web_init(42, s.state.p);
-    backend = await createM15WebRenderer({ canvas, width, height, preferredBackend });
+    backend = await createM15WebRenderer({
+      canvas, width, height, preferredBackend,
+      onContextRestored: () => { texWarm = false; },
+      onFallback: () => { texWarm = false; },
+    });
   } catch (err) {
     freeNebulaScratch(e, s);
     throw err;
   }
 
   let pressedMask = 0;
-  let texWarm = false;
   let smoothWasmMs = 0;
   let orbitYaw = 0.48;
   let orbitPitch = 0.20;
@@ -714,11 +718,9 @@ export async function mountCollisionArenaWeb({
   canvas.addEventListener("wheel", onWheel, { passive: false });
 
   let lastTs = performance.now();
-  let rafId = 0;
-  let audioCtx = null;
   let getInputViews = null;
   let disposed = false;
-  const pcmScratch = makePcmScratch(e);
+  const audioHost = createDemoAudioHost(e, e.arena_web_mix_audio, () => s.state.p, onAudioStop);
 
   function stepFrame(ts) {
     if (disposed) return;
@@ -753,26 +755,14 @@ export async function mountCollisionArenaWeb({
         if (onFrame) onFrame({ ...out.d, wasmMs: smoothWasmMs });
       }
     }
-    if (disposed) return;
-    rafId = requestAnimationFrame(stepFrame);
   }
 
-  function mixArenaAudio(frames = 4096, sampleRate = 48000) {
-    return disposed ? null : pcmScratch.mix(e.arena_web_mix_audio, s.state.p, sampleRate, frames * 2);
-  }
-
-  const audioStreamer = createAudioStreamer(
-    (sr) => { if (!audioCtx) audioCtx = new AudioContext({ sampleRate: sr }); return audioCtx; },
-    (frames, sr) => mixArenaAudio(frames, sr),
-    () => {},
-    onAudioStop,
-  );
-
+  let stopLoop = () => {};
   const dispose = () => {
     if (disposed) return;
     disposed = true;
-    cancelAnimationFrame(rafId);
-    audioStreamer.stop(true);
+    stopLoop();
+    audioHost.dispose();
     window.removeEventListener("keydown", onKeyDown);
     document.removeEventListener("visibilitychange", onVis);
     canvas.removeEventListener("pointerdown", onDown);
@@ -780,17 +770,10 @@ export async function mountCollisionArenaWeb({
     window.removeEventListener("pointerup", onUp);
     canvas.removeEventListener("wheel", onWheel);
     backend.dispose();
-    pcmScratch.free();
     freeNebulaScratch(e, s);
-    if (audioCtx) { try { Promise.resolve(audioCtx.close()).catch(() => {}); } catch {} audioCtx = null; }
   };
 
-  try {
-    stepFrame(lastTs);
-  } catch (err) {
-    dispose();
-    throw err;
-  }
+  stopLoop = runDemoLoop(stepFrame, dispose, lastTs);
 
   const sendAction = (action) => {
     switch (action) {
@@ -838,6 +821,7 @@ export async function mountShowcaseWeb({
     extras.push(b);
     return b;
   };
+  let texWarm = false;
   let ext3, cdesc, cdraw, csrc, c2desc, c2draw, c2src, v3t, tmd, tmt, tc;
   let backend = null;
   try {
@@ -845,7 +829,11 @@ export async function mountShowcaseWeb({
     cdesc = must(16 * 40); cdraw = must(32 * 1552); csrc = must(262144);
     c2desc = must(8 * 32); c2draw = must(8 * 352); c2src = must(65536);
     v3t = must(lim.maxV3 * 16); tmd = must(8 * 16); tmt = must(lim.maxV3 * 16); tc = must(16);
-    backend = await createM15WebRenderer({ canvas, width, height, preferredBackend });
+    backend = await createM15WebRenderer({
+      canvas, width, height, preferredBackend,
+      onContextRestored: () => { texWarm = false; },
+      onFallback: () => { texWarm = false; },
+    });
   } catch (err) {
     for (const b of extras) e.blood_free(b.p, b.n);
     freeM15Scratch(e, s);
@@ -862,9 +850,7 @@ export async function mountShowcaseWeb({
   let lastY = 0;
   let simTime = 0;
   let lastTs = performance.now();
-  let rafId = 0;
   let disposed = false;
-  let texWarm = false;
   let lastEnvMode = -1;
   let smoothWasmMs = 0;
 
@@ -937,14 +923,13 @@ export async function mountShowcaseWeb({
         if (onFrame) onFrame({ ...out.d, wasmMs: smoothWasmMs });
       }
     }
-    if (disposed) return;
-    rafId = requestAnimationFrame(stepFrame);
   }
 
+  let stopLoop = () => {};
   const dispose = () => {
     if (disposed) return;
     disposed = true;
-    cancelAnimationFrame(rafId);
+    stopLoop();
     window.removeEventListener("keydown", onKeyDown);
     document.removeEventListener("visibilitychange", onVis);
     canvas.removeEventListener("pointerdown", onDown);
@@ -955,12 +940,7 @@ export async function mountShowcaseWeb({
     for (const b of extras) e.blood_free(b.p, b.n);
     freeM15Scratch(e, s);
   };
-  try {
-    stepFrame(lastTs);
-  } catch (err) {
-    dispose();
-    throw err;
-  }
+  stopLoop = runDemoLoop(stepFrame, dispose, lastTs);
   const sendAction = (action) => {
     if (action === "lighting") { flags ^= 1; texWarm = false; }
     else if (action === "colliders") flags ^= 2;
@@ -992,6 +972,7 @@ export async function mountLanternHollowWeb({
     extras.push(b);
     return b;
   };
+  let texWarm = false;
   let state, input, c2desc, c2draw, c2src;
   let backend = null;
   try {
@@ -1002,7 +983,11 @@ export async function mountLanternHollowWeb({
     c2draw = must(32 * 352);
     c2src = must(131072);
     e.lantern_web_init(42, state.p);
-    backend = await createM15WebRenderer({ canvas, width, height, preferredBackend });
+    backend = await createM15WebRenderer({
+      canvas, width, height, preferredBackend,
+      onContextRestored: () => { texWarm = false; },
+      onFallback: () => { texWarm = false; },
+    });
   } catch (err) {
     for (const b of extras) e.blood_free(b.p, b.bytes);
     freeM15Scratch(e, s);
@@ -1011,14 +996,11 @@ export async function mountLanternHollowWeb({
 
   let heldMask = 0;
   let pressedMask = 0;
-  let texWarm = false;
   let smoothWasmMs = 0;
   let lastTs = performance.now();
-  let rafId = 0;
-  let audioCtx = null;
   let getInputViews = null;
   let disposed = false;
-  const pcmScratch = makePcmScratch(e);
+  const audioHost = createDemoAudioHost(e, e.lantern_web_mix_audio, () => state.p, onAudioStop);
 
   const keyBit = (code) => {
     switch (code) {
@@ -1092,43 +1074,24 @@ export async function mountLanternHollowWeb({
         if (onFrame) onFrame({ ...out.d, wasmMs: smoothWasmMs });
       }
     }
-    if (disposed) return;
-    rafId = requestAnimationFrame(stepFrame);
   }
 
-  function mixLanternAudio(frames = 4096, sampleRate = 48000) {
-    return disposed ? null : pcmScratch.mix(e.lantern_web_mix_audio, state.p, sampleRate, frames * 2);
-  }
-
-  const audioStreamer = createAudioStreamer(
-    (sr) => { if (!audioCtx) audioCtx = new AudioContext({ sampleRate: sr }); return audioCtx; },
-    (frames, sr) => mixLanternAudio(frames, sr),
-    () => {},
-    onAudioStop,
-  );
-
+  let stopLoop = () => {};
   const dispose = () => {
     if (disposed) return;
     disposed = true;
-    cancelAnimationFrame(rafId);
-    audioStreamer.stop(true);
+    stopLoop();
+    audioHost.dispose();
     window.removeEventListener("keydown", onKeyDown);
     window.removeEventListener("keyup", onKeyUp);
     document.removeEventListener("visibilitychange", onVis);
     canvas.removeEventListener("pointerdown", onDown);
     backend.dispose();
-    pcmScratch.free();
     for (const b of extras) e.blood_free(b.p, b.bytes);
     freeM15Scratch(e, s);
-    if (audioCtx) { try { Promise.resolve(audioCtx.close()).catch(() => {}); } catch {} audioCtx = null; }
   };
 
-  try {
-    stepFrame(lastTs);
-  } catch (err) {
-    dispose();
-    throw err;
-  }
+  stopLoop = runDemoLoop(stepFrame, dispose, lastTs);
 
   const sendAction = (action) => {
     switch (action) {
@@ -1142,9 +1105,9 @@ export async function mountLanternHollowWeb({
   return {
     backend: backend.name,
     sendAction,
-    startAudioStream: (sr = 48000) => audioStreamer.start(sr),
-    stopAudioStream: () => audioStreamer.stop(),
-    isAudioStreaming: () => audioStreamer.isStreaming(),
+    startAudioStream: (sr = 48000) => audioHost.streamer.start(sr),
+    stopAudioStream: () => audioHost.streamer.stop(),
+    isAudioStreaming: () => audioHost.streamer.isStreaming(),
     dispose,
   };
 }

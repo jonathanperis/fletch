@@ -34,6 +34,7 @@ typedef struct FletchVkSlab {
     FletchVkSlabRange *free_list;
     size_t free_len;
     size_t free_cap;
+    size_t live_allocs;
 } FletchVkSlab;
 
 typedef struct FletchVkRetiredBuf {
@@ -1764,17 +1765,23 @@ static int vk_slab_alloc(
             VkDeviceSize end_req = off + req.size;
             VkDeviceSize r_end = r.off + r.size;
             if (end_req < off || end_req > r_end) continue;
+            // Reserve free_list capacity ahead of time so vk_free_alloc cannot OOM and leak a range.
+            size_t need_cap = sl->free_len + sl->live_allocs + 2u;
+            if (sl->free_cap < need_cap) {
+                size_t nc = sl->free_cap == 0u ? 16u : sl->free_cap;
+                while (nc < need_cap) {
+                    if (nc > SIZE_MAX / 2u) { nc = need_cap; break; }
+                    nc *= 2u;
+                }
+                FletchVkSlabRange *nf = realloc(sl->free_list, nc * sizeof(FletchVkSlabRange));
+                if (nf == NULL) continue;
+                sl->free_list = nf;
+                sl->free_cap = nc;
+            }
             VkDeviceSize head = off - r.off;
             VkDeviceSize tail = r_end - end_req;
             // Carve out [off, end_req) and keep any aligned head/tail remainder in the free list.
             if (head > 0u && tail > 0u) {
-                if (sl->free_len == sl->free_cap) {
-                    size_t nc = sl->free_cap == 0u ? 16u : sl->free_cap * 2u;
-                    FletchVkSlabRange *nf = realloc(sl->free_list, nc * sizeof(FletchVkSlabRange));
-                    if (nf == NULL) continue;
-                    sl->free_list = nf;
-                    sl->free_cap = nc;
-                }
                 sl->free_list[fi].size = head;
                 memmove(&sl->free_list[fi + 2u], &sl->free_list[fi + 1u], (sl->free_len - fi - 1u) * sizeof(FletchVkSlabRange));
                 sl->free_list[fi + 1u].off = end_req;
@@ -1789,6 +1796,7 @@ static int vk_slab_alloc(
                 memmove(&sl->free_list[fi], &sl->free_list[fi + 1u], (sl->free_len - fi - 1u) * sizeof(FletchVkSlabRange));
                 sl->free_len -= 1u;
             }
+            sl->live_allocs += 1u;
             out_alloc->mem = sl->mem;
             out_alloc->off = off;
             out_alloc->size = req.size;
@@ -1838,6 +1846,7 @@ static int vk_slab_alloc(
     sl->mapped = mapped;
     sl->free_list = fl;
     sl->free_cap = 16u;
+    sl->live_allocs = 1u;
     if (req.size < slab_sz) {
         sl->free_list[0].off = req.size;
         sl->free_list[0].size = slab_sz - req.size;
@@ -1862,6 +1871,7 @@ static void vk_free_alloc(FLETCH_VK_WIN *win, FletchVkAlloc alloc) {
     size_t si = (size_t)(alloc.slab_plus_one - 1u);
     if (si >= win->vk_slab_len || win->vk_slabs[si].mem != alloc.mem || alloc.size == 0u) return;
     FletchVkSlab *sl = &win->vk_slabs[si];
+    if (sl->live_allocs > 0u) sl->live_allocs -= 1u;
     size_t pos = 0u;
     while (pos < sl->free_len && sl->free_list[pos].off < alloc.off) pos += 1u;
     int merge_prev = (pos > 0u && sl->free_list[pos - 1u].off + sl->free_list[pos - 1u].size == alloc.off);

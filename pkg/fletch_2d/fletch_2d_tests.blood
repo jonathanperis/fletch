@@ -1595,3 +1595,30 @@ test "V-P0-20 exact _sf_<fi> builtin rewriting resists magic-float collision and
     assert parsed.fields[0u64].name == "gain" && parsed.fields[0u64].offset == 0u64
     assert parsed.fields[1u64].name == "tint" && parsed.fields[1u64].offset == 16u64
 }
+
+test "W3-04 strip_wgsl_comments separator, shader_cpu integer unary neg, and comment braces" {
+    assert strip_wgsl_comments("let/*c*/x = 1.0;") == "let x = 1.0;"
+
+    // Comment braces inside a helper must not truncate span matching during MSL rewriting.
+    let braced = "static float4 _sf_99(float2 uv) {\n  // }\n  /* { } */\n  return float4(uv, 0.0, 1.0);\n}\n"
+    let span = fn_def_span(braced, "_sf_99")
+    assert span is .Some(_)
+
+    // Unary minus on i32 preserves signed integer semantics in shader_cpu.
+    let src = "fn shade(uv: vec2f, px: vec2f) -> vec4f {\n  let n: i32 = -5;\n  let m: i32 = -n;\n  let k = (uv.x + px.x) * 0.0;\n  return vec4f(f32(m) * 0.1 + k, 0.0, 0.0, 1.0);\n}\n"
+    let sm = ShaderSlotMap.new()
+    let sid = sm.load_wgsl("w304_unary_neg", src)?
+    let .Some((empty_sc, empty_p)) = sm.schema_and_vals(sid) else { assert false; return }
+    let prog = parse_textured_wgsl(src)?
+    let fb = Framebuffer.new(2u32, 2u32)
+    let tm = TextureSlotMap.new()
+    let _ = eval_textured_wgsl_to_fb_depth_shadow_checked(
+        prog, empty_sc, empty_p, tm,
+        fletch_core.TextureId.NONE, fletch_core.TextureId.NONE,
+        [], 0u32, 0u32,
+        fletch_core.RectF.new(0.0f32, 0.0f32, 2.0f32, 2.0f32),
+        0.0f32, 1.0f32, math.Vec2.ZERO, 0.0f32, mut fb,
+    )
+    let px = fb.get_pixel(0u32, 0u32)
+    assert px.r >= 125u8 && px.r <= 130u8
+}
