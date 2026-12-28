@@ -94,6 +94,7 @@ pub struct SoftwareRenderer {
     pub has_ibl: bool = false
     pub env_map_tex: fletch_core.TextureId = fletch_core.TextureId.NONE
     pub blend_mode: fletch_core.BlendMode = .Alpha
+    pub stencil_mode: fletch_2d.StencilMode = .Off
     pub render_state_3d: fletch_core.RenderState3D = fletch_core.RenderState3D.default()
     pub render_state_3d_active: bool = false
     pub scissor: Option<fletch_core.Rect> = .None
@@ -450,6 +451,7 @@ priv fn SoftwareRenderer.render_custom_mesh_3d(
                 match prev {
                     .Some(mfb) => {
                         mfb.blend = r.blend_mode
+                        mfb.set_stencil_mode(r.stencil_mode)
                         mfb.render_state_3d = r.render_state_3d
                         mfb.render_state_3d_active = r.render_state_3d_active
                         mfb.scissor = match r.scissor {
@@ -467,6 +469,7 @@ priv fn SoftwareRenderer.render_custom_mesh_3d(
                 match prev {
                     .Some(rfb) => {
                         rfb.blend = r.blend_mode
+                        rfb.set_stencil_mode(r.stencil_mode)
                         rfb.render_state_3d = r.render_state_3d
                         rfb.render_state_3d_active = r.render_state_3d_active
                         rfb.scissor = r.scissor
@@ -481,6 +484,7 @@ priv fn SoftwareRenderer.render_custom_mesh_3d(
         }
     }
     r.fb.blend = r.blend_mode
+    r.fb.set_stencil_mode(r.stencil_mode)
     r.fb.render_state_3d = r.render_state_3d
     r.fb.render_state_3d_active = r.render_state_3d_active
     r.fb.scissor = r.scissor
@@ -815,6 +819,7 @@ pub fn SoftwareRenderer.flush_3d(mut r: SoftwareRenderer) {
                 match prev {
                     .Some(mfb) => {
                         mfb.blend = r.blend_mode
+                        mfb.set_stencil_mode(r.stencil_mode)
                         mfb.render_state_3d = r.render_state_3d
                         mfb.render_state_3d_active = r.render_state_3d_active
                         mfb.scissor = match r.scissor {
@@ -839,6 +844,7 @@ pub fn SoftwareRenderer.flush_3d(mut r: SoftwareRenderer) {
                 match prev {
                     .Some(rfb) => {
                         rfb.blend = r.blend_mode
+                        rfb.set_stencil_mode(r.stencil_mode)
                         rfb.render_state_3d = r.render_state_3d
                         rfb.render_state_3d_active = r.render_state_3d_active
                         rfb.scissor = r.scissor
@@ -861,6 +867,7 @@ pub fn SoftwareRenderer.flush_3d(mut r: SoftwareRenderer) {
         }
     }
     r.fb.blend = r.blend_mode
+    r.fb.set_stencil_mode(r.stencil_mode)
     r.fb.render_state_3d = r.render_state_3d
     r.fb.render_state_3d_active = r.render_state_3d_active
     r.fb.scissor = r.scissor
@@ -919,6 +926,7 @@ pub fn SoftwareRenderer.flush(mut r: SoftwareRenderer) {
                 match prev {
                     .Some(mfb) => {
                         mfb.blend = r.blend_mode
+                        mfb.set_stencil_mode(r.stencil_mode)
                         mfb.render_state_3d = r.render_state_3d
                         mfb.scissor = scale_scissor_2x(r.scissor)
                         // Scale 2D batch positions 2x temporarily via saved copy to prevent Inf/loss on huge coords.
@@ -943,6 +951,7 @@ pub fn SoftwareRenderer.flush(mut r: SoftwareRenderer) {
                 match prev {
                     .Some(rfb) => {
                         rfb.blend = r.blend_mode
+                        rfb.set_stencil_mode(r.stencil_mode)
                         rfb.render_state_3d = r.render_state_3d
                         rfb.scissor = r.scissor
                         rfb.rasterize_batch(r.batch, r.textures)
@@ -956,6 +965,7 @@ pub fn SoftwareRenderer.flush(mut r: SoftwareRenderer) {
         }
     }
     r.fb.blend = r.blend_mode
+    r.fb.set_stencil_mode(r.stencil_mode)
     r.fb.render_state_3d = r.render_state_3d
     r.fb.scissor = r.scissor
     r.fb.rasterize_batch(r.batch, r.textures)
@@ -1022,6 +1032,50 @@ pub fn SoftwareRenderer.end_blend_mode(mut r: SoftwareRenderer) {
     r.flush()
     r.flush_3d()
     r.blend_mode = .Alpha
+}
+
+/// Clears the active target's 2D stencil buffer to `val` after flushing pending 2D draws.
+pub fn SoftwareRenderer.clear_stencil_impl(mut r: SoftwareRenderer, val: u8) {
+    r.flush()
+    if r.target_stack.len() > 0u64 {
+        let rt = r.target_stack[r.target_stack.len() - 1u64]
+        if r.render_targets.is_valid(rt) {
+            let rt_i = rt.id.to_u64()
+            if r.render_targets.slots[rt_i].msaa_samples >= 2u32 {
+                let prev = std.mem.replace(mut r.render_targets.slots[rt_i].msaa_fb, .None)
+                match prev {
+                    .Some(mfb) => {
+                        mfb.clear_stencil(val)
+                        r.render_targets.slots[rt_i].msaa_fb = .Some(move mfb)
+                    }
+                    .None => {}
+                }
+            } else {
+                let prev = std.mem.replace(mut r.render_targets.slots[rt_i].fb, .None)
+                match prev {
+                    .Some(rfb) => {
+                        rfb.clear_stencil(val)
+                        r.render_targets.slots[rt_i].fb = .Some(move rfb)
+                    }
+                    .None => {}
+                }
+            }
+            return
+        }
+    }
+    r.fb.clear_stencil(val)
+}
+
+/// Updates the active 2D `StencilMode` after flushing pending 2D draws.
+pub fn SoftwareRenderer.set_stencil_mode_impl(mut r: SoftwareRenderer, mode: fletch_2d.StencilMode) {
+    if r.stencil_mode == mode { return }
+    r.flush()
+    r.stencil_mode = mode
+}
+
+/// Returns the currently active 2D `StencilMode`.
+pub fn SoftwareRenderer.stencil_mode_impl(r: SoftwareRenderer) -> fletch_2d.StencilMode {
+    r.stencil_mode
 }
 
 pub fn SoftwareRenderer.begin_scissor_mode(mut r: SoftwareRenderer, x: i32, y: i32, w: i32, h: i32) {
@@ -1365,6 +1419,7 @@ pub fn SoftwareRenderer.draw_shader_impl(
                 match prev {
                     .Some(rfb) => {
                         rfb.blend = r.blend_mode
+                        rfb.set_stencil_mode(r.stencil_mode)
                         rfb.render_state_3d = r.render_state_3d
                         rfb.scissor = r.scissor
                         composite_shader_pixels(mut rfb, rgba, w, h, dst)
@@ -1377,6 +1432,7 @@ pub fn SoftwareRenderer.draw_shader_impl(
         }
     }
     r.fb.blend = r.blend_mode
+    r.fb.set_stencil_mode(r.stencil_mode)
     r.fb.render_state_3d = r.render_state_3d
     r.fb.scissor = r.scissor
     composite_shader_pixels(mut r.fb, rgba, w, h, dst)
@@ -1412,6 +1468,7 @@ pub fn SoftwareRenderer.draw_postfx_depth_impl(
                 match prev {
                     .Some(rfb) => {
                         rfb.blend = r.blend_mode
+                        rfb.set_stencil_mode(r.stencil_mode)
                         rfb.render_state_3d = r.render_state_3d
                         rfb.scissor = r.scissor
                         fletch_2d.apply_postfx_cpu_depth(mut rfb, r.textures, color_tex, depth_tex, dst, pass, time)
@@ -1424,6 +1481,7 @@ pub fn SoftwareRenderer.draw_postfx_depth_impl(
         }
     }
     r.fb.blend = r.blend_mode
+    r.fb.set_stencil_mode(r.stencil_mode)
     r.fb.render_state_3d = r.render_state_3d
     r.fb.scissor = r.scissor
     fletch_2d.apply_postfx_cpu_depth(mut r.fb, r.textures, color_tex, depth_tex, dst, pass, time)
@@ -1488,6 +1546,7 @@ pub fn SoftwareRenderer.draw_shader_texture_depth_impl(
                 match prev {
                     .Some(rfb) => {
                         rfb.blend = r.blend_mode
+                        rfb.set_stencil_mode(r.stencil_mode)
                         rfb.render_state_3d = r.render_state_3d
                         rfb.scissor = r.scissor
                         fletch_2d.eval_textured_wgsl_to_fb_depth_shadow(r.tex_progs[pi].prog, schema, vals, r.textures, tex, depth_tex, r.shadow_map, sh_w, sh_h, dst, time, 1.0f32, ptr, seed, mut rfb)
@@ -1500,6 +1559,7 @@ pub fn SoftwareRenderer.draw_shader_texture_depth_impl(
         }
     }
     r.fb.blend = r.blend_mode
+    r.fb.set_stencil_mode(r.stencil_mode)
     r.fb.render_state_3d = r.render_state_3d
     r.fb.scissor = r.scissor
     fletch_2d.eval_textured_wgsl_to_fb_depth_shadow(r.tex_progs[pi].prog, schema, vals, r.textures, tex, depth_tex, r.shadow_map, sh_w, sh_h, dst, time, 1.0f32, ptr, seed, mut r.fb)
@@ -1534,6 +1594,7 @@ pub fn SoftwareRenderer.draw_shader_quads_impl(
                 match prev_m {
                     .Some(mfb) => {
                         mfb.blend = r.blend_mode
+                        mfb.set_stencil_mode(r.stencil_mode)
                         mfb.render_state_3d = r.render_state_3d
                         mfb.scissor = scale_scissor_2x(r.scissor)
                         for qi in 0..quads.len() {
@@ -1550,6 +1611,7 @@ pub fn SoftwareRenderer.draw_shader_quads_impl(
                 match prev {
                     .Some(rfb) => {
                         rfb.blend = r.blend_mode
+                        rfb.set_stencil_mode(r.stencil_mode)
                         rfb.render_state_3d = r.render_state_3d
                         rfb.scissor = r.scissor
                         for qi in 0..quads.len() {
@@ -1564,6 +1626,7 @@ pub fn SoftwareRenderer.draw_shader_quads_impl(
         }
     }
     r.fb.blend = r.blend_mode
+    r.fb.set_stencil_mode(r.stencil_mode)
     r.fb.render_state_3d = r.render_state_3d
     r.fb.scissor = r.scissor
     for qi in 0..quads.len() {
@@ -1870,6 +1933,15 @@ pub layer fletch.Headless.Software(width: u32, height: u32): fletch_2d.Draw, fle
     }
     fn end_blend_mode() {
         Shared.with_mutex(state) { mut r => r.end_blend_mode() }
+    }
+    fn clear_stencil(val: u8) {
+        Shared.with_mutex(state) { mut r => r.clear_stencil_impl(val) }
+    }
+    fn set_stencil_mode(mode: fletch_2d.StencilMode) {
+        Shared.with_mutex(state) { mut r => r.set_stencil_mode_impl(mode) }
+    }
+    fn stencil_mode() -> fletch_2d.StencilMode {
+        Shared.with_mutex(state) { r => r.stencil_mode_impl() }
     }
     fn begin_scissor_mode(x: i32, y: i32, w: i32, h: i32) {
         Shared.with_mutex(state) { mut r => r.begin_scissor_mode(x, y, w, h) }

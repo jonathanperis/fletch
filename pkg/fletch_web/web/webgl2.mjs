@@ -1147,7 +1147,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
     readM15D2Ex, readM15D3Ex, readM15ExtHdr, readM15PostFx, readM15RtDescs,
     readSceneHdr, spliceGlslSkinned, unpackClear, validTexDims,
   } = shared;
-  const gl = canvas.getContext("webgl2", { antialias: false, depth: true });
+  const gl = canvas.getContext("webgl2", { antialias: false, depth: true, stencil: true });
   if (!gl) return null;
   let curW = Math.max(1, Math.min(8192, Math.round(width || 1)));
   let curH = Math.max(1, Math.min(8192, Math.round(height || 1)));
@@ -1315,16 +1315,56 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
       gl.vertexAttribPointer(4 + i, 4, gl.FLOAT, false, 80, base + i * 16);
     }
   };
+  const decodeBlend2d = (flags) => ((flags >>> 3) & 3) | ((flags & 64) !== 0 ? 4 : 0);
   const setGlBlend = (idx) => {
     if (idx === 4) {
       gl.disable(gl.BLEND);
+      gl.blendEquationSeparate(gl.FUNC_ADD, gl.FUNC_ADD);
       return;
     }
     gl.enable(gl.BLEND);
+    if (idx === 6) {
+      gl.blendEquationSeparate(gl.FUNC_REVERSE_SUBTRACT, gl.FUNC_ADD);
+      gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE, gl.ZERO, gl.ONE);
+      return;
+    }
+    gl.blendEquationSeparate(gl.FUNC_ADD, gl.FUNC_ADD);
     if (idx === 1) gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE, gl.ZERO, gl.ONE);
     else if (idx === 2) gl.blendFuncSeparate(gl.DST_COLOR, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
     else if (idx === 3) gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    else if (idx === 5) gl.blendFuncSeparate(gl.ONE_MINUS_DST_COLOR, gl.ONE, gl.ZERO, gl.ONE);
     else gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  };
+  const applyGlStencil = (mode, ref) => {
+    if (mode === 1) {
+      gl.enable(gl.STENCIL_TEST);
+      gl.colorMask(false, false, false, false);
+      gl.stencilMask(0xFF);
+      gl.stencilFunc(gl.ALWAYS, ref & 0xFF, 0xFF);
+      gl.stencilOp(gl.KEEP, gl.KEEP, gl.REPLACE);
+    } else if (mode === 2) {
+      gl.enable(gl.STENCIL_TEST);
+      gl.colorMask(true, true, true, true);
+      gl.stencilMask(0x00);
+      gl.stencilFunc(gl.EQUAL, ref & 0xFF, 0xFF);
+      gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
+    } else if (mode === 3) {
+      gl.enable(gl.STENCIL_TEST);
+      gl.colorMask(true, true, true, true);
+      gl.stencilMask(0x00);
+      gl.stencilFunc(gl.NOTEQUAL, ref & 0xFF, 0xFF);
+      gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
+    } else if (mode === 4) {
+      gl.enable(gl.STENCIL_TEST);
+      gl.colorMask(true, true, true, true);
+      gl.stencilMask(0xFF);
+      gl.stencilFunc(gl.NOTEQUAL, ref & 0xFF, 0xFF);
+      gl.stencilOp(gl.KEEP, gl.KEEP, gl.REPLACE);
+    } else {
+      gl.disable(gl.STENCIL_TEST);
+      gl.colorMask(true, true, true, true);
+      gl.stencilMask(0xFF);
+    }
   };
   const mkTex = (tw, th, bytes, lin, hdr = false, srgb = false) => {
     const t = gl.createTexture();
@@ -2001,7 +2041,10 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
           const u = new Uint32Array(c2dDrawsStaging.buffer, base, 16);
           const i32 = new Int32Array(c2dDrawsStaging.buffer, base, 16);
           const f = new Float32Array(c2dDrawsStaging.buffer, base, 16);
-          const targetRt = u[4] & 0xFF;
+          const rawRt = u[4];
+          const targetRt = rawRt & 0xFF;
+          const stencilMode = (rawRt >>> 16) & 0xFF;
+          const stencilRef = (rawRt >>> 24) & 0xFF;
           let vpW = curW, vpH = curH;
           if (targetRt > 0) {
             for (const rt of rtds) {
@@ -2032,7 +2075,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
             }
           }
           c2ds.push({
-            idx: ci, slot: u[0], gen: u[1], srcTexSlot: u[2], depthTexSlot: u[3], targetRt, flags: u[5],
+            idx: ci, slot: u[0], gen: u[1], srcTexSlot: u[2], depthTexSlot: u[3], targetRt, stencilMode, stencilRef, flags: u[5],
             scX: i32[6], scY: i32[7], scW: i32[8], scH: i32[9], quadByteOff, quadCount,
           });
         }
@@ -2454,7 +2497,8 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
         while (di < d2x.length || pi < pfxs.length || ci < c2ds.length) {
           while (di < d2x.length) {
             const it = d2x[di];
-            if (((it.flags >>> 8) & 255) === rtSlot && it.indexCount > 0 && inRange(it.firstIndex, it.indexCount, d.i2Count) &&
+            const isClear = it.stencilMode === 5;
+            if (((it.flags >>> 8) & 255) === rtSlot && (isClear || (it.indexCount > 0 && inRange(it.firstIndex, it.indexCount, d.i2Count))) &&
                 (overlayMode === null || ((it.flags & 1) !== 0) === overlayMode)) break;
             di += 1;
           }
@@ -2474,7 +2518,15 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
           const cSeq = ci < c2ds.length ? (c2ds[ci].flags >>> 16) : 0x100000;
           if (dSeq <= pSeq && dSeq <= cSeq) {
             const item = d2x[di++];
-            setGlBlend((item.flags >>> 3) & 3);
+            if (item.stencilMode === 5) {
+              gl.disable(gl.SCISSOR_TEST);
+              gl.stencilMask(0xFF);
+              gl.clearStencil(item.stencilRef & 0xFF);
+              gl.clear(gl.STENCIL_BUFFER_BIT);
+              continue;
+            }
+            setGlBlend(decodeBlend2d(item.flags));
+            applyGlStencil(item.stencilMode, item.stencilRef);
             if ((item.flags & 32) !== 0) {
               const sc = clampScissor(item.scX, item.scY, item.scW, item.scH, vpW, vpH);
               if (sc.w <= 0 || sc.h <= 0) continue;
@@ -2516,7 +2568,8 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
             gl.activeTexture(gl.TEXTURE0);
             gl.bindSampler(0, glSamplers[1]);
             gl.bindVertexArray(vaoPfx);
-            setGlBlend((pf.flags >>> 3) & 3);
+            setGlBlend(decodeBlend2d(pf.flags));
+            applyGlStencil(0, 0);
             const safeSrc = (selfTex !== 0 && pf.srcTexSlot === selfTex) ? 0 : pf.srcTexSlot;
             const t = texMap.get(safeSrc) || whiteTex;
             gl.bindTexture(gl.TEXTURE_2D, t);
@@ -2530,7 +2583,8 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
             const c2 = c2ds[ci++];
             const cEnt = c2dProgCache.get(`${c2.slot}:${c2.gen}`);
             if (!cEnt) continue;
-            setGlBlend((c2.flags >>> 3) & 3);
+            setGlBlend(decodeBlend2d(c2.flags));
+            applyGlStencil(c2.stencilMode, c2.stencilRef);
             if ((c2.flags & 32) !== 0) {
               const sc = clampScissor(c2.scX, c2.scY, c2.scW, c2.scH, vpW, vpH);
               if (sc.w <= 0 || sc.h <= 0) continue;
@@ -2573,6 +2627,9 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
             gl.disable(gl.SCISSOR_TEST);
           }
         }
+        applyGlStencil(0, 0);
+        setGlBlend(0);
+        gl.disable(gl.SCISSOR_TEST);
       };
 
       // 2. Allocate RT FBOs & evict stale RTs; publish each RT to texMap/depthMapGl only after rendering it (X07).
@@ -2583,7 +2640,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
         const wantHdr = Boolean(rt.hdr && hasHdrFbo);
         let cached = rtCache.get(rt.rtSlot);
         if (!cached || cached.w !== rt.width || cached.h !== rt.height || cached.hdr !== wantHdr) {
-          if (cached) { gl.deleteFramebuffer(cached.fbo); gl.deleteFramebuffer(cached.colorFbo); gl.deleteTexture(cached.depthTex); gl.deleteTexture(cached.colorTex); }
+          if (cached) { gl.deleteFramebuffer(cached.fbo); gl.deleteFramebuffer(cached.colorFbo); if (cached.stencilRb) gl.deleteRenderbuffer(cached.stencilRb); gl.deleteTexture(cached.depthTex); gl.deleteTexture(cached.colorTex); }
           let actualHdr = wantHdr;
           let colorTex = mkTex(rt.width, rt.height, null, true, actualHdr);
           let depthTex = mkDepthTex(rt.width, rt.height);
@@ -2600,8 +2657,18 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
           const colorFbo = gl.createFramebuffer();
           gl.bindFramebuffer(gl.FRAMEBUFFER, colorFbo);
           gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, colorTex, 0);
+          let stencilRb = gl.createRenderbuffer();
+          gl.bindRenderbuffer(gl.RENDERBUFFER, stencilRb);
+          gl.renderbufferStorage(gl.RENDERBUFFER, gl.STENCIL_INDEX8, rt.width, rt.height);
+          gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.STENCIL_ATTACHMENT, gl.RENDERBUFFER, stencilRb);
+          if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+            gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.STENCIL_ATTACHMENT, gl.RENDERBUFFER, null);
+            gl.deleteRenderbuffer(stencilRb);
+            stencilRb = null;
+          }
+          gl.bindRenderbuffer(gl.RENDERBUFFER, null);
           gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-          cached = { colorTex, depthTex, fbo, colorFbo, w: rt.width, h: rt.height, hdr: actualHdr };
+          cached = { colorTex, depthTex, fbo, colorFbo, stencilRb, w: rt.width, h: rt.height, hdr: actualHdr };
           rtCache.set(rt.rtSlot, cached);
         }
       }
@@ -2609,6 +2676,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
         if (!seenRtSlots.has(rtSlot)) {
           gl.deleteFramebuffer(cached.fbo);
           gl.deleteFramebuffer(cached.colorFbo);
+          if (cached.stencilRb) gl.deleteRenderbuffer(cached.stencilRb);
           gl.deleteTexture(cached.depthTex);
           gl.deleteTexture(cached.colorTex);
           rtCache.delete(rtSlot);
@@ -2643,6 +2711,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
         gl.clearDepth(1.0);
         gl.clear(gl.COLOR_BUFFER_BIT | (copiedDepthRtsGl.has(rt.rtSlot) ? 0 : gl.DEPTH_BUFFER_BIT));
         gl.bindFramebuffer(gl.FRAMEBUFFER, cached.colorFbo);
+        if (cached.stencilRb) { gl.stencilMask(0xFF); gl.clearStencil(0); gl.clear(gl.STENCIL_BUFFER_BIT); }
         emit2dAndPfxGl(rt.rtSlot, rt.width, rt.height, -1.0, false, depthMapGl);
         gl.bindFramebuffer(gl.FRAMEBUFFER, cached.fbo);
         const rtHasSkyGl = (ex.hasSkybox & 1) !== 0 && (ex.hasSkybox >>> 8) === rt.rtSlot;
@@ -2678,9 +2747,12 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
       const mc = unpackClear(d.clearRgba);
       gl.viewport(0, 0, curW, curH);
       gl.disable(gl.SCISSOR_TEST);
+      gl.colorMask(true, true, true, true);
+      gl.stencilMask(0xFF);
       gl.clearColor(mc.r, mc.g, mc.b, mc.a);
       gl.clearDepth(1.0);
-      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      gl.clearStencil(0);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
       emit2dAndPfxGl(0, curW, curH, 1.0, false, depthMapGl);
       const mainHasSkyGl = (ex.hasSkybox & 1) !== 0 && (ex.hasSkybox >>> 8) === 0;
       emit3d(0, curW, curH, 1.0, mainHasSkyGl, depthMapGl);
@@ -2812,7 +2884,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
       meshCache.clear();
       for (const c of texCache.values()) gl.deleteTexture(c.tex);
       texCache.clear();
-      for (const c of rtCache.values()) { gl.deleteFramebuffer(c.fbo); gl.deleteFramebuffer(c.colorFbo); gl.deleteTexture(c.depthTex); gl.deleteTexture(c.colorTex); }
+      for (const c of rtCache.values()) { gl.deleteFramebuffer(c.fbo); gl.deleteFramebuffer(c.colorFbo); if (c.stencilRb) gl.deleteRenderbuffer(c.stencilRb); gl.deleteTexture(c.depthTex); gl.deleteTexture(c.colorTex); }
       rtCache.clear();
       for (const cEnt of c3dProgCache.values()) {
         gl.deleteProgram(cEnt.prog);

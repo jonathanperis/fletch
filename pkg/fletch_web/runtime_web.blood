@@ -667,6 +667,8 @@ priv fn web_blend_code(mode: fletch_core.BlendMode) -> u32 {
         .Additive => 1u32,
         .Multiply => 2u32,
         .Premultiplied => 3u32,
+        .Screen => 5u32,
+        .Subtract => 6u32,
     }
 }
 
@@ -768,6 +770,7 @@ pub struct WebGpuRecorder {
     pub env_map_tex: fletch_core.TextureId
     pub env_map_slot: u32
     pub blend_mode: fletch_core.BlendMode
+    pub stencil_mode: fletch_2d.StencilMode
     pub render_state_3d: fletch_core.RenderState3D
     pub render_state_3d_active: bool = false
     pub scissor: Option<fletch_core.Rect>
@@ -847,6 +850,7 @@ pub fn WebGpuRecorder.new(width: u32, height: u32) -> WebGpuRecorder {
         env_map_tex: fletch_core.TextureId.NONE,
         env_map_slot: 0u32,
         blend_mode: .Alpha,
+        stencil_mode: .Off,
         render_state_3d: fletch_core.RenderState3D.default(),
         render_state_3d_active: false,
         scissor: .None,
@@ -1285,7 +1289,7 @@ priv fn WebGpuRecorder.is_tex_slot_referenced(r: WebGpuRecorder, slot: u32) -> b
         if r.d2[i].tex_slot == slot { return true }
     }
     for i in 0..r.d2_ex.len() {
-        if r.d2_ex[i].tex_slot == slot { return true }
+        if (r.d2_ex[i].tex_slot & 0xFFFFu32) == slot { return true }
     }
     for i in 0..r.d3.len() {
         if r.d3[i].tex_slot == slot { return true }
@@ -1441,7 +1445,14 @@ priv fn WebGpuRecorder.compact_v2_after_clear(mut r: WebGpuRecorder) {
         r.v2.clear()
         r.i2.clear()
         r.d2.clear()
-        r.d2_ex.clear()
+        let keep_st: Vec<WebDraw2DExItem> = []
+        for ci in 0..r.d2_ex.len() {
+            let item = r.d2_ex[ci]
+            if ((item.tex_slot >> 16u32) & 0xFFu32) == 5u32 {
+                keep_st.push(item)
+            }
+        }
+        r.d2_ex = keep_st
         return
     }
     let nv: Vec<WebVertex2D> = Vec.with_capacity(max_v - min_v + 1u64)
@@ -1450,9 +1461,14 @@ priv fn WebGpuRecorder.compact_v2_after_clear(mut r: WebGpuRecorder) {
     }
     let ni: Vec<u32> = Vec.with_capacity(r.i2.len())
     let nd2: Vec<WebDraw2DItem> = []
+    let new_d2_ex: Vec<WebDraw2DExItem> = []
     let min_v_u32 = min_v.to_u32()
     for ci in 0..r.d2_ex.len() {
         let item = r.d2_ex[ci]
+        if ((item.tex_slot >> 16u32) & 0xFFu32) == 5u32 {
+            new_d2_ex.push(item)
+            continue
+        }
         let fi = item.first_index.to_u64()
         let cnt = item.index_count.to_u64()
         if cnt > 0u64 && fi <= i_len && cnt <= i_len - fi {
@@ -1461,12 +1477,21 @@ priv fn WebGpuRecorder.compact_v2_after_clear(mut r: WebGpuRecorder) {
                 let raw_vi = r.i2[k]
                 ni.push(if raw_vi >= min_v_u32 { raw_vi - min_v_u32 } else { 0u32 })
             }
-            r.d2_ex[ci].first_index = new_fi
+            new_d2_ex.push(WebDraw2DExItem {
+                first_index: new_fi,
+                index_count: item.index_count,
+                tex_slot: item.tex_slot,
+                flags: item.flags,
+                sc_x: item.sc_x,
+                sc_y: item.sc_y,
+                sc_w: item.sc_w,
+                sc_h: item.sc_h,
+            })
             if ((item.flags >> 8u32) & 255u32) == 0u32 {
                 nd2.push(WebDraw2DItem {
                     first_index: new_fi,
                     index_count: item.index_count,
-                    tex_slot: item.tex_slot,
+                    tex_slot: item.tex_slot & 0xFFFFu32,
                     flags: item.flags & 7u32,
                 })
             }
@@ -1475,6 +1500,7 @@ priv fn WebGpuRecorder.compact_v2_after_clear(mut r: WebGpuRecorder) {
     r.v2 = nv
     r.i2 = ni
     r.d2 = nd2
+    r.d2_ex = new_d2_ex
 }
 
 priv fn compact_inst_range(
@@ -1836,6 +1862,7 @@ pub fn WebGpuRecorder.reset_frame(mut r: WebGpuRecorder) {
     r.batch3d.extra_lights = fletch_3d.ExtraLights3D.empty()
     r.target_stack.clear()
     r.blend_mode = .Alpha
+    r.stencil_mode = .Off
     r.render_state_3d = fletch_core.RenderState3D.default()
     r.render_state_3d_active = false
     r.scissor = .None
@@ -2018,8 +2045,52 @@ priv fn WebGpuRecorder.stage_instances(mut r: WebGpuRecorder, instances: [fletch
     first_new.to_u32()
 }
 
+priv fn WebGpuRecorder.pack_stencil_upper16(r: WebGpuRecorder) -> u32 {
+    let (sm, sr) = fletch_2d.stencil_mode_code(r.stencil_mode)
+    ((sm & 0xFFu32) << 16u32) | (sr.to_u32() << 24u32)
+}
+
+priv fn WebGpuRecorder.clear_stencil_impl(mut r: WebGpuRecorder, val: u8, use_gpu_flush: bool) {
+    if use_gpu_flush { r.flush_2d_gpu() } else { r.flush_2d() }
+    if !r.gpu_rt_mode && r.target_stack.len() > 0u64 {
+        let rt = r.target_stack[r.target_stack.len() - 1u64]
+        if r.render_targets.is_valid(rt) {
+            let rt_i = rt.id.to_u64()
+            let prev = std.mem.replace(mut r.render_targets.slots[rt_i].fb, .None)
+            match prev {
+                .Some(rfb) => {
+                    rfb.clear_stencil(val)
+                    r.render_targets.slots[rt_i].fb = .Some(move rfb)
+                }
+                .None => {}
+            }
+        }
+        return
+    }
+    if use_gpu_flush || r.gpu_rt_mode {
+        let target_rt = if r.gpu_rt_mode { r.active_rt_id() } else { 0u32 }
+        if target_rt > 0u32 { r.touch_active_rt_if_resumed() }
+        let overlay_bit: u32 = if r.rt_has_3d_drawn(target_rt) { 1u32 } else { 0u32 }
+        let (sc_x, sc_y, sc_w, sc_h) = match r.scissor {
+            .Some(sc) => (sc.x, sc.y, sc.w, sc.h),
+            .None => (0i32, 0i32, 0i32, 0i32),
+        }
+        r.d2_ex.push(WebDraw2DExItem {
+            first_index: 0u32,
+            index_count: 0u32,
+            tex_slot: (5u32 << 16u32) | (val.to_u32() << 24u32),
+            flags: r.pack_d2_flags(overlay_bit, 0u32, target_rt),
+            sc_x,
+            sc_y,
+            sc_w,
+            sc_h,
+        })
+    }
+}
+
 pub fn WebGpuRecorder.pack_d2_flags(mut r: WebGpuRecorder, overlay_bit: u32, sflags: u32, target_rt: u32) -> u32 {
-    let blend_bits = (web_blend_code(r.blend_mode) & 3u32) << 3u32
+    let bcode = web_blend_code(r.blend_mode)
+    let blend_bits = ((bcode & 3u32) << 3u32) | (if (bcode & 4u32) != 0u32 { 64u32 } else { 0u32 })
     let scissor_bit: u32 = match r.scissor { .Some(_) => 32u32, .None => 0u32 }
     let rt_bits = (target_rt & 255u32) << 8u32
     let seq = if r.draw_seq > 0xFFFFu32 { 0xFFFFu32 } else { r.draw_seq }
@@ -2998,7 +3069,7 @@ pub fn WebShader2DState.push_draw_from(
         shader_gen: id.gen,
         src_tex_slot: src_slot,
         depth_tex_slot: depth_slot,
-        target_rt: rt_key,
+        target_rt: rt_key | r.pack_stencil_upper16(),
         flags,
         sc_x,
         sc_y,
@@ -3096,7 +3167,7 @@ pub fn WebShader2DState.push_quads_draw_from(
         shader_gen: id.gen,
         src_tex_slot: src_slot,
         depth_tex_slot: 0u32,
-        target_rt: rt_key,
+        target_rt: rt_key | r.pack_stencil_upper16(),
         flags,
         sc_x,
         sc_y,
@@ -3212,6 +3283,7 @@ pub fn WebGpuRecorder.flush_2d(mut r: WebGpuRecorder) {
             match prev {
                 .Some(rfb) => {
                     rfb.blend = r.blend_mode
+                    rfb.set_stencil_mode(r.stencil_mode)
                     rfb.scissor = r.scissor
                     rfb.rasterize_batch(r.batch, r.textures)
                     r.render_targets.slots[rt_i].fb = .Some(move rfb)
@@ -3260,7 +3332,7 @@ pub fn WebGpuRecorder.flush_2d(mut r: WebGpuRecorder) {
             r.d2_ex.push(WebDraw2DExItem {
                 first_index: i_base + cmd.first_index,
                 index_count: cmd.index_count,
-                tex_slot: slot,
+                tex_slot: (slot & 0xFFFFu32) | r.pack_stencil_upper16(),
                 flags: r.pack_d2_flags(overlay_bit, sflags, target_rt),
                 sc_x,
                 sc_y,
@@ -3458,7 +3530,7 @@ priv fn WebGpuRecorder.flush_2d_gpu(mut r: WebGpuRecorder) {
         r.d2_ex.push(WebDraw2DExItem {
             first_index: i_base + cmd.first_index,
             index_count: cmd.index_count,
-            tex_slot: slot,
+            tex_slot: (slot & 0xFFFFu32) | r.pack_stencil_upper16(),
             flags: r.pack_d2_flags(overlay_bit, sflags, target_rt),
             sc_x,
             sc_y,
@@ -4001,7 +4073,7 @@ pub fn WebGpuRecorder.draw_shader_texture_depth_impl(
         r.d2_ex.push(WebDraw2DExItem {
             first_index: i_base,
             index_count: 6u32,
-            tex_slot: slot,
+            tex_slot: (slot & 0xFFFFu32) | r.pack_stencil_upper16(),
             flags: r.pack_d2_flags(overlay_bit, 2u32, target_rt),
             sc_x,
             sc_y,
@@ -4121,7 +4193,7 @@ pub fn WebGpuRecorder.draw_shader_quad_impl(
         r.d2_ex.push(WebDraw2DExItem {
             first_index: i_base,
             index_count: 6u32,
-            tex_slot: slot,
+            tex_slot: (slot & 0xFFFFu32) | r.pack_stencil_upper16(),
             flags: r.pack_d2_flags(overlay_bit, 2u32, target_rt),
             sc_x,
             sc_y,
@@ -5536,6 +5608,9 @@ pub layer fletch_web.GpuPassCanvasLite(width: u32, height: u32): fletch_2d.Draw,
         Shared.with_mutex(state) { mut r => r.flush_2d_gpu(); r.scissor = .Some(fletch_core.Rect { x, y, w, h }) }
     }
     fn end_scissor_mode() { Shared.with_mutex(state) { mut r => r.flush_2d_gpu(); r.scissor = .None } }
+    fn clear_stencil(val: u8) { Shared.with_mutex(state) { mut r => r.clear_stencil_impl(val, true) } }
+    fn set_stencil_mode(mode: fletch_2d.StencilMode) { Shared.with_mutex(state) { mut r => r.flush_2d_gpu(); r.stencil_mode = mode } }
+    fn stencil_mode() -> fletch_2d.StencilMode { Shared.with_mutex(state) { r => r.stencil_mode } }
     fn load_render_texture(rt_w: u32, rt_h: u32) -> fletch_core.RenderTextureId {
         Shared.with_mutex(state) { mut r => r.load_rt_gpu_ex(rt_w, rt_h, 1u32, false) }
     }
@@ -5914,6 +5989,9 @@ pub layer fletch_web.GpuPassCanvas(width: u32, height: u32): fletch_2d.Draw, fle
         Shared.with_mutex(state) { mut r => r.flush_2d_gpu(); r.scissor = .Some(fletch_core.Rect { x, y, w, h }) }
     }
     fn end_scissor_mode() { Shared.with_mutex(state) { mut r => r.flush_2d_gpu(); r.scissor = .None } }
+    fn clear_stencil(val: u8) { Shared.with_mutex(state) { mut r => r.clear_stencil_impl(val, true) } }
+    fn set_stencil_mode(mode: fletch_2d.StencilMode) { Shared.with_mutex(state) { mut r => r.flush_2d_gpu(); r.stencil_mode = mode } }
+    fn stencil_mode() -> fletch_2d.StencilMode { Shared.with_mutex(state) { r => r.stencil_mode } }
     fn load_render_texture(rt_w: u32, rt_h: u32) -> fletch_core.RenderTextureId {
         Shared.with_mutex(state) { mut r => r.load_rt_gpu_ex(rt_w, rt_h, 1u32, false) }
     }
@@ -6470,6 +6548,9 @@ pub layer fletch_web.GpuCanvas(width: u32, height: u32): fletch_2d.Draw, fletch_
         Shared.with_mutex(state) { mut r => r.flush_2d(); r.scissor = .Some(fletch_core.Rect { x, y, w, h }) }
     }
     fn end_scissor_mode() { Shared.with_mutex(state) { mut r => r.flush_2d(); r.scissor = .None } }
+    fn clear_stencil(val: u8) { Shared.with_mutex(state) { mut r => r.clear_stencil_impl(val, false) } }
+    fn set_stencil_mode(mode: fletch_2d.StencilMode) { Shared.with_mutex(state) { mut r => r.flush_2d(); r.stencil_mode = mode } }
+    fn stencil_mode() -> fletch_2d.StencilMode { Shared.with_mutex(state) { r => r.stencil_mode } }
     fn load_render_texture(rt_w: u32, rt_h: u32) -> fletch_core.RenderTextureId {
         Shared.with_mutex(state) { mut r => r.load_rt_cpu_or_gpu(rt_w, rt_h, 1u32, false) }
     }
