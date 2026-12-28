@@ -44,6 +44,11 @@ BLOOD_CC="${CC_BIN}" BLOOD_WASM_LD="${LD_BIN}" \
     --target wasm32-unknown-unknown --emit cdylib --release --opt z \
     -o "${OUT_DIR}/terra_bot_web.wasm"
 
+BLOOD_CC="${CC_BIN}" BLOOD_WASM_LD="${LD_BIN}" \
+  blood build lantern_hollow_web.root \
+    --target wasm32-unknown-unknown --emit cdylib --release --opt z \
+    -o "${OUT_DIR}/lantern_hollow_web.wasm"
+
 cp "${ROOT_DIR}/pkg/fletch_web/web/bridge.mjs" "${OUT_DIR}/bridge.mjs"
 cp "${ROOT_DIR}/pkg/fletch_web/web/wgsl.mjs" "${OUT_DIR}/wgsl.mjs"
 cp "${ROOT_DIR}/pkg/fletch_web/web/webgl2.mjs" "${OUT_DIR}/webgl2.mjs"
@@ -54,6 +59,7 @@ ARENA_BYTES="$(wc -c < "${OUT_DIR}/collision_arena_web.wasm" | tr -d ' ')"
 M15_BYTES="$(wc -c < "${OUT_DIR}/fletch_web.wasm" | tr -d ' ')"
 NEBULA_BYTES="$(wc -c < "${OUT_DIR}/nebula_drift_web.wasm" | tr -d ' ')"
 TERRA_BYTES="$(wc -c < "${OUT_DIR}/terra_bot_web.wasm" | tr -d ' ')"
+LANTERN_BYTES="$(wc -c < "${OUT_DIR}/lantern_hollow_web.wasm" | tr -d ' ')"
 
 cat > "${SIZES_JSON}" <<EOF
 {
@@ -61,10 +67,11 @@ cat > "${SIZES_JSON}" <<EOF
   "m15": ${M15_BYTES},
   "nebula": ${NEBULA_BYTES},
   "terra": ${TERRA_BYTES},
+  "lantern": ${LANTERN_BYTES},
   "clangMajor": "${CC_MAJOR:-unknown}",
   "lldMajor": "${LD_MAJOR:-unknown}"
 }
 EOF
 
-ls -lh "${OUT_DIR}/collision_arena_web.wasm" "${OUT_DIR}/fletch_web.wasm" "${OUT_DIR}/nebula_drift_web.wasm" "${OUT_DIR}/terra_bot_web.wasm"
+ls -lh "${OUT_DIR}/collision_arena_web.wasm" "${OUT_DIR}/fletch_web.wasm" "${OUT_DIR}/nebula_drift_web.wasm" "${OUT_DIR}/terra_bot_web.wasm" "${OUT_DIR}/lantern_hollow_web.wasm"
 cat "${SIZES_JSON}"

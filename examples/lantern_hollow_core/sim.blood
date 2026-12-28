@@ -1,0 +1,496 @@
+namespace lantern_hollow_core
+
+pub const ARENA_W_TILES: u32 = 24u32
+pub const ARENA_H_TILES: u32 = 12u32
+pub const TILE_SIZE: f32 = 1.0f32
+
+@derive(Copy)
+pub struct LanternInput {
+    pub move_x: f32 = 0.0f32
+    pub jump_pressed: bool = false
+    pub jump_held: bool = false
+    pub drop_through: bool = false
+    pub pulse_pressed: bool = false
+    pub swing_pressed: bool = false
+}
+
+pub fn LanternInput.idle() -> LanternInput {
+    LanternInput {}
+}
+
+@derive(Copy)
+pub struct WispEnemy {
+    pub pos: math.Vec2
+    pub vel: math.Vec2
+    pub min_x: f32
+    pub max_x: f32
+    pub hp: i32
+    pub alive: bool
+    pub flash_timer: f32
+    pub bob_phase: f32
+}
+
+@derive(Copy)
+pub struct LanternPickup {
+    pub pos: math.Vec2
+    pub collected: bool
+    pub bob_phase: f32
+}
+
+@derive(Copy)
+pub struct CrystalHazard {
+    pub pos: math.Vec2
+    pub radius: f32
+}
+
+@derive(Copy)
+pub struct LanternPulse {
+    pub pos: math.Vec2
+    pub radius: f32
+    pub max_radius: f32
+    pub strength: f32
+    pub active: bool
+}
+
+@derive(Copy)
+pub struct SwingArc {
+    pub origin: math.Vec2
+    pub facing: f32
+    pub timer: f32
+    pub duration: f32
+    pub hit_applied: bool
+}
+
+@derive(Copy)
+pub struct DamagePopup {
+    pub pos: math.Vec2
+    pub vel_y: f32
+    pub life: f32
+    pub max_life: f32
+    pub value: i32
+    pub is_heal: bool
+}
+
+pub struct LanternHollowSim {
+    pub world: fletch_physics2d.CollisionWorld2D
+    pub char_cfg: fletch_physics2d.CharacterConfig2D
+    pub player: fletch_physics2d.CharacterState2D
+    pub facing: f32
+    pub platform_id: fletch_physics2d.Collider2DId
+    pub platform_pos: math.Vec2
+    pub platform_delta: math.Vec2
+    pub platform_half_w: f32
+    pub platform_half_h: f32
+    pub hp: i32
+    pub max_hp: i32
+    pub score: i32
+    pub hit_stop_timer: f32
+    pub invuln_timer: f32
+    pub flash_timer: f32
+    pub pulse_cooldown: f32
+    pub pulse: LanternPulse
+    pub swing: SwingArc
+    pub enemies: Vec<WispEnemy>
+    pub pickups: Vec<LanternPickup>
+    pub hazards: Vec<CrystalHazard>
+    pub popups: Vec<DamagePopup>
+    pub time_sec: f32
+    pub ticks: u64
+    // Phase-continuous procedural audio state (zero phase-jump clicks).
+    pub drone_phase_a: f32
+    pub drone_phase_b: f32
+    pub lfo_phase: f32
+    pub chime_phase: f32
+    pub chime_freq: f32
+    pub chime_env: f32
+    pub pulse_phase: f32
+    pub pulse_env: f32
+    pub swing_phase: f32
+    pub swing_env: f32
+    pub rng_state: u64
+}
+
+priv fn build_arena_tilemap() -> fletch_core.TileMap2D {
+    let tm = fletch_core.TileMap2D.new(ARENA_W_TILES, ARENA_H_TILES, 1u32, 1u32)
+    // Solid floor (y = 10..11), outer walls (x = 0, x = 23), and ruined arch roof edge.
+    for x in 0..ARENA_W_TILES.to_i32() {
+        tm.set_tile(x, 10, 1u16)
+        tm.set_solid(x, 10, true)
+        tm.set_tile(x, 11, 1u16)
+        tm.set_solid(x, 11, true)
+    }
+    for y in 0..ARENA_H_TILES.to_i32() {
+        tm.set_tile(0, y, 1u16)
+        tm.set_solid(0, y, true)
+        tm.set_tile(23, y, 1u16)
+        tm.set_solid(23, y, true)
+    }
+    // Raised stone terrace on the right (x = 16..22, y = 8..9).
+    for x in 16i32..23i32 {
+        tm.set_tile(x, 8, 2u16)
+        tm.set_solid(x, 8, true)
+        tm.set_tile(x, 9, 2u16)
+        tm.set_solid(x, 9, true)
+    }
+    tm
+}
+
+pub fn LanternHollowSim.new(seed: u64) -> LanternHollowSim {
+    let world = fletch_physics2d.CollisionWorld2D.new(64u64)
+    let tm = build_arena_tilemap()
+    let grid = fletch_physics2d.TileGrid2D.from_tilemap(move tm, math.Vec2.ZERO)
+    let gid = world.register_tilegrid(move grid)
+    let _ = world.spawn(fletch_physics2d.Collider2DDef.static_tilegrid(gid))
+
+    // Gentle stone ramp slope leading up onto the right terrace (x = 13..16, y = 8..10).
+    if fletch_physics2d.ConvexPoly2D.triangle(
+        math.Vec2.new(13.0f32, 10.0f32),
+        math.Vec2.new(16.0f32, 10.0f32),
+        math.Vec2.new(16.0f32, 8.0f32),
+        0.01f32,
+    ) is .Some(slope_poly) {
+        let pid = world.register_poly(move slope_poly)
+        let _ = world.spawn(fletch_physics2d.Collider2DDef.static_poly(math.Vec2.ZERO, pid))
+    }
+
+    // One-way moss ledges above the hollow floor.
+    let _ = world.spawn(fletch_physics2d.Collider2DDef.one_way_box(math.Vec2.new(5.5f32, 7.25f32), 2.2f32, 0.2f32))
+    let _ = world.spawn(fletch_physics2d.Collider2DDef.one_way_box(math.Vec2.new(18.5f32, 5.25f32), 2.0f32, 0.2f32))
+
+    // Moving suspended stone platform spanning the central arch.
+    let plat_pos = math.Vec2.new(10.5f32, 6.2f32)
+    let plat_hw = 1.4f32
+    let plat_hh = 0.22f32
+    let plat_def = fletch_physics2d.Collider2DDef.with_motion(
+        fletch_physics2d.Collider2DDef.static_box(plat_pos, plat_hw, plat_hh),
+        .Kinematic,
+    )
+    let platform_id = world.spawn(plat_def)
+
+    let char_cfg = fletch_physics2d.CharacterConfig2D {
+        radius: 0.34f32,
+        half_height: 0.38f32,
+        crouch_half_height: 0.16f32,
+        max_slope_deg: 46.0f32,
+        snap_distance: 0.28f32,
+        skin_width: 0.01f32,
+        gravity: 26.0f32,
+        max_fall_speed: 22.0f32,
+        jump_speed: 11.4f32,
+        coyote_time: 0.12f32,
+        jump_buffer_time: 0.12f32,
+        corner_correction: 0.2f32,
+        wall_slide_max_speed: 3.5f32,
+        stop_on_slope_vel: 0.15f32,
+        up_x: 0.0f32,
+        up_y: -1.0f32,
+    }
+    let player = fletch_physics2d.CharacterState2D.new(math.Vec2.new(3.2f32, 8.8f32))
+
+    let enemies: Vec<WispEnemy> = [
+        WispEnemy { pos: math.Vec2.new(8.5f32, 9.1f32), vel: math.Vec2.new(1.5f32, 0.0f32), min_x: 6.2f32, max_x: 11.8f32, hp: 3, alive: true, flash_timer: 0.0f32, bob_phase: 0.0f32 },
+        WispEnemy { pos: math.Vec2.new(18.5f32, 7.1f32), vel: math.Vec2.new(-1.3f32, 0.0f32), min_x: 16.8f32, max_x: 21.8f32, hp: 2, alive: true, flash_timer: 0.0f32, bob_phase: 1.9f32 },
+        WispEnemy { pos: math.Vec2.new(5.5f32, 6.2f32), vel: math.Vec2.new(1.0f32, 0.0f32), min_x: 3.8f32, max_x: 7.2f32, hp: 2, alive: true, flash_timer: 0.0f32, bob_phase: 3.4f32 },
+    ]
+    let pickups: Vec<LanternPickup> = [
+        LanternPickup { pos: math.Vec2.new(5.5f32, 6.3f32), collected: false, bob_phase: 0.2f32 },
+        LanternPickup { pos: math.Vec2.new(10.5f32, 5.1f32), collected: false, bob_phase: 1.4f32 },
+        LanternPickup { pos: math.Vec2.new(18.5f32, 4.3f32), collected: false, bob_phase: 2.6f32 },
+        LanternPickup { pos: math.Vec2.new(21.2f32, 7.0f32), collected: false, bob_phase: 3.8f32 },
+    ]
+    let hazards: Vec<CrystalHazard> = [
+        CrystalHazard { pos: math.Vec2.new(12.2f32, 9.7f32), radius: 0.42f32 },
+    ]
+    let popups: Vec<DamagePopup> = Vec.with_capacity(16u64)
+
+    LanternHollowSim {
+        world,
+        char_cfg,
+        player,
+        facing: 1.0f32,
+        platform_id,
+        platform_pos: plat_pos,
+        platform_delta: math.Vec2.ZERO,
+        platform_half_w: plat_hw,
+        platform_half_h: plat_hh,
+        hp: 5,
+        max_hp: 5,
+        score: 0,
+        hit_stop_timer: 0.0f32,
+        invuln_timer: 0.0f32,
+        flash_timer: 0.0f32,
+        pulse_cooldown: 0.0f32,
+        pulse: LanternPulse { pos: player.pos, radius: 0.0f32, max_radius: 5.5f32, strength: 0.0f32, active: false },
+        swing: SwingArc { origin: player.pos, facing: 1.0f32, timer: 0.0f32, duration: 0.18f32, hit_applied: false },
+        enemies,
+        pickups,
+        hazards,
+        popups,
+        time_sec: 0.0f32,
+        ticks: 0u64,
+        drone_phase_a: 0.0f32,
+        drone_phase_b: 0.0f32,
+        lfo_phase: 0.0f32,
+        chime_phase: 0.0f32,
+        chime_freq: 523.25f32,
+        chime_env: 0.0f32,
+        pulse_phase: 0.0f32,
+        pulse_env: 0.0f32,
+        swing_phase: 0.0f32,
+        swing_env: 0.0f32,
+        rng_state: if seed == 0u64 { 0x9E3779B97F4A7C15u64 } else { seed },
+    }
+}
+
+priv fn LanternHollowSim.spawn_popup(mut s: LanternHollowSim, pos: math.Vec2, value: i32, is_heal: bool) {
+    if s.popups.len() >= 16u64 {
+        let _ = s.popups.try_remove(0u64)
+    }
+    s.popups.push(DamagePopup { pos, vel_y: -1.8f32, life: 0.75f32, max_life: 0.75f32, value, is_heal })
+}
+
+priv fn LanternHollowSim.is_player_on_platform(s: view LanternHollowSim) -> bool {
+    if !s.player.grounded { return false }
+    let foot_y = s.player.pos.y + effective_foot_offset(s.char_cfg)
+    let plat_top = s.platform_pos.y - s.platform_half_h
+    let dx = std.f32.abs(s.player.pos.x - s.platform_pos.x)
+    dx <= s.platform_half_w + s.char_cfg.radius && std.f32.abs(foot_y - plat_top) <= 0.14f32
+}
+
+priv fn effective_foot_offset(cfg: fletch_physics2d.CharacterConfig2D) -> f32 {
+    cfg.half_height + cfg.radius
+}
+
+/// Advances simulation deterministically by `raw_dt` (clamped to `[0, 0.05]`).
+pub fn LanternHollowSim.step_pure(mut s: LanternHollowSim, input: LanternInput, raw_dt: f32) {
+    if !std.f32.is_finite(raw_dt) || raw_dt <= 0.0f32 { return }
+    let dt = std.f32.clamp(raw_dt, 0.0f32, 0.05f32)
+    s.ticks = s.ticks + 1u64
+
+    // Update popups even during hit-stop for snappy feedback.
+    let pi: u64 = 0u64
+    while pi < s.popups.len() {
+        s.popups[pi].pos.y = s.popups[pi].pos.y + s.popups[pi].vel_y * dt
+        s.popups[pi].vel_y = s.popups[pi].vel_y * 0.94f32
+        s.popups[pi].life = s.popups[pi].life - dt
+        if s.popups[pi].life <= 0.0f32 {
+            let _ = s.popups.try_remove(pi)
+        } else {
+            pi = pi + 1u64
+        }
+    }
+
+    if s.hit_stop_timer > 0.0f32 {
+        s.hit_stop_timer = std.f32.max(0.0f32, s.hit_stop_timer - dt)
+        s.flash_timer = std.f32.max(0.0f32, s.flash_timer - dt)
+        return
+    }
+
+    s.time_sec = s.time_sec + dt
+    s.invuln_timer = std.f32.max(0.0f32, s.invuln_timer - dt)
+    s.flash_timer = std.f32.max(0.0f32, s.flash_timer - dt)
+    s.pulse_cooldown = std.f32.max(0.0f32, s.pulse_cooldown - dt)
+
+    // Move suspended platform sinusoidally across the central arch.
+    let prev_plat = s.platform_pos
+    let target_x = 10.5f32 + std.f32.sin(s.time_sec * 1.15f32) * 2.2f32
+    let target_y = 6.2f32 + std.f32.sin(s.time_sec * 2.3f32) * 0.25f32
+    s.platform_pos = math.Vec2.new(target_x, target_y)
+    s.platform_delta = math.Vec2.new(s.platform_pos.x - prev_plat.x, s.platform_pos.y - prev_plat.y)
+    let _ = s.world.set_transform(s.platform_id, s.platform_pos, 0.0f32)
+
+    let move_x = std.f32.clamp(input.move_x, -1.0f32, 1.0f32)
+    if move_x > 0.05f32 { s.facing = 1.0f32 } else if move_x < -0.05f32 { s.facing = -1.0f32 }
+
+    let carry = if s.is_player_on_platform() { s.platform_delta } else { math.Vec2.ZERO }
+    let char_inp = fletch_physics2d.CharacterInput2D {
+        move_x: move_x * 6.8f32,
+        jump_pressed: input.jump_pressed,
+        jump_held: input.jump_held,
+        crouch_held: false,
+        drop_through: input.drop_through,
+        platform_delta: carry,
+    }
+    s.player.step(s.char_cfg, char_inp, s.world, fletch_physics2d.QueryFilter2D.player_solid(), dt)
+
+    // Trigger lantern pulse shockwave (drives sample_screen refraction ring + pushes wisps).
+    if input.pulse_pressed && s.pulse_cooldown <= 0.0f32 {
+        s.pulse = LanternPulse { pos: s.player.pos, radius: 0.25f32, max_radius: 5.5f32, strength: 1.0f32, active: true }
+        s.pulse_cooldown = 0.85f32
+        s.pulse_env = 1.0f32
+    }
+    if s.pulse.active {
+        s.pulse.radius = s.pulse.radius + 9.5f32 * dt
+        s.pulse.strength = std.f32.clamp(1.0f32 - s.pulse.radius / s.pulse.max_radius, 0.0f32, 1.0f32)
+        if s.pulse.radius >= s.pulse.max_radius {
+            s.pulse.active = false
+            s.pulse.strength = 0.0f32
+        } else {
+            for ei in 0..s.enemies.len() {
+                if s.enemies[ei].alive {
+                    let dx = s.enemies[ei].pos.x - s.pulse.pos.x
+                    let dy = s.enemies[ei].pos.y - s.pulse.pos.y
+                    let dist = std.f32.sqrt(dx * dx + dy * dy)
+                    if dist > 0.001f32 && std.f32.abs(dist - s.pulse.radius) < 0.75f32 {
+                        let nx = dx / dist
+                        s.enemies[ei].vel.x = nx * 5.2f32
+                        s.enemies[ei].flash_timer = 0.14f32
+                    }
+                }
+            }
+        }
+    }
+
+    // Trigger lantern-blade swing arc (drives stencil-guarded translucent Path2D ribbon).
+    if input.swing_pressed && s.swing.timer <= 0.0f32 {
+        s.swing = SwingArc { origin: s.player.pos, facing: s.facing, timer: 0.18f32, duration: 0.18f32, hit_applied: false }
+        s.swing_env = 1.0f32
+    }
+    if s.swing.timer > 0.0f32 {
+        s.swing.origin = s.player.pos
+        s.swing.timer = std.f32.max(0.0f32, s.swing.timer - dt)
+        if !s.swing.hit_applied {
+            let hx = s.swing.origin.x + s.swing.facing * 1.1f32
+            let hy = s.swing.origin.y - 0.05f32
+            for ei in 0..s.enemies.len() {
+                let edx = s.enemies[ei].pos.x - hx
+                let edy = s.enemies[ei].pos.y - hy
+                if s.enemies[ei].alive && edx * edx + edy * edy < 1.25f32 * 1.25f32 {
+                    s.enemies[ei].hp = s.enemies[ei].hp - 1
+                    s.enemies[ei].flash_timer = 0.16f32
+                    s.enemies[ei].vel.x = s.swing.facing * 6.0f32
+                    s.hit_stop_timer = 0.05f32
+                    s.spawn_popup(math.Vec2.new(s.enemies[ei].pos.x, s.enemies[ei].pos.y - 0.5f32), 1, false)
+                    s.score = s.score + 50
+                    if s.enemies[ei].hp <= 0 {
+                        s.enemies[ei].alive = false
+                        s.score = s.score + 150
+                        s.chime_freq = 659.25f32
+                        s.chime_env = 1.0f32
+                    }
+                    s.swing.hit_applied = true
+                    break
+                }
+            }
+        }
+    }
+
+    // Update wisp enemies + player contact damage.
+    for ei in 0..s.enemies.len() {
+        if !s.enemies[ei].alive { continue }
+        s.enemies[ei].bob_phase = s.enemies[ei].bob_phase + dt * 3.1f32
+        s.enemies[ei].flash_timer = std.f32.max(0.0f32, s.enemies[ei].flash_timer - dt)
+        s.enemies[ei].pos.x = s.enemies[ei].pos.x + s.enemies[ei].vel.x * dt
+        if s.enemies[ei].pos.x < s.enemies[ei].min_x {
+            s.enemies[ei].pos.x = s.enemies[ei].min_x
+            s.enemies[ei].vel.x = 1.4f32
+        } else if s.enemies[ei].pos.x > s.enemies[ei].max_x {
+            s.enemies[ei].pos.x = s.enemies[ei].max_x
+            s.enemies[ei].vel.x = -1.4f32
+        } else if std.f32.abs(s.enemies[ei].vel.x) > 1.6f32 {
+            s.enemies[ei].vel.x = s.enemies[ei].vel.x * 0.9f32
+        }
+        let pdx = s.enemies[ei].pos.x - s.player.pos.x
+        let pdy = s.enemies[ei].pos.y - s.player.pos.y
+        if s.invuln_timer <= 0.0f32 && pdx * pdx + pdy * pdy < 0.78f32 * 0.78f32 {
+            let push_dir = if s.player.pos.x < s.enemies[ei].pos.x { -1.0f32 } else { 1.0f32 }
+            s.hp = std.num.max(0, s.hp - 1)
+            s.invuln_timer = 0.9f32
+            s.flash_timer = 0.18f32
+            s.hit_stop_timer = 0.06f32
+            s.player.vel.x = push_dir * 6.5f32
+            s.player.vel.y = -6.0f32
+            s.spawn_popup(math.Vec2.new(s.player.pos.x, s.player.pos.y - 0.7f32), 1, false)
+        }
+    }
+
+    // Check crystal shard hazards.
+    if s.invuln_timer <= 0.0f32 {
+        for hi in 0..s.hazards.len() {
+            let hdx = s.hazards[hi].pos.x - s.player.pos.x
+            let hdy = s.hazards[hi].pos.y - s.player.pos.y
+            let hr = s.hazards[hi].radius + s.char_cfg.radius
+            if hdx * hdx + hdy * hdy < hr * hr {
+                s.hp = std.num.max(0, s.hp - 1)
+                s.invuln_timer = 0.9f32
+                s.flash_timer = 0.18f32
+                s.hit_stop_timer = 0.06f32
+                s.player.vel.y = -7.5f32
+                s.spawn_popup(math.Vec2.new(s.player.pos.x, s.player.pos.y - 0.7f32), 1, false)
+                break
+            }
+        }
+    }
+
+    // Collect crystal lantern pickups.
+    for ki in 0..s.pickups.len() {
+        if s.pickups[ki].collected { continue }
+        s.pickups[ki].bob_phase = s.pickups[ki].bob_phase + dt * 2.4f32
+        let kdx = s.pickups[ki].pos.x - s.player.pos.x
+        let kdy = s.pickups[ki].pos.y - s.player.pos.y
+        if kdx * kdx + kdy * kdy < 0.85f32 * 0.85f32 {
+            s.pickups[ki].collected = true
+            s.score = s.score + 100
+            if s.hp < s.max_hp { s.hp = s.hp + 1 }
+            s.chime_freq = 783.99f32
+            s.chime_env = 1.0f32
+            s.spawn_popup(math.Vec2.new(s.pickups[ki].pos.x, s.pickups[ki].pos.y - 0.4f32), 100, true)
+        }
+    }
+}
+
+/// Phase-continuous stereo procedural ambient drone + lantern chime/pulse/swing DSP.
+pub fn LanternHollowSim.step_audio_into(mut s: LanternHollowSim, mut out_stereo: [f32], sample_rate: f32) {
+    let sr = if std.f32.is_finite(sample_rate) && sample_rate >= 8000.0f32 { sample_rate } else { 48000.0f32 }
+    let inv_sr = 1.0f32 / sr
+    let frames = out_stereo.len() / 2u64
+    let tau = std.f32.TAU
+    let drone_decay = 1.0f32
+    let chime_decay = std.f32.exp(-3.8f32 * inv_sr)
+    let pulse_decay = std.f32.exp(-4.5f32 * inv_sr)
+    let swing_decay = std.f32.exp(-11.0f32 * inv_sr)
+    for f in 0..frames {
+        s.lfo_phase = s.lfo_phase + 0.18f32 * tau * inv_sr
+        if s.lfo_phase >= tau { s.lfo_phase = s.lfo_phase - tau }
+        let lfo = 0.65f32 + 0.35f32 * std.f32.sin(s.lfo_phase)
+
+        s.drone_phase_a = s.drone_phase_a + 110.0f32 * tau * inv_sr
+        if s.drone_phase_a >= tau { s.drone_phase_a = s.drone_phase_a - tau }
+        s.drone_phase_b = s.drone_phase_b + 164.81f32 * tau * inv_sr
+        if s.drone_phase_b >= tau { s.drone_phase_b = s.drone_phase_b - tau }
+
+        let drone_l = (std.f32.sin(s.drone_phase_a) * 0.045f32 + std.f32.sin(s.drone_phase_b) * 0.025f32) * lfo * drone_decay
+        let drone_r = (std.f32.sin(s.drone_phase_a + 0.25f32) * 0.045f32 + std.f32.sin(s.drone_phase_b - 0.25f32) * 0.025f32) * lfo * drone_decay
+
+        let chime = 0.0f32
+        if s.chime_env > 0.0001f32 {
+            s.chime_phase = s.chime_phase + s.chime_freq * tau * inv_sr
+            if s.chime_phase >= tau { s.chime_phase = s.chime_phase - tau }
+            chime = (std.f32.sin(s.chime_phase) + 0.3f32 * std.f32.sin(s.chime_phase * 2.0f32)) * s.chime_env * 0.16f32
+            s.chime_env = s.chime_env * chime_decay
+        }
+
+        let pulse_s = 0.0f32
+        if s.pulse_env > 0.0001f32 {
+            let pfreq = 68.0f32 + 52.0f32 * s.pulse_env
+            s.pulse_phase = s.pulse_phase + pfreq * tau * inv_sr
+            if s.pulse_phase >= tau { s.pulse_phase = s.pulse_phase - tau }
+            pulse_s = std.f32.sin(s.pulse_phase) * s.pulse_env * 0.22f32
+            s.pulse_env = s.pulse_env * pulse_decay
+        }
+
+        let swing_s = 0.0f32
+        if s.swing_env > 0.0001f32 {
+            let sfreq = 240.0f32 + 420.0f32 * s.swing_env
+            s.swing_phase = s.swing_phase + sfreq * tau * inv_sr
+            if s.swing_phase >= tau { s.swing_phase = s.swing_phase - tau }
+            swing_s = std.f32.sin(s.swing_phase) * s.swing_env * 0.12f32
+            s.swing_env = s.swing_env * swing_decay
+        }
+
+        let l = std.f32.clamp(drone_l + chime + pulse_s + swing_s, -0.95f32, 0.95f32)
+        let r = std.f32.clamp(drone_r + chime * 0.92f32 + pulse_s + swing_s * 0.85f32, -0.95f32, 0.95f32)
+        out_stereo[f * 2u64] = l
+        out_stereo[f * 2u64 + 1u64] = r
+    }
+}

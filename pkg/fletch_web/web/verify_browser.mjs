@@ -9,7 +9,7 @@ import { spawn } from "node:child_process";
 
 const args = process.argv.slice(2);
 if (args.length < 1) {
-  console.error("usage: node verify_browser.mjs <fletch_web.wasm> [--nebula <nebula_drift_web.wasm>] [--terra <terra_bot_web.wasm>] [--arena <collision_arena_web.wasm>] [--ci-software] [out-dir]");
+  console.error("usage: node verify_browser.mjs <fletch_web.wasm> [--nebula <nebula_drift_web.wasm>] [--terra <terra_bot_web.wasm>] [--arena <collision_arena_web.wasm>] [--lantern <lantern_hollow_web.wasm>] [--ci-software] [out-dir]");
   process.exit(2);
 }
 
@@ -17,12 +17,14 @@ const wasmPath = path.resolve(args[0]);
 let nebulaPath = null;
 let terraPath = null;
 let arenaPath = null;
+let lanternPath = null;
 let ciSoftware = false;
 let outDir = "/tmp";
 for (let i = 1; i < args.length; i++) {
   if (args[i] === "--nebula" && args[i + 1]) nebulaPath = path.resolve(args[++i]);
   else if (args[i] === "--terra" && args[i + 1]) terraPath = path.resolve(args[++i]);
   else if (args[i] === "--arena" && args[i + 1]) arenaPath = path.resolve(args[++i]);
+  else if (args[i] === "--lantern" && args[i + 1]) lanternPath = path.resolve(args[++i]);
   else if (args[i] === "--ci-software") ciSoftware = true;
   else outDir = path.resolve(args[i]);
 }
@@ -51,6 +53,7 @@ const server = http.createServer((req, res) => {
   else if (urlPath === "/nebula_drift_web.wasm" && nebulaPath) filePath = nebulaPath;
   else if (urlPath === "/terra_bot_web.wasm" && terraPath) filePath = terraPath;
   else if (urlPath === "/collision_arena_web.wasm" && arenaPath) filePath = arenaPath;
+  else if (urlPath === "/lantern_hollow_web.wasm" && lanternPath) filePath = lanternPath;
   else {
     const resolvedWebDir = fs.realpathSync(path.resolve(webDir));
     const candidate = path.resolve(resolvedWebDir, urlPath === "/" ? "index.html" : urlPath.replace(/^\/+/, ""));
@@ -193,7 +196,7 @@ function makeCdp(wsUrl) {
     pending.set(id, { resolve, reject });
     ws.send(JSON.stringify({ id, method, params }));
   });
-  const onceEvent = (method, timeoutMs = 10000) => new Promise((resolve, reject) => {
+  const onceEvent = (method, timeoutMs = ciSoftware ? 90000 : 10000) => new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`timed out waiting for CDP event ${method}`)), timeoutMs);
     const list = eventWaiters.get(method) || [];
     list.push((params) => { clearTimeout(timer); resolve(params); });
@@ -354,6 +357,9 @@ async function runCase(label, query, outName, sendKeys = false, minBuckets = 4, 
       throw new Error(`${label}: CDP key input did not advance cam/dsp (${beforeCam}->${st.camMode}, ${beforeDsp}->${st.dspPreset}) frames=${beforeFrames}->${st.frames} focus=${diag.hasFocus} vis=${diag.vis} keys=${JSON.stringify(diag.keys)}`);
     }
   }
+  if (ciSoftware && !pngBuf) {
+    await cdp.send("Runtime.evaluate", { expression: "window.requestAnimationFrame = () => 0;", returnByValue: true }).catch(() => {});
+  }
   if (!pngBuf) {
     const shot = await cdp.send("Page.captureScreenshot", { format: "png" });
     pngBuf = Buffer.from(shot.data, "base64");
@@ -362,6 +368,7 @@ async function runCase(label, query, outName, sendKeys = false, minBuckets = 4, 
   fs.writeFileSync(outPng, pngBuf);
   const stats = countCenterColorBuckets(pngBuf);
   const filteredIssues = cdp.issues.filter((s) => !s.includes("favicon.ico"));
+  await cdp.send("Runtime.evaluate", { expression: "window.__fletchMount?.dispose?.()", returnByValue: true }).catch(() => {});
   cdp.close();
   if (filteredIssues.length > 0) throw new Error(`${label}: browser issues: ${filteredIssues.join(" | ")}`);
   if (stats.buckets < minBuckets) throw new Error(`${label}: center canvas looks flat (${stats.buckets} color buckets)`);
@@ -488,6 +495,7 @@ async function runAudioWorkletCase() {
   })()`;
   const r = await cdp.send("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true });
   const filteredIssues = cdp.issues.filter((s) => !s.includes("favicon.ico"));
+  await cdp.send("Runtime.evaluate", { expression: "window.__fletchMount?.dispose?.()", returnByValue: true }).catch(() => {});
   cdp.close();
   if (r.exceptionDetails) {
     throw new Error(`audio-worklet exception: ${r.exceptionDetails.exception?.description || r.exceptionDetails.text}`);
@@ -599,6 +607,7 @@ async function runGpuMeshCase(label, backendName, outName) {
   fs.writeFileSync(outPng, pngBuf);
   const stats = countCenterColorBuckets(pngBuf);
   const filteredIssues = cdp.issues.filter((s) => !s.includes("favicon.ico"));
+  await cdp.send("Runtime.evaluate", { expression: "window.__fletchMount?.dispose?.()", returnByValue: true }).catch(() => {});
   cdp.close();
   if (filteredIssues.length > 0) throw new Error(`${label}: browser issues: ${filteredIssues.join(" | ")}`);
   if (stats.buckets < 20) throw new Error(`${label}: center canvas looks flat (${stats.buckets} color buckets)`);
@@ -676,6 +685,7 @@ async function runHdrDioramaCase(label, backendName, outName) {
   fs.writeFileSync(outPng, pngBuf);
   const stats = countCenterColorBuckets(pngBuf);
   const filteredIssues = cdp.issues.filter((s) => !s.includes("favicon.ico"));
+  await cdp.send("Runtime.evaluate", { expression: "window.__fletchMount?.dispose?.()", returnByValue: true }).catch(() => {});
   cdp.close();
   if (filteredIssues.length > 0) throw new Error(`${label}: browser issues: ${filteredIssues.join(" | ")}`);
   if (stats.buckets < 20) throw new Error(`${label}: center canvas looks flat (${stats.buckets} color buckets)`);
@@ -780,6 +790,7 @@ async function runM57DioramaCase(label, backendName, outName) {
   fs.writeFileSync(outPng, pngBuf);
   const stats = countCenterColorBuckets(pngBuf);
   const filteredIssues = cdp.issues.filter((s) => !s.includes("favicon.ico"));
+  await cdp.send("Runtime.evaluate", { expression: "window.__fletchMount?.dispose?.()", returnByValue: true }).catch(() => {});
   cdp.close();
   if (filteredIssues.length > 0) throw new Error(`${label}: browser issues: ${filteredIssues.join(" | ")}`);
   if (stats.buckets < 20) throw new Error(`${label}: center canvas looks flat (${stats.buckets} color buckets)`);
@@ -898,6 +909,7 @@ async function runM85Case(label, backendName, outName) {
   fs.writeFileSync(outPng, pngBuf);
   const stats = countCenterColorBuckets(pngBuf);
   const filteredIssues = cdp.issues.filter((s) => !s.includes("favicon.ico"));
+  await cdp.send("Runtime.evaluate", { expression: "window.__fletchMount?.dispose?.()", returnByValue: true }).catch(() => {});
   cdp.close();
   if (filteredIssues.length > 0) throw new Error(`${label}: browser issues: ${filteredIssues.join(" | ")}`);
   if (stats.buckets < 20) throw new Error(`${label}: center canvas looks flat (${stats.buckets} color buckets)`);
@@ -1055,6 +1067,7 @@ async function runSkinCase(label, backendName, outName) {
   const diffPx = countPngDiffPx(pngRest, pngPosed, 4);
   const stats = countCenterColorBuckets(pngPosed);
   const filteredIssues = cdp.issues.filter((s) => !s.includes("favicon.ico"));
+  await cdp.send("Runtime.evaluate", { expression: "window.__fletchMount?.dispose?.()", returnByValue: true }).catch(() => {});
   cdp.close();
   if (filteredIssues.length > 0) throw new Error(`${label}: browser issues: ${filteredIssues.join(" | ")}`);
   if (stats.buckets < 12) throw new Error(`${label}: center canvas looks flat (${stats.buckets} color buckets)`);
@@ -1114,6 +1127,21 @@ if (arenaPath) {
     await runCase("collision-arena-webgpu", "mode=arena&backend=webgpu&poster=1&w=1280&h=720", "poster-collision-arena.png", false, 40, false, 1280, 720);
   }
   await runCase("collision-arena-webgl2", "mode=arena&backend=webgl2&poster=1", "collision-arena-webgl2.png", false, 40);
+}
+if (lanternPath) {
+  if (!ciSoftware) {
+    await runCase("lantern-poster-webgpu", "mode=lantern&backend=webgpu&poster=1&w=1280&h=720", "poster-lantern-hollow.png", false, 40, false, 1280, 720);
+    await runCase("lantern-webgpu", "mode=lantern&backend=webgpu&poster=1&w=800&h=600", "lantern-web-webgpu.png", false, 40, false, 800, 600);
+  }
+  await runCase("lantern-webgl2", "mode=lantern&backend=webgl2&poster=1&w=800&h=600", "lantern-hollow-webgl2.png", false, 40, false, 800, 600);
+  if (!ciSoftware) {
+    const mae = computePngMae(
+      fs.readFileSync(path.join(outDir, "lantern-web-webgpu.png")),
+      fs.readFileSync(path.join(outDir, "lantern-hollow-webgl2.png")),
+    );
+    if (mae >= 8.0) throw new Error(`parity-lantern: WebGPU vs WebGL2 MAE too high (${mae.toFixed(2)} >= 8.0)`);
+    console.log(`OK parity-lantern: mae=${mae.toFixed(3)}`);
+  }
 }
 if (nebulaPath) {
   if (!ciSoftware) {
