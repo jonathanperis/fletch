@@ -3016,14 +3016,23 @@ export async function createM15WebRenderer({
   let active = null;
   activeCanvas.width = curW;
   activeCanvas.height = curH;
-  const glOpts = { onContextLost, onContextRestored, onDeviceLost };
+  let glMod = null;
+  const handleContextRestored = (ev) => {
+    if (!disposed && active && active.name === "webgl2" && glMod) {
+      try { active.dispose(); } catch {}
+      const rebuilt = glMod.createM15WebGl2Backend(activeCanvas, curW, curH, glOpts, GL2_SHARED);
+      if (rebuilt) active = rebuilt;
+    }
+    if (!disposed && typeof onContextRestored === "function") onContextRestored(ev);
+  };
+  const glOpts = { onContextLost, onContextRestored: handleContextRestored, onDeviceLost };
   const handleGpuLost = async (info) => {
     if (!disposed && preferredBackend === "auto" && fallbackOnLost && active && active.name === "webgpu") {
       const prevCanvas = activeCanvas;
       try { active.dispose(); } catch {}
-      const { createM15WebGl2Backend } = await loadWebGl2();
+      glMod = await loadWebGl2();
       if (disposed) return;
-      let glBackend = createM15WebGl2Backend(activeCanvas, curW, curH, glOpts, GL2_SHARED);
+      let glBackend = glMod.createM15WebGl2Backend(activeCanvas, curW, curH, glOpts, GL2_SHARED);
       if (!glBackend && activeCanvas.parentNode && typeof document !== "undefined" && typeof document.createElement === "function") {
         const nextCanvas = document.createElement("canvas");
         nextCanvas.id = activeCanvas.id;
@@ -3035,7 +3044,7 @@ export async function createM15WebRenderer({
         if (activeCanvas.ariaLabel) nextCanvas.ariaLabel = activeCanvas.ariaLabel;
         activeCanvas.parentNode.replaceChild(nextCanvas, activeCanvas);
         activeCanvas = nextCanvas;
-        glBackend = createM15WebGl2Backend(activeCanvas, curW, curH, glOpts, GL2_SHARED);
+        glBackend = glMod.createM15WebGl2Backend(activeCanvas, curW, curH, glOpts, GL2_SHARED);
       }
       if (glBackend) {
         active = glBackend;
@@ -3051,8 +3060,8 @@ export async function createM15WebRenderer({
     if (!active && preferredBackend === "webgpu") throw new Error("WebGPU requested but unavailable for M15");
   }
   if (!active && (preferredBackend === "auto" || preferredBackend === "webgl2")) {
-    const { createM15WebGl2Backend } = await loadWebGl2();
-    active = createM15WebGl2Backend(activeCanvas, curW, curH, glOpts, GL2_SHARED);
+    glMod = await loadWebGl2();
+    active = glMod.createM15WebGl2Backend(activeCanvas, curW, curH, glOpts, GL2_SHARED);
     if (!active && preferredBackend === "webgl2") throw new Error("WebGL2 requested but unavailable for M15");
   }
   if (!active) throw new Error("neither WebGPU nor WebGL2 available for M15");
