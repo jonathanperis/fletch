@@ -245,17 +245,20 @@ async function runCase(label, query, outName, sendKeys = false, minBuckets = 4, 
   const loaded = cdp.onceEvent("Page.loadEventFired");
   await cdp.send("Page.navigate", { url: `http://127.0.0.1:${port}/index.html?${query}` });
   await loaded;
+  await cdp.send("Page.bringToFront");
 
+  const minInitFrames = ciSoftware ? 2 : 4;
+  const initTries = ciSoftware ? 200 : 60;
   let st = null;
-  for (let i = 0; i < 60; i++) {
+  for (let i = 0; i < initTries; i++) {
     const r = await cdp.send("Runtime.evaluate", { expression: "window.__fletchStatus", returnByValue: true });
     st = r.result.value;
     if (st && st.error) throw new Error(`${label}: ${st.error}`);
-    if (st && st.ready && st.mode === expectedMode && st.preferredBackend === expectedBackend && st.frames >= 4) break;
+    if (st && st.ready && st.mode === expectedMode && st.preferredBackend === expectedBackend && st.frames >= minInitFrames) break;
     await new Promise((r) => setTimeout(r, 150));
   }
-  if (!st || !st.ready || st.mode !== expectedMode || st.preferredBackend !== expectedBackend) {
-    throw new Error(`${label}: timed out waiting for ready status matching ${expectedMode}/${expectedBackend}`);
+  if (!st || !st.ready || st.mode !== expectedMode || st.preferredBackend !== expectedBackend || st.frames < minInitFrames) {
+    throw new Error(`${label}: timed out waiting for ready status matching ${expectedMode}/${expectedBackend} frames>=${minInitFrames} (got ${st ? `${st.mode}/${st.preferredBackend} frames=${st.frames}` : "null"})`);
   }
   if (expectedBackend !== "auto" && st.backend !== expectedBackend) {
     throw new Error(`${label}: expected backend=${expectedBackend}, got actual=${st.backend}`);
@@ -279,8 +282,9 @@ async function runCase(label, query, outName, sendKeys = false, minBuckets = 4, 
       await new Promise((r) => setTimeout(r, 80));
       await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", code, key, windowsVirtualKeyCode: vk });
     }
-    const targetFrames = st.frames + 3;
-    for (let i = 0; i < 40; i++) {
+    const targetFrames = st.frames + (ciSoftware ? 2 : 3);
+    const waitTries = ciSoftware ? 300 : 40;
+    for (let i = 0; i < waitTries; i++) {
       const r = await cdp.send("Runtime.evaluate", { expression: "window.__fletchStatus", returnByValue: true });
       st = r.result.value;
       if (st.frames >= targetFrames) break;
@@ -296,25 +300,28 @@ async function runCase(label, query, outName, sendKeys = false, minBuckets = 4, 
     }
     const shotOn = await cdp.send("Page.captureScreenshot", { format: "png" });
     pngBuf = Buffer.from(shotOn.data, "base64");
+    const beforeFrames = st.frames;
     await dispatchKeys(["KeyW", "KeyC", "KeyH"]);
     if (st.camMode !== 1 || st.dspPreset !== 0) {
-      throw new Error(`${label}: KeyC/KeyH did not advance cam/shd (${st.camMode}/${st.dspPreset})`);
+      throw new Error(`${label}: KeyC/KeyH did not advance cam/shd (${st.camMode}/${st.dspPreset}) frames=${beforeFrames}->${st.frames}`);
     }
     const shotOff = await cdp.send("Page.captureScreenshot", { format: "png" });
     const diffPx = countPngDiffPx(pngBuf, Buffer.from(shotOff.data, "base64"), 3);
     if (diffPx < 1000) throw new Error(`${label}: expected visual diff after KeyW/KeyC/KeyH, got ${diffPx} px`);
+    const beforeResetFrames = st.frames;
     await dispatchKeys(["KeyR"]);
     if (st.camMode !== 0 || st.dspPreset !== 1) {
-      throw new Error(`${label}: KeyR did not reset cam=0 dsp=1 (got ${st.camMode}/${st.dspPreset})`);
+      throw new Error(`${label}: KeyR did not reset cam=0 dsp=1 (got ${st.camMode}/${st.dspPreset}) frames=${beforeResetFrames}->${st.frames}`);
     }
     extraNote = ` toggleDiff=${diffPx} reset=ok`;
   } else if (sendKeys) {
     const beforeCam = st.camMode;
     const beforeDsp = st.dspPreset;
+    const beforeFrames = st.frames;
     const keys = Array.isArray(sendKeys) ? sendKeys : ["KeyD", "KeyC", "KeyF"];
     await dispatchKeys(keys);
     if (st.camMode === beforeCam || st.dspPreset === beforeDsp) {
-      throw new Error(`${label}: CDP key input did not advance cam/dsp (${beforeCam}->${st.camMode}, ${beforeDsp}->${st.dspPreset})`);
+      throw new Error(`${label}: CDP key input did not advance cam/dsp (${beforeCam}->${st.camMode}, ${beforeDsp}->${st.dspPreset}) frames=${beforeFrames}->${st.frames}`);
     }
   }
   if (!pngBuf) {
