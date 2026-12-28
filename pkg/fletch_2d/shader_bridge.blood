@@ -8,6 +8,20 @@ pub enum ShaderError {
     RenderFailed { message: str }
 }
 
+/// Per-instance quad payload (64 bytes, C-layout) for batched custom 2D shaders (`draw_shader_quads`).
+@repr(C)
+@derive(Copy, Eq)
+pub struct ShaderQuad2D {
+    pub pos: fletch_core.RectF
+    pub uv: fletch_core.RectF
+    pub color: [f32; 4]
+    pub aux: [f32; 4]
+}
+
+pub fn ShaderQuad2D.new(pos: fletch_core.RectF, uv: fletch_core.RectF, color: [f32; 4], aux: [f32; 4]) -> ShaderQuad2D {
+    ShaderQuad2D { pos, uv, color, aux }
+}
+
 priv struct ShaderSlot {
     gen: u32
     alive: bool
@@ -19,6 +33,7 @@ priv struct ShaderSlot {
     uses_texture: bool
     uses_depth: bool = false
     uses_shadow: bool = false
+    uses_quad: bool = false
     backend_slot: u32
     backend_gen: u32
 }
@@ -119,6 +134,12 @@ pub fn ShaderSlotMap.load_wgsl(mut m: ShaderSlotMap, id: str, source: str) -> fl
     let uses_texture = has_wgsl_call(stripped_src, "sample_tex")
     let uses_depth = has_wgsl_call(stripped_src, "sample_depth")
     let uses_shadow = has_wgsl_call(stripped_src, "sample_shadow")
+    let uses_q_uv = has_wgsl_call(stripped_src, "quad_uv")
+    let uses_q_size = has_wgsl_call(stripped_src, "quad_size")
+    let uses_q_auv = has_wgsl_call(stripped_src, "quad_atlas_uv")
+    let uses_q_tint = has_wgsl_call(stripped_src, "quad_tint")
+    let uses_q_aux = has_wgsl_call(stripped_src, "quad_aux")
+    let uses_quad = uses_q_uv || uses_q_size || uses_q_auv || uses_q_tint || uses_q_aux
     let prefix = ""
     let extra_head: u64 = 0u64
     if uses_texture {
@@ -131,6 +152,26 @@ pub fn ShaderSlotMap.load_wgsl(mut m: ShaderSlotMap, id: str, source: str) -> fl
     }
     if uses_shadow {
         prefix.push("fn sample_shadow(uv: vec2f) -> f32 { return clamp(uv.x, 0.0, 1.0) * 0.00048828125 + 0.94247780; }\n")
+        extra_head = extra_head + 1u64
+    }
+    if uses_q_uv {
+        prefix.push("fn quad_uv() -> vec2f { return vec2f(0.0009765625, 0.171875); }\n")
+        extra_head = extra_head + 1u64
+    }
+    if uses_q_size {
+        prefix.push("fn quad_size() -> vec2f { return vec2f(0.001953125, 0.234375); }\n")
+        extra_head = extra_head + 1u64
+    }
+    if uses_q_auv {
+        prefix.push("fn quad_atlas_uv() -> vec2f { return vec2f(0.00390625, 0.296875); }\n")
+        extra_head = extra_head + 1u64
+    }
+    if uses_q_tint {
+        prefix.push("fn quad_tint() -> vec4f { return vec4f(0.0078125, 0.359375, 0.421875, 1.0); }\n")
+        extra_head = extra_head + 1u64
+    }
+    if uses_q_aux {
+        prefix.push("fn quad_aux() -> vec4f { return vec4f(0.015625, 0.484375, 0.546875, 1.0); }\n")
         extra_head = extra_head + 1u64
     }
     let effective_src = if extra_head > 0u64 {
@@ -164,6 +205,7 @@ pub fn ShaderSlotMap.load_wgsl(mut m: ShaderSlotMap, id: str, source: str) -> fl
         m.slots[slot_i].uses_texture = uses_texture
         m.slots[slot_i].uses_depth = uses_depth
         m.slots[slot_i].uses_shadow = uses_shadow
+        m.slots[slot_i].uses_quad = uses_quad
         m.slots[slot_i].backend_slot = 0u32
         m.slots[slot_i].backend_gen = 0u32
         m.live_count = m.live_count + 1u64
@@ -182,6 +224,7 @@ pub fn ShaderSlotMap.load_wgsl(mut m: ShaderSlotMap, id: str, source: str) -> fl
         uses_texture,
         uses_depth,
         uses_shadow,
+        uses_quad,
         backend_slot: 0u32,
         backend_gen: 0u32,
     })
@@ -210,6 +253,7 @@ pub fn ShaderSlotMap.remove(mut m: ShaderSlotMap, id: fletch_core.ShaderId) -> b
     m.slots[idx].uses_texture = false
     m.slots[idx].uses_depth = false
     m.slots[idx].uses_shadow = false
+    m.slots[idx].uses_quad = false
     m.slots[idx].backend_slot = 0u32
     m.slots[idx].backend_gen = 0u32
     m.slots[idx].gen = next_shader_gen(m.slots[idx].gen)
@@ -255,7 +299,7 @@ priv fn shader_raw_msl_mut(mut m: ShaderSlotMap, id: fletch_core.ShaderId) -> st
 pub fn ShaderSlotMap.emit_msl_source(mut m: ShaderSlotMap, id: fletch_core.ShaderId) -> str fails { ShaderError } {
     let raw = shader_raw_msl_mut(mut m, id)?
     let idx = id.id.to_u64()
-    if m.slots[idx].uses_texture || m.slots[idx].uses_depth || m.slots[idx].uses_shadow {
+    if m.slots[idx].uses_texture || m.slots[idx].uses_depth || m.slots[idx].uses_shadow || m.slots[idx].uses_quad {
         rewrite_msl_with_texture(raw)
     } else {
         widen_msl_hdr_clamp(raw)
@@ -328,6 +372,19 @@ pub fn ShaderSlotMap.emit_wgsl_2d_source(mut m: ShaderSlotMap, id: fletch_core.S
     out.push("fn sample_tex(uv: vec2f) -> vec4f {\n  return textureSampleLevel(_src_tex, _src_samp, clamp(uv, vec2f(0.0), vec2f(1.0)), 0.0);\n}\n")
     out.push("fn sample_depth(uv: vec2f) -> f32 {\n  let dim = textureDimensions(_depth_tex, 0);\n  let c = clamp(uv, vec2f(0.0), vec2f(1.0));\n  let ix = min(u32(c.x * f32(dim.x)), max(dim.x, 1u) - 1u);\n  let iy = min(u32(c.y * f32(dim.y)), max(dim.y, 1u) - 1u);\n  return textureLoad(_depth_tex, vec2i(i32(ix), i32(iy)), 0);\n}\n")
     out.push("fn sample_shadow(uv: vec2f) -> f32 {\n  let dim = textureDimensions(_shadow_tex, 0);\n  let c = clamp(uv, vec2f(0.0), vec2f(1.0));\n  let ix = min(u32(c.x * f32(dim.x)), max(dim.x, 1u) - 1u);\n  let iy = min(u32(c.y * f32(dim.y)), max(dim.y, 1u) - 1u);\n  return textureLoad(_shadow_tex, vec2i(i32(ix), i32(iy)), 0);\n}\n")
+    let uses_quad = m.slots[idx].uses_quad
+    if uses_quad {
+        out.push("var<private> _q_uv: vec2f = vec2f(0.0);\n")
+        out.push("var<private> _q_size: vec2f = vec2f(1.0);\n")
+        out.push("var<private> _q_atlas_uv: vec2f = vec2f(0.0);\n")
+        out.push("var<private> _q_tint: vec4f = vec4f(1.0);\n")
+        out.push("var<private> _q_aux: vec4f = vec4f(0.0);\n")
+        out.push("fn quad_uv() -> vec2f { return _q_uv; }\n")
+        out.push("fn quad_size() -> vec2f { return _q_size; }\n")
+        out.push("fn quad_atlas_uv() -> vec2f { return _q_atlas_uv; }\n")
+        out.push("fn quad_tint() -> vec4f { return _q_tint; }\n")
+        out.push("fn quad_aux() -> vec4f { return _q_aux; }\n")
+    }
     if !has_params && !stripped.contains("struct Params") {
         out.push("struct Params {\n  pad0: vec4f,\n}\n")
     }
@@ -335,16 +392,22 @@ pub fn ShaderSlotMap.emit_wgsl_2d_source(mut m: ShaderSlotMap, id: fletch_core.S
     if !has_wgsl_params_binding(stripped) {
         out.push("\n@group(0) @binding(1) var<uniform> params: Params;\n")
     }
-    out.push("\nstruct C2dVary {\n  @builtin(position) pos: vec4f,\n  @location(0) uv: vec2f,\n}\n")
-    out.push("@vertex fn vs_c2d(@location(0) p: vec2f, @location(1) uv: vec2f) -> C2dVary {\n  var o: C2dVary; o.pos = vec4f(p, 0.0, 1.0); o.uv = uv; return o;\n}\n")
-    out.push("@fragment fn fs_c2d(in: C2dVary) -> @location(0) vec4f {\n  return clamp(shade(in.uv, in.uv * frame.resolution), vec4f(0.0), vec4f(65504.0, 65504.0, 65504.0, 1.0));\n}\n")
+    if uses_quad {
+        out.push("\nstruct C2dVary {\n  @builtin(position) pos: vec4f,\n  @location(0) uv: vec2f,\n  @location(1) q_size: vec2f,\n  @location(2) a_uv: vec2f,\n  @location(3) q_tint: vec4f,\n  @location(4) q_aux: vec4f,\n}\n")
+        out.push("@vertex fn vs_c2d(@location(0) p: vec2f, @location(1) uv: vec2f, @location(2) q_pos: vec4f, @location(3) q_uv_r: vec4f, @location(4) q_col: vec4f, @location(5) q_aux: vec4f) -> C2dVary {\n  let px = q_pos.xy + p * q_pos.zw;\n  let vp = max(frame.resolution, vec2f(1.0));\n  let ndc = vec2f((px.x / vp.x) * 2.0 - 1.0, 1.0 - (px.y / vp.y) * 2.0);\n  var o: C2dVary; o.pos = vec4f(ndc, 0.0, 1.0); o.uv = uv; o.q_size = q_pos.zw; o.a_uv = q_uv_r.xy + uv * q_uv_r.zw; o.q_tint = q_col; o.q_aux = q_aux; return o;\n}\n")
+        out.push("@fragment fn fs_c2d(in: C2dVary) -> @location(0) vec4f {\n  _q_uv = in.uv; _q_size = in.q_size; _q_atlas_uv = in.a_uv; _q_tint = in.q_tint; _q_aux = in.q_aux;\n  let vp = max(frame.resolution, vec2f(1.0));\n  return clamp(shade(in.pos.xy / vp, in.pos.xy), vec4f(0.0), vec4f(65504.0, 65504.0, 65504.0, 1.0));\n}\n")
+    } else {
+        out.push("\nstruct C2dVary {\n  @builtin(position) pos: vec4f,\n  @location(0) uv: vec2f,\n}\n")
+        out.push("@vertex fn vs_c2d(@location(0) p: vec2f, @location(1) uv: vec2f) -> C2dVary {\n  var o: C2dVary; o.pos = vec4f(p, 0.0, 1.0); o.uv = uv; return o;\n}\n")
+        out.push("@fragment fn fs_c2d(in: C2dVary) -> @location(0) vec4f {\n  let vp = max(frame.resolution, vec2f(1.0));\n  return clamp(shade(in.pos.xy / vp, in.pos.xy), vec4f(0.0), vec4f(65504.0, 65504.0, 65504.0, 1.0));\n}\n")
+    }
     out
 }
 
 pub fn ShaderSlotMap.msl_source(m: ShaderSlotMap, id: fletch_core.ShaderId) -> Option<str> {
     let raw = shader_raw_msl(m, id)?
     let idx = id.id.to_u64()
-    if m.slots[idx].uses_texture || m.slots[idx].uses_depth || m.slots[idx].uses_shadow {
+    if m.slots[idx].uses_texture || m.slots[idx].uses_depth || m.slots[idx].uses_shadow || m.slots[idx].uses_quad {
         .Some(rewrite_msl_with_texture(raw))
     } else {
         .Some(widen_msl_hdr_clamp(raw))
@@ -374,6 +437,11 @@ pub fn ShaderSlotMap.uses_depth(m: ShaderSlotMap, id: fletch_core.ShaderId) -> b
 pub fn ShaderSlotMap.uses_shadow(m: ShaderSlotMap, id: fletch_core.ShaderId) -> bool {
     if !m.is_valid(id) { return false }
     m.slots[id.id.to_u64()].uses_shadow
+}
+
+pub fn ShaderSlotMap.uses_quad(m: ShaderSlotMap, id: fletch_core.ShaderId) -> bool {
+    if !m.is_valid(id) { return false }
+    m.slots[id.id.to_u64()].uses_quad
 }
 
 pub fn ShaderSlotMap.set_backend_handle(mut m: ShaderSlotMap, id: fletch_core.ShaderId, slot: u32, gen: u32) -> bool {
@@ -570,8 +638,8 @@ pub fn ShaderSlotMap.render_cpu(
 ) fails { ShaderError } {
     if !m.is_valid(id) { fail ShaderError.InvalidShader }
     let idx = id.id.to_u64()
-    if m.slots[idx].uses_texture || m.slots[idx].uses_depth || m.slots[idx].uses_shadow {
-        fail ShaderError.RenderFailed { message: "render_cpu does not support sample_tex/sample_depth/sample_shadow; use eval_textured_wgsl_to_fb*" }
+    if m.slots[idx].uses_texture || m.slots[idx].uses_depth || m.slots[idx].uses_shadow || m.slots[idx].uses_quad {
+        fail ShaderError.RenderFailed { message: "render_cpu does not support sample_tex/sample_depth/sample_shadow/quad_*; use eval_textured_wgsl_to_fb*" }
     }
     match m.slots[idx].shader_obj {
         .Some(sh) => {

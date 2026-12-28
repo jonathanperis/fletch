@@ -765,9 +765,11 @@ layout(location=0) in vec2 a_pos;
 layout(location=1) in vec2 a_uv;
 uniform float u_flip_y;
 out vec2 v_uv;
+out vec2 v_ndc;
 void main() {
   gl_Position = vec4(a_pos.x, a_pos.y * u_flip_y, 0.0, 1.0);
   v_uv = a_uv;
+  v_ndc = a_pos;
 }`;
 
 const GLSL_M15_VS_2D = `#version 300 es

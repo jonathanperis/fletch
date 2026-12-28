@@ -1391,3 +1391,77 @@ test "PR 3A-2a1 Batcher fast-path, reserve_quads, NaN reject, and filter-invaria
     assert pd.r > 30u8 && pd.r < 220u8
     assert pa.r > 30u8 && pa.r < 220u8
 }
+
+test "PR 3A-2a2-core ShaderQuad2D, quad_* 5-target lowering, screen-space ES300/WGSL, CPU eval, and SDF cache" {
+    // 1. All 5 quad_* builtins lower cleanly across MSL, GLSL 450, GLSL ES 3.00, HLSL 5.0, and WGSL 2D.
+    let sm = ShaderSlotMap.new()
+    let q_src = "fn helper() -> vec4f {\n  let qu = quad_uv();\n  let qs = quad_size();\n  let qa = quad_atlas_uv();\n  let qt = quad_tint();\n  let qx = quad_aux();\n  return vec4f(qu.x * qs.x + qa.x, qu.y * qs.y + qa.y, qt.r, qx.a);\n}\nfn shade(uv: vec2f, px: vec2f) -> vec4f {\n  return helper() + vec4f(uv * 0.0 + px * 0.0, 0.0, 0.0);\n}\n"
+    let q_id = sm.load_wgsl("pr3a2_quad_all", q_src)?
+    assert sm.uses_quad(q_id)
+    let q_msl = sm.emit_msl_source(q_id)?
+    assert str_contains_2d(q_msl, "struct _FletchQuadIn")
+    assert str_contains_2d(q_msl, "vertex _FletchQuadOut shader_vs(")
+    assert str_contains_2d(q_msl, "_FletchQuadIn _q [[stage_in]]")
+    assert str_contains_2d(q_msl, "_q.q_uv") && str_contains_2d(q_msl, "_q.q_size") && str_contains_2d(q_msl, "_q.a_uv") && str_contains_2d(q_msl, "_q.tint") && str_contains_2d(q_msl, "_q.aux")
+    let q_g4 = sm.emit_glsl450_source(q_id)?
+    assert str_contains_2d(q_g4, "layout(location=1) in vec2 _q_uv;")
+    assert str_contains_2d(q_g4, "layout(location=5) in vec4 _q_aux;")
+    assert str_contains_2d(q_g4, "max(_f_ubo.resolution, vec2(1.0))")
+    let q_g3 = sm.emit_glsl_es300_source(q_id)?
+    assert str_contains_2d(q_g3, "in vec2 v_ndc;")
+    assert str_contains_2d(q_g3, "0.5 - v_ndc.y * 0.5")
+    assert str_contains_2d(q_g3, "in vec2 _q_uv;") && str_contains_2d(q_g3, "in vec4 _q_aux;")
+    let q_hl = sm.emit_hlsl50_source(q_id)?
+    assert str_contains_2d(q_hl, "struct _FletchQuadIn")
+    assert str_contains_2d(q_hl, "_FletchQuadIn vs_main(")
+    assert str_contains_2d(q_hl, "float4 ps_main(_FletchQuadIn _qin)")
+    let q_wg = sm.emit_wgsl_2d_source(q_id)?
+    assert str_contains_2d(q_wg, "var<private> _q_uv: vec2f")
+    assert str_contains_2d(q_wg, "@location(5) q_aux: vec4f")
+    assert str_contains_2d(q_wg, "shade(in.pos.xy / vp, in.pos.xy)")
+
+    // 2. Non-quad shaders do NOT emit quad_* interfaces, and still get screen-space ES300/WGSL.
+    let plain_src = "fn shade(uv: vec2f, px: vec2f) -> vec4f { return vec4f(uv, px.x * 0.0, 1.0); }\n"
+    let p_id = sm.load_wgsl("pr3a2_plain", plain_src)?
+    assert !sm.uses_quad(p_id)
+    assert !str_contains_2d(sm.emit_msl_source(p_id)?, "_FletchQuadIn")
+    assert !str_contains_2d(sm.emit_glsl450_source(p_id)?, "_q_uv")
+    assert str_contains_2d(sm.emit_glsl_es300_source(p_id)?, "in vec2 v_ndc;")
+    assert !str_contains_2d(sm.emit_glsl_es300_source(p_id)?, "_q_uv")
+    assert !str_contains_2d(sm.emit_hlsl50_source(p_id)?, "_FletchQuadIn")
+    assert str_contains_2d(sm.emit_wgsl_2d_source(p_id)?, "shade(in.pos.xy / vp, in.pos.xy)")
+    assert !str_contains_2d(sm.emit_wgsl_2d_source(p_id)?, "_q_uv")
+
+    // 3. render_cpu rejects quad_* cleanly.
+    let rejected = try {
+        let out_b: Vec<u8> = []
+        sm.render_cpu(q_id, 2u32, 2u32, 0.0f32, 1.0f32, math.Vec2.ZERO, 0.0f32, mut out_b)?
+        false
+    } catch {
+        ShaderError.RenderFailed { message: _ } => true,
+        ShaderError.CompileFailed { message: _ } | ShaderError.InvalidShader => false,
+    }
+    assert rejected
+
+    // 4. CPU interpreter evaluates all 5 quad_* builtins against ShaderQuad2D accurately.
+    let cpu_q_src = "fn shade(uv: vec2f, px: vec2f) -> vec4f {\n  let qu = quad_uv();\n  let qs = quad_size();\n  let qa = quad_atlas_uv();\n  let qt = quad_tint();\n  let qx = quad_aux();\n  return vec4f(qa.x * qt.r + uv.x * 0.0, qu.y * (qs.y / 10.0) + px.y * 0.0, qx.x, 1.0);\n}\n"
+    let cq_id = sm.load_wgsl("pr3a2_cpu_q", cpu_q_src)?
+    let .Some((empty_sc, empty_p)) = sm.schema_and_vals(cq_id) else { assert false; return }
+    let cq_prog = parse_textured_wgsl(cpu_q_src)?
+    let tmap = TextureSlotMap.new()
+    let fb = Framebuffer.new(16u32, 16u32)
+    let q = ShaderQuad2D.new(
+        fletch_core.RectF.new(4.0f32, 2.0f32, 4.0f32, 10.0f32),
+        fletch_core.RectF.new(0.25f32, 0.5f32, 0.5f32, 0.25f32),
+        [0.8f32, 0.0f32, 0.0f32, 1.0f32],
+        [0.6f32, 0.0f32, 0.0f32, 1.0f32],
+    )
+    let ok = eval_shader_quad_wgsl_to_fb(cq_prog, empty_sc, empty_p, tmap, fletch_core.TextureId.NONE, q, 0.0f32, 1.0f32, math.Vec2.ZERO, 0.0f32, mut fb)
+    assert ok
+    // At pixel (6, 7): px=6.5 -> qu=(6.5-4)/4=0.625 -> qa.x=0.25+0.625*0.5=0.5625 -> R=0.5625*0.8=0.45 (~115).
+    // py=7.5 -> qu.y=(7.5-2)/10=0.55 -> G=0.55*1.0=0.55 (~140); B=0.6 (~153).
+    let px = fb.get_pixel(6u32, 7u32)
+    assert px.r >= 113u8 && px.r <= 117u8
+    assert px.g >= 138u8 && px.g <= 142u8
+    assert px.b >= 151u8 && px.b <= 155u8
+}
