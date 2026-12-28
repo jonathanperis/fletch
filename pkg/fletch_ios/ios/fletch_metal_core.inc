@@ -1464,7 +1464,7 @@ static BOOL init_metal_common(FLETCH_MTL_CTX *ctx, MTLPixelFormat colorFormat) {
     memset(&ctx->env3d, 0, sizeof(ctx->env3d));
     ctx->frameSem = dispatch_semaphore_create(FLETCH_RING_SLOTS);
     if (ctx->frameSem == nil) {
-        return nil;
+        return NO;
     }
     ctx->ringIndex = 0u;
     ctx->epochObj = [[FletchEpoch alloc] init];
