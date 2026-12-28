@@ -923,6 +923,7 @@ void fletch_ios_destroy(uint64_t handle) {
         ctx->offscreenTex = nil;
         ctx->depthTex = nil;
         ctx->whiteTex = nil;
+        ctx->screenGrabTex = nil;
         for (int i = 0; i < FLETCH_RING_SLOTS; i++) {
             ctx->vbuf[i] = nil;
             ctx->vbufPtr[i] = NULL;

@@ -1627,6 +1627,27 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
   const rtVisitedGl = new Set();
   const rtVisitingGl = new Set();
   const copiedDepthRtsGl = new Set();
+  const copiedColorRtsGl = new Set();
+  let screenGrabGl = null;
+  const ensureScreenGrabGl = (w, h, hdr) => {
+    if (!screenGrabGl || screenGrabGl.w !== w || screenGrabGl.h !== h || screenGrabGl.hdr !== hdr) {
+      if (screenGrabGl) { gl.deleteFramebuffer(screenGrabGl.fbo); gl.deleteTexture(screenGrabGl.tex); }
+      const tex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      if (hdr) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.HALF_FLOAT, null);
+      else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      const fbo = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      screenGrabGl = { tex, fbo, w, h, hdr };
+    }
+    return screenGrabGl;
+  };
   const envArrWithTex = new Float32Array(36);
   const envArrC3d = new Float32Array(36);
   let getViews = null;
@@ -1748,11 +1769,14 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
             c2dProgCache.set(skey, {
               prog,
               isQuad,
+              usesScreen: (d.flags & 16) !== 0,
               flip: gl.getUniformLocation(prog, "u_flip_y"),
               res: gl.getUniformLocation(prog, "u_res"),
               srcTex: gl.getUniformLocation(prog, "_src_tex"),
               depthTex: gl.getUniformLocation(prog, "_depth_tex"),
               shadowTex: gl.getUniformLocation(prog, "_shadow_tex"),
+              screenTex: gl.getUniformLocation(prog, "_screen_tex"),
+              screenFlip: gl.getUniformLocation(prog, "u_screen_flip_y"),
             });
           }
         }
@@ -2486,7 +2510,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
         gl.bindSampler(11, null);
       };
 
-      const emit2dAndPfxGl = (rtSlot, vpW, vpH, flipY, overlayMode, depthMapGl) => {
+      const emit2dAndPfxGl = (rtSlot, vpW, vpH, flipY, overlayMode, depthMapGl, isHdr = false, activeFbo = null) => {
         const selfTex = rtSlot > 0 ? (rtSelfTex.get(rtSlot) || 0) : 0;
         const selfDepth = rtSlot > 0 ? (rtSelfDepth.get(rtSlot) || 0) : 0;
         gl.disable(gl.DEPTH_TEST);
@@ -2583,13 +2607,27 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
             const c2 = c2ds[ci++];
             const cEnt = c2dProgCache.get(`${c2.slot}:${c2.gen}`);
             if (!cEnt) continue;
+            let scRect = null;
+            if ((c2.flags & 32) !== 0) {
+              scRect = clampScissor(c2.scX, c2.scY, c2.scW, c2.scH, vpW, vpH);
+              if (scRect.w <= 0 || scRect.h <= 0) continue;
+            }
+            let sgTex = null;
+            if (cEnt.usesScreen) {
+              const sg = ensureScreenGrabGl(vpW, vpH, Boolean(isHdr));
+              gl.disable(gl.SCISSOR_TEST);
+              gl.colorMask(true, true, true, true);
+              gl.bindFramebuffer(gl.READ_FRAMEBUFFER, activeFbo);
+              gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, sg.fbo);
+              gl.blitFramebuffer(0, 0, vpW, vpH, 0, 0, vpW, vpH, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+              gl.bindFramebuffer(gl.FRAMEBUFFER, activeFbo);
+              sgTex = sg.tex;
+            }
             setGlBlend(decodeBlend2d(c2.flags));
             applyGlStencil(c2.stencilMode, c2.stencilRef);
-            if ((c2.flags & 32) !== 0) {
-              const sc = clampScissor(c2.scX, c2.scY, c2.scW, c2.scH, vpW, vpH);
-              if (sc.w <= 0 || sc.h <= 0) continue;
+            if (scRect) {
               gl.enable(gl.SCISSOR_TEST);
-              gl.scissor(sc.x, flipY < 0 ? sc.y : (vpH - sc.y - sc.h), sc.w, sc.h);
+              gl.scissor(scRect.x, flipY < 0 ? scRect.y : (vpH - scRect.y - scRect.h), scRect.w, scRect.h);
             } else {
               gl.disable(gl.SCISSOR_TEST);
             }
@@ -2598,6 +2636,13 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
             if (cEnt.srcTex) gl.uniform1i(cEnt.srcTex, 0);
             if (cEnt.depthTex) gl.uniform1i(cEnt.depthTex, 1);
             if (cEnt.shadowTex) gl.uniform1i(cEnt.shadowTex, 2);
+            if (cEnt.usesScreen) {
+              gl.activeTexture(gl.TEXTURE3);
+              gl.bindTexture(gl.TEXTURE_2D, sgTex);
+              gl.bindSampler(3, glSamplers[1]);
+              if (cEnt.screenTex) gl.uniform1i(cEnt.screenTex, 3);
+              if (cEnt.screenFlip) gl.uniform1f(cEnt.screenFlip, flipY);
+            }
             gl.activeTexture(gl.TEXTURE2);
             gl.bindSampler(2, null);
             gl.bindTexture(gl.TEXTURE_2D, (ex.hasShadow && ex.shadowMapSize > 0 && shadowTex) || dummyDepthTex);
@@ -2624,6 +2669,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
               gl.drawArrays(gl.TRIANGLES, c2.idx * 6, 6);
             }
             gl.bindSampler(0, null);
+            if (cEnt.usesScreen) gl.bindSampler(3, null);
             gl.disable(gl.SCISSOR_TEST);
           }
         }
@@ -2693,12 +2739,16 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
         if (rt.copyDepthFromRt > 0 && rt.copyDepthFromRt !== rt.rtSlot) {
           visitRtGl(rtBySlotGl.get(rt.copyDepthFromRt));
         }
+        if (rt.copyColorFromRt > 0 && rt.copyColorFromRt !== rt.rtSlot) {
+          visitRtGl(rtBySlotGl.get(rt.copyColorFromRt));
+        }
         rtVisitingGl.delete(rt.rtSlot);
         rtVisitedGl.add(rt.rtSlot);
         orderedRtsGl.push(rt);
       };
       for (const rt of byPassGl) visitRtGl(rt);
       copiedDepthRtsGl.clear();
+      copiedColorRtsGl.clear();
       for (const rt of orderedRtsGl) {
         if (!seenRtSlots.has(rt.rtSlot)) continue;
         const cached = rtCache.get(rt.rtSlot);
@@ -2709,10 +2759,11 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
         gl.disable(gl.SCISSOR_TEST);
         gl.clearColor(rc.r, rc.g, rc.b, rc.a);
         gl.clearDepth(1.0);
-        gl.clear(gl.COLOR_BUFFER_BIT | (copiedDepthRtsGl.has(rt.rtSlot) ? 0 : gl.DEPTH_BUFFER_BIT));
+        const clearBits = (copiedColorRtsGl.has(rt.rtSlot) ? 0 : gl.COLOR_BUFFER_BIT) | (copiedDepthRtsGl.has(rt.rtSlot) ? 0 : gl.DEPTH_BUFFER_BIT);
+        if (clearBits !== 0) gl.clear(clearBits);
         gl.bindFramebuffer(gl.FRAMEBUFFER, cached.colorFbo);
         if (cached.stencilRb) { gl.stencilMask(0xFF); gl.clearStencil(0); gl.clear(gl.STENCIL_BUFFER_BIT); }
-        emit2dAndPfxGl(rt.rtSlot, rt.width, rt.height, -1.0, false, depthMapGl);
+        emit2dAndPfxGl(rt.rtSlot, rt.width, rt.height, -1.0, false, depthMapGl, cached.hdr, cached.colorFbo);
         gl.bindFramebuffer(gl.FRAMEBUFFER, cached.fbo);
         const rtHasSkyGl = (ex.hasSkybox & 1) !== 0 && (ex.hasSkybox >>> 8) === rt.rtSlot;
         emit3d(rt.rtSlot, rt.width, rt.height, -1.0, rtHasSkyGl, depthMapGl, 0);
@@ -2738,7 +2789,20 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
         // Bind color-only FBO during overlay PostFX so reading this RT's depthTex never triggers a GL feedback loop.
         gl.bindFramebuffer(gl.FRAMEBUFFER, cached.colorFbo);
         if (rt.depthTexSlot !== 0 && !copiedDepthRtsGl.has(rt.rtSlot)) depthMapGl.set(rt.depthTexSlot, cached.depthTex);
-        emit2dAndPfxGl(rt.rtSlot, rt.width, rt.height, -1.0, true, depthMapGl);
+        emit2dAndPfxGl(rt.rtSlot, rt.width, rt.height, -1.0, true, depthMapGl, cached.hdr, cached.colorFbo);
+        for (const dstRt of orderedRtsGl) {
+          if (dstRt.copyColorFromRt === rt.rtSlot && dstRt.rtSlot !== rt.rtSlot) {
+            const dstCached = rtCache.get(dstRt.rtSlot);
+            if (dstCached && dstCached.w === cached.w && dstCached.h === cached.h && dstCached.hdr === cached.hdr) {
+              gl.bindFramebuffer(gl.READ_FRAMEBUFFER, cached.colorFbo);
+              gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, dstCached.colorFbo);
+              gl.blitFramebuffer(0, 0, cached.w, cached.h, 0, 0, dstCached.w, dstCached.h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+              gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+              gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+              copiedColorRtsGl.add(dstRt.rtSlot);
+            }
+          }
+        }
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         if (rt.texSlot !== 0) texMap.set(rt.texSlot, cached.colorTex);
       }
@@ -2753,10 +2817,10 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
       gl.clearDepth(1.0);
       gl.clearStencil(0);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
-      emit2dAndPfxGl(0, curW, curH, 1.0, false, depthMapGl);
+      emit2dAndPfxGl(0, curW, curH, 1.0, false, depthMapGl, false, null);
       const mainHasSkyGl = (ex.hasSkybox & 1) !== 0 && (ex.hasSkybox >>> 8) === 0;
       emit3d(0, curW, curH, 1.0, mainHasSkyGl, depthMapGl);
-      emit2dAndPfxGl(0, curW, curH, 1.0, true, depthMapGl);
+      emit2dAndPfxGl(0, curW, curH, 1.0, true, depthMapGl, false, null);
       gl.bindVertexArray(null);
       tb3VertCount = 0;
       skinSd3Map.clear();
@@ -2913,6 +2977,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
       glAnisoSamplers.clear();
       gl.deleteTexture(whiteTex);
       gl.deleteTexture(dummyDepthTex);
+      if (screenGrabGl) { gl.deleteFramebuffer(screenGrabGl.fbo); gl.deleteTexture(screenGrabGl.tex); screenGrabGl = null; }
     },
   };
 }
