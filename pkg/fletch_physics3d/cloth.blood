@@ -102,6 +102,9 @@ pub struct Cloth3D {
     priv bend_quads: Vec<ClothBendQuad3D>
     priv bend_lambdas: Vec<f32>
     priv body_pins: Vec<ClothBodyPin3D>
+    priv pin_csr_offsets: Vec<u32>
+    priv pin_csr_constraints: Vec<u32>
+    priv pin_csr_dirty: bool
 }
 
 pub fn Cloth3D.empty() -> Cloth3D {
@@ -135,6 +138,9 @@ pub fn Cloth3D.empty() -> Cloth3D {
         bend_quads: [],
         bend_lambdas: [],
         body_pins: [],
+        pin_csr_offsets: [],
+        pin_csr_constraints: [],
+        pin_csr_dirty: false,
     }
 }
 
@@ -537,20 +543,24 @@ pub fn cloth_xpbd_solve_color_x8(
 priv fn cloth_quad_dihedral_angle(pos: [math.Vec3], i0: u32, i1: u32, i2: u32, i3: u32) -> f32 {
     let n = pos.len()
     let a0 = i0.to_u64(); let a1 = i1.to_u64(); let a2 = i2.to_u64(); let a3 = i3.to_u64()
-    if a0 >= n || a1 >= n || a2 >= n || a3 >= n { return 3.14159265f32 }
+    if a0 >= n || a1 >= n || a2 >= n || a3 >= n { return 0.0f32 }
     let p0 = pos[a0]
     let p1 = pos[a1].sub(p0)
     let p2 = pos[a2].sub(p0)
     let p3 = pos[a3].sub(p0)
     let c1 = p1.cross(p2)
-    let c2 = p1.cross(p3)
+    let c2 = p3.cross(p1)
     let l1 = c1.length()
     let l2 = c2.length()
-    if !std.f32.is_finite(l1) || !std.f32.is_finite(l2) || l1 <= 1e-6f32 || l2 <= 1e-6f32 {
-        return 3.14159265f32
+    let p1_len = p1.length()
+    if !std.f32.is_finite(l1) || !std.f32.is_finite(l2) || !std.f32.is_finite(p1_len) || l1 <= 1e-6f32 || l2 <= 1e-6f32 || p1_len <= 1e-6f32 {
+        return 0.0f32
     }
-    let d = std.f32.clamp(c1.scale(1.0f32 / l1).dot(c2.scale(1.0f32 / l2)), -1.0f32, 1.0f32)
-    std.f32.acos(d)
+    let m1 = c1.scale(1.0f32 / l1)
+    let m2 = c2.scale(1.0f32 / l2)
+    let e_hat = p1.scale(1.0f32 / p1_len)
+    let d = std.f32.clamp(m1.dot(m2), -1.0f32, 1.0f32)
+    std.f32.atan2(m1.cross(m2).dot(e_hat), d)
 }
 
 pub fn cloth_xpbd_solve_dihedral_bend(
@@ -579,47 +589,55 @@ pub fn cloth_xpbd_solve_dihedral_bend(
         let p2 = math.Vec3.new(px[i2], py[i2], pz[i2]).sub(p0)
         let p3 = math.Vec3.new(px[i3], py[i3], pz[i3]).sub(p0)
         let c1 = p1.cross(p2)
-        let c2 = p1.cross(p3)
+        let c2 = p3.cross(p1)
         let l1 = c1.length()
         let l2 = c2.length()
-        if !std.f32.is_finite(l1) || !std.f32.is_finite(l2) || l1 <= 1e-6f32 || l2 <= 1e-6f32 { continue }
-        let n1 = c1.scale(1.0f32 / l1)
-        let n2 = c2.scale(1.0f32 / l2)
-        let d = std.f32.clamp(n1.dot(n2), -1.0f32, 1.0f32)
-        let sin_sq = std.f32.max(0.0f32, 1.0f32 - d * d)
-        if sin_sq <= 1e-6f32 { continue }
-        let q2 = p1.cross(n2).add(n1.cross(p1).scale(d)).scale(1.0f32 / l1)
-        let q3 = p1.cross(n1).add(n2.cross(p1).scale(d)).scale(1.0f32 / l2)
-        let q1 = p2.cross(n2).add(n1.cross(p2).scale(d)).scale(-1.0f32 / l1).sub(p3.cross(n1).add(n2.cross(p3).scale(d)).scale(1.0f32 / l2))
+        let p1_len = p1.length()
+        if !std.f32.is_finite(l1) || !std.f32.is_finite(l2) || !std.f32.is_finite(p1_len) || l1 <= 1e-6f32 || l2 <= 1e-6f32 || p1_len <= 1e-6f32 { continue }
+        let inv_l1 = 1.0f32 / l1
+        let inv_l2 = 1.0f32 / l2
+        let m1 = c1.scale(inv_l1)
+        let m2 = c2.scale(inv_l2)
+        let e_hat = p1.scale(1.0f32 / p1_len)
+        let d = std.f32.clamp(m1.dot(m2), -1.0f32, 1.0f32)
+        let signed_theta = std.f32.atan2(m1.cross(m2).dot(e_hat), d)
+        let err = signed_theta - q.rest_angle
+        if err > 3.14159265f32 {
+            err = err - 6.2831853f32
+        } else if err < -3.14159265f32 {
+            err = err + 6.2831853f32
+        }
+        if !std.f32.is_finite(err) || std.f32.abs(err) <= 1e-6f32 { continue }
+        // Exact singularity-free Bridson/Grinspun signed dihedral angle gradients.
+        let inv_e_l1 = inv_l1 / p1_len
+        let inv_e_l2 = inv_l2 / p1_len
+        let q2 = m1.scale(-p1_len * inv_l1)
+        let q3 = m2.scale(-p1_len * inv_l2)
+        let q1 = m1.scale(p2.dot(p1) * inv_e_l1).add(m2.scale(p3.dot(p1) * inv_e_l2))
         let q0 = q1.add(q2).add(q3).neg()
         let sum_w = w0 * q0.length_sq() + w1 * q1.length_sq() + w2 * q2.length_sq() + w3 * q3.length_sq()
         if !std.f32.is_finite(sum_w) || sum_w <= 1e-10f32 { continue }
         let comp = if compliance_override >= 0.0f32 { compliance_override } else { std.f32.max(q.compliance, 0.0f32) }
         let alpha_t = comp * inv_dt2
-        let denom = sum_w + alpha_t * sin_sq
+        let denom = sum_w + alpha_t
         if !std.f32.is_finite(denom) || denom <= 1e-10f32 { continue }
-        let sin_t = std.f32.sqrt(sin_sq)
-        let err = std.f32.acos(d) - q.rest_angle
-        let s = -sin_t * (err + alpha_t * lambdas[qi]) / denom
-        if !std.f32.is_finite(s) { continue }
-        let dlam = s * sin_t
-        if std.f32.is_finite(dlam) {
-            lambdas[qi] = lambdas[qi] + dlam
-        }
+        let dlam = -(err + alpha_t * lambdas[qi]) / denom
+        if !std.f32.is_finite(dlam) { continue }
+        lambdas[qi] = lambdas[qi] + dlam
         if w0 > 0.0f32 {
-            let np0 = math.Vec3.new(px[i0], py[i0], pz[i0]).add(q0.scale(w0 * s))
+            let np0 = math.Vec3.new(px[i0], py[i0], pz[i0]).add(q0.scale(w0 * dlam))
             if np0.is_finite() { px[i0] = np0.x; py[i0] = np0.y; pz[i0] = np0.z }
         }
         if w1 > 0.0f32 {
-            let np1 = math.Vec3.new(px[i1], py[i1], pz[i1]).add(q1.scale(w1 * s))
+            let np1 = math.Vec3.new(px[i1], py[i1], pz[i1]).add(q1.scale(w1 * dlam))
             if np1.is_finite() { px[i1] = np1.x; py[i1] = np1.y; pz[i1] = np1.z }
         }
         if w2 > 0.0f32 {
-            let np2 = math.Vec3.new(px[i2], py[i2], pz[i2]).add(q2.scale(w2 * s))
+            let np2 = math.Vec3.new(px[i2], py[i2], pz[i2]).add(q2.scale(w2 * dlam))
             if np2.is_finite() { px[i2] = np2.x; py[i2] = np2.y; pz[i2] = np2.z }
         }
         if w3 > 0.0f32 {
-            let np3 = math.Vec3.new(px[i3], py[i3], pz[i3]).add(q3.scale(w3 * s))
+            let np3 = math.Vec3.new(px[i3], py[i3], pz[i3]).add(q3.scale(w3 * dlam))
             if np3.is_finite() { px[i3] = np3.x; py[i3] = np3.y; pz[i3] = np3.z }
         }
     }
@@ -867,6 +885,9 @@ pub fn Cloth3D.grid(
         bend_quads,
         bend_lambdas,
         body_pins: [],
+        pin_csr_offsets: [],
+        pin_csr_constraints: [],
+        pin_csr_dirty: true,
     }
 }
 
@@ -952,6 +973,9 @@ pub fn Cloth3D.rope(
         bend_quads: [],
         bend_lambdas: [],
         body_pins: [],
+        pin_csr_offsets: [],
+        pin_csr_constraints: [],
+        pin_csr_dirty: false,
     }
 }
 
@@ -1051,11 +1075,50 @@ pub fn Cloth3D.attach_pin_to_body(mut c: Cloth3D, particle_idx: u64, body: Body3
         }
     }
     c.body_pins.push(ClothBodyPin3D { particle: p_u, body, local_offset })
+    c.pin_csr_dirty = true
     true
 }
 
 pub fn Cloth3D.clear_body_pins(mut c: Cloth3D) {
     c.body_pins.clear()
+}
+
+priv fn cloth_ensure_pin_csr(mut c: Cloth3D) {
+    let pn = c.pos.len()
+    if !c.pin_csr_dirty && c.pin_csr_offsets.len() == pn + 1u64 { return }
+    c.pin_csr_offsets.clear()
+    c.pin_csr_constraints.clear()
+    for _i in 0..(pn + 1u64) { c.pin_csr_offsets.push(0u32) }
+    let cn = c.constraints.len()
+    for ci in 0..cn {
+        let a = c.constraints[ci].a.to_u64()
+        let b = c.constraints[ci].b.to_u64()
+        if a < pn { c.pin_csr_offsets[a + 1u64] = c.pin_csr_offsets[a + 1u64] + 1u32 }
+        if b < pn && b != a { c.pin_csr_offsets[b + 1u64] = c.pin_csr_offsets[b + 1u64] + 1u32 }
+    }
+    for i in 0..pn {
+        c.pin_csr_offsets[i + 1u64] = c.pin_csr_offsets[i + 1u64] + c.pin_csr_offsets[i]
+    }
+    let total = c.pin_csr_offsets[pn].to_u64()
+    for _k in 0..total { c.pin_csr_constraints.push(0u32) }
+    let cursor: Vec<u32> = Vec.with_capacity(pn)
+    for i in 0..pn { cursor.push(c.pin_csr_offsets[i]) }
+    for ci in 0..cn {
+        let cu = ci.to_u32()
+        let a = c.constraints[ci].a.to_u64()
+        let b = c.constraints[ci].b.to_u64()
+        if a < pn {
+            let dst = cursor[a].to_u64()
+            c.pin_csr_constraints[dst] = cu
+            cursor[a] = cursor[a] + 1u32
+        }
+        if b < pn && b != a {
+            let dst = cursor[b].to_u64()
+            c.pin_csr_constraints[dst] = cu
+            cursor[b] = cursor[b] + 1u32
+        }
+    }
+    c.pin_csr_dirty = false
 }
 
 pub fn Cloth3D.body_pin_count(c: view Cloth3D) -> u64 {
@@ -1479,12 +1542,12 @@ priv fn cloth_step_inner_ex(
                         )
                     }
                 }
-            }
-            if use_dihedral {
-                cloth_xpbd_solve_dihedral_bend(
-                    mut c.px, mut c.py, mut c.pz, c.inv_mass,
-                    c.bend_quads, mut c.bend_lambdas, cfg.dihedral_bend_compliance, inv_dt2,
-                )
+                if use_dihedral {
+                    cloth_xpbd_solve_dihedral_bend(
+                        mut c.px, mut c.py, mut c.pz, c.inv_mass,
+                        c.bend_quads, mut c.bend_lambdas, cfg.dihedral_bend_compliance, inv_dt2,
+                    )
+                }
             }
             for i in 0..pn {
                 c.pos[i] = math.Vec3.new(c.px[i], c.py[i], c.pz[i])

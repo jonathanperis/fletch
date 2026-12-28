@@ -118,6 +118,8 @@ pub struct PrepTgsScratch3D {
     pub orig_ci: Vec<u32>
     pub col_start: [u32; 12]
     pub col_count: [u32; 12]
+    pub col_hard_count: [u32; 12]
+    pub body_in_joint_island: Vec<u8>
 }
 
 pub fn PrepTgsScratch3D.new(cap: u64) -> PrepTgsScratch3D {
@@ -160,6 +162,8 @@ pub fn PrepTgsScratch3D.new(cap: u64) -> PrepTgsScratch3D {
         orig_ci: Vec.filled(c, 0u32),
         col_start: [0u32; 12],
         col_count: [0u32; 12],
+        col_hard_count: [0u32; 12],
+        body_in_joint_island: [],
     }
 }
 
@@ -810,11 +814,11 @@ priv fn tgs_to_world(ax: [math.Vec3; 3], pos: math.Vec3, v: math.Vec3) -> math.V
 }
 
 priv fn tgs_clip_poly_plane(
-    pts_in: [math.Vec3; 16],
+    pts_in: [math.Vec3; 32],
     in_n: u64,
     plane_p: math.Vec3,
     plane_n: math.Vec3,
-    mut pts_out: [math.Vec3; 16],
+    mut pts_out: [math.Vec3; 32],
 ) -> u64 {
     if in_n == 0u64 { return 0u64 }
     let out_n = 0u64
@@ -827,13 +831,13 @@ priv fn tgs_clip_poly_plane(
         let cur_in = d_cur <= 1e-5f32
         if prev_in != cur_in {
             let denom = d_prev - d_cur
-            if std.f32.abs(denom) > 1e-7f32 && out_n < 16u64 {
+            if std.f32.abs(denom) > 1e-7f32 && out_n < 32u64 {
                 let t = std.f32.clamp(d_prev / denom, 0.0f32, 1.0f32)
                 pts_out[out_n] = prev.add(cur.sub(prev).scale(t))
                 out_n = out_n + 1u64
             }
         }
-        if cur_in && out_n < 16u64 {
+        if cur_in && out_n < 32u64 {
             pts_out[out_n] = cur
             out_n = out_n + 1u64
         }
@@ -873,11 +877,10 @@ priv fn hull_clip_against_ref_face(
 
     // Collect directed edges of all coplanar triangles belonging to the reference polygon face.
     // Shared interior triangulation diagonals appear in opposite directions and cancel out.
-    let e_a: [u32; 24] = [0u32; 24]
-    let e_b: [u32; 24] = [0u32; 24]
+    let e_a: [u32; 192] = [0u32; 192]
+    let e_b: [u32; 192] = [0u32; 192]
     let e_n = 0u64
-    for fi in 0..nf_r {
-        if e_n >= 24u64 { break }
+    let truncated = for fi in 0..nf_r {
         let fn_w = tgs_to_world_dir(ref_ax, ref_hull.face_normals[fi]).normalize_or_zero()
         if fn_w.dot(rn) < 0.999f32 { continue }
         let tb = fi * 3u64
@@ -887,22 +890,34 @@ priv fn hull_clip_against_ref_face(
         if i0.to_u64() >= vn_r || i1.to_u64() >= vn_r || i2.to_u64() >= vn_r { continue }
         let v0 = tgs_to_world(ref_ax, ref_p, ref_hull.vertices[i0.to_u64()])
         if std.f32.abs(v0.sub(r_plane_p).dot(rn)) > 1e-4f32 { continue }
+        if e_n + 3u64 > 192u64 {
+            break true
+        }
         let tri_e: [u32; 6] = [i0, i1, i1, i2, i2, i0]
         for ek in 0..3u64 {
-            if e_n >= 24u64 { break }
             let ea = tri_e[ek * 2u64]
             let eb = tri_e[ek * 2u64 + 1u64]
             e_a[e_n] = ea; e_b[e_n] = eb; e_n = e_n + 1u64
         }
+    } else { false }
+    if truncated {
+        e_n = 0u64
+        let r0 = ref_hull.face_tris[r_base]
+        let r1 = ref_hull.face_tris[r_base + 1u64]
+        let r2 = ref_hull.face_tris[r_base + 2u64]
+        if r0.to_u64() >= vn_r || r1.to_u64() >= vn_r || r2.to_u64() >= vn_r { return }
+        e_a[0u64] = r0; e_b[0u64] = r1
+        e_a[1u64] = r1; e_b[1u64] = r2
+        e_a[2u64] = r2; e_b[2u64] = r0
+        e_n = 3u64
     }
     if e_n == 0u64 { return }
 
     // Pre-extract outer boundary side planes (edges with no opposing coplanar edge).
-    let plane_p: [math.Vec3; 12] = [math.Vec3.ZERO; 12]
-    let plane_n: [math.Vec3; 12] = [math.Vec3.ZERO; 12]
+    let plane_p: [math.Vec3; 64] = [math.Vec3.ZERO; 64]
+    let plane_n: [math.Vec3; 64] = [math.Vec3.ZERO; 64]
     let p_cnt = 0u64
-    for ei in 0..e_n {
-        if p_cnt >= 12u64 { break }
+    let plane_trunc = for ei in 0..e_n {
         let a = e_a[ei]
         let b = e_b[ei]
         let va = tgs_to_world(ref_ax, ref_p, ref_hull.vertices[a.to_u64()])
@@ -924,9 +939,34 @@ priv fn hull_clip_against_ref_face(
             }
         } else { false }
         if !dup_p {
+            if p_cnt >= 64u64 {
+                break true
+            }
             plane_p[p_cnt] = va
             plane_n[p_cnt] = sn
             p_cnt = p_cnt + 1u64
+        }
+    } else { false }
+    if plane_trunc {
+        p_cnt = 0u64
+        let r0 = ref_hull.face_tris[r_base].to_u64()
+        let r1 = ref_hull.face_tris[r_base + 1u64].to_u64()
+        let r2 = ref_hull.face_tris[r_base + 2u64].to_u64()
+        if r0 >= vn_r || r1 >= vn_r || r2 >= vn_r { return }
+        let tri_v: [math.Vec3; 3] = [
+            tgs_to_world(ref_ax, ref_p, ref_hull.vertices[r0]),
+            tgs_to_world(ref_ax, ref_p, ref_hull.vertices[r1]),
+            tgs_to_world(ref_ax, ref_p, ref_hull.vertices[r2]),
+        ]
+        for ek in 0..3u64 {
+            let va = tri_v[ek]
+            let vb = tri_v[(ek + 1u64) % 3u64]
+            let s_dir = vb.sub(va).cross(rn)
+            if s_dir.length_sq() > 1e-10f32 {
+                plane_p[p_cnt] = va
+                plane_n[p_cnt] = s_dir.normalize_or_zero()
+                p_cnt = p_cnt + 1u64
+            }
         }
     }
     if p_cnt == 0u64 { return }
@@ -937,8 +977,8 @@ priv fn hull_clip_against_ref_face(
     let inc_i0 = inc_hull.face_tris[inc_tb0].to_u64()
     if inc_i0 >= vn_i { return }
     let inc_p0 = tgs_to_world(inc_ax, inc_p, inc_hull.vertices[inc_i0])
-    let buf_a: [math.Vec3; 16] = [math.Vec3.ZERO; 16]
-    let buf_b: [math.Vec3; 16] = [math.Vec3.ZERO; 16]
+    let buf_a: [math.Vec3; 32] = [math.Vec3.ZERO; 32]
+    let buf_b: [math.Vec3; 32] = [math.Vec3.ZERO; 32]
 
     for fi in 0..nf_i {
         if cn >= 16u64 { break }

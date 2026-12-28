@@ -7,7 +7,7 @@ priv const FPS3_MAGIC_0: u8 = 70u8 // 'F'
 priv const FPS3_MAGIC_1: u8 = 80u8 // 'P'
 priv const FPS3_MAGIC_2: u8 = 83u8 // 'S'
 priv const FPS3_MAGIC_3: u8 = 51u8 // '3'
-priv const FPS3_VERSION: u32 = 1u32
+priv const FPS3_VERSION: u32 = 2u32
 priv const FPS3_MAX_WIRE_BYTES: u64 = 16777216u64
 
 /// Complete deterministic snapshot of `PhysicsWorld3D` simulation state including
@@ -289,6 +289,31 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
         } else { false }
         if dup_j { return false }
     }
+    // Validate alive joints reference live bodies with matching generations.
+    for i in 0..nj {
+        let j: view Joint3D = snap.joints[i]
+        if !j.alive { continue }
+        if !j.body_a.is_none() {
+            let ia = j.body_a.id.to_u64()
+            if ia >= nb || !snap.bodies[ia].alive || snap.bodies[ia].gen != j.body_a.gen { return false }
+        }
+        let ib = j.body_b.id.to_u64()
+        if j.body_b.is_none() || ib >= nb || !snap.bodies[ib].alive || snap.bodies[ib].gen != j.body_b.gen { return false }
+    }
+    // Validate mc_indices bounds/uniqueness and mc_lx length before mutating `w`.
+    let en_chk = snap.mc_indices.len()
+    for i in 0..en_chk {
+        let slot = snap.mc_indices[i].to_u64()
+        if slot >= mc_cap || i * 4u64 + 3u64 >= snap.mc_lx.len() { return false }
+        let dup_mc = for k in 0..i {
+            if snap.mc_indices[k] == snap.mc_indices[i] { break true }
+        } else { false }
+        if dup_mc { return false }
+    }
+    // Validate rc_keys non-decreasing sorted order.
+    for i in 1..snap.rc_pair_count {
+        if i >= snap.rc_keys.len() || snap.rc_keys[i] < snap.rc_keys[i - 1u64] { return false }
+    }
 
     w.gravity_v = snap.gravity_v
     w.enable_sleep = snap.enable_sleep
@@ -342,22 +367,20 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
     for i in 0..en {
         let slot = snap.mc_indices[i].to_u64()
         let src_b = i * 4u64
-        if slot < mc_cap && src_b + 3u64 < snap.mc_lx.len() {
-            w.manifold_cache.keys[slot] = snap.mc_keys[i]
-            w.manifold_cache.gen_a[slot] = snap.mc_gen_a[i]
-            w.manifold_cache.gen_b[slot] = snap.mc_gen_b[i]
-            w.manifold_cache.stamps[slot] = snap.mc_stamps[i]
-            w.manifold_cache.cnt[slot] = snap.mc_cnt[i]
-            let dst_b = slot * 4u64
-            for m in 0..4u64 {
-                w.manifold_cache.lx[dst_b + m] = snap.mc_lx[src_b + m]
-                w.manifold_cache.ly[dst_b + m] = snap.mc_ly[src_b + m]
-                w.manifold_cache.lz[dst_b + m] = snap.mc_lz[src_b + m]
-                w.manifold_cache.jn[dst_b + m] = snap.mc_jn[src_b + m]
-                w.manifold_cache.jtx[dst_b + m] = snap.mc_jtx[src_b + m]
-                w.manifold_cache.jty[dst_b + m] = snap.mc_jty[src_b + m]
-                w.manifold_cache.jtz[dst_b + m] = snap.mc_jtz[src_b + m]
-            }
+        w.manifold_cache.keys[slot] = snap.mc_keys[i]
+        w.manifold_cache.gen_a[slot] = snap.mc_gen_a[i]
+        w.manifold_cache.gen_b[slot] = snap.mc_gen_b[i]
+        w.manifold_cache.stamps[slot] = snap.mc_stamps[i]
+        w.manifold_cache.cnt[slot] = snap.mc_cnt[i]
+        let dst_b = slot * 4u64
+        for m in 0..4u64 {
+            w.manifold_cache.lx[dst_b + m] = snap.mc_lx[src_b + m]
+            w.manifold_cache.ly[dst_b + m] = snap.mc_ly[src_b + m]
+            w.manifold_cache.lz[dst_b + m] = snap.mc_lz[src_b + m]
+            w.manifold_cache.jn[dst_b + m] = snap.mc_jn[src_b + m]
+            w.manifold_cache.jtx[dst_b + m] = snap.mc_jtx[src_b + m]
+            w.manifold_cache.jty[dst_b + m] = snap.mc_jty[src_b + m]
+            w.manifold_cache.jtz[dst_b + m] = snap.mc_jtz[src_b + m]
         }
     }
 
@@ -434,20 +457,44 @@ priv fn fnv_f64(h: u64, v: f64) -> u64 {
 
 priv fn checksum_state_core(
     gravity_v: math.Vec3,
+    enable_sleep: bool,
+    sleep_lin_tol: f32,
+    sleep_ang_tol: f32,
+    sleep_time_threshold: f32,
+    use_tgs_solver: bool,
     bodies: [Body3D],
+    prev_pos: [math.Vec3],
+    prev_rot: [math.Quat],
     joints: [Joint3D],
     joint_states: [JointSolverState3D],
     joint_ext_states: [JointExtState3D],
+    broken_joints: [BrokenJointEvent3D],
     live_count: u32,
     live_joints: u32,
     world_all_asleep: bool,
     mc_stamp: u32,
     rc_pair_count: u64,
+    rc_contact_count: u64,
     rc_keys: [u64],
+    rc_start: [u32],
     rc_cnt: [u8],
+    rc_ax: [f32],
+    rc_ay: [f32],
+    rc_az: [f32],
+    rc_bx: [f32],
+    rc_by: [f32],
+    rc_bz: [f32],
+    rc_qa: [math.Quat],
+    rc_qb: [math.Quat],
+    rc_contacts: [Contact3D],
 ) -> u64 {
     let h = 14695981039346656037u64
     h = fnv_v3(h, gravity_v)
+    h = fnv_u8(h, if enable_sleep { 1u8 } else { 0u8 })
+    h = fnv_f32(h, sleep_lin_tol)
+    h = fnv_f32(h, sleep_ang_tol)
+    h = fnv_f32(h, sleep_time_threshold)
+    h = fnv_u8(h, if use_tgs_solver { 1u8 } else { 0u8 })
     h = fnv_u32(h, live_count)
     h = fnv_u32(h, live_joints)
     h = fnv_u8(h, if world_all_asleep { 1u8 } else { 0u8 })
@@ -470,6 +517,8 @@ priv fn checksum_state_core(
         h = fnv_u8(h, if b.is_sleeping { 1u8 } else { 0u8 })
         h = fnv_f32(h, b.sleep_timer)
         h = fnv_u32(h, b.island_id)
+        if i < prev_pos.len() { h = fnv_v3(h, prev_pos[i]) }
+        if i < prev_rot.len() { h = fnv_q(h, prev_rot[i]) }
     }
     for j in 0..joints.len() {
         let jn: view Joint3D = joints[j]
@@ -489,24 +538,59 @@ priv fn checksum_state_core(
             h = fnv_f64(h, je.lin_x); h = fnv_f64(h, je.lin_y); h = fnv_f64(h, je.lin_z)
             h = fnv_f64(h, je.ang_x); h = fnv_f64(h, je.ang_y); h = fnv_f64(h, je.ang_z)
             h = fnv_f64(h, je.j_swing); h = fnv_f64(h, je.j_twist); h = fnv_f64(h, je.j_servo)
+            h = fnv_f64(h, je.d6_jl0); h = fnv_f64(h, je.d6_jl1); h = fnv_f64(h, je.d6_jl2)
+            h = fnv_f64(h, je.d6_ja0); h = fnv_f64(h, je.d6_ja1); h = fnv_f64(h, je.d6_ja2)
         }
+    }
+    h = fnv_u32(h, broken_joints.len().to_u32())
+    for i in 0..broken_joints.len() {
+        let ev = broken_joints[i]
+        h = fnv_u32(h, ev.joint.id); h = fnv_u32(h, ev.joint.gen)
+        h = fnv_u32(h, ev.body_a.id); h = fnv_u32(h, ev.body_a.gen)
+        h = fnv_u32(h, ev.body_b.id); h = fnv_u32(h, ev.body_b.gen)
+        h = fnv_f32(h, ev.force); h = fnv_f32(h, ev.torque)
     }
     h = fnv_u32(h, mc_stamp)
     let rpn = std.num.min(rc_pair_count, std.num.min(rc_keys.len(), rc_cnt.len()))
     h = fnv_u64(h, rpn)
     for i in 0..rpn {
         h = fnv_u64(h, rc_keys[i])
+        if i < rc_start.len() { h = fnv_u32(h, rc_start[i]) }
         h = fnv_u8(h, rc_cnt[i])
+        if i < rc_ax.len() { h = fnv_f32(h, rc_ax[i]) }
+        if i < rc_ay.len() { h = fnv_f32(h, rc_ay[i]) }
+        if i < rc_az.len() { h = fnv_f32(h, rc_az[i]) }
+        if i < rc_bx.len() { h = fnv_f32(h, rc_bx[i]) }
+        if i < rc_by.len() { h = fnv_f32(h, rc_by[i]) }
+        if i < rc_bz.len() { h = fnv_f32(h, rc_bz[i]) }
+        if i < rc_qa.len() { h = fnv_q(h, rc_qa[i]) }
+        if i < rc_qb.len() { h = fnv_q(h, rc_qb[i]) }
+    }
+    let rcn = std.num.min(rc_contact_count, rc_contacts.len())
+    h = fnv_u64(h, rcn)
+    for i in 0..rcn {
+        let c = rc_contacts[i]
+        h = fnv_u32(h, c.body_a.id); h = fnv_u32(h, c.body_a.gen)
+        h = fnv_u32(h, c.body_b.id); h = fnv_u32(h, c.body_b.gen)
+        h = fnv_v3(h, c.normal); h = fnv_v3(h, c.point)
+        h = fnv_f32(h, c.penetration)
+        h = fnv_u8(h, if c.is_sensor { 1u8 } else { 0u8 })
     }
     h
 }
 
 pub fn PhysicsWorld3D.state_checksum(w: view PhysicsWorld3D) -> u64 {
     let h = checksum_state_core(
-        w.gravity_v, w.bodies, w.joints, w.joint_states, w.joint_ext_states,
+        w.gravity_v, w.enable_sleep, w.sleep_lin_tol, w.sleep_ang_tol, w.sleep_time_threshold, w.use_tgs_solver,
+        w.bodies, w.prev_pos, w.prev_rot,
+        w.joints, w.joint_states, w.joint_ext_states, w.broken_joints,
         w.live_count, w.live_joints, w.world_all_asleep,
         w.manifold_cache.cur_stamp,
-        w.recycle_cache.prev_pair_count, w.recycle_cache.prev_keys, w.recycle_cache.prev_cnt,
+        w.recycle_cache.prev_pair_count, w.recycle_cache.prev_contact_count,
+        w.recycle_cache.prev_keys, w.recycle_cache.prev_start, w.recycle_cache.prev_cnt,
+        w.recycle_cache.prev_ax, w.recycle_cache.prev_ay, w.recycle_cache.prev_az,
+        w.recycle_cache.prev_bx, w.recycle_cache.prev_by, w.recycle_cache.prev_bz,
+        w.recycle_cache.prev_qa, w.recycle_cache.prev_qb, w.recycle_cache.prev_contacts,
     )
     let prev_st = if w.manifold_cache.cur_stamp > 1u32 { w.manifold_cache.cur_stamp - 1u32 } else { 0u32 }
     for i in 0..w.manifold_cache.stamps.len() {
@@ -529,10 +613,16 @@ pub fn PhysicsWorld3D.state_checksum(w: view PhysicsWorld3D) -> u64 {
 
 pub fn PhysicsSnapshot3D.checksum(snap: view PhysicsSnapshot3D) -> u64 {
     let h = checksum_state_core(
-        snap.gravity_v, snap.bodies, snap.joints, snap.joint_states, snap.joint_ext_states,
+        snap.gravity_v, snap.enable_sleep, snap.sleep_lin_tol, snap.sleep_ang_tol, snap.sleep_time_threshold, snap.use_tgs_solver,
+        snap.bodies, snap.prev_pos, snap.prev_rot,
+        snap.joints, snap.joint_states, snap.joint_ext_states, snap.broken_joints,
         snap.live_count, snap.live_joints, snap.world_all_asleep,
         snap.mc_stamp,
-        snap.rc_pair_count, snap.rc_keys, snap.rc_cnt,
+        snap.rc_pair_count, snap.rc_contact_count,
+        snap.rc_keys, snap.rc_start, snap.rc_cnt,
+        snap.rc_ax, snap.rc_ay, snap.rc_az,
+        snap.rc_bx, snap.rc_by, snap.rc_bz,
+        snap.rc_qa, snap.rc_qb, snap.rc_contacts,
     )
     for i in 0..snap.mc_indices.len() {
         h = fnv_u32(h, snap.mc_indices[i])
@@ -700,6 +790,8 @@ pub fn PhysicsSnapshot3D.to_bytes(snap: view PhysicsSnapshot3D) -> Vec<u8> {
         snap_push_f64(mut out, je.lin_x); snap_push_f64(mut out, je.lin_y); snap_push_f64(mut out, je.lin_z)
         snap_push_f64(mut out, je.ang_x); snap_push_f64(mut out, je.ang_y); snap_push_f64(mut out, je.ang_z)
         snap_push_f64(mut out, je.j_swing); snap_push_f64(mut out, je.j_twist); snap_push_f64(mut out, je.j_servo)
+        snap_push_f64(mut out, je.d6_jl0); snap_push_f64(mut out, je.d6_jl1); snap_push_f64(mut out, je.d6_jl2)
+        snap_push_f64(mut out, je.d6_ja0); snap_push_f64(mut out, je.d6_ja1); snap_push_f64(mut out, je.d6_ja2)
         snap_push_f32(mut out, je.last_force); snap_push_f32(mut out, je.last_torque)
         snap_push_u32(mut out, je.body_a_gen); snap_push_u32(mut out, je.body_b_gen)
         out.push(if je.initialized { 1u8 } else { 0u8 })
@@ -1067,6 +1159,12 @@ pub fn PhysicsSnapshot3D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot3D> {
         let .Some(j_swing) = sc_f64(bytes, mut cur) else { return .None }
         let .Some(j_twist) = sc_f64(bytes, mut cur) else { return .None }
         let .Some(j_servo) = sc_f64(bytes, mut cur) else { return .None }
+        let .Some(d6_jl0) = sc_f64(bytes, mut cur) else { return .None }
+        let .Some(d6_jl1) = sc_f64(bytes, mut cur) else { return .None }
+        let .Some(d6_jl2) = sc_f64(bytes, mut cur) else { return .None }
+        let .Some(d6_ja0) = sc_f64(bytes, mut cur) else { return .None }
+        let .Some(d6_ja1) = sc_f64(bytes, mut cur) else { return .None }
+        let .Some(d6_ja2) = sc_f64(bytes, mut cur) else { return .None }
         let .Some(last_force) = sc_f32(bytes, mut cur) else { return .None }
         let .Some(last_torque) = sc_f32(bytes, mut cur) else { return .None }
         let .Some(body_a_gen) = sc_u32(bytes, mut cur) else { return .None }
@@ -1075,6 +1173,7 @@ pub fn PhysicsSnapshot3D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot3D> {
         snap.joint_ext_states.push(JointExtState3D {
             lin_x, lin_y, lin_z, ang_x, ang_y, ang_z, j_swing, j_twist, j_servo,
             last_force, last_torque, body_a_gen, body_b_gen, initialized,
+            d6_jl0, d6_jl1, d6_jl2, d6_ja0, d6_ja1, d6_ja2,
         })
     }
     let .Some(nbj) = sc_u32(bytes, mut cur) else { return .None }
