@@ -1,0 +1,1768 @@
+namespace fletch_vk
+
+/// Shared Vulkan/headless window or offscreen context owning reusable zero-alloc batch buffers.
+pub struct VkContext {
+    pub handle: u64
+    pub offscreen: bool
+    pub vk_active: bool
+    pub width: u32
+    pub height: u32
+    pub batch3d: fletch_3d.Batcher3D
+    pub textures: fletch_2d.TextureSlotMap
+    pub gpu_meshes: fletch_3d.GpuMeshSlotMap
+    pub render_targets: fletch_2d.RenderTextureSlotMap
+    pub target_stack: Vec<fletch_core.RenderTextureId>
+    pub shaders: fletch_2d.ShaderSlotMap
+    pub shaders_3d: fletch_3d.Shader3DSlotMap
+    pub active_shader_3d: fletch_core.Shader3DId = fletch_core.Shader3DId.NONE
+    pub active_shader_3d_time: f32 = 0.0f32
+    pub render_state_3d: fletch_core.RenderState3D = fletch_core.RenderState3D.default()
+    pub render_state_3d_active: bool = false
+    pub postfx_cache: [fletch_core.ShaderId; 16]
+    pub shadow_cfg: fletch_3d.ShadowConfig
+    pub csm_cfg: fletch_3d.CsmShadowConfig
+    pub shadow_active: bool = false
+    pub shadow_failed: bool = false
+    pub skybox: fletch_3d.Skybox3D
+    pub has_ibl: bool = false
+    pub v3_scratch: Vec<VkVertex3D>
+    pub cmd_scratch: Vec<VkDrawCmd>
+    pub event_scratch: Vec<VkEvent>
+    pub gamepad_scratch: Vec<VkGamepad>
+    pub input: fletch_core.InputState
+    pub clock: fletch_core.FrameClock
+    pub last_ns: u64
+    pub clear_color: fletch_core.Rgba
+    pub blend_mode: fletch_core.BlendMode = .Alpha
+    pub frame_failed: bool = false
+    pub events_polled: bool = false
+}
+
+priv fn build_vk_context(handle: u64, offscreen: bool, width: u32, height: u32) -> VkContext needs { VkSys } {
+    let v3_scratch: Vec<VkVertex3D> = Vec.with_capacity(4096u64)
+    let cmd_scratch: Vec<VkDrawCmd> = Vec.with_capacity(256u64)
+    let event_scratch: Vec<VkEvent> = Vec.filled(64u64, VkEvent { kind: 0u32, code: 0u32, a: 0.0f32, b: 0.0f32 })
+    let gamepad_scratch: Vec<VkGamepad> = Vec.with_capacity(fletch_core.MAX_GAMEPADS)
+    for _i in 0..fletch_core.MAX_GAMEPADS {
+        gamepad_scratch.push(VkGamepad { connected: 0u32, buttons: [0u8; 16], axes: [0.0f32; 6], name: [0u8; 64] })
+    }
+    let target_stack: Vec<fletch_core.RenderTextureId> = Vec.with_capacity(4u64)
+    let vk_active = handle != 0u64 && VkSys.vk_is_active(handle) != 0
+    VkContext {
+        handle,
+        offscreen,
+        vk_active,
+        width,
+        height,
+        batch3d: fletch_3d.Batcher3D.new(),
+        textures: fletch_2d.TextureSlotMap.new(),
+        gpu_meshes: fletch_3d.GpuMeshSlotMap.new(),
+        render_targets: fletch_2d.RenderTextureSlotMap.new(),
+        target_stack,
+        shaders: fletch_2d.ShaderSlotMap.new(),
+        shaders_3d: fletch_3d.Shader3DSlotMap.new(),
+        active_shader_3d: fletch_core.Shader3DId.NONE,
+        active_shader_3d_time: 0.0f32,
+        postfx_cache: [fletch_core.ShaderId.NONE; 16],
+        shadow_cfg: fletch_3d.ShadowConfig.default(),
+        csm_cfg: fletch_3d.CsmShadowConfig.default(),
+        shadow_active: false,
+        shadow_failed: false,
+        skybox: fletch_3d.Skybox3D.default(),
+        has_ibl: false,
+        v3_scratch,
+        cmd_scratch,
+        event_scratch,
+        gamepad_scratch,
+        input: fletch_core.InputState.new(),
+        clock: fletch_core.FrameClock.new(60u32),
+        last_ns: VkSys.now_ns(),
+        clear_color: fletch_core.BLACK,
+        frame_failed: false,
+        events_polled: false,
+    }
+}
+
+pub fn VkContext.new(title: str, width: u32, height: u32) -> VkContext needs { VkSys } {
+    let handle = VkSys.window_create(title, width, height)
+    build_vk_context(handle, false, width, height)
+}
+
+pub fn VkContext.new_offscreen(width: u32, height: u32) -> VkContext needs { VkSys } {
+    let handle = VkSys.offscreen_create(width, height)
+    let ctx = build_vk_context(handle, true, width, height)
+    if handle != 0u64 {
+        ctx.frame_failed = VkSys.begin_frame(handle, 0u8, 0u8, 0u8, 255u8) == 0
+    }
+    ctx
+}
+
+pub fn VkContext.destroy(move ctx: VkContext) needs { VkSys } {
+    if ctx.handle != 0u64 {
+        VkSys.window_destroy(ctx.handle)
+    }
+}
+
+priv fn pack_vk_light_pos_kind(lt: fletch_3d.Light3D) -> [f32; 4] {
+    let k = match lt.kind {
+        .Off => 0.0f32,
+        .Directional => 1.0f32,
+        .Point => 2.0f32,
+        .Spot => 3.0f32,
+    }
+    [lt.position.x, lt.position.y, lt.position.z, k]
+}
+
+priv fn pack_vk_light_dir_range(lt: fletch_3d.Light3D) -> [f32; 4] {
+    let d = lt.dir.normalize_or_zero()
+    [d.x, d.y, d.z, lt.range]
+}
+
+priv fn pack_vk_light_color_int(lt: fletch_3d.Light3D) -> [f32; 4] {
+    [
+        lt.color.r.to_f32() / 255.0f32,
+        lt.color.g.to_f32() / 255.0f32,
+        lt.color.b.to_f32() / 255.0f32,
+        lt.intensity,
+    ]
+}
+
+priv fn blend_mode_code(mode: fletch_core.BlendMode) -> u32 {
+    match mode {
+        .Alpha => 0u32,
+        .Additive => 1u32,
+        .Multiply => 2u32,
+        .Premultiplied => 3u32,
+    }
+}
+
+priv fn filter_code(f: fletch_core.TextureFilter) -> u32 {
+    match f {
+        .Point => 0u32,
+        .Bilinear => 1u32,
+        .Trilinear => 2u32,
+    }
+}
+
+pub fn vk_is_live(ctx: VkContext) -> bool needs { VkSys } {
+    ctx.vk_active && ctx.handle != 0u64 && VkSys.vk_is_active(ctx.handle) != 0
+}
+
+pub fn live_vk_pbr_maps(handle: u64, vk_live: bool, maps: fletch_3d.PbrMaterialMaps) -> fletch_3d.PbrMaterialMaps needs { VkSys } {
+    if !vk_live || !maps.has_any() {
+        return maps.mask_flags(0u32)
+    }
+    let mask: u32 =
+        (if !maps.normal_map.is_none() && VkSys.tex_valid(handle, maps.normal_map.id, maps.normal_map.gen) != 0 { 1u32 } else { 0u32 }) |
+        (if !maps.metallic_roughness_map.is_none() && VkSys.tex_valid(handle, maps.metallic_roughness_map.id, maps.metallic_roughness_map.gen) != 0 { 2u32 } else { 0u32 }) |
+        (if !maps.emissive_map.is_none() && VkSys.tex_valid(handle, maps.emissive_map.id, maps.emissive_map.gen) != 0 { 4u32 } else { 0u32 })
+    maps.mask_flags(mask)
+}
+
+pub fn pack_vk_env(shadow: view fletch_3d.ShadowConfig, sky: fletch_3d.Skybox3D, has_ibl: bool, occ: f32) -> VkEnvShadowUniforms {
+    let e = fletch_3d.EnvShadowUniforms.pack_with_occ(shadow, sky, has_ibl, occ)
+    VkEnvShadowUniforms {
+        light_vp_x: e.light_vp_x,
+        light_vp_y: e.light_vp_y,
+        light_vp_z: e.light_vp_z,
+        light_vp_w: e.light_vp_w,
+        shadow_params: e.shadow_params,
+        sky_zenith: e.sky_zenith,
+        sky_horizon: e.sky_horizon,
+        sky_ground: e.sky_ground,
+        sun_dir_ibl: e.sun_dir_ibl,
+    }
+}
+
+priv fn pack_vk_ext(ext: fletch_3d.Material3DExt, fog: fletch_3d.Fog3D, csm: view fletch_3d.CsmShadowConfig, extra: view fletch_3d.ExtraLights3D) -> VkExt3DUniforms {
+    let e = fletch_3d.Ext3DUniforms.pack(ext, fog, csm, extra)
+    VkExt3DUniforms {
+        pbr_ext: e.pbr_ext, sss_color_wrap: e.sss_color_wrap,
+        fog_color_mode: e.fog_color_mode, fog_params: e.fog_params, fog_height: e.fog_height,
+        light_vp1_x: e.light_vp1_x, light_vp1_y: e.light_vp1_y, light_vp1_z: e.light_vp1_z, light_vp1_w: e.light_vp1_w,
+        csm_params: e.csm_params, extra_meta: e.extra_meta, extra_lights: e.extra_lights,
+    }
+}
+
+priv fn pack_vk_scene3d(s: view fletch_3d.Shader3DSceneUniforms) -> VkShader3DScene {
+    VkShader3DScene {
+        vp_x: s.vp_x, vp_y: s.vp_y, vp_z: s.vp_z, vp_w: s.vp_w,
+        model_x: s.model_x, model_y: s.model_y, model_z: s.model_z, model_w: s.model_w,
+        light_vp_x: s.light_vp_x, light_vp_y: s.light_vp_y, light_vp_z: s.light_vp_z, light_vp_w: s.light_vp_w,
+        camera_pos: s.camera_pos, light_dir: s.light_dir, light_color: s.light_color,
+        fog_color: s.fog_color, fog_params: s.fog_params, env_params: s.env_params,
+        rig_lights: s.rig_lights,
+    }
+}
+
+pub fn VkContext.sync_ext_3d(ctx: view VkContext) needs { VkSys } {
+    if !vk_is_live(ctx) { return }
+    VkSys.set_ext_3d(ctx.handle, pack_vk_ext(ctx.batch3d.material_ext, ctx.batch3d.fog, ctx.csm_cfg, ctx.batch3d.extra_lights))
+}
+
+priv fn VkContext.push_active_custom_shader_3d(mut ctx: VkContext, cam: fletch_3d.Camera3D, model: math.Mat4, w: u32, h: u32) needs { VkSys } {
+    if !vk_is_live(ctx) { return }
+    if ctx.active_shader_3d.is_none() {
+        VkSys.clear_custom_shader_3d(ctx.handle)
+        return
+    }
+    let .Some((bslot, bgen)) = ctx.shaders_3d.backend_handle(ctx.active_shader_3d) else {
+        VkSys.clear_custom_shader_3d(ctx.handle)
+        return
+    }
+    let aspect = if h > 0u32 { w.to_f32() / h.to_f32() } else { 1.0f32 }
+    let vp = if ctx.shadow_active {
+        if ctx.csm_cfg.enabled { ctx.csm_cfg.cascade0.light_vp }
+        else { ctx.shadow_cfg.light_vp }
+    } else {
+        cam.view_projection(aspect)
+    }
+    let cpos = if ctx.shadow_active { math.Vec3.ZERO } else { cam.position }
+    let sc = fletch_3d.Shader3DSceneUniforms.pack(vp, model, cpos, ctx.active_shader_3d_time, ctx.batch3d.light_rig, ctx.shadow_cfg, ctx.batch3d.fog, false)
+    for si in 0..8u32 {
+        let tex = ctx.shaders_3d.aux_texture_slot(ctx.active_shader_3d, si)
+        VkSys.set_custom_shader_3d_slot(ctx.handle, si, tex.id, tex.gen)
+    }
+    let dtex = ctx.shaders_3d.scene_depth_texture(ctx.active_shader_3d)
+    VkSys.set_custom_shader_3d_slot(ctx.handle, 8u32, dtex.id, dtex.gen)
+    let aux = ctx.shaders_3d.aux_texture(ctx.active_shader_3d)
+    let params = ctx.shaders_3d.pack_params_1024(ctx.active_shader_3d)
+    let _ = VkSys.set_custom_shader_3d(ctx.handle, bslot, bgen, aux.id, aux.gen, pack_vk_scene3d(sc), params)
+}
+
+pub fn VkContext.begin_shadow_cascade_3d(mut ctx: VkContext, cascade: u32, config: fletch_3d.CsmShadowConfig) needs { VkSys } {
+    if ctx.frame_failed { ctx.shadow_active = false; ctx.shadow_failed = true; ctx.csm_cfg.enabled = false; return }
+    ctx.flush()
+    if ctx.frame_failed { ctx.shadow_active = false; ctx.shadow_failed = true; ctx.csm_cfg.enabled = false; return }
+    let sz = std.num.clamp(config.cascade0.map_size, 32u32, 2048u32)
+    ctx.csm_cfg = fletch_3d.CsmShadowConfig {
+        cascade0: fletch_3d.ShadowConfig { light_vp: config.cascade0.light_vp, map_size: sz, bias: config.cascade0.bias, strength: config.cascade0.strength, enabled: true },
+        cascade1: fletch_3d.ShadowConfig { light_vp: config.cascade1.light_vp, map_size: sz, bias: config.cascade1.bias, strength: config.cascade1.strength, enabled: true },
+        split_dist: config.split_dist,
+        pcss_radius: config.pcss_radius,
+        enabled: true,
+    }
+    ctx.shadow_cfg = fletch_3d.ShadowConfig { light_vp: config.cascade0.light_vp, map_size: sz, bias: config.cascade0.bias, strength: config.cascade0.strength, enabled: true }
+    ctx.shadow_active = true
+    ctx.shadow_failed = false
+    if ctx.vk_active {
+        if !vk_is_live(ctx) {
+            ctx.shadow_active = false; ctx.shadow_failed = true; ctx.csm_cfg.enabled = false; ctx.shadow_cfg.enabled = false; ctx.frame_failed = true; return
+        }
+        let c_cfg = if cascade == 0u32 { ctx.csm_cfg.cascade0 } else { ctx.csm_cfg.cascade1 }
+        let env = pack_vk_env(c_cfg, ctx.skybox, ctx.has_ibl, ctx.batch3d.pbr_maps.occlusion_strength)
+        if VkSys.begin_shadow_cascade_3d(ctx.handle, if cascade == 0u32 { 0u32 } else { 1u32 }, sz, env) == 0 {
+            ctx.shadow_active = false; ctx.shadow_failed = true; ctx.csm_cfg.enabled = false; ctx.shadow_cfg.enabled = false
+            VkSys.shadow_clear(ctx.handle)
+            return
+        }
+        ctx.sync_ext_3d()
+    }
+}
+
+pub fn VkContext.load_shader_3d_wgsl(mut ctx: VkContext, id: str, source: str) -> fletch_core.Shader3DId needs { VkSys } fails { fletch_2d.ShaderError } {
+    if ctx.handle == 0u64 { fail fletch_2d.ShaderError.InvalidShader }
+    let sid = ctx.shaders_3d.load_wgsl(id, source)?
+    if !vk_is_live(ctx) { return sid }
+    let .Some((vs, vsi, fs)) = ctx.shaders_3d.emit_glsl450(sid) else {
+        let _ = ctx.shaders_3d.remove(sid)
+        fail fletch_2d.ShaderError.CompileFailed { message: "failed to emit GLSL 450 3D shader" }
+    }
+    let packed = VkSys.shader3d_create(ctx.handle, std.bytes.of_str(vs), std.bytes.of_str(vsi), std.bytes.of_str(fs))
+    if packed == 0u64 {
+        let _ = ctx.shaders_3d.remove(sid)
+        fail fletch_2d.ShaderError.CompileFailed { message: "Vulkan rejected custom 3D shader" }
+    }
+    let _ = ctx.shaders_3d.set_backend_handle(sid, (packed & 0xFFFFFFFFu64).to_u32(), (packed >> 32u64).to_u32())
+    sid
+}
+
+pub fn VkContext.unload_shader_3d(mut ctx: VkContext, id: fletch_core.Shader3DId) -> bool needs { VkSys } {
+    if ctx.active_shader_3d == id {
+        ctx.active_shader_3d = fletch_core.Shader3DId.NONE
+        if ctx.vk_active && ctx.handle != 0u64 { VkSys.clear_custom_shader_3d(ctx.handle) }
+    }
+    if ctx.vk_active && ctx.handle != 0u64 {
+        if ctx.shaders_3d.backend_handle(id) is .Some((bslot, bgen)) {
+            let _ = VkSys.shader3d_destroy(ctx.handle, bslot, bgen)
+        }
+    }
+    ctx.shaders_3d.remove(id)
+}
+
+pub fn VkContext.begin_shader_mode_3d(mut ctx: VkContext, id: fletch_core.Shader3DId, time: f32) needs { VkSys } {
+    ctx.flush_3d()
+    if ctx.shaders_3d.is_valid(id) {
+        ctx.active_shader_3d = id
+        ctx.active_shader_3d_time = time
+    } else {
+        ctx.active_shader_3d = fletch_core.Shader3DId.NONE
+        if ctx.vk_active && ctx.handle != 0u64 { VkSys.clear_custom_shader_3d(ctx.handle) }
+    }
+}
+
+pub fn VkContext.end_shader_mode_3d(mut ctx: VkContext) needs { VkSys } {
+    ctx.flush_3d()
+    ctx.active_shader_3d = fletch_core.Shader3DId.NONE
+    if ctx.vk_active && ctx.handle != 0u64 { VkSys.clear_custom_shader_3d(ctx.handle) }
+}
+
+pub fn VkContext.begin_shadow_pass_3d(mut ctx: VkContext, config: fletch_3d.ShadowConfig) needs { VkSys } {
+    if ctx.frame_failed {
+        ctx.shadow_active = false
+        ctx.shadow_failed = true
+        ctx.shadow_cfg.enabled = false
+        return
+    }
+    ctx.flush()
+    if ctx.frame_failed {
+        ctx.shadow_active = false
+        ctx.shadow_failed = true
+        ctx.shadow_cfg.enabled = false
+        return
+    }
+    let sz = std.num.clamp(config.map_size, 32u32, 2048u32)
+    ctx.shadow_cfg = fletch_3d.ShadowConfig {
+        light_vp: config.light_vp,
+        map_size: sz,
+        bias: config.bias,
+        strength: config.strength,
+        enabled: true,
+    }
+    ctx.shadow_active = true
+    ctx.shadow_failed = false
+    if ctx.vk_active {
+        if !vk_is_live(ctx) {
+            ctx.shadow_active = false
+            ctx.shadow_failed = true
+            ctx.shadow_cfg.enabled = false
+            ctx.frame_failed = true
+            return
+        }
+        let env = pack_vk_env(ctx.shadow_cfg, ctx.skybox, ctx.has_ibl, ctx.batch3d.pbr_maps.occlusion_strength)
+        ctx.csm_cfg.enabled = false
+        ctx.sync_ext_3d()
+        if VkSys.shadow_begin(ctx.handle, sz, env) == 0 {
+            ctx.shadow_active = false
+            ctx.shadow_failed = true
+            ctx.shadow_cfg.enabled = false
+            VkSys.shadow_clear(ctx.handle)
+        }
+    }
+}
+
+pub fn VkContext.end_shadow_pass_3d(mut ctx: VkContext) needs { VkSys } {
+    if ctx.shadow_failed {
+        ctx.batch3d.clear_geometry()
+        ctx.shadow_active = false
+        ctx.shadow_failed = false
+        return
+    }
+    ctx.flush_3d()
+    if ctx.frame_failed {
+        ctx.batch3d.clear_geometry()
+        ctx.shadow_active = false
+        ctx.shadow_failed = false
+        ctx.shadow_cfg.enabled = false
+        if ctx.vk_active {
+            VkSys.shadow_clear(ctx.handle)
+        }
+        return
+    }
+    ctx.shadow_active = false
+    if ctx.vk_active {
+        if !vk_is_live(ctx) || VkSys.shadow_end(ctx.handle) == 0 {
+            ctx.shadow_cfg.enabled = false
+            VkSys.shadow_clear(ctx.handle)
+        }
+    }
+}
+
+pub fn VkContext.clear_shadow_map_3d(mut ctx: VkContext) needs { VkSys } {
+    ctx.flush_3d()
+    ctx.shadow_active = false
+    ctx.shadow_failed = false
+    ctx.shadow_cfg.enabled = false
+    ctx.csm_cfg.enabled = false
+    if ctx.vk_active {
+        VkSys.shadow_clear(ctx.handle)
+    }
+}
+
+pub fn VkContext.set_ibl_3d(mut ctx: VkContext, sky: fletch_3d.Skybox3D) needs { VkSys } {
+    ctx.flush_3d()
+    ctx.skybox = sky
+    ctx.has_ibl = sky.ibl_strength > 0.0f32
+    if vk_is_live(ctx) {
+        let env = pack_vk_env(ctx.shadow_cfg, ctx.skybox, ctx.has_ibl, ctx.batch3d.pbr_maps.occlusion_strength)
+        VkSys.set_env_3d(ctx.handle, env)
+    }
+}
+
+pub fn VkContext.set_env_map_3d(mut ctx: VkContext, tex: fletch_core.TextureId) needs { VkSys } {
+    ctx.flush_3d()
+    if !vk_is_live(ctx) { return }
+    if tex.is_none() || tex.gen == 0u32 {
+        VkSys.set_env_map_3d(ctx.handle, 0u32, 0u32)
+    } else {
+        VkSys.set_env_map_3d(ctx.handle, tex.id, tex.gen)
+    }
+}
+
+priv fn pack_tangents_f32(tangs: [math.Vec4]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(tangs.len() * 4u64)
+    for i in 0..tangs.len() {
+        let t = tangs[i]
+        out.push(t.x); out.push(t.y); out.push(t.z); out.push(t.w)
+    }
+    out
+}
+
+pub fn VkContext.draw_skybox_3d(mut ctx: VkContext, sky: fletch_3d.Skybox3D) needs { VkSys } {
+    if ctx.frame_failed || ctx.shadow_failed { return }
+    ctx.flush_3d()
+    if ctx.frame_failed { return }
+    if !vk_is_live(ctx) {
+        if ctx.vk_active { ctx.frame_failed = true }
+        return
+    }
+    let .Some(cam) = ctx.batch3d.camera else { return }
+    if !sky.sky_shader.is_none() && ctx.shaders_3d.is_valid(sky.sky_shader) {
+        if ctx.shadow_active { return }
+        let saved_rs = ctx.render_state_3d
+        let saved_rs_active = ctx.render_state_3d_active
+        let saved_sh = ctx.active_shader_3d
+        let saved_t = ctx.active_shader_3d_time
+        let saved_bm = ctx.blend_mode
+        let s_hi = std.f32.max(cam.z_far * 0.92f32, 0.5f32)
+        let s = std.f32.clamp(cam.z_far * 0.85f32, std.f32.min(std.f32.max(cam.z_near * 2.0f32, 0.5f32), s_hi), s_hi)
+        let dome = fletch_3d.gen_sky_dome_mesh(16u32, 32u32)
+        let xf = math.Mat4.from_scale_rotation_translation(math.Vec3.new(s, s, s), math.Quat.IDENTITY, cam.position)
+        let insts: [fletch_3d.Instance3D; 1] = [fletch_3d.Instance3D.from_transform(xf, fletch_core.WHITE)]
+        VkSys.set_blend_mode(ctx.handle, 0u32)
+        ctx.begin_render_state_3d(fletch_core.RenderState3D { depth_test: .LessEqual, depth_write: false, cull_mode: .None, blend_mode: .Alpha })
+        ctx.active_shader_3d = sky.sky_shader
+        ctx.active_shader_3d_time = sky.time_sec
+        ctx.draw_mesh_instanced_3d(dome, insts, fletch_core.TextureId.NONE)
+        ctx.flush_3d()
+        ctx.active_shader_3d = saved_sh
+        ctx.active_shader_3d_time = saved_t
+        if saved_sh.is_none() { VkSys.clear_custom_shader_3d(ctx.handle) }
+        VkSys.set_blend_mode(ctx.handle, blend_mode_code(saved_bm))
+        if saved_rs_active { ctx.begin_render_state_3d(saved_rs) } else { ctx.end_render_state_3d() }
+        return
+    }
+    let sz = ctx.active_size()
+    if sz.0 == 0u32 || sz.1 == 0u32 { return }
+    let .Some(inv_vp) = cam.view_projection(sz.0.to_f32() / sz.1.to_f32()).try_inverse() else { return }
+    let sky_u = VkSkyboxUniforms {
+        inv_vp_x: [inv_vp.x_axis.x, inv_vp.x_axis.y, inv_vp.x_axis.z, inv_vp.x_axis.w],
+        inv_vp_y: [inv_vp.y_axis.x, inv_vp.y_axis.y, inv_vp.y_axis.z, inv_vp.y_axis.w],
+        inv_vp_z: [inv_vp.z_axis.x, inv_vp.z_axis.y, inv_vp.z_axis.z, inv_vp.z_axis.w],
+        inv_vp_w: [inv_vp.w_axis.x, inv_vp.w_axis.y, inv_vp.w_axis.z, inv_vp.w_axis.w],
+        cam_pos: [cam.position.x, cam.position.y, cam.position.z, 1.0f32],
+        fx_params: [sky.star_density, sky.aurora_strength, sky.time_sec, sky.elevation_bias],
+        aurora_a: [sky.aurora_color_a.r.to_f32() / 255.0f32, sky.aurora_color_a.g.to_f32() / 255.0f32, sky.aurora_color_a.b.to_f32() / 255.0f32, 1.0f32],
+        aurora_b: [sky.aurora_color_b.r.to_f32() / 255.0f32, sky.aurora_color_b.g.to_f32() / 255.0f32, sky.aurora_color_b.b.to_f32() / 255.0f32, 1.0f32],
+    }
+    let env = pack_vk_env(ctx.shadow_cfg, sky, true, ctx.batch3d.pbr_maps.occlusion_strength)
+    if VkSys.draw_skybox_3d(ctx.handle, sky_u, env) == 0 {
+        ctx.frame_failed = true
+    }
+}
+
+pub fn VkContext.draw_mesh_instanced_3d(
+    mut ctx: VkContext,
+    mesh: fletch_3d.Mesh3D,
+    instances: [fletch_3d.Instance3D],
+    texture: fletch_core.TextureId,
+) needs { VkSys } {
+    if ctx.frame_failed || ctx.shadow_failed || instances.len() == 0u64 || mesh.indices.len() == 0u64 { return }
+    if !vk_is_live(ctx) {
+        if ctx.vk_active { ctx.frame_failed = true }
+        return
+    }
+    let cam = match ctx.batch3d.camera {
+        .Some(c) => c,
+        .None => if ctx.shadow_active { fletch_3d.Camera3D { position: math.Vec3.ZERO } } else { return },
+    }
+    ctx.flush_3d()
+    if ctx.frame_failed { return }
+    ctx.v3_scratch.clear()
+    for i in 0..mesh.vertices.len() {
+        let v = mesh.vertices[i]
+        ctx.v3_scratch.push(VkVertex3D {
+            px: v.pos.x, py: v.pos.y, pz: v.pos.z,
+            nx: v.normal.x, ny: v.normal.y, nz: v.normal.z,
+            u: v.uv.x, v: v.uv.y,
+            rgba: pack_rgba_u32(v.color),
+        })
+    }
+    let sz = ctx.active_size()
+    let aspect = if sz.1 > 0u32 { sz.0.to_f32() / sz.1.to_f32() } else { 1.0f32 }
+    let vp = cam.view_projection(aspect)
+    let rig = ctx.batch3d.light_rig
+    let mat = ctx.batch3d.material
+    let l0 = rig.lights[0u64]
+    let l1 = rig.lights[1u64]
+    let l2 = rig.lights[2u64]
+    let l3 = rig.lights[3u64]
+    let live_maps = live_vk_pbr_maps(ctx.handle, vk_is_live(ctx), ctx.batch3d.pbr_maps)
+    ctx.sync_ext_3d()
+    ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, sz.0, sz.1)
+    let u = VkUniforms3D {
+        mvp_x: [vp.x_axis.x, vp.x_axis.y, vp.x_axis.z, vp.x_axis.w],
+        mvp_y: [vp.y_axis.x, vp.y_axis.y, vp.y_axis.z, vp.y_axis.w],
+        mvp_z: [vp.z_axis.x, vp.z_axis.y, vp.z_axis.z, vp.z_axis.w],
+        mvp_w: [vp.w_axis.x, vp.w_axis.y, vp.w_axis.z, vp.w_axis.w],
+        camera_pos: [cam.position.x, cam.position.y, cam.position.z, live_maps.flags_f32()],
+        ambient: [
+            rig.ambient_color.r.to_f32() / 255.0f32,
+            rig.ambient_color.g.to_f32() / 255.0f32,
+            rig.ambient_color.b.to_f32() / 255.0f32,
+            rig.ambient_strength,
+        ],
+        mat_albedo: [
+            mat.albedo.r.to_f32() / 255.0f32,
+            mat.albedo.g.to_f32() / 255.0f32,
+            mat.albedo.b.to_f32() / 255.0f32,
+            mat.albedo.a.to_f32() / 255.0f32,
+        ],
+        mat_pbr: [mat.metallic, mat.roughness, mat.specular, mat.emissive_strength],
+        mat_emissive: [
+            mat.emissive.r.to_f32() / 255.0f32,
+            mat.emissive.g.to_f32() / 255.0f32,
+            mat.emissive.b.to_f32() / 255.0f32,
+            live_maps.sanitized_normal_scale(),
+        ],
+        l0_pos_kind: pack_vk_light_pos_kind(l0),
+        l0_dir_range: pack_vk_light_dir_range(l0),
+        l0_color_int: pack_vk_light_color_int(l0),
+        l0_cone: [l0.inner_cos, l0.outer_cos, 0.0f32, 0.0f32],
+        l1_pos_kind: pack_vk_light_pos_kind(l1),
+        l1_dir_range: pack_vk_light_dir_range(l1),
+        l1_color_int: pack_vk_light_color_int(l1),
+        l1_cone: [l1.inner_cos, l1.outer_cos, 0.0f32, 0.0f32],
+        l2_pos_kind: pack_vk_light_pos_kind(l2),
+        l2_dir_range: pack_vk_light_dir_range(l2),
+        l2_color_int: pack_vk_light_color_int(l2),
+        l2_cone: [l2.inner_cos, l2.outer_cos, 0.0f32, 0.0f32],
+        l3_pos_kind: pack_vk_light_pos_kind(l3),
+        l3_dir_range: pack_vk_light_dir_range(l3),
+        l3_color_int: pack_vk_light_color_int(l3),
+        l3_cone: [l3.inner_cos, l3.outer_cos, live_maps.sanitized_occlusion(), 0.0f32],
+    }
+    let cmds: [VkDrawCmd; 1] = [VkDrawCmd {
+        first_index: 0u32,
+        index_count: mesh.indices.len().to_u32(),
+        tex_slot: texture.id,
+        tex_gen: texture.gen,
+    }]
+    if !ctx.active_shader_3d.is_none() && ctx.shaders_3d.uses_tangent(ctx.active_shader_3d) && mesh.tangents.len() == mesh.vertices.len() && mesh.tangents.len() > 0u64 {
+        let tf = pack_tangents_f32(mesh.tangents)
+        VkSys.set_pending_tangents(ctx.handle, tf)
+    }
+    if VkSys.submit_batch_3d_inst(ctx.handle, ctx.v3_scratch, mesh.indices, cmds, instances, u) == 0 {
+        ctx.frame_failed = true
+    }
+}
+
+pub fn VkContext.load_mesh_gpu(mut ctx: VkContext, mesh: fletch_3d.Mesh3D) -> fletch_core.GpuMeshId needs { VkSys } {
+    if !ctx.vk_active {
+        return ctx.gpu_meshes.insert(mesh)
+    }
+    if !vk_is_live(ctx) || !fletch_3d.validate_gpu_mesh_indices(mesh.indices, mesh.vertices.len()) {
+        return fletch_core.GpuMeshId.NONE
+    }
+    ctx.v3_scratch.clear()
+    for i in 0..mesh.vertices.len() {
+        let v = mesh.vertices[i]
+        ctx.v3_scratch.push(VkVertex3D {
+            px: v.pos.x, py: v.pos.y, pz: v.pos.z,
+            nx: v.normal.x, ny: v.normal.y, nz: v.normal.z,
+            u: v.uv.x, v: v.uv.y,
+            rgba: pack_rgba_u32(v.color),
+        })
+    }
+    let packed = VkSys.mesh_create(ctx.handle, ctx.v3_scratch, mesh.indices)
+    if packed == 0u64 { return fletch_core.GpuMeshId.NONE }
+    let slot = (packed & 0xFFFFFFFFu64).to_u32()
+    let gen = (packed >> 32u64).to_u32()
+    if gen == 0u32 { return fletch_core.GpuMeshId.NONE }
+    if mesh.tangents.len() == mesh.vertices.len() && mesh.tangents.len() > 0u64 {
+        let tf = pack_tangents_f32(mesh.tangents)
+        let _ = VkSys.mesh_set_tangents(ctx.handle, slot, gen, tf)
+    }
+    fletch_core.GpuMeshId {
+        id: slot,
+        gen,
+        vertex_count: mesh.vertices.len().to_u32(),
+        index_count: mesh.indices.len().to_u32(),
+    }
+}
+
+pub fn VkContext.update_mesh_gpu(mut ctx: VkContext, id: fletch_core.GpuMeshId, mesh: fletch_3d.Mesh3D) -> bool needs { VkSys } {
+    if !ctx.vk_active {
+        ctx.flush_3d()
+        return ctx.gpu_meshes.update(id, mesh)
+    }
+    if !vk_is_live(ctx) || id.gen == 0u32 || !fletch_3d.validate_gpu_mesh_indices(mesh.indices, mesh.vertices.len()) {
+        return false
+    }
+    ctx.flush_3d()
+    ctx.v3_scratch.clear()
+    for i in 0..mesh.vertices.len() {
+        let v = mesh.vertices[i]
+        ctx.v3_scratch.push(VkVertex3D {
+            px: v.pos.x, py: v.pos.y, pz: v.pos.z,
+            nx: v.normal.x, ny: v.normal.y, nz: v.normal.z,
+            u: v.uv.x, v: v.uv.y,
+            rgba: pack_rgba_u32(v.color),
+        })
+    }
+    let ok = VkSys.mesh_update(ctx.handle, id.id, id.gen, ctx.v3_scratch, mesh.indices) != 0
+    if ok && mesh.tangents.len() == mesh.vertices.len() && mesh.tangents.len() > 0u64 {
+        let tf = pack_tangents_f32(mesh.tangents)
+        let _ = VkSys.mesh_set_tangents(ctx.handle, id.id, id.gen, tf)
+    }
+    ok
+}
+
+pub fn VkContext.begin_render_state_3d(mut ctx: VkContext, rs: fletch_core.RenderState3D) needs { VkSys } {
+    ctx.flush_3d()
+    ctx.render_state_3d = rs
+    ctx.render_state_3d_active = true
+    if ctx.handle != 0u64 {
+        VkSys.set_render_state_3d(ctx.handle, rs.depth_test.code(), if rs.depth_write { 1u32 } else { 0u32 }, rs.cull_mode.code(), rs.blend_mode.code())
+    }
+}
+
+pub fn VkContext.end_render_state_3d(mut ctx: VkContext) needs { VkSys } {
+    ctx.flush_3d()
+    ctx.render_state_3d = fletch_core.RenderState3D.default()
+    ctx.render_state_3d_active = false
+    if ctx.handle != 0u64 {
+        VkSys.set_render_state_3d(ctx.handle, 0u32, 1u32, 0u32, 0u32)
+    }
+}
+
+pub fn VkContext.unload_mesh_gpu(mut ctx: VkContext, id: fletch_core.GpuMeshId) -> bool needs { VkSys } {
+    if !ctx.vk_active {
+        return ctx.gpu_meshes.remove(id)
+    }
+    if !vk_is_live(ctx) || id.gen == 0u32 { return false }
+    VkSys.mesh_destroy(ctx.handle, id.id, id.gen) != 0
+}
+
+pub fn VkContext.is_mesh_gpu_valid(ctx: view VkContext, id: fletch_core.GpuMeshId) -> bool needs { VkSys } {
+    if !ctx.vk_active {
+        return ctx.gpu_meshes.is_valid(id)
+    }
+    if !vk_is_live(ctx) || id.gen == 0u32 { return false }
+    VkSys.mesh_valid(ctx.handle, id.id, id.gen) != 0
+}
+
+pub fn VkContext.draw_mesh_gpu(
+    mut ctx: VkContext,
+    id: fletch_core.GpuMeshId,
+    transform: math.Mat4,
+    texture: fletch_core.TextureId,
+    tint: fletch_core.Rgba,
+) needs { VkSys } {
+    let insts: [fletch_3d.Instance3D; 1] = [fletch_3d.Instance3D.from_transform(transform, tint)]
+    ctx.draw_mesh_gpu_instanced(id, insts, texture)
+}
+
+pub fn VkContext.draw_mesh_gpu_instanced(
+    mut ctx: VkContext,
+    id: fletch_core.GpuMeshId,
+    instances: [fletch_3d.Instance3D],
+    texture: fletch_core.TextureId,
+) needs { VkSys } {
+    if ctx.frame_failed || ctx.shadow_failed || id.gen == 0u32 || instances.len() == 0u64 { return }
+    if !vk_is_live(ctx) {
+        if ctx.vk_active { ctx.frame_failed = true }
+        return
+    }
+    if !ctx.is_mesh_gpu_valid(id) { return }
+    let cam = match ctx.batch3d.camera {
+        .Some(c) => c,
+        .None => if ctx.shadow_active { fletch_3d.Camera3D { position: math.Vec3.ZERO } } else { return },
+    }
+    ctx.flush_3d()
+    if ctx.frame_failed { return }
+    let sz = ctx.active_size()
+    let aspect = if sz.1 > 0u32 { sz.0.to_f32() / sz.1.to_f32() } else { 1.0f32 }
+    let vp = cam.view_projection(aspect)
+    let rig = ctx.batch3d.light_rig
+    let mat = ctx.batch3d.material
+    let l0 = rig.lights[0u64]
+    let l1 = rig.lights[1u64]
+    let l2 = rig.lights[2u64]
+    let l3 = rig.lights[3u64]
+    let live_maps = live_vk_pbr_maps(ctx.handle, vk_is_live(ctx), ctx.batch3d.pbr_maps)
+    ctx.sync_ext_3d()
+    ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, sz.0, sz.1)
+    let u = VkUniforms3D {
+        mvp_x: [vp.x_axis.x, vp.x_axis.y, vp.x_axis.z, vp.x_axis.w],
+        mvp_y: [vp.y_axis.x, vp.y_axis.y, vp.y_axis.z, vp.y_axis.w],
+        mvp_z: [vp.z_axis.x, vp.z_axis.y, vp.z_axis.z, vp.z_axis.w],
+        mvp_w: [vp.w_axis.x, vp.w_axis.y, vp.w_axis.z, vp.w_axis.w],
+        camera_pos: [cam.position.x, cam.position.y, cam.position.z, live_maps.flags_f32()],
+        ambient: [
+            rig.ambient_color.r.to_f32() / 255.0f32,
+            rig.ambient_color.g.to_f32() / 255.0f32,
+            rig.ambient_color.b.to_f32() / 255.0f32,
+            rig.ambient_strength,
+        ],
+        mat_albedo: [
+            mat.albedo.r.to_f32() / 255.0f32,
+            mat.albedo.g.to_f32() / 255.0f32,
+            mat.albedo.b.to_f32() / 255.0f32,
+            mat.albedo.a.to_f32() / 255.0f32,
+        ],
+        mat_pbr: [mat.metallic, mat.roughness, mat.specular, mat.emissive_strength],
+        mat_emissive: [
+            mat.emissive.r.to_f32() / 255.0f32,
+            mat.emissive.g.to_f32() / 255.0f32,
+            mat.emissive.b.to_f32() / 255.0f32,
+            live_maps.sanitized_normal_scale(),
+        ],
+        l0_pos_kind: pack_vk_light_pos_kind(l0),
+        l0_dir_range: pack_vk_light_dir_range(l0),
+        l0_color_int: pack_vk_light_color_int(l0),
+        l0_cone: [l0.inner_cos, l0.outer_cos, 0.0f32, 0.0f32],
+        l1_pos_kind: pack_vk_light_pos_kind(l1),
+        l1_dir_range: pack_vk_light_dir_range(l1),
+        l1_color_int: pack_vk_light_color_int(l1),
+        l1_cone: [l1.inner_cos, l1.outer_cos, 0.0f32, 0.0f32],
+        l2_pos_kind: pack_vk_light_pos_kind(l2),
+        l2_dir_range: pack_vk_light_dir_range(l2),
+        l2_color_int: pack_vk_light_color_int(l2),
+        l2_cone: [l2.inner_cos, l2.outer_cos, 0.0f32, 0.0f32],
+        l3_pos_kind: pack_vk_light_pos_kind(l3),
+        l3_dir_range: pack_vk_light_dir_range(l3),
+        l3_color_int: pack_vk_light_color_int(l3),
+        l3_cone: [l3.inner_cos, l3.outer_cos, live_maps.sanitized_occlusion(), 0.0f32],
+    }
+    if VkSys.submit_mesh_3d(ctx.handle, id.id, id.gen, texture.id, texture.gen, instances, u) == 0 {
+        ctx.frame_failed = true
+    }
+}
+
+pub fn VkContext.set_mesh_gpu_skin(
+    mut ctx: VkContext,
+    id: fletch_core.GpuMeshId,
+    joints: [u8],
+    weights: [f32],
+) -> bool needs { VkSys } {
+    if !ctx.vk_active {
+        return ctx.gpu_meshes.set_skin(id, joints, weights)
+    }
+    if !vk_is_live(ctx) || id.gen == 0u32 { return false }
+    VkSys.mesh_set_skin(ctx.handle, id.id, id.gen, joints, weights) != 0
+}
+
+pub fn VkContext.draw_mesh_gpu_skinned(
+    mut ctx: VkContext,
+    id: fletch_core.GpuMeshId,
+    transform: math.Mat4,
+    texture: fletch_core.TextureId,
+    tint: fletch_core.Rgba,
+    skin_mats: [math.Mat4],
+) needs { VkSys } {
+    let insts: [fletch_3d.Instance3D; 1] = [fletch_3d.Instance3D.from_transform(transform, tint)]
+    ctx.draw_mesh_gpu_skinned_instanced(id, insts, texture, skin_mats)
+}
+
+pub fn VkContext.draw_mesh_gpu_skinned_instanced(
+    mut ctx: VkContext,
+    id: fletch_core.GpuMeshId,
+    instances: [fletch_3d.Instance3D],
+    texture: fletch_core.TextureId,
+    skin_mats: [math.Mat4],
+) needs { VkSys } {
+    if skin_mats.len() == 0u64 {
+        ctx.draw_mesh_gpu_instanced(id, instances, texture)
+        return
+    }
+    if ctx.frame_failed || ctx.shadow_failed || id.gen == 0u32 || instances.len() == 0u64 { return }
+    if !vk_is_live(ctx) {
+        if ctx.vk_active { ctx.frame_failed = true }
+        return
+    }
+    if !ctx.is_mesh_gpu_valid(id) { return }
+    let cam = match ctx.batch3d.camera {
+        .Some(c) => c,
+        .None => if ctx.shadow_active { fletch_3d.Camera3D { position: math.Vec3.ZERO } } else { return },
+    }
+    ctx.flush_3d()
+    if ctx.frame_failed { return }
+    let sz = ctx.active_size()
+    let aspect = if sz.1 > 0u32 { sz.0.to_f32() / sz.1.to_f32() } else { 1.0f32 }
+    let vp = cam.view_projection(aspect)
+    let rig = ctx.batch3d.light_rig
+    let mat = ctx.batch3d.material
+    let l0 = rig.lights[0u64]
+    let l1 = rig.lights[1u64]
+    let l2 = rig.lights[2u64]
+    let l3 = rig.lights[3u64]
+    let live_maps = live_vk_pbr_maps(ctx.handle, vk_is_live(ctx), ctx.batch3d.pbr_maps)
+    ctx.sync_ext_3d()
+    ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, sz.0, sz.1)
+    let u = VkUniforms3D {
+        mvp_x: [vp.x_axis.x, vp.x_axis.y, vp.x_axis.z, vp.x_axis.w],
+        mvp_y: [vp.y_axis.x, vp.y_axis.y, vp.y_axis.z, vp.y_axis.w],
+        mvp_z: [vp.z_axis.x, vp.z_axis.y, vp.z_axis.z, vp.z_axis.w],
+        mvp_w: [vp.w_axis.x, vp.w_axis.y, vp.w_axis.z, vp.w_axis.w],
+        camera_pos: [cam.position.x, cam.position.y, cam.position.z, live_maps.flags_f32()],
+        ambient: [
+            rig.ambient_color.r.to_f32() / 255.0f32,
+            rig.ambient_color.g.to_f32() / 255.0f32,
+            rig.ambient_color.b.to_f32() / 255.0f32,
+            rig.ambient_strength,
+        ],
+        mat_albedo: [
+            mat.albedo.r.to_f32() / 255.0f32,
+            mat.albedo.g.to_f32() / 255.0f32,
+            mat.albedo.b.to_f32() / 255.0f32,
+            mat.albedo.a.to_f32() / 255.0f32,
+        ],
+        mat_pbr: [mat.metallic, mat.roughness, mat.specular, mat.emissive_strength],
+        mat_emissive: [
+            mat.emissive.r.to_f32() / 255.0f32,
+            mat.emissive.g.to_f32() / 255.0f32,
+            mat.emissive.b.to_f32() / 255.0f32,
+            live_maps.sanitized_normal_scale(),
+        ],
+        l0_pos_kind: pack_vk_light_pos_kind(l0),
+        l0_dir_range: pack_vk_light_dir_range(l0),
+        l0_color_int: pack_vk_light_color_int(l0),
+        l0_cone: [l0.inner_cos, l0.outer_cos, 0.0f32, 0.0f32],
+        l1_pos_kind: pack_vk_light_pos_kind(l1),
+        l1_dir_range: pack_vk_light_dir_range(l1),
+        l1_color_int: pack_vk_light_color_int(l1),
+        l1_cone: [l1.inner_cos, l1.outer_cos, 0.0f32, 0.0f32],
+        l2_pos_kind: pack_vk_light_pos_kind(l2),
+        l2_dir_range: pack_vk_light_dir_range(l2),
+        l2_color_int: pack_vk_light_color_int(l2),
+        l2_cone: [l2.inner_cos, l2.outer_cos, 0.0f32, 0.0f32],
+        l3_pos_kind: pack_vk_light_pos_kind(l3),
+        l3_dir_range: pack_vk_light_dir_range(l3),
+        l3_color_int: pack_vk_light_color_int(l3),
+        l3_cone: [l3.inner_cos, l3.outer_cos, live_maps.sanitized_occlusion(), 0.0f32],
+    }
+    if skin_mats.len() > fletch_3d.MAX_BONES {
+        ctx.frame_failed = true
+        return
+    }
+    let pal: [f32; 1024] = [0.0f32; 1024]
+    let packed = fletch_3d.pack_skin_palette_into(skin_mats, mut pal)
+    if packed == 0u32 && skin_mats.len() > 0u64 {
+        ctx.frame_failed = true
+        return
+    }
+    VkSys.set_pending_skin_palette(ctx.handle, pal)
+    if VkSys.submit_mesh_3d(ctx.handle, id.id, id.gen, texture.id, texture.gen, instances, u) == 0 {
+        ctx.frame_failed = true
+    }
+}
+
+priv fn wrap_code(w: fletch_core.TextureWrap) -> u32 {
+    match w {
+        .Clamp => 0u32,
+        .Repeat => 1u32,
+    }
+}
+
+pub fn VkContext.clear(mut ctx: VkContext, c: fletch_core.Rgba) needs { VkSys } {
+    if ctx.handle != 0u64 { VkSys.clear_2d(ctx.handle) }
+    ctx.batch3d.clear()
+    ctx.clear_color = c
+    if ctx.handle == 0u64 { return }
+    if ctx.frame_failed && (!ctx.offscreen || ctx.target_stack.len() > 0u64) { return }
+    if ctx.offscreen && ctx.target_stack.len() == 0u64 && (ctx.shadow_active || ctx.shadow_failed) {
+        ctx.shadow_active = false
+        ctx.shadow_failed = false
+        ctx.shadow_cfg.enabled = false
+        if ctx.vk_active { VkSys.shadow_clear(ctx.handle) }
+    }
+    if ctx.vk_active {
+        if !vk_is_live(ctx) {
+            ctx.frame_failed = true
+        } else {
+            ctx.frame_failed = VkSys.clear_active(ctx.handle, c.r, c.g, c.b, c.a) == 0
+        }
+    } else {
+        ctx.frame_failed = VkSys.begin_frame(ctx.handle, c.r, c.g, c.b, c.a) == 0
+    }
+}
+
+pub fn VkContext.flush_3d(mut ctx: VkContext) needs { VkSys } {
+    if ctx.handle == 0u64 || ctx.frame_failed || ctx.shadow_failed || ctx.batch3d.is_empty() { return }
+    let cam = match ctx.batch3d.camera {
+        .Some(c) => c,
+        .None => if ctx.shadow_active { fletch_3d.Camera3D { position: math.Vec3.ZERO } } else { return },
+    }
+    ctx.v3_scratch.clear()
+    for i in 0..ctx.batch3d.vertices.len() {
+        let v = ctx.batch3d.vertices[i]
+        ctx.v3_scratch.push(VkVertex3D {
+            px: v.pos.x, py: v.pos.y, pz: v.pos.z,
+            nx: v.normal.x, ny: v.normal.y, nz: v.normal.z,
+            u: v.uv.x, v: v.uv.y,
+            rgba: pack_rgba_u32(v.color),
+        })
+    }
+    ctx.cmd_scratch.clear()
+    for i in 0..ctx.batch3d.commands.len() {
+        let cmd = ctx.batch3d.commands[i]
+        ctx.cmd_scratch.push(VkDrawCmd {
+            first_index: cmd.first_index,
+            index_count: cmd.index_count,
+            tex_slot: cmd.texture.id,
+            tex_gen: cmd.texture.gen,
+        })
+    }
+    let (aw, ah) = ctx.active_size()
+    let aspect = if ah > 0u32 { aw.to_f32() / ah.to_f32() } else { 1.0f32 }
+    let vp = cam.view_projection(aspect)
+    let rig = ctx.batch3d.light_rig
+    let mat = ctx.batch3d.material
+    let l0 = rig.lights[0u64]
+    let l1 = rig.lights[1u64]
+    let l2 = rig.lights[2u64]
+    let l3 = rig.lights[3u64]
+    let live_maps = live_vk_pbr_maps(ctx.handle, vk_is_live(ctx), ctx.batch3d.pbr_maps)
+    ctx.sync_ext_3d()
+    ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, aw, ah)
+    let u = VkUniforms3D {
+        mvp_x: [vp.x_axis.x, vp.x_axis.y, vp.x_axis.z, vp.x_axis.w],
+        mvp_y: [vp.y_axis.x, vp.y_axis.y, vp.y_axis.z, vp.y_axis.w],
+        mvp_z: [vp.z_axis.x, vp.z_axis.y, vp.z_axis.z, vp.z_axis.w],
+        mvp_w: [vp.w_axis.x, vp.w_axis.y, vp.w_axis.z, vp.w_axis.w],
+        camera_pos: [cam.position.x, cam.position.y, cam.position.z, live_maps.flags_f32()],
+        ambient: [
+            rig.ambient_color.r.to_f32() / 255.0f32,
+            rig.ambient_color.g.to_f32() / 255.0f32,
+            rig.ambient_color.b.to_f32() / 255.0f32,
+            rig.ambient_strength,
+        ],
+        mat_albedo: [
+            mat.albedo.r.to_f32() / 255.0f32,
+            mat.albedo.g.to_f32() / 255.0f32,
+            mat.albedo.b.to_f32() / 255.0f32,
+            mat.albedo.a.to_f32() / 255.0f32,
+        ],
+        mat_pbr: [mat.metallic, mat.roughness, mat.specular, mat.emissive_strength],
+        mat_emissive: [
+            mat.emissive.r.to_f32() / 255.0f32,
+            mat.emissive.g.to_f32() / 255.0f32,
+            mat.emissive.b.to_f32() / 255.0f32,
+            live_maps.sanitized_normal_scale(),
+        ],
+        l0_pos_kind: pack_vk_light_pos_kind(l0),
+        l0_dir_range: pack_vk_light_dir_range(l0),
+        l0_color_int: pack_vk_light_color_int(l0),
+        l0_cone: [l0.inner_cos, l0.outer_cos, 0.0f32, 0.0f32],
+        l1_pos_kind: pack_vk_light_pos_kind(l1),
+        l1_dir_range: pack_vk_light_dir_range(l1),
+        l1_color_int: pack_vk_light_color_int(l1),
+        l1_cone: [l1.inner_cos, l1.outer_cos, 0.0f32, 0.0f32],
+        l2_pos_kind: pack_vk_light_pos_kind(l2),
+        l2_dir_range: pack_vk_light_dir_range(l2),
+        l2_color_int: pack_vk_light_color_int(l2),
+        l2_cone: [l2.inner_cos, l2.outer_cos, 0.0f32, 0.0f32],
+        l3_pos_kind: pack_vk_light_pos_kind(l3),
+        l3_dir_range: pack_vk_light_dir_range(l3),
+        l3_color_int: pack_vk_light_color_int(l3),
+        l3_cone: [l3.inner_cos, l3.outer_cos, live_maps.sanitized_occlusion(), 0.0f32],
+    }
+    if !ctx.active_shader_3d.is_none() && ctx.shaders_3d.uses_tangent(ctx.active_shader_3d) && ctx.batch3d.tangents.len() == ctx.batch3d.vertices.len() && ctx.batch3d.tangents.len() > 0u64 {
+        let tf = pack_tangents_f32(ctx.batch3d.tangents)
+        VkSys.set_pending_tangents(ctx.handle, tf)
+    }
+    if VkSys.submit_batch_3d(ctx.handle, ctx.v3_scratch, ctx.batch3d.indices, ctx.cmd_scratch, u) == 0 {
+        ctx.frame_failed = true
+    }
+    ctx.batch3d.clear_geometry()
+}
+
+pub fn VkContext.flush(mut ctx: VkContext) needs { VkSys } {
+    ctx.flush_3d()
+    if ctx.handle == 0u64 || ctx.frame_failed {
+        if ctx.handle != 0u64 { VkSys.clear_2d(ctx.handle) }
+        return
+    }
+    if VkSys.flush_2d(ctx.handle) == 0 {
+        ctx.frame_failed = true
+    }
+}
+
+pub fn VkContext.load_texture(mut ctx: VkContext, img: image.Image) -> fletch_core.TextureId needs { VkSys } {
+    if ctx.vk_active {
+        if img.w == 0u32 || img.h == 0u32 { return fletch_core.TextureId.NONE }
+        let packed = VkSys.tex_create(ctx.handle, img.w, img.h, img.pixels)
+        if packed == 0u64 { return fletch_core.TextureId.NONE }
+        fletch_core.TextureId {
+            id: (packed & 0xFFFFFFFFu64).to_u32(),
+            gen: (packed >> 32u64).to_u32(),
+            width: img.w,
+            height: img.h,
+        }
+    } else {
+        ctx.textures.insert_clone(img)
+    }
+}
+
+pub fn VkContext.load_texture_srgb(mut ctx: VkContext, img: image.Image) -> fletch_core.TextureId needs { VkSys } {
+    if ctx.vk_active {
+        if img.w == 0u32 || img.h == 0u32 { return fletch_core.TextureId.NONE }
+        let packed = VkSys.tex_create_srgb(ctx.handle, img.w, img.h, img.pixels)
+        if packed == 0u64 { return fletch_core.TextureId.NONE }
+        fletch_core.TextureId {
+            id: (packed & 0xFFFFFFFFu64).to_u32(),
+            gen: (packed >> 32u64).to_u32(),
+            width: img.w,
+            height: img.h,
+        }
+    } else {
+        ctx.textures.insert_clone_srgb(img)
+    }
+}
+
+pub fn VkContext.supports_compressed_texture(ctx: VkContext, format: fletch_core.CompressedTextureFormat) -> bool needs { VkSys } {
+    if ctx.vk_active {
+        VkSys.supports_compressed_texture(ctx.handle, format.to_u32()) != 0
+    } else {
+        match format {
+            .Rgba8Unorm | .Rgba8Srgb | .Bc3Unorm | .Bc3Srgb => true,
+            .Bc7Unorm | .Bc7Srgb | .Astc4x4Unorm | .Astc4x4Srgb => false,
+        }
+    }
+}
+
+pub fn VkContext.load_texture_compressed(
+    mut ctx: VkContext,
+    width: u32,
+    height: u32,
+    format: fletch_core.CompressedTextureFormat,
+    mip_bytes: [u8],
+    mip_offsets: [u64],
+    mip_sizes: [u64],
+) -> fletch_core.TextureId needs { VkSys } {
+    if width == 0u32 || height == 0u32 || mip_offsets.len() == 0u64 || mip_offsets.len() != mip_sizes.len() {
+        return fletch_core.TextureId.NONE
+    }
+    if ctx.vk_active {
+        let mip_count = mip_offsets.len().to_u32()
+        let packed = VkSys.tex_create_compressed(ctx.handle, width, height, format.to_u32(), mip_count, mip_bytes, mip_offsets, mip_sizes)
+        if packed == 0u64 { return fletch_core.TextureId.NONE }
+        fletch_core.TextureId { id: (packed & 0xFFFFFFFFu64).to_u32(), gen: (packed >> 32u64).to_u32(), width, height }
+    } else {
+        let off0 = mip_offsets[0u64]
+        let sz0 = mip_sizes[0u64]
+        if off0 > mip_bytes.len() || sz0 > mip_bytes.len() - off0 { return fletch_core.TextureId.NONE }
+        let .Some(need) = format.mip_byte_size(width, height) else { return fletch_core.TextureId.NONE }
+        if sz0 < need { return fletch_core.TextureId.NONE }
+        let src = mip_bytes[off0..(off0 + need)]
+        match format {
+            .Rgba8Unorm => {
+                let px: Vec<u8> = Vec.with_capacity_u8(need)
+                for i in 0..need { px.push(src[i]) }
+                ctx.textures.insert(image.Image { w: width, h: height, pixels: move px })
+            }
+            .Rgba8Srgb => {
+                let px: Vec<u8> = Vec.with_capacity_u8(need)
+                for i in 0..need { px.push(src[i]) }
+                ctx.textures.insert_srgb(image.Image { w: width, h: height, pixels: move px })
+            }
+            .Bc3Unorm => {
+                try {
+                    let px = fletch_2d.decode_bc3_to_rgba(width, height, src)?
+                    ctx.textures.insert(image.Image { w: width, h: height, pixels: move px })
+                } catch {
+                    fletch_2d.Ktx2Error.InvalidMagic | fletch_2d.Ktx2Error.UnsupportedFormat | fletch_2d.Ktx2Error.UnsupportedSupercompression | fletch_2d.Ktx2Error.InvalidDimensions | fletch_2d.Ktx2Error.Truncated | fletch_2d.Ktx2Error.OutOfBounds | fletch_2d.Ktx2Error.DecompressFailed | fletch_2d.Ktx2Error.OutputLimitExceeded => fletch_core.TextureId.NONE,
+                }
+            }
+            .Bc3Srgb => {
+                try {
+                    let px = fletch_2d.decode_bc3_to_rgba(width, height, src)?
+                    ctx.textures.insert_srgb(image.Image { w: width, h: height, pixels: move px })
+                } catch {
+                    fletch_2d.Ktx2Error.InvalidMagic | fletch_2d.Ktx2Error.UnsupportedFormat | fletch_2d.Ktx2Error.UnsupportedSupercompression | fletch_2d.Ktx2Error.InvalidDimensions | fletch_2d.Ktx2Error.Truncated | fletch_2d.Ktx2Error.OutOfBounds | fletch_2d.Ktx2Error.DecompressFailed | fletch_2d.Ktx2Error.OutputLimitExceeded => fletch_core.TextureId.NONE,
+                }
+            }
+            .Bc7Unorm | .Bc7Srgb | .Astc4x4Unorm | .Astc4x4Srgb => fletch_core.TextureId.NONE,
+        }
+    }
+}
+
+pub fn VkContext.update_texture(mut ctx: VkContext, id: fletch_core.TextureId, img: image.Image) -> bool needs { VkSys } {
+    if ctx.vk_active {
+        if id.is_none() || img.w != id.width || img.h != id.height { return false }
+        ctx.flush()
+        VkSys.tex_update(ctx.handle, id.id, id.gen, img.pixels) != 0
+    } else {
+        ctx.textures.update(id, img)
+    }
+}
+
+pub fn VkContext.update_texture_rec(mut ctx: VkContext, id: fletch_core.TextureId, rec: fletch_core.Rect, pixels: [u8]) -> bool needs { VkSys } {
+    if ctx.vk_active {
+        if id.is_none() || rec.x < 0 || rec.y < 0 || rec.w <= 0 || rec.h <= 0 { return false }
+        ctx.flush()
+        VkSys.tex_update_rec(
+            ctx.handle,
+            id.id,
+            id.gen,
+            rec.x.to_u32(),
+            rec.y.to_u32(),
+            rec.w.to_u32(),
+            rec.h.to_u32(),
+            pixels,
+        ) != 0
+    } else {
+        ctx.textures.update_rec(id, rec, pixels)
+    }
+}
+
+pub fn VkContext.set_texture_filter(mut ctx: VkContext, id: fletch_core.TextureId, filter: fletch_core.TextureFilter) needs { VkSys } {
+    if ctx.vk_active {
+        if id.is_none() { return }
+        ctx.flush()
+        VkSys.tex_set_filter(ctx.handle, id.id, id.gen, filter_code(filter))
+    } else {
+        ctx.textures.set_filter(id, filter)
+    }
+}
+
+pub fn VkContext.set_texture_wrap(mut ctx: VkContext, id: fletch_core.TextureId, wrap: fletch_core.TextureWrap) needs { VkSys } {
+    if ctx.vk_active {
+        if id.is_none() { return }
+        ctx.flush()
+        VkSys.tex_set_wrap(ctx.handle, id.id, id.gen, wrap_code(wrap))
+    } else {
+        ctx.textures.set_wrap(id, wrap)
+    }
+}
+
+pub fn VkContext.set_texture_anisotropy(mut ctx: VkContext, id: fletch_core.TextureId, max_anisotropy: u32) needs { VkSys } {
+    if ctx.vk_active {
+        if id.is_none() { return }
+        ctx.flush()
+        VkSys.tex_set_anisotropy(ctx.handle, id.id, id.gen, std.num.clamp(max_anisotropy, 1u32, 16u32))
+    } else {
+        ctx.textures.set_anisotropy(id, max_anisotropy)
+    }
+}
+
+pub fn VkContext.gen_texture_mipmaps(mut ctx: VkContext, id: fletch_core.TextureId) -> bool needs { VkSys } {
+    if ctx.vk_active {
+        if id.is_none() { return false }
+        ctx.flush()
+        VkSys.tex_gen_mipmaps(ctx.handle, id.id, id.gen) != 0
+    } else {
+        ctx.textures.gen_mipmaps(id)
+    }
+}
+
+pub fn VkContext.unload_texture(mut ctx: VkContext, id: fletch_core.TextureId) -> bool needs { VkSys } {
+    if ctx.vk_active {
+        if id.is_none() { return false }
+        ctx.flush()
+        VkSys.tex_destroy(ctx.handle, id.id, id.gen) != 0
+    } else {
+        ctx.textures.remove(id)
+    }
+}
+
+pub fn VkContext.is_texture_valid(ctx: VkContext, id: fletch_core.TextureId) -> bool needs { VkSys } {
+    if ctx.vk_active {
+        if id.is_none() { return false }
+        VkSys.tex_valid(ctx.handle, id.id, id.gen) != 0
+    } else {
+        ctx.textures.is_valid(id)
+    }
+}
+
+pub fn VkContext.begin_blend_mode(mut ctx: VkContext, mode: fletch_core.BlendMode) needs { VkSys } {
+    ctx.flush()
+    ctx.flush_3d()
+    if ctx.handle != 0u64 {
+        VkSys.set_blend_mode(ctx.handle, blend_mode_code(mode))
+        ctx.blend_mode = mode
+    }
+}
+
+pub fn VkContext.end_blend_mode(mut ctx: VkContext) needs { VkSys } {
+    ctx.flush()
+    ctx.flush_3d()
+    if ctx.handle != 0u64 {
+        VkSys.set_blend_mode(ctx.handle, 0u32)
+        ctx.blend_mode = .Alpha
+    }
+}
+
+pub fn VkContext.begin_scissor_mode(mut ctx: VkContext, x: i32, y: i32, w: i32, h: i32) needs { VkSys } {
+    ctx.flush()
+    if ctx.handle != 0u64 {
+        VkSys.set_scissor(ctx.handle, 1, x, y, w, h)
+    }
+}
+
+pub fn VkContext.end_scissor_mode(mut ctx: VkContext) needs { VkSys } {
+    ctx.flush()
+    if ctx.handle != 0u64 {
+        VkSys.set_scissor(ctx.handle, 0, 0, 0, 0, 0)
+    }
+}
+
+pub fn VkContext.load_render_texture(mut ctx: VkContext, rt_w: u32, rt_h: u32) -> fletch_core.RenderTextureId needs { VkSys } {
+    ctx.load_render_texture_ex(rt_w, rt_h, 1u32, false)
+}
+
+pub fn VkContext.load_render_texture_msaa(mut ctx: VkContext, rt_w: u32, rt_h: u32, samples: u32) -> fletch_core.RenderTextureId needs { VkSys } {
+    ctx.load_render_texture_ex(rt_w, rt_h, samples, false)
+}
+
+pub fn VkContext.load_render_texture_hdr(mut ctx: VkContext, rt_w: u32, rt_h: u32, samples: u32) -> fletch_core.RenderTextureId needs { VkSys } {
+    ctx.load_render_texture_ex(rt_w, rt_h, samples, true)
+}
+
+priv fn VkContext.load_render_texture_ex(mut ctx: VkContext, rt_w: u32, rt_h: u32, samples: u32, hdr: bool) -> fletch_core.RenderTextureId needs { VkSys } {
+    if rt_w == 0u32 || rt_h == 0u32 { return fletch_core.RenderTextureId.NONE }
+    if ctx.vk_active {
+        let packed = VkSys.rt_create_ex(ctx.handle, rt_w, rt_h, samples, if hdr { 1 } else { 0 })
+        if packed == 0u64 { return fletch_core.RenderTextureId.NONE }
+        let slot = (packed & 0xFFFFFFFFu64).to_u32()
+        let gen = (packed >> 32u64).to_u32()
+        let tpacked = VkSys.rt_tex_packed(ctx.handle, slot, gen)
+        let ts = (tpacked & 0xFFFFFFFFu64).to_u32()
+        let tg = (tpacked >> 32u64).to_u32()
+        let dpacked = VkSys.rt_depth_tex_packed(ctx.handle, slot, gen)
+        let ds = (dpacked & 0xFFFFFFFFu64).to_u32()
+        let dg = (dpacked >> 32u64).to_u32()
+        let depth_texture = if dg != 0u32 {
+            fletch_core.TextureId { id: ds, gen: dg, width: rt_w, height: rt_h }
+        } else {
+            fletch_core.TextureId.NONE
+        }
+        fletch_core.RenderTextureId {
+            id: slot,
+            gen,
+            width: rt_w,
+            height: rt_h,
+            texture: fletch_core.TextureId { id: ts, gen: tg, width: rt_w, height: rt_h },
+            depth_texture,
+            hdr,
+        }
+    } else {
+        let tex = if hdr {
+            ctx.textures.insert_hdr(rt_w, rt_h)
+        } else {
+            ctx.textures.insert(image.Image {
+                w: rt_w,
+                h: rt_h,
+                pixels: Vec.filled(rt_w.to_u64() * rt_h.to_u64() * 4u64, 0u8),
+            })
+        }
+        let dtex = ctx.textures.insert_depth(rt_w, rt_h)
+        ctx.render_targets.insert_ex(rt_w, rt_h, tex, dtex, samples, hdr)
+    }
+}
+
+pub fn VkContext.copy_render_texture_depth(mut ctx: VkContext, src: fletch_core.RenderTextureId, dst: fletch_core.RenderTextureId) -> bool needs { VkSys } {
+    if ctx.vk_active {
+        if src.is_none() || dst.is_none() || src.id == dst.id || src.width != dst.width || src.height != dst.height { return false }
+        ctx.flush()
+        VkSys.rt_copy_depth(ctx.handle, src.id, src.gen, dst.id, dst.gen) != 0
+    } else {
+        if src.id == dst.id || !ctx.render_targets.is_valid(src) || !ctx.render_targets.is_valid(dst) { return false }
+        if src.width != dst.width || src.height != dst.height { return false }
+        for ti in 0..ctx.target_stack.len() {
+            let act = ctx.target_stack[ti]
+            if act.id == src.id || act.id == dst.id { return false }
+        }
+        let si = src.id.to_u64()
+        let di = dst.id.to_u64()
+        if ctx.render_targets.slots[di].msaa_samples > 1u32 { return false }
+        let src_dtex = ctx.render_targets.slots[si].depth_texture
+        let dst_dtex = ctx.render_targets.slots[di].depth_texture
+        if src_dtex.is_none() || dst_dtex.is_none() { return false }
+        let need = src.width.to_u64() * src.height.to_u64()
+        let copied: Vec<f32> = Vec.filled(need, 1.0f32)
+        let have_src = false
+        if ctx.textures.is_valid(src_dtex) {
+            let src_ti = src_dtex.id.to_u64()
+            if ctx.textures.slots[src_ti].depth_pixels.len() >= need {
+                for k in 0..need { copied[k] = ctx.textures.slots[src_ti].depth_pixels[k] }
+                have_src = true
+            }
+        }
+        if !have_src {
+            match ctx.render_targets.slots[si].fb {
+                .Some(sfb) => {
+                    if sfb.depth.len() >= need {
+                        for k in 0..need { copied[k] = sfb.depth[k] }
+                        have_src = true
+                    }
+                }
+                .None => {}
+            }
+        }
+        if !have_src { return false }
+        if !ctx.textures.update_depth(dst_dtex, copied) { return false }
+        let dst_fb_opt = std.mem.replace(mut ctx.render_targets.slots[di].fb, .None)
+        match dst_fb_opt {
+            .Some(dfb) => {
+                if dfb.depth.len() >= need {
+                    for k in 0..need { dfb.depth[k] = copied[k] }
+                }
+                ctx.render_targets.slots[di].fb = .Some(move dfb)
+            }
+            .None => {}
+        }
+        true
+    }
+}
+
+pub fn VkContext.unload_render_texture(mut ctx: VkContext, rt: fletch_core.RenderTextureId) -> bool needs { VkSys } {
+    if ctx.vk_active {
+        if rt.is_none() { return false }
+        ctx.flush()
+        VkSys.rt_destroy(ctx.handle, rt.id, rt.gen) != 0
+    } else {
+        match ctx.render_targets.remove_pair(rt) {
+            .Some((tex, dtex)) => {
+                let _ = ctx.textures.remove(tex)
+                if !dtex.is_none() { let _ = ctx.textures.remove(dtex) }
+                true
+            }
+            .None => false,
+        }
+    }
+}
+
+pub fn VkContext.is_render_texture_valid(ctx: VkContext, rt: fletch_core.RenderTextureId) -> bool needs { VkSys } {
+    if ctx.vk_active {
+        if rt.is_none() { return false }
+        VkSys.rt_valid(ctx.handle, rt.id, rt.gen) != 0
+    } else {
+        ctx.render_targets.is_valid(rt)
+    }
+}
+
+pub fn VkContext.begin_texture_mode(mut ctx: VkContext, rt: fletch_core.RenderTextureId) needs { VkSys } {
+    if ctx.frame_failed { return }
+    if ctx.vk_active {
+        if !vk_is_live(ctx) {
+            ctx.frame_failed = true
+            return
+        }
+        if rt.is_none() || ctx.target_stack.len() >= 4u64 { return }
+        ctx.flush()
+        if ctx.frame_failed { return }
+        if VkSys.rt_begin(ctx.handle, rt.id, rt.gen) != 0 {
+            ctx.target_stack.push(rt)
+        }
+    } else if ctx.render_targets.is_valid(rt) && ctx.target_stack.len() < 4u64 {
+        ctx.flush()
+        if ctx.frame_failed { return }
+        ctx.target_stack.push(rt)
+    }
+}
+
+pub fn VkContext.end_texture_mode(mut ctx: VkContext) needs { VkSys } {
+    if ctx.target_stack.len() == 0u64 { return }
+    if ctx.vk_active {
+        if ctx.frame_failed {
+            if ctx.handle != 0u64 { VkSys.clear_2d(ctx.handle) }
+            ctx.batch3d.clear()
+            VkSys.rt_pop_discard(ctx.handle)
+            let _ = ctx.target_stack.try_pop()
+            return
+        }
+        ctx.flush()
+        if ctx.frame_failed {
+            if ctx.handle != 0u64 { VkSys.clear_2d(ctx.handle) }
+            ctx.batch3d.clear()
+            VkSys.rt_pop_discard(ctx.handle)
+            let _ = ctx.target_stack.try_pop()
+            return
+        }
+        if VkSys.rt_end(ctx.handle) == 0 {
+            ctx.frame_failed = true
+        }
+        let _ = ctx.target_stack.try_pop()
+    } else {
+        ctx.flush()
+        let _ = ctx.target_stack.try_pop()
+    }
+}
+
+priv fn str_to_bytes_vk(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(s.len())
+    for i in 0..s.len() { out.push(s.byte(i)) }
+    out
+}
+
+pub fn VkContext.active_size(ctx: VkContext) -> (u32, u32) {
+    let n = ctx.target_stack.len()
+    if n > 0u64 {
+        let rt = ctx.target_stack[n - 1u64]
+        (rt.width, rt.height)
+    } else {
+        (ctx.width, ctx.height)
+    }
+}
+
+pub fn VkContext.load_shader_wgsl(mut ctx: VkContext, id: str, source: str) -> fletch_core.ShaderId needs { VkSys } fails { fletch_2d.ShaderError } {
+    let sid = ctx.shaders.load_wgsl(id, source)?
+    if vk_is_live(ctx) {
+        let glsl = try { ctx.shaders.emit_glsl450_source(sid)? } catch {
+            err => {
+                let _ = ctx.shaders.remove(sid)
+                fail err
+            }
+        }
+        let packed = VkSys.shader_create(ctx.handle, str_to_bytes_vk(glsl))
+        if packed == 0u64 {
+            let _ = ctx.shaders.remove(sid)
+            fail fletch_2d.ShaderError.CompileFailed { message: "Vulkan/shaderc failed to compile transpiled GLSL 450" }
+        }
+        let _ = ctx.shaders.set_backend_handle(sid, (packed & 0xFFFFFFFFu64).to_u32(), (packed >> 32u64).to_u32())
+        sid
+    } else {
+        let _ = ctx.shaders.remove(sid)
+        fail fletch_2d.ShaderError.CompileFailed { message: "Vulkan renderer inactive; WGSL shaders require active GPU backend" }
+    }
+}
+
+pub fn VkContext.unload_shader(mut ctx: VkContext, id: fletch_core.ShaderId) -> bool needs { VkSys } {
+    if ctx.vk_active && !id.is_none() {
+        ctx.flush()
+        match ctx.shaders.backend_handle(id) {
+            .Some((bslot, bgen)) => {
+                let _ = VkSys.shader_destroy(ctx.handle, bslot, bgen)
+            }
+            .None => {}
+        }
+    }
+    ctx.shaders.remove(id)
+}
+
+pub fn VkContext.draw_shader_impl(
+    mut ctx: VkContext,
+    id: fletch_core.ShaderId,
+    dst: Option<fletch_core.RectF>,
+    time: f32,
+    seed: f32,
+) needs { VkSys } {
+    if ctx.frame_failed || !ctx.shaders.is_valid(id) { return }
+    if !vk_is_live(ctx) {
+        if ctx.vk_active { ctx.frame_failed = true }
+        return
+    }
+    let .Some((bslot, bgen)) = ctx.shaders.backend_handle(id) else { return }
+    ctx.flush()
+    if ctx.frame_failed { return }
+    let sz = ctx.active_size()
+    let .Some((frame_bytes, params_bytes)) = ctx.shaders.pack_uniforms(id, sz.0, sz.1, time, 1.0f32, math.Vec2.new(0.5f32, 0.5f32), seed) else { return }
+    match dst {
+        .Some(r) => {
+            if VkSys.shader_draw(ctx.handle, bslot, bgen, frame_bytes, params_bytes, 1, r.x, r.y, r.w, r.h) == 0 {
+                ctx.frame_failed = true
+            }
+        }
+        .None => {
+            if VkSys.shader_draw(ctx.handle, bslot, bgen, frame_bytes, params_bytes, 0, 0.0f32, 0.0f32, 0.0f32, 0.0f32) == 0 {
+                ctx.frame_failed = true
+            }
+        }
+    }
+}
+
+pub fn VkContext.draw_shader_texture_impl(
+    mut ctx: VkContext,
+    id: fletch_core.ShaderId,
+    tex: fletch_core.TextureId,
+    dst: fletch_core.RectF,
+    time: f32,
+    seed: f32,
+) needs { VkSys } {
+    ctx.draw_shader_texture_depth_impl(id, tex, fletch_core.TextureId.NONE, dst, time, seed)
+}
+
+pub fn VkContext.draw_shader_texture_depth_impl(
+    mut ctx: VkContext,
+    id: fletch_core.ShaderId,
+    tex: fletch_core.TextureId,
+    depth_tex: fletch_core.TextureId,
+    dst: fletch_core.RectF,
+    time: f32,
+    seed: f32,
+) needs { VkSys } {
+    if ctx.frame_failed || !ctx.shaders.is_valid(id) { return }
+    if !vk_is_live(ctx) {
+        if ctx.vk_active { ctx.frame_failed = true }
+        return
+    }
+    let .Some((bslot, bgen)) = ctx.shaders.backend_handle(id) else { return }
+    ctx.flush()
+    if ctx.frame_failed { return }
+    let sz = ctx.active_size()
+    let .Some((frame_bytes, params_bytes)) = ctx.shaders.pack_uniforms(id, sz.0, sz.1, time, 1.0f32, math.Vec2.new(0.5f32, 0.5f32), seed) else { return }
+    if VkSys.shader_draw_tex_depth(ctx.handle, bslot, bgen, tex.id, tex.gen, depth_tex.id, depth_tex.gen, frame_bytes, params_bytes, 1, dst.x, dst.y, dst.w, dst.h) == 0 {
+        ctx.frame_failed = true
+    }
+}
+
+pub fn VkContext.draw_postfx_impl(
+    mut ctx: VkContext,
+    pass: fletch_2d.PostFxPass,
+    tex: fletch_core.TextureId,
+    dst: fletch_core.RectF,
+    time: f32,
+) needs { VkSys } {
+    ctx.draw_postfx_depth_impl(pass, tex, fletch_core.TextureId.NONE, dst, time)
+}
+
+pub fn VkContext.draw_postfx_depth_impl(
+    mut ctx: VkContext,
+    pass: fletch_2d.PostFxPass,
+    tex: fletch_core.TextureId,
+    depth_tex: fletch_core.TextureId,
+    dst: fletch_core.RectF,
+    time: f32,
+) needs { VkSys } {
+    if ctx.frame_failed { return }
+    if !vk_is_live(ctx) {
+        if ctx.vk_active { ctx.frame_failed = true }
+        return
+    }
+    let idx = pass.kind.code().to_u64()
+    if idx >= fletch_2d.POSTFX_KIND_COUNT { return }
+    let sid = ctx.postfx_cache[idx]
+    if sid.is_none() || !ctx.shaders.is_valid(sid) {
+        let src = fletch_2d.postfx_wgsl_source(pass.kind)
+        sid = try {
+            ctx.load_shader_wgsl("postfx_$idx", src)?
+        } catch {
+            fletch_2d.ShaderError.CompileFailed { .. } | fletch_2d.ShaderError.InvalidShader | fletch_2d.ShaderError.RenderFailed { .. } => fletch_core.ShaderId.NONE,
+        }
+        ctx.postfx_cache[idx] = sid
+    }
+    if sid.is_none() { return }
+    let _ = fletch_2d.bind_postfx_params(mut ctx.shaders, sid, pass)
+    ctx.draw_shader_texture_depth_impl(sid, tex, depth_tex, dst, time, 0.0f32)
+}
+
+pub fn VkContext.snapshot_image(mut ctx: VkContext) -> image.Image needs { VkSys } {
+    if ctx.shadow_active || ctx.shadow_failed {
+        ctx.shadow_active = false
+        ctx.shadow_failed = false
+        ctx.shadow_cfg.enabled = false
+        ctx.batch3d.clear_geometry()
+        if ctx.vk_active { VkSys.shadow_clear(ctx.handle) }
+    }
+    if ctx.frame_failed {
+        if ctx.handle != 0u64 { VkSys.clear_2d(ctx.handle) }
+        ctx.batch3d.clear()
+        while ctx.target_stack.len() > 0u64 {
+            if ctx.vk_active {
+                VkSys.rt_pop_discard(ctx.handle)
+            }
+            let _ = ctx.target_stack.try_pop()
+        }
+        let n = ctx.width.to_u64() * ctx.height.to_u64() * 4u64
+        return image.Image { w: ctx.width, h: ctx.height, pixels: Vec.filled(n, 0u8) }
+    }
+    ctx.flush()
+    if ctx.frame_failed {
+        if ctx.handle != 0u64 { VkSys.clear_2d(ctx.handle) }
+        ctx.batch3d.clear()
+    }
+    while ctx.target_stack.len() > 0u64 {
+        if ctx.vk_active {
+            if ctx.frame_failed {
+                VkSys.rt_pop_discard(ctx.handle)
+            } else if VkSys.rt_end(ctx.handle) == 0 {
+                ctx.frame_failed = true
+            }
+        }
+        let _ = ctx.target_stack.try_pop()
+    }
+    let n = ctx.width.to_u64() * ctx.height.to_u64() * 4u64
+    let pixels: Vec<u8> = Vec.filled(n, 0u8)
+    if ctx.vk_active && !ctx.frame_failed {
+        if !vk_is_live(ctx) || VkSys.offscreen_readback(ctx.handle, mut pixels) == 0 {
+            ctx.frame_failed = true
+        }
+    }
+    image.Image { w: ctx.width, h: ctx.height, pixels }
+}
+
+pub fn drain_vk_events(mut ctx: VkContext) needs { VkSys } {
+    ctx.input.begin_frame()
+    if ctx.handle == 0u64 { return }
+    let n = VkSys.poll_events(ctx.handle, mut ctx.event_scratch)
+    for i in 0..n.to_u64() {
+        let ev = ctx.event_scratch[i]
+        if ev.kind == EV_KEY_DOWN {
+            if VkSys.key_code_to_key(ev.code) is .Some(k) {
+                ctx.input.set_key(k, true)
+            }
+        } else if ev.kind == EV_KEY_REPEAT {
+            if VkSys.key_code_to_key(ev.code) is .Some(k) {
+                ctx.input.set_key_repeat(k)
+            }
+        } else if ev.kind == EV_KEY_UP {
+            if VkSys.key_code_to_key(ev.code) is .Some(k) {
+                ctx.input.set_key(k, false)
+            }
+        } else if ev.kind == EV_MOUSE_DOWN {
+            ctx.input.set_mouse_button(vk_mouse_button_from_code(ev.code), true)
+        } else if ev.kind == EV_MOUSE_UP {
+            ctx.input.set_mouse_button(vk_mouse_button_from_code(ev.code), false)
+        } else if ev.kind == EV_MOUSE_MOVE {
+            ctx.input.set_mouse_position(math.Vec2.new(ev.a, ev.b))
+        } else if ev.kind == EV_MOUSE_WHEEL {
+            ctx.input.add_mouse_wheel(math.Vec2.new(ev.a, ev.b))
+        } else if ev.kind == EV_RESIZE {
+            ctx.width = ev.a.to_u32_sat()
+            ctx.height = ev.b.to_u32_sat()
+            ctx.input.mark_window_resized()
+            if ctx.handle != 0u64 {
+                let bs = VkSys.backing_scale(ctx.handle)
+                if bs > 0.0f32 {
+                    ctx.input.set_backing_scale(bs)
+                }
+            }
+        } else if ev.kind == EV_CLOSE {
+            ctx.input.request_close(true)
+        } else if ev.kind == EV_CHAR {
+            ctx.input.push_char(ev.code)
+        } else if ev.kind == EV_TOUCH_DOWN || ev.kind == EV_TOUCH_MOVE {
+            ctx.input.set_touch_point(ev.code.to_i32(), math.Vec2.new(ev.a, ev.b))
+        } else if ev.kind == EV_TOUCH_UP {
+            ctx.input.clear_touch_point(ev.code.to_i32())
+        } else if ev.kind == EV_TOUCH_CANCEL {
+            ctx.input.clear_all_touches()
+        }
+    }
+    let _ = VkSys.poll_gamepads(ctx.handle, mut ctx.gamepad_scratch)
+    let drop_buf: [u8; 1024] = [0u8; 1024]
+    while true {
+        let dn = VkSys.poll_dropped_file(ctx.handle, mut drop_buf)
+        if dn <= 0 { break }
+        let dlen = std.num.min(dn.to_u64(), 1024u64)
+        ctx.input.push_dropped_file(std.text.from_utf8_lossy(drop_buf[0u64..dlen]))
+    }
+    let ime_buf: [u8; 512] = [0u8; 512]
+    let ime_cur: [u32; 1] = [0u32; 1]
+    let in_len = VkSys.get_ime_preedit(ctx.handle, mut ime_buf, mut ime_cur)
+    if in_len > 0 {
+        let ilen = std.num.min(in_len.to_u64(), 512u64)
+        ctx.input.set_ime_composition(std.text.from_utf8_lossy(ime_buf[0u64..ilen]), ime_cur[0u64].to_u64())
+    } else {
+        ctx.input.clear_ime_composition()
+    }
+    for gi in 0..fletch_core.MAX_GAMEPADS {
+        if ctx.gamepad_scratch[gi].connected != 0u32 {
+            let nlen: u64 = 0u64
+            while nlen < 64u64 && ctx.gamepad_scratch[gi].name[nlen] != 0u8 {
+                nlen = nlen + 1u64
+            }
+            let gname = if nlen > 0u64 {
+                std.text.from_utf8_lossy(ctx.gamepad_scratch[gi].name[0u64..nlen])
+            } else {
+                "evdev-js"
+            }
+            ctx.input.set_gamepad_connected(gi.to_u32(), true, gname)
+            for bi in 0..fletch_core.GAMEPAD_BUTTON_COUNT {
+                ctx.input.set_gamepad_button_index(gi.to_u32(), bi, ctx.gamepad_scratch[gi].buttons[bi] != 0u8)
+            }
+            for ai in 0..fletch_core.GAMEPAD_AXIS_COUNT {
+                ctx.input.set_gamepad_axis_index(gi.to_u32(), ai, ctx.gamepad_scratch[gi].axes[ai])
+            }
+        } else {
+            ctx.input.set_gamepad_connected(gi.to_u32(), false, "")
+        }
+    }
+}
+
+
+pub fn push_camera_2d(handle: u64, cam: fletch_core.Camera2D) needs { VkSys } {
+    if handle == 0u64 { return }
+    let sc = if cam.rotation == 0.0f32 { (0.0f32, 1.0f32) } else { std.f32.sin_cos(cam.rotation * fletch_core.DEG_TO_RAD) }
+    VkSys.set_camera_2d(handle, cam.target.x, cam.target.y, cam.offset.x, cam.offset.y, cam.zoom, sc.0, sc.1)
+}
+
+pub fn VkContext.step_events_and_clock(mut ctx: VkContext) needs { VkSys } {
+    drain_vk_events(mut ctx)
+    let now = VkSys.now_ns()
+    let dt_ns = if now > ctx.last_ns { now - ctx.last_ns } else { 0u64 }
+    ctx.last_ns = now
+    ctx.clock.step((dt_ns.to_f64() / 1000000000.0).to_f32())
+}
+
+pub fn VkContext.begin_drawing(mut ctx: VkContext) needs { VkSys } {
+    if !ctx.events_polled {
+        ctx.step_events_and_clock()
+    }
+    ctx.events_polled = false
+    if ctx.shadow_active || ctx.shadow_failed {
+        ctx.shadow_active = false
+        ctx.shadow_failed = false
+        ctx.shadow_cfg.enabled = false
+        ctx.batch3d.clear_geometry()
+        if ctx.vk_active { VkSys.shadow_clear(ctx.handle) }
+    }
+    if ctx.handle != 0u64 { VkSys.clear_2d(ctx.handle) }
+    ctx.batch3d.clear()
+    while ctx.target_stack.len() > 0u64 {
+        if ctx.vk_active { VkSys.rt_pop_discard(ctx.handle) }
+        let _ = ctx.target_stack.try_pop()
+    }
+    ctx.frame_failed = VkSys.begin_frame(ctx.handle, ctx.clear_color.r, ctx.clear_color.g, ctx.clear_color.b, ctx.clear_color.a) == 0
+}
+
+pub fn VkContext.present_frame(mut ctx: VkContext) needs { VkSys } {
+    ctx.events_polled = false
+    if ctx.shadow_active || ctx.shadow_failed {
+        ctx.shadow_active = false
+        ctx.shadow_failed = false
+        ctx.shadow_cfg.enabled = false
+        ctx.batch3d.clear_geometry()
+        if ctx.vk_active { VkSys.shadow_clear(ctx.handle) }
+    }
+    if ctx.frame_failed {
+        if ctx.handle != 0u64 { VkSys.clear_2d(ctx.handle) }
+        ctx.batch3d.clear()
+        while ctx.target_stack.len() > 0u64 {
+            if ctx.vk_active { VkSys.rt_pop_discard(ctx.handle) }
+            let _ = ctx.target_stack.try_pop()
+        }
+        return
+    }
+    ctx.flush()
+    while ctx.target_stack.len() > 0u64 {
+        if ctx.vk_active {
+            if ctx.frame_failed {
+                VkSys.rt_pop_discard(ctx.handle)
+            } else if VkSys.rt_end(ctx.handle) == 0 {
+                ctx.frame_failed = true
+            }
+        }
+        let _ = ctx.target_stack.try_pop()
+    }
+    if ctx.frame_failed {
+        if ctx.handle != 0u64 { VkSys.clear_2d(ctx.handle) }
+        ctx.batch3d.clear()
+        return
+    }
+    if VkSys.end_frame(ctx.handle) == 0 {
+        ctx.frame_failed = true
+    }
+}
