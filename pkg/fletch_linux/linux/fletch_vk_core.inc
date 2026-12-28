@@ -11,10 +11,41 @@
 #if FLETCH_HAVE_VK_RENDER
 #define FLETCH_VK_FRAMES_IN_FLIGHT 3u
 
+typedef struct FletchVkAlloc {
+    VkDeviceMemory mem;
+    VkDeviceSize off;
+    VkDeviceSize size;
+    void *mapped;
+    uint32_t slab_plus_one; // 0 = dedicated, else slab index + 1
+} FletchVkAlloc;
+
+typedef struct FletchVkSlabRange {
+    VkDeviceSize off;
+    VkDeviceSize size;
+} FletchVkSlabRange;
+
+typedef struct FletchVkSlab {
+    VkDeviceMemory mem;
+    VkDeviceSize cap;
+    uint32_t mem_type;
+    uint8_t is_image;
+    uint8_t host_visible;
+    void *mapped;
+    FletchVkSlabRange *free_list;
+    size_t free_len;
+    size_t free_cap;
+} FletchVkSlab;
+
 typedef struct FletchVkRetiredBuf {
     VkBuffer buf;
-    VkDeviceMemory mem;
+    FletchVkAlloc alloc;
 } FletchVkRetiredBuf;
+
+typedef struct FletchVkRetiredImg {
+    VkImage img;
+    VkImageView view;
+    FletchVkAlloc alloc;
+} FletchVkRetiredImg;
 
 typedef struct FletchVkFrame {
     VkCommandPool cmd_pool;
@@ -50,6 +81,22 @@ typedef struct FletchVkFrame {
     size_t retired_buf_len;
     size_t retired_buf_cap;
 
+    FletchVkRetiredImg *retired_imgs;
+    size_t retired_img_len;
+    size_t retired_img_cap;
+
+    VkFramebuffer *retired_fbs;
+    size_t retired_fb_len;
+    size_t retired_fb_cap;
+
+    VkPipeline *retired_pipes;
+    size_t retired_pipe_len;
+    size_t retired_pipe_cap;
+
+    VkShaderModule *retired_sh_mods;
+    size_t retired_sh_mod_len;
+    size_t retired_sh_mod_cap;
+
     VkDescriptorSet *retired_descs;
     size_t retired_desc_len;
     size_t retired_desc_cap;
@@ -57,7 +104,7 @@ typedef struct FletchVkFrame {
 
 typedef struct FletchVkTexSlot {
     VkImage image;
-    VkDeviceMemory memory;
+    FletchVkAlloc alloc;
     VkImageView view;
     VkDescriptorSet desc;
     VkImageLayout layout;
@@ -89,13 +136,13 @@ _Static_assert(sizeof(FletchVkSkinVert) == 20u, "FletchVkSkinVert must be 20 byt
 
 typedef struct FletchVkMeshSlot {
     VkBuffer vbuf;
-    VkDeviceMemory vmem;
+    FletchVkAlloc valloc;
     VkBuffer ibuf;
-    VkDeviceMemory imem;
+    FletchVkAlloc ialloc;
     VkBuffer tbuf;
-    VkDeviceMemory tmem;
+    FletchVkAlloc talloc;
     VkBuffer sbuf;
-    VkDeviceMemory smem;
+    FletchVkAlloc salloc;
     size_t vbuf_cap;
     size_t ibuf_cap;
     size_t tbuf_cap;
@@ -202,6 +249,13 @@ typedef struct FletchVkDynPipe {
     VkDeviceSize vk_ubo_align; \
     VkDeviceSize vk_ssbo_align; \
     VkDeviceSize vk_copy_align; \
+    uint32_t vk_max_img_dim; \
+    uint32_t vk_max_fb_w; \
+    uint32_t vk_max_fb_h; \
+    VkPipelineCache vk_pipe_cache; \
+    FletchVkSlab *vk_slabs; \
+    size_t vk_slab_len; \
+    size_t vk_slab_cap; \
     VkCommandPool vk_cmd_pool; \
     VkCommandBuffer vk_once_cb; \
     VkFence vk_once_fence; \
@@ -1629,33 +1683,286 @@ static VkDeviceSize vk_max_align(VkDeviceSize a, VkDeviceSize b) {
     return a >= b ? a : b;
 }
 
-static void vk_retire_buf(FLETCH_VK_WIN *win, FletchVkFrame *f, VkBuffer buf, VkDeviceMemory mem) {
-    if (buf == VK_NULL_HANDLE && mem == VK_NULL_HANDLE) return;
-    if (f->retired_buf_len == f->retired_buf_cap) {
-        size_t nc = f->retired_buf_cap == 0u ? 8u : f->retired_buf_cap * 2u;
-        FletchVkRetiredBuf *nr = realloc(f->retired_bufs, nc * sizeof(FletchVkRetiredBuf));
-        if (nr == NULL) {
-            if (vkDeviceWaitIdle(win->vk_dev) == VK_ERROR_DEVICE_LOST) {
-                win->vk_ready = 0;
-                win->vk_lost = 1;
-            }
-            if (buf != VK_NULL_HANDLE) vkDestroyBuffer(win->vk_dev, buf, NULL);
-            if (mem != VK_NULL_HANDLE) vkFreeMemory(win->vk_dev, mem, NULL);
-            return;
-        }
-        f->retired_bufs = nr;
-        f->retired_buf_cap = nc;
-    }
-    f->retired_bufs[f->retired_buf_len].buf = buf;
-    f->retired_bufs[f->retired_buf_len].mem = mem;
-    f->retired_buf_len += 1u;
+static FletchVkAlloc vk_alloc_dedicated(VkDeviceMemory mem) {
+    FletchVkAlloc a;
+    memset(&a, 0, sizeof(a));
+    a.mem = mem;
+    return a;
 }
 
-static void vk_retire_buf_safe(FLETCH_VK_WIN *win, VkBuffer buf, VkDeviceMemory mem) {
-    if (buf == VK_NULL_HANDLE && mem == VK_NULL_HANDLE) return;
-    if (win->vk_frame_recording) {
-        vk_retire_buf(win, &win->vk_frames[win->vk_frame_idx], buf, mem);
+static int vk_slab_alloc(
+    FLETCH_VK_WIN *win,
+    VkMemoryRequirements req,
+    VkMemoryPropertyFlags mem_flags,
+    uint8_t is_image,
+    FletchVkAlloc *out_alloc
+) {
+    memset(out_alloc, 0, sizeof(*out_alloc));
+    uint32_t mt = vk_find_mem_type(win->vk_phys, req.memoryTypeBits, mem_flags);
+    if (mt == UINT32_MAX) return 0;
+    const VkDeviceSize slab_sz = FLETCH_VK_IS_ANDROID ? (16u * 1024u * 1024u) : (32u * 1024u * 1024u);
+    uint8_t host_vis = ((mem_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0u) ? 1u : 0u;
+    if (req.size > slab_sz / 2u) {
+        VkMemoryAllocateInfo mai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = req.size,
+            .memoryTypeIndex = mt,
+        };
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        if (vkAllocateMemory(win->vk_dev, &mai, NULL, &mem) != VK_SUCCESS) return 0;
+        *out_alloc = vk_alloc_dedicated(mem);
+        out_alloc->size = req.size;
+        return 1;
+    }
+    VkDeviceSize align = req.alignment > 0u ? req.alignment : 1u;
+    for (size_t si = 0u; si < win->vk_slab_len; si++) {
+        FletchVkSlab *sl = &win->vk_slabs[si];
+        if (sl->mem == VK_NULL_HANDLE || sl->mem_type != mt || sl->is_image != is_image || sl->host_visible != host_vis) continue;
+        for (size_t fi = 0u; fi < sl->free_len; fi++) {
+            FletchVkSlabRange r = sl->free_list[fi];
+            VkDeviceSize off = vk_align_up(r.off, align);
+            if (off < r.off || off > r.off + r.size) continue;
+            VkDeviceSize end_req = off + req.size;
+            VkDeviceSize r_end = r.off + r.size;
+            if (end_req < off || end_req > r_end) continue;
+            VkDeviceSize head = off - r.off;
+            VkDeviceSize tail = r_end - end_req;
+            if (head > 0u && tail > 0u) {
+                if (sl->free_len == sl->free_cap) {
+                    size_t nc = sl->free_cap == 0u ? 16u : sl->free_cap * 2u;
+                    FletchVkSlabRange *nf = realloc(sl->free_list, nc * sizeof(FletchVkSlabRange));
+                    if (nf == NULL) continue;
+                    sl->free_list = nf;
+                    sl->free_cap = nc;
+                }
+                sl->free_list[fi].size = head;
+                memmove(&sl->free_list[fi + 2u], &sl->free_list[fi + 1u], (sl->free_len - fi - 1u) * sizeof(FletchVkSlabRange));
+                sl->free_list[fi + 1u].off = end_req;
+                sl->free_list[fi + 1u].size = tail;
+                sl->free_len += 1u;
+            } else if (head > 0u) {
+                sl->free_list[fi].size = head;
+            } else if (tail > 0u) {
+                sl->free_list[fi].off = end_req;
+                sl->free_list[fi].size = tail;
+            } else {
+                memmove(&sl->free_list[fi], &sl->free_list[fi + 1u], (sl->free_len - fi - 1u) * sizeof(FletchVkSlabRange));
+                sl->free_len -= 1u;
+            }
+            out_alloc->mem = sl->mem;
+            out_alloc->off = off;
+            out_alloc->size = req.size;
+            out_alloc->mapped = sl->mapped;
+            out_alloc->slab_plus_one = (uint32_t)(si + 1u);
+            return 1;
+        }
+    }
+    if (win->vk_slab_len == win->vk_slab_cap) {
+        size_t nc = win->vk_slab_cap == 0u ? 8u : win->vk_slab_cap * 2u;
+        FletchVkSlab *ns = realloc(win->vk_slabs, nc * sizeof(FletchVkSlab));
+        if (ns == NULL) return 0;
+        memset(ns + win->vk_slab_cap, 0, (nc - win->vk_slab_cap) * sizeof(FletchVkSlab));
+        win->vk_slabs = ns;
+        win->vk_slab_cap = nc;
+    }
+    VkMemoryAllocateInfo mai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = slab_sz,
+        .memoryTypeIndex = mt,
+    };
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    if (vkAllocateMemory(win->vk_dev, &mai, NULL, &mem) != VK_SUCCESS) return 0;
+    void *mapped = NULL;
+    if (host_vis) {
+        if (vkMapMemory(win->vk_dev, mem, 0u, slab_sz, 0u, &mapped) != VK_SUCCESS || mapped == NULL) {
+            vkFreeMemory(win->vk_dev, mem, NULL);
+            return 0;
+        }
+    }
+    FletchVkSlabRange *fl = malloc(16u * sizeof(FletchVkSlabRange));
+    if (fl == NULL) {
+        if (mapped != NULL) vkUnmapMemory(win->vk_dev, mem);
+        vkFreeMemory(win->vk_dev, mem, NULL);
+        return 0;
+    }
+    size_t idx = win->vk_slab_len++;
+    FletchVkSlab *sl = &win->vk_slabs[idx];
+    sl->mem = mem;
+    sl->cap = slab_sz;
+    sl->mem_type = mt;
+    sl->is_image = is_image;
+    sl->host_visible = host_vis;
+    sl->mapped = mapped;
+    sl->free_list = fl;
+    sl->free_cap = 16u;
+    if (req.size < slab_sz) {
+        sl->free_list[0].off = req.size;
+        sl->free_list[0].size = slab_sz - req.size;
+        sl->free_len = 1u;
+    } else {
+        sl->free_len = 0u;
+    }
+    out_alloc->mem = mem;
+    out_alloc->off = 0u;
+    out_alloc->size = req.size;
+    out_alloc->mapped = mapped;
+    out_alloc->slab_plus_one = (uint32_t)(idx + 1u);
+    return 1;
+}
+
+static void vk_free_alloc(FLETCH_VK_WIN *win, FletchVkAlloc alloc) {
+    if (alloc.mem == VK_NULL_HANDLE) return;
+    if (alloc.slab_plus_one == 0u) {
+        vkFreeMemory(win->vk_dev, alloc.mem, NULL);
         return;
+    }
+    size_t si = (size_t)(alloc.slab_plus_one - 1u);
+    if (si >= win->vk_slab_len || win->vk_slabs[si].mem != alloc.mem || alloc.size == 0u) return;
+    FletchVkSlab *sl = &win->vk_slabs[si];
+    size_t pos = 0u;
+    while (pos < sl->free_len && sl->free_list[pos].off < alloc.off) pos += 1u;
+    int merge_prev = (pos > 0u && sl->free_list[pos - 1u].off + sl->free_list[pos - 1u].size == alloc.off);
+    int merge_next = (pos < sl->free_len && alloc.off + alloc.size == sl->free_list[pos].off);
+    if (merge_prev && merge_next) {
+        sl->free_list[pos - 1u].size += alloc.size + sl->free_list[pos].size;
+        memmove(&sl->free_list[pos], &sl->free_list[pos + 1u], (sl->free_len - pos - 1u) * sizeof(FletchVkSlabRange));
+        sl->free_len -= 1u;
+    } else if (merge_prev) {
+        sl->free_list[pos - 1u].size += alloc.size;
+    } else if (merge_next) {
+        sl->free_list[pos].off = alloc.off;
+        sl->free_list[pos].size += alloc.size;
+    } else {
+        if (sl->free_len == sl->free_cap) {
+            size_t nc = sl->free_cap == 0u ? 16u : sl->free_cap * 2u;
+            FletchVkSlabRange *nf = realloc(sl->free_list, nc * sizeof(FletchVkSlabRange));
+            if (nf == NULL) return;
+            sl->free_list = nf;
+            sl->free_cap = nc;
+        }
+        memmove(&sl->free_list[pos + 1u], &sl->free_list[pos], (sl->free_len - pos) * sizeof(FletchVkSlabRange));
+        sl->free_list[pos].off = alloc.off;
+        sl->free_list[pos].size = alloc.size;
+        sl->free_len += 1u;
+    }
+}
+
+static int vk_create_buffer_suballoc(
+    FLETCH_VK_WIN *win,
+    VkDeviceSize size,
+    VkBufferUsageFlags usage,
+    VkMemoryPropertyFlags mem_flags,
+    VkBuffer *out_buf,
+    FletchVkAlloc *out_alloc
+) {
+    memset(out_alloc, 0, sizeof(*out_alloc));
+    VkBufferCreateInfo bci = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = size,
+        .usage = usage,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    if (vkCreateBuffer(win->vk_dev, &bci, NULL, out_buf) != VK_SUCCESS) return 0;
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(win->vk_dev, *out_buf, &req);
+    if (!vk_slab_alloc(win, req, mem_flags, 0u, out_alloc)) {
+        vkDestroyBuffer(win->vk_dev, *out_buf, NULL);
+        *out_buf = VK_NULL_HANDLE;
+        return 0;
+    }
+    if (vkBindBufferMemory(win->vk_dev, *out_buf, out_alloc->mem, out_alloc->off) != VK_SUCCESS) {
+        vk_free_alloc(win, *out_alloc);
+        memset(out_alloc, 0, sizeof(*out_alloc));
+        vkDestroyBuffer(win->vk_dev, *out_buf, NULL);
+        *out_buf = VK_NULL_HANDLE;
+        return 0;
+    }
+    return 1;
+}
+
+static int vk_write_alloc(FLETCH_VK_WIN *win, FletchVkAlloc alloc, const void *src, size_t nbytes) {
+    if (alloc.mapped != NULL) {
+        memcpy((uint8_t *)alloc.mapped + alloc.off, src, nbytes);
+        return 1;
+    }
+    void *ptr = NULL;
+    if (vkMapMemory(win->vk_dev, alloc.mem, alloc.off, (VkDeviceSize)nbytes, 0u, &ptr) != VK_SUCCESS || ptr == NULL) {
+        return 0;
+    }
+    memcpy(ptr, src, nbytes);
+    vkUnmapMemory(win->vk_dev, alloc.mem);
+    return 1;
+}
+
+static int vk_create_image_suballoc(
+    FLETCH_VK_WIN *win,
+    uint32_t w,
+    uint32_t h,
+    uint32_t mip_levels,
+    VkSampleCountFlagBits samples,
+    VkFormat fmt,
+    VkImageUsageFlags usage,
+    VkImageAspectFlags aspect,
+    VkImage *out_img,
+    FletchVkAlloc *out_alloc,
+    VkImageView *out_view
+) {
+    memset(out_alloc, 0, sizeof(*out_alloc));
+    VkImageCreateInfo ici = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = fmt,
+        .extent = { .width = w, .height = h, .depth = 1u },
+        .mipLevels = mip_levels,
+        .arrayLayers = 1u,
+        .samples = samples,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = usage,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    if (vkCreateImage(win->vk_dev, &ici, NULL, out_img) != VK_SUCCESS) return 0;
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(win->vk_dev, *out_img, &req);
+    if (!vk_slab_alloc(win, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 1u, out_alloc)) {
+        vkDestroyImage(win->vk_dev, *out_img, NULL);
+        *out_img = VK_NULL_HANDLE;
+        return 0;
+    }
+    if (vkBindImageMemory(win->vk_dev, *out_img, out_alloc->mem, out_alloc->off) != VK_SUCCESS) {
+        vk_free_alloc(win, *out_alloc);
+        memset(out_alloc, 0, sizeof(*out_alloc));
+        vkDestroyImage(win->vk_dev, *out_img, NULL);
+        *out_img = VK_NULL_HANDLE;
+        return 0;
+    }
+    VkImageViewCreateInfo vci = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = *out_img,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .format = fmt,
+        .subresourceRange = {
+            .aspectMask = aspect,
+            .baseMipLevel = 0u,
+            .levelCount = mip_levels,
+            .baseArrayLayer = 0u,
+            .layerCount = 1u,
+        },
+    };
+    if (vkCreateImageView(win->vk_dev, &vci, NULL, out_view) != VK_SUCCESS) {
+        vk_free_alloc(win, *out_alloc);
+        memset(out_alloc, 0, sizeof(*out_alloc));
+        vkDestroyImage(win->vk_dev, *out_img, NULL);
+        *out_img = VK_NULL_HANDLE;
+        *out_view = VK_NULL_HANDLE;
+        return 0;
+    }
+    return 1;
+}
+
+static FletchVkFrame *vk_retire_target_frame(FLETCH_VK_WIN *win) {
+    if (win->vk_frame_recording) {
+        return &win->vk_frames[win->vk_frame_idx];
     }
     FletchVkFrame *best_f = NULL;
     uint64_t best_seq = 0u;
@@ -1665,12 +1972,126 @@ static void vk_retire_buf_safe(FLETCH_VK_WIN *win, VkBuffer buf, VkDeviceMemory 
             best_f = &win->vk_frames[i];
         }
     }
-    if (best_f != NULL) {
-        vk_retire_buf(win, best_f, buf, mem);
+    return best_f;
+}
+
+static void vk_retire_buf_alloc(FLETCH_VK_WIN *win, FletchVkFrame *f, VkBuffer buf, FletchVkAlloc alloc) {
+    if (buf == VK_NULL_HANDLE && alloc.mem == VK_NULL_HANDLE) return;
+    if (f->retired_buf_len == f->retired_buf_cap) {
+        size_t nc = f->retired_buf_cap == 0u ? 8u : f->retired_buf_cap * 2u;
+        FletchVkRetiredBuf *nr = realloc(f->retired_bufs, nc * sizeof(FletchVkRetiredBuf));
+        if (nr == NULL) {
+            if (vkDeviceWaitIdle(win->vk_dev) == VK_ERROR_DEVICE_LOST) {
+                win->vk_ready = 0;
+                win->vk_lost = 1;
+            }
+            if (buf != VK_NULL_HANDLE) vkDestroyBuffer(win->vk_dev, buf, NULL);
+            vk_free_alloc(win, alloc);
+            return;
+        }
+        f->retired_bufs = nr;
+        f->retired_buf_cap = nc;
+    }
+    f->retired_bufs[f->retired_buf_len].buf = buf;
+    f->retired_bufs[f->retired_buf_len].alloc = alloc;
+    f->retired_buf_len += 1u;
+}
+
+static void vk_retire_buf(FLETCH_VK_WIN *win, FletchVkFrame *f, VkBuffer buf, VkDeviceMemory mem) {
+    vk_retire_buf_alloc(win, f, buf, vk_alloc_dedicated(mem));
+}
+
+static void vk_retire_buf_alloc_safe(FLETCH_VK_WIN *win, VkBuffer buf, FletchVkAlloc alloc) {
+    if (buf == VK_NULL_HANDLE && alloc.mem == VK_NULL_HANDLE) return;
+    FletchVkFrame *f = vk_retire_target_frame(win);
+    if (f != NULL) {
+        vk_retire_buf_alloc(win, f, buf, alloc);
         return;
     }
     if (buf != VK_NULL_HANDLE) vkDestroyBuffer(win->vk_dev, buf, NULL);
-    if (mem != VK_NULL_HANDLE) vkFreeMemory(win->vk_dev, mem, NULL);
+    vk_free_alloc(win, alloc);
+}
+
+static void vk_retire_img_safe(FLETCH_VK_WIN *win, VkImage img, VkImageView view, FletchVkAlloc alloc) {
+    if (img == VK_NULL_HANDLE && view == VK_NULL_HANDLE && alloc.mem == VK_NULL_HANDLE) return;
+    FletchVkFrame *f = vk_retire_target_frame(win);
+    if (f == NULL) {
+        if (view != VK_NULL_HANDLE) vkDestroyImageView(win->vk_dev, view, NULL);
+        if (img != VK_NULL_HANDLE) vkDestroyImage(win->vk_dev, img, NULL);
+        vk_free_alloc(win, alloc);
+        return;
+    }
+    if (f->retired_img_len == f->retired_img_cap) {
+        size_t nc = f->retired_img_cap == 0u ? 8u : f->retired_img_cap * 2u;
+        FletchVkRetiredImg *nr = realloc(f->retired_imgs, nc * sizeof(FletchVkRetiredImg));
+        if (nr == NULL) {
+            if (vkDeviceWaitIdle(win->vk_dev) == VK_ERROR_DEVICE_LOST) { win->vk_ready = 0; win->vk_lost = 1; }
+            if (view != VK_NULL_HANDLE) vkDestroyImageView(win->vk_dev, view, NULL);
+            if (img != VK_NULL_HANDLE) vkDestroyImage(win->vk_dev, img, NULL);
+            vk_free_alloc(win, alloc);
+            return;
+        }
+        f->retired_imgs = nr;
+        f->retired_img_cap = nc;
+    }
+    f->retired_imgs[f->retired_img_len].img = img;
+    f->retired_imgs[f->retired_img_len].view = view;
+    f->retired_imgs[f->retired_img_len].alloc = alloc;
+    f->retired_img_len += 1u;
+}
+
+static void vk_retire_fb_safe(FLETCH_VK_WIN *win, VkFramebuffer fb) {
+    if (fb == VK_NULL_HANDLE) return;
+    FletchVkFrame *f = vk_retire_target_frame(win);
+    if (f == NULL) { vkDestroyFramebuffer(win->vk_dev, fb, NULL); return; }
+    if (f->retired_fb_len == f->retired_fb_cap) {
+        size_t nc = f->retired_fb_cap == 0u ? 8u : f->retired_fb_cap * 2u;
+        VkFramebuffer *nr = realloc(f->retired_fbs, nc * sizeof(VkFramebuffer));
+        if (nr == NULL) {
+            if (vkDeviceWaitIdle(win->vk_dev) == VK_ERROR_DEVICE_LOST) { win->vk_ready = 0; win->vk_lost = 1; }
+            vkDestroyFramebuffer(win->vk_dev, fb, NULL);
+            return;
+        }
+        f->retired_fbs = nr;
+        f->retired_fb_cap = nc;
+    }
+    f->retired_fbs[f->retired_fb_len++] = fb;
+}
+
+static void vk_retire_pipe_safe(FLETCH_VK_WIN *win, VkPipeline pipe) {
+    if (pipe == VK_NULL_HANDLE) return;
+    FletchVkFrame *f = vk_retire_target_frame(win);
+    if (f == NULL) { vkDestroyPipeline(win->vk_dev, pipe, NULL); return; }
+    if (f->retired_pipe_len == f->retired_pipe_cap) {
+        size_t nc = f->retired_pipe_cap == 0u ? 16u : f->retired_pipe_cap * 2u;
+        VkPipeline *nr = realloc(f->retired_pipes, nc * sizeof(VkPipeline));
+        if (nr == NULL) {
+            if (vkDeviceWaitIdle(win->vk_dev) == VK_ERROR_DEVICE_LOST) { win->vk_ready = 0; win->vk_lost = 1; }
+            vkDestroyPipeline(win->vk_dev, pipe, NULL);
+            return;
+        }
+        f->retired_pipes = nr;
+        f->retired_pipe_cap = nc;
+    }
+    f->retired_pipes[f->retired_pipe_len++] = pipe;
+}
+
+static void vk_retire_sh_mod_safe(FLETCH_VK_WIN *win, VkShaderModule mod) {
+    if (mod == VK_NULL_HANDLE) return;
+    FletchVkFrame *f = vk_retire_target_frame(win);
+    if (f == NULL) { vkDestroyShaderModule(win->vk_dev, mod, NULL); return; }
+    if (f->retired_sh_mod_len == f->retired_sh_mod_cap) {
+        size_t nc = f->retired_sh_mod_cap == 0u ? 8u : f->retired_sh_mod_cap * 2u;
+        VkShaderModule *nr = realloc(f->retired_sh_mods, nc * sizeof(VkShaderModule));
+        if (nr == NULL) {
+            if (vkDeviceWaitIdle(win->vk_dev) == VK_ERROR_DEVICE_LOST) { win->vk_ready = 0; win->vk_lost = 1; }
+            vkDestroyShaderModule(win->vk_dev, mod, NULL);
+            return;
+        }
+        f->retired_sh_mods = nr;
+        f->retired_sh_mod_cap = nc;
+    }
+    f->retired_sh_mods[f->retired_sh_mod_len++] = mod;
 }
 
 static void vk_retire_desc(FLETCH_VK_WIN *win, FletchVkFrame *f, VkDescriptorSet ds) {
@@ -1692,16 +2113,46 @@ static void vk_retire_desc(FLETCH_VK_WIN *win, FletchVkFrame *f, VkDescriptorSet
     f->retired_descs[f->retired_desc_len++] = ds;
 }
 
-static void vk_reclaim_frame(FLETCH_VK_WIN *win, FletchVkFrame *f) {
-    for (size_t i = 0u; i < f->retired_buf_len; i++) {
-        if (f->retired_bufs[i].buf != VK_NULL_HANDLE) vkDestroyBuffer(win->vk_dev, f->retired_bufs[i].buf, NULL);
-        if (f->retired_bufs[i].mem != VK_NULL_HANDLE) vkFreeMemory(win->vk_dev, f->retired_bufs[i].mem, NULL);
+static void vk_retire_desc_safe(FLETCH_VK_WIN *win, VkDescriptorSet ds) {
+    if (ds == VK_NULL_HANDLE) return;
+    FletchVkFrame *f = vk_retire_target_frame(win);
+    if (f != NULL) {
+        vk_retire_desc(win, f, ds);
+        return;
     }
-    f->retired_buf_len = 0u;
+    if (win->vk_desc_pool != VK_NULL_HANDLE) {
+        vkFreeDescriptorSets(win->vk_dev, win->vk_desc_pool, 1u, &ds);
+    }
+}
+
+static void vk_reclaim_frame(FLETCH_VK_WIN *win, FletchVkFrame *f) {
+    for (size_t i = 0u; i < f->retired_fb_len; i++) {
+        if (f->retired_fbs[i] != VK_NULL_HANDLE) vkDestroyFramebuffer(win->vk_dev, f->retired_fbs[i], NULL);
+    }
+    f->retired_fb_len = 0u;
+    for (size_t i = 0u; i < f->retired_pipe_len; i++) {
+        if (f->retired_pipes[i] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, f->retired_pipes[i], NULL);
+    }
+    f->retired_pipe_len = 0u;
+    for (size_t i = 0u; i < f->retired_sh_mod_len; i++) {
+        if (f->retired_sh_mods[i] != VK_NULL_HANDLE) vkDestroyShaderModule(win->vk_dev, f->retired_sh_mods[i], NULL);
+    }
+    f->retired_sh_mod_len = 0u;
     if (f->retired_desc_len > 0u && win->vk_desc_pool != VK_NULL_HANDLE) {
         vkFreeDescriptorSets(win->vk_dev, win->vk_desc_pool, (uint32_t)f->retired_desc_len, f->retired_descs);
     }
     f->retired_desc_len = 0u;
+    for (size_t i = 0u; i < f->retired_img_len; i++) {
+        if (f->retired_imgs[i].view != VK_NULL_HANDLE) vkDestroyImageView(win->vk_dev, f->retired_imgs[i].view, NULL);
+        if (f->retired_imgs[i].img != VK_NULL_HANDLE) vkDestroyImage(win->vk_dev, f->retired_imgs[i].img, NULL);
+        vk_free_alloc(win, f->retired_imgs[i].alloc);
+    }
+    f->retired_img_len = 0u;
+    for (size_t i = 0u; i < f->retired_buf_len; i++) {
+        if (f->retired_bufs[i].buf != VK_NULL_HANDLE) vkDestroyBuffer(win->vk_dev, f->retired_bufs[i].buf, NULL);
+        vk_free_alloc(win, f->retired_bufs[i].alloc);
+    }
+    f->retired_buf_len = 0u;
     for (size_t i = 0u; i < f->desc_pool_len; i++) {
         if (f->desc_pools[i] != VK_NULL_HANDLE) {
             (void)vkResetDescriptorPool(win->vk_dev, f->desc_pools[i], 0u);
@@ -2754,7 +3205,7 @@ static VkPipeline vk_create_pipeline_ex2(
         .subpass = 0u,
     };
     VkPipeline pipe = VK_NULL_HANDLE;
-    (void)vkCreateGraphicsPipelines(win->vk_dev, VK_NULL_HANDLE, 1u, &pci, NULL, &pipe);
+    (void)vkCreateGraphicsPipelines(win->vk_dev, win->vk_pipe_cache, 1u, &pci, NULL, &pipe);
     return pipe;
 }
 
@@ -3155,10 +3606,9 @@ static int vk_flush_main_clear(FLETCH_VK_WIN *win) {
 }
 
 static int vk_resize_main_target(FLETCH_VK_WIN *win, uint32_t w, uint32_t h) {
-    if (!win->vk_ready || w == 0u || h == 0u) return 0;
+    if (!win->vk_ready || win->vk_lost || w == 0u || h == 0u) return 0;
     if (win->vk_color_w == w && win->vk_color_h == h && win->vk_fb != VK_NULL_HANDLE) return 1;
-    (void)vk_drain_gpu(win);
-    if (win->vk_lost) return 0;
+    (void)vk_flush_2d_internal(win);
     VkImage nc_img = VK_NULL_HANDLE, nd_img = VK_NULL_HANDLE;
     VkDeviceMemory nc_mem = VK_NULL_HANDLE, nd_mem = VK_NULL_HANDLE;
     VkImageView nc_view = VK_NULL_HANDLE, nd_view = VK_NULL_HANDLE;
@@ -3184,13 +3634,9 @@ static int vk_resize_main_target(FLETCH_VK_WIN *win, uint32_t w, uint32_t h) {
         vkFreeMemory(win->vk_dev, nc_mem, NULL);
         return 0;
     }
-    if (win->vk_fb != VK_NULL_HANDLE) vkDestroyFramebuffer(win->vk_dev, win->vk_fb, NULL);
-    if (win->vk_depth_view != VK_NULL_HANDLE) vkDestroyImageView(win->vk_dev, win->vk_depth_view, NULL);
-    if (win->vk_depth_img != VK_NULL_HANDLE) vkDestroyImage(win->vk_dev, win->vk_depth_img, NULL);
-    if (win->vk_depth_mem != VK_NULL_HANDLE) vkFreeMemory(win->vk_dev, win->vk_depth_mem, NULL);
-    if (win->vk_color_view != VK_NULL_HANDLE) vkDestroyImageView(win->vk_dev, win->vk_color_view, NULL);
-    if (win->vk_color_img != VK_NULL_HANDLE) vkDestroyImage(win->vk_dev, win->vk_color_img, NULL);
-    if (win->vk_color_mem != VK_NULL_HANDLE) vkFreeMemory(win->vk_dev, win->vk_color_mem, NULL);
+    vk_retire_fb_safe(win, win->vk_fb);
+    vk_retire_img_safe(win, win->vk_depth_img, win->vk_depth_view, vk_alloc_dedicated(win->vk_depth_mem));
+    vk_retire_img_safe(win, win->vk_color_img, win->vk_color_view, vk_alloc_dedicated(win->vk_color_mem));
     win->vk_color_img = nc_img; win->vk_color_mem = nc_mem; win->vk_color_view = nc_view;
     win->vk_depth_img = nd_img; win->vk_depth_mem = nd_mem; win->vk_depth_view = nd_view;
     win->vk_fb = nfb;
@@ -3454,7 +3900,7 @@ static VkPipeline vk_create_depth_resolve_pipe(FLETCH_VK_WIN *win, VkShaderModul
         .subpass = 0u,
     };
     VkPipeline pipe = VK_NULL_HANDLE;
-    (void)vkCreateGraphicsPipelines(win->vk_dev, VK_NULL_HANDLE, 1u, &pci, NULL, &pipe);
+    (void)vkCreateGraphicsPipelines(win->vk_dev, win->vk_pipe_cache, 1u, &pci, NULL, &pipe);
     return pipe;
 }
 
@@ -3518,7 +3964,7 @@ static VkPipeline vk_create_shader_pipe_rp(FLETCH_VK_WIN *win, VkShaderModule fs
         .subpass = 0u,
     };
     VkPipeline pipe = VK_NULL_HANDLE;
-    (void)vkCreateGraphicsPipelines(win->vk_dev, VK_NULL_HANDLE, 1u, &pci, NULL, &pipe);
+    (void)vkCreateGraphicsPipelines(win->vk_dev, win->vk_pipe_cache, 1u, &pci, NULL, &pipe);
     return pipe;
 }
 
@@ -3536,6 +3982,10 @@ static void vk_destroy_renderer(FLETCH_VK_WIN *win) {
         FletchVkFrame *f = &win->vk_frames[i];
         vk_reclaim_frame(win, f);
         free(f->retired_bufs); f->retired_bufs = NULL; f->retired_buf_cap = 0u;
+        free(f->retired_imgs); f->retired_imgs = NULL; f->retired_img_cap = 0u;
+        free(f->retired_fbs); f->retired_fbs = NULL; f->retired_fb_cap = 0u;
+        free(f->retired_pipes); f->retired_pipes = NULL; f->retired_pipe_cap = 0u;
+        free(f->retired_sh_mods); f->retired_sh_mods = NULL; f->retired_sh_mod_cap = 0u;
         free(f->retired_descs); f->retired_descs = NULL; f->retired_desc_cap = 0u;
         for (size_t pi = 0u; pi < f->desc_pool_len; pi++) {
             if (f->desc_pools[pi] != VK_NULL_HANDLE) vkDestroyDescriptorPool(win->vk_dev, f->desc_pools[pi], NULL);
@@ -3642,7 +4092,7 @@ static void vk_destroy_renderer(FLETCH_VK_WIN *win) {
         for (size_t i = 0u; i < win->vk_tex_len; i++) {
             if (win->vk_tex[i].view != VK_NULL_HANDLE) vkDestroyImageView(win->vk_dev, win->vk_tex[i].view, NULL);
             if (win->vk_tex[i].image != VK_NULL_HANDLE) vkDestroyImage(win->vk_dev, win->vk_tex[i].image, NULL);
-            if (win->vk_tex[i].memory != VK_NULL_HANDLE) vkFreeMemory(win->vk_dev, win->vk_tex[i].memory, NULL);
+            vk_free_alloc(win, win->vk_tex[i].alloc);
         }
         free(win->vk_tex); win->vk_tex = NULL;
     }
@@ -3650,20 +4100,20 @@ static void vk_destroy_renderer(FLETCH_VK_WIN *win) {
     if (win->vk_meshes != NULL) {
         for (size_t i = 0u; i < win->vk_mesh_len; i++) {
             if (win->vk_meshes[i].ibuf != VK_NULL_HANDLE) vkDestroyBuffer(win->vk_dev, win->vk_meshes[i].ibuf, NULL);
-            if (win->vk_meshes[i].imem != VK_NULL_HANDLE) vkFreeMemory(win->vk_dev, win->vk_meshes[i].imem, NULL);
+            vk_free_alloc(win, win->vk_meshes[i].ialloc);
             if (win->vk_meshes[i].tbuf != VK_NULL_HANDLE) vkDestroyBuffer(win->vk_dev, win->vk_meshes[i].tbuf, NULL);
-            if (win->vk_meshes[i].tmem != VK_NULL_HANDLE) vkFreeMemory(win->vk_dev, win->vk_meshes[i].tmem, NULL);
+            vk_free_alloc(win, win->vk_meshes[i].talloc);
             if (win->vk_meshes[i].sbuf != VK_NULL_HANDLE) vkDestroyBuffer(win->vk_dev, win->vk_meshes[i].sbuf, NULL);
-            if (win->vk_meshes[i].smem != VK_NULL_HANDLE) vkFreeMemory(win->vk_dev, win->vk_meshes[i].smem, NULL);
+            vk_free_alloc(win, win->vk_meshes[i].salloc);
             if (win->vk_meshes[i].vbuf != VK_NULL_HANDLE) vkDestroyBuffer(win->vk_dev, win->vk_meshes[i].vbuf, NULL);
-            if (win->vk_meshes[i].vmem != VK_NULL_HANDLE) vkFreeMemory(win->vk_dev, win->vk_meshes[i].vmem, NULL);
+            vk_free_alloc(win, win->vk_meshes[i].valloc);
         }
         free(win->vk_meshes); win->vk_meshes = NULL;
     }
     free(win->vk_mesh_free); win->vk_mesh_free = NULL;
     if (win->vk_white.view != VK_NULL_HANDLE) vkDestroyImageView(win->vk_dev, win->vk_white.view, NULL);
     if (win->vk_white.image != VK_NULL_HANDLE) vkDestroyImage(win->vk_dev, win->vk_white.image, NULL);
-    if (win->vk_white.memory != VK_NULL_HANDLE) vkFreeMemory(win->vk_dev, win->vk_white.memory, NULL);
+    vk_free_alloc(win, win->vk_white.alloc);
     if (win->vk_fb != VK_NULL_HANDLE) vkDestroyFramebuffer(win->vk_dev, win->vk_fb, NULL);
     if (win->vk_depth_view != VK_NULL_HANDLE) vkDestroyImageView(win->vk_dev, win->vk_depth_view, NULL);
     if (win->vk_depth_img != VK_NULL_HANDLE) vkDestroyImage(win->vk_dev, win->vk_depth_img, NULL);
@@ -3737,6 +4187,25 @@ static void vk_destroy_renderer(FLETCH_VK_WIN *win) {
     if (win->vk_once_fence != VK_NULL_HANDLE) { vkDestroyFence(win->vk_dev, win->vk_once_fence, NULL); win->vk_once_fence = VK_NULL_HANDLE; }
     win->vk_once_cb = VK_NULL_HANDLE;
     if (win->vk_cmd_pool != VK_NULL_HANDLE) vkDestroyCommandPool(win->vk_dev, win->vk_cmd_pool, NULL);
+    if (win->vk_slabs != NULL) {
+        for (size_t i = 0u; i < win->vk_slab_len; i++) {
+            if (win->vk_slabs[i].mapped != NULL && win->vk_slabs[i].mem != VK_NULL_HANDLE) {
+                vkUnmapMemory(win->vk_dev, win->vk_slabs[i].mem);
+            }
+            if (win->vk_slabs[i].mem != VK_NULL_HANDLE) {
+                vkFreeMemory(win->vk_dev, win->vk_slabs[i].mem, NULL);
+            }
+            free(win->vk_slabs[i].free_list);
+        }
+        free(win->vk_slabs);
+        win->vk_slabs = NULL;
+        win->vk_slab_len = 0u;
+        win->vk_slab_cap = 0u;
+    }
+    if (win->vk_pipe_cache != VK_NULL_HANDLE) {
+        vkDestroyPipelineCache(win->vk_dev, win->vk_pipe_cache, NULL);
+        win->vk_pipe_cache = VK_NULL_HANDLE;
+    }
     vkDestroyDevice(win->vk_dev, NULL);
     win->vk_dev = VK_NULL_HANDLE;
     win->vk_ready = 0;
@@ -3785,6 +4254,12 @@ static int vk_init_renderer(FLETCH_VK_WIN *win, VkPhysicalDevice phys, uint32_t 
         .pEnabledFeatures = &en_feats,
     };
     if (vkCreateDevice(phys, &dci, NULL, &win->vk_dev) != VK_SUCCESS) return 0;
+    {
+        VkPipelineCacheCreateInfo pcci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
+        if (vkCreatePipelineCache(win->vk_dev, &pcci, NULL, &win->vk_pipe_cache) != VK_SUCCESS) {
+            win->vk_pipe_cache = VK_NULL_HANDLE;
+        }
+    }
     win->vk_bc_ok = phys_feats.textureCompressionBC ? 1 : 0;
     win->vk_astc_ok = phys_feats.textureCompressionASTC_LDR ? 1 : 0;
     win->vk_aniso_ok = phys_feats.samplerAnisotropy ? 1 : 0;
@@ -3792,6 +4267,9 @@ static int vk_init_renderer(FLETCH_VK_WIN *win, VkPhysicalDevice phys, uint32_t 
     vkGetPhysicalDeviceProperties(phys, &dev_props);
     win->vk_max_aniso = (win->vk_aniso_ok && dev_props.limits.maxSamplerAnisotropy >= 1.0f)
         ? dev_props.limits.maxSamplerAnisotropy : 1.0f;
+    win->vk_max_img_dim = dev_props.limits.maxImageDimension2D > 0u ? dev_props.limits.maxImageDimension2D : 2048u;
+    win->vk_max_fb_w = dev_props.limits.maxFramebufferWidth > 0u ? dev_props.limits.maxFramebufferWidth : 2048u;
+    win->vk_max_fb_h = dev_props.limits.maxFramebufferHeight > 0u ? dev_props.limits.maxFramebufferHeight : 2048u;
     win->vk_ubo_align = vk_max_align(16u, dev_props.limits.minUniformBufferOffsetAlignment);
     win->vk_ssbo_align = vk_max_align(16u, dev_props.limits.minStorageBufferOffsetAlignment);
     win->vk_copy_align = vk_max_align(16u, dev_props.limits.optimalBufferCopyOffsetAlignment);
@@ -4247,7 +4725,7 @@ static int vk_init_renderer(FLETCH_VK_WIN *win, VkPhysicalDevice phys, uint32_t 
     win->vk_white.height = 1u;
     if (!vk_create_image(win, 1u, 1u, VK_FORMAT_R8G8B8A8_UNORM,
             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-            VK_IMAGE_ASPECT_COLOR_BIT, &win->vk_white.image, &win->vk_white.memory, &win->vk_white.view)) goto fail;
+            VK_IMAGE_ASPECT_COLOR_BIT, &win->vk_white.image, &win->vk_white.alloc.mem, &win->vk_white.view)) goto fail;
     win->vk_white.layout = VK_IMAGE_LAYOUT_UNDEFINED;
     uint8_t white_px[4] = { 255u, 255u, 255u, 255u };
     if (!vk_upload_tex_region(win, &win->vk_white, 0u, 0u, 1u, 1u, white_px, 4u)) goto fail;
@@ -5145,17 +5623,18 @@ static uint64_t FLETCH_VK_FN(tex_create_impl)(uint64_t handle, uint32_t w, uint3
     s->width = w; s->height = h; s->mip_levels = 1u; s->filter = 0u; s->wrap = 0u; s->aniso = 0u;
     s->is_srgb = is_srgb ? 1u : 0u; s->rt_owned = 0u; s->is_depth = 0u; s->is_compressed = 0u;
     s->layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (!vk_create_image(win, w, h, is_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM,
+    if (!vk_create_image_suballoc(win, w, h, 1u, VK_SAMPLE_COUNT_1_BIT,
+            is_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM,
             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-            VK_IMAGE_ASPECT_COLOR_BIT, &s->image, &s->memory, &s->view)) {
+            VK_IMAGE_ASPECT_COLOR_BIT, &s->image, &s->alloc, &s->view)) {
         vk_reclaim_tex_slot(win, slot);
         return 0u;
     }
     if (!vk_alloc_tex_desc(win, s)) {
         vkDestroyImageView(win->vk_dev, s->view, NULL);
         vkDestroyImage(win->vk_dev, s->image, NULL);
-        vkFreeMemory(win->vk_dev, s->memory, NULL);
-        s->view = VK_NULL_HANDLE; s->image = VK_NULL_HANDLE; s->memory = VK_NULL_HANDLE;
+        vk_free_alloc(win, s->alloc);
+        s->view = VK_NULL_HANDLE; s->image = VK_NULL_HANDLE; memset(&s->alloc, 0, sizeof(s->alloc));
         vk_reclaim_tex_slot(win, slot);
         return 0u;
     }
@@ -5163,8 +5642,8 @@ static uint64_t FLETCH_VK_FN(tex_create_impl)(uint64_t handle, uint32_t w, uint3
         vkFreeDescriptorSets(win->vk_dev, win->vk_desc_pool, 1u, &s->desc);
         vkDestroyImageView(win->vk_dev, s->view, NULL);
         vkDestroyImage(win->vk_dev, s->image, NULL);
-        vkFreeMemory(win->vk_dev, s->memory, NULL);
-        s->desc = VK_NULL_HANDLE; s->view = VK_NULL_HANDLE; s->image = VK_NULL_HANDLE; s->memory = VK_NULL_HANDLE;
+        vk_free_alloc(win, s->alloc);
+        s->desc = VK_NULL_HANDLE; s->view = VK_NULL_HANDLE; s->image = VK_NULL_HANDLE; memset(&s->alloc, 0, sizeof(s->alloc));
         vk_reclaim_tex_slot(win, slot);
         return 0u;
     }
@@ -5276,23 +5755,23 @@ uint64_t FLETCH_VK_FN(tex_create_compressed)(uint64_t handle, uint32_t w, uint32
     s->width = w; s->height = h; s->mip_levels = mip_count; s->filter = 0u; s->wrap = 0u; s->aniso = 0u;
     s->is_srgb = (fmt == 1u || fmt == 3u || fmt == 5u || fmt == 7u) ? 1u : 0u;
     s->rt_owned = 0u; s->is_depth = 0u; s->is_compressed = (uint8_t)is_blk; s->layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (!vk_create_image_ex(win, w, h, mip_count, VK_SAMPLE_COUNT_1_BIT, vf,
+    if (!vk_create_image_suballoc(win, w, h, mip_count, VK_SAMPLE_COUNT_1_BIT, vf,
             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-            VK_IMAGE_ASPECT_COLOR_BIT, &s->image, &s->memory, &s->view)) {
+            VK_IMAGE_ASPECT_COLOR_BIT, &s->image, &s->alloc, &s->view)) {
         vk_reclaim_tex_slot(win, slot);
         return 0u;
     }
     if (!vk_alloc_tex_desc(win, s)) {
-        vkDestroyImageView(win->vk_dev, s->view, NULL); vkDestroyImage(win->vk_dev, s->image, NULL); vkFreeMemory(win->vk_dev, s->memory, NULL);
-        s->view = VK_NULL_HANDLE; s->image = VK_NULL_HANDLE; s->memory = VK_NULL_HANDLE;
+        vkDestroyImageView(win->vk_dev, s->view, NULL); vkDestroyImage(win->vk_dev, s->image, NULL); vk_free_alloc(win, s->alloc);
+        s->view = VK_NULL_HANDLE; s->image = VK_NULL_HANDLE; memset(&s->alloc, 0, sizeof(s->alloc));
         vk_reclaim_tex_slot(win, slot);
         return 0u;
     }
     VkCommandBuffer cb = vk_ensure_frame_cb(win);
     if (cb == VK_NULL_HANDLE) {
         vkFreeDescriptorSets(win->vk_dev, win->vk_desc_pool, 1u, &s->desc);
-        vkDestroyImageView(win->vk_dev, s->view, NULL); vkDestroyImage(win->vk_dev, s->image, NULL); vkFreeMemory(win->vk_dev, s->memory, NULL);
-        s->desc = VK_NULL_HANDLE; s->view = VK_NULL_HANDLE; s->image = VK_NULL_HANDLE; s->memory = VK_NULL_HANDLE;
+        vkDestroyImageView(win->vk_dev, s->view, NULL); vkDestroyImage(win->vk_dev, s->image, NULL); vk_free_alloc(win, s->alloc);
+        s->desc = VK_NULL_HANDLE; s->view = VK_NULL_HANDLE; s->image = VK_NULL_HANDLE; memset(&s->alloc, 0, sizeof(s->alloc));
         vk_reclaim_tex_slot(win, slot);
         return 0u;
     }
@@ -5377,22 +5856,24 @@ int32_t FLETCH_VK_FN(tex_gen_mipmaps)(uint64_t handle, uint32_t slot, uint32_t g
     uint32_t mips = 1u;
     while (max_dim > 1u) { max_dim >>= 1u; mips += 1u; }
     if (s->mip_levels >= mips) return 1;
-    (void)vk_drain_gpu(win);
     if (win->vk_lost) return 0;
+    (void)vk_flush_2d_internal(win);
     VkImage new_img = VK_NULL_HANDLE;
-    VkDeviceMemory new_mem = VK_NULL_HANDLE;
+    FletchVkAlloc new_alloc;
+    memset(&new_alloc, 0, sizeof(new_alloc));
     VkImageView new_view = VK_NULL_HANDLE;
-    if (!vk_create_image_ex(win, s->width, s->height, mips, VK_SAMPLE_COUNT_1_BIT,
+    if (!vk_create_image_suballoc(win, s->width, s->height, mips, VK_SAMPLE_COUNT_1_BIT,
             s->is_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM,
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-            VK_IMAGE_ASPECT_COLOR_BIT, &new_img, &new_mem, &new_view)) {
+            VK_IMAGE_ASPECT_COLOR_BIT, &new_img, &new_alloc, &new_view)) {
         return 0;
     }
-    VkCommandBuffer cb = vk_begin_once(win);
+    int use_frame_cb = win->vk_frame_recording ? 1 : 0;
+    VkCommandBuffer cb = use_frame_cb ? win->vk_frames[win->vk_frame_idx].cb : vk_begin_once(win);
     if (cb == VK_NULL_HANDLE) {
         vkDestroyImageView(win->vk_dev, new_view, NULL);
         vkDestroyImage(win->vk_dev, new_img, NULL);
-        vkFreeMemory(win->vk_dev, new_mem, NULL);
+        vk_free_alloc(win, new_alloc);
         return 0;
     }
     vk_transition_image_ex(cb, s->image, VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, s->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -5420,21 +5901,23 @@ int32_t FLETCH_VK_FN(tex_gen_mipmaps)(uint64_t handle, uint32_t slot, uint32_t g
         mw = nw; mh = nh;
     }
     vk_transition_image_ex(cb, new_img, VK_IMAGE_ASPECT_COLOR_BIT, mips - 1u, 1u, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    int mip_ok = vk_end_once(win, cb);
-    if (mip_ok <= 0) {
-        if (mip_ok != 0) s->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        vkDestroyImageView(win->vk_dev, new_view, NULL);
-        vkDestroyImage(win->vk_dev, new_img, NULL);
-        vkFreeMemory(win->vk_dev, new_mem, NULL);
-        return 0;
+    if (use_frame_cb) {
+        win->vk_frame_has_cmds = 1;
+    } else {
+        int mip_ok = vk_end_once(win, cb);
+        if (mip_ok <= 0) {
+            if (mip_ok != 0) s->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            vkDestroyImageView(win->vk_dev, new_view, NULL);
+            vkDestroyImage(win->vk_dev, new_img, NULL);
+            vk_free_alloc(win, new_alloc);
+            return 0;
+        }
     }
-    vkDestroyImageView(win->vk_dev, s->view, NULL);
-    vkDestroyImage(win->vk_dev, s->image, NULL);
-    vkFreeMemory(win->vk_dev, s->memory, NULL);
-    s->image = new_img; s->memory = new_mem; s->view = new_view;
+    vk_retire_img_safe(win, s->image, s->view, s->alloc);
+    s->image = new_img; s->alloc = new_alloc; s->view = new_view;
     s->mip_levels = mips;
     s->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    vk_write_tex_desc_2d(win, s->desc, s);
+    (void)vk_replace_tex_desc_deferred(win, s);
     return 1;
 #else
     (void)handle; (void)slot; (void)gen;
@@ -5483,15 +5966,13 @@ static int32_t vk_tex_destroy_internal(uint64_t handle, uint32_t slot, uint32_t 
     if (!win->vk_ready || slot >= win->vk_tex_len) return 0;
     FletchVkTexSlot *s = &win->vk_tex[slot];
     if (!s->alive || s->gen != gen || (!allow_rt_owned && s->rt_owned)) return 0;
-    (void)vk_drain_gpu(win);
     if (win->pbr_normal_slot == slot && win->pbr_normal_gen == gen) { win->pbr_normal_slot = 0u; win->pbr_normal_gen = 0u; }
     if (win->pbr_mr_slot == slot && win->pbr_mr_gen == gen) { win->pbr_mr_slot = 0u; win->pbr_mr_gen = 0u; }
     if (win->pbr_em_slot == slot && win->pbr_em_gen == gen) { win->pbr_em_slot = 0u; win->pbr_em_gen = 0u; }
     if (win->env_map_slot == slot && win->env_map_gen == gen) { win->env_map_slot = 0u; win->env_map_gen = 0u; }
-    if (s->desc != VK_NULL_HANDLE) { vkFreeDescriptorSets(win->vk_dev, win->vk_desc_pool, 1u, &s->desc); s->desc = VK_NULL_HANDLE; }
-    if (s->view != VK_NULL_HANDLE) { vkDestroyImageView(win->vk_dev, s->view, NULL); s->view = VK_NULL_HANDLE; }
-    if (s->image != VK_NULL_HANDLE) { vkDestroyImage(win->vk_dev, s->image, NULL); s->image = VK_NULL_HANDLE; }
-    if (s->memory != VK_NULL_HANDLE) { vkFreeMemory(win->vk_dev, s->memory, NULL); s->memory = VK_NULL_HANDLE; }
+    if (s->desc != VK_NULL_HANDLE) { vk_retire_desc_safe(win, s->desc); s->desc = VK_NULL_HANDLE; }
+    vk_retire_img_safe(win, s->image, s->view, s->alloc);
+    s->image = VK_NULL_HANDLE; s->view = VK_NULL_HANDLE; memset(&s->alloc, 0, sizeof(s->alloc));
     s->alive = 0u; s->rt_owned = 0u; s->is_depth = 0u; s->is_compressed = 0u; s->aniso = 0u; s->is_srgb = 0u; s->mip_levels = 0u;
     s->gen = (s->gen == 0xFFFFFFFFu) ? 1u : s->gen + 1u;
     if (win->vk_tex_free_len == win->vk_tex_free_cap) {
@@ -5560,9 +6041,9 @@ uint64_t FLETCH_VK_FN(rt_create_ex)(uint64_t handle, uint32_t w, uint32_t h, uin
     }
     FletchVkTexSlot *ts = &win->vk_tex[tslot];
     ts->width = w; ts->height = h; ts->mip_levels = 1u; ts->filter = use_hdr ? 1u : 0u; ts->wrap = 0u; ts->aniso = 0u; ts->is_srgb = 0u; ts->is_compressed = 0u; ts->rt_owned = 1u; ts->is_depth = 0u; ts->layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (!vk_create_image(win, w, h, color_fmt,
+    if (!vk_create_image_suballoc(win, w, h, 1u, VK_SAMPLE_COUNT_1_BIT, color_fmt,
             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-            VK_IMAGE_ASPECT_COLOR_BIT, &ts->image, &ts->memory, &ts->view)) {
+            VK_IMAGE_ASPECT_COLOR_BIT, &ts->image, &ts->alloc, &ts->view)) {
         ts->rt_owned = 0u;
         vk_reclaim_tex_slot(win, tslot);
         return 0u;
@@ -5606,7 +6087,7 @@ uint64_t FLETCH_VK_FN(rt_create_ex)(uint64_t handle, uint32_t w, uint32_t h, uin
         }
         ts = &win->vk_tex[tslot];
         FletchVkTexSlot *ds = &win->vk_tex[dslot];
-        ds->image = d_img; ds->memory = d_mem; ds->view = d_view;
+        ds->image = d_img; ds->alloc = vk_alloc_dedicated(d_mem); ds->view = d_view;
         ds->width = w; ds->height = h; ds->mip_levels = 1u;
         ds->filter = 0u; ds->wrap = 0u; ds->aniso = 0u; ds->is_srgb = 0u; ds->is_compressed = 0u; ds->rt_owned = 1u; ds->is_depth = 1u;
         ds->layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -5842,16 +6323,13 @@ int32_t FLETCH_VK_FN(rt_destroy)(uint64_t handle, uint32_t rt_slot, uint32_t rt_
     }
     FletchVkRtSlot *rt = &win->vk_rt[rt_slot];
     if (!rt->alive || rt->gen != rt_gen) return 0;
-    (void)vk_drain_gpu(win);
-    if (rt->depth_res_fb != VK_NULL_HANDLE) { vkDestroyFramebuffer(win->vk_dev, rt->depth_res_fb, NULL); rt->depth_res_fb = VK_NULL_HANDLE; }
-    if (rt->depth_res_desc != VK_NULL_HANDLE) { vkFreeDescriptorSets(win->vk_dev, win->vk_desc_pool, 1u, &rt->depth_res_desc); rt->depth_res_desc = VK_NULL_HANDLE; }
-    if (rt->fb != VK_NULL_HANDLE) { vkDestroyFramebuffer(win->vk_dev, rt->fb, NULL); rt->fb = VK_NULL_HANDLE; }
-    if (rt->msaa_depth_view != VK_NULL_HANDLE) { vkDestroyImageView(win->vk_dev, rt->msaa_depth_view, NULL); rt->msaa_depth_view = VK_NULL_HANDLE; }
-    if (rt->msaa_depth_img != VK_NULL_HANDLE) { vkDestroyImage(win->vk_dev, rt->msaa_depth_img, NULL); rt->msaa_depth_img = VK_NULL_HANDLE; }
-    if (rt->msaa_depth_mem != VK_NULL_HANDLE) { vkFreeMemory(win->vk_dev, rt->msaa_depth_mem, NULL); rt->msaa_depth_mem = VK_NULL_HANDLE; }
-    if (rt->msaa_color_view != VK_NULL_HANDLE) { vkDestroyImageView(win->vk_dev, rt->msaa_color_view, NULL); rt->msaa_color_view = VK_NULL_HANDLE; }
-    if (rt->msaa_color_img != VK_NULL_HANDLE) { vkDestroyImage(win->vk_dev, rt->msaa_color_img, NULL); rt->msaa_color_img = VK_NULL_HANDLE; }
-    if (rt->msaa_color_mem != VK_NULL_HANDLE) { vkFreeMemory(win->vk_dev, rt->msaa_color_mem, NULL); rt->msaa_color_mem = VK_NULL_HANDLE; }
+    vk_retire_fb_safe(win, rt->depth_res_fb); rt->depth_res_fb = VK_NULL_HANDLE;
+    if (rt->depth_res_desc != VK_NULL_HANDLE) { vk_retire_desc_safe(win, rt->depth_res_desc); rt->depth_res_desc = VK_NULL_HANDLE; }
+    vk_retire_fb_safe(win, rt->fb); rt->fb = VK_NULL_HANDLE;
+    vk_retire_img_safe(win, rt->msaa_depth_img, rt->msaa_depth_view, vk_alloc_dedicated(rt->msaa_depth_mem));
+    rt->msaa_depth_img = VK_NULL_HANDLE; rt->msaa_depth_view = VK_NULL_HANDLE; rt->msaa_depth_mem = VK_NULL_HANDLE;
+    vk_retire_img_safe(win, rt->msaa_color_img, rt->msaa_color_view, vk_alloc_dedicated(rt->msaa_color_mem));
+    rt->msaa_color_img = VK_NULL_HANDLE; rt->msaa_color_view = VK_NULL_HANDLE; rt->msaa_color_mem = VK_NULL_HANDLE;
     rt->msaa_samples = 1u;
     if (rt->depth_tex_gen != 0u) {
         rt->depth_img = VK_NULL_HANDLE;
@@ -5859,9 +6337,8 @@ int32_t FLETCH_VK_FN(rt_destroy)(uint64_t handle, uint32_t rt_slot, uint32_t rt_
         rt->depth_view = VK_NULL_HANDLE;
         (void)vk_tex_destroy_internal(handle, rt->depth_tex_slot, rt->depth_tex_gen, 1);
     } else {
-        if (rt->depth_view != VK_NULL_HANDLE) { vkDestroyImageView(win->vk_dev, rt->depth_view, NULL); rt->depth_view = VK_NULL_HANDLE; }
-        if (rt->depth_img != VK_NULL_HANDLE) { vkDestroyImage(win->vk_dev, rt->depth_img, NULL); rt->depth_img = VK_NULL_HANDLE; }
-        if (rt->depth_mem != VK_NULL_HANDLE) { vkFreeMemory(win->vk_dev, rt->depth_mem, NULL); rt->depth_mem = VK_NULL_HANDLE; }
+        vk_retire_img_safe(win, rt->depth_img, rt->depth_view, vk_alloc_dedicated(rt->depth_mem));
+        rt->depth_img = VK_NULL_HANDLE; rt->depth_view = VK_NULL_HANDLE; rt->depth_mem = VK_NULL_HANDLE;
     }
     rt->depth_tex_slot = 0u;
     rt->depth_tex_gen = 0u;
@@ -6570,15 +7047,17 @@ int32_t FLETCH_VK_FN(shadow_begin)(
 #if FLETCH_HAVE_VK_RENDER
     if (handle == 0u || env == NULL || map_size < 32u || map_size > 2048u) return 0;
     FLETCH_VK_WIN *win = (FLETCH_VK_WIN *)(uintptr_t)handle;
-    if (!win->vk_ready) return 0;
+    if (!win->vk_ready || win->vk_lost) return 0;
+    uint32_t max_sh = win->vk_max_img_dim;
+    if (win->vk_max_fb_w < max_sh) max_sh = win->vk_max_fb_w;
+    if (win->vk_max_fb_h < max_sh) max_sh = win->vk_max_fb_h;
+    if (map_size > max_sh) map_size = max_sh;
+    if (map_size < 32u) return 0;
     if (win->vk_shadow_img == VK_NULL_HANDLE || win->vk_shadow_w != map_size || win->vk_shadow_h != map_size) {
-        (void)vk_drain_gpu(win);
-        if (win->vk_lost) return 0;
         win->vk_bound_shadow_view = win->vk_dummy_shadow_view;
-        if (win->vk_shadow_fb != VK_NULL_HANDLE) { vkDestroyFramebuffer(win->vk_dev, win->vk_shadow_fb, NULL); win->vk_shadow_fb = VK_NULL_HANDLE; }
-        if (win->vk_shadow_view != VK_NULL_HANDLE) { vkDestroyImageView(win->vk_dev, win->vk_shadow_view, NULL); win->vk_shadow_view = VK_NULL_HANDLE; }
-        if (win->vk_shadow_img != VK_NULL_HANDLE) { vkDestroyImage(win->vk_dev, win->vk_shadow_img, NULL); win->vk_shadow_img = VK_NULL_HANDLE; }
-        if (win->vk_shadow_mem != VK_NULL_HANDLE) { vkFreeMemory(win->vk_dev, win->vk_shadow_mem, NULL); win->vk_shadow_mem = VK_NULL_HANDLE; }
+        vk_retire_fb_safe(win, win->vk_shadow_fb); win->vk_shadow_fb = VK_NULL_HANDLE;
+        vk_retire_img_safe(win, win->vk_shadow_img, win->vk_shadow_view, vk_alloc_dedicated(win->vk_shadow_mem));
+        win->vk_shadow_view = VK_NULL_HANDLE; win->vk_shadow_img = VK_NULL_HANDLE; win->vk_shadow_mem = VK_NULL_HANDLE;
         if (!vk_create_image(win, map_size, map_size, VK_FORMAT_D32_SFLOAT,
                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                 VK_IMAGE_ASPECT_DEPTH_BIT, &win->vk_shadow_img, &win->vk_shadow_mem, &win->vk_shadow_view)) {
@@ -6724,16 +7203,18 @@ int32_t FLETCH_VK_FN(begin_shadow_cascade_3d)(
 #if FLETCH_HAVE_VK_RENDER
     if (handle == 0u || env == NULL || map_size < 32u || map_size > 2048u) return 0;
     FLETCH_VK_WIN *win = (FLETCH_VK_WIN *)(uintptr_t)handle;
-    if (!win->vk_ready) return 0;
+    if (!win->vk_ready || win->vk_lost) return 0;
+    uint32_t max_w = win->vk_max_img_dim < win->vk_max_fb_w ? win->vk_max_img_dim : win->vk_max_fb_w;
+    uint32_t max_h = win->vk_max_img_dim < win->vk_max_fb_h ? win->vk_max_img_dim : win->vk_max_fb_h;
+    if (map_size > max_h) map_size = max_h;
+    if (map_size > max_w / 2u) map_size = max_w / 2u;
+    if (map_size < 32u) return 0;
     uint32_t aw = map_size * 2u;
     if (win->vk_shadow_img == VK_NULL_HANDLE || win->vk_shadow_w != aw || win->vk_shadow_h != map_size) {
-        (void)vk_drain_gpu(win);
-        if (win->vk_lost) return 0;
         win->vk_bound_shadow_view = win->vk_dummy_shadow_view;
-        if (win->vk_shadow_fb != VK_NULL_HANDLE) { vkDestroyFramebuffer(win->vk_dev, win->vk_shadow_fb, NULL); win->vk_shadow_fb = VK_NULL_HANDLE; }
-        if (win->vk_shadow_view != VK_NULL_HANDLE) { vkDestroyImageView(win->vk_dev, win->vk_shadow_view, NULL); win->vk_shadow_view = VK_NULL_HANDLE; }
-        if (win->vk_shadow_img != VK_NULL_HANDLE) { vkDestroyImage(win->vk_dev, win->vk_shadow_img, NULL); win->vk_shadow_img = VK_NULL_HANDLE; }
-        if (win->vk_shadow_mem != VK_NULL_HANDLE) { vkFreeMemory(win->vk_dev, win->vk_shadow_mem, NULL); win->vk_shadow_mem = VK_NULL_HANDLE; }
+        vk_retire_fb_safe(win, win->vk_shadow_fb); win->vk_shadow_fb = VK_NULL_HANDLE;
+        vk_retire_img_safe(win, win->vk_shadow_img, win->vk_shadow_view, vk_alloc_dedicated(win->vk_shadow_mem));
+        win->vk_shadow_view = VK_NULL_HANDLE; win->vk_shadow_img = VK_NULL_HANDLE; win->vk_shadow_mem = VK_NULL_HANDLE;
         if (!vk_create_image(win, aw, map_size, VK_FORMAT_D32_SFLOAT,
                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                 VK_IMAGE_ASPECT_DEPTH_BIT, &win->vk_shadow_img, &win->vk_shadow_mem, &win->vk_shadow_view)) {
@@ -6957,35 +7438,34 @@ int32_t FLETCH_VK_FN(shader3d_destroy)(uint64_t handle, uint32_t slot, uint32_t 
     if (!win->vk_ready || (size_t)slot >= win->vk_sh3d_len) return 0;
     FletchVkShader3DSlot *cs = &win->vk_shaders_3d[slot];
     if (!cs->alive || cs->gen != gen) return 0;
-    (void)vk_drain_gpu(win);
     for (int b = 0; b < 4; b++) {
-        if (cs->pipes[b] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, cs->pipes[b], NULL); cs->pipes[b] = VK_NULL_HANDLE; }
-        if (cs->pipes_inst[b] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, cs->pipes_inst[b], NULL); cs->pipes_inst[b] = VK_NULL_HANDLE; }
-        if (cs->pipes_skin_inst[b] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, cs->pipes_skin_inst[b], NULL); cs->pipes_skin_inst[b] = VK_NULL_HANDLE; }
-        if (cs->pipes_msaa[b] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, cs->pipes_msaa[b], NULL); cs->pipes_msaa[b] = VK_NULL_HANDLE; }
-        if (cs->pipes_inst_msaa[b] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, cs->pipes_inst_msaa[b], NULL); cs->pipes_inst_msaa[b] = VK_NULL_HANDLE; }
-        if (cs->pipes_skin_inst_msaa[b] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, cs->pipes_skin_inst_msaa[b], NULL); cs->pipes_skin_inst_msaa[b] = VK_NULL_HANDLE; }
-        if (cs->pipes_hdr[b] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, cs->pipes_hdr[b], NULL); cs->pipes_hdr[b] = VK_NULL_HANDLE; }
-        if (cs->pipes_inst_hdr[b] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, cs->pipes_inst_hdr[b], NULL); cs->pipes_inst_hdr[b] = VK_NULL_HANDLE; }
-        if (cs->pipes_skin_inst_hdr[b] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, cs->pipes_skin_inst_hdr[b], NULL); cs->pipes_skin_inst_hdr[b] = VK_NULL_HANDLE; }
-        if (cs->pipes_msaa_hdr[b] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, cs->pipes_msaa_hdr[b], NULL); cs->pipes_msaa_hdr[b] = VK_NULL_HANDLE; }
-        if (cs->pipes_inst_msaa_hdr[b] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, cs->pipes_inst_msaa_hdr[b], NULL); cs->pipes_inst_msaa_hdr[b] = VK_NULL_HANDLE; }
-        if (cs->pipes_skin_inst_msaa_hdr[b] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, cs->pipes_skin_inst_msaa_hdr[b], NULL); cs->pipes_skin_inst_msaa_hdr[b] = VK_NULL_HANDLE; }
+        vk_retire_pipe_safe(win, cs->pipes[b]); cs->pipes[b] = VK_NULL_HANDLE;
+        vk_retire_pipe_safe(win, cs->pipes_inst[b]); cs->pipes_inst[b] = VK_NULL_HANDLE;
+        vk_retire_pipe_safe(win, cs->pipes_skin_inst[b]); cs->pipes_skin_inst[b] = VK_NULL_HANDLE;
+        vk_retire_pipe_safe(win, cs->pipes_msaa[b]); cs->pipes_msaa[b] = VK_NULL_HANDLE;
+        vk_retire_pipe_safe(win, cs->pipes_inst_msaa[b]); cs->pipes_inst_msaa[b] = VK_NULL_HANDLE;
+        vk_retire_pipe_safe(win, cs->pipes_skin_inst_msaa[b]); cs->pipes_skin_inst_msaa[b] = VK_NULL_HANDLE;
+        vk_retire_pipe_safe(win, cs->pipes_hdr[b]); cs->pipes_hdr[b] = VK_NULL_HANDLE;
+        vk_retire_pipe_safe(win, cs->pipes_inst_hdr[b]); cs->pipes_inst_hdr[b] = VK_NULL_HANDLE;
+        vk_retire_pipe_safe(win, cs->pipes_skin_inst_hdr[b]); cs->pipes_skin_inst_hdr[b] = VK_NULL_HANDLE;
+        vk_retire_pipe_safe(win, cs->pipes_msaa_hdr[b]); cs->pipes_msaa_hdr[b] = VK_NULL_HANDLE;
+        vk_retire_pipe_safe(win, cs->pipes_inst_msaa_hdr[b]); cs->pipes_inst_msaa_hdr[b] = VK_NULL_HANDLE;
+        vk_retire_pipe_safe(win, cs->pipes_skin_inst_msaa_hdr[b]); cs->pipes_skin_inst_msaa_hdr[b] = VK_NULL_HANDLE;
     }
-    if (cs->pipe_shadow != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, cs->pipe_shadow, NULL); cs->pipe_shadow = VK_NULL_HANDLE; }
-    if (cs->pipe_shadow_inst != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, cs->pipe_shadow_inst, NULL); cs->pipe_shadow_inst = VK_NULL_HANDLE; }
-    if (cs->pipe_shadow_skin_inst != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, cs->pipe_shadow_skin_inst, NULL); cs->pipe_shadow_skin_inst = VK_NULL_HANDLE; }
+    vk_retire_pipe_safe(win, cs->pipe_shadow); cs->pipe_shadow = VK_NULL_HANDLE;
+    vk_retire_pipe_safe(win, cs->pipe_shadow_inst); cs->pipe_shadow_inst = VK_NULL_HANDLE;
+    vk_retire_pipe_safe(win, cs->pipe_shadow_skin_inst); cs->pipe_shadow_skin_inst = VK_NULL_HANDLE;
     for (size_t di = win->vk_dyn_pipes_len; di > 0u; di--) {
         size_t idx = di - 1u;
         if (win->vk_dyn_pipes[idx].key.sh_slot == slot && win->vk_dyn_pipes[idx].key.sh_gen == gen) {
-            if (win->vk_dyn_pipes[idx].pipe != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_dyn_pipes[idx].pipe, NULL);
+            vk_retire_pipe_safe(win, win->vk_dyn_pipes[idx].pipe);
             win->vk_dyn_pipes[idx] = win->vk_dyn_pipes[--win->vk_dyn_pipes_len];
         }
     }
-    if (cs->vs_mod != VK_NULL_HANDLE) { vkDestroyShaderModule(win->vk_dev, cs->vs_mod, NULL); cs->vs_mod = VK_NULL_HANDLE; }
-    if (cs->vsi_mod != VK_NULL_HANDLE) { vkDestroyShaderModule(win->vk_dev, cs->vsi_mod, NULL); cs->vsi_mod = VK_NULL_HANDLE; }
-    if (cs->vsi_skin_mod != VK_NULL_HANDLE) { vkDestroyShaderModule(win->vk_dev, cs->vsi_skin_mod, NULL); cs->vsi_skin_mod = VK_NULL_HANDLE; }
-    if (cs->fs_mod != VK_NULL_HANDLE) { vkDestroyShaderModule(win->vk_dev, cs->fs_mod, NULL); cs->fs_mod = VK_NULL_HANDLE; }
+    vk_retire_sh_mod_safe(win, cs->vs_mod); cs->vs_mod = VK_NULL_HANDLE;
+    vk_retire_sh_mod_safe(win, cs->vsi_mod); cs->vsi_mod = VK_NULL_HANDLE;
+    vk_retire_sh_mod_safe(win, cs->vsi_skin_mod); cs->vsi_skin_mod = VK_NULL_HANDLE;
+    vk_retire_sh_mod_safe(win, cs->fs_mod); cs->fs_mod = VK_NULL_HANDLE;
     cs->alive = 0u;
     cs->gen = (cs->gen == UINT32_MAX) ? 1u : (cs->gen + 1u);
     if (win->vk_c3d_active && win->vk_c3d_slot == slot && win->vk_c3d_gen == gen) win->vk_c3d_active = 0;
@@ -7250,65 +7730,61 @@ uint64_t FLETCH_VK_FN(mesh_create)(
     size_t vbytes = vert_count * sizeof(FLETCH_VK_TYPE(Vertex3D));
     size_t ibytes = index_count * sizeof(uint32_t);
     VkBuffer vbuf = VK_NULL_HANDLE, ibuf = VK_NULL_HANDLE;
-    VkDeviceMemory vmem = VK_NULL_HANDLE, imem = VK_NULL_HANDLE;
+    FletchVkAlloc valloc, ialloc;
+    memset(&valloc, 0, sizeof(valloc));
+    memset(&ialloc, 0, sizeof(ialloc));
     VkMemoryPropertyFlags mflags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    if (!vk_create_buffer(win, (VkDeviceSize)vbytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, mflags, &vbuf, &vmem)) return 0u;
-    void *ptr = NULL;
-    if (vkMapMemory(win->vk_dev, vmem, 0u, (VkDeviceSize)vbytes, 0u, &ptr) != VK_SUCCESS || ptr == NULL) {
+    if (!vk_create_buffer_suballoc(win, (VkDeviceSize)vbytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, mflags, &vbuf, &valloc)) return 0u;
+    if (!vk_write_alloc(win, valloc, verts, vbytes)) {
         vkDestroyBuffer(win->vk_dev, vbuf, NULL);
-        vkFreeMemory(win->vk_dev, vmem, NULL);
+        vk_free_alloc(win, valloc);
         return 0u;
     }
-    memcpy(ptr, verts, vbytes);
-    vkUnmapMemory(win->vk_dev, vmem);
-    if (!vk_create_buffer(win, (VkDeviceSize)ibytes, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, mflags, &ibuf, &imem)) {
+    if (!vk_create_buffer_suballoc(win, (VkDeviceSize)ibytes, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, mflags, &ibuf, &ialloc)) {
         vkDestroyBuffer(win->vk_dev, vbuf, NULL);
-        vkFreeMemory(win->vk_dev, vmem, NULL);
+        vk_free_alloc(win, valloc);
         return 0u;
     }
-    ptr = NULL;
-    if (vkMapMemory(win->vk_dev, imem, 0u, (VkDeviceSize)ibytes, 0u, &ptr) != VK_SUCCESS || ptr == NULL) {
+    if (!vk_write_alloc(win, ialloc, indices, ibytes)) {
         vkDestroyBuffer(win->vk_dev, ibuf, NULL);
-        vkFreeMemory(win->vk_dev, imem, NULL);
+        vk_free_alloc(win, ialloc);
         vkDestroyBuffer(win->vk_dev, vbuf, NULL);
-        vkFreeMemory(win->vk_dev, vmem, NULL);
+        vk_free_alloc(win, valloc);
         return 0u;
     }
-    memcpy(ptr, indices, ibytes);
-    vkUnmapMemory(win->vk_dev, imem);
     uint32_t slot = 0u;
     if (win->vk_mesh_free_len > 0u) {
         slot = win->vk_mesh_free[--win->vk_mesh_free_len];
     } else {
         if (win->vk_mesh_len >= UINT32_MAX) {
             vkDestroyBuffer(win->vk_dev, ibuf, NULL);
-            vkFreeMemory(win->vk_dev, imem, NULL);
+            vk_free_alloc(win, ialloc);
             vkDestroyBuffer(win->vk_dev, vbuf, NULL);
-            vkFreeMemory(win->vk_dev, vmem, NULL);
+            vk_free_alloc(win, valloc);
             return 0u;
         }
         if (win->vk_mesh_len == win->vk_mesh_cap) {
             if (win->vk_mesh_cap > SIZE_MAX / 2u) {
                 vkDestroyBuffer(win->vk_dev, ibuf, NULL);
-                vkFreeMemory(win->vk_dev, imem, NULL);
+                vk_free_alloc(win, ialloc);
                 vkDestroyBuffer(win->vk_dev, vbuf, NULL);
-                vkFreeMemory(win->vk_dev, vmem, NULL);
+                vk_free_alloc(win, valloc);
                 return 0u;
             }
             size_t nc = win->vk_mesh_cap == 0u ? 16u : win->vk_mesh_cap * 2u;
             if (nc > SIZE_MAX / sizeof(FletchVkMeshSlot)) {
                 vkDestroyBuffer(win->vk_dev, ibuf, NULL);
-                vkFreeMemory(win->vk_dev, imem, NULL);
+                vk_free_alloc(win, ialloc);
                 vkDestroyBuffer(win->vk_dev, vbuf, NULL);
-                vkFreeMemory(win->vk_dev, vmem, NULL);
+                vk_free_alloc(win, valloc);
                 return 0u;
             }
             FletchVkMeshSlot *nm = realloc(win->vk_meshes, nc * sizeof(FletchVkMeshSlot));
             if (nm == NULL) {
                 vkDestroyBuffer(win->vk_dev, ibuf, NULL);
-                vkFreeMemory(win->vk_dev, imem, NULL);
+                vk_free_alloc(win, ialloc);
                 vkDestroyBuffer(win->vk_dev, vbuf, NULL);
-                vkFreeMemory(win->vk_dev, vmem, NULL);
+                vk_free_alloc(win, valloc);
                 return 0u;
             }
             memset(nm + win->vk_mesh_cap, 0, (nc - win->vk_mesh_cap) * sizeof(FletchVkMeshSlot));
@@ -7321,13 +7797,13 @@ uint64_t FLETCH_VK_FN(mesh_create)(
     FletchVkMeshSlot *ms = &win->vk_meshes[slot];
     if (ms->gen == 0u) ms->gen = 1u;
     ms->vbuf = vbuf;
-    ms->vmem = vmem;
+    ms->valloc = valloc;
     ms->ibuf = ibuf;
-    ms->imem = imem;
+    ms->ialloc = ialloc;
     ms->vbuf_cap = vbytes;
     ms->ibuf_cap = ibytes;
     ms->sbuf = VK_NULL_HANDLE;
-    ms->smem = VK_NULL_HANDLE;
+    memset(&ms->salloc, 0, sizeof(ms->salloc));
     ms->sbuf_cap = 0u;
     ms->skin_count = 0u;
     ms->vert_count = (uint32_t)vert_count;
@@ -7364,42 +7840,31 @@ int32_t FLETCH_VK_FN(mesh_update)(
     size_t ibytes = index_count * sizeof(uint32_t);
     VkMemoryPropertyFlags mflags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     VkBuffer vbuf = VK_NULL_HANDLE, ibuf = VK_NULL_HANDLE;
-    VkDeviceMemory vmem = VK_NULL_HANDLE, imem = VK_NULL_HANDLE;
-    if (!vk_create_buffer(win, (VkDeviceSize)vbytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, mflags, &vbuf, &vmem)) return 0;
-    if (!vk_create_buffer(win, (VkDeviceSize)ibytes, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, mflags, &ibuf, &imem)) {
+    FletchVkAlloc valloc, ialloc;
+    memset(&valloc, 0, sizeof(valloc));
+    memset(&ialloc, 0, sizeof(ialloc));
+    if (!vk_create_buffer_suballoc(win, (VkDeviceSize)vbytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, mflags, &vbuf, &valloc)) return 0;
+    if (!vk_create_buffer_suballoc(win, (VkDeviceSize)ibytes, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, mflags, &ibuf, &ialloc)) {
         vkDestroyBuffer(win->vk_dev, vbuf, NULL);
-        vkFreeMemory(win->vk_dev, vmem, NULL);
+        vk_free_alloc(win, valloc);
         return 0;
     }
-    void *ptr = NULL;
-    if (vkMapMemory(win->vk_dev, vmem, 0u, (VkDeviceSize)vbytes, 0u, &ptr) != VK_SUCCESS || ptr == NULL) {
+    if (!vk_write_alloc(win, valloc, verts, vbytes) || !vk_write_alloc(win, ialloc, indices, ibytes)) {
         vkDestroyBuffer(win->vk_dev, vbuf, NULL);
-        vkFreeMemory(win->vk_dev, vmem, NULL);
+        vk_free_alloc(win, valloc);
         vkDestroyBuffer(win->vk_dev, ibuf, NULL);
-        vkFreeMemory(win->vk_dev, imem, NULL);
+        vk_free_alloc(win, ialloc);
         return 0;
     }
-    memcpy(ptr, verts, vbytes);
-    vkUnmapMemory(win->vk_dev, vmem);
-    ptr = NULL;
-    if (vkMapMemory(win->vk_dev, imem, 0u, (VkDeviceSize)ibytes, 0u, &ptr) != VK_SUCCESS || ptr == NULL) {
-        vkDestroyBuffer(win->vk_dev, vbuf, NULL);
-        vkFreeMemory(win->vk_dev, vmem, NULL);
-        vkDestroyBuffer(win->vk_dev, ibuf, NULL);
-        vkFreeMemory(win->vk_dev, imem, NULL);
-        return 0;
-    }
-    memcpy(ptr, indices, ibytes);
-    vkUnmapMemory(win->vk_dev, imem);
-    vk_retire_buf_safe(win, ms->vbuf, ms->vmem);
-    vk_retire_buf_safe(win, ms->ibuf, ms->imem);
-    ms->vbuf = vbuf; ms->vmem = vmem; ms->vbuf_cap = vbytes;
-    ms->ibuf = ibuf; ms->imem = imem; ms->ibuf_cap = ibytes;
-    vk_retire_buf_safe(win, ms->tbuf, ms->tmem);
-    ms->tbuf = VK_NULL_HANDLE; ms->tmem = VK_NULL_HANDLE;
+    vk_retire_buf_alloc_safe(win, ms->vbuf, ms->valloc);
+    vk_retire_buf_alloc_safe(win, ms->ibuf, ms->ialloc);
+    ms->vbuf = vbuf; ms->valloc = valloc; ms->vbuf_cap = vbytes;
+    ms->ibuf = ibuf; ms->ialloc = ialloc; ms->ibuf_cap = ibytes;
+    vk_retire_buf_alloc_safe(win, ms->tbuf, ms->talloc);
+    ms->tbuf = VK_NULL_HANDLE; memset(&ms->talloc, 0, sizeof(ms->talloc));
     if (ms->vert_count != (uint32_t)vert_count) {
-        vk_retire_buf_safe(win, ms->sbuf, ms->smem);
-        ms->sbuf = VK_NULL_HANDLE; ms->smem = VK_NULL_HANDLE;
+        vk_retire_buf_alloc_safe(win, ms->sbuf, ms->salloc);
+        ms->sbuf = VK_NULL_HANDLE; memset(&ms->salloc, 0, sizeof(ms->salloc));
         ms->sbuf_cap = 0u;
         ms->skin_count = 0u;
     }
@@ -7421,10 +7886,10 @@ int32_t FLETCH_VK_FN(mesh_destroy)(uint64_t handle, uint32_t slot, uint32_t gen)
     if (!win->vk_ready || win->vk_lost || slot >= win->vk_mesh_len) return 0;
     FletchVkMeshSlot *ms = &win->vk_meshes[slot];
     if (!ms->alive || ms->gen != gen) return 0;
-    vk_retire_buf_safe(win, ms->ibuf, ms->imem); ms->ibuf = VK_NULL_HANDLE; ms->imem = VK_NULL_HANDLE;
-    vk_retire_buf_safe(win, ms->tbuf, ms->tmem); ms->tbuf = VK_NULL_HANDLE; ms->tmem = VK_NULL_HANDLE;
-    vk_retire_buf_safe(win, ms->sbuf, ms->smem); ms->sbuf = VK_NULL_HANDLE; ms->smem = VK_NULL_HANDLE;
-    vk_retire_buf_safe(win, ms->vbuf, ms->vmem); ms->vbuf = VK_NULL_HANDLE; ms->vmem = VK_NULL_HANDLE;
+    vk_retire_buf_alloc_safe(win, ms->ibuf, ms->ialloc); ms->ibuf = VK_NULL_HANDLE; memset(&ms->ialloc, 0, sizeof(ms->ialloc));
+    vk_retire_buf_alloc_safe(win, ms->tbuf, ms->talloc); ms->tbuf = VK_NULL_HANDLE; memset(&ms->talloc, 0, sizeof(ms->talloc));
+    vk_retire_buf_alloc_safe(win, ms->sbuf, ms->salloc); ms->sbuf = VK_NULL_HANDLE; memset(&ms->salloc, 0, sizeof(ms->salloc));
+    vk_retire_buf_alloc_safe(win, ms->vbuf, ms->valloc); ms->vbuf = VK_NULL_HANDLE; memset(&ms->valloc, 0, sizeof(ms->valloc));
     ms->vert_count = 0u;
     ms->index_count = 0u;
     ms->tang_count = 0u;
@@ -7497,9 +7962,9 @@ int32_t FLETCH_VK_FN(mesh_set_tangents)(uint64_t handle, uint32_t slot, uint32_t
     FletchVkMeshSlot *ms = &win->vk_meshes[slot];
     if (!ms->alive || ms->gen != gen) return 0;
     if (tangs == NULL || float_count < 4u) {
-        vk_retire_buf_safe(win, ms->tbuf, ms->tmem);
+        vk_retire_buf_alloc_safe(win, ms->tbuf, ms->talloc);
         ms->tbuf = VK_NULL_HANDLE;
-        ms->tmem = VK_NULL_HANDLE;
+        memset(&ms->talloc, 0, sizeof(ms->talloc));
         ms->tbuf_cap = 0u;
         ms->tang_count = 0u;
         return 1;
@@ -7508,20 +7973,18 @@ int32_t FLETCH_VK_FN(mesh_set_tangents)(uint64_t handle, uint32_t slot, uint32_t
     if (vcount > SIZE_MAX / (4u * sizeof(float))) return 0;
     size_t tbytes = vcount * 4u * sizeof(float);
     VkBuffer tb = VK_NULL_HANDLE;
-    VkDeviceMemory tm = VK_NULL_HANDLE;
-    void *ptr = NULL;
+    FletchVkAlloc ta;
+    memset(&ta, 0, sizeof(ta));
     VkDeviceSize cap = (VkDeviceSize)tbytes;
-    if (!vk_create_buffer(win, cap, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &tb, &tm)) return 0;
-    if (vkMapMemory(win->vk_dev, tm, 0u, cap, 0u, &ptr) != VK_SUCCESS || ptr == NULL) {
+    if (!vk_create_buffer_suballoc(win, cap, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &tb, &ta)) return 0;
+    if (!vk_write_alloc(win, ta, tangs, tbytes)) {
         vkDestroyBuffer(win->vk_dev, tb, NULL);
-        vkFreeMemory(win->vk_dev, tm, NULL);
+        vk_free_alloc(win, ta);
         return 0;
     }
-    memcpy(ptr, tangs, tbytes);
-    vkUnmapMemory(win->vk_dev, tm);
-    vk_retire_buf_safe(win, ms->tbuf, ms->tmem);
-    ms->tbuf = tb; ms->tmem = tm; ms->tbuf_cap = (size_t)cap; ms->tang_count = (uint32_t)vcount;
+    vk_retire_buf_alloc_safe(win, ms->tbuf, ms->talloc);
+    ms->tbuf = tb; ms->talloc = ta; ms->tbuf_cap = (size_t)cap; ms->tang_count = (uint32_t)vcount;
     return 1;
 #else
     (void)handle; (void)slot; (void)gen; (void)tangs; (void)float_count;
@@ -7577,9 +8040,9 @@ int32_t FLETCH_VK_FN(mesh_set_skin)(
     FletchVkMeshSlot *ms = &win->vk_meshes[slot];
     if (!ms->alive || ms->gen != gen) return 0;
     if (joints == NULL || joint_count == 0u || weights == NULL || weight_count == 0u) {
-        vk_retire_buf_safe(win, ms->sbuf, ms->smem);
+        vk_retire_buf_alloc_safe(win, ms->sbuf, ms->salloc);
         ms->sbuf = VK_NULL_HANDLE;
-        ms->smem = VK_NULL_HANDLE;
+        memset(&ms->salloc, 0, sizeof(ms->salloc));
         ms->sbuf_cap = 0u;
         ms->skin_count = 0u;
         return 1;
@@ -7590,15 +8053,22 @@ int32_t FLETCH_VK_FN(mesh_set_skin)(
     if (joint_count != need || weight_count != need) return 0;
     size_t sbytes = vcount * sizeof(FletchVkSkinVert);
     VkBuffer sb = VK_NULL_HANDLE;
-    VkDeviceMemory sm = VK_NULL_HANDLE;
+    FletchVkAlloc sa;
+    memset(&sa, 0, sizeof(sa));
     FletchVkSkinVert *ptr = NULL;
+    int did_map = 0;
     VkDeviceSize cap = (VkDeviceSize)sbytes;
-    if (!vk_create_buffer(win, cap, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &sb, &sm)) return 0;
-    if (vkMapMemory(win->vk_dev, sm, 0u, cap, 0u, (void **)&ptr) != VK_SUCCESS || ptr == NULL) {
-        vkDestroyBuffer(win->vk_dev, sb, NULL);
-        vkFreeMemory(win->vk_dev, sm, NULL);
-        return 0;
+    if (!vk_create_buffer_suballoc(win, cap, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &sb, &sa)) return 0;
+    if (sa.mapped != NULL) {
+        ptr = (FletchVkSkinVert *)((uint8_t *)sa.mapped + sa.off);
+    } else {
+        if (vkMapMemory(win->vk_dev, sa.mem, sa.off, cap, 0u, (void **)&ptr) != VK_SUCCESS || ptr == NULL) {
+            vkDestroyBuffer(win->vk_dev, sb, NULL);
+            vk_free_alloc(win, sa);
+            return 0;
+        }
+        did_map = 1;
     }
     for (size_t i = 0u; i < vcount; i++) {
         size_t b = i * 4u;
@@ -7618,9 +8088,9 @@ int32_t FLETCH_VK_FN(mesh_set_skin)(
             ptr[i] = (FletchVkSkinVert){ 0u, 0u, 0u, 0u, 0.0f, 0.0f, 0.0f, 0.0f };
         }
     }
-    vkUnmapMemory(win->vk_dev, sm);
-    vk_retire_buf_safe(win, ms->sbuf, ms->smem);
-    ms->sbuf = sb; ms->smem = sm; ms->sbuf_cap = (size_t)cap; ms->skin_count = (uint32_t)vcount;
+    if (did_map) vkUnmapMemory(win->vk_dev, sa.mem);
+    vk_retire_buf_alloc_safe(win, ms->sbuf, ms->salloc);
+    ms->sbuf = sb; ms->salloc = sa; ms->sbuf_cap = (size_t)cap; ms->skin_count = (uint32_t)vcount;
     return 1;
 #else
     (void)handle; (void)slot; (void)gen; (void)joints; (void)joint_count; (void)weights; (void)weight_count;
@@ -7748,12 +8218,11 @@ int32_t FLETCH_VK_FN(shader_destroy)(uint64_t handle, uint32_t slot, uint32_t ge
     if (!win->vk_ready || slot >= win->vk_sh_len) return 0;
     FletchVkShaderSlot *ss = &win->vk_shaders[slot];
     if (!ss->alive || ss->gen != gen) return 0;
-    (void)vk_drain_gpu(win);
     for (uint32_t b = 0u; b < 4u; b++) {
-        if (ss->pipes[b] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, ss->pipes[b], NULL); ss->pipes[b] = VK_NULL_HANDLE; }
-        if (ss->pipes_msaa[b] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, ss->pipes_msaa[b], NULL); ss->pipes_msaa[b] = VK_NULL_HANDLE; }
-        if (ss->pipes_hdr[b] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, ss->pipes_hdr[b], NULL); ss->pipes_hdr[b] = VK_NULL_HANDLE; }
-        if (ss->pipes_msaa_hdr[b] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, ss->pipes_msaa_hdr[b], NULL); ss->pipes_msaa_hdr[b] = VK_NULL_HANDLE; }
+        vk_retire_pipe_safe(win, ss->pipes[b]); ss->pipes[b] = VK_NULL_HANDLE;
+        vk_retire_pipe_safe(win, ss->pipes_msaa[b]); ss->pipes_msaa[b] = VK_NULL_HANDLE;
+        vk_retire_pipe_safe(win, ss->pipes_hdr[b]); ss->pipes_hdr[b] = VK_NULL_HANDLE;
+        vk_retire_pipe_safe(win, ss->pipes_msaa_hdr[b]); ss->pipes_msaa_hdr[b] = VK_NULL_HANDLE;
     }
     ss->alive = 0u;
     ss->gen = (ss->gen == 0xFFFFFFFFu) ? 1u : ss->gen + 1u;
@@ -7842,7 +8311,9 @@ int32_t FLETCH_VK_FN(shader_draw_tex_depth)(
     if (tex_gen != 0u && tex_slot < win->vk_tex_len) {
         FletchVkTexSlot *cand = &win->vk_tex[tex_slot];
         if (cand->alive && cand->gen == tex_gen && cand->view != VK_NULL_HANDLE && cand->image != img && !vk_is_active_rt_tex(win, tex_slot, tex_gen)) {
-            src_view = cand->view; src_samp = vk_tex_sampler(win, cand); ts_slot = cand;
+            src_view = cand->view;
+            src_samp = vk_tex_sampler(win, cand);
+            ts_slot = cand;
         }
     }
     VkImageView d_view = win->vk_dummy_shadow_view;

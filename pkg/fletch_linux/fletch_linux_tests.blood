@@ -1861,3 +1861,74 @@ test "B16 Vulkan deferred mesh retirement and CRLF skinned shader3d" {
         }
     }
 }
+
+@target(os: "linux")
+test "PR 2B-2a Vulkan slab sub-allocator churn, mid-frame deferred retirement, mipmaps, and V-P0-22" {
+    let cube = fletch_3d.gen_mesh_cube(1.0f32, 1.0f32, 1.0f32, fletch_core.Rgba.rgb(220u8, 130u8, 60u8))
+    let cam = fletch_3d.Camera3D { position: math.Vec3.new(0.0f32, 0.8f32, 3.8f32), target: math.Vec3.ZERO, fovy: 45.0f32 }
+    let img_src = fletch_2d.gen_image_color(32u32, 32u32, fletch_core.Rgba.rgb(40u8, 200u8, 120u8))
+    provide { LinuxSys, fletch_linux.Offscreen(64u32, 48u32) } {
+        let vk_on = fletch_linux.OffscreenControl.vulkan_is_active()
+        // 1. Slab churn: 48 textures + 24 GPU meshes + 4 RTs.
+        let texs: Vec<fletch_core.TextureId> = Vec.with_capacity(48u64)
+        for _ti in 0..48 {
+            let t = fletch_2d.load_texture_from_image(img_src)
+            assert !t.is_none()
+            texs.push(t)
+        }
+        let meshes: Vec<fletch_core.GpuMeshId> = Vec.with_capacity(24u64)
+        for _mi in 0..24 {
+            let g = fletch_3d.load_mesh_gpu(cube)
+            assert fletch_3d.is_mesh_gpu_valid(g)
+            meshes.push(g)
+        }
+        let rts: Vec<fletch_core.RenderTextureId> = Vec.with_capacity(4u64)
+        for _ri in 0..4 {
+            let rt = fletch_2d.load_render_texture(32u32, 32u32)
+            assert fletch_2d.is_render_texture_valid(rt)
+            rts.push(rt)
+        }
+        // 2. Use and retire resources mid-frame (exercises deferred retirement + mipmaps + pipeline cache).
+        let sh2 = fletch_2d.load_shader_wgsl("pr2b2_c2d", "fn shade(uv: vec2f, px: vec2f) -> vec4f { let c = sample_tex(uv); return vec4f(c.rgb + vec3f(px.x * 0.0), c.a); }\n")?
+        let sh3 = fletch_3d.load_shader_3d_wgsl("pr2b2_c3d", "fn shade_3d(wpos: vec3f, wnrm: vec3f, uv: vec2f, vcol: vec4f) -> vec4f { return vec4f(vcol.rgb + vec3f(wpos.x * 0.0 + wnrm.y * 0.0 + uv.x * 0.0), 1.0); }\n")?
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_2d.draw_texture(texs[0u64], 0, 0, fletch_core.WHITE)
+        assert fletch_2d.gen_texture_mipmaps(texs[0u64])
+        fletch_2d.begin_texture_mode(rts[0u64])
+        fletch_2d.clear_background(fletch_core.BLUE)
+        fletch_2d.end_texture_mode()
+        fletch_2d.draw_shader_texture(sh2, fletch_2d.render_texture_color(rts[0u64]), fletch_core.RectF.new(0.0f32, 0.0f32, 32.0f32, 32.0f32), 0.0f32, 0.0f32)
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.begin_shader_mode_3d(sh3, 0.0f32)
+        fletch_3d.draw_mesh_gpu(meshes[0u64], math.Mat4.IDENTITY, texs[1u64], fletch_core.WHITE)
+        fletch_3d.end_shader_mode_3d()
+        fletch_3d.end_mode_3d()
+        assert fletch_2d.unload_shader(sh2)
+        assert fletch_3d.unload_shader_3d(sh3)
+        for t in texs { assert fletch_2d.unload_texture(t) }
+        for g in meshes { assert fletch_3d.unload_mesh_gpu(g) }
+        for rt in rts { assert fletch_2d.unload_render_texture(rt) }
+        let _ = fletch_linux.OffscreenControl.snapshot_image()
+        assert !fletch_linux.OffscreenControl.last_frame_failed()
+
+        // Flush extra frames so slab coalescing & deferred retirements complete cleanly.
+        for _fi in 0..4 {
+            fletch_2d.clear_background(fletch_core.BLACK)
+            let _ = fletch_linux.OffscreenControl.snapshot_image()
+            assert !fletch_linux.OffscreenControl.last_frame_failed()
+        }
+
+        // 3. V-P0-22: > MAX_BONES (65 matrices) must fail explicitly.
+        let gm = fletch_3d.load_mesh_gpu(cube)
+        assert fletch_3d.is_mesh_gpu_valid(gm)
+        let over_mats: Vec<math.Mat4> = Vec.filled(65u64, math.Mat4.IDENTITY)
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.draw_mesh_gpu_skinned_instanced(gm, [fletch_3d.Instance3D.from_transform(math.Mat4.IDENTITY, fletch_core.WHITE)], fletch_core.TextureId.NONE, over_mats)
+        fletch_3d.end_mode_3d()
+        if vk_on {
+            assert fletch_linux.OffscreenControl.last_frame_failed()
+        }
+        assert fletch_3d.unload_mesh_gpu(gm)
+    }
+}
