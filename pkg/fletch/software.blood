@@ -42,12 +42,25 @@ priv fn scale_opt_rect_2x(r: Option<fletch_core.RectF>) -> Option<fletch_core.Re
 }
 
 priv fn scale_rect_2x(r: fletch_core.RectF) -> fletch_core.RectF {
-    fletch_core.RectF { x: r.x * 2.0f32, y: r.y * 2.0f32, w: r.w * 2.0f32, h: r.h * 2.0f32 }
+    let sx = if r.x.is_finite() { std.f32.clamp(r.x, -1.0e8f32, 1.0e8f32) * 2.0f32 } else { 0.0f32 }
+    let sy = if r.y.is_finite() { std.f32.clamp(r.y, -1.0e8f32, 1.0e8f32) * 2.0f32 } else { 0.0f32 }
+    let sw = if r.w.is_finite() && r.w > 0.0f32 { std.f32.min(r.w, 1.0e8f32) * 2.0f32 } else { 0.0f32 }
+    let sh = if r.h.is_finite() && r.h > 0.0f32 { std.f32.min(r.h, 1.0e8f32) * 2.0f32 } else { 0.0f32 }
+    fletch_core.RectF { x: sx, y: sy, w: sw, h: sh }
+}
+
+priv fn clamp_i64_i32(v: i64) -> i32 {
+    if v < -2147483648i64 { -2147483648 } else if v > 2147483647i64 { 2147483647 } else { v.to_i32() }
 }
 
 priv fn scale_scissor_2x(sc: Option<fletch_core.Rect>) -> Option<fletch_core.Rect> {
     match sc {
-        .Some(r) => .Some(fletch_core.Rect { x: r.x * 2, y: r.y * 2, w: r.w * 2, h: r.h * 2 }),
+        .Some(r) => .Some(fletch_core.Rect {
+            x: clamp_i64_i32(r.x.to_i64() * 2i64),
+            y: clamp_i64_i32(r.y.to_i64() * 2i64),
+            w: clamp_i64_i32(std.num.max(0i64, r.w.to_i64()) * 2i64),
+            h: clamp_i64_i32(std.num.max(0i64, r.h.to_i64()) * 2i64),
+        }),
         .None => .None,
     }
 }
@@ -257,7 +270,8 @@ pub fn SoftwareRenderer.begin_shadow_pass_3d(mut r: SoftwareRenderer, config: fl
 
 pub fn SoftwareRenderer.begin_shadow_cascade_3d(mut r: SoftwareRenderer, cascade: u32, config: fletch_3d.CsmShadowConfig) {
     r.flush()
-    let sz = std.num.clamp(config.cascade0.map_size, 32u32, 2048u32)
+    let raw_sz = std.num.max(config.cascade0.map_size, config.cascade1.map_size)
+    let sz = std.num.clamp(raw_sz, 32u32, 2048u32)
     let aw = sz * 2u32
     let need = aw.to_u64() * sz.to_u64()
     if cascade == 0u32 || r.shadow_w != aw || r.shadow_h != sz || r.shadow_map.len() != need {
@@ -903,17 +917,19 @@ pub fn SoftwareRenderer.flush(mut r: SoftwareRenderer) {
                     .Some(mfb) => {
                         mfb.blend = r.blend_mode
                         mfb.render_state_3d = r.render_state_3d
-                        mfb.scissor = match r.scissor {
-                            .Some(sc) => .Some(fletch_core.Rect { x: sc.x * 2, y: sc.y * 2, w: sc.w * 2, h: sc.h * 2 }),
-                            .None => .None,
-                        }
-                        // Scale 2D batch positions 2x temporarily for 2x2 supersampled MSAA.
+                        mfb.scissor = scale_scissor_2x(r.scissor)
+                        // Scale 2D batch positions 2x temporarily via saved copy to prevent Inf/loss on huge coords.
+                        let orig_pos: Vec<math.Vec2> = Vec.with_capacity(r.batch.vertices.len())
+                        for v in r.batch.vertices { orig_pos.push(v.pos) }
                         for v in mut r.batch.vertices {
-                            v.pos = v.pos.scale(2.0f32)
+                            v.pos = math.Vec2.new(
+                                if v.pos.x.is_finite() { std.f32.clamp(v.pos.x, -1.0e8f32, 1.0e8f32) * 2.0f32 } else { 0.0f32 },
+                                if v.pos.y.is_finite() { std.f32.clamp(v.pos.y, -1.0e8f32, 1.0e8f32) * 2.0f32 } else { 0.0f32 },
+                            )
                         }
                         mfb.rasterize_batch(r.batch, r.textures)
-                        for v in mut r.batch.vertices {
-                            v.pos = v.pos.scale(0.5f32)
+                        for vi in 0..orig_pos.len() {
+                            r.batch.vertices[vi].pos = orig_pos[vi]
                         }
                         r.render_targets.slots[rt_i].msaa_fb = .Some(move mfb)
                     }
@@ -1027,10 +1043,12 @@ pub fn SoftwareRenderer.load_render_texture_msaa(
     samples: u32,
 ) -> fletch_core.RenderTextureId {
     if width == 0u32 || height == 0u32 { return fletch_core.RenderTextureId.NONE }
+    let px_count = width.to_u64() * height.to_u64()
+    if px_count > 67108864u64 { return fletch_core.RenderTextureId.NONE }
     let tex = r.textures.insert(image.Image {
         w: width,
         h: height,
-        pixels: Vec.filled(width.to_u64() * height.to_u64() * 4u64, 0u8),
+        pixels: Vec.filled(px_count * 4u64, 0u8),
     })
     let dtex = r.textures.insert_depth(width, height)
     r.render_targets.insert_ex(width, height, tex, dtex, samples, false)
@@ -1114,6 +1132,11 @@ pub fn SoftwareRenderer.copy_render_texture_depth(
 
 pub fn SoftwareRenderer.unload_render_texture(mut r: SoftwareRenderer, rt: fletch_core.RenderTextureId) -> bool {
     r.flush()
+    for i in 0..r.target_stack.len() {
+        if r.target_stack[i].id == rt.id && r.target_stack[i].gen == rt.gen {
+            return false
+        }
+    }
     match r.render_targets.remove_pair(rt) {
         .Some((tex, dtex)) => {
             let _ = r.textures.remove(tex)
@@ -1151,11 +1174,14 @@ priv fn resolve_msaa_2x_into(src: view fletch_2d.Framebuffer, mut dst: fletch_2d
             let b11 = (sy1 * sw + sx1) * 4u64
             let db = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
             if use_hdr {
-                for c in 0..4u64 {
+                for c in 0..3u64 {
                     let s = (src.hdr_pixels[b00 + c] + src.hdr_pixels[b10 + c] + src.hdr_pixels[b01 + c] + src.hdr_pixels[b11 + c]) * 0.25f32
                     dst.hdr_pixels[db + c] = s
-                    dst.pixels[db + c] = (std.f32.clamp(s, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8()
+                    dst.pixels[db + c] = color.to_srgb_u8(if s.is_finite() { std.f32.clamp(s, 0.0f32, 1.0f32) } else { 0.0f32 })
                 }
+                let sa = (src.hdr_pixels[b00 + 3u64] + src.hdr_pixels[b10 + 3u64] + src.hdr_pixels[b01 + 3u64] + src.hdr_pixels[b11 + 3u64]) * 0.25f32
+                dst.hdr_pixels[db + 3u64] = sa
+                dst.pixels[db + 3u64] = (if sa.is_finite() { std.f32.clamp(sa, 0.0f32, 1.0f32) } else { 0.0f32 } * 255.0f32 + 0.5f32).to_u8()
             } else {
                 for c in 0..4u64 {
                     let s = src.pixels[b00 + c].to_u64() + src.pixels[b10 + c].to_u64() + src.pixels[b01 + c].to_u64() + src.pixels[b11 + c].to_u64()
@@ -1311,9 +1337,22 @@ pub fn SoftwareRenderer.draw_shader_impl(
                 let prev_m = std.mem.replace(mut r.render_targets.slots[rt_i].msaa_fb, .None)
                 match prev_m {
                     .Some(mfb) => {
-                        mfb.blend = r.blend_mode
-                        mfb.scissor = scale_scissor_2x(r.scissor)
-                        composite_shader_pixels(mut mfb, rgba, w, h, scale_opt_rect_2x(dst))
+                        let mw = mfb.width
+                        let mh = mfb.height
+                        let mrgba: Vec<u8> = []
+                        let mok = try {
+                            r.shaders.render_cpu(id, mw, mh, time, 2.0f32, math.Vec2.new(0.5f32, 0.5f32), seed, mut mrgba)?
+                            true
+                        } catch {
+                            fletch_2d.ShaderError.CompileFailed { .. } => false,
+                            fletch_2d.ShaderError.InvalidShader => false,
+                            fletch_2d.ShaderError.RenderFailed { .. } => false,
+                        }
+                        if mok {
+                            mfb.blend = r.blend_mode
+                            mfb.scissor = scale_scissor_2x(r.scissor)
+                            composite_shader_pixels(mut mfb, mrgba, mw, mh, scale_opt_rect_2x(dst))
+                        }
                         r.render_targets.slots[rt_i].msaa_fb = .Some(move mfb)
                     }
                     .None => {}
@@ -1797,7 +1836,20 @@ pub layer fletch.Headless.Software(width: u32, height: u32): fletch_2d.Draw, fle
         Shared.with_mutex(state) { mut r => r.shaders.load_wgsl(id, source)? }
     }
     fn unload_shader(id: fletch_core.ShaderId) -> bool {
-        Shared.with_mutex(state) { mut r => r.shaders.remove(id) }
+        Shared.with_mutex(state) { mut r =>
+            let removed = r.shaders.remove(id)
+            if removed {
+                let i: u64 = 0u64
+                while i < r.tex_progs.len() {
+                    if r.tex_progs[i].id == id.id && r.tex_progs[i].gen == id.gen {
+                        let _evicted = try { let _ = r.tex_progs.remove(i)?; true } catch { std.NotFound { .. } => false }
+                        break
+                    }
+                    i += 1u64
+                }
+            }
+            removed
+        }
     }
     fn is_shader_valid(id: fletch_core.ShaderId) -> bool {
         Shared.with_mutex(state) { r => r.shaders.is_valid(id) }

@@ -80,10 +80,15 @@ pub fn TileMap2D.set_solid(mut map: TileMap2D, x: i32, y: i32, is_blocked: bool)
 
 pub fn TileMap2D.is_solid_world(map: view TileMap2D, pos: math.Vec2) -> bool {
     if !pos.x.is_finite() || !pos.y.is_finite() { return true }
-    let tx = std.f64.floor(pos.x.to_f64() / map.tile_w.to_f64()).to_i64()
-    let ty = std.f64.floor(pos.y.to_f64() / map.tile_h.to_f64()).to_i64()
-    if tx < 0i64 || ty < 0i64 || tx >= map.width.to_i64() || ty >= map.height.to_i64() { return true }
-    map.solid[ty.to_u64() * map.width.to_u64() + tx.to_u64()] != 0u8
+    if map.width == 0u32 || map.height == 0u32 || map.tile_w == 0u32 || map.tile_h == 0u32 { return true }
+    let fx = std.f64.floor(pos.x.to_f64() / map.tile_w.to_f64())
+    let fy = std.f64.floor(pos.y.to_f64() / map.tile_h.to_f64())
+    if !fx.is_finite() || !fy.is_finite() || fx < 0.0 || fy < 0.0 || fx >= map.width.to_f64() || fy >= map.height.to_f64() {
+        return true
+    }
+    let tx = fx.to_u64()
+    let ty = fy.to_u64()
+    map.solid[ty * map.width.to_u64() + tx] != 0u8
 }
 
 priv fn cell_solid_i64(map: view TileMap2D, tx: i64, ty: i64) -> bool {
@@ -105,31 +110,6 @@ priv fn row_hits_solid(map: view TileMap2D, ty: i64, x0: i64, x1: i64) -> bool {
     while tx <= x1 {
         if cell_solid_i64(map, tx, ty) { return true }
         tx = tx + 1i64
-    }
-    false
-}
-
-/// Half-open `[min, max)` solid overlap check in `f64`/`i64` (zero `f32` seam sticking or `i32` overflow).
-priv fn rect_hits_solid(map: view TileMap2D, r: RectF) -> bool {
-    if r.w <= 0.0f32 || r.h <= 0.0f32 { return false }
-    if !r.x.is_finite() || !r.y.is_finite() || !r.w.is_finite() || !r.h.is_finite() { return true }
-    let tw = map.tile_w.to_f64()
-    let th = map.tile_h.to_f64()
-    let rx0 = r.x.to_f64()
-    let ry0 = r.y.to_f64()
-    let rx1 = rx0 + r.w.to_f64()
-    let ry1 = ry0 + r.h.to_f64()
-    if rx0 < 0.0 || ry0 < 0.0 || rx1 > map.width.to_f64() * tw || ry1 > map.height.to_f64() * th {
-        return true
-    }
-    let x0 = std.f64.floor(rx0 / tw).to_i64()
-    let y0 = std.f64.floor(ry0 / th).to_i64()
-    let x1 = std.num.max(x0, std.f64.ceil(rx1 / tw).to_i64() - 1i64)
-    let y1 = std.num.max(y0, std.f64.ceil(ry1 / th).to_i64() - 1i64)
-    let ty = y0
-    while ty <= y1 {
-        if row_hits_solid(map, ty, x0, x1) { return true }
-        ty = ty + 1i64
     }
     false
 }
@@ -284,10 +264,10 @@ pub struct GridAStar {
     gen: u32
     open_gen: Vec<u32>
     closed_gen: Vec<u32>
-    g_score: Vec<u64>
+    g_score: Vec<u32>
     parent: Vec<i32>
     heap_cell: Vec<u32>
-    heap_f: Vec<u64>
+    heap_f: Vec<u32>
     heap_pos: Vec<u32>
     heap_len: u64
 }
@@ -301,10 +281,10 @@ pub fn GridAStar.new(w: u32, h: u32) -> GridAStar {
         gen: 0u32,
         open_gen: Vec.filled(capped, 0u32),
         closed_gen: Vec.filled(capped, 0u32),
-        g_score: Vec.filled(capped, 0u64),
+        g_score: Vec.filled(capped, 0u32),
         parent: Vec.filled(capped, -1),
         heap_cell: Vec.filled(capped, 0u32),
-        heap_f: Vec.filled(capped, 0u64),
+        heap_f: Vec.filled(capped, 0u32),
         heap_pos: Vec.filled(capped, ASTAR_NO_HEAP_POS),
         heap_len: 0u64,
     }
@@ -324,10 +304,10 @@ priv fn astar_reset(mut a: GridAStar) {
     a.heap_len = 0u64
 }
 
-priv fn astar_heuristic(x: i32, y: i32, gx: i32, gy: i32, mode: GridMove) -> u64 {
+priv fn astar_heuristic(x: i32, y: i32, gx: i32, gy: i32, mode: GridMove) -> u32 {
     let dx = (x.to_i64() - gx.to_i64()).abs().to_u64()
     let dy = (y.to_i64() - gy.to_i64()).abs().to_u64()
-    match mode {
+    let h = match mode {
         .Cardinal => (dx + dy) * 10u64,
         .Diagonal => {
             let mn = if dx < dy { dx } else { dy }
@@ -335,6 +315,7 @@ priv fn astar_heuristic(x: i32, y: i32, gx: i32, gy: i32, mode: GridMove) -> u64
             mn * 14u64 + (mx - mn) * 10u64
         }
     }
+    if h > 0xFFFFFFFFu64 { 0xFFFFFFFFu32 } else { h.to_u32() }
 }
 
 priv fn heap_swap(mut a: GridAStar, i: u64, j: u64) {
@@ -360,7 +341,7 @@ priv fn heap_sift_up(mut a: GridAStar, start_idx: u64) {
     }
 }
 
-priv fn heap_push(mut a: GridAStar, cell: u32, f: u64) {
+priv fn heap_push(mut a: GridAStar, cell: u32, f: u32) {
     let cap = a.heap_cell.len()
     if a.heap_len >= cap { return }
     let idx = a.heap_len
@@ -398,12 +379,12 @@ priv fn try_relax_neighbor(
     mut a: GridAStar,
     map: view TileMap2D,
     cur_idx: u64,
-    cur_g: u64,
+    cur_g: u32,
     nx: i32,
     ny: i32,
     gx: i32,
     gy: i32,
-    step_cost: u64,
+    step_cost: u32,
     mode: GridMove,
 ) {
     if !cell_in_bounds(a.width, a.height, nx, ny) { return }
@@ -411,17 +392,21 @@ priv fn try_relax_neighbor(
     let ni = cell_index(a.width, nx, ny)
     let gen = a.gen
     if a.closed_gen[ni] == gen { return }
-    let ng = cur_g + step_cost
+    let ng_u64 = cur_g.to_u64() + step_cost.to_u64()
+    if ng_u64 > 0xFFFFFFFFu64 { return }
+    let ng = ng_u64.to_u32()
     if a.open_gen[ni] != gen {
         a.open_gen[ni] = gen
         a.g_score[ni] = ng
         a.parent[ni] = cur_idx.to_i32()
-        let f = ng + astar_heuristic(nx, ny, gx, gy, mode)
+        let f_u64 = ng_u64 + astar_heuristic(nx, ny, gx, gy, mode).to_u64()
+        let f = if f_u64 > 0xFFFFFFFFu64 { 0xFFFFFFFFu32 } else { f_u64.to_u32() }
         heap_push(mut a, ni.to_u32(), f)
     } else if ng < a.g_score[ni] {
         a.g_score[ni] = ng
         a.parent[ni] = cur_idx.to_i32()
-        let f = ng + astar_heuristic(nx, ny, gx, gy, mode)
+        let f_u64 = ng_u64 + astar_heuristic(nx, ny, gx, gy, mode).to_u64()
+        let f = if f_u64 > 0xFFFFFFFFu64 { 0xFFFFFFFFu32 } else { f_u64.to_u32() }
         let pos = a.heap_pos[ni]
         if pos != ASTAR_NO_HEAP_POS && pos.to_u64() < a.heap_len {
             let pu = pos.to_u64()
@@ -465,7 +450,7 @@ pub fn GridAStar.find_path(
     let g_idx = cell_index(a.width, goal.x, goal.y)
     if s_idx >= a.open_gen.len() || s_idx >= a.g_score.len() || s_idx >= a.parent.len() { return false }
     a.open_gen[s_idx] = gen
-    a.g_score[s_idx] = 0u64
+    a.g_score[s_idx] = 0u32
     a.parent[s_idx] = -1
     heap_push(mut a, s_idx.to_u32(), astar_heuristic(start.x, start.y, goal.x, goal.y, mode))
 
@@ -489,20 +474,20 @@ pub fn GridAStar.find_path(
         if cx < 0 || cx >= 0x3FFFFFFF || cy < 0 || cy >= 0x3FFFFFFF { break }
         let cg = a.g_score[cur]
 
-        try_relax_neighbor(mut a, map, cur, cg, cx + 1, cy, goal.x, goal.y, 10u64, mode)
-        try_relax_neighbor(mut a, map, cur, cg, cx - 1, cy, goal.x, goal.y, 10u64, mode)
-        try_relax_neighbor(mut a, map, cur, cg, cx, cy + 1, goal.x, goal.y, 10u64, mode)
-        try_relax_neighbor(mut a, map, cur, cg, cx, cy - 1, goal.x, goal.y, 10u64, mode)
+        try_relax_neighbor(mut a, map, cur, cg, cx + 1, cy, goal.x, goal.y, 10u32, mode)
+        try_relax_neighbor(mut a, map, cur, cg, cx - 1, cy, goal.x, goal.y, 10u32, mode)
+        try_relax_neighbor(mut a, map, cur, cg, cx, cy + 1, goal.x, goal.y, 10u32, mode)
+        try_relax_neighbor(mut a, map, cur, cg, cx, cy - 1, goal.x, goal.y, 10u32, mode)
 
         if mode == .Diagonal {
             let e_ok = !map.is_solid(cx + 1, cy)
             let w_ok = !map.is_solid(cx - 1, cy)
             let s_ok = !map.is_solid(cx, cy + 1)
             let n_ok = !map.is_solid(cx, cy - 1)
-            if e_ok && s_ok { try_relax_neighbor(mut a, map, cur, cg, cx + 1, cy + 1, goal.x, goal.y, 14u64, mode) }
-            if w_ok && s_ok { try_relax_neighbor(mut a, map, cur, cg, cx - 1, cy + 1, goal.x, goal.y, 14u64, mode) }
-            if e_ok && n_ok { try_relax_neighbor(mut a, map, cur, cg, cx + 1, cy - 1, goal.x, goal.y, 14u64, mode) }
-            if w_ok && n_ok { try_relax_neighbor(mut a, map, cur, cg, cx - 1, cy - 1, goal.x, goal.y, 14u64, mode) }
+            if e_ok && s_ok { try_relax_neighbor(mut a, map, cur, cg, cx + 1, cy + 1, goal.x, goal.y, 14u32, mode) }
+            if w_ok && s_ok { try_relax_neighbor(mut a, map, cur, cg, cx - 1, cy + 1, goal.x, goal.y, 14u32, mode) }
+            if e_ok && n_ok { try_relax_neighbor(mut a, map, cur, cg, cx + 1, cy - 1, goal.x, goal.y, 14u32, mode) }
+            if w_ok && n_ok { try_relax_neighbor(mut a, map, cur, cg, cx - 1, cy - 1, goal.x, goal.y, 14u32, mode) }
         }
     }
 

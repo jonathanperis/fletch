@@ -46,8 +46,21 @@ pub fn Rgba.with_alpha(c: Rgba, a: u8) -> Rgba {
     Rgba { r: c.r, g: c.g, b: c.b, a }
 }
 
+priv fn clamp_finite_f32(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(v) { std.f32.clamp(v, lo, hi) } else { fallback }
+}
+
+priv fn snap_utf8_byte(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = std.num.min(pos, n)
+    while i > 0u64 && i < n && (s.byte(i) & 0xC0u8) == 0x80u8 {
+        i = i - 1u64
+    }
+    i
+}
+
 pub fn Rgba.fade(c: Rgba, alpha: f32) -> Rgba {
-    let clamped = std.f32.clamp(alpha, 0.0f32, 1.0f32)
+    let clamped = clamp_finite_f32(alpha, 0.0f32, 1.0f32, 0.0f32)
     let a = (c.a.to_f32() * clamped + 0.5f32).to_u8()
     Rgba { r: c.r, g: c.g, b: c.b, a }
 }
@@ -76,7 +89,7 @@ pub fn Rgba.to_linear(c: Rgba) -> color.Rgba {
 }
 
 pub fn Rgba.from_linear(c: color.Rgba) -> Rgba {
-    let a = (std.f32.clamp(c.a, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8()
+    let a = (clamp_finite_f32(c.a, 0.0f32, 1.0f32, 0.0f32) * 255.0f32 + 0.5f32).to_u8()
     Rgba {
         r: color.to_srgb_u8(c.r),
         g: color.to_srgb_u8(c.g),
@@ -87,9 +100,10 @@ pub fn Rgba.from_linear(c: color.Rgba) -> Rgba {
 
 /// Converts HSV (`hue` in degrees, `saturation` and `value` in `[0, 1]`) to opaque sRGB `Rgba`.
 pub fn color_from_hsv(hue: f32, saturation: f32, value: f32) -> Rgba {
-    let h = hue - std.f32.floor(hue / 360.0f32) * 360.0f32
-    let s = std.f32.clamp(saturation, 0.0f32, 1.0f32)
-    let v = std.f32.clamp(value, 0.0f32, 1.0f32)
+    let safe_hue = if std.f32.is_finite(hue) { hue } else { 0.0f32 }
+    let h = safe_hue - std.f32.floor(safe_hue / 360.0f32) * 360.0f32
+    let s = clamp_finite_f32(saturation, 0.0f32, 1.0f32, 0.0f32)
+    let v = clamp_finite_f32(value, 0.0f32, 1.0f32, 0.0f32)
     let c = v * s
     let sector = h / 60.0f32
     let k = sector - std.f32.floor(sector / 2.0f32) * 2.0f32
@@ -109,9 +123,9 @@ pub fn color_from_hsv(hue: f32, saturation: f32, value: f32) -> Rgba {
         (c, 0.0f32, x)
     }
     Rgba.rgb(
-        std.f32.clamp((rgb.0 + m) * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).to_u8(),
-        std.f32.clamp((rgb.1 + m) * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).to_u8(),
-        std.f32.clamp((rgb.2 + m) * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).to_u8(),
+        clamp_finite_f32((rgb.0 + m) * 255.0f32 + 0.5f32, 0.0f32, 255.0f32, 0.0f32).to_u8(),
+        clamp_finite_f32((rgb.1 + m) * 255.0f32 + 0.5f32, 0.0f32, 255.0f32, 0.0f32).to_u8(),
+        clamp_finite_f32((rgb.2 + m) * 255.0f32 + 0.5f32, 0.0f32, 255.0f32, 0.0f32).to_u8(),
     )
 }
 
@@ -126,13 +140,22 @@ pub struct Rect {
 }
 
 pub fn Rect.contains(r: Rect, px: i32, py: i32) -> bool {
-    r.w > 0 && r.h > 0 && px >= r.x && py >= r.y && px < r.x + r.w && py < r.y + r.h
+    if r.w <= 0 || r.h <= 0 { return false }
+    let x = px.to_i64()
+    let y = py.to_i64()
+    let x0 = r.x.to_i64()
+    let y0 = r.y.to_i64()
+    x >= x0 && y >= y0 && x < x0 + r.w.to_i64() && y < y0 + r.h.to_i64()
 }
 
 pub fn Rect.intersects(a: Rect, b: Rect) -> bool {
-    a.w > 0 && a.h > 0 && b.w > 0 && b.h > 0 &&
-        a.x < b.x + b.w && a.x + a.w > b.x &&
-        a.y < b.y + b.h && a.y + a.h > b.y
+    if a.w <= 0 || a.h <= 0 || b.w <= 0 || b.h <= 0 { return false }
+    let ax0 = a.x.to_i64()
+    let ay0 = a.y.to_i64()
+    let bx0 = b.x.to_i64()
+    let by0 = b.y.to_i64()
+    ax0 < bx0 + b.w.to_i64() && ax0 + a.w.to_i64() > bx0 &&
+        ay0 < by0 + b.h.to_i64() && ay0 + a.h.to_i64() > by0
 }
 
 pub fn Rect.to_f32(r: Rect) -> RectF {
@@ -689,6 +712,9 @@ pub fn InputState.begin_frame(mut s: InputState) {
     s.mouse_prev = s.mouse_pos
     s.mouse_wheel = math.Vec2.ZERO
     s.text_utf8 = ""
+    s.char_head = 0u64
+    s.char_tail = 0u64
+    s.char_count = 0u64
     s.dropped_files.clear()
     s.window_resized = false
 }
@@ -730,7 +756,7 @@ pub fn InputState.text_input(s: InputState) -> str {
 }
 
 pub fn InputState.set_ime_composition(mut s: InputState, preedit: str, cursor_byte: u64) {
-    let clamped = std.num.min(cursor_byte, preedit.len())
+    let clamped = snap_utf8_byte(preedit, cursor_byte)
     s.ime = ImeComposition {
         preedit: preedit.clone(),
         cursor_byte: clamped,
@@ -816,11 +842,19 @@ pub fn InputState.set_mouse_button(mut s: InputState, b: MouseButton, down: bool
 }
 
 pub fn InputState.set_mouse_position(mut s: InputState, pos: math.Vec2) {
-    s.mouse_pos = pos
+    if std.f32.is_finite(pos.x) && std.f32.is_finite(pos.y) {
+        s.mouse_pos = pos
+    }
 }
 
 pub fn InputState.add_mouse_wheel(mut s: InputState, delta: math.Vec2) {
-    s.mouse_wheel = s.mouse_wheel.add(delta)
+    if std.f32.is_finite(delta.x) && std.f32.is_finite(delta.y) {
+        let nx = s.mouse_wheel.x + delta.x
+        let ny = s.mouse_wheel.y + delta.y
+        if std.f32.is_finite(nx) && std.f32.is_finite(ny) {
+            s.mouse_wheel = math.Vec2.new(nx, ny)
+        }
+    }
 }
 
 pub fn InputState.request_close(mut s: InputState, should_close: bool) {
@@ -968,7 +1002,7 @@ pub fn InputState.set_gamepad_axis_index(mut s: InputState, pad: u32, axis_idx: 
 }
 
 pub fn InputState.set_gamepad_deadzone(mut s: InputState, deadzone: f32) {
-    s.gamepad_deadzone = std.f32.clamp(deadzone, 0.0f32, 0.9f32)
+    s.gamepad_deadzone = clamp_finite_f32(deadzone, 0.0f32, 0.9f32, 0.0f32)
 }
 
 pub fn InputState.set_gamepad_vibration(
