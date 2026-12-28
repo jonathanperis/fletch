@@ -201,9 +201,12 @@ priv fn parse_f32_slice(bytes: [u8], start: u64, end: u64) -> Option<f32> {
             return .Some(0.0f32)
         }
         let e = if exp_neg { -exp_val } else { exp_val }
-        if e > 38 { return .Some(if neg { -1e38f32 } else { 1e38f32 }) }
-        if e < -38 { return .Some(0.0f32) }
+        if e > 300 { return .Some(if neg { -1e38f32 } else { 1e38f32 }) }
+        if e < -300 { return .Some(0.0f32) }
         val = val * std.f64.pow(10.0, e.to_f64())
+        if !std.f64.is_finite(val) || val > 1e38 {
+            return .Some(if neg { -1e38f32 } else { 1e38f32 })
+        }
     }
     if p != end { return .None }
     let out = (if neg { -val } else { val }).to_f32()
@@ -1292,8 +1295,7 @@ pub fn Model3D.compute_missing_tangents(mut m: Model3D) {
     }
 }
 
-/// Pure-CPU binary glTF 2.0 (`.glb`) parser requiring zero `Draw` service (directly fuzzable under VM).
-pub fn parse_glb_bytes(bytes: [u8]) -> ParsedGlb fails { ModelError } {
+priv fn parse_glb_header_and_root(bytes: [u8]) -> (std.json.Value, u64, u64) fails { ModelError } {
     if bytes.len() < 20u64 { fail ModelError.InvalidGlb }
     let magic = read_glb_u32_le(bytes, 0u64) ?? 0u32
     let version = read_glb_u32_le(bytes, 4u64) ?? 0u32
@@ -1301,14 +1303,12 @@ pub fn parse_glb_bytes(bytes: [u8]) -> ParsedGlb fails { ModelError } {
     if magic != 0x46546C67u32 || version != 2u32 || total_len < 20u64 || total_len > bytes.len() {
         fail ModelError.InvalidGlb
     }
-
     let json_len = (read_glb_u32_le(bytes, 12u64) ?? 0u32).to_u64()
     let json_type = read_glb_u32_le(bytes, 16u64) ?? 0u32
     if json_type != 0x4E4F534Au32 || json_len == 0u64 || json_len > total_len - 20u64 {
         fail ModelError.InvalidGlb
     }
     let json_bytes = bytes[20u64..(20u64 + json_len)]
-
     let bin_start = 20u64 + json_len
     let bin_end = bin_start
     if bin_start + 8u64 <= total_len {
@@ -1319,14 +1319,65 @@ pub fn parse_glb_bytes(bytes: [u8]) -> ParsedGlb fails { ModelError } {
             bin_end = bin_start + blen
         }
     }
-    let bin = bytes[bin_start..bin_end]
-
     let root = try {
         std.json.Value.parse_bytes(json_bytes)?
     } catch {
         std.json.Bad { .. } => fail ModelError.InvalidJson,
     }
     if !root.is_object() { fail ModelError.InvalidJson }
+    (root, bin_start, bin_end)
+}
+
+priv fn clone_skeleton(s: view Skeleton) -> Skeleton {
+    let nodes: Vec<JointNode> = Vec.with_capacity(s.nodes.len())
+    for i in 0..s.nodes.len() {
+        let nd: view JointNode = s.nodes[i]
+        nodes.push(JointNode {
+            parent: nd.parent,
+            translation: nd.translation,
+            rotation: nd.rotation,
+            scale: nd.scale,
+            has_matrix: nd.has_matrix,
+            local_matrix: nd.local_matrix,
+        })
+    }
+    let joint_nodes: Vec<u32> = Vec.with_capacity(s.joint_nodes.len())
+    for i in 0..s.joint_nodes.len() { joint_nodes.push(s.joint_nodes[i]) }
+    let ibms: Vec<math.Mat4> = Vec.with_capacity(s.inverse_bind_matrices.len())
+    for i in 0..s.inverse_bind_matrices.len() { ibms.push(s.inverse_bind_matrices[i]) }
+    Skeleton { nodes, joint_nodes, inverse_bind_matrices: ibms }
+}
+
+priv fn upload_glb_image_pairs(
+    images: [image.Image],
+    need_srgb: [bool],
+    need_linear: [bool],
+) -> (Vec<fletch_core.TextureId>, Vec<fletch_core.TextureId>, Vec<fletch_core.TextureId>) needs { fletch_2d.Draw } {
+    let n = images.len()
+    let srgb_map: Vec<fletch_core.TextureId> = Vec.filled(n, fletch_core.TextureId.NONE)
+    let linear_map: Vec<fletch_core.TextureId> = Vec.filled(n, fletch_core.TextureId.NONE)
+    let owned_textures: Vec<fletch_core.TextureId> = Vec.with_capacity(n)
+    for i in 0..n {
+        let ws = i < need_srgb.len() && need_srgb[i]
+        let wl = i < need_linear.len() && need_linear[i]
+        if ws {
+            let tid = fletch_2d.load_texture_srgb(images[i])
+            srgb_map[i] = tid
+            owned_textures.push(tid)
+        }
+        if wl || !ws {
+            let tid = fletch_2d.load_texture_from_image(images[i])
+            linear_map[i] = tid
+            owned_textures.push(tid)
+        }
+    }
+    (srgb_map, linear_map, owned_textures)
+}
+
+/// Pure-CPU binary glTF 2.0 (`.glb`) parser requiring zero `Draw` service (directly fuzzable under VM).
+pub fn parse_glb_bytes(bytes: [u8]) -> ParsedGlb fails { ModelError } {
+    let (root, bin_start, bin_end) = parse_glb_header_and_root(bytes)?
+    let bin = bytes[bin_start..bin_end]
 
     let (bvs, decoded_bufs) = parse_glb_buffer_views(root, bin)?
 
@@ -1479,36 +1530,28 @@ priv fn lookup_owned_tex(opt: Option<u64>, owned: [fletch_core.TextureId]) -> fl
 }
 
 /// Loads a binary glTF 2.0 (`.glb`) asset and uploads embedded textures through `Draw`
-/// (albedo and emissive as `.Srgb`, normal and metallic-roughness data maps as `.Linear`).
+/// (albedo and emissive as `.Srgb`, normal and metallic-roughness data maps as `.Linear`;
+/// images referenced in both color spaces are uploaded once per view so neither overwrites the other).
 pub fn load_glb_bytes(bytes: [u8]) -> Model3D needs { fletch_2d.Draw } fails { ModelError } {
     let parsed = parse_glb_bytes(bytes)?
-    let img_srgb: Vec<bool> = Vec.filled(parsed.images.len(), false)
+    let need_srgb: Vec<bool> = Vec.filled(parsed.images.len(), false)
+    let need_linear: Vec<bool> = Vec.filled(parsed.images.len(), false)
     for i in 0..parsed.parts.len() {
         let p = parsed.parts[i]
-        if p.image_index is .Some(idx) && idx < img_srgb.len() { img_srgb[idx] = true }
-        if p.emissive_image_index is .Some(idx) && idx < img_srgb.len() { img_srgb[idx] = true }
+        if p.image_index is .Some(idx) && idx < need_srgb.len() { need_srgb[idx] = true }
+        if p.emissive_image_index is .Some(idx) && idx < need_srgb.len() { need_srgb[idx] = true }
+        if p.normal_image_index is .Some(idx) && idx < need_linear.len() { need_linear[idx] = true }
+        if p.mr_image_index is .Some(idx) && idx < need_linear.len() { need_linear[idx] = true }
     }
-    for i in 0..parsed.parts.len() {
-        let p = parsed.parts[i]
-        if p.normal_image_index is .Some(idx) && idx < img_srgb.len() { img_srgb[idx] = false }
-        if p.mr_image_index is .Some(idx) && idx < img_srgb.len() { img_srgb[idx] = false }
-    }
-    let owned_textures: Vec<fletch_core.TextureId> = Vec.with_capacity(parsed.images.len())
-    for i in 0..parsed.images.len() {
-        if img_srgb[i] {
-            owned_textures.push(fletch_2d.load_texture_srgb(parsed.images[i]))
-        } else {
-            owned_textures.push(fletch_2d.load_texture_from_image(parsed.images[i]))
-        }
-    }
+    let (srgb_map, linear_map, owned_textures) = upload_glb_image_pairs(parsed.images, need_srgb, need_linear)
     let parts: Vec<ModelPart> = Vec.with_capacity(parsed.parts.len())
     for i in 0..parsed.parts.len() {
         let p = parsed.parts[i]
-        let tex = lookup_owned_tex(p.image_index, owned_textures)
+        let tex = lookup_owned_tex(p.image_index, srgb_map)
         let pbr_maps = PbrMaterialMaps {
-            normal_map: lookup_owned_tex(p.normal_image_index, owned_textures),
-            metallic_roughness_map: lookup_owned_tex(p.mr_image_index, owned_textures),
-            emissive_map: lookup_owned_tex(p.emissive_image_index, owned_textures),
+            normal_map: lookup_owned_tex(p.normal_image_index, linear_map),
+            metallic_roughness_map: lookup_owned_tex(p.mr_image_index, linear_map),
+            emissive_map: lookup_owned_tex(p.emissive_image_index, srgb_map),
             normal_scale: p.normal_scale,
             occlusion_strength: p.occlusion_strength,
             use_mr_ao: p.use_mr_ao,
@@ -1605,6 +1648,7 @@ pub fn draw_model(model: view Model3D, position: math.Vec3, uniform_scale: f32, 
 }
 
 pub fn draw_model_wires(model: view Model3D, position: math.Vec3, uniform_scale: f32, c: fletch_core.Rgba) needs { Draw3D } {
+    if !position.is_finite() || !std.f32.is_finite(uniform_scale) { return }
     let world = math.Mat4.from_scale_rotation_translation(math.Vec3.splat(uniform_scale), math.Quat.IDENTITY, position)
     for pi in 0..model.parts.len() {
         let part = model.parts[pi]
@@ -1619,9 +1663,11 @@ pub fn draw_model_wires(model: view Model3D, position: math.Vec3, uniform_scale:
                 let p0 = xform.transform_point3(part.mesh.vertices[i0].pos)
                 let p1 = xform.transform_point3(part.mesh.vertices[i1].pos)
                 let p2 = xform.transform_point3(part.mesh.vertices[i2].pos)
-                draw_line_3d(p0, p1, c)
-                draw_line_3d(p1, p2, c)
-                draw_line_3d(p2, p0, c)
+                if p0.is_finite() && p1.is_finite() && p2.is_finite() {
+                    draw_line_3d(p0, p1, c)
+                    draw_line_3d(p1, p2, c)
+                    draw_line_3d(p2, p0, c)
+                }
             }
             i += 3u64
         }
@@ -1629,6 +1675,12 @@ pub fn draw_model_wires(model: view Model3D, position: math.Vec3, uniform_scale:
 }
 
 pub fn get_model_bounding_box(model: view Model3D) -> math.Aabb {
+    if model.bounds.min.is_finite() && model.bounds.max.is_finite() &&
+       model.bounds.min.x <= model.bounds.max.x &&
+       model.bounds.min.y <= model.bounds.max.y &&
+       model.bounds.min.z <= model.bounds.max.z {
+        return model.bounds
+    }
     if model.parts.len() == 0u64 {
         return math.Aabb.new(math.Vec3.ZERO, math.Vec3.ZERO)
     }
@@ -1639,6 +1691,7 @@ pub fn get_model_bounding_box(model: view Model3D) -> math.Aabb {
         let part = model.parts[pi]
         for vi in 0..part.mesh.vertices.len() {
             let p = part.transform.transform_point3(part.mesh.vertices[vi].pos)
+            if !p.is_finite() { continue }
             if !has_pt {
                 mn = p
                 mx = p
@@ -1649,7 +1702,7 @@ pub fn get_model_bounding_box(model: view Model3D) -> math.Aabb {
             }
         }
     }
-    math.Aabb.new(mn, mx)
+    if has_pt { math.Aabb.new(mn, mx) } else { math.Aabb.new(math.Vec3.ZERO, math.Vec3.ZERO) }
 }
 
 pub fn unload_model(model: view Model3D) needs { fletch_2d.Draw } {
@@ -1757,38 +1810,10 @@ priv fn parse_glb_skin_weights(
     .Some(SkinWeights { joints, weights })
 }
 
-/// Pure-CPU binary glTF 2.0 parser extracting meshes, `JOINTS_0`/`WEIGHTS_0`, `skins`, hierarchy, and `animations`.
+/// Pure-CPU binary glTF 2.0 parser extracting meshes, `JOINTS_0`/`WEIGHTS_0`, all `skins`, scene hierarchy, and `animations`.
 pub fn parse_glb_animated_bytes(bytes: [u8]) -> ParsedAnimatedGlb fails { ModelError } {
-    if bytes.len() < 20u64 { fail ModelError.InvalidGlb }
-    let magic = read_glb_u32_le(bytes, 0u64) ?? 0u32
-    let version = read_glb_u32_le(bytes, 4u64) ?? 0u32
-    let total_len = (read_glb_u32_le(bytes, 8u64) ?? 0u32).to_u64()
-    if magic != 0x46546C67u32 || version != 2u32 || total_len < 20u64 || total_len > bytes.len() {
-        fail ModelError.InvalidGlb
-    }
-    let json_len = (read_glb_u32_le(bytes, 12u64) ?? 0u32).to_u64()
-    let json_type = read_glb_u32_le(bytes, 16u64) ?? 0u32
-    if json_type != 0x4E4F534Au32 || json_len == 0u64 || json_len > total_len - 20u64 {
-        fail ModelError.InvalidGlb
-    }
-    let json_bytes = bytes[20u64..(20u64 + json_len)]
-    let bin_start = 20u64 + json_len
-    let bin_end = bin_start
-    if bin_start + 8u64 <= total_len {
-        let blen = (read_glb_u32_le(bytes, bin_start) ?? 0u32).to_u64()
-        let btype = read_glb_u32_le(bytes, bin_start + 4u64) ?? 0u32
-        if btype == 0x004E4942u32 && blen <= total_len - (bin_start + 8u64) {
-            bin_start = bin_start + 8u64
-            bin_end = bin_start + blen
-        }
-    }
+    let (root, bin_start, bin_end) = parse_glb_header_and_root(bytes)?
     let bin = bytes[bin_start..bin_end]
-    let root = try {
-        std.json.Value.parse_bytes(json_bytes)?
-    } catch {
-        std.json.Bad { .. } => fail ModelError.InvalidJson,
-    }
-    if !root.is_object() { fail ModelError.InvalidJson }
 
     let (bvs, decoded_bufs) = parse_glb_buffer_views(root, bin)?
 
@@ -1836,7 +1861,7 @@ pub fn parse_glb_animated_bytes(bytes: [u8]) -> ParsedAnimatedGlb fails { ModelE
                 if nv.get_view("children") is .Some(ch_v) && ch_v.is_array() {
                     for ci in 0..ch_v.len() {
                         if ch_v.at_view(ci) is .Some(cv) {
-                            if cv.as_u64() is .Some(child_i) && child_i < nc && child_i != i {
+                            if cv.as_u64() is .Some(child_i) && child_i < nc && child_i != i && nodes_out[child_i].parent < 0 {
                                 nodes_out[child_i].parent = i.to_i32()
                             }
                         }
@@ -1846,46 +1871,59 @@ pub fn parse_glb_animated_bytes(bytes: [u8]) -> ParsedAnimatedGlb fails { ModelE
         }
     }
 
-    let skeleton: Option<Skeleton> = .None
+    let skins: Vec<Skeleton> = []
     if root.get_view("skins") is .Some(skins_v) && skins_v.is_array() && skins_v.len() > 0u64 {
-        if skins_v.at_view(0u64) is .Some(skin0) && skin0.is_object() {
-            let joint_nodes: Vec<u32> = []
-            if skin0.get_view("joints") is .Some(jv) && jv.is_array() {
-                for ji in 0..jv.len() {
-                    let .Some(entry) = jv.at_view(ji) else { fail ModelError.InvalidGlb }
-                    let .Some(ni) = entry.as_u64() else { fail ModelError.InvalidGlb }
-                    if ni >= nodes_out.len() { fail ModelError.OutOfBounds }
-                    joint_nodes.push(ni.to_u32())
+        let skin_lim = std.num.min(skins_v.len(), 64u64)
+        for ski in 0..skin_lim {
+            if skins_v.at_view(ski) is .Some(skin_obj) && skin_obj.is_object() {
+                let joint_nodes: Vec<u32> = []
+                if skin_obj.get_view("joints") is .Some(jv) && jv.is_array() {
+                    for ji in 0..jv.len() {
+                        let .Some(entry) = jv.at_view(ji) else { fail ModelError.InvalidGlb }
+                        let .Some(ni) = entry.as_u64() else { fail ModelError.InvalidGlb }
+                        if ni >= nodes_out.len() { fail ModelError.OutOfBounds }
+                        joint_nodes.push(ni.to_u32())
+                    }
                 }
-            }
-            let ibms: Vec<math.Mat4> = []
-            if skin0.get_view("inverseBindMatrices") is .Some(iv) {
-                if iv.as_u64() is .Some(ai) && ai < accs.len() {
-                    let iacc = accs[ai]
-                    if iacc.components == 16u64 && iacc.view_idx < bvs.len() {
-                        let ibv = bvs[iacc.view_idx]
-                        let isrc = bv_bytes(ibv, bin, decoded_bufs)
-                        let lim = std.num.min(iacc.count, joint_nodes.len())
-                        for ji in 0..lim {
-                            let c: [f32; 16] = [0.0f32; 16]
-                            for k in 0..16u64 {
-                                c[k] = read_acc_f32(isrc, ibv, iacc, ji, k)?
+                let ibms: Vec<math.Mat4> = []
+                if skin_obj.get_view("inverseBindMatrices") is .Some(iv) {
+                    if iv.as_u64() is .Some(ai) && ai < accs.len() {
+                        let iacc = accs[ai]
+                        if iacc.components == 16u64 && iacc.view_idx < bvs.len() {
+                            let ibv = bvs[iacc.view_idx]
+                            let isrc = bv_bytes(ibv, bin, decoded_bufs)
+                            let lim = std.num.min(iacc.count, joint_nodes.len())
+                            for ji in 0..lim {
+                                let c: [f32; 16] = [0.0f32; 16]
+                                for k in 0..16u64 {
+                                    c[k] = read_acc_f32(isrc, ibv, iacc, ji, k)?
+                                }
+                                ibms.push(math.Mat4.from_cols(
+                                    math.Vec4.new(c[0], c[1], c[2], c[3]),
+                                    math.Vec4.new(c[4], c[5], c[6], c[7]),
+                                    math.Vec4.new(c[8], c[9], c[10], c[11]),
+                                    math.Vec4.new(c[12], c[13], c[14], c[15]),
+                                ))
                             }
-                            ibms.push(math.Mat4.from_cols(
-                                math.Vec4.new(c[0], c[1], c[2], c[3]),
-                                math.Vec4.new(c[4], c[5], c[6], c[7]),
-                                math.Vec4.new(c[8], c[9], c[10], c[11]),
-                                math.Vec4.new(c[12], c[13], c[14], c[15]),
-                            ))
                         }
                     }
                 }
-            }
-            while ibms.len() < joint_nodes.len() { ibms.push(math.Mat4.IDENTITY) }
-            if joint_nodes.len() > 0u64 {
-                skeleton = .Some(Skeleton { nodes: nodes_out.clone(), joint_nodes, inverse_bind_matrices: ibms })
+                while ibms.len() < joint_nodes.len() { ibms.push(math.Mat4.IDENTITY) }
+                let snodes = if ski + 1u64 == skin_lim {
+                    nodes_out.clone()
+                } else {
+                    nodes_out.clone()
+                }
+                skins.push(Skeleton { nodes: snodes, joint_nodes, inverse_bind_matrices: ibms })
+            } else {
+                skins.push(Skeleton { nodes: [], joint_nodes: [], inverse_bind_matrices: [] })
             }
         }
+    }
+    let skeleton: Option<Skeleton> = if skins.len() > 0u64 && skins[0u64].joint_nodes.len() > 0u64 {
+        .Some(clone_skeleton(skins[0u64]))
+    } else {
+        .None
     }
 
     let clips: Vec<AnimationClip> = []
@@ -1918,8 +1956,14 @@ pub fn parse_glb_animated_bytes(bytes: [u8]) -> ParsedAnimatedGlb fails { ModelE
                                 _ => continue,
                             }
                             let interp_str = match sv.get_view("interpolation") { .Some(iv) => iv.as_str() ?? "LINEAR", .None => "LINEAR" }
-                            if interp_str == "CUBICSPLINE" { continue }
-                            let interp: AnimInterp = if interp_str == "STEP" { .Step } else { .Linear }
+                            let interp: AnimInterp = if interp_str == "STEP" {
+                                .Step
+                            } else if interp_str == "CUBICSPLINE" {
+                                .CubicSpline
+                            } else {
+                                .Linear
+                            }
+                            let is_cubic = interp is .CubicSpline
                             let .Some(in_v) = sv.get_view("input") else { continue }
                             let .Some(out_v) = sv.get_view("output") else { continue }
                             let .Some(in_ai) = in_v.as_u64() else { continue }
@@ -1934,24 +1978,28 @@ pub fn parse_glb_animated_bytes(bytes: [u8]) -> ParsedAnimatedGlb fails { ModelE
                             let out_src = bv_bytes(out_bv, bin, decoded_bufs)
                             let kcount = match path {
                                 .Weights => in_acc.count,
-                                _ => std.num.min(in_acc.count, out_acc.count),
+                                _ => if is_cubic { std.num.min(in_acc.count, out_acc.count / 3u64) } else { std.num.min(in_acc.count, out_acc.count) },
                             }
                             if kcount == 0u64 || kcount > 16384u64 { continue }
-                            let sample_cost = match path { .Weights => out_acc.count, _ => kcount }
-                            if anim_samples_used > MAX_GLB_ANIM_SAMPLES || sample_cost > MAX_GLB_ANIM_SAMPLES - anim_samples_used {
+                            let out_count = match path {
+                                .Weights => out_acc.count,
+                                _ => if is_cubic { kcount * 3u64 } else { kcount },
+                            }
+                            if anim_samples_used > MAX_GLB_ANIM_SAMPLES || out_count > MAX_GLB_ANIM_SAMPLES - anim_samples_used {
                                 fail ModelError.OutOfBounds
                             }
-                            anim_samples_used = anim_samples_used + sample_cost
+                            anim_samples_used = anim_samples_used + out_count
                             let times: Vec<f32> = Vec.with_capacity(kcount)
                             let vec_values: Vec<math.Vec3> = []
                             let quat_values: Vec<math.Quat> = []
                             let scalar_values: Vec<f32> = []
                             match path {
                                 .Weights => {
-                                    if out_acc.components != 1u64 || out_acc.count == 0u64 || out_acc.count % kcount != 0u64 {
+                                    let divisor = if is_cubic { kcount * 3u64 } else { kcount }
+                                    if out_acc.components != 1u64 || out_acc.count == 0u64 || divisor == 0u64 || out_acc.count % divisor != 0u64 {
                                         fail ModelError.InvalidGlb
                                     }
-                                    let tcount = out_acc.count / kcount
+                                    let tcount = out_acc.count / divisor
                                     if tcount == 0u64 || tcount > 16u64 { continue }
                                     for ki in 0..kcount {
                                         let kt = read_acc_f32(in_src, in_bv, in_acc, ki, 0u64)?
@@ -1967,23 +2015,32 @@ pub fn parse_glb_animated_bytes(bytes: [u8]) -> ParsedAnimatedGlb fails { ModelE
                                         let kt = read_acc_f32(in_src, in_bv, in_acc, ki, 0u64)?
                                         times.push(kt)
                                         if kt > duration { duration = kt }
+                                    }
+                                    let vcount_out = if is_cubic { kcount * 3u64 } else { kcount }
+                                    for vi_o in 0..vcount_out {
                                         match path {
                                             .Translation | .Scale => {
                                                 if out_acc.components != 3u64 { fail ModelError.InvalidGlb }
                                                 vec_values.push(math.Vec3.new(
-                                                    read_acc_f32(out_src, out_bv, out_acc, ki, 0u64)?,
-                                                    read_acc_f32(out_src, out_bv, out_acc, ki, 1u64)?,
-                                                    read_acc_f32(out_src, out_bv, out_acc, ki, 2u64)?,
+                                                    read_acc_f32(out_src, out_bv, out_acc, vi_o, 0u64)?,
+                                                    read_acc_f32(out_src, out_bv, out_acc, vi_o, 1u64)?,
+                                                    read_acc_f32(out_src, out_bv, out_acc, vi_o, 2u64)?,
                                                 ))
                                             }
                                             .Rotation => {
                                                 if out_acc.components != 4u64 { fail ModelError.InvalidGlb }
-                                                quat_values.push(math.Quat.from_xyzw(
-                                                    read_acc_f32(out_src, out_bv, out_acc, ki, 0u64)?,
-                                                    read_acc_f32(out_src, out_bv, out_acc, ki, 1u64)?,
-                                                    read_acc_f32(out_src, out_bv, out_acc, ki, 2u64)?,
-                                                    read_acc_f32(out_src, out_bv, out_acc, ki, 3u64)?,
-                                                ).normalize_or_identity())
+                                                let q_raw = math.Quat.from_xyzw(
+                                                    read_acc_f32(out_src, out_bv, out_acc, vi_o, 0u64)?,
+                                                    read_acc_f32(out_src, out_bv, out_acc, vi_o, 1u64)?,
+                                                    read_acc_f32(out_src, out_bv, out_acc, vi_o, 2u64)?,
+                                                    read_acc_f32(out_src, out_bv, out_acc, vi_o, 3u64)?,
+                                                )
+                                                let q = if is_cubic && (vi_o % 3u64) != 1u64 {
+                                                    q_raw
+                                                } else {
+                                                    q_raw.normalize_or_identity()
+                                                }
+                                                quat_values.push(q)
                                             }
                                             .Weights => {}
                                         }
@@ -2018,25 +2075,70 @@ pub fn parse_glb_animated_bytes(bytes: [u8]) -> ParsedAnimatedGlb fails { ModelE
                 }
             }
         }
+        // Respect scenes[default_scene].nodes when present; fall back to all nodes when absent or empty.
+        let reachable: Vec<bool> = Vec.filled(ncount, false)
+        let scene_seeded = false
+        if root.get_view("scenes") is .Some(sc_v) && sc_v.is_array() && sc_v.len() > 0u64 {
+            let si = json_u64_or(root, "scene", 0u64)
+            let use_si = if si < sc_v.len() { si } else { 0u64 }
+            if sc_v.at_view(use_si) is .Some(scene_obj) {
+                if scene_obj.get_view("nodes") is .Some(sn_v) && sn_v.is_array() {
+                    let r_stack: Vec<u64> = []
+                    for k in 0..sn_v.len() {
+                        if sn_v.at_view(k) is .Some(nv_s) {
+                            if nv_s.as_u64() is .Some(ri) && ri < ncount && !reachable[ri] {
+                                reachable[ri] = true
+                                r_stack.push(ri)
+                                scene_seeded = true
+                            }
+                        }
+                    }
+                    while r_stack.len() > 0u64 {
+                        let cur_r = r_stack.try_pop() ?? 0u64
+                        if nodes_v.at_view(cur_r) is .Some(rnv) && rnv.get_view("children") is .Some(ch_v) && ch_v.is_array() {
+                            for ci in 0..ch_v.len() {
+                                if ch_v.at_view(ci) is .Some(cv) {
+                                    if cv.as_u64() is .Some(child_i) && child_i < ncount && !reachable[child_i] {
+                                        reachable[child_i] = true
+                                        r_stack.push(child_i)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !scene_seeded {
+            for ri in 0..ncount { reachable[ri] = true }
+        }
         let total_verts: u64 = 0u64
         let morph_deltas_used: u64 = 0u64
         for ni in 0..ncount {
             if parts.len() >= MAX_GLB_PARTS { break }
+            if !reachable[ni] { continue }
             if nodes_v.at_view(ni) is .Some(nv) && nv.is_object() {
                 if nv.get_view("mesh") is .Some(mv) {
                     if mv.as_u64() is .Some(mi) && mi < meshes_v.len() {
                         if meshes_v.at_view(mi) is .Some(mesh_obj) && mesh_obj.get_view("primitives") is .Some(prims_v) && prims_v.is_array() {
+                            let node_skin_opt: Option<i32> = match nv.get_view("skin") {
+                                .Some(skv) => match skv.as_u64() {
+                                    .Some(ski) => if ski < skins.len() { .Some(ski.to_i32()) } else { .None },
+                                    .None => .None,
+                                },
+                                .None => .None,
+                            }
                             let chain: Vec<u64> = []
                             let seen_chain: Vec<bool> = Vec.filled(ncount, false)
                             let cur_n: i32 = ni.to_i32()
-                            let step: u32 = 0u32
-                            while cur_n >= 0 && cur_n.to_u64() < ncount && step < 32u32 {
+                            let step: u64 = 0u64
+                            while cur_n >= 0 && cur_n.to_u64() < ncount && step < ncount {
                                 let cu = cur_n.to_u64()
                                 if seen_chain[cu] { break }
                                 seen_chain[cu] = true
                                 chain.push(cu)
                                 cur_n = parent_of[cu]
-                                step += 1u32
+                                step += 1u64
                             }
                             let world_m = math.Mat4.IDENTITY
                             while chain.len() > 0u64 {
@@ -2050,6 +2152,10 @@ pub fn parse_glb_animated_bytes(bytes: [u8]) -> ParsedAnimatedGlb fails { ModelE
                                 if prims_v.at_view(pi) is .Some(prim_obj) && prim_obj.is_object() {
                                     let p = parse_glb_primitive(prim_obj, bin, decoded_bufs, bvs, accs, mats, mut total_verts, mut morph_deltas_used)?
                                     let skin = parse_glb_skin_weights(prim_obj, bin, decoded_bufs, bvs, accs, p.mesh.vertices.len())?
+                                    let eff_skin_idx: i32 = match node_skin_opt {
+                                        .Some(si_v) => si_v,
+                                        .None => if skin is .Some(_) && skins.len() > 0u64 { 0 } else { -1 },
+                                    }
                                     let mw = parse_mesh_weights(mesh_obj, p.morph_targets.len())
                                     parts.push(ParsedAnimatedGlbPart {
                                         base_mesh: move p.mesh,
@@ -2067,6 +2173,7 @@ pub fn parse_glb_animated_bytes(bytes: [u8]) -> ParsedAnimatedGlb fails { ModelE
                                         material_ext: p.mat.material_ext,
                                         transform: world_m,
                                         node_index: ni.to_i32(),
+                                        skin_index: eff_skin_idx,
                                     })
                                 }
                             }
@@ -2087,6 +2194,7 @@ pub fn parse_glb_animated_bytes(bytes: [u8]) -> ParsedAnimatedGlb fails { ModelE
                     if prims_v.at_view(pi) is .Some(prim_obj) && prim_obj.is_object() {
                         let p = parse_glb_primitive(prim_obj, bin, decoded_bufs, bvs, accs, mats, mut total_verts, mut morph_deltas_used)?
                         let skin = parse_glb_skin_weights(prim_obj, bin, decoded_bufs, bvs, accs, p.mesh.vertices.len())?
+                        let eff_skin_idx: i32 = if skin is .Some(_) && skins.len() > 0u64 { 0 } else { -1 }
                         let mw = parse_mesh_weights(mesh_obj, p.morph_targets.len())
                         parts.push(ParsedAnimatedGlbPart {
                             base_mesh: move p.mesh,
@@ -2104,6 +2212,7 @@ pub fn parse_glb_animated_bytes(bytes: [u8]) -> ParsedAnimatedGlb fails { ModelE
                             material_ext: p.mat.material_ext,
                             transform: math.Mat4.IDENTITY,
                             node_index: -1,
+                            skin_index: eff_skin_idx,
                         })
                     }
                 }
@@ -2111,40 +2220,32 @@ pub fn parse_glb_animated_bytes(bytes: [u8]) -> ParsedAnimatedGlb fails { ModelE
         }
     }
     if parts.len() == 0u64 { fail ModelError.InvalidGlb }
-    ParsedAnimatedGlb { parts, skeleton, clips, images }
+    ParsedAnimatedGlb { parts, skeleton, skins, clips, images }
 }
 
 /// Loads an animated binary glTF 2.0 (`.glb`) asset and uploads embedded textures through `Draw`
-/// (albedo and emissive as `.Srgb`, normal and metallic-roughness data maps as `.Linear`).
+/// (albedo and emissive as `.Srgb`, normal and metallic-roughness data maps as `.Linear`;
+/// images referenced in both color spaces are uploaded once per view so neither overwrites the other).
 pub fn load_animated_glb_bytes(bytes: [u8]) -> AnimatedModel3D needs { fletch_2d.Draw } fails { ModelError } {
     let parsed = parse_glb_animated_bytes(bytes)?
-    let img_srgb: Vec<bool> = Vec.filled(parsed.images.len(), false)
+    let need_srgb: Vec<bool> = Vec.filled(parsed.images.len(), false)
+    let need_linear: Vec<bool> = Vec.filled(parsed.images.len(), false)
     for i in 0..parsed.parts.len() {
         let p = parsed.parts[i]
-        if p.image_index is .Some(idx) && idx < img_srgb.len() { img_srgb[idx] = true }
-        if p.emissive_image_index is .Some(idx) && idx < img_srgb.len() { img_srgb[idx] = true }
+        if p.image_index is .Some(idx) && idx < need_srgb.len() { need_srgb[idx] = true }
+        if p.emissive_image_index is .Some(idx) && idx < need_srgb.len() { need_srgb[idx] = true }
+        if p.normal_image_index is .Some(idx) && idx < need_linear.len() { need_linear[idx] = true }
+        if p.mr_image_index is .Some(idx) && idx < need_linear.len() { need_linear[idx] = true }
     }
-    for i in 0..parsed.parts.len() {
-        let p = parsed.parts[i]
-        if p.normal_image_index is .Some(idx) && idx < img_srgb.len() { img_srgb[idx] = false }
-        if p.mr_image_index is .Some(idx) && idx < img_srgb.len() { img_srgb[idx] = false }
-    }
-    let owned_textures: Vec<fletch_core.TextureId> = Vec.with_capacity(parsed.images.len())
-    for i in 0..parsed.images.len() {
-        if img_srgb[i] {
-            owned_textures.push(fletch_2d.load_texture_srgb(parsed.images[i]))
-        } else {
-            owned_textures.push(fletch_2d.load_texture_from_image(parsed.images[i]))
-        }
-    }
+    let (srgb_map, linear_map, owned_textures) = upload_glb_image_pairs(parsed.images, need_srgb, need_linear)
     let parts: Vec<SkinnedPart> = Vec.with_capacity(parsed.parts.len())
     for i in 0..parsed.parts.len() {
         let p = parsed.parts[i]
-        let tex = lookup_owned_tex(p.image_index, owned_textures)
+        let tex = lookup_owned_tex(p.image_index, srgb_map)
         let pbr_maps = PbrMaterialMaps {
-            normal_map: lookup_owned_tex(p.normal_image_index, owned_textures),
-            metallic_roughness_map: lookup_owned_tex(p.mr_image_index, owned_textures),
-            emissive_map: lookup_owned_tex(p.emissive_image_index, owned_textures),
+            normal_map: lookup_owned_tex(p.normal_image_index, linear_map),
+            metallic_roughness_map: lookup_owned_tex(p.mr_image_index, linear_map),
+            emissive_map: lookup_owned_tex(p.emissive_image_index, srgb_map),
             normal_scale: p.normal_scale,
             occlusion_strength: p.occlusion_strength,
             use_mr_ao: p.use_mr_ao,
@@ -2160,7 +2261,8 @@ pub fn load_animated_glb_bytes(bytes: [u8]) -> AnimatedModel3D needs { fletch_2d
             texture: tex,
             transform: p.transform,
             node_index: p.node_index,
+            skin_index: p.skin_index,
         })
     }
-    AnimatedModel3D { parts, skeleton: parsed.skeleton, clips: parsed.clips, owned_textures }
+    AnimatedModel3D { parts, skeleton: parsed.skeleton, skins: parsed.skins, clips: parsed.clips, owned_textures }
 }

@@ -378,18 +378,6 @@ priv fn halfedge_less(a: HalfEdgeRec, b: HalfEdgeRec) -> bool {
 }
 
 // Guaranteed O(n log n) zero-alloc heapsorts (L14).
-priv fn sift_down_u64(mut arr: [u64], start: u64, end: u64) {
-    let root = start
-    while true {
-        let child = root * 2u64 + 1u64
-        if child >= end { break }
-        let swap_i = if child + 1u64 < end && arr[child + 1u64] > arr[child] { child + 1u64 } else { child }
-        if arr[root] >= arr[swap_i] { break }
-        let tmp = arr[root]; arr[root] = arr[swap_i]; arr[swap_i] = tmp
-        root = swap_i
-    }
-}
-
 priv fn heapsort_u32(mut arr: [u32]) {
     let n = arr.len()
     if n < 2u64 { return }
@@ -1079,6 +1067,15 @@ pub fn simplify_mesh_3d(mesh: view Mesh3D, target_tris: u32, max_error: f32) -> 
         ei = ei + 1u64
     }
 
+    // Per-original-vertex attribute scratch updated during QEM collapses so UVs and colors follow opt_pos.
+    let work_uv: Vec<math.Vec2> = Vec.with_capacity(v_len)
+    let work_col: Vec<fletch_core.Rgba> = Vec.with_capacity(v_len)
+    for vi in 0..v_len {
+        let sv = sanitize_vertex(mesh.vertices[vi])
+        work_uv.push(sv.uv)
+        work_col.push(sv.color)
+    }
+
     let check_err = std.f32.is_finite(max_error) && max_error >= 0.0f32
     let max_err64 = max_error.to_f64()
     let max_pushes = tri_count * 16u64 + 2048u64
@@ -1111,6 +1108,68 @@ pub fn simplify_mesh_3d(mesh: view Mesh3D, target_tris: u32, max_error: f32) -> 
 
         let sum_q = pos_q[ua.to_u64()].add(pos_q[ub.to_u64()])
         if !sum_q.is_finite() { continue }
+
+        // Interpolate UV/color along edge (ua, ub) -> opt_pos before mutating topology.
+        let pa_pos = pos_coords[ua.to_u64()]
+        let pb_pos = pos_coords[ub.to_u64()]
+        let ab = pb_pos.sub(pa_pos)
+        let ab_l2 = ab.length_sq()
+        let col_t = if std.f32.is_finite(ab_l2) && ab_l2 > 1e-12f32 {
+            std.f32.clamp(e.opt_pos.sub(pa_pos).dot(ab) / ab_l2, 0.0f32, 1.0f32)
+        } else {
+            0.5f32
+        }
+        let inv_t = 1.0f32 - col_t
+        let done_v: [u32; 16] = [0xFFFFFFFFu32; 16]
+        let done_n = 0u64
+        let c_attr = pos_head[ub.to_u64()]
+        let steps_attr = 0u64
+        while c_attr >= 0 && steps_attr < max_steps {
+            let cu_a = c_attr.to_u64()
+            let nxt_a = corner_next[cu_a]
+            let ta = cu_a / 3u64
+            if ta < tri_alive.len() && tri_alive[ta] {
+                let ba = ta * 3u64
+                let p0 = tri_pos[ba]; let p1 = tri_pos[ba + 1u64]; let p2 = tri_pos[ba + 2u64]
+                if p0 == ua || p1 == ua || p2 == ua {
+                    let oa = if p0 == ua { tri_orig[ba] } else if p1 == ua { tri_orig[ba + 1u64] } else { tri_orig[ba + 2u64] }
+                    let ob = if p0 == ub { tri_orig[ba] } else if p1 == ub { tri_orig[ba + 1u64] } else { tri_orig[ba + 2u64] }
+                    let seen_pair = for di in 0..done_n {
+                        if di < 16u64 && (done_v[di] == oa || done_v[di] == ob) { break true }
+                    } else {
+                        false
+                    }
+                    if !seen_pair && oa.to_u64() < v_len && ob.to_u64() < v_len {
+                        let oau = oa.to_u64()
+                        let obu = ob.to_u64()
+                        let uva = work_uv[oau]
+                        let uvb = work_uv[obu]
+                        let uv_m = math.Vec2.new(uva.x * inv_t + uvb.x * col_t, uva.y * inv_t + uvb.y * col_t)
+                        let ca = work_col[oau]
+                        let cb = work_col[obu]
+                        let col_m = fletch_core.Rgba.new(
+                            std.f32.clamp(ca.r.to_f32() * inv_t + cb.r.to_f32() * col_t + 0.5f32, 0.0f32, 255.0f32).to_u8(),
+                            std.f32.clamp(ca.g.to_f32() * inv_t + cb.g.to_f32() * col_t + 0.5f32, 0.0f32, 255.0f32).to_u8(),
+                            std.f32.clamp(ca.b.to_f32() * inv_t + cb.b.to_f32() * col_t + 0.5f32, 0.0f32, 255.0f32).to_u8(),
+                            std.f32.clamp(ca.a.to_f32() * inv_t + cb.a.to_f32() * col_t + 0.5f32, 0.0f32, 255.0f32).to_u8(),
+                        )
+                        if uv_m.is_finite() {
+                            work_uv[oau] = uv_m
+                            work_uv[obu] = uv_m
+                        }
+                        work_col[oau] = col_m
+                        work_col[obu] = col_m
+                        if done_n + 1u64 < 16u64 {
+                            done_v[done_n] = oa
+                            done_v[done_n + 1u64] = ob
+                            done_n = done_n + 2u64
+                        }
+                    }
+                }
+            }
+            c_attr = nxt_a
+            steps_attr = steps_attr + 1u64
+        }
 
         // Commit collapse: merge ub into ua at opt_pos.
         pos_coords[ua.to_u64()] = e.opt_pos
@@ -1193,9 +1252,11 @@ pub fn simplify_mesh_3d(mesh: view Mesh3D, target_tris: u32, max_error: f32) -> 
             let oi = ids[k]
             if remap[oi] < 0 {
                 let sv = sanitize_vertex(mesh.vertices[oi])
+                let out_uv = if oi < work_uv.len() { work_uv[oi] } else { sv.uv }
+                let out_col = if oi < work_col.len() { work_col[oi] } else { sv.color }
                 let new_vi = out_v.len().to_i32()
                 remap[oi] = new_vi
-                out_v.push(Vertex3D.new(coords[k], sv.normal, sv.uv, sv.color))
+                out_v.push(Vertex3D.new(coords[k], sv.normal, out_uv, out_col))
                 nx_acc.push(0.0); ny_acc.push(0.0); nz_acc.push(0.0)
                 out_orig_n.push(sv.normal)
                 let pu = pids[k].to_u64()
@@ -1381,6 +1442,7 @@ pub fn generate_lod_chain(base: view Mesh3D, ratios: [f32], max_error: f32) -> L
 
     let levels: Vec<LodLevel3D> = Vec.with_capacity(1u64 + clean_r.len())
     let lod0_thr = if clean_r.len() == 0u64 { 0.0f32 } else { 0.30f32 }
+    let prev_thr = lod0_thr
     levels.push(LodLevel3D { mesh: lod0, min_screen_fraction: lod0_thr })
     for i in 0..clean_r.len() {
         let r = clean_r[i]
@@ -1393,7 +1455,14 @@ pub fn generate_lod_chain(base: view Mesh3D, ratios: [f32], max_error: f32) -> L
         let src_ref: view Mesh3D = levels[0u64].mesh
         let sim = simplify_mesh_3d(src_ref, tgt, max_error)
         let is_last = i + 1u64 == clean_r.len()
-        let thr = if is_last { 0.0f32 } else { std.f32.max(0.30f32 * r, 0.02f32) }
+        let thr = if is_last {
+            0.0f32
+        } else {
+            let raw = std.f32.max(0.30f32 * r, 0.001f32)
+            let next_t = std.f32.min(raw, prev_thr * 0.95f32)
+            prev_thr = next_t
+            next_t
+        }
         levels.push(LodLevel3D { mesh: sim, min_screen_fraction: thr })
     }
     LodGroup3D { levels, radius, hysteresis: 0.08f32 }

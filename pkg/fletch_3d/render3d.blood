@@ -187,8 +187,10 @@ pub fn Light3D.spot(
     inner_deg: f32,
     outer_deg: f32,
 ) -> Light3D {
-    let inner_c = std.f32.cos(std.f32.clamp(inner_deg, 1.0f32, 89.0f32) * fletch_core.DEG_TO_RAD)
-    let outer_c = std.f32.cos(std.f32.clamp(outer_deg, inner_deg, 89.5f32) * fletch_core.DEG_TO_RAD)
+    let safe_inner = if std.f32.is_finite(inner_deg) { std.f32.clamp(inner_deg, 1.0f32, 89.0f32) } else { 15.0f32 }
+    let safe_outer = if std.f32.is_finite(outer_deg) { std.f32.clamp(outer_deg, safe_inner, 89.5f32) } else { std.f32.clamp(30.0f32, safe_inner, 89.5f32) }
+    let inner_c = std.f32.cos(safe_inner * fletch_core.DEG_TO_RAD)
+    let outer_c = std.f32.cos(safe_outer * fletch_core.DEG_TO_RAD)
     Light3D {
         kind: .Spot,
         position,
@@ -362,18 +364,22 @@ pub fn ShadowConfig.ortho_for_light(
     bias: f32,
     strength: f32,
 ) -> ShadowConfig {
-    let dir = light_dir.normalize_or_zero()
-    let dist = std.f32.max((z_far - z_near) * 0.5f32, 4.0f32)
-    let eye = target.add(dir.scale(dist))
+    let raw_dir = if light_dir.is_finite() { light_dir.normalize_or_zero() } else { math.Vec3.Y }
+    let dir = if raw_dir.length_sq() > 1e-6f32 { raw_dir } else { math.Vec3.Y }
+    let safe_target = if target.is_finite() { target } else { math.Vec3.ZERO }
+    let safe_near = if std.f32.is_finite(z_near) { std.f32.max(z_near, 0.01f32) } else { 0.1f32 }
+    let safe_far = if std.f32.is_finite(z_far) { std.f32.max(z_far, safe_near + 0.5f32) } else { safe_near + 40.0f32 }
+    let dist = std.f32.max((safe_far - safe_near) * 0.5f32, 4.0f32)
+    let eye = safe_target.add(dir.scale(dist))
     let up = if std.f32.abs(dir.y) > 0.95f32 { math.Vec3.Z } else { math.Vec3.Y }
-    let view = math.Mat4.look_at_rh(eye, target, up)
-    let h = std.f32.max(extent, 1.0f32)
-    let proj = math.Mat4.orthographic_rh_zo(-h, h, -h, h, std.f32.max(z_near, 0.01f32), std.f32.max(z_far, z_near + 0.5f32))
+    let view = math.Mat4.look_at_rh(eye, safe_target, up)
+    let h = if std.f32.is_finite(extent) { std.f32.max(extent, 1.0f32) } else { 10.0f32 }
+    let proj = math.Mat4.orthographic_rh_zo(-h, h, -h, h, safe_near, safe_far)
     ShadowConfig {
         light_vp: proj.mul(view),
         map_size: std.num.clamp(map_size, 32u32, 2048u32),
-        bias: std.f32.clamp(bias, 0.0f32, 0.1f32),
-        strength: std.f32.clamp(strength, 0.0f32, 1.0f32),
+        bias: if std.f32.is_finite(bias) { std.f32.clamp(bias, 0.0f32, 0.1f32) } else { 0.004f32 },
+        strength: if std.f32.is_finite(strength) { std.f32.clamp(strength, 0.0f32, 1.0f32) } else { 0.65f32 },
         enabled: true,
     }
 }
@@ -489,7 +495,8 @@ pub fn eval_sky_rgb_hdr(sky: Skybox3D, dir: math.Vec3) -> (f32, f32, f32) {
     (std.f32.clamp(r, 0.0f32, 65504.0f32), std.f32.clamp(g, 0.0f32, 65504.0f32), std.f32.clamp(b, 0.0f32, 65504.0f32))
 }
 
-/// Trig-free deterministic sky RGB evaluation matching GPU shaders exactly.
+/// Clamped linear sky RGB evaluation (`[0, 1]`). Delegates to `eval_sky_rgb_hdr` and uses
+/// deterministic trig (`sin`/`cos`/`sqrt`) when `star_density > 0` or `aurora_strength > 0`.
 pub fn eval_sky_rgb(sky: Skybox3D, dir: math.Vec3) -> (f32, f32, f32) {
     let rgb = eval_sky_rgb_hdr(sky, dir)
     (std.f32.clamp(rgb.0, 0.0f32, 1.0f32), std.f32.clamp(rgb.1, 0.0f32, 1.0f32), std.f32.clamp(rgb.2, 0.0f32, 1.0f32))
@@ -1194,6 +1201,8 @@ priv fn smith_schlick_ggx(ndv: f32, ndl: f32, k: f32) -> f32 {
 
 /// Evaluates Cook-Torrance GGX + clearcoat + wrap-SSS clay shading for one light vector.
 /// Matches the GPU shader math identically across Software, Metal, Vulkan, D3D11, WebGPU, and WebGL2.
+/// Uses pi-normalized diffuse irradiance (`kd * base_rgb * ndl`, matching Three.js/Unity) so
+/// unit-intensity lights match the cross-backend shader suite; do not divide diffuse by `PI` here.
 /// Expects linear `base_rgb` and `light_rgb`; decodes sRGB `ext.sss_color` internally.
 pub fn eval_pbr_ggx_light(
     nn: math.Vec3,
@@ -1319,9 +1328,9 @@ pub fn eval_pbr_ggx_fog_batch(
     let em_r = fletch_2d.srgb_to_linear_f32(mat.emissive.r.to_f32() / 255.0f32) * std.f32.max(mat.emissive_strength, 0.0f32)
     let em_g = fletch_2d.srgb_to_linear_f32(mat.emissive.g.to_f32() / 255.0f32) * std.f32.max(mat.emissive_strength, 0.0f32)
     let em_b = fletch_2d.srgb_to_linear_f32(mat.emissive.b.to_f32() / 255.0f32) * std.f32.max(mat.emissive_strength, 0.0f32)
-    let fog_r = fog.color.r.to_f32() / 255.0f32
-    let fog_g = fog.color.g.to_f32() / 255.0f32
-    let fog_b = fog.color.b.to_f32() / 255.0f32
+    let fog_r = fletch_2d.srgb_to_linear_f32(fog.color.r.to_f32() / 255.0f32)
+    let fog_g = fletch_2d.srgb_to_linear_f32(fog.color.g.to_f32() / 255.0f32)
+    let fog_b = fletch_2d.srgb_to_linear_f32(fog.color.b.to_f32() / 255.0f32)
     let fog_mode = fog_mode_code(fog.mode)
     let fog_span = std.f32.max(fog.end - fog.start, 0.0001f32)
     let fog_max_op = std.f32.clamp(fog.max_opacity, 0.0f32, 1.0f32)
@@ -2123,6 +2132,9 @@ pub fn Batcher3D.push_raw_mesh(
     texture: fletch_core.TextureId,
     tint: fletch_core.Rgba,
 ) {
+    if !transform.x_axis.is_finite() || !transform.y_axis.is_finite() || !transform.z_axis.is_finite() || !transform.w_axis.is_finite() {
+        return
+    }
     let v_len = vertices.len()
     let i_len = indices.len()
     if v_len == 0u64 || i_len < 3u64 || i_len % 3u64 != 0u64 { return }
@@ -2134,7 +2146,14 @@ pub fn Batcher3D.push_raw_mesh(
     let base = base_u64.to_u32()
     let has_t = tangents.len() == v_len
     let emit_t = has_t || b.tangents.len() > 0u64
-    let det_sign = if transform.x_axis.truncate().dot(transform.y_axis.truncate().cross(transform.z_axis.truncate())) < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    let c0 = transform.x_axis.truncate()
+    let c1 = transform.y_axis.truncate()
+    let c2 = transform.z_axis.truncate()
+    let cof0 = c1.cross(c2)
+    let cof1 = c2.cross(c0)
+    let cof2 = c0.cross(c1)
+    let det = c0.dot(cof0)
+    let det_sign = if det < 0.0f32 { -1.0f32 } else { 1.0f32 }
     if emit_t {
         while b.tangents.len() < base_u64 {
             b.tangents.push(fallback_tangent_for_normal(b.vertices[b.tangents.len()].normal))
@@ -2143,7 +2162,12 @@ pub fn Batcher3D.push_raw_mesh(
     for i in 0..v_len {
         let v = vertices[i]
         let p = transform.transform_point3(v.pos)
-        let n = transform.transform_vector3(v.normal).normalize_or_zero()
+        let n_raw = cof0.scale(v.normal.x).add(cof1.scale(v.normal.y)).add(cof2.scale(v.normal.z)).scale(det_sign)
+        let n = if n_raw.is_finite() && n_raw.length_sq() > 1e-12f32 {
+            n_raw.normalize_or_zero()
+        } else {
+            transform.transform_vector3(v.normal).normalize_or_zero()
+        }
         b.vertices.push(Vertex3D.new(p, n, v.uv, v.color.tint(tint)))
         if has_t {
             let tm = tangents[i]
@@ -2836,7 +2860,39 @@ pub fn GpuMeshSlotMap.set_skin(mut map: GpuMeshSlotMap, id: fletch_core.GpuMeshI
     true
 }
 
-pub fn GpuMeshSlotMap.slot_has_skin(map: GpuMeshSlotMap, idx: u64) -> bool {
+/// Checked variant of `GpuMeshSlotMap.set_skin` that fails with `SkinPackError.TooManyBones`
+/// if any active weight (`> 0`) references a joint index `>= MAX_BONES` (`64`), or `LengthMismatch`
+/// if `joints`/`weights` lengths do not equal `vertex_count * 4`.
+pub fn GpuMeshSlotMap.set_skin_checked(
+    mut map: GpuMeshSlotMap,
+    id: fletch_core.GpuMeshId,
+    joints: [u8],
+    weights: [f32],
+) -> bool fails { SkinPackError } {
+    if !map.is_valid(id) { return false }
+    let idx = id.id.to_u64()
+    let v_len = match map.slots[idx].mesh {
+        .Some(ref_m) => ref_m.vertices.len(),
+        .None => return false,
+    }
+    if v_len == 0u64 { return false }
+    if joints.len() == 0u64 && weights.len() == 0u64 {
+        return map.set_skin(id, joints, weights)
+    }
+    let need = v_len * 4u64
+    if joints.len() != need || weights.len() != need {
+        fail SkinPackError.LengthMismatch
+    }
+    for k in 0..need {
+        let wk = weights[k]
+        if std.f32.is_finite(wk) && wk > 0.0f32 && joints[k].to_u64() >= MAX_BONES {
+            fail SkinPackError.TooManyBones
+        }
+    }
+    map.set_skin(id, joints, weights)
+}
+
+pub fn GpuMeshSlotMap.slot_has_skin(map: view GpuMeshSlotMap, idx: u64) -> bool {
     if idx >= map.slots.len() || !map.slots[idx].alive { return false }
     let v_len = match map.slots[idx].mesh {
         .Some(ref_m) => ref_m.vertices.len(),
@@ -2846,7 +2902,7 @@ pub fn GpuMeshSlotMap.slot_has_skin(map: GpuMeshSlotMap, idx: u64) -> bool {
     v_len > 0u64 && map.slots[idx].skin_joints.len() == need && map.slots[idx].skin_weights.len() == need
 }
 
-pub fn GpuMeshSlotMap.slot_skin_joint_u8(map: GpuMeshSlotMap, idx: u64, si: u64) -> u8 {
+pub fn GpuMeshSlotMap.slot_skin_joint_u8(map: view GpuMeshSlotMap, idx: u64, si: u64) -> u8 {
     if idx < map.slots.len() && map.slots[idx].alive && si < map.slots[idx].skin_joints.len() {
         map.slots[idx].skin_joints[si]
     } else {
@@ -2854,7 +2910,7 @@ pub fn GpuMeshSlotMap.slot_skin_joint_u8(map: GpuMeshSlotMap, idx: u64, si: u64)
     }
 }
 
-pub fn GpuMeshSlotMap.slot_skin_weight_f32(map: GpuMeshSlotMap, idx: u64, si: u64) -> f32 {
+pub fn GpuMeshSlotMap.slot_skin_weight_f32(map: view GpuMeshSlotMap, idx: u64, si: u64) -> f32 {
     if idx < map.slots.len() && map.slots[idx].alive && si < map.slots[idx].skin_weights.len() {
         map.slots[idx].skin_weights[si]
     } else {
@@ -2866,19 +2922,19 @@ pub fn GpuMeshSlotMap.live_count(map: view GpuMeshSlotMap) -> u64 {
     map.live_count
 }
 
-pub fn GpuMeshSlotMap.slot_count(map: GpuMeshSlotMap) -> u64 {
+pub fn GpuMeshSlotMap.slot_count(map: view GpuMeshSlotMap) -> u64 {
     map.slots.len()
 }
 
-pub fn GpuMeshSlotMap.slot_is_alive(map: GpuMeshSlotMap, idx: u64) -> bool {
+pub fn GpuMeshSlotMap.slot_is_alive(map: view GpuMeshSlotMap, idx: u64) -> bool {
     idx < map.slots.len() && map.slots[idx].alive
 }
 
-pub fn GpuMeshSlotMap.slot_gen(map: GpuMeshSlotMap, idx: u64) -> u32 {
+pub fn GpuMeshSlotMap.slot_gen(map: view GpuMeshSlotMap, idx: u64) -> u32 {
     if idx < map.slots.len() { map.slots[idx].gen } else { 0u32 }
 }
 
-pub fn GpuMeshSlotMap.slot_counts(map: GpuMeshSlotMap, idx: u64) -> (u64, u64) {
+pub fn GpuMeshSlotMap.slot_counts(map: view GpuMeshSlotMap, idx: u64) -> (u64, u64) {
     if idx >= map.slots.len() || !map.slots[idx].alive { return (0u64, 0u64) }
     match map.slots[idx].mesh {
         .Some(ref_m) => (ref_m.vertices.len(), ref_m.indices.len()),
@@ -2886,7 +2942,7 @@ pub fn GpuMeshSlotMap.slot_counts(map: GpuMeshSlotMap, idx: u64) -> (u64, u64) {
     }
 }
 
-pub fn GpuMeshSlotMap.slot_vertex(map: GpuMeshSlotMap, idx: u64, vi: u64) -> Vertex3D {
+pub fn GpuMeshSlotMap.slot_vertex(map: view GpuMeshSlotMap, idx: u64, vi: u64) -> Vertex3D {
     if idx < map.slots.len() && map.slots[idx].alive {
         match map.slots[idx].mesh {
             .Some(ref_m) => {
@@ -2900,7 +2956,7 @@ pub fn GpuMeshSlotMap.slot_vertex(map: GpuMeshSlotMap, idx: u64, vi: u64) -> Ver
     Vertex3D.new(math.Vec3.ZERO, math.Vec3.ZERO, math.Vec2.ZERO, fletch_core.BLANK)
 }
 
-pub fn GpuMeshSlotMap.slot_tangent(map: GpuMeshSlotMap, idx: u64, vi: u64) -> math.Vec4 {
+pub fn GpuMeshSlotMap.slot_tangent(map: view GpuMeshSlotMap, idx: u64, vi: u64) -> math.Vec4 {
     if idx < map.slots.len() && map.slots[idx].alive {
         match map.slots[idx].mesh {
             .Some(ref_m) => {
@@ -2914,7 +2970,7 @@ pub fn GpuMeshSlotMap.slot_tangent(map: GpuMeshSlotMap, idx: u64, vi: u64) -> ma
     math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32)
 }
 
-pub fn GpuMeshSlotMap.slot_has_tangents(map: GpuMeshSlotMap, idx: u64) -> bool {
+pub fn GpuMeshSlotMap.slot_has_tangents(map: view GpuMeshSlotMap, idx: u64) -> bool {
     if idx >= map.slots.len() || !map.slots[idx].alive { return false }
     match map.slots[idx].mesh {
         .Some(ref_m) => ref_m.tangents.len() == ref_m.vertices.len() && ref_m.tangents.len() > 0u64,
@@ -2922,7 +2978,7 @@ pub fn GpuMeshSlotMap.slot_has_tangents(map: GpuMeshSlotMap, idx: u64) -> bool {
     }
 }
 
-pub fn GpuMeshSlotMap.slot_index(map: GpuMeshSlotMap, idx: u64, ki: u64) -> u32 {
+pub fn GpuMeshSlotMap.slot_index(map: view GpuMeshSlotMap, idx: u64, ki: u64) -> u32 {
     if idx < map.slots.len() && map.slots[idx].alive {
         match map.slots[idx].mesh {
             .Some(ref_m) => {
@@ -2937,7 +2993,7 @@ pub fn GpuMeshSlotMap.slot_index(map: GpuMeshSlotMap, idx: u64, ki: u64) -> u32 
 }
 
 pub fn GpuMeshSlotMap.push_to_batch(
-    map: GpuMeshSlotMap,
+    map: view GpuMeshSlotMap,
     id: fletch_core.GpuMeshId,
     mut b: Batcher3D,
     transform: math.Mat4,
@@ -2948,7 +3004,7 @@ pub fn GpuMeshSlotMap.push_to_batch(
     let idx = id.id.to_u64()
     match map.slots[idx].mesh {
         .Some(ref_m) => {
-            b.push_mesh(ref_m, transform, texture, tint)
+            b.push_raw_mesh(ref_m.vertices, ref_m.tangents, ref_m.indices, transform, texture, tint)
         }
         .None => {}
     }
@@ -3594,77 +3650,6 @@ priv fn sample_shadow_pcf3x3(shadow_map: [f32], map_size: u32, cfg: view ShadowC
     1.0f32 - (occ / 9.0f32) * cfg.strength
 }
 
-priv fn rasterize_shadow_tri_depth(
-    mut shadow_map: [f32],
-    map_size: u32,
-    v0: Vertex3D,
-    v1: Vertex3D,
-    v2: Vertex3D,
-    light_vp: math.Mat4,
-) {
-    if !v0.pos.is_finite() || !v1.pos.is_finite() || !v2.pos.is_finite() { return }
-    let empty = ClipVert { clip: math.Vec4.ZERO, uv: math.Vec2.ZERO, r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 }
-    let poly: [ClipVert; 6] = [
-        ClipVert { clip: light_vp.mul_vec4(v0.pos.extend(1.0f32)), uv: math.Vec2.ZERO, r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 },
-        ClipVert { clip: light_vp.mul_vec4(v1.pos.extend(1.0f32)), uv: math.Vec2.ZERO, r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 },
-        ClipVert { clip: light_vp.mul_vec4(v2.pos.extend(1.0f32)), uv: math.Vec2.ZERO, r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 },
-        empty, empty, empty,
-    ]
-    let c1 = clip_poly_plane(poly, 3u64, false)
-    if c1.1 < 3u64 { return }
-    let c2 = clip_poly_plane(c1.0, c1.1, true)
-    if c2.1 < 3u64 { return }
-    let fsz = map_size.to_f32()
-    let sz_u64 = map_size.to_u64()
-    let p0 = project_clip_vert(c2.0[0u64], fsz, fsz)
-    for i in 1u64..(c2.1 - 1u64) {
-        let a = p0
-        let b = project_clip_vert(c2.0[i], fsz, fsz)
-        let c = project_clip_vert(c2.0[i + 1u64], fsz, fsz)
-        let area = edge_2d(a.sx, a.sy, b.sx, b.sy, c.sx, c.sy)
-        if std.f32.abs(area) < 0.000001f32 { continue }
-        if area < 0.0f32 { let tmp = b; b = c; c = tmp; area = -area }
-        let x0 = std.f32.clamp(std.f32.floor(std.f32.min(a.sx, std.f32.min(b.sx, c.sx))), 0.0f32, fsz).to_i32()
-        let x1 = std.f32.clamp(std.f32.ceil(std.f32.max(a.sx, std.f32.max(b.sx, c.sx))), 0.0f32, fsz).to_i32()
-        let y0 = std.f32.clamp(std.f32.floor(std.f32.min(a.sy, std.f32.min(b.sy, c.sy))), 0.0f32, fsz).to_i32()
-        let y1 = std.f32.clamp(std.f32.ceil(std.f32.max(a.sy, std.f32.max(b.sy, c.sy))), 0.0f32, fsz).to_i32()
-        if x0 >= x1 || y0 >= y1 { continue }
-        let inv_area = 1.0f32 / area
-        let tl0 = (c.sy < b.sy) || (c.sy == b.sy && c.sx > b.sx)
-        let tl1 = (a.sy < c.sy) || (a.sy == c.sy && a.sx > c.sx)
-        let tl2 = (b.sy < a.sy) || (b.sy == a.sy && b.sx > a.sx)
-        let y = y0
-        while y < y1 {
-            let py = y.to_f32() + 0.5f32
-            let row = y.to_u64() * sz_u64
-            let x = x0
-            while x < x1 {
-                let px = x.to_f32() + 0.5f32
-                let w0 = edge_2d(b.sx, b.sy, c.sx, c.sy, px, py)
-                let w1 = edge_2d(c.sx, c.sy, a.sx, a.sy, px, py)
-                let w2 = edge_2d(a.sx, a.sy, b.sx, b.sy, px, py)
-                if (w0 > 0.0f32 || (w0 == 0.0f32 && tl0)) &&
-                   (w1 > 0.0f32 || (w1 == 0.0f32 && tl1)) &&
-                   (w2 > 0.0f32 || (w2 == 0.0f32 && tl2)) {
-                    let z = a.sz * (w0 * inv_area) + b.sz * (w1 * inv_area) + c.sz * (w2 * inv_area)
-                    let di = row + x.to_u64()
-                    if z >= 0.0f32 && z <= 1.0f32 && di < shadow_map.len() && z < shadow_map[di] {
-                        shadow_map[di] = z
-                    }
-                }
-                x += 1
-            }
-            y += 1
-        }
-    }
-}
-
-priv fn eval_vogel_sample(i: i32, total: i32, angle: f32) -> (f32, f32) {
-    let r = std.f32.sqrt((i.to_f32() + 0.5f32) / total.to_f32())
-    let theta = i.to_f32() * 2.39996323f32 + angle
-    (std.f32.cos(theta) * r, std.f32.sin(theta) * r)
-}
-
 priv fn sample_shadow_csm_pcss(
     shadow_map: [f32],
     atlas_w: u32,
@@ -3712,15 +3697,33 @@ priv fn sample_shadow_csm_pcss(
         let angle = (std.f32.sin(wpos.x * 12.9898f32 + wpos.z * 78.233f32) * 43758.5453f32)
         let frac = angle - std.f32.floor(angle)
         let rot = frac * std.f32.TAU
+        let (rot_s, rot_c) = std.f32.sin_cos(rot)
+        let vogel8_xy: [f32; 16] = [
+            0.250000000f32, 0.000000000f32,
+            -0.319290090f32, 0.292495877f32,
+            0.048872466f32, -0.556876541f32,
+            0.402444478f32, 0.524917557f32,
+            -0.738535114f32, -0.130636464f32,
+            0.699604933f32, -0.445031390f32,
+            -0.234004160f32, 0.870483804f32,
+            -0.446271306f32, -0.859268248f32,
+        ]
+        let vogel8_r: [f32; 8] = [
+            0.250000000f32, 0.433012702f32, 0.559016994f32, 0.661437828f32,
+            0.750000000f32, 0.829156198f32, 0.901387819f32, 0.968245837f32,
+        ]
         let search_r = csm.pcss_radius / ah_f
         let blocker_sum: f32 = 0.0f32
         let blocker_cnt: f32 = 0.0f32
-        for bi in 0..8 {
-            let off = eval_vogel_sample(bi.to_i32(), 8, rot)
-            let off_len = std.f32.sqrt(off.0 * off.0 + off.1 * off.1)
+        for bi in 0..8u64 {
+            let bx = vogel8_xy[bi * 2u64]
+            let by = vogel8_xy[bi * 2u64 + 1u64]
+            let ox = bx * rot_c - by * rot_s
+            let oy = bx * rot_s + by * rot_c
+            let off_len = vogel8_r[bi]
             let sb = slope_bias + off_len * search_r * sh_tan * 1.6f32
-            let su = std.f32.clamp(u_base + off.0 * search_r * (if use_csm { 0.5f32 } else { 1.0f32 }), u_min, u_max)
-            let sv = std.f32.clamp(v_loc + off.1 * search_r, 0.0f32, 1.0f32)
+            let su = std.f32.clamp(u_base + ox * search_r * (if use_csm { 0.5f32 } else { 1.0f32 }), u_min, u_max)
+            let sv = std.f32.clamp(v_loc + oy * search_r, 0.0f32, 1.0f32)
             let sx = std.num.clamp(std.f32.floor(su * aw_f).to_i32(), 0, aw_i - 1).to_u64()
             let sy = std.num.clamp(std.f32.floor(sv * ah_f).to_i32(), 0, ah_i - 1).to_u64()
             let md = shadow_map[sy * aw_u + sx]
@@ -3736,13 +3739,40 @@ priv fn sample_shadow_csm_pcss(
         } else {
             return 1.0f32
         }
+        let vogel16_xy: [f32; 32] = [
+            0.176776695f32, 0.000000000f32,
+            -0.225772188f32, 0.206825818f32,
+            0.034558052f32, -0.393771179f32,
+            0.284571220f32, 0.371172764f32,
+            -0.522223187f32, -0.092373929f32,
+            0.494695392f32, -0.314684714f32,
+            -0.165465928f32, 0.615525001f32,
+            -0.315561467f32, -0.607594405f32,
+            0.684642161f32, 0.250030221f32,
+            -0.712256087f32, 0.294008957f32,
+            0.343354501f32, -0.733728619f32,
+            0.253730238f32, 0.808931991f32,
+            -0.764745891f32, -0.443185879f32,
+            0.897133984f32, -0.197232386f32,
+            -0.547506908f32, 0.778772230f32,
+            -0.126486769f32, -0.976089697f32,
+        ]
+        let vogel16_r: [f32; 16] = [
+            0.176776695f32, 0.306186218f32, 0.395284708f32, 0.467707173f32,
+            0.530330086f32, 0.586301970f32, 0.637377439f32, 0.684653197f32,
+            0.728868987f32, 0.770551750f32, 0.810092587f32, 0.847791248f32,
+            0.883883476f32, 0.918558654f32, 0.951971638f32, 0.984250984f32,
+        ]
         let occ: f32 = 0.0f32
-        for pi in 0..16 {
-            let off = eval_vogel_sample(pi.to_i32(), 16, rot)
-            let off_len = std.f32.sqrt(off.0 * off.0 + off.1 * off.1)
+        for pi in 0..16u64 {
+            let pxv = vogel16_xy[pi * 2u64]
+            let pyv = vogel16_xy[pi * 2u64 + 1u64]
+            let ox = pxv * rot_c - pyv * rot_s
+            let oy = pxv * rot_s + pyv * rot_c
+            let off_len = vogel16_r[pi]
             let sb = slope_bias + off_len * pen * sh_tan * 1.6f32
-            let su = std.f32.clamp(u_base + off.0 * pen * (if use_csm { 0.5f32 } else { 1.0f32 }), u_min, u_max)
-            let sv = std.f32.clamp(v_loc + off.1 * pen, 0.0f32, 1.0f32)
+            let su = std.f32.clamp(u_base + ox * pen * (if use_csm { 0.5f32 } else { 1.0f32 }), u_min, u_max)
+            let sv = std.f32.clamp(v_loc + oy * pen, 0.0f32, 1.0f32)
             let sx = std.num.clamp(std.f32.floor(su * aw_f).to_i32(), 0, aw_i - 1).to_u64()
             let sy = std.num.clamp(std.f32.floor(sv * ah_f).to_i32(), 0, ah_i - 1).to_u64()
             let md = shadow_map[sy * aw_u + sx]
@@ -3781,6 +3811,7 @@ priv fn rasterize_shadow_tri_atlas(
     v2: Vertex3D,
     light_vp: math.Mat4,
 ) {
+    if tile_size == 0u32 || x_offset >= atlas_w || atlas_h == 0u32 { return }
     if !v0.pos.is_finite() || !v1.pos.is_finite() || !v2.pos.is_finite() { return }
     let empty = ClipVert { clip: math.Vec4.ZERO, uv: math.Vec2.ZERO, r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 }
     let poly: [ClipVert; 6] = [
@@ -3794,6 +3825,8 @@ priv fn rasterize_shadow_tri_atlas(
     let c2 = clip_poly_plane(c1.0, c1.1, true)
     if c2.1 < 3u64 { return }
     let fsz = tile_size.to_f32()
+    let max_x_f = std.f32.min(fsz, (atlas_w - x_offset).to_f32())
+    let max_y_f = std.f32.min(fsz, atlas_h.to_f32())
     let aw_u64 = atlas_w.to_u64()
     let p0 = project_clip_vert(c2.0[0u64], fsz, fsz)
     for i in 1u64..(c2.1 - 1u64) {
@@ -3803,10 +3836,10 @@ priv fn rasterize_shadow_tri_atlas(
         let area = edge_2d(a.sx, a.sy, b.sx, b.sy, c.sx, c.sy)
         if std.f32.abs(area) < 0.000001f32 { continue }
         if area < 0.0f32 { let tmp = b; b = c; c = tmp; area = -area }
-        let x0 = std.f32.clamp(std.f32.floor(std.f32.min(a.sx, std.f32.min(b.sx, c.sx))), 0.0f32, fsz).to_i32()
-        let x1 = std.f32.clamp(std.f32.ceil(std.f32.max(a.sx, std.f32.max(b.sx, c.sx))), 0.0f32, fsz).to_i32()
-        let y0 = std.f32.clamp(std.f32.floor(std.f32.min(a.sy, std.f32.min(b.sy, c.sy))), 0.0f32, atlas_h.to_f32()).to_i32()
-        let y1 = std.f32.clamp(std.f32.ceil(std.f32.max(a.sy, std.f32.max(b.sy, c.sy))), 0.0f32, atlas_h.to_f32()).to_i32()
+        let x0 = std.f32.clamp(std.f32.floor(std.f32.min(a.sx, std.f32.min(b.sx, c.sx))), 0.0f32, max_x_f).to_i32()
+        let x1 = std.f32.clamp(std.f32.ceil(std.f32.max(a.sx, std.f32.max(b.sx, c.sx))), 0.0f32, max_x_f).to_i32()
+        let y0 = std.f32.clamp(std.f32.floor(std.f32.min(a.sy, std.f32.min(b.sy, c.sy))), 0.0f32, max_y_f).to_i32()
+        let y1 = std.f32.clamp(std.f32.ceil(std.f32.max(a.sy, std.f32.max(b.sy, c.sy))), 0.0f32, max_y_f).to_i32()
         if x0 >= x1 || y0 >= y1 { continue }
         let inv_area = 1.0f32 / area
         let tl0 = (c.sy < b.sy) || (c.sy == b.sy && c.sx > b.sx)
@@ -5071,7 +5104,15 @@ pub fn draw_skybox(mut fb: fletch_2d.Framebuffer, cam: Camera3D, sky: Skybox3D) 
                 let far_h = inv_vp.mul_vec4(math.Vec4.new(ndc_x, ndc_y, 1.0f32, 1.0f32))
                 if std.f32.abs(far_h.w) > 1e-6f32 {
                     let far_p = math.Vec3.new(far_h.x / far_h.w, far_h.y / far_h.w, far_h.z / far_h.w)
-                    let dir = far_p.sub(cam.position).normalize_or_zero()
+                    let dir = match cam.projection {
+                        .Orthographic => {
+                            let near_h = inv_vp.mul_vec4(math.Vec4.new(ndc_x, ndc_y, 0.0f32, 1.0f32))
+                            if std.f32.abs(near_h.w) <= 1e-6f32 { continue }
+                            let near_p = math.Vec3.new(near_h.x / near_h.w, near_h.y / near_h.w, near_h.z / near_h.w)
+                            far_p.sub(near_p).normalize_or_zero()
+                        }
+                        .Perspective => far_p.sub(cam.position).normalize_or_zero(),
+                    }
                     if fb.hdr {
                         let rgb = eval_sky_rgb_hdr(sky, dir)
                         fb.set_pixel_hdr(x.to_i32(), y.to_i32(), rgb.0, rgb.1, rgb.2, 1.0f32)
