@@ -228,15 +228,18 @@ priv fn step_hot_bench() -> u64 {
 
 pub fn build_nebula_qoa_loop() -> Vec<u8> {
     let sr: u32 = 48000u32
-    let frames: u64 = 10240u64 // 2 QOA frames (~213 ms synthwave bass/lead pulse)
+    let sr_f = sr.to_f32()
+    let frames: u64 = 10240u64 // 2 QOA frames (~213 ms synthwave bass/lead pulse, exact cycles at 5120 & 10240)
     let pcm: Vec<f32> = Vec.with_capacity(frames * 2u64)
+    let ph: f32 = 0.0f32
     for i in 0..frames {
-        let t = i.to_f32() / sr.to_f32()
-        let f_bass = if i < 5120u64 { 110.0f32 } else { 130.81f32 }
-        let bass = 0.16f32 * std.f32.sin(std.f32.TAU * f_bass * t)
-        let arp = 0.09f32 * std.f32.sin(std.f32.TAU * (f_bass * 3.0f32) * t)
+        let f_bass = if i < 5120u64 { 112.5f32 } else { 131.25f32 }
+        let bass = 0.16f32 * std.f32.sin(ph)
+        let arp = 0.09f32 * std.f32.sin(ph * 3.0f32)
         pcm.push(bass + arp * 0.7f32)
         pcm.push(bass + arp * 1.1f32)
+        ph = ph + std.f32.TAU * f_bass / sr_f
+        if ph >= std.f32.TAU { ph = ph - std.f32.TAU }
     }
     fletch_audio.qoa_encode_stereo_f32(sr, pcm)
 }
@@ -251,18 +254,6 @@ pub fn apply_dsp_preset(preset: DspPreset) needs { fletch_audio.Audio } {
         .Delay => {
             fletch_audio.set_master_effect(0u32, fletch_audio.AudioEffect.Delay { delay_ms: 100.0f32, feedback: 0.35f32, mix: 0.32f32 })
         }
-    }
-}
-
-priv fn mat3_from_openpbr(spec: materials.MatSpec, fallback: fletch_core.Rgba, emissive: fletch_core.Rgba, emissive_strength: f32) -> fletch_3d.Material3D {
-    let base = fletch_3d.Material3D.from_blood_material(spec)
-    fletch_3d.Material3D {
-        albedo: if base.albedo.a == 0u8 { fallback } else { base.albedo },
-        metallic: base.metallic,
-        roughness: base.roughness,
-        specular: std.num.max(base.specular, 0.55f32),
-        emissive,
-        emissive_strength,
     }
 }
 
@@ -295,6 +286,7 @@ pub fn nebula_v2_sky(time_sec: f32) -> fletch_3d.Skybox3D {
 pub struct NebulaAssets {
     pub ship_model: fletch_3d.Model3D
     pub canyon_mesh: fletch_3d.Mesh3D
+    pub canyon_mesh_uv: fletch_3d.Mesh3D
     pub ring_mesh: fletch_3d.Mesh3D
     pub orb_mesh: fletch_3d.Mesh3D
     pub canyon_tex: fletch_core.TextureId
@@ -402,6 +394,7 @@ priv fn build_nebula_assets_base_ex(bg_shader: fletch_core.ShaderId, bg_tex: fle
         }
     }
     let canyon_mesh = fletch_3d.gen_mesh_heightmap(hmap_img, math.Vec3.new(34.0f32, 7.6f32, 62.0f32), fletch_core.WHITE)
+    let canyon_mesh_uv = scale_mesh_uvs(canyon_mesh, 8.0f32, 14.0f32)
     let canyon_tex = if make_canyon {
         let csz: u32 = 128u32
         let cnoise = fletch_2d.gen_image_perlin_noise(csz, csz, 0.16f32, 3.0f32, 2.0f32, 19u32)
@@ -470,6 +463,7 @@ priv fn build_nebula_assets_base_ex(bg_shader: fletch_core.ShaderId, bg_tex: fle
     NebulaAssets {
         ship_model,
         canyon_mesh,
+        canyon_mesh_uv,
         ring_mesh,
         orb_mesh,
         canyon_tex,
@@ -648,13 +642,12 @@ priv fn neb_fbm_tile(u: f32, v: f32) -> f32 {
         + 0.10f32 * neb_vnoise_tile(u, v, 32u32, 109u32)
 }
 
-pub fn make_volcanic_canyon_pbr() -> (image.Image, image.Image, image.Image, image.Image) {
+pub fn make_volcanic_canyon_pbr() -> (image.Image, image.Image, image.Image) {
     let csz: u32 = 128u32
     let n = csz.to_u64() * csz.to_u64() * 4u64
     let cpx: Vec<u8> = Vec.filled(n, 255u8)
     let hgt: Vec<u8> = Vec.filled(n, 255u8)
     let mra: Vec<u8> = Vec.filled(n, 255u8)
-    let ems: Vec<u8> = Vec.filled(n, 0u8)
     for py in 0..csz {
         let v = (py.to_f32() + 0.5f32) / csz.to_f32()
         for px in 0..csz {
@@ -675,11 +668,10 @@ pub fn make_volcanic_canyon_pbr() -> (image.Image, image.Image, image.Image, ima
             mra[off] = std.f32.clamp(158.0f32 + h_val * 94.0f32, 110.0f32, 255.0f32).to_u8()
             mra[off + 1u64] = std.f32.clamp(198.0f32 - strata * 68.0f32, 108.0f32, 198.0f32).to_u8()
             mra[off + 2u64] = std.f32.clamp(28.0f32 + strata * 56.0f32, 28.0f32, 84.0f32).to_u8()
-            ems[off] = 0u8; ems[off + 1u64] = 0u8; ems[off + 2u64] = 0u8; ems[off + 3u64] = 255u8
         }
     }
     let norm = fletch_2d.image_height_to_normal(image.Image { w: csz, h: csz, pixels: hgt }, 0.85f32)
-    (image.Image { w: csz, h: csz, pixels: cpx }, norm, image.Image { w: csz, h: csz, pixels: mra }, image.Image { w: csz, h: csz, pixels: ems })
+    (image.Image { w: csz, h: csz, pixels: cpx }, norm, image.Image { w: csz, h: csz, pixels: mra })
 }
 
 pub fn make_ship_hull_pbr() -> (image.Image, image.Image) {
@@ -884,8 +876,7 @@ priv fn draw_nebula_world(
     if draw_sky { fletch_3d.set_material_maps_3d(canyon_maps) }
     fletch_3d.set_material_3d(c_mat)
     if draw_sky {
-        let canyon_v2 = scale_mesh_uvs(a.canyon_mesh, 8.0f32, 14.0f32)
-        fletch_3d.draw_mesh_3d(canyon_v2, canyon_tf, c_tex, fletch_core.WHITE)
+        fletch_3d.draw_mesh_3d(a.canyon_mesh_uv, canyon_tf, c_tex, fletch_core.WHITE)
         fletch_3d.set_material_maps_3d(fletch_3d.PbrMaterialMaps.default())
     } else {
         fletch_3d.draw_mesh_3d(a.canyon_mesh, canyon_tf, c_tex, fletch_core.WHITE)
@@ -1425,7 +1416,7 @@ pub fn render_nebula_frame_v2(
     inspector: bool,
 ) needs { fletch_2d.Draw, fletch_3d.Draw3D } {
     let sky = nebula_v2_sky(g.time)
-    let (c_alb_img, c_norm_img, c_mra_img, _c_em_img) = make_volcanic_canyon_pbr()
+    let (c_alb_img, c_norm_img, c_mra_img) = make_volcanic_canyon_pbr()
     let canyon_v2_tex = fletch_2d.load_texture_srgb(c_alb_img)
     fletch_2d.set_texture_wrap(canyon_v2_tex, .Repeat)
     fletch_2d.set_texture_filter(canyon_v2_tex, .Trilinear)

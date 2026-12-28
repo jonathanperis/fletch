@@ -2,6 +2,7 @@ namespace collision_arena_web
 
 priv const TAU_F32: f32 = 6.2831853f32
 priv const MAX_DYN_BODIES: u64 = 24u64
+priv const KEY_TEX_CACHED: u32 = 0x80000000u32
 priv const FLAG_INSPECTOR: u32 = 1u32
 priv const FLAG_PAUSED: u32 = 2u32
 priv const FLAG_SLOWMO: u32 = 4u32
@@ -35,7 +36,7 @@ pub struct WebArenaState {
     pub body_vel: [f32; 72]
     pub body_ang: [f32; 72]
     pub body_sleep: [u32; 24]
-    pub pad0: u32
+    pub audio_hit_phase: f32
     pub pad1: u32
     pub cloth_pos: [f32; 105]
     pub cloth_vel: [f32; 105]
@@ -824,7 +825,22 @@ priv fn capture_live_contacts(pw: view fletch_physics3d.PhysicsWorld3D, mut out_
     }
 }
 
-priv fn step_active_scenario(mut s: WebArenaState, fire_pressed: bool, dt: f32, mut live_contacts: Vec<ArenaContactVis>) {
+priv struct ArenaFrameScene {
+    pw: fletch_physics3d.PhysicsWorld3D
+    cw: fletch_physics3d.CollisionWorld3D
+    ids: Vec<fletch_physics3d.Body3DId>
+    ramp_m: fletch_3d.Mesh3D
+    oct_m: fletch_3d.Mesh3D
+    prism_m: fletch_3d.Mesh3D
+    wedge_m: fletch_3d.Mesh3D
+    cloth: Option<fletch_physics3d.Cloth3D>
+}
+
+priv fn empty_mesh_3d() -> fletch_3d.Mesh3D {
+    fletch_3d.Mesh3D { vertices: [], indices: [] }
+}
+
+priv fn step_active_scenario(mut s: WebArenaState, fire_pressed: bool, dt: f32, mut live_contacts: Vec<ArenaContactVis>) -> ArenaFrameScene {
     let paused = (s.flags & FLAG_PAUSED) != 0u32
     let step_dt = if (s.flags & FLAG_SLOWMO) != 0u32 { dt * 0.25f32 } else { dt }
     let sc = s.scenario % 4u32
@@ -834,13 +850,17 @@ priv fn step_active_scenario(mut s: WebArenaState, fire_pressed: bool, dt: f32, 
         if fire_pressed || s.bullet_timer >= 4.2f32 {
             // Re-stack cleanly on auto-cycle; re-fire bullet in-place on manual Space fire
             if s.bullet_timer >= 4.2f32 && !fire_pressed {
-                let (npw, _ncw, nids) = build_tower_world(mut s, true)
+                let (npw, ncw, nids) = build_tower_world(mut s, true)
                 for i in 0..22u64 { store_body(mut s, i, npw, nids[i]) }
                 s.body_count = 22u32
                 s.sleep_count = 21u32
                 s.step_count = s.step_count + 1u32
                 live_contacts.clear()
-                return
+                return ArenaFrameScene {
+                    pw: move npw, cw: move ncw, ids: move nids,
+                    ramp_m: empty_mesh_3d(), oct_m: empty_mesh_3d(), prism_m: empty_mesh_3d(), wedge_m: empty_mesh_3d(),
+                    cloth: .None,
+                }
             }
             let bid = ids[21u64]
             let z_off = std.f32.sin(s.shot_count.to_f32() * 1.9f32) * 0.36f32
@@ -882,8 +902,13 @@ priv fn step_active_scenario(mut s: WebArenaState, fire_pressed: bool, dt: f32, 
         s.body_count = 22u32
         s.sleep_count = sleep_n
         s.contact_count = pw.contact_count().to_u32()
+        ArenaFrameScene {
+            pw: move pw, cw: move cw, ids: move ids,
+            ramp_m: empty_mesh_3d(), oct_m: empty_mesh_3d(), prism_m: empty_mesh_3d(), wedge_m: empty_mesh_3d(),
+            cloth: .None,
+        }
     } else if sc == 1u32 {
-        let (pw, cw, ids, _rm) = build_ramp_world(mut s, false)
+        let (pw, cw, ids, rm) = build_ramp_world(mut s, false)
         if !paused {
             let _ = pw.step_with_collision(mut cw, step_dt, 8u32)
             capture_live_contacts(pw, mut live_contacts)
@@ -919,8 +944,13 @@ priv fn step_active_scenario(mut s: WebArenaState, fire_pressed: bool, dt: f32, 
         s.body_count = 9u32
         s.sleep_count = sleep_n
         s.contact_count = pw.contact_count().to_u32() + cw.world_contact_count().to_u32()
+        ArenaFrameScene {
+            pw: move pw, cw: move cw, ids: move ids,
+            ramp_m: move rm, oct_m: empty_mesh_3d(), prism_m: empty_mesh_3d(), wedge_m: empty_mesh_3d(),
+            cloth: .None,
+        }
     } else if sc == 2u32 {
-        let (pw, cw, ids, _om, _pm, _wm) = build_hull_avalanche_world(s, false)
+        let (pw, cw, ids, om, pm, wm) = build_hull_avalanche_world(s, false)
         if fire_pressed {
             for i in 0..14u64 {
                 let row = i / 5u64
@@ -954,6 +984,11 @@ priv fn step_active_scenario(mut s: WebArenaState, fire_pressed: bool, dt: f32, 
         s.body_count = 14u32
         s.sleep_count = sleep_n
         s.contact_count = pw.contact_count().to_u32()
+        ArenaFrameScene {
+            pw: move pw, cw: move cw, ids: move ids,
+            ramp_m: empty_mesh_3d(), oct_m: move om, prism_m: move pm, wedge_m: move wm,
+            cloth: .None,
+        }
     } else {
         let (pw, cw, rag, ball_id, _pj) = build_ragdoll_world(s, false)
         if s.cloth_init == 0u32 {
@@ -1002,6 +1037,14 @@ priv fn step_active_scenario(mut s: WebArenaState, fire_pressed: bool, dt: f32, 
         s.body_count = 11u32
         s.sleep_count = sleep_n
         s.contact_count = pw.contact_count().to_u32()
+        let flat: Vec<fletch_physics3d.Body3DId> = Vec.with_capacity(11u64)
+        for li in 0..rag.limb_count() { flat.push(rag.limb_id(li)) }
+        flat.push(ball_id)
+        ArenaFrameScene {
+            pw: move pw, cw: move cw, ids: move flat,
+            ramp_m: empty_mesh_3d(), oct_m: empty_mesh_3d(), prism_m: empty_mesh_3d(), wedge_m: empty_mesh_3d(),
+            cloth: .Some(move cloth),
+        }
     }
 }
 
@@ -1296,6 +1339,7 @@ priv fn draw_scenario_geometry(
     oct_m: view fletch_3d.Mesh3D,
     prism_m: view fletch_3d.Mesh3D,
     wedge_m: view fletch_3d.Mesh3D,
+    cloth_m: view fletch_3d.Mesh3D,
     live_contacts: [ArenaContactVis],
     in_shadow: bool,
 ) needs { fletch_3d.Draw3D } {
@@ -1718,10 +1762,7 @@ priv fn draw_scenario_geometry(
                 }
             }
         }
-        // Persistent XPBD Cloth3D banner restored from WebArenaState (zero reset per frame)
-        let cloth = load_cloth_readonly(s)
-        let cloth_m = fletch_3d.Mesh3D { vertices: [], indices: [] }
-        cloth.build_mesh_into(fletch_core.Rgba.rgb(218u8, 56u8, 52u8), true, mut cloth_m)
+        // Persistent XPBD Cloth3D banner mesh built once per frame in render_arena_frame (zero reset/rebuild per pass)
         if !in_shadow { fletch_3d.set_material_3d(coral_mat) }
         fletch_3d.draw_mesh_3d(cloth_m, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE)
     }
@@ -1735,7 +1776,14 @@ priv fn draw_scenario_geometry(
     }
 }
 
-priv fn render_arena_frame(s: view WebArenaState, w: u32, h: u32, live_contacts: [ArenaContactVis], tex_cached: bool) needs { fletch_2d.Draw, fletch_3d.Draw3D, fletch_web.FrameControl } {
+priv fn render_arena_frame(
+    s: view WebArenaState,
+    w: u32,
+    h: u32,
+    move precomputed: Option<ArenaFrameScene>,
+    live_contacts: [ArenaContactVis],
+    tex_cached: bool,
+) needs { fletch_2d.Draw, fletch_3d.Draw3D, fletch_web.FrameControl } {
     let sc = s.scenario % 4u32
     let sky = make_skybox(s.time_sec)
     let yaw = clamp_finite(s.cam_yaw, -12.0f32, 12.0f32, 0.56f32)
@@ -1878,25 +1926,40 @@ priv fn render_arena_frame(s: view WebArenaState, w: u32, h: u32, live_contacts:
     fletch_2d.set_texture_filter(env_tex, .Bilinear)
     fletch_2d.set_texture_wrap(env_tex, .Repeat)
 
-    let (pw, cw, ids, ramp_m, oct_m, prism_m, wedge_m) = match sc {
-        0u32 => {
-            let (p, c, i) = build_tower_world_view(s)
-            (p, c, i, fletch_3d.Mesh3D { vertices: [], indices: [] }, fletch_3d.Mesh3D { vertices: [], indices: [] }, fletch_3d.Mesh3D { vertices: [], indices: [] }, fletch_3d.Mesh3D { vertices: [], indices: [] })
-        }
-        1u32 => {
-            let (p, c, i, rm) = build_ramp_world_view(s, true)
-            (p, c, i, rm, fletch_3d.Mesh3D { vertices: [], indices: [] }, fletch_3d.Mesh3D { vertices: [], indices: [] }, fletch_3d.Mesh3D { vertices: [], indices: [] })
-        }
-        2u32 => {
-            let (p, c, i, om, pm, wm) = build_hull_avalanche_world_view(s, true)
-            (p, c, i, fletch_3d.Mesh3D { vertices: [], indices: [] }, om, pm, wm)
-        }
-        _ => {
-            let (p, c, i_rag, ball_id, _pj) = build_ragdoll_world(s, false)
-            let flat: Vec<fletch_physics3d.Body3DId> = Vec.with_capacity(11u64)
-            for li in 0..i_rag.limb_count() { flat.push(i_rag.limb_id(li)) }
-            flat.push(ball_id)
-            (p, c, flat, fletch_3d.Mesh3D { vertices: [], indices: [] }, fletch_3d.Mesh3D { vertices: [], indices: [] }, fletch_3d.Mesh3D { vertices: [], indices: [] }, fletch_3d.Mesh3D { vertices: [], indices: [] })
+    let (pw, cw, ids, ramp_m, oct_m, prism_m, wedge_m, cloth_opt) = match precomputed {
+        .Some(scn) => (move scn.pw, move scn.cw, move scn.ids, move scn.ramp_m, move scn.oct_m, move scn.prism_m, move scn.wedge_m, move scn.cloth),
+        .None => match sc {
+            0u32 => {
+                let (p, c, i) = build_tower_world_view(s)
+                (p, c, i, empty_mesh_3d(), empty_mesh_3d(), empty_mesh_3d(), empty_mesh_3d(), Option<fletch_physics3d.Cloth3D>.None)
+            }
+            1u32 => {
+                let (p, c, i, rm) = build_ramp_world_view(s, true)
+                (p, c, i, rm, empty_mesh_3d(), empty_mesh_3d(), empty_mesh_3d(), Option<fletch_physics3d.Cloth3D>.None)
+            }
+            2u32 => {
+                let (p, c, i, om, pm, wm) = build_hull_avalanche_world_view(s, true)
+                (p, c, i, empty_mesh_3d(), om, pm, wm, Option<fletch_physics3d.Cloth3D>.None)
+            }
+            _ => {
+                let (p, c, i_rag, ball_id, _pj) = build_ragdoll_world(s, false)
+                let flat: Vec<fletch_physics3d.Body3DId> = Vec.with_capacity(11u64)
+                for li in 0..i_rag.limb_count() { flat.push(i_rag.limb_id(li)) }
+                flat.push(ball_id)
+                (p, c, flat, empty_mesh_3d(), empty_mesh_3d(), empty_mesh_3d(), empty_mesh_3d(), Option<fletch_physics3d.Cloth3D>.Some(load_cloth_readonly(s)))
+            }
+        },
+    }
+    let cloth_m = empty_mesh_3d()
+    if sc == 3u32 {
+        match cloth_opt {
+            .Some(c) => {
+                c.build_mesh_into(fletch_core.Rgba.rgb(218u8, 56u8, 52u8), true, mut cloth_m)
+            }
+            .None => {
+                let fallback_c = load_cloth_readonly(s)
+                fallback_c.build_mesh_into(fletch_core.Rgba.rgb(218u8, 56u8, 52u8), true, mut cloth_m)
+            }
         }
     }
 
@@ -1936,11 +1999,11 @@ priv fn render_arena_frame(s: view WebArenaState, w: u32, h: u32, live_contacts:
     let csm = fletch_3d.CsmShadowConfig.ortho_cascades(sun_d, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 7.8f32, 16.5f32, 12.0f32, 1024u32, 0.004f32, 0.82f32, 2.5f32)
     fletch_3d.begin_shadow_cascade_3d(0u32, csm)
     draw_arena_base(bevel_m, deck_m, plinth_m, oct_col_m, thin_ring_m, sphere_m, cam_pos, floor_tex, floor_maps, metal_maps, true)
-    draw_scenario_geometry(s, pw, cw, ids, bevel_m, cyl_m, sphere_m, torus_m, block_alb_tex, block_maps, floor_tex, floor_maps, metal_maps, ramp_m, oct_m, prism_m, wedge_m, live_contacts, true)
+    draw_scenario_geometry(s, pw, cw, ids, bevel_m, cyl_m, sphere_m, torus_m, block_alb_tex, block_maps, floor_tex, floor_maps, metal_maps, ramp_m, oct_m, prism_m, wedge_m, cloth_m, live_contacts, true)
     fletch_3d.end_shadow_pass_3d()
     fletch_3d.begin_shadow_cascade_3d(1u32, csm)
     draw_arena_base(bevel_m, deck_m, plinth_m, oct_col_m, thin_ring_m, sphere_m, cam_pos, floor_tex, floor_maps, metal_maps, true)
-    draw_scenario_geometry(s, pw, cw, ids, bevel_m, cyl_m, sphere_m, torus_m, block_alb_tex, block_maps, floor_tex, floor_maps, metal_maps, ramp_m, oct_m, prism_m, wedge_m, live_contacts, true)
+    draw_scenario_geometry(s, pw, cw, ids, bevel_m, cyl_m, sphere_m, torus_m, block_alb_tex, block_maps, floor_tex, floor_maps, metal_maps, ramp_m, oct_m, prism_m, wedge_m, cloth_m, live_contacts, true)
     fletch_3d.end_shadow_pass_3d()
 
     let rt_scene = fletch_2d.load_render_texture_hdr(w, h, 1u32)
@@ -1968,7 +2031,7 @@ priv fn render_arena_frame(s: view WebArenaState, w: u32, h: u32, live_contacts:
         fletch_3d.set_light_rig_3d(rig)
         fletch_3d.set_material_ext_3d(fletch_3d.Material3DExt.ggx())
         draw_arena_base(bevel_m, deck_m, plinth_m, oct_col_m, thin_ring_m, sphere_m, cam_pos, floor_tex, floor_maps, metal_maps, false)
-        draw_scenario_geometry(s, pw, cw, ids, bevel_m, cyl_m, sphere_m, torus_m, block_alb_tex, block_maps, floor_tex, floor_maps, metal_maps, ramp_m, oct_m, prism_m, wedge_m, live_contacts, false)
+        draw_scenario_geometry(s, pw, cw, ids, bevel_m, cyl_m, sphere_m, torus_m, block_alb_tex, block_maps, floor_tex, floor_maps, metal_maps, ramp_m, oct_m, prism_m, wedge_m, cloth_m, live_contacts, false)
         fletch_3d.end_mode_3d()
         fletch_2d.end_texture_mode()
 
@@ -2035,7 +2098,7 @@ priv fn render_arena_frame(s: view WebArenaState, w: u32, h: u32, live_contacts:
         fletch_3d.set_light_rig_3d(rig)
         fletch_3d.set_material_ext_3d(fletch_3d.Material3DExt.ggx())
         draw_arena_base(bevel_m, deck_m, plinth_m, oct_col_m, thin_ring_m, sphere_m, cam_pos, floor_tex, floor_maps, metal_maps, false)
-        draw_scenario_geometry(s, pw, cw, ids, bevel_m, cyl_m, sphere_m, torus_m, block_alb_tex, block_maps, floor_tex, floor_maps, metal_maps, ramp_m, oct_m, prism_m, wedge_m, live_contacts, false)
+        draw_scenario_geometry(s, pw, cw, ids, bevel_m, cyl_m, sphere_m, torus_m, block_alb_tex, block_maps, floor_tex, floor_maps, metal_maps, ramp_m, oct_m, prism_m, wedge_m, cloth_m, live_contacts, false)
         fletch_3d.end_mode_3d()
     }
 
@@ -2108,7 +2171,7 @@ pub fn arena_web_init(seed: u32, mut out_state: WebArenaState) {
         body_vel: [0.0f32; 72],
         body_ang: [0.0f32; 72],
         body_sleep: [0u32; 24],
-        pad0: 0u32,
+        audio_hit_phase: 0.0f32,
         pad1: 0u32,
         cloth_pos: [0.0f32; 105],
         cloth_vel: [0.0f32; 105],
@@ -2214,13 +2277,15 @@ pub fn arena_web_frame(
 
     let live_contacts: Vec<ArenaContactVis> = Vec.with_capacity(24u64)
     let safe_dt = if std.f32.is_finite(dt) && dt > 0.0f32 { std.f32.clamp(dt, 0.0f32, 0.05f32) } else { 0.0f32 }
-    if safe_dt > 0.0f32 || (kp & 16u32) != 0u32 {
-        step_active_scenario(mut state, (kp & 16u32) != 0u32, if safe_dt > 0.0f32 { safe_dt } else { 1.0f32 / 60.0f32 }, mut live_contacts)
+    let precomputed: Option<ArenaFrameScene> = if safe_dt > 0.0f32 || (kp & 16u32) != 0u32 {
+        .Some(step_active_scenario(mut state, (kp & 16u32) != 0u32, if safe_dt > 0.0f32 { safe_dt } else { 1.0f32 / 60.0f32 }, mut live_contacts))
+    } else {
+        .None
     }
 
-    let tex_cached = (input.key_mask & 0x80000000u32) != 0u32
+    let tex_cached = (input.key_mask & KEY_TEX_CACHED) != 0u32
     let ok = provide { fletch_web.GpuPassCanvasLite(w, h) } {
-        render_arena_frame(state, w, h, live_contacts, tex_cached)
+        render_arena_frame(state, w, h, move precomputed, live_contacts, tex_cached)
         let ok_base = fletch_web.FrameControl.export_frame(
             mut out_v3, mut out_i3, mut out_d3, mut out_u3,
             mut out_v2, mut out_i2, mut out_d2, mut out_tex_desc, mut out_tex_px, mut out_hdr,
@@ -2261,21 +2326,26 @@ pub fn arena_web_mix_audio(
     if frames == 0u64 { return 0u32 }
     let sr_f = sr.to_f32()
     let ph = clamp_finite(state.audio_phase, 0.0f32, TAU_F32, 0.0f32)
+    let hph = clamp_finite(state.audio_hit_phase, 0.0f32, TAU_F32, 0.0f32)
     let env = clamp_finite(state.audio_hit_env, 0.0f32, 1.0f32, 0.0f32)
     let hf = clamp_finite(state.audio_hit_freq, 60.0f32, 1200.0f32, 180.0f32)
     let d_drone = TAU_F32 * 82.41f32 / sr_f
+    let d_hit = TAU_F32 * hf / sr_f
     let decay = 1.0f32 - std.f32.clamp(4.5f32 / sr_f, 0.00001f32, 0.01f32)
     for fi in 0..frames {
         let drone = 0.06f32 * std.f32.sin(ph) + 0.025f32 * std.f32.sin(ph * 1.5f32)
-        let hit = env * 0.18f32 * std.f32.sin(ph * (hf / 82.41f32))
+        let hit = env * 0.18f32 * std.f32.sin(hph)
         let v = std.f32.clamp(drone + hit, -0.5f32, 0.5f32)
         out_pcm[fi * 2u64] = v
         out_pcm[fi * 2u64 + 1u64] = v * 0.96f32 + 0.015f32 * std.f32.sin(ph * 2.0f32)
         ph = ph + d_drone
         if ph >= TAU_F32 { ph = ph - TAU_F32 }
+        hph = hph + d_hit
+        if hph >= TAU_F32 { hph = hph - TAU_F32 }
         env = env * decay
     }
     state.audio_phase = ph
+    state.audio_hit_phase = hph
     state.audio_hit_env = env
     frames.to_u32()
 }

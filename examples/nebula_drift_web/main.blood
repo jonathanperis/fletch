@@ -1,5 +1,8 @@
 namespace nebula_drift_web
 
+priv const TAU_F32: f32 = 6.2831853f32
+priv const KEY_TEX_CACHED: u32 = 0x80000000u32
+
 /// Caller-allocated flat simulation + audio state for freestanding zero-import Wasm32.
 @repr(C)
 @derive(abi.C, abi.Wgsl)
@@ -29,55 +32,35 @@ pub struct WebNebulaState {
     pub orb_z: [f32; 5]
     pub lp_l: f32
     pub lp_r: f32
-    pub pad0: u32
+    pub osc_phase: f32
+    pub delay_write: u32
+    pub delay_buf: [f32; 4096]
 }
 
-priv fn pack_state(g: nebula_core.NebulaState, audio_phase: u32, lp_l: f32, lp_r: f32) -> WebNebulaState {
-    let rx: [f32; 5] = [0.0f32; 5]
-    let ry: [f32; 5] = [0.0f32; 5]
-    let rz: [f32; 5] = [0.0f32; 5]
-    let rs: [f32; 5] = [0.0f32; 5]
-    let ox: [f32; 5] = [0.0f32; 5]
-    let oy: [f32; 5] = [0.0f32; 5]
-    let oz: [f32; 5] = [0.0f32; 5]
+priv fn sync_state_from_sim(g: nebula_core.NebulaState, mut s: WebNebulaState) {
+    s.ship_x = g.ship_x
+    s.ship_y = g.ship_y
+    s.ship_vx = g.ship_vx
+    s.ship_vy = g.ship_vy
+    s.ship_roll = g.ship_roll
+    s.speed = g.speed
+    s.score = g.score
+    s.combo = g.combo
+    s.shield = g.shield
+    s.time = g.time
+    s.rng_lo = (g.rng & 0xFFFFFFFFu64).to_u32()
+    s.rng_hi = (g.rng >> 32u64).to_u32()
+    s.game_over = if g.game_over { 1u32 } else { 0u32 }
+    s.cam_mode = match g.cam_mode { .Chase => 0u32, .Orbital => 1u32, .Cockpit => 2u32 }
+    s.dsp_preset = match g.dsp_preset { .Off => 0u32, .LowPass => 1u32, .Delay => 2u32 }
     for i in 0..5u64 {
-        rx[i] = g.rings[i].x
-        ry[i] = g.rings[i].y
-        rz[i] = g.rings[i].z
-        rs[i] = g.rings[i].spin
-        ox[i] = g.hazards[i].x
-        oy[i] = g.hazards[i].y
-        oz[i] = g.hazards[i].z
-    }
-    let cm: u32 = match g.cam_mode { .Chase => 0u32, .Orbital => 1u32, .Cockpit => 2u32 }
-    let dm: u32 = match g.dsp_preset { .Off => 0u32, .LowPass => 1u32, .Delay => 2u32 }
-    WebNebulaState {
-        ship_x: g.ship_x,
-        ship_y: g.ship_y,
-        ship_vx: g.ship_vx,
-        ship_vy: g.ship_vy,
-        ship_roll: g.ship_roll,
-        speed: g.speed,
-        score: g.score,
-        combo: g.combo,
-        shield: g.shield,
-        time: g.time,
-        rng_lo: (g.rng & 0xFFFFFFFFu64).to_u32(),
-        rng_hi: (g.rng >> 32u64).to_u32(),
-        game_over: if g.game_over { 1u32 } else { 0u32 },
-        cam_mode: cm,
-        dsp_preset: dm,
-        audio_phase,
-        ring_x: rx,
-        ring_y: ry,
-        ring_z: rz,
-        ring_spin: rs,
-        orb_x: ox,
-        orb_y: oy,
-        orb_z: oz,
-        lp_l,
-        lp_r,
-        pad0: 0u32,
+        s.ring_x[i] = g.rings[i].x
+        s.ring_y[i] = g.rings[i].y
+        s.ring_z[i] = g.rings[i].z
+        s.ring_spin[i] = g.rings[i].spin
+        s.orb_x[i] = g.hazards[i].x
+        s.orb_y[i] = g.hazards[i].y
+        s.orb_z[i] = g.hazards[i].z
     }
 }
 
@@ -112,13 +95,21 @@ priv fn unpack_state(s: WebNebulaState) -> nebula_core.NebulaState {
 // Key mask bits: 0=A/Left, 1=D/Right, 2=W/Up, 3=S/Down, 4=Space/Boost, 5=C/Cam, 6=F/DSP, 7=R/Reset.
 @export("nebula_web_state_bytes")
 pub fn nebula_web_state_bytes() -> u32 {
-    216u32
+    std.mem.size_of<WebNebulaState>().to_u32()
 }
 
 @export("nebula_web_init")
 pub fn nebula_web_init(seed: u32, mut out_state: WebNebulaState) {
     let g = nebula_core.NebulaState.new(if seed == 0u32 { 42u64 } else { seed.to_u64() })
-    out_state = pack_state(g, 0u32, 0.0f32, 0.0f32)
+    sync_state_from_sim(g, mut out_state)
+    out_state.audio_phase = 0u32
+    out_state.lp_l = 0.0f32
+    out_state.lp_r = 0.0f32
+    out_state.osc_phase = 0.0f32
+    out_state.delay_write = 0u32
+    for i in 0..4096u64 {
+        out_state.delay_buf[i] = 0.0f32
+    }
 }
 
 @export("nebula_web_frame")
@@ -163,7 +154,7 @@ pub fn nebula_web_frame(
         g = nebula_core.NebulaState.new(42u64 + state.audio_phase.to_u64())
     }
     let _ = g.step_pure(sx, sy, boost, dt)
-    state = pack_state(g, state.audio_phase, state.lp_l, state.lp_r)
+    sync_state_from_sim(g, mut state)
 
     let ok = provide { fletch_web.GpuPassCanvasLite(w, h) } {
         let assets = nebula_core.NebulaAssets.create_procedural_at(g.time)
@@ -238,9 +229,9 @@ pub fn nebula_web_frame_v2(
         g = nebula_core.NebulaState.new(42u64 + state.audio_phase.to_u64())
     }
     let _ = g.step_pure(sx, sy, boost, dt)
-    state = pack_state(g, state.audio_phase, state.lp_l, state.lp_r)
+    sync_state_from_sim(g, mut state)
 
-    let tex_cached = (input.key_mask & 0x80000000u32) != 0u32
+    let tex_cached = (input.key_mask & KEY_TEX_CACHED) != 0u32
     let ok = provide { fletch_web.GpuPassCanvasLite(w, h) } {
         let assets = nebula_core.NebulaAssets.create_procedural_v2()
         let (canyon_v2_tex, c_norm_tex, c_mra_tex, h_norm_tex, h_mra_tex, env_tex) = if tex_cached {
@@ -253,7 +244,7 @@ pub fn nebula_web_frame_v2(
                 fletch_web.FrameControl.reuse_cached_texture(64u32, 32u32, false),
             )
         } else {
-            let (c_alb_img, c_norm_img, c_mra_img, _c_em_img) = nebula_core.make_volcanic_canyon_pbr()
+            let (c_alb_img, c_norm_img, c_mra_img) = nebula_core.make_volcanic_canyon_pbr()
             let (h_norm_img, h_mra_img) = nebula_core.make_ship_hull_pbr()
             let sky_env = nebula_core.nebula_v2_sky(0.0f32)
             sky_env.star_density = 0.0f32
@@ -335,22 +326,27 @@ pub fn nebula_web_mix_audio(
     let sr = if sample_rate == 0u32 { 48000u32 } else { std.num.clamp(sample_rate, 8000u32, 192000u32) }
     let frames = out_pcm.len() / 2u64
     if frames == 0u64 { return 0u32 }
+    let sr_f = sr.to_f32()
     let cycle = sr * 4u32
     let phase = state.audio_phase % cycle
     let lp_l = if std.f32.is_finite(state.lp_l) { state.lp_l } else { 0.0f32 }
     let lp_r = if std.f32.is_finite(state.lp_r) { state.lp_r } else { 0.0f32 }
+    let osc_ph = if std.f32.is_finite(state.osc_phase) { state.osc_phase } else { 0.0f32 }
+    let dw = state.delay_write % 4096u32
     let dsp = state.dsp_preset
-    let alpha = std.f32.clamp(6.2831853f32 * 1100.0f32 / sr.to_f32(), 0.02f32, 0.95f32)
+    let alpha = std.f32.clamp(TAU_F32 * 1100.0f32 / sr_f, 0.02f32, 0.95f32)
     let bar_len = sr / 4u32
     for fi in 0..frames {
         let p = phase
         phase = phase + 1u32
         if phase >= cycle { phase = 0u32 }
-        let t = (p % sr).to_f32() / sr.to_f32()
         let bar = (p / bar_len) % 4u32
         let f_bass = match bar { 1u32 => 130.81f32, 2u32 => 146.83f32, 3u32 => 98.0f32, _ => 110.0f32 }
-        let l0 = 0.14f32 * std.f32.sin(6.2831853f32 * f_bass * t) + 0.07f32 * std.f32.sin(6.2831853f32 * (f_bass * 3.0f32) * t)
-        let r0 = 0.14f32 * std.f32.sin(6.2831853f32 * f_bass * t) + 0.07f32 * std.f32.sin(6.2831853f32 * (f_bass * 4.0f32) * t)
+        let l0 = 0.14f32 * std.f32.sin(osc_ph) + 0.07f32 * std.f32.sin(osc_ph * 3.0f32)
+        let r0 = 0.14f32 * std.f32.sin(osc_ph) + 0.07f32 * std.f32.sin(osc_ph * 4.0f32)
+        osc_ph = osc_ph + TAU_F32 * f_bass / sr_f
+        while osc_ph >= TAU_F32 { osc_ph = osc_ph - TAU_F32 }
+        while osc_ph < 0.0f32 { osc_ph = osc_ph + TAU_F32 }
         let sl = l0
         let sr_v = r0
         if dsp == 1u32 {
@@ -359,9 +355,14 @@ pub fn nebula_web_mix_audio(
             sl = lp_l
             sr_v = lp_r
         } else if dsp == 2u32 {
-            let echo = 0.35f32 * std.f32.sin(6.2831853f32 * f_bass * (t - 0.09f32))
-            sl = sl * 0.78f32 + echo * 0.22f32
-            sr_v = sr_v * 0.78f32 + echo * 0.22f32
+            let d_idx = dw.to_u64()
+            let raw_d = state.delay_buf[d_idx]
+            let delayed = if std.f32.is_finite(raw_d) { std.f32.clamp(raw_d, -1.0f32, 1.0f32) } else { 0.0f32 }
+            let mono = 0.5f32 * (l0 + r0)
+            state.delay_buf[d_idx] = std.f32.clamp(mono + delayed * 0.35f32, -1.0f32, 1.0f32)
+            dw = (dw + 1u32) % 4096u32
+            sl = sl * 0.72f32 + delayed * 0.28f32
+            sr_v = sr_v * 0.72f32 + delayed * 0.28f32
         }
         out_pcm[fi * 2u64] = sl
         out_pcm[fi * 2u64 + 1u64] = sr_v
@@ -369,6 +370,8 @@ pub fn nebula_web_mix_audio(
     state.audio_phase = phase
     state.lp_l = lp_l
     state.lp_r = lp_r
+    state.osc_phase = osc_ph
+    state.delay_write = dw
     frames.to_u32()
 }
 
