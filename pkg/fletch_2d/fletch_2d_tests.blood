@@ -1568,3 +1568,30 @@ test "PR 3A-2b-core sample_screen 5-target + CPU eval, Framebuffer StencilMode, 
     assert subtract_blend_chan(50u8, 100u8, 255u64) == 0u8
     assert subtract_blend_chan(200u8, 100u8, 128u64) == 150u8
 }
+
+test "V-P0-20 exact _sf_<fi> builtin rewriting resists magic-float collision and CRLF Params" {
+    assert count_wgsl_top_fns(shader.WGSL_HOST) == 0u64
+    assert count_wgsl_top_fns(shader.WGSL_PRELUDE) == 32u64
+
+    let sm = ShaderSlotMap.new()
+    // User helper deliberately embeds the retired magic-float constants alongside sample_tex.
+    let src = "fn decoy(uv: vec2f) -> vec4f { return vec4f(clamp(uv.x, 0.0, 1.0), 0.0001220703125, 0.31415927, 1.0); }\nfn shade(uv: vec2f, px: vec2f) -> vec4f { return sample_tex(uv + px * 0.0) * 0.5 + decoy(uv) * 0.5; }\n"
+    let id = sm.load_wgsl("vp020_exact_idx", src)?
+    let msl = sm.emit_msl_source(id)?
+    let glsl = sm.emit_glsl450_source(id)?
+    let es = sm.emit_glsl_es300_source(id)?
+    let hlsl = sm.emit_hlsl50_source(id)?
+    // Builtin stub is index 32 (`_sf_32`) and rewritten; user helper (`_sf_33`) retains its constants.
+    assert str_contains_2d(msl, "static inline float4 _sf_32(") && str_contains_2d(msl, "0.0001220703125")
+    assert str_contains_2d(glsl, "texture(_src_tex,") && str_contains_2d(glsl, "0.0001220703125")
+    assert str_contains_2d(es, "texture(_src_tex,") && str_contains_2d(es, "0.0001220703125")
+    assert str_contains_2d(hlsl, "_src_tex.Sample(") && str_contains_2d(hlsl, "0.0001220703125")
+
+    // CRLF and missing alignas(16) on struct Params parse identically.
+    let crlf_msl = "struct Params {\r\n  float gain;\r\n  alignas(16) packed_float3 tint;\r\n};\r\nstatic_assert(__builtin_offsetof(Params, gain) == 0);\r\nstatic_assert(__builtin_offsetof(Params, tint) == 16);\r\nstatic_assert(sizeof(Params) == 32);\r\n"
+    let parsed = parse_msl_params(crlf_msl)
+    assert parsed.total_size == 32u64
+    assert parsed.fields.len() == 2u64
+    assert parsed.fields[0u64].name == "gain" && parsed.fields[0u64].offset == 0u64
+    assert parsed.fields[1u64].name == "tint" && parsed.fields[1u64].offset == 16u64
+}
