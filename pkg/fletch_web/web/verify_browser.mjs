@@ -123,7 +123,8 @@ function countCenterColorBuckets(pngBuf) {
 function countPngDiffPx(pngA, pngB, tol = 2) {
   const a = decodePngRgba(pngA);
   const b = decodePngRgba(pngB);
-  const totalPx = Math.min(a.w * a.h, b.w * b.h);
+  if (a.w !== b.w || a.h !== b.h) throw new Error(`PNG dimension mismatch: ${a.w}x${a.h} vs ${b.w}x${b.h}`);
+  const totalPx = a.w * a.h;
   let diff = 0;
   for (let px = 0; px < totalPx; px++) {
     const ia = px * a.bpp, ib = px * b.bpp;
@@ -132,6 +133,21 @@ function countPngDiffPx(pngA, pngB, tol = 2) {
         Math.abs(a.recon[ia + 2] - b.recon[ib + 2]) > tol) diff += 1;
   }
   return diff;
+}
+
+function computePngMae(pngA, pngB) {
+  const a = decodePngRgba(pngA);
+  const b = decodePngRgba(pngB);
+  if (a.w !== b.w || a.h !== b.h) throw new Error(`PNG parity dimension mismatch: ${a.w}x${a.h} vs ${b.w}x${b.h}`);
+  const totalPx = a.w * a.h;
+  let sum = 0;
+  for (let px = 0; px < totalPx; px++) {
+    const ia = px * a.bpp, ib = px * b.bpp;
+    sum += Math.abs(a.recon[ia] - b.recon[ib]) +
+           Math.abs(a.recon[ia + 1] - b.recon[ib + 1]) +
+           Math.abs(a.recon[ia + 2] - b.recon[ib + 2]);
+  }
+  return sum / (totalPx * 3);
 }
 
 async function waitForPort(url) {
@@ -196,9 +212,10 @@ const chromeArgs = [
   `--user-data-dir=${userDataDir}`,
   "about:blank",
 ];
-const chrome = spawn(chromePath, chromeArgs, { stdio: ["ignore", "pipe", "pipe"] });
-
+let chrome = null;
 let dbgPort = 0;
+try {
+chrome = spawn(chromePath, chromeArgs, { stdio: ["ignore", "pipe", "pipe"] });
 await new Promise((resolve, reject) => {
   const timer = setTimeout(() => reject(new Error("timed out reading Chrome debug port")), 10000);
   const onData = (buf) => {
@@ -240,10 +257,23 @@ async function runCase(label, query, outName, sendKeys = false, minBuckets = 4, 
     throw new Error(`${label}: expected backend=${expectedBackend}, got actual=${st.backend}`);
   }
   const dispatchKeys = async (keys) => {
+    const mapKey = (code) => {
+      if (code.startsWith("Key")) { const ch = code.slice(3); return { key: ch.toLowerCase(), vk: ch.charCodeAt(0) }; }
+      if (code.startsWith("Digit")) { const ch = code.slice(5); return { key: ch, vk: ch.charCodeAt(0) }; }
+      if (code === "Space") return { key: " ", vk: 32 };
+      if (code === "Enter") return { key: "Enter", vk: 13 };
+      if (code === "Escape") return { key: "Escape", vk: 27 };
+      if (code === "ArrowLeft") return { key: "ArrowLeft", vk: 37 };
+      if (code === "ArrowUp") return { key: "ArrowUp", vk: 38 };
+      if (code === "ArrowRight") return { key: "ArrowRight", vk: 39 };
+      if (code === "ArrowDown") return { key: "ArrowDown", vk: 40 };
+      return { key: code, vk: 0 };
+    };
     for (const code of keys) {
-      await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", code, key: code.slice(3).toLowerCase(), windowsVirtualKeyCode: code.charCodeAt(3) });
+      const { key, vk } = mapKey(code);
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", code, key, windowsVirtualKeyCode: vk });
       await new Promise((r) => setTimeout(r, 80));
-      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", code, key: code.slice(3).toLowerCase(), windowsVirtualKeyCode: code.charCodeAt(3) });
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", code, key, windowsVirtualKeyCode: vk });
     }
     const targetFrames = st.frames + 3;
     for (let i = 0; i < 40; i++) {
@@ -875,8 +905,27 @@ async function runSkinCase(label, backendName, outName) {
     const md = must(8 * 32), mv = must(4096 * 36), mi = must(12288 * 4), mc = must(4 * 4);
     const v3t = must(4096 * 16), tmd = must(8 * 16), tmt = must(4096 * 16), tc = must(4 * 4);
     const sdesc = must(8 * 16), sj = must(4096 * 4), sw = must(4096 * 16), spal = must(16 * 4096), sbind = must(32 * 12), scnt = must(4 * 4);
-    const renderer = await createM15WebRenderer({ canvas, width: 320, height: 240, preferredBackend: "${backendName}" });
+    const origCreatePipe = ("${backendName}" === "webgpu" && typeof GPUDevice !== "undefined") ? GPUDevice.prototype.createRenderPipeline : null;
+    let psoCount = 0;
+    if (origCreatePipe) {
+      GPUDevice.prototype.createRenderPipeline = function(...args) {
+        psoCount += 1;
+        return origCreatePipe.apply(this, args);
+      };
+    }
+    let renderer = null;
+    let startupPsoCount = -1;
+    try {
+      renderer = await createM15WebRenderer({ canvas, width: 320, height: 240, preferredBackend: "${backendName}" });
+      startupPsoCount = origCreatePipe ? psoCount : -1;
+    } catch (err) {
+      if (origCreatePipe) GPUDevice.prototype.createRenderPipeline = origCreatePipe;
+      for (const b of [ext3, cdesc, cdraw, csrc, md, mv, mi, mc, v3t, tmd, tmt, tc, sdesc, sj, sw, spal, sbind, scnt]) e.blood_free(b.p, b.n);
+      freeM15Scratch(e, s);
+      throw err;
+    }
     const cleanup = () => {
+      if (origCreatePipe) GPUDevice.prototype.createRenderPipeline = origCreatePipe;
       renderer.dispose();
       for (const b of [ext3, cdesc, cdraw, csrc, md, mv, mi, mc, v3t, tmd, tmt, tc, sdesc, sj, sw, spal, sbind, scnt]) e.blood_free(b.p, b.n);
       freeM15Scratch(e, s);
@@ -921,7 +970,7 @@ async function runSkinCase(label, backendName, outName) {
       renderer.syncSkins3D(skDescs, skJ, skW, skP, skB);
       const out = renderer.renderPrepared(e, s);
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-      return { backend: renderer.backend, ok: Boolean(out), meshes: mCounts[0], skins: sCounts[0], pals: sCounts[2], binds: sCounts[3] };
+      return { backend: renderer.backend, ok: Boolean(out), meshes: mCounts[0], skins: sCounts[0], pals: sCounts[2], binds: sCounts[3], startupPsoCount, framePsoCount: origCreatePipe ? psoCount : -1 };
     };
     return await window.__skinRenderPose(0);
   })()`;
@@ -944,6 +993,19 @@ async function runSkinCase(label, backendName, outName) {
     cdp.close();
     throw new Error(`${label} pose=1 exception: ${r1.exceptionDetails.exception?.description || r1.exceptionDetails.text}`);
   }
+  const v1 = r1.result.value;
+  if (backendName === "webgpu") {
+    if (v0.startupPsoCount !== 0) {
+      await cdp.send("Runtime.evaluate", { expression: "window.__skinCleanup && window.__skinCleanup()" });
+      cdp.close();
+      throw new Error(`${label}: expected 0 eager PSOs at startup, got ${v0.startupPsoCount}`);
+    }
+    if (!v1 || v1.framePsoCount > 20) {
+      await cdp.send("Runtime.evaluate", { expression: "window.__skinCleanup && window.__skinCleanup()" });
+      cdp.close();
+      throw new Error(`${label}: expected <= 20 lazy PSOs across poses 0+1, got ${v1 && v1.framePsoCount}`);
+    }
+  }
   const shotPosed = await cdp.send("Page.captureScreenshot", { format: "png" });
   await cdp.send("Runtime.evaluate", { expression: "window.__skinCleanup && window.__skinCleanup()" });
   const pngPosed = Buffer.from(shotPosed.data, "base64");
@@ -956,46 +1018,57 @@ async function runSkinCase(label, backendName, outName) {
   if (filteredIssues.length > 0) throw new Error(`${label}: browser issues: ${filteredIssues.join(" | ")}`);
   if (stats.buckets < 12) throw new Error(`${label}: center canvas looks flat (${stats.buckets} color buckets)`);
   if (diffPx < 400) throw new Error(`${label}: rest vs posed diff too small (${diffPx} px)`);
-  console.log(`OK ${label}: actual=${v0.backend} meshes=${v0.meshes} skins=${v0.skins} pals=${v0.pals} binds=${v0.binds} poseDiff=${diffPx} centerColorBuckets=${stats.buckets} png=${outPng}`);
+  const psoNote = backendName === "webgpu" ? ` startupPso=${v0.startupPsoCount} framePso=${v1.framePsoCount}` : "";
+  console.log(`OK ${label}: actual=${v0.backend} meshes=${v0.meshes} skins=${v0.skins} pals=${v0.pals} binds=${v0.binds}${psoNote} poseDiff=${diffPx} centerColorBuckets=${stats.buckets} png=${outPng}`);
 }
 
-try {
-  await runCase("webgpu", "mode=demo&backend=webgpu", "fletch-web-webgpu.png", false, 40);
-  await runCase("webgl2", "mode=demo&backend=webgl2", "fletch-web-webgl2.png", false, 40);
-  await runCase("canvas2d", "mode=demo&backend=canvas2d", "fletch-web-canvas2d.png", false, 4);
-  await runCase("m15-webgpu", "mode=m15&backend=webgpu", "m15-webgpu.png", false, 40);
-  await runCase("m15-webgl2", "mode=m15&backend=webgl2", "m15-webgl2.png", false, 40);
-  await runGpuMeshCase("gpumesh-webgpu", "webgpu", "gpumesh-webgpu.png");
-  await runGpuMeshCase("gpumesh-webgl2", "webgl2", "gpumesh-webgl2.png");
-  await runHdrDioramaCase("hdr-diorama-webgpu", "webgpu", "fletch_hdr_diorama_webgpu.png");
-  await runHdrDioramaCase("hdr-diorama-webgl2", "webgl2", "fletch_hdr_diorama_webgl2.png");
-  await runM57DioramaCase("m57-diorama-webgpu", "webgpu", "fletch_m57_diorama_webgpu.png");
-  await runM57DioramaCase("m57-diorama-webgl2", "webgl2", "fletch_m57_diorama_webgl2.png");
-  await runM85Case("m85-webgpu", "webgpu", "fletch_m85_webgpu.png");
-  await runM85Case("m85-webgl2", "webgl2", "fletch_m85_webgl2.png");
-  await runSkinCase("skin-webgpu", "webgpu", "fletch_skin_webgpu.png");
-  await runSkinCase("skin-webgl2", "webgl2", "fletch_skin_webgl2.png");
-  await runCase("showcase-webgpu", "mode=showcase&backend=webgpu&poster=1&w=1280&h=720", "poster-pbr-diorama.png", false, 40, false, 1280, 720);
-  await runCase("showcase-webgl2", "mode=showcase&backend=webgl2&poster=1", "showcase-webgl2.png", false, 40);
-  if (arenaPath) {
-    await runCase("collision-arena-webgpu", "mode=arena&backend=webgpu&poster=1&w=1280&h=720", "poster-collision-arena.png", false, 40, false, 1280, 720);
-    await runCase("collision-arena-webgl2", "mode=arena&backend=webgl2&poster=1", "collision-arena-webgl2.png", false, 40);
-  }
-  if (nebulaPath) {
-    await runCase("nebula-poster-webgpu", "mode=nebula&backend=webgpu&poster=1&w=1280&h=720", "poster-nebula-drift.png", false, 40, false, 1280, 720);
-    await runCase("nebula-webgpu", "mode=nebula&backend=webgpu", "nebula-web-webgpu.png", true, 40);
-    await runCase("nebula-webgl2", "mode=nebula&backend=webgl2", "nebula-web-webgl2.png", true, 40);
-  }
-  if (terraPath) {
-    await runCase("terra-poster-webgpu", "mode=terra&backend=webgpu&poster=1&w=1280&h=720", "poster-terra-bot.png", false, 40, false, 1280, 720);
-    await runCase("terra-webgpu", "mode=terra&backend=webgpu", "terra-web-webgpu.png", false, 40, true);
-    await runCase("terra-webgl2", "mode=terra&backend=webgl2", "terra-web-webgl2.png", false, 40, true);
-  }
-  if (nebulaPath || terraPath) {
-    await runAudioWorkletCase();
-  }
+await runCase("webgpu", "mode=demo&backend=webgpu", "fletch-web-webgpu.png", false, 40);
+await runCase("webgl2", "mode=demo&backend=webgl2", "fletch-web-webgl2.png", false, 40);
+await runCase("canvas2d", "mode=demo&backend=canvas2d", "fletch-web-canvas2d.png", false, 4);
+await runCase("m15-webgpu", "mode=m15&backend=webgpu", "m15-webgpu.png", false, 40);
+await runCase("m15-webgl2", "mode=m15&backend=webgl2", "m15-webgl2.png", false, 40);
+await runGpuMeshCase("gpumesh-webgpu", "webgpu", "gpumesh-webgpu.png");
+await runGpuMeshCase("gpumesh-webgl2", "webgl2", "gpumesh-webgl2.png");
+await runHdrDioramaCase("hdr-diorama-webgpu", "webgpu", "fletch_hdr_diorama_webgpu.png");
+await runHdrDioramaCase("hdr-diorama-webgl2", "webgl2", "fletch_hdr_diorama_webgl2.png");
+await runM57DioramaCase("m57-diorama-webgpu", "webgpu", "fletch_m57_diorama_webgpu.png");
+await runM57DioramaCase("m57-diorama-webgl2", "webgl2", "fletch_m57_diorama_webgl2.png");
+await runM85Case("m85-webgpu", "webgpu", "fletch_m85_webgpu.png");
+await runM85Case("m85-webgl2", "webgl2", "fletch_m85_webgl2.png");
+await runSkinCase("skin-webgpu", "webgpu", "fletch_skin_webgpu.png");
+await runSkinCase("skin-webgl2", "webgl2", "fletch_skin_webgl2.png");
+for (const [pname, aFile, bFile] of [
+  ["gpumesh", "gpumesh-webgpu.png", "gpumesh-webgl2.png"],
+  ["hdr-diorama", "fletch_hdr_diorama_webgpu.png", "fletch_hdr_diorama_webgl2.png"],
+  ["m57-diorama", "fletch_m57_diorama_webgpu.png", "fletch_m57_diorama_webgl2.png"],
+  ["m85", "fletch_m85_webgpu.png", "fletch_m85_webgl2.png"],
+  ["skin", "fletch_skin_webgpu.png", "fletch_skin_webgl2.png"],
+]) {
+  const mae = computePngMae(fs.readFileSync(path.join(outDir, aFile)), fs.readFileSync(path.join(outDir, bFile)));
+  if (mae >= 8.0) throw new Error(`parity-${pname}: WebGPU vs WebGL2 MAE too high (${mae.toFixed(2)} >= 8.0)`);
+  console.log(`OK parity-${pname}: mae=${mae.toFixed(3)}`);
+}
+await runCase("showcase-webgpu", "mode=showcase&backend=webgpu&poster=1&w=1280&h=720", "poster-pbr-diorama.png", false, 40, false, 1280, 720);
+await runCase("showcase-webgl2", "mode=showcase&backend=webgl2&poster=1", "showcase-webgl2.png", false, 40);
+if (arenaPath) {
+  await runCase("collision-arena-webgpu", "mode=arena&backend=webgpu&poster=1&w=1280&h=720", "poster-collision-arena.png", false, 40, false, 1280, 720);
+  await runCase("collision-arena-webgl2", "mode=arena&backend=webgl2&poster=1", "collision-arena-webgl2.png", false, 40);
+}
+if (nebulaPath) {
+  await runCase("nebula-poster-webgpu", "mode=nebula&backend=webgpu&poster=1&w=1280&h=720", "poster-nebula-drift.png", false, 40, false, 1280, 720);
+  await runCase("nebula-webgpu", "mode=nebula&backend=webgpu", "nebula-web-webgpu.png", true, 40);
+  await runCase("nebula-webgl2", "mode=nebula&backend=webgl2", "nebula-web-webgl2.png", true, 40);
+}
+if (terraPath) {
+  await runCase("terra-poster-webgpu", "mode=terra&backend=webgpu&poster=1&w=1280&h=720", "poster-terra-bot.png", false, 40, false, 1280, 720);
+  await runCase("terra-webgpu", "mode=terra&backend=webgpu", "terra-web-webgpu.png", false, 40, true);
+  await runCase("terra-webgl2", "mode=terra&backend=webgl2", "terra-web-webgl2.png", false, 40, true);
+}
+if (nebulaPath || terraPath) {
+  await runAudioWorkletCase();
+}
 } finally {
-  chrome.kill("SIGKILL");
+  if (chrome) chrome.kill("SIGKILL");
   server.close();
   await new Promise((r) => setTimeout(r, 200));
   try { fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch {}

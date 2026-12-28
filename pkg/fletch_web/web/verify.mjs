@@ -101,7 +101,7 @@ for (const b of [v3, i3, c3, u3, v2, i2, c2, tex, desc]) e.blood_free(b.p, b.n);
 const mv3 = must(8192 * 36), mi3 = must(24576 * 4), md3 = must(64 * 16), mu3 = must(32 * 400);
 const mv2 = must(4096 * 20), mi2 = must(8192 * 4), md2 = must(64 * 16), mtd = must(16 * 16), mtp = must(65536), mhdr = must(64);
 const msd3 = must(32 * 32), md3x = must(32 * 32), minst = must(64 * 80), md2x = must(128 * 32);
-const mrtd = must(8 * 32), mpfx = must(16 * 64), menv = must(144), msky = must(128), mehdr = must(64);
+const mrtd = must(8 * 32), mpfx = must(16 * 64), menv = must(144), msky = must(192), mehdr = must(64);
 const okM15 = e.fletch_web_build_m15_scene(
   640, 480, 0,
   mv3.p, 8192, mi3.p, 24576, md3.p, 64, mu3.p, 32,
@@ -163,7 +163,7 @@ for (const b of [mv3, mi3, md3, mu3, mv2, mi2, md2, mtd, mtp, mhdr, msd3, md3x, 
   const gv3 = must(256 * 36), gi3 = must(512 * 4), gd3 = must(32 * 16), gu3 = must(16 * 400);
   const gv2 = must(2048 * 20), gi2 = must(4096 * 4), gd2 = must(32 * 16), gtd = must(8 * 16), gtp = must(4096), ghdr = must(64);
   const gsd3 = must(16 * 32), gd3x = must(16 * 32), ginst = must(16 * 80), gd2x = must(64 * 32);
-  const grtd = must(4 * 32), gpfx = must(4 * 64), genv = must(144), gsky = must(128), gehdr = must(64);
+  const grtd = must(4 * 32), gpfx = must(4 * 64), genv = must(144), gsky = must(192), gehdr = must(64);
   const gmd = must(8 * 32), gmv = must(512 * 36), gmi = must(1024 * 4), gmc = must(4 * 4);
   const runGm = (cleanFlag) => e.fletch_web_build_gpumesh_frame(
     320, 240, 1, cleanFlag,
@@ -229,7 +229,7 @@ for (const b of [mv3, mi3, md3, mu3, mv2, mi2, md2, mtd, mtp, mhdr, msd3, md3x, 
   const hv3 = must(2048 * 36), hi3 = must(4096 * 4), hd3 = must(32 * 16), hu3 = must(32 * 400);
   const hv2 = must(2048 * 20), hi2 = must(4096 * 4), hd2 = must(32 * 16), htd = must(8 * 16), htp = must(4096), hhdr = must(64);
   const hsd3 = must(32 * 32), hd3x = must(32 * 32), hinst = must(16 * 80), hd2x = must(64 * 32);
-  const hrtd = must(8 * 32), hpfx = must(16 * 64), henv = must(144), hsky = must(128), hehdr = must(64);
+  const hrtd = must(8 * 32), hpfx = must(16 * 64), henv = must(144), hsky = must(192), hehdr = must(64);
   const okHdr = e.fletch_web_build_hdr_diorama_frame(
     320, 240, 2,
     hv3.p, 2048, hi3.p, 4096, hd3.p, 32, hu3.p, 32,
@@ -264,7 +264,7 @@ for (const b of [mv3, mi3, md3, mu3, mv2, mi2, md2, mtd, mtp, mhdr, msd3, md3x, 
   const dv3 = must(4096 * 36), di3 = must(12288 * 4), dd3 = must(32 * 16), du3 = must(32 * 400);
   const dv2 = must(2048 * 20), di2 = must(4096 * 4), dd2 = must(32 * 16), dtd = must(8 * 16), dtp = must(4096), dhdr = must(64);
   const dsd3 = must(32 * 32), dd3x = must(32 * 32), dinst = must(16 * 80), dd2x = must(64 * 32);
-  const drtd = must(8 * 32), dpfx = must(16 * 64), denv = must(144), dsky = must(128), dehdr = must(64);
+  const drtd = must(8 * 32), dpfx = must(16 * 64), denv = must(144), dsky = must(192), dehdr = must(64);
   const dext3 = must(944), dcdesc = must(8 * 40), dcdraw = must(8 * 1552), dcsrc = must(131072);
   const okM57 = e.fletch_web_build_m57_diorama_frame(
     320, 240, 8,
@@ -295,12 +295,12 @@ for (const b of [mv3, mi3, md3, mu3, mv2, mi2, md2, mtd, mtp, mhdr, msd3, md3x, 
   for (const b of [dv3, di3, dd3, du3, dv2, di2, dd2, dtd, dtp, dhdr, dsd3, dd3x, dinst, dd2x, drtd, dpfx, denv, dsky, dehdr, dext3, dcdesc, dcdraw, dcsrc]) e.blood_free(b.p, b.n);
 }
 
-// 9. Verify M85 scene export (128B skybox starfield/aurora, vec4 tangents, R5-03 custom 2D depth+shadow PostFX).
+// 9. Verify M85 scene export (192B skybox starfield/aurora/palette, vec4 tangents, R5-03 custom 2D depth+shadow PostFX).
 {
   const mv3 = must(4096 * 36), mi3 = must(12288 * 4), md3 = must(32 * 16), mu3 = must(32 * 400);
   const mv2 = must(2048 * 20), mi2 = must(4096 * 4), md2 = must(32 * 16), mtd = must(8 * 16), mtp = must(4096), mhdr = must(64);
   const msd3 = must(32 * 32), md3x = must(32 * 32), minst = must(16 * 80), md2x = must(64 * 32);
-  const mrtd = must(8 * 32), mpfx = must(16 * 64), menv = must(144), msky = must(128), mehdr = must(64);
+  const mrtd = must(8 * 32), mpfx = must(16 * 64), menv = must(144), msky = must(192), mehdr = must(64);
   const mext3 = must(944), mcdesc = must(8 * 40), mcdraw = must(8 * 1552), mcsrc = must(131072);
   const mc2desc = must(8 * 32), mc2draw = must(8 * 352), mc2src = must(65536);
   const mv3t = must(4096 * 16), mtmd = must(8 * 16), mtmt = must(4096 * 16), mtc = must(4 * 4);
@@ -316,8 +316,11 @@ for (const b of [mv3, mi3, md3, mu3, mv2, mi2, md2, mtd, mtp, mhdr, msd3, md3x, 
   ) >>> 0;
   assert.equal(okM85, 1, "fletch_web_build_m85_scene failed");
   const meh = new Uint32Array(e.memory.buffer, mehdr.p, 16);
-  const skyF = new Float32Array(e.memory.buffer, msky.p, 32);
+  const skyF = new Float32Array(e.memory.buffer, msky.p, 48);
   assert.ok(skyF[20] > 0.5 && skyF[21] > 0.5, `expected sky star_density/aurora_strength > 0.5, got ${skyF[20]},${skyF[21]}`);
+  let skyPalSum = 0;
+  for (let i = 32; i < 48; i++) skyPalSum += Math.abs(skyF[i]);
+  assert.ok(skyPalSum > 0.1, `expected non-zero 192B skybox palette floats at skyF[32..47], got sum=${skyPalSum}`);
   const c2dDescC = meh[14] & 0xFFFF;
   const c2dDrawC = meh[14] >>> 16;
   const c2dSrcB = meh[15];
@@ -343,7 +346,7 @@ for (const b of [mv3, mi3, md3, mu3, mv2, mi2, md2, mtd, mtp, mhdr, msd3, md3x, 
   const sv3 = must(65536 * 36), si3 = must(196608 * 4), sd3 = must(512 * 16), su3 = must(512 * 400);
   const sv2 = must(8192 * 20), si2 = must(24576 * 4), sd2 = must(128 * 16), std = must(64 * 16), stp = must(4194304), shdr = must(64);
   const ssd3 = must(256 * 32), sd3x = must(512 * 32), sinst = must(512 * 80), sd2x = must(128 * 32);
-  const srtd = must(16 * 32), spfx = must(24 * 64), senv = must(144), ssky = must(128), sehdr = must(64);
+  const srtd = must(16 * 32), spfx = must(24 * 64), senv = must(144), ssky = must(192), sehdr = must(64);
   const sext3 = must(944), scdesc = must(16 * 40), scdraw = must(32 * 1552), scsrc = must(262144);
   const sc2desc = must(8 * 32), sc2draw = must(8 * 352), sc2src = must(65536);
   const sv3t = must(65536 * 16), stmd = must(8 * 16), stmt = must(65536 * 16), stc = must(16);
@@ -372,7 +375,7 @@ for (const b of [mv3, mi3, md3, mu3, mv2, mi2, md2, mtd, mtp, mhdr, msd3, md3x, 
   const kv3 = must(2048 * 36), ki3 = must(4096 * 4), kd3 = must(32 * 16), ku3 = must(32 * 400);
   const kv2 = must(2048 * 20), ki2 = must(4096 * 4), kd2 = must(32 * 16), ktd = must(8 * 16), ktp = must(4096), khdr = must(64);
   const ksd3 = must(32 * 32), kd3x = must(32 * 32), kinst = must(32 * 80), kd2x = must(64 * 32);
-  const krtd = must(8 * 32), kpfx = must(8 * 64), kenv = must(144), ksky = must(128), kehdr = must(64);
+  const krtd = must(8 * 32), kpfx = must(8 * 64), kenv = must(144), ksky = must(192), kehdr = must(64);
   const kext3 = must(944), kcdesc = must(8 * 40), kcdraw = must(16 * 1552), kcsrc = must(131072);
   const kmd = must(8 * 32), kmv = must(4096 * 36), kmi = must(12288 * 4), kmc = must(4 * 4);
   const kv3t = must(4096 * 16), ktmd = must(8 * 16), ktmt = must(4096 * 16), ktc = must(4 * 4);
@@ -427,7 +430,7 @@ if (nebulaPath) {
   const nv3 = nm(32768 * 36), ni3 = nm(98304 * 4), nd3 = nm(64 * 16), nu3 = nm(64 * 400);
   const nv2 = nm(8192 * 20), ni2 = nm(24576 * 4), nd2 = nm(128 * 16), ntd = nm(32 * 16), ntp = nm(262144), nhdr = nm(64);
   const nsd3 = nm(32 * 32), nd3x = nm(64 * 32), ninstb = nm(64 * 80), nd2x = nm(128 * 32);
-  const nrtd = nm(8 * 32), npfx = nm(16 * 64), nenv = nm(144), nsky = nm(128), nehdr = nm(64);
+  const nrtd = nm(8 * 32), npfx = nm(16 * 64), nenv = nm(144), nsky = nm(192), nehdr = nm(64);
   const okN = ne.nebula_web_frame(
     st.p, inp.p, 0.016, 320, 240,
     nv3.p, 32768, ni3.p, 98304, nd3.p, 64, nu3.p, 64,
@@ -537,7 +540,7 @@ if (terraPath) {
   const tv3 = tm(16384 * 36), ti3 = tm(49152 * 4), td3 = tm(64 * 16), tu3 = tm(64 * 400);
   const tv2 = tm(8192 * 20), ti2 = tm(24576 * 4), td2 = tm(128 * 16), ttd = tm(32 * 16), ttp = tm(262144), thdr = tm(64);
   const tsd3 = tm(32 * 32), td3x = tm(64 * 32), tinstb = tm(64 * 80), td2x = tm(128 * 32);
-  const trtd = tm(8 * 32), tpfx = tm(16 * 64), tenv = tm(144), tsky = tm(128), tehdr = tm(64);
+  const trtd = tm(8 * 32), tpfx = tm(16 * 64), tenv = tm(144), tsky = tm(192), tehdr = tm(64);
   const apcm = tm(512 * 2 * 4);
   const runTerra = () => te.terra_web_frame(
     st.p, inp.p, 0.016, 640, 480,
@@ -746,7 +749,7 @@ if (arenaPath) {
   const av3 = am(65536 * 36), ai3 = am(196608 * 4), ad3 = am(512 * 16), au3 = am(512 * 400);
   const av2 = am(8192 * 20), ai2 = am(24576 * 4), ad2 = am(128 * 16), atd = am(64 * 16), atp = am(4194304), ahdr = am(64);
   const asd3 = am(256 * 32), ad3x = am(512 * 32), ainstb = am(512 * 80), ad2x = am(128 * 32);
-  const artd = am(16 * 32), apfx = am(24 * 64), aenv = am(144), asky = am(128), aehdr = am(64), aext3d = am(944);
+  const artd = am(16 * 32), apfx = am(24 * 64), aenv = am(144), asky = am(192), aehdr = am(64), aext3d = am(944);
   const runArena = () => ae.arena_web_frame(
     st.p, inp.p, 0.016, 320, 240, 0.48, 0.20, 0.0,
     av3.p, 65536, ai3.p, 196608, ad3.p, 512, au3.p, 512,
