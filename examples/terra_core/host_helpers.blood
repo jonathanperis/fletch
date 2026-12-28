@@ -15,6 +15,81 @@ pub fn parse_u64_ascii(s: str) -> Option<u64> {
     .Some(acc)
 }
 
+pub fn parse_smoke_frames(app_tag: str) -> Option<u64> needs { std.sys.Env, std.sys.Stdio } {
+    match std.sys.Env.var_non_empty("TERRA_SMOKE_FRAMES") {
+        .Some(raw) => match parse_u64_ascii(raw) {
+            .Some(v) => .Some(v),
+            .None => {
+                std.sys.Stdio.eprintln("${app_tag}: invalid TERRA_SMOKE_FRAMES '${raw}'")
+                .None
+            }
+        },
+        .None => .Some(0u64),
+    }
+}
+
+pub fn parse_max_mismatch(app_tag: str) -> Option<u64> needs { std.sys.Env, std.sys.Stdio } {
+    match std.sys.Env.var_non_empty("TERRA_MAX_MISMATCH") {
+        .Some(raw) => match parse_u64_ascii(raw) {
+            .Some(v) => .Some(v),
+            .None => {
+                std.sys.Stdio.eprintln("${app_tag}: invalid TERRA_MAX_MISMATCH '${raw}'")
+                .None
+            }
+        },
+        .None => .Some(512u64),
+    }
+}
+
+pub fn write_parity_pngs(
+    app_tag: str,
+    backend_tag: str,
+    gpu_path: str,
+    gpu_img: image.Image,
+    gpu_vc: u32,
+    sw_img: image.Image,
+    sw_vc: u32,
+    max_mismatch: u64,
+) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let sw_path = std.sys.Env.var_non_empty("TERRA_SW_PNG") ?? "${gpu_path}.sw.png"
+    try {
+        let diff_rep = image.diff(sw_img, gpu_img, image.DiffOptions.within(3u8))?
+        let gpu_png = fletch_2d.image_encode_png(gpu_img)?
+        let sw_png = fletch_2d.image_encode_png(sw_img)?
+        std.sys.Fs.write_atomic(gpu_path, gpu_png)?
+        std.sys.Fs.write_atomic(sw_path, sw_png)?
+        std.sys.Stdio.write_out(
+            "${app_tag} snapshots: ${backend_tag}=${gpu_png.len()}B (${gpu_path}) sw=${sw_png.len()}B (${sw_path}) vis_chunks=${gpu_vc}/${sw_vc} mismatched=${diff_rep.mismatched}\n",
+        )?
+        if gpu_vc != sw_vc || gpu_vc == 0u32 {
+            std.sys.Stdio.eprintln("${app_tag}: visible chunk mismatch (${gpu_vc} vs ${sw_vc})")
+            return 1u8
+        }
+        if diff_rep.mismatched > max_mismatch {
+            std.sys.Stdio.eprintln("${app_tag}: ${backend_tag}/SW mismatch ${diff_rep.mismatched} > ${max_mismatch}")
+            return 1u8
+        }
+        0u8
+    } catch {
+        image.Error.Malformed => {
+            std.sys.Stdio.eprintln("${app_tag}: PNG/diff failed (Malformed)")
+            1u8
+        }
+        image.Error.Unsupported => {
+            std.sys.Stdio.eprintln("${app_tag}: PNG/diff failed (Unsupported)")
+            1u8
+        }
+        image.Error.PixelLimit { .. } => {
+            std.sys.Stdio.eprintln("${app_tag}: PNG/diff failed (PixelLimit)")
+            1u8
+        }
+        e => {
+            std.sys.Stdio.eprintln("${app_tag}: snapshot write failed: ${e}")
+            1u8
+        }
+    }
+}
+
 pub fn make_demo_world(seed: u64, screen_w: u32, screen_h: u32) -> TerraWorld {
     let w = TerraWorld.new(seed)
     for i in 0..56u64 {
