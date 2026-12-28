@@ -88,13 +88,69 @@ priv fn read_wav_u32_le(bytes: [u8], pos: u64) -> Option<u32> {
     )
 }
 
+priv const MAX_EAGER_AUDIO_FRAMES: u64 = 48000u64 * 600u64
+
+priv fn sat_u32(v: u64) -> u32 {
+    if v > 0xFFFFFFFFu64 { 0xFFFFFFFFu32 } else { v.to_u32() }
+}
+
+priv fn downmix_wav_frame(bytes: [u8], f_off: u64, ch: u64, bps: u64, eff_fmt: u16, bits: u16) -> (f32, f32) {
+    if ch == 1u64 {
+        let s = decode_wav_sample(bytes, f_off, eff_fmt, bits)
+        return (s, s)
+    }
+    if ch == 2u64 {
+        return (
+            decode_wav_sample(bytes, f_off, eff_fmt, bits),
+            decode_wav_sample(bytes, f_off + bps, eff_fmt, bits),
+        )
+    }
+    let inv_g = 1.0f32 / (1.0f32 + 0.70710678f32 * ((ch - 2u64).to_f32() * 0.5f32))
+    let dl = 0.0f32
+    let dr = 0.0f32
+    for c in 0..ch {
+        let s = decode_wav_sample(bytes, f_off + c * bps, eff_fmt, bits)
+        if c == 0u64 {
+            dl = dl + s
+        } else if c == 1u64 {
+            dr = dr + s
+        } else if ch == 3u64 || (ch >= 5u64 && c == 2u64) {
+            let cw = s * 0.70710678f32
+            dl = dl + cw
+            dr = dr + cw
+        } else if ch >= 6u64 && c == 3u64 {
+            let lw = s * 0.5f32
+            dl = dl + lw
+            dr = dr + lw
+        } else if (c & 1u64) == 0u64 {
+            dl = dl + s * 0.70710678f32
+        } else {
+            dr = dr + s * 0.70710678f32
+        }
+    }
+    (std.f32.clamp(dl * inv_g, -1.0f32, 1.0f32), std.f32.clamp(dr * inv_g, -1.0f32, 1.0f32))
+}
+
+priv fn wav_extensible_subformat(bytes: [u8], payload: u64, chunk_size: u64) -> u16 {
+    if chunk_size < 40u64 || payload + 40u64 > bytes.len() { return 0u16 }
+    let tag = read_wav_u16_le(bytes, payload + 24u64) ?? 0u16
+    let z2 = read_wav_u16_le(bytes, payload + 26u64) ?? 1u16
+    if z2 != 0u16 { return 0u16 }
+    let tail: [u8; 12] = [0x00u8, 0x00u8, 0x10u8, 0x00u8, 0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8]
+    for i in 0..12u64 {
+        if bytes[payload + 28u64 + i] != tail[i] { return 0u16 }
+    }
+    tag
+}
+
 priv fn wav_tag_eq(bytes: [u8], pos: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
     pos <= bytes.len() && bytes.len() - pos >= 4u64 &&
         bytes[pos] == a && bytes[pos + 1u64] == b &&
         bytes[pos + 2u64] == c && bytes[pos + 3u64] == d
 }
 
-/// Bounds-checked RIFF/WAVE decoder supporting PCM8, PCM16, and IEEE float32 (mono or stereo).
+/// Bounds-checked RIFF/WAVE decoder supporting PCM8/16/24/32, IEEE float32, and
+/// `WAVE_FORMAT_EXTENSIBLE` (1..8 channels downmixed to stereo).
 pub fn SoundClip.from_wav_bytes(bytes: [u8]) -> SoundClip fails { AudioError } {
     if bytes.len() < 12u64 { fail AudioError.InvalidWav }
     if !wav_tag_eq(bytes, 0u64, 'R', 'I', 'F', 'F') ||
@@ -103,6 +159,7 @@ pub fn SoundClip.from_wav_bytes(bytes: [u8]) -> SoundClip fails { AudioError } {
     }
 
     let audio_fmt: u16 = 0u16
+    let eff_fmt: u16 = 0u16
     let channels: u16 = 0u16
     let sample_rate: u32 = 0u32
     let bits_per_sample: u16 = 0u16
@@ -125,6 +182,13 @@ pub fn SoundClip.from_wav_bytes(bytes: [u8]) -> SoundClip fails { AudioError } {
             channels = read_wav_u16_le(bytes, payload + 2u64) ?? 0u16
             sample_rate = read_wav_u32_le(bytes, payload + 4u64) ?? 0u32
             bits_per_sample = read_wav_u16_le(bytes, payload + 14u64) ?? 0u16
+            eff_fmt = if audio_fmt == 0xFFFEu16 {
+                let sub = wav_extensible_subformat(bytes, payload, chunk_size)
+                if sub == 0u16 { fail AudioError.UnsupportedFormat }
+                sub
+            } else {
+                audio_fmt
+            }
             have_fmt = true
         } else if wav_tag_eq(bytes, pos, 'd', 'a', 't', 'a') {
             data_off = payload
@@ -139,27 +203,24 @@ pub fn SoundClip.from_wav_bytes(bytes: [u8]) -> SoundClip fails { AudioError } {
     if !have_fmt || !have_data || sample_rate == 0u32 {
         fail AudioError.InvalidWav
     }
-    if channels != 1u16 && channels != 2u16 {
+    if channels == 0u16 || channels > 8u16 {
         fail AudioError.UnsupportedFormat
     }
 
     let bytes_per_sample = (bits_per_sample / 8u16).to_u64()
-    if (audio_fmt == 1u16 && (bits_per_sample == 8u16 || bits_per_sample == 16u16)) ||
-       (audio_fmt == 3u16 && bits_per_sample == 32u16) {
+    if (eff_fmt == 1u16 && (bits_per_sample == 8u16 || bits_per_sample == 16u16 || bits_per_sample == 24u16 || bits_per_sample == 32u16)) ||
+       (eff_fmt == 3u16 && bits_per_sample == 32u16) {
         let frame_stride = bytes_per_sample * channels.to_u64()
         if frame_stride == 0u64 { fail AudioError.InvalidWav }
         let frame_count = data_len / frame_stride
+        if frame_count > MAX_EAGER_AUDIO_FRAMES { fail AudioError.UnsupportedFormat }
         let samples: Vec<f32> = Vec.with_capacity(frame_count * 2u64)
+        let ch64 = channels.to_u64()
         for f in 0..frame_count {
             let f_off = data_off + f * frame_stride
-            let l = decode_wav_sample(bytes, f_off, audio_fmt, bits_per_sample)
-            let r = if channels == 2u16 {
-                decode_wav_sample(bytes, f_off + bytes_per_sample, audio_fmt, bits_per_sample)
-            } else {
-                l
-            }
-            samples.push(l)
-            samples.push(r)
+            let pair = downmix_wav_frame(bytes, f_off, ch64, bytes_per_sample, eff_fmt, bits_per_sample)
+            samples.push(pair.0)
+            samples.push(pair.1)
         }
         return SoundClip { sample_rate, channels: 2u32, samples }
     }
@@ -172,6 +233,18 @@ priv fn decode_wav_sample(bytes: [u8], off: u64, audio_fmt: u16, bits: u16) -> f
     } else if audio_fmt == 1u16 && bits == 16u16 {
         let raw = (bytes[off].to_u16() | (bytes[off + 1u64].to_u16() << 8u16)).to_i16()
         raw.to_f32() / 32768.0f32
+    } else if audio_fmt == 1u16 && bits == 24u16 {
+        let raw24 = bytes[off].to_u32() |
+            (bytes[off + 1u64].to_u32() << 8u32) |
+            (bytes[off + 2u64].to_u32() << 16u32)
+        let signed = if (raw24 & 0x800000u32) != 0u32 { raw24.to_i32() - 16777216 } else { raw24.to_i32() }
+        signed.to_f32() / 8388608.0f32
+    } else if audio_fmt == 1u16 && bits == 32u16 {
+        let raw32 = (bytes[off].to_u32() |
+            (bytes[off + 1u64].to_u32() << 8u32) |
+            (bytes[off + 2u64].to_u32() << 16u32) |
+            (bytes[off + 3u64].to_u32() << 24u32)).to_i32()
+        std.f32.clamp((raw32.to_f64() / 2147483648.0).to_f32(), -1.0f32, 1.0f32)
     } else {
         let bits32 = bytes[off].to_u32() |
             (bytes[off + 1u64].to_u32() << 8u32) |
@@ -214,17 +287,44 @@ pub fn SoundClip.from_flac_bytes(bytes: [u8]) -> SoundClip fails { AudioError } 
     let frame_stride = ch * bps
     if frame_stride == 0u64 { fail AudioError.InvalidFlac }
     let frame_count = decoded.pcm_le.len() / frame_stride
+    if frame_count > MAX_EAGER_AUDIO_FRAMES { fail AudioError.UnsupportedFormat }
     let samples: Vec<f32> = Vec.with_capacity(frame_count * 2u64)
+    let inv_g = if ch > 2u64 { 1.0f32 / (1.0f32 + 0.70710678f32 * ((ch - 2u64).to_f32() * 0.5f32)) } else { 1.0f32 }
     for fi in 0..frame_count {
         let base = fi * frame_stride
-        let l = decode_flac_signed_sample(decoded.pcm_le, base, bits, bps)
-        let r = if ch >= 2u64 {
-            decode_flac_signed_sample(decoded.pcm_le, base + bps, bits, bps)
+        if ch == 1u64 {
+            let l = decode_flac_signed_sample(decoded.pcm_le, base, bits, bps)
+            samples.push(l)
+            samples.push(l)
+        } else if ch == 2u64 {
+            samples.push(decode_flac_signed_sample(decoded.pcm_le, base, bits, bps))
+            samples.push(decode_flac_signed_sample(decoded.pcm_le, base + bps, bits, bps))
         } else {
-            l
+            let dl = 0.0f32
+            let dr = 0.0f32
+            for c in 0..ch {
+                let s = decode_flac_signed_sample(decoded.pcm_le, base + c * bps, bits, bps)
+                if c == 0u64 {
+                    dl = dl + s
+                } else if c == 1u64 {
+                    dr = dr + s
+                } else if ch == 3u64 || (ch >= 5u64 && c == 2u64) {
+                    let cw = s * 0.70710678f32
+                    dl = dl + cw
+                    dr = dr + cw
+                } else if ch >= 6u64 && c == 3u64 {
+                    let lw = s * 0.5f32
+                    dl = dl + lw
+                    dr = dr + lw
+                } else if (c & 1u64) == 0u64 {
+                    dl = dl + s * 0.70710678f32
+                } else {
+                    dr = dr + s * 0.70710678f32
+                }
+            }
+            samples.push(std.f32.clamp(dl * inv_g, -1.0f32, 1.0f32))
+            samples.push(std.f32.clamp(dr * inv_g, -1.0f32, 1.0f32))
         }
-        samples.push(l)
-        samples.push(r)
     }
     SoundClip { sample_rate: sr, channels: 2u32, samples }
 }
@@ -263,7 +363,7 @@ priv fn next_sound_gen(gen: u32) -> u32 {
 
 pub fn SoundSlotMap.insert(mut m: SoundSlotMap, move clip: SoundClip) -> SoundId {
     let sample_rate = clip.sample_rate
-    let frames = clip.frames().to_u32()
+    let frames = sat_u32(clip.frames())
     if m.free_list.len() > 0u64 {
         let idx = m.free_list.try_pop() ?? 0u32
         let slot_i = idx.to_u64()
@@ -376,7 +476,7 @@ priv fn effect_tag(e: AudioEffect) -> u8 {
 }
 
 /// Computes RBJ Audio EQ Cookbook 2nd-order resonant low-pass biquad coefficients `(b0, b1, b2, a1, a2)`.
-priv fn rbj_lowpass_q_coeffs(cutoff_hz: f32, q: f32, sample_rate: f32) -> (f32, f32, f32, f32, f32) {
+pub fn rbj_lowpass_q_coeffs(cutoff_hz: f32, q: f32, sample_rate: f32) -> (f32, f32, f32, f32, f32) {
     let sr = safe_clamp(sample_rate, 80.0f32, 384000.0f32, 48000.0f32).to_f64()
     let nyq = sr * 0.5
     let fc = safe_clamp(cutoff_hz, 20.0f32, (nyq * 0.95).to_f32(), 1200.0f32).to_f64()
@@ -399,7 +499,7 @@ priv fn rbj_lowpass_q_coeffs(cutoff_hz: f32, q: f32, sample_rate: f32) -> (f32, 
 }
 
 /// Computes RBJ Audio EQ Cookbook 2nd-order high-shelf biquad coefficients `(b0, b1, b2, a1, a2)`.
-priv fn rbj_highshelf_coeffs(freq_hz: f32, gain_db: f32, sample_rate: f32) -> (f32, f32, f32, f32, f32) {
+pub fn rbj_highshelf_coeffs(freq_hz: f32, gain_db: f32, sample_rate: f32) -> (f32, f32, f32, f32, f32) {
     let sr = safe_clamp(sample_rate, 80.0f32, 384000.0f32, 48000.0f32).to_f64()
     let nyq = sr * 0.5
     let fc = safe_clamp(freq_hz, 20.0f32, (nyq * 0.95).to_f32(), 4000.0f32).to_f64()
@@ -899,6 +999,19 @@ priv fn refill_music_stream(mut slot: MusicSlot) -> bool {
 
 priv struct DspChain {
     effects: [EffectSlot; 4]
+    cached_valid: [bool; 4]
+    cached_sr: [f32; 4]
+    cached_p0: [f32; 4]
+    cached_p1: [f32; 4]
+    c_b0: [f32; 4]
+    c_b1: [f32; 4]
+    c_b2: [f32; 4]
+    c_a1: [f32; 4]
+    c_a2: [f32; 4]
+    c_damp: [f32; 4]
+    cur_gain: [f32; 4]
+    cur_drive: [f32; 4]
+    param_init: [bool; 4]
     has_active: bool
     delay_bufs: Vec<Vec<f32>>
     delay_writes: [u64; 4]
@@ -924,6 +1037,19 @@ priv fn DspChain.new() -> DspChain {
     }
     DspChain {
         effects: [EffectSlot {}; 4],
+        cached_valid: [false; 4],
+        cached_sr: [0.0f32; 4],
+        cached_p0: [0.0f32; 4],
+        cached_p1: [0.0f32; 4],
+        c_b0: [1.0f32; 4],
+        c_b1: [0.0f32; 4],
+        c_b2: [0.0f32; 4],
+        c_a1: [0.0f32; 4],
+        c_a2: [0.0f32; 4],
+        c_damp: [0.0f32; 4],
+        cur_gain: [1.0f32; 4],
+        cur_drive: [1.0f32; 4],
+        param_init: [false; 4],
         has_active: false,
         delay_bufs,
         delay_writes: [0u64; 4],
@@ -978,6 +1104,8 @@ priv fn DspChain.set_effect(mut c: DspChain, slot: u32, effect: AudioEffect, rev
         c.effects[idx].effect = effect
     } else {
         c.effects[idx] = EffectSlot { effect }
+        c.cached_valid[idx] = false
+        c.param_init[idx] = false
     }
     let active = false
     for i in 0..MAX_EFFECT_SLOTS {
@@ -989,6 +1117,8 @@ priv fn DspChain.set_effect(mut c: DspChain, slot: u32, effect: AudioEffect, rev
 priv fn DspChain.clear(mut c: DspChain) {
     for i in 0..MAX_EFFECT_SLOTS {
         c.effects[i] = EffectSlot {}
+        c.cached_valid[i] = false
+        c.param_init[i] = false
         for elem in mut c.delay_bufs[i] { elem = 0.0f32 }
         c.delay_writes[i] = 0u64
         for elem in mut c.reverb_bufs[i] { elem = 0.0f32 }
@@ -1011,16 +1141,23 @@ priv fn DspChain.process(
     reverb_total: u64,
 ) {
     if !c.has_active || frames == 0u64 { return }
-    let sample_count = frames * 2u64
     let dt = 1.0f32 / sr_f
     for ei in 0..MAX_EFFECT_SLOTS {
         match c.effects[ei].effect {
             .None => {}
             .Gain { gain } => {
-                let g = safe_clamp(gain, 0.0f32, 4.0f32, 1.0f32)
-                for i in 0..sample_count {
-                    buf[i] = dsp_flush(buf[i]) * g
+                let g_tgt = safe_clamp(gain, 0.0f32, 4.0f32, 1.0f32)
+                let g_start = if c.param_init[ei] { c.cur_gain[ei] } else { g_tgt }
+                let inv_m1 = if frames > 1u64 { 1.0f32 / (frames - 1u64).to_f32() } else { 0.0f32 }
+                let dg = g_tgt - g_start
+                for fi in 0..frames {
+                    let g = g_start + dg * (fi.to_f32() * inv_m1)
+                    let b = fi * 2u64
+                    buf[b] = dsp_flush(buf[b]) * g
+                    buf[b + 1u64] = dsp_flush(buf[b + 1u64]) * g
                 }
+                c.cur_gain[ei] = g_tgt
+                c.param_init[ei] = true
             }
             .LowPass { cutoff_hz } => {
                 let fc = safe_clamp(cutoff_hz, 20.0f32, sr_f * 0.45f32, 1200.0f32)
@@ -1097,7 +1234,16 @@ priv fn DspChain.process(
                 if c.reverb_bufs[ei].len() >= reverb_total {
                     let room = safe_clamp(room_size, 0.0f32, 1.0f32, 0.5f32)
                     let raw_damp = safe_clamp(damping, 0.0f32, 0.95f32, 0.5f32)
-                    let damp = std.f32.clamp(1.0f32 - std.f32.pow(1.0f32 - raw_damp, 44100.0f32 / sr_f), 0.0f32, 0.99f32)
+                    let damp = if c.cached_valid[ei] && c.cached_sr[ei] == sr_f && c.cached_p0[ei] == raw_damp {
+                        c.c_damp[ei]
+                    } else {
+                        let d_val = std.f32.clamp(1.0f32 - std.f32.pow(1.0f32 - raw_damp, 44100.0f32 / sr_f), 0.0f32, 0.99f32)
+                        c.cached_valid[ei] = true
+                        c.cached_sr[ei] = sr_f
+                        c.cached_p0[ei] = raw_damp
+                        c.c_damp[ei] = d_val
+                        d_val
+                    }
                     let damp2 = 1.0f32 - damp
                     let fb = std.f32.clamp(0.70f32 + 0.28f32 * room, 0.70f32, 0.98f32)
                     let mx = safe_clamp(mix, 0.0f32, 1.0f32, 0.3f32)
@@ -1166,7 +1312,9 @@ priv fn DspChain.process(
                     let base_d = std.f32.clamp(std.num.max(12.0f32, depth + 2.0f32) * 0.001f32 * sr_f, 2.0f32, max_base)
                     let depth_f = std.f32.clamp(depth * 0.001f32 * sr_f, 0.5f32, base_d - 1.0f32)
                     let phase_step = std.f32.TAU * rate / sr_f
-                    let ph = dsp_flush(c.chorus_phases[ei])
+                    let ph_cur = dsp_flush(c.chorus_phases[ei])
+                    let (osc_s, osc_c) = std.f32.sin_cos(ph_cur)
+                    let (step_s, step_c) = std.f32.sin_cos(phase_step)
                     let wp = c.chorus_writes[ei]
                     if wp >= c_frames { wp = 0u64 }
                     let c_f = c_frames.to_f32()
@@ -1177,9 +1325,8 @@ priv fn DspChain.process(
                         let wb = wp * 2u64
                         c.chorus_bufs[ei][wb] = il
                         c.chorus_bufs[ei][wb + 1u64] = ir
-                        let sc = std.f32.sin_cos(ph)
-                        let dl_f = std.f32.clamp(base_d + sc.0 * depth_f, 1.0f32, c_f - 2.0f32)
-                        let dr_f = std.f32.clamp(base_d + sc.1 * depth_f, 1.0f32, c_f - 2.0f32)
+                        let dl_f = std.f32.clamp(base_d + osc_s * depth_f, 1.0f32, c_f - 2.0f32)
+                        let dr_f = std.f32.clamp(base_d + osc_c * depth_f, 1.0f32, c_f - 2.0f32)
                         let rp_l = wp.to_f32() - dl_f
                         if rp_l < 0.0f32 { rp_l = rp_l + c_f }
                         let rp_r = wp.to_f32() - dr_f
@@ -1195,29 +1342,52 @@ priv fn DspChain.process(
                         buf[b] = il * dry + wl * wet
                         buf[b + 1u64] = ir * dry + wr * wet
                         wp = if wp + 1u64 >= c_frames { 0u64 } else { wp + 1u64 }
-                        ph = ph + phase_step
-                        if ph >= std.f32.TAU { ph = ph - std.f32.floor(ph / std.f32.TAU) * std.f32.TAU }
+                        let next_s = osc_s * step_c + osc_c * step_s
+                        let next_c = osc_c * step_c - osc_s * step_s
+                        osc_s = next_s
+                        osc_c = next_c
                     }
+                    let ph_next = ph_cur + phase_step * frames.to_f32()
+                    if ph_next >= std.f32.TAU { ph_next = ph_next - std.f32.floor(ph_next / std.f32.TAU) * std.f32.TAU }
                     c.chorus_writes[ei] = wp
-                    c.chorus_phases[ei] = ph
+                    c.chorus_phases[ei] = ph_next
                 }
             }
             .SoftClip { drive } => {
-                let d = safe_clamp(drive, 0.1f32, 10.0f32, 1.0f32)
-                for i in 0..sample_count {
-                    buf[i] = pade_tanh(buf[i] * d)
+                let d_tgt = safe_clamp(drive, 0.1f32, 10.0f32, 1.0f32)
+                let d_start = if c.param_init[ei] { c.cur_drive[ei] } else { d_tgt }
+                let inv_m1 = if frames > 1u64 { 1.0f32 / (frames - 1u64).to_f32() } else { 0.0f32 }
+                let dd = d_tgt - d_start
+                for fi in 0..frames {
+                    let d = d_start + dd * (fi.to_f32() * inv_m1)
+                    let b = fi * 2u64
+                    buf[b] = pade_tanh(buf[b] * d)
+                    buf[b + 1u64] = pade_tanh(buf[b + 1u64] * d)
                 }
+                c.cur_drive[ei] = d_tgt
+                c.param_init[ei] = true
             }
             .LowPassQ { cutoff_hz, q } => {
-                let coeffs = rbj_lowpass_q_coeffs(cutoff_hz, q, sr_f)
+                if !c.cached_valid[ei] || c.cached_sr[ei] != sr_f || c.cached_p0[ei] != cutoff_hz || c.cached_p1[ei] != q {
+                    let coeffs = rbj_lowpass_q_coeffs(cutoff_hz, q, sr_f)
+                    c.c_b0[ei] = coeffs.0
+                    c.c_b1[ei] = coeffs.1
+                    c.c_b2[ei] = coeffs.2
+                    c.c_a1[ei] = coeffs.3
+                    c.c_a2[ei] = coeffs.4
+                    c.cached_sr[ei] = sr_f
+                    c.cached_p0[ei] = cutoff_hz
+                    c.cached_p1[ei] = q
+                    c.cached_valid[ei] = true
+                }
                 let st = audio_apply_biquad_stereo(
                     mut buf,
                     frames,
-                    coeffs.0,
-                    coeffs.1,
-                    coeffs.2,
-                    coeffs.3,
-                    coeffs.4,
+                    c.c_b0[ei],
+                    c.c_b1[ei],
+                    c.c_b2[ei],
+                    c.c_a1[ei],
+                    c.c_a2[ei],
                     c.effects[ei].bq_z1_l,
                     c.effects[ei].bq_z2_l,
                     c.effects[ei].bq_z1_r,
@@ -1229,15 +1399,26 @@ priv fn DspChain.process(
                 c.effects[ei].bq_z2_r = st.3
             }
             .HighShelf { freq_hz, gain_db } => {
-                let coeffs = rbj_highshelf_coeffs(freq_hz, gain_db, sr_f)
+                if !c.cached_valid[ei] || c.cached_sr[ei] != sr_f || c.cached_p0[ei] != freq_hz || c.cached_p1[ei] != gain_db {
+                    let coeffs = rbj_highshelf_coeffs(freq_hz, gain_db, sr_f)
+                    c.c_b0[ei] = coeffs.0
+                    c.c_b1[ei] = coeffs.1
+                    c.c_b2[ei] = coeffs.2
+                    c.c_a1[ei] = coeffs.3
+                    c.c_a2[ei] = coeffs.4
+                    c.cached_sr[ei] = sr_f
+                    c.cached_p0[ei] = freq_hz
+                    c.cached_p1[ei] = gain_db
+                    c.cached_valid[ei] = true
+                }
                 let st = audio_apply_biquad_stereo(
                     mut buf,
                     frames,
-                    coeffs.0,
-                    coeffs.1,
-                    coeffs.2,
-                    coeffs.3,
-                    coeffs.4,
+                    c.c_b0[ei],
+                    c.c_b1[ei],
+                    c.c_b2[ei],
+                    c.c_a1[ei],
+                    c.c_a2[ei],
                     c.effects[ei].bq_z1_l,
                     c.effects[ei].bq_z2_l,
                     c.effects[ei].bq_z1_r,
@@ -1618,8 +1799,21 @@ pub fn Mixer.is_sound_playing(m: Mixer, id: SoundId) -> bool {
 
 pub fn Mixer.set_voice_volume(mut m: Mixer, voice_idx: i32, volume: f32) {
     if voice_idx < 0 || voice_idx.to_u64() >= MAX_VOICES { return }
-    if m.voices[voice_idx.to_u64()].active {
-        m.voices[voice_idx.to_u64()].volume = safe_clamp(volume, 0.0f32, 2.0f32, 1.0f32)
+    let u = voice_idx.to_u64()
+    if m.voices[u].active {
+        let v = safe_clamp(volume, 0.0f32, 2.0f32, 1.0f32)
+        if m.voices[u].spatial {
+            let ratio = if m.voices[u].base_volume > 1e-6f32 {
+                m.voices[u].volume / m.voices[u].base_volume
+            } else {
+                1.0f32
+            }
+            m.voices[u].base_volume = v
+            m.voices[u].volume = safe_clamp(v * ratio, 0.0f32, 2.0f32, v)
+        } else {
+            m.voices[u].base_volume = v
+            m.voices[u].volume = v
+        }
     }
 }
 
@@ -1651,7 +1845,7 @@ pub fn Mixer.play_3d_on_bus_priority(
     priority: i32,
 ) -> i32 {
     if !m.sounds.is_valid(id) || id.frames == 0u32 { return -1 }
-    let sm = compute_spatial_params(m.listener, source)
+    let sm = compute_spatial_params_sr(m.listener, source, m.sample_rate.to_f32())
     let base_vol = safe_clamp(volume, 0.0f32, 2.0f32, 1.0f32)
     let vi = m.play_on_bus_priority(id, bus, base_vol * sm.gain, sm.pan, sm.pitch_scale, looping, priority)
     if vi >= 0 {
@@ -1701,7 +1895,7 @@ pub fn Mixer.update_voice_3d(mut m: Mixer, voice_idx: i32, source: AudioSource3D
     if voice_idx < 0 || voice_idx.to_u64() >= MAX_VOICES { return }
     let u = voice_idx.to_u64()
     if !m.voices[u].active { return }
-    let sm = compute_spatial_params(m.listener, source)
+    let sm = compute_spatial_params_sr(m.listener, source, m.sample_rate.to_f32())
     m.voices[u].volume = m.voices[u].base_volume * sm.gain
     m.voices[u].pan = sm.pan
     m.voices[u].pitch = sm.pitch_scale
@@ -1788,7 +1982,7 @@ pub fn Mixer.insert_music_qoa(mut m: Mixer, move stream: QoaStream) -> MusicId f
             let gen = m.music[i].gen
             reset_music_slot(mut m.music[i], .Qoa, sr, total)
             m.music[i].qoa = .Some(move stream)
-            return MusicId { id: i.to_u32(), gen, sample_rate: sr, total_frames: total.to_u32() }
+            return MusicId { id: i.to_u32(), gen, sample_rate: sr, total_frames: sat_u32(total) }
         }
     }
     fail AudioError.InvalidMusic
@@ -1813,7 +2007,7 @@ pub fn Mixer.insert_music_wav(mut m: Mixer, move clip: SoundClip) -> MusicId fai
             let gen = m.music[i].gen
             reset_music_slot(mut m.music[i], .Wav, sr, total)
             m.music[i].wav = .Some(move clip)
-            return MusicId { id: i.to_u32(), gen, sample_rate: sr, total_frames: total.to_u32() }
+            return MusicId { id: i.to_u32(), gen, sample_rate: sr, total_frames: sat_u32(total) }
         }
     }
     fail AudioError.InvalidMusic
@@ -1832,7 +2026,7 @@ pub fn Mixer.insert_music_ogg(mut m: Mixer, move stream: OggStream) -> MusicId f
             let gen = m.music[i].gen
             reset_music_slot(mut m.music[i], .Ogg, sr, total)
             m.music[i].ogg = .Some(move stream)
-            return MusicId { id: i.to_u32(), gen, sample_rate: sr, total_frames: total.to_u32() }
+            return MusicId { id: i.to_u32(), gen, sample_rate: sr, total_frames: sat_u32(total) }
         }
     }
     fail AudioError.InvalidMusic
@@ -1851,7 +2045,7 @@ pub fn Mixer.insert_music_mp3(mut m: Mixer, move stream: Mp3Stream) -> MusicId f
             let gen = m.music[i].gen
             reset_music_slot(mut m.music[i], .Mp3, sr, total)
             m.music[i].mp3 = .Some(move stream)
-            return MusicId { id: i.to_u32(), gen, sample_rate: sr, total_frames: total.to_u32() }
+            return MusicId { id: i.to_u32(), gen, sample_rate: sr, total_frames: sat_u32(total) }
         }
     }
     fail AudioError.InvalidMusic
@@ -2330,6 +2524,19 @@ priv fn eval_fade_gain(start: f32, target: f32, elapsed: u64, total: u64, eq_pow
     }
 }
 
+priv fn declick_mix_block(mut bus_buf: [f32], chunk_frames: u64, rem: u64, dl0: f32, dr0: f32) -> u64 {
+    let dn = std.num.min(rem, chunk_frames)
+    let inv_dc = 1.0f32 / DECLICK_FRAMES.to_f32()
+    for fi in 0..dn {
+        let k = rem - fi
+        let env = k.to_f32() * inv_dc
+        let base = fi * 2u64
+        bus_buf[base] = dsp_flush(bus_buf[base] + dl0 * env)
+        bus_buf[base + 1u64] = dsp_flush(bus_buf[base + 1u64] + dr0 * env)
+    }
+    rem - dn
+}
+
 /// Renders interleaved stereo `f32` frames into `out` with zero heap allocations.
 /// Processes in fixed 256-frame blocks using per-bus staging buffers, proved linear gain ramps,
 /// per-bus DSP, smooth pause/stop de-clicking, and gapless linear-interpolated QOA looping.
@@ -2409,20 +2616,15 @@ pub fn Mixer.render_interleaved(mut m: Mixer, mut out: [f32]) -> u64 {
         for vi in 0..MAX_VOICES {
             if m.voice_ramp[vi].declick_rem > 0u64 {
                 let dbi = audio_bus_index(m.voice_ramp[vi].declick_bus)
-                let dn = std.num.min(m.voice_ramp[vi].declick_rem, chunk_frames)
-                let rem = m.voice_ramp[vi].declick_rem
-                let dl0 = m.voice_ramp[vi].declick_l
-                let dr0 = m.voice_ramp[vi].declick_r
-                let inv_dc = 1.0f32 / DECLICK_FRAMES.to_f32()
-                for fi in 0..dn {
-                    let k = rem - fi
-                    let env = k.to_f32() * inv_dc
-                    let base = fi * 2u64
-                    m.bus_bufs[dbi][base] = dsp_flush(m.bus_bufs[dbi][base] + dl0 * env)
-                    m.bus_bufs[dbi][base + 1u64] = dsp_flush(m.bus_bufs[dbi][base + 1u64] + dr0 * env)
-                }
-                m.voice_ramp[vi].declick_rem = rem - dn
-                if m.voice_ramp[vi].declick_rem == 0u64 {
+                let next_rem = declick_mix_block(
+                    mut m.bus_bufs[dbi],
+                    chunk_frames,
+                    m.voice_ramp[vi].declick_rem,
+                    m.voice_ramp[vi].declick_l,
+                    m.voice_ramp[vi].declick_r,
+                )
+                m.voice_ramp[vi].declick_rem = next_rem
+                if next_rem == 0u64 {
                     m.voice_ramp[vi].declick_l = 0.0f32
                     m.voice_ramp[vi].declick_r = 0.0f32
                 }
@@ -2533,20 +2735,15 @@ pub fn Mixer.render_interleaved(mut m: Mixer, mut out: [f32]) -> u64 {
             let bi = audio_bus_index(m.music[mi].bus)
             if !m.music[mi].playing || m.music[mi].paused {
                 if m.music[mi].declick_rem > 0u64 {
-                    let dn = std.num.min(m.music[mi].declick_rem, chunk_frames)
-                    let rem = m.music[mi].declick_rem
-                    let dl0 = m.music[mi].declick_l
-                    let dr0 = m.music[mi].declick_r
-                    let inv_dc = 1.0f32 / DECLICK_FRAMES.to_f32()
-                    for fi in 0..dn {
-                        let k = rem - fi
-                        let env = k.to_f32() * inv_dc
-                        let base = fi * 2u64
-                        m.bus_bufs[bi][base] = dsp_flush(m.bus_bufs[bi][base] + dl0 * env)
-                        m.bus_bufs[bi][base + 1u64] = dsp_flush(m.bus_bufs[bi][base + 1u64] + dr0 * env)
-                    }
-                    m.music[mi].declick_rem = rem - dn
-                    if m.music[mi].declick_rem == 0u64 {
+                    let next_rem = declick_mix_block(
+                        mut m.bus_bufs[bi],
+                        chunk_frames,
+                        m.music[mi].declick_rem,
+                        m.music[mi].declick_l,
+                        m.music[mi].declick_r,
+                    )
+                    m.music[mi].declick_rem = next_rem
+                    if next_rem == 0u64 {
                         m.music[mi].declick_l = 0.0f32
                         m.music[mi].declick_r = 0.0f32
                     }

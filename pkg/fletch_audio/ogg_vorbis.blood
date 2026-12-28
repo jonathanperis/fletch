@@ -5,29 +5,60 @@ namespace fletch_audio
 // codebooks with VQ lookup types 1 and 2, Floor 1, Residue types 0/1/2, polar stereo
 // coupling, short/long Vorbis window transitions, and exact 2N radix-2 FFT IMDCT.
 
-priv const MAX_OGG_PACKETS: u64 = 16384u64
+priv const MAX_OGG_PACKETS: u64 = 131072u64
+priv const MAX_OGG_PAYLOAD_BYTES: u64 = 64u64 * 1024u64 * 1024u64
 priv const MAX_VORBIS_CODEBOOKS: u64 = 256u64
 priv const MAX_VORBIS_ENTRIES: u64 = 65536u64
 priv const MAX_VORBIS_DIM: u64 = 64u64
 priv const MAX_VORBIS_CHANNELS: u64 = 8u64
 priv const MAX_VORBIS_BLOCKSIZE: u64 = 8192u64
-priv const MAX_VORBIS_FRAMES: u64 = 48000u64 * 120u64
+priv const MAX_VORBIS_FRAMES: u64 = 48000u64 * 1200u64
+priv const MAX_EAGER_OGG_FRAMES: u64 = 48000u64 * 600u64
 pub const OGG_MAX_FRAME_LEN: u64 = 4096u64
 priv const MAX_FLOOR1_POSTS: u64 = 66u64
+
+priv const OGG_CRC32_TABLE: [u32; 256] = [
+    0x00000000u32, 0x04C11DB7u32, 0x09823B6Eu32, 0x0D4326D9u32, 0x130476DCu32, 0x17C56B6Bu32, 0x1A864DB2u32, 0x1E475005u32,
+    0x2608EDB8u32, 0x22C9F00Fu32, 0x2F8AD6D6u32, 0x2B4BCB61u32, 0x350C9B64u32, 0x31CD86D3u32, 0x3C8EA00Au32, 0x384FBDBDu32,
+    0x4C11DB70u32, 0x48D0C6C7u32, 0x4593E01Eu32, 0x4152FDA9u32, 0x5F15ADACu32, 0x5BD4B01Bu32, 0x569796C2u32, 0x52568B75u32,
+    0x6A1936C8u32, 0x6ED82B7Fu32, 0x639B0DA6u32, 0x675A1011u32, 0x791D4014u32, 0x7DDC5DA3u32, 0x709F7B7Au32, 0x745E66CDu32,
+    0x9823B6E0u32, 0x9CE2AB57u32, 0x91A18D8Eu32, 0x95609039u32, 0x8B27C03Cu32, 0x8FE6DD8Bu32, 0x82A5FB52u32, 0x8664E6E5u32,
+    0xBE2B5B58u32, 0xBAEA46EFu32, 0xB7A96036u32, 0xB3687D81u32, 0xAD2F2D84u32, 0xA9EE3033u32, 0xA4AD16EAu32, 0xA06C0B5Du32,
+    0xD4326D90u32, 0xD0F37027u32, 0xDDB056FEu32, 0xD9714B49u32, 0xC7361B4Cu32, 0xC3F706FBu32, 0xCEB42022u32, 0xCA753D95u32,
+    0xF23A8028u32, 0xF6FB9D9Fu32, 0xFBB8BB46u32, 0xFF79A6F1u32, 0xE13EF6F4u32, 0xE5FFEB43u32, 0xE8BCCD9Au32, 0xEC7DD02Du32,
+    0x34867077u32, 0x30476DC0u32, 0x3D044B19u32, 0x39C556AEu32, 0x278206ABu32, 0x23431B1Cu32, 0x2E003DC5u32, 0x2AC12072u32,
+    0x128E9DCFu32, 0x164F8078u32, 0x1B0CA6A1u32, 0x1FCDBB16u32, 0x018AEB13u32, 0x054BF6A4u32, 0x0808D07Du32, 0x0CC9CDCAu32,
+    0x7897AB07u32, 0x7C56B6B0u32, 0x71159069u32, 0x75D48DDEu32, 0x6B93DDDBu32, 0x6F52C06Cu32, 0x6211E6B5u32, 0x66D0FB02u32,
+    0x5E9F46BFu32, 0x5A5E5B08u32, 0x571D7DD1u32, 0x53DC6066u32, 0x4D9B3063u32, 0x495A2DD4u32, 0x44190B0Du32, 0x40D816BAu32,
+    0xACA5C697u32, 0xA864DB20u32, 0xA527FDF9u32, 0xA1E6E04Eu32, 0xBFA1B04Bu32, 0xBB60ADFCu32, 0xB6238B25u32, 0xB2E29692u32,
+    0x8AAD2B2Fu32, 0x8E6C3698u32, 0x832F1041u32, 0x87EE0DF6u32, 0x99A95DF3u32, 0x9D684044u32, 0x902B669Du32, 0x94EA7B2Au32,
+    0xE0B41DE7u32, 0xE4750050u32, 0xE9362689u32, 0xEDF73B3Eu32, 0xF3B06B3Bu32, 0xF771768Cu32, 0xFA325055u32, 0xFEF34DE2u32,
+    0xC6BCF05Fu32, 0xC27DEDE8u32, 0xCF3ECB31u32, 0xCBFFD686u32, 0xD5B88683u32, 0xD1799B34u32, 0xDC3ABDEDu32, 0xD8FBA05Au32,
+    0x690CE0EEu32, 0x6DCDFD59u32, 0x608EDB80u32, 0x644FC637u32, 0x7A089632u32, 0x7EC98B85u32, 0x738AAD5Cu32, 0x774BB0EBu32,
+    0x4F040D56u32, 0x4BC510E1u32, 0x46863638u32, 0x42472B8Fu32, 0x5C007B8Au32, 0x58C1663Du32, 0x558240E4u32, 0x51435D53u32,
+    0x251D3B9Eu32, 0x21DC2629u32, 0x2C9F00F0u32, 0x285E1D47u32, 0x36194D42u32, 0x32D850F5u32, 0x3F9B762Cu32, 0x3B5A6B9Bu32,
+    0x0315D626u32, 0x07D4CB91u32, 0x0A97ED48u32, 0x0E56F0FFu32, 0x1011A0FAu32, 0x14D0BD4Du32, 0x19939B94u32, 0x1D528623u32,
+    0xF12F560Eu32, 0xF5EE4BB9u32, 0xF8AD6D60u32, 0xFC6C70D7u32, 0xE22B20D2u32, 0xE6EA3D65u32, 0xEBA91BBCu32, 0xEF68060Bu32,
+    0xD727BBB6u32, 0xD3E6A601u32, 0xDEA580D8u32, 0xDA649D6Fu32, 0xC423CD6Au32, 0xC0E2D0DDu32, 0xCDA1F604u32, 0xC960EBB3u32,
+    0xBD3E8D7Eu32, 0xB9FF90C9u32, 0xB4BCB610u32, 0xB07DABA7u32, 0xAE3AFBA2u32, 0xAAFBE615u32, 0xA7B8C0CCu32, 0xA379DD7Bu32,
+    0x9B3660C6u32, 0x9FF77D71u32, 0x92B45BA8u32, 0x9675461Fu32, 0x8832161Au32, 0x8CF30BADu32, 0x81B02D74u32, 0x857130C3u32,
+    0x5D8A9099u32, 0x594B8D2Eu32, 0x5408ABF7u32, 0x50C9B640u32, 0x4E8EE645u32, 0x4A4FFBF2u32, 0x470CDD2Bu32, 0x43CDC09Cu32,
+    0x7B827D21u32, 0x7F436096u32, 0x7200464Fu32, 0x76C15BF8u32, 0x68860BFDu32, 0x6C47164Au32, 0x61043093u32, 0x65C52D24u32,
+    0x119B4BE9u32, 0x155A565Eu32, 0x18197087u32, 0x1CD86D30u32, 0x029F3D35u32, 0x065E2082u32, 0x0B1D065Bu32, 0x0FDC1BECu32,
+    0x3793A651u32, 0x3352BBE6u32, 0x3E119D3Fu32, 0x3AD08088u32, 0x2497D08Du32, 0x2056CD3Au32, 0x2D15EBE3u32, 0x29D4F654u32,
+    0xC5A92679u32, 0xC1683BCEu32, 0xCC2B1D17u32, 0xC8EA00A0u32, 0xD6AD50A5u32, 0xD26C4D12u32, 0xDF2F6BCBu32, 0xDBEE767Cu32,
+    0xE3A1CBC1u32, 0xE760D676u32, 0xEA23F0AFu32, 0xEEE2ED18u32, 0xF0A5BD1Du32, 0xF464A0AAu32, 0xF9278673u32, 0xFDE69BC4u32,
+    0x89B8FD09u32, 0x8D79E0BEu32, 0x803AC667u32, 0x84FBDBD0u32, 0x9ABC8BD5u32, 0x9E7D9662u32, 0x933EB0BBu32, 0x97FFAD0Cu32,
+    0xAFB010B1u32, 0xAB710D06u32, 0xA6322BDFu32, 0xA2F33668u32, 0xBCB4666Du32, 0xB8757BDAu32, 0xB5365D03u32, 0xB1F740B4u32,
+]
 
 @overflow(wrap)
 priv fn ogg_crc32_page(page: [u8], page_start: u64, page_len: u64) -> u32 {
     let crc: u32 = 0u32
     for i in 0..page_len {
         let b: u8 = if i >= 22u64 && i < 26u64 { 0u8 } else { page[page_start + i] }
-        crc = crc ^ (b.to_u32() << 24u32)
-        for _bit in 0..8u32 {
-            if (crc & 0x80000000u32) != 0u32 {
-                crc = (crc << 1u32) ^ 0x04C11DB7u32
-            } else {
-                crc = crc << 1u32
-            }
-        }
+        let idx = (((crc >> 24u32) ^ b.to_u32()) & 0xFFu32).to_u64()
+        crc = (crc << 8u32) ^ OGG_CRC32_TABLE[idx]
     }
     crc
 }
@@ -58,6 +89,7 @@ priv fn parse_ogg_packets(bytes: [u8]) -> (Vec<OggPacket>, i64) fails { AudioErr
     let have_serial = false
     let last_granule: i64 = -1i64
     let saw_bos = false
+    let payload_bytes: u64 = 0u64
 
     while pos < bytes.len() {
         if bytes.len() - pos < 27u64 { fail AudioError.InvalidOgg }
@@ -91,6 +123,10 @@ priv fn parse_ogg_packets(bytes: [u8]) -> (Vec<OggPacket>, i64) fails { AudioErr
             let body_off = pos + 27u64 + nsegs
             for si in 0..nsegs {
                 let sl = bytes[pos + 27u64 + si].to_u64()
+                if payload_bytes > MAX_OGG_PAYLOAD_BYTES || sl > MAX_OGG_PAYLOAD_BYTES - payload_bytes {
+                    fail AudioError.UnsupportedFormat
+                }
+                payload_bytes = payload_bytes + sl
                 for k in 0..sl {
                     cur.push(bytes[body_off + k])
                 }
@@ -496,6 +532,7 @@ priv fn parse_floor1(mut br: BitReader) -> Floor1Cfg fails { AudioError } {
         let cls = part_classes[pi].to_u64()
         let dim = class_dims[cls].to_u64()
         for _j in 0..dim {
+            // Vorbis I permits up to 63 coded posts plus 2 implicit endpoints (65 total).
             if x_list.len() >= 65u64 { fail AudioError.InvalidOgg }
             let xv = br.read_bits(rangebits).to_u16()
             if xv == 0u16 || xv >= x_max { fail AudioError.InvalidOgg }
@@ -687,7 +724,7 @@ priv fn fft_rad2_in_place(mut re: [f32], mut im: [f32]) {
     }
 }
 
-/// Clamped stereo overlap-add + long->short tail emitter for Ogg Vorbis IMDCT frames.
+/// Clamped stereo overlap-add + long->short / short->long 3-segment emitter for Ogg Vorbis IMDCT frames.
 /// Verified bounds-safe under `blood profile fletch_audio.ogg_overlap_add_stereo --prove` (`0 checked`).
 pub fn ogg_overlap_add_stereo(
     prev_tail: [f32],
@@ -705,16 +742,38 @@ pub fn ogg_overlap_add_stereo(
     let max_out_frames = out_stereo.len() / 2u64
     let out_len = out_stereo.len()
     let total = if emit_len < max_out_frames { emit_len } else { max_out_frames }
-    let prev_off = if prev_n > cur_n { (prev_n - cur_n) / 4u64 } else { 0u64 }
+    let pre_len = if prev_n > cur_n { (prev_n - cur_n) / 4u64 } else { 0u64 }
     let cur_off = if cur_n > prev_n { (cur_n - prev_n) / 4u64 } else { 0u64 }
-    let overlap_raw = if prev_half < cur_half { prev_half } else { cur_half }
-    let overlap = if overlap_raw < total { overlap_raw } else { total }
+    let overlap_len = if prev_half < cur_half { prev_half } else { cur_half }
+    let post_len = if cur_n > prev_n { (cur_n - prev_n) / 4u64 } else { 0u64 }
     let stereo_ch = channels >= 2u64
     let prev_len = prev_tail.len()
     let td_len = td_flat.len()
     let emitted: u64 = 0u64
-    for i in 0..overlap {
-        let p0 = prev_off + i
+
+    // Segment 1: leading flat plateau from previous long window (long -> short).
+    let pre_n = if pre_len < total { pre_len } else { total }
+    for i in 0..pre_n {
+        let sl = if i < prev_len { prev_tail[i] } else { 0.0f32 }
+        let sr = if stereo_ch {
+            let p1 = prev_half + i
+            if p1 < prev_len { prev_tail[p1] } else { 0.0f32 }
+        } else {
+            sl
+        }
+        let oi = i * 2u64
+        if oi < out_len && oi + 1u64 < out_len {
+            out_stereo[oi] = std.f32.clamp(sl, -1.0f32, 1.0f32)
+            out_stereo[oi + 1u64] = std.f32.clamp(sr, -1.0f32, 1.0f32)
+            emitted = i + 1u64
+        }
+    }
+
+    // Segment 2: cross-fade overlap region between prev tail and current head.
+    let ov_rem = if total > pre_n { total - pre_n } else { 0u64 }
+    let ov_n = if overlap_len < ov_rem { overlap_len } else { ov_rem }
+    for i in 0..ov_n {
+        let p0 = pre_n + i
         let c0 = cur_off + i
         let pl = if p0 < prev_len { prev_tail[p0] } else { 0.0f32 }
         let cl = if c0 < td_len { td_flat[c0] } else { 0.0f32 }
@@ -728,30 +787,34 @@ pub fn ogg_overlap_add_stereo(
         } else {
             sl
         }
-        let oi = i * 2u64
+        let out_f = pre_n + i
+        let oi = out_f * 2u64
         if oi < out_len && oi + 1u64 < out_len {
             out_stereo[oi] = std.f32.clamp(sl, -1.0f32, 1.0f32)
             out_stereo[oi + 1u64] = std.f32.clamp(sr, -1.0f32, 1.0f32)
-            emitted = i + 1u64
+            emitted = out_f + 1u64
         }
     }
-    if prev_n > cur_n && total > overlap {
-        let extra = total - overlap
-        for i in 0..extra {
-            let p0 = prev_off + overlap + i
-            let sl = if p0 < prev_len { prev_tail[p0] } else { 0.0f32 }
-            let sr = if stereo_ch {
-                let p1 = prev_half + p0
-                if p1 < prev_len { prev_tail[p1] } else { 0.0f32 }
-            } else {
-                sl
-            }
-            let oi = (overlap + i) * 2u64
-            if oi < out_len && oi + 1u64 < out_len {
-                out_stereo[oi] = std.f32.clamp(sl, -1.0f32, 1.0f32)
-                out_stereo[oi + 1u64] = std.f32.clamp(sr, -1.0f32, 1.0f32)
-                emitted = overlap + i + 1u64
-            }
+
+    // Segment 3: trailing flat plateau from current long window (short -> long).
+    let ov_end = pre_n + ov_n
+    let post_rem = if total > ov_end { total - ov_end } else { 0u64 }
+    let post_n = if post_len < post_rem { post_len } else { post_rem }
+    for i in 0..post_n {
+        let c0 = cur_off + overlap_len + i
+        let sl = if c0 < td_len { td_flat[c0] } else { 0.0f32 }
+        let sr = if stereo_ch {
+            let c1 = cur_n + c0
+            if c1 < td_len { td_flat[c1] } else { 0.0f32 }
+        } else {
+            sl
+        }
+        let out_f = ov_end + i
+        let oi = out_f * 2u64
+        if oi < out_len && oi + 1u64 < out_len {
+            out_stereo[oi] = std.f32.clamp(sl, -1.0f32, 1.0f32)
+            out_stereo[oi + 1u64] = std.f32.clamp(sr, -1.0f32, 1.0f32)
+            emitted = out_f + 1u64
         }
     }
     emitted
@@ -896,7 +959,7 @@ priv fn decode_residue_packet_cur(
     do_not_decode: [bool],
     mut out_flat: [f32],
     mut tmp_vec: [f32],
-    mut classes_buf: [u64],
+    mut classes_buf: [u8],
 ) {
     if ch_count == 0u64 || res.part_size == 0u64 || res.classbook >= cbs.len() { return }
     let max_n = if res.kind == 2u16 { ch_count * n_half } else { n_half }
@@ -913,7 +976,7 @@ priv fn decode_residue_packet_cur(
         let any_active = false
         for c in 0..ch_count { if !do_not_decode[c] { any_active = true } }
         if !any_active { return }
-        for z in 0..part_read { classes_buf[z] = 0u64 }
+        for z in 0..part_read { classes_buf[z] = 0u8 }
         for pass in 0..8u32 {
             let i: u64 = 0u64
             while i < part_read {
@@ -924,13 +987,13 @@ priv fn decode_residue_packet_cur(
                     for cw in 0..classwords {
                         let rev = classwords - 1u64 - cw
                         let idx = i + rev
-                        if idx < part_read { classes_buf[idx] = tv % res.classifications }
+                        if idx < part_read { classes_buf[idx] = (tv % res.classifications).to_u8() }
                         tv = tv / res.classifications
                     }
                 }
                 for _cw in 0..classwords {
                     if i >= part_read { break }
-                    let cls = classes_buf[i]
+                    let cls = classes_buf[i].to_u64()
                     let vqbook = res.books[cls][pass.to_u64()]
                     if vqbook >= 0 {
                         let bi = vqbook.to_u64()
@@ -964,7 +1027,7 @@ priv fn decode_residue_packet_cur(
         return
     }
     if ch_count * part_read > classes_buf.len() { return }
-    for z in 0..(ch_count * part_read) { classes_buf[z] = 0u64 }
+    for z in 0..(ch_count * part_read) { classes_buf[z] = 0u8 }
     for pass in 0..8u32 {
         let i: u64 = 0u64
         while i < part_read {
@@ -977,7 +1040,7 @@ priv fn decode_residue_packet_cur(
                         for cw in 0..classwords {
                             let rev = classwords - 1u64 - cw
                             let idx = i + rev
-                            if idx < part_read { classes_buf[ch * part_read + idx] = tv % res.classifications }
+                            if idx < part_read { classes_buf[ch * part_read + idx] = (tv % res.classifications).to_u8() }
                             tv = tv / res.classifications
                         }
                     }
@@ -987,7 +1050,7 @@ priv fn decode_residue_packet_cur(
                 if i >= part_read { break }
                 for ch in 0..ch_count {
                     if !do_not_decode[ch] {
-                        let cls = classes_buf[ch * part_read + i]
+                        let cls = classes_buf[ch * part_read + i].to_u64()
                         let vqbook = res.books[cls][pass.to_u64()]
                         if vqbook >= 0 {
                             let bi = vqbook.to_u64()
@@ -1032,24 +1095,50 @@ priv fn decode_residue_packet_cur(
     }
 }
 
-priv fn imdct_2n_scratch(spec: [f32], n2: u64, mut re: [f32], mut im: [f32], mut out_td: [f32]) {
+/// Fast N/4-point complex FFT IMDCT using precomputed twiddle tables (`tw_re`/`tw_im` of length `n / 4`).
+priv fn imdct_n4_scratch(
+    spec: [f32],
+    n2: u64,
+    tw_re: [f32],
+    tw_im: [f32],
+    mut re: [f32],
+    mut im: [f32],
+    mut out_td: [f32],
+) {
     let n = n2 * 2u64
-    let fft_n = n * 2u64
-    for i in 0..fft_n {
-        re[i] = 0.0f32
-        im[i] = 0.0f32
+    let n4 = n >> 2u64
+    let n8 = n >> 3u64
+    for k in 0..n4 {
+        let xr = spec[2u64 * k]
+        let xi = spec[n2 - 1u64 - 2u64 * k]
+        let tr = tw_re[k]
+        let ti = tw_im[k]
+        re[k] = xr * tr - xi * ti
+        im[k] = xr * ti + xi * tr
     }
-    let scale = -std.f32.PI * (1u64 + n2).to_f32() / (2.0f32 * n.to_f32())
-    for k in 0..n2 {
-        let ang = scale * (2u64 * k + 1u64).to_f32()
-        let sc = std.f32.sin_cos(ang)
-        let x = spec[k]
-        re[2u64 * k + 1u64] = x * sc.1
-        im[2u64 * k + 1u64] = x * sc.0
+    fft_rad2_in_place(mut re[0..n4], mut im[0..n4])
+    for m in 0..n4 {
+        let zr = re[m]
+        let zi = im[m]
+        let tr = tw_re[m]
+        let ti = tw_im[m]
+        re[m] = zr * tr - zi * ti
+        im[m] = zr * ti + zi * tr
     }
-    fft_rad2_in_place(mut re[0..fft_n], mut im[0..fft_n])
-    for i in 0..n {
-        out_td[i] = re[i]
+    let n34 = n4 * 3u64
+    for k in 0..n8 {
+        let r0 = re[k]
+        let i0 = im[k]
+        out_td[n4 - 1u64 - 2u64 * k] = -i0
+        out_td[n4 + 2u64 * k] = i0
+        out_td[n34 - 1u64 - 2u64 * k] = -r0
+        out_td[n34 + 2u64 * k] = -r0
+        let r1 = re[n8 + k]
+        let i1 = im[n8 + k]
+        out_td[2u64 * k] = r1
+        out_td[n2 - 1u64 - 2u64 * k] = -r1
+        out_td[n2 + 2u64 * k] = i1
+        out_td[n - 1u64 - 2u64 * k] = i1
     }
 }
 
@@ -1102,9 +1191,13 @@ pub struct OggStream {
     sub_dnd: Vec<bool>
     ch_indices: Vec<u64>
     res_tmp_vec: Vec<f32>
-    res_classes: Vec<u64>
+    res_classes: Vec<u8>
     win_short: Vec<f32>
     win_long: Vec<f32>
+    tw_short_re: Vec<f32>
+    tw_short_im: Vec<f32>
+    tw_long_re: Vec<f32>
+    tw_long_im: Vec<f32>
 }
 
 pub fn OggStream.open(bytes: [u8]) -> OggStream fails { AudioError } {
@@ -1254,10 +1347,30 @@ pub fn OggStream.open(bytes: [u8]) -> OggStream fails { AudioError } {
 
     let bs0_h = bs0 >> 1u64
     let bs1_h = bs1 >> 1u64
+    let bs0_q = bs0 >> 2u64
+    let bs1_q = bs1 >> 2u64
     let win_short: Vec<f32> = Vec.with_capacity(bs0_h)
     for i in 0..bs0_h { win_short.push(vorbis_win(i, bs0_h)) }
     let win_long: Vec<f32> = Vec.with_capacity(bs1_h)
     for i in 0..bs1_h { win_long.push(vorbis_win(i, bs1_h)) }
+    let tw_short_re: Vec<f32> = Vec.with_capacity(bs0_q)
+    let tw_short_im: Vec<f32> = Vec.with_capacity(bs0_q)
+    let bs0_f = bs0.to_f64()
+    for k in 0..bs0_q {
+        let ang = -std.f64.TAU * (k.to_f64() + 0.125) / bs0_f
+        let sc = std.f64.sin_cos(ang)
+        tw_short_re.push(sc.1.to_f32())
+        tw_short_im.push(sc.0.to_f32())
+    }
+    let tw_long_re: Vec<f32> = Vec.with_capacity(bs1_q)
+    let tw_long_im: Vec<f32> = Vec.with_capacity(bs1_q)
+    let bs1_f = bs1.to_f64()
+    for k in 0..bs1_q {
+        let ang = -std.f64.TAU * (k.to_f64() + 0.125) / bs1_f
+        let sc = std.f64.sin_cos(ang)
+        tw_long_re.push(sc.1.to_f32())
+        tw_long_im.push(sc.0.to_f32())
+    }
 
     OggStream {
         sample_rate,
@@ -1284,8 +1397,8 @@ pub fn OggStream.open(bytes: [u8]) -> OggStream fails { AudioError } {
         td_flat: Vec.filled(channels * bs1, 0.0f32),
         ch_spec: Vec.filled(bs1_h, 0.0f32),
         ch_td: Vec.filled(bs1, 0.0f32),
-        fft_re: Vec.filled(bs1 * 2u64, 0.0f32),
-        fft_im: Vec.filled(bs1 * 2u64, 0.0f32),
+        fft_re: Vec.filled(bs1_q, 0.0f32),
+        fft_im: Vec.filled(bs1_q, 0.0f32),
         sub_flat: Vec.filled(channels * bs1_h, 0.0f32),
         floor_y_flat: Vec.filled(channels * MAX_FLOOR1_POSTS, 0),
         floor_s2_flat: Vec.filled(channels * MAX_FLOOR1_POSTS, false),
@@ -1296,9 +1409,13 @@ pub fn OggStream.open(bytes: [u8]) -> OggStream fails { AudioError } {
         sub_dnd: Vec.filled(channels, false),
         ch_indices: Vec.filled(channels, 0u64),
         res_tmp_vec: Vec.filled(MAX_VORBIS_DIM, 0.0f32),
-        res_classes: Vec.filled(channels * bs1_h, 0u64),
+        res_classes: Vec.filled(channels * bs1_h, 0u8),
         win_short,
         win_long,
+        tw_short_re,
+        tw_short_im,
+        tw_long_re,
+        tw_long_im,
     }
 }
 
@@ -1527,7 +1644,11 @@ pub fn OggStream.decode_next_frame(mut st: OggStream, mut out_stereo: [f32]) -> 
                     mut st.floor_order_tmp,
                     mut st.ch_spec[0..n_half],
                 )
-                imdct_2n_scratch(st.ch_spec[0..n_half], n_half, mut st.fft_re, mut st.fft_im, mut st.ch_td[0..n])
+                if mode.blockflag {
+                    imdct_n4_scratch(st.ch_spec[0..n_half], n_half, st.tw_long_re, st.tw_long_im, mut st.fft_re, mut st.fft_im, mut st.ch_td[0..n])
+                } else {
+                    imdct_n4_scratch(st.ch_spec[0..n_half], n_half, st.tw_short_re, st.tw_short_im, mut st.fft_re, mut st.fft_im, mut st.ch_td[0..n])
+                }
                 for i in 0..left_win_start { st.ch_td[i] = 0.0f32 }
                 for i in 0..left_win_len {
                     let w = if use_short_l { st.win_short[i] } else { st.win_long[i] }
@@ -1543,6 +1664,39 @@ pub fn OggStream.decode_next_frame(mut st: OggStream, mut out_stereo: [f32]) -> 
             }
         }
 
+        // Downmix >2ch Vorbis I channel layouts into stereo slots 0 (L) and 1 (R).
+        if channels > 2u64 {
+            let inv_g = 1.0f32 / (1.0f32 + 0.70710678f32 * ((channels - 2u64).to_f32() * 0.5f32))
+            for i in 0..n {
+                let dl = 0.0f32
+                let dr = 0.0f32
+                if channels == 3u64 {
+                    let c = st.td_flat[n + i] * 0.70710678f32
+                    dl = (st.td_flat[i] + c) * inv_g
+                    dr = (st.td_flat[2u64 * n + i] + c) * inv_g
+                } else if channels == 4u64 {
+                    dl = (st.td_flat[i] + st.td_flat[2u64 * n + i] * 0.70710678f32) * inv_g
+                    dr = (st.td_flat[n + i] + st.td_flat[3u64 * n + i] * 0.70710678f32) * inv_g
+                } else if channels == 5u64 || channels == 6u64 {
+                    let c = st.td_flat[n + i] * 0.70710678f32
+                    let lfe = if channels == 6u64 { st.td_flat[5u64 * n + i] * 0.5f32 } else { 0.0f32 }
+                    dl = (st.td_flat[i] + c + st.td_flat[3u64 * n + i] * 0.70710678f32 + lfe) * inv_g
+                    dr = (st.td_flat[2u64 * n + i] + c + st.td_flat[4u64 * n + i] * 0.70710678f32 + lfe) * inv_g
+                } else {
+                    for ch in 0..channels {
+                        let w = if ch < 2u64 { 1.0f32 } else { 0.70710678f32 }
+                        let s = st.td_flat[ch * n + i] * w
+                        if (ch & 1u64) == 0u64 { dl = dl + s } else { dr = dr + s }
+                    }
+                    dl = dl * inv_g
+                    dr = dr * inv_g
+                }
+                st.td_flat[i] = dl
+                st.td_flat[n + i] = dr
+            }
+        }
+        let eff_ch: u64 = if channels >= 2u64 { 2u64 } else { 1u64 }
+
         let emitted: u64 = 0u64
         if st.have_prev {
             let max_rem = st.total_frames - st.pos_frames
@@ -1550,10 +1704,10 @@ pub fn OggStream.decode_next_frame(mut st: OggStream, mut out_stereo: [f32]) -> 
             let max_emit = if max_rem < out_cap_frames { max_rem } else { out_cap_frames }
             emitted = ogg_overlap_add_stereo(
                 st.prev_tail[0..st.prev_n],
-                st.td_flat[0..td_need],
+                st.td_flat[0..(eff_ch * n)],
                 st.prev_n,
                 n,
-                channels,
+                eff_ch,
                 mut out_stereo[0..(max_emit * 2u64)],
             )
             st.pos_frames = st.pos_frames + emitted
@@ -1561,7 +1715,7 @@ pub fn OggStream.decode_next_frame(mut st: OggStream, mut out_stereo: [f32]) -> 
 
         for i in 0..n_half { st.prev_tail[i] = st.td_flat[n_half + i] }
         for i in 0..n_half {
-            st.prev_tail[n_half + i] = if channels >= 2u64 { st.td_flat[n + n_half + i] } else { st.td_flat[n_half + i] }
+            st.prev_tail[n_half + i] = if eff_ch >= 2u64 { st.td_flat[n + n_half + i] } else { st.td_flat[n_half + i] }
         }
         st.prev_n = n
         st.have_prev = true
@@ -1574,6 +1728,7 @@ pub fn OggStream.decode_next_frame(mut st: OggStream, mut out_stereo: [f32]) -> 
 /// Built directly on `OggStream` so streaming and eager paths are bit-identical.
 pub fn decode_ogg_vorbis(bytes: [u8]) -> SoundClip fails { AudioError } {
     let st = OggStream.open(bytes)?
+    if st.total_frames > MAX_EAGER_OGG_FRAMES { fail AudioError.UnsupportedFormat }
     let sample_rate = st.sample_rate
     let stereo_out: Vec<f32> = Vec.with_capacity(st.total_frames * 2u64)
     let frame_buf: Vec<f32> = Vec.filled(OGG_MAX_FRAME_LEN * 2u64, 0.0f32)
