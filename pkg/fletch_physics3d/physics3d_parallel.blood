@@ -109,11 +109,52 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
     for col in 0..PHYSICS3D_COLOR_COUNT {
         job.prep_tgs.col_start[col] = off.to_u32()
         job.prep_tgs.col_count[col] = 0u32
+        job.prep_tgs.col_hard_count[col] = 0u32
         off = off + counts[col].to_u64()
     }
 
     if n_j > 0u64 {
         apply_all_joint_angular_damping(job.joints, mut job.bodies, dt64)
+        if job.prep_tgs.body_in_joint_island.len() < b_len {
+            let extra = b_len - job.prep_tgs.body_in_joint_island.len()
+            job.prep_tgs.body_in_joint_island.reserve(extra)
+            for _i in 0..extra { job.prep_tgs.body_in_joint_island.push(0u8) }
+        }
+        for i in 0..b_len { job.prep_tgs.body_in_joint_island[i] = 0u8 }
+        for ji in 0..n_j {
+            let jnt: view Joint3D = job.joints[ji]
+            if !jnt.alive { continue }
+            if !jnt.body_a.is_none() {
+                let ia = jnt.body_a.id.to_u64()
+                if ia < b_len && job.bodies[ia].alive && body_is_dynamic(job.bodies[ia].kind) {
+                    job.prep_tgs.body_in_joint_island[ia] = 1u8
+                }
+            }
+            let ib = jnt.body_b.id.to_u64()
+            if !jnt.body_b.is_none() && ib < b_len && job.bodies[ib].alive && body_is_dynamic(job.bodies[ib].kind) {
+                job.prep_tgs.body_in_joint_island[ib] = 1u8
+            }
+        }
+        // Propagate joint-island membership along active non-sensor contacts (disconnected stacks stay hard TGS).
+        for _fp in 0..32u32 {
+            let changed = false
+            for ci in 0..n {
+                let c = job.contacts[ci]
+                if c.is_sensor || c.body_a.is_none() || c.body_b.is_none() { continue }
+                let ia = c.body_a.id.to_u64()
+                let ib = c.body_b.id.to_u64()
+                if ia >= b_len || ib >= b_len || !job.bodies[ia].alive || !job.bodies[ib].alive { continue }
+                if !body_is_dynamic(job.bodies[ia].kind) || !body_is_dynamic(job.bodies[ib].kind) { continue }
+                let ma = job.prep_tgs.body_in_joint_island[ia]
+                let mb = job.prep_tgs.body_in_joint_island[ib]
+                if ma != mb {
+                    job.prep_tgs.body_in_joint_island[ia] = 1u8
+                    job.prep_tgs.body_in_joint_island[ib] = 1u8
+                    changed = true
+                }
+            }
+            if !changed { break }
+        }
         for ji in 0..n_j {
             let jnt: view Joint3D = job.joints[ji]
             let ga = if jnt.body_a.is_none() { 0u32 } else { jnt.body_a.gen }
@@ -138,11 +179,15 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
         }
     }
     let any_lin_lock = false
+    let any_hard_contacts = false
+    let pass_count = if n_j > 0u64 { 2u32 } else { 1u32 }
     for col in 0..PHYSICS3D_COLOR_COUNT {
         let c_start = job.color_scratch.color_offsets[col].to_u64()
         let c_cnt = job.color_scratch.color_counts[col].to_u64()
         let dst = job.prep_tgs.col_start[col].to_u64()
         let dst0 = dst
+        let hard_end = dst0
+        for pass_k in 0..pass_count {
         for oi in 0..c_cnt {
             let ord_i = c_start + oi
             if ord_i >= job.color_scratch.color_order.len() { break }
@@ -152,12 +197,17 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
             if c.is_sensor || !c.normal.is_finite() || !c.point.is_finite() || !std.f32.is_finite(c.penetration) { continue }
             let nls = c.normal.length_sq()
             if !std.f32.is_finite(nls) || nls <= 1e-8f32 { continue }
-            let unit_n = c.normal.normalize_or_zero()
             let ib = c.body_b.id.to_u64()
             if c.body_b.is_none() || ib >= b_len || !job.bodies[ib].alive || job.bodies[ib].gen != c.body_b.gen { continue }
             let is_terrain = c.body_a.is_none()
             let ia = if is_terrain { 0u64 } else { c.body_a.id.to_u64() }
             if !is_terrain && (ia >= b_len || ia == ib || !job.bodies[ia].alive || job.bodies[ia].gen != c.body_a.gen) { continue }
+            if n_j > 0u64 {
+                let is_soft = job.prep_tgs.body_in_joint_island[ib] != 0u8
+                    || (!is_terrain && job.prep_tgs.body_in_joint_island[ia] != 0u8)
+                if (pass_k == 0u32 && is_soft) || (pass_k == 1u32 && !is_soft) { continue }
+            }
+            let unit_n = c.normal.normalize_or_zero()
             let inv_ma = if is_terrain { 0.0f32 } else { job.bodies[ia].inv_mass }
             let inv_mb = job.bodies[ib].inv_mass
             if !std.f32.is_finite(inv_ma) || !std.f32.is_finite(inv_mb) || inv_ma + inv_mb <= 0.0f32 { continue }
@@ -278,15 +328,19 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
             job.prep_tgs.orig_ci[dst] = ci.to_u32()
             dst = dst + 1u64
         }
+        if pass_k == 0u32 {
+            hard_end = dst
+            if hard_end > dst0 { any_hard_contacts = true }
+        }
+        }
+        job.prep_tgs.col_hard_count[col] = (hard_end - dst0).to_u32()
         job.prep_tgs.col_count[col] = (dst - dst0).to_u32()
     }
 
-    let (vel_bias, vel_ms, vel_is, vel_max_push): (f32, f32, f32, f32) = if n_j > 0u64 {
-        let soft = Softness3D.new(10.0f32, 1.0f32, h)
-        (soft.bias_rate, soft.mass_scale, soft.impulse_scale, 2.0f32)
-    } else {
-        (0.0f32, 1.0f32, 0.0f32, 4.0f32)
-    }
+    let soft = Softness3D.new(10.0f32, 1.0f32, h)
+    let soft_bias = soft.bias_rate
+    let soft_ms = soft.mass_scale
+    let soft_is = soft.impulse_scale
 
     let color_seq_fwd: [u64; 12] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 11u64, 10u64]
     let color_seq_rev: [u64; 12] = [10u64, 11u64, 9u64, 8u64, 7u64, 6u64, 5u64, 4u64, 3u64, 2u64, 1u64, 0u64]
@@ -296,9 +350,11 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
             let col = if use_fwd { color_seq_fwd[si] } else { color_seq_rev[si] }
             let start = job.prep_tgs.col_start[col].to_u64()
             let cnt = job.prep_tgs.col_count[col].to_u64()
+            let hard_cnt = job.prep_tgs.col_hard_count[col].to_u64()
+            let soft_cnt = cnt - hard_cnt
             if cnt == 0u64 { continue }
             if col == PHYSICS3D_OVERFLOW_COLOR {
-                for pi in start..(start + cnt) {
+                for pi in start..(start + hard_cnt) {
                     let _ = physics3d_solve_aosoa_block_x8(
                         job.prep_tgs.ia, job.prep_tgs.ib, job.prep_tgs.inv_ma, job.prep_tgs.inv_mb,
                         job.prep_tgs.nx, job.prep_tgs.ny, job.prep_tgs.nz,
@@ -321,34 +377,88 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
                         mut job.prep_tgs.jn, mut job.prep_tgs.jt1, mut job.prep_tgs.jt2,
                         mut job.b_vx, mut job.b_vy, mut job.b_vz,
                         mut job.b_wx, mut job.b_wy, mut job.b_wz,
-                        pi, 1u64, vel_bias, vel_ms, vel_is, inv_dt, vel_max_push, true,
+                        pi, 1u64, 0.0f32, 1.0f32, 0.0f32, inv_dt, 4.0f32, true,
+                    )
+                }
+                for pi in (start + hard_cnt)..(start + cnt) {
+                    let _ = physics3d_solve_aosoa_block_x8(
+                        job.prep_tgs.ia, job.prep_tgs.ib, job.prep_tgs.inv_ma, job.prep_tgs.inv_mb,
+                        job.prep_tgs.nx, job.prep_tgs.ny, job.prep_tgs.nz,
+                        job.prep_tgs.rn_ax, job.prep_tgs.rn_ay, job.prep_tgs.rn_az,
+                        job.prep_tgs.rn_bx, job.prep_tgs.rn_by, job.prep_tgs.rn_bz,
+                        job.prep_tgs.rt1_ax, job.prep_tgs.rt1_ay, job.prep_tgs.rt1_az,
+                        job.prep_tgs.rt1_bx, job.prep_tgs.rt1_by, job.prep_tgs.rt1_bz,
+                        job.prep_tgs.rt2_ax, job.prep_tgs.rt2_ay, job.prep_tgs.rt2_az,
+                        job.prep_tgs.rt2_bx, job.prep_tgs.rt2_by, job.prep_tgs.rt2_bz,
+                        job.prep_tgs.t1x, job.prep_tgs.t1y, job.prep_tgs.t1z,
+                        job.prep_tgs.t2x, job.prep_tgs.t2y, job.prep_tgs.t2z,
+                        job.prep_tgs.irn_ax, job.prep_tgs.irn_ay, job.prep_tgs.irn_az,
+                        job.prep_tgs.irn_bx, job.prep_tgs.irn_by, job.prep_tgs.irn_bz,
+                        job.prep_tgs.irt1_ax, job.prep_tgs.irt1_ay, job.prep_tgs.irt1_az,
+                        job.prep_tgs.irt1_bx, job.prep_tgs.irt1_by, job.prep_tgs.irt1_bz,
+                        job.prep_tgs.irt2_ax, job.prep_tgs.irt2_ay, job.prep_tgs.irt2_az,
+                        job.prep_tgs.irt2_bx, job.prep_tgs.irt2_by, job.prep_tgs.irt2_bz,
+                        job.prep_tgs.inv_kn, job.prep_tgs.inv_kt1, job.prep_tgs.inv_kt2,
+                        job.prep_tgs.sep, job.prep_tgs.mu, job.prep_tgs.rest_bias,
+                        mut job.prep_tgs.jn, mut job.prep_tgs.jt1, mut job.prep_tgs.jt2,
+                        mut job.b_vx, mut job.b_vy, mut job.b_vz,
+                        mut job.b_wx, mut job.b_wy, mut job.b_wz,
+                        pi, 1u64, soft_bias, soft_ms, soft_is, inv_dt, 2.0f32, true,
                     )
                 }
             } else {
-                let _ = physics3d_solve_aosoa_block_x8(
-                    job.prep_tgs.ia, job.prep_tgs.ib, job.prep_tgs.inv_ma, job.prep_tgs.inv_mb,
-                    job.prep_tgs.nx, job.prep_tgs.ny, job.prep_tgs.nz,
-                    job.prep_tgs.rn_ax, job.prep_tgs.rn_ay, job.prep_tgs.rn_az,
-                    job.prep_tgs.rn_bx, job.prep_tgs.rn_by, job.prep_tgs.rn_bz,
-                    job.prep_tgs.rt1_ax, job.prep_tgs.rt1_ay, job.prep_tgs.rt1_az,
-                    job.prep_tgs.rt1_bx, job.prep_tgs.rt1_by, job.prep_tgs.rt1_bz,
-                    job.prep_tgs.rt2_ax, job.prep_tgs.rt2_ay, job.prep_tgs.rt2_az,
-                    job.prep_tgs.rt2_bx, job.prep_tgs.rt2_by, job.prep_tgs.rt2_bz,
-                    job.prep_tgs.t1x, job.prep_tgs.t1y, job.prep_tgs.t1z,
-                    job.prep_tgs.t2x, job.prep_tgs.t2y, job.prep_tgs.t2z,
-                    job.prep_tgs.irn_ax, job.prep_tgs.irn_ay, job.prep_tgs.irn_az,
-                    job.prep_tgs.irn_bx, job.prep_tgs.irn_by, job.prep_tgs.irn_bz,
-                    job.prep_tgs.irt1_ax, job.prep_tgs.irt1_ay, job.prep_tgs.irt1_az,
-                    job.prep_tgs.irt1_bx, job.prep_tgs.irt1_by, job.prep_tgs.irt1_bz,
-                    job.prep_tgs.irt2_ax, job.prep_tgs.irt2_ay, job.prep_tgs.irt2_az,
-                    job.prep_tgs.irt2_bx, job.prep_tgs.irt2_by, job.prep_tgs.irt2_bz,
-                    job.prep_tgs.inv_kn, job.prep_tgs.inv_kt1, job.prep_tgs.inv_kt2,
-                    job.prep_tgs.sep, job.prep_tgs.mu, job.prep_tgs.rest_bias,
-                    mut job.prep_tgs.jn, mut job.prep_tgs.jt1, mut job.prep_tgs.jt2,
-                    mut job.b_vx, mut job.b_vy, mut job.b_vz,
-                    mut job.b_wx, mut job.b_wy, mut job.b_wz,
-                    start, cnt, vel_bias, vel_ms, vel_is, inv_dt, vel_max_push, true,
-                )
+                if hard_cnt > 0u64 {
+                    let _ = physics3d_solve_aosoa_block_x8(
+                        job.prep_tgs.ia, job.prep_tgs.ib, job.prep_tgs.inv_ma, job.prep_tgs.inv_mb,
+                        job.prep_tgs.nx, job.prep_tgs.ny, job.prep_tgs.nz,
+                        job.prep_tgs.rn_ax, job.prep_tgs.rn_ay, job.prep_tgs.rn_az,
+                        job.prep_tgs.rn_bx, job.prep_tgs.rn_by, job.prep_tgs.rn_bz,
+                        job.prep_tgs.rt1_ax, job.prep_tgs.rt1_ay, job.prep_tgs.rt1_az,
+                        job.prep_tgs.rt1_bx, job.prep_tgs.rt1_by, job.prep_tgs.rt1_bz,
+                        job.prep_tgs.rt2_ax, job.prep_tgs.rt2_ay, job.prep_tgs.rt2_az,
+                        job.prep_tgs.rt2_bx, job.prep_tgs.rt2_by, job.prep_tgs.rt2_bz,
+                        job.prep_tgs.t1x, job.prep_tgs.t1y, job.prep_tgs.t1z,
+                        job.prep_tgs.t2x, job.prep_tgs.t2y, job.prep_tgs.t2z,
+                        job.prep_tgs.irn_ax, job.prep_tgs.irn_ay, job.prep_tgs.irn_az,
+                        job.prep_tgs.irn_bx, job.prep_tgs.irn_by, job.prep_tgs.irn_bz,
+                        job.prep_tgs.irt1_ax, job.prep_tgs.irt1_ay, job.prep_tgs.irt1_az,
+                        job.prep_tgs.irt1_bx, job.prep_tgs.irt1_by, job.prep_tgs.irt1_bz,
+                        job.prep_tgs.irt2_ax, job.prep_tgs.irt2_ay, job.prep_tgs.irt2_az,
+                        job.prep_tgs.irt2_bx, job.prep_tgs.irt2_by, job.prep_tgs.irt2_bz,
+                        job.prep_tgs.inv_kn, job.prep_tgs.inv_kt1, job.prep_tgs.inv_kt2,
+                        job.prep_tgs.sep, job.prep_tgs.mu, job.prep_tgs.rest_bias,
+                        mut job.prep_tgs.jn, mut job.prep_tgs.jt1, mut job.prep_tgs.jt2,
+                        mut job.b_vx, mut job.b_vy, mut job.b_vz,
+                        mut job.b_wx, mut job.b_wy, mut job.b_wz,
+                        start, hard_cnt, 0.0f32, 1.0f32, 0.0f32, inv_dt, 4.0f32, true,
+                    )
+                }
+                if soft_cnt > 0u64 {
+                    let _ = physics3d_solve_aosoa_block_x8(
+                        job.prep_tgs.ia, job.prep_tgs.ib, job.prep_tgs.inv_ma, job.prep_tgs.inv_mb,
+                        job.prep_tgs.nx, job.prep_tgs.ny, job.prep_tgs.nz,
+                        job.prep_tgs.rn_ax, job.prep_tgs.rn_ay, job.prep_tgs.rn_az,
+                        job.prep_tgs.rn_bx, job.prep_tgs.rn_by, job.prep_tgs.rn_bz,
+                        job.prep_tgs.rt1_ax, job.prep_tgs.rt1_ay, job.prep_tgs.rt1_az,
+                        job.prep_tgs.rt1_bx, job.prep_tgs.rt1_by, job.prep_tgs.rt1_bz,
+                        job.prep_tgs.rt2_ax, job.prep_tgs.rt2_ay, job.prep_tgs.rt2_az,
+                        job.prep_tgs.rt2_bx, job.prep_tgs.rt2_by, job.prep_tgs.rt2_bz,
+                        job.prep_tgs.t1x, job.prep_tgs.t1y, job.prep_tgs.t1z,
+                        job.prep_tgs.t2x, job.prep_tgs.t2y, job.prep_tgs.t2z,
+                        job.prep_tgs.irn_ax, job.prep_tgs.irn_ay, job.prep_tgs.irn_az,
+                        job.prep_tgs.irn_bx, job.prep_tgs.irn_by, job.prep_tgs.irn_bz,
+                        job.prep_tgs.irt1_ax, job.prep_tgs.irt1_ay, job.prep_tgs.irt1_az,
+                        job.prep_tgs.irt1_bx, job.prep_tgs.irt1_by, job.prep_tgs.irt1_bz,
+                        job.prep_tgs.irt2_ax, job.prep_tgs.irt2_ay, job.prep_tgs.irt2_az,
+                        job.prep_tgs.irt2_bx, job.prep_tgs.irt2_by, job.prep_tgs.irt2_bz,
+                        job.prep_tgs.inv_kn, job.prep_tgs.inv_kt1, job.prep_tgs.inv_kt2,
+                        job.prep_tgs.sep, job.prep_tgs.mu, job.prep_tgs.rest_bias,
+                        mut job.prep_tgs.jn, mut job.prep_tgs.jt1, mut job.prep_tgs.jt2,
+                        mut job.b_vx, mut job.b_vy, mut job.b_vz,
+                        mut job.b_wx, mut job.b_wy, mut job.b_wz,
+                        start + hard_cnt, soft_cnt, soft_bias, soft_ms, soft_is, inv_dt, 2.0f32, true,
+                    )
+                }
             }
         }
         if n_j > 0u64 {
@@ -402,19 +512,19 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
         }
     }
 
-    if n_j == 0u64 {
-        job.out_jn.clear(); job.out_jt1.clear(); job.out_jt2.clear(); job.out_rest.clear()
-        job.out_jtx_w.clear(); job.out_jty_w.clear(); job.out_jtz_w.clear()
-        job.out_lbx.clear(); job.out_lby.clear(); job.out_lbz.clear()
-        for _ci in 0..n {
-            job.out_jn.push(0.0f32); job.out_jt1.push(0.0f32); job.out_jt2.push(0.0f32); job.out_rest.push(0.0f32)
-            job.out_jtx_w.push(0.0f32); job.out_jty_w.push(0.0f32); job.out_jtz_w.push(0.0f32)
-            job.out_lbx.push(0.0f32); job.out_lby.push(0.0f32); job.out_lbz.push(0.0f32)
-        }
+    job.out_jn.clear(); job.out_jt1.clear(); job.out_jt2.clear(); job.out_rest.clear()
+    job.out_jtx_w.clear(); job.out_jty_w.clear(); job.out_jtz_w.clear()
+    job.out_lbx.clear(); job.out_lby.clear(); job.out_lbz.clear()
+    for _ci in 0..n {
+        job.out_jn.push(0.0f32); job.out_jt1.push(0.0f32); job.out_jt2.push(0.0f32); job.out_rest.push(0.0f32)
+        job.out_jtx_w.push(0.0f32); job.out_jty_w.push(0.0f32); job.out_jtz_w.push(0.0f32)
+        job.out_lbx.push(0.0f32); job.out_lby.push(0.0f32); job.out_lbz.push(0.0f32)
+    }
+    if any_hard_contacts {
         for col in 0..PHYSICS3D_COLOR_COUNT {
             let start = job.prep_tgs.col_start[col].to_u64()
-            let cnt = job.prep_tgs.col_count[col].to_u64()
-            for pi in start..(start + cnt) {
+            let hard_cnt = job.prep_tgs.col_hard_count[col].to_u64()
+            for pi in start..(start + hard_cnt) {
                 let ci = job.prep_tgs.orig_ci[pi].to_u64()
                 if ci < n {
                     let jn_v = job.prep_tgs.jn[pi]
@@ -431,19 +541,16 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
                 }
             }
         }
-    }
-
-    if n_j == 0u64 {
         for i in 0..b_len {
-            if job.body_counts[i] > 0u32 {
+            if job.body_counts[i] > 0u32 && (n_j == 0u64 || job.prep_tgs.body_in_joint_island[i] == 0u8) {
                 job.b_vx[i] = 0.0f32; job.b_vy[i] = 0.0f32; job.b_vz[i] = 0.0f32
                 job.b_wx[i] = 0.0f32; job.b_wy[i] = 0.0f32; job.b_wz[i] = 0.0f32
             }
         }
         for col in 0..PHYSICS3D_COLOR_COUNT {
             let start = job.prep_tgs.col_start[col].to_u64()
-            let cnt = job.prep_tgs.col_count[col].to_u64()
-            for pi in start..(start + cnt) {
+            let hard_cnt = job.prep_tgs.col_hard_count[col].to_u64()
+            for pi in start..(start + hard_cnt) {
                 job.prep_tgs.jn[pi] = 0.0f32; job.prep_tgs.jt1[pi] = 0.0f32; job.prep_tgs.jt2[pi] = 0.0f32; job.prep_tgs.mu[pi] = 0.0f32
             }
         }
@@ -453,10 +560,10 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
             for si in 0..PHYSICS3D_COLOR_COUNT {
                 let col = if use_fwd { color_seq_fwd[si] } else { color_seq_rev[si] }
                 let start = job.prep_tgs.col_start[col].to_u64()
-                let cnt = job.prep_tgs.col_count[col].to_u64()
-                if cnt == 0u64 { continue }
+                let hard_cnt = job.prep_tgs.col_hard_count[col].to_u64()
+                if hard_cnt == 0u64 { continue }
                 if col == PHYSICS3D_OVERFLOW_COLOR {
-                    for pi in start..(start + cnt) {
+                    for pi in start..(start + hard_cnt) {
                         let _ = physics3d_solve_aosoa_block_x8(
                             job.prep_tgs.ia, job.prep_tgs.ib, job.prep_tgs.inv_ma, job.prep_tgs.inv_mb,
                             job.prep_tgs.nx, job.prep_tgs.ny, job.prep_tgs.nz,
@@ -505,13 +612,13 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
                         mut job.prep_tgs.jn, mut job.prep_tgs.jt1, mut job.prep_tgs.jt2,
                         mut job.b_vx, mut job.b_vy, mut job.b_vz,
                         mut job.b_wx, mut job.b_wy, mut job.b_wz,
-                        start, cnt, split_bias_rate, 1.0f32, 0.0f32, inv_dt, 4.0f32, false,
+                        start, hard_cnt, split_bias_rate, 1.0f32, 0.0f32, inv_dt, 4.0f32, false,
                     )
                 }
             }
         }
         for i in 0..b_len {
-            if job.body_counts[i] > 0u32 && job.bodies[i].inv_mass > 0.0f32 {
+            if job.body_counts[i] > 0u32 && job.bodies[i].inv_mass > 0.0f32 && (n_j == 0u64 || job.prep_tgs.body_in_joint_island[i] == 0u8) {
                 let dp = apply_axis_lock_v3(math.Vec3.new(job.b_vx[i], job.b_vy[i], job.b_vz[i]).scale(h), job.bodies[i].lock_lin_axes)
                 let np = job.bodies[i].pos.add(dp)
                 if np.is_finite() { job.bodies[i].pos = np }
@@ -549,10 +656,12 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
             for si in 0..PHYSICS3D_COLOR_COUNT {
                 let col = color_seq_fwd[si]
                 let start = job.prep_tgs.col_start[col].to_u64()
-                let cnt = job.prep_tgs.col_count[col].to_u64()
-                if cnt == 0u64 { continue }
+                let hard_cnt = job.prep_tgs.col_hard_count[col].to_u64()
+                let soft_cnt = job.prep_tgs.col_count[col].to_u64() - hard_cnt
+                if soft_cnt == 0u64 { continue }
+                let soft_start = start + hard_cnt
                 if col == PHYSICS3D_OVERFLOW_COLOR {
-                    for pi in start..(start + cnt) {
+                    for pi in soft_start..(soft_start + soft_cnt) {
                         let _ = physics3d_solve_aosoa_block_x8(
                             job.prep_tgs.ia, job.prep_tgs.ib, job.prep_tgs.inv_ma, job.prep_tgs.inv_mb,
                             job.prep_tgs.nx, job.prep_tgs.ny, job.prep_tgs.nz,
@@ -601,7 +710,7 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
                         mut job.prep_tgs.jn, mut job.prep_tgs.jt1, mut job.prep_tgs.jt2,
                         mut job.b_vx, mut job.b_vy, mut job.b_vz,
                         mut job.b_wx, mut job.b_wy, mut job.b_wz,
-                        start, cnt, 0.0f32, 1.0f32, 0.0f32, inv_dt, 0.0f32, true,
+                        soft_start, soft_cnt, 0.0f32, 1.0f32, 0.0f32, inv_dt, 0.0f32, true,
                     )
                 }
             }
@@ -641,19 +750,12 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
                 }
             }
         }
-        // Persist post-relaxation impulses so Baumgarte recovery velocity does not contaminate next frame's warm start.
-        job.out_jn.clear(); job.out_jt1.clear(); job.out_jt2.clear(); job.out_rest.clear()
-        job.out_jtx_w.clear(); job.out_jty_w.clear(); job.out_jtz_w.clear()
-        job.out_lbx.clear(); job.out_lby.clear(); job.out_lbz.clear()
-        for _ci in 0..n {
-            job.out_jn.push(0.0f32); job.out_jt1.push(0.0f32); job.out_jt2.push(0.0f32); job.out_rest.push(0.0f32)
-            job.out_jtx_w.push(0.0f32); job.out_jty_w.push(0.0f32); job.out_jtz_w.push(0.0f32)
-            job.out_lbx.push(0.0f32); job.out_lby.push(0.0f32); job.out_lbz.push(0.0f32)
-        }
+        // Persist post-relaxation soft-contact impulses (hard contacts were already saved before split-impulse).
         for col in 0..PHYSICS3D_COLOR_COUNT {
             let start = job.prep_tgs.col_start[col].to_u64()
+            let hard_cnt = job.prep_tgs.col_hard_count[col].to_u64()
             let cnt = job.prep_tgs.col_count[col].to_u64()
-            for pi in start..(start + cnt) {
+            for pi in (start + hard_cnt)..(start + cnt) {
                 let ci = job.prep_tgs.orig_ci[pi].to_u64()
                 if ci < n {
                     let jn_v = job.prep_tgs.jn[pi]
