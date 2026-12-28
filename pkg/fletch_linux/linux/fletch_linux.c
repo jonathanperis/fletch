@@ -1153,22 +1153,22 @@ static void wl_dnd_drop(void *data, struct wl_data_device *dev) {
             size_t total = 0u;
             struct pollfd pf = { .fd = pfd[0], .events = POLLIN, .revents = 0 };
             int eintr = 0;
-            for (int iter = 0; iter < 5 && total < sizeof(buf) - 1u; iter++) {
+            int iter = 0;
+            while (iter < 5 && total < sizeof(buf) - 1u) {
                 int pr = poll(&pf, 1, 10);
                 if (pr < 0 && errno == EINTR) {
                     if (++eintr > 16) break;
-                    iter--;
                     continue;
                 }
                 if (pr <= 0) break;
                 ssize_t r = read(pfd[0], buf + total, sizeof(buf) - 1u - total);
                 if (r < 0 && errno == EINTR) {
                     if (++eintr > 16) break;
-                    iter--;
                     continue;
                 }
                 if (r <= 0) break;
                 total += (size_t)r;
+                iter += 1;
             }
             (void)close(pfd[0]);
             if (total > 0u) linux_queue_uri_list_drops(win, buf, total);
