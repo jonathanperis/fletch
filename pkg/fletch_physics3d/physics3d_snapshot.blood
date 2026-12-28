@@ -257,10 +257,13 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
     if snap.rc_pair_count > w.recycle_cache.prev_keys.len() || snap.rc_contact_count > w.recycle_cache.prev_contacts.len() {
         return false
     }
-    // Validate hull/compound handle liveness before mutating `w`.
+    // Validate hull/compound handle liveness and finiteness before mutating `w`.
     for i in 0..nb {
         let b: view Body3D = snap.bodies[i]
         if !b.alive { continue }
+        if !b.pos.is_finite() || !b.vel.is_finite() || !b.ang_vel.is_finite() || !b.rot.is_finite() || !std.f32.is_finite(b.inv_mass) || b.inv_mass < 0.0f32 {
+            return false
+        }
         match b.shape {
             .ConvexHull { hull } => { if !w.is_hull_valid(hull) { return false } }
             .Compound { compound } => { if !w.is_compound_valid(compound) { return false } }
@@ -278,16 +281,29 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
         }
         w.body_counts[fi] = 1u32
     }
-    // Validate joint_free bounds, uniqueness, and dead-slot liveness.
+    // Validate joint_free bounds, uniqueness, and dead-slot liveness (O(N) via fixed stack seen table for <= MAX_PHYSICS3D_JOINTS).
+    let jf_seen: [bool; 1024] = [false; 1024]
     for i in 0..snap.joint_free.len() {
         let ji = snap.joint_free[i].to_u64()
         if ji >= nj || snap.joints[ji].alive || snap.joints[ji].gen == 0u32 {
             return false
         }
-        let dup_j = for k in 0..i {
-            if snap.joint_free[k] == snap.joint_free[i] { break true }
-        } else { false }
-        if dup_j { return false }
+        if ji < 1024u64 {
+            if jf_seen[ji] { return false }
+            jf_seen[ji] = true
+        } else {
+            let dup_j = for k in 0..i {
+                if snap.joint_free[k] == snap.joint_free[i] { break true }
+            } else { false }
+            if dup_j { return false }
+        }
+    }
+    // Validate broken_joints event bounds and finiteness.
+    for i in 0..snap.broken_joints.len() {
+        let bj: view BrokenJointEvent3D = snap.broken_joints[i]
+        if bj.joint.id.to_u64() >= nj || bj.body_b.id.to_u64() >= nb { return false }
+        if !bj.body_a.is_none() && bj.body_a.id.to_u64() >= nb { return false }
+        if !std.f32.is_finite(bj.force) || !std.f32.is_finite(bj.torque) { return false }
     }
     // Validate alive joints reference live bodies with matching generations.
     for i in 0..nj {
@@ -310,9 +326,13 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
         } else { false }
         if dup_mc { return false }
     }
-    // Validate rc_keys non-decreasing sorted order.
-    for i in 1..snap.rc_pair_count {
-        if i >= snap.rc_keys.len() || snap.rc_keys[i] < snap.rc_keys[i - 1u64] { return false }
+    // Validate rc_keys non-decreasing sorted order and rc_start/rc_cnt slice bounds.
+    if snap.rc_pair_count > snap.rc_start.len() || snap.rc_pair_count > snap.rc_cnt.len() { return false }
+    for i in 0..snap.rc_pair_count {
+        if i > 0u64 && (i >= snap.rc_keys.len() || snap.rc_keys[i] < snap.rc_keys[i - 1u64]) { return false }
+        let rs = snap.rc_start[i].to_u64()
+        let rc = snap.rc_cnt[i].to_u64()
+        if rs > snap.rc_contact_count || rc > snap.rc_contact_count - rs { return false }
     }
 
     w.gravity_v = snap.gravity_v
