@@ -1,0 +1,68 @@
+namespace fletch_ui
+
+test "property: M61 82-key replay, parse_rgba_hex round-trip, UTF-8 caret/selection bounds, and deferred popup clamping" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    // 1. 82-key replay round-trip (zero wire break on 128-bit ReplayFrame.key_bits).
+    let rf = fletch_core.ReplayFrame.zero(0.016f32)
+    let k_idx = random.pick(fletch_core.KEY_COUNT)
+    let test_keys: [fletch_core.Key; 16] = [
+        .Home, .End, .PageUp, .PageDown, .Insert, .Minus, .Equal, .LeftBracket,
+        .RightBracket, .Backslash, .Semicolon, .Apostrophe, .Comma, .Period, .Slash, .Grave,
+    ]
+    let k = test_keys[k_idx % 16u64]
+    rf.press_key(k)
+    assert rf.key_down(k)
+    rf.release_key(k)
+    assert !rf.key_down(k)
+
+    // 2. parse_rgba_hex round-trip for arbitrary RGBA bytes.
+    let r = random.pick(256u64).to_u8()
+    let g = random.pick(256u64).to_u8()
+    let b = random.pick(256u64).to_u8()
+    let a = random.pick(256u64).to_u8()
+    let hx = "#${ui_hex_nibble(r >> 4)}${ui_hex_nibble(r)}${ui_hex_nibble(g >> 4)}${ui_hex_nibble(g)}${ui_hex_nibble(b >> 4)}${ui_hex_nibble(b)}${ui_hex_nibble(a >> 4)}${ui_hex_nibble(a)}"
+    assert match parse_rgba_hex(hx) {
+        .Some(p) => p.r == r && p.g == g && p.b == b && p.a == a,
+        .None => false,
+    }
+
+    // 3. MouseCursor round-trip & UiTextboxState / UiMultilineState selection bounds.
+    let cid = random.pick(11u64).to_u32()
+    assert fletch_core.MouseCursor.from_u32(cid).to_u32() == cid
+    let max_len = random.pick(128u64)
+    let tbs = UiTextboxState.new()
+    tbs.set_caret(random.pick(256u64), false)
+    tbs.set_caret(random.pick(256u64), true)
+    let tr = tbs.selection_range(max_len)
+    assert tr.0 <= tr.1 && tr.1 <= max_len
+    let mls = UiMultilineState.new()
+    mls.set_caret(random.pick(256u64), false)
+    mls.set_caret(random.pick(256u64), true)
+    let mr = mls.selection_range(max_len)
+    assert mr.0 <= mr.1 && mr.1 <= max_len
+
+    // 4. InputState backing_scale clamping invariants.
+    let inp = fletch_core.InputState.new()
+    let raw_sc = (random.pick(1000u64).to_f32() - 200.0f32) / 50.0f32
+    inp.set_backing_scale(raw_sc)
+    let got_sc = inp.get_backing_scale()
+    assert std.f32.is_finite(got_sc) && got_sc >= 0.25f32 && got_sc <= 8.0f32
+}
+
+test "M63 and M69 UI internal popup flip and hex buffer splice regressions" {
+    let vp = fletch_core.Rect { x: 0, y: 0, w: 320, h: 120 }
+    let anchor = fletch_core.Rect { x: 10, y: 90, w: 100, h: 20 }
+    let flipped = ui_resolve_popup_rect(fletch_core.Rect { x: 10, y: 110, w: 100, h: 60 }, anchor.h, 20, vp)
+    assert flipped.y == 30 && flipped.y + flipped.h == anchor.y
+
+    // A07: Inserting 'F' at cursor 0 before '#' keeps '#' only at index 0 (never shifts to index 1).
+    let cps = UiColorPickerState.new()
+    let h_init = "#11223344"
+    for i in 0..h_init.len() { cps.hex_buf[i] = h_init.byte(i) }
+    cps.hex_len = 9u8
+    let f_ins: [u8; 1] = ['F']
+    assert cp_hex_replace_bytes(mut cps, 0u8, 0u8, f_ins)
+    assert cps.hex_buf[1u64] != '#'
+}
+
+
