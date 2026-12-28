@@ -45,6 +45,9 @@ BLOOD_CC="${CC_BIN}" BLOOD_WASM_LD="${LD_BIN}" \
     -o "${OUT_DIR}/terra_bot_web.wasm"
 
 cp "${ROOT_DIR}/pkg/fletch_web/web/bridge.mjs" "${OUT_DIR}/bridge.mjs"
+cp "${ROOT_DIR}/pkg/fletch_web/web/wgsl.mjs" "${OUT_DIR}/wgsl.mjs"
+cp "${ROOT_DIR}/pkg/fletch_web/web/webgl2.mjs" "${OUT_DIR}/webgl2.mjs"
+cp "${ROOT_DIR}/pkg/fletch_web/web/demos.mjs" "${OUT_DIR}/demos.mjs"
 cp "${ROOT_DIR}/pkg/fletch_web/web/audio_worklet.js" "${OUT_DIR}/audio_worklet.js"
 
 ARENA_BYTES="$(wc -c < "${OUT_DIR}/collision_arena_web.wasm" | tr -d ' ')"

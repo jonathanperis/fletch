@@ -1016,6 +1016,52 @@ if (arenaPath) {
     assert.equal(bigScratch.d3x.bytes, 256 * 32, "M15_DEFAULT_LIMITS maxD3x=256");
     assert.equal(bigScratch.u3.bytes, 256 * 400, "M15_DEFAULT_LIMITS maxU3=256");
     freeM15Scratch(e, bigScratch);
+
+    // PR 3C-2a: bridge.mjs diet, lazy wgsl/webgl2/demos splits, DOM key table, and visibilitychange.
+    const bridgeBytes = fs.statSync(new URL("./bridge.mjs", import.meta.url)).size;
+    assert.ok(bridgeBytes < 150000, `bridge.mjs must stay < 150000 B raw, got ${bridgeBytes}`);
+    const bridgeSrc = fs.readFileSync(new URL("./bridge.mjs", import.meta.url), "utf8");
+    assert.ok(!/^\s*import\s+[^(\n]*['"]\.\/(wgsl|webgl2|demos)\.mjs['"]/m.test(bridgeSrc), "bridge.mjs must not statically import wgsl.mjs, webgl2.mjs, or demos.mjs");
+    for (const leaf of ["./wgsl.mjs", "./webgl2.mjs"]) {
+      const leafSrc = fs.readFileSync(new URL(leaf, import.meta.url), "utf8");
+      assert.ok(!/^\s*import\s+/m.test(leafSrc), `${leaf} must have zero static imports`);
+    }
+    const wgslMod = await import("./wgsl.mjs");
+    for (const sym of ["WGSL_2D", "WGSL_M15_SHADOW", "WGSL_M15_SHADOW_SKIN", "WGSL_M15_3D", "WGSL_M15_SKYBOX", "WGSL_M15_POSTFX"]) {
+      assert.ok(typeof wgslMod[sym] === "string" && wgslMod[sym].length > 0, `wgsl.mjs missing ${sym}`);
+    }
+    const gl2Mod = await import("./webgl2.mjs");
+    assert.equal(typeof gl2Mod.createM15WebGl2Backend, "function", "webgl2.mjs missing createM15WebGl2Backend");
+    const demosMod = await import("./demos.mjs");
+    for (const sym of ["mountNebulaWeb", "mountTerraWeb", "mountCollisionArenaWeb", "mountShowcaseWeb"]) {
+      assert.equal(typeof demosMod[sym], "function", `demos.mjs missing ${sym}`);
+    }
+    for (const [code, expected] of [
+      ["KeyA", 0], ["KeyZ", 25], ["Digit0", 26], ["Digit9", 35],
+      ["ArrowUp", 36], ["Space", 40], ["ShiftLeft", 46], ["F1", 54],
+      ["F12", 65], ["Home", 66], ["Backquote", 81], ["Unknown", -1],
+    ]) {
+      assert.equal(h.domCodeToKeyIndex(code), expected, `domCodeToKeyIndex(${code}) mismatch`);
+    }
+    const prevDoc = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const docListeners = new Map();
+    const mockDoc = {
+      hidden: false,
+      addEventListener(type, fn) { if (!docListeners.has(type)) docListeners.set(type, new Set()); docListeners.get(type).add(fn); },
+      removeEventListener(type, fn) { docListeners.get(type)?.delete(fn); },
+    };
+    try {
+      Object.defineProperty(globalThis, "document", { value: mockDoc, configurable: true, writable: true });
+      const l3 = attachWebInputListeners(mockCanvas, null);
+      mockWin.dispatch("keydown", { code: "KeyA", shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, repeat: false });
+      mockDoc.hidden = true;
+      for (const fn of docListeners.get("visibilitychange") || []) fn({});
+      l3.writePacketEx(mem, 0, 0, 1.0);
+      assert.equal(u32[0], 0, "visibilitychange with document.hidden=true must clear held keys");
+      l3.dispose();
+    } finally {
+      if (prevDoc) Object.defineProperty(globalThis, "document", prevDoc); else delete globalThis.document;
+    }
   } finally {
     if (prevLoc) Object.defineProperty(globalThis, "location", prevLoc); else delete globalThis.location;
     if (prevHist) Object.defineProperty(globalThis, "history", prevHist); else delete globalThis.history;
