@@ -418,7 +418,7 @@ async function runAudioWorkletCase() {
       const a = Math.max(Math.abs(ol[i]), Math.abs(or[i]));
       if (a > peak) peak = a;
     }
-    const { mountNebulaWeb, mountTerraWeb } = await import("./bridge.mjs");
+    const { mountNebulaWeb, mountTerraWeb } = await import("./demos.mjs");
     let nebulaStarted = true;
     let terraStarted = true;
     if (hasNebula) {
