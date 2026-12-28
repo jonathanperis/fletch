@@ -57,7 +57,7 @@ export interface BackendTarget {
 }
 
 export interface WasmDemo {
-  id: 'arena' | 'terra' | 'nebula' | 'showcase';
+  id: 'arena' | 'lantern' | 'terra' | 'nebula' | 'showcase';
   tabLabel: string;
   title: string;
   sizeLabel: string;
@@ -99,13 +99,15 @@ const fmtBytes = (b: number) => `${b.toLocaleString('en-US')} B`;
 const nebulaPctVsBaseline = Math.abs(Math.round(((wasmSizes.nebula - 718244) / 718244) * 1000) / 10);
 
 const arenaBytes = (wasmSizes as { arena?: number }).arena ?? 0;
+const lanternBytes = (wasmSizes as { lantern?: number }).lantern ?? 0;
 const hostRawBytes = webHostSizes.initialWebGpuBytes;
 const hostGzBytes = webHostSizes.initialWebGpuGzBytes;
-const maxWasmRowBytes = Math.max(wasmSizes.m15, arenaBytes, wasmSizes.terra, wasmSizes.nebula, webHostSizes.totalBytes);
+const maxWasmRowBytes = Math.max(wasmSizes.m15, arenaBytes, lanternBytes, wasmSizes.terra, wasmSizes.nebula, webHostSizes.totalBytes);
 const wasmBarPct = (b: number) => Math.round((b / maxWasmRowBytes) * 1000) / 10;
 
 export const WASM_METRICS = {
   arenaBytes,
+  lanternBytes,
   m15Bytes: wasmSizes.m15,
   nebulaBytes: wasmSizes.nebula,
   terraBytes: wasmSizes.terra,
@@ -121,6 +123,7 @@ export const WASM_METRICS = {
   hostTotalBytes: webHostSizes.totalBytes,
   hostTotalGzBytes: webHostSizes.totalGzBytes,
   arenaKb: fmtKb(arenaBytes),
+  lanternKb: fmtKb(lanternBytes),
   m15Kb: fmtKb(wasmSizes.m15),
   nebulaKb: fmtKb(wasmSizes.nebula),
   terraKb: fmtKb(wasmSizes.terra),
@@ -136,7 +139,7 @@ export const WASM_METRICS = {
 
 export const SITE_META = {
   name: 'Fletch',
-  version: 'v0.1.0-beta.14',
+  version: 'v0.1.0-beta.15',
   bloodVersion: '0.0.22',
   repoUrl: 'https://github.com/jonathanperis/fletch',
   releasesUrl: 'https://github.com/jonathanperis/fletch/releases',
@@ -149,7 +152,7 @@ export const SITE_META = {
   testCount: 443,
   propertyCount: 68,
   proofCount: 92,
-  workloadCount: 92,
+  workloadCount: 96,
   sectionCount: 7,
 } as const;
 
@@ -520,7 +523,7 @@ export const BENCH_TABS: BenchTab[] = [
     id: 'wasm',
     label: 'Wasm32',
     headlineStamp: WASM_METRICS.nebulaPctVsBaseline,
-    headlineCopy: `smaller Nebula Drift binary via lazy shader emission & ThinLTO — all four browser modules link with zero JS host imports (initial WebGPU JS host: ${WASM_METRICS.hostRawKb} raw / ${WASM_METRICS.hostGzKb} gz; lazy WebGL2 + demos: ${WASM_METRICS.hostTotalKb} total raw).`,
+    headlineCopy: `smaller Nebula Drift binary via lazy shader emission & ThinLTO — all five browser modules link with zero JS host imports (initial WebGPU JS host: ${WASM_METRICS.hostRawKb} raw / ${WASM_METRICS.hostGzKb} gz; lazy WebGL2 + demos: ${WASM_METRICS.hostTotalKb} total raw).`,
     leftHead: 'artifact (--release --opt z, thinlto)',
     fletchHead: 'raw size',
     baselineHead: 'notes / share',
@@ -548,6 +551,14 @@ export const BENCH_TABS: BenchTab[] = [
         baselineVal: fmtBytes(arenaBytes),
         gain: '0 imports',
         barPct: wasmBarPct(arenaBytes),
+      },
+      {
+        label: 'lantern_hollow_web.wasm',
+        sub: '2D craft · ShaderQuad2D + stencil · 0 imports',
+        fletchVal: WASM_METRICS.lanternKb,
+        baselineVal: fmtBytes(lanternBytes),
+        gain: '0 imports',
+        barPct: wasmBarPct(lanternBytes),
       },
       {
         label: 'fletch_web.wasm',
@@ -849,6 +860,34 @@ export const WASM_DEMOS: WasmDemo[] = [
       '    fletch_3d.end_shadow_pass_3d()',
       '    terra_core.render_terra_frame_v2(game, ...)',
       '}',
+    ],
+  },
+  {
+    id: 'lantern',
+    tabLabel: `Lantern Hollow (${WASM_METRICS.lanternKb})`,
+    title: 'Lantern Hollow — 2D Indie Craft Showcase',
+    sizeLabel: WASM_METRICS.lanternKb,
+    bytes: fmtBytes(lanternBytes),
+    summary: 'Atmospheric 2D platformer built purely on Fletch 2D craft primitives: instanced ShaderQuad2D lights and fireflies, BlendMode.Screen volumetric moonlight and Subtract shadow pools, 2D stencil masks, sample_screen water/shockwave refraction, single-pass translucent Path2D strokes, CharacterState2D physics, and a 1-draw GPU SDF HUD.',
+    controls: 'A/D or Arrows move · W/Z jump · J/X/Click swing · Space/K pulse · V inspector · R reset',
+    poster: '/posters/lantern-hollow.png',
+    wasm: '/wasm/lantern_hollow_web.wasm',
+    source: 'examples/lantern_hollow_web/',
+    actions: [
+      { id: 'swing', label: 'Swing' },
+      { id: 'pulse', label: 'Lantern Pulse' },
+      { id: 'inspector', label: 'Inspector' },
+      { id: 'reset', label: 'Reset' },
+    ],
+    snippet: [
+      '// examples/lantern_hollow_web — pure Blood 2D craft, 0 JS imports',
+      'fletch_2d.begin_stencil_mask_ref(1u8, true)',
+      'fletch_2d.draw_path_fill(mask_path, .NonZero, fletch_core.WHITE, mut scratch)',
+      'fletch_2d.begin_stencil_test_ref(1u8, false)',
+      'fletch_2d.begin_blend_mode(.Screen)',
+      'fletch_2d.draw_shader_quads(lantern_sh, white_tex, quads, t, 0.0f32)',
+      'fletch_2d.end_blend_mode()',
+      'fletch_2d.end_stencil_mode()',
     ],
   },
   {
