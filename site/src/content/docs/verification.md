@@ -1,27 +1,27 @@
 ---
 title: Verification & Benchmarks
-description: Canonical v0.1.0-beta.11 verification snapshot — 92/92 loop-proved kernels, 321 Linux tests, 69 VM properties, ASan suites, Wasm32 + JS host payload, and Apple M1 / AMD EPYC benchmarks.
+description: Canonical v0.1.0-beta.12 verification snapshot — 8-package pure DAG, 92/92 loop-proved kernels, 323 Linux tests, 69 VM properties, ASan suites, 4/4 external .Git consumers, Wasm32 payloads, and Apple M1 / AMD EPYC benchmarks.
 section: Platform & Proof
 order: 8
 ---
 
-Measured on **`2026-12-27` (`v0.1.0-beta.11`)** on Apple M1 (`arm64`, Darwin `27.3.0`), `ubuntu-24.04` (AMD EPYC `9355P`), and `windows-2022` (`blood 0.0.22`). This page tracks the latest SemVer release alongside `.github/workflows/ci.yml`.
+Measured on **`2026-12-27` (`v0.1.0-beta.12`)** on Apple M1 (`arm64`, Darwin `27.3.0`), `ubuntu-24.04` (AMD EPYC `9355P`), and `windows-2022` (`blood 0.0.22`). This page tracks the latest SemVer release alongside `.github/workflows/ci.yml`.
 
-## Verification Summary (`v0.1.0-beta.11`)
+## Verification Summary (`v0.1.0-beta.12`)
 
 | Gate | Result |
 |---|---|
 | `scripts/sync_shims.sh --check` | `ok: 9 shared shim mirrors match c_shared/` (CI-enforced) |
 | `blood check` & `blood lint pkg/ examples/` | `ok: check`, `0` lint findings |
-| `blood test --skip-tag display` | Linux **`321/321`** (`71` skipped, `0` failed, `0` refused; CI gates `linux`, `macos`, `windows`) |
+| `blood test --skip-tag display` | Linux **`323/323`** (`71` skipped, `0` failed, `0` refused; CI gates `linux`, `macos`, `windows`) |
 | `blood test --seeds 0:64 -k property:` | **`69/69` passed** (VM `std.Tape` shrinking fuzzers) |
 | Standalone `--prove` kernels | **`92/92` at `0 checked`** (strict regex `'(^|[^0-9])0 checked([^0-9]|$)'` across Linux, macOS, Windows CI) |
-| Native ASan suites | Lavapipe `fletch_linux` `26/26`, `fletch_android` `12/12`, `nebula_drift` `1/1`, `terra_bot` `1/1`, X11 + Wayland `1/1` each (+ macOS CI) |
+| External `.Git` `caps: []` consumers | **`4/4` passed** (`audio_only`, `physics2d_only`, `pure_2d_ui`, `umbrella_all`) |
+| Native ASan suites | Lavapipe `fletch_linux` `26/26`, `fletch_android` `12/12`, `nebula_drift` `1/1`, `terra_bot` `1/1` (`0` leaks) |
 | Bare C23 / GCC C11 `-Wall -Wextra -Werror` | Clang C23 (incl. `-Wcast-qual` on `fletch_spsc_audio.h`), GCC C11, and `node --check` all clean |
 | Deterministic `hello_frame.main` | `128x96 RGBA8 draws=3 verts=760 png=1080B fnv1a=14484642444526898942` |
-| Wasm32 `--release --opt z` (`+0 B` parity) | `collision_arena_web` `910,509 B` (`361,080` gz), `terra_bot_web` `761,355 B` (`298,294` gz), `nebula_drift_web` `299,111 B` (`114,868` gz), `fletch_web` `1,362,657 B` (`476,986` gz) — all **`0` imports** |
+| Wasm32 `--release --opt z` (`clang 18` / `lld 18`) | `collision_arena_web` **`910,401 B`** (`-108 B`), `terra_bot_web` **`761,170 B`** (`-185 B`), `nebula_drift_web` **`298,757 B`** (`-354 B`), `fletch_web` **`1,356,341 B`** (`-6,316 B`) — all **`0` imports** |
 | Shared JS web host payload | `bridge.mjs` **`357,495 B` raw / `72,246 B` gz** + `audio_worklet.js` **`2,742 B` raw / `871 B` gz** (`360,237 B` / `73,117 B` gz) |
-| Super Mango Whimsy `round4_probe` | **`9/9` passed** (`0` lint findings) |
 
 ## Metal 2D Throughput — BunnyMark (`--release`, 3-slot warmed)
 

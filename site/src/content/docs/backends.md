@@ -5,23 +5,23 @@ section: Platform & Proof
 order: 7
 ---
 
-All OS, GPU, and audio FFI lives strictly in thin backend packages. Every one of the 7 packages declares `version: "0.1.0-beta.11"`, `caps: []`, and `test_caps: []` with zero `pkg/audio` dependency (`pkg/fletch_web` is a pure library with zero `ffi:`). Canonical C/Obj-C cores live in `c_shared/` (`9/9` mirrors CI-checked via `scripts/sync_shims.sh --check`). Native C/Obj-C shims build cleanly across desktop/mobile targets (with `-Wall -Wextra`, dropping `-Werror` from shipped `package.blood` manifests for consumer compiler-version tolerance) and run under ASan where supported.
+All OS, GPU, and audio FFI lives strictly in thin backend packages. Every one of the 14 packages (8 pure modular packages + 6 backends) declares `version: "0.1.0-beta.12"`, `caps: []`, and `test_caps: []` with zero `pkg/audio` dependency (`pkg/fletch_web` is a pure library with zero `ffi:`). Canonical C/Obj-C cores live in `c_shared/` (`9/9` mirrors CI-checked via `scripts/sync_shims.sh --check`). Native C/Obj-C shims build cleanly across desktop/mobile targets (with `-Wall -Wextra`, dropping `-Werror` from shipped `package.blood` manifests for consumer compiler-version tolerance) and run under ASan where supported.
 
-## Adding a Backend (`v0.1.0-beta.11`)
+## Adding a Backend (`v0.1.0-beta.12`)
 
 ```sh
 # macOS (Metal + CoreAudio)
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.11 --path pkg/fletch_mac --allow-ffi
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.12 --path pkg/fletch_mac --allow-ffi
 # Linux (Vulkan 1.0 + shaderc + Wayland/X11 + Pulse/ALSA)
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.11 --path pkg/fletch_linux --allow-ffi
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.12 --path pkg/fletch_linux --allow-ffi
 # Windows (D3D11 + WASAPI + XInput)
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.11 --path pkg/fletch_win --allow-ffi
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.12 --path pkg/fletch_win --allow-ffi
 # iOS (staticlib linked by Xcode host)
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.11 --path pkg/fletch_ios --allow-ffi
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.12 --path pkg/fletch_ios --allow-ffi
 # Android (NDK Vulkan host)
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.11 --path pkg/fletch_android --allow-ffi
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.12 --path pkg/fletch_android --allow-ffi
 # Wasm32 (pure library, zero JS host imports, zero --allow-ffi)
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.11 --path pkg/fletch_web
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.12 --path pkg/fletch_web
 ```
 
 > **External `.Git` consumer requirement (`v0.1.0-beta.11+`):** Native backends register a `@c_fn("fletch_<os>_audio_pull_cb")` callback for OS pull-thread audio. Add `allow_callbacks: ["fletch_<os>_audio_pull_cb"]` alongside `allow_ffi: true` on each external native `Dep` in `package.blood` (e.g., `"fletch_mac_audio_pull_cb"`, `"fletch_linux_audio_pull_cb"`, `"fletch_win_audio_pull_cb"`). Workspace-member deps omit `allow_callbacks`.

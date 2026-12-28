@@ -7,9 +7,11 @@ order: 2
 
 Fletch is designed around one invariant: **the entire engine simulation, rendering graph, physics, terrain, AI, typography, and audio mixer stay strictly pure (`caps: []`, zero FFI).** Platform backends exist only as thin hardware bridges.
 
-## First-Party Composition
+## First-Party Composition & 8-Package Pure DAG
 
-Rather than reimplementing math, decoders, or DSP, `pkg/fletch` composes directly on Blood's built-in zero-alloc packages:
+Since `v0.1.0-beta.12`, the pure engine core is split into an acyclic 8-package DAG (`caps: []`, `test_caps: []`, zero cross-namespace declarations) so consumers only lock what they need: `fletch_core` (`math, color, image`), `fletch_audio` (`math, flac`), `fletch_physics2d` (`fletch_core, math`), `fletch_2d` (`fletch_core, math, color, image, shader, noise`), `fletch_ui` (`fletch_core, fletch_2d, math`), `fletch_3d` (`fletch_core, fletch_2d, math, color, image, shader, materials`), `fletch_physics3d` (`fletch_core, fletch_3d, math`), and thin umbrella `fletch` (`1,872` lib LOC, `Headless.Software`).
+
+Rather than reimplementing math, decoders, or DSP, Fletch composes directly on Blood's built-in zero-alloc packages:
 
 | Blood Package | Role in Fletch |
 |---|---|

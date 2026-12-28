@@ -12,30 +12,32 @@ Fletch is pinned to **Blood `0.0.22`** in `workspace.blood`. Its simulation and 
 - **Blood `0.0.22`** installed under `~/.blood/bin` (export `PATH="$HOME/.blood/bin:$PATH"`).
 - Native target SDKs only when building hardware backends (macOS Xcode/Metal, Linux Vulkan + `shaderc` + Wayland/X11, Windows MSVC/D3D11, or LLVM/LLD matching majors for Wasm32 release ThinLTO).
 
-## Add Fletch to Your Project (`v0.1.0-beta.11`)
+## Add Fletch to Your Project (`v0.1.0-beta.12`)
 
-Pin both the pure core (`caps: []`) and your target backend to a SemVer tag on GitHub Releases:
+Pin either individual pure packages (`fletch_core`, `fletch_audio`, `fletch_physics2d`, `fletch_2d`, `fletch_ui`, `fletch_3d`, `fletch_physics3d`) or the thin `pkg/fletch` umbrella (`caps: []`) plus your target backend to a SemVer tag on GitHub Releases:
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 blood new my_game && cd my_game
 
-# Pure simulation + software rasterizer (caps: [], zero FFI)
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.11 --path pkg/fletch
-blood pkg add math
-blood pkg add image
+# Pure simulation + software rasterizer umbrella (caps: [], zero FFI)
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.12 --path pkg/fletch
+
+# Or pick individual pure packages (no unneeded graphics/3D/physics pulled in):
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.12 --path pkg/fletch_audio
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.12 --path pkg/fletch_physics2d
 
 # Pure Wasm32 WebGPU/WebGL2 library (caps: [], zero --allow-ffi)
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.11 --path pkg/fletch_web
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.12 --path pkg/fletch_web
 
 # Optional native backend (macOS Metal + CoreAudio example)
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.11 --path pkg/fletch_mac --allow-ffi
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.12 --path pkg/fletch_mac --allow-ffi
 # Then add allow_callbacks: ["fletch_mac_audio_pull_cb"] on that external Dep in package.blood.
 
 blood pkg lock && blood pkg fetch
 ```
 
-All 7 `pkg/*` manifests declare `version: "0.1.0-beta.11"`, `caps: []`, and `test_caps: []` with zero `pkg/audio` dependency (`pkg/fletch_web` also carries zero `ffi:`). See [Backends & Wasm32](/fletch/docs/backends/) for Linux, Windows, iOS, Android, and Wasm32 host notes.
+All 14 `pkg/*` manifests declare `version: "0.1.0-beta.12"`, `caps: []`, and `test_caps: []` with zero `pkg/audio` dependency (`pkg/fletch_web` also carries zero `ffi:`). See [Backends & Wasm32](/fletch/docs/backends/) for Linux, Windows, iOS, Android, and Wasm32 host notes.
 
 ## Clone & Verify (Engine Repo)
 
@@ -62,16 +64,23 @@ fletch hello_frame: 128x96 RGBA8 draws=3 verts=760 png=1080B fnv1a=1448464244452
 ## Workspace Layout
 
 ```text
-workspace.blood      # pins toolchain: "0.0.22" and workspace members
-pkg/fletch/          # pure-Blood core (caps: [], zero FFI)
-pkg/fletch_mac/      # macOS AppKit, Metal, CoreAudio, GameController
-pkg/fletch_ios/      # iOS UIKit, Metal, AudioQueue, GCController
-pkg/fletch_linux/    # Linux Wayland/X11, Vulkan 1.0 + shaderc, Pulse/ALSA, evdev
-pkg/fletch_android/  # Android ANativeWindow, Vulkan 1.0/1.1, AAudio, AInputEvent
-pkg/fletch_win/      # Windows Win32, D3D11 (WARP fallback), WASAPI, XInput
-pkg/fletch_web/      # pure zero-ffi Wasm32 library (0 imports) + WebGPU/WebGL2/AudioWorklet
-examples/            # hello_frame, hello_mac, star_runner, showcase, fletch_web_demo, nebula_*, terra_*
-site/                # Astro marketing & canonical framework documentation source of truth
+workspace.blood       # pins toolchain: "0.0.22" and workspace members
+pkg/fletch_core/      # pure foundation (math, color, image — 0 graphics/physics deps)
+pkg/fletch_audio/     # pure streaming audio/DSP (math, flac — 0 graphics/physics deps)
+pkg/fletch_physics2d/ # pure 2D collision/physics (fletch_core, math — 0 graphics deps)
+pkg/fletch_2d/        # pure 2D rendering, text, Path2D, shaders, PostFX, particles, trails
+pkg/fletch_ui/        # pure immediate-mode & Studio UI (fletch_core, fletch_2d, math)
+pkg/fletch_3d/        # pure 3D rendering, models, anim, BVH, terrain, IK, NavMesh3D
+pkg/fletch_physics3d/ # pure 3D collision/physics, GJK/EPA, CCD, ragdoll, cloth
+pkg/fletch/           # thin umbrella + Headless.Software + 2D debug draw + 2D particle bridge
+pkg/fletch_mac/       # macOS AppKit, Metal, CoreAudio, GameController
+pkg/fletch_ios/       # iOS UIKit, Metal, AudioQueue, GCController
+pkg/fletch_linux/     # Linux Wayland/X11, Vulkan 1.0 + shaderc, Pulse/ALSA, evdev
+pkg/fletch_android/   # Android ANativeWindow, Vulkan 1.0/1.1, AAudio, AInputEvent
+pkg/fletch_win/       # Windows Win32, D3D11 (WARP fallback), WASAPI, XInput
+pkg/fletch_web/       # pure zero-ffi Wasm32 library (0 imports) + WebGPU/WebGL2/AudioWorklet
+examples/             # hello_frame, hello_mac, star_runner, showcase, fletch_web_demo, nebula_*, terra_*
+site/                 # Astro marketing & canonical framework documentation source of truth
 ```
 
 ## Your First Headless Frame

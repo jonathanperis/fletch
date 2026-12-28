@@ -518,11 +518,21 @@
 - Completed **Adversarial Review #27** ([ADVERSARIAL-REVIEW-M92.md](ADVERSARIAL-REVIEW-M92.md), 4 axes / `2` P0, `10` P1, `17` P2, `17` P3 audited), expanded strict 3-OS CI `--prove` coverage to **`92/92` kernels (`0 checked`)**, recorded M92 benchmarks & honest total web payload (`docs/BENCHMARKS.md` Section 11), and shipped `v0.1.0-beta.11`.
 - Deferred out of M92: `TextureArrayId`, GPU-instanced `SpriteBatch2D`, and procedural `AudioStream` (avoiding speculative 7-backend primitive sprawl).
 
-## Post-M92 Priority 1 — Modularize, Freeze Physics & Validate Honestly *(Approval Gate)*
-- Split `pkg/fletch` (`122,032` LOC, `2,852` `pub` symbols) into clean composable packages (`fletch_core`, `fletch_2d`, `fletch_3d`, `fletch_physics2d`, `fletch_physics3d`, `fletch_audio`, `fletch_ui`).
-- Freeze physics feature expansion (stop widening `PhysicsWorld` vs `CollisionWorld` + `world_synergy`).
-- Run real head-to-head benchmarks on this machine against actual Box2D v3.1, Jolt 5.x, and Raylib binaries, and update `docs/BENCHMARKS.md`, `docs/COMPETITIVE_AUDIT.md`, and `site/` honestly (noting M90's misses: `1.318 ms` vs `0.55 ms` 3D pile, `0.623 ms` vs `0.25 ms` ragdoll, `0.352 ms` vs `0.10 ms` cloth; reporting total web payload including `bridge.mjs` `356,010 B` raw / `72,434 B` gzip).
-- Every new feature afterward must come from real friction in Super Mango Whimsy or another real playable game.
+## Post-M92 Priority 1 — Modularize, Freeze Physics & Validate Honestly *(Done — `v0.1.0-beta.12`)*
+- **Track 1 (Done, PR #16 `1e7f33d2`):** Real head-to-head local benchmarks against Box2D `v3.1.1`, Jolt Physics `v5.7.0`, and Raylib `5.5` published honestly in `docs/BENCHMARKS.md` Section 12, `docs/COMPETITIVE_AUDIT.md` Section 5/5b, and `site/src/content/docs/verification.md`.
+- **Track 2 (Done, `v0.1.0-beta.12`):** Split monolithic `pkg/fletch` (`122,700` LOC, `2,852` `pub` symbols) into an acyclic 8-package pure-Blood DAG (`fletch_core`, `fletch_audio`, `fletch_physics2d`, `fletch_2d`, `fletch_ui`, `fletch_3d`, `fletch_physics3d`, plus `1,872`-LOC umbrella `fletch`), keeping physics feature expansion frozen, verified with `4/4` external `.Git` `caps: []` consumers, `92/92` strict `--prove` kernels (`0 checked`), `323/323` tests, and smaller zero-import Wasm32 builds.
+
+## Post-M92 Track 3 — Real-Game-Driven SMW Parity (`v0.1.0-beta.13`, *Queued*)
+Grounded strictly in real friction reported by Super Mango Whimsy (Rounds 11 & 12):
+- **Round 11 P0 #2:** `BlendMode3D` (`Alpha`, `Additive`, `Opaque`) in `RenderState3D` across all 6 GPU backends + Software.
+- **Round 11 P0 #3:** `sample_env_map(dir, roughness)` inside custom WGSL `Shader3D` (`shader3d.blood` + 6 backends).
+- **Round 11 P1 #4:** GPU skeletal skinning (`MAX_BONES = 64` palette per draw across all 6 backends).
+- **Round 11 P1 #5:** Charlie microfiber `sheen` (`sheen`, `sheen_roughness`, `sheen_color`) in `Material3DExt`.
+- **Round 11 P1 #6:** `PostFxPass.fxaa()` (perceptual sRGB FXAA 3.11 for non-MSAA / WebGL2 fallback).
+- **Round 11 P2 #7:** `AudioEffect.LowPassQ { cutoff_hz, q }` + `AudioEffect.HighShelf { freq_hz, gain_db }` + KTX2 `KTXorientation` (`ru`/`rd` -> `flip_y` / vertical flip).
+- **Round 12 Metal #1:** Investigate `encoders=13` on `beta.11` vs `encoders=4` on `beta.8` in SMW `--capture-1-1` (`render_ms` improved `4.34 -> 4.00 ms`).
+- **Round 12 Metal #2:** Fix untextured vertex-color / `Material3D.albedo` wash-out on Metal vs WebGPU (suspected MSL vs WGSL sRGB-to-linear decode mismatch).
+- **Round 12 Metal #3:** Fix Metal terrain overhang/snow-cap high-frequency dark stippling vs WebGPU (`1_1_spawn.png` left cliff lip `Y<70`: `6.86% -> 19.84%`; `6_1.png` snow cap `Y<150`: `0.00% -> 54.88%`).
 
 ## M93 (Trimmed) — Core 2D Game Essentials Only *(Planned)*
 - Keep: batched per-sprite custom shader / HDR tint / hit-flash (fixing `draw_text_sdf_gpu` to 1 draw call), `Screen`/`Subtract` blend modes, stencil masking, and screen-color grab (`sample_screen`).
