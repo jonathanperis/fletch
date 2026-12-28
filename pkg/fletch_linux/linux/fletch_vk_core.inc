@@ -4170,8 +4170,18 @@ static VkPipeline vk_get_2d_st_pipe(FLETCH_VK_WIN *win, uint8_t kind, uint32_t s
                           : (is_msaa ? win->vk_pipe2d_msaa[eff_bm] : win->vk_pipe2d[eff_bm]);
         }
         FletchVkShaderSlot *ss = &win->vk_shaders[sh_slot];
-        return is_hdr ? (is_msaa ? ss->pipes_msaa_hdr[eff_bm] : ss->pipes_hdr[eff_bm])
-                      : (is_msaa ? ss->pipes_msaa[eff_bm] : ss->pipes[eff_bm]);
+        VkPipeline *slot_p = is_hdr
+            ? (is_msaa ? &ss->pipes_msaa_hdr[eff_bm] : &ss->pipes_hdr[eff_bm])
+            : (is_msaa ? &ss->pipes_msaa[eff_bm] : &ss->pipes[eff_bm]);
+        if (*slot_p == VK_NULL_HANDLE && ss->fs_mod != VK_NULL_HANDLE) {
+            VkRenderPass rp = is_hdr ? (is_msaa ? win->vk_rp_hdr_msaa_load : win->vk_rp_hdr_load)
+                                     : (is_msaa ? win->vk_rp_msaa_load : win->vk_rp_load);
+            if (rp != VK_NULL_HANDLE) {
+                VkSampleCountFlagBits samples = is_msaa ? win->vk_msaa_max : VK_SAMPLE_COUNT_1_BIT;
+                *slot_p = vk_create_shader_pipe_rp_ex(win, ss->fs_mod, eff_bm, samples, rp, kind == 2u ? 1 : 0);
+            }
+        }
+        return *slot_p;
     }
     FletchVkStPipeKey key = {
         .sh_slot = (kind == 0u) ? 0u : sh_slot,
@@ -8522,41 +8532,13 @@ uint64_t FLETCH_VK_FN(shader_create)(uint64_t handle, const uint8_t *glsl_src, s
     }
     FletchVkShaderSlot *ss = &win->vk_shaders[slot];
     ss->is_quad = (uint8_t)is_quad;
-    int ok = 1;
     for (uint32_t b = 0u; b < 4u; b++) {
-        ss->pipes[b] = vk_create_shader_pipe_rp_ex(win, fs, b, VK_SAMPLE_COUNT_1_BIT, win->vk_rp_load, is_quad);
-        if (ss->pipes[b] == VK_NULL_HANDLE) ok = 0;
-        if (win->vk_rp_msaa_load != VK_NULL_HANDLE) {
-            ss->pipes_msaa[b] = vk_create_shader_pipe_rp_ex(win, fs, b, win->vk_msaa_max, win->vk_rp_msaa_load, is_quad);
-            if (ss->pipes_msaa[b] == VK_NULL_HANDLE) ok = 0;
-        }
-        if (win->vk_rp_hdr_load != VK_NULL_HANDLE) {
-            ss->pipes_hdr[b] = vk_create_shader_pipe_rp_ex(win, fs, b, VK_SAMPLE_COUNT_1_BIT, win->vk_rp_hdr_load, is_quad);
-            if (ss->pipes_hdr[b] == VK_NULL_HANDLE) ok = 0;
-        }
-        if (win->vk_rp_hdr_msaa_load != VK_NULL_HANDLE) {
-            ss->pipes_msaa_hdr[b] = vk_create_shader_pipe_rp_ex(win, fs, b, win->vk_msaa_max, win->vk_rp_hdr_msaa_load, is_quad);
-            if (ss->pipes_msaa_hdr[b] == VK_NULL_HANDLE) ok = 0;
-        }
+        ss->pipes[b] = VK_NULL_HANDLE;
+        ss->pipes_msaa[b] = VK_NULL_HANDLE;
+        ss->pipes_hdr[b] = VK_NULL_HANDLE;
+        ss->pipes_msaa_hdr[b] = VK_NULL_HANDLE;
     }
     ss->fs_mod = fs;
-    if (!ok) {
-        vkDestroyShaderModule(win->vk_dev, fs, NULL);
-        ss->fs_mod = VK_NULL_HANDLE;
-        for (uint32_t b = 0u; b < 4u; b++) {
-            if (ss->pipes[b] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, ss->pipes[b], NULL); ss->pipes[b] = VK_NULL_HANDLE; }
-            if (ss->pipes_msaa[b] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, ss->pipes_msaa[b], NULL); ss->pipes_msaa[b] = VK_NULL_HANDLE; }
-            if (ss->pipes_hdr[b] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, ss->pipes_hdr[b], NULL); ss->pipes_hdr[b] = VK_NULL_HANDLE; }
-            if (ss->pipes_msaa_hdr[b] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, ss->pipes_msaa_hdr[b], NULL); ss->pipes_msaa_hdr[b] = VK_NULL_HANDLE; }
-        }
-        if (win->vk_sh_free_len == win->vk_sh_free_cap) {
-            size_t nc = win->vk_sh_free_cap == 0u ? 8u : win->vk_sh_free_cap * 2u;
-            uint32_t *nf = realloc(win->vk_sh_free, nc * sizeof(uint32_t));
-            if (nf != NULL) { win->vk_sh_free = nf; win->vk_sh_free_cap = nc; }
-        }
-        if (win->vk_sh_free_len < win->vk_sh_free_cap) win->vk_sh_free[win->vk_sh_free_len++] = slot;
-        return 0u;
-    }
     ss->alive = 1u;
     return (uint64_t)slot | ((uint64_t)ss->gen << 32u);
 #else
