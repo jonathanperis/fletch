@@ -1,108 +1,155 @@
 # Fletch
 
-**A native 2D/3D game and graphics engine for Blood.**
+**A native 2D/3D game and graphics engine written in [Blood](https://blood-lang.org).**
 
-`fletch` is a ground-up pure-core (`caps: []`, `test_caps: []`) 2D/3D rendering, physics, animation, terrain, text, vector path, and streaming audio engine written in **Blood `0.0.22`** (pinned in [workspace.blood](workspace.blood)). Composing directly on Blood's zero-alloc packages (`math`, `color`, `image`, `shader`, `noise`, `materials`, and `flac`, with `abi` in hardware backends), it runs one shared simulation across 7 backends — Headless Software, macOS/iOS Metal, Linux/Android Vulkan, Windows D3D11, and zero-import Wasm32 WebGPU/WebGL2 — backed by 95 statically loop-proved zero-bounds-check kernels. *(Originally inspired by raylib's immediate-mode ergonomics.)*
+Fletch pairs Raylib-style immediate-mode ergonomics with a strictly pure core (`caps: []`, zero FFI). One simulation runs deterministically inside headless CI software rasterization, natively on macOS Metal, Linux Vulkan, Windows D3D11, and in browsers via zero-import Wasm32 (WebGPU with WebGL2 and Canvas2D fallback) — backed by `92` statically proved bounds-check-free kernels.
 
-**Docs & Live Wasm32 Demos (canonical source of truth):** [jonathanperis.dev/fletch](https://jonathanperis.dev/fletch/)
+- **Documentation:** [jonathanperis.dev/fletch/docs/](https://jonathanperis.dev/fletch/docs/)
+- **API Reference:** [jonathanperis.dev/fletch/api/](https://jonathanperis.dev/fletch/api/)
+- **Live Wasm32 Demos:** [jonathanperis.dev/fletch/demos/](https://jonathanperis.dev/fletch/demos/)
 
-> The previous Bend 2 implementation is preserved intact at git tag **`archive/bend2`**.
+> The earlier Bend 2 implementation is preserved at git tag `archive/bend2`.
 
-## Add Fletch to Your Project (`v0.1.0-beta.14`)
+## Key Highlights
 
-```sh
-export PATH="$HOME/.blood/bin:$PATH"
-# Pick only the pure packages you need, or depend on the thin pkg/fletch umbrella:
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.14 --path pkg/fletch
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.14 --path pkg/fletch_mac --allow-ffi
-# In package.blood, add allow_callbacks: ["fletch_mac_audio_pull_cb"] on the external native dep.
-blood pkg lock
-blood pkg fetch
+- **Pure-core architecture (`caps: []`):** All 8 engine packages declare zero capabilities, zero FFI, and zero `std.*` effect leaks. Games test deterministically with `Headless.Software`, `Headless.Audio`, `std.Tape` property shrinking, and binary `"FRPL"` input replays without a window server or GPU.
+- **Modular 8-package DAG:** Depend only on what you ship — `fletch_audio` locks only `math` and `flac`; `fletch_physics2d` locks only `fletch_core` and `math`; or depend on the thin `pkg/fletch` umbrella for everything.
+- **Single-source WGSL shaders:** Write 2D post-FX and 3D vertex/fragment shaders once in WGSL and emit MSL 3.x, GLSL 450, HLSL 5.0, WGSL, and GLSL ES 3.00 alongside CPU evaluation.
+- **Zero-import Wasm32:** Freestanding browser builds instantiate with `WebAssembly.instantiate(bytes, {})` — zero JS host imports, automatic WebGPU → WebGL2 → Canvas2D fallback, and streaming `AudioWorklet` output.
+- **Static loop proofs:** Hot loops across physics, broadphase, cloth, rendering, typography, navigation, and audio are verified with `blood profile <fn> --prove` (`0 checked`) on Linux, macOS, and Windows CI.
+
+## Quick Example
+
+```blood
+namespace my_game
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        let out = provide { fletch.Headless.Software(128u32, 96u32) } {
+            fletch_2d.clear_background(fletch_core.SLATE)
+            fletch_2d.draw_circle(64, 48, 22.0f32, fletch_core.GOLD)
+            fletch_2d.draw_text("FLETCH", 40, 8, 8, fletch_core.RAYWHITE)
+            (fletch.Headless.snapshot_image(), fletch.Headless.checksum())
+        }
+        let png = fletch_2d.image_encode_png(out.0)?
+        std.sys.Stdio.write_out("png=${png.len()}B fnv1a=${out.1}\n")?
+        0u8
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => 1u8,
+        std.sys.IoError { .. } => 1u8,
+    }
+}
 ```
 
-All 14 `pkg/*` packages (8 pure modular packages: `fletch_core`, `fletch_audio`, `fletch_physics2d`, `fletch_2d`, `fletch_ui`, `fletch_3d`, `fletch_physics3d`, thin umbrella `fletch`, plus 6 backends) declare `caps: []` and `test_caps: []`, and `pkg/fletch_web` requires zero `--allow-ffi`. Swap `--path pkg/fletch_mac` for `pkg/fletch_linux` or `pkg/fletch_win` on Linux/Windows; see [docs & backend notes](https://jonathanperis.dev/fletch/docs/backends/) for iOS, Android, and Wasm32.
+Swap only the `provide` block to target a live native window (`fletch_mac.Window`, `fletch_linux.Window`, `fletch_win.Window`) with CoreAudio, PulseAudio/ALSA, or WASAPI output.
 
-## Quick Start (Workspace)
+## Installation (`v0.1.0-beta.14`, Blood `0.0.22`)
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
+
+# Full pure umbrella (caps: [], zero FFI)
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.14 --path pkg/fletch
+
+# Or pick individual pure packages:
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.14 --path pkg/fletch_audio
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.14 --path pkg/fletch_physics2d
+
+# Browser target (zero FFI, zero callbacks, zero JS imports):
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.14 --path pkg/fletch_web
+
+# Native target (macOS example; swap for fletch_linux or fletch_win):
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.14 --path pkg/fletch_mac --allow-ffi
+blood pkg lock && blood pkg fetch
+```
+
+External `.Git` consumers of native OS backends must explicitly allow the lock-free audio pull callback in `package.blood`:
+
+```blood
+Dep {
+    name: "fletch_mac",
+    source: .Git,
+    url: "https://github.com/jonathanperis/fletch",
+    tag: "v0.1.0-beta.14",
+    path: "pkg/fletch_mac",
+    allow_ffi: true,
+    allow_callbacks: ["fletch_mac_audio_pull_cb"],
+}
+```
+
+Callback names by backend: `fletch_mac_audio_pull_cb`, `fletch_ios_audio_pull_cb`, `fletch_linux_audio_pull_cb`, `fletch_android_audio_pull_cb`, `fletch_win_audio_pull_cb`.
+
+## Platform Support
+
+| Target | Package | Graphics | Audio | Status |
+|---|---|---|---|---|
+| Headless | `pkg/fletch` | Pure-Blood RGBA8 + depth + 2×2 MSAA + CPU WGSL | `Headless.Audio` | Tier 1 (CI: Linux, macOS, Windows) |
+| macOS arm64 | `pkg/fletch_mac` | Metal (`CAMetalLayer`) | CoreAudio `AudioUnit` pull | Tier 1 (CI + ASan) |
+| Linux x64 | `pkg/fletch_linux` | Vulkan 1.0 + `shaderc` (Wayland/X11) | PulseAudio / ALSA pull | Tier 1 (CI Lavapipe + Weston ASan) |
+| Windows x64 | `pkg/fletch_win` | Direct3D 11 (WARP fallback) | WASAPI event pull | Tier 1 (CI WARP) |
+| Web (Wasm32) | `pkg/fletch_web` | WebGPU · WebGL2 · Canvas2D | `AudioWorklet` | Tier 1 (CI ThinLTO + verifier) |
+| iOS arm64 / Sim | `pkg/fletch_ios` | Metal (`UIKit` staticlib) | CoreAudio `AudioUnit` pull | Tier 2 Experimental (compile/link + ASan only) |
+| Android arm64 | `pkg/fletch_android` | Vulkan 1.0/1.1 + `shaderc` (NDK) | `AAudio` pull | Tier 2 Experimental (NDK compile + host ASan only) |
+
+## Package Architecture
+
+All 8 pure packages declare `caps: []`, `test_caps: []`, and zero FFI. See the live [API Reference](https://jonathanperis.dev/fletch/api/) for exact module breakdowns, signatures, and doc comments.
+
+| Package | Role | Direct Dependencies |
+|---|---|---|
+| `pkg/fletch_core` | Math/color/rect types, 82-key `Input`, `Time`, `Camera2D`, `TileMap2D`, `GridAStar`, `SpatialGrid2D`, `TransformGraph3D`, `"FRPL"` replays, `RenderState3D` | `math`, `color`, `image` |
+| `pkg/fletch_audio` | Standalone WAV, FLAC, QOA, streaming Ogg Vorbis I & MP3 codecs, `Mixer`, priority voice stealing, 3D spatial voices, sub-buses, procedural SFX, DSP | `math`, `flac` |
+| `pkg/fletch_physics2d` | Zero-graphics 3-DOF `PhysicsWorld2D`, 3-tree `DynamicBvh2D`, `QuadBvh2D`, anti-ghost `Chain2D`/`TileGrid2D`, 12-color SIMD TGS, joints, CCD, `CharacterState2D`, `"FPS2"` snapshots | `fletch_core`, `math` |
+| `pkg/fletch_2d` | `Draw`, `Batcher`, shapes, textures/KTX2, analytic AA `Path2D`, TTF/TTC/CFF1/SDF/OpenType typography, WGSL 2D shaders, 16 `PostFxKind` presets, sprites, particles, trails | `fletch_core`, `math`, `color`, `image`, `shader`, `noise` |
+| `pkg/fletch_ui` | Zero-global immediate-mode `UiContext`, widgets, modals, split panes, virtual lists, color picker, clipboard editor, gamepad focus ring | `fletch_core`, `fletch_2d`, `math` |
+| `pkg/fletch_3d` | `Draw3D`, `Camera3D`, 16-light PBR GGX/clearcoat/SSS, CSM/PCSS shadows, `Skybox3D`/IBL, WGSL `Shader3D`, retained `GpuMeshId`, GPU skeletal skinning, glTF/OBJ, QEM LOD, `TerrainField`, `NavMesh3D`, IK | `fletch_core`, `fletch_2d`, `math`, `color`, `image`, `shader`, `materials` |
+| `pkg/fletch_physics3d` | `QuadBvh3D`, `DynamicBvh3D`, ghost-edge elimination, 8-wide SIMD hull SAT/GJK+EPA, bullet CCD, sleep islands, pure 3-phase island stepping, `Ragdoll3D`, XPBD `Cloth3D`, `CharacterState3D`, `"FPS3"` snapshots | `fletch_core`, `fletch_3d`, `math` |
+| `pkg/fletch` | Thin umbrella integrating all 7 pure packages plus `Headless.Software` and 2D debug/particle bridges | all 7 above + `math`, `color`, `image`, `materials` |
+
+## Examples & Demos
+
+| Example | Description |
+|---|---|
+| `examples/hello_frame/` | Minimal deterministic headless software frame |
+| `examples/hello_mac/` | Interactive macOS Metal + CoreAudio window starter |
+| `examples/hello_physics3d/` | Minimal pure-Blood 3D rigid-body simulation starter |
+| `examples/star_runner/` | Playable 3D+2D+audio mini-game |
+| `examples/showcase/` | Multi-scene stress suite and benchmark harnesses (`FLETCH_BENCH_*`) |
+| `examples/nebula_drift/` + `nebula_drift_web/` | Canyon flyer 3D game sharing `examples/nebula_core/` across native & Wasm32 |
+| `examples/terra_bot/` + `terra_bot_{linux,win,web}/` | 3D sandbox (terrain, IK, physics, decals) sharing `examples/terra_core/` |
+| `examples/collision_arena_web/` | Interactive 3D physics, CCD, ghost-edge, hull SAT, ragdoll & cloth web showcase |
+| `examples/fletch_web_demo/` | Standalone PBR & WGSL shader diorama web showcase |
+
+## Building & Testing from Source
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+git clone https://github.com/jonathanperis/fletch
+cd fletch
+
 blood pkg fetch
 blood check
-blood test --skip-tag display
 blood lint pkg/ examples/
+blood test --skip-tag display
 blood run hello_frame.main
 ```
 
-## Layout
+Pass explicit paths to `blood lint pkg/ examples/` so the linter skips `.blood/pkgs/`. See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) to run performance suites and Wasm32 verification scripts.
 
-- [workspace.blood](workspace.blood) — workspace root pinning Blood `0.0.22`
-- [AGENTS.md](AGENTS.md) — rules, workflow, and Blood `0.0.22` idioms for contributors & agents
-- [CHANGELOG.md](CHANGELOG.md) — SemVer release notes (`v0.1.0-alpha.1` → `v0.1.0-beta.14`)
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — ground-up 8-package modular architecture specification
-- [docs/ROADMAP.md](docs/ROADMAP.md) — milestones M0 → M94 (`v0.1.0-beta.14`)
-- [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — Apple M1 & AMD EPYC `--release` benchmarks (BunnyMark, unbiased 307.2k-tri `GpuMeshId`, engine subsystems, portable SIMD/blur/PNG/audio/glyph/`Path2D`, 3D & 2D collision/physics/sleep/TGS/Cloth3D/Snapshot, M92 streaming Ogg/voice-steal/Vulkan 2D ring, Wasm32 `--opt z` + JS host payload, 92/92 strict kernel `--prove`)
-- [docs/ADVERSARIAL-REVIEW-M92.md](docs/ADVERSARIAL-REVIEW-M92.md) — twenty-seventh adversarial review (M92 shared shims, Vulkan/Metal rings, streaming Ogg, SPSC pull audio & hot-plug recovery; 2 P0, 10 P1, 17 P2, 17 P3 audited)
-- [docs/ADVERSARIAL-REVIEW-M91.md](docs/ADVERSARIAL-REVIEW-M91.md) — twenty-sixth adversarial review (M91 2D collision, TGS, joints, CCD, character & snapshot, 83 findings resolved)
-- [docs/ADVERSARIAL-REVIEW-M19.md](docs/ADVERSARIAL-REVIEW-M19.md) — third adversarial review (M17B–M19) & M20A/M20B remediation log
-- [docs/ADVERSARIAL-REVIEW-M23.md](docs/ADVERSARIAL-REVIEW-M23.md) — fourth adversarial review (M20B–M23, `54/54` resolved across M24A–M24C)
-- [docs/ADVERSARIAL-REVIEW-M25.md](docs/ADVERSARIAL-REVIEW-M25.md) — fifth adversarial review (M24–M25, `50/50` resolved across M26A–M26B)
-- [docs/ADVERSARIAL-REVIEW-M27.md](docs/ADVERSARIAL-REVIEW-M27.md) — sixth adversarial review (M26B–M27, `48/48` resolved across M28A–M28B)
-- [docs/ADVERSARIAL-REVIEW-M29.md](docs/ADVERSARIAL-REVIEW-M29.md) — seventh adversarial review (M28B–M29, `36/36` resolved across M30A–M30B)
-- [docs/ADVERSARIAL-REVIEW-M31.md](docs/ADVERSARIAL-REVIEW-M31.md) — eighth adversarial review (M30B–M31, `46/46` resolved across M32A–M33)
-- [docs/ADVERSARIAL-REVIEW-M33.md](docs/ADVERSARIAL-REVIEW-M33.md) — ninth adversarial review (M32B–M33, `46/46` resolved across M34A–M34B)
-- [docs/ADVERSARIAL-REVIEW-M35.md](docs/ADVERSARIAL-REVIEW-M35.md) — tenth adversarial review (M34B–M35, `37/37` resolved across M36A–M36B)
-- [docs/ADVERSARIAL-REVIEW-M37.md](docs/ADVERSARIAL-REVIEW-M37.md) — eleventh adversarial review (M36B–M37, `36/36` resolved across M38A–M38B)
-- [docs/ADVERSARIAL-REVIEW-M39.md](docs/ADVERSARIAL-REVIEW-M39.md) — twelfth adversarial review (M38B–M39, `39/39` resolved across M40A–M40B)
-- [docs/ADVERSARIAL-REVIEW-M41.md](docs/ADVERSARIAL-REVIEW-M41.md) — thirteenth adversarial review (M40B–M41, `59/59` resolved across M42A–M42B)
-- [docs/ADVERSARIAL-REVIEW-M43.md](docs/ADVERSARIAL-REVIEW-M43.md) — fourteenth adversarial review (M42B, M43 & Astro site, `54/54` resolved across M44A–M44B)
-- [docs/ADVERSARIAL-REVIEW-M45.md](docs/ADVERSARIAL-REVIEW-M45.md) — fifteenth adversarial review (M45 `ConvexHull3D`/GJK+EPA/`PhysicsWorld3D`, `44/44` resolved in M46)
-- [docs/ADVERSARIAL-REVIEW-M48.md](docs/ADVERSARIAL-REVIEW-M48.md) — sixteenth adversarial review (M47–M48 3D/2D collision & Astro analytics, `59/59` resolved across M49A–M49B)
-- [docs/ADVERSARIAL-REVIEW-M50.md](docs/ADVERSARIAL-REVIEW-M50.md) — seventeenth adversarial review (M50 synergy & SemVer readiness, `55` findings resolved/documented in M51 / `v0.1.0-alpha.1`)
-- [docs/ADVERSARIAL-REVIEW-M54.md](docs/ADVERSARIAL-REVIEW-M54.md) — eighteenth adversarial review (M53–M54 `fletch_web` split & `GpuMeshId`, `17/17` resolved in M55 / `v0.1.0-alpha.4`)
-- [docs/ADVERSARIAL-REVIEW-M63.md](docs/ADVERSARIAL-REVIEW-M63.md) — nineteenth adversarial review (M59–M62 `R2-01..R2-15` & codecs, `47/47` resolved in M63 / `v0.1.0-beta.1`)
-- [docs/ADVERSARIAL-REVIEW-M69.md](docs/ADVERSARIAL-REVIEW-M69.md) — twentieth adversarial review (M65–M68B `R3-01..R3-18`, `47/47` resolved in M69 / `v0.1.0-beta.2`)
-- [docs/ADVERSARIAL-REVIEW-M73.md](docs/ADVERSARIAL-REVIEW-M73.md) — twenty-first adversarial review (M71–M72 `R4-P2`, `R4-01..R4-05b`, `33/33` resolved in M73 / `v0.1.0-beta.3`)
-- [docs/ADVERSARIAL-REVIEW-M78.md](docs/ADVERSARIAL-REVIEW-M78.md) — twenty-second adversarial review (M75–M77 SIMD/blur/PNG, CFF1/GPOS/TTC/scanline, `Path2D`, Round 5 Web/native shims; all P1 + targeted P2/P3 resolved in M78 / `v0.1.0-beta.4`)
-- [docs/ADVERSARIAL-REVIEW-M83.md](docs/ADVERSARIAL-REVIEW-M83.md) — twenty-third adversarial review (M80–M82 ghost edges, 4-pt clustering, `DynamicBvh3D`, 8-wide SIMD hull SAT/CCD, sleep islands, wide SIMD TGS; all P0/P1 + targeted P2/P3 resolved in M83 / `v0.1.0-beta.5`)
-- [docs/ADVERSARIAL-REVIEW-M86.md](docs/ADVERSARIAL-REVIEW-M86.md) — twenty-fourth adversarial review (M85A–M85B Metal/iOS `activeEnc`, linearized AgX, F0 sky IBL/equirect env maps, `vec4` tangents, `Skybox3D` starfield/aurora/`sky_shader`, Web `R5-03`; all 6 P0 + 13 P1 + targeted P2/P3 resolved in M86A / `v0.1.0-beta.6`)
-- [docs/ADVERSARIAL-REVIEW-M90.md](docs/ADVERSARIAL-REVIEW-M90.md) — twenty-fifth adversarial review (M90A–M90B `QuadBvh3D`, AoSoA TGS Softness, recycling, parallel islands, joints/PD servos, `Compound3D`, `Cloth3D`, `CharacterState3D`, `PhysicsSnapshot3D`; all 51 findings resolved/documented across Batch A & B / `v0.1.0-beta.9`)
-- [docs/RAYLIB-PARITY-SPIKE.md](docs/RAYLIB-PARITY-SPIKE.md) — historical early parity spike
-- [docs/GAP-AUDIT-M9.md](docs/GAP-AUDIT-M9.md) / [docs/GAP-AUDIT-M12.md](docs/GAP-AUDIT-M12.md) — ecosystem gap audits
-- [pkg/fletch/](pkg/fletch/) — strictly pure-Blood (`caps: []`, zero FFI) 2D/3D core: batchers, render targets (LDR `RGBA8` + linear HDR `RGBA16F` + readable `Depth32F`), lazy multi-backend WGSL 2D/post-FX shader bridge (`pkg/shader`) + CPU `sample_tex(uv)` + 15 `PostFxKind` presets (`AgxTonemap`, Dual-Kawase bloom, Tilt-Shift DoF, SSAO/SSCS, volumetric mist) + custom 3D vertex/fragment WGSL shaders (`shader3d.blood`, `Shader3DId` across MSL/GLSL 450/HLSL 5.0/WGSL/GLSL ES 3.00 + CPU), `rcamera`, multi-touch `GestureDetector`, shapes, textures (`pkg/noise`, mipmaps), strict UTF-8 + multi-page/SDF TrueType fonts + `FontStack` + OpenType `GSUB`/`GPOS`/bidi/wrapped layout, `.obj`/`.glb` 3D models + glTF 2.0 `KHR_materials_clearcoat`/`KHR_materials_specular`, skeletal animation/morph targets/skinning + `SkeletonPose`/`AnimBlender3D`/`apply_masked_layer_into` (`anim.blood`), `LightRig` + `ExtraLights3D` (16 local lights) + `ShadingModel3D` (Blinn-Phong, Cook-Torrance GGX, wrap-SSS/clearcoat) + `Fog3D` (distance + height) + `pkg/materials` PBR + `PbrMaterialMaps` + 2-cascade CSM/PCSS soft shadows + skybox/IBL + GPU instancing + retained `GpuMeshId` + `Frustum3D`, flat iterative `Bvh3D`, zero-alloc `ParticleEmitter2D`/`3D`, binary `InputReplay`/`Headless.Replay`, immediate-mode `ui.blood`, easing/implicit-Euler springs/splines (`tween.blood`), camera-culled `TileMap2D` + indexed zero-duplicate `GridAStar`, `FlowField2D` + `SpatialGrid2D`-accelerated steering/flocking (`nav.blood`), pure-Blood 3D convex `NavMesh3D` + zero-alloc A* & SSFA funnel pathfinding (`nav3d.blood`), XPBD 3D cloth/rope with wind/colliders/terrain drape (`cloth.blood`), `FixedStepLoop` + generational `TransformGraph3D` (`scene.blood`), zero-alloc `PhysicsWorld2D` (`physics2d.blood`: Distance/Spring joints + Minkowski `circle_cast`) + CSR `SpatialGrid2D` broadphase (`spatial.blood`), zero-alloc 3D rigid-body `PhysicsWorld3D` (`physics3d.blood` + `gjk3d.blood`: Sphere/OBB/Capsule/ConvexHull, exact `f64` GJK+EPA & 15-axis SAT, analytical 2-contact Capsule–Capsule, SAP broadphase, heightfield tumbling, raycast/sphere_cast, coupled `Distance`/`Spring`/`BallSocket`/`Hinge` joints w/ motors & twist limits), Source-inspired embedded 3D/2D collision worlds & full synergy layer (`collision_common.blood`, `collision3d.blood`, `collision2d.blood`, `world_synergy.blood`: `SurfacePropTable`, `CONTENTS_*`/`MASK_*`/`CollisionFilter`, 3D 7 shapes incl. `TriMesh`/`Heightfield`/`Compound` + `service Collision3D`, 2D 6 shapes incl. rounded `ConvexPoly2D`/anti-ghost `Chain2D`/`TileGrid2D` + `bump` mover + `service Collision2D` + `PhysicsWorld2D.step_with_collision`, `PhysicsWorld3D.step_with_collision`, `TransformGraph3D` sync, `CharacterState3D.step_in_world`, surface-aware decals, world-colliding 2D/3D particles, `Cloth3D.step_in_world`, `Ragdoll3D` hitscan impulses, `NavMesh3D.from_collision_terrain`, `CollisionWorld2D.spawn_tilemap`, split static BVH + dynamic SAP, Begin/End sensors), Garland-Heckbert QEM mesh simplification & `LodGroup3D` hysteresis (`lod.blood`), articulated `Ragdoll3D` (`ragdoll.blood`), 2D `SpriteSheet`/`SpriteStateMachine` (`sprite_anim.blood`), 3D `Capsule3D`/`CharacterState3D` controller (`character3d.blood`: BVH + direct `step_on_terrain`), chunked DDA-raycast `TerrainField` + `collide_sphere`/`collide_capsule` + `gen_prop_scatter` (`terrain.blood`), chronological zero-alloc terrain-projected `Decal3D`/`DecalPool3D` (`decal.blood`), 3D/2D `TwoBone`/`FABRIK`/`Aim` IK (`ik.blood`), zero-alloc `Trail2D`/`RibbonTrail3D` (`trails.blood`), `QOA`/`FLAC`/`Ogg Vorbis I`/`MP3`/`WAV` streaming audio + 3D spatial audio + procedural `sfx.blood` + zero-alloc DSP (`Reverb`/`Chorus`/`SoftClip`), and depth-buffered/4× MSAA software framebuffer
-- [pkg/fletch_mac/](pkg/fletch_mac/) — macOS AppKit window, input, `GameController`, Metal 2D/3D renderer (400B PBR, dedicated per-map samplers, shadows, IBL, instancing, mipmaps + regen, 4× MSAA, post-FX, WGSL→MSL 3.x pipelines, 3-slot rings), and CoreAudio `AudioQueue` bridge
-- [pkg/fletch_web/](pkg/fletch_web/) — pure freestanding zero-import Wasm32 library (`caps: []`, `test_caps: []`, zero `ffi:`, `abi.Wgsl`) + `GpuCanvas`/`GpuPassCanvas` (lazy `ShaderSlotMap`, in-place texture reuse, unified M15 WebGPU/WebGL2/Canvas2D + dedicated PBR samplers) + `AudioWorklet` streaming bridge (`verify_browser.mjs` Chrome 159 CDP verifier)
-- [pkg/fletch_linux/](pkg/fletch_linux/) — Linux Wayland (`xdg-shell` + `xkbcommon` + `wl_touch`)/X11 + live Vulkan 1.0/`shaderc` 2D/3D (persistent dynamic/staging buffers, reusable `vk_once_cb` + `VkFence`, dedicated PBR samplers, mip regen, custom WGSL/post-FX, shadows/IBL/instancing/MSAA, `VkSwapchainKHR` blit) + Pulse/ALSA + `evdev` joystick backend
-- [pkg/fletch_win/](pkg/fletch_win/) — Windows Win32 + D3D11 (WARP fallback) HLSL 5.0 2D/3D (dedicated PBR samplers `s2..s4`, mip regen, custom WGSL/post-FX via `D3DCompile`, shadows/IBL/instancing/MSAA) + WASAPI + XInput backend
-- [pkg/fletch_ios/](pkg/fletch_ios/) — iOS UIKit + `CAMetalLayer` + full Metal 2D/3D/4-light PBR/dedicated samplers/shadows/IBL/instancing/mip regen/MSAA/post-FX + ARC touch slots + `GCController` + `AudioQueue` (`ios-arm64` & `ios-sim-arm64` staticlibs verified)
-- [pkg/fletch_android/](pkg/fletch_android/) — Android `ANativeWindow`/`AInputEvent`/`AAudio` + full Vulkan 1.0/1.1 + `shaderc` GLSL 450 2D/3D/4-light PBR/dedicated samplers/shadows/IBL/instancing/mip regen/MSAA/post-FX encoder
-- [examples/hello_frame/](examples/hello_frame/) — minimal runnable software-rendered frame demo
-- [examples/hello_mac/](examples/hello_mac/) — interactive macOS Metal + CoreAudio window demo
-- [examples/star_runner/](examples/star_runner/) — playable 3D+2D+audio mini-game proof
-- [examples/showcase/](examples/showcase/) — 21-scene stress suite + BunnyMark & `FLETCH_BENCH_ENGINE=1` harnesses
-- [examples/nebula_core/](examples/nebula_core/) — shared pure-Blood Nebula Drift simulation & renderer (`caps: []`, deterministic replay verified)
-- [examples/nebula_drift/](examples/nebula_drift/) — flagship 3D game (macOS live window + cross-OS offscreen parity tests)
-- [examples/nebula_drift_web/](examples/nebula_drift_web/) — playable zero-import Wasm32 web build of Nebula Drift
-- [examples/terra_core/](examples/terra_core/) — pure-Blood 3D sandbox demo (`caps: []`, deterministic replay verified) composing `TerrainField`, `TransformGraph3D`, 4-leg two-bone IK, `FABRIK`/`Aim` IK, `FlowField2D`/boids, `PhysicsWorld3D` crates/boulders + arena walls + tow spring/coupling rod joints, `DecalPool3D` footprints, `gen_prop_scatter`, trails, dust particles, `512×512` PCF shadows, and spatial SFX
-- [examples/terra_bot/](examples/terra_bot/) — Terra Bot macOS live window runner + cross-OS offscreen parity tests
-- [examples/terra_bot_linux/](examples/terra_bot_linux/) — Terra Bot Linux live window / Vulkan offscreen runner (`terra_bot_linux.main`)
-- [examples/terra_bot_win/](examples/terra_bot_win/) — Terra Bot Windows live window / D3D11 offscreen runner (`terra_bot_win.main`)
-- [examples/collision_arena_web/](examples/collision_arena_web/) — flagship zero-import Wasm32 physics & CCD showcase (CCD bullet vs sleeping stone tower, ghost-edge TriMesh ramp, 8-wide SIMD hull SAT avalanche, 10-limb ragdoll + pendulum + cloth, HDR SSAO/Mist/Bloom/AgX)
-- [examples/fletch_web_demo/](examples/fletch_web_demo/) — standalone Wasm32 PBR & Shader Diorama exports (`fletch_web_demo.root`) split out of `pkg/fletch_web` (`PKG-04`)
-- [examples/terra_bot_web/](examples/terra_bot_web/) — playable zero-import Wasm32 WebGPU/WebGL2 build of Terra Bot (`?mode=terra`)
-- [site/](site/) — Astro marketing & canonical framework documentation site deployed to GitHub Pages (`.github/workflows/pages.yml`, `scripts/build-site-wasm.sh`)
+## Documentation
 
-## Verified Snapshot (GPU Skinning / `v0.1.0-beta.14`)
+The [documentation site](https://jonathanperis.dev/fletch/) (`site/src/content/docs/` and generated `/api/` reference) is the canonical source of truth for guides, tutorials, and API documentation.
 
-- **Tests & Sanitizer:** Linux `337/337` (`74` skipped) workspace tests (`--skip-tag display`, `0` failed, `0` refused; CI verifies `linux`, `macos`, `windows` + CodeQL); `69/69` VM `std.Tape` properties at `--seeds 0:64`; Lavapipe ASan+LSan (`fletch_linux` `28/28`, `fletch_android` `14/14`, `0` leaks); **`95/95` strict `--prove` kernels (`0 checked`)**; `scripts/sync_shims.sh --check` (`9/9` mirrors); Wasm32 `--opt z` (`collision_arena_web` `916,269 B`, `terra_bot_web` `767,062 B`, `nebula_drift_web` `300,976 B`, `fletch_web` `1,448,407 B`, Linux `clang 18`, `0` imports, `skin=ok`; `bridge.mjs` `395,688 B` raw / `78,701 B` gz).
-- **Retained Static 3D Mesh (`gpumesh_307k`, Apple M1 Metal `--release`, 800×600, both paths 3-slot warmed):** `256,000` static + `51,200` shadow = **`307,200` tris/frame** in **`1.176 ms` (`850 fps`)** vs `1.367 ms` streaming `draw_mesh_instanced_3d` (`1.16×` faster, `stream_ck == ret_ck == 15187576802535352865`, `validate_gpu_mesh_indices` `3/0`).
-- **Metal 2D Throughput (Apple M1 `--release`, 3-slot warmed, M20B):** `250,000` bunnies (`1,000,000` verts/frame) in **`9.933 ms` (`100 fps` bulk)** and **`10.702 ms` (`per_quad`)** — `1.70×` faster than official Raylib `v6.2` (`16.86 ms` / `59 fps`).
-- **Engine Subsystems (`--release`, M44A–M51) & Kernel Proofs (M51):** `world_synergy_3d_64x100` (`PhysicsWorld3D.step_with_collision` on 64 staggered mixed dynamic bodies + 4 joints vs floor/close wood & ice pillars/ramp/adjacent ridged heightfield/live trigger crossings + `CharacterState3D.step_in_world` + `ParticleEmitter3D.update_in_world` + `Cloth3D.step_in_world` + `spawn_decal_from_trace3d`, 10-step warmup) **`0.978 ms`/frame** (`97.837 ms`/100, `body_c=10,474`, `world_c=5,859`, `sensor_ev=14`, `sink=869`, `world3d_count_body_contacts` `15/0`), `CollisionWorld2D` (`256` static mixed incl. `Chain2D`/`TileGrid2D` + `32` dynamic, `2,000` distinct multi-angle rays hitting `TileGrid2D` BVH vs brute + `500` `trace_hull` + `500` `move_and_slide`, warmed, parity asserted) **`28.02×` speedup** (`1.201 ms` vs. `33.653 ms`, `902/902` exact parity, `hull500=0.615 ms (482/500)`, `mover500=0.711 ms` = `1.42 µs`/step, `collision2d_bvh_ray_candidates` `16/0`, `collision2d_bvh_aabb_candidates` `16/0`, `collision2d_sap_pair_candidates` `9/0`), `CollisionWorld3D` (`256` rotated static + `32` dynamic, `2,000` distinct multi-angle rays BVH vs brute + `500` GJK-Raycast `trace_hull` + `200` `move_and_slide_capsule`, warmed, parity asserted) **`11.10×` speedup** (`1.971 ms` vs. `21.879 ms`, `655/655` exact hit parity, `hull500=3.043 ms (372/500)` — **`58.08×` faster** than M47, `mover200=1.519 ms` = `7.60 µs`/step, `collision3d_bvh_ray_candidates` `16/0`, `collision3d_bvh_aabb_candidates` `16/0`, `collision3d_sap_pair_candidates` `9/0`), `PhysicsWorld3D` staggered Sphere/Box/Capsule/ConvexHull (`128` dynamic bodies + floor, 35-step warmup, GJK+EPA + multi-point manifolds) **`1.300 ms`/step** (`129.953 ms`/100, `warm_contacts=2,804`, `31,784` contacts, `gjk3d_support_index` `4/0`, `convex_hull_world_aabb` `11/0`, `epa_find_closest_face` `5/0`, `epa_vis_has_edge` `3/0`), `NavMesh3D` (`NavQuery3D.find_path_into`, 32×32 terrain + 2 obstacles, `932` polys, 200 distinct routes + 3D ridge points) **`23.9 µs`/query** (`4.773 ms`/200, `200/200` reached, `nav3d_compute_poly_bounds` `11/0`), `Cloth3D` (16×16 XPBD, `256` particles, `1,378` constraints + wind + sphere + double-sided mesh) **`0.479 ms`/frame** (`47.925 ms`/100, `cloth_xpbd_predict` `10/0` + `cloth_xpbd_solve_constraints` `5/0` + `cloth_solve_one_constraint` `6/0`), `simplify_mesh_3d` (QEM LOD, two `2,304`-tri torus passes `-> 1,152` & `-> 576`, `N=20` warmed avg) **`5.002 ms`** (`lod_accumulate_quadrics` `19/0`), `Ragdoll3D` (`8×10`-limb humanoids = `80` limbs, `72` joints, 40-step touchdown warmup, physics-step only) **`0.508 ms`/step** (`50.782 ms`/100, `17,784` contacts), `PhysicsWorld3D.step` (SAP, 256 mixed spheres/OBBs + floor) **`1.93×` speedup** vs. brute force (`73.124 ms` vs. `141.057 ms`, **`contacts=55,648/55,648` bit-for-bit parity**, `35/0`+`43/0`+`72/0`), `PhysicsWorld3D` + joints (`64` bodies, 8×8-link mixed chains) **`123.0 µs`/step** (`12.298 ms`/100, `physics3d_solve_joints` `10/0` + `solve_single_joint_vel` `28/0` + `project_single_joint_pos` `18/0`), `PhysicsWorld3D.step_on_terrain` **`78.5 µs`/step** (`7.852 ms`/100×64 mixed bodies), `blend_skeleton_poses_into` **`5.29 µs`/64-bone blend** (`52.947 ms`/10,000, `17/0`), `CharacterState3D.step_on_terrain` **`1.72 µs`/step** (`43/0`), `gen_prop_scatter` **`51.2 µs`/128 props** (`8/0`), `decal_build_terrain_mesh_into` **`45.4 µs`/64 decals** (`76/0`), `TerrainField.raycast` **`337 ns`/ray**, `solve_fabrik_3d` **`243 ns`/solve** (`67/0`), `ribbon3d_build_mesh_into` **`3.52 µs`/128-pt rebuild** (`50/0`), `Bvh3D.raycast` **`22.50×` speedup** vs. brute force (`3.373 ms` vs. `75.870 ms`, `2000/2000` hits), `PhysicsWorld2D` 512 bodies **`9.26×` speedup** via `SpatialGrid2D` (`2.901 ms` vs. `26.851 ms`, **`contacts=3529/3529` bit-for-bit parity**), `TransformGraph3D` **`47.1 ns`/node** (`27/0`), `FlowField2D` **`60.5 µs`/64×64 rebuild** (`122/0`), `step_flock_2d` `187.9 µs`/tick (`22/0`), `step_sprite_animators` **`7.9 ns`/animator**, `Mixer` 8×3D+QOA **`508.5×` realtime** (`Reverb`+`Chorus`+`SoftClip` `249.3×`), `fletch.cull_boxes` `0.070 ms`/10k boxes, `GridAStar` `0.163 ms`/64×64 diagonal search; **`77/77` heavy kernels proved at M90 (`v0.1.0-beta.9`) with strict anchored regex `0 checked`** (enforced across `linux`, `macos`, and `windows` CI).
-- **Wasm32 `--release --opt z` (`v0.1.0-beta.9` verified):** **Collision Arena** (`collision_arena_web.root`) **`910,509 B`**, **Terra Bot** (`terra_bot_web.root`) **`761,355 B`** (`v2=6rt/7pfx`), **Nebula Drift** (`nebula_drift_web.root`) **`299,111 B`** (`-58.4%` from M18), and **Celestial Observatory** (`fletch_web_demo.root`) **`1,362,657 B`** (`m85=ok`, `showcase=ok`) — all `0` imports, `stable30=ok`, `helpers=ok`.
-- **Cross-Platform CI:** GitHub Actions verifies `macos-15` (Metal, CoreAudio, iOS `iphoneos`/`iphonesimulator` clang `-Wall -Wextra -Werror` + staticlib link smoke, `terra_bot.main` build + `TERRA_HEADLESS_PNG` parity run, `terra_core -k 'M3'` & `terra_bot_web` `--asan`, strict 77-kernel `--prove`), `ubuntu-24.04` (Lavapipe Vulkan ASan for Linux/Android/`nebula_drift`/`nebula_core`/`terra_bot`/`terra_core -k 'M3'`/`terra_bot_web`, `--asan` X11/Weston Wayland swapchains, Android NDK C23 object compile, `terra_bot_linux.main` build + `TERRA_HEADLESS_PNG` parity run, `node --check`, Wasm32 ThinLTO incl. `terra_bot_web`, strict 77-kernel `--prove`), and `windows-2022` (D3D11 WARP, WASAPI, XInput, `terra_bot_win.main` build + `TERRA_HEADLESS_PNG` parity run, `$PSNativeCommandUseErrorActionPreference = $true` + `$LASTEXITCODE` checks, strict 77-kernel `--prove`).
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — module boundaries, typed effects, GPU ABI, and verification model
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — reproducible head-to-head, GPU, web payload, and subsystem benchmarks
+- [docs/COMPARISON.md](docs/COMPARISON.md) — engineering comparison against SDL3, Raylib, LÖVE, Godot, Bevy, Box2D, Jolt, and Rapier
+- [docs/ROADMAP.md](docs/ROADMAP.md) — current capabilities, near-term priorities, explicit non-goals, and support tiers
+- [CHANGELOG.md](CHANGELOG.md) — SemVer release history
+- [AGENTS.md](AGENTS.md) — contributor and tooling conventions
 
 ## License
 
-Fletch is dual-licensed under either of:
+Dual-licensed under either of:
 
 - [Apache License, Version 2.0](LICENSE-APACHE) (`Apache-2.0`)
 - [MIT License](LICENSE-MIT) (`MIT`)
