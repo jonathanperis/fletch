@@ -379,6 +379,8 @@ int32_t fletch_linux_mesh_destroy(uint64_t handle, uint32_t slot, uint32_t gen);
 int32_t fletch_linux_mesh_valid(uint64_t handle, uint32_t slot, uint32_t gen);
 void fletch_linux_set_pending_tangents(uint64_t handle, const float *tangs, size_t float_count);
 int32_t fletch_linux_mesh_set_tangents(uint64_t handle, uint32_t slot, uint32_t gen, const float *tangs, size_t float_count);
+void fletch_linux_set_pending_skin_palette(uint64_t handle, const float *bones, size_t float_count);
+int32_t fletch_linux_mesh_set_skin(uint64_t handle, uint32_t slot, uint32_t gen, const uint8_t *joints, size_t joint_count, const float *weights, size_t weight_count);
 int32_t fletch_linux_submit_mesh_3d(
     uint64_t handle,
     uint32_t mesh_slot,

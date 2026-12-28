@@ -1,7 +1,7 @@
 // Zero-dependency Node verifier for freestanding zero-import fletch_web & nebula_drift_web Wasm32 builds.
 import fs from "node:fs";
 import assert from "node:assert/strict";
-import { allocM15Scratch, freeM15Scratch, readM15MeshDescs, readM15Ext3D, readM15Shader3DDescs, readM15Shader3DDraws, createWebHostHelpers, createAudioStreamer, attachWebInputListeners, WEB_INPUT_PACKET_EX_BYTES } from "./bridge.mjs";
+import { allocM15Scratch, freeM15Scratch, readM15MeshDescs, readM15Ext3D, readM15Shader3DDescs, readM15Shader3DDraws, readM15SkinMeshDescs, readM15SkinBindings, createWebHostHelpers, createAudioStreamer, attachWebInputListeners, WEB_INPUT_PACKET_EX_BYTES } from "./bridge.mjs";
 
 const args = process.argv.slice(2);
 if (args.length < 1) {
@@ -367,7 +367,46 @@ for (const b of [mv3, mi3, md3, mu3, mv2, mi2, md2, mtd, mtp, mhdr, msd3, md3x, 
   for (const b of [sv3, si3, sd3, su3, sv2, si2, sd2, std, stp, shdr, ssd3, sd3x, sinst, sd2x, srtd, spfx, senv, ssky, sehdr, sext3, scdesc, scdraw, scsrc, sc2desc, sc2draw, sc2src, sv3t, stmd, stmt, stc]) e.blood_free(b.p, b.n);
 }
 
-console.log(`ok: ${wasmPath} (${bytes.length} bytes, 0 imports, fnv1a=${sum1}, peak=${peak.toFixed(3)}, gpu=${v3Count}v3/${i3Count}i3/${c3Count}c3/${v2Count}v2/${c2Count}c2, m15=${sd3C}sh/${d3xC}d3/${instC}inst/${d2xC}d2/${rtC}rt/${pfxC}pfx, gpumesh=ok, hdr_diorama=ok, m57_diorama=ok, m85=ok, showcase=ok, helpers=ok)`);
+// 11. Verify hardware GPU skeletal skinning export (rest vs rotated bone pose, shadow + built-in + custom Shader3D).
+{
+  const kv3 = must(2048 * 36), ki3 = must(4096 * 4), kd3 = must(32 * 16), ku3 = must(32 * 400);
+  const kv2 = must(2048 * 20), ki2 = must(4096 * 4), kd2 = must(32 * 16), ktd = must(8 * 16), ktp = must(4096), khdr = must(64);
+  const ksd3 = must(32 * 32), kd3x = must(32 * 32), kinst = must(32 * 80), kd2x = must(64 * 32);
+  const krtd = must(8 * 32), kpfx = must(8 * 64), kenv = must(144), ksky = must(128), kehdr = must(64);
+  const kext3 = must(944), kcdesc = must(8 * 40), kcdraw = must(16 * 1552), kcsrc = must(131072);
+  const kmd = must(8 * 32), kmv = must(4096 * 36), kmi = must(12288 * 4), kmc = must(4 * 4);
+  const kv3t = must(4096 * 16), ktmd = must(8 * 16), ktmt = must(4096 * 16), ktc = must(4 * 4);
+  const ksd = must(8 * 16), ksj = must(4096 * 4), ksw = must(4096 * 16), ksp = must(16 * 4096), ksb = must(32 * 12), ksc = must(4 * 4);
+  const runSkin = (pose) => e.fletch_web_build_skin_frame(
+    320, 240, pose,
+    kv3.p, 2048, ki3.p, 4096, kd3.p, 32, ku3.p, 32,
+    kv2.p, 2048, ki2.p, 4096, kd2.p, 32, ktd.p, 8, ktp.p, 4096, khdr.p,
+    ksd3.p, 32, kd3x.p, 32, kinst.p, 32, kd2x.p, 64, krtd.p, 8, kpfx.p, 8,
+    kenv.p, ksky.p, kehdr.p,
+    kext3.p, kcdesc.p, 8, kcdraw.p, 16, kcsrc.p, 131072,
+    kmd.p, 8, kmv.p, 4096, kmi.p, 12288, kmc.p, 4,
+    kv3t.p, 4096 * 4, ktmd.p, 8 * 4, ktmt.p, 4096 * 4, ktc.p, 4,
+    ksd.p, 8 * 4, ksj.p, 4096 * 4, ksw.p, 4096 * 4, ksp.p, 16 * 1024, ksb.p, 32 * 3, ksc.p, 4,
+  ) >>> 0;
+  assert.equal(runSkin(0), 1, "fletch_web_build_skin_frame(0) failed");
+  const sc0 = Array.from(new Uint32Array(e.memory.buffer, ksc.p, 4));
+  assert.ok(sc0[0] >= 1 && sc0[1] > 0 && sc0[2] >= 3 && sc0[3] >= 3, `unexpected skin counts (pose=0): ${sc0.join(",")}`);
+  const sDescs0 = readM15SkinMeshDescs(e.memory, ksd.p, sc0[0]);
+  const sBinds0 = readM15SkinBindings(e.memory, ksb.p, sc0[3]);
+  assert.ok(sDescs0[0].slot > 0 && sDescs0[0].vCount === sc0[1], `invalid skin mesh desc: ${JSON.stringify(sDescs0)}`);
+  assert.ok(sBinds0.some((b) => b.tag === 1) && sBinds0.some((b) => b.tag === 0), `expected both shadow & color skin bindings: ${JSON.stringify(sBinds0)}`);
+  const pal0 = new Float32Array(e.memory.buffer, ksp.p, sc0[2] * 1024).slice();
+  assert.equal(runSkin(1), 1, "fletch_web_build_skin_frame(1) failed");
+  const sc1 = Array.from(new Uint32Array(e.memory.buffer, ksc.p, 4));
+  assert.equal(sc1[2], sc0[2], `expected palette count parity across poses: ${sc0[2]} vs ${sc1[2]}`);
+  const pal1 = new Float32Array(e.memory.buffer, ksp.p, sc1[2] * 1024);
+  let maxPalDiff = 0;
+  for (let i = 0; i < Math.min(pal0.length, pal1.length); i++) maxPalDiff = Math.max(maxPalDiff, Math.abs(pal0[i] - pal1[i]));
+  assert.ok(maxPalDiff > 0.25, `expected rotated bone palette diff > 0.25, got ${maxPalDiff}`);
+  for (const b of [kv3, ki3, kd3, ku3, kv2, ki2, kd2, ktd, ktp, khdr, ksd3, kd3x, kinst, kd2x, krtd, kpfx, kenv, ksky, kehdr, kext3, kcdesc, kcdraw, kcsrc, kmd, kmv, kmi, kmc, kv3t, ktmd, ktmt, ktc, ksd, ksj, ksw, ksp, ksb, ksc]) e.blood_free(b.p, b.n);
+}
+
+console.log(`ok: ${wasmPath} (${bytes.length} bytes, 0 imports, fnv1a=${sum1}, peak=${peak.toFixed(3)}, gpu=${v3Count}v3/${i3Count}i3/${c3Count}c3/${v2Count}v2/${c2Count}c2, m15=${sd3C}sh/${d3xC}d3/${instC}inst/${d2xC}d2/${rtC}rt/${pfxC}pfx, gpumesh=ok, hdr_diorama=ok, m57_diorama=ok, m85=ok, showcase=ok, skin=ok, helpers=ok)`);
 
 if (nebulaPath) {
   const nb = fs.readFileSync(nebulaPath);

@@ -258,6 +258,7 @@ static int32_t map_mac_keycode(unsigned short keycode) {
             meshSlots[i].vbuf = nil;
             meshSlots[i].ibuf = nil;
             meshSlots[i].tbuf = nil;
+            meshSlots[i].sbuf = nil;
             for (int r = 0; r < FLETCH_RING_SLOTS; r++) {
                 meshSlots[i].vbufRing[r] = nil;
                 meshSlots[i].ibufRing[r] = nil;
@@ -273,6 +274,9 @@ static int32_t map_mac_keycode(unsigned short keycode) {
     fallbackTangBuf = nil;
     for (int i = 0; i < FLETCH_RING_SLOTS; i++) {
         tbuf3d[i] = nil;
+        skinBoneBuf[i] = nil;
+        skinBoneCap[i] = 0u;
+        skinBoneOff[i] = 0u;
         texStageBuf[i] = nil;
         texStagePtr[i] = NULL;
         texStageCap[i] = 0u;
@@ -310,19 +314,23 @@ static int32_t map_mac_keycode(unsigned short keycode) {
     if (shader3dSlots != NULL) {
         for (size_t i = 0; i < shader3dLen; i++) {
             for (int f = 0; f < 3; f++) {
-                for (int b = 0; b < 4; b++) {
+                for (int b = 0; b < 5; b++) {
                     shader3dSlots[i].pso[f][b] = nil;
                     shader3dSlots[i].psoInst[f][b] = nil;
+                    shader3dSlots[i].psoSkinInst[f][b] = nil;
                 }
             }
-            for (int b = 0; b < 4; b++) {
+            for (int b = 0; b < 5; b++) {
                 shader3dSlots[i].psoMsaa[b] = nil;
                 shader3dSlots[i].psoInstMsaa[b] = nil;
+                shader3dSlots[i].psoSkinInstMsaa[b] = nil;
                 shader3dSlots[i].psoMsaaHdr[b] = nil;
                 shader3dSlots[i].psoInstMsaaHdr[b] = nil;
+                shader3dSlots[i].psoSkinInstMsaaHdr[b] = nil;
             }
             shader3dSlots[i].psoShadow = nil;
             shader3dSlots[i].psoShadowInst = nil;
+            shader3dSlots[i].psoShadowSkinInst = nil;
         }
         free(shader3dSlots);
         shader3dSlots = NULL;

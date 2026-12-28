@@ -75,6 +75,18 @@ typedef struct FletchVkTexSlot {
     uint8_t is_srgb;
 } FletchVkTexSlot;
 
+typedef struct FletchVkSkinVert {
+    uint8_t j0;
+    uint8_t j1;
+    uint8_t j2;
+    uint8_t j3;
+    float wx;
+    float wy;
+    float wz;
+    float ww;
+} FletchVkSkinVert;
+_Static_assert(sizeof(FletchVkSkinVert) == 20u, "FletchVkSkinVert must be 20 bytes");
+
 typedef struct FletchVkMeshSlot {
     VkBuffer vbuf;
     VkDeviceMemory vmem;
@@ -82,12 +94,16 @@ typedef struct FletchVkMeshSlot {
     VkDeviceMemory imem;
     VkBuffer tbuf;
     VkDeviceMemory tmem;
+    VkBuffer sbuf;
+    VkDeviceMemory smem;
     size_t vbuf_cap;
     size_t ibuf_cap;
     size_t tbuf_cap;
+    size_t sbuf_cap;
     uint32_t vert_count;
     uint32_t index_count;
     uint32_t tang_count;
+    uint32_t skin_count;
     uint32_t gen;
     uint32_t alive;
 } FletchVkMeshSlot;
@@ -135,16 +151,22 @@ typedef struct FletchVkShaderSlot {
 typedef struct FletchVkShader3DSlot {
     VkPipeline pipes[4];
     VkPipeline pipes_inst[4];
+    VkPipeline pipes_skin_inst[4];
     VkPipeline pipes_msaa[4];
     VkPipeline pipes_inst_msaa[4];
+    VkPipeline pipes_skin_inst_msaa[4];
     VkPipeline pipes_hdr[4];
     VkPipeline pipes_inst_hdr[4];
+    VkPipeline pipes_skin_inst_hdr[4];
     VkPipeline pipes_msaa_hdr[4];
     VkPipeline pipes_inst_msaa_hdr[4];
+    VkPipeline pipes_skin_inst_msaa_hdr[4];
     VkPipeline pipe_shadow;
     VkPipeline pipe_shadow_inst;
+    VkPipeline pipe_shadow_skin_inst;
     VkShaderModule vs_mod;
     VkShaderModule vsi_mod;
+    VkShaderModule vsi_skin_mod;
     VkShaderModule fs_mod;
     uint32_t gen;
     uint32_t alive;
@@ -161,7 +183,7 @@ typedef struct FletchVkDynPipeKey {
     uint8_t depth_test;
     uint8_t depth_no_write;
     uint8_t cull_mode;
-    uint8_t pad;
+    uint8_t is_skinned;
 } FletchVkDynPipeKey;
 
 typedef struct FletchVkDynPipe {
@@ -249,6 +271,7 @@ typedef struct FletchVkDynPipe {
     VkPipelineLayout vk_pipe_layout_3d; \
     VkShaderModule vk_vs3; \
     VkShaderModule vk_vs3i; \
+    VkShaderModule vk_vs3_skin_inst; \
     VkShaderModule vk_fs3; \
     FletchVkDynPipe *vk_dyn_pipes; \
     size_t vk_dyn_pipes_len; \
@@ -256,21 +279,26 @@ typedef struct FletchVkDynPipe {
     VkPipeline vk_pipe2d[4]; \
     VkPipeline vk_pipe3d[4]; \
     VkPipeline vk_pipe3d_inst[4]; \
+    VkPipeline vk_pipe3d_skin_inst[4]; \
     VkPipeline vk_pipe_sky; \
     VkPipeline vk_pipe2d_msaa[4]; \
     VkPipeline vk_pipe3d_msaa[4]; \
     VkPipeline vk_pipe3d_inst_msaa[4]; \
+    VkPipeline vk_pipe3d_skin_inst_msaa[4]; \
     VkPipeline vk_pipe_sky_msaa; \
     VkPipeline vk_pipe2d_hdr[4]; \
     VkPipeline vk_pipe3d_hdr[4]; \
     VkPipeline vk_pipe3d_inst_hdr[4]; \
+    VkPipeline vk_pipe3d_skin_inst_hdr[4]; \
     VkPipeline vk_pipe_sky_hdr; \
     VkPipeline vk_pipe2d_msaa_hdr[4]; \
     VkPipeline vk_pipe3d_msaa_hdr[4]; \
     VkPipeline vk_pipe3d_inst_msaa_hdr[4]; \
+    VkPipeline vk_pipe3d_skin_inst_msaa_hdr[4]; \
     VkPipeline vk_pipe_sky_msaa_hdr; \
     VkPipeline vk_pipe_shadow; \
     VkPipeline vk_pipe_shadow_inst; \
+    VkPipeline vk_pipe_shadow_skin_inst; \
     VkSampler vk_samplers[30]; \
     VkSampler vk_shadow_sampler; \
     VkSampler vk_env_sampler; \
@@ -278,6 +306,10 @@ typedef struct FletchVkDynPipe {
     VkDeviceMemory vk_dummy_ubo_mem; \
     VkBuffer vk_dummy_inst_buf; \
     VkDeviceMemory vk_dummy_inst_mem; \
+    VkBuffer vk_dummy_bones_buf; \
+    VkDeviceMemory vk_dummy_bones_mem; \
+    float vk_pending_skin_bones[1024]; \
+    uint32_t vk_pending_skin_count; \
     VkBuffer vk_fb_tb; \
     VkDeviceMemory vk_fb_tb_mem; \
     void *vk_fb_tb_ptr; \
@@ -622,6 +654,168 @@ static const char *const kFletchVkVs3DInst =
     "    mat4 mod = mat4(ins.mx, ins.my, ins.mz, ins.mw);\n"
     "    vec3 wpos = (mod * vec4(a_pos, 1.0)).xyz;\n"
     "    vec3 wn = (mod * vec4(a_nrm, 0.0)).xyz;\n"
+    "    mat4 mvp = mat4(u.mvp_x, u.mvp_y, u.mvp_z, u.mvp_w);\n"
+    "    vec4 clip = mvp * vec4(wpos, 1.0);\n"
+    "    clip.y = -clip.y;\n"
+    "    gl_Position = clip;\n"
+    "    v_uv = a_uv;\n"
+    "    v_wpos = wpos;\n"
+    "    vec4 vcol = a_col * ins.tint;\n"
+    "    vec3 baseRgb = vcol.rgb * u.mat_albedo.rgb;\n"
+    "    float baseA = vcol.a * u.mat_albedo.a;\n"
+    "    float nl = length(wn);\n"
+    "    vec3 nn = (nl > 1e-8) ? (wn / nl) : vec3(0.0);\n"
+    "    v_wnrm = nn;\n"
+    "    vec3 vd = u.camera_pos.xyz - wpos;\n"
+    "    float vl = length(vd);\n"
+    "    vec3 vdir = (vl > 1e-8) ? (vd / vl) : vec3(0.0);\n"
+    "    float metal = clamp(u.mat_pbr.x, 0.0, 1.0);\n"
+    "    float sm = clamp(1.0 - u.mat_pbr.y, 0.0, 1.0);\n"
+    "    float shininess = 4.0 + 124.0 * sm * sm;\n"
+    "    float diffFactor = 1.0 - 0.5 * metal;\n"
+    "    int vs_pbr_flags = int(u.camera_pos.w + 0.5);\n"
+    "    if (vs_pbr_flags != 0 || extIsActive()) {\n"
+    "        v_other = vec3(0.0);\n"
+    "        v_dir0 = vec3(0.0);\n"
+    "    } else {\n"
+    "        bool vHdr = (u.l3_cp.w > 0.5);\n"
+    "        vec3 vBase = vHdr ? srgbToLin3(baseRgb) : baseRgb;\n"
+    "        vec3 vEm = vHdr ? srgbToLin3(u.mat_emissive.rgb) : u.mat_emissive.rgb;\n"
+    "        vec3 specTint = vec3(1.0) + (vBase - vec3(1.0)) * metal;\n"
+    "        vec3 other = vBase * (u.ambient.rgb * u.ambient.w);\n"
+    "        vec3 dir0 = evalLight(wpos, nn, vdir, vBase, diffFactor, specTint, shininess, u.mat_pbr.z, u.l0_pk, u.l0_dr, u.l0_ci, u.l0_cp);\n"
+    "        other += evalLight(wpos, nn, vdir, vBase, diffFactor, specTint, shininess, u.mat_pbr.z, u.l1_pk, u.l1_dr, u.l1_ci, u.l1_cp);\n"
+    "        other += evalLight(wpos, nn, vdir, vBase, diffFactor, specTint, shininess, u.mat_pbr.z, u.l2_pk, u.l2_dr, u.l2_ci, u.l2_cp);\n"
+    "        other += evalLight(wpos, nn, vdir, vBase, diffFactor, specTint, shininess, u.mat_pbr.z, u.l3_pk, u.l3_dr, u.l3_ci, u.l3_cp);\n"
+    "        other += vEm * u.mat_pbr.w;\n"
+    "        if (env.shadow_params.x < 0.5) {\n"
+    "            vec3 sum = other + dir0;\n"
+    "            float v_max = vHdr ? 65504.0 : 1.0;\n"
+    "            v_other = (env.sky_zenith.w > 0.5 && env.sky_horizon.w > 0.0) ? sum : clamp(sum, 0.0, v_max);\n"
+    "            v_dir0 = vec3(0.0);\n"
+    "        } else {\n"
+    "            v_other = other;\n"
+    "            v_dir0 = dir0;\n"
+    "        }\n"
+    "    }\n"
+    "    v_base_rgb = baseRgb;\n"
+    "    v_alpha = clamp(baseA, 0.0, 1.0);\n"
+    "}\n";
+
+static const char *const kFletchVkVs3DSkinInst =
+    "#version 450\n"
+    "layout(location=0) in vec3 a_pos;\n"
+    "layout(location=1) in vec3 a_nrm;\n"
+    "layout(location=2) in vec2 a_uv;\n"
+    "layout(location=3) in vec4 a_col;\n"
+    "layout(location=10) in uvec4 a_joints;\n"
+    "layout(location=11) in vec4 a_weights;\n"
+    "struct Inst { vec4 mx; vec4 my; vec4 mz; vec4 mw; vec4 tint; };\n"
+    "layout(set=0, binding=0, std140) uniform U3D {\n"
+    "    vec4 mvp_x; vec4 mvp_y; vec4 mvp_z; vec4 mvp_w;\n"
+    "    vec4 camera_pos;\n"
+    "    vec4 ambient;\n"
+    "    vec4 mat_albedo;\n"
+    "    vec4 mat_pbr;\n"
+    "    vec4 mat_emissive;\n"
+    "    vec4 l0_pk; vec4 l0_dr; vec4 l0_ci; vec4 l0_cp;\n"
+    "    vec4 l1_pk; vec4 l1_dr; vec4 l1_ci; vec4 l1_cp;\n"
+    "    vec4 l2_pk; vec4 l2_dr; vec4 l2_ci; vec4 l2_cp;\n"
+    "    vec4 l3_pk; vec4 l3_dr; vec4 l3_ci; vec4 l3_cp;\n"
+    "} u;\n"
+    "layout(set=1, binding=0, std140) uniform Env {\n"
+    "    vec4 lvp_x; vec4 lvp_y; vec4 lvp_z; vec4 lvp_w;\n"
+    "    vec4 shadow_params;\n"
+    "    vec4 sky_zenith;\n"
+    "    vec4 sky_horizon;\n"
+    "    vec4 sky_ground;\n"
+    "    vec4 sun_dir_ibl;\n"
+    "} env;\n"
+    "layout(set=1, binding=7, std140) uniform Ext3D {\n"
+    "    vec4 pbr_ext;\n"
+    "    vec4 sss_color_wrap;\n"
+    "    vec4 fog_color_mode;\n"
+    "    vec4 fog_params;\n"
+    "    vec4 fog_height;\n"
+    "    vec4 lvp1_x; vec4 lvp1_y; vec4 lvp1_z; vec4 lvp1_w;\n"
+    "    vec4 csm_params;\n"
+    "    vec4 extra_meta;\n"
+    "    vec4 extra_lights[48];\n"
+    "} ext;\n"
+    "layout(set=1, binding=15, std140) uniform F3dSkinBones { vec4 bone_cols[256]; } f3d_bones;\n"
+    "bool extIsActive() {\n"
+    "    return ext.pbr_ext.x > 0.5 || ext.pbr_ext.y > 0.0 || ext.pbr_ext.w > 0.0 ||\n"
+    "           ext.fog_color_mode.w > 0.5 || ext.extra_meta.x > 0.5 ||\n"
+    "           ext.csm_params.x > 0.5 || ext.csm_params.z > 0.0;\n"
+    "}\n"
+    "layout(set=1, binding=2, std430) readonly buffer Insts { Inst items[]; } insts;\n"
+    "layout(location=0) out vec2 v_uv;\n"
+    "layout(location=1) out vec3 v_other;\n"
+    "layout(location=2) out vec3 v_dir0;\n"
+    "layout(location=3) out vec3 v_wpos;\n"
+    "layout(location=4) out vec3 v_wnrm;\n"
+    "layout(location=5) out vec3 v_base_rgb;\n"
+    "layout(location=6) out float v_alpha;\n"
+    "vec3 srgbToLin3(vec3 c) {\n"
+    "    vec3 cl = clamp(c, 0.0, 1.0);\n"
+    "    return mix(cl / 12.92, pow((cl + vec3(0.055)) / 1.055, vec3(2.4)), step(vec3(0.04045), cl));\n"
+    "}\n"
+    "vec3 evalLight(vec3 wpos, vec3 nn, vec3 vdir, vec3 baseRgb, float diffFactor, vec3 specTint, float shininess, float matSpec, vec4 pk, vec4 dr, vec4 ci, vec4 cp) {\n"
+    "    int kind = int(pk.w + 0.5);\n"
+    "    if (kind == 0) return vec3(0.0);\n"
+    "    vec3 lvec = vec3(0.0);\n"
+    "    float atten = 0.0;\n"
+    "    if (kind == 1) {\n"
+    "        float ll = length(dr.xyz);\n"
+    "        lvec = (ll > 1e-8) ? (dr.xyz / ll) : vec3(0.0);\n"
+    "        atten = 1.0;\n"
+    "    } else {\n"
+    "        vec3 toL = pk.xyz - wpos;\n"
+    "        float dist = length(toL);\n"
+    "        if (dist <= 0.0001) return vec3(0.0);\n"
+    "        lvec = toL / dist;\n"
+    "        float norm = (dr.w > 0.001) ? clamp(1.0 - dist / dr.w, 0.0, 1.0) : 1.0;\n"
+    "        float dAtt = (norm * norm) / (1.0 + 0.09 * dist + 0.032 * dist * dist);\n"
+    "        if (kind == 3) {\n"
+    "            float al = length(dr.xyz);\n"
+    "            vec3 axis = (al > 1e-8) ? (dr.xyz / al) : vec3(0.0);\n"
+    "            float ct = dot(-lvec, axis);\n"
+    "            float span = max(cp.x - cp.y, 0.0001);\n"
+    "            atten = dAtt * clamp((ct - cp.y) / span, 0.0, 1.0);\n"
+    "        } else {\n"
+    "            atten = dAtt;\n"
+    "        }\n"
+    "    }\n"
+    "    if (atten <= 0.0) return vec3(0.0);\n"
+    "    float ndl = max(dot(nn, lvec), 0.0);\n"
+    "    float spec = 0.0;\n"
+    "    if (ndl > 0.0 && matSpec > 0.0) {\n"
+    "        vec3 hv = lvec + vdir;\n"
+    "        float hl = length(hv);\n"
+    "        vec3 hn = (hl > 1e-8) ? (hv / hl) : vec3(0.0);\n"
+    "        float ndh = max(dot(nn, hn), 0.0);\n"
+    "        if (ndh > 0.0) spec = pow(ndh, shininess) * matSpec;\n"
+    "    }\n"
+    "    return (baseRgb * diffFactor * ndl + specTint * spec) * ci.xyz * (ci.w * atten);\n"
+    "}\n"
+    "void main() {\n"
+    "    vec3 lp = a_pos; vec3 ln = a_nrm;\n"
+    "    float _wsum = a_weights.x + a_weights.y + a_weights.z + a_weights.w;\n"
+    "    if (_wsum > 1e-6) {\n"
+    "        uint _j0 = min(a_joints.x, 63u) * 4u; uint _j1 = min(a_joints.y, 63u) * 4u;\n"
+    "        uint _j2 = min(a_joints.z, 63u) * 4u; uint _j3 = min(a_joints.w, 63u) * 4u;\n"
+    "        vec3 _c0 = f3d_bones.bone_cols[_j0].xyz * a_weights.x + f3d_bones.bone_cols[_j1].xyz * a_weights.y + f3d_bones.bone_cols[_j2].xyz * a_weights.z + f3d_bones.bone_cols[_j3].xyz * a_weights.w;\n"
+    "        vec3 _c1 = f3d_bones.bone_cols[_j0+1u].xyz * a_weights.x + f3d_bones.bone_cols[_j1+1u].xyz * a_weights.y + f3d_bones.bone_cols[_j2+1u].xyz * a_weights.z + f3d_bones.bone_cols[_j3+1u].xyz * a_weights.w;\n"
+    "        vec3 _c2 = f3d_bones.bone_cols[_j0+2u].xyz * a_weights.x + f3d_bones.bone_cols[_j1+2u].xyz * a_weights.y + f3d_bones.bone_cols[_j2+2u].xyz * a_weights.z + f3d_bones.bone_cols[_j3+2u].xyz * a_weights.w;\n"
+    "        vec3 _c3 = f3d_bones.bone_cols[_j0+3u].xyz * a_weights.x + f3d_bones.bone_cols[_j1+3u].xyz * a_weights.y + f3d_bones.bone_cols[_j2+3u].xyz * a_weights.z + f3d_bones.bone_cols[_j3+3u].xyz * a_weights.w;\n"
+    "        lp = _c0 * lp.x + _c1 * lp.y + _c2 * lp.z + _c3;\n"
+    "        vec3 _cof0 = cross(_c1, _c2); vec3 _cof1 = cross(_c2, _c0); vec3 _cof2 = cross(_c0, _c1); float _det = dot(_c0, _cof0);\n"
+    "        vec3 _sn = _cof0 * ln.x + _cof1 * ln.y + _cof2 * ln.z; if (_det < 0.0) _sn = -_sn; float _snl = length(_sn); if (_snl > 1e-6) ln = _sn / _snl;\n"
+    "    }\n"
+    "    Inst ins = insts.items[gl_InstanceIndex];\n"
+    "    mat4 mod = mat4(ins.mx, ins.my, ins.mz, ins.mw);\n"
+    "    vec3 wpos = (mod * vec4(lp, 1.0)).xyz;\n"
+    "    vec3 wn = (mod * vec4(ln, 0.0)).xyz;\n"
     "    mat4 mvp = mat4(u.mvp_x, u.mvp_y, u.mvp_z, u.mvp_w);\n"
     "    vec4 clip = mvp * vec4(wpos, 1.0);\n"
     "    clip.y = -clip.y;\n"
@@ -1140,6 +1334,41 @@ static const char *const kFletchVkVsShadowInst =
     "    mat4 mod = mat4(ins.mx, ins.my, ins.mz, ins.mw);\n"
     "    mat4 lvp = mat4(env.lvp_x, env.lvp_y, env.lvp_z, env.lvp_w);\n"
     "    vec4 clip = lvp * (mod * vec4(a_pos, 1.0));\n"
+    "    clip.y = -clip.y;\n"
+    "    gl_Position = clip;\n"
+    "}\n";
+
+static const char *const kFletchVkVsShadowSkinInst =
+    "#version 450\n"
+    "layout(location=0) in vec3 a_pos;\n"
+    "layout(location=1) in vec3 a_nrm;\n"
+    "layout(location=2) in vec2 a_uv;\n"
+    "layout(location=3) in vec4 a_col;\n"
+    "layout(location=10) in uvec4 a_joints;\n"
+    "layout(location=11) in vec4 a_weights;\n"
+    "struct Inst { vec4 mx; vec4 my; vec4 mz; vec4 mw; vec4 tint; };\n"
+    "layout(set=1, binding=0, std140) uniform Env {\n"
+    "    vec4 lvp_x; vec4 lvp_y; vec4 lvp_z; vec4 lvp_w;\n"
+    "    vec4 shadow_params; vec4 sky_zenith; vec4 sky_horizon; vec4 sky_ground; vec4 sun_dir_ibl;\n"
+    "} env;\n"
+    "layout(set=1, binding=2, std430) readonly buffer Insts { Inst items[]; } insts;\n"
+    "layout(set=1, binding=15, std140) uniform F3dSkinBones { vec4 bone_cols[256]; } f3d_bones;\n"
+    "void main() {\n"
+    "    vec3 lp = a_pos;\n"
+    "    float _wsum = a_weights.x + a_weights.y + a_weights.z + a_weights.w;\n"
+    "    if (_wsum > 1e-6) {\n"
+    "        uint _j0 = min(a_joints.x, 63u) * 4u; uint _j1 = min(a_joints.y, 63u) * 4u;\n"
+    "        uint _j2 = min(a_joints.z, 63u) * 4u; uint _j3 = min(a_joints.w, 63u) * 4u;\n"
+    "        vec3 _c0 = f3d_bones.bone_cols[_j0].xyz * a_weights.x + f3d_bones.bone_cols[_j1].xyz * a_weights.y + f3d_bones.bone_cols[_j2].xyz * a_weights.z + f3d_bones.bone_cols[_j3].xyz * a_weights.w;\n"
+    "        vec3 _c1 = f3d_bones.bone_cols[_j0+1u].xyz * a_weights.x + f3d_bones.bone_cols[_j1+1u].xyz * a_weights.y + f3d_bones.bone_cols[_j2+1u].xyz * a_weights.z + f3d_bones.bone_cols[_j3+1u].xyz * a_weights.w;\n"
+    "        vec3 _c2 = f3d_bones.bone_cols[_j0+2u].xyz * a_weights.x + f3d_bones.bone_cols[_j1+2u].xyz * a_weights.y + f3d_bones.bone_cols[_j2+2u].xyz * a_weights.z + f3d_bones.bone_cols[_j3+2u].xyz * a_weights.w;\n"
+    "        vec3 _c3 = f3d_bones.bone_cols[_j0+3u].xyz * a_weights.x + f3d_bones.bone_cols[_j1+3u].xyz * a_weights.y + f3d_bones.bone_cols[_j2+3u].xyz * a_weights.z + f3d_bones.bone_cols[_j3+3u].xyz * a_weights.w;\n"
+    "        lp = _c0 * lp.x + _c1 * lp.y + _c2 * lp.z + _c3;\n"
+    "    }\n"
+    "    Inst ins = insts.items[gl_InstanceIndex];\n"
+    "    mat4 mod = mat4(ins.mx, ins.my, ins.mz, ins.mw);\n"
+    "    mat4 lvp = mat4(env.lvp_x, env.lvp_y, env.lvp_z, env.lvp_w);\n"
+    "    vec4 clip = lvp * (mod * vec4(lp, 1.0));\n"
     "    clip.y = -clip.y;\n"
     "    gl_Position = clip;\n"
     "}\n";
@@ -2281,7 +2510,7 @@ static VkRenderPass vk_create_shadow_rp(FLETCH_VK_WIN *win, int load_existing) {
     return rp;
 }
 
-static VkPipeline vk_create_pipeline_tang(
+static VkPipeline vk_create_pipeline_ex2(
     FLETCH_VK_WIN *win,
     VkShaderModule vs,
     VkShaderModule fs,
@@ -2296,7 +2525,8 @@ static VkPipeline vk_create_pipeline_tang(
     VkBool32 depth_write,
     VkCompareOp depth_cmp,
     VkCullModeFlags cull_mode,
-    int uses_tangent
+    int uses_tangent,
+    int is_skinned
 ) {
     VkPipelineShaderStageCreateInfo stages[2];
     uint32_t stage_count = 0u;
@@ -2314,28 +2544,46 @@ static VkPipeline vk_create_pipeline_tang(
             .pName = "main",
         };
     }
-    VkVertexInputBindingDescription binds[2] = {
-        { .binding = 0u, .stride = is_3d ? (uint32_t)sizeof(FLETCH_VK_TYPE(Vertex3D)) : (uint32_t)sizeof(FLETCH_VK_TYPE(Vertex2D)), .inputRate = VK_VERTEX_INPUT_RATE_VERTEX },
-        { .binding = 1u, .stride = 16u, .inputRate = VK_VERTEX_INPUT_RATE_VERTEX },
-    };
+    VkVertexInputBindingDescription binds[3];
+    uint32_t bind_count = 0u;
     VkVertexInputAttributeDescription attrs_2d[3] = {
         { .location = 0u, .binding = 0u, .format = VK_FORMAT_R32G32_SFLOAT, .offset = 0u },
         { .location = 1u, .binding = 0u, .format = VK_FORMAT_R32G32_SFLOAT, .offset = 8u },
         { .location = 2u, .binding = 0u, .format = VK_FORMAT_R8G8B8A8_UNORM, .offset = 16u },
     };
-    VkVertexInputAttributeDescription attrs_3d[5] = {
-        { .location = 0u, .binding = 0u, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 0u },
-        { .location = 1u, .binding = 0u, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 12u },
-        { .location = 2u, .binding = 0u, .format = VK_FORMAT_R32G32_SFLOAT, .offset = 24u },
-        { .location = 3u, .binding = 0u, .format = VK_FORMAT_R8G8B8A8_UNORM, .offset = 32u },
-        { .location = 9u, .binding = 1u, .format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = 0u },
-    };
+    VkVertexInputAttributeDescription attrs_3d[7];
+    uint32_t attr_count = 0u;
     int with_t = (is_3d && !no_vertex && uses_tangent);
+    int with_s = (is_3d && !no_vertex && is_skinned);
+    if (!no_vertex) {
+        binds[bind_count++] = (VkVertexInputBindingDescription){
+            .binding = 0u,
+            .stride = is_3d ? (uint32_t)sizeof(FLETCH_VK_TYPE(Vertex3D)) : (uint32_t)sizeof(FLETCH_VK_TYPE(Vertex2D)),
+            .inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
+        };
+        if (is_3d) {
+            attrs_3d[attr_count++] = (VkVertexInputAttributeDescription){ .location = 0u, .binding = 0u, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 0u };
+            attrs_3d[attr_count++] = (VkVertexInputAttributeDescription){ .location = 1u, .binding = 0u, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 12u };
+            attrs_3d[attr_count++] = (VkVertexInputAttributeDescription){ .location = 2u, .binding = 0u, .format = VK_FORMAT_R32G32_SFLOAT, .offset = 24u };
+            attrs_3d[attr_count++] = (VkVertexInputAttributeDescription){ .location = 3u, .binding = 0u, .format = VK_FORMAT_R8G8B8A8_UNORM, .offset = 32u };
+            if (with_t) {
+                binds[bind_count++] = (VkVertexInputBindingDescription){ .binding = 1u, .stride = 16u, .inputRate = VK_VERTEX_INPUT_RATE_VERTEX };
+                attrs_3d[attr_count++] = (VkVertexInputAttributeDescription){ .location = 9u, .binding = 1u, .format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = 0u };
+            }
+            if (with_s) {
+                binds[bind_count++] = (VkVertexInputBindingDescription){ .binding = 2u, .stride = 20u, .inputRate = VK_VERTEX_INPUT_RATE_VERTEX };
+                attrs_3d[attr_count++] = (VkVertexInputAttributeDescription){ .location = 10u, .binding = 2u, .format = VK_FORMAT_R8G8B8A8_UINT, .offset = 0u };
+                attrs_3d[attr_count++] = (VkVertexInputAttributeDescription){ .location = 11u, .binding = 2u, .format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = 4u };
+            }
+        } else {
+            attr_count = 3u;
+        }
+    }
     VkPipelineVertexInputStateCreateInfo vi = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
-        .vertexBindingDescriptionCount = no_vertex ? 0u : (with_t ? 2u : 1u),
+        .vertexBindingDescriptionCount = bind_count,
         .pVertexBindingDescriptions = no_vertex ? NULL : binds,
-        .vertexAttributeDescriptionCount = no_vertex ? 0u : (is_3d ? (with_t ? 5u : 4u) : 3u),
+        .vertexAttributeDescriptionCount = attr_count,
         .pVertexAttributeDescriptions = no_vertex ? NULL : (is_3d ? attrs_3d : attrs_2d),
     };
     VkPipelineInputAssemblyStateCreateInfo ia = {
@@ -2397,6 +2645,26 @@ static VkPipeline vk_create_pipeline_tang(
     return pipe;
 }
 
+static VkPipeline vk_create_pipeline_tang(
+    FLETCH_VK_WIN *win,
+    VkShaderModule vs,
+    VkShaderModule fs,
+    int is_3d,
+    int no_vertex,
+    int has_color,
+    uint32_t blend_mode,
+    VkSampleCountFlagBits samples,
+    VkPipelineLayout layout,
+    VkRenderPass rp,
+    VkBool32 depth_test,
+    VkBool32 depth_write,
+    VkCompareOp depth_cmp,
+    VkCullModeFlags cull_mode,
+    int uses_tangent
+) {
+    return vk_create_pipeline_ex2(win, vs, fs, is_3d, no_vertex, has_color, blend_mode, samples, layout, rp, depth_test, depth_write, depth_cmp, cull_mode, uses_tangent, 0);
+}
+
 static VkPipeline vk_create_pipeline_ex(
     FLETCH_VK_WIN *win,
     VkShaderModule vs,
@@ -2439,7 +2707,8 @@ static VkPipeline vk_get_or_create_3d_pipe(
     int is_msaa,
     uint32_t depth_test,
     uint32_t depth_no_write,
-    uint32_t cull_mode
+    uint32_t cull_mode,
+    int is_skinned
 ) {
     FletchVkDynPipeKey key;
     memset(&key, 0, sizeof(key));
@@ -2452,6 +2721,7 @@ static VkPipeline vk_get_or_create_3d_pipe(
     key.depth_test = (uint8_t)(depth_test <= 2u ? depth_test : 0u);
     key.depth_no_write = depth_no_write ? 1u : 0u;
     key.cull_mode = (uint8_t)(cull_mode <= 2u ? cull_mode : 0u);
+    key.is_skinned = is_skinned ? 1u : 0u;
     for (size_t i = 0u; i < win->vk_dyn_pipes_len; i++) {
         if (memcmp(&win->vk_dyn_pipes[i].key, &key, sizeof(key)) == 0) {
             return win->vk_dyn_pipes[i].pipe;
@@ -2464,11 +2734,11 @@ static VkPipeline vk_get_or_create_3d_pipe(
         if ((size_t)sh_slot >= win->vk_sh3d_len) return VK_NULL_HANDLE;
         FletchVkShader3DSlot *cs = &win->vk_shaders_3d[sh_slot];
         if (!cs->alive || cs->gen != sh_gen) return VK_NULL_HANDLE;
-        vs = has_inst ? cs->vsi_mod : cs->vs_mod;
+        vs = (is_skinned && cs->vsi_skin_mod != VK_NULL_HANDLE) ? cs->vsi_skin_mod : (has_inst ? cs->vsi_mod : cs->vs_mod);
         fs = cs->fs_mod;
         uses_tang = cs->uses_tangent ? 1 : 0;
     } else {
-        vs = has_inst ? win->vk_vs3i : win->vk_vs3;
+        vs = (is_skinned && win->vk_vs3_skin_inst != VK_NULL_HANDLE) ? win->vk_vs3_skin_inst : (has_inst ? win->vk_vs3i : win->vk_vs3);
         fs = win->vk_fs3;
     }
     if (vs == VK_NULL_HANDLE || fs == VK_NULL_HANDLE) return VK_NULL_HANDLE;
@@ -2483,7 +2753,7 @@ static VkPipeline vk_get_or_create_3d_pipe(
     VkBool32 dw = key.depth_no_write ? VK_FALSE : VK_TRUE;
     VkCullModeFlags cm = (key.cull_mode == 1u) ? VK_CULL_MODE_BACK_BIT
         : (key.cull_mode == 2u) ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_NONE;
-    VkPipeline pipe = vk_create_pipeline_tang(win, vs, fs, 1, 0, 1, key.blend_mode, samples, win->vk_pipe_layout_3d, rp, VK_TRUE, dw, cmp, cm, uses_tang);
+    VkPipeline pipe = vk_create_pipeline_ex2(win, vs, fs, 1, 0, 1, key.blend_mode, samples, win->vk_pipe_layout_3d, rp, VK_TRUE, dw, cmp, cm, uses_tang, is_skinned);
     if (pipe == VK_NULL_HANDLE) return VK_NULL_HANDLE;
     if (win->vk_dyn_pipes_len == win->vk_dyn_pipes_cap) {
         size_t nc = win->vk_dyn_pipes_cap == 0u ? 16u : win->vk_dyn_pipes_cap * 2u;
@@ -3108,17 +3378,23 @@ static void vk_destroy_renderer(FLETCH_VK_WIN *win) {
             for (int b = 0; b < 4; b++) {
                 if (win->vk_shaders_3d[i].pipes[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_shaders_3d[i].pipes[b], NULL);
                 if (win->vk_shaders_3d[i].pipes_inst[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_shaders_3d[i].pipes_inst[b], NULL);
+                if (win->vk_shaders_3d[i].pipes_skin_inst[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_shaders_3d[i].pipes_skin_inst[b], NULL);
                 if (win->vk_shaders_3d[i].pipes_msaa[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_shaders_3d[i].pipes_msaa[b], NULL);
                 if (win->vk_shaders_3d[i].pipes_inst_msaa[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_shaders_3d[i].pipes_inst_msaa[b], NULL);
+                if (win->vk_shaders_3d[i].pipes_skin_inst_msaa[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_shaders_3d[i].pipes_skin_inst_msaa[b], NULL);
                 if (win->vk_shaders_3d[i].pipes_hdr[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_shaders_3d[i].pipes_hdr[b], NULL);
                 if (win->vk_shaders_3d[i].pipes_inst_hdr[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_shaders_3d[i].pipes_inst_hdr[b], NULL);
+                if (win->vk_shaders_3d[i].pipes_skin_inst_hdr[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_shaders_3d[i].pipes_skin_inst_hdr[b], NULL);
                 if (win->vk_shaders_3d[i].pipes_msaa_hdr[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_shaders_3d[i].pipes_msaa_hdr[b], NULL);
                 if (win->vk_shaders_3d[i].pipes_inst_msaa_hdr[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_shaders_3d[i].pipes_inst_msaa_hdr[b], NULL);
+                if (win->vk_shaders_3d[i].pipes_skin_inst_msaa_hdr[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_shaders_3d[i].pipes_skin_inst_msaa_hdr[b], NULL);
             }
             if (win->vk_shaders_3d[i].pipe_shadow != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_shaders_3d[i].pipe_shadow, NULL);
             if (win->vk_shaders_3d[i].pipe_shadow_inst != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_shaders_3d[i].pipe_shadow_inst, NULL);
+            if (win->vk_shaders_3d[i].pipe_shadow_skin_inst != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_shaders_3d[i].pipe_shadow_skin_inst, NULL);
             if (win->vk_shaders_3d[i].vs_mod != VK_NULL_HANDLE) vkDestroyShaderModule(win->vk_dev, win->vk_shaders_3d[i].vs_mod, NULL);
             if (win->vk_shaders_3d[i].vsi_mod != VK_NULL_HANDLE) vkDestroyShaderModule(win->vk_dev, win->vk_shaders_3d[i].vsi_mod, NULL);
+            if (win->vk_shaders_3d[i].vsi_skin_mod != VK_NULL_HANDLE) vkDestroyShaderModule(win->vk_dev, win->vk_shaders_3d[i].vsi_skin_mod, NULL);
             if (win->vk_shaders_3d[i].fs_mod != VK_NULL_HANDLE) vkDestroyShaderModule(win->vk_dev, win->vk_shaders_3d[i].fs_mod, NULL);
         }
         free(win->vk_shaders_3d); win->vk_shaders_3d = NULL;
@@ -3133,6 +3409,7 @@ static void vk_destroy_renderer(FLETCH_VK_WIN *win) {
     win->vk_dyn_pipes_len = 0u; win->vk_dyn_pipes_cap = 0u;
     if (win->vk_vs3 != VK_NULL_HANDLE) { vkDestroyShaderModule(win->vk_dev, win->vk_vs3, NULL); win->vk_vs3 = VK_NULL_HANDLE; }
     if (win->vk_vs3i != VK_NULL_HANDLE) { vkDestroyShaderModule(win->vk_dev, win->vk_vs3i, NULL); win->vk_vs3i = VK_NULL_HANDLE; }
+    if (win->vk_vs3_skin_inst != VK_NULL_HANDLE) { vkDestroyShaderModule(win->vk_dev, win->vk_vs3_skin_inst, NULL); win->vk_vs3_skin_inst = VK_NULL_HANDLE; }
     if (win->vk_fs3 != VK_NULL_HANDLE) { vkDestroyShaderModule(win->vk_dev, win->vk_fs3, NULL); win->vk_fs3 = VK_NULL_HANDLE; }
     if (win->vk_depth_res_pipe != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, win->vk_depth_res_pipe, NULL); win->vk_depth_res_pipe = VK_NULL_HANDLE; }
     if (win->vk_depth_res_layout != VK_NULL_HANDLE) { vkDestroyPipelineLayout(win->vk_dev, win->vk_depth_res_layout, NULL); win->vk_depth_res_layout = VK_NULL_HANDLE; }
@@ -3175,6 +3452,8 @@ static void vk_destroy_renderer(FLETCH_VK_WIN *win) {
             if (win->vk_meshes[i].imem != VK_NULL_HANDLE) vkFreeMemory(win->vk_dev, win->vk_meshes[i].imem, NULL);
             if (win->vk_meshes[i].tbuf != VK_NULL_HANDLE) vkDestroyBuffer(win->vk_dev, win->vk_meshes[i].tbuf, NULL);
             if (win->vk_meshes[i].tmem != VK_NULL_HANDLE) vkFreeMemory(win->vk_dev, win->vk_meshes[i].tmem, NULL);
+            if (win->vk_meshes[i].sbuf != VK_NULL_HANDLE) vkDestroyBuffer(win->vk_dev, win->vk_meshes[i].sbuf, NULL);
+            if (win->vk_meshes[i].smem != VK_NULL_HANDLE) vkFreeMemory(win->vk_dev, win->vk_meshes[i].smem, NULL);
             if (win->vk_meshes[i].vbuf != VK_NULL_HANDLE) vkDestroyBuffer(win->vk_dev, win->vk_meshes[i].vbuf, NULL);
             if (win->vk_meshes[i].vmem != VK_NULL_HANDLE) vkFreeMemory(win->vk_dev, win->vk_meshes[i].vmem, NULL);
         }
@@ -3205,21 +3484,27 @@ static void vk_destroy_renderer(FLETCH_VK_WIN *win) {
     free(win->vk_pending_tangs); win->vk_pending_tangs = NULL; win->vk_pending_tang_count = 0u; win->vk_pending_tang_cap = 0u;
     if (win->vk_dummy_inst_buf != VK_NULL_HANDLE) { vkDestroyBuffer(win->vk_dev, win->vk_dummy_inst_buf, NULL); win->vk_dummy_inst_buf = VK_NULL_HANDLE; }
     if (win->vk_dummy_inst_mem != VK_NULL_HANDLE) { vkFreeMemory(win->vk_dev, win->vk_dummy_inst_mem, NULL); win->vk_dummy_inst_mem = VK_NULL_HANDLE; }
+    if (win->vk_dummy_bones_buf != VK_NULL_HANDLE) { vkDestroyBuffer(win->vk_dev, win->vk_dummy_bones_buf, NULL); win->vk_dummy_bones_buf = VK_NULL_HANDLE; }
+    if (win->vk_dummy_bones_mem != VK_NULL_HANDLE) { vkFreeMemory(win->vk_dev, win->vk_dummy_bones_mem, NULL); win->vk_dummy_bones_mem = VK_NULL_HANDLE; }
     if (win->vk_dummy_ubo != VK_NULL_HANDLE) { vkDestroyBuffer(win->vk_dev, win->vk_dummy_ubo, NULL); win->vk_dummy_ubo = VK_NULL_HANDLE; }
     if (win->vk_dummy_ubo_mem != VK_NULL_HANDLE) { vkFreeMemory(win->vk_dev, win->vk_dummy_ubo_mem, NULL); win->vk_dummy_ubo_mem = VK_NULL_HANDLE; }
     for (int i = 0; i < 4; i++) {
         if (win->vk_pipe2d[i] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_pipe2d[i], NULL);
         if (win->vk_pipe3d[i] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_pipe3d[i], NULL);
         if (win->vk_pipe3d_inst[i] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_pipe3d_inst[i], NULL);
+        if (win->vk_pipe3d_skin_inst[i] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_pipe3d_skin_inst[i], NULL);
         if (win->vk_pipe2d_msaa[i] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_pipe2d_msaa[i], NULL);
         if (win->vk_pipe3d_msaa[i] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_pipe3d_msaa[i], NULL);
         if (win->vk_pipe3d_inst_msaa[i] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_pipe3d_inst_msaa[i], NULL);
+        if (win->vk_pipe3d_skin_inst_msaa[i] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_pipe3d_skin_inst_msaa[i], NULL);
         if (win->vk_pipe2d_hdr[i] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_pipe2d_hdr[i], NULL);
         if (win->vk_pipe3d_hdr[i] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_pipe3d_hdr[i], NULL);
         if (win->vk_pipe3d_inst_hdr[i] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_pipe3d_inst_hdr[i], NULL);
+        if (win->vk_pipe3d_skin_inst_hdr[i] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_pipe3d_skin_inst_hdr[i], NULL);
         if (win->vk_pipe2d_msaa_hdr[i] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_pipe2d_msaa_hdr[i], NULL);
         if (win->vk_pipe3d_msaa_hdr[i] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_pipe3d_msaa_hdr[i], NULL);
         if (win->vk_pipe3d_inst_msaa_hdr[i] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_pipe3d_inst_msaa_hdr[i], NULL);
+        if (win->vk_pipe3d_skin_inst_msaa_hdr[i] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_pipe3d_skin_inst_msaa_hdr[i], NULL);
     }
     if (win->vk_pipe_sky != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_pipe_sky, NULL);
     if (win->vk_pipe_sky_msaa != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_pipe_sky_msaa, NULL);
@@ -3227,6 +3512,7 @@ static void vk_destroy_renderer(FLETCH_VK_WIN *win) {
     if (win->vk_pipe_sky_msaa_hdr != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_pipe_sky_msaa_hdr, NULL);
     if (win->vk_pipe_shadow != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_pipe_shadow, NULL);
     if (win->vk_pipe_shadow_inst != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_pipe_shadow_inst, NULL);
+    if (win->vk_pipe_shadow_skin_inst != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_pipe_shadow_skin_inst, NULL);
     for (int i = 0; i < 30; i++) {
         if (win->vk_samplers[i] != VK_NULL_HANDLE) vkDestroySampler(win->vk_dev, win->vk_samplers[i], NULL);
     }
@@ -3377,7 +3663,7 @@ static int vk_init_renderer(FLETCH_VK_WIN *win, VkPhysicalDevice phys, uint32_t 
     };
     if (vkCreateDescriptorSetLayout(win->vk_dev, &dslci, NULL, &win->vk_dsl) != VK_SUCCESS) goto fail;
 
-    VkDescriptorSetLayoutBinding env_bindings[15] = {
+    VkDescriptorSetLayoutBinding env_bindings[16] = {
         { .binding = 0u, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1u, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT },
         { .binding = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1u, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
         { .binding = 2u, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1u, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT },
@@ -3393,16 +3679,17 @@ static int vk_init_renderer(FLETCH_VK_WIN *win, VkPhysicalDevice phys, uint32_t 
         { .binding = 12u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1u, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT },
         { .binding = 13u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1u, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT },
         { .binding = 14u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1u, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
+        { .binding = 15u, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1u, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT },
     };
     VkDescriptorSetLayoutCreateInfo env_dslci = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = 15u,
+        .bindingCount = 16u,
         .pBindings = env_bindings,
     };
     if (vkCreateDescriptorSetLayout(win->vk_dev, &env_dslci, NULL, &win->vk_env_dsl) != VK_SUCCESS) goto fail;
 
     VkDescriptorPoolSize pools[3] = {
-        { .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 2048u },
+        { .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 4096u },
         { .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 2048u },
         { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 64u },
     };
@@ -3524,22 +3811,26 @@ static int vk_init_renderer(FLETCH_VK_WIN *win, VkPhysicalDevice phys, uint32_t 
     VkShaderModule vs2 = vk_compile_glsl(win, win->vk_shaderc, kFletchVkVs2D, shaderc_glsl_vertex_shader);
     VkShaderModule vs3 = vk_compile_glsl(win, win->vk_shaderc, kFletchVkVs3D, shaderc_glsl_vertex_shader);
     VkShaderModule vs3i = vk_compile_glsl(win, win->vk_shaderc, kFletchVkVs3DInst, shaderc_glsl_vertex_shader);
+    VkShaderModule vs3si = vk_compile_glsl(win, win->vk_shaderc, kFletchVkVs3DSkinInst, shaderc_glsl_vertex_shader);
     VkShaderModule vssh = vk_compile_glsl(win, win->vk_shaderc, kFletchVkVsShadow, shaderc_glsl_vertex_shader);
     VkShaderModule vsshi = vk_compile_glsl(win, win->vk_shaderc, kFletchVkVsShadowInst, shaderc_glsl_vertex_shader);
+    VkShaderModule vsshsi = vk_compile_glsl(win, win->vk_shaderc, kFletchVkVsShadowSkinInst, shaderc_glsl_vertex_shader);
     VkShaderModule vssky = vk_compile_glsl(win, win->vk_shaderc, kFletchVkVsSkybox, shaderc_glsl_vertex_shader);
     VkShaderModule fs = vk_compile_glsl(win, win->vk_shaderc, kFletchVkFs, shaderc_glsl_fragment_shader);
     VkShaderModule fs3 = vk_compile_glsl(win, win->vk_shaderc, kFletchVkFs3D, shaderc_glsl_fragment_shader);
     VkShaderModule fssky = vk_compile_glsl(win, win->vk_shaderc, kFletchVkFsSkybox, shaderc_glsl_fragment_shader);
     win->vk_sh_vs = vk_compile_glsl(win, win->vk_shaderc, kFletchVkVsFsq, shaderc_glsl_vertex_shader);
-    if (vs2 == VK_NULL_HANDLE || vs3 == VK_NULL_HANDLE || vs3i == VK_NULL_HANDLE ||
-        vssh == VK_NULL_HANDLE || vsshi == VK_NULL_HANDLE || vssky == VK_NULL_HANDLE ||
+    if (vs2 == VK_NULL_HANDLE || vs3 == VK_NULL_HANDLE || vs3i == VK_NULL_HANDLE || vs3si == VK_NULL_HANDLE ||
+        vssh == VK_NULL_HANDLE || vsshi == VK_NULL_HANDLE || vsshsi == VK_NULL_HANDLE || vssky == VK_NULL_HANDLE ||
         fs == VK_NULL_HANDLE || fs3 == VK_NULL_HANDLE || fssky == VK_NULL_HANDLE ||
         win->vk_sh_vs == VK_NULL_HANDLE) {
         if (vs2 != VK_NULL_HANDLE) vkDestroyShaderModule(win->vk_dev, vs2, NULL);
         if (vs3 != VK_NULL_HANDLE) vkDestroyShaderModule(win->vk_dev, vs3, NULL);
         if (vs3i != VK_NULL_HANDLE) vkDestroyShaderModule(win->vk_dev, vs3i, NULL);
+        if (vs3si != VK_NULL_HANDLE) vkDestroyShaderModule(win->vk_dev, vs3si, NULL);
         if (vssh != VK_NULL_HANDLE) vkDestroyShaderModule(win->vk_dev, vssh, NULL);
         if (vsshi != VK_NULL_HANDLE) vkDestroyShaderModule(win->vk_dev, vsshi, NULL);
+        if (vsshsi != VK_NULL_HANDLE) vkDestroyShaderModule(win->vk_dev, vsshsi, NULL);
         if (vssky != VK_NULL_HANDLE) vkDestroyShaderModule(win->vk_dev, vssky, NULL);
         if (fs != VK_NULL_HANDLE) vkDestroyShaderModule(win->vk_dev, fs, NULL);
         if (fs3 != VK_NULL_HANDLE) vkDestroyShaderModule(win->vk_dev, fs3, NULL);
@@ -3550,10 +3841,12 @@ static int vk_init_renderer(FLETCH_VK_WIN *win, VkPhysicalDevice phys, uint32_t 
         win->vk_pipe2d[i] = vk_create_pipeline(win, vs2, fs, 0, i);
         win->vk_pipe3d[i] = vk_create_pipeline(win, vs3, fs3, 1, i);
         win->vk_pipe3d_inst[i] = vk_create_pipeline(win, vs3i, fs3, 1, i);
+        win->vk_pipe3d_skin_inst[i] = vk_create_pipeline_ex2(win, vs3si, fs3, 1, 0, 1, i, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, 0, 1);
         if (win->vk_msaa_max > VK_SAMPLE_COUNT_1_BIT) {
             win->vk_pipe2d_msaa[i] = vk_create_pipeline_ex(win, vs2, fs, 0, 0, 1, i, win->vk_msaa_max, win->vk_pipe_layout, win->vk_rp_msaa_load, VK_FALSE, VK_FALSE, VK_COMPARE_OP_ALWAYS, VK_CULL_MODE_NONE);
             win->vk_pipe3d_msaa[i] = vk_create_pipeline_ex(win, vs3, fs3, 1, 0, 1, i, win->vk_msaa_max, win->vk_pipe_layout_3d, win->vk_rp_msaa_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE);
             win->vk_pipe3d_inst_msaa[i] = vk_create_pipeline_ex(win, vs3i, fs3, 1, 0, 1, i, win->vk_msaa_max, win->vk_pipe_layout_3d, win->vk_rp_msaa_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE);
+            win->vk_pipe3d_skin_inst_msaa[i] = vk_create_pipeline_ex2(win, vs3si, fs3, 1, 0, 1, i, win->vk_msaa_max, win->vk_pipe_layout_3d, win->vk_rp_msaa_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, 0, 1);
         }
     }
     win->vk_pipe_sky = vk_create_pipeline_ex(win, vssky, fssky, 0, 1, 1, 0u, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_load, VK_TRUE, VK_FALSE, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_NONE);
@@ -3565,10 +3858,12 @@ static int vk_init_renderer(FLETCH_VK_WIN *win, VkPhysicalDevice phys, uint32_t 
             win->vk_pipe2d_hdr[i] = vk_create_pipeline_ex(win, vs2, fs, 0, 0, 1, i, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout, win->vk_rp_hdr_load, VK_FALSE, VK_FALSE, VK_COMPARE_OP_ALWAYS, VK_CULL_MODE_NONE);
             win->vk_pipe3d_hdr[i] = vk_create_pipeline_ex(win, vs3, fs3, 1, 0, 1, i, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_hdr_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE);
             win->vk_pipe3d_inst_hdr[i] = vk_create_pipeline_ex(win, vs3i, fs3, 1, 0, 1, i, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_hdr_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE);
+            win->vk_pipe3d_skin_inst_hdr[i] = vk_create_pipeline_ex2(win, vs3si, fs3, 1, 0, 1, i, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_hdr_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, 0, 1);
             if (win->vk_rp_hdr_msaa_load != VK_NULL_HANDLE) {
                 win->vk_pipe2d_msaa_hdr[i] = vk_create_pipeline_ex(win, vs2, fs, 0, 0, 1, i, win->vk_msaa_max, win->vk_pipe_layout, win->vk_rp_hdr_msaa_load, VK_FALSE, VK_FALSE, VK_COMPARE_OP_ALWAYS, VK_CULL_MODE_NONE);
                 win->vk_pipe3d_msaa_hdr[i] = vk_create_pipeline_ex(win, vs3, fs3, 1, 0, 1, i, win->vk_msaa_max, win->vk_pipe_layout_3d, win->vk_rp_hdr_msaa_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE);
                 win->vk_pipe3d_inst_msaa_hdr[i] = vk_create_pipeline_ex(win, vs3i, fs3, 1, 0, 1, i, win->vk_msaa_max, win->vk_pipe_layout_3d, win->vk_rp_hdr_msaa_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE);
+                win->vk_pipe3d_skin_inst_msaa_hdr[i] = vk_create_pipeline_ex2(win, vs3si, fs3, 1, 0, 1, i, win->vk_msaa_max, win->vk_pipe_layout_3d, win->vk_rp_hdr_msaa_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, 0, 1);
             }
         }
         win->vk_pipe_sky_hdr = vk_create_pipeline_ex(win, vssky, fssky, 0, 1, 1, 0u, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_hdr_load, VK_TRUE, VK_FALSE, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_NONE);
@@ -3577,15 +3872,21 @@ static int vk_init_renderer(FLETCH_VK_WIN *win, VkPhysicalDevice phys, uint32_t 
         }
         int hdr_pipes_ok = (win->vk_pipe_sky_hdr != VK_NULL_HANDLE);
         for (uint32_t i = 0u; i < 4u; i++) {
-            if (win->vk_pipe2d_hdr[i] == VK_NULL_HANDLE || win->vk_pipe3d_hdr[i] == VK_NULL_HANDLE || win->vk_pipe3d_inst_hdr[i] == VK_NULL_HANDLE) hdr_pipes_ok = 0;
+            if (win->vk_pipe2d_hdr[i] == VK_NULL_HANDLE || win->vk_pipe3d_hdr[i] == VK_NULL_HANDLE || win->vk_pipe3d_inst_hdr[i] == VK_NULL_HANDLE || win->vk_pipe3d_skin_inst_hdr[i] == VK_NULL_HANDLE) hdr_pipes_ok = 0;
         }
         if (!hdr_pipes_ok) {
             for (uint32_t i = 0u; i < 4u; i++) {
                 if (win->vk_pipe2d_hdr[i] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, win->vk_pipe2d_hdr[i], NULL); win->vk_pipe2d_hdr[i] = VK_NULL_HANDLE; }
                 if (win->vk_pipe3d_hdr[i] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, win->vk_pipe3d_hdr[i], NULL); win->vk_pipe3d_hdr[i] = VK_NULL_HANDLE; }
                 if (win->vk_pipe3d_inst_hdr[i] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, win->vk_pipe3d_inst_hdr[i], NULL); win->vk_pipe3d_inst_hdr[i] = VK_NULL_HANDLE; }
+                if (win->vk_pipe3d_skin_inst_hdr[i] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, win->vk_pipe3d_skin_inst_hdr[i], NULL); win->vk_pipe3d_skin_inst_hdr[i] = VK_NULL_HANDLE; }
+                if (win->vk_pipe2d_msaa_hdr[i] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, win->vk_pipe2d_msaa_hdr[i], NULL); win->vk_pipe2d_msaa_hdr[i] = VK_NULL_HANDLE; }
+                if (win->vk_pipe3d_msaa_hdr[i] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, win->vk_pipe3d_msaa_hdr[i], NULL); win->vk_pipe3d_msaa_hdr[i] = VK_NULL_HANDLE; }
+                if (win->vk_pipe3d_inst_msaa_hdr[i] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, win->vk_pipe3d_inst_msaa_hdr[i], NULL); win->vk_pipe3d_inst_msaa_hdr[i] = VK_NULL_HANDLE; }
+                if (win->vk_pipe3d_skin_inst_msaa_hdr[i] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, win->vk_pipe3d_skin_inst_msaa_hdr[i], NULL); win->vk_pipe3d_skin_inst_msaa_hdr[i] = VK_NULL_HANDLE; }
             }
             if (win->vk_pipe_sky_hdr != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, win->vk_pipe_sky_hdr, NULL); win->vk_pipe_sky_hdr = VK_NULL_HANDLE; }
+            if (win->vk_pipe_sky_msaa_hdr != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, win->vk_pipe_sky_msaa_hdr, NULL); win->vk_pipe_sky_msaa_hdr = VK_NULL_HANDLE; }
             win->vk_hdr_ok = 0;
         }
     }
@@ -3605,27 +3906,30 @@ static int vk_init_renderer(FLETCH_VK_WIN *win, VkPhysicalDevice phys, uint32_t 
     }
     win->vk_pipe_shadow = vk_create_pipeline_ex(win, vssh, VK_NULL_HANDLE, 1, 0, 0, 0u, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_shadow_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE);
     win->vk_pipe_shadow_inst = vk_create_pipeline_ex(win, vsshi, VK_NULL_HANDLE, 1, 0, 0, 0u, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_shadow_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE);
+    win->vk_pipe_shadow_skin_inst = vk_create_pipeline_ex2(win, vsshsi, VK_NULL_HANDLE, 1, 0, 0, 0u, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_shadow_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, 0, 1);
     vkDestroyShaderModule(win->vk_dev, vs2, NULL);
-    win->vk_vs3 = vs3; win->vk_vs3i = vs3i; win->vk_fs3 = fs3;
+    win->vk_vs3 = vs3; win->vk_vs3i = vs3i; win->vk_vs3_skin_inst = vs3si; win->vk_fs3 = fs3;
     vkDestroyShaderModule(win->vk_dev, vssh, NULL);
     vkDestroyShaderModule(win->vk_dev, vsshi, NULL);
+    vkDestroyShaderModule(win->vk_dev, vsshsi, NULL);
     vkDestroyShaderModule(win->vk_dev, vssky, NULL);
     vkDestroyShaderModule(win->vk_dev, fs, NULL);
     vkDestroyShaderModule(win->vk_dev, fssky, NULL);
     for (uint32_t i = 0u; i < 4u; i++) {
-        if (win->vk_pipe2d[i] == VK_NULL_HANDLE || win->vk_pipe3d[i] == VK_NULL_HANDLE || win->vk_pipe3d_inst[i] == VK_NULL_HANDLE) goto fail;
+        if (win->vk_pipe2d[i] == VK_NULL_HANDLE || win->vk_pipe3d[i] == VK_NULL_HANDLE || win->vk_pipe3d_inst[i] == VK_NULL_HANDLE || win->vk_pipe3d_skin_inst[i] == VK_NULL_HANDLE) goto fail;
     }
-    if (win->vk_pipe_sky == VK_NULL_HANDLE || win->vk_pipe_shadow == VK_NULL_HANDLE || win->vk_pipe_shadow_inst == VK_NULL_HANDLE) goto fail;
+    if (win->vk_pipe_sky == VK_NULL_HANDLE || win->vk_pipe_shadow == VK_NULL_HANDLE || win->vk_pipe_shadow_inst == VK_NULL_HANDLE || win->vk_pipe_shadow_skin_inst == VK_NULL_HANDLE) goto fail;
     if (win->vk_msaa_max > VK_SAMPLE_COUNT_1_BIT) {
         int msaa_ok = (win->vk_pipe_sky_msaa != VK_NULL_HANDLE);
         for (uint32_t i = 0u; i < 4u; i++) {
-            if (win->vk_pipe2d_msaa[i] == VK_NULL_HANDLE || win->vk_pipe3d_msaa[i] == VK_NULL_HANDLE || win->vk_pipe3d_inst_msaa[i] == VK_NULL_HANDLE) msaa_ok = 0;
+            if (win->vk_pipe2d_msaa[i] == VK_NULL_HANDLE || win->vk_pipe3d_msaa[i] == VK_NULL_HANDLE || win->vk_pipe3d_inst_msaa[i] == VK_NULL_HANDLE || win->vk_pipe3d_skin_inst_msaa[i] == VK_NULL_HANDLE) msaa_ok = 0;
         }
         if (!msaa_ok) {
             for (uint32_t i = 0u; i < 4u; i++) {
                 if (win->vk_pipe2d_msaa[i] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, win->vk_pipe2d_msaa[i], NULL); win->vk_pipe2d_msaa[i] = VK_NULL_HANDLE; }
                 if (win->vk_pipe3d_msaa[i] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, win->vk_pipe3d_msaa[i], NULL); win->vk_pipe3d_msaa[i] = VK_NULL_HANDLE; }
                 if (win->vk_pipe3d_inst_msaa[i] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, win->vk_pipe3d_inst_msaa[i], NULL); win->vk_pipe3d_inst_msaa[i] = VK_NULL_HANDLE; }
+                if (win->vk_pipe3d_skin_inst_msaa[i] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, win->vk_pipe3d_skin_inst_msaa[i], NULL); win->vk_pipe3d_skin_inst_msaa[i] = VK_NULL_HANDLE; }
             }
             if (win->vk_pipe_sky_msaa != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, win->vk_pipe_sky_msaa, NULL); win->vk_pipe_sky_msaa = VK_NULL_HANDLE; }
             if (win->vk_rp_msaa_clear != VK_NULL_HANDLE) { vkDestroyRenderPass(win->vk_dev, win->vk_rp_msaa_clear, NULL); win->vk_rp_msaa_clear = VK_NULL_HANDLE; }
@@ -3646,6 +3950,21 @@ static int vk_init_renderer(FLETCH_VK_WIN *win, VkPhysicalDevice phys, uint32_t 
     if (!vk_create_buffer(win, sizeof(FLETCH_VK_TYPE(Instance3D)), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
             &win->vk_dummy_inst_buf, &win->vk_dummy_inst_mem)) goto fail;
+    if (!vk_create_buffer(win, 4096u, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            &win->vk_dummy_bones_buf, &win->vk_dummy_bones_mem)) goto fail;
+    {
+        float *bptr = NULL;
+        if (vkMapMemory(win->vk_dev, win->vk_dummy_bones_mem, 0u, 4096u, 0u, (void **)&bptr) != VK_SUCCESS || bptr == NULL) goto fail;
+        memset(bptr, 0, 4096u);
+        for (size_t bi = 0u; bi < 64u; bi++) {
+            bptr[bi * 16u + 0u] = 1.0f;
+            bptr[bi * 16u + 5u] = 1.0f;
+            bptr[bi * 16u + 10u] = 1.0f;
+            bptr[bi * 16u + 15u] = 1.0f;
+        }
+        vkUnmapMemory(win->vk_dev, win->vk_dummy_bones_mem);
+    }
     memset(&win->vk_env3d, 0, sizeof(win->vk_env3d));
     memset(&win->vk_ext3d, 0, sizeof(win->vk_ext3d));
     win->vk_ext3d.pbr_ext[2] = 0.2f;
@@ -3859,6 +4178,7 @@ static int vk_build_env_desc(
     const VkImageView av_hi[5], const VkSampler as_hi[5],
     VkImageView sd_v,
     VkImageView env_bv,
+    VkBuffer bone_buf, VkDeviceSize bone_off,
     VkDescriptorSet *out_ds
 ) {
     if (!vk_alloc_frame_desc(win, win->vk_env_dsl, out_ds)) return 0;
@@ -3872,11 +4192,12 @@ static int vk_build_env_desc(
     VkDescriptorImageInfo i_em = { .sampler = em_s, .imageView = em_v, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     VkDescriptorImageInfo i_sd = { .sampler = win->vk_shadow_sampler, .imageView = sd_v, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     VkDescriptorImageInfo i_env = { .sampler = win->vk_env_sampler, .imageView = env_bv, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkDescriptorBufferInfo b_bones = { .buffer = (bone_buf != VK_NULL_HANDLE ? bone_buf : win->vk_dummy_bones_buf), .offset = (bone_buf != VK_NULL_HANDLE ? bone_off : 0u), .range = 4096u };
     VkDescriptorImageInfo i_hi[5];
     for (uint32_t k = 0u; k < 5u; k++) {
         i_hi[k] = (VkDescriptorImageInfo){ .sampler = as_hi[k], .imageView = av_hi[k], .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     }
-    VkWriteDescriptorSet w[15] = {
+    VkWriteDescriptorSet w[16] = {
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = *out_ds, .dstBinding = 0u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &b_env },
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = *out_ds, .dstBinding = 1u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &i_sh },
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = *out_ds, .dstBinding = 2u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &b_inst },
@@ -3892,8 +4213,9 @@ static int vk_build_env_desc(
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = *out_ds, .dstBinding = 12u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &i_hi[3] },
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = *out_ds, .dstBinding = 13u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &i_hi[4] },
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = *out_ds, .dstBinding = 14u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &i_env },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = *out_ds, .dstBinding = 15u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &b_bones },
     };
-    vkUpdateDescriptorSets(win->vk_dev, 15u, w, 0u, NULL);
+    vkUpdateDescriptorSets(win->vk_dev, 16u, w, 0u, NULL);
     return 1;
 }
 
@@ -4087,11 +4409,28 @@ static int vk_submit_common(
     VkBuffer static_vb,
     VkBuffer static_ib,
     VkBuffer static_tb,
-    uint32_t static_tang_count
+    uint32_t static_tang_count,
+    VkBuffer static_sb,
+    uint32_t static_skin_count
 ) {
-    if (!vk_flush_2d_internal(win)) { win->vk_pending_tang_count = 0u; return 0; }
+    if (!vk_flush_2d_internal(win)) { win->vk_pending_tang_count = 0u; win->vk_pending_skin_count = 0u; return 0; }
     int use_static = (static_vb != VK_NULL_HANDLE && static_ib != VK_NULL_HANDLE);
     size_t draw_verts = (is_3d && sizeof(FLETCH_VK_TYPE(Vertex3D)) > 0u) ? (vert_bytes / sizeof(FLETCH_VK_TYPE(Vertex3D))) : 0u;
+    int req_skin = (is_3d && win->vk_pending_skin_count > 0u && use_static && instances != NULL && instance_count > 0u &&
+                    static_sb != VK_NULL_HANDLE && (size_t)static_skin_count >= draw_verts);
+    win->vk_pending_skin_count = 0u;
+    VkBuffer bone_buf = win->vk_dummy_bones_buf;
+    VkDeviceSize bone_off = 0u;
+    if (req_skin) {
+        void *bp = NULL;
+        if (!vk_arena_alloc(win, 4096u, win->vk_ubo_align, &bone_buf, &bone_off, &bp)) {
+            req_skin = 0;
+            bone_buf = win->vk_dummy_bones_buf;
+            bone_off = 0u;
+        } else {
+            memcpy(bp, win->vk_pending_skin_bones, 4096u);
+        }
+    }
     if (is_3d && win->vk_shadow_active && win->vk_shadow_fb != VK_NULL_HANDLE) {
         if ((!use_static && index_count > SIZE_MAX / sizeof(uint32_t)) || (instances != NULL && instance_count > SIZE_MAX / sizeof(FLETCH_VK_TYPE(Instance3D)))) { win->vk_pending_tang_count = 0u; return 0; }
         if (vert_bytes == 0u || index_count == 0u) { win->vk_pending_tang_count = 0u; return 1; }
@@ -4181,7 +4520,7 @@ static int vk_submit_common(
         VkDescriptorSet env_ds = VK_NULL_HANDLE;
         if (!vk_build_env_desc(win, env_buf, env_off, sizeof(*senv), win->vk_dummy_shadow_view,
                 inst_buf, inst_off, inst_range, sky_buf, sky_off, 1024u, ext_buf, ext_off, sizeof(FLETCH_VK_TYPE(Ext3DUniforms)),
-                av[0], as[0], av[1], as[1], av[2], as[2], av_hi, as_hi, win->vk_dummy_shadow_view, win->vk_white.view, &env_ds)) {
+                av[0], as[0], av[1], as[1], av[2], as[2], av_hi, as_hi, win->vk_dummy_shadow_view, win->vk_white.view, bone_buf, bone_off, &env_ds)) {
             return 0;
         }
         VkCommandBuffer cb = vk_ensure_frame_cb(win);
@@ -4205,11 +4544,14 @@ static int vk_submit_common(
             .pClearValues = do_clear ? &cv : NULL,
         };
         vkCmdBeginRenderPass(cb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+        int use_skin_sh = (req_skin && (!use_c3d_sh || win->vk_shaders_3d[win->vk_c3d_slot].pipe_shadow_skin_inst != VK_NULL_HANDLE));
         VkPipeline sh_pipe = use_c3d_sh
-            ? (has_inst && win->vk_shaders_3d[win->vk_c3d_slot].pipe_shadow_inst != VK_NULL_HANDLE
-                ? win->vk_shaders_3d[win->vk_c3d_slot].pipe_shadow_inst
-                : win->vk_shaders_3d[win->vk_c3d_slot].pipe_shadow)
-            : (has_inst ? win->vk_pipe_shadow_inst : win->vk_pipe_shadow);
+            ? (use_skin_sh
+                ? win->vk_shaders_3d[win->vk_c3d_slot].pipe_shadow_skin_inst
+                : (has_inst && win->vk_shaders_3d[win->vk_c3d_slot].pipe_shadow_inst != VK_NULL_HANDLE
+                    ? win->vk_shaders_3d[win->vk_c3d_slot].pipe_shadow_inst
+                    : win->vk_shaders_3d[win->vk_c3d_slot].pipe_shadow))
+            : (use_skin_sh ? win->vk_pipe_shadow_skin_inst : (has_inst ? win->vk_pipe_shadow_inst : win->vk_pipe_shadow));
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, sh_pipe);
         int32_t vx = (win->vk_shadow_csm && win->vk_shadow_cascade) ? (int32_t)win->vk_shadow_size : 0;
         VkViewport vp = { .x = (float)vx, .y = 0.0f, .width = (float)win->vk_shadow_size, .height = (float)win->vk_shadow_size, .minDepth = 0.0f, .maxDepth = 1.0f };
@@ -4224,6 +4566,10 @@ static int vk_submit_common(
             vkCmdBindVertexBuffers(cb, 0u, 2u, vbs, offs);
         } else {
             vkCmdBindVertexBuffers(cb, 0u, 1u, &vb, &vb_off);
+        }
+        if (use_skin_sh) {
+            VkDeviceSize sb_off = 0u;
+            vkCmdBindVertexBuffers(cb, 2u, 1u, &static_sb, &sb_off);
         }
         vkCmdBindIndexBuffer(cb, ib, ib_off, VK_INDEX_TYPE_UINT32);
         uint32_t ic = has_inst ? (uint32_t)instance_count : 1u;
@@ -4301,19 +4647,30 @@ static int vk_submit_common(
         : (win->blend_mode < 4u ? win->blend_mode : 0u);
     int is_msaa = (vk_active_msaa(win) > 1u);
     int is_hdr = vk_active_is_hdr(win);
+    int use_skin = (req_skin && (!use_c3d || (
+        win->vk_shaders_3d[win->vk_c3d_slot].vsi_skin_mod != VK_NULL_HANDLE &&
+        (is_hdr ? win->vk_shaders_3d[win->vk_c3d_slot].pipes_skin_inst_hdr[bm] != VK_NULL_HANDLE
+                : win->vk_shaders_3d[win->vk_c3d_slot].pipes_skin_inst[bm] != VK_NULL_HANDLE)
+    )));
     if (is_3d) {
         if (bm >= 4u || win->rs3d_depth_test != 0u || win->rs3d_depth_no_write != 0u || win->rs3d_cull_mode != 0u) {
             pipe = vk_get_or_create_3d_pipe(win, use_c3d, win->vk_c3d_slot, win->vk_c3d_gen, bm, has_inst, is_hdr, is_msaa,
-                win->rs3d_depth_test, win->rs3d_depth_no_write, win->rs3d_cull_mode);
+                win->rs3d_depth_test, win->rs3d_depth_no_write, win->rs3d_cull_mode, use_skin);
         } else if (use_c3d) {
             FletchVkShader3DSlot *cs = &win->vk_shaders_3d[win->vk_c3d_slot];
-            if (has_inst) {
+            if (use_skin) {
+                pipe = is_hdr ? (is_msaa && cs->pipes_skin_inst_msaa_hdr[bm] != VK_NULL_HANDLE ? cs->pipes_skin_inst_msaa_hdr[bm] : cs->pipes_skin_inst_hdr[bm])
+                              : (is_msaa && cs->pipes_skin_inst_msaa[bm] != VK_NULL_HANDLE ? cs->pipes_skin_inst_msaa[bm] : cs->pipes_skin_inst[bm]);
+            } else if (has_inst) {
                 pipe = is_hdr ? (is_msaa && cs->pipes_inst_msaa_hdr[bm] != VK_NULL_HANDLE ? cs->pipes_inst_msaa_hdr[bm] : cs->pipes_inst_hdr[bm])
                               : (is_msaa && cs->pipes_inst_msaa[bm] != VK_NULL_HANDLE ? cs->pipes_inst_msaa[bm] : cs->pipes_inst[bm]);
             } else {
                 pipe = is_hdr ? (is_msaa && cs->pipes_msaa_hdr[bm] != VK_NULL_HANDLE ? cs->pipes_msaa_hdr[bm] : cs->pipes_hdr[bm])
                               : (is_msaa && cs->pipes_msaa[bm] != VK_NULL_HANDLE ? cs->pipes_msaa[bm] : cs->pipes[bm]);
             }
+        } else if (use_skin) {
+            pipe = is_hdr ? (is_msaa ? win->vk_pipe3d_skin_inst_msaa_hdr[bm] : win->vk_pipe3d_skin_inst_hdr[bm])
+                          : (is_msaa ? win->vk_pipe3d_skin_inst_msaa[bm] : win->vk_pipe3d_skin_inst[bm]);
         } else if (has_inst) {
             pipe = is_hdr ? (is_msaa ? win->vk_pipe3d_inst_msaa_hdr[bm] : win->vk_pipe3d_inst_hdr[bm])
                           : (is_msaa ? win->vk_pipe3d_inst_msaa[bm] : win->vk_pipe3d_inst[bm]);
@@ -4428,7 +4785,7 @@ static int vk_submit_common(
         VkImageView sh_bv = (win->vk_bound_shadow_view != VK_NULL_HANDLE) ? win->vk_bound_shadow_view : win->vk_dummy_shadow_view;
         if (!vk_build_env_desc(win, env_buf, env_off, sizeof(env_copy), sh_bv,
                 inst_buf, inst_off, inst_range, sky_buf, sky_off, 1024u, ext_buf, ext_off, sizeof(ext_copy),
-                nm_v, nm_s, mr_v, mr_s, em_v, em_s, av_hi, as_hi, sd_v, env_bv, &env_ds)) {
+                nm_v, nm_s, mr_v, mr_s, em_v, em_s, av_hi, as_hi, sd_v, env_bv, bone_buf, bone_off, &env_ds)) {
             return 0;
         }
     }
@@ -4498,6 +4855,10 @@ static int vk_submit_common(
         vkCmdBindVertexBuffers(cb, 0u, 2u, vbs, offs);
     } else {
         vkCmdBindVertexBuffers(cb, 0u, 1u, &vb, &vb_off);
+    }
+    if (use_skin) {
+        VkDeviceSize sb_off = 0u;
+        vkCmdBindVertexBuffers(cb, 2u, 1u, &static_sb, &sb_off);
     }
     vkCmdBindIndexBuffer(cb, ib, ib_off, VK_INDEX_TYPE_UINT32);
     if (is_3d && env_ds != VK_NULL_HANDLE) {
@@ -5967,7 +6328,7 @@ int32_t FLETCH_VK_FN(submit_batch)(
 #if FLETCH_HAVE_VK_RENDER
     if (win->vk_ready) {
         if (vert_count > SIZE_MAX / sizeof(FLETCH_VK_TYPE(Vertex2D))) return 0;
-        return vk_submit_common(win, 0, verts, vert_count * sizeof(FLETCH_VK_TYPE(Vertex2D)), indices, index_count, cmds, cmd_count, NULL, 0u, NULL, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, 0u);
+        return vk_submit_common(win, 0, verts, vert_count * sizeof(FLETCH_VK_TYPE(Vertex2D)), indices, index_count, cmds, cmd_count, NULL, 0u, NULL, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, 0u, VK_NULL_HANDLE, 0u);
     }
 #endif
     return 1;
@@ -5994,7 +6355,7 @@ int32_t FLETCH_VK_FN(submit_batch_3d)(
 #if FLETCH_HAVE_VK_RENDER
     if (win->vk_ready) {
         if (vert_count > SIZE_MAX / sizeof(FLETCH_VK_TYPE(Vertex3D))) return 0;
-        return vk_submit_common(win, 1, verts, vert_count * sizeof(FLETCH_VK_TYPE(Vertex3D)), indices, index_count, cmds, cmd_count, NULL, 0u, uniforms, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, 0u);
+        return vk_submit_common(win, 1, verts, vert_count * sizeof(FLETCH_VK_TYPE(Vertex3D)), indices, index_count, cmds, cmd_count, NULL, 0u, uniforms, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, 0u, VK_NULL_HANDLE, 0u);
     }
 #endif
     return 1;
@@ -6256,10 +6617,23 @@ uint64_t FLETCH_VK_FN(shader3d_create)(
     if (!win->vk_ready || win->vk_shaderc == NULL) return 0u;
     VkShaderModule m_vs = vk_compile_glsl_bytes(win, win->vk_shaderc, vs_src, vs_len, shaderc_glsl_vertex_shader);
     VkShaderModule m_vsi = vk_compile_glsl_bytes(win, win->vk_shaderc, vsi_src, vsi_len, shaderc_glsl_vertex_shader);
+    VkShaderModule m_vsi_skin = VK_NULL_HANDLE;
+    if (vk_bytes_contains(vsi_src, vsi_len, "FLETCH_SKINNED") && vsi_len >= 13u && memcmp(vsi_src, "#version 450\n", 13u) == 0) {
+        static const char kDef[] = "#version 450\n#define FLETCH_SKINNED 1\n";
+        size_t slen = (sizeof(kDef) - 1u) + (vsi_len - 13u);
+        uint8_t *ssrc = malloc(slen);
+        if (ssrc != NULL) {
+            memcpy(ssrc, kDef, sizeof(kDef) - 1u);
+            memcpy(ssrc + (sizeof(kDef) - 1u), vsi_src + 13u, vsi_len - 13u);
+            m_vsi_skin = vk_compile_glsl_bytes(win, win->vk_shaderc, ssrc, slen, shaderc_glsl_vertex_shader);
+            free(ssrc);
+        }
+    }
     VkShaderModule m_fs = vk_compile_glsl_bytes(win, win->vk_shaderc, fs_src, fs_len, shaderc_glsl_fragment_shader);
     if (m_vs == VK_NULL_HANDLE || m_vsi == VK_NULL_HANDLE || m_fs == VK_NULL_HANDLE) {
         if (m_vs != VK_NULL_HANDLE) vkDestroyShaderModule(win->vk_dev, m_vs, NULL);
         if (m_vsi != VK_NULL_HANDLE) vkDestroyShaderModule(win->vk_dev, m_vsi, NULL);
+        if (m_vsi_skin != VK_NULL_HANDLE) vkDestroyShaderModule(win->vk_dev, m_vsi_skin, NULL);
         if (m_fs != VK_NULL_HANDLE) vkDestroyShaderModule(win->vk_dev, m_fs, NULL);
         return 0u;
     }
@@ -6270,41 +6644,62 @@ uint64_t FLETCH_VK_FN(shader3d_create)(
     int ok = 1;
     ns.pipe_shadow = vk_create_pipeline_tang(win, m_vs, VK_NULL_HANDLE, 1, 0, 0, 0u, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_shadow_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang);
     ns.pipe_shadow_inst = vk_create_pipeline_tang(win, m_vsi, VK_NULL_HANDLE, 1, 0, 0, 0u, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_shadow_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang);
+    if (m_vsi_skin != VK_NULL_HANDLE) {
+        ns.pipe_shadow_skin_inst = vk_create_pipeline_ex2(win, m_vsi_skin, VK_NULL_HANDLE, 1, 0, 0, 0u, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_shadow_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang, 1);
+    }
     if (ns.pipe_shadow == VK_NULL_HANDLE || ns.pipe_shadow_inst == VK_NULL_HANDLE) ok = 0;
     for (uint32_t b = 0u; b < 4u && ok; b++) {
         ns.pipes[b] = vk_create_pipeline_tang(win, m_vs, m_fs, 1, 0, 1, b, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang);
         ns.pipes_inst[b] = vk_create_pipeline_tang(win, m_vsi, m_fs, 1, 0, 1, b, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang);
+        if (m_vsi_skin != VK_NULL_HANDLE) {
+            ns.pipes_skin_inst[b] = vk_create_pipeline_ex2(win, m_vsi_skin, m_fs, 1, 0, 1, b, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang, 1);
+        }
         if (ns.pipes[b] == VK_NULL_HANDLE || ns.pipes_inst[b] == VK_NULL_HANDLE) ok = 0;
         if (ok && win->vk_msaa_max > VK_SAMPLE_COUNT_1_BIT && win->vk_rp_msaa_load != VK_NULL_HANDLE) {
             ns.pipes_msaa[b] = vk_create_pipeline_tang(win, m_vs, m_fs, 1, 0, 1, b, win->vk_msaa_max, win->vk_pipe_layout_3d, win->vk_rp_msaa_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang);
             ns.pipes_inst_msaa[b] = vk_create_pipeline_tang(win, m_vsi, m_fs, 1, 0, 1, b, win->vk_msaa_max, win->vk_pipe_layout_3d, win->vk_rp_msaa_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang);
+            if (m_vsi_skin != VK_NULL_HANDLE) {
+                ns.pipes_skin_inst_msaa[b] = vk_create_pipeline_ex2(win, m_vsi_skin, m_fs, 1, 0, 1, b, win->vk_msaa_max, win->vk_pipe_layout_3d, win->vk_rp_msaa_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang, 1);
+            }
         }
         if (ok && win->vk_hdr_ok && win->vk_rp_hdr_load != VK_NULL_HANDLE) {
             ns.pipes_hdr[b] = vk_create_pipeline_tang(win, m_vs, m_fs, 1, 0, 1, b, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_hdr_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang);
             ns.pipes_inst_hdr[b] = vk_create_pipeline_tang(win, m_vsi, m_fs, 1, 0, 1, b, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_hdr_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang);
+            if (m_vsi_skin != VK_NULL_HANDLE) {
+                ns.pipes_skin_inst_hdr[b] = vk_create_pipeline_ex2(win, m_vsi_skin, m_fs, 1, 0, 1, b, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_hdr_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang, 1);
+            }
             if (ns.pipes_hdr[b] == VK_NULL_HANDLE || ns.pipes_inst_hdr[b] == VK_NULL_HANDLE) ok = 0;
             if (ok && win->vk_msaa_max > VK_SAMPLE_COUNT_1_BIT && win->vk_rp_hdr_msaa_load != VK_NULL_HANDLE) {
                 ns.pipes_msaa_hdr[b] = vk_create_pipeline_tang(win, m_vs, m_fs, 1, 0, 1, b, win->vk_msaa_max, win->vk_pipe_layout_3d, win->vk_rp_hdr_msaa_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang);
                 ns.pipes_inst_msaa_hdr[b] = vk_create_pipeline_tang(win, m_vsi, m_fs, 1, 0, 1, b, win->vk_msaa_max, win->vk_pipe_layout_3d, win->vk_rp_hdr_msaa_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang);
+                if (m_vsi_skin != VK_NULL_HANDLE) {
+                    ns.pipes_skin_inst_msaa_hdr[b] = vk_create_pipeline_ex2(win, m_vsi_skin, m_fs, 1, 0, 1, b, win->vk_msaa_max, win->vk_pipe_layout_3d, win->vk_rp_hdr_msaa_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang, 1);
+                }
             }
         }
     }
     if (!ok) {
         vkDestroyShaderModule(win->vk_dev, m_vs, NULL);
         vkDestroyShaderModule(win->vk_dev, m_vsi, NULL);
+        if (m_vsi_skin != VK_NULL_HANDLE) vkDestroyShaderModule(win->vk_dev, m_vsi_skin, NULL);
         vkDestroyShaderModule(win->vk_dev, m_fs, NULL);
         for (int b = 0; b < 4; b++) {
             if (ns.pipes[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes[b], NULL);
             if (ns.pipes_inst[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_inst[b], NULL);
+            if (ns.pipes_skin_inst[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_skin_inst[b], NULL);
             if (ns.pipes_msaa[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_msaa[b], NULL);
             if (ns.pipes_inst_msaa[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_inst_msaa[b], NULL);
+            if (ns.pipes_skin_inst_msaa[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_skin_inst_msaa[b], NULL);
             if (ns.pipes_hdr[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_hdr[b], NULL);
             if (ns.pipes_inst_hdr[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_inst_hdr[b], NULL);
+            if (ns.pipes_skin_inst_hdr[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_skin_inst_hdr[b], NULL);
             if (ns.pipes_msaa_hdr[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_msaa_hdr[b], NULL);
             if (ns.pipes_inst_msaa_hdr[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_inst_msaa_hdr[b], NULL);
+            if (ns.pipes_skin_inst_msaa_hdr[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_skin_inst_msaa_hdr[b], NULL);
         }
         if (ns.pipe_shadow != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipe_shadow, NULL);
         if (ns.pipe_shadow_inst != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipe_shadow_inst, NULL);
+        if (ns.pipe_shadow_skin_inst != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipe_shadow_skin_inst, NULL);
         return 0u;
     }
     uint32_t slot = 0u, gen = 1u;
@@ -6318,19 +6713,25 @@ uint64_t FLETCH_VK_FN(shader3d_create)(
             if (next == NULL) {
                 vkDestroyShaderModule(win->vk_dev, m_vs, NULL);
                 vkDestroyShaderModule(win->vk_dev, m_vsi, NULL);
+                if (m_vsi_skin != VK_NULL_HANDLE) vkDestroyShaderModule(win->vk_dev, m_vsi_skin, NULL);
                 vkDestroyShaderModule(win->vk_dev, m_fs, NULL);
                 for (int b = 0; b < 4; b++) {
                     if (ns.pipes[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes[b], NULL);
                     if (ns.pipes_inst[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_inst[b], NULL);
+                    if (ns.pipes_skin_inst[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_skin_inst[b], NULL);
                     if (ns.pipes_msaa[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_msaa[b], NULL);
                     if (ns.pipes_inst_msaa[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_inst_msaa[b], NULL);
+                    if (ns.pipes_skin_inst_msaa[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_skin_inst_msaa[b], NULL);
                     if (ns.pipes_hdr[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_hdr[b], NULL);
                     if (ns.pipes_inst_hdr[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_inst_hdr[b], NULL);
+                    if (ns.pipes_skin_inst_hdr[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_skin_inst_hdr[b], NULL);
                     if (ns.pipes_msaa_hdr[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_msaa_hdr[b], NULL);
                     if (ns.pipes_inst_msaa_hdr[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_inst_msaa_hdr[b], NULL);
+                    if (ns.pipes_skin_inst_msaa_hdr[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_skin_inst_msaa_hdr[b], NULL);
                 }
                 if (ns.pipe_shadow != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipe_shadow, NULL);
                 if (ns.pipe_shadow_inst != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipe_shadow_inst, NULL);
+                if (ns.pipe_shadow_skin_inst != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipe_shadow_skin_inst, NULL);
                 return 0u;
             }
             win->vk_shaders_3d = next;
@@ -6341,6 +6742,7 @@ uint64_t FLETCH_VK_FN(shader3d_create)(
     }
     ns.vs_mod = m_vs;
     ns.vsi_mod = m_vsi;
+    ns.vsi_skin_mod = m_vsi_skin;
     ns.fs_mod = m_fs;
     ns.gen = gen;
     ns.alive = 1u;
@@ -6363,15 +6765,20 @@ int32_t FLETCH_VK_FN(shader3d_destroy)(uint64_t handle, uint32_t slot, uint32_t 
     for (int b = 0; b < 4; b++) {
         if (cs->pipes[b] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, cs->pipes[b], NULL); cs->pipes[b] = VK_NULL_HANDLE; }
         if (cs->pipes_inst[b] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, cs->pipes_inst[b], NULL); cs->pipes_inst[b] = VK_NULL_HANDLE; }
+        if (cs->pipes_skin_inst[b] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, cs->pipes_skin_inst[b], NULL); cs->pipes_skin_inst[b] = VK_NULL_HANDLE; }
         if (cs->pipes_msaa[b] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, cs->pipes_msaa[b], NULL); cs->pipes_msaa[b] = VK_NULL_HANDLE; }
         if (cs->pipes_inst_msaa[b] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, cs->pipes_inst_msaa[b], NULL); cs->pipes_inst_msaa[b] = VK_NULL_HANDLE; }
+        if (cs->pipes_skin_inst_msaa[b] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, cs->pipes_skin_inst_msaa[b], NULL); cs->pipes_skin_inst_msaa[b] = VK_NULL_HANDLE; }
         if (cs->pipes_hdr[b] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, cs->pipes_hdr[b], NULL); cs->pipes_hdr[b] = VK_NULL_HANDLE; }
         if (cs->pipes_inst_hdr[b] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, cs->pipes_inst_hdr[b], NULL); cs->pipes_inst_hdr[b] = VK_NULL_HANDLE; }
+        if (cs->pipes_skin_inst_hdr[b] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, cs->pipes_skin_inst_hdr[b], NULL); cs->pipes_skin_inst_hdr[b] = VK_NULL_HANDLE; }
         if (cs->pipes_msaa_hdr[b] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, cs->pipes_msaa_hdr[b], NULL); cs->pipes_msaa_hdr[b] = VK_NULL_HANDLE; }
         if (cs->pipes_inst_msaa_hdr[b] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, cs->pipes_inst_msaa_hdr[b], NULL); cs->pipes_inst_msaa_hdr[b] = VK_NULL_HANDLE; }
+        if (cs->pipes_skin_inst_msaa_hdr[b] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, cs->pipes_skin_inst_msaa_hdr[b], NULL); cs->pipes_skin_inst_msaa_hdr[b] = VK_NULL_HANDLE; }
     }
     if (cs->pipe_shadow != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, cs->pipe_shadow, NULL); cs->pipe_shadow = VK_NULL_HANDLE; }
     if (cs->pipe_shadow_inst != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, cs->pipe_shadow_inst, NULL); cs->pipe_shadow_inst = VK_NULL_HANDLE; }
+    if (cs->pipe_shadow_skin_inst != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, cs->pipe_shadow_skin_inst, NULL); cs->pipe_shadow_skin_inst = VK_NULL_HANDLE; }
     for (size_t di = win->vk_dyn_pipes_len; di > 0u; di--) {
         size_t idx = di - 1u;
         if (win->vk_dyn_pipes[idx].key.sh_slot == slot && win->vk_dyn_pipes[idx].key.sh_gen == gen) {
@@ -6381,6 +6788,7 @@ int32_t FLETCH_VK_FN(shader3d_destroy)(uint64_t handle, uint32_t slot, uint32_t 
     }
     if (cs->vs_mod != VK_NULL_HANDLE) { vkDestroyShaderModule(win->vk_dev, cs->vs_mod, NULL); cs->vs_mod = VK_NULL_HANDLE; }
     if (cs->vsi_mod != VK_NULL_HANDLE) { vkDestroyShaderModule(win->vk_dev, cs->vsi_mod, NULL); cs->vsi_mod = VK_NULL_HANDLE; }
+    if (cs->vsi_skin_mod != VK_NULL_HANDLE) { vkDestroyShaderModule(win->vk_dev, cs->vsi_skin_mod, NULL); cs->vsi_skin_mod = VK_NULL_HANDLE; }
     if (cs->fs_mod != VK_NULL_HANDLE) { vkDestroyShaderModule(win->vk_dev, cs->fs_mod, NULL); cs->fs_mod = VK_NULL_HANDLE; }
     cs->alive = 0u;
     cs->gen = (cs->gen == UINT32_MAX) ? 1u : (cs->gen + 1u);
@@ -6535,7 +6943,7 @@ int32_t FLETCH_VK_FN(draw_skybox_3d)(
             win->vk_dummy_inst_buf, 0u, sizeof(FLETCH_VK_TYPE(Instance3D)),
             sky_buf, sky_off, 1024u, ext_buf, ext_off, sizeof(FLETCH_VK_TYPE(Ext3DUniforms)),
             win->vk_white.view, win->vk_samplers[0], win->vk_white.view, win->vk_samplers[0], win->vk_white.view, win->vk_samplers[0],
-            av_hi, as_hi, win->vk_dummy_shadow_view, win->vk_white.view, &env_ds)) return 0;
+            av_hi, as_hi, win->vk_dummy_shadow_view, win->vk_white.view, win->vk_dummy_bones_buf, 0u, &env_ds)) return 0;
     VkCommandBuffer cb = vk_ensure_frame_cb(win);
     if (cb == VK_NULL_HANDLE) return 0;
     int is_msaa = (vk_active_msaa(win) > 1u);
@@ -6621,7 +7029,7 @@ int32_t FLETCH_VK_FN(submit_batch_3d_inst)(
 #if FLETCH_HAVE_VK_RENDER
     if (win->vk_ready) {
         if (vert_count > SIZE_MAX / sizeof(FLETCH_VK_TYPE(Vertex3D))) return 0;
-        return vk_submit_common(win, 1, verts, vert_count * sizeof(FLETCH_VK_TYPE(Vertex3D)), indices, index_count, cmds, cmd_count, instances, instance_count, uniforms, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, 0u);
+        return vk_submit_common(win, 1, verts, vert_count * sizeof(FLETCH_VK_TYPE(Vertex3D)), indices, index_count, cmds, cmd_count, instances, instance_count, uniforms, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, 0u, VK_NULL_HANDLE, 0u);
     }
 #endif
     return 1;
@@ -6722,6 +7130,10 @@ uint64_t FLETCH_VK_FN(mesh_create)(
     ms->imem = imem;
     ms->vbuf_cap = vbytes;
     ms->ibuf_cap = ibytes;
+    ms->sbuf = VK_NULL_HANDLE;
+    ms->smem = VK_NULL_HANDLE;
+    ms->sbuf_cap = 0u;
+    ms->skin_count = 0u;
     ms->vert_count = (uint32_t)vert_count;
     ms->index_count = (uint32_t)index_count;
     ms->alive = 1u;
@@ -6765,6 +7177,12 @@ int32_t FLETCH_VK_FN(mesh_update)(
         if (vkMapMemory(win->vk_dev, ms->imem, 0u, (VkDeviceSize)ibytes, 0u, &ptr) != VK_SUCCESS || ptr == NULL) return 0;
         memcpy(ptr, indices, ibytes);
         vkUnmapMemory(win->vk_dev, ms->imem);
+        if (ms->vert_count != (uint32_t)vert_count) {
+            if (ms->sbuf != VK_NULL_HANDLE) { vkDestroyBuffer(win->vk_dev, ms->sbuf, NULL); ms->sbuf = VK_NULL_HANDLE; }
+            if (ms->smem != VK_NULL_HANDLE) { vkFreeMemory(win->vk_dev, ms->smem, NULL); ms->smem = VK_NULL_HANDLE; }
+            ms->sbuf_cap = 0u;
+            ms->skin_count = 0u;
+        }
         ms->vert_count = (uint32_t)vert_count;
         ms->index_count = (uint32_t)index_count;
         return 1;
@@ -6814,6 +7232,12 @@ int32_t FLETCH_VK_FN(mesh_update)(
     ms->ibuf = ibuf; ms->imem = imem; ms->ibuf_cap = icap;
     if (ms->tbuf != VK_NULL_HANDLE) { vkDestroyBuffer(win->vk_dev, ms->tbuf, NULL); ms->tbuf = VK_NULL_HANDLE; }
     if (ms->tmem != VK_NULL_HANDLE) { vkFreeMemory(win->vk_dev, ms->tmem, NULL); ms->tmem = VK_NULL_HANDLE; }
+    if (ms->vert_count != (uint32_t)vert_count) {
+        if (ms->sbuf != VK_NULL_HANDLE) { vkDestroyBuffer(win->vk_dev, ms->sbuf, NULL); ms->sbuf = VK_NULL_HANDLE; }
+        if (ms->smem != VK_NULL_HANDLE) { vkFreeMemory(win->vk_dev, ms->smem, NULL); ms->smem = VK_NULL_HANDLE; }
+        ms->sbuf_cap = 0u;
+        ms->skin_count = 0u;
+    }
     ms->tbuf_cap = 0u;
     ms->tang_count = 0u;
     ms->vert_count = (uint32_t)vert_count;
@@ -6838,14 +7262,18 @@ int32_t FLETCH_VK_FN(mesh_destroy)(uint64_t handle, uint32_t slot, uint32_t gen)
     if (ms->imem != VK_NULL_HANDLE) { vkFreeMemory(win->vk_dev, ms->imem, NULL); ms->imem = VK_NULL_HANDLE; }
     if (ms->tbuf != VK_NULL_HANDLE) { vkDestroyBuffer(win->vk_dev, ms->tbuf, NULL); ms->tbuf = VK_NULL_HANDLE; }
     if (ms->tmem != VK_NULL_HANDLE) { vkFreeMemory(win->vk_dev, ms->tmem, NULL); ms->tmem = VK_NULL_HANDLE; }
+    if (ms->sbuf != VK_NULL_HANDLE) { vkDestroyBuffer(win->vk_dev, ms->sbuf, NULL); ms->sbuf = VK_NULL_HANDLE; }
+    if (ms->smem != VK_NULL_HANDLE) { vkFreeMemory(win->vk_dev, ms->smem, NULL); ms->smem = VK_NULL_HANDLE; }
     if (ms->vbuf != VK_NULL_HANDLE) { vkDestroyBuffer(win->vk_dev, ms->vbuf, NULL); ms->vbuf = VK_NULL_HANDLE; }
     if (ms->vmem != VK_NULL_HANDLE) { vkFreeMemory(win->vk_dev, ms->vmem, NULL); ms->vmem = VK_NULL_HANDLE; }
     ms->vert_count = 0u;
     ms->index_count = 0u;
     ms->tang_count = 0u;
+    ms->skin_count = 0u;
     ms->vbuf_cap = 0u;
     ms->ibuf_cap = 0u;
     ms->tbuf_cap = 0u;
+    ms->sbuf_cap = 0u;
     ms->alive = 0u;
     ms->gen = (ms->gen == 0xFFFFFFFFu) ? 1u : (ms->gen + 1u);
     if (win->vk_mesh_free_len == win->vk_mesh_free_cap) {
@@ -6944,6 +7372,107 @@ int32_t FLETCH_VK_FN(mesh_set_tangents)(uint64_t handle, uint32_t slot, uint32_t
 #endif
 }
 
+void FLETCH_VK_FN(set_pending_skin_palette)(uint64_t handle, const float *bones, size_t float_count) {
+#if FLETCH_HAVE_VK_RENDER
+    if (handle == 0u) return;
+    FLETCH_VK_WIN *win = (FLETCH_VK_WIN *)(uintptr_t)handle;
+    if (bones == NULL || float_count < 16u) {
+        win->vk_pending_skin_count = 0u;
+        return;
+    }
+    size_t active = float_count / 16u;
+    if (active > 64u) active = 64u;
+    for (size_t i = 0u; i < 64u; i++) {
+        float *dst = &win->vk_pending_skin_bones[i * 16u];
+        int finite = (i < active);
+        if (finite) {
+            const float *src = &bones[i * 16u];
+            for (int k = 0; k < 16; k++) {
+                if (!isfinite(src[k])) { finite = 0; break; }
+            }
+            if (finite) {
+                memcpy(dst, src, 16u * sizeof(float));
+                continue;
+            }
+        }
+        memset(dst, 0, 16u * sizeof(float));
+        dst[0] = 1.0f; dst[5] = 1.0f; dst[10] = 1.0f; dst[15] = 1.0f;
+    }
+    win->vk_pending_skin_count = (uint32_t)active;
+#else
+    (void)handle; (void)bones; (void)float_count;
+#endif
+}
+
+int32_t FLETCH_VK_FN(mesh_set_skin)(
+    uint64_t handle,
+    uint32_t slot,
+    uint32_t gen,
+    const uint8_t *joints,
+    size_t joint_count,
+    const float *weights,
+    size_t weight_count
+) {
+#if FLETCH_HAVE_VK_RENDER
+    if (handle == 0u || gen == 0u) return 0;
+    FLETCH_VK_WIN *win = (FLETCH_VK_WIN *)(uintptr_t)handle;
+    if (!win->vk_ready || win->vk_lost || slot >= win->vk_mesh_len) return 0;
+    FletchVkMeshSlot *ms = &win->vk_meshes[slot];
+    if (!ms->alive || ms->gen != gen) return 0;
+    (void)vk_drain_gpu(win);
+    if (win->vk_lost) return 0;
+    if (joints == NULL || joint_count == 0u || weights == NULL || weight_count == 0u) {
+        if (ms->sbuf != VK_NULL_HANDLE) { vkDestroyBuffer(win->vk_dev, ms->sbuf, NULL); ms->sbuf = VK_NULL_HANDLE; }
+        if (ms->smem != VK_NULL_HANDLE) { vkFreeMemory(win->vk_dev, ms->smem, NULL); ms->smem = VK_NULL_HANDLE; }
+        ms->sbuf_cap = 0u;
+        ms->skin_count = 0u;
+        return 1;
+    }
+    size_t vcount = (size_t)ms->vert_count;
+    if (vcount == 0u || vcount > SIZE_MAX / 4u || vcount > SIZE_MAX / sizeof(FletchVkSkinVert)) return 0;
+    size_t need = vcount * 4u;
+    if (joint_count != need || weight_count != need) return 0;
+    size_t sbytes = vcount * sizeof(FletchVkSkinVert);
+    VkBuffer sb = VK_NULL_HANDLE;
+    VkDeviceMemory sm = VK_NULL_HANDLE;
+    FletchVkSkinVert *ptr = NULL;
+    VkDeviceSize cap = (VkDeviceSize)sbytes;
+    if (!vk_create_buffer(win, cap, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &sb, &sm)) return 0;
+    if (vkMapMemory(win->vk_dev, sm, 0u, cap, 0u, (void **)&ptr) != VK_SUCCESS || ptr == NULL) {
+        vkDestroyBuffer(win->vk_dev, sb, NULL);
+        vkFreeMemory(win->vk_dev, sm, NULL);
+        return 0;
+    }
+    for (size_t i = 0u; i < vcount; i++) {
+        size_t b = i * 4u;
+        uint8_t j0 = joints[b] < 64u ? joints[b] : 0u;
+        uint8_t j1 = joints[b + 1u] < 64u ? joints[b + 1u] : 0u;
+        uint8_t j2 = joints[b + 2u] < 64u ? joints[b + 2u] : 0u;
+        uint8_t j3 = joints[b + 3u] < 64u ? joints[b + 3u] : 0u;
+        float w0 = (joints[b] < 64u && isfinite(weights[b]) && weights[b] > 0.0f) ? weights[b] : 0.0f;
+        float w1 = (joints[b + 1u] < 64u && isfinite(weights[b + 1u]) && weights[b + 1u] > 0.0f) ? weights[b + 1u] : 0.0f;
+        float w2 = (joints[b + 2u] < 64u && isfinite(weights[b + 2u]) && weights[b + 2u] > 0.0f) ? weights[b + 2u] : 0.0f;
+        float w3 = (joints[b + 3u] < 64u && isfinite(weights[b + 3u]) && weights[b + 3u] > 0.0f) ? weights[b + 3u] : 0.0f;
+        float wsum = w0 + w1 + w2 + w3;
+        if (isfinite(wsum) && wsum > 1e-6f) {
+            float inv_w = 1.0f / wsum;
+            ptr[i] = (FletchVkSkinVert){ j0, j1, j2, j3, w0 * inv_w, w1 * inv_w, w2 * inv_w, w3 * inv_w };
+        } else {
+            ptr[i] = (FletchVkSkinVert){ 0u, 0u, 0u, 0u, 0.0f, 0.0f, 0.0f, 0.0f };
+        }
+    }
+    vkUnmapMemory(win->vk_dev, sm);
+    if (ms->sbuf != VK_NULL_HANDLE) vkDestroyBuffer(win->vk_dev, ms->sbuf, NULL);
+    if (ms->smem != VK_NULL_HANDLE) vkFreeMemory(win->vk_dev, ms->smem, NULL);
+    ms->sbuf = sb; ms->smem = sm; ms->sbuf_cap = (size_t)cap; ms->skin_count = (uint32_t)vcount;
+    return 1;
+#else
+    (void)handle; (void)slot; (void)gen; (void)joints; (void)joint_count; (void)weights; (void)weight_count;
+    return 0;
+#endif
+}
+
 int32_t FLETCH_VK_FN(submit_mesh_3d)(
     uint64_t handle,
     uint32_t mesh_slot,
@@ -6955,16 +7484,19 @@ int32_t FLETCH_VK_FN(submit_mesh_3d)(
     const FLETCH_VK_TYPE(Uniforms3D) *uniforms
 ) {
 #if FLETCH_HAVE_VK_RENDER
-    if (handle == 0u || uniforms == NULL) return 0;
+    if (handle == 0u || uniforms == NULL) {
+        if (handle != 0u) ((FLETCH_VK_WIN *)(uintptr_t)handle)->vk_pending_skin_count = 0u;
+        return 0;
+    }
     FLETCH_VK_WIN *win = (FLETCH_VK_WIN *)(uintptr_t)handle;
-    if (!win->vk_ready || win->vk_lost) return 0;
-    if (instance_count == 0u) return 1;
-    if (instances == NULL) return 0;
-    if (mesh_gen == 0u || mesh_slot >= win->vk_mesh_len) return 1;
+    if (!win->vk_ready || win->vk_lost) { win->vk_pending_skin_count = 0u; return 0; }
+    if (instance_count == 0u) { win->vk_pending_skin_count = 0u; return 1; }
+    if (instances == NULL) { win->vk_pending_skin_count = 0u; return 0; }
+    if (mesh_gen == 0u || mesh_slot >= win->vk_mesh_len) { win->vk_pending_skin_count = 0u; return 1; }
     FletchVkMeshSlot *ms = &win->vk_meshes[mesh_slot];
-    if (!ms->alive || ms->gen != mesh_gen || ms->vbuf == VK_NULL_HANDLE || ms->ibuf == VK_NULL_HANDLE) return 1;
+    if (!ms->alive || ms->gen != mesh_gen || ms->vbuf == VK_NULL_HANDLE || ms->ibuf == VK_NULL_HANDLE) { win->vk_pending_skin_count = 0u; return 1; }
     FLETCH_VK_TYPE(DrawCmd) cmd = { 0u, ms->index_count, tex_slot, tex_gen };
-    return vk_submit_common(win, 1, NULL, (size_t)ms->vert_count * sizeof(FLETCH_VK_TYPE(Vertex3D)), NULL, ms->index_count, &cmd, 1u, instances, instance_count, uniforms, ms->vbuf, ms->ibuf, ms->tbuf, ms->tang_count);
+    return vk_submit_common(win, 1, NULL, (size_t)ms->vert_count * sizeof(FLETCH_VK_TYPE(Vertex3D)), NULL, ms->index_count, &cmd, 1u, instances, instance_count, uniforms, ms->vbuf, ms->ibuf, ms->tbuf, ms->tang_count, ms->sbuf, ms->skin_count);
 #else
     (void)handle; (void)mesh_slot; (void)mesh_gen; (void)tex_slot; (void)tex_gen; (void)instances; (void)instance_count; (void)uniforms;
     return 0;

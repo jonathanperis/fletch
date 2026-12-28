@@ -470,6 +470,38 @@ static const char *const kFletchMetalShaderSource =
     "    return fletch_shade_3d_vert(float3(v.px, v.py, v.pz), float3(v.nx, v.ny, v.nz), float2(v.u, v.v), vcol, u, env, ext);\n"
     "}\n"
     "\n"
+    "struct FletchSkinVert {\n"
+    "    uchar j0; uchar j1; uchar j2; uchar j3;\n"
+    "    float wx; float wy; float wz; float ww;\n"
+    "};\n"
+    "\n"
+    "static inline void fletch_apply_skin(\n"
+    "    thread float3 &lp,\n"
+    "    thread float3 &ln,\n"
+    "    FletchSkinVert sk,\n"
+    "    constant float4 *bones\n"
+    ") {\n"
+    "    float wsum = sk.wx + sk.wy + sk.wz + sk.ww;\n"
+    "    if (wsum <= 1e-6f) return;\n"
+    "    uint j0 = min((uint)sk.j0, 63u) * 4u;\n"
+    "    uint j1 = min((uint)sk.j1, 63u) * 4u;\n"
+    "    uint j2 = min((uint)sk.j2, 63u) * 4u;\n"
+    "    uint j3 = min((uint)sk.j3, 63u) * 4u;\n"
+    "    float3 c0 = bones[j0].xyz * sk.wx + bones[j1].xyz * sk.wy + bones[j2].xyz * sk.wz + bones[j3].xyz * sk.ww;\n"
+    "    float3 c1 = bones[j0+1u].xyz * sk.wx + bones[j1+1u].xyz * sk.wy + bones[j2+1u].xyz * sk.wz + bones[j3+1u].xyz * sk.ww;\n"
+    "    float3 c2 = bones[j0+2u].xyz * sk.wx + bones[j1+2u].xyz * sk.wy + bones[j2+2u].xyz * sk.wz + bones[j3+2u].xyz * sk.ww;\n"
+    "    float3 c3 = bones[j0+3u].xyz * sk.wx + bones[j1+3u].xyz * sk.wy + bones[j2+3u].xyz * sk.wz + bones[j3+3u].xyz * sk.ww;\n"
+    "    lp = c0 * lp.x + c1 * lp.y + c2 * lp.z + c3;\n"
+    "    float3 cof0 = cross(c1, c2);\n"
+    "    float3 cof1 = cross(c2, c0);\n"
+    "    float3 cof2 = cross(c0, c1);\n"
+    "    float det = dot(c0, cof0);\n"
+    "    float3 sn = cof0 * ln.x + cof1 * ln.y + cof2 * ln.z;\n"
+    "    if (det < 0.0f) sn = -sn;\n"
+    "    float snl = length(sn);\n"
+    "    if (snl > 1e-6f) ln = sn / snl;\n"
+    "}\n"
+    "\n"
     "vertex Varyings3D fletch_vs_3d_inst(\n"
     "    uint vid [[vertex_id]],\n"
     "    uint iid [[instance_id]],\n"
@@ -489,6 +521,34 @@ static const char *const kFletchMetalShaderSource =
     "    );\n"
     "    float3 wpos = (mod * float4(v.px, v.py, v.pz, 1.0f)).xyz;\n"
     "    float3 wn = (mod * float4(v.nx, v.ny, v.nz, 0.0f)).xyz;\n"
+    "    float4 vcol = (float4(float(v.r), float(v.g), float(v.b), float(v.a)) * (1.0f / 255.0f)) * ins.tint;\n"
+    "    return fletch_shade_3d_vert(wpos, wn, float2(v.u, v.v), vcol, u, env, ext);\n"
+    "}\n"
+    "\n"
+    "vertex Varyings3D fletch_vs_3d_skin_inst(\n"
+    "    uint vid [[vertex_id]],\n"
+    "    uint iid [[instance_id]],\n"
+    "    device const FletchVertex3D *verts [[buffer(0)]],\n"
+    "    constant FletchUniforms3D &u [[buffer(1)]],\n"
+    "    device const FletchInstance3D *insts [[buffer(2)]],\n"
+    "    constant FletchEnvShadowUniforms &env [[buffer(3)]],\n"
+    "    constant FletchExt3DUniforms &ext [[buffer(4)]],\n"
+    "    device const FletchSkinVert *skins [[buffer(5)]],\n"
+    "    constant float4 *bones [[buffer(6)]]\n"
+    ") {\n"
+    "    FletchVertex3D v = verts[vid];\n"
+    "    FletchInstance3D ins = insts[iid];\n"
+    "    float3 lp = float3(v.px, v.py, v.pz);\n"
+    "    float3 ln = float3(v.nx, v.ny, v.nz);\n"
+    "    fletch_apply_skin(lp, ln, skins[vid], bones);\n"
+    "    float4x4 mod = float4x4(\n"
+    "        float4(ins.model[0], ins.model[1], ins.model[2], ins.model[3]),\n"
+    "        float4(ins.model[4], ins.model[5], ins.model[6], ins.model[7]),\n"
+    "        float4(ins.model[8], ins.model[9], ins.model[10], ins.model[11]),\n"
+    "        float4(ins.model[12], ins.model[13], ins.model[14], ins.model[15])\n"
+    "    );\n"
+    "    float3 wpos = (mod * float4(lp, 1.0f)).xyz;\n"
+    "    float3 wn = (mod * float4(ln, 0.0f)).xyz;\n"
     "    float4 vcol = (float4(float(v.r), float(v.g), float(v.b), float(v.a)) * (1.0f / 255.0f)) * ins.tint;\n"
     "    return fletch_shade_3d_vert(wpos, wn, float2(v.u, v.v), vcol, u, env, ext);\n"
     "}\n"
@@ -755,6 +815,35 @@ static const char *const kFletchMetalShaderSource =
     "    return lvp * (mod * float4(v.px, v.py, v.pz, 1.0f));\n"
     "}\n"
     "\n"
+    "vertex float4 fletch_vs_shadow_skin_inst(\n"
+    "    uint vid [[vertex_id]],\n"
+    "    uint iid [[instance_id]],\n"
+    "    device const FletchVertex3D *verts [[buffer(0)]],\n"
+    "    constant FletchEnvShadowUniforms &env [[buffer(1)]],\n"
+    "    device const FletchInstance3D *insts [[buffer(2)]],\n"
+    "    device const FletchSkinVert *skins [[buffer(5)]],\n"
+    "    constant float4 *bones [[buffer(6)]]\n"
+    ") {\n"
+    "    FletchVertex3D v = verts[vid];\n"
+    "    FletchInstance3D ins = insts[iid];\n"
+    "    float3 lp = float3(v.px, v.py, v.pz);\n"
+    "    float3 ln = float3(v.nx, v.ny, v.nz);\n"
+    "    fletch_apply_skin(lp, ln, skins[vid], bones);\n"
+    "    float4x4 mod = float4x4(\n"
+    "        float4(ins.model[0], ins.model[1], ins.model[2], ins.model[3]),\n"
+    "        float4(ins.model[4], ins.model[5], ins.model[6], ins.model[7]),\n"
+    "        float4(ins.model[8], ins.model[9], ins.model[10], ins.model[11]),\n"
+    "        float4(ins.model[12], ins.model[13], ins.model[14], ins.model[15])\n"
+    "    );\n"
+    "    float4x4 lvp = float4x4(\n"
+    "        float4(env.light_vp[0], env.light_vp[1], env.light_vp[2], env.light_vp[3]),\n"
+    "        float4(env.light_vp[4], env.light_vp[5], env.light_vp[6], env.light_vp[7]),\n"
+    "        float4(env.light_vp[8], env.light_vp[9], env.light_vp[10], env.light_vp[11]),\n"
+    "        float4(env.light_vp[12], env.light_vp[13], env.light_vp[14], env.light_vp[15])\n"
+    "    );\n"
+    "    return lvp * (mod * float4(lp, 1.0f));\n"
+    "}\n"
+    "\n"
     "vertex VaryingsSky fletch_vs_skybox(uint vid [[vertex_id]]) {\n"
     "    float x = (vid == 1u) ? 3.0f : -1.0f;\n"
     "    float y = (vid == 2u) ? 3.0f : -1.0f;\n"
@@ -855,10 +944,23 @@ typedef struct FletchTexSlot {
     uint8_t is_compressed;
 } FletchTexSlot;
 
+typedef struct FletchSkinVert {
+    uint8_t j0;
+    uint8_t j1;
+    uint8_t j2;
+    uint8_t j3;
+    float wx;
+    float wy;
+    float wz;
+    float ww;
+} FletchSkinVert;
+_Static_assert(sizeof(FletchSkinVert) == 20u, "FletchSkinVert must be 20 bytes");
+
 typedef struct FletchMeshSlot {
     __strong id<MTLBuffer> vbuf;
     __strong id<MTLBuffer> ibuf;
     __strong id<MTLBuffer> tbuf;
+    __strong id<MTLBuffer> sbuf;
     __strong id<MTLBuffer> vbufRing[FLETCH_RING_SLOTS];
     __strong id<MTLBuffer> ibufRing[FLETCH_RING_SLOTS];
     uint64_t ringDrawnSeq[FLETCH_RING_SLOTS];
@@ -866,6 +968,7 @@ typedef struct FletchMeshSlot {
     uint32_t vertCount;
     uint32_t indexCount;
     uint32_t tangCount;
+    uint32_t skinCount;
     uint32_t gen;
     uint32_t alive;
 } FletchMeshSlot;
@@ -903,12 +1006,16 @@ typedef struct FletchShaderSlot {
 typedef struct FletchShader3DSlot {
     __strong id<MTLRenderPipelineState> pso[3][5];
     __strong id<MTLRenderPipelineState> psoInst[3][5];
+    __strong id<MTLRenderPipelineState> psoSkinInst[3][5];
     __strong id<MTLRenderPipelineState> psoMsaa[5];
     __strong id<MTLRenderPipelineState> psoInstMsaa[5];
+    __strong id<MTLRenderPipelineState> psoSkinInstMsaa[5];
     __strong id<MTLRenderPipelineState> psoMsaaHdr[5];
     __strong id<MTLRenderPipelineState> psoInstMsaaHdr[5];
+    __strong id<MTLRenderPipelineState> psoSkinInstMsaaHdr[5];
     __strong id<MTLRenderPipelineState> psoShadow;
     __strong id<MTLRenderPipelineState> psoShadowInst;
+    __strong id<MTLRenderPipelineState> psoShadowSkinInst;
     uint32_t gen;
     uint32_t alive;
     uint32_t usesTangent;
@@ -939,14 +1046,18 @@ static void fletch_epoch_advance(FletchEpoch *ep, uint64_t seq) {
     id<MTLRenderPipelineState> pipeline2d[3][4]; \
     id<MTLRenderPipelineState> pipeline3d[3][5]; \
     id<MTLRenderPipelineState> pipeline3dInst[3][5]; \
+    id<MTLRenderPipelineState> pipeline3dSkinInst[3][5]; \
     id<MTLRenderPipelineState> pipeline2dMsaa[4]; \
     id<MTLRenderPipelineState> pipeline3dMsaa[5]; \
     id<MTLRenderPipelineState> pipeline3dInstMsaa[5]; \
+    id<MTLRenderPipelineState> pipeline3dSkinInstMsaa[5]; \
     id<MTLRenderPipelineState> pipeline2dMsaaHdr[4]; \
     id<MTLRenderPipelineState> pipeline3dMsaaHdr[5]; \
     id<MTLRenderPipelineState> pipeline3dInstMsaaHdr[5]; \
+    id<MTLRenderPipelineState> pipeline3dSkinInstMsaaHdr[5]; \
     id<MTLRenderPipelineState> pipelineShadow; \
     id<MTLRenderPipelineState> pipelineShadowInst; \
+    id<MTLRenderPipelineState> pipelineShadowSkinInst; \
     id<MTLRenderPipelineState> pipelineSkybox[3]; \
     id<MTLRenderPipelineState> pipelineSkyboxMsaa; \
     id<MTLRenderPipelineState> pipelineSkyboxMsaaHdr; \
@@ -1087,6 +1198,11 @@ static void fletch_epoch_advance(FletchEpoch *ep, uint64_t seq) {
     id<MTLBuffer> tbuf3d[FLETCH_RING_SLOTS]; \
     size_t tbuf3dCap[FLETCH_RING_SLOTS]; \
     size_t tbuf3dOff[FLETCH_RING_SLOTS]; \
+    float pendingSkinBones[1024]; \
+    uint32_t pendingSkinCount; \
+    id<MTLBuffer> skinBoneBuf[FLETCH_RING_SLOTS]; \
+    size_t skinBoneCap[FLETCH_RING_SLOTS]; \
+    size_t skinBoneOff[FLETCH_RING_SLOTS]; \
     id<MTLBuffer> texStageBuf[FLETCH_RING_SLOTS]; \
     uint8_t *texStagePtr[FLETCH_RING_SLOTS]; \
     size_t texStageCap[FLETCH_RING_SLOTS]; \
@@ -1113,14 +1229,16 @@ static BOOL init_metal_common(FLETCH_MTL_CTX *ctx, MTLPixelFormat colorFormat) {
     id<MTLFunction> vs = [lib newFunctionWithName:@"fletch_vs"];
     id<MTLFunction> vs3d = [lib newFunctionWithName:@"fletch_vs_3d_env"];
     id<MTLFunction> vs3dInst = [lib newFunctionWithName:@"fletch_vs_3d_inst"];
+    id<MTLFunction> vs3dSkinInst = [lib newFunctionWithName:@"fletch_vs_3d_skin_inst"];
     id<MTLFunction> vsShadow = [lib newFunctionWithName:@"fletch_vs_shadow"];
     id<MTLFunction> vsShadowInst = [lib newFunctionWithName:@"fletch_vs_shadow_inst"];
+    id<MTLFunction> vsShadowSkinInst = [lib newFunctionWithName:@"fletch_vs_shadow_skin_inst"];
     id<MTLFunction> vsSky = [lib newFunctionWithName:@"fletch_vs_skybox"];
     id<MTLFunction> fs = [lib newFunctionWithName:@"fletch_fs"];
     id<MTLFunction> fs3d = [lib newFunctionWithName:@"fletch_fs_3d"];
     id<MTLFunction> fsSky = [lib newFunctionWithName:@"fletch_fs_skybox"];
-    if (vs == nil || vs3d == nil || vs3dInst == nil || vsShadow == nil || vsShadowInst == nil ||
-        vsSky == nil || fs == nil || fs3d == nil || fsSky == nil) {
+    if (vs == nil || vs3d == nil || vs3dInst == nil || vs3dSkinInst == nil || vsShadow == nil || vsShadowInst == nil ||
+        vsShadowSkinInst == nil || vsSky == nil || fs == nil || fs3d == nil || fsSky == nil) {
         return NO;
     }
 
@@ -1158,6 +1276,10 @@ static BOOL init_metal_common(FLETCH_MTL_CTX *ctx, MTLPixelFormat colorFormat) {
             configure_blend(att3dI, b);
             ctx->pipeline3dInst[f][b] = [dev newRenderPipelineStateWithDescriptor:desc3dI error:&err];
             if (ctx->pipeline3dInst[f][b] == nil) return NO;
+
+            desc3dI.vertexFunction = vs3dSkinInst;
+            ctx->pipeline3dSkinInst[f][b] = [dev newRenderPipelineStateWithDescriptor:desc3dI error:&err];
+            if (ctx->pipeline3dSkinInst[f][b] == nil) return NO;
         }
         MTLRenderPipelineDescriptor *skyDesc = [[MTLRenderPipelineDescriptor alloc] init];
         skyDesc.vertexFunction = vsSky;
@@ -1204,6 +1326,12 @@ static BOOL init_metal_common(FLETCH_MTL_CTX *ctx, MTLPixelFormat colorFormat) {
             ctx->pipeline3dInstMsaa[b] = [dev newRenderPipelineStateWithDescriptor:d3i error:&err];
             d3i.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
             ctx->pipeline3dInstMsaaHdr[b] = [dev newRenderPipelineStateWithDescriptor:d3i error:&err];
+
+            d3i.vertexFunction = vs3dSkinInst;
+            d3i.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+            ctx->pipeline3dSkinInstMsaa[b] = [dev newRenderPipelineStateWithDescriptor:d3i error:&err];
+            d3i.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+            ctx->pipeline3dSkinInstMsaaHdr[b] = [dev newRenderPipelineStateWithDescriptor:d3i error:&err];
         }
         MTLRenderPipelineDescriptor *ds = [[MTLRenderPipelineDescriptor alloc] init];
         ds.rasterSampleCount = 4;
@@ -1227,6 +1355,10 @@ static BOOL init_metal_common(FLETCH_MTL_CTX *ctx, MTLPixelFormat colorFormat) {
     shdi.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
     ctx->pipelineShadowInst = [dev newRenderPipelineStateWithDescriptor:shdi error:&err];
     if (ctx->pipelineShadowInst == nil) return NO;
+
+    shdi.vertexFunction = vsShadowSkinInst;
+    ctx->pipelineShadowSkinInst = [dev newRenderPipelineStateWithDescriptor:shdi error:&err];
+    if (ctx->pipelineShadowSkinInst == nil) return NO;
 
     const NSUInteger anisoVals[5] = { 1u, 2u, 4u, 8u, 16u };
     for (uint32_t fi = 0u; fi < 3u; fi++) {
@@ -2950,6 +3082,7 @@ int32_t FLETCH_MTL_FN(begin_frame)(uint64_t handle, uint8_t r, uint8_t g, uint8_
             ctx->ibuf3dOff[slot] = 0u;
             ctx->instBufOff[slot] = 0u;
             ctx->tbuf3dOff[slot] = 0u;
+        ctx->skinBoneOff[slot] = 0u;
         ctx->texStageOff[slot] = 0u;
             ctx->cam2dActive = NO;
             ctx->clearColor = MTLClearColorMake(
@@ -2983,6 +3116,7 @@ int32_t FLETCH_MTL_FN(begin_frame)(uint64_t handle, uint8_t r, uint8_t g, uint8_
         ctx->ibuf3dOff[slot] = 0u;
         ctx->instBufOff[slot] = 0u;
         ctx->tbuf3dOff[slot] = 0u;
+        ctx->skinBoneOff[slot] = 0u;
         ctx->texStageOff[slot] = 0u;
         ctx->stagedVStart = 0u;
         ctx->stagedIStart = 0u;
@@ -3647,12 +3781,15 @@ uint64_t FLETCH_MTL_FN(shader3d_create)(uint64_t handle, const uint8_t *msl_src,
         if (lib == nil) return 0u;
         id<MTLFunction> vs = [lib newFunctionWithName:@"fletch_vs_c3d"];
         id<MTLFunction> vsi = [lib newFunctionWithName:@"fletch_vs_c3d_inst"];
+        id<MTLFunction> vsSkinI = [lib newFunctionWithName:@"f3d_vs_skin_inst"];
         id<MTLFunction> vsSh = [lib newFunctionWithName:@"fletch_vs_c3d_shadow"];
         id<MTLFunction> vsShI = [lib newFunctionWithName:@"fletch_vs_c3d_shadow_inst"];
+        id<MTLFunction> vsShSkinI = [lib newFunctionWithName:@"f3d_vs_shadow_skin_inst"];
         id<MTLFunction> fs = [lib newFunctionWithName:@"fletch_fs_c3d"];
         if (vs == nil || vsi == nil || fs == nil) return 0u;
         id<MTLRenderPipelineState> psoSh = nil;
         id<MTLRenderPipelineState> psoShI = nil;
+        id<MTLRenderPipelineState> psoShSkinI = nil;
         if (vsSh != nil) {
             MTLRenderPipelineDescriptor *sd = [[MTLRenderPipelineDescriptor alloc] init];
             sd.vertexFunction = vsSh;
@@ -3663,11 +3800,16 @@ uint64_t FLETCH_MTL_FN(shader3d_create)(uint64_t handle, const uint8_t *msl_src,
                 sd.vertexFunction = vsShI;
                 psoShI = [ctx->device newRenderPipelineStateWithDescriptor:sd error:&err];
             }
+            if (vsShSkinI != nil) {
+                sd.vertexFunction = vsShSkinI;
+                psoShSkinI = [ctx->device newRenderPipelineStateWithDescriptor:sd error:&err];
+            }
         }
         MTLPixelFormat mainFmt = ctx->offscreen ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatBGRA8Unorm;
         MTLPixelFormat fmts[3] = { mainFmt, MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA16Float };
         id<MTLRenderPipelineState> psos[3][5];
         id<MTLRenderPipelineState> psoInsts[3][5];
+        id<MTLRenderPipelineState> psoSkinInsts[3][5];
         for (int f = 0; f < 3; f++) {
             for (uint32_t b = 0u; b < 5u; b++) {
                 MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
@@ -3680,12 +3822,20 @@ uint64_t FLETCH_MTL_FN(shader3d_create)(uint64_t handle, const uint8_t *msl_src,
                 d.vertexFunction = vsi;
                 psoInsts[f][b] = [ctx->device newRenderPipelineStateWithDescriptor:d error:&err];
                 if (psoInsts[f][b] == nil) return 0u;
+                if (vsSkinI != nil) {
+                    d.vertexFunction = vsSkinI;
+                    psoSkinInsts[f][b] = [ctx->device newRenderPipelineStateWithDescriptor:d error:&err];
+                } else {
+                    psoSkinInsts[f][b] = nil;
+                }
             }
         }
         id<MTLRenderPipelineState> pm[5] = { nil, nil, nil, nil, nil };
         id<MTLRenderPipelineState> pim[5] = { nil, nil, nil, nil, nil };
+        id<MTLRenderPipelineState> psim[5] = { nil, nil, nil, nil, nil };
         id<MTLRenderPipelineState> pmh[5] = { nil, nil, nil, nil, nil };
         id<MTLRenderPipelineState> pimh[5] = { nil, nil, nil, nil, nil };
+        id<MTLRenderPipelineState> psimh[5] = { nil, nil, nil, nil, nil };
         if ([ctx->device supportsTextureSampleCount:4]) {
             for (uint32_t b = 0u; b < 5u; b++) {
                 MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
@@ -3696,11 +3846,19 @@ uint64_t FLETCH_MTL_FN(shader3d_create)(uint64_t handle, const uint8_t *msl_src,
                 pm[b] = [ctx->device newRenderPipelineStateWithDescriptor:d error:&err];
                 d.vertexFunction = vsi;
                 pim[b] = [ctx->device newRenderPipelineStateWithDescriptor:d error:&err];
+                if (vsSkinI != nil) {
+                    d.vertexFunction = vsSkinI;
+                    psim[b] = [ctx->device newRenderPipelineStateWithDescriptor:d error:&err];
+                }
                 d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
                 d.vertexFunction = vs;
                 pmh[b] = [ctx->device newRenderPipelineStateWithDescriptor:d error:&err];
                 d.vertexFunction = vsi;
                 pimh[b] = [ctx->device newRenderPipelineStateWithDescriptor:d error:&err];
+                if (vsSkinI != nil) {
+                    d.vertexFunction = vsSkinI;
+                    psimh[b] = [ctx->device newRenderPipelineStateWithDescriptor:d error:&err];
+                }
             }
         }
         uint32_t slot = 0u, gen = 1u;
@@ -3717,15 +3875,19 @@ uint64_t FLETCH_MTL_FN(shader3d_create)(uint64_t handle, const uint8_t *msl_src,
                     for (int f = 0; f < 3; f++) for (int b = 0; b < 5; b++) {
                         ctx->shader3dSlots[i].pso[f][b] = nil;
                         ctx->shader3dSlots[i].psoInst[f][b] = nil;
+                        ctx->shader3dSlots[i].psoSkinInst[f][b] = nil;
                     }
                     for (int b = 0; b < 5; b++) {
                         ctx->shader3dSlots[i].psoMsaa[b] = nil;
                         ctx->shader3dSlots[i].psoInstMsaa[b] = nil;
+                        ctx->shader3dSlots[i].psoSkinInstMsaa[b] = nil;
                         ctx->shader3dSlots[i].psoMsaaHdr[b] = nil;
                         ctx->shader3dSlots[i].psoInstMsaaHdr[b] = nil;
+                        ctx->shader3dSlots[i].psoSkinInstMsaaHdr[b] = nil;
                     }
                     ctx->shader3dSlots[i].psoShadow = nil;
                     ctx->shader3dSlots[i].psoShadowInst = nil;
+                    ctx->shader3dSlots[i].psoShadowSkinInst = nil;
                 }
                 free(ctx->shader3dSlots);
                 ctx->shader3dSlots = next;
@@ -3737,15 +3899,19 @@ uint64_t FLETCH_MTL_FN(shader3d_create)(uint64_t handle, const uint8_t *msl_src,
         for (int f = 0; f < 3; f++) for (int b = 0; b < 5; b++) {
             ctx->shader3dSlots[slot].pso[f][b] = psos[f][b];
             ctx->shader3dSlots[slot].psoInst[f][b] = psoInsts[f][b];
+            ctx->shader3dSlots[slot].psoSkinInst[f][b] = psoSkinInsts[f][b];
         }
         for (int b = 0; b < 5; b++) {
             ctx->shader3dSlots[slot].psoMsaa[b] = pm[b];
             ctx->shader3dSlots[slot].psoInstMsaa[b] = pim[b];
+            ctx->shader3dSlots[slot].psoSkinInstMsaa[b] = psim[b];
             ctx->shader3dSlots[slot].psoMsaaHdr[b] = pmh[b];
             ctx->shader3dSlots[slot].psoInstMsaaHdr[b] = pimh[b];
+            ctx->shader3dSlots[slot].psoSkinInstMsaaHdr[b] = psimh[b];
         }
         ctx->shader3dSlots[slot].psoShadow = psoSh;
         ctx->shader3dSlots[slot].psoShadowInst = psoShI;
+        ctx->shader3dSlots[slot].psoShadowSkinInst = psoShSkinI;
         ctx->shader3dSlots[slot].gen = gen;
         ctx->shader3dSlots[slot].alive = 1u;
         ctx->shader3dSlots[slot].usesTangent = [src containsString:@"_tangs [[buffer(4)]]"] ? 1u : 0u;
@@ -3761,10 +3927,11 @@ int32_t FLETCH_MTL_FN(shader3d_destroy)(uint64_t handle, uint32_t slot, uint32_t
         FletchShader3DSlot *cs = &ctx->shader3dSlots[slot];
         if (!cs->alive || cs->gen != gen) return 0;
         sync_gpu_before_tex_mutate(ctx);
-        for (int f = 0; f < 3; f++) for (int b = 0; b < 5; b++) { cs->pso[f][b] = nil; cs->psoInst[f][b] = nil; }
-        for (int b = 0; b < 5; b++) { cs->psoMsaa[b] = nil; cs->psoInstMsaa[b] = nil; cs->psoMsaaHdr[b] = nil; cs->psoInstMsaaHdr[b] = nil; }
+        for (int f = 0; f < 3; f++) for (int b = 0; b < 5; b++) { cs->pso[f][b] = nil; cs->psoInst[f][b] = nil; cs->psoSkinInst[f][b] = nil; }
+        for (int b = 0; b < 5; b++) { cs->psoMsaa[b] = nil; cs->psoInstMsaa[b] = nil; cs->psoSkinInstMsaa[b] = nil; cs->psoMsaaHdr[b] = nil; cs->psoInstMsaaHdr[b] = nil; cs->psoSkinInstMsaaHdr[b] = nil; }
         cs->psoShadow = nil;
         cs->psoShadowInst = nil;
+        cs->psoShadowSkinInst = nil;
         cs->alive = 0u;
         cs->gen = (cs->gen == UINT32_MAX) ? 1u : (cs->gen + 1u);
         if (ctx->customShader3dActive && ctx->customShader3dSlot == slot && ctx->customShader3dGen == gen) {
@@ -4009,6 +4176,30 @@ static id<MTLBuffer> resolve_tang_buf_for_draw(
     return ensure_fallback_tang_buf(ctx, vert_count);
 }
 
+static id<MTLBuffer> resolve_skin_bone_buf_for_draw(
+    FLETCH_MTL_CTX *ctx,
+    uint32_t ringSlot,
+    size_t *outOff
+) {
+    *outOff = 0u;
+    size_t start = (ctx->skinBoneOff[ringSlot] + 255u) & ~(size_t)255u;
+    size_t need = 4096u;
+    if (ctx->skinBoneBuf[ringSlot] == nil || start + need > ctx->skinBoneCap[ringSlot]) {
+        size_t newCap = ctx->skinBoneCap[ringSlot] == 0u ? 65536u : ctx->skinBoneCap[ringSlot] * 2u;
+        if (newCap < need) newCap = need;
+        id<MTLBuffer> nb = [ctx->device newBufferWithLength:newCap options:MTLResourceStorageModeShared];
+        if (nb == nil) return nil;
+        ctx->skinBoneBuf[ringSlot] = nb;
+        ctx->skinBoneCap[ringSlot] = newCap;
+        ctx->skinBoneOff[ringSlot] = 0u;
+        start = 0u;
+    }
+    memcpy((uint8_t *)ctx->skinBoneBuf[ringSlot].contents + start, ctx->pendingSkinBones, need);
+    ctx->skinBoneOff[ringSlot] = start + need;
+    *outOff = start;
+    return ctx->skinBoneBuf[ringSlot];
+}
+
 static int32_t submit_batch_3d_impl(
     uint64_t handle,
     const FletchVertex3D *verts,
@@ -4023,23 +4214,28 @@ static int32_t submit_batch_3d_impl(
     id<MTLBuffer> staticVbuf,
     id<MTLBuffer> staticIbuf,
     id<MTLBuffer> staticTbuf,
-    uint32_t staticTangCount
+    uint32_t staticTangCount,
+    id<MTLBuffer> staticSbuf,
+    uint32_t staticSkinCount
 ) {
     if (handle == 0u) return 0;
     if (!FLETCH_MTL_FN(flush_2d)(handle)) {
+        FLETCH_MTL_CTX *ctx_fail = (__bridge FLETCH_MTL_CTX *)(void *)(uintptr_t)handle;
+        ctx_fail->pendingSkinCount = 0u;
         FLETCH_MTL_FN(clear_2d)(handle);
         return 0;
     }
     FLETCH_MTL_CTX *ctx_clr = (__bridge FLETCH_MTL_CTX *)(void *)(uintptr_t)handle;
-    if (vert_count == 0u || index_count == 0u || cmd_count == 0u) { ctx_clr->pendingTangCount = 0u; return 1; }
-    if (instances != NULL && instance_count == 0u) { ctx_clr->pendingTangCount = 0u; return 1; }
+    if (vert_count == 0u || index_count == 0u || cmd_count == 0u) { ctx_clr->pendingTangCount = 0u; ctx_clr->pendingSkinCount = 0u; return 1; }
+    if (instances != NULL && instance_count == 0u) { ctx_clr->pendingTangCount = 0u; ctx_clr->pendingSkinCount = 0u; return 1; }
     int useStatic = (staticVbuf != nil && staticIbuf != nil);
-    if ((!useStatic && (verts == NULL || indices == NULL)) || cmds == NULL || uniforms == NULL) return 0;
+    if ((!useStatic && (verts == NULL || indices == NULL)) || cmds == NULL || uniforms == NULL) { ctx_clr->pendingSkinCount = 0u; return 0; }
     @autoreleasepool {
         FLETCH_MTL_CTX *ctx = (__bridge FLETCH_MTL_CTX *)(void *)(uintptr_t)handle;
         uint32_t slot = ctx->ringIndex;
         if ((!useStatic && (vert_count > SIZE_MAX / sizeof(FletchVertex3D) || index_count > SIZE_MAX / sizeof(uint32_t))) ||
             (instances != NULL && instance_count > SIZE_MAX / sizeof(FletchInstance3D))) {
+            ctx->pendingSkinCount = 0u;
             return 0;
         }
         id<MTLBuffer> vbuf = staticVbuf;
@@ -4049,8 +4245,8 @@ static int32_t submit_batch_3d_impl(
         if (!useStatic) {
             size_t vbytes = vert_count * sizeof(FletchVertex3D);
             size_t ibytes = index_count * sizeof(uint32_t);
-            if (!ensure_ring_space(ctx->device, &ctx->vbuf3d[slot], NULL, &ctx->vbuf3dCap[slot], &ctx->vbuf3dOff[slot], vbytes, &voff, ctx)) return 0;
-            if (!ensure_ring_space(ctx->device, &ctx->ibuf3d[slot], NULL, &ctx->ibuf3dCap[slot], &ctx->ibuf3dOff[slot], ibytes, &ioff, ctx)) return 0;
+            if (!ensure_ring_space(ctx->device, &ctx->vbuf3d[slot], NULL, &ctx->vbuf3dCap[slot], &ctx->vbuf3dOff[slot], vbytes, &voff, ctx)) { ctx->pendingSkinCount = 0u; return 0; }
+            if (!ensure_ring_space(ctx->device, &ctx->ibuf3d[slot], NULL, &ctx->ibuf3dCap[slot], &ctx->ibuf3dOff[slot], ibytes, &ioff, ctx)) { ctx->pendingSkinCount = 0u; return 0; }
             memcpy((uint8_t *)ctx->vbuf3d[slot].contents + voff, verts, vbytes);
             memcpy((uint8_t *)ctx->ibuf3d[slot].contents + ioff, indices, ibytes);
             vbuf = ctx->vbuf3d[slot];
@@ -4061,12 +4257,12 @@ static int32_t submit_batch_3d_impl(
         size_t instOff = 0u;
         if (instances != NULL) {
             size_t instBytes = instance_count * sizeof(FletchInstance3D);
-            if (!ensure_ring_space(ctx->device, &ctx->instBuf[slot], NULL, &ctx->instBufCap[slot], &ctx->instBufOff[slot], instBytes, &instOff, ctx)) { ctx->pendingTangCount = 0u; return 0; }
+            if (!ensure_ring_space(ctx->device, &ctx->instBuf[slot], NULL, &ctx->instBufCap[slot], &ctx->instBufOff[slot], instBytes, &instOff, ctx)) { ctx->pendingTangCount = 0u; ctx->pendingSkinCount = 0u; return 0; }
             memcpy((uint8_t *)ctx->instBuf[slot].contents + instOff, instances, instBytes);
             instBuf = ctx->instBuf[slot];
         }
 
-        // Pre-resolve dynamic tangent buffer BEFORE acquire_render_encoder so any ring growth never ends an active encoder (A1-P0-3).
+        // Pre-resolve dynamic tangent and skin bone buffers BEFORE acquire_render_encoder so any ring growth never ends an active encoder (A1-P0-3).
         BOOL wantsTang = NO;
         if (ctx->customShader3dActive && (size_t)ctx->customShader3dSlot < ctx->shader3dLen &&
             ctx->shader3dSlots[ctx->customShader3dSlot].alive &&
@@ -4081,6 +4277,16 @@ static int32_t submit_batch_3d_impl(
         }
         ctx->pendingTangCount = 0u;
 
+        BOOL useSkin = (ctx->pendingSkinCount > 0u && useStatic && instances != NULL &&
+                        staticSbuf != nil && (size_t)staticSkinCount >= vert_count);
+        id<MTLBuffer> preBoneBuf = nil;
+        size_t preBoneOff = 0u;
+        if (useSkin) {
+            preBoneBuf = resolve_skin_bone_buf_for_draw(ctx, slot, &preBoneOff);
+            if (preBoneBuf == nil) useSkin = NO;
+        }
+        ctx->pendingSkinCount = 0u;
+
         if (ctx->shadowActive && ctx->shadowTex != nil) {
             id<MTLRenderCommandEncoder> enc = acquire_render_encoder(ctx, nil, ctx->shadowTex, YES, NULL);
             if (enc == nil) return 0;
@@ -4091,7 +4297,8 @@ static int32_t submit_batch_3d_impl(
             const FletchEnvShadowUniforms *senv = (ctx->shadowCsm && ctx->shadowCascade) ? &ctx->shadowVp1 : &ctx->env3d;
             if (useC3dSh) {
                 FletchShader3DSlot *cs = &ctx->shader3dSlots[ctx->customShader3dSlot];
-                id<MTLRenderPipelineState> shPso = (instances != NULL && cs->psoShadowInst != nil) ? cs->psoShadowInst : cs->psoShadow;
+                BOOL bindSkinSh = (useSkin && cs->psoShadowSkinInst != nil);
+                id<MTLRenderPipelineState> shPso = bindSkinSh ? cs->psoShadowSkinInst : ((instances != NULL && cs->psoShadowInst != nil) ? cs->psoShadowInst : cs->psoShadow);
                 [enc setRenderPipelineState:shPso];
                 [enc setDepthStencilState:ctx->depthState3d];
                 [enc setCullMode:MTLCullModeNone];
@@ -4114,6 +4321,10 @@ static int32_t submit_batch_3d_impl(
                     if (preTangBuf == nil) return 0;
                     [enc setVertexBuffer:preTangBuf offset:preTangOff atIndex:4];
                 }
+                if (bindSkinSh) {
+                    [enc setVertexBuffer:staticSbuf offset:0u atIndex:5];
+                    [enc setVertexBuffer:preBoneBuf offset:preBoneOff atIndex:6];
+                }
                 for (uint32_t ai = 0u; ai < 8u; ai++) {
                     id<MTLSamplerState> as = ctx->samplers[0];
                     id<MTLTexture> at = lookup_texture_and_sampler(ctx, ctx->customAuxSlot[ai], ctx->customAuxGen[ai], &as);
@@ -4124,7 +4335,7 @@ static int32_t submit_batch_3d_impl(
                     [enc setVertexSamplerState:as atIndex:ai];
                 }
             } else {
-                [enc setRenderPipelineState:(instances != NULL ? ctx->pipelineShadowInst : ctx->pipelineShadow)];
+                [enc setRenderPipelineState:(useSkin ? ctx->pipelineShadowSkinInst : (instances != NULL ? ctx->pipelineShadowInst : ctx->pipelineShadow))];
                 [enc setDepthStencilState:ctx->depthState3d];
                 [enc setCullMode:MTLCullModeNone];
                 if (ctx->shadowCsm) {
@@ -4138,6 +4349,10 @@ static int32_t submit_batch_3d_impl(
                 [enc setVertexBytes:senv length:sizeof(FletchEnvShadowUniforms) atIndex:1];
                 if (instBuf != nil) {
                     [enc setVertexBuffer:instBuf offset:instOff atIndex:2];
+                }
+                if (useSkin) {
+                    [enc setVertexBuffer:staticSbuf offset:0u atIndex:5];
+                    [enc setVertexBuffer:preBoneBuf offset:preBoneOff atIndex:6];
                 }
             }
             for (size_t i = 0; i < cmd_count; i++) {
@@ -4169,8 +4384,12 @@ static int32_t submit_batch_3d_impl(
             ctx->shader3dSlots[ctx->customShader3dSlot].alive &&
             ctx->shader3dSlots[ctx->customShader3dSlot].gen == ctx->customShader3dGen) {
             FletchShader3DSlot *cs = &ctx->shader3dSlots[ctx->customShader3dSlot];
+            BOOL bindSkinCustom = (useSkin && cs->psoSkinInst[fi][bi] != nil);
             id<MTLRenderPipelineState> cpso = nil;
-            if (instances != NULL) {
+            if (bindSkinCustom) {
+                id<MTLRenderPipelineState> pm = useHdr ? cs->psoSkinInstMsaaHdr[bi] : cs->psoSkinInstMsaa[bi];
+                cpso = (msaa > 1u && pm != nil) ? pm : cs->psoSkinInst[fi][bi];
+            } else if (instances != NULL) {
                 id<MTLRenderPipelineState> pm = useHdr ? cs->psoInstMsaaHdr[bi] : cs->psoInstMsaa[bi];
                 cpso = (msaa > 1u && pm != nil) ? pm : cs->psoInst[fi][bi];
             } else {
@@ -4191,6 +4410,10 @@ static int32_t submit_batch_3d_impl(
                 if (cs->usesTangent) {
                     if (preTangBuf == nil) return 0;
                     [enc setVertexBuffer:preTangBuf offset:preTangOff atIndex:4];
+                }
+                if (bindSkinCustom) {
+                    [enc setVertexBuffer:staticSbuf offset:0u atIndex:5];
+                    [enc setVertexBuffer:preBoneBuf offset:preBoneOff atIndex:6];
                 }
                 [enc setFragmentBytes:&sc length:sizeof(FletchShader3DScene) atIndex:0];
                 [enc setFragmentBytes:ctx->customParams3d length:1024 atIndex:1];
@@ -4257,7 +4480,10 @@ static int32_t submit_batch_3d_impl(
             return 1;
         }
         id<MTLRenderPipelineState> pso = nil;
-        if (instances != NULL) {
+        if (useSkin) {
+            id<MTLRenderPipelineState> pm = useHdr ? ctx->pipeline3dSkinInstMsaaHdr[bi] : ctx->pipeline3dSkinInstMsaa[bi];
+            pso = (msaa > 1u && pm != nil) ? pm : ctx->pipeline3dSkinInst[fi][bi];
+        } else if (instances != NULL) {
             id<MTLRenderPipelineState> pm = useHdr ? ctx->pipeline3dInstMsaaHdr[bi] : ctx->pipeline3dInstMsaa[bi];
             pso = (msaa > 1u && pm != nil) ? pm : ctx->pipeline3dInst[fi][bi];
         } else {
@@ -4278,6 +4504,10 @@ static int32_t submit_batch_3d_impl(
             }
             [enc setVertexBytes:&ctx->env3d length:sizeof(FletchEnvShadowUniforms) atIndex:3];
             [enc setVertexBytes:&ctx->ext3d length:sizeof(FletchExt3DUniforms) atIndex:4];
+            if (useSkin) {
+                [enc setVertexBuffer:staticSbuf offset:0u atIndex:5];
+                [enc setVertexBuffer:preBoneBuf offset:preBoneOff atIndex:6];
+            }
             id<MTLTexture> shTex = (!ctx->shadowActive && ctx->env3d.shadow_params[0] > 0.5f && ctx->shadowTex != nil) ? ctx->shadowTex : ctx->dummyShadowTex;
             int pbrFlags = (int)(uniforms->camera_pos[3] + 0.5f);
             id<MTLTexture> nmTex = ctx->whiteTex;
@@ -4359,7 +4589,7 @@ int32_t FLETCH_MTL_FN(submit_batch_3d)(
     size_t cmd_count,
     const FletchUniforms3D *uniforms
 ) {
-    return submit_batch_3d_impl(handle, verts, vert_count, indices, index_count, cmds, cmd_count, NULL, 0u, uniforms, nil, nil, nil, 0u);
+    return submit_batch_3d_impl(handle, verts, vert_count, indices, index_count, cmds, cmd_count, NULL, 0u, uniforms, nil, nil, nil, 0u, nil, 0u);
 }
 
 int32_t FLETCH_MTL_FN(submit_batch_3d_inst)(
@@ -4377,7 +4607,7 @@ int32_t FLETCH_MTL_FN(submit_batch_3d_inst)(
     if (handle == 0u) return 0;
     if (instance_count == 0u) return 1;
     if (instances == NULL) return 0;
-    return submit_batch_3d_impl(handle, verts, vert_count, indices, index_count, cmds, cmd_count, instances, instance_count, uniforms, nil, nil, nil, 0u);
+    return submit_batch_3d_impl(handle, verts, vert_count, indices, index_count, cmds, cmd_count, instances, instance_count, uniforms, nil, nil, nil, 0u, nil, 0u);
 }
 
 uint64_t FLETCH_MTL_FN(mesh_create)(
@@ -4446,6 +4676,7 @@ uint64_t FLETCH_MTL_FN(mesh_create)(
         s->vbuf = vb;
         s->ibuf = ib;
         s->tbuf = nil;
+        s->sbuf = nil;
         for (int r = 0; r < FLETCH_RING_SLOTS; r++) {
             s->vbufRing[r] = nil;
             s->ibufRing[r] = nil;
@@ -4457,6 +4688,7 @@ uint64_t FLETCH_MTL_FN(mesh_create)(
         s->vertCount = (uint32_t)vert_count;
         s->indexCount = (uint32_t)index_count;
         s->tangCount = 0u;
+        s->skinCount = 0u;
         s->alive = 1u;
         return (uint64_t)slot | ((uint64_t)s->gen << 32u);
     }
@@ -4530,6 +4762,10 @@ int32_t FLETCH_MTL_FN(mesh_update)(
         s->activeRing = chosen;
         s->vbuf = s->vbufRing[chosen];
         s->ibuf = s->ibufRing[chosen];
+        if (s->vertCount != (uint32_t)vert_count) {
+            s->sbuf = nil;
+            s->skinCount = 0u;
+        }
         s->tbuf = nil;
         s->tangCount = 0u;
         s->vertCount = (uint32_t)vert_count;
@@ -4549,6 +4785,7 @@ int32_t FLETCH_MTL_FN(mesh_destroy)(uint64_t handle, uint32_t slot, uint32_t gen
         s->vbuf = nil;
         s->ibuf = nil;
         s->tbuf = nil;
+        s->sbuf = nil;
         for (int r = 0; r < FLETCH_RING_SLOTS; r++) {
             s->vbufRing[r] = nil;
             s->ibufRing[r] = nil;
@@ -4558,6 +4795,7 @@ int32_t FLETCH_MTL_FN(mesh_destroy)(uint64_t handle, uint32_t slot, uint32_t gen
         s->vertCount = 0u;
         s->indexCount = 0u;
         s->tangCount = 0u;
+        s->skinCount = 0u;
         s->alive = 0u;
         s->gen = (s->gen == 0xFFFFFFFFu) ? 1u : (s->gen + 1u);
         if (ctx->meshFreeLen == ctx->meshFreeCap) {
@@ -4624,6 +4862,88 @@ int32_t FLETCH_MTL_FN(mesh_set_tangents)(uint64_t handle, uint32_t slot, uint32_
     }
 }
 
+void FLETCH_MTL_FN(set_pending_skin_palette)(uint64_t handle, const float *bones, size_t float_count) {
+    if (handle == 0u) return;
+    FLETCH_MTL_CTX *ctx = (__bridge FLETCH_MTL_CTX *)(void *)(uintptr_t)handle;
+    if (bones == NULL || float_count < 16u) {
+        ctx->pendingSkinCount = 0u;
+        return;
+    }
+    size_t active = float_count / 16u;
+    if (active > 64u) active = 64u;
+    for (size_t i = 0u; i < 64u; i++) {
+        float *dst = &ctx->pendingSkinBones[i * 16u];
+        int finite = (i < active);
+        if (finite) {
+            const float *src = &bones[i * 16u];
+            for (int k = 0; k < 16; k++) {
+                if (!isfinite(src[k])) { finite = 0; break; }
+            }
+            if (finite) {
+                memcpy(dst, src, 16u * sizeof(float));
+                continue;
+            }
+        }
+        memset(dst, 0, 16u * sizeof(float));
+        dst[0] = 1.0f; dst[5] = 1.0f; dst[10] = 1.0f; dst[15] = 1.0f;
+    }
+    ctx->pendingSkinCount = (uint32_t)active;
+}
+
+int32_t FLETCH_MTL_FN(mesh_set_skin)(
+    uint64_t handle,
+    uint32_t slot,
+    uint32_t gen,
+    const uint8_t *joints,
+    size_t joint_count,
+    const float *weights,
+    size_t weight_count
+) {
+    if (handle == 0u || gen == 0u) return 0;
+    @autoreleasepool {
+        FLETCH_MTL_CTX *ctx = (__bridge FLETCH_MTL_CTX *)(void *)(uintptr_t)handle;
+        if (ctx->device == nil || (size_t)slot >= ctx->meshLen) return 0;
+        FletchMeshSlot *s = &ctx->meshSlots[slot];
+        if (!s->alive || s->gen != gen) return 0;
+        if (joints == NULL || joint_count == 0u || weights == NULL || weight_count == 0u) {
+            s->sbuf = nil;
+            s->skinCount = 0u;
+            return 1;
+        }
+        size_t vcount = (size_t)s->vertCount;
+        if (vcount == 0u || vcount > SIZE_MAX / 4u || vcount > SIZE_MAX / sizeof(FletchSkinVert)) return 0;
+        size_t need = vcount * 4u;
+        if (joint_count != need || weight_count != need) return 0;
+        size_t sbytes = vcount * sizeof(FletchSkinVert);
+        FletchSkinVert *tmp = malloc(sbytes);
+        if (tmp == NULL) return 0;
+        for (size_t i = 0u; i < vcount; i++) {
+            size_t b = i * 4u;
+            uint8_t j0 = joints[b] < 64u ? joints[b] : 0u;
+            uint8_t j1 = joints[b + 1u] < 64u ? joints[b + 1u] : 0u;
+            uint8_t j2 = joints[b + 2u] < 64u ? joints[b + 2u] : 0u;
+            uint8_t j3 = joints[b + 3u] < 64u ? joints[b + 3u] : 0u;
+            float w0 = (joints[b] < 64u && isfinite(weights[b]) && weights[b] > 0.0f) ? weights[b] : 0.0f;
+            float w1 = (joints[b + 1u] < 64u && isfinite(weights[b + 1u]) && weights[b + 1u] > 0.0f) ? weights[b + 1u] : 0.0f;
+            float w2 = (joints[b + 2u] < 64u && isfinite(weights[b + 2u]) && weights[b + 2u] > 0.0f) ? weights[b + 2u] : 0.0f;
+            float w3 = (joints[b + 3u] < 64u && isfinite(weights[b + 3u]) && weights[b + 3u] > 0.0f) ? weights[b + 3u] : 0.0f;
+            float wsum = w0 + w1 + w2 + w3;
+            if (isfinite(wsum) && wsum > 1e-6f) {
+                float inv_w = 1.0f / wsum;
+                tmp[i] = (FletchSkinVert){ j0, j1, j2, j3, w0 * inv_w, w1 * inv_w, w2 * inv_w, w3 * inv_w };
+            } else {
+                tmp[i] = (FletchSkinVert){ 0u, 0u, 0u, 0u, 0.0f, 0.0f, 0.0f, 0.0f };
+            }
+        }
+        id<MTLBuffer> sb = [ctx->device newBufferWithBytes:tmp length:sbytes options:MTLResourceStorageModeShared];
+        free(tmp);
+        if (sb == nil) return 0;
+        s->sbuf = sb;
+        s->skinCount = (uint32_t)vcount;
+        return 1;
+    }
+}
+
 int32_t FLETCH_MTL_FN(submit_mesh_3d)(
     uint64_t handle,
     uint32_t mesh_slot,
@@ -4634,31 +4954,49 @@ int32_t FLETCH_MTL_FN(submit_mesh_3d)(
     size_t instance_count,
     const FletchUniforms3D *uniforms
 ) {
-    if (handle == 0u || uniforms == NULL) return 0;
-    if (instance_count == 0u) return 1;
-    if (instances == NULL) return 0;
+    if (handle == 0u || uniforms == NULL) {
+        if (handle != 0u) {
+            FLETCH_MTL_CTX *ctx_c = (__bridge FLETCH_MTL_CTX *)(void *)(uintptr_t)handle;
+            ctx_c->pendingSkinCount = 0u;
+        }
+        return 0;
+    }
+    if (instance_count == 0u) {
+        FLETCH_MTL_CTX *ctx_c = (__bridge FLETCH_MTL_CTX *)(void *)(uintptr_t)handle;
+        ctx_c->pendingSkinCount = 0u;
+        return 1;
+    }
+    if (instances == NULL) {
+        FLETCH_MTL_CTX *ctx_c = (__bridge FLETCH_MTL_CTX *)(void *)(uintptr_t)handle;
+        ctx_c->pendingSkinCount = 0u;
+        return 0;
+    }
     id<MTLBuffer> vbuf = nil;
     id<MTLBuffer> ibuf = nil;
     id<MTLBuffer> tbuf = nil;
+    id<MTLBuffer> sbuf = nil;
     uint32_t vcount = 0u;
     uint32_t icount = 0u;
     uint32_t tcount = 0u;
+    uint32_t scount = 0u;
     @autoreleasepool {
         FLETCH_MTL_CTX *ctx = (__bridge FLETCH_MTL_CTX *)(void *)(uintptr_t)handle;
         if (!ctx) return 0;
-        if (mesh_gen == 0u || (size_t)mesh_slot >= ctx->meshLen) return 1;
+        if (mesh_gen == 0u || (size_t)mesh_slot >= ctx->meshLen) { ctx->pendingSkinCount = 0u; return 1; }
         FletchMeshSlot *s = &ctx->meshSlots[mesh_slot];
-        if (!s->alive || s->gen != mesh_gen || s->vbuf == nil || s->ibuf == nil) return 1;
+        if (!s->alive || s->gen != mesh_gen || s->vbuf == nil || s->ibuf == nil) { ctx->pendingSkinCount = 0u; return 1; }
         vbuf = s->vbuf;
         ibuf = s->ibuf;
         tbuf = s->tbuf;
+        sbuf = s->sbuf;
         vcount = s->vertCount;
         icount = s->indexCount;
         tcount = s->tangCount;
+        scount = s->skinCount;
         s->ringDrawnSeq[s->activeRing] = ctx->frameSeq;
     }
     FletchDrawCmd cmd = { 0u, icount, tex_slot, tex_gen };
-    return submit_batch_3d_impl(handle, NULL, vcount, NULL, icount, &cmd, 1u, instances, instance_count, uniforms, vbuf, ibuf, tbuf, tcount);
+    return submit_batch_3d_impl(handle, NULL, vcount, NULL, icount, &cmd, 1u, instances, instance_count, uniforms, vbuf, ibuf, tbuf, tcount, sbuf, scount);
 }
 
 int32_t FLETCH_MTL_FN(end_frame)(uint64_t handle) {

@@ -1965,3 +1965,142 @@ test "M93 Shader3D sample_env_map and slope-scaled shadow bias across 5 GPU emit
     let c_fallback = s3d.eval_fragment_ex_full_tang_env(sid, math.Vec3.ZERO, math.Vec3.Y, math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32), math.Vec2.ZERO, (1.0f32, 1.0f32, 1.0f32, 1.0f32), scene, fletch_core.TextureId.NONE, tmap, 1.0f32, math.Vec2.ZERO, sky, false, fletch_core.TextureId.NONE, Fog3D.off(), Material3DExt.default(), ExtraLights3D.empty(), math.Vec4.ZERO, math.Vec4.ZERO, dd)
     assert c_fallback.0 > 0.9f32 && c_fallback.1 < 0.05f32
 }
+
+@budget(max_heap_allocs: 0)
+priv fn b14_pack_weights_zero_alloc(skin: view SkinWeights, mut out_j: [u8], mut out_w: [f32]) -> u64 {
+    pack_skin_weights_into(skin, mut out_j, mut out_w)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn b14_pack_palette_zero_alloc(mats: [math.Mat4], mut out_f: [f32]) -> u32 {
+    pack_skin_palette_into(mats, mut out_f)
+}
+
+test "M94 pack_skin_weights_into and pack_skin_palette_into sanitize, normalize, and zero-alloc" {
+    let nan = 0.0f32 / 0.0f32
+    let inf = 1.0f32 / 0.0f32
+    let skin = SkinWeights {
+        joints: [
+            [1u16, 2u16, 63u16, 0u16],
+            [64u16, 3u16, 4u16, 5u16],
+            [0u16, 1u16, 2u16, 3u16],
+        ],
+        weights: [
+            [2.0f32, 2.0f32, 4.0f32, 0.0f32],
+            [1.0f32, nan, -2.0f32, 3.0f32],
+            [0.0f32, inf, -1.0f32, 0.0f32],
+        ],
+    }
+    let oj: [u8; 12] = [0u8; 12]
+    let ow: [f32; 12] = [0.0f32; 12]
+    assert b14_pack_weights_zero_alloc(skin, mut oj, mut ow) == 3u64
+    assert oj[0u64] == 1u8 && oj[1u64] == 2u8 && oj[2u64] == 63u8 && oj[3u64] == 0u8
+    assert std.f32.abs(ow[0u64] - 0.25f32) < 1e-5f32 && std.f32.abs(ow[1u64] - 0.25f32) < 1e-5f32 && std.f32.abs(ow[2u64] - 0.5f32) < 1e-5f32 && ow[3u64] == 0.0f32
+    // Vertex 1: joint 64, NaN, and negative zeroed; only joint 5 survives -> normalized to 1.0.
+    assert oj[4u64] == 0u8 && oj[5u64] == 0u8 && oj[6u64] == 0u8 && oj[7u64] == 5u8
+    assert ow[4u64] == 0.0f32 && ow[5u64] == 0.0f32 && ow[6u64] == 0.0f32 && std.f32.abs(ow[7u64] - 1.0f32) < 1e-5f32
+    // Vertex 2: all invalid/zero -> cleared to zeros.
+    assert oj[8u64] == 0u8 && ow[8u64] == 0.0f32 && ow[9u64] == 0.0f32 && ow[10u64] == 0.0f32 && ow[11u64] == 0.0f32
+    // Truncated output buffer clamps cleanly.
+    let sj: [u8; 4] = [0u8; 4]
+    let sw: [f32; 4] = [0.0f32; 4]
+    assert pack_skin_weights_into(skin, mut sj, mut sw) == 1u64
+
+    // Palette packing: partial fill sets identity tail, non-finite matrix becomes identity, >64 clamps to 64.
+    let mats: Vec<math.Mat4> = [
+        math.Mat4.from_translation(math.Vec3.new(3.0f32, -2.0f32, 5.0f32)),
+        math.Mat4.from_translation(math.Vec3.new(nan, 0.0f32, 0.0f32)),
+    ]
+    let pal: [f32; 1024] = [0.0f32; 1024]
+    assert b14_pack_palette_zero_alloc(mats, mut pal) == 2u32
+    assert std.f32.abs(pal[12u64] - 3.0f32) < 1e-5f32 && std.f32.abs(pal[13u64] + 2.0f32) < 1e-5f32 && std.f32.abs(pal[14u64] - 5.0f32) < 1e-5f32
+    assert pal[16u64] == 1.0f32 && pal[21u64] == 1.0f32 && pal[26u64] == 1.0f32 && pal[31u64] == 1.0f32 && pal[28u64] == 0.0f32
+    assert pal[63u64 * 16u64] == 1.0f32 && pal[63u64 * 16u64 + 15u64] == 1.0f32
+    let big: Vec<math.Mat4> = Vec.filled(70u64, math.Mat4.IDENTITY)
+    assert pack_skin_palette_into(big, mut pal) == 64u32
+}
+
+test "M94 skin_packed_mesh_into parity, cofactor normals, mirror handedness, and set_skin normalization" {
+    let base_m = Mesh3D {
+        vertices: [
+            Vertex3D.new(math.Vec3.new(1.0f32, 2.0f32, 0.5f32), math.Vec3.new(0.6f32, 0.8f32, 0.0f32), math.Vec2.ZERO, fletch_core.WHITE),
+            Vertex3D.new(math.Vec3.new(0.0f32, 1.0f32, 0.0f32), math.Vec3.new(0.0f32, 1.0f32, 0.0f32), math.Vec2.ZERO, fletch_core.WHITE),
+        ],
+        indices: [0u32, 1u32, 0u32],
+        tangents: [
+            math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32),
+            math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32),
+        ],
+    }
+    let skin = SkinWeights {
+        joints: [[0u16, 1u16, 0u16, 0u16], [1u16, 0u16, 0u16, 0u16]],
+        weights: [[0.5f32, 0.5f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32, 0.0f32]],
+    }
+    let rot_tr = math.Mat4.from_scale_rotation_translation(
+        math.Vec3.new(1.0f32, 1.0f32, 1.0f32),
+        math.Quat.from_rotation_z(0.75f32).normalize_or_identity(),
+        math.Vec3.new(2.0f32, -1.0f32, 0.5f32),
+    )
+    let skin_mats: Vec<math.Mat4> = [math.Mat4.IDENTITY, rot_tr]
+    let oj: [u8; 8] = [0u8; 8]
+    let ow: [f32; 8] = [0.0f32; 8]
+    let pal: [f32; 1024] = [0.0f32; 1024]
+    let _ = pack_skin_weights_into(skin, mut oj, mut ow)
+    let _ = pack_skin_palette_into(skin_mats, mut pal)
+    let dst_ref: Vec<Vertex3D> = Vec.filled(2u64, base_m.vertices[0u64])
+    let dst_pk: Vec<Vertex3D> = Vec.filled(2u64, base_m.vertices[0u64])
+    let dst_tg: Vec<math.Vec4> = Vec.filled(2u64, math.Vec4.ZERO)
+    skin_mesh_into(base_m, skin, skin_mats, mut dst_ref)
+    skin_packed_mesh_into(base_m.vertices, base_m.tangents, oj, ow, pal, mut dst_pk, mut dst_tg)
+    for i in 0..2u64 {
+        assert dst_pk[i].pos.distance(dst_ref[i].pos) < 1e-4f32
+        assert dst_pk[i].normal.distance(dst_ref[i].normal) < 1e-4f32
+    }
+    // Non-uniform scale + negative-det mirror reflection flips normal via cofactor and flips tangent.w.
+    let mirror = math.Mat4.from_scale_rotation_translation(math.Vec3.new(-2.0f32, 1.0f32, 1.0f32), math.Quat.IDENTITY, math.Vec3.ZERO)
+    let mirror_mats: Vec<math.Mat4> = [mirror, mirror]
+    let mpal: [f32; 1024] = [0.0f32; 1024]
+    let _ = pack_skin_palette_into(mirror_mats, mut mpal)
+    skin_packed_mesh_into(base_m.vertices, base_m.tangents, oj, ow, mpal, mut dst_pk, mut dst_tg)
+    assert std.f32.abs(dst_pk[0u64].pos.x + 2.0f32) < 1e-4f32
+    assert dst_pk[0u64].normal.x < 0.0f32 && dst_pk[0u64].normal.y > 0.0f32
+    assert std.f32.abs(dst_tg[0u64].w + 1.0f32) < 1e-4f32
+
+    // GpuMeshSlotMap.set_skin normalizes per-vertex weights, rejects mismatched lengths, and clears on empty.
+    let gmap = GpuMeshSlotMap.new()
+    let gid = gmap.insert(base_m)
+    assert !gmap.set_skin(gid, [0u8, 0u8], [1.0f32, 0.0f32])
+    let raw_j: [u8; 8] = [1u8, 2u8, 99u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let raw_w: [f32; 8] = [2.0f32, 6.0f32, 10.0f32, -1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    assert gmap.set_skin(gid, raw_j, raw_w)
+    assert gmap.slot_has_skin(gid.id.to_u64())
+    assert gmap.slot_skin_joint_u8(gid.id.to_u64(), 2u64) == 0u8
+    assert std.f32.abs(gmap.slot_skin_weight_f32(gid.id.to_u64(), 0u64) - 0.25f32) < 1e-5f32
+    assert std.f32.abs(gmap.slot_skin_weight_f32(gid.id.to_u64(), 1u64) - 0.75f32) < 1e-5f32
+    assert gmap.slot_skin_weight_f32(gid.id.to_u64(), 2u64) == 0.0f32
+    assert gmap.set_skin(gid, [], [])
+    assert !gmap.slot_has_skin(gid.id.to_u64())
+}
+
+test "M94 Shader3D 5-target emitters support GPU skinning with and without tangents" {
+    let s3d = Shader3DSlotMap.new()
+    let src_plain = "fn shade_3d(wpos: vec3f, wnrm: vec3f, uv: vec2f, vcol: vec4f) -> vec4f { return vec4f(vcol.rgb * max(wnrm.y, 0.1) + vec3f(wpos.x * 0.0 + uv.x * 0.0), 1.0); }\n"
+    let src_tang = "fn shade_3d(wpos: vec3f, wnrm: vec3f, uv: vec2f, vcol: vec4f) -> vec4f { let n = tangent_to_world(vec3f(0.0, 0.0, 1.0)); return vec4f(vcol.rgb * abs(n.y) + vec3f(wpos.x * 0.0 + wnrm.y * 0.0 + uv.x * 0.0), 1.0); }\n"
+    let id_p = s3d.load_wgsl("b14_skin_plain", src_plain)?
+    let id_t = s3d.load_wgsl("b14_skin_tang", src_tang)?
+    let .Some(pp) = s3d.slots[id_p.id.to_u64()].prog else { assert false; return }
+    let .Some(pt) = s3d.slots[id_t.id.to_u64()].prog else { assert false; return }
+    for is_t in 0..2u32 {
+        let p = if is_t == 0u32 { pp } else { pt }
+        let msl = emit_msl_3d(p)
+        let g4 = emit_glsl450_3d(p)
+        let hl = emit_hlsl50_3d(p)
+        let wg = emit_wgsl_3d(p)
+        let g3 = emit_glsl300_3d(p)
+        assert str_contains_3d(msl, "f3d_vs_skin_inst") && str_contains_3d(msl, "f3d_vs_shadow_skin_inst") && str_contains_3d(msl, "buffer(5)") && str_contains_3d(msl, "buffer(6)")
+        assert str_contains_3d(g4.1, "FLETCH_SKINNED") && str_contains_3d(g4.1, "binding=15") && str_contains_3d(g4.1, "F3dSkinBones")
+        assert str_contains_3d(hl, "CBSkinBones") && str_contains_3d(hl, "register(b4)") && str_contains_3d(hl, "vs_skin_inst_main") && str_contains_3d(hl, "vs_shadow_skin_inst_main")
+        assert str_contains_3d(wg, "F3dSkinBones") && str_contains_3d(wg, "@group(3) @binding(0)") && str_contains_3d(wg, "vs_c3d_skin_inst") && str_contains_3d(wg, "vs_c3d_shadow_skin_inst")
+        assert str_contains_3d(g3.1, "FLETCH_SKINNED") && str_contains_3d(g3.1, "SkinBones") && str_contains_3d(g3.1, "location=10") && str_contains_3d(g3.1, "location=11")
+    }
+}

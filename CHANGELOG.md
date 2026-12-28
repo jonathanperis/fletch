@@ -2,6 +2,22 @@
 
 All notable changes to **Fletch** are documented in this file.
 
+## [0.1.0-beta.14] - 2026-12-28
+
+Hardware GPU skeletal skinning release clearing Super Mango Whimsy's remaining Round 11 P1 #4 parity ask across all 6 GPU backends (`Metal`, `iOS Metal`, `Vulkan`, `Android Vulkan`, `D3D11`, `WebGPU`/`WebGL2`) and `Headless.Software`, with zero physics/collision API expansion and zero speculative features.
+
+### Added
+- **Hardware GPU skeletal skinning (`MAX_BONES = 64`):** Fixed `20 B/vert` vertex attribute stream (`JOINTS_0: u8x4` + `WEIGHTS_0: f32x4`) paired with a `4 KiB` (`64 * Mat4`) bone-matrix palette across main color/PBR passes, shadow-map passes, and custom tangent-aware `Shader3D` vertex displacement/skinning paths (including instanced draws) on Metal, iOS Metal, Vulkan, Android Vulkan, D3D11, WebGPU, WebGL2, and `Headless.Software`.
+  - Pure-Blood API (`pkg/fletch_3d`): `MAX_BONES`, `pack_skin_weights_into` (`70 proved, 0 checked`), `pack_skin_palette_into` (`40 proved, 0 checked`), `skin_packed_mesh_into` (exact LBS + upper-3×3 cofactor normal/tangent + `det < 0` handedness flip), `GpuMeshSlotMap.set_skin`, `load_mesh_gpu_skinned`, `set_mesh_gpu_skin`, `draw_mesh_gpu_skinned`, and `draw_mesh_gpu_skinned_instanced`.
+  - Identical per-vertex 4-tuple sanitization and normalization (out-of-range joints `>= 64`, negative/NaN/Inf weights zeroed, remaining weights renormalized to `1.0`) across Blood core, Metal/iOS, Vulkan/Android, D3D11, and WebGPU/WebGL2.
+  - All 5 `Shader3D` emitters updated (`emit_msl_3d`: `[[buffer(5)]]`/`[[buffer(6)]]`; `emit_glsl450_3d`: `#ifdef FLETCH_SKINNED` + `set=1,binding=15`; `emit_hlsl50_3d`: `CBSkinBones : register(b4)`; `emit_wgsl_3d`: `@group(3) @binding(0)`; `emit_glsl300_3d`: `#ifdef FLETCH_SKINNED` + `std140` `SkinBones` UBO at slot `2`).
+  - Web bridge (`pkg/fletch_web`): `FrameControl.export_skins_3d` (with `compact_3d` binding remap, `GpuPassCanvasLite` returning `0u32`), `readM15SkinMeshDescs`, `readM15SkinBindings`, `syncSkins3D`, plus `fletch_web_build_skin_frame` verification in `verify.mjs` (`skin=ok`) and `verify_browser.mjs` (`skin-webgpu`, `skin-webgl2`).
+- **Strict `--prove` coverage:** Expanded CI verification from `93/93` to **`95/95` kernels at `0 checked`** across Linux, macOS, and Windows.
+
+### Fixed
+- **Metal `-dealloc` cleanup:** Fixed vertex buffer release loop (`b < 4` -> `b < 5`) and released skinned PSOs/ring buffers on teardown across macOS and iOS Metal cores.
+- **D3D11 custom `Shader3D` teardown:** Released `il_tang` and `il_skin_tang` input layouts in `shader3d_destroy`.
+
 ## [0.1.0-beta.13] - 2026-12-27
 
 Real-game-driven parity release clearing Super Mango Whimsy's Round 11–13 rendering, audio, and texture asks across all 6 GPU backends (`Metal`, `iOS Metal`, `Vulkan`, `Android Vulkan`, `D3D11`, `WebGPU`/`WebGL2`) and `Headless.Software`, with zero physics/collision API expansion and zero speculative features.
