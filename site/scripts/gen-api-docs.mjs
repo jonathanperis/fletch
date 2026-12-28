@@ -124,7 +124,7 @@ function parseManifest(manifestPath) {
   const version = (txt.match(/version:\s*"([^"]+)"/) || [])[1] || '0.0.0';
   const capsMatch = txt.match(/caps:\s*\[([^\]]*)\]/);
   const caps = capsMatch ? capsMatch[1].trim() : '';
-  const allowFfi = /allow_ffi:\s*true/.test(txt) || /ffi\s*\{/.test(txt);
+  const allowFfi = /allow_ffi:\s*true/.test(txt) || /\bffi:\s*Ffi\s*\{/.test(txt);
   const deps = [];
   const depsBlock = (txt.match(/deps:\s*\[([\s\S]*?)\n\s*\]/) || [])[1] || '';
   for (const m of depsBlock.matchAll(/Dep\s*\{\s*name:\s*"([^"]+)"(?:\s*,\s*source:\s*\.([A-Za-z]+))?/g)) {
@@ -242,7 +242,7 @@ for (const pkgName of orderedNames) {
   };
   const manifest = parseManifest(manifestPath);
   const allBlood = fs.readdirSync(pkgDir).filter((f) => f.endsWith('.blood')).sort();
-  const libFiles = allBlood.filter((f) => !f.endsWith('_tests.blood'));
+  const libFiles = allBlood.filter((f) => f !== 'package.blood' && !f.endsWith('_tests.blood'));
   const testFile = allBlood.find((f) => f.endsWith('_tests.blood'));
 
   const usedAnchors = new Set();
