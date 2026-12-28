@@ -567,6 +567,33 @@ priv struct TswLocal {
     val: shader.V
 }
 
+@derive(Copy)
+priv struct TswQuadCtx {
+    uv_x: f32
+    uv_y: f32
+    w: f32
+    h: f32
+    a_u: f32
+    a_v: f32
+    tint_r: f32
+    tint_g: f32
+    tint_b: f32
+    tint_a: f32
+    aux0: f32
+    aux1: f32
+    aux2: f32
+    aux3: f32
+}
+
+priv fn TswQuadCtx.default() -> TswQuadCtx {
+    TswQuadCtx {
+        uv_x: 0.0f32, uv_y: 0.0f32, w: 1.0f32, h: 1.0f32,
+        a_u: 0.0f32, a_v: 0.0f32,
+        tint_r: 1.0f32, tint_g: 1.0f32, tint_b: 1.0f32, tint_a: 1.0f32,
+        aux0: 0.0f32, aux1: 0.0f32, aux2: 0.0f32, aux3: 0.0f32,
+    }
+}
+
 priv struct TswVm {
     steps: u64
     loop_iters: u64
@@ -574,6 +601,7 @@ priv struct TswVm {
     ret_val: shader.V
     locals: Vec<TswLocal>
     const_vals: Vec<shader.V>
+    quad: TswQuadCtx
 }
 
 priv fn TswVm.enter(mut vm: TswVm) -> bool {
@@ -725,7 +753,23 @@ priv fn tsw_eval_builtin(
     shadow_map: [f32],
     shadow_w: u32,
     shadow_h: u32,
+    quad: TswQuadCtx,
 ) -> shader.V {
+    if name == "quad_uv" {
+        return shader.vf(2u8, quad.uv_x, quad.uv_y, 0.0f32, 0.0f32)
+    }
+    if name == "quad_size" {
+        return shader.vf(2u8, quad.w, quad.h, 0.0f32, 0.0f32)
+    }
+    if name == "quad_atlas_uv" {
+        return shader.vf(2u8, quad.a_u, quad.a_v, 0.0f32, 0.0f32)
+    }
+    if name == "quad_tint" {
+        return shader.vf(4u8, quad.tint_r, quad.tint_g, quad.tint_b, quad.tint_a)
+    }
+    if name == "quad_aux" {
+        return shader.vf(4u8, quad.aux0, quad.aux1, quad.aux2, quad.aux3)
+    }
     if name == "sample_tex" {
         let uv = if args.len() > 0u64 { args[0u64] } else { shader.vf(2u8, 0.0f32, 0.0f32, 0.0f32, 0.0f32) }
         let u = tsw_clamp_f(uv.as_f(0u8), 0.0f32, 1.0f32)
@@ -1122,7 +1166,7 @@ priv fn tsw_eval_expr(
                 let _ = vm.locals.try_pop()
             }
         } else {
-            res = tsw_eval_builtin(fname, arg_vals, textures, tex, depth_tex, shadow_map, shadow_w, shadow_h)
+            res = tsw_eval_builtin(fname, arg_vals, textures, tex, depth_tex, shadow_map, shadow_w, shadow_h, vm.quad)
         }
     }
     vm.depth -= 1u64
@@ -1275,8 +1319,7 @@ priv fn tsw_exec_stmt(
     flow
 }
 
-/// Evaluates `prog` across `dst`, returning `true` if the full rect completed within the step budget.
-pub fn eval_textured_wgsl_to_fb_depth_shadow_checked(
+priv fn eval_textured_wgsl_impl(
     prog: TexShaderProg,
     schema: shader.Schema,
     params: [shader.V],
@@ -1287,6 +1330,9 @@ pub fn eval_textured_wgsl_to_fb_depth_shadow_checked(
     shadow_w: u32,
     shadow_h: u32,
     dst: fletch_core.RectF,
+    uv_rect: fletch_core.RectF,
+    tint: [f32; 4],
+    aux: [f32; 4],
     time: f32,
     dpr: f32,
     ptr: math.Vec2,
@@ -1305,6 +1351,7 @@ pub fn eval_textured_wgsl_to_fb_depth_shadow_checked(
         ret_val: shader.vzero(),
         locals: [],
         const_vals,
+        quad: TswQuadCtx.default(),
     }
     for ci in 0..prog.consts.len() {
         let cv = tsw_eval_expr(prog, mut vm, 0u64, prog.consts[ci].expr, frame, schema, params, textures, tex, depth_tex, shadow_map, shadow_w, shadow_h)
@@ -1328,6 +1375,8 @@ pub fn eval_textured_wgsl_to_fb_depth_shadow_checked(
         }
         let py = y.to_f32() + 0.5f32
         let v = py / fh
+        let qv = (py - dst.y) / dst.h
+        let av = uv_rect.y + qv * uv_rect.h
         let x = min_x
         while x < max_x {
             if total_steps >= frame_budget {
@@ -1336,11 +1385,19 @@ pub fn eval_textured_wgsl_to_fb_depth_shadow_checked(
             }
             let px = x.to_f32() + 0.5f32
             let u = px / fw
+            let qu = (px - dst.x) / dst.w
+            let au = uv_rect.x + qu * uv_rect.w
             vm.steps = 0u64
             vm.loop_iters = 0u64
             vm.depth = 0u64
             vm.ret_val = shader.vzero()
             vm.locals.clear()
+            vm.quad = TswQuadCtx {
+                uv_x: qu, uv_y: qv, w: dst.w, h: dst.h,
+                a_u: au, a_v: av,
+                tint_r: tint[0u64], tint_g: tint[1u64], tint_b: tint[2u64], tint_a: tint[3u64],
+                aux0: aux[0u64], aux1: aux[1u64], aux2: aux[2u64], aux3: aux[3u64],
+            }
             vm.locals.push(TswLocal { name: p0_name.clone(), val: shader.vf(2u8, u, v, 0.0f32, 0.0f32) })
             vm.locals.push(TswLocal { name: p1_name.clone(), val: shader.vf(2u8, px, py, 0.0f32, 0.0f32) })
             let _ = tsw_exec_stmt(prog, mut vm, 0u64, entry.body, frame, schema, params, textures, tex, depth_tex, shadow_map, shadow_w, shadow_h)
@@ -1367,6 +1424,54 @@ pub fn eval_textured_wgsl_to_fb_depth_shadow_checked(
         y += 1
     }
     completed
+}
+
+/// Evaluates `prog` across `dst`, returning `true` if the full rect completed within the step budget.
+pub fn eval_textured_wgsl_to_fb_depth_shadow_checked(
+    prog: TexShaderProg,
+    schema: shader.Schema,
+    params: [shader.V],
+    textures: TextureSlotMap,
+    tex: fletch_core.TextureId,
+    depth_tex: fletch_core.TextureId,
+    shadow_map: [f32],
+    shadow_w: u32,
+    shadow_h: u32,
+    dst: fletch_core.RectF,
+    time: f32,
+    dpr: f32,
+    ptr: math.Vec2,
+    seed: f32,
+    mut fb: Framebuffer,
+) -> bool {
+    eval_textured_wgsl_impl(
+        prog, schema, params, textures, tex, depth_tex, shadow_map, shadow_w, shadow_h,
+        dst, fletch_core.RectF.new(0.0f32, 0.0f32, 1.0f32, 1.0f32),
+        [1.0f32, 1.0f32, 1.0f32, 1.0f32], [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        time, dpr, ptr, seed, mut fb,
+    )
+}
+
+/// Evaluates one instanced `ShaderQuad2D` via the CPU reference interpreter (supporting all `quad_*` builtins).
+pub fn eval_shader_quad_wgsl_to_fb(
+    prog: TexShaderProg,
+    schema: shader.Schema,
+    params: [shader.V],
+    textures: TextureSlotMap,
+    tex: fletch_core.TextureId,
+    quad: ShaderQuad2D,
+    time: f32,
+    dpr: f32,
+    ptr: math.Vec2,
+    seed: f32,
+    mut fb: Framebuffer,
+) -> bool {
+    let empty_shadow: [f32] = []
+    eval_textured_wgsl_impl(
+        prog, schema, params, textures, tex, fletch_core.TextureId.NONE, empty_shadow, 0u32, 0u32,
+        quad.pos, quad.uv, quad.color, quad.aux,
+        time, dpr, ptr, seed, mut fb,
+    )
 }
 
 /// Evaluates `prog` across `dst` with color (`sample_tex`), depth (`sample_depth`), and shadow (`sample_shadow`) inputs.
