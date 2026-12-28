@@ -61,6 +61,17 @@ test "abi.C and abi.Metal declarations match fletch_mac.h layouts" {
     assert uni_m.contains("MetalUniforms") && uni_m.contains("16")
     assert v3_m.contains("MetalVertex3D") && v3_m.contains("36")
     assert u3_m.contains("MetalUniforms3D") && u3_m.contains("400")
+    assert std.mem.size_of<MetalVertex2D>() == 20u64
+    assert std.mem.size_of<MetalDrawCmd>() == 16u64
+    assert std.mem.size_of<MetalUniforms>() == 16u64
+    assert std.mem.size_of<MetalVertex3D>() == 36u64
+    assert std.mem.size_of<MetalUniforms3D>() == 400u64
+    assert std.mem.size_of<MetalEnvShadowUniforms>() == 144u64
+    assert std.mem.size_of<MetalExt3DUniforms>() == 944u64
+    assert std.mem.size_of<MetalShader3DScene>() == 480u64
+    assert std.mem.size_of<MetalSkyboxUniforms>() == 128u64
+    assert std.mem.size_of<MetalInstance3D>() == 80u64
+    assert std.mem.size_of<MacEvent>() == 16u64
 }
 
 @target(os: "macos")
@@ -2772,7 +2783,116 @@ test "M94 Metal GPU skeletal skinning, shadow, custom Shader3D, and clear fallba
         assert fletch_3d.unload_mesh_gpu(gm)
         (ir, ip, ic, icl)
     }
+    assert b14_mac_diff_px(img_rest, img_rest) == 0u32
     assert b14_mac_diff_px(img_rest, img_posed) >= 40u32
     assert b14_mac_diff_px(img_rest, img_c3d) >= 40u32
     assert b14_mac_diff_px(img_rest, img_clr) == 0u32
+}
+
+@target(os: "macos")
+test "B16 Metal mesh_create >16 skinned slot growth, skybox shadow guard, non-uniform instance normals, mid-frame clear" {
+    let qm = fletch_3d.Mesh3D {
+        vertices: [
+            fletch_3d.Vertex3D.new(math.Vec3.new(-0.45f32, -0.45f32, 0.0f32), math.Vec3.Z, math.Vec2.new(0.0f32, 0.0f32), fletch_core.Rgba.rgb(240u8, 120u8, 60u8)),
+            fletch_3d.Vertex3D.new(math.Vec3.new(0.45f32, -0.45f32, 0.0f32), math.Vec3.Z, math.Vec2.new(1.0f32, 0.0f32), fletch_core.Rgba.rgb(240u8, 120u8, 60u8)),
+            fletch_3d.Vertex3D.new(math.Vec3.new(0.45f32, 0.45f32, 0.0f32), math.Vec3.Z, math.Vec2.new(1.0f32, 1.0f32), fletch_core.Rgba.rgb(240u8, 120u8, 60u8)),
+            fletch_3d.Vertex3D.new(math.Vec3.new(-0.45f32, 0.45f32, 0.0f32), math.Vec3.Z, math.Vec2.new(0.0f32, 1.0f32), fletch_core.Rgba.rgb(240u8, 120u8, 60u8)),
+        ],
+        indices: [0u32, 1u32, 2u32, 0u32, 2u32, 3u32],
+        tangents: [],
+    }
+    let skin = fletch_3d.SkinWeights {
+        joints: Vec.filled(4u64, [1u16, 0u16, 0u16, 0u16]),
+        weights: Vec.filled(4u64, [1.0f32, 0.0f32, 0.0f32, 0.0f32]),
+    }
+    let rest_mats: Vec<math.Mat4> = [math.Mat4.IDENTITY, math.Mat4.IDENTITY]
+    let pose_mats: Vec<math.Mat4> = [math.Mat4.IDENTITY, math.Mat4.from_translation(math.Vec3.new(1.0f32, 0.0f32, 0.0f32))]
+    let cam = fletch_3d.Camera3D { position: math.Vec3.new(0.0f32, 0.0f32, 3.0f32), target: math.Vec3.ZERO, up: math.Vec3.Y, fovy: 3.2f32, projection: .Orthographic, z_near: 0.1f32, z_far: 10.0f32 }
+    let (img_bind, img_after_grow, img_sh_sky, img_clr_mid) = provide { MacSys, fletch_mac.Offscreen(48u32, 32u32) } {
+        let gm0 = fletch_3d.load_mesh_gpu_skinned(qm, skin)
+        assert fletch_3d.is_mesh_gpu_valid(gm0)
+        // Allocate 20 additional GPU meshes to force meshSlots growth past initial cap (16 -> 32).
+        let extras: Vec<fletch_core.GpuMeshId> = Vec.with_capacity(20u64)
+        for _i in 0..20u64 {
+            let g = fletch_3d.load_mesh_gpu(qm)
+            assert fletch_3d.is_mesh_gpu_valid(g)
+            extras.push(g)
+        }
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.draw_mesh_gpu_skinned(gm0, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE, rest_mats)
+        fletch_3d.end_mode_3d()
+        let ib = fletch_mac.Offscreen.snapshot_image()
+
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.draw_mesh_gpu_skinned(gm0, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE, pose_mats)
+        fletch_3d.end_mode_3d()
+        let ia = fletch_mac.Offscreen.snapshot_image()
+
+        // Built-in skybox inside shadow pass must be ignored cleanly.
+        let sky = fletch_3d.Skybox3D { ibl_strength: 0.3f32, sun_glow: 0.4f32 }
+        let sh_cfg = fletch_3d.ShadowConfig.ortho_for_light(math.Vec3.new(0.0f32, 0.5f32, 1.0f32), math.Vec3.ZERO, 3.0f32, 0.1f32, 10.0f32, 64u32, 0.01f32, 0.5f32)
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_shadow_pass_3d(sh_cfg)
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.draw_skybox_3d(sky)
+        fletch_3d.draw_mesh_gpu(gm0, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE)
+        fletch_3d.end_mode_3d()
+        fletch_3d.end_shadow_pass_3d()
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.draw_mesh_gpu(gm0, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE)
+        fletch_3d.end_mode_3d()
+        let ish = fletch_mac.Offscreen.snapshot_image()
+
+        // Mid-frame clear repeat after draw must succeed cleanly.
+        fletch_2d.clear_background(fletch_core.RED)
+        fletch_2d.draw_rectangle(0, 0, 12, 12, fletch_core.BLUE)
+        fletch_2d.clear_background(fletch_core.GREEN)
+        let icm = fletch_mac.Offscreen.snapshot_image()
+        assert !fletch_mac.Offscreen.last_frame_failed()
+
+        for g in extras { assert fletch_3d.unload_mesh_gpu(g) }
+        assert fletch_3d.unload_mesh_gpu(gm0)
+        (ib, ia, ish, icm)
+    }
+    assert b14_mac_diff_px(img_bind, img_after_grow) >= 40u32
+    assert img_sh_sky.w == 48u32 && img_sh_sky.h == 32u32
+    assert img_clr_mid.pixels[0u64] == 0u8 && img_clr_mid.pixels[1u64] > 180u8
+
+    // Non-uniformly scaled instance normal parity vs Headless.Software.
+    let cube = fletch_3d.gen_mesh_cube(1.0f32, 1.0f32, 1.0f32, fletch_core.WHITE)
+    let ld = math.Vec3.new(0.6f32, 0.7f32, 0.3f32).normalize_or_zero()
+    let nu_cam = fletch_3d.Camera3D { position: math.Vec3.new(2.2f32, 1.8f32, 4.2f32), target: math.Vec3.ZERO, fovy: 45.0f32 }
+    let nu_insts: [fletch_3d.Instance3D; 1] = [fletch_3d.Instance3D.from_transform(
+        math.Mat4.from_scale_rotation_translation(math.Vec3.new(3.0f32, 0.4f32, 1.0f32), math.Quat.from_rotation_z(0.5f32), math.Vec3.ZERO),
+        fletch_core.WHITE,
+    )]
+    let sw_nu = provide { fletch.Headless.Software(64u32, 48u32) } {
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(nu_cam)
+        fletch_3d.set_light_3d(fletch_3d.DirLight { dir: ld, color: fletch_core.WHITE, intensity: 1.0f32 })
+        fletch_3d.draw_mesh_instanced_3d(cube, nu_insts, fletch_core.TextureId.NONE)
+        fletch_3d.end_mode_3d()
+        fletch.Headless.snapshot_image()
+    }
+    let mtl_nu = provide { MacSys, fletch_mac.Offscreen(64u32, 48u32) } {
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(nu_cam)
+        fletch_3d.set_light_3d(fletch_3d.DirLight { dir: ld, color: fletch_core.WHITE, intensity: 1.0f32 })
+        fletch_3d.draw_mesh_instanced_3d(cube, nu_insts, fletch_core.TextureId.NONE)
+        fletch_3d.end_mode_3d()
+        let out = fletch_mac.Offscreen.snapshot_image()
+        assert !fletch_mac.Offscreen.last_frame_failed()
+        out
+    }
+    let mismatch = 0u32
+    for i in 0..(64u64 * 48u64) {
+        let b = i * 4u64
+        let dr = if sw_nu.pixels[b] > mtl_nu.pixels[b] { sw_nu.pixels[b] - mtl_nu.pixels[b] } else { mtl_nu.pixels[b] - sw_nu.pixels[b] }
+        let dg = if sw_nu.pixels[b + 1u64] > mtl_nu.pixels[b + 1u64] { sw_nu.pixels[b + 1u64] - mtl_nu.pixels[b + 1u64] } else { mtl_nu.pixels[b + 1u64] - sw_nu.pixels[b + 1u64] }
+        let db = if sw_nu.pixels[b + 2u64] > mtl_nu.pixels[b + 2u64] { sw_nu.pixels[b + 2u64] - mtl_nu.pixels[b + 2u64] } else { mtl_nu.pixels[b + 2u64] - sw_nu.pixels[b + 2u64] }
+        if dr > 8u8 || dg > 8u8 || db > 8u8 { mismatch = mismatch + 1u32 }
+    }
+    assert mismatch <= 100u32
 }
