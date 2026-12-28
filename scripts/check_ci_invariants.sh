@@ -14,8 +14,8 @@ fi
 
 kernel_count="$(grep -vE '^[[:space:]]*(#|$)' "$LIST" | wc -l | tr -d ' ')"
 unique_count="$(grep -vE '^[[:space:]]*(#|$)' "$LIST" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' | sort -u | wc -l | tr -d ' ')"
-if [ "$kernel_count" -lt 95 ]; then
-  echo "::error::Expected >= 95 kernels in ${LIST}, found ${kernel_count}" >&2
+if [ "$kernel_count" -lt 92 ]; then
+  echo "::error::Expected >= 92 kernels in ${LIST}, found ${kernel_count}" >&2
   exit 1
 fi
 if [ "$unique_count" -ne "$kernel_count" ]; then

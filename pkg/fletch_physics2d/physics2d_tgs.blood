@@ -232,6 +232,19 @@ priv fn collide_convex_manifold_2d(
             if sep_b - rsum > max_sep { return Manifold2D.EMPTY }
             let (sep_cap, cap_e) = m2d_best_edge_axis(a, b)
             if sep_cap - rsum > max_sep { return Manifold2D.EMPTY }
+            if sep_b > 0.0 || sep_cap > 0.0 {
+                let (_, n_ab, pt, sdist) = closest_convex_dist_2d(a, b)
+                if !std.f64.is_finite(sdist) || sdist > max_sep { return Manifold2D.EMPTY }
+                let eb_par = std.f64.abs(v2d_dot(b.normals[ref_e], n_ab))
+                let ec_par = std.f64.abs(v2d_dot(a.normals[cap_e], n_ab))
+                if eb_par < 0.995 && ec_par < 0.995 {
+                    return Manifold2D {
+                        normal: v2d_to(n_ab),
+                        points: [ManifoldPoint2D { point: v2d_to(pt), separation: sdist.to_f32(), feature_id: p_prefix | 0x06u32, local_b: m2d_to_local_b(pt, pb, cb, sb) }, ManifoldPoint2D.EMPTY],
+                        count: 1u8,
+                    }
+                }
+            }
             if sep_cap > sep_b {
                 let ref_n = a.normals[cap_e]
                 let j2 = if cap_e == 0u64 { 1u64 } else { 0u64 }
@@ -324,6 +337,19 @@ priv fn collide_convex_manifold_2d(
             if sep_a - rsum > max_sep { return Manifold2D.EMPTY }
             let (sep_cap, cap_e) = m2d_best_edge_axis(b, a)
             if sep_cap - rsum > max_sep { return Manifold2D.EMPTY }
+            if sep_a > 0.0 || sep_cap > 0.0 {
+                let (_, n_ab, pt, sdist) = closest_convex_dist_2d(a, b)
+                if !std.f64.is_finite(sdist) || sdist > max_sep { return Manifold2D.EMPTY }
+                let ea_par = std.f64.abs(v2d_dot(a.normals[ref_e], n_ab))
+                let ec_par = std.f64.abs(v2d_dot(b.normals[cap_e], n_ab))
+                if ea_par < 0.995 && ec_par < 0.995 {
+                    return Manifold2D {
+                        normal: v2d_to(n_ab),
+                        points: [ManifoldPoint2D { point: v2d_to(pt), separation: sdist.to_f32(), feature_id: p_prefix | 0x06u32, local_b: m2d_to_local_b(pt, pb, cb, sb) }, ManifoldPoint2D.EMPTY],
+                        count: 1u8,
+                    }
+                }
+            }
             if sep_cap > sep_a {
                 let ref_n = b.normals[cap_e]
                 let j2 = if cap_e == 0u64 { 1u64 } else { 0u64 }
@@ -703,16 +729,18 @@ pub fn ContactManifoldCache2D.store_point(
     let stamp = cache.cur_stamp
     let idx = pair_hash_2d(pair_key) & cache.mask
     let dst = idx
+    let found = false
     for _p in 0..8u64 {
         if idx >= cap { break }
         let s = cache.stamps[idx]
         if s == 0u32 || s != stamp || (cache.keys[idx] == pair_key && cache.gen_a[idx] == ga && cache.gen_b[idx] == gb) {
             dst = idx
+            found = true
             break
         }
         idx = (idx + 1u64) & cache.mask
     }
-    if dst >= cap { return }
+    if !found || dst >= cap { return }
     if cache.stamps[dst] != stamp || cache.keys[dst] != pair_key || cache.gen_a[dst] != ga || cache.gen_b[dst] != gb {
         cache.keys[dst] = pair_key
         cache.gen_a[dst] = ga
@@ -812,52 +840,6 @@ pub fn physics2d_recycle_contacts_x8(
         base = base + 1u64
     }
     reused
-}
-
-/// Persistent dirty-pose cache backing `physics2d_recycle_contacts_x8` (zero alloc per step).
-pub struct ContactRecycleCache2D {
-    pub prev_keys: Vec<u64>
-    pub prev_ax: Vec<f32>
-    pub prev_ay: Vec<f32>
-    pub prev_aang: Vec<f32>
-    pub prev_bx: Vec<f32>
-    pub prev_by: Vec<f32>
-    pub prev_bang: Vec<f32>
-    pub prev_cnt: Vec<u8>
-    pub prev_n: Vec<math.Vec2>
-    pub prev_pts: Vec<ManifoldPoint2D>
-    pub prev_count: u64
-    pub cur_ax: Vec<f32>
-    pub cur_ay: Vec<f32>
-    pub cur_aang: Vec<f32>
-    pub cur_bx: Vec<f32>
-    pub cur_by: Vec<f32>
-    pub cur_bang: Vec<f32>
-    pub flags: Vec<u32>
-    pub out_reuse: Vec<u8>
-    pub pair_cap: u64
-}
-
-pub fn ContactRecycleCache2D.new(max_pairs: u64) -> ContactRecycleCache2D {
-    let pc = ((std.num.clamp(max_pairs, 8u64, 32768u64) + 7u64) / 8u64) * 8u64
-    ContactRecycleCache2D {
-        prev_keys: Vec.filled(pc, 0u64),
-        prev_ax: Vec.filled(pc, 0.0f32), prev_ay: Vec.filled(pc, 0.0f32), prev_aang: Vec.filled(pc, 0.0f32),
-        prev_bx: Vec.filled(pc, 0.0f32), prev_by: Vec.filled(pc, 0.0f32), prev_bang: Vec.filled(pc, 0.0f32),
-        prev_cnt: Vec.filled(pc, 0u8),
-        prev_n: Vec.filled(pc, math.Vec2.new(0.0f32, -1.0f32)),
-        prev_pts: Vec.filled(pc * 2u64, ManifoldPoint2D.EMPTY),
-        prev_count: 0u64,
-        cur_ax: Vec.filled(pc, 0.0f32), cur_ay: Vec.filled(pc, 0.0f32), cur_aang: Vec.filled(pc, 0.0f32),
-        cur_bx: Vec.filled(pc, 0.0f32), cur_by: Vec.filled(pc, 0.0f32), cur_bang: Vec.filled(pc, 0.0f32),
-        flags: Vec.filled(pc, 1u32),
-        out_reuse: Vec.filled(pc, 0u8),
-        pair_cap: pc,
-    }
-}
-
-pub fn ContactRecycleCache2D.invalidate(mut cache: ContactRecycleCache2D) {
-    cache.prev_count = 0u64
 }
 
 // ---------------------------------------------------------------------------
