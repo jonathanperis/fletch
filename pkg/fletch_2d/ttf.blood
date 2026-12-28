@@ -396,7 +396,7 @@ priv fn find_cmap_subtable(bytes: [u8], cmap: TtfTable) -> (u64, u16) fails { Tt
     (best_off, best_fmt)
 }
 
-priv fn cmap_lookup_fmt4(bytes: [u8], sub_off: u64, codepoint: u32) -> u16 fails { TtfError } {
+priv fn cmap_lookup_fmt4(bytes: [u8], sub_off: u64, cmap_end: u64, codepoint: u32) -> u16 fails { TtfError } {
     if codepoint > 0xFFFFu32 { return 0u16 }
     let cp = codepoint.to_u16()
     let seg_count_x2 = read_u16_be(bytes, sub_off + 6u64)?.to_u64()
@@ -432,6 +432,9 @@ priv fn cmap_lookup_fmt4(bytes: [u8], sub_off: u64, codepoint: u32) -> u16 fails
                 return (cp.to_i32() + delta.to_i32()).to_u16()
             }
             let glyph_off = range_off_pos + range_off + (cp - start_code).to_u64() * 2u64
+            if glyph_off > cmap_end || cmap_end - glyph_off < 2u64 {
+                return 0u16
+            }
             let gid = read_u16_be(bytes, glyph_off)?
             if gid == 0u16 { return 0u16 }
             return (gid.to_i32() + delta.to_i32()).to_u16()
@@ -465,11 +468,11 @@ priv fn cmap_lookup_fmt12(bytes: [u8], sub_off: u64, codepoint: u32) -> u16 fail
     0u16
 }
 
-priv fn cmap_lookup(bytes: [u8], sub_off: u64, fmt: u16, codepoint: u32) -> u16 fails { TtfError } {
+priv fn cmap_lookup(bytes: [u8], sub_off: u64, cmap_end: u64, fmt: u16, codepoint: u32) -> u16 fails { TtfError } {
     if fmt == 12u16 {
         cmap_lookup_fmt12(bytes, sub_off, codepoint)?
     } else {
-        cmap_lookup_fmt4(bytes, sub_off, codepoint)?
+        cmap_lookup_fmt4(bytes, sub_off, cmap_end, codepoint)?
     }
 }
 
@@ -1179,25 +1182,29 @@ priv fn rasterize_edges_analytic(edges: [Edge], mut scratch: GlyphRasterScratch)
         }
         // Split sub-bands at intra-row edge-edge crossings so trapezoids never cross.
         let rn = scratch.row_edges.len()
-        if rn <= 64u64 {
-            for ai in 0..rn {
-                let ea = edges[scratch.row_edges[ai]]
-                let ax0 = ea.x0.to_f64(); let ay0 = ea.y0.to_f64()
-                let adx = ea.x1.to_f64() - ax0; let ady = ea.y1.to_f64() - ay0
-                for bi in (ai + 1u64)..rn {
-                    let eb = edges[scratch.row_edges[bi]]
-                    let bx0 = eb.x0.to_f64(); let by0 = eb.y0.to_f64()
-                    let bdx = eb.x1.to_f64() - bx0; let bdy = eb.y1.to_f64() - by0
-                    let denom = adx * bdy - ady * bdx
-                    let scale_d = (std.f64.abs(adx) + std.f64.abs(ady)) * (std.f64.abs(bdx) + std.f64.abs(bdy))
-                    if scale_d <= 0.0 || std.f64.abs(denom) <= 1e-12 * scale_d { continue }
-                    let t = ((bx0 - ax0) * bdy - (by0 - ay0) * bdx) / denom
-                    let u = ((bx0 - ax0) * ady - (by0 - ay0) * adx) / denom
-                    if t > 1e-6 && t < 1.0 - 1e-6 && u > 1e-6 && u < 1.0 - 1e-6 {
-                        let yc = ay0 + t * ady
-                        if yc > ry0 + 1e-9 && yc < ry1 - 1e-9 && scratch.y_cuts.len() < 256u64 {
-                            scratch.y_cuts.push(yc)
+        let y_cuts_full = false
+        for ai in 0..rn {
+            if y_cuts_full { break }
+            let ea = edges[scratch.row_edges[ai]]
+            let ax0 = ea.x0.to_f64(); let ay0 = ea.y0.to_f64()
+            let adx = ea.x1.to_f64() - ax0; let ady = ea.y1.to_f64() - ay0
+            for bi in (ai + 1u64)..rn {
+                let eb = edges[scratch.row_edges[bi]]
+                let bx0 = eb.x0.to_f64(); let by0 = eb.y0.to_f64()
+                let bdx = eb.x1.to_f64() - bx0; let bdy = eb.y1.to_f64() - by0
+                let denom = adx * bdy - ady * bdx
+                let scale_d = (std.f64.abs(adx) + std.f64.abs(ady)) * (std.f64.abs(bdx) + std.f64.abs(bdy))
+                if scale_d <= 0.0 || std.f64.abs(denom) <= 1e-12 * scale_d { continue }
+                let t = ((bx0 - ax0) * bdy - (by0 - ay0) * bdx) / denom
+                let u = ((bx0 - ax0) * ady - (by0 - ay0) * adx) / denom
+                if t > 1e-6 && t < 1.0 - 1e-6 && u > 1e-6 && u < 1.0 - 1e-6 {
+                    let yc = ay0 + t * ady
+                    if yc > ry0 + 1e-9 && yc < ry1 - 1e-9 {
+                        if scratch.y_cuts.len() >= 512u64 {
+                            y_cuts_full = true
+                            break
                         }
+                        scratch.y_cuts.push(yc)
                     }
                 }
             }
@@ -1602,7 +1609,7 @@ priv fn build_raster_items(
     let rast_scratch = GlyphRasterScratch.new()
     for i in 0..codepoints.len() {
         let cp = codepoints[i]
-        let gid = cmap_lookup(ttf_bytes, sub.0, sub.1, cp)?
+        let gid = cmap_lookup(ttf_bytes, sub.0, cmap.offset + cmap.length, sub.1, cp)?
         gids.push(gid)
         let hm = glyph_metrics_hmtx(ttf_bytes, hmtx, num_hmetrics, gid)?
         let advance = hm.0.to_f32() * scale
@@ -1674,7 +1681,34 @@ priv fn build_raster_items(
                 }
             }
             if mapped.len() > 0u64 {
-                kerning = mapped
+                // Merge GPOS pairs over legacy kern pairs so GPOS wins on collisions without discarding kern-only pairs.
+                sort_kerning_pairs(mut mapped)
+                let merged: Vec<KernPair> = Vec.with_capacity(kerning.len() + mapped.len())
+                for ki in 0..kerning.len() {
+                    let kp = kerning[ki]
+                    let overridden = false
+                    let lo: u64 = 0u64
+                    let hi: u64 = mapped.len()
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2u64
+                        let mp = mapped[mid]
+                        if mp.left < kp.left || (mp.left == kp.left && mp.right < kp.right) {
+                            lo = mid + 1u64
+                        } else if mp.left > kp.left || mp.right > kp.right {
+                            hi = mid
+                        } else {
+                            overridden = true
+                            break
+                        }
+                    }
+                    if !overridden {
+                        merged.push(kp)
+                    }
+                }
+                for mi in 0..mapped.len() {
+                    merged.push(mapped[mi])
+                }
+                kerning = merged
             }
         }
     }
@@ -1781,7 +1815,13 @@ pub fn build_font_atlas_sdf(
     let items = built.1
     let kerning = built.2
     let scale = built.3
-    let .Some(packed) = pack_shelf_paged(items, 256u32) else { fail TtfError.AtlasFull }
+    let max_gdim: u32 = 0u32
+    for ii in 0..items.len() {
+        let d = std.num.max(items[ii].w, items[ii].h)
+        if d > max_gdim { max_gdim = d }
+    }
+    let sdf_page: u32 = if max_gdim <= 254u32 { 256u32 } else if max_gdim <= 510u32 { 512u32 } else { 1024u32 }
+    let .Some(packed) = pack_shelf_paged(items, sdf_page) else { fail TtfError.AtlasFull }
     let pages = packed.0
     let page_textures: Vec<fletch_core.TextureId> = Vec.with_capacity(pages.len())
     for _i in 0..pages.len() { page_textures.push(fletch_core.TextureId.NONE) }
