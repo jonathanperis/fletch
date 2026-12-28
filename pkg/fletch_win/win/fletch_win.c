@@ -94,6 +94,33 @@ static const char *const kFletchHlsl2D =
     "    return o;\n"
     "}\n";
 
+#define FLETCH_HLSL_CB_ENV \
+    "cbuffer CBEnv : register(b1) {\n" \
+    "    float4 lvp_x; float4 lvp_y; float4 lvp_z; float4 lvp_w;\n" \
+    "    float4 shadow_params; float4 sky_zenith; float4 sky_horizon; float4 sky_ground; float4 sun_dir_ibl;\n" \
+    "};\n"
+
+#define FLETCH_HLSL_CB_COMMON \
+    FLETCH_HLSL_CB_ENV \
+    "cbuffer CBExt3D : register(b2) {\n" \
+    "    float4 ext_pbr;\n" \
+    "    float4 ext_sss;\n" \
+    "    float4 ext_fog_color_mode;\n" \
+    "    float4 ext_fog_params;\n" \
+    "    float4 ext_fog_height;\n" \
+    "    float4 ext_lvp1_x; float4 ext_lvp1_y; float4 ext_lvp1_z; float4 ext_lvp1_w;\n" \
+    "    float4 ext_csm_params;\n" \
+    "    float4 ext_extra_meta;\n" \
+    "    float4 ext_extra_lights[48];\n" \
+    "};\n"
+
+#define FLETCH_HLSL_EXT_ACTIVE \
+    "bool ext_is_active() {\n" \
+    "    return ext_pbr.x > 0.5 || ext_pbr.y > 0.0 || ext_pbr.w > 0.0 ||\n" \
+    "           ext_fog_color_mode.w > 0.5 || ext_extra_meta.x > 0.5 ||\n" \
+    "           ext_csm_params.x > 0.5 || ext_csm_params.z > 0.0;\n" \
+    "}\n"
+
 static const char *const kFletchHlsl3D =
     "cbuffer U3D : register(b0) {\n"
     "    float4 mvp_x; float4 mvp_y; float4 mvp_z; float4 mvp_w;\n"
@@ -107,26 +134,8 @@ static const char *const kFletchHlsl3D =
     "    float4 l2_pk; float4 l2_dr; float4 l2_ci; float4 l2_cp;\n"
     "    float4 l3_pk; float4 l3_dr; float4 l3_ci; float4 l3_cp;\n"
     "};\n"
-    "cbuffer CBEnv : register(b1) {\n"
-    "    float4 lvp_x; float4 lvp_y; float4 lvp_z; float4 lvp_w;\n"
-    "    float4 shadow_params; float4 sky_zenith; float4 sky_horizon; float4 sky_ground; float4 sun_dir_ibl;\n"
-    "};\n"
-    "cbuffer CBExt3D : register(b2) {\n"
-    "    float4 ext_pbr;\n"
-    "    float4 ext_sss;\n"
-    "    float4 ext_fog_color_mode;\n"
-    "    float4 ext_fog_params;\n"
-    "    float4 ext_fog_height;\n"
-    "    float4 ext_lvp1_x; float4 ext_lvp1_y; float4 ext_lvp1_z; float4 ext_lvp1_w;\n"
-    "    float4 ext_csm_params;\n"
-    "    float4 ext_extra_meta;\n"
-    "    float4 ext_extra_lights[48];\n"
-    "};\n"
-    "bool ext_is_active() {\n"
-    "    return ext_pbr.x > 0.5 || ext_pbr.y > 0.0 || ext_pbr.w > 0.0 ||\n"
-    "           ext_fog_color_mode.w > 0.5 || ext_extra_meta.x > 0.5 ||\n"
-    "           ext_csm_params.x > 0.5 || ext_csm_params.z > 0.0;\n"
-    "}\n"
+    FLETCH_HLSL_CB_COMMON
+    FLETCH_HLSL_EXT_ACTIVE
     "struct VSIn {\n"
     "    float3 pos : POSITION;\n"
     "    float3 nrm : NORMAL;\n"
@@ -245,26 +254,8 @@ static const char *const kFletchHlsl3DInst =
     "    float4 l2_pk; float4 l2_dr; float4 l2_ci; float4 l2_cp;\n"
     "    float4 l3_pk; float4 l3_dr; float4 l3_ci; float4 l3_cp;\n"
     "};\n"
-    "cbuffer CBEnv : register(b1) {\n"
-    "    float4 lvp_x; float4 lvp_y; float4 lvp_z; float4 lvp_w;\n"
-    "    float4 shadow_params; float4 sky_zenith; float4 sky_horizon; float4 sky_ground; float4 sun_dir_ibl;\n"
-    "};\n"
-    "cbuffer CBExt3D : register(b2) {\n"
-    "    float4 ext_pbr;\n"
-    "    float4 ext_sss;\n"
-    "    float4 ext_fog_color_mode;\n"
-    "    float4 ext_fog_params;\n"
-    "    float4 ext_fog_height;\n"
-    "    float4 ext_lvp1_x; float4 ext_lvp1_y; float4 ext_lvp1_z; float4 ext_lvp1_w;\n"
-    "    float4 ext_csm_params;\n"
-    "    float4 ext_extra_meta;\n"
-    "    float4 ext_extra_lights[48];\n"
-    "};\n"
-    "bool ext_is_active() {\n"
-    "    return ext_pbr.x > 0.5 || ext_pbr.y > 0.0 || ext_pbr.w > 0.0 ||\n"
-    "           ext_fog_color_mode.w > 0.5 || ext_extra_meta.x > 0.5 ||\n"
-    "           ext_csm_params.x > 0.5 || ext_csm_params.z > 0.0;\n"
-    "}\n"
+    FLETCH_HLSL_CB_COMMON
+    FLETCH_HLSL_EXT_ACTIVE
     "struct Inst { float4 mx; float4 my; float4 mz; float4 mw; float4 tint; };\n"
     "StructuredBuffer<Inst> g_insts : register(t2);\n"
     "struct VSIn {\n"
@@ -390,29 +381,11 @@ static const char *const kFletchHlsl3DSkinInst =
     "    float4 l2_pk; float4 l2_dr; float4 l2_ci; float4 l2_cp;\n"
     "    float4 l3_pk; float4 l3_dr; float4 l3_ci; float4 l3_cp;\n"
     "};\n"
-    "cbuffer CBEnv : register(b1) {\n"
-    "    float4 lvp_x; float4 lvp_y; float4 lvp_z; float4 lvp_w;\n"
-    "    float4 shadow_params; float4 sky_zenith; float4 sky_horizon; float4 sky_ground; float4 sun_dir_ibl;\n"
-    "};\n"
-    "cbuffer CBExt3D : register(b2) {\n"
-    "    float4 ext_pbr;\n"
-    "    float4 ext_sss;\n"
-    "    float4 ext_fog_color_mode;\n"
-    "    float4 ext_fog_params;\n"
-    "    float4 ext_fog_height;\n"
-    "    float4 ext_lvp1_x; float4 ext_lvp1_y; float4 ext_lvp1_z; float4 ext_lvp1_w;\n"
-    "    float4 ext_csm_params;\n"
-    "    float4 ext_extra_meta;\n"
-    "    float4 ext_extra_lights[48];\n"
-    "};\n"
+    FLETCH_HLSL_CB_COMMON
     "cbuffer CBSkinBones : register(b4) {\n"
     "    float4 f3d_bone_cols[256];\n"
     "};\n"
-    "bool ext_is_active() {\n"
-    "    return ext_pbr.x > 0.5 || ext_pbr.y > 0.0 || ext_pbr.w > 0.0 ||\n"
-    "           ext_fog_color_mode.w > 0.5 || ext_extra_meta.x > 0.5 ||\n"
-    "           ext_csm_params.x > 0.5 || ext_csm_params.z > 0.0;\n"
-    "}\n"
+    FLETCH_HLSL_EXT_ACTIVE
     "struct Inst { float4 mx; float4 my; float4 mz; float4 mw; float4 tint; };\n"
     "StructuredBuffer<Inst> g_insts : register(t2);\n"
     "struct VSIn {\n"
@@ -553,26 +526,8 @@ static const char *const kFletchHlslPs3D =
     "    float4 l2_pk; float4 l2_dr; float4 l2_ci; float4 l2_cp;\n"
     "    float4 l3_pk; float4 l3_dr; float4 l3_ci; float4 l3_cp;\n"
     "};\n"
-    "cbuffer CBEnv : register(b1) {\n"
-    "    float4 lvp_x; float4 lvp_y; float4 lvp_z; float4 lvp_w;\n"
-    "    float4 shadow_params; float4 sky_zenith; float4 sky_horizon; float4 sky_ground; float4 sun_dir_ibl;\n"
-    "};\n"
-    "cbuffer CBExt3D : register(b2) {\n"
-    "    float4 ext_pbr;\n"
-    "    float4 ext_sss;\n"
-    "    float4 ext_fog_color_mode;\n"
-    "    float4 ext_fog_params;\n"
-    "    float4 ext_fog_height;\n"
-    "    float4 ext_lvp1_x; float4 ext_lvp1_y; float4 ext_lvp1_z; float4 ext_lvp1_w;\n"
-    "    float4 ext_csm_params;\n"
-    "    float4 ext_extra_meta;\n"
-    "    float4 ext_extra_lights[48];\n"
-    "};\n"
-    "bool ext_is_active() {\n"
-    "    return ext_pbr.x > 0.5 || ext_pbr.y > 0.0 || ext_pbr.w > 0.0 ||\n"
-    "           ext_fog_color_mode.w > 0.5 || ext_extra_meta.x > 0.5 ||\n"
-    "           ext_csm_params.x > 0.5 || ext_csm_params.z > 0.0;\n"
-    "}\n"
+    FLETCH_HLSL_CB_COMMON
+    FLETCH_HLSL_EXT_ACTIVE
     "Texture2D u_tex : register(t0);\n"
     "Texture2D<float> g_shadow : register(t1);\n"
     "Texture2D g_normal : register(t3);\n"
@@ -771,7 +726,12 @@ static const char *const kFletchHlslPs3D =
     "        fcol = float3(fc.x <= 0.04045 ? fc.x / 12.92 : pow((fc.x + 0.055) / 1.055, 2.4), fc.y <= 0.04045 ? fc.y / 12.92 : pow((fc.y + 0.055) / 1.055, 2.4), fc.z <= 0.04045 ? fc.z / 12.92 : pow((fc.z + 0.055) / 1.055, 2.4));\n"
     "    }\n"
     "    if (ext_fog_height.w > 0.0) {\n"
-    "        fcol = lerp(fcol, eval_sky(wpos - cam_pos, max_rgb), ext_fog_height.w);\n"
+    "        float3 sky_f = eval_sky(wpos - cam_pos, max_rgb);\n"
+    "        if (max_rgb <= 1.5) {\n"
+    "            float3 sx = saturate(sky_f);\n"
+    "            sky_f = float3(sx.x <= 0.0031308 ? sx.x * 12.92 : 1.055 * pow(sx.x, 1.0 / 2.4) - 0.055, sx.y <= 0.0031308 ? sx.y * 12.92 : 1.055 * pow(sx.y, 1.0 / 2.4) - 0.055, sx.z <= 0.0031308 ? sx.z * 12.92 : 1.055 * pow(sx.z, 1.0 / 2.4) - 0.055);\n"
+    "        }\n"
+    "        fcol = lerp(fcol, sky_f, ext_fog_height.w);\n"
     "    }\n"
     "    return lerp(col, fcol, ff);\n"
     "}\n"
@@ -984,6 +944,7 @@ static const char *const kFletchHlslPs3D =
     "        lit += (v_base_ibl * hemi * 0.5 + env_s * spec_w) * sky_horizon.w;\n"
     "    }\n"
     "    float4 out_col = u_tex.Sample(u_smp, i.uv) * float4(clamp(lit, 0.0, max_rgb), i.alpha);\n"
+    "    out_col.rgb = apply_fog_ps(out_col.rgb, i.wpos, camera_pos.xyz, max_rgb);\n"
     "    if (out_col.a <= 0.0) discard;\n"
     "    return out_col;\n"
     "}\n";
@@ -1271,6 +1232,7 @@ typedef struct FletchWinCtx {
     uint32_t ev_head;
     uint32_t ev_tail;
     uint32_t ev_count;
+    uint8_t keys_down[256];
     uint16_t pending_high_surrogate;
     char drop_paths[32][1024];
     uint32_t drop_head;
@@ -1775,14 +1737,18 @@ static LRESULT CALLBACK fletch_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             return 0;
         case WM_KEYDOWN:
             if (c != NULL) {
+                uint32_t vk = win_resolve_vk(wp, lp);
                 uint32_t rep = ((lp >> 30) & 1) != 0 ? 1u : 0u;
-                win_push_event(c, rep ? FLETCH_WIN_EV_KEY_REPEAT : FLETCH_WIN_EV_KEY_DOWN, win_resolve_vk(wp, lp), 0.0f, 0.0f);
+                if (vk < 256u) c->keys_down[vk] = 1u;
+                win_push_event(c, rep ? FLETCH_WIN_EV_KEY_REPEAT : FLETCH_WIN_EV_KEY_DOWN, vk, 0.0f, 0.0f);
             }
             return 0;
         case WM_SYSKEYDOWN:
             if (c != NULL) {
+                uint32_t vk = win_resolve_vk(wp, lp);
                 uint32_t rep = ((lp >> 30) & 1) != 0 ? 1u : 0u;
-                win_push_event(c, rep ? FLETCH_WIN_EV_KEY_REPEAT : FLETCH_WIN_EV_KEY_DOWN, win_resolve_vk(wp, lp), 0.0f, 0.0f);
+                if (vk < 256u) c->keys_down[vk] = 1u;
+                win_push_event(c, rep ? FLETCH_WIN_EV_KEY_REPEAT : FLETCH_WIN_EV_KEY_DOWN, vk, 0.0f, 0.0f);
             }
             if (wp == VK_F4 && (((lp >> 29) & 1) != 0)) {
                 return DefWindowProcW(hwnd, msg, wp, lp);
@@ -1790,7 +1756,11 @@ static LRESULT CALLBACK fletch_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             return 0;
         case WM_KEYUP:
         case WM_SYSKEYUP:
-            if (c != NULL) win_push_event(c, FLETCH_WIN_EV_KEY_UP, win_resolve_vk(wp, lp), 0.0f, 0.0f);
+            if (c != NULL) {
+                uint32_t vk = win_resolve_vk(wp, lp);
+                if (vk < 256u) c->keys_down[vk] = 0u;
+                win_push_event(c, FLETCH_WIN_EV_KEY_UP, vk, 0.0f, 0.0f);
+            }
             return 0;
         case WM_CHAR:
             if (c != NULL) {
@@ -1823,6 +1793,12 @@ static LRESULT CALLBACK fletch_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             if (c != NULL) {
                 c->pending_high_surrogate = 0u;
                 win_release_all_mouse_btns(c);
+                for (uint32_t vk = 0u; vk < 256u; vk++) {
+                    if (c->keys_down[vk] != 0u) {
+                        c->keys_down[vk] = 0u;
+                        win_push_event(c, FLETCH_WIN_EV_KEY_UP, vk, 0.0f, 0.0f);
+                    }
+                }
                 if (c->cursor_locked) ClipCursor(NULL);
                 for (DWORD ri = 0u; ri < 4u; ri++) {
                     if (c->rumble_active[ri]) {
@@ -1941,6 +1917,24 @@ static LRESULT CALLBACK fletch_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                 if (c->cursor_locked && c->raw_input_registered) return 0;
                 float mx = (float)(short)(lp & 0xFFFF);
                 float my = (float)(short)((lp >> 16) & 0xFFFF);
+                if (c->cursor_locked && !c->raw_input_registered && c->hwnd != NULL) {
+                    RECT cr;
+                    if (GetClientRect(c->hwnd, &cr)) {
+                        int cx = (cr.left + cr.right) / 2;
+                        int cy = (cr.top + cr.bottom) / 2;
+                        float dx = mx - (float)cx;
+                        float dy = my - (float)cy;
+                        if (dx != 0.0f || dy != 0.0f) {
+                            c->mouse_x += dx;
+                            c->mouse_y += dy;
+                            POINT sp = { cx, cy };
+                            ClientToScreen(c->hwnd, &sp);
+                            SetCursorPos(sp.x, sp.y);
+                            win_push_event(c, FLETCH_WIN_EV_MOUSE_MOVE, 0u, c->mouse_x, c->mouse_y);
+                        }
+                        return 0;
+                    }
+                }
                 c->mouse_x = mx;
                 c->mouse_y = my;
                 win_push_event(c, FLETCH_WIN_EV_MOUSE_MOVE, 0u, mx, my);
@@ -3586,6 +3580,15 @@ void fletch_win_set_cursor_locked(uint64_t handle, int32_t locked) {
         win_clip_cursor_to_client(c);
         fletch_win_set_cursor_visible(handle, 0);
     } else {
+        if (c->raw_input_registered) {
+            RAWINPUTDEVICE rid;
+            rid.usUsagePage = 0x01u;
+            rid.usUsage = 0x02u;
+            rid.dwFlags = RIDEV_REMOVE;
+            rid.hwndTarget = NULL;
+            (void)RegisterRawInputDevices(&rid, 1u, sizeof(rid));
+            c->raw_input_registered = 0;
+        }
         ClipCursor(NULL);
         fletch_win_set_cursor_visible(handle, 1);
     }
@@ -4960,7 +4963,7 @@ uint64_t fletch_win_shader3d_create(uint64_t handle, const uint8_t *hlsl_src, si
 int32_t fletch_win_shader3d_destroy(uint64_t handle, uint32_t slot, uint32_t gen) {
     if (handle == 0u || gen == 0u) return 0;
     FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
-    if (!c->d3d_ready || (size_t)slot >= c->sh3d_len) return 0;
+    if ((size_t)slot >= c->sh3d_len) return 0;
     FletchWinShader3DSlot *ss = &c->shaders_3d[slot];
     if (!ss->alive || ss->gen != gen) return 0;
     if (ss->il_skin_tang != NULL) { ID3D11InputLayout_Release(ss->il_skin_tang); ss->il_skin_tang = NULL; }
@@ -5307,7 +5310,7 @@ int32_t fletch_win_mesh_update(
 int32_t fletch_win_mesh_destroy(uint64_t handle, uint32_t slot, uint32_t gen) {
     if (handle == 0u || gen == 0u) return 0;
     FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
-    if (!c->d3d_ready || slot >= c->mesh_len) return 0;
+    if (slot >= c->mesh_len) return 0;
     FletchWinMeshSlot *ms = &c->meshes[slot];
     if (!ms->alive || ms->gen != gen) return 0;
     if (ms->sb != NULL) { ID3D11Buffer_Release(ms->sb); ms->sb = NULL; }

@@ -429,6 +429,7 @@ pub fn WinContext.clear_shadow_map_3d(mut ctx: WinContext) needs { WinSys } {
     ctx.shadow_cfg.enabled = false
     ctx.csm_cfg.enabled = false
     if ctx.d3d_active {
+        ctx.sync_ext_3d()
         WinSys.shadow_clear(ctx.handle)
     }
 }
@@ -1365,35 +1366,55 @@ priv fn release_win_state(move s: Shared<Mutex<WinContext>>) needs { WinSys } {
     Shared.release_mutex_with(move s) { move ctx => ctx.destroy() }
 }
 
-priv fn win_state_handle(s: view Shared<Mutex<WinContext>>) -> u64 {
-    Shared.with_mutex(s) { ctx => ctx.handle }
+pub fn WinContext.begin_mode_2d(mut ctx: WinContext, cam: fletch_core.Camera2D) needs { WinSys } {
+    if ctx.handle == 0u64 || ctx.frame_failed { return }
+    let sc = if cam.rotation == 0.0f32 { (0.0f32, 1.0f32) } else { std.f32.sin_cos(cam.rotation * fletch_core.DEG_TO_RAD) }
+    WinSys.set_camera_2d(ctx.handle, cam.target.x, cam.target.y, cam.offset.x, cam.offset.y, cam.zoom, sc.0, sc.1)
 }
 
-priv fn push_camera_2d_to_win(handle: u64, cam: fletch_core.Camera2D) needs { WinSys } {
-    if handle == 0u64 { return }
-    let sc = if cam.rotation == 0.0f32 { (0.0f32, 1.0f32) } else { std.f32.sin_cos(cam.rotation * fletch_core.DEG_TO_RAD) }
-    WinSys.set_camera_2d(handle, cam.target.x, cam.target.y, cam.offset.x, cam.offset.y, cam.zoom, sc.0, sc.1)
+pub fn WinContext.end_mode_2d(mut ctx: WinContext) needs { WinSys } {
+    if ctx.handle == 0u64 { return }
+    WinSys.clear_camera_2d(ctx.handle)
+}
+
+pub fn WinContext.push_triangle_2d(mut ctx: WinContext, v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, texture: fletch_core.TextureId) needs { WinSys } {
+    if ctx.handle == 0u64 || ctx.frame_failed { return }
+    if WinSys.push_triangle_2d(ctx.handle, v0, v1, v2, texture.id, texture.gen) == 0 {
+        ctx.frame_failed = true
+    }
+}
+
+pub fn WinContext.push_quad_2d(mut ctx: WinContext, v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, v3: fletch_2d.Vertex2D, texture: fletch_core.TextureId) needs { WinSys } {
+    if ctx.handle == 0u64 || ctx.frame_failed { return }
+    if WinSys.push_quad_2d(ctx.handle, v0, v1, v2, v3, texture.id, texture.gen) == 0 {
+        ctx.frame_failed = true
+    }
+}
+
+pub fn WinContext.push_mesh_2d(mut ctx: WinContext, vertices: [fletch_2d.Vertex2D], indices: [u32], texture: fletch_core.TextureId) needs { WinSys } {
+    if ctx.handle == 0u64 || ctx.frame_failed { return }
+    if WinSys.push_mesh_2d(ctx.handle, vertices, indices, texture.id, texture.gen) == 0 {
+        ctx.frame_failed = true
+    }
 }
 
 /// Offscreen D3D11 renderer (auto WARP software fallback on headless Windows) implementing `Draw` + `Draw3D`.
-/// Single-threaded `Draw` contract: 2D pushes write directly to the zero-mutex staging ring (matching `fletch_mac`).
 pub layer fletch_win.Offscreen(width: u32, height: u32): fletch_2d.Draw, fletch_3d.Draw3D, fletch_win.OffscreenControl needs { WinSys } {
     let state: Shared<Mutex<WinContext>> = new_win_offscreen_state(width, height)
-    let handle: u64 = win_state_handle(state)
     defer release_win_state(move state)
     fn width() -> u32 { Shared.with_mutex(state) { ctx => ctx.active_size().0 } }
     fn height() -> u32 { Shared.with_mutex(state) { ctx => ctx.active_size().1 } }
     fn clear(c: fletch_core.Rgba) { Shared.with_mutex(state) { mut ctx => ctx.clear(c) } }
-    fn begin_mode_2d(camera: fletch_core.Camera2D) { push_camera_2d_to_win(handle, camera) }
-    fn end_mode_2d() { if handle != 0u64 { WinSys.clear_camera_2d(handle) } }
+    fn begin_mode_2d(camera: fletch_core.Camera2D) { Shared.with_mutex(state) { mut ctx => ctx.begin_mode_2d(camera) } }
+    fn end_mode_2d() { Shared.with_mutex(state) { mut ctx => ctx.end_mode_2d() } }
     fn push_triangle(v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, texture: fletch_core.TextureId) {
-        if handle != 0u64 { let _ = WinSys.push_triangle_2d(handle, v0, v1, v2, texture.id, texture.gen) }
+        Shared.with_mutex(state) { mut ctx => ctx.push_triangle_2d(v0, v1, v2, texture) }
     }
     fn push_quad(v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, v3: fletch_2d.Vertex2D, texture: fletch_core.TextureId) {
-        if handle != 0u64 { let _ = WinSys.push_quad_2d(handle, v0, v1, v2, v3, texture.id, texture.gen) }
+        Shared.with_mutex(state) { mut ctx => ctx.push_quad_2d(v0, v1, v2, v3, texture) }
     }
     fn push_mesh(vertices: [fletch_2d.Vertex2D], indices: [u32], texture: fletch_core.TextureId) {
-        if handle != 0u64 { let _ = WinSys.push_mesh_2d(handle, vertices, indices, texture.id, texture.gen) }
+        Shared.with_mutex(state) { mut ctx => ctx.push_mesh_2d(vertices, indices, texture) }
     }
     fn flush() { Shared.with_mutex(state) { mut ctx => ctx.flush() } }
     fn begin_mode_3d(camera: fletch_3d.Camera3D) {
@@ -1780,24 +1801,22 @@ pub layer fletch_win.Offscreen(width: u32, height: u32): fletch_2d.Draw, fletch_
 }
 
 /// Interactive Win32 + D3D11 + XInput window provider implementing `fletch.WindowControl` and `fletch_win.WindowControl`.
-/// Single-threaded `Draw` contract: 2D pushes write directly to the zero-mutex staging ring (matching `fletch_mac`).
 pub layer fletch_win.Window(title: str, width: u32, height: u32): fletch_2d.Draw, fletch_3d.Draw3D, fletch_core.Input, fletch_core.Time, fletch_core.WindowControl, fletch_win.WindowControl needs { WinSys } {
     let state: Shared<Mutex<WinContext>> = new_win_window_state(title, width, height)
-    let handle: u64 = win_state_handle(state)
     defer release_win_state(move state)
     fn width() -> u32 { Shared.with_mutex(state) { ctx => ctx.active_size().0 } }
     fn height() -> u32 { Shared.with_mutex(state) { ctx => ctx.active_size().1 } }
     fn clear(c: fletch_core.Rgba) { Shared.with_mutex(state) { mut ctx => ctx.clear(c) } }
-    fn begin_mode_2d(camera: fletch_core.Camera2D) { push_camera_2d_to_win(handle, camera) }
-    fn end_mode_2d() { if handle != 0u64 { WinSys.clear_camera_2d(handle) } }
+    fn begin_mode_2d(camera: fletch_core.Camera2D) { Shared.with_mutex(state) { mut ctx => ctx.begin_mode_2d(camera) } }
+    fn end_mode_2d() { Shared.with_mutex(state) { mut ctx => ctx.end_mode_2d() } }
     fn push_triangle(v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, texture: fletch_core.TextureId) {
-        if handle != 0u64 { let _ = WinSys.push_triangle_2d(handle, v0, v1, v2, texture.id, texture.gen) }
+        Shared.with_mutex(state) { mut ctx => ctx.push_triangle_2d(v0, v1, v2, texture) }
     }
     fn push_quad(v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, v3: fletch_2d.Vertex2D, texture: fletch_core.TextureId) {
-        if handle != 0u64 { let _ = WinSys.push_quad_2d(handle, v0, v1, v2, v3, texture.id, texture.gen) }
+        Shared.with_mutex(state) { mut ctx => ctx.push_quad_2d(v0, v1, v2, v3, texture) }
     }
     fn push_mesh(vertices: [fletch_2d.Vertex2D], indices: [u32], texture: fletch_core.TextureId) {
-        if handle != 0u64 { let _ = WinSys.push_mesh_2d(handle, vertices, indices, texture.id, texture.gen) }
+        Shared.with_mutex(state) { mut ctx => ctx.push_mesh_2d(vertices, indices, texture) }
     }
     fn flush() { Shared.with_mutex(state) { mut ctx => ctx.flush() } }
     fn begin_mode_3d(camera: fletch_3d.Camera3D) {
