@@ -33,6 +33,7 @@ priv struct ShaderSlot {
     uses_texture: bool
     uses_depth: bool = false
     uses_shadow: bool = false
+    uses_screen: bool = false
     uses_quad: bool = false
     backend_slot: u32
     backend_gen: u32
@@ -134,6 +135,7 @@ pub fn ShaderSlotMap.load_wgsl(mut m: ShaderSlotMap, id: str, source: str) -> fl
     let uses_texture = has_wgsl_call(stripped_src, "sample_tex")
     let uses_depth = has_wgsl_call(stripped_src, "sample_depth")
     let uses_shadow = has_wgsl_call(stripped_src, "sample_shadow")
+    let uses_screen = has_wgsl_call(stripped_src, "sample_screen")
     let uses_q_uv = has_wgsl_call(stripped_src, "quad_uv")
     let uses_q_size = has_wgsl_call(stripped_src, "quad_size")
     let uses_q_auv = has_wgsl_call(stripped_src, "quad_atlas_uv")
@@ -152,6 +154,10 @@ pub fn ShaderSlotMap.load_wgsl(mut m: ShaderSlotMap, id: str, source: str) -> fl
     }
     if uses_shadow {
         prefix.push("fn sample_shadow(uv: vec2f) -> f32 { return clamp(uv.x, 0.0, 1.0) * 0.00048828125 + 0.94247780; }\n")
+        extra_head = extra_head + 1u64
+    }
+    if uses_screen {
+        prefix.push("fn sample_screen(uv: vec2f) -> vec4f { return vec4f(clamp(uv.x, 0.0, 1.0), 0.03125, 0.609375, 1.0); }\n")
         extra_head = extra_head + 1u64
     }
     if uses_q_uv {
@@ -205,6 +211,7 @@ pub fn ShaderSlotMap.load_wgsl(mut m: ShaderSlotMap, id: str, source: str) -> fl
         m.slots[slot_i].uses_texture = uses_texture
         m.slots[slot_i].uses_depth = uses_depth
         m.slots[slot_i].uses_shadow = uses_shadow
+        m.slots[slot_i].uses_screen = uses_screen
         m.slots[slot_i].uses_quad = uses_quad
         m.slots[slot_i].backend_slot = 0u32
         m.slots[slot_i].backend_gen = 0u32
@@ -224,6 +231,7 @@ pub fn ShaderSlotMap.load_wgsl(mut m: ShaderSlotMap, id: str, source: str) -> fl
         uses_texture,
         uses_depth,
         uses_shadow,
+        uses_screen,
         uses_quad,
         backend_slot: 0u32,
         backend_gen: 0u32,
@@ -253,6 +261,7 @@ pub fn ShaderSlotMap.remove(mut m: ShaderSlotMap, id: fletch_core.ShaderId) -> b
     m.slots[idx].uses_texture = false
     m.slots[idx].uses_depth = false
     m.slots[idx].uses_shadow = false
+    m.slots[idx].uses_screen = false
     m.slots[idx].uses_quad = false
     m.slots[idx].backend_slot = 0u32
     m.slots[idx].backend_gen = 0u32
@@ -299,7 +308,7 @@ priv fn shader_raw_msl_mut(mut m: ShaderSlotMap, id: fletch_core.ShaderId) -> st
 pub fn ShaderSlotMap.emit_msl_source(mut m: ShaderSlotMap, id: fletch_core.ShaderId) -> str fails { ShaderError } {
     let raw = shader_raw_msl_mut(mut m, id)?
     let idx = id.id.to_u64()
-    if m.slots[idx].uses_texture || m.slots[idx].uses_depth || m.slots[idx].uses_shadow || m.slots[idx].uses_quad {
+    if m.slots[idx].uses_texture || m.slots[idx].uses_depth || m.slots[idx].uses_shadow || m.slots[idx].uses_screen || m.slots[idx].uses_quad {
         rewrite_msl_with_texture(raw)
     } else {
         widen_msl_hdr_clamp(raw)
@@ -372,6 +381,11 @@ pub fn ShaderSlotMap.emit_wgsl_2d_source(mut m: ShaderSlotMap, id: fletch_core.S
     out.push("fn sample_tex(uv: vec2f) -> vec4f {\n  return textureSampleLevel(_src_tex, _src_samp, clamp(uv, vec2f(0.0), vec2f(1.0)), 0.0);\n}\n")
     out.push("fn sample_depth(uv: vec2f) -> f32 {\n  let dim = textureDimensions(_depth_tex, 0);\n  let c = clamp(uv, vec2f(0.0), vec2f(1.0));\n  let ix = min(u32(c.x * f32(dim.x)), max(dim.x, 1u) - 1u);\n  let iy = min(u32(c.y * f32(dim.y)), max(dim.y, 1u) - 1u);\n  return textureLoad(_depth_tex, vec2i(i32(ix), i32(iy)), 0);\n}\n")
     out.push("fn sample_shadow(uv: vec2f) -> f32 {\n  let dim = textureDimensions(_shadow_tex, 0);\n  let c = clamp(uv, vec2f(0.0), vec2f(1.0));\n  let ix = min(u32(c.x * f32(dim.x)), max(dim.x, 1u) - 1u);\n  let iy = min(u32(c.y * f32(dim.y)), max(dim.y, 1u) - 1u);\n  return textureLoad(_shadow_tex, vec2i(i32(ix), i32(iy)), 0);\n}\n")
+    let uses_screen = m.slots[idx].uses_screen
+    if uses_screen {
+        out.push("@group(0) @binding(6) var _screen_tex: texture_2d<f32>;\n")
+        out.push("fn sample_screen(uv: vec2f) -> vec4f {\n  return textureSampleLevel(_screen_tex, _src_samp, clamp(uv, vec2f(0.0), vec2f(1.0)), 0.0);\n}\n")
+    }
     let uses_quad = m.slots[idx].uses_quad
     if uses_quad {
         out.push("var<private> _q_uv: vec2f = vec2f(0.0);\n")
@@ -407,7 +421,7 @@ pub fn ShaderSlotMap.emit_wgsl_2d_source(mut m: ShaderSlotMap, id: fletch_core.S
 pub fn ShaderSlotMap.msl_source(m: ShaderSlotMap, id: fletch_core.ShaderId) -> Option<str> {
     let raw = shader_raw_msl(m, id)?
     let idx = id.id.to_u64()
-    if m.slots[idx].uses_texture || m.slots[idx].uses_depth || m.slots[idx].uses_shadow || m.slots[idx].uses_quad {
+    if m.slots[idx].uses_texture || m.slots[idx].uses_depth || m.slots[idx].uses_shadow || m.slots[idx].uses_screen || m.slots[idx].uses_quad {
         .Some(rewrite_msl_with_texture(raw))
     } else {
         .Some(widen_msl_hdr_clamp(raw))
@@ -437,6 +451,11 @@ pub fn ShaderSlotMap.uses_depth(m: ShaderSlotMap, id: fletch_core.ShaderId) -> b
 pub fn ShaderSlotMap.uses_shadow(m: ShaderSlotMap, id: fletch_core.ShaderId) -> bool {
     if !m.is_valid(id) { return false }
     m.slots[id.id.to_u64()].uses_shadow
+}
+
+pub fn ShaderSlotMap.uses_screen(m: ShaderSlotMap, id: fletch_core.ShaderId) -> bool {
+    if !m.is_valid(id) { return false }
+    m.slots[id.id.to_u64()].uses_screen
 }
 
 pub fn ShaderSlotMap.uses_quad(m: ShaderSlotMap, id: fletch_core.ShaderId) -> bool {
@@ -638,8 +657,8 @@ pub fn ShaderSlotMap.render_cpu(
 ) fails { ShaderError } {
     if !m.is_valid(id) { fail ShaderError.InvalidShader }
     let idx = id.id.to_u64()
-    if m.slots[idx].uses_texture || m.slots[idx].uses_depth || m.slots[idx].uses_shadow || m.slots[idx].uses_quad {
-        fail ShaderError.RenderFailed { message: "render_cpu does not support sample_tex/sample_depth/sample_shadow/quad_*; use eval_textured_wgsl_to_fb*" }
+    if m.slots[idx].uses_texture || m.slots[idx].uses_depth || m.slots[idx].uses_shadow || m.slots[idx].uses_screen || m.slots[idx].uses_quad {
+        fail ShaderError.RenderFailed { message: "render_cpu does not support sample_tex/sample_depth/sample_shadow/sample_screen/quad_*; use eval_textured_wgsl_to_fb*" }
     }
     match m.slots[idx].shader_obj {
         .Some(sh) => {

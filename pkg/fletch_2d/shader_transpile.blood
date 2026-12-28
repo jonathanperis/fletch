@@ -811,6 +811,7 @@ priv fn find_quad_size_fn(body: str) -> Option<str> { find_sentinel_fn(body, Sen
 priv fn find_quad_atlas_uv_fn(body: str) -> Option<str> { find_sentinel_fn(body, SentinelSpec { ret_type: "float2", m0: "0.00390625", m1: "0.296875" }) }
 priv fn find_quad_tint_fn(body: str) -> Option<str> { find_sentinel_fn(body, SentinelSpec { ret_type: "float4", m0: "0.0078125", m1: "0.359375" }) }
 priv fn find_quad_aux_fn(body: str) -> Option<str> { find_sentinel_fn(body, SentinelSpec { ret_type: "float4", m0: "0.015625", m1: "0.484375" }) }
+priv fn find_sample_screen_fn(body: str) -> Option<str> { find_sentinel_fn(body, SentinelSpec { ret_type: "float4", m0: "0.03125", m1: "0.609375" }) }
 
 priv struct FnDefSpanTarget {
     ret_type: str
@@ -1099,23 +1100,26 @@ pub fn rewrite_msl_with_texture(msl: str) -> str {
     let tex_fn_opt = find_sample_tex_fn(parts.body)
     let depth_fn_opt = find_sample_depth_fn(parts.body)
     let shadow_fn_opt = find_sample_shadow_fn(parts.body)
+    let screen_fn_opt = find_sample_screen_fn(parts.body)
     let quv_opt = find_quad_uv_fn(parts.body)
     let qsz_opt = find_quad_size_fn(parts.body)
     let qauv_opt = find_quad_atlas_uv_fn(parts.body)
     let qtint_opt = find_quad_tint_fn(parts.body)
     let qaux_opt = find_quad_aux_fn(parts.body)
     let any_quad_opt = quv_opt.is_some() || qsz_opt.is_some() || qauv_opt.is_some() || qtint_opt.is_some() || qaux_opt.is_some()
-    if tex_fn_opt.is_none() && depth_fn_opt.is_none() && shadow_fn_opt.is_none() && !any_quad_opt {
+    if tex_fn_opt.is_none() && depth_fn_opt.is_none() && shadow_fn_opt.is_none() && screen_fn_opt.is_none() && !any_quad_opt {
         return widen_msl_hdr_clamp(msl)
     }
     let body = parts.body.clone()
     let has_tex = false
     let has_depth = false
     let has_shadow = false
+    let has_screen = false
     let quad_seeds: Vec<str> = []
     let tex_fn = ""
     let depth_fn = ""
     let shadow_fn = ""
+    let screen_fn = ""
     if tex_fn_opt is .Some(tfn) {
         if fn_def_span(body, tfn) is .Some((_st, lp, rp, _ep)) {
             let arg_name = first_param_name(body[lp + 1u64..rp])
@@ -1143,6 +1147,15 @@ pub fn rewrite_msl_with_texture(msl: str) -> str {
             has_shadow = true
         }
     }
+    if screen_fn_opt is .Some(scfn) {
+        if fn_def_span(body, scfn) is .Some((_st, lp, rp, _ep)) {
+            let arg_name = first_param_name(body[lp + 1u64..rp])
+            let msl_stub = "static inline float4 $scfn(float2 $arg_name) { return _screen_tex.sample(_screen_samp, clamp($arg_name, float2(0.0f), float2(1.0f))); }"
+            body = replace_sample_tex_def(body, scfn, msl_stub)
+            screen_fn = scfn
+            has_screen = true
+        }
+    }
     if quv_opt is .Some(fn_nm) {
         body = replace_typed_fn_def(body, FnDefSpanTarget { ret_type: "float2", fn_name: fn_nm.clone() }, "static inline float2 $fn_nm() { return _q.q_uv; }")
         quad_seeds.push(fn_nm)
@@ -1164,7 +1177,7 @@ pub fn rewrite_msl_with_texture(msl: str) -> str {
         quad_seeds.push(fn_nm)
     }
     let has_quad = quad_seeds.len() > 0u64
-    if !has_tex && !has_depth && !has_shadow && !has_quad {
+    if !has_tex && !has_depth && !has_shadow && !has_screen && !has_quad {
         return widen_msl_hdr_clamp(msl)
     }
 
@@ -1203,6 +1216,16 @@ pub fn rewrite_msl_with_texture(msl: str) -> str {
             entry_extra_sig.push(", depth2d<float> _shadow_tex [[texture(2)]], sampler _shadow_samp [[sampler(2)]]")
             if entry_extra_call.len() > 0u64 { entry_extra_call.push(", ") }
             entry_extra_call.push("_shadow_tex, _shadow_samp")
+        }
+    }
+    if has_screen {
+        let defs_sc = find_sf_defs(updated_body)
+        let need_sc = collect_callers(updated_body, defs_sc, screen_fn)
+        updated_body = rewrite_msl_fn_args(updated_body, need_sc, "texture2d<float> _screen_tex, sampler _screen_samp", "_screen_tex, _screen_samp", 0u32)
+        if str_vec_contains(need_sc, parts.entry_call) {
+            entry_extra_sig.push(", texture2d<float> _screen_tex [[texture(3)]], sampler _screen_samp [[sampler(3)]]")
+            if entry_extra_call.len() > 0u64 { entry_extra_call.push(", ") }
+            entry_extra_call.push("_screen_tex, _screen_samp")
         }
     }
     if has_quad {
@@ -1331,6 +1354,17 @@ pub fn transpile_msl_to_glsl450(msl: str) -> str {
             tex_decl.push("layout(set=0, binding=4) uniform sampler2D _shadow_tex;\n")
         }
     }
+    if find_sample_screen_fn(raw_body) is .Some(sc_fn) {
+        if fn_def_span(raw_body, sc_fn) is .Some((_st, lp, rp, _ep)) {
+            let arg_name = first_param_name(raw_body[lp + 1u64..rp])
+            raw_body = replace_sample_tex_def(
+                raw_body,
+                sc_fn,
+                "static float4 $sc_fn(float2 $arg_name) { return texture(_screen_tex, clamp($arg_name, float2(0.0f), float2(1.0f))); }",
+            )
+            tex_decl.push("layout(set=0, binding=5) uniform sampler2D _screen_tex;\n")
+        }
+    }
     let has_quad = false
     if find_quad_uv_fn(raw_body) is .Some(fn_nm) {
         raw_body = replace_typed_fn_def(raw_body, FnDefSpanTarget { ret_type: "float2", fn_name: fn_nm.clone() }, "static float2 $fn_nm() { return _q_uv; }")
@@ -1410,6 +1444,17 @@ pub fn transpile_msl_to_glsl_es300(msl: str) -> str {
                 shadow_fn,
                 "static float $shadow_fn(float2 $arg_name) { return texture(_shadow_tex, clamp($arg_name, float2(0.0f), float2(1.0f))).r; }",
             )
+        }
+    }
+    if find_sample_screen_fn(raw_body) is .Some(sc_fn) {
+        if fn_def_span(raw_body, sc_fn) is .Some((_st, lp, rp, _ep)) {
+            let arg_name = first_param_name(raw_body[lp + 1u64..rp])
+            raw_body = replace_sample_tex_def(
+                raw_body,
+                sc_fn,
+                "static float4 $sc_fn(float2 $arg_name) { return texture(_screen_tex, clamp($arg_name, float2(0.0f), float2(1.0f))); }",
+            )
+            tex_decl.push("uniform sampler2D _screen_tex;\n")
         }
     }
     let has_quad = false
@@ -1507,6 +1552,17 @@ pub fn transpile_msl_to_hlsl50(msl: str) -> str {
                 "static float $shadow_fn(float2 $arg_name) { return _shadow_tex.Sample(_shadow_samp, saturate($arg_name)).r; }",
             )
             tex_decl.push("Texture2D<float> _shadow_tex : register(t2);\nSamplerState _shadow_samp : register(s2);\n")
+        }
+    }
+    if find_sample_screen_fn(raw_body) is .Some(sc_fn) {
+        if fn_def_span(raw_body, sc_fn) is .Some((_st, lp, rp, _ep)) {
+            let arg_name = first_param_name(raw_body[lp + 1u64..rp])
+            raw_body = replace_sample_tex_def(
+                raw_body,
+                sc_fn,
+                "static float4 $sc_fn(float2 $arg_name) { return _screen_tex.Sample(_screen_samp, saturate($arg_name)); }",
+            )
+            tex_decl.push("Texture2D _screen_tex : register(t3);\nSamplerState _screen_samp : register(s3);\n")
         }
     }
     let has_quad = false
