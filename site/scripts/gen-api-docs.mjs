@@ -18,6 +18,7 @@ const PURE_ORDER = [
   'fletch_ui',
   'fletch_3d',
   'fletch_vk',
+  'fletch_metal_core',
   'fletch_physics3d',
   'fletch',
 ];
@@ -131,6 +132,14 @@ let _ = pw.finish_island_step(step)`,
   fletch_vk: {
     title: 'Shared Vulkan Renderer Core',
     tagline: 'Pure zero-FFI Vulkan ABI structs, event codes, and VkContext renderer core shared by fletch_linux and fletch_android via service VkSys.',
+    platform: 'Pure (Shared Core)',
+    tier: 'pure',
+    tierLabel: 'Pure · Shared',
+    guideSlug: 'backends',
+  },
+  fletch_metal_core: {
+    title: 'Shared Metal Renderer Core',
+    tagline: 'Pure zero-FFI Metal ABI structs, event codes, and MetalContext renderer core shared by fletch_mac and fletch_ios via service MetalSys.',
     platform: 'Pure (Shared Core)',
     tier: 'pure',
     tierLabel: 'Pure · Shared',
