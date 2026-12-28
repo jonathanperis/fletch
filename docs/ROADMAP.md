@@ -4,8 +4,8 @@ Fletch focuses on a clear product lane: **lean immediate-mode ergonomics, a pure
 
 ## Current Capabilities (`v0.1.0-beta.14`)
 
-- **Modular pure-core DAG:** 8 `caps: []` packages (`fletch_core`, `fletch_audio`, `fletch_physics2d`, `fletch_2d`, `fletch_ui`, `fletch_3d`, `fletch_physics3d`, thin `fletch` umbrella) with zero FFI and zero `std.*` effect leaks.
-- **2D & 3D rendering:** Immediate-mode 2D `Batcher`, KTX2 BC3/BC7/ASTC with `KTXorientation`, analytic AA `Path2D`, 16 `PostFxKind` passes (`AgxTonemap`, Dual-Kawase bloom, SSAO, mist, SSR, CAS, FXAA), 16-light PBR GGX/clearcoat/SSS, CSM/PCSS soft shadows, `Skybox3D`/IBL, retained `GpuMeshId`, instancing, hardware GPU skeletal skinning (`64` bones), glTF 2.0/OBJ, QEM LOD, and single-source WGSL `Shader3D`.
+- **Modular pure-core DAG:** 10 `caps: []` packages (`fletch_core`, `fletch_audio`, `fletch_physics2d`, `fletch_2d`, `fletch_ui`, `fletch_3d`, `fletch_vk`, `fletch_metal_core`, `fletch_physics3d`, thin `fletch` umbrella) with zero FFI and zero `std.*` effect leaks.
+- **2D & 3D rendering:** Immediate-mode 2D `Batcher`, KTX2 BC3/BC7/ASTC with `KTXorientation`, analytic AA `Path2D`, instanced `ShaderQuad2D`, `BlendMode.Screen`/`.Subtract`, 2D stencil masking, `sample_screen` / `copy_render_texture_color`, 16 `PostFxKind` passes (`AgxTonemap`, Dual-Kawase bloom, SSAO, mist, SSR, CAS, FXAA), 16-light PBR GGX/clearcoat/SSS, CSM/PCSS soft shadows, `Skybox3D`/IBL, retained `GpuMeshId`, instancing, hardware GPU skeletal skinning (`64` bones), glTF 2.0/OBJ, QEM LOD, and single-source WGSL `Shader3D`.
 - **Collision & physics:** Separate trace/sweep `CollisionWorld2D/3D` and rigid-body `PhysicsWorld2D/3D` (3-DOF 2D and full 3D), dual-tree SIMD BVHs, anti-ghost `Chain2D`/`TriMesh`, GJK/EPA, bullet CCD, sleep islands, pure 3-phase parallel island stepping, `Ragdoll3D`, XPBD `Cloth3D`, character movers, and `"FPS2"`/`"FPS3"` rollback snapshots.
 - **UI, typography, world & AI:** Zero-global `UiContext` and Studio widgets, pure-Blood TTF/TTC/CFF1/SDF/OpenType (`GSUB`/`GPOS`/bidi) text, `TerrainField` DDA heightfields, prop scatter, decals, `Bvh3D`, `NavMesh3D` funnel pathing, `TileMap2D`, `GridAStar`, `FlowField2D`, flocking, and IK.
 - **Audio, input & replays:** Standalone WAV/FLAC/QOA/streaming Ogg Vorbis I & MP3 codecs, priority voice stealing, 3D spatial audio, DSP (`Reverb`, `Chorus`, `Delay`, `LowPassQ`, `HighShelf`, `SoftClip`), lock-free OS pull-thread audio with hot-plug recovery, 82-key input/IME/gamepad/multi-touch/gestures, OS utilities (`Clipboard`, `FileDialog`, `Shell`), and `"FRPL"` binary replays.
@@ -14,9 +14,9 @@ Fletch focuses on a clear product lane: **lean immediate-mode ergonomics, a pure
 ## Near-Term Priorities
 
 1. **Product-grade documentation & API reference:** Keep `site/src/content/docs/` and `site/scripts/gen-api-docs.mjs` as the single source of truth with thorough `///` doc coverage across all public symbols and drift checks in CI.
-2. **Backend performance & deduplication:** Eliminate remaining Vulkan/Metal GPU stalls (`VkPipelineCache`, deferred resource retirement, slab sub-allocation, lazy Metal PSOs, TBDR early-Z opaque shader, single-pass memoryless MSAA resolve) and deduplicate the Blood wrappers for Linux/Android (`fletch_vk`) and macOS/iOS (`fletch_metal_core`).
-3. **2D indie craft primitives:** Add per-sprite batched custom shaders (`ShaderQuad2D`, 1-draw GPU SDF text), `Screen` and `Subtract` blend modes, 2D stencil masking, `sample_screen` distortion/refraction grabs, single-pass translucent `Path2D` strokes, and a playable zero-import Wasm32 2D showcase.
-4. **Honest benchmark refresh:** Re-run matched-seed head-to-head benchmarks against Box2D, Jolt Physics, and Raylib after backend and batcher optimizations, publishing exact numbers (including total web transfer payload) in [BENCHMARKS.md](BENCHMARKS.md).
+2. **Real-game-driven PBR & post-FX upgrades:** Built-in Charlie velvet sheen in `Material3DExt`, multi-texture 2D aux bindings (`sample_aux(0..3)`), and 12–16 tap Golden-Angle Vogel DoF.
+3. **Backend decoupling & mobile CI:** Decouple native backend packages from the thin `pkg/fletch` umbrella, and graduate iOS/Android from Tier-2 Experimental once Simulator/Emulator runtime CI is funded.
+4. **Rigid-body solver speed:** Narrow remaining active rigid-body pile gaps against Box2D and Jolt Physics without sacrificing pure `caps: []` safety or bit-exact `IslandJob3D` determinism.
 
 ## Explicit Non-Goals
 
@@ -25,7 +25,7 @@ To keep Fletch small, maintainable, and fast across platforms, the following are
 - Hand-rolling a `@compute` WGSL-to-MSL/GLSL/HLSL/WebGPU/CPU transpiler.
 - Speculative SSBO, indirect draw, 4-target MRT, HDR swapchain, multi-window, or `AssetWatch` infrastructure unless a real shipping game requires it.
 - Adding new physics shapes, joints, or soft-body features before optimizing and simplifying the existing split-world stack.
-- Vendor-specific or external C runtime dependencies inside the 8 pure packages.
+- Vendor-specific or external C runtime dependencies inside the 10 pure packages.
 
 ## Support Tiers
 

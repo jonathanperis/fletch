@@ -11,7 +11,7 @@ export const GET: APIRoute = async () => {
 
   const header = `# Fletch — Complete Documentation Reference
 
-> Native 2D/3D game and graphics engine written in Blood ${SITE_META.bloodVersion}. Acyclic 8-package pure DAG (${totalPureLoc.toLocaleString('en-US')} lib LOC, ${totalPureSyms} pub symbols, caps: []), embedded Source-inspired collision, zero-import Wasm32 WebGPU/WebGL2, 7 hardware targets, and ${PROVED_KERNELS.length} statically proved zero-bounds-check kernels.
+> Native 2D/3D game and graphics engine written in Blood ${SITE_META.bloodVersion}. Acyclic ${purePkgs.length}-package pure DAG (${totalPureLoc.toLocaleString('en-US')} lib LOC, ${totalPureSyms} pub symbols, caps: []), embedded Source-inspired collision, zero-import Wasm32 WebGPU/WebGL2, 7 targets, and ${PROVED_KERNELS.length} statically proved zero-bounds-check kernels.
 
 Release: ${SITE_META.version} (${SITE_META.releasesUrl})
 Site: ${SITE_META.siteUrl}
@@ -24,7 +24,7 @@ Snapshot: ${SITE_META.testCount}/${SITE_META.testCount} Linux tests, ${SITE_META
 
 ${WASM_DEMOS.map((d) => `- ${d.wasm.replace('/wasm/', '')}: ${d.bytes} (0 imports) — ${d.title}`).join('\n')}
 
-## 14 Packages (${purePkgs.length} Pure + ${apiData.packages.length - purePkgs.length} Backends)
+## ${apiData.packages.length} Packages (${purePkgs.length} Pure + ${apiData.packages.length - purePkgs.length} Backends)
 
 ${apiData.packages
   .map(
