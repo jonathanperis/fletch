@@ -1,6 +1,6 @@
 # Fletch Engine & Physics Comparison
 
-An objective engineering comparison of Fletch (`v0.1.0-beta.14`) against established game engines and physics libraries. Quantitative numbers come from reproducible runs documented in [BENCHMARKS.md](BENCHMARKS.md).
+An objective engineering comparison of Fletch (`v0.1.0-beta.15`) against established game engines and physics libraries. Quantitative numbers come from reproducible runs documented in [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Structural Strengths
 

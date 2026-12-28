@@ -2,6 +2,27 @@
 
 All notable changes to **Fletch** are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases use Semantic Versioning.
 
+## [0.1.0-beta.15] - 2026-12-28
+
+### Added
+- **Shared pure GPU renderer core packages (`fletch_vk`, `fletch_metal_core`):** Extracted `caps: []` / `test_caps: []` shared Vulkan and Metal wrapper packages used across Linux/Android and macOS/iOS (`10` pure packages + `6` platform backends = `16` total).
+- **2D indie craft primitives across Tier-1 backends and `Headless.Software`:** Instanced `ShaderQuad2D` / `draw_shader_quads`, 1-draw GPU SDF text, `BlendMode.Screen` and `BlendMode.Subtract`, 2D stencil masking (`begin_stencil_mask*`, `begin_stencil_test*`, `end_stencil_mode`), `sample_screen(uv)`, `copy_render_texture_color`, and single-pass translucent `Path2D` strokes.
+- **Lantern Hollow 2D craft showcase:** Pure simulation (`examples/lantern_hollow_core/`) and zero-import Wasm32 web build (`examples/lantern_hollow_web/`), wired into CI (`verify.mjs --lantern`, `verify_browser.mjs --lantern`) and Pages.
+- **Documentation & API gate:** Complete product-grade rewrite of repository guides and `site/src/content/docs/`, full `///` type doc coverage across all 10 pure packages plus `fletch_win` and `fletch_web`, and CI enforcement via `--require-type-docs`.
+
+### Performance
+- **Vulkan (`c_shared/fletch_vk_core.inc`):** Added 16/32 MiB slab sub-allocator with coalescing free lists and persistent host-visible mapping, 3-frame deferred retirement queues eliminating mid-frame `vkDeviceWaitIdle` stalls, `VkPipelineCache` persistence, lazy 2D shader pipeline compilation in `vk_get_2d_st_pipe`, and Android dead-code stripping.
+- **Metal (`c_shared/fletch_metal_core.inc`):** Lazy PSO compilation, TBDR early-Z opaque shader path, single-pass memoryless MSAA resolve, and ARC cleanup fixes.
+- **Web (`pkg/fletch_web`):** Preserved active `extra_lights` across draws in `WebGpuRecorder.record_ext3d`, skipped unchanged static GPU mesh tangent uploads via reuse bit `31`, hash-deduplicated `syncCompressedTextures` mip uploads, added synchronous `webglcontextrestored` rebuild in `createM15WebRenderer`, and raised `--ci-software` Chrome startup timeout to `30s`.
+- **Head-to-head benchmark refresh:** Updated reproducible Section 2 head-to-head numbers against Box2D `v3.2.0`, Jolt `v5.7.0` (profilers/debug/asserts OFF), and Raylib `6.2`, plus bit-exact `IslandJob3D` `4T` multi-island scaling (`2.19–2.39×` solve speedup with `chunk_len = 1`).
+
+### Fixed
+- Linearized sRGB fog color in HDR across Metal, Vulkan, D3D11, WebGPU, WebGL2, `render3d.blood`, and both GPU/CPU paths of `Shader3D`.
+- Mirrored `body_in_joint_island` / `col_hard_count` hard-vs-soft contact partitioning inside `solve_island_job_3d` (`physics3d_parallel.blood`).
+- Replaced magic-float sentinel scraping in `shader_bridge.blood` / `shader_transpile.blood` with exact `_sf_<fi>` index tracking, word-boundary `struct Params` detection, and brace/comment-aware MSL struct scanning.
+- Guarded `pack_skin_palette_into(...)` return counts, fixed Metal drawable rounding (`floor(... + 0.5)`), added `ttf.blood` `rn > 64` intra-row scan guard, wrapped `window_android.blood` raw-handle 2D calls with mutex + `frame_failed`, wired `Softness3D` in joint-island call sites, and expanded `fletch_ui` behavioral tests.
+- Fixed inaccurate code snippets across `site/src/pages/index.astro`, `site/scripts/gen-api-docs.mjs`, and `site/src/content/docs/`, removed sidebar type truncation in `api/[pkg].astro`, and scoped `gen-api-docs.mjs` proof verification to `PROVED_KERNELS` (`92` canonical kernels in `ci/prove_kernels.txt`).
+
 ## [0.1.0-beta.14] - 2026-12-28
 
 ### Added
