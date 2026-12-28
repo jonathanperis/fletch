@@ -5,11 +5,11 @@ section: Start
 order: 2
 ---
 
-Fletch is organized as an **acyclic 8-package pure-Blood DAG** plus six thin platform backends. Every pure package declares `caps: []`, `test_caps: []`, zero FFI, and zero `std.*` effect leaks.
+Fletch is organized as an **acyclic 10-package pure-Blood DAG** plus six thin platform backends. Every pure package declares `caps: []`, `test_caps: []`, zero FFI, and zero `std.*` effect leaks.
 
 ## Pure Engine Packages
 
-Choose only the slice your project needs, or depend on [`fletch`](/fletch/api/fletch/) as a thin umbrella over all seven siblings:
+Choose only the slice your project needs, depend on [`fletch`](/fletch/api/fletch/) as a thin umbrella over the seven core engine siblings, or inspect the two pure shared renderer cores (`fletch_vk`, `fletch_metal_core`) used by the native backends:
 
 | Package | Role | Direct Dependencies |
 |---|---|---|

@@ -40,7 +40,7 @@ let _ = fletch_audio.play_music_sync([music_id])
 Record input streams during playtests and replay them identically inside headless CI (`20 + 44 × N` little-endian bytes, strict bounds/NaN/version checks):
 
 ```blood
-let rec = fletch_core.InputRecorder.new()
+let rec = fletch_core.InputRecorder.new(0u64)
 rec.record_frame(frame_input)
 let wire = rec.finish().to_bytes()
 

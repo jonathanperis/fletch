@@ -66,7 +66,7 @@ let _ = fletch_audio.play_sound_priority(chime, .Sfx, 0.8f32, 0.0f32, 1.0f32, fa
     tierLabel: 'Pure · Tier 1',
     guideSlug: 'simulation',
     example: `let cw = fletch_physics2d.CollisionWorld2D.new(512u64)
-let pw = fletch_physics2d.PhysicsWorld2D.new(256u64)
+let pw = fletch_physics2d.PhysicsWorld2D.new(math.Vec2.new(0.0f32, 980.0f32))
 let _ = pw.step_with_collision(mut cw, 1.0f32 / 60.0f32)`,
   },
   fletch_2d: {
@@ -87,7 +87,7 @@ fletch_2d.draw_text("FLETCH", 16, 16, 16, fletch_core.RAYWHITE)`,
     tier: 'pure',
     tierLabel: 'Pure · Tier 1',
     guideSlug: 'ui-typography',
-    example: `ui.begin_frame(dt)
+    example: `ui.begin_frame()
 if fletch_ui.ui_button(mut ui, 1u32, btn_rect, "Play") {
     start_game()
 }
@@ -811,7 +811,9 @@ if (fs.existsSync(proveTxtPath)) {
 const fletchTsPath = path.join(outDir, 'fletch.ts');
 if (ciKernels.length > 0 && fs.existsSync(fletchTsPath)) {
   const fletchTs = fs.readFileSync(fletchTsPath, 'utf8');
-  const siteKernels = [...fletchTs.matchAll(/\{\s*fn:\s*'([^']+)'/g)].map((m) => m[1]);
+  const pkStart = fletchTs.indexOf('export const PROVED_KERNELS');
+  const pkSlice = pkStart >= 0 ? fletchTs.slice(pkStart, fletchTs.indexOf('];', pkStart) + 2) : fletchTs;
+  const siteKernels = [...pkSlice.matchAll(/\{\s*fn:\s*'([^']+)'/g)].map((m) => m[1]);
   const ciSet = new Set(ciKernels);
   const siteSet = new Set(siteKernels);
   const missing = ciKernels.filter((k) => !siteSet.has(k));

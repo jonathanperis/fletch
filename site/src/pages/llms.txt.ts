@@ -7,7 +7,7 @@ export const GET: APIRoute = () => {
   const totalPureSymbols = purePkgs.reduce((acc, p) => acc + p.symbolCount, 0);
   const body = `# Fletch
 
-> Native 2D/3D game and graphics engine written in Blood ${SITE_META.bloodVersion}. Acyclic 8-package pure DAG (caps: []), embedded Source-inspired collision, zero-import Wasm32 WebGPU/WebGL2, 7 hardware targets, and ${PROVED_KERNELS.length} statically proved zero-bounds-check kernels (${totalPureSymbols} pure pub symbols).
+> Native 2D/3D game and graphics engine written in Blood ${SITE_META.bloodVersion}. Acyclic ${purePkgs.length}-package pure DAG (caps: []), embedded Source-inspired collision, zero-import Wasm32 WebGPU/WebGL2, 7 targets, and ${PROVED_KERNELS.length} statically proved zero-bounds-check kernels (${totalPureSymbols} pure pub symbols).
 
 Canonical site: ${SITE_META.siteUrl}
 Repository: ${SITE_META.repoUrl}
@@ -18,7 +18,7 @@ Current release: ${SITE_META.version} (Blood ${SITE_META.bloodVersion})
 Full docs (single file): ${SITE_META.siteUrl}llms-full.txt
 API Reference: ${SITE_META.siteUrl}api/
 Install (umbrella): \`blood pkg add github:jonathanperis/fletch@${SITE_META.version} --path pkg/fletch\`
-Install (granular): \`blood pkg add github:jonathanperis/fletch@${SITE_META.version} --path pkg/fletch_audio\` (or \`fletch_physics2d\`, \`fletch_2d\`, \`fletch_ui\`, \`fletch_3d\`, \`fletch_physics3d\`, \`fletch_core\`)
+Install (granular): \`blood pkg add github:jonathanperis/fletch@${SITE_META.version} --path pkg/fletch_audio\` (or \`fletch_physics2d\`, \`fletch_2d\`, \`fletch_ui\`, \`fletch_3d\`, \`fletch_vk\`, \`fletch_metal_core\`, \`fletch_physics3d\`, \`fletch_core\`)
 
 ## Documentation
 

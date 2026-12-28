@@ -4,11 +4,13 @@ Fletch is designed around a strict boundary: **the entire engine simulation, ren
 
 ## 1. Pure Core & Acyclic Package DAG
 
-Instead of bundling everything into a monolithic crate or pulling OS dependencies into core libraries, Fletch splits its pure code into 8 acyclic packages:
+Instead of bundling everything into a monolithic crate or pulling OS dependencies into core libraries, Fletch splits its pure code into 10 acyclic packages:
 
 ```text
 fletch_core ──┬── fletch_2d ──┬── fletch_ui
-              │               └── fletch_3d ── fletch_physics3d
+              │               └── fletch_3d ──┬── fletch_physics3d
+              │                               ├── fletch_vk         (shared by fletch_linux, fletch_android)
+              │                               └── fletch_metal_core (shared by fletch_mac, fletch_ios)
               └── fletch_physics2d
 fletch_audio  (independent: depends only on math and flac)
 fletch        (thin umbrella re-exporting nothing foreign; adds Headless.Software + 2D bridges)

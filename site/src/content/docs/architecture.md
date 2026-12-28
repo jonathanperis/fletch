@@ -42,7 +42,7 @@ pub fn step_and_draw(
     let tr = fletch_physics3d.trace_ray_3d(origin, dir, 64.0f32, qf)
     fletch_3d.draw_mesh_3d(mesh, xf, fletch_core.TextureId.NONE, fletch_core.WHITE)
     if tr.hit {
-        let _ = fletch_audio.play_sound_3d(hit_sfx, tr.point, math.Vec3.ZERO, 1.0f32)
+        let _ = fletch_audio.play_sound_3d(hit_sfx, fletch_audio.AudioSource3D.at(tr.point), 1.0f32, false)
     }
 }
 ```

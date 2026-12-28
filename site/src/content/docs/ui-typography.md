@@ -13,10 +13,10 @@ Create a [`UiContext`](/fletch/api/fletch_ui/#uicontext) in your app state, choo
 
 ```blood
 let ui = fletch_ui.UiContext.new(fletch_ui.UiStyle.dark())
-ui.set_font_ttf(ui_font)
+ui.set_font_ttf(move ui_font)
 
 // Inside your frame loop (needs { fletch_2d.Draw, fletch_core.Input }):
-ui.begin_frame(dt)
+ui.begin_frame()
 let split = fletch_ui.ui_split_pane(
     mut ui, 10u32, viewport, .Vertical, inspector_ratio, 0.15f32, 0.45f32, 4
 )
@@ -54,7 +54,7 @@ Load fonts directly from in-memory bytes (`[u8]`):
 
 ```blood
 let atlas = fletch_2d.load_font_sdf(font_bytes, 32.0f32, 4.0f32)?
-fletch_2d.draw_text_sdf(atlas, "FLETCH STUDIO", 24.0f32, 24.0f32, 22.0f32, fletch_core.RAYWHITE)
+fletch_2d.draw_text_sdf(atlas, "FLETCH STUDIO", math.Vec2.new(24.0f32, 24.0f32), 22.0f32, fletch_core.RAYWHITE)
 ```
 
 Both `fletch_ui` and `fletch_2d` remain strictly `caps: []` and compile cleanly into zero-import Wasm32 builds.
