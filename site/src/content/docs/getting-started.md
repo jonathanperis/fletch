@@ -1,20 +1,20 @@
 ---
-title: Getting Started
-description: Install Blood 0.0.22, pick pure Fletch v0.1.0-beta.14 packages, render a deterministic headless frame, and launch a native Metal, Vulkan, or D3D11 window.
+title: Quick Start
+description: Install Blood 0.0.22 and Fletch, render a deterministic headless frame, switch to a live native window, and explore the API reference.
 section: Start
 order: 1
 ---
 
-Fletch is a modular, pure-core 2D/3D game engine written in **Blood `0.0.22`** (`v0.1.0-beta.14`). Its 8 core packages declare `caps: []` and zero FFI, so you can build, test, and verify deterministic frames on any CI runner without a window server or GPU driver.
+Fletch is a modular 2D/3D game and graphics engine written in **Blood `0.0.22`**. All eight engine packages declare zero capabilities (`caps: []`) and zero FFI, so game logic compiles and tests identically in headless CI, native desktop windows, and zero-import Wasm32 browsers.
 
-## Requirements
+## Prerequisites
 
 - **Blood `0.0.22`** installed under `~/.blood/bin` (`export PATH="$HOME/.blood/bin:$PATH"`).
-- **Platform SDKs only when compiling hardware backends:** macOS Xcode/Metal, Linux Vulkan + `shaderc` + Wayland/X11, Windows MSVC/D3D11, or matching Clang/LLD major versions for Wasm32 release ThinLTO.
+- **Platform SDKs** only when building hardware targets: Xcode/Metal (macOS/iOS), Vulkan + `shaderc` + Wayland/X11 (Linux), MSVC/D3D11 (Windows), or matching Clang/LLD major versions for Wasm32 ThinLTO.
 
-## Install into a Project (`v0.1.0-beta.14`)
+## Install Fletch into a Project
 
-Pin either individual pure packages or the thin `pkg/fletch` umbrella (`2,066` lib LOC, depends on all 7 siblings) plus your target backend:
+Add either the thin `fletch` umbrella or only the pure packages you need, plus a backend for your target platform:
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
@@ -23,11 +23,12 @@ blood new my_game && cd my_game
 # Option A: Full pure engine umbrella (caps: [], zero FFI)
 blood pkg add github:jonathanperis/fletch@v0.1.0-beta.14 --path pkg/fletch
 
-# Option B: Granular pure packages (only locks what you use)
+# Option B: Individual pure packages
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.14 --path pkg/fletch_core
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.14 --path pkg/fletch_2d
 blood pkg add github:jonathanperis/fletch@v0.1.0-beta.14 --path pkg/fletch_audio
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.14 --path pkg/fletch_physics2d
 
-# Browser target: pure zero-FFI Wasm32 library (0 JS host imports)
+# Web target (zero FFI, zero callbacks, zero JS imports)
 blood pkg add github:jonathanperis/fletch@v0.1.0-beta.14 --path pkg/fletch_web
 
 # Native desktop target (macOS Metal + CoreAudio example)
@@ -35,18 +36,18 @@ blood pkg add github:jonathanperis/fletch@v0.1.0-beta.14 --path pkg/fletch_mac -
 blood pkg lock && blood pkg fetch
 ```
 
-> **Native audio pull callback:** When adding `fletch_mac`, `fletch_ios`, `fletch_linux`, `fletch_android`, or `fletch_win` from an external `.Git` dependency, add `allow_callbacks: ["fletch_<os>_audio_pull_cb"]` alongside `allow_ffi: true` in your `package.blood` `Dep` entry. Workspace-member dependencies omit `allow_callbacks`. See [Packages & Migration](/fletch/docs/packages/) and [Backends & Wasm32](/fletch/docs/backends/).
+External `.Git` consumers of native OS backends must also declare `allow_callbacks: ["fletch_<os>_audio_pull_cb"]` on the backend dependency in `package.blood`. See [Packages & Project Setup](/fletch/docs/packages/) for copy-paste manifests.
 
-## Your First Deterministic Headless Frame
+## Render a Deterministic Headless Frame
 
-This runnable example mirrors `examples/hello_frame/main.blood`. It renders a `128×96` frame with rounded shapes, a procedural checked sprite texture, `Camera2D`, and bitmap text inside `fletch.Headless.Software`, then encodes a PNG and prints an FNV-1a checksum:
+Because rendering is modeled as typed Blood effects, you can draw sprites, shapes, and text inside `fletch.Headless.Software` with no window or GPU driver, then encode a PNG or assert a checksum:
 
 ```blood
 namespace hello_frame
 
 pub fn main() -> u8 needs { std.sys.Stdio } {
     try {
-        let result = provide { fletch.Headless.Software(128u32, 96u32) } {
+        let out = provide { fletch.Headless.Software(128u32, 96u32) } {
             fletch_2d.clear_background(fletch_core.SLATE)
 
             let sprite_img = fletch_2d.gen_image_checked(
@@ -80,9 +81,9 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
                 fletch.Headless.vertex_count(),
             )
         }
-        let png = fletch_2d.image_encode_png(result.0)?
+        let png = fletch_2d.image_encode_png(out.0)?
         std.sys.Stdio.write_out(
-            "fletch hello_frame: ${result.0.w}x${result.0.h} draws=${result.2} verts=${result.3} png=${png.len()}B fnv1a=${result.1}\n",
+            "hello_frame: ${out.0.w}x${out.0.h} draws=${out.2} verts=${out.3} png=${png.len()}B fnv1a=${out.1}\n",
         )?
         0u8
     } catch {
@@ -92,18 +93,18 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 }
 ```
 
-## Switching to a Live Native Window
+## Run a Live Native Window
 
-Swap only the `provide` block. Drawing, input, and audio calls stay unchanged across macOS Metal, Linux Vulkan, and Windows D3D11:
+Keep your drawing, input, and audio calls identical and swap only the `provide` block at the composition root:
 
 ```blood
 provide {
     fletch_mac.MacSys,
-    fletch_mac.Window("Fletch App", 640u32, 480u32),
+    fletch_mac.Window("My Game", 1280u32, 720u32),
     fletch_mac.CoreAudio(48000u32, false),
 } {
     let chime = fletch_audio.load_sound_clip(
-        fletch_audio.SoundClip.sine(48000u32, 587.33f32, 0.12f32, 0.25f32)
+        fletch_audio.SoundClip.sfx(48000u32, .Coin)
     )
     while !fletch_core.window_should_close() {
         fletch_mac.begin_drawing()
@@ -112,13 +113,15 @@ provide {
             let _ = fletch_audio.play_sound(chime)
         }
         fletch_2d.clear_background(fletch_core.SLATE)
-        fletch_2d.draw_text("LIVE METAL dt=${dt}", 16, 16, 16, fletch_core.RAYWHITE)
+        fletch_2d.draw_text("LIVE dt=${dt}", 16, 16, 16, fletch_core.RAYWHITE)
         fletch_mac.end_drawing()
     }
 }
 ```
 
-## Clone & Verify the Engine Repo
+Replace `fletch_mac` with `fletch_linux` (Vulkan + Wayland/X11 + PulseAudio/ALSA) or `fletch_win` (Direct3D 11 + WASAPI) to run the same loop on Linux or Windows.
+
+## Build the Engine Repository
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
@@ -132,30 +135,20 @@ blood test --skip-tag display
 blood run hello_frame.main
 ```
 
-Expected output:
+Always pass explicit paths (`pkg/ examples/`) to `blood lint` so it skips third-party packages inside `.blood/pkgs/`.
 
-```text
-fletch hello_frame: 128x96 RGBA8 draws=3 verts=760 png=1080B fnv1a=14484642444526898942
-```
+## Finding APIs
 
-Run any interactive example directly with `blood run` (note: `hello_mac`, `star_runner`, `nebula_drift`, and `terra_bot` target macOS `fletch_mac`; on Linux/Windows use `terra_bot_linux` or `terra_bot_win`):
-
-```sh
-blood run hello_mac.main       # macOS
-blood run star_runner.main     # macOS
-blood run nebula_drift.main    # macOS
-blood run terra_bot.main       # macOS (or terra_bot_linux.main / terra_bot_win.main)
-```
-
-> Always pass explicit paths to `blood lint pkg/ examples/` so the linter skips `.blood/pkgs/`.
-
-## Discovering Live Signatures
-
-Query the pinned Blood compiler instead of guessing signatures:
+- Browse every public struct, enum, service, layer, function, and constant — complete with fields, variants, effects, and GitHub source links — in the [API Reference](/fletch/api/).
+- Query the pinned Blood compiler directly from your terminal:
 
 ```sh
 blood map --sig 'fletch_3d.NavMesh3D.*'
 blood show --docs fletch_physics3d.Cloth3D.step
 ```
 
-You can also browse every public type, service, layer, function, and constant in the auto-generated [API Reference](/fletch/api/).
+## Next Steps
+
+- Understand the package graph in [Packages & Project Setup](/fletch/docs/packages/).
+- Learn how typed effects replace global state in [Architecture & Effects](/fletch/docs/architecture/).
+- Jump straight into [2D Rendering & PostFX](/fletch/docs/rendering-2d/) or [3D Rendering, PBR & Shaders](/fletch/docs/rendering/).

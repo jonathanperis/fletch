@@ -1,19 +1,19 @@
 ---
-title: 2D Rendering, Paths & PostFX
-description: fletch_2d guide covering Camera2D, zero-alloc Batcher, textures and mipmaps, HDR/MSAA render targets, analytic Path2D vectors, 16 PostFX passes, sprites, particles, and trails.
+title: 2D Rendering & PostFX
+description: Draw sprites, shapes, tilemaps, analytic vector paths, compressed textures, render targets, HDR bloom, and custom WGSL post-processing using fletch_2d.
 section: Rendering & UI
 order: 4
 ---
 
-Everything for 2D rendering lives in **`pkg/fletch_2d`** (`caps: []`, zero FFI). Commands flow identically through `fletch.Headless.Software`, Metal, Vulkan, D3D11, WebGPU, and WebGL2.
+All 2D drawing lives in [`pkg/fletch_2d`](/fletch/api/fletch_2d/) (`caps: []`, zero FFI). Commands execute identically across `Headless.Software`, Metal, Vulkan, D3D11, WebGPU, and WebGL2.
 
-## Zero-Alloc Batcher & Primitives
+## Batcher, Primitives & `Camera2D`
 
-`Batcher` packs 20-byte `@repr(C)` `Vertex2D` quads and triangles into `DrawCmd` runs with zero steady-state allocations. On Apple M1 Metal (`--release`), the zero-mutex 3-slot staging ring pushes **250,000 bunnies (1M vertices/frame) in `9.93 ms` (`100 fps`)**.
+[`Batcher`](/fletch/api/fletch_2d/#batcher) packs 20-byte `Vertex2D` quads and triangles into coalesced `DrawCmd` runs with zero steady-state allocations.
 
-- **Shapes:** filled/outlined rectangles, rounded rects, circles, rings, sectors, polygons, Bezier curves, gradients, ellipses, 9-slice `NPatchInfo`, and joined polyline strokes.
-- **Camera2D:** `begin_mode_2d(cam)` / `end_mode_2d()` plus `get_screen_to_world_2d` and `get_world_to_screen_2d` matching identically between software and GPU paths.
-- **Tilemaps:** `fletch_2d.draw_tilemap(map, atlas, cols, origin, view_rect, tint)` performs camera-culled tile batching against `fletch_core.TileMap2D`.
+- **Shapes:** filled and outlined rectangles, rounded rects, circles, rings, sectors, ellipses, polygons, gradients, Bezier curves, 9-slice `NPatchInfo`, and joined polyline strokes.
+- **Camera2D:** wrap world-space draws in `begin_mode_2d(cam)` / `end_mode_2d()`. Convert pointer coordinates with `get_screen_to_world_2d` and `get_world_to_screen_2d`.
+- **Tilemaps:** batch camera-culled tiles from a `fletch_core.TileMap2D` via `fletch_2d.draw_tilemap(map, atlas, cols, origin, view_rect, tint)`.
 
 ```blood
 fletch_2d.clear_background(fletch_core.SLATE)
@@ -23,30 +23,30 @@ fletch_2d.draw_texture_pro(sprite, src_rect, dst_rect, origin, angle_deg, fletch
 fletch_2d.end_mode_2d()
 ```
 
-## Textures, Color Space & Compressed Uploads
+## Textures, Color Space & KTX2
 
-- **Generational handles:** `fletch_core.TextureId` backed by `TextureSlotMap`.
-- **Explicit color space:** `load_texture_srgb` / `TextureColorSpace.{Srgb, Linear}` with proved sRGB-to-linear decode (`srgb_rgba8_to_linear_batch`, `18/0` proved).
-- **Updates & filtering:** `update_texture`, `update_texture_rec`, `Nearest`/`Bilinear`/`Trilinear` filtering with automatic mip regeneration, `1x`–`16x` anisotropy, and `Clamp`/`Repeat` wrapping.
-- **Compressed textures:** KTX2 v2 (`BC3`, `BC7`, `ASTC4x4`, sRGB variants) uploaded directly on hardware backends, with §3.11 `"KTXorientation"` (`"ru"`/`"rd"` -> `orientation_y_up`), `Ktx2Texture.flip_y()` (`Rgba8*` and `Bc3*`, returning `false` without mutating for multi-block non-multiple-of-4 `Bc3*`/`Bc7*`/`Astc4x4*`), and `encode_ktx2_with_orientation`.
-- **Procedural generators:** `gen_image_checked`, gradients, and deterministic `pkg/noise` Perlin/Simplex/Cellular helpers.
+- **Handles & updates:** `load_texture_from_image`, `load_texture_srgb`, `update_texture`, and `update_texture_rec` manage `fletch_core.TextureId` slots.
+- **Color space:** use `load_texture_srgb` or `TextureColorSpace.Srgb` for albedo/color art and `.Linear` for data maps (normal, roughness, metallic).
+- **Filtering & wrapping:** `Nearest`, `Bilinear`, `Trilinear` (with automatic mip regeneration on update), `1x`–`16x` anisotropy, and `Clamp` / `Repeat`.
+- **KTX2 v2 compression:** upload `BC3`, `BC7`, and `ASTC4x4` textures (including sRGB variants) directly to hardware backends. KVD `"KTXorientation"` (`"ru"`/`"rd"`) populates `orientation_y_up`; `Ktx2Texture.flip_y()` handles `Rgba8*` and `Bc3*` safely.
+- **Procedural generation:** build checkerboards, gradients, and deterministic noise images using `gen_image_checked` and Blood's `pkg/noise`.
 
-## Render Targets, HDR & Blend/Scissor Modes
+## Render Targets, Blend & Scissor Modes
 
-Nest offscreen `fletch_core.RenderTextureId` passes for post-processing, minimaps, or split-screen UI:
+Nest offscreen `fletch_core.RenderTextureId` targets for post-processing, minimaps, or split-screen composition:
 
 - **LDR `RGBA8`:** `load_render_texture(w, h)`.
-- **MSAA:** `load_render_texture_msaa(w, h, samples)` (`4×` hardware MSAA + depth resolve on native GPU backends; `2×2` supersampled resolve in `Headless.Software`).
-- **Linear HDR `RGBA16F` + `Depth32F`:** `load_render_texture_hdr(w, h)` exposes `render_texture_color(rt)` and readable `render_texture_depth(rt)` (plus `copy_render_texture_depth` for mid-pass sampling).
+- **MSAA:** `load_render_texture_msaa(w, h, samples)` (`4×` hardware resolve on GPU backends; `2×2` supersampled resolve in `Headless.Software`).
+- **Linear HDR `RGBA16F` + readable `Depth32F`:** `load_render_texture_hdr(w, h, samples)` exposes both `render_texture_color(rt)` and `render_texture_depth(rt)` (plus `copy_render_texture_depth` for mid-pass reads).
 - **Blend & scissor:** `begin_blend_mode(.Alpha | .Additive | .Multiply | .Premultiplied)` and pixel-space `begin_scissor_mode` / `end_scissor_mode`.
 
 ## Analytic Vector Paths (`Path2D`)
 
-`Path2D` renders crisp resolution-independent vector art without pulling external C libraries:
+[`Path2D`](/fletch/api/fletch_2d/#path2d) renders resolution-independent vector art with zero external C libraries:
 
-- Primitives: `move_to`, `line_to`, `quad_to`, `cubic_to`, affine-invariant `ellipse_arc`, `arc_to`, `rect`, `round_rect` (with negative-radius normalization), `circle`, `ellipse`, and `close`.
-- Dashing & joins: configurable `LineCap` / `LineJoin` strokes (`path2d_tessellate_stroke_quads`, `25/0` proved), `NonZero` and `EvenOdd` fill rules, and Citardauq `tight_bounds`.
-- Dual output: GPU batch emission via `draw_path_fill` / `draw_path_stroke` or CPU analytic AA via `Framebuffer.fill_path_aa` / `Framebuffer.stroke_path_aa`.
+- **Geometry:** `move_to`, `line_to`, `quad_to`, `cubic_to`, affine-invariant `ellipse_arc`, `arc_to`, `rect`, `round_rect`, `circle`, `ellipse`, and `close`.
+- **Strokes & fills:** configurable `LineCap` / `LineJoin`, dashing, `NonZero` and `EvenOdd` fill rules, and analytical tight bounding boxes.
+- **Dual rendering:** emit GPU batches with `draw_path_fill` / `draw_path_stroke`, or render analytic anti-aliased pixels directly into a CPU `Framebuffer` with `fill_path_aa` / `stroke_path_aa`.
 
 ```blood
 let p = fletch_2d.Path2D.new()
@@ -57,35 +57,37 @@ fletch_2d.draw_path_fill(p, fletch_core.GOLD, .NonZero)
 fletch_2d.draw_path_stroke(p, 2.5f32, .Round, .Round, fletch_core.RAYWHITE)
 ```
 
-## 16 Built-In `PostFxKind` Passes & Custom WGSL 2D Shaders
+## Post-Processing & Custom WGSL 2D Shaders
 
-Write fragment shaders once in WGSL via `pkg/shader`. Codegen is lazy per backend — unused emitters are stripped by LLVM ThinLTO.
+Write fragment shaders once in WGSL via `pkg/shader`. Each backend compiles lazily so unused emitters drop out of Wasm32 ThinLTO builds.
 
-| Category | `PostFxKind` Presets |
+Sixteen built-in [`PostFxKind`](/fletch/api/fletch_2d/#postfxkind) presets ship out of the box:
+
+| Category | Presets |
 |---|---|
-| Tone & Grade | `Passthrough`, `AgxTonemap` (`agx_tonemap_buffer` `18/0` proved), `VignetteGrade`, `CasSharpen` (AMD FidelityFX CAS), `Fxaa` (simplified single-step perceptual-luma FXAA) |
+| Tone & Grade | `Passthrough`, `AgxTonemap`, `VignetteGrade`, `CasSharpen`, `Fxaa` |
 | Bloom & Glow | `Bloom`, `DualKawaseDown`, `DualKawaseUp` (`DualKawaseBloomChain`) |
-| Depth & Diorama | `TiltShiftDof`, `SsaoContactShadow`, `VolumetricMist`, `Ssr` (Screen-Space Reflections) |
-| Stylized & Screen | `CrtScanline`, `ChromaticAberration`, `WaterRipple`, `EdgeDetect` |
+| Depth & Atmosphere | `TiltShiftDof`, `SsaoContactShadow`, `VolumetricMist`, `Ssr` |
+| Stylized | `CrtScanline`, `ChromaticAberration`, `WaterRipple`, `EdgeDetect` |
 
-On HDR `RGBA16F` targets, output clamps automatically widen to `65504.0` RGB. Depth-aware passes read the scene `Depth32F` attachment directly via `draw_postfx_depth`:
+On linear HDR `RGBA16F` targets, output ranges widen to `65504.0` RGB. Depth-aware effects read the scene `Depth32F` attachment directly via `draw_postfx_depth`:
 
 ```blood
-let hdr_rt = fletch_2d.load_render_texture_hdr(1280u32, 720u32)
+let hdr_rt = fletch_2d.load_render_texture_hdr(1280u32, 720u32, 1u32)
 fletch_2d.begin_texture_mode(hdr_rt)
-// ... render 2D or 3D scene ...
+// Draw 2D or 3D scene...
 fletch_2d.end_texture_mode()
 
 let ssao = fletch_2d.PostFxPass.ssao_contact_shadow(1280.0f32, 720.0f32, 0.35f32, 1.0f32)
 fletch_2d.draw_postfx_depth(ssao, fletch_2d.render_texture_color(hdr_rt), fletch_2d.render_texture_depth(hdr_rt), full_rect, t)
-fletch_2d.draw_postfx(fletch_2d.PostFxPass.agx(1.0f32, 1.0f32), hdr_color, full_rect, t)
+fletch_2d.draw_postfx(fletch_2d.PostFxPass.agx(1.0f32, 1.0f32), fletch_2d.render_texture_color(hdr_rt), full_rect, t)
 ```
 
-> Pass `gamma: 1.0f32` to `PostFxPass.agx` when outputting to an sRGB swapchain or already-linearized framebuffer — AgX contrast approximation outputs display-encoded sRGB, so `2.2` double-encodes shadows.
+> Pass `gamma: 1.0f32` to `PostFxPass.agx` when targeting an sRGB swapchain or already-encoded framebuffer so shadows are not double-gamma-encoded.
 
-## Sprites, 2D Particles & Tapered Trails
+## Sprites, Particles & Trails
 
-- **Flipbooks:** `SpriteSheet`, `SpriteClip` (`Once`/`Loop`/`PingPong`), `SpriteAnimator`, `SpriteStateMachine`, and batch `step_sprite_animators` (`5/0` proved, **`7.9 ns`/animator**).
-- **Particles:** Fixed-capacity swap-remove `ParticleEmitter2D` (`update` `9/0` proved, zero alloc). For world collision bounces, call `fletch.update_particles_2d_in_world(mut em2d, dt, cw, qf, bounce)` from the umbrella package.
-- **Trails:** Ring-buffered `Trail2D` with tapered strip generation (`trail2d_build_mesh_into`, `66/0` proved).
-- **Software rasterizer:** `Framebuffer` uses portable `std.simd` (`u8x16`/`u32x4`) spans (`fb_blend_span_alpha_simd`, `45/0` proved), reusable `BlurScratch` triple-box Gaussian approximation, and `image_encode_png`.
+- **Flipbooks:** `SpriteSheet`, `SpriteClip` (`Once`, `Loop`, `PingPong`), `SpriteAnimator`, `SpriteStateMachine`, and batch `step_sprite_animators`.
+- **Particles:** fixed-capacity swap-remove `ParticleEmitter2D` with zero steady-state allocations. For collision bounces against a `CollisionWorld2D`, call `fletch.update_particles_2d_in_world`.
+- **Trails:** ring-buffered `Trail2D` with tapered strip generation via `trail2d_build_mesh_into`.
+- **Software rasterizer:** [`Framebuffer`](/fletch/api/fletch_2d/#framebuffer) provides portable SIMD span blending, triple-box Gaussian blur (`BlurScratch`), analytic path AA, and `image_encode_png`.
