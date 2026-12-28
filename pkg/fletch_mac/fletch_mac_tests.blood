@@ -2896,3 +2896,86 @@ test "B16 Metal mesh_create >16 skinned slot growth, skybox shadow guard, non-un
     }
     assert mismatch <= 100u32
 }
+
+@target(os: "macos")
+test "PR 2A-2a Metal lazy PSOs, TBDR opaque shader, single-pass MSAA resolve, cached sky dome, and V-P0-22" {
+    let sky_src = "fn frag(v: VOut3D) -> vec4f { return vec4f(0.2 + 0.1 * v.nrm.y, 0.4, 0.85, 1.0); }\n"
+    let cube = fletch_3d.gen_mesh_cube(1.2f32, 1.2f32, 1.2f32, fletch_core.Rgba.rgb(220u8, 120u8, 60u8))
+    let cam = fletch_3d.Camera3D { position: math.Vec3.new(0.0f32, 1.0f32, 4.0f32), target: math.Vec3.ZERO, fovy: 45.0f32 }
+    let (img_op, img_al, img_msaa, img_sky1, img_sky2, failed_over) = provide { MacSys, fletch_mac.Offscreen(64u32, 48u32) } {
+        let ssh = fletch_3d.load_shader_3d_wgsl("pr2a2_sky", sky_src)?
+        // 1. Opaque (no discard_fragment) vs Alpha (discard_fragment) lazy PSOs.
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.begin_render_state_3d(fletch_core.RenderState3D { depth_test: .Less, depth_write: true, cull_mode: .Back, blend_mode: .Opaque })
+        fletch_3d.draw_mesh_3d(cube, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE)
+        fletch_3d.end_render_state_3d()
+        fletch_3d.end_mode_3d()
+        let io = fletch_mac.Offscreen.snapshot_image()
+        assert !fletch_mac.Offscreen.last_frame_failed()
+
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.begin_render_state_3d(fletch_core.RenderState3D { depth_test: .Less, depth_write: true, cull_mode: .Back, blend_mode: .Alpha })
+        fletch_3d.draw_mesh_3d(cube, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE)
+        fletch_3d.end_render_state_3d()
+        fletch_3d.end_mode_3d()
+        let ia = fletch_mac.Offscreen.snapshot_image()
+        assert !fletch_mac.Offscreen.last_frame_failed()
+
+        // 2. 4x MSAA HDR RT single-pass resolve + depth readback without second pass.
+        let rt_msaa = fletch_2d.load_render_texture_hdr(64u32, 48u32, 4u32)
+        let dst = fletch_core.RectF.new(0.0f32, 0.0f32, 64.0f32, 48.0f32)
+        fletch_2d.begin_texture_mode(rt_msaa)
+        fletch_2d.clear_background(fletch_core.Rgba.rgb(16u8, 24u8, 40u8))
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.begin_render_state_3d(fletch_core.RenderState3D { depth_test: .Less, depth_write: true, cull_mode: .Back, blend_mode: .Opaque })
+        fletch_3d.draw_mesh_3d(cube, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE)
+        fletch_3d.end_render_state_3d()
+        fletch_3d.end_mode_3d()
+        fletch_2d.end_texture_mode()
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_2d.draw_postfx_depth(fletch_2d.PostFxPass.ssao_contact(4.0f32, 0.008f32, 1.5f32, 0.9f32), fletch_2d.render_texture_color(rt_msaa), fletch_2d.render_texture_depth(rt_msaa), dst, 0.0f32)
+        let im = fletch_mac.Offscreen.snapshot_image()
+        assert !fletch_mac.Offscreen.last_frame_failed()
+        assert fletch_2d.unload_render_texture(rt_msaa)
+
+        // 3. Cached sky dome across 2 frames.
+        let sky = fletch_3d.Skybox3D {
+            zenith: fletch_core.BLUE, horizon: fletch_core.SKYBLUE, ground: fletch_core.BLACK,
+            sun_dir: math.Vec3.Y, ibl_strength: 0.0f32, sun_glow: 0.0f32,
+            sky_shader: ssh, time_sec: 0.5f32,
+        }
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.draw_skybox_3d(sky)
+        fletch_3d.end_mode_3d()
+        let is1 = fletch_mac.Offscreen.snapshot_image()
+        assert !fletch_mac.Offscreen.last_frame_failed()
+
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.draw_skybox_3d(sky)
+        fletch_3d.end_mode_3d()
+        let is2 = fletch_mac.Offscreen.snapshot_image()
+        assert !fletch_mac.Offscreen.last_frame_failed()
+
+        // 4. V-P0-22: > MAX_BONES (65 matrices) must fail explicitly instead of silently truncating.
+        let gm = fletch_3d.load_mesh_gpu(cube)
+        assert !gm.is_none()
+        let over_mats: Vec<math.Mat4> = Vec.filled(65u64, math.Mat4.IDENTITY)
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.draw_mesh_gpu_skinned_instanced(gm, [fletch_3d.Instance3D.from_transform(math.Mat4.IDENTITY, fletch_core.WHITE)], fletch_core.TextureId.NONE, over_mats)
+        fletch_3d.end_mode_3d()
+        let fo = fletch_mac.Offscreen.last_frame_failed()
+        assert fletch_3d.unload_mesh_gpu(gm)
+        (io, ia, im, is1, is2, fo)
+    }
+    assert failed_over
+    assert b14_mac_diff_px(img_op, img_al) <= 8u32
+    assert fletch_2d.image_get_pixel(img_op, 32u32, 24u32).r > 80u8
+    assert fletch_2d.image_get_pixel(img_msaa, 32u32, 24u32).r > 10u8
+    assert b14_mac_diff_px(img_sky1, img_sky2) == 0u32
+    assert fletch_2d.image_get_pixel(img_sky1, 32u32, 16u32).b > 120u8
+}

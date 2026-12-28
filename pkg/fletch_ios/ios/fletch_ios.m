@@ -5,7 +5,6 @@
 #include <TargetConditionals.h>
 #if TARGET_OS_IPHONE
 #import <UIKit/UIKit.h>
-#import <QuartzCore/CADisplayLink.h>
 #else
 #import <AppKit/AppKit.h>
 #endif
@@ -143,7 +142,6 @@ static int32_t map_mac_keycode(unsigned short keycode) {
     FLETCH_MTL_COMMON_IVARS
 #if TARGET_OS_IPHONE
     UIView *metalView;
-    CADisplayLink *displayLink;
 #else
     NSWindow *window;
     NSView *metalView;
@@ -299,6 +297,18 @@ static size_t fletch_ios_utf8_trunc_len(const char *s, size_t totalLen, size_t m
     metalLayer.drawableSize = CGSizeMake((CGFloat)dw, (CGFloat)dh);
     [self pushEventKind:FLETCH_IOS_EV_RESIZE code:0u a:(float)newW b:(float)newH];
 }
+
+- (void)windowDidResignKey:(NSNotification *)notification {
+    (void)notification;
+    if (cursorLocked) {
+        CGAssociateMouseAndMouseCursorPosition(true);
+        cursorLocked = NO;
+    }
+    if (cursorHidden) {
+        [NSCursor unhide];
+        cursorHidden = NO;
+    }
+}
 #endif
 
 - (void)dealloc {
@@ -354,6 +364,8 @@ static size_t fletch_ios_utf8_trunc_len(const char *s, size_t totalLen, size_t m
     rtFree = NULL;
     if (shaderSlots != NULL) {
         for (size_t i = 0; i < shaderLen; i++) {
+            shaderSlots[i].vs = nil;
+            shaderSlots[i].fs = nil;
             for (int f = 0; f < 3; f++) {
                 for (int b = 0; b < 4; b++) {
                     shaderSlots[i].pso[f][b] = nil;
@@ -371,6 +383,13 @@ static size_t fletch_ios_utf8_trunc_len(const char *s, size_t totalLen, size_t m
     shaderFree = NULL;
     if (shader3dSlots != NULL) {
         for (size_t i = 0; i < shader3dLen; i++) {
+            shader3dSlots[i].vs = nil;
+            shader3dSlots[i].vsInst = nil;
+            shader3dSlots[i].vsSkinInst = nil;
+            shader3dSlots[i].vsShadow = nil;
+            shader3dSlots[i].vsShadowInst = nil;
+            shader3dSlots[i].vsShadowSkinInst = nil;
+            shader3dSlots[i].fs = nil;
             for (int f = 0; f < 3; f++) {
                 for (int b = 0; b < 5; b++) {
                     shader3dSlots[i].pso[f][b] = nil;
@@ -785,7 +804,11 @@ uint64_t fletch_ios_window_create(const char *title, uint32_t w, uint32_t h) {
             s = 1.0;
         }
         layer.contentsScale = s;
-        layer.drawableSize = CGSizeMake((CGFloat)w * s, (CGFloat)h * s);
+        uint32_t dw = (uint32_t)((double)w * (double)s + 0.5);
+        uint32_t dh = (uint32_t)((double)h * (double)s + 0.5);
+        if (dw < 1u) dw = 1u;
+        if (dh < 1u) dh = 1u;
+        layer.drawableSize = CGSizeMake((CGFloat)dw, (CGFloat)dh);
         win.contentView = view;
         [win center];
         [win makeKeyAndOrderFront:nil];
@@ -859,12 +882,7 @@ void fletch_ios_destroy(uint64_t handle) {
                 ctx->hapticUsingDefault[hi] = NO;
             }
         }
-#if TARGET_OS_IPHONE
-        if (ctx->displayLink != nil) {
-            [ctx->displayLink invalidate];
-            ctx->displayLink = nil;
-        }
-#else
+#if !TARGET_OS_IPHONE
         if (ctx->window != nil) {
             ctx->window.delegate = nil;
             [ctx->window close];

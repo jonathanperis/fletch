@@ -20,6 +20,10 @@ pub struct MacContext {
     pub shadow_failed: bool = false
     pub skybox: fletch_3d.Skybox3D
     pub has_ibl: bool = false
+    pub sky_dome_mesh: fletch_core.GpuMeshId = fletch_core.GpuMeshId.NONE
+    pub ext_3d_dirty: bool = true
+    pub pbr_maps_dirty: bool = true
+    pub live_pbr_maps: fletch_3d.PbrMaterialMaps = fletch_3d.PbrMaterialMaps.default()
     pub cmd_scratch: Vec<MetalDrawCmd>
     pub event_scratch: Vec<MacEvent>
     pub gamepad_scratch: Vec<MacGamepad>
@@ -127,6 +131,9 @@ pub fn MacContext.new_window(title: str, width: u32, height: u32) -> MacContext 
 
 pub fn MacContext.destroy(move ctx: MacContext) needs { MacSys } {
     if ctx.handle != 0u64 {
+        if !ctx.sky_dome_mesh.is_none() && ctx.sky_dome_mesh.gen != 0u32 {
+            let _ = MacSys.mesh_destroy(ctx.handle, ctx.sky_dome_mesh.id, ctx.sky_dome_mesh.gen)
+        }
         MacSys.destroy(ctx.handle)
     }
 }
@@ -626,6 +633,8 @@ pub fn MacContext.end_mode_3d(mut ctx: MacContext) needs { MacSys } {
     MacSys.set_material_maps(ctx.handle, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
     MacSys.set_render_state_3d(ctx.handle, 0u32, 1u32, 0u32, 0u32)
     ctx.render_state_3d_active = false
+    ctx.ext_3d_dirty = true
+    ctx.pbr_maps_dirty = true
     ctx.sync_ext_3d()
     ctx.batch3d.end_camera()
 }
@@ -659,9 +668,10 @@ priv fn pack_metal_scene3d(s: view fletch_3d.Shader3DSceneUniforms) -> MetalShad
     }
 }
 
-priv fn MacContext.sync_ext_3d(ctx: view MacContext) needs { MacSys } {
-    if ctx.handle == 0u64 { return }
+priv fn MacContext.sync_ext_3d(mut ctx: MacContext) needs { MacSys } {
+    if ctx.handle == 0u64 || !ctx.ext_3d_dirty { return }
     MacSys.set_ext_3d(ctx.handle, pack_metal_ext(ctx.batch3d.material_ext, ctx.batch3d.fog, ctx.csm_cfg, ctx.batch3d.extra_lights))
+    ctx.ext_3d_dirty = false
 }
 
 priv fn MacContext.push_active_custom_shader_3d(mut ctx: MacContext, cam: fletch_3d.Camera3D, model: math.Mat4, w: u32, h: u32) needs { MacSys } {
@@ -696,18 +706,21 @@ priv fn MacContext.push_active_custom_shader_3d(mut ctx: MacContext, cam: fletch
 pub fn MacContext.set_material_ext_3d(mut ctx: MacContext, ext: fletch_3d.Material3DExt) needs { MacSys } {
     ctx.flush_3d()
     ctx.batch3d.set_material_ext(ext)
+    ctx.ext_3d_dirty = true
     ctx.sync_ext_3d()
 }
 
 pub fn MacContext.set_fog_3d(mut ctx: MacContext, fog: fletch_3d.Fog3D) needs { MacSys } {
     ctx.flush_3d()
     ctx.batch3d.set_fog(fog)
+    ctx.ext_3d_dirty = true
     ctx.sync_ext_3d()
 }
 
 pub fn MacContext.set_extra_lights_3d(mut ctx: MacContext, extra: fletch_3d.ExtraLights3D) needs { MacSys } {
     ctx.flush_3d()
     ctx.batch3d.set_extra_lights(extra)
+    ctx.ext_3d_dirty = true
     ctx.sync_ext_3d()
 }
 
@@ -729,9 +742,11 @@ pub fn MacContext.begin_shadow_cascade_3d(mut ctx: MacContext, cascade: u32, con
     let env = pack_metal_env(c_cfg, ctx.skybox, ctx.has_ibl, ctx.batch3d.pbr_maps.occlusion_strength)
     if MacSys.begin_shadow_cascade_3d(ctx.handle, if cascade == 0u32 { 0u32 } else { 1u32 }, sz, env) == 0 {
         ctx.shadow_active = false; ctx.shadow_failed = true; ctx.csm_cfg.enabled = false; ctx.shadow_cfg.enabled = false
+        ctx.ext_3d_dirty = true
         MacSys.shadow_clear(ctx.handle)
         return
     }
+    ctx.ext_3d_dirty = true
     ctx.sync_ext_3d()
     ctx.shadow_active = true
     ctx.shadow_failed = false
@@ -810,11 +825,20 @@ priv fn live_metal_pbr_maps(handle: u64, maps: fletch_3d.PbrMaterialMaps) -> fle
     maps.mask_flags(mask)
 }
 
+priv fn MacContext.resolve_live_pbr_maps(mut ctx: MacContext) -> fletch_3d.PbrMaterialMaps needs { MacSys } {
+    if ctx.pbr_maps_dirty {
+        ctx.live_pbr_maps = live_metal_pbr_maps(ctx.handle, ctx.batch3d.pbr_maps)
+        ctx.pbr_maps_dirty = false
+    }
+    ctx.live_pbr_maps
+}
+
 pub fn MacContext.set_material_maps_3d(mut ctx: MacContext, maps: fletch_3d.PbrMaterialMaps) needs { MacSys } {
     if maps == ctx.batch3d.pbr_maps { return }
     ctx.flush_3d()
     ctx.batch3d.set_material_maps(maps)
-    let live = live_metal_pbr_maps(ctx.handle, maps)
+    ctx.pbr_maps_dirty = true
+    let live = ctx.resolve_live_pbr_maps()
     MacSys.set_material_maps(
         ctx.handle,
         live.normal_map.id, live.normal_map.gen,
@@ -857,6 +881,7 @@ pub fn MacContext.begin_shadow_pass_3d(mut ctx: MacContext, config: fletch_3d.Sh
         enabled: true,
     }
     ctx.csm_cfg.enabled = false
+    ctx.ext_3d_dirty = true
     ctx.sync_ext_3d()
     let env = pack_metal_env(ctx.shadow_cfg, ctx.skybox, ctx.has_ibl, ctx.batch3d.pbr_maps.occlusion_strength)
     if MacSys.shadow_begin(ctx.handle, sz, env) == 0 {
@@ -891,6 +916,7 @@ pub fn MacContext.end_shadow_pass_3d(mut ctx: MacContext) needs { MacSys } {
     ctx.shadow_active = false
     if ctx.handle != 0u64 && MacSys.shadow_end(ctx.handle) == 0 {
         ctx.shadow_cfg.enabled = false
+        ctx.ext_3d_dirty = true
         MacSys.shadow_clear(ctx.handle)
     }
 }
@@ -901,6 +927,7 @@ pub fn MacContext.clear_shadow_map_3d(mut ctx: MacContext) needs { MacSys } {
     ctx.shadow_failed = false
     ctx.shadow_cfg.enabled = false
     ctx.csm_cfg.enabled = false
+    ctx.ext_3d_dirty = true
     if ctx.handle != 0u64 {
         MacSys.shadow_clear(ctx.handle)
         ctx.sync_ext_3d()
@@ -946,14 +973,22 @@ pub fn MacContext.draw_skybox_3d(mut ctx: MacContext, sky: fletch_3d.Skybox3D) n
         let saved_bm = ctx.blend_mode
         let s_hi = std.f32.max(cam.z_far * 0.92f32, 0.5f32)
         let s = std.f32.clamp(cam.z_far * 0.85f32, std.f32.min(std.f32.max(cam.z_near * 2.0f32, 0.5f32), s_hi), s_hi)
-        let dome = fletch_3d.gen_sky_dome_mesh(16u32, 32u32)
+        if ctx.sky_dome_mesh.is_none() || !ctx.is_mesh_gpu_valid(ctx.sky_dome_mesh) {
+            let dome = fletch_3d.gen_sky_dome_mesh(16u32, 32u32)
+            ctx.sky_dome_mesh = ctx.load_mesh_gpu(dome)
+        }
         let xf = math.Mat4.from_scale_rotation_translation(math.Vec3.new(s, s, s), math.Quat.IDENTITY, cam.position)
         let insts: [fletch_3d.Instance3D; 1] = [fletch_3d.Instance3D.from_transform(xf, fletch_core.WHITE)]
         MacSys.set_blend_mode(ctx.handle, 0u32)
         ctx.begin_render_state_3d(fletch_core.RenderState3D { depth_test: .LessEqual, depth_write: false, cull_mode: .None, blend_mode: .Alpha })
         ctx.active_shader_3d = sky.sky_shader
         ctx.active_shader_3d_time = sky.time_sec
-        ctx.draw_mesh_instanced_3d(dome, insts, fletch_core.TextureId.NONE)
+        if !ctx.sky_dome_mesh.is_none() {
+            ctx.draw_mesh_gpu_instanced(ctx.sky_dome_mesh, insts, fletch_core.TextureId.NONE)
+        } else {
+            let dome = fletch_3d.gen_sky_dome_mesh(16u32, 32u32)
+            ctx.draw_mesh_instanced_3d(dome, insts, fletch_core.TextureId.NONE)
+        }
         ctx.flush_3d()
         ctx.active_shader_3d = saved_sh
         ctx.active_shader_3d_time = saved_t
@@ -1015,7 +1050,7 @@ pub fn MacContext.draw_mesh_instanced_3d(
     let ah = MacSys.height(ctx.handle)
     ctx.sync_ext_3d()
     ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, aw, ah)
-    let live = live_metal_pbr_maps(ctx.handle, ctx.batch3d.pbr_maps)
+    let live = ctx.resolve_live_pbr_maps()
     let u = uniforms_from_camera(cam, ctx.batch3d.light_rig, ctx.batch3d.material, live, aw, ah)
     let cmds: [MetalDrawCmd; 1] = [MetalDrawCmd {
         first_index: 0u32,
@@ -1129,7 +1164,7 @@ pub fn MacContext.draw_mesh_gpu_instanced(
     let ah = MacSys.height(ctx.handle)
     ctx.sync_ext_3d()
     ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, aw, ah)
-    let live = live_metal_pbr_maps(ctx.handle, ctx.batch3d.pbr_maps)
+    let live = ctx.resolve_live_pbr_maps()
     let u = uniforms_from_camera(cam, ctx.batch3d.light_rig, ctx.batch3d.material, live, aw, ah)
     if MacSys.submit_mesh_3d(ctx.handle, id.id, id.gen, texture.id, texture.gen, instances, u) == 0 {
         ctx.frame_failed = true
@@ -1187,12 +1222,20 @@ pub fn MacContext.draw_mesh_gpu_skinned_instanced(
     }
     let aw = MacSys.width(ctx.handle)
     let ah = MacSys.height(ctx.handle)
+    if skin_mats.len() > fletch_3d.MAX_BONES {
+        ctx.frame_failed = true
+        return
+    }
     ctx.sync_ext_3d()
     ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, aw, ah)
-    let live = live_metal_pbr_maps(ctx.handle, ctx.batch3d.pbr_maps)
+    let live = ctx.resolve_live_pbr_maps()
     let u = uniforms_from_camera(cam, ctx.batch3d.light_rig, ctx.batch3d.material, live, aw, ah)
     let pal: [f32; 1024] = [0.0f32; 1024]
-    let _ = fletch_3d.pack_skin_palette_into(skin_mats, mut pal)
+    let packed = fletch_3d.pack_skin_palette_into(skin_mats, mut pal)
+    if packed == 0u32 && skin_mats.len() > 0u64 {
+        ctx.frame_failed = true
+        return
+    }
     MacSys.set_pending_skin_palette(ctx.handle, pal)
     if MacSys.submit_mesh_3d(ctx.handle, id.id, id.gen, texture.id, texture.gen, instances, u) == 0 {
         ctx.frame_failed = true
@@ -1352,7 +1395,7 @@ pub fn MacContext.flush_3d(mut ctx: MacContext) needs { MacSys } {
     let ah = MacSys.height(ctx.handle)
     ctx.sync_ext_3d()
     ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, aw, ah)
-    let live = live_metal_pbr_maps(ctx.handle, ctx.batch3d.pbr_maps)
+    let live = ctx.resolve_live_pbr_maps()
     let u = uniforms_from_camera(cam, ctx.batch3d.light_rig, ctx.batch3d.material, live, aw, ah)
     if !ctx.active_shader_3d.is_none() && ctx.shaders_3d.uses_tangent(ctx.active_shader_3d) && ctx.batch3d.tangents.len() == ctx.batch3d.vertices.len() && ctx.batch3d.tangents.len() > 0u64 {
         let tf = pack_tangents_f32(ctx.batch3d.tangents)
@@ -1552,6 +1595,7 @@ pub fn MacContext.unload_texture(mut ctx: MacContext, id: fletch_core.TextureId)
         ctx.rt_depth = 0u32
         ctx.frame_open = false
     }
+    ctx.pbr_maps_dirty = true
     MacSys.tex_destroy(ctx.handle, id.id, id.gen) != 0
 }
 
@@ -1609,8 +1653,8 @@ pub fn MacContext.snapshot_image(mut ctx: MacContext) -> image.Image needs { Mac
     }
     if ctx.handle != 0u64 && !ctx.offscreen {
         let s = MacSys.scale(ctx.handle)
-        let pw = (ctx.width.to_f32() * s + 0.5f32).to_u32_sat()
-        let ph = (ctx.height.to_f32() * s + 0.5f32).to_u32_sat()
+        let pw = std.num.max((ctx.width.to_f64() * s.to_f64() + 0.5).to_u32_sat(), 1u32)
+        let ph = std.num.max((ctx.height.to_f64() * s.to_f64() + 0.5).to_u32_sat(), 1u32)
         let pixels: Vec<u8> = Vec.filled(pw.to_u64() * ph.to_u64() * 4u64, 0u8)
         if MacSys.window_readback(ctx.handle, mut pixels) == 0 {
             ctx.frame_failed = true
