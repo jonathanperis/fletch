@@ -17,6 +17,7 @@ Hardware GPU skeletal skinning release clearing Super Mango Whimsy's remaining R
 ### Fixed
 - **Metal `-dealloc` cleanup:** Fixed vertex buffer release loop (`b < 4` -> `b < 5`) and released skinned PSOs/ring buffers on teardown across macOS and iOS Metal cores.
 - **D3D11 custom `Shader3D` teardown:** Released `il_tang` and `il_skin_tang` input layouts in `shader3d_destroy`.
+- **Vulkan lazy skinned pipelines & WebGPU bridge hardening:** Compiled/created Vulkan skinned shader modules and pipelines lazily on first skinned draw (`vk_ensure_skin_vs`, `vk_ensure_skin_shadow_pipe`, `vk_get_or_create_skin_3d_pipe`, `vk_ensure_c3d_skin_shadow_pipe`, `vk_get_or_create_c3d_skin_pipe`) to eliminate startup pipeline compilation stalls on Lavapipe/Linux CI; hardened `bridge.mjs` with `bglC2d` binding 1 `minBindingSize: 256`, software WebGPU adapter rejection (`swiftshader` / `llvmpipe` / `lavapipe` / `software` / `subzero`), `device.lost` / `uncapturederror` callbacks, and `isLost` guards.
 
 ## [0.1.0-beta.13] - 2026-12-27
 

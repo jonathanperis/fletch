@@ -21,7 +21,7 @@ Measured on **`2026-12-28` (`v0.1.0-beta.14`)** on Apple M1 (`arm64`, Darwin `27
 | Bare C23 / GCC C11 `-Wall -Wextra -Werror` | Clang C23 (incl. `-Wcast-qual` on `fletch_spsc_audio.h`), GCC C11, and `node --check` all clean |
 | Deterministic `hello_frame.main` | `128x96 RGBA8 draws=3 verts=760 png=1080B fnv1a=14484642444526898942` |
 | Wasm32 `--release --opt z` (`clang 18` / `lld 18`) | `collision_arena_web` **`916,269 B`** (`+2,664 B`), `terra_bot_web` **`767,062 B`** (`+2,688 B`), `nebula_drift_web` **`300,976 B`** (`+2,151 B`), `fletch_web` **`1,448,407 B`** (`+78,851 B`, incl. GPU skinning demo) — all **`0` imports**, `skin=ok` |
-| Shared JS web host payload | `bridge.mjs` **`393,439 B` raw / `77,928 B` gz** + `audio_worklet.js` **`2,742 B` raw / `871 B` gz** (`396,181 B` / `78,799 B` gz) |
+| Shared JS web host payload | `bridge.mjs` **`395,688 B` raw / `78,701 B` gz** + `audio_worklet.js` **`2,742 B` raw / `871 B` gz** (`398,430 B` / `79,572 B` gz) |
 
 ## Head-to-Head Benchmarks vs Box2D `v3.1.1`, Jolt `v5.7.0` & Raylib `5.5`
 

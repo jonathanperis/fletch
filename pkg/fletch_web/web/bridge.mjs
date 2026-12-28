@@ -340,13 +340,38 @@ function unpackClear(c) {
   };
 }
 
-async function createWebGpuBackend(canvas, width, height) {
+function isSoftwareWebGpuAdapter(adapter) {
+  if (!adapter) return true;
+  if (adapter.isFallbackAdapter) return true;
+  const info = adapter.info;
+  if (!info) return false;
+  const fields = [info.architecture, info.vendor, info.device, info.description];
+  for (const f of fields) {
+    if (typeof f !== "string") continue;
+    const s = f.toLowerCase();
+    if (s.includes("swiftshader") || s.includes("llvmpipe") || s.includes("lavapipe") || s.includes("software") || s.includes("subzero")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function createWebGpuBackend(canvas, width, height, opts = {}) {
   if (!navigator.gpu) return null;
   const adapter = await navigator.gpu.requestAdapter();
-  if (!adapter) return null;
+  if (!adapter || (!opts?.allowSoftwareAdapter && isSoftwareWebGpuAdapter(adapter))) return null;
   const device = await adapter.requestDevice();
+  let lost = false;
+  let disposed = false;
+  device.lost?.then?.((info) => {
+    lost = true;
+    if (!disposed && typeof opts?.onDeviceLost === "function") opts.onDeviceLost(info);
+  });
+  device.addEventListener?.("uncapturederror", (ev) => {
+    if (!disposed && typeof opts?.onUncapturedError === "function") opts.onUncapturedError(ev);
+  });
   const ctx = canvas.getContext("webgpu");
-  if (!ctx) { device.destroy(); return null; }
+  if (!ctx) { disposed = true; lost = true; device.destroy(); return null; }
   const format = navigator.gpu.getPreferredCanvasFormat();
   ctx.configure({ device, format, alphaMode: "opaque" });
 
@@ -427,7 +452,9 @@ async function createWebGpuBackend(canvas, width, height) {
 
   return {
     name: "webgpu",
+    isLost: () => lost,
     render(e, p, tick) {
+      if (lost || disposed) return;
       const ok = e.fletch_web_build_gpu_scene(width, height, tick >>> 0, p.v3, MAX_V3, p.i3, MAX_I3, p.c3, MAX_C3, p.u3, p.v2, MAX_V2, p.i2, MAX_I2, p.c2, MAX_C2, p.tex, TEX_BYTES, p.desc);
       if (!ok) return;
       const d = readDesc(e.memory, p.desc);
@@ -470,6 +497,8 @@ async function createWebGpuBackend(canvas, width, height) {
       device.queue.submit([enc.finish()]);
     },
     dispose() {
+      disposed = true;
+      lost = true;
       vb3.destroy(); ib3.destroy(); ub3.destroy();
       vb2.destroy(); ib2.destroy(); ub2.destroy();
       depthTex.destroy(); whiteTex.destroy(); checkerTex.destroy();
@@ -4459,19 +4488,28 @@ const M15_WEBGPU_BLENDS = [
   { color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" }, alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" } },
 ];
 
-async function createM15WebGpuBackend(canvas, width, height) {
+async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
   if (!navigator.gpu) return null;
   const adapter = await navigator.gpu.requestAdapter();
-  if (!adapter) return null;
+  if (!adapter || (!opts?.allowSoftwareAdapter && isSoftwareWebGpuAdapter(adapter))) return null;
   const reqFeatures = [];
   const hasBc = adapter.features && adapter.features.has("texture-compression-bc");
   const hasAstc = adapter.features && adapter.features.has("texture-compression-astc");
   if (hasBc) reqFeatures.push("texture-compression-bc");
   if (hasAstc) reqFeatures.push("texture-compression-astc");
   const device = await adapter.requestDevice(reqFeatures.length ? { requiredFeatures: reqFeatures } : undefined);
+  let lost = false;
+  let disposed = false;
+  device.lost?.then?.((info) => {
+    lost = true;
+    if (!disposed && typeof opts?.onDeviceLost === "function") opts.onDeviceLost(info);
+  });
+  device.addEventListener?.("uncapturederror", (ev) => {
+    if (!disposed && typeof opts?.onUncapturedError === "function") opts.onUncapturedError(ev);
+  });
   const compressedTexMask = 3 | (hasBc ? (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) : 0) | (hasAstc ? (1 << 6) | (1 << 7) : 0);
   const ctx = canvas.getContext("webgpu");
-  if (!ctx) { device.destroy(); return null; }
+  if (!ctx) { disposed = true; lost = true; device.destroy(); return null; }
   const format = navigator.gpu.getPreferredCanvasFormat();
   ctx.configure({ device, format, alphaMode: "opaque" });
 
@@ -4618,7 +4656,7 @@ async function createM15WebGpuBackend(canvas, width, height) {
   const bglC2d = device.createBindGroupLayout({
     entries: [
       { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: 32 } },
-      { binding: 1, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: 16 } },
+      { binding: 1, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: 256 } },
       { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
       { binding: 3, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
       { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "depth" } },
@@ -5079,6 +5117,7 @@ async function createM15WebGpuBackend(canvas, width, height) {
   };
 
   const syncShaders3D = (descs, srcBytes, drawsBytes) => {
+    if (lost || disposed) return;
     const alive = new Set();
     const src = srcBytes ? (srcBytes instanceof Uint8Array ? srcBytes : new Uint8Array(srcBytes)) : new Uint8Array(0);
     if (Array.isArray(descs)) {
@@ -5130,6 +5169,7 @@ async function createM15WebGpuBackend(canvas, width, height) {
   };
 
   const syncShaders2D = (descs, srcBytes, drawsBytes) => {
+    if (lost || disposed) return;
     const alive = new Set();
     const src = srcBytes ? (srcBytes instanceof Uint8Array ? srcBytes : new Uint8Array(srcBytes)) : new Uint8Array(0);
     if (Array.isArray(descs)) {
@@ -5153,6 +5193,7 @@ async function createM15WebGpuBackend(canvas, width, height) {
   };
 
   const syncTangents3D = (v3TangsF32, meshDescs, meshTangsF32) => {
+    if (lost || disposed) return;
     if (v3TangsF32 && v3TangsF32.length >= 4) {
       const vc = Math.floor(v3TangsF32.length / 4);
       const bytes = vc * 16;
@@ -5195,6 +5236,7 @@ async function createM15WebGpuBackend(canvas, width, height) {
   };
 
   const syncSkins3D = (meshDescs, jointsU8, weightsF32, palettesF32, bindings) => {
+    if (lost || disposed) return;
     skinSd3Map.clear();
     skinD3xMap.clear();
     skinPalCount = 0;
@@ -5253,6 +5295,7 @@ async function createM15WebGpuBackend(canvas, width, height) {
 
   // Upload or evict retained static GPU meshes exported by `FrameControl.export_gpu_meshes`.
   const syncMeshes = (descs, vertsBytes, indicesBytes) => {
+    if (lost || disposed) return;
     const alive = new Set();
     for (const m of descs) {
       if ((m.flags & 2) === 0 || !m.meshSlot) continue;
@@ -5380,6 +5423,7 @@ async function createM15WebGpuBackend(canvas, width, height) {
   };
 
   const renderPreparedGpu = (e, s) => {
+      if (lost || disposed) return null;
       if (!getViews) getViews = makeMemViews(e.memory);
       const mv = getViews();
       const d = readSceneHdr(e.memory, s.hdr.p);
@@ -6238,6 +6282,7 @@ async function createM15WebGpuBackend(canvas, width, height) {
       return { d, ex };
   };
   const syncCompressedTextures = (descs, bytes) => {
+    if (lost || disposed) return;
     const gpuFmts = ["rgba8unorm", "rgba8unorm-srgb", "bc3-rgba-unorm", "bc3-rgba-unorm-srgb", "bc7-rgba-unorm", "bc7-rgba-unorm-srgb", "astc-4x4-unorm", "astc-4x4-unorm-srgb"];
     const seen = new Set();
     for (const cd of descs || []) {
@@ -6294,6 +6339,7 @@ async function createM15WebGpuBackend(canvas, width, height) {
   };
   return {
     name: "webgpu",
+    isLost: () => lost,
     compressedTexMask,
     syncMeshes,
     syncCompressedTextures,
@@ -6308,6 +6354,8 @@ async function createM15WebGpuBackend(canvas, width, height) {
       return renderPreparedGpu(e, s);
     },
     dispose() {
+      disposed = true;
+      lost = true;
       pbrBgCache.clear();
       pfxTexBgCache.clear();
       c2dBgCache.clear();
@@ -8413,12 +8461,15 @@ export async function createM15WebRenderer({
   width = 640,
   height = 480,
   preferredBackend = "auto",
+  allowSoftwareAdapter = false,
+  onDeviceLost = null,
+  onUncapturedError = null,
 }) {
   canvas.width = width;
   canvas.height = height;
   let backend = null;
   if (preferredBackend === "auto" || preferredBackend === "webgpu") {
-    backend = await createM15WebGpuBackend(canvas, width, height);
+    backend = await createM15WebGpuBackend(canvas, width, height, { allowSoftwareAdapter, onDeviceLost, onUncapturedError });
     if (!backend && preferredBackend === "webgpu") throw new Error("WebGPU requested but unavailable for M15");
   }
   if (!backend && (preferredBackend === "auto" || preferredBackend === "webgl2")) {
@@ -8428,6 +8479,7 @@ export async function createM15WebRenderer({
   if (!backend) throw new Error("neither WebGPU nor WebGL2 available for M15");
   return {
     backend: backend.name,
+    isLost: backend.isLost || (() => false),
     compressedTexMask: backend.compressedTexMask || 3,
     syncMeshes: backend.syncMeshes,
     syncCompressedTextures: backend.syncCompressedTextures,
@@ -8448,6 +8500,9 @@ export async function mountM15Web({
   width = 640,
   height = 480,
   preferredBackend = "auto",
+  allowSoftwareAdapter = false,
+  onDeviceLost = null,
+  onUncapturedError = null,
   limits = null,
   onBeforeRender = null,
   onFrame = null,
@@ -8466,7 +8521,7 @@ export async function mountM15Web({
   let backend = null;
   try {
     if (preferredBackend === "auto" || preferredBackend === "webgpu") {
-      backend = await createM15WebGpuBackend(canvas, width, height);
+      backend = await createM15WebGpuBackend(canvas, width, height, { allowSoftwareAdapter, onDeviceLost, onUncapturedError });
       if (!backend && preferredBackend === "webgpu") throw new Error("WebGPU requested but unavailable for M15");
     }
     if (!backend && (preferredBackend === "auto" || preferredBackend === "webgl2")) {
@@ -8507,6 +8562,7 @@ export async function mountM15Web({
 
   return {
     backend: backend.name,
+    isLost: backend.isLost || (() => false),
     compressedTexMask: backend.compressedTexMask || 3,
     syncMeshes: backend.syncMeshes,
     syncCompressedTextures: backend.syncCompressedTextures,
