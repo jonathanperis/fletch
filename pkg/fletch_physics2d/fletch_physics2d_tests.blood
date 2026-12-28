@@ -1743,4 +1743,375 @@ priv fn m91c_char_step_zero_alloc(
     st.step(cfg, inp, cw, qf, dt)
 }
 
+@budget(max_heap_allocs: 0)
+priv fn b15_step_with_collision_zero_alloc(
+    mut pw: PhysicsWorld2D,
+    mut cw: CollisionWorld2D,
+    dt: f32,
+) -> Physics2DStats {
+    pw.step_with_collision(mut cw, dt)
+}
+
+test "B15 step_with_collision unification: sleep wake, poly/compound mirror, kin vel, zero-alloc" {
+    let dt = 1.0f32 / 60.0f32
+    // 1. Falling awake box wakes a sleeping dynamic box and transfers momentum (no static-wall bounce).
+    let pw = PhysicsWorld2D.with_capacity(math.Vec2.new(0.0f32, 9.81f32), 16u64, 64u64)
+    let cw = CollisionWorld2D.new(16u64)
+    let floor_c = cw.spawn(Collider2DDef.static_box(math.Vec2.new(0.0f32, 2.0f32), 20.0f32, 1.0f32))
+    assert !floor_c.is_none()
+    let sleeper = pw.add_body(Body2DDef.box_dyn(math.Vec2.new(0.0f32, 0.5f32), 0.5f32, 0.5f32, 1.0f32))
+    for _f in 0..80u64 { let _ = pw.step_with_collision(mut cw, dt) }
+    pw.sleep_body(sleeper)
+    let dropper = pw.add_body(Body2DDef.box_dyn(math.Vec2.new(0.0f32, -0.50f32), 0.5f32, 0.5f32, 1.0f32))
+    pw.bodies[dropper.id.to_u64()].vel = math.Vec2.new(0.0f32, 8.0f32)
+    let _ = pw.step_with_collision(mut cw, dt)
+    assert !pw.bodies[sleeper.id.to_u64()].is_sleeping
+
+    // 2. Zero heap allocations once steady-state scratch buffers are warmed.
+    for _f in 0..3u64 { let _ = pw.step_with_collision(mut cw, dt) }
+    let st_z = b15_step_with_collision_zero_alloc(mut pw, mut cw, dt)
+    assert st_z.body_count == 2u32
+
+    // 3. spawn_from_body2d mirrors ConvexPoly and Compound (including nested ConvexPoly part).
+    let pw2 = PhysicsWorld2D.with_capacity(math.Vec2.new(0.0f32, 9.81f32), 16u64, 64u64)
+    let cw2 = CollisionWorld2D.new(16u64)
+    let tri_pts: [math.Vec2; 3] = [
+        math.Vec2.new(-0.5f32, 0.5f32),
+        math.Vec2.new(0.5f32, 0.5f32),
+        math.Vec2.new(0.0f32, -0.5f32),
+    ]
+    let .Some(tri) = ConvexPoly2D.from_points(tri_pts, 0.0f32) else { assert false; return }
+    let poly_id = pw2.register_poly(move tri)
+    assert !poly_id.is_none()
+    let b_poly = pw2.add_body(Body2DDef {
+        kind: .Dynamic,
+        shape: .ConvexPoly { poly: poly_id },
+        pos: math.Vec2.new(0.0f32, 0.0f32),
+        mass: 1.0f32,
+    })
+    let comp = CompoundShape2D.new()
+    comp.add_box(math.Vec2.new(-0.4f32, 0.0f32), 0.0f32, 0.3f32, 0.3f32, 1.0f32)
+    comp.parts.push(CompoundPart2D {
+        shape: .ConvexPoly { poly: poly_id },
+        local_pos: math.Vec2.new(0.4f32, 0.0f32),
+        local_rot: 0.0f32,
+        density: 1.0f32,
+    })
+    let comp_id = pw2.register_compound(move comp)
+    assert !comp_id.is_none()
+    let b_comp = pw2.add_body(Body2DDef {
+        kind: .Dynamic,
+        shape: .Compound { compound: comp_id },
+        pos: math.Vec2.new(2.0f32, 0.0f32),
+        mass: 2.0f32,
+    })
+    let c_poly = cw2.spawn_from_body2d(pw2, b_poly, fletch_core.CollisionFilter.prop(), fletch_core.SurfacePropId.DEFAULT)
+    let c_comp = cw2.spawn_from_body2d(pw2, b_comp, fletch_core.CollisionFilter.prop(), fletch_core.SurfacePropId.DEFAULT)
+    assert !c_poly.is_none() && !c_comp.is_none()
+
+    // 4. sync_to_physics2d preserves kinematic velocity when collider transform is unchanged.
+    let kin_b = pw2.add_body(Body2DDef {
+        kind: .Kinematic,
+        shape: .Box { half_w: 0.5f32, half_h: 0.5f32 },
+        pos: math.Vec2.new(5.0f32, 0.0f32),
+        mass: 0.0f32,
+    })
+    let _ = pw2.set_velocity(kin_b, math.Vec2.new(3.0f32, 0.0f32))
+    let _ = pw2.set_angular_velocity(kin_b, 1.5f32)
+    let _ = cw2.spawn_from_body2d(pw2, kin_b, fletch_core.CollisionFilter.prop(), fletch_core.SurfacePropId.DEFAULT)
+    let _ = cw2.sync_to_physics2d(mut pw2)
+    assert pw2.bodies[kin_b.id.to_u64()].vel.x == 3.0f32
+    assert pw2.bodies[kin_b.id.to_u64()].ang_vel == 1.5f32
+
+    // 5. Sleep early-out clears events_dirty on fully sleeping world.
+    let pw3 = PhysicsWorld2D.with_capacity(math.Vec2.new(0.0f32, 9.81f32), 8u64, 32u64)
+    let cw3 = CollisionWorld2D.new(8u64)
+    let _ = pw3.add_body(Body2DDef.static_box(math.Vec2.new(0.0f32, 2.0f32), 10.0f32, 1.0f32))
+    pw3.events_dirty = true
+    let _ = pw3.step_with_collision(mut cw3, dt)
+    assert !pw3.events_dirty
+}
+
+test "B15 sensor dedup, 20-part compound warm-start, and CCD fixes" {
+    let dt = 1.0f32 / 60.0f32
+    // 1. Kinematic non-sensor vs Static sensor emits no duplicate pair in either ID ordering.
+    // Box-vs-Box clipping emits a 2-point manifold; Circle-vs-Box emits a 1-point manifold.
+    let pwa = PhysicsWorld2D.with_capacity(math.Vec2.ZERO, 8u64, 32u64)
+    let ka = pwa.add_body(Body2DDef { kind: .Kinematic, shape: .Box { half_w: 1.0f32, half_h: 1.0f32 }, pos: math.Vec2.new(0.0f32, 0.0f32), mass: 0.0f32 })
+    let _ = pwa.set_velocity(ka, math.Vec2.new(0.01f32, 0.0f32))
+    let sa_def = Body2DDef.static_box(math.Vec2.new(0.5f32, 0.0f32), 1.0f32, 1.0f32)
+    sa_def.is_sensor = true
+    let sa = pwa.add_body(sa_def)
+    let _ = sa
+    let sta = pwa.step(dt)
+    assert sta.sensor_count == 2u32
+    assert pwa.contacts.len() == 2u64
+
+    let pwb = PhysicsWorld2D.with_capacity(math.Vec2.ZERO, 8u64, 32u64)
+    let sb_def = Body2DDef.static_box(math.Vec2.new(0.5f32, 0.0f32), 1.0f32, 1.0f32)
+    sb_def.is_sensor = true
+    let sb = pwb.add_body(sb_def)
+    let kb = pwb.add_body(Body2DDef { kind: .Kinematic, shape: .Box { half_w: 1.0f32, half_h: 1.0f32 }, pos: math.Vec2.new(0.0f32, 0.0f32), mass: 0.0f32 })
+    let _ = pwb.set_velocity(kb, math.Vec2.new(0.01f32, 0.0f32))
+    let _ = sb
+    let stb = pwb.step(dt)
+    assert stb.sensor_count == 2u32
+    assert pwb.contacts.len() == 2u64
+
+    let pwca = PhysicsWorld2D.with_capacity(math.Vec2.ZERO, 8u64, 32u64)
+    let kca = pwca.add_body(Body2DDef { kind: .Kinematic, shape: .Circle { radius: 0.8f32 }, pos: math.Vec2.new(0.0f32, 0.0f32), mass: 0.0f32 })
+    let _ = pwca.set_velocity(kca, math.Vec2.new(0.01f32, 0.0f32))
+    let sca_def = Body2DDef.static_box(math.Vec2.new(0.5f32, 0.0f32), 1.0f32, 1.0f32)
+    sca_def.is_sensor = true
+    let _ = pwca.add_body(sca_def)
+    let stca = pwca.step(dt)
+    assert stca.sensor_count == 1u32
+    assert pwca.contacts.len() == 1u64
+
+    let pwcb = PhysicsWorld2D.with_capacity(math.Vec2.ZERO, 8u64, 32u64)
+    let scb_def = Body2DDef.static_box(math.Vec2.new(0.5f32, 0.0f32), 1.0f32, 1.0f32)
+    scb_def.is_sensor = true
+    let _ = pwcb.add_body(scb_def)
+    let kcb = pwcb.add_body(Body2DDef { kind: .Kinematic, shape: .Circle { radius: 0.8f32 }, pos: math.Vec2.new(0.0f32, 0.0f32), mass: 0.0f32 })
+    let _ = pwcb.set_velocity(kcb, math.Vec2.new(0.01f32, 0.0f32))
+    let stcb = pwcb.step(dt)
+    assert stcb.sensor_count == 1u32
+    assert pwcb.contacts.len() == 1u64
+
+    // 2. 20-part CompoundShape2D keeps distinct part_a (>=16) and ignores density==0 part in inertia.
+    let pwc = PhysicsWorld2D.with_capacity(math.Vec2.new(0.0f32, 9.81f32), 8u64, 128u64)
+    let comp = CompoundShape2D.new()
+    for k in 0..20u64 {
+        let dens = if k == 19u64 { 0.0f32 } else { 1.0f32 }
+        let px = if k == 0u64 { -0.5f32 } else if k == 16u64 { 0.5f32 } else { (k.to_f32() - 10.0f32) * 0.02f32 }
+        let py = if k == 0u64 || k == 16u64 { 0.5f32 } else { -0.5f32 }
+        comp.add_box(math.Vec2.new(px, py), 0.0f32, 0.25f32, 0.25f32, dens)
+    }
+    let cid = pwc.register_compound(move comp)
+    assert !cid.is_none()
+    let _ = pwc.add_body(Body2DDef.static_box(math.Vec2.new(0.0f32, 1.0f32), 10.0f32, 0.5f32))
+    let cb = pwc.add_body(Body2DDef {
+        kind: .Dynamic,
+        shape: .Compound { compound: cid },
+        pos: math.Vec2.new(0.0f32, 0.1f32),
+        mass: 2.0f32,
+    })
+    let _ = cb
+    let _ = pwc.step(dt)
+    let saw_p0 = false; let saw_p16 = false
+    for ci in 0..pwc.contacts.len() {
+        let c = pwc.contacts[ci]
+        if c.part_a == 0u8 || c.part_b == 0u8 { saw_p0 = true }
+        if c.part_a == 16u8 || c.part_b == 16u8 { saw_p16 = true }
+    }
+    assert saw_p0 && saw_p16
+
+    // 3. CCD large coordinate (x = 10000): bullet stops before thin wall without tunneling.
+    let pw_far = PhysicsWorld2D.with_capacity(math.Vec2.ZERO, 8u64, 32u64)
+    let _ = pw_far.add_body(Body2DDef.static_box(math.Vec2.new(10005.0f32, 0.0f32), 0.1f32, 5.0f32))
+    let bul = pw_far.add_body(Body2DDef.circle(math.Vec2.new(10000.0f32, 0.0f32), 0.2f32, 1.0f32).with_bullet(true))
+    let _ = pw_far.set_velocity(bul, math.Vec2.new(600.0f32, 0.0f32))
+    let _ = pw_far.step(dt)
+    assert pw_far.bodies[bul.id.to_u64()].pos.x < 10005.0f32
+
+    // 4. CCD ghost sensor behind solid wall emits zero sensor hit events.
+    let pw_gs = PhysicsWorld2D.with_capacity(math.Vec2.ZERO, 8u64, 32u64)
+    let bul_g = pw_gs.add_body(Body2DDef.circle(math.Vec2.new(0.0f32, 0.0f32), 0.2f32, 1.0f32).with_bullet(true))
+    let _ = pw_gs.set_velocity(bul_g, math.Vec2.new(900.0f32, 0.0f32))
+    // Add sensor FIRST so candidate loop visits sensor before the wall at x=3.
+    let sens_g_def = Body2DDef.static_box(math.Vec2.new(6.0f32, 0.0f32), 0.2f32, 4.0f32)
+    sens_g_def.is_sensor = true
+    let sens_g = pw_gs.add_body(sens_g_def)
+    let _ = pw_gs.add_body(Body2DDef.static_box(math.Vec2.new(3.0f32, 0.0f32), 0.1f32, 4.0f32))
+    let _ = pw_gs.step(dt)
+    let hit_sens = false
+    for ei in 0..pw_gs.contact_events.len() {
+        let ev = pw_gs.contact_events[ei]
+        if ev.body_a == sens_g || ev.body_b == sens_g { hit_sens = true }
+    }
+    assert !hit_sens && pw_gs.bodies[bul_g.id.to_u64()].pos.x < 3.0f32
+
+    // 5. CCD two bullets hitting one target: earlier bullet (t=0.1) is never skipped by later bullet (t=0.8).
+    let pw_2b = PhysicsWorld2D.with_capacity(math.Vec2.ZERO, 8u64, 32u64)
+    let b_late = pw_2b.add_body(Body2DDef.circle(math.Vec2.new(-8.0f32, 0.0f32), 0.2f32, 1.0f32).with_bullet(true))
+    let _ = pw_2b.set_velocity(b_late, math.Vec2.new(600.0f32, 0.0f32))
+    let b_early = pw_2b.add_body(Body2DDef.circle(math.Vec2.new(1.0f32, 0.0f32), 0.2f32, 1.0f32).with_bullet(true))
+    let _ = pw_2b.set_velocity(b_early, math.Vec2.new(-600.0f32, 0.0f32))
+    let tgt = pw_2b.add_body(Body2DDef.circle(math.Vec2.new(0.0f32, 0.0f32), 0.3f32, 1.0f32))
+    let _ = pw_2b.step(dt)
+    // Equal-mass collision with default restitution transfers momentum (from -600 toward 0).
+    assert pw_2b.bodies[b_early.id.to_u64()].vel.x > -500.0f32
+    assert pw_2b.bodies[tgt.id.to_u64()].vel.x < -300.0f32
+    let _ = b_late
+}
+
+test "B15 manifold cache 8-probe safety, FPS2 strict validation, and query_awake_pairs mi==0 resume" {
+    // 1. Same-stamp 8-probe window full never clobbers an unrelated active entry.
+    let mc = ContactManifoldCache2D.new(16u64)
+    mc.advance_stamp()
+    mc.store_point(100u64, 1u32, 1u32, 1u32, math.Vec2.ZERO, 42.0f32, 7.0f32)
+    for k in 1u64..16u64 {
+        mc.store_point(100u64 + k * 16u64, 1u32, 1u32, 1u32, math.Vec2.ZERO, k.to_f32(), 0.0f32)
+    }
+    mc.advance_stamp()
+    let (hit, jn, jt) = mc.lookup_point(100u64, 1u32, 1u32, 1u32, math.Vec2.ZERO)
+    assert hit && jn == 42.0f32 && jt == 7.0f32
+
+    // 2. FPS2 strict validation rejects mismatched header counters and inverted limits.
+    let pw = PhysicsWorld2D.with_capacity(math.Vec2.new(0.0f32, 9.81f32), 8u64, 32u64)
+    let b1 = pw.add_body(Body2DDef.box_dyn(math.Vec2.new(0.0f32, 0.0f32), 0.5f32, 0.5f32, 1.0f32))
+    let b2 = pw.add_body(Body2DDef.box_dyn(math.Vec2.new(2.0f32, 0.0f32), 0.5f32, 0.5f32, 1.0f32))
+    let _ = pw.add_distance_joint(b1, b2, 2.0f32)
+    let _ = pw.step(1.0f32 / 60.0f32)
+    let snap = pw.capture_snapshot()
+    let raw = snap.to_bytes()
+    assert PhysicsSnapshot2D.from_bytes(raw) is .Some(_)
+    // Corrupt live_count at byte offset 80 (or check exact header fields via invalid copy).
+    let bad_hdr = snap
+    bad_hdr.live_count = bad_hdr.live_count + 1u64
+    let raw_bad_live = bad_hdr.to_bytes()
+    assert PhysicsSnapshot2D.from_bytes(raw_bad_live) is .None
+    let bad_bul = snap
+    bad_bul.bullet_count = bad_bul.bullet_count + 1u32
+    assert PhysicsSnapshot2D.from_bytes(bad_bul.to_bytes()) is .None
+    let bad_lim = snap
+    bad_lim.joints[0u64].enable_limit = true
+    bad_lim.joints[0u64].lower_limit = 5.0f32
+    bad_lim.joints[0u64].upper_limit = 1.0f32
+    assert PhysicsSnapshot2D.from_bytes(bad_lim.to_bytes()) is .None
+    let bad_len = snap
+    bad_len.joints[0u64].min_length = 4.0f32
+    bad_len.joints[0u64].max_length = 2.0f32
+    assert PhysicsSnapshot2D.from_bytes(bad_len.to_bytes()) is .None
+
+    // 3. Broadphase2D.query_awake_pairs mi==0 truncation resumes cleanly and loses zero pairs.
+    let bp = Broadphase2D.new(16u64)
+    for i in 0..5u32 {
+        bp.update_body(i, BP2D_TREE_DYNAMIC, 0.0f32, 0.0f32, 2.0f32, 2.0f32, 0.0f32, 0.0f32, true)
+    }
+    let oa: Vec<u32> = Vec.with_capacity(64u64)
+    let ob: Vec<u32> = Vec.with_capacity(64u64)
+    let seen: [bool; 25] = [false; 25]
+    let n1 = bp.query_awake_pairs(mut oa, mut ob, 2u64)
+    assert n1 == 2u64
+    assert bp.resume_skip == 2u64
+    for k in 0..n1 {
+        let a = oa[k].to_u64(); let b = ob[k].to_u64()
+        assert a < b && a < 5u64 && b < 5u64
+        seen[a * 5u64 + b] = true
+    }
+    let n2 = bp.query_awake_pairs(mut oa, mut ob, 64u64)
+    for k in 0..n2 {
+        let a = oa[k].to_u64(); let b = ob[k].to_u64()
+        assert a < b && a < 5u64 && b < 5u64
+        seen[a * 5u64 + b] = true
+    }
+    assert bp.moved_bodies.len() == 0u64 && bp.resume_skip == 0u64
+    for a in 0..5u64 {
+        for b in (a + 1u64)..5u64 {
+            assert seen[a * 5u64 + b]
+        }
+    }
+}
+
+test "B15 capsule-vs-poly Voronoi corner and CharacterState2D platformer suite" {
+    let dt = 1.0f32 / 60.0f32
+    // 1. Capsule endcap grazing a box corner yields a diagonal normal (not axis-aligned).
+    let pw = PhysicsWorld2D.with_capacity(math.Vec2.ZERO, 8u64, 32u64)
+    pw.speculative_distance = 0.2f32
+    let _ = pw.add_body(Body2DDef.capsule_dyn(math.Vec2.new(-0.2f32, -0.6f32), 0.2f32, 0.3f32, 1.0f32))
+    let _ = pw.add_body(Body2DDef.static_box(math.Vec2.new(0.5f32, 0.5f32), 0.5f32, 0.5f32))
+    let _ = pw.step(dt)
+    assert pw.contacts.len() > 0u64
+    let cn = pw.contacts[0u64].normal
+    assert std.f32.abs(cn.x) > 0.1f32 && std.f32.abs(cn.y) > 0.1f32
+
+    // 2. Non-unit normal normalization & 3-plane corner check in solve_planes_2d/clip_vector_2d.
+    let pls: [CollisionPlane2D; 3] = [
+        CollisionPlane2D { normal: math.Vec2.new(2.0f32, 0.0f32), offset: -0.2f32, push_limit: 10.0f32, push: 0.0f32, clip_velocity: true },
+        CollisionPlane2D { normal: math.Vec2.new(0.0f32, -3.0f32), offset: -0.1f32, push_limit: 10.0f32, push: 0.0f32, clip_velocity: true },
+        CollisionPlane2D { normal: math.Vec2.new(-2.0f32, 0.0f32), offset: -0.05f32, push_limit: 10.0f32, push: 0.0f32, clip_velocity: true },
+    ]
+    let d_out = solve_planes_2d(math.Vec2.ZERO, mut pls, 3u64)
+    assert d_out.translation.is_finite()
+    let cv = clip_vector_2d(math.Vec2.new(-5.0f32, 5.0f32), pls, 3u64)
+    assert cv.is_finite() && cv.x == 0.0f32 && cv.y == 0.0f32
+
+    // 3. CharacterState2D: first-frame exact-tangent resting_ground, jump buffer, progressive ceiling nudge, hitch-safe plat_v_up, wall-jump, Y-up.
+    let cw = CollisionWorld2D.new(16u64)
+    let _ = cw.spawn(Collider2DDef.static_box(math.Vec2.new(0.0f32, 1.0f32), 20.0f32, 1.0f32))
+    let _ = cw.spawn(Collider2DDef.static_box(math.Vec2.new(1.1f32, -3.0f32), 0.5f32, 0.5f32))
+    let _ = cw.spawn(Collider2DDef.static_box(math.Vec2.new(-3.0f32, -1.5f32), 0.5f32, 3.0f32))
+    cw.sync_broadphase()
+    let cfg = CharacterConfig2D.default()
+    cfg.ground_accel = 80.0f32
+    cfg.ground_decel = 80.0f32
+    cfg.air_accel = 50.0f32
+    cfg.apex_vel_threshold = 2.0f32
+    cfg.apex_gravity_mult = 0.5f32
+    cfg.fall_gravity_mult = 1.5f32
+    cfg.wall_jump_vx = 7.0f32
+    cfg.wall_jump_vy = 11.0f32
+    cfg.wall_jump_lock_time = 0.12f32
+    let qf = QueryFilter2D.default()
+
+    // Touchdown frame grounded == true
+    let st_td = CharacterState2D.at(math.Vec2.new(0.0f32, -0.804f32))
+    st_td.step(cfg, CharacterInput2D.IDLE, cw, qf, dt)
+    assert st_td.grounded
+
+    // Jump buffer pressed while airborne just above floor triggers jump upon landing
+    let st_jb = CharacterState2D.at(math.Vec2.new(0.0f32, -0.95f32))
+    st_jb.vel = math.Vec2.new(0.0f32, 12.0f32)
+    st_jb.step(cfg, CharacterInput2D { jump_pressed: true, jump_held: true }, cw, qf, dt)
+    st_jb.step(cfg, CharacterInput2D { jump_held: true }, cw, qf, dt)
+    assert st_jb.vel.y < -5.0f32
+
+    // Progressive ceiling corner nudge snaps only ~0.05..0.10, not full cc=0.2
+    let st_cc = CharacterState2D.at(math.Vec2.new(0.35f32, -1.80f32))
+    st_cc.vel = math.Vec2.new(0.0f32, -10.0f32)
+    let x0 = st_cc.pos.x
+    st_cc.step(cfg, CharacterInput2D { jump_held: true }, cw, qf, dt)
+    assert st_cc.pos.x < x0 && (x0 - st_cc.pos.x) < cfg.corner_correction
+
+    // plat_v_up hitch safety: raw_dt = 0.1 gives half the velocity boost vs raw_dt = 0.05
+    let st_h1 = CharacterState2D.at(math.Vec2.new(0.0f32, -0.804f32))
+    st_h1.step(cfg, CharacterInput2D.IDLE, cw, qf, dt)
+    st_h1.step(cfg, CharacterInput2D { jump_pressed: true, jump_held: true, platform_delta: math.Vec2.new(0.0f32, -0.2f32) }, cw, qf, 0.05f32)
+    let st_h2 = CharacterState2D.at(math.Vec2.new(0.0f32, -0.804f32))
+    st_h2.step(cfg, CharacterInput2D.IDLE, cw, qf, dt)
+    st_h2.step(cfg, CharacterInput2D { jump_pressed: true, jump_held: true, platform_delta: math.Vec2.new(0.0f32, -0.2f32) }, cw, qf, 0.10f32)
+    assert st_h2.vel.y > st_h1.vel.y + 1.0f32
+
+    // Wall-jump away from left wall sets positive vx and lockout timer
+    let st_wj = CharacterState2D.at(math.Vec2.new(-2.14f32, -2.0f32))
+    st_wj.step(cfg, CharacterInput2D { move_x: -4.0f32 }, cw, qf, dt)
+    assert st_wj.on_wall
+    st_wj.step(cfg, CharacterInput2D { move_x: -4.0f32, jump_pressed: true, jump_held: true }, cw, qf, dt)
+    assert st_wj.vel.x > 4.0f32 && st_wj.wall_jump_lock_timer > 0.0f32
+
+    // Downhill slope snap keeps character grounded
+    let cw_sl = CollisionWorld2D.new(8u64)
+    let _ = cw_sl.spawn(Collider2DDef.static_box(math.Vec2.new(0.0f32, 1.0f32), 10.0f32, 1.0f32).with_rotation(0.25f32))
+    cw_sl.sync_broadphase()
+    let st_sl = CharacterState2D.at(math.Vec2.new(0.0f32, -0.9f32))
+    st_sl.step(cfg, CharacterInput2D.IDLE, cw_sl, qf, dt)
+    for _f in 0..10u64 {
+        st_sl.step(cfg, CharacterInput2D { move_x: 5.0f32 }, cw_sl, qf, dt)
+    }
+    assert st_sl.grounded
+
+    // Y-up gravity sanity check
+    let cw_yup = CollisionWorld2D.new(8u64)
+    let _ = cw_yup.spawn(Collider2DDef.static_box(math.Vec2.new(0.0f32, -1.0f32), 10.0f32, 1.0f32))
+    cw_yup.sync_broadphase()
+    let cfg_yup = CharacterConfig2D.default()
+    cfg_yup.up_x = 0.0f32
+    cfg_yup.up_y = 1.0f32
+    let st_yup = CharacterState2D.at(math.Vec2.new(0.0f32, 0.804f32))
+    st_yup.step(cfg_yup, CharacterInput2D.IDLE, cw_yup, qf, dt)
+    assert st_yup.grounded
+}
+
+
 

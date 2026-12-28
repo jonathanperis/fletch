@@ -56,12 +56,16 @@ pub fn solve_planes_2d(
         for i in 0..n {
             if i >= planes.len() { break }
             let pl = planes[i]
-            let nx = pl.normal.x
-            let ny = pl.normal.y
-            if !std.f32.is_finite(nx) || !std.f32.is_finite(ny) || !std.f32.is_finite(pl.offset) {
+            let raw_nx = pl.normal.x
+            let raw_ny = pl.normal.y
+            if !std.f32.is_finite(raw_nx) || !std.f32.is_finite(raw_ny) || !std.f32.is_finite(pl.offset) {
                 continue
             }
-            if nx * nx + ny * ny < 1e-12f32 { continue }
+            let len_sq = raw_nx * raw_nx + raw_ny * raw_ny
+            if !std.f32.is_finite(len_sq) || len_sq < 1e-12f32 { continue }
+            let inv_len = 1.0f32 / std.f32.sqrt(len_sq)
+            let nx = raw_nx * inv_len
+            let ny = raw_ny * inv_len
             let sep = (tx * nx + ty * ny) + pl.offset
             let old_p = pl.push
             let limit = if !std.f32.is_finite(pl.push_limit) || pl.push_limit < 0.0f32 {
@@ -94,31 +98,39 @@ pub fn clip_vector_2d(v: math.Vec2, planes: [CollisionPlane2D], count: u64) -> m
     let vx = if std.f32.is_finite(v.x) { v.x } else { 0.0f32 }
     let vy = if std.f32.is_finite(v.y) { v.y } else { 0.0f32 }
     if n == 0u64 { return math.Vec2.new(vx, vy) }
-    let has_prev = false
-    let prev_nx = 0.0f32
-    let prev_ny = 0.0f32
+    let act_nx: [f32; 16] = [0.0f32; 16]
+    let act_ny: [f32; 16] = [0.0f32; 16]
+    let act_n: u64 = 0u64
     for _pass in 0..2u32 {
         for i in 0..n {
             if i >= planes.len() { break }
             let pl = planes[i]
             if !pl.clip_velocity || pl.push <= 0.0f32 { continue }
-            let nx = pl.normal.x
-            let ny = pl.normal.y
-            if !std.f32.is_finite(nx) || !std.f32.is_finite(ny) { continue }
-            if nx * nx + ny * ny < 1e-12f32 { continue }
+            let raw_nx = pl.normal.x
+            let raw_ny = pl.normal.y
+            if !std.f32.is_finite(raw_nx) || !std.f32.is_finite(raw_ny) { continue }
+            let len_sq = raw_nx * raw_nx + raw_ny * raw_ny
+            if !std.f32.is_finite(len_sq) || len_sq < 1e-12f32 { continue }
+            let inv_len = 1.0f32 / std.f32.sqrt(len_sq)
+            let nx = raw_nx * inv_len
+            let ny = raw_ny * inv_len
             let vn = vx * nx + vy * ny
             if vn < 0.0f32 && std.f32.is_finite(vn) {
                 let nvx = vx - nx * vn
                 let nvy = vy - ny * vn
                 if std.f32.is_finite(nvx) && std.f32.is_finite(nvy) {
-                    if has_prev && (nvx * prev_nx + nvy * prev_ny) < -1e-5f32 {
-                        return math.Vec2.ZERO
+                    for k in 0..act_n {
+                        if k < 16u64 && (nvx * act_nx[k] + nvy * act_ny[k]) < -1e-5f32 {
+                            return math.Vec2.ZERO
+                        }
                     }
                     vx = nvx
                     vy = nvy
-                    prev_nx = nx
-                    prev_ny = ny
-                    has_prev = true
+                    if act_n < 16u64 {
+                        act_nx[act_n] = nx
+                        act_ny[act_n] = ny
+                        act_n = act_n + 1u64
+                    }
                 }
             }
         }
@@ -143,11 +155,19 @@ priv fn emit_single_mover_plane_2d(
         let eff_up = if std.f32.abs(s.rot) > 1e-6f32 {
             v2d_rot(up_dir, std.f64.cos(s.rot.to_f64()), std.f64.sin(s.rot.to_f64()))
         } else { up_dir }
-        if v2d_dot(n_out, eff_up) <= 0.5 || pen > margin.to_f64() + 0.12 {
+        let max_ow_depth = std.f64.max(margin.to_f64() + 0.12, margin.to_f64() * 8.0)
+        if v2d_dot(n_out, eff_up) <= 0.5 || pen > max_ow_depth {
             return out_n
         }
     }
     let sep = margin.to_f64() - pen
+    if out_n > 0u64 {
+        let p0 = out_planes[0u64]
+        let dot0 = p0.normal.x * n_out.x.to_f32() + p0.normal.y * n_out.y.to_f32()
+        if dot0 > 0.999f32 && std.f32.abs(p0.offset - sep.to_f32()) <= std.f32.max(margin, 0.01f32) {
+            return out_n
+        }
+    }
     out_planes[out_n] = CollisionPlane2D {
         normal: v2d_to(n_out),
         offset: sep.to_f32(),
@@ -324,9 +344,8 @@ pub fn CollisionWorld2D.collide_mover_2d_with_up(
     collide_mover_2d_ex(w, shape, pos, rot, margin, false, up, 0.0, qf, mut out_planes, 0u64)
 }
 
-/// Tuning parameters for `CharacterState2D.step` (64 bytes, `Copy`).
+/// Tuning parameters for `CharacterState2D.step` (104 bytes).
 /// Defaults use Y-down 2D screen coordinates (`up = (0, -1)`); set `(up_x, up_y) = (0, 1)` for Y-up worlds.
-@derive(Copy)
 pub struct CharacterConfig2D {
     pub radius: f32 = 0.35f32
     pub half_height: f32 = 0.45f32
@@ -344,6 +363,16 @@ pub struct CharacterConfig2D {
     pub stop_on_slope_vel: f32 = 0.15f32
     pub up_x: f32 = 0.0f32
     pub up_y: f32 = -1.0f32
+    pub ground_accel: f32 = 0.0f32
+    pub ground_decel: f32 = 0.0f32
+    pub air_accel: f32 = 0.0f32
+    pub air_decel: f32 = 0.0f32
+    pub fall_gravity_mult: f32 = 1.0f32
+    pub apex_gravity_mult: f32 = 1.0f32
+    pub apex_vel_threshold: f32 = 0.0f32
+    pub wall_jump_vx: f32 = 0.0f32
+    pub wall_jump_vy: f32 = 0.0f32
+    pub wall_jump_lock_time: f32 = 0.0f32
 }
 
 pub fn CharacterConfig2D.default() -> CharacterConfig2D {
@@ -380,6 +409,7 @@ pub struct CharacterState2D {
     pub drop_timer: f32
     pub hit_count: u32
     pub last_solver_iters: u32
+    pub wall_jump_lock_timer: f32
 }
 
 pub fn CharacterState2D.new(pos: math.Vec2) -> CharacterState2D {
@@ -398,6 +428,7 @@ pub fn CharacterState2D.new(pos: math.Vec2) -> CharacterState2D {
         drop_timer: 0.0f32,
         hit_count: 0u32,
         last_solver_iters: 0u32,
+        wall_jump_lock_timer: 0.0f32,
     }
 }
 
@@ -488,7 +519,7 @@ pub fn CharacterState2D.step(
             let np = st.pos.add(inp.platform_delta)
             if np.is_finite() { st.pos = np }
         }
-        plat_v_up = inp.platform_delta.dot(up_v) / dt
+        plat_v_up = inp.platform_delta.dot(up_v) / std.f32.max(raw_dt, 1e-4f32)
     }
 
     // 3. Crouch / uncrouch ceiling clearance sweep.
@@ -528,7 +559,28 @@ pub fn CharacterState2D.step(
 
     let mv = if std.f32.is_finite(inp.move_x) { inp.move_x } else { 0.0f32 }
     let v_up = st.vel.dot(up_v)
-    st.vel = right_v.scale(mv).add(up_v.scale(v_up))
+    let cur_h = st.vel.dot(right_v)
+    if st.wall_jump_lock_timer > 0.0f32 {
+        st.wall_jump_lock_timer = std.f32.max(0.0f32, st.wall_jump_lock_timer - dt)
+    }
+    let accel_cfg = if was_grounded { config.ground_accel } else { config.air_accel }
+    let decel_cfg = if was_grounded { config.ground_decel } else { config.air_decel }
+    let v_h = if st.wall_jump_lock_timer > 0.0f32 {
+        cur_h
+    } else if std.f32.abs(mv) > 1e-4f32 {
+        if std.f32.is_finite(accel_cfg) && accel_cfg > 0.0f32 {
+            let step_h = accel_cfg * dt
+            if mv > cur_h { std.f32.min(cur_h + step_h, mv) } else { std.f32.max(cur_h - step_h, mv) }
+        } else {
+            mv
+        }
+    } else if std.f32.is_finite(decel_cfg) && decel_cfg > 0.0f32 {
+        let step_h = decel_cfg * dt
+        if cur_h > 0.0f32 { std.f32.max(0.0f32, cur_h - step_h) } else { std.f32.min(0.0f32, cur_h + step_h) }
+    } else {
+        0.0f32
+    }
+    st.vel = right_v.scale(v_h).add(up_v.scale(v_up))
 
     let jumped = false
     if (inp.jump_pressed || st.jump_buffer > 0.0f32) && (was_grounded || st.coyote_timer > 0.0f32) && !skip_ow {
@@ -536,15 +588,31 @@ pub fn CharacterState2D.step(
         st.coyote_timer = 0.0f32
         st.jump_buffer = 0.0f32
         jumped = true
+    } else if (inp.jump_pressed || st.jump_buffer > 0.0f32) && st.on_wall && config.wall_jump_vy > 0.0f32 && !was_grounded {
+        let push_dir = if st.wall_normal.dot(right_v) >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        v_h = push_dir * (if std.f32.is_finite(config.wall_jump_vx) && config.wall_jump_vx > 0.0f32 { config.wall_jump_vx } else { jump_spd * 0.6f32 })
+        v_up = config.wall_jump_vy
+        st.jump_buffer = 0.0f32
+        st.wall_jump_lock_timer = if std.f32.is_finite(config.wall_jump_lock_time) && config.wall_jump_lock_time > 0.0f32 { config.wall_jump_lock_time } else { 0.0f32 }
+        jumped = true
     } else if !was_grounded || skip_ow {
-        let g_mult = if !inp.jump_held && v_up > 0.0f32 { 1.6f32 } else { 1.0f32 }
+        let apex_t = if std.f32.is_finite(config.apex_vel_threshold) && config.apex_vel_threshold > 0.0f32 { config.apex_vel_threshold } else { 0.0f32 }
+        let g_mult = if !inp.jump_held && v_up > 0.0f32 {
+            1.6f32
+        } else if apex_t > 0.0f32 && std.f32.abs(v_up) <= apex_t && std.f32.is_finite(config.apex_gravity_mult) && config.apex_gravity_mult > 0.0f32 {
+            config.apex_gravity_mult
+        } else if v_up < 0.0f32 && std.f32.is_finite(config.fall_gravity_mult) && config.fall_gravity_mult > 0.0f32 {
+            config.fall_gravity_mult
+        } else {
+            1.0f32
+        }
         v_up = std.f32.max(v_up - grav * g_mult * dt, -max_fall)
     } else if std.f32.abs(mv) <= stop_slope {
         v_up = 0.0f32
     } else {
         v_up = std.f32.max(v_up - grav * dt * 0.25f32, -2.0f32)
     }
-    st.vel = right_v.scale(mv).add(up_v.scale(v_up))
+    st.vel = right_v.scale(v_h).add(up_v.scale(v_up))
 
     // 5. Ceiling corner correction when jumping upward past an overhang corner.
     st.on_wall = false
@@ -556,20 +624,24 @@ pub fn CharacterState2D.step(
     if v_up > 0.0f32 && cc > 0.0f32 {
         let up_tr = cw.trace_hull_with_up_ex(shape, st.pos, 0.0f32, target_delta, up_v, qf, skip_ow)
         if up_tr.hit && !up_tr.start_solid && up_tr.normal.dot(up_v) <= -0.5f32 {
-            // Try small lateral nudges left/right only if the horizontal path itself is clear.
-            let found_nudge = for sign_i in 0..2u64 {
-                let sgn = if sign_i == 0u64 { 1.0f32 } else { -1.0f32 }
-                let h_delta = right_v.scale(cc * sgn)
-                let horiz_tr = cw.trace_hull_with_up_ex(shape, st.pos, 0.0f32, h_delta, up_v, qf, skip_ow)
-                if horiz_tr.hit { continue }
-                let nudged = st.pos.add(h_delta)
-                let nt = cw.trace_hull_with_up_ex(shape, nudged, 0.0f32, target_delta, up_v, qf, skip_ow)
-                if !nt.hit {
-                    st.pos = nudged
-                    break true
+            // Progressive lateral nudges left/right so tiny overhangs snap smoothly.
+            let found_nudge = false
+            for step_i in 1..5u64 {
+                let amt = cc * (step_i.to_f32() * 0.25f32)
+                for sign_i in 0..2u64 {
+                    let sgn = if sign_i == 0u64 { 1.0f32 } else { -1.0f32 }
+                    let h_delta = right_v.scale(amt * sgn)
+                    let horiz_tr = cw.trace_hull_with_up_ex(shape, st.pos, 0.0f32, h_delta, up_v, qf, skip_ow)
+                    if horiz_tr.hit { continue }
+                    let nudged = st.pos.add(h_delta)
+                    let nt = cw.trace_hull_with_up_ex(shape, nudged, 0.0f32, target_delta, up_v, qf, skip_ow)
+                    if !nt.hit {
+                        st.pos = nudged
+                        found_nudge = true
+                        break
+                    }
                 }
-            } else {
-                false
+                if found_nudge { break }
             }
             if !found_nudge {
                 st.on_ceiling = true
@@ -609,7 +681,9 @@ pub fn CharacterState2D.step(
     for pi in 0..np {
         let pl = planes[pi]
         let nd = pl.normal.dot(up_v)
-        let resting_ground = !jumped && was_grounded && v_up <= 1e-4f32 && nd >= min_g_dot && pl.offset <= skin + 1e-4f32
+        let resting_ground = !jumped && v_up <= 1e-4f32 && nd >= min_g_dot && (
+            (was_grounded && pl.offset <= skin + 1e-4f32) || pl.offset <= skin * 0.5f32
+        )
         if pl.push <= 1e-6f32 && !resting_ground { continue }
         if !jumped && nd >= min_g_dot {
             grounded = true
@@ -646,7 +720,7 @@ pub fn CharacterState2D.step(
     if was_grounded && !jumped && !grounded && !skip_ow && st.vel.dot(up_v) <= 0.0f32 && snap_dist > 0.0f32 {
         let sd = cw.trace_hull_with_up_ex(shape, st.pos, 0.0f32, up_v.scale(-snap_dist), up_v, qf, skip_ow)
         if sd.hit && !sd.start_solid && sd.normal.dot(up_v) >= min_g_dot {
-            st.pos = sd.end_pos.add(up_v.scale(skin * 0.25f32))
+            st.pos = sd.end_pos.add(sd.normal.scale(skin * 0.25f32))
             grounded = true
             st.ground_normal = sd.normal
             let vu = st.vel.dot(up_v)
