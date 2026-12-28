@@ -134,46 +134,51 @@ pub fn MacContext.destroy(move ctx: MacContext) needs { MacSys } {
 priv fn drain_events(mut ctx: MacContext) needs { MacSys } {
     ctx.input.begin_frame()
     if ctx.handle == 0u64 { return }
-    let n = MacSys.poll_events(ctx.handle, mut ctx.event_scratch)
-    for i in 0..n.to_u64() {
-        let ev = ctx.event_scratch[i]
-        if ev.kind == EV_KEY_DOWN {
-            if mac_key_from_index(ev.code) is .Some(k) {
-                ctx.input.set_key(k, true)
+    let batch_cap = ctx.event_scratch.len().to_u32()
+    for _bi in 0..8u64 {
+        let n = MacSys.poll_events(ctx.handle, mut ctx.event_scratch)
+        if n == 0u32 { break }
+        for i in 0..n.to_u64() {
+            let ev = ctx.event_scratch[i]
+            if ev.kind == EV_KEY_DOWN {
+                if mac_key_from_index(ev.code) is .Some(k) {
+                    ctx.input.set_key(k, true)
+                }
+            } else if ev.kind == EV_KEY_REPEAT {
+                if mac_key_from_index(ev.code) is .Some(k) {
+                    ctx.input.set_key_repeat(k)
+                }
+            } else if ev.kind == EV_CHAR {
+                ctx.input.push_char(ev.code)
+            } else if ev.kind == EV_KEY_UP {
+                if mac_key_from_index(ev.code) is .Some(k) {
+                    ctx.input.set_key(k, false)
+                }
+            } else if ev.kind == EV_MOUSE_DOWN {
+                ctx.input.set_mouse_button(mac_mouse_button_from_code(ev.code), true)
+            } else if ev.kind == EV_MOUSE_UP {
+                ctx.input.set_mouse_button(mac_mouse_button_from_code(ev.code), false)
+            } else if ev.kind == EV_MOUSE_MOVE {
+                if ev.code == 1u32 {
+                    let cur = ctx.input.mouse_position()
+                    ctx.input.set_mouse_position(math.Vec2.new(cur.x + ev.a, cur.y + ev.b))
+                } else {
+                    ctx.input.set_mouse_position(math.Vec2.new(ev.a, ev.b))
+                }
+            } else if ev.kind == EV_MOUSE_WHEEL {
+                ctx.input.add_mouse_wheel(math.Vec2.new(ev.a, ev.b))
+            } else if ev.kind == EV_RESIZE {
+                ctx.width = ev.a.to_u32_sat()
+                ctx.height = ev.b.to_u32_sat()
+                ctx.input.mark_window_resized()
+                if ctx.handle != 0u64 {
+                    ctx.input.set_backing_scale(MacSys.scale(ctx.handle))
+                }
+            } else if ev.kind == EV_CLOSE {
+                ctx.input.request_close(true)
             }
-        } else if ev.kind == EV_KEY_REPEAT {
-            if mac_key_from_index(ev.code) is .Some(k) {
-                ctx.input.set_key_repeat(k)
-            }
-        } else if ev.kind == EV_CHAR {
-            ctx.input.push_char(ev.code)
-        } else if ev.kind == EV_KEY_UP {
-            if mac_key_from_index(ev.code) is .Some(k) {
-                ctx.input.set_key(k, false)
-            }
-        } else if ev.kind == EV_MOUSE_DOWN {
-            ctx.input.set_mouse_button(mac_mouse_button_from_code(ev.code), true)
-        } else if ev.kind == EV_MOUSE_UP {
-            ctx.input.set_mouse_button(mac_mouse_button_from_code(ev.code), false)
-        } else if ev.kind == EV_MOUSE_MOVE {
-            if ev.code == 1u32 {
-                let cur = ctx.input.mouse_position()
-                ctx.input.set_mouse_position(math.Vec2.new(cur.x + ev.a, cur.y + ev.b))
-            } else {
-                ctx.input.set_mouse_position(math.Vec2.new(ev.a, ev.b))
-            }
-        } else if ev.kind == EV_MOUSE_WHEEL {
-            ctx.input.add_mouse_wheel(math.Vec2.new(ev.a, ev.b))
-        } else if ev.kind == EV_RESIZE {
-            ctx.width = ev.a.to_u32_sat()
-            ctx.height = ev.b.to_u32_sat()
-            ctx.input.mark_window_resized()
-            if ctx.handle != 0u64 {
-                ctx.input.set_backing_scale(MacSys.scale(ctx.handle))
-            }
-        } else if ev.kind == EV_CLOSE {
-            ctx.input.request_close(true)
         }
+        if n < batch_cap { break }
     }
     let gp_count = MacSys.poll_gamepads(mut ctx.gamepad_scratch)
     let drop_buf: [u8; 1024] = [0u8; 1024]
@@ -931,10 +936,9 @@ priv fn pack_tangents_f32(tangs: [math.Vec4]) -> Vec<f32> {
 
 pub fn MacContext.draw_skybox_3d(mut ctx: MacContext, sky: fletch_3d.Skybox3D) needs { MacSys } {
     ctx.flush()
-    if ctx.handle == 0u64 || ctx.frame_failed || ctx.shadow_failed { return }
+    if ctx.handle == 0u64 || ctx.frame_failed || ctx.shadow_failed || ctx.shadow_active { return }
     let .Some(cam) = ctx.batch3d.camera else { return }
     if !sky.sky_shader.is_none() && ctx.shaders_3d.is_valid(sky.sky_shader) {
-        if ctx.shadow_active { return }
         let saved_rs = ctx.render_state_3d
         let saved_rs_active = ctx.render_state_3d_active
         let saved_sh = ctx.active_shader_3d
@@ -1674,14 +1678,9 @@ priv fn release_mac_state(move s: Shared<Mutex<MacContext>>) needs { MacSys } {
     Shared.release_mutex_with(move s) { move ctx => ctx.destroy() }
 }
 
-priv fn mac_state_handle(s: view Shared<Mutex<MacContext>>) -> u64 {
-    Shared.with_mutex(s) { ctx => ctx.handle }
-}
-
 /// Headless Metal render-to-texture provider implementing `fletch_2d.Draw` and `fletch_3d.Draw3D`.
 pub layer fletch_mac.Offscreen(width: u32, height: u32): fletch_2d.Draw, fletch_3d.Draw3D, fletch_mac.OffscreenControl needs { MacSys } {
     let state: Shared<Mutex<MacContext>> = new_offscreen_state(width, height)
-    let handle: u64 = mac_state_handle(state)
     defer release_mac_state(move state)
     fn width() -> u32 {
         Shared.with_mutex(state) { ctx =>
@@ -1697,19 +1696,41 @@ pub layer fletch_mac.Offscreen(width: u32, height: u32): fletch_2d.Draw, fletch_
         Shared.with_mutex(state) { mut ctx => ctx.clear(c) }
     }
     fn begin_mode_2d(camera: fletch_core.Camera2D) {
-        push_camera_2d_to_mac(handle, camera)
+        Shared.with_mutex(state) { mut ctx =>
+            if ctx.handle != 0u64 && !ctx.frame_failed { push_camera_2d_to_mac(ctx.handle, camera) }
+        }
     }
     fn end_mode_2d() {
-        MacSys.clear_camera_2d(handle)
+        Shared.with_mutex(state) { mut ctx =>
+            if ctx.handle != 0u64 && !ctx.frame_failed { MacSys.clear_camera_2d(ctx.handle) }
+        }
     }
     fn push_triangle(v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, texture: fletch_core.TextureId) {
-        let _ = MacSys.push_triangle_2d(handle, v0, v1, v2, texture.id, texture.gen)
+        Shared.with_mutex(state) { mut ctx =>
+            if ctx.handle != 0u64 && !ctx.frame_failed {
+                if MacSys.push_triangle_2d(ctx.handle, v0, v1, v2, texture.id, texture.gen) == 0 {
+                    ctx.frame_failed = true
+                }
+            }
+        }
     }
     fn push_quad(v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, v3: fletch_2d.Vertex2D, texture: fletch_core.TextureId) {
-        let _ = MacSys.push_quad_2d(handle, v0, v1, v2, v3, texture.id, texture.gen)
+        Shared.with_mutex(state) { mut ctx =>
+            if ctx.handle != 0u64 && !ctx.frame_failed {
+                if MacSys.push_quad_2d(ctx.handle, v0, v1, v2, v3, texture.id, texture.gen) == 0 {
+                    ctx.frame_failed = true
+                }
+            }
+        }
     }
     fn push_mesh(vertices: [fletch_2d.Vertex2D], indices: [u32], texture: fletch_core.TextureId) {
-        let _ = MacSys.push_mesh_2d(handle, vertices, indices, texture.id, texture.gen)
+        Shared.with_mutex(state) { mut ctx =>
+            if ctx.handle != 0u64 && !ctx.frame_failed {
+                if MacSys.push_mesh_2d(ctx.handle, vertices, indices, texture.id, texture.gen) == 0 {
+                    ctx.frame_failed = true
+                }
+            }
+        }
     }
     fn flush() {
         Shared.with_mutex(state) { mut ctx => ctx.flush() }
@@ -2016,7 +2037,6 @@ pub fn fletch_mac.Offscreen.last_frame_encoder_count() -> u32 needs { fletch_mac
 /// Native macOS AppKit window + `CAMetalLayer` provider implementing `Draw`, `Draw3D`, `Input`, `Time`, and `fletch.WindowControl`.
 pub layer fletch_mac.Window(title: str, width: u32, height: u32): fletch_2d.Draw, fletch_3d.Draw3D, fletch_core.Input, fletch_core.Time, fletch_core.WindowControl needs { MacSys } {
     let state: Shared<Mutex<MacContext>> = new_window_state(title, width, height)
-    let handle: u64 = mac_state_handle(state)
     defer release_mac_state(move state)
     fn width() -> u32 {
         Shared.with_mutex(state) { ctx =>
@@ -2032,19 +2052,41 @@ pub layer fletch_mac.Window(title: str, width: u32, height: u32): fletch_2d.Draw
         Shared.with_mutex(state) { mut ctx => ctx.clear(c) }
     }
     fn begin_mode_2d(camera: fletch_core.Camera2D) {
-        push_camera_2d_to_mac(handle, camera)
+        Shared.with_mutex(state) { mut ctx =>
+            if ctx.handle != 0u64 && !ctx.frame_failed { push_camera_2d_to_mac(ctx.handle, camera) }
+        }
     }
     fn end_mode_2d() {
-        MacSys.clear_camera_2d(handle)
+        Shared.with_mutex(state) { mut ctx =>
+            if ctx.handle != 0u64 && !ctx.frame_failed { MacSys.clear_camera_2d(ctx.handle) }
+        }
     }
     fn push_triangle(v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, texture: fletch_core.TextureId) {
-        let _ = MacSys.push_triangle_2d(handle, v0, v1, v2, texture.id, texture.gen)
+        Shared.with_mutex(state) { mut ctx =>
+            if ctx.handle != 0u64 && !ctx.frame_failed {
+                if MacSys.push_triangle_2d(ctx.handle, v0, v1, v2, texture.id, texture.gen) == 0 {
+                    ctx.frame_failed = true
+                }
+            }
+        }
     }
     fn push_quad(v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, v3: fletch_2d.Vertex2D, texture: fletch_core.TextureId) {
-        let _ = MacSys.push_quad_2d(handle, v0, v1, v2, v3, texture.id, texture.gen)
+        Shared.with_mutex(state) { mut ctx =>
+            if ctx.handle != 0u64 && !ctx.frame_failed {
+                if MacSys.push_quad_2d(ctx.handle, v0, v1, v2, v3, texture.id, texture.gen) == 0 {
+                    ctx.frame_failed = true
+                }
+            }
+        }
     }
     fn push_mesh(vertices: [fletch_2d.Vertex2D], indices: [u32], texture: fletch_core.TextureId) {
-        let _ = MacSys.push_mesh_2d(handle, vertices, indices, texture.id, texture.gen)
+        Shared.with_mutex(state) { mut ctx =>
+            if ctx.handle != 0u64 && !ctx.frame_failed {
+                if MacSys.push_mesh_2d(ctx.handle, vertices, indices, texture.id, texture.gen) == 0 {
+                    ctx.frame_failed = true
+                }
+            }
+        }
     }
     fn flush() {
         Shared.with_mutex(state) { mut ctx => ctx.flush() }
