@@ -435,7 +435,15 @@ fn shade_3d_vert(wpos: vec3f, n: vec3f, uv: vec2f, vcol: vec4f) -> Vary3D {
 ) -> Vary3D {
   let modm = mat4x4f(mx, my, mz, mw);
   let wpos = (modm * vec4f(p, 1.0)).xyz;
-  let wn = (modm * vec4f(n, 0.0)).xyz;
+  let c0 = mx.xyz;
+  let c1 = my.xyz;
+  let c2 = mz.xyz;
+  let cof0 = cross(c1, c2);
+  let cof1 = cross(c2, c0);
+  let cof2 = cross(c0, c1);
+  let mdet = dot(c0, cof0);
+  var wn = cof0 * n.x + cof1 * n.y + cof2 * n.z;
+  if (mdet < 0.0) { wn = -wn; }
   return shade_3d_vert(wpos, wn, uv, unpack_rgba(rgba) * tint);
 }
 
@@ -479,7 +487,15 @@ struct F3dSkinBones { cols: array<vec4f, 256> };
   }
   let modm = mat4x4f(mx, my, mz, mw);
   let wpos = (modm * vec4f(lp, 1.0)).xyz;
-  let wn = (modm * vec4f(ln, 0.0)).xyz;
+  let mc0 = mx.xyz;
+  let mc1 = my.xyz;
+  let mc2 = mz.xyz;
+  let mcof0 = cross(mc1, mc2);
+  let mcof1 = cross(mc2, mc0);
+  let mcof2 = cross(mc0, mc1);
+  let mdet = dot(mc0, mcof0);
+  var wn = mcof0 * ln.x + mcof1 * ln.y + mcof2 * ln.z;
+  if (mdet < 0.0) { wn = -wn; }
   return shade_3d_vert(wpos, wn, uv, unpack_rgba(rgba) * tint);
 }
 
