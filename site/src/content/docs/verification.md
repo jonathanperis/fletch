@@ -41,7 +41,8 @@ Measured on **AMD EPYC 9355P** (Ubuntu 24.04, Clang 18.1.3 `-O3 -march=x86-64-v3
 | `2D-4b raycast_2000` (`Coll2D` BVH) vs Box2D `v3.2.0` | `643.8 µs` | **`407.3 µs`** | `1.58×` slower |
 | `3D-1b pile_512` vs Jolt `v5.7.0` (`1T` / `4T`) | `1.490 ms` (`4i`) | **`0.616 ms`** (`1T`) / **`0.444 ms`** (`4T`) | `2.42×` slower `1T` |
 | `3D-2 sleep_512` vs Jolt `v5.7.0` (`1T`) | **`106.42 ns/step`** | `321.3 ns/step` | **`3.02×` faster** *(early-exit)* |
-| `3D-3 ragdoll_8x10` vs Jolt `v5.7.0` (`1T` / `4T`) | `0.3616 ms` (`1T`) / `0.218 ms` (`4T`) | **`0.1281 ms`** (`1T`) / **`0.111 ms`** (`4T`) | `2.82×` `1T` / `1.96×` `4T` |
+| `3D-3 ragdoll_8x10` (`1T`) vs Jolt `v5.7.0` | `0.3616 ms` (`8i`) | **`0.1281 ms`** (`1T`) | `2.82×` slower (`1T`) |
+| `3D-3b ragdoll_8x10` (`4T c=1`) vs Jolt `v5.7.0` | `0.218 ms` (`2.39×` solve) | **`0.111 ms`** (`4T`) | `1.96×` slower (`4T`, bit-exact) |
 | `3D-1c pile_4x128` (`IslandJob3D` `4T c=1`, `4i`) | `0.959 ms` (`2.26×` solve) | **`0.623 ms`** (Jolt `4T`) | `1.54×` slower *(bit-exact)* |
 | `3D-4a raycast_2000` (`Phys3D`) vs Jolt `v5.7.0` | `394.1 µs` | **`331.2 µs`** | `1.19×` slower *(exact parity)* |
 | `3D-4b raycast_2000` (`Coll3D`) vs Jolt `v5.7.0` | `478.5 µs` | **`331.2 µs`** | `1.44×` slower *(exact parity)* |
@@ -55,7 +56,7 @@ Fletch is close to C/C++ libraries on BVH raycasts (`1.19–1.58×`), CPU image 
 
 - **Metal 2D BunnyMark (Apple M1 `--release`, 3-slot warmed):** `50k` bunnies in `2.20 ms` (`454 fps`), `100k` in `4.05 ms` (`247 fps`), `250k` (`1M` verts/frame) in `9.93 ms` (`100 fps`). *(Compared directionally against Raylib `v6.2` macOS OpenGL `16.86 ms` — different graphics API, unpinned build flags.)*
 - **Retained 3D `GpuMeshId` (Apple M1 Metal `--release`):** `256k` static + `51.2k` shadow = `307.2k` tris/frame in `1.18 ms` (`850 fps`, `1.16×` vs streaming).
-- **Shared Web JS Host Payload:** Initial WebGPU host (`bridge.mjs` + `wgsl.mjs` + `audio_worklet.js`) is `216,961 B` raw / `49,081 B` gz (`402,088 B` / `84,627 B` gz incl. lazy `webgl2.mjs` + `demos.mjs`). All 5 Wasm32 demos instantiate with `0` imports.
+- **Shared Web JS Host Payload:** Initial WebGPU host (`bridge.mjs` + `wgsl.mjs` + `audio_worklet.js`) is `217,001 B` raw / `49,103 B` gz (`400,912 B` / `84,830 B` gz incl. lazy `webgl2.mjs` + `demos.mjs`). All 5 Wasm32 demos instantiate with `0` imports.
 
 ## Reproduce Locally
 

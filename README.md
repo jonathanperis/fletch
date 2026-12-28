@@ -112,7 +112,7 @@ All 10 pure packages declare `caps: []`, `test_caps: []`, and zero FFI. See the 
 
 | Example | Description |
 |---|---|
-| `examples/hello_frame/` | Minimal deterministic headless software frame |
+| `examples/hello_frame/` | Minimal deterministic headless software frame (via thin `fletch` umbrella) |
 | `examples/hello_mac/` | Interactive macOS Metal + CoreAudio window starter |
 | `examples/hello_physics3d/` | Minimal pure-Blood 3D rigid-body simulation starter |
 | `examples/star_runner/` | Playable 3D+2D+audio mini-game |
@@ -120,7 +120,7 @@ All 10 pure packages declare `caps: []`, `test_caps: []`, and zero FFI. See the 
 | `examples/nebula_drift/` + `nebula_drift_web/` | Canyon flyer 3D game sharing `examples/nebula_core/` across native & Wasm32 |
 | `examples/terra_bot/` + `terra_bot_{linux,win,web}/` | 3D sandbox (terrain, IK, physics, decals) sharing `examples/terra_core/` |
 | `examples/collision_arena_web/` | Interactive 3D physics, CCD, ghost-edge, hull SAT, ragdoll & cloth web showcase |
-| `examples/lantern_hollow_core/` + `lantern_hollow_web/` | 2D craft showcase (`ShaderQuad2D`, `BlendMode.Screen`/`.Subtract`, stencil masking, `sample_screen`, SDF HUD) |
+| `examples/lantern_hollow_core/` + `lantern_hollow_web/` | Zero-import Wasm32 2D craft showcase (`ShaderQuad2D`, `BlendMode.Screen`/`.Subtract`, stencil masking, `sample_screen`, SDF HUD) |
 | `examples/fletch_web_demo/` | Standalone PBR & WGSL shader diorama web showcase |
 
 ## Building & Testing from Source

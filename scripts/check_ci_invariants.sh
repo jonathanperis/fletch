@@ -84,4 +84,7 @@ echo "ok: no internal audit/progress-note docs in docs/"
 
 if command -v node >/dev/null 2>&1; then
   node site/scripts/gen-api-docs.mjs --check --require-type-docs
+elif [ -n "${CI:-}" ]; then
+  echo "::error::node is required in CI to verify API docs and web-host-sizes.json" >&2
+  exit 1
 fi
