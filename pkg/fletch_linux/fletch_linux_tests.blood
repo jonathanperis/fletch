@@ -1984,3 +1984,80 @@ test "Vulkan draw_shader_quads + SDF_GLYPH_WGSL orientation and flash parity" {
         }
     }
 }
+
+@target(os: "linux")
+test "Vulkan BlendMode Screen/Subtract, stencil masking on main + RT, MSAA RT, and single-pass Path2D stroke" {
+    let base = fletch_core.Rgba.new(100u8, 120u8, 80u8, 255u8)
+    provide { LinuxSys, fletch_linux.Offscreen(64u32, 64u32) } {
+        let vk_on = fletch_linux.OffscreenControl.vulkan_is_active()
+        fletch_2d.clear_background(base)
+        fletch_2d.begin_blend_mode(.Screen)
+        fletch_2d.draw_rectangle(4i32, 4i32, 16i32, 16i32, fletch_core.Rgba.new(128u8, 64u8, 255u8, 255u8))
+        fletch_2d.end_blend_mode()
+        fletch_2d.begin_blend_mode(.Subtract)
+        fletch_2d.draw_rectangle(28i32, 4i32, 16i32, 16i32, fletch_core.Rgba.new(60u8, 40u8, 200u8, 255u8))
+        fletch_2d.end_blend_mode()
+        fletch_2d.begin_stencil_mask()
+        fletch_2d.draw_rectangle(6i32, 30i32, 8i32, 8i32, fletch_core.WHITE)
+        fletch_2d.begin_stencil_test()
+        fletch_2d.draw_rectangle(4i32, 28i32, 16i32, 16i32, fletch_core.Rgba.new(0u8, 255u8, 0u8, 255u8))
+        fletch_2d.begin_stencil_test_ref(1u8, true)
+        fletch_2d.draw_rectangle(4i32, 28i32, 16i32, 16i32, fletch_core.Rgba.new(0u8, 0u8, 255u8, 255u8))
+        fletch_2d.end_stencil_mode()
+        fletch_2d.draw_rectangle(0i32, 44i32, 64i32, 20i32, fletch_core.BLACK)
+        fletch_2d.draw_rectangle(40i32, 24i32, 24i32, 40i32, fletch_core.BLACK)
+        let path = fletch_2d.Path2D.new()
+        path.move_to(8.0f32, 54.0f32)
+        path.line_to(50.0f32, 54.0f32)
+        path.line_to(50.0f32, 30.0f32)
+        let style = fletch_2d.StrokeStyle { width: 8.0f32, cap: .Butt, join: .Bevel, miter_limit: 4.0f32 }
+        let scratch = fletch_2d.PathScratch.new()
+        fletch_2d.draw_path_stroke(path, style, fletch_core.Rgba.new(255u8, 0u8, 0u8, 128u8), mut scratch)
+        let img = fletch_linux.OffscreenControl.snapshot_image()
+        assert !fletch_linux.OffscreenControl.last_frame_failed()
+        if vk_on {
+            let scr = fletch_2d.image_get_pixel(img, 12u32, 12u32)
+            assert scr.r >= 175u8 && scr.r <= 181u8 && scr.g >= 151u8 && scr.g <= 157u8 && scr.b == 255u8
+            let sub = fletch_2d.image_get_pixel(img, 36u32, 12u32)
+            assert sub.r >= 37u8 && sub.r <= 43u8 && sub.g >= 77u8 && sub.g <= 83u8 && sub.b == 0u8
+            let st_in = fletch_2d.image_get_pixel(img, 10u32, 34u32)
+            let st_out = fletch_2d.image_get_pixel(img, 17u32, 34u32)
+            assert st_in.r == 0u8 && st_in.g == 255u8 && st_in.b == 0u8
+            assert st_out.r == 0u8 && st_out.g == 0u8 && st_out.b == 255u8
+            let seg = fletch_2d.image_get_pixel(img, 28u32, 54u32)
+            let corner = fletch_2d.image_get_pixel(img, 50u32, 54u32)
+            let diff = if corner.r > seg.r { corner.r - seg.r } else { seg.r - corner.r }
+            assert seg.r >= 120u8 && seg.r <= 136u8 && diff <= 2u8
+        }
+        // Offscreen RT stencil mask + MSAA RT depth-resolve pass
+        let rt = fletch_2d.load_render_texture(32u32, 32u32)
+        assert fletch_2d.is_render_texture_valid(rt)
+        fletch_2d.begin_texture_mode(rt)
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_2d.begin_stencil_mask()
+        fletch_2d.draw_rectangle(8i32, 8i32, 16i32, 16i32, fletch_core.WHITE)
+        fletch_2d.begin_stencil_test()
+        fletch_2d.draw_rectangle(0i32, 0i32, 32i32, 32i32, fletch_core.Rgba.new(0u8, 255u8, 0u8, 255u8))
+        fletch_2d.end_stencil_mode()
+        fletch_2d.end_texture_mode()
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_2d.draw_texture(fletch_2d.render_texture_color(rt), 0i32, 0i32, fletch_core.WHITE)
+        let rt_img = fletch_linux.OffscreenControl.snapshot_image()
+        assert !fletch_linux.OffscreenControl.last_frame_failed()
+        if vk_on {
+            let ri = fletch_2d.image_get_pixel(rt_img, 16u32, 16u32)
+            let ro = fletch_2d.image_get_pixel(rt_img, 2u32, 2u32)
+            assert ri.r == 0u8 && ri.g == 255u8 && ri.b == 0u8
+            assert ro.r == 0u8 && ro.g == 0u8 && ro.b == 0u8
+        }
+        assert fletch_2d.unload_render_texture(rt)
+        let mrt = fletch_2d.load_render_texture_msaa(32u32, 32u32, 4u32)
+        assert fletch_2d.is_render_texture_valid(mrt)
+        fletch_2d.begin_texture_mode(mrt)
+        fletch_2d.clear_background(fletch_core.Rgba.new(10u8, 20u8, 30u8, 255u8))
+        fletch_2d.draw_rectangle(4i32, 4i32, 8i32, 8i32, fletch_core.WHITE)
+        fletch_2d.end_texture_mode()
+        assert !fletch_linux.OffscreenControl.last_frame_failed()
+        assert fletch_2d.unload_render_texture(mrt)
+    }
+}

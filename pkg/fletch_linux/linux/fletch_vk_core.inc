@@ -159,6 +159,7 @@ typedef struct FletchVkRtSlot {
     VkImage depth_img;
     VkDeviceMemory depth_mem;
     VkImageView depth_view;
+    VkImageView depth_fb_view;
     VkImageLayout depth_layout;
     VkImage msaa_color_img;
     VkDeviceMemory msaa_color_mem;
@@ -167,6 +168,7 @@ typedef struct FletchVkRtSlot {
     VkImage msaa_depth_img;
     VkDeviceMemory msaa_depth_mem;
     VkImageView msaa_depth_view;
+    VkImageView msaa_depth_sample_view;
     VkImageLayout msaa_depth_layout;
     VkFramebuffer depth_res_fb;
     VkDescriptorSet depth_res_desc;
@@ -191,11 +193,28 @@ typedef struct FletchVkShaderSlot {
     VkPipeline pipes_msaa[4];
     VkPipeline pipes_hdr[4];
     VkPipeline pipes_msaa_hdr[4];
+    VkShaderModule fs_mod;
     uint32_t gen;
     uint32_t alive;
     uint8_t is_quad;
     uint8_t pad_sh[3];
 } FletchVkShaderSlot;
+
+typedef struct FletchVkStPipeKey {
+    uint32_t sh_slot;
+    uint32_t sh_gen;
+    uint8_t kind;
+    uint8_t blend_mode;
+    uint8_t stencil_mode;
+    uint8_t is_hdr;
+    uint8_t is_msaa;
+    uint8_t pad0[3];
+} FletchVkStPipeKey;
+
+typedef struct FletchVkStPipe {
+    FletchVkStPipeKey key;
+    VkPipeline pipe;
+} FletchVkStPipe;
 
 typedef struct FletchVkShader3DSlot {
     VkPipeline pipes[4];
@@ -314,6 +333,7 @@ typedef struct FletchVkDynPipe {
     VkRenderPass vk_rp_hdr_msaa_load; \
     VkRenderPass vk_rp_shadow_clear; \
     VkRenderPass vk_rp_shadow_load; \
+    VkRenderPass vk_rp_depth_res; \
     VkDescriptorSetLayout vk_depth_res_dsl; \
     VkPipelineLayout vk_depth_res_layout; \
     VkPipeline vk_depth_res_pipe; \
@@ -330,6 +350,13 @@ typedef struct FletchVkDynPipe {
     VkShaderModule vk_vs3i; \
     VkShaderModule vk_vs3_skin_inst; \
     VkShaderModule vk_fs3; \
+    VkShaderModule vk_vs2; \
+    VkShaderModule vk_fs2; \
+    FletchVkStPipe *vk_st_pipes; \
+    size_t vk_st_pipes_len; \
+    size_t vk_st_pipes_cap; \
+    uint32_t stencil_mode; \
+    uint32_t stencil_ref; \
     FletchVkDynPipe *vk_dyn_pipes; \
     size_t vk_dyn_pipes_len; \
     size_t vk_dyn_pipes_cap; \
@@ -2922,6 +2949,12 @@ static VkPipelineColorBlendAttachmentState vk_blend_state(uint32_t mode) {
             .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
         };
     }
+    if (mode == 7u) { // NoColorWrite (stencil mask write)
+        return (VkPipelineColorBlendAttachmentState){
+            .blendEnable = VK_FALSE,
+            .colorWriteMask = 0u,
+        };
+    }
     VkPipelineColorBlendAttachmentState b = {
         .blendEnable = VK_TRUE,
         .colorBlendOp = VK_BLEND_OP_ADD,
@@ -2943,6 +2976,17 @@ static VkPipelineColorBlendAttachmentState vk_blend_state(uint32_t mode) {
         b.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
         b.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
         b.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    } else if (mode == 5u) { // Screen
+        b.srcColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+        b.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        b.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        b.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    } else if (mode == 6u) { // Subtract
+        b.colorBlendOp = VK_BLEND_OP_REVERSE_SUBTRACT;
+        b.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        b.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        b.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        b.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
     } else { // Alpha
         b.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
         b.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
@@ -2950,6 +2994,58 @@ static VkPipelineColorBlendAttachmentState vk_blend_state(uint32_t mode) {
         b.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
     }
     return b;
+}
+
+static void vk_fill_stencil_state(VkPipelineDepthStencilStateCreateInfo *ds, uint32_t stencil_mode) {
+    if (stencil_mode == 0u || stencil_mode > 4u) {
+        ds->stencilTestEnable = VK_FALSE;
+        return;
+    }
+    static const VkCompareOp cmps[4] = {
+        VK_COMPARE_OP_ALWAYS,    // 1: MaskWrite
+        VK_COMPARE_OP_EQUAL,     // 2: TestEq
+        VK_COMPARE_OP_NOT_EQUAL, // 3: TestNeq
+        VK_COMPARE_OP_NOT_EQUAL, // 4: TestNeqWrite
+    };
+    static const VkStencilOp pass_ops[4] = {
+        VK_STENCIL_OP_REPLACE,
+        VK_STENCIL_OP_KEEP,
+        VK_STENCIL_OP_KEEP,
+        VK_STENCIL_OP_REPLACE,
+    };
+    static const uint32_t wmasks[4] = { 0xFFu, 0x00u, 0x00u, 0xFFu };
+    uint32_t idx = stencil_mode - 1u;
+    VkStencilOpState st = {
+        .failOp = VK_STENCIL_OP_KEEP,
+        .passOp = pass_ops[idx],
+        .depthFailOp = VK_STENCIL_OP_KEEP,
+        .compareOp = cmps[idx],
+        .compareMask = 0xFFu,
+        .writeMask = wmasks[idx],
+        .reference = 0u,
+    };
+    ds->stencilTestEnable = VK_TRUE;
+    ds->front = st;
+    ds->back = st;
+}
+
+static VkImageView vk_create_image_view_2d(FLETCH_VK_WIN *win, VkImage img, VkFormat fmt, VkImageAspectFlags aspect) {
+    VkImageViewCreateInfo ivci = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = img,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .format = fmt,
+        .subresourceRange = {
+            .aspectMask = aspect,
+            .baseMipLevel = 0u,
+            .levelCount = 1u,
+            .baseArrayLayer = 0u,
+            .layerCount = 1u,
+        },
+    };
+    VkImageView v = VK_NULL_HANDLE;
+    if (vkCreateImageView(win->vk_dev, &ivci, NULL, &v) != VK_SUCCESS) return VK_NULL_HANDLE;
+    return v;
 }
 
 static VkRenderPass vk_create_rp_fmt(FLETCH_VK_WIN *win, VkFormat color_fmt, int load_existing, VkSampleCountFlagBits samples) {
@@ -2969,8 +3065,8 @@ static VkRenderPass vk_create_rp_fmt(FLETCH_VK_WIN *win, VkFormat color_fmt, int
             .samples = samples,
             .loadOp = load_existing ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR,
             .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-            .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-            .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .stencilLoadOp = load_existing ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE,
             .initialLayout = load_existing ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
             .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
         },
@@ -3031,14 +3127,15 @@ static VkRenderPass vk_create_rp(FLETCH_VK_WIN *win, int load_existing) {
     return vk_create_rp_ex(win, load_existing, VK_SAMPLE_COUNT_1_BIT);
 }
 
-static VkRenderPass vk_create_shadow_rp(FLETCH_VK_WIN *win, int load_existing) {
+static VkRenderPass vk_create_depth_only_rp(FLETCH_VK_WIN *win, VkFormat fmt, int load_existing) {
+    int has_st = (fmt == VK_FORMAT_D32_SFLOAT_S8_UINT || fmt == VK_FORMAT_D24_UNORM_S8_UINT);
     VkAttachmentDescription att = {
-        .format = VK_FORMAT_D32_SFLOAT,
+        .format = fmt,
         .samples = VK_SAMPLE_COUNT_1_BIT,
         .loadOp = load_existing ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR,
         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-        .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-        .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        .stencilLoadOp = has_st ? (load_existing ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR) : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+        .stencilStoreOp = has_st ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE,
         .initialLayout = load_existing ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
         .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
     };
@@ -3081,6 +3178,10 @@ static VkRenderPass vk_create_shadow_rp(FLETCH_VK_WIN *win, int load_existing) {
     VkRenderPass rp = VK_NULL_HANDLE;
     (void)vkCreateRenderPass(win->vk_dev, &rpci, NULL, &rp);
     return rp;
+}
+
+static VkRenderPass vk_create_shadow_rp(FLETCH_VK_WIN *win, int load_existing) {
+    return vk_create_depth_only_rp(win, VK_FORMAT_D32_SFLOAT, load_existing);
 }
 
 static VkPipeline vk_create_pipeline_ex2(
@@ -3191,10 +3292,10 @@ static VkPipeline vk_create_pipeline_ex2(
         .attachmentCount = has_color ? 1u : 0u,
         .pAttachments = has_color ? &ba : NULL,
     };
-    VkDynamicState dyns[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+    VkDynamicState dyns[3] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_STENCIL_REFERENCE };
     VkPipelineDynamicStateCreateInfo dy = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-        .dynamicStateCount = 2u,
+        .dynamicStateCount = 3u,
         .pDynamicStates = dyns,
     };
     VkGraphicsPipelineCreateInfo pci = {
@@ -3371,7 +3472,7 @@ static VkPipeline vk_get_or_create_3d_pipe(
     memset(&key, 0, sizeof(key));
     key.sh_slot = use_c3d ? sh_slot : 0u;
     key.sh_gen = use_c3d ? sh_gen : 0u;
-    key.blend_mode = (uint8_t)(bm <= 4u ? bm : 0u);
+    key.blend_mode = (uint8_t)(bm <= 6u ? bm : 0u);
     key.has_inst = has_inst ? 1u : 0u;
     key.is_hdr = is_hdr ? 1u : 0u;
     key.is_msaa = is_msaa ? 1u : 0u;
@@ -3627,7 +3728,7 @@ static int vk_resize_main_target(FLETCH_VK_WIN *win, uint32_t w, uint32_t h) {
             VK_IMAGE_ASPECT_COLOR_BIT, &nc_img, &nc_mem, &nc_view)) return 0;
     if (!vk_create_image(win, w, h, win->vk_depth_fmt,
             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
-            VK_IMAGE_ASPECT_DEPTH_BIT, &nd_img, &nd_mem, &nd_view)) {
+            vk_depth_barrier_aspect(win), &nd_img, &nd_mem, &nd_view)) {
         vkDestroyImageView(win->vk_dev, nc_view, NULL);
         vkDestroyImage(win->vk_dev, nc_img, NULL);
         vkFreeMemory(win->vk_dev, nc_mem, NULL);
@@ -3931,7 +4032,7 @@ static VkPipeline vk_create_depth_resolve_pipe(FLETCH_VK_WIN *win, VkShaderModul
         .pColorBlendState = &cb,
         .pDynamicState = &dy,
         .layout = win->vk_depth_res_layout,
-        .renderPass = win->vk_rp_shadow_clear,
+        .renderPass = win->vk_rp_depth_res,
         .subpass = 0u,
     };
     VkPipeline pipe = VK_NULL_HANDLE;
@@ -3939,7 +4040,7 @@ static VkPipeline vk_create_depth_resolve_pipe(FLETCH_VK_WIN *win, VkShaderModul
     return pipe;
 }
 
-static VkPipeline vk_create_shader_pipe_rp_ex(FLETCH_VK_WIN *win, VkShaderModule fs, uint32_t blend_mode, VkSampleCountFlagBits samples, VkRenderPass rp, int is_quad) {
+static VkPipeline vk_create_shader_pipe_rp_st(FLETCH_VK_WIN *win, VkShaderModule fs, uint32_t blend_mode, VkSampleCountFlagBits samples, VkRenderPass rp, int is_quad, uint32_t stencil_mode) {
     VkPipelineShaderStageCreateInfo stages[2] = {
         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = is_quad ? win->vk_sh_quad_vs : win->vk_sh_vs, .pName = "main" },
         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs, .pName = "main" },
@@ -3983,16 +4084,17 @@ static VkPipeline vk_create_shader_pipe_rp_ex(FLETCH_VK_WIN *win, VkShaderModule
         .depthTestEnable = VK_FALSE,
         .depthWriteEnable = VK_FALSE,
     };
+    vk_fill_stencil_state(&ds, stencil_mode);
     VkPipelineColorBlendAttachmentState ba = vk_blend_state(blend_mode);
     VkPipelineColorBlendStateCreateInfo cb = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
         .attachmentCount = 1u,
         .pAttachments = &ba,
     };
-    VkDynamicState dyns[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+    VkDynamicState dyns[3] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_STENCIL_REFERENCE };
     VkPipelineDynamicStateCreateInfo dy = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-        .dynamicStateCount = 2u,
+        .dynamicStateCount = 3u,
         .pDynamicStates = dyns,
     };
     VkGraphicsPipelineCreateInfo pci = {
@@ -4013,6 +4115,102 @@ static VkPipeline vk_create_shader_pipe_rp_ex(FLETCH_VK_WIN *win, VkShaderModule
     };
     VkPipeline pipe = VK_NULL_HANDLE;
     (void)vkCreateGraphicsPipelines(win->vk_dev, win->vk_pipe_cache, 1u, &pci, NULL, &pipe);
+    return pipe;
+}
+
+static VkPipeline vk_create_shader_pipe_rp_ex(FLETCH_VK_WIN *win, VkShaderModule fs, uint32_t blend_mode, VkSampleCountFlagBits samples, VkRenderPass rp, int is_quad) {
+    return vk_create_shader_pipe_rp_st(win, fs, blend_mode, samples, rp, is_quad, 0u);
+}
+
+static VkPipeline vk_create_builtin_2d_st_pipe(FLETCH_VK_WIN *win, uint32_t blend_mode, uint32_t stencil_mode, VkSampleCountFlagBits samples, VkRenderPass rp) {
+    VkPipelineShaderStageCreateInfo stages[2] = {
+        { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = win->vk_vs2, .pName = "main" },
+        { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = win->vk_fs2, .pName = "main" },
+    };
+    VkVertexInputBindingDescription bind = { .binding = 0u, .stride = (uint32_t)sizeof(FLETCH_VK_TYPE(Vertex2D)), .inputRate = VK_VERTEX_INPUT_RATE_VERTEX };
+    VkVertexInputAttributeDescription attrs[3] = {
+        { .location = 0u, .binding = 0u, .format = VK_FORMAT_R32G32_SFLOAT, .offset = 0u },
+        { .location = 1u, .binding = 0u, .format = VK_FORMAT_R32G32_SFLOAT, .offset = 8u },
+        { .location = 2u, .binding = 0u, .format = VK_FORMAT_R8G8B8A8_UNORM, .offset = 16u },
+    };
+    VkPipelineVertexInputStateCreateInfo vi = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+        .vertexBindingDescriptionCount = 1u,
+        .pVertexBindingDescriptions = &bind,
+        .vertexAttributeDescriptionCount = 3u,
+        .pVertexAttributeDescriptions = attrs,
+    };
+    VkPipelineInputAssemblyStateCreateInfo ia = { .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST };
+    VkPipelineViewportStateCreateInfo vp = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1u, .scissorCount = 1u };
+    VkPipelineRasterizationStateCreateInfo rs = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE, .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE, .lineWidth = 1.0f };
+    VkPipelineMultisampleStateCreateInfo ms = { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = samples };
+    VkPipelineDepthStencilStateCreateInfo ds = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, .depthTestEnable = VK_FALSE, .depthWriteEnable = VK_FALSE };
+    vk_fill_stencil_state(&ds, stencil_mode);
+    VkPipelineColorBlendAttachmentState ba = vk_blend_state(blend_mode);
+    VkPipelineColorBlendStateCreateInfo cb = { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1u, .pAttachments = &ba };
+    VkDynamicState dyns[3] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_STENCIL_REFERENCE };
+    VkPipelineDynamicStateCreateInfo dy = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 3u, .pDynamicStates = dyns };
+    VkGraphicsPipelineCreateInfo pci = {
+        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        .stageCount = 2u, .pStages = stages, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+        .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = &ds,
+        .pColorBlendState = &cb, .pDynamicState = &dy, .layout = win->vk_pipe_layout, .renderPass = rp, .subpass = 0u,
+    };
+    VkPipeline pipe = VK_NULL_HANDLE;
+    (void)vkCreateGraphicsPipelines(win->vk_dev, win->vk_pipe_cache, 1u, &pci, NULL, &pipe);
+    return pipe;
+}
+
+static VkPipeline vk_get_2d_st_pipe(FLETCH_VK_WIN *win, uint8_t kind, uint32_t sh_slot, uint32_t sh_gen, int is_hdr, int is_msaa, uint32_t blend_mode, uint32_t stencil_mode) {
+    uint32_t sm = stencil_mode <= 4u ? stencil_mode : 0u;
+    uint32_t eff_bm = (sm == 1u) ? 7u : (blend_mode < 7u ? blend_mode : 0u);
+    if (sm == 0u && eff_bm < 4u) {
+        if (kind == 0u) {
+            return is_hdr ? (is_msaa ? win->vk_pipe2d_msaa_hdr[eff_bm] : win->vk_pipe2d_hdr[eff_bm])
+                          : (is_msaa ? win->vk_pipe2d_msaa[eff_bm] : win->vk_pipe2d[eff_bm]);
+        }
+        FletchVkShaderSlot *ss = &win->vk_shaders[sh_slot];
+        return is_hdr ? (is_msaa ? ss->pipes_msaa_hdr[eff_bm] : ss->pipes_hdr[eff_bm])
+                      : (is_msaa ? ss->pipes_msaa[eff_bm] : ss->pipes[eff_bm]);
+    }
+    FletchVkStPipeKey key = {
+        .sh_slot = (kind == 0u) ? 0u : sh_slot,
+        .sh_gen = (kind == 0u) ? 0u : sh_gen,
+        .kind = kind,
+        .blend_mode = (uint8_t)eff_bm,
+        .stencil_mode = (uint8_t)sm,
+        .is_hdr = (uint8_t)(is_hdr ? 1 : 0),
+        .is_msaa = (uint8_t)(is_msaa ? 1 : 0),
+    };
+    for (size_t i = 0u; i < win->vk_st_pipes_len; i++) {
+        if (memcmp(&win->vk_st_pipes[i].key, &key, sizeof(key)) == 0) {
+            return win->vk_st_pipes[i].pipe;
+        }
+    }
+    VkRenderPass rp = is_hdr ? (is_msaa ? win->vk_rp_hdr_msaa_load : win->vk_rp_hdr_load)
+                             : (is_msaa ? win->vk_rp_msaa_load : win->vk_rp_load);
+    if (rp == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    VkSampleCountFlagBits samples = is_msaa ? win->vk_msaa_max : VK_SAMPLE_COUNT_1_BIT;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    if (kind == 0u) {
+        if (win->vk_vs2 == VK_NULL_HANDLE || win->vk_fs2 == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+        pipe = vk_create_builtin_2d_st_pipe(win, eff_bm, sm, samples, rp);
+    } else {
+        FletchVkShaderSlot *ss = &win->vk_shaders[sh_slot];
+        if (ss->fs_mod == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+        pipe = vk_create_shader_pipe_rp_st(win, ss->fs_mod, eff_bm, samples, rp, kind == 2u ? 1 : 0, sm);
+    }
+    if (pipe == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    if (win->vk_st_pipes_len == win->vk_st_pipes_cap) {
+        size_t nc = win->vk_st_pipes_cap == 0u ? 16u : win->vk_st_pipes_cap * 2u;
+        FletchVkStPipe *np = realloc(win->vk_st_pipes, nc * sizeof(FletchVkStPipe));
+        if (np == NULL) { vkDestroyPipeline(win->vk_dev, pipe, NULL); return VK_NULL_HANDLE; }
+        win->vk_st_pipes = np;
+        win->vk_st_pipes_cap = nc;
+    }
+    win->vk_st_pipes[win->vk_st_pipes_len].key = key;
+    win->vk_st_pipes[win->vk_st_pipes_len].pipe = pipe;
+    win->vk_st_pipes_len += 1u;
     return pipe;
 }
 
@@ -4062,9 +4260,17 @@ static void vk_destroy_renderer(FLETCH_VK_WIN *win) {
                 if (win->vk_shaders[i].pipes_hdr[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_shaders[i].pipes_hdr[b], NULL);
                 if (win->vk_shaders[i].pipes_msaa_hdr[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_shaders[i].pipes_msaa_hdr[b], NULL);
             }
+            if (win->vk_shaders[i].fs_mod != VK_NULL_HANDLE) vkDestroyShaderModule(win->vk_dev, win->vk_shaders[i].fs_mod, NULL);
         }
         free(win->vk_shaders); win->vk_shaders = NULL;
     }
+    if (win->vk_st_pipes != NULL) {
+        for (size_t i = 0u; i < win->vk_st_pipes_len; i++) {
+            if (win->vk_st_pipes[i].pipe != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, win->vk_st_pipes[i].pipe, NULL);
+        }
+        free(win->vk_st_pipes); win->vk_st_pipes = NULL;
+    }
+    win->vk_st_pipes_len = 0u; win->vk_st_pipes_cap = 0u;
     free(win->vk_sh_free); win->vk_sh_free = NULL;
     if (win->vk_shaders_3d != NULL) {
         for (size_t i = 0u; i < win->vk_sh3d_len; i++) {
@@ -4104,6 +4310,8 @@ static void vk_destroy_renderer(FLETCH_VK_WIN *win) {
     if (win->vk_vs3i != VK_NULL_HANDLE) { vkDestroyShaderModule(win->vk_dev, win->vk_vs3i, NULL); win->vk_vs3i = VK_NULL_HANDLE; }
     if (win->vk_vs3_skin_inst != VK_NULL_HANDLE) { vkDestroyShaderModule(win->vk_dev, win->vk_vs3_skin_inst, NULL); win->vk_vs3_skin_inst = VK_NULL_HANDLE; }
     if (win->vk_fs3 != VK_NULL_HANDLE) { vkDestroyShaderModule(win->vk_dev, win->vk_fs3, NULL); win->vk_fs3 = VK_NULL_HANDLE; }
+    if (win->vk_vs2 != VK_NULL_HANDLE) { vkDestroyShaderModule(win->vk_dev, win->vk_vs2, NULL); win->vk_vs2 = VK_NULL_HANDLE; }
+    if (win->vk_fs2 != VK_NULL_HANDLE) { vkDestroyShaderModule(win->vk_dev, win->vk_fs2, NULL); win->vk_fs2 = VK_NULL_HANDLE; }
     if (win->vk_depth_res_pipe != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, win->vk_depth_res_pipe, NULL); win->vk_depth_res_pipe = VK_NULL_HANDLE; }
     if (win->vk_depth_res_layout != VK_NULL_HANDLE) { vkDestroyPipelineLayout(win->vk_dev, win->vk_depth_res_layout, NULL); win->vk_depth_res_layout = VK_NULL_HANDLE; }
     if (win->vk_depth_res_dsl != VK_NULL_HANDLE) { vkDestroyDescriptorSetLayout(win->vk_dev, win->vk_depth_res_dsl, NULL); win->vk_depth_res_dsl = VK_NULL_HANDLE; }
@@ -4116,12 +4324,14 @@ static void vk_destroy_renderer(FLETCH_VK_WIN *win) {
         for (size_t i = 0u; i < win->vk_rt_len; i++) {
             if (win->vk_rt[i].depth_res_fb != VK_NULL_HANDLE) vkDestroyFramebuffer(win->vk_dev, win->vk_rt[i].depth_res_fb, NULL);
             if (win->vk_rt[i].fb != VK_NULL_HANDLE) vkDestroyFramebuffer(win->vk_dev, win->vk_rt[i].fb, NULL);
+            if (win->vk_rt[i].msaa_depth_sample_view != VK_NULL_HANDLE) vkDestroyImageView(win->vk_dev, win->vk_rt[i].msaa_depth_sample_view, NULL);
             if (win->vk_rt[i].msaa_depth_view != VK_NULL_HANDLE) vkDestroyImageView(win->vk_dev, win->vk_rt[i].msaa_depth_view, NULL);
             if (win->vk_rt[i].msaa_depth_img != VK_NULL_HANDLE) vkDestroyImage(win->vk_dev, win->vk_rt[i].msaa_depth_img, NULL);
             if (win->vk_rt[i].msaa_depth_mem != VK_NULL_HANDLE) vkFreeMemory(win->vk_dev, win->vk_rt[i].msaa_depth_mem, NULL);
             if (win->vk_rt[i].msaa_color_view != VK_NULL_HANDLE) vkDestroyImageView(win->vk_dev, win->vk_rt[i].msaa_color_view, NULL);
             if (win->vk_rt[i].msaa_color_img != VK_NULL_HANDLE) vkDestroyImage(win->vk_dev, win->vk_rt[i].msaa_color_img, NULL);
             if (win->vk_rt[i].msaa_color_mem != VK_NULL_HANDLE) vkFreeMemory(win->vk_dev, win->vk_rt[i].msaa_color_mem, NULL);
+            if (win->vk_rt[i].depth_fb_view != VK_NULL_HANDLE) vkDestroyImageView(win->vk_dev, win->vk_rt[i].depth_fb_view, NULL);
             if (win->vk_rt[i].depth_tex_gen == 0u) {
                 if (win->vk_rt[i].depth_view != VK_NULL_HANDLE) vkDestroyImageView(win->vk_dev, win->vk_rt[i].depth_view, NULL);
                 if (win->vk_rt[i].depth_img != VK_NULL_HANDLE) vkDestroyImage(win->vk_dev, win->vk_rt[i].depth_img, NULL);
@@ -4224,6 +4434,7 @@ static void vk_destroy_renderer(FLETCH_VK_WIN *win) {
     if (win->vk_rp_hdr_msaa_load != VK_NULL_HANDLE) vkDestroyRenderPass(win->vk_dev, win->vk_rp_hdr_msaa_load, NULL);
     if (win->vk_rp_shadow_clear != VK_NULL_HANDLE) vkDestroyRenderPass(win->vk_dev, win->vk_rp_shadow_clear, NULL);
     if (win->vk_rp_shadow_load != VK_NULL_HANDLE) vkDestroyRenderPass(win->vk_dev, win->vk_rp_shadow_load, NULL);
+    if (win->vk_rp_depth_res != VK_NULL_HANDLE) vkDestroyRenderPass(win->vk_dev, win->vk_rp_depth_res, NULL);
     if (win->vk_desc_pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(win->vk_dev, win->vk_desc_pool, NULL);
     if (win->vk_env_dsl != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(win->vk_dev, win->vk_env_dsl, NULL);
     if (win->vk_dsl != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(win->vk_dev, win->vk_dsl, NULL);
@@ -4319,11 +4530,15 @@ static int vk_init_renderer(FLETCH_VK_WIN *win, VkPhysicalDevice phys, uint32_t 
     win->vk_sc_enabled = want_sc;
     vkGetDeviceQueue(win->vk_dev, qfam, 0u, &win->vk_queue);
 
-    win->vk_depth_fmt = VK_FORMAT_D32_SFLOAT;
+    win->vk_depth_fmt = VK_FORMAT_D32_SFLOAT_S8_UINT;
     VkFormatProperties fp;
     vkGetPhysicalDeviceFormatProperties(phys, win->vk_depth_fmt, &fp);
     if ((fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0u) {
         win->vk_depth_fmt = VK_FORMAT_D24_UNORM_S8_UINT;
+        vkGetPhysicalDeviceFormatProperties(phys, win->vk_depth_fmt, &fp);
+    }
+    if ((fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0u) {
+        win->vk_depth_fmt = VK_FORMAT_D32_SFLOAT;
         vkGetPhysicalDeviceFormatProperties(phys, win->vk_depth_fmt, &fp);
     }
     win->vk_depth_sampled_ok = ((fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0u) ? 1 : 0;
@@ -4605,7 +4820,10 @@ static int vk_init_renderer(FLETCH_VK_WIN *win, VkPhysicalDevice phys, uint32_t 
             win->vk_hdr_ok = 0;
         }
     }
-    if (win->vk_depth_fmt == VK_FORMAT_D32_SFLOAT && win->vk_depth_sampled_ok && win->vk_msaa_max > VK_SAMPLE_COUNT_1_BIT) {
+    if (win->vk_depth_sampled_ok && win->vk_msaa_max > VK_SAMPLE_COUNT_1_BIT) {
+        win->vk_rp_depth_res = vk_create_depth_only_rp(win, win->vk_depth_fmt, 0);
+    }
+    if (win->vk_depth_sampled_ok && win->vk_msaa_max > VK_SAMPLE_COUNT_1_BIT && win->vk_rp_depth_res != VK_NULL_HANDLE) {
         VkDescriptorSetLayoutBinding dr_b = { .binding = 0u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1u, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT };
         VkDescriptorSetLayoutCreateInfo dr_dslci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1u, .pBindings = &dr_b };
         if (vkCreateDescriptorSetLayout(win->vk_dev, &dr_dslci, NULL, &win->vk_depth_res_dsl) == VK_SUCCESS) {
@@ -4622,12 +4840,11 @@ static int vk_init_renderer(FLETCH_VK_WIN *win, VkPhysicalDevice phys, uint32_t 
     win->vk_pipe_shadow = vk_create_pipeline_ex(win, vssh, VK_NULL_HANDLE, 1, 0, 0, 0u, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_shadow_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE);
     win->vk_pipe_shadow_inst = vk_create_pipeline_ex(win, vsshi, VK_NULL_HANDLE, 1, 0, 0, 0u, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_shadow_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE);
     win->vk_pipe_shadow_skin_inst = VK_NULL_HANDLE;
-    vkDestroyShaderModule(win->vk_dev, vs2, NULL);
+    win->vk_vs2 = vs2; win->vk_fs2 = fs;
     win->vk_vs3 = vs3; win->vk_vs3i = vs3i; win->vk_vs3_skin_inst = VK_NULL_HANDLE; win->vk_fs3 = fs3;
     vkDestroyShaderModule(win->vk_dev, vssh, NULL);
     vkDestroyShaderModule(win->vk_dev, vsshi, NULL);
     vkDestroyShaderModule(win->vk_dev, vssky, NULL);
-    vkDestroyShaderModule(win->vk_dev, fs, NULL);
     vkDestroyShaderModule(win->vk_dev, fssky, NULL);
     for (uint32_t i = 0u; i < 4u; i++) {
         if (win->vk_pipe2d[i] == VK_NULL_HANDLE || win->vk_pipe3d[i] == VK_NULL_HANDLE || win->vk_pipe3d_inst[i] == VK_NULL_HANDLE) goto fail;
@@ -4758,7 +4975,7 @@ static int vk_init_renderer(FLETCH_VK_WIN *win, VkPhysicalDevice phys, uint32_t 
             VK_IMAGE_ASPECT_COLOR_BIT, &win->vk_color_img, &win->vk_color_mem, &win->vk_color_view)) goto fail;
     if (!vk_create_image(win, phys_w, phys_h, win->vk_depth_fmt,
             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
-            VK_IMAGE_ASPECT_DEPTH_BIT, &win->vk_depth_img, &win->vk_depth_mem, &win->vk_depth_view)) goto fail;
+            vk_depth_barrier_aspect(win), &win->vk_depth_img, &win->vk_depth_mem, &win->vk_depth_view)) goto fail;
     win->vk_fb = vk_create_fb(win, win->vk_color_view, win->vk_depth_view, phys_w, phys_h);
     if (win->vk_fb == VK_NULL_HANDLE) goto fail;
     win->vk_color_layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -5039,11 +5256,11 @@ static int vk_flush_2d_internal(FLETCH_VK_WIN *win) {
         win->staged_2d_vcount = 0u; win->staged_2d_icount = 0u; win->staged_2d_cmd_len = 0u;
         return 1;
     }
-    uint32_t bm = win->blend_mode < 4u ? win->blend_mode : 0u;
+    uint32_t bm = win->blend_mode < 7u ? win->blend_mode : 0u;
+    uint32_t sm = win->stencil_mode <= 4u ? win->stencil_mode : 0u;
     int is_msaa = (vk_active_msaa(win) > 1u);
     int is_hdr = vk_active_is_hdr(win);
-    VkPipeline pipe = is_hdr ? (is_msaa ? win->vk_pipe2d_msaa_hdr[bm] : win->vk_pipe2d_hdr[bm])
-                             : (is_msaa ? win->vk_pipe2d_msaa[bm] : win->vk_pipe2d[bm]);
+    VkPipeline pipe = vk_get_2d_st_pipe(win, 0u, 0u, 0u, is_hdr, is_msaa, bm, sm);
     if (pipe == VK_NULL_HANDLE) {
         f->vb2d_off = win->staged_2d_vstart;
         f->ib2d_off = win->staged_2d_istart;
@@ -5073,6 +5290,7 @@ static int vk_flush_2d_internal(FLETCH_VK_WIN *win) {
     };
     vkCmdBeginRenderPass(cb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK, win->stencil_ref);
     VkViewport vp = { .x = 0.0f, .y = 0.0f, .width = (float)aw, .height = (float)ah, .minDepth = 0.0f, .maxDepth = 1.0f };
     vkCmdSetViewport(cb, 0u, 1u, &vp);
     vkCmdSetScissor(cb, 0u, 1u, &sc);
@@ -5363,8 +5581,8 @@ static int vk_submit_common(
         win->vk_shaders_3d[win->vk_c3d_slot].alive && win->vk_shaders_3d[win->vk_c3d_slot].gen == win->vk_c3d_gen);
     VkPipeline pipe = VK_NULL_HANDLE;
     uint32_t bm = is_3d
-        ? ((win->rs3d_blend_mode == 1u) ? 0u : (win->rs3d_blend_mode == 2u) ? 1u : (win->rs3d_blend_mode == 3u) ? 4u : (win->blend_mode < 4u ? win->blend_mode : 0u))
-        : (win->blend_mode < 4u ? win->blend_mode : 0u);
+        ? ((win->rs3d_blend_mode == 1u) ? 0u : (win->rs3d_blend_mode == 2u) ? 1u : (win->rs3d_blend_mode == 3u) ? 4u : (win->blend_mode < 7u ? win->blend_mode : 0u))
+        : (win->blend_mode < 7u ? win->blend_mode : 0u);
     int is_msaa = (vk_active_msaa(win) > 1u);
     int is_hdr = vk_active_is_hdr(win);
     int use_skin = (req_skin && (use_c3d ? (win->vk_shaders_3d[win->vk_c3d_slot].vsi_skin_mod != VK_NULL_HANDLE) : vk_ensure_skin_vs(win)));
@@ -5403,8 +5621,7 @@ static int vk_submit_common(
             }
         }
     } else {
-        pipe = is_hdr ? (is_msaa ? win->vk_pipe2d_msaa_hdr[bm] : win->vk_pipe2d_hdr[bm])
-                      : (is_msaa ? win->vk_pipe2d_msaa[bm] : win->vk_pipe2d[bm]);
+        pipe = vk_get_2d_st_pipe(win, 0u, 0u, 0u, is_hdr, is_msaa, bm, win->stencil_mode);
     }
     if (pipe == VK_NULL_HANDLE) return 0;
 
@@ -5565,6 +5782,7 @@ static int vk_submit_common(
     vkCmdBeginRenderPass(cb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
     VkPipelineLayout play = is_3d ? win->vk_pipe_layout_3d : win->vk_pipe_layout;
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK, win->stencil_ref);
     VkViewport vp = { .x = 0.0f, .y = 0.0f, .width = (float)aw, .height = (float)ah, .minDepth = 0.0f, .maxDepth = 1.0f };
     vkCmdSetViewport(cb, 0u, 1u, &vp);
     vkCmdSetScissor(cb, 0u, 1u, &sc);
@@ -6168,7 +6386,11 @@ uint64_t FLETCH_VK_FN(rt_create_ex)(uint64_t handle, uint32_t w, uint32_t h, uin
     rt->depth_img = d_img;
     rt->depth_mem = (dgen != 0u) ? VK_NULL_HANDLE : d_mem;
     rt->depth_view = d_view;
+    rt->depth_fb_view = (vk_depth_barrier_aspect(win) != VK_IMAGE_ASPECT_DEPTH_BIT)
+        ? vk_create_image_view_2d(win, d_img, win->vk_depth_fmt, vk_depth_barrier_aspect(win))
+        : VK_NULL_HANDLE;
     rt->depth_layout = win->vk_depth_sampled_ok ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+    rt->msaa_depth_sample_view = VK_NULL_HANDLE;
     rt->msaa_depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     rt->msaa_color_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     rt->depth_res_fb = VK_NULL_HANDLE;
@@ -6185,7 +6407,7 @@ uint64_t FLETCH_VK_FN(rt_create_ex)(uint64_t handle, uint32_t w, uint32_t h, uin
     VkRenderPass rp_ms = use_hdr ? win->vk_rp_hdr_msaa_load : win->vk_rp_msaa_load;
     if (msaa > 1u) {
         int can_sample_msaa_d = 0;
-        if (win->vk_depth_fmt == VK_FORMAT_D32_SFLOAT && win->vk_depth_res_pipe != VK_NULL_HANDLE &&
+        if (win->vk_depth_sampled_ok && win->vk_depth_res_pipe != VK_NULL_HANDLE &&
             win->vk_depth_res_dsl != VK_NULL_HANDLE) {
             VkImageFormatProperties ifp;
             if (vkGetPhysicalDeviceImageFormatProperties(win->vk_phys, win->vk_depth_fmt, VK_IMAGE_TYPE_2D,
@@ -6200,7 +6422,7 @@ uint64_t FLETCH_VK_FN(rt_create_ex)(uint64_t handle, uint32_t w, uint32_t h, uin
                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                 VK_IMAGE_ASPECT_COLOR_BIT, &rt->msaa_color_img, &rt->msaa_color_mem, &rt->msaa_color_view) &&
             vk_create_image_ex(win, w, h, 1u, win->vk_msaa_max, win->vk_depth_fmt,
-                md_usage, VK_IMAGE_ASPECT_DEPTH_BIT, &rt->msaa_depth_img, &rt->msaa_depth_mem, &rt->msaa_depth_view)) {
+                md_usage, vk_depth_barrier_aspect(win), &rt->msaa_depth_img, &rt->msaa_depth_mem, &rt->msaa_depth_view)) {
             VkImageView views[2] = { rt->msaa_color_view, rt->msaa_depth_view };
             VkFramebufferCreateInfo fbci = {
                 .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
@@ -6214,11 +6436,15 @@ uint64_t FLETCH_VK_FN(rt_create_ex)(uint64_t handle, uint32_t w, uint32_t h, uin
             if (vkCreateFramebuffer(win->vk_dev, &fbci, NULL, &rt->fb) == VK_SUCCESS) {
                 rt->msaa_samples = msaa;
                 if (can_sample_msaa_d) {
+                    if (vk_depth_barrier_aspect(win) != VK_IMAGE_ASPECT_DEPTH_BIT) {
+                        rt->msaa_depth_sample_view = vk_create_image_view_2d(win, rt->msaa_depth_img, win->vk_depth_fmt, VK_IMAGE_ASPECT_DEPTH_BIT);
+                    }
+                    VkImageView dr_att = (rt->depth_fb_view != VK_NULL_HANDLE) ? rt->depth_fb_view : rt->depth_view;
                     VkFramebufferCreateInfo dr_fbci = {
                         .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-                        .renderPass = win->vk_rp_shadow_clear,
+                        .renderPass = win->vk_rp_depth_res,
                         .attachmentCount = 1u,
-                        .pAttachments = &rt->depth_view,
+                        .pAttachments = &dr_att,
                         .width = w,
                         .height = h,
                         .layers = 1u,
@@ -6233,7 +6459,7 @@ uint64_t FLETCH_VK_FN(rt_create_ex)(uint64_t handle, uint32_t w, uint32_t h, uin
                         vkAllocateDescriptorSets(win->vk_dev, &dr_dsai, &rt->depth_res_desc) == VK_SUCCESS) {
                         VkDescriptorImageInfo dr_ii = {
                             .sampler = win->vk_shadow_sampler,
-                            .imageView = rt->msaa_depth_view,
+                            .imageView = (rt->msaa_depth_sample_view != VK_NULL_HANDLE) ? rt->msaa_depth_sample_view : rt->msaa_depth_view,
                             .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                         };
                         VkWriteDescriptorSet dr_w = {
@@ -6253,6 +6479,7 @@ uint64_t FLETCH_VK_FN(rt_create_ex)(uint64_t handle, uint32_t w, uint32_t h, uin
             }
         }
         if (rt->fb == VK_NULL_HANDLE) {
+            if (rt->msaa_depth_sample_view != VK_NULL_HANDLE) { vkDestroyImageView(win->vk_dev, rt->msaa_depth_sample_view, NULL); rt->msaa_depth_sample_view = VK_NULL_HANDLE; }
             if (rt->msaa_depth_view != VK_NULL_HANDLE) { vkDestroyImageView(win->vk_dev, rt->msaa_depth_view, NULL); rt->msaa_depth_view = VK_NULL_HANDLE; }
             if (rt->msaa_depth_img != VK_NULL_HANDLE) { vkDestroyImage(win->vk_dev, rt->msaa_depth_img, NULL); rt->msaa_depth_img = VK_NULL_HANDLE; }
             if (rt->msaa_depth_mem != VK_NULL_HANDLE) { vkFreeMemory(win->vk_dev, rt->msaa_depth_mem, NULL); rt->msaa_depth_mem = VK_NULL_HANDLE; }
@@ -6262,7 +6489,7 @@ uint64_t FLETCH_VK_FN(rt_create_ex)(uint64_t handle, uint32_t w, uint32_t h, uin
         }
     }
     if (rt->fb == VK_NULL_HANDLE) {
-        VkImageView views[2] = { win->vk_tex[tslot].view, rt->depth_view };
+        VkImageView views[2] = { win->vk_tex[tslot].view, (rt->depth_fb_view != VK_NULL_HANDLE) ? rt->depth_fb_view : rt->depth_view };
         VkFramebufferCreateInfo fbci = {
             .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
             .renderPass = rp_1x,
@@ -6292,6 +6519,7 @@ uint64_t FLETCH_VK_FN(rt_create_ex)(uint64_t handle, uint32_t w, uint32_t h, uin
             if (rt->depth_res_fb != VK_NULL_HANDLE) { vkDestroyFramebuffer(win->vk_dev, rt->depth_res_fb, NULL); rt->depth_res_fb = VK_NULL_HANDLE; }
             if (rt->depth_res_desc != VK_NULL_HANDLE) { vkFreeDescriptorSets(win->vk_dev, win->vk_desc_pool, 1u, &rt->depth_res_desc); rt->depth_res_desc = VK_NULL_HANDLE; }
             if (rt->fb != VK_NULL_HANDLE) { vkDestroyFramebuffer(win->vk_dev, rt->fb, NULL); rt->fb = VK_NULL_HANDLE; }
+            if (rt->msaa_depth_sample_view != VK_NULL_HANDLE) { vkDestroyImageView(win->vk_dev, rt->msaa_depth_sample_view, NULL); rt->msaa_depth_sample_view = VK_NULL_HANDLE; }
             if (rt->msaa_depth_view != VK_NULL_HANDLE) { vkDestroyImageView(win->vk_dev, rt->msaa_depth_view, NULL); rt->msaa_depth_view = VK_NULL_HANDLE; }
             if (rt->msaa_depth_img != VK_NULL_HANDLE) { vkDestroyImage(win->vk_dev, rt->msaa_depth_img, NULL); rt->msaa_depth_img = VK_NULL_HANDLE; }
             if (rt->msaa_depth_mem != VK_NULL_HANDLE) { vkFreeMemory(win->vk_dev, rt->msaa_depth_mem, NULL); rt->msaa_depth_mem = VK_NULL_HANDLE; }
@@ -6370,11 +6598,19 @@ int32_t FLETCH_VK_FN(rt_destroy)(uint64_t handle, uint32_t rt_slot, uint32_t rt_
     vk_retire_fb_safe(win, rt->depth_res_fb); rt->depth_res_fb = VK_NULL_HANDLE;
     if (rt->depth_res_desc != VK_NULL_HANDLE) { vk_retire_desc_safe(win, rt->depth_res_desc); rt->depth_res_desc = VK_NULL_HANDLE; }
     vk_retire_fb_safe(win, rt->fb); rt->fb = VK_NULL_HANDLE;
+    if (rt->msaa_depth_sample_view != VK_NULL_HANDLE) {
+        vk_retire_img_safe(win, VK_NULL_HANDLE, rt->msaa_depth_sample_view, vk_alloc_dedicated(VK_NULL_HANDLE));
+        rt->msaa_depth_sample_view = VK_NULL_HANDLE;
+    }
     vk_retire_img_safe(win, rt->msaa_depth_img, rt->msaa_depth_view, vk_alloc_dedicated(rt->msaa_depth_mem));
     rt->msaa_depth_img = VK_NULL_HANDLE; rt->msaa_depth_view = VK_NULL_HANDLE; rt->msaa_depth_mem = VK_NULL_HANDLE;
     vk_retire_img_safe(win, rt->msaa_color_img, rt->msaa_color_view, vk_alloc_dedicated(rt->msaa_color_mem));
     rt->msaa_color_img = VK_NULL_HANDLE; rt->msaa_color_view = VK_NULL_HANDLE; rt->msaa_color_mem = VK_NULL_HANDLE;
     rt->msaa_samples = 1u;
+    if (rt->depth_fb_view != VK_NULL_HANDLE) {
+        vk_retire_img_safe(win, VK_NULL_HANDLE, rt->depth_fb_view, vk_alloc_dedicated(VK_NULL_HANDLE));
+        rt->depth_fb_view = VK_NULL_HANDLE;
+    }
     if (rt->depth_tex_gen != 0u) {
         rt->depth_img = VK_NULL_HANDLE;
         rt->depth_mem = VK_NULL_HANDLE;
@@ -6603,7 +6839,7 @@ int32_t FLETCH_VK_FN(rt_end)(uint64_t handle) {
             dcv.depthStencil.stencil = 0u;
             VkRenderPassBeginInfo drpbi = {
                 .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-                .renderPass = win->vk_rp_shadow_clear,
+                .renderPass = win->vk_rp_depth_res,
                 .framebuffer = rt->depth_res_fb,
                 .renderArea = { .offset = { 0, 0 }, .extent = { rt->width, rt->height } },
                 .clearValueCount = 1u,
@@ -6686,12 +6922,82 @@ int32_t FLETCH_VK_FN(rt_end)(uint64_t handle) {
 void FLETCH_VK_FN(set_blend_mode)(uint64_t handle, uint32_t mode) {
     if (handle == 0u) return;
     FLETCH_VK_WIN *win = (FLETCH_VK_WIN *)(uintptr_t)handle;
-    uint32_t nm = mode < 4u ? mode : 0u;
+    uint32_t nm = mode < 7u ? mode : 0u;
     if (win->blend_mode == nm) return;
 #if FLETCH_HAVE_VK_RENDER
     (void)vk_flush_2d_internal(win);
 #endif
     win->blend_mode = nm;
+}
+
+void FLETCH_VK_FN(set_stencil_mode)(uint64_t handle, uint32_t mode, uint32_t ref_val) {
+    if (handle == 0u) return;
+    FLETCH_VK_WIN *win = (FLETCH_VK_WIN *)(uintptr_t)handle;
+    uint32_t nm = mode <= 4u ? mode : 0u;
+    uint32_t nr = ref_val & 0xFFu;
+    if (win->stencil_mode == nm && win->stencil_ref == nr) return;
+#if FLETCH_HAVE_VK_RENDER
+    (void)vk_flush_2d_internal(win);
+#endif
+    win->stencil_mode = nm;
+    win->stencil_ref = nr;
+}
+
+void FLETCH_VK_FN(clear_stencil)(uint64_t handle, uint32_t val) {
+#if FLETCH_HAVE_VK_RENDER
+    if (handle == 0u) return;
+    FLETCH_VK_WIN *win = (FLETCH_VK_WIN *)(uintptr_t)handle;
+    if (!win->vk_ready || win->vk_lost) return;
+    (void)vk_flush_2d_internal(win);
+    if ((vk_depth_barrier_aspect(win) & VK_IMAGE_ASPECT_STENCIL_BIT) == 0u) return;
+    VkImage img = VK_NULL_HANDLE;
+    VkImageLayout *layout = NULL;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    uint32_t aw = 0u, ah = 0u;
+    int32_t *pend_clear = NULL;
+    uint8_t *clr = NULL;
+    vk_active_target(win, &img, &layout, &fb, &aw, &ah, &pend_clear, &clr);
+    if (fb == VK_NULL_HANDLE || aw == 0u || ah == 0u) return;
+    VkCommandBuffer cb = vk_ensure_frame_cb(win);
+    if (cb == VK_NULL_HANDLE) return;
+    int is_msaa = (vk_active_msaa(win) > 1u);
+    int is_hdr = vk_active_is_hdr(win);
+    int do_clear = (*pend_clear || *layout == VK_IMAGE_LAYOUT_UNDEFINED);
+    if (!do_clear) vk_transition_image(cb, img, *layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    vk_prepare_active_rt_depth(win, cb, do_clear);
+    VkClearValue clears[2];
+    clears[0].color.float32[0] = (float)clr[0] / 255.0f;
+    clears[0].color.float32[1] = (float)clr[1] / 255.0f;
+    clears[0].color.float32[2] = (float)clr[2] / 255.0f;
+    clears[0].color.float32[3] = (float)clr[3] / 255.0f;
+    clears[1].depthStencil.depth = 1.0f;
+    clears[1].depthStencil.stencil = val & 0xFFu;
+    VkRenderPass rp = vk_active_rp(win, do_clear, is_msaa, is_hdr);
+    VkRenderPassBeginInfo rpbi = {
+        .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+        .renderPass = rp,
+        .framebuffer = fb,
+        .renderArea = { .offset = { 0, 0 }, .extent = { aw, ah } },
+        .clearValueCount = do_clear ? 2u : 0u,
+        .pClearValues = do_clear ? clears : NULL,
+    };
+    vkCmdBeginRenderPass(cb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+    if (!do_clear || (val & 0xFFu) != 0u) {
+        VkClearAttachment ca = {
+            .aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT,
+            .clearValue = { .depthStencil = { .depth = 1.0f, .stencil = val & 0xFFu } },
+        };
+        VkClearRect cr = { .rect = { .offset = { 0, 0 }, .extent = { aw, ah } }, .baseArrayLayer = 0u, .layerCount = 1u };
+        vkCmdClearAttachments(cb, 1u, &ca, 1u, &cr);
+    }
+    vkCmdEndRenderPass(cb);
+    *layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    *pend_clear = 0;
+    vk_mark_active_rt_depth_attached(win);
+    win->vk_frame_has_cmds = 1;
+#else
+    (void)handle; (void)val;
+#endif
 }
 
 void FLETCH_VK_FN(set_render_state_3d)(uint64_t handle, uint32_t depth_test, uint32_t depth_write, uint32_t cull_mode, uint32_t blend_mode) {
@@ -8233,8 +8539,10 @@ uint64_t FLETCH_VK_FN(shader_create)(uint64_t handle, const uint8_t *glsl_src, s
             if (ss->pipes_msaa_hdr[b] == VK_NULL_HANDLE) ok = 0;
         }
     }
-    vkDestroyShaderModule(win->vk_dev, fs, NULL);
+    ss->fs_mod = fs;
     if (!ok) {
+        vkDestroyShaderModule(win->vk_dev, fs, NULL);
+        ss->fs_mod = VK_NULL_HANDLE;
         for (uint32_t b = 0u; b < 4u; b++) {
             if (ss->pipes[b] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, ss->pipes[b], NULL); ss->pipes[b] = VK_NULL_HANDLE; }
             if (ss->pipes_msaa[b] != VK_NULL_HANDLE) { vkDestroyPipeline(win->vk_dev, ss->pipes_msaa[b], NULL); ss->pipes_msaa[b] = VK_NULL_HANDLE; }
@@ -8270,6 +8578,18 @@ int32_t FLETCH_VK_FN(shader_destroy)(uint64_t handle, uint32_t slot, uint32_t ge
         vk_retire_pipe_safe(win, ss->pipes_hdr[b]); ss->pipes_hdr[b] = VK_NULL_HANDLE;
         vk_retire_pipe_safe(win, ss->pipes_msaa_hdr[b]); ss->pipes_msaa_hdr[b] = VK_NULL_HANDLE;
     }
+    for (size_t pi = 0u; pi < win->vk_st_pipes_len; ) {
+        if (win->vk_st_pipes[pi].key.kind != 0u &&
+            win->vk_st_pipes[pi].key.sh_slot == slot &&
+            win->vk_st_pipes[pi].key.sh_gen == gen) {
+            vk_retire_pipe_safe(win, win->vk_st_pipes[pi].pipe);
+            win->vk_st_pipes[pi] = win->vk_st_pipes[--win->vk_st_pipes_len];
+        } else {
+            pi++;
+        }
+    }
+    vk_retire_sh_mod_safe(win, ss->fs_mod);
+    ss->fs_mod = VK_NULL_HANDLE;
     ss->alive = 0u;
     ss->gen = (ss->gen == 0xFFFFFFFFu) ? 1u : ss->gen + 1u;
     if (win->vk_sh_free_len == win->vk_sh_free_cap) {
@@ -8417,10 +8737,15 @@ int32_t FLETCH_VK_FN(shader_draw_quads)(
     clears[0].color.float32[3] = (float)clr[3] / 255.0f;
     clears[1].depthStencil.depth = 1.0f;
     clears[1].depthStencil.stencil = 0u;
-    uint32_t bm = win->blend_mode < 4u ? win->blend_mode : 0u;
-    VkPipeline pipe_ms = is_hdr ? ss->pipes_msaa_hdr[bm] : ss->pipes_msaa[bm];
-    VkPipeline pipe_1x = is_hdr ? ss->pipes_hdr[bm] : ss->pipes[bm];
-    int is_msaa = (vk_active_msaa(win) > 1u && pipe_ms != VK_NULL_HANDLE);
+    uint32_t bm = win->blend_mode < 7u ? win->blend_mode : 0u;
+    uint32_t sm = win->stencil_mode <= 4u ? win->stencil_mode : 0u;
+    int is_msaa = (vk_active_msaa(win) > 1u);
+    VkPipeline sh_pipe = vk_get_2d_st_pipe(win, ss->is_quad ? 2u : 1u, slot, gen, is_hdr, is_msaa, bm, sm);
+    if (sh_pipe == VK_NULL_HANDLE && is_msaa) {
+        is_msaa = 0;
+        sh_pipe = vk_get_2d_st_pipe(win, ss->is_quad ? 2u : 1u, slot, gen, is_hdr, 0, bm, sm);
+    }
+    if (sh_pipe == VK_NULL_HANDLE) return 0;
     VkRenderPass sh_rp = vk_active_rp(win, do_clear, is_msaa, is_hdr);
     VkRenderPassBeginInfo rpbi = {
         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
@@ -8431,7 +8756,8 @@ int32_t FLETCH_VK_FN(shader_draw_quads)(
         .pClearValues = do_clear ? clears : NULL,
     };
     vkCmdBeginRenderPass(cb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
-    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, is_msaa ? pipe_ms : pipe_1x);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, sh_pipe);
+    vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK, win->stencil_ref);
     VkViewport vp = { .x = 0.0f, .y = 0.0f, .width = (float)aw, .height = (float)ah, .minDepth = 0.0f, .maxDepth = 1.0f };
     vkCmdSetViewport(cb, 0u, 1u, &vp);
     vkCmdSetScissor(cb, 0u, 1u, &sc);
@@ -8612,10 +8938,15 @@ int32_t FLETCH_VK_FN(shader_draw_tex_depth)(
     clears[0].color.float32[3] = (float)clr[3] / 255.0f;
     clears[1].depthStencil.depth = 1.0f;
     clears[1].depthStencil.stencil = 0u;
-    uint32_t bm = win->blend_mode < 4u ? win->blend_mode : 0u;
-    VkPipeline pipe_ms = is_hdr ? ss->pipes_msaa_hdr[bm] : ss->pipes_msaa[bm];
-    VkPipeline pipe_1x = is_hdr ? ss->pipes_hdr[bm] : ss->pipes[bm];
-    int is_msaa = (vk_active_msaa(win) > 1u && pipe_ms != VK_NULL_HANDLE);
+    uint32_t bm = win->blend_mode < 7u ? win->blend_mode : 0u;
+    uint32_t sm = win->stencil_mode <= 4u ? win->stencil_mode : 0u;
+    int is_msaa = (vk_active_msaa(win) > 1u);
+    VkPipeline sh_pipe = vk_get_2d_st_pipe(win, ss->is_quad ? 2u : 1u, slot, gen, is_hdr, is_msaa, bm, sm);
+    if (sh_pipe == VK_NULL_HANDLE && is_msaa) {
+        is_msaa = 0;
+        sh_pipe = vk_get_2d_st_pipe(win, ss->is_quad ? 2u : 1u, slot, gen, is_hdr, 0, bm, sm);
+    }
+    if (sh_pipe == VK_NULL_HANDLE) return 0;
     VkRenderPass sh_rp = vk_active_rp(win, do_clear, is_msaa, is_hdr);
     VkRenderPassBeginInfo rpbi = {
         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
@@ -8626,7 +8957,8 @@ int32_t FLETCH_VK_FN(shader_draw_tex_depth)(
         .pClearValues = do_clear ? clears : NULL,
     };
     vkCmdBeginRenderPass(cb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
-    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, is_msaa ? pipe_ms : pipe_1x);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, sh_pipe);
+    vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK, win->stencil_ref);
     VkViewport vp = { .x = 0.0f, .y = 0.0f, .width = (float)aw, .height = (float)ah, .minDepth = 0.0f, .maxDepth = 1.0f };
     vkCmdSetViewport(cb, 0u, 1u, &vp);
     vkCmdSetScissor(cb, 0u, 1u, &sc);

@@ -1249,6 +1249,8 @@ typedef struct FletchWinCtx {
     uint32_t width;
     uint32_t height;
     uint32_t blend_mode;
+    uint32_t stencil_mode;
+    uint32_t stencil_ref;
     uint32_t depth_test_3d;
     uint32_t depth_write_3d;
     uint32_t cull_mode_3d;
@@ -1316,11 +1318,12 @@ typedef struct FletchWinCtx {
     ID3D11RasterizerState *rs;
     ID3D11RasterizerState *rs3d[3];
     ID3D11DepthStencilState *ds2d;
+    ID3D11DepthStencilState *ds2d_stencil[5];
     ID3D11DepthStencilState *ds3d;
     ID3D11DepthStencilState *ds3d_states[3][2];
     ID3D11DepthStencilState *ds_sky;
     ID3D11DepthStencilState *ds_depth_res;
-    ID3D11BlendState *blend[5];
+    ID3D11BlendState *blend[8];
     ID3D11SamplerState *samplers[30];
     ID3D11SamplerState *shadow_sampler;
     ID3D11SamplerState *env_sampler;
@@ -1520,7 +1523,7 @@ static int win_create_depth_pair(FletchWinCtx *c, uint32_t w, uint32_t h, ID3D11
     dd.Height = h;
     dd.MipLevels = 1u;
     dd.ArraySize = 1u;
-    dd.Format = DXGI_FORMAT_D32_FLOAT;
+    dd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
     dd.SampleDesc.Count = 1u;
     dd.Usage = D3D11_USAGE_DEFAULT;
     dd.BindFlags = D3D11_BIND_DEPTH_STENCIL;
@@ -2148,6 +2151,39 @@ static int win_init_d3d(FletchWinCtx *c, HWND hwnd, uint32_t w, uint32_t h) {
     dsd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
     dsd.DepthFunc = D3D11_COMPARISON_ALWAYS;
     if (FAILED(ID3D11Device_CreateDepthStencilState(c->dev, &dsd, &c->ds2d))) return 0;
+    c->ds2d_stencil[0] = c->ds2d;
+    ID3D11DepthStencilState_AddRef(c->ds2d_stencil[0]);
+    const D3D11_COMPARISON_FUNC st_cmps[4] = {
+        D3D11_COMPARISON_ALWAYS,    // 1: MaskWrite
+        D3D11_COMPARISON_EQUAL,     // 2: TestEq
+        D3D11_COMPARISON_NOT_EQUAL, // 3: TestNeq
+        D3D11_COMPARISON_NOT_EQUAL, // 4: TestNeqWrite
+    };
+    const D3D11_STENCIL_OP st_pass[4] = {
+        D3D11_STENCIL_OP_REPLACE,
+        D3D11_STENCIL_OP_KEEP,
+        D3D11_STENCIL_OP_KEEP,
+        D3D11_STENCIL_OP_REPLACE,
+    };
+    const UINT8 st_wmasks[4] = { 0xFFu, 0x00u, 0x00u, 0xFFu };
+    for (uint32_t sm = 0u; sm < 4u; sm++) {
+        D3D11_DEPTH_STENCIL_DESC sd;
+        memset(&sd, 0, sizeof(sd));
+        sd.DepthEnable = FALSE;
+        sd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+        sd.DepthFunc = D3D11_COMPARISON_ALWAYS;
+        sd.StencilEnable = TRUE;
+        sd.StencilReadMask = 0xFFu;
+        sd.StencilWriteMask = st_wmasks[sm];
+        sd.FrontFace.StencilFailOp = D3D11_STENCIL_OP_KEEP;
+        sd.FrontFace.StencilDepthFailOp = D3D11_STENCIL_OP_KEEP;
+        sd.FrontFace.StencilPassOp = st_pass[sm];
+        sd.FrontFace.StencilFunc = st_cmps[sm];
+        sd.BackFace = sd.FrontFace;
+        if (FAILED(ID3D11Device_CreateDepthStencilState(c->dev, &sd, &c->ds2d_stencil[sm + 1u]))) return 0;
+    }
+    c->stencil_mode = 0u;
+    c->stencil_ref = 0u;
     const D3D11_COMPARISON_FUNC cmp_fns[3] = { D3D11_COMPARISON_LESS, D3D11_COMPARISON_LESS_EQUAL, D3D11_COMPARISON_ALWAYS };
     for (uint32_t dt = 0u; dt < 3u; dt++) {
         for (uint32_t dw = 0u; dw < 2u; dw++) {
@@ -2172,13 +2208,19 @@ static int win_init_d3d(FletchWinCtx *c, HWND hwnd, uint32_t w, uint32_t h) {
     dsd.DepthFunc = D3D11_COMPARISON_ALWAYS;
     (void)ID3D11Device_CreateDepthStencilState(c->dev, &dsd, &c->ds_depth_res);
 
-    for (uint32_t m = 0u; m < 5u; m++) {
+    for (uint32_t m = 0u; m < 8u; m++) {
         D3D11_BLEND_DESC bd;
         memset(&bd, 0, sizeof(bd));
         D3D11_RENDER_TARGET_BLEND_DESC *rt = &bd.RenderTarget[0];
         if (m == 4u) {
             rt->BlendEnable = FALSE;
             rt->RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+            if (FAILED(ID3D11Device_CreateBlendState(c->dev, &bd, &c->blend[m]))) return 0;
+            continue;
+        }
+        if (m == 7u) {
+            rt->BlendEnable = FALSE;
+            rt->RenderTargetWriteMask = 0u;
             if (FAILED(ID3D11Device_CreateBlendState(c->dev, &bd, &c->blend[m]))) return 0;
             continue;
         }
@@ -2201,6 +2243,17 @@ static int win_init_d3d(FletchWinCtx *c, HWND hwnd, uint32_t w, uint32_t h) {
             rt->DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
             rt->SrcBlendAlpha = D3D11_BLEND_ONE;
             rt->DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+        } else if (m == 5u) {
+            rt->SrcBlend = D3D11_BLEND_INV_DEST_COLOR;
+            rt->DestBlend = D3D11_BLEND_ONE;
+            rt->SrcBlendAlpha = D3D11_BLEND_ZERO;
+            rt->DestBlendAlpha = D3D11_BLEND_ONE;
+        } else if (m == 6u) {
+            rt->BlendOp = D3D11_BLEND_OP_REV_SUBTRACT;
+            rt->SrcBlend = D3D11_BLEND_SRC_ALPHA;
+            rt->DestBlend = D3D11_BLEND_ONE;
+            rt->SrcBlendAlpha = D3D11_BLEND_ZERO;
+            rt->DestBlendAlpha = D3D11_BLEND_ONE;
         } else {
             rt->SrcBlend = D3D11_BLEND_SRC_ALPHA;
             rt->DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
@@ -2257,7 +2310,7 @@ static int win_init_d3d(FletchWinCtx *c, HWND hwnd, uint32_t w, uint32_t h) {
     UINT msaa_q_h = 0u;
     if (SUCCEEDED(ID3D11Device_CheckMultisampleQualityLevels(c->dev, DXGI_FORMAT_R8G8B8A8_UNORM, 4u, &msaa_q_c)) &&
         msaa_q_c > 0u &&
-        SUCCEEDED(ID3D11Device_CheckMultisampleQualityLevels(c->dev, DXGI_FORMAT_D32_FLOAT, 4u, &msaa_q_d)) &&
+        SUCCEEDED(ID3D11Device_CheckMultisampleQualityLevels(c->dev, DXGI_FORMAT_D24_UNORM_S8_UINT, 4u, &msaa_q_d)) &&
         msaa_q_d > 0u) {
         c->msaa4_supported = 1;
         c->msaa4_quality = 0u;
@@ -2520,7 +2573,7 @@ void fletch_win_destroy(uint64_t handle) {
     for (int i = 0; i < 30; i++) {
         if (c->samplers[i] != NULL) ID3D11SamplerState_Release(c->samplers[i]);
     }
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 8; i++) {
         if (c->blend[i] != NULL) ID3D11BlendState_Release(c->blend[i]);
     }
     if (c->ds_depth_res != NULL) ID3D11DepthStencilState_Release(c->ds_depth_res);
@@ -2530,6 +2583,9 @@ void fletch_win_destroy(uint64_t handle) {
         for (int dw = 0; dw < 2; dw++) {
             if (c->ds3d_states[dt][dw] != NULL) ID3D11DepthStencilState_Release(c->ds3d_states[dt][dw]);
         }
+    }
+    for (int sm = 0; sm < 5; sm++) {
+        if (c->ds2d_stencil[sm] != NULL) ID3D11DepthStencilState_Release(c->ds2d_stencil[sm]);
     }
     if (c->ds2d != NULL) ID3D11DepthStencilState_Release(c->ds2d);
     for (int cm = 0; cm < 3; cm++) {
@@ -3090,7 +3146,7 @@ uint64_t fletch_win_rt_create_ex(uint64_t handle, uint32_t w, uint32_t h, uint32
     D3D11_TEXTURE2D_DESC dd;
     memset(&dd, 0, sizeof(dd));
     dd.Width = w; dd.Height = h; dd.MipLevels = 1u; dd.ArraySize = 1u;
-    dd.Format = DXGI_FORMAT_R32_TYPELESS; dd.SampleDesc.Count = 1u;
+    dd.Format = DXGI_FORMAT_R24G8_TYPELESS; dd.SampleDesc.Count = 1u;
     dd.Usage = D3D11_USAGE_DEFAULT;
     dd.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
     if (!win_check_hr(c, ID3D11Device_CreateTexture2D(c->dev, &dd, NULL, &ds->tex))) {
@@ -3100,7 +3156,7 @@ uint64_t fletch_win_rt_create_ex(uint64_t handle, uint32_t w, uint32_t h, uint32
     }
     D3D11_SHADER_RESOURCE_VIEW_DESC dsrvd;
     memset(&dsrvd, 0, sizeof(dsrvd));
-    dsrvd.Format = DXGI_FORMAT_R32_FLOAT;
+    dsrvd.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
     dsrvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
     dsrvd.Texture2D.MipLevels = 1u;
     if (!win_check_hr(c, ID3D11Device_CreateShaderResourceView(c->dev, (ID3D11Resource *)ds->tex, &dsrvd, &ds->srv))) {
@@ -3148,7 +3204,7 @@ uint64_t fletch_win_rt_create_ex(uint64_t handle, uint32_t w, uint32_t h, uint32
     }
     D3D11_DEPTH_STENCIL_VIEW_DESC dsvd;
     memset(&dsvd, 0, sizeof(dsvd));
-    dsvd.Format = DXGI_FORMAT_D32_FLOAT;
+    dsvd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
     dsvd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
     if (!win_check_hr(c, ID3D11Device_CreateDepthStencilView(c->dev, (ID3D11Resource *)ds->tex, &dsvd, &rt->dsv))) {
         ID3D11RenderTargetView_Release(rt->rtv); rt->rtv = NULL;
@@ -3165,14 +3221,14 @@ uint64_t fletch_win_rt_create_ex(uint64_t handle, uint32_t w, uint32_t h, uint32
         md.Format = color_fmt; md.SampleDesc.Count = 4u; md.SampleDesc.Quality = c->msaa4_quality;
         md.Usage = D3D11_USAGE_DEFAULT; md.BindFlags = D3D11_BIND_RENDER_TARGET;
         D3D11_TEXTURE2D_DESC mdd = md;
-        mdd.Format = DXGI_FORMAT_R32_TYPELESS; mdd.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+        mdd.Format = DXGI_FORMAT_R24G8_TYPELESS; mdd.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
         D3D11_DEPTH_STENCIL_VIEW_DESC mdsvd;
         memset(&mdsvd, 0, sizeof(mdsvd));
-        mdsvd.Format = DXGI_FORMAT_D32_FLOAT;
+        mdsvd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
         mdsvd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMS;
         D3D11_SHADER_RESOURCE_VIEW_DESC mdsrvd;
         memset(&mdsrvd, 0, sizeof(mdsrvd));
-        mdsrvd.Format = DXGI_FORMAT_R32_FLOAT;
+        mdsrvd.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
         mdsrvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
         if (win_check_hr(c, ID3D11Device_CreateTexture2D(c->dev, &md, NULL, &rt->msaa_color_tex)) &&
             win_check_hr(c, ID3D11Device_CreateRenderTargetView(c->dev, (ID3D11Resource *)rt->msaa_color_tex, NULL, &rt->msaa_rtv)) &&
@@ -3364,11 +3420,35 @@ void fletch_win_rt_pop_discard(uint64_t handle) {
 void fletch_win_set_blend_mode(uint64_t handle, uint32_t mode) {
     if (handle == 0u) return;
     FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
-    uint32_t nm = mode < 4u ? mode : 0u;
+    uint32_t nm = mode < 7u ? mode : 0u;
     if (c->blend_mode != nm) {
         (void)fletch_win_flush_2d(handle);
         c->blend_mode = nm;
     }
+}
+
+void fletch_win_set_stencil_mode(uint64_t handle, uint32_t mode, uint32_t ref_val) {
+    if (handle == 0u) return;
+    FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
+    uint32_t nm = mode <= 4u ? mode : 0u;
+    uint32_t nr = ref_val & 0xFFu;
+    if (c->stencil_mode != nm || c->stencil_ref != nr) {
+        (void)fletch_win_flush_2d(handle);
+        c->stencil_mode = nm;
+        c->stencil_ref = nr;
+    }
+}
+
+void fletch_win_clear_stencil(uint64_t handle, uint32_t val) {
+    if (handle == 0u) return;
+    FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
+    if (!c->d3d_ready) return;
+    (void)fletch_win_flush_2d(handle);
+    ID3D11RenderTargetView *rtv = NULL;
+    ID3D11DepthStencilView *dsv = NULL;
+    uint32_t aw = 0u, ah = 0u;
+    win_active_target(c, &rtv, &dsv, &aw, &ah);
+    if (dsv != NULL) ID3D11DeviceContext_ClearDepthStencilView(c->ic, dsv, D3D11_CLEAR_STENCIL, 1.0f, (UINT8)(val & 0xFFu));
 }
 
 void fletch_win_set_render_state_3d(uint64_t handle, uint32_t depth_test, uint32_t depth_write, uint32_t cull_mode, uint32_t blend_mode) {
@@ -3555,7 +3635,7 @@ int32_t fletch_win_clear_active(uint64_t handle, uint8_t r, uint8_t g, uint8_t b
     ID3D11DeviceContext_PSSetShaderResources(c->ic, 0u, 2u, null_srvs);
     float rgba[4] = { (float)r / 255.0f, (float)g / 255.0f, (float)b / 255.0f, (float)a / 255.0f };
     ID3D11DeviceContext_ClearRenderTargetView(c->ic, rtv, rgba);
-    if (dsv != NULL) ID3D11DeviceContext_ClearDepthStencilView(c->ic, dsv, D3D11_CLEAR_DEPTH, 1.0f, 0u);
+    if (dsv != NULL) ID3D11DeviceContext_ClearDepthStencilView(c->ic, dsv, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0u);
     return 1;
 }
 
@@ -3769,13 +3849,14 @@ static int win_submit_common(
     ID3D11DeviceContext_RSSetState(c->ic, (is_3d && !depth_only) ? c->rs3d[c->cull_mode_3d <= 2u ? c->cull_mode_3d : 0u] : c->rs);
 
     float bf[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    uint32_t sm2 = c->stencil_mode <= 4u ? c->stencil_mode : 0u;
     uint32_t bm = depth_only
         ? 0u
         : (is_3d
-            ? ((c->blend_mode_3d == 1u) ? 0u : (c->blend_mode_3d == 2u) ? 1u : (c->blend_mode_3d == 3u) ? 4u : (c->blend_mode < 4u ? c->blend_mode : 0u))
-            : (c->blend_mode < 4u ? c->blend_mode : 0u));
+            ? ((c->blend_mode_3d == 1u) ? 0u : (c->blend_mode_3d == 2u) ? 1u : (c->blend_mode_3d == 3u) ? 4u : (c->blend_mode < 7u ? c->blend_mode : 0u))
+            : ((sm2 == 1u) ? 7u : (c->blend_mode < 7u ? c->blend_mode : 0u)));
     ID3D11DeviceContext_OMSetBlendState(c->ic, c->blend[bm], bf, 0xFFFFFFFFu);
-    ID3D11DeviceContext_OMSetDepthStencilState(c->ic, is_3d ? (depth_only ? c->ds3d : c->ds3d_states[c->depth_test_3d <= 2u ? c->depth_test_3d : 0u][c->depth_write_3d ? 1u : 0u]) : c->ds2d, 0u);
+    ID3D11DeviceContext_OMSetDepthStencilState(c->ic, is_3d ? (depth_only ? c->ds3d : c->ds3d_states[c->depth_test_3d <= 2u ? c->depth_test_3d : 0u][c->depth_write_3d ? 1u : 0u]) : c->ds2d_stencil[sm2], is_3d ? 0u : c->stencil_ref);
     ID3D11DeviceContext_IASetPrimitiveTopology(c->ic, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     int active_c3d_tang = (is_3d && c->c3d_active && (size_t)c->c3d_slot < c->sh3d_len &&
         c->shaders_3d[c->c3d_slot].alive && c->shaders_3d[c->c3d_slot].gen == c->c3d_gen &&
@@ -4382,9 +4463,10 @@ int32_t fletch_win_flush_2d(uint64_t handle) {
     ID3D11DeviceContext_RSSetScissorRects(c->ic, 1u, &sc);
     ID3D11DeviceContext_RSSetState(c->ic, c->rs);
     float bf[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    uint32_t bm = c->blend_mode < 4u ? c->blend_mode : 0u;
+    uint32_t sm2 = c->stencil_mode <= 4u ? c->stencil_mode : 0u;
+    uint32_t bm = (sm2 == 1u) ? 7u : (c->blend_mode < 7u ? c->blend_mode : 0u);
     ID3D11DeviceContext_OMSetBlendState(c->ic, c->blend[bm], bf, 0xFFFFFFFFu);
-    ID3D11DeviceContext_OMSetDepthStencilState(c->ic, c->ds2d, 0u);
+    ID3D11DeviceContext_OMSetDepthStencilState(c->ic, c->ds2d_stencil[sm2], c->stencil_ref);
     ID3D11DeviceContext_IASetPrimitiveTopology(c->ic, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ID3D11DeviceContext_IASetInputLayout(c->ic, c->il2d);
     UINT stride = (UINT)sizeof(FletchWinVertex2D);
@@ -5580,9 +5662,10 @@ int32_t fletch_win_shader_draw_quads(
     ID3D11DeviceContext_RSSetScissorRects(c->ic, 1u, &sc);
     ID3D11DeviceContext_RSSetState(c->ic, c->rs);
     float bf[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    uint32_t bm = c->blend_mode < 4u ? c->blend_mode : 0u;
+    uint32_t sm2 = c->stencil_mode <= 4u ? c->stencil_mode : 0u;
+    uint32_t bm = (sm2 == 1u) ? 7u : (c->blend_mode < 7u ? c->blend_mode : 0u);
     ID3D11DeviceContext_OMSetBlendState(c->ic, c->blend[bm], bf, 0xFFFFFFFFu);
-    ID3D11DeviceContext_OMSetDepthStencilState(c->ic, c->ds2d, 0u);
+    ID3D11DeviceContext_OMSetDepthStencilState(c->ic, c->ds2d_stencil[sm2], c->stencil_ref);
     UINT stride = 64u, off0 = 0u;
     ID3D11DeviceContext_IASetInputLayout(c->ic, c->il_sh_quad);
     ID3D11DeviceContext_IASetVertexBuffers(c->ic, 0u, 1u, &c->vb_sh_quad, &stride, &off0);
@@ -5711,9 +5794,10 @@ int32_t fletch_win_shader_draw_tex_depth(
     ID3D11DeviceContext_RSSetScissorRects(c->ic, 1u, &sc);
     ID3D11DeviceContext_RSSetState(c->ic, c->rs);
     float bf[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    uint32_t bm = c->blend_mode < 4u ? c->blend_mode : 0u;
+    uint32_t sm2 = c->stencil_mode <= 4u ? c->stencil_mode : 0u;
+    uint32_t bm = (sm2 == 1u) ? 7u : (c->blend_mode < 7u ? c->blend_mode : 0u);
     ID3D11DeviceContext_OMSetBlendState(c->ic, c->blend[bm], bf, 0xFFFFFFFFu);
-    ID3D11DeviceContext_OMSetDepthStencilState(c->ic, c->ds2d, 0u);
+    ID3D11DeviceContext_OMSetDepthStencilState(c->ic, c->ds2d_stencil[sm2], c->stencil_ref);
     ID3D11DeviceContext_IASetInputLayout(c->ic, NULL);
     ID3D11DeviceContext_IASetPrimitiveTopology(c->ic, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ID3D11DeviceContext_VSSetShader(c->ic, ss->vs, NULL, 0u);
@@ -6735,6 +6819,8 @@ int32_t fletch_win_rt_begin(uint64_t h, uint32_t s, uint32_t g) { (void)h; (void
 int32_t fletch_win_rt_end(uint64_t h) { (void)h; return 0; }
 void fletch_win_rt_pop_discard(uint64_t h) { (void)h; }
 void fletch_win_set_blend_mode(uint64_t h, uint32_t m) { (void)h; (void)m; }
+void fletch_win_set_stencil_mode(uint64_t h, uint32_t m, uint32_t r) { (void)h; (void)m; (void)r; }
+void fletch_win_clear_stencil(uint64_t h, uint32_t v) { (void)h; (void)v; }
 void fletch_win_set_render_state_3d(uint64_t h, uint32_t dt, uint32_t dw, uint32_t cm, uint32_t bm) { (void)h; (void)dt; (void)dw; (void)cm; (void)bm; }
 void fletch_win_set_scissor(uint64_t h, int32_t e, int32_t x, int32_t y, int32_t w, int32_t ht) { (void)h; (void)e; (void)x; (void)y; (void)w; (void)ht; }
 void fletch_win_set_cursor_visible(uint64_t h, int32_t v) { (void)h; (void)v; }

@@ -1675,11 +1675,18 @@ pub fn draw_path_fill(path: Path2D, rule: FillRule, color: fletch_core.Rgba, mut
 }
 
 /// Emits a joined `Path2D` stroke straight through `service Draw`.
+/// When `color.a < 255` and stencil mode is `.Off`, guards the stroke with single-pass stencil deduplication so overlapping joints do not double-blend.
 pub fn draw_path_stroke(path: Path2D, style: StrokeStyle, color: fletch_core.Rgba, mut scratch: PathScratch) needs { Draw } {
     path2d_tessellate_stroke_into(path, style, color, mut scratch)
-    if scratch.gpu_indices.len() > 0u64 {
+    if scratch.gpu_indices.len() == 0u64 { return }
+    if color.a < 255u8 && Draw.stencil_mode() == .Off {
+        Draw.clear_stencil(0u8)
+        Draw.set_stencil_mode(.TestNeqWrite { ref_val: 1u8 })
         Draw.push_mesh(scratch.gpu_verts, scratch.gpu_indices, fletch_core.TextureId.NONE)
+        Draw.set_stencil_mode(.Off)
+        return
     }
+    Draw.push_mesh(scratch.gpu_verts, scratch.gpu_indices, fletch_core.TextureId.NONE)
 }
 
 /// Rasterizes `scratch.edges` analytically into `fb` under `rule`, reusing `glyph_scanline_accumulate_band`
@@ -1875,7 +1882,7 @@ pub fn path2d_rasterize_edges_aa(
         // Blend covered pixels using M75 SIMD span blitter. For .Premultiplied and .Multiply,
         // scale RGB by coverage so partial AA edges never brighten or produce halos.
         let row_base = (py.to_u64() * fw_u + ix0.to_u64()) * 4u64
-        let scale_rgb = fb.blend == .Premultiplied || fb.blend == .Multiply
+        let scale_rgb = fb.blend == .Premultiplied || fb.blend == .Multiply || fb.blend == .Screen
         let px: u64 = 0u64
         while px < w {
             let c0 = std.f64.clamp(s.cov[px], 0.0, 1.0)
@@ -1885,7 +1892,7 @@ pub fn path2d_rasterize_edges_aa(
                 px = px + 1u64
                 continue
             }
-            if !use_hdr && fb.stencil_mode == .Off {
+            if !use_hdr && fb.stencil_mode == .Off && fb.blend != .Screen && fb.blend != .Subtract {
                 let run_end = px + 1u64
                 while run_end < w {
                     let cn = std.f64.clamp(s.cov[run_end], 0.0, 1.0)
@@ -1916,6 +1923,7 @@ pub fn path2d_rasterize_edges_aa(
                     .Premultiplied => {
                         let _ = fb_blend_span_premul_simd(mut fb.pixels.slice_mut(off, off + run_len * 4u64), run_len, eff_r, eff_g, eff_b, sa0)
                     }
+                    .Screen | .Subtract => {}
                 }
                 px = run_end
             } else if !use_hdr {
