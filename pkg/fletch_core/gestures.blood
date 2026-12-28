@@ -35,6 +35,8 @@ pub struct GestureDetector {
     pub pinch_threshold_px: f32 = 2.0f32
     pub state: GestureState
     active_primary: bool = false
+    primary_id: i32 = -1
+    suppress_after_pinch: bool = false
     start_pos: math.Vec2 = math.Vec2.ZERO
     last_pos: math.Vec2 = math.Vec2.ZERO
     press_elapsed: f32 = 0.0f32
@@ -44,6 +46,8 @@ pub struct GestureDetector {
     last_tap_pos: math.Vec2 = math.Vec2.ZERO
     has_last_tap: bool = false
     pinch_active: bool = false
+    pinch_id0: i32 = -1
+    pinch_id1: i32 = -1
     pinch_init_dist: f32 = 0.0f32
     pinch_prev_dist: f32 = 0.0f32
     pinch_init_angle: f32 = 0.0f32
@@ -69,6 +73,13 @@ priv fn classify_swipe(delta: math.Vec2) -> Gesture {
     }
 }
 
+priv fn wrap_angle_pi(a: f32) -> f32 {
+    if !std.f32.is_finite(a) { return 0.0f32 }
+    let two_pi = std.f32.PI * 2.0f32
+    let r = a - std.f32.floor((a + std.f32.PI) / two_pi) * two_pi
+    if std.f32.is_finite(r) { r } else { 0.0f32 }
+}
+
 /// Steps the gesture detector from active touch contacts and frame `dt` (seconds).
 pub fn GestureDetector.update(mut gd: GestureDetector, touches: [TouchPoint], dt: f32) -> GestureState {
     let safe_dt = if std.f32.is_finite(dt) && dt > 0.0f32 { dt } else { 0.0f32 }
@@ -77,22 +88,55 @@ pub fn GestureDetector.update(mut gd: GestureDetector, touches: [TouchPoint], dt
     gd.state.drag_delta = math.Vec2.ZERO
 
     let count: u64 = 0u64
+    let first_id: i32 = -1
+    let second_id: i32 = -1
     let p0 = math.Vec2.ZERO
     let p1 = math.Vec2.ZERO
+    let found_pid0 = false
+    let found_pid1 = false
+    let pp0 = math.Vec2.ZERO
+    let pp1 = math.Vec2.ZERO
+    let found_prim = false
+    let prim_pos = math.Vec2.ZERO
     for i in 0..touches.len() {
         if touches[i].active {
+            let tid = touches[i].id
             let sp = sanitize_pos(touches[i].pos)
-            if count == 0u64 { p0 = sp } else if count == 1u64 { p1 = sp }
+            if count == 0u64 {
+                first_id = tid
+                p0 = sp
+            } else if count == 1u64 {
+                second_id = tid
+                p1 = sp
+            }
+            if gd.pinch_active {
+                if !found_pid0 && tid == gd.pinch_id0 {
+                    found_pid0 = true
+                    pp0 = sp
+                } else if !found_pid1 && tid == gd.pinch_id1 {
+                    found_pid1 = true
+                    pp1 = sp
+                }
+            }
+            if gd.active_primary && !found_prim && tid == gd.primary_id {
+                found_prim = true
+                prim_pos = sp
+            }
             count += 1u64
         }
     }
 
     if count >= 2u64 {
-        let diff = p1.sub(p0)
+        let same_pair = gd.pinch_active && found_pid0 && found_pid1
+        let qa = if same_pair { pp0 } else { p0 }
+        let qb = if same_pair { pp1 } else { p1 }
+        let diff = qb.sub(qa)
         let dist = diff.length()
         let angle = std.f32.atan2(diff.y, diff.x)
-        if !gd.pinch_active {
+        if !same_pair {
             gd.pinch_active = true
+            gd.pinch_id0 = first_id
+            gd.pinch_id1 = second_id
             gd.pinch_init_dist = std.f32.max(dist, 1.0f32)
             gd.pinch_prev_dist = dist
             gd.pinch_init_angle = angle
@@ -100,31 +144,39 @@ pub fn GestureDetector.update(mut gd: GestureDetector, touches: [TouchPoint], dt
             gd.state.pinch_angle = 0.0f32
         } else {
             let ddist = dist - gd.pinch_prev_dist
-            gd.pinch_prev_dist = dist
             let scale = dist / std.f32.max(gd.pinch_init_dist, 1.0f32)
             gd.state.pinch_scale = if std.f32.is_finite(scale) { scale } else { 1.0f32 }
-            let ang = angle - gd.pinch_init_angle
-            gd.state.pinch_angle = if std.f32.is_finite(ang) { ang } else { 0.0f32 }
+            gd.state.pinch_angle = wrap_angle_pi(angle - gd.pinch_init_angle)
             if ddist > gd.pinch_threshold_px {
                 gd.state.current = .PinchOut
+                gd.pinch_prev_dist = dist
             } else if ddist < -gd.pinch_threshold_px {
                 gd.state.current = .PinchIn
+                gd.pinch_prev_dist = dist
             }
         }
         gd.active_primary = false
+        gd.primary_id = -1
+        gd.suppress_after_pinch = true
         gd.moved_far = true
         return gd.state
     }
 
     if gd.pinch_active {
         gd.pinch_active = false
+        gd.pinch_id0 = -1
+        gd.pinch_id1 = -1
         gd.state.pinch_scale = 1.0f32
         gd.state.pinch_angle = 0.0f32
     }
 
     if count == 1u64 {
-        if !gd.active_primary {
+        if gd.suppress_after_pinch {
+            return gd.state
+        }
+        if !gd.active_primary || !found_prim {
             gd.active_primary = true
+            gd.primary_id = first_id
             gd.start_pos = p0
             gd.last_pos = p0
             gd.press_elapsed = 0.0f32
@@ -132,9 +184,9 @@ pub fn GestureDetector.update(mut gd: GestureDetector, touches: [TouchPoint], dt
             gd.hold_emitted = false
         } else {
             gd.press_elapsed = gd.press_elapsed + safe_dt
-            let step_d = p0.sub(gd.last_pos)
-            gd.last_pos = p0
-            let total_d = p0.sub(gd.start_pos)
+            let step_d = prim_pos.sub(gd.last_pos)
+            gd.last_pos = prim_pos
+            let total_d = prim_pos.sub(gd.start_pos)
             if total_d.length() >= gd.drag_threshold_px {
                 gd.moved_far = true
                 gd.state.drag_delta = step_d
@@ -148,6 +200,7 @@ pub fn GestureDetector.update(mut gd: GestureDetector, touches: [TouchPoint], dt
     }
 
     // Released all contacts.
+    gd.suppress_after_pinch = false
     if gd.active_primary {
         let total_d = gd.last_pos.sub(gd.start_pos)
         let dist = total_d.length()
@@ -170,6 +223,7 @@ pub fn GestureDetector.update(mut gd: GestureDetector, touches: [TouchPoint], dt
             }
         }
         gd.active_primary = false
+        gd.primary_id = -1
         gd.moved_far = false
         gd.hold_emitted = false
         gd.press_elapsed = 0.0f32
