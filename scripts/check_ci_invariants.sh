@@ -50,6 +50,7 @@ pure_pkgs=(
   fletch_audio
   fletch_ui
   fletch_vk
+  fletch_metal_core
 )
 for pkg in "${pure_pkgs[@]}"; do
   manifest="pkg/${pkg}/package.blood"
