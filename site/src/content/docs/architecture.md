@@ -1,32 +1,32 @@
 ---
 title: Architecture & Effects
-description: Pure caps:[] core boundary, typed service/layer/provide effects instead of mutable globals, generational handles, Blood 0.0.22 idioms, and the universal 400-byte PBR ABI.
+description: Understand Fletch's pure-core boundary, service/layer/provide effects, coordinate systems, generational handles, zero-alloc patterns, and Blood 0.0.22 idioms.
 section: Start
 order: 3
 ---
 
-Fletch is built around one invariant: **the entire engine simulation, rendering graph, physics, terrain, AI, typography, and audio mixer stay strictly pure (`caps: []`, zero FFI).** Platform backends exist only as thin hardware bridges.
+Every Fletch subsystem outside the thin platform shims is pure Blood (`caps: []`, zero FFI). This page covers the core design patterns you will use across every game built on Fletch.
 
-## First-Party Composition
+## Composition on Blood Standard Packages
 
-Instead of reimplementing math, codecs, or noise generators, the 8 pure packages compose directly on Blood's zero-alloc standard packages:
+Fletch reuses Blood's zero-alloc first-party packages rather than duplicating math, codecs, or noise:
 
-| Blood Package | Role in Fletch |
+| Blood Package | Used For |
 |---|---|
 | `math` | `@repr(C)` `Vec2`/`Vec3`/`Vec4`, `Mat4`, `Quat`, `Aabb`, `Ray`, ZO `[0,1]` projections |
-| `color` | Color spaces and linear/sRGB conversions |
-| `image` | Pure PNG/JPEG/GIF/WebP/BMP/QOI/PPM codecs, resamplers, SIMD `image.diff` |
-| `shader` | WGSL parser, CPU evaluator base, MSL 3.x emitter |
+| `color` | Color space definitions and conversions |
+| `image` | PNG/JPEG/GIF/WebP/BMP/QOI/PPM codecs, resamplers, SIMD `image.diff` |
+| `shader` | WGSL fragment parser, base CPU evaluator, MSL 3.x emitter |
 | `noise` | Deterministic Perlin, Simplex, and Cellular generators |
 | `materials` | Calibrated OpenPBR 1.0 `MatSpec` catalog |
 | `flac` | RFC 9639 lossless FLAC decoding |
 | `abi` | Backend-only `@derive(abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)` layout verification |
 
-## Effects Replace Ambient Mutable Globals
+## Effects Replace Ambient Globals
 
-Blood has no mutable module globals. Fletch preserves Raylib-style immediate-mode ergonomics through `service` + `layer` + `provide`, backed by explicit structs (`Framebuffer`, `Batcher`, `Mixer`, `CollisionWorld3D`) underneath.
+Blood has no mutable module globals. Fletch preserves Raylib-style immediate-mode ergonomics with `service`, `layer`, and `provide`, backed by explicit structs (`Framebuffer`, `Batcher`, `Mixer`, `CollisionWorld3D`) underneath.
 
-Write game logic once against abstract service capabilities:
+Write simulation and rendering functions against service capabilities:
 
 ```blood
 namespace my_game
@@ -47,10 +47,10 @@ pub fn step_and_draw(
 }
 ```
 
-Then swap targets strictly at the composition root:
+Swap targets solely at the program's composition root:
 
 ```blood
-// Deterministic CI test — zero window, zero GPU, zero OS audio
+// Deterministic CI test — zero window, zero GPU, zero audio hardware
 let sum = provide {
     fletch.Headless.Software(128u32, 96u32),
     fletch_physics3d.Collision3D.World(256u64),
@@ -60,7 +60,7 @@ let sum = provide {
     fletch.Headless.checksum()
 }
 
-// Live macOS Metal + CoreAudio — exact same step_and_draw function
+// Live macOS window — identical step_and_draw call
 provide {
     fletch_mac.MacSys,
     fletch_mac.Window("My Game", 1280u32, 720u32),
@@ -71,32 +71,34 @@ provide {
 }
 ```
 
-| Classic C Engine Pattern | Fletch (Blood `0.0.22`) | Practical Benefit |
-|---|---|---|
-| Global `CORE` / `RLGL` / `AUDIO` | `service` + `layer` + `provide` | Deterministic headless tests, LIFO teardown |
-| Raw pointers / integer handles | `@derive(Copy)` generational IDs in slotmaps | Safe inside `Vec` and game structs; rejects stale reuse |
-| Stored callback pointers | `service` hooks + static dispatch | Zero stored capturing closures, zero `dyn` vtables |
-| Unchecked release math | Checked default + `@overflow(wrap)` + `--prove` | Bounds safety with zero runtime overhead in hot loops |
+Because `provide` scopes resources lexically, teardown runs deterministically in LIFO order when the block exits.
 
-## Blood `0.0.22` Conventions in Fletch
+## Coordinate Systems & Units
+
+- **2D screen space:** Origin `(0, 0)` at top-left, `+X` right, `+Y` down, measured in pixels.
+- **3D world space:** Right-handed (`+Y` up), using zero-to-one (`ZO [0, 1]`) clip depth matching Metal, Vulkan, D3D11, and WebGPU natively.
+- **Angles:** Most camera/rotation helpers accept degrees on high-level `draw_*` calls (`draw_texture_pro`) and radians in `math` / physics types — check the exact parameter doc in the [API Reference](/fletch/api/).
+- **Fixed-timestep simulation:** Drive physics and gameplay with `fletch_core.FixedStepLoop` to clamp frame spikes, prevent spiral-of-death accumulation, and read interpolation `alpha` for smooth rendering.
+
+## Generational Handles & Zero-Allocation Loops
+
+Resource handles (`TextureId`, `RenderTextureId`, `ShaderId`, `Shader3DId`, `GpuMeshId`, `SoundId`, `MusicId`, `Body2DId`, `Body3DId`, `Collider2DId`, `Collider3DId`, `NodeId`) are `@derive(Copy)` structs pairing a slot index with a generation counter. Store them freely inside ordinary `Vec`s and game structs; destroying a slot bumps its generation so dangling handles fail validation cleanly.
+
+Hot-loop APIs expose reusable scratch buffers and `*_into` variants that perform zero heap allocations once warmed. You can enforce this in your own tests with `@budget(max_heap_allocs: 0)`.
+
+## Blood `0.0.22` Idioms
 
 - Explicit `pub` / `priv` visibility (`priv fn` for test-only helpers).
-- No imports, no `::`, no `let mut`, no `as`, no `usize` — use dot paths (`fletch_2d.clear_background`), mutable `let`, `.to_u64()`/`.to_f32()`, and explicit integer widths (`u32`, `u64`, `i32`, `f32`, `f64`).
-- Leading-dot variants (`.Some(x)`, `.None`, `.Ok(x)`) and `is` checks (`if opt is .Some(v) { ... }`).
-- Call sites repeat `mut` and `move` (`pw.step_with_collision(mut cw, dt, 8u32)`).
+- Dot paths only — no imports, no `::`, no `let mut`, no `as`, no `usize`. Use mutable `let`, `.to_u64()`/`.to_f32()`, and explicit widths (`u32`, `u64`, `i32`, `f32`, `f64`).
+- Leading-dot enum variants (`.Some(x)`, `.None`, `.Ok(v)`) and `is` checks (`if opt is .Some(v) { ... }`).
+- Repeat `mut` and `move` at call sites (`pw.step_with_collision(mut cw, dt, 8u32)`).
 - Return types precede `needs` and `fails`; fallible tail calls still require `?`.
-- `@derive(Copy)` on small value handles (`TextureId`, `Body3DId`, `Rgba`, `RectF`); borrow large structs with `view T`.
-- Checked arithmetic is enabled even in `--release`. Performance kernels are proven bounds-check-free using standalone `blood profile <fn> --prove`.
+- Borrow large structs with `view T`; mark small value handles `@derive(Copy)`.
+- Checked arithmetic is enabled in `--release`. Use standalone `blood profile <fn> --prove` to verify bounds-check elimination on hot kernels.
 
-## Generational Handles & Zero-Alloc Hot Loops
+## Universal GPU ABI
 
-Resource handles (`TextureId`, `RenderTextureId`, `ShaderId`, `Shader3DId`, `GpuMeshId`, `SoundId`, `MusicId`, `Body2DId`, `Body3DId`, `Collider2DId`, `Collider3DId`, `NodeId`) store `(slot: u32, gen: u32)` packed inside `@derive(Copy)` structs. Destroying a resource increments its slot generation so dangling handles silently fail validation instead of corrupting another asset.
-
-Steady-state engine loops use pre-allocated scratch buffers (`*_into` APIs) and are verified with `@budget(max_heap_allocs: 0)` wrapper tests in CI.
-
-## Universal 400-Byte GPU ABI
-
-Every GPU backend (`fletch_mac`, `fletch_ios`, `fletch_linux`, `fletch_android`, `fletch_win`, `fletch_web`) consumes identical `@repr(C)` layouts verified with `abi.C`, `abi.Metal`, `abi.Wgsl`, and `abi.Hlsl`:
+All six hardware backends consume identical `@repr(C)` layouts checked at compile time with `abi.C`, `abi.Metal`, `abi.Wgsl`, and `abi.Hlsl`:
 
 | Struct | Size | Purpose |
 |---|---:|---|
@@ -104,8 +106,8 @@ Every GPU backend (`fletch_mac`, `fletch_ios`, `fletch_linux`, `fletch_android`,
 | `Vertex3D` | 36 B | XYZ position, normal, UV, packed RGBA8 color |
 | `DrawCmd` | 16 B | Batcher draw command header |
 | `Instance3D` | 80 B | 4×4 model matrix columns + RGBA tint |
-| `*SkyboxUniforms` | 80 B | Procedural skybox, horizon bias, aurora/stars |
+| `SkyboxUniforms` | 80 B | Procedural skybox, horizon bias, aurora, starfield |
 | `EnvShadowUniforms` | 144 B | Light-space matrix, PCF/CSM flags, IBL sky/ground |
-| `*Uniforms3D` | 400 B | MVP, camera + `pbr_flags`, material PBR, 4× `Light3D` (+12 via `ExtraLights3D` = 16 total) |
+| `Uniforms3D` | 400 B | MVP, camera + PBR flags, material PBR, 4 core `Light3D` entries |
 
-`PbrMaterialMaps` packs texture-presence flags into unused `.w`/`.z` lanes (`camera_pos[3]`, `mat_emissive[3]`, `l3_cone[2]`), so untextured vertex-lit draws keep their lean fast path when `pbr_flags == 0`.
+See [Backends & Web Deployment](/fletch/docs/backends/) for target support tiers and Wasm32 layout details.
