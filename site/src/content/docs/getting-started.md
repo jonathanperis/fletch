@@ -14,7 +14,7 @@ Fletch is a modular, pure-core 2D/3D game engine written in **Blood `0.0.22`** (
 
 ## Install into a Project (`v0.1.0-beta.14`)
 
-Pin either individual pure packages or the thin `pkg/fletch` umbrella (`1,872` lib LOC, depends on all 7 siblings) plus your target backend:
+Pin either individual pure packages or the thin `pkg/fletch` umbrella (`2,066` lib LOC, depends on all 7 siblings) plus your target backend:
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
@@ -138,13 +138,13 @@ Expected output:
 fletch hello_frame: 128x96 RGBA8 draws=3 verts=760 png=1080B fnv1a=14484642444526898942
 ```
 
-Run any interactive example directly with `blood run`:
+Run any interactive example directly with `blood run` (note: `hello_mac`, `star_runner`, `nebula_drift`, and `terra_bot` target macOS `fletch_mac`; on Linux/Windows use `terra_bot_linux` or `terra_bot_win`):
 
 ```sh
-blood run hello_mac.main
-blood run star_runner.main
-blood run nebula_drift.main
-blood run terra_bot.main
+blood run hello_mac.main       # macOS
+blood run star_runner.main     # macOS
+blood run nebula_drift.main    # macOS
+blood run terra_bot.main       # macOS (or terra_bot_linux.main / terra_bot_win.main)
 ```
 
 > Always pass explicit paths to `blood lint pkg/ examples/` so the linter skips `.blood/pkgs/`.

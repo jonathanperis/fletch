@@ -1,6 +1,6 @@
 ---
 title: 2D Rendering, Paths & PostFX
-description: fletch_2d guide covering Camera2D, zero-alloc Batcher, textures and mipmaps, HDR/MSAA render targets, analytic Path2D vectors, 15 PostFX passes, sprites, particles, and trails.
+description: fletch_2d guide covering Camera2D, zero-alloc Batcher, textures and mipmaps, HDR/MSAA render targets, analytic Path2D vectors, 16 PostFX passes, sprites, particles, and trails.
 section: Rendering & UI
 order: 4
 ---

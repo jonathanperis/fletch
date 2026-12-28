@@ -3,7 +3,7 @@ import { getCollection } from 'astro:content';
 import { SITE_META } from '../data/fletch';
 import apiData from '../data/api-index.json';
 
-const lastmod = '2026-12-27';
+const lastmod = new Date().toISOString().slice(0, 10);
 
 export const GET: APIRoute = async () => {
   const docs = (await getCollection('docs')).sort((a, b) => a.data.order - b.data.order);
