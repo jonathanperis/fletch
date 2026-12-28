@@ -1022,6 +1022,7 @@ typedef struct FletchShaderSlot {
     __strong id<MTLRenderPipelineState> psoQuadMsaaHdr[8];
     uint32_t gen;
     uint32_t alive;
+    uint8_t usesScreen;
 } FletchShaderSlot;
 
 typedef struct FletchShader3DSlot {
@@ -1114,6 +1115,7 @@ static void fletch_epoch_advance(FletchEpoch *ep, uint64_t seq) {
     id<MTLDepthStencilState> depthStates3d[3][2]; \
     id<MTLDepthStencilState> depthStateSkybox; \
     id<MTLTexture> whiteTex; \
+    id<MTLTexture> screenGrabTex; \
     id<MTLTexture> dummyShadowTex; \
     id<MTLTexture> shadowTex; \
     uint32_t shadowSize; \
@@ -2746,6 +2748,108 @@ int32_t FLETCH_MTL_FN(rt_copy_depth)(uint64_t handle, uint32_t src_slot, uint32_
     }
 }
 
+int32_t FLETCH_MTL_FN(rt_copy_color)(uint64_t handle, uint32_t src_slot, uint32_t src_gen, uint32_t dst_slot, uint32_t dst_gen) {
+    if (handle == 0u || src_gen == 0u || dst_gen == 0u || src_slot == dst_slot) return 0;
+    if (!FLETCH_MTL_FN(flush_2d)(handle)) return 0;
+    @autoreleasepool {
+        FLETCH_MTL_CTX *ctx = (__bridge FLETCH_MTL_CTX *)(void *)(uintptr_t)handle;
+        if ((size_t)src_slot >= ctx->rtLen || (size_t)dst_slot >= ctx->rtLen) return 0;
+        FletchRtSlot *src = &ctx->rtSlots[src_slot];
+        FletchRtSlot *dst = &ctx->rtSlots[dst_slot];
+        if (!src->alive || src->gen != src_gen || !dst->alive || dst->gen != dst_gen) return 0;
+        if (src->hdr != dst->hdr) return 0;
+        if (src->width == 0u || src->height == 0u || src->width != dst->width || src->height != dst->height) return 0;
+        for (int32_t si = 0; si < ctx->rtDepth; si++) {
+            if (ctx->rtStack[si] == (int32_t)src_slot || ctx->rtStack[si] == (int32_t)dst_slot) return 0;
+        }
+        if (dst->msaaSamples > 1u) return 0;
+        id<MTLTexture> srcTex = ((size_t)src->tex_slot < ctx->texLen && ctx->texSlots[src->tex_slot].alive && ctx->texSlots[src->tex_slot].gen == src->tex_gen) ? ctx->texSlots[src->tex_slot].tex : nil;
+        id<MTLTexture> dstTex = ((size_t)dst->tex_slot < ctx->texLen && ctx->texSlots[dst->tex_slot].alive && ctx->texSlots[dst->tex_slot].gen == dst->tex_gen) ? ctx->texSlots[dst->tex_slot].tex : nil;
+        if (srcTex == nil || dstTex == nil) return 0;
+        end_active_encoder(ctx);
+        BOOL createdBuf = NO;
+        if (ctx->currentCmdBuf == nil) {
+            ctx->currentCmdBuf = [ctx->queue commandBuffer];
+            createdBuf = (ctx->currentCmdBuf != nil);
+        }
+        if (ctx->currentCmdBuf == nil) return 0;
+        id<MTLBlitCommandEncoder> blit = [ctx->currentCmdBuf blitCommandEncoder];
+        if (blit == nil) {
+            if (createdBuf) ctx->currentCmdBuf = nil;
+            return 0;
+        }
+        [blit copyFromTexture:srcTex
+                  sourceSlice:0
+                  sourceLevel:0
+                 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(src->width, src->height, 1)
+                    toTexture:dstTex
+             destinationSlice:0
+             destinationLevel:0
+            destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit endEncoding];
+        dst->pendingClear = NO;
+        return 1;
+    }
+}
+
+static id<MTLTexture> capture_screen_grab(FLETCH_MTL_CTX *ctx, id<MTLTexture> target, id<MTLTexture> depth) {
+    if (target == nil) return nil;
+    if (active_pending_clear(ctx)) {
+        (void)acquire_render_encoder(ctx, target, depth, NO, NULL);
+    }
+    end_active_encoder(ctx);
+    id<MTLTexture> src = target;
+    if (ctx->rtDepth > 0) {
+        int32_t rti = ctx->rtStack[ctx->rtDepth - 1];
+        if (rti >= 0 && (size_t)rti < ctx->rtLen && ctx->rtSlots[rti].alive) {
+            FletchRtSlot *rt = &ctx->rtSlots[rti];
+            if (rt->msaaSamples > 1u && (size_t)rt->tex_slot < ctx->texLen &&
+                ctx->texSlots[rt->tex_slot].alive && ctx->texSlots[rt->tex_slot].gen == rt->tex_gen &&
+                ctx->texSlots[rt->tex_slot].tex != nil) {
+                src = ctx->texSlots[rt->tex_slot].tex;
+            }
+        }
+    }
+    if (src == nil || src.width == 0u || src.height == 0u) return nil;
+    if (ctx->screenGrabTex == nil ||
+        ctx->screenGrabTex.width != src.width ||
+        ctx->screenGrabTex.height != src.height ||
+        ctx->screenGrabTex.pixelFormat != src.pixelFormat) {
+        MTLTextureDescriptor *gd =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat
+                                                             width:src.width
+                                                            height:src.height
+                                                         mipmapped:NO];
+        gd.storageMode = MTLStorageModePrivate;
+        gd.usage = MTLTextureUsageShaderRead;
+        ctx->screenGrabTex = [ctx->device newTextureWithDescriptor:gd];
+        if (ctx->screenGrabTex == nil) return nil;
+    }
+    BOOL createdBuf = NO;
+    if (ctx->currentCmdBuf == nil) {
+        ctx->currentCmdBuf = [ctx->queue commandBuffer];
+        createdBuf = (ctx->currentCmdBuf != nil);
+    }
+    if (ctx->currentCmdBuf == nil) return nil;
+    id<MTLBlitCommandEncoder> blit = [ctx->currentCmdBuf blitCommandEncoder];
+    if (blit == nil) {
+        if (createdBuf) ctx->currentCmdBuf = nil;
+        return nil;
+    }
+    [blit copyFromTexture:src
+              sourceSlice:0
+              sourceLevel:0
+             sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(src.width, src.height, 1)
+                toTexture:ctx->screenGrabTex
+         destinationSlice:0
+         destinationLevel:0
+        destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [blit endEncoding];
+    return ctx->screenGrabTex;
+}
+
 int32_t FLETCH_MTL_FN(rt_destroy)(uint64_t handle, uint32_t rt_slot, uint32_t rt_gen) {
     if (handle == 0u || rt_gen == 0u) return 0;
     (void)FLETCH_MTL_FN(flush_2d)(handle);
@@ -2971,6 +3075,7 @@ uint64_t FLETCH_MTL_FN(shader_create)(uint64_t handle, const uint8_t *msl_src, s
         }
         ctx->shaderSlots[slot].gen = gen;
         ctx->shaderSlots[slot].alive = 1u;
+        ctx->shaderSlots[slot].usesScreen = ([src rangeOfString:@"[[texture(3)]]"].location != NSNotFound) ? 1u : 0u;
         return ((uint64_t)gen << 32) | (uint64_t)slot;
     }
 }
@@ -2999,6 +3104,7 @@ int32_t FLETCH_MTL_FN(shader_destroy)(uint64_t handle, uint32_t slot, uint32_t g
             ss->psoQuadMsaaHdr[b] = nil;
         }
         ss->alive = 0u;
+        ss->usesScreen = 0u;
         ss->gen = (ss->gen == UINT32_MAX) ? 1u : (ss->gen + 1u);
         if (ctx->shaderFreeLen >= ctx->shaderFreeCap) {
             size_t newCap = ctx->shaderFreeCap * 2u;
@@ -3045,6 +3151,7 @@ int32_t FLETCH_MTL_FN(shader_draw_quads)(
         id<MTLTexture> depth = ensure_depth_texture(ctx, target);
         if (target == nil || depth == nil) return 0;
         if (params_bytes != NULL && params_len > 4096u) return 0;
+        id<MTLTexture> scTex = ss->usesScreen ? capture_screen_grab(ctx, target, depth) : nil;
         id<MTLRenderCommandEncoder> enc = acquire_render_encoder(ctx, target, depth, NO, NULL);
         if (enc == nil) return 0;
         MTLViewport vp = { 0.0, 0.0, (double)target.width, (double)target.height, 0.0, 1.0 };
@@ -3098,6 +3205,10 @@ int32_t FLETCH_MTL_FN(shader_draw_quads)(
             id<MTLTexture> shTex = (!ctx->shadowActive && ctx->env3d.shadow_params[0] > 0.5f && ctx->shadowTex != nil) ? ctx->shadowTex : ctx->dummyShadowTex;
             [enc setFragmentTexture:shTex atIndex:2];
             [enc setFragmentSamplerState:ctx->samplers[0] atIndex:2];
+            if (ss->usesScreen) {
+                [enc setFragmentTexture:(scTex != nil ? scTex : ctx->whiteTex) atIndex:3];
+                [enc setFragmentSamplerState:ctx->samplers[10] atIndex:3];
+            }
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:(NSUInteger)quad_count];
         }
         return 1;
@@ -3168,6 +3279,7 @@ int32_t FLETCH_MTL_FN(shader_draw_tex_depth)(
             ex = (int32_t)clx; ey = (int32_t)cly;
             ew = (int32_t)(clw + 0.5f); eh = (int32_t)(clh + 0.5f);
         }
+        id<MTLTexture> scTex = ss->usesScreen ? capture_screen_grab(ctx, target, depth) : nil;
         id<MTLRenderCommandEncoder> enc = acquire_render_encoder(ctx, target, depth, NO, NULL);
         if (enc == nil) return 0;
         MTLViewport vp = { 0.0, 0.0, (double)target.width, (double)target.height, 0.0, 1.0 };
@@ -3216,6 +3328,10 @@ int32_t FLETCH_MTL_FN(shader_draw_tex_depth)(
             id<MTLTexture> shTex = (!ctx->shadowActive && ctx->env3d.shadow_params[0] > 0.5f && ctx->shadowTex != nil) ? ctx->shadowTex : ctx->dummyShadowTex;
             [enc setFragmentTexture:shTex atIndex:2];
             [enc setFragmentSamplerState:ctx->samplers[0] atIndex:2];
+            if (ss->usesScreen) {
+                [enc setFragmentTexture:(scTex != nil ? scTex : ctx->whiteTex) atIndex:3];
+                [enc setFragmentSamplerState:ctx->samplers[10] atIndex:3];
+            }
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         }
         return 1;
