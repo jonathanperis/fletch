@@ -9,7 +9,7 @@ import { spawn } from "node:child_process";
 
 const args = process.argv.slice(2);
 if (args.length < 1) {
-  console.error("usage: node verify_browser.mjs <fletch_web.wasm> [--nebula <nebula_drift_web.wasm>] [--terra <terra_bot_web.wasm>] [--arena <collision_arena_web.wasm>] [out-dir]");
+  console.error("usage: node verify_browser.mjs <fletch_web.wasm> [--nebula <nebula_drift_web.wasm>] [--terra <terra_bot_web.wasm>] [--arena <collision_arena_web.wasm>] [--ci-software] [out-dir]");
   process.exit(2);
 }
 
@@ -17,13 +17,16 @@ const wasmPath = path.resolve(args[0]);
 let nebulaPath = null;
 let terraPath = null;
 let arenaPath = null;
+let ciSoftware = false;
 let outDir = "/tmp";
 for (let i = 1; i < args.length; i++) {
   if (args[i] === "--nebula" && args[i + 1]) nebulaPath = path.resolve(args[++i]);
   else if (args[i] === "--terra" && args[i + 1]) terraPath = path.resolve(args[++i]);
   else if (args[i] === "--arena" && args[i + 1]) arenaPath = path.resolve(args[++i]);
+  else if (args[i] === "--ci-software") ciSoftware = true;
   else outDir = path.resolve(args[i]);
 }
+fs.mkdirSync(outDir, { recursive: true });
 
 const webDir = path.dirname(fileURLToPath(import.meta.url));
 const chromeCandidates = [
@@ -207,6 +210,7 @@ const chromeArgs = [
   "--enable-unsafe-webgpu",
   "--autoplay-policy=no-user-gesture-required",
   ...(process.platform === "darwin" ? ["--use-angle=metal"] : []),
+  ...(ciSoftware && process.platform === "linux" ? ["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"] : []),
   "--ignore-gpu-blocklist",
   "--remote-debugging-port=0",
   `--user-data-dir=${userDataDir}`,
@@ -1022,46 +1026,70 @@ async function runSkinCase(label, backendName, outName) {
   console.log(`OK ${label}: actual=${v0.backend} meshes=${v0.meshes} skins=${v0.skins} pals=${v0.pals} binds=${v0.binds}${psoNote} poseDiff=${diffPx} centerColorBuckets=${stats.buckets} png=${outPng}`);
 }
 
-await runCase("webgpu", "mode=demo&backend=webgpu", "fletch-web-webgpu.png", false, 40);
+if (!ciSoftware) {
+  await runCase("webgpu", "mode=demo&backend=webgpu", "fletch-web-webgpu.png", false, 40);
+}
 await runCase("webgl2", "mode=demo&backend=webgl2", "fletch-web-webgl2.png", false, 40);
 await runCase("canvas2d", "mode=demo&backend=canvas2d", "fletch-web-canvas2d.png", false, 4);
-await runCase("m15-webgpu", "mode=m15&backend=webgpu", "m15-webgpu.png", false, 40);
-await runCase("m15-webgl2", "mode=m15&backend=webgl2", "m15-webgl2.png", false, 40);
-await runGpuMeshCase("gpumesh-webgpu", "webgpu", "gpumesh-webgpu.png");
-await runGpuMeshCase("gpumesh-webgl2", "webgl2", "gpumesh-webgl2.png");
-await runHdrDioramaCase("hdr-diorama-webgpu", "webgpu", "fletch_hdr_diorama_webgpu.png");
-await runHdrDioramaCase("hdr-diorama-webgl2", "webgl2", "fletch_hdr_diorama_webgl2.png");
-await runM57DioramaCase("m57-diorama-webgpu", "webgpu", "fletch_m57_diorama_webgpu.png");
-await runM57DioramaCase("m57-diorama-webgl2", "webgl2", "fletch_m57_diorama_webgl2.png");
-await runM85Case("m85-webgpu", "webgpu", "fletch_m85_webgpu.png");
-await runM85Case("m85-webgl2", "webgl2", "fletch_m85_webgl2.png");
-await runSkinCase("skin-webgpu", "webgpu", "fletch_skin_webgpu.png");
-await runSkinCase("skin-webgl2", "webgl2", "fletch_skin_webgl2.png");
-for (const [pname, aFile, bFile] of [
-  ["gpumesh", "gpumesh-webgpu.png", "gpumesh-webgl2.png"],
-  ["hdr-diorama", "fletch_hdr_diorama_webgpu.png", "fletch_hdr_diorama_webgl2.png"],
-  ["m57-diorama", "fletch_m57_diorama_webgpu.png", "fletch_m57_diorama_webgl2.png"],
-  ["m85", "fletch_m85_webgpu.png", "fletch_m85_webgl2.png"],
-  ["skin", "fletch_skin_webgpu.png", "fletch_skin_webgl2.png"],
-]) {
-  const mae = computePngMae(fs.readFileSync(path.join(outDir, aFile)), fs.readFileSync(path.join(outDir, bFile)));
-  if (mae >= 8.0) throw new Error(`parity-${pname}: WebGPU vs WebGL2 MAE too high (${mae.toFixed(2)} >= 8.0)`);
-  console.log(`OK parity-${pname}: mae=${mae.toFixed(3)}`);
+if (!ciSoftware) {
+  await runCase("m15-webgpu", "mode=m15&backend=webgpu", "m15-webgpu.png", false, 40);
 }
-await runCase("showcase-webgpu", "mode=showcase&backend=webgpu&poster=1&w=1280&h=720", "poster-pbr-diorama.png", false, 40, false, 1280, 720);
+await runCase("m15-webgl2", "mode=m15&backend=webgl2", "m15-webgl2.png", false, 40);
+if (!ciSoftware) {
+  await runGpuMeshCase("gpumesh-webgpu", "webgpu", "gpumesh-webgpu.png");
+}
+await runGpuMeshCase("gpumesh-webgl2", "webgl2", "gpumesh-webgl2.png");
+if (!ciSoftware) {
+  await runHdrDioramaCase("hdr-diorama-webgpu", "webgpu", "fletch_hdr_diorama_webgpu.png");
+}
+await runHdrDioramaCase("hdr-diorama-webgl2", "webgl2", "fletch_hdr_diorama_webgl2.png");
+if (!ciSoftware) {
+  await runM57DioramaCase("m57-diorama-webgpu", "webgpu", "fletch_m57_diorama_webgpu.png");
+}
+await runM57DioramaCase("m57-diorama-webgl2", "webgl2", "fletch_m57_diorama_webgl2.png");
+if (!ciSoftware) {
+  await runM85Case("m85-webgpu", "webgpu", "fletch_m85_webgpu.png");
+}
+await runM85Case("m85-webgl2", "webgl2", "fletch_m85_webgl2.png");
+if (!ciSoftware) {
+  await runSkinCase("skin-webgpu", "webgpu", "fletch_skin_webgpu.png");
+}
+await runSkinCase("skin-webgl2", "webgl2", "fletch_skin_webgl2.png");
+if (!ciSoftware) {
+  for (const [pname, aFile, bFile] of [
+    ["gpumesh", "gpumesh-webgpu.png", "gpumesh-webgl2.png"],
+    ["hdr-diorama", "fletch_hdr_diorama_webgpu.png", "fletch_hdr_diorama_webgl2.png"],
+    ["m57-diorama", "fletch_m57_diorama_webgpu.png", "fletch_m57_diorama_webgl2.png"],
+    ["m85", "fletch_m85_webgpu.png", "fletch_m85_webgl2.png"],
+    ["skin", "fletch_skin_webgpu.png", "fletch_skin_webgl2.png"],
+  ]) {
+    const mae = computePngMae(fs.readFileSync(path.join(outDir, aFile)), fs.readFileSync(path.join(outDir, bFile)));
+    if (mae >= 8.0) throw new Error(`parity-${pname}: WebGPU vs WebGL2 MAE too high (${mae.toFixed(2)} >= 8.0)`);
+    console.log(`OK parity-${pname}: mae=${mae.toFixed(3)}`);
+  }
+}
+if (!ciSoftware) {
+  await runCase("showcase-webgpu", "mode=showcase&backend=webgpu&poster=1&w=1280&h=720", "poster-pbr-diorama.png", false, 40, false, 1280, 720);
+}
 await runCase("showcase-webgl2", "mode=showcase&backend=webgl2&poster=1", "showcase-webgl2.png", false, 40);
 if (arenaPath) {
-  await runCase("collision-arena-webgpu", "mode=arena&backend=webgpu&poster=1&w=1280&h=720", "poster-collision-arena.png", false, 40, false, 1280, 720);
+  if (!ciSoftware) {
+    await runCase("collision-arena-webgpu", "mode=arena&backend=webgpu&poster=1&w=1280&h=720", "poster-collision-arena.png", false, 40, false, 1280, 720);
+  }
   await runCase("collision-arena-webgl2", "mode=arena&backend=webgl2&poster=1", "collision-arena-webgl2.png", false, 40);
 }
 if (nebulaPath) {
-  await runCase("nebula-poster-webgpu", "mode=nebula&backend=webgpu&poster=1&w=1280&h=720", "poster-nebula-drift.png", false, 40, false, 1280, 720);
-  await runCase("nebula-webgpu", "mode=nebula&backend=webgpu", "nebula-web-webgpu.png", true, 40);
+  if (!ciSoftware) {
+    await runCase("nebula-poster-webgpu", "mode=nebula&backend=webgpu&poster=1&w=1280&h=720", "poster-nebula-drift.png", false, 40, false, 1280, 720);
+    await runCase("nebula-webgpu", "mode=nebula&backend=webgpu", "nebula-web-webgpu.png", true, 40);
+  }
   await runCase("nebula-webgl2", "mode=nebula&backend=webgl2", "nebula-web-webgl2.png", true, 40);
 }
 if (terraPath) {
-  await runCase("terra-poster-webgpu", "mode=terra&backend=webgpu&poster=1&w=1280&h=720", "poster-terra-bot.png", false, 40, false, 1280, 720);
-  await runCase("terra-webgpu", "mode=terra&backend=webgpu", "terra-web-webgpu.png", false, 40, true);
+  if (!ciSoftware) {
+    await runCase("terra-poster-webgpu", "mode=terra&backend=webgpu&poster=1&w=1280&h=720", "poster-terra-bot.png", false, 40, false, 1280, 720);
+    await runCase("terra-webgpu", "mode=terra&backend=webgpu", "terra-web-webgpu.png", false, 40, true);
+  }
   await runCase("terra-webgl2", "mode=terra&backend=webgl2", "terra-web-webgl2.png", false, 40, true);
 }
 if (nebulaPath || terraPath) {
