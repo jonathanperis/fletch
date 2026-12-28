@@ -1240,6 +1240,9 @@ typedef struct FletchWinCtx {
     uint32_t cursor_id;
     int32_t cursor_hidden;
     int32_t cursor_locked;
+    int32_t raw_input_registered;
+    float mouse_x;
+    float mouse_y;
     uint32_t mouse_buttons_down;
     float backing_scale;
     uint32_t width;
@@ -1374,11 +1377,14 @@ typedef struct FletchWinCtx {
     FletchWinEnvShadowUniforms shadow_vp1;
     FletchWinExt3DUniforms ext3d;
     int32_t ext_dirty;
+    float ext_cb_w;
+    float ext_cb_h;
     int32_t msaa4_supported;
     UINT msaa4_quality;
     int32_t msaa4_hdr_supported;
     FletchWinEnvShadowUniforms env3d;
     int32_t env_dirty;
+    int32_t env_cb_mode;
     uint32_t pbr_normal_slot;
     uint32_t pbr_normal_gen;
     uint32_t pbr_mr_slot;
@@ -1676,6 +1682,34 @@ static void win_release_all_mouse_btns(FletchWinCtx *c) {
     }
 }
 
+static void win_clip_cursor_to_client(FletchWinCtx *c) {
+    if (c == NULL || !c->cursor_locked || c->hwnd == NULL || c->offscreen) return;
+    if (GetForegroundWindow() != c->hwnd) return;
+    RECT cr;
+    if (GetClientRect(c->hwnd, &cr)) {
+        POINT p0 = { cr.left, cr.top };
+        POINT p1 = { cr.right, cr.bottom };
+        ClientToScreen(c->hwnd, &p0);
+        ClientToScreen(c->hwnd, &p1);
+        RECT sr = { p0.x, p0.y, p1.x, p1.y };
+        ClipCursor(&sr);
+    }
+}
+
+static void win_log_d3d_err(const char *tag, ID3DBlob *err) {
+    if (err == NULL) return;
+    SIZE_T sz = ID3D10Blob_GetBufferSize(err);
+    const char *msg = (const char *)ID3D10Blob_GetBufferPointer(err);
+    if (msg != NULL && sz > 0u) {
+        char buf[512];
+        size_t n = sz < sizeof(buf) - 1u ? (size_t)sz : sizeof(buf) - 1u;
+        memcpy(buf, msg, n);
+        buf[n] = '\0';
+        if (tag != NULL) OutputDebugStringA(tag);
+        OutputDebugStringA(buf);
+    }
+}
+
 static LRESULT CALLBACK fletch_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_NCCREATE) {
         CREATESTRUCTW *cs = (CREATESTRUCTW *)lp;
@@ -1699,7 +1733,7 @@ static LRESULT CALLBACK fletch_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                 uint32_t old_w = c->width;
                 uint32_t old_h = c->height;
                 const RECT *suggested = (const RECT *)lp;
-                if (suggested != NULL) {
+                if (suggested != NULL && !c->fullscreen) {
                     SetWindowPos(
                         hwnd, NULL,
                         suggested->left, suggested->top,
@@ -1784,18 +1818,24 @@ static LRESULT CALLBACK fletch_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             }
             return 0;
         case WM_SETFOCUS:
-            if (c != NULL && c->cursor_locked && !c->offscreen) {
-                RECT cr;
-                if (GetClientRect(hwnd, &cr)) {
-                    POINT p0 = { cr.left, cr.top };
-                    POINT p1 = { cr.right, cr.bottom };
-                    ClientToScreen(hwnd, &p0);
-                    ClientToScreen(hwnd, &p1);
-                    RECT sr = { p0.x, p0.y, p1.x, p1.y };
-                    ClipCursor(&sr);
+            if (c != NULL) win_clip_cursor_to_client(c);
+            return 0;
+        case WM_MOVE:
+            if (c != NULL) win_clip_cursor_to_client(c);
+            return 0;
+        case WM_INPUT:
+            if (c != NULL && c->cursor_locked) {
+                RAWINPUT ri;
+                UINT sz = sizeof(ri);
+                if (GetRawInputData((HRAWINPUT)lp, RID_INPUT, &ri, &sz, sizeof(RAWINPUTHEADER)) != (UINT)-1 &&
+                    ri.header.dwType == RIM_TYPEMOUSE &&
+                    (ri.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0u) {
+                    c->mouse_x += (float)ri.data.mouse.lLastX;
+                    c->mouse_y += (float)ri.data.mouse.lLastY;
+                    win_push_event(c, FLETCH_WIN_EV_MOUSE_MOVE, 0u, c->mouse_x, c->mouse_y);
                 }
             }
-            return 0;
+            return DefWindowProcW(hwnd, msg, wp, lp);
         case WM_CAPTURECHANGED:
             if (c != NULL && (HWND)lp != hwnd) {
                 win_release_all_mouse_btns(c);
@@ -1881,8 +1921,11 @@ static LRESULT CALLBACK fletch_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             return TRUE;
         case WM_MOUSEMOVE:
             if (c != NULL) {
+                if (c->cursor_locked && c->raw_input_registered) return 0;
                 float mx = (float)(short)(lp & 0xFFFF);
                 float my = (float)(short)((lp >> 16) & 0xFFFF);
+                c->mouse_x = mx;
+                c->mouse_y = my;
                 win_push_event(c, FLETCH_WIN_EV_MOUSE_MOVE, 0u, mx, my);
             }
             return 0;
@@ -1890,6 +1933,12 @@ static LRESULT CALLBACK fletch_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             if (c != NULL) {
                 float dy = (float)GET_WHEEL_DELTA_WPARAM(wp) / (float)WHEEL_DELTA;
                 win_push_event(c, FLETCH_WIN_EV_MOUSE_WHEEL, 0u, 0.0f, dy);
+            }
+            return 0;
+        case 0x020Eu: /* WM_MOUSEHWHEEL */
+            if (c != NULL) {
+                float dx = (float)GET_WHEEL_DELTA_WPARAM(wp) / (float)WHEEL_DELTA;
+                win_push_event(c, FLETCH_WIN_EV_MOUSE_WHEEL, 0u, dx, 0.0f);
             }
             return 0;
         case WM_SIZE:
@@ -1911,6 +1960,7 @@ static LRESULT CALLBACK fletch_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                     }
                     win_push_event(c, FLETCH_WIN_EV_RESIZE, 0u, (float)nw, (float)nh);
                 }
+                win_clip_cursor_to_client(c);
             }
             return 0;
         default:
@@ -1918,11 +1968,16 @@ static LRESULT CALLBACK fletch_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
     }
 }
 
-static int win_compile_hlsl(const char *src, const char *entry, const char *profile, ID3DBlob **out_blob) {
+static int win_compile_hlsl_len(const char *src, size_t src_len, const char *entry, const char *profile, ID3DBlob **out_blob) {
     ID3DBlob *err = NULL;
-    HRESULT hr = D3DCompile(src, strlen(src), "fletch.hlsl", NULL, NULL, entry, profile, 0u, 0u, out_blob, &err);
+    HRESULT hr = D3DCompile(src, src_len, "fletch.hlsl", NULL, NULL, entry, profile, 0u, 0u, out_blob, &err);
+    if (FAILED(hr) && err != NULL) win_log_d3d_err("fletch_win: HLSL compile failed: ", err);
     if (err != NULL) ID3D10Blob_Release(err);
     return SUCCEEDED(hr) && *out_blob != NULL;
+}
+
+static int win_compile_hlsl(const char *src, const char *entry, const char *profile, ID3DBlob **out_blob) {
+    return win_compile_hlsl_len(src, strlen(src), entry, profile, out_blob);
 }
 
 static int win_init_d3d(FletchWinCtx *c, HWND hwnd, uint32_t w, uint32_t h) {
@@ -2058,6 +2113,10 @@ static int win_init_d3d(FletchWinCtx *c, HWND hwnd, uint32_t w, uint32_t h) {
     c->ext3d.extra_meta[1] = 1.0f;
     c->ext3d.fog_height[2] = 1.0f;
     c->ext_dirty = 1;
+    c->ext_cb_w = -1.0f;
+    c->ext_cb_h = -1.0f;
+    c->env_dirty = 1;
+    c->env_cb_mode = -1;
     cbd.ByteWidth = (UINT)sizeof(FletchWinSkyboxUniforms);
     if (FAILED(ID3D11Device_CreateBuffer(c->dev, &cbd, NULL, &c->cb_sky))) return 0;
     cbd.ByteWidth = 32u;
@@ -2181,11 +2240,11 @@ static int win_init_d3d(FletchWinCtx *c, HWND hwnd, uint32_t w, uint32_t h) {
         sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
         sd.MaxLOD = 0.0f;
         if (FAILED(ID3D11Device_CreateSamplerState(c->dev, &sd, &c->shadow_sampler))) return 0;
-        sd.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
         sd.AddressU = D3D11_TEXTURE_ADDRESS_WRAP;
         sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
         sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-        sd.MaxLOD = 0.0f;
+        sd.MaxLOD = D3D11_FLOAT32_MAX;
         if (FAILED(ID3D11Device_CreateSamplerState(c->dev, &sd, &c->env_sampler))) return 0;
     }
 
@@ -2582,7 +2641,11 @@ uint32_t fletch_win_poll_events(uint64_t handle, FletchWinEvent *out_events, siz
     FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
     if (c->hwnd != NULL) {
         MSG msg;
-        while (PeekMessageW(&msg, c->hwnd, 0u, 0u, PM_REMOVE)) {
+        while (PeekMessageW(&msg, NULL, 0u, 0u, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                win_push_event(c, FLETCH_WIN_EV_CLOSE, 0u, 0.0f, 0.0f);
+                continue;
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -2632,15 +2695,25 @@ int32_t fletch_win_set_gamepad_vibration(uint64_t handle, uint32_t pad, float le
     return 1;
 }
 
+static float win_clamp_axis(float v) {
+    if (v < -1.0f) return -1.0f;
+    if (v > 1.0f) return 1.0f;
+    return v;
+}
+
 uint32_t fletch_win_poll_gamepads(FletchWinGamepad *out_pads, size_t cap) {
     if (out_pads == NULL || cap == 0u) return 0u;
     size_t max_p = cap < 4u ? cap : 4u;
     memset(out_pads, 0, max_p * sizeof(FletchWinGamepad));
+    static uint64_t s_xinput_next_probe_ms[4] = { 0u, 0u, 0u, 0u };
+    uint64_t now_ms = GetTickCount64();
     uint32_t count = 0u;
     for (DWORD i = 0u; i < (DWORD)max_p; i++) {
+        if (s_xinput_next_probe_ms[i] != 0u && now_ms < s_xinput_next_probe_ms[i]) continue;
         XINPUT_STATE st;
         memset(&st, 0, sizeof(st));
         if (XInputGetState(i, &st) == ERROR_SUCCESS) {
+            s_xinput_next_probe_ms[i] = 0u;
             FletchWinGamepad *dst = &out_pads[i];
             dst->connected = 1u;
             memcpy(dst->name, "XInput", 6u);
@@ -2660,13 +2733,15 @@ uint32_t fletch_win_poll_gamepads(FletchWinGamepad *out_pads, size_t cap) {
             dst->buttons[12] = (b & XINPUT_GAMEPAD_DPAD_RIGHT) ? 1u : 0u;
             dst->buttons[13] = (b & XINPUT_GAMEPAD_DPAD_DOWN) ? 1u : 0u;
             dst->buttons[14] = (b & XINPUT_GAMEPAD_DPAD_LEFT) ? 1u : 0u;
-            dst->axes[0] = (float)st.Gamepad.sThumbLX / 32767.0f;
-            dst->axes[1] = -(float)st.Gamepad.sThumbLY / 32767.0f;
-            dst->axes[2] = (float)st.Gamepad.sThumbRX / 32767.0f;
-            dst->axes[3] = -(float)st.Gamepad.sThumbRY / 32767.0f;
+            dst->axes[0] = win_clamp_axis((float)st.Gamepad.sThumbLX / 32767.0f);
+            dst->axes[1] = win_clamp_axis(-(float)st.Gamepad.sThumbLY / 32767.0f);
+            dst->axes[2] = win_clamp_axis((float)st.Gamepad.sThumbRX / 32767.0f);
+            dst->axes[3] = win_clamp_axis(-(float)st.Gamepad.sThumbRY / 32767.0f);
             dst->axes[4] = (float)st.Gamepad.bLeftTrigger / 255.0f;
             dst->axes[5] = (float)st.Gamepad.bRightTrigger / 255.0f;
             count += 1u;
+        } else {
+            s_xinput_next_probe_ms[i] = now_ms + 500u;
         }
     }
     return count;
@@ -2921,16 +2996,21 @@ void fletch_win_tex_set_anisotropy(uint64_t handle, uint32_t slot, uint32_t gen,
 static int32_t win_tex_destroy_internal(uint64_t handle, uint32_t slot, uint32_t gen, int32_t allow_rt_owned) {
     if (handle == 0u || gen == 0u) return 0;
     FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
-    if (!c->d3d_ready || slot >= c->tex_len) return 0;
+    if (slot >= c->tex_len) return 0;
     FletchWinTexSlot *s = &c->tex[slot];
     if (!s->alive || s->gen != gen || (!allow_rt_owned && s->rt_owned)) return 0;
-    (void)fletch_win_flush_2d(handle);
-    ID3D11ShaderResourceView *null_srv = NULL;
-    ID3D11DeviceContext_PSSetShaderResources(c->ic, 0u, 1u, &null_srv);
-    if (c->env_map_slot == slot && c->env_map_gen == gen) {
+    if (c->d3d_ready && c->ic != NULL) {
+        (void)fletch_win_flush_2d(handle);
+        ID3D11ShaderResourceView *null_srv = NULL;
+        ID3D11DeviceContext_PSSetShaderResources(c->ic, 0u, 1u, &null_srv);
+        if (c->env_map_slot == slot && c->env_map_gen == gen) {
+            c->env_map_slot = 0u;
+            c->env_map_gen = 0u;
+            ID3D11DeviceContext_PSSetShaderResources(c->ic, 6u, 1u, &null_srv);
+        }
+    } else if (c->env_map_slot == slot && c->env_map_gen == gen) {
         c->env_map_slot = 0u;
         c->env_map_gen = 0u;
-        ID3D11DeviceContext_PSSetShaderResources(c->ic, 6u, 1u, &null_srv);
     }
     if (s->srv != NULL) { ID3D11ShaderResourceView_Release(s->srv); s->srv = NULL; }
     if (s->tex != NULL) { ID3D11Texture2D_Release(s->tex); s->tex = NULL; }
@@ -2983,11 +3063,11 @@ uint64_t fletch_win_rt_create_ex(uint64_t handle, uint32_t w, uint32_t h, uint32
     td.Format = color_fmt; td.SampleDesc.Count = 1u;
     td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    if (FAILED(ID3D11Device_CreateTexture2D(c->dev, &td, NULL, &ts->tex))) {
+    if (!win_check_hr(c, ID3D11Device_CreateTexture2D(c->dev, &td, NULL, &ts->tex))) {
         win_reclaim_tex_slot(c, tslot);
         return 0u;
     }
-    if (FAILED(ID3D11Device_CreateShaderResourceView(c->dev, (ID3D11Resource *)ts->tex, NULL, &ts->srv))) {
+    if (!win_check_hr(c, ID3D11Device_CreateShaderResourceView(c->dev, (ID3D11Resource *)ts->tex, NULL, &ts->srv))) {
         ID3D11Texture2D_Release(ts->tex); ts->tex = NULL;
         win_reclaim_tex_slot(c, tslot);
         return 0u;
@@ -3100,6 +3180,15 @@ uint64_t fletch_win_rt_create_ex(uint64_t handle, uint32_t w, uint32_t h, uint32
             if (rt->msaa_rtv != NULL) { ID3D11RenderTargetView_Release(rt->msaa_rtv); rt->msaa_rtv = NULL; }
             if (rt->msaa_color_tex != NULL) { ID3D11Texture2D_Release(rt->msaa_color_tex); rt->msaa_color_tex = NULL; }
             rt->msaa_samples = 1u;
+            if (!c->d3d_ready) {
+                ID3D11DepthStencilView_Release(rt->dsv); rt->dsv = NULL;
+                ID3D11RenderTargetView_Release(rt->rtv); rt->rtv = NULL;
+                rt->depth_tex = NULL; rt->depth_tex_gen = 0u;
+                (void)win_tex_destroy_internal(handle, dslot, ds->gen, 1);
+                (void)win_tex_destroy_internal(handle, tslot, ts->gen, 1);
+                win_reclaim_rt_slot(c, rslot);
+                return 0u;
+            }
         }
     }
     rt->alive = 1u;
@@ -3127,15 +3216,17 @@ uint64_t fletch_win_rt_tex_packed(uint64_t handle, uint32_t rt_slot, uint32_t rt
 int32_t fletch_win_rt_destroy(uint64_t handle, uint32_t rt_slot, uint32_t rt_gen) {
     if (handle == 0u || rt_gen == 0u) return 0;
     FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
-    if (!c->d3d_ready || rt_slot >= c->rt_len) return 0;
+    if (rt_slot >= c->rt_len) return 0;
     FletchWinRtSlot *rt = &c->rt[rt_slot];
     if (!rt->alive || rt->gen != rt_gen) return 0;
     for (int32_t si = 0; si < c->rt_depth; si++) {
         if (c->rt_stack[si] == (int32_t)rt_slot) return 0;
     }
-    (void)fletch_win_flush_2d(handle);
-    ID3D11DeviceContext_OMSetRenderTargets(c->ic, 0u, NULL, NULL);
-    win_unbind_ps_srvs(c);
+    if (c->d3d_ready && c->ic != NULL) {
+        (void)fletch_win_flush_2d(handle);
+        ID3D11DeviceContext_OMSetRenderTargets(c->ic, 0u, NULL, NULL);
+        win_unbind_ps_srvs(c);
+    }
     if (rt->msaa_depth_srv != NULL) { ID3D11ShaderResourceView_Release(rt->msaa_depth_srv); rt->msaa_depth_srv = NULL; }
     if (rt->msaa_dsv != NULL) { ID3D11DepthStencilView_Release(rt->msaa_dsv); rt->msaa_dsv = NULL; }
     if (rt->msaa_depth_tex != NULL) { ID3D11Texture2D_Release(rt->msaa_depth_tex); rt->msaa_depth_tex = NULL; }
@@ -3307,15 +3398,17 @@ void fletch_win_set_cursor_locked(uint64_t handle, int32_t locked) {
     FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
     c->cursor_locked = locked ? 1 : 0;
     if (locked && c->hwnd != NULL && !c->offscreen) {
-        RECT cr;
-        if (GetClientRect(c->hwnd, &cr)) {
-            POINT tl = { cr.left, cr.top };
-            POINT br = { cr.right, cr.bottom };
-            ClientToScreen(c->hwnd, &tl);
-            ClientToScreen(c->hwnd, &br);
-            RECT sr = { tl.x, tl.y, br.x, br.y };
-            ClipCursor(&sr);
+        if (!c->raw_input_registered) {
+            RAWINPUTDEVICE rid;
+            rid.usUsagePage = 0x01u;
+            rid.usUsage = 0x02u;
+            rid.dwFlags = 0u;
+            rid.hwndTarget = c->hwnd;
+            if (RegisterRawInputDevices(&rid, 1u, sizeof(rid))) {
+                c->raw_input_registered = 1;
+            }
         }
+        win_clip_cursor_to_client(c);
         fletch_win_set_cursor_visible(handle, 0);
     } else {
         ClipCursor(NULL);
@@ -3764,6 +3857,7 @@ static int win_submit_common(
         } else {
             ID3D11DeviceContext_UpdateSubresource(c->ic, (ID3D11Resource *)c->cb_env, 0u, NULL, senv, 0u, 0u);
             c->env_dirty = 1;
+            c->env_cb_mode = -1;
             ID3D11DeviceContext_VSSetShader(c->ic, use_skin ? c->vs_shadow_skin_inst : (instanced ? c->vs_shadow_inst : c->vs_shadow), NULL, 0u);
             ID3D11DeviceContext_PSSetShader(c->ic, NULL, NULL, 0u);
             ID3D11DeviceContext_VSSetConstantBuffers(c->ic, 1u, 1u, &c->cb_env);
@@ -3807,19 +3901,27 @@ static int win_submit_common(
                 c_env_srv = c->tex[c->env_map_slot].srv;
                 c_has_env = 1;
             }
-            FletchWinEnvShadowUniforms c_env_copy = c->env3d;
-            if (c_has_env) {
-                c_env_copy.sky_zenith[3] = (c_env_copy.sky_zenith[3] > 0.5f) ? 2.0f : -1.0f;
+            int c_mode = c_has_env ? 2 : 0;
+            if (c->env_dirty || c->env_cb_mode != c_mode) {
+                FletchWinEnvShadowUniforms c_env_copy = c->env3d;
+                if (c_has_env) {
+                    c_env_copy.sky_zenith[3] = (c_env_copy.sky_zenith[3] > 0.5f) ? 2.0f : -1.0f;
+                }
+                ID3D11DeviceContext_UpdateSubresource(c->ic, (ID3D11Resource *)c->cb_env, 0u, NULL, &c_env_copy, 0u, 0u);
+                c->env_cb_mode = c_mode;
+                c->env_dirty = 0;
             }
-            ID3D11DeviceContext_UpdateSubresource(c->ic, (ID3D11Resource *)c->cb_env, 0u, NULL, &c_env_copy, 0u, 0u);
-            if (!c_has_env) c->env_dirty = 0;
             ID3D11DeviceContext_PSSetShaderResources(c->ic, 12u, 1u, &c_env_srv);
             ID3D11DeviceContext_PSSetSamplers(c->ic, 10u, 1u, &c->env_sampler);
-            FletchWinExt3DUniforms ext_copy = c->ext3d;
-            ext_copy.extra_meta[2] = (float)aw;
-            ext_copy.extra_meta[3] = (float)ah;
-            ID3D11DeviceContext_UpdateSubresource(c->ic, (ID3D11Resource *)c->cb_ext3d, 0u, NULL, &ext_copy, 0u, 0u);
-            c->ext_dirty = 0;
+            if (c->ext_dirty || c->ext_cb_w != (float)aw || c->ext_cb_h != (float)ah) {
+                FletchWinExt3DUniforms ext_copy = c->ext3d;
+                ext_copy.extra_meta[2] = (float)aw;
+                ext_copy.extra_meta[3] = (float)ah;
+                ID3D11DeviceContext_UpdateSubresource(c->ic, (ID3D11Resource *)c->cb_ext3d, 0u, NULL, &ext_copy, 0u, 0u);
+                c->ext_cb_w = (float)aw;
+                c->ext_cb_h = (float)ah;
+                c->ext_dirty = 0;
+            }
             ID3D11Buffer *cbs[4] = { c->cb_c3d_scene, c->cb_c3d_params, c->cb_env, c->cb_ext3d };
             ID3D11DeviceContext_VSSetShader(c->ic, (use_skin && cs->vs_skin_inst != NULL) ? cs->vs_skin_inst : (instanced ? cs->vs_inst : cs->vs), NULL, 0u);
             ID3D11DeviceContext_PSSetShader(c->ic, cs->ps, NULL, 0u);
@@ -3864,19 +3966,27 @@ static int win_submit_common(
                 env_srv = c->tex[c->env_map_slot].srv;
                 has_env_tex = 1;
             }
-            FletchWinEnvShadowUniforms env_copy = c->env3d;
-            if (has_env_tex && env_copy.sky_zenith[3] > 0.5f) {
-                env_copy.sky_zenith[3] = 2.0f;
+            int b_mode = has_env_tex ? 1 : 0;
+            if (c->env_dirty || c->env_cb_mode != b_mode) {
+                FletchWinEnvShadowUniforms env_copy = c->env3d;
+                if (has_env_tex && env_copy.sky_zenith[3] > 0.5f) {
+                    env_copy.sky_zenith[3] = 2.0f;
+                }
+                ID3D11DeviceContext_UpdateSubresource(c->ic, (ID3D11Resource *)c->cb_env, 0u, NULL, &env_copy, 0u, 0u);
+                c->env_cb_mode = b_mode;
+                c->env_dirty = 0;
             }
-            ID3D11DeviceContext_UpdateSubresource(c->ic, (ID3D11Resource *)c->cb_env, 0u, NULL, &env_copy, 0u, 0u);
-            c->env_dirty = 0;
             ID3D11DeviceContext_PSSetShaderResources(c->ic, 6u, 1u, &env_srv);
             ID3D11DeviceContext_PSSetSamplers(c->ic, 5u, 1u, &c->env_sampler);
-            FletchWinExt3DUniforms ext_copy = c->ext3d;
-            ext_copy.extra_meta[2] = (float)aw;
-            ext_copy.extra_meta[3] = (float)ah;
-            ID3D11DeviceContext_UpdateSubresource(c->ic, (ID3D11Resource *)c->cb_ext3d, 0u, NULL, &ext_copy, 0u, 0u);
-            c->ext_dirty = 0;
+            if (c->ext_dirty || c->ext_cb_w != (float)aw || c->ext_cb_h != (float)ah) {
+                FletchWinExt3DUniforms ext_copy = c->ext3d;
+                ext_copy.extra_meta[2] = (float)aw;
+                ext_copy.extra_meta[3] = (float)ah;
+                ID3D11DeviceContext_UpdateSubresource(c->ic, (ID3D11Resource *)c->cb_ext3d, 0u, NULL, &ext_copy, 0u, 0u);
+                c->ext_cb_w = (float)aw;
+                c->ext_cb_h = (float)ah;
+                c->ext_dirty = 0;
+            }
             ID3D11Buffer *cbs[3] = { c->cb3d, c->cb_env, c->cb_ext3d };
             ID3D11DeviceContext_VSSetShader(c->ic, use_skin ? c->vs3d_skin_inst : (instanced ? c->vs3d_inst : c->vs3d), NULL, 0u);
             ID3D11DeviceContext_PSSetShader(c->ic, c->ps3d, NULL, 0u);
@@ -4530,14 +4640,16 @@ int32_t fletch_win_begin_shadow_cascade_3d(
 }
 
 uint64_t fletch_win_shader3d_create(uint64_t handle, const uint8_t *hlsl_src, size_t hlsl_len) {
-    if (handle == 0u || hlsl_src == NULL || hlsl_len == 0u) return 0u;
+    if (handle == 0u || hlsl_src == NULL || hlsl_len == 0u || hlsl_len >= 16u * 1024u * 1024u) return 0u;
     FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
     if (!c->d3d_ready) return 0u;
     ID3DBlob *vb = NULL, *vbi = NULL, *vbsi = NULL, *vsb = NULL, *vsbi = NULL, *vsbsi = NULL, *pb = NULL, *err = NULL;
     HRESULT hr = D3DCompile((const void *)hlsl_src, hlsl_len, "fletch3d.hlsl", NULL, NULL, "vs_main", "vs_5_0", 0u, 0u, &vb, &err);
+    if (FAILED(hr) && err != NULL) win_log_d3d_err("fletch_win: shader3d vs_main failed: ", err);
     if (err != NULL) { ID3D10Blob_Release(err); err = NULL; }
     if (FAILED(hr) || vb == NULL) return 0u;
     hr = D3DCompile((const void *)hlsl_src, hlsl_len, "fletch3d.hlsl", NULL, NULL, "vs_inst_main", "vs_5_0", 0u, 0u, &vbi, &err);
+    if (FAILED(hr) && err != NULL) win_log_d3d_err("fletch_win: shader3d vs_inst_main failed: ", err);
     if (err != NULL) { ID3D10Blob_Release(err); err = NULL; }
     if (FAILED(hr) || vbi == NULL) { ID3D10Blob_Release(vb); return 0u; }
     hr = D3DCompile((const void *)hlsl_src, hlsl_len, "fletch3d.hlsl", NULL, NULL, "vs_skin_inst_main", "vs_5_0", 0u, 0u, &vbsi, &err);
@@ -4553,6 +4665,7 @@ uint64_t fletch_win_shader3d_create(uint64_t handle, const uint8_t *hlsl_src, si
     if (err != NULL) { ID3D10Blob_Release(err); err = NULL; }
     if (FAILED(hr)) { vsbsi = NULL; }
     hr = D3DCompile((const void *)hlsl_src, hlsl_len, "fletch3d.hlsl", NULL, NULL, "ps_main", "ps_5_0", 0u, 0u, &pb, &err);
+    if (FAILED(hr) && err != NULL) win_log_d3d_err("fletch_win: shader3d ps_main failed: ", err);
     if (err != NULL) { ID3D10Blob_Release(err); err = NULL; }
     if (FAILED(hr) || pb == NULL) {
         if (vsbsi != NULL) ID3D10Blob_Release(vsbsi);
@@ -4611,7 +4724,10 @@ uint64_t fletch_win_shader3d_create(uint64_t handle, const uint8_t *hlsl_src, si
         ID3D10Blob_Release(vsbsi);
     }
     ID3D10Blob_Release(vb); ID3D10Blob_Release(vbi); ID3D10Blob_Release(pb);
-    if (FAILED(h1) || FAILED(h2) || FAILED(h3) || vs == NULL || vs_inst == NULL || ps == NULL || (uses_tang && il_tang == NULL)) {
+    int ok1 = win_check_hr(c, h1);
+    int ok2 = win_check_hr(c, h2);
+    int ok3 = win_check_hr(c, h3);
+    if (!ok1 || !ok2 || !ok3 || vs == NULL || vs_inst == NULL || ps == NULL || (uses_tang && il_tang == NULL)) {
         if (il_skin_tang != NULL) ID3D11InputLayout_Release(il_skin_tang);
         if (il_tang != NULL) ID3D11InputLayout_Release(il_tang);
         if (vs_sh_skin_inst != NULL) ID3D11VertexShader_Release(vs_sh_skin_inst);
@@ -5283,14 +5399,9 @@ uint64_t fletch_win_shader_create(uint64_t handle, const uint8_t *hlsl_src, size
     if (handle == 0u || hlsl_src == NULL || hlsl_len == 0u || hlsl_len >= 16u * 1024u * 1024u) return 0u;
     FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
     if (!c->d3d_ready) return 0u;
-    char *zsrc = (char *)malloc(hlsl_len + 1u);
-    if (zsrc == NULL) return 0u;
-    memcpy(zsrc, hlsl_src, hlsl_len);
-    zsrc[hlsl_len] = '\0';
     ID3DBlob *vsb = NULL, *psb = NULL;
-    int compiled = win_compile_hlsl(zsrc, "vs_main", "vs_5_0", &vsb) &&
-                   win_compile_hlsl(zsrc, "ps_main", "ps_5_0", &psb);
-    free(zsrc);
+    int compiled = win_compile_hlsl_len((const char *)hlsl_src, hlsl_len, "vs_main", "vs_5_0", &vsb) &&
+                   win_compile_hlsl_len((const char *)hlsl_src, hlsl_len, "ps_main", "ps_5_0", &psb);
     if (!compiled) {
         if (vsb != NULL) ID3D10Blob_Release(vsb);
         if (psb != NULL) ID3D10Blob_Release(psb);
@@ -5336,7 +5447,7 @@ uint64_t fletch_win_shader_create(uint64_t handle, const uint8_t *hlsl_src, size
 int32_t fletch_win_shader_destroy(uint64_t handle, uint32_t slot, uint32_t gen) {
     if (handle == 0u || gen == 0u) return 0;
     FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
-    if (!c->d3d_ready || slot >= c->sh_len) return 0;
+    if (slot >= c->sh_len) return 0;
     FletchWinShaderSlot *ss = &c->shaders[slot];
     if (!ss->alive || ss->gen != gen) return 0;
     if (ss->ps != NULL) { ID3D11PixelShader_Release(ss->ps); ss->ps = NULL; }
@@ -6027,22 +6138,28 @@ int32_t fletch_win_clipboard_get(uint8_t *out_utf8, size_t cap) {
 }
 
 int32_t fletch_win_clipboard_set(const uint8_t *utf8, size_t len) {
-    if (!OpenClipboard(NULL)) return 0;
-    EmptyClipboard();
     int wcount = 1;
     if (utf8 != NULL && len > 0u) {
-        wcount = MultiByteToWideChar(CP_UTF8, 0u, (const char *)utf8, (int)len, NULL, 0) + 1;
-        if (wcount <= 1) { CloseClipboard(); return 0; }
+        if (len > (size_t)INT_MAX) return 0;
+        int n = MultiByteToWideChar(CP_UTF8, 0u, (const char *)utf8, (int)len, NULL, 0);
+        if (n <= 0 || n >= INT_MAX) return 0;
+        wcount = n + 1;
     }
     HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, (size_t)wcount * sizeof(wchar_t));
-    if (hg == NULL) { CloseClipboard(); return 0; }
+    if (hg == NULL) return 0;
     wchar_t *dst = (wchar_t *)GlobalLock(hg);
-    if (dst == NULL) { GlobalFree(hg); CloseClipboard(); return 0; }
+    if (dst == NULL) { GlobalFree(hg); return 0; }
     if (utf8 != NULL && len > 0u) {
-        MultiByteToWideChar(CP_UTF8, 0u, (const char *)utf8, (int)len, dst, wcount - 1);
+        if (MultiByteToWideChar(CP_UTF8, 0u, (const char *)utf8, (int)len, dst, wcount - 1) <= 0) {
+            GlobalUnlock(hg);
+            GlobalFree(hg);
+            return 0;
+        }
     }
     dst[wcount - 1] = L'\0';
     GlobalUnlock(hg);
+    if (!OpenClipboard(NULL)) { GlobalFree(hg); return 0; }
+    EmptyClipboard();
     if (SetClipboardData(CF_UNICODETEXT, hg) == NULL) {
         GlobalFree(hg);
         CloseClipboard();
@@ -6361,10 +6478,12 @@ int32_t fletch_win_app_data_dir(const char *app_name, uint8_t *out_utf8, size_t 
     memcpy(full, base, blen * sizeof(wchar_t));
     full[blen] = L'\\';
     memcpy(full + blen + 1u, leaf, (llen + 1u) * sizeof(wchar_t));
-    int needed = WideCharToMultiByte(CP_UTF8, 0u, full, -1, NULL, 0, NULL, NULL);
-    if (needed <= 1 || (size_t)(needed - 1) > cap) return 0;
-    WideCharToMultiByte(CP_UTF8, 0u, full, -1, (char *)out_utf8, (int)cap, NULL, NULL);
-    return (int32_t)(needed - 1);
+    size_t flen = blen + 1u + llen;
+    if (flen > (size_t)INT_MAX || cap > (size_t)INT_MAX) return 0;
+    int needed = WideCharToMultiByte(CP_UTF8, 0u, full, (int)flen, NULL, 0, NULL, NULL);
+    if (needed <= 0 || (size_t)needed > cap) return 0;
+    int wrote = WideCharToMultiByte(CP_UTF8, 0u, full, (int)flen, (char *)out_utf8, needed, NULL, NULL);
+    return wrote > 0 ? (int32_t)wrote : 0;
 }
 
 int32_t fletch_win_poll_dropped_file(uint64_t handle, uint8_t *out_utf8, size_t cap) {
