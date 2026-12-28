@@ -1308,6 +1308,7 @@ export function createWebGpuLayouts(device, sz) {
     smpE(3, SF),
     texE(4, SF, "depth"),
     texE(5, SF, "depth"),
+    texE(6, SF),
   ]);
   const c3dPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [bglC3dU, bglC3dTex, bglC3dSh] });
   const c3dSkinPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [bglC3dU, bglC3dTex, bglC3dSh, bglBones] });

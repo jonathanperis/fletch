@@ -1182,6 +1182,7 @@ typedef struct FletchWinShaderSlot {
     ID3D11PixelShader *ps;
     uint32_t gen;
     uint32_t alive;
+    uint8_t uses_screen;
 } FletchWinShaderSlot;
 
 typedef struct FletchWinShader3DSlot {
@@ -1329,6 +1330,11 @@ typedef struct FletchWinCtx {
     ID3D11SamplerState *env_sampler;
     ID3D11Texture2D *white_tex;
     ID3D11ShaderResourceView *white_srv;
+    ID3D11Texture2D *screen_grab_tex;
+    ID3D11ShaderResourceView *screen_grab_srv;
+    uint32_t screen_grab_w;
+    uint32_t screen_grab_h;
+    DXGI_FORMAT screen_grab_fmt;
     ID3D11Texture2D *dummy_shadow_tex;
     ID3D11ShaderResourceView *dummy_shadow_srv;
     ID3D11Texture2D *shadow_tex;
@@ -2568,6 +2574,8 @@ void fletch_win_destroy(uint64_t handle) {
     if (c->dummy_shadow_tex != NULL) ID3D11Texture2D_Release(c->dummy_shadow_tex);
     if (c->white_srv != NULL) ID3D11ShaderResourceView_Release(c->white_srv);
     if (c->white_tex != NULL) ID3D11Texture2D_Release(c->white_tex);
+    if (c->screen_grab_srv != NULL) ID3D11ShaderResourceView_Release(c->screen_grab_srv);
+    if (c->screen_grab_tex != NULL) ID3D11Texture2D_Release(c->screen_grab_tex);
     if (c->shadow_sampler != NULL) ID3D11SamplerState_Release(c->shadow_sampler);
     if (c->env_sampler != NULL) ID3D11SamplerState_Release(c->env_sampler);
     for (int i = 0; i < 30; i++) {
@@ -3344,6 +3352,82 @@ int32_t fletch_win_rt_copy_depth(uint64_t handle, uint32_t src_slot, uint32_t sr
     win_unbind_ps_srvs(c);
     ID3D11DeviceContext_CopyResource(c->ic, (ID3D11Resource *)dst->depth_tex, (ID3D11Resource *)src->depth_tex);
     return 1;
+}
+
+int32_t fletch_win_rt_copy_color(uint64_t handle, uint32_t src_slot, uint32_t src_gen, uint32_t dst_slot, uint32_t dst_gen) {
+    if (handle == 0u || src_gen == 0u || dst_gen == 0u || src_slot == dst_slot) return 0;
+    FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
+    if (!c->d3d_ready || src_slot >= c->rt_len || dst_slot >= c->rt_len) return 0;
+    FletchWinRtSlot *src = &c->rt[src_slot];
+    FletchWinRtSlot *dst = &c->rt[dst_slot];
+    if (!src->alive || src->gen != src_gen || !dst->alive || dst->gen != dst_gen) return 0;
+    if (src->hdr != dst->hdr) return 0;
+    if (src->width == 0u || src->height == 0u || src->width != dst->width || src->height != dst->height) return 0;
+    for (int32_t si = 0; si < c->rt_depth; si++) {
+        if (c->rt_stack[si] == (int32_t)src_slot || c->rt_stack[si] == (int32_t)dst_slot) return 0;
+    }
+    if (dst->msaa_samples > 1u) return 0;
+    if (src->tex_slot >= c->tex_len || dst->tex_slot >= c->tex_len) return 0;
+    FletchWinTexSlot *stx = &c->tex[src->tex_slot];
+    FletchWinTexSlot *dtx = &c->tex[dst->tex_slot];
+    if (!stx->alive || stx->gen != src->tex_gen || stx->tex == NULL) return 0;
+    if (!dtx->alive || dtx->gen != dst->tex_gen || dtx->tex == NULL) return 0;
+    (void)fletch_win_flush_2d(handle);
+    ID3D11DeviceContext_OMSetRenderTargets(c->ic, 0u, NULL, NULL);
+    win_unbind_ps_srvs(c);
+    ID3D11DeviceContext_CopyResource(c->ic, (ID3D11Resource *)dtx->tex, (ID3D11Resource *)stx->tex);
+    return 1;
+}
+
+static ID3D11ShaderResourceView *win_capture_screen_grab(FletchWinCtx *c) {
+    ID3D11Texture2D *src_tex = NULL;
+    uint32_t w = 0u, h = 0u;
+    DXGI_FORMAT fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+    int is_msaa = 0;
+    if (c->rt_depth > 0) {
+        FletchWinRtSlot *rt = &c->rt[c->rt_stack[c->rt_depth - 1]];
+        w = rt->width;
+        h = rt->height;
+        fmt = rt->hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+        if (rt->msaa_samples > 1u && rt->msaa_color_tex != NULL) {
+            src_tex = rt->msaa_color_tex;
+            is_msaa = 1;
+        } else if (rt->tex_slot < c->tex_len && c->tex[rt->tex_slot].alive && c->tex[rt->tex_slot].gen == rt->tex_gen) {
+            src_tex = c->tex[rt->tex_slot].tex;
+        }
+    } else {
+        src_tex = c->color_tex;
+        w = c->width;
+        h = c->height;
+        fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+    }
+    if (src_tex == NULL || w == 0u || h == 0u) return NULL;
+    if (c->screen_grab_srv == NULL || c->screen_grab_w != w || c->screen_grab_h != h || c->screen_grab_fmt != fmt) {
+        if (c->screen_grab_srv != NULL) { ID3D11ShaderResourceView_Release(c->screen_grab_srv); c->screen_grab_srv = NULL; }
+        if (c->screen_grab_tex != NULL) { ID3D11Texture2D_Release(c->screen_grab_tex); c->screen_grab_tex = NULL; }
+        D3D11_TEXTURE2D_DESC gd;
+        memset(&gd, 0, sizeof(gd));
+        gd.Width = w; gd.Height = h; gd.MipLevels = 1u; gd.ArraySize = 1u;
+        gd.Format = fmt; gd.SampleDesc.Count = 1u;
+        gd.Usage = D3D11_USAGE_DEFAULT;
+        gd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        if (!win_check_hr(c, ID3D11Device_CreateTexture2D(c->dev, &gd, NULL, &c->screen_grab_tex)) ||
+            !win_check_hr(c, ID3D11Device_CreateShaderResourceView(c->dev, (ID3D11Resource *)c->screen_grab_tex, NULL, &c->screen_grab_srv))) {
+            if (c->screen_grab_srv != NULL) { ID3D11ShaderResourceView_Release(c->screen_grab_srv); c->screen_grab_srv = NULL; }
+            if (c->screen_grab_tex != NULL) { ID3D11Texture2D_Release(c->screen_grab_tex); c->screen_grab_tex = NULL; }
+            c->screen_grab_w = 0u; c->screen_grab_h = 0u; c->screen_grab_fmt = DXGI_FORMAT_UNKNOWN;
+            return NULL;
+        }
+        c->screen_grab_w = w; c->screen_grab_h = h; c->screen_grab_fmt = fmt;
+    }
+    ID3D11DeviceContext_OMSetRenderTargets(c->ic, 0u, NULL, NULL);
+    win_unbind_ps_srvs(c);
+    if (is_msaa) {
+        ID3D11DeviceContext_ResolveSubresource(c->ic, (ID3D11Resource *)c->screen_grab_tex, 0u, (ID3D11Resource *)src_tex, 0u, fmt);
+    } else {
+        ID3D11DeviceContext_CopyResource(c->ic, (ID3D11Resource *)c->screen_grab_tex, (ID3D11Resource *)src_tex);
+    }
+    return c->screen_grab_srv;
 }
 
 int32_t fletch_win_rt_begin(uint64_t handle, uint32_t rt_slot, uint32_t rt_gen) {
@@ -5492,6 +5576,7 @@ uint64_t fletch_win_shader_create(uint64_t handle, const uint8_t *hlsl_src, size
     int compiled = win_compile_hlsl_len((const char *)hlsl_src, hlsl_len, "vs_main", "vs_5_0", &vsb) &&
                    win_compile_hlsl_len((const char *)hlsl_src, hlsl_len, "ps_main", "ps_5_0", &psb);
     int has_quad = win_bytes_contains(hlsl_src, hlsl_len, "vs_quad_main");
+    int uses_screen = win_bytes_contains(hlsl_src, hlsl_len, "register(t3)");
     if (compiled && has_quad) {
         compiled = win_compile_hlsl_len((const char *)hlsl_src, hlsl_len, "vs_quad_main", "vs_5_0", &vqsb);
     }
@@ -5553,6 +5638,7 @@ uint64_t fletch_win_shader_create(uint64_t handle, const uint8_t *hlsl_src, size
     c->shaders[slot].vs = vs;
     c->shaders[slot].vs_quad = vs_quad;
     c->shaders[slot].ps = ps;
+    c->shaders[slot].uses_screen = (uint8_t)(uses_screen ? 1u : 0u);
     c->shaders[slot].alive = 1u;
     return (uint64_t)slot | ((uint64_t)c->shaders[slot].gen << 32u);
 }
@@ -5653,6 +5739,7 @@ int32_t fletch_win_shader_draw_quads(
             src_samp = win_tex_sampler(c, ts);
         }
     }
+    ID3D11ShaderResourceView *sc_srv = ss->uses_screen ? win_capture_screen_grab(c) : NULL;
     win_unbind_ps_srvs(c);
     ID3D11DeviceContext_OMSetRenderTargets(c->ic, 1u, &rtv, dsv);
     D3D11_VIEWPORT vp;
@@ -5676,10 +5763,10 @@ int32_t fletch_win_shader_draw_quads(
     ID3D11DeviceContext_VSSetConstantBuffers(c->ic, 0u, 1u, &c->cb_sh_frame);
     ID3D11DeviceContext_PSSetConstantBuffers(c->ic, 0u, 2u, cbs);
     ID3D11ShaderResourceView *sh_srv = (!c->shadow_active && c->env3d.shadow_params[0] > 0.5f && c->shadow_srv != NULL) ? c->shadow_srv : c->dummy_shadow_srv;
-    ID3D11ShaderResourceView *srvs[3] = { src_srv, c->dummy_shadow_srv, sh_srv };
-    ID3D11SamplerState *smps[3] = { src_samp, c->shadow_sampler, c->shadow_sampler };
-    ID3D11DeviceContext_PSSetShaderResources(c->ic, 0u, 3u, srvs);
-    ID3D11DeviceContext_PSSetSamplers(c->ic, 0u, 3u, smps);
+    ID3D11ShaderResourceView *srvs[4] = { src_srv, c->dummy_shadow_srv, sh_srv, (sc_srv != NULL) ? sc_srv : c->white_srv };
+    ID3D11SamplerState *smps[4] = { src_samp, c->shadow_sampler, c->shadow_sampler, ss->uses_screen ? c->samplers[10] : c->samplers[0] };
+    ID3D11DeviceContext_PSSetShaderResources(c->ic, 0u, 4u, srvs);
+    ID3D11DeviceContext_PSSetSamplers(c->ic, 0u, 4u, smps);
     ID3D11DeviceContext_DrawInstanced(c->ic, 6u, (UINT)quad_count, 0u, 0u);
     win_unbind_ps_srvs(c);
     return 1;
@@ -5785,6 +5872,7 @@ int32_t fletch_win_shader_draw_tex_depth(
             d_srv = ds->srv;
         }
     }
+    ID3D11ShaderResourceView *sc_srv = ss->uses_screen ? win_capture_screen_grab(c) : NULL;
     win_unbind_ps_srvs(c);
     ID3D11DeviceContext_OMSetRenderTargets(c->ic, 1u, &rtv, dsv);
     D3D11_VIEWPORT vp;
@@ -5805,10 +5893,10 @@ int32_t fletch_win_shader_draw_tex_depth(
     ID3D11Buffer *cbs[2] = { c->cb_sh_frame, c->cb_sh_params };
     ID3D11DeviceContext_PSSetConstantBuffers(c->ic, 0u, 2u, cbs);
     ID3D11ShaderResourceView *sh_srv = (!c->shadow_active && c->env3d.shadow_params[0] > 0.5f && c->shadow_srv != NULL) ? c->shadow_srv : c->dummy_shadow_srv;
-    ID3D11ShaderResourceView *srvs[3] = { src_srv, d_srv, sh_srv };
-    ID3D11SamplerState *smps[3] = { src_samp, c->shadow_sampler, c->shadow_sampler };
-    ID3D11DeviceContext_PSSetShaderResources(c->ic, 0u, 3u, srvs);
-    ID3D11DeviceContext_PSSetSamplers(c->ic, 0u, 3u, smps);
+    ID3D11ShaderResourceView *srvs[4] = { src_srv, d_srv, sh_srv, (sc_srv != NULL) ? sc_srv : c->white_srv };
+    ID3D11SamplerState *smps[4] = { src_samp, c->shadow_sampler, c->shadow_sampler, ss->uses_screen ? c->samplers[10] : c->samplers[0] };
+    ID3D11DeviceContext_PSSetShaderResources(c->ic, 0u, 4u, srvs);
+    ID3D11DeviceContext_PSSetSamplers(c->ic, 0u, 4u, smps);
     ID3D11DeviceContext_Draw(c->ic, 3u, 0u);
     win_unbind_ps_srvs(c);
     return 1;
@@ -6813,6 +6901,7 @@ uint64_t fletch_win_rt_create_ex(uint64_t h, uint32_t w, uint32_t ht, uint32_t s
 uint64_t fletch_win_rt_tex_packed(uint64_t h, uint32_t s, uint32_t g) { (void)h; (void)s; (void)g; return 0u; }
 uint64_t fletch_win_rt_depth_tex_packed(uint64_t h, uint32_t s, uint32_t g) { (void)h; (void)s; (void)g; return 0u; }
 int32_t fletch_win_rt_copy_depth(uint64_t h, uint32_t ss, uint32_t sg, uint32_t ds, uint32_t dg) { (void)h; (void)ss; (void)sg; (void)ds; (void)dg; return 0; }
+int32_t fletch_win_rt_copy_color(uint64_t h, uint32_t ss, uint32_t sg, uint32_t ds, uint32_t dg) { (void)h; (void)ss; (void)sg; (void)ds; (void)dg; return 0; }
 int32_t fletch_win_rt_destroy(uint64_t h, uint32_t s, uint32_t g) { (void)h; (void)s; (void)g; return 0; }
 int32_t fletch_win_rt_valid(uint64_t h, uint32_t s, uint32_t g) { (void)h; (void)s; (void)g; return 0; }
 int32_t fletch_win_rt_begin(uint64_t h, uint32_t s, uint32_t g) { (void)h; (void)s; (void)g; return 0; }

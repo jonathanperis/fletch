@@ -1357,6 +1357,87 @@ pub fn VkContext.copy_render_texture_depth(mut ctx: VkContext, src: fletch_core.
     }
 }
 
+/// Copies the resolved color attachment of `src` into `dst` (matching dimensions and HDR format, non-MSAA `dst`, neither target active).
+pub fn VkContext.copy_render_texture_color(mut ctx: VkContext, src: fletch_core.RenderTextureId, dst: fletch_core.RenderTextureId) -> bool needs { VkSys } {
+    if ctx.vk_active {
+        if src.is_none() || dst.is_none() || src.id == dst.id || src.width != dst.width || src.height != dst.height || src.hdr != dst.hdr { return false }
+        ctx.flush()
+        VkSys.rt_copy_color(ctx.handle, src.id, src.gen, dst.id, dst.gen) != 0
+    } else {
+        if src.id == dst.id || !ctx.render_targets.is_valid(src) || !ctx.render_targets.is_valid(dst) { return false }
+        if src.width != dst.width || src.height != dst.height || src.hdr != dst.hdr { return false }
+        for ti in 0..ctx.target_stack.len() {
+            let act = ctx.target_stack[ti]
+            if act.id == src.id || act.id == dst.id { return false }
+        }
+        let si = src.id.to_u64()
+        let di = dst.id.to_u64()
+        if ctx.render_targets.slots[di].msaa_samples > 1u32 { return false }
+        let src_tex = ctx.render_targets.slots[si].texture
+        let dst_tex = ctx.render_targets.slots[di].texture
+        if src_tex.is_none() || dst_tex.is_none() { return false }
+        let px_n = src.width.to_u64() * src.height.to_u64() * 4u64
+        let copied_px: Vec<u8> = Vec.filled(px_n, 0u8)
+        let have_px = false
+        let copied_hdr: Vec<f32> = if src.hdr { Vec.filled(px_n, 0.0f32) } else { [] }
+        let have_hdr = false
+        if ctx.textures.is_valid(src_tex) {
+            let st_i = src_tex.id.to_u64()
+            match ctx.textures.slots[st_i].img {
+                .Some(simg) => {
+                    if simg.pixels.len() >= px_n {
+                        for k in 0..px_n { copied_px[k] = simg.pixels[k] }
+                        have_px = true
+                    }
+                }
+                .None => {}
+            }
+            if src.hdr && ctx.textures.slots[st_i].hdr_pixels.len() >= px_n {
+                for k in 0..px_n { copied_hdr[k] = ctx.textures.slots[st_i].hdr_pixels[k] }
+                have_hdr = true
+            }
+        }
+        if !have_px || (src.hdr && !have_hdr) {
+            match ctx.render_targets.slots[si].fb {
+                .Some(sfb) => {
+                    if !have_px && sfb.pixels.len() >= px_n {
+                        for k in 0..px_n { copied_px[k] = sfb.pixels[k] }
+                        have_px = true
+                    }
+                    if src.hdr && !have_hdr && sfb.hdr_pixels.len() >= px_n {
+                        for k in 0..px_n { copied_hdr[k] = sfb.hdr_pixels[k] }
+                        have_hdr = true
+                    }
+                }
+                .None => {}
+            }
+        }
+        if !have_px || (src.hdr && !have_hdr) { return false }
+        let img_px: Vec<u8> = Vec.filled(px_n, 0u8)
+        for k in 0..px_n { img_px[k] = copied_px[k] }
+        let img = image.Image { w: src.width, h: src.height, pixels: img_px }
+        if src.hdr {
+            if !ctx.textures.update_hdr(dst_tex, copied_hdr, img) { return false }
+        } else {
+            if !ctx.textures.update(dst_tex, img) { return false }
+        }
+        let dst_fb_opt = std.mem.replace(mut ctx.render_targets.slots[di].fb, .None)
+        match dst_fb_opt {
+            .Some(dfb) => {
+                if dfb.pixels.len() >= px_n {
+                    for k in 0..px_n { dfb.pixels[k] = copied_px[k] }
+                }
+                if src.hdr && dfb.hdr_pixels.len() >= px_n {
+                    for k in 0..px_n { dfb.hdr_pixels[k] = copied_hdr[k] }
+                }
+                ctx.render_targets.slots[di].fb = .Some(move dfb)
+            }
+            .None => {}
+        }
+        true
+    }
+}
+
 pub fn VkContext.unload_render_texture(mut ctx: VkContext, rt: fletch_core.RenderTextureId) -> bool needs { VkSys } {
     if ctx.vk_active {
         if rt.is_none() { return false }

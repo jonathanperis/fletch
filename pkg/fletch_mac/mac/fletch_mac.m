@@ -1094,6 +1094,7 @@ void fletch_mac_destroy(uint64_t handle) {
         ctx->offscreenTex = nil;
         ctx->depthTex = nil;
         ctx->whiteTex = nil;
+        ctx->screenGrabTex = nil;
         if (@available(macOS 11.0, *)) {
             for (int hi = 0; hi < 4; hi++) {
                 id<CHHapticPatternPlayer> pl = (id<CHHapticPatternPlayer>)ctx->hapticPlayersL[hi];
