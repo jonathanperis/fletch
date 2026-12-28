@@ -2551,3 +2551,145 @@ test "M92B Metal 2D/shader/3D/skybox/HUD single encoder coalescing and async sta
     let p_hud = fletch_2d.image_get_pixel(img_mip, 8u32, 8u32)
     assert p_hud.r > 220u8 && p_hud.g > 220u8 && p_hud.b > 220u8
 }
+
+@target(os: "macos")
+test "M93 Metal BlendMode3D, HDR untextured linear decode, sample_env_map, FXAA, and encoder coalescing" {
+    let ortho = fletch_3d.Camera3D {
+        position: math.Vec3.new(0.0f32, 0.0f32, 5.0f32),
+        target: math.Vec3.ZERO,
+        up: math.Vec3.Y,
+        fovy: 2.0f32,
+        projection: .Orthographic,
+        z_near: 0.1f32,
+        z_far: 20.0f32,
+    }
+    let flat_rig = fletch_3d.LightRig { ambient_color: fletch_core.WHITE, ambient_strength: 1.0f32, lights: [fletch_3d.Light3D.off(); 4] }
+    let mid_gray = fletch_core.Rgba.rgb(128u8, 128u8, 128u8)
+    let quad_back = fletch_3d.Mesh3D {
+        vertices: [
+            fletch_3d.Vertex3D.solid(math.Vec3.new(-1.0f32, -1.0f32, 0.0f32), math.Vec3.Z, fletch_core.Rgba { r: 255u8, g: 0u8, b: 0u8, a: 255u8 }),
+            fletch_3d.Vertex3D.solid(math.Vec3.new( 1.0f32, -1.0f32, 0.0f32), math.Vec3.Z, fletch_core.Rgba { r: 255u8, g: 0u8, b: 0u8, a: 255u8 }),
+            fletch_3d.Vertex3D.solid(math.Vec3.new( 1.0f32,  1.0f32, 0.0f32), math.Vec3.Z, fletch_core.Rgba { r: 255u8, g: 0u8, b: 0u8, a: 255u8 }),
+            fletch_3d.Vertex3D.solid(math.Vec3.new(-1.0f32,  1.0f32, 0.0f32), math.Vec3.Z, fletch_core.Rgba { r: 255u8, g: 0u8, b: 0u8, a: 255u8 }),
+        ],
+        indices: [0u32, 1u32, 2u32, 0u32, 2u32, 3u32],
+    }
+    let quad_front_semi = fletch_3d.Mesh3D {
+        vertices: [
+            fletch_3d.Vertex3D.solid(math.Vec3.new(-1.0f32, -1.0f32, 1.0f32), math.Vec3.Z, fletch_core.Rgba { r: 0u8, g: 255u8, b: 0u8, a: 128u8 }),
+            fletch_3d.Vertex3D.solid(math.Vec3.new( 1.0f32, -1.0f32, 1.0f32), math.Vec3.Z, fletch_core.Rgba { r: 0u8, g: 255u8, b: 0u8, a: 128u8 }),
+            fletch_3d.Vertex3D.solid(math.Vec3.new( 1.0f32,  1.0f32, 1.0f32), math.Vec3.Z, fletch_core.Rgba { r: 0u8, g: 255u8, b: 0u8, a: 128u8 }),
+            fletch_3d.Vertex3D.solid(math.Vec3.new(-1.0f32,  1.0f32, 1.0f32), math.Vec3.Z, fletch_core.Rgba { r: 0u8, g: 255u8, b: 0u8, a: 128u8 }),
+        ],
+        indices: [0u32, 1u32, 2u32, 0u32, 2u32, 3u32],
+    }
+    let quad_gray = fletch_3d.Mesh3D {
+        vertices: [
+            fletch_3d.Vertex3D.solid(math.Vec3.new(-1.0f32, -1.0f32, 0.0f32), math.Vec3.Z, mid_gray),
+            fletch_3d.Vertex3D.solid(math.Vec3.new( 1.0f32, -1.0f32, 0.0f32), math.Vec3.Z, mid_gray),
+            fletch_3d.Vertex3D.solid(math.Vec3.new( 1.0f32,  1.0f32, 0.0f32), math.Vec3.Z, mid_gray),
+            fletch_3d.Vertex3D.solid(math.Vec3.new(-1.0f32,  1.0f32, 0.0f32), math.Vec3.Z, mid_gray),
+        ],
+        indices: [0u32, 1u32, 2u32, 0u32, 2u32, 3u32],
+    }
+    let (enc_base, enc_switched, img_opq, img_add, img_hdr, img_env, img_fx) = provide { MacSys, fletch_mac.Offscreen(32u32, 32u32) } {
+        // Encoder count baseline: single 3D pass with one draw.
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(ortho)
+        fletch_3d.set_light_rig_3d(flat_rig)
+        fletch_3d.draw_mesh_3d(quad_back, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE)
+        fletch_3d.end_mode_3d()
+        let _ = fletch_mac.Offscreen.snapshot_image()
+        let eb = fletch_mac.Offscreen.last_frame_encoder_count()
+
+        // Mid-pass switching between Opaque -> Alpha -> Additive must add 0 extra encoders.
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(ortho)
+        fletch_3d.set_light_rig_3d(flat_rig)
+        fletch_3d.begin_render_state_3d(fletch_core.RenderState3D.opaque())
+        fletch_3d.draw_mesh_3d(quad_back, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE)
+        fletch_3d.begin_render_state_3d(fletch_core.RenderState3D.translucent())
+        fletch_3d.draw_mesh_3d(quad_front_semi, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE)
+        fletch_3d.begin_render_state_3d(fletch_core.RenderState3D.additive())
+        fletch_3d.draw_mesh_3d(quad_front_semi, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE)
+        fletch_3d.end_render_state_3d()
+        fletch_3d.end_mode_3d()
+        let _ = fletch_mac.Offscreen.snapshot_image()
+        let es = fletch_mac.Offscreen.last_frame_encoder_count()
+
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(ortho)
+        fletch_3d.set_light_rig_3d(flat_rig)
+        fletch_3d.draw_mesh_3d(quad_back, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE)
+        fletch_3d.begin_render_state_3d(fletch_core.RenderState3D.opaque())
+        fletch_3d.draw_mesh_3d(quad_front_semi, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE)
+        fletch_3d.end_render_state_3d()
+        fletch_3d.end_mode_3d()
+        let iopq = fletch_mac.Offscreen.snapshot_image()
+
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(ortho)
+        fletch_3d.set_light_rig_3d(flat_rig)
+        fletch_3d.draw_mesh_3d(quad_back, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE)
+        fletch_3d.begin_render_state_3d(fletch_core.RenderState3D.additive())
+        fletch_3d.draw_mesh_3d(quad_front_semi, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE)
+        fletch_3d.end_render_state_3d()
+        fletch_3d.end_mode_3d()
+        let iadd = fletch_mac.Offscreen.snapshot_image()
+
+        let hdr_rt = fletch_2d.load_render_texture_hdr(16u32, 16u32, 1u32)
+        fletch_2d.begin_texture_mode(hdr_rt)
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(ortho)
+        fletch_3d.set_light_rig_3d(flat_rig)
+        fletch_3d.draw_mesh_3d(quad_gray, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE)
+        fletch_3d.end_mode_3d()
+        fletch_2d.end_texture_mode()
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_2d.draw_texture(fletch_2d.render_texture_color(hdr_rt), 0, 0, fletch_core.WHITE)
+        let ihdr = fletch_mac.Offscreen.snapshot_image()
+
+        let env_img = fletch_2d.gen_image_color(8u32, 4u32, fletch_core.Rgba.rgb(0u8, 220u8, 40u8))
+        let env_tex = fletch_2d.load_texture_from_image(env_img)
+        let env_sh = fletch_3d.load_shader_3d_wgsl("m93_mtl_env", "fn shade_3d(wpos: vec3f, wnrm: vec3f, uv: vec2f, vcol: vec4f) -> vec4f { return vec4f(sample_env_map(normalize(wnrm), 0.0) + vec3f(uv.x * 0.0 + wpos.x * 0.0 + vcol.r * 0.0), 1.0); }\n")?
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(ortho)
+        fletch_3d.set_env_map_3d(env_tex)
+        fletch_3d.begin_shader_mode_3d(env_sh, 0.0f32)
+        fletch_3d.draw_mesh_3d(quad_back, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE)
+        fletch_3d.end_shader_mode_3d()
+        fletch_3d.end_mode_3d()
+        let ienv = fletch_mac.Offscreen.snapshot_image()
+
+        let diag_img = fletch_2d.gen_image_color(32u32, 32u32, fletch_core.Rgba.rgb(20u8, 20u8, 20u8))
+        for y in 0..32u32 {
+            for x in 0..32u32 {
+                if x >= y { fletch_2d.image_set_pixel(mut diag_img, x, y, fletch_core.Rgba.rgb(230u8, 230u8, 230u8)) }
+            }
+        }
+        let diag_tex = fletch_2d.load_texture_from_image(diag_img)
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_2d.draw_postfx(fletch_2d.PostFxPass.fxaa_default(), diag_tex, fletch_core.RectF.new(0.0f32, 0.0f32, 32.0f32, 32.0f32), 0.0f32)
+        let ifx = fletch_mac.Offscreen.snapshot_image()
+        assert !fletch_mac.Offscreen.last_frame_failed()
+
+        assert fletch_2d.unload_texture(diag_tex)
+        assert fletch_3d.unload_shader_3d(env_sh)
+        assert fletch_2d.unload_texture(env_tex)
+        assert fletch_2d.unload_render_texture(hdr_rt)
+        (eb, es, iopq, iadd, ihdr, ienv, ifx)
+    }
+    assert enc_base == 1u32 && enc_switched == 1u32
+    let p_opq = fletch_2d.image_get_pixel(img_opq, 16u32, 16u32)
+    assert p_opq.r < 10u8 && p_opq.g > 240u8
+    let p_add = fletch_2d.image_get_pixel(img_add, 16u32, 16u32)
+    assert p_add.r > 240u8 && p_add.g > 105u8 && p_add.g < 150u8
+    let p_hdr = fletch_2d.image_get_pixel(img_hdr, 8u32, 8u32)
+    assert p_hdr.r >= 40u8 && p_hdr.r <= 75u8
+    let p_env = fletch_2d.image_get_pixel(img_env, 16u32, 16u32)
+    assert p_env.g > 180u8 && p_env.r < 35u8
+    let p_fx = fletch_2d.image_get_pixel(img_fx, 16u32, 16u32)
+    assert p_fx.r < 225u8 && p_fx.r > 30u8
+    let p_fx_flat = fletch_2d.image_get_pixel(img_fx, 4u32, 24u32)
+    assert p_fx_flat.r >= 18u8 && p_fx_flat.r <= 22u8
+}

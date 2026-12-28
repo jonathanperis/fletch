@@ -428,21 +428,24 @@ static const char *const kFletchMetalShaderSource =
     "    float smooth = clamp(1.0f - u.mat_pbr.y, 0.0f, 1.0f);\n"
     "    float shininess = 4.0f + 124.0f * smooth * smooth;\n"
     "    float diff_factor = 1.0f - 0.5f * metal;\n"
-    "    float3 spec_tint = float3(1.0f) + (base_rgb - float3(1.0f)) * metal;\n"
     "    int vs_pbr_flags = int(u.camera_pos.w + 0.5f);\n"
     "    if (vs_pbr_flags != 0 || fletch_ext_is_active(ext)) {\n"
     "        out.other = float3(0.0f);\n"
     "        out.dir0 = float3(0.0f);\n"
     "    } else {\n"
-    "        float3 other = base_rgb * (u.ambient.xyz * u.ambient.w);\n"
-    "        float3 dir0 = fletch_eval_light(wpos, nn, vdir, base_rgb, diff_factor, spec_tint, shininess, u.mat_pbr.z, u.l0_pos_kind, u.l0_dir_range, u.l0_color_int, u.l0_cone);\n"
-    "        other += fletch_eval_light(wpos, nn, vdir, base_rgb, diff_factor, spec_tint, shininess, u.mat_pbr.z, u.l1_pos_kind, u.l1_dir_range, u.l1_color_int, u.l1_cone);\n"
-    "        other += fletch_eval_light(wpos, nn, vdir, base_rgb, diff_factor, spec_tint, shininess, u.mat_pbr.z, u.l2_pos_kind, u.l2_dir_range, u.l2_color_int, u.l2_cone);\n"
-    "        other += fletch_eval_light(wpos, nn, vdir, base_rgb, diff_factor, spec_tint, shininess, u.mat_pbr.z, u.l3_pos_kind, u.l3_dir_range, u.l3_color_int, u.l3_cone);\n"
-    "        other += u.mat_emissive.xyz * u.mat_pbr.w;\n"
+    "        bool v_hdr = (u.l3_cone.w > 0.5f);\n"
+    "        float3 v_base = v_hdr ? fletch_srgb_to_linear3(base_rgb) : base_rgb;\n"
+    "        float3 v_em = v_hdr ? fletch_srgb_to_linear3(u.mat_emissive.xyz) : u.mat_emissive.xyz;\n"
+    "        float3 spec_tint = float3(1.0f) + (v_base - float3(1.0f)) * metal;\n"
+    "        float3 other = v_base * (u.ambient.xyz * u.ambient.w);\n"
+    "        float3 dir0 = fletch_eval_light(wpos, nn, vdir, v_base, diff_factor, spec_tint, shininess, u.mat_pbr.z, u.l0_pos_kind, u.l0_dir_range, u.l0_color_int, u.l0_cone);\n"
+    "        other += fletch_eval_light(wpos, nn, vdir, v_base, diff_factor, spec_tint, shininess, u.mat_pbr.z, u.l1_pos_kind, u.l1_dir_range, u.l1_color_int, u.l1_cone);\n"
+    "        other += fletch_eval_light(wpos, nn, vdir, v_base, diff_factor, spec_tint, shininess, u.mat_pbr.z, u.l2_pos_kind, u.l2_dir_range, u.l2_color_int, u.l2_cone);\n"
+    "        other += fletch_eval_light(wpos, nn, vdir, v_base, diff_factor, spec_tint, shininess, u.mat_pbr.z, u.l3_pos_kind, u.l3_dir_range, u.l3_color_int, u.l3_cone);\n"
+    "        other += v_em * u.mat_pbr.w;\n"
     "        if (env.shadow_params.x < 0.5f) {\n"
     "            float3 sum = other + dir0;\n"
-    "            float v_max = (u.l3_cone.w > 0.5f) ? 65504.0f : 1.0f;\n"
+    "            float v_max = v_hdr ? 65504.0f : 1.0f;\n"
     "            out.other = (env.sky_zenith.w > 0.5f && env.sky_horizon.w > 0.0f) ? sum : clamp(sum, 0.0f, v_max);\n"
     "            out.dir0 = float3(0.0f);\n"
     "        } else {\n"
@@ -532,6 +535,13 @@ static const char *const kFletchMetalShaderSource =
     "                constexpr sampler sh_s(coord::normalized, address::clamp_to_edge, filter::nearest);\n"
     "                float inv_sz = env.shadow_params.w;\n"
     "                float bias = use_c1 ? ext.csm_params.w : env.shadow_params.y;\n"
+    "                float sh_nl = length(in.wnrm);\n"
+    "                float3 sh_n = (sh_nl > 1e-8f) ? (in.wnrm / sh_nl) : float3(0.0f, 1.0f, 0.0f);\n"
+    "                float sh_ll = length(u.l0_dir_range.xyz);\n"
+    "                float3 sh_l = (sh_ll > 1e-8f) ? (u.l0_dir_range.xyz / sh_ll) : float3(0.0f, 1.0f, 0.0f);\n"
+    "                float sh_ndl = clamp(dot(sh_n, sh_l), 0.0f, 1.0f);\n"
+    "                float sh_tan = min(sqrt(max(1.0f - sh_ndl * sh_ndl, 0.0f)) / max(sh_ndl, 0.22f), 3.0f);\n"
+    "                float slope_bias = bias * (1.0f + 2.2f * (1.0f - sh_ndl));\n"
     "                float half_tx = use_csm ? (0.25f * inv_sz) : (0.5f * inv_sz);\n"
     "                float u_min = use_csm ? (use_c1 ? (0.5f + half_tx) : half_tx) : half_tx;\n"
     "                float u_max = use_csm ? (use_c1 ? (1.0f - half_tx) : (0.5f - half_tx)) : (1.0f - half_tx);\n"
@@ -544,8 +554,9 @@ static const char *const kFletchMetalShaderSource =
     "                    float bsum = 0.0f; float bcnt = 0.0f;\n"
     "                    for (int bi = 0; bi < 8; bi++) {\n"
     "                        float2 off = fletch_vogel(bi, 8, rot);\n"
+    "                        float sb = slope_bias + length(off) * sr * sh_tan * 1.6f;\n"
     "                        float md = shadow_tex.sample(sh_s, float2(clamp(uvx + off.x * sr * u_scale, u_min, u_max), clamp(uvy + off.y * sr, 0.0f, 1.0f)));\n"
-    "                        if (ndc.z - bias > md) { bsum += md; bcnt += 1.0f; }\n"
+    "                        if (ndc.z - sb > md) { bsum += md; bcnt += 1.0f; }\n"
     "                    }\n"
     "                    if (bcnt > 0.0f) {\n"
     "                        float avgb = bsum / bcnt;\n"
@@ -553,8 +564,9 @@ static const char *const kFletchMetalShaderSource =
     "                        float occ = 0.0f;\n"
     "                        for (int pi = 0; pi < 16; pi++) {\n"
     "                            float2 off = fletch_vogel(pi, 16, rot);\n"
+    "                            float sb = slope_bias + length(off) * pen * sh_tan * 1.6f;\n"
     "                            float md = shadow_tex.sample(sh_s, float2(clamp(uvx + off.x * pen * u_scale, u_min, u_max), clamp(uvy + off.y * pen, 0.0f, 1.0f)));\n"
-    "                            if (ndc.z - bias > md) occ += 1.0f;\n"
+    "                            if (ndc.z - sb > md) occ += 1.0f;\n"
     "                        }\n"
     "                        sh = 1.0f - (occ / 16.0f) * env.shadow_params.z;\n"
     "                    }\n"
@@ -564,7 +576,7 @@ static const char *const kFletchMetalShaderSource =
     "                        for (int dx = -1; dx <= 1; dx++) {\n"
     "                            float su = clamp(uvx + float(dx) * inv_sz * u_scale, u_min, u_max);\n"
     "                            float md = shadow_tex.sample(sh_s, float2(su, clamp(uvy + float(dy) * inv_sz, 0.0f, 1.0f)));\n"
-    "                            if (ndc.z - bias > md) occ += 1.0f;\n"
+    "                            if (ndc.z - slope_bias > md) occ += 1.0f;\n"
     "                        }\n"
     "                    }\n"
     "                    sh = 1.0f - (occ / 9.0f) * env.shadow_params.z;\n"
@@ -572,13 +584,15 @@ static const char *const kFletchMetalShaderSource =
     "            }\n"
     "        }\n"
     "    }\n"
-    "    float max_rgb = (u.l3_cone.w > 0.5f) ? 65504.0f : 1.0f;\n"
+    "    bool hdr_on = (u.l3_cone.w > 0.5f);\n"
+    "    float max_rgb = hdr_on ? 65504.0f : 1.0f;\n"
     "    int pbr_flags = int(u.camera_pos.w + 0.5f);\n"
     "    bool ext_on = fletch_ext_is_active(ext);\n"
     "    bool ggx_on = ext.pbr_ext.x > 0.5f || ext.pbr_ext.y > 0.0f || ext.pbr_ext.w > 0.0f;\n"
+    "    bool lin_col = ggx_on || hdr_on;\n"
     "    if (pbr_flags != 0 || ext_on) {\n"
     "        float4 alb = tex.sample(s, in.uv);\n"
-    "        float3 base_rgb = (ggx_on ? fletch_srgb_to_linear3(in.base_rgb) : in.base_rgb) * alb.xyz;\n"
+    "        float3 base_rgb = (lin_col ? fletch_srgb_to_linear3(in.base_rgb) : in.base_rgb) * alb.xyz;\n"
     "        float nlen = length(in.wnrm);\n"
     "        float3 nn = (nlen > 1e-8f) ? (in.wnrm / nlen) : float3(0.0f, 1.0f, 0.0f);\n"
     "        if ((pbr_flags & 1) != 0) {\n"
@@ -670,7 +684,7 @@ static const char *const kFletchMetalShaderSource =
     "                lit += (base_rgb * hemi * 0.5f * ao + env_s * sw) * env.sky_horizon.w;\n"
     "            }\n"
     "        }\n"
-    "        float3 em = (ggx_on ? fletch_srgb_to_linear3(u.mat_emissive.xyz) : u.mat_emissive.xyz) * u.mat_pbr.w;\n"
+    "        float3 em = (lin_col ? fletch_srgb_to_linear3(u.mat_emissive.xyz) : u.mat_emissive.xyz) * u.mat_pbr.w;\n"
     "        if ((pbr_flags & 4) != 0) {\n"
     "            em *= em_tex.sample(s_em, in.uv).xyz;\n"
     "        }\n"
@@ -694,7 +708,8 @@ static const char *const kFletchMetalShaderSource =
     "        float metal = clamp(u.mat_pbr.x, 0.0f, 1.0f);\n"
     "        float smooth = clamp(1.0f - u.mat_pbr.y, 0.0f, 1.0f);\n"
     "        float spec_w = (0.25f + 0.75f * metal) * smooth;\n"
-    "        lit += (in.base_rgb * hemi * 0.5f + env_s * spec_w) * env.sky_horizon.w;\n"
+    "        float3 v_base_ibl = hdr_on ? fletch_srgb_to_linear3(in.base_rgb) : in.base_rgb;\n"
+    "        lit += (v_base_ibl * hemi * 0.5f + env_s * spec_w) * env.sky_horizon.w;\n"
     "    }\n"
     "    float4 out_col = tex.sample(s, in.uv) * float4(clamp(lit, 0.0f, max_rgb), in.alpha);\n"
     "    if (out_col.a <= 0.0f) discard_fragment();\n"
@@ -886,12 +901,12 @@ typedef struct FletchShaderSlot {
 } FletchShaderSlot;
 
 typedef struct FletchShader3DSlot {
-    __strong id<MTLRenderPipelineState> pso[3][4];
-    __strong id<MTLRenderPipelineState> psoInst[3][4];
-    __strong id<MTLRenderPipelineState> psoMsaa[4];
-    __strong id<MTLRenderPipelineState> psoInstMsaa[4];
-    __strong id<MTLRenderPipelineState> psoMsaaHdr[4];
-    __strong id<MTLRenderPipelineState> psoInstMsaaHdr[4];
+    __strong id<MTLRenderPipelineState> pso[3][5];
+    __strong id<MTLRenderPipelineState> psoInst[3][5];
+    __strong id<MTLRenderPipelineState> psoMsaa[5];
+    __strong id<MTLRenderPipelineState> psoInstMsaa[5];
+    __strong id<MTLRenderPipelineState> psoMsaaHdr[5];
+    __strong id<MTLRenderPipelineState> psoInstMsaaHdr[5];
     __strong id<MTLRenderPipelineState> psoShadow;
     __strong id<MTLRenderPipelineState> psoShadowInst;
     uint32_t gen;
@@ -922,14 +937,14 @@ static void fletch_epoch_advance(FletchEpoch *ep, uint64_t seq) {
     id<MTLDevice> device; \
     id<MTLCommandQueue> queue; \
     id<MTLRenderPipelineState> pipeline2d[3][4]; \
-    id<MTLRenderPipelineState> pipeline3d[3][4]; \
-    id<MTLRenderPipelineState> pipeline3dInst[3][4]; \
+    id<MTLRenderPipelineState> pipeline3d[3][5]; \
+    id<MTLRenderPipelineState> pipeline3dInst[3][5]; \
     id<MTLRenderPipelineState> pipeline2dMsaa[4]; \
-    id<MTLRenderPipelineState> pipeline3dMsaa[4]; \
-    id<MTLRenderPipelineState> pipeline3dInstMsaa[4]; \
+    id<MTLRenderPipelineState> pipeline3dMsaa[5]; \
+    id<MTLRenderPipelineState> pipeline3dInstMsaa[5]; \
     id<MTLRenderPipelineState> pipeline2dMsaaHdr[4]; \
-    id<MTLRenderPipelineState> pipeline3dMsaaHdr[4]; \
-    id<MTLRenderPipelineState> pipeline3dInstMsaaHdr[4]; \
+    id<MTLRenderPipelineState> pipeline3dMsaaHdr[5]; \
+    id<MTLRenderPipelineState> pipeline3dInstMsaaHdr[5]; \
     id<MTLRenderPipelineState> pipelineShadow; \
     id<MTLRenderPipelineState> pipelineShadowInst; \
     id<MTLRenderPipelineState> pipelineSkybox[3]; \
@@ -1111,16 +1126,18 @@ static BOOL init_metal_common(FLETCH_MTL_CTX *ctx, MTLPixelFormat colorFormat) {
 
     MTLPixelFormat fmts[3] = { colorFormat, MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA16Float };
     for (int f = 0; f < 3; f++) {
-        for (uint32_t b = 0u; b < 4u; b++) {
-            MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
-            desc.vertexFunction = vs;
-            desc.fragmentFunction = fs;
-            desc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-            MTLRenderPipelineColorAttachmentDescriptor *att = desc.colorAttachments[0];
-            att.pixelFormat = fmts[f];
-            configure_blend(att, b);
-            ctx->pipeline2d[f][b] = [dev newRenderPipelineStateWithDescriptor:desc error:&err];
-            if (ctx->pipeline2d[f][b] == nil) return NO;
+        for (uint32_t b = 0u; b < 5u; b++) {
+            if (b < 4u) {
+                MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
+                desc.vertexFunction = vs;
+                desc.fragmentFunction = fs;
+                desc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+                MTLRenderPipelineColorAttachmentDescriptor *att = desc.colorAttachments[0];
+                att.pixelFormat = fmts[f];
+                configure_blend(att, b);
+                ctx->pipeline2d[f][b] = [dev newRenderPipelineStateWithDescriptor:desc error:&err];
+                if (ctx->pipeline2d[f][b] == nil) return NO;
+            }
 
             MTLRenderPipelineDescriptor *desc3d = [[MTLRenderPipelineDescriptor alloc] init];
             desc3d.vertexFunction = vs3d;
@@ -1152,17 +1169,19 @@ static BOOL init_metal_common(FLETCH_MTL_CTX *ctx, MTLPixelFormat colorFormat) {
     }
 
     if ([dev supportsTextureSampleCount:4]) {
-        for (uint32_t b = 0u; b < 4u; b++) {
-            MTLRenderPipelineDescriptor *d2 = [[MTLRenderPipelineDescriptor alloc] init];
-            d2.rasterSampleCount = 4;
-            d2.vertexFunction = vs;
-            d2.fragmentFunction = fs;
-            d2.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-            d2.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
-            configure_blend(d2.colorAttachments[0], b);
-            ctx->pipeline2dMsaa[b] = [dev newRenderPipelineStateWithDescriptor:d2 error:&err];
-            d2.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
-            ctx->pipeline2dMsaaHdr[b] = [dev newRenderPipelineStateWithDescriptor:d2 error:&err];
+        for (uint32_t b = 0u; b < 5u; b++) {
+            if (b < 4u) {
+                MTLRenderPipelineDescriptor *d2 = [[MTLRenderPipelineDescriptor alloc] init];
+                d2.rasterSampleCount = 4;
+                d2.vertexFunction = vs;
+                d2.fragmentFunction = fs;
+                d2.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+                d2.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+                configure_blend(d2.colorAttachments[0], b);
+                ctx->pipeline2dMsaa[b] = [dev newRenderPipelineStateWithDescriptor:d2 error:&err];
+                d2.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+                ctx->pipeline2dMsaaHdr[b] = [dev newRenderPipelineStateWithDescriptor:d2 error:&err];
+            }
 
             MTLRenderPipelineDescriptor *d3 = [[MTLRenderPipelineDescriptor alloc] init];
             d3.rasterSampleCount = 4;
@@ -1324,6 +1343,7 @@ static BOOL init_metal_common(FLETCH_MTL_CTX *ctx, MTLPixelFormat colorFormat) {
     ctx->depthTest3d = 0u;
     ctx->depthWrite3d = 1u;
     ctx->cullMode3d = 0u;
+    ctx->blendMode3d = 0u;
     ctx->scissorEnabled = NO;
     ctx->rtDepth = 0;
     ctx->texCap = FLETCH_TEX_INIT_CAP;
@@ -2822,12 +2842,13 @@ void FLETCH_MTL_FN(set_blend_mode)(uint64_t handle, uint32_t mode) {
     ctx->blendMode = mode & 3u;
 }
 
-void FLETCH_MTL_FN(set_render_state_3d)(uint64_t handle, uint32_t depth_test, uint32_t depth_write, uint32_t cull_mode) {
+void FLETCH_MTL_FN(set_render_state_3d)(uint64_t handle, uint32_t depth_test, uint32_t depth_write, uint32_t cull_mode, uint32_t blend_mode) {
     if (handle == 0u) return;
     FLETCH_MTL_CTX *ctx = (__bridge FLETCH_MTL_CTX *)(void *)(uintptr_t)handle;
     ctx->depthTest3d = (depth_test <= 2u) ? depth_test : 0u;
     ctx->depthWrite3d = (depth_write != 0u) ? 1u : 0u;
     ctx->cullMode3d = (cull_mode <= 2u) ? cull_mode : 0u;
+    ctx->blendMode3d = (blend_mode <= 3u) ? blend_mode : 0u;
 }
 
 void FLETCH_MTL_FN(set_scissor)(uint64_t handle, int32_t enabled, int32_t x, int32_t y, int32_t w, int32_t h) {
@@ -3645,10 +3666,10 @@ uint64_t FLETCH_MTL_FN(shader3d_create)(uint64_t handle, const uint8_t *msl_src,
         }
         MTLPixelFormat mainFmt = ctx->offscreen ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatBGRA8Unorm;
         MTLPixelFormat fmts[3] = { mainFmt, MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA16Float };
-        id<MTLRenderPipelineState> psos[3][4];
-        id<MTLRenderPipelineState> psoInsts[3][4];
+        id<MTLRenderPipelineState> psos[3][5];
+        id<MTLRenderPipelineState> psoInsts[3][5];
         for (int f = 0; f < 3; f++) {
-            for (uint32_t b = 0u; b < 4u; b++) {
+            for (uint32_t b = 0u; b < 5u; b++) {
                 MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
                 d.vertexFunction = vs; d.fragmentFunction = fs;
                 d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
@@ -3661,12 +3682,12 @@ uint64_t FLETCH_MTL_FN(shader3d_create)(uint64_t handle, const uint8_t *msl_src,
                 if (psoInsts[f][b] == nil) return 0u;
             }
         }
-        id<MTLRenderPipelineState> pm[4] = { nil, nil, nil, nil };
-        id<MTLRenderPipelineState> pim[4] = { nil, nil, nil, nil };
-        id<MTLRenderPipelineState> pmh[4] = { nil, nil, nil, nil };
-        id<MTLRenderPipelineState> pimh[4] = { nil, nil, nil, nil };
+        id<MTLRenderPipelineState> pm[5] = { nil, nil, nil, nil, nil };
+        id<MTLRenderPipelineState> pim[5] = { nil, nil, nil, nil, nil };
+        id<MTLRenderPipelineState> pmh[5] = { nil, nil, nil, nil, nil };
+        id<MTLRenderPipelineState> pimh[5] = { nil, nil, nil, nil, nil };
         if ([ctx->device supportsTextureSampleCount:4]) {
-            for (uint32_t b = 0u; b < 4u; b++) {
+            for (uint32_t b = 0u; b < 5u; b++) {
                 MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
                 d.vertexFunction = vs; d.fragmentFunction = fs; d.rasterSampleCount = 4u;
                 d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
@@ -3693,11 +3714,11 @@ uint64_t FLETCH_MTL_FN(shader3d_create)(uint64_t handle, const uint8_t *msl_src,
                 if (next == NULL) return 0u;
                 for (size_t i = 0; i < ctx->shader3dLen; i++) {
                     next[i] = ctx->shader3dSlots[i];
-                    for (int f = 0; f < 3; f++) for (int b = 0; b < 4; b++) {
+                    for (int f = 0; f < 3; f++) for (int b = 0; b < 5; b++) {
                         ctx->shader3dSlots[i].pso[f][b] = nil;
                         ctx->shader3dSlots[i].psoInst[f][b] = nil;
                     }
-                    for (int b = 0; b < 4; b++) {
+                    for (int b = 0; b < 5; b++) {
                         ctx->shader3dSlots[i].psoMsaa[b] = nil;
                         ctx->shader3dSlots[i].psoInstMsaa[b] = nil;
                         ctx->shader3dSlots[i].psoMsaaHdr[b] = nil;
@@ -3713,11 +3734,11 @@ uint64_t FLETCH_MTL_FN(shader3d_create)(uint64_t handle, const uint8_t *msl_src,
             slot = (uint32_t)ctx->shader3dLen++;
             gen = 1u;
         }
-        for (int f = 0; f < 3; f++) for (int b = 0; b < 4; b++) {
+        for (int f = 0; f < 3; f++) for (int b = 0; b < 5; b++) {
             ctx->shader3dSlots[slot].pso[f][b] = psos[f][b];
             ctx->shader3dSlots[slot].psoInst[f][b] = psoInsts[f][b];
         }
-        for (int b = 0; b < 4; b++) {
+        for (int b = 0; b < 5; b++) {
             ctx->shader3dSlots[slot].psoMsaa[b] = pm[b];
             ctx->shader3dSlots[slot].psoInstMsaa[b] = pim[b];
             ctx->shader3dSlots[slot].psoMsaaHdr[b] = pmh[b];
@@ -3740,8 +3761,8 @@ int32_t FLETCH_MTL_FN(shader3d_destroy)(uint64_t handle, uint32_t slot, uint32_t
         FletchShader3DSlot *cs = &ctx->shader3dSlots[slot];
         if (!cs->alive || cs->gen != gen) return 0;
         sync_gpu_before_tex_mutate(ctx);
-        for (int f = 0; f < 3; f++) for (int b = 0; b < 4; b++) { cs->pso[f][b] = nil; cs->psoInst[f][b] = nil; }
-        for (int b = 0; b < 4; b++) { cs->psoMsaa[b] = nil; cs->psoInstMsaa[b] = nil; cs->psoMsaaHdr[b] = nil; cs->psoInstMsaaHdr[b] = nil; }
+        for (int f = 0; f < 3; f++) for (int b = 0; b < 5; b++) { cs->pso[f][b] = nil; cs->psoInst[f][b] = nil; }
+        for (int b = 0; b < 5; b++) { cs->psoMsaa[b] = nil; cs->psoInstMsaa[b] = nil; cs->psoMsaaHdr[b] = nil; cs->psoInstMsaaHdr[b] = nil; }
         cs->psoShadow = nil;
         cs->psoShadowInst = nil;
         cs->alive = 0u;
@@ -4141,7 +4162,7 @@ static int32_t submit_batch_3d_impl(
         MTLViewport fullVp = { 0.0, 0.0, (double)target.width, (double)target.height, 0.0, 1.0 };
         [enc setViewport:fullVp];
         uint32_t fi = active_format_index(ctx);
-        uint32_t bi = ctx->blendMode & 3u;
+        uint32_t bi = (ctx->blendMode3d == 1u) ? 0u : (ctx->blendMode3d == 2u) ? 1u : (ctx->blendMode3d == 3u) ? 4u : (ctx->blendMode & 3u);
         uint32_t msaa = active_msaa_samples(ctx);
         BOOL useHdr = active_is_hdr(ctx);
         if (ctx->customShader3dActive && (size_t)ctx->customShader3dSlot < ctx->shader3dLen &&
@@ -4173,7 +4194,23 @@ static int32_t submit_batch_3d_impl(
                 }
                 [enc setFragmentBytes:&sc length:sizeof(FletchShader3DScene) atIndex:0];
                 [enc setFragmentBytes:ctx->customParams3d length:1024 atIndex:1];
-                [enc setFragmentBytes:&ctx->env3d length:sizeof(FletchEnvShadowUniforms) atIndex:2];
+                id<MTLTexture> cEnvTex = ctx->whiteTex;
+                BOOL cHasEnvTex = NO;
+                if (ctx->envMapGen != 0u && (size_t)ctx->envMapSlot < ctx->texLen &&
+                    !ctx->texSlots[ctx->envMapSlot].is_depth &&
+                    !is_active_rt_tex_slot(ctx, ctx->envMapSlot, ctx->envMapGen)) {
+                    id<MTLSamplerState> unusedEnvSmp = ctx->envSampler;
+                    id<MTLTexture> candEnv = lookup_texture_and_sampler(ctx, ctx->envMapSlot, ctx->envMapGen, &unusedEnvSmp);
+                    if (candEnv != nil && candEnv != ctx->whiteTex) {
+                        cEnvTex = candEnv;
+                        cHasEnvTex = YES;
+                    }
+                }
+                FletchEnvShadowUniforms cEnvCopy = ctx->env3d;
+                if (cHasEnvTex) {
+                    cEnvCopy.sky_zenith[3] = (cEnvCopy.sky_zenith[3] > 0.5f) ? 2.0f : -1.0f;
+                }
+                [enc setFragmentBytes:&cEnvCopy length:sizeof(FletchEnvShadowUniforms) atIndex:2];
                 FletchExt3DUniforms extCopy = ctx->ext3d;
                 extCopy.extra_meta[2] = (float)target.width;
                 extCopy.extra_meta[3] = (float)target.height;
@@ -4198,6 +4235,8 @@ static int32_t submit_batch_3d_impl(
                     }
                 }
                 [enc setFragmentTexture:sdepthTex atIndex:10];
+                [enc setFragmentTexture:cEnvTex atIndex:11];
+                [enc setFragmentSamplerState:ctx->envSampler atIndex:9];
                 for (size_t i = 0; i < cmd_count; i++) {
                     FletchDrawCmd cmd = cmds[i];
                     if (cmd.index_count == 0u || (size_t)cmd.first_index > index_count ||

@@ -848,3 +848,117 @@ test "R3-14 adaptive 16-stream BGM, bus gain ramp, per-bus DSP, gapless linear-i
     }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn biquad_stereo_zero_alloc(
+    mut samples: [f32],
+    frames: u64,
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+) -> (f32, f32, f32, f32) {
+    audio_apply_biquad_stereo(mut samples, frames, b0, b1, b2, a1, a2, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+}
+
+test "M93 AudioEffect LowPassQ and HighShelf RBJ biquad filtering, clamping, and zero-alloc" {
+    let sr: u32 = 48000u32
+    let sr_f = sr.to_f32()
+    // 1. Standalone kernel zero-alloc + clamping/finite safety.
+    let buf: Vec<f32> = Vec.filled(512u64, 0.0f32)
+    for i in 0..256u64 {
+        let s = std.f32.sin(std.f32.TAU * 1000.0f32 * i.to_f32() / sr_f) * 0.5f32
+        buf[i * 2u64] = s
+        buf[i * 2u64 + 1u64] = s
+    }
+    let coeffs = rbj_lowpass_q_coeffs(1000.0f32, 6.0f32, sr_f)
+    let st = biquad_stereo_zero_alloc(mut buf, 256u64, coeffs.0, coeffs.1, coeffs.2, coeffs.3, coeffs.4)
+    assert std.f32.is_finite(st.0) && std.f32.is_finite(st.1) && std.f32.is_finite(st.2) && std.f32.is_finite(st.3)
+    for i in 0..buf.len() { assert std.f32.is_finite(buf[i]) }
+
+    // 2. LowPassQ attenuates high frequency (6 kHz) and boosts near resonant cutoff (1 kHz with high Q).
+    let clip_hi = SoundClip.sine(sr, 6000.0f32, 0.05f32, 0.35f32)
+    let clip_res = SoundClip.sine(sr, 1000.0f32, 0.05f32, 0.25f32)
+    let m_lp = Mixer.new(sr)
+    let s_hi = m_lp.load_sound(clip_hi.clone())
+    let s_res = m_lp.load_sound(clip_res.clone())
+    let pcm_hi_dry: Vec<f32> = Vec.filled(2048u64, 0.0f32)
+    let _ = m_lp.play(s_hi, 1.0f32, 0.0f32, 1.0f32, true)
+    assert mixer_dsp_zero_alloc(mut m_lp, mut pcm_hi_dry) == 1024u64
+    let p_hi_dry = goertzel_power(pcm_hi_dry, sr_f, 6000.0f32)
+
+    m_lp.set_master_effect(0u32, AudioEffect.LowPassQ { cutoff_hz: 1000.0f32, q: 0.707f32 })
+    let pcm_hi_wet: Vec<f32> = Vec.filled(2048u64, 0.0f32)
+    assert mixer_dsp_zero_alloc(mut m_lp, mut pcm_hi_wet) == 1024u64
+    let p_hi_wet = goertzel_power(pcm_hi_wet, sr_f, 6000.0f32)
+    assert p_hi_wet < p_hi_dry * 0.05f32
+
+    m_lp.stop_all()
+    m_lp.set_master_effect(0u32, AudioEffect.LowPassQ { cutoff_hz: 1000.0f32, q: 8.0f32 })
+    let _ = m_lp.play(s_res, 1.0f32, 0.0f32, 1.0f32, true)
+    let pcm_res_a: Vec<f32> = Vec.filled(2048u64, 0.0f32)
+    let pcm_res_b: Vec<f32> = Vec.filled(2048u64, 0.0f32)
+    assert mixer_dsp_zero_alloc(mut m_lp, mut pcm_res_a) == 1024u64
+    assert mixer_dsp_zero_alloc(mut m_lp, mut pcm_res_b) == 1024u64
+    let p_res_wet = goertzel_power(pcm_res_b, sr_f, 1000.0f32)
+    let m_dry = Mixer.new(sr)
+    let s_res_dry = m_dry.load_sound(clip_res)
+    let _ = m_dry.play(s_res_dry, 1.0f32, 0.0f32, 1.0f32, true)
+    let pcm_res_dry: Vec<f32> = Vec.filled(2048u64, 0.0f32)
+    assert mixer_dsp_zero_alloc(mut m_dry, mut pcm_res_dry) == 1024u64
+    let p_res_dry = goertzel_power(pcm_res_dry, sr_f, 1000.0f32)
+    assert p_res_wet > p_res_dry * 2.0f32
+
+    // 3. HighShelf boosts (+12 dB) and cuts (-12 dB) highs relative to dry signal.
+    let m_hs = Mixer.new(sr)
+    let s_hs = m_hs.load_sound(clip_hi)
+    let _ = m_hs.play(s_hs, 1.0f32, 0.0f32, 1.0f32, true)
+    m_hs.set_master_effect(0u32, AudioEffect.HighShelf { freq_hz: 2000.0f32, gain_db: 12.0f32 })
+    let pcm_boost: Vec<f32> = Vec.filled(2048u64, 0.0f32)
+    assert mixer_dsp_zero_alloc(mut m_hs, mut pcm_boost) == 1024u64
+    assert goertzel_power(pcm_boost, sr_f, 6000.0f32) > p_hi_dry * 4.0f32
+
+    m_hs.set_master_effect(0u32, AudioEffect.HighShelf { freq_hz: 2000.0f32, gain_db: -12.0f32 })
+    let pcm_cut: Vec<f32> = Vec.filled(2048u64, 0.0f32)
+    assert mixer_dsp_zero_alloc(mut m_hs, mut pcm_cut) == 1024u64
+    assert goertzel_power(pcm_cut, sr_f, 6000.0f32) < p_hi_dry * 0.25f32
+
+    // 4. NaN / Inf / extreme params stay finite.
+    let nan = 0.0f32 / 0.0f32
+    let inf = 1.0f32 / 0.0f32
+    m_hs.set_master_effect(0u32, AudioEffect.LowPassQ { cutoff_hz: nan, q: inf })
+    m_hs.set_master_effect(1u32, AudioEffect.HighShelf { freq_hz: -100.0f32, gain_db: 999.0f32 })
+    let pcm_safe: Vec<f32> = Vec.filled(512u64, 0.0f32)
+    assert mixer_dsp_zero_alloc(mut m_hs, mut pcm_safe) == 256u64
+    for i in 0..pcm_safe.len() { assert std.f32.is_finite(pcm_safe[i]) }
+
+    // 5. frame_count > samples.len()/2 clamps safely, L/R remain independent, and tag change resets state.
+    let lr_buf: Vec<f32> = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let lp_c = rbj_lowpass_q_coeffs(1000.0f32, 2.0f32, sr_f)
+    let st_lr = biquad_stereo_zero_alloc(mut lr_buf, 16u64, lp_c.0, lp_c.1, lp_c.2, lp_c.3, lp_c.4)
+    assert lr_buf[0u64] > 0.0f32 && lr_buf[1u64] == 0.0f32 && lr_buf[3u64] == 0.0f32 && lr_buf[5u64] == 0.0f32 && lr_buf[7u64] == 0.0f32
+    assert st_lr.2 == 0.0f32 && st_lr.3 == 0.0f32
+
+    // 6. Low fc / sr preserves DC unity in f64 RBJ math (avoiding f32 b0+b1+b2 cancellation at 192 kHz, 20 Hz).
+    let lp_48 = rbj_lowpass_q_coeffs(20.0f32, 0.7071f32, 48000.0f32)
+    let lp_48_dc = (lp_48.0 + lp_48.1 + lp_48.2) / (1.0f32 + lp_48.3 + lp_48.4)
+    assert lp_48_dc > 0.97f32 && lp_48_dc < 1.03f32
+    let hs_48 = rbj_highshelf_coeffs(20.0f32, 24.0f32, 48000.0f32)
+    let hs_48_dc = (hs_48.0 + hs_48.1 + hs_48.2) / (1.0f32 + hs_48.3 + hs_48.4)
+    assert hs_48_dc > 0.97f32 && hs_48_dc < 1.03f32
+    let lp_192 = rbj_lowpass_q_coeffs(200.0f32, 0.7071f32, 192000.0f32)
+    let lp_192_dc = (lp_192.0 + lp_192.1 + lp_192.2) / (1.0f32 + lp_192.3 + lp_192.4)
+    assert lp_192_dc > 0.99f32 && lp_192_dc < 1.01f32
+    let hs_192 = rbj_highshelf_coeffs(200.0f32, 24.0f32, 192000.0f32)
+    let hs_192_dc = (hs_192.0 + hs_192.1 + hs_192.2) / (1.0f32 + hs_192.3 + hs_192.4)
+    assert hs_192_dc > 0.99f32 && hs_192_dc < 1.01f32
+    let hs_ext = rbj_highshelf_coeffs(20.0f32, 24.0f32, 192000.0f32)
+    let hs_ext_dc = (hs_ext.0 + hs_ext.1 + hs_ext.2) / (1.0f32 + hs_ext.3 + hs_ext.4)
+    assert std.f32.is_finite(hs_ext_dc) && hs_ext_dc > 0.85f32 && hs_ext_dc < 1.20f32
+
+    // Switching slot effect type resets DF2T state cleanly.
+    m_hs.set_master_effect(0u32, AudioEffect.HighShelf { freq_hz: 2000.0f32, gain_db: 6.0f32 })
+    assert mixer_dsp_zero_alloc(mut m_hs, mut pcm_safe) == 256u64
+    for i in 0..pcm_safe.len() { assert std.f32.is_finite(pcm_safe[i]) }
+}
+

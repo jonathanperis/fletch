@@ -17,7 +17,8 @@ pub struct AndroidContext {
     pub active_shader_3d: fletch_core.Shader3DId = fletch_core.Shader3DId.NONE
     pub active_shader_3d_time: f32 = 0.0f32
     pub render_state_3d: fletch_core.RenderState3D = fletch_core.RenderState3D.default()
-    pub postfx_cache: [fletch_core.ShaderId; 15]
+    pub render_state_3d_active: bool = false
+    pub postfx_cache: [fletch_core.ShaderId; 16]
     pub shadow_cfg: fletch_3d.ShadowConfig
     pub csm_cfg: fletch_3d.CsmShadowConfig
     pub shadow_active: bool = false
@@ -62,7 +63,7 @@ priv fn build_linux_context(handle: u64, offscreen: bool, width: u32, height: u3
         shaders_3d: fletch_3d.Shader3DSlotMap.new(),
         active_shader_3d: fletch_core.Shader3DId.NONE,
         active_shader_3d_time: 0.0f32,
-        postfx_cache: [fletch_core.ShaderId.NONE; 15],
+        postfx_cache: [fletch_core.ShaderId.NONE; 16],
         shadow_cfg: fletch_3d.ShadowConfig.default(),
         csm_cfg: fletch_3d.CsmShadowConfig.default(),
         shadow_active: false,
@@ -431,6 +432,7 @@ pub fn AndroidContext.draw_skybox_3d(mut ctx: AndroidContext, sky: fletch_3d.Sky
     if !sky.sky_shader.is_none() && ctx.shaders_3d.is_valid(sky.sky_shader) {
         if ctx.shadow_active { return }
         let saved_rs = ctx.render_state_3d
+        let saved_rs_active = ctx.render_state_3d_active
         let saved_sh = ctx.active_shader_3d
         let saved_t = ctx.active_shader_3d_time
         let saved_bm = ctx.blend_mode
@@ -440,7 +442,7 @@ pub fn AndroidContext.draw_skybox_3d(mut ctx: AndroidContext, sky: fletch_3d.Sky
         let xf = math.Mat4.from_scale_rotation_translation(math.Vec3.new(s, s, s), math.Quat.IDENTITY, cam.position)
         let insts: [fletch_3d.Instance3D; 1] = [fletch_3d.Instance3D.from_transform(xf, fletch_core.WHITE)]
         AndroidSys.set_blend_mode(ctx.handle, 0u32)
-        ctx.begin_render_state_3d(fletch_core.RenderState3D { depth_test: .LessEqual, depth_write: false, cull_mode: .None })
+        ctx.begin_render_state_3d(fletch_core.RenderState3D { depth_test: .LessEqual, depth_write: false, cull_mode: .None, blend_mode: .Alpha })
         ctx.active_shader_3d = sky.sky_shader
         ctx.active_shader_3d_time = sky.time_sec
         ctx.draw_mesh_instanced_3d(dome, insts, fletch_core.TextureId.NONE)
@@ -449,7 +451,7 @@ pub fn AndroidContext.draw_skybox_3d(mut ctx: AndroidContext, sky: fletch_3d.Sky
         ctx.active_shader_3d_time = saved_t
         if saved_sh.is_none() { AndroidSys.clear_custom_shader_3d(ctx.handle) }
         AndroidSys.set_blend_mode(ctx.handle, blend_mode_code(saved_bm))
-        ctx.begin_render_state_3d(saved_rs)
+        if saved_rs_active { ctx.begin_render_state_3d(saved_rs) } else { ctx.end_render_state_3d() }
         return
     }
     let sz = ctx.active_size()
@@ -631,16 +633,18 @@ pub fn AndroidContext.update_mesh_gpu(mut ctx: AndroidContext, id: fletch_core.G
 pub fn AndroidContext.begin_render_state_3d(mut ctx: AndroidContext, rs: fletch_core.RenderState3D) needs { AndroidSys } {
     ctx.flush_3d()
     ctx.render_state_3d = rs
+    ctx.render_state_3d_active = true
     if ctx.handle != 0u64 {
-        AndroidSys.set_render_state_3d(ctx.handle, rs.depth_test.code(), if rs.depth_write { 1u32 } else { 0u32 }, rs.cull_mode.code())
+        AndroidSys.set_render_state_3d(ctx.handle, rs.depth_test.code(), if rs.depth_write { 1u32 } else { 0u32 }, rs.cull_mode.code(), rs.blend_mode.code())
     }
 }
 
 pub fn AndroidContext.end_render_state_3d(mut ctx: AndroidContext) needs { AndroidSys } {
     ctx.flush_3d()
     ctx.render_state_3d = fletch_core.RenderState3D.default()
+    ctx.render_state_3d_active = false
     if ctx.handle != 0u64 {
-        AndroidSys.set_render_state_3d(ctx.handle, 0u32, 1u32, 0u32)
+        AndroidSys.set_render_state_3d(ctx.handle, 0u32, 1u32, 0u32, 0u32)
     }
 }
 
@@ -1623,13 +1627,14 @@ pub layer fletch_android.Offscreen(width: u32, height: u32): fletch_2d.Draw, fle
             ctx.flush_3d()
             ctx.active_shader_3d = fletch_core.Shader3DId.NONE
             ctx.render_state_3d = fletch_core.RenderState3D.default()
+            ctx.render_state_3d_active = false
             ctx.batch3d.set_material_maps(fletch_3d.PbrMaterialMaps.default())
             ctx.batch3d.set_material_ext(fletch_3d.Material3DExt.default())
             ctx.batch3d.set_material(fletch_3d.Material3D.default())
             if ctx.handle != 0u64 {
                 AndroidSys.clear_custom_shader_3d(ctx.handle)
                 AndroidSys.set_material_maps(ctx.handle, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
-                AndroidSys.set_render_state_3d(ctx.handle, 0u32, 1u32, 0u32)
+                AndroidSys.set_render_state_3d(ctx.handle, 0u32, 1u32, 0u32, 0u32)
                 if ctx.vk_active { ctx.sync_ext_3d() }
             }
             ctx.batch3d.end_camera()
@@ -2011,13 +2016,14 @@ pub layer fletch_android.App(title: str, width: u32, height: u32): fletch_2d.Dra
             ctx.flush_3d()
             ctx.active_shader_3d = fletch_core.Shader3DId.NONE
             ctx.render_state_3d = fletch_core.RenderState3D.default()
+            ctx.render_state_3d_active = false
             ctx.batch3d.set_material_maps(fletch_3d.PbrMaterialMaps.default())
             ctx.batch3d.set_material_ext(fletch_3d.Material3DExt.default())
             ctx.batch3d.set_material(fletch_3d.Material3D.default())
             if ctx.handle != 0u64 {
                 AndroidSys.clear_custom_shader_3d(ctx.handle)
                 AndroidSys.set_material_maps(ctx.handle, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
-                AndroidSys.set_render_state_3d(ctx.handle, 0u32, 1u32, 0u32)
+                AndroidSys.set_render_state_3d(ctx.handle, 0u32, 1u32, 0u32, 0u32)
                 if ctx.vk_active { ctx.sync_ext_3d() }
             }
             ctx.batch3d.end_camera()

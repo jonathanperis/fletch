@@ -473,7 +473,7 @@ uint64_t fletch_ios_tex_create_srgb(
     size_t len
 );
 void fletch_ios_tex_set_anisotropy(uint64_t handle, uint32_t slot, uint32_t gen, uint32_t max_anisotropy);
-void fletch_ios_set_render_state_3d(uint64_t handle, uint32_t depth_test, uint32_t depth_write, uint32_t cull_mode);
+void fletch_ios_set_render_state_3d(uint64_t handle, uint32_t depth_test, uint32_t depth_write, uint32_t cull_mode, uint32_t blend_mode);
 int32_t fletch_ios_mesh_update(
     uint64_t handle,
     uint32_t slot,

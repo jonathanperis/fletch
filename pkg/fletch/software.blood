@@ -79,6 +79,7 @@ pub struct SoftwareRenderer {
     pub env_map_tex: fletch_core.TextureId = fletch_core.TextureId.NONE
     pub blend_mode: fletch_core.BlendMode = .Alpha
     pub render_state_3d: fletch_core.RenderState3D = fletch_core.RenderState3D.default()
+    pub render_state_3d_active: bool = false
     pub scissor: Option<fletch_core.Rect> = .None
     pub draw_calls: u64
     pub total_vertices: u64
@@ -185,6 +186,7 @@ pub fn SoftwareRenderer.end_mode_3d(mut r: SoftwareRenderer) {
     r.batch3d.set_material_ext(fletch_3d.Material3DExt.default())
     r.batch3d.set_material(fletch_3d.Material3D.default())
     r.render_state_3d = fletch_core.RenderState3D.default()
+    r.render_state_3d_active = false
     r.batch3d.end_camera()
 }
 
@@ -338,6 +340,7 @@ pub fn SoftwareRenderer.draw_skybox_3d(mut r: SoftwareRenderer, sky: fletch_3d.S
     let .Some(cam) = r.batch3d.camera else { return }
     if !sky.sky_shader.is_none() && r.shaders_3d.is_valid(sky.sky_shader) {
         let saved_rs = r.render_state_3d
+        let saved_rs_active = r.render_state_3d_active
         let saved_sh = r.active_shader_3d
         let saved_t = r.active_shader_3d_time
         let saved_bm = r.blend_mode
@@ -346,12 +349,14 @@ pub fn SoftwareRenderer.draw_skybox_3d(mut r: SoftwareRenderer, sky: fletch_3d.S
         let dome = fletch_3d.gen_sky_dome_mesh(16u32, 32u32)
         let xf = math.Mat4.from_scale_rotation_translation(math.Vec3.new(s, s, s), math.Quat.IDENTITY, cam.position)
         r.blend_mode = .Alpha
-        r.render_state_3d = fletch_core.RenderState3D { depth_test: .LessEqual, depth_write: false, cull_mode: .None }
+        r.render_state_3d = fletch_core.RenderState3D { depth_test: .LessEqual, depth_write: false, cull_mode: .None, blend_mode: .Alpha }
+        r.render_state_3d_active = true
         r.active_shader_3d = sky.sky_shader
         r.active_shader_3d_time = sky.time_sec
         r.render_custom_mesh_3d(dome.vertices, dome.tangents, dome.indices, xf, 0u32, fletch_core.TextureId.NONE, fletch_core.WHITE)
         r.blend_mode = saved_bm
         r.render_state_3d = saved_rs
+        r.render_state_3d_active = saved_rs_active
         r.active_shader_3d = saved_sh
         r.active_shader_3d_time = saved_t
         return
@@ -426,11 +431,13 @@ priv fn SoftwareRenderer.render_custom_mesh_3d(
                     .Some(mfb) => {
                         mfb.blend = r.blend_mode
                         mfb.render_state_3d = r.render_state_3d
+                        mfb.render_state_3d_active = r.render_state_3d_active
                         mfb.scissor = match r.scissor {
                             .Some(sc) => .Some(fletch_core.Rect { x: sc.x * 2, y: sc.y * 2, w: sc.w * 2, h: sc.h * 2 }),
                             .None => .None,
                         }
-                        fletch_3d.rasterize_mesh_3d_custom_tang(mut mfb, cam, verts, tangents, indices, model, instance_id, texture, tint, r.batch3d.light_rig, r.batch3d.fog, r.batch3d.material_ext, r.batch3d.extra_lights, r.shaders_3d, r.active_shader_3d, r.active_shader_3d_time, r.textures, r.shadow_map, r.shadow_w, r.shadow_h, r.shadow_cfg, r.csm_cfg, r.skybox, r.has_ibl)
+                        let safe_env = if r.render_targets.slots[rt_i].texture.id == r.env_map_tex.id && r.render_targets.slots[rt_i].texture.gen == r.env_map_tex.gen { fletch_core.TextureId.NONE } else { r.env_map_tex }
+                        fletch_3d.rasterize_mesh_3d_custom_tang_env(mut mfb, cam, verts, tangents, indices, model, instance_id, texture, tint, r.batch3d.light_rig, r.batch3d.fog, r.batch3d.material_ext, r.batch3d.extra_lights, r.shaders_3d, r.active_shader_3d, r.active_shader_3d_time, r.textures, r.shadow_map, r.shadow_w, r.shadow_h, r.shadow_cfg, r.csm_cfg, r.skybox, r.has_ibl, safe_env)
                         r.render_targets.slots[rt_i].msaa_fb = .Some(move mfb)
                     }
                     .None => {}
@@ -441,8 +448,10 @@ priv fn SoftwareRenderer.render_custom_mesh_3d(
                     .Some(rfb) => {
                         rfb.blend = r.blend_mode
                         rfb.render_state_3d = r.render_state_3d
+                        rfb.render_state_3d_active = r.render_state_3d_active
                         rfb.scissor = r.scissor
-                        fletch_3d.rasterize_mesh_3d_custom_tang(mut rfb, cam, verts, tangents, indices, model, instance_id, texture, tint, r.batch3d.light_rig, r.batch3d.fog, r.batch3d.material_ext, r.batch3d.extra_lights, r.shaders_3d, r.active_shader_3d, r.active_shader_3d_time, r.textures, r.shadow_map, r.shadow_w, r.shadow_h, r.shadow_cfg, r.csm_cfg, r.skybox, r.has_ibl)
+                        let safe_env = if r.render_targets.slots[rt_i].texture.id == r.env_map_tex.id && r.render_targets.slots[rt_i].texture.gen == r.env_map_tex.gen { fletch_core.TextureId.NONE } else { r.env_map_tex }
+                        fletch_3d.rasterize_mesh_3d_custom_tang_env(mut rfb, cam, verts, tangents, indices, model, instance_id, texture, tint, r.batch3d.light_rig, r.batch3d.fog, r.batch3d.material_ext, r.batch3d.extra_lights, r.shaders_3d, r.active_shader_3d, r.active_shader_3d_time, r.textures, r.shadow_map, r.shadow_w, r.shadow_h, r.shadow_cfg, r.csm_cfg, r.skybox, r.has_ibl, safe_env)
                         r.render_targets.slots[rt_i].fb = .Some(move rfb)
                     }
                     .None => {}
@@ -453,8 +462,9 @@ priv fn SoftwareRenderer.render_custom_mesh_3d(
     }
     r.fb.blend = r.blend_mode
     r.fb.render_state_3d = r.render_state_3d
+    r.fb.render_state_3d_active = r.render_state_3d_active
     r.fb.scissor = r.scissor
-    fletch_3d.rasterize_mesh_3d_custom_tang(mut r.fb, cam, verts, tangents, indices, model, instance_id, texture, tint, r.batch3d.light_rig, r.batch3d.fog, r.batch3d.material_ext, r.batch3d.extra_lights, r.shaders_3d, r.active_shader_3d, r.active_shader_3d_time, r.textures, r.shadow_map, r.shadow_w, r.shadow_h, r.shadow_cfg, r.csm_cfg, r.skybox, r.has_ibl)
+    fletch_3d.rasterize_mesh_3d_custom_tang_env(mut r.fb, cam, verts, tangents, indices, model, instance_id, texture, tint, r.batch3d.light_rig, r.batch3d.fog, r.batch3d.material_ext, r.batch3d.extra_lights, r.shaders_3d, r.active_shader_3d, r.active_shader_3d_time, r.textures, r.shadow_map, r.shadow_w, r.shadow_h, r.shadow_cfg, r.csm_cfg, r.skybox, r.has_ibl, r.env_map_tex)
 }
 
 pub fn SoftwareRenderer.draw_mesh_instanced_3d(
@@ -495,16 +505,18 @@ pub fn SoftwareRenderer.update_mesh_gpu(mut r: SoftwareRenderer, id: fletch_core
 }
 
 pub fn SoftwareRenderer.begin_render_state_3d(mut r: SoftwareRenderer, state: fletch_core.RenderState3D) {
-    if r.render_state_3d == state { return }
+    if r.render_state_3d_active && r.render_state_3d == state { return }
     r.flush_3d()
     r.render_state_3d = state
+    r.render_state_3d_active = true
 }
 
 pub fn SoftwareRenderer.end_render_state_3d(mut r: SoftwareRenderer) {
     let def = fletch_core.RenderState3D.default()
-    if r.render_state_3d == def { return }
+    if !r.render_state_3d_active && r.render_state_3d == def { return }
     r.flush_3d()
     r.render_state_3d = def
+    r.render_state_3d_active = false
 }
 
 pub fn SoftwareRenderer.unload_mesh_gpu(mut r: SoftwareRenderer, id: fletch_core.GpuMeshId) -> bool {
@@ -653,12 +665,14 @@ pub fn SoftwareRenderer.flush_3d(mut r: SoftwareRenderer) {
                     .Some(mfb) => {
                         mfb.blend = r.blend_mode
                         mfb.render_state_3d = r.render_state_3d
+                        mfb.render_state_3d_active = r.render_state_3d_active
                         mfb.scissor = match r.scissor {
                             .Some(sc) => .Some(fletch_core.Rect { x: sc.x * 2, y: sc.y * 2, w: sc.w * 2, h: sc.h * 2 }),
                             .None => .None,
                         }
                         if use_custom {
-                            fletch_3d.rasterize_batch_3d_custom(mut mfb, r.batch3d, r.shaders_3d, r.active_shader_3d, r.active_shader_3d_time, r.textures, r.shadow_map, r.shadow_w, r.shadow_h, r.shadow_cfg, r.csm_cfg, r.skybox, r.has_ibl)
+                            let safe_env = if r.render_targets.slots[rt_i].texture.id == r.env_map_tex.id && r.render_targets.slots[rt_i].texture.gen == r.env_map_tex.gen { fletch_core.TextureId.NONE } else { r.env_map_tex }
+                            fletch_3d.rasterize_batch_3d_custom_env(mut mfb, r.batch3d, r.shaders_3d, r.active_shader_3d, r.active_shader_3d_time, r.textures, r.shadow_map, r.shadow_w, r.shadow_h, r.shadow_cfg, r.csm_cfg, r.skybox, r.has_ibl, safe_env)
                         } else if use_env {
                             let safe_env = if r.render_targets.slots[rt_i].texture.id == r.env_map_tex.id && r.render_targets.slots[rt_i].texture.gen == r.env_map_tex.gen { fletch_core.TextureId.NONE } else { r.env_map_tex }
                             fletch_3d.rasterize_batch_3d_env_ext_map(mut mfb, r.batch3d, r.textures, r.shadow_map, r.shadow_w, r.shadow_h, r.shadow_cfg, r.csm_cfg, r.skybox, r.has_ibl, safe_env)
@@ -675,9 +689,11 @@ pub fn SoftwareRenderer.flush_3d(mut r: SoftwareRenderer) {
                     .Some(rfb) => {
                         rfb.blend = r.blend_mode
                         rfb.render_state_3d = r.render_state_3d
+                        rfb.render_state_3d_active = r.render_state_3d_active
                         rfb.scissor = r.scissor
                         if use_custom {
-                            fletch_3d.rasterize_batch_3d_custom(mut rfb, r.batch3d, r.shaders_3d, r.active_shader_3d, r.active_shader_3d_time, r.textures, r.shadow_map, r.shadow_w, r.shadow_h, r.shadow_cfg, r.csm_cfg, r.skybox, r.has_ibl)
+                            let safe_env = if r.render_targets.slots[rt_i].texture.id == r.env_map_tex.id && r.render_targets.slots[rt_i].texture.gen == r.env_map_tex.gen { fletch_core.TextureId.NONE } else { r.env_map_tex }
+                            fletch_3d.rasterize_batch_3d_custom_env(mut rfb, r.batch3d, r.shaders_3d, r.active_shader_3d, r.active_shader_3d_time, r.textures, r.shadow_map, r.shadow_w, r.shadow_h, r.shadow_cfg, r.csm_cfg, r.skybox, r.has_ibl, safe_env)
                         } else if use_env {
                             let safe_env = if r.render_targets.slots[rt_i].texture.id == r.env_map_tex.id && r.render_targets.slots[rt_i].texture.gen == r.env_map_tex.gen { fletch_core.TextureId.NONE } else { r.env_map_tex }
                             fletch_3d.rasterize_batch_3d_env_ext_map(mut rfb, r.batch3d, r.textures, r.shadow_map, r.shadow_w, r.shadow_h, r.shadow_cfg, r.csm_cfg, r.skybox, r.has_ibl, safe_env)
@@ -695,9 +711,10 @@ pub fn SoftwareRenderer.flush_3d(mut r: SoftwareRenderer) {
     }
     r.fb.blend = r.blend_mode
     r.fb.render_state_3d = r.render_state_3d
+    r.fb.render_state_3d_active = r.render_state_3d_active
     r.fb.scissor = r.scissor
     if use_custom {
-        fletch_3d.rasterize_batch_3d_custom(mut r.fb, r.batch3d, r.shaders_3d, r.active_shader_3d, r.active_shader_3d_time, r.textures, r.shadow_map, r.shadow_w, r.shadow_h, r.shadow_cfg, r.csm_cfg, r.skybox, r.has_ibl)
+        fletch_3d.rasterize_batch_3d_custom_env(mut r.fb, r.batch3d, r.shaders_3d, r.active_shader_3d, r.active_shader_3d_time, r.textures, r.shadow_map, r.shadow_w, r.shadow_h, r.shadow_cfg, r.csm_cfg, r.skybox, r.has_ibl, r.env_map_tex)
     } else if use_env {
         fletch_3d.rasterize_batch_3d_env_ext_map(mut r.fb, r.batch3d, r.textures, r.shadow_map, r.shadow_w, r.shadow_h, r.shadow_cfg, r.csm_cfg, r.skybox, r.has_ibl, r.env_map_tex)
     } else {
