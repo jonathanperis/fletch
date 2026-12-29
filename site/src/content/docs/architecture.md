@@ -96,6 +96,19 @@ Hot-loop APIs expose reusable scratch buffers and `*_into` variants that perform
 - Borrow large structs with `view T`; mark small value handles `@derive(Copy)`.
 - Checked arithmetic is enabled in `--release`. Use standalone `blood profile <fn> --prove` to verify bounds-check elimination on hot kernels.
 
+## 4-Backend Shared-Core Architecture
+
+Platform packages stay thin by sharing three canonical native/host cores instead of duplicating renderer or ring-buffer code per OS:
+
+| Backend Family | Shared Core | Target Packages | Graphics & Audio Stack |
+|---|---|---|---|
+| **Apple Metal** | `c_shared/fletch_metal_core.inc` + `fletch_metal_core` | `fletch_mac` (Tier 1), `fletch_ios` (Tier 2) | Metal 3 / MSL, CoreAudio / AudioToolbox, SPSC ring |
+| **Vulkan** | `c_shared/fletch_vk_core.inc` + `fletch_vk` | `fletch_linux` (Tier 1), `fletch_android` (Tier 2) | Vulkan 1.2/1.3, PulseAudio/ALSA or AAudio, SPSC ring |
+| **Windows Direct3D** | `pkg/fletch_win/win/fletch_win.c` | `fletch_win` (Tier 1) | Direct3D 11 / HLSL, WASAPI, XInput, SPSC ring |
+| **Web (Wasm32)** | `pkg/fletch_web/web/{bridge,wgsl,webgl2}.mjs` | `fletch_web` (Tier 1) | WebGPU (`wgsl.mjs`), WebGL2 (`webgl2.mjs`), Canvas2D, `AudioWorklet` |
+
+All native OS targets share `c_shared/fletch_spsc_audio.h` (verified `9/9` synced by `scripts/sync_shims.sh --check`).
+
 ## Universal GPU ABI
 
 All six hardware backends consume identical `@repr(C)` layouts checked at compile time with `abi.C`, `abi.Metal`, `abi.Wgsl`, and `abi.Hlsl`:
