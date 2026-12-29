@@ -73,7 +73,7 @@ for pkg in "${pure_pkgs[@]}"; do
 done
 echo "ok: all ${#pure_pkgs[@]} pure packages enforce caps: [], test_caps: [], zero ffi:"
 
-bash -n scripts/sync_shims.sh scripts/build-site-wasm.sh scripts/verify_prove_kernels.sh scripts/check_ci_invariants.sh scripts/install_blood.sh
+bash -n scripts/sync_shims.sh scripts/build-site-wasm.sh scripts/verify_prove_kernels.sh scripts/check_ci_invariants.sh scripts/install_blood.sh scripts/retry.sh
 echo "ok: shell script syntax verified"
 
 if ls docs/ADVERSARIAL-REVIEW-*.md docs/GAP-AUDIT-*.md docs/RAYLIB-PARITY-SPIKE.md >/dev/null 2>&1; then
