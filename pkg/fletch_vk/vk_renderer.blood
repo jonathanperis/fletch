@@ -1862,3 +1862,108 @@ pub fn VkContext.present_frame(mut ctx: VkContext) needs { VkSys } {
         ctx.frame_failed = true
     }
 }
+
+/// Activates a 2D camera transform on the Vulkan backend.
+pub fn VkContext.begin_mode_2d_impl(mut ctx: VkContext, camera: fletch_core.Camera2D) needs { VkSys } {
+    if ctx.handle != 0u64 && !ctx.frame_failed { push_camera_2d(ctx.handle, camera) }
+}
+
+/// Restores screen-space coordinates after a 2D camera scope.
+pub fn VkContext.end_mode_2d_impl(mut ctx: VkContext) needs { VkSys } {
+    if ctx.handle != 0u64 && !ctx.frame_failed { VkSys.clear_camera_2d(ctx.handle) }
+}
+
+/// Appends a textured or colored 2D triangle, latching `frame_failed` on backend error.
+pub fn VkContext.push_triangle_2d_impl(mut ctx: VkContext, v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, texture: fletch_core.TextureId) needs { VkSys } {
+    if ctx.handle != 0u64 && !ctx.frame_failed {
+        if VkSys.push_triangle_2d(ctx.handle, v0, v1, v2, texture.id, texture.gen) == 0 {
+            ctx.frame_failed = true
+        }
+    }
+}
+
+/// Appends a textured or colored 2D quad, latching `frame_failed` on backend error.
+pub fn VkContext.push_quad_2d_impl(mut ctx: VkContext, v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, v3: fletch_2d.Vertex2D, texture: fletch_core.TextureId) needs { VkSys } {
+    if ctx.handle != 0u64 && !ctx.frame_failed {
+        if VkSys.push_quad_2d(ctx.handle, v0, v1, v2, v3, texture.id, texture.gen) == 0 {
+            ctx.frame_failed = true
+        }
+    }
+}
+
+/// Appends an indexed 2D mesh, latching `frame_failed` on backend error.
+pub fn VkContext.push_mesh_2d_impl(mut ctx: VkContext, vertices: [fletch_2d.Vertex2D], indices: [u32], texture: fletch_core.TextureId) needs { VkSys } {
+    if ctx.handle != 0u64 && !ctx.frame_failed {
+        if VkSys.push_mesh_2d(ctx.handle, vertices, indices, texture.id, texture.gen) == 0 {
+            ctx.frame_failed = true
+        }
+    }
+}
+
+/// Flushes pending 2D draws and starts a 3D camera scope.
+pub fn VkContext.begin_mode_3d_impl(mut ctx: VkContext, camera: fletch_3d.Camera3D) needs { VkSys } {
+    ctx.flush()
+    ctx.batch3d.begin_camera(camera)
+}
+
+/// Flushes pending 3D draws and resets shader, material, and render state overrides.
+pub fn VkContext.end_mode_3d_impl(mut ctx: VkContext) needs { VkSys } {
+    ctx.flush_3d()
+    ctx.active_shader_3d = fletch_core.Shader3DId.NONE
+    ctx.render_state_3d = fletch_core.RenderState3D.default()
+    ctx.render_state_3d_active = false
+    ctx.batch3d.set_material_maps(fletch_3d.PbrMaterialMaps.default())
+    ctx.batch3d.set_material_ext(fletch_3d.Material3DExt.default())
+    ctx.batch3d.set_material(fletch_3d.Material3D.default())
+    if ctx.handle != 0u64 {
+        VkSys.clear_custom_shader_3d(ctx.handle)
+        VkSys.set_material_maps(ctx.handle, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+        VkSys.set_render_state_3d(ctx.handle, 0u32, 1u32, 0u32, 0u32)
+        if ctx.vk_active { ctx.sync_ext_3d() }
+    }
+    ctx.batch3d.end_camera()
+}
+
+/// Flushes pending 3D draws and binds updated PBR material texture maps.
+pub fn VkContext.set_material_maps_3d_impl(mut ctx: VkContext, maps: fletch_3d.PbrMaterialMaps) needs { VkSys } {
+    if maps == ctx.batch3d.pbr_maps { return }
+    ctx.flush_3d()
+    ctx.batch3d.set_material_maps(maps)
+    if ctx.vk_active {
+        let live = live_vk_pbr_maps(ctx.handle, vk_is_live(ctx), maps)
+        VkSys.set_material_maps(
+            ctx.handle,
+            live.normal_map.id, live.normal_map.gen,
+            live.metallic_roughness_map.id, live.metallic_roughness_map.gen,
+            live.emissive_map.id, live.emissive_map.gen,
+        )
+        let env = pack_vk_env(ctx.shadow_cfg, ctx.skybox, ctx.has_ibl, live.sanitized_occlusion())
+        VkSys.set_env_3d(ctx.handle, env)
+    }
+}
+
+/// Flushes pending 3D draws and updates extended PBR material parameters.
+pub fn VkContext.set_material_ext_3d_impl(mut ctx: VkContext, ext: fletch_3d.Material3DExt) needs { VkSys } {
+    ctx.flush_3d()
+    ctx.batch3d.set_material_ext(ext)
+    ctx.sync_ext_3d()
+}
+
+/// Flushes pending 3D draws and updates scene fog parameters.
+pub fn VkContext.set_fog_3d_impl(mut ctx: VkContext, fog: fletch_3d.Fog3D) needs { VkSys } {
+    ctx.flush_3d()
+    ctx.batch3d.set_fog(fog)
+    ctx.sync_ext_3d()
+}
+
+/// Flushes pending 3D draws and updates extra dynamic point/spot lights.
+pub fn VkContext.set_extra_lights_3d_impl(mut ctx: VkContext, extra: fletch_3d.ExtraLights3D) needs { VkSys } {
+    ctx.flush_3d()
+    ctx.batch3d.set_extra_lights(extra)
+    ctx.sync_ext_3d()
+}
+
+/// Returns the current 3D material, PBR map bindings, and extended material state.
+pub fn VkContext.get_material_state_3d(ctx: view VkContext) -> (fletch_3d.Material3D, fletch_3d.PbrMaterialMaps, fletch_3d.Material3DExt) {
+    (ctx.batch3d.material, ctx.batch3d.pbr_maps, ctx.batch3d.material_ext)
+}
