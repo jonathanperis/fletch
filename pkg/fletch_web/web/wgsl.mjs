@@ -1198,3 +1198,131 @@ fn bloom_tap(uv: vec2f, thr: f32) -> vec3f {
   return vec4f(clamp(col.rgb, vec3f(0.0), vec3f(out_max)), clamp(col.a, 0.0, 1.0));
 }
 `;
+
+export const M15_WEBGPU_BLENDS = [
+  { color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" }, alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" } },
+  { color: { srcFactor: "src-alpha", dstFactor: "one", operation: "add" }, alpha: { srcFactor: "zero", dstFactor: "one", operation: "add" } },
+  { color: { srcFactor: "dst", dstFactor: "one-minus-src-alpha", operation: "add" }, alpha: { srcFactor: "zero", dstFactor: "one", operation: "add" } },
+  { color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" }, alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" } },
+  null,
+  { color: { srcFactor: "one-minus-dst", dstFactor: "one", operation: "add" }, alpha: { srcFactor: "zero", dstFactor: "one", operation: "add" } },
+  { color: { srcFactor: "src-alpha", dstFactor: "one", operation: "reverse-subtract" }, alpha: { srcFactor: "zero", dstFactor: "one", operation: "add" } },
+];
+
+export function webgpuColorTarget2d(fmt, blendIdx, stMode) {
+  if (stMode === 1) return { format: fmt, writeMask: 0 };
+  const b = M15_WEBGPU_BLENDS[blendIdx];
+  return b ? { format: fmt, blend: b } : { format: fmt };
+}
+
+export function webgpuDepthStencil2d(stMode) {
+  if (stMode === 1) return { format: "stencil8", stencilFront: { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "replace" }, stencilBack: { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "replace" } };
+  if (stMode === 2) return { format: "stencil8", stencilFront: { compare: "equal", failOp: "keep", depthFailOp: "keep", passOp: "keep" }, stencilBack: { compare: "equal", failOp: "keep", depthFailOp: "keep", passOp: "keep" } };
+  if (stMode === 3) return { format: "stencil8", stencilFront: { compare: "not-equal", failOp: "keep", depthFailOp: "keep", passOp: "keep" }, stencilBack: { compare: "not-equal", failOp: "keep", depthFailOp: "keep", passOp: "keep" } };
+  if (stMode === 4) return { format: "stencil8", stencilFront: { compare: "not-equal", failOp: "keep", depthFailOp: "keep", passOp: "replace" }, stencilBack: { compare: "not-equal", failOp: "keep", depthFailOp: "keep", passOp: "replace" } };
+  return { format: "stencil8", stencilFront: { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "keep" }, stencilBack: { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "keep" } };
+}
+
+export function createWebGpuLayouts(device, sz) {
+  const v3Layout = {
+    arrayStride: 36,
+    attributes: [
+      { shaderLocation: 0, offset: 0, format: "float32x3" },
+      { shaderLocation: 1, offset: 12, format: "float32x3" },
+      { shaderLocation: 2, offset: 24, format: "float32x2" },
+      { shaderLocation: 3, offset: 32, format: "uint32" },
+    ],
+  };
+  const instLayout = {
+    arrayStride: 80,
+    stepMode: "instance",
+    attributes: [
+      { shaderLocation: 4, offset: 0, format: "float32x4" },
+      { shaderLocation: 5, offset: 16, format: "float32x4" },
+      { shaderLocation: 6, offset: 32, format: "float32x4" },
+      { shaderLocation: 7, offset: 48, format: "float32x4" },
+      { shaderLocation: 8, offset: 64, format: "float32x4" },
+    ],
+  };
+  const v2Layout = {
+    arrayStride: 20,
+    attributes: [
+      { shaderLocation: 0, offset: 0, format: "float32x2" },
+      { shaderLocation: 1, offset: 8, format: "float32x2" },
+      { shaderLocation: 2, offset: 16, format: "uint32" },
+    ],
+  };
+  const tangLayout = {
+    arrayStride: 16,
+    attributes: [{ shaderLocation: 9, offset: 0, format: "float32x4" }],
+  };
+  const skinLayout = {
+    arrayStride: 20,
+    attributes: [
+      { shaderLocation: 10, offset: 0, format: "uint8x4" },
+      { shaderLocation: 11, offset: 4, format: "float32x4" },
+    ],
+  };
+  const c2dVLayout = {
+    arrayStride: 16,
+    attributes: [
+      { shaderLocation: 0, offset: 0, format: "float32x2" },
+      { shaderLocation: 1, offset: 8, format: "float32x2" },
+    ],
+  };
+  const c2dQuadVLayout = {
+    arrayStride: 64,
+    stepMode: "instance",
+    attributes: [
+      { shaderLocation: 2, offset: 0, format: "float32x4" },
+      { shaderLocation: 3, offset: 16, format: "float32x4" },
+      { shaderLocation: 4, offset: 32, format: "float32x4" },
+      { shaderLocation: 5, offset: 48, format: "float32x4" },
+    ],
+  };
+  const pfxVLayout = { arrayStride: 16, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x2" }, { shaderLocation: 1, offset: 8, format: "float32x2" }] };
+
+  const SV = GPUShaderStage.VERTEX, SF = GPUShaderStage.FRAGMENT, SVF = SV | SF;
+  const mkBgl = (entries) => device.createBindGroupLayout({ entries });
+  const bufE = (b, v, minBindingSize, dyn = false) => ({ binding: b, visibility: v, buffer: minBindingSize ? (dyn ? { type: "uniform", hasDynamicOffset: true, minBindingSize } : { type: "uniform", minBindingSize }) : { type: "uniform" } });
+  const texE = (b, v, sampleType = "float") => ({ binding: b, visibility: v, texture: { sampleType } });
+  const smpE = (b, v) => ({ binding: b, visibility: v, sampler: { type: "filtering" } });
+  const bglShadow = mkBgl([bufE(0, SV, 0)]);
+  const bglU3 = mkBgl([bufE(0, SVF, sz.u3, true)]);
+  const bglPfxTex = mkBgl([smpE(0, SF), texE(1, SF), texE(2, SF, "depth")]);
+  const bglTex3 = mkBgl([smpE(0, SF), texE(1, SF), texE(2, SF), texE(3, SF), texE(4, SF), smpE(5, SF), smpE(6, SF), smpE(7, SF), texE(8, SF), smpE(9, SF)]);
+  const bglEnv = mkBgl([bufE(0, SVF, sz.env), texE(1, SF, "depth"), bufE(2, SVF, sz.ext3d, true)]);
+  const bglC3dU = mkBgl([bufE(0, SVF, sz.c3dScene, true), bufE(1, SVF, sz.c3dParams, true), bufE(2, SF, sz.env), bufE(3, SF, sz.ext3d, true)]);
+  const c3dTexEntries = [smpE(0, SF), texE(1, SF)];
+  for (let i = 0; i < 8; i++) c3dTexEntries.push(texE(2 + i * 2, SVF), smpE(3 + i * 2, SVF));
+  const bglC3dTex = mkBgl(c3dTexEntries);
+  const bglC3dSh = mkBgl([texE(0, SF, "depth"), texE(1, SF, "depth"), texE(2, SF), smpE(3, SF)]);
+  const bglBones = mkBgl([bufE(0, SV, sz.bones, true)]);
+  const bglSky = mkBgl([bufE(0, SF, sz.sky)]);
+  const bgl2 = mkBgl([bufE(0, SV, 16, true), smpE(1, SF), texE(2, SF)]);
+  const bglPfxU = mkBgl([bufE(0, SVF, 64, true)]);
+  const bglC2d = mkBgl([
+    bufE(0, SVF, 32, true),
+    bufE(1, SVF, 256, true),
+    texE(2, SF),
+    smpE(3, SF),
+    texE(4, SF, "depth"),
+    texE(5, SF, "depth"),
+  ]);
+  const c3dPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [bglC3dU, bglC3dTex, bglC3dSh] });
+  const c3dSkinPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [bglC3dU, bglC3dTex, bglC3dSh, bglBones] });
+  const c2dPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [bglC2d] });
+  const shadowPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [bglShadow] });
+  const shadowSkinPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [bglShadow, bglBones] });
+  const dynPipe3Layout = device.createPipelineLayout({ bindGroupLayouts: [bglU3, bglTex3, bglEnv] });
+  const dynSkinPipe3Layout = device.createPipelineLayout({ bindGroupLayouts: [bglU3, bglTex3, bglEnv, bglBones] });
+  const pipeSkyLayout = device.createPipelineLayout({ bindGroupLayouts: [bglSky] });
+  const pipe2Layout = device.createPipelineLayout({ bindGroupLayouts: [bgl2] });
+  const pipePfxLayout = device.createPipelineLayout({ bindGroupLayouts: [bglPfxU, bglPfxTex] });
+  return {
+    v3Layout, instLayout, v2Layout, tangLayout, skinLayout, c2dVLayout, c2dQuadVLayout, pfxVLayout,
+    bglShadow, bglU3, bglPfxTex, bglTex3, bglEnv, bglC3dU, bglC3dTex, bglC3dSh, bglBones, bglSky, bgl2, bglPfxU, bglC2d,
+    c3dPipeLayout, c3dSkinPipeLayout, c2dPipeLayout, shadowPipeLayout, shadowSkinPipeLayout,
+    dynPipe3Layout, dynSkinPipe3Layout, pipeSkyLayout, pipe2Layout, pipePfxLayout,
+  };
+}
