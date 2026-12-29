@@ -636,7 +636,7 @@ export const ABI_STRUCTS: AbiStruct[] = [
     id: 'ext3d',
     label: 'Ext3DUniforms · 960 B',
     size: 960,
-    bindings: 'Metal [[buffer(4)]] (c3d: 2) · Vulkan binding 7 · D3D11 b2 (c3d: b3) · WebGPU @group(2) @binding(2) (c3d: @group(0) @binding(3)) · WebGL2 u_ext[60]',
+    bindings: 'Metal [[buffer(4)]] VS / [[buffer(2)]] FS (c3d: 3) · Vulkan set 1 binding 7 · D3D11 b2 (c3d: b3) · WebGPU @group(2) @binding(2) (c3d: @group(0) @binding(3)) · WebGL2 u_ext[60]',
     ruler: ['0x000', '0x050', '0x0A0', '0x0B0', '0x3B0', '0x3C0'],
     fields: [
       { name: 'pbr_ext', type: 'vec4<f32>', offset: '0x000', bytes: 16, tone: 'pbr', note: 'clearcoat, cc_roughness, sss_strength, flags' },
@@ -674,7 +674,7 @@ export const ABI_STRUCTS: AbiStruct[] = [
     id: 'skybox',
     label: 'SkyboxUniforms · 128 B',
     size: 128,
-    bindings: 'Metal [[buffer(0)]] · Vulkan binding 3 · D3D11 sky b0 · WebGPU @group(0) @binding(0) (192 B w/ sky env) · WebGL2 u_sky[12]',
+    bindings: 'Metal [[buffer(0)]] · Vulkan set 1 binding 3 · D3D11 sky b2 · WebGPU @group(0) @binding(0) (192 B w/ sky env) · WebGL2 u_sky[12]',
     ruler: ['0x00', '0x40', '0x50', '0x60', '0x70', '0x80'],
     fields: [
       { name: 'inv_vp', type: 'mat4x4<f32>', offset: '0x00', bytes: 64, tone: 'mat', note: 'inverse view-projection ray unproject' },
