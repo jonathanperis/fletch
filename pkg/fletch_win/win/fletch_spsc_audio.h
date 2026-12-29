@@ -14,8 +14,10 @@
 #include <windows.h>
 #if defined(_MSC_VER)
 #define FLETCH_SPSC_ALIGN64 __declspec(align(64))
+#define FLETCH_SPSC_ALIGN128 __declspec(align(128))
 #else
 #define FLETCH_SPSC_ALIGN64 __attribute__((aligned(64)))
+#define FLETCH_SPSC_ALIGN128 __attribute__((aligned(128)))
 #endif
 static inline void *fletch_aligned64_calloc(size_t size) {
     if (size == 0u) return NULL;
@@ -51,6 +53,7 @@ static inline void fletch_spsc_store_rel(fletch_spsc_idx_t *p, uint32_t v) {
 #else
 #include <stdatomic.h>
 #define FLETCH_SPSC_ALIGN64 __attribute__((aligned(64)))
+#define FLETCH_SPSC_ALIGN128 __attribute__((aligned(128)))
 static inline void *fletch_aligned64_calloc(size_t size) {
     if (size == 0u) return NULL;
     void *p = NULL;
@@ -83,8 +86,8 @@ typedef struct FletchSpscRing {
     uint32_t mask;
     uint32_t usable_cap;
     uint32_t pad_;
-    FLETCH_SPSC_ALIGN64 fletch_spsc_idx_t head;
-    FLETCH_SPSC_ALIGN64 fletch_spsc_idx_t tail;
+    FLETCH_SPSC_ALIGN128 fletch_spsc_idx_t head;
+    FLETCH_SPSC_ALIGN128 fletch_spsc_idx_t tail;
 } FletchSpscRing;
 
 static inline uint32_t fletch_spsc_next_pow2(uint32_t v) {

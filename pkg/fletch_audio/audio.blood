@@ -74,9 +74,9 @@ pub fn SoundClip.sine(sample_rate: u32, freq_hz: f32, duration_sec: f32, gain: f
     let raw_f = std.f64.round(sample_rate.to_f64() * duration_sec.to_f64())
     let count = if raw_f >= MAX_EAGER_AUDIO_FRAMES.to_f64() { MAX_EAGER_AUDIO_FRAMES } else { raw_f.to_u64() }
     let samples: Vec<f32> = Vec.with_capacity(count * 2u64)
-    let phase_step = std.f32.TAU * f_hz / sample_rate.to_f32()
+    let phase_step = std.f64.TAU * f_hz.to_f64() / sample_rate.to_f64()
     for i in 0..count {
-        let s = std.f32.sin(i.to_f32() * phase_step) * g
+        let s = (std.f64.sin(i.to_f64() * phase_step) * g.to_f64()).to_f32()
         samples.push(s)
         samples.push(s)
     }
@@ -187,12 +187,16 @@ pub fn SoundClip.from_wav_bytes(bytes: [u8]) -> SoundClip fails { AudioError } {
             fail AudioError.InvalidWav
         }
         if wav_tag_eq(bytes, pos, 'f', 'm', 't', ' ') {
-            if chunk_size < 16u64 { fail AudioError.InvalidWav }
+            if have_fmt || chunk_size < 16u64 { fail AudioError.InvalidWav }
             audio_fmt = read_wav_u16_le(bytes, payload) ?? 0u16
             channels = read_wav_u16_le(bytes, payload + 2u64) ?? 0u16
             sample_rate = read_wav_u32_le(bytes, payload + 4u64) ?? 0u32
             bits_per_sample = read_wav_u16_le(bytes, payload + 14u64) ?? 0u16
             eff_fmt = if audio_fmt == 0xFFFEu16 {
+                let valid_bits = read_wav_u16_le(bytes, payload + 18u64) ?? 0u16
+                if valid_bits != 0u16 && (valid_bits > bits_per_sample || (valid_bits != bits_per_sample && valid_bits != 16u16 && valid_bits != 20u16 && valid_bits != 24u16)) {
+                    fail AudioError.UnsupportedFormat
+                }
                 let sub = wav_extensible_subformat(bytes, payload, chunk_size)
                 if sub == 0u16 { fail AudioError.UnsupportedFormat }
                 sub
@@ -201,6 +205,7 @@ pub fn SoundClip.from_wav_bytes(bytes: [u8]) -> SoundClip fails { AudioError } {
             }
             have_fmt = true
         } else if wav_tag_eq(bytes, pos, 'd', 'a', 't', 'a') {
+            if have_data { fail AudioError.InvalidWav }
             data_off = payload
             data_len = chunk_size
             have_data = true
@@ -410,8 +415,13 @@ pub fn SoundSlotMap.take_remove(mut m: SoundSlotMap, id: SoundId) -> Option<Soun
     if !m.slots[idx].alive || m.slots[idx].gen != id.gen { return .None }
     m.slots[idx].alive = false
     let prev = std.mem.replace(mut m.slots[idx].clip, .None)
-    m.slots[idx].gen = next_sound_gen(m.slots[idx].gen)
-    m.free_list.push(id.id)
+    if m.slots[idx].gen == 0xFFFFFFFFu32 {
+        // Retire exhausted slot permanently rather than wrapping gen back to 1 (prevents ABA aliasing).
+        m.slots[idx].gen = 0u32
+    } else {
+        m.slots[idx].gen = m.slots[idx].gen + 1u32
+        m.free_list.push(id.id)
+    }
     m.live_count = m.live_count - 1u64
     prev
 }
@@ -1382,7 +1392,8 @@ priv fn DspChain.process(
                 let delay_cap_frames = c.delay_bufs[ei].len() / 2u64
                 if delay_cap_frames > 1u64 {
                     let max_d = (delay_cap_frames - 1u64).to_f32()
-                    let d_ms = safe_clamp(delay_ms, 1.0f32, 2000.0f32, 120.0f32)
+                    let max_ms = if sr_f > 0.0f32 { (max_d / sr_f) * 1000.0f32 } else { 1.0f32 }
+                    let d_ms = safe_clamp(delay_ms, 1.0f32, std.f32.max(1.0f32, max_ms), 120.0f32)
                     let d_frames = std.f32.clamp(d_ms * 0.001f32 * sr_f, 1.0f32, max_d).to_u64()
                     let fb = safe_clamp(feedback, 0.0f32, 0.95f32, 0.35f32)
                     let mx = safe_clamp(mix, 0.0f32, 1.0f32, 0.3f32)
@@ -1546,16 +1557,18 @@ priv fn DspChain.process(
                 c.param_init[ei] = true
             }
             .LowPassQ { cutoff_hz, q } => {
-                if !c.cached_valid[ei] || c.cached_sr[ei] != sr_f || c.cached_p0[ei] != cutoff_hz || c.cached_p1[ei] != q {
-                    let coeffs = rbj_lowpass_q_coeffs(cutoff_hz, q, sr_f)
+                let s_cut = if cutoff_hz.is_finite() { cutoff_hz } else { 2000.0f32 }
+                let s_q = if q.is_finite() { q } else { 0.70710678f32 }
+                if !c.cached_valid[ei] || c.cached_sr[ei] != sr_f || c.cached_p0[ei] != s_cut || c.cached_p1[ei] != s_q {
+                    let coeffs = rbj_lowpass_q_coeffs(s_cut, s_q, sr_f)
                     c.c_b0[ei] = coeffs.0
                     c.c_b1[ei] = coeffs.1
                     c.c_b2[ei] = coeffs.2
                     c.c_a1[ei] = coeffs.3
                     c.c_a2[ei] = coeffs.4
                     c.cached_sr[ei] = sr_f
-                    c.cached_p0[ei] = cutoff_hz
-                    c.cached_p1[ei] = q
+                    c.cached_p0[ei] = s_cut
+                    c.cached_p1[ei] = s_q
                     c.cached_valid[ei] = true
                 }
                 let st = audio_apply_biquad_stereo(
@@ -1577,16 +1590,18 @@ priv fn DspChain.process(
                 c.effects[ei].bq_z2_r = st.3
             }
             .HighShelf { freq_hz, gain_db } => {
-                if !c.cached_valid[ei] || c.cached_sr[ei] != sr_f || c.cached_p0[ei] != freq_hz || c.cached_p1[ei] != gain_db {
-                    let coeffs = rbj_highshelf_coeffs(freq_hz, gain_db, sr_f)
+                let s_freq = if freq_hz.is_finite() { freq_hz } else { 4000.0f32 }
+                let s_gain = if gain_db.is_finite() { gain_db } else { 0.0f32 }
+                if !c.cached_valid[ei] || c.cached_sr[ei] != sr_f || c.cached_p0[ei] != s_freq || c.cached_p1[ei] != s_gain {
+                    let coeffs = rbj_highshelf_coeffs(s_freq, s_gain, sr_f)
                     c.c_b0[ei] = coeffs.0
                     c.c_b1[ei] = coeffs.1
                     c.c_b2[ei] = coeffs.2
                     c.c_a1[ei] = coeffs.3
                     c.c_a2[ei] = coeffs.4
                     c.cached_sr[ei] = sr_f
-                    c.cached_p0[ei] = freq_hz
-                    c.cached_p1[ei] = gain_db
+                    c.cached_p0[ei] = s_freq
+                    c.cached_p1[ei] = s_gain
                     c.cached_valid[ei] = true
                 }
                 let st = audio_apply_biquad_stereo(
@@ -2515,6 +2530,8 @@ pub fn Mixer.set_music_bus(mut m: Mixer, id: MusicId, bus: AudioBus) {
 }
 
 /// Sets the music loop points property on this `Mixer`.
+/// When `rt_pull_mode` is active on a live audio pull thread, loops with `loop_start > 0` require
+/// pre-priming outside the audio lock via `host_set_music_loop_points` / `commit_prepared_loop_points`.
 pub fn Mixer.set_music_loop_points(
     mut m: Mixer,
     id: MusicId,
@@ -2745,7 +2762,7 @@ pub fn Mixer.seek_music(mut m: Mixer, id: MusicId, seconds: f32) -> bool {
     let idx = id.id.to_u64()
     let sr = m.music[idx].sample_rate.to_f32()
     if sr <= 0.0f32 { return false }
-    let target_f = clamp_seek_sec(seconds, 1000000.0f32) * sr
+    let target_f = clamp_seek_sec(seconds, 1000000.0f32).to_f64() * sr.to_f64()
     let max_f = if m.music[idx].total_frames > 0u64 { m.music[idx].total_frames - 1u64 } else { 0u64 }
     let target_u = std.num.min(target_f.to_u64(), max_f)
     let ok = match m.music[idx].kind {
