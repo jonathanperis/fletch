@@ -167,15 +167,23 @@ if command -v node >/dev/null 2>&1; then
   '
 fi
 
-# Verify every fletch_win_* FFI symbol declared in win_ffi.blood has a C declaration in fletch_win.h.
-missing_win_syms="$(grep -oE '"fletch_win_[a-z0-9_]+"' pkg/fletch_win/win_ffi.blood | tr -d '"' | sort -u | while read -r sym; do
-  grep -qE "\\b${sym}\\s*\\(" pkg/fletch_win/win/fletch_win.h || echo "$sym"
-done)"
-if [ -n "$missing_win_syms" ]; then
-  echo "::error::Missing declarations in pkg/fletch_win/win/fletch_win.h: ${missing_win_syms}" >&2
-  exit 1
-fi
-echo "ok: fletch_win.h declares every win_ffi.blood symbol"
+# Verify every fletch_<os>_* FFI symbol declared in <os>_ffi.blood has a C/Obj-C declaration in its headers.
+for spec in \
+  "win:pkg/fletch_win/win_ffi.blood:pkg/fletch_win/win" \
+  "mac:pkg/fletch_mac/mac_ffi.blood:pkg/fletch_mac/mac" \
+  "ios:pkg/fletch_ios/ios_ffi.blood:pkg/fletch_ios/ios" \
+  "linux:pkg/fletch_linux/linux_ffi.blood:pkg/fletch_linux/linux" \
+  "android:pkg/fletch_android/android_ffi.blood:pkg/fletch_android/android"; do
+  IFS=: read -r os ffi_file h_dir <<< "$spec"
+  missing_syms="$(grep -oE "\"fletch_${os}_[a-z0-9_]+\"" "$ffi_file" | tr -d '"' | sort -u | while read -r sym; do
+    grep -qE "\\b${sym}\\s*\\(" "$h_dir"/*.h || echo "$sym"
+  done)"
+  if [ -n "$missing_syms" ]; then
+    echo "::error::Missing declarations in ${h_dir}/*.h for ${ffi_file}: ${missing_syms}" >&2
+    exit 1
+  fi
+done
+echo "ok: all 5 native backend headers declare every *_ffi.blood symbol"
 
 if command -v node >/dev/null 2>&1; then
   node site/scripts/gen-api-docs.mjs --check --require-type-docs

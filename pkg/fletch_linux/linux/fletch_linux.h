@@ -245,6 +245,21 @@ void fletch_linux_set_camera_2d(
     float rot_cos
 );
 void fletch_linux_clear_camera_2d(uint64_t handle);
+void fletch_linux_set_stencil_mode(uint64_t handle, uint32_t mode, uint32_t ref_val);
+void fletch_linux_clear_stencil(uint64_t handle, uint32_t val);
+int32_t fletch_linux_shader_draw_quads(
+    uint64_t handle,
+    uint32_t slot,
+    uint32_t gen,
+    uint32_t tex_slot,
+    uint32_t tex_gen,
+    const uint8_t *frame_bytes,
+    size_t frame_len,
+    const uint8_t *params_bytes,
+    size_t params_len,
+    const float *quads_f32,
+    size_t quads_f32_len
+);
 void fletch_linux_clear_2d(uint64_t handle);
 int32_t fletch_linux_push_triangle_2d(
     uint64_t handle,
