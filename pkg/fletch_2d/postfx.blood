@@ -589,7 +589,8 @@ pub fn postfx_wgsl_source(kind: PostFxKind) -> str {
             out.push("  let s_coc = clamp(mix(sd_coc, max(sd_coc * 0.5, st_coc), p3), 0.0, 1.0);\n")
             out.push("  let fg_gate = s_coc * clamp((s_coc - 0.05) / 0.30, 0.0, 1.0);\n")
             out.push("  let bg_gate = 0.25 + 0.75 * s_coc;\n")
-            out.push("  return select(bg_gate, fg_gate, ds < d0 - 0.002);\n")
+            out.push("  let raw_w = select(bg_gate, fg_gate, ds < d0 - 0.002);\n")
+            out.push("  return select(0.0, raw_w, raw_w >= 0.0 && raw_w <= 2.0);\n")
             out.push("}\n")
             out.push("fn shade(uv: vec2f, px: vec2f) -> vec4f {\n")
             out.push("  let k = px.x * 0.0;\n")
@@ -600,7 +601,7 @@ pub fn postfx_wgsl_source(kind: PostFxKind) -> str {
             out.push("  let t_coc = clamp(abs(uv.y - 0.5) * 2.0 - 0.18, 0.0, 1.0) / 0.82;\n")
             out.push("  let coc = clamp(mix(d_coc, max(d_coc * 0.5, t_coc), params.p3), 0.0, 1.0);\n")
             out.push("  let rad = coc * params.p2;\n")
-            out.push("  if (rad <= 0.15) { return vec4f(clamp(c0.rgb + vec3f(k), vec3f(0.0), vec3f(65504.0)), c0.a); }\n")
+            out.push("  if (!(rad > 0.15)) { return vec4f(clamp(c0.rgb + vec3f(k), vec3f(0.0), vec3f(65504.0)), c0.a); }\n")
             out.push("  let fw = max(frame.resolution.x, 1.0);\n")
             out.push("  let fh = max(frame.resolution.y, 1.0);\n")
             out.push("  let tx = rad / fw;\n")
@@ -621,7 +622,9 @@ pub fn postfx_wgsl_source(kind: PostFxKind) -> str {
                 out.push("  let w${ti} = dof_wt(d0, sample_depth(uv${ti}), uv${ti}.y, params.p0, rng, params.p3);\n")
                 out.push("  acc += sample_tex(uv${ti}).rgb * w${ti}; wsum += w${ti};\n")
             }
-            out.push("  return vec4f(clamp(acc / max(wsum, 0.001) + vec3f(k), vec3f(0.0), vec3f(65504.0)), c0.a);\n")
+            out.push("  let safe_w = select(1.0, wsum, wsum > 0.001);\n")
+            out.push("  let out_rgb = select(c0.rgb, acc / safe_w, wsum > 0.001);\n")
+            out.push("  return vec4f(clamp(out_rgb + vec3f(k), vec3f(0.0), vec3f(65504.0)), c0.a);\n")
             out.push("}\n")
         }
         .SsaoContactShadow => {
@@ -1124,7 +1127,7 @@ pub fn apply_postfx_cpu_depth(
                     let t_coc = std.f32.clamp(std.f32.abs(v - 0.5f32) * 2.0f32 - 0.18f32, 0.0f32, 1.0f32) / 0.82f32
                     let blended = d_coc + (std.f32.max(d_coc * 0.5f32, t_coc) - d_coc) * pass.p3
                     let rad = std.f32.clamp(blended, 0.0f32, 1.0f32) * pass.p2
-                    if rad <= 0.15f32 {
+                    if !(rad > 0.15f32) || !std.f32.is_finite(rad) {
                         out_r = c0.0; out_g = c0.1; out_b = c0.2; out_a = c0.3
                     } else {
                         let tx = rad / fw
@@ -1150,15 +1153,20 @@ pub fn apply_postfx_cpu_depth(
                             let s_coc = std.f32.clamp(s_blend, 0.0f32, 1.0f32)
                             let fg_gate = s_coc * std.f32.clamp((s_coc - 0.05f32) / 0.30f32, 0.0f32, 1.0f32)
                             let bg_gate = 0.25f32 + 0.75f32 * s_coc
-                            let wt = if ds < d0 - 0.002f32 { fg_gate } else { bg_gate }
+                            let raw_wt = if ds < d0 - 0.002f32 { fg_gate } else { bg_gate }
+                            let wt = if std.f32.is_finite(raw_wt) && raw_wt >= 0.0f32 && raw_wt <= 2.0f32 { raw_wt } else { 0.0f32 }
                             let sc = postfx_sample_rgb(textures, tex, su, sv)
                             ar = ar + sc.0 * wt
                             ag = ag + sc.1 * wt
                             ab = ab + sc.2 * wt
                             wsum = wsum + wt
                         }
-                        let inv_w = 1.0f32 / std.f32.max(wsum, 0.001f32)
-                        out_r = ar * inv_w; out_g = ag * inv_w; out_b = ab * inv_w; out_a = c0.3
+                        if std.f32.is_finite(wsum) && wsum > 0.001f32 {
+                            let inv_w = 1.0f32 / wsum
+                            out_r = ar * inv_w; out_g = ag * inv_w; out_b = ab * inv_w; out_a = c0.3
+                        } else {
+                            out_r = c0.0; out_g = c0.1; out_b = c0.2; out_a = c0.3
+                        }
                     }
                 }
                 .SsaoContactShadow => {
