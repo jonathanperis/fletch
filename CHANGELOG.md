@@ -26,7 +26,7 @@ All notable changes to **Fletch** are documented in this file. The format follow
 - Extracted pure `fletch_audio.audio_host` shared across all 5 OS backends (`-645` LOC), moved seek/loop preparation outside `BoxLease`, and added `O(1)` zero-alloc loop-wrap decoder cursors (QOA, Ogg, MP3).
 - Fixed `strip_wgsl_comments` token fusion, `shader_cpu` integer unary `-` and per-pixel string cloning, comment-aware brace matching in `shader_transpile`, LDR fog sky-blend linear-to-sRGB conversion, HDR `CasSharpen` headroom in WebGPU/WebGL2, and `texWarm` resets on `onContextRestored`/`onFallback` in `demos.mjs`.
 - Fixed `physics3d` joint `dt` clamp (`0.25 -> 0.05`), `Distance` joint warm-starting, `restore_snapshot` validation, `gjk_cast_prims_f64` degenerate/t0 handling, `physics2d` `ccd_adv_frac` double-resolve sentinel, and `character3d` `stick_to_floor_dist`.
-- Fixed inaccurate code snippets across `site/src/pages/index.astro`, `site/scripts/gen-api-docs.mjs`, and `site/src/content/docs/`, removed sidebar type truncation in `api/[pkg].astro`, and scoped `gen-api-docs.mjs` proof verification to `PROVED_KERNELS` (`92` canonical kernels in `ci/prove_kernels.txt`, retiring `3` duplicate/superseded entries from the `95`-kernel `beta.14` count).
+- Fixed inaccurate code snippets across `site/src/pages/index.astro`, `site/scripts/gen-api-docs.mjs`, and `site/src/content/docs/`, removed sidebar type truncation in `api/[pkg].astro`, and scoped `gen-api-docs.mjs` proof verification to `PROVED_KERNELS` (`92` canonical kernels in `ci/prove_kernels.txt`, retiring `4` superseded entries and adding `sphere_clears_hull_x8`, net `95 -> 92`).
 
 ## [0.1.0-beta.14] - 2026-12-28
 

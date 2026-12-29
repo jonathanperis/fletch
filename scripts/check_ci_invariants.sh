@@ -82,6 +82,24 @@ if ls docs/ADVERSARIAL-REVIEW-*.md docs/GAP-AUDIT-*.md docs/RAYLIB-PARITY-SPIKE.
 fi
 echo "ok: no internal audit/progress-note docs in docs/"
 
+# Guard against stale/fabricated doc symbols re-entering README, docs, or site.
+if grep -rnE 'CollisionFilter\.SOLID|source:[[:space:]]*\.Std\b|PulseAudio\(|CapsuleMover|307k tri gpu' README.md docs/ site/src/ >/dev/null 2>&1; then
+  echo "::error::Stale/non-existent API token found in documentation:" >&2
+  grep -rnE 'CollisionFilter\.SOLID|source:[[:space:]]*\.Std\b|PulseAudio\(|CapsuleMover|307k tri gpu' README.md docs/ site/src/ >&2
+  exit 1
+fi
+echo "ok: no stale/fabricated API tokens in docs or site"
+
+# Verify every fletch_win_* FFI symbol declared in win_ffi.blood has a C declaration in fletch_win.h.
+missing_win_syms="$(grep -oE '"fletch_win_[a-z0-9_]+"' pkg/fletch_win/win_ffi.blood | tr -d '"' | sort -u | while read -r sym; do
+  grep -qE "\\b${sym}\\s*\\(" pkg/fletch_win/win/fletch_win.h || echo "$sym"
+done)"
+if [ -n "$missing_win_syms" ]; then
+  echo "::error::Missing declarations in pkg/fletch_win/win/fletch_win.h: ${missing_win_syms}" >&2
+  exit 1
+fi
+echo "ok: fletch_win.h declares every win_ffi.blood symbol"
+
 if command -v node >/dev/null 2>&1; then
   node site/scripts/gen-api-docs.mjs --check --require-type-docs
 elif [ -n "${CI:-}" ]; then
