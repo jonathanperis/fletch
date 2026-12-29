@@ -3737,6 +3737,7 @@ pub struct PhysicsWorld3D {
     island_min_sleep: Vec<f32>
     prev_island_ids: Vec<u32>
     prev_island_woke: Vec<bool>
+    kin_moved: Vec<u8>
     island_count_val: u32
     use_tgs_solver: bool
     color_scratch: SolverColorScratch3D
@@ -3832,6 +3833,7 @@ pub fn PhysicsWorld3D.new(gravity: math.Vec3, max_bodies: u64, max_contacts: u64
         island_min_sleep: Vec.filled(mb, 0.0f32),
         prev_island_ids: Vec.filled(mb, 0xFFFFFFFFu32),
         prev_island_woke: Vec.filled(mb, false),
+        kin_moved: Vec.filled(mb, 0u8),
         island_count_val: 0u32,
         use_tgs_solver: false,
         color_scratch: SolverColorScratch3D.new(mb, mc),
@@ -4216,6 +4218,7 @@ pub fn PhysicsWorld3D.clear(mut w: PhysicsWorld3D) {
     w.awake_dirty = true
     w.awake_indices.clear()
     w.world_all_asleep = false
+    for km in mut w.kin_moved { km = 0u8 }
     w.joint_partner_dirty = true
     w.joint_partner_overflow = false
     w.manifold_cache.clear()
@@ -4451,7 +4454,8 @@ priv fn update_sleep_islands(mut w: PhysicsWorld3D, contact_count: u64, dt: f32)
                 uf_union_iter(mut w.uf_parent, ia.to_u32(), ib.to_u32())
             } else if a_dyn && w.bodies[ib].kind == .Kinematic {
                 let k_moving = w.bodies[ib].vel.length_sq() > 1e-12f32 || w.bodies[ib].ang_vel.length_sq() > 1e-12f32
-                if k_moving || c.penetration > 0.01f32 {
+                let k_teleported = ib < w.kin_moved.len() && w.kin_moved[ib] != 0u8
+                if k_moving || k_teleported || c.penetration > 0.005f32 {
                     w.bodies[ia].is_sleeping = false
                     w.bodies[ia].sleep_timer = 0.0f32
                     let pid = w.prev_island_ids[ia].to_u64()
@@ -4459,7 +4463,8 @@ priv fn update_sleep_islands(mut w: PhysicsWorld3D, contact_count: u64, dt: f32)
                 }
             } else if b_dyn && w.bodies[ia].kind == .Kinematic {
                 let k_moving = w.bodies[ia].vel.length_sq() > 1e-12f32 || w.bodies[ia].ang_vel.length_sq() > 1e-12f32
-                if k_moving || c.penetration > 0.01f32 {
+                let k_teleported = ia < w.kin_moved.len() && w.kin_moved[ia] != 0u8
+                if k_moving || k_teleported || c.penetration > 0.005f32 {
                     w.bodies[ib].is_sleeping = false
                     w.bodies[ib].sleep_timer = 0.0f32
                     let pid = w.prev_island_ids[ib].to_u64()
@@ -4558,6 +4563,7 @@ priv fn update_sleep_islands(mut w: PhysicsWorld3D, contact_count: u64, dt: f32)
     }
     w.world_all_asleep = w.live_count > 0u32 && !any_awake
     w.island_count_val = ic
+    for km in mut w.kin_moved { km = 0u8 }
 }
 
 priv fn retire_joint_slot(mut w: PhysicsWorld3D, idx: u64) {
@@ -5701,6 +5707,9 @@ pub fn PhysicsWorld3D.set_position(mut w: PhysicsWorld3D, id: Body3DId, pos: mat
             w.awake_dirty = true
             if !body_is_dynamic(w.bodies[idx].kind) {
                 w.static_dirty = true
+                if w.bodies[idx].kind == .Kinematic && idx < w.kin_moved.len() {
+                    w.kin_moved[idx] = 1u8
+                }
                 if w.enable_sleep { w.wake_all() }
             } else {
                 wake_body_idx(mut w, idx)
@@ -5725,6 +5734,9 @@ pub fn PhysicsWorld3D.set_rotation(mut w: PhysicsWorld3D, id: Body3DId, rot: mat
         w.awake_dirty = true
         if !body_is_dynamic(w.bodies[idx].kind) {
             w.static_dirty = true
+            if w.bodies[idx].kind == .Kinematic && idx < w.kin_moved.len() {
+                w.kin_moved[idx] = 1u8
+            }
             if w.enable_sleep { w.wake_all() }
         } else {
             wake_body_idx(mut w, idx)
@@ -8321,6 +8333,8 @@ priv fn physics3d_solve_colored_tgs_aosoa(
         }
         for i in 0..b_len {
             if w.body_counts[i] > 0u32 && w.bodies[i].inv_mass > 0.0f32 && (n_j == 0u64 || w.prep_tgs.body_in_joint_island[i] == 0u8) {
+                // Split-impulse applies linear depenetration only (keeping b_wx/b_wy/b_wz coupled in the solver)
+                // to avoid corner-torque drift on tall box stacks and preserve serial/parallel parity.
                 let dp = apply_axis_lock_v3(math.Vec3.new(w.b_vx[i], w.b_vy[i], w.b_vz[i]).scale(h), w.bodies[i].lock_lin_axes)
                 let np = w.bodies[i].pos.add(dp)
                 if np.is_finite() { w.bodies[i].pos = np }

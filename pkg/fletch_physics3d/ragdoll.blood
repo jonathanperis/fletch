@@ -449,28 +449,22 @@ priv fn compute_pose_world_mats_into(
         let nd: view fletch_3d.JointNode = skel.nodes[i]
         local_mats[i] = node_local_mat(nd, pose, i, pose_n, ta_len)
     }
+    let visited: Vec<u8> = Vec.filled(n, 0u8)
+    let stamp: u8 = 0u8
     for i in 0..n {
+        stamp = if stamp == 255u8 { for k in 0..n { visited[k] = 0u8 }; 1u8 } else { stamp + 1u8 }
+        visited[i] = stamp
         let acc = local_mats[i]
         let p = skel.nodes[i].parent
-        let visited: [i32; 128] = [-1; 128]
-        visited[0u64] = i.to_i32()
-        let v_n = 1u64
-        let depth = 0u32
-        while p >= 0 && p.to_u64() < n && depth < 128u32 {
-            let seen = for vi in 0..v_n {
-                if vi < 128u64 && visited[vi] == p { break true }
-            } else {
-                false
-            }
-            if seen { break }
-            if v_n < 128u64 {
-                visited[v_n] = p
-                v_n = v_n + 1u64
-            }
-            let cand = local_mats[p.to_u64()].mul(acc)
+        let depth = 0u64
+        while p >= 0 && p.to_u64() < n && depth < n {
+            let pu = p.to_u64()
+            if visited[pu] == stamp { break }
+            visited[pu] = stamp
+            let cand = local_mats[pu].mul(acc)
             acc = if mat4_is_finite_r(cand) { cand } else { math.Mat4.IDENTITY }
-            p = skel.nodes[p.to_u64()].parent
-            depth = depth + 1u32
+            p = skel.nodes[pu].parent
+            depth = depth + 1u64
         }
         let wm = root_m.mul(acc)
         world_mats[i] = if mat4_is_finite_r(wm) { wm } else { math.Mat4.IDENTITY }
@@ -648,30 +642,32 @@ pub fn Ragdoll3D.sync_to_pose_into(
         }
     }
 
-    // Pass 1: seed world_scratch with cycle-guarded root_m * local_chain (G02, G05, G06).
+    // Pass 1: seed world_scratch with cycle-guarded root_m * local_chain (zero alloc for <=256 bones, dynamic fallback above).
+    let visited_s: [u8; 256] = [0u8; 256]
+    let visited_v: Vec<u8> = []
+    if !use_lut { visited_v = Vec.filled(n, 0u8) }
+    let stamp: u8 = 0u8
     for i in 0..n {
+        if stamp == 255u8 {
+            if use_lut { for k in 0..n { visited_s[k] = 0u8 } } else { for k in 0..n { visited_v[k] = 0u8 } }
+            stamp = 1u8
+        } else {
+            stamp = stamp + 1u8
+        }
+        if use_lut { visited_s[i] = stamp } else { visited_v[i] = stamp }
         let acc = node_local_mat(skel.nodes[i], out_pose, i, pose_n, ta_len)
         let p = skel.nodes[i].parent
-        let visited: [i32; 128] = [-1; 128]
-        visited[0u64] = i.to_i32()
-        let v_n = 1u64
-        let depth = 0u32
-        while p >= 0 && p.to_u64() < n && depth < 128u32 {
-            let seen = for vi in 0..v_n {
-                if vi < 128u64 && visited[vi] == p { break true }
-            } else {
-                false
-            }
+        let depth = 0u64
+        while p >= 0 && p.to_u64() < n && depth < n {
+            let pu = p.to_u64()
+            let seen = if use_lut { visited_s[pu] == stamp } else { visited_v[pu] == stamp }
             if seen { break }
-            if v_n < 128u64 {
-                visited[v_n] = p
-                v_n = v_n + 1u64
-            }
-            let pm = node_local_mat(skel.nodes[p.to_u64()], out_pose, p.to_u64(), pose_n, ta_len)
+            if use_lut { visited_s[pu] = stamp } else { visited_v[pu] = stamp }
+            let pm = node_local_mat(skel.nodes[pu], out_pose, pu, pose_n, ta_len)
             let cand = pm.mul(acc)
             acc = if mat4_is_finite_r(cand) { cand } else { math.Mat4.IDENTITY }
-            p = skel.nodes[p.to_u64()].parent
-            depth = depth + 1u32
+            p = skel.nodes[pu].parent
+            depth = depth + 1u64
         }
         let wm = root_m.mul(acc)
         world_scratch[i] = if mat4_is_finite_r(wm) { wm } else { math.Mat4.IDENTITY }
@@ -711,27 +707,28 @@ pub fn Ragdoll3D.sync_to_pose_into(
             find_first_live_limb_for_node(r, w, i) is .Some(_)
         }
         if is_mapped { continue }
-        let chain: [u64; 128] = [0u64; 128]
-        let c_n = 0u64
-        let visited: [i32; 128] = [-1; 128]
-        visited[0u64] = i.to_i32()
-        let v_n = 1u64
+        let chain_s: [u64; 256] = [0u64; 256]
+        let chain_v: Vec<u64> = []
+        let c_len = 0u64
+        if stamp == 255u8 {
+            if use_lut { for k in 0..n { visited_s[k] = 0u8 } } else { for k in 0..n { visited_v[k] = 0u8 } }
+            stamp = 1u8
+        } else {
+            stamp = stamp + 1u8
+        }
+        if use_lut { visited_s[i] = stamp } else { visited_v[i] = stamp }
         let cur = i
         let found_anc = false
         let anc_idx = 0u64
-        while c_n < 128u64 {
+        while c_len < n {
             let p = skel.nodes[cur].parent
             if p < 0 || p.to_u64() >= n { break }
             let pu = p.to_u64()
-            let seen = for vi in 0..v_n {
-                if vi < 128u64 && visited[vi] == p { break true }
-            } else {
-                false
-            }
+            let seen = if use_lut { visited_s[pu] == stamp } else { visited_v[pu] == stamp }
             if seen { break }
-            if v_n < 128u64 { visited[v_n] = p; v_n = v_n + 1u64 }
-            chain[c_n] = cur
-            c_n = c_n + 1u64
+            if use_lut { visited_s[pu] = stamp } else { visited_v[pu] = stamp }
+            if c_len < 256u64 { chain_s[c_len] = cur } else { chain_v.push(cur) }
+            c_len = c_len + 1u64
             let anc_mapped = if use_lut {
                 pu < 256u64 && node_to_limb[pu] != 0xFFFFFFFFu32
             } else {
@@ -746,10 +743,10 @@ pub fn Ragdoll3D.sync_to_pose_into(
         }
         if found_anc {
             let wm = world_scratch[anc_idx]
-            let ci = c_n
+            let ci = c_len
             while ci > 0u64 {
                 ci = ci - 1u64
-                let node_k = chain[ci]
+                let node_k = if ci < 256u64 { chain_s[ci] } else { chain_v[ci - 256u64] }
                 let lm = node_local_mat(skel.nodes[node_k], out_pose, node_k, pose_n, ta_len)
                 let cand = wm.mul(lm)
                 wm = if mat4_is_finite_r(cand) { cand } else { wm }
