@@ -48,6 +48,8 @@ External `.Git` consumers of native OS backends must declare `allow_callbacks: [
 - Vendors modular JS assets from `pkg/fletch_web/web/`: `bridge.mjs`, `wgsl.mjs`, `audio_worklet.js` (initial WebGPU path), plus lazy `webgl2.mjs` and optional `demos.mjs`.
 - Streams stereo `f32` audio through a 16,384-frame `AudioWorklet` ring buffer with `AudioBufferSourceNode` fallback.
 - Provides `createWebHostHelpers()` for `fetchBytes`, `localStorage`, URL params/hashes, clipboard, external link opening, file drop, and blob downloads.
+- Supports persistent caller-owned handles across multiple Wasm `@export` `provide` scopes via `WebGpuPassHandle` + `GpuPassCanvasFromHandle`, `WebInputHandle` + `InputFromHandle`, and `WebPlatformHandle` + `PlatformFromHandle` (zero teardown on scope exit; explicit idempotent `.destroy()`).
+- Exposes `FrameControl.resize(width, height)` (ignores zero dimensions), `FrameControl.invalidate_gpu_caches()` (forces re-export of retained meshes, tangents, skins, and shader sources on context loss/fallback), and `PlatformControl.{is_clipboard_dirty, take_dirty_clipboard}` so hosts sync guest clipboard writes to `navigator.clipboard.writeText`.
 
 ## Building the Web Demos
 

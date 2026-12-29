@@ -2804,3 +2804,259 @@ test "beta16 WebExt3DUniforms packs sheen_color_rough and deduplicates palette e
     }
 }
 
+
+test "beta16 GpuPassCanvasFromHandle persists resources across provide scopes, resize, and invalidate_gpu_caches" {
+    let h = WebGpuPassHandle.new(128u32, 96u32)
+    assert h.is_valid()
+    let cube = fletch_3d.gen_mesh_cube(1.0f32, 1.0f32, 1.0f32, fletch_core.WHITE)
+    cube.compute_tangents()
+    let vc = cube.vertices.len()
+    let ic = cube.indices.len()
+    let skin = fletch_3d.SkinWeights {
+        joints: Vec.filled(vc, [0u16, 1u16, 0u16, 0u16]),
+        weights: Vec.filled(vc, [0.5f32, 0.5f32, 0.0f32, 0.0f32]),
+    }
+    let s2d_src = "fn shade(uv: vec2f, px: vec2f) -> vec4f { let k = (uv.x + px.x) * 0.0; return vec4f(0.2 + k, 0.4, 0.6, 1.0); }\n"
+    let s3d_src = "fn shade_3d(wpos: vec3f, normal: vec3f, uv: vec2f, color: vec4f) -> vec4f { return vec4f(0.3 + (wpos.x + normal.x + uv.x + color.r) * 0.0, 0.5, 0.7, 1.0); }\n"
+
+    let tex = fletch_core.TextureId.NONE
+    let rt = fletch_core.RenderTextureId.NONE
+    let gid = fletch_core.GpuMeshId.NONE
+    let sh2 = fletch_core.ShaderId.NONE
+    let sh3 = fletch_core.Shader3DId.NONE
+    let sgen1 = 0u32
+
+    let mdesc: Vec<WebMeshDesc> = [WebMeshDesc { mesh_slot: 0u32, gen: 0u32, vert_off: 0u32, vert_count: 0u32, idx_off: 0u32, idx_count: 0u32, flags: 0u32, pad0: 0u32 }]
+    let mverts: Vec<WebVertex3D> = Vec.filled(vc, WebVertex3D { px: 0.0f32, py: 0.0f32, pz: 0.0f32, nx: 0.0f32, ny: 0.0f32, nz: 0.0f32, u: 0.0f32, v: 0.0f32, rgba: 0u32 })
+    let midx: Vec<u32> = Vec.filled(ic, 0u32)
+    let mcnt: Vec<u32> = Vec.filled(4u64, 0u32)
+    let vt: Vec<f32> = Vec.filled(4u64, 0.0f32)
+    let td_md: Vec<u32> = Vec.filled(4u64, 0u32)
+    let mt: Vec<f32> = Vec.filled(vc * 4u64, 0.0f32)
+    let tc: Vec<u32> = Vec.filled(4u64, 0u32)
+    let smd: Vec<u32> = Vec.filled(4u64, 0u32)
+    let sj: Vec<u8> = Vec.filled(vc * 4u64, 0u8)
+    let sw: Vec<f32> = Vec.filled(vc * 4u64, 0.0f32)
+    let sp: Vec<f32> = Vec.filled(1024u64, 0.0f32)
+    let sb: Vec<u32> = Vec.filled(3u64, 0u32)
+    let sc: Vec<u32> = Vec.filled(4u64, 0u32)
+
+    let v3: Vec<WebVertex3D> = Vec.filled(64u64, WebVertex3D { px: 0.0f32, py: 0.0f32, pz: 0.0f32, nx: 0.0f32, ny: 1.0f32, nz: 0.0f32, u: 0.0f32, v: 0.0f32, rgba: 0u32 })
+    let i3: Vec<u32> = Vec.filled(64u64, 0u32)
+    let d3: Vec<WebDraw3DItem> = Vec.filled(4u64, WebDraw3DItem { first_index: 0u32, index_count: 0u32, uniform_idx: 0u32, tex_slot: 0u32 })
+    let u3: Vec<WebUniforms3D> = [WebUniforms3D.zero()]
+    let v2: Vec<WebVertex2D> = Vec.filled(64u64, WebVertex2D { px: 0.0f32, py: 0.0f32, u: 0.0f32, v: 0.0f32, rgba: 0u32 })
+    let i2: Vec<u32> = Vec.filled(64u64, 0u32)
+    let d2: Vec<WebDraw2DItem> = Vec.filled(4u64, WebDraw2DItem { first_index: 0u32, index_count: 0u32, tex_slot: 0u32, flags: 0u32 })
+    let td: Vec<WebTexUpload> = Vec.filled(4u64, WebTexUpload { slot: 0u32, width: 0u32, height: 0u32, byte_offset: 0u32 })
+    let tp: Vec<u8> = Vec.filled(1024u64, 0u8)
+    let hdr = WebSceneHeader { v3_count: 0u32, i3_count: 0u32, d3_count: 0u32, u3_count: 0u32, v2_count: 0u32, i2_count: 0u32, d2_count: 0u32, tex_count: 0u32, tex_bytes: 0u32, clear_rgba: 0u32, width: 0u32, height: 0u32, score: 0u32, shield_pct: 0u32, cam_mode: 0u32, dsp_preset: 0u32 }
+    let sd3: Vec<WebDraw3DExItem> = Vec.filled(4u64, WebDraw3DExItem { first_index: 0u32, index_count: 0u32, uniform_idx: 0u32, tex_slot: 0u32, first_instance: 0u32, instance_count: 0u32, target_rt: 0u32, flags: 0u32 })
+    let d3x: Vec<WebDraw3DExItem> = Vec.filled(4u64, WebDraw3DExItem { first_index: 0u32, index_count: 0u32, uniform_idx: 0u32, tex_slot: 0u32, first_instance: 0u32, instance_count: 0u32, target_rt: 0u32, flags: 0u32 })
+    let inst: Vec<WebInstance3D> = Vec.filled(4u64, WebInstance3D { model_x: [0.0f32; 4], model_y: [0.0f32; 4], model_z: [0.0f32; 4], model_w: [0.0f32; 4], tint: [0.0f32; 4] })
+    let d2x: Vec<WebDraw2DExItem> = Vec.filled(4u64, WebDraw2DExItem { first_index: 0u32, index_count: 0u32, tex_slot: 0u32, flags: 0u32, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0 })
+    let rtd: Vec<WebRtDesc> = Vec.filled(4u64, WebRtDesc { rt_slot: 0u32, tex_slot: 0u32, width: 0u32, height: 0u32, clear_rgba: 0u32, samples: 0u32, pad0: 0u32, pad1: 0u32 })
+    let pfx: Vec<WebPostFxCmd> = Vec.filled(4u64, WebPostFxCmd { kind: 0u32, src_tex_slot: 0u32, target_rt: 0u32, flags: 0u32, dst_x: 0.0f32, dst_y: 0.0f32, dst_w: 0.0f32, dst_h: 0.0f32, p0: 0.0f32, p1: 0.0f32, p2: 0.0f32, p3: 0.0f32, tint_r: 0.0f32, tint_g: 0.0f32, tint_b: 0.0f32, time_sec: 0.0f32 })
+    let env = WebEnvShadowUniforms { light_vp_x: [0.0f32; 4], light_vp_y: [0.0f32; 4], light_vp_z: [0.0f32; 4], light_vp_w: [0.0f32; 4], shadow_params: [0.0f32; 4], sky_zenith: [0.0f32; 4], sky_horizon: [0.0f32; 4], sky_ground: [0.0f32; 4], sun_dir_ibl: [0.0f32; 4] }
+    let skyu = WebSkyboxUniforms.zero()
+    let ehdr = WebM15ExtHeader { shadow_d3_count: 0u32, d3_ex_count: 0u32, inst_count: 0u32, d2_ex_count: 0u32, rt_count: 0u32, postfx_count: 0u32, has_skybox: 0u32, has_shadow: 0u32, shadow_map_size: 0u32, pad0: 0u32, pad1: 0u32, pad2: 0u32, pad3: 0u32, pad4: 0u32, pad5: 0u32, pad6: 0u32 }
+    let c2d_descs: Vec<WebShader2DDesc> = Vec.filled(4u64, WebShader2DDesc { slot: 0u32, gen: 0u32, wgsl_off: 0u32, wgsl_len: 0u32, glsl_off: 0u32, glsl_len: 0u32, flags: 0u32, pad0: 0u32 })
+    let c2d_draws: Vec<WebShader2DDraw> = Vec.filled(4u64, WebShader2DDraw.zero())
+    let c2d_src: Vec<u8> = Vec.filled(65536u64, 0u8)
+    let c3d_descs: Vec<WebShader3DDesc> = Vec.filled(4u64, WebShader3DDesc { slot: 0u32, gen: 0u32, wgsl_off: 0u32, wgsl_len: 0u32, vs_off: 0u32, vs_len: 0u32, vsi_off: 0u32, vsi_len: 0u32, fs_off: 0u32, fs_len: 0u32 })
+    let c3d_draws: Vec<WebShader3DDraw> = Vec.filled(4u64, WebShader3DDraw { shader_slot: 0u32, shader_gen: 0u32, aux_tex_slots: [0u32; 8], scene_depth_slot: 0u32, flags: 0u32, scene: WebShader3DScene { vp_x: [0.0f32; 4], vp_y: [0.0f32; 4], vp_z: [0.0f32; 4], vp_w: [0.0f32; 4], model_x: [0.0f32; 4], model_y: [0.0f32; 4], model_z: [0.0f32; 4], model_w: [0.0f32; 4], light_vp_x: [0.0f32; 4], light_vp_y: [0.0f32; 4], light_vp_z: [0.0f32; 4], light_vp_w: [0.0f32; 4], camera_pos: [0.0f32; 4], light_dir: [0.0f32; 4], light_color: [0.0f32; 4], fog_color: [0.0f32; 4], fog_params: [0.0f32; 4], env_params: [0.0f32; 4], rig_lights: [[0.0f32; 4]; 12] }, params: [[0u32; 4]; 64] })
+    let c3d_src: Vec<u8> = Vec.filled(65536u64, 0u8)
+
+    // Scope 1: allocate persistent resources and perform cold exports.
+    provide { GpuPassCanvasFromHandle(h) } {
+        FrameControl.enable_gpu_meshes()
+        tex = fletch_2d.load_texture_from_image(fletch_2d.gen_image_color(4u32, 4u32, fletch_core.RED))
+        rt = fletch_2d.load_render_texture(32u32, 24u32)
+        gid = fletch_3d.load_mesh_gpu_skinned(cube, skin)
+        sh2 = fletch_2d.load_shader_wgsl("beta16_persist_s2d", s2d_src)?
+        sh3 = fletch_3d.load_shader_3d_wgsl("beta16_persist_s3d", s3d_src)?
+        assert fletch_2d.is_texture_valid(tex) && fletch_2d.is_render_texture_valid(rt) && fletch_3d.is_mesh_gpu_valid(gid)
+        assert fletch_2d.is_shader_valid(sh2) && fletch_3d.is_shader_3d_valid(sh3)
+        fletch_2d.draw_texture(tex, 0, 0, fletch_core.WHITE)
+        fletch_2d.draw_shader_texture(sh2, tex, fletch_core.RectF.new(0.0f32, 0.0f32, 32.0f32, 32.0f32), 0.0f32, 0.0f32)
+        assert FrameControl.export_gpu_meshes(mut mdesc, mut mverts, mut midx, mut mcnt) == 1u32
+        assert mdesc[0u64].flags == 3u32
+        assert FrameControl.export_tangents_3d(mut vt, mut td_md, mut mt, mut tc) == 1u32
+        assert (td_md[3u64] & 0x80000000u32) == 0u32
+        assert FrameControl.export_skins_3d(mut smd, mut sj, mut sw, mut sp, mut sb, mut sc) == 1u32
+        sgen1 = smd[3u64]
+        assert sgen1 > 0u32
+        assert FrameControl.export_frame(mut v3, mut i3, mut d3, mut u3, mut v2, mut i2, mut d2, mut td, mut tp, mut hdr) == 1u32
+        assert FrameControl.export_m15_ext(mut sd3, mut d3x, mut inst, mut d2x, mut rtd, mut pfx, mut env, mut skyu, mut ehdr) == 1u32
+        assert FrameControl.export_custom_shaders_2d(mut c2d_descs, mut c2d_draws, mut c2d_src) == 1u32
+        assert FrameControl.export_custom_shaders_3d(mut c3d_descs, mut c3d_draws, mut c3d_src) == 1u32
+        assert c2d_descs[0u64].wgsl_len > 0u32 && c3d_descs[0u64].wgsl_len > 0u32
+        let _ = FrameControl.reuse_cached_shader_2d(sh2, true, false, false, false)
+    }
+
+    // Scope 2: verify persistence across provide exit, resize ignores 0, warm exports reuse cached state.
+    provide { GpuPassCanvasFromHandle(h) } {
+        FrameControl.reset_frame()
+        assert fletch_2d.is_texture_valid(tex) && fletch_2d.is_render_texture_valid(rt) && fletch_3d.is_mesh_gpu_valid(gid)
+        assert fletch_2d.is_shader_valid(sh2) && fletch_3d.is_shader_3d_valid(sh3)
+        FrameControl.resize(0u32, 200u32)
+        assert fletch_2d.Draw.width() == 128u32 && fletch_2d.Draw.height() == 96u32
+        FrameControl.resize(320u32, 240u32)
+        assert fletch_2d.Draw.width() == 320u32 && fletch_2d.Draw.height() == 240u32
+        fletch_2d.draw_texture(tex, 0, 0, fletch_core.WHITE)
+        assert FrameControl.export_gpu_meshes(mut mdesc, mut mverts, mut midx, mut mcnt) == 1u32
+        assert mdesc[0u64].flags == 2u32
+        let empty_mt: Vec<f32> = []
+        assert FrameControl.export_tangents_3d(mut vt, mut td_md, mut empty_mt, mut tc) == 1u32
+        assert (td_md[3u64] & 0x80000000u32) != 0u32 && tc[2u64] == 0u32
+        assert FrameControl.export_frame(mut v3, mut i3, mut d3, mut u3, mut v2, mut i2, mut d2, mut td, mut tp, mut hdr) == 1u32
+        assert hdr.width == 320u32 && hdr.height == 240u32 && hdr.tex_count >= 1u32
+    }
+
+    // Scope 3: invalidate_gpu_caches forces re-export of mesh, tangents, skin gen, and full shader sources.
+    provide { GpuPassCanvasFromHandle(h) } {
+        let _ = FrameControl.reuse_cached_shader_2d(sh2, true, false, false, false)
+        FrameControl.invalidate_gpu_caches()
+        assert FrameControl.export_gpu_meshes(mut mdesc, mut mverts, mut midx, mut mcnt) == 1u32
+        assert mdesc[0u64].flags == 3u32
+        assert FrameControl.export_tangents_3d(mut vt, mut td_md, mut mt, mut tc) == 1u32
+        assert (td_md[3u64] & 0x80000000u32) == 0u32 && tc[2u64] == (vc * 4u64).to_u32()
+        assert FrameControl.export_skins_3d(mut smd, mut sj, mut sw, mut sp, mut sb, mut sc) == 1u32
+        assert smd[3u64] > sgen1
+        assert FrameControl.export_custom_shaders_2d(mut c2d_descs, mut c2d_draws, mut c2d_src) == 1u32
+        assert FrameControl.export_custom_shaders_3d(mut c3d_descs, mut c3d_draws, mut c3d_src) == 1u32
+        assert c2d_descs[0u64].wgsl_len > 0u32 && c3d_descs[0u64].wgsl_len > 0u32
+    }
+
+    h.destroy()
+    assert !h.is_valid()
+    h.destroy()
+
+    // Destroyed and NONE handles fail closed without trapping.
+    provide { GpuPassCanvasFromHandle(h) } {
+        assert fletch_2d.Draw.width() == 0u32 && !fletch_2d.is_texture_valid(tex)
+        assert FrameControl.export_frame(mut v3, mut i3, mut d3, mut u3, mut v2, mut i2, mut d2, mut td, mut tp, mut hdr) == 0u32
+        let cdescs: Vec<WebCompressedTexDesc> = [WebCompressedTexDesc { slot: 0u32, width: 0u32, height: 0u32, fmt: 0u32, mip_count: 0u32, byte_offset: 0u32, byte_len: 0u32, pad: 0u32 }]
+        let cbytes: Vec<u8> = [0u8]
+        assert FrameControl.export_compressed_textures(mut cdescs, mut cbytes) == 0u32
+        let failed = try {
+            let _ = fletch_2d.load_shader_wgsl("bad", s2d_src)?
+            false
+        } catch {
+            fletch_2d.ShaderError.InvalidShader => true,
+            fletch_2d.ShaderError.CompileFailed { .. } | fletch_2d.ShaderError.RenderFailed { .. } => false,
+        }
+        assert failed
+    }
+    provide { GpuPassCanvasFromHandle(WebGpuPassHandle.NONE) } {
+        assert fletch_2d.Draw.width() == 0u32 && fletch_2d.Draw.height() == 0u32
+    }
+}
+
+test "beta16 InputFromHandle preserves key edges, mouse delta, and rumble across provide scopes" {
+    let h = WebInputHandle.new()
+    assert h.is_valid()
+    let space_idx = fletch_core.Key.Space.to_index()
+    let space_word = space_idx / 32u64
+    let space_bit = 1u32 << (space_idx % 32u64).to_u32()
+
+    provide { InputFromHandle(h) } {
+        let pkt = WebInputPacketEx.zero()
+        pkt.keys_down[space_word] = space_bit
+        pkt.mouse_x = 10.0f32
+        pkt.mouse_y = 20.0f32
+        pkt.gp_connected_mask = 1u32
+        InputControl.apply_packet_ex(pkt)
+        assert fletch_core.Input.is_key_pressed(.Space) && fletch_core.Input.is_key_down(.Space)
+    }
+
+    provide { InputFromHandle(h) } {
+        let pkt = WebInputPacketEx.zero()
+        pkt.keys_down[space_word] = space_bit
+        pkt.mouse_x = 25.0f32
+        pkt.mouse_y = 30.0f32
+        pkt.gp_connected_mask = 1u32
+        InputControl.apply_packet_ex(pkt)
+        assert !fletch_core.Input.is_key_pressed(.Space) && fletch_core.Input.is_key_down(.Space)
+        let d = fletch_core.Input.mouse_delta()
+        assert std.f32.abs(d.x - 15.0f32) < 1e-4f32 && std.f32.abs(d.y - 10.0f32) < 1e-4f32
+        assert fletch_core.Input.set_gamepad_vibration(0u32, 0.4f32, 0.8f32, 0.5f32)
+    }
+
+    provide { InputFromHandle(h) } {
+        let r = InputControl.take_gamepad_vibration(0u32)
+        assert r.pending && std.f32.abs(r.left - 0.4f32) < 1e-4f32 && std.f32.abs(r.right - 0.8f32) < 1e-4f32
+        let pkt = WebInputPacketEx.zero()
+        pkt.gp_connected_mask = 1u32
+        InputControl.apply_packet_ex(pkt)
+        assert fletch_core.Input.is_key_released(.Space) && !fletch_core.Input.is_key_down(.Space)
+    }
+
+    h.destroy()
+    assert !h.is_valid()
+    h.destroy()
+    provide { InputFromHandle(h) } {
+        assert fletch_core.Input.is_key_up(.Space) && !fletch_core.Input.is_key_down(.Space)
+        assert std.f32.abs(fletch_core.Input.backing_scale() - 1.0f32) < 1e-4f32
+    }
+    provide { InputFromHandle(WebInputHandle.NONE) } {
+        assert fletch_core.Input.is_key_up(.Space)
+    }
+}
+
+test "beta16 PlatformFromHandle preserves queues and dirty clipboard bridge across provide scopes" {
+    let h = WebPlatformHandle.new()
+    assert h.is_valid()
+    let filters: [fletch_core.FileFilter; 0] = []
+
+    provide { PlatformFromHandle(h) } {
+        PlatformControl.set_clipboard_cache("from-host")
+        assert fletch_core.Clipboard.get_text() == "from-host"
+        assert !PlatformControl.is_clipboard_dirty()
+        assert PlatformControl.take_dirty_clipboard() is .None
+        PlatformControl.queue_open_file("level.json")
+        PlatformControl.queue_save_file("out.json")
+        assert fletch_core.Shell.open_url("https://example.com")
+    }
+
+    provide { PlatformFromHandle(h) } {
+        assert fletch_core.Clipboard.set_text("share-code-123")
+        assert PlatformControl.is_clipboard_dirty()
+        match fletch_core.FileDialog.open_file("Open", "", filters) {
+            .Some(p) => assert p == "level.json",
+            .None => assert false,
+        }
+        match fletch_core.FileDialog.save_file("Save", "", "out.json", filters) {
+            .Some(p) => assert p == "out.json",
+            .None => assert false,
+        }
+        let urls = PlatformControl.take_pending_urls()
+        assert urls.len() == 1u64 && urls[0u64] == "https://example.com"
+    }
+
+    provide { PlatformFromHandle(h) } {
+        assert PlatformControl.is_clipboard_dirty()
+        match PlatformControl.take_dirty_clipboard() {
+            .Some(txt) => assert txt == "share-code-123",
+            .None => assert false,
+        }
+        assert !PlatformControl.is_clipboard_dirty()
+        assert PlatformControl.take_dirty_clipboard() is .None
+        assert fletch_core.Clipboard.set_text("x")
+        PlatformControl.set_clipboard_cache("host-override")
+        assert !PlatformControl.is_clipboard_dirty()
+        assert fletch_core.Clipboard.get_text() == "host-override"
+    }
+
+    h.destroy()
+    assert !h.is_valid()
+    h.destroy()
+    provide { PlatformFromHandle(h) } {
+        assert !fletch_core.Clipboard.set_text("dropped")
+        assert !PlatformControl.is_clipboard_dirty()
+        assert PlatformControl.take_dirty_clipboard() is .None
+    }
+    provide { PlatformFromHandle(WebPlatformHandle.NONE) } {
+        assert !PlatformControl.is_clipboard_dirty()
+    }
+}

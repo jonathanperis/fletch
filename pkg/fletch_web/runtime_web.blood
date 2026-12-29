@@ -2757,6 +2757,121 @@ priv fn compact_c3d_draws_after_clear(mut r: WebGpuRecorder, mut s3d: WebShader3
     }
 }
 
+priv fn export_tangents_3d_direct(
+    mut r: WebGpuRecorder,
+    mut out_v3_tangs: [f32],
+    mut out_mesh_descs: [u32],
+    mut out_mesh_tangs: [f32],
+    mut out_counts: [u32],
+) -> u32 {
+    if r.v3_tangs.len() > 0u64 {
+        let want = r.v3.len() * 4u64
+        if r.v3_tangs.len() < want {
+            let extra = (want - r.v3_tangs.len() + 3u64) / 4u64
+            r.v3_tangs.reserve(extra * 4u64)
+            for _k in 0..extra {
+                r.v3_tangs.push(1.0f32); r.v3_tangs.push(0.0f32); r.v3_tangs.push(0.0f32); r.v3_tangs.push(1.0f32)
+            }
+        }
+    }
+    let need_v3 = r.v3_tangs.len()
+    let need_md: u64 = 0u64
+    let need_mt: u64 = 0u64
+    if r.gpu_mesh_export_enabled {
+        for idx in 0..r.mesh_gpu_slots.len() {
+            let slot = r.mesh_gpu_slots[idx]
+            if slot > 0u32 && r.gpu_meshes.slot_has_tangents(idx) {
+                let raw_gen = if idx < r.mesh_uploaded_gen.len() { r.mesh_uploaded_gen[idx] & 0x7FFFFFFFu32 } else { 0u32 }
+                let already_sent = raw_gen != 0u32 && idx < r.mesh_tangs_uploaded_gen.len() && r.mesh_tangs_uploaded_gen[idx] == raw_gen
+                need_md = need_md + 4u64
+                if !already_sent {
+                    let vc = r.gpu_meshes.slot_counts(idx).0
+                    need_mt = need_mt + vc * 4u64
+                }
+            }
+        }
+        for p in 0..r.pending_retire_meshes.len() {
+            if r.pending_retire_meshes[p].gpu_slot > 0u32 && r.pending_retire_meshes[p].tangents.len() >= 4u64 {
+                need_md = need_md + 4u64
+                need_mt = need_mt + r.pending_retire_meshes[p].tangents.len()
+            }
+        }
+    }
+    if out_counts.len() >= 3u64 {
+        out_counts[0u64] = need_v3.to_u32()
+        out_counts[1u64] = (need_md / 4u64).to_u32()
+        out_counts[2u64] = need_mt.to_u32()
+    }
+    if need_v3 > out_v3_tangs.len() || need_md > out_mesh_descs.len() || need_mt > out_mesh_tangs.len() {
+        return 0u32
+    }
+    for i in 0..need_v3 { out_v3_tangs[i] = r.v3_tangs[i] }
+    if r.gpu_mesh_export_enabled {
+        let md_cur: u64 = 0u64
+        let mt_cur: u64 = 0u64
+        for idx in 0..r.mesh_gpu_slots.len() {
+            let slot = r.mesh_gpu_slots[idx]
+            if slot > 0u32 && r.gpu_meshes.slot_has_tangents(idx) {
+                let raw_gen = if idx < r.mesh_uploaded_gen.len() { r.mesh_uploaded_gen[idx] & 0x7FFFFFFFu32 } else { 0u32 }
+                let already_sent = raw_gen != 0u32 && idx < r.mesh_tangs_uploaded_gen.len() && r.mesh_tangs_uploaded_gen[idx] == raw_gen
+                if already_sent {
+                    out_mesh_descs[md_cur] = slot
+                    out_mesh_descs[md_cur + 1u64] = 0u32
+                    out_mesh_descs[md_cur + 2u64] = 0u32
+                    out_mesh_descs[md_cur + 3u64] = raw_gen | 0x80000000u32
+                    md_cur = md_cur + 4u64
+                } else {
+                    let vc = r.gpu_meshes.slot_counts(idx).0
+                    let foff = mt_cur.to_u32()
+                    let fcnt = (vc * 4u64).to_u32()
+                    out_mesh_descs[md_cur] = slot
+                    out_mesh_descs[md_cur + 1u64] = foff
+                    out_mesh_descs[md_cur + 2u64] = fcnt
+                    out_mesh_descs[md_cur + 3u64] = raw_gen
+                    md_cur = md_cur + 4u64
+                    for vi in 0..vc {
+                        let t = r.gpu_meshes.slot_tangent(idx, vi)
+                        out_mesh_tangs[mt_cur] = t.x
+                        out_mesh_tangs[mt_cur + 1u64] = t.y
+                        out_mesh_tangs[mt_cur + 2u64] = t.z
+                        out_mesh_tangs[mt_cur + 3u64] = t.w
+                        mt_cur = mt_cur + 4u64
+                    }
+                    if raw_gen != 0u32 {
+                        let need = idx + 1u64
+                        if r.mesh_tangs_uploaded_gen.len() < need {
+                            r.mesh_tangs_uploaded_gen.reserve(need - r.mesh_tangs_uploaded_gen.len())
+                            while r.mesh_tangs_uploaded_gen.len() < need {
+                                r.mesh_tangs_uploaded_gen.push(0u32)
+                            }
+                        }
+                        r.mesh_tangs_uploaded_gen[idx] = raw_gen
+                    }
+                }
+            }
+        }
+        for p in 0..r.pending_retire_meshes.len() {
+            let pm_slot = r.pending_retire_meshes[p].gpu_slot
+            let pm_gen = r.pending_retire_meshes[p].gen
+            let pm_tlen = r.pending_retire_meshes[p].tangents.len()
+            if pm_slot > 0u32 && pm_tlen >= 4u64 {
+                let foff = mt_cur.to_u32()
+                let fcnt = pm_tlen.to_u32()
+                out_mesh_descs[md_cur] = pm_slot
+                out_mesh_descs[md_cur + 1u64] = foff
+                out_mesh_descs[md_cur + 2u64] = fcnt
+                out_mesh_descs[md_cur + 3u64] = pm_gen
+                md_cur = md_cur + 4u64
+                for ti in 0..pm_tlen {
+                    out_mesh_tangs[mt_cur] = r.pending_retire_meshes[p].tangents[ti]
+                    mt_cur = mt_cur + 1u64
+                }
+            }
+        }
+    }
+    1u32
+}
+
 priv fn export_tangents_3d_impl(
     state: Shared<Mutex<WebGpuRecorder>>,
     mut out_v3_tangs: [f32],
@@ -2872,6 +2987,93 @@ priv fn export_tangents_3d_impl(
         }
         1u32
     }
+}
+
+priv fn export_skins_3d_direct(
+    r: view WebGpuRecorder,
+    mut out_mesh_descs: [u32],
+    mut out_joints: [u8],
+    mut out_weights: [f32],
+    mut out_palettes: [f32],
+    mut out_bindings: [u32],
+    mut out_counts: [u32],
+) -> u32 {
+    let need_md: u64 = 0u64
+    let need_sv: u64 = 0u64
+    if r.gpu_mesh_export_enabled {
+        for idx in 0..r.mesh_gpu_slots.len() {
+            let slot = r.mesh_gpu_slots[idx]
+            if slot > 0u32 && r.gpu_meshes.slot_has_skin(idx) {
+                need_md = need_md + 4u64
+                need_sv = need_sv + r.gpu_meshes.slot_counts(idx).0
+            }
+        }
+        for p in 0..r.pending_retire_meshes.len() {
+            if r.pending_retire_meshes[p].gpu_slot > 0u32 && r.pending_retire_meshes[p].skin_gen > 0u32 && r.pending_retire_meshes[p].skin_joints.len() >= 4u64 && r.pending_retire_meshes[p].skin_joints.len() == r.pending_retire_meshes[p].skin_weights.len() {
+                need_md = need_md + 4u64
+                need_sv = need_sv + (r.pending_retire_meshes[p].skin_joints.len() / 4u64)
+            }
+        }
+    }
+    let need_j = need_sv * 4u64
+    let need_w = need_sv * 4u64
+    let need_p = r.skin_palettes.len()
+    let need_b = r.skin_bindings.len()
+    if out_counts.len() >= 4u64 {
+        out_counts[0u64] = (need_md / 4u64).to_u32()
+        out_counts[1u64] = need_sv.to_u32()
+        out_counts[2u64] = (need_p / 1024u64).to_u32()
+        out_counts[3u64] = (need_b / 3u64).to_u32()
+    }
+    if need_md > out_mesh_descs.len() || need_j > out_joints.len() || need_w > out_weights.len() ||
+       need_p > out_palettes.len() || need_b > out_bindings.len() {
+        return 0u32
+    }
+    if r.gpu_mesh_export_enabled {
+        let md_cur: u64 = 0u64
+        let v_cur: u64 = 0u64
+        let s_cur: u64 = 0u64
+        for idx in 0..r.mesh_gpu_slots.len() {
+            let slot = r.mesh_gpu_slots[idx]
+            if slot > 0u32 && r.gpu_meshes.slot_has_skin(idx) {
+                let vc = r.gpu_meshes.slot_counts(idx).0
+                let sgen = if idx < r.mesh_skin_gen.len() && r.mesh_skin_gen[idx] > 0u32 { r.mesh_skin_gen[idx] } else { 1u32 }
+                out_mesh_descs[md_cur] = slot
+                out_mesh_descs[md_cur + 1u64] = v_cur.to_u32()
+                out_mesh_descs[md_cur + 2u64] = vc.to_u32()
+                out_mesh_descs[md_cur + 3u64] = sgen
+                md_cur = md_cur + 4u64
+                for si in 0..(vc * 4u64) {
+                    out_joints[s_cur] = r.gpu_meshes.slot_skin_joint_u8(idx, si)
+                    out_weights[s_cur] = r.gpu_meshes.slot_skin_weight_f32(idx, si)
+                    s_cur = s_cur + 1u64
+                }
+                v_cur = v_cur + vc
+            }
+        }
+        for p in 0..r.pending_retire_meshes.len() {
+            let pm_slot = r.pending_retire_meshes[p].gpu_slot
+            let pm_sgen = r.pending_retire_meshes[p].skin_gen
+            let pm_slen = r.pending_retire_meshes[p].skin_joints.len()
+            if pm_slot > 0u32 && pm_sgen > 0u32 && pm_slen >= 4u64 && pm_slen == r.pending_retire_meshes[p].skin_weights.len() {
+                let vc = pm_slen / 4u64
+                out_mesh_descs[md_cur] = pm_slot
+                out_mesh_descs[md_cur + 1u64] = v_cur.to_u32()
+                out_mesh_descs[md_cur + 2u64] = vc.to_u32()
+                out_mesh_descs[md_cur + 3u64] = pm_sgen
+                md_cur = md_cur + 4u64
+                for si in 0..(vc * 4u64) {
+                    out_joints[s_cur] = r.pending_retire_meshes[p].skin_joints[si]
+                    out_weights[s_cur] = r.pending_retire_meshes[p].skin_weights[si]
+                    s_cur = s_cur + 1u64
+                }
+                v_cur = v_cur + vc
+            }
+        }
+    }
+    for i in 0..need_p { out_palettes[i] = r.skin_palettes[i] }
+    for i in 0..need_b { out_bindings[i] = r.skin_bindings[i] }
+    1u32
 }
 
 priv fn export_skins_3d_impl(
@@ -3448,6 +3650,28 @@ priv fn WebGpuRecorder.push_active_u3d(mut r: WebGpuRecorder, cam: fletch_3d.Cam
     if r.active_rt_is_hdr() { u.l3_cone[3] = 1.0f32 }
     r.u3.push(u)
     u_idx
+}
+
+/// Updates the root canvas width and height in pixels; zero dimensions are ignored.
+pub fn WebGpuRecorder.resize(mut r: WebGpuRecorder, width: u32, height: u32) {
+    if width == 0u32 || height == 0u32 { return }
+    r.width = width
+    r.height = height
+}
+
+/// Marks retained GPU mesh geometry, static tangents, and skin vertex buffers dirty for re-export.
+pub fn WebGpuRecorder.invalidate_gpu_caches(mut r: WebGpuRecorder) {
+    for elem in mut r.mesh_uploaded_gen {
+        elem = 0u32
+    }
+    for elem in mut r.mesh_tangs_uploaded_gen {
+        elem = 0u32
+    }
+    for g in mut r.mesh_skin_gen {
+        if g > 0u32 {
+            g = if g == 0xFFFFFFFFu32 { 1u32 } else { g + 1u32 }
+        }
+    }
 }
 
 pub fn WebGpuRecorder.active_width(r: WebGpuRecorder) -> u32 {
@@ -5121,6 +5345,10 @@ priv fn WebGpuRecorder.draw_mesh_slot_legacy_gpu_skinned_c3d(
 pub service fletch_web.FrameControl {
     fn enable_gpu_passes()
     fn enable_gpu_meshes()
+    /// Updates root canvas dimensions in pixels; zero width or height is ignored.
+    fn resize(width: u32, height: u32)
+    /// Marks retained GPU meshes, static tangents, skin vertex buffers, and shader caches dirty for re-export.
+    fn invalidate_gpu_caches()
     fn reuse_cached_texture(width: u32, height: u32, srgb: bool) -> fletch_core.TextureId
     fn reset_frame()
     fn export_gpu_meshes(
@@ -5199,6 +5427,108 @@ priv fn release_web_recorder(move s: Shared<Mutex<WebGpuRecorder>>) {
 }
 
 /// Lightweight GPU-pass-only Wasm32 layer omitting custom 3D shader state for minimal Wasm32 size.
+priv fn export_gpu_meshes_direct(
+    mut r: WebGpuRecorder,
+    mut out_desc: [WebMeshDesc],
+    mut out_verts: [WebVertex3D],
+    mut out_indices: [u32],
+    mut out_counts: [u32],
+) -> u32 {
+    let need_desc: u64 = 0u64
+    let need_verts: u64 = 0u64
+    let need_indices: u64 = 0u64
+    let n_slots = r.gpu_meshes.slot_count()
+    for i in 0..n_slots {
+        if r.gpu_meshes.slot_is_alive(i) && i < r.mesh_gpu_slots.len() && r.mesh_gpu_slots[i] > 0u32 {
+            let counts = r.gpu_meshes.slot_counts(i)
+            let sgen = r.gpu_meshes.slot_gen(i)
+            need_desc = need_desc + 1u64
+            if i >= r.mesh_uploaded_gen.len() || r.mesh_uploaded_gen[i] != sgen {
+                need_verts = need_verts + counts.0
+                need_indices = need_indices + counts.1
+            }
+        }
+    }
+    for p in 0..r.pending_retire_meshes.len() {
+        need_desc = need_desc + 1u64
+        if r.pending_retire_meshes[p].dirty {
+            need_verts = need_verts + r.pending_retire_meshes[p].verts.len()
+            need_indices = need_indices + r.pending_retire_meshes[p].indices.len()
+        }
+    }
+    if out_counts.len() < 4u64 { return 0u32 }
+    out_counts[0u64] = need_desc.to_u32()
+    out_counts[1u64] = need_verts.to_u32()
+    out_counts[2u64] = need_indices.to_u32()
+    out_counts[3u64] = r.gpu_meshes.live_count().to_u32()
+    if need_desc > out_desc.len() || need_verts > out_verts.len() || need_indices > out_indices.len() {
+        return 0u32
+    }
+    let di: u64 = 0u64
+    let vo: u64 = 0u64
+    let io: u64 = 0u64
+    for i in 0..n_slots {
+        if r.gpu_meshes.slot_is_alive(i) && i < r.mesh_gpu_slots.len() && r.mesh_gpu_slots[i] > 0u32 {
+            let gpu_slot = r.mesh_gpu_slots[i]
+            let sgen = r.gpu_meshes.slot_gen(i)
+            let counts = r.gpu_meshes.slot_counts(i)
+            let dirty = (i >= r.mesh_uploaded_gen.len()) || (r.mesh_uploaded_gen[i] != sgen)
+            let v_off = vo.to_u32()
+            let i_off = io.to_u32()
+            let vc = if dirty { counts.0.to_u32() } else { 0u32 }
+            let ic = if dirty { counts.1.to_u32() } else { 0u32 }
+            if dirty {
+                for k in 0..counts.0 {
+                    let v = r.gpu_meshes.slot_vertex(i, k)
+                    out_verts[vo + k] = WebVertex3D {
+                        px: v.pos.x, py: v.pos.y, pz: v.pos.z,
+                        nx: v.normal.x, ny: v.normal.y, nz: v.normal.z,
+                        u: v.uv.x, v: v.uv.y,
+                        rgba: pack_web_rgba(v.color),
+                    }
+                }
+                for k in 0..counts.1 { out_indices[io + k] = r.gpu_meshes.slot_index(i, k) }
+                vo = vo + counts.0
+                io = io + counts.1
+                r.mesh_uploaded_gen[i] = sgen
+            }
+            out_desc[di] = WebMeshDesc {
+                mesh_slot: gpu_slot, gen: sgen,
+                vert_off: v_off, vert_count: vc,
+                idx_off: i_off, idx_count: ic,
+                flags: if dirty { 3u32 } else { 2u32 }, pad0: 0u32,
+            }
+            di = di + 1u64
+        }
+    }
+    for p in 0..r.pending_retire_meshes.len() {
+        let pm_slot = r.pending_retire_meshes[p].gpu_slot
+        let pm_gen = r.pending_retire_meshes[p].gen
+        let dirty = r.pending_retire_meshes[p].dirty
+        let v_len = r.pending_retire_meshes[p].verts.len()
+        let i_len = r.pending_retire_meshes[p].indices.len()
+        let v_off = vo.to_u32()
+        let i_off = io.to_u32()
+        let vc = if dirty { v_len.to_u32() } else { 0u32 }
+        let ic = if dirty { i_len.to_u32() } else { 0u32 }
+        if dirty {
+            for k in 0..v_len { out_verts[vo + k] = r.pending_retire_meshes[p].verts[k] }
+            for k in 0..i_len { out_indices[io + k] = r.pending_retire_meshes[p].indices[k] }
+            vo = vo + v_len
+            io = io + i_len
+            r.pending_retire_meshes[p].dirty = false
+        }
+        out_desc[di] = WebMeshDesc {
+            mesh_slot: pm_slot, gen: pm_gen,
+            vert_off: v_off, vert_count: vc,
+            idx_off: i_off, idx_count: ic,
+            flags: if dirty { 3u32 } else { 2u32 }, pad0: 0u32,
+        }
+        di = di + 1u64
+    }
+    1u32
+}
+
 priv fn export_gpu_meshes_impl(
     state: Shared<Mutex<WebGpuRecorder>>,
     mut out_desc: [WebMeshDesc],
@@ -5303,6 +5633,53 @@ priv fn export_gpu_meshes_impl(
     }
 }
 
+priv fn export_frame_direct(
+    r: view WebGpuRecorder,
+    mut out_v3: [WebVertex3D],
+    mut out_i3: [u32],
+    mut out_d3: [WebDraw3DItem],
+    mut out_u3: [WebUniforms3D],
+    mut out_v2: [WebVertex2D],
+    mut out_i2: [u32],
+    mut out_d2: [WebDraw2DItem],
+    mut out_tex_desc: [WebTexUpload],
+    mut out_tex_px: [u8],
+    mut out_hdr: WebSceneHeader,
+) -> u32 {
+    if r.v3.len() > out_v3.len() || r.i3.len() > out_i3.len() || r.d3.len() > out_d3.len() || r.u3.len() > out_u3.len() {
+        return 0u32
+    }
+    if r.v2.len() > out_v2.len() || r.i2.len() > out_i2.len() || r.d2.len() > out_d2.len() {
+        return 0u32
+    }
+    if r.tex_uploads.len() > out_tex_desc.len() || r.tex_pixels.len() > out_tex_px.len() {
+        return 0u32
+    }
+    for i in 0..r.v3.len() { out_v3[i] = r.v3[i] }
+    for i in 0..r.i3.len() { out_i3[i] = r.i3[i] }
+    for i in 0..r.d3.len() { out_d3[i] = r.d3[i] }
+    for i in 0..r.u3.len() { out_u3[i] = r.u3[i] }
+    for i in 0..r.v2.len() { out_v2[i] = r.v2[i] }
+    for i in 0..r.i2.len() { out_i2[i] = r.i2[i] }
+    for i in 0..r.d2.len() { out_d2[i] = r.d2[i] }
+    for i in 0..r.tex_uploads.len() {
+        let u = r.tex_uploads[i]
+        out_tex_desc[i] = WebTexUpload { slot: r.pack_tex_upload_slot(u.slot), width: u.width, height: u.height, byte_offset: u.byte_offset }
+    }
+    for i in 0..r.tex_pixels.len() { out_tex_px[i] = r.tex_pixels[i] }
+    out_hdr = WebSceneHeader {
+        v3_count: r.v3.len().to_u32(), i3_count: r.i3.len().to_u32(),
+        d3_count: r.d3.len().to_u32(), u3_count: r.u3.len().to_u32(),
+        v2_count: r.v2.len().to_u32(), i2_count: r.i2.len().to_u32(),
+        d2_count: r.d2.len().to_u32(),
+        tex_count: r.tex_uploads.len().to_u32(), tex_bytes: r.tex_pixels.len().to_u32(),
+        clear_rgba: pack_web_rgba(r.clear_color),
+        width: r.width, height: r.height,
+        score: 0u32, shield_pct: 100u32, cam_mode: 0u32, dsp_preset: 0u32,
+    }
+    1u32
+}
+
 priv fn export_frame_impl(
     state: Shared<Mutex<WebGpuRecorder>>,
     mut out_v3: [WebVertex3D],
@@ -5350,6 +5727,61 @@ priv fn export_frame_impl(
         }
         1u32
     }
+}
+
+priv fn export_m15_ext_direct(
+    mut r: WebGpuRecorder,
+    mut out_shadow_d3: [WebDraw3DExItem],
+    mut out_d3_ex: [WebDraw3DExItem],
+    mut out_inst: [WebInstance3D],
+    mut out_d2_ex: [WebDraw2DExItem],
+    mut out_rt_desc: [WebRtDesc],
+    mut out_postfx: [WebPostFxCmd],
+    mut out_env: WebEnvShadowUniforms,
+    mut out_sky: WebSkyboxUniforms,
+    mut out_ext_hdr: WebM15ExtHeader,
+    c3d_lens: (u32, u32, u32),
+    c2d_lens: (u32, u32, u32),
+) -> u32 {
+    if r.shadow_d3.len() > out_shadow_d3.len() || r.d3_ex.len() > out_d3_ex.len() { return 0u32 }
+    if r.instances.len() > out_inst.len() || r.d2_ex.len() > out_d2_ex.len() { return 0u32 }
+    if r.rt_descs.len() > out_rt_desc.len() || r.postfx_cmds.len() > out_postfx.len() { return 0u32 }
+    for i in 0..r.shadow_d3.len() { out_shadow_d3[i] = r.shadow_d3[i] }
+    for i in 0..r.d3_ex.len() { out_d3_ex[i] = r.d3_ex[i] }
+    for i in 0..r.instances.len() { out_inst[i] = r.instances[i] }
+    for i in 0..r.d2_ex.len() { out_d2_ex[i] = r.d2_ex[i] }
+    for i in 0..r.rt_descs.len() { out_rt_desc[i] = r.rt_descs[i] }
+    for i in 0..r.postfx_cmds.len() { out_postfx[i] = r.postfx_cmds[i] }
+    let env_sky = if r.has_ibl {
+        r.ibl_skybox
+    } else if r.has_skybox {
+        r.sky_draw_skybox
+    } else {
+        r.ibl_skybox
+    }
+    out_env = pack_web_env(r.shadow_cfg, env_sky, r.has_ibl, 1.0f32)
+    out_sky = r.sky_uniforms
+    let env_slot = if r.env_map_slot != 0u32 { r.env_map_slot } else { r.map_tex_slot(r.env_map_tex) }
+    let p0 = (if r.has_ext3d_frame { 1u32 } else { 0u32 }) | (if r.csm_cfg.enabled { 2u32 } else { 0u32 })
+    out_ext_hdr = WebM15ExtHeader {
+        shadow_d3_count: r.shadow_d3.len().to_u32(),
+        d3_ex_count: r.d3_ex.len().to_u32(),
+        inst_count: r.instances.len().to_u32(),
+        d2_ex_count: r.d2_ex.len().to_u32(),
+        rt_count: r.rt_descs.len().to_u32(),
+        postfx_count: r.postfx_cmds.len().to_u32(),
+        has_skybox: if r.has_skybox { (r.sky_target_rt << 8u32) | 1u32 } else { 0u32 },
+        has_shadow: if r.shadow_cfg.enabled { 1u32 } else { 0u32 },
+        shadow_map_size: r.shadow_cfg.map_size,
+        pad0: p0,
+        pad1: c3d_lens.0,
+        pad2: c3d_lens.1,
+        pad3: c3d_lens.2,
+        pad4: env_slot,
+        pad5: (c2d_lens.0 & 0xFFFFu32) | ((c2d_lens.1 & 0xFFFFu32) << 16u32),
+        pad6: c2d_lens.2,
+    }
+    1u32
 }
 
 priv fn export_m15_ext_impl(
@@ -5409,6 +5841,26 @@ priv fn export_m15_ext_impl(
     }
 }
 
+priv fn export_compressed_textures_direct(
+    r: view WebGpuRecorder,
+    mut out_descs: [WebCompressedTexDesc],
+    mut out_bytes: [u8],
+) -> u32 {
+    if r.comp_tex_descs.len() > out_descs.len() || r.comp_tex_bytes.len() > out_bytes.len() {
+        return 0xFFFFFFFFu32
+    }
+    for i in 0..r.comp_tex_descs.len() {
+        let d = r.comp_tex_descs[i]
+        let pad = r.pack_comp_tex_pad(d.slot)
+        out_descs[i] = WebCompressedTexDesc {
+            slot: d.slot, width: d.width, height: d.height, fmt: d.fmt,
+            mip_count: d.mip_count, byte_offset: d.byte_offset, byte_len: d.byte_len, pad,
+        }
+    }
+    for i in 0..r.comp_tex_bytes.len() { out_bytes[i] = r.comp_tex_bytes[i] }
+    r.comp_tex_descs.len().to_u32()
+}
+
 priv fn export_compressed_textures_impl(
     state: Shared<Mutex<WebGpuRecorder>>,
     mut out_descs: [WebCompressedTexDesc],
@@ -5429,6 +5881,33 @@ priv fn export_compressed_textures_impl(
         for i in 0..r.comp_tex_bytes.len() { out_bytes[i] = r.comp_tex_bytes[i] }
         r.comp_tex_descs.len().to_u32()
     }
+}
+
+priv fn export_ext_3d_palette_direct(
+    r: view WebGpuRecorder,
+    mut out_ext3d: [WebExt3DUniforms],
+    mut out_d3_ext_idx: [u32],
+) -> u32 {
+    if r.ext3d_palette.len() == 0u64 {
+        if r.has_ext3d_frame && out_ext3d.len() > 0u64 {
+            out_ext3d[0u64] = r.last_ext3d.clone()
+            let nd = std.num.min(r.d3_ex.len(), out_d3_ext_idx.len())
+            for di in 0..nd { out_d3_ext_idx[di] = 0u32 }
+            return 1u32
+        }
+        return 0u32
+    }
+    let count = std.num.min(r.ext3d_palette.len(), out_ext3d.len())
+    if count == 0u64 { return 0u32 }
+    for i in 0..count {
+        out_ext3d[i] = r.ext3d_palette[i].clone()
+    }
+    let nd = std.num.min(r.d3_ex_ext_idx.len(), out_d3_ext_idx.len())
+    for di in 0..nd {
+        let idx = r.d3_ex_ext_idx[di]
+        out_d3_ext_idx[di] = if idx.to_u64() < count { idx } else { 0u32 }
+    }
+    count.to_u32()
 }
 
 priv fn export_ext_3d_palette_impl(
@@ -5467,6 +5946,22 @@ priv fn pack_c2d_desc_flags(uses_tex: bool, uses_depth: bool, uses_screen: bool,
         | (if uses_screen { 16u32 } else { 0u32 })
 }
 
+priv fn export_custom_shaders_3d_direct(
+    mut s3d: WebShader3DState,
+    mut out_descs: [WebShader3DDesc],
+    mut out_draws: [WebShader3DDraw],
+    mut out_src: [u8],
+) -> u32 {
+    s3d.ensure_sources()
+    if s3d.c3d_descs.len() > out_descs.len() || s3d.c3d_draws.len() > out_draws.len() || s3d.c3d_src_bytes.len() > out_src.len() {
+        return 0u32
+    }
+    for i in 0..s3d.c3d_descs.len() { out_descs[i] = s3d.c3d_descs[i] }
+    for i in 0..s3d.c3d_draws.len() { out_draws[i] = s3d.c3d_draws[i] }
+    for i in 0..s3d.c3d_src_bytes.len() { out_src[i] = s3d.c3d_src_bytes[i] }
+    1u32
+}
+
 priv fn export_custom_shaders_3d_impl(
     s3d_state: Shared<Mutex<WebShader3DState>>,
     mut out_descs: [WebShader3DDesc],
@@ -5483,6 +5978,33 @@ priv fn export_custom_shaders_3d_impl(
         for i in 0..s3d.c3d_src_bytes.len() { out_src[i] = s3d.c3d_src_bytes[i] }
         1u32
     }
+}
+
+priv fn export_custom_shaders_2d_direct(
+    s2d: view WebShader2DState,
+    mut out_descs: [WebShader2DDesc],
+    mut out_draws: [WebShader2DDraw],
+    mut out_src: [u8],
+) -> u32 {
+    let total_src = s2d.total_src_bytes()
+    if s2d.c2d_descs.len() > out_descs.len() || s2d.c2d_draws.len() > out_draws.len() || total_src > out_src.len() {
+        return 0u32
+    }
+    let src_aligned = if s2d.c2d_quad_bytes.len() > 0u64 {
+        (s2d.c2d_src_bytes.len() + 3u64) & 0xFFFFFFFFFFFFFFFCu64
+    } else {
+        s2d.c2d_src_bytes.len()
+    }
+    for i in 0..s2d.c2d_descs.len() { out_descs[i] = s2d.c2d_descs[i] }
+    for i in 0..s2d.c2d_draws.len() {
+        let d = s2d.c2d_draws[i]
+        if d.pad1 > 0u32 { d.pad0 = d.pad0 + src_aligned.to_u32() }
+        out_draws[i] = d
+    }
+    for i in 0..s2d.c2d_src_bytes.len() { out_src[i] = s2d.c2d_src_bytes[i] }
+    for i in s2d.c2d_src_bytes.len()..src_aligned { out_src[i] = 0u8 }
+    for i in 0..s2d.c2d_quad_bytes.len() { out_src[src_aligned + i] = s2d.c2d_quad_bytes[i] }
+    1u32
 }
 
 priv fn export_custom_shaders_2d_impl(
@@ -6063,6 +6585,8 @@ pub layer fletch_web.GpuPassCanvasLite(width: u32, height: u32): fletch_2d.Draw,
     }
     fn enable_gpu_passes() {}
     fn enable_gpu_meshes() { Shared.with_mutex(state) { mut r => r.gpu_mesh_export_enabled = true } }
+    fn resize(width: u32, height: u32) { Shared.with_mutex(state) { mut r => r.resize(width, height) } }
+    fn invalidate_gpu_caches() { Shared.with_mutex(state) { mut r => r.invalidate_gpu_caches() } }
     fn reuse_cached_texture(width: u32, height: u32, srgb: bool) -> fletch_core.TextureId {
         Shared.with_mutex(state) { mut r => r.reuse_cached_texture(width, height, srgb) }
     }
@@ -6105,506 +6629,926 @@ pub layer fletch_web.GpuPassCanvasLite(width: u32, height: u32): fletch_2d.Draw,
     }
 }
 
-/// GPU-pass Wasm32 layer with runtime custom 2D/PostFX and 3D shaders (`GpuPassCanvasLite` excludes `ShaderSlotMap`).
-pub layer fletch_web.GpuPassCanvas(width: u32, height: u32): fletch_2d.Draw, fletch_3d.Draw3D, fletch_web.FrameControl {
-    let state: Shared<Mutex<WebGpuRecorder>> = new_gpu_pass_recorder(width, height)
-    let s3d_state: Shared<Mutex<WebShader3DState>> = new_web_s3d_state()
-    let s2d_state: Shared<Mutex<WebShader2DState>> = new_web_s2d_state()
-    defer release_web_s2d_state(move s2d_state)
-    defer release_web_s3d_state(move s3d_state)
-    defer release_web_recorder(move state)
+priv struct WebGpuPassBundle {
+    rec: WebGpuRecorder
+    s3d: WebShader3DState
+    s2d: WebShader2DState
+}
 
-    fn width() -> u32 { Shared.with_mutex(state) { r => r.active_width() } }
-    fn height() -> u32 { Shared.with_mutex(state) { r => r.active_height() } }
-    fn clear(c: fletch_core.Rgba) {
-        Shared.with_mutex(state) { mut r =>
-            Shared.with_mutex(s2d_state) { mut s2d =>
-                Shared.with_mutex(s3d_state) { mut s3d =>
-                    r.clear_gpu_with_shaders(mut s2d, mut s3d, c)
-                }
+/// Persistent caller-owned handle backing `fletch_web.GpuPassCanvasFromHandle` across multiple `provide` scopes.
+@derive(Copy, Eq)
+pub struct WebGpuPassHandle {
+    priv raw: u64
+}
+
+/// Sentinel null handle (`is_valid() == false`).
+pub const WebGpuPassHandle.NONE: WebGpuPassHandle = WebGpuPassHandle { raw: 0u64 }
+
+/// Allocates a persistent GPU-pass recorder bundle sized to `width` by `height` pixels.
+pub fn WebGpuPassHandle.new(width: u32, height: u32) -> WebGpuPassHandle {
+    let bundle = WebGpuPassBundle {
+        rec: WebGpuRecorder.new_gpu_pass(width, height),
+        s3d: WebShader3DState.new(),
+        s2d: WebShader2DState.new(),
+    }
+    WebGpuPassHandle { raw: std.hot.box_new(move bundle) }
+}
+
+/// Returns `true` while this handle references a live, non-destroyed GPU-pass state.
+pub fn WebGpuPassHandle.is_valid(h: WebGpuPassHandle) -> bool {
+    std.hot.try_with_box<WebGpuPassBundle, bool>(h.raw) { _b => true } is .Some(_)
+}
+
+/// Destroys the persistent GPU-pass state. Idempotent; safe to call on `WebGpuPassHandle.NONE` or an already-destroyed handle.
+pub fn WebGpuPassHandle.destroy(h: WebGpuPassHandle) {
+    let _ = std.hot.try_box_drop<WebGpuPassBundle>(h.raw)
+}
+
+priv fn WebGpuPassHandle.h_width(h: WebGpuPassHandle) -> u32 {
+    std.hot.try_with_box<WebGpuPassBundle, u32>(h.raw) { b => b.rec.active_width() } ?? 0u32
+}
+priv fn WebGpuPassHandle.h_height(h: WebGpuPassHandle) -> u32 {
+    std.hot.try_with_box<WebGpuPassBundle, u32>(h.raw) { b => b.rec.active_height() } ?? 0u32
+}
+priv fn WebGpuPassHandle.h_clear(h: WebGpuPassHandle, c: fletch_core.Rgba) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b =>
+        b.rec.clear_gpu_with_shaders(mut b.s2d, mut b.s3d, c)
+        true
+    }
+}
+priv fn WebGpuPassHandle.h_begin_mode_2d(h: WebGpuPassHandle, camera: fletch_core.Camera2D) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.rec.batch.begin_camera(camera); true }
+}
+priv fn WebGpuPassHandle.h_end_mode_2d(h: WebGpuPassHandle) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.rec.batch.end_camera(); true }
+}
+priv fn WebGpuPassHandle.h_push_triangle(h: WebGpuPassHandle, v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, texture: fletch_core.TextureId) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.rec.batch.push_triangle(v0, v1, v2, texture); true }
+}
+priv fn WebGpuPassHandle.h_push_quad(h: WebGpuPassHandle, v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, v3: fletch_2d.Vertex2D, texture: fletch_core.TextureId) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.rec.batch.push_quad(v0, v1, v2, v3, texture); true }
+}
+priv fn WebGpuPassHandle.h_push_mesh(h: WebGpuPassHandle, vertices: [fletch_2d.Vertex2D], indices: [u32], texture: fletch_core.TextureId) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.rec.batch.push_mesh(vertices, indices, texture); true }
+}
+priv fn WebGpuPassHandle.h_flush(h: WebGpuPassHandle) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.rec.flush_2d_gpu(); true }
+}
+priv fn WebGpuPassHandle.h_begin_mode_3d(h: WebGpuPassHandle, camera: fletch_3d.Camera3D) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.rec.flush_2d_gpu(); b.rec.batch3d.begin_camera(camera); true }
+}
+priv fn WebGpuPassHandle.h_end_mode_3d(h: WebGpuPassHandle) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b =>
+        flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d)
+        b.s3d.clear_active()
+        b.rec.end_mode_3d_reset()
+        true
+    }
+}
+priv fn WebGpuPassHandle.h_set_light_3d(h: WebGpuPassHandle, light: fletch_3d.DirLight) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d); b.rec.batch3d.set_light(light); true }
+}
+priv fn WebGpuPassHandle.h_set_light_rig_3d(h: WebGpuPassHandle, rig: fletch_3d.LightRig) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d); b.rec.batch3d.set_light_rig(rig); true }
+}
+priv fn WebGpuPassHandle.h_set_material_3d(h: WebGpuPassHandle, mat: fletch_3d.Material3D) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d); b.rec.batch3d.set_material(mat); true }
+}
+priv fn WebGpuPassHandle.h_set_material_maps_3d(h: WebGpuPassHandle, maps: fletch_3d.PbrMaterialMaps) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b =>
+        if maps == b.rec.batch3d.pbr_maps { return true }
+        flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d)
+        b.rec.batch3d.set_material_maps(maps)
+        true
+    }
+}
+priv fn WebGpuPassHandle.h_set_material_ext_3d(h: WebGpuPassHandle, ext: fletch_3d.Material3DExt) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b =>
+        flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d)
+        b.rec.batch3d.set_material_ext(ext)
+        b.rec.record_ext3d()
+        true
+    }
+}
+priv fn WebGpuPassHandle.h_get_material_state_3d(h: WebGpuPassHandle) -> (fletch_3d.Material3D, fletch_3d.PbrMaterialMaps, fletch_3d.Material3DExt) {
+    let def = (fletch_3d.Material3D.default(), fletch_3d.PbrMaterialMaps.default(), fletch_3d.Material3DExt.default())
+    std.hot.try_with_box<WebGpuPassBundle, (fletch_3d.Material3D, fletch_3d.PbrMaterialMaps, fletch_3d.Material3DExt)>(h.raw) { b =>
+        (b.rec.batch3d.material, b.rec.batch3d.pbr_maps, b.rec.batch3d.material_ext)
+    } ?? def
+}
+priv fn WebGpuPassHandle.h_set_fog_3d(h: WebGpuPassHandle, fog: fletch_3d.Fog3D) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b =>
+        flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d)
+        b.rec.batch3d.set_fog(fog)
+        b.rec.record_ext3d()
+        true
+    }
+}
+priv fn WebGpuPassHandle.h_set_extra_lights_3d(h: WebGpuPassHandle, extra: fletch_3d.ExtraLights3D) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b =>
+        flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d)
+        b.rec.batch3d.set_extra_lights(extra)
+        b.rec.record_ext3d()
+        true
+    }
+}
+priv fn WebGpuPassHandle.h_push_triangle_3d(h: WebGpuPassHandle, v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, texture: fletch_core.TextureId) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.rec.batch3d.push_triangle(v0, v1, v2, texture); true }
+}
+priv fn WebGpuPassHandle.h_push_quad_3d(h: WebGpuPassHandle, v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, v3: fletch_3d.Vertex3D, texture: fletch_core.TextureId) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.rec.batch3d.push_quad(v0, v1, v2, v3, texture); true }
+}
+priv fn WebGpuPassHandle.h_push_mesh_3d(h: WebGpuPassHandle, mesh: fletch_3d.Mesh3D, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b =>
+        if !b.s3d.active_shader_3d.is_none() && mesh.indices.len() > 0u64 {
+            if !b.rec.shadow_active {
+                let .Some(_check_cam) = b.rec.batch3d.camera else { return true }
             }
+            flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d)
+            let c3d_idx1 = prepare_c3d_draw(mut b.rec, mut b.s3d)
+            b.rec.draw_mesh_instanced_gpu_c3d(mesh, [fletch_3d.Instance3D.from_transform(transform, tint)], texture, c3d_idx1)
+        } else {
+            b.rec.batch3d.push_mesh(mesh, transform, texture, tint)
         }
+        true
     }
-    fn begin_mode_2d(camera: fletch_core.Camera2D) { Shared.with_mutex(state) { mut r => r.batch.begin_camera(camera) } }
-    fn end_mode_2d() { Shared.with_mutex(state) { mut r => r.batch.end_camera() } }
-    fn push_triangle(v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, texture: fletch_core.TextureId) {
-        Shared.with_mutex(state) { mut r => r.batch.push_triangle(v0, v1, v2, texture) }
+}
+priv fn WebGpuPassHandle.h_flush_3d(h: WebGpuPassHandle) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d); true }
+}
+priv fn WebGpuPassHandle.h_begin_shadow_pass_3d(h: WebGpuPassHandle, config: fletch_3d.ShadowConfig) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b =>
+        flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d)
+        b.rec.begin_shadow_pass_after_flush(config)
+        true
     }
-    fn push_quad(v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, v3: fletch_2d.Vertex2D, texture: fletch_core.TextureId) {
-        Shared.with_mutex(state) { mut r => r.batch.push_quad(v0, v1, v2, v3, texture) }
+}
+priv fn WebGpuPassHandle.h_begin_shadow_cascade_3d(h: WebGpuPassHandle, cascade: u32, config: fletch_3d.CsmShadowConfig) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b =>
+        flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d)
+        b.rec.begin_shadow_cascade(cascade, config, true)
+        b.rec.record_ext3d()
+        true
     }
-    fn push_mesh(vertices: [fletch_2d.Vertex2D], indices: [u32], texture: fletch_core.TextureId) {
-        Shared.with_mutex(state) { mut r => r.batch.push_mesh(vertices, indices, texture) }
+}
+priv fn WebGpuPassHandle.h_end_shadow_pass_3d(h: WebGpuPassHandle) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b =>
+        flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d)
+        b.rec.shadow_active = false
+        true
     }
-    fn flush() { Shared.with_mutex(state) { mut r => r.flush_2d_gpu() } }
-    fn begin_mode_3d(camera: fletch_3d.Camera3D) {
-        Shared.with_mutex(state) { mut r => r.flush_2d_gpu(); r.batch3d.begin_camera(camera) }
+}
+priv fn WebGpuPassHandle.h_clear_shadow_map_3d(h: WebGpuPassHandle) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b =>
+        flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d)
+        b.rec.clear_shadow_map_after_flush()
+        true
     }
-    fn end_mode_3d() {
-        Shared.with_mutex(state) { mut r =>
-            Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d); s3d.clear_active() }
-            r.end_mode_3d_reset()
-        }
+}
+priv fn WebGpuPassHandle.h_set_ibl_3d(h: WebGpuPassHandle, sky: fletch_3d.Skybox3D) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b =>
+        flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d)
+        b.rec.ibl_skybox = sky
+        b.rec.has_ibl = sky.ibl_strength > 0.0f32
+        true
     }
-    fn set_light_3d(light: fletch_3d.DirLight) { Shared.with_mutex(state) { mut r => Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d) }; r.batch3d.set_light(light) } }
-    fn set_light_rig_3d(rig: fletch_3d.LightRig) { Shared.with_mutex(state) { mut r => Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d) }; r.batch3d.set_light_rig(rig) } }
-    fn set_material_3d(mat: fletch_3d.Material3D) { Shared.with_mutex(state) { mut r => Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d) }; r.batch3d.set_material(mat) } }
-    fn set_material_maps_3d(maps: fletch_3d.PbrMaterialMaps) {
-        Shared.with_mutex(state) { mut r =>
-            if maps == r.batch3d.pbr_maps { return }
-            Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d) }
-            r.batch3d.set_material_maps(maps)
-        }
+}
+priv fn WebGpuPassHandle.h_set_env_map_3d(h: WebGpuPassHandle, tex: fletch_core.TextureId) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b =>
+        flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d)
+        b.rec.env_map_tex = tex
+        b.rec.env_map_slot = b.rec.map_tex_slot(tex)
+        true
     }
-    fn set_material_ext_3d(ext: fletch_3d.Material3DExt) {
-        Shared.with_mutex(state) { mut r =>
-            Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d) }
-            r.batch3d.set_material_ext(ext)
-            r.record_ext3d()
-        }
-    }
-    fn get_material_state_3d() -> (fletch_3d.Material3D, fletch_3d.PbrMaterialMaps, fletch_3d.Material3DExt) {
-        Shared.with_mutex(state) { r => (r.batch3d.material, r.batch3d.pbr_maps, r.batch3d.material_ext) }
-    }
-    fn set_fog_3d(fog: fletch_3d.Fog3D) {
-        Shared.with_mutex(state) { mut r =>
-            Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d) }
-            r.batch3d.set_fog(fog)
-            r.record_ext3d()
-        }
-    }
-    fn set_extra_lights_3d(extra: fletch_3d.ExtraLights3D) {
-        Shared.with_mutex(state) { mut r =>
-            Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d) }
-            r.batch3d.set_extra_lights(extra)
-            r.record_ext3d()
-        }
-    }
-    fn push_triangle_3d(v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, texture: fletch_core.TextureId) {
-        Shared.with_mutex(state) { mut r => r.batch3d.push_triangle(v0, v1, v2, texture) }
-    }
-    fn push_quad_3d(v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, v3: fletch_3d.Vertex3D, texture: fletch_core.TextureId) {
-        Shared.with_mutex(state) { mut r => r.batch3d.push_quad(v0, v1, v2, v3, texture) }
-    }
-    fn push_mesh_3d(mesh: fletch_3d.Mesh3D, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba) {
-        Shared.with_mutex(state) { mut r =>
-            Shared.with_mutex(s3d_state) { mut s3d =>
-                if !s3d.active_shader_3d.is_none() && mesh.indices.len() > 0u64 {
-                    if !r.shadow_active {
-                        let .Some(_check_cam) = r.batch3d.camera else { return }
-                    }
-                    flush_3d_gpu_with_s3d(mut r, mut s3d)
-                    let c3d_idx1 = prepare_c3d_draw(mut r, mut s3d)
-                    r.draw_mesh_instanced_gpu_c3d(mesh, [fletch_3d.Instance3D.from_transform(transform, tint)], texture, c3d_idx1)
-                } else {
-                    r.batch3d.push_mesh(mesh, transform, texture, tint)
-                }
+}
+priv fn WebGpuPassHandle.h_draw_skybox_3d(h: WebGpuPassHandle, sky: fletch_3d.Skybox3D) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b =>
+        if b.rec.shadow_active { return true }
+        let .Some(cam) = b.rec.batch3d.camera else { return true }
+        if !sky.sky_shader.is_none() && b.s3d.is_valid(sky.sky_shader) {
+            flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d)
+            draw_sky_dome_with_s3d(mut b.rec, mut b.s3d, sky, cam)
+            if b.rec.sky_target_rt == b.rec.active_rt_id() {
+                b.rec.has_skybox = false
+                b.rec.sky_draw_skybox = fletch_3d.Skybox3D.default()
             }
+            return true
         }
+        b.rec.draw_skybox_gpu_pass(cam, sky)
+        true
     }
-    fn flush_3d() { Shared.with_mutex(state) { mut r => Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d) } } }
-    fn begin_shadow_pass_3d(config: fletch_3d.ShadowConfig) {
-        Shared.with_mutex(state) { mut r =>
-            Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d) }
-            r.begin_shadow_pass_after_flush(config)
+}
+priv fn WebGpuPassHandle.h_draw_mesh_instanced_3d(h: WebGpuPassHandle, mesh: fletch_3d.Mesh3D, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b =>
+        if instances.len() == 0u64 || mesh.indices.len() == 0u64 { return true }
+        if !b.rec.shadow_active {
+            let .Some(_check_cam) = b.rec.batch3d.camera else { return true }
         }
+        flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d)
+        let c3d_idx1 = prepare_c3d_draw(mut b.rec, mut b.s3d)
+        b.rec.draw_mesh_instanced_gpu_c3d(mesh, instances, texture, c3d_idx1)
+        true
     }
-    fn begin_shadow_cascade_3d(cascade: u32, config: fletch_3d.CsmShadowConfig) {
-        Shared.with_mutex(state) { mut r =>
-            Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d) }
-            r.begin_shadow_cascade(cascade, config, true)
-            r.record_ext3d()
+}
+priv fn WebGpuPassHandle.h_load_mesh_gpu(h: WebGpuPassHandle, mesh: fletch_3d.Mesh3D) -> fletch_core.GpuMeshId {
+    std.hot.try_with_box_mut<WebGpuPassBundle, fletch_core.GpuMeshId>(h.raw) { mut b => b.rec.load_mesh_gpu(mesh) } ?? fletch_core.GpuMeshId.NONE
+}
+priv fn WebGpuPassHandle.h_update_mesh_gpu(h: WebGpuPassHandle, id: fletch_core.GpuMeshId, mesh: fletch_3d.Mesh3D) -> bool {
+    std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d); b.rec.update_mesh_gpu(id, mesh) } ?? false
+}
+priv fn WebGpuPassHandle.h_unload_mesh_gpu(h: WebGpuPassHandle, id: fletch_core.GpuMeshId) -> bool {
+    std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.rec.unload_mesh_gpu(id) } ?? false
+}
+priv fn WebGpuPassHandle.h_is_mesh_gpu_valid(h: WebGpuPassHandle, id: fletch_core.GpuMeshId) -> bool {
+    std.hot.try_with_box<WebGpuPassBundle, bool>(h.raw) { b => b.rec.is_mesh_gpu_valid(id) } ?? false
+}
+priv fn WebGpuPassHandle.h_draw_mesh_gpu(h: WebGpuPassHandle, id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba) {
+    let insts: [fletch_3d.Instance3D; 1] = [fletch_3d.Instance3D.from_transform(transform, tint)]
+    let no_skin: [math.Mat4; 0] = []
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.rec.draw_mesh_gpu_with_s3d(mut b.s3d, id, insts, texture, no_skin, false, true); true }
+}
+priv fn WebGpuPassHandle.h_draw_mesh_gpu_instanced(h: WebGpuPassHandle, id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) {
+    let no_skin: [math.Mat4; 0] = []
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.rec.draw_mesh_gpu_with_s3d(mut b.s3d, id, instances, texture, no_skin, false, true); true }
+}
+priv fn WebGpuPassHandle.h_set_mesh_gpu_skin(h: WebGpuPassHandle, id: fletch_core.GpuMeshId, joints: [u8], weights: [f32]) -> bool {
+    std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.rec.set_mesh_gpu_skin(id, joints, weights) } ?? false
+}
+priv fn WebGpuPassHandle.h_draw_mesh_gpu_skinned(h: WebGpuPassHandle, id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba, skin_mats: [math.Mat4]) {
+    let insts: [fletch_3d.Instance3D; 1] = [fletch_3d.Instance3D.from_transform(transform, tint)]
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.rec.draw_mesh_gpu_with_s3d(mut b.s3d, id, insts, texture, skin_mats, true, true); true }
+}
+priv fn WebGpuPassHandle.h_draw_mesh_gpu_skinned_instanced(h: WebGpuPassHandle, id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId, skin_mats: [math.Mat4]) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.rec.draw_mesh_gpu_with_s3d(mut b.s3d, id, instances, texture, skin_mats, true, true); true }
+}
+priv fn WebGpuPassHandle.h_begin_render_state_3d(h: WebGpuPassHandle, rs: fletch_core.RenderState3D) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d); b.rec.render_state_3d = rs; b.rec.render_state_3d_active = true; true }
+}
+priv fn WebGpuPassHandle.h_end_render_state_3d(h: WebGpuPassHandle) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d); b.rec.render_state_3d = fletch_core.RenderState3D.default(); b.rec.render_state_3d_active = false; true }
+}
+priv fn WebGpuPassHandle.h_load_texture_from_image(h: WebGpuPassHandle, img: image.Image) -> fletch_core.TextureId {
+    std.hot.try_with_box_mut<WebGpuPassBundle, fletch_core.TextureId>(h.raw) { mut b => b.rec.load_texture_impl(img, false) } ?? fletch_core.TextureId.NONE
+}
+priv fn WebGpuPassHandle.h_load_texture_srgb(h: WebGpuPassHandle, img: image.Image) -> fletch_core.TextureId {
+    std.hot.try_with_box_mut<WebGpuPassBundle, fletch_core.TextureId>(h.raw) { mut b => b.rec.load_texture_impl(img, true) } ?? fletch_core.TextureId.NONE
+}
+priv fn WebGpuPassHandle.h_supports_compressed_texture(h: WebGpuPassHandle, format: fletch_core.CompressedTextureFormat) -> bool {
+    std.hot.try_with_box<WebGpuPassBundle, bool>(h.raw) { b => (b.rec.compressed_tex_caps_mask & (1u32 << format.to_u32())) != 0u32 } ?? false
+}
+priv fn WebGpuPassHandle.h_load_texture_compressed(h: WebGpuPassHandle, width: u32, height: u32, format: fletch_core.CompressedTextureFormat, mip_bytes: [u8], mip_offsets: [u64], mip_sizes: [u64]) -> fletch_core.TextureId {
+    std.hot.try_with_box_mut<WebGpuPassBundle, fletch_core.TextureId>(h.raw) { mut b => b.rec.stage_compressed_texture(width, height, format, mip_bytes, mip_offsets, mip_sizes) } ?? fletch_core.TextureId.NONE
+}
+priv fn WebGpuPassHandle.h_update_texture(h: WebGpuPassHandle, id: fletch_core.TextureId, img: image.Image) -> bool {
+    std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.rec.update_texture_impl(id, img) } ?? false
+}
+priv fn WebGpuPassHandle.h_update_texture_rec(h: WebGpuPassHandle, id: fletch_core.TextureId, rec: fletch_core.Rect, pixels: [u8]) -> bool {
+    std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.rec.update_texture_rec_impl(id, rec, pixels) } ?? false
+}
+priv fn WebGpuPassHandle.h_set_texture_filter(h: WebGpuPassHandle, id: fletch_core.TextureId, filter: fletch_core.TextureFilter) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d); b.rec.flush_2d_gpu(); b.rec.textures.set_filter(id, filter); true }
+}
+priv fn WebGpuPassHandle.h_set_texture_wrap(h: WebGpuPassHandle, id: fletch_core.TextureId, wrap: fletch_core.TextureWrap) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d); b.rec.flush_2d_gpu(); b.rec.textures.set_wrap(id, wrap); true }
+}
+priv fn WebGpuPassHandle.h_set_texture_anisotropy(h: WebGpuPassHandle, id: fletch_core.TextureId, max_anisotropy: u32) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d); b.rec.flush_2d_gpu(); b.rec.textures.set_anisotropy(id, max_anisotropy); true }
+}
+priv fn WebGpuPassHandle.h_gen_texture_mipmaps(h: WebGpuPassHandle, id: fletch_core.TextureId) -> bool {
+    std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.rec.gen_texture_mipmaps_impl(id) } ?? false
+}
+priv fn WebGpuPassHandle.h_unload_texture(h: WebGpuPassHandle, id: fletch_core.TextureId) -> bool {
+    std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b =>
+        if !b.rec.can_unload_texture(id) { return false }
+        flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d)
+        b.rec.flush_2d_gpu()
+        b.rec.unload_texture_after_flush(id)
+    } ?? false
+}
+priv fn WebGpuPassHandle.h_is_texture_valid(h: WebGpuPassHandle, id: fletch_core.TextureId) -> bool {
+    std.hot.try_with_box<WebGpuPassBundle, bool>(h.raw) { b => b.rec.textures.is_valid(id) } ?? false
+}
+priv fn WebGpuPassHandle.h_begin_blend_mode(h: WebGpuPassHandle, mode: fletch_core.BlendMode) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d); b.rec.flush_2d_gpu(); b.rec.blend_mode = mode; true }
+}
+priv fn WebGpuPassHandle.h_end_blend_mode(h: WebGpuPassHandle) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d); b.rec.flush_2d_gpu(); b.rec.blend_mode = .Alpha; true }
+}
+priv fn WebGpuPassHandle.h_begin_scissor_mode(wh: WebGpuPassHandle, x: i32, y: i32, w: i32, h: i32) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(wh.raw) { mut b => b.rec.flush_2d_gpu(); b.rec.scissor = .Some(fletch_core.Rect { x, y, w, h }); true }
+}
+priv fn WebGpuPassHandle.h_end_scissor_mode(h: WebGpuPassHandle) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.rec.flush_2d_gpu(); b.rec.scissor = .None; true }
+}
+priv fn WebGpuPassHandle.h_clear_stencil(h: WebGpuPassHandle, val: u8) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.rec.clear_stencil_impl(val, true); true }
+}
+priv fn WebGpuPassHandle.h_set_stencil_mode(h: WebGpuPassHandle, mode: fletch_2d.StencilMode) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.rec.flush_2d_gpu(); b.rec.stencil_mode = mode; true }
+}
+priv fn WebGpuPassHandle.h_stencil_mode(h: WebGpuPassHandle) -> fletch_2d.StencilMode {
+    std.hot.try_with_box<WebGpuPassBundle, fletch_2d.StencilMode>(h.raw) { b => b.rec.stencil_mode } ?? .Off
+}
+priv fn WebGpuPassHandle.h_load_render_texture(h: WebGpuPassHandle, rt_w: u32, rt_h: u32) -> fletch_core.RenderTextureId {
+    std.hot.try_with_box_mut<WebGpuPassBundle, fletch_core.RenderTextureId>(h.raw) { mut b => b.rec.load_rt_gpu_ex(rt_w, rt_h, 1u32, false) } ?? fletch_core.RenderTextureId.NONE
+}
+priv fn WebGpuPassHandle.h_load_render_texture_msaa(h: WebGpuPassHandle, rt_w: u32, rt_h: u32, samples: u32) -> fletch_core.RenderTextureId {
+    std.hot.try_with_box_mut<WebGpuPassBundle, fletch_core.RenderTextureId>(h.raw) { mut b => b.rec.load_rt_gpu_ex(rt_w, rt_h, samples, false) } ?? fletch_core.RenderTextureId.NONE
+}
+priv fn WebGpuPassHandle.h_load_render_texture_hdr(h: WebGpuPassHandle, rt_w: u32, rt_h: u32, samples: u32) -> fletch_core.RenderTextureId {
+    std.hot.try_with_box_mut<WebGpuPassBundle, fletch_core.RenderTextureId>(h.raw) { mut b => b.rec.load_rt_gpu_ex(rt_w, rt_h, samples, true) } ?? fletch_core.RenderTextureId.NONE
+}
+priv fn WebGpuPassHandle.h_copy_render_texture_depth(h: WebGpuPassHandle, src: fletch_core.RenderTextureId, dst: fletch_core.RenderTextureId) -> bool {
+    std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d); b.rec.flush_2d_gpu(); b.rec.copy_render_texture_depth(src, dst) } ?? false
+}
+priv fn WebGpuPassHandle.h_copy_render_texture_color(h: WebGpuPassHandle, src: fletch_core.RenderTextureId, dst: fletch_core.RenderTextureId) -> bool {
+    std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d); b.rec.flush_2d_gpu(); b.rec.copy_render_texture_color(src, dst) } ?? false
+}
+priv fn WebGpuPassHandle.h_unload_render_texture(h: WebGpuPassHandle, rt: fletch_core.RenderTextureId) -> bool {
+    std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b =>
+        if b.rec.is_rt_bound(rt) { return false }
+        flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d)
+        b.rec.flush_2d_gpu()
+        let (ok, clear_slot) = b.rec.unload_rt_after_flush(rt, true)
+        if clear_slot > 0u32 {
+            b.s2d.clear_rt_draws(clear_slot)
+            b.rec.sync_draw_seq_after_clear_with_c2d(mut b.s2d)
         }
-    }
-    fn end_shadow_pass_3d() {
-        Shared.with_mutex(state) { mut r =>
-            Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d) }
-            r.shadow_active = false
+        ok
+    } ?? false
+}
+priv fn WebGpuPassHandle.h_is_render_texture_valid(h: WebGpuPassHandle, rt: fletch_core.RenderTextureId) -> bool {
+    std.hot.try_with_box<WebGpuPassBundle, bool>(h.raw) { b => b.rec.render_targets.is_valid(rt) } ?? false
+}
+priv fn WebGpuPassHandle.h_begin_texture_mode(h: WebGpuPassHandle, rt: fletch_core.RenderTextureId) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b =>
+        flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d)
+        b.rec.flush_2d_gpu()
+        if b.rec.render_targets.is_valid(rt) && b.rec.map_rt_slot(rt) > 0u32 {
+            b.rec.resumed_rt_dirty = false
+            b.rec.target_stack.push(rt)
+            b.rec.stamp_rt_pass(rt)
         }
+        true
     }
-    fn clear_shadow_map_3d() {
-        Shared.with_mutex(state) { mut r =>
-            Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d) }
-            r.clear_shadow_map_after_flush()
+}
+priv fn WebGpuPassHandle.h_end_texture_mode(h: WebGpuPassHandle) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b =>
+        if b.rec.target_stack.len() == 0u64 { return true }
+        flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d)
+        b.rec.flush_2d_gpu()
+        let _ = b.rec.target_stack.try_pop()
+        b.rec.resumed_rt_dirty = b.rec.target_stack.len() > 0u64
+        true
+    }
+}
+priv fn WebGpuPassHandle.h_load_shader_wgsl(h: WebGpuPassHandle, id: str, source: str) -> fletch_core.ShaderId fails { fletch_2d.ShaderError } {
+    let res: Option<Result<fletch_core.ShaderId, fletch_2d.ShaderError>> = std.hot.try_with_box_mut<WebGpuPassBundle, Result<fletch_core.ShaderId, fletch_2d.ShaderError>>(h.raw) { mut b =>
+        try { .Ok(b.s2d.load_wgsl(id, source)?) } catch { err => .Err(err) }
+    }
+    match res {
+        .Some(.Ok(sid)) => sid,
+        .Some(.Err(err)) => fail err,
+        .None => fail fletch_2d.ShaderError.InvalidShader,
+    }
+}
+priv fn WebGpuPassHandle.h_unload_shader(h: WebGpuPassHandle, id: fletch_core.ShaderId) -> bool {
+    std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.s2d.unload(id) } ?? false
+}
+priv fn WebGpuPassHandle.h_is_shader_valid(h: WebGpuPassHandle, id: fletch_core.ShaderId) -> bool {
+    std.hot.try_with_box<WebGpuPassBundle, bool>(h.raw) { b => b.s2d.is_valid(id) } ?? false
+}
+priv fn WebGpuPassHandle.h_set_shader_f32(h: WebGpuPassHandle, id: fletch_core.ShaderId, name: str, value: f32) -> bool {
+    std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b =>
+        match std.mem.replace(mut b.s2d.shaders_2d, .None) {
+            .Some(sm) => { let ok = sm.set_f32(id, name, value); b.s2d.shaders_2d = .Some(move sm); ok }
+            .None => false,
         }
-    }
-    fn set_ibl_3d(sky: fletch_3d.Skybox3D) {
-        Shared.with_mutex(state) { mut r =>
-            Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d) }
-            r.ibl_skybox = sky
-            r.has_ibl = sky.ibl_strength > 0.0f32
+    } ?? false
+}
+priv fn WebGpuPassHandle.h_set_shader_vec2(h: WebGpuPassHandle, id: fletch_core.ShaderId, name: str, v: math.Vec2) -> bool {
+    std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b =>
+        match std.mem.replace(mut b.s2d.shaders_2d, .None) {
+            .Some(sm) => { let ok = sm.set_vec2(id, name, v); b.s2d.shaders_2d = .Some(move sm); ok }
+            .None => false,
         }
-    }
-    fn set_env_map_3d(tex: fletch_core.TextureId) {
-        Shared.with_mutex(state) { mut r =>
-            Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d) }
-            r.env_map_tex = tex
-            r.env_map_slot = r.map_tex_slot(tex)
+    } ?? false
+}
+priv fn WebGpuPassHandle.h_set_shader_vec3(h: WebGpuPassHandle, id: fletch_core.ShaderId, name: str, v: math.Vec3) -> bool {
+    std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b =>
+        match std.mem.replace(mut b.s2d.shaders_2d, .None) {
+            .Some(sm) => { let ok = sm.set_vec3(id, name, v); b.s2d.shaders_2d = .Some(move sm); ok }
+            .None => false,
         }
-    }
-    fn draw_skybox_3d(sky: fletch_3d.Skybox3D) {
-        Shared.with_mutex(state) { mut r =>
-            if r.shadow_active { return }
-            let .Some(cam) = r.batch3d.camera else { return }
-            if !sky.sky_shader.is_none() {
-                let handled = Shared.with_mutex(s3d_state) { mut s3d =>
-                    if s3d.is_valid(sky.sky_shader) {
-                        flush_3d_gpu_with_s3d(mut r, mut s3d)
-                        draw_sky_dome_with_s3d(mut r, mut s3d, sky, cam)
-                        if r.sky_target_rt == r.active_rt_id() { r.has_skybox = false; r.sky_draw_skybox = fletch_3d.Skybox3D.default() }
-                        true
-                    } else {
-                        false
-                    }
-                }
-                if handled { return }
-            }
-            r.draw_skybox_gpu_pass(cam, sky)
+    } ?? false
+}
+priv fn WebGpuPassHandle.h_set_shader_vec4(h: WebGpuPassHandle, id: fletch_core.ShaderId, name: str, v: math.Vec4) -> bool {
+    std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b =>
+        match std.mem.replace(mut b.s2d.shaders_2d, .None) {
+            .Some(sm) => { let ok = sm.set_vec4(id, name, v); b.s2d.shaders_2d = .Some(move sm); ok }
+            .None => false,
         }
-    }
-    fn draw_mesh_instanced_3d(mesh: fletch_3d.Mesh3D, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) {
-        Shared.with_mutex(state) { mut r =>
-            if instances.len() == 0u64 || mesh.indices.len() == 0u64 { return }
-            if !r.shadow_active {
-                let .Some(_check_cam) = r.batch3d.camera else { return }
-            }
-            Shared.with_mutex(s3d_state) { mut s3d =>
-                flush_3d_gpu_with_s3d(mut r, mut s3d)
-                let c3d_idx1 = prepare_c3d_draw(mut r, mut s3d)
-                r.draw_mesh_instanced_gpu_c3d(mesh, instances, texture, c3d_idx1)
-            }
+    } ?? false
+}
+priv fn WebGpuPassHandle.h_set_shader_color(h: WebGpuPassHandle, id: fletch_core.ShaderId, name: str, c: fletch_core.Rgba) -> bool {
+    std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b =>
+        match std.mem.replace(mut b.s2d.shaders_2d, .None) {
+            .Some(sm) => { let ok = sm.set_color(id, name, c); b.s2d.shaders_2d = .Some(move sm); ok }
+            .None => false,
         }
+    } ?? false
+}
+priv fn WebGpuPassHandle.h_load_shader_3d_wgsl(h: WebGpuPassHandle, id: str, source: str) -> fletch_core.Shader3DId fails { fletch_2d.ShaderError } {
+    let res: Option<Result<fletch_core.Shader3DId, fletch_2d.ShaderError>> = std.hot.try_with_box_mut<WebGpuPassBundle, Result<fletch_core.Shader3DId, fletch_2d.ShaderError>>(h.raw) { mut b =>
+        try { .Ok(b.s3d.load_wgsl(id, source)?) } catch { err => .Err(err) }
     }
-    fn load_mesh_gpu(mesh: fletch_3d.Mesh3D) -> fletch_core.GpuMeshId {
-        Shared.with_mutex(state) { mut r => r.load_mesh_gpu(mesh) }
+    match res {
+        .Some(.Ok(sid)) => sid,
+        .Some(.Err(err)) => fail err,
+        .None => fail fletch_2d.ShaderError.InvalidShader,
     }
-    fn update_mesh_gpu(id: fletch_core.GpuMeshId, mesh: fletch_3d.Mesh3D) -> bool {
-        Shared.with_mutex(state) { mut r => Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d) }; r.update_mesh_gpu(id, mesh) }
+}
+priv fn WebGpuPassHandle.h_unload_shader_3d(h: WebGpuPassHandle, id: fletch_core.Shader3DId) -> bool {
+    std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.s3d.unload(id) } ?? false
+}
+priv fn WebGpuPassHandle.h_is_shader_3d_valid(h: WebGpuPassHandle, id: fletch_core.Shader3DId) -> bool {
+    std.hot.try_with_box<WebGpuPassBundle, bool>(h.raw) { b => b.s3d.is_valid(id) } ?? false
+}
+priv fn WebGpuPassHandle.h_set_shader_3d_f32(h: WebGpuPassHandle, id: fletch_core.Shader3DId, name: str, value: f32) -> bool {
+    std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.s3d.set_f32(id, name, value) } ?? false
+}
+priv fn WebGpuPassHandle.h_set_shader_3d_vec2(h: WebGpuPassHandle, id: fletch_core.Shader3DId, name: str, v: math.Vec2) -> bool {
+    std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.s3d.set_vec2(id, name, v) } ?? false
+}
+priv fn WebGpuPassHandle.h_set_shader_3d_vec3(h: WebGpuPassHandle, id: fletch_core.Shader3DId, name: str, v: math.Vec3) -> bool {
+    std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.s3d.set_vec3(id, name, v) } ?? false
+}
+priv fn WebGpuPassHandle.h_set_shader_3d_vec4(h: WebGpuPassHandle, id: fletch_core.Shader3DId, name: str, v: math.Vec4) -> bool {
+    std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.s3d.set_vec4(id, name, v) } ?? false
+}
+priv fn WebGpuPassHandle.h_set_shader_3d_vec4_at(h: WebGpuPassHandle, id: fletch_core.Shader3DId, name: str, index: u32, v: math.Vec4) -> bool {
+    std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.s3d.set_vec4_at(id, name, index, v) } ?? false
+}
+priv fn WebGpuPassHandle.h_set_shader_3d_color(h: WebGpuPassHandle, id: fletch_core.Shader3DId, name: str, c: fletch_core.Rgba) -> bool {
+    std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.s3d.set_color(id, name, c) } ?? false
+}
+priv fn WebGpuPassHandle.h_set_shader_3d_texture(h: WebGpuPassHandle, id: fletch_core.Shader3DId, tex: fletch_core.TextureId) -> bool {
+    std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.s3d.set_aux_texture(id, tex) } ?? false
+}
+priv fn WebGpuPassHandle.h_set_shader_3d_texture_slot(h: WebGpuPassHandle, id: fletch_core.Shader3DId, slot: u32, tex: fletch_core.TextureId) -> bool {
+    std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.s3d.set_aux_texture_slot(id, slot, tex) } ?? false
+}
+priv fn WebGpuPassHandle.h_set_shader_3d_scene_depth(h: WebGpuPassHandle, id: fletch_core.Shader3DId, depth_tex: fletch_core.TextureId) -> bool {
+    std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.s3d.set_scene_depth_texture(id, depth_tex) } ?? false
+}
+priv fn WebGpuPassHandle.h_begin_shader_mode_3d(h: WebGpuPassHandle, id: fletch_core.Shader3DId, time: f32) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b =>
+        flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d)
+        if b.s3d.is_valid(id) { b.s3d.active_shader_3d = id; b.s3d.active_shader_3d_time = time }
+        true
     }
-    fn unload_mesh_gpu(id: fletch_core.GpuMeshId) -> bool {
-        Shared.with_mutex(state) { mut r => r.unload_mesh_gpu(id) }
+}
+priv fn WebGpuPassHandle.h_end_shader_mode_3d(h: WebGpuPassHandle) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b =>
+        flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d)
+        b.s3d.clear_active()
+        true
     }
-    fn is_mesh_gpu_valid(id: fletch_core.GpuMeshId) -> bool {
-        Shared.with_mutex(state) { r => r.is_mesh_gpu_valid(id) }
+}
+priv fn WebGpuPassHandle.h_draw_shader(h: WebGpuPassHandle, id: fletch_core.ShaderId, time: f32, seed: f32) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b =>
+        let dst = fletch_core.RectF.new(0.0f32, 0.0f32, b.rec.active_width().to_f32(), b.rec.active_height().to_f32())
+        b.s2d.push_draw(mut b.rec, id, fletch_core.TextureId.NONE, fletch_core.TextureId.NONE, dst, time, seed)
+        true
     }
-    fn draw_mesh_gpu(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba) {
-        let insts: [fletch_3d.Instance3D; 1] = [fletch_3d.Instance3D.from_transform(transform, tint)]
-        let no_skin: [math.Mat4; 0] = []
-        Shared.with_mutex(state) { mut r => Shared.with_mutex(s3d_state) { mut s3d => r.draw_mesh_gpu_with_s3d(mut s3d, id, insts, texture, no_skin, false, true) } }
+}
+priv fn WebGpuPassHandle.h_draw_shader_quad(h: WebGpuPassHandle, id: fletch_core.ShaderId, dst: fletch_core.RectF, time: f32, seed: f32) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b =>
+        b.s2d.push_draw(mut b.rec, id, fletch_core.TextureId.NONE, fletch_core.TextureId.NONE, dst, time, seed)
+        true
     }
-    fn draw_mesh_gpu_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) {
-        let no_skin: [math.Mat4; 0] = []
-        Shared.with_mutex(state) { mut r => Shared.with_mutex(s3d_state) { mut s3d => r.draw_mesh_gpu_with_s3d(mut s3d, id, instances, texture, no_skin, false, true) } }
+}
+priv fn WebGpuPassHandle.h_draw_shader_texture(h: WebGpuPassHandle, id: fletch_core.ShaderId, tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32, seed: f32) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b =>
+        b.s2d.push_draw(mut b.rec, id, tex, fletch_core.TextureId.NONE, dst, time, seed)
+        true
     }
-    fn set_mesh_gpu_skin(id: fletch_core.GpuMeshId, joints: [u8], weights: [f32]) -> bool {
-        Shared.with_mutex(state) { mut r => r.set_mesh_gpu_skin(id, joints, weights) }
+}
+priv fn WebGpuPassHandle.h_draw_shader_texture_depth(h: WebGpuPassHandle, id: fletch_core.ShaderId, tex: fletch_core.TextureId, depth_tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32, seed: f32) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b =>
+        b.s2d.push_draw(mut b.rec, id, tex, depth_tex, dst, time, seed)
+        true
     }
-    fn draw_mesh_gpu_skinned(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba, skin_mats: [math.Mat4]) {
-        let insts: [fletch_3d.Instance3D; 1] = [fletch_3d.Instance3D.from_transform(transform, tint)]
-        Shared.with_mutex(state) { mut r => Shared.with_mutex(s3d_state) { mut s3d => r.draw_mesh_gpu_with_s3d(mut s3d, id, insts, texture, skin_mats, true, true) } }
+}
+priv fn WebGpuPassHandle.h_draw_shader_quads(h: WebGpuPassHandle, id: fletch_core.ShaderId, tex: fletch_core.TextureId, quads: [fletch_2d.ShaderQuad2D], time: f32, seed: f32) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b =>
+        b.s2d.push_quads_draw(mut b.rec, id, tex, quads, time, seed)
+        true
     }
-    fn draw_mesh_gpu_skinned_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId, skin_mats: [math.Mat4]) {
-        Shared.with_mutex(state) { mut r => Shared.with_mutex(s3d_state) { mut s3d => r.draw_mesh_gpu_with_s3d(mut s3d, id, instances, texture, skin_mats, true, true) } }
+}
+priv fn WebGpuPassHandle.h_set_shader_aux_texture(h: WebGpuPassHandle, slot: u32, tex: fletch_core.TextureId) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.s2d.set_aux_texture(slot, tex); true }
+}
+priv fn WebGpuPassHandle.h_clear_shader_aux_textures(h: WebGpuPassHandle) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.s2d.clear_aux_textures(); true }
+}
+priv fn WebGpuPassHandle.h_draw_postfx_depth(h: WebGpuPassHandle, pass: fletch_2d.PostFxPass, color_tex: fletch_core.TextureId, depth_tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.rec.push_postfx_cmd_gpu(pass, color_tex, depth_tex, dst, time); true }
+}
+priv fn WebGpuPassHandle.h_draw_postfx(h: WebGpuPassHandle, pass: fletch_2d.PostFxPass, tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.rec.push_postfx_cmd_gpu(pass, tex, fletch_core.TextureId.NONE, dst, time); true }
+}
+priv fn WebGpuPassHandle.h_enable_gpu_meshes(h: WebGpuPassHandle) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.rec.gpu_mesh_export_enabled = true; true }
+}
+priv fn WebGpuPassHandle.h_resize(h: WebGpuPassHandle, width: u32, height: u32) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.rec.resize(width, height); true }
+}
+priv fn WebGpuPassHandle.h_invalidate_gpu_caches(h: WebGpuPassHandle) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b =>
+        b.rec.invalidate_gpu_caches()
+        b.s2d.c2d_cached_flags.clear()
+        b.s2d.c2d_dirty = true
+        b.s3d.c3d_dirty = true
+        true
     }
-    fn begin_render_state_3d(rs: fletch_core.RenderState3D) {
-        Shared.with_mutex(state) { mut r => Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d) }; r.render_state_3d = rs; r.render_state_3d_active = true }
+}
+priv fn WebGpuPassHandle.h_reuse_cached_texture(h: WebGpuPassHandle, width: u32, height: u32, srgb: bool) -> fletch_core.TextureId {
+    std.hot.try_with_box_mut<WebGpuPassBundle, fletch_core.TextureId>(h.raw) { mut b => b.rec.reuse_cached_texture(width, height, srgb) } ?? fletch_core.TextureId.NONE
+}
+priv fn WebGpuPassHandle.h_export_gpu_meshes(h: WebGpuPassHandle, mut out_desc: [WebMeshDesc], mut out_verts: [WebVertex3D], mut out_indices: [u32], mut out_counts: [u32]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<WebGpuPassBundle>(h.raw) else { return 0u32 }
+    let res = export_gpu_meshes_direct(mut b.rec, mut out_desc, mut out_verts, mut out_indices, mut out_counts)
+    let _ = std.hot.try_box_put<WebGpuPassBundle>(h.raw, move b)
+    res
+}
+priv fn WebGpuPassHandle.h_reset_frame(h: WebGpuPassHandle) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b =>
+        b.rec.reset_frame()
+        b.s3d.reset_frame()
+        b.s2d.reset_frame()
+        true
     }
-    fn end_render_state_3d() {
-        Shared.with_mutex(state) { mut r => Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d) }; r.render_state_3d = fletch_core.RenderState3D.default(); r.render_state_3d_active = false }
-    }
-    fn load_texture_from_image(img: image.Image) -> fletch_core.TextureId {
-        Shared.with_mutex(state) { mut r => r.load_texture_impl(img, false) }
-    }
-    fn load_texture_srgb(img: image.Image) -> fletch_core.TextureId {
-        Shared.with_mutex(state) { mut r => r.load_texture_impl(img, true) }
-    }
-    fn supports_compressed_texture(format: fletch_core.CompressedTextureFormat) -> bool {
-        Shared.with_mutex(state) { r => (r.compressed_tex_caps_mask & (1u32 << format.to_u32())) != 0u32 }
-    }
-    fn load_texture_compressed(width: u32, height: u32, format: fletch_core.CompressedTextureFormat, mip_bytes: [u8], mip_offsets: [u64], mip_sizes: [u64]) -> fletch_core.TextureId {
-        Shared.with_mutex(state) { mut r => r.stage_compressed_texture(width, height, format, mip_bytes, mip_offsets, mip_sizes) }
-    }
-    fn update_texture(id: fletch_core.TextureId, img: image.Image) -> bool {
-        Shared.with_mutex(state) { mut r => r.update_texture_impl(id, img) }
-    }
-    fn update_texture_rec(id: fletch_core.TextureId, rec: fletch_core.Rect, pixels: [u8]) -> bool {
-        Shared.with_mutex(state) { mut r => r.update_texture_rec_impl(id, rec, pixels) }
-    }
-    fn set_texture_filter(id: fletch_core.TextureId, filter: fletch_core.TextureFilter) {
-        Shared.with_mutex(state) { mut r => Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d) }; r.flush_2d_gpu(); r.textures.set_filter(id, filter) }
-    }
-    fn set_texture_wrap(id: fletch_core.TextureId, wrap: fletch_core.TextureWrap) {
-        Shared.with_mutex(state) { mut r => Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d) }; r.flush_2d_gpu(); r.textures.set_wrap(id, wrap) }
-    }
-    fn set_texture_anisotropy(id: fletch_core.TextureId, max_anisotropy: u32) {
-        Shared.with_mutex(state) { mut r => Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d) }; r.flush_2d_gpu(); r.textures.set_anisotropy(id, max_anisotropy) }
-    }
-    fn gen_texture_mipmaps(id: fletch_core.TextureId) -> bool {
-        Shared.with_mutex(state) { mut r => r.gen_texture_mipmaps_impl(id) }
-    }
-    fn unload_texture(id: fletch_core.TextureId) -> bool {
-        Shared.with_mutex(state) { mut r =>
-            if !r.can_unload_texture(id) { return false }
-            Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d) }
-            r.flush_2d_gpu()
-            r.unload_texture_after_flush(id)
-        }
-    }
-    fn is_texture_valid(id: fletch_core.TextureId) -> bool {
-        Shared.with_mutex(state) { r => r.textures.is_valid(id) }
-    }
-    fn begin_blend_mode(mode: fletch_core.BlendMode) {
-        Shared.with_mutex(state) { mut r => Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d) }; r.flush_2d_gpu(); r.blend_mode = mode }
-    }
-    fn end_blend_mode() {
-        Shared.with_mutex(state) { mut r => Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d) }; r.flush_2d_gpu(); r.blend_mode = .Alpha }
-    }
-    fn begin_scissor_mode(x: i32, y: i32, w: i32, h: i32) {
-        Shared.with_mutex(state) { mut r => r.flush_2d_gpu(); r.scissor = .Some(fletch_core.Rect { x, y, w, h }) }
-    }
-    fn end_scissor_mode() { Shared.with_mutex(state) { mut r => r.flush_2d_gpu(); r.scissor = .None } }
-    fn clear_stencil(val: u8) { Shared.with_mutex(state) { mut r => r.clear_stencil_impl(val, true) } }
-    fn set_stencil_mode(mode: fletch_2d.StencilMode) { Shared.with_mutex(state) { mut r => r.flush_2d_gpu(); r.stencil_mode = mode } }
-    fn stencil_mode() -> fletch_2d.StencilMode { Shared.with_mutex(state) { r => r.stencil_mode } }
-    fn load_render_texture(rt_w: u32, rt_h: u32) -> fletch_core.RenderTextureId {
-        Shared.with_mutex(state) { mut r => r.load_rt_gpu_ex(rt_w, rt_h, 1u32, false) }
-    }
-    fn load_render_texture_msaa(rt_w: u32, rt_h: u32, samples: u32) -> fletch_core.RenderTextureId {
-        Shared.with_mutex(state) { mut r => r.load_rt_gpu_ex(rt_w, rt_h, samples, false) }
-    }
-    fn load_render_texture_hdr(rt_w: u32, rt_h: u32, samples: u32) -> fletch_core.RenderTextureId {
-        Shared.with_mutex(state) { mut r => r.load_rt_gpu_ex(rt_w, rt_h, samples, true) }
-    }
-    fn copy_render_texture_depth(src: fletch_core.RenderTextureId, dst: fletch_core.RenderTextureId) -> bool {
-        Shared.with_mutex(state) { mut r => Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d) }; r.flush_2d_gpu(); r.copy_render_texture_depth(src, dst) }
-    }
-    fn copy_render_texture_color(src: fletch_core.RenderTextureId, dst: fletch_core.RenderTextureId) -> bool {
-        Shared.with_mutex(state) { mut r => Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d) }; r.flush_2d_gpu(); r.copy_render_texture_color(src, dst) }
-    }
-    fn unload_render_texture(rt: fletch_core.RenderTextureId) -> bool {
-        Shared.with_mutex(state) { mut r =>
-            if r.is_rt_bound(rt) { return false }
-            Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d) }
-            r.flush_2d_gpu()
-            let (ok, clear_slot) = r.unload_rt_after_flush(rt, true)
-            if clear_slot > 0u32 {
-                Shared.with_mutex(s2d_state) { mut s2d => s2d.clear_rt_draws(clear_slot); r.sync_draw_seq_after_clear_with_c2d(mut s2d) }
-            }
-            ok
-        }
-    }
-    fn is_render_texture_valid(rt: fletch_core.RenderTextureId) -> bool {
-        Shared.with_mutex(state) { r => r.render_targets.is_valid(rt) }
-    }
-    fn begin_texture_mode(rt: fletch_core.RenderTextureId) {
-        Shared.with_mutex(state) { mut r =>
-            Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d) }
-            r.flush_2d_gpu()
-            if r.render_targets.is_valid(rt) && r.map_rt_slot(rt) > 0u32 {
-                r.resumed_rt_dirty = false
-                r.target_stack.push(rt)
-                r.stamp_rt_pass(rt)
-            }
-        }
-    }
-    fn end_texture_mode() {
-        Shared.with_mutex(state) { mut r =>
-            if r.target_stack.len() == 0u64 { return }
-            Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d) }
-            r.flush_2d_gpu()
-            let _ = r.target_stack.try_pop()
-            r.resumed_rt_dirty = r.target_stack.len() > 0u64
-        }
-    }
-    fn load_shader_wgsl(id: str, source: str) -> fletch_core.ShaderId fails { fletch_2d.ShaderError } {
-        Shared.with_mutex(s2d_state) { mut s2d => s2d.load_wgsl(id, source)? }
-    }
-    fn unload_shader(id: fletch_core.ShaderId) -> bool {
-        Shared.with_mutex(s2d_state) { mut s2d => s2d.unload(id) }
-    }
-    fn is_shader_valid(id: fletch_core.ShaderId) -> bool {
-        Shared.with_mutex(s2d_state) { s2d => s2d.is_valid(id) }
-    }
-    fn set_shader_f32(id: fletch_core.ShaderId, name: str, value: f32) -> bool {
-        Shared.with_mutex(s2d_state) { mut s2d =>
-            match std.mem.replace(mut s2d.shaders_2d, .None) {
-                .Some(sm) => { let ok = sm.set_f32(id, name, value); s2d.shaders_2d = .Some(move sm); ok }
-                .None => false,
-            }
-        }
-    }
-    fn set_shader_vec2(id: fletch_core.ShaderId, name: str, v: math.Vec2) -> bool {
-        Shared.with_mutex(s2d_state) { mut s2d =>
-            match std.mem.replace(mut s2d.shaders_2d, .None) {
-                .Some(sm) => { let ok = sm.set_vec2(id, name, v); s2d.shaders_2d = .Some(move sm); ok }
-                .None => false,
-            }
-        }
-    }
-    fn set_shader_vec3(id: fletch_core.ShaderId, name: str, v: math.Vec3) -> bool {
-        Shared.with_mutex(s2d_state) { mut s2d =>
-            match std.mem.replace(mut s2d.shaders_2d, .None) {
-                .Some(sm) => { let ok = sm.set_vec3(id, name, v); s2d.shaders_2d = .Some(move sm); ok }
-                .None => false,
-            }
-        }
-    }
-    fn set_shader_vec4(id: fletch_core.ShaderId, name: str, v: math.Vec4) -> bool {
-        Shared.with_mutex(s2d_state) { mut s2d =>
-            match std.mem.replace(mut s2d.shaders_2d, .None) {
-                .Some(sm) => { let ok = sm.set_vec4(id, name, v); s2d.shaders_2d = .Some(move sm); ok }
-                .None => false,
-            }
-        }
-    }
-    fn set_shader_color(id: fletch_core.ShaderId, name: str, c: fletch_core.Rgba) -> bool {
-        Shared.with_mutex(s2d_state) { mut s2d =>
-            match std.mem.replace(mut s2d.shaders_2d, .None) {
-                .Some(sm) => { let ok = sm.set_color(id, name, c); s2d.shaders_2d = .Some(move sm); ok }
-                .None => false,
-            }
-        }
-    }
-    fn load_shader_3d_wgsl(id: str, source: str) -> fletch_core.Shader3DId fails { fletch_2d.ShaderError } {
-        Shared.with_mutex(s3d_state) { mut s3d => s3d.load_wgsl(id, source)? }
-    }
-    fn unload_shader_3d(id: fletch_core.Shader3DId) -> bool { Shared.with_mutex(s3d_state) { mut s3d => s3d.unload(id) } }
-    fn is_shader_3d_valid(id: fletch_core.Shader3DId) -> bool { Shared.with_mutex(s3d_state) { s3d => s3d.is_valid(id) } }
-    fn set_shader_3d_f32(id: fletch_core.Shader3DId, name: str, value: f32) -> bool { Shared.with_mutex(s3d_state) { mut s3d => s3d.set_f32(id, name, value) } }
-    fn set_shader_3d_vec2(id: fletch_core.Shader3DId, name: str, v: math.Vec2) -> bool { Shared.with_mutex(s3d_state) { mut s3d => s3d.set_vec2(id, name, v) } }
-    fn set_shader_3d_vec3(id: fletch_core.Shader3DId, name: str, v: math.Vec3) -> bool { Shared.with_mutex(s3d_state) { mut s3d => s3d.set_vec3(id, name, v) } }
-    fn set_shader_3d_vec4(id: fletch_core.Shader3DId, name: str, v: math.Vec4) -> bool { Shared.with_mutex(s3d_state) { mut s3d => s3d.set_vec4(id, name, v) } }
-    fn set_shader_3d_vec4_at(id: fletch_core.Shader3DId, name: str, index: u32, v: math.Vec4) -> bool { Shared.with_mutex(s3d_state) { mut s3d => s3d.set_vec4_at(id, name, index, v) } }
-    fn set_shader_3d_color(id: fletch_core.Shader3DId, name: str, c: fletch_core.Rgba) -> bool { Shared.with_mutex(s3d_state) { mut s3d => s3d.set_color(id, name, c) } }
-    fn set_shader_3d_texture(id: fletch_core.Shader3DId, tex: fletch_core.TextureId) -> bool { Shared.with_mutex(s3d_state) { mut s3d => s3d.set_aux_texture(id, tex) } }
-    fn set_shader_3d_texture_slot(id: fletch_core.Shader3DId, slot: u32, tex: fletch_core.TextureId) -> bool { Shared.with_mutex(s3d_state) { mut s3d => s3d.set_aux_texture_slot(id, slot, tex) } }
-    fn set_shader_3d_scene_depth(id: fletch_core.Shader3DId, depth_tex: fletch_core.TextureId) -> bool { Shared.with_mutex(s3d_state) { mut s3d => s3d.set_scene_depth_texture(id, depth_tex) } }
-    fn begin_shader_mode_3d(id: fletch_core.Shader3DId, time: f32) {
-        Shared.with_mutex(state) { mut r =>
-            Shared.with_mutex(s3d_state) { mut s3d =>
-                flush_3d_gpu_with_s3d(mut r, mut s3d)
-                if s3d.is_valid(id) { s3d.active_shader_3d = id; s3d.active_shader_3d_time = time }
-            }
-        }
-    }
-    fn end_shader_mode_3d() {
-        Shared.with_mutex(state) { mut r =>
-            Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d); s3d.clear_active() }
-        }
-    }
-    fn draw_shader(id: fletch_core.ShaderId, time: f32, seed: f32) {
-        Shared.with_mutex(state) { mut r =>
-            let dst = fletch_core.RectF.new(0.0f32, 0.0f32, r.active_width().to_f32(), r.active_height().to_f32())
-            Shared.with_mutex(s2d_state) { mut s2d => s2d.push_draw(mut r, id, fletch_core.TextureId.NONE, fletch_core.TextureId.NONE, dst, time, seed) }
-        }
-    }
-    fn draw_shader_quad(id: fletch_core.ShaderId, dst: fletch_core.RectF, time: f32, seed: f32) {
-        Shared.with_mutex(state) { mut r =>
-            Shared.with_mutex(s2d_state) { mut s2d => s2d.push_draw(mut r, id, fletch_core.TextureId.NONE, fletch_core.TextureId.NONE, dst, time, seed) }
-        }
-    }
-    fn draw_shader_texture(id: fletch_core.ShaderId, tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32, seed: f32) {
-        Shared.with_mutex(state) { mut r =>
-            Shared.with_mutex(s2d_state) { mut s2d => s2d.push_draw(mut r, id, tex, fletch_core.TextureId.NONE, dst, time, seed) }
-        }
-    }
-    fn draw_shader_texture_depth(id: fletch_core.ShaderId, tex: fletch_core.TextureId, depth_tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32, seed: f32) {
-        Shared.with_mutex(state) { mut r =>
-            Shared.with_mutex(s2d_state) { mut s2d => s2d.push_draw(mut r, id, tex, depth_tex, dst, time, seed) }
-        }
-    }
-    fn draw_shader_quads(id: fletch_core.ShaderId, tex: fletch_core.TextureId, quads: [fletch_2d.ShaderQuad2D], time: f32, seed: f32) {
-        Shared.with_mutex(state) { mut r =>
-            Shared.with_mutex(s2d_state) { mut s2d => s2d.push_quads_draw(mut r, id, tex, quads, time, seed) }
-        }
-    }
-    fn set_shader_aux_texture(slot: u32, tex: fletch_core.TextureId) {
-        Shared.with_mutex(s2d_state) { mut s2d => s2d.set_aux_texture(slot, tex) }
-    }
-    fn clear_shader_aux_textures() {
-        Shared.with_mutex(s2d_state) { mut s2d => s2d.clear_aux_textures() }
-    }
-    fn draw_postfx_depth(pass: fletch_2d.PostFxPass, color_tex: fletch_core.TextureId, depth_tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32) {
-        Shared.with_mutex(state) { mut r => r.push_postfx_cmd_gpu(pass, color_tex, depth_tex, dst, time) }
-    }
-    fn draw_postfx(pass: fletch_2d.PostFxPass, tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32) {
-        Shared.with_mutex(state) { mut r => r.push_postfx_cmd_gpu(pass, tex, fletch_core.TextureId.NONE, dst, time) }
-    }
+}
+priv fn WebGpuPassHandle.h_export_frame(
+    h: WebGpuPassHandle,
+    mut out_v3: [WebVertex3D], mut out_i3: [u32], mut out_d3: [WebDraw3DItem], mut out_u3: [WebUniforms3D],
+    mut out_v2: [WebVertex2D], mut out_i2: [u32], mut out_d2: [WebDraw2DItem],
+    mut out_tex_desc: [WebTexUpload], mut out_tex_px: [u8], mut out_hdr: WebSceneHeader,
+) -> u32 {
+    let .Some(b) = std.hot.try_box_take<WebGpuPassBundle>(h.raw) else { return 0u32 }
+    flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d)
+    b.rec.flush_2d_gpu()
+    let res = export_frame_direct(b.rec, mut out_v3, mut out_i3, mut out_d3, mut out_u3, mut out_v2, mut out_i2, mut out_d2, mut out_tex_desc, mut out_tex_px, mut out_hdr)
+    let _ = std.hot.try_box_put<WebGpuPassBundle>(h.raw, move b)
+    res
+}
+priv fn WebGpuPassHandle.h_export_m15_ext(
+    h: WebGpuPassHandle,
+    mut out_shadow_d3: [WebDraw3DExItem], mut out_d3_ex: [WebDraw3DExItem], mut out_inst: [WebInstance3D],
+    mut out_d2_ex: [WebDraw2DExItem], mut out_rt_desc: [WebRtDesc], mut out_postfx: [WebPostFxCmd],
+    mut out_env: WebEnvShadowUniforms, mut out_sky: WebSkyboxUniforms, mut out_ext_hdr: WebM15ExtHeader,
+) -> u32 {
+    let .Some(b) = std.hot.try_box_take<WebGpuPassBundle>(h.raw) else { return 0u32 }
+    flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d)
+    b.rec.flush_2d_gpu()
+    b.s3d.ensure_sources()
+    let l3 = (b.s3d.c3d_descs.len().to_u32(), b.s3d.c3d_draws.len().to_u32(), b.s3d.c3d_src_bytes.len().to_u32())
+    b.s2d.ensure_sources()
+    let l2 = (b.s2d.c2d_descs.len().to_u32(), b.s2d.c2d_draws.len().to_u32(), b.s2d.total_src_bytes().to_u32())
+    let res = export_m15_ext_direct(mut b.rec, mut out_shadow_d3, mut out_d3_ex, mut out_inst, mut out_d2_ex, mut out_rt_desc, mut out_postfx, mut out_env, mut out_sky, mut out_ext_hdr, l3, l2)
+    let _ = std.hot.try_box_put<WebGpuPassBundle>(h.raw, move b)
+    res
+}
+priv fn WebGpuPassHandle.h_export_ext_3d(h: WebGpuPassHandle, mut out_ext: WebExt3DUniforms) -> u32 {
+    let .Some(b) = std.hot.try_box_take<WebGpuPassBundle>(h.raw) else { return 0u32 }
+    out_ext = b.rec.last_ext3d
+    let res = if b.rec.has_ext3d_frame { 1u32 } else { 0u32 }
+    let _ = std.hot.try_box_put<WebGpuPassBundle>(h.raw, move b)
+    res
+}
+priv fn WebGpuPassHandle.h_export_ext_3d_palette(h: WebGpuPassHandle, mut out_ext3d: [WebExt3DUniforms], mut out_d3_ext_idx: [u32]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<WebGpuPassBundle>(h.raw) else { return 0u32 }
+    let res = export_ext_3d_palette_direct(b.rec, mut out_ext3d, mut out_d3_ext_idx)
+    let _ = std.hot.try_box_put<WebGpuPassBundle>(h.raw, move b)
+    res
+}
+priv fn WebGpuPassHandle.h_reuse_cached_shader_2d(h: WebGpuPassHandle, id: fletch_core.ShaderId, uses_tex: bool, uses_depth: bool, uses_screen: bool, uses_quad: bool) -> fletch_core.ShaderId {
+    let fl = pack_c2d_desc_flags(uses_tex, uses_depth, uses_screen, uses_quad)
+    std.hot.try_with_box_mut<WebGpuPassBundle, fletch_core.ShaderId>(h.raw) { mut b => b.s2d.mark_cached(id, fl) } ?? id
+}
+priv fn WebGpuPassHandle.h_export_custom_shaders_3d(h: WebGpuPassHandle, mut out_descs: [WebShader3DDesc], mut out_draws: [WebShader3DDraw], mut out_src: [u8]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<WebGpuPassBundle>(h.raw) else { return 0u32 }
+    flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d)
+    let res = export_custom_shaders_3d_direct(mut b.s3d, mut out_descs, mut out_draws, mut out_src)
+    let _ = std.hot.try_box_put<WebGpuPassBundle>(h.raw, move b)
+    res
+}
+priv fn WebGpuPassHandle.h_export_custom_shaders_2d(h: WebGpuPassHandle, mut out_descs: [WebShader2DDesc], mut out_draws: [WebShader2DDraw], mut out_src: [u8]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<WebGpuPassBundle>(h.raw) else { return 0u32 }
+    b.rec.flush_2d_gpu()
+    b.s2d.ensure_sources()
+    let res = export_custom_shaders_2d_direct(b.s2d, mut out_descs, mut out_draws, mut out_src)
+    let _ = std.hot.try_box_put<WebGpuPassBundle>(h.raw, move b)
+    res
+}
+priv fn WebGpuPassHandle.h_export_tangents_3d(h: WebGpuPassHandle, mut out_v3_tangs: [f32], mut out_mesh_descs: [u32], mut out_mesh_tangs: [f32], mut out_counts: [u32]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<WebGpuPassBundle>(h.raw) else { return 0u32 }
+    let res = export_tangents_3d_direct(mut b.rec, mut out_v3_tangs, mut out_mesh_descs, mut out_mesh_tangs, mut out_counts)
+    let _ = std.hot.try_box_put<WebGpuPassBundle>(h.raw, move b)
+    res
+}
+priv fn WebGpuPassHandle.h_export_skins_3d(h: WebGpuPassHandle, mut out_mesh_descs: [u32], mut out_joints: [u8], mut out_weights: [f32], mut out_palettes: [f32], mut out_bindings: [u32], mut out_counts: [u32]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<WebGpuPassBundle>(h.raw) else { return 0u32 }
+    let res = export_skins_3d_direct(b.rec, mut out_mesh_descs, mut out_joints, mut out_weights, mut out_palettes, mut out_bindings, mut out_counts)
+    let _ = std.hot.try_box_put<WebGpuPassBundle>(h.raw, move b)
+    res
+}
+priv fn WebGpuPassHandle.h_set_compressed_texture_caps(h: WebGpuPassHandle, mask: u32) {
+    let _ = std.hot.try_with_box_mut<WebGpuPassBundle, bool>(h.raw) { mut b => b.rec.compressed_tex_caps_mask = mask; true }
+}
+priv fn WebGpuPassHandle.h_export_compressed_textures(h: WebGpuPassHandle, mut out_descs: [WebCompressedTexDesc], mut out_bytes: [u8]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<WebGpuPassBundle>(h.raw) else { return 0u32 }
+    let res = export_compressed_textures_direct(b.rec, mut out_descs, mut out_bytes)
+    let _ = std.hot.try_box_put<WebGpuPassBundle>(h.raw, move b)
+    res
+}
+
+/// Persistent GPU-pass Wasm32 layer backed by a caller-owned `WebGpuPassHandle` (zero teardown on `provide` exit).
+pub layer fletch_web.GpuPassCanvasFromHandle(handle: WebGpuPassHandle): fletch_2d.Draw, fletch_3d.Draw3D, fletch_web.FrameControl {
+    fn width() -> u32 { handle.h_width() }
+    fn height() -> u32 { handle.h_height() }
+    fn clear(c: fletch_core.Rgba) { handle.h_clear(c) }
+    fn begin_mode_2d(camera: fletch_core.Camera2D) { handle.h_begin_mode_2d(camera) }
+    fn end_mode_2d() { handle.h_end_mode_2d() }
+    fn push_triangle(v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, texture: fletch_core.TextureId) { handle.h_push_triangle(v0, v1, v2, texture) }
+    fn push_quad(v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, v3: fletch_2d.Vertex2D, texture: fletch_core.TextureId) { handle.h_push_quad(v0, v1, v2, v3, texture) }
+    fn push_mesh(vertices: [fletch_2d.Vertex2D], indices: [u32], texture: fletch_core.TextureId) { handle.h_push_mesh(vertices, indices, texture) }
+    fn flush() { handle.h_flush() }
+    fn begin_mode_3d(camera: fletch_3d.Camera3D) { handle.h_begin_mode_3d(camera) }
+    fn end_mode_3d() { handle.h_end_mode_3d() }
+    fn set_light_3d(light: fletch_3d.DirLight) { handle.h_set_light_3d(light) }
+    fn set_light_rig_3d(rig: fletch_3d.LightRig) { handle.h_set_light_rig_3d(rig) }
+    fn set_material_3d(mat: fletch_3d.Material3D) { handle.h_set_material_3d(mat) }
+    fn set_material_maps_3d(maps: fletch_3d.PbrMaterialMaps) { handle.h_set_material_maps_3d(maps) }
+    fn set_material_ext_3d(ext: fletch_3d.Material3DExt) { handle.h_set_material_ext_3d(ext) }
+    fn get_material_state_3d() -> (fletch_3d.Material3D, fletch_3d.PbrMaterialMaps, fletch_3d.Material3DExt) { handle.h_get_material_state_3d() }
+    fn set_fog_3d(fog: fletch_3d.Fog3D) { handle.h_set_fog_3d(fog) }
+    fn set_extra_lights_3d(extra: fletch_3d.ExtraLights3D) { handle.h_set_extra_lights_3d(extra) }
+    fn push_triangle_3d(v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, texture: fletch_core.TextureId) { handle.h_push_triangle_3d(v0, v1, v2, texture) }
+    fn push_quad_3d(v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, v3: fletch_3d.Vertex3D, texture: fletch_core.TextureId) { handle.h_push_quad_3d(v0, v1, v2, v3, texture) }
+    fn push_mesh_3d(mesh: fletch_3d.Mesh3D, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba) { handle.h_push_mesh_3d(mesh, transform, texture, tint) }
+    fn flush_3d() { handle.h_flush_3d() }
+    fn begin_shadow_pass_3d(config: fletch_3d.ShadowConfig) { handle.h_begin_shadow_pass_3d(config) }
+    fn begin_shadow_cascade_3d(cascade: u32, config: fletch_3d.CsmShadowConfig) { handle.h_begin_shadow_cascade_3d(cascade, config) }
+    fn end_shadow_pass_3d() { handle.h_end_shadow_pass_3d() }
+    fn clear_shadow_map_3d() { handle.h_clear_shadow_map_3d() }
+    fn set_ibl_3d(sky: fletch_3d.Skybox3D) { handle.h_set_ibl_3d(sky) }
+    fn set_env_map_3d(tex: fletch_core.TextureId) { handle.h_set_env_map_3d(tex) }
+    fn draw_skybox_3d(sky: fletch_3d.Skybox3D) { handle.h_draw_skybox_3d(sky) }
+    fn draw_mesh_instanced_3d(mesh: fletch_3d.Mesh3D, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) { handle.h_draw_mesh_instanced_3d(mesh, instances, texture) }
+    fn load_mesh_gpu(mesh: fletch_3d.Mesh3D) -> fletch_core.GpuMeshId { handle.h_load_mesh_gpu(mesh) }
+    fn update_mesh_gpu(id: fletch_core.GpuMeshId, mesh: fletch_3d.Mesh3D) -> bool { handle.h_update_mesh_gpu(id, mesh) }
+    fn unload_mesh_gpu(id: fletch_core.GpuMeshId) -> bool { handle.h_unload_mesh_gpu(id) }
+    fn is_mesh_gpu_valid(id: fletch_core.GpuMeshId) -> bool { handle.h_is_mesh_gpu_valid(id) }
+    fn draw_mesh_gpu(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba) { handle.h_draw_mesh_gpu(id, transform, texture, tint) }
+    fn draw_mesh_gpu_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) { handle.h_draw_mesh_gpu_instanced(id, instances, texture) }
+    fn set_mesh_gpu_skin(id: fletch_core.GpuMeshId, joints: [u8], weights: [f32]) -> bool { handle.h_set_mesh_gpu_skin(id, joints, weights) }
+    fn draw_mesh_gpu_skinned(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba, skin_mats: [math.Mat4]) { handle.h_draw_mesh_gpu_skinned(id, transform, texture, tint, skin_mats) }
+    fn draw_mesh_gpu_skinned_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId, skin_mats: [math.Mat4]) { handle.h_draw_mesh_gpu_skinned_instanced(id, instances, texture, skin_mats) }
+    fn begin_render_state_3d(rs: fletch_core.RenderState3D) { handle.h_begin_render_state_3d(rs) }
+    fn end_render_state_3d() { handle.h_end_render_state_3d() }
+    fn load_texture_from_image(img: image.Image) -> fletch_core.TextureId { handle.h_load_texture_from_image(img) }
+    fn load_texture_srgb(img: image.Image) -> fletch_core.TextureId { handle.h_load_texture_srgb(img) }
+    fn supports_compressed_texture(format: fletch_core.CompressedTextureFormat) -> bool { handle.h_supports_compressed_texture(format) }
+    fn load_texture_compressed(width: u32, height: u32, format: fletch_core.CompressedTextureFormat, mip_bytes: [u8], mip_offsets: [u64], mip_sizes: [u64]) -> fletch_core.TextureId { handle.h_load_texture_compressed(width, height, format, mip_bytes, mip_offsets, mip_sizes) }
+    fn update_texture(id: fletch_core.TextureId, img: image.Image) -> bool { handle.h_update_texture(id, img) }
+    fn update_texture_rec(id: fletch_core.TextureId, rec: fletch_core.Rect, pixels: [u8]) -> bool { handle.h_update_texture_rec(id, rec, pixels) }
+    fn set_texture_filter(id: fletch_core.TextureId, filter: fletch_core.TextureFilter) { handle.h_set_texture_filter(id, filter) }
+    fn set_texture_wrap(id: fletch_core.TextureId, wrap: fletch_core.TextureWrap) { handle.h_set_texture_wrap(id, wrap) }
+    fn set_texture_anisotropy(id: fletch_core.TextureId, max_anisotropy: u32) { handle.h_set_texture_anisotropy(id, max_anisotropy) }
+    fn gen_texture_mipmaps(id: fletch_core.TextureId) -> bool { handle.h_gen_texture_mipmaps(id) }
+    fn unload_texture(id: fletch_core.TextureId) -> bool { handle.h_unload_texture(id) }
+    fn is_texture_valid(id: fletch_core.TextureId) -> bool { handle.h_is_texture_valid(id) }
+    fn begin_blend_mode(mode: fletch_core.BlendMode) { handle.h_begin_blend_mode(mode) }
+    fn end_blend_mode() { handle.h_end_blend_mode() }
+    fn begin_scissor_mode(x: i32, y: i32, w: i32, h: i32) { handle.h_begin_scissor_mode(x, y, w, h) }
+    fn end_scissor_mode() { handle.h_end_scissor_mode() }
+    fn clear_stencil(val: u8) { handle.h_clear_stencil(val) }
+    fn set_stencil_mode(mode: fletch_2d.StencilMode) { handle.h_set_stencil_mode(mode) }
+    fn stencil_mode() -> fletch_2d.StencilMode { handle.h_stencil_mode() }
+    fn load_render_texture(rt_w: u32, rt_h: u32) -> fletch_core.RenderTextureId { handle.h_load_render_texture(rt_w, rt_h) }
+    fn load_render_texture_msaa(rt_w: u32, rt_h: u32, samples: u32) -> fletch_core.RenderTextureId { handle.h_load_render_texture_msaa(rt_w, rt_h, samples) }
+    fn load_render_texture_hdr(rt_w: u32, rt_h: u32, samples: u32) -> fletch_core.RenderTextureId { handle.h_load_render_texture_hdr(rt_w, rt_h, samples) }
+    fn copy_render_texture_depth(src: fletch_core.RenderTextureId, dst: fletch_core.RenderTextureId) -> bool { handle.h_copy_render_texture_depth(src, dst) }
+    fn copy_render_texture_color(src: fletch_core.RenderTextureId, dst: fletch_core.RenderTextureId) -> bool { handle.h_copy_render_texture_color(src, dst) }
+    fn unload_render_texture(rt: fletch_core.RenderTextureId) -> bool { handle.h_unload_render_texture(rt) }
+    fn is_render_texture_valid(rt: fletch_core.RenderTextureId) -> bool { handle.h_is_render_texture_valid(rt) }
+    fn begin_texture_mode(rt: fletch_core.RenderTextureId) { handle.h_begin_texture_mode(rt) }
+    fn end_texture_mode() { handle.h_end_texture_mode() }
+    fn load_shader_wgsl(id: str, source: str) -> fletch_core.ShaderId fails { fletch_2d.ShaderError } { handle.h_load_shader_wgsl(id, source)? }
+    fn unload_shader(id: fletch_core.ShaderId) -> bool { handle.h_unload_shader(id) }
+    fn is_shader_valid(id: fletch_core.ShaderId) -> bool { handle.h_is_shader_valid(id) }
+    fn set_shader_f32(id: fletch_core.ShaderId, name: str, value: f32) -> bool { handle.h_set_shader_f32(id, name, value) }
+    fn set_shader_vec2(id: fletch_core.ShaderId, name: str, v: math.Vec2) -> bool { handle.h_set_shader_vec2(id, name, v) }
+    fn set_shader_vec3(id: fletch_core.ShaderId, name: str, v: math.Vec3) -> bool { handle.h_set_shader_vec3(id, name, v) }
+    fn set_shader_vec4(id: fletch_core.ShaderId, name: str, v: math.Vec4) -> bool { handle.h_set_shader_vec4(id, name, v) }
+    fn set_shader_color(id: fletch_core.ShaderId, name: str, c: fletch_core.Rgba) -> bool { handle.h_set_shader_color(id, name, c) }
+    fn load_shader_3d_wgsl(id: str, source: str) -> fletch_core.Shader3DId fails { fletch_2d.ShaderError } { handle.h_load_shader_3d_wgsl(id, source)? }
+    fn unload_shader_3d(id: fletch_core.Shader3DId) -> bool { handle.h_unload_shader_3d(id) }
+    fn is_shader_3d_valid(id: fletch_core.Shader3DId) -> bool { handle.h_is_shader_3d_valid(id) }
+    fn set_shader_3d_f32(id: fletch_core.Shader3DId, name: str, value: f32) -> bool { handle.h_set_shader_3d_f32(id, name, value) }
+    fn set_shader_3d_vec2(id: fletch_core.Shader3DId, name: str, v: math.Vec2) -> bool { handle.h_set_shader_3d_vec2(id, name, v) }
+    fn set_shader_3d_vec3(id: fletch_core.Shader3DId, name: str, v: math.Vec3) -> bool { handle.h_set_shader_3d_vec3(id, name, v) }
+    fn set_shader_3d_vec4(id: fletch_core.Shader3DId, name: str, v: math.Vec4) -> bool { handle.h_set_shader_3d_vec4(id, name, v) }
+    fn set_shader_3d_vec4_at(id: fletch_core.Shader3DId, name: str, index: u32, v: math.Vec4) -> bool { handle.h_set_shader_3d_vec4_at(id, name, index, v) }
+    fn set_shader_3d_color(id: fletch_core.Shader3DId, name: str, c: fletch_core.Rgba) -> bool { handle.h_set_shader_3d_color(id, name, c) }
+    fn set_shader_3d_texture(id: fletch_core.Shader3DId, tex: fletch_core.TextureId) -> bool { handle.h_set_shader_3d_texture(id, tex) }
+    fn set_shader_3d_texture_slot(id: fletch_core.Shader3DId, slot: u32, tex: fletch_core.TextureId) -> bool { handle.h_set_shader_3d_texture_slot(id, slot, tex) }
+    fn set_shader_3d_scene_depth(id: fletch_core.Shader3DId, depth_tex: fletch_core.TextureId) -> bool { handle.h_set_shader_3d_scene_depth(id, depth_tex) }
+    fn begin_shader_mode_3d(id: fletch_core.Shader3DId, time: f32) { handle.h_begin_shader_mode_3d(id, time) }
+    fn end_shader_mode_3d() { handle.h_end_shader_mode_3d() }
+    fn draw_shader(id: fletch_core.ShaderId, time: f32, seed: f32) { handle.h_draw_shader(id, time, seed) }
+    fn draw_shader_quad(id: fletch_core.ShaderId, dst: fletch_core.RectF, time: f32, seed: f32) { handle.h_draw_shader_quad(id, dst, time, seed) }
+    fn draw_shader_texture(id: fletch_core.ShaderId, tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32, seed: f32) { handle.h_draw_shader_texture(id, tex, dst, time, seed) }
+    fn draw_shader_texture_depth(id: fletch_core.ShaderId, tex: fletch_core.TextureId, depth_tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32, seed: f32) { handle.h_draw_shader_texture_depth(id, tex, depth_tex, dst, time, seed) }
+    fn draw_shader_quads(id: fletch_core.ShaderId, tex: fletch_core.TextureId, quads: [fletch_2d.ShaderQuad2D], time: f32, seed: f32) { handle.h_draw_shader_quads(id, tex, quads, time, seed) }
+    fn set_shader_aux_texture(slot: u32, tex: fletch_core.TextureId) { handle.h_set_shader_aux_texture(slot, tex) }
+    fn clear_shader_aux_textures() { handle.h_clear_shader_aux_textures() }
+    fn draw_postfx_depth(pass: fletch_2d.PostFxPass, color_tex: fletch_core.TextureId, depth_tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32) { handle.h_draw_postfx_depth(pass, color_tex, depth_tex, dst, time) }
+    fn draw_postfx(pass: fletch_2d.PostFxPass, tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32) { handle.h_draw_postfx(pass, tex, dst, time) }
     fn enable_gpu_passes() {}
-    fn enable_gpu_meshes() { Shared.with_mutex(state) { mut r => r.gpu_mesh_export_enabled = true } }
-    fn reuse_cached_texture(width: u32, height: u32, srgb: bool) -> fletch_core.TextureId {
-        Shared.with_mutex(state) { mut r => r.reuse_cached_texture(width, height, srgb) }
-    }
-    fn export_gpu_meshes(mut out_desc: [WebMeshDesc], mut out_verts: [WebVertex3D], mut out_indices: [u32], mut out_counts: [u32]) -> u32 {
-        export_gpu_meshes_impl(state, mut out_desc, mut out_verts, mut out_indices, mut out_counts)
-    }
-    fn reset_frame() {
-        Shared.with_mutex(state) { mut r =>
-            r.reset_frame()
-            Shared.with_mutex(s3d_state) { mut s3d => s3d.reset_frame() }
-            Shared.with_mutex(s2d_state) { mut s2d => s2d.reset_frame() }
-        }
-    }
+    fn enable_gpu_meshes() { handle.h_enable_gpu_meshes() }
+    fn resize(width: u32, height: u32) { handle.h_resize(width, height) }
+    fn invalidate_gpu_caches() { handle.h_invalidate_gpu_caches() }
+    fn reuse_cached_texture(width: u32, height: u32, srgb: bool) -> fletch_core.TextureId { handle.h_reuse_cached_texture(width, height, srgb) }
+    fn export_gpu_meshes(mut out_desc: [WebMeshDesc], mut out_verts: [WebVertex3D], mut out_indices: [u32], mut out_counts: [u32]) -> u32 { handle.h_export_gpu_meshes(mut out_desc, mut out_verts, mut out_indices, mut out_counts) }
+    fn reset_frame() { handle.h_reset_frame() }
     fn export_frame(
         mut out_v3: [WebVertex3D], mut out_i3: [u32], mut out_d3: [WebDraw3DItem], mut out_u3: [WebUniforms3D],
         mut out_v2: [WebVertex2D], mut out_i2: [u32], mut out_d2: [WebDraw2DItem],
         mut out_tex_desc: [WebTexUpload], mut out_tex_px: [u8], mut out_hdr: WebSceneHeader,
     ) -> u32 {
-        Shared.with_mutex(state) { mut r =>
-            Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d) }
-            r.flush_2d_gpu()
-        }
-        export_frame_impl(state, mut out_v3, mut out_i3, mut out_d3, mut out_u3, mut out_v2, mut out_i2, mut out_d2, mut out_tex_desc, mut out_tex_px, mut out_hdr)
+        handle.h_export_frame(mut out_v3, mut out_i3, mut out_d3, mut out_u3, mut out_v2, mut out_i2, mut out_d2, mut out_tex_desc, mut out_tex_px, mut out_hdr)
     }
     fn export_m15_ext(
         mut out_shadow_d3: [WebDraw3DExItem], mut out_d3_ex: [WebDraw3DExItem], mut out_inst: [WebInstance3D],
         mut out_d2_ex: [WebDraw2DExItem], mut out_rt_desc: [WebRtDesc], mut out_postfx: [WebPostFxCmd],
         mut out_env: WebEnvShadowUniforms, mut out_sky: WebSkyboxUniforms, mut out_ext_hdr: WebM15ExtHeader,
     ) -> u32 {
-        let (c3d_lens, c2d_lens) = Shared.with_mutex(state) { mut r =>
-            Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d) }
-            r.flush_2d_gpu()
-            let l3 = Shared.with_mutex(s3d_state) { mut s3d =>
-                s3d.ensure_sources()
-                (s3d.c3d_descs.len().to_u32(), s3d.c3d_draws.len().to_u32(), s3d.c3d_src_bytes.len().to_u32())
-            }
-            let l2 = Shared.with_mutex(s2d_state) { mut s2d =>
-                s2d.ensure_sources()
-                (s2d.c2d_descs.len().to_u32(), s2d.c2d_draws.len().to_u32(), s2d.total_src_bytes().to_u32())
-            }
-            (l3, l2)
-        }
-        export_m15_ext_impl(state, mut out_shadow_d3, mut out_d3_ex, mut out_inst, mut out_d2_ex, mut out_rt_desc, mut out_postfx, mut out_env, mut out_sky, mut out_ext_hdr, c3d_lens, c2d_lens)
+        handle.h_export_m15_ext(mut out_shadow_d3, mut out_d3_ex, mut out_inst, mut out_d2_ex, mut out_rt_desc, mut out_postfx, mut out_env, mut out_sky, mut out_ext_hdr)
     }
-    fn export_ext_3d(mut out_ext: WebExt3DUniforms) -> u32 {
-        Shared.with_mutex(state) { r => out_ext = r.last_ext3d; if r.has_ext3d_frame { 1u32 } else { 0u32 } }
+    fn export_ext_3d(mut out_ext: WebExt3DUniforms) -> u32 { handle.h_export_ext_3d(mut out_ext) }
+    fn export_ext_3d_palette(mut out_ext3d: [WebExt3DUniforms], mut out_d3_ext_idx: [u32]) -> u32 { handle.h_export_ext_3d_palette(mut out_ext3d, mut out_d3_ext_idx) }
+    fn reuse_cached_shader_2d(id: fletch_core.ShaderId, uses_tex: bool, uses_depth: bool, uses_screen: bool, uses_quad: bool) -> fletch_core.ShaderId { handle.h_reuse_cached_shader_2d(id, uses_tex, uses_depth, uses_screen, uses_quad) }
+    fn export_custom_shaders_3d(mut out_descs: [WebShader3DDesc], mut out_draws: [WebShader3DDraw], mut out_src: [u8]) -> u32 { handle.h_export_custom_shaders_3d(mut out_descs, mut out_draws, mut out_src) }
+    fn export_custom_shaders_2d(mut out_descs: [WebShader2DDesc], mut out_draws: [WebShader2DDraw], mut out_src: [u8]) -> u32 { handle.h_export_custom_shaders_2d(mut out_descs, mut out_draws, mut out_src) }
+    fn export_tangents_3d(mut out_v3_tangs: [f32], mut out_mesh_descs: [u32], mut out_mesh_tangs: [f32], mut out_counts: [u32]) -> u32 { handle.h_export_tangents_3d(mut out_v3_tangs, mut out_mesh_descs, mut out_mesh_tangs, mut out_counts) }
+    fn export_skins_3d(mut out_mesh_descs: [u32], mut out_joints: [u8], mut out_weights: [f32], mut out_palettes: [f32], mut out_bindings: [u32], mut out_counts: [u32]) -> u32 { handle.h_export_skins_3d(mut out_mesh_descs, mut out_joints, mut out_weights, mut out_palettes, mut out_bindings, mut out_counts) }
+    fn set_compressed_texture_caps(mask: u32) { handle.h_set_compressed_texture_caps(mask) }
+    fn export_compressed_textures(mut out_descs: [WebCompressedTexDesc], mut out_bytes: [u8]) -> u32 { handle.h_export_compressed_textures(mut out_descs, mut out_bytes) }
+}
+
+priv fn destroy_web_gpu_pass_handle(move h: WebGpuPassHandle) {
+    h.destroy()
+}
+
+/// GPU-pass Wasm32 layer with runtime custom 2D/PostFX and 3D shaders (`GpuPassCanvasLite` excludes `ShaderSlotMap`).
+pub layer fletch_web.GpuPassCanvas(width: u32, height: u32): fletch_2d.Draw, fletch_3d.Draw3D, fletch_web.FrameControl {
+    let handle: WebGpuPassHandle = WebGpuPassHandle.new(width, height)
+    defer destroy_web_gpu_pass_handle(move handle)
+
+    fn width() -> u32 { handle.h_width() }
+    fn height() -> u32 { handle.h_height() }
+    fn clear(c: fletch_core.Rgba) { handle.h_clear(c) }
+    fn begin_mode_2d(camera: fletch_core.Camera2D) { handle.h_begin_mode_2d(camera) }
+    fn end_mode_2d() { handle.h_end_mode_2d() }
+    fn push_triangle(v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, texture: fletch_core.TextureId) { handle.h_push_triangle(v0, v1, v2, texture) }
+    fn push_quad(v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, v3: fletch_2d.Vertex2D, texture: fletch_core.TextureId) { handle.h_push_quad(v0, v1, v2, v3, texture) }
+    fn push_mesh(vertices: [fletch_2d.Vertex2D], indices: [u32], texture: fletch_core.TextureId) { handle.h_push_mesh(vertices, indices, texture) }
+    fn flush() { handle.h_flush() }
+    fn begin_mode_3d(camera: fletch_3d.Camera3D) { handle.h_begin_mode_3d(camera) }
+    fn end_mode_3d() { handle.h_end_mode_3d() }
+    fn set_light_3d(light: fletch_3d.DirLight) { handle.h_set_light_3d(light) }
+    fn set_light_rig_3d(rig: fletch_3d.LightRig) { handle.h_set_light_rig_3d(rig) }
+    fn set_material_3d(mat: fletch_3d.Material3D) { handle.h_set_material_3d(mat) }
+    fn set_material_maps_3d(maps: fletch_3d.PbrMaterialMaps) { handle.h_set_material_maps_3d(maps) }
+    fn set_material_ext_3d(ext: fletch_3d.Material3DExt) { handle.h_set_material_ext_3d(ext) }
+    fn get_material_state_3d() -> (fletch_3d.Material3D, fletch_3d.PbrMaterialMaps, fletch_3d.Material3DExt) { handle.h_get_material_state_3d() }
+    fn set_fog_3d(fog: fletch_3d.Fog3D) { handle.h_set_fog_3d(fog) }
+    fn set_extra_lights_3d(extra: fletch_3d.ExtraLights3D) { handle.h_set_extra_lights_3d(extra) }
+    fn push_triangle_3d(v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, texture: fletch_core.TextureId) { handle.h_push_triangle_3d(v0, v1, v2, texture) }
+    fn push_quad_3d(v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, v3: fletch_3d.Vertex3D, texture: fletch_core.TextureId) { handle.h_push_quad_3d(v0, v1, v2, v3, texture) }
+    fn push_mesh_3d(mesh: fletch_3d.Mesh3D, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba) { handle.h_push_mesh_3d(mesh, transform, texture, tint) }
+    fn flush_3d() { handle.h_flush_3d() }
+    fn begin_shadow_pass_3d(config: fletch_3d.ShadowConfig) { handle.h_begin_shadow_pass_3d(config) }
+    fn begin_shadow_cascade_3d(cascade: u32, config: fletch_3d.CsmShadowConfig) { handle.h_begin_shadow_cascade_3d(cascade, config) }
+    fn end_shadow_pass_3d() { handle.h_end_shadow_pass_3d() }
+    fn clear_shadow_map_3d() { handle.h_clear_shadow_map_3d() }
+    fn set_ibl_3d(sky: fletch_3d.Skybox3D) { handle.h_set_ibl_3d(sky) }
+    fn set_env_map_3d(tex: fletch_core.TextureId) { handle.h_set_env_map_3d(tex) }
+    fn draw_skybox_3d(sky: fletch_3d.Skybox3D) { handle.h_draw_skybox_3d(sky) }
+    fn draw_mesh_instanced_3d(mesh: fletch_3d.Mesh3D, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) { handle.h_draw_mesh_instanced_3d(mesh, instances, texture) }
+    fn load_mesh_gpu(mesh: fletch_3d.Mesh3D) -> fletch_core.GpuMeshId { handle.h_load_mesh_gpu(mesh) }
+    fn update_mesh_gpu(id: fletch_core.GpuMeshId, mesh: fletch_3d.Mesh3D) -> bool { handle.h_update_mesh_gpu(id, mesh) }
+    fn unload_mesh_gpu(id: fletch_core.GpuMeshId) -> bool { handle.h_unload_mesh_gpu(id) }
+    fn is_mesh_gpu_valid(id: fletch_core.GpuMeshId) -> bool { handle.h_is_mesh_gpu_valid(id) }
+    fn draw_mesh_gpu(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba) { handle.h_draw_mesh_gpu(id, transform, texture, tint) }
+    fn draw_mesh_gpu_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) { handle.h_draw_mesh_gpu_instanced(id, instances, texture) }
+    fn set_mesh_gpu_skin(id: fletch_core.GpuMeshId, joints: [u8], weights: [f32]) -> bool { handle.h_set_mesh_gpu_skin(id, joints, weights) }
+    fn draw_mesh_gpu_skinned(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba, skin_mats: [math.Mat4]) { handle.h_draw_mesh_gpu_skinned(id, transform, texture, tint, skin_mats) }
+    fn draw_mesh_gpu_skinned_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId, skin_mats: [math.Mat4]) { handle.h_draw_mesh_gpu_skinned_instanced(id, instances, texture, skin_mats) }
+    fn begin_render_state_3d(rs: fletch_core.RenderState3D) { handle.h_begin_render_state_3d(rs) }
+    fn end_render_state_3d() { handle.h_end_render_state_3d() }
+    fn load_texture_from_image(img: image.Image) -> fletch_core.TextureId { handle.h_load_texture_from_image(img) }
+    fn load_texture_srgb(img: image.Image) -> fletch_core.TextureId { handle.h_load_texture_srgb(img) }
+    fn supports_compressed_texture(format: fletch_core.CompressedTextureFormat) -> bool { handle.h_supports_compressed_texture(format) }
+    fn load_texture_compressed(width: u32, height: u32, format: fletch_core.CompressedTextureFormat, mip_bytes: [u8], mip_offsets: [u64], mip_sizes: [u64]) -> fletch_core.TextureId { handle.h_load_texture_compressed(width, height, format, mip_bytes, mip_offsets, mip_sizes) }
+    fn update_texture(id: fletch_core.TextureId, img: image.Image) -> bool { handle.h_update_texture(id, img) }
+    fn update_texture_rec(id: fletch_core.TextureId, rec: fletch_core.Rect, pixels: [u8]) -> bool { handle.h_update_texture_rec(id, rec, pixels) }
+    fn set_texture_filter(id: fletch_core.TextureId, filter: fletch_core.TextureFilter) { handle.h_set_texture_filter(id, filter) }
+    fn set_texture_wrap(id: fletch_core.TextureId, wrap: fletch_core.TextureWrap) { handle.h_set_texture_wrap(id, wrap) }
+    fn set_texture_anisotropy(id: fletch_core.TextureId, max_anisotropy: u32) { handle.h_set_texture_anisotropy(id, max_anisotropy) }
+    fn gen_texture_mipmaps(id: fletch_core.TextureId) -> bool { handle.h_gen_texture_mipmaps(id) }
+    fn unload_texture(id: fletch_core.TextureId) -> bool { handle.h_unload_texture(id) }
+    fn is_texture_valid(id: fletch_core.TextureId) -> bool { handle.h_is_texture_valid(id) }
+    fn begin_blend_mode(mode: fletch_core.BlendMode) { handle.h_begin_blend_mode(mode) }
+    fn end_blend_mode() { handle.h_end_blend_mode() }
+    fn begin_scissor_mode(x: i32, y: i32, w: i32, h: i32) { handle.h_begin_scissor_mode(x, y, w, h) }
+    fn end_scissor_mode() { handle.h_end_scissor_mode() }
+    fn clear_stencil(val: u8) { handle.h_clear_stencil(val) }
+    fn set_stencil_mode(mode: fletch_2d.StencilMode) { handle.h_set_stencil_mode(mode) }
+    fn stencil_mode() -> fletch_2d.StencilMode { handle.h_stencil_mode() }
+    fn load_render_texture(rt_w: u32, rt_h: u32) -> fletch_core.RenderTextureId { handle.h_load_render_texture(rt_w, rt_h) }
+    fn load_render_texture_msaa(rt_w: u32, rt_h: u32, samples: u32) -> fletch_core.RenderTextureId { handle.h_load_render_texture_msaa(rt_w, rt_h, samples) }
+    fn load_render_texture_hdr(rt_w: u32, rt_h: u32, samples: u32) -> fletch_core.RenderTextureId { handle.h_load_render_texture_hdr(rt_w, rt_h, samples) }
+    fn copy_render_texture_depth(src: fletch_core.RenderTextureId, dst: fletch_core.RenderTextureId) -> bool { handle.h_copy_render_texture_depth(src, dst) }
+    fn copy_render_texture_color(src: fletch_core.RenderTextureId, dst: fletch_core.RenderTextureId) -> bool { handle.h_copy_render_texture_color(src, dst) }
+    fn unload_render_texture(rt: fletch_core.RenderTextureId) -> bool { handle.h_unload_render_texture(rt) }
+    fn is_render_texture_valid(rt: fletch_core.RenderTextureId) -> bool { handle.h_is_render_texture_valid(rt) }
+    fn begin_texture_mode(rt: fletch_core.RenderTextureId) { handle.h_begin_texture_mode(rt) }
+    fn end_texture_mode() { handle.h_end_texture_mode() }
+    fn load_shader_wgsl(id: str, source: str) -> fletch_core.ShaderId fails { fletch_2d.ShaderError } { handle.h_load_shader_wgsl(id, source)? }
+    fn unload_shader(id: fletch_core.ShaderId) -> bool { handle.h_unload_shader(id) }
+    fn is_shader_valid(id: fletch_core.ShaderId) -> bool { handle.h_is_shader_valid(id) }
+    fn set_shader_f32(id: fletch_core.ShaderId, name: str, value: f32) -> bool { handle.h_set_shader_f32(id, name, value) }
+    fn set_shader_vec2(id: fletch_core.ShaderId, name: str, v: math.Vec2) -> bool { handle.h_set_shader_vec2(id, name, v) }
+    fn set_shader_vec3(id: fletch_core.ShaderId, name: str, v: math.Vec3) -> bool { handle.h_set_shader_vec3(id, name, v) }
+    fn set_shader_vec4(id: fletch_core.ShaderId, name: str, v: math.Vec4) -> bool { handle.h_set_shader_vec4(id, name, v) }
+    fn set_shader_color(id: fletch_core.ShaderId, name: str, c: fletch_core.Rgba) -> bool { handle.h_set_shader_color(id, name, c) }
+    fn load_shader_3d_wgsl(id: str, source: str) -> fletch_core.Shader3DId fails { fletch_2d.ShaderError } { handle.h_load_shader_3d_wgsl(id, source)? }
+    fn unload_shader_3d(id: fletch_core.Shader3DId) -> bool { handle.h_unload_shader_3d(id) }
+    fn is_shader_3d_valid(id: fletch_core.Shader3DId) -> bool { handle.h_is_shader_3d_valid(id) }
+    fn set_shader_3d_f32(id: fletch_core.Shader3DId, name: str, value: f32) -> bool { handle.h_set_shader_3d_f32(id, name, value) }
+    fn set_shader_3d_vec2(id: fletch_core.Shader3DId, name: str, v: math.Vec2) -> bool { handle.h_set_shader_3d_vec2(id, name, v) }
+    fn set_shader_3d_vec3(id: fletch_core.Shader3DId, name: str, v: math.Vec3) -> bool { handle.h_set_shader_3d_vec3(id, name, v) }
+    fn set_shader_3d_vec4(id: fletch_core.Shader3DId, name: str, v: math.Vec4) -> bool { handle.h_set_shader_3d_vec4(id, name, v) }
+    fn set_shader_3d_vec4_at(id: fletch_core.Shader3DId, name: str, index: u32, v: math.Vec4) -> bool { handle.h_set_shader_3d_vec4_at(id, name, index, v) }
+    fn set_shader_3d_color(id: fletch_core.Shader3DId, name: str, c: fletch_core.Rgba) -> bool { handle.h_set_shader_3d_color(id, name, c) }
+    fn set_shader_3d_texture(id: fletch_core.Shader3DId, tex: fletch_core.TextureId) -> bool { handle.h_set_shader_3d_texture(id, tex) }
+    fn set_shader_3d_texture_slot(id: fletch_core.Shader3DId, slot: u32, tex: fletch_core.TextureId) -> bool { handle.h_set_shader_3d_texture_slot(id, slot, tex) }
+    fn set_shader_3d_scene_depth(id: fletch_core.Shader3DId, depth_tex: fletch_core.TextureId) -> bool { handle.h_set_shader_3d_scene_depth(id, depth_tex) }
+    fn begin_shader_mode_3d(id: fletch_core.Shader3DId, time: f32) { handle.h_begin_shader_mode_3d(id, time) }
+    fn end_shader_mode_3d() { handle.h_end_shader_mode_3d() }
+    fn draw_shader(id: fletch_core.ShaderId, time: f32, seed: f32) { handle.h_draw_shader(id, time, seed) }
+    fn draw_shader_quad(id: fletch_core.ShaderId, dst: fletch_core.RectF, time: f32, seed: f32) { handle.h_draw_shader_quad(id, dst, time, seed) }
+    fn draw_shader_texture(id: fletch_core.ShaderId, tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32, seed: f32) { handle.h_draw_shader_texture(id, tex, dst, time, seed) }
+    fn draw_shader_texture_depth(id: fletch_core.ShaderId, tex: fletch_core.TextureId, depth_tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32, seed: f32) { handle.h_draw_shader_texture_depth(id, tex, depth_tex, dst, time, seed) }
+    fn draw_shader_quads(id: fletch_core.ShaderId, tex: fletch_core.TextureId, quads: [fletch_2d.ShaderQuad2D], time: f32, seed: f32) { handle.h_draw_shader_quads(id, tex, quads, time, seed) }
+    fn set_shader_aux_texture(slot: u32, tex: fletch_core.TextureId) { handle.h_set_shader_aux_texture(slot, tex) }
+    fn clear_shader_aux_textures() { handle.h_clear_shader_aux_textures() }
+    fn draw_postfx_depth(pass: fletch_2d.PostFxPass, color_tex: fletch_core.TextureId, depth_tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32) { handle.h_draw_postfx_depth(pass, color_tex, depth_tex, dst, time) }
+    fn draw_postfx(pass: fletch_2d.PostFxPass, tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32) { handle.h_draw_postfx(pass, tex, dst, time) }
+    fn enable_gpu_passes() {}
+    fn enable_gpu_meshes() { handle.h_enable_gpu_meshes() }
+    fn resize(width: u32, height: u32) { handle.h_resize(width, height) }
+    fn invalidate_gpu_caches() { handle.h_invalidate_gpu_caches() }
+    fn reuse_cached_texture(width: u32, height: u32, srgb: bool) -> fletch_core.TextureId { handle.h_reuse_cached_texture(width, height, srgb) }
+    fn export_gpu_meshes(mut out_desc: [WebMeshDesc], mut out_verts: [WebVertex3D], mut out_indices: [u32], mut out_counts: [u32]) -> u32 { handle.h_export_gpu_meshes(mut out_desc, mut out_verts, mut out_indices, mut out_counts) }
+    fn reset_frame() { handle.h_reset_frame() }
+    fn export_frame(
+        mut out_v3: [WebVertex3D], mut out_i3: [u32], mut out_d3: [WebDraw3DItem], mut out_u3: [WebUniforms3D],
+        mut out_v2: [WebVertex2D], mut out_i2: [u32], mut out_d2: [WebDraw2DItem],
+        mut out_tex_desc: [WebTexUpload], mut out_tex_px: [u8], mut out_hdr: WebSceneHeader,
+    ) -> u32 {
+        handle.h_export_frame(mut out_v3, mut out_i3, mut out_d3, mut out_u3, mut out_v2, mut out_i2, mut out_d2, mut out_tex_desc, mut out_tex_px, mut out_hdr)
     }
-    fn export_ext_3d_palette(mut out_ext3d: [WebExt3DUniforms], mut out_d3_ext_idx: [u32]) -> u32 {
-        export_ext_3d_palette_impl(state, mut out_ext3d, mut out_d3_ext_idx)
+    fn export_m15_ext(
+        mut out_shadow_d3: [WebDraw3DExItem], mut out_d3_ex: [WebDraw3DExItem], mut out_inst: [WebInstance3D],
+        mut out_d2_ex: [WebDraw2DExItem], mut out_rt_desc: [WebRtDesc], mut out_postfx: [WebPostFxCmd],
+        mut out_env: WebEnvShadowUniforms, mut out_sky: WebSkyboxUniforms, mut out_ext_hdr: WebM15ExtHeader,
+    ) -> u32 {
+        handle.h_export_m15_ext(mut out_shadow_d3, mut out_d3_ex, mut out_inst, mut out_d2_ex, mut out_rt_desc, mut out_postfx, mut out_env, mut out_sky, mut out_ext_hdr)
     }
-    fn reuse_cached_shader_2d(id: fletch_core.ShaderId, uses_tex: bool, uses_depth: bool, uses_screen: bool, uses_quad: bool) -> fletch_core.ShaderId {
-        let fl = pack_c2d_desc_flags(uses_tex, uses_depth, uses_screen, uses_quad)
-        Shared.with_mutex(s2d_state) { mut s2d => s2d.mark_cached(id, fl) }
-    }
-    fn export_custom_shaders_3d(mut out_descs: [WebShader3DDesc], mut out_draws: [WebShader3DDraw], mut out_src: [u8]) -> u32 {
-        Shared.with_mutex(state) { mut r => Shared.with_mutex(s3d_state) { mut s3d => flush_3d_gpu_with_s3d(mut r, mut s3d) } }
-        export_custom_shaders_3d_impl(s3d_state, mut out_descs, mut out_draws, mut out_src)
-    }
-    fn export_custom_shaders_2d(mut out_descs: [WebShader2DDesc], mut out_draws: [WebShader2DDraw], mut out_src: [u8]) -> u32 {
-        Shared.with_mutex(state) { mut r => r.flush_2d_gpu() }
-        Shared.with_mutex(s2d_state) { mut s2d => s2d.ensure_sources() }
-        export_custom_shaders_2d_impl(s2d_state, mut out_descs, mut out_draws, mut out_src)
-    }
-    fn export_tangents_3d(mut out_v3_tangs: [f32], mut out_mesh_descs: [u32], mut out_mesh_tangs: [f32], mut out_counts: [u32]) -> u32 {
-        export_tangents_3d_impl(state, mut out_v3_tangs, mut out_mesh_descs, mut out_mesh_tangs, mut out_counts)
-    }
-    fn export_skins_3d(mut out_mesh_descs: [u32], mut out_joints: [u8], mut out_weights: [f32], mut out_palettes: [f32], mut out_bindings: [u32], mut out_counts: [u32]) -> u32 {
-        export_skins_3d_impl(state, mut out_mesh_descs, mut out_joints, mut out_weights, mut out_palettes, mut out_bindings, mut out_counts)
-    }
-    fn set_compressed_texture_caps(mask: u32) { Shared.with_mutex(state) { mut r => r.compressed_tex_caps_mask = mask } }
-    fn export_compressed_textures(mut out_descs: [WebCompressedTexDesc], mut out_bytes: [u8]) -> u32 {
-        export_compressed_textures_impl(state, mut out_descs, mut out_bytes)
-    }
+    fn export_ext_3d(mut out_ext: WebExt3DUniforms) -> u32 { handle.h_export_ext_3d(mut out_ext) }
+    fn export_ext_3d_palette(mut out_ext3d: [WebExt3DUniforms], mut out_d3_ext_idx: [u32]) -> u32 { handle.h_export_ext_3d_palette(mut out_ext3d, mut out_d3_ext_idx) }
+    fn reuse_cached_shader_2d(id: fletch_core.ShaderId, uses_tex: bool, uses_depth: bool, uses_screen: bool, uses_quad: bool) -> fletch_core.ShaderId { handle.h_reuse_cached_shader_2d(id, uses_tex, uses_depth, uses_screen, uses_quad) }
+    fn export_custom_shaders_3d(mut out_descs: [WebShader3DDesc], mut out_draws: [WebShader3DDraw], mut out_src: [u8]) -> u32 { handle.h_export_custom_shaders_3d(mut out_descs, mut out_draws, mut out_src) }
+    fn export_custom_shaders_2d(mut out_descs: [WebShader2DDesc], mut out_draws: [WebShader2DDraw], mut out_src: [u8]) -> u32 { handle.h_export_custom_shaders_2d(mut out_descs, mut out_draws, mut out_src) }
+    fn export_tangents_3d(mut out_v3_tangs: [f32], mut out_mesh_descs: [u32], mut out_mesh_tangs: [f32], mut out_counts: [u32]) -> u32 { handle.h_export_tangents_3d(mut out_v3_tangs, mut out_mesh_descs, mut out_mesh_tangs, mut out_counts) }
+    fn export_skins_3d(mut out_mesh_descs: [u32], mut out_joints: [u8], mut out_weights: [f32], mut out_palettes: [f32], mut out_bindings: [u32], mut out_counts: [u32]) -> u32 { handle.h_export_skins_3d(mut out_mesh_descs, mut out_joints, mut out_weights, mut out_palettes, mut out_bindings, mut out_counts) }
+    fn set_compressed_texture_caps(mask: u32) { handle.h_set_compressed_texture_caps(mask) }
+    fn export_compressed_textures(mut out_descs: [WebCompressedTexDesc], mut out_bytes: [u8]) -> u32 { handle.h_export_compressed_textures(mut out_descs, mut out_bytes) }
 }
 
 /// Zero-import Wasm32 `Draw` + `Draw3D` layer recording frames into WebGPU/WebGL2 command buffers.
@@ -7186,6 +8130,19 @@ pub layer fletch_web.GpuCanvas(width: u32, height: u32): fletch_2d.Draw, fletch_
     }
     fn enable_gpu_passes() { Shared.with_mutex(state) { mut r => r.gpu_rt_mode = true } }
     fn enable_gpu_meshes() { Shared.with_mutex(state) { mut r => r.gpu_mesh_export_enabled = true } }
+    fn resize(width: u32, height: u32) { Shared.with_mutex(state) { mut r => r.resize(width, height) } }
+    fn invalidate_gpu_caches() {
+        Shared.with_mutex(state) { mut r =>
+            r.invalidate_gpu_caches()
+            Shared.with_mutex(s2d_state) { mut s2d =>
+                s2d.c2d_cached_flags.clear()
+                s2d.c2d_dirty = true
+            }
+            Shared.with_mutex(s3d_state) { mut s3d =>
+                s3d.c3d_dirty = true
+            }
+        }
+    }
     fn reuse_cached_texture(width: u32, height: u32, srgb: bool) -> fletch_core.TextureId {
         Shared.with_mutex(state) { mut r => r.reuse_cached_texture(width, height, srgb) }
     }
