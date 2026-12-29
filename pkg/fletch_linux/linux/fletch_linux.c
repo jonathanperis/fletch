@@ -2665,8 +2665,8 @@ uint64_t fletch_linux_audio_create(uint32_t sample_rate, int32_t headless_null) 
     atomic_init(&ac->pa_latency_frames, 0u);
     ac->sample_rate = sr;
     ac->headless = headless_null;
-    uint32_t usable_cap = headless_null ? sr : 1024u;
-    ac->target_fill = (usable_cap < 1024u) ? (usable_cap / 2u) : 512u;
+    uint32_t usable_cap = headless_null ? sr : 4096u;
+    ac->target_fill = (usable_cap < 1024u) ? (usable_cap / 2u) : 1024u;
     if (ac->target_fill < 128u) ac->target_fill = usable_cap;
     if (!fletch_spsc_init(&ac->spsc, usable_cap)) {
         fletch_aligned64_free(ac);
@@ -3272,6 +3272,7 @@ int32_t fletch_linux_clipboard_set(const uint8_t *utf8, size_t len) {
         if (fletch_linux_run_stdin(xargv, src, len)) return 1;
         char *sargv[] = { (char *)"xsel", (char *)"--clipboard", (char *)"--input", NULL };
         if (fletch_linux_run_stdin(sargv, src, len)) return 1;
+        return 0;
     }
     return 1;
 }
@@ -3293,9 +3294,14 @@ int32_t fletch_linux_decode_uri_list(const uint8_t *in_bytes, size_t in_len, uin
         while (lend < in_len && in_bytes[lend] != '\r' && in_bytes[lend] != '\n') lend++;
         if (in_bytes[pos] == '#') { pos = lend; continue; }
         size_t start = pos;
-        if (lend - start >= 16u && strncasecmp((const char *)(in_bytes + start), "file://localhost", 16u) == 0) {
+        if (lend - start > 16u && strncasecmp((const char *)(in_bytes + start), "file://localhost", 16u) == 0 &&
+            in_bytes[start + 16u] == '/') {
             start += 16u;
         } else if (lend - start >= 7u && strncasecmp((const char *)(in_bytes + start), "file://", 7u) == 0) {
+            if (lend - start == 7u || in_bytes[start + 7u] != '/') {
+                pos = lend;
+                continue;
+            }
             start += 7u;
         }
         if (wpos > 0u && wpos < cap) out_utf8[wpos++] = '\n';
@@ -4039,6 +4045,9 @@ int32_t fletch_linux_file_dialog_poll(uint8_t *out_utf8, size_t cap, int32_t *ou
         if (out_utf8 != NULL && g_fletch_dlg_len <= cap) {
             memcpy(out_utf8, g_fletch_dlg_buf, g_fletch_dlg_len);
             wrote = (int32_t)g_fletch_dlg_len;
+        } else if (g_fletch_dlg_len > cap) {
+            fprintf(stderr, "fletch_linux: file dialog path (%zu bytes) exceeds caller buffer (%zu bytes)\n", g_fletch_dlg_len, cap);
+            st = 3;
         }
         g_fletch_dlg_status = 0;
         g_fletch_dlg_len = 0u;

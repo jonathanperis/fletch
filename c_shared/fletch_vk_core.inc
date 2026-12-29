@@ -1248,7 +1248,7 @@ static const char *const kFletchVkFs3D =
     "                float slope_bias = bias * (1.0 + 2.2 * (1.0 - sh_ndl));\n"
     "                float pcss = ext.csm_params.z;\n"
     "                if (pcss > 0.0) {\n"
-    "                    float rot = fract(sin(dot(v_wpos.xz, vec2(12.9898, 78.233))) * 43758.5453) * 6.2831853;\n"
+    "                    float rot = fract(sin(dot(v_wpos.xyz, vec3(12.9898, 37.719, 78.233))) * 43758.5453) * 6.2831853;\n"
     "                    float sr = pcss * invSz;\n"
     "                    float blkSum = 0.0;\n"
     "                    float blkCnt = 0.0;\n"
@@ -4680,16 +4680,39 @@ static int vk_init_renderer(FLETCH_VK_WIN *win, VkPhysicalDevice phys, uint32_t 
     win->vk_sc_enabled = want_sc;
     vkGetDeviceQueue(win->vk_dev, qfam, 0u, &win->vk_queue);
 
-    win->vk_depth_fmt = VK_FORMAT_D32_SFLOAT_S8_UINT;
+    const VkFormat depth_cands[3] = {
+        VK_FORMAT_D32_SFLOAT_S8_UINT,
+        VK_FORMAT_D24_UNORM_S8_UINT,
+        VK_FORMAT_D32_SFLOAT,
+    };
+    const VkFormatFeatureFlags depth_xfer =
+        VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     VkFormatProperties fp;
-    vkGetPhysicalDeviceFormatProperties(phys, win->vk_depth_fmt, &fp);
-    if ((fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0u) {
-        win->vk_depth_fmt = VK_FORMAT_D24_UNORM_S8_UINT;
-        vkGetPhysicalDeviceFormatProperties(phys, win->vk_depth_fmt, &fp);
+    memset(&fp, 0, sizeof(fp));
+    win->vk_depth_fmt = VK_FORMAT_D32_SFLOAT;
+    int picked_depth = 0;
+    for (int di = 0; di < 3; di++) {
+        VkFormatProperties cfp;
+        vkGetPhysicalDeviceFormatProperties(phys, depth_cands[di], &cfp);
+        if ((cfp.optimalTilingFeatures & depth_xfer) == depth_xfer) {
+            win->vk_depth_fmt = depth_cands[di];
+            fp = cfp;
+            picked_depth = 1;
+            break;
+        }
     }
-    if ((fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0u) {
-        win->vk_depth_fmt = VK_FORMAT_D32_SFLOAT;
-        vkGetPhysicalDeviceFormatProperties(phys, win->vk_depth_fmt, &fp);
+    if (!picked_depth) {
+        for (int di = 0; di < 3; di++) {
+            VkFormatProperties cfp;
+            vkGetPhysicalDeviceFormatProperties(phys, depth_cands[di], &cfp);
+            if ((cfp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0u) {
+                win->vk_depth_fmt = depth_cands[di];
+                fp = cfp;
+                break;
+            }
+        }
     }
     win->vk_depth_sampled_ok = ((fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0u) ? 1 : 0;
     VkFormatProperties hdr_fp;
@@ -7543,11 +7566,11 @@ int32_t FLETCH_VK_FN(push_mesh_2d)(
     if (vert_count == 0u || index_count < 3u || (index_count % 3u) != 0u) return 1;
     if (verts == NULL || indices == NULL) return 0;
     FLETCH_VK_WIN *win = (FLETCH_VK_WIN *)(uintptr_t)handle;
-    if (!win->vk_ready || win->vk_lost) return 1;
+    if (!win->vk_ready || win->vk_lost) return 0;
     if (vert_count > (size_t)(UINT32_MAX - win->staged_2d_vcount) ||
         index_count > (size_t)(UINT32_MAX - win->staged_2d_icount)) return 0;
     for (size_t k = 0u; k < index_count; k++) {
-        if ((size_t)indices[k] >= vert_count) return 1;
+        if ((size_t)indices[k] >= vert_count) return 0;
     }
     if (vert_count > SIZE_MAX / sizeof(FLETCH_VK_TYPE(Vertex2D)) ||
         index_count > SIZE_MAX / sizeof(uint32_t)) return 0;
@@ -8818,6 +8841,44 @@ int32_t FLETCH_VK_FN(has_swapchain)(uint64_t handle) {
 #endif
 }
 
+#if FLETCH_HAVE_VK_RENDER
+// Scans GLSL source for `token` outside line/block comments and string literals.
+static int vk_glsl_has_token(const char *src, const char *token) {
+    if (src == NULL || token == NULL) return 0;
+    size_t len = strlen(src);
+    size_t tlen = strlen(token);
+    if (tlen == 0u || len < tlen) return 0;
+    size_t i = 0u;
+    while (i + tlen <= len) {
+        if (src[i] == '/' && i + 1u < len) {
+            if (src[i + 1u] == '/') {
+                i += 2u;
+                while (i < len && src[i] != '\n') i++;
+                continue;
+            }
+            if (src[i + 1u] == '*') {
+                i += 2u;
+                while (i + 1u < len && !(src[i] == '*' && src[i + 1u] == '/')) i++;
+                i = (i + 1u < len) ? i + 2u : len;
+                continue;
+            }
+        }
+        if (src[i] == '"') {
+            i++;
+            while (i < len) {
+                char q = src[i++];
+                if (q == '\\' && i < len) { i++; continue; }
+                if (q == '"') break;
+            }
+            continue;
+        }
+        if (src[i] == token[0] && memcmp(src + i, token, tlen) == 0) return 1;
+        i++;
+    }
+    return 0;
+}
+#endif
+
 uint64_t FLETCH_VK_FN(shader_create)(uint64_t handle, const uint8_t *glsl_src, size_t glsl_len) {
 #if FLETCH_HAVE_VK_RENDER
     if (handle == 0u || glsl_src == NULL || glsl_len == 0u || glsl_len >= 16u * 1024u * 1024u) return 0u;
@@ -8831,8 +8892,8 @@ uint64_t FLETCH_VK_FN(shader_create)(uint64_t handle, const uint8_t *glsl_src, s
         win->vk_shaderc = shaderc_compiler_initialize();
     }
     if (win->vk_shaderc == NULL) { free(zsrc); return 0u; }
-    int is_quad = (strstr(zsrc, "in vec2 _q_uv;") != NULL) ? 1 : 0;
-    int uses_screen = (strstr(zsrc, "binding=5") != NULL) ? 1 : 0;
+    int is_quad = vk_glsl_has_token(zsrc, "in vec2 _q_uv;");
+    int uses_screen = vk_glsl_has_token(zsrc, "binding=5");
     VkShaderModule fs = vk_compile_glsl(win, win->vk_shaderc, zsrc, shaderc_glsl_fragment_shader);
     free(zsrc);
     if (fs == VK_NULL_HANDLE) return 0u;
@@ -8911,7 +8972,7 @@ int32_t FLETCH_VK_FN(shader_destroy)(uint64_t handle, uint32_t slot, uint32_t ge
 }
 
 // Batched instanced custom 2D shader quad draw (`64 B` per quad: rect, atlas UV, tint, aux).
-int32_t FLETCH_VK_FN(shader_draw_quads)(
+static int32_t vk_shader_draw_quads_ex(
     uint64_t handle,
     uint32_t slot,
     uint32_t gen,
@@ -8922,7 +8983,8 @@ int32_t FLETCH_VK_FN(shader_draw_quads)(
     const uint8_t *params_bytes,
     size_t params_len,
     const float *quads_f32,
-    size_t quads_f32_len
+    size_t quads_f32_len,
+    int force_bilinear
 ) {
 #if FLETCH_HAVE_VK_RENDER
     // Validate target state, quad slice, and shader slot; flush pending 2D batches first.
@@ -8969,7 +9031,7 @@ int32_t FLETCH_VK_FN(shader_draw_quads)(
         FletchVkTexSlot *cand = &win->vk_tex[tex_slot];
         if (cand->alive && cand->gen == tex_gen && !cand->is_depth && cand->view != VK_NULL_HANDLE && cand->image != img && !vk_is_active_rt_tex(win, tex_slot, tex_gen)) {
             src_view = cand->view;
-            src_samp = vk_tex_sampler(win, cand);
+            src_samp = force_bilinear ? win->vk_samplers[10] : vk_tex_sampler(win, cand);
             ts_slot = cand;
         }
     }
@@ -9009,6 +9071,7 @@ int32_t FLETCH_VK_FN(shader_draw_quads)(
         memcpy(quad_ptr, quads_f32, quad_bytes);
     }
 
+    // Optionally capture the active color target before drawing shaders that call `sample_screen`.
     VkCommandBuffer cb = vk_ensure_frame_cb(win);
     if (cb == VK_NULL_HANDLE) return 0;
     int is_hdr = vk_active_is_hdr(win);
@@ -9025,6 +9088,7 @@ int32_t FLETCH_VK_FN(shader_draw_quads)(
         }
     }
 
+    // Allocate and populate the 10-binding descriptor set (frame, params, color, depth, shadow, screen, aux 0..3).
     VkDescriptorSet sh_ds = VK_NULL_HANDLE;
     if (!vk_alloc_frame_desc(win, win->vk_sh_dsl, &sh_ds)) return 0;
     VkDescriptorBufferInfo fbi = { .buffer = frame_buf, .offset = frame_off, .range = 32u };
@@ -9066,6 +9130,7 @@ int32_t FLETCH_VK_FN(shader_draw_quads)(
     };
     vkUpdateDescriptorSets(win->vk_dev, 10u, ws, 0u, NULL);
 
+    // Transition sampled source/aux images to shader-read layout and target image to color attachment.
     if (ts_slot != NULL && ts_slot->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
         vk_transition_image(cb, ts_slot->image, ts_slot->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         ts_slot->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -9102,6 +9167,7 @@ int32_t FLETCH_VK_FN(shader_draw_quads)(
         .clearValueCount = do_clear ? 2u : 0u,
         .pClearValues = do_clear ? clears : NULL,
     };
+    // Begin the active render pass, bind pipeline/descriptors/quad vertex buffer, and issue the instanced draw.
     vkCmdBeginRenderPass(cb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, sh_pipe);
     vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK, win->stencil_ref);
@@ -9122,9 +9188,25 @@ int32_t FLETCH_VK_FN(shader_draw_quads)(
 #else
     (void)handle; (void)slot; (void)gen; (void)tex_slot; (void)tex_gen;
     (void)frame_bytes; (void)frame_len; (void)params_bytes; (void)params_len;
-    (void)quads_f32; (void)quads_f32_len;
+    (void)quads_f32; (void)quads_f32_len; (void)force_bilinear;
     return 0;
 #endif
+}
+
+int32_t FLETCH_VK_FN(shader_draw_quads)(
+    uint64_t handle,
+    uint32_t slot,
+    uint32_t gen,
+    uint32_t tex_slot,
+    uint32_t tex_gen,
+    const uint8_t *frame_bytes,
+    size_t frame_len,
+    const uint8_t *params_bytes,
+    size_t params_len,
+    const float *quads_f32,
+    size_t quads_f32_len
+) {
+    return vk_shader_draw_quads_ex(handle, slot, gen, tex_slot, tex_gen, frame_bytes, frame_len, params_bytes, params_len, quads_f32, quads_f32_len, 0);
 }
 
 int32_t FLETCH_VK_FN(shader_draw_tex_depth)(
@@ -9168,7 +9250,7 @@ int32_t FLETCH_VK_FN(shader_draw_tex_depth)(
             1.0f, 1.0f, 1.0f, 1.0f,
             0.0f, 0.0f, 0.0f, 0.0f,
         };
-        return FLETCH_VK_FN(shader_draw_quads)(handle, slot, gen, tex_slot, tex_gen, frame_bytes, frame_len, params_bytes, params_len, single_quad, 16u);
+        return vk_shader_draw_quads_ex(handle, slot, gen, tex_slot, tex_gen, frame_bytes, frame_len, params_bytes, params_len, single_quad, 16u, force_bilinear);
     }
     if (!vk_flush_2d_internal(win)) return 0;
 
@@ -9265,6 +9347,7 @@ int32_t FLETCH_VK_FN(shader_draw_tex_depth)(
         }
     }
 
+    // Allocate and populate the 10-binding descriptor set (frame, params, color, depth, shadow, screen, aux 0..3).
     VkDescriptorSet sh_ds = VK_NULL_HANDLE;
     if (!vk_alloc_frame_desc(win, win->vk_sh_dsl, &sh_ds)) return 0;
     VkDescriptorBufferInfo fbi = { .buffer = frame_buf, .offset = frame_off, .range = 32u };
@@ -9306,6 +9389,7 @@ int32_t FLETCH_VK_FN(shader_draw_tex_depth)(
     };
     vkUpdateDescriptorSets(win->vk_dev, 10u, ws, 0u, NULL);
 
+    // Transition sampled source/aux images to shader-read layout and target image to color attachment.
     if (ts_slot != NULL && ts_slot->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
         vk_transition_image(cb, ts_slot->image, ts_slot->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         ts_slot->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
