@@ -137,13 +137,13 @@ def main(argv: list[str]) -> int:
 
     mae = diff_sum / (total * 4.0)
     span = max_luma - min_luma
-    print(f"ok: png parity {gw}x{gh} mismatched={mismatched} (max={max_mismatch}, within={within}) mae={mae:.4f} luma_span={span}")
     if span < 16:
         print(f"error: {gpu_path} appears nearly flat (luma_span={span})", file=sys.stderr)
         return 1
     if mismatched > max_mismatch:
         print(f"error: mismatched pixels {mismatched} > {max_mismatch}", file=sys.stderr)
         return 1
+    print(f"ok: png parity {gw}x{gh} mismatched={mismatched} (max={max_mismatch}, within={within}) mae={mae:.4f} luma_span={span}")
     return 0
 
 
