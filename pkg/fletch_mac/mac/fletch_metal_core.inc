@@ -2399,6 +2399,17 @@ static BOOL grow_ring_buffer(
     FLETCH_MTL_CTX *ctx
 );
 
+static BOOL ensure_ring_space(
+    id<MTLDevice> device,
+    id<MTLBuffer> __strong *buf,
+    uint8_t **ptr_out,
+    size_t *cap,
+    size_t *off,
+    size_t needed,
+    size_t *out_offset,
+    FLETCH_MTL_CTX *ctx
+);
+
 static int32_t metal_encode_tex_blit(
     FLETCH_MTL_CTX *ctx,
     id<MTLTexture> tex,
