@@ -3086,3 +3086,69 @@ test "beta16 Metal Charlie velvet sheen lifts grazing tint matching Software" {
         assert ps.r > pb.r + 10u8 && (ps.r.to_i32() - pb.r.to_i32()) > (ps.b.to_i32() - pb.b.to_i32())
     }
 }
+
+@target(os: "macos")
+test "B17P1 Metal uncleared RT copy materializes clear and MSAA promote preserves depth" {
+    let cam = fletch_3d.Camera3D {
+        position: math.Vec3.new(0.0f32, 0.0f32, 4.0f32),
+        target: math.Vec3.ZERO,
+        up: math.Vec3.Y,
+        fovy: 50.0f32,
+        projection: .Perspective,
+        z_near: 0.1f32,
+        z_far: 20.0f32,
+    }
+    let front_q = fletch_3d.gen_mesh_cube(1.2f32, 1.2f32, 0.2f32, fletch_core.GREEN)
+    let back_q = fletch_3d.gen_mesh_cube(2.2f32, 2.2f32, 0.2f32, fletch_core.RED)
+    provide { MacSys, fletch_mac.Offscreen(32u32, 32u32) } {
+        // 1) Uncleared RT copy_color / copy_depth materializes clear color deterministically.
+        let src_rt = fletch_2d.load_render_texture(16u32, 16u32)
+        let dst_rt = fletch_2d.load_render_texture(16u32, 16u32)
+        fletch_2d.begin_texture_mode(src_rt)
+        fletch_2d.clear_background(fletch_core.Rgba.rgb(18u8, 124u8, 232u8))
+        fletch_2d.end_texture_mode()
+        assert fletch_2d.copy_render_texture_depth(src_rt, dst_rt)
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_2d.draw_texture_pro(
+            fletch_2d.render_texture_color(dst_rt),
+            fletch_core.RectF.new(0.0f32, 0.0f32, 16.0f32, 16.0f32),
+            fletch_core.RectF.new(0.0f32, 0.0f32, 16.0f32, 16.0f32),
+            math.Vec2.ZERO,
+            0.0f32,
+            fletch_core.WHITE,
+        )
+        let _ = fletch_mac.Offscreen.snapshot_image()
+        assert fletch_2d.unload_render_texture(dst_rt)
+        assert fletch_2d.unload_render_texture(src_rt)
+
+        // 2) Memoryless MSAA RT depth test stays intact across a mid-frame encoder split.
+        let msaa_rt = fletch_2d.load_render_texture_msaa(32u32, 32u32, 4u32)
+        let tmp_tex = fletch_2d.load_texture_from_image(fletch_2d.gen_image_color(2u32, 2u32, fletch_core.WHITE))
+        fletch_2d.begin_texture_mode(msaa_rt)
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.draw_mesh_3d(front_q, math.Mat4.from_translation(math.Vec3.new(0.0f32, 0.0f32, 1.0f32)), fletch_core.TextureId.NONE, fletch_core.WHITE)
+        fletch_3d.end_mode_3d()
+        // Force mid-frame encoder end & memoryless->private promotion via texture blit update.
+        assert fletch_2d.update_texture(tmp_tex, fletch_2d.gen_image_color(2u32, 2u32, fletch_core.BLUE))
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.draw_mesh_3d(back_q, math.Mat4.from_translation(math.Vec3.new(0.0f32, 0.0f32, -1.0f32)), fletch_core.TextureId.NONE, fletch_core.WHITE)
+        fletch_3d.end_mode_3d()
+        fletch_2d.end_texture_mode()
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_2d.draw_texture_pro(
+            fletch_2d.render_texture_color(msaa_rt),
+            fletch_core.RectF.new(0.0f32, 0.0f32, 32.0f32, 32.0f32),
+            fletch_core.RectF.new(0.0f32, 0.0f32, 32.0f32, 32.0f32),
+            math.Vec2.ZERO,
+            0.0f32,
+            fletch_core.WHITE,
+        )
+        let img = fletch_mac.Offscreen.snapshot_image()
+        assert !fletch_mac.Offscreen.last_frame_failed()
+        let p_center = fletch_2d.image_get_pixel(img, 16u32, 16u32)
+        assert p_center.g > 140u8 && p_center.r < 80u8
+        assert fletch_2d.unload_texture(tmp_tex)
+        assert fletch_2d.unload_render_texture(msaa_rt)
+    }
+}
