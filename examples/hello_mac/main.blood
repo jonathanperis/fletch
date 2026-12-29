@@ -4,19 +4,15 @@ priv fn parse_u64_ascii(s: str) -> u64 {
     let bytes: [u8] = s
     if bytes.len() == 0u64 { return 0u64 }
     let acc: u64 = 0u64
+    let max_u64: u64 = 0xFFFFFFFFFFFFFFFFu64
     for i in 0..bytes.len() {
         let b = bytes[i]
         if b < 48u8 || b > 57u8 { return 0u64 }
-        acc = acc * 10u64 + (b - 48u8).to_u64()
+        let d = (b - 48u8).to_u64()
+        if acc > (max_u64 - d) / 10u64 { return 0u64 }
+        acc = acc * 10u64 + d
     }
     acc
-}
-
-priv fn top_up_audio(target_q: u32) needs { fletch_mac.AudioControl } {
-    let cur_q = fletch_mac.queued_frames()
-    if cur_q < target_q {
-        let _ = fletch_mac.pump_audio((target_q - cur_q).to_u64())
-    }
 }
 
 priv fn draw_hello_mac_scene(
@@ -100,11 +96,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
         let pos = math.Vec2.new(320.0f32, 240.0f32)
         let angle: f32 = 0.0f32
         let frames: u64 = 0u64
+        let any_frame_failed = false
+        let active = fletch_mac.window_is_active()
 
-        while !fletch_core.window_should_close() {
+        while active && !fletch_core.window_should_close() {
             fletch_mac.begin_drawing()
             let dt = fletch_core.get_frame_time()
-            let speed = 180.0f32 * dt
+            let step_dt = if dt > 0.0f32 { dt } else { 0.016f32 }
+            let speed = 180.0f32 * step_dt
             if fletch_core.is_key_down(.Right) || fletch_core.is_key_down(.D) { pos.x = pos.x + speed }
             if fletch_core.is_key_down(.Left) || fletch_core.is_key_down(.A) { pos.x = pos.x - speed }
             if fletch_core.is_key_down(.Down) || fletch_core.is_key_down(.S) { pos.y = pos.y + speed }
@@ -112,8 +111,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
             if fletch_core.is_key_pressed(.Space) || (smoke_frames > 0u64 && frames == 1u64) {
                 let _ = fletch_audio.play_sound(chime)
             }
-            top_up_audio(3072u32)
-            angle = angle + 45.0f32 * (if dt > 0.0f32 { dt } else { 0.016f32 })
+            angle = angle + 45.0f32 * step_dt
 
             let mouse = if smoke_frames > 0u64 {
                 math.Vec2.new(440.0f32, 180.0f32)
@@ -122,6 +120,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
             }
             draw_hello_mac_scene(sprite, pos, angle, mouse)
             fletch_mac.end_drawing()
+            if fletch_mac.last_frame_failed() { any_frame_failed = true }
             frames = frames + 1u64
             if smoke_frames > 0u64 && frames >= smoke_frames {
                 break
@@ -133,7 +132,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
         let live = fletch_mac.is_audio_live()
         let _ = fletch_audio.unload_sound(chime)
         let _ = fletch_2d.unload_texture(sprite)
-        (w, h, scale, frames, live)
+        (w, h, scale, frames, live, active, any_frame_failed)
+    }
+    if !result.5 || result.6 {
+        std.sys.Stdio.eprintln("hello_mac: window/frame initialization failed")
+        return 1u8
     }
     if smoke_frames > 0u64 {
         try {

@@ -4,19 +4,15 @@ priv fn parse_u64_ascii(s: str) -> u64 {
     let bytes: [u8] = s
     if bytes.len() == 0u64 { return 0u64 }
     let acc: u64 = 0u64
+    let max_u64: u64 = 0xFFFFFFFFFFFFFFFFu64
     for i in 0..bytes.len() {
         let b = bytes[i]
         if b < 48u8 || b > 57u8 { return 0u64 }
-        acc = acc * 10u64 + (b - 48u8).to_u64()
+        let d = (b - 48u8).to_u64()
+        if acc > (max_u64 - d) / 10u64 { return 0u64 }
+        acc = acc * 10u64 + d
     }
     acc
-}
-
-priv fn top_up_audio(target_q: u32) needs { fletch_mac.AudioControl } {
-    let cur_q = fletch_mac.queued_frames()
-    if cur_q < target_q {
-        let _ = fletch_mac.pump_audio((target_q - cur_q).to_u64())
-    }
 }
 
 priv fn write_png_file(path: str, img: image.Image) -> u64 needs { std.sys.Fs } fails { image.Error, std.sys.IoError } {
@@ -82,8 +78,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
         let hit_sfx = fletch_audio.load_sound_clip(fletch_audio.SoundClip.sine(48000u32, 140.0f32, 0.16f32, 0.35f32))
         let game = StarRunner.new(42u64)
         let frames: u64 = 0u64
+        let active = fletch_mac.window_is_active()
+        let any_frame_failed = false
 
-        while !fletch_core.window_should_close() {
+        while active && !fletch_core.window_should_close() {
             fletch_mac.begin_drawing()
             let dt = fletch_core.get_frame_time()
             if smoke_frames > 0u64 {
@@ -94,9 +92,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
             } else {
                 game.update(dt, collect_sfx, hit_sfx)
             }
-            top_up_audio(3072u32)
             game.render(fletch_2d.screen_width(), fletch_2d.screen_height())
             fletch_mac.end_drawing()
+            if fletch_mac.last_frame_failed() { any_frame_failed = true }
             frames = frames + 1u64
             if smoke_frames > 0u64 && frames >= smoke_frames {
                 break
@@ -108,7 +106,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
         let live = fletch_mac.is_audio_live()
         let _ = fletch_audio.unload_sound(collect_sfx)
         let _ = fletch_audio.unload_sound(hit_sfx)
-        (w, h, scale, frames, live)
+        (w, h, scale, frames, live, active, any_frame_failed)
+    }
+    if !result.5 || result.6 {
+        std.sys.Stdio.eprintln("star_runner: window/frame initialization failed")
+        return 1u8
     }
     if smoke_frames > 0u64 {
         try {

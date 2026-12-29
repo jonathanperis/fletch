@@ -4,19 +4,15 @@ priv fn parse_u64_ascii(s: str) -> u64 {
     let bytes: [u8] = s
     if bytes.len() == 0u64 { return 0u64 }
     let acc: u64 = 0u64
+    let max_u64: u64 = 0xFFFFFFFFFFFFFFFFu64
     for i in 0..bytes.len() {
         let b = bytes[i]
         if b < 48u8 || b > 57u8 { return 0u64 }
-        acc = acc * 10u64 + (b - 48u8).to_u64()
+        let d = (b - 48u8).to_u64()
+        if acc > (max_u64 - d) / 10u64 { return 0u64 }
+        acc = acc * 10u64 + d
     }
     acc
-}
-
-priv fn top_up_audio(target_q: u32) needs { fletch_mac.AudioControl } {
-    let cur_q = fletch_mac.queued_frames()
-    if cur_q < target_q {
-        let _ = fletch_mac.pump_audio((target_q - cur_q).to_u64())
-    }
 }
 
 priv fn write_png(path: str, img: image.Image) -> u64 needs { std.sys.Fs } fails { image.Error, std.sys.IoError } {
@@ -49,14 +45,19 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
             assets.destroy()
             img
         }
-        let sw_path = std.sys.Env.var_non_empty("NEBULA_SW_PNG") ?? "/tmp/nebula-drift-sw.png"
         try {
             let mn = write_png(mtl_path, mtl_img)?
-            let sn = write_png(sw_path, sw_img)?
             let diff_rep = image.diff(sw_img, mtl_img, image.DiffOptions.within(3u8))?
-            std.sys.Stdio.write_out(
-                "nebula_drift snapshots: metal=${mn}B (${mtl_path}) sw=${sn}B (${sw_path}) mismatched=${diff_rep.mismatched}\n",
-            )?
+            if std.sys.Env.var_non_empty("NEBULA_SW_PNG") is .Some(sw_path) {
+                let sn = write_png(sw_path, sw_img)?
+                std.sys.Stdio.write_out(
+                    "nebula_drift snapshots: metal=${mn}B (${mtl_path}) sw=${sn}B (${sw_path}) mismatched=${diff_rep.mismatched}\n",
+                )?
+            } else {
+                std.sys.Stdio.write_out(
+                    "nebula_drift snapshots: metal=${mn}B (${mtl_path}) mismatched=${diff_rep.mismatched}\n",
+                )?
+            }
             if std.sys.Env.var_non_empty("NEBULA_POSTFX_PNG") is .Some(pfx_path) {
                 let pfx_mtl = provide { fletch_mac.MacSys, fletch_mac.Offscreen(640u32, 480u32) } {
                     let rt = fletch_2d.load_texture_from_image(mtl_img)
@@ -112,8 +113,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
         let game = nebula_core.NebulaState.new(42u64)
         let assets = nebula_core.NebulaAssets.create()
         let frames: u64 = 0u64
+        let active = fletch_mac.window_is_active()
+        let any_frame_failed = false
 
-        while !fletch_core.window_should_close() {
+        while active && !fletch_core.window_should_close() {
             fletch_mac.begin_drawing()
             let dt = fletch_core.get_frame_time()
             let step_dt = if dt > 0.0f32 { dt } else { 0.016f32 }
@@ -154,9 +157,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
             if scored { let _ = fletch_audio.play_sound(ring_sfx) }
             if hit { let _ = fletch_audio.play_sound(hit_sfx) }
             if !music.is_none() { fletch_audio.update_music_stream(music) }
-            top_up_audio(3072u32)
             nebula_core.render_nebula_frame(game, assets, fletch_2d.screen_width(), fletch_2d.screen_height())
             fletch_mac.end_drawing()
+            if fletch_mac.last_frame_failed() { any_frame_failed = true }
             frames = frames + 1u64
             if smoke_frames > 0u64 && frames >= smoke_frames {
                 break
@@ -169,7 +172,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
         if !music.is_none() { let _ = fletch_audio.unload_music(music) }
         let _ = fletch_audio.unload_sound(ring_sfx)
         let _ = fletch_audio.unload_sound(hit_sfx)
-        (w, h, frames, live, game.score)
+        (w, h, frames, live, game.score, active, any_frame_failed)
+    }
+    if !result.5 || result.6 {
+        std.sys.Stdio.eprintln("nebula_drift: window/frame initialization failed")
+        return 1u8
     }
     if smoke_frames > 0u64 {
         try {
