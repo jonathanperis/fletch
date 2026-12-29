@@ -6941,16 +6941,18 @@ void FLETCH_VK_FN(set_blend_mode)(uint64_t handle, uint32_t mode) {
 }
 
 void FLETCH_VK_FN(set_stencil_mode)(uint64_t handle, uint32_t mode, uint32_t ref_val) {
+#if FLETCH_HAVE_VK_RENDER
     if (handle == 0u) return;
     FLETCH_VK_WIN *win = (FLETCH_VK_WIN *)(uintptr_t)handle;
     uint32_t nm = mode <= 4u ? mode : 0u;
     uint32_t nr = ref_val & 0xFFu;
     if (win->stencil_mode == nm && win->stencil_ref == nr) return;
-#if FLETCH_HAVE_VK_RENDER
     (void)vk_flush_2d_internal(win);
-#endif
     win->stencil_mode = nm;
     win->stencil_ref = nr;
+#else
+    (void)handle; (void)mode; (void)ref_val;
+#endif
 }
 
 void FLETCH_VK_FN(clear_stencil)(uint64_t handle, uint32_t val) {
