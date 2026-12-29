@@ -292,7 +292,9 @@ priv fn VkContext.push_active_custom_shader_3d(mut ctx: VkContext, cam: fletch_3
     VkSys.set_custom_shader_3d_slot(ctx.handle, 8u32, dtex.id, dtex.gen)
     let aux = ctx.shaders_3d.aux_texture(ctx.active_shader_3d)
     let params = ctx.shaders_3d.pack_params_1024(ctx.active_shader_3d)
-    let _ = VkSys.set_custom_shader_3d(ctx.handle, bslot, bgen, aux.id, aux.gen, pack_vk_scene3d(sc), params)
+    if VkSys.set_custom_shader_3d(ctx.handle, bslot, bgen, aux.id, aux.gen, pack_vk_scene3d(sc), params) == 0 {
+        ctx.frame_failed = true
+    }
 }
 
 pub fn VkContext.begin_shadow_cascade_3d(mut ctx: VkContext, cascade: u32, config: fletch_3d.CsmShadowConfig) needs { VkSys } {
@@ -377,6 +379,8 @@ pub fn VkContext.begin_shadow_pass_3d(mut ctx: VkContext, config: fletch_3d.Shad
         ctx.shadow_active = false
         ctx.shadow_failed = true
         ctx.shadow_cfg.enabled = false
+        ctx.csm_cfg.enabled = false
+        if ctx.vk_active { ctx.sync_ext_3d() }
         return
     }
     ctx.flush()
@@ -384,6 +388,8 @@ pub fn VkContext.begin_shadow_pass_3d(mut ctx: VkContext, config: fletch_3d.Shad
         ctx.shadow_active = false
         ctx.shadow_failed = true
         ctx.shadow_cfg.enabled = false
+        ctx.csm_cfg.enabled = false
+        if ctx.vk_active { ctx.sync_ext_3d() }
         return
     }
     let sz = std.num.clamp(config.map_size, 32u32, 2048u32)
@@ -401,6 +407,7 @@ pub fn VkContext.begin_shadow_pass_3d(mut ctx: VkContext, config: fletch_3d.Shad
             ctx.shadow_active = false
             ctx.shadow_failed = true
             ctx.shadow_cfg.enabled = false
+            ctx.csm_cfg.enabled = false
             ctx.frame_failed = true
             return
         }
@@ -412,7 +419,9 @@ pub fn VkContext.begin_shadow_pass_3d(mut ctx: VkContext, config: fletch_3d.Shad
             ctx.shadow_active = false
             ctx.shadow_failed = true
             ctx.shadow_cfg.enabled = false
+            ctx.csm_cfg.enabled = false
             VkSys.shadow_clear(ctx.handle)
+            ctx.sync_ext_3d()
         }
     }
 }
@@ -430,8 +439,10 @@ pub fn VkContext.end_shadow_pass_3d(mut ctx: VkContext) needs { VkSys } {
         ctx.shadow_active = false
         ctx.shadow_failed = false
         ctx.shadow_cfg.enabled = false
+        ctx.csm_cfg.enabled = false
         if ctx.vk_active {
             VkSys.shadow_clear(ctx.handle)
+            ctx.sync_ext_3d()
         }
         return
     }
@@ -439,7 +450,9 @@ pub fn VkContext.end_shadow_pass_3d(mut ctx: VkContext) needs { VkSys } {
     if ctx.vk_active {
         if !vk_is_live(ctx) || VkSys.shadow_end(ctx.handle) == 0 {
             ctx.shadow_cfg.enabled = false
+            ctx.csm_cfg.enabled = false
             VkSys.shadow_clear(ctx.handle)
+            ctx.sync_ext_3d()
         }
     }
 }
@@ -667,7 +680,11 @@ pub fn VkContext.load_mesh_gpu(mut ctx: VkContext, mesh: fletch_3d.Mesh3D) -> fl
     if gen == 0u32 { return fletch_core.GpuMeshId.NONE }
     if mesh.tangents.len() == mesh.vertices.len() && mesh.tangents.len() > 0u64 {
         let tf = pack_tangents_f32(mesh.tangents)
-        let _ = VkSys.mesh_set_tangents(ctx.handle, slot, gen, tf)
+        if VkSys.mesh_set_tangents(ctx.handle, slot, gen, tf) == 0 {
+            let _ = VkSys.mesh_destroy(ctx.handle, slot, gen)
+            ctx.frame_failed = true
+            return fletch_core.GpuMeshId.NONE
+        }
     }
     fletch_core.GpuMeshId {
         id: slot,
@@ -699,7 +716,10 @@ pub fn VkContext.update_mesh_gpu(mut ctx: VkContext, id: fletch_core.GpuMeshId, 
     let ok = VkSys.mesh_update(ctx.handle, id.id, id.gen, ctx.v3_scratch, mesh.indices) != 0
     if ok && mesh.tangents.len() == mesh.vertices.len() && mesh.tangents.len() > 0u64 {
         let tf = pack_tangents_f32(mesh.tangents)
-        let _ = VkSys.mesh_set_tangents(ctx.handle, id.id, id.gen, tf)
+        if VkSys.mesh_set_tangents(ctx.handle, id.id, id.gen, tf) == 0 {
+            ctx.frame_failed = true
+            return false
+        }
     }
     ok
 }
@@ -871,7 +891,11 @@ pub fn VkContext.clear(mut ctx: VkContext, c: fletch_core.Rgba) needs { VkSys } 
         ctx.shadow_active = false
         ctx.shadow_failed = false
         ctx.shadow_cfg.enabled = false
-        if ctx.vk_active { VkSys.shadow_clear(ctx.handle) }
+        ctx.csm_cfg.enabled = false
+        if ctx.vk_active {
+            VkSys.shadow_clear(ctx.handle)
+            ctx.sync_ext_3d()
+        }
     }
     if ctx.vk_active {
         if !vk_is_live(ctx) {
@@ -1653,8 +1677,12 @@ pub fn VkContext.snapshot_image(mut ctx: VkContext) -> image.Image needs { VkSys
         ctx.shadow_active = false
         ctx.shadow_failed = false
         ctx.shadow_cfg.enabled = false
+        ctx.csm_cfg.enabled = false
         ctx.batch3d.clear_geometry()
-        if ctx.vk_active { VkSys.shadow_clear(ctx.handle) }
+        if ctx.vk_active {
+            VkSys.shadow_clear(ctx.handle)
+            ctx.sync_ext_3d()
+        }
     }
     if ctx.frame_failed {
         if ctx.handle != 0u64 { VkSys.clear_2d(ctx.handle) }
@@ -1812,8 +1840,12 @@ pub fn VkContext.begin_drawing(mut ctx: VkContext) needs { VkSys } {
         ctx.shadow_active = false
         ctx.shadow_failed = false
         ctx.shadow_cfg.enabled = false
+        ctx.csm_cfg.enabled = false
         ctx.batch3d.clear_geometry()
-        if ctx.vk_active { VkSys.shadow_clear(ctx.handle) }
+        if ctx.vk_active {
+            VkSys.shadow_clear(ctx.handle)
+            ctx.sync_ext_3d()
+        }
     }
     if ctx.handle != 0u64 { VkSys.clear_2d(ctx.handle) }
     ctx.batch3d.clear()
@@ -1830,8 +1862,12 @@ pub fn VkContext.present_frame(mut ctx: VkContext) needs { VkSys } {
         ctx.shadow_active = false
         ctx.shadow_failed = false
         ctx.shadow_cfg.enabled = false
+        ctx.csm_cfg.enabled = false
         ctx.batch3d.clear_geometry()
-        if ctx.vk_active { VkSys.shadow_clear(ctx.handle) }
+        if ctx.vk_active {
+            VkSys.shadow_clear(ctx.handle)
+            ctx.sync_ext_3d()
+        }
     }
     if ctx.frame_failed {
         if ctx.handle != 0u64 { VkSys.clear_2d(ctx.handle) }

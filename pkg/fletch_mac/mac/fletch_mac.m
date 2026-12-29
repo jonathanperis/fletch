@@ -172,6 +172,7 @@ static int32_t map_mac_keycode(unsigned short keycode) {
 
     char imePreedit[512];
     uint32_t imeCursor;
+    uint8_t heldKeys[82];
     uint8_t cmdHeldKeys[82];
 }
 - (void)pushEventKind:(uint32_t)kind code:(uint32_t)code a:(float)a b:(float)b;
@@ -293,8 +294,9 @@ static void fletch_mac_stop_haptic_player(id __strong *slot);
 - (void)windowDidResignKey:(NSNotification *)notification {
     (void)notification;
     for (uint32_t i = 0u; i < 82u; i++) {
-        if (cmdHeldKeys[i] != 0u) {
+        if (heldKeys[i] != 0u || cmdHeldKeys[i] != 0u) {
             [self pushEventKind:FLETCH_EV_KEY_UP code:i a:0.0f b:0.0f];
+            heldKeys[i] = 0u;
             cmdHeldKeys[i] = 0u;
         }
     }
@@ -569,6 +571,7 @@ static uint32_t fletch_mac_utf8_snap_cursor(const char *s, size_t len, size_t cu
             if (extra == 0 && (key == 16 || key == 7 || key == 12)) {
                 return NO;
             }
+            c->heldKeys[key] = 1u;
             c->cmdHeldKeys[key] = 1u;
             [c pushEventKind:(event.isARepeat ? FLETCH_EV_KEY_REPEAT : FLETCH_EV_KEY_DOWN)
                         code:(uint32_t)key
@@ -595,6 +598,7 @@ static uint32_t fletch_mac_utf8_snap_cursor(const char *s, size_t len, size_t cu
     }
     int32_t key = map_mac_keycode(event.keyCode);
     if (key >= 0 && key < 82) {
+        c->heldKeys[key] = 1u;
         if ((event.modifierFlags & NSEventModifierFlagCommand) != 0) {
             c->cmdHeldKeys[key] = 1u;
         }
@@ -745,6 +749,7 @@ static uint32_t fletch_mac_utf8_snap_cursor(const char *s, size_t len, size_t cu
     int32_t key = map_mac_keycode(event.keyCode);
     if (key >= 0) {
         if (key < 82) {
+            c->heldKeys[key] = 0u;
             c->cmdHeldKeys[key] = 0u;
         }
         [c pushEventKind:FLETCH_EV_KEY_UP code:(uint32_t)key a:0.0f b:0.0f];
@@ -804,6 +809,7 @@ static uint32_t fletch_mac_utf8_snap_cursor(const char *s, size_t len, size_t cu
             if (c->cmdHeldKeys[i] != 0u) {
                 [c pushEventKind:FLETCH_EV_KEY_UP code:i a:0.0f b:0.0f];
                 c->cmdHeldKeys[i] = 0u;
+                c->heldKeys[i] = 0u;
             }
         }
     }

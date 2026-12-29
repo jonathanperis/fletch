@@ -38,12 +38,15 @@ Measured on **AMD EPYC 9355P** (Ubuntu 24.04, Clang 18.1.3 `-O3 -march=x86-64-v3
 | `2D-1 pile_512` vs Box2D `v3.2.0` (`1T`, `subStep=4`) | `0.5677 ms/step` | **`0.0954 ms/step`** | `5.95×` slower |
 | `2D-2 sleep_1024` vs Box2D `v3.2.0` (`1T`) | **`86.23 ns/step`** | `460.6 ns/step` | **`5.34×` faster** *(early-exit)* |
 | `2D-3 stack_10` vs Box2D `v3.2.0` (`1T`) | `3.119 µs/step` | **`1.146 µs/step`** | `2.72×` slower |
+| `2D-4a raycast_2000` (`PhysicsWorld2D`) vs Box2D `v3.2.0` | `1,533.9 µs` | **`407.3 µs`** | `3.77×` slower |
 | `2D-4b raycast_2000` (`Coll2D` BVH) vs Box2D `v3.2.0` | `643.8 µs` | **`407.3 µs`** | `1.58×` slower |
+| `3D-1a pile_256` vs Jolt `v5.7.0` (`1T`, asleep) | `0.827 ms` (`4i` active) | **`0.112 ms`** (asleep) | — *(Jolt asleep)* |
 | `3D-1b pile_512` vs Jolt `v5.7.0` (`1T` / `4T`) | `1.490 ms` (`4i`) | **`0.616 ms`** (`1T`) / **`0.444 ms`** (`4T`) | `2.42×` slower `1T` |
 | `3D-2 sleep_512` vs Jolt `v5.7.0` (`1T`) | **`106.42 ns/step`** | `321.3 ns/step` | **`3.02×` faster** *(early-exit)* |
 | `3D-3 ragdoll_8x10` (`1T`) vs Jolt `v5.7.0` | `0.3616 ms` (`8i`) | **`0.1281 ms`** (`1T`) | `2.82×` slower (`1T`) |
 | `3D-3b ragdoll_8x10` (`4T c=1`) vs Jolt `v5.7.0` | `0.218 ms` (`2.39×` solve) | **`0.111 ms`** (`4T`) | `1.96×` slower (`4T`, bit-exact) |
 | `3D-1c pile_4x128` (`IslandJob3D` `4T c=1`, `4i`) | `0.959 ms` (`2.26×` solve) | **`0.623 ms`** (Jolt `4T`) | `1.54×` slower *(bit-exact)* |
+| `3D-1c pile_4x128` (`IslandJob3D` `4T c=1`, `8i`) | `1.148 ms` (`2.19×` solve) | **`0.343 ms`** (Jolt `4T`, asleep) | `3.34×` slower *(bit-exact)* |
 | `3D-4a raycast_2000` (`Phys3D`) vs Jolt `v5.7.0` | `394.1 µs` | **`331.2 µs`** | `1.19×` slower *(exact parity)* |
 | `3D-4b raycast_2000` (`Coll3D`) vs Jolt `v5.7.0` | `478.5 µs` | **`331.2 µs`** | `1.44×` slower *(exact parity)* |
 | `RL-1 collision_100k` vs Raylib `6.2` C | `332.67 µs` | **`151.9 µs`** | `2.19×` slower *(exact parity)* |

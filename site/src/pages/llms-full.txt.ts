@@ -18,7 +18,7 @@ Site: ${SITE_META.siteUrl}
 Repository: ${SITE_META.repoUrl}
 Author: ${SITE_META.authorName} (${SITE_META.authorUrl})
 Pinned toolchain: Blood ${SITE_META.bloodVersion}
-Snapshot: ${SITE_META.testCount}/${SITE_META.testCount} Linux tests, ${SITE_META.propertyCount}/${SITE_META.propertyCount} std.Tape properties (seeds 0:64), ${PROVED_KERNELS.length}/${PROVED_KERNELS.length} strict --prove kernels (0 checked), ${purePkgs.length} pure caps:[] packages (validated in production by Super Mango Whimsy), 0 Wasm32 imports.
+Snapshot: ${SITE_META.testCount} workspace tests, ${SITE_META.propertyCount} std.Tape properties (seeds 0:64), ${PROVED_KERNELS.length}/${PROVED_KERNELS.length} strict --prove kernels (0 checked), ${purePkgs.length} pure caps:[] packages (validated in production by Super Mango Whimsy), 0 Wasm32 imports.
 
 ## Wasm32 Artifacts (--release --opt z, ThinLTO)
 

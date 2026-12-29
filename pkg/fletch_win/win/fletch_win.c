@@ -320,7 +320,11 @@ static const char *const kFletchHlsl3DInst =
     "VSOut vs_main(VSIn v) {\n"
     "    Inst ins = g_insts[v.iid];\n"
     "    float3 wpos = (ins.mx * v.pos.x + ins.my * v.pos.y + ins.mz * v.pos.z + ins.mw).xyz;\n"
-    "    float3 wn = (ins.mx * v.nrm.x + ins.my * v.nrm.y + ins.mz * v.nrm.z).xyz;\n"
+    "    float3 _c0 = ins.mx.xyz; float3 _c1 = ins.my.xyz; float3 _c2 = ins.mz.xyz;\n"
+    "    float3 _cof0 = cross(_c1, _c2); float3 _cof1 = cross(_c2, _c0); float3 _cof2 = cross(_c0, _c1);\n"
+    "    float _det = dot(_c0, _cof0);\n"
+    "    float3 wn = _cof0 * v.nrm.x + _cof1 * v.nrm.y + _cof2 * v.nrm.z;\n"
+    "    if (_det < 0.0) wn = -wn;\n"
     "    VSOut o;\n"
     "    o.pos = mvp_x * wpos.x + mvp_y * wpos.y + mvp_z * wpos.z + mvp_w;\n"
     "    o.uv = v.uv;\n"
@@ -465,7 +469,11 @@ static const char *const kFletchHlsl3DSkinInst =
     "    }\n"
     "    Inst ins = g_insts[v.iid];\n"
     "    float3 wpos = (ins.mx * lp.x + ins.my * lp.y + ins.mz * lp.z + ins.mw).xyz;\n"
-    "    float3 wn = (ins.mx * ln.x + ins.my * ln.y + ins.mz * ln.z).xyz;\n"
+    "    float3 _mc0 = ins.mx.xyz; float3 _mc1 = ins.my.xyz; float3 _mc2 = ins.mz.xyz;\n"
+    "    float3 _mcof0 = cross(_mc1, _mc2); float3 _mcof1 = cross(_mc2, _mc0); float3 _mcof2 = cross(_mc0, _mc1);\n"
+    "    float _mdet = dot(_mc0, _mcof0);\n"
+    "    float3 wn = _mcof0 * ln.x + _mcof1 * ln.y + _mcof2 * ln.z;\n"
+    "    if (_mdet < 0.0) wn = -wn;\n"
     "    VSOut o;\n"
     "    o.pos = mvp_x * wpos.x + mvp_y * wpos.y + mvp_z * wpos.z + mvp_w;\n"
     "    o.uv = v.uv;\n"
@@ -5119,6 +5127,7 @@ int32_t fletch_win_draw_skybox_3d(
 ) {
     if (handle == 0u || sky_u == NULL || env == NULL) return 0;
     FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
+    if (c->shadow_active) return 0;
     if (!c->d3d_ready || c->vs_sky == NULL || c->ps_sky == NULL) return 0;
     if (!fletch_win_flush_2d(handle)) return 0;
     ID3D11RenderTargetView *rtv = NULL;
@@ -5595,6 +5604,7 @@ int32_t fletch_win_end_frame(uint64_t handle) {
 int32_t fletch_win_offscreen_readback(uint64_t handle, uint8_t *out_rgba, size_t out_len) {
     if (handle == 0u || out_rgba == NULL) return 0;
     FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
+    if (c->width == 0u || c->height == 0u || (size_t)c->height > (SIZE_MAX / 4u) / (size_t)c->width) return 0;
     size_t need = (size_t)c->width * (size_t)c->height * 4u;
     if (!c->d3d_ready || c->color_tex == NULL || out_len < need) return 0;
     if (!fletch_win_flush_2d(handle)) return 0;
