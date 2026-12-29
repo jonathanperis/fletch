@@ -291,7 +291,9 @@ pub fn audio_pull_mixer_cb(ctx: u64, mut out_pcm: [f32]) -> u32 {
     let key = std.hot.box_key<Mixer>()
     match std.hot.try_box_lease(ctx, key) {
         .Claimed { value: (lease, mixer) } => {
+            mixer.rt_pull_mode = true
             let frames = mixer.render_interleaved(mut out_pcm)
+            mixer.rt_pull_mode = false
             std.hot.box_restore(move lease, move mixer)
             frames.to_u32()
         }
@@ -411,6 +413,57 @@ pub fn Mixer.commit_prepared_crossfade(
         return (true, .None)
     }
     let total_f = std.num.max((dur * sr).to_u64(), 1u64)
+    let retired: Option<RetiredMusic> = .None
+    let ti = to_id.id.to_u64()
+    if !m.music[ti].playing {
+        let ls = m.music[ti].loop_start_frame
+        let next_buf_frames: u64 = 0u64
+        let next_buf_pos: f64 = 0.0
+        let next_played: f64 = ls.to_f64()
+        match prep_opt {
+            .Some(prep) => {
+                if m.music[ti].kind == prep.kind {
+                    let old_qoa = std.mem.replace(mut m.music[ti].qoa, move prep.qoa)
+                    let old_mp3 = std.mem.replace(mut m.music[ti].mp3, move prep.mp3)
+                    let old_ogg = std.mem.replace(mut m.music[ti].ogg, move prep.ogg)
+                    let old_pcm = std.mem.replace(mut m.music[ti].pcm_buf, move prep.pcm_buf)
+                    next_buf_frames = prep.buf_frames
+                    next_buf_pos = prep.buf_pos
+                    next_played = prep.played_frames
+                    let empty_h: Vec<f32> = []
+                    let empty_w: Vec<f32> = []
+                    retired = .Some(RetiredMusic {
+                        qoa: old_qoa, mp3: old_mp3, ogg: old_ogg, wav: .None,
+                        pcm_buf: old_pcm, qoa_loop_head: empty_h, loop_wrap_pcm: empty_w,
+                        loop_wrap_ogg: OggCursor.empty(), loop_wrap_mp3: Mp3Cursor.empty(),
+                    })
+                } else {
+                    return (false, .None)
+                }
+            }
+            .None => {
+                if m.music[ti].kind == .Qoa || m.music[ti].kind == .Mp3 || m.music[ti].kind == .Ogg {
+                    if !music_try_restore_loop_wrap(mut m.music[ti], ls, ls.to_f64()) {
+                        return (false, .None)
+                    }
+                    next_buf_frames = m.music[ti].buf_frames
+                    next_buf_pos = m.music[ti].buf_pos
+                    next_played = m.music[ti].played_frames
+                }
+            }
+        }
+        m.music[ti].played_frames = next_played
+        m.music[ti].buf_pos = next_buf_pos
+        m.music[ti].buf_frames = next_buf_frames
+        m.music[ti].loop_xf_rem = 0u64
+        m.music[ti].playing = true
+        m.music[ti].paused = false
+        m.music[ti].fade_start_gain = 0.0f32
+        m.music[ti].fade_cur_gain = 0.0f32
+    } else {
+        m.music[ti].paused = false
+        m.music[ti].fade_start_gain = m.music[ti].fade_cur_gain
+    }
     if m.is_music_valid(from_id) && (from_id.id != to_id.id || from_id.gen != to_id.gen) {
         let fi = from_id.id.to_u64()
         if m.music[fi].playing {
@@ -422,48 +475,6 @@ pub fn Mixer.commit_prepared_crossfade(
             m.music[fi].stop_on_fade_end = true
             m.music[fi].fade_active = true
         }
-    }
-    let retired: Option<RetiredMusic> = .None
-    let ti = to_id.id.to_u64()
-    if !m.music[ti].playing {
-        let ls = m.music[ti].loop_start_frame
-        m.music[ti].played_frames = ls.to_f64()
-        m.music[ti].buf_pos = 0.0
-        m.music[ti].buf_frames = 0u64
-        m.music[ti].loop_xf_rem = 0u64
-        match prep_opt {
-            .Some(prep) => {
-                if m.music[ti].kind == prep.kind {
-                    let old_qoa = std.mem.replace(mut m.music[ti].qoa, move prep.qoa)
-                    let old_mp3 = std.mem.replace(mut m.music[ti].mp3, move prep.mp3)
-                    let old_ogg = std.mem.replace(mut m.music[ti].ogg, move prep.ogg)
-                    let old_pcm = std.mem.replace(mut m.music[ti].pcm_buf, move prep.pcm_buf)
-                    m.music[ti].buf_frames = prep.buf_frames
-                    m.music[ti].buf_pos = prep.buf_pos
-                    m.music[ti].played_frames = prep.played_frames
-                    let empty_h: Vec<f32> = []
-                    let empty_w: Vec<f32> = []
-                    retired = .Some(RetiredMusic {
-                        qoa: old_qoa, mp3: old_mp3, ogg: old_ogg, wav: .None,
-                        pcm_buf: old_pcm, qoa_loop_head: empty_h, loop_wrap_pcm: empty_w,
-                        loop_wrap_ogg: OggCursor.empty(), loop_wrap_mp3: Mp3Cursor.empty(),
-                    })
-                }
-            }
-            .None => {
-                if (m.music[ti].kind == .Qoa || m.music[ti].kind == .Mp3 || m.music[ti].kind == .Ogg)
-                    && !music_try_restore_loop_wrap(mut m.music[ti], ls, ls.to_f64()) {
-                    return (false, .None)
-                }
-            }
-        }
-        m.music[ti].playing = true
-        m.music[ti].paused = false
-        m.music[ti].fade_start_gain = 0.0f32
-        m.music[ti].fade_cur_gain = 0.0f32
-    } else {
-        m.music[ti].paused = false
-        m.music[ti].fade_start_gain = m.music[ti].fade_cur_gain
     }
     m.music[ti].fade_target_gain = 1.0f32
     m.music[ti].fade_elapsed_frames = 0u64

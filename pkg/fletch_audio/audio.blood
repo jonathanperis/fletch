@@ -830,7 +830,7 @@ priv fn push_loop_head_frames(
 }
 
 priv fn music_try_restore_loop_wrap(mut slot: MusicSlot, target_f: u64, target_d: f64) -> bool {
-    if !slot.loop_wrap_ready || slot.loop_wrap_pcm_frames == 0u64 || target_f < slot.loop_wrap_start_f || target_f >= slot.loop_wrap_start_f + slot.loop_wrap_pcm_frames {
+    if !slot.loop_wrap_ready || slot.loop_wrap_pcm_frames == 0u64 || target_f < slot.loop_wrap_start_f {
         return false
     }
     let copy_n = std.num.min(slot.loop_wrap_pcm_frames * 2u64, std.num.min(slot.loop_wrap_pcm.len(), slot.pcm_buf.len()))
@@ -873,7 +873,7 @@ priv fn music_try_restore_loop_wrap(mut slot: MusicSlot, target_f: u64, target_d
     let in_f = if target_f >= slot.loop_wrap_start_f { target_f - slot.loop_wrap_start_f } else { 0u64 }
     let max_in = if got > 0u64 { got - 1u64 } else { 0u64 }
     slot.buf_frames = got
-    let frac = std.f64.max(0.0, target_d - std.f64.floor(target_d))
+    let frac = if in_f <= max_in { std.f64.max(0.0, target_d - std.f64.floor(target_d)) } else { 0.0 }
     slot.buf_pos = std.num.min(in_f, max_in).to_f64() + frac
     slot.played_frames = target_d
     true
@@ -1626,6 +1626,7 @@ pub struct Mixer {
     bus_cur_volumes: [f32; 3]
     volumes_init: bool = false
     pub voice_stealing: bool = true
+    pub rt_pull_mode: bool = false
     next_voice_seq: u64 = 1u64
     pub duck_bus: AudioBus
     pub duck_enabled: bool
@@ -1670,6 +1671,7 @@ pub fn Mixer.new(raw_sr: u32) -> Mixer {
         bus_cur_volumes: [1.0f32; 3],
         volumes_init: false,
         voice_stealing: true,
+        rt_pull_mode: false,
         next_voice_seq: 1u64,
         duck_bus: .Music,
         duck_enabled: false,
@@ -3126,7 +3128,7 @@ pub fn Mixer.render_interleaved(mut m: Mixer, mut out: [f32]) -> u64 {
                                     played = target
                                     eof_reached = false
                                     q_xf_rem = 0u64
-                                } else if music_stream_seek(mut m.music[mi], tf) {
+                                } else if !m.rt_pull_mode && music_stream_seek(mut m.music[mi], tf) {
                                     let got = music_stream_decode_buf_head(mut m.music[mi])
                                     let p_end = music_stream_pos_frames(m.music[mi])
                                     let start_f = if p_end >= got { p_end - got } else { 0u64 }
@@ -3135,6 +3137,17 @@ pub fn Mixer.render_interleaved(mut m: Mixer, mut out: [f32]) -> u64 {
                                     played = target
                                     eof_reached = false
                                     q_xf_rem = 0u64
+                                } else if ls == 0u64 {
+                                    music_stream_rewind(mut m.music[mi])
+                                    bframes = music_stream_decode_buf_head(mut m.music[mi])
+                                    bpos = 0.0
+                                    played = 0.0
+                                    eof_reached = false
+                                    q_xf_rem = 0u64
+                                    if bframes == 0u64 {
+                                        still = false
+                                        break
+                                    }
                                 } else {
                                     still = false
                                     break
@@ -3156,17 +3169,19 @@ pub fn Mixer.render_interleaved(mut m: Mixer, mut out: [f32]) -> u64 {
                                             bpos = m.music[mi].buf_pos
                                             played = m.music[mi].played_frames
                                             got = bframes
-                                        } else if ls > 0u64 && music_stream_seek_and_fill(mut m.music[mi], ls) {
+                                        } else if !m.rt_pull_mode && ls > 0u64 && music_stream_seek_and_fill(mut m.music[mi], ls) {
                                             bframes = m.music[mi].buf_frames
                                             bpos = m.music[mi].buf_pos
                                             played = m.music[mi].played_frames
                                             got = bframes
-                                        } else {
-                                            music_stream_rewind(mut m.music[mi])
+                                        } else if ls == 0u64 {
+                                            let _ = music_stream_rewind(mut m.music[mi])
                                             got = music_stream_decode_buf_head(mut m.music[mi])
                                             bframes = got
                                             bpos = 0.0
                                             played = 0.0
+                                        } else {
+                                            got = 0u64
                                         }
                                         eof_reached = false
                                         q_xf_rem = 0u64
@@ -3194,16 +3209,19 @@ pub fn Mixer.render_interleaved(mut m: Mixer, mut out: [f32]) -> u64 {
                                         bframes = m.music[mi].buf_frames
                                         bpos = m.music[mi].buf_pos
                                         played = target
-                                    } else if tf > 0u64 && music_stream_seek_and_fill(mut m.music[mi], tf) {
+                                    } else if !m.rt_pull_mode && tf > 0u64 && music_stream_seek_and_fill(mut m.music[mi], tf) {
                                         bframes = m.music[mi].buf_frames
                                         bpos = m.music[mi].buf_pos
                                         played = target
-                                    } else {
-                                        music_stream_rewind(mut m.music[mi])
+                                    } else if ls == 0u64 {
+                                        let _ = music_stream_rewind(mut m.music[mi])
                                         let ng = music_stream_decode_buf_head(mut m.music[mi])
                                         bframes = ng
                                         bpos = 0.0
                                         played = 0.0
+                                    } else {
+                                        still = false
+                                        break
                                     }
                                     eof_reached = false
                                     q_xf_rem = 0u64
@@ -3242,16 +3260,19 @@ pub fn Mixer.render_interleaved(mut m: Mixer, mut out: [f32]) -> u64 {
                                             bframes = m.music[mi].buf_frames
                                             bpos = m.music[mi].buf_pos
                                             played = target
-                                        } else if tf > 0u64 && music_stream_seek_and_fill(mut m.music[mi], tf) {
+                                        } else if !m.rt_pull_mode && tf > 0u64 && music_stream_seek_and_fill(mut m.music[mi], tf) {
                                             bframes = m.music[mi].buf_frames
                                             bpos = m.music[mi].buf_pos
                                             played = target
-                                        } else {
-                                            music_stream_rewind(mut m.music[mi])
+                                        } else if ls == 0u64 {
+                                            let _ = music_stream_rewind(mut m.music[mi])
                                             let ng = music_stream_decode_buf_head(mut m.music[mi])
                                             bframes = ng
                                             bpos = 0.0
                                             played = 0.0
+                                        } else {
+                                            still = false
+                                            break
                                         }
                                         eof_reached = false
                                         q_xf_rem = 0u64

@@ -4440,3 +4440,57 @@ test "W3-09 physics3d break parity, mc_cnt validation, tetrahedral witness, 1e-3
     let _ = cw_s.sync_and_detect_events()
     assert !sens.is_none() && cw_s.sensor_events.len() == 1u64 && cw_s.sensor_events[0u64].kind == .End
 }
+
+test "PR60 TGS step_with_collision breaks joints, restore_snapshot validates invariants, from_bytes rejects dup mc_indices" {
+    // 1. Breakable Fixed joint breaks on default TGS branch of step_with_collision.
+    let pw = PhysicsWorld3D.new(math.Vec3.ZERO, 8u64, 32u64)
+    pw.set_tgs_solver_enabled(true)
+    pw.set_sleep_enabled(false)
+    let cw = CollisionWorld3D.new(8u64)
+    let anc = pw.spawn(Body3DDef.static_box(math.Vec3.ZERO, math.Vec3.splat(0.2f32)))
+    let dyn_b = pw.spawn(Body3DDef.box_dyn(math.Vec3.new(1.0f32, 0.0f32, 0.0f32), math.Vec3.splat(0.2f32), 1.0f32))
+    let jid = pw.add_joint(Joint3DDef {
+        kind: .Fixed,
+        body_a: anc,
+        body_b: dyn_b,
+        local_anchor_a: math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+        local_anchor_b: math.Vec3.ZERO,
+        break_force: 2.0f32,
+        break_torque: 0.0f32,
+    })
+    pw.apply_impulse(dyn_b, math.Vec3.new(30.0f32, 0.0f32, 0.0f32))
+    let _ = pw.step_with_collision(mut cw, 1.0f32 / 60.0f32, 8u32)
+    assert !pw.is_joint_valid(jid)
+
+    // 2. restore_snapshot rejects negative damping and zero-norm quaternion without mutating world.
+    let snap_base = pw.capture_snapshot()
+    let hash_before = pw.state_checksum()
+    let bad_damp = pw.capture_snapshot()
+    bad_damp.bodies[1u64].linear_damping = -0.1f32
+    assert !pw.restore_snapshot(bad_damp)
+    assert pw.state_checksum() == hash_before
+    let bad_q = pw.capture_snapshot()
+    bad_q.bodies[1u64].rot = math.Quat.from_xyzw(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert !pw.restore_snapshot(bad_q)
+    assert pw.state_checksum() == hash_before
+
+    // 3. from_bytes rejects duplicate mc_indices even when wire CRC is validly signed.
+    if snap_base.mc_cap >= 2u64 {
+        snap_base.mc_indices.clear(); snap_base.mc_keys.clear(); snap_base.mc_gen_a.clear(); snap_base.mc_gen_b.clear()
+        snap_base.mc_stamps.clear(); snap_base.mc_cnt.clear()
+        snap_base.mc_lx.clear(); snap_base.mc_ly.clear(); snap_base.mc_lz.clear()
+        snap_base.mc_jn.clear(); snap_base.mc_jtx.clear(); snap_base.mc_jty.clear(); snap_base.mc_jtz.clear()
+        for _d in 0..2u64 {
+            snap_base.mc_indices.push(0u32); snap_base.mc_keys.push(1u64)
+            snap_base.mc_gen_a.push(0u32); snap_base.mc_gen_b.push(1u32)
+            snap_base.mc_stamps.push(1u32); snap_base.mc_cnt.push(0u8)
+            for _m in 0..4u64 {
+                snap_base.mc_lx.push(0.0f32); snap_base.mc_ly.push(0.0f32); snap_base.mc_lz.push(0.0f32)
+                snap_base.mc_jn.push(0.0f32); snap_base.mc_jtx.push(0.0f32); snap_base.mc_jty.push(0.0f32); snap_base.mc_jtz.push(0.0f32)
+            }
+        }
+        let dup_wire = snap_base.to_bytes()
+        assert PhysicsSnapshot3D.from_bytes(dup_wire) is .None
+    }
+}
+
