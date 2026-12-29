@@ -65,15 +65,17 @@ pub fn SoundClip.from_stereo_f32(sample_rate: u32, stereo: [f32]) -> SoundClip {
 
 /// Synthesizes a sine-wave `SoundClip` for testing or procedural tones.
 pub fn SoundClip.sine(sample_rate: u32, freq_hz: f32, duration_sec: f32, gain: f32) -> SoundClip {
-    if sample_rate == 0u32 || duration_sec <= 0.0f32 {
+    if sample_rate == 0u32 || !std.f32.is_finite(duration_sec) || duration_sec <= 0.0f32 {
         let empty: Vec<f32> = []
         return SoundClip { sample_rate, channels: 2u32, samples: empty }
     }
-    let count = (sample_rate.to_f32() * duration_sec).to_u64()
+    let f_hz = if std.f32.is_finite(freq_hz) { freq_hz } else { 0.0f32 }
+    let g = if std.f32.is_finite(gain) { gain } else { 0.0f32 }
+    let count = std.num.min((sample_rate.to_f64() * duration_sec.to_f64()).to_u64(), MAX_EAGER_AUDIO_FRAMES)
     let samples: Vec<f32> = Vec.with_capacity(count * 2u64)
-    let phase_step = std.f32.TAU * freq_hz / sample_rate.to_f32()
+    let phase_step = std.f32.TAU * f_hz / sample_rate.to_f32()
     for i in 0..count {
-        let s = std.f32.sin(i.to_f32() * phase_step) * gain
+        let s = std.f32.sin(i.to_f32() * phase_step) * g
         samples.push(s)
         samples.push(s)
     }
@@ -479,6 +481,10 @@ priv fn safe_clamp(x: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
     if std.f32.is_finite(x) { std.f32.clamp(x, lo, hi) } else { std.f32.clamp(fallback, lo, hi) }
 }
 
+priv fn clamp_seek_sec(x: f32, hi: f32) -> f32 {
+    if !(x > 0.0f32) { 0.0f32 } else if x >= hi { hi } else { x }
+}
+
 priv fn dsp_flush(x: f32) -> f32 {
     if !std.f32.is_finite(x) || std.f32.abs(x) < 1e-20f32 { 0.0f32 } else { x }
 }
@@ -851,11 +857,12 @@ priv fn push_loop_head_frames(
 }
 
 priv fn music_try_restore_loop_wrap(mut slot: MusicSlot, target_f: u64, target_d: f64) -> bool {
-    if !slot.loop_wrap_ready || slot.loop_wrap_pcm_frames == 0u64 || target_f < slot.loop_wrap_start_f || (target_f - slot.loop_wrap_start_f) >= slot.loop_wrap_pcm_frames {
+    let max_p = std.num.min(slot.loop_wrap_pcm.len(), slot.pcm_buf.len()) / 2u64
+    let got = std.num.min(slot.loop_wrap_pcm_frames, max_p)
+    if !slot.loop_wrap_ready || got == 0u64 || target_f < slot.loop_wrap_start_f || (target_f - slot.loop_wrap_start_f) >= got {
         return false
     }
-    let copy_n = std.num.min(slot.loop_wrap_pcm_frames * 2u64, std.num.min(slot.loop_wrap_pcm.len(), slot.pcm_buf.len()))
-    if copy_n < 2u64 { return false }
+    let copy_n = got * 2u64
     for i in 0..copy_n { slot.pcm_buf[i] = slot.loop_wrap_pcm[i] }
     match slot.kind {
         .Qoa => {
@@ -890,9 +897,8 @@ priv fn music_try_restore_loop_wrap(mut slot: MusicSlot, target_f: u64, target_d
         }
         _ => { return false }
     }
-    let got = slot.loop_wrap_pcm_frames
     let in_f = if target_f >= slot.loop_wrap_start_f { target_f - slot.loop_wrap_start_f } else { 0u64 }
-    let max_in = if got > 0u64 { got - 1u64 } else { 0u64 }
+    let max_in = got - 1u64
     slot.buf_frames = got
     let frac = if in_f <= max_in { std.f64.max(0.0, target_d - std.f64.floor(target_d)) } else { 0.0 }
     slot.buf_pos = std.num.min(in_f, max_in).to_f64() + frac
@@ -2388,7 +2394,6 @@ pub fn Mixer.take_unload_music(mut m: Mixer, id: MusicId) -> Option<RetiredMusic
     m.music[idx].loop_wrap_start_f = 0u64
     m.music[idx].loop_wrap_pcm_frames = 0u64
     m.music[idx].loop_xf_rem = 0u64
-    m.music[idx].loop_wrap_ready = false
     m.music[idx].declick_rem = 0u64
     m.music[idx].gen = next_sound_gen(m.music[idx].gen)
     .Some(RetiredMusic { qoa, mp3, ogg, wav, pcm_buf, qoa_loop_head, loop_wrap_pcm, loop_wrap_ogg, loop_wrap_mp3 })
@@ -2737,13 +2742,12 @@ pub fn Mixer.crossfade_music(
 pub fn Mixer.seek_music(mut m: Mixer, id: MusicId, seconds: f32) -> bool {
     if !m.is_music_valid(id) { return false }
     let idx = id.id.to_u64()
-    m.music[idx].loop_xf_rem = 0u64
     let sr = m.music[idx].sample_rate.to_f32()
     if sr <= 0.0f32 { return false }
-    let target_f = safe_clamp(seconds, 0.0f32, 1000000.0f32, 0.0f32) * sr
+    let target_f = clamp_seek_sec(seconds, 1000000.0f32) * sr
     let max_f = if m.music[idx].total_frames > 0u64 { m.music[idx].total_frames - 1u64 } else { 0u64 }
     let target_u = std.num.min(target_f.to_u64(), max_f)
-    match m.music[idx].kind {
+    let ok = match m.music[idx].kind {
         .Qoa | .Mp3 | .Ogg => {
             music_stream_seek_and_fill(mut m.music[idx], target_u)
         }
@@ -2762,6 +2766,10 @@ pub fn Mixer.seek_music(mut m: Mixer, id: MusicId, seconds: f32) -> bool {
         }
         .None => false,
     }
+    if ok {
+        m.music[idx].loop_xf_rem = 0u64
+    }
+    ok
 }
 
 /// Returns `true` if music playing for this `Mixer`.
@@ -3240,20 +3248,30 @@ pub fn Mixer.render_interleaved(mut m: Mixer, mut out: [f32]) -> u64 {
                                     played = target
                                     eof_reached = false
                                     q_xf_rem = 0u64
-                                } else if !m.rt_pull_mode && music_stream_seek(mut m.music[mi], tf) {
-                                    let got = music_stream_decode_buf_head(mut m.music[mi])
-                                    let p_end = music_stream_pos_frames(m.music[mi])
-                                    let start_f = if p_end >= got { p_end - got } else { 0u64 }
-                                    bframes = got
-                                    bpos = std.f64.max(0.0, target - start_f.to_f64())
+                                } else if !m.rt_pull_mode && music_stream_seek_and_fill(mut m.music[mi], tf) {
+                                    bframes = m.music[mi].buf_frames
+                                    let frac = std.f64.max(0.0, target - std.f64.floor(target))
+                                    let max_bp = if bframes > 0u64 { (bframes - 1u64).to_f64() } else { 0.0 }
+                                    bpos = std.f64.min(m.music[mi].buf_pos + frac, max_bp)
                                     played = target
                                     eof_reached = false
                                     q_xf_rem = 0u64
+                                    if bframes == 0u64 {
+                                        still = false
+                                        break
+                                    }
                                 } else if ls == 0u64 {
                                     music_stream_rewind(mut m.music[mi])
                                     bframes = music_stream_decode_buf_head(mut m.music[mi])
-                                    bpos = 0.0
-                                    played = 0.0
+                                    if bframes > 0u64 && xfade > 0u64 {
+                                        let skip_f = std.num.min(tf, bframes - 1u64)
+                                        let frac = if skip_f == tf { std.f64.max(0.0, target - std.f64.floor(target)) } else { 0.0 }
+                                        bpos = skip_f.to_f64() + frac
+                                        played = bpos
+                                    } else {
+                                        bpos = 0.0
+                                        played = 0.0
+                                    }
                                     eof_reached = false
                                     q_xf_rem = 0u64
                                     if bframes == 0u64 {
@@ -3329,8 +3347,15 @@ pub fn Mixer.render_interleaved(mut m: Mixer, mut out: [f32]) -> u64 {
                                         let _ = music_stream_rewind(mut m.music[mi])
                                         let ng = music_stream_decode_buf_head(mut m.music[mi])
                                         bframes = ng
-                                        bpos = 0.0
-                                        played = 0.0
+                                        if ng > 0u64 && xfade > 0u64 {
+                                            let skip_f = std.num.min(tf, ng - 1u64)
+                                            let frac = if skip_f == tf { std.f64.max(0.0, target - std.f64.floor(target)) } else { 0.0 }
+                                            bpos = skip_f.to_f64() + frac
+                                            played = bpos
+                                        } else {
+                                            bpos = 0.0
+                                            played = 0.0
+                                        }
                                     } else {
                                         still = false
                                         break
@@ -3380,8 +3405,15 @@ pub fn Mixer.render_interleaved(mut m: Mixer, mut out: [f32]) -> u64 {
                                             let _ = music_stream_rewind(mut m.music[mi])
                                             let ng = music_stream_decode_buf_head(mut m.music[mi])
                                             bframes = ng
-                                            bpos = 0.0
-                                            played = 0.0
+                                            if ng > 0u64 && xfade > 0u64 {
+                                                let skip_f = std.num.min(tf, ng - 1u64)
+                                                let frac = if skip_f == tf { std.f64.max(0.0, target - std.f64.floor(target)) } else { 0.0 }
+                                                bpos = skip_f.to_f64() + frac
+                                                played = bpos
+                                            } else {
+                                                bpos = 0.0
+                                                played = 0.0
+                                            }
                                         } else {
                                             still = false
                                             break
