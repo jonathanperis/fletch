@@ -35,8 +35,8 @@ Locks only `flac`, `fletch_audio`, and `math`:
 ```blood
 deps: [
     Dep { name: "fletch_audio", source: .Git, url: "https://github.com/jonathanperis/fletch", tag: "v0.1.0-beta.15", path: "pkg/fletch_audio" },
-    Dep { name: "math", source: .Std },
-    Dep { name: "flac", source: .Std },
+    Dep { name: "math", source: .Blood },
+    Dep { name: "flac", source: .Blood },
 ]
 ```
 

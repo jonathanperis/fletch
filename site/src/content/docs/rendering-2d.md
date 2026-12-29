@@ -96,7 +96,7 @@ For layered 2D scenes — soft volumetric lights, light-cone cutouts, heat haze,
 
 ```blood
 fletch_2d.begin_stencil_mask_ref(1u8, true)
-fletch_2d.draw_path_fill(mask_path, fletch_core.WHITE, .NonZero)
+fletch_2d.draw_path_fill(mask_path, .NonZero, fletch_core.WHITE, mut path_scratch)
 fletch_2d.begin_stencil_test_ref(1u8, false)
 fletch_2d.begin_blend_mode(.Screen)
 fletch_2d.draw_shader_quads(lantern_shader, white_tex, quads, t, 0.0f32)

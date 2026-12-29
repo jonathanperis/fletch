@@ -29,7 +29,7 @@ let pw = fletch_physics2d.PhysicsWorld2D.new(math.Vec2.new(0.0f32, 980.0f32))
 let _ = cw.spawn_tilemap(
     move tilemap,
     math.Vec2.ZERO,
-    fletch_core.CollisionFilter.SOLID,
+    fletch_core.CollisionFilter.world_solid(),
     fletch_core.SurfacePropId.DEFAULT,
 )
 
@@ -55,7 +55,7 @@ For immediate-mode queries, provide `layer fletch_physics2d.Collision2D.World(ma
 ```blood
 let bdef = fletch_physics3d.Body3DDef.sphere(pos, 0.30f32, 5.2f32).with_bullet(true)
 let bid = pw.spawn_body(bdef)
-let _ = cw.spawn_from_body3d(pw, bid, fletch_core.CollisionFilter.SOLID, fletch_core.SurfacePropId.DEFAULT)
+let _ = cw.spawn_from_body3d(pw, bid, fletch_core.CollisionFilter.world_solid(), fletch_core.SurfacePropId.DEFAULT)
 let _ = pw.step_with_collision(mut cw, 1.0f32 / 60.0f32, 8u32)
 ```
 
