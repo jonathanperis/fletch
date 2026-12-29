@@ -392,7 +392,89 @@ pub fn host_load_sound_clip(raw: u64, key: std.hot.BoxKey<Mixer>, clip: SoundCli
     id
 }
 
-/// Shared off-lock music loaders/unloader/seek/loop-points/DSP swaps used by all 5 native backends.
+/// Installs a pre-primed compressed stream for `to_id` (when stopped) and starts an equal-power crossfade without decoding under lock.
+pub fn Mixer.commit_prepared_crossfade(
+    mut m: Mixer,
+    from_id: MusicId,
+    to_id: MusicId,
+    duration_sec: f32,
+    move prep_opt: Option<PreparedSeek>,
+) -> (bool, Option<RetiredMusic>) {
+    if !m.is_music_valid(to_id) { return (false, .None) }
+    let dur = safe_clamp(duration_sec, 0.0f32, 600.0f32, 0.0f32)
+    let sr = m.sample_rate.to_f32()
+    if dur <= 0.0f32 || sr <= 0.0f32 {
+        if m.is_music_valid(from_id) && (from_id.id != to_id.id || from_id.gen != to_id.gen) {
+            m.stop_music(from_id)
+        }
+        m.play_music(to_id)
+        return (true, .None)
+    }
+    let total_f = std.num.max((dur * sr).to_u64(), 1u64)
+    if m.is_music_valid(from_id) && (from_id.id != to_id.id || from_id.gen != to_id.gen) {
+        let fi = from_id.id.to_u64()
+        if m.music[fi].playing {
+            m.music[fi].fade_start_gain = m.music[fi].fade_cur_gain
+            m.music[fi].fade_target_gain = 0.0f32
+            m.music[fi].fade_elapsed_frames = 0u64
+            m.music[fi].fade_total_frames = total_f
+            m.music[fi].fade_equal_power = true
+            m.music[fi].stop_on_fade_end = true
+            m.music[fi].fade_active = true
+        }
+    }
+    let retired: Option<RetiredMusic> = .None
+    let ti = to_id.id.to_u64()
+    if !m.music[ti].playing {
+        let ls = m.music[ti].loop_start_frame
+        m.music[ti].played_frames = ls.to_f64()
+        m.music[ti].buf_pos = 0.0
+        m.music[ti].buf_frames = 0u64
+        m.music[ti].loop_xf_rem = 0u64
+        match prep_opt {
+            .Some(prep) => {
+                if m.music[ti].kind == prep.kind {
+                    let old_qoa = std.mem.replace(mut m.music[ti].qoa, move prep.qoa)
+                    let old_mp3 = std.mem.replace(mut m.music[ti].mp3, move prep.mp3)
+                    let old_ogg = std.mem.replace(mut m.music[ti].ogg, move prep.ogg)
+                    let old_pcm = std.mem.replace(mut m.music[ti].pcm_buf, move prep.pcm_buf)
+                    m.music[ti].buf_frames = prep.buf_frames
+                    m.music[ti].buf_pos = prep.buf_pos
+                    m.music[ti].played_frames = prep.played_frames
+                    let empty_h: Vec<f32> = []
+                    let empty_w: Vec<f32> = []
+                    retired = .Some(RetiredMusic {
+                        qoa: old_qoa, mp3: old_mp3, ogg: old_ogg, wav: .None,
+                        pcm_buf: old_pcm, qoa_loop_head: empty_h, loop_wrap_pcm: empty_w,
+                        loop_wrap_ogg: OggCursor.empty(), loop_wrap_mp3: Mp3Cursor.empty(),
+                    })
+                }
+            }
+            .None => {
+                if (m.music[ti].kind == .Qoa || m.music[ti].kind == .Mp3 || m.music[ti].kind == .Ogg)
+                    && !music_try_restore_loop_wrap(mut m.music[ti], ls, ls.to_f64()) {
+                    return (false, .None)
+                }
+            }
+        }
+        m.music[ti].playing = true
+        m.music[ti].paused = false
+        m.music[ti].fade_start_gain = 0.0f32
+        m.music[ti].fade_cur_gain = 0.0f32
+    } else {
+        m.music[ti].paused = false
+        m.music[ti].fade_start_gain = m.music[ti].fade_cur_gain
+    }
+    m.music[ti].fade_target_gain = 1.0f32
+    m.music[ti].fade_elapsed_frames = 0u64
+    m.music[ti].fade_total_frames = total_f
+    m.music[ti].fade_equal_power = true
+    m.music[ti].stop_on_fade_end = false
+    m.music[ti].fade_active = true
+    (true, retired)
+}
+
+/// Shared off-lock music loaders/unloader/seek/loop-points/crossfade/DSP swaps used by all 5 native backends.
 pub fn host_load_music_qoa(raw: u64, key: std.hot.BoxKey<Mixer>, sources: Shared<Mutex<HostAudioSources>>, bytes: [u8]) -> MusicId fails { AudioError } {
     let stream = try {
         QoaStream.open(bytes)?
@@ -401,10 +483,21 @@ pub fn host_load_music_qoa(raw: u64, key: std.hot.BoxKey<Mixer>, sources: Shared
             fail AudioError.InvalidQoa
         }
     }
+    let sr = stream.sample_rate
+    let total = stream.total_frames
     let buf = Mixer.prepare_qoa_pcm_buf()
+    let lp0 = prepare_music_loop_points(.Qoa, sr, total, bytes, 0.0f32, 0.0f32, 0.0f32)
     let (lease, m) = acquire_mixer_box(raw, key)
     let res: Result<MusicId, AudioError> = try { .Ok(m.insert_music_qoa_with_buf(move stream, move buf)?) } catch { e => .Err(e) }
+    let retired: Option<RetiredMusic> = match res {
+        .Ok(id) => match lp0 {
+            .Some(prep) => m.commit_prepared_loop_points(id, move prep).1,
+            .None => .None,
+        },
+        .Err(_) => .None,
+    }
     std.hot.box_restore(move lease, move m)
+    let _drop_outside = retired
     match res {
         .Ok(id) => {
             Shared.with_mutex(sources) { mut src => src.record(id, .Qoa, bytes) }
@@ -424,10 +517,21 @@ pub fn host_load_music_wav(raw: u64, key: std.hot.BoxKey<Mixer>, bytes: [u8]) ->
 
 pub fn host_load_music_ogg(raw: u64, key: std.hot.BoxKey<Mixer>, sources: Shared<Mutex<HostAudioSources>>, bytes: [u8]) -> MusicId fails { AudioError } {
     let stream = OggStream.open(bytes)?
+    let sr = stream.sample_rate
+    let total = stream.total_frames
     let buf = Mixer.prepare_ogg_pcm_buf()
+    let lp0 = prepare_music_loop_points(.Ogg, sr, total, bytes, 0.0f32, 0.0f32, 0.0f32)
     let (lease, m) = acquire_mixer_box(raw, key)
     let res: Result<MusicId, AudioError> = try { .Ok(m.insert_music_ogg_with_buf(move stream, move buf)?) } catch { e => .Err(e) }
+    let retired: Option<RetiredMusic> = match res {
+        .Ok(id) => match lp0 {
+            .Some(prep) => m.commit_prepared_loop_points(id, move prep).1,
+            .None => .None,
+        },
+        .Err(_) => .None,
+    }
     std.hot.box_restore(move lease, move m)
+    let _drop_outside = retired
     match res {
         .Ok(id) => {
             Shared.with_mutex(sources) { mut src => src.record(id, .Ogg, bytes) }
@@ -439,10 +543,21 @@ pub fn host_load_music_ogg(raw: u64, key: std.hot.BoxKey<Mixer>, sources: Shared
 
 pub fn host_load_music_mp3(raw: u64, key: std.hot.BoxKey<Mixer>, sources: Shared<Mutex<HostAudioSources>>, bytes: [u8]) -> MusicId fails { AudioError } {
     let stream = Mp3Stream.open(bytes)?
+    let sr = stream.sample_rate
+    let total = stream.total_frames
     let buf = Mixer.prepare_mp3_pcm_buf()
+    let lp0 = prepare_music_loop_points(.Mp3, sr, total, bytes, 0.0f32, 0.0f32, 0.0f32)
     let (lease, m) = acquire_mixer_box(raw, key)
     let res: Result<MusicId, AudioError> = try { .Ok(m.insert_music_mp3_with_buf(move stream, move buf)?) } catch { e => .Err(e) }
+    let retired: Option<RetiredMusic> = match res {
+        .Ok(id) => match lp0 {
+            .Some(prep) => m.commit_prepared_loop_points(id, move prep).1,
+            .None => .None,
+        },
+        .Err(_) => .None,
+    }
     std.hot.box_restore(move lease, move m)
+    let _drop_outside = retired
     match res {
         .Ok(id) => {
             Shared.with_mutex(sources) { mut src => src.record(id, .Mp3, bytes) }
@@ -488,6 +603,45 @@ pub fn host_set_music_loop_points(raw: u64, key: std.hot.BoxKey<Mixer>, sources:
         }
         .None => with_mixer_box(raw, key) { mut m => m.set_music_loop_points(id, start_sec, end_sec, xfade_sec) },
     }
+}
+
+pub fn host_crossfade_music(
+    raw: u64,
+    key: std.hot.BoxKey<Mixer>,
+    sources: Shared<Mutex<HostAudioSources>>,
+    from_id: MusicId,
+    to_id: MusicId,
+    duration_sec: f32,
+) -> bool {
+    let dur = safe_clamp(duration_sec, 0.0f32, 600.0f32, 0.0f32)
+    let (valid, playing, ls) = with_mixer_box(raw, key) { mut m =>
+        if !m.is_music_valid(to_id) { (false, false, 0u64) }
+        else {
+            let ti = to_id.id.to_u64()
+            (true, m.music[ti].playing, m.music[ti].loop_start_frame)
+        }
+    }
+    if !valid { return false }
+    let prep_opt: Option<PreparedSeek> = if dur > 0.0f32 && !playing {
+        let src_opt = Shared.with_mutex(sources) { src => src.get(to_id) }
+        match src_opt {
+            .Some((kind, sr, total, bytes)) => {
+                if sr == 0u32 { .None }
+                else {
+                    let p = prepare_music_seek(kind, sr, total, bytes, ls.to_f32() / sr.to_f32())
+                    if p is .Some(_) { p } else { prepare_music_seek(kind, sr, total, bytes, 0.0f32) }
+                }
+            }
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let (lease, m) = acquire_mixer_box(raw, key)
+    let (ok, retired) = m.commit_prepared_crossfade(from_id, to_id, duration_sec, move prep_opt)
+    std.hot.box_restore(move lease, move m)
+    let _drop_outside = retired
+    ok
 }
 
 pub fn host_set_master_effect(raw: u64, key: std.hot.BoxKey<Mixer>, sr: u32, slot: u32, effect: AudioEffect) {

@@ -197,6 +197,8 @@ void fletch_win_set_cursor_locked(uint64_t handle, int32_t locked);
 void fletch_win_set_mouse_cursor(uint64_t handle, uint32_t cursor_id);
 float fletch_win_backing_scale(uint64_t handle);
 void fletch_win_set_title(uint64_t handle, const char *title);
+void fletch_win_set_stencil_mode(uint64_t handle, uint32_t mode, uint32_t ref_val);
+void fletch_win_clear_stencil(uint64_t handle, uint32_t val);
 void fletch_win_set_size(uint64_t handle, uint32_t w, uint32_t h);
 void fletch_win_toggle_fullscreen(uint64_t handle);
 int32_t fletch_win_clear_active(uint64_t handle, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
@@ -250,6 +252,19 @@ int32_t fletch_win_shader_draw_tex_depth(
     float dst_y,
     float dst_w,
     float dst_h
+);
+int32_t fletch_win_shader_draw_quads(
+    uint64_t handle,
+    uint32_t slot,
+    uint32_t gen,
+    uint32_t tex_slot,
+    uint32_t tex_gen,
+    const uint8_t *frame_bytes,
+    size_t frame_len,
+    const uint8_t *params_bytes,
+    size_t params_len,
+    const float *quads_f32,
+    size_t quads_f32_len
 );
 int32_t fletch_win_begin_frame(uint64_t handle, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
 void fletch_win_set_camera_2d(

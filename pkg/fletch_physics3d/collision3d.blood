@@ -3533,6 +3533,8 @@ pub fn CollisionWorld3D.sync_and_detect_events(mut w: CollisionWorld3D) -> u64 {
 
     sort_sensor_pairs(mut w.cur_sensors)
     // Merge-diff sorted `prev_sensors` vs `cur_sensors` for exact Begin/End transitions.
+    // When truncated and `prev_sensors` is full, suppress new `Begin` events that cannot be tracked.
+    let suppress_new_begin = w.sensor_truncated && w.prev_sensors.len() >= MAX_COL3D_SENSOR_PAIRS
     let pi = 0u64
     let ci = 0u64
     let pn_len = w.prev_sensors.len()
@@ -3549,7 +3551,9 @@ pub fn CollisionWorld3D.sync_and_detect_events(mut w: CollisionWorld3D) -> u64 {
             }
             pi = pi + 1u64
         } else {
-            w.sensor_events.push(SensorEvent3D { kind: .Begin, sensor: cp.sensor, other: cp.other })
+            if !suppress_new_begin {
+                w.sensor_events.push(SensorEvent3D { kind: .Begin, sensor: cp.sensor, other: cp.other })
+            }
             ci = ci + 1u64
         }
     }
@@ -3562,7 +3566,9 @@ pub fn CollisionWorld3D.sync_and_detect_events(mut w: CollisionWorld3D) -> u64 {
     }
     while ci < cn_len {
         let cp = w.cur_sensors[ci]
-        w.sensor_events.push(SensorEvent3D { kind: .Begin, sensor: cp.sensor, other: cp.other })
+        if !suppress_new_begin {
+            w.sensor_events.push(SensorEvent3D { kind: .Begin, sensor: cp.sensor, other: cp.other })
+        }
         ci = ci + 1u64
     }
     if !w.sensor_truncated {
@@ -3570,19 +3576,35 @@ pub fn CollisionWorld3D.sync_and_detect_events(mut w: CollisionWorld3D) -> u64 {
         for k in 0..w.cur_sensors.len() {
             w.prev_sensors.push(w.cur_sensors[k])
         }
-    } else {
-        // Preserve previous active pairs during truncation so evicted pairs do not drop End or duplicate Begin.
-        for k in 0..w.cur_sensors.len() {
-            if w.prev_sensors.len() >= MAX_COL3D_SENSOR_PAIRS { break }
-            let cp = w.cur_sensors[k]
-            let found = for pk in 0..w.prev_sensors.len() {
-                if sensor_pair_eq(w.prev_sensors[pk], cp) { break true }
-            } else { false }
-            if !found {
-                w.prev_sensors.push(cp)
+    } else if w.prev_sensors.len() < MAX_COL3D_SENSOR_PAIRS {
+        // O(N) sorted merge keeping previous active pairs during truncation without O(N^2) scans.
+        let merged: Vec<SensorPair3D> = Vec.with_capacity(std.num.min(pn_len + cn_len, MAX_COL3D_SENSOR_PAIRS))
+        let mi = 0u64
+        let mj = 0u64
+        while merged.len() < MAX_COL3D_SENSOR_PAIRS && (mi < pn_len || mj < cn_len) {
+            if mi < pn_len && mj < cn_len {
+                let pp = w.prev_sensors[mi]
+                let cp = w.cur_sensors[mj]
+                if sensor_pair_eq(pp, cp) {
+                    merged.push(pp)
+                    mi = mi + 1u64
+                    mj = mj + 1u64
+                } else if sensor_pair_less(pp, cp) {
+                    merged.push(pp)
+                    mi = mi + 1u64
+                } else {
+                    merged.push(cp)
+                    mj = mj + 1u64
+                }
+            } else if mi < pn_len {
+                merged.push(w.prev_sensors[mi])
+                mi = mi + 1u64
+            } else {
+                merged.push(w.cur_sensors[mj])
+                mj = mj + 1u64
             }
         }
-        sort_sensor_pairs(mut w.prev_sensors)
+        w.prev_sensors = move merged
     }
     w.sensor_events.len()
 }

@@ -135,25 +135,38 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
                 job.prep_tgs.body_in_joint_island[ib] = 1u8
             }
         }
-        // Propagate joint-island membership along active non-sensor contacts (disconnected stacks stay hard TGS).
-        for _fp in 0..32u32 {
-            let changed = false
-            for ci in 0..n {
-                let c = job.contacts[ci]
-                if c.is_sensor || c.body_a.is_none() || c.body_b.is_none() { continue }
-                let ia = c.body_a.id.to_u64()
-                let ib = c.body_b.id.to_u64()
-                if ia >= b_len || ib >= b_len || !job.bodies[ia].alive || !job.bodies[ib].alive { continue }
-                if !body_is_dynamic(job.bodies[ia].kind) || !body_is_dynamic(job.bodies[ib].kind) { continue }
-                let ma = job.prep_tgs.body_in_joint_island[ia]
-                let mb = job.prep_tgs.body_in_joint_island[ib]
-                if ma != mb {
-                    job.prep_tgs.body_in_joint_island[ia] = 1u8
-                    job.prep_tgs.body_in_joint_island[ib] = 1u8
-                    changed = true
-                }
+        // Propagate joint-island membership along active non-sensor contacts via O((V+E)*a(V)) union-find.
+        if job.prep_tgs.uf_parent.len() < b_len {
+            let extra = b_len - job.prep_tgs.uf_parent.len()
+            job.prep_tgs.uf_parent.reserve(extra)
+            job.prep_tgs.uf_flag.reserve(extra)
+            for _i in 0..extra {
+                job.prep_tgs.uf_parent.push(0u32)
+                job.prep_tgs.uf_flag.push(0u8)
             }
-            if !changed { break }
+        }
+        for i in 0..b_len {
+            job.prep_tgs.uf_parent[i] = i.to_u32()
+            job.prep_tgs.uf_flag[i] = job.prep_tgs.body_in_joint_island[i]
+        }
+        for ci in 0..n {
+            let c = job.contacts[ci]
+            if c.is_sensor || c.body_a.is_none() || c.body_b.is_none() { continue }
+            let ia = c.body_a.id.to_u64()
+            let ib = c.body_b.id.to_u64()
+            if ia >= b_len || ib >= b_len || !job.bodies[ia].alive || !job.bodies[ib].alive { continue }
+            if !body_is_dynamic(job.bodies[ia].kind) || !body_is_dynamic(job.bodies[ib].kind) { continue }
+            let ra = uf_find_u32(mut job.prep_tgs.uf_parent, ia)
+            let rb = uf_find_u32(mut job.prep_tgs.uf_parent, ib)
+            if ra != rb {
+                let fl = job.prep_tgs.uf_flag[ra] | job.prep_tgs.uf_flag[rb]
+                job.prep_tgs.uf_parent[rb] = ra.to_u32()
+                job.prep_tgs.uf_flag[ra] = fl
+            }
+        }
+        for i in 0..b_len {
+            let r = uf_find_u32(mut job.prep_tgs.uf_parent, i)
+            job.prep_tgs.body_in_joint_island[i] = job.prep_tgs.uf_flag[r]
         }
         for ji in 0..n_j {
             let jnt: view Joint3D = job.joints[ji]
@@ -470,11 +483,6 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
             }
             for ji in 0..n_j {
                 let jnt: view Joint3D = job.joints[ji]
-                let sf = job.joint_ext[ji].last_force
-                let stq = job.joint_ext[ji].last_torque
-                if (jnt.break_force > 0.0f32 && sf > jnt.break_force) || (jnt.break_torque > 0.0f32 && stq > jnt.break_torque) {
-                    continue
-                }
                 let st = job.joint_states[ji]
                 let (_did, nst) = solve_single_joint_vel_ex(jnt, mut st, mut job.joint_ext[ji], mut job.bodies, dt64, inv_dt64, false)
                 job.joint_states[ji] = nst
@@ -727,11 +735,6 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
             }
             for ji in 0..n_j {
                 let jnt: view Joint3D = job.joints[ji]
-                let sf = job.joint_ext[ji].last_force
-                let stq = job.joint_ext[ji].last_torque
-                if (jnt.break_force > 0.0f32 && sf > jnt.break_force) || (jnt.break_torque > 0.0f32 && stq > jnt.break_torque) {
-                    continue
-                }
                 let st = job.joint_states[ji]
                 let (_did, nst) = solve_single_joint_vel_ex(jnt, mut st, mut job.joint_ext[ji], mut job.bodies, dt64, inv_dt64, true)
                 job.joint_states[ji] = nst

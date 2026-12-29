@@ -1850,13 +1850,15 @@ static void promote_active_rt_msaa_to_private(FLETCH_MTL_CTX *ctx, FletchRtSlot 
                                  ctx->texSlots[rt->tex_slot].gen == rt->tex_gen)
                                     ? ctx->texSlots[rt->tex_slot].tex
                                     : nil;
-    rt->msaaColorTex = privColor;
-    rt->msaaDepthTex = privDepth;
-    rt->msaaMemoryless = 0u;
     if (resolveTex == nil || ctx->currentCmdBuf == nil) {
+        rt->msaaColorTex = privColor;
+        rt->msaaDepthTex = privDepth;
+        rt->msaaMemoryless = 0u;
         return;
     }
     // Metal forbids blit copies across sample counts (1x -> 4x), so restore via an opaque fullscreen quad.
+    // Acquire pipeline + encoder before swapping handles so failure leaves the active RT intact.
+    // Note: memoryless depth/stencil contents cannot be recovered once an encoder ends, so restart them cleanly.
     id<MTLRenderPipelineState> rpso = get_builtin_2d_pso(ctx, active_format_index(ctx), 4u, rt->msaaSamples, rt->hdr != 0u);
     if (rpso == nil) {
         return;
@@ -1866,15 +1868,20 @@ static void promote_active_rt_msaa_to_private(FLETCH_MTL_CTX *ctx, FletchRtSlot 
     rrp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
     rrp.colorAttachments[0].storeAction = MTLStoreActionStore;
     rrp.depthAttachment.texture = privDepth;
-    rrp.depthAttachment.loadAction = MTLLoadActionDontCare;
+    rrp.depthAttachment.loadAction = MTLLoadActionClear;
+    rrp.depthAttachment.clearDepth = 1.0;
     rrp.depthAttachment.storeAction = MTLStoreActionStore;
     rrp.stencilAttachment.texture = privDepth;
-    rrp.stencilAttachment.loadAction = MTLLoadActionDontCare;
+    rrp.stencilAttachment.loadAction = MTLLoadActionClear;
+    rrp.stencilAttachment.clearStencil = 0u;
     rrp.stencilAttachment.storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> renc = [ctx->currentCmdBuf renderCommandEncoderWithDescriptor:rrp];
     if (renc == nil) {
         return;
     }
+    rt->msaaColorTex = privColor;
+    rt->msaaDepthTex = privDepth;
+    rt->msaaMemoryless = 0u;
     float w = (float)rt->width;
     float h = (float)rt->height;
     FletchVertex2D quad[6] = {
@@ -3326,6 +3333,9 @@ int32_t FLETCH_MTL_FN(shader_draw_quads)(
             if (params_bytes != NULL && params_len >= 16u) {
                 [enc setFragmentBytes:params_bytes length:params_len atIndex:1];
             } else {
+                if (params_bytes != NULL && params_len > 0u) {
+                    memcpy(dummyParams, params_bytes, params_len);
+                }
                 [enc setFragmentBytes:dummyParams length:16u atIndex:1];
             }
             [enc setFragmentTexture:srcTex atIndex:0];
@@ -3449,6 +3459,9 @@ int32_t FLETCH_MTL_FN(shader_draw_tex_depth)(
             if (params_bytes != NULL && params_len >= 16u) {
                 [enc setFragmentBytes:params_bytes length:params_len atIndex:1];
             } else {
+                if (params_bytes != NULL && params_len > 0u) {
+                    memcpy(dummyParams, params_bytes, params_len);
+                }
                 [enc setFragmentBytes:dummyParams length:16u atIndex:1];
             }
             [enc setFragmentTexture:srcTex atIndex:0];

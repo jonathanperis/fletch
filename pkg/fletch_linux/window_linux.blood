@@ -34,10 +34,6 @@ priv fn release_linux_window_state(move s: Shared<Mutex<fletch_vk.VkContext>>) n
     provide { LinuxVkSys() } { Shared.release_mutex_with(move s) { move ctx => ctx.destroy() } }
 }
 
-priv fn linux_state_handle(s: view Shared<Mutex<fletch_vk.VkContext>>) -> u64 {
-    Shared.with_mutex(s) { ctx => ctx.handle }
-}
-
 priv fn push_camera_2d_to_linux(handle: u64, cam: fletch_core.Camera2D) needs { LinuxSys } {
     if handle == 0u64 { return }
     let sc = if cam.rotation == 0.0f32 { (0.0f32, 1.0f32) } else { std.f32.sin_cos(cam.rotation * fletch_core.DEG_TO_RAD) }
@@ -45,10 +41,9 @@ priv fn push_camera_2d_to_linux(handle: u64, cam: fletch_core.Camera2D) needs { 
 }
 
 /// Offscreen Vulkan 1.0 renderer (Lavapipe CPU fallback on headless Linux) implementing `Draw` + `Draw3D`.
-/// Single-threaded `Draw` contract: 2D pushes write directly to the zero-mutex staging ring (matching `fletch_mac`).
+/// All 2D and 3D calls synchronize through `Shared<Mutex<VkContext>>` and propagate failures via `frame_failed`.
 pub layer fletch_linux.Offscreen(width: u32, height: u32): fletch_2d.Draw, fletch_3d.Draw3D, fletch_linux.OffscreenControl needs { LinuxSys } {
     let state: Shared<Mutex<fletch_vk.VkContext>> = new_linux_offscreen_state(width, height)
-    let handle: u64 = linux_state_handle(state)
     defer release_linux_window_state(move state)
     fn width() -> u32 { provide { LinuxVkSys() } { Shared.with_mutex(state) { ctx => ctx.active_size().0 } } }
     fn height() -> u32 { provide { LinuxVkSys() } { Shared.with_mutex(state) { ctx => ctx.active_size().1 } } }
@@ -58,19 +53,51 @@ pub layer fletch_linux.Offscreen(width: u32, height: u32): fletch_2d.Draw, fletc
         }
     }
     fn begin_mode_2d(camera: fletch_core.Camera2D) {
-        push_camera_2d_to_linux(handle, camera)
+        provide { LinuxVkSys() } {
+            Shared.with_mutex(state) { mut ctx =>
+                if ctx.handle != 0u64 && !ctx.frame_failed { push_camera_2d_to_linux(ctx.handle, camera) }
+            }
+        }
     }
     fn end_mode_2d() {
-        if handle != 0u64 { LinuxSys.clear_camera_2d(handle) }
+        provide { LinuxVkSys() } {
+            Shared.with_mutex(state) { mut ctx =>
+                if ctx.handle != 0u64 && !ctx.frame_failed { LinuxSys.clear_camera_2d(ctx.handle) }
+            }
+        }
     }
     fn push_triangle(v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, texture: fletch_core.TextureId) {
-        if handle != 0u64 { let _ = LinuxSys.push_triangle_2d(handle, v0, v1, v2, texture.id, texture.gen) }
+        provide { LinuxVkSys() } {
+            Shared.with_mutex(state) { mut ctx =>
+                if ctx.handle != 0u64 && !ctx.frame_failed {
+                    if LinuxSys.push_triangle_2d(ctx.handle, v0, v1, v2, texture.id, texture.gen) == 0 {
+                        ctx.frame_failed = true
+                    }
+                }
+            }
+        }
     }
     fn push_quad(v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, v3: fletch_2d.Vertex2D, texture: fletch_core.TextureId) {
-        if handle != 0u64 { let _ = LinuxSys.push_quad_2d(handle, v0, v1, v2, v3, texture.id, texture.gen) }
+        provide { LinuxVkSys() } {
+            Shared.with_mutex(state) { mut ctx =>
+                if ctx.handle != 0u64 && !ctx.frame_failed {
+                    if LinuxSys.push_quad_2d(ctx.handle, v0, v1, v2, v3, texture.id, texture.gen) == 0 {
+                        ctx.frame_failed = true
+                    }
+                }
+            }
+        }
     }
     fn push_mesh(vertices: [fletch_2d.Vertex2D], indices: [u32], texture: fletch_core.TextureId) {
-        if handle != 0u64 { let _ = LinuxSys.push_mesh_2d(handle, vertices, indices, texture.id, texture.gen) }
+        provide { LinuxVkSys() } {
+            Shared.with_mutex(state) { mut ctx =>
+                if ctx.handle != 0u64 && !ctx.frame_failed {
+                    if LinuxSys.push_mesh_2d(ctx.handle, vertices, indices, texture.id, texture.gen) == 0 {
+                        ctx.frame_failed = true
+                    }
+                }
+            }
+        }
     }
     fn flush() {
         provide { LinuxVkSys() } {
@@ -649,10 +676,9 @@ pub layer fletch_linux.Offscreen(width: u32, height: u32): fletch_2d.Draw, fletc
 }
 
 /// Linux Wayland/X11 + Vulkan window provider implementing `fletch.WindowControl` and `fletch_linux.WindowControl`.
-/// Single-threaded `Draw` contract: 2D pushes write directly to the zero-mutex staging ring (matching `fletch_mac`).
+/// All 2D and 3D calls synchronize through `Shared<Mutex<VkContext>>` and propagate failures via `frame_failed`.
 pub layer fletch_linux.Window(title: str, width: u32, height: u32): fletch_2d.Draw, fletch_3d.Draw3D, fletch_core.Input, fletch_core.Time, fletch_core.WindowControl, fletch_linux.WindowControl needs { LinuxSys } {
     let state: Shared<Mutex<fletch_vk.VkContext>> = new_linux_window_state(title, width, height)
-    let handle: u64 = linux_state_handle(state)
     defer release_linux_window_state(move state)
     fn width() -> u32 { provide { LinuxVkSys() } { Shared.with_mutex(state) { ctx => ctx.active_size().0 } } }
     fn height() -> u32 { provide { LinuxVkSys() } { Shared.with_mutex(state) { ctx => ctx.active_size().1 } } }
@@ -662,19 +688,51 @@ pub layer fletch_linux.Window(title: str, width: u32, height: u32): fletch_2d.Dr
         }
     }
     fn begin_mode_2d(camera: fletch_core.Camera2D) {
-        push_camera_2d_to_linux(handle, camera)
+        provide { LinuxVkSys() } {
+            Shared.with_mutex(state) { mut ctx =>
+                if ctx.handle != 0u64 && !ctx.frame_failed { push_camera_2d_to_linux(ctx.handle, camera) }
+            }
+        }
     }
     fn end_mode_2d() {
-        if handle != 0u64 { LinuxSys.clear_camera_2d(handle) }
+        provide { LinuxVkSys() } {
+            Shared.with_mutex(state) { mut ctx =>
+                if ctx.handle != 0u64 && !ctx.frame_failed { LinuxSys.clear_camera_2d(ctx.handle) }
+            }
+        }
     }
     fn push_triangle(v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, texture: fletch_core.TextureId) {
-        if handle != 0u64 { let _ = LinuxSys.push_triangle_2d(handle, v0, v1, v2, texture.id, texture.gen) }
+        provide { LinuxVkSys() } {
+            Shared.with_mutex(state) { mut ctx =>
+                if ctx.handle != 0u64 && !ctx.frame_failed {
+                    if LinuxSys.push_triangle_2d(ctx.handle, v0, v1, v2, texture.id, texture.gen) == 0 {
+                        ctx.frame_failed = true
+                    }
+                }
+            }
+        }
     }
     fn push_quad(v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, v3: fletch_2d.Vertex2D, texture: fletch_core.TextureId) {
-        if handle != 0u64 { let _ = LinuxSys.push_quad_2d(handle, v0, v1, v2, v3, texture.id, texture.gen) }
+        provide { LinuxVkSys() } {
+            Shared.with_mutex(state) { mut ctx =>
+                if ctx.handle != 0u64 && !ctx.frame_failed {
+                    if LinuxSys.push_quad_2d(ctx.handle, v0, v1, v2, v3, texture.id, texture.gen) == 0 {
+                        ctx.frame_failed = true
+                    }
+                }
+            }
+        }
     }
     fn push_mesh(vertices: [fletch_2d.Vertex2D], indices: [u32], texture: fletch_core.TextureId) {
-        if handle != 0u64 { let _ = LinuxSys.push_mesh_2d(handle, vertices, indices, texture.id, texture.gen) }
+        provide { LinuxVkSys() } {
+            Shared.with_mutex(state) { mut ctx =>
+                if ctx.handle != 0u64 && !ctx.frame_failed {
+                    if LinuxSys.push_mesh_2d(ctx.handle, vertices, indices, texture.id, texture.gen) == 0 {
+                        ctx.frame_failed = true
+                    }
+                }
+            }
+        }
     }
     fn flush() {
         provide { LinuxVkSys() } {
