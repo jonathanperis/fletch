@@ -155,6 +155,7 @@ static int32_t map_mac_keycode(unsigned short keycode) {
     BOOL hasSubmitted;
     BOOL semAcquired;
     BOOL cursorHidden;
+    BOOL cursorUserHidden;
     BOOL cursorLocked;
     uint32_t width;
     uint32_t height;
@@ -306,6 +307,7 @@ static size_t fletch_ios_utf8_trunc_len(const char *s, size_t totalLen, size_t m
         CGAssociateMouseAndMouseCursorPosition(true);
         cursorLocked = NO;
     }
+    cursorUserHidden = NO;
     if (cursorHidden) {
         [NSCursor unhide];
         cursorHidden = NO;
@@ -1055,6 +1057,7 @@ void fletch_ios_destroy(uint64_t handle) {
             CGAssociateMouseAndMouseCursorPosition(true);
             ctx->cursorLocked = NO;
         }
+        ctx->cursorUserHidden = NO;
         if (ctx->cursorHidden) {
             [NSCursor unhide];
             ctx->cursorHidden = NO;
@@ -1086,19 +1089,25 @@ float fletch_ios_scale(uint64_t handle) {
 #if TARGET_OS_IPHONE
 void fletch_ios_set_cursor_hidden(uint64_t handle, int32_t hidden) { (void)handle; (void)hidden; }
 #else
+static void fletch_ios_sync_cursor_visibility(FletchIosCtx *ctx) {
+    if (ctx == nil || ctx->offscreen) return;
+    BOOL want = ctx->cursorUserHidden || ctx->cursorLocked;
+    if (want && !ctx->cursorHidden) {
+        [NSCursor hide];
+        ctx->cursorHidden = YES;
+    } else if (!want && ctx->cursorHidden) {
+        [NSCursor unhide];
+        ctx->cursorHidden = NO;
+    }
+}
+
 void fletch_ios_set_cursor_hidden(uint64_t handle, int32_t hidden) {
     if (handle == 0u) return;
     @autoreleasepool {
         FletchIosCtx *ctx = (__bridge FletchIosCtx *)(void *)(uintptr_t)handle;
         if (ctx->offscreen) return;
-        BOOL want = hidden != 0;
-        if (want && !ctx->cursorHidden) {
-            [NSCursor hide];
-            ctx->cursorHidden = YES;
-        } else if (!want && ctx->cursorHidden) {
-            [NSCursor unhide];
-            ctx->cursorHidden = NO;
-        }
+        ctx->cursorUserHidden = hidden != 0;
+        fletch_ios_sync_cursor_visibility(ctx);
     }
 }
 #endif
@@ -1115,11 +1124,7 @@ void fletch_ios_set_cursor_locked(uint64_t handle, int32_t locked) {
         if (want != ctx->cursorLocked) {
             ctx->cursorLocked = want;
             CGAssociateMouseAndMouseCursorPosition(!want);
-            if (want) {
-                fletch_ios_set_cursor_hidden(handle, 1);
-            } else {
-                fletch_ios_set_cursor_hidden(handle, 0);
-            }
+            fletch_ios_sync_cursor_visibility(ctx);
         }
     }
 }

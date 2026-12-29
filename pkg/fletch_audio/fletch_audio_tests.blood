@@ -1464,17 +1464,55 @@ test "PR60 rt_pull_mode loop wrap clamp, no sync seek on unprimed loop, and cros
     let gi = good_to.id.to_u64()
     assert !m.music[fi].playing && m.music[gi].playing && m.music[gi].fade_cur_gain == 1.0f32 && !m.music[gi].fade_active
 
-    // PR72: loop_wrap upper-bound guard, set_music_loop_points invalidation, and NaN-safe seeks.
+    // PR72: loop_wrap upper-bound guard, set_music_loop_points invalidation, and NaN/+Inf seeks.
     m.music[gi].loop_wrap_ready = true
     m.music[gi].loop_wrap_start_f = 100u64
     m.music[gi].loop_wrap_pcm_frames = 32u64
+    let test_wpcm: Vec<f32> = Vec.filled(64u64, 0.125f32)
+    m.music[gi].loop_wrap_pcm = move test_wpcm
+    assert !music_try_restore_loop_wrap(mut m.music[gi], 99u64, 99.0)
     assert !music_try_restore_loop_wrap(mut m.music[gi], 132u64, 132.0)
+    assert music_try_restore_loop_wrap(mut m.music[gi], 100u64, 100.0)
+    assert music_try_restore_loop_wrap(mut m.music[gi], 131u64, 131.0)
     assert m.set_music_loop_points(good_to, 0.0f32, 0.05f32, 0.0f32)
     assert !m.music[gi].loop_wrap_ready
     let nan = 0.0f32 / 0.0f32
-    assert prepare_music_seek(.Qoa, 48000u32, 4800u64, qoa_bytes, nan) is .Some(_)
+    let pos_inf = 1.0f32 / 0.0f32
+    let .Some(nan_prep) = prepare_music_seek(.Qoa, 48000u32, 4800u64, qoa_bytes, nan) else { assert false; return }
+    assert nan_prep.played_frames == 0.0
+    let .Some(inf_prep) = prepare_music_seek(.Qoa, 48000u32, 4800u64, qoa_bytes, pos_inf) else { assert false; return }
+    assert inf_prep.played_frames >= 4799.0
     assert m.seek_music(good_to, nan)
     assert m.music[gi].played_frames == 0.0
+    assert m.seek_music(good_to, pos_inf)
+    assert m.music[gi].played_frames >= (m.music[gi].total_frames - 1u64).to_f64()
+
+    // Failed seek preserves loop_xf_rem; take_unload_music clears loop_wrap_ready.
+    m.music[gi].loop_xf_rem = 77u64
+    assert !m.seek_music(broken_to, 0.01f32)
+    let saved_sr = m.music[gi].sample_rate
+    m.music[gi].sample_rate = 0u32
+    assert !m.seek_music(good_to, 0.01f32)
+    assert m.music[gi].loop_xf_rem == 77u64
+    m.music[gi].sample_rate = saved_sr
+    m.music[gi].loop_wrap_ready = true
+    assert m.take_unload_music(good_to) is .Some(_)
+    assert !m.music[gi].loop_wrap_ready
+
+    // SoundClip.sine guards NaN, +Inf, and negative durations without trapping.
+    assert SoundClip.sine(48000u32, 440.0f32, nan, 0.5f32).samples.len() == 0u64
+    assert SoundClip.sine(48000u32, 440.0f32, pos_inf, 0.5f32).samples.len() == 0u64
+    assert SoundClip.sine(48000u32, 440.0f32, -1.0f32, 0.5f32).samples.len() == 0u64
+
+    // commit_prepared_crossfade(..., .None) honors wrap_target > ls when xfade_sec > 0.
+    let xf_to = m.load_music_qoa(qoa_bytes)?
+    let .Some(xf_lp) = prepare_music_loop_points(.Qoa, 48000u32, 4800u64, qoa_bytes, 0.0f32, 0.08f32, 0.01f32) else { assert false; return }
+    assert xf_lp.wrap_ready && xf_lp.wrap_target > xf_lp.ls
+    let (lp_ok, _lp_ret) = m.commit_prepared_loop_points(xf_to, move xf_lp)
+    assert lp_ok
+    let (xf_cf_ok, _xf_ret) = m.commit_prepared_crossfade(from_id, xf_to, 0.25f32, .None)
+    assert xf_cf_ok
+    assert m.music[xf_to.id.to_u64()].playing
 }
 
 
