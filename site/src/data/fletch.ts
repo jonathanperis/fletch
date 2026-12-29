@@ -633,6 +633,58 @@ export const ABI_STRUCTS: AbiStruct[] = [
     ],
   },
   {
+    id: 'ext3d',
+    label: 'Ext3DUniforms · 960 B',
+    size: 960,
+    bindings: 'Metal [[buffer(4)]] · Vulkan binding 4 · D3D11 b4 · WebGPU @group(0) @binding(4) · WebGL2 u_ext[60]',
+    ruler: ['0x000', '0x050', '0x0A0', '0x0B0', '0x3B0', '0x3C0'],
+    fields: [
+      { name: 'pbr_ext', type: 'vec4<f32>', offset: '0x000', bytes: 16, tone: 'pbr', note: 'clearcoat, cc_roughness, sss_strength, flags' },
+      { name: 'sss_color_wrap', type: 'vec4<f32>', offset: '0x010', bytes: 16, tone: 'pbr', note: 'SSS tint rgb · w wrap factor' },
+      { name: 'fog_color_mode', type: 'vec4<f32>', offset: '0x020', bytes: 16, tone: 'cam', note: 'fog rgb · w fog mode' },
+      { name: 'fog_params', type: 'vec4<f32>', offset: '0x030', bytes: 16, tone: 'cam', note: 'start, end, density, sky blend' },
+      { name: 'fog_height', type: 'vec4<f32>', offset: '0x040', bytes: 16, tone: 'cam', note: 'base, falloff, clamp, padding' },
+      { name: 'light_vp1', type: 'mat4x4<f32>', offset: '0x050', bytes: 64, tone: 'mat', note: 'cascade 1 shadow matrix' },
+      { name: 'csm_params', type: 'vec4<f32>', offset: '0x090', bytes: 16, tone: 'mat', note: 'split distance, bias, PCSS radius' },
+      { name: 'extra_meta', type: 'vec4<f32>', offset: '0x0A0', bytes: 16, tone: 'light', note: 'extra light count, specular IOR, flags' },
+      { name: 'extra_lights', type: '12 × 4 × vec4<f32>', offset: '0x0B0', bytes: 768, tone: 'light', note: '12 additional Dir / Point / Spot lights' },
+      { name: 'sheen_color_rough', type: 'vec4<f32>', offset: '0x3B0', bytes: 16, tone: 'col', note: 'Charlie sheen linear rgb · w roughness' },
+    ],
+  },
+  {
+    id: 'shader3dscene',
+    label: 'Shader3DSceneUniforms · 480 B',
+    size: 480,
+    bindings: 'Custom Shader3D uniform block across Metal, Vulkan, D3D11, WebGPU, WebGL2',
+    ruler: ['0x000', '0x040', '0x080', '0x0C0', '0x120', '0x1E0'],
+    fields: [
+      { name: 'vp', type: 'mat4x4<f32>', offset: '0x000', bytes: 64, tone: 'mat', note: 'view-projection matrix' },
+      { name: 'model', type: 'mat4x4<f32>', offset: '0x040', bytes: 64, tone: 'mat', note: 'object-to-world matrix' },
+      { name: 'light_vp', type: 'mat4x4<f32>', offset: '0x080', bytes: 64, tone: 'mat', note: 'shadow map light matrix' },
+      { name: 'camera_pos', type: 'vec4<f32>', offset: '0x0C0', bytes: 16, tone: 'cam', note: 'world eye xyz · w time_sec' },
+      { name: 'light_dir', type: 'vec4<f32>', offset: '0x0D0', bytes: 16, tone: 'light', note: 'primary light dir xyz · w flags' },
+      { name: 'light_color', type: 'vec4<f32>', offset: '0x0E0', bytes: 16, tone: 'light', note: 'primary light rgb · w strength' },
+      { name: 'fog_color', type: 'vec4<f32>', offset: '0x0F0', bytes: 16, tone: 'cam', note: 'fog tint rgb · w mode' },
+      { name: 'fog_params', type: 'vec4<f32>', offset: '0x100', bytes: 16, tone: 'cam', note: 'start, end, density, height' },
+      { name: 'env_params', type: 'vec4<f32>', offset: '0x110', bytes: 16, tone: 'pbr', note: 'IBL strength, exposure, HDR flags' },
+      { name: 'rig_lights', type: '12 × vec4<f32>', offset: '0x120', bytes: 192, tone: 'light', note: 'packed rig lights for custom WGSL' },
+    ],
+  },
+  {
+    id: 'skybox',
+    label: 'SkyboxUniforms · 128 B',
+    size: 128,
+    bindings: 'Metal [[buffer(0)]] · Vulkan sky UBO · D3D11 sky b0 · WebGPU sky bind · WebGL2 u_sky[8]',
+    ruler: ['0x00', '0x40', '0x50', '0x60', '0x70', '0x80'],
+    fields: [
+      { name: 'inv_vp', type: 'mat4x4<f32>', offset: '0x00', bytes: 64, tone: 'mat', note: 'inverse view-projection ray unproject' },
+      { name: 'cam_pos', type: 'vec4<f32>', offset: '0x40', bytes: 16, tone: 'cam', note: 'world eye position xyz · w flags' },
+      { name: 'fx_params', type: 'vec4<f32>', offset: '0x50', bytes: 16, tone: 'pbr', note: 'horizon bias, starfield, sky time' },
+      { name: 'aurora_a', type: 'vec4<f32>', offset: '0x60', bytes: 16, tone: 'col', note: 'primary aurora ribbon tint & intensity' },
+      { name: 'aurora_b', type: 'vec4<f32>', offset: '0x70', bytes: 16, tone: 'col', note: 'secondary aurora ribbon tint & falloff' },
+    ],
+  },
+  {
     id: 'vertex3d',
     label: 'Vertex3D · 36 B',
     size: 36,
@@ -662,14 +714,14 @@ export const ABI_STRUCTS: AbiStruct[] = [
 ];
 
 export const PROVED_KERNELS: ProvedKernel[] = [
-  { fn: 'fletch_3d.Bvh3D.raycast', module: 'bvh.blood', proved: 36, category: 'World & Nav', note: 'iterative 64-slot traversal' },
+  { fn: 'fletch_3d.bvh_raycast_min_t', module: 'bvh.blood', proved: 36, category: 'World & Nav', note: 'iterative 64-slot traversal' },
   { fn: 'fletch_2d.ParticleEmitter2D.update', module: 'particles2d.blood', proved: 9, category: 'Rendering & Anim', note: 'swap-remove update loop' },
   { fn: 'fletch_3d.skin_mesh_into', module: 'anim.blood', proved: 30, category: 'Rendering & Anim', note: '4-bone LBS + cofactor normals' },
   { fn: 'fletch_3d.blend_morph_targets_into', module: 'anim.blood', proved: 12, category: 'Rendering & Anim', note: 'zero-alloc morph blend' },
   { fn: 'fletch_3d.cull_boxes', module: 'frustum.blood', proved: 5, category: 'Rendering & Anim', note: 'ZO [0,1] frustum cull' },
   { fn: 'fletch_core.GridAStar.find_path', module: 'tilemap.blood', proved: 36, category: 'World & Nav', note: 'indexed binary heap A*' },
-  { fn: 'fletch_physics2d.PhysicsWorld2D.step', module: 'physics2d.blood', proved: 3, category: 'Physics', note: 'outer 2D step loop' },
-  { fn: 'fletch_physics2d.PhysicsWorld2D.step_broadphase', module: 'physics2d.blood', proved: 13, category: 'Physics', note: 'delegates to dynamic BVH step' },
+  { fn: 'fletch_physics2d.PhysicsWorld2D.step', module: 'physics2d.blood', proved: 12, category: 'Physics', note: 'outer 2D step loop' },
+  { fn: 'fletch_physics2d.pw2d_refresh_counts', module: 'physics2d.blood', proved: 4, category: 'Physics', note: 'body count refresh loop' },
   { fn: 'fletch_physics2d.physics2d_narrowphase_brute', module: 'physics2d.blood', proved: 6, category: 'Physics', note: 'O(N²) fallback loop' },
   { fn: 'fletch_core.SpatialGrid2D.rebuild', module: 'spatial.blood', proved: 58, category: 'Cloth & Spatial', note: 'counting-sort CSR build' },
   { fn: 'fletch_core.SpatialGrid2D.query_pairs', module: 'spatial.blood', proved: 36, category: 'Cloth & Spatial', note: 'flat pair emission' },
@@ -763,7 +815,7 @@ export const PROOF_SAMPLE = {
 43 proved, 0 checked (100.0% loop-proved)
 
 # CI strict gate across ubuntu-24.04 · macos-15 · windows-2022:
-grep -Eq '(^|[^0-9])0 checked([^0-9]|$)'   # 92 / 92 kernels pass`,
+grep -Eq '(^|[^0-9])[1-9][0-9]* proved([^0-9]|$)' && grep -Eq '(^|[^0-9])0 checked([^0-9]|$)'   # 92 / 92 kernels pass`,
 } as const;
 
 export const BACKEND_TARGETS: BackendTarget[] = [
