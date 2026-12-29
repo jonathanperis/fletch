@@ -2284,6 +2284,57 @@ test "B17P1 physics2d: step_with_collision bullet CCD blocks thin CollisionWorld
     assert b_after.pos.x < 1.95f32 && b_after.pos.x > 0.5f32
 }
 
+test "B17 blind fixes: occluded bullet CCD rollback and extreme TileGrid coords" {
+    // 1) Bullet hits a cw wall at t ~ 0.2 in front of a bouncy dynamic pw body at t ~ 0.5:
+    // bullet must stop on the near side of the wall and roll back the occluded dynamic partner.
+    let pw = PhysicsWorld2D.new(math.Vec2.ZERO)
+    let cw = CollisionWorld2D.new(16u64)
+    let _wall = cw.spawn(Collider2DDef.static_box(math.Vec2.new(1.0f32, 0.0f32), 0.05f32, 2.0f32))
+    cw.sync_broadphase()
+    let bdef = Body2DDef.circle(math.Vec2.new(0.0f32, 0.0f32), 0.1f32, 1.0f32)
+    bdef.is_bullet = true
+    bdef.restitution = 0.0f32
+    bdef.vel = math.Vec2.new(300.0f32, 0.0f32)
+    let bid = pw.add_body(bdef)
+    let pdef = Body2DDef.circle(math.Vec2.new(2.5f32, 0.0f32), 0.2f32, 1.0f32)
+    pdef.restitution = 1.0f32
+    let pid = pw.add_body(pdef)
+    let _ = pw.step_with_collision(mut cw, 1.0f32 / 60.0f32)
+    let .Some(b_after) = pw.get_body(bid) else { assert false; return }
+    let .Some(p_after) = pw.get_body(pid) else { assert false; return }
+    assert b_after.pos.x > 0.1f32 && b_after.pos.x < 0.95f32
+    // DEFAULT wall surface restitution is 0.15 => rebound vel ~ -45 m/s (not -300 from occluded partner).
+    assert b_after.vel.x < -30.0f32 && b_after.vel.x > -60.0f32
+    assert std.f32.abs(p_after.pos.x - 2.5f32) < 1e-4f32 && std.f32.abs(p_after.vel.x) < 1e-4f32
+
+    // 2) TileGrid2D overlap and sweep at extreme 1e20 coordinates must return cleanly without trapping.
+    let cw2 = CollisionWorld2D.new(8u64)
+    let tm = fletch_core.TileMap2D.new(4u32, 4u32, 1u32, 1u32)
+    let tg = TileGrid2D.from_tilemap(move tm, math.Vec2.ZERO)
+    let tgid = cw2.register_tilegrid(move tg)
+    let _tc = cw2.spawn(Collider2DDef.static_tilegrid(tgid))
+    cw2.sync_broadphase()
+    let qf = QueryFilter2D.default()
+    let ov_buf: [Collider2DId; 4] = [Collider2DId.NONE; 4]
+    let ov_n = cw2.overlap_shape_into(
+        .Circle { radius: 0.5f32 },
+        math.Vec2.new(1e20f32, -1e20f32),
+        0.0f32,
+        qf,
+        mut ov_buf,
+    )
+    assert ov_n == 0u64
+    // Sweeping from (1e20, 1e20) across the tilegrid ensures the broadphase overlaps and hits the clamped tile-range path.
+    let sh = cw2.trace_hull(
+        .Box { half_w: 0.5f32, half_h: 0.5f32 },
+        math.Vec2.new(1e20f32, 1e20f32),
+        0.0f32,
+        math.Vec2.new(-2e20f32, -2e20f32),
+        qf,
+    )
+    assert !sh.hit
+}
+
 
 
 
