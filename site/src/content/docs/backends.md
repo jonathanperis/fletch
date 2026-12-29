@@ -15,7 +15,7 @@ All OS, GPU, and audio FFI lives strictly inside thin backend packages. Every ba
 | [`fletch_mac`](/fletch/api/fletch_mac/) | macOS arm64 | Metal (`CAMetalLayer`, `activeEnc`, async blits) | CoreAudio `AudioUnit` pull | `NSEvent` + `GameController` | Tier 1 (CI + ASan) |
 | [`fletch_linux`](/fletch/api/fletch_linux/) | Linux x64 | Vulkan 1.0 + `shaderc` (Wayland/X11, 3-frame ring) | PulseAudio / ALSA pull | `xdg-shell` / `X11` + `evdev` | Tier 1 (Lavapipe + Weston ASan) |
 | [`fletch_win`](/fletch/api/fletch_win/) | Windows x64 | Direct3D 11 (WARP fallback, 2D staging ring) | WASAPI event pull | Win32 + XInput | Tier 1 (CI WARP) |
-| [`fletch_web`](/fletch/api/fletch_web/) | Wasm32 | WebGPU · WebGL2 · Canvas2D | `AudioWorklet` (`1024`-frame) | DOM KB/Mouse/Touch/Gamepad | Tier 1 (ThinLTO + verifier) |
+| [`fletch_web`](/fletch/api/fletch_web/) | Wasm32 | WebGPU · WebGL2 · Canvas2D | `AudioWorklet` (`1024`-frame) | DOM KB/Mouse/Touch/Gamepad | Tier 1 (ThinLTO + verify.mjs; `--ci-software` in CI, WebGPU on GPU hosts) |
 | [`fletch_ios`](/fletch/api/fletch_ios/) | iOS arm64 / Sim | Metal (`UIKit` staticlib) | CoreAudio `AudioUnit` pull | `UITouch` (10) + `GCController` | Tier 2 Experimental (compile/link + ASan) |
 | [`fletch_android`](/fletch/api/fletch_android/) | Android arm64 | Vulkan 1.0/1.1 + `shaderc` (NDK) | `AAudio` pull | `AMotionEvent` + `AKeyEvent` | Tier 2 Experimental (NDK compile + host ASan) |
 

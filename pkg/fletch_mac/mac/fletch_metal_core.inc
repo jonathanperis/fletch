@@ -1350,7 +1350,7 @@ static BOOL init_metal_common(FLETCH_MTL_CTX *ctx, MTLPixelFormat colorFormat) {
     MTLSamplerDescriptor *esd = [[MTLSamplerDescriptor alloc] init];
     esd.minFilter = MTLSamplerMinMagFilterLinear;
     esd.magFilter = MTLSamplerMinMagFilterLinear;
-    esd.mipFilter = MTLSamplerMipFilterNotMipmapped;
+    esd.mipFilter = MTLSamplerMipFilterLinear;
     esd.sAddressMode = MTLSamplerAddressModeRepeat;
     esd.tAddressMode = MTLSamplerAddressModeClampToEdge;
     esd.normalizedCoordinates = YES;

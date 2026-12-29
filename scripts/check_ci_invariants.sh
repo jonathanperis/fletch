@@ -108,20 +108,39 @@ if command -v node >/dev/null 2>&1; then
     console.log(`ok: verification.md and BENCHMARKS.md match web-host-sizes.json (${initStr} / ${totStr})`);
 
     const wasmSz = JSON.parse(fs.readFileSync("site/src/data/wasm-sizes.json", "utf8"));
-    for (const k of ["arena", "m15", "nebula", "terra", "lantern"]) {
+    const wasmFileMap = [
+      ["arena", "collision_arena_web.wasm"],
+      ["m15", "fletch_web.wasm"],
+      ["nebula", "nebula_drift_web.wasm"],
+      ["terra", "terra_bot_web.wasm"],
+      ["lantern", "lantern_hollow_web.wasm"],
+    ];
+    const benchTxt = fs.readFileSync("docs/BENCHMARKS.md", "utf8");
+    for (const [k, fname] of wasmFileMap) {
       const v = wasmSz[k];
       if (!Number.isInteger(v) || v <= 0) {
         console.error(`::error::site/src/data/wasm-sizes.json missing or invalid positive integer for ${k}: ${v}`);
         process.exit(1);
       }
+      const expected = fmt(v) + " B";
+      if (!benchTxt.includes(expected)) {
+        console.error(`::error::docs/BENCHMARKS.md out of sync with wasm-sizes.json for ${fname} (expected ${expected})`);
+        process.exit(1);
+      }
     }
-    console.log("ok: site/src/data/wasm-sizes.json has valid positive sizes for all 5 demos");
+    console.log("ok: site/src/data/wasm-sizes.json valid and synced with docs/BENCHMARKS.md");
 
     const fletchTs = fs.readFileSync("site/src/data/fletch.ts", "utf8");
     const mTest = fletchTs.match(/testCount:\s*(\d+)/);
     const mProp = fletchTs.match(/propertyCount:\s*(\d+)/);
-    if (!mTest || !mProp) {
-      console.error("::error::Missing testCount or propertyCount in site/src/data/fletch.ts");
+    const mProof = fletchTs.match(/proofCount:\s*(\d+)/);
+    if (!mTest || !mProp || !mProof) {
+      console.error("::error::Missing testCount, propertyCount, or proofCount in site/src/data/fletch.ts");
+      process.exit(1);
+    }
+    const proveLines = fs.readFileSync("ci/prove_kernels.txt", "utf8").split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+    if (Number(mProof[1]) !== proveLines.length) {
+      console.error(`::error::site/src/data/fletch.ts proofCount (${mProof[1]}) out of sync with ci/prove_kernels.txt (${proveLines.length})`);
       process.exit(1);
     }
     let repoTests = 0;

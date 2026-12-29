@@ -149,7 +149,7 @@ export const SITE_META = {
   authorGithub: 'https://github.com/jonathanperis',
   bmcUrl: 'https://buymeacoffee.com/jonathanperis',
   pixKey: '19362f78-50ac-49fc-ad02-a67527d15e5a',
-  testCount: 512,
+  testCount: 514,
   propertyCount: 70,
   proofCount: 92,
   workloadCount: 97,
@@ -417,8 +417,8 @@ export const BENCH_TABS: BenchTab[] = [
   {
     id: 'physics',
     label: 'Physics',
-    headlineStamp: '0.959 ms',
-    headlineCopy: 'on 4×128 3D piles with 4T IslandJob3D work-stealing (2.26× solve speedup, bit-exact checksum) — see Head-to-Head tab for pinned Box2D v3.2.0 and Jolt v5.7.0 comparisons and docs/BENCHMARKS.md §5 for subsystem microbenchmarks.',
+    headlineStamp: '0.239 ms',
+    headlineCopy: 'for PhysicsWorld2D.step_broadphase on 512 active boxes (13,248 contacts, 6.23× brute force) on EPYC 9355P — see Head-to-Head tab for pinned Box2D v3.2.0 and Jolt v5.7.0 comparisons and docs/BENCHMARKS.md §5 for subsystem microbenchmarks.',
     leftHead: 'workload (epyc 9355p / m1, --release)',
     fletchHead: 'fletch',
     baselineHead: 'ref / note',
@@ -758,7 +758,7 @@ export const PROVED_KERNELS: ProvedKernel[] = [
 
 export const PROOF_SAMPLE = {
   fn: 'fletch_physics3d.physics3d_sap_pairs',
-  file: 'pkg/fletch_physics3d/physics3d.blood:1418',
+  file: 'pkg/fletch_physics3d/physics3d.blood:1440',
   output: `$ blood profile fletch_physics3d.physics3d_sap_pairs --prove
 43 proved, 0 checked (100.0% loop-proved)
 
@@ -821,7 +821,7 @@ export const BACKEND_TARGETS: BackendTarget[] = [
     gpu: 'WebGPU · WebGL2 · Canvas2D',
     audio: 'AudioWorklet (1024-f)',
     input: 'DOM / Touch / Gamepad',
-    ci: 'ThinLTO + verify.mjs',
+    ci: 'ThinLTO + verify.mjs (--ci-software)',
   },
 ];
 

@@ -1615,10 +1615,12 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
   let hasExt3dPending = false;
   const c3dDecoder = new TextDecoder();
   const c3dProgCache = new Map();
-  let c3dDrawsStaging = new Uint8Array(0);
+  const sd3Pool = [], d3xPool = [], d2xPool = [], rtdPool = [], pfxPool = [];
+  const EMPTY_U8 = new Uint8Array(0);
+  let c3dDrawsStaging = EMPTY_U8;
   const c2dProgCache = new Map();
-  let c2dDrawsStaging = new Uint8Array(0);
-  let c2dSrcStaging = new Uint8Array(0);
+  let c2dDrawsStaging = EMPTY_U8;
+  let c2dSrcStaging = EMPTY_U8;
   let c2dVStaging = new Float32Array(8 * 24);
   let c2dQuadsStaging = new Uint8Array(8 * 64);
   let c2dFrameStaging = new Uint8Array(8 * uboAlign);
@@ -1725,7 +1727,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
   const syncShaders3D = (descs, srcBytes, drawsBytes) => {
     if (lost || disposed || gl.isContextLost()) return;
     syncSeen.clear(); const alive = syncSeen;
-    const src = srcBytes ? (srcBytes instanceof Uint8Array ? srcBytes : new Uint8Array(srcBytes)) : new Uint8Array(0);
+    const src = srcBytes ? (srcBytes instanceof Uint8Array ? srcBytes : new Uint8Array(srcBytes)) : EMPTY_U8;
     if (Array.isArray(descs)) {
       for (const d of descs) {
         if (!d || !d.gen) continue;
@@ -1777,17 +1779,20 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
         c3dProgCache.delete(skey);
       }
     }
-    c3dDrawsStaging = drawsBytes ? (drawsBytes instanceof Uint8Array ? drawsBytes : new Uint8Array(drawsBytes)) : new Uint8Array(0);
-    const c3Buf = (c3dDrawsStaging.byteOffset & 3) === 0 ? c3dDrawsStaging : c3dDrawsStaging.slice();
-    const c3Len = c3Buf.byteLength >>> 2;
-    c3dDrawsU32 = new Uint32Array(c3Buf.buffer, c3Buf.byteOffset, c3Len);
-    c3dDrawsF32 = new Float32Array(c3Buf.buffer, c3Buf.byteOffset, c3Len);
+    const nextC3d = drawsBytes ? (drawsBytes instanceof Uint8Array ? drawsBytes : new Uint8Array(drawsBytes)) : EMPTY_U8;
+    if (nextC3d.buffer !== c3dDrawsStaging.buffer || nextC3d.byteOffset !== c3dDrawsStaging.byteOffset || nextC3d.byteLength !== c3dDrawsStaging.byteLength || c3dDrawsU32.buffer !== nextC3d.buffer) {
+      c3dDrawsStaging = nextC3d;
+      const c3Buf = (c3dDrawsStaging.byteOffset & 3) === 0 ? c3dDrawsStaging : c3dDrawsStaging.slice();
+      const c3Len = c3Buf.byteLength >>> 2;
+      c3dDrawsU32 = new Uint32Array(c3Buf.buffer, c3Buf.byteOffset, c3Len);
+      c3dDrawsF32 = new Float32Array(c3Buf.buffer, c3Buf.byteOffset, c3Len);
+    }
   };
 
   const syncShaders2D = (descs, srcBytes, drawsBytes) => {
     if (lost || disposed || gl.isContextLost()) return;
     syncSeen.clear(); const alive = syncSeen;
-    const src = srcBytes ? (srcBytes instanceof Uint8Array ? srcBytes : new Uint8Array(srcBytes)) : new Uint8Array(0);
+    const src = srcBytes ? (srcBytes instanceof Uint8Array ? srcBytes : new Uint8Array(srcBytes)) : EMPTY_U8;
     if (Array.isArray(descs)) {
       for (const d of descs) {
         if (!d || !d.gen) continue;
@@ -1963,11 +1968,11 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
         ext3dDrawIdx = null;
         return null;
       }
-      const sd3 = readM15D3Ex(e.memory, s.sd3.p, ex.shadowD3Count);
-      const d3x = readM15D3Ex(e.memory, s.d3x.p, ex.d3ExCount);
-      const d2x = readM15D2Ex(e.memory, s.d2x.p, ex.d2ExCount);
-      const rtds = readM15RtDescs(e.memory, s.rtd.p, ex.rtCount);
-      const pfxs = readM15PostFx(e.memory, s.pfx.p, ex.postfxCount);
+      const sd3 = readM15D3Ex(e.memory, s.sd3.p, ex.shadowD3Count, sd3Pool);
+      const d3x = readM15D3Ex(e.memory, s.d3x.p, ex.d3ExCount, d3xPool);
+      const d2x = readM15D2Ex(e.memory, s.d2x.p, ex.d2ExCount, d2xPool);
+      const rtds = readM15RtDescs(e.memory, s.rtd.p, ex.rtCount, rtdPool);
+      const pfxs = readM15PostFx(e.memory, s.pfx.p, ex.postfxCount, pfxPool);
       const envRaw = mv.f32.subarray(s.env.p >>> 2, (s.env.p >>> 2) + 36);
       const skyArr = mv.f32.subarray(s.sky.p >>> 2, (s.sky.p >>> 2) + 48);
       if (!ex.hasExt3d && !hasExt3dPending) {

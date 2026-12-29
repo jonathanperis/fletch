@@ -165,17 +165,33 @@ priv fn TswParser.skip_type(mut p: TswParser) {
     let _ = p.read_type_elem_kind()
 }
 
-// Reads a WGSL type annotation, returning 0=none, 1=K_F, 2=K_I, 3=K_U, 4=K_B.
+// Reads a WGSL type annotation, returning elem_kind | (lanes << 4), where
+// elem_kind is 0=none, 1=K_F, 2=K_I, 3=K_U, 4=K_B and lanes is 1..4 (0 when none).
 priv fn TswParser.read_type_elem_kind(mut p: TswParser) -> u32 {
     if p.cur().kind != shader.T_IDENT { return 0u32 }
     let nm = p.tok_text(p.cur())
     p.pos += 1u64
-    let kind: u32 = match nm {
-        "f32" | "vec2f" | "vec3f" | "vec4f" => 1u32,
-        "i32" | "vec2i" | "vec3i" | "vec4i" => 2u32,
-        "u32" | "vec2u" | "vec3u" | "vec4u" => 3u32,
-        "bool" | "vec2b" | "vec3b" | "vec4b" => 4u32,
-        _ => 0u32,
+    let (kind, lanes): (u32, u32) = match nm {
+        "f32" => (1u32, 1u32),
+        "vec2f" => (1u32, 2u32),
+        "vec3f" => (1u32, 3u32),
+        "vec4f" => (1u32, 4u32),
+        "i32" => (2u32, 1u32),
+        "vec2i" => (2u32, 2u32),
+        "vec3i" => (2u32, 3u32),
+        "vec4i" => (2u32, 4u32),
+        "u32" => (3u32, 1u32),
+        "vec2u" => (3u32, 2u32),
+        "vec3u" => (3u32, 3u32),
+        "vec4u" => (3u32, 4u32),
+        "bool" => (4u32, 1u32),
+        "vec2b" => (4u32, 2u32),
+        "vec3b" => (4u32, 3u32),
+        "vec4b" => (4u32, 4u32),
+        "vec2" => (0u32, 2u32),
+        "vec3" => (0u32, 3u32),
+        "vec4" => (0u32, 4u32),
+        _ => (0u32, 0u32),
     }
     if p.eat_punct("<") {
         let inner_k = if (nm == "vec2" || nm == "vec3" || nm == "vec4") && p.cur().kind == shader.T_IDENT {
@@ -197,7 +213,7 @@ priv fn TswParser.read_type_elem_kind(mut p: TswParser) -> u32 {
             else { p.pos += 1u64 }
         }
     }
-    kind
+    if kind == 0u32 { 0u32 } else { kind | (lanes << 4u32) }
 }
 
 priv fn TswParser.skip_attrs(mut p: TswParser) {
@@ -396,14 +412,18 @@ priv fn TswParser.parse_stmt(mut p: TswParser, depth: u32) -> u32 fails { Shader
     if p.is_kw("let") || p.is_kw("var") || p.is_kw("const") {
         p.pos += 1u64
         let name = p.expect_ident()?
-        let decl_k: u32 = if p.eat_punct(":") { p.read_type_elem_kind() } else { 0u32 }
+        let decl_spec: u32 = if p.eat_punct(":") { p.read_type_elem_kind() } else { 0u32 }
+        let decl_k = decl_spec & 0xFu32
+        let decl_n_u32 = decl_spec >> 4u32
+        let decl_n: u8 = if decl_n_u32 >= 1u32 && decl_n_u32 <= 4u32 { decl_n_u32.to_u8() } else { 1u8 }
         let init_e = if p.eat_punct("=") {
             p.parse_expr(depth + 1u32)?
         } else {
             let zval = match decl_k {
-                2u32 => shader.vint(shader.K_I, 1u8, 0u32, 0u32, 0u32, 0u32),
-                3u32 => shader.vint(shader.K_U, 1u8, 0u32, 0u32, 0u32, 0u32),
-                4u32 => shader.vint(shader.K_B, 1u8, 0u32, 0u32, 0u32, 0u32),
+                1u32 => shader.vf(decl_n, 0.0f32, 0.0f32, 0.0f32, 0.0f32),
+                2u32 => shader.vint(shader.K_I, decl_n, 0u32, 0u32, 0u32, 0u32),
+                3u32 => shader.vint(shader.K_U, decl_n, 0u32, 0u32, 0u32, 0u32),
+                4u32 => shader.vint(shader.K_B, decl_n, 0u32, 0u32, 0u32, 0u32),
                 _ => shader.vzero(),
             }
             p.add_lit_expr(zval)
@@ -694,7 +714,7 @@ priv fn tsw_abs_f(x: f32) -> f32 {
 }
 
 priv fn tsw_clamp_f(x: f32, lo: f32, hi: f32) -> f32 {
-    if !std.f32.is_finite(x) { return lo }
+    if x != x { return lo }
     if lo <= hi { std.f32.clamp(x, lo, hi) } else { x }
 }
 
@@ -933,6 +953,65 @@ priv fn tsw_eval_builtin(
     let n = a.n
     if args.len() >= 2u64 { n = std.num.max(n, args[1u64].n) }
     if args.len() >= 3u64 { n = std.num.max(n, args[2u64].n) }
+    if name == "abs" || name == "sign" || name == "min" || name == "max" || name == "clamp" {
+        let has_f = false
+        let has_b = false
+        let has_u = false
+        let has_i = false
+        let has_a = false
+        let scan_n = std.num.min(args.len(), 3u64)
+        for ai in 0..scan_n {
+            let ak = args[ai].k
+            if ak == shader.K_F || ak == shader.K_AF { has_f = true }
+            else if ak == shader.K_B { has_b = true }
+            else if ak == shader.K_U { has_u = true }
+            else if ak == shader.K_I { has_i = true }
+            else if ak == shader.K_A { has_a = true }
+        }
+        let is_u_op = !has_f && !has_b && has_u && !has_i
+        let is_i_op = !has_f && !has_b && !has_u && (has_i || has_a)
+        if is_u_op && (name == "abs" || name == "min" || name == "max" || name == "clamp") {
+            let out_u = shader.vint(shader.K_U, n, 0u32, 0u32, 0u32, 0u32)
+            for i in 0..n {
+                let x = a.to_kind(shader.K_U).u(i)
+                let y = if args.len() >= 2u64 { args[1u64].to_kind(shader.K_U).u(i) } else { 0u32 }
+                let z = if args.len() >= 3u64 { args[2u64].to_kind(shader.K_U).u(i) } else { 0u32 }
+                let rv: u32 = if name == "abs" { x }
+                    else if name == "min" { if x < y { x } else { y } }
+                    else if name == "max" { if x > y { x } else { y } }
+                    else if x < y { y } else if x > z { z } else { x }
+                out_u.set_u(i, rv)
+            }
+            return out_u
+        }
+        if is_i_op {
+            let all_abs = n == 1u8 && a.k == shader.K_A && (args.len() < 2u64 || args[1u64].k == shader.K_A) && (args.len() < 3u64 || args[2u64].k == shader.K_A)
+            if all_abs {
+                let x = a.ai
+                let y = if args.len() >= 2u64 { args[1u64].ai } else { 0i64 }
+                let z = if args.len() >= 3u64 { args[2u64].ai } else { 0i64 }
+                let rv: i64 = if name == "abs" { if x == std.i64.MIN { std.i64.MIN } else if x < 0i64 { -x } else { x } }
+                    else if name == "sign" { if x > 0i64 { 1i64 } else if x < 0i64 { -1i64 } else { 0i64 } }
+                    else if name == "min" { if x < y { x } else { y } }
+                    else if name == "max" { if x > y { x } else { y } }
+                    else if x < y { y } else if x > z { z } else { x }
+                return shader.vabs_i(rv)
+            }
+            let out_i = shader.vint(shader.K_I, n, 0u32, 0u32, 0u32, 0u32)
+            for i in 0..n {
+                let x = a.to_kind(shader.K_I).u(i).to_i32()
+                let y = if args.len() >= 2u64 { args[1u64].to_kind(shader.K_I).u(i).to_i32() } else { 0i32 }
+                let z = if args.len() >= 3u64 { args[2u64].to_kind(shader.K_I).u(i).to_i32() } else { 0i32 }
+                let rv: i32 = if name == "abs" { if x == std.i32.MIN { std.i32.MIN } else if x < 0i32 { -x } else { x } }
+                    else if name == "sign" { if x > 0i32 { 1i32 } else if x < 0i32 { -1i32 } else { 0i32 } }
+                    else if name == "min" { if x < y { x } else { y } }
+                    else if name == "max" { if x > y { x } else { y } }
+                    else if x < y { y } else if x > z { z } else { x }
+                out_i.set_u(i, rv.to_u32())
+            }
+            return out_i
+        }
+    }
     let out = shader.vf(n, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
     for i in 0..n {
         let x = a.as_f(i)

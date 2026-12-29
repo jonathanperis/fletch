@@ -65,7 +65,7 @@ Fletch uses `begin_island_step` + solve loop (`1T`) vs `provide { std.tasks.Pool
 
 ### Metal 2D BunnyMark (Apple M1, `--release`, 3-slot warmed ring)
 
-> *Note:* The Raylib `v6.2` column below is a macOS **OpenGL** reference with unpinned commit/flags compared against Fletch direct-to-**Metal**; treat it as directional rather than an apples-to-apples cross-API benchmark.
+> *Note:* The directional Raylib `v6.2` footnote below compares a macOS **OpenGL** build with unpinned commit/flags against Fletch direct-to-**Metal**; treat it as directional rather than an apples-to-apples cross-API benchmark.
 
 | Bunnies | Vertices | `step` | `per_quad` | `bulk` | `bulk` FPS |
 |---:|---:|---:|---:|---:|---:|
@@ -88,18 +88,18 @@ Always account for **total transfer** (`.wasm` plus shared modular JS host modul
 
 | Artifact | Raw Bytes | Gzip (`-9`, Node `zlib`) | Imports | Notes |
 |---|---:|---:|---:|---|
-| `nebula_drift_web.wasm` | `308,315 B` | `119,982 B` | **0** | Playable 3D canyon flyer |
-| `terra_bot_web.wasm` | `806,961 B` | `318,343 B` | **0** | Playable 3D sandbox |
-| `collision_arena_web.wasm` | `966,316 B` | `383,948 B` | **0** | 4-scenario 3D physics & CCD showcase |
-| `lantern_hollow_web.wasm` | `1,346,287 B` | `484,165 B` | **0** | 2D indie craft showcase: ShaderQuad2D, stencil masking, sample_screen refraction |
-| `fletch_web.wasm` | `1,699,575 B` | `583,693 B` | **0** | PBR diorama + GPU skeletal skinning demo |
-| `bridge.mjs` *(initial WebGPU host)* | `146,412 B` | `33,447 B` | — | Core WebGPU + input + audio host |
+| `nebula_drift_web.wasm` | `308,318 B` | `119,983 B` | **0** | Playable 3D canyon flyer |
+| `terra_bot_web.wasm` | `807,033 B` | `317,777 B` | **0** | Playable 3D sandbox |
+| `collision_arena_web.wasm` | `967,305 B` | `384,308 B` | **0** | 4-scenario 3D physics & CCD showcase |
+| `lantern_hollow_web.wasm` | `1,347,051 B` | `484,454 B` | **0** | 2D indie craft showcase: ShaderQuad2D, stencil masking, sample_screen refraction |
+| `fletch_web.wasm` | `1,709,497 B` | `587,275 B` | **0** | PBR diorama + GPU skeletal skinning demo |
+| `bridge.mjs` *(initial WebGPU host)* | `148,411 B` | `33,923 B` | — | Core WebGPU + input + audio host |
 | `wgsl.mjs` *(initial WebGPU shaders)* | `70,541 B` | `15,376 B` | — | WGSL shader modules |
 | `audio_worklet.js` *(initial audio)* | `3,695 B` | `1,058 B` | — | `1024`-frame low-water AudioWorklet ring |
-| `webgl2.mjs` *(lazy fallback)* | `146,578 B` | `29,814 B` | — | Loaded only when WebGPU is unavailable |
+| `webgl2.mjs` *(lazy fallback)* | `146,930 B` | `29,924 B` | — | Loaded only when WebGPU is unavailable |
 | `demos.mjs` *(demo harness)* | `41,483 B` | `6,690 B` | — | Site demo switcher & UI glue |
 
-**Shared initial WebGPU JS payload:** `220,648 B` raw / `49,881 B` gzip (`408,709 B` / `86,385 B` gzip incl. lazy `webgl2.mjs` and site-only `demos.mjs`). All gzip-9 figures use Node `zlib.gzipSync({ level: 9 })`, matching `site/scripts/gen-api-docs.mjs` and `site/src/data/web-host-sizes.json`.
+**Shared initial WebGPU JS payload:** `222,647 B` raw / `50,357 B` gzip (`411,060 B` / `86,971 B` gzip incl. lazy `webgl2.mjs` and site-only `demos.mjs`). All gzip-9 figures use Node `zlib.gzipSync({ level: 9 })`, matching `site/scripts/gen-api-docs.mjs` and `site/src/data/web-host-sizes.json`.
 
 ### Steady-State Wasm32 CPU Frame Timing (`1280×720`, Node V8, 5 warmup + 50 frames)
 

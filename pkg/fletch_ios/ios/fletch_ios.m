@@ -173,6 +173,7 @@ static int32_t map_mac_keycode(unsigned short keycode) {
 #if !TARGET_OS_IPHONE
     NSEventModifierFlags prevMods;
     uint8_t heldKeys[82];
+    uint8_t cmdHeldKeys[82];
 #endif
 
     FletchIosEvent events[FLETCH_IOS_EV_CAP];
@@ -311,9 +312,10 @@ static size_t fletch_ios_utf8_trunc_len(const char *s, size_t totalLen, size_t m
     }
     // Match fletch_mac.m: emit KEY_UP for held keys and modifier flags on focus loss.
     for (uint32_t i = 0u; i < 82u; i++) {
-        if (heldKeys[i] != 0u) {
+        if (heldKeys[i] != 0u || cmdHeldKeys[i] != 0u) {
             [self pushEventKind:FLETCH_IOS_EV_KEY_UP code:i a:0.0f b:0.0f];
             heldKeys[i] = 0u;
+            cmdHeldKeys[i] = 0u;
         }
     }
     static const struct { NSEventModifierFlags mask; uint32_t key; } kModMap[8] = {
@@ -562,6 +564,9 @@ static size_t fletch_ios_utf8_trunc_len(const char *s, size_t totalLen, size_t m
     if (key >= 0) {
         if (key < 82) {
             c->heldKeys[key] = 1u;
+            if ((event.modifierFlags & NSEventModifierFlagCommand) != 0) {
+                c->cmdHeldKeys[key] = 1u;
+            }
         }
         if (event.isARepeat) {
             [c pushEventKind:FLETCH_IOS_EV_KEY_REPEAT code:(uint32_t)key a:0.0f b:0.0f];
@@ -589,6 +594,7 @@ static size_t fletch_ios_utf8_trunc_len(const char *s, size_t totalLen, size_t m
     if (key >= 0) {
         if (key < 82) {
             c->heldKeys[key] = 0u;
+            c->cmdHeldKeys[key] = 0u;
         }
         [c pushEventKind:FLETCH_IOS_EV_KEY_UP code:(uint32_t)key a:0.0f b:0.0f];
     }
@@ -599,29 +605,58 @@ static size_t fletch_ios_utf8_trunc_len(const char *s, size_t totalLen, size_t m
     if (c == nil) {
         return;
     }
+    NSEventModifierFlags prev = c->prevMods;
     NSEventModifierFlags mods = event.modifierFlags;
-    NSEventModifierFlags diff = mods ^ c->prevMods;
+    NSEventModifierFlags diff = mods ^ prev;
     c->prevMods = mods;
-    if (diff == 0) {
-        return;
+    static const struct { NSEventModifierFlags mask; uint32_t key; } kModMap[8] = {
+        { NX_DEVICELSHIFTKEYMASK, 46u },
+        { NX_DEVICERSHIFTKEYMASK, 47u },
+        { NX_DEVICELCTLKEYMASK,   48u },
+        { NX_DEVICERCTLKEYMASK,   49u },
+        { NX_DEVICELALTKEYMASK,   50u },
+        { NX_DEVICERALTKEYMASK,   51u },
+        { NX_DEVICELCMDKEYMASK,   52u },
+        { NX_DEVICERCMDKEYMASK,   53u },
+    };
+    BOOL emittedDev = NO;
+    for (int i = 0; i < 8; i++) {
+        if ((diff & kModMap[i].mask) != 0) {
+            BOOL down = (mods & kModMap[i].mask) != 0;
+            [c pushEventKind:(down ? FLETCH_IOS_EV_KEY_DOWN : FLETCH_IOS_EV_KEY_UP) code:kModMap[i].key a:0.0f b:0.0f];
+            emittedDev = YES;
+        }
     }
-    int32_t key = map_mac_keycode(event.keyCode);
-    if (key < 0) {
-        return;
+    if (!emittedDev && diff != 0) {
+        int32_t key = map_mac_keycode(event.keyCode);
+        if (key >= 0) {
+            BOOL down = NO;
+            BOOL matched = YES;
+            if (diff & NSEventModifierFlagShift) {
+                down = (mods & NSEventModifierFlagShift) != 0;
+            } else if (diff & NSEventModifierFlagControl) {
+                down = (mods & NSEventModifierFlagControl) != 0;
+            } else if (diff & NSEventModifierFlagOption) {
+                down = (mods & NSEventModifierFlagOption) != 0;
+            } else if (diff & NSEventModifierFlagCommand) {
+                down = (mods & NSEventModifierFlagCommand) != 0;
+            } else {
+                matched = NO;
+            }
+            if (matched) {
+                [c pushEventKind:(down ? FLETCH_IOS_EV_KEY_DOWN : FLETCH_IOS_EV_KEY_UP) code:(uint32_t)key a:0.0f b:0.0f];
+            }
+        }
     }
-    BOOL down = NO;
-    if (diff & NSEventModifierFlagShift) {
-        down = (mods & NSEventModifierFlagShift) != 0;
-    } else if (diff & NSEventModifierFlagControl) {
-        down = (mods & NSEventModifierFlagControl) != 0;
-    } else if (diff & NSEventModifierFlagOption) {
-        down = (mods & NSEventModifierFlagOption) != 0;
-    } else if (diff & NSEventModifierFlagCommand) {
-        down = (mods & NSEventModifierFlagCommand) != 0;
-    } else {
-        return;
+    if ((prev & NSEventModifierFlagCommand) != 0 && (mods & NSEventModifierFlagCommand) == 0) {
+        for (uint32_t i = 0u; i < 82u; i++) {
+            if (c->cmdHeldKeys[i] != 0u) {
+                [c pushEventKind:FLETCH_IOS_EV_KEY_UP code:i a:0.0f b:0.0f];
+                c->cmdHeldKeys[i] = 0u;
+                c->heldKeys[i] = 0u;
+            }
+        }
     }
-    [c pushEventKind:(down ? FLETCH_IOS_EV_KEY_DOWN : FLETCH_IOS_EV_KEY_UP) code:(uint32_t)key a:0.0f b:0.0f];
 }
 
 - (void)mouseDown:(NSEvent *)event {
