@@ -308,6 +308,21 @@ int32_t fletch_mac_shader_draw_tex_depth(
 );
 
 void fletch_mac_set_blend_mode(uint64_t handle, uint32_t mode);
+void fletch_mac_set_stencil_mode(uint64_t handle, uint32_t mode, uint32_t ref_val);
+void fletch_mac_clear_stencil(uint64_t handle, uint32_t val);
+int32_t fletch_mac_shader_draw_quads(
+    uint64_t handle,
+    uint32_t slot,
+    uint32_t gen,
+    uint32_t tex_slot,
+    uint32_t tex_gen,
+    const uint8_t *frame_bytes,
+    size_t frame_len,
+    const uint8_t *params_bytes,
+    size_t params_len,
+    const float *quads_f32,
+    size_t quads_f32_len
+);
 void fletch_mac_set_scissor(uint64_t handle, int32_t enabled, int32_t x, int32_t y, int32_t w, int32_t h);
 int32_t fletch_mac_clear_active(uint64_t handle, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
 
