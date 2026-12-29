@@ -344,13 +344,25 @@ function extractBraceClause(sig, kw) {
 function parseBlockEnd(lines, startIdx) {
   let depth = 0;
   let opened = false;
-  for (let i = startIdx; i < Math.min(lines.length, startIdx + 260); i++) {
+  for (let i = startIdx; i < lines.length; i++) {
     const code = stripInlineComment(lines[i]);
+    let inStr = false;
     for (let j = 0; j < code.length; j++) {
-      if (code[j] === '{') {
+      const ch = code[j];
+      if (inStr) {
+        if (ch === '\\' && j + 1 < code.length) {
+          j++;
+        } else if (ch === '"') {
+          inStr = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inStr = true;
+      } else if (ch === '{') {
         depth++;
         opened = true;
-      } else if (code[j] === '}') {
+      } else if (ch === '}') {
         depth--;
         if (opened && depth <= 0) return i;
       }
