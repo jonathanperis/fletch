@@ -5402,15 +5402,6 @@ int32_t fletch_win_offscreen_readback(uint64_t handle, uint8_t *out_rgba, size_t
     return 1;
 }
 
-static int win_bytes_contains(const uint8_t *buf, size_t len, const char *needle) {
-    size_t nlen = strlen(needle);
-    if (nlen == 0u || nlen > len) return 0;
-    for (size_t i = 0u; i + nlen <= len; i++) {
-        if (memcmp(buf + i, needle, nlen) == 0) return 1;
-    }
-    return 0;
-}
-
 uint64_t fletch_win_shader_create(uint64_t handle, const uint8_t *hlsl_src, size_t hlsl_len) {
     if (handle == 0u || hlsl_src == NULL || hlsl_len == 0u || hlsl_len >= 16u * 1024u * 1024u) return 0u;
     FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;

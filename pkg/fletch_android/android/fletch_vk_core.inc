@@ -8285,6 +8285,7 @@ int32_t FLETCH_VK_FN(shader_destroy)(uint64_t handle, uint32_t slot, uint32_t ge
 #endif
 }
 
+// Batched instanced custom 2D shader quad draw (`64 B` per quad: rect, atlas UV, tint, aux).
 int32_t FLETCH_VK_FN(shader_draw_quads)(
     uint64_t handle,
     uint32_t slot,
@@ -8299,6 +8300,7 @@ int32_t FLETCH_VK_FN(shader_draw_quads)(
     size_t quads_f32_len
 ) {
 #if FLETCH_HAVE_VK_RENDER
+    // Validate target state, quad slice, and shader slot; flush pending 2D batches first.
     if (handle == 0u || gen == 0u || frame_bytes == NULL || frame_len < 32u) return 0;
     size_t quad_count = quads_f32_len / 16u;
     if (quad_count == 0u || quads_f32 == NULL) return 1;
@@ -8308,6 +8310,7 @@ int32_t FLETCH_VK_FN(shader_draw_quads)(
     if (!ss->alive || ss->gen != gen || !ss->is_quad) return 0;
     if (!vk_flush_2d_internal(win)) return 0;
 
+    // Resolve active swapchain or RT framebuffer and clip scissor rectangle in physical pixels.
     VkImage img = VK_NULL_HANDLE;
     VkImageLayout *layout = NULL;
     VkFramebuffer fb = VK_NULL_HANDLE;
@@ -8333,6 +8336,7 @@ int32_t FLETCH_VK_FN(shader_draw_quads)(
     if (x1 <= x0 || y1 <= y0) return 1;
     VkRect2D sc = { .offset = { .x = (int32_t)x0, .y = (int32_t)y0 }, .extent = { .width = (uint32_t)(x1 - x0), .height = (uint32_t)(y1 - y0) } };
 
+    // Bind source color texture (or white fallback when sampling active RT) and shadow view.
     VkImageView src_view = win->vk_white.view;
     VkSampler src_samp = win->vk_samplers[0];
     FletchVkTexSlot *ts_slot = NULL;
@@ -8346,6 +8350,7 @@ int32_t FLETCH_VK_FN(shader_draw_quads)(
     }
     VkImageView sh_bv = (win->vk_bound_shadow_view != VK_NULL_HANDLE) ? win->vk_bound_shadow_view : win->vk_dummy_shadow_view;
 
+    // Upload frame uniforms, shader params, and packed quad buffer into per-frame ring slices.
     size_t quad_bytes = quad_count * 64u;
     VkBuffer frame_buf = VK_NULL_HANDLE, params_buf = VK_NULL_HANDLE, quad_buf = VK_NULL_HANDLE;
     VkDeviceSize frame_off = 0u, params_off = 0u, quad_off = 0u;
