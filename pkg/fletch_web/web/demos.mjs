@@ -206,18 +206,24 @@ export async function mountNebulaWeb({
   const s = allocNebulaScratch(e);
   let backend = null;
   let texWarm = false;
+  let curCanvas = canvas;
+  let bindCanvas = () => {};
   try {
     e.nebula_web_init(42, s.state.p);
     backend = await createM15WebRenderer({
       canvas, width, height, preferredBackend,
       onContextRestored: () => { texWarm = false; },
-      onFallback: () => { texWarm = false; },
+      onFallback: (ev) => {
+        texWarm = false;
+        if (ev?.canvas && ev.canvas !== curCanvas) { bindCanvas(curCanvas, false); curCanvas = ev.canvas; bindCanvas(curCanvas, true); }
+      },
       onDeviceLost: (info) => { texWarm = false; console.warn("[fletch] WebGPU device lost:", info?.message || info?.reason || info); },
     });
   } catch (err) {
     freeNebulaScratch(e, s);
     throw err;
   }
+  curCanvas = backend.canvas || canvas;
 
   let keyMask = 0;
   let pressedMask = 0;
@@ -262,7 +268,7 @@ export async function mountNebulaWeb({
   let touchY = 0;
   const onNebTouch = (ev, active) => {
     if (ev.cancelable) ev.preventDefault();
-    const r = canvas.getBoundingClientRect();
+    const r = curCanvas.getBoundingClientRect();
     const t = ev.touches && ev.touches.length > 0 ? ev.touches[0] : null;
     if (t && (active || ev.touches.length > 0)) {
       touchDown = true;
@@ -288,10 +294,14 @@ export async function mountNebulaWeb({
   const onVis = () => { if (document.hidden) onBlur(); };
   window.addEventListener("blur", onBlur);
   document.addEventListener("visibilitychange", onVis);
-  canvas.addEventListener("touchstart", onTouchStart, { passive: false });
-  canvas.addEventListener("touchmove", onTouchMove, { passive: false });
-  canvas.addEventListener("touchend", onTouchEnd);
-  canvas.addEventListener("touchcancel", onTouchCancel);
+  bindCanvas = (c, on) => {
+    const fn = on ? "addEventListener" : "removeEventListener";
+    c[fn]("touchstart", onTouchStart, on ? { passive: false } : undefined);
+    c[fn]("touchmove", onTouchMove, on ? { passive: false } : undefined);
+    c[fn]("touchend", onTouchEnd);
+    c[fn]("touchcancel", onTouchCancel);
+  };
+  bindCanvas(curCanvas, true);
 
   let lastTs = performance.now();
   let getInputViews = null;
@@ -348,10 +358,7 @@ export async function mountNebulaWeb({
     window.removeEventListener("keyup", onKeyUp);
     window.removeEventListener("blur", onBlur);
     document.removeEventListener("visibilitychange", onVis);
-    canvas.removeEventListener("touchstart", onTouchStart);
-    canvas.removeEventListener("touchmove", onTouchMove);
-    canvas.removeEventListener("touchend", onTouchEnd);
-    canvas.removeEventListener("touchcancel", onTouchCancel);
+    bindCanvas(curCanvas, false);
     backend.dispose();
     freeNebulaScratch(e, s);
   };
@@ -436,18 +443,24 @@ export async function mountTerraWeb({
   const s = allocTerraScratch(e);
   let backend = null;
   let texWarm = false;
+  let curCanvas = canvas;
+  let bindCanvas = () => {};
   try {
     e.terra_web_init(42, s.state.p);
     backend = await createM15WebRenderer({
       canvas, width, height, preferredBackend,
       onContextRestored: () => { texWarm = false; },
-      onFallback: () => { texWarm = false; },
+      onFallback: (ev) => {
+        texWarm = false;
+        if (ev?.canvas && ev.canvas !== curCanvas) { bindCanvas(curCanvas, false); curCanvas = ev.canvas; bindCanvas(curCanvas, true); }
+      },
       onDeviceLost: (info) => { texWarm = false; console.warn("[fletch] WebGPU device lost:", info?.message || info?.reason || info); },
     });
   } catch (err) {
     freeNebulaScratch(e, s);
     throw err;
   }
+  curCanvas = backend.canvas || canvas;
 
   let keyMask = 0;
   let pressedMask = 0;
@@ -491,10 +504,8 @@ export async function mountTerraWeb({
   const onTMove = (ev) => { if (!tDragging) return; terraYaw -= (ev.clientX - tDragX) * 0.008; terraPitch = Math.max(0.18, Math.min(1.22, terraPitch + (ev.clientY - tDragY) * 0.006)); tDragX = ev.clientX; tDragY = ev.clientY; };
   const onTUp = () => { tDragging = false; };
   const onTWheel = (ev) => { ev.preventDefault(); if (terraZoom <= 0) terraZoom = 11.2; terraZoom = Math.max(6.0, Math.min(20.0, terraZoom + ev.deltaY * 0.01)); };
-  canvas.addEventListener("pointerdown", onTDown);
   window.addEventListener("pointermove", onTMove);
   window.addEventListener("pointerup", onTUp);
-  canvas.addEventListener("wheel", onTWheel, { passive: false });
   const onKeyUp = (ev) => {
     const b = keyBit(ev.code);
     if (b) keyMask &= ~b;
@@ -509,7 +520,7 @@ export async function mountTerraWeb({
   let tTouchY = 0;
   const onTerraTouch = (ev, active) => {
     if (ev.cancelable) ev.preventDefault();
-    const r = canvas.getBoundingClientRect();
+    const r = curCanvas.getBoundingClientRect();
     const t = ev.touches && ev.touches.length > 0 ? ev.touches[0] : null;
     if (t && (active || ev.touches.length > 0)) {
       tTouchDown = true;
@@ -530,10 +541,16 @@ export async function mountTerraWeb({
   const onVis = () => { if (document.hidden) onBlur(); };
   window.addEventListener("blur", onBlur);
   document.addEventListener("visibilitychange", onVis);
-  canvas.addEventListener("touchstart", onTTouchStart, { passive: false });
-  canvas.addEventListener("touchmove", onTTouchMove, { passive: false });
-  canvas.addEventListener("touchend", onTTouchEnd);
-  canvas.addEventListener("touchcancel", onTTouchCancel);
+  bindCanvas = (c, on) => {
+    const fn = on ? "addEventListener" : "removeEventListener";
+    c[fn]("pointerdown", onTDown);
+    c[fn]("wheel", onTWheel, on ? { passive: false } : undefined);
+    c[fn]("touchstart", onTTouchStart, on ? { passive: false } : undefined);
+    c[fn]("touchmove", onTTouchMove, on ? { passive: false } : undefined);
+    c[fn]("touchend", onTTouchEnd);
+    c[fn]("touchcancel", onTTouchCancel);
+  };
+  bindCanvas(curCanvas, true);
 
   let lastTs = performance.now();
   let getInputViews = null;
@@ -605,14 +622,9 @@ export async function mountTerraWeb({
     window.removeEventListener("keyup", onKeyUp);
     window.removeEventListener("blur", onBlur);
     document.removeEventListener("visibilitychange", onVis);
-    canvas.removeEventListener("pointerdown", onTDown);
     window.removeEventListener("pointermove", onTMove);
     window.removeEventListener("pointerup", onTUp);
-    canvas.removeEventListener("wheel", onTWheel);
-    canvas.removeEventListener("touchstart", onTTouchStart);
-    canvas.removeEventListener("touchmove", onTTouchMove);
-    canvas.removeEventListener("touchend", onTTouchEnd);
-    canvas.removeEventListener("touchcancel", onTTouchCancel);
+    bindCanvas(curCanvas, false);
     backend.dispose();
     freeNebulaScratch(e, s);
   };
@@ -672,18 +684,24 @@ export async function mountCollisionArenaWeb({
   const s = allocArenaScratch(e);
   let backend = null;
   let texWarm = false;
+  let curCanvas = canvas;
+  let bindCanvas = () => {};
   try {
     e.arena_web_init(42, s.state.p);
     backend = await createM15WebRenderer({
       canvas, width, height, preferredBackend,
       onContextRestored: () => { texWarm = false; },
-      onFallback: () => { texWarm = false; },
+      onFallback: (ev) => {
+        texWarm = false;
+        if (ev?.canvas && ev.canvas !== curCanvas) { bindCanvas(curCanvas, false); curCanvas = ev.canvas; bindCanvas(curCanvas, true); }
+      },
       onDeviceLost: (info) => { texWarm = false; console.warn("[fletch] WebGPU device lost:", info?.message || info?.reason || info); },
     });
   } catch (err) {
     freeNebulaScratch(e, s);
     throw err;
   }
+  curCanvas = backend.canvas || canvas;
 
   let pressedMask = 0;
   let smoothWasmMs = 0;
@@ -717,10 +735,14 @@ export async function mountCollisionArenaWeb({
   window.addEventListener("keydown", onKeyDown);
   window.addEventListener("blur", onBlur);
   document.addEventListener("visibilitychange", onVis);
-  canvas.addEventListener("pointerdown", onDown);
   window.addEventListener("pointermove", onMove);
   window.addEventListener("pointerup", onUp);
-  canvas.addEventListener("wheel", onWheel, { passive: false });
+  bindCanvas = (c, on) => {
+    const fn = on ? "addEventListener" : "removeEventListener";
+    c[fn]("pointerdown", onDown);
+    c[fn]("wheel", onWheel, on ? { passive: false } : undefined);
+  };
+  bindCanvas(curCanvas, true);
 
   let lastTs = performance.now();
   let getInputViews = null;
@@ -771,10 +793,9 @@ export async function mountCollisionArenaWeb({
     window.removeEventListener("keydown", onKeyDown);
     window.removeEventListener("blur", onBlur);
     document.removeEventListener("visibilitychange", onVis);
-    canvas.removeEventListener("pointerdown", onDown);
     window.removeEventListener("pointermove", onMove);
     window.removeEventListener("pointerup", onUp);
-    canvas.removeEventListener("wheel", onWheel);
+    bindCanvas(curCanvas, false);
     backend.dispose();
     freeNebulaScratch(e, s);
   };
@@ -830,6 +851,8 @@ export async function mountShowcaseWeb({
   let texWarm = false;
   let ext3, cdesc, cdraw, csrc, c2desc, c2draw, c2src, v3t, tmd, tmt, tc;
   let backend = null;
+  let curCanvas = canvas;
+  let bindCanvas = () => {};
   try {
     ext3 = must(960);
     cdesc = must(16 * 40); cdraw = must(32 * 1552); csrc = must(262144);
@@ -838,7 +861,10 @@ export async function mountShowcaseWeb({
     backend = await createM15WebRenderer({
       canvas, width, height, preferredBackend,
       onContextRestored: () => { texWarm = false; },
-      onFallback: () => { texWarm = false; },
+      onFallback: (ev) => {
+        texWarm = false;
+        if (ev?.canvas && ev.canvas !== curCanvas) { bindCanvas(curCanvas, false); curCanvas = ev.canvas; bindCanvas(curCanvas, true); }
+      },
       onDeviceLost: (info) => { texWarm = false; console.warn("[fletch] WebGPU device lost:", info?.message || info?.reason || info); },
     });
   } catch (err) {
@@ -846,6 +872,7 @@ export async function mountShowcaseWeb({
     freeM15Scratch(e, s);
     throw err;
   }
+  curCanvas = backend.canvas || canvas;
 
   let flags = 0;
   let yaw = 0.45;
@@ -876,10 +903,14 @@ export async function mountShowcaseWeb({
   window.addEventListener("keydown", onKeyDown);
   window.addEventListener("blur", onBlur);
   document.addEventListener("visibilitychange", onVis);
-  canvas.addEventListener("pointerdown", onDown);
   window.addEventListener("pointermove", onMove);
   window.addEventListener("pointerup", onUp);
-  canvas.addEventListener("wheel", onWheel, { passive: false });
+  bindCanvas = (c, on) => {
+    const fn = on ? "addEventListener" : "removeEventListener";
+    c[fn]("pointerdown", onDown);
+    c[fn]("wheel", onWheel, on ? { passive: false } : undefined);
+  };
+  bindCanvas(curCanvas, true);
 
   function stepFrame(ts) {
     if (disposed) return;
@@ -942,10 +973,9 @@ export async function mountShowcaseWeb({
     window.removeEventListener("keydown", onKeyDown);
     window.removeEventListener("blur", onBlur);
     document.removeEventListener("visibilitychange", onVis);
-    canvas.removeEventListener("pointerdown", onDown);
     window.removeEventListener("pointermove", onMove);
     window.removeEventListener("pointerup", onUp);
-    canvas.removeEventListener("wheel", onWheel);
+    bindCanvas(curCanvas, false);
     backend.dispose();
     for (const b of extras) e.blood_free(b.p, b.n);
     freeM15Scratch(e, s);
@@ -985,6 +1015,8 @@ export async function mountLanternHollowWeb({
   let texWarm = false;
   let state, input, c2desc, c2draw, c2src;
   let backend = null;
+  let curCanvas = canvas;
+  let bindCanvas = () => {};
   try {
     const stateBytes = e.lantern_web_state_bytes() >>> 0;
     state = must(stateBytes);
@@ -996,7 +1028,10 @@ export async function mountLanternHollowWeb({
     backend = await createM15WebRenderer({
       canvas, width, height, preferredBackend,
       onContextRestored: () => { texWarm = false; },
-      onFallback: () => { texWarm = false; },
+      onFallback: (ev) => {
+        texWarm = false;
+        if (ev?.canvas && ev.canvas !== curCanvas) { bindCanvas(curCanvas, false); curCanvas = ev.canvas; bindCanvas(curCanvas, true); }
+      },
       onDeviceLost: (info) => { texWarm = false; console.warn("[fletch] WebGPU device lost:", info?.message || info?.reason || info); },
     });
   } catch (err) {
@@ -1004,6 +1039,7 @@ export async function mountLanternHollowWeb({
     freeM15Scratch(e, s);
     throw err;
   }
+  curCanvas = backend.canvas || canvas;
 
   let heldMask = 0;
   let pressedMask = 0;
@@ -1045,7 +1081,8 @@ export async function mountLanternHollowWeb({
   window.addEventListener("keyup", onKeyUp);
   window.addEventListener("blur", onBlur);
   document.addEventListener("visibilitychange", onVis);
-  canvas.addEventListener("pointerdown", onDown);
+  bindCanvas = (c, on) => { c[on ? "addEventListener" : "removeEventListener"]("pointerdown", onDown); };
+  bindCanvas(curCanvas, true);
 
   function stepFrame(ts) {
     if (disposed) return;
@@ -1099,7 +1136,7 @@ export async function mountLanternHollowWeb({
     window.removeEventListener("keyup", onKeyUp);
     window.removeEventListener("blur", onBlur);
     document.removeEventListener("visibilitychange", onVis);
-    canvas.removeEventListener("pointerdown", onDown);
+    bindCanvas(curCanvas, false);
     backend.dispose();
     for (const b of extras) e.blood_free(b.p, b.bytes);
     freeM15Scratch(e, s);
