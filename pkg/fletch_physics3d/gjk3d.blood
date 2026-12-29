@@ -1768,9 +1768,13 @@ priv fn epa_solve(
                     let ad = dv_dot(af.n, dv_sub(s.p, e_p[af.a]))
                     let raw = dv_cross(dv_sub(e_p[ev[ei]], e_p[eu[ei]]), dv_sub(s.p, e_p[eu[ei]]))
                     let lsq = dv_len_sq(raw)
-                    let bad = !std.f64.is_finite(lsq) || lsq <= 1e-24 ||
+                    let edge_len2 = dv_len_sq(dv_sub(e_p[ev[ei]], e_p[eu[ei]]))
+                    let p_len2 = dv_len_sq(dv_sub(s.p, e_p[eu[ei]]))
+                    let area_ref = std.f64.max(1.0, edge_len2 * p_len2)
+                    let dist_ref = std.f64.max(1.0, std.f64.sqrt(std.f64.max(edge_len2, p_len2)))
+                    let bad = !std.f64.is_finite(lsq) || lsq <= 1e-24 * area_ref ||
                         dv_dot(dv_scale(raw, 1.0 / std.f64.sqrt(lsq)), dv_sub(inner, e_p[eu[ei]])) >= 0.0
-                    if ad >= -1e-10 || bad {
+                    if ad >= -1e-10 * dist_ref || bad {
                         vis[adj_i] = true
                         vis_n = vis_n + 1u64
                         expanded = true
@@ -2180,18 +2184,32 @@ priv fn gjk_dist_reduce(
                 best_w = [u, v, w]
             }
         }
-        if best_d2 <= 1e-20 {
+        let s_scale2 = std.f64.max(
+            1.0,
+            std.f64.max(
+                std.f64.max(dv_len_sq(sp[0u64]), dv_len_sq(sp[1u64])),
+                std.f64.max(dv_len_sq(sp[2u64]), dv_len_sq(sp[3u64])),
+            ),
+        )
+        if best_d2 <= 1e-20 * s_scale2 {
             return (true, dv(0.0, 0.0, 0.0))
         }
         any_out = true
     } else {
+        let s_scale2 = std.f64.max(
+            1.0,
+            std.f64.max(
+                std.f64.max(dv_len_sq(sp[0u64]), dv_len_sq(sp[1u64])),
+                std.f64.max(dv_len_sq(sp[2u64]), dv_len_sq(sp[3u64])),
+            ),
+        )
         for fi in 0..4u64 {
             let i0 = faces[fi * 3u64]
             let i1 = faces[fi * 3u64 + 1u64]
             let i2 = faces[fi * 3u64 + 2u64]
             let io = opp[fi]
             let fn_v = dv_cross(dv_sub(sp[i1], sp[i0]), dv_sub(sp[i2], sp[i0]))
-            if dv_len_sq(fn_v) <= 1e-24 { continue }
+            if dv_len_sq(fn_v) <= 1e-24 * s_scale2 * s_scale2 { continue }
             if dv_dot(fn_v, dv_sub(sp[io], sp[i0])) > 0.0 { fn_v = dv_neg(fn_v) }
             if dv_dot(fn_v, dv_neg(sp[i0])) > 0.0 {
                 any_out = true
@@ -2280,21 +2298,29 @@ priv fn gjk_distance_desc_opt(
         }
         closest = nc
     }
-    if overlap {
-        let c = gjk_epa_prims(pa, verts_a, pb, verts_b)
-        return .Some((false, 0.0f32, c.point, c.point, c.normal))
-    }
     let pt_a = dv(0.0, 0.0, 0.0)
     let pt_b = dv(0.0, 0.0, 0.0)
     for i in 0..n {
         pt_a = dv_add(pt_a, dv_scale(sa[i], bw[i]))
         pt_b = dv_add(pt_b, dv_scale(sb[i], bw[i]))
     }
+    if overlap {
+        let c = gjk_epa_prims(pa, verts_a, pb, verts_b)
+        if c.hit {
+            return .Some((false, 0.0f32, c.point, c.point, c.normal))
+        }
+        let fallback_n = dv_norm_or(dv_sub(pb.pos, pa.pos), dv(0.0, 1.0, 0.0))
+        return .Some((false, 0.0f32, dv_to_v3(pt_a), dv_to_v3(pt_b), dv_to_v3(fallback_n)))
+    }
     let diff = dv_sub(pt_b, pt_a)
     let dist = std.f64.sqrt(dv_len_sq(diff))
     if !std.f64.is_finite(dist) || dist <= 1e-9 {
         let c = gjk_epa_prims(pa, verts_a, pb, verts_b)
-        return .Some((false, 0.0f32, c.point, c.point, c.normal))
+        if c.hit {
+            return .Some((false, 0.0f32, c.point, c.point, c.normal))
+        }
+        let fallback_n = dv_norm_or(dv_sub(pb.pos, pa.pos), dv(0.0, 1.0, 0.0))
+        return .Some((false, 0.0f32, dv_to_v3(pt_a), dv_to_v3(pt_b), dv_to_v3(fallback_n)))
     }
     let norm = dv_scale(diff, 1.0 / dist)
     .Some((true, dist.to_f32(), dv_to_v3(pt_a), dv_to_v3(pt_b), dv_to_v3(norm)))
