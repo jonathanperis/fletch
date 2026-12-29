@@ -1163,33 +1163,54 @@ static void wl_dnd_drop(void *data, struct wl_data_device *dev) {
             wl_data_offer_receive(win->wl_dnd_offer, "text/uri-list", pfd[1]);
             (void)close(pfd[1]);
             (void)wl_display_flush(win->wl_display);
-            uint8_t buf[8192];
+            size_t cap = 4096u;
+            const size_t max_cap = 262144u;
+            uint8_t *buf = malloc(cap);
             size_t total = 0u;
-            struct pollfd pf = { .fd = pfd[0], .events = POLLIN, .revents = 0 };
-            int eintr = 0;
-            int iter = 0;
-            while (iter < 5 && total < sizeof(buf) - 1u) {
-                int pr = poll(&pf, 1, 2);
-                if (pr < 0 && errno == EINTR) {
-                    if (++eintr > 16) break;
-                    continue;
+            if (buf != NULL) {
+                struct timespec t0, now;
+                (void)clock_gettime(CLOCK_MONOTONIC, &t0);
+                int64_t deadline_ns = (int64_t)t0.tv_sec * 1000000000LL + (int64_t)t0.tv_nsec + 250000000LL;
+                struct pollfd pf = { .fd = pfd[0], .events = POLLIN, .revents = 0 };
+                int eintr = 0;
+                for (;;) {
+                    if (total >= cap - 1u) {
+                        if (cap >= max_cap) break;
+                        size_t next_cap = cap * 2u;
+                        if (next_cap > max_cap) next_cap = max_cap;
+                        uint8_t *nbuf = realloc(buf, next_cap);
+                        if (nbuf == NULL) break;
+                        buf = nbuf;
+                        cap = next_cap;
+                    }
+                    (void)clock_gettime(CLOCK_MONOTONIC, &now);
+                    int64_t rem_ns = deadline_ns - ((int64_t)now.tv_sec * 1000000000LL + (int64_t)now.tv_nsec);
+                    if (rem_ns <= 0) break;
+                    int wait_ms = (int)(rem_ns / 1000000LL);
+                    if (wait_ms <= 0) wait_ms = 1;
+                    if (wait_ms > 20) wait_ms = 20;
+                    int pr = poll(&pf, 1, wait_ms);
+                    if (pr < 0 && errno == EINTR) {
+                        if (++eintr > 32) break;
+                        continue;
+                    }
+                    if (pr < 0) break;
+                    if (pr == 0) continue;
+                    ssize_t r = read(pfd[0], buf + total, cap - 1u - total);
+                    if (r < 0 && errno == EINTR) {
+                        if (++eintr > 32) break;
+                        continue;
+                    }
+                    if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+                    if (r <= 0) break;
+                    total += (size_t)r;
                 }
-                if (pr <= 0) break;
-                ssize_t r = read(pfd[0], buf + total, sizeof(buf) - 1u - total);
-                if (r < 0 && errno == EINTR) {
-                    if (++eintr > 16) break;
-                    continue;
-                }
-                if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                    iter += 1;
-                    continue;
-                }
-                if (r <= 0) break;
-                total += (size_t)r;
-                iter += 1;
             }
             (void)close(pfd[0]);
-            if (total > 0u) linux_queue_uri_list_drops(win, buf, total);
+            if (buf != NULL) {
+                if (total > 0u) linux_queue_uri_list_drops(win, buf, total);
+                free(buf);
+            }
         }
         if (wl_data_offer_get_version(win->wl_dnd_offer) >= 3u) {
             wl_data_offer_finish(win->wl_dnd_offer);

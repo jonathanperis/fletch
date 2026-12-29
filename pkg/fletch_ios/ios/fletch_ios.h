@@ -171,6 +171,8 @@ enum {
 uint64_t fletch_ios_offscreen_create(uint32_t w, uint32_t h);
 uint64_t fletch_ios_app_create(uint32_t w, uint32_t h);
 uint64_t fletch_ios_window_create(const char *title, uint32_t w, uint32_t h);
+void *fletch_ios_window_view(uint64_t handle);
+void *fletch_ios_window_layer(uint64_t handle);
 void fletch_ios_destroy(uint64_t handle);
 
 uint32_t fletch_ios_width(uint64_t handle);

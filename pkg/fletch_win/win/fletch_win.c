@@ -1588,9 +1588,31 @@ static int win_create_main_targets(FletchWinCtx *c, uint32_t w, uint32_t h) {
 
 static HWND volatile g_win_main_hwnd = NULL;
 static volatile LONG g_win_dpi_inited = 0;
-static volatile LONG g_win_raw_mouse_refs = 0;
+static HWND g_win_raw_mouse_owners[64];
+static int32_t g_win_raw_mouse_count = 0;
 static SRWLOCK g_win_raw_mouse_lock = SRWLOCK_INIT;
 static SRWLOCK g_win_xinput_lock = SRWLOCK_INIT;
+
+static void win_raw_mouse_unregister_locked(HWND hwnd) {
+    int32_t write_i = 0;
+    for (int32_t i = 0; i < g_win_raw_mouse_count; i++) {
+        if (g_win_raw_mouse_owners[i] != hwnd) {
+            g_win_raw_mouse_owners[write_i++] = g_win_raw_mouse_owners[i];
+        }
+    }
+    g_win_raw_mouse_count = write_i;
+    RAWINPUTDEVICE rid;
+    rid.usUsagePage = 0x01u;
+    rid.usUsage = 0x02u;
+    if (g_win_raw_mouse_count > 0) {
+        rid.dwFlags = 0u;
+        rid.hwndTarget = g_win_raw_mouse_owners[g_win_raw_mouse_count - 1];
+    } else {
+        rid.dwFlags = RIDEV_REMOVE;
+        rid.hwndTarget = NULL;
+    }
+    (void)RegisterRawInputDevices(&rid, 1u, sizeof(rid));
+}
 
 static void fletch_win_init_dpi_awareness(void) {
     if (InterlockedCompareExchange(&g_win_dpi_inited, 1, 0) != 0) return;
@@ -1764,7 +1786,6 @@ static LRESULT CALLBACK fletch_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             if (c != NULL) win_push_event(c, FLETCH_WIN_EV_CLOSE, 0u, 0.0f, 0.0f);
             return 0;
         case WM_DESTROY:
-            if (c != NULL) PostQuitMessage(0);
             return 0;
         case WM_KEYDOWN:
             if (c != NULL) {
@@ -2077,6 +2098,9 @@ static int win_init_d3d(FletchWinCtx *c, HWND hwnd, uint32_t w, uint32_t h) {
             c->is_warp = (drivers[i] == D3D_DRIVER_TYPE_WARP) ? 1 : 0;
             break;
         }
+        if (c->swap != NULL) { IDXGISwapChain_Release(c->swap); c->swap = NULL; }
+        if (c->ic != NULL) { ID3D11DeviceContext_Release(c->ic); c->ic = NULL; }
+        if (c->dev != NULL) { ID3D11Device_Release(c->dev); c->dev = NULL; }
     }
     if (c->dev == NULL || c->ic == NULL) return 0;
 
@@ -2589,126 +2613,232 @@ uint64_t fletch_win_window_create(const char *title, uint32_t w, uint32_t h) {
     return (uint64_t)(uintptr_t)c;
 }
 
-void fletch_win_destroy(uint64_t handle) {
-    if (handle == 0u) return;
-    FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
+static void win_release_d3d_all(FletchWinCtx *c, int keep_slot_arrays) {
+    if (c == NULL) return;
     if (c->ic != NULL) ID3D11DeviceContext_ClearState(c->ic);
     if (c->rt != NULL) {
         for (size_t i = 0u; i < c->rt_len; i++) {
-            if (c->rt[i].msaa_depth_srv != NULL) ID3D11ShaderResourceView_Release(c->rt[i].msaa_depth_srv);
-            if (c->rt[i].msaa_dsv != NULL) ID3D11DepthStencilView_Release(c->rt[i].msaa_dsv);
-            if (c->rt[i].msaa_depth_tex != NULL) ID3D11Texture2D_Release(c->rt[i].msaa_depth_tex);
-            if (c->rt[i].msaa_rtv != NULL) ID3D11RenderTargetView_Release(c->rt[i].msaa_rtv);
-            if (c->rt[i].msaa_color_tex != NULL) ID3D11Texture2D_Release(c->rt[i].msaa_color_tex);
-            if (c->rt[i].dsv != NULL) ID3D11DepthStencilView_Release(c->rt[i].dsv);
-            if (c->rt[i].depth_tex_gen == 0u && c->rt[i].depth_tex != NULL) ID3D11Texture2D_Release(c->rt[i].depth_tex);
-            if (c->rt[i].rtv != NULL) ID3D11RenderTargetView_Release(c->rt[i].rtv);
+            if (c->rt[i].msaa_depth_srv != NULL) { ID3D11ShaderResourceView_Release(c->rt[i].msaa_depth_srv); c->rt[i].msaa_depth_srv = NULL; }
+            if (c->rt[i].msaa_dsv != NULL) { ID3D11DepthStencilView_Release(c->rt[i].msaa_dsv); c->rt[i].msaa_dsv = NULL; }
+            if (c->rt[i].msaa_depth_tex != NULL) { ID3D11Texture2D_Release(c->rt[i].msaa_depth_tex); c->rt[i].msaa_depth_tex = NULL; }
+            if (c->rt[i].msaa_rtv != NULL) { ID3D11RenderTargetView_Release(c->rt[i].msaa_rtv); c->rt[i].msaa_rtv = NULL; }
+            if (c->rt[i].msaa_color_tex != NULL) { ID3D11Texture2D_Release(c->rt[i].msaa_color_tex); c->rt[i].msaa_color_tex = NULL; }
+            if (c->rt[i].dsv != NULL) { ID3D11DepthStencilView_Release(c->rt[i].dsv); c->rt[i].dsv = NULL; }
+            if (c->rt[i].depth_tex_gen == 0u && c->rt[i].depth_tex != NULL) { ID3D11Texture2D_Release(c->rt[i].depth_tex); }
+            c->rt[i].depth_tex = NULL;
+            if (c->rt[i].rtv != NULL) { ID3D11RenderTargetView_Release(c->rt[i].rtv); c->rt[i].rtv = NULL; }
+            if (keep_slot_arrays) {
+                c->rt[i].alive = 0u;
+                c->rt[i].gen = (c->rt[i].gen == 0xFFFFFFFFu) ? 1u : c->rt[i].gen + 1u;
+            }
         }
-        free(c->rt);
+        if (keep_slot_arrays) {
+            if (c->rt_len > c->rt_free_cap) {
+                uint32_t *nf = (uint32_t *)realloc(c->rt_free, c->rt_len * sizeof(uint32_t));
+                if (nf != NULL) { c->rt_free = nf; c->rt_free_cap = c->rt_len; }
+            }
+            c->rt_free_len = 0u;
+            for (size_t i = 0u; i < c->rt_len && i < c->rt_free_cap; i++) c->rt_free[c->rt_free_len++] = (uint32_t)i;
+        } else {
+            free(c->rt); c->rt = NULL; c->rt_len = 0u; c->rt_cap = 0u;
+        }
     }
-    free(c->rt_free);
+    if (!keep_slot_arrays) { free(c->rt_free); c->rt_free = NULL; c->rt_free_len = 0u; c->rt_free_cap = 0u; }
     if (c->tex != NULL) {
         for (size_t i = 0u; i < c->tex_len; i++) {
-            if (c->tex[i].srv != NULL) ID3D11ShaderResourceView_Release(c->tex[i].srv);
-            if (c->tex[i].tex != NULL) ID3D11Texture2D_Release(c->tex[i].tex);
+            if (c->tex[i].srv != NULL) { ID3D11ShaderResourceView_Release(c->tex[i].srv); c->tex[i].srv = NULL; }
+            if (c->tex[i].tex != NULL) { ID3D11Texture2D_Release(c->tex[i].tex); c->tex[i].tex = NULL; }
+            if (keep_slot_arrays) {
+                c->tex[i].alive = 0u; c->tex[i].rt_owned = 0u; c->tex[i].is_depth = 0u; c->tex[i].mip_levels = 0u;
+                c->tex[i].gen = (c->tex[i].gen == 0xFFFFFFFFu) ? 1u : c->tex[i].gen + 1u;
+            }
         }
-        free(c->tex);
+        if (keep_slot_arrays) {
+            if (c->tex_len > c->tex_free_cap) {
+                uint32_t *nf = (uint32_t *)realloc(c->tex_free, c->tex_len * sizeof(uint32_t));
+                if (nf != NULL) { c->tex_free = nf; c->tex_free_cap = c->tex_len; }
+            }
+            c->tex_free_len = 0u;
+            for (size_t i = 0u; i < c->tex_len && i < c->tex_free_cap; i++) c->tex_free[c->tex_free_len++] = (uint32_t)i;
+        } else {
+            free(c->tex); c->tex = NULL; c->tex_len = 0u; c->tex_cap = 0u;
+        }
     }
-    free(c->tex_free);
+    if (!keep_slot_arrays) { free(c->tex_free); c->tex_free = NULL; c->tex_free_len = 0u; c->tex_free_cap = 0u; }
     if (c->meshes != NULL) {
         for (size_t i = 0u; i < c->mesh_len; i++) {
-            if (c->meshes[i].sb != NULL) ID3D11Buffer_Release(c->meshes[i].sb);
-            if (c->meshes[i].tb != NULL) ID3D11Buffer_Release(c->meshes[i].tb);
-            if (c->meshes[i].ib != NULL) ID3D11Buffer_Release(c->meshes[i].ib);
-            if (c->meshes[i].vb != NULL) ID3D11Buffer_Release(c->meshes[i].vb);
+            if (c->meshes[i].sb != NULL) { ID3D11Buffer_Release(c->meshes[i].sb); c->meshes[i].sb = NULL; }
+            if (c->meshes[i].tb != NULL) { ID3D11Buffer_Release(c->meshes[i].tb); c->meshes[i].tb = NULL; }
+            if (c->meshes[i].ib != NULL) { ID3D11Buffer_Release(c->meshes[i].ib); c->meshes[i].ib = NULL; }
+            if (c->meshes[i].vb != NULL) { ID3D11Buffer_Release(c->meshes[i].vb); c->meshes[i].vb = NULL; }
+            if (keep_slot_arrays) {
+                c->meshes[i].alive = 0u;
+                c->meshes[i].gen = (c->meshes[i].gen == 0xFFFFFFFFu) ? 1u : c->meshes[i].gen + 1u;
+            }
         }
-        free(c->meshes);
+        if (keep_slot_arrays) {
+            if (c->mesh_len > c->mesh_free_cap) {
+                uint32_t *nf = (uint32_t *)realloc(c->mesh_free, c->mesh_len * sizeof(uint32_t));
+                if (nf != NULL) { c->mesh_free = nf; c->mesh_free_cap = c->mesh_len; }
+            }
+            c->mesh_free_len = 0u;
+            for (size_t i = 0u; i < c->mesh_len && i < c->mesh_free_cap; i++) c->mesh_free[c->mesh_free_len++] = (uint32_t)i;
+        } else {
+            free(c->meshes); c->meshes = NULL; c->mesh_len = 0u; c->mesh_cap = 0u;
+        }
     }
-    free(c->mesh_free);
-    if (c->shadow_srv != NULL) ID3D11ShaderResourceView_Release(c->shadow_srv);
-    if (c->shadow_dsv != NULL) ID3D11DepthStencilView_Release(c->shadow_dsv);
-    if (c->shadow_tex != NULL) ID3D11Texture2D_Release(c->shadow_tex);
-    if (c->dummy_shadow_srv != NULL) ID3D11ShaderResourceView_Release(c->dummy_shadow_srv);
-    if (c->dummy_shadow_tex != NULL) ID3D11Texture2D_Release(c->dummy_shadow_tex);
-    if (c->white_srv != NULL) ID3D11ShaderResourceView_Release(c->white_srv);
-    if (c->white_tex != NULL) ID3D11Texture2D_Release(c->white_tex);
-    if (c->screen_grab_srv != NULL) ID3D11ShaderResourceView_Release(c->screen_grab_srv);
-    if (c->screen_grab_tex != NULL) ID3D11Texture2D_Release(c->screen_grab_tex);
-    if (c->shadow_sampler != NULL) ID3D11SamplerState_Release(c->shadow_sampler);
-    if (c->env_sampler != NULL) ID3D11SamplerState_Release(c->env_sampler);
+    if (!keep_slot_arrays) { free(c->mesh_free); c->mesh_free = NULL; c->mesh_free_len = 0u; c->mesh_free_cap = 0u; }
+    if (c->shadow_srv != NULL) { ID3D11ShaderResourceView_Release(c->shadow_srv); c->shadow_srv = NULL; }
+    if (c->shadow_dsv != NULL) { ID3D11DepthStencilView_Release(c->shadow_dsv); c->shadow_dsv = NULL; }
+    if (c->shadow_tex != NULL) { ID3D11Texture2D_Release(c->shadow_tex); c->shadow_tex = NULL; }
+    if (c->dummy_shadow_srv != NULL) { ID3D11ShaderResourceView_Release(c->dummy_shadow_srv); c->dummy_shadow_srv = NULL; }
+    if (c->dummy_shadow_tex != NULL) { ID3D11Texture2D_Release(c->dummy_shadow_tex); c->dummy_shadow_tex = NULL; }
+    if (c->white_srv != NULL) { ID3D11ShaderResourceView_Release(c->white_srv); c->white_srv = NULL; }
+    if (c->white_tex != NULL) { ID3D11Texture2D_Release(c->white_tex); c->white_tex = NULL; }
+    if (c->screen_grab_srv != NULL) { ID3D11ShaderResourceView_Release(c->screen_grab_srv); c->screen_grab_srv = NULL; }
+    if (c->screen_grab_tex != NULL) { ID3D11Texture2D_Release(c->screen_grab_tex); c->screen_grab_tex = NULL; }
+    if (c->shadow_sampler != NULL) { ID3D11SamplerState_Release(c->shadow_sampler); c->shadow_sampler = NULL; }
+    if (c->env_sampler != NULL) { ID3D11SamplerState_Release(c->env_sampler); c->env_sampler = NULL; }
     for (int i = 0; i < 30; i++) {
-        if (c->samplers[i] != NULL) ID3D11SamplerState_Release(c->samplers[i]);
+        if (c->samplers[i] != NULL) { ID3D11SamplerState_Release(c->samplers[i]); c->samplers[i] = NULL; }
     }
     for (int i = 0; i < 8; i++) {
-        if (c->blend[i] != NULL) ID3D11BlendState_Release(c->blend[i]);
+        if (c->blend[i] != NULL) { ID3D11BlendState_Release(c->blend[i]); c->blend[i] = NULL; }
     }
-    if (c->ds_depth_res != NULL) ID3D11DepthStencilState_Release(c->ds_depth_res);
-    if (c->ds_sky != NULL) ID3D11DepthStencilState_Release(c->ds_sky);
-    if (c->ds3d != NULL) ID3D11DepthStencilState_Release(c->ds3d);
+    if (c->ds_depth_res != NULL) { ID3D11DepthStencilState_Release(c->ds_depth_res); c->ds_depth_res = NULL; }
+    if (c->ds_sky != NULL) { ID3D11DepthStencilState_Release(c->ds_sky); c->ds_sky = NULL; }
+    if (c->ds3d != NULL) { ID3D11DepthStencilState_Release(c->ds3d); c->ds3d = NULL; }
     for (int dt = 0; dt < 3; dt++) {
         for (int dw = 0; dw < 2; dw++) {
-            if (c->ds3d_states[dt][dw] != NULL) ID3D11DepthStencilState_Release(c->ds3d_states[dt][dw]);
+            if (c->ds3d_states[dt][dw] != NULL) { ID3D11DepthStencilState_Release(c->ds3d_states[dt][dw]); c->ds3d_states[dt][dw] = NULL; }
         }
     }
     for (int sm = 0; sm < 5; sm++) {
-        if (c->ds2d_stencil[sm] != NULL) ID3D11DepthStencilState_Release(c->ds2d_stencil[sm]);
+        if (c->ds2d_stencil[sm] != NULL) { ID3D11DepthStencilState_Release(c->ds2d_stencil[sm]); c->ds2d_stencil[sm] = NULL; }
     }
-    if (c->ds2d != NULL) ID3D11DepthStencilState_Release(c->ds2d);
+    if (c->ds2d != NULL) { ID3D11DepthStencilState_Release(c->ds2d); c->ds2d = NULL; }
     for (int cm = 0; cm < 3; cm++) {
-        if (c->rs3d[cm] != NULL) ID3D11RasterizerState_Release(c->rs3d[cm]);
+        if (c->rs3d[cm] != NULL) { ID3D11RasterizerState_Release(c->rs3d[cm]); c->rs3d[cm] = NULL; }
     }
-    if (c->rs != NULL) ID3D11RasterizerState_Release(c->rs);
+    if (c->rs != NULL) { ID3D11RasterizerState_Release(c->rs); c->rs = NULL; }
     if (c->shaders != NULL) {
         for (size_t i = 0u; i < c->sh_len; i++) {
-            if (c->shaders[i].ps != NULL) ID3D11PixelShader_Release(c->shaders[i].ps);
-            if (c->shaders[i].vs_quad != NULL) ID3D11VertexShader_Release(c->shaders[i].vs_quad);
-            if (c->shaders[i].vs != NULL) ID3D11VertexShader_Release(c->shaders[i].vs);
+            if (c->shaders[i].ps != NULL) { ID3D11PixelShader_Release(c->shaders[i].ps); c->shaders[i].ps = NULL; }
+            if (c->shaders[i].vs_quad != NULL) { ID3D11VertexShader_Release(c->shaders[i].vs_quad); c->shaders[i].vs_quad = NULL; }
+            if (c->shaders[i].vs != NULL) { ID3D11VertexShader_Release(c->shaders[i].vs); c->shaders[i].vs = NULL; }
+            if (keep_slot_arrays) {
+                c->shaders[i].alive = 0u;
+                c->shaders[i].gen = (c->shaders[i].gen == 0xFFFFFFFFu) ? 1u : c->shaders[i].gen + 1u;
+            }
         }
-        free(c->shaders);
+        if (keep_slot_arrays) {
+            if (c->sh_len > c->sh_free_cap) {
+                uint32_t *nf = (uint32_t *)realloc(c->sh_free, c->sh_len * sizeof(uint32_t));
+                if (nf != NULL) { c->sh_free = nf; c->sh_free_cap = c->sh_len; }
+            }
+            c->sh_free_len = 0u;
+            for (size_t i = 0u; i < c->sh_len && i < c->sh_free_cap; i++) c->sh_free[c->sh_free_len++] = (uint32_t)i;
+        } else {
+            free(c->shaders); c->shaders = NULL; c->sh_len = 0u; c->sh_cap = 0u;
+        }
     }
-    free(c->sh_free);
-    if (c->vb_sh_quad != NULL) ID3D11Buffer_Release(c->vb_sh_quad);
-    if (c->il_sh_quad != NULL) ID3D11InputLayout_Release(c->il_sh_quad);
-    if (c->cb_sh_params != NULL) ID3D11Buffer_Release(c->cb_sh_params);
-    if (c->cb_sh_frame != NULL) ID3D11Buffer_Release(c->cb_sh_frame);
-    if (c->cb_sky != NULL) ID3D11Buffer_Release(c->cb_sky);
+    if (!keep_slot_arrays) { free(c->sh_free); c->sh_free = NULL; c->sh_free_len = 0u; c->sh_free_cap = 0u; }
+    if (c->vb_sh_quad != NULL) { ID3D11Buffer_Release(c->vb_sh_quad); c->vb_sh_quad = NULL; }
+    if (c->il_sh_quad != NULL) { ID3D11InputLayout_Release(c->il_sh_quad); c->il_sh_quad = NULL; }
+    if (c->cb_sh_params != NULL) { ID3D11Buffer_Release(c->cb_sh_params); c->cb_sh_params = NULL; }
+    if (c->cb_sh_frame != NULL) { ID3D11Buffer_Release(c->cb_sh_frame); c->cb_sh_frame = NULL; }
+    if (c->cb_sky != NULL) { ID3D11Buffer_Release(c->cb_sky); c->cb_sky = NULL; }
     if (c->shaders_3d != NULL) {
         for (size_t i = 0u; i < c->sh3d_len; i++) {
-            if (c->shaders_3d[i].il_skin_tang != NULL) ID3D11InputLayout_Release(c->shaders_3d[i].il_skin_tang);
-            if (c->shaders_3d[i].il_tang != NULL) ID3D11InputLayout_Release(c->shaders_3d[i].il_tang);
-            if (c->shaders_3d[i].ps != NULL) ID3D11PixelShader_Release(c->shaders_3d[i].ps);
-            if (c->shaders_3d[i].vs_shadow_skin_inst != NULL) ID3D11VertexShader_Release(c->shaders_3d[i].vs_shadow_skin_inst);
-            if (c->shaders_3d[i].vs_shadow_inst != NULL) ID3D11VertexShader_Release(c->shaders_3d[i].vs_shadow_inst);
-            if (c->shaders_3d[i].vs_shadow != NULL) ID3D11VertexShader_Release(c->shaders_3d[i].vs_shadow);
-            if (c->shaders_3d[i].vs_skin_inst != NULL) ID3D11VertexShader_Release(c->shaders_3d[i].vs_skin_inst);
-            if (c->shaders_3d[i].vs_inst != NULL) ID3D11VertexShader_Release(c->shaders_3d[i].vs_inst);
-            if (c->shaders_3d[i].vs != NULL) ID3D11VertexShader_Release(c->shaders_3d[i].vs);
+            if (c->shaders_3d[i].il_skin_tang != NULL) { ID3D11InputLayout_Release(c->shaders_3d[i].il_skin_tang); c->shaders_3d[i].il_skin_tang = NULL; }
+            if (c->shaders_3d[i].il_tang != NULL) { ID3D11InputLayout_Release(c->shaders_3d[i].il_tang); c->shaders_3d[i].il_tang = NULL; }
+            if (c->shaders_3d[i].ps != NULL) { ID3D11PixelShader_Release(c->shaders_3d[i].ps); c->shaders_3d[i].ps = NULL; }
+            if (c->shaders_3d[i].vs_shadow_skin_inst != NULL) { ID3D11VertexShader_Release(c->shaders_3d[i].vs_shadow_skin_inst); c->shaders_3d[i].vs_shadow_skin_inst = NULL; }
+            if (c->shaders_3d[i].vs_shadow_inst != NULL) { ID3D11VertexShader_Release(c->shaders_3d[i].vs_shadow_inst); c->shaders_3d[i].vs_shadow_inst = NULL; }
+            if (c->shaders_3d[i].vs_shadow != NULL) { ID3D11VertexShader_Release(c->shaders_3d[i].vs_shadow); c->shaders_3d[i].vs_shadow = NULL; }
+            if (c->shaders_3d[i].vs_skin_inst != NULL) { ID3D11VertexShader_Release(c->shaders_3d[i].vs_skin_inst); c->shaders_3d[i].vs_skin_inst = NULL; }
+            if (c->shaders_3d[i].vs_inst != NULL) { ID3D11VertexShader_Release(c->shaders_3d[i].vs_inst); c->shaders_3d[i].vs_inst = NULL; }
+            if (c->shaders_3d[i].vs != NULL) { ID3D11VertexShader_Release(c->shaders_3d[i].vs); c->shaders_3d[i].vs = NULL; }
+            if (keep_slot_arrays) {
+                c->shaders_3d[i].alive = 0u;
+                c->shaders_3d[i].gen = (c->shaders_3d[i].gen == 0xFFFFFFFFu) ? 1u : c->shaders_3d[i].gen + 1u;
+            }
         }
-        free(c->shaders_3d);
+        if (keep_slot_arrays) {
+            if (c->sh3d_len > c->sh3d_free_cap) {
+                uint32_t *nf = (uint32_t *)realloc(c->sh3d_free, c->sh3d_len * sizeof(uint32_t));
+                if (nf != NULL) { c->sh3d_free = nf; c->sh3d_free_cap = c->sh3d_len; }
+            }
+            c->sh3d_free_len = 0u;
+            for (size_t i = 0u; i < c->sh3d_len && i < c->sh3d_free_cap; i++) c->sh3d_free[c->sh3d_free_len++] = (uint32_t)i;
+        } else {
+            free(c->shaders_3d); c->shaders_3d = NULL; c->sh3d_len = 0u; c->sh3d_cap = 0u;
+        }
     }
-    free(c->sh3d_free);
-    if (c->cb_c3d_params != NULL) ID3D11Buffer_Release(c->cb_c3d_params);
-    if (c->cb_c3d_scene != NULL) ID3D11Buffer_Release(c->cb_c3d_scene);
-    if (c->cb_bones != NULL) ID3D11Buffer_Release(c->cb_bones);
-    if (c->cb_ext3d != NULL) ID3D11Buffer_Release(c->cb_ext3d);
-    if (c->cb_env != NULL) ID3D11Buffer_Release(c->cb_env);
-    if (c->cb3d != NULL) ID3D11Buffer_Release(c->cb3d);
-    if (c->cb2d != NULL) ID3D11Buffer_Release(c->cb2d);
-    if (c->ps_depth_res != NULL) ID3D11PixelShader_Release(c->ps_depth_res);
-    if (c->ps_sky != NULL) ID3D11PixelShader_Release(c->ps_sky);
-    if (c->ps3d != NULL) ID3D11PixelShader_Release(c->ps3d);
-    if (c->ps != NULL) ID3D11PixelShader_Release(c->ps);
-    if (c->il3d_skin != NULL) ID3D11InputLayout_Release(c->il3d_skin);
-    if (c->il3d != NULL) ID3D11InputLayout_Release(c->il3d);
-    if (c->vs_sky != NULL) ID3D11VertexShader_Release(c->vs_sky);
-    if (c->vs_shadow_skin_inst != NULL) ID3D11VertexShader_Release(c->vs_shadow_skin_inst);
-    if (c->vs_shadow_inst != NULL) ID3D11VertexShader_Release(c->vs_shadow_inst);
-    if (c->vs_shadow != NULL) ID3D11VertexShader_Release(c->vs_shadow);
-    if (c->vs3d_skin_inst != NULL) ID3D11VertexShader_Release(c->vs3d_skin_inst);
-    if (c->vs3d_inst != NULL) ID3D11VertexShader_Release(c->vs3d_inst);
-    if (c->vs3d != NULL) ID3D11VertexShader_Release(c->vs3d);
-    if (c->il2d != NULL) ID3D11InputLayout_Release(c->il2d);
-    if (c->vs2d != NULL) ID3D11VertexShader_Release(c->vs2d);
+    if (!keep_slot_arrays) { free(c->sh3d_free); c->sh3d_free = NULL; c->sh3d_free_len = 0u; c->sh3d_free_cap = 0u; }
+    if (c->cb_c3d_params != NULL) { ID3D11Buffer_Release(c->cb_c3d_params); c->cb_c3d_params = NULL; }
+    if (c->cb_c3d_scene != NULL) { ID3D11Buffer_Release(c->cb_c3d_scene); c->cb_c3d_scene = NULL; }
+    if (c->cb_bones != NULL) { ID3D11Buffer_Release(c->cb_bones); c->cb_bones = NULL; }
+    if (c->cb_ext3d != NULL) { ID3D11Buffer_Release(c->cb_ext3d); c->cb_ext3d = NULL; }
+    if (c->cb_env != NULL) { ID3D11Buffer_Release(c->cb_env); c->cb_env = NULL; }
+    if (c->cb3d != NULL) { ID3D11Buffer_Release(c->cb3d); c->cb3d = NULL; }
+    if (c->cb2d != NULL) { ID3D11Buffer_Release(c->cb2d); c->cb2d = NULL; }
+    if (c->ps_depth_res != NULL) { ID3D11PixelShader_Release(c->ps_depth_res); c->ps_depth_res = NULL; }
+    if (c->ps_sky != NULL) { ID3D11PixelShader_Release(c->ps_sky); c->ps_sky = NULL; }
+    if (c->ps3d != NULL) { ID3D11PixelShader_Release(c->ps3d); c->ps3d = NULL; }
+    if (c->ps != NULL) { ID3D11PixelShader_Release(c->ps); c->ps = NULL; }
+    if (c->il3d_skin != NULL) { ID3D11InputLayout_Release(c->il3d_skin); c->il3d_skin = NULL; }
+    if (c->il3d != NULL) { ID3D11InputLayout_Release(c->il3d); c->il3d = NULL; }
+    if (c->vs_sky != NULL) { ID3D11VertexShader_Release(c->vs_sky); c->vs_sky = NULL; }
+    if (c->vs_shadow_skin_inst != NULL) { ID3D11VertexShader_Release(c->vs_shadow_skin_inst); c->vs_shadow_skin_inst = NULL; }
+    if (c->vs_shadow_inst != NULL) { ID3D11VertexShader_Release(c->vs_shadow_inst); c->vs_shadow_inst = NULL; }
+    if (c->vs_shadow != NULL) { ID3D11VertexShader_Release(c->vs_shadow); c->vs_shadow = NULL; }
+    if (c->vs3d_skin_inst != NULL) { ID3D11VertexShader_Release(c->vs3d_skin_inst); c->vs3d_skin_inst = NULL; }
+    if (c->vs3d_inst != NULL) { ID3D11VertexShader_Release(c->vs3d_inst); c->vs3d_inst = NULL; }
+    if (c->vs3d != NULL) { ID3D11VertexShader_Release(c->vs3d); c->vs3d = NULL; }
+    if (c->il2d != NULL) { ID3D11InputLayout_Release(c->il2d); c->il2d = NULL; }
+    if (c->vs2d != NULL) { ID3D11VertexShader_Release(c->vs2d); c->vs2d = NULL; }
+    if (c->dyn_inst_srv != NULL) { ID3D11ShaderResourceView_Release(c->dyn_inst_srv); c->dyn_inst_srv = NULL; }
+    if (c->dyn_inst != NULL) { ID3D11Buffer_Release(c->dyn_inst); c->dyn_inst = NULL; }
+    if (c->dyn_ib != NULL) { ID3D11Buffer_Release(c->dyn_ib); c->dyn_ib = NULL; }
+    if (c->dyn_vb != NULL) { ID3D11Buffer_Release(c->dyn_vb); c->dyn_vb = NULL; }
+    if (c->ring_vb2d != NULL) { ID3D11Buffer_Release(c->ring_vb2d); c->ring_vb2d = NULL; }
+    if (c->ring_ib2d != NULL) { ID3D11Buffer_Release(c->ring_ib2d); c->ring_ib2d = NULL; }
+    if (c->dyn_tb != NULL) { ID3D11Buffer_Release(c->dyn_tb); c->dyn_tb = NULL; }
+    if (c->fb_tb != NULL) { ID3D11Buffer_Release(c->fb_tb); c->fb_tb = NULL; }
+    if (c->staging_tex != NULL) { ID3D11Texture2D_Release(c->staging_tex); c->staging_tex = NULL; }
+    win_release_targets(c);
+    if (c->swap != NULL) { IDXGISwapChain_Release(c->swap); c->swap = NULL; }
+    if (c->ic != NULL) { ID3D11DeviceContext_Release(c->ic); c->ic = NULL; }
+    if (c->dev != NULL) { ID3D11Device_Release(c->dev); c->dev = NULL; }
+    c->rt_depth = 0;
+    c->env_map_slot = 0u;
+    c->env_map_gen = 0u;
+    c->shadow_active = 0;
+    c->shadow_size = 0u;
+    c->staged_2d_vlen = 0u;
+    c->staged_2d_ilen = 0u;
+    c->staged_2d_clen = 0u;
+    c->d3d_ready = 0;
+    c->is_warp = 0;
+}
+
+int32_t fletch_win_try_recover_device(uint64_t handle) {
+    if (handle == 0u) return 0;
+    FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
+    if (c->width == 0u || c->height == 0u) return 0;
+    win_release_d3d_all(c, 1);
+    if (!win_init_d3d(c, c->hwnd, c->width, c->height)) {
+        win_release_d3d_all(c, 1);
+        return 0;
+    }
+    return c->d3d_ready ? 1 : 0;
+}
+
+void fletch_win_destroy(uint64_t handle) {
+    if (handle == 0u) return;
+    FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
+    win_release_d3d_all(c, 0);
     if (c->hwnd != NULL) {
         if (c->cursor_locked) { ClipCursor(NULL); }
         c->cursor_locked = 0;
@@ -2716,21 +2846,19 @@ void fletch_win_destroy(uint64_t handle) {
         if (c->cursor_hidden) { ShowCursor(TRUE); c->cursor_hidden = 0; }
         (void)InterlockedCompareExchangePointer((PVOID volatile *)&g_win_main_hwnd, NULL, (PVOID)c->hwnd);
         (void)SetWindowLongPtrW(c->hwnd, GWLP_USERDATA, 0);
-        c->d3d_ready = 0;
+        if (c->raw_input_registered) {
+            c->raw_input_registered = 0;
+            c->raw_abs_valid = 0;
+            AcquireSRWLockExclusive(&g_win_raw_mouse_lock);
+            win_raw_mouse_unregister_locked(c->hwnd);
+            ReleaseSRWLockExclusive(&g_win_raw_mouse_lock);
+        }
         DestroyWindow(c->hwnd);
         c->hwnd = NULL;
     }
-    if (c->dyn_inst_srv != NULL) { ID3D11ShaderResourceView_Release(c->dyn_inst_srv); c->dyn_inst_srv = NULL; }
-    if (c->dyn_inst != NULL) { ID3D11Buffer_Release(c->dyn_inst); c->dyn_inst = NULL; }
-    if (c->dyn_ib != NULL) { ID3D11Buffer_Release(c->dyn_ib); c->dyn_ib = NULL; }
-    if (c->dyn_vb != NULL) { ID3D11Buffer_Release(c->dyn_vb); c->dyn_vb = NULL; }
-    if (c->ring_vb2d != NULL) { ID3D11Buffer_Release(c->ring_vb2d); c->ring_vb2d = NULL; }
-    if (c->ring_ib2d != NULL) { ID3D11Buffer_Release(c->ring_ib2d); c->ring_ib2d = NULL; }
     free(c->staged_2d_verts); c->staged_2d_verts = NULL; c->staged_2d_vlen = 0u; c->staged_2d_vcap = 0u;
     free(c->staged_2d_indices); c->staged_2d_indices = NULL; c->staged_2d_ilen = 0u; c->staged_2d_icap = 0u;
     free(c->staged_2d_cmds); c->staged_2d_cmds = NULL; c->staged_2d_clen = 0u; c->staged_2d_ccap = 0u;
-    if (c->dyn_tb != NULL) { ID3D11Buffer_Release(c->dyn_tb); c->dyn_tb = NULL; }
-    if (c->fb_tb != NULL) { ID3D11Buffer_Release(c->fb_tb); c->fb_tb = NULL; }
     free(c->pending_tangs);
     c->pending_tangs = NULL;
     c->pending_tang_count = 0u;
@@ -2743,29 +2871,8 @@ void fletch_win_destroy(uint64_t handle) {
             c->rumble_end_ms[ri] = 0u;
         }
     }
-    if (c->staging_tex != NULL) { ID3D11Texture2D_Release(c->staging_tex); c->staging_tex = NULL; }
-    if (c->raw_input_registered) {
-        c->raw_input_registered = 0;
-        c->raw_abs_valid = 0;
-        AcquireSRWLockExclusive(&g_win_raw_mouse_lock);
-        g_win_raw_mouse_refs -= 1;
-        if (g_win_raw_mouse_refs <= 0) {
-            g_win_raw_mouse_refs = 0;
-            RAWINPUTDEVICE rid;
-            rid.usUsagePage = 0x01u;
-            rid.usUsage = 0x02u;
-            rid.dwFlags = RIDEV_REMOVE;
-            rid.hwndTarget = NULL;
-            (void)RegisterRawInputDevices(&rid, 1u, sizeof(rid));
-        }
-        ReleaseSRWLockExclusive(&g_win_raw_mouse_lock);
-    }
     if (c->cursor_grab != NULL) { DestroyCursor(c->cursor_grab); c->cursor_grab = NULL; }
     if (c->cursor_grabbing != NULL) { DestroyCursor(c->cursor_grabbing); c->cursor_grabbing = NULL; }
-    win_release_targets(c);
-    if (c->swap != NULL) { IDXGISwapChain_Release(c->swap); c->swap = NULL; }
-    if (c->ic != NULL) { ID3D11DeviceContext_Release(c->ic); c->ic = NULL; }
-    if (c->dev != NULL) { ID3D11Device_Release(c->dev); c->dev = NULL; }
     free(c);
 }
 
@@ -2790,13 +2897,12 @@ uint32_t fletch_win_poll_events(uint64_t handle, FletchWinEvent *out_events, siz
     FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
     if (c->hwnd != NULL) {
         MSG msg;
-        while (PeekMessageW(&msg, NULL, 0u, 0u, PM_REMOVE)) {
-            if (msg.message == WM_QUIT) {
-                win_push_event(c, FLETCH_WIN_EV_CLOSE, 0u, 0.0f, 0.0f);
-                continue;
-            }
+        while (PeekMessageW(&msg, c->hwnd, 0u, 0u, PM_REMOVE)) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+        while (PeekMessageW(&msg, (HWND)-1, WM_QUIT, WM_QUIT, PM_REMOVE)) {
+            win_push_event(c, FLETCH_WIN_EV_CLOSE, 0u, 0.0f, 0.0f);
         }
     }
     uint64_t now_ms = GetTickCount64();
@@ -3669,14 +3775,27 @@ void fletch_win_set_cursor_locked(uint64_t handle, int32_t locked) {
         }
         if (!c->raw_input_registered) {
             AcquireSRWLockExclusive(&g_win_raw_mouse_lock);
-            RAWINPUTDEVICE rid;
-            rid.usUsagePage = 0x01u;
-            rid.usUsage = 0x02u;
-            rid.dwFlags = 0u;
-            rid.hwndTarget = c->hwnd;
-            if (RegisterRawInputDevices(&rid, 1u, sizeof(rid))) {
-                c->raw_input_registered = 1;
-                g_win_raw_mouse_refs += 1;
+            int32_t already = 0;
+            for (int32_t i = 0; i < g_win_raw_mouse_count; i++) {
+                if (g_win_raw_mouse_owners[i] == c->hwnd) { already = 1; break; }
+            }
+            if (already || g_win_raw_mouse_count < 64) {
+                RAWINPUTDEVICE rid;
+                rid.usUsagePage = 0x01u;
+                rid.usUsage = 0x02u;
+                rid.dwFlags = 0u;
+                rid.hwndTarget = c->hwnd;
+                if (RegisterRawInputDevices(&rid, 1u, sizeof(rid))) {
+                    c->raw_input_registered = 1;
+                    if (already) {
+                        int32_t w_i = 0;
+                        for (int32_t i = 0; i < g_win_raw_mouse_count; i++) {
+                            if (g_win_raw_mouse_owners[i] != c->hwnd) g_win_raw_mouse_owners[w_i++] = g_win_raw_mouse_owners[i];
+                        }
+                        g_win_raw_mouse_count = w_i;
+                    }
+                    g_win_raw_mouse_owners[g_win_raw_mouse_count++] = c->hwnd;
+                }
             }
             ReleaseSRWLockExclusive(&g_win_raw_mouse_lock);
         }
@@ -3688,16 +3807,7 @@ void fletch_win_set_cursor_locked(uint64_t handle, int32_t locked) {
         if (c->raw_input_registered) {
             c->raw_input_registered = 0;
             AcquireSRWLockExclusive(&g_win_raw_mouse_lock);
-            g_win_raw_mouse_refs -= 1;
-            if (g_win_raw_mouse_refs <= 0) {
-                g_win_raw_mouse_refs = 0;
-                RAWINPUTDEVICE rid;
-                rid.usUsagePage = 0x01u;
-                rid.usUsage = 0x02u;
-                rid.dwFlags = RIDEV_REMOVE;
-                rid.hwndTarget = NULL;
-                (void)RegisterRawInputDevices(&rid, 1u, sizeof(rid));
-            }
+            win_raw_mouse_unregister_locked(c->hwnd);
             ReleaseSRWLockExclusive(&g_win_raw_mouse_lock);
         }
         ClipCursor(NULL);
@@ -6575,15 +6685,17 @@ int32_t fletch_win_audio_start_pull(uint64_t handle, uint64_t ctx) {
     if (handle == 0u || ctx == 0u || fletch_win_audio_pull_cb == NULL ||
         fletch_win_audio_pull_cb == fletch_win_audio_pull_cb_fallback) return 0;
     FletchWinAudio *a = (FletchWinAudio *)(uintptr_t)handle;
-    if (InterlockedCompareExchange(&a->pull_started, 0, 0) != 0) return 1;
+    LONG prev = InterlockedCompareExchange(&a->pull_started, 1, 0);
+    if (prev == 2) return 1;
+    if (prev != 0) return 0;
     a->pull_ctx = ctx;
-    InterlockedExchange(&a->pull_started, 1);
     a->pull_worker = CreateThread(NULL, 0u, fletch_win_audio_pull_worker, a, 0u, NULL);
     if (a->pull_worker != NULL) {
+        InterlockedExchange(&a->pull_started, 2);
         return 1;
     }
-    InterlockedExchange(&a->pull_started, 0);
     a->pull_ctx = 0u;
+    InterlockedExchange(&a->pull_started, 0);
     return 0;
 }
 
@@ -6894,19 +7006,12 @@ int32_t fletch_win_file_dialog(
         FletchWinSyncDlgJob job = { owner, is_save, title, default_dir, default_name, filter_spec, out_utf8, cap, 0 };
         HANDLE th = CreateThread(NULL, 0u, fletch_win_sync_sta_thread, &job, 0u, NULL);
         if (th == NULL) return 0;
-        int saw_quit = 0;
-        int quit_code = 0;
         for (;;) {
-            DWORD w = MsgWaitForMultipleObjects(1u, &th, FALSE, INFINITE, QS_ALLINPUT);
+            DWORD w = MsgWaitForMultipleObjects(1u, &th, FALSE, INFINITE, QS_PAINT);
             if (w == WAIT_OBJECT_0) break;
             if (w == WAIT_OBJECT_0 + 1u) {
                 MSG msg;
-                while (PeekMessageW(&msg, NULL, 0u, 0u, PM_REMOVE)) {
-                    if (msg.message == WM_QUIT) {
-                        saw_quit = 1;
-                        quit_code = (int)msg.wParam;
-                        continue;
-                    }
+                while (PeekMessageW(&msg, NULL, WM_PAINT, WM_PAINT, PM_REMOVE)) {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
@@ -6916,7 +7021,6 @@ int32_t fletch_win_file_dialog(
             }
         }
         CloseHandle(th);
-        if (saw_quit) PostQuitMessage(quit_code);
         return job.result;
     }
     return 0;
@@ -7010,12 +7114,17 @@ int32_t fletch_win_file_dialog_poll(uint8_t *out_utf8, size_t cap, int32_t *out_
     int32_t st = g_win_dlg_status;
     int32_t wrote = 0;
     if (st == 2) {
-        if (out_utf8 != NULL && g_win_dlg_len > 0 && (size_t)g_win_dlg_len <= cap) {
-            memcpy(out_utf8, g_win_dlg_path, (size_t)g_win_dlg_len);
-            wrote = g_win_dlg_len;
+        if (g_win_dlg_len > 0) {
+            if (out_utf8 != NULL && (size_t)g_win_dlg_len <= cap) {
+                memcpy(out_utf8, g_win_dlg_path, (size_t)g_win_dlg_len);
+                wrote = g_win_dlg_len;
+                g_win_dlg_status = 0;
+                g_win_dlg_len = 0;
+            }
+        } else {
+            g_win_dlg_status = 0;
+            g_win_dlg_len = 0;
         }
-        g_win_dlg_status = 0;
-        g_win_dlg_len = 0;
     } else if (st == 3) {
         g_win_dlg_status = 0;
         g_win_dlg_len = 0;

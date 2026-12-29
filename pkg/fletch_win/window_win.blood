@@ -100,6 +100,28 @@ pub fn WinContext.new_window(title: str, width: u32, height: u32) -> WinContext 
     build_win_context(handle, false, width, height)
 }
 
+/// Releases all D3D11 resources and attempts to rebuild the device and swapchain after device loss.
+/// On success, previous GPU handles become stale (generations bumped) and must be recreated.
+pub fn WinContext.try_recover_device(mut ctx: WinContext) -> bool needs { WinSys } {
+    if ctx.handle == 0u64 { return false }
+    let ok = WinSys.try_recover_device(ctx.handle) != 0
+    ctx.d3d_active = ok
+    if ok {
+        ctx.target_stack.clear()
+        ctx.shaders = fletch_2d.ShaderSlotMap.new()
+        ctx.shaders_3d = fletch_3d.Shader3DSlotMap.new()
+        ctx.active_shader_3d = fletch_core.Shader3DId.NONE
+        ctx.postfx_cache = [fletch_core.ShaderId.NONE; 16]
+        ctx.shadow_active = false
+        ctx.shadow_failed = false
+        ctx.frame_failed = false
+        if ctx.offscreen {
+            ctx.frame_failed = WinSys.begin_frame(ctx.handle, ctx.clear_color.r, ctx.clear_color.g, ctx.clear_color.b, ctx.clear_color.a) == 0
+        }
+    }
+    ok
+}
+
 /// Releases native handles and resources owned by this instance.
 pub fn WinContext.destroy(move ctx: WinContext) needs { WinSys } {
     if ctx.handle != 0u64 {
@@ -1462,12 +1484,14 @@ pub service fletch_win.OffscreenControl {
     fn present()
     fn d3d_is_active() -> bool
     fn d3d_is_warp() -> bool
+    fn try_recover_device() -> bool
     fn last_frame_failed() -> bool
 }
 
 /// Control service exposing active Direct3D 11 backend diagnostics on windowed layers.
 pub service fletch_win.WindowControl {
     fn d3d_is_active() -> bool
+    fn try_recover_device() -> bool
 }
 
 priv fn new_win_offscreen_state(width: u32, height: u32) -> Shared<Mutex<WinContext>> needs { WinSys } {
@@ -1777,6 +1801,7 @@ pub layer fletch_win.Offscreen(width: u32, height: u32): fletch_2d.Draw, fletch_
     }
     fn present() { Shared.with_mutex(state) { mut ctx => ctx.present_frame_impl() } }
     fn d3d_is_active() -> bool { Shared.with_mutex(state) { ctx => is_d3d_live(ctx) } }
+    fn try_recover_device() -> bool { Shared.with_mutex(state) { mut ctx => ctx.try_recover_device() } }
     fn d3d_is_warp() -> bool {
         Shared.with_mutex(state) { ctx =>
             ctx.handle != 0u64 && WinSys.d3d_is_warp(ctx.handle) != 0
@@ -2034,6 +2059,7 @@ pub layer fletch_win.Window(title: str, width: u32, height: u32): fletch_2d.Draw
     }
     fn take_screenshot_image() -> image.Image { Shared.with_mutex(state) { mut ctx => ctx.snapshot_image() } }
     fn d3d_is_active() -> bool { Shared.with_mutex(state) { ctx => is_d3d_live(ctx) } }
+    fn try_recover_device() -> bool { Shared.with_mutex(state) { mut ctx => ctx.try_recover_device() } }
 }
 
 /// Polls pending Win32 window and input events through `fletch_core.WindowControl`.

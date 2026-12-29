@@ -477,6 +477,13 @@ static size_t fletch_ios_utf8_trunc_len(const char *s, size_t totalLen, size_t m
     }
     return self;
 }
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if (self.window != nil) {
+        [self setNeedsLayout];
+        [self layoutIfNeeded];
+    }
+}
 - (void)willMoveToWindow:(UIWindow *)newWindow {
     [super willMoveToWindow:newWindow];
     if (newWindow == nil) {
@@ -840,6 +847,14 @@ uint64_t fletch_ios_window_create(const char *title, uint32_t w, uint32_t h) {
     @autoreleasepool {
         FletchIosCtx *ctx = [[FletchIosCtx alloc] init];
         if (!init_metal_common(ctx, MTLPixelFormatBGRA8Unorm)) return 0u;
+        CGFloat scale = 1.0;
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if ([scene isKindOfClass:[UIWindowScene class]]) {
+                UIWindowScene *ws = (UIWindowScene *)scene;
+                CGFloat sc = ws.screen.scale;
+                if (sc >= 1.0) { scale = sc; break; }
+            }
+        }
         CGRect rect = CGRectMake(0.0, 0.0, (CGFloat)w, (CGFloat)h);
         FletchMetalView *view = [[FletchMetalView alloc] initWithFrame:rect];
         view->ctx = ctx;
@@ -847,18 +862,30 @@ uint64_t fletch_ios_window_create(const char *title, uint32_t w, uint32_t h) {
         layer.device = ctx->device;
         layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
         layer.framebufferOnly = NO;
-        layer.contentsScale = 1.0;
-        layer.drawableSize = CGSizeMake((CGFloat)w, (CGFloat)h);
+        layer.contentsScale = scale;
+        layer.drawableSize = CGSizeMake(floor((CGFloat)w * scale + 0.5), floor((CGFloat)h * scale + 0.5));
         ctx->offscreen = NO;
         ctx->metalView = view;
         ctx->metalLayer = layer;
         ctx->width = w;
         ctx->height = h;
-        ctx->scale = 1.0f;
+        ctx->scale = (float)scale;
         return (uint64_t)(uintptr_t)CFBridgingRetain(ctx);
     }
 }
+void *fletch_ios_window_view(uint64_t handle) {
+    if (handle == 0u) return NULL;
+    FletchIosCtx *ctx = (__bridge FletchIosCtx *)(void *)(uintptr_t)handle;
+    return (__bridge void *)ctx->metalView;
+}
+void *fletch_ios_window_layer(uint64_t handle) {
+    if (handle == 0u) return NULL;
+    FletchIosCtx *ctx = (__bridge FletchIosCtx *)(void *)(uintptr_t)handle;
+    return (__bridge void *)ctx->metalLayer;
+}
 #else
+void *fletch_ios_window_view(uint64_t handle) { (void)handle; return NULL; }
+void *fletch_ios_window_layer(uint64_t handle) { (void)handle; return NULL; }
 uint64_t fletch_ios_window_create(const char *title, uint32_t w, uint32_t h) {
     if (w == 0u || h == 0u) {
         return 0u;
