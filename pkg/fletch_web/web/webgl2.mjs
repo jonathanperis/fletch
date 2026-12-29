@@ -246,7 +246,10 @@ layout(location=8) in vec4 a_tint;
 void main() {
   mat4 modm = mat4(a_mx, a_my, a_mz, a_mw);
   vec3 wpos = (modm * vec4(a_pos, 1.0)).xyz;
-  vec3 wn = (modm * vec4(a_nrm, 0.0)).xyz;
+  vec3 c0 = a_mx.xyz; vec3 c1 = a_my.xyz; vec3 c2 = a_mz.xyz;
+  vec3 cof0 = cross(c1, c2); vec3 cof1 = cross(c2, c0); vec3 cof2 = cross(c0, c1);
+  vec3 wn = cof0 * a_nrm.x + cof1 * a_nrm.y + cof2 * a_nrm.z;
+  if (dot(c0, cof0) < 0.0) wn = -wn;
   shadeVert(wpos, wn, a_uv, a_col * a_tint);
 }`;
 
@@ -290,7 +293,10 @@ void main() {
   }
   mat4 modm = mat4(a_mx, a_my, a_mz, a_mw);
   vec3 wpos = (modm * vec4(lp, 1.0)).xyz;
-  vec3 wn = (modm * vec4(ln, 0.0)).xyz;
+  vec3 mc0 = a_mx.xyz; vec3 mc1 = a_my.xyz; vec3 mc2 = a_mz.xyz;
+  vec3 mcof0 = cross(mc1, mc2); vec3 mcof1 = cross(mc2, mc0); vec3 mcof2 = cross(mc0, mc1);
+  vec3 wn = mcof0 * ln.x + mcof1 * ln.y + mcof2 * ln.z;
+  if (dot(mc0, mcof0) < 0.0) wn = -wn;
   shadeVert(wpos, wn, a_uv, a_col * a_tint);
 }`;
 
@@ -1714,7 +1720,8 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
             const progShInst = compileGlProgram(gl, vsi, GLSL_M15_FS_SHADOW);
             let progSkinInst = null;
             let progShSkinInst = null;
-            if (vsi.includes("FLETCH_SKINNED")) {
+            const hasSkin = (d.flags & 4) !== 0;
+            if (hasSkin) {
               const vsiSkin = spliceGlslSkinned(vsi);
               progSkinInst = compileGlProgram(gl, vsiSkin, fs);
               progShSkinInst = compileGlProgram(gl, vsiSkin, GLSL_M15_FS_SHADOW);
@@ -1724,7 +1731,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
             c3dProgCache.set(skey, {
               prog, progInst, progSh, progShInst,
               progSkinInst, progShSkinInst,
-              usesTangent: vs.includes("layout(location=9)"),
+              usesTangent: (d.flags & 2) !== 0,
               loc: getC3dLocs(prog), locI: getC3dLocs(progInst),
               locSh: getC3dLocs(progSh), locShI: getC3dLocs(progShInst),
               locSkinI: progSkinInst ? getC3dLocs(progSkinInst) : null,
@@ -2948,10 +2955,21 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
       return renderPreparedGl(e, s);
     },
     dispose() {
+      const skipGlDelete = lost || gl.isContextLost();
       disposed = true;
       lost = true;
       canvas.removeEventListener("webglcontextlost", onContextLost);
       canvas.removeEventListener("webglcontextrestored", onContextRestored);
+      if (skipGlDelete) {
+        meshCache.clear();
+        texCache.clear();
+        rtCache.clear();
+        c3dProgCache.clear();
+        c2dProgCache.clear();
+        glAnisoSamplers.clear();
+        screenGrabGl = null;
+        return;
+      }
       for (const m of meshCache.values()) {
         gl.deleteVertexArray(m.vao3);
         gl.deleteVertexArray(m.vao3Inst);

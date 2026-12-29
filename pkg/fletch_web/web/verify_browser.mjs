@@ -466,9 +466,10 @@ async function runAudioWorkletCase() {
       const a = Math.max(Math.abs(ol[i]), Math.abs(or[i]));
       if (a > peak) peak = a;
     }
-    const { mountNebulaWeb, mountTerraWeb } = await import("./demos.mjs");
+    const { mountNebulaWeb, mountTerraWeb, mountCollisionArenaWeb } = await import("./demos.mjs");
     let nebulaStarted = true;
     let terraStarted = true;
+    let arenaStarted = true;
     if (hasNebula) {
       const offCanvas = document.createElement("canvas");
       offCanvas.width = 160; offCanvas.height = 120;
@@ -491,7 +492,18 @@ async function runAudioWorkletCase() {
       tm.stopAudioStream();
       tm.dispose();
     }
-    return { frames: rendered.length, channels: rendered.numberOfChannels, queued, needCount, srcPeak, peak, nebulaStarted, terraStarted };
+    if (${arenaPath ? "true" : "false"}) {
+      const offCanvasA = document.createElement("canvas");
+      offCanvasA.width = 160; offCanvasA.height = 120;
+      const am = await mountCollisionArenaWeb({ wasmUrl: "./collision_arena_web.wasm", canvas: offCanvasA, width: 160, height: 120, preferredBackend: "webgl2" });
+      arenaStarted = await Promise.race([
+        am.startAudioStream(48000),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("mountCollisionArenaWeb.startAudioStream timeout")), 5000)),
+      ]);
+      am.stopAudioStream();
+      am.dispose();
+    }
+    return { frames: rendered.length, channels: rendered.numberOfChannels, queued, needCount, srcPeak, peak, nebulaStarted, terraStarted, arenaStarted };
   })()`;
   const r = await cdp.send("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true });
   const filteredIssues = cdp.issues.filter((s) => !s.includes("favicon.ico"));
@@ -502,10 +514,77 @@ async function runAudioWorkletCase() {
   }
   const v = r.result.value;
   if (filteredIssues.length > 0) throw new Error(`audio-worklet issues: ${filteredIssues.join(" | ")}`);
-  if (!v || v.frames !== 4096 || v.channels !== 2 || !(v.peak > 0.05) || v.needCount < 1 || v.nebulaStarted !== true || v.terraStarted !== true) {
+  if (!v || v.frames !== 4096 || v.channels !== 2 || !(v.peak > 0.05) || v.needCount < 1 || v.nebulaStarted !== true || v.terraStarted !== true || v.arenaStarted !== true) {
     throw new Error(`audio-worklet unexpected output: ${JSON.stringify(v)}`);
   }
-  console.log(`OK audio-worklet: frames=${v.frames} channels=${v.channels} queued=${v.queued} need=${v.needCount} nebulaStarted=${v.nebulaStarted} terraStarted=${v.terraStarted} srcPeak=${v.srcPeak.toFixed(4)} peak=${v.peak.toFixed(4)}`);
+  console.log(`OK audio-worklet: frames=${v.frames} channels=${v.channels} queued=${v.queued} need=${v.needCount} nebulaStarted=${v.nebulaStarted} terraStarted=${v.terraStarted} arenaStarted=${v.arenaStarted} srcPeak=${v.srcPeak.toFixed(4)} peak=${v.peak.toFixed(4)}`);
+}
+
+async function runResilienceCase() {
+  const targets = await waitForPort(`http://127.0.0.1:${dbgPort}/json/list`);
+  const page = targets.find((t) => t.type === "page");
+  const cdp = makeCdp(page.webSocketDebuggerUrl);
+  await cdp.open;
+  await cdp.send("Page.enable");
+  await cdp.send("Runtime.enable");
+  await cdp.send("Log.enable");
+  const loaded = cdp.onceEvent("Page.loadEventFired");
+  await cdp.send("Page.navigate", { url: `http://127.0.0.1:${port}/index.html?mode=demo&backend=canvas2d` });
+  await loaded;
+  let readySt = null;
+  for (let i = 0; i < 60; i++) {
+    const rs = await cdp.send("Runtime.evaluate", { expression: "window.__fletchStatus", returnByValue: true });
+    readySt = rs.result.value;
+    if (readySt && readySt.error) throw new Error(`resilience page error: ${readySt.error}`);
+    if (readySt && readySt.ready && readySt.mode === "demo" && readySt.preferredBackend === "canvas2d") break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  if (!readySt || !readySt.ready) throw new Error("resilience: timed out waiting for demo page ready");
+  const expr = `(async () => {
+    const { createM15WebRenderer } = await import("./bridge.mjs");
+    const rCanvas = document.createElement("canvas");
+    rCanvas.width = 160; rCanvas.height = 120;
+    let lostFired = false;
+    let restoredFired = false;
+    const glRenderer = await createM15WebRenderer({
+      canvas: rCanvas,
+      width: 160,
+      height: 120,
+      preferredBackend: "webgl2",
+      onContextLost: () => { lostFired = true; },
+      onContextRestored: () => { restoredFired = true; },
+    });
+    glRenderer.resize(192, 144, 2);
+    const resizeOk = rCanvas.width === 384 && rCanvas.height === 288;
+    const glCtx = rCanvas.getContext("webgl2");
+    const loseExt = glCtx ? glCtx.getExtension("WEBGL_lose_context") : null;
+    let hasExt = Boolean(loseExt);
+    let wasLost = false;
+    let isRestored = false;
+    if (loseExt) {
+      loseExt.loseContext();
+      await new Promise((res) => setTimeout(res, 40));
+      wasLost = glCtx.isContextLost();
+      loseExt.restoreContext();
+      await new Promise((res) => setTimeout(res, 60));
+      isRestored = !glCtx.isContextLost();
+    }
+    glRenderer.dispose();
+    return { resizeOk, hasExt, wasLost, isRestored, lostFired, restoredFired };
+  })()`;
+  const r = await cdp.send("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true });
+  const filteredIssues = cdp.issues.filter((s) => !s.includes("favicon.ico") && !s.includes("CONTEXT_LOST_WEBGL"));
+  await cdp.send("Runtime.evaluate", { expression: "window.__fletchMount?.dispose?.()", returnByValue: true }).catch(() => {});
+  cdp.close();
+  if (r.exceptionDetails) {
+    throw new Error(`resilience exception: ${r.exceptionDetails.exception?.description || r.exceptionDetails.text}`);
+  }
+  const v = r.result.value;
+  if (filteredIssues.length > 0) throw new Error(`resilience issues: ${filteredIssues.join(" | ")}`);
+  if (!v || v.resizeOk !== true || (v.hasExt && (!v.wasLost || !v.isRestored || !v.lostFired || !v.restoredFired))) {
+    throw new Error(`resilience unexpected output: ${JSON.stringify(v)}`);
+  }
+  console.log(`OK resilience: resizeOk=${v.resizeOk} hasExt=${v.hasExt} wasLost=${v.wasLost} isRestored=${v.isRestored} lostFired=${v.lostFired} restoredFired=${v.restoredFired}`);
 }
 
 async function runGpuMeshCase(label, backendName, outName) {
@@ -1160,6 +1239,7 @@ if (terraPath) {
 if (nebulaPath || terraPath) {
   await runAudioWorkletCase();
 }
+await runResilienceCase();
 } finally {
   if (chrome) chrome.kill("SIGKILL");
   server.close();

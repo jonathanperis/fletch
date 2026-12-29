@@ -34,6 +34,7 @@ pub struct MetalContext {
     pub frame_failed: bool = false
     pub events_polled: bool = false
     pub rt_depth: u32 = 0u32
+    pub target_stack: Vec<fletch_core.RenderTextureId> = []
     pub blend_mode: fletch_core.BlendMode = .Alpha
     pub stencil_mode: fletch_2d.StencilMode = .Off
     pub clear_color: fletch_core.Rgba
@@ -468,11 +469,22 @@ pub fn MetalContext.is_render_texture_valid(ctx: MetalContext, rt: fletch_core.R
     MetalSys.rt_valid(ctx.handle, rt.id, rt.gen) != 0
 }
 
+pub fn MetalContext.active_size(ctx: view MetalContext) -> (u32, u32) needs { MetalSys } {
+    if ctx.rt_depth > 0u32 && ctx.target_stack.len() >= ctx.rt_depth.to_u64() {
+        let rt = ctx.target_stack[ctx.rt_depth.to_u64() - 1u64]
+        (rt.width, rt.height)
+    } else {
+        (MetalSys.width(ctx.handle), MetalSys.height(ctx.handle))
+    }
+}
+
 pub fn MetalContext.begin_texture_mode(mut ctx: MetalContext, rt: fletch_core.RenderTextureId) needs { MetalSys } {
     if ctx.handle == 0u64 || ctx.frame_failed || rt.is_none() { return }
     ctx.flush()
     if ctx.frame_failed { return }
     if MetalSys.rt_begin(ctx.handle, rt.id, rt.gen) != 0 {
+        if ctx.rt_depth == 0u32 { ctx.target_stack.clear() }
+        ctx.target_stack.push(rt)
         ctx.rt_depth = ctx.rt_depth + 1u32
     }
 }
@@ -483,6 +495,7 @@ pub fn MetalContext.end_texture_mode(mut ctx: MetalContext) needs { MetalSys } {
         ctx.batch3d.clear()
         MetalSys.clear_2d(ctx.handle)
         MetalSys.rt_pop_discard(ctx.handle)
+        if ctx.target_stack.len() > 0u64 { ctx.target_stack.truncate(ctx.target_stack.len() - 1u64) }
         ctx.rt_depth = ctx.rt_depth - 1u32
         return
     }
@@ -491,10 +504,12 @@ pub fn MetalContext.end_texture_mode(mut ctx: MetalContext) needs { MetalSys } {
         ctx.batch3d.clear()
         MetalSys.clear_2d(ctx.handle)
         MetalSys.rt_pop_discard(ctx.handle)
+        if ctx.target_stack.len() > 0u64 { ctx.target_stack.truncate(ctx.target_stack.len() - 1u64) }
         ctx.rt_depth = ctx.rt_depth - 1u32
         return
     }
     let ok = MetalSys.rt_end(ctx.handle) != 0
+    if ctx.target_stack.len() > 0u64 { ctx.target_stack.truncate(ctx.target_stack.len() - 1u64) }
     ctx.rt_depth = ctx.rt_depth - 1u32
     if !ok {
         ctx.frame_failed = true
@@ -557,8 +572,9 @@ pub fn MetalContext.draw_shader_impl(
     let .Some((bslot, bgen)) = ctx.shaders.backend_handle(id) else { return }
     ctx.flush()
     if ctx.frame_failed { return }
-    let w = MetalSys.width(ctx.handle)
-    let h = MetalSys.height(ctx.handle)
+    let sz = ctx.active_size()
+    let w = sz.0
+    let h = sz.1
     let .Some((frame_bytes, params_bytes)) = ctx.shaders.pack_uniforms(id, w, h, time, 1.0f32, math.Vec2.new(0.5f32, 0.5f32), seed) else { return }
     match dst {
         .Some(r) => {
@@ -587,8 +603,9 @@ pub fn MetalContext.draw_shader_texture_depth_impl(
     let .Some((bslot, bgen)) = ctx.shaders.backend_handle(id) else { return }
     ctx.flush()
     if ctx.frame_failed { return }
-    let w = MetalSys.width(ctx.handle)
-    let h = MetalSys.height(ctx.handle)
+    let sz = ctx.active_size()
+    let w = sz.0
+    let h = sz.1
     let .Some((frame_bytes, params_bytes)) = ctx.shaders.pack_uniforms(id, w, h, time, 1.0f32, math.Vec2.new(0.5f32, 0.5f32), seed) else { return }
     if MetalSys.shader_draw_tex_depth(ctx.handle, bslot, bgen, tex.id, tex.gen, depth_tex.id, depth_tex.gen, frame_bytes, params_bytes, 1, dst.x, dst.y, dst.w, dst.h, time, seed) == 0 {
         ctx.frame_failed = true
@@ -614,8 +631,9 @@ pub fn MetalContext.draw_shader_quads_impl(
     let .Some((bslot, bgen)) = ctx.shaders.backend_handle(id) else { return }
     ctx.flush()
     if ctx.frame_failed { return }
-    let w = MetalSys.width(ctx.handle)
-    let h = MetalSys.height(ctx.handle)
+    let sz = ctx.active_size()
+    let w = sz.0
+    let h = sz.1
     let .Some((frame_bytes, params_bytes)) = ctx.shaders.pack_uniforms(id, w, h, time, 1.0f32, math.Vec2.new(0.5f32, 0.5f32), seed) else { return }
     let packed = fletch_2d.pack_shader_quads_f32(quads)
     if MetalSys.shader_draw_quads(ctx.handle, bslot, bgen, tex.id, tex.gen, frame_bytes, params_bytes, packed) == 0 {
@@ -948,6 +966,7 @@ pub fn MetalContext.begin_shadow_pass_3d(mut ctx: MetalContext, config: fletch_3
         enabled: true,
     }
     ctx.csm_cfg.enabled = false
+    ctx.csm_cfg.pcss_radius = 0.0f32
     ctx.ext_3d_dirty = true
     ctx.sync_ext_3d()
     let env = pack_metal_env(ctx.shadow_cfg, ctx.skybox, ctx.has_ibl, ctx.batch3d.pbr_maps.occlusion_strength)
@@ -994,6 +1013,7 @@ pub fn MetalContext.clear_shadow_map_3d(mut ctx: MetalContext) needs { MetalSys 
     ctx.shadow_failed = false
     ctx.shadow_cfg.enabled = false
     ctx.csm_cfg.enabled = false
+    ctx.csm_cfg.pcss_radius = 0.0f32
     ctx.ext_3d_dirty = true
     if ctx.handle != 0u64 {
         MetalSys.shadow_clear(ctx.handle)
@@ -1475,33 +1495,39 @@ pub fn MetalContext.flush_3d(mut ctx: MetalContext) needs { MetalSys } {
 }
 
 pub fn MetalContext.push_triangle(
-    ctx: MetalContext,
+    mut ctx: MetalContext,
     v0: fletch_2d.Vertex2D,
     v1: fletch_2d.Vertex2D,
     v2: fletch_2d.Vertex2D,
     texture: fletch_core.TextureId,
 ) needs { MetalSys } {
-    let _ = MetalSys.push_triangle_2d(ctx.handle, v0, v1, v2, texture.id, texture.gen)
+    if MetalSys.push_triangle_2d(ctx.handle, v0, v1, v2, texture.id, texture.gen) == 0 {
+        ctx.frame_failed = true
+    }
 }
 
 pub fn MetalContext.push_quad(
-    ctx: MetalContext,
+    mut ctx: MetalContext,
     v0: fletch_2d.Vertex2D,
     v1: fletch_2d.Vertex2D,
     v2: fletch_2d.Vertex2D,
     v3: fletch_2d.Vertex2D,
     texture: fletch_core.TextureId,
 ) needs { MetalSys } {
-    let _ = MetalSys.push_quad_2d(ctx.handle, v0, v1, v2, v3, texture.id, texture.gen)
+    if MetalSys.push_quad_2d(ctx.handle, v0, v1, v2, v3, texture.id, texture.gen) == 0 {
+        ctx.frame_failed = true
+    }
 }
 
 pub fn MetalContext.push_mesh(
-    ctx: MetalContext,
+    mut ctx: MetalContext,
     vertices: [fletch_2d.Vertex2D],
     indices: [u32],
     texture: fletch_core.TextureId,
 ) needs { MetalSys } {
-    let _ = MetalSys.push_mesh_2d(ctx.handle, vertices, indices, texture.id, texture.gen)
+    if MetalSys.push_mesh_2d(ctx.handle, vertices, indices, texture.id, texture.gen) == 0 {
+        ctx.frame_failed = true
+    }
 }
 
 pub fn MetalContext.flush(mut ctx: MetalContext) needs { MetalSys } {

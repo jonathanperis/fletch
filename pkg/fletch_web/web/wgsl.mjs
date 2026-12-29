@@ -1250,9 +1250,19 @@ export function buildMipLevelRgba(prev, pw, ph, srgb) {
       const i11 = (y1 * pw + x1) * 4;
       const d = (y * nw + x) * 4;
       if (srgb) {
-        out[d] = linToSrgbU8(0.25 * (srgbToLinLut[prev[i00]] + srgbToLinLut[prev[i10]] + srgbToLinLut[prev[i01]] + srgbToLinLut[prev[i11]]));
-        out[d + 1] = linToSrgbU8(0.25 * (srgbToLinLut[prev[i00 + 1]] + srgbToLinLut[prev[i10 + 1]] + srgbToLinLut[prev[i01 + 1]] + srgbToLinLut[prev[i11 + 1]]));
-        out[d + 2] = linToSrgbU8(0.25 * (srgbToLinLut[prev[i00 + 2]] + srgbToLinLut[prev[i10 + 2]] + srgbToLinLut[prev[i01 + 2]] + srgbToLinLut[prev[i11 + 2]]));
+        const a00 = prev[i00 + 3] / 255.0;
+        const a10 = prev[i10 + 3] / 255.0;
+        const a01 = prev[i01 + 3] / 255.0;
+        const a11 = prev[i11 + 3] / 255.0;
+        const asum = a00 + a10 + a01 + a11;
+        const invA = asum > 1e-6 ? 1.0 / asum : 0.25;
+        const wa00 = asum > 1e-6 ? a00 : 1.0;
+        const wa10 = asum > 1e-6 ? a10 : 1.0;
+        const wa01 = asum > 1e-6 ? a01 : 1.0;
+        const wa11 = asum > 1e-6 ? a11 : 1.0;
+        out[d] = linToSrgbU8((srgbToLinLut[prev[i00]] * wa00 + srgbToLinLut[prev[i10]] * wa10 + srgbToLinLut[prev[i01]] * wa01 + srgbToLinLut[prev[i11]] * wa11) * invA);
+        out[d + 1] = linToSrgbU8((srgbToLinLut[prev[i00 + 1]] * wa00 + srgbToLinLut[prev[i10 + 1]] * wa10 + srgbToLinLut[prev[i01 + 1]] * wa01 + srgbToLinLut[prev[i11 + 1]] * wa11) * invA);
+        out[d + 2] = linToSrgbU8((srgbToLinLut[prev[i00 + 2]] * wa00 + srgbToLinLut[prev[i10 + 2]] * wa10 + srgbToLinLut[prev[i01 + 2]] * wa01 + srgbToLinLut[prev[i11 + 2]] * wa11) * invA);
       } else {
         out[d] = (prev[i00] + prev[i10] + prev[i01] + prev[i11] + 2) >>> 2;
         out[d + 1] = (prev[i00 + 1] + prev[i10 + 1] + prev[i01 + 1] + prev[i11 + 1] + 2) >>> 2;

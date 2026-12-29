@@ -581,12 +581,14 @@ export function readM15Shader3DDescs(memory, ptr, count) {
   const out = [];
   for (let i = 0; i < n; i++) {
     const b = i * 10;
+    const rawWgsl = u[b + 3];
     out.push({
       slot: u[b], gen: u[b + 1],
-      wgslOff: u[b + 2], wgslLen: u[b + 3],
+      wgslOff: u[b + 2], wgslLen: rawWgsl & 0x1FFFFFFF,
       vsOff: u[b + 4], vsLen: u[b + 5],
       vsiOff: u[b + 6], vsiLen: u[b + 7],
       fsOff: u[b + 8], fsLen: u[b + 9],
+      flags: (rawWgsl >>> 29) & 7,
     });
   }
   return out;
@@ -1116,16 +1118,19 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
     }
     return bg;
   };
-  const checkShaderInfo = (mod, label) => {
+  const checkShaderInfo = (mod, label, onError) => {
     mod.getCompilationInfo?.().then((info) => {
       if (disposed || !info?.messages) return;
+      let sawError = false;
       for (const m of info.messages) {
         if (m.type === "error") {
+          sawError = true;
           const err = new Error(`${label} WGSL error (${m.lineNum}:${m.linePos}): ${m.message}`);
           if (typeof opts?.onUncapturedError === "function") opts.onUncapturedError({ error: err });
           else console.error(err);
         }
       }
+      if (sawError && typeof onError === "function") onError();
     }).catch(() => {});
   };
   const syncSeen = new Set(), seenTexSlots = new Set(), texMap = new Map(), texAnisoMap = new Map();
@@ -1229,11 +1234,20 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
           if (d.wgslLen > 0 && d.wgslOff + d.wgslLen <= src.byteLength) {
             const code = c3dDecoder.decode(src.subarray(d.wgslOff, d.wgslOff + d.wgslLen));
             const mod = device.createShaderModule({ code });
-            checkShaderInfo(mod, `shader3d[${skey}]`);
-            c3dShaderCache.set(skey, {
+            const entry = {
               mod, pipes: new Map(),
-              usesTangent: code.includes("@location(9)"),
-              hasSkin: code.includes("vs_c3d_skin_inst"),
+              usesTangent: (d.flags & 2) !== 0,
+              hasSkin: (d.flags & 4) !== 0,
+            };
+            c3dShaderCache.set(skey, entry);
+            checkShaderInfo(mod, `shader3d[${skey}]`, () => {
+              if (c3dShaderCache.get(skey) === entry) {
+                c3dShaderCache.delete(skey);
+                const pref = `${skey}:`;
+                for (const ck of c3dDynPipeCache.keys()) {
+                  if (ck.startsWith(pref)) c3dDynPipeCache.delete(ck);
+                }
+              }
             });
           }
         }
@@ -1287,8 +1301,11 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
           if (d.wgslLen > 0 && d.wgslOff + d.wgslLen <= src.byteLength) {
             const code = c3dDecoder.decode(src.subarray(d.wgslOff, d.wgslOff + d.wgslLen));
             const mod = device.createShaderModule({ code });
-            checkShaderInfo(mod, `shader2d[${skey}]`);
-            c2dShaderCache.set(skey, { mod, isQuad: (d.flags & 8) !== 0, usesScreen: (d.flags & 16) !== 0, pipes: new Map() });
+            const entry = { mod, isQuad: (d.flags & 8) !== 0, usesScreen: (d.flags & 16) !== 0, pipes: new Map() };
+            c2dShaderCache.set(skey, entry);
+            checkShaderInfo(mod, `shader2d[${skey}]`, () => {
+              if (c2dShaderCache.get(skey) === entry) c2dShaderCache.delete(skey);
+            });
           }
         }
       }
@@ -2259,7 +2276,6 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
         const has3dP0 = d3x.some((item) => (item.targetRt & 0xFF) === rt.rtSlot && (item.texSlot & 0x01000000) === 0);
         const has3dP1 = d3x.some((item) => (item.targetRt & 0xFF) === rt.rtSlot && (item.texSlot & 0x01000000) !== 0);
         const rtHasSky = (ex.hasSkybox & 1) !== 0 && (ex.hasSkybox >>> 8) === rt.rtSlot;
-        const isCopyDst = rt.copyDepthFromRt > 0;
         if (has3dP0 || rtHasSky) {
           const rp3 = enc.beginRenderPass({
             colorAttachments: [{ view: entry.colorView, loadOp: "load", storeOp: "store" }],
