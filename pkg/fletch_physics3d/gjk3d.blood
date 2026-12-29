@@ -979,10 +979,10 @@ pub fn ConvexHull3D.from_points(points: [math.Vec3]) -> Option<ConvexHull3D> {
         if std.f64.is_finite(r2) && r2 > bound_r2 { bound_r2 = r2 }
     }
     let bound_radius = std.f64.sqrt(bound_r2).to_f32()
-    if !std.f32.is_finite(bound_radius) || bound_radius <= 1e-7f32 { return .None }
+    if !std.f32.is_finite(bound_radius) || bound_radius <= 1e-9f32 { return .None }
 
     // Shift diagonal inertia from `ref_pt` to COM using parallel-axis theorem with scale-relative floor.
-    let i_floor = std.f64.max(1e-12, bound_r2 * 1e-6)
+    let i_floor = std.f64.max(1e-18, bound_r2 * 1e-6)
     let i_x = std.f64.max((cov_yy + cov_zz) / vol_sum - (c_rel.y * c_rel.y + c_rel.z * c_rel.z), i_floor)
     let i_y = std.f64.max((cov_xx + cov_zz) / vol_sum - (c_rel.x * c_rel.x + c_rel.z * c_rel.z), i_floor)
     let i_z = std.f64.max((cov_xx + cov_yy) / vol_sum - (c_rel.x * c_rel.x + c_rel.y * c_rel.y), i_floor)
@@ -1584,7 +1584,7 @@ priv fn epa_fallback_26axis(
     }
     if best_pen >= 1e307 || best_pen <= 1e-15 { return GjkContact3D.MISS }
     let pt = dv_scale(dv_add(best_pa, best_pb), 0.5)
-    let pen_out = std.num.max(best_pen.to_f32(), 1e-6f32)
+    let pen_out = std.num.max(best_pen.to_f32(), 1e-12f32)
     GjkContact3D {
         hit: true,
         normal: dv_to_v3(best_n),
@@ -1911,8 +1911,15 @@ priv fn epa_solve(
     // Select winner face minimizing true closest-point-to-origin distance (fallback to min plane d, G10).
     let win_fi = f_len
     let win_d2 = 1e308
+    let f_max_d = 0.0
     for fi in 0..f_len {
-        if fi >= 128u64 || !faces[fi].alive || faces[fi].d < -1e-6 { continue }
+        if fi < 128u64 && faces[fi].alive && std.f64.is_finite(faces[fi].d) && faces[fi].d > f_max_d {
+            f_max_d = faces[fi].d
+        }
+    }
+    let f_neg_tol = -std.f64.max(1e-12, f_max_d * 1e-6)
+    for fi in 0..f_len {
+        if fi >= 128u64 || !faces[fi].alive || faces[fi].d < f_neg_tol { continue }
         let f = faces[fi]
         let (bu, bv, bw) = closest_bary_on_origin_tri(e_p[f.a], e_p[f.b], e_p[f.c])
         let cp = dv_add(dv_scale(e_p[f.a], bu), dv_add(dv_scale(e_p[f.b], bv), dv_scale(e_p[f.c], bw)))
@@ -1950,6 +1957,23 @@ priv fn epa_solve(
     }
 }
 
+priv fn prim_extent(p: GjkPrim, verts: [math.Vec3]) -> f64 {
+    if p.tag is .Hull {
+        let best = 0.0
+        for vi in 0..verts.len() {
+            let v = verts[vi]
+            if v.is_finite() {
+                let ax = std.f64.abs(v.x.to_f64())
+                let ay = std.f64.abs(v.y.to_f64())
+                let az = std.f64.abs(v.z.to_f64())
+                best = std.f64.max(best, std.f64.max(ax, std.f64.max(ay, az)))
+            }
+        }
+        return best
+    }
+    std.f64.max(p.p0, std.f64.max(p.p1, p.p2))
+}
+
 priv fn gjk_epa_prims(
     prim_a: GjkPrim,
     verts_a: [math.Vec3],
@@ -1964,8 +1988,10 @@ priv fn gjk_epa_prims(
     if !dv_is_finite(s0.p) { return GjkContact3D.MISS }
     sp[0u64] = s0.p; sa[0u64] = s0.a; sb[0u64] = s0.b
     let n = 1u64
+    let prim_scale = std.f64.max(1e-9, std.f64.max(prim_extent(prim_a, verts_a), std.f64.max(prim_extent(prim_b, verts_b), std.f64.sqrt(dv_len_sq(s0.p)))))
+    let d_eps = std.f64.min(1e-12, prim_scale * 1e-6)
     let d_len = std.f64.sqrt(dv_len_sq(s0.p))
-    if d_len <= 1e-12 {
+    if d_len <= d_eps {
         return epa_solve(prim_a, verts_a, prim_b, verts_b, sp, sa, sb, 1u64)
     }
     dir = dv_scale(s0.p, -1.0 / d_len)
@@ -1996,7 +2022,7 @@ priv fn gjk_epa_prims(
         if gjk_simplex_update(mut sp, mut sa, mut sb, mut n, mut dir) {
             return epa_solve(prim_a, verts_a, prim_b, verts_b, sp, sa, sb, n)
         }
-        if dv_len_sq(dir) <= 1e-24 {
+        if dv_len_sq(dir) <= d_eps * d_eps {
             return epa_solve(prim_a, verts_a, prim_b, verts_b, sp, sa, sb, n)
         }
     }

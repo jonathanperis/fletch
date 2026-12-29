@@ -2361,5 +2361,98 @@ test "B17 blind fixes: occluded bullet CCD rollback and extreme TileGrid coords"
 }
 
 
+test "B18P2 physics2d: negative sub_group snapshot, world-contact events, sleep sensor, bake_chains, tilegrid huge coords, wall_jump NaN, plane dedup, malformed mc" {
+    // 1. Negative sub_group round-trips cleanly through FPS2 bytes and restore.
+    let pw = PhysicsWorld2D.new(math.Vec2.new(0.0f32, 9.8f32))
+    let bd = Body2DDef.circle(math.Vec2.new(0.0f32, 1.0f32), 0.5f32, 1.0f32)
+    let f = fletch_core.CollisionFilter.world_solid()
+    f.sub_group = -7
+    bd.filter = .Some(f)
+    let bid = pw.add_body(bd)
+    let snap = pw.capture_snapshot()
+    let .Some(dec) = PhysicsSnapshot2D.from_bytes(snap.to_bytes()) else { assert false; return }
+    let pw2 = PhysicsWorld2D.new(math.Vec2.ZERO)
+    assert pw2.restore_snapshot(dec)
+    let .Some(b2) = pw2.get_body(bid) else { assert false; return }
+    assert b2.sub_group == -7
+
+    // 2. Malformed manifold_cache restore (cnt > 2, non-finite jn/jt, short arrays) does not trap or corrupt cache.
+    let bad_mc = pw2.capture_snapshot()
+    bad_mc.mc_indices.push(0u32)
+    bad_mc.mc_keys.push(123u64)
+    bad_mc.mc_gen_a.push(1u32)
+    bad_mc.mc_gen_b.push(1u32)
+    bad_mc.mc_stamps.push(1u32)
+    bad_mc.mc_cnt.push(5u8)
+    bad_mc.mc_feat.push(0u32); bad_mc.mc_feat.push(0u32)
+    bad_mc.mc_lx.push(0.0f32 / 0.0f32); bad_mc.mc_lx.push(0.0f32)
+    bad_mc.mc_ly.push(0.0f32); bad_mc.mc_ly.push(0.0f32)
+    bad_mc.mc_jn.push(1.0f32 / 0.0f32); bad_mc.mc_jn.push(0.0f32)
+    bad_mc.mc_jt.push(-1.0f32 / 0.0f32); bad_mc.mc_jt.push(0.0f32)
+    assert pw2.restore_snapshot(bad_mc)
+
+    // 3. World contacts emit events into pw.contact_events().
+    let pww = PhysicsWorld2D.new(math.Vec2.new(0.0f32, 10.0f32))
+    let cw = CollisionWorld2D.new(16u64)
+    let _fl = cw.spawn(Collider2DDef.static_box(math.Vec2.new(0.0f32, 2.0f32), 5.0f32, 0.5f32))
+    cw.sync_broadphase()
+    let bdrop = Body2DDef.box_dyn(math.Vec2.new(0.0f32, 1.0f32), 0.5f32, 0.5f32, 1.0f32)
+    bdrop.vel = math.Vec2.new(0.0f32, 12.0f32)
+    let _bdid = pww.add_body(bdrop)
+    let saw_world_ev = false
+    let saw_world_hit_speed = false
+    for _step in 0..8 {
+        let _ = pww.step_with_collision(mut cw, 1.0f32 / 60.0f32)
+        for ev in pww.contact_events() {
+            saw_world_ev = true
+            if ev.approach_speed > 5.0f32 { saw_world_hit_speed = true }
+        }
+    }
+    assert saw_world_ev && saw_world_hit_speed
+
+    // 4. TileGrid2D.bake_chains stitches a 3x3 island into one closed loop via O(E) hash adjacency.
+    let tmap = fletch_core.TileMap2D.new(5u32, 5u32, 16u32, 16u32)
+    for ty in 1u32..4u32 {
+        for tx in 1u32..4u32 {
+            tmap.set_solid(tx.to_i32(), ty.to_i32(), true)
+        }
+    }
+    let tgrid = TileGrid2D.from_tilemap(tmap, math.Vec2.ZERO)
+    let chains = tgrid.bake_chains()
+    assert chains.len() == 1u64 && chains[0u64].closed && chains[0u64].points.len() == 4u64
+
+    // 5. Huge-coordinate convex vs TileGrid returns clean miss without int overflow.
+    let vs: [Vec2D; 8] = [v2d(1e25, 1e25); 8]
+    let ns: [Vec2D; 8] = [v2d(0.0, -1.0); 8]
+    let huge_cvx = Convex2DInfo { verts: vs, normals: ns, count: 1u64, radius: 1.0 }
+    let huge_hit = collide_convex_tilegrid(huge_cvx, tgrid, math.Vec2.ZERO, 0.0f32, fletch_core.SurfacePropId.DEFAULT)
+    assert !huge_hit.0
+
+    // 6. wall_jump_vy = +Inf is ignored cleanly without injecting Inf velocity.
+    let cfg = CharacterConfig2D.default()
+    cfg.wall_jump_vy = 1.0f32 / 0.0f32
+    let cst = CharacterState2D.new(math.Vec2.ZERO)
+    cst.on_wall = true
+    cst.grounded = false
+    cst.wall_normal = math.Vec2.X
+    let cinp = CharacterInput2D { move_x: 0.0f32, jump_pressed: true, jump_held: true, crouch_held: false, drop_through: false, platform_delta: math.Vec2.ZERO }
+    cst.step(cfg, cinp, cw, QueryFilter2D.default(), 1.0f32 / 60.0f32)
+    assert cst.vel.is_finite()
+
+    // 7. emit_single_mover_plane_2d deduplicates against ALL prior planes (not just index 0).
+    let slot_dummy = ColSlot2D {
+        gen: 1u32, alive: true, motion: .Static, moved_this_step: false, shape: .Circle { radius: 0.5f32 }, pos: math.Vec2.ZERO, rot: 0.0f32,
+        filter: fletch_core.CollisionFilter.world_solid(), surface: fletch_core.SurfacePropId.DEFAULT,
+        owner_body: Body2DId.NONE, user_tag: 0u64, min_x: -0.5f32, min_y: -0.5f32, max_x: 0.5f32, max_y: 0.5f32,
+    }
+    let planes: [CollisionPlane2D; 4] = [CollisionPlane2D { normal: math.Vec2.X, offset: 0.0f32, push_limit: 1e6f32, push: 0.0f32, clip_velocity: true }; 4]
+    let pn = emit_single_mover_plane_2d(slot_dummy, v2d(-1.0, 0.0), 0.2, 0.01f32, false, v2d(0.0, -1.0), mut planes, 0u64)
+    pn = emit_single_mover_plane_2d(slot_dummy, v2d(0.0, -1.0), 0.2, 0.01f32, false, v2d(0.0, -1.0), mut planes, pn)
+    pn = emit_single_mover_plane_2d(slot_dummy, v2d(0.0, -1.0), 0.2, 0.01f32, false, v2d(0.0, -1.0), mut planes, pn)
+    assert pn == 2u64
+}
+
+
+
 
 
