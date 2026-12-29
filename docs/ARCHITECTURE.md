@@ -55,7 +55,9 @@ Frame-loop APIs expose reusable scratch buffers and `*_into` variants verified u
 All OS, GPU, and audio FFI lives inside thin backend packages:
 
 - **Tier 1:** `pkg/fletch_mac` (AppKit + Metal + CoreAudio + GameController), `pkg/fletch_linux` (Wayland `xdg-shell`/X11 + Vulkan 1.0/`shaderc` + PulseAudio/ALSA + `evdev`), `pkg/fletch_win` (Win32 + D3D11/WARP + WASAPI + XInput), `pkg/fletch_web` (zero-FFI Wasm32 + WebGPU/WebGL2/Canvas2D + `AudioWorklet`).
-- **Tier 2 Experimental:** `pkg/fletch_ios` (UIKit + Metal staticlib + `AudioUnit` + `GCController`), `pkg/fletch_android` (`ANativeWindow` + Vulkan 1.0/1.1/`shaderc` + `AAudio` + `AInputEvent`).
+- **Tier 2 Experimental:** `pkg/fletch_ios` (UIKit + Metal staticlib + `AudioUnit` + `GCController`), `pkg/fletch_android` (`ANativeWindow` + Vulkan 1.0/1.1/`shaderc` + `AAudio` + `AInputEvent`). Blood `0.0.22` limits `Ffi` manifest `Link` blocks to `{common, macos, linux, windows}` and `@target` to `"linux" | "macos" | "windows" | "wasm"`, so iOS and Android remain host-embedded bridges rather than standalone CLI targets.
+
+Core pure packages (`fletch_core`, `fletch_audio`, `fletch_2d`, `fletch_ui`, ~38.7k lib LOC) stay compact relative to the optional, frozen physics stack (`fletch_physics2d`, `fletch_physics3d`, ~46.8k lib LOC) and platform C/Obj-C/JS shims.
 
 To prevent drift across platform shims, canonical C and Objective-C implementations live in `c_shared/`:
 - `c_shared/fletch_metal_core.inc` — shared Metal renderer core for macOS and iOS.

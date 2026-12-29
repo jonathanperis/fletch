@@ -104,7 +104,7 @@ static inline int fletch_spsc_init(FletchSpscRing *r, uint32_t usable_cap) {
     if (slots < usable_cap) {
         return 0;
     }
-    float *buf = (float *)calloc((size_t)slots * 2u, sizeof(float));
+    float *buf = (float *)fletch_aligned64_calloc((size_t)slots * 2u * sizeof(float));
     if (buf == NULL) {
         return 0;
     }
@@ -125,7 +125,7 @@ static inline void fletch_spsc_destroy(FletchSpscRing *r) {
     if (r == NULL) {
         return;
     }
-    free(r->buf);
+    fletch_aligned64_free(r->buf);
     r->buf = NULL;
     r->ring_slots = 0u;
     r->mask = 0u;

@@ -950,20 +950,14 @@ static const char *const kFletchHlslPs3D =
     "}\n";
 
 static const char *const kFletchHlslShadow =
-    "cbuffer CBEnv : register(b1) {\n"
-    "    float4 lvp_x; float4 lvp_y; float4 lvp_z; float4 lvp_w;\n"
-    "    float4 shadow_params; float4 sky_zenith; float4 sky_horizon; float4 sky_ground; float4 sun_dir_ibl;\n"
-    "};\n"
+    FLETCH_HLSL_CB_ENV
     "struct VSIn { float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0; float4 col : COLOR0; };\n"
     "float4 vs_main(VSIn v) : SV_POSITION {\n"
     "    return lvp_x * v.pos.x + lvp_y * v.pos.y + lvp_z * v.pos.z + lvp_w;\n"
     "}\n";
 
 static const char *const kFletchHlslShadowInst =
-    "cbuffer CBEnv : register(b1) {\n"
-    "    float4 lvp_x; float4 lvp_y; float4 lvp_z; float4 lvp_w;\n"
-    "    float4 shadow_params; float4 sky_zenith; float4 sky_horizon; float4 sky_ground; float4 sun_dir_ibl;\n"
-    "};\n"
+    FLETCH_HLSL_CB_ENV
     "struct Inst { float4 mx; float4 my; float4 mz; float4 mw; float4 tint; };\n"
     "StructuredBuffer<Inst> g_insts : register(t2);\n"
     "struct VSIn { float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0; float4 col : COLOR0; uint iid : SV_InstanceID; };\n"
@@ -974,10 +968,7 @@ static const char *const kFletchHlslShadowInst =
     "}\n";
 
 static const char *const kFletchHlslShadowSkinInst =
-    "cbuffer CBEnv : register(b1) {\n"
-    "    float4 lvp_x; float4 lvp_y; float4 lvp_z; float4 lvp_w;\n"
-    "    float4 shadow_params; float4 sky_zenith; float4 sky_horizon; float4 sky_ground; float4 sun_dir_ibl;\n"
-    "};\n"
+    FLETCH_HLSL_CB_ENV
     "cbuffer CBSkinBones : register(b4) {\n"
     "    float4 f3d_bone_cols[256];\n"
     "};\n"
@@ -1010,10 +1001,7 @@ static const char *const kFletchHlslSkyboxVs =
     "}\n";
 
 static const char *const kFletchHlslSkyboxPs =
-    "cbuffer CBEnv : register(b1) {\n"
-    "    float4 lvp_x; float4 lvp_y; float4 lvp_z; float4 lvp_w;\n"
-    "    float4 shadow_params; float4 sky_zenith; float4 sky_horizon; float4 sky_ground; float4 sun_dir_ibl;\n"
-    "};\n"
+    FLETCH_HLSL_CB_ENV
     "cbuffer CBSky : register(b2) {\n"
     "    float4 ivp_x; float4 ivp_y; float4 ivp_z; float4 ivp_w; float4 cam_pos;\n"
     "    float4 fx_params; float4 aurora_a; float4 aurora_b;\n"
@@ -5869,14 +5857,16 @@ int32_t fletch_win_shader_draw_tex_depth(
     if (!c->d3d_ready || slot >= c->sh_len) return 0;
     FletchWinShaderSlot *ss = &c->shaders[slot];
     if (!ss->alive || ss->gen != gen) return 0;
+    int use_dst = (has_dst & 1) != 0;
+    int force_bilinear = (has_dst & 2) != 0;
     if (ss->vs_quad != NULL && depth_gen == 0u) {
         float fw = 0.0f, fh = 0.0f;
         memcpy(&fw, frame_bytes, sizeof(float));
         memcpy(&fh, frame_bytes + 4u, sizeof(float));
-        float qx = has_dst ? dst_x : 0.0f;
-        float qy = has_dst ? dst_y : 0.0f;
-        float qw = has_dst ? dst_w : fw;
-        float qh = has_dst ? dst_h : fh;
+        float qx = use_dst ? dst_x : 0.0f;
+        float qy = use_dst ? dst_y : 0.0f;
+        float qw = use_dst ? dst_w : fw;
+        float qh = use_dst ? dst_h : fh;
         if (!isfinite(qx) || !isfinite(qy) || !isfinite(qw) || !isfinite(qh) || qw <= 0.0f || qh <= 0.0f) return 1;
         float single_quad[16] = {
             qx, qy, qw, qh,
@@ -5901,7 +5891,7 @@ int32_t fletch_win_shader_draw_tex_depth(
         if (sx1 < x1) x1 = sx1;
         if (sy1 < y1) y1 = sy1;
     }
-    if (has_dst) {
+    if (use_dst) {
         if (!isfinite(dst_x) || !isfinite(dst_y) || !isfinite(dst_w) || !isfinite(dst_h) || dst_w <= 0.0f || dst_h <= 0.0f) return 1;
         double clx = fmax(-1000000.0, fmin(1000000.0, (double)dst_x));
         double cly = fmax(-1000000.0, fmin(1000000.0, (double)dst_y));
@@ -5935,7 +5925,7 @@ int32_t fletch_win_shader_draw_tex_depth(
         FletchWinTexSlot *ts = &c->tex[tex_slot];
         if (ts->alive && ts->gen == tex_gen && ts->srv != NULL) {
             src_srv = ts->srv;
-            src_samp = win_tex_sampler(c, ts);
+            src_samp = force_bilinear ? c->samplers[10] : win_tex_sampler(c, ts);
         }
     }
     ID3D11ShaderResourceView *d_srv = c->dummy_shadow_srv;

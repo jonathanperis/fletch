@@ -37,7 +37,7 @@ External `.Git` consumers of native OS backends must declare `allow_callbacks: [
 - **iOS host linking:** emit a staticlib (`--emit staticlib --emit-header`) and compile `ios/fletch_ios.m` in Xcode against `Metal`, `UIKit`, `QuartzCore`, `GameController`, `AudioToolbox`, and `Foundation`.
 - **Android host linking:** compile `android/fletch_android.c` inside your NDK Gradle/CMake project (`aarch64-linux-android28+`) with Vulkan and `shaderc`.
 
-> **Tier 2 Experimental note:** `fletch_ios` and `fletch_android` are host-embedded FFI shims requiring external Xcode (`UIKit`/`CADisplayLink`) or Gradle (`NativeActivity`/`ALooper`) app entrypoints until mobile runtime CI is added.
+> **Tier 2 Experimental note:** `fletch_ios` and `fletch_android` are host-embedded FFI shims requiring external Xcode (`UIKit`/`CADisplayLink`) or Gradle (`NativeActivity`/`ALooper`) app entrypoints until mobile runtime CI is added. Blood `0.0.22` currently supports `Ffi.{common,macos,linux,windows}` manifest `Link` blocks and `@target(os: "linux" | "macos" | "windows" | "wasm")` (with `--emit staticlib --target ios-arm64`, no direct Android target or `ios:`/`android:` manifest blocks yet).
 
 ## Zero-Import Wasm32 Deployment (`fletch_web`)
 

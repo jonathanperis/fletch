@@ -1605,6 +1605,12 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
   };
   ensureShadow(1, false);
   const ext3dF32 = new Float32Array(236);
+  let ext3dPalF32 = new Float32Array(236 * 8);
+  let ext3dPalViews = [];
+  let ext3dPalCount = 0;
+  let ext3dDrawIdx = null;
+  let c3dDrawsU32 = new Uint32Array(0);
+  let c3dDrawsF32 = new Float32Array(0);
   const envArrC1 = new Float32Array(36);
   let hasExt3dPending = false;
   const c3dDecoder = new TextDecoder();
@@ -1660,12 +1666,31 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
 
   const setExt3D = (bytes) => {
     ext3dF32.fill(0);
+    ext3dPalCount = 0;
+    ext3dDrawIdx = null;
     if (bytes && bytes.byteLength >= M15_EXT3D_BYTES) {
       new Uint8Array(ext3dF32.buffer).set(new Uint8Array(bytes.buffer, bytes.byteOffset, M15_EXT3D_BYTES), 0);
       hasExt3dPending = true;
     } else {
       hasExt3dPending = false;
     }
+  };
+  const setExt3DPalette = (bytes, count, idxU32) => {
+    const n = count | 0;
+    if (!bytes || n <= 0 || bytes.byteLength < n * M15_EXT3D_BYTES) { setExt3D(null); return; }
+    if (ext3dPalF32.length < n * 236) { ext3dPalF32 = new Float32Array(n * 236); ext3dPalViews = []; }
+    new Uint8Array(ext3dPalF32.buffer, 0, n * M15_EXT3D_BYTES).set(new Uint8Array(bytes.buffer, bytes.byteOffset, n * M15_EXT3D_BYTES));
+    ext3dF32.set(ext3dPalF32.subarray(0, 236), 0);
+    ext3dPalCount = n;
+    ext3dDrawIdx = idxU32 || null;
+    hasExt3dPending = true;
+  };
+  const getExt3dView = (ei) => {
+    if (ext3dPalCount <= 0) return ext3dF32;
+    const idx = ei < ext3dPalCount ? ei : 0;
+    let v = ext3dPalViews[idx];
+    if (!v) { v = ext3dPalF32.subarray(idx * 236, (idx + 1) * 236); ext3dPalViews[idx] = v; }
+    return v;
   };
 
   const getC3dLocs = (prog) => ({
@@ -1753,6 +1778,10 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
       }
     }
     c3dDrawsStaging = drawsBytes ? (drawsBytes instanceof Uint8Array ? drawsBytes : new Uint8Array(drawsBytes)) : new Uint8Array(0);
+    const c3Buf = (c3dDrawsStaging.byteOffset & 3) === 0 ? c3dDrawsStaging : c3dDrawsStaging.slice();
+    const c3Len = c3Buf.byteLength >>> 2;
+    c3dDrawsU32 = new Uint32Array(c3Buf.buffer, c3Buf.byteOffset, c3Len);
+    c3dDrawsF32 = new Float32Array(c3Buf.buffer, c3Buf.byteOffset, c3Len);
   };
 
   const syncShaders2D = (descs, srcBytes, drawsBytes) => {
@@ -1930,6 +1959,8 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
         skinSd3Map.clear();
         skinD3xMap.clear();
         hasExt3dPending = false;
+        ext3dPalCount = 0;
+        ext3dDrawIdx = null;
         return null;
       }
       const sd3 = readM15D3Ex(e.memory, s.sd3.p, ex.shadowD3Count);
@@ -2333,19 +2364,18 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
           const c3dTag = (item.targetRt >>> 8) & 0xFF;
           const c3dIdx1 = c3dTag > 0 ? ((item.flags & 0xFFFF) || c3dTag) : 0;
           if (c3dIdx1 > 0 && c3dIdx1 <= c3dCount) {
-            const cBase = (c3dIdx1 - 1) * M15_C3D_DRAW_BYTES;
-            const cU = new Uint32Array(c3dDrawsStaging.buffer, c3dDrawsStaging.byteOffset + cBase, 12);
-            const cEnt = c3dProgCache.get(`${cU[0]}:${cU[1]}`);
+            const cBase4 = (c3dIdx1 - 1) * (M15_C3D_DRAW_BYTES >>> 2);
+            const cEnt = c3dProgCache.get(`${c3dDrawsU32[cBase4]}:${c3dDrawsU32[cBase4 + 1]}`);
             if (cEnt) {
               for (let ai = 0; ai < 8; ai++) {
-                const raw = cU[2 + ai] & 0xFFFFFF;
-                const aSf = raw !== 0 ? ((cU[2 + ai] >>> 24) & 3) : 1;
+                const raw = c3dDrawsU32[cBase4 + 2 + ai] & 0xFFFFFF;
+                const aSf = raw !== 0 ? ((c3dDrawsU32[cBase4 + 2 + ai] >>> 24) & 3) : 1;
                 const safe = (selfTex !== 0 && raw === selfTex) ? 0 : raw;
                 gl.activeTexture(gl.TEXTURE2 + ai);
                 gl.bindTexture(gl.TEXTURE_2D, safe !== 0 ? (texMap.get(safe) || whiteTex) : whiteTex);
                 gl.bindSampler(2 + ai, getGlSampler(aSf, safe !== 0 ? (texAnisoMap.get(safe) || 0) : 0, safe !== 0 && texHasMips.has(safe)));
               }
-              const sdRaw = cU[10];
+              const sdRaw = c3dDrawsU32[cBase4 + 10];
               const selfDepth = rtSlot > 0 ? (rtSelfDepth.get(rtSlot) || 0) : 0;
               const sdSafe = (sdRaw !== 0 && sdRaw !== selfDepth) ? sdRaw : 0;
               gl.activeTexture(gl.TEXTURE10);
@@ -2357,8 +2387,10 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
               gl.bindTexture(gl.TEXTURE_2D, cEnvGl || whiteTex);
               gl.bindSampler(11, glEnvSampler);
               gl.activeTexture(gl.TEXTURE0);
-              const sf = new Float32Array(c3dDrawsStaging.buffer, c3dDrawsStaging.byteOffset + cBase + M15_C3D_HEADER_BYTES, 120);
-              const pf = new Float32Array(c3dDrawsStaging.buffer, c3dDrawsStaging.byteOffset + cBase + M15_C3D_HEADER_BYTES + M15_C3D_SCENE_BYTES, 256);
+              const sOff = cBase4 + (M15_C3D_HEADER_BYTES >>> 2);
+              const pOff = sOff + (M15_C3D_SCENE_BYTES >>> 2);
+              const sf = c3dDrawsF32.subarray(sOff, pOff);
+              const pf = c3dDrawsF32.subarray(pOff, pOff + 256);
               const isInst = item.instanceCount > 0;
               const useSkinC3 = Boolean(isInst && d3Skinned && cEnt.progSkinInst && cEnt.locSkinI);
               const loc = useSkinC3 ? cEnt.locSkinI : (isInst ? cEnt.locI : cEnt.loc);
@@ -2376,9 +2408,10 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
               if (loc.rig) gl.uniform4fv(loc.rig, sf.subarray(72, 120));
               if (loc.params) gl.uniform4fv(loc.params, pf);
               if (loc.env) gl.uniform4fv(loc.env, cEnvGl ? envArrC3d : envRaw);
-              ext3dF32[42] = vpW;
-              ext3dF32[43] = vpH;
-              if (loc.ext) gl.uniform4fv(loc.ext, ext3dF32);
+              const drawExt = getExt3dView((ext3dDrawIdx && d3i < ext3dDrawIdx.length) ? ext3dDrawIdx[d3i] : 0);
+              drawExt[42] = vpW;
+              drawExt[43] = vpH;
+              if (loc.ext) gl.uniform4fv(loc.ext, drawExt);
               if (loc.alb) gl.uniform1i(loc.alb, 0);
               if (loc.sh) gl.uniform1i(loc.sh, 1);
               if (loc.aux0) gl.uniform1i(loc.aux0, 2);
@@ -2439,7 +2472,9 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
             if (d3Skinned) {
               gl.useProgram(prog3SkinInst);
               gl.uniform4fv(locs.p3SkinIData, uArr);
-              gl.uniform4fv(locs.p3SkinIExt, ext3dF32);
+              const drawExtSi = getExt3dView((ext3dDrawIdx && d3i < ext3dDrawIdx.length) ? ext3dDrawIdx[d3i] : 0);
+              drawExtSi[42] = vpW; drawExtSi[43] = vpH;
+              gl.uniform4fv(locs.p3SkinIExt, drawExtSi);
               gl.uniform1f(locs.p3SkinIFlip, flipY);
               gl.uniform1i(locs.p3SkinITex, 0);
               gl.uniform1i(locs.p3SkinISh, 1);
@@ -2463,7 +2498,9 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
             } else {
               gl.useProgram(prog3Inst);
               gl.uniform4fv(locs.p3IData, uArr);
-              gl.uniform4fv(locs.p3IExt, ext3dF32);
+              const drawExtI = getExt3dView((ext3dDrawIdx && d3i < ext3dDrawIdx.length) ? ext3dDrawIdx[d3i] : 0);
+              drawExtI[42] = vpW; drawExtI[43] = vpH;
+              gl.uniform4fv(locs.p3IExt, drawExtI);
               gl.uniform1f(locs.p3IFlip, flipY);
               gl.uniform1i(locs.p3ITex, 0);
               gl.uniform1i(locs.p3ISh, 1);
@@ -2485,7 +2522,9 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
           } else {
             gl.useProgram(prog3);
             gl.uniform4fv(locs.p3Data, uArr);
-            gl.uniform4fv(locs.p3Ext, ext3dF32);
+            const drawExt = getExt3dView((ext3dDrawIdx && d3i < ext3dDrawIdx.length) ? ext3dDrawIdx[d3i] : 0);
+            drawExt[42] = vpW; drawExt[43] = vpH;
+            gl.uniform4fv(locs.p3Ext, drawExt);
             gl.uniform1f(locs.p3Flip, flipY);
             gl.uniform1i(locs.p3Tex, 0);
             gl.uniform1i(locs.p3Sh, 1);
@@ -2839,6 +2878,8 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
       skinSd3Map.clear();
       skinD3xMap.clear();
       hasExt3dPending = false;
+      ext3dPalCount = 0;
+      ext3dDrawIdx = null;
       return { d, ex };
   };
   const extS3tc = gl.getExtension("WEBGL_compressed_texture_s3tc");
@@ -2945,6 +2986,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
     syncMeshes,
     syncCompressedTextures,
     setExt3D,
+    setExt3DPalette,
     syncShaders3D,
     syncShaders2D,
     syncTangents3D,

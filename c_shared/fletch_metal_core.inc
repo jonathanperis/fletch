@@ -2748,6 +2748,8 @@ uint64_t FLETCH_MTL_FN(rt_create_ex)(uint64_t handle, uint32_t w, uint32_t h, ui
         uint32_t ts = (uint32_t)(packedTex & 0xFFFFFFFFu);
         uint32_t tg = (uint32_t)(packedTex >> 32);
         ctx->texSlots[ts].rt_owned = 1u;
+        // LDR render targets default to Point sampling for pixel-art crispness;
+        // scaled/offset FXAA passes override sampling via has_dst bit 1 (force_bilinear).
         if (useHdr) ctx->texSlots[ts].filter = 1u;
 
         uint64_t packedDepth = alloc_tex_slot(ctx, depthTex, w, h);
@@ -3058,6 +3060,7 @@ int32_t FLETCH_MTL_FN(rt_end)(uint64_t handle) {
         if (rti >= 0 && (size_t)rti < ctx->rtLen) {
             ctx->rtSlots[rti].pendingClear = NO;
             ctx->rtSlots[rti].pendingDepthClear = NO;
+            ctx->rtSlots[rti].pendingStencilClear = NO;
         }
         ctx->rtDepth -= 1;
         return 0;
@@ -3073,6 +3076,7 @@ int32_t FLETCH_MTL_FN(rt_end)(uint64_t handle) {
             if (rti >= 0 && (size_t)rti < ctx->rtLen) {
                 ctx->rtSlots[rti].pendingClear = NO;
                 ctx->rtSlots[rti].pendingDepthClear = NO;
+                ctx->rtSlots[rti].pendingStencilClear = NO;
             }
             ctx->rtDepth -= 1;
             return 0;
@@ -3091,6 +3095,7 @@ void FLETCH_MTL_FN(rt_pop_discard)(uint64_t handle) {
     if (rti >= 0 && (size_t)rti < ctx->rtLen) {
         ctx->rtSlots[rti].pendingClear = NO;
         ctx->rtSlots[rti].pendingDepthClear = NO;
+        ctx->rtSlots[rti].pendingStencilClear = NO;
         ctx->rtSlots[rti].msaaHasDrawn = 0u;
     }
     ctx->rtDepth -= 1;
@@ -3114,6 +3119,7 @@ void FLETCH_MTL_FN(abort_frame)(uint64_t handle) {
         ctx->frameOpen = NO;
         ctx->pendingClear = NO;
         ctx->pendingDepthClear = NO;
+        ctx->pendingStencilClear = NO;
         ctx->hasSubmitted = NO;
         ctx->shadowActive = NO;
         ctx->shadowPendingClear = NO;
@@ -3396,11 +3402,13 @@ int32_t FLETCH_MTL_FN(shader_draw_tex_depth)(
         id<MTLTexture> depth = ensure_depth_texture(ctx, target);
         if (target == nil || depth == nil) return 0;
         if (params_bytes != NULL && params_len > 4096u) return 0;
+        BOOL useDst = (has_dst & 1) != 0;
+        BOOL forceBilinear = (has_dst & 2) != 0;
         if (ss->vsQuad != nil && depth_gen == 0u) {
-            float qx = (has_dst != 0) ? dst_x : 0.0f;
-            float qy = (has_dst != 0) ? dst_y : 0.0f;
-            float qw = (has_dst != 0) ? dst_w : active_viewport_w(ctx);
-            float qh = (has_dst != 0) ? dst_h : active_viewport_h(ctx);
+            float qx = useDst ? dst_x : 0.0f;
+            float qy = useDst ? dst_y : 0.0f;
+            float qw = useDst ? dst_w : active_viewport_w(ctx);
+            float qh = useDst ? dst_h : active_viewport_h(ctx);
             if (!isfinite(qx) || !isfinite(qy) || !isfinite(qw) || !isfinite(qh) || qw <= 0.0f || qh <= 0.0f) {
                 return 1;
             }
@@ -3412,7 +3420,7 @@ int32_t FLETCH_MTL_FN(shader_draw_tex_depth)(
             };
             return FLETCH_MTL_FN(shader_draw_quads)(handle, slot, gen, tex_slot, tex_gen, frame_bytes, frame_len, params_bytes, params_len, single_quad, 16u);
         }
-        BOOL useExtra = (has_dst != 0);
+        BOOL useExtra = useDst;
         int32_t ex = 0, ey = 0, ew = 0, eh = 0;
         if (useExtra) {
             if (!isfinite(dst_x) || !isfinite(dst_y) || !isfinite(dst_w) || !isfinite(dst_h) || dst_w <= 0.0f || dst_h <= 0.0f) {
@@ -3448,6 +3456,8 @@ int32_t FLETCH_MTL_FN(shader_draw_tex_depth)(
             if (srcTex == target || is_active_rt_tex_slot(ctx, tex_slot, tex_gen)) {
                 srcTex = ctx->whiteTex;
                 srcSamp = ctx->samplers[0];
+            } else if (forceBilinear) {
+                srcSamp = ctx->samplers[10];
             }
             id<MTLTexture> dTex = ctx->dummyShadowTex;
             if (depth_gen != 0u && (size_t)depth_slot < ctx->texLen && !is_active_rt_tex_slot(ctx, depth_slot, depth_gen)) {
@@ -4676,6 +4686,7 @@ int32_t FLETCH_MTL_FN(draw_skybox_3d)(
     }
     @autoreleasepool {
         FLETCH_MTL_CTX *ctx = (__bridge FLETCH_MTL_CTX *)(void *)(uintptr_t)handle;
+        if (ctx->shadowActive) return 0;
         id<MTLTexture> target = active_target_texture(ctx);
         id<MTLTexture> depth = ensure_depth_texture(ctx, target);
         if (target == nil || depth == nil) return 0;
