@@ -1895,3 +1895,55 @@ test "B17 render2d parity: sample_aux samplers, CPU wrap/select, DoF NaN guard, 
     assert sharp.0 > 0.9f32 && blurry.0 > 0.3f32 && blurry.0 < 0.7f32
 }
 
+test "B18P2 render2d: PostFx sub-rect local UV and NaN guards, Batcher guards, HDR repeat wrap" {
+    let nan = 0.0f32 / 0.0f32
+    // 1. PostFxPass constructors sanitize NaN inputs cleanly.
+    let p_bl = PostFxPass.bloom(nan, nan, nan)
+    assert std.f32.is_finite(p_bl.p0) && std.f32.is_finite(p_bl.p1) && std.f32.is_finite(p_bl.p2)
+    let p_agx = PostFxPass.agx(nan, nan, nan, nan)
+    assert p_agx.p0 == 1.0f32 && p_agx.p2 == 2.2f32
+    let p_ssr = PostFxPass.ssr(nan, nan, nan, nan)
+    assert p_ssr.p0 == 0.0f32 && p_ssr.p1 == 32.0f32
+
+    // 2. Batcher rejects TextureId.NONE and NaN dimensions.
+    let b = Batcher.new()
+    b.push_textured_quad_axis(fletch_core.TextureId.NONE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 8.0f32, 8.0f32, fletch_core.WHITE)
+    b.push_rect(fletch_core.RectF.new(0.0f32, 0.0f32, nan, 8.0f32), fletch_core.WHITE)
+    b.push_rect_lines(fletch_core.RectF.new(0.0f32, 0.0f32, 8.0f32, 8.0f32), nan, fletch_core.WHITE)
+    b.push_circle(math.Vec2.ZERO, nan, fletch_core.WHITE)
+    assert b.vertices.len() == 0u64
+
+    // 3. HDR bilinear Repeat wraps modulo width instead of clamping at edge, and NaN UV returns safe default.
+    let textures = TextureSlotMap.new()
+    let hdr_px: Vec<f32> = [
+        1.0f32, 0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 1.0f32, 0.0f32, 1.0f32,
+    ]
+    let htex = textures.insert_hdr(2u32, 1u32)
+    textures.slots[htex.id.to_u64()].hdr_pixels = move hdr_px
+    textures.set_filter(htex, .Bilinear)
+    textures.set_wrap(htex, .Repeat)
+    let wrapped = textures.sample_rgba_f32(htex, 0.0f32, 0.5f32)
+    assert wrapped.0 > 0.4f32 && wrapped.1 > 0.4f32
+    let nan_s = textures.sample_rgba_f32(htex, nan, 0.5f32)
+    assert nan_s.0 == 0.0f32 && nan_s.1 == 0.0f32
+    assert textures.sample_depth_f32(htex, nan, 0.5f32) == 1.0f32
+
+    // 4. apply_postfx_cpu_depth uses local dst UV (center of sub-rect samples u=0.5, not fb center).
+    let src_img = image.Image { w: 4u32, h: 1u32, pixels: [
+        255u8, 0u8, 0u8, 255u8,
+        0u8, 255u8, 0u8, 255u8,
+        0u8, 0u8, 255u8, 255u8,
+        255u8, 255u8, 255u8, 255u8,
+    ] }
+    let stex = textures.insert(src_img)
+    textures.set_filter(stex, .Point)
+    let fb = Framebuffer.new(16u32, 4u32)
+    apply_postfx_cpu_depth(mut fb, textures, stex, fletch_core.TextureId.NONE, fletch_core.RectF.new(8.0f32, 0.0f32, 4.0f32, 4.0f32), PostFxPass.passthrough(), 0.0f32)
+    let p_left = fb.get_pixel(8u32, 2u32)
+    let p_right = fb.get_pixel(11u32, 2u32)
+    assert p_left.r > 200u8 && p_left.g < 20u8
+    assert p_right.r > 200u8 && p_right.g > 200u8 && p_right.b > 200u8
+    apply_postfx_cpu_depth(mut fb, textures, stex, fletch_core.TextureId.NONE, fletch_core.RectF.new(nan, 0.0f32, 4.0f32, 4.0f32), PostFxPass.passthrough(), 0.0f32)
+}
+

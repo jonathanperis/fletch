@@ -244,7 +244,7 @@ export async function mountNebulaWeb({
   };
   const onKeyDown = (ev) => {
     if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
-    if (ev.code === "KeyV") { nebExtraFlags ^= 1; return; }
+    if (ev.code === "KeyV") { if (!ev.repeat) nebExtraFlags ^= 1; return; }
     const b = keyBit(ev.code);
     if (b) {
       if ((keyMask & b) === 0) pressedMask |= b;
@@ -491,8 +491,8 @@ export async function mountTerraWeb({
   };
   const onKeyDown = (ev) => {
     if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
-    if (ev.code === "KeyV") { terraInspector ^= 1; return; }
-    if (ev.code === "Space") { terraShockwave = 2; ev.preventDefault(); return; }
+    if (ev.code === "KeyV") { if (!ev.repeat) terraInspector ^= 1; return; }
+    if (ev.code === "Space") { if (!ev.repeat) terraShockwave = 2; ev.preventDefault(); return; }
     const b = keyBit(ev.code);
     if (b) {
       if ((keyMask & b) === 0) pressedMask |= b;
@@ -712,7 +712,7 @@ export async function mountCollisionArenaWeb({
   let lastX = 0;
   let lastY = 0;
   const onKeyDown = (ev) => {
-    if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+    if (ev.metaKey || ev.ctrlKey || ev.altKey || ev.repeat) return;
     switch (ev.code) {
       case "Digit1": pressedMask |= 1; break;
       case "Digit2": pressedMask |= 2; break;
@@ -889,7 +889,7 @@ export async function mountShowcaseWeb({
   let smoothWasmMs = 0;
 
   const onKeyDown = (ev) => {
-    if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+    if (ev.metaKey || ev.ctrlKey || ev.altKey || ev.repeat) return;
     if (ev.code === "KeyL") { flags ^= 1; texWarm = false; }
     else if (ev.code === "KeyV") flags ^= 2;
     else if (ev.code === "KeyR") { yaw = 0.45; pitch = 0.21; zoom = 9.4; autoOrbit = true; }
@@ -934,6 +934,7 @@ export async function mountShowcaseWeb({
       c2desc.p, 8, c2draw.p, 8, c2src.p, 65536,
       v3t.p, lim.maxV3 * 4, tmd.p, 8 * 4, tmt.p, lim.maxV3 * 4, tc.p, 4,
     ) >>> 0;
+    const wasmBuildMs = performance.now() - wt0;
     if (ok) {
       const eh = new Uint32Array(e.memory.buffer, s.ehdr.p, 16);
       const tCounts = new Uint32Array(e.memory.buffer, tc.p, 4);
@@ -956,8 +957,7 @@ export async function mountShowcaseWeb({
       backend.syncTangents3D(v3Tangs, mDescs, mTangs);
       const out = backend.renderPrepared(e, s);
       if (out) {
-        const wt = performance.now() - wt0;
-        smoothWasmMs = smoothWasmMs === 0 ? wt : smoothWasmMs * 0.8 + wt * 0.2;
+        smoothWasmMs = smoothWasmMs === 0 ? wasmBuildMs : smoothWasmMs * 0.8 + wasmBuildMs * 0.2;
         texWarm = true;
         lastEnvMode = envMode;
         if (onFrame) onFrame({ ...out.d, wasmMs: smoothWasmMs });
@@ -1107,6 +1107,7 @@ export async function mountLanternHollowWeb({
       s.env.p, s.sky.p, s.ehdr.p,
       c2desc.p, 16, c2draw.p, 32, c2src.p, 131072,
     ) >>> 0;
+    const wasmBuildMs = performance.now() - wt0;
     if (ok) {
       const eh = new Uint32Array(e.memory.buffer, s.ehdr.p, 16);
       const c2dDescC = eh[14] & 0xFFFF;
@@ -1118,8 +1119,7 @@ export async function mountLanternHollowWeb({
       if (backend.syncShaders2D) backend.syncShaders2D(descs2, src2, draws2);
       const out = backend.renderPrepared(e, s);
       if (out) {
-        const wt = performance.now() - wt0;
-        smoothWasmMs = smoothWasmMs === 0 ? wt : smoothWasmMs * 0.8 + wt * 0.2;
+        smoothWasmMs = smoothWasmMs === 0 ? wasmBuildMs : smoothWasmMs * 0.8 + wasmBuildMs * 0.2;
         texWarm = true;
         if (onFrame) onFrame({ ...out.d, wasmMs: smoothWasmMs });
       }
