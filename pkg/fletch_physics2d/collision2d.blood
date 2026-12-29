@@ -6256,6 +6256,203 @@ priv fn sweep_convex_vs_slot_2d(
     }
 }
 
+priv fn cw2d_sweep_bullet_one(
+    mut pw: PhysicsWorld2D,
+    mut cw: CollisionWorld2D,
+    bi: u64,
+    up_dir: Vec2D,
+    dt: f32,
+    dt64: f64,
+    scale: f64,
+    rest_thresh: f64,
+) -> (bool, u64) {
+    let b = pw.bodies[bi]
+    if !b.alive || b.kind != .Dynamic || !b.is_bullet || b.is_sleeping || b.is_sensor { return (false, 0u64) }
+    let prev_frac = if bi < pw.ccd_adv_frac.len() { pw.ccd_adv_frac[bi] } else { 0.0f32 }
+    if prev_frac < 0.0f32 { return (false, 0u64) }
+    let use_pre = prev_frac > 0.0f32 && bi < pw.ccd_pre_pos.len() && bi < pw.ccd_pre_vel.len() && bi < pw.ccd_pre_ang_vel.len()
+    let start_p = if use_pre { pw.ccd_pre_pos[bi] } else { b.pos }
+    let sweep_vel = if use_pre { pw.ccd_pre_vel[bi] } else { b.vel }
+    let sweep_ang_vel = if use_pre { pw.ccd_pre_ang_vel[bi] } else { b.ang_vel }
+    let max_t = if prev_frac > 0.0f32 { prev_frac.to_f64() } else { 1.0 }
+    let spd = sweep_vel.length()
+    let min_ext = std.f32.max(pw2d_min_body_extent(pw, b), 0.01f32)
+    if !std.f32.is_finite(spd) || spd * dt <= 0.25f32 * min_ext { return (false, 0u64) }
+    let b_sw = b.duplicate()
+    b_sw.pos = start_p
+    b_sw.vel = sweep_vel
+    b_sw.ang_vel = sweep_ang_vel
+    let ab0 = pw2d_body_aabb(pw, b_sw)
+    if !ab0.0 { return (false, 0u64) }
+    let d64 = v2d(sweep_vel.x.to_f64() * dt64, sweep_vel.y.to_f64() * dt64)
+    let pad = 0.1f32 * scale.to_f32()
+    let qx0 = std.f32.min(ab0.1, ab0.1 + d64.x.to_f32()) - pad
+    let qy0 = std.f32.min(ab0.2, ab0.2 + d64.y.to_f32()) - pad
+    let qx1 = std.f32.max(ab0.3, ab0.3 + d64.x.to_f32()) + pad
+    let qy1 = std.f32.max(ab0.4, ab0.4 + d64.y.to_f32()) + pad
+    let body_filter = if bi < cw.body_mirror_scratch.len() && cw.body_mirror_scratch[bi] != 0xFFFFFFFFu32 {
+        let ms = cw.body_mirror_scratch[bi].to_u64()
+        if ms < cw.slots.len() && cw.slots[ms].alive {
+            cw.slots[ms].filter
+        } else {
+            fletch_core.CollisionFilter {
+                contents: if b.layer != 0u32 { b.layer } else { fletch_core.CONTENTS_MOVEABLE },
+                mask: b.mask, solver_mask: b.solver_mask, group: b.cgroup, sub_group: b.sub_group, flags: b.cflags,
+            }
+        }
+    } else {
+        fletch_core.CollisionFilter {
+            contents: if b.layer != 0u32 { b.layer } else { fletch_core.CONTENTS_MOVEABLE },
+            mask: b.mask, solver_mask: b.solver_mask, group: b.cgroup, sub_group: b.sub_group, flags: b.cflags,
+        }
+    }
+    let na = match b.shape {
+        .Compound { compound } => match pw2d_get_compound_slot(pw, compound) { .Some(ci) => pw.compounds[ci].compound.parts.len(), .None => 0u64 },
+        _ => 1u64,
+    }
+    let bp64 = v2d_from(start_p)
+    let bc = b.rot_c.to_f64(); let bs = b.rot_s.to_f64()
+    let hit_any = false
+    let best_t = max_t
+    let best_n = v2d(0.0, -1.0)
+    let best_pt = bp64
+    let best_surf = fletch_core.SurfacePropId.DEFAULT
+    let best_si = 0u64
+    for ka in 0..na {
+        let (sub, wp, pc, ps) = match b.shape {
+            .Circle { radius } => (SubShape2D.Circle { radius }, bp64, bc, bs),
+            .Box { half_w, half_h } => (SubShape2D.Box { half_w, half_h }, bp64, bc, bs),
+            .Capsule { radius, half_height } => (SubShape2D.Capsule { radius, half_height }, bp64, bc, bs),
+            .ConvexPoly { poly } => (SubShape2D.ConvexPoly { poly }, bp64, bc, bs),
+            .Compound { compound } => {
+                let .Some(ci) = pw2d_get_compound_slot(pw, compound) else { continue }
+                let pt = pw.compounds[ci].compound.parts[ka]
+                let ang = b.angle.to_f64() + pt.local_rot.to_f64()
+                (pt.shape, v2d_add(bp64, v2d_rot(v2d_from(pt.local_pos), bc, bs)), std.f64.cos(ang), std.f64.sin(ang))
+            }
+        }
+        let ext = pw2d_extract_subshape_world(pw, sub, wp, pc, ps)
+        if !ext.0 { continue }
+        if cw.static_bvh_nodes.len() > 0u64 {
+            let nc = collision2d_bvh_aabb_candidates(cw.static_bvh_nodes, cw.static_bvh_slots, qx0, qy0, qx1, qy1, mut cw.cand_scratch)
+            for ci in 0..nc {
+                let si = cw.cand_scratch[ci].to_u64()
+                if si >= cw.slots.len() { continue }
+                let cs = cw.slots[si]
+                if !cs.alive || cs.filter.is_disabled() || cs.filter.is_sensor() { continue }
+                if !cs.owner_body.is_none() && pw.is_valid(cs.owner_body) { continue }
+                if !body_filter.can_solve(cs.filter) { continue }
+                if cs.max_x < qx0 || cs.min_x > qx1 || cs.max_y < qy0 || cs.min_y > qy1 { continue }
+                let sr = sweep_convex_vs_slot_2d(cw, ext.1, d64, si, up_dir, best_t)
+                if sr.0 && sr.1 < best_t {
+                    hit_any = true; best_t = sr.1; best_n = sr.2; best_pt = sr.3; best_surf = sr.4; best_si = si
+                }
+            }
+        }
+        for ei in 0..cw.unmirrored_dyn_scratch.len() {
+            let e = cw.unmirrored_dyn_scratch[ei]
+            if e.min_x > qx1 { break }
+            if e.max_x < qx0 || e.max_y < qy0 || e.min_y > qy1 { continue }
+            let si = e.slot.to_u64()
+            if si >= cw.slots.len() { continue }
+            let cs = cw.slots[si]
+            if !cs.alive || cs.filter.is_disabled() || cs.filter.is_sensor() { continue }
+            if !cs.owner_body.is_none() && pw.is_valid(cs.owner_body) { continue }
+            if !body_filter.can_solve(cs.filter) { continue }
+            let sr = sweep_convex_vs_slot_2d(cw, ext.1, d64, si, up_dir, best_t)
+            if sr.0 && sr.1 < best_t {
+                hit_any = true; best_t = sr.1; best_n = sr.2; best_pt = sr.3; best_surf = sr.4; best_si = si
+            }
+        }
+    }
+    if !hit_any { return (false, 0u64) }
+    let resweep_partner = false
+    let resweep_idx = 0u64
+    if prev_frac > 0.0f32 && bi < pw.ccd_partner.len() {
+        let p_raw = pw.ccd_partner[bi]
+        if p_raw != 0xFFFFFFFFu32 {
+            let pj = p_raw.to_u64()
+            if pj < pw.bodies.len() && pj < pw.ccd_pre_pos.len() && pj < pw.ccd_pre_vel.len() && pj < pw.ccd_pre_ang_vel.len() && pj < pw.ccd_adv_frac.len() {
+                pw.bodies[pj].pos = pw.ccd_pre_pos[pj]
+                pw.bodies[pj].vel = pw.ccd_pre_vel[pj]
+                pw.bodies[pj].ang_vel = pw.ccd_pre_ang_vel[pj]
+                pw.ccd_adv_frac[pj] = 0.0f32
+                if pj < pw.ccd_partner.len() && pw.ccd_partner[pj] == bi.to_u32() {
+                    pw.ccd_partner[pj] = 0xFFFFFFFFu32
+                }
+                pw2d_purge_contact_pair(mut pw, bi.to_u32(), b.gen, pj.to_u32(), pw.bodies[pj].gen)
+                pw2d_sync_body_proxy(mut pw, pj)
+                if pj < bi && pw.bodies[pj].alive && pw.bodies[pj].kind == .Dynamic && pw.bodies[pj].is_bullet && !pw.bodies[pj].is_sleeping && !pw.bodies[pj].is_sensor {
+                    resweep_partner = true
+                    resweep_idx = pj
+                }
+            }
+            pw.ccd_partner[bi] = 0xFFFFFFFFu32
+        }
+    }
+    pw.bodies[bi].vel = sweep_vel
+    pw.bodies[bi].ang_vel = sweep_ang_vel
+    let n_out = v2d_norm_or(best_n, v2d(0.0, -1.0))
+    let n_ab = v2d_neg(n_out)
+    let coord_max = std.f64.max(std.f64.abs(start_p.x.to_f64()), std.f64.abs(start_p.y.to_f64()))
+    let back = std.f64.max(1e-4 * scale, coord_max * 1e-5)
+    let new_p = math.Vec2.new(
+        (start_p.x.to_f64() + d64.x * best_t + n_out.x * back).to_f32(),
+        (start_p.y.to_f64() + d64.y * best_t + n_out.y * back).to_f32(),
+    )
+    if new_p.is_finite() { pw.bodies[bi].pos = new_p }
+    if bi < pw.ccd_adv_frac.len() {
+        pw.ccd_adv_frac[bi] = if best_t > 0.0 { best_t.to_f32() } else { -1.0f32 }
+    }
+    let ra_x = best_pt.x - pw.bodies[bi].pos.x.to_f64()
+    let ra_y = best_pt.y - pw.bodies[bi].pos.y.to_f64()
+    let wa = sweep_ang_vel.to_f64()
+    let rvx = -(sweep_vel.x.to_f64() - wa * ra_y)
+    let rvy = -(sweep_vel.y.to_f64() + wa * ra_x)
+    let vn = rvx * n_ab.x + rvy * n_ab.y
+    if vn < 0.0 {
+        let ima = b.inv_mass.to_f64()
+        let iia = if b.fixed_rotation { 0.0 } else { b.inv_inertia.to_f64() }
+        let ra_x_n = ra_x * n_ab.y - ra_y * n_ab.x
+        let isum = ima + ra_x_n * ra_x_n * iia
+        if isum > 0.0 && std.f64.is_finite(isum) {
+            let sp = cw.surfaces.get(best_surf)
+            let ra = if std.f32.is_finite(b.restitution) { std.f32.clamp(b.restitution, 0.0f32, 1.0f32) } else { 0.0f32 }
+            let rb = if std.f32.is_finite(sp.restitution) { std.f32.clamp(sp.restitution, 0.0f32, 1.0f32) } else { 0.0f32 }
+            let e = if -vn >= rest_thresh { std.f32.max(ra, rb).to_f64() } else { 0.0 }
+            let j_imp = (-(1.0 + e) * vn) / isum
+            if std.f64.is_finite(j_imp) {
+                let nva = math.Vec2.new((sweep_vel.x.to_f64() - n_ab.x * j_imp * ima).to_f32(), (sweep_vel.y.to_f64() - n_ab.y * j_imp * ima).to_f32())
+                if nva.is_finite() { pw.bodies[bi].vel = nva }
+                if iia > 0.0 {
+                    let nwa = (wa - ra_x_n * j_imp * iia).to_f32()
+                    if std.f32.is_finite(nwa) { pw.bodies[bi].ang_vel = nwa }
+                }
+                let tx = -n_ab.y; let ty = n_ab.x
+                let vt = rvx * tx + rvy * ty
+                let ra_x_t = ra_x * ty - ra_y * tx
+                let tsum = ima + ra_x_t * ra_x_t * iia
+                let fa = if std.f32.is_finite(b.friction) && b.friction > 0.0f32 { std.f32.clamp(b.friction, 0.0f32, 4.0f32).to_f64() } else { 0.0 }
+                let fb = if std.f32.is_finite(sp.friction) && sp.friction > 0.0f32 { std.f32.clamp(sp.friction, 0.0f32, 4.0f32).to_f64() } else { 0.0 }
+                let mu = if fa * fb > 0.0 && std.f64.is_finite(fa * fb) { std.f64.sqrt(fa * fb) } else { 0.0 }
+                if tsum > 0.0 && mu > 0.0 && std.f64.is_finite(tsum) {
+                    let jt = std.f64.clamp(-vt / tsum, -mu * j_imp, mu * j_imp)
+                    let nv_cur = pw.bodies[bi].vel
+                    let nvf = math.Vec2.new((nv_cur.x.to_f64() - tx * jt * ima).to_f32(), (nv_cur.y.to_f64() - ty * jt * ima).to_f32())
+                    if nvf.is_finite() { pw.bodies[bi].vel = nvf }
+                    if iia > 0.0 {
+                        let nwf = (pw.bodies[bi].ang_vel.to_f64() - ra_x_t * jt * iia).to_f32()
+                        if std.f32.is_finite(nwf) { pw.bodies[bi].ang_vel = nwf }
+                    }
+                }
+            }
+        }
+    }
+    let _ = best_si
+    pw2d_sync_body_proxy(mut pw, bi)
+    (resweep_partner, resweep_idx)
+}
+
 priv fn cw2d_bullet_ccd(mut pw: PhysicsWorld2D, mut cw: CollisionWorld2D, up_dir: Vec2D, dt: f32) {
     if pw.bullet_count == 0u32 || !std.f32.is_finite(dt) || dt <= 0.0f32 { return }
     let n_bodies = pw.bodies.len()
@@ -6263,180 +6460,10 @@ priv fn cw2d_bullet_ccd(mut pw: PhysicsWorld2D, mut cw: CollisionWorld2D, up_dir
     let scale = std.f32.max(pw.length_units_per_meter, 0.001f32).to_f64()
     let rest_thresh = 1.0 * scale
     for bi in 0..n_bodies {
-        let b = pw.bodies[bi]
-        if !b.alive || b.kind != .Dynamic || !b.is_bullet || b.is_sleeping || b.is_sensor { continue }
-        let prev_frac = if bi < pw.ccd_adv_frac.len() { pw.ccd_adv_frac[bi] } else { 0.0f32 }
-        if prev_frac < 0.0f32 { continue }
-        let use_pre = prev_frac > 0.0f32 && bi < pw.ccd_pre_pos.len() && bi < pw.ccd_pre_vel.len() && bi < pw.ccd_pre_ang_vel.len()
-        let start_p = if use_pre { pw.ccd_pre_pos[bi] } else { b.pos }
-        let sweep_vel = if use_pre { pw.ccd_pre_vel[bi] } else { b.vel }
-        let sweep_ang_vel = if use_pre { pw.ccd_pre_ang_vel[bi] } else { b.ang_vel }
-        let max_t = if prev_frac > 0.0f32 { prev_frac.to_f64() } else { 1.0 }
-        let spd = sweep_vel.length()
-        let min_ext = std.f32.max(pw2d_min_body_extent(pw, b), 0.01f32)
-        if !std.f32.is_finite(spd) || spd * dt <= 0.25f32 * min_ext { continue }
-        let b_sw = b.duplicate()
-        b_sw.pos = start_p
-        b_sw.vel = sweep_vel
-        b_sw.ang_vel = sweep_ang_vel
-        let ab0 = pw2d_body_aabb(pw, b_sw)
-        if !ab0.0 { continue }
-        let d64 = v2d(sweep_vel.x.to_f64() * dt64, sweep_vel.y.to_f64() * dt64)
-        let pad = 0.1f32 * scale.to_f32()
-        let qx0 = std.f32.min(ab0.1, ab0.1 + d64.x.to_f32()) - pad
-        let qy0 = std.f32.min(ab0.2, ab0.2 + d64.y.to_f32()) - pad
-        let qx1 = std.f32.max(ab0.3, ab0.3 + d64.x.to_f32()) + pad
-        let qy1 = std.f32.max(ab0.4, ab0.4 + d64.y.to_f32()) + pad
-        let body_filter = if bi < cw.body_mirror_scratch.len() && cw.body_mirror_scratch[bi] != 0xFFFFFFFFu32 {
-            let ms = cw.body_mirror_scratch[bi].to_u64()
-            if ms < cw.slots.len() && cw.slots[ms].alive {
-                cw.slots[ms].filter
-            } else {
-                fletch_core.CollisionFilter {
-                    contents: if b.layer != 0u32 { b.layer } else { fletch_core.CONTENTS_MOVEABLE },
-                    mask: b.mask, solver_mask: b.solver_mask, group: b.cgroup, sub_group: b.sub_group, flags: b.cflags,
-                }
-            }
-        } else {
-            fletch_core.CollisionFilter {
-                contents: if b.layer != 0u32 { b.layer } else { fletch_core.CONTENTS_MOVEABLE },
-                mask: b.mask, solver_mask: b.solver_mask, group: b.cgroup, sub_group: b.sub_group, flags: b.cflags,
-            }
+        let rb = cw2d_sweep_bullet_one(mut pw, mut cw, bi, up_dir, dt, dt64, scale, rest_thresh)
+        if rb.0 {
+            let _ = cw2d_sweep_bullet_one(mut pw, mut cw, rb.1, up_dir, dt, dt64, scale, rest_thresh)
         }
-        let na = match b.shape {
-            .Compound { compound } => match pw2d_get_compound_slot(pw, compound) { .Some(ci) => pw.compounds[ci].compound.parts.len(), .None => 0u64 },
-            _ => 1u64,
-        }
-        let bp64 = v2d_from(start_p)
-        let bc = b.rot_c.to_f64(); let bs = b.rot_s.to_f64()
-        let hit_any = false
-        let best_t = max_t
-        let best_n = v2d(0.0, -1.0)
-        let best_pt = bp64
-        let best_surf = fletch_core.SurfacePropId.DEFAULT
-        let best_si = 0u64
-        for ka in 0..na {
-            let (sub, wp, pc, ps) = match b.shape {
-                .Circle { radius } => (SubShape2D.Circle { radius }, bp64, bc, bs),
-                .Box { half_w, half_h } => (SubShape2D.Box { half_w, half_h }, bp64, bc, bs),
-                .Capsule { radius, half_height } => (SubShape2D.Capsule { radius, half_height }, bp64, bc, bs),
-                .ConvexPoly { poly } => (SubShape2D.ConvexPoly { poly }, bp64, bc, bs),
-                .Compound { compound } => {
-                    let .Some(ci) = pw2d_get_compound_slot(pw, compound) else { continue }
-                    let pt = pw.compounds[ci].compound.parts[ka]
-                    let ang = b.angle.to_f64() + pt.local_rot.to_f64()
-                    (pt.shape, v2d_add(bp64, v2d_rot(v2d_from(pt.local_pos), bc, bs)), std.f64.cos(ang), std.f64.sin(ang))
-                }
-            }
-            let ext = pw2d_extract_subshape_world(pw, sub, wp, pc, ps)
-            if !ext.0 { continue }
-            if cw.static_bvh_nodes.len() > 0u64 {
-                let nc = collision2d_bvh_aabb_candidates(cw.static_bvh_nodes, cw.static_bvh_slots, qx0, qy0, qx1, qy1, mut cw.cand_scratch)
-                for ci in 0..nc {
-                    let si = cw.cand_scratch[ci].to_u64()
-                    if si >= cw.slots.len() { continue }
-                    let cs = cw.slots[si]
-                    if !cs.alive || cs.filter.is_disabled() || cs.filter.is_sensor() { continue }
-                    if !cs.owner_body.is_none() && pw.is_valid(cs.owner_body) { continue }
-                    if !body_filter.can_solve(cs.filter) { continue }
-                    if cs.max_x < qx0 || cs.min_x > qx1 || cs.max_y < qy0 || cs.min_y > qy1 { continue }
-                    let sr = sweep_convex_vs_slot_2d(cw, ext.1, d64, si, up_dir, best_t)
-                    if sr.0 && sr.1 < best_t {
-                        hit_any = true; best_t = sr.1; best_n = sr.2; best_pt = sr.3; best_surf = sr.4; best_si = si
-                    }
-                }
-            }
-            for ei in 0..cw.unmirrored_dyn_scratch.len() {
-                let e = cw.unmirrored_dyn_scratch[ei]
-                if e.min_x > qx1 { break }
-                if e.max_x < qx0 || e.max_y < qy0 || e.min_y > qy1 { continue }
-                let si = e.slot.to_u64()
-                if si >= cw.slots.len() { continue }
-                let cs = cw.slots[si]
-                if !cs.alive || cs.filter.is_disabled() || cs.filter.is_sensor() { continue }
-                if !cs.owner_body.is_none() && pw.is_valid(cs.owner_body) { continue }
-                if !body_filter.can_solve(cs.filter) { continue }
-                let sr = sweep_convex_vs_slot_2d(cw, ext.1, d64, si, up_dir, best_t)
-                if sr.0 && sr.1 < best_t {
-                    hit_any = true; best_t = sr.1; best_n = sr.2; best_pt = sr.3; best_surf = sr.4; best_si = si
-                }
-            }
-        }
-        if !hit_any { continue }
-        if prev_frac > 0.0f32 && bi < pw.ccd_partner.len() {
-            let p_raw = pw.ccd_partner[bi]
-            if p_raw != 0xFFFFFFFFu32 {
-                let pj = p_raw.to_u64()
-                if pj < pw.bodies.len() && pj < pw.ccd_pre_pos.len() && pj < pw.ccd_pre_vel.len() && pj < pw.ccd_pre_ang_vel.len() && pj < pw.ccd_adv_frac.len() {
-                    pw.bodies[pj].pos = pw.ccd_pre_pos[pj]
-                    pw.bodies[pj].vel = pw.ccd_pre_vel[pj]
-                    pw.bodies[pj].ang_vel = pw.ccd_pre_ang_vel[pj]
-                    pw.ccd_adv_frac[pj] = 0.0f32
-                    pw2d_sync_body_proxy(mut pw, pj)
-                }
-                pw.ccd_partner[bi] = 0xFFFFFFFFu32
-            }
-        }
-        pw.bodies[bi].vel = sweep_vel
-        pw.bodies[bi].ang_vel = sweep_ang_vel
-        let n_out = v2d_norm_or(best_n, v2d(0.0, -1.0))
-        let n_ab = v2d_neg(n_out)
-        let coord_max = std.f64.max(std.f64.abs(start_p.x.to_f64()), std.f64.abs(start_p.y.to_f64()))
-        let back = std.f64.max(1e-4 * scale, coord_max * 1e-5)
-        let new_p = math.Vec2.new(
-            (start_p.x.to_f64() + d64.x * best_t + n_out.x * back).to_f32(),
-            (start_p.y.to_f64() + d64.y * best_t + n_out.y * back).to_f32(),
-        )
-        if new_p.is_finite() { pw.bodies[bi].pos = new_p }
-        if bi < pw.ccd_adv_frac.len() {
-            pw.ccd_adv_frac[bi] = if best_t > 0.0 { best_t.to_f32() } else { -1.0f32 }
-        }
-        let ra_x = best_pt.x - pw.bodies[bi].pos.x.to_f64()
-        let ra_y = best_pt.y - pw.bodies[bi].pos.y.to_f64()
-        let wa = sweep_ang_vel.to_f64()
-        let rvx = -(sweep_vel.x.to_f64() - wa * ra_y)
-        let rvy = -(sweep_vel.y.to_f64() + wa * ra_x)
-        let vn = rvx * n_ab.x + rvy * n_ab.y
-        if vn < 0.0 {
-            let ima = b.inv_mass.to_f64()
-            let iia = if b.fixed_rotation { 0.0 } else { b.inv_inertia.to_f64() }
-            let ra_x_n = ra_x * n_ab.y - ra_y * n_ab.x
-            let isum = ima + ra_x_n * ra_x_n * iia
-            if isum > 0.0 && std.f64.is_finite(isum) {
-                let sp = cw.surfaces.get(best_surf)
-                let ra = if std.f32.is_finite(b.restitution) { std.f32.clamp(b.restitution, 0.0f32, 1.0f32) } else { 0.0f32 }
-                let rb = if std.f32.is_finite(sp.restitution) { std.f32.clamp(sp.restitution, 0.0f32, 1.0f32) } else { 0.0f32 }
-                let e = if -vn >= rest_thresh { std.f32.max(ra, rb).to_f64() } else { 0.0 }
-                let j_imp = (-(1.0 + e) * vn) / isum
-                if std.f64.is_finite(j_imp) {
-                    let nva = math.Vec2.new((sweep_vel.x.to_f64() - n_ab.x * j_imp * ima).to_f32(), (sweep_vel.y.to_f64() - n_ab.y * j_imp * ima).to_f32())
-                    if nva.is_finite() { pw.bodies[bi].vel = nva }
-                    if iia > 0.0 {
-                        let nwa = (wa - ra_x_n * j_imp * iia).to_f32()
-                        if std.f32.is_finite(nwa) { pw.bodies[bi].ang_vel = nwa }
-                    }
-                    let tx = -n_ab.y; let ty = n_ab.x
-                    let vt = rvx * tx + rvy * ty
-                    let ra_x_t = ra_x * ty - ra_y * tx
-                    let tsum = ima + ra_x_t * ra_x_t * iia
-                    let fa = if std.f32.is_finite(b.friction) && b.friction > 0.0f32 { std.f32.clamp(b.friction, 0.0f32, 4.0f32).to_f64() } else { 0.0 }
-                    let fb = if std.f32.is_finite(sp.friction) && sp.friction > 0.0f32 { std.f32.clamp(sp.friction, 0.0f32, 4.0f32).to_f64() } else { 0.0 }
-                    let mu = if fa * fb > 0.0 && std.f64.is_finite(fa * fb) { std.f64.sqrt(fa * fb) } else { 0.0 }
-                    if tsum > 0.0 && mu > 0.0 && std.f64.is_finite(tsum) {
-                        let jt = std.f64.clamp(-vt / tsum, -mu * j_imp, mu * j_imp)
-                        let nv_cur = pw.bodies[bi].vel
-                        let nvf = math.Vec2.new((nv_cur.x.to_f64() - tx * jt * ima).to_f32(), (nv_cur.y.to_f64() - ty * jt * ima).to_f32())
-                        if nvf.is_finite() { pw.bodies[bi].vel = nvf }
-                        if iia > 0.0 {
-                            let nwf = (pw.bodies[bi].ang_vel.to_f64() - ra_x_t * jt * iia).to_f32()
-                            if std.f32.is_finite(nwf) { pw.bodies[bi].ang_vel = nwf }
-                        }
-                    }
-                }
-            }
-        }
-        let _ = best_si
-        pw2d_sync_body_proxy(mut pw, bi)
     }
 }
 
