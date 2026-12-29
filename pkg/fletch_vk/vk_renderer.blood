@@ -25,6 +25,7 @@ pub struct VkContext {
     pub shadow_failed: bool = false
     pub skybox: fletch_3d.Skybox3D
     pub has_ibl: bool = false
+    pub sky_dome_mesh: fletch_core.GpuMeshId = fletch_core.GpuMeshId.NONE
     pub v3_scratch: Vec<VkVertex3D>
     pub cmd_scratch: Vec<VkDrawCmd>
     pub event_scratch: Vec<VkEvent>
@@ -100,6 +101,9 @@ pub fn VkContext.new_offscreen(width: u32, height: u32) -> VkContext needs { VkS
 
 pub fn VkContext.destroy(move ctx: VkContext) needs { VkSys } {
     if ctx.handle != 0u64 {
+        if !ctx.sky_dome_mesh.is_none() && ctx.sky_dome_mesh.gen != 0u32 {
+            let _ = VkSys.mesh_destroy(ctx.handle, ctx.sky_dome_mesh.id, ctx.sky_dome_mesh.gen)
+        }
         VkSys.window_destroy(ctx.handle)
     }
 }
@@ -442,14 +446,22 @@ pub fn VkContext.draw_skybox_3d(mut ctx: VkContext, sky: fletch_3d.Skybox3D) nee
         let saved_bm = ctx.blend_mode
         let s_hi = std.f32.max(cam.z_far * 0.92f32, 0.5f32)
         let s = std.f32.clamp(cam.z_far * 0.85f32, std.f32.min(std.f32.max(cam.z_near * 2.0f32, 0.5f32), s_hi), s_hi)
-        let dome = fletch_3d.gen_sky_dome_mesh(16u32, 32u32)
+        if ctx.sky_dome_mesh.is_none() || !ctx.is_mesh_gpu_valid(ctx.sky_dome_mesh) {
+            let dome = fletch_3d.gen_sky_dome_mesh(16u32, 32u32)
+            ctx.sky_dome_mesh = ctx.load_mesh_gpu(dome)
+        }
         let xf = math.Mat4.from_scale_rotation_translation(math.Vec3.new(s, s, s), math.Quat.IDENTITY, cam.position)
         let insts: [fletch_3d.Instance3D; 1] = [fletch_3d.Instance3D.from_transform(xf, fletch_core.WHITE)]
         VkSys.set_blend_mode(ctx.handle, 0u32)
         ctx.begin_render_state_3d(fletch_core.RenderState3D { depth_test: .LessEqual, depth_write: false, cull_mode: .None, blend_mode: .Alpha })
         ctx.active_shader_3d = sky.sky_shader
         ctx.active_shader_3d_time = sky.time_sec
-        ctx.draw_mesh_instanced_3d(dome, insts, fletch_core.TextureId.NONE)
+        if !ctx.sky_dome_mesh.is_none() {
+            ctx.draw_mesh_gpu_instanced(ctx.sky_dome_mesh, insts, fletch_core.TextureId.NONE)
+        } else {
+            let dome = fletch_3d.gen_sky_dome_mesh(16u32, 32u32)
+            ctx.draw_mesh_instanced_3d(dome, insts, fletch_core.TextureId.NONE)
+        }
         ctx.flush_3d()
         ctx.active_shader_3d = saved_sh
         ctx.active_shader_3d_time = saved_t
@@ -1749,6 +1761,8 @@ pub fn VkContext.snapshot_image(mut ctx: VkContext) -> image.Image needs { VkSys
 pub fn drain_vk_events(mut ctx: VkContext) needs { VkSys } {
     ctx.input.begin_frame()
     if ctx.handle == 0u64 { return }
+    let batch_len = ctx.event_scratch.len().to_u32()
+    for _bi in 0..8u64 {
     let n = VkSys.poll_events(ctx.handle, mut ctx.event_scratch)
     for i in 0..n.to_u64() {
         let ev = ctx.event_scratch[i]
@@ -1793,6 +1807,8 @@ pub fn drain_vk_events(mut ctx: VkContext) needs { VkSys } {
         } else if ev.kind == EV_TOUCH_CANCEL {
             ctx.input.clear_all_touches()
         }
+    }
+    if n < batch_len { break }
     }
     let _ = VkSys.poll_gamepads(ctx.handle, mut ctx.gamepad_scratch)
     let drop_buf: [u8; 1024] = [0u8; 1024]

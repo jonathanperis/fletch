@@ -5711,9 +5711,13 @@ int32_t fletch_win_shader_draw_quads(
     sc.left = (LONG)x0; sc.top = (LONG)y0; sc.right = (LONG)x1; sc.bottom = (LONG)y1;
 
     size_t quad_bytes = quad_count * 64u;
+    if (quad_bytes > (size_t)UINT_MAX) return 0;
     if (c->vb_sh_quad == NULL || quad_bytes > c->vb_sh_quad_cap) {
         size_t nc = c->vb_sh_quad_cap < 4096u ? 4096u : c->vb_sh_quad_cap;
-        while (nc < quad_bytes) nc *= 2u;
+        while (nc < quad_bytes) {
+            if (nc > (size_t)UINT_MAX / 2u) { nc = (size_t)UINT_MAX; break; }
+            nc *= 2u;
+        }
         if (c->vb_sh_quad != NULL) { ID3D11Buffer_Release(c->vb_sh_quad); c->vb_sh_quad = NULL; c->vb_sh_quad_cap = 0u; }
         D3D11_BUFFER_DESC bd;
         memset(&bd, 0, sizeof(bd));

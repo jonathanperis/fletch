@@ -841,6 +841,10 @@ test "M60 Windows D3D11 PBR parity vs Headless.Software, sRGB, RenderState3D, an
         assert fletch_3d.unload_mesh_gpu(g)
         let rt = fletch_2d.load_render_texture_hdr(64u32, 48u32, 1u32)
         let dst = fletch_core.RectF.new(0.0f32, 0.0f32, 64.0f32, 48.0f32)
+        fletch_2d.begin_texture_mode(rt)
+        fletch_2d.clear_background(fletch_core.Rgba.rgb(40u8, 60u8, 90u8))
+        fletch_2d.draw_rectangle(16, 12, 32, 24, fletch_core.Rgba.rgb(220u8, 180u8, 90u8))
+        fletch_2d.end_texture_mode()
         fletch_2d.draw_postfx_depth(fletch_2d.PostFxPass.ssr(0.5f32, 24.0f32, 0.08f32, 2.0f32), fletch_2d.render_texture_color(rt), fletch_2d.render_texture_depth(rt), dst, 0.0f32)
         fletch_2d.draw_postfx(fletch_2d.PostFxPass.cas_sharpen(0.6f32), fletch_2d.render_texture_color(rt), dst, 0.0f32)
         assert fletch_2d.unload_render_texture(rt)
@@ -986,7 +990,7 @@ test "M94 Windows D3D11 GPU skeletal skinning, shadow, custom Shader3D, and clea
 }
 
 @target(os: "windows")
-test "B16 Windows D3D11 env mipmap sampler, BlendMode3D.Additive, and HDR vertex colors" {
+test "Windows D3D11 env mipmap sampler, sample_env_map, FXAA LDR parity, BlendMode3D.Additive, and HDR vertex colors" {
     let cam = fletch_3d.Camera3D {
         position: math.Vec3.new(0.0f32, 0.0f32, 4.0f32),
         target: math.Vec3.ZERO,
@@ -1002,8 +1006,40 @@ test "B16 Windows D3D11 env mipmap sampler, BlendMode3D.Additive, and HDR vertex
         assert fletch_win.OffscreenControl.d3d_is_active()
         let env_tex = fletch_2d.load_texture_from_image(env_img)
         assert fletch_2d.is_texture_valid(env_tex)
+        assert fletch_2d.gen_texture_mipmaps(env_tex)
         let rt_hdr = fletch_2d.load_render_texture_hdr(64u32, 48u32, 1u32)
         assert fletch_2d.is_render_texture_valid(rt_hdr)
+        let rt_ldr = fletch_2d.load_render_texture(64u32, 48u32)
+        assert fletch_2d.is_render_texture_valid(rt_ldr)
+
+        let env_sh = fletch_3d.load_shader_3d_wgsl(
+            "d3d_env_mip",
+            "fn shade_3d(wpos: vec3f, normal: vec3f, uv: vec2f, color: vec4f) -> vec4f {\n  let e = sample_env_map(vec3f(0.0, 0.0, 1.0), 0.5);\n  return vec4f(clamp(e + (wpos + normal + color.rgb + vec3f(uv.x)) * 0.0, vec3f(0.0), vec3f(1.0)), 1.0);\n}\n",
+        )?
+        fletch_2d.begin_texture_mode(rt_hdr)
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.set_env_map_3d(env_tex)
+        fletch_3d.begin_shader_mode_3d(env_sh, 0.0f32)
+        fletch_3d.draw_mesh_3d(qm, math.Mat4.from_rotation_x(1.5707963f32), fletch_core.TextureId.NONE, fletch_core.WHITE)
+        fletch_3d.end_shader_mode_3d()
+        fletch_3d.end_mode_3d()
+        fletch_2d.end_texture_mode()
+        assert fletch_3d.unload_shader_3d(env_sh)
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_2d.draw_postfx(fletch_2d.PostFxPass.agx_default(1.0f32), fletch_2d.render_texture_color(rt_hdr), fletch_core.RectF.new(0.0f32, 0.0f32, 64.0f32, 48.0f32), 0.0f32)
+        let img_env_sh = fletch_win.OffscreenControl.snapshot_image()
+        let pe = fletch_2d.image_get_pixel(img_env_sh, 32u32, 24u32)
+        assert pe.r > 10u8 || pe.g > 10u8 || pe.b > 10u8
+
+        fletch_2d.begin_texture_mode(rt_ldr)
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_2d.draw_line(4, 4, 60, 44, fletch_core.WHITE)
+        fletch_2d.end_texture_mode()
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_2d.draw_postfx(fletch_2d.PostFxPass.fxaa_default(), fletch_2d.render_texture_color(rt_ldr), fletch_core.RectF.new(0.0f32, 0.0f32, 64.0f32, 48.0f32), 0.0f32)
+        assert !fletch_win.OffscreenControl.last_frame_failed()
+        assert fletch_2d.unload_render_texture(rt_ldr)
 
         fletch_2d.begin_texture_mode(rt_hdr)
         fletch_2d.clear_background(fletch_core.BLACK)
@@ -1055,6 +1091,19 @@ test "B16 Windows D3D11 env mipmap sampler, BlendMode3D.Additive, and HDR vertex
         let p_sharp = fletch_2d.image_get_pixel(img_sharp, 32u32, 24u32)
         let p_rough = fletch_2d.image_get_pixel(img_rough, 32u32, 24u32)
         assert p_sharp.r != p_rough.r || p_sharp.g != p_rough.g || p_sharp.b != p_rough.b
+
+        let hdr_vcol_m = fletch_3d.gen_mesh_plane(2.4f32, 2.4f32, fletch_core.Rgba.rgb(128u8, 128u8, 128u8))
+        fletch_2d.begin_texture_mode(rt_hdr)
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.set_material_3d(fletch_3d.Material3D { albedo: fletch_core.WHITE, metallic: 0.0f32, roughness: 1.0f32, specular: 0.0f32, emissive: fletch_core.BLACK, emissive_strength: 0.0f32 })
+        fletch_3d.draw_mesh_3d(hdr_vcol_m, math.Mat4.from_rotation_x(1.5707963f32), fletch_core.TextureId.NONE, fletch_core.WHITE)
+        fletch_3d.end_mode_3d()
+        fletch_2d.end_texture_mode()
+        let img_vcol = fletch_win.OffscreenControl.snapshot_image()
+        assert !fletch_win.OffscreenControl.last_frame_failed()
+        let vc_px = fletch_2d.image_get_pixel(img_vcol, 32u32, 24u32)
+        assert vc_px.r > 0u8 && vc_px.r < 180u8
 
         assert fletch_2d.unload_render_texture(rt_hdr)
         assert fletch_2d.unload_texture(env_tex)
