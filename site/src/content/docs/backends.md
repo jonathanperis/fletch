@@ -76,4 +76,4 @@ node pkg/fletch_web/web/verify.mjs /tmp/fletch_web.wasm \
   --lantern /tmp/lantern_hollow_web.wasm
 ```
 
-To rebuild all site Wasm binaries and JS host assets together, run `./scripts/build-site-wasm.sh`.
+To rebuild the 3 public flagship demos (`collision_arena_web`, `terra_bot_web`, `lantern_hollow_web`), the 2 internal CI verification harnesses (`fletch_web_demo`, `nebula_drift_web`), and JS host assets together, run `./scripts/build-site-wasm.sh`.
