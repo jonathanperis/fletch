@@ -1389,4 +1389,54 @@ test "W3-09 audio pitch=2 loop wrap O(1), play_music_sync zero-alloc prime, 5.0 
     assert std.f32.abs(out5[0u64]) < 1e-4f32 && std.f32.abs(out5[1u64]) > 0.01f32
 }
 
+test "PR60 rt_pull_mode loop wrap clamp, no sync seek on unprimed loop, and crossfade validate-before-fade" {
+    let m = Mixer.new(48000u32)
+    let pcm: Vec<f32> = Vec.with_capacity(48000u64 * 2u64)
+    for i in 0..48000u64 {
+        let s = std.f32.sin(i.to_f32() * 0.05f32) * 0.5f32
+        pcm.push(s)
+        pcm.push(s)
+    }
+    let qoa_bytes = qoa_encode_stereo_f32(48000u32, pcm)
+    let mid = m.load_music_qoa(qoa_bytes)?
+    let .Some(lp) = prepare_music_loop_points(.Qoa, 48000u32, 48000u64, qoa_bytes, 0.0f32, 0.5f32, 0.0f32) else { assert false; return }
+    let _ = m.commit_prepared_loop_points(mid, move lp)
+    m.set_music_looping(mid, true)
+    m.set_music_pitch(mid, 4.0f32)
+    // High-pitch overshoot past loop_wrap_pcm_frames clamps cleanly instead of failing.
+    let mi = mid.id.to_u64()
+    assert music_try_restore_loop_wrap(mut m.music[mi], m.music[mi].loop_wrap_start_f + m.music[mi].loop_wrap_pcm_frames + 500u64, 100.75)
+    assert m.music[mi].buf_pos <= m.music[mi].buf_frames.to_f64()
+
+    // Unprimed non-zero loop start under rt_pull_mode never calls sync music_stream_seek.
+    let m_un = Mixer.new(48000u32)
+    let mid_un = m_un.load_music_qoa(qoa_bytes)?
+    let ui = mid_un.id.to_u64()
+    m_un.music[ui].loop_start_frame = 2400u64
+    m_un.music[ui].loop_end_frame = 4800u64
+    m_un.music[ui].loop_wrap_ready = false
+    m_un.music[ui].looping = true
+    m_un.music[ui].playing = true
+    m_un.music[ui].buf_frames = 0u64
+    m_un.music[ui].buf_pos = 0.0
+    m_un.music[ui].played_frames = 4800.0
+    m_un.rt_pull_mode = true
+    let out_buf: Vec<f32> = Vec.filled(256u64 * 2u64, 0.0f32)
+    let _ = m_un.render_interleaved(mut out_buf)
+    m_un.rt_pull_mode = false
+    assert m_un.music[ui].buf_frames == 0u64
+
+    // Failed commit_prepared_crossfade (mismatched target / missing wrap snapshot) leaves from_id unfaded.
+    let from_id = m.load_music_qoa(qoa_bytes)?
+    let to_id = m.load_music_qoa(qoa_bytes)?
+    m.set_music_looping(from_id, true)
+    m.play_music(from_id)
+    m.music[to_id.id.to_u64()].loop_wrap_ready = false
+    let (cf_ok, _ret) = m.commit_prepared_crossfade(from_id, to_id, 0.5f32, .None)
+    assert !cf_ok
+    let fi = from_id.id.to_u64()
+    assert m.music[fi].playing && !m.music[fi].fade_active && !m.music[fi].stop_on_fade_end
+}
+
+
 

@@ -1176,6 +1176,7 @@ pub struct CollisionWorld2D {
     dyn_entries: Vec<ColAabbEntry2D>
     dyn_count: u64
     dyn_dirty: bool
+    unmirrored_dyn_scratch: Vec<ColAabbEntry2D>
     cand_scratch: Vec<u32>
     pair_scratch: Vec<u64>
     prev_sensors: Vec<SensorPair2D>
@@ -1214,6 +1215,7 @@ pub fn CollisionWorld2D.new(max_colliders: u64) -> CollisionWorld2D {
         dyn_entries: Vec.with_capacity(std.num.min(cap, 128u64)),
         dyn_count: 0u64,
         dyn_dirty: true,
+        unmirrored_dyn_scratch: Vec.with_capacity(std.num.min(cap, 128u64)),
         cand_scratch: Vec.filled(cand_cap, 0u32),
         pair_scratch: Vec.filled(pair_cap, 0u64),
         prev_sensors: Vec.with_capacity(32u64),
@@ -5968,6 +5970,17 @@ pub fn PhysicsWorld2D.step_with_collision(
 
     let _ = cw.sync_from_physics2d(pw)
     cw.sync_broadphase()
+    cw.unmirrored_dyn_scratch.clear()
+    for ei in 0..cw.dyn_count {
+        if ei >= cw.dyn_entries.len() { break }
+        let e = cw.dyn_entries[ei]
+        let si = e.slot.to_u64()
+        if si >= cw.slots.len() { continue }
+        let cs = cw.slots[si]
+        if !cs.alive || cs.filter.is_disabled() || cs.filter.is_sensor() { continue }
+        if !cs.owner_body.is_none() && pw.is_valid(cs.owner_body) { continue }
+        cw.unmirrored_dyn_scratch.push(e)
+    }
     let max_wc = std.num.clamp(cw.max_colliders * 4u64, 1024u64, 65536u64)
 
     // Collect dynamic body-vs-world contacts using O(1) body_mirror_scratch lookup.
@@ -6019,10 +6032,11 @@ pub fn PhysicsWorld2D.step_with_collision(
                     try_push_world_contact_2d(mut cw, pw, bi, cw.cand_scratch[ci].to_u64(), ab, ext.1, body_filter, up_dir, dt, max_wc)
                 }
             }
-            for ei in 0..cw.dyn_count {
-                if ei >= cw.dyn_entries.len() || cw.world_contacts_scratch.len() >= max_wc { break }
-                let e = cw.dyn_entries[ei]
-                if e.max_x < ab.1 || e.min_x > ab.3 || e.max_y < ab.2 || e.min_y > ab.4 { continue }
+            for ei in 0..cw.unmirrored_dyn_scratch.len() {
+                if cw.world_contacts_scratch.len() >= max_wc { break }
+                let e = cw.unmirrored_dyn_scratch[ei]
+                if e.min_x > ab.3 { break }
+                if e.max_x < ab.1 || e.max_y < ab.2 || e.min_y > ab.4 { continue }
                 try_push_world_contact_2d(mut cw, pw, bi, e.slot.to_u64(), ab, ext.1, body_filter, up_dir, dt, max_wc)
             }
         }

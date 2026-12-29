@@ -2752,3 +2752,74 @@ test "W3-10 Shader3D apply_fog keeps LDR output in linear space without double-s
     assert !str_contains_3d(wg, "env_u3d_p.x <= 1.5")
     assert !str_contains_3d(ms, "env_params.x <= 1.5")
 }
+
+@budget(max_heap_allocs: 0)
+priv fn pr60_eval_260_pose_zero_alloc(
+    skel: view Skeleton,
+    clip: Option<view AnimationClip>,
+    mut lt: [math.Vec3],
+    mut lr: [math.Quat],
+    mut ls: [math.Vec3],
+    mut lm: [math.Mat4],
+    mut wm: [math.Mat4],
+    mut sm: [math.Mat4],
+) {
+    evaluate_skeleton_pose(skel, clip, 1.0f32, false, mut lt, mut lr, mut ls, mut lm, mut wm, mut sm)
+}
+
+test "PR60 >256-node matrix-authored skeleton animates node 258 zero-alloc and out-of-range node.skin stays -1" {
+    let nodes: Vec<JointNode> = Vec.with_capacity(260u64)
+    for _i in 0..260u64 {
+        nodes.push(JointNode {
+            parent: -1,
+            translation: math.Vec3.ZERO,
+            rotation: math.Quat.IDENTITY,
+            scale: math.Vec3.ONE,
+            has_matrix: true,
+            local_matrix: math.Mat4.from_translation(math.Vec3.new(2.0f32, 0.0f32, 0.0f32)),
+        })
+    }
+    let skel = Skeleton {
+        nodes,
+        joint_nodes: [258u32],
+        inverse_bind_matrices: [math.Mat4.IDENTITY],
+    }
+    let clip = AnimationClip {
+        name: "hi_node",
+        duration: 1.0f32,
+        channels: [
+            AnimChannel {
+                target_node: 258u32,
+                path: .Translation,
+                interp: .Linear,
+                times: [0.0f32, 1.0f32],
+                vec_values: [math.Vec3.new(1.0f32, 0.0f32, 0.0f32), math.Vec3.new(9.0f32, 0.0f32, 0.0f32)],
+                quat_values: [],
+                scalar_values: [],
+            },
+        ],
+    }
+    let lt: Vec<math.Vec3> = Vec.filled(260u64, math.Vec3.ZERO)
+    let lr: Vec<math.Quat> = Vec.filled(260u64, math.Quat.IDENTITY)
+    let ls: Vec<math.Vec3> = Vec.filled(260u64, math.Vec3.ONE)
+    let lm: Vec<math.Mat4> = Vec.filled(260u64, math.Mat4.IDENTITY)
+    let wm: Vec<math.Mat4> = Vec.filled(260u64, math.Mat4.IDENTITY)
+    let sm: Vec<math.Mat4> = Vec.filled(1u64, math.Mat4.IDENTITY)
+    pr60_eval_260_pose_zero_alloc(skel, .Some(clip), mut lt, mut lr, mut ls, mut lm, mut wm, mut sm)
+    assert std.f32.abs(wm[258u64].w_axis.x - 9.0f32) < 1e-4f32
+    assert std.f32.abs(sm[0u64].w_axis.x - 9.0f32) < 1e-4f32
+
+    // Out-of-range node.skin must stay -1 instead of falling back to skin 0.
+    let bin: Vec<u8> = []
+    m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32)
+    m7_f32_le(mut bin, 1.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32)
+    m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 1.0f32); m7_f32_le(mut bin, 0.0f32)
+    let j_off = bin.len()
+    for _v in 0..3u64 { bin.push(0u8); bin.push(0u8); bin.push(0u8); bin.push(0u8) }
+    let w_off = bin.len()
+    for _v in 0..3u64 { m7_f32_le(mut bin, 1.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32); m7_f32_le(mut bin, 0.0f32) }
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":${bin.len()}}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":${j_off},\"byteLength\":12},{\"buffer\":0,\"byteOffset\":${w_off},\"byteLength\":48}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5121,\"count\":3,\"type\":\"VEC4\"},{\"bufferView\":2,\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"JOINTS_0\":1,\"WEIGHTS_0\":2}}]}],\"skins\":[{\"joints\":[0]}],\"nodes\":[{\"mesh\":0,\"skin\":5}],\"scenes\":[{\"nodes\":[0]}],\"scene\":0}"
+    let parsed = parse_glb_animated_bytes(make_pr3b1_glb(json, bin))?
+    assert parsed.parts.len() == 1u64 && parsed.parts[0u64].skin_index == -1
+}
+
