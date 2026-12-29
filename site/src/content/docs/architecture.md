@@ -54,7 +54,7 @@ Swap targets solely at the program's composition root:
 let sum = provide {
     fletch.Headless.Software(128u32, 96u32),
     fletch_physics3d.Collision3D.World(256u64),
-    fletch_audio.Headless.Audio,
+    fletch_audio.Headless.Audio(48000u32),
 } {
     step_and_draw(mesh, xf, sfx, origin, dir)
     fletch.Headless.checksum()

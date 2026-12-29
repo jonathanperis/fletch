@@ -9,18 +9,18 @@ Fletch is organized as an **acyclic 10-package pure-Blood DAG** plus six thin pl
 
 ## Pure Engine Packages
 
-Choose only the slice your project needs, depend on [`fletch`](/fletch/api/fletch/) as a thin umbrella over the seven core engine siblings, or inspect the two pure shared renderer cores (`fletch_vk`, `fletch_metal_core`) used by the native backends:
+Choose only the slice your project needs, depend on [`fletch`](/fletch/api/fletch/) as a thin umbrella over the 4 core pure packages (`fletch_core`, `fletch_2d`, `fletch_3d`, `fletch_physics2d`) with 3 opt-in siblings (`fletch_audio`, `fletch_ui`, `fletch_physics3d`), or inspect the two pure shared renderer cores (`fletch_vk`, `fletch_metal_core`) used by the native backends:
 
 | Package | Role | Direct Dependencies |
 |---|---|---|
 | [`fletch_core`](/fletch/api/fletch_core/) | Types (`Rgba`, `Rect`, `RectF`, `Camera2D`, handles), 82-key `Input`, `Time`, `WindowControl`, `"FRPL"` replays, `TileMap2D`, `GridAStar`, `SpatialGrid2D`, `TransformGraph3D`, `RenderState3D` | `math`, `color`, `image` |
 | [`fletch_audio`](/fletch/api/fletch_audio/) | Standalone WAV/FLAC/QOA/streaming Ogg & MP3 codecs, `Mixer`, priority voice stealing, 3D spatial voices, sub-buses, procedural SFX, DSP | `math`, `flac` |
 | [`fletch_physics2d`](/fletch/api/fletch_physics2d/) | Zero-graphics 3-DOF `PhysicsWorld2D`, `DynamicBvh2D`, `QuadBvh2D`, anti-ghost `Chain2D`/`TileGrid2D`, joints, CCD, `CharacterState2D`, `"FPS2"` snapshots | `fletch_core`, `math` |
-| [`fletch_2d`](/fletch/api/fletch_2d/) | `Draw`, `Batcher`, shapes, textures/KTX2, `Path2D` vector AA, TTF/TTC/CFF1/SDF/OpenType text, WGSL 2D shaders, 16 `PostFxKind` passes, sprites, particles, `Framebuffer` | `fletch_core`, `math`, `color`, `image`, `shader`, `noise` |
+| [`fletch_2d`](/fletch/api/fletch_2d/) | `Draw`, `Batcher`, shapes, textures/KTX2, `Path2D` vector AA, TTF/TTC/CFF1/SDF/OpenType text, WGSL 2D shaders, 16 `PostFxKind` passes, sprites, particles, `Framebuffer` | `fletch_core`, `math`, `image`, `shader`, `noise` |
 | [`fletch_ui`](/fletch/api/fletch_ui/) | Zero-global `UiContext`, core and Studio widgets, modals, popups, virtual lists, color picker, clipboard editor, gamepad focus ring | `fletch_core`, `fletch_2d`, `math` |
 | [`fletch_3d`](/fletch/api/fletch_3d/) | `Draw3D`, `Camera3D`, 16-light PBR, CSM/PCSS shadows, `Skybox3D`/IBL, WGSL `Shader3D`, `GpuMeshId`, GPU skeletal skinning, glTF/OBJ, `TerrainField`, QEM LOD, IK, `NavMesh3D` | `fletch_core`, `fletch_2d`, `math`, `color`, `image`, `shader`, `materials` |
 | [`fletch_physics3d`](/fletch/api/fletch_physics3d/) | `CollisionWorld3D`, `PhysicsWorld3D`, `QuadBvh3D`, `DynamicBvh3D`, ghost-edge elimination, GJK/EPA, bullet CCD, pure 3-phase islands, `Ragdoll3D`, `Cloth3D`, `CharacterState3D`, `"FPS3"` snapshots | `fletch_core`, `fletch_3d`, `math` |
-| [`fletch`](/fletch/api/fletch/) | Thin umbrella adding `Headless.Software`, `debug_draw_collision2d`, `debug_draw_physics2d`, and `update_particles_2d_in_world` | all 7 above + `math`, `color`, `image`, `materials` |
+| [`fletch`](/fletch/api/fletch/) | Thin umbrella integrating 4 core pure packages plus `Headless.Software`, `debug_draw_collision2d`, `debug_draw_physics2d`, and `update_particles_2d_in_world` (`fletch_audio`, `fletch_ui`, and `fletch_physics3d` are opt-in siblings) | `fletch_core`, `fletch_2d`, `fletch_3d`, `fletch_physics2d`, `math`, `color`, `image`, `materials` |
 | [`fletch_vk`](/fletch/api/fletch_vk/) | Pure shared Vulkan ABI structs and `VkContext` renderer core (`service VkSys`) used by `fletch_linux` and `fletch_android` | `fletch_core`, `fletch_2d`, `fletch_3d`, `math`, `image`, `abi` |
 | [`fletch_metal_core`](/fletch/api/fletch_metal_core/) | Pure shared Metal ABI structs and `MetalContext` renderer core (`service MetalSys`) used by `fletch_mac` and `fletch_ios` | `fletch_core`, `fletch_2d`, `fletch_3d`, `math`, `image`, `abi` |
 
