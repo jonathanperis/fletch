@@ -470,6 +470,97 @@ pub fn TextureSlotMap.sample_equirect_f32(m: TextureSlotMap, id: fletch_core.Tex
     )
 }
 
+priv fn sample_img_equirect_f32(img: view image.Image, u: f32, v: f32, is_srgb: bool) -> (f32, f32, f32) {
+    let w = img.w
+    let h = img.h
+    if w == 0u32 || h == 0u32 { return (0.0f32, 0.0f32, 0.0f32) }
+    let wu = w.to_u64()
+    if img.pixels.len() < wu * h.to_u64() * 4u64 { return (0.0f32, 0.0f32, 0.0f32) }
+    let cu = u - std.f32.floor(u)
+    let cv = std.f32.clamp(v, 0.0f32, 1.0f32)
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    let fx = cu * w.to_f32() - 0.5f32
+    let fy = cv * h.to_f32() - 0.5f32
+    let x0i = std.f32.floor(fx).to_i64()
+    let y0i = std.f32.floor(fy).to_i64()
+    let tx_f = fx - x0i.to_f32()
+    let ty_f = fy - y0i.to_f32()
+    let x0 = (((x0i % wi) + wi) % wi).to_u64()
+    let x1 = ((((x0i + 1i64) % wi) + wi) % wi).to_u64()
+    let y0 = std.num.clamp(y0i, 0i64, hi - 1i64).to_u64()
+    let y1 = std.num.clamp(y0i + 1i64, 0i64, hi - 1i64).to_u64()
+    let w00 = (1.0f32 - tx_f) * (1.0f32 - ty_f)
+    let w10 = tx_f * (1.0f32 - ty_f)
+    let w01 = (1.0f32 - tx_f) * ty_f
+    let w11 = tx_f * ty_f
+    let inv = 1.0f32 / 255.0f32
+    let b00 = (y0 * wu + x0) * 4u64
+    let b10 = (y0 * wu + x1) * 4u64
+    let b01 = (y1 * wu + x0) * 4u64
+    let b11 = (y1 * wu + x1) * 4u64
+    let c00r = img.pixels[b00].to_f32() * inv
+    let c10r = img.pixels[b10].to_f32() * inv
+    let c01r = img.pixels[b01].to_f32() * inv
+    let c11r = img.pixels[b11].to_f32() * inv
+    let c00g = img.pixels[b00 + 1u64].to_f32() * inv
+    let c10g = img.pixels[b10 + 1u64].to_f32() * inv
+    let c01g = img.pixels[b01 + 1u64].to_f32() * inv
+    let c11g = img.pixels[b11 + 1u64].to_f32() * inv
+    let c00b = img.pixels[b00 + 2u64].to_f32() * inv
+    let c10b = img.pixels[b10 + 2u64].to_f32() * inv
+    let c01b = img.pixels[b01 + 2u64].to_f32() * inv
+    let c11b = img.pixels[b11 + 2u64].to_f32() * inv
+    if is_srgb {
+        return (
+            srgb_to_linear_f32(c00r) * w00 + srgb_to_linear_f32(c10r) * w10 + srgb_to_linear_f32(c01r) * w01 + srgb_to_linear_f32(c11r) * w11,
+            srgb_to_linear_f32(c00g) * w00 + srgb_to_linear_f32(c10g) * w10 + srgb_to_linear_f32(c01g) * w01 + srgb_to_linear_f32(c11g) * w11,
+            srgb_to_linear_f32(c00b) * w00 + srgb_to_linear_f32(c10b) * w10 + srgb_to_linear_f32(c01b) * w01 + srgb_to_linear_f32(c11b) * w11,
+        )
+    }
+    (
+        c00r * w00 + c10r * w10 + c01r * w01 + c11r * w11,
+        c00g * w00 + c10g * w10 + c01g * w01 + c11g * w11,
+        c00b * w00 + c10b * w10 + c01b * w01 + c11b * w11,
+    )
+}
+
+/// Samples an equirectangular environment texture using trilinear mipmap selection driven by `roughness`.
+pub fn TextureSlotMap.sample_equirect_rough_f32(
+    m: TextureSlotMap,
+    id: fletch_core.TextureId,
+    u: f32,
+    v: f32,
+    roughness: f32,
+) -> (f32, f32, f32) {
+    if !m.is_valid(id) { return (0.0f32, 0.0f32, 0.0f32) }
+    if !std.f32.is_finite(u) || !std.f32.is_finite(v) { return (0.0f32, 0.0f32, 0.0f32) }
+    let idx = id.id.to_u64()
+    let mip_count = m.slots[idx].mipmaps.len()
+    if mip_count == 0u64 || m.slots[idx].hdr_pixels.len() > 0u64 {
+        return m.sample_equirect_f32(id, u, v)
+    }
+    let .Some(base_img) = m.slots[idx].img else { return (0.0f32, 0.0f32, 0.0f32) }
+    let is_srgb = m.slots[idx].color_space == .Srgb
+    let r = if std.f32.is_finite(roughness) { std.f32.clamp(roughness, 0.0f32, 1.0f32) } else { 0.0f32 }
+    let lod = r * mip_count.to_f32()
+    let l0 = std.num.min(std.f32.floor(lod).to_u64(), mip_count)
+    let l1 = std.num.min(l0 + 1u64, mip_count)
+    let frac = lod - l0.to_f32()
+    let s0 = if l0 == 0u64 {
+        sample_img_equirect_f32(base_img, u, v, is_srgb)
+    } else {
+        sample_img_equirect_f32(m.slots[idx].mipmaps[l0 - 1u64], u, v, is_srgb)
+    }
+    if l1 == l0 || frac <= 0.0001f32 { return s0 }
+    let s1 = sample_img_equirect_f32(m.slots[idx].mipmaps[l1 - 1u64], u, v, is_srgb)
+    (
+        s0.0 + (s1.0 - s0.0) * frac,
+        s0.1 + (s1.1 - s0.1) * frac,
+        s0.2 + (s1.2 - s0.2) * frac,
+    )
+}
+
 /// Samples a `Depth32F` texture (nearest clamped in `[0, 1]`), returning `1.0` when absent or invalid.
 pub fn TextureSlotMap.sample_depth_f32(m: TextureSlotMap, id: fletch_core.TextureId, u: f32, v: f32) -> f32 {
     if id.is_none() || !m.is_valid(id) { return 1.0f32 }

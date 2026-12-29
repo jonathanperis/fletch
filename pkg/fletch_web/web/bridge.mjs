@@ -989,7 +989,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
   const sampLin = device.createSampler({ magFilter: "linear", minFilter: "linear", mipmapFilter: "linear", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" });
   const sampNearRep = device.createSampler({ magFilter: "nearest", minFilter: "nearest", mipmapFilter: "nearest", addressModeU: "repeat", addressModeV: "repeat" });
   const sampLinRep = device.createSampler({ magFilter: "linear", minFilter: "linear", mipmapFilter: "linear", addressModeU: "repeat", addressModeV: "repeat" });
-  const sampEnv = device.createSampler({ magFilter: "linear", minFilter: "linear", mipmapFilter: "nearest", lodMinClamp: 0, lodMaxClamp: 0, addressModeU: "repeat", addressModeV: "clamp-to-edge" });
+  const sampEnv = device.createSampler({ magFilter: "linear", minFilter: "linear", mipmapFilter: "linear", addressModeU: "repeat", addressModeV: "clamp-to-edge" });
   const samplersByFlag = [sampNear, sampLin, sampNearRep, sampLinRep];
   const gpuAnisoLevels = [1, 2, 4, 8, 16];
   const gpuAnisoSamplers = new Map();
@@ -1441,13 +1441,13 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
         if (!md || !md.slot) continue;
         const entry = meshCache.get(md.slot);
         if (!entry) continue;
-        const vc = md.vCount >>> 0;
-        const vOff = md.vOff >>> 0;
-        if (vc === 0 || !jointsU8 || !weightsF32 ||
-            !inRange(vOff * 4, vc * 4, jointsU8.length) ||
-            !inRange(vOff * 4, vc * 4, weightsF32.length)) continue;
+        const rawGen = (md.gen & 0x7FFFFFFF) >>> 0;
+        const reuse = ((md.gen >>> 31) & 1) !== 0;
         seen.add(md.slot);
-        if (entry.sbuf && entry.sGen === (md.gen >>> 0) && entry.sVertCount === vc) continue;
+        if (reuse) continue;
+        const vc = md.vCount >>> 0, vOff = md.vOff >>> 0;
+        if (vc === 0 || !jointsU8 || !weightsF32 || !inRange(vOff * 4, vc * 4, jointsU8.length) || !inRange(vOff * 4, vc * 4, weightsF32.length)) continue;
+        if (entry.sbuf && entry.sGen === rawGen && entry.sVertCount === vc) continue;
         const packed = packSkinVertBytes(jointsU8, vOff, weightsF32, vc);
         if (!entry.sbuf || packed.byteLength > entry.sCap) {
           if (entry.sbuf) entry.sbuf.destroy();
@@ -1456,7 +1456,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
         }
         device.queue.writeBuffer(entry.sbuf, 0, packed);
         entry.sVertCount = vc;
-        entry.sGen = md.gen >>> 0;
+        entry.sGen = rawGen;
       }
       for (const [slot, entry] of meshCache.entries()) {
         if (!seen.has(slot) && entry.sbuf) {
@@ -2243,8 +2243,9 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
             const curShId = activeShadowView === shadowView ? curShadowViewId : 0;
             const scView = (cEnt && cEnt.usesScreen && cur.screenView) ? cur.screenView : whiteEnt.view;
             const scId = (cEnt && cEnt.usesScreen && cur.screenView) ? cur.screenViewId : 0;
-            const aEnts = cEnt && cEnt.usesAux ? c2.aux.map((s) => ((selfTex !== 0 && s === selfTex) ? whiteEnt : (texMap.get(s) || whiteEnt))) : [whiteEnt, whiteEnt, whiteEnt, whiteEnt];
-            const bgKey = `${ent.viewId}:${dId}:${curShId}:${scId}:${aEnts[0].viewId}:${aEnts[1].viewId}:${aEnts[2].viewId}:${aEnts[3].viewId}`;
+            const aS=[1,1,1,1],aB=[0,0,0,0],aE=[whiteEnt,whiteEnt,whiteEnt,whiteEnt];
+            if(cEnt&&cEnt.usesAux)for(let i=0;i<4;i++){const r=c2.aux[i],sl=r&0xFFFFFF,ok=sl&&sl!==selfTex,t=ok&&texMap.get(sl);if(t){aE[i]=t;aS[i]=(r>>>24)&3;aB[i]=texAnisoMap.get(sl)||0;}}
+            const bgKey=`${ent.viewId}:${dId}:${curShId}:${scId}:${aE[0].viewId}:${aE[1].viewId}:${aE[2].viewId}:${aE[3].viewId}:${aS[0]}${aB[0]}:${aS[1]}${aB[1]}:${aS[2]}${aB[2]}:${aS[3]}${aB[3]}`;
             let c2Bg = c2dBgCache.get(bgKey);
             if (!c2Bg) {
               c2Bg = device.createBindGroup({
@@ -2257,10 +2258,14 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
                   { binding: 4, resource: dView },
                   { binding: 5, resource: curShV },
                   { binding: 6, resource: scView },
-                  { binding: 7, resource: aEnts[0].view },
-                  { binding: 8, resource: aEnts[1].view },
-                  { binding: 9, resource: aEnts[2].view },
-                  { binding: 10, resource: aEnts[3].view },
+                  { binding: 7, resource: aE[0].view },
+                  { binding: 8, resource: aE[1].view },
+                  { binding: 9, resource: aE[2].view },
+                  { binding: 10, resource: aE[3].view },
+                  { binding: 11, resource: getGpuSampler(aS[0], aB[0]) },
+                  { binding: 12, resource: getGpuSampler(aS[1], aB[1]) },
+                  { binding: 13, resource: getGpuSampler(aS[2], aB[2]) },
+                  { binding: 14, resource: getGpuSampler(aS[3], aB[3]) },
                 ],
               });
               c2dBgCache.set(bgKey, c2Bg);

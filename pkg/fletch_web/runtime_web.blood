@@ -821,6 +821,7 @@ pub struct WebGpuRecorder {
     pub mesh_uploaded_gen: Vec<u32>
     pub mesh_tangs_uploaded_gen: Vec<u32>
     pub mesh_skin_gen: Vec<u32>
+    pub mesh_skin_uploaded_gen: Vec<u32>
     pub free_mesh_gpu_slots: Vec<u32>
     pub next_mesh_gpu_slot: u32
     pub gpu_mesh_export_enabled: bool
@@ -905,6 +906,7 @@ pub fn WebGpuRecorder.new(width: u32, height: u32) -> WebGpuRecorder {
         mesh_uploaded_gen: [],
         mesh_tangs_uploaded_gen: [],
         mesh_skin_gen: [],
+        mesh_skin_uploaded_gen: [],
         free_mesh_gpu_slots: [],
         next_mesh_gpu_slot: 1u32,
         gpu_mesh_export_enabled: false,
@@ -2614,13 +2616,11 @@ priv fn WebShader3DState.push_draw(
     let c3d_idx1 = (s.c3d_draws.len() + 1u64).to_u32()
     for ai in 0..8u64 {
         let mapped = r.map_tex_slot(raw_aux[ai])
-        let a_sf: u32 = if raw_aux[ai].is_none() {
-            1u32
-        } else {
-            (r.textures.get_sampler_flags(raw_aux[ai]) >> 1u32) & 3u32
+        if mapped != 0u32 {
+            let a_sf = (r.textures.get_sampler_flags(raw_aux[ai]) >> 1u32) & 3u32
+            aux_slots[ai] = (mapped & 0xFFFFFFu32) | ((a_sf & 3u32) << 24u32)
+            r.c3d_tex_refs.push((c3d_idx1, mapped))
         }
-        aux_slots[ai] = (mapped & 0xFFFFFFu32) | ((a_sf & 3u32) << 24u32)
-        if mapped != 0u32 { r.c3d_tex_refs.push((c3d_idx1, mapped)) }
     }
     let sd = r.map_tex_slot(dt)
     if sd != 0u32 { r.c3d_tex_refs.push((c3d_idx1, sd)) }
@@ -2990,7 +2990,7 @@ priv fn export_tangents_3d_impl(
 }
 
 priv fn export_skins_3d_direct(
-    r: view WebGpuRecorder,
+    mut r: WebGpuRecorder,
     mut out_mesh_descs: [u32],
     mut out_joints: [u8],
     mut out_weights: [f32],
@@ -3004,8 +3004,13 @@ priv fn export_skins_3d_direct(
         for idx in 0..r.mesh_gpu_slots.len() {
             let slot = r.mesh_gpu_slots[idx]
             if slot > 0u32 && r.gpu_meshes.slot_has_skin(idx) {
+                let raw_sgen = if idx < r.mesh_skin_gen.len() && r.mesh_skin_gen[idx] > 0u32 { r.mesh_skin_gen[idx] & 0x7FFFFFFFu32 } else { 1u32 }
+                let sgen = if raw_sgen == 0u32 { 1u32 } else { raw_sgen }
+                let already_sent = idx < r.mesh_skin_uploaded_gen.len() && r.mesh_skin_uploaded_gen[idx] == sgen
                 need_md = need_md + 4u64
-                need_sv = need_sv + r.gpu_meshes.slot_counts(idx).0
+                if !already_sent {
+                    need_sv = need_sv + r.gpu_meshes.slot_counts(idx).0
+                }
             }
         }
         for p in 0..r.pending_retire_meshes.len() {
@@ -3036,24 +3041,41 @@ priv fn export_skins_3d_direct(
         for idx in 0..r.mesh_gpu_slots.len() {
             let slot = r.mesh_gpu_slots[idx]
             if slot > 0u32 && r.gpu_meshes.slot_has_skin(idx) {
-                let vc = r.gpu_meshes.slot_counts(idx).0
-                let sgen = if idx < r.mesh_skin_gen.len() && r.mesh_skin_gen[idx] > 0u32 { r.mesh_skin_gen[idx] } else { 1u32 }
-                out_mesh_descs[md_cur] = slot
-                out_mesh_descs[md_cur + 1u64] = v_cur.to_u32()
-                out_mesh_descs[md_cur + 2u64] = vc.to_u32()
-                out_mesh_descs[md_cur + 3u64] = sgen
-                md_cur = md_cur + 4u64
-                for si in 0..(vc * 4u64) {
-                    out_joints[s_cur] = r.gpu_meshes.slot_skin_joint_u8(idx, si)
-                    out_weights[s_cur] = r.gpu_meshes.slot_skin_weight_f32(idx, si)
-                    s_cur = s_cur + 1u64
+                let raw_sgen = if idx < r.mesh_skin_gen.len() && r.mesh_skin_gen[idx] > 0u32 { r.mesh_skin_gen[idx] & 0x7FFFFFFFu32 } else { 1u32 }
+                let sgen = if raw_sgen == 0u32 { 1u32 } else { raw_sgen }
+                let already_sent = idx < r.mesh_skin_uploaded_gen.len() && r.mesh_skin_uploaded_gen[idx] == sgen
+                if already_sent {
+                    out_mesh_descs[md_cur] = slot
+                    out_mesh_descs[md_cur + 1u64] = 0u32
+                    out_mesh_descs[md_cur + 2u64] = 0u32
+                    out_mesh_descs[md_cur + 3u64] = sgen | 0x80000000u32
+                    md_cur = md_cur + 4u64
+                } else {
+                    let vc = r.gpu_meshes.slot_counts(idx).0
+                    out_mesh_descs[md_cur] = slot
+                    out_mesh_descs[md_cur + 1u64] = v_cur.to_u32()
+                    out_mesh_descs[md_cur + 2u64] = vc.to_u32()
+                    out_mesh_descs[md_cur + 3u64] = sgen
+                    md_cur = md_cur + 4u64
+                    for si in 0..(vc * 4u64) {
+                        out_joints[s_cur] = r.gpu_meshes.slot_skin_joint_u8(idx, si)
+                        out_weights[s_cur] = r.gpu_meshes.slot_skin_weight_f32(idx, si)
+                        s_cur = s_cur + 1u64
+                    }
+                    v_cur = v_cur + vc
+                    if r.mesh_skin_uploaded_gen.len() <= idx {
+                        r.mesh_skin_uploaded_gen.reserve(idx + 1u64 - r.mesh_skin_uploaded_gen.len())
+                        while r.mesh_skin_uploaded_gen.len() <= idx {
+                            r.mesh_skin_uploaded_gen.push(0u32)
+                        }
+                    }
+                    r.mesh_skin_uploaded_gen[idx] = sgen
                 }
-                v_cur = v_cur + vc
             }
         }
         for p in 0..r.pending_retire_meshes.len() {
             let pm_slot = r.pending_retire_meshes[p].gpu_slot
-            let pm_sgen = r.pending_retire_meshes[p].skin_gen
+            let pm_sgen = r.pending_retire_meshes[p].skin_gen & 0x7FFFFFFFu32
             let pm_slen = r.pending_retire_meshes[p].skin_joints.len()
             if pm_slot > 0u32 && pm_sgen > 0u32 && pm_slen >= 4u64 && pm_slen == r.pending_retire_meshes[p].skin_weights.len() {
                 let vc = pm_slen / 4u64
@@ -3085,15 +3107,20 @@ priv fn export_skins_3d_impl(
     mut out_bindings: [u32],
     mut out_counts: [u32],
 ) -> u32 {
-    Shared.with_mutex(state) { r =>
+    Shared.with_mutex(state) { mut r =>
         let need_md: u64 = 0u64
         let need_sv: u64 = 0u64
         if r.gpu_mesh_export_enabled {
             for idx in 0..r.mesh_gpu_slots.len() {
                 let slot = r.mesh_gpu_slots[idx]
                 if slot > 0u32 && r.gpu_meshes.slot_has_skin(idx) {
+                    let raw_sgen = if idx < r.mesh_skin_gen.len() && r.mesh_skin_gen[idx] > 0u32 { r.mesh_skin_gen[idx] & 0x7FFFFFFFu32 } else { 1u32 }
+                    let sgen = if raw_sgen == 0u32 { 1u32 } else { raw_sgen }
+                    let already_sent = idx < r.mesh_skin_uploaded_gen.len() && r.mesh_skin_uploaded_gen[idx] == sgen
                     need_md = need_md + 4u64
-                    need_sv = need_sv + r.gpu_meshes.slot_counts(idx).0
+                    if !already_sent {
+                        need_sv = need_sv + r.gpu_meshes.slot_counts(idx).0
+                    }
                 }
             }
             for p in 0..r.pending_retire_meshes.len() {
@@ -3124,24 +3151,41 @@ priv fn export_skins_3d_impl(
             for idx in 0..r.mesh_gpu_slots.len() {
                 let slot = r.mesh_gpu_slots[idx]
                 if slot > 0u32 && r.gpu_meshes.slot_has_skin(idx) {
-                    let vc = r.gpu_meshes.slot_counts(idx).0
-                    let sgen = if idx < r.mesh_skin_gen.len() && r.mesh_skin_gen[idx] > 0u32 { r.mesh_skin_gen[idx] } else { 1u32 }
-                    out_mesh_descs[md_cur] = slot
-                    out_mesh_descs[md_cur + 1u64] = v_cur.to_u32()
-                    out_mesh_descs[md_cur + 2u64] = vc.to_u32()
-                    out_mesh_descs[md_cur + 3u64] = sgen
-                    md_cur = md_cur + 4u64
-                    for si in 0..(vc * 4u64) {
-                        out_joints[s_cur] = r.gpu_meshes.slot_skin_joint_u8(idx, si)
-                        out_weights[s_cur] = r.gpu_meshes.slot_skin_weight_f32(idx, si)
-                        s_cur = s_cur + 1u64
+                    let raw_sgen = if idx < r.mesh_skin_gen.len() && r.mesh_skin_gen[idx] > 0u32 { r.mesh_skin_gen[idx] & 0x7FFFFFFFu32 } else { 1u32 }
+                    let sgen = if raw_sgen == 0u32 { 1u32 } else { raw_sgen }
+                    let already_sent = idx < r.mesh_skin_uploaded_gen.len() && r.mesh_skin_uploaded_gen[idx] == sgen
+                    if already_sent {
+                        out_mesh_descs[md_cur] = slot
+                        out_mesh_descs[md_cur + 1u64] = 0u32
+                        out_mesh_descs[md_cur + 2u64] = 0u32
+                        out_mesh_descs[md_cur + 3u64] = sgen | 0x80000000u32
+                        md_cur = md_cur + 4u64
+                    } else {
+                        let vc = r.gpu_meshes.slot_counts(idx).0
+                        out_mesh_descs[md_cur] = slot
+                        out_mesh_descs[md_cur + 1u64] = v_cur.to_u32()
+                        out_mesh_descs[md_cur + 2u64] = vc.to_u32()
+                        out_mesh_descs[md_cur + 3u64] = sgen
+                        md_cur = md_cur + 4u64
+                        for si in 0..(vc * 4u64) {
+                            out_joints[s_cur] = r.gpu_meshes.slot_skin_joint_u8(idx, si)
+                            out_weights[s_cur] = r.gpu_meshes.slot_skin_weight_f32(idx, si)
+                            s_cur = s_cur + 1u64
+                        }
+                        v_cur = v_cur + vc
+                        if r.mesh_skin_uploaded_gen.len() <= idx {
+                            r.mesh_skin_uploaded_gen.reserve(idx + 1u64 - r.mesh_skin_uploaded_gen.len())
+                            while r.mesh_skin_uploaded_gen.len() <= idx {
+                                r.mesh_skin_uploaded_gen.push(0u32)
+                            }
+                        }
+                        r.mesh_skin_uploaded_gen[idx] = sgen
                     }
-                    v_cur = v_cur + vc
                 }
             }
             for p in 0..r.pending_retire_meshes.len() {
                 let pm_slot = r.pending_retire_meshes[p].gpu_slot
-                let pm_sgen = r.pending_retire_meshes[p].skin_gen
+                let pm_sgen = r.pending_retire_meshes[p].skin_gen & 0x7FFFFFFFu32
                 let pm_slen = r.pending_retire_meshes[p].skin_joints.len()
                 if pm_slot > 0u32 && pm_sgen > 0u32 && pm_slen >= 4u64 && pm_slen == r.pending_retire_meshes[p].skin_weights.len() {
                     let vc = pm_slen / 4u64
@@ -3444,9 +3488,13 @@ pub fn WebShader2DState.push_draw_from(
     let aux_slots: [u32; 4] = [0u32; 4]
     if sm.uses_aux(id) {
         for ai in 0..4u64 {
-            let aslot = r.map_tex_slot(s.c2d_aux_tex[ai])
-            aux_slots[ai] = aslot
-            if aslot != 0u32 { r.c2d_tex_refs.push((rt_key, aslot)) }
+            let raw_tex = s.c2d_aux_tex[ai]
+            let aslot = r.map_tex_slot(raw_tex)
+            if aslot != 0u32 {
+                let a_sf = (r.textures.get_sampler_flags(raw_tex) >> 1u32) & 3u32
+                aux_slots[ai] = (aslot & 0xFFFFFFu32) | ((a_sf & 3u32) << 24u32)
+                r.c2d_tex_refs.push((rt_key, aslot))
+            }
         }
     }
     s.c2d_draws.push(WebShader2DDraw {
@@ -3537,9 +3585,13 @@ pub fn WebShader2DState.push_quads_draw_from(
     let aux_slots: [u32; 4] = [0u32; 4]
     if sm.uses_aux(id) {
         for ai in 0..4u64 {
-            let aslot = r.map_tex_slot(s.c2d_aux_tex[ai])
-            aux_slots[ai] = aslot
-            if aslot != 0u32 { r.c2d_tex_refs.push((rt_key, aslot)) }
+            let raw_tex = s.c2d_aux_tex[ai]
+            let aslot = r.map_tex_slot(raw_tex)
+            if aslot != 0u32 {
+                let a_sf = (r.textures.get_sampler_flags(raw_tex) >> 1u32) & 3u32
+                aux_slots[ai] = (aslot & 0xFFFFFFu32) | ((a_sf & 3u32) << 24u32)
+                r.c2d_tex_refs.push((rt_key, aslot))
+            }
         }
     }
     let rel_off = s.c2d_quad_bytes.len().to_u32()
@@ -3669,8 +3721,11 @@ pub fn WebGpuRecorder.invalidate_gpu_caches(mut r: WebGpuRecorder) {
     }
     for g in mut r.mesh_skin_gen {
         if g > 0u32 {
-            g = if g == 0xFFFFFFFFu32 { 1u32 } else { g + 1u32 }
+            g = if g >= 0x7FFFFFFFu32 { 1u32 } else { g + 1u32 }
         }
+    }
+    for elem in mut r.mesh_skin_uploaded_gen {
+        elem = 0u32
     }
 }
 
@@ -4757,11 +4812,15 @@ pub fn WebGpuRecorder.load_mesh_gpu(mut r: WebGpuRecorder, mesh: fletch_3d.Mesh3
         r.mesh_gpu_slots.push(0u32)
         r.mesh_uploaded_gen.push(0u32)
         r.mesh_tangs_uploaded_gen.push(0u32)
+        r.mesh_skin_uploaded_gen.push(0u32)
     }
     r.mesh_gpu_slots[idx] = gpu_slot
     r.mesh_uploaded_gen[idx] = 0u32
     if idx < r.mesh_tangs_uploaded_gen.len() {
         r.mesh_tangs_uploaded_gen[idx] = 0u32
+    }
+    if idx < r.mesh_skin_uploaded_gen.len() {
+        r.mesh_skin_uploaded_gen[idx] = 0u32
     }
     id
 }
@@ -4856,11 +4915,14 @@ pub fn WebGpuRecorder.update_mesh_gpu(mut r: WebGpuRecorder, id: fletch_core.Gpu
         if idx < r.mesh_skin_gen.len() {
             if r.gpu_meshes.slot_has_skin(idx) {
                 if r.mesh_skin_gen[idx] > 0u32 {
-                    r.mesh_skin_gen[idx] = if r.mesh_skin_gen[idx] == 0xFFFFFFFFu32 { 1u32 } else { r.mesh_skin_gen[idx] + 1u32 }
+                    r.mesh_skin_gen[idx] = if r.mesh_skin_gen[idx] >= 0x7FFFFFFFu32 { 1u32 } else { r.mesh_skin_gen[idx] + 1u32 }
                 }
             } else {
                 r.mesh_skin_gen[idx] = 0u32
             }
+        }
+        if idx < r.mesh_skin_uploaded_gen.len() {
+            r.mesh_skin_uploaded_gen[idx] = 0u32
         }
         return true
     }
@@ -4873,6 +4935,9 @@ pub fn WebGpuRecorder.update_mesh_gpu(mut r: WebGpuRecorder, id: fletch_core.Gpu
     }
     if idx < r.mesh_skin_gen.len() && !r.gpu_meshes.slot_has_skin(idx) {
         r.mesh_skin_gen[idx] = 0u32
+    }
+    if idx < r.mesh_skin_uploaded_gen.len() {
+        r.mesh_skin_uploaded_gen[idx] = 0u32
     }
     true
 }
@@ -4962,6 +5027,9 @@ pub fn WebGpuRecorder.unload_mesh_gpu(mut r: WebGpuRecorder, id: fletch_core.Gpu
         if idx < r.mesh_skin_gen.len() {
             r.mesh_skin_gen[idx] = 0u32
         }
+        if idx < r.mesh_skin_uploaded_gen.len() {
+            r.mesh_skin_uploaded_gen[idx] = 0u32
+        }
         return true
     }
     if !r.gpu_meshes.remove(id) { return false }
@@ -4978,6 +5046,9 @@ pub fn WebGpuRecorder.unload_mesh_gpu(mut r: WebGpuRecorder, id: fletch_core.Gpu
     }
     if idx < r.mesh_skin_gen.len() {
         r.mesh_skin_gen[idx] = 0u32
+    }
+    if idx < r.mesh_skin_uploaded_gen.len() {
+        r.mesh_skin_uploaded_gen[idx] = 0u32
     }
     true
 }
@@ -5002,9 +5073,12 @@ pub fn WebGpuRecorder.set_mesh_gpu_skin(
     }
     if r.gpu_meshes.slot_has_skin(idx) {
         let cur = r.mesh_skin_gen[idx]
-        r.mesh_skin_gen[idx] = if cur == 0xFFFFFFFFu32 { 1u32 } else { cur + 1u32 }
+        r.mesh_skin_gen[idx] = if cur >= 0x7FFFFFFFu32 { 1u32 } else { cur + 1u32 }
     } else {
         r.mesh_skin_gen[idx] = 0u32
+    }
+    if idx < r.mesh_skin_uploaded_gen.len() {
+        r.mesh_skin_uploaded_gen[idx] = 0u32
     }
     true
 }
@@ -7260,7 +7334,7 @@ priv fn WebGpuPassHandle.h_export_tangents_3d(h: WebGpuPassHandle, mut out_v3_ta
 }
 priv fn WebGpuPassHandle.h_export_skins_3d(h: WebGpuPassHandle, mut out_mesh_descs: [u32], mut out_joints: [u8], mut out_weights: [f32], mut out_palettes: [f32], mut out_bindings: [u32], mut out_counts: [u32]) -> u32 {
     let .Some(b) = std.hot.try_box_take<WebGpuPassBundle>(h.raw) else { return 0u32 }
-    let res = export_skins_3d_direct(b.rec, mut out_mesh_descs, mut out_joints, mut out_weights, mut out_palettes, mut out_bindings, mut out_counts)
+    let res = export_skins_3d_direct(mut b.rec, mut out_mesh_descs, mut out_joints, mut out_weights, mut out_palettes, mut out_bindings, mut out_counts)
     let _ = std.hot.try_box_put<WebGpuPassBundle>(h.raw, move b)
     res
 }
