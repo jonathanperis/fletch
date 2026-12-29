@@ -375,6 +375,23 @@ static const char *const kFletchMetalShaderSource =
     "    return tex.sample(s, in.uv) * in.color;\n"
     "}\n"
     "\n"
+    "struct FletchMsaaRestoreOut {\n"
+    "    float4 color [[color(0)]];\n"
+    "    float depth [[depth(any)]];\n"
+    "};\n"
+    "\n"
+    "fragment FletchMsaaRestoreOut fletch_fs_msaa_restore(\n"
+    "    Varyings in [[stage_in]],\n"
+    "    texture2d<float> tex [[texture(0)]],\n"
+    "    depth2d<float> dtex [[texture(1)]],\n"
+    "    sampler s [[sampler(0)]]\n"
+    ") {\n"
+    "    FletchMsaaRestoreOut out;\n"
+    "    out.color = tex.sample(s, in.uv);\n"
+    "    out.depth = dtex.sample(s, in.uv);\n"
+    "    return out;\n"
+    "}\n"
+    "\n"
     "static inline Varyings3D fletch_shade_3d_vert(\n"
     "    float3 wpos,\n"
     "    float3 n,\n"
@@ -1098,6 +1115,7 @@ static void fletch_epoch_advance(FletchEpoch *ep, uint64_t seq) {
     BOOL supportsMsaa4; \
     id<MTLFunction> fnVs; \
     id<MTLFunction> fnFs; \
+    id<MTLFunction> fnFsRestore; \
     id<MTLFunction> fnVs3d; \
     id<MTLFunction> fnVs3dInst; \
     id<MTLFunction> fnVs3dSkinInst; \
@@ -1117,6 +1135,7 @@ static void fletch_epoch_advance(FletchEpoch *ep, uint64_t seq) {
     id<MTLRenderPipelineState> pipeline3dInstMsaa[7]; \
     id<MTLRenderPipelineState> pipeline3dSkinInstMsaa[7]; \
     id<MTLRenderPipelineState> pipeline2dMsaaHdr[8]; \
+    id<MTLRenderPipelineState> pipelineRestoreMsaa[2]; \
     id<MTLRenderPipelineState> pipeline3dMsaaHdr[7]; \
     id<MTLRenderPipelineState> pipeline3dInstMsaaHdr[7]; \
     id<MTLRenderPipelineState> pipeline3dSkinInstMsaaHdr[7]; \
@@ -1128,6 +1147,7 @@ static void fletch_epoch_advance(FletchEpoch *ep, uint64_t seq) {
     id<MTLRenderPipelineState> pipelineSkyboxMsaaHdr; \
     id<MTLSamplerState> samplers[30]; \
     id<MTLDepthStencilState> depthState2d; \
+    id<MTLDepthStencilState> depthStateRestore; \
     id<MTLDepthStencilState> depthState2dStencil[5]; \
     BOOL pendingStencilClear; \
     uint8_t clearStencilVal; \
@@ -1327,11 +1347,12 @@ static BOOL init_metal_common(FLETCH_MTL_CTX *ctx, MTLPixelFormat colorFormat) {
     id<MTLFunction> vsShadowSkinInst = [lib newFunctionWithName:@"fletch_vs_shadow_skin_inst"];
     id<MTLFunction> vsSky = [lib newFunctionWithName:@"fletch_vs_skybox"];
     id<MTLFunction> fs = [lib newFunctionWithName:@"fletch_fs"];
+    id<MTLFunction> fsRestore = [lib newFunctionWithName:@"fletch_fs_msaa_restore"];
     id<MTLFunction> fs3d = [lib newFunctionWithName:@"fletch_fs_3d"];
     id<MTLFunction> fs3dOpaque = [lib newFunctionWithName:@"fletch_fs_3d_opaque"];
     id<MTLFunction> fsSky = [lib newFunctionWithName:@"fletch_fs_skybox"];
     if (vs == nil || vs3d == nil || vs3dInst == nil || vs3dSkinInst == nil || vsShadow == nil || vsShadowInst == nil ||
-        vsShadowSkinInst == nil || vsSky == nil || fs == nil || fs3d == nil || fs3dOpaque == nil || fsSky == nil) {
+        vsShadowSkinInst == nil || vsSky == nil || fs == nil || fsRestore == nil || fs3d == nil || fs3dOpaque == nil || fsSky == nil) {
         NSLog(@"fletch_metal: builtin MSL missing required entry point");
         return NO;
     }
@@ -1340,6 +1361,7 @@ static BOOL init_metal_common(FLETCH_MTL_CTX *ctx, MTLPixelFormat colorFormat) {
     ctx->supportsMsaa4 = [dev supportsTextureSampleCount:4];
     ctx->fnVs = vs;
     ctx->fnFs = fs;
+    ctx->fnFsRestore = fsRestore;
     ctx->fnVs3d = vs3d;
     ctx->fnVs3dInst = vs3dInst;
     ctx->fnVs3dSkinInst = vs3dSkinInst;
@@ -1387,6 +1409,11 @@ static BOOL init_metal_common(FLETCH_MTL_CTX *ctx, MTLPixelFormat colorFormat) {
     ds2.depthCompareFunction = MTLCompareFunctionAlways;
     ds2.depthWriteEnabled = NO;
     id<MTLDepthStencilState> dss2 = [dev newDepthStencilStateWithDescriptor:ds2];
+    MTLDepthStencilDescriptor *dsr = [[MTLDepthStencilDescriptor alloc] init];
+    dsr.depthCompareFunction = MTLCompareFunctionAlways;
+    dsr.depthWriteEnabled = YES;
+    ctx->depthStateRestore = [dev newDepthStencilStateWithDescriptor:dsr];
+    if (ctx->depthStateRestore == nil) return NO;
 
     const MTLCompareFunction cmpFns[3] = {
         MTLCompareFunctionLess,
@@ -1840,8 +1867,9 @@ static void configure_msaa_resolve_pass(
 }
 
 static id<MTLRenderPipelineState> get_builtin_2d_pso(FLETCH_MTL_CTX *ctx, uint32_t fi, uint32_t bi, uint32_t msaa, BOOL useHdr);
+static id<MTLRenderPipelineState> build_render_pso(FLETCH_MTL_CTX *ctx, id<MTLFunction> vsFn, id<MTLFunction> fsFn, MTLPixelFormat colorFmt, uint32_t bi, uint32_t sampleCount, BOOL withDepth, const char *label);
 
-static void promote_active_rt_msaa_to_private(FLETCH_MTL_CTX *ctx, FletchRtSlot *rt) {
+static void promote_active_rt_msaa_to_private(FLETCH_MTL_CTX *ctx, FletchRtSlot *rt, BOOL needRestore) {
     if (ctx == NULL || rt == NULL || !rt->msaaMemoryless || rt->msaaSamples <= 1u || rt->width == 0u || rt->height == 0u) {
         return;
     }
@@ -1875,16 +1903,27 @@ static void promote_active_rt_msaa_to_private(FLETCH_MTL_CTX *ctx, FletchRtSlot 
                                  ctx->texSlots[rt->tex_slot].gen == rt->tex_gen)
                                     ? ctx->texSlots[rt->tex_slot].tex
                                     : nil;
-    if (resolveTex == nil || ctx->currentCmdBuf == nil) {
+    if (!needRestore || resolveTex == nil || ctx->currentCmdBuf == nil) {
         rt->msaaColorTex = privColor;
         rt->msaaDepthTex = privDepth;
         rt->msaaMemoryless = 0u;
         return;
     }
-    // Metal forbids blit copies across sample counts (1x -> 4x), so restore via an opaque fullscreen quad.
-    // Acquire pipeline + encoder before swapping handles so failure leaves the active RT intact.
-    // Note: memoryless depth/stencil contents cannot be recovered once an encoder ends, so restart them cleanly.
-    id<MTLRenderPipelineState> rpso = get_builtin_2d_pso(ctx, active_format_index(ctx), 4u, rt->msaaSamples, rt->hdr != 0u);
+    // Metal forbids blit copies across sample counts (1x -> 4x), so restore color (and resolved depth when available)
+    // via a fullscreen quad. Acquire pipeline + encoder before swapping handles so failure leaves the active RT intact.
+    BOOL restoreDepth = (rt->depthTex != nil && ctx->fnFsRestore != nil && ctx->depthStateRestore != nil);
+    id<MTLRenderPipelineState> rpso = nil;
+    if (restoreDepth) {
+        int hi = rt->hdr ? 1 : 0;
+        if (ctx->pipelineRestoreMsaa[hi] == nil) {
+            ctx->pipelineRestoreMsaa[hi] = build_render_pso(ctx, ctx->fnVs, ctx->fnFsRestore, colorFmt, 4u, rt->msaaSamples, YES, "msaa_restore");
+        }
+        rpso = ctx->pipelineRestoreMsaa[hi];
+        if (rpso == nil) restoreDepth = NO;
+    }
+    if (rpso == nil) {
+        rpso = get_builtin_2d_pso(ctx, active_format_index(ctx), 4u, rt->msaaSamples, rt->hdr != 0u);
+    }
     if (rpso == nil) {
         return;
     }
@@ -1893,12 +1932,12 @@ static void promote_active_rt_msaa_to_private(FLETCH_MTL_CTX *ctx, FletchRtSlot 
     rrp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
     rrp.colorAttachments[0].storeAction = MTLStoreActionStore;
     rrp.depthAttachment.texture = privDepth;
-    rrp.depthAttachment.loadAction = MTLLoadActionClear;
+    rrp.depthAttachment.loadAction = restoreDepth ? MTLLoadActionDontCare : MTLLoadActionClear;
     rrp.depthAttachment.clearDepth = 1.0;
     rrp.depthAttachment.storeAction = MTLStoreActionStore;
     rrp.stencilAttachment.texture = privDepth;
     rrp.stencilAttachment.loadAction = MTLLoadActionClear;
-    rrp.stencilAttachment.clearStencil = 0u;
+    rrp.stencilAttachment.clearStencil = active_clear_stencil(ctx);
     rrp.stencilAttachment.storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> renc = [ctx->currentCmdBuf renderCommandEncoderWithDescriptor:rrp];
     if (renc == nil) {
@@ -1923,11 +1962,14 @@ static void promote_active_rt_msaa_to_private(FLETCH_MTL_CTX *ctx, FletchRtSlot 
     [renc setViewport:vp];
     [renc setScissorRect:sr];
     [renc setRenderPipelineState:rpso];
-    [renc setDepthStencilState:ctx->depthState2d];
+    [renc setDepthStencilState:(restoreDepth ? ctx->depthStateRestore : ctx->depthState2d)];
     [renc setCullMode:MTLCullModeNone];
     [renc setVertexBytes:quad length:sizeof(quad) atIndex:0];
     [renc setVertexBytes:&u length:sizeof(u) atIndex:1];
     [renc setFragmentTexture:resolveTex atIndex:0];
+    if (restoreDepth) {
+        [renc setFragmentTexture:rt->depthTex atIndex:1];
+    }
     [renc setFragmentSamplerState:ctx->samplers[0] atIndex:0];
     [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
     [renc endEncoding];
@@ -1961,8 +2003,11 @@ static id<MTLRenderCommandEncoder> acquire_render_encoder(
         int32_t rti = ctx->rtStack[ctx->rtDepth - 1];
         if (rti >= 0 && (size_t)rti < ctx->rtLen && ctx->rtSlots[rti].alive) {
             FletchRtSlot *rt = &ctx->rtSlots[rti];
-            if (rt->msaaSamples > 1u && rt->msaaMemoryless && rt->msaaHasDrawn && !rt->pendingClear && rt->msaaColorTex != nil) {
-                promote_active_rt_msaa_to_private(ctx, rt);
+            BOOL needRestore = (rt->msaaHasDrawn && !rt->pendingClear);
+            BOOL stencilWrite = (ctx->stencilMode == 1u || ctx->stencilMode == 4u);
+            if (rt->msaaSamples > 1u && rt->msaaMemoryless && rt->msaaColorTex != nil &&
+                (needRestore || stencilWrite)) {
+                promote_active_rt_msaa_to_private(ctx, rt, needRestore);
                 target = rt->msaaColorTex;
                 depth = rt->msaaDepthTex;
             }
@@ -2028,7 +2073,7 @@ static BOOL encode_empty_clear(FLETCH_MTL_CTX *ctx) {
     rp.depthAttachment.texture = depth;
     rp.depthAttachment.clearDepth = 1.0;
     rp.stencilAttachment.texture = depth;
-    rp.stencilAttachment.clearStencil = 0u;
+    rp.stencilAttachment.clearStencil = active_clear_stencil(ctx);
     configure_msaa_resolve_pass(ctx, rp, YES, YES, YES);
     id<MTLRenderCommandEncoder> enc = [ctx->currentCmdBuf renderCommandEncoderWithDescriptor:rp];
     if (enc == nil) {
@@ -2888,6 +2933,22 @@ int32_t FLETCH_MTL_FN(rt_copy_depth)(uint64_t handle, uint32_t src_slot, uint32_
             createdBuf = (ctx->currentCmdBuf != nil);
         }
         if (ctx->currentCmdBuf == nil) return 0;
+        if (src->pendingDepthClear) {
+            MTLRenderPassDescriptor *crp = [MTLRenderPassDescriptor renderPassDescriptor];
+            crp.depthAttachment.texture = dst->depthTex;
+            crp.depthAttachment.loadAction = MTLLoadActionClear;
+            crp.depthAttachment.storeAction = MTLStoreActionStore;
+            crp.depthAttachment.clearDepth = 1.0;
+            id<MTLRenderCommandEncoder> cenc = [ctx->currentCmdBuf renderCommandEncoderWithDescriptor:crp];
+            if (cenc == nil) {
+                if (createdBuf) ctx->currentCmdBuf = nil;
+                return 0;
+            }
+            [cenc endEncoding];
+            ctx->frameEncoderCount += 1u;
+            dst->pendingDepthClear = NO;
+            return 1;
+        }
         id<MTLBlitCommandEncoder> blit = [ctx->currentCmdBuf blitCommandEncoder];
         if (blit == nil) {
             if (createdBuf) ctx->currentCmdBuf = nil;
@@ -2933,6 +2994,22 @@ int32_t FLETCH_MTL_FN(rt_copy_color)(uint64_t handle, uint32_t src_slot, uint32_
             createdBuf = (ctx->currentCmdBuf != nil);
         }
         if (ctx->currentCmdBuf == nil) return 0;
+        if (src->pendingClear) {
+            MTLRenderPassDescriptor *crp = [MTLRenderPassDescriptor renderPassDescriptor];
+            crp.colorAttachments[0].texture = dstTex;
+            crp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            crp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            crp.colorAttachments[0].clearColor = src->clearColor;
+            id<MTLRenderCommandEncoder> cenc = [ctx->currentCmdBuf renderCommandEncoderWithDescriptor:crp];
+            if (cenc == nil) {
+                if (createdBuf) ctx->currentCmdBuf = nil;
+                return 0;
+            }
+            [cenc endEncoding];
+            ctx->frameEncoderCount += 1u;
+            dst->pendingClear = NO;
+            return 1;
+        }
         id<MTLBlitCommandEncoder> blit = [ctx->currentCmdBuf blitCommandEncoder];
         if (blit == nil) {
             if (createdBuf) ctx->currentCmdBuf = nil;

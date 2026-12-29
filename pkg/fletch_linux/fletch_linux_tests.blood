@@ -2241,3 +2241,47 @@ test "beta16 Vulkan Charlie velvet sheen lifts grazing tint matching Software" {
         }
     }
 }
+
+@target(os: "linux")
+test "B17P1 Vulkan opaque 3D non-discard pipeline and depth texture rejected as color shader source" {
+    let sh_src = "fn shade(uv: vec2f, px: vec2f) -> vec4f { let c = sample_tex(uv); return vec4f(c.rgb + vec3f(px.x * 0.0), c.a); }\n"
+    let cam = fletch_3d.Camera3D {
+        position: math.Vec3.new(0.0f32, 3.0f32, 0.5f32),
+        target: math.Vec3.ZERO,
+        up: math.Vec3.Y,
+        fovy: 50.0f32,
+        projection: .Perspective,
+        z_near: 0.1f32,
+        z_far: 20.0f32,
+    }
+    let rig = fletch_3d.LightRig.default()
+    rig.ambient_strength = 1.0f32
+    let quad = fletch_3d.gen_mesh_plane(4.0f32, 4.0f32, fletch_core.WHITE)
+    provide { LinuxSys, fletch_linux.Offscreen(32u32, 32u32) } {
+        let vk_on = fletch_linux.OffscreenControl.vulkan_is_active()
+        let zero_a_img = fletch_2d.gen_image_color(2u32, 2u32, fletch_core.Rgba.new(0u8, 220u8, 80u8, 0u8))
+        let ztex = fletch_2d.load_texture_from_image(zero_a_img)
+        fletch_2d.clear_background(fletch_core.Rgba.rgb(200u8, 0u8, 0u8))
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.set_light_rig_3d(rig)
+        fletch_3d.begin_render_state_3d(fletch_core.RenderState3D.opaque())
+        fletch_3d.draw_mesh_3d(quad, math.Mat4.IDENTITY, ztex, fletch_core.WHITE)
+        fletch_3d.end_render_state_3d()
+        fletch_3d.end_mode_3d()
+        let img_opq = fletch_linux.OffscreenControl.snapshot_image()
+        // Passing a depth RT texture as color source must fall back cleanly without validation error.
+        let rt = fletch_2d.load_render_texture(16u32, 16u32)
+        let sh = fletch_2d.load_shader_wgsl("b17p1_vk_src_guard", sh_src)?
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_2d.draw_shader_texture(sh, fletch_2d.render_texture_depth(rt), fletch_core.RectF.new(0.0f32, 0.0f32, 16.0f32, 16.0f32), 0.0f32, 0.0f32)
+        let _ = fletch_linux.OffscreenControl.snapshot_image()
+        assert !fletch_linux.OffscreenControl.last_frame_failed()
+        if vk_on {
+            let p = fletch_2d.image_get_pixel(img_opq, 16u32, 16u32)
+            assert p.g > 150u8 && p.r < 60u8
+        }
+        assert fletch_2d.unload_shader(sh)
+        assert fletch_2d.unload_render_texture(rt)
+        assert fletch_2d.unload_texture(ztex)
+    }
+}

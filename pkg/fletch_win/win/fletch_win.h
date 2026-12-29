@@ -163,6 +163,7 @@ uint32_t fletch_win_height(uint64_t handle);
 uint64_t fletch_win_now_ns(void);
 int32_t fletch_win_d3d_is_active(uint64_t handle);
 int32_t fletch_win_d3d_is_warp(uint64_t handle);
+int32_t fletch_win_try_recover_device(uint64_t handle);
 uint32_t fletch_win_poll_events(uint64_t handle, FletchWinEvent *out_events, size_t cap);
 uint32_t fletch_win_poll_gamepads(FletchWinGamepad *out_pads, size_t cap);
 int32_t fletch_win_set_gamepad_vibration(uint64_t handle, uint32_t pad, float left_motor, float right_motor, float duration_sec);
