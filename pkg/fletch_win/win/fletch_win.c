@@ -6367,14 +6367,14 @@ static DWORD WINAPI fletch_win_audio_worker(LPVOID arg) {
 
 uint64_t fletch_win_audio_create(uint32_t sample_rate, int32_t headless_null) {
     uint32_t sr = sample_rate == 0u ? 48000u : sample_rate;
-    FletchWinAudio *a = (FletchWinAudio *)calloc(1u, sizeof(FletchWinAudio));
+    FletchWinAudio *a = (FletchWinAudio *)fletch_aligned64_calloc(sizeof(FletchWinAudio));
     if (a == NULL) return 0u;
     a->sample_rate = sr;
     a->headless = headless_null;
     uint32_t usable_cap = headless_null ? sr : 1024u;
     a->target_fill = (usable_cap < 1024u) ? (usable_cap / 2u) : 512u;
     if (a->target_fill < 128u) a->target_fill = usable_cap;
-    if (!fletch_spsc_init(&a->spsc, usable_cap)) { free(a); return 0u; }
+    if (!fletch_spsc_init(&a->spsc, usable_cap)) { fletch_aligned64_free(a); return 0u; }
     a->stop_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (!headless_null) {
         a->init_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -6440,7 +6440,7 @@ void fletch_win_audio_destroy(uint64_t handle) {
     if (a->reopen_ev != NULL) { CloseHandle(a->reopen_ev); a->reopen_ev = NULL; }
     if (a->stop_ev != NULL) { CloseHandle(a->stop_ev); a->stop_ev = NULL; }
     fletch_spsc_destroy(&a->spsc);
-    free(a);
+    fletch_aligned64_free(a);
 }
 
 uint32_t fletch_win_audio_push(uint64_t handle, const float *pcm, size_t sample_count) {

@@ -10,12 +10,22 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include <malloc.h>
 #include <windows.h>
 #if defined(_MSC_VER)
 #define FLETCH_SPSC_ALIGN64 __declspec(align(64))
 #else
 #define FLETCH_SPSC_ALIGN64 __attribute__((aligned(64)))
 #endif
+static inline void *fletch_aligned64_calloc(size_t size) {
+    if (size == 0u) return NULL;
+    void *p = _aligned_malloc(size, 64u);
+    if (p != NULL) memset(p, 0, size);
+    return p;
+}
+static inline void fletch_aligned64_free(void *ptr) {
+    if (ptr != NULL) _aligned_free(ptr);
+}
 typedef volatile LONG fletch_spsc_idx_t;
 static inline uint32_t fletch_spsc_load_acq(const fletch_spsc_idx_t *p) {
 #if defined(_MSC_VER)
@@ -41,6 +51,16 @@ static inline void fletch_spsc_store_rel(fletch_spsc_idx_t *p, uint32_t v) {
 #else
 #include <stdatomic.h>
 #define FLETCH_SPSC_ALIGN64 __attribute__((aligned(64)))
+static inline void *fletch_aligned64_calloc(size_t size) {
+    if (size == 0u) return NULL;
+    void *p = NULL;
+    if (posix_memalign(&p, 64u, size) != 0 || p == NULL) return NULL;
+    memset(p, 0, size);
+    return p;
+}
+static inline void fletch_aligned64_free(void *ptr) {
+    free(ptr);
+}
 typedef _Atomic uint32_t fletch_spsc_idx_t;
 static inline uint32_t fletch_spsc_load_acq(const fletch_spsc_idx_t *p) {
     return atomic_load_explicit(p, memory_order_acquire);
