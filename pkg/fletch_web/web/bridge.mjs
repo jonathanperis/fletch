@@ -729,68 +729,86 @@ export function readM15CompressedTexDescs(memory, ptr, count) {
   return out;
 }
 
-function readM15D3Ex(memory, ptr, count) {
+const EMPTY_U8 = new Uint8Array(0);
+
+function readM15D3Ex(memory, ptr, count, pool) {
+  const out = pool || [];
+  out.length = count;
+  if (count === 0) return out;
   const u = new Uint32Array(memory.buffer, ptr, count * 8);
-  const out = [];
   for (let i = 0; i < count; i++) {
     const b = i * 8;
-    out.push({
-      firstIndex: u[b], indexCount: u[b + 1], uniformIdx: u[b + 2], texSlot: u[b + 3],
-      firstInstance: u[b + 4], instanceCount: u[b + 5], targetRt: u[b + 6], flags: u[b + 7],
-    });
+    let o = out[i];
+    if (!o) {
+      o = { firstIndex: 0, indexCount: 0, uniformIdx: 0, texSlot: 0, firstInstance: 0, instanceCount: 0, targetRt: 0, flags: 0 };
+      out[i] = o;
+    }
+    o.firstIndex = u[b]; o.indexCount = u[b + 1]; o.uniformIdx = u[b + 2]; o.texSlot = u[b + 3];
+    o.firstInstance = u[b + 4]; o.instanceCount = u[b + 5]; o.targetRt = u[b + 6]; o.flags = u[b + 7];
   }
   return out;
 }
 
-function readM15D2Ex(memory, ptr, count) {
+function readM15D2Ex(memory, ptr, count, pool) {
+  const out = pool || [];
+  out.length = count;
+  if (count === 0) return out;
   const u = new Uint32Array(memory.buffer, ptr, count * 8);
   const iv = new Int32Array(memory.buffer, ptr, count * 8);
-  const out = [];
   for (let i = 0; i < count; i++) {
     const b = i * 8;
     const rawTex = u[b + 2];
-    out.push({
-      firstIndex: u[b], indexCount: u[b + 1],
-      texSlot: rawTex & 0xFFFF,
-      stencilMode: (rawTex >>> 16) & 0xFF,
-      stencilRef: (rawTex >>> 24) & 0xFF,
-      flags: u[b + 3],
-      scX: iv[b + 4], scY: iv[b + 5], scW: iv[b + 6], scH: iv[b + 7],
-    });
+    let o = out[i];
+    if (!o) {
+      o = { firstIndex: 0, indexCount: 0, texSlot: 0, stencilMode: 0, stencilRef: 0, flags: 0, scX: 0, scY: 0, scW: 0, scH: 0 };
+      out[i] = o;
+    }
+    o.firstIndex = u[b]; o.indexCount = u[b + 1];
+    o.texSlot = rawTex & 0xFFFF; o.stencilMode = (rawTex >>> 16) & 0xFF; o.stencilRef = (rawTex >>> 24) & 0xFF;
+    o.flags = u[b + 3]; o.scX = iv[b + 4]; o.scY = iv[b + 5]; o.scW = iv[b + 6]; o.scH = iv[b + 7];
   }
   return out;
 }
 
-function readM15RtDescs(memory, ptr, count) {
+function readM15RtDescs(memory, ptr, count, pool) {
+  const out = pool || [];
+  out.length = count;
+  if (count === 0) return out;
   const u = new Uint32Array(memory.buffer, ptr, count * 8);
-  const out = [];
   for (let i = 0; i < count; i++) {
     const b = i * 8;
     const pad1 = u[b + 7];
-    out.push({
-      rtSlot: u[b], texSlot: u[b + 1], width: u[b + 2], height: u[b + 3],
-      clearRgba: u[b + 4], samples: u[b + 5], passOrder: u[b + 6],
-      depthTexSlot: pad1 & 0xFFFF, hdr: (pad1 & 0x10000) !== 0,
-      copyDepthFromRt: (pad1 >>> 17) & 0xFF,
-      copyColorFromRt: (pad1 >>> 25) & 0x7F,
-    });
+    let o = out[i];
+    if (!o) {
+      o = { rtSlot: 0, texSlot: 0, width: 0, height: 0, clearRgba: 0, samples: 0, passOrder: 0, depthTexSlot: 0, hdr: false, copyDepthFromRt: 0, copyColorFromRt: 0 };
+      out[i] = o;
+    }
+    o.rtSlot = u[b]; o.texSlot = u[b + 1]; o.width = u[b + 2]; o.height = u[b + 3];
+    o.clearRgba = u[b + 4]; o.samples = u[b + 5]; o.passOrder = u[b + 6];
+    o.depthTexSlot = pad1 & 0xFFFF; o.hdr = (pad1 & 0x10000) !== 0;
+    o.copyDepthFromRt = (pad1 >>> 17) & 0xFF; o.copyColorFromRt = (pad1 >>> 25) & 0x7F;
   }
   return out;
 }
 
-function readM15PostFx(memory, ptr, count) {
+function readM15PostFx(memory, ptr, count, pool) {
+  const out = pool || [];
+  out.length = count;
+  if (count === 0) return out;
   const u = new Uint32Array(memory.buffer, ptr, count * 16);
   const f = new Float32Array(memory.buffer, ptr, count * 16);
-  const out = [];
   for (let i = 0; i < count; i++) {
     const b = i * 16;
     const rawTarget = u[b + 2];
-    out.push({
-      kind: u[b], srcTexSlot: u[b + 1], targetRt: rawTarget & 0xFF, depthTexSlot: (rawTarget >>> 16) & 0xFFFF, flags: u[b + 3],
-      dstX: f[b + 4], dstY: f[b + 5], dstW: f[b + 6], dstH: f[b + 7],
-      p0: f[b + 8], p1: f[b + 9], p2: f[b + 10], p3: f[b + 11],
-      tintR: f[b + 12], tintG: f[b + 13], tintB: f[b + 14], timeSec: f[b + 15],
-    });
+    let o = out[i];
+    if (!o) {
+      o = { kind: 0, srcTexSlot: 0, targetRt: 0, depthTexSlot: 0, flags: 0, dstX: 0, dstY: 0, dstW: 0, dstH: 0, p0: 0, p1: 0, p2: 0, p3: 0, tintR: 0, tintG: 0, tintB: 0, timeSec: 0 };
+      out[i] = o;
+    }
+    o.kind = u[b]; o.srcTexSlot = u[b + 1]; o.targetRt = rawTarget & 0xFF; o.depthTexSlot = (rawTarget >>> 16) & 0xFFFF; o.flags = u[b + 3];
+    o.dstX = f[b + 4]; o.dstY = f[b + 5]; o.dstW = f[b + 6]; o.dstH = f[b + 7];
+    o.p0 = f[b + 8]; o.p1 = f[b + 9]; o.p2 = f[b + 10]; o.p3 = f[b + 11];
+    o.tintR = f[b + 12]; o.tintG = f[b + 13]; o.tintB = f[b + 14]; o.timeSec = f[b + 15];
   }
   return out;
 }
@@ -1039,13 +1057,15 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
   const c3dDecoder = new TextDecoder();
   const c3dShaderCache = new Map();
   const c3dTexBgCache = new Map();
-  let c3dDrawsStaging = new Uint8Array(0);
+  const sd3Pool = [], d3xPool = [], d2xPool = [], rtdPool = [], pfxPool = [];
+  const fbQuadF32 = new Float32Array(16), fbQuadU8 = new Uint8Array(fbQuadF32.buffer);
+  let c3dDrawsStaging = EMPTY_U8;
   let c3dSceneStaging = new Uint8Array(8 * M15_C3D_SCENE_STRIDE);
   let c3dParamsStaging = new Uint8Array(8 * M15_C3D_PARAMS_BYTES);
   const c2dShaderCache = new Map();
   const c2dBgCache = new Map();
-  let c2dDrawsStaging = new Uint8Array(0);
-  let c2dSrcStaging = new Uint8Array(0);
+  let c2dDrawsStaging = EMPTY_U8;
+  let c2dSrcStaging = EMPTY_U8;
   let c2dVStaging = new Float32Array(8 * 24);
   let c2dQuadsStaging = new Uint8Array(8 * 64);
   let c2dFrameStaging = new Uint8Array(8 * M15_C2D_FRAME_STRIDE);
@@ -1239,7 +1259,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
   const syncShaders3D = (descs, srcBytes, drawsBytes) => {
     if (lost || disposed) return;
     syncSeen.clear(); const alive = syncSeen;
-    const src = srcBytes ? (srcBytes instanceof Uint8Array ? srcBytes : new Uint8Array(srcBytes)) : new Uint8Array(0);
+    const src = srcBytes ? (srcBytes instanceof Uint8Array ? srcBytes : new Uint8Array(srcBytes)) : EMPTY_U8;
     if (Array.isArray(descs)) {
       for (const d of descs) {
         if (!d || !d.gen) continue;
@@ -1277,8 +1297,11 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
         }
       }
     }
-    c3dDrawsStaging = drawsBytes ? (drawsBytes instanceof Uint8Array ? drawsBytes : new Uint8Array(drawsBytes)) : new Uint8Array(0);
-    c3dDrawsU32 = (c3dDrawsStaging.byteOffset & 3) === 0 ? new Uint32Array(c3dDrawsStaging.buffer, c3dDrawsStaging.byteOffset, c3dDrawsStaging.byteLength >>> 2) : new Uint32Array(c3dDrawsStaging.slice().buffer);
+    const nextC3d = drawsBytes ? (drawsBytes instanceof Uint8Array ? drawsBytes : new Uint8Array(drawsBytes)) : EMPTY_U8;
+    if (nextC3d.buffer !== c3dDrawsStaging.buffer || nextC3d.byteOffset !== c3dDrawsStaging.byteOffset || nextC3d.byteLength !== c3dDrawsStaging.byteLength || c3dDrawsU32.buffer !== nextC3d.buffer) {
+      c3dDrawsStaging = nextC3d;
+      c3dDrawsU32 = (c3dDrawsStaging.byteOffset & 3) === 0 ? new Uint32Array(c3dDrawsStaging.buffer, c3dDrawsStaging.byteOffset, c3dDrawsStaging.byteLength >>> 2) : new Uint32Array(c3dDrawsStaging.slice().buffer);
+    }
   };
 
   const getC2dPipe = (slot, gen, fmt, blendIdx, stMode = -1) => {
@@ -1306,7 +1329,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
   const syncShaders2D = (descs, srcBytes, drawsBytes) => {
     if (lost || disposed) return;
     syncSeen.clear(); const alive = syncSeen;
-    const src = srcBytes ? (srcBytes instanceof Uint8Array ? srcBytes : new Uint8Array(srcBytes)) : new Uint8Array(0);
+    const src = srcBytes ? (srcBytes instanceof Uint8Array ? srcBytes : new Uint8Array(srcBytes)) : EMPTY_U8;
     if (Array.isArray(descs)) {
       for (const d of descs) {
         if (!d || !d.gen) continue;
@@ -1329,12 +1352,15 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
       if (!alive.has(skey)) c2dShaderCache.delete(skey);
     }
     c2dSrcStaging = src;
-    c2dDrawsStaging = drawsBytes ? (drawsBytes instanceof Uint8Array ? drawsBytes : new Uint8Array(drawsBytes)) : new Uint8Array(0);
-    const c2Buf = (c2dDrawsStaging.byteOffset & 3) === 0 ? c2dDrawsStaging : c2dDrawsStaging.slice();
-    const c2Len = c2Buf.byteLength >>> 2;
-    c2dDrawsU32 = new Uint32Array(c2Buf.buffer, c2Buf.byteOffset, c2Len);
-    c2dDrawsI32 = new Int32Array(c2Buf.buffer, c2Buf.byteOffset, c2Len);
-    c2dDrawsF32 = new Float32Array(c2Buf.buffer, c2Buf.byteOffset, c2Len);
+    const nextC2d = drawsBytes ? (drawsBytes instanceof Uint8Array ? drawsBytes : new Uint8Array(drawsBytes)) : EMPTY_U8;
+    if (nextC2d.buffer !== c2dDrawsStaging.buffer || nextC2d.byteOffset !== c2dDrawsStaging.byteOffset || nextC2d.byteLength !== c2dDrawsStaging.byteLength || c2dDrawsU32.buffer !== nextC2d.buffer) {
+      c2dDrawsStaging = nextC2d;
+      const c2Buf = (c2dDrawsStaging.byteOffset & 3) === 0 ? c2dDrawsStaging : c2dDrawsStaging.slice();
+      const c2Len = c2Buf.byteLength >>> 2;
+      c2dDrawsU32 = new Uint32Array(c2Buf.buffer, c2Buf.byteOffset, c2Len);
+      c2dDrawsI32 = new Int32Array(c2Buf.buffer, c2Buf.byteOffset, c2Len);
+      c2dDrawsF32 = new Float32Array(c2Buf.buffer, c2Buf.byteOffset, c2Len);
+    }
   };
 
   const syncTangents3D = (v3TangsF32, meshDescs, meshTangsF32) => {
@@ -1556,11 +1582,11 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
         ext3dDrawIdx = null;
         return null;
       }
-      const sd3 = readM15D3Ex(e.memory, s.sd3.p, ex.shadowD3Count);
-      const d3x = readM15D3Ex(e.memory, s.d3x.p, ex.d3ExCount);
-      const d2x = readM15D2Ex(e.memory, s.d2x.p, ex.d2ExCount);
-      const rtds = readM15RtDescs(e.memory, s.rtd.p, ex.rtCount);
-      const pfxs = readM15PostFx(e.memory, s.pfx.p, ex.postfxCount);
+      const sd3 = readM15D3Ex(e.memory, s.sd3.p, ex.shadowD3Count, sd3Pool);
+      const d3x = readM15D3Ex(e.memory, s.d3x.p, ex.d3ExCount, d3xPool);
+      const d2x = readM15D2Ex(e.memory, s.d2x.p, ex.d2ExCount, d2xPool);
+      const rtds = readM15RtDescs(e.memory, s.rtd.p, ex.rtCount, rtdPool);
+      const pfxs = readM15PostFx(e.memory, s.pfx.p, ex.postfxCount, pfxPool);
 
       let invalidatePbr = false;
       seenTexSlots.clear(); texMap.clear(); texAnisoMap.clear();
@@ -1853,8 +1879,11 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
               quadByteOff = quadByteCursor; quadCount = qCnt; quadByteCursor += qb;
             } else {
               growQuads(quadByteCursor + 64);
-              const qf = new Float32Array(c2dQuadsStaging.buffer, c2dQuadsStaging.byteOffset + quadByteCursor, 16);
-              qf.set([f[12], f[13], f[14], f[15], 0, 0, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0]);
+              fbQuadF32[0] = f[12]; fbQuadF32[1] = f[13]; fbQuadF32[2] = f[14]; fbQuadF32[3] = f[15];
+              fbQuadF32[4] = 0; fbQuadF32[5] = 0; fbQuadF32[6] = 1; fbQuadF32[7] = 1;
+              fbQuadF32[8] = 1; fbQuadF32[9] = 1; fbQuadF32[10] = 1; fbQuadF32[11] = 1;
+              fbQuadF32[12] = 0; fbQuadF32[13] = 0; fbQuadF32[14] = 0; fbQuadF32[15] = 0;
+              c2dQuadsStaging.set(fbQuadU8, quadByteCursor);
               quadByteOff = quadByteCursor; quadCount = 1; quadByteCursor += 64;
             }
           }
