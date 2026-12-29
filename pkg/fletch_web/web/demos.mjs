@@ -212,6 +212,7 @@ export async function mountNebulaWeb({
       canvas, width, height, preferredBackend,
       onContextRestored: () => { texWarm = false; },
       onFallback: () => { texWarm = false; },
+      onDeviceLost: (info) => { texWarm = false; console.warn("[fletch] WebGPU device lost:", info?.message || info?.reason || info); },
     });
   } catch (err) {
     freeNebulaScratch(e, s);
@@ -441,6 +442,7 @@ export async function mountTerraWeb({
       canvas, width, height, preferredBackend,
       onContextRestored: () => { texWarm = false; },
       onFallback: () => { texWarm = false; },
+      onDeviceLost: (info) => { texWarm = false; console.warn("[fletch] WebGPU device lost:", info?.message || info?.reason || info); },
     });
   } catch (err) {
     freeNebulaScratch(e, s);
@@ -676,6 +678,7 @@ export async function mountCollisionArenaWeb({
       canvas, width, height, preferredBackend,
       onContextRestored: () => { texWarm = false; },
       onFallback: () => { texWarm = false; },
+      onDeviceLost: (info) => { texWarm = false; console.warn("[fletch] WebGPU device lost:", info?.message || info?.reason || info); },
     });
   } catch (err) {
     freeNebulaScratch(e, s);
@@ -833,6 +836,7 @@ export async function mountShowcaseWeb({
       canvas, width, height, preferredBackend,
       onContextRestored: () => { texWarm = false; },
       onFallback: () => { texWarm = false; },
+      onDeviceLost: (info) => { texWarm = false; console.warn("[fletch] WebGPU device lost:", info?.message || info?.reason || info); },
     });
   } catch (err) {
     for (const b of extras) e.blood_free(b.p, b.n);
@@ -987,6 +991,7 @@ export async function mountLanternHollowWeb({
       canvas, width, height, preferredBackend,
       onContextRestored: () => { texWarm = false; },
       onFallback: () => { texWarm = false; },
+      onDeviceLost: (info) => { texWarm = false; console.warn("[fletch] WebGPU device lost:", info?.message || info?.reason || info); },
     });
   } catch (err) {
     for (const b of extras) e.blood_free(b.p, b.bytes);

@@ -176,7 +176,7 @@ export function createAudioStreamer(getAudioCtx, renderInterleavedFn, fallbackFn
       loadingCtx = null;
       loadPromise = null;
     } else if (typeof onAudioStop === "function") {
-      try { onAudioStop(); } catch {}
+      try { onAudioStop(); } catch (err) { console.warn("[fletch] onAudioStop failed:", err); }
     }
   }
   function triggerFallback(rateHint) {
@@ -185,7 +185,9 @@ export function createAudioStreamer(getAudioCtx, renderInterleavedFn, fallbackFn
     fellBack = true;
     try {
       fallbackFn(Math.round(rateHint || activeFallbackRate || 48000));
-    } catch {}
+    } catch (err) {
+      console.warn("[fletch] audio fallback failed:", err);
+    }
   }
 
   function pushChunk(sampleRate) {
@@ -2386,7 +2388,10 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
         const by = isBlk ? Math.ceil(mh / 4) : mh;
         const bpr = isBlk ? bx * 16 : mw * 4;
         const sz = bpr * by;
-        if (cur + sz > cd.byteOffset + cd.byteLen) break;
+        if (cur + sz > cd.byteOffset + cd.byteLen) {
+          console.warn(`[fletch] compressed texture slot ${cd.slot} mip ${lv} truncated (need ${sz}B, left ${cd.byteOffset + cd.byteLen - cur}B)`);
+          break;
+        }
         const copySize = isBlk ? [bx * 4, by * 4] : [mw, mh];
         device.queue.writeTexture({ texture: cached.tex, mipLevel: lv }, bytes.subarray(cur, cur + sz), { bytesPerRow: bpr, rowsPerImage: by }, copySize);
         cur += sz;
