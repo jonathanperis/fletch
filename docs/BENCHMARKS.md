@@ -89,8 +89,8 @@ Always account for **total transfer** (`.wasm` plus shared modular JS host modul
 | Artifact | Raw Bytes | Gzip (`-9`, Node `zlib`) | Imports | Notes |
 |---|---:|---:|---:|---|
 | `nebula_drift_web.wasm` | `309,421 B` | `120,543 B` | **0** | Playable 3D canyon flyer |
-| `terra_bot_web.wasm` | `810,906 B` | `319,355 B` | **0** | Playable 3D sandbox |
-| `collision_arena_web.wasm` | `971,766 B` | `386,103 B` | **0** | 4-scenario 3D physics & CCD showcase |
+| `terra_bot_web.wasm` | `813,943 B` | `320,372 B` | **0** | Playable 3D sandbox |
+| `collision_arena_web.wasm` | `976,013 B` | `387,520 B` | **0** | 4-scenario 3D physics & CCD showcase |
 | `lantern_hollow_web.wasm` | `1,314,094 B` | `472,193 B` | **0** | 2D indie craft showcase: ShaderQuad2D, stencil masking, sample_screen refraction |
 | `fletch_web.wasm` | `1,643,867 B` | `570,684 B` | **0** | PBR diorama + GPU skeletal skinning demo |
 | `bridge.mjs` *(initial WebGPU host)* | `149,524 B` | `34,231 B` | — | Core WebGPU + input + audio host |

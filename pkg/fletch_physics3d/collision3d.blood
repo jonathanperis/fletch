@@ -3374,10 +3374,23 @@ priv fn subshape_vs_trimesh(
                 let v2 = bvh.positions[i2]
                 let c = match sa {
                     .Sphere { radius } => {
-                        let cap = Capsule3D { base: math.Vec3.new(lp.x, lp.y - radius, lp.z), height: radius * 2.0f32, radius }
-                        let ch = capsule_triangle_hit_oriented(cap, lp, v0, v1, v2, tri_i.to_u32())
-                        if ch.hit {
-                            GjkContact3D { hit: true, normal: ch.normal.neg(), point_a: ch.point, point_b: ch.point, point: ch.point, penetration: ch.penetration }
+                        let lp64 = dv_from_v3(lp)
+                        let (cp, tri_n) = closest_point_on_tri_f64(lp64, dv_from_v3(v0), dv_from_v3(v1), dv_from_v3(v2))
+                        let diff = dv_sub(lp64, cp)
+                        let d2 = dv_len_sq(diff)
+                        let r64 = std.f64.max(radius.to_f64(), 0.0)
+                        if std.f64.is_finite(d2) && d2 <= r64 * r64 {
+                            let dist = std.f64.sqrt(d2)
+                            let n_t2b = if dist > 1e-12 {
+                                dv_scale(diff, 1.0 / dist)
+                            } else {
+                                tri_n
+                            }
+                            let pen = r64 - dist
+                            if std.f64.is_finite(pen) && pen > 0.0 && dv_is_finite(n_t2b) {
+                                let cp3 = dv_to_v3(cp)
+                                GjkContact3D { hit: true, normal: dv_to_v3(dv_neg(n_t2b)), point_a: cp3, point_b: cp3, point: cp3, penetration: pen.to_f32() }
+                            } else { GjkContact3D.MISS }
                         } else { GjkContact3D.MISS }
                     },
                     _ => {
@@ -4345,7 +4358,12 @@ pub fn CollisionWorld3D.trace_ray(
     let out = TraceResult3D.miss(end_miss, max_dist)
     let prep = prep_ray_slab_f64(ud)
     let used_quad = false
-    if !w.static_dirty && w.static_quad_bvh.root != QUAD_BVH_NONE {
+    let near_axis = (std.f64.abs(ud.x) > 0.0 && std.f64.abs(ud.x) < 1e-6)
+        || (std.f64.abs(ud.y) > 0.0 && std.f64.abs(ud.y) < 1e-6)
+        || (std.f64.abs(ud.z) > 0.0 && std.f64.abs(ud.z) < 1e-6)
+    let use_quad_fast = !w.static_dirty && w.static_quad_bvh.root != QUAD_BVH_NONE
+        && !near_axis && max_dist <= 1e6f32 && origin.length() <= 1e5f32
+    if use_quad_fast {
         let cand_buf: [u32; 512] = [0u32; 512]
         let q_max_t = if max_dist < 1e30f32 { std.f32.min(max_dist * 1.0001f32 + 1e-4f32, 1e30f32) } else { max_dist }
         let nc = quad_bvh3d_query_ray(w.static_quad_bvh.nodes, w.static_quad_bvh.root, origin, dv_to_v3(ud), q_max_t, mut cand_buf)
@@ -4792,10 +4810,23 @@ priv fn sweep_subshape_vs_slot(
             let mx_x = std.f64.max(lmx0.x.to_f64(), lmx1.x)
             let mn_z = std.f64.min(lmn0.z.to_f64(), lmn1.z)
             let mx_z = std.f64.max(lmx0.z.to_f64(), lmx1.z)
-            let cx0 = std.f64.clamp(std.f64.floor((mn_x - org.x.to_f64()) / cs), 0.0, max_cx.to_f64()).to_i64().to_u32()
-            let cz0 = std.f64.clamp(std.f64.floor((mn_z - org.z.to_f64()) / cs), 0.0, max_cz.to_f64()).to_i64().to_u32()
-            let cx1 = std.f64.clamp(std.f64.floor((mx_x - org.x.to_f64()) / cs), 0.0, max_cx.to_f64()).to_i64().to_u32()
-            let cz1 = std.f64.clamp(std.f64.floor((mx_z - org.z.to_f64()) / cs), 0.0, max_cz.to_f64()).to_i64().to_u32()
+            if !org.is_finite() || !std.f64.is_finite(mn_x) || !std.f64.is_finite(mx_x) || !std.f64.is_finite(mn_z) || !std.f64.is_finite(mx_z) {
+                return TraceResult3D.MISS
+            }
+            let f_cx0 = std.f64.floor((mn_x - org.x.to_f64()) / cs)
+            let f_cz0 = std.f64.floor((mn_z - org.z.to_f64()) / cs)
+            let f_cx1 = std.f64.floor((mx_x - org.x.to_f64()) / cs)
+            let f_cz1 = std.f64.floor((mx_z - org.z.to_f64()) / cs)
+            if !std.f64.is_finite(f_cx0) || !std.f64.is_finite(f_cz0) || !std.f64.is_finite(f_cx1) || !std.f64.is_finite(f_cz1) {
+                return TraceResult3D.MISS
+            }
+            if f_cx1 < 0.0 || f_cz1 < 0.0 || f_cx0 > max_cx.to_f64() || f_cz0 > max_cz.to_f64() {
+                return TraceResult3D.MISS
+            }
+            let cx0 = std.f64.clamp(f_cx0, 0.0, max_cx.to_f64()).to_i64().to_u32()
+            let cz0 = std.f64.clamp(f_cz0, 0.0, max_cz.to_f64()).to_i64().to_u32()
+            let cx1 = std.f64.clamp(f_cx1, 0.0, max_cx.to_f64()).to_i64().to_u32()
+            let cz1 = std.f64.clamp(f_cz1, 0.0, max_cz.to_f64()).to_i64().to_u32()
             let prim_a = make_gjk_prim_subshape(shape, lp, lq)
             let verts_a: [math.Vec3] = match shape { .ConvexHull { hull } => if w.is_hull_valid(hull) { w.hulls[hull.id.to_u64()].hull.vertices } else { w.empty_verts }, _ => w.empty_verts }
             let tri_prim = make_prim_hull_f64(dv(0.0, 0.0, 0.0), math.Quat.IDENTITY)
@@ -5329,10 +5360,14 @@ priv fn point_project_slot(
             let ax = dquat_axes(s.rot)
             let p_w = dv_from_v3(s.pos)
             let lp = dv_to_local(ax, dv_sub(p64, p_w))
+            if !dv_is_finite(lp) || !org.is_finite() { return }
             let max_cx = (cols - 2u32).to_i64()
             let max_cz = (rows - 2u32).to_i64()
-            let cx_c = std.f64.clamp(std.f64.floor((lp.x - org.x.to_f64()) / cs), 0.0, max_cx.to_f64()).to_i64()
-            let cz_c = std.f64.clamp(std.f64.floor((lp.z - org.z.to_f64()) / cs), 0.0, max_cz.to_f64()).to_i64()
+            let f_cx = std.f64.floor((lp.x - org.x.to_f64()) / cs)
+            let f_cz = std.f64.floor((lp.z - org.z.to_f64()) / cs)
+            if !std.f64.is_finite(f_cx) || !std.f64.is_finite(f_cz) { return }
+            let cx_c = std.f64.clamp(f_cx, 0.0, max_cx.to_f64()).to_i64()
+            let cz_c = std.f64.clamp(f_cz, 0.0, max_cz.to_f64()).to_i64()
             let cx0 = std.num.max(0i64, cx_c - 1i64).to_u32()
             let cz0 = std.num.max(0i64, cz_c - 1i64).to_u32()
             let cx1 = std.num.min(max_cx, cx_c + 1i64).to_u32()
@@ -5636,6 +5671,7 @@ pub fn solve_mover_planes(target_delta: math.Vec3, planes: [MoverPlane3D], plane
     if !target_delta.is_finite() { return math.Vec3.ZERO }
     let lim = if plane_count < planes.len() { plane_count } else { planes.len() }
     let valid_n: [math.Vec3; 16] = [math.Vec3.ZERO; 16]
+    let valid_off: [f32; 16] = [0.0f32; 16]
     let vn_count = 0u64
     let d = target_delta
     for pi in 0..lim {
@@ -5644,14 +5680,16 @@ pub fn solve_mover_planes(target_delta: math.Vec3, planes: [MoverPlane3D], plane
         let lsq = pl.normal.length_sq()
         if !std.f32.is_finite(lsq) || lsq <= 1e-8f32 { continue }
         let n = pl.normal.scale(1.0f32 / std.f32.sqrt(lsq))
-        if std.f32.is_finite(pl.offset) && pl.offset > 0.0f32 {
+        let off = if std.f32.is_finite(pl.offset) && pl.offset > 0.0f32 { pl.offset } else { 0.0f32 }
+        if off > 0.0f32 {
             let vn = d.dot(n)
-            if vn < pl.offset {
-                d = d.add(n.scale(pl.offset - vn))
+            if vn < off {
+                d = d.add(n.scale(off - vn))
             }
         }
         if vn_count < 16u64 {
             valid_n[vn_count] = n
+            valid_off[vn_count] = off
             vn_count = vn_count + 1u64
         }
     }
@@ -5660,28 +5698,51 @@ pub fn solve_mover_planes(target_delta: math.Vec3, planes: [MoverPlane3D], plane
     let out = d
     for i in 0..vn_count {
         let ni = valid_n[i]
+        let off_i = valid_off[i]
         let vn = out.dot(ni)
-        if vn < 0.0f32 {
-            out = out.sub(ni.scale(vn))
+        if vn < off_i {
+            out = out.add(ni.scale(off_i - vn))
             let violates = false
             let vj = 0u64
             for j in 0..vn_count {
-                if j != i && out.dot(valid_n[j]) < -1e-4f32 {
+                if j != i && out.dot(valid_n[j]) < valid_off[j] - 1e-4f32 {
                     violates = true; vj = j; break
                 }
             }
             if violates {
-                let crease = ni.cross(valid_n[vj])
+                let nj = valid_n[vj]
+                let off_j = valid_off[vj]
+                let crease = ni.cross(nj)
                 let cl2 = crease.length_sq()
+                let d_perp = math.Vec3.ZERO
+                let d_perp_ok = false
                 if cl2 > 1e-8f32 {
                     let cd = crease.scale(1.0f32 / std.f32.sqrt(cl2))
-                    out = cd.scale(orig.dot(cd))
+                    let d_ij = ni.dot(nj)
+                    let det = 1.0f32 - d_ij * d_ij
+                    if det > 1e-6f32 {
+                        let a = (off_i - d_ij * off_j) / det
+                        let b = (off_j - d_ij * off_i) / det
+                        d_perp = ni.scale(a).add(nj.scale(b))
+                        d_perp_ok = d_perp.is_finite()
+                    } else if d_ij >= 0.0f32 {
+                        d_perp = ni.scale(std.num.max(off_i, off_j))
+                        d_perp_ok = d_perp.is_finite()
+                    }
+                    out = d_perp.add(cd.scale(orig.dot(cd)))
+                } else if ni.dot(nj) >= 0.0f32 {
+                    d_perp = ni.scale(std.num.max(off_i, off_j))
+                    d_perp_ok = d_perp.is_finite()
+                    out = d_perp
                 } else {
                     out = math.Vec3.ZERO
                 }
                 for k in 0..vn_count {
-                    if k != i && k != vj && out.dot(valid_n[k]) < -1e-4f32 {
-                        return math.Vec3.ZERO
+                    if k != i && k != vj && out.dot(valid_n[k]) < valid_off[k] - 1e-4f32 {
+                        let all_k_ok = d_perp_ok && for m in 0..vn_count {
+                            if d_perp.dot(valid_n[m]) < valid_off[m] - 1e-4f32 { break false }
+                        } else { true }
+                        return if all_k_ok { d_perp } else { math.Vec3.ZERO }
                     }
                 }
             }
@@ -6569,13 +6630,30 @@ priv fn distance_shape_slot(
                     return
                 }
             }
+            if !lmn.is_finite() || !lmx.is_finite() || !org.is_finite() { return }
             let pad = best_d
             let max_cx = (cols - 2u32).to_i64()
             let max_cz = (rows - 2u32).to_i64()
-            let cx0 = std.f64.clamp(std.f64.floor((lmn.x.to_f64() - pad - org.x.to_f64()) / cs), 0.0, max_cx.to_f64()).to_i64().to_u32()
-            let cz0 = std.f64.clamp(std.f64.floor((lmn.z.to_f64() - pad - org.z.to_f64()) / cs), 0.0, max_cz.to_f64()).to_i64().to_u32()
-            let cx1 = std.f64.clamp(std.f64.floor((lmx.x.to_f64() + pad - org.x.to_f64()) / cs), 0.0, max_cx.to_f64()).to_i64().to_u32()
-            let cz1 = std.f64.clamp(std.f64.floor((lmx.z.to_f64() + pad - org.z.to_f64()) / cs), 0.0, max_cz.to_f64()).to_i64().to_u32()
+            let cx0 = 0u32
+            let cz0 = 0u32
+            let cx1 = max_cx.to_u32()
+            let cz1 = max_cz.to_u32()
+            if pad < 1e15 {
+                let f_cx0 = std.f64.floor((lmn.x.to_f64() - pad - org.x.to_f64()) / cs)
+                let f_cz0 = std.f64.floor((lmn.z.to_f64() - pad - org.z.to_f64()) / cs)
+                let f_cx1 = std.f64.floor((lmx.x.to_f64() + pad - org.x.to_f64()) / cs)
+                let f_cz1 = std.f64.floor((lmx.z.to_f64() + pad - org.z.to_f64()) / cs)
+                if !std.f64.is_finite(f_cx0) || !std.f64.is_finite(f_cz0) || !std.f64.is_finite(f_cx1) || !std.f64.is_finite(f_cz1) {
+                    return
+                }
+                if f_cx1 < 0.0 || f_cz1 < 0.0 || f_cx0 > max_cx.to_f64() || f_cz0 > max_cz.to_f64() {
+                    return
+                }
+                cx0 = std.f64.clamp(f_cx0, 0.0, max_cx.to_f64()).to_i64().to_u32()
+                cz0 = std.f64.clamp(f_cz0, 0.0, max_cz.to_f64()).to_i64().to_u32()
+                cx1 = std.f64.clamp(f_cx1, 0.0, max_cx.to_f64()).to_i64().to_u32()
+                cz1 = std.f64.clamp(f_cz1, 0.0, max_cz.to_f64()).to_i64().to_u32()
+            }
             let cz = cz0
             while cz <= cz1 {
                 let z0 = (org.z.to_f64() + cz.to_f64() * cs).to_f32()

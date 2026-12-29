@@ -679,21 +679,25 @@ priv fn depenetrate_pos(
     let gnorm = up
     let hits: u32 = 0u32
     let skin = std.f32.clamp(cfg.skin_width, 0.0f32, 0.05f32)
-    for _iter in 0..4u32 {
+    for iter in 0..4u32 {
         let cap = Capsule3D.new(cur, cfg.height, cfg.radius)
         let h = find_deepest_bvh_hit_up(cap, ref_center, bvh, skin, up)
         if !h.hit || h.penetration <= 1e-5f32 { break }
         if hits < 0xFFFFFFFFu32 { hits += 1u32 }
         let push_n = h.normal
-        let push_dist = h.penetration + skin * 0.25f32
+        let push_dist = h.penetration + if iter == 0u32 { skin * 0.25f32 } else { 0.0f32 }
         let h_up = h.normal.dot(up)
         if horiz_only_wall_push && h_up > 0.0f32 && h_up < min_ground_ny {
             let h_flat = h.normal.sub(up.scale(h_up))
             let hlen_sq = h_flat.length_sq()
             if hlen_sq > 1e-4f32 {
                 let hlen = std.f32.sqrt(hlen_sq)
-                push_n = h_flat.scale(1.0f32 / hlen)
-                push_dist = push_dist / std.f32.max(push_n.dot(h.normal), 0.12f32)
+                let cand_n = h_flat.scale(1.0f32 / hlen)
+                let d_proj = cand_n.dot(h.normal)
+                if d_proj >= 0.5f32 {
+                    push_n = cand_n
+                    push_dist = push_dist / d_proj
+                }
             }
         }
         let push = push_n.scale(push_dist)
@@ -798,14 +802,19 @@ pub fn CharacterState3D.step(
     st.hit_count = 0u32
 
     let disp_len = st.vel.scale(dt).length()
-    let max_step_dist = std.f32.max(r * 0.45f32, 0.05f32)
+    let max_step_dist = std.f32.max(r * 0.45f32, 0.02f32)
     let substeps: u32 = if std.f32.is_finite(disp_len) && disp_len > max_step_dist {
-        let raw_ratio = std.f32.clamp(disp_len / max_step_dist, 1.0f32, 16.0f32)
+        let raw_ratio = std.f32.clamp(disp_len / max_step_dist, 1.0f32, 64.0f32)
         std.f32.ceil(raw_ratio).to_u32()
     } else {
         1u32
     }
-    let sub_dt = dt / substeps.to_f32()
+    let step_scale = if std.f32.is_finite(disp_len) && disp_len > max_step_dist * 64.0f32 {
+        (max_step_dist * 64.0f32) / disp_len
+    } else {
+        1.0f32
+    }
+    let sub_dt = (dt / substeps.to_f32()) * step_scale
     let prev_sub_grounded = was_grounded && !jumped
     let last_grounded = false
 
@@ -970,7 +979,7 @@ pub fn CharacterState3D.step(
         let s_up = sdiff.dot(up)
         let s_h = sdiff.sub(up.scale(s_up))
         if st.hit_count <= 0xFFFFFFFFu32 - snap_res.5 { st.hit_count += snap_res.5 }
-        if !snap_res.3 && snap_res.1 && s_up <= safe_cfg.skin_width * 0.35f32 + 1e-4f32 && s_up >= -probe_dist && s_h.length_sq() <= r * r * 0.25f32 {
+        if !snap_res.3 && snap_res.1 && s_up <= safe_cfg.skin_width * 0.6f32 + 1e-4f32 && s_up >= -probe_dist && s_h.length_sq() <= r * r * 0.25f32 {
             st.pos = snap_res.0
             st.grounded = true
             st.ground_normal = snap_res.4
@@ -998,19 +1007,23 @@ priv fn depenetrate_pos_terrain(
     let gnorm = math.Vec3.Y
     let hits: u32 = 0u32
     let skin = std.f32.clamp(cfg.skin_width, 0.0f32, 0.05f32)
-    for _iter in 0..4u32 {
+    for iter in 0..4u32 {
         let cap = Capsule3D.new(cur, cfg.height, cfg.radius)
         let h = terrain_collide_capsule(terrain, cap, skin)
         if !h.hit || h.penetration <= 1e-5f32 { break }
         if hits < 0xFFFFFFFFu32 { hits += 1u32 }
         let push_n = h.normal
-        let push_dist = h.penetration + skin * 0.25f32
+        let push_dist = h.penetration + if iter == 0u32 { skin * 0.25f32 } else { 0.0f32 }
         if horiz_only_wall_push && h.normal.y > 0.0f32 && h.normal.y < min_ground_ny {
             let hlen_sq = h.normal.x * h.normal.x + h.normal.z * h.normal.z
             if hlen_sq > 1e-4f32 {
                 let hlen = std.f32.sqrt(hlen_sq)
-                push_n = math.Vec3.new(h.normal.x / hlen, 0.0f32, h.normal.z / hlen)
-                push_dist = push_dist / std.f32.max(push_n.dot(h.normal), 0.12f32)
+                let cand_n = math.Vec3.new(h.normal.x / hlen, 0.0f32, h.normal.z / hlen)
+                let d_proj = cand_n.dot(h.normal)
+                if d_proj >= 0.5f32 {
+                    push_n = cand_n
+                    push_dist = push_dist / d_proj
+                }
             }
         }
         let push = push_n.scale(push_dist)
@@ -1114,13 +1127,18 @@ pub fn CharacterState3D.step_on_terrain(
     st.hit_count = 0u32
 
     let disp_len = st.vel.scale(dt).length()
-    let max_step_dist = std.f32.max(r * 0.45f32, 0.05f32)
+    let max_step_dist = std.f32.max(r * 0.45f32, 0.02f32)
     let substeps: u32 = if std.f32.is_finite(disp_len) && disp_len > max_step_dist {
-        std.f32.ceil(std.f32.clamp(disp_len / max_step_dist, 1.0f32, 16.0f32)).to_u32()
+        std.f32.ceil(std.f32.clamp(disp_len / max_step_dist, 1.0f32, 64.0f32)).to_u32()
     } else {
         1u32
     }
-    let sub_dt = dt / substeps.to_f32()
+    let step_scale = if std.f32.is_finite(disp_len) && disp_len > max_step_dist * 64.0f32 {
+        (max_step_dist * 64.0f32) / disp_len
+    } else {
+        1.0f32
+    }
+    let sub_dt = (dt / substeps.to_f32()) * step_scale
     let last_grounded = false
 
     for _s in 0..substeps {
@@ -1160,7 +1178,7 @@ pub fn CharacterState3D.step_on_terrain(
         let sdx = snap_res.0.x - st.pos.x
         let sdz = snap_res.0.z - st.pos.z
         if st.hit_count <= 0xFFFFFFFFu32 - snap_res.5 { st.hit_count += snap_res.5 }
-        if !snap_res.3 && snap_res.1 && snap_res.0.y <= st.pos.y + safe_cfg.skin_width * 0.35f32 + 1e-4f32 && snap_res.0.y >= snap_target.y && (sdx * sdx + sdz * sdz) <= r * r * 0.25f32 {
+        if !snap_res.3 && snap_res.1 && snap_res.0.y <= st.pos.y + safe_cfg.skin_width * 0.6f32 + 1e-4f32 && snap_res.0.y >= snap_target.y && (sdx * sdx + sdz * sdz) <= r * r * 0.25f32 {
             st.pos = snap_res.0
             st.grounded = true
             st.ground_normal = snap_res.4

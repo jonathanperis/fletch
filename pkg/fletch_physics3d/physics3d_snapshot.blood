@@ -265,21 +265,26 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
         return false
     }
     // Validate hull/compound handle liveness, finiteness, and physical invariants before mutating `w`.
+    let dead_body_cnt = 0u64
     for i in 0..nb {
         let b: view Body3D = snap.bodies[i]
-        if !b.alive { continue }
+        if !b.alive {
+            dead_body_cnt = dead_body_cnt + 1u64
+            continue
+        }
+        if b.gen == 0u32 { return false }
         if !b.pos.is_finite() || !b.vel.is_finite() || !b.ang_vel.is_finite() || !b.rot.is_finite()
             || !b.force.is_finite() || !b.torque.is_finite() || !std.f32.is_finite(b.sleep_timer)
-            || !std.f32.is_finite(b.inv_mass) || b.inv_mass < 0.0f32 {
+            || !std.f32.is_finite(b.inv_mass) || b.inv_mass < 0.0f32 || b.inv_mass > 1e6f32 {
             return false
         }
         if !b.inv_inertia_local.is_finite() || b.inv_inertia_local.x < 0.0f32 || b.inv_inertia_local.y < 0.0f32 || b.inv_inertia_local.z < 0.0f32 {
             return false
         }
-        if !std.f32.is_finite(b.restitution) || b.restitution < 0.0f32
-            || !std.f32.is_finite(b.friction) || b.friction < 0.0f32
-            || !std.f32.is_finite(b.linear_damping) || b.linear_damping < 0.0f32
-            || !std.f32.is_finite(b.angular_damping) || b.angular_damping < 0.0f32
+        if !std.f32.is_finite(b.restitution) || b.restitution < 0.0f32 || b.restitution > 2.0f32
+            || !std.f32.is_finite(b.friction) || b.friction < 0.0f32 || b.friction > 10.0f32
+            || !std.f32.is_finite(b.linear_damping) || b.linear_damping < 0.0f32 || b.linear_damping > 100.0f32
+            || !std.f32.is_finite(b.angular_damping) || b.angular_damping < 0.0f32 || b.angular_damping > 100.0f32
             || !b.bound_center_local.is_finite()
             || !b.bound_half_extents.is_finite()
             || b.bound_half_extents.x < 0.0f32
@@ -301,18 +306,35 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
         }
         if !sh_ok { return false }
     }
-    // Validate free_list bounds, uniqueness (via w.body_counts scratch), and dead-slot liveness.
-    let bc_len = w.body_counts.len()
-    if bc_len < nb { return false }
-    for i in 0..nb { w.body_counts[i] = 0u32 }
+    // Validate free_list bounds, uniqueness, dead-slot liveness, and capacity without mutating `w`.
+    // Note: freshly initialized unused slots (`!alive && gen != 0`) are found via linear scan in `spawn`,
+    // so `free_list` only tracks explicitly despawned slots (`free_list.len() <= dead_body_cnt`).
+    if snap.free_list.len() > dead_body_cnt { return false }
+    let fl_seen: [u64; 64] = [0u64; 64]
     for i in 0..snap.free_list.len() {
         let fi = snap.free_list[i].to_u64()
-        if fi >= nb || w.body_counts[fi] != 0u32 || snap.bodies[fi].alive || snap.bodies[fi].gen == 0u32 {
+        if fi >= nb || snap.bodies[fi].alive || snap.bodies[fi].gen == 0u32 {
             return false
         }
-        w.body_counts[fi] = 1u32
+        if fi < 4096u64 {
+            let word = fi >> 6u64
+            let bit = 1u64 << (fi & 63u64)
+            if (fl_seen[word] & bit) != 0u64 { return false }
+            fl_seen[word] = fl_seen[word] | bit
+        } else {
+            let dup_b = for k in 0..i {
+                if snap.free_list[k] == snap.free_list[i] { break true }
+            } else { false }
+            if dup_b { return false }
+        }
     }
-    // Validate joint_free bounds, uniqueness, and dead-slot liveness (O(N) via fixed stack seen table for <= MAX_PHYSICS3D_JOINTS).
+    // Validate joint_free bounds, uniqueness, dead-slot liveness, and capacity (O(N) via fixed stack seen table for <= MAX_PHYSICS3D_JOINTS).
+    // Like `bodies`, unused joint slots are found via linear scan in `add_joint`, so `joint_free.len() <= dead_joint_cnt`.
+    let dead_joint_cnt = 0u64
+    for i in 0..nj {
+        if !snap.joints[i].alive { dead_joint_cnt = dead_joint_cnt + 1u64 }
+    }
+    if snap.joint_free.len() > dead_joint_cnt { return false }
     let jf_seen: [bool; 1024] = [false; 1024]
     for i in 0..snap.joint_free.len() {
         let ji = snap.joint_free[i].to_u64()
@@ -340,9 +362,11 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
     for i in 0..nj {
         let j: view Joint3D = snap.joints[i]
         if !j.alive { continue }
+        if j.gen == 0u32 { return false }
         if !j.body_a.is_none() {
             let ia = j.body_a.id.to_u64()
             if ia >= nb || !snap.bodies[ia].alive || snap.bodies[ia].gen != j.body_a.gen { return false }
+            if j.body_a == j.body_b { return false }
         }
         let ib = j.body_b.id.to_u64()
         if j.body_b.is_none() || ib >= nb || !snap.bodies[ib].alive || snap.bodies[ib].gen != j.body_b.gen { return false }
@@ -360,6 +384,17 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
             || !std.f32.is_finite(j.softness_hz) || !std.f32.is_finite(j.softness_zeta)
             || !std.f32.is_finite(j.joint_damping)
             || !std.f32.is_finite(j.break_force) || !std.f32.is_finite(j.break_torque) {
+            return false
+        }
+        if j.rest_length < 0.0f32
+            || (j.min_length != -1.0f32 && (j.min_length < 0.0f32 || j.min_length > j.rest_length))
+            || j.stiffness < 0.0f32 || j.damping < 0.0f32 || j.max_motor_torque < 0.0f32
+            || j.servo_stiffness < 0.0f32 || j.servo_damping < 0.0f32
+            || j.softness_hz < 0.0f32 || j.softness_zeta < 0.0f32 || j.joint_damping < 0.0f32
+            || j.break_force < 0.0f32 || j.break_torque < 0.0f32
+            || j.swing_limit_y < 0.0f32 || j.swing_limit_z < 0.0f32
+            || j.lower_angle > j.upper_angle || j.twist_lower > j.twist_upper
+            || j.lower_lin.x > j.upper_lin.x || j.lower_lin.y > j.upper_lin.y || j.lower_lin.z > j.upper_lin.z {
             return false
         }
     }
@@ -400,11 +435,20 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
         }
     }
     if !mc_strict_asc {
-        let mc_seen: Vec<u8> = Vec.filled(mc_cap, 0u8)
+        let mc_seen: [u64; 1024] = [0u64; 1024]
         for i in 0..en_chk {
             let slot = snap.mc_indices[i].to_u64()
-            if mc_seen[slot] != 0u8 { return false }
-            mc_seen[slot] = 1u8
+            if slot < 65536u64 {
+                let word = slot >> 6u64
+                let bit = 1u64 << (slot & 63u64)
+                if (mc_seen[word] & bit) != 0u64 { return false }
+                mc_seen[word] = mc_seen[word] | bit
+            } else {
+                let dup_m = for k in 0..i {
+                    if snap.mc_indices[k] == snap.mc_indices[i] { break true }
+                } else { false }
+                if dup_m { return false }
+            }
         }
     }
     // Validate rc_keys non-decreasing sorted order and all rc_* slice bounds.
@@ -851,8 +895,21 @@ priv fn joint_kind_to_u8(k: Joint3DKind) -> u8 {
 }
 
 /// Serializes this `PhysicsSnapshot3D` into its binary snapshot format.
+/// Returns an empty vector if the serialized payload would exceed `FPS3_MAX_WIRE_BYTES`.
 pub fn PhysicsSnapshot3D.to_bytes(snap: view PhysicsSnapshot3D) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(256u64 + snap.bodies.len() * 128u64 + snap.joints.len() * 192u64)
+    if snap.bodies.len() > 4096u64 || snap.joints.len() > 4096u64 {
+        return Vec.new()
+    }
+    let est_bytes = 256u64
+        + snap.bodies.len() * 160u64
+        + snap.joints.len() * 256u64
+        + snap.mc_indices.len() * 140u64
+        + snap.rc_pair_count * 72u64
+        + snap.rc_contact_count * 52u64
+    if est_bytes > FPS3_MAX_WIRE_BYTES {
+        return Vec.new()
+    }
+    let out: Vec<u8> = Vec.with_capacity(est_bytes)
     out.push(FPS3_MAGIC_0); out.push(FPS3_MAGIC_1); out.push(FPS3_MAGIC_2); out.push(FPS3_MAGIC_3)
     snap_push_u32(mut out, FPS3_VERSION)
     snap_push_u64(mut out, 0u64) // placeholder for payload FNV-1a checksum
@@ -989,6 +1046,9 @@ pub fn PhysicsSnapshot3D.to_bytes(snap: view PhysicsSnapshot3D) -> Vec<u8> {
         snap_push_f32(mut out, c.penetration); out.push(if c.is_sensor { 1u8 } else { 0u8 })
     }
 
+    if out.len() > FPS3_MAX_WIRE_BYTES {
+        return Vec.new()
+    }
     let payload_h = 14695981039346656037u64
     for i in 16u64..out.len() {
         payload_h = fnv_u8(payload_h, out[i])

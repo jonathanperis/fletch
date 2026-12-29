@@ -5556,6 +5556,7 @@ priv fn apply_bullet_ccd_bodies(mut w: PhysicsWorld3D) {
         let smax = math.Vec3.new(std.f32.max(mx0.x, mx1.x) + 0.5f32, std.f32.max(mx0.y, mx1.y) + 0.5f32, std.f32.max(mx0.z, mx1.z) + 0.5f32)
         let best_t = 1.0
         let hit_n = dv(0.0, 1.0, 0.0)
+        let hit_bj = b_len
         let found = false
         let static_overflow = false
         if w.static_tree.root != QUAD_BVH_NONE {
@@ -5575,6 +5576,7 @@ priv fn apply_bullet_ccd_bodies(mut w: PhysicsWorld3D) {
                     if ccd_cast_body_pair(w.hulls, w.compounds, empty_v, ba, p0, q0, bb, w.prev_pos[bj], w.prev_rot[bj], rel_delta, best_t) is .Some((t, n)) {
                         best_t = t
                         hit_n = n
+                        hit_bj = bj
                         found = true
                     }
                 }
@@ -5592,6 +5594,7 @@ priv fn apply_bullet_ccd_bodies(mut w: PhysicsWorld3D) {
                 if ccd_cast_body_pair(w.hulls, w.compounds, empty_v, ba, p0, q0, bb, w.prev_pos[bj], w.prev_rot[bj], rel_delta, best_t) is .Some((t, n)) {
                     best_t = t
                     hit_n = n
+                    hit_bj = bj
                     found = true
                 }
             }
@@ -5609,16 +5612,44 @@ priv fn apply_bullet_ccd_bodies(mut w: PhysicsWorld3D) {
                 if ccd_cast_body_pair(w.hulls, w.compounds, empty_v, ba, p0, q0, bb, w.prev_pos[bj], w.prev_rot[bj], rel_delta, best_t) is .Some((t, n)) {
                     best_t = t
                     hit_n = n
+                    hit_bj = bj
                     found = true
                 }
             }
         }
         if found {
             let nudge = std.f32.min(0.004f32, min_ext * 0.1f32)
+            let n_out = dv_to_v3(hit_n)
             let hit_p = dv_to_v3(dv_add(dv_from_v3(p0), dv_scale(da64, best_t)))
-            let np = hit_p.sub(dv_to_v3(hit_n).scale(nudge))
+            let np = hit_p.add(n_out.scale(nudge))
             if np.is_finite() {
                 w.ccd_pos_scratch[bi] = np
+            }
+            if hit_bj < b_len {
+                let ba_c = w.bodies[bi]
+                let bb_c = w.bodies[hit_bj]
+                let rel_v = ba_c.vel.sub(bb_c.vel)
+                let vn = rel_v.dot(n_out)
+                if vn < 0.0f32 && std.f32.is_finite(vn) {
+                    let ima = ba_c.inv_mass
+                    let imb = if bb_c.kind == .Dynamic { bb_c.inv_mass } else { 0.0f32 }
+                    let isum = ima + imb
+                    if isum > 0.0f32 && std.f32.is_finite(isum) {
+                        let e = if -vn > 0.5f32 { std.num.max(ba_c.restitution, bb_c.restitution) } else { 0.0f32 }
+                        let j_imp = (-(1.0f32 + e) * vn) / isum
+                        if std.f32.is_finite(j_imp) {
+                            let nva = apply_axis_lock_v3(ba_c.vel.add(n_out.scale(j_imp * ima)), ba_c.lock_lin_axes)
+                            if nva.is_finite() { w.bodies[bi].vel = nva }
+                            if imb > 0.0f32 {
+                                wake_body_idx(mut w, hit_bj)
+                                let nvb = apply_axis_lock_v3(bb_c.vel.sub(n_out.scale(j_imp * imb)), bb_c.lock_lin_axes)
+                                if nvb.is_finite() { w.bodies[hit_bj].vel = nvb }
+                            }
+                        }
+                    }
+                } else if bb_c.kind == .Dynamic && bb_c.is_sleeping {
+                    wake_body_idx(mut w, hit_bj)
+                }
             }
         }
     }
@@ -7325,7 +7356,19 @@ priv fn emit_pairs_with_recycle(
                     w.recycle_cache.chk_bx[pi] = bb.pos.x; w.recycle_cache.chk_by[pi] = bb.pos.y; w.recycle_cache.chk_bz[pi] = bb.pos.z
                     w.recycle_cache.chk_cax[pi] = w.recycle_cache.prev_ax[pj]; w.recycle_cache.chk_cay[pi] = w.recycle_cache.prev_ay[pj]; w.recycle_cache.chk_caz[pi] = w.recycle_cache.prev_az[pj]
                     w.recycle_cache.chk_cbx[pi] = w.recycle_cache.prev_bx[pj]; w.recycle_cache.chk_cby[pi] = w.recycle_cache.prev_by[pj]; w.recycle_cache.chk_cbz[pi] = w.recycle_cache.prev_bz[pj]
-                    w.recycle_cache.chk_ang[pi] = (quat_ang_drift(ba.rot, w.recycle_cache.prev_qa[pj]) + quat_ang_drift(bb.rot, w.recycle_cache.prev_qb[pj])) * 4.0f32
+                    let arm_a = if ba.bound_half_extents.is_finite() {
+                        let la = ba.bound_half_extents.length()
+                        if std.f32.is_finite(la) && la > 0.0f32 { std.num.max(1.0f32, la) } else { 4.0f32 }
+                    } else {
+                        4.0f32
+                    }
+                    let arm_b = if bb.bound_half_extents.is_finite() {
+                        let lb = bb.bound_half_extents.length()
+                        if std.f32.is_finite(lb) && lb > 0.0f32 { std.num.max(1.0f32, lb) } else { 4.0f32 }
+                    } else {
+                        4.0f32
+                    }
+                    w.recycle_cache.chk_ang[pi] = quat_ang_drift(ba.rot, w.recycle_cache.prev_qa[pj]) * arm_a + quat_ang_drift(bb.rot, w.recycle_cache.prev_qb[pj]) * arm_b
                     w.recycle_cache.chk_flags[pi] = 0u32
                     w.recycle_cache.chk_prev_i[pi] = pj.to_u32()
                 }
@@ -7388,10 +7431,21 @@ priv fn emit_pairs_with_recycle(
             } else {
                 da.add(db).scale(0.5f32)
             }
+            let ext_a = if ba.bound_half_extents.is_finite() {
+                std.num.min(ba.bound_half_extents.x, std.num.min(ba.bound_half_extents.y, ba.bound_half_extents.z))
+            } else {
+                0.3f32
+            }
+            let ext_b = if bb.bound_half_extents.is_finite() {
+                std.num.min(bb.bound_half_extents.x, std.num.min(bb.bound_half_extents.y, bb.bound_half_extents.z))
+            } else {
+                0.3f32
+            }
+            let max_rec_pen = std.f32.clamp(std.num.min(ext_a, ext_b) * 0.05f32, 0.005f32, 0.05f32)
             let reuse_ok = pc > 0u64 && out_n + pc <= out_cap && out_n + pc <= cur_cc_cap && for k in 0..pc {
                 let c = w.recycle_cache.prev_contacts[ps + k]
                 let new_pen = c.penetration - drel.dot(c.normal)
-                if c.body_a != id_a || c.body_b != id_b || c.penetration > 0.015f32 || !std.f32.is_finite(new_pen) || new_pen <= 0.0f32 {
+                if c.body_a != id_a || c.body_b != id_b || c.penetration > max_rec_pen || !std.f32.is_finite(new_pen) || new_pen <= 0.0f32 || new_pen > max_rec_pen {
                     break false
                 }
             } else { true }

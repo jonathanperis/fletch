@@ -1529,22 +1529,48 @@ priv fn closest_bary_on_origin_tri(a: P3DVec, b: P3DVec, c: P3DVec) -> (f64, f64
     (1.0 - v - w, v, w)
 }
 
-priv fn epa_fallback_6axis(
+priv fn prim_bound_radius_f64(prim: GjkPrim, verts: [math.Vec3]) -> f64 {
+    match prim.tag {
+        .Sphere => std.f64.max(prim.p0, 0.0),
+        .Box => std.f64.sqrt(prim.p0 * prim.p0 + prim.p1 * prim.p1 + prim.p2 * prim.p2),
+        .Capsule => std.f64.max(prim.p0, 0.0) + std.f64.max(prim.p1, 0.0),
+        .Cylinder => std.f64.sqrt(prim.p0 * prim.p0 + prim.p1 * prim.p1),
+        .TaperedCapsule => std.f64.max(prim.p0, prim.p1) + std.f64.max(prim.p2, 0.0),
+        .Hull => {
+            let max_d2 = 0.0
+            for i in 0..verts.len() {
+                let v = verts[i]
+                let d2 = v.x.to_f64() * v.x.to_f64() + v.y.to_f64() * v.y.to_f64() + v.z.to_f64() * v.z.to_f64()
+                if std.f64.is_finite(d2) && d2 > max_d2 { max_d2 = d2 }
+            }
+            std.f64.sqrt(max_d2)
+        }
+    }
+}
+
+priv fn epa_fallback_26axis(
     prim_a: GjkPrim,
     verts_a: [math.Vec3],
     prim_b: GjkPrim,
     verts_b: [math.Vec3],
 ) -> GjkContact3D {
-    let dirs: [P3DVec; 6] = [
+    let inv2 = 0.7071067811865476
+    let inv3 = 0.5773502691896258
+    let dirs: [P3DVec; 26] = [
         dv(1.0, 0.0, 0.0), dv(-1.0, 0.0, 0.0),
         dv(0.0, 1.0, 0.0), dv(0.0, -1.0, 0.0),
         dv(0.0, 0.0, 1.0), dv(0.0, 0.0, -1.0),
+        dv(inv2, inv2, 0.0), dv(inv2, -inv2, 0.0), dv(-inv2, inv2, 0.0), dv(-inv2, -inv2, 0.0),
+        dv(inv2, 0.0, inv2), dv(inv2, 0.0, -inv2), dv(-inv2, 0.0, inv2), dv(-inv2, 0.0, -inv2),
+        dv(0.0, inv2, inv2), dv(0.0, inv2, -inv2), dv(0.0, -inv2, inv2), dv(0.0, -inv2, -inv2),
+        dv(inv3, inv3, inv3), dv(inv3, inv3, -inv3), dv(inv3, -inv3, inv3), dv(inv3, -inv3, -inv3),
+        dv(-inv3, inv3, inv3), dv(-inv3, inv3, -inv3), dv(-inv3, -inv3, inv3), dv(-inv3, -inv3, -inv3),
     ]
     let best_pen = 1e308
     let best_n = dv(0.0, 1.0, 0.0)
     let best_pa = dv(0.0, 0.0, 0.0)
     let best_pb = dv(0.0, 0.0, 0.0)
-    for di in 0..6u64 {
+    for di in 0..26u64 {
         let n = dirs[di]
         let s = minkowski_support(prim_a, verts_a, prim_b, verts_b, n)
         let pen = dv_dot(s.p, n)
@@ -1556,15 +1582,16 @@ priv fn epa_fallback_6axis(
             best_pb = s.b
         }
     }
-    if best_pen >= 1e307 || best_pen <= 1e-9 { return GjkContact3D.MISS }
+    if best_pen >= 1e307 || best_pen <= 1e-15 { return GjkContact3D.MISS }
     let pt = dv_scale(dv_add(best_pa, best_pb), 0.5)
+    let pen_out = std.num.max(best_pen.to_f32(), 1e-6f32)
     GjkContact3D {
         hit: true,
         normal: dv_to_v3(best_n),
         point_a: dv_to_v3(best_pa),
         point_b: dv_to_v3(best_pb),
         point: dv_to_v3(pt),
-        penetration: best_pen.to_f32(),
+        penetration: pen_out,
     }
 }
 
@@ -1716,7 +1743,7 @@ priv fn epa_solve(
         prim_a, verts_a, prim_b, verts_b, sp, sa, sb, simp_n, mut e_p, mut e_a, mut e_b, mut faces,
     )
     if f_len < 4u64 {
-        return epa_fallback_6axis(prim_a, verts_a, prim_b, verts_b)
+        return epa_fallback_26axis(prim_a, verts_a, prim_b, verts_b)
     }
 
     let vis: [bool; 128] = [false; 128]
@@ -1819,6 +1846,23 @@ priv fn epa_solve(
             true
         }
         if !loop_ok { break }
+        // Reject disjoint multi-cycle horizons by confirming a single connected cycle covers all `h_len` edges.
+        let cur_v = h_u[0u64]
+        let visited_n = 0u64
+        for _step in 0..h_len {
+            let next_found = for ej in 0..h_len {
+                if h_u[ej] == cur_v {
+                    cur_v = h_v[ej]
+                    visited_n = visited_n + 1u64
+                    break true
+                }
+            } else {
+                false
+            }
+            if !next_found { break }
+            if cur_v == h_u[0u64] { break }
+        }
+        if visited_n != h_len || cur_v != h_u[0u64] { break }
 
         // Count actual dead slots (including prior iterations) before committing (G12).
         let dead_n = 0u64
@@ -1881,7 +1925,9 @@ priv fn epa_solve(
     if win_fi >= f_len {
         win_fi = epa_find_closest_face(faces, f_len)
     }
-    if win_fi >= f_len || win_fi >= 128u64 { return GjkContact3D.MISS }
+    if win_fi >= f_len || win_fi >= 128u64 {
+        return epa_fallback_26axis(prim_a, verts_a, prim_b, verts_b)
+    }
     let wf = faces[win_fi]
     let (bu, bv, bw) = closest_bary_on_origin_tri(e_p[wf.a], e_p[wf.b], e_p[wf.c])
     let pa = dv_add(dv_scale(e_a[wf.a], bu), dv_add(dv_scale(e_a[wf.b], bv), dv_scale(e_a[wf.c], bw)))
@@ -1892,7 +1938,7 @@ priv fn epa_solve(
         pen = wf.d
     }
     if !std.f64.is_finite(pen) || pen <= 1e-9 || !dv_is_finite(wf.n) || !dv_is_finite(pt) {
-        return GjkContact3D.MISS
+        return epa_fallback_26axis(prim_a, verts_a, prim_b, verts_b)
     }
     GjkContact3D {
         hit: true,
@@ -2617,18 +2663,20 @@ pub fn gjk_collide_box_hull_sat_reject(
         ),
     )
     let sep_eps = scale_ref * 1e-4f32
-    if hull_b.soa_vx.len() >= 8u64 && hull_b.soa_vy.len() == hull_b.soa_vx.len() && hull_b.soa_vz.len() == hull_b.soa_vx.len() {
+    let skip_sat_f32 = pos_a.length() > 1e4f32 || pos_b.length() > 1e4f32 || hull_b.centroid.length() > hull_b.bound_radius * 2.0f32
+    if !skip_sat_f32 && hull_b.soa_vx.len() >= 8u64 && hull_b.soa_vy.len() == hull_b.soa_vx.len() && hull_b.soa_vz.len() == hull_b.soa_vx.len() {
+        let b_rel_a = pos_b.sub(pos_a)
         for ai in 0..3u64 {
             let ax_w = box_ax[ai]
             let s_pos = wide_support_x8(hull_b.soa_vx, hull_b.soa_vy, hull_b.soa_vz, vn_b, q_b_inv.mul_vec3(ax_w.neg()))
             if s_pos < vn_b {
-                let pb = pos_b.add(qb.mul_vec3(hull_b.vertices[s_pos]))
-                if pb.sub(pos_a).dot(ax_w) - he_arr[ai] > sep_eps { return GjkContact3D.MISS }
+                let pb_rel = b_rel_a.add(qb.mul_vec3(hull_b.vertices[s_pos]))
+                if pb_rel.dot(ax_w) - he_arr[ai] > sep_eps { return GjkContact3D.MISS }
             }
             let s_neg = wide_support_x8(hull_b.soa_vx, hull_b.soa_vy, hull_b.soa_vz, vn_b, q_b_inv.mul_vec3(ax_w))
             if s_neg < vn_b {
-                let pb = pos_b.add(qb.mul_vec3(hull_b.vertices[s_neg]))
-                if pos_a.sub(pb).dot(ax_w) - he_arr[ai] > sep_eps { return GjkContact3D.MISS }
+                let pb_rel = b_rel_a.add(qb.mul_vec3(hull_b.vertices[s_neg]))
+                if -pb_rel.dot(ax_w) - he_arr[ai] > sep_eps { return GjkContact3D.MISS }
             }
         }
         for fi in 0..hull_b.face_normals.len() {
@@ -2675,7 +2723,10 @@ pub fn gjk_collide_hulls_sat_reject(
     }
     let sum_ir = hull_a.inscribed_radius + hull_b.inscribed_radius
     let skip_sep_axes = std.f32.is_finite(dist_sq) && sum_ir > 0.0f32 && dist_sq <= sum_ir * sum_ir * 0.99f32
-    if !skip_sep_axes
+    let skip_sat_f32 = pos_a.length() > 1e4f32 || pos_b.length() > 1e4f32
+        || hull_a.centroid.length() > hull_a.bound_radius * 2.0f32
+        || hull_b.centroid.length() > hull_b.bound_radius * 2.0f32
+    if !skip_sep_axes && !skip_sat_f32
         && hull_a.soa_vx.len() >= 8u64 && hull_a.soa_vy.len() == hull_a.soa_vx.len() && hull_a.soa_vz.len() == hull_a.soa_vx.len()
         && hull_b.soa_vx.len() >= 8u64 && hull_b.soa_vy.len() == hull_b.soa_vx.len() && hull_b.soa_vz.len() == hull_b.soa_vx.len()
     {
@@ -3447,11 +3498,12 @@ priv fn gjk_cast_prims_f64(
     let sb: [P3DVec; 4] = [dv(0.0, 0.0, 0.0); 4]
     let n = 0u64
     let pt_b = s0.a
-    let shape_scale = std.f64.max(1e-6, std.f64.sqrt(dv_len_sq(dv_sub(prim_b.pos, prim_a.pos))) + std.f64.sqrt(dv_len_sq(delta_a)))
-    let adv_eps = 1e-11 * std.f64.max(1e-6, shape_scale * shape_scale)
-    let hit_eps = std.f64.max(1e-7, shape_scale * 1e-6)
+    let shape_scale = std.f64.max(1e-6, prim_bound_radius_f64(prim_a, verts_a) + prim_bound_radius_f64(prim_b, verts_b))
+    let travel_scale = std.f64.max(shape_scale, std.f64.sqrt(dv_len_sq(dv_sub(prim_b.pos, prim_a.pos))) + std.f64.sqrt(dv_len_sq(delta_a)))
+    let adv_eps = 1e-12 * std.f64.max(1e-6, travel_scale * travel_scale)
+    let hit_eps = std.f64.clamp(shape_scale * 1e-6, 1e-9, 1e-5)
     let hit_eps_sq = hit_eps * hit_eps
-    let dup_eps_sq = hit_eps_sq * 100.0
+    let dup_eps_sq = hit_eps_sq * 16.0
 
     for _iter in 0..64u64 {
         let v_lsq = dv_len_sq(v)
