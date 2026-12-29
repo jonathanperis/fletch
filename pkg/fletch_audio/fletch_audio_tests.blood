@@ -1329,4 +1329,64 @@ test "W3-02 MAX_EAGER_QOA_FRAMES, O(1) cursor loop wrap, and off-lock seek/loop 
     assert src.get(mid) is .None
 }
 
+@budget(max_heap_allocs: 0)
+priv fn w309_play_music_sync_zero_alloc(mut m: Mixer, ids: [MusicId]) -> u32 {
+    m.play_music_sync(ids)
+}
+
+test "W3-09 audio pitch=2 loop wrap O(1), play_music_sync zero-alloc prime, 5.0 QOA downmix, 3D mute->unmute" {
+    let m = Mixer.new(48000u32)
+    let pcm: Vec<f32> = Vec.with_capacity(48000u64 * 2u64)
+    for i in 0..48000u64 {
+        let s = std.f32.sin(i.to_f32() * 0.05f32) * 0.5f32
+        pcm.push(s)
+        pcm.push(s)
+    }
+    let qoa_bytes = qoa_encode_stereo_f32(48000u32, pcm)
+    let mid = m.load_music_qoa(qoa_bytes)?
+    let .Some(lp) = prepare_music_loop_points(.Qoa, 48000u32, 48000u64, qoa_bytes, 0.0f32, 0.5f32, 0.0f32) else { assert false; return }
+    let _ = m.commit_prepared_loop_points(mid, move lp)
+    m.set_music_looping(mid, true)
+    m.set_music_pitch(mid, 2.0f32)
+    // play_music_sync primes from frame-0 wrap snapshot with zero heap allocations.
+    let ids: [MusicId; 1] = [mid]
+    assert w309_play_music_sync_zero_alloc(mut m, ids) == 1u32
+    // Verify wrap range check matches target_f > loop_wrap_start_f (pitch=2 overshoot).
+    let slot_ok = music_try_restore_loop_wrap(mut m.music[mid.id.to_u64()], 1u64, 1.5)
+    assert slot_ok
+
+    // 3D mute -> unmute preserves spatial attenuation gain instead of jumping to 1.0.
+    let sid = m.load_sound(SoundClip { sample_rate: 48000u32, channels: 1u32, samples: Vec.filled(4800u64, 0.5f32) })
+    let src3 = AudioSource3D { position: math.Vec3.new(20.0f32, 0.0f32, 0.0f32) }
+    let vi = m.play_3d(sid, src3, 1.0f32, true)
+    assert vi >= 0
+    let g_init = m.voices[vi.to_u64()].volume
+    assert g_init < 0.8f32
+    m.set_voice_volume(vi, 0.0f32)
+    assert m.voices[vi.to_u64()].volume == 0.0f32
+    m.set_voice_volume(vi, 0.5f32)
+    assert std.f32.abs(m.voices[vi.to_u64()].volume - g_init * 0.5f32) < 0.01f32
+
+    // 5.0-channel QOA decode must not bleed channel 3 (Ls) equally into both L and R as LFE.
+    let q5: Vec<u8> = [0x71u8, 0x6fu8, 0x61u8, 0x66u8, 0u8, 0u8, 0u8, 20u8]
+    // 1 frame header: 5ch, 48000 Hz, 20 samples, frame size = 8 + 5*16 + 5*8 = 128 bytes
+    q5.push(5u8)
+    q5.push(0u8); q5.push(0xbbu8); q5.push(0x80u8)
+    q5.push(0u8); q5.push(20u8); q5.push(0u8); q5.push(128u8)
+    // LMS state (5ch * 16B = 80 zero bytes: 4 history + 4 weights i16 per channel)
+    for _ in 0..80u64 { q5.push(0u8) }
+    // 1 slice per channel (8B each): channel 3 gets sf=15, positive q=3 (+big), others stay 0.
+    for ch in 0..5u64 {
+        let hi = if ch == 3u64 { 0xfdu8 } else { 0u8 }
+        let lo = if ch == 3u64 { 0xb6u8 } else { 0u8 }
+        q5.push(hi); q5.push(lo); q5.push(0x6du8); q5.push(0xb6u8); q5.push(0x6du8); q5.push(0xb6u8); q5.push(0x6du8); q5.push(0xb6u8)
+    }
+    let qs5 = QoaStream.open(q5)?
+    let out5: Vec<f32> = Vec.filled(40u64, 0.0f32)
+    let g5 = qs5.decode_next_frame(mut out5)
+    assert g5 == 20u64
+    // Channel 3 is Ls (odd index) -> Right energy must exceed Left (or Left must be ~0).
+    assert std.f32.abs(out5[0u64]) < 1e-4f32 && std.f32.abs(out5[1u64]) > 0.01f32
+}
+
 

@@ -4359,3 +4359,84 @@ test "Physics3D snapshot rejects truncated mc/rc arrays and union-find propagate
     snap.mc_cnt.push(1u8)
     assert !w.restore_snapshot(snap)
 }
+
+test "W3-09 physics3d break parity, mc_cnt validation, tetrahedral witness, 1e-3 scale, sensor truncation" {
+    // 1. Sequential step() vs step_islands() match state_checksum() on breakable-joint break tick.
+    let ws1 = PhysicsWorld3D.new(math.Vec3.ZERO, 8u64, 32u64)
+    let ws2 = PhysicsWorld3D.new(math.Vec3.ZERO, 8u64, 32u64)
+    ws1.set_tgs_solver_enabled(true); ws2.set_tgs_solver_enabled(true)
+    ws1.set_sleep_enabled(false); ws2.set_sleep_enabled(false)
+    let sa1 = ws1.spawn(Body3DDef.static_box(math.Vec3.ZERO, math.Vec3.splat(0.2f32)))
+    let sc1 = ws1.spawn(Body3DDef.box_dyn(math.Vec3.new(1.0f32, 0.0f32, 0.0f32), math.Vec3.splat(0.2f32), 1.0f32))
+    let sj1 = ws1.add_joint(Joint3DDef { kind: .Fixed, body_a: sa1, body_b: sc1, local_anchor_a: math.Vec3.new(1.0f32, 0.0f32, 0.0f32), local_anchor_b: math.Vec3.ZERO, break_force: 2.0f32, break_torque: 0.0f32 })
+    let sa2 = ws2.spawn(Body3DDef.static_box(math.Vec3.ZERO, math.Vec3.splat(0.2f32)))
+    let sc2 = ws2.spawn(Body3DDef.box_dyn(math.Vec3.new(1.0f32, 0.0f32, 0.0f32), math.Vec3.splat(0.2f32), 1.0f32))
+    let sj2 = ws2.add_joint(Joint3DDef { kind: .Fixed, body_a: sa2, body_b: sc2, local_anchor_a: math.Vec3.new(1.0f32, 0.0f32, 0.0f32), local_anchor_b: math.Vec3.ZERO, break_force: 2.0f32, break_torque: 0.0f32 })
+    ws1.apply_impulse(sc1, math.Vec3.new(30.0f32, 0.0f32, 0.0f32))
+    ws2.apply_impulse(sc2, math.Vec3.new(30.0f32, 0.0f32, 0.0f32))
+    let _ = ws1.step(1.0f32 / 60.0f32, 8u32)
+    let _ = ws2.step_islands(1.0f32 / 60.0f32, 8u32)
+    assert !ws1.is_joint_valid(sj1) && !ws2.is_joint_valid(sj2)
+    assert ws1.state_checksum() == ws2.state_checksum()
+
+    // 2. restore_snapshot rejects mc_cnt > 4u8 before mutating world.
+    let bad_mc = ws1.capture_snapshot()
+    bad_mc.mc_indices.push(0u32)
+    bad_mc.mc_keys.push(1u64)
+    bad_mc.mc_gen_a.push(1u32)
+    bad_mc.mc_gen_b.push(1u32)
+    bad_mc.mc_stamps.push(1u32)
+    bad_mc.mc_cnt.push(5u8)
+    for _ in 0..4u64 {
+        bad_mc.mc_lx.push(0.0f32); bad_mc.mc_ly.push(0.0f32); bad_mc.mc_lz.push(0.0f32)
+        bad_mc.mc_jn.push(0.0f32); bad_mc.mc_jtx.push(0.0f32); bad_mc.mc_jty.push(0.0f32); bad_mc.mc_jtz.push(0.0f32)
+    }
+    assert !ws1.restore_snapshot(bad_mc)
+
+    // 3. Tetrahedral witness barycentrics return exact interior point (not unweighted 0.25 average).
+    let sp_t: [P3DVec; 4] = [dv(0.0, 0.0, 0.0), dv(4.0, 0.0, 0.0), dv(0.0, 4.0, 0.0), dv(0.0, 0.0, 4.0)]
+    let sb_t: [P3DVec; 4] = [dv(0.0, 0.0, 0.0), dv(4.0, 0.0, 0.0), dv(0.0, 4.0, 0.0), dv(0.0, 0.0, 4.0)]
+    let nt = 4u64
+    let pt_q = dv(0.1, 0.1, 0.1)
+    let (_cp_t, cb_t) = gjk_closest_simplex_with_b(pt_q, mut sp_t, mut sb_t, mut nt)
+    assert std.f64.abs(cb_t.x - 0.1) < 1e-6 && std.f64.abs(cb_t.y - 0.1) < 1e-6 && std.f64.abs(cb_t.z - 0.1) < 1e-6
+
+    // 4. Sub-millimeter (1e-3) GJK intersection & distance.
+    let ps_a = GjkPrim { tag: .Sphere, pos: dv(0.0, 0.0, 0.0), axes: [dv(1.0, 0.0, 0.0), dv(0.0, 1.0, 0.0), dv(0.0, 0.0, 1.0)], p0: 0.001, p1: 0.0, p2: 0.0 }
+    let ps_b = GjkPrim { tag: .Sphere, pos: dv(0.0015, 0.0, 0.0), axes: [dv(1.0, 0.0, 0.0), dv(0.0, 1.0, 0.0), dv(0.0, 0.0, 1.0)], p0: 0.001, p1: 0.0, p2: 0.0 }
+    let e_pts: [math.Vec3; 0] = []
+    let hit_mm = gjk_epa_prims(ps_a, e_pts, ps_b, e_pts)
+    assert hit_mm.hit && hit_mm.penetration > 0.0004f32 && hit_mm.penetration < 0.0006f32
+
+    // 5. Sensor truncation keeps Begin/End pairing balanced when active pairs drop back under cap.
+    let cw_s = CollisionWorld3D.new(16u64)
+    let sens = cw_s.spawn(Collider3DDef {
+        shape: .Sphere { radius: 1.0f32 },
+        pos: math.Vec3.ZERO,
+        rot: math.Quat.IDENTITY,
+        motion: .Static,
+        filter: fletch_core.CollisionFilter.trigger(),
+        surface: fletch_core.SurfacePropId.DEFAULT,
+        owner_body: Body3DId.NONE,
+        owner_node: fletch_core.NodeId.NONE,
+        user_tag: 0u64,
+    })
+    let other = cw_s.spawn(Collider3DDef {
+        shape: .Sphere { radius: 0.5f32 },
+        pos: math.Vec3.ZERO,
+        rot: math.Quat.IDENTITY,
+        motion: .Dynamic,
+        filter: fletch_core.CollisionFilter.player(),
+        surface: fletch_core.SurfacePropId.DEFAULT,
+        owner_body: Body3DId.NONE,
+        owner_node: fletch_core.NodeId.NONE,
+        user_tag: 0u64,
+    })
+    cw_s.sync_broadphase()
+    let _ = cw_s.sync_and_detect_events()
+    assert cw_s.prev_sensors.len() == 1u64
+    let _ = cw_s.despawn(other)
+    cw_s.sync_broadphase()
+    let _ = cw_s.sync_and_detect_events()
+    assert !sens.is_none() && cw_s.sensor_events.len() == 1u64 && cw_s.sensor_events[0u64].kind == .End
+}
