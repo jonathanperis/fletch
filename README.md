@@ -152,9 +152,4 @@ The [documentation site](https://jonathanperis.dev/fletch/) (`site/src/content/d
 
 ## License
 
-Dual-licensed under either of:
-
-- [Apache License, Version 2.0](LICENSE-APACHE) (`Apache-2.0`)
-- [MIT License](LICENSE-MIT) (`MIT`)
-
-at your option (`MIT OR Apache-2.0`). See [LICENSE](LICENSE).
+Licensed under the [MIT License](LICENSE).
