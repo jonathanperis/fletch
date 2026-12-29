@@ -21,18 +21,18 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood new my_game && cd my_game
 
 # Option A: Full pure engine umbrella (caps: [], zero FFI)
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.16 --path pkg/fletch
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.17 --path pkg/fletch
 
 # Option B: Individual pure packages
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.16 --path pkg/fletch_core
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.16 --path pkg/fletch_2d
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.16 --path pkg/fletch_audio
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.17 --path pkg/fletch_core
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.17 --path pkg/fletch_2d
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.17 --path pkg/fletch_audio
 
 # Web target (zero FFI, zero callbacks, zero JS imports)
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.16 --path pkg/fletch_web
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.17 --path pkg/fletch_web
 
 # Native desktop target (macOS Metal + CoreAudio example)
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.16 --path pkg/fletch_mac --allow-ffi
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.17 --path pkg/fletch_mac --allow-ffi
 blood pkg lock && blood pkg fetch
 ```
 
