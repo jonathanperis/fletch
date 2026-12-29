@@ -2218,6 +2218,58 @@ test "PR60 unmirrored dynamic collider early-break and held drop_through timer d
     assert saw_zero
 }
 
+test "B17 physics2d polish: resume_skip reset, CCD angular impulse, and snapshot free_list check" {
+    // 1) Skipping/removing moved_bodies[0] clears stale resume_skip instead of leaking it to later queries.
+    let bp = Broadphase2D.new(16u64)
+    for i in 0..5u32 {
+        bp.update_body(i, BP2D_TREE_DYNAMIC, 0.0f32, 0.0f32, 2.0f32, 2.0f32, 0.0f32, 0.0f32, true)
+    }
+    let oa: Vec<u32> = Vec.with_capacity(64u64)
+    let ob: Vec<u32> = Vec.with_capacity(64u64)
+    let n1 = bp.query_awake_pairs(mut oa, mut ob, 2u64)
+    assert n1 == 2u64 && bp.resume_skip == 2u64
+    let m0 = bp.moved_bodies[0u64]
+    bp.remove_body(m0)
+    let _ = bp.query_awake_pairs(mut oa, mut ob, 64u64)
+    assert bp.resume_skip == 0u64
+
+    // 2) Off-center 2D bullet CCD imparts non-zero angular impulse on unlocked box and zero when fixed_rotation=true.
+    let pw = PhysicsWorld2D.new(math.Vec2.ZERO)
+    let _wall = pw.add_body(Body2DDef.static_box(math.Vec2.new(0.4f32, 0.6f32), 0.1f32, 0.5f32))
+    let b_free_def = Body2DDef.box_dyn(math.Vec2.new(0.0f32, 0.0f32), 0.35f32, 0.35f32, 1.0f32)
+    b_free_def.is_bullet = true
+    b_free_def.vel = math.Vec2.new(40.0f32, 0.0f32)
+    let b_free = pw.add_body(b_free_def)
+    let _ = pw.step(1.0f32 / 60.0f32)
+    let .Some(af) = pw.get_body(b_free) else { assert false; return }
+    assert std.f32.abs(af.ang_vel) > 0.01f32
+
+    let pw2 = PhysicsWorld2D.new(math.Vec2.ZERO)
+    let _wall2 = pw2.add_body(Body2DDef.static_box(math.Vec2.new(0.4f32, 0.6f32), 0.1f32, 0.5f32))
+    let b_lock_def = Body2DDef.box_dyn(math.Vec2.new(0.0f32, 0.0f32), 0.35f32, 0.35f32, 1.0f32)
+    b_lock_def.is_bullet = true
+    b_lock_def.fixed_rotation = true
+    b_lock_def.vel = math.Vec2.new(40.0f32, 0.0f32)
+    let b_lock = pw2.add_body(b_lock_def)
+    let _ = pw2.step(1.0f32 / 60.0f32)
+    let .Some(al) = pw2.get_body(b_lock) else { assert false; return }
+    assert al.ang_vel == 0.0f32
+
+    // 3) Snapshot deserialize rejects missing free_list entry (dead body absent) and mismatched live_count.
+    let pw3 = PhysicsWorld2D.new(math.Vec2.ZERO)
+    let x0 = pw3.add_body(Body2DDef.circle(math.Vec2.ZERO, 0.5f32, 1.0f32))
+    let _x1 = pw3.add_body(Body2DDef.circle(math.Vec2.new(3.0f32, 0.0f32), 0.5f32, 1.0f32))
+    assert pw3.remove_body(x0)
+    let snap = pw3.capture_snapshot()
+    assert PhysicsSnapshot2D.from_bytes(snap.to_bytes()) is .Some(_)
+    let bad_fl = snap
+    bad_fl.free_list.clear()
+    assert PhysicsSnapshot2D.from_bytes(bad_fl.to_bytes()) is .None
+    let bad_lc = pw3.capture_snapshot()
+    bad_lc.live_count = bad_lc.live_count + 1u64
+    assert PhysicsSnapshot2D.from_bytes(bad_lc.to_bytes()) is .None
+}
+
 
 
 

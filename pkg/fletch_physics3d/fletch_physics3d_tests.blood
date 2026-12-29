@@ -4656,3 +4656,49 @@ test "PR68 CharacterState3D.step honors non-Y up_axis on BVH floor" {
     assert st.grounded && std.f32.abs(st.pos.z) < 0.05f32
 }
 
+test "B17 physics3d polish: large-coord GJK witness and single-island job_count contract" {
+    // 1) Large-coordinate GJK distance stays finite and preserves non-zero witness points when touching/overlapping.
+    let origin_far = math.Vec3.new(2000.0f32, 0.0f32, 0.0f32)
+    let box_a = ConvexShapeDesc3D.Box { half_extents: math.Vec3.splat(1.0f32) }
+    let box_b = ConvexShapeDesc3D.Box { half_extents: math.Vec3.splat(1.0f32) }
+    let .Some((sep, dist, pa, pb, nrm)) = gjk_distance_desc(box_a, origin_far, math.Quat.IDENTITY, [], box_b, origin_far.add(math.Vec3.new(3.0f32, 0.0f32, 0.0f32)), math.Quat.IDENTITY, []) else {
+        assert false
+        return
+    }
+    assert sep && std.f32.abs(dist - 1.0f32) < 1e-3f32 && pa.is_finite() && pb.is_finite() && nrm.is_finite()
+    // Barely overlapping at large coordinate keeps witness points near origin_far (not collapsed to zero).
+    let .Some((sep2, dist2, pa2, pb2, nrm2)) = gjk_distance_desc(box_a, origin_far, math.Quat.IDENTITY, [], box_b, origin_far.add(math.Vec3.new(2.0f32 - 1e-5f32, 0.0f32, 0.0f32)), math.Quat.IDENTITY, []) else {
+        assert false
+        return
+    }
+    assert !sep2 && dist2 == 0.0f32 && pa2.x > 1999.0f32 && pb2.x > 1999.0f32 && nrm2.is_finite() && nrm2.length() > 0.5f32
+
+    // 2) Single active island reports job_count == 0 (never an unpopulated slot index 1).
+    let ws = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 8u64, 16u64)
+    ws.use_tgs_solver = true
+    let _fl = ws.spawn(Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(10.0f32, 0.5f32, 10.0f32)))
+    let _b0 = ws.spawn(Body3DDef.box_dyn(math.Vec3.new(0.0f32, 0.45f32, 0.0f32), math.Vec3.splat(0.45f32), 1.0f32))
+    let st1 = ws.begin_island_step(1.0f32 / 60.0f32, 4u32)
+    assert !st1.early_exit && st1.job_count == 0u64
+    let _ = ws.finish_island_step(st1)
+
+    // 3) Multi-island solve stays bit-identical between step_islands and explicit job loop.
+    let wa = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 16u64, 32u64)
+    let wb = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 16u64, 32u64)
+    wa.use_tgs_solver = true
+    wb.use_tgs_solver = true
+    let _fa = wa.spawn(Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(20.0f32, 0.5f32, 20.0f32)))
+    let _fb = wb.spawn(Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(20.0f32, 0.5f32, 20.0f32)))
+    for isl in 0..3u64 {
+        let ox = (isl.to_f32() - 1.0f32) * 5.0f32
+        let _ = wa.spawn(Body3DDef.box_dyn(math.Vec3.new(ox, 0.43f32, 0.0f32), math.Vec3.splat(0.45f32), 1.0f32))
+        let _ = wb.spawn(Body3DDef.box_dyn(math.Vec3.new(ox, 0.43f32, 0.0f32), math.Vec3.splat(0.45f32), 1.0f32))
+    }
+    let st2 = wb.begin_island_step(1.0f32 / 60.0f32, 4u32)
+    assert !st2.early_exit && st2.job_count >= 2u64
+    for ji in 0..st2.job_count { wb.island_jobs[ji].solve() }
+    let _ = wb.finish_island_step(st2)
+    let _ = wa.step_islands(1.0f32 / 60.0f32, 4u32)
+    assert wa.state_checksum() == wb.state_checksum()
+}
+
