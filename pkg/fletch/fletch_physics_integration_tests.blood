@@ -1,0 +1,1163 @@
+namespace fletch
+
+test "M27 FlowField2D steering, zero-alloc flocking, Physics2D joints, and circle_cast" {
+    let map = fletch_core.TileMap2D.new(12u32, 8u32, 16u32, 16u32)
+    for y in 0..6 { map.set_solid(5, y.to_i32(), true) }
+    let ff = fletch_2d.FlowField2D.new(12u32, 8u32)
+    let goals: [fletch_core.GridCell; 1] = [fletch_core.GridCell.new(10, 2)]
+    let reach = budget_flow_field_build(mut ff, map, goals)
+    assert reach == 12u32 * 8u32 - 6u32
+    assert ff.cost_at(10, 2) == 0u32
+    assert ff.cost_at(5, 2) == fletch_2d.FLOW_UNREACHABLE
+    let dir_left = ff.sample_world(math.Vec2.new(40.0f32, 24.0f32), 16.0f32, 16.0f32)
+    assert dir_left.length() > 0.9f32 && dir_left.y > 0.0f32
+
+    let s = fletch_2d.seek_2d(math.Vec2.ZERO, math.Vec2.ZERO, math.Vec2.new(10.0f32, 0.0f32), 100.0f32, 50.0f32)
+    let fl = fletch_2d.flee_2d(math.Vec2.ZERO, math.Vec2.ZERO, math.Vec2.new(10.0f32, 0.0f32), 100.0f32, 50.0f32)
+    let ar = fletch_2d.arrive_2d(math.Vec2.ZERO, math.Vec2.ZERO, math.Vec2.new(5.0f32, 0.0f32), 100.0f32, 50.0f32, 20.0f32)
+    let pr = fletch_2d.pursue_2d(math.Vec2.ZERO, math.Vec2.ZERO, math.Vec2.new(20.0f32, 0.0f32), math.Vec2.new(0.0f32, 10.0f32), 100.0f32, 50.0f32, 1.0f32)
+    let ev = fletch_2d.evade_2d(math.Vec2.ZERO, math.Vec2.ZERO, math.Vec2.new(20.0f32, 0.0f32), math.Vec2.new(0.0f32, 10.0f32), 100.0f32, 50.0f32, 1.0f32)
+    assert s.x > 0.0f32 && fl.x < 0.0f32 && ar.x > 0.0f32 && pr.y > 0.0f32 && ev.x < 0.0f32
+
+    let boids: Vec<fletch_2d.Boid2D> = [
+        fletch_2d.Boid2D { pos: math.Vec2.new(24.0f32, 24.0f32), vel: math.Vec2.new(10.0f32, 0.0f32) },
+        fletch_2d.Boid2D { pos: math.Vec2.new(30.0f32, 24.0f32), vel: math.Vec2.new(-5.0f32, 5.0f32) },
+        fletch_2d.Boid2D { pos: math.Vec2.new(40.0f32, 32.0f32), vel: math.Vec2.new(0.0f32, 8.0f32) },
+    ]
+    let fws = fletch_2d.FlockWorkspace2D.new(math.Vec2.ZERO, 12u32, 8u32, 16.0f32, 16u64, 16u64)
+    let inter = budget_flock_step(mut boids, fletch_2d.FlockConfig2D.default(), ff, mut fws)
+    assert inter > 0u32 && boids[0u64].pos.is_finite() && boids[0u64].vel.is_finite()
+
+    // Physics2D Distance & Spring joints + stale body safety + circle_cast.
+    let pw = fletch_physics2d.PhysicsWorld2D.with_capacity(math.Vec2.new(0.0f32, 200.0f32), 16u64, 64u64)
+    let anchor = pw.add_body(fletch_physics2d.Body2DDef.static_circle(math.Vec2.new(80.0f32, 20.0f32), 6.0f32))
+    let bob = pw.add_body(fletch_physics2d.Body2DDef.circle(math.Vec2.new(120.0f32, 20.0f32), 8.0f32, 1.0f32))
+    let s_anchor = pw.add_body(fletch_physics2d.Body2DDef.static_circle(math.Vec2.new(180.0f32, 20.0f32), 6.0f32))
+    let s_bob = pw.add_body(fletch_physics2d.Body2DDef.circle(math.Vec2.new(180.0f32, 70.0f32), 8.0f32, 1.0f32))
+    let jd = pw.add_distance_joint(anchor, bob, 40.0f32)
+    let js = pw.add_spring_joint(s_anchor, s_bob, 30.0f32, 80.0f32, 6.0f32)
+    assert pw.is_joint_valid(jd) && pw.is_joint_valid(js) && pw.joint_count() == 2u64
+    for _i in 0..30u64 { let _ = budget_physics_joints_step(mut pw) }
+    let .Some(b1) = pw.get_body(bob) else { assert false; return }
+    let dist_ab = b1.pos.sub(math.Vec2.new(80.0f32, 20.0f32)).length()
+    assert std.f32.abs(dist_ab - 40.0f32) < 1.5f32
+    let .Some(sb1) = pw.get_body(s_bob) else { assert false; return }
+    assert sb1.pos.y < 70.0f32 && sb1.pos.is_finite()
+    // Removing an endpoint automatically reaps attached joints (P06) and never traps.
+    assert pw.remove_body(s_bob)
+    assert !pw.is_joint_valid(js) && pw.joint_count() == 1u64
+    assert !pw.remove_joint(js)
+    let _ = budget_physics_joints_step(mut pw)
+    assert pw.remove_joint(jd) && !pw.is_joint_valid(jd) && pw.joint_count() == 0u64
+
+    // circle_cast against circle, box face, rounded box corner, and initial overlap.
+    let cw = fletch_physics2d.PhysicsWorld2D.with_capacity(math.Vec2.ZERO, 8u64, 16u64)
+    let _ = cw.add_body(fletch_physics2d.Body2DDef.static_box(math.Vec2.new(100.0f32, 50.0f32), 10.0f32, 10.0f32))
+    let _ = cw.add_body(fletch_physics2d.Body2DDef.static_circle(math.Vec2.new(200.0f32, 50.0f32), 10.0f32))
+    let h_face = cw.circle_cast(math.Vec2.new(50.0f32, 50.0f32), math.Vec2.new(1.0f32, 0.0f32), 5.0f32, 100.0f32, 0xFFFFFFFFu32)
+    assert h_face.hit && std.f32.abs(h_face.distance - 35.0f32) < 0.01f32 && std.f32.abs(h_face.point.x - 90.0f32) < 0.01f32
+    // Corner cast diagonally toward (90, 40) from (70, 20): hit center arrives 5 units before corner.
+    let h_corner = cw.circle_cast(math.Vec2.new(70.0f32, 20.0f32), math.Vec2.new(1.0f32, 1.0f32), 5.0f32, 100.0f32, 0xFFFFFFFFu32)
+    assert h_corner.hit && std.f32.abs(h_corner.distance - (std.f32.sqrt(800.0f32) - 5.0f32)) < 0.05f32
+    assert std.f32.abs(h_corner.point.x - 90.0f32) < 0.05f32 && std.f32.abs(h_corner.point.y - 40.0f32) < 0.05f32
+    let h_ov = cw.circle_cast(math.Vec2.new(195.0f32, 50.0f32), math.Vec2.new(1.0f32, 0.0f32), 5.0f32, 100.0f32, 0xFFFFFFFFu32)
+    assert h_ov.hit && h_ov.distance == 0.0f32 && h_ov.normal.x < -0.99f32
+}
+
+test "M45 PhysicsWorld3D Capsule & ConvexHull SAP/brute parity, zero-alloc step, terrain tumbling, and Ragdoll3D capsules" {
+    // 1. Hull registration, alive-body unregister guard, invalid hull spawn, and clear() persistence.
+    let w = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 32u64, 256u64)
+    let .Some(oct) = fletch_physics3d.ConvexHull3D.regular_octahedron(0.45f32) else { assert false; return }
+    let .Some(wdg) = fletch_physics3d.ConvexHull3D.wedge(math.Vec3.new(0.4f32, 0.35f32, 0.4f32)) else { assert false; return }
+    let hid_oct = w.register_convex_hull(move oct)
+    let hid_wdg = w.register_convex_hull(move wdg)
+    assert w.hull_count() == 2u64 && w.is_hull_valid(hid_oct) && w.is_hull_valid(hid_wdg)
+    assert w.spawn(fletch_physics3d.Body3DDef.convex_hull(math.Vec3.ZERO, fletch_physics3d.ConvexHullId.NONE, 1.0f32)).is_none()
+
+    let b_ref = w.spawn(fletch_physics3d.Body3DDef.convex_hull(math.Vec3.new(0.0f32, 2.0f32, 0.0f32), hid_oct, 1.0f32))
+    assert !b_ref.is_none()
+    // Cannot unregister while a live body references the hull.
+    assert !w.unregister_convex_hull(hid_oct) && w.is_hull_valid(hid_oct)
+    // clear() removes bodies but preserves registered hulls.
+    w.clear()
+    assert w.body_count() == 0u32 && w.hull_count() == 2u64 && w.is_hull_valid(hid_oct)
+    // Now unreferenced hull unregisters cleanly and subsequent spawn fails.
+    assert w.unregister_convex_hull(hid_wdg) && !w.is_hull_valid(hid_wdg) && w.hull_count() == 1u64
+    assert w.spawn(fletch_physics3d.Body3DDef.convex_hull(math.Vec3.ZERO, hid_wdg, 1.0f32)).is_none()
+    let .Some(prism) = fletch_physics3d.ConvexHull3D.prism(0.35f32, 0.45f32, 5u32) else { assert false; return }
+    let hid_prism = w.register_convex_hull(move prism)
+    assert w.is_hull_valid(hid_prism) && w.hull_count() == 2u64
+
+    // 2. SAP vs brute contact parity across Sphere, Box, Capsule, and ConvexHull.
+    let w_sap = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 24u64, 256u64)
+    let w_brt = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 24u64, 256u64)
+    let .Some(p_a) = fletch_physics3d.ConvexHull3D.regular_octahedron(0.4f32) else { assert false; return }
+    let p_b = p_a.duplicate()
+    let hs_a = w_sap.register_convex_hull(move p_a)
+    let hs_b = w_brt.register_convex_hull(move p_b)
+    let _ = w_sap.spawn(fletch_physics3d.Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(8.0f32, 0.5f32, 8.0f32)))
+    let _ = w_brt.spawn(fletch_physics3d.Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(8.0f32, 0.5f32, 8.0f32)))
+    let b_cap_s = w_sap.spawn(fletch_physics3d.Body3DDef.capsule(math.Vec3.new(-0.3f32, 0.7f32, 0.0f32), 0.25f32, 0.4f32, 1.5f32))
+    let b_cap_b = w_brt.spawn(fletch_physics3d.Body3DDef.capsule(math.Vec3.new(-0.3f32, 0.7f32, 0.0f32), 0.25f32, 0.4f32, 1.5f32))
+    let b_hul_s = w_sap.spawn(fletch_physics3d.Body3DDef.convex_hull(math.Vec3.new(0.3f32, 0.6f32, 0.0f32), hs_a, 1.2f32))
+    let b_hul_b = w_brt.spawn(fletch_physics3d.Body3DDef.convex_hull(math.Vec3.new(0.3f32, 0.6f32, 0.0f32), hs_b, 1.2f32))
+    let _ = w_sap.spawn(fletch_physics3d.Body3DDef.sphere(math.Vec3.new(0.0f32, 1.4f32, 0.1f32), 0.3f32, 0.8f32))
+    let _ = w_brt.spawn(fletch_physics3d.Body3DDef.sphere(math.Vec3.new(0.0f32, 1.4f32, 0.1f32), 0.3f32, 0.8f32))
+    let _ = w_sap.spawn(fletch_physics3d.Body3DDef.box_dyn(math.Vec3.new(0.0f32, 1.9f32, -0.1f32), math.Vec3.new(0.3f32, 0.3f32, 0.3f32), 1.0f32))
+    let _ = w_brt.spawn(fletch_physics3d.Body3DDef.box_dyn(math.Vec3.new(0.0f32, 1.9f32, -0.1f32), math.Vec3.new(0.3f32, 0.3f32, 0.3f32), 1.0f32))
+    assert w_sap.set_body_kind(b_cap_s, .Dynamic, 2.0f32)
+    assert w_brt.set_body_kind(b_cap_b, .Dynamic, 2.0f32)
+
+    // First step through zero-alloc wrapper on w_sap.
+    let st0_s = physics3d_convex_capsule_step_zero_alloc(mut w_sap, 1.0f32 / 60.0f32, 6u32)
+    let st0_b = w_brt.step_brute(1.0f32 / 60.0f32, 6u32)
+    assert st0_s.contact_count == st0_b.contact_count
+    let sap_sum = st0_s.contact_count.to_u64()
+    let brt_sum = st0_b.contact_count.to_u64()
+    for _it in 0..59u64 {
+        let ss = w_sap.step(1.0f32 / 60.0f32, 6u32)
+        let sb = w_brt.step_brute(1.0f32 / 60.0f32, 6u32)
+        assert ss.contact_count == sb.contact_count
+        sap_sum = sap_sum + ss.contact_count.to_u64()
+        brt_sum = brt_sum + sb.contact_count.to_u64()
+    }
+    assert sap_sum > 0u64 && sap_sum == brt_sum
+    let .Some(ps) = w_sap.position(b_hul_s) else { assert false; return }
+    let .Some(pb) = w_brt.position(b_hul_b) else { assert false; return }
+    assert ps.is_finite() && ps.y > -0.2f32 && ps.sub(pb).length() < 1e-4f32
+
+    // query_aabb finds floor (top y=0.0) plus all 4 hull/capsule/sphere/box bodies cleanly.
+    let q_ids: [fletch_physics3d.Body3DId; 8] = [fletch_physics3d.Body3DId.NONE; 8]
+    let q_hits = w_sap.query_aabb(math.Vec3.new(-2.0f32, 0.0f32, -2.0f32), math.Vec3.new(2.0f32, 4.0f32, 2.0f32), 4294967295u32, mut q_ids)
+    assert q_hits == 5u32
+
+    // 3. Terrain tumbling for Capsule + ConvexHull.
+    let tf_hs: Vec<f32> = Vec.with_capacity(11u64 * 11u64)
+    for rz in 0..11u64 {
+        for rx in 0..11u64 {
+            tf_hs.push(std.f32.sin(rx.to_f32() * 0.45f32) * 0.25f32 + std.f32.cos(rz.to_f32() * 0.45f32) * 0.2f32)
+        }
+    }
+    let tf = fletch_3d.TerrainField.new(11u32, 11u32, 0.6f32, math.Vec3.new(-3.0f32, 0.0f32, -3.0f32), tf_hs)
+    let wt = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 16u64, 128u64)
+    let .Some(tw) = fletch_physics3d.ConvexHull3D.wedge(math.Vec3.new(0.35f32, 0.3f32, 0.35f32)) else { assert false; return }
+    let t_hid = wt.register_convex_hull(move tw)
+    let tc = wt.spawn(fletch_physics3d.Body3DDef.capsule(math.Vec3.new(-0.6f32, 1.8f32, 0.0f32), 0.22f32, 0.35f32, 1.2f32))
+    let th = wt.spawn(fletch_physics3d.Body3DDef.convex_hull(math.Vec3.new(0.6f32, 1.8f32, 0.0f32), t_hid, 1.4f32))
+    let terr_contacts = 0u64
+    for _ti in 0..50u64 {
+        let ts = wt.step_on_terrain(tf, 1.0f32 / 60.0f32, 6u32)
+        terr_contacts = terr_contacts + ts.terrain_contact_count.to_u64()
+    }
+    assert terr_contacts > 0u64
+    let .Some(tcp) = wt.position(tc) else { assert false; return }
+    let .Some(thp) = wt.position(th) else { assert false; return }
+    assert tcp.is_finite() && thp.is_finite()
+    assert tcp.y >= tf.sample_height_clamped(tcp.x, tcp.z) - 0.1f32
+    assert thp.y >= tf.sample_height_clamped(thp.x, thp.z) - 0.1f32
+
+    // 4. Ragdoll3D using .Capsule limbs.
+    let limb_defs: [fletch_physics3d.RagdollLimbDef; 2] = [
+        fletch_physics3d.RagdollLimbDef { bone_node: 0u32, shape: .Capsule { radius: 0.18f32, half_height: 0.32f32 }, rest_pos: math.Vec3.new(0.0f32, 1.5f32, 0.0f32), local_offset: math.Vec3.ZERO, mass: 4.0f32, restitution: 0.1f32, friction: 0.6f32 },
+        fletch_physics3d.RagdollLimbDef { bone_node: 1u32, shape: .Capsule { radius: 0.14f32, half_height: 0.28f32 }, rest_pos: math.Vec3.new(0.0f32, 0.7f32, 0.0f32), local_offset: math.Vec3.ZERO, mass: 2.0f32, restitution: 0.1f32, friction: 0.6f32 },
+    ]
+    let joint_defs: [fletch_physics3d.RagdollJointDef; 1] = [
+        fletch_physics3d.RagdollJointDef {
+            parent_limb: 0u32,
+            child_limb: 1u32,
+            kind: .BallSocket,
+            local_anchor_parent: math.Vec3.new(0.0f32, -0.42f32, 0.0f32),
+            local_anchor_child: math.Vec3.new(0.0f32, 0.38f32, 0.0f32),
+            local_axis_parent: math.Vec3.Y,
+            local_axis_child: math.Vec3.Y,
+            enable_limits: true,
+            lower_angle: -0.8f32,
+            upper_angle: 0.8f32,
+        },
+    ]
+    let wr = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 16u64, 128u64)
+    let _ = wr.spawn(fletch_physics3d.Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(6.0f32, 0.5f32, 6.0f32)))
+    let rag = fletch_physics3d.Ragdoll3D.spawn_from_defs(mut wr, limb_defs, joint_defs, math.Vec3.ZERO, math.Quat.IDENTITY, true)
+    assert rag.is_alive(wr) && rag.limb_count() == 2u64 && rag.joint_count() == 1u64
+    for _ri in 0..30u64 { let _ = wr.step(1.0f32 / 60.0f32, 6u32) }
+    let .Some(lp0) = wr.position(rag.limb_id(0u64)) else { assert false; return }
+    let .Some(lp1) = wr.position(rag.limb_id(1u64)) else { assert false; return }
+    assert lp0.is_finite() && lp1.is_finite() && lp0.y > -0.2f32 && lp1.y > -0.2f32
+
+    // 5. debug_draw renders Capsule & ConvexHull wireframes cleanly in Headless.Software.
+    let img = provide { Headless.Software(128u32, 96u32) } {
+        fletch_2d.clear_background(fletch_core.BLACK)
+        let cam = fletch_3d.Camera3D {
+            position: math.Vec3.new(0.0f32, 2.2f32, 4.5f32),
+            target: math.Vec3.new(0.0f32, 0.8f32, 0.0f32),
+            up: math.Vec3.Y,
+            fovy: 50.0f32,
+            projection: .Perspective,
+            z_near: 0.1f32,
+            z_far: 40.0f32,
+        }
+        fletch_3d.begin_mode_3d(cam)
+        w_sap.debug_draw(fletch_core.SKYBLUE, fletch_core.GREEN, fletch_core.GOLD)
+        fletch_3d.end_mode_3d()
+        Headless.snapshot_image()
+    }
+    let non_bg = 0u64
+    let p_idx = 0u64
+    while p_idx + 3u64 < img.pixels.len() {
+        if img.pixels[p_idx] > 10u8 || img.pixels[p_idx + 1u64] > 10u8 || img.pixels[p_idx + 2u64] > 10u8 {
+            non_bg = non_bg + 1u64
+        }
+        p_idx = p_idx + 4u64
+    }
+    assert non_bg > 80u64
+}
+
+test "M46 Review #15 regressions: Quickhull manifoldness, GJK+EPA casts, manifolds, and hull lifecycle" {
+    let nan = 0.0f32 / 0.0f32
+    let inf = 1.0f32 / 0.0f32
+    let q_id = math.Quat.IDENTITY
+    let q_rot_a = math.Quat.from_axis_angle(math.Vec3.new(0.4f32, 0.7f32, 0.2f32).normalize_or_zero(), 0.65f32)
+    let q_rot_b = math.Quat.from_axis_angle(math.Vec3.new(-0.3f32, 0.5f32, 0.8f32).normalize_or_zero(), 1.15f32)
+
+    // 1. Quickhull & ConvexHull3D (H01-H10, P01, P07, T01, T06).
+    for ri in 0..16u64 {
+        let ax = math.Vec3.new(
+            std.f32.sin(ri.to_f32() * 1.1f32),
+            std.f32.cos(ri.to_f32() * 0.7f32) + 0.35f32,
+            std.f32.sin(ri.to_f32() * 0.43f32 + 0.8f32),
+        ).normalize_or_zero()
+        let rq = math.Quat.from_axis_angle(ax, ri.to_f32() * 0.37f32 + 0.19f32)
+        let pts: Vec<math.Vec3> = Vec.with_capacity(48u64)
+        for si in 0..24u64 {
+            let th = si.to_f32() * 6.2831853f32 / 24.0f32
+            let cx = std.f32.cos(th) * 0.5f32
+            let cz = std.f32.sin(th) * 0.5f32
+            pts.push(rq.mul_vec3(math.Vec3.new(cx, -0.6f32, cz)))
+            pts.push(rq.mul_vec3(math.Vec3.new(cx, 0.6f32, cz)))
+        }
+        let .Some(ch) = fletch_physics3d.ConvexHull3D.from_points(pts) else { assert false; return }
+        assert ch.is_valid() && ch.validate_full()
+    }
+    let .Some(small_h) = fletch_physics3d.ConvexHull3D.prism(1e-4f32, 1e-4f32, 16u32) else { assert false; return }
+    assert small_h.is_valid() && small_h.validate_full()
+
+    let .Some(thin_h) = fletch_physics3d.ConvexHull3D.box_hull(math.Vec3.new(1000.0f32, 0.001f32, 1000.0f32)) else { assert false; return }
+    assert thin_h.is_valid() && thin_h.validate_full() && thin_h.vertex_count() == 8u64
+
+    assert fletch_physics3d.ConvexHull3D.box_hull(math.Vec3.new(1e20f32, 1e20f32, 1e20f32)) is .None
+
+    // >64-vertex sphere point cloud builds valid bounded hull.
+    let sph_pts: Vec<math.Vec3> = Vec.with_capacity(96u64)
+    for si in 0..96u64 {
+        let fy = 1.0f32 - (si.to_f32() + 0.5f32) * (2.0f32 / 96.0f32)
+        let rad = std.f32.sqrt(std.f32.max(0.0f32, 1.0f32 - fy * fy))
+        let phi = si.to_f32() * 2.3999632f32
+        sph_pts.push(math.Vec3.new(std.f32.cos(phi) * rad, fy, std.f32.sin(phi) * rad))
+    }
+    let .Some(sph_h) = fletch_physics3d.ConvexHull3D.from_points(sph_pts) else { assert false; return }
+    assert sph_h.is_valid() && sph_h.validate_full() && sph_h.vertex_count() <= 64u64 && sph_h.vertex_count() >= 12u64
+
+    // Elongated rod axial inertia << transverse inertia (P07).
+    let .Some(rod_h) = fletch_physics3d.ConvexHull3D.box_hull(math.Vec3.new(0.05f32, 1.0f32, 0.05f32)) else { assert false; return }
+    assert rod_h.inertia_unit_mass.y < 0.05f32 * rod_h.inertia_unit_mass.x
+
+    // Off-center hull build + recenter + direct convex_hull_world_aabb containment.
+    let off_pts: Vec<math.Vec3> = Vec.with_capacity(8u64)
+    for xi in 0..2u64 {
+        for yi in 0..2u64 {
+            for zi in 0..2u64 {
+                off_pts.push(math.Vec3.new(
+                    2.0f32 + (if xi == 0u64 { -0.4f32 } else { 0.4f32 }),
+                    if yi == 0u64 { -0.3f32 } else { 0.3f32 },
+                    if zi == 0u64 { -0.5f32 } else { 0.5f32 },
+                ))
+            }
+        }
+    }
+    let .Some(off_h) = fletch_physics3d.ConvexHull3D.from_points(off_pts) else { assert false; return }
+    let (rec_h, orig_c) = fletch_physics3d.ConvexHull3D.recenter(move off_h)
+    assert orig_c.sub(math.Vec3.new(2.0f32, 0.0f32, 0.0f32)).length() < 1e-3f32
+    assert rec_h.centroid.length() < 1e-3f32
+    assert rec_h.contains_local_point(math.Vec3.ZERO) && !rec_h.contains_local_point(math.Vec3.new(1.5f32, 0.0f32, 0.0f32))
+    let w_pos = math.Vec3.new(1.25f32, -0.5f32, 2.0f32)
+    let (ab_min, ab_max) = fletch_physics3d.convex_hull_world_aabb(rec_h.vertices, w_pos, q_rot_a)
+    assert ab_min.is_finite() && ab_max.is_finite()
+    for vi in 0..rec_h.vertices.len() {
+        let vw = w_pos.add(q_rot_a.mul_vec3(rec_h.vertices[vi]))
+        assert vw.x >= ab_min.x - 1e-4f32 && vw.x <= ab_max.x + 1e-4f32
+        assert vw.y >= ab_min.y - 1e-4f32 && vw.y <= ab_max.y + 1e-4f32
+        assert vw.z >= ab_min.z - 1e-4f32 && vw.z <= ab_max.z + 1e-4f32
+    }
+
+    // Corrupted hulls rejected by is_valid, validate_full, register_convex_hull, and to_mesh (H03, H10, P01).
+    let w_life = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 24u64, 128u64)
+    let bad_off = rec_h.duplicate()
+    bad_off.face_offsets.clear()
+    assert !bad_off.is_valid() && !bad_off.validate_full() && bad_off.to_mesh(fletch_core.WHITE).vertices.len() == 0u64
+    assert w_life.register_convex_hull(move bad_off).is_none()
+
+    let bad_aabb = rec_h.duplicate()
+    bad_aabb.aabb_min = math.Vec3.new(5.0f32, 0.0f32, 0.0f32)
+    bad_aabb.aabb_max = math.Vec3.new(-5.0f32, 0.0f32, 0.0f32)
+    assert !bad_aabb.is_valid() && !bad_aabb.validate_full()
+    assert w_life.register_convex_hull(move bad_aabb).is_none()
+
+    let bad_iner = rec_h.duplicate()
+    bad_iner.inertia_unit_mass = math.Vec3.new(nan, 1.0f32, 1.0f32)
+    assert !bad_iner.is_valid() && !bad_iner.validate_full()
+    assert w_life.register_convex_hull(move bad_iner).is_none()
+
+    // NaN/Inf/negative ConvexHull3D constructors rejected.
+    assert fletch_physics3d.ConvexHull3D.box_hull(math.Vec3.new(nan, 1.0f32, 1.0f32)) is .None
+    assert fletch_physics3d.ConvexHull3D.wedge(math.Vec3.new(inf, 1.0f32, 1.0f32)) is .None
+    assert fletch_physics3d.ConvexHull3D.prism(-0.5f32, 0.5f32, 6u32) is .None
+    assert fletch_physics3d.ConvexHull3D.regular_octahedron(nan) is .None
+
+    // 2. GJK+EPA rotations, 5 reversed/separating pairs, shallow overlap, 5-deg crossing capsules, casts (G01-G14, P02, P03).
+    let .Some(bh_a) = fletch_physics3d.ConvexHull3D.box_hull(math.Vec3.new(0.5f32, 0.5f32, 0.5f32)) else { assert false; return }
+    let .Some(bh_b) = fletch_physics3d.ConvexHull3D.regular_octahedron(0.5f32) else { assert false; return }
+    let .Some(pr_b) = fletch_physics3d.ConvexHull3D.prism(0.4f32, 0.5f32, 6u32) else { assert false; return }
+
+    // Rotated hits across all 7 gjk_collide_* functions.
+    let rh_hh = fletch_physics3d.gjk_collide_hulls(bh_a, math.Vec3.ZERO, q_rot_a, bh_b, math.Vec3.new(0.75f32, 0.0f32, 0.0f32), q_rot_b)
+    assert rh_hh.hit && rh_hh.normal.is_finite() && std.f32.abs(rh_hh.normal.length() - 1.0f32) < 1e-3f32 && rh_hh.penetration > 0.0f32
+    let rh_sh = fletch_physics3d.gjk_collide_sphere_hull(math.Vec3.new(0.7f32, 0.0f32, 0.0f32), 0.35f32, bh_a, math.Vec3.ZERO, q_rot_a)
+    assert rh_sh.hit && rh_sh.normal.is_finite() && rh_sh.penetration > 0.0f32
+    let rh_bh = fletch_physics3d.gjk_collide_box_hull(math.Vec3.ZERO, q_rot_a, math.Vec3.new(0.4f32, 0.4f32, 0.4f32), pr_b, math.Vec3.new(0.6f32, 0.0f32, 0.0f32), q_rot_b)
+    assert rh_bh.hit && rh_bh.normal.is_finite() && rh_bh.penetration > 0.0f32
+    let rh_ch = fletch_physics3d.gjk_collide_capsule_hull(math.Vec3.ZERO, q_rot_a, 0.25f32, 0.4f32, pr_b, math.Vec3.new(0.5f32, 0.0f32, 0.0f32), q_rot_b)
+    assert rh_ch.hit && rh_ch.normal.is_finite() && rh_ch.penetration > 0.0f32
+    let rh_cb = fletch_physics3d.gjk_collide_capsule_box(math.Vec3.ZERO, q_rot_a, 0.25f32, 0.4f32, math.Vec3.new(0.55f32, 0.0f32, 0.0f32), q_rot_b, math.Vec3.new(0.4f32, 0.4f32, 0.4f32))
+    assert rh_cb.hit && rh_cb.normal.is_finite() && rh_cb.penetration > 0.0f32
+    let rh_cs = fletch_physics3d.gjk_collide_capsule_sphere(math.Vec3.ZERO, q_rot_a, 0.25f32, 0.4f32, math.Vec3.new(0.35f32, 0.1f32, 0.0f32), 0.25f32)
+    assert rh_cs.hit && rh_cs.normal.is_finite() && rh_cs.penetration > 0.0f32
+    let cc_buf: [fletch_physics3d.GjkContact3D; 2] = [fletch_physics3d.GjkContact3D.MISS, fletch_physics3d.GjkContact3D.MISS]
+    assert fletch_physics3d.gjk_collide_capsule_capsule_into(math.Vec3.ZERO, q_rot_a, 0.25f32, 0.4f32, math.Vec3.new(0.35f32, 0.0f32, 0.0f32), q_rot_b, 0.25f32, 0.4f32, mut cc_buf) >= 1u64
+
+    // 5 reversed / separating pairs miss cleanly.
+    assert !fletch_physics3d.gjk_collide_hulls(bh_b, math.Vec3.new(-2.5f32, 0.0f32, 0.0f32), q_rot_b, bh_a, math.Vec3.ZERO, q_rot_a).hit
+    assert !fletch_physics3d.gjk_collide_sphere_hull(math.Vec3.new(-2.5f32, 0.0f32, 0.0f32), 0.3f32, bh_a, math.Vec3.ZERO, q_rot_a).hit
+    assert !fletch_physics3d.gjk_collide_box_hull(math.Vec3.new(-2.5f32, 0.0f32, 0.0f32), q_rot_b, math.Vec3.new(0.4f32, 0.4f32, 0.4f32), pr_b, math.Vec3.ZERO, q_rot_a).hit
+    assert !fletch_physics3d.gjk_collide_capsule_hull(math.Vec3.new(-2.5f32, 0.0f32, 0.0f32), q_rot_b, 0.25f32, 0.4f32, pr_b, math.Vec3.ZERO, q_rot_a).hit
+    assert !fletch_physics3d.gjk_collide_capsule_box(math.Vec3.new(-2.5f32, 0.0f32, 0.0f32), q_rot_b, 0.25f32, 0.4f32, math.Vec3.ZERO, q_rot_a, math.Vec3.new(0.4f32, 0.4f32, 0.4f32)).hit
+
+    // Shallow overlap (pen = 5e-6) must hit (G03).
+    let sh_hh = fletch_physics3d.gjk_collide_hulls(bh_a, math.Vec3.ZERO, q_id, bh_a, math.Vec3.new(1.0f32 - 5e-6f32, 0.0f32, 0.0f32), q_id)
+    assert sh_hh.hit && sh_hh.penetration > 0.0f32 && sh_hh.normal.x > 0.9f32
+    let sh_bh = fletch_physics3d.gjk_collide_box_hull(math.Vec3.ZERO, q_id, math.Vec3.new(0.5f32, 0.5f32, 0.5f32), bh_a, math.Vec3.new(1.0f32 - 5e-6f32, 0.0f32, 0.0f32), q_id)
+    assert sh_bh.hit && sh_bh.penetration > 0.0f32 && sh_bh.normal.x > 0.9f32
+
+    // 5-degree crossing capsules emit exact closest contact (G07).
+    let q_5deg = math.Quat.from_axis_angle(math.Vec3.X, 0.08726646f32)
+    let cross_n = fletch_physics3d.gjk_collide_capsule_capsule_into(math.Vec3.ZERO, q_id, 0.3f32, 1.0f32, math.Vec3.new(0.4f32, 0.0f32, 0.0f32), q_5deg, 0.3f32, 1.0f32, mut cc_buf)
+    assert cross_n == 1u64 && cc_buf[0u64].hit && cc_buf[0u64].normal.x > 0.95f32 && std.f32.abs(cc_buf[0u64].penetration - 0.2f32) < 0.02f32
+
+    // Coincident capsule-sphere chooses radial normal orthogonal to capsule axis (G13).
+    let coin_cs = fletch_physics3d.gjk_collide_capsule_sphere(math.Vec3.ZERO, q_id, 0.3f32, 0.5f32, math.Vec3.ZERO, 0.3f32)
+    assert coin_cs.hit && coin_cs.normal.is_finite() && std.f32.abs(coin_cs.normal.y) < 0.1f32 && std.f32.abs(coin_cs.normal.length() - 1.0f32) < 1e-3f32
+
+    // NaN / Inf / negative-dim guards on all 7 gjk_collide_* (G08, G09, T06).
+    assert !fletch_physics3d.gjk_collide_hulls(bh_a, math.Vec3.new(nan, 0.0f32, 0.0f32), q_id, bh_b, math.Vec3.ZERO, q_id).hit
+    assert !fletch_physics3d.gjk_collide_sphere_hull(math.Vec3.ZERO, -0.2f32, bh_a, math.Vec3.ZERO, q_id).hit
+    assert !fletch_physics3d.gjk_collide_box_hull(math.Vec3.ZERO, q_id, math.Vec3.new(0.5f32, -0.1f32, 0.5f32), bh_a, math.Vec3.ZERO, q_id).hit
+    assert !fletch_physics3d.gjk_collide_capsule_hull(math.Vec3.ZERO, q_id, 0.2f32, nan, bh_a, math.Vec3.ZERO, q_id).hit
+    assert !fletch_physics3d.gjk_collide_capsule_box(math.Vec3.ZERO, q_id, -0.2f32, 0.5f32, math.Vec3.ZERO, q_id, math.Vec3.new(0.5f32, 0.5f32, 0.5f32)).hit
+    assert !fletch_physics3d.gjk_collide_capsule_sphere(math.Vec3.ZERO, q_id, 0.2f32, inf, math.Vec3.ZERO, 0.2f32).hit
+    assert fletch_physics3d.gjk_collide_capsule_capsule_into(math.Vec3.ZERO, q_id, 0.2f32, -0.5f32, math.Vec3.ZERO, q_id, 0.2f32, 0.5f32, mut cc_buf) == 0u64
+
+    // Cast regressions: corner-grazing sphere_cast miss, non-unit dir, t==0 outward normal (G01, G05, G11, G14, P02, P03).
+    let w_cast = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.ZERO, 16u64, 64u64)
+    let cid_box = w_cast.register_convex_hull(move bh_a)
+    let cb_hull = w_cast.spawn(fletch_physics3d.Body3DDef.static_convex_hull(math.Vec3.ZERO, cid_box))
+    assert !w_cast.sphere_cast(math.Vec3.new(0.75f32, 0.75f32, -2.0f32), 0.1f32, math.Vec3.Z, 4.0f32, 4294967295u32).hit
+    assert !w_cast.sphere_cast(math.Vec3.new(0.0f32, 0.78f32, -2.0f32), 0.1f32, math.Vec3.Z, 4.0f32, 4294967295u32).hit
+    // Non-unit dir produces exact distance and unit normal.
+    let nu_r = w_cast.raycast(math.Vec3.new(-3.0f32, 0.0f32, 0.0f32), math.Vec3.new(3.0f32, 0.0f32, 0.0f32), 10.0f32, 4294967295u32)
+    assert nu_r.hit && nu_r.body == cb_hull && std.f32.abs(nu_r.distance - 2.5f32) < 0.01f32 && nu_r.normal.x < -0.99f32
+    let nu_sc = w_cast.sphere_cast(math.Vec3.new(-3.0f32, 0.0f32, 0.0f32), 0.2f32, math.Vec3.new(2.0f32, 0.0f32, 0.0f32), 10.0f32, 4294967295u32)
+    assert nu_sc.hit && nu_sc.body == cb_hull && std.f32.abs(nu_sc.distance - 2.3f32) < 0.02f32 && nu_sc.normal.x < -0.99f32
+    // Invalid NaN / zero dir / negative radius casts return MISS.
+    assert !w_cast.raycast(math.Vec3.new(nan, 0.0f32, 0.0f32), math.Vec3.X, 10.0f32, 4294967295u32).hit
+    assert !w_cast.sphere_cast(math.Vec3.new(-3.0f32, 0.0f32, 0.0f32), 0.2f32, math.Vec3.new(inf, 0.0f32, 0.0f32), 10.0f32, 4294967295u32).hit
+    assert !w_cast.sphere_cast(math.Vec3.new(-3.0f32, 0.0f32, 0.0f32), -0.2f32, math.Vec3.X, 10.0f32, 4294967295u32).hit
+    // t == 0 outward normal on Sphere and Capsule (P03).
+    let w_ov = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.ZERO, 8u64, 16u64)
+    let _ = w_ov.spawn(fletch_physics3d.Body3DDef.static_sphere(math.Vec3.ZERO, 1.0f32))
+    let s0 = w_ov.sphere_cast(math.Vec3.new(0.8f32, 0.0f32, 0.0f32), 0.4f32, math.Vec3.new(-1.0f32, 0.0f32, 0.0f32), 5.0f32, 4294967295u32)
+    assert s0.hit && s0.distance == 0.0f32 && s0.normal.x > 0.99f32 && std.f32.abs(s0.point.x - 1.0f32) < 0.02f32
+    let w_ovc = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.ZERO, 8u64, 16u64)
+    let _ = w_ovc.spawn(fletch_physics3d.Body3DDef.static_capsule(math.Vec3.ZERO, 0.5f32, 0.8f32))
+    let c0 = w_ovc.sphere_cast(math.Vec3.new(0.4f32, 0.2f32, 0.0f32), 0.3f32, math.Vec3.new(-1.0f32, 0.0f32, 0.0f32), 5.0f32, 4294967295u32)
+    assert c0.hit && c0.distance == 0.0f32 && c0.normal.x > 0.99f32 && std.f32.abs(c0.point.x - 0.5f32) < 0.02f32
+
+    // 3. Manifolds, terrain stability, invalid defs, hull lifecycle, zero-alloc active contacts (P04-P09, T02, T07).
+    let w_stab = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 16u64, 128u64)
+    let .Some(flat_h) = fletch_physics3d.ConvexHull3D.box_hull(math.Vec3.new(0.6f32, 0.25f32, 0.6f32)) else { assert false; return }
+    let flat_hid = w_stab.register_convex_hull(move flat_h)
+    let _ = w_stab.spawn(fletch_physics3d.Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(8.0f32, 0.5f32, 8.0f32)))
+    let b_flat = w_stab.spawn(fletch_physics3d.Body3DDef.convex_hull(math.Vec3.new(0.8f32, 0.26f32, 0.3f32), flat_hid, 2.0f32))
+    let b_hcap = w_stab.spawn(fletch_physics3d.Body3DDef.capsule(math.Vec3.new(-1.5f32, 0.26f32, 0.0f32), 0.25f32, 0.7f32, 1.5f32))
+    w_stab.set_rotation(b_hcap, math.Quat.from_axis_angle(math.Vec3.Z, 1.5707963f32))
+    for _si in 0..45u64 { let _ = w_stab.step(1.0f32 / 60.0f32, 8u32) }
+    let .Some(fq) = w_stab.rotation(b_flat) else { assert false; return }
+    let .Some(hcq) = w_stab.rotation(b_hcap) else { assert false; return }
+    assert fq.mul_vec3(math.Vec3.Y).y > 0.98f32
+    assert std.f32.abs(hcq.mul_vec3(math.Vec3.Y).y) < 0.08f32
+
+    // Flat prism resting on a flat terrain ridge stays supported.
+    let tf_flat = fletch_3d.TerrainField.flat(11u32, 11u32, 0.6f32, math.Vec3.new(-3.0f32, 0.0f32, -3.0f32), 0.0f32)
+    let w_tr = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 16u64, 128u64)
+    let .Some(tp_h) = fletch_physics3d.ConvexHull3D.prism(0.45f32, 0.25f32, 6u32) else { assert false; return }
+    let .Some(tp_h2) = fletch_physics3d.ConvexHull3D.prism(0.4f32, 0.25f32, 5u32) else { assert false; return }
+    let tp_id1 = w_tr.register_convex_hull(move tp_h)
+    let tp_id2 = w_tr.register_convex_hull(move tp_h2)
+    let b_tp1 = w_tr.spawn(fletch_physics3d.Body3DDef.convex_hull(math.Vec3.new(-0.8f32, 0.24f32, 0.0f32), tp_id1, 1.5f32))
+    let _ = w_tr.spawn(fletch_physics3d.Body3DDef.convex_hull(math.Vec3.new(0.8f32, 0.24f32, 0.0f32), tp_id2, 1.5f32))
+    let _ = w_tr.spawn(fletch_physics3d.Body3DDef.capsule(math.Vec3.new(0.0f32, 0.24f32, -0.8f32), 0.25f32, 0.55f32, 1.2f32))
+    let _ = w_tr.spawn(fletch_physics3d.Body3DDef.capsule(math.Vec3.new(0.0f32, 0.24f32, 0.8f32), 0.25f32, 0.55f32, 1.2f32))
+    let t_st = physics3d_convex_capsule_terrain_zero_alloc(mut w_tr, tf_flat, 1.0f32 / 60.0f32, 6u32)
+    assert t_st.terrain_contact_count > 0u32
+    for _ti in 0..30u64 {
+        let ts = physics3d_convex_capsule_terrain_zero_alloc(mut w_tr, tf_flat, 1.0f32 / 60.0f32, 6u32)
+        assert ts.terrain_contact_count > 0u32
+    }
+    let .Some(tp1_q) = w_tr.rotation(b_tp1) else { assert false; return }
+    assert tp1_q.mul_vec3(math.Vec3.Y).y > 0.96f32
+
+    // Active-contact zero-alloc step with 2 capsules + 2 hulls touching static floor (T02).
+    let w_za = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 16u64, 128u64)
+    let .Some(za_h) = fletch_physics3d.ConvexHull3D.regular_octahedron(0.35f32) else { assert false; return }
+    let za_hid = w_za.register_convex_hull(move za_h)
+    let _ = w_za.spawn(fletch_physics3d.Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(8.0f32, 0.5f32, 8.0f32)))
+    let _ = w_za.spawn(fletch_physics3d.Body3DDef.capsule(math.Vec3.new(-0.9f32, 0.50f32, 0.0f32), 0.22f32, 0.30f32, 1.2f32))
+    let _ = w_za.spawn(fletch_physics3d.Body3DDef.capsule(math.Vec3.new(-0.2f32, 0.50f32, 0.0f32), 0.22f32, 0.30f32, 1.2f32))
+    let _ = w_za.spawn(fletch_physics3d.Body3DDef.convex_hull(math.Vec3.new(0.5f32, 0.34f32, 0.0f32), za_hid, 1.4f32))
+    let _ = w_za.spawn(fletch_physics3d.Body3DDef.convex_hull(math.Vec3.new(1.2f32, 0.34f32, 0.0f32), za_hid, 1.4f32))
+    for _zi in 0..8u64 {
+        let zs = physics3d_convex_capsule_step_zero_alloc(mut w_za, 1.0f32 / 60.0f32, 6u32)
+        assert zs.contact_count > 0u32
+    }
+
+    // Hull slot lifecycle, free_list safety, stale handle rejection, set_body_kind on .ConvexHull (P08, T07).
+    let w_lc = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 2u64, 16u64)
+    let .Some(lc_h1) = fletch_physics3d.ConvexHull3D.regular_octahedron(0.3f32) else { assert false; return }
+    let lc_id1 = w_lc.register_convex_hull(move lc_h1)
+    let b_slot = w_lc.spawn(fletch_physics3d.Body3DDef.convex_hull(math.Vec3.ZERO, lc_id1, 1.0f32))
+    assert w_lc.despawn(b_slot)
+    // Spawning with invalid/stale hull IDs must NOT consume w.free_list slot.
+    assert w_lc.spawn(fletch_physics3d.Body3DDef.convex_hull(math.Vec3.ZERO, fletch_physics3d.ConvexHullId.NONE, 1.0f32)).is_none()
+    assert w_lc.spawn(fletch_physics3d.Body3DDef.convex_hull(math.Vec3.ZERO, fletch_physics3d.ConvexHullId { id: 99u32, gen: 1u32 }, 1.0f32)).is_none()
+    let b_reuse = w_lc.spawn(fletch_physics3d.Body3DDef.convex_hull(math.Vec3.new(0.0f32, 1.0f32, 0.0f32), lc_id1, 1.0f32))
+    assert !b_reuse.is_none()
+    assert w_lc.set_body_kind(b_reuse, .Kinematic, 0.0f32)
+    assert w_lc.set_body_kind(b_reuse, .Static, 0.0f32)
+    assert w_lc.set_body_kind(b_reuse, .Dynamic, 2.5f32)
+    assert w_lc.despawn(b_reuse)
+    assert w_lc.unregister_convex_hull(lc_id1)
+    let .Some(lc_h2) = fletch_physics3d.ConvexHull3D.wedge(math.Vec3.new(0.3f32, 0.3f32, 0.3f32)) else { assert false; return }
+    let lc_id2 = w_lc.register_convex_hull(move lc_h2)
+    assert lc_id2.id == lc_id1.id && lc_id2.gen != lc_id1.gen
+    assert !w_lc.is_hull_valid(lc_id1) && w_lc.is_hull_valid(lc_id2)
+    assert w_lc.spawn(fletch_physics3d.Body3DDef.convex_hull(math.Vec3.ZERO, lc_id1, 1.0f32)).is_none()
+
+    // 4. Ragdoll3D with .Capsule + .ConvexHull limbs + .Hinge joint FK/sync round-trip (T08).
+    let wr = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 16u64, 128u64)
+    let .Some(rh_limb) = fletch_physics3d.ConvexHull3D.box_hull(math.Vec3.new(0.14f32, 0.25f32, 0.14f32)) else { assert false; return }
+    let r_hid = wr.register_convex_hull(move rh_limb)
+    let _ = wr.spawn(fletch_physics3d.Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(6.0f32, 0.5f32, 6.0f32)))
+    let r_nodes: Vec<fletch_3d.JointNode> = [
+        fletch_3d.JointNode { parent: -1, translation: math.Vec3.new(0.0f32, 1.4f32, 0.0f32), rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, has_matrix: false, local_matrix: math.Mat4.IDENTITY },
+        fletch_3d.JointNode { parent: 0, translation: math.Vec3.new(0.0f32, -0.7f32, 0.0f32), rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, has_matrix: false, local_matrix: math.Mat4.IDENTITY },
+    ]
+    let r_skel = fletch_3d.Skeleton { nodes: r_nodes, joint_nodes: [0u32, 1u32], inverse_bind_matrices: [math.Mat4.IDENTITY, math.Mat4.IDENTITY] }
+    let r_pose = fletch_3d.SkeletonPose.for_skeleton(r_skel)
+    let r_limbs: [fletch_physics3d.RagdollLimbDef; 2] = [
+        fletch_physics3d.RagdollLimbDef { bone_node: 0u32, shape: .Capsule { radius: 0.16f32, half_height: 0.22f32 }, rest_pos: math.Vec3.new(0.0f32, 1.4f32, 0.0f32), local_offset: math.Vec3.ZERO, mass: 3.0f32, restitution: 0.1f32, friction: 0.6f32 },
+        fletch_physics3d.RagdollLimbDef { bone_node: 1u32, shape: .ConvexHull { hull: r_hid }, rest_pos: math.Vec3.new(0.0f32, 0.7f32, 0.0f32), local_offset: math.Vec3.ZERO, mass: 1.5f32, restitution: 0.1f32, friction: 0.6f32 },
+    ]
+    let r_joints: [fletch_physics3d.RagdollJointDef; 1] = [
+        fletch_physics3d.RagdollJointDef {
+            parent_limb: 0u32,
+            child_limb: 1u32,
+            kind: .Hinge,
+            local_anchor_parent: math.Vec3.new(0.0f32, -0.35f32, 0.0f32),
+            local_anchor_child: math.Vec3.new(0.0f32, 0.35f32, 0.0f32),
+            local_axis_parent: math.Vec3.X,
+            local_axis_child: math.Vec3.X,
+            enable_limits: true,
+            lower_angle: -1.0f32,
+            upper_angle: 1.0f32,
+        },
+    ]
+    let rag = fletch_physics3d.Ragdoll3D.spawn_from_defs(mut wr, r_limbs, r_joints, math.Vec3.ZERO, q_id, false)
+    rag.set_kinematic_pose(mut wr, r_skel, r_pose, math.Vec3.ZERO, q_id, 1.0f32 / 60.0f32)
+    assert rag.activate_dynamic(mut wr, true)
+    for _ri in 0..20u64 { let _ = wr.step(1.0f32 / 60.0f32, 6u32) }
+    let r_scr: Vec<math.Mat4> = Vec.filled(2u64, math.Mat4.IDENTITY)
+    assert rag.sync_to_pose_into(wr, r_skel, math.Vec3.ZERO, q_id, mut r_pose, mut r_scr) == 2u64
+    assert r_pose.translations[0u64].is_finite() && r_pose.translations[1u64].is_finite()
+    assert r_pose.rotations[0u64].is_finite() && r_pose.rotations[1u64].is_finite()
+
+    // 5. Isolated Capsule-only and ConvexHull-only debug_draw checks (P10, T08).
+    let cam = fletch_3d.Camera3D {
+        position: math.Vec3.new(0.0f32, 1.0f32, 4.0f32),
+        target: math.Vec3.ZERO,
+        up: math.Vec3.Y,
+        fovy: 50.0f32,
+        projection: .Perspective,
+        z_near: 0.1f32,
+        z_far: 20.0f32,
+    }
+    let w_dc = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.ZERO, 4u64, 8u64)
+    let _ = w_dc.spawn(fletch_physics3d.Body3DDef.static_capsule(math.Vec3.ZERO, 0.45f32, 0.7f32))
+    let img_dc = provide { Headless.Software(128u32, 96u32) } {
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(cam)
+        w_dc.debug_draw(fletch_core.SKYBLUE, fletch_core.GREEN, fletch_core.GOLD)
+        fletch_3d.end_mode_3d()
+        Headless.snapshot_image()
+    }
+    let n_dc = 0u64
+    let pi_dc = 0u64
+    while pi_dc + 3u64 < img_dc.pixels.len() {
+        if img_dc.pixels[pi_dc] > 10u8 || img_dc.pixels[pi_dc + 1u64] > 10u8 || img_dc.pixels[pi_dc + 2u64] > 10u8 { n_dc = n_dc + 1u64 }
+        pi_dc = pi_dc + 4u64
+    }
+    assert n_dc > 30u64
+
+    let w_dh = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.ZERO, 4u64, 8u64)
+    let .Some(dh_h) = fletch_physics3d.ConvexHull3D.regular_octahedron(0.8f32) else { assert false; return }
+    let dh_id = w_dh.register_convex_hull(move dh_h)
+    let _ = w_dh.spawn(fletch_physics3d.Body3DDef.static_convex_hull(math.Vec3.ZERO, dh_id))
+    let img_dh = provide { Headless.Software(128u32, 96u32) } {
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(cam)
+        w_dh.debug_draw(fletch_core.SKYBLUE, fletch_core.GREEN, fletch_core.GOLD)
+        fletch_3d.end_mode_3d()
+        Headless.snapshot_image()
+    }
+    let n_dh = 0u64
+    let pi_dh = 0u64
+    while pi_dh + 3u64 < img_dh.pixels.len() {
+        if img_dh.pixels[pi_dh] > 10u8 || img_dh.pixels[pi_dh + 1u64] > 10u8 || img_dh.pixels[pi_dh + 2u64] > 10u8 { n_dh = n_dh + 1u64 }
+        pi_dh = pi_dh + 4u64
+    }
+    assert n_dh > 30u64
+}
+
+test "M47 CollisionWorld3D decoupled sensors (Begin/End), service Collision3D layer, and debug_draw" {
+    // 1. Decoupled sensor Begin/End across dynamic-vs-static AND static-vs-static (Box2D v3 / Source parity).
+    let w = fletch_physics3d.CollisionWorld3D.new(32u64)
+    let trig = w.spawn(fletch_physics3d.Collider3DDef.trigger_box(math.Vec3.ZERO, math.Vec3.new(1.0f32, 1.0f32, 1.0f32)))
+    let prop = w.spawn(fletch_physics3d.Collider3DDef.dynamic_sphere(math.Vec3.new(3.0f32, 0.0f32, 0.0f32), 0.4f32))
+    let st_actor = w.spawn(fletch_physics3d.Collider3DDef.static_sphere(math.Vec3.ZERO, 0.4f32).with_filter(fletch_core.CollisionFilter.player()))
+    assert !trig.is_none() && !prop.is_none() && !st_actor.is_none()
+
+    // First sync: static-vs-static Begin fires immediately!
+    let ev0 = w.sync_and_detect_events()
+    assert ev0 == 1u64
+    let .Some(e0) = w.sensor_event_at(0u64) else { assert false; return }
+    assert e0.kind == .Begin && e0.sensor == trig && e0.other == st_actor
+
+    // Move dynamic prop inside trigger through zero-alloc wrapper -> Begin fires for prop.
+    let ev1 = collision3d_sync_events_zero_alloc(mut w, prop, math.Vec3.new(0.2f32, 0.0f32, 0.0f32))
+    assert ev1 == 1u64
+    let .Some(e1) = w.sensor_event_at(0u64) else { assert false; return }
+    assert e1.kind == .Begin && e1.sensor == trig && e1.other == prop
+
+    // Move prop out -> End fires!
+    let ev2 = collision3d_sync_events_zero_alloc(mut w, prop, math.Vec3.new(4.0f32, 0.0f32, 0.0f32))
+    assert ev2 == 1u64
+    let .Some(e2) = w.sensor_event_at(0u64) else { assert false; return }
+    assert e2.kind == .End && e2.sensor == trig && e2.other == prop
+
+    // Despawning st_actor produces End on next sync.
+    assert w.despawn(st_actor)
+    let ev3 = w.sync_and_detect_events()
+    assert ev3 == 1u64
+    let .Some(e3) = w.sensor_event_at(0u64) else { assert false; return }
+    assert e3.kind == .End && e3.sensor == trig && e3.other == st_actor
+
+    // 2. Typed Blood effect layer (`service Collision3D` + `fletch.Collision3D.World`).
+    let layer_ok = provide { fletch_physics3d.Collision3D.World(32u64) } {
+        let _ = fletch_physics3d.Collision3D.Control.spawn(fletch_physics3d.Collider3DDef.static_box(math.Vec3.ZERO, math.Vec3.new(1.0f32, 1.0f32, 1.0f32)).with_surface(fletch_core.SurfacePropId.METAL))
+        let _ = fletch_physics3d.Collision3D.Control.spawn(fletch_physics3d.Collider3DDef.water_box(math.Vec3.new(4.0f32, 0.0f32, 0.0f32), math.Vec3.new(1.0f32, 1.0f32, 1.0f32)))
+        fletch_physics3d.Collision3D.sync_broadphase()
+        let tr = fletch_physics3d.trace_ray_3d(math.Vec3.new(-4.0f32, 0.0f32, 0.0f32), math.Vec3.X, 10.0f32, fletch_physics3d.QueryFilter3D.default())
+        let (wc, _, _) = fletch_physics3d.point_contents_3d(math.Vec3.new(4.0f32, 0.0f32, 0.0f32))
+        let sp = fletch_physics3d.get_surface_prop_3d(tr.surface)
+        tr.hit && tr.surface == fletch_core.SurfacePropId.METAL && sp.density > 5000.0f32 && (wc & fletch_core.CONTENTS_WATER) != 0u32 && fletch_physics3d.Collision3D.Control.collider_count() == 2u64
+    }
+    assert layer_ok
+
+    // 3. debug_draw renders solid, sensor, and water wireframes cleanly in Headless.Software.
+    let _ = w.spawn(fletch_physics3d.Collider3DDef.water_box(math.Vec3.new(1.8f32, 0.0f32, 0.0f32), math.Vec3.new(0.6f32, 0.6f32, 0.6f32)))
+    let _ = w.spawn(fletch_physics3d.Collider3DDef.static_box(math.Vec3.new(-1.8f32, 0.0f32, 0.0f32), math.Vec3.new(0.6f32, 0.6f32, 0.6f32)))
+    let img = provide { Headless.Software(128u32, 96u32) } {
+        fletch_2d.clear_background(fletch_core.BLACK)
+        let cam = fletch_3d.Camera3D {
+            position: math.Vec3.new(0.0f32, 2.2f32, 5.5f32),
+            target: math.Vec3.ZERO,
+            up: math.Vec3.Y,
+            fovy: 50.0f32,
+            projection: .Perspective,
+            z_near: 0.1f32,
+            z_far: 30.0f32,
+        }
+        fletch_3d.begin_mode_3d(cam)
+        w.debug_draw(fletch_core.GREEN, fletch_core.GOLD, fletch_core.SKYBLUE)
+        fletch_3d.end_mode_3d()
+        Headless.snapshot_image()
+    }
+    let non_bg = 0u64
+    let pi = 0u64
+    while pi + 3u64 < img.pixels.len() {
+        if img.pixels[pi] > 10u8 || img.pixels[pi + 1u64] > 10u8 || img.pixels[pi + 2u64] > 10u8 { non_bg = non_bg + 1u64 }
+        pi = pi + 4u64
+    }
+    assert non_bg > 60u64
+}
+
+test "M48 CollisionWorld2D MoveResponse2D modes, sensors, service Collision2D, and debug_draw" {
+    let w = fletch_physics2d.CollisionWorld2D.new(32u64)
+    let wall = w.spawn(fletch_physics2d.Collider2DDef.static_box(math.Vec2.new(5.0f32, 0.0f32), 1.0f32, 4.0f32).with_surface(fletch_core.SurfacePropId.RUBBER))
+    let water = w.spawn(fletch_physics2d.Collider2DDef.water_box(math.Vec2.new(-6.0f32, 0.0f32), 2.0f32, 2.0f32))
+    let trig = w.spawn(fletch_physics2d.Collider2DDef.trigger_circle(math.Vec2.new(-2.0f32, 0.0f32), 1.5f32))
+    let actor = w.spawn(fletch_physics2d.Collider2DDef.dynamic_circle(math.Vec2.new(10.0f32, 0.0f32), 0.5f32))
+    assert !wall.is_none() && !water.is_none() && !trig.is_none() && !actor.is_none()
+    w.sync_broadphase()
+
+    let up = math.Vec2.new(0.0f32, -1.0f32)
+    let qf = fletch_physics2d.QueryFilter2D.default()
+    let sh: fletch_physics2d.SubShape2D = .Circle { radius: 0.5f32 }
+
+    // Touch zeroes velocity; Cross passes through while reporting hit; Bounce reflects using Rubber restitution; Slide slides along wall.
+    let t_mv = w.move_and_slide(sh, math.Vec2.new(2.0f32, 0.0f32), 0.0f32, math.Vec2.new(25.0f32, 5.0f32), 0.1f32, .Touch, up, qf)
+    assert t_mv.hit_count >= 1u32 && t_mv.velocity.x == 0.0f32 && t_mv.velocity.y == 0.0f32 && t_mv.position.x < 4.0f32
+    let c_mv = w.move_and_slide(sh, math.Vec2.new(2.0f32, 0.0f32), 0.0f32, math.Vec2.new(50.0f32, 0.0f32), 0.1f32, .Cross, up, qf)
+    assert c_mv.hit_count == 1u32 && c_mv.position.x > 6.5f32
+    let b_mv = w.move_and_slide(sh, math.Vec2.new(2.0f32, 0.0f32), 0.0f32, math.Vec2.new(25.0f32, 0.0f32), 0.1f32, .Bounce, up, qf)
+    assert b_mv.hit_count >= 1u32 && b_mv.velocity.x < -12.0f32
+    let s_mv = w.move_and_slide(sh, math.Vec2.new(2.0f32, 0.0f32), 0.0f32, math.Vec2.new(25.0f32, 6.0f32), 0.1f32, .Slide, up, qf)
+    assert s_mv.hit_count >= 1u32 && std.f32.abs(s_mv.velocity.x) < 0.01f32 && s_mv.velocity.y > 5.0f32
+
+    let (wc, ws, _) = w.point_contents(math.Vec2.new(-6.0f32, 0.0f32))
+    assert (wc & fletch_core.CONTENTS_WATER) != 0u32 && ws == fletch_core.SurfacePropId.WATER
+    let pp = w.point_project(math.Vec2.new(1.0f32, 0.0f32), qf)
+    assert pp.hit && !pp.inside && std.f32.abs(pp.distance - 3.0f32) < 0.02f32 && pp.collider == wall
+
+    // Begin -> steady (0) -> End -> despawn End sensor lifecycle.
+    assert w.sync_and_detect_events() == 0u64
+    let ev1 = collision2d_sync_events_zero_alloc(mut w, actor, math.Vec2.new(-2.0f32, 0.0f32))
+    assert ev1 == 1u64
+    let .Some(e1) = w.sensor_event_at(0u64) else { assert false; return }
+    assert e1.kind == .Begin && e1.sensor == trig && e1.other == actor
+    assert collision2d_sync_events_zero_alloc(mut w, actor, math.Vec2.new(-2.0f32, 0.0f32)) == 0u64
+    let ev2 = collision2d_sync_events_zero_alloc(mut w, actor, math.Vec2.new(10.0f32, 0.0f32))
+    assert ev2 == 1u64
+    let .Some(e2) = w.sensor_event_at(0u64) else { assert false; return }
+    assert e2.kind == .End && e2.sensor == trig && e2.other == actor
+    assert collision2d_sync_events_zero_alloc(mut w, actor, math.Vec2.new(-2.0f32, 0.0f32)) == 1u64
+    assert w.despawn(actor)
+    assert w.sync_and_detect_events() == 1u64
+    let .Some(e3) = w.sensor_event_at(0u64) else { assert false; return }
+    assert e3.kind == .End && e3.sensor == trig && e3.other == actor
+
+    // Typed effect layer (`service Collision2D` + `fletch.Collision2D.World`).
+    let ok_layer = provide { fletch_physics2d.Collision2D.World(32u64) } {
+        let _ = fletch_physics2d.Collision2D.Control.spawn(fletch_physics2d.Collider2DDef.static_box(math.Vec2.ZERO, 2.0f32, 2.0f32).with_surface(fletch_core.SurfacePropId.METAL))
+        let _ = fletch_physics2d.Collision2D.Control.spawn(fletch_physics2d.Collider2DDef.water_box(math.Vec2.new(6.0f32, 0.0f32), 2.0f32, 2.0f32))
+        fletch_physics2d.Collision2D.sync_broadphase()
+        let tr = fletch_physics2d.trace_ray_2d(math.Vec2.new(-8.0f32, 0.0f32), math.Vec2.X, 16.0f32, fletch_physics2d.QueryFilter2D.default())
+        let (lc, _, _) = fletch_physics2d.point_contents_2d(math.Vec2.new(6.0f32, 0.0f32))
+        let sp = fletch_physics2d.get_surface_prop_2d(tr.surface)
+        tr.hit && tr.surface == fletch_core.SurfacePropId.METAL && sp.density > 5000.0f32 && (lc & fletch_core.CONTENTS_WATER) != 0u32 && fletch_physics2d.Collision2D.Control.collider_count() == 2u64
+    }
+    assert ok_layer
+
+    // debug_draw renders solid, sensor, and water wireframes cleanly in Headless.Software.
+    let img = provide { Headless.Software(128u32, 96u32) } {
+        fletch_2d.clear_background(fletch_core.BLACK)
+        let cam = fletch_core.Camera2D {
+            offset: math.Vec2.new(64.0f32, 48.0f32),
+            target: math.Vec2.ZERO,
+            rotation: 0.0f32,
+            zoom: 6.0f32,
+        }
+        fletch_2d.begin_mode_2d(cam)
+        debug_draw_collision2d(w, fletch_core.GREEN, fletch_core.GOLD, fletch_core.SKYBLUE)
+        fletch_2d.end_mode_2d()
+        Headless.snapshot_image()
+    }
+    let lit = 0u64
+    let pi = 0u64
+    while pi + 3u64 < img.pixels.len() {
+        if img.pixels[pi] > 10u8 || img.pixels[pi + 1u64] > 10u8 || img.pixels[pi + 2u64] > 10u8 { lit = lit + 1u64 }
+        pi = pi + 4u64
+    }
+    assert lit > 40u64
+}
+
+test "M50 CharacterState3D, TransformGraph3D, decals, particles, and Cloth3D world synergy" {
+    let cw3 = fletch_physics3d.CollisionWorld3D.new(64u64)
+    let cw2 = fletch_physics2d.CollisionWorld2D.new(32u64)
+
+    // 3D world: concrete floor, water basin, ice strip, stair step, climbable wall, sphere + rotated box for cloth, translated heightfield.
+    let _ = cw3.spawn(fletch_physics3d.Collider3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(20.0f32, 0.5f32, 20.0f32)).with_surface(fletch_core.SurfacePropId.CONCRETE))
+    let water_c = cw3.spawn(fletch_physics3d.Collider3DDef.water_box(math.Vec3.new(10.0f32, 1.0f32, 0.0f32), math.Vec3.new(3.0f32, 1.5f32, 3.0f32)))
+    let _ = cw3.spawn(fletch_physics3d.Collider3DDef.static_box(math.Vec3.new(-10.0f32, -0.45f32, 0.0f32), math.Vec3.new(4.0f32, 0.5f32, 4.0f32)).with_surface(fletch_core.SurfacePropId.ICE))
+    let _ = cw3.spawn(fletch_physics3d.Collider3DDef.static_box(math.Vec3.new(2.0f32, 0.12f32, 0.0f32), math.Vec3.new(0.6f32, 0.12f32, 2.0f32)).with_surface(fletch_core.SurfacePropId.CONCRETE))
+    let climb_id = cw3.register_surface_prop(fletch_core.SurfaceProp {
+        friction: 0.8f32, restitution: 0.0f32, density: 1000.0f32, drag: 0.0f32,
+        penetration_mod: 0.0f32, flags: fletch_core.SURF_CLIMBABLE,
+        impact_sound_tag: 0u16, scrape_sound_tag: 0u16, footstep_sound_tag: 0u16,
+        decal_tag: 0u16, particle_tag: 0u16,
+    })
+    let _ = cw3.spawn(fletch_physics3d.Collider3DDef.static_box(math.Vec3.new(-5.0f32, 1.5f32, 10.0f32), math.Vec3.new(0.5f32, 2.0f32, 2.0f32)).with_surface(climb_id))
+    let _ = cw3.spawn(fletch_physics3d.Collider3DDef.static_sphere(math.Vec3.new(0.0f32, 1.0f32, 8.0f32), 0.7f32).with_surface(fletch_core.SurfacePropId.METAL))
+    let rot_box = cw3.spawn(fletch_physics3d.Collider3DDef.static_box(math.Vec3.new(1.0f32, 0.9f32, 8.0f32), math.Vec3.new(0.4f32, 0.4f32, 0.4f32)).with_rotation(math.Quat.from_rotation_z(0.4f32)))
+    let hf_cloth = fletch_3d.TerrainField.flat(9u32, 9u32, 1.0f32, math.Vec3.new(-4.0f32, 0.0f32, -4.0f32), 0.0f32)
+    let hfc_id = cw3.register_heightfield(move hf_cloth)
+    let _ = cw3.spawn(fletch_physics3d.Collider3DDef.static_heightfield(math.Vec3.new(-30.0f32, 5.0f32, 0.0f32), hfc_id).with_surface(fletch_core.SurfacePropId.DIRT))
+    cw3.sync_broadphase()
+
+    // 2D floor for particle bounce.
+    let _ = cw2.spawn(fletch_physics2d.Collider2DDef.static_box(math.Vec2.new(0.0f32, 10.0f32), 20.0f32, 1.0f32).with_surface(fletch_core.SurfacePropId.RUBBER))
+    cw2.sync_broadphase()
+
+    // CharacterState3D in water, on ice, jumping, and grounded against climbable wall.
+    let cfg = fletch_physics3d.CharacterConfig3D.default()
+    let ch_water = fletch_physics3d.CharacterState3D.at(math.Vec3.new(10.0f32, 0.5f32, 0.0f32))
+    let wstep = ch_water.step_in_world(cfg, fletch_physics3d.CharacterInput3D { wish_vel: math.Vec3.ZERO, jump_pressed: false, jump_held: true }, cw3, fletch_physics3d.QueryFilter3D.player_solid(), 1.0f32 / 60.0f32)
+    assert wstep.in_water && ch_water.vel.y > 0.0f32
+
+    let ch_ice = fletch_physics3d.CharacterState3D.at(math.Vec3.new(-10.0f32, 0.06f32, 0.0f32))
+    ch_ice.grounded = true
+    ch_ice.vel = math.Vec3.new(4.0f32, 0.0f32, 0.0f32)
+    let istep = ch_ice.step_in_world(cfg, fletch_physics3d.CharacterInput3D.IDLE, cw3, fletch_physics3d.QueryFilter3D.player_solid(), 1.0f32 / 60.0f32)
+    assert istep.on_slippery && ch_ice.vel.x > 3.5f32
+
+    let ch_jump = fletch_physics3d.CharacterState3D.at(math.Vec3.new(0.0f32, 0.05f32, -8.0f32))
+    ch_jump.grounded = true
+    let jstep = ch_jump.step_in_world(cfg, fletch_physics3d.CharacterInput3D { wish_vel: math.Vec3.ZERO, jump_pressed: true, jump_held: true }, cw3, fletch_physics3d.QueryFilter3D.player_solid(), 1.0f32 / 60.0f32)
+    assert jstep.jumped && ch_jump.vel.y > 5.0f32
+
+    let ch_wall = fletch_physics3d.CharacterState3D.at(math.Vec3.new(-4.0f32, 0.02f32, 10.0f32))
+    ch_wall.grounded = true
+    let saw_wall = false
+    let saw_climb = false
+    for _wi in 0..20u64 {
+        let wst = ch_wall.step_in_world(cfg, fletch_physics3d.CharacterInput3D { wish_vel: math.Vec3.new(-3.0f32, 0.0f32, 0.0f32), jump_pressed: false, jump_held: false }, cw3, fletch_physics3d.QueryFilter3D.player_solid(), 1.0f32 / 60.0f32)
+        if ch_wall.on_wall { saw_wall = true }
+        if wst.on_climbable { saw_climb = true }
+    }
+    assert saw_wall && saw_climb
+
+    // Surface-aware decals skip SURF_NO_DECALS (WATER), spawn on CONCRETE & vertical wall, and draw_oriented renders cleanly.
+    let decals = fletch_3d.DecalPool3D.without_scratch(8u64)
+    let tr_water = cw3.trace_ray(math.Vec3.new(10.0f32, 5.0f32, 0.0f32), math.Vec3.NEG_Y, 10.0f32, fletch_physics3d.QueryFilter3D.water())
+    assert tr_water.hit && tr_water.collider == water_c
+    assert !fletch_physics3d.spawn_decal_from_trace3d(mut decals, tr_water, cw3, 0.5f32, 0.0f32, 2.0f32, .None)
+    let tr_conc = cw3.trace_ray(math.Vec3.new(0.0f32, 5.0f32, 0.0f32), math.Vec3.NEG_Y, 10.0f32, fletch_physics3d.QueryFilter3D.default())
+    assert tr_conc.hit
+    assert fletch_physics3d.spawn_decal_from_trace3d(mut decals, tr_conc, cw3, 0.5f32, 0.0f32, 2.0f32, .None)
+    let tr_wall = cw3.trace_ray(math.Vec3.new(-3.0f32, 1.5f32, 10.0f32), math.Vec3.NEG_X, 5.0f32, fletch_physics3d.QueryFilter3D.default())
+    assert tr_wall.hit && fletch_physics3d.spawn_decal_from_trace3d(mut decals, tr_wall, cw3, 0.6f32, 0.2f32, 5.0f32, .Some(fletch_core.RED))
+    assert decals.count() == 2u64
+    provide { fletch.Headless.Software(64u32, 64u32) } {
+        let tex_img = fletch_2d.gen_image_checked(4u32, 4u32, 2u32, 2u32, fletch_core.WHITE, fletch_core.WHITE)
+        let tex = fletch_2d.load_texture_from_image(tex_img)
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.set_light_3d(fletch_3d.DirLight { dir: math.Vec3.new(-1.0f32, -0.2f32, 0.0f32), color: fletch_core.WHITE, ambient: 0.4f32, intensity: 0.8f32 })
+        fletch_3d.begin_mode_3d(fletch_3d.Camera3D {
+            position: math.Vec3.new(-1.5f32, 1.5f32, 10.0f32),
+            target: math.Vec3.new(-4.5f32, 1.5f32, 10.0f32),
+            up: math.Vec3.Y,
+            fovy: 60.0f32,
+            z_near: 0.1f32,
+            z_far: 50.0f32,
+        })
+        decals.draw_oriented(tex, 0.01f32)
+        fletch_3d.end_mode_3d()
+        let lit = 0u64
+        for py in 0..64u32 {
+            for px in 0..64u32 {
+                let c = fletch.Headless.get_pixel(px, py)
+                if c.r > 50u8 { lit = lit + 1u64 }
+            }
+        }
+        assert lit > 20u64
+    }
+
+    // TransformGraph3D <-> CollisionWorld3D sync (root + child + scale preservation + reflection reject) + zombie reaping.
+    let graph = fletch_core.TransformGraph3D.with_capacity(8u64)
+    let root = graph.spawn(fletch_core.Transform3D.from_trs(math.Vec3.new(0.0f32, 2.0f32, -8.0f32), math.Quat.from_rotation_y(0.5f32), math.Vec3.ONE))
+    let child = graph.spawn_child(root, fletch_core.Transform3D.from_trs(math.Vec3.new(2.0f32, 0.0f32, 0.0f32), math.Quat.IDENTITY, math.Vec3.splat(2.0f32)))
+    let nc = cw3.spawn(fletch_physics3d.Collider3DDef.static_sphere(math.Vec3.ZERO, 0.5f32).with_motion(.Kinematic).with_owner_node(child))
+    assert cw3.sync_from_graph3d(mut graph) == 1u64
+    let .Some(nc_pos) = cw3.position(nc) else { assert false; return }
+    assert nc_pos.x > 1.5f32 && std.f32.abs(nc_pos.y - 2.0f32) < 1e-3f32
+    assert cw3.set_transform(nc, math.Vec3.new(3.0f32, 2.0f32, -8.0f32), math.Quat.IDENTITY)
+    assert cw3.sync_to_graph3d(mut graph) == 1u64
+    assert cw3.sync_to_graph3d(mut graph) == 0u64
+    if graph.local_transform(child) is .Some(clt) {
+        assert std.f32.abs(clt.scale.x - 2.0f32) < 1e-4f32
+    } else { assert false }
+    let ref_node = graph.spawn(fletch_core.Transform3D.from_trs(math.Vec3.new(9.0f32, 1.0f32, 0.0f32), math.Quat.IDENTITY, math.Vec3.new(1.0f32, 1.0f32, -1.0f32)))
+    let ref_col = cw3.spawn(fletch_physics3d.Collider3DDef.static_box(math.Vec3.ZERO, math.Vec3.splat(0.5f32)).with_motion(.Kinematic).with_owner_node(ref_node))
+    assert cw3.sync_from_graph3d(mut graph) == 0u64
+    let .Some(rp0) = cw3.position(ref_col) else { assert false; return }
+    assert rp0.x == 0.0f32
+    assert graph.despawn(child)
+    assert cw3.sync_from_graph3d(mut graph) == 1u64 && !cw3.is_alive(nc)
+
+    // Particles + Cloth3D world synergy zero-alloc burst (with actual stair step-up & rotated box/sphere drape).
+    let ch_walk = fletch_physics3d.CharacterState3D.at(math.Vec3.new(0.95f32, 0.02f32, 0.0f32))
+    let e3 = fletch_3d.ParticleEmitter3D.with_capacity(16u64, 7u64, fletch_3d.Emitter3DConfig {
+        origin: math.Vec3.new(0.0f32, 0.25f32, 0.0f32), gravity: math.Vec3.new(0.0f32, -18.0f32, 0.0f32),
+        direction: math.Vec3.NEG_Y, spread_rad: 0.1f32, speed_min: 3.0f32, speed_max: 4.0f32,
+        life_min: 1.0f32, life_max: 1.0f32, size_start: 0.1f32, size_end: 0.05f32,
+        color_start: fletch_core.WHITE, color_end: fletch_core.WHITE, drag: 0.0f32,
+    })
+    let e2 = fletch_2d.ParticleEmitter2D.with_capacity(16u64, 9u64, fletch_2d.Emitter2DConfig {
+        origin: math.Vec2.new(0.0f32, 8.6f32), gravity: math.Vec2.new(0.0f32, 40.0f32),
+        angle_min: 1.4f32, angle_max: 1.7f32, speed_min: 10.0f32, speed_max: 12.0f32,
+        life_min: 1.0f32, life_max: 1.0f32, size_start: 2.0f32, size_end: 1.0f32,
+        color_start: fletch_core.WHITE, color_end: fletch_core.WHITE, drag: 0.0f32,
+    })
+    let _ = e3.emit_burst(8u32)
+    let _ = e2.emit_burst(8u32)
+    let cloth = fletch_physics3d.Cloth3D.grid(6u32, 6u32, 0.35f32, math.Vec3.new(-0.35f32, 1.55f32, 7.15f32), math.Vec3.X, math.Vec3.Z, 0.001f32, 0.002f32, 0.02f32)
+    let cloth_cfg = fletch_physics3d.ClothConfig3D.default()
+    let (_hc, stepped_any, b3, b2) = m50_synergy_systems_zero_alloc(mut ch_walk, cfg, mut e3, mut e2, mut cloth, cloth_cfg, cw3, cw2)
+    assert stepped_any && ch_walk.pos.x > 1.5f32 && ch_walk.pos.y > 0.20f32
+    assert b3 > 0u32 && b2 > 0u32
+    for pi in 0..cloth.particle_count() {
+        if cloth.position(pi) is .Some(cp) {
+            assert cp.is_finite()
+            let pr_b = cw3.point_project(cp, fletch_physics3d.QueryFilter3D.default())
+            if pr_b.collider == rot_box { assert !pr_b.inside }
+            let d_sph = cp.sub(math.Vec3.new(0.0f32, 1.0f32, 8.0f32)).length()
+            assert d_sph >= 0.67f32
+        }
+    }
+
+    // Translated heightfield cloth drape verifies origin.y offset fix (WS2-02) + Cloth3D.aabb().
+    let hf_cloth_patch = fletch_physics3d.Cloth3D.grid(4u32, 4u32, 0.4f32, math.Vec3.new(-30.6f32, 5.4f32, -0.6f32), math.Vec3.X, math.Vec3.Z, 0.001f32, 0.002f32, 0.02f32)
+    for _si in 0..35u64 {
+        hf_cloth_patch.step_in_world(1.0f32 / 60.0f32, cloth_cfg, cw3, fletch_physics3d.QueryFilter3D.default())
+    }
+    let .Some(hfb) = hf_cloth_patch.aabb() else { assert false; return }
+    assert hfb.min.y >= 4.98f32 && hfb.max.y < 5.6f32
+}
+
+test "M50 Ragdoll3D hitscan impulse, mesh collider, NavMesh3D from collision, and TileMap2D spawn" {
+    // 1. Ragdoll3D bind + hitscan validation + hitbox preset floor safety + wake on valid impulse.
+    let pw = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 64u64, 512u64)
+    let cw = fletch_physics3d.CollisionWorld3D.new(96u64)
+    let _ = cw.spawn(fletch_physics3d.Collider3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(20.0f32, 0.5f32, 20.0f32)).with_surface(fletch_core.SurfacePropId.CONCRETE))
+    let rag = fletch_physics3d.Ragdoll3D.spawn_humanoid_preset(mut pw, math.Vec3.ZERO, math.Quat.IDENTITY, 1.0f32, false)
+    let limb_cols: [fletch_physics3d.Collider3DId; 10] = [fletch_physics3d.Collider3DId.NONE; 10]
+    let bound = rag.bind_to_collision_world(pw, mut cw, fletch_core.CollisionFilter.npc(), 0, fletch_core.SurfacePropId.FLESH, mut limb_cols)
+    assert bound == 10u64
+    cw.sync_broadphase()
+    let tr_head = cw.trace_ray(math.Vec3.new(0.0f32, 1.71f32, 3.0f32), math.Vec3.NEG_Z, 6.0f32, fletch_physics3d.QueryFilter3D.shot())
+    assert tr_head.hit && !tr_head.body.is_none()
+    assert !rag.apply_trace_impulse(mut pw, tr_head, math.Vec3.NEG_Z, 25.0f32, false) && !rag.is_dynamic
+    assert !rag.apply_trace_impulse(mut pw, tr_head, math.Vec3.ZERO, 25.0f32, true) && !rag.is_dynamic
+    assert rag.apply_trace_impulse(mut pw, tr_head, math.Vec3.NEG_Z, 25.0f32, true)
+    assert rag.is_dynamic
+    let .Some(hv) = pw.velocity(tr_head.body) else { assert false; return }
+    assert hv.z < -1.0f32
+
+    // Hitbox preset must strip CFLAG_SENSOR during bind_to_collision_world so limbs rest on the floor.
+    let rag2 = fletch_physics3d.Ragdoll3D.spawn_humanoid_preset(mut pw, math.Vec3.new(5.0f32, 0.2f32, 0.0f32), math.Quat.IDENTITY, 1.0f32, true)
+    let limb_cols2: [fletch_physics3d.Collider3DId; 10] = [fletch_physics3d.Collider3DId.NONE; 10]
+    assert rag2.bind_to_collision_world(pw, mut cw, fletch_core.CollisionFilter.hitbox(), 1, fletch_core.SurfacePropId.FLESH, mut limb_cols2) == 10u64
+    for _si in 0..30u64 {
+        let _ = pw.step_with_collision(mut cw, 1.0f32 / 60.0f32, 4u32)
+    }
+    let .Some(r2_p) = pw.position(rag2.limbs[0u64]) else { assert false; return }
+    assert r2_p.is_finite() && r2_p.y > -0.1f32
+
+    // 2. Mesh3D direct static TriMesh collider import.
+    let cube = fletch_3d.gen_mesh_cube(2.0f32, 2.0f32, 2.0f32, fletch_core.WHITE)
+    let (tid, cid) = cw.spawn_mesh_collider(cube, math.Vec3.new(12.0f32, 1.0f32, 0.0f32), math.Quat.IDENTITY, fletch_core.CollisionFilter.world_solid(), fletch_core.SurfacePropId.METAL)
+    assert !tid.is_none() && !cid.is_none()
+    cw.sync_broadphase()
+    let tr_m = cw.trace_ray(math.Vec3.new(12.0f32, 5.0f32, 0.0f32), math.Vec3.NEG_Y, 10.0f32, fletch_physics3d.QueryFilter3D.default())
+    assert tr_m.hit && tr_m.collider == cid
+
+    // 3. NavMesh3D carved directly from CollisionWorld3D obstacles at non-zero hf_pos (WS2-01).
+    let nav_cw = fletch_physics3d.CollisionWorld3D.new(32u64)
+    let hf = fletch_3d.TerrainField.flat(13u32, 13u32, 1.0f32, math.Vec3.new(-6.0f32, 0.0f32, -6.0f32), 0.0f32)
+    let hfid = nav_cw.register_heightfield(move hf)
+    let hf_pos = math.Vec3.new(10.0f32, 2.0f32, -5.0f32)
+    let hf_col = nav_cw.spawn(fletch_physics3d.Collider3DDef.static_heightfield(hf_pos, hfid))
+    let _ = nav_cw.spawn(fletch_physics3d.Collider3DDef.static_box(hf_pos.add(math.Vec3.new(0.0f32, 0.5f32, 0.0f32)), math.Vec3.new(1.2f32, 1.5f32, 3.2f32)))
+    nav_cw.sync_broadphase()
+    let nav = fletch_physics3d.navmesh3d_from_collision_terrain(nav_cw, hf_col, 45.0f32, 1u32, fletch_physics3d.QueryFilter3D.default(), 0.25f32)
+    assert nav.poly_count() > 20u64
+    let nf = fletch_3d.NavFilter3D.default()
+    let q = fletch_3d.NavQuery3D.new(nav.poly_count())
+    let wp: Vec<math.Vec3> = Vec.with_capacity(64u64)
+    let pr = q.find_path_into(nav, math.Vec3.new(6.0f32, 2.0f32, -5.0f32), math.Vec3.new(14.0f32, 2.0f32, -5.0f32), math.Vec3.splat(2.0f32), nf, mut wp)
+    assert pr.reached && pr.waypoint_count >= 3u32
+
+    // 4. TileMap2D -> CollisionWorld2D direct spawn + origin/shape/surface_table + PhysicsWorld2D.step_with_collision.
+    let cw2 = fletch_physics2d.CollisionWorld2D.new(16u64)
+    let tm = fletch_core.TileMap2D.new(6u32, 3u32, 2u32, 2u32)
+    for tx in 0..6 { tm.set_solid(tx.to_i32(), 2, true) }
+    let t_orig = math.Vec2.new(-6.0f32, 0.0f32)
+    let (gid, tcol) = cw2.spawn_tilemap(move tm, t_orig, fletch_core.CollisionFilter.world_solid(), fletch_core.SurfacePropId.CONCRETE)
+    assert !gid.is_none() && !tcol.is_none() && cw2.is_tilegrid_valid(gid)
+    assert cw2.surface_table().len() >= 12u64
+    let .Some(tpos) = cw2.position(tcol) else { assert false; return }
+    assert std.f32.abs(tpos.x - t_orig.x) < 1e-4f32 && std.f32.abs(tpos.y - t_orig.y) < 1e-4f32
+    match cw2.shape(tcol) { .Some(.TileGrid { .. }) => {}, _ => assert false }
+    cw2.sync_broadphase()
+    let tr2 = cw2.trace_ray(math.Vec2.new(0.0f32, 0.0f32), math.Vec2.Y, 10.0f32, fletch_physics2d.QueryFilter2D.default())
+    assert tr2.hit && tr2.collider == tcol && std.f32.abs(tr2.point.y - 4.0f32) < 0.05f32
+    let pw2 = fletch_physics2d.PhysicsWorld2D.new(math.Vec2.new(0.0f32, 20.0f32))
+    let b2 = pw2.add_body(fletch_physics2d.Body2DDef.box_dyn(math.Vec2.new(0.0f32, 2.0f32), 0.5f32, 0.5f32, 1.0f32))
+    let _ = cw2.spawn_from_body2d(pw2, b2, fletch_core.CollisionFilter.prop(), fletch_core.SurfacePropId.WOOD)
+    let _ = cw2.sync_to_physics2d(mut pw2)
+    for _si in 0..40u64 {
+        let _ = pw2.step_with_collision(mut cw2, 1.0f32 / 60.0f32)
+    }
+    let .Some(b2_info) = pw2.get_body(b2) else { assert false; return }
+    assert b2_info.pos.is_finite() && b2_info.pos.y > 3.2f32 && b2_info.pos.y < 3.65f32
+}
+
+test "M85A physics3d Baumgarte divisor, sleep skip, linearized AgX, F0 sky IBL and equirect env map" {
+    // 1. Static-excluded Baumgarte divisor: 100 boxes on one shared static floor settle
+    // identically to 1 box on its own static floor.
+    let w1 = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 4u64, 16u64)
+    let _f1 = w1.spawn(fletch_physics3d.Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(200.0f32, 0.5f32, 200.0f32)))
+    let solo = w1.spawn(fletch_physics3d.Body3DDef { kind: .Dynamic, shape: .Box { half_extents: math.Vec3.splat(0.5f32) }, pos: math.Vec3.new(0.0f32, 0.42f32, 0.0f32), mass: 1.0f32, restitution: 0.0f32, friction: 0.7f32 })
+    let w100 = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 128u64, 256u64)
+    let _f100 = w100.spawn(fletch_physics3d.Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(200.0f32, 0.5f32, 200.0f32)))
+    let b0 = fletch_physics3d.Body3DId.NONE
+    for k in 0..100u64 {
+        let bx = (k % 10u64).to_f32() * 3.0f32 - 13.5f32
+        let bz = (k / 10u64).to_f32() * 3.0f32 - 13.5f32
+        let id = w100.spawn(fletch_physics3d.Body3DDef { kind: .Dynamic, shape: .Box { half_extents: math.Vec3.splat(0.5f32) }, pos: math.Vec3.new(bx, 0.42f32, bz), mass: 1.0f32, restitution: 0.0f32, friction: 0.7f32 })
+        if k == 0u64 { b0 = id }
+    }
+    for _t in 0..30u64 {
+        let _ = w1.step(1.0f32 / 60.0f32, 8u32)
+        let _ = w100.step(1.0f32 / 60.0f32, 8u32)
+    }
+    let y1 = w1.position(solo).unwrap_or(math.Vec3.ZERO).y
+    let y100 = w100.position(b0).unwrap_or(math.Vec3.ZERO).y
+    assert std.f32.abs(y1 - y100) < 0.02f32
+    assert y1 > 0.48f32 && y1 < 0.52f32
+
+    // 2. Sleeping narrowphase skip: 2-box TGS stack sleeps (island_count==1, contact_count==0),
+    // SAP matches brute, projectile wakes entire island same frame, 4x4 resting grid sleeps to 0 contacts,
+    // kinematic mover wakes sleeping box.
+    let ws = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 16u64, 64u64)
+    let wb = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 16u64, 64u64)
+    ws.set_tgs_solver_enabled(true)
+    wb.set_tgs_solver_enabled(true)
+    ws.set_sleep_enabled(true)
+    wb.set_sleep_enabled(true)
+    let _fs = ws.spawn(fletch_physics3d.Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(20.0f32, 0.5f32, 20.0f32)))
+    let _fb = wb.spawn(fletch_physics3d.Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(20.0f32, 0.5f32, 20.0f32)))
+    let s_ids: Vec<fletch_physics3d.Body3DId> = []
+    let b_ids: Vec<fletch_physics3d.Body3DId> = []
+    for k in 0..2u64 {
+        let def = fletch_physics3d.Body3DDef { kind: .Dynamic, shape: .Box { half_extents: math.Vec3.splat(0.5f32) }, pos: math.Vec3.new(0.0f32, 0.5f32 + k.to_f32(), 0.0f32), mass: 1.0f32, restitution: 0.0f32, friction: 0.8f32 }
+        s_ids.push(ws.spawn(def))
+        b_ids.push(wb.spawn(def))
+    }
+    for _t in 0..120u64 {
+        let _ = ws.step(1.0f32 / 60.0f32, 8u32)
+        let _ = wb.step_brute(1.0f32 / 60.0f32, 8u32)
+    }
+    for k in 0..2u64 {
+        assert ws.is_body_sleeping(s_ids[k])
+        assert wb.is_body_sleeping(b_ids[k])
+    }
+    assert ws.island_count() == 1u32 && wb.island_count() == 1u32
+    assert ws.contact_count() == 0u64 && wb.contact_count() == 0u64
+
+    // Projectile closes its 0.10m gap on frame 1 (True Symplectic Euler) and wakes the entire sleeping stack on impact (frame 2).
+    let proj = ws.spawn(fletch_physics3d.Body3DDef { kind: .Dynamic, shape: .Sphere { radius: 0.35f32 }, pos: math.Vec3.new(-0.95f32, 1.5f32, 0.0f32), vel: math.Vec3.new(12.0f32, 0.0f32, 0.0f32), mass: 2.0f32, restitution: 0.2f32 })
+    let _ = ws.step(1.0f32 / 60.0f32, 8u32)
+    let _ = ws.step(1.0f32 / 60.0f32, 8u32)
+    let _ = proj
+    for k in 0..2u64 {
+        assert !ws.is_body_sleeping(s_ids[k])
+    }
+
+    // 4x4 resting grid sleeps down to 0 narrowphase contacts.
+    let wg = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 24u64, 128u64)
+    wg.set_tgs_solver_enabled(true)
+    wg.set_sleep_enabled(true)
+    let _fg = wg.spawn(fletch_physics3d.Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(25.0f32, 0.5f32, 25.0f32)))
+    for gy in 0..4u64 {
+        for gx in 0..4u64 {
+            let _ = wg.spawn(fletch_physics3d.Body3DDef {
+                kind: .Dynamic,
+                shape: .Box { half_extents: math.Vec3.splat(0.5f32) },
+                pos: math.Vec3.new(gx.to_f32() * 2.0f32 - 3.0f32, 0.5f32, gy.to_f32() * 2.0f32 - 3.0f32),
+                mass: 1.0f32,
+                restitution: 0.0f32,
+                friction: 0.8f32,
+            })
+        }
+    }
+    for _t in 0..100u64 { let _ = wg.step(1.0f32 / 60.0f32, 8u32) }
+    assert wg.contact_count() == 0u64
+
+    // Kinematic mover wakes sleeping box.
+    let wk = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 8u64, 32u64)
+    wk.set_sleep_enabled(true)
+    let _fk = wk.spawn(fletch_physics3d.Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(20.0f32, 0.5f32, 20.0f32)))
+    let kbox = wk.spawn(fletch_physics3d.Body3DDef { kind: .Dynamic, shape: .Box { half_extents: math.Vec3.splat(0.5f32) }, pos: math.Vec3.new(0.0f32, 0.5f32, 0.0f32), mass: 1.0f32, friction: 0.6f32 })
+    let kin = wk.spawn(fletch_physics3d.Body3DDef { kind: .Kinematic, shape: .Box { half_extents: math.Vec3.splat(0.5f32) }, pos: math.Vec3.new(5.0f32, 0.5f32, 0.0f32) })
+    for _t in 0..100u64 { let _ = wk.step(1.0f32 / 60.0f32, 8u32) }
+    assert wk.is_body_sleeping(kbox)
+    wk.set_position(kin, math.Vec3.new(0.8f32, 0.5f32, 0.0f32))
+    let _ = wk.step(1.0f32 / 60.0f32, 8u32)
+    assert !wk.is_body_sleeping(kbox)
+
+    // Terrain sleeping body skips terrain contacts and wakes on impulse.
+    let terr = fletch_3d.TerrainField.flat(8u32, 8u32, 2.0f32, math.Vec3.new(-8.0f32, 0.0f32, -8.0f32), 0.0f32)
+    let wt = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 8u64, 32u64)
+    wt.set_sleep_enabled(true)
+    let tbox = wt.spawn(fletch_physics3d.Body3DDef { kind: .Dynamic, shape: .Box { half_extents: math.Vec3.splat(0.5f32) }, pos: math.Vec3.new(0.0f32, 0.5f32, 0.0f32), mass: 1.0f32, friction: 0.8f32 })
+    for _t in 0..120u64 { let _ = wt.step_on_terrain(terr, 1.0f32 / 60.0f32, 8u32) }
+    assert wt.is_body_sleeping(tbox)
+    assert wt.contact_count() == 0u64
+    wt.apply_impulse(tbox, math.Vec3.new(2.0f32, 3.0f32, 0.0f32))
+    let _ = wt.step_on_terrain(terr, 1.0f32 / 60.0f32, 8u32)
+    assert !wt.is_body_sleeping(tbox)
+
+    // 3. Linearized AgX tonemap: exact black zero, deep shadows, monotonicity, gamma=1.0 vs gamma=2.2, agx_default.
+    let hdr_in: Vec<f32> = [
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        0.01f32, 0.01f32, 0.01f32, 1.0f32,
+        0.18f32, 0.18f32, 0.18f32, 1.0f32,
+        1.0f32, 1.0f32, 1.0f32, 1.0f32,
+        4.0f32, 4.0f32, 4.0f32, 1.0f32,
+        10.0f32, 10.0f32, 10.0f32, 1.0f32,
+    ]
+    let out_g22: Vec<u8> = Vec.filled(24u64, 0u8)
+    let out_g10: Vec<u8> = Vec.filled(24u64, 0u8)
+    fletch_2d.agx_tonemap_buffer(hdr_in, mut out_g22, 6u64, 1.0f32, 1.0f32, 2.2f32, 1.0f32)
+    fletch_2d.agx_tonemap_buffer(hdr_in, mut out_g10, 6u64, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+    assert out_g22[0u64] == 0u8 && out_g22[1u64] == 0u8 && out_g22[2u64] == 0u8
+    assert out_g22[4u64] < 30u8
+    let prev: u8 = 0u8
+    for p in 0..6u64 {
+        let v = out_g22[p * 4u64]
+        assert v >= prev
+        prev = v
+        let lin_from_g22 = std.f32.pow(v.to_f32() / 255.0f32, 2.2f32) * 255.0f32
+        assert std.f32.abs(lin_from_g22 - out_g10[p * 4u64].to_f32()) <= 2.5f32
+    }
+    let agx_def = fletch_2d.PostFxPass.agx_default(1.25f32)
+    let agx_exp = fletch_2d.PostFxPass.agx(1.25f32, 1.0f32, 2.2f32, 1.0f32)
+    assert agx_def.p0 == agx_exp.p0 && agx_def.p1 == agx_exp.p1 && agx_def.p2 == agx_exp.p2 && agx_def.p3 == agx_exp.p3 && agx_def.tint == agx_exp.tint
+
+    // 4. F0-tinted Fresnel sky IBL + equirect env map helpers and Software set_env_map_3d.
+    let blue_sky = fletch_3d.Skybox3D {
+        zenith: fletch_core.Rgba.rgb(20u8, 80u8, 255u8),
+        horizon: fletch_core.Rgba.rgb(60u8, 120u8, 255u8),
+        ground: fletch_core.Rgba.rgb(10u8, 16u8, 40u8),
+        sun_dir: math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        ibl_strength: 1.0f32,
+        sun_glow: 0.0f32,
+    }
+    let eq = fletch_3d.gen_env_equirect_from_skybox(blue_sky, 32u32, 16u32)
+    let pf = fletch_3d.prefilter_env_equirect(eq, 0.35f32)
+    let s_up = fletch_3d.sample_env_equirect(eq, math.Vec3.Y)
+    let s_pf = fletch_3d.sample_env_equirect(pf, math.Vec3.Y)
+    assert s_up.2 > s_up.0 && s_pf.2 > s_pf.0
+
+    let warm_env = fletch_2d.gen_image_color(16u32, 8u32, fletch_core.Rgba.rgb(255u8, 80u8, 10u8))
+    let cam = fletch_3d.Camera3D { position: math.Vec3.new(0.0f32, 0.0f32, 4.0f32), target: math.Vec3.ZERO, fovy: 45.0f32 }
+    let cube = fletch_3d.gen_mesh_cube(2.0f32, 2.0f32, 2.0f32, fletch_core.WHITE)
+    let (img_gold, img_dielec, img_env, img_reset) = provide { Headless.Software(32u32, 32u32) } {
+        let etex = fletch_2d.load_texture_from_image(warm_env)
+        fletch_3d.set_light_3d(fletch_3d.DirLight { dir: math.Vec3.new(0.0f32, 1.0f32, 0.0f32), color: fletch_core.WHITE, ambient: 0.0f32, intensity: 0.0f32 })
+        fletch_3d.set_material_ext_3d(fletch_3d.Material3DExt.ggx())
+        fletch_3d.set_ibl_3d(blue_sky)
+
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.set_material_3d(fletch_3d.Material3D { albedo: fletch_core.Rgba.rgb(255u8, 196u8, 40u8), metallic: 0.95f32, roughness: 0.25f32 })
+        fletch_3d.draw_mesh_3d(cube, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE)
+        fletch_3d.end_mode_3d()
+        let ig = Headless.snapshot_image()
+
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.set_material_3d(fletch_3d.Material3D { albedo: fletch_core.Rgba.rgb(20u8, 20u8, 24u8), metallic: 0.0f32, roughness: 0.9f32 })
+        fletch_3d.draw_mesh_3d(cube, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE)
+        fletch_3d.end_mode_3d()
+        let idl = Headless.snapshot_image()
+
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.set_material_3d(fletch_3d.Material3D { albedo: fletch_core.WHITE, metallic: 0.8f32, roughness: 0.2f32 })
+        fletch_3d.set_env_map_3d(etex)
+        fletch_3d.draw_mesh_3d(cube, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE)
+        fletch_3d.end_mode_3d()
+        let ienv = Headless.snapshot_image()
+
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.set_env_map_3d(fletch_core.TextureId.NONE)
+        fletch_3d.draw_mesh_3d(cube, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE)
+        fletch_3d.end_mode_3d()
+        let irst = Headless.snapshot_image()
+
+        let _ = fletch_2d.unload_texture(etex)
+        (ig, idl, ienv, irst)
+    }
+    let pg = fletch_2d.image_get_pixel(img_gold, 16u32, 16u32)
+    let pd = fletch_2d.image_get_pixel(img_dielec, 16u32, 16u32)
+    let pe = fletch_2d.image_get_pixel(img_env, 16u32, 16u32)
+    let pr = fletch_2d.image_get_pixel(img_reset, 16u32, 16u32)
+    assert pg.r > pg.b && pg.r > 20u8
+    assert pd.r < 60u8 && pd.g < 60u8 && pd.b < 80u8
+    assert pe.r > pe.b + 40u8
+    assert pr.b > pr.r
+}
+
+test "M88 Cloth3D.set_particle_state and image_height_to_normal" {
+    let cloth = fletch_physics3d.Cloth3D.grid(3u32, 3u32, 0.5f32, math.Vec3.ZERO, math.Vec3.X, math.Vec3.NEG_Y, 0.0f32, 0.0f32, 0.0f32)
+    cloth.pin_top_row()
+    let p_bad = math.Vec3.new(0.0f32 / 0.0f32, 0.0f32, 0.0f32)
+    assert !cloth.set_particle_state(4u64, p_bad, math.Vec3.ZERO)
+    assert !cloth.set_particle_state(99u64, math.Vec3.ZERO, math.Vec3.ZERO)
+    assert cloth.set_particle_state(0u64, math.Vec3.new(0.1f32, 0.2f32, 0.3f32), math.Vec3.new(5.0f32, 6.0f32, 7.0f32))
+    assert (cloth.velocity(0u64) ?? math.Vec3.X).length_sq() < 1e-6f32
+    assert cloth.set_particle_state(4u64, math.Vec3.new(1.0f32, -0.5f32, 0.25f32), math.Vec3.new(0.5f32, -1.0f32, 2.0f32))
+    let p4 = cloth.position(4u64) ?? math.Vec3.ZERO
+    let v4 = cloth.velocity(4u64) ?? math.Vec3.ZERO
+    assert std.f32.abs(p4.z - 0.25f32) < 1e-5f32 && std.f32.abs(v4.z - 2.0f32) < 1e-5f32
+
+    let flat = image.Image { w: 4u32, h: 4u32, pixels: Vec.filled(64u64, 128u8) }
+    let fnm = fletch_2d.image_height_to_normal(flat, 2.0f32)
+    assert fnm.w == 4u32 && fnm.h == 4u32
+    assert fnm.pixels[0] >= 126u8 && fnm.pixels[0] <= 129u8
+    assert fnm.pixels[1] >= 126u8 && fnm.pixels[1] <= 129u8
+    assert fnm.pixels[2] >= 254u8
+
+    let ramp_px: Vec<u8> = Vec.filled(64u64, 255u8)
+    for ry in 0..4u64 {
+        for rx in 0..4u64 {
+            let v = (rx * 64u64).to_u8()
+            let off = (ry * 4u64 + rx) * 4u64
+            ramp_px[off] = v; ramp_px[off + 1u64] = v; ramp_px[off + 2u64] = v
+        }
+    }
+    let rnm = fletch_2d.image_height_to_normal(image.Image { w: 4u32, h: 4u32, pixels: ramp_px }, 1.5f32)
+    // Interior rising slope (+X) points normal toward -X (r < 120)
+    assert rnm.pixels[(1u64 * 4u64 + 1u64) * 4u64] < 120u8
+}
+
