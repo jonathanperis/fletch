@@ -13,7 +13,7 @@ Canonical site: ${SITE_META.siteUrl}
 Repository: ${SITE_META.repoUrl}
 Releases: ${SITE_META.releasesUrl}
 Author: ${SITE_META.authorName} (${SITE_META.authorUrl})
-License: MIT OR Apache-2.0
+License: MIT
 Current release: ${SITE_META.version} (Blood ${SITE_META.bloodVersion})
 Full docs (single file): ${SITE_META.siteUrl}llms-full.txt
 API Reference: ${SITE_META.siteUrl}api/
