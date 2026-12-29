@@ -513,7 +513,7 @@ uint32_t fletch_android_poll_events(uint64_t handle, FletchAndroidEvent *out_eve
 
 uint64_t fletch_android_audio_create(uint32_t sample_rate, int32_t headless_null) {
     uint32_t sr = (sample_rate == 0u) ? 48000u : sample_rate;
-    FletchAndroidAudio *ac = calloc(1u, sizeof(FletchAndroidAudio));
+    FletchAndroidAudio *ac = (FletchAndroidAudio *)fletch_aligned64_calloc(sizeof(FletchAndroidAudio));
     if (ac == NULL) {
         return 0u;
     }
@@ -525,7 +525,7 @@ uint64_t fletch_android_audio_create(uint32_t sample_rate, int32_t headless_null
     ac->target_fill = (usable_cap < 1024u) ? (usable_cap / 2u) : 512u;
     if (ac->target_fill < 128u) ac->target_fill = usable_cap;
     if (!fletch_spsc_init(&ac->spsc, usable_cap)) {
-        free(ac);
+        fletch_aligned64_free(ac);
         return 0u;
     }
 
@@ -587,7 +587,7 @@ void fletch_android_audio_destroy(uint64_t handle) {
 #endif
     atomic_store_explicit(&ac->audio_live, 0, memory_order_release);
     fletch_spsc_destroy(&ac->spsc);
-    free(ac);
+    fletch_aligned64_free(ac);
 }
 
 uint32_t fletch_android_audio_push(uint64_t handle, const float *pcm, size_t sample_count) {
