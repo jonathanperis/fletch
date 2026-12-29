@@ -67,7 +67,7 @@ Sixteen built-in [`PostFxKind`](/fletch/api/fletch_2d/#postfxkind) presets ship 
 |---|---|
 | Tone & Grade | `Passthrough`, `AgxTonemap`, `VignetteGrade`, `CasSharpen`, `Fxaa` |
 | Bloom & Glow | `Bloom`, `DualKawaseDown`, `DualKawaseUp` (`DualKawaseBloomChain`) |
-| Depth & Atmosphere | `TiltShiftDof`, `SsaoContactShadow`, `VolumetricMist`, `Ssr` |
+| Depth & Atmosphere | `TiltShiftDof` (16-tap IGN Vogel disk with CoC bleed rejection), `SsaoContactShadow`, `VolumetricMist`, `Ssr` |
 | Stylized | `CrtScanline`, `ChromaticAberration`, `WaterRipple`, `EdgeDetect` |
 
 On linear HDR `RGBA16F` targets, output ranges widen to `65504.0` RGB. Depth-aware effects read the scene `Depth32F` attachment directly via `draw_postfx_depth`:

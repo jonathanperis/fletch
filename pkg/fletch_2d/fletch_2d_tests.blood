@@ -1699,3 +1699,66 @@ test "PR70 shader_bridge, shader_transpile quad Y, and shader_cpu vec3i/int/inf 
     assert px.r == 255u8 && px.g == 255u8 && px.b == 255u8
 }
 
+test "beta16 TiltShiftDof 16-tap IGN Vogel disk rejects sharp foreground bleed and transpiles cleanly" {
+    let textures = TextureSlotMap.new()
+    let hdr_tex = textures.insert_hdr(32u32, 32u32)
+    let depth_tex = textures.insert_depth(32u32, 32u32)
+    let preview = gen_image_color(32u32, 32u32, fletch_core.BLACK)
+    let hdr_sharp: Vec<f32> = Vec.filled(32u64 * 32u64 * 4u64, 0.0f32)
+    let dep_sharp: Vec<f32> = Vec.filled(32u64 * 32u64, 0.95f32)
+    let hdr_near: Vec<f32> = Vec.filled(32u64 * 32u64 * 4u64, 0.0f32)
+    let dep_near: Vec<f32> = Vec.filled(32u64 * 32u64, 0.95f32)
+    for y in 0..32u64 {
+        for x in 0..32u64 {
+            let off = (y * 32u64 + x) * 4u64
+            if x < 16u64 {
+                hdr_sharp[off] = 10.0f32; hdr_sharp[off + 3u64] = 1.0f32
+                dep_sharp[y * 32u64 + x] = 0.5f32
+                hdr_near[off + 1u64] = 10.0f32; hdr_near[off + 3u64] = 1.0f32
+                dep_near[y * 32u64 + x] = 0.05f32
+            } else {
+                hdr_sharp[off + 2u64] = 4.0f32; hdr_sharp[off + 3u64] = 1.0f32
+                hdr_near[off + 2u64] = 4.0f32; hdr_near[off + 3u64] = 1.0f32
+            }
+        }
+    }
+    let dst = fletch_core.RectF.new(0.0f32, 0.0f32, 32.0f32, 32.0f32)
+    let pass = PostFxPass.tilt_shift_dof(0.5f32, 0.1f32, 6.0f32, 0.0f32)
+
+    assert textures.update_hdr(hdr_tex, hdr_sharp, preview)
+    assert textures.update_depth(depth_tex, dep_sharp)
+    let fb_s = Framebuffer.new_hdr(32u32, 32u32)
+    apply_postfx_cpu_depth(mut fb_s, textures, hdr_tex, depth_tex, dst, pass, 0.0f32)
+    let hero_i = (16u64 * 32u64 + 15u64) * 4u64
+    let bg_i = (16u64 * 32u64 + 16u64) * 4u64
+    assert fb_s.hdr_pixels[hero_i] > 9.9f32 && fb_s.hdr_pixels[hero_i + 2u64] < 0.01f32
+    assert fb_s.hdr_pixels[bg_i] < 0.01f32 && fb_s.hdr_pixels[bg_i + 2u64] > 3.9f32
+
+    assert textures.update_hdr(hdr_tex, hdr_near, preview)
+    assert textures.update_depth(depth_tex, dep_near)
+    let fb_n = Framebuffer.new_hdr(32u32, 32u32)
+    apply_postfx_cpu_depth(mut fb_n, textures, hdr_tex, depth_tex, dst, pass, 0.0f32)
+    assert fb_n.hdr_pixels[bg_i + 1u64] > 1.0f32
+
+    let sm = ShaderSlotMap.new()
+    let sid_r = try sm.load_wgsl("beta16_vogel_dof", postfx_wgsl_source(.TiltShiftDof))
+    assert sid_r.is_ok()
+    let .Ok(sid) = sid_r else { return }
+    let msl_r = try sm.emit_msl_source(sid)
+    assert msl_r.is_ok()
+    let .Ok(msl) = msl_r else { return }
+    let g450_r = try sm.emit_glsl450_source(sid)
+    assert g450_r.is_ok()
+    let .Ok(g450) = g450_r else { return }
+    let hlsl_r = try sm.emit_hlsl50_source(sid)
+    assert hlsl_r.is_ok()
+    let .Ok(hlsl) = hlsl_r else { return }
+    let g300_r = try sm.emit_glsl_es300_source(sid)
+    assert g300_r.is_ok()
+    let .Ok(g300) = g300_r else { return }
+    assert msl.contains("0.06711") && msl.contains("0.002") && msl.contains("0.25")
+    assert g450.contains("0.06711") && g450.contains("0.002") && g450.contains("0.25")
+    assert hlsl.contains("0.06711") && hlsl.contains("0.002") && hlsl.contains("0.25")
+    assert g300.contains("0.06711") && g300.contains("0.002") && g300.contains("0.25")
+}
+

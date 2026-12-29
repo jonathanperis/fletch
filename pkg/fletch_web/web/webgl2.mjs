@@ -870,6 +870,15 @@ float aoTap(float d0, float ds, float bias) {
   float diff = d0 - ds;
   return (diff > bias && diff < 0.25) ? clamp((diff - bias) * 16.0, 0.0, 1.0) : 0.0;
 }
+float dofWt(float d0, float ds, float suvY, float p0, float rng, float p3) {
+  float cy = clamp(suvY, 0.0, 1.0);
+  float sdCoc = clamp(abs(ds - p0) / rng, 0.0, 1.0);
+  float stCoc = clamp(abs(cy - 0.5) * 2.0 - 0.18, 0.0, 1.0) / 0.82;
+  float sCoc = clamp(mix(sdCoc, max(sdCoc * 0.5, stCoc), p3), 0.0, 1.0);
+  float fgGate = sCoc * clamp((sCoc - 0.05) / 0.30, 0.0, 1.0);
+  float bgGate = 0.25 + 0.75 * sCoc;
+  return (ds < d0 - 0.002) ? fgGate : bgGate;
+}
 vec3 bloomTap(vec2 uv, float thr) {
   vec3 s = sampleClamped(uv).rgb;
   float w = clamp((lumaRgb(s) - thr) / max(1.0 - thr, 0.001), 0.0, 1.0);
@@ -982,16 +991,27 @@ void main() {
       col = c0;
     } else {
       float tx = rad / fw, ty = rad / fh;
+      float ix = floor(u * fw), iy = floor(v * fh);
+      float f0 = ix * 0.06711056 + iy * 0.00583715;
+      float f1 = 52.9829189 * (f0 - floor(f0));
+      float ang = (f1 - floor(f1)) * 6.2831853;
+      float ca = cos(ang), sa = sin(ang);
       vec3 acc = c0.rgb;
       float wsum = 1.0;
-      vec2 offs[8];
-      offs[0] = vec2(tx * 0.5, 0.0); offs[1] = vec2(-tx * 0.5, 0.0);
-      offs[2] = vec2(0.0, ty * 0.5); offs[3] = vec2(0.0, -ty * 0.5);
-      offs[4] = vec2(tx * 0.707, ty * 0.707); offs[5] = vec2(-tx * 0.707, ty * 0.707);
-      offs[6] = vec2(tx * 0.707, -ty * 0.707); offs[7] = vec2(-tx * 0.707, -ty * 0.707);
-      for (int i = 0; i < 8; i++) {
-        vec2 suv = v_uv + offs[i];
-        float wt = 0.25 + clamp(abs(sampleDepthClamped(suv) - u_p.x) / rng, 0.0, 1.0);
+      const vec2 vogel[16] = vec2[16](
+        vec2(0.176777, 0.000000), vec2(-0.225772, 0.206826),
+        vec2(0.034558, -0.393771), vec2(0.284571, 0.371173),
+        vec2(-0.522223, -0.092374), vec2(0.494695, -0.314685),
+        vec2(-0.165466, 0.615525), vec2(-0.315561, -0.607594),
+        vec2(0.684642, 0.250030), vec2(-0.712256, 0.294009),
+        vec2(0.343354, -0.733729), vec2(0.253730, 0.808932),
+        vec2(-0.764746, -0.443186), vec2(0.897134, -0.197232),
+        vec2(-0.547507, 0.778772), vec2(-0.126487, -0.976090)
+      );
+      for (int i = 0; i < 16; i++) {
+        vec2 vd = vogel[i];
+        vec2 suv = v_uv + vec2((vd.x * ca - vd.y * sa) * tx, (vd.x * sa + vd.y * ca) * ty);
+        float wt = dofWt(d0, sampleDepthClamped(suv), suv.y, u_p.x, rng, u_p.w);
         acc += sampleClamped(suv).rgb * wt;
         wsum += wt;
       }
