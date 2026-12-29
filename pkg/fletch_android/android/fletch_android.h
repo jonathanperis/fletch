@@ -316,6 +316,8 @@ int32_t fletch_android_shadow_begin(
 );
 int32_t fletch_android_shadow_end(uint64_t handle);
 void fletch_android_shadow_clear(uint64_t handle);
+void fletch_android_set_shader_aux_texture(uint64_t handle, uint32_t slot_idx, uint32_t tex_slot, uint32_t tex_gen);
+void fletch_android_clear_shader_aux_textures(uint64_t handle);
 void fletch_android_set_env_3d(uint64_t handle, const FletchAndroidEnvShadowUniforms *env);
 void fletch_android_set_ext_3d(uint64_t handle, const FletchAndroidExt3DUniforms *ext);
 int32_t fletch_android_begin_shadow_cascade_3d(

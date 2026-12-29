@@ -304,7 +304,7 @@ for (const b of [mv3, mi3, md3, mu3, mv2, mi2, md2, mtd, mtp, mhdr, msd3, md3x, 
   const msd3 = must(32 * 32), md3x = must(32 * 32), minst = must(16 * 80), md2x = must(64 * 32);
   const mrtd = must(8 * 32), mpfx = must(16 * 64), menv = must(144), msky = must(192), mehdr = must(64);
   const mext3 = must(944), mcdesc = must(8 * 40), mcdraw = must(8 * 1552), mcsrc = must(131072);
-  const mc2desc = must(8 * 32), mc2draw = must(8 * 352), mc2src = must(65536);
+  const mc2desc = must(8 * 32), mc2draw = must(8 * 368), mc2src = must(65536);
   const mv3t = must(4096 * 16), mtmd = must(8 * 16), mtmt = must(4096 * 16), mtc = must(4 * 4);
   const okM85 = e.fletch_web_build_m85_scene(
     320, 240, 4,
@@ -350,7 +350,7 @@ for (const b of [mv3, mi3, md3, mu3, mv2, mi2, md2, mtd, mtp, mhdr, msd3, md3x, 
   const ssd3 = must(256 * 32), sd3x = must(512 * 32), sinst = must(512 * 80), sd2x = must(128 * 32);
   const srtd = must(16 * 32), spfx = must(24 * 64), senv = must(144), ssky = must(192), sehdr = must(64);
   const sext3 = must(944), scdesc = must(16 * 40), scdraw = must(32 * 1552), scsrc = must(262144);
-  const sc2desc = must(8 * 32), sc2draw = must(8 * 352), sc2src = must(65536);
+  const sc2desc = must(8 * 32), sc2draw = must(8 * 368), sc2src = must(65536);
   const sv3t = must(65536 * 16), stmd = must(8 * 16), stmt = must(65536 * 16), stc = must(16);
   for (const flags of [0, 3]) {
     const okShow = e.fletch_web_build_showcase_frame(
@@ -876,7 +876,7 @@ if (lanternPath) {
   const lv2 = lm(8192 * 20), li2 = lm(24576 * 4), ld2 = lm(128 * 16), ltd = lm(64 * 16), ltp = lm(4194304), lhdr = lm(64);
   const lsd3 = lm(256 * 32), ld3x = lm(512 * 32), linstb = lm(512 * 80), ld2x = lm(128 * 32);
   const lrtd = lm(16 * 32), lpfx = lm(24 * 64), lenv = lm(144), lsky = lm(192), lehdr = lm(64);
-  const lc2desc = lm(16 * 32), lc2draw = lm(32 * 352), lc2src = lm(131072);
+  const lc2desc = lm(16 * 32), lc2draw = lm(32 * 368), lc2src = lm(131072);
   const runLantern = () => le.lantern_web_frame(
     st.p, inp.p, 1 / 60, 800, 600,
     lv3.p, 65536, li3.p, 196608, ld3.p, 512, lu3.p, 512,

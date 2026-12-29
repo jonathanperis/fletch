@@ -840,6 +840,7 @@ priv struct MslBuiltins {
     sample_depth: Option<str> = .None
     sample_shadow: Option<str> = .None
     sample_screen: Option<str> = .None
+    sample_aux: Option<str> = .None
     quad_uv: Option<str> = .None
     quad_size: Option<str> = .None
     quad_atlas_uv: Option<str> = .None
@@ -943,6 +944,15 @@ priv fn first_param_name(params_text: str) -> str {
     let j = i
     while j > 0u64 && is_id_cont(params_text.byte(j - 1u64)) { j = j - 1u64 }
     if j < i { params_text[j..i].clone() } else { "uv" }
+}
+
+priv fn two_param_names(params_text: str) -> (str, str) {
+    let .Some(comma) = find_substr(params_text, ",", 0u64) else {
+        return ("slot", "uv")
+    }
+    let p0 = first_param_name(params_text[0u64..comma])
+    let p1 = first_param_name(params_text[comma + 1u64..params_text.len()])
+    (p0, p1)
 }
 
 priv fn replace_sample_tex_def(body: str, tex_fn: str, new_fn_decl: str) -> str {
@@ -1166,6 +1176,9 @@ priv fn detect_msl_builtins(msl: str) -> MslBuiltins {
     if has_msl_ident(body, "sample_screen") {
         b.sample_screen = .Some("sample_screen")
     }
+    if has_msl_ident(body, "sample_aux") {
+        b.sample_aux = .Some("sample_aux")
+    }
     if has_msl_ident(body, "quad_uv") { b.quad_uv = .Some("quad_uv") }
     if has_msl_ident(body, "quad_size") { b.quad_size = .Some("quad_size") }
     if has_msl_ident(body, "quad_atlas_uv") { b.quad_atlas_uv = .Some("quad_atlas_uv") }
@@ -1188,13 +1201,14 @@ priv fn rewrite_msl_with_builtins(msl: str, builtins: MslBuiltins) -> str {
     let depth_fn_opt = builtins.sample_depth
     let shadow_fn_opt = builtins.sample_shadow
     let screen_fn_opt = builtins.sample_screen
+    let aux_fn_opt = builtins.sample_aux
     let quv_opt = builtins.quad_uv
     let qsz_opt = builtins.quad_size
     let qauv_opt = builtins.quad_atlas_uv
     let qtint_opt = builtins.quad_tint
     let qaux_opt = builtins.quad_aux
     let any_quad_opt = quv_opt.is_some() || qsz_opt.is_some() || qauv_opt.is_some() || qtint_opt.is_some() || qaux_opt.is_some()
-    if tex_fn_opt.is_none() && depth_fn_opt.is_none() && shadow_fn_opt.is_none() && screen_fn_opt.is_none() && !any_quad_opt {
+    if tex_fn_opt.is_none() && depth_fn_opt.is_none() && shadow_fn_opt.is_none() && screen_fn_opt.is_none() && aux_fn_opt.is_none() && !any_quad_opt {
         return widen_msl_hdr_clamp(msl)
     }
     let body = parts.body.clone()
@@ -1202,11 +1216,13 @@ priv fn rewrite_msl_with_builtins(msl: str, builtins: MslBuiltins) -> str {
     let has_depth = false
     let has_shadow = false
     let has_screen = false
+    let has_aux = false
     let quad_seeds: Vec<str> = []
     let tex_fn = ""
     let depth_fn = ""
     let shadow_fn = ""
     let screen_fn = ""
+    let aux_fn = ""
     if tex_fn_opt is .Some(tfn) {
         if fn_def_span(body, tfn) is .Some((_st, lp, rp, _ep)) {
             let arg_name = first_param_name(body[lp + 1u64..rp])
@@ -1243,6 +1259,15 @@ priv fn rewrite_msl_with_builtins(msl: str, builtins: MslBuiltins) -> str {
             has_screen = true
         }
     }
+    if aux_fn_opt is .Some(afn) {
+        if fn_def_span(body, afn) is .Some((_st, lp, rp, _ep)) {
+            let (s_arg, uv_arg) = two_param_names(body[lp + 1u64..rp])
+            let msl_stub = "static inline float4 $afn(int $s_arg, float2 $uv_arg) { float2 _auv = clamp($uv_arg, float2(0.0f), float2(1.0f)); if ($s_arg == 0) return _aux0_tex.sample(_aux0_samp, _auv, level(0.0f)); if ($s_arg == 1) return _aux1_tex.sample(_aux1_samp, _auv, level(0.0f)); if ($s_arg == 2) return _aux2_tex.sample(_aux2_samp, _auv, level(0.0f)); if ($s_arg == 3) return _aux3_tex.sample(_aux3_samp, _auv, level(0.0f)); return float4(1.0f); }"
+            body = replace_sample_tex_def(body, afn, msl_stub)
+            aux_fn = afn
+            has_aux = true
+        }
+    }
     if quv_opt is .Some(fn_nm) {
         body = replace_typed_fn_def(body, FnDefSpanTarget { ret_type: "float2", fn_name: fn_nm.clone() }, "static inline float2 $fn_nm() { return _q.q_uv; }")
         quad_seeds.push(fn_nm.clone())
@@ -1264,7 +1289,7 @@ priv fn rewrite_msl_with_builtins(msl: str, builtins: MslBuiltins) -> str {
         quad_seeds.push(fn_nm.clone())
     }
     let has_quad = quad_seeds.len() > 0u64
-    if !has_tex && !has_depth && !has_shadow && !has_screen && !has_quad {
+    if !has_tex && !has_depth && !has_shadow && !has_screen && !has_aux && !has_quad {
         return widen_msl_hdr_clamp(msl)
     }
 
@@ -1313,6 +1338,22 @@ priv fn rewrite_msl_with_builtins(msl: str, builtins: MslBuiltins) -> str {
             entry_extra_sig.push(", texture2d<float> _screen_tex [[texture(3)]], sampler _screen_samp [[sampler(3)]]")
             if entry_extra_call.len() > 0u64 { entry_extra_call.push(", ") }
             entry_extra_call.push("_screen_tex, _screen_samp")
+        }
+    }
+    if has_aux {
+        let defs_ax = find_sf_defs(updated_body)
+        let need_ax = collect_callers(updated_body, defs_ax, aux_fn)
+        updated_body = rewrite_msl_fn_args(
+            updated_body,
+            need_ax,
+            "texture2d<float> _aux0_tex, sampler _aux0_samp, texture2d<float> _aux1_tex, sampler _aux1_samp, texture2d<float> _aux2_tex, sampler _aux2_samp, texture2d<float> _aux3_tex, sampler _aux3_samp",
+            "_aux0_tex, _aux0_samp, _aux1_tex, _aux1_samp, _aux2_tex, _aux2_samp, _aux3_tex, _aux3_samp",
+            0u32,
+        )
+        if str_vec_contains(need_ax, parts.entry_call) {
+            entry_extra_sig.push(", texture2d<float> _aux0_tex [[texture(4)]], sampler _aux0_samp [[sampler(4)]], texture2d<float> _aux1_tex [[texture(5)]], sampler _aux1_samp [[sampler(5)]], texture2d<float> _aux2_tex [[texture(6)]], sampler _aux2_samp [[sampler(6)]], texture2d<float> _aux3_tex [[texture(7)]], sampler _aux3_samp [[sampler(7)]]")
+            if entry_extra_call.len() > 0u64 { entry_extra_call.push(", ") }
+            entry_extra_call.push("_aux0_tex, _aux0_samp, _aux1_tex, _aux1_samp, _aux2_tex, _aux2_samp, _aux3_tex, _aux3_samp")
         }
     }
     if has_quad {
@@ -1456,6 +1497,17 @@ priv fn transpile_msl_to_glsl450_with_builtins(msl: str, builtins: MslBuiltins) 
             tex_decl.push("layout(set=0, binding=5) uniform sampler2D _screen_tex;\n")
         }
     }
+    if builtins.sample_aux is .Some(afn) {
+        if fn_def_span(raw_body, afn) is .Some((_st, lp, rp, _ep)) {
+            let (s_arg, uv_arg) = two_param_names(raw_body[lp + 1u64..rp])
+            raw_body = replace_sample_tex_def(
+                raw_body,
+                afn,
+                "static float4 $afn(int $s_arg, float2 $uv_arg) { float2 _auv = clamp($uv_arg, float2(0.0f), float2(1.0f)); if ($s_arg == 0) return textureLod(_aux0_tex, _auv, 0.0f); if ($s_arg == 1) return textureLod(_aux1_tex, _auv, 0.0f); if ($s_arg == 2) return textureLod(_aux2_tex, _auv, 0.0f); if ($s_arg == 3) return textureLod(_aux3_tex, _auv, 0.0f); return float4(1.0f); }",
+            )
+            tex_decl.push("layout(set=0, binding=6) uniform sampler2D _aux0_tex;\nlayout(set=0, binding=7) uniform sampler2D _aux1_tex;\nlayout(set=0, binding=8) uniform sampler2D _aux2_tex;\nlayout(set=0, binding=9) uniform sampler2D _aux3_tex;\n")
+        }
+    }
     let has_quad = false
     if builtins.quad_uv is .Some(fn_nm) {
         raw_body = replace_typed_fn_def(raw_body, FnDefSpanTarget { ret_type: "float2", fn_name: fn_nm.clone() }, "static float2 $fn_nm() { return _q_uv; }")
@@ -1550,6 +1602,17 @@ priv fn transpile_msl_to_glsl_es300_with_builtins(msl: str, builtins: MslBuiltin
                 "static float4 $sc_fn(float2 $arg_name) { float2 _sc = clamp($arg_name, float2(0.0f), float2(1.0f)); if (u_screen_flip_y > 0.0f) { _sc.y = 1.0f - _sc.y; } return texture(_screen_tex, _sc); }",
             )
             tex_decl.push("uniform sampler2D _screen_tex;\nuniform float u_screen_flip_y;\n")
+        }
+    }
+    if builtins.sample_aux is .Some(afn) {
+        if fn_def_span(raw_body, afn) is .Some((_st, lp, rp, _ep)) {
+            let (s_arg, uv_arg) = two_param_names(raw_body[lp + 1u64..rp])
+            raw_body = replace_sample_tex_def(
+                raw_body,
+                afn,
+                "static float4 $afn(int $s_arg, float2 $uv_arg) { float2 _auv = clamp($uv_arg, float2(0.0f), float2(1.0f)); if ($s_arg == 0) return textureLod(_aux0_tex, _auv, 0.0f); if ($s_arg == 1) return textureLod(_aux1_tex, _auv, 0.0f); if ($s_arg == 2) return textureLod(_aux2_tex, _auv, 0.0f); if ($s_arg == 3) return textureLod(_aux3_tex, _auv, 0.0f); return float4(1.0f); }",
+            )
+            tex_decl.push("uniform sampler2D _aux0_tex;\nuniform sampler2D _aux1_tex;\nuniform sampler2D _aux2_tex;\nuniform sampler2D _aux3_tex;\n")
         }
     }
     let has_quad = false
@@ -1662,6 +1725,17 @@ priv fn transpile_msl_to_hlsl50_with_builtins(msl: str, builtins: MslBuiltins) -
                 "static float4 $sc_fn(float2 $arg_name) { return _screen_tex.Sample(_screen_samp, saturate($arg_name)); }",
             )
             tex_decl.push("Texture2D _screen_tex : register(t3);\nSamplerState _screen_samp : register(s3);\n")
+        }
+    }
+    if builtins.sample_aux is .Some(afn) {
+        if fn_def_span(raw_body, afn) is .Some((_st, lp, rp, _ep)) {
+            let (s_arg, uv_arg) = two_param_names(raw_body[lp + 1u64..rp])
+            raw_body = replace_sample_tex_def(
+                raw_body,
+                afn,
+                "static float4 $afn(int $s_arg, float2 $uv_arg) { float2 _auv = saturate($uv_arg); if ($s_arg == 0) return _aux0_tex.SampleLevel(_aux0_samp, _auv, 0.0f); if ($s_arg == 1) return _aux1_tex.SampleLevel(_aux1_samp, _auv, 0.0f); if ($s_arg == 2) return _aux2_tex.SampleLevel(_aux2_samp, _auv, 0.0f); if ($s_arg == 3) return _aux3_tex.SampleLevel(_aux3_samp, _auv, 0.0f); return float4(1.0f); }",
+            )
+            tex_decl.push("Texture2D _aux0_tex : register(t4);\nSamplerState _aux0_samp : register(s4);\nTexture2D _aux1_tex : register(t5);\nSamplerState _aux1_samp : register(s5);\nTexture2D _aux2_tex : register(t6);\nSamplerState _aux2_samp : register(s6);\nTexture2D _aux3_tex : register(t7);\nSamplerState _aux3_samp : register(s7);\n")
         }
     }
     let has_quad = false
