@@ -833,7 +833,7 @@ export async function mountShowcaseWeb({
   try {
     ext3 = must(944);
     cdesc = must(16 * 40); cdraw = must(32 * 1552); csrc = must(262144);
-    c2desc = must(8 * 32); c2draw = must(8 * 352); c2src = must(65536);
+    c2desc = must(8 * 32); c2draw = must(8 * 368); c2src = must(65536);
     v3t = must(lim.maxV3 * 16); tmd = must(8 * 16); tmt = must(lim.maxV3 * 16); tc = must(16);
     backend = await createM15WebRenderer({
       canvas, width, height, preferredBackend,
@@ -990,7 +990,7 @@ export async function mountLanternHollowWeb({
     state = must(stateBytes);
     input = must(NEB_INPUT_BYTES);
     c2desc = must(16 * 32);
-    c2draw = must(32 * 352);
+    c2draw = must(32 * 368);
     c2src = must(131072);
     e.lantern_web_init(42, state.p);
     backend = await createM15WebRenderer({

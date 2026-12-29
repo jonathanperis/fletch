@@ -654,6 +654,7 @@ priv struct TswVm {
     const_vals: Vec<shader.V>
     quad: TswQuadCtx
     screen_tex: fletch_core.TextureId
+    aux_tex: [fletch_core.TextureId; 4]
 }
 
 priv fn TswVm.enter(mut vm: TswVm) -> bool {
@@ -804,11 +805,27 @@ priv fn tsw_eval_builtin(
     tex: fletch_core.TextureId,
     depth_tex: fletch_core.TextureId,
     screen_tex: fletch_core.TextureId,
+    aux_tex: [fletch_core.TextureId; 4],
     shadow_map: [f32],
     shadow_w: u32,
     shadow_h: u32,
     quad: TswQuadCtx,
 ) -> shader.V {
+    if name == "sample_aux" {
+        let slot = if args.len() >= 2u64 { args[0u64].to_kind(shader.K_I).u(0u8).to_i32() } else { -1 }
+        if slot < 0 || slot >= 4 {
+            return shader.vf(4u8, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+        }
+        let aid = aux_tex[slot.to_u64()]
+        if !textures.is_valid(aid) || textures.is_depth(aid) {
+            return shader.vf(4u8, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+        }
+        let uv = args[1u64]
+        let u = tsw_clamp_f(uv.as_f(0u8), 0.0f32, 1.0f32)
+        let v = tsw_clamp_f(uv.as_f(1u8), 0.0f32, 1.0f32)
+        let c = textures.sample_rgba_f32(aid, u, v)
+        return shader.vf(4u8, c.0, c.1, c.2, c.3)
+    }
     if name == "sample_screen" {
         let uv = if args.len() > 0u64 { args[0u64] } else { shader.vf(2u8, 0.0f32, 0.0f32, 0.0f32, 0.0f32) }
         let u = tsw_clamp_f(uv.as_f(0u8), 0.0f32, 1.0f32)
@@ -1332,7 +1349,7 @@ priv fn tsw_eval_expr(
                 let _ = vm.locals.try_pop()
             }
         } else {
-            res = tsw_eval_builtin(fname, arg_vals, textures, tex, depth_tex, vm.screen_tex, shadow_map, shadow_w, shadow_h, vm.quad)
+            res = tsw_eval_builtin(fname, arg_vals, textures, tex, depth_tex, vm.screen_tex, vm.aux_tex, shadow_map, shadow_w, shadow_h, vm.quad)
         }
     }
     vm.depth -= 1u64
@@ -1503,6 +1520,7 @@ priv fn eval_textured_wgsl_impl(
     tex: fletch_core.TextureId,
     depth_tex: fletch_core.TextureId,
     screen_tex: fletch_core.TextureId,
+    aux_tex: [fletch_core.TextureId; 4],
     shadow_map: [f32],
     shadow_w: u32,
     shadow_h: u32,
@@ -1530,6 +1548,7 @@ priv fn eval_textured_wgsl_impl(
         const_vals,
         quad: TswQuadCtx.default(),
         screen_tex,
+        aux_tex,
     }
     for ci in 0..prog.consts.len() {
         let cv = tsw_eval_expr(prog, mut vm, 0u64, prog.consts[ci].expr, frame, schema, params, textures, tex, depth_tex, shadow_map, shadow_w, shadow_h)
@@ -1627,7 +1646,7 @@ pub fn eval_textured_wgsl_to_fb_depth_shadow_checked(
     mut fb: Framebuffer,
 ) -> bool {
     eval_textured_wgsl_impl(
-        prog, schema, params, textures, tex, depth_tex, fletch_core.TextureId.NONE, shadow_map, shadow_w, shadow_h,
+        prog, schema, params, textures, tex, depth_tex, fletch_core.TextureId.NONE, [fletch_core.TextureId.NONE; 4], shadow_map, shadow_w, shadow_h,
         dst, fletch_core.RectF.new(0.0f32, 0.0f32, 1.0f32, 1.0f32),
         [1.0f32, 1.0f32, 1.0f32, 1.0f32], [0.0f32, 0.0f32, 0.0f32, 0.0f32],
         time, dpr, ptr, seed, mut fb,
@@ -1652,7 +1671,35 @@ pub fn eval_textured_wgsl_to_fb_screen(
 ) -> bool {
     let empty_shadow: [f32] = []
     eval_textured_wgsl_impl(
-        prog, schema, params, textures, tex, depth_tex, screen_tex, empty_shadow, 0u32, 0u32,
+        prog, schema, params, textures, tex, depth_tex, screen_tex, [fletch_core.TextureId.NONE; 4], empty_shadow, 0u32, 0u32,
+        dst, fletch_core.RectF.new(0.0f32, 0.0f32, 1.0f32, 1.0f32),
+        [1.0f32, 1.0f32, 1.0f32, 1.0f32], [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        time, dpr, ptr, seed, mut fb,
+    )
+}
+
+/// Evaluates `prog` with explicit color, depth, screen, auxiliary (`0..3`), and shadow inputs.
+pub fn eval_textured_wgsl_to_fb_full_aux(
+    prog: TexShaderProg,
+    schema: shader.Schema,
+    params: [shader.V],
+    textures: TextureSlotMap,
+    tex: fletch_core.TextureId,
+    depth_tex: fletch_core.TextureId,
+    screen_tex: fletch_core.TextureId,
+    aux_tex: [fletch_core.TextureId; 4],
+    shadow_map: [f32],
+    shadow_w: u32,
+    shadow_h: u32,
+    dst: fletch_core.RectF,
+    time: f32,
+    dpr: f32,
+    ptr: math.Vec2,
+    seed: f32,
+    mut fb: Framebuffer,
+) -> bool {
+    eval_textured_wgsl_impl(
+        prog, schema, params, textures, tex, depth_tex, screen_tex, aux_tex, shadow_map, shadow_w, shadow_h,
         dst, fletch_core.RectF.new(0.0f32, 0.0f32, 1.0f32, 1.0f32),
         [1.0f32, 1.0f32, 1.0f32, 1.0f32], [0.0f32, 0.0f32, 0.0f32, 0.0f32],
         time, dpr, ptr, seed, mut fb,
@@ -1679,9 +1726,33 @@ pub fn eval_textured_wgsl_to_fb_full(
     mut fb: Framebuffer,
 ) -> bool {
     eval_textured_wgsl_impl(
-        prog, schema, params, textures, tex, depth_tex, screen_tex, shadow_map, shadow_w, shadow_h,
+        prog, schema, params, textures, tex, depth_tex, screen_tex, [fletch_core.TextureId.NONE; 4], shadow_map, shadow_w, shadow_h,
         dst, fletch_core.RectF.new(0.0f32, 0.0f32, 1.0f32, 1.0f32),
         [1.0f32, 1.0f32, 1.0f32, 1.0f32], [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        time, dpr, ptr, seed, mut fb,
+    )
+}
+
+/// Evaluates one instanced `ShaderQuad2D` with explicit `screen_tex` and auxiliary texture slots (`0..3`).
+pub fn eval_shader_quad_wgsl_to_fb_screen_aux(
+    prog: TexShaderProg,
+    schema: shader.Schema,
+    params: [shader.V],
+    textures: TextureSlotMap,
+    tex: fletch_core.TextureId,
+    screen_tex: fletch_core.TextureId,
+    aux_tex: [fletch_core.TextureId; 4],
+    quad: ShaderQuad2D,
+    time: f32,
+    dpr: f32,
+    ptr: math.Vec2,
+    seed: f32,
+    mut fb: Framebuffer,
+) -> bool {
+    let empty_shadow: [f32] = []
+    eval_textured_wgsl_impl(
+        prog, schema, params, textures, tex, fletch_core.TextureId.NONE, screen_tex, aux_tex, empty_shadow, 0u32, 0u32,
+        quad.pos, quad.uv, quad.color, quad.aux,
         time, dpr, ptr, seed, mut fb,
     )
 }
@@ -1703,7 +1774,7 @@ pub fn eval_shader_quad_wgsl_to_fb_screen(
 ) -> bool {
     let empty_shadow: [f32] = []
     eval_textured_wgsl_impl(
-        prog, schema, params, textures, tex, fletch_core.TextureId.NONE, screen_tex, empty_shadow, 0u32, 0u32,
+        prog, schema, params, textures, tex, fletch_core.TextureId.NONE, screen_tex, [fletch_core.TextureId.NONE; 4], empty_shadow, 0u32, 0u32,
         quad.pos, quad.uv, quad.color, quad.aux,
         time, dpr, ptr, seed, mut fb,
     )
@@ -1725,7 +1796,7 @@ pub fn eval_shader_quad_wgsl_to_fb(
 ) -> bool {
     let empty_shadow: [f32] = []
     eval_textured_wgsl_impl(
-        prog, schema, params, textures, tex, fletch_core.TextureId.NONE, fletch_core.TextureId.NONE, empty_shadow, 0u32, 0u32,
+        prog, schema, params, textures, tex, fletch_core.TextureId.NONE, fletch_core.TextureId.NONE, [fletch_core.TextureId.NONE; 4], empty_shadow, 0u32, 0u32,
         quad.pos, quad.uv, quad.color, quad.aux,
         time, dpr, ptr, seed, mut fb,
     )

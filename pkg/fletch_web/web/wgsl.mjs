@@ -1395,6 +1395,10 @@ export function createM15WebGpuLayouts(device, sizes) {
       { binding: 4, visibility: SF, texture: { sampleType: "depth" } },
       { binding: 5, visibility: SF, texture: { sampleType: "depth" } },
       { binding: 6, visibility: SF, texture: { sampleType: "float" } },
+      { binding: 7, visibility: SF, texture: { sampleType: "float" } },
+      { binding: 8, visibility: SF, texture: { sampleType: "float" } },
+      { binding: 9, visibility: SF, texture: { sampleType: "float" } },
+      { binding: 10, visibility: SF, texture: { sampleType: "float" } },
     ],
   });
   const c3dPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [bglC3dU, bglC3dTex, bglC3dSh] });

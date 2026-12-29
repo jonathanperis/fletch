@@ -93,6 +93,7 @@ For layered 2D scenes — soft volumetric lights, light-cone cutouts, heat haze,
 - **Blend modes:** `BlendMode.Screen` softens moonlight beams and bloom halos without clipping highlights; `BlendMode.Subtract` carves atmospheric shadow pools.
 - **2D stencil masking:** define arbitrary vector or sprite mask regions with `begin_stencil_mask()` / `begin_stencil_mask_ref(ref_val, clear)`, filter subsequent draws with `begin_stencil_test()` / `begin_stencil_test_ref(ref_val, invert)`, and restore default state with `end_stencil_mode()`.
 - **Screen-space refraction (`sample_screen(uv)`):** custom 2D fragment shaders calling `sample_screen(uv)` automatically trigger a prior color snapshot on active render targets. Copy between offscreen color attachments explicitly with `copy_render_texture_color(src, dst)`.
+- **Multi-texture aux bindings (`sample_aux(slot, uv)`):** bind up to 4 auxiliary 2D textures (`0..3`, `SHADER_2D_MAX_AUX_SLOTS`) with `fletch_2d.set_shader_aux_texture(slot, tex)` and reset them with `fletch_2d.clear_shader_aux_textures()` — ideal for split-res bokeh, bloom compositing, and LUT grading in a single pass. Bindings persist across draws until overwritten or cleared; unbound, stale, active-RT self-sampled, or out-of-range (`< 0` or `>= 4`) slots return opaque white `(1.0, 1.0, 1.0, 1.0)`.
 
 ```blood
 fletch_2d.begin_stencil_mask_ref(1u8, true)

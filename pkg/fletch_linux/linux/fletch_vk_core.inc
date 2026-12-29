@@ -317,6 +317,8 @@ typedef struct FletchVkDynPipe {
     uint32_t vk_c3d_gen; \
     uint32_t vk_c3d_aux_slot[8]; \
     uint32_t vk_c3d_aux_gen[8]; \
+    uint32_t vk_c2d_aux_slot[4]; \
+    uint32_t vk_c2d_aux_gen[4]; \
     uint32_t vk_c3d_depth_slot; \
     uint32_t vk_c3d_depth_gen; \
     FLETCH_VK_TYPE(Shader3DScene) vk_c3d_scene; \
@@ -5027,17 +5029,21 @@ static int vk_init_renderer(FLETCH_VK_WIN *win, VkPhysicalDevice phys, uint32_t 
     }
     win->vk_bound_shadow_view = win->vk_dummy_shadow_view;
 
-    VkDescriptorSetLayoutBinding sh_bindings[6] = {
+    VkDescriptorSetLayoutBinding sh_bindings[10] = {
         { .binding = 0u, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1u, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT },
         { .binding = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1u, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
         { .binding = 2u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1u, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
         { .binding = 3u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1u, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
         { .binding = 4u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1u, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
         { .binding = 5u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1u, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
+        { .binding = 6u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1u, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
+        { .binding = 7u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1u, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
+        { .binding = 8u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1u, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
+        { .binding = 9u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1u, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
     };
     VkDescriptorSetLayoutCreateInfo sh_dslci = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = 6u,
+        .bindingCount = 10u,
         .pBindings = sh_bindings,
     };
     if (vkCreateDescriptorSetLayout(win->vk_dev, &sh_dslci, NULL, &win->vk_sh_dsl) != VK_SUCCESS) goto fail;
@@ -8060,6 +8066,30 @@ int32_t FLETCH_VK_FN(set_custom_shader_3d)(
 #endif
 }
 
+void FLETCH_VK_FN(set_shader_aux_texture)(uint64_t handle, uint32_t slot_idx, uint32_t tex_slot, uint32_t tex_gen) {
+#if FLETCH_HAVE_VK_RENDER
+    if (handle == 0u || slot_idx >= 4u) return;
+    FLETCH_VK_WIN *win = (FLETCH_VK_WIN *)(uintptr_t)handle;
+    win->vk_c2d_aux_slot[slot_idx] = tex_slot;
+    win->vk_c2d_aux_gen[slot_idx] = tex_gen;
+#else
+    (void)handle; (void)slot_idx; (void)tex_slot; (void)tex_gen;
+#endif
+}
+
+void FLETCH_VK_FN(clear_shader_aux_textures)(uint64_t handle) {
+#if FLETCH_HAVE_VK_RENDER
+    if (handle == 0u) return;
+    FLETCH_VK_WIN *win = (FLETCH_VK_WIN *)(uintptr_t)handle;
+    for (uint32_t i = 0u; i < 4u; i++) {
+        win->vk_c2d_aux_slot[i] = 0u;
+        win->vk_c2d_aux_gen[i] = 0u;
+    }
+#else
+    (void)handle;
+#endif
+}
+
 void FLETCH_VK_FN(set_custom_shader_3d_slot)(uint64_t handle, uint32_t slot_idx, uint32_t tex_slot, uint32_t tex_gen) {
 #if FLETCH_HAVE_VK_RENDER
     if (handle == 0u) return;
@@ -8898,19 +8928,48 @@ int32_t FLETCH_VK_FN(shader_draw_quads)(
     VkDescriptorImageInfo dii = { .sampler = win->vk_shadow_sampler, .imageView = win->vk_dummy_shadow_view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     VkDescriptorImageInfo sh_ii = { .sampler = win->vk_shadow_sampler, .imageView = sh_bv, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     VkDescriptorImageInfo sc_ii = { .sampler = sc_samp, .imageView = sc_view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-    VkWriteDescriptorSet ws[6] = {
+    VkDescriptorImageInfo aux_ii[4];
+    FletchVkTexSlot *aux_slots[4] = { NULL, NULL, NULL, NULL };
+    for (uint32_t ai = 0u; ai < 4u; ai++) {
+        VkImageView av = win->vk_white.view;
+        VkSampler asp = win->vk_samplers[0];
+        uint32_t aslot = win->vk_c2d_aux_slot[ai];
+        uint32_t agen = win->vk_c2d_aux_gen[ai];
+        if (agen != 0u && aslot < win->vk_tex_len) {
+            FletchVkTexSlot *cand = &win->vk_tex[aslot];
+            if (cand->alive && cand->gen == agen && !cand->is_depth && cand->view != VK_NULL_HANDLE && cand->image != img && !vk_is_active_rt_tex(win, aslot, agen)) {
+                av = cand->view;
+                asp = vk_tex_sampler(win, cand);
+                aux_slots[ai] = cand;
+            }
+        }
+        aux_ii[ai].sampler = asp;
+        aux_ii[ai].imageView = av;
+        aux_ii[ai].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+    VkWriteDescriptorSet ws[10] = {
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sh_ds, .dstBinding = 0u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &fbi },
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sh_ds, .dstBinding = 1u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &pbi },
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sh_ds, .dstBinding = 2u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &sii },
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sh_ds, .dstBinding = 3u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &dii },
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sh_ds, .dstBinding = 4u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &sh_ii },
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sh_ds, .dstBinding = 5u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &sc_ii },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sh_ds, .dstBinding = 6u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &aux_ii[0] },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sh_ds, .dstBinding = 7u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &aux_ii[1] },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sh_ds, .dstBinding = 8u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &aux_ii[2] },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sh_ds, .dstBinding = 9u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &aux_ii[3] },
     };
-    vkUpdateDescriptorSets(win->vk_dev, 6u, ws, 0u, NULL);
+    vkUpdateDescriptorSets(win->vk_dev, 10u, ws, 0u, NULL);
 
     if (ts_slot != NULL && ts_slot->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
         vk_transition_image(cb, ts_slot->image, ts_slot->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         ts_slot->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+    for (uint32_t ai = 0u; ai < 4u; ai++) {
+        if (aux_slots[ai] != NULL && aux_slots[ai]->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            vk_transition_image(cb, aux_slots[ai]->image, aux_slots[ai]->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            aux_slots[ai]->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        }
     }
     if (!do_clear && *layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) vk_transition_image(cb, img, *layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     vk_prepare_active_rt_depth(win, cb, do_clear);
@@ -9110,19 +9169,48 @@ int32_t FLETCH_VK_FN(shader_draw_tex_depth)(
     VkDescriptorImageInfo dii = { .sampler = win->vk_shadow_sampler, .imageView = d_view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     VkDescriptorImageInfo sh_ii = { .sampler = win->vk_shadow_sampler, .imageView = sh_bv, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     VkDescriptorImageInfo sc_ii = { .sampler = sc_samp, .imageView = sc_view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-    VkWriteDescriptorSet ws[6] = {
+    VkDescriptorImageInfo aux_ii[4];
+    FletchVkTexSlot *aux_slots[4] = { NULL, NULL, NULL, NULL };
+    for (uint32_t ai = 0u; ai < 4u; ai++) {
+        VkImageView av = win->vk_white.view;
+        VkSampler asp = win->vk_samplers[0];
+        uint32_t aslot = win->vk_c2d_aux_slot[ai];
+        uint32_t agen = win->vk_c2d_aux_gen[ai];
+        if (agen != 0u && aslot < win->vk_tex_len) {
+            FletchVkTexSlot *cand = &win->vk_tex[aslot];
+            if (cand->alive && cand->gen == agen && !cand->is_depth && cand->view != VK_NULL_HANDLE && cand->image != img && !vk_is_active_rt_tex(win, aslot, agen)) {
+                av = cand->view;
+                asp = vk_tex_sampler(win, cand);
+                aux_slots[ai] = cand;
+            }
+        }
+        aux_ii[ai].sampler = asp;
+        aux_ii[ai].imageView = av;
+        aux_ii[ai].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+    VkWriteDescriptorSet ws[10] = {
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sh_ds, .dstBinding = 0u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &fbi },
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sh_ds, .dstBinding = 1u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &pbi },
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sh_ds, .dstBinding = 2u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &sii },
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sh_ds, .dstBinding = 3u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &dii },
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sh_ds, .dstBinding = 4u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &sh_ii },
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sh_ds, .dstBinding = 5u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &sc_ii },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sh_ds, .dstBinding = 6u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &aux_ii[0] },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sh_ds, .dstBinding = 7u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &aux_ii[1] },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sh_ds, .dstBinding = 8u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &aux_ii[2] },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sh_ds, .dstBinding = 9u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &aux_ii[3] },
     };
-    vkUpdateDescriptorSets(win->vk_dev, 6u, ws, 0u, NULL);
+    vkUpdateDescriptorSets(win->vk_dev, 10u, ws, 0u, NULL);
 
     if (ts_slot != NULL && ts_slot->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
         vk_transition_image(cb, ts_slot->image, ts_slot->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         ts_slot->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+    for (uint32_t ai = 0u; ai < 4u; ai++) {
+        if (aux_slots[ai] != NULL && aux_slots[ai]->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            vk_transition_image(cb, aux_slots[ai]->image, aux_slots[ai]->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            aux_slots[ai]->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        }
     }
     if (ds_slot != NULL && ds_slot->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
         vk_transition_image_ex(cb, ds_slot->image, vk_depth_barrier_aspect(win), 0u, 1u,

@@ -1762,3 +1762,59 @@ test "beta16 TiltShiftDof 16-tap IGN Vogel disk rejects sharp foreground bleed a
     assert g300.contains("0.06711") && g300.contains("0.002") && g300.contains("0.25")
 }
 
+test "beta16 sample_aux(0..3) lowers across 5 targets, rejects render_cpu, and evaluates with white fallback" {
+    let aux_src = "fn shade(uv: vec2f, px: vec2f) -> vec4f {\n  let k = px.x * 0.0;\n  let c0 = sample_aux(0, uv).r;\n  let c1 = sample_aux(1, uv).g;\n  let c2 = sample_aux(2, uv).b;\n  let c3 = sample_aux(3, uv).r;\n  let bad = sample_aux(4, uv).r * sample_aux(-1, uv).g;\n  return vec4f((c0 + c3 * 0.5) * bad + k, c1, c2, 1.0);\n}\n"
+    let plain_src = "fn shade(uv: vec2f, px: vec2f) -> vec4f {\n  return vec4f(uv, px.x * 0.0, 1.0);\n}\n"
+    let sm = ShaderSlotMap.new()
+    let sid = sm.load_wgsl("beta16_aux_2d", aux_src)?
+    let pid = sm.load_wgsl("beta16_plain_2d", plain_src)?
+    assert sm.uses_aux(sid) && !sm.uses_aux(pid)
+    let msl = sm.emit_msl_source(sid)?
+    let g450 = sm.emit_glsl450_source(sid)?
+    let g300 = sm.emit_glsl_es300_source(sid)?
+    let hlsl = sm.emit_hlsl50_source(sid)?
+    let wgsl = sm.emit_wgsl_2d_source(sid)?
+    assert msl.contains("texture2d<float> _aux0_tex [[texture(4)]]") && msl.contains("texture2d<float> _aux3_tex [[texture(7)]]")
+    assert g450.contains("layout(set=0, binding=6) uniform sampler2D _aux0_tex;") && g450.contains("layout(set=0, binding=9) uniform sampler2D _aux3_tex;")
+    assert g300.contains("uniform sampler2D _aux0_tex;") && g300.contains("uniform sampler2D _aux3_tex;")
+    assert hlsl.contains("Texture2D _aux0_tex : register(t4);") && hlsl.contains("Texture2D _aux3_tex : register(t7);")
+    assert wgsl.contains("@group(0) @binding(7) var _aux0_tex: texture_2d<f32>;") && wgsl.contains("@group(0) @binding(10) var _aux3_tex: texture_2d<f32>;")
+    assert !sm.emit_msl_source(pid)?.contains("_aux0_tex")
+    assert !sm.emit_glsl450_source(pid)?.contains("_aux0_tex")
+    assert !sm.emit_glsl_es300_source(pid)?.contains("_aux0_tex")
+    assert !sm.emit_hlsl50_source(pid)?.contains("_aux0_tex")
+    assert !sm.emit_wgsl_2d_source(pid)?.contains("_aux0_tex")
+
+    let cpu_out: Vec<u8> = Vec.filled(64u64, 0u8)
+    let rejected = try {
+        sm.render_cpu(sid, 4u32, 4u32, 0.0f32, 1.0f32, math.Vec2.ZERO, 0.0f32, mut cpu_out)?
+        false
+    } catch {
+        ShaderError.RenderFailed { .. } => true,
+        ShaderError.CompileFailed { .. } | ShaderError.InvalidShader => false,
+    }
+    assert rejected
+
+    let textures = TextureSlotMap.new()
+    let t0 = textures.insert(gen_image_color(4u32, 4u32, fletch_core.Rgba.rgb(120u8, 0u8, 0u8)))
+    let t1 = textures.insert(gen_image_color(4u32, 4u32, fletch_core.Rgba.rgb(0u8, 200u8, 0u8)))
+    let t2 = textures.insert(gen_image_color(4u32, 4u32, fletch_core.Rgba.rgb(0u8, 0u8, 240u8)))
+    let t3 = textures.insert(gen_image_color(4u32, 4u32, fletch_core.Rgba.rgb(100u8, 0u8, 0u8)))
+    let prog = parse_textured_wgsl(aux_src)?
+    let .Some((sc, vals)) = sm.schema_and_vals(sid) else { assert false; return }
+    let fb = Framebuffer.new(4u32, 4u32)
+    let dst = fletch_core.RectF.new(0.0f32, 0.0f32, 4.0f32, 4.0f32)
+    let empty_sh: [f32] = []
+    assert eval_textured_wgsl_to_fb_full_aux(prog, sc, vals, textures, fletch_core.TextureId.NONE, fletch_core.TextureId.NONE, fletch_core.TextureId.NONE, [t0, t1, t2, t3], empty_sh, 0u32, 0u32, dst, 0.0f32, 1.0f32, math.Vec2.ZERO, 0.0f32, mut fb)
+    let p = fb.get_pixel(2, 2)
+    assert p.r >= 165u8 && p.r <= 176u8
+    assert p.g >= 195u8 && p.g <= 205u8
+    assert p.b >= 235u8 && p.b <= 245u8
+
+    // Unbound slots default to white (1,1,1,1).
+    let fb_u = Framebuffer.new(4u32, 4u32)
+    assert eval_textured_wgsl_to_fb_full_aux(prog, sc, vals, textures, fletch_core.TextureId.NONE, fletch_core.TextureId.NONE, fletch_core.TextureId.NONE, [fletch_core.TextureId.NONE; 4], empty_sh, 0u32, 0u32, dst, 0.0f32, 1.0f32, math.Vec2.ZERO, 0.0f32, mut fb_u)
+    let pu = fb_u.get_pixel(2, 2)
+    assert pu.r == 255u8 && pu.g == 255u8 && pu.b == 255u8
+}
+

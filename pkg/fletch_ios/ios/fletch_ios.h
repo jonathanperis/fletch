@@ -327,6 +327,8 @@ int32_t fletch_ios_shader_draw_quads(
     const float *quads_f32,
     size_t quads_f32_len
 );
+void fletch_ios_set_shader_aux_texture(uint64_t handle, uint32_t slot_idx, uint32_t tex_slot, uint32_t tex_gen);
+void fletch_ios_clear_shader_aux_textures(uint64_t handle);
 void fletch_ios_set_scissor(uint64_t handle, int32_t enabled, int32_t x, int32_t y, int32_t w, int32_t h);
 int32_t fletch_ios_clear_active(uint64_t handle, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
 
