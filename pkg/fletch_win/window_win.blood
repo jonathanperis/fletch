@@ -9,6 +9,7 @@ pub struct WinContext {
     pub height: u32
     pub batch3d: fletch_3d.Batcher3D
     pub target_stack: Vec<fletch_core.RenderTextureId>
+    pub rt_skip_depth: u32
     pub shaders: fletch_2d.ShaderSlotMap
     pub shaders_3d: fletch_3d.Shader3DSlotMap
     pub active_shader_3d: fletch_core.Shader3DId = fletch_core.Shader3DId.NONE
@@ -57,6 +58,7 @@ priv fn build_win_context(handle: u64, offscreen: bool, width: u32, height: u32)
         height,
         batch3d: fletch_3d.Batcher3D.new(),
         target_stack: Vec.with_capacity(4u64),
+        rt_skip_depth: 0u32,
         shaders: fletch_2d.ShaderSlotMap.new(),
         shaders_3d: fletch_3d.Shader3DSlotMap.new(),
         active_shader_3d: fletch_core.Shader3DId.NONE,
@@ -108,6 +110,7 @@ pub fn WinContext.try_recover_device(mut ctx: WinContext) -> bool needs { WinSys
     ctx.d3d_active = ok
     // fletch_win_try_recover_device calls win_release_d3d_all(c, 1) once width and height are non-zero.
     ctx.target_stack.clear()
+    ctx.rt_skip_depth = 0u32
     ctx.shaders = fletch_2d.ShaderSlotMap.new()
     ctx.shaders_3d = fletch_3d.Shader3DSlotMap.new()
     ctx.active_shader_3d = fletch_core.Shader3DId.NONE
@@ -1104,21 +1107,34 @@ pub fn WinContext.is_render_texture_valid(ctx: WinContext, rt: fletch_core.Rende
 
 /// Flushes pending draws and pushes `rt` onto the active render-target stack.
 pub fn WinContext.begin_texture_mode(mut ctx: WinContext, rt: fletch_core.RenderTextureId) needs { WinSys } {
-    if ctx.handle == 0u64 || ctx.frame_failed { return }
-    if !is_d3d_live(ctx) {
+    if ctx.handle == 0u64 { return }
+    if ctx.frame_failed || !is_d3d_live(ctx) {
         if ctx.d3d_active { ctx.frame_failed = true }
+        ctx.rt_skip_depth = ctx.rt_skip_depth + 1u32
         return
     }
-    if rt.is_none() || ctx.target_stack.len() >= 4u64 { return }
+    if rt.is_none() || ctx.target_stack.len() >= 4u64 {
+        ctx.rt_skip_depth = ctx.rt_skip_depth + 1u32
+        return
+    }
     ctx.flush()
-    if ctx.frame_failed { return }
+    if ctx.frame_failed {
+        ctx.rt_skip_depth = ctx.rt_skip_depth + 1u32
+        return
+    }
     if WinSys.rt_begin(ctx.handle, rt.id, rt.gen) != 0 {
         ctx.target_stack.push(rt)
+    } else {
+        ctx.rt_skip_depth = ctx.rt_skip_depth + 1u32
     }
 }
 
 /// Flushes pending draws and pops the top render target back to the previous surface.
 pub fn WinContext.end_texture_mode(mut ctx: WinContext) needs { WinSys } {
+    if ctx.rt_skip_depth > 0u32 {
+        ctx.rt_skip_depth = ctx.rt_skip_depth - 1u32
+        return
+    }
     if ctx.handle == 0u64 || ctx.target_stack.len() == 0u64 { return }
     if ctx.frame_failed {
         if ctx.handle != 0u64 { WinSys.clear_2d(ctx.handle) }
@@ -1384,6 +1400,7 @@ pub fn WinContext.snapshot_image(mut ctx: WinContext) -> image.Image needs { Win
             }
             let _ = ctx.target_stack.try_pop()
         }
+        ctx.rt_skip_depth = 0u32
         let n = ctx.width.to_u64() * ctx.height.to_u64() * 4u64
         return image.Image { w: ctx.width, h: ctx.height, pixels: Vec.filled(n, 0u8) }
     }
@@ -1402,6 +1419,7 @@ pub fn WinContext.snapshot_image(mut ctx: WinContext) -> image.Image needs { Win
         }
         let _ = ctx.target_stack.try_pop()
     }
+    ctx.rt_skip_depth = 0u32
     let n = ctx.width.to_u64() * ctx.height.to_u64() * 4u64
     let pixels: Vec<u8> = Vec.filled(n, 0u8)
     if ctx.d3d_active && !ctx.frame_failed {
@@ -1666,6 +1684,7 @@ priv fn WinContext.present_frame_impl(mut ctx: WinContext) needs { WinSys } {
             if ctx.handle != 0u64 { WinSys.rt_pop_discard(ctx.handle) }
             let _ = ctx.target_stack.try_pop()
         }
+        ctx.rt_skip_depth = 0u32
         return
     }
     ctx.flush()
@@ -1679,6 +1698,7 @@ priv fn WinContext.present_frame_impl(mut ctx: WinContext) needs { WinSys } {
         }
         let _ = ctx.target_stack.try_pop()
     }
+    ctx.rt_skip_depth = 0u32
     if ctx.frame_failed {
         if ctx.handle != 0u64 { WinSys.clear_2d(ctx.handle) }
         ctx.batch3d.clear()
@@ -2009,6 +2029,7 @@ pub layer fletch_win.Window(title: str, width: u32, height: u32): fletch_2d.Draw
                 if ctx.handle != 0u64 { WinSys.rt_pop_discard(ctx.handle) }
                 let _ = ctx.target_stack.try_pop()
             }
+            ctx.rt_skip_depth = 0u32
             ctx.frame_failed = WinSys.begin_frame(ctx.handle, ctx.clear_color.r, ctx.clear_color.g, ctx.clear_color.b, ctx.clear_color.a) == 0
         }
     }

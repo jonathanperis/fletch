@@ -1456,6 +1456,7 @@ typedef struct FletchWinAudio {
     volatile LONG device_changed;
     volatile LONG had_live;
     volatile LONG pull_started;
+    volatile LONG ref_count;
     uint64_t pull_ctx;
     HANDLE worker;
     HANDLE pull_worker;
@@ -2508,8 +2509,8 @@ static int win_is_active_rt_tex(const FletchWinCtx *c, uint32_t slot, uint32_t g
 }
 
 static void win_unbind_ps_srvs(FletchWinCtx *c) {
-    ID3D11ShaderResourceView *nulls[13] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
-    ID3D11DeviceContext_PSSetShaderResources(c->ic, 0u, 13u, nulls);
+    ID3D11ShaderResourceView *nulls[16] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
+    ID3D11DeviceContext_PSSetShaderResources(c->ic, 0u, 16u, nulls);
 }
 
 static void win_unbind_vs_srvs(FletchWinCtx *c) {
@@ -3218,8 +3219,7 @@ int32_t fletch_win_tex_gen_mipmaps(uint64_t handle, uint32_t slot, uint32_t gen)
         return 0;
     }
     ID3D11DeviceContext_GenerateMips(c->ic, new_srv);
-    ID3D11ShaderResourceView *null_srv = NULL;
-    ID3D11DeviceContext_PSSetShaderResources(c->ic, 0u, 1u, &null_srv);
+    win_unbind_ps_srvs(c);
     if (s->srv != NULL) ID3D11ShaderResourceView_Release(s->srv);
     ID3D11Texture2D_Release(s->tex);
     s->tex = new_tex;
@@ -3263,12 +3263,12 @@ static int32_t win_tex_destroy_internal(uint64_t handle, uint32_t slot, uint32_t
     if (!s->alive || s->gen != gen || (!allow_rt_owned && s->rt_owned)) return 0;
     if (c->d3d_ready && c->ic != NULL) {
         (void)fletch_win_flush_2d(handle);
-        ID3D11ShaderResourceView *null_srv = NULL;
-        ID3D11DeviceContext_PSSetShaderResources(c->ic, 0u, 1u, &null_srv);
+        ID3D11ShaderResourceView *null_srvs[16];
+        memset(null_srvs, 0, sizeof(null_srvs));
+        ID3D11DeviceContext_PSSetShaderResources(c->ic, 0u, 16u, null_srvs);
         if (c->env_map_slot == slot && c->env_map_gen == gen) {
             c->env_map_slot = 0u;
             c->env_map_gen = 0u;
-            ID3D11DeviceContext_PSSetShaderResources(c->ic, 6u, 1u, &null_srv);
         }
     } else if (c->env_map_slot == slot && c->env_map_gen == gen) {
         c->env_map_slot = 0u;
@@ -3756,7 +3756,7 @@ static void win_sync_cursor_visibility(FletchWinCtx *c) {
 }
 
 void fletch_win_set_cursor_visible(uint64_t handle, int32_t visible) {
-    if (handle == 0u) { ShowCursor(visible ? TRUE : FALSE); return; }
+    if (handle == 0u) return;
     FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
     c->cursor_user_hidden = visible ? 0 : 1;
     win_sync_cursor_visibility(c);
@@ -3996,8 +3996,9 @@ int32_t fletch_win_clear_active(uint64_t handle, uint8_t r, uint8_t g, uint8_t b
     uint32_t aw = 0u, ah = 0u;
     win_active_target(c, &rtv, &dsv, &aw, &ah);
     if (rtv == NULL) return 0;
-    ID3D11ShaderResourceView *null_srvs[2] = { NULL, NULL };
-    ID3D11DeviceContext_PSSetShaderResources(c->ic, 0u, 2u, null_srvs);
+    ID3D11ShaderResourceView *null_srvs[16];
+    memset(null_srvs, 0, sizeof(null_srvs));
+    ID3D11DeviceContext_PSSetShaderResources(c->ic, 0u, 16u, null_srvs);
     float rgba[4] = { (float)r / 255.0f, (float)g / 255.0f, (float)b / 255.0f, (float)a / 255.0f };
     ID3D11DeviceContext_ClearRenderTargetView(c->ic, rtv, rgba);
     if (dsv != NULL) ID3D11DeviceContext_ClearDepthStencilView(c->ic, dsv, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0u);
@@ -4061,8 +4062,32 @@ static int win_upload_dyn_buf(FletchWinCtx *c, ID3D11Buffer *buf, const void *sr
 static int win_bytes_contains(const uint8_t *hay, size_t hay_len, const char *needle) {
     size_t nlen = strlen(needle);
     if (hay == NULL || nlen == 0u || hay_len < nlen) return 0;
-    for (size_t i = 0u; i + nlen <= hay_len; i++) {
+    size_t i = 0u;
+    while (i + nlen <= hay_len) {
+        if (hay[i] == '/' && i + 1u < hay_len) {
+            if (hay[i + 1u] == '/') {
+                i += 2u;
+                while (i < hay_len && hay[i] != '\n') i++;
+                continue;
+            }
+            if (hay[i + 1u] == '*') {
+                i += 2u;
+                while (i + 1u < hay_len && !(hay[i] == '*' && hay[i + 1u] == '/')) i++;
+                i = (i + 1u < hay_len) ? i + 2u : hay_len;
+                continue;
+            }
+        }
+        if (hay[i] == '"') {
+            i++;
+            while (i < hay_len) {
+                uint8_t q = hay[i++];
+                if (q == '\\' && i < hay_len) { i++; continue; }
+                if (q == '"') break;
+            }
+            continue;
+        }
         if (hay[i] == (uint8_t)needle[0] && memcmp(hay + i, needle, nlen) == 0) return 1;
+        i++;
     }
     return 0;
 }
@@ -4936,8 +4961,9 @@ int32_t fletch_win_shadow_begin(
     if (!c->d3d_ready) return 0;
     uint32_t sz = map_size < 32u ? 32u : (map_size > 2048u ? 2048u : map_size);
     (void)fletch_win_flush_2d(handle);
-    ID3D11ShaderResourceView *null_srvs[2] = { NULL, NULL };
-    ID3D11DeviceContext_PSSetShaderResources(c->ic, 0u, 2u, null_srvs);
+    ID3D11ShaderResourceView *null_srvs[16];
+    memset(null_srvs, 0, sizeof(null_srvs));
+    ID3D11DeviceContext_PSSetShaderResources(c->ic, 0u, 16u, null_srvs);
     if (c->shadow_tex == NULL || c->shadow_w != sz || c->shadow_h != sz) {
         if (c->shadow_srv != NULL) { ID3D11ShaderResourceView_Release(c->shadow_srv); c->shadow_srv = NULL; }
         if (c->shadow_dsv != NULL) { ID3D11DepthStencilView_Release(c->shadow_dsv); c->shadow_dsv = NULL; }
@@ -5004,8 +5030,7 @@ void fletch_win_shadow_clear(uint64_t handle) {
     c->env_dirty = 1;
     c->ext_dirty = 1;
     if (c->d3d_ready && c->shadow_dsv != NULL) {
-        ID3D11ShaderResourceView *null_srvs[2] = { NULL, NULL };
-        ID3D11DeviceContext_PSSetShaderResources(c->ic, 0u, 2u, null_srvs);
+        win_unbind_ps_srvs(c);
         ID3D11DeviceContext_ClearDepthStencilView(c->ic, c->shadow_dsv, D3D11_CLEAR_DEPTH, 1.0f, 0u);
     }
 }
@@ -5036,8 +5061,9 @@ int32_t fletch_win_begin_shadow_cascade_3d(
     uint32_t sz = map_size < 32u ? 32u : (map_size > 2048u ? 2048u : map_size);
     uint32_t aw = sz * 2u;
     (void)fletch_win_flush_2d(handle);
-    ID3D11ShaderResourceView *null_srvs[2] = { NULL, NULL };
-    ID3D11DeviceContext_PSSetShaderResources(c->ic, 0u, 2u, null_srvs);
+    ID3D11ShaderResourceView *null_srvs[16];
+    memset(null_srvs, 0, sizeof(null_srvs));
+    ID3D11DeviceContext_PSSetShaderResources(c->ic, 0u, 16u, null_srvs);
     int need_clear = (cascade == 0u) ? 1 : 0;
     if (c->shadow_tex == NULL || c->shadow_w != aw || c->shadow_h != sz) {
         if (c->shadow_srv != NULL) { ID3D11ShaderResourceView_Release(c->shadow_srv); c->shadow_srv = NULL; }
@@ -6519,6 +6545,17 @@ static int win_audio_open_client(
     return 0;
 }
 
+static void win_audio_release_ref(FletchWinAudio *a) {
+    if (a == NULL) return;
+    if (InterlockedDecrement(&a->ref_count) == 0) {
+        if (a->init_ev != NULL) { CloseHandle(a->init_ev); a->init_ev = NULL; }
+        if (a->reopen_ev != NULL) { CloseHandle(a->reopen_ev); a->reopen_ev = NULL; }
+        if (a->stop_ev != NULL) { CloseHandle(a->stop_ev); a->stop_ev = NULL; }
+        fletch_spsc_destroy(&a->spsc);
+        fletch_aligned64_free(a);
+    }
+}
+
 static DWORD WINAPI fletch_win_audio_worker(LPVOID arg) {
     FletchWinAudio *a = (FletchWinAudio *)arg;
     HRESULT co_hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -6534,9 +6571,12 @@ static DWORD WINAPI fletch_win_audio_worker(LPVOID arg) {
     int use_event = 0;
     int started = 0;
 
-    if (SUCCEEDED(CoCreateInstance(&kFletchClsidMMDeviceEnumerator, NULL, CLSCTX_ALL, &kFletchIidIMMDeviceEnumerator, (void **)&en)) && en != NULL) {
-        started = win_audio_open_client(a, en, buf_ev, &mm_dev, &client, &render, &bf, &use_event);
-        if (started) {
+    if (InterlockedCompareExchange(&a->stop_req, 0, 0) == 0 &&
+        SUCCEEDED(CoCreateInstance(&kFletchClsidMMDeviceEnumerator, NULL, CLSCTX_ALL, &kFletchIidIMMDeviceEnumerator, (void **)&en)) && en != NULL) {
+        if (InterlockedCompareExchange(&a->stop_req, 0, 0) == 0) {
+            started = win_audio_open_client(a, en, buf_ev, &mm_dev, &client, &render, &bf, &use_event);
+        }
+        if (started && InterlockedCompareExchange(&a->stop_req, 0, 0) == 0) {
             InterlockedExchange(&a->had_live, 1);
             InterlockedExchange(&a->audio_live, 1);
             notif = (FletchWinNotifClient *)calloc(1u, sizeof(FletchWinNotifClient));
@@ -6641,6 +6681,7 @@ static DWORD WINAPI fletch_win_audio_worker(LPVOID arg) {
     if (en != NULL) IMMDeviceEnumerator_Release(en);
     if (buf_ev != NULL) CloseHandle(buf_ev);
     if (co_init) CoUninitialize();
+    win_audio_release_ref(a);
     return 0u;
 }
 
@@ -6650,8 +6691,9 @@ uint64_t fletch_win_audio_create(uint32_t sample_rate, int32_t headless_null) {
     if (a == NULL) return 0u;
     a->sample_rate = sr;
     a->headless = headless_null;
-    uint32_t usable_cap = headless_null ? sr : 1024u;
-    a->target_fill = (usable_cap < 1024u) ? (usable_cap / 2u) : 512u;
+    a->ref_count = 1;
+    uint32_t usable_cap = headless_null ? sr : 4096u;
+    a->target_fill = (usable_cap < 1024u) ? (usable_cap / 2u) : 1024u;
     if (a->target_fill < 128u) a->target_fill = usable_cap;
     if (!fletch_spsc_init(&a->spsc, usable_cap)) { fletch_aligned64_free(a); return 0u; }
     a->stop_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -6659,23 +6701,26 @@ uint64_t fletch_win_audio_create(uint32_t sample_rate, int32_t headless_null) {
         a->init_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
         a->reopen_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
         if (a->init_ev != NULL && a->stop_ev != NULL && a->reopen_ev != NULL) {
+            InterlockedIncrement(&a->ref_count);
             a->worker = CreateThread(NULL, 0u, fletch_win_audio_worker, a, 0u, NULL);
             if (a->worker != NULL) {
-                WaitForSingleObject(a->init_ev, INFINITE);
-                if (InterlockedCompareExchange(&a->audio_live, 0, 0) == 0) {
+                DWORD wr = WaitForSingleObject(a->init_ev, 5000u);
+                if (wr != WAIT_OBJECT_0 || InterlockedCompareExchange(&a->audio_live, 0, 0) == 0) {
                     InterlockedExchange(&a->stop_req, 1);
                     SetEvent(a->stop_ev);
-                    WaitForSingleObject(a->worker, INFINITE);
+                    DWORD join_wr = (wr == WAIT_TIMEOUT)
+                        ? WaitForSingleObject(a->worker, 500u)
+                        : WaitForSingleObject(a->worker, INFINITE);
                     CloseHandle(a->worker);
                     a->worker = NULL;
-                    CloseHandle(a->init_ev); a->init_ev = NULL;
-                    CloseHandle(a->reopen_ev); a->reopen_ev = NULL;
+                    if (join_wr != WAIT_OBJECT_0) {
+                        win_audio_release_ref(a);
+                        return 0u;
+                    }
                 }
+            } else {
+                InterlockedDecrement(&a->ref_count);
             }
-        }
-        if (a->worker == NULL) {
-            if (a->init_ev != NULL) { CloseHandle(a->init_ev); a->init_ev = NULL; }
-            if (a->reopen_ev != NULL) { CloseHandle(a->reopen_ev); a->reopen_ev = NULL; }
         }
     }
     return (uint64_t)(uintptr_t)a;
@@ -6717,11 +6762,7 @@ void fletch_win_audio_destroy(uint64_t handle) {
         CloseHandle(a->worker);
         a->worker = NULL;
     }
-    if (a->init_ev != NULL) { CloseHandle(a->init_ev); a->init_ev = NULL; }
-    if (a->reopen_ev != NULL) { CloseHandle(a->reopen_ev); a->reopen_ev = NULL; }
-    if (a->stop_ev != NULL) { CloseHandle(a->stop_ev); a->stop_ev = NULL; }
-    fletch_spsc_destroy(&a->spsc);
-    fletch_aligned64_free(a);
+    win_audio_release_ref(a);
 }
 
 uint32_t fletch_win_audio_push(uint64_t handle, const float *pcm, size_t sample_count) {

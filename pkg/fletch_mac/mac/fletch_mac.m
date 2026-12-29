@@ -243,10 +243,18 @@ static void fletch_mac_stop_haptic_player(id __strong *slot);
 }
 
 - (void)pushDroppedFile:(const char *)utf8Path {
-    if (utf8Path == NULL || utf8Path[0] == '\0' || dropCount >= 32u) {
+    if (utf8Path == NULL || utf8Path[0] == '\0') {
         return;
     }
-    size_t n = strnlen(utf8Path, 1023u);
+    if (dropCount >= 32u) {
+        fprintf(stderr, "fletch_mac: dropped file queue full (32); skipping\n");
+        return;
+    }
+    size_t n = strnlen(utf8Path, 1024u);
+    if (n >= 1024u) {
+        fprintf(stderr, "fletch_mac: dropped file path exceeds 1023 bytes; skipping\n");
+        return;
+    }
     memcpy(dropPaths[dropTail], utf8Path, n);
     dropPaths[dropTail][n] = '\0';
     dropTail = (dropTail + 1u) % 32u;
@@ -292,6 +300,14 @@ static void fletch_mac_stop_haptic_player(id __strong *slot);
     [self syncDrawableMetricsAndEmitResize];
 }
 
+- (void)windowDidBecomeKey:(NSNotification *)notification {
+    (void)notification;
+    if (cursorUserHidden && !cursorHidden) {
+        [NSCursor hide];
+        cursorHidden = YES;
+    }
+}
+
 - (void)windowDidResignKey:(NSNotification *)notification {
     (void)notification;
     for (uint32_t i = 0u; i < 82u; i++) {
@@ -333,7 +349,6 @@ static void fletch_mac_stop_haptic_player(id __strong *slot);
         CGAssociateMouseAndMouseCursorPosition(true);
         cursorLocked = NO;
     }
-    cursorUserHidden = NO;
     if (cursorHidden) {
         [NSCursor unhide];
         cursorHidden = NO;
@@ -1586,8 +1601,8 @@ uint64_t fletch_mac_audio_create(uint32_t sample_rate, int32_t headless_null) {
     atomic_init(&ac->pull_started, 0);
     ac->sample_rate = sr;
     ac->headless = headless_null;
-    uint32_t usable_cap = headless_null ? sr : 1024u;
-    ac->target_fill = (usable_cap < 1024u) ? (usable_cap / 2u) : 512u;
+    uint32_t usable_cap = headless_null ? sr : 4096u;
+    ac->target_fill = (usable_cap < 1024u) ? (usable_cap / 2u) : 1024u;
     if (ac->target_fill < 128u) ac->target_fill = usable_cap;
     if (!fletch_spsc_init(&ac->spsc, usable_cap)) {
         fletch_aligned64_free(ac);
