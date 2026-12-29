@@ -28,6 +28,11 @@ To keep Fletch small, maintainable, and fast across platforms, the following are
 - Adding new physics shapes, joints, or soft-body features before optimizing and simplifying the existing split-world stack.
 - Vendor-specific or external C runtime dependencies inside the 10 pure packages.
 
+## Structural Decisions & Constraints
+
+- **Physics scope freeze & pure-Blood trade-off:** Fletch intentionally retains its pure-Blood (`caps: []`, zero-import Wasm32) split-world `CollisionWorld`/`PhysicsWorld` stack rather than wrapping Box2D or Jolt in C++. Active rigid-body pile throughput trails mature C/C++ solvers (see `docs/BENCHMARKS.md` and `benchmarks/README.md`), so new physics shapes, joints, and soft-body features are frozen in favor of modular splits, reproducible benchmarking, and solver polish.
+- **Blood `0.0.22` pre-alpha toolchain & mobile manifests:** `toolchain: "0.0.22"` carries no pre-`1.0` backwards-compatibility guarantee and currently lacks standalone `ios:`/`android:` FFI manifest targets; `fletch_ios` and `fletch_android` maintain strict C23/Obj-C++ shims, NDK/iOS staticlib checks, and host stub coverage so manifest wiring can land directly when upstream Blood adds mobile FFI keys. Maintenance currently rests on a single primary author; keep shims small, documented, and verified by CI (`--asan`, `--prove`, pixel parity) to minimize contributor onboarding cost.
+
 ## Support Tiers
 
 - **Tier 1 (fully tested in CI):** Headless Software, macOS arm64 (Metal), Linux x64 (Vulkan/Lavapipe), Windows x64 (D3D11/WARP), and Web (Wasm32 WebGPU/WebGL2/Canvas2D).

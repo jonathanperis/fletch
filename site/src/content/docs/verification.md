@@ -17,7 +17,7 @@ Fletch ships first-class tools to verify gameplay correctness, memory safety, ze
 
 ## Static Bounds-Check Proofs (`--prove`)
 
-Blood's `blood profile <fn> --prove` pass statically verifies array/slice indexing inside a function (run standalone, never mixed with other flags). Fletch enforces **`92` hot-loop kernels at `0 checked`** on Linux, macOS, and Windows CI using the canonical list in `ci/prove_kernels.txt`:
+Blood's `blood profile <fn> --prove` pass statically verifies array/slice indexing inside a function (run standalone, never mixed with other flags). Fletch enforces **`92` platform-independent hot-loop kernels at `0 checked`** on Linux CI using the canonical list in `ci/prove_kernels.txt`:
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
@@ -60,6 +60,16 @@ Fletch is close to C/C++ libraries on BVH raycasts (`1.19–1.58×`), CPU image 
 - **Metal 2D BunnyMark (Apple M1 `--release`, 3-slot warmed):** `50k` bunnies in `2.20 ms` (`454 fps`), `100k` in `4.05 ms` (`247 fps`), `250k` (`1M` verts/frame) in `9.93 ms` (`100 fps`). *(Compared directionally against Raylib `v6.2` macOS OpenGL `16.86 ms` — different graphics API, unpinned build flags.)*
 - **Retained 3D `GpuMeshId` (Apple M1 Metal `--release`):** `256k` static + `51.2k` shadow = `307.2k` tris/frame in `1.18 ms` (`850 fps`, `1.16×` vs streaming).
 - **Shared Web JS Host Payload:** Initial WebGPU host (`bridge.mjs` + `wgsl.mjs` + `audio_worklet.js`) is `226,647 B` raw / `51,326 B` gz (`425,206 B` / `90,153 B` gz incl. lazy `webgl2.mjs` + `demos.mjs`). All 5 Wasm32 demos instantiate with `0` imports.
+
+## CI Hardware-Runner Boundaries
+
+GitHub Actions executes every required check automatically, with explicit boundaries between software emulation and physical hardware:
+
+- **Linux Vulkan (`ubuntu-24.04`):** Runs on Mesa Lavapipe (software Vulkan) with Xvfb and headless Weston for X11/Wayland swapchain tests — no physical GPU.
+- **Windows D3D11 (`windows-2022`):** Runs on Microsoft WARP (software D3D11 rasterizer) plus MSVC `/W3 /WX` — no physical GPU.
+- **Browser WebGPU / WebGL2 (`verify_browser.mjs --ci-software`):** Runs Chromium SwiftShader software WebGL2/WebGPU in CI. Release gates additionally run read-only Apple Silicon hardware Metal Chrome CDP verification.
+- **macOS (`macos-15` arm64):** Runs live Metal GPU checks and builds `fletch_ios` device/simulator staticlibs.
+- **iOS & Android (Tier 2 Experimental):** Verified by compile, link, staticlib/NDK symbol export, and host stub checks only; no Simulator or Emulator runtime CI runs yet.
 
 ## Reproduce Locally
 
