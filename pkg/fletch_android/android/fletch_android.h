@@ -433,6 +433,7 @@ uint32_t fletch_android_vulkan_devices(uint64_t handle);
 struct ANativeWindow;
 struct AInputEvent;
 int32_t fletch_android_bind_window(uint64_t handle, struct ANativeWindow *nw);
+void fletch_android_unbind_window(uint64_t handle);
 int32_t fletch_android_handle_input_event(uint64_t handle, const struct AInputEvent *ev);
 #endif
 
