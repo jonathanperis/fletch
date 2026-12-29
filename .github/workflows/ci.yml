@@ -23,8 +23,8 @@ jobs:
 
       - name: Install Linux desktop, audio, and LLVM/LLD toolchains
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
+          bash scripts/retry.sh 4 5 sudo apt-get update
+          bash scripts/retry.sh 4 5 sudo apt-get install -y \
             libwayland-dev libx11-dev libxkbcommon-dev \
             libvulkan-dev libshaderc-dev mesa-vulkan-drivers \
             libpulse-dev libasound2-dev \
@@ -45,7 +45,7 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/check_ci_invariants.sh
-          blood pkg fetch
+          bash scripts/retry.sh 4 5 blood pkg fetch
           blood check
           blood lint pkg/ examples/
           blood test --skip-tag display
@@ -148,7 +148,7 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/check_ci_invariants.sh
-          blood pkg fetch
+          bash scripts/retry.sh 4 5 blood pkg fetch
           blood check
           blood lint pkg/ examples/
           blood test
@@ -214,35 +214,7 @@ jobs:
 
       - name: Install Blood 0.0.22
         shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $dst = "$HOME\.blood\toolchains\v0.0.22"
-          $binDir = Join-Path $dst "bin"
-          $bloodExe = Join-Path $binDir "blood.exe"
-          if (-not (Test-Path $bloodExe)) {
-            $url = "https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-windows-x86_64.zip"
-            $expected = "52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff"
-            $zip = "$env:TEMP\blood.zip"
-            for ($attempt = 1; $attempt -le 3; $attempt++) {
-              try {
-                Invoke-WebRequest -Uri $url -OutFile $zip -TimeoutSec 120
-                break
-              } catch {
-                if ($attempt -eq 3) { throw }
-                Start-Sleep -Seconds (2 * $attempt)
-              }
-            }
-            $actual = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLower()
-            if ($actual -ne $expected) {
-              throw "SHA256 mismatch: expected $expected, got $actual"
-            }
-            New-Item -ItemType Directory -Force -Path $dst | Out-Null
-            Expand-Archive -Path $zip -DestinationPath $dst -Force
-            Remove-Item -Force $zip
-          }
-          if (-not (Test-Path $bloodExe)) { throw "bin\blood.exe not found in archive" }
-          Add-Content -Path $env:GITHUB_PATH -Value $binDir
-          & $bloodExe --version
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/install_blood.ps1
 
       - name: Check shared shim mirrors and CI invariants
         shell: bash
@@ -253,8 +225,15 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
-          blood pkg fetch
-          if ($LASTEXITCODE -ne 0) { throw "blood pkg fetch failed ($LASTEXITCODE)" }
+          $fetched = $false
+          for ($attempt = 1; $attempt -le 4; $attempt++) {
+            try {
+              blood pkg fetch
+              if ($LASTEXITCODE -eq 0) { $fetched = $true; break }
+            } catch { }
+            if ($attempt -lt 4) { Start-Sleep -Seconds (5 * $attempt) }
+          }
+          if (-not $fetched) { throw "blood pkg fetch failed after 4 attempts ($LASTEXITCODE)" }
           cl /nologo /W3 /WX /std:c17 /c /I pkg\fletch_win\win pkg\fletch_win\win\fletch_win.c "/Fo:$env:TEMP\fletch_win_check.obj"
           if ($LASTEXITCODE -ne 0) { throw "MSVC /W3 /WX check failed ($LASTEXITCODE)" }
           Remove-Item -Force -ErrorAction SilentlyContinue "$env:TEMP\fletch_win_check.obj"

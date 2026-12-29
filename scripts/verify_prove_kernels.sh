@@ -34,9 +34,13 @@ for fn in "${kernels[@]}"; do
   out="$(blood profile "$fn" --prove)"
   echo "=== $fn ==="
   echo "$out"
+  echo "$out" | grep -Eq '(^|[^0-9])[1-9][0-9]* proved([^0-9]|$)' || {
+    echo "::error::No proved checks reported in $fn"
+    exit 1
+  }
   echo "$out" | grep -Eq '(^|[^0-9])0 checked([^0-9]|$)' || {
     echo "::error::Proof regression in $fn"
     exit 1
   }
 done
-echo "ok: ${count}/${count} kernels proved with 0 checked"
+echo "ok: ${count}/${count} kernels proved (>= 1 proved, 0 checked)"
