@@ -116,10 +116,11 @@ void main() { o_col = vec4(1.0); }`;
 const GLSL_M15_VS_3D_BODY = `
 uniform vec4 u_data[25];
 uniform vec4 u_env[9];
-uniform vec4 u_ext[59];
+uniform vec4 u_ext[60];
 uniform float u_flip_y;
 bool extIsActive() {
   return u_ext[0].x > 0.5 || u_ext[0].y > 0.0 || u_ext[0].w > 0.0
+    || (u_ext[59].x + u_ext[59].y + u_ext[59].z) > 0.0
     || u_ext[2].w > 0.5 || u_ext[10].x > 0.5
     || u_ext[9].x > 0.5 || u_ext[9].z > 0.0;
 }
@@ -311,7 +312,7 @@ in vec3 v_base_rgb;
 in float v_alpha;
 uniform vec4 u_data[25];
 uniform vec4 u_env[9];
-uniform vec4 u_ext[59];
+uniform vec4 u_ext[60];
 uniform sampler2D u_tex;
 uniform sampler2D u_shadow_tex;
 uniform sampler2D u_normal_tex;
@@ -368,6 +369,7 @@ vec3 evalLightFs(vec3 wpos, vec3 nn, vec3 vdir, vec3 baseRgb, float diffFactor, 
 }
 bool extIsActiveFs() {
   return u_ext[0].x > 0.5 || u_ext[0].y > 0.0 || u_ext[0].w > 0.0
+    || (u_ext[59].x + u_ext[59].y + u_ext[59].z) > 0.0
     || u_ext[2].w > 0.5 || u_ext[10].x > 0.5
     || u_ext[9].x > 0.5 || u_ext[9].z > 0.0;
 }
@@ -438,6 +440,15 @@ vec3 evalGgxLightFs(vec3 wpos, vec3 nn, vec3 vdir, vec3 baseRgb, float metal, fl
       float cf = (0.04 + 0.96 * sch) * clamp(u_ext[0].y, 0.0, 1.0);
       float cs = (ggxNdf(ndh, ca2) * smithGgx(ndv, ndl, ck) / denom) * cf * ndl;
       spec = spec * (1.0 - cf * 0.5) + vec3(cs);
+    }
+    vec3 shCol = u_ext[59].xyz;
+    if (shCol.x + shCol.y + shCol.z > 0.0) {
+      float sr = clamp(u_ext[59].w, 0.05, 1.0);
+      float invR = 1.0 / (sr * sr);
+      float sin2h = max(1.0 - ndh * ndh, 0.0078125);
+      float dCh = (2.0 + invR) * pow(sin2h, invR * 0.5) * 0.15915494;
+      float vSh = 1.0 / max(4.0 * (ndl + ndv - ndl * ndv), 1e-4);
+      spec += shCol * (dCh * vSh * ndl);
     }
   }
   vec3 sss = vec3(0.0);
@@ -540,7 +551,7 @@ void main() {
   }
   int pbrFlags = int(u_data[4].w + 0.5);
   bool extOn = extIsActiveFs();
-  bool ggxOn = u_ext[0].x > 0.5 || u_ext[0].y > 0.0 || u_ext[0].w > 0.0;
+  bool ggxOn = u_ext[0].x > 0.5 || u_ext[0].y > 0.0 || u_ext[0].w > 0.0 || (u_ext[59].x + u_ext[59].y + u_ext[59].z) > 0.0;
   bool hdrOn = (u_data[24].w > 0.5);
   bool linCol = ggxOn || hdrOn;
   if (pbrFlags != 0 || extOn) {
@@ -637,7 +648,9 @@ void main() {
         vec3 fIbl = f0 + (max(vec3(sm), f0) - f0) * schV;
         vec3 kdIbl = (vec3(1.0) - fIbl) * (1.0 - effMetal);
         float ccIbl = (u_ext[0].y > 0.0) ? (u_ext[0].y * (1.0 - clamp(u_ext[0].z, 0.04, 1.0)) * (0.04 + 0.96 * schV) * 0.5) : 0.0;
-        litPbr += (baseRgb * kdIbl * hemi * 0.5 * ao + envS * (fIbl * (0.15 + 0.85 * sm * sm) + vec3(ccIbl)) * ao) * u_env[6].w;
+        vec3 shC = u_ext[59].xyz;
+        vec3 shIbl = ((shC.x + shC.y + shC.z) > 0.0) ? (shC * ((0.15 + 0.85 * schV) * (0.35 + 0.65 * clamp(u_ext[59].w, 0.05, 1.0)) * 0.35)) : vec3(0.0);
+        litPbr += ((baseRgb * kdIbl * 0.5 + shIbl) * hemi * ao + envS * (fIbl * (0.15 + 0.85 * sm * sm) + vec3(ccIbl)) * ao) * u_env[6].w;
       } else {
         float ccBoost = (u_ext[0].y > 0.0) ? (u_ext[0].y * (1.0 - u_ext[0].z) * 0.5) : 0.0;
         float sw = (0.25 + 0.75 * effMetal) * sm + ccBoost;
@@ -1626,8 +1639,8 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
     shadowIsCsm = isCsm;
   };
   ensureShadow(1, false);
-  const ext3dF32 = new Float32Array(236);
-  let ext3dPalF32 = new Float32Array(236 * 8);
+  const ext3dF32 = new Float32Array(240);
+  let ext3dPalF32 = new Float32Array(240 * 8);
   let ext3dPalViews = [];
   let ext3dPalCount = 0;
   let ext3dDrawIdx = null;
@@ -1706,9 +1719,9 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
   const setExt3DPalette = (bytes, count, idxU32) => {
     const n = count | 0;
     if (!bytes || n <= 0 || bytes.byteLength < n * M15_EXT3D_BYTES) { setExt3D(null); return; }
-    if (ext3dPalF32.length < n * 236) { ext3dPalF32 = new Float32Array(n * 236); ext3dPalViews = []; }
+    if (ext3dPalF32.length < n * 240) { ext3dPalF32 = new Float32Array(n * 240); ext3dPalViews = []; }
     new Uint8Array(ext3dPalF32.buffer, 0, n * M15_EXT3D_BYTES).set(new Uint8Array(bytes.buffer, bytes.byteOffset, n * M15_EXT3D_BYTES));
-    ext3dF32.set(ext3dPalF32.subarray(0, 236), 0);
+    ext3dF32.set(ext3dPalF32.subarray(0, 240), 0);
     ext3dPalCount = n;
     ext3dDrawIdx = idxU32 || null;
     hasExt3dPending = true;
@@ -1717,7 +1730,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
     if (ext3dPalCount <= 0) return ext3dF32;
     const idx = ei < ext3dPalCount ? ei : 0;
     let v = ext3dPalViews[idx];
-    if (!v) { v = ext3dPalF32.subarray(idx * 236, (idx + 1) * 236); ext3dPalViews[idx] = v; }
+    if (!v) { v = ext3dPalF32.subarray(idx * 240, (idx + 1) * 240); ext3dPalViews[idx] = v; }
     return v;
   };
 

@@ -804,7 +804,7 @@ async function runM57DioramaCase(label, backendName, outName) {
     if (typeof e.__wasm_call_ctors === "function") e.__wasm_call_ctors();
     const s = allocM15Scratch(e);
     const must = (n) => ({ p: e.blood_alloc(n, 16) >>> 0, n });
-    const ext3 = must(944);
+    const ext3 = must(960);
     const cdesc = must(8 * 40);
     const cdraw = must(8 * 1552);
     const csrc = must(131072);
@@ -912,7 +912,7 @@ async function runM85Case(label, backendName, outName) {
     if (typeof e.__wasm_call_ctors === "function") e.__wasm_call_ctors();
     const s = allocM15Scratch(e);
     const must = (n) => ({ p: e.blood_alloc(n, 16) >>> 0, n });
-    const ext3 = must(944);
+    const ext3 = must(960);
     const cdesc = must(8 * 40), cdraw = must(8 * 1552), csrc = must(131072);
     const c2desc = must(8 * 32), c2draw = must(8 * 368), c2src = must(65536);
     const v3t = must(4096 * 16), tmd = must(8 * 16), tmt = must(4096 * 16), tc = must(4 * 4);
@@ -1032,7 +1032,7 @@ async function runSkinCase(label, backendName, outName) {
     if (typeof e.__wasm_call_ctors === "function") e.__wasm_call_ctors();
     const s = allocM15Scratch(e);
     const must = (n) => ({ p: e.blood_alloc(n, 16) >>> 0, n });
-    const ext3 = must(944);
+    const ext3 = must(960);
     const cdesc = must(8 * 40), cdraw = must(16 * 1552), csrc = must(131072);
     const md = must(8 * 32), mv = must(4096 * 36), mi = must(12288 * 4), mc = must(4 * 4);
     const v3t = must(4096 * 16), tmd = must(8 * 16), tmt = must(4096 * 16), tc = must(4 * 4);
@@ -1213,7 +1213,7 @@ async function runExt3dPaletteCase(label, backendName, fileName) {
     if (typeof e.__wasm_call_ctors === "function") e.__wasm_call_ctors();
     const s = allocM15Scratch(e);
     const must = (n) => ({ p: e.blood_alloc(n, 16) >>> 0, n });
-    const pal = must(8 * 944), idx = must(16 * 4), cnt = must(4);
+    const pal = must(8 * 960), idx = must(16 * 4), cnt = must(4);
     const renderer = await createM15WebRenderer({ canvas, width: 320, height: 240, preferredBackend: "${backendName}" });
     const ok = e.fletch_web_ext3d_palette_frame(
       320, 240,
@@ -1226,7 +1226,7 @@ async function runExt3dPaletteCase(label, backendName, fileName) {
     const pcnt = new Uint32Array(e.memory.buffer, cnt.p, 1)[0];
     const eh = new Uint32Array(e.memory.buffer, s.ehdr.p, 16);
     const idxU32 = new Uint32Array(e.memory.buffer, idx.p, eh[1]).slice();
-    const palBytes = new Uint8Array(e.memory.buffer, pal.p, pcnt * 944).slice();
+    const palBytes = new Uint8Array(e.memory.buffer, pal.p, pcnt * 960).slice();
     renderer.setExt3DPalette(palBytes, pcnt, idxU32);
     const out = renderer.renderPrepared(e, s);
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
