@@ -2869,10 +2869,25 @@ test "PR70 shader3d rejects non-int index and bool math args, and short-circuits
     let out = sm.eval_fragment_ex_full_tang_env(sid, math.Vec3.ZERO, math.Vec3.Y, math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32), math.Vec2.ZERO, (1.0f32, 1.0f32, 1.0f32, 1.0f32), sc, fletch_core.TextureId.NONE, tmap, 1.0f32, math.Vec2.ZERO, Skybox3D.default(), false, fletch_core.TextureId.NONE, Fog3D.off(), Material3DExt.default(), ExtraLights3D.empty(), math.Vec4.ZERO, math.Vec4.ZERO, dd)
     assert out.0 > 0.9f32 && out.1 > 0.9f32
 
-    // PR72: CPU interpreter bitwise ops and matrix scalar/add ops.
-    let bm_src = "fn shade_3d(wp: vec3f, wn: vec3f, uv: vec2f, col: vec4f) -> vec4f {\n  let b_and = (3 & 6) == 2;\n  let b_shl = (1 << 3) == 8;\n  let b_shr = ((1u << 31) >> 1) == (1u << 30);\n  let m0 = mat3x3f(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0));\n  let m1 = m0 * 2.0 + m0;\n  return vec4f(select(0.0, 1.0, b_and && b_shl && b_shr), m1[0].x * 0.25, 0.0, 1.0);\n}\n"
+    // PR72/PR73: CPU interpreter bitwise ops, strided mat3x3f scalar/add ops, mixed u32/literal promotion, and strict shift checks.
+    let bm_src = "fn shade_3d(wp: vec3f, wn: vec3f, uv: vec2f, col: vec4f) -> vec4f {\n  let b_and = (3 & 6) == 2;\n  let b_shl = (1 << 3) == 8;\n  let b_shr = ((1u << 31) >> 1) == (1u << 30);\n  let b_mix = ((1 & 3u) == 1u) && (((1u << 31) / 2) == (1u << 30)) && !((1u << 31) < 1);\n  let m0 = mat3x3f(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0));\n  let m1 = m0 * 2.0 + m0;\n  return vec4f(select(0.0, 1.0, b_and && b_shl && b_shr && b_mix), m1[0].x * 0.25, m1[2].z * 0.25, 1.0);\n}\n"
     let bmid = sm.load_wgsl("pr72_bit_mat", bm_src)?
     let bm_out = sm.eval_fragment_ex_full_tang_env(bmid, math.Vec3.ZERO, math.Vec3.Y, math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32), math.Vec2.ZERO, (1.0f32, 1.0f32, 1.0f32, 1.0f32), sc, fletch_core.TextureId.NONE, tmap, 1.0f32, math.Vec2.ZERO, Skybox3D.default(), false, fletch_core.TextureId.NONE, Fog3D.off(), Material3DExt.default(), ExtraLights3D.empty(), math.Vec4.ZERO, math.Vec4.ZERO, dd)
-    assert bm_out.0 > 0.9f32 && std.f32.abs(bm_out.1 - 0.75f32) < 0.01f32
+    assert bm_out.0 > 0.9f32 && std.f32.abs(bm_out.1 - 0.75f32) < 0.01f32 && std.f32.abs(bm_out.2 - 0.75f32) < 0.01f32
+    let .Some(bm_g3) = sm.emit_glsl300(bmid) else { assert false; return }
+    assert bm_g3.2.contains("1u << 31u") && bm_g3.2.contains("1u & 3u") && bm_g3.2.contains("/ 2u")
+    let bad_shifts: [str; 2] = [
+        "fn shade_3d(wp: vec3f, wn: vec3f, uv: vec2f, col: vec4f) -> vec4f { let s: i32 = 1i; let x = 1u << s; return vec4f(f32(x)); }",
+        "fn shade_3d(wp: vec3f, wn: vec3f, uv: vec2f, col: vec4f) -> vec4f { let x = 1i << vec2u(1u, 2u); return vec4f(f32(x.x)); }",
+    ]
+    for i in 0..2u64 {
+        let rejected = try {
+            let _ = sm.load_wgsl("pr73_bad_shift_${i}", bad_shifts[i])?
+            false
+        } catch {
+            fletch_2d.ShaderError.CompileFailed { .. } | fletch_2d.ShaderError.InvalidShader | fletch_2d.ShaderError.RenderFailed { .. } => true,
+        }
+        assert rejected
+    }
 }
 
