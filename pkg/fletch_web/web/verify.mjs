@@ -1204,6 +1204,153 @@ if (lanternPath) {
     } finally {
       if (prevDoc) Object.defineProperty(globalThis, "document", prevDoc); else delete globalThis.document;
     }
+
+    // B17P1: rebindCanvas moves canvas listeners to replacement canvas and disposes cleanly.
+    const mkCanvas = () => {
+      const evs = new Map();
+      return {
+        evs,
+        getBoundingClientRect: () => ({ left: 10, top: 20 }),
+        addEventListener(t, fn) { if (!evs.has(t)) evs.set(t, new Set()); evs.get(t).add(fn); },
+        removeEventListener(t, fn) { evs.get(t)?.delete(fn); },
+        fire(t, ev) { for (const fn of evs.get(t) || []) fn(ev); },
+      };
+    };
+    const cA = mkCanvas(), cB = mkCanvas();
+    const rc = attachWebInputListeners(cA, null);
+    assert.equal(cA.evs.get("mousemove")?.size, 1);
+    rc.rebindCanvas(cB);
+    assert.equal(cA.evs.get("mousemove")?.size, 0, "old canvas must have mousemove detached");
+    assert.equal(cB.evs.get("mousemove")?.size, 1, "new canvas must receive mousemove");
+    cA.fire("mousemove", { clientX: 50, clientY: 60, buttons: 0 });
+    cB.fire("mousemove", { clientX: 30, clientY: 45, buttons: 1 });
+    assert.equal(rc.state.mouseX, 20);
+    assert.equal(rc.state.mouseY, 25);
+    assert.equal(rc.state.mouseButtons, 1);
+    rc.dispose();
+    assert.equal(cB.evs.get("mousemove")?.size, 0, "dispose must detach rebound canvas");
+
+    // B17P1: WebGL2 compileGlProgram cleanup, init failure listener cleanup, bad custom shader isolation, HDR fallback non-thrash, and truncated compressed mips.
+    {
+      const glStats = { shadersCreated: 0, shadersDeleted: 0, progsCreated: 0, progsDeleted: 0, fbosCreated: 0, maxLevel: -1, minFilter: -1, failCompile: false, failLink: false, failHdrFbo: false, texDeleted: 0 };
+      const mkGl = () => ({
+        VERTEX_SHADER: 1, FRAGMENT_SHADER: 2, COMPILE_STATUS: 3, LINK_STATUS: 4, INVALID_INDEX: 0xffffffff,
+        TEXTURE_2D: 10, TEXTURE_MIN_FILTER: 11, TEXTURE_MAX_LEVEL: 12, TEXTURE_MAG_FILTER: 13, TEXTURE_WRAP_S: 14, TEXTURE_WRAP_T: 15,
+        LINEAR: 16, LINEAR_MIPMAP_LINEAR: 17, CLAMP_TO_EDGE: 18, RGBA: 19, RGBA8: 20, UNSIGNED_BYTE: 21, FRAMEBUFFER: 22,
+        COLOR_ATTACHMENT0: 23, DEPTH_ATTACHMENT: 24, STENCIL_ATTACHMENT: 25, RENDERBUFFER: 26, STENCIL_INDEX8: 27,
+        FRAMEBUFFER_COMPLETE: 28, FRAMEBUFFER_INCOMPLETE_ATTACHMENT: 29, ARRAY_BUFFER: 30, ELEMENT_ARRAY_BUFFER: 31,
+        DYNAMIC_DRAW: 32, STATIC_DRAW: 33, FLOAT: 34, UNSIGNED_SHORT: 35, UNSIGNED_INT: 36, DEPTH_COMPONENT24: 37,
+        TEXTURE_WRAP_R: 38, DEPTH_COMPONENT: 39, COLOR_BUFFER_BIT: 40, DEPTH_BUFFER_BIT: 41, STENCIL_BUFFER_BIT: 42,
+        UNIFORM_BUFFER: 43, UNIFORM_BUFFER_OFFSET_ALIGNMENT: 44, MAX_TEXTURE_IMAGE_UNITS: 45, TEXTURE0: 46,
+        RGBA16F: 47, HALF_FLOAT: 48, NEAREST: 49, SRGB8_ALPHA8: 50,
+        getExtension: () => ({}),
+        getParameter: (p) => (p === 44 ? 256 : p === 45 ? 16 : 0),
+        isContextLost: () => false,
+        createShader: () => ({ _id: ++glStats.shadersCreated }),
+        shaderSource: (sh, src) => { sh._src = src; },
+        compileShader: (sh) => { sh._bad = glStats.failCompile || (sh._src && sh._src.includes("BAD_SHADER")); },
+        getShaderParameter: (sh) => !sh._bad,
+        getShaderInfoLog: () => "mock compile fail",
+        deleteShader: () => { glStats.shadersDeleted += 1; },
+        createProgram: () => ({ _id: ++glStats.progsCreated, _sh: [] }),
+        attachShader: (p, sh) => { p._sh.push(sh); },
+        linkProgram: (p) => { p._bad = glStats.failLink; },
+        getProgramParameter: (p) => !p._bad,
+        getProgramInfoLog: () => "mock link fail",
+        deleteProgram: () => { glStats.progsDeleted += 1; },
+        getUniformBlockIndex: () => 0xffffffff,
+        uniformBlockBinding: () => {},
+        getUniformLocation: () => ({}),
+        createBuffer: () => ({}), bindBuffer: () => {}, bufferData: () => {}, bufferSubData: () => {}, deleteBuffer: () => {},
+        createVertexArray: () => ({}), bindVertexArray: () => {}, enableVertexAttribArray: () => {}, vertexAttribPointer: () => {}, vertexAttribDivisor: () => {}, deleteVertexArray: () => {},
+        createTexture: () => ({}), bindTexture: () => {}, texImage2D: () => {}, texSubImage2D: () => {}, compressedTexImage2D: () => {}, generateMipmap: () => {},
+        texParameteri: (t, p, v) => { if (p === 12) glStats.maxLevel = v; if (p === 11) glStats.minFilter = v; },
+        deleteTexture: () => { glStats.texDeleted += 1; },
+        createSampler: () => ({}), samplerParameteri: () => {}, bindSampler: () => {}, deleteSampler: () => {},
+        createFramebuffer: () => ({ _id: ++glStats.fbosCreated }),
+        bindFramebuffer: () => {}, deleteFramebuffer: () => {},
+        framebufferTexture2D: () => {},
+        createRenderbuffer: () => ({}), bindRenderbuffer: () => {}, renderbufferStorage: () => {}, framebufferRenderbuffer: () => {}, deleteRenderbuffer: () => {},
+        checkFramebufferStatus: () => (glStats.failHdrFbo ? 29 : 28),
+        viewport: () => {}, scissor: () => {}, enable: () => {}, disable: () => {}, colorMask: () => {}, depthMask: () => {},
+        clearColor: () => {}, clearDepth: () => {}, clear: () => {}, useProgram: () => {}, activeTexture: () => {},
+        uniform1i: () => {}, uniform1f: () => {}, uniform4f: () => {}, uniform4fv: () => {}, uniformMatrix4fv: () => {},
+        blendFunc: () => {}, blendFuncSeparate: () => {}, blendEquation: () => {}, cullFace: () => {}, frontFace: () => {}, depthFunc: () => {},
+        stencilFunc: () => {}, stencilOp: () => {}, stencilMask: () => {}, pixelStorei: () => {}, drawArrays: () => {}, drawElements: () => {}, drawElementsInstanced: () => {},
+        drawBuffers: () => {}, readBuffer: () => {}, samplerParameterf: () => {}, bindBufferBase: () => {}, blitFramebuffer: () => {},
+      });
+      const mockShared = {
+        M15_BONES_BYTES: 4096, M15_C2D_DRAW_BYTES: 368, M15_C3D_DRAW_BYTES: 1552,
+        M15_C3D_HEADER_BYTES: 48, M15_C3D_SCENE_BYTES: 480, M15_DEFAULT_LIMITS: {},
+        M15_EXT3D_BYTES: 960, M15_MAX_I2: 64, M15_MAX_I3: 64, M15_MAX_INST: 16, M15_MAX_PFX: 8,
+        M15_MAX_RTD: 8, M15_MAX_V2: 64, M15_MAX_V3: 64, UNIFORMS_3D_BYTES: 400,
+        callM15Scene: () => 0, clampScissor: (x, y, w, h) => ({ x, y, w, h }),
+        hashRgbaWords: (b, o, l) => [l >>> 0, (o + (b[o] || 0)) >>> 0],
+        inRange: () => true, makeIdentitySkinPalette: () => new Float32Array(16),
+        makeMemViews: () => () => ({}), packSkinVertBytes: () => new Uint8Array(0),
+        readM15D2Ex: () => [], readM15D3Ex: () => [], readM15ExtHdr: () => ({}),
+        readM15PostFx: () => [], readM15RtDescs: () => [], readSceneHdr: () => ({}),
+        spliceGlslSkinned: (s) => s, unpackClear: () => [0, 0, 0, 1], validTexDims: () => true,
+      };
+      // Init failure leaks zero listeners and deletes already-created shaders/programs.
+      const failCanvas = mkCanvas();
+      glStats.failCompile = true;
+      failCanvas.getContext = () => mkGl();
+      let initThrew = false;
+      try { gl2Mod.createM15WebGl2Backend(failCanvas, 64, 64, {}, mockShared); } catch { initThrew = true; }
+      assert.equal(initThrew, true, "init must throw when built-in shader compilation fails");
+      assert.equal(failCanvas.evs.get("webglcontextlost")?.size || 0, 0, "failed init must not leak webglcontextlost listener");
+      assert.equal(glStats.shadersCreated, glStats.shadersDeleted, "failed init must delete compiled shaders");
+      glStats.failCompile = false;
+
+      // Link failure deletes program and shaders.
+      const linkCanvas = mkCanvas();
+      glStats.failLink = true;
+      linkCanvas.getContext = () => mkGl();
+      let linkThrew = false;
+      try { gl2Mod.createM15WebGl2Backend(linkCanvas, 64, 64, {}, mockShared); } catch { linkThrew = true; }
+      assert.equal(linkThrew, true);
+      assert.equal(glStats.progsCreated, glStats.progsDeleted, "link failure must delete program");
+      glStats.failLink = false;
+
+      // Bad custom shader is isolated so siblings still compile; truncated compressed mip clamps TEXTURE_MAX_LEVEL.
+      const okCanvas = mkCanvas();
+      const glOk = mkGl();
+      okCanvas.getContext = () => glOk;
+      const glB = gl2Mod.createM15WebGl2Backend(okCanvas, 64, 64, {}, mockShared);
+      const bad2d = new TextEncoder().encode("BAD_SHADER");
+      const good2d = new TextEncoder().encode("void main() {}");
+      const srcBuf = new Uint8Array(bad2d.length + good2d.length);
+      srcBuf.set(bad2d, 0); srcBuf.set(good2d, bad2d.length);
+      const prevWarn = console.warn;
+      console.warn = () => {};
+      try {
+        glB.syncShaders2D([
+          { slot: 1, gen: 1, flags: 0, glslOff: 0, glslLen: bad2d.length },
+          { slot: 2, gen: 1, flags: 0, glslOff: bad2d.length, glslLen: good2d.length },
+        ], srcBuf, new Uint8Array(0));
+        assert.equal(glStats.progsCreated - glStats.progsDeleted, 10, "sibling good 2D shader must compile (9 builtin + 1 custom)");
+        // 4x4 RGBA8 claiming 3 mips (64+16+4=84B), payload only 80B -> validMips=2 -> MAX_LEVEL=1, minFilter=LINEAR_MIPMAP_LINEAR.
+        const texBytes = new Uint8Array(80);
+        glB.syncCompressedTextures([{ slot: 7, width: 4, height: 4, fmt: 0, mipCount: 3, byteOffset: 0, byteLen: 80, pad: 0 }], texBytes);
+        assert.equal(glStats.maxLevel, 1, "truncated mip chain must clamp TEXTURE_MAX_LEVEL");
+        assert.equal(glStats.minFilter, 17, "2 valid mips should keep LINEAR_MIPMAP_LINEAR");
+        // Payload too short even for mip 0 -> validMips=0 deletes stale cached slot 7.
+        const delBefore = glStats.texDeleted;
+        glB.syncCompressedTextures([{ slot: 7, width: 4, height: 4, fmt: 0, mipCount: 1, byteOffset: 0, byteLen: 8, pad: 0 }], texBytes);
+        assert.ok(glStats.texDeleted > delBefore, "validMips===0 must delete stale cached texture");
+      } finally {
+        console.warn = prevWarn;
+        glB.dispose();
+      }
+      assert.equal(okCanvas.evs.get("webglcontextlost")?.size || 0, 0, "dispose must remove contextlost listener");
+    }
+
+    // Verify webgl2.mjs HDR RT fallback compares wantHdr instead of resolved hdr.
+    const gl2Src = fs.readFileSync(new URL("./webgl2.mjs", import.meta.url), "utf8");
+    assert.ok(gl2Src.includes("cached.wantHdr !== wantHdr") && gl2Src.includes("hdr: actualHdr, wantHdr"), "webgl2.mjs must cache wantHdr to prevent HDR fallback FBO thrashing");
+    assert.ok(bridgeSrc.includes("mipLevelCount: validMips"), "bridge.mjs must pass validMips to createTexture");
+    assert.ok(bridgeSrc.includes("rebindCanvas(ev.canvas)"), "bridge.mjs mountWeb must rebind input listeners on fallback canvas replacement");
   } finally {
     if (prevLoc) Object.defineProperty(globalThis, "location", prevLoc); else delete globalThis.location;
     if (prevHist) Object.defineProperty(globalThis, "history", prevHist); else delete globalThis.history;
