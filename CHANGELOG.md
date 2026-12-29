@@ -2,6 +2,21 @@
 
 All notable changes to **Fletch** are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases use Semantic Versioning.
 
+## [0.1.0-beta.17] - 2026-12-29
+
+### Fixed
+- **Physics & collision (2D/3D):** Hardened finite/epsilon guards, broadphase/narrowphase overflow handling, symmetric bullet-vs-bullet CCD rollback with contact/event pair purging, clamped `TileGrid2D` overlap/sweep coordinates, near anti-parallel `solve_mover_planes` push-out caps, pre-checked `PhysicsSnapshot3D.to_bytes` wire limits, ghost-edge and sleep-island determinism, and rigid-body/character-mover edge cases across `fletch_physics2d` and `fletch_physics3d`.
+- **Native GPU & platform backends:**
+  - **Vulkan (`c_shared/fletch_vk_core.inc`, Linux/Android):** Tightened device-lost recovery, slab/descriptor error paths, image/buffer bounds checks, swapchain recreation, and render-target synchronization.
+  - **Metal (`c_shared/fletch_metal_core.inc`, macOS/iOS):** Fixed active stencil-clear preservation in empty clears, drawable/readback synchronization, and command-buffer lifecycle guards.
+  - **Windows (`pkg/fletch_win`):** Released partial D3D11/DXGI interfaces before WARP fallback retry, cleared stale handles and IBL state cleanly on `try_recover_device`, and strengthened handle/input safety.
+- **Web & 3D rendering:**
+  - Fixed CPU non-PBR vertex-lit rough equirectangular environment lookups in `fletch_3d` (`sample_equirect_rough_f32` for hemisphere and roughness-attenuated environment sampling).
+  - Fixed `webgl2.mjs` HDR render-target fallback FBO thrashing, rebound canvas input listeners across WebGPU device loss in `bridge.mjs`, clamped `TEXTURE_MAX_LEVEL`/`mipLevelCount` for truncated compressed payloads, eliminated `compileGlProgram` shader and init listener leaks, and isolated failing custom shaders so sibling shaders continue syncing.
+- **Documentation & CI integrity:**
+  - Updated universal GPU ABI documentation and exact per-backend binding tables (`SkyboxUniforms` `128 B`, `Ext3DUniforms` `960 B`, `Shader3DSceneUniforms` `480 B`), pinned `/api/` GitHub source links to the exact built commit/ref, and synchronized `site.webmanifest` and package LOC metrics (`92` proved kernels).
+  - Enforced `[1-9][0-9]* proved` in `scripts/verify_prove_kernels.sh`, replaced vacuous prove entries in `ci/prove_kernels.txt` with real hot-loop kernels, added retry wrappers around CI package fetches (`scripts/retry.sh`), and factored Windows Blood installation into `scripts/install_blood.ps1`.
+
 ## [0.1.0-beta.16] - 2026-12-29
 
 ### Added
