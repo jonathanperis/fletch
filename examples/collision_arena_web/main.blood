@@ -759,7 +759,7 @@ priv fn save_cloth_state(mut s: WebArenaState, c: view fletch_physics3d.Cloth3D)
     s.cloth_init = 1u32
 }
 
-priv fn init_cloth_state(mut s: WebArenaState) {
+priv fn init_cloth_state(mut s: WebArenaState) -> fletch_physics3d.Cloth3D {
     let cloth = fletch_physics3d.Cloth3D.grid(
         7u32,
         5u32,
@@ -773,6 +773,7 @@ priv fn init_cloth_state(mut s: WebArenaState) {
     )
     cloth.pin_top_row()
     save_cloth_state(mut s, cloth)
+    cloth
 }
 
 priv fn build_ragdoll_world(s: view WebArenaState, fresh_init: bool) -> (fletch_physics3d.PhysicsWorld3D, fletch_physics3d.CollisionWorld3D, fletch_physics3d.Ragdoll3D, fletch_physics3d.Body3DId, fletch_physics3d.Joint3DId) {
@@ -846,22 +847,21 @@ priv fn step_active_scenario(mut s: WebArenaState, fire_pressed: bool, dt: f32, 
     let sc = s.scenario % 4u32
 
     if sc == 0u32 {
-        let (pw, cw, ids) = build_tower_world(mut s, false)
-        if fire_pressed || s.bullet_timer >= 4.2f32 {
-            // Re-stack cleanly on auto-cycle; re-fire bullet in-place on manual Space fire
-            if s.bullet_timer >= 4.2f32 && !fire_pressed {
-                let (npw, ncw, nids) = build_tower_world(mut s, true)
-                for i in 0..22u64 { store_body(mut s, i, npw, nids[i]) }
-                s.body_count = 22u32
-                s.sleep_count = 21u32
-                s.step_count = s.step_count + 1u32
-                live_contacts.clear()
-                return ArenaFrameScene {
-                    pw: move npw, cw: move ncw, ids: move nids,
-                    ramp_m: empty_mesh_3d(), oct_m: empty_mesh_3d(), prism_m: empty_mesh_3d(), wedge_m: empty_mesh_3d(),
-                    cloth: .None,
-                }
+        if s.bullet_timer >= 4.2f32 && !fire_pressed {
+            let (npw, ncw, nids) = build_tower_world(mut s, true)
+            for i in 0..22u64 { store_body(mut s, i, npw, nids[i]) }
+            s.body_count = 22u32
+            s.sleep_count = 21u32
+            s.step_count = s.step_count + 1u32
+            live_contacts.clear()
+            return ArenaFrameScene {
+                pw: move npw, cw: move ncw, ids: move nids,
+                ramp_m: empty_mesh_3d(), oct_m: empty_mesh_3d(), prism_m: empty_mesh_3d(), wedge_m: empty_mesh_3d(),
+                cloth: .None,
             }
+        }
+        let (pw, cw, ids) = build_tower_world(mut s, false)
+        if fire_pressed {
             let bid = ids[21u64]
             let z_off = std.f32.sin(s.shot_count.to_f32() * 1.9f32) * 0.36f32
             pw.set_position(bid, math.Vec3.new(-2.25f32, 1.48f32, z_off))
@@ -991,10 +991,11 @@ priv fn step_active_scenario(mut s: WebArenaState, fire_pressed: bool, dt: f32, 
         }
     } else {
         let (pw, cw, rag, ball_id, _pj) = build_ragdoll_world(s, false)
-        if s.cloth_init == 0u32 {
+        let cloth = if s.cloth_init == 0u32 {
             init_cloth_state(mut s)
+        } else {
+            load_cloth_readonly(s)
         }
-        let cloth = load_cloth_readonly(s)
         if fire_pressed {
             pw.set_position(ball_id, math.Vec3.new(-2.5f32, 2.4f32, 0.0f32))
             pw.set_velocity(ball_id, math.Vec3.new(5.6f32, 0.0f32, 0.2f32))
@@ -2183,35 +2184,61 @@ pub fn arena_web_init(seed: u32, mut out_state: WebArenaState) {
     out_state = s
 }
 
-priv fn switch_scenario(mut s: WebArenaState, next_sc: u32) {
+priv fn switch_scenario(mut s: WebArenaState, next_sc: u32) -> ArenaFrameScene {
     let sc = next_sc % 4u32
     s.scenario = sc
     s.step_count = 0u32
     s.bullet_timer = 0.0f32
+    s.contact_count = 0u32
     if sc == 0u32 {
-        let (pw, _cw, ids) = build_tower_world(mut s, true)
+        let (pw, cw, ids) = build_tower_world(mut s, true)
         for i in 0..22u64 { store_body(mut s, i, pw, ids[i]) }
         s.body_count = 22u32
         s.sleep_count = 21u32
+        ArenaFrameScene {
+            pw: move pw, cw: move cw, ids: move ids,
+            ramp_m: empty_mesh_3d(), oct_m: empty_mesh_3d(), prism_m: empty_mesh_3d(), wedge_m: empty_mesh_3d(),
+            cloth: .None,
+        }
     } else if sc == 1u32 {
-        let (pw, _cw, ids, _rm) = build_ramp_world(mut s, true)
+        let (pw, cw, ids, rm) = build_ramp_world(mut s, true)
         for i in 0..8u64 { store_body(mut s, i, pw, ids[i]) }
         s.body_count = 9u32
         s.sleep_count = 0u32
+        ArenaFrameScene {
+            pw: move pw, cw: move cw, ids: move ids,
+            ramp_m: move rm, oct_m: empty_mesh_3d(), prism_m: empty_mesh_3d(), wedge_m: empty_mesh_3d(),
+            cloth: .None,
+        }
     } else if sc == 2u32 {
-        let (pw, _cw, ids, _om, _pm, _wm) = build_hull_avalanche_world(s, true)
+        let (pw, cw, ids, om, pm, wm) = build_hull_avalanche_world(s, true)
         for i in 0..14u64 { store_body(mut s, i, pw, ids[i]) }
         s.body_count = 14u32
         s.sleep_count = 0u32
+        ArenaFrameScene {
+            pw: move pw, cw: move cw, ids: move ids,
+            ramp_m: empty_mesh_3d(), oct_m: move om, prism_m: move pm, wedge_m: move wm,
+            cloth: .None,
+        }
     } else {
-        let (pw, _cw, rag, ball_id, _pj) = build_ragdoll_world(s, true)
-        for i in 0..rag.limb_count() { store_body(mut s, i, pw, rag.limb_id(i)) }
+        let (pw, cw, rag, ball_id, _pj) = build_ragdoll_world(s, true)
+        let flat: Vec<fletch_physics3d.Body3DId> = Vec.with_capacity(11u64)
+        for i in 0..rag.limb_count() {
+            let lid = rag.limb_id(i)
+            store_body(mut s, i, pw, lid)
+            flat.push(lid)
+        }
         store_body(mut s, 10u64, pw, ball_id)
-        init_cloth_state(mut s)
+        flat.push(ball_id)
+        let cloth = init_cloth_state(mut s)
         s.body_count = 11u32
         s.sleep_count = 0u32
+        ArenaFrameScene {
+            pw: move pw, cw: move cw, ids: move flat,
+            ramp_m: empty_mesh_3d(), oct_m: empty_mesh_3d(), prism_m: empty_mesh_3d(), wedge_m: empty_mesh_3d(),
+            cloth: .Some(move cloth),
+        }
     }
-    s.contact_count = 0u32
 }
 
 /// Key bits (`input.key_pressed_mask`):
@@ -2251,12 +2278,13 @@ pub fn arena_web_frame(
 ) -> u32 {
     if w == 0u32 || h == 0u32 { return 0u32 }
     let kp = input.key_pressed_mask
-    if (kp & 1u32) != 0u32 { switch_scenario(mut state, 0u32) }
-    else if (kp & 2u32) != 0u32 { switch_scenario(mut state, 1u32) }
-    else if (kp & 4u32) != 0u32 { switch_scenario(mut state, 2u32) }
-    else if (kp & 8u32) != 0u32 { switch_scenario(mut state, 3u32) }
+    let switched_scene: Option<ArenaFrameScene> = if (kp & 1u32) != 0u32 { .Some(switch_scenario(mut state, 0u32)) }
+        else if (kp & 2u32) != 0u32 { .Some(switch_scenario(mut state, 1u32)) }
+        else if (kp & 4u32) != 0u32 { .Some(switch_scenario(mut state, 2u32)) }
+        else if (kp & 8u32) != 0u32 { .Some(switch_scenario(mut state, 3u32)) }
+        else { .None }
     if (kp & 32u32) != 0u32 { state.flags = state.flags ^ FLAG_INSPECTOR }
-    if (kp & 64u32) != 0u32 { switch_scenario(mut state, state.scenario) }
+    if (kp & 64u32) != 0u32 { switched_scene = .Some(switch_scenario(mut state, state.scenario)) }
     if (kp & 128u32) != 0u32 { state.flags = state.flags ^ FLAG_PAUSED }
     if (kp & 256u32) != 0u32 { state.flags = state.flags ^ FLAG_SLOWMO }
 
@@ -2271,7 +2299,9 @@ pub fn arena_web_frame(
 
     let live_contacts: Vec<ArenaContactVis> = Vec.with_capacity(24u64)
     let safe_dt = if std.f32.is_finite(dt) && dt > 0.0f32 { std.f32.clamp(dt, 0.0f32, 0.05f32) } else { 0.0f32 }
-    let precomputed: Option<ArenaFrameScene> = if safe_dt > 0.0f32 || (kp & 16u32) != 0u32 {
+    let precomputed: Option<ArenaFrameScene> = if switched_scene is .Some(scn) {
+        .Some(move scn)
+    } else if safe_dt > 0.0f32 || (kp & 16u32) != 0u32 {
         .Some(step_active_scenario(mut state, (kp & 16u32) != 0u32, if safe_dt > 0.0f32 { safe_dt } else { 1.0f32 / 60.0f32 }, mut live_contacts))
     } else {
         .None

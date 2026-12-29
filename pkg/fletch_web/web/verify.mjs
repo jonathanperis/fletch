@@ -545,6 +545,19 @@ if (nebulaPath) {
     assert.ok(neh2[4] >= 6 && neh2[5] >= 6 && (neh2[6] & 1) === 1, `unexpected nebula_v2 hdr: ${Array.from(neh2).slice(0, 8)}`);
     const nextF = new Float32Array(ne.memory.buffer, next3d.p, 4);
     assert.ok(nextF[0] > 0.5, `expected nebula v2 GGX PBR active (pbr_ext[0]=${nextF[0]})`);
+    // Warm v2 frame with KEY_TEX_CACHED (bit 31) must emit zero texture upload bytes.
+    new Uint32Array(ne.memory.buffer, inp.p, 1)[0] = 0x80000000;
+    const okN2W = ne.nebula_web_frame_v2(
+      st.p, inp.p, 0.016, 320, 240, 1,
+      nv2v3.p, 65536, nv2i3.p, 196608, nv2d3.p, 512, nv2u3.p, 512,
+      nv2v2.p, 8192, nv2i2.p, 24576, nv2d2.p, 128, nv2td.p, 64, nv2tp.p, 4194304, nhdr.p,
+      nv2sd3.p, 256, nv2d3x.p, 512, nv2inst.p, 512, nv2d2x.p, 128, nv2rt.p, 16, nv2pfx.p, 24,
+      nenv.p, nsky.p, nehdr.p, next3d.p,
+    ) >>> 0;
+    assert.equal(okN2W, 1, "nebula_web_frame_v2 warm KEY_TEX_CACHED failed");
+    const nh2w = new Uint32Array(ne.memory.buffer, nhdr.p, 16);
+    assert.equal(nh2w[8], 0, `expected nebula v2 warm tex_bytes == 0, got ${nh2w[8]}`);
+    new Uint32Array(ne.memory.buffer, inp.p, 1)[0] = 0;
     for (const b of [nv2v3, nv2i3, nv2d3, nv2u3, nv2v2, nv2i2, nv2d2, nv2td, nv2tp, nv2sd3, nv2d3x, nv2inst, nv2d2x, nv2rt, nv2pfx, next3d]) ne.blood_free(b.p, b.n);
   }
   for (const b of [st, inp, nv3, ni3, nd3, nu3, nv2, ni2, nd2, ntd, ntp, nhdr, nsd3, nd3x, ninstb, nd2x, nrtd, npfx, nenv, nsky, nehdr, apcm]) ne.blood_free(b.p, b.n);
