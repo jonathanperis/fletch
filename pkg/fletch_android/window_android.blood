@@ -34,12 +34,6 @@ priv fn release_linux_window_state(move s: Shared<Mutex<fletch_vk.VkContext>>) n
     provide { AndroidVkSys() } { Shared.release_mutex_with(move s) { move ctx => ctx.destroy() } }
 }
 
-priv fn push_camera_2d_to_android(handle: u64, cam: fletch_core.Camera2D) needs { AndroidSys } {
-    if handle == 0u64 { return }
-    let sc = if cam.rotation == 0.0f32 { (0.0f32, 1.0f32) } else { std.f32.sin_cos(cam.rotation * fletch_core.DEG_TO_RAD) }
-    AndroidSys.set_camera_2d(handle, cam.target.x, cam.target.y, cam.offset.x, cam.offset.y, cam.zoom, sc.0, sc.1)
-}
-
 /// Offscreen Vulkan 1.0 renderer (Lavapipe CPU fallback on headless Linux) implementing `Draw` + `Draw3D`.
 /// All 2D and 3D calls synchronize through `Shared<Mutex<VkContext>>` and propagate failures via `frame_failed`.
 pub layer fletch_android.Offscreen(width: u32, height: u32): fletch_2d.Draw, fletch_3d.Draw3D, fletch_android.OffscreenControl needs { AndroidSys } {
@@ -47,342 +41,142 @@ pub layer fletch_android.Offscreen(width: u32, height: u32): fletch_2d.Draw, fle
     defer release_linux_window_state(move state)
     fn width() -> u32 { provide { AndroidVkSys() } { Shared.with_mutex(state) { ctx => ctx.active_size().0 } } }
     fn height() -> u32 { provide { AndroidVkSys() } { Shared.with_mutex(state) { ctx => ctx.active_size().1 } } }
-    fn clear(c: fletch_core.Rgba) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.clear(c) }
-        }
-    }
+    fn clear(c: fletch_core.Rgba) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.clear(c) } } }
     fn begin_mode_2d(camera: fletch_core.Camera2D) {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
-                if ctx.handle != 0u64 && !ctx.frame_failed { push_camera_2d_to_android(ctx.handle, camera) }
+                ctx.begin_mode_2d_impl(camera)
             }
         }
     }
     fn end_mode_2d() {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
-                if ctx.handle != 0u64 && !ctx.frame_failed { AndroidSys.clear_camera_2d(ctx.handle) }
+                ctx.end_mode_2d_impl()
             }
         }
     }
     fn push_triangle(v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, texture: fletch_core.TextureId) {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
-                if ctx.handle != 0u64 && !ctx.frame_failed {
-                    if AndroidSys.push_triangle_2d(ctx.handle, v0, v1, v2, texture.id, texture.gen) == 0 {
-                        ctx.frame_failed = true
-                    }
-                }
+                ctx.push_triangle_2d_impl(v0, v1, v2, texture)
             }
         }
     }
     fn push_quad(v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, v3: fletch_2d.Vertex2D, texture: fletch_core.TextureId) {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
-                if ctx.handle != 0u64 && !ctx.frame_failed {
-                    if AndroidSys.push_quad_2d(ctx.handle, v0, v1, v2, v3, texture.id, texture.gen) == 0 {
-                        ctx.frame_failed = true
-                    }
-                }
+                ctx.push_quad_2d_impl(v0, v1, v2, v3, texture)
             }
         }
     }
     fn push_mesh(vertices: [fletch_2d.Vertex2D], indices: [u32], texture: fletch_core.TextureId) {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
-                if ctx.handle != 0u64 && !ctx.frame_failed {
-                    if AndroidSys.push_mesh_2d(ctx.handle, vertices, indices, texture.id, texture.gen) == 0 {
-                        ctx.frame_failed = true
-                    }
-                }
+                ctx.push_mesh_2d_impl(vertices, indices, texture)
             }
         }
     }
-    fn flush() {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.flush() }
-        }
-    }
+    fn flush() { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.flush() } } }
     fn begin_mode_3d(camera: fletch_3d.Camera3D) {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
-                ctx.flush()
-                ctx.batch3d.begin_camera(camera)
+                ctx.begin_mode_3d_impl(camera)
             }
         }
     }
     fn end_mode_3d() {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
-                ctx.flush_3d()
-                ctx.active_shader_3d = fletch_core.Shader3DId.NONE
-                ctx.render_state_3d = fletch_core.RenderState3D.default()
-                ctx.render_state_3d_active = false
-                ctx.batch3d.set_material_maps(fletch_3d.PbrMaterialMaps.default())
-                ctx.batch3d.set_material_ext(fletch_3d.Material3DExt.default())
-                ctx.batch3d.set_material(fletch_3d.Material3D.default())
-                if ctx.handle != 0u64 {
-                    AndroidSys.clear_custom_shader_3d(ctx.handle)
-                    AndroidSys.set_material_maps(ctx.handle, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
-                    AndroidSys.set_render_state_3d(ctx.handle, 0u32, 1u32, 0u32, 0u32)
-                    if ctx.vk_active { ctx.sync_ext_3d() }
-                }
-                ctx.batch3d.end_camera()
+                ctx.end_mode_3d_impl()
             }
         }
     }
     fn set_light_3d(light: fletch_3d.DirLight) {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
-                ctx.flush_3d()
-                ctx.batch3d.set_light(light)
+                ctx.flush_3d(); ctx.batch3d.set_light(light)
             }
         }
     }
     fn set_light_rig_3d(rig: fletch_3d.LightRig) {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
-                ctx.flush_3d()
-                ctx.batch3d.set_light_rig(rig)
+                ctx.flush_3d(); ctx.batch3d.set_light_rig(rig)
             }
         }
     }
     fn set_material_3d(mat: fletch_3d.Material3D) {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
-                ctx.flush_3d()
-                ctx.batch3d.set_material(mat)
+                ctx.flush_3d(); ctx.batch3d.set_material(mat)
             }
         }
     }
     fn set_material_maps_3d(maps: fletch_3d.PbrMaterialMaps) {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
-                if maps == ctx.batch3d.pbr_maps { return }
-                ctx.flush_3d()
-                ctx.batch3d.set_material_maps(maps)
-                if ctx.vk_active {
-                    let live = fletch_vk.live_vk_pbr_maps(ctx.handle, fletch_vk.vk_is_live(ctx), maps)
-                    AndroidSys.set_material_maps(
-                        ctx.handle,
-                        live.normal_map.id, live.normal_map.gen,
-                        live.metallic_roughness_map.id, live.metallic_roughness_map.gen,
-                        live.emissive_map.id, live.emissive_map.gen,
-                    )
-                    let env = fletch_vk.pack_vk_env(ctx.shadow_cfg, ctx.skybox, ctx.has_ibl, live.sanitized_occlusion())
-                    AndroidSys.set_env_3d(ctx.handle, env)
-                }
+                ctx.set_material_maps_3d_impl(maps)
             }
         }
     }
-    fn begin_shadow_pass_3d(config: fletch_3d.ShadowConfig) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.begin_shadow_pass_3d(config) }
-        }
-    }
+    fn begin_shadow_pass_3d(config: fletch_3d.ShadowConfig) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.begin_shadow_pass_3d(config) } } }
     fn set_material_ext_3d(ext: fletch_3d.Material3DExt) {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
-                ctx.flush_3d()
-                ctx.batch3d.set_material_ext(ext)
-                ctx.sync_ext_3d()
+                ctx.set_material_ext_3d_impl(ext)
             }
         }
     }
-    fn get_material_state_3d() -> (fletch_3d.Material3D, fletch_3d.PbrMaterialMaps, fletch_3d.Material3DExt) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { ctx => (ctx.batch3d.material, ctx.batch3d.pbr_maps, ctx.batch3d.material_ext) }
-        }
-    }
+    fn get_material_state_3d() -> (fletch_3d.Material3D, fletch_3d.PbrMaterialMaps, fletch_3d.Material3DExt) { provide { AndroidVkSys() } { Shared.with_mutex(state) { ctx => ctx.get_material_state_3d() } } }
     fn set_fog_3d(fog: fletch_3d.Fog3D) {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
-                ctx.flush_3d()
-                ctx.batch3d.set_fog(fog)
-                ctx.sync_ext_3d()
+                ctx.set_fog_3d_impl(fog)
             }
         }
     }
     fn set_extra_lights_3d(extra: fletch_3d.ExtraLights3D) {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
-                ctx.flush_3d()
-                ctx.batch3d.set_extra_lights(extra)
-                ctx.sync_ext_3d()
+                ctx.set_extra_lights_3d_impl(extra)
             }
         }
     }
-    fn begin_shadow_cascade_3d(cascade: u32, config: fletch_3d.CsmShadowConfig) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.begin_shadow_cascade_3d(cascade, config) }
-        }
-    }
-    fn end_shadow_pass_3d() {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.end_shadow_pass_3d() }
-        }
-    }
-    fn clear_shadow_map_3d() {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.clear_shadow_map_3d() }
-        }
-    }
-    fn set_ibl_3d(sky: fletch_3d.Skybox3D) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.set_ibl_3d(sky) }
-        }
-    }
-    fn set_env_map_3d(tex: fletch_core.TextureId) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.set_env_map_3d(tex) }
-        }
-    }
-    fn draw_skybox_3d(sky: fletch_3d.Skybox3D) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.draw_skybox_3d(sky) }
-        }
-    }
-    fn draw_mesh_instanced_3d(mesh: fletch_3d.Mesh3D, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_instanced_3d(mesh, instances, texture) }
-        }
-    }
-    fn load_mesh_gpu(mesh: fletch_3d.Mesh3D) -> fletch_core.GpuMeshId {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.load_mesh_gpu(mesh) }
-        }
-    }
-    fn update_mesh_gpu(id: fletch_core.GpuMeshId, mesh: fletch_3d.Mesh3D) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.update_mesh_gpu(id, mesh) }
-        }
-    }
-    fn unload_mesh_gpu(id: fletch_core.GpuMeshId) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.unload_mesh_gpu(id) }
-        }
-    }
-    fn is_mesh_gpu_valid(id: fletch_core.GpuMeshId) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { ctx => ctx.is_mesh_gpu_valid(id) }
-        }
-    }
-    fn draw_mesh_gpu(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu(id, transform, texture, tint) }
-        }
-    }
-    fn draw_mesh_gpu_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_instanced(id, instances, texture) }
-        }
-    }
-    fn set_mesh_gpu_skin(id: fletch_core.GpuMeshId, joints: [u8], weights: [f32]) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.set_mesh_gpu_skin(id, joints, weights) }
-        }
-    }
-    fn draw_mesh_gpu_skinned(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba, skin_mats: [math.Mat4]) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_skinned(id, transform, texture, tint, skin_mats) }
-        }
-    }
-    fn draw_mesh_gpu_skinned_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId, skin_mats: [math.Mat4]) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_skinned_instanced(id, instances, texture, skin_mats) }
-        }
-    }
-    fn begin_render_state_3d(rs: fletch_core.RenderState3D) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.begin_render_state_3d(rs) }
-        }
-    }
-    fn end_render_state_3d() {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.end_render_state_3d() }
-        }
-    }
-    fn load_shader_3d_wgsl(id: str, source: str) -> fletch_core.Shader3DId fails { fletch_2d.ShaderError } {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.load_shader_3d_wgsl(id, source)? }
-        }
-    }
-    fn unload_shader_3d(id: fletch_core.Shader3DId) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.unload_shader_3d(id) }
-        }
-    }
-    fn is_shader_3d_valid(id: fletch_core.Shader3DId) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { ctx => ctx.shaders_3d.is_valid(id) }
-        }
-    }
-    fn set_shader_3d_f32(id: fletch_core.Shader3DId, name: str, value: f32) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_f32(id, name, value) }
-        }
-    }
-    fn set_shader_3d_vec2(id: fletch_core.Shader3DId, name: str, v: math.Vec2) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec2(id, name, v) }
-        }
-    }
-    fn set_shader_3d_vec3(id: fletch_core.Shader3DId, name: str, v: math.Vec3) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec3(id, name, v) }
-        }
-    }
-    fn set_shader_3d_vec4(id: fletch_core.Shader3DId, name: str, v: math.Vec4) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec4(id, name, v) }
-        }
-    }
-    fn set_shader_3d_vec4_at(id: fletch_core.Shader3DId, name: str, index: u32, v: math.Vec4) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec4_at(id, name, index, v) }
-        }
-    }
-    fn set_shader_3d_color(id: fletch_core.Shader3DId, name: str, c: fletch_core.Rgba) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_color(id, name, c) }
-        }
-    }
-    fn set_shader_3d_texture(id: fletch_core.Shader3DId, tex: fletch_core.TextureId) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_aux_texture(id, tex) }
-        }
-    }
-    fn set_shader_3d_texture_slot(id: fletch_core.Shader3DId, slot: u32, tex: fletch_core.TextureId) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_aux_texture_slot(id, slot, tex) }
-        }
-    }
-    fn set_shader_3d_scene_depth(id: fletch_core.Shader3DId, depth_tex: fletch_core.TextureId) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_scene_depth_texture(id, depth_tex) }
-        }
-    }
-    fn begin_shader_mode_3d(id: fletch_core.Shader3DId, time: f32) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.begin_shader_mode_3d(id, time) }
-        }
-    }
-    fn end_shader_mode_3d() {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.end_shader_mode_3d() }
-        }
-    }
-    fn push_triangle_3d(v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, texture: fletch_core.TextureId) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.batch3d.push_triangle(v0, v1, v2, texture) }
-        }
-    }
-    fn push_quad_3d(v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, v3: fletch_3d.Vertex3D, texture: fletch_core.TextureId) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.batch3d.push_quad(v0, v1, v2, v3, texture) }
-        }
-    }
+    fn begin_shadow_cascade_3d(cascade: u32, config: fletch_3d.CsmShadowConfig) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.begin_shadow_cascade_3d(cascade, config) } } }
+    fn end_shadow_pass_3d() { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.end_shadow_pass_3d() } } }
+    fn clear_shadow_map_3d() { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.clear_shadow_map_3d() } } }
+    fn set_ibl_3d(sky: fletch_3d.Skybox3D) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_ibl_3d(sky) } } }
+    fn set_env_map_3d(tex: fletch_core.TextureId) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_env_map_3d(tex) } } }
+    fn draw_skybox_3d(sky: fletch_3d.Skybox3D) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_skybox_3d(sky) } } }
+    fn draw_mesh_instanced_3d(mesh: fletch_3d.Mesh3D, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_instanced_3d(mesh, instances, texture) } } }
+    fn load_mesh_gpu(mesh: fletch_3d.Mesh3D) -> fletch_core.GpuMeshId { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_mesh_gpu(mesh) } } }
+    fn update_mesh_gpu(id: fletch_core.GpuMeshId, mesh: fletch_3d.Mesh3D) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.update_mesh_gpu(id, mesh) } } }
+    fn unload_mesh_gpu(id: fletch_core.GpuMeshId) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.unload_mesh_gpu(id) } } }
+    fn is_mesh_gpu_valid(id: fletch_core.GpuMeshId) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { ctx => ctx.is_mesh_gpu_valid(id) } } }
+    fn draw_mesh_gpu(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu(id, transform, texture, tint) } } }
+    fn draw_mesh_gpu_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_instanced(id, instances, texture) } } }
+    fn set_mesh_gpu_skin(id: fletch_core.GpuMeshId, joints: [u8], weights: [f32]) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_mesh_gpu_skin(id, joints, weights) } } }
+    fn draw_mesh_gpu_skinned(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba, skin_mats: [math.Mat4]) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_skinned(id, transform, texture, tint, skin_mats) } } }
+    fn draw_mesh_gpu_skinned_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId, skin_mats: [math.Mat4]) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_skinned_instanced(id, instances, texture, skin_mats) } } }
+    fn begin_render_state_3d(rs: fletch_core.RenderState3D) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.begin_render_state_3d(rs) } } }
+    fn end_render_state_3d() { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.end_render_state_3d() } } }
+    fn load_shader_3d_wgsl(id: str, source: str) -> fletch_core.Shader3DId fails { fletch_2d.ShaderError } { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_shader_3d_wgsl(id, source)? } } }
+    fn unload_shader_3d(id: fletch_core.Shader3DId) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.unload_shader_3d(id) } } }
+    fn is_shader_3d_valid(id: fletch_core.Shader3DId) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { ctx => ctx.shaders_3d.is_valid(id) } } }
+    fn set_shader_3d_f32(id: fletch_core.Shader3DId, name: str, value: f32) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_f32(id, name, value) } } }
+    fn set_shader_3d_vec2(id: fletch_core.Shader3DId, name: str, v: math.Vec2) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec2(id, name, v) } } }
+    fn set_shader_3d_vec3(id: fletch_core.Shader3DId, name: str, v: math.Vec3) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec3(id, name, v) } } }
+    fn set_shader_3d_vec4(id: fletch_core.Shader3DId, name: str, v: math.Vec4) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec4(id, name, v) } } }
+    fn set_shader_3d_vec4_at(id: fletch_core.Shader3DId, name: str, index: u32, v: math.Vec4) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec4_at(id, name, index, v) } } }
+    fn set_shader_3d_color(id: fletch_core.Shader3DId, name: str, c: fletch_core.Rgba) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_color(id, name, c) } } }
+    fn set_shader_3d_texture(id: fletch_core.Shader3DId, tex: fletch_core.TextureId) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_aux_texture(id, tex) } } }
+    fn set_shader_3d_texture_slot(id: fletch_core.Shader3DId, slot: u32, tex: fletch_core.TextureId) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_aux_texture_slot(id, slot, tex) } } }
+    fn set_shader_3d_scene_depth(id: fletch_core.Shader3DId, depth_tex: fletch_core.TextureId) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_scene_depth_texture(id, depth_tex) } } }
+    fn begin_shader_mode_3d(id: fletch_core.Shader3DId, time: f32) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.begin_shader_mode_3d(id, time) } } }
+    fn end_shader_mode_3d() { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.end_shader_mode_3d() } } }
+    fn push_triangle_3d(v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, texture: fletch_core.TextureId) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.batch3d.push_triangle(v0, v1, v2, texture) } } }
+    fn push_quad_3d(v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, v3: fletch_3d.Vertex3D, texture: fletch_core.TextureId) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.batch3d.push_quad(v0, v1, v2, v3, texture) } } }
     fn push_mesh_3d(mesh: fletch_3d.Mesh3D, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba) {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
@@ -395,227 +189,55 @@ pub layer fletch_android.Offscreen(width: u32, height: u32): fletch_2d.Draw, fle
             }
         }
     }
-    fn flush_3d() {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.flush_3d() }
-        }
-    }
-    fn load_texture_from_image(img: image.Image) -> fletch_core.TextureId {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.load_texture(img) }
-        }
-    }
-    fn load_texture_srgb(img: image.Image) -> fletch_core.TextureId {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.load_texture_srgb(img) }
-        }
-    }
+    fn flush_3d() { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.flush_3d() } } }
+    fn load_texture_from_image(img: image.Image) -> fletch_core.TextureId { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_texture(img) } } }
+    fn load_texture_srgb(img: image.Image) -> fletch_core.TextureId { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_texture_srgb(img) } } }
     fn supports_compressed_texture(format: fletch_core.CompressedTextureFormat) -> bool {
         provide { AndroidVkSys() } { Shared.with_mutex(state) { ctx => ctx.supports_compressed_texture(format) } }
     }
-    fn load_texture_compressed(width: u32, height: u32, format: fletch_core.CompressedTextureFormat, mip_bytes: [u8], mip_offsets: [u64], mip_sizes: [u64]) -> fletch_core.TextureId {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.load_texture_compressed(width, height, format, mip_bytes, mip_offsets, mip_sizes) }
-        }
-    }
-    fn update_texture(id: fletch_core.TextureId, img: image.Image) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.update_texture(id, img) }
-        }
-    }
-    fn update_texture_rec(id: fletch_core.TextureId, rec: fletch_core.Rect, pixels: [u8]) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.update_texture_rec(id, rec, pixels) }
-        }
-    }
-    fn set_texture_filter(id: fletch_core.TextureId, filter: fletch_core.TextureFilter) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.set_texture_filter(id, filter) }
-        }
-    }
-    fn set_texture_wrap(id: fletch_core.TextureId, wrap: fletch_core.TextureWrap) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.set_texture_wrap(id, wrap) }
-        }
-    }
-    fn set_texture_anisotropy(id: fletch_core.TextureId, max_anisotropy: u32) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.set_texture_anisotropy(id, max_anisotropy) }
-        }
-    }
-    fn gen_texture_mipmaps(id: fletch_core.TextureId) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.gen_texture_mipmaps(id) }
-        }
-    }
-    fn unload_texture(id: fletch_core.TextureId) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.unload_texture(id) }
-        }
-    }
-    fn is_texture_valid(id: fletch_core.TextureId) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { ctx => ctx.is_texture_valid(id) }
-        }
-    }
-    fn begin_blend_mode(mode: fletch_core.BlendMode) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.begin_blend_mode(mode) }
-        }
-    }
-    fn end_blend_mode() {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.end_blend_mode() }
-        }
-    }
-    fn clear_stencil(val: u8) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.clear_stencil_impl(val) }
-        }
-    }
-    fn set_stencil_mode(mode: fletch_2d.StencilMode) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.set_stencil_mode_impl(mode) }
-        }
-    }
+    fn load_texture_compressed(width: u32, height: u32, format: fletch_core.CompressedTextureFormat, mip_bytes: [u8], mip_offsets: [u64], mip_sizes: [u64]) -> fletch_core.TextureId { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_texture_compressed(width, height, format, mip_bytes, mip_offsets, mip_sizes) } } }
+    fn update_texture(id: fletch_core.TextureId, img: image.Image) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.update_texture(id, img) } } }
+    fn update_texture_rec(id: fletch_core.TextureId, rec: fletch_core.Rect, pixels: [u8]) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.update_texture_rec(id, rec, pixels) } } }
+    fn set_texture_filter(id: fletch_core.TextureId, filter: fletch_core.TextureFilter) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_texture_filter(id, filter) } } }
+    fn set_texture_wrap(id: fletch_core.TextureId, wrap: fletch_core.TextureWrap) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_texture_wrap(id, wrap) } } }
+    fn set_texture_anisotropy(id: fletch_core.TextureId, max_anisotropy: u32) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_texture_anisotropy(id, max_anisotropy) } } }
+    fn gen_texture_mipmaps(id: fletch_core.TextureId) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.gen_texture_mipmaps(id) } } }
+    fn unload_texture(id: fletch_core.TextureId) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.unload_texture(id) } } }
+    fn is_texture_valid(id: fletch_core.TextureId) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { ctx => ctx.is_texture_valid(id) } } }
+    fn begin_blend_mode(mode: fletch_core.BlendMode) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.begin_blend_mode(mode) } } }
+    fn end_blend_mode() { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.end_blend_mode() } } }
+    fn clear_stencil(val: u8) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.clear_stencil_impl(val) } } }
+    fn set_stencil_mode(mode: fletch_2d.StencilMode) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_stencil_mode_impl(mode) } } }
     fn stencil_mode() -> fletch_2d.StencilMode {
         Shared.with_mutex(state) { ctx => ctx.stencil_mode_impl() }
     }
-    fn begin_scissor_mode(x: i32, y: i32, w: i32, h: i32) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.begin_scissor_mode(x, y, w, h) }
-        }
-    }
-    fn end_scissor_mode() {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.end_scissor_mode() }
-        }
-    }
-    fn load_render_texture(rt_w: u32, rt_h: u32) -> fletch_core.RenderTextureId {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.load_render_texture(rt_w, rt_h) }
-        }
-    }
-    fn load_render_texture_msaa(rt_w: u32, rt_h: u32, samples: u32) -> fletch_core.RenderTextureId {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.load_render_texture_msaa(rt_w, rt_h, samples) }
-        }
-    }
-    fn load_render_texture_hdr(rt_w: u32, rt_h: u32, samples: u32) -> fletch_core.RenderTextureId {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.load_render_texture_hdr(rt_w, rt_h, samples) }
-        }
-    }
-    fn copy_render_texture_depth(src: fletch_core.RenderTextureId, dst: fletch_core.RenderTextureId) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.copy_render_texture_depth(src, dst) }
-        }
-    }
-    fn copy_render_texture_color(src: fletch_core.RenderTextureId, dst: fletch_core.RenderTextureId) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.copy_render_texture_color(src, dst) }
-        }
-    }
-    fn unload_render_texture(rt: fletch_core.RenderTextureId) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.unload_render_texture(rt) }
-        }
-    }
-    fn is_render_texture_valid(rt: fletch_core.RenderTextureId) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { ctx => ctx.is_render_texture_valid(rt) }
-        }
-    }
-    fn begin_texture_mode(rt: fletch_core.RenderTextureId) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.begin_texture_mode(rt) }
-        }
-    }
-    fn end_texture_mode() {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.end_texture_mode() }
-        }
-    }
-    fn load_shader_wgsl(id: str, source: str) -> fletch_core.ShaderId fails { fletch_2d.ShaderError } {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.load_shader_wgsl(id, source)? }
-        }
-    }
-    fn unload_shader(id: fletch_core.ShaderId) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.unload_shader(id) }
-        }
-    }
-    fn is_shader_valid(id: fletch_core.ShaderId) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { ctx => ctx.shaders.is_valid(id) }
-        }
-    }
-    fn set_shader_f32(id: fletch_core.ShaderId, name: str, value: f32) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.shaders.set_f32(id, name, value) }
-        }
-    }
-    fn set_shader_vec2(id: fletch_core.ShaderId, name: str, v: math.Vec2) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.shaders.set_vec2(id, name, v) }
-        }
-    }
-    fn set_shader_vec3(id: fletch_core.ShaderId, name: str, v: math.Vec3) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.shaders.set_vec3(id, name, v) }
-        }
-    }
-    fn set_shader_vec4(id: fletch_core.ShaderId, name: str, v: math.Vec4) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.shaders.set_vec4(id, name, v) }
-        }
-    }
-    fn set_shader_color(id: fletch_core.ShaderId, name: str, c: fletch_core.Rgba) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.shaders.set_color(id, name, c) }
-        }
-    }
-    fn draw_shader(id: fletch_core.ShaderId, time: f32, seed: f32) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.draw_shader_impl(id, .None, time, seed) }
-        }
-    }
-    fn draw_shader_quad(id: fletch_core.ShaderId, dst: fletch_core.RectF, time: f32, seed: f32) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.draw_shader_impl(id, .Some(dst), time, seed) }
-        }
-    }
-    fn draw_shader_texture(id: fletch_core.ShaderId, tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32, seed: f32) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.draw_shader_texture_impl(id, tex, dst, time, seed) }
-        }
-    }
-    fn draw_shader_texture_depth(id: fletch_core.ShaderId, tex: fletch_core.TextureId, depth_tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32, seed: f32) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.draw_shader_texture_depth_impl(id, tex, depth_tex, dst, time, seed) }
-        }
-    }
-    fn draw_shader_quads(id: fletch_core.ShaderId, tex: fletch_core.TextureId, quads: [fletch_2d.ShaderQuad2D], time: f32, seed: f32) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.draw_shader_quads_impl(id, tex, quads, time, seed) }
-        }
-    }
-    fn draw_postfx(pass: fletch_2d.PostFxPass, tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.draw_postfx_impl(pass, tex, dst, time) }
-        }
-    }
-    fn draw_postfx_depth(pass: fletch_2d.PostFxPass, tex: fletch_core.TextureId, depth_tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.draw_postfx_depth_impl(pass, tex, depth_tex, dst, time) }
-        }
-    }
-    fn snapshot_image() -> image.Image {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.snapshot_image() }
-        }
-    }
+    fn begin_scissor_mode(x: i32, y: i32, w: i32, h: i32) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.begin_scissor_mode(x, y, w, h) } } }
+    fn end_scissor_mode() { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.end_scissor_mode() } } }
+    fn load_render_texture(rt_w: u32, rt_h: u32) -> fletch_core.RenderTextureId { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_render_texture(rt_w, rt_h) } } }
+    fn load_render_texture_msaa(rt_w: u32, rt_h: u32, samples: u32) -> fletch_core.RenderTextureId { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_render_texture_msaa(rt_w, rt_h, samples) } } }
+    fn load_render_texture_hdr(rt_w: u32, rt_h: u32, samples: u32) -> fletch_core.RenderTextureId { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_render_texture_hdr(rt_w, rt_h, samples) } } }
+    fn copy_render_texture_depth(src: fletch_core.RenderTextureId, dst: fletch_core.RenderTextureId) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.copy_render_texture_depth(src, dst) } } }
+    fn copy_render_texture_color(src: fletch_core.RenderTextureId, dst: fletch_core.RenderTextureId) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.copy_render_texture_color(src, dst) } } }
+    fn unload_render_texture(rt: fletch_core.RenderTextureId) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.unload_render_texture(rt) } } }
+    fn is_render_texture_valid(rt: fletch_core.RenderTextureId) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { ctx => ctx.is_render_texture_valid(rt) } } }
+    fn begin_texture_mode(rt: fletch_core.RenderTextureId) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.begin_texture_mode(rt) } } }
+    fn end_texture_mode() { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.end_texture_mode() } } }
+    fn load_shader_wgsl(id: str, source: str) -> fletch_core.ShaderId fails { fletch_2d.ShaderError } { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_shader_wgsl(id, source)? } } }
+    fn unload_shader(id: fletch_core.ShaderId) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.unload_shader(id) } } }
+    fn is_shader_valid(id: fletch_core.ShaderId) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { ctx => ctx.shaders.is_valid(id) } } }
+    fn set_shader_f32(id: fletch_core.ShaderId, name: str, value: f32) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders.set_f32(id, name, value) } } }
+    fn set_shader_vec2(id: fletch_core.ShaderId, name: str, v: math.Vec2) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders.set_vec2(id, name, v) } } }
+    fn set_shader_vec3(id: fletch_core.ShaderId, name: str, v: math.Vec3) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders.set_vec3(id, name, v) } } }
+    fn set_shader_vec4(id: fletch_core.ShaderId, name: str, v: math.Vec4) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders.set_vec4(id, name, v) } } }
+    fn set_shader_color(id: fletch_core.ShaderId, name: str, c: fletch_core.Rgba) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders.set_color(id, name, c) } } }
+    fn draw_shader(id: fletch_core.ShaderId, time: f32, seed: f32) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_shader_impl(id, .None, time, seed) } } }
+    fn draw_shader_quad(id: fletch_core.ShaderId, dst: fletch_core.RectF, time: f32, seed: f32) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_shader_impl(id, .Some(dst), time, seed) } } }
+    fn draw_shader_texture(id: fletch_core.ShaderId, tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32, seed: f32) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_shader_texture_impl(id, tex, dst, time, seed) } } }
+    fn draw_shader_texture_depth(id: fletch_core.ShaderId, tex: fletch_core.TextureId, depth_tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32, seed: f32) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_shader_texture_depth_impl(id, tex, depth_tex, dst, time, seed) } } }
+    fn draw_shader_quads(id: fletch_core.ShaderId, tex: fletch_core.TextureId, quads: [fletch_2d.ShaderQuad2D], time: f32, seed: f32) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_shader_quads_impl(id, tex, quads, time, seed) } } }
+    fn draw_postfx(pass: fletch_2d.PostFxPass, tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_postfx_impl(pass, tex, dst, time) } } }
+    fn draw_postfx_depth(pass: fletch_2d.PostFxPass, tex: fletch_core.TextureId, depth_tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_postfx_depth_impl(pass, tex, depth_tex, dst, time) } } }
+    fn snapshot_image() -> image.Image { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.snapshot_image() } } }
     fn checksum() -> u64 {
         provide { AndroidVkSys() } {
             let img = Shared.with_mutex(state) { mut ctx => ctx.snapshot_image() }
@@ -625,54 +247,12 @@ pub layer fletch_android.Offscreen(width: u32, height: u32): fletch_2d.Draw, fle
     fn present() {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
-                if ctx.shadow_active || ctx.shadow_failed {
-                    ctx.shadow_active = false
-                    ctx.shadow_failed = false
-                    ctx.shadow_cfg.enabled = false
-                    ctx.batch3d.clear_geometry()
-                    if ctx.vk_active { AndroidSys.shadow_clear(ctx.handle) }
-                }
-                if ctx.frame_failed {
-                    if ctx.handle != 0u64 { AndroidSys.clear_2d(ctx.handle) }
-                    ctx.batch3d.clear()
-                    while ctx.target_stack.len() > 0u64 {
-                        if ctx.vk_active { AndroidSys.rt_pop_discard(ctx.handle) }
-                        let _ = ctx.target_stack.try_pop()
-                    }
-                    return
-                }
-                ctx.flush()
-                while ctx.target_stack.len() > 0u64 {
-                    if ctx.vk_active {
-                        if ctx.frame_failed {
-                            AndroidSys.rt_pop_discard(ctx.handle)
-                        } else if AndroidSys.rt_end(ctx.handle) == 0 {
-                            ctx.frame_failed = true
-                        }
-                    }
-                    let _ = ctx.target_stack.try_pop()
-                }
-                if ctx.frame_failed {
-                    if ctx.handle != 0u64 { AndroidSys.clear_2d(ctx.handle) }
-                    ctx.batch3d.clear()
-                    return
-                }
-                if AndroidSys.end_frame(ctx.handle) == 0 {
-                    ctx.frame_failed = true
-                }
+                ctx.present_frame()
             }
         }
     }
-    fn vulkan_is_active() -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { ctx => fletch_vk.vk_is_live(ctx) }
-        }
-    }
-    fn last_frame_failed() -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { ctx => ctx.frame_failed }
-        }
-    }
+    fn vulkan_is_active() -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { ctx => fletch_vk.vk_is_live(ctx) } } }
+    fn last_frame_failed() -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { ctx => ctx.frame_failed } } }
 }
 
 /// Android NativeActivity + Vulkan window provider implementing `Draw`, `Draw3D`, `Input`, `Time`, `fletch.WindowControl`, and `fletch_android.AppControl`.
@@ -687,334 +267,138 @@ pub layer fletch_android.App(title: str, width: u32, height: u32): fletch_2d.Dra
     fn begin_mode_2d(camera: fletch_core.Camera2D) {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
-                if ctx.handle != 0u64 && !ctx.frame_failed { push_camera_2d_to_android(ctx.handle, camera) }
+                ctx.begin_mode_2d_impl(camera)
             }
         }
     }
     fn end_mode_2d() {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
-                if ctx.handle != 0u64 && !ctx.frame_failed { AndroidSys.clear_camera_2d(ctx.handle) }
+                ctx.end_mode_2d_impl()
             }
         }
     }
     fn push_triangle(v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, texture: fletch_core.TextureId) {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
-                if ctx.handle != 0u64 && !ctx.frame_failed {
-                    if AndroidSys.push_triangle_2d(ctx.handle, v0, v1, v2, texture.id, texture.gen) == 0 {
-                        ctx.frame_failed = true
-                    }
-                }
+                ctx.push_triangle_2d_impl(v0, v1, v2, texture)
             }
         }
     }
     fn push_quad(v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, v3: fletch_2d.Vertex2D, texture: fletch_core.TextureId) {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
-                if ctx.handle != 0u64 && !ctx.frame_failed {
-                    if AndroidSys.push_quad_2d(ctx.handle, v0, v1, v2, v3, texture.id, texture.gen) == 0 {
-                        ctx.frame_failed = true
-                    }
-                }
+                ctx.push_quad_2d_impl(v0, v1, v2, v3, texture)
             }
         }
     }
     fn push_mesh(vertices: [fletch_2d.Vertex2D], indices: [u32], texture: fletch_core.TextureId) {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
-                if ctx.handle != 0u64 && !ctx.frame_failed {
-                    if AndroidSys.push_mesh_2d(ctx.handle, vertices, indices, texture.id, texture.gen) == 0 {
-                        ctx.frame_failed = true
-                    }
-                }
+                ctx.push_mesh_2d_impl(vertices, indices, texture)
             }
         }
     }
-    fn flush() {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.flush() }
-        }
-    }
+    fn flush() { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.flush() } } }
     fn begin_mode_3d(camera: fletch_3d.Camera3D) {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
-                ctx.flush()
-                ctx.batch3d.begin_camera(camera)
+                ctx.begin_mode_3d_impl(camera)
             }
         }
     }
     fn end_mode_3d() {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
-                ctx.flush_3d()
-                ctx.active_shader_3d = fletch_core.Shader3DId.NONE
-                ctx.render_state_3d = fletch_core.RenderState3D.default()
-                ctx.render_state_3d_active = false
-                ctx.batch3d.set_material_maps(fletch_3d.PbrMaterialMaps.default())
-                ctx.batch3d.set_material_ext(fletch_3d.Material3DExt.default())
-                ctx.batch3d.set_material(fletch_3d.Material3D.default())
-                if ctx.handle != 0u64 {
-                    AndroidSys.clear_custom_shader_3d(ctx.handle)
-                    AndroidSys.set_material_maps(ctx.handle, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
-                    AndroidSys.set_render_state_3d(ctx.handle, 0u32, 1u32, 0u32, 0u32)
-                    if ctx.vk_active { ctx.sync_ext_3d() }
-                }
-                ctx.batch3d.end_camera()
+                ctx.end_mode_3d_impl()
             }
         }
     }
     fn set_light_3d(light: fletch_3d.DirLight) {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
-                ctx.flush_3d()
-                ctx.batch3d.set_light(light)
+                ctx.flush_3d(); ctx.batch3d.set_light(light)
             }
         }
     }
     fn set_light_rig_3d(rig: fletch_3d.LightRig) {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
-                ctx.flush_3d()
-                ctx.batch3d.set_light_rig(rig)
+                ctx.flush_3d(); ctx.batch3d.set_light_rig(rig)
             }
         }
     }
     fn set_material_3d(mat: fletch_3d.Material3D) {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
-                ctx.flush_3d()
-                ctx.batch3d.set_material(mat)
+                ctx.flush_3d(); ctx.batch3d.set_material(mat)
             }
         }
     }
     fn set_material_maps_3d(maps: fletch_3d.PbrMaterialMaps) {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
-                if maps == ctx.batch3d.pbr_maps { return }
-                ctx.flush_3d()
-                ctx.batch3d.set_material_maps(maps)
-                if ctx.vk_active {
-                    let live = fletch_vk.live_vk_pbr_maps(ctx.handle, fletch_vk.vk_is_live(ctx), maps)
-                    AndroidSys.set_material_maps(
-                        ctx.handle,
-                        live.normal_map.id, live.normal_map.gen,
-                        live.metallic_roughness_map.id, live.metallic_roughness_map.gen,
-                        live.emissive_map.id, live.emissive_map.gen,
-                    )
-                    let env = fletch_vk.pack_vk_env(ctx.shadow_cfg, ctx.skybox, ctx.has_ibl, live.sanitized_occlusion())
-                    AndroidSys.set_env_3d(ctx.handle, env)
-                }
+                ctx.set_material_maps_3d_impl(maps)
             }
         }
     }
-    fn begin_shadow_pass_3d(config: fletch_3d.ShadowConfig) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.begin_shadow_pass_3d(config) }
-        }
-    }
+    fn begin_shadow_pass_3d(config: fletch_3d.ShadowConfig) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.begin_shadow_pass_3d(config) } } }
     fn set_material_ext_3d(ext: fletch_3d.Material3DExt) {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
-                ctx.flush_3d()
-                ctx.batch3d.set_material_ext(ext)
-                ctx.sync_ext_3d()
+                ctx.set_material_ext_3d_impl(ext)
             }
         }
     }
-    fn get_material_state_3d() -> (fletch_3d.Material3D, fletch_3d.PbrMaterialMaps, fletch_3d.Material3DExt) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { ctx => (ctx.batch3d.material, ctx.batch3d.pbr_maps, ctx.batch3d.material_ext) }
-        }
-    }
+    fn get_material_state_3d() -> (fletch_3d.Material3D, fletch_3d.PbrMaterialMaps, fletch_3d.Material3DExt) { provide { AndroidVkSys() } { Shared.with_mutex(state) { ctx => ctx.get_material_state_3d() } } }
     fn set_fog_3d(fog: fletch_3d.Fog3D) {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
-                ctx.flush_3d()
-                ctx.batch3d.set_fog(fog)
-                ctx.sync_ext_3d()
+                ctx.set_fog_3d_impl(fog)
             }
         }
     }
     fn set_extra_lights_3d(extra: fletch_3d.ExtraLights3D) {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
-                ctx.flush_3d()
-                ctx.batch3d.set_extra_lights(extra)
-                ctx.sync_ext_3d()
+                ctx.set_extra_lights_3d_impl(extra)
             }
         }
     }
-    fn begin_shadow_cascade_3d(cascade: u32, config: fletch_3d.CsmShadowConfig) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.begin_shadow_cascade_3d(cascade, config) }
-        }
-    }
-    fn end_shadow_pass_3d() {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.end_shadow_pass_3d() }
-        }
-    }
-    fn clear_shadow_map_3d() {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.clear_shadow_map_3d() }
-        }
-    }
-    fn set_ibl_3d(sky: fletch_3d.Skybox3D) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.set_ibl_3d(sky) }
-        }
-    }
-    fn set_env_map_3d(tex: fletch_core.TextureId) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.set_env_map_3d(tex) }
-        }
-    }
-    fn draw_skybox_3d(sky: fletch_3d.Skybox3D) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.draw_skybox_3d(sky) }
-        }
-    }
-    fn draw_mesh_instanced_3d(mesh: fletch_3d.Mesh3D, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_instanced_3d(mesh, instances, texture) }
-        }
-    }
-    fn load_mesh_gpu(mesh: fletch_3d.Mesh3D) -> fletch_core.GpuMeshId {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.load_mesh_gpu(mesh) }
-        }
-    }
-    fn update_mesh_gpu(id: fletch_core.GpuMeshId, mesh: fletch_3d.Mesh3D) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.update_mesh_gpu(id, mesh) }
-        }
-    }
-    fn unload_mesh_gpu(id: fletch_core.GpuMeshId) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.unload_mesh_gpu(id) }
-        }
-    }
-    fn is_mesh_gpu_valid(id: fletch_core.GpuMeshId) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { ctx => ctx.is_mesh_gpu_valid(id) }
-        }
-    }
-    fn draw_mesh_gpu(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu(id, transform, texture, tint) }
-        }
-    }
-    fn draw_mesh_gpu_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_instanced(id, instances, texture) }
-        }
-    }
-    fn set_mesh_gpu_skin(id: fletch_core.GpuMeshId, joints: [u8], weights: [f32]) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.set_mesh_gpu_skin(id, joints, weights) }
-        }
-    }
-    fn draw_mesh_gpu_skinned(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba, skin_mats: [math.Mat4]) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_skinned(id, transform, texture, tint, skin_mats) }
-        }
-    }
-    fn draw_mesh_gpu_skinned_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId, skin_mats: [math.Mat4]) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_skinned_instanced(id, instances, texture, skin_mats) }
-        }
-    }
-    fn begin_render_state_3d(rs: fletch_core.RenderState3D) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.begin_render_state_3d(rs) }
-        }
-    }
-    fn end_render_state_3d() {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.end_render_state_3d() }
-        }
-    }
-    fn load_shader_3d_wgsl(id: str, source: str) -> fletch_core.Shader3DId fails { fletch_2d.ShaderError } {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.load_shader_3d_wgsl(id, source)? }
-        }
-    }
-    fn unload_shader_3d(id: fletch_core.Shader3DId) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.unload_shader_3d(id) }
-        }
-    }
-    fn is_shader_3d_valid(id: fletch_core.Shader3DId) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { ctx => ctx.shaders_3d.is_valid(id) }
-        }
-    }
-    fn set_shader_3d_f32(id: fletch_core.Shader3DId, name: str, value: f32) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_f32(id, name, value) }
-        }
-    }
-    fn set_shader_3d_vec2(id: fletch_core.Shader3DId, name: str, v: math.Vec2) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec2(id, name, v) }
-        }
-    }
-    fn set_shader_3d_vec3(id: fletch_core.Shader3DId, name: str, v: math.Vec3) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec3(id, name, v) }
-        }
-    }
-    fn set_shader_3d_vec4(id: fletch_core.Shader3DId, name: str, v: math.Vec4) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec4(id, name, v) }
-        }
-    }
-    fn set_shader_3d_vec4_at(id: fletch_core.Shader3DId, name: str, index: u32, v: math.Vec4) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec4_at(id, name, index, v) }
-        }
-    }
-    fn set_shader_3d_color(id: fletch_core.Shader3DId, name: str, c: fletch_core.Rgba) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_color(id, name, c) }
-        }
-    }
-    fn set_shader_3d_texture(id: fletch_core.Shader3DId, tex: fletch_core.TextureId) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_aux_texture(id, tex) }
-        }
-    }
-    fn set_shader_3d_texture_slot(id: fletch_core.Shader3DId, slot: u32, tex: fletch_core.TextureId) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_aux_texture_slot(id, slot, tex) }
-        }
-    }
-    fn set_shader_3d_scene_depth(id: fletch_core.Shader3DId, depth_tex: fletch_core.TextureId) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_scene_depth_texture(id, depth_tex) }
-        }
-    }
-    fn begin_shader_mode_3d(id: fletch_core.Shader3DId, time: f32) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.begin_shader_mode_3d(id, time) }
-        }
-    }
-    fn end_shader_mode_3d() {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.end_shader_mode_3d() }
-        }
-    }
-    fn push_triangle_3d(v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, texture: fletch_core.TextureId) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.batch3d.push_triangle(v0, v1, v2, texture) }
-        }
-    }
-    fn push_quad_3d(v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, v3: fletch_3d.Vertex3D, texture: fletch_core.TextureId) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.batch3d.push_quad(v0, v1, v2, v3, texture) }
-        }
-    }
+    fn begin_shadow_cascade_3d(cascade: u32, config: fletch_3d.CsmShadowConfig) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.begin_shadow_cascade_3d(cascade, config) } } }
+    fn end_shadow_pass_3d() { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.end_shadow_pass_3d() } } }
+    fn clear_shadow_map_3d() { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.clear_shadow_map_3d() } } }
+    fn set_ibl_3d(sky: fletch_3d.Skybox3D) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_ibl_3d(sky) } } }
+    fn set_env_map_3d(tex: fletch_core.TextureId) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_env_map_3d(tex) } } }
+    fn draw_skybox_3d(sky: fletch_3d.Skybox3D) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_skybox_3d(sky) } } }
+    fn draw_mesh_instanced_3d(mesh: fletch_3d.Mesh3D, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_instanced_3d(mesh, instances, texture) } } }
+    fn load_mesh_gpu(mesh: fletch_3d.Mesh3D) -> fletch_core.GpuMeshId { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_mesh_gpu(mesh) } } }
+    fn update_mesh_gpu(id: fletch_core.GpuMeshId, mesh: fletch_3d.Mesh3D) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.update_mesh_gpu(id, mesh) } } }
+    fn unload_mesh_gpu(id: fletch_core.GpuMeshId) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.unload_mesh_gpu(id) } } }
+    fn is_mesh_gpu_valid(id: fletch_core.GpuMeshId) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { ctx => ctx.is_mesh_gpu_valid(id) } } }
+    fn draw_mesh_gpu(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu(id, transform, texture, tint) } } }
+    fn draw_mesh_gpu_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_instanced(id, instances, texture) } } }
+    fn set_mesh_gpu_skin(id: fletch_core.GpuMeshId, joints: [u8], weights: [f32]) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_mesh_gpu_skin(id, joints, weights) } } }
+    fn draw_mesh_gpu_skinned(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba, skin_mats: [math.Mat4]) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_skinned(id, transform, texture, tint, skin_mats) } } }
+    fn draw_mesh_gpu_skinned_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId, skin_mats: [math.Mat4]) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_skinned_instanced(id, instances, texture, skin_mats) } } }
+    fn begin_render_state_3d(rs: fletch_core.RenderState3D) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.begin_render_state_3d(rs) } } }
+    fn end_render_state_3d() { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.end_render_state_3d() } } }
+    fn load_shader_3d_wgsl(id: str, source: str) -> fletch_core.Shader3DId fails { fletch_2d.ShaderError } { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_shader_3d_wgsl(id, source)? } } }
+    fn unload_shader_3d(id: fletch_core.Shader3DId) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.unload_shader_3d(id) } } }
+    fn is_shader_3d_valid(id: fletch_core.Shader3DId) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { ctx => ctx.shaders_3d.is_valid(id) } } }
+    fn set_shader_3d_f32(id: fletch_core.Shader3DId, name: str, value: f32) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_f32(id, name, value) } } }
+    fn set_shader_3d_vec2(id: fletch_core.Shader3DId, name: str, v: math.Vec2) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec2(id, name, v) } } }
+    fn set_shader_3d_vec3(id: fletch_core.Shader3DId, name: str, v: math.Vec3) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec3(id, name, v) } } }
+    fn set_shader_3d_vec4(id: fletch_core.Shader3DId, name: str, v: math.Vec4) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec4(id, name, v) } } }
+    fn set_shader_3d_vec4_at(id: fletch_core.Shader3DId, name: str, index: u32, v: math.Vec4) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec4_at(id, name, index, v) } } }
+    fn set_shader_3d_color(id: fletch_core.Shader3DId, name: str, c: fletch_core.Rgba) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_color(id, name, c) } } }
+    fn set_shader_3d_texture(id: fletch_core.Shader3DId, tex: fletch_core.TextureId) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_aux_texture(id, tex) } } }
+    fn set_shader_3d_texture_slot(id: fletch_core.Shader3DId, slot: u32, tex: fletch_core.TextureId) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_aux_texture_slot(id, slot, tex) } } }
+    fn set_shader_3d_scene_depth(id: fletch_core.Shader3DId, depth_tex: fletch_core.TextureId) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_scene_depth_texture(id, depth_tex) } } }
+    fn begin_shader_mode_3d(id: fletch_core.Shader3DId, time: f32) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.begin_shader_mode_3d(id, time) } } }
+    fn end_shader_mode_3d() { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.end_shader_mode_3d() } } }
+    fn push_triangle_3d(v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, texture: fletch_core.TextureId) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.batch3d.push_triangle(v0, v1, v2, texture) } } }
+    fn push_quad_3d(v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, v3: fletch_3d.Vertex3D, texture: fletch_core.TextureId) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.batch3d.push_quad(v0, v1, v2, v3, texture) } } }
     fn push_mesh_3d(mesh: fletch_3d.Mesh3D, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba) {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
@@ -1027,222 +411,54 @@ pub layer fletch_android.App(title: str, width: u32, height: u32): fletch_2d.Dra
             }
         }
     }
-    fn flush_3d() {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.flush_3d() }
-        }
-    }
-    fn load_texture_from_image(img: image.Image) -> fletch_core.TextureId {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.load_texture(img) }
-        }
-    }
-    fn load_texture_srgb(img: image.Image) -> fletch_core.TextureId {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.load_texture_srgb(img) }
-        }
-    }
+    fn flush_3d() { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.flush_3d() } } }
+    fn load_texture_from_image(img: image.Image) -> fletch_core.TextureId { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_texture(img) } } }
+    fn load_texture_srgb(img: image.Image) -> fletch_core.TextureId { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_texture_srgb(img) } } }
     fn supports_compressed_texture(format: fletch_core.CompressedTextureFormat) -> bool {
         provide { AndroidVkSys() } { Shared.with_mutex(state) { ctx => ctx.supports_compressed_texture(format) } }
     }
-    fn load_texture_compressed(width: u32, height: u32, format: fletch_core.CompressedTextureFormat, mip_bytes: [u8], mip_offsets: [u64], mip_sizes: [u64]) -> fletch_core.TextureId {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.load_texture_compressed(width, height, format, mip_bytes, mip_offsets, mip_sizes) }
-        }
-    }
-    fn update_texture(id: fletch_core.TextureId, img: image.Image) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.update_texture(id, img) }
-        }
-    }
-    fn update_texture_rec(id: fletch_core.TextureId, rec: fletch_core.Rect, pixels: [u8]) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.update_texture_rec(id, rec, pixels) }
-        }
-    }
-    fn set_texture_filter(id: fletch_core.TextureId, filter: fletch_core.TextureFilter) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.set_texture_filter(id, filter) }
-        }
-    }
-    fn set_texture_wrap(id: fletch_core.TextureId, wrap: fletch_core.TextureWrap) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.set_texture_wrap(id, wrap) }
-        }
-    }
-    fn set_texture_anisotropy(id: fletch_core.TextureId, max_anisotropy: u32) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.set_texture_anisotropy(id, max_anisotropy) }
-        }
-    }
-    fn gen_texture_mipmaps(id: fletch_core.TextureId) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.gen_texture_mipmaps(id) }
-        }
-    }
-    fn unload_texture(id: fletch_core.TextureId) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.unload_texture(id) }
-        }
-    }
-    fn is_texture_valid(id: fletch_core.TextureId) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { ctx => ctx.is_texture_valid(id) }
-        }
-    }
-    fn begin_blend_mode(mode: fletch_core.BlendMode) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.begin_blend_mode(mode) }
-        }
-    }
-    fn end_blend_mode() {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.end_blend_mode() }
-        }
-    }
-    fn clear_stencil(val: u8) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.clear_stencil_impl(val) }
-        }
-    }
-    fn set_stencil_mode(mode: fletch_2d.StencilMode) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.set_stencil_mode_impl(mode) }
-        }
-    }
+    fn load_texture_compressed(width: u32, height: u32, format: fletch_core.CompressedTextureFormat, mip_bytes: [u8], mip_offsets: [u64], mip_sizes: [u64]) -> fletch_core.TextureId { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_texture_compressed(width, height, format, mip_bytes, mip_offsets, mip_sizes) } } }
+    fn update_texture(id: fletch_core.TextureId, img: image.Image) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.update_texture(id, img) } } }
+    fn update_texture_rec(id: fletch_core.TextureId, rec: fletch_core.Rect, pixels: [u8]) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.update_texture_rec(id, rec, pixels) } } }
+    fn set_texture_filter(id: fletch_core.TextureId, filter: fletch_core.TextureFilter) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_texture_filter(id, filter) } } }
+    fn set_texture_wrap(id: fletch_core.TextureId, wrap: fletch_core.TextureWrap) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_texture_wrap(id, wrap) } } }
+    fn set_texture_anisotropy(id: fletch_core.TextureId, max_anisotropy: u32) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_texture_anisotropy(id, max_anisotropy) } } }
+    fn gen_texture_mipmaps(id: fletch_core.TextureId) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.gen_texture_mipmaps(id) } } }
+    fn unload_texture(id: fletch_core.TextureId) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.unload_texture(id) } } }
+    fn is_texture_valid(id: fletch_core.TextureId) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { ctx => ctx.is_texture_valid(id) } } }
+    fn begin_blend_mode(mode: fletch_core.BlendMode) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.begin_blend_mode(mode) } } }
+    fn end_blend_mode() { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.end_blend_mode() } } }
+    fn clear_stencil(val: u8) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.clear_stencil_impl(val) } } }
+    fn set_stencil_mode(mode: fletch_2d.StencilMode) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_stencil_mode_impl(mode) } } }
     fn stencil_mode() -> fletch_2d.StencilMode {
         Shared.with_mutex(state) { ctx => ctx.stencil_mode_impl() }
     }
-    fn begin_scissor_mode(x: i32, y: i32, w: i32, h: i32) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.begin_scissor_mode(x, y, w, h) }
-        }
-    }
-    fn end_scissor_mode() {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.end_scissor_mode() }
-        }
-    }
-    fn load_render_texture(rt_w: u32, rt_h: u32) -> fletch_core.RenderTextureId {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.load_render_texture(rt_w, rt_h) }
-        }
-    }
-    fn load_render_texture_msaa(rt_w: u32, rt_h: u32, samples: u32) -> fletch_core.RenderTextureId {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.load_render_texture_msaa(rt_w, rt_h, samples) }
-        }
-    }
-    fn load_render_texture_hdr(rt_w: u32, rt_h: u32, samples: u32) -> fletch_core.RenderTextureId {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.load_render_texture_hdr(rt_w, rt_h, samples) }
-        }
-    }
-    fn copy_render_texture_depth(src: fletch_core.RenderTextureId, dst: fletch_core.RenderTextureId) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.copy_render_texture_depth(src, dst) }
-        }
-    }
-    fn copy_render_texture_color(src: fletch_core.RenderTextureId, dst: fletch_core.RenderTextureId) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.copy_render_texture_color(src, dst) }
-        }
-    }
-    fn unload_render_texture(rt: fletch_core.RenderTextureId) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.unload_render_texture(rt) }
-        }
-    }
-    fn is_render_texture_valid(rt: fletch_core.RenderTextureId) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { ctx => ctx.is_render_texture_valid(rt) }
-        }
-    }
-    fn begin_texture_mode(rt: fletch_core.RenderTextureId) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.begin_texture_mode(rt) }
-        }
-    }
-    fn end_texture_mode() {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.end_texture_mode() }
-        }
-    }
-    fn load_shader_wgsl(id: str, source: str) -> fletch_core.ShaderId fails { fletch_2d.ShaderError } {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.load_shader_wgsl(id, source)? }
-        }
-    }
-    fn unload_shader(id: fletch_core.ShaderId) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.unload_shader(id) }
-        }
-    }
-    fn is_shader_valid(id: fletch_core.ShaderId) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { ctx => ctx.shaders.is_valid(id) }
-        }
-    }
-    fn set_shader_f32(id: fletch_core.ShaderId, name: str, value: f32) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.shaders.set_f32(id, name, value) }
-        }
-    }
-    fn set_shader_vec2(id: fletch_core.ShaderId, name: str, v: math.Vec2) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.shaders.set_vec2(id, name, v) }
-        }
-    }
-    fn set_shader_vec3(id: fletch_core.ShaderId, name: str, v: math.Vec3) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.shaders.set_vec3(id, name, v) }
-        }
-    }
-    fn set_shader_vec4(id: fletch_core.ShaderId, name: str, v: math.Vec4) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.shaders.set_vec4(id, name, v) }
-        }
-    }
-    fn set_shader_color(id: fletch_core.ShaderId, name: str, c: fletch_core.Rgba) -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.shaders.set_color(id, name, c) }
-        }
-    }
-    fn draw_shader(id: fletch_core.ShaderId, time: f32, seed: f32) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.draw_shader_impl(id, .None, time, seed) }
-        }
-    }
-    fn draw_shader_quad(id: fletch_core.ShaderId, dst: fletch_core.RectF, time: f32, seed: f32) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.draw_shader_impl(id, .Some(dst), time, seed) }
-        }
-    }
-    fn draw_shader_texture(id: fletch_core.ShaderId, tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32, seed: f32) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.draw_shader_texture_impl(id, tex, dst, time, seed) }
-        }
-    }
-    fn draw_shader_texture_depth(id: fletch_core.ShaderId, tex: fletch_core.TextureId, depth_tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32, seed: f32) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.draw_shader_texture_depth_impl(id, tex, depth_tex, dst, time, seed) }
-        }
-    }
-    fn draw_shader_quads(id: fletch_core.ShaderId, tex: fletch_core.TextureId, quads: [fletch_2d.ShaderQuad2D], time: f32, seed: f32) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.draw_shader_quads_impl(id, tex, quads, time, seed) }
-        }
-    }
-    fn draw_postfx(pass: fletch_2d.PostFxPass, tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.draw_postfx_impl(pass, tex, dst, time) }
-        }
-    }
-    fn draw_postfx_depth(pass: fletch_2d.PostFxPass, tex: fletch_core.TextureId, depth_tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32) {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.draw_postfx_depth_impl(pass, tex, depth_tex, dst, time) }
-        }
-    }
+    fn begin_scissor_mode(x: i32, y: i32, w: i32, h: i32) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.begin_scissor_mode(x, y, w, h) } } }
+    fn end_scissor_mode() { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.end_scissor_mode() } } }
+    fn load_render_texture(rt_w: u32, rt_h: u32) -> fletch_core.RenderTextureId { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_render_texture(rt_w, rt_h) } } }
+    fn load_render_texture_msaa(rt_w: u32, rt_h: u32, samples: u32) -> fletch_core.RenderTextureId { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_render_texture_msaa(rt_w, rt_h, samples) } } }
+    fn load_render_texture_hdr(rt_w: u32, rt_h: u32, samples: u32) -> fletch_core.RenderTextureId { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_render_texture_hdr(rt_w, rt_h, samples) } } }
+    fn copy_render_texture_depth(src: fletch_core.RenderTextureId, dst: fletch_core.RenderTextureId) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.copy_render_texture_depth(src, dst) } } }
+    fn copy_render_texture_color(src: fletch_core.RenderTextureId, dst: fletch_core.RenderTextureId) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.copy_render_texture_color(src, dst) } } }
+    fn unload_render_texture(rt: fletch_core.RenderTextureId) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.unload_render_texture(rt) } } }
+    fn is_render_texture_valid(rt: fletch_core.RenderTextureId) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { ctx => ctx.is_render_texture_valid(rt) } } }
+    fn begin_texture_mode(rt: fletch_core.RenderTextureId) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.begin_texture_mode(rt) } } }
+    fn end_texture_mode() { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.end_texture_mode() } } }
+    fn load_shader_wgsl(id: str, source: str) -> fletch_core.ShaderId fails { fletch_2d.ShaderError } { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_shader_wgsl(id, source)? } } }
+    fn unload_shader(id: fletch_core.ShaderId) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.unload_shader(id) } } }
+    fn is_shader_valid(id: fletch_core.ShaderId) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { ctx => ctx.shaders.is_valid(id) } } }
+    fn set_shader_f32(id: fletch_core.ShaderId, name: str, value: f32) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders.set_f32(id, name, value) } } }
+    fn set_shader_vec2(id: fletch_core.ShaderId, name: str, v: math.Vec2) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders.set_vec2(id, name, v) } } }
+    fn set_shader_vec3(id: fletch_core.ShaderId, name: str, v: math.Vec3) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders.set_vec3(id, name, v) } } }
+    fn set_shader_vec4(id: fletch_core.ShaderId, name: str, v: math.Vec4) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders.set_vec4(id, name, v) } } }
+    fn set_shader_color(id: fletch_core.ShaderId, name: str, c: fletch_core.Rgba) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders.set_color(id, name, c) } } }
+    fn draw_shader(id: fletch_core.ShaderId, time: f32, seed: f32) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_shader_impl(id, .None, time, seed) } } }
+    fn draw_shader_quad(id: fletch_core.ShaderId, dst: fletch_core.RectF, time: f32, seed: f32) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_shader_impl(id, .Some(dst), time, seed) } } }
+    fn draw_shader_texture(id: fletch_core.ShaderId, tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32, seed: f32) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_shader_texture_impl(id, tex, dst, time, seed) } } }
+    fn draw_shader_texture_depth(id: fletch_core.ShaderId, tex: fletch_core.TextureId, depth_tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32, seed: f32) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_shader_texture_depth_impl(id, tex, depth_tex, dst, time, seed) } } }
+    fn draw_shader_quads(id: fletch_core.ShaderId, tex: fletch_core.TextureId, quads: [fletch_2d.ShaderQuad2D], time: f32, seed: f32) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_shader_quads_impl(id, tex, quads, time, seed) } } }
+    fn draw_postfx(pass: fletch_2d.PostFxPass, tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_postfx_impl(pass, tex, dst, time) } } }
+    fn draw_postfx_depth(pass: fletch_2d.PostFxPass, tex: fletch_core.TextureId, depth_tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32) { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_postfx_depth_impl(pass, tex, depth_tex, dst, time) } } }
     fn is_key_down(k: fletch_core.Key) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { ctx => ctx.input.is_key_down(k) } } }
     fn is_key_pressed(k: fletch_core.Key) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { ctx => ctx.input.is_key_pressed(k) } } }
     fn is_key_pressed_repeat(k: fletch_core.Key) -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { ctx => ctx.input.is_key_pressed_repeat(k) } } }
@@ -1296,105 +512,28 @@ pub layer fletch_android.App(title: str, width: u32, height: u32): fletch_2d.Dra
     fn poll_events() {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
-                fletch_vk.drain_vk_events(mut ctx)
-                let now = AndroidSys.now_ns()
-                let dt_ns = if now > ctx.last_ns { now - ctx.last_ns } else { 0u64 }
-                ctx.last_ns = now
-                ctx.clock.step((dt_ns.to_f64() / 1000000000.0).to_f32())
-                ctx.events_polled = true
+                ctx.step_events_and_clock(); ctx.events_polled = true
             }
         }
     }
     fn begin_drawing() {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
-                if !ctx.events_polled {
-                    fletch_vk.drain_vk_events(mut ctx)
-                    let now = AndroidSys.now_ns()
-                    let dt_ns = if now > ctx.last_ns { now - ctx.last_ns } else { 0u64 }
-                    ctx.last_ns = now
-                    ctx.clock.step((dt_ns.to_f64() / 1000000000.0).to_f32())
-                }
-                ctx.events_polled = false
-                if ctx.shadow_active || ctx.shadow_failed {
-                    ctx.shadow_active = false
-                    ctx.shadow_failed = false
-                    ctx.shadow_cfg.enabled = false
-                    ctx.batch3d.clear_geometry()
-                    if ctx.vk_active { AndroidSys.shadow_clear(ctx.handle) }
-                }
-                if ctx.handle != 0u64 { AndroidSys.clear_2d(ctx.handle) }
-                ctx.batch3d.clear()
-                while ctx.target_stack.len() > 0u64 {
-                    if ctx.vk_active { AndroidSys.rt_pop_discard(ctx.handle) }
-                    let _ = ctx.target_stack.try_pop()
-                }
-                ctx.frame_failed = AndroidSys.begin_frame(ctx.handle, ctx.clear_color.r, ctx.clear_color.g, ctx.clear_color.b, ctx.clear_color.a) == 0
+                ctx.begin_drawing()
             }
         }
     }
     fn end_drawing() {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
-                ctx.events_polled = false
-                if ctx.shadow_active || ctx.shadow_failed {
-                    ctx.shadow_active = false
-                    ctx.shadow_failed = false
-                    ctx.shadow_cfg.enabled = false
-                    ctx.batch3d.clear_geometry()
-                    if ctx.vk_active { AndroidSys.shadow_clear(ctx.handle) }
-                }
-                if ctx.frame_failed {
-                    if ctx.handle != 0u64 { AndroidSys.clear_2d(ctx.handle) }
-                    ctx.batch3d.clear()
-                    while ctx.target_stack.len() > 0u64 {
-                        if ctx.vk_active { AndroidSys.rt_pop_discard(ctx.handle) }
-                        let _ = ctx.target_stack.try_pop()
-                    }
-                    return
-                }
-                ctx.flush()
-                while ctx.target_stack.len() > 0u64 {
-                    if ctx.vk_active {
-                        if ctx.frame_failed {
-                            AndroidSys.rt_pop_discard(ctx.handle)
-                        } else if AndroidSys.rt_end(ctx.handle) == 0 {
-                            ctx.frame_failed = true
-                        }
-                    }
-                    let _ = ctx.target_stack.try_pop()
-                }
-                if ctx.frame_failed {
-                    if ctx.handle != 0u64 { AndroidSys.clear_2d(ctx.handle) }
-                    ctx.batch3d.clear()
-                    return
-                }
-                if AndroidSys.end_frame(ctx.handle) == 0 {
-                    ctx.frame_failed = true
-                }
+                ctx.present_frame()
             }
         }
     }
-    fn is_active() -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { ctx => ctx.handle != 0u64 }
-        }
-    }
-    fn hide_cursor() {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.input.set_cursor_hidden(true) }
-        }
-    }
-    fn show_cursor() {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.input.set_cursor_hidden(false) }
-        }
-    }
-    fn disable_cursor() {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.input.set_cursor_locked(true) }
-        }
-    }
+    fn is_active() -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { ctx => ctx.handle != 0u64 } } }
+    fn hide_cursor() { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.input.set_cursor_hidden(true) } } }
+    fn show_cursor() { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.input.set_cursor_hidden(false) } } }
+    fn disable_cursor() { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.input.set_cursor_locked(true) } } }
     fn enable_cursor() {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { mut ctx =>
@@ -1406,11 +545,7 @@ pub layer fletch_android.App(title: str, width: u32, height: u32): fletch_2d.Dra
     fn toggle_fullscreen() {}
     fn set_window_title(_title: str) {}
     fn set_window_size(_w: u32, _h: u32) {}
-    fn take_screenshot_image() -> image.Image {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { mut ctx => ctx.snapshot_image() }
-        }
-    }
+    fn take_screenshot_image() -> image.Image { provide { AndroidVkSys() } { Shared.with_mutex(state) { mut ctx => ctx.snapshot_image() } } }
     fn window_backend() -> u32 {
         provide { AndroidVkSys() } {
             Shared.with_mutex(state) { ctx =>
@@ -1432,14 +567,6 @@ pub layer fletch_android.App(title: str, width: u32, height: u32): fletch_2d.Dra
             }
         }
     }
-    fn vulkan_is_active() -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { ctx => fletch_vk.vk_is_live(ctx) }
-        }
-    }
-    fn last_frame_failed() -> bool {
-        provide { AndroidVkSys() } {
-            Shared.with_mutex(state) { ctx => ctx.frame_failed }
-        }
-    }
+    fn vulkan_is_active() -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { ctx => fletch_vk.vk_is_live(ctx) } } }
+    fn last_frame_failed() -> bool { provide { AndroidVkSys() } { Shared.with_mutex(state) { ctx => ctx.frame_failed } } }
 }
