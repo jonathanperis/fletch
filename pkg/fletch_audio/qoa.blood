@@ -129,11 +129,12 @@ pub fn qoa_encode_stereo_f32(sample_rate: u32, stereo: [f32]) -> Vec<u8> {
         let frame_len = std.num.min(total_frames - pos, QOA_FRAME_LEN)
         let num_slices = (frame_len + QOA_SLICE_LEN - 1u64) / QOA_SLICE_LEN
         let fsize = 8u64 + 2u64 * 16u64 + num_slices * 2u64 * 8u64
-        // Frame header: channels (1B) + sample_rate (3B) + fsamples (2B) + fsize (2B)
+        // Frame header: channels (1B) + sample_rate (3B, clamped to 24-bit max) + fsamples (2B) + fsize (2B)
+        let sr_c = std.num.clamp(sr, 1u32, 0xFFFFFFu32)
         out.push(2u8)
-        out.push(((sr >> 16u32) & 0xFFu32).to_u8())
-        out.push(((sr >> 8u32) & 0xFFu32).to_u8())
-        out.push((sr & 0xFFu32).to_u8())
+        out.push(((sr_c >> 16u32) & 0xFFu32).to_u8())
+        out.push(((sr_c >> 8u32) & 0xFFu32).to_u8())
+        out.push((sr_c & 0xFFu32).to_u8())
         out.push(((frame_len >> 8u64) & 0xFFu64).to_u8())
         out.push((frame_len & 0xFFu64).to_u8())
         out.push(((fsize >> 8u64) & 0xFFu64).to_u8())
@@ -315,7 +316,8 @@ pub fn QoaStream.seek_frame(mut s: QoaStream, frame_idx: u64) -> bool {
         if ch == 0u64 || ch > QOA_MAX_CHANNELS { return false }
         let fsamples = (qoa_read_u16_be(s.data, pos + 4u64) ?? 0u16).to_u64()
         let fsize = (qoa_read_u16_be(s.data, pos + 6u64) ?? 0u16).to_u64()
-        let min_fsize = 8u64 + ch * 16u64
+        let num_slices = (fsamples + QOA_SLICE_LEN - 1u64) / QOA_SLICE_LEN
+        let min_fsize = 8u64 + ch * 16u64 + num_slices * ch * 8u64
         if fsamples == 0u64 || fsamples > QOA_FRAME_LEN || fsize < min_fsize || fsize > s.data.len() - pos {
             return false
         }
@@ -363,6 +365,7 @@ pub fn QoaStream.decode_next_frame(mut s: QoaStream, mut out_stereo: [f32]) -> u
         }
     }
 
+    let inv_g = if ch > 2u64 { 1.0f32 / (1.0f32 + 0.70710678f32 * ((ch - 2u64).to_f32() * 0.5f32)) } else { 1.0f32 }
     if ch > 2u64 {
         for fi in 0..fsamples {
             let base = fi * 2u64
@@ -409,7 +412,6 @@ pub fn QoaStream.decode_next_frame(mut s: QoaStream, mut out_stereo: [f32]) -> u
                     if c == 0u64 { out_stereo[base] = out_f } else { out_stereo[base + 1u64] = out_f }
                 } else {
                     // Downmix >2ch QOA streams into stereo preserving center/surround/LFE energy.
-                    let inv_g = 1.0f32 / (1.0f32 + 0.70710678f32 * ((ch - 2u64).to_f32() * 0.5f32))
                     if c == 0u64 {
                         out_stereo[base] = out_stereo[base] + out_f * inv_g
                     } else if c == 1u64 {
