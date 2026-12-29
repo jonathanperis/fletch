@@ -248,7 +248,12 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
     if snap.joint_states.len() != w.joint_states.len() || snap.joint_ext_states.len() != w.joint_ext_states.len() {
         return false
     }
-    if snap.mc_cap != mc_cap || !snap.gravity_v.is_finite() || !std.f32.is_finite(snap.speculative_margin_val) {
+    if snap.mc_cap != mc_cap || !snap.gravity_v.is_finite() || !std.f32.is_finite(snap.speculative_margin_val) || snap.speculative_margin_val < 0.0f32 {
+        return false
+    }
+    if !std.f32.is_finite(snap.sleep_lin_tol) || snap.sleep_lin_tol < 0.0f32
+        || !std.f32.is_finite(snap.sleep_ang_tol) || snap.sleep_ang_tol < 0.0f32
+        || !std.f32.is_finite(snap.sleep_time_threshold) || snap.sleep_time_threshold < 0.0f32 {
         return false
     }
     if snap.free_list.len() > nb || snap.joint_free.len() > nj || snap.broken_joints.len() > nj {
@@ -257,18 +262,34 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
     if snap.rc_pair_count > w.recycle_cache.prev_keys.len() || snap.rc_contact_count > w.recycle_cache.prev_contacts.len() {
         return false
     }
-    // Validate hull/compound handle liveness and finiteness before mutating `w`.
+    // Validate hull/compound handle liveness, finiteness, and physical invariants before mutating `w`.
     for i in 0..nb {
         let b: view Body3D = snap.bodies[i]
         if !b.alive { continue }
         if !b.pos.is_finite() || !b.vel.is_finite() || !b.ang_vel.is_finite() || !b.rot.is_finite() || !std.f32.is_finite(b.inv_mass) || b.inv_mass < 0.0f32 {
             return false
         }
-        match b.shape {
-            .ConvexHull { hull } => { if !w.is_hull_valid(hull) { return false } }
-            .Compound { compound } => { if !w.is_compound_valid(compound) { return false } }
-            _ => {}
+        if !b.inv_inertia_local.is_finite() || b.inv_inertia_local.x < 0.0f32 || b.inv_inertia_local.y < 0.0f32 || b.inv_inertia_local.z < 0.0f32 {
+            return false
         }
+        if !std.f32.is_finite(b.restitution) || b.restitution < 0.0f32
+            || !std.f32.is_finite(b.friction) || b.friction < 0.0f32
+            || !std.f32.is_finite(b.linear_damping) || b.linear_damping < 0.0f32
+            || !std.f32.is_finite(b.angular_damping) || b.angular_damping < 0.0f32 {
+            return false
+        }
+        let q_lsq = b.rot.x * b.rot.x + b.rot.y * b.rot.y + b.rot.z * b.rot.z + b.rot.w * b.rot.w
+        if !std.f32.is_finite(q_lsq) || q_lsq < 1e-6f32 { return false }
+        let sh_ok = match b.shape {
+            .Sphere { radius } => std.f32.is_finite(radius) && radius > 0.0f32,
+            .Box { half_extents } => half_extents.is_finite() && half_extents.x > 0.0f32 && half_extents.y > 0.0f32 && half_extents.z > 0.0f32,
+            .Capsule { radius, half_height } => std.f32.is_finite(radius) && radius > 0.0f32 && std.f32.is_finite(half_height) && half_height >= 0.0f32,
+            .Cylinder { radius, half_height } => std.f32.is_finite(radius) && radius > 0.0f32 && std.f32.is_finite(half_height) && half_height > 0.0f32,
+            .TaperedCapsule { bottom_radius, top_radius, half_height } => std.f32.is_finite(bottom_radius) && bottom_radius > 0.0f32 && std.f32.is_finite(top_radius) && top_radius > 0.0f32 && std.f32.is_finite(half_height) && half_height >= 0.0f32,
+            .ConvexHull { hull } => w.is_hull_valid(hull),
+            .Compound { compound } => w.is_compound_valid(compound),
+        }
+        if !sh_ok { return false }
     }
     // Validate free_list bounds, uniqueness (via w.body_counts scratch), and dead-slot liveness.
     let bc_len = w.body_counts.len()
@@ -1287,9 +1308,11 @@ pub fn PhysicsSnapshot3D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot3D> {
     if nmc.to_u64() > mc_cap { return .None }
     snap.mc_stamp = mc_stamp
     snap.mc_cap = mc_cap
+    let mc_seen: Vec<bool> = Vec.filled(mc_cap, false)
     for _i in 0..nmc.to_u64() {
         let .Some(slot) = sc_u32(bytes, mut cur) else { return .None }
-        if slot.to_u64() >= mc_cap { return .None }
+        if slot.to_u64() >= mc_cap || mc_seen[slot.to_u64()] { return .None }
+        mc_seen[slot.to_u64()] = true
         let .Some(key) = sc_u64(bytes, mut cur) else { return .None }
         let .Some(ga) = sc_u32(bytes, mut cur) else { return .None }
         let .Some(gb) = sc_u32(bytes, mut cur) else { return .None }

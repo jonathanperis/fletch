@@ -653,6 +653,99 @@ pub fn draw_lantern_hollow_hud(
     }
 }
 
+/// Reusable offscreen HDR render targets and scratch geometry buffers for `LanternHollow`.
+pub struct LanternHollowRenderTargets {
+    pub width: u32
+    pub height: u32
+    pub rt_scene: fletch_core.RenderTextureId
+    pub rt_bloom_a: fletch_core.RenderTextureId
+    pub rt_bloom_b: fletch_core.RenderTextureId
+    pub rt_fx: fletch_core.RenderTextureId
+    pub quads: Vec<fletch_2d.ShaderQuad2D>
+    pub swing_path: fletch_2d.Path2D
+    pub cloak_path: fletch_2d.Path2D
+    pub pscratch: fletch_2d.PathScratch
+}
+
+/// Allocates reusable HDR render targets and scratch buffers sized to `w x h`.
+pub fn LanternHollowRenderTargets.create(w: u32, h: u32) -> LanternHollowRenderTargets needs { fletch_2d.Draw } {
+    let hw = std.num.max(w / 2u32, 1u32)
+    let hh = std.num.max(h / 2u32, 1u32)
+    let qw = std.num.max(w / 4u32, 1u32)
+    let qh = std.num.max(h / 4u32, 1u32)
+    LanternHollowRenderTargets {
+        width: w,
+        height: h,
+        rt_scene: fletch_2d.load_render_texture_hdr(w, h, 1u32),
+        rt_bloom_a: fletch_2d.load_render_texture_hdr(hw, hh, 1u32),
+        rt_bloom_b: fletch_2d.load_render_texture_hdr(qw, qh, 1u32),
+        rt_fx: fletch_2d.load_render_texture_hdr(w, h, 1u32),
+        quads: Vec.with_capacity(40u64),
+        swing_path: fletch_2d.Path2D.new(),
+        cloak_path: fletch_2d.Path2D.new(),
+        pscratch: fletch_2d.PathScratch.new(),
+    }
+}
+
+/// Renders one HDR Lantern Hollow frame reusing `rts` without allocating render targets or scratch buffers.
+pub fn LanternHollowRenderTargets.render(
+    mut rts: LanternHollowRenderTargets,
+    sim: LanternHollowSim,
+    sprite_sh: fletch_core.ShaderId,
+    haze_sh: fletch_core.ShaderId,
+    sdf_sh: fletch_core.ShaderId,
+    sdf_atlas: fletch_2d.FontAtlas,
+    show_inspector: bool,
+) needs { fletch_2d.Draw } {
+    let fw = rts.width.to_f32()
+    let fh = rts.height.to_f32()
+    let hw = std.num.max(rts.width / 2u32, 1u32)
+    let hh = std.num.max(rts.height / 2u32, 1u32)
+    let qw = std.num.max(rts.width / 4u32, 1u32)
+    let qh = std.num.max(rts.height / 4u32, 1u32)
+    let full_dst = fletch_core.RectF.new(0.0f32, 0.0f32, fw, fh)
+    let half_dst = fletch_core.RectF.new(0.0f32, 0.0f32, hw.to_f32(), hh.to_f32())
+    let qtr_dst = fletch_core.RectF.new(0.0f32, 0.0f32, qw.to_f32(), qh.to_f32())
+
+    fletch_2d.begin_texture_mode(rts.rt_scene)
+    fletch_2d.clear_background(fletch_core.Rgba.rgb(6u8, 11u8, 26u8))
+    draw_lantern_hollow_scene(sim, sprite_sh, haze_sh, fw, fh, mut rts.quads, mut rts.swing_path, mut rts.cloak_path, mut rts.pscratch)
+    fletch_2d.end_texture_mode()
+
+    fletch_2d.begin_texture_mode(rts.rt_bloom_a)
+    fletch_2d.clear_background(fletch_core.BLANK)
+    fletch_2d.draw_postfx(fletch_2d.PostFxPass.dual_kawase_down(1.12f32, 0.42f32, 1.35f32), fletch_2d.render_texture_color(rts.rt_scene), half_dst, sim.time_sec)
+    fletch_2d.end_texture_mode()
+
+    fletch_2d.begin_texture_mode(rts.rt_bloom_b)
+    fletch_2d.clear_background(fletch_core.BLANK)
+    fletch_2d.draw_postfx(fletch_2d.PostFxPass.dual_kawase_down(0.0f32, 0.0f32, 1.55f32), fletch_2d.render_texture_color(rts.rt_bloom_a), qtr_dst, sim.time_sec)
+    fletch_2d.end_texture_mode()
+
+    fletch_2d.begin_texture_mode(rts.rt_fx)
+    fletch_2d.clear_background(fletch_core.BLANK)
+    fletch_2d.draw_postfx(fletch_2d.PostFxPass.passthrough(), fletch_2d.render_texture_color(rts.rt_scene), full_dst, sim.time_sec)
+    fletch_2d.begin_blend_mode(.Additive)
+    fletch_2d.draw_postfx(fletch_2d.PostFxPass.dual_kawase_up(0.42f32, 1.55f32), fletch_2d.render_texture_color(rts.rt_bloom_b), full_dst, sim.time_sec)
+    fletch_2d.end_blend_mode()
+    fletch_2d.end_texture_mode()
+
+    fletch_2d.clear_background(fletch_core.BLACK)
+    // `draw_rectangle_rec` colors are already sRGB-encoded, so use `gamma = 1.05` (no double gamma lift)
+    // to preserve deep twilight contrast while HDR lantern cores (> 1.5) bloom smoothly through AgX.
+    fletch_2d.draw_postfx(fletch_2d.PostFxPass.agx(0.96f32, 1.24f32, 1.05f32, 1.22f32), fletch_2d.render_texture_color(rts.rt_fx), full_dst, sim.time_sec)
+
+    draw_lantern_hollow_hud(sim, sdf_atlas, sdf_sh, fw, fh, show_inspector)
+}
+
+/// Releases all offscreen HDR render targets owned by `rts`.
+pub fn LanternHollowRenderTargets.destroy(mut rts: LanternHollowRenderTargets) needs { fletch_2d.Draw } {
+    let _ = fletch_2d.unload_render_texture(rts.rt_fx)
+    let _ = fletch_2d.unload_render_texture(rts.rt_bloom_b)
+    let _ = fletch_2d.unload_render_texture(rts.rt_bloom_a)
+    let _ = fletch_2d.unload_render_texture(rts.rt_scene)
+}
+
 /// Full HDR render pipeline: renders `draw_lantern_hollow_scene` to an `RGBA16F` RT, runs Dual-Kawase bloom
 /// + AgX tone mapping to the active main framebuffer, then draws crisp GPU SDF HUD on top.
 pub fn render_lantern_hollow_frame_hdr(
@@ -665,58 +758,7 @@ pub fn render_lantern_hollow_frame_hdr(
     h: u32,
     show_inspector: bool,
 ) needs { fletch_2d.Draw } {
-    let fw = w.to_f32()
-    let fh = h.to_f32()
-    let hw = std.num.max(w / 2u32, 1u32)
-    let hh = std.num.max(h / 2u32, 1u32)
-    let qw = std.num.max(w / 4u32, 1u32)
-    let qh = std.num.max(h / 4u32, 1u32)
-    let full_dst = fletch_core.RectF.new(0.0f32, 0.0f32, fw, fh)
-    let half_dst = fletch_core.RectF.new(0.0f32, 0.0f32, hw.to_f32(), hh.to_f32())
-    let qtr_dst = fletch_core.RectF.new(0.0f32, 0.0f32, qw.to_f32(), qh.to_f32())
-
-    let rt_scene = fletch_2d.load_render_texture_hdr(w, h, 1u32)
-    let rt_bloom_a = fletch_2d.load_render_texture_hdr(hw, hh, 1u32)
-    let rt_bloom_b = fletch_2d.load_render_texture_hdr(qw, qh, 1u32)
-    let rt_fx = fletch_2d.load_render_texture_hdr(w, h, 1u32)
-
-    let quads: Vec<fletch_2d.ShaderQuad2D> = Vec.with_capacity(40u64)
-    let swing_path = fletch_2d.Path2D.new()
-    let cloak_path = fletch_2d.Path2D.new()
-    let pscratch = fletch_2d.PathScratch.new()
-
-    fletch_2d.begin_texture_mode(rt_scene)
-    fletch_2d.clear_background(fletch_core.Rgba.rgb(6u8, 11u8, 26u8))
-    draw_lantern_hollow_scene(sim, sprite_sh, haze_sh, fw, fh, mut quads, mut swing_path, mut cloak_path, mut pscratch)
-    fletch_2d.end_texture_mode()
-
-    fletch_2d.begin_texture_mode(rt_bloom_a)
-    fletch_2d.clear_background(fletch_core.BLANK)
-    fletch_2d.draw_postfx(fletch_2d.PostFxPass.dual_kawase_down(1.12f32, 0.42f32, 1.35f32), fletch_2d.render_texture_color(rt_scene), half_dst, sim.time_sec)
-    fletch_2d.end_texture_mode()
-
-    fletch_2d.begin_texture_mode(rt_bloom_b)
-    fletch_2d.clear_background(fletch_core.BLANK)
-    fletch_2d.draw_postfx(fletch_2d.PostFxPass.dual_kawase_down(0.0f32, 0.0f32, 1.55f32), fletch_2d.render_texture_color(rt_bloom_a), qtr_dst, sim.time_sec)
-    fletch_2d.end_texture_mode()
-
-    fletch_2d.begin_texture_mode(rt_fx)
-    fletch_2d.clear_background(fletch_core.BLANK)
-    fletch_2d.draw_postfx(fletch_2d.PostFxPass.passthrough(), fletch_2d.render_texture_color(rt_scene), full_dst, sim.time_sec)
-    fletch_2d.begin_blend_mode(.Additive)
-    fletch_2d.draw_postfx(fletch_2d.PostFxPass.dual_kawase_up(0.42f32, 1.55f32), fletch_2d.render_texture_color(rt_bloom_b), full_dst, sim.time_sec)
-    fletch_2d.end_blend_mode()
-    fletch_2d.end_texture_mode()
-
-    fletch_2d.clear_background(fletch_core.BLACK)
-    // `draw_rectangle_rec` colors are already sRGB-encoded, so use `gamma = 1.05` (no double gamma lift)
-    // to preserve deep twilight contrast while HDR lantern cores (> 1.5) bloom smoothly through AgX.
-    fletch_2d.draw_postfx(fletch_2d.PostFxPass.agx(0.96f32, 1.24f32, 1.05f32, 1.22f32), fletch_2d.render_texture_color(rt_fx), full_dst, sim.time_sec)
-
-    draw_lantern_hollow_hud(sim, sdf_atlas, sdf_sh, fw, fh, show_inspector)
-
-    let _ = fletch_2d.unload_render_texture(rt_fx)
-    let _ = fletch_2d.unload_render_texture(rt_bloom_b)
-    let _ = fletch_2d.unload_render_texture(rt_bloom_a)
-    let _ = fletch_2d.unload_render_texture(rt_scene)
+    let rts = LanternHollowRenderTargets.create(w, h)
+    rts.render(sim, sprite_sh, haze_sh, sdf_sh, sdf_atlas, show_inspector)
+    rts.destroy()
 }

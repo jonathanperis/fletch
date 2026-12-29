@@ -2180,5 +2180,44 @@ test "W3-09 physics2d static sensor vs solid, WorldContact2D warm-start slots, F
     assert alive_after == 0u64
 }
 
+test "PR60 unmirrored dynamic collider early-break and held drop_through timer decay" {
+    let dt = 1.0f32 / 60.0f32
+
+    // 1. step_with_collision detects overlap between mirrored dynamic body and sorted unmirrored dynamic collider.
+    let pw = PhysicsWorld2D.with_capacities(math.Vec2.ZERO, 32u64, 128u64, 8u64)
+    let cw = CollisionWorld2D.new(32u64)
+    let mb = pw.add_body(Body2DDef.box_dyn(math.Vec2.new(0.0f32, 0.0f32), 0.5f32, 0.5f32, 1.0f32))
+    let _ = cw.spawn_from_body2d(pw, mb, fletch_core.CollisionFilter.world_solid(), fletch_core.SurfacePropId.DEFAULT)
+    // Add a distant mirrored dynamic body to the right and an unmirrored overlapping dynamic collider at x=0.4.
+    let mb_far = pw.add_body(Body2DDef.box_dyn(math.Vec2.new(20.0f32, 0.0f32), 0.5f32, 0.5f32, 1.0f32))
+    let _ = cw.spawn_from_body2d(pw, mb_far, fletch_core.CollisionFilter.world_solid(), fletch_core.SurfacePropId.DEFAULT)
+    let unm_hit = cw.spawn(Collider2DDef.with_motion(Collider2DDef.static_box(math.Vec2.new(0.4f32, 0.0f32), 0.5f32, 0.5f32), .Dynamic))
+    let _ = cw.spawn(Collider2DDef.with_motion(Collider2DDef.static_box(math.Vec2.new(50.0f32, 0.0f32), 0.5f32, 0.5f32), .Dynamic))
+    cw.sync_broadphase()
+    let _ = pw.step_with_collision(mut cw, dt)
+    assert !unm_hit.is_none()
+    let .Some(b_after) = pw.get_body(mb) else { assert false; return }
+    assert b_after.pos.x < -0.05f32
+
+    // 2. Holding drop_through after leaving a one-way platform decrements drop_timer to 0 instead of pinning at 0.2s.
+    let cw_ow = CollisionWorld2D.new(16u64)
+    let _ = cw_ow.spawn(Collider2DDef.one_way_box(math.Vec2.new(0.0f32, 0.0f32), 4.0f32, 0.2f32))
+    let _ = cw_ow.spawn(Collider2DDef.one_way_box(math.Vec2.new(0.0f32, 3.0f32), 4.0f32, 0.2f32))
+    let cfg = CharacterConfig2D.default()
+    let qf = QueryFilter2D.default()
+    let st = CharacterState2D.at(math.Vec2.new(0.0f32, -1.0f32))
+    for _ in 0..15u64 { st.step(cfg, CharacterInput2D.IDLE, cw_ow, qf, dt) }
+    assert st.grounded
+    st.step(cfg, CharacterInput2D { drop_through: true }, cw_ow, qf, dt)
+    assert st.drop_timer > 0.15f32
+    let saw_zero = false
+    for _ in 0..60u64 {
+        st.step(cfg, CharacterInput2D { drop_through: true }, cw_ow, qf, dt)
+        if st.drop_timer == 0.0f32 { saw_zero = true }
+    }
+    assert saw_zero
+}
+
+
 
 
