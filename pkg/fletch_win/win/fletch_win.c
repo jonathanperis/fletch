@@ -1229,8 +1229,11 @@ typedef struct FletchWinCtx {
     int32_t cursor_user_hidden;
     int32_t cursor_locked;
     int32_t raw_input_registered;
+    int32_t raw_abs_valid;
     double raw_mouse_x;
     double raw_mouse_y;
+    double raw_abs_x;
+    double raw_abs_y;
     float mouse_x;
     float mouse_y;
     uint32_t mouse_buttons_down;
@@ -1586,6 +1589,8 @@ static int win_create_main_targets(FletchWinCtx *c, uint32_t w, uint32_t h) {
 static HWND volatile g_win_main_hwnd = NULL;
 static volatile LONG g_win_dpi_inited = 0;
 static volatile LONG g_win_raw_mouse_refs = 0;
+static SRWLOCK g_win_raw_mouse_lock = SRWLOCK_INIT;
+static SRWLOCK g_win_xinput_lock = SRWLOCK_INIT;
 
 static void fletch_win_init_dpi_awareness(void) {
     if (InterlockedCompareExchange(&g_win_dpi_inited, 1, 0) != 0) return;
@@ -1847,13 +1852,32 @@ static LRESULT CALLBACK fletch_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                 RAWINPUT ri;
                 UINT sz = sizeof(ri);
                 if (GetRawInputData((HRAWINPUT)lp, RID_INPUT, &ri, &sz, sizeof(RAWINPUTHEADER)) != (UINT)-1 &&
-                    ri.header.dwType == RIM_TYPEMOUSE &&
-                    (ri.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0u) {
-                    c->raw_mouse_x += (double)ri.data.mouse.lLastX;
-                    c->raw_mouse_y += (double)ri.data.mouse.lLastY;
-                    c->mouse_x = (float)c->raw_mouse_x;
-                    c->mouse_y = (float)c->raw_mouse_y;
-                    win_push_event(c, FLETCH_WIN_EV_MOUSE_MOVE, 0u, c->mouse_x, c->mouse_y);
+                    ri.header.dwType == RIM_TYPEMOUSE) {
+                    if ((ri.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0u) {
+                        c->raw_mouse_x += (double)ri.data.mouse.lLastX;
+                        c->raw_mouse_y += (double)ri.data.mouse.lLastY;
+                        c->mouse_x = (float)c->raw_mouse_x;
+                        c->mouse_y = (float)c->raw_mouse_y;
+                        win_push_event(c, FLETCH_WIN_EV_MOUSE_MOVE, 0u, c->mouse_x, c->mouse_y);
+                    } else {
+                        int is_virt = (ri.data.mouse.usFlags & MOUSE_VIRTUAL_DESKTOP) != 0u;
+                        double span_x = (double)GetSystemMetrics(is_virt ? SM_CXVIRTUALSCREEN : SM_CXSCREEN);
+                        double span_y = (double)GetSystemMetrics(is_virt ? SM_CYVIRTUALSCREEN : SM_CYSCREEN);
+                        if (span_x > 0.0 && span_y > 0.0) {
+                            double ax = ((double)ri.data.mouse.lLastX / 65535.0) * span_x;
+                            double ay = ((double)ri.data.mouse.lLastY / 65535.0) * span_y;
+                            if (c->raw_abs_valid) {
+                                c->raw_mouse_x += ax - c->raw_abs_x;
+                                c->raw_mouse_y += ay - c->raw_abs_y;
+                                c->mouse_x = (float)c->raw_mouse_x;
+                                c->mouse_y = (float)c->raw_mouse_y;
+                                win_push_event(c, FLETCH_WIN_EV_MOUSE_MOVE, 0u, c->mouse_x, c->mouse_y);
+                            }
+                            c->raw_abs_x = ax;
+                            c->raw_abs_y = ay;
+                            c->raw_abs_valid = 1;
+                        }
+                    }
                 }
             }
             return DefWindowProcW(hwnd, msg, wp, lp);
@@ -2245,7 +2269,7 @@ static int win_init_d3d(FletchWinCtx *c, HWND hwnd, uint32_t w, uint32_t h) {
     dsd.DepthEnable = TRUE;
     dsd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
     dsd.DepthFunc = D3D11_COMPARISON_ALWAYS;
-    (void)ID3D11Device_CreateDepthStencilState(c->dev, &dsd, &c->ds_depth_res);
+    if (FAILED(ID3D11Device_CreateDepthStencilState(c->dev, &dsd, &c->ds_depth_res))) return 0;
 
     for (uint32_t m = 0u; m < 8u; m++) {
         D3D11_BLEND_DESC bd;
@@ -2722,8 +2746,11 @@ void fletch_win_destroy(uint64_t handle) {
     if (c->staging_tex != NULL) { ID3D11Texture2D_Release(c->staging_tex); c->staging_tex = NULL; }
     if (c->raw_input_registered) {
         c->raw_input_registered = 0;
-        if (InterlockedDecrement(&g_win_raw_mouse_refs) <= 0) {
-            (void)InterlockedExchange(&g_win_raw_mouse_refs, 0);
+        c->raw_abs_valid = 0;
+        AcquireSRWLockExclusive(&g_win_raw_mouse_lock);
+        g_win_raw_mouse_refs -= 1;
+        if (g_win_raw_mouse_refs <= 0) {
+            g_win_raw_mouse_refs = 0;
             RAWINPUTDEVICE rid;
             rid.usUsagePage = 0x01u;
             rid.usUsage = 0x02u;
@@ -2731,6 +2758,7 @@ void fletch_win_destroy(uint64_t handle) {
             rid.hwndTarget = NULL;
             (void)RegisterRawInputDevices(&rid, 1u, sizeof(rid));
         }
+        ReleaseSRWLockExclusive(&g_win_raw_mouse_lock);
     }
     if (c->cursor_grab != NULL) { DestroyCursor(c->cursor_grab); c->cursor_grab = NULL; }
     if (c->cursor_grabbing != NULL) { DestroyCursor(c->cursor_grabbing); c->cursor_grabbing = NULL; }
@@ -2830,11 +2858,16 @@ uint32_t fletch_win_poll_gamepads(FletchWinGamepad *out_pads, size_t cap) {
     uint64_t now_ms = GetTickCount64();
     uint32_t count = 0u;
     for (DWORD i = 0u; i < (DWORD)max_p; i++) {
-        if (s_xinput_next_probe_ms[i] != 0u && now_ms < s_xinput_next_probe_ms[i]) continue;
+        AcquireSRWLockExclusive(&g_win_xinput_lock);
+        uint64_t next_probe = s_xinput_next_probe_ms[i];
+        ReleaseSRWLockExclusive(&g_win_xinput_lock);
+        if (next_probe != 0u && now_ms < next_probe) continue;
         XINPUT_STATE st;
         memset(&st, 0, sizeof(st));
         if (XInputGetState(i, &st) == ERROR_SUCCESS) {
+            AcquireSRWLockExclusive(&g_win_xinput_lock);
             s_xinput_next_probe_ms[i] = 0u;
+            ReleaseSRWLockExclusive(&g_win_xinput_lock);
             FletchWinGamepad *dst = &out_pads[i];
             dst->connected = 1u;
             memcpy(dst->name, "XInput", 6u);
@@ -2862,7 +2895,9 @@ uint32_t fletch_win_poll_gamepads(FletchWinGamepad *out_pads, size_t cap) {
             dst->axes[5] = (float)st.Gamepad.bRightTrigger / 255.0f;
             count += 1u;
         } else {
+            AcquireSRWLockExclusive(&g_win_xinput_lock);
             s_xinput_next_probe_ms[i] = now_ms + 500u;
+            ReleaseSRWLockExclusive(&g_win_xinput_lock);
         }
     }
     return count;
@@ -3630,8 +3665,10 @@ void fletch_win_set_cursor_locked(uint64_t handle, int32_t locked) {
         if (!was_locked) {
             c->raw_mouse_x = (double)c->mouse_x;
             c->raw_mouse_y = (double)c->mouse_y;
+            c->raw_abs_valid = 0;
         }
         if (!c->raw_input_registered) {
+            AcquireSRWLockExclusive(&g_win_raw_mouse_lock);
             RAWINPUTDEVICE rid;
             rid.usUsagePage = 0x01u;
             rid.usUsage = 0x02u;
@@ -3639,17 +3676,21 @@ void fletch_win_set_cursor_locked(uint64_t handle, int32_t locked) {
             rid.hwndTarget = c->hwnd;
             if (RegisterRawInputDevices(&rid, 1u, sizeof(rid))) {
                 c->raw_input_registered = 1;
-                (void)InterlockedIncrement(&g_win_raw_mouse_refs);
+                g_win_raw_mouse_refs += 1;
             }
+            ReleaseSRWLockExclusive(&g_win_raw_mouse_lock);
         }
         win_clip_cursor_to_client(c);
         win_sync_cursor_visibility(c);
     } else {
         c->cursor_locked = 0;
+        c->raw_abs_valid = 0;
         if (c->raw_input_registered) {
             c->raw_input_registered = 0;
-            if (InterlockedDecrement(&g_win_raw_mouse_refs) <= 0) {
-                (void)InterlockedExchange(&g_win_raw_mouse_refs, 0);
+            AcquireSRWLockExclusive(&g_win_raw_mouse_lock);
+            g_win_raw_mouse_refs -= 1;
+            if (g_win_raw_mouse_refs <= 0) {
+                g_win_raw_mouse_refs = 0;
                 RAWINPUTDEVICE rid;
                 rid.usUsagePage = 0x01u;
                 rid.usUsage = 0x02u;
@@ -3657,6 +3698,7 @@ void fletch_win_set_cursor_locked(uint64_t handle, int32_t locked) {
                 rid.hwndTarget = NULL;
                 (void)RegisterRawInputDevices(&rid, 1u, sizeof(rid));
             }
+            ReleaseSRWLockExclusive(&g_win_raw_mouse_lock);
         }
         ClipCursor(NULL);
         if (was_locked && c->hwnd != NULL && !c->offscreen) {
@@ -4073,7 +4115,8 @@ static int win_submit_common(
     ID3D11DeviceContext_IASetPrimitiveTopology(c->ic, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     int active_c3d_tang = (is_3d && c->c3d_active && (size_t)c->c3d_slot < c->sh3d_len &&
         c->shaders_3d[c->c3d_slot].alive && c->shaders_3d[c->c3d_slot].gen == c->c3d_gen &&
-        c->shaders_3d[c->c3d_slot].uses_tangent && c->shaders_3d[c->c3d_slot].il_tang != NULL);
+        c->shaders_3d[c->c3d_slot].uses_tangent && c->shaders_3d[c->c3d_slot].il_tang != NULL &&
+        (!depth_only || c->shaders_3d[c->c3d_slot].vs_shadow != NULL));
     int active_c3d_slot_ok = (is_3d && c->c3d_active && (size_t)c->c3d_slot < c->sh3d_len &&
         c->shaders_3d[c->c3d_slot].alive && c->shaders_3d[c->c3d_slot].gen == c->c3d_gen);
     int use_skin = (had_pending_skin && is_3d && use_static && instanced &&
@@ -5897,6 +5940,7 @@ static int32_t win_shader_draw_quads_ex(
         }
     }
     ID3D11ShaderResourceView *sc_srv = ss->uses_screen ? win_capture_screen_grab(c) : NULL;
+    if (!c->d3d_ready) return 0;
     win_unbind_ps_srvs(c);
     ID3D11DeviceContext_OMSetRenderTargets(c->ic, 1u, &rtv, dsv);
     D3D11_VIEWPORT vp;
@@ -6059,6 +6103,7 @@ int32_t fletch_win_shader_draw_tex_depth(
         }
     }
     ID3D11ShaderResourceView *sc_srv = ss->uses_screen ? win_capture_screen_grab(c) : NULL;
+    if (!c->d3d_ready) return 0;
     win_unbind_ps_srvs(c);
     ID3D11DeviceContext_OMSetRenderTargets(c->ic, 1u, &rtv, dsv);
     D3D11_VIEWPORT vp;

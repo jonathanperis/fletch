@@ -2692,6 +2692,9 @@ static void vk_transition_image_ex(
         } else if (new_l == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
             dst_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
             dst_acc = VK_ACCESS_TRANSFER_WRITE_BIT;
+        } else if (new_l == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
+            dst_stage = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+            dst_acc = 0u;
         }
     } else if (old_l == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
         src_stage = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
@@ -2702,6 +2705,9 @@ static void vk_transition_image_ex(
         } else if (new_l == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
             dst_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
             dst_acc = VK_ACCESS_TRANSFER_READ_BIT;
+        } else if (new_l == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+            dst_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+            dst_acc = VK_ACCESS_TRANSFER_WRITE_BIT;
         }
     } else if (old_l == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
         src_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -2747,6 +2753,9 @@ static void vk_transition_image_ex(
         } else if (new_l == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
             dst_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
             dst_acc = VK_ACCESS_TRANSFER_WRITE_BIT;
+        } else if (new_l == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
+            dst_stage = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+            dst_acc = 0u;
         }
     } else if (old_l == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
         src_stage = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
@@ -2754,6 +2763,9 @@ static void vk_transition_image_ex(
         if (new_l == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
             dst_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
             dst_acc = VK_ACCESS_TRANSFER_WRITE_BIT;
+        } else if (new_l == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+            dst_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            dst_acc = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
         }
     }
     VkImageMemoryBarrier bar = {

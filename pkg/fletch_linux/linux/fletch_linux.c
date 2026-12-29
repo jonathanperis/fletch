@@ -1159,6 +1159,7 @@ static void wl_dnd_drop(void *data, struct wl_data_device *dev) {
     if (win->wl_dnd_offer != NULL && win->wl_dnd_has_uri) {
         int pfd[2];
         if (pipe(pfd) == 0) {
+            (void)fcntl(pfd[0], F_SETFL, O_NONBLOCK);
             wl_data_offer_receive(win->wl_dnd_offer, "text/uri-list", pfd[1]);
             (void)close(pfd[1]);
             (void)wl_display_flush(win->wl_display);
@@ -1168,7 +1169,7 @@ static void wl_dnd_drop(void *data, struct wl_data_device *dev) {
             int eintr = 0;
             int iter = 0;
             while (iter < 5 && total < sizeof(buf) - 1u) {
-                int pr = poll(&pf, 1, 10);
+                int pr = poll(&pf, 1, 2);
                 if (pr < 0 && errno == EINTR) {
                     if (++eintr > 16) break;
                     continue;
@@ -1177,6 +1178,10 @@ static void wl_dnd_drop(void *data, struct wl_data_device *dev) {
                 ssize_t r = read(pfd[0], buf + total, sizeof(buf) - 1u - total);
                 if (r < 0 && errno == EINTR) {
                     if (++eintr > 16) break;
+                    continue;
+                }
+                if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    iter += 1;
                     continue;
                 }
                 if (r <= 0) break;
