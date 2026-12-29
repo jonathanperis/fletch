@@ -16,4 +16,52 @@ test "fletch_vk ABI struct sizes and blend/stencil mappings stay valid" {
     assert vk_mouse_button_from_code(0u32) == .Left
     assert vk_mouse_button_from_code(1u32) == .Right
     assert vk_mouse_button_from_code(2u32) == .Middle
+    assert vk_mouse_button_from_code(3u32) == .Side
+    assert vk_mouse_button_from_code(99u32) == .Extra
+}
+
+test "fletch_vk ABI full struct sizes, RGBA packing, FNV-1a, and filter mappings" {
+    assert std.mem.size_of<VkVertex2D>() == 20u64
+    assert std.mem.size_of<VkUniforms3D>() == 400u64
+    assert std.mem.size_of<VkEnvShadowUniforms>() == 144u64
+    assert std.mem.size_of<VkExt3DUniforms>() == 960u64
+    assert std.mem.size_of<VkShader3DScene>() == 480u64
+    assert std.mem.size_of<VkSkyboxUniforms>() == 128u64
+    assert pack_rgba_u32(fletch_core.Rgba { r: 0x11u8, g: 0x22u8, b: 0x33u8, a: 0x44u8 }) == 0x44332211u32
+    assert fnv1a_bytes([]) == 14695981039346656037u64
+    assert fnv1a_bytes([0x61u8]) != fnv1a_bytes([0x62u8])
+    assert filter_code(.Point) == 0u32
+    assert filter_code(.Bilinear) == 1u32
+    assert filter_code(.Trilinear) == 2u32
+}
+
+test "fletch_vk env/ext/scene/tangent packing preserves shadow, sheen, fog, and IBL fields" {
+    let sh_on = fletch_3d.ShadowConfig.ortho_for_light(math.Vec3.new(0.2f32, 0.9f32, 0.3f32), math.Vec3.ZERO, 8.0f32, 0.1f32, 20.0f32, 512u32, 0.005f32, 0.65f32)
+    let sh_off = fletch_3d.ShadowConfig.default()
+    let sky = fletch_3d.Skybox3D.default()
+    let env_on = pack_vk_env(sh_on, sky, true, 0.75f32)
+    let env_off = pack_vk_env(sh_off, sky, false, 0.25f32)
+    assert env_on.shadow_params[0] > 0.5f32
+    assert env_off.shadow_params[0] < 0.5f32
+    assert env_on.sky_zenith[3] > 0.5f32
+    assert env_off.sky_zenith[3] < 0.5f32
+
+    let ext = fletch_3d.Material3DExt.sheen(fletch_core.Rgba.rgb(255u8, 128u8, 64u8), 1.2f32, 0.4f32)
+    let fog = fletch_3d.Fog3D.off()
+    let csm = fletch_3d.CsmShadowConfig.default()
+    let extra = fletch_3d.ExtraLights3D.empty()
+    let pk_ext = pack_vk_ext(ext, fog, csm, extra)
+    assert pk_ext.sheen_color_rough[0] > pk_ext.sheen_color_rough[2]
+    assert std.f32.abs(pk_ext.sheen_color_rough[3] - 0.4f32) < 1e-4f32
+
+    let sc = fletch_3d.Shader3DSceneUniforms.pack(math.Mat4.IDENTITY, math.Mat4.IDENTITY, math.Vec3.new(1.0f32, 2.0f32, 3.0f32), 0.5f32, fletch_3d.LightRig.default(), sh_off, fog, true)
+    let pk_sc = pack_vk_scene3d(sc)
+    assert std.f32.abs(pk_sc.camera_pos[0] - 1.0f32) < 1e-5f32 && std.f32.abs(pk_sc.camera_pos[2] - 3.0f32) < 1e-5f32
+
+    let tangs: [math.Vec4; 2] = [math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32), math.Vec4.new(0.0f32, 1.0f32, 0.0f32, -1.0f32)]
+    let flat = pack_tangents_f32(tangs)
+    assert flat.len() == 8u64 && flat[0u64] == 1.0f32 && flat[7u64] == -1.0f32
+
+    let m = pack_vk_uniforms_3d(math.Mat4.IDENTITY, math.Vec3.ZERO, fletch_3d.LightRig.default(), fletch_3d.Material3D.default(), fletch_3d.PbrMaterialMaps.default())
+    assert std.f32.abs(m.mvp_w[3] - 1.0f32) < 1e-5f32
 }

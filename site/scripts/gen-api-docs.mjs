@@ -9,6 +9,7 @@ const repoRoot = path.resolve(siteDir, '..');
 const pkgRoot = path.join(repoRoot, 'pkg');
 const checkOnly = process.argv.includes('--check');
 const requireTypeDocs = process.argv.includes('--require-type-docs');
+const requireAllDocs = process.argv.includes('--require-all-docs');
 
 const PURE_ORDER = [
   'fletch_core',
@@ -824,6 +825,22 @@ if (checkOnly) {
     }
     if (missingTypes.length > 0) {
       console.error(`gen-api-docs --require-type-docs: ${missingTypes.length} undocumented types/effects:\n  ${missingTypes.slice(0, 20).join('\n  ')}`);
+      process.exit(1);
+    }
+  }
+  if (requireAllDocs) {
+    const missing = [];
+    for (const p of packages) {
+      for (const m of p.modules) {
+        for (const s of m.symbols) {
+          if (!s.doc) {
+            missing.push(`${p.name}.${s.name} (${m.file}:${s.line})`);
+          }
+        }
+      }
+    }
+    if (missing.length > 0) {
+      console.error(`gen-api-docs --require-all-docs: ${missing.length} undocumented pub symbols:\n  ${missing.slice(0, 40).join('\n  ')}`);
       process.exit(1);
     }
   }
