@@ -1240,3 +1240,76 @@ test "beta16 D3D11 Charlie velvet sheen lifts grazing tint matching Software" {
         }
     }
 }
+
+@target(os: "windows")
+test "beta16 D3D11 built-in PBR sample_env_equirect blurs rough reflections via mipmaps" {
+    let cam = fletch_3d.Camera3D {
+        position: math.Vec3.new(0.0f32, 0.0f32, 3.2f32),
+        target: math.Vec3.ZERO,
+        up: math.Vec3.Y,
+        fovy: 50.0f32,
+        projection: .Perspective,
+        z_near: 0.1f32,
+        z_far: 20.0f32,
+    }
+    let env_img = fletch_2d.gen_image_checked(64u32, 32u32, 2u32, 2u32, fletch_core.Rgba.rgb(255u8, 220u8, 40u8), fletch_core.Rgba.rgb(10u8, 20u8, 180u8))
+    let sphere = fletch_3d.gen_mesh_sphere(1.2f32, 16u32, 24u32, fletch_core.WHITE)
+    let rig = fletch_3d.LightRig.default()
+    rig.ambient_strength = 0.0f32
+    rig.lights[0] = fletch_3d.Light3D.directional(math.Vec3.new(0.0f32, 1.0f32, 0.0f32), fletch_core.BLACK, 0.0f32)
+    let sky = fletch_3d.Skybox3D.default()
+    sky.ibl_strength = 1.0f32
+    provide { fletch_win.WinSys, fletch_win.Offscreen(64u32, 64u32) } {
+        let d3d_on = fletch_win.OffscreenControl.d3d_is_active()
+        let env_tex = fletch_2d.load_texture_from_image(env_img)
+        assert fletch_2d.is_texture_valid(env_tex)
+        assert fletch_2d.gen_texture_mipmaps(env_tex)
+
+        let mat_sharp = fletch_3d.Material3D { albedo: fletch_core.WHITE, metallic: 1.0f32, roughness: 0.05f32, specular: 0.5f32, emissive: fletch_core.BLACK, emissive_strength: 0.0f32 }
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.set_light_rig_3d(rig)
+        fletch_3d.set_env_map_3d(env_tex)
+        fletch_3d.set_ibl_3d(sky)
+        fletch_3d.set_material_3d(mat_sharp)
+        fletch_3d.set_material_ext_3d(fletch_3d.Material3DExt.ggx())
+        fletch_3d.draw_mesh_3d(sphere, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE)
+        fletch_3d.end_mode_3d()
+        let img_sharp = fletch_win.OffscreenControl.snapshot_image()
+
+        let mat_rough = fletch_3d.Material3D { albedo: fletch_core.WHITE, metallic: 1.0f32, roughness: 0.95f32, specular: 0.5f32, emissive: fletch_core.BLACK, emissive_strength: 0.0f32 }
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.set_light_rig_3d(rig)
+        fletch_3d.set_env_map_3d(env_tex)
+        fletch_3d.set_ibl_3d(sky)
+        fletch_3d.set_material_3d(mat_rough)
+        fletch_3d.set_material_ext_3d(fletch_3d.Material3DExt.ggx())
+        fletch_3d.draw_mesh_3d(sphere, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE)
+        fletch_3d.end_mode_3d()
+        let img_rough = fletch_win.OffscreenControl.snapshot_image()
+
+        assert !fletch_win.OffscreenControl.last_frame_failed()
+        if d3d_on {
+            let s_min = 255
+            let s_max = 0
+            let r_min = 255
+            let r_max = 0
+            for y in 22u32..42u32 {
+                for x in 22u32..42u32 {
+                    let ps = fletch_2d.image_get_pixel(img_sharp, x, y)
+                    let pr = fletch_2d.image_get_pixel(img_rough, x, y)
+                    let ls = (ps.r.to_i32() * 3 + ps.g.to_i32() * 6 + ps.b.to_i32()) / 10
+                    let lr = (pr.r.to_i32() * 3 + pr.g.to_i32() * 6 + pr.b.to_i32()) / 10
+                    if ls < s_min { s_min = ls }
+                    if ls > s_max { s_max = ls }
+                    if lr < r_min { r_min = lr }
+                    if lr > r_max { r_max = lr }
+                }
+            }
+            assert s_max > 0 && r_max > 0
+            assert (s_max - s_min) > (r_max - r_min)
+        }
+        let _ = fletch_2d.unload_texture(env_tex)
+    }
+}

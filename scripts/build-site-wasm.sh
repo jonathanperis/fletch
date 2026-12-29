@@ -4,8 +4,40 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${ROOT_DIR}/site/public/wasm"
 SIZES_JSON="${ROOT_DIR}/site/src/data/wasm-sizes.json"
+CHECK_ONLY=0
+CUSTOM_OUT=0
 
-mkdir -p "${OUT_DIR}" "$(dirname "${SIZES_JSON}")"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --check)
+      CHECK_ONLY=1
+      shift
+      ;;
+    --out-dir)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "error: --out-dir requires a directory argument" >&2
+        exit 1
+      fi
+      OUT_DIR="$2"
+      CUSTOM_OUT=1
+      shift 2
+      ;;
+    *)
+      echo "usage: $0 [--check | --out-dir <dir>]" >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [ "${CHECK_ONLY}" -eq 1 ] && [ "${CUSTOM_OUT}" -eq 1 ]; then
+  echo "error: --check and --out-dir cannot be combined" >&2
+  exit 1
+fi
+
+mkdir -p "${OUT_DIR}"
+if [ "${CUSTOM_OUT}" -eq 0 ]; then
+  mkdir -p "$(dirname "${SIZES_JSON}")"
+fi
 
 export PATH="$HOME/.blood/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:/usr/local/opt/llvm/bin:/usr/local/opt/lld/bin:/opt/homebrew/bin:$PATH"
 
@@ -49,6 +81,11 @@ BLOOD_CC="${CC_BIN}" BLOOD_WASM_LD="${LD_BIN}" \
     --target wasm32-unknown-unknown --emit cdylib --release --opt z \
     -o "${OUT_DIR}/lantern_hollow_web.wasm"
 
+if [ "${CUSTOM_OUT}" -eq 1 ]; then
+  ls -lh "${OUT_DIR}/collision_arena_web.wasm" "${OUT_DIR}/fletch_web.wasm" "${OUT_DIR}/nebula_drift_web.wasm" "${OUT_DIR}/terra_bot_web.wasm" "${OUT_DIR}/lantern_hollow_web.wasm"
+  exit 0
+fi
+
 cp "${ROOT_DIR}/pkg/fletch_web/web/bridge.mjs" "${OUT_DIR}/bridge.mjs"
 cp "${ROOT_DIR}/pkg/fletch_web/web/wgsl.mjs" "${OUT_DIR}/wgsl.mjs"
 cp "${ROOT_DIR}/pkg/fletch_web/web/webgl2.mjs" "${OUT_DIR}/webgl2.mjs"
@@ -61,7 +98,7 @@ NEBULA_BYTES="$(wc -c < "${OUT_DIR}/nebula_drift_web.wasm" | tr -d ' ')"
 TERRA_BYTES="$(wc -c < "${OUT_DIR}/terra_bot_web.wasm" | tr -d ' ')"
 LANTERN_BYTES="$(wc -c < "${OUT_DIR}/lantern_hollow_web.wasm" | tr -d ' ')"
 
-cat > "${SIZES_JSON}" <<EOF
+GENERATED_JSON="$(cat <<EOF
 {
   "arena": ${ARENA_BYTES},
   "m15": ${M15_BYTES},
@@ -72,6 +109,23 @@ cat > "${SIZES_JSON}" <<EOF
   "lldMajor": "${LD_MAJOR:-unknown}"
 }
 EOF
+)"
+
+if [ "${CHECK_ONLY}" -eq 1 ]; then
+  if [ ! -f "${SIZES_JSON}" ]; then
+    echo "::error::Missing committed ${SIZES_JSON}" >&2
+    exit 1
+  fi
+  EXPECTED_JSON="$(tr -d '\r' < "${SIZES_JSON}")"
+  if [ "${GENERATED_JSON}" != "${EXPECTED_JSON}" ]; then
+    echo "::error::site/src/data/wasm-sizes.json is out of date with built Wasm32 artifacts" >&2
+    diff -u "${SIZES_JSON}" <(printf '%s\n' "${GENERATED_JSON}") || true
+    exit 1
+  fi
+  echo "ok: site/src/data/wasm-sizes.json matches freshly built Wasm32 artifacts"
+else
+  printf '%s\n' "${GENERATED_JSON}" > "${SIZES_JSON}"
+fi
 
 ls -lh "${OUT_DIR}/collision_arena_web.wasm" "${OUT_DIR}/fletch_web.wasm" "${OUT_DIR}/nebula_drift_web.wasm" "${OUT_DIR}/terra_bot_web.wasm" "${OUT_DIR}/lantern_hollow_web.wasm"
 cat "${SIZES_JSON}"
