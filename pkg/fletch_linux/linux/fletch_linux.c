@@ -221,6 +221,7 @@ typedef struct FletchLinuxWindow {
     float backing_scale;
     uint32_t cursor_id;
     int32_t cursor_hidden;
+    int32_t cursor_user_hidden;
     int32_t cursor_locked;
     int32_t is_fullscreen;
 
@@ -4102,10 +4103,9 @@ void fletch_linux_set_mouse_cursor(uint64_t handle, uint32_t cursor_id) {
 #endif
 }
 
-void fletch_linux_set_cursor_hidden(uint64_t handle, int32_t hidden) {
-    if (handle == 0u) return;
-    FletchLinuxWindow *win = (FletchLinuxWindow *)(uintptr_t)handle;
-    win->cursor_hidden = hidden ? 1 : 0;
+static void fletch_linux_sync_cursor_visibility(uint64_t handle, FletchLinuxWindow *win) {
+    if (win == NULL) return;
+    win->cursor_hidden = (win->cursor_user_hidden || win->cursor_locked) ? 1 : 0;
 #if FLETCH_HAVE_WAYLAND
     if (win->backend == FLETCH_BACKEND_WAYLAND) {
         wl_apply_cursor(win);
@@ -4137,6 +4137,13 @@ void fletch_linux_set_cursor_hidden(uint64_t handle, int32_t hidden) {
 #endif
 }
 
+void fletch_linux_set_cursor_hidden(uint64_t handle, int32_t hidden) {
+    if (handle == 0u) return;
+    FletchLinuxWindow *win = (FletchLinuxWindow *)(uintptr_t)handle;
+    win->cursor_user_hidden = hidden ? 1 : 0;
+    fletch_linux_sync_cursor_visibility(handle, win);
+}
+
 void fletch_linux_set_cursor_locked(uint64_t handle, int32_t locked) {
     if (handle == 0u) return;
     FletchLinuxWindow *win = (FletchLinuxWindow *)(uintptr_t)handle;
@@ -4153,7 +4160,7 @@ void fletch_linux_set_cursor_locked(uint64_t handle, int32_t locked) {
         XFlush(win->x11_display);
     }
 #endif
-    fletch_linux_set_cursor_hidden(handle, win->cursor_locked);
+    fletch_linux_sync_cursor_visibility(handle, win);
 }
 
 void fletch_linux_set_title(uint64_t handle, const char *title) {
