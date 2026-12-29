@@ -861,6 +861,9 @@ pub struct Material3DExt {
     pub sss_strength: f32 = 0.0f32
     pub sss_wrap: f32 = 0.45f32
     pub specular_ior: f32 = 1.0f32
+    pub sheen_color: fletch_core.Rgba = fletch_core.WHITE
+    pub sheen_strength: f32 = 0.0f32
+    pub sheen_roughness: f32 = 0.5f32
 }
 
 /// Returns the default `Material3DExt` configuration or value.
@@ -892,10 +895,20 @@ pub fn Material3DExt.clay_sss(sss_color: fletch_core.Rgba, strength: f32, wrap: 
     }
 }
 
+/// Returns a `Material3DExt` preset enabling Charlie velvet sheen retroreflection.
+pub fn Material3DExt.sheen(sheen_color: fletch_core.Rgba, strength: f32, roughness: f32) -> Material3DExt {
+    Material3DExt {
+        shading_model: .PbrGgx,
+        sheen_color,
+        sheen_strength: std.f32.clamp(sanitize_f32(strength, 0.0f32), 0.0f32, 2.0f32),
+        sheen_roughness: std.f32.clamp(sanitize_f32(roughness, 0.5f32), 0.05f32, 1.0f32),
+    }
+}
+
 /// Returns `true` if this `Material3DExt` is enabled or currently active.
 pub fn Material3DExt.is_active(ext: Material3DExt) -> bool {
     match ext.shading_model {
-        .BlinnPhong => ext.clearcoat > 0.0f32 || ext.sss_strength > 0.0f32,
+        .BlinnPhong => ext.clearcoat > 0.0f32 || ext.sss_strength > 0.0f32 || (ext.sheen_strength > 0.0f32 && (ext.sheen_color.r > 0u8 || ext.sheen_color.g > 0u8 || ext.sheen_color.b > 0u8)),
         .PbrGgx => true,
         .ClaySss => true,
     }
@@ -1097,7 +1110,7 @@ pub fn ExtraLights3D.clear(mut e: ExtraLights3D) {
     e.count = 0u32
 }
 
-/// 944-byte cross-backend extended 3D PBR + Fog + 2-cascade CSM/PCSS + 12 extra lights uniform block.
+/// 960-byte cross-backend extended 3D PBR + Fog + 2-cascade CSM/PCSS + 12 extra lights + Charlie sheen uniform block.
 /// Keeps existing 400B `*Uniforms3D` and 144B `*EnvShadowUniforms` 100% untouched.
 @repr(C)
 pub struct Ext3DUniforms {
@@ -1113,6 +1126,7 @@ pub struct Ext3DUniforms {
     pub csm_params: [f32; 4]
     pub extra_meta: [f32; 4]
     pub extra_lights: [[f32; 4]; 48]
+    pub sheen_color_rough: [f32; 4]
 }
 
 priv fn light_kind_f32(k: LightKind) -> f32 {
@@ -1163,6 +1177,7 @@ pub fn Ext3DUniforms.default() -> Ext3DUniforms {
         csm_params: [0.0f32, 18.0f32, 0.0f32, 0.006f32],
         extra_meta: [0.0f32, 1.0f32, 0.0f32, 0.0f32],
         extra_lights: [z; 48],
+        sheen_color_rough: [0.0f32, 0.0f32, 0.0f32, 0.5f32],
     }
 }
 
@@ -1236,12 +1251,19 @@ pub fn Ext3DUniforms.pack(
             0.0f32,
         ],
         extra_lights: el,
+        sheen_color_rough: [
+            fletch_2d.srgb_to_linear_f32(mat_ext.sheen_color.r.to_f32() / 255.0f32) * std.f32.clamp(sanitize_f32(mat_ext.sheen_strength, 0.0f32), 0.0f32, 2.0f32),
+            fletch_2d.srgb_to_linear_f32(mat_ext.sheen_color.g.to_f32() / 255.0f32) * std.f32.clamp(sanitize_f32(mat_ext.sheen_strength, 0.0f32), 0.0f32, 2.0f32),
+            fletch_2d.srgb_to_linear_f32(mat_ext.sheen_color.b.to_f32() / 255.0f32) * std.f32.clamp(sanitize_f32(mat_ext.sheen_strength, 0.0f32), 0.0f32, 2.0f32),
+            std.f32.clamp(sanitize_f32(mat_ext.sheen_roughness, 0.5f32), 0.05f32, 1.0f32),
+        ],
     }
 }
 
 /// Returns `true` if this `Ext3DUniforms` is enabled or currently active.
 pub fn Ext3DUniforms.is_active(u: view Ext3DUniforms) -> bool {
     u.pbr_ext[0] > 0.5f32 || u.pbr_ext[1] > 0.0f32 || u.pbr_ext[3] > 0.0f32
+        || (u.sheen_color_rough[0] + u.sheen_color_rough[1] + u.sheen_color_rough[2]) > 0.0f32
         || u.fog_color_mode[3] > 0.5f32 || u.extra_meta[0] > 0.5f32
         || u.csm_params[0] > 0.5f32 || u.csm_params[2] > 0.0f32
 }
@@ -1326,6 +1348,23 @@ pub fn eval_pbr_ggx_light(
             spec_r = spec_r * (1.0f32 - cc_f * 0.5f32) + cc_s
             spec_g = spec_g * (1.0f32 - cc_f * 0.5f32) + cc_s
             spec_b = spec_b * (1.0f32 - cc_f * 0.5f32) + cc_s
+        }
+        if ext.sheen_strength > 0.0f32 {
+            let sh_str = std.f32.clamp(sanitize_f32(ext.sheen_strength, 0.0f32), 0.0f32, 2.0f32)
+            let sh_r = fletch_2d.srgb_to_linear_f32(ext.sheen_color.r.to_f32() / 255.0f32) * sh_str
+            let sh_g = fletch_2d.srgb_to_linear_f32(ext.sheen_color.g.to_f32() / 255.0f32) * sh_str
+            let sh_b = fletch_2d.srgb_to_linear_f32(ext.sheen_color.b.to_f32() / 255.0f32) * sh_str
+            if sh_r + sh_g + sh_b > 0.0f32 {
+                let sr = std.f32.clamp(sanitize_f32(ext.sheen_roughness, 0.5f32), 0.05f32, 1.0f32)
+                let inv_r = 1.0f32 / (sr * sr)
+                let sin2h = std.f32.max(1.0f32 - ndh * ndh, 0.0078125f32)
+                let d_ch = (2.0f32 + inv_r) * std.f32.pow(sin2h, inv_r * 0.5f32) * 0.15915494f32
+                let v_sh = 1.0f32 / std.f32.max(4.0f32 * (ndl + ndv - ndl * ndv), 1e-4f32)
+                let sh_f = d_ch * v_sh * ndl
+                spec_r = spec_r + sh_r * sh_f
+                spec_g = spec_g + sh_g * sh_f
+                spec_b = spec_b + sh_b * sh_f
+            }
         }
     }
 
@@ -4702,9 +4741,14 @@ priv fn rasterize_env_screen_tri_ext(
                                     } else {
                                         0.0f32
                                     }
-                                    lit_r = lit_r + (base_rgb.x * (1.0f32 - fi_r) * (1.0f32 - eff_metal) * hemi.0 * 0.5f32 * ao + env_s.0 * (fi_r * spec_atten + cc_ibl) * ao) * k
-                                    lit_g = lit_g + (base_rgb.y * (1.0f32 - fi_g) * (1.0f32 - eff_metal) * hemi.1 * 0.5f32 * ao + env_s.1 * (fi_g * spec_atten + cc_ibl) * ao) * k
-                                    lit_b = lit_b + (base_rgb.z * (1.0f32 - fi_b) * (1.0f32 - eff_metal) * hemi.2 * 0.5f32 * ao + env_s.2 * (fi_b * spec_atten + cc_ibl) * ao) * k
+                                    let sh_str = if mat_ext.sheen_strength > 0.0f32 { std.f32.clamp(sanitize_f32(mat_ext.sheen_strength, 0.0f32), 0.0f32, 2.0f32) } else { 0.0f32 }
+                                    let sh_f_ibl = if sh_str > 0.0f32 { (0.15f32 + 0.85f32 * sch) * (0.35f32 + 0.65f32 * std.f32.clamp(sanitize_f32(mat_ext.sheen_roughness, 0.5f32), 0.05f32, 1.0f32)) * 0.35f32 * sh_str } else { 0.0f32 }
+                                    let sh_ibl_r = if sh_f_ibl > 0.0f32 { fletch_2d.srgb_to_linear_f32(mat_ext.sheen_color.r.to_f32() / 255.0f32) * sh_f_ibl } else { 0.0f32 }
+                                    let sh_ibl_g = if sh_f_ibl > 0.0f32 { fletch_2d.srgb_to_linear_f32(mat_ext.sheen_color.g.to_f32() / 255.0f32) * sh_f_ibl } else { 0.0f32 }
+                                    let sh_ibl_b = if sh_f_ibl > 0.0f32 { fletch_2d.srgb_to_linear_f32(mat_ext.sheen_color.b.to_f32() / 255.0f32) * sh_f_ibl } else { 0.0f32 }
+                                    lit_r = lit_r + ((base_rgb.x * (1.0f32 - fi_r) * (1.0f32 - eff_metal) * 0.5f32 + sh_ibl_r) * hemi.0 * ao + env_s.0 * (fi_r * spec_atten + cc_ibl) * ao) * k
+                                    lit_g = lit_g + ((base_rgb.y * (1.0f32 - fi_g) * (1.0f32 - eff_metal) * 0.5f32 + sh_ibl_g) * hemi.1 * ao + env_s.1 * (fi_g * spec_atten + cc_ibl) * ao) * k
+                                    lit_b = lit_b + ((base_rgb.z * (1.0f32 - fi_b) * (1.0f32 - eff_metal) * 0.5f32 + sh_ibl_b) * hemi.2 * ao + env_s.2 * (fi_b * spec_atten + cc_ibl) * ao) * k
                                 } else {
                                     let cc_boost = if mat_ext.clearcoat > 0.0f32 { mat_ext.clearcoat * (1.0f32 - mat_ext.clearcoat_roughness) * 0.5f32 } else { 0.0f32 }
                                     let sw = (0.25f32 + 0.75f32 * eff_metal) * eff_sm + cc_boost

@@ -87,10 +87,12 @@ static const char *const kFletchMetalShaderSource =
     "    float4 csm_params;\n"
     "    float4 extra_meta;\n"
     "    float4 extra_lights[48];\n"
+    "    float4 sheen_color_rough;\n"
     "};\n"
     "\n"
     "static inline bool fletch_ext_is_active(constant FletchExt3DUniforms &ext) {\n"
     "    return ext.pbr_ext.x > 0.5f || ext.pbr_ext.y > 0.0f || ext.pbr_ext.w > 0.0f ||\n"
+    "           (ext.sheen_color_rough.x + ext.sheen_color_rough.y + ext.sheen_color_rough.z) > 0.0f ||\n"
     "           ext.fog_color_mode.w > 0.5f || ext.extra_meta.x > 0.5f ||\n"
     "           ext.csm_params.x > 0.5f || ext.csm_params.z > 0.0f;\n"
     "}\n"
@@ -170,6 +172,15 @@ static const char *const kFletchMetalShaderSource =
     "            float cf = (0.04f + 0.96f * sch) * clamp(ext.pbr_ext.y, 0.0f, 1.0f);\n"
     "            float cs = (fletch_ggx_ndf(ndh, ca2) * fletch_smith_ggx(ndv, ndl, ck) / denom) * cf * ndl;\n"
     "            spec = spec * (1.0f - cf * 0.5f) + float3(cs);\n"
+    "        }\n"
+    "        float3 sh_col = ext.sheen_color_rough.xyz;\n"
+    "        if ((sh_col.x + sh_col.y + sh_col.z) > 0.0f) {\n"
+    "            float sr = clamp(ext.sheen_color_rough.w, 0.05f, 1.0f);\n"
+    "            float inv_r = 1.0f / (sr * sr);\n"
+    "            float sin2h = max(1.0f - ndh * ndh, 0.0078125f);\n"
+    "            float d_ch = (2.0f + inv_r) * pow(sin2h, inv_r * 0.5f) * 0.15915494f;\n"
+    "            float v_sh = 1.0f / max(4.0f * (ndl + ndv - ndl * ndv), 1e-4f);\n"
+    "            spec += sh_col * (d_ch * v_sh * ndl);\n"
     "        }\n"
     "    }\n"
     "    float3 sss = float3(0.0f);\n"
@@ -622,7 +633,7 @@ static const char *const kFletchMetalShaderSource =
     "    float max_rgb = hdr_on ? 65504.0f : 1.0f;\n"
     "    int pbr_flags = int(u.camera_pos.w + 0.5f);\n"
     "    bool ext_on = fletch_ext_is_active(ext);\n"
-    "    bool ggx_on = ext.pbr_ext.x > 0.5f || ext.pbr_ext.y > 0.0f || ext.pbr_ext.w > 0.0f;\n"
+    "    bool ggx_on = ext.pbr_ext.x > 0.5f || ext.pbr_ext.y > 0.0f || ext.pbr_ext.w > 0.0f || (ext.sheen_color_rough.x + ext.sheen_color_rough.y + ext.sheen_color_rough.z) > 0.0f;\n"
     "    bool lin_col = ggx_on || hdr_on;\n"
     "    if (pbr_flags != 0 || ext_on) {\n"
     "        float4 alb = tex.sample(s, in.uv);\n"
@@ -711,7 +722,9 @@ static const char *const kFletchMetalShaderSource =
     "                float3 f_ibl = f0_i + (max(float3(sm), f0_i) - f0_i) * sch_v;\n"
     "                float3 kd_ibl = (float3(1.0f) - f_ibl) * (1.0f - eff_metal);\n"
     "                float cc_ibl = (ext.pbr_ext.y > 0.0f) ? (ext.pbr_ext.y * (1.0f - clamp(ext.pbr_ext.z, 0.04f, 1.0f)) * (0.04f + 0.96f * sch_v) * 0.5f) : 0.0f;\n"
-    "                lit += (base_rgb * kd_ibl * hemi * 0.5f * ao + env_s * (f_ibl * (0.15f + 0.85f * sm * sm) + float3(cc_ibl)) * ao) * env.sky_horizon.w;\n"
+    "                float3 sh_c = ext.sheen_color_rough.xyz;\n"
+    "                float3 sh_ibl = ((sh_c.x + sh_c.y + sh_c.z) > 0.0f) ? (sh_c * ((0.15f + 0.85f * sch_v) * (0.35f + 0.65f * clamp(ext.sheen_color_rough.w, 0.05f, 1.0f)) * 0.35f)) : float3(0.0f);\n"
+    "                lit += ((base_rgb * kd_ibl * 0.5f + sh_ibl) * hemi * ao + env_s * (f_ibl * (0.15f + 0.85f * sm * sm) + float3(cc_ibl)) * ao) * env.sky_horizon.w;\n"
     "            } else {\n"
     "                float cc_boost = (ext.pbr_ext.y > 0.0f) ? (ext.pbr_ext.y * (1.0f - ext.pbr_ext.z) * 0.5f) : 0.0f;\n"
     "                float sw = (0.25f + 0.75f * eff_metal) * sm + cc_boost;\n"
@@ -1501,6 +1514,7 @@ static BOOL init_metal_common(FLETCH_MTL_CTX *ctx, MTLPixelFormat colorFormat) {
     ctx->ext3d.pbr_ext[2] = 0.2f;
     ctx->ext3d.extra_meta[1] = 1.0f;
     ctx->ext3d.fog_height[2] = 1.0f;
+    ctx->ext3d.sheen_color_rough[3] = 0.5f;
     ctx->stagedCmdCap = 256u;
     ctx->stagedCmds = calloc(ctx->stagedCmdCap, sizeof(FletchDrawCmd));
     if (ctx->texSlots == NULL || ctx->texFree == NULL ||

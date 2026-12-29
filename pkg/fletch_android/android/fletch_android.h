@@ -89,9 +89,10 @@ typedef struct FletchAndroidExt3DUniforms {
     float csm_params[4];
     float extra_meta[4];
     float extra_lights[48][4];
+    float sheen_color_rough[4];
 } FletchAndroidExt3DUniforms;
 
-_Static_assert(sizeof(FletchAndroidExt3DUniforms) == 944, "FletchAndroidExt3DUniforms must be 944 bytes");
+_Static_assert(sizeof(FletchAndroidExt3DUniforms) == 960, "FletchAndroidExt3DUniforms must be 960 bytes");
 
 typedef struct FletchAndroidShader3DScene {
     float vp[16];

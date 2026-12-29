@@ -112,11 +112,13 @@ static const char *const kFletchHlsl2D =
     "    float4 ext_csm_params;\n" \
     "    float4 ext_extra_meta;\n" \
     "    float4 ext_extra_lights[48];\n" \
+    "    float4 ext_sheen_color_rough;\n" \
     "};\n"
 
 #define FLETCH_HLSL_EXT_ACTIVE \
     "bool ext_is_active() {\n" \
     "    return ext_pbr.x > 0.5 || ext_pbr.y > 0.0 || ext_pbr.w > 0.0 ||\n" \
+    "           (ext_sheen_color_rough.x + ext_sheen_color_rough.y + ext_sheen_color_rough.z) > 0.0 ||\n" \
     "           ext_fog_color_mode.w > 0.5 || ext_extra_meta.x > 0.5 ||\n" \
     "           ext_csm_params.x > 0.5 || ext_csm_params.z > 0.0;\n" \
     "}\n"
@@ -691,6 +693,15 @@ static const char *const kFletchHlslPs3D =
     "            float cs = ((cd * cg) / denom) * cf * ndl;\n"
     "            spec = spec * (1.0 - cf * 0.5) + float3(cs, cs, cs);\n"
     "        }\n"
+    "        float3 sh_col = ext_sheen_color_rough.xyz;\n"
+    "        if ((sh_col.x + sh_col.y + sh_col.z) > 0.0) {\n"
+    "            float sr = clamp(ext_sheen_color_rough.w, 0.05, 1.0);\n"
+    "            float inv_r = 1.0 / (sr * sr);\n"
+    "            float sin2h = max(1.0 - ndh * ndh, 0.0078125);\n"
+    "            float d_ch = (2.0 + inv_r) * pow(sin2h, inv_r * 0.5) * 0.15915494;\n"
+    "            float v_sh = 1.0 / max(4.0 * (ndl + ndv - ndl * ndv), 1e-4);\n"
+    "            spec += sh_col * (d_ch * v_sh * ndl);\n"
+    "        }\n"
     "    }\n"
     "    float3 sss = float3(0.0, 0.0, 0.0);\n"
     "    if (ext_pbr.w > 0.0) {\n"
@@ -817,7 +828,7 @@ static const char *const kFletchHlslPs3D =
     "    bool hdr_on = (l3_cp.w > 0.5);\n"
     "    float max_rgb = hdr_on ? 65504.0 : 1.0;\n"
     "    int pbr_flags = (int)(camera_pos.w + 0.5);\n"
-    "    bool ggx_on = (ext_pbr.x > 0.5 || ext_pbr.y > 0.0 || ext_pbr.w > 0.0);\n"
+    "    bool ggx_on = (ext_pbr.x > 0.5 || ext_pbr.y > 0.0 || ext_pbr.w > 0.0 || (ext_sheen_color_rough.x + ext_sheen_color_rough.y + ext_sheen_color_rough.z) > 0.0);\n"
     "    bool lin_col = ggx_on || hdr_on;\n"
     "    if (pbr_flags != 0 || ext_is_active()) {\n"
     "        float4 alb = u_tex.Sample(u_smp, i.uv);\n"
@@ -914,7 +925,9 @@ static const char *const kFletchHlslPs3D =
     "                float3 f_ibl = f0_i + (max(float3(sm, sm, sm), f0_i) - f0_i) * sch_v;\n"
     "                float3 kd_ibl = (float3(1.0, 1.0, 1.0) - f_ibl) * (1.0 - eff_metal);\n"
     "                float cc_ibl = (ext_pbr.y > 0.0) ? (ext_pbr.y * (1.0 - clamp(ext_pbr.z, 0.04, 1.0)) * (0.04 + 0.96 * sch_v) * 0.5) : 0.0;\n"
-    "                lit += (base_rgb * kd_ibl * hemi * 0.5 * ao + env_s * (f_ibl * (0.15 + 0.85 * sm * sm) + float3(cc_ibl, cc_ibl, cc_ibl)) * ao) * sky_horizon.w;\n"
+    "                float3 sh_c = ext_sheen_color_rough.xyz;\n"
+    "                float3 sh_ibl = ((sh_c.x + sh_c.y + sh_c.z) > 0.0) ? (sh_c * ((0.15 + 0.85 * sch_v) * (0.35 + 0.65 * clamp(ext_sheen_color_rough.w, 0.05, 1.0)) * 0.35)) : float3(0.0, 0.0, 0.0);\n"
+    "                lit += ((base_rgb * kd_ibl * 0.5 + sh_ibl) * hemi * ao + env_s * (f_ibl * (0.15 + 0.85 * sm * sm) + float3(cc_ibl, cc_ibl, cc_ibl)) * ao) * sky_horizon.w;\n"
     "            } else {\n"
     "                float cc_boost = (ext_pbr.y > 0.0) ? (ext_pbr.y * (1.0 - ext_pbr.z) * 0.5) : 0.0;\n"
     "                float sw = (0.25 + 0.75 * eff_metal) * sm + cc_boost;\n"
@@ -2123,6 +2136,7 @@ static int win_init_d3d(FletchWinCtx *c, HWND hwnd, uint32_t w, uint32_t h) {
     c->ext3d.pbr_ext[2] = 0.2f;
     c->ext3d.extra_meta[1] = 1.0f;
     c->ext3d.fog_height[2] = 1.0f;
+    c->ext3d.sheen_color_rough[3] = 0.5f;
     c->ext_dirty = 1;
     c->ext_cb_w = -1.0f;
     c->ext_cb_h = -1.0f;

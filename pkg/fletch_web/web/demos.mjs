@@ -831,7 +831,7 @@ export async function mountShowcaseWeb({
   let ext3, cdesc, cdraw, csrc, c2desc, c2draw, c2src, v3t, tmd, tmt, tc;
   let backend = null;
   try {
-    ext3 = must(944);
+    ext3 = must(960);
     cdesc = must(16 * 40); cdraw = must(32 * 1552); csrc = must(262144);
     c2desc = must(8 * 32); c2draw = must(8 * 368); c2src = must(65536);
     v3t = must(lim.maxV3 * 16); tmd = must(8 * 16); tmt = must(lim.maxV3 * 16); tc = must(16);

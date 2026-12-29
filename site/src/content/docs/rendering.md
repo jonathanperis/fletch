@@ -17,7 +17,7 @@ order: 5
 
 - **16 local lights:** 4 primary `LightRig` lights (`Directional`, `Point`, `Spot`) plus 12 additional lights via `ExtraLights3D` and `set_extra_lights_3d`.
 - **OpenPBR materials:** `Material3D` composes Blood's `materials.MatSpec`. Attach `normal_map`, `metallic_roughness_map`, and `emissive_map` via `PbrMaterialMaps` with per-vertex `vec4` tangents (`TBN`, handedness in `.w`) and dedicated per-map samplers.
-- **Shading models & fog:** pick `.BlinnPhong`, `.PbrGgx`, or `.ClaySss` via `ShadingModel3D`, add clearcoat or wrap subsurface scattering via `Material3DExt`, and configure distance + height `Fog3D` via `set_fog_3d`.
+- **Shading models & fog:** pick `.BlinnPhong`, `.PbrGgx`, or `.ClaySss` via `ShadingModel3D`, add clearcoat, wrap subsurface scattering, or Charlie velvet sheen (`Material3DExt.sheen` / `sheen_color`, `sheen_strength`, `sheen_roughness`) via `Material3DExt`, and configure distance + height `Fog3D` via `set_fog_3d`.
 - **Render state:** push/pop `depth_test`, `depth_write`, `cull_mode`, and `blend_mode` (`BlendMode3D.{Inherit, Alpha, Additive, Opaque}`) with `begin_render_state_3d` / `end_render_state_3d`. `.Inherit` preserves any enclosing 2D `begin_blend_mode` scope.
 
 ## Shadows, Skyboxes & Equirectangular IBL

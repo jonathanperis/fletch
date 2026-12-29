@@ -185,6 +185,7 @@ struct Ext3D {
   csm_params: vec4f,
   extra_meta: vec4f,
   extra_lights: array<vec4f, 48>,
+  sheen_color_rough: vec4f,
 };
 
 @group(2) @binding(0) var<uniform> env: EnvU;
@@ -193,6 +194,7 @@ struct Ext3D {
 
 fn ext_is_active(e: Ext3D) -> bool {
   return e.pbr_ext.x > 0.5 || e.pbr_ext.y > 0.0 || e.pbr_ext.w > 0.0
+    || (e.sheen_color_rough.x + e.sheen_color_rough.y + e.sheen_color_rough.z) > 0.0
     || e.fog_color_mode.w > 0.5 || e.extra_meta.x > 0.5
     || e.csm_params.x > 0.5 || e.csm_params.z > 0.0;
 }
@@ -277,6 +279,15 @@ fn eval_ggx_light(
       let cf = (0.04 + 0.96 * sch) * clamp(ext.pbr_ext.y, 0.0, 1.0);
       let cs = (ggx_ndf(ndh, ca2) * smith_ggx(ndv, ndl, ck) / denom) * cf * ndl;
       spec = spec * (1.0 - cf * 0.5) + vec3f(cs);
+    }
+    let sh_col = ext.sheen_color_rough.xyz;
+    if (sh_col.x + sh_col.y + sh_col.z > 0.0) {
+      let sr = clamp(ext.sheen_color_rough.w, 0.05, 1.0);
+      let inv_r = 1.0 / (sr * sr);
+      let sin2h = max(1.0 - ndh * ndh, 0.0078125);
+      let d_ch = (2.0 + inv_r) * pow(sin2h, inv_r * 0.5) * 0.15915494;
+      let v_sh = 1.0 / max(4.0 * (ndl + ndv - ndl * ndv), 1e-4);
+      spec += sh_col * (d_ch * v_sh * ndl);
     }
   }
   var sss = vec3f(0.0);
@@ -572,7 +583,7 @@ struct F3dSkinBones { cols: array<vec4f, 256> };
   }
   let pbr_flags = i32(u3.camera_pos.w + 0.5);
   let ext_on = ext_is_active(ext);
-  let ggx_on = ext.pbr_ext.x > 0.5 || ext.pbr_ext.y > 0.0 || ext.pbr_ext.w > 0.0;
+  let ggx_on = ext.pbr_ext.x > 0.5 || ext.pbr_ext.y > 0.0 || ext.pbr_ext.w > 0.0 || (ext.sheen_color_rough.x + ext.sheen_color_rough.y + ext.sheen_color_rough.z) > 0.0;
   let hdr_on = u3.l3_cone.w > 0.5;
   let lin_col = ggx_on || hdr_on;
   if (pbr_flags != 0 || ext_on) {
@@ -667,7 +678,9 @@ struct F3dSkinBones { cols: array<vec4f, 256> };
         let f_ibl = f0 + (max(vec3f(sm), f0) - f0) * sch_v;
         let kd_ibl = (vec3f(1.0) - f_ibl) * (1.0 - eff_metal);
         let cc_ibl = select(0.0, ext.pbr_ext.y * (1.0 - clamp(ext.pbr_ext.z, 0.04, 1.0)) * (0.04 + 0.96 * sch_v) * 0.5, ext.pbr_ext.y > 0.0);
-        lit_pbr += (base_rgb * kd_ibl * hemi * 0.5 * ao + env_s * (f_ibl * (0.15 + 0.85 * sm * sm) + vec3f(cc_ibl)) * ao) * env.sky_horizon.w;
+        let sh_c = ext.sheen_color_rough.xyz;
+        let sh_ibl = select(vec3f(0.0), sh_c * ((0.15 + 0.85 * sch_v) * (0.35 + 0.65 * clamp(ext.sheen_color_rough.w, 0.05, 1.0)) * 0.35), (sh_c.x + sh_c.y + sh_c.z) > 0.0);
+        lit_pbr += ((base_rgb * kd_ibl * 0.5 + sh_ibl) * hemi * ao + env_s * (f_ibl * (0.15 + 0.85 * sm * sm) + vec3f(cc_ibl)) * ao) * env.sky_horizon.w;
       } else {
         let cc_boost = select(0.0, ext.pbr_ext.y * (1.0 - ext.pbr_ext.z) * 0.5, ext.pbr_ext.y > 0.0);
         let sw = (0.25 + 0.75 * eff_metal) * sm + cc_boost;

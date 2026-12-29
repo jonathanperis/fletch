@@ -100,9 +100,10 @@ typedef struct FletchWinExt3DUniforms {
     float csm_params[4];
     float extra_meta[4];
     float extra_lights[48][4];
+    float sheen_color_rough[4];
 } FletchWinExt3DUniforms;
 
-FLETCH_WIN_SA(sizeof(FletchWinExt3DUniforms) == 944, ext3d_944);
+FLETCH_WIN_SA(sizeof(FletchWinExt3DUniforms) == 960, ext3d_960);
 
 typedef struct FletchWinShader3DScene {
     float vp[16];
