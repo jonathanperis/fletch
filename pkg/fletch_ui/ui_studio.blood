@@ -1024,7 +1024,14 @@ priv fn color_picker_core(
                 state.hex_cursor = state.hex_len
                 state.hex_has_sel = state.hex_len > 0u8
             }
-            if do_copy { want_copy = true }
+            if do_copy {
+                want_copy = true
+                let full_cp = cp_hex_string(state)
+                let crng = cp_hex_sel_range(state)
+                let lo = std.num.min(crng.0.to_u64(), full_cp.len())
+                let hi = std.num.min(crng.1.to_u64(), full_cp.len())
+                cut_slice = if hi > lo { full_cp[lo..hi].clone() } else { full_cp.clone() }
+            }
             if do_cut && allow_cut {
                 let rng = cp_hex_sel_range(state)
                 if rng.1 > rng.0 {
@@ -1205,14 +1212,8 @@ pub fn ui_color_picker_clipboard(
     let want_paste = is_focused && (ui.shortcut_paste || ui_has_paste_typed(ui))
     let paste_opt: Option<str> = if want_paste { .Some(fletch_core.clipboard_get_text()) } else { .None }
     let res = color_picker_core(mut ui, id, bounds, mut color, mut state, paste_opt, true)
-    if res.2 {
+    if res.2 || res.1 {
         let _ = fletch_core.clipboard_set_text(res.3)
-    } else if res.1 {
-        let full = if state.hex_editing { cp_hex_string(state) } else { format_rgba_hex(color) }
-        let lo = std.num.min(res.4.to_u64(), full.len())
-        let hi = std.num.min(res.5.to_u64(), full.len())
-        let slice = if hi > lo { full[lo..hi].clone() } else { full.clone() }
-        let _ = fletch_core.clipboard_set_text(slice)
     }
     res.0
 }
@@ -1403,8 +1404,12 @@ priv fn multiline_edit_core(
             }
             if do_undo { state.undo_requested = true }
             if do_redo { state.redo_requested = true }
-            if do_copy { want_copy = true }
-            if do_cut && allow_cut {
+            if do_copy {
+                want_copy = true
+                let crng = state.selection_range(text.len())
+                cut_slice = if crng.1 > crng.0 { text[crng.0..crng.1].clone() } else { text.clone() }
+            }
+            if !ime_on && do_cut && allow_cut {
                 let rng = state.selection_range(text.len())
                 if rng.1 > rng.0 {
                     cut_slice = text[rng.0..rng.1].clone()
@@ -1421,17 +1426,19 @@ priv fn multiline_edit_core(
                     }
                 }
             }
-            if clip_text_opt is .Some(pasted) {
-                let rng = state.selection_range(text.len())
-                let res = tb_replace_range(text, rng.0, rng.1, pasted, max_bytes)
-                if res.2 {
-                    text = res.0
-                    state.set_caret(res.1, false)
-                    state.wrap_end_affinity = false
-                    state.preferred_col_x = -1
-                    changed = true
-                    caret_moved = true
-                    vlines = ml_build_visual_lines(ui, text, inner_w, state.word_wrap)
+            if !ime_on {
+                if clip_text_opt is .Some(pasted) {
+                    let rng = state.selection_range(text.len())
+                    let res = tb_replace_range(text, rng.0, rng.1, pasted, max_bytes)
+                    if res.2 {
+                        text = res.0
+                        state.set_caret(res.1, false)
+                        state.wrap_end_affinity = false
+                        state.preferred_col_x = -1
+                        changed = true
+                        caret_moved = true
+                        vlines = ml_build_visual_lines(ui, text, inner_w, state.word_wrap)
+                    }
                 }
             }
             if !ime_on {
@@ -1660,6 +1667,7 @@ pub fn ui_multiline_textbox(
 }
 
 /// Multi-line UTF-8 text editor with `Clipboard` copy/cut/paste (`Ctrl/Cmd+A/C/X/V/Z/Y`) operating on selection range.
+/// Pass `paste_requested: true` to force a clipboard paste in addition to `ui.shortcut_paste` / typed paste shortcuts.
 pub fn ui_multiline_textbox_clipboard(
     mut ui: UiContext,
     id: u32,
@@ -1673,11 +1681,8 @@ pub fn ui_multiline_textbox_clipboard(
     let want_paste = is_focused && (paste_requested || ui.shortcut_paste || ui_has_paste_typed(ui))
     let paste_opt: Option<str> = if want_paste { .Some(fletch_core.clipboard_get_text()) } else { .None }
     let res = multiline_edit_core(mut ui, id, bounds, mut text, mut state, max_bytes, paste_opt, true)
-    if res.2 {
+    if res.2 || res.1 {
         let _ = fletch_core.clipboard_set_text(res.3)
-    } else if res.1 {
-        let slice = if res.5 > res.4 { text[res.4..res.5] } else { text }
-        let _ = fletch_core.clipboard_set_text(slice)
     }
     res.0
 }
@@ -1691,7 +1696,7 @@ pub fn ui_virtual_list_range(total_rows: u64, viewport_h: i32, row_h: i32, scrol
     let max_scroll = std.num.max(0.0, content_h - viewport_h.to_f64())
     let sy = if scroll_y.is_finite() { std.f64.clamp(scroll_y.to_f64(), 0.0, max_scroll) } else { 0.0 }
     let first = std.num.min(total_rows, (sy / row_h.to_f64()).to_u64())
-    let visible = ((viewport_h + row_h - 1) / row_h).to_u64() + 1u64
+    let visible = ((viewport_h.to_i64() + row_h.to_i64() - 1i64) / row_h.to_i64()).to_u64() + 1u64
     let end = std.num.min(total_rows, first + visible)
     UiVirtualRange {
         first_row: first,
@@ -1746,6 +1751,34 @@ pub fn ui_virtual_list(
     let fh = ui.line_height()
     let pad = ui_pad(s)
     let row_h = std.num.max(12, row_h_raw)
+    let total_i = items.len().to_i64()
+    let changed = false
+    let focused = false
+    if id != 0u32 && !ui_is_blocked_by_modal(ui) && !ui_is_blocked_by_popup(ui) {
+        ui_register_focusable(mut ui, id, bounds)
+        if ui_point_in_ctx(ui, bounds, ui.mouse) && ui.mouse_pressed {
+            ui.focus_id = id
+        }
+        focused = ui.focus_id == id || (ui.gamepad_mode && ui.nav_focus_id == id)
+        if focused && total_i > 0i64 {
+            let page_rows = std.num.max(1i64, (bounds.h / row_h).to_i64())
+            let next_sel = selected
+            if ui.key_down || (ui.gamepad_mode && ui.nav_down) { next_sel = std.num.min(total_i - 1i64, std.num.max(0i64, selected + 1i64)) }
+            else if ui.key_up || (ui.gamepad_mode && ui.nav_up) { next_sel = std.num.max(0i64, if selected < 0i64 { 0i64 } else { selected - 1i64 }) }
+            else if ui.key_home { next_sel = 0i64 }
+            else if ui.key_end { next_sel = total_i - 1i64 }
+            else if ui.key_page_down { next_sel = std.num.min(total_i - 1i64, std.num.max(0i64, selected) + page_rows) }
+            else if ui.key_page_up { next_sel = std.num.max(0i64, std.num.max(0i64, selected) - page_rows) }
+            if next_sel != selected {
+                selected = next_sel
+                changed = true
+                let row_top = (selected * row_h.to_i64()).to_f32()
+                let row_bot = row_top + row_h.to_f32()
+                if row_top < scroll_y { scroll_y = row_top }
+                else if row_bot > scroll_y + bounds.h.to_f32() { scroll_y = row_bot - bounds.h.to_f32() }
+            }
+        }
+    }
     let vr = ui_virtual_list_range(items.len(), bounds.h, row_h, scroll_y)
     scroll_y = ui_begin_scroll(mut ui, id, bounds, vr.content_h, scroll_y)
     let vr2 = ui_virtual_list_range(items.len(), bounds.h, row_h, scroll_y)
@@ -1759,7 +1792,6 @@ pub fn ui_virtual_list(
         }
     }
     let built = ui_compute_virtual_row_rects(vr2.first_row, vr2.end_row, bounds.x, y0, bounds.w, row_h, mut ui.virtual_row_rects)
-    let changed = false
     for i in 0..built {
         let row_idx = vr2.first_row + i
         let r = ui.virtual_row_rects[i]
@@ -1773,7 +1805,19 @@ pub fn ui_virtual_list(
         if is_sel || hovered {
             fletch_2d.draw_rectangle(r.x, r.y, r.w, r.h, if is_sel { s.selection_bg } else { s.control_hover })
         }
+        let clip_use = if ui.clip_depth > 0u64 && ui.clip_depth <= ui.clip_stack.len() {
+            rect_intersect_i64(ui.clip_stack[ui.clip_depth - 1u64], r)
+        } else {
+            r
+        }
+        fletch_2d.begin_scissor_mode(clip_use.x, clip_use.y, clip_use.w, clip_use.h)
         ui.draw_text_at(items[row_idx], r.x + pad, r.y + (r.h - fh) / 2, s.text)
+        if ui.clip_depth > 0u64 && ui.clip_depth <= ui.clip_stack.len() {
+            let parent = ui.clip_stack[ui.clip_depth - 1u64]
+            fletch_2d.begin_scissor_mode(parent.x, parent.y, parent.w, parent.h)
+        } else {
+            fletch_2d.end_scissor_mode()
+        }
         if id != 0u32 && ui.active_id == id && ui.virtual_active_row == row_idx.to_i64() && hovered && ui.mouse_released {
             if selected != row_idx.to_i64() {
                 selected = row_idx.to_i64()
@@ -1782,6 +1826,7 @@ pub fn ui_virtual_list(
         }
     }
     ui_end_scroll(mut ui)
+    ui_draw_focus_ring(ui, id, bounds)
     changed
 }
 

@@ -969,9 +969,7 @@ pub fn SoftwareRenderer.flush(mut r: SoftwareRenderer) {
                         mfb.set_stencil_mode(r.stencil_mode)
                         mfb.render_state_3d = r.render_state_3d
                         mfb.scissor = scale_scissor_2x(r.scissor)
-                        // Scale 2D batch positions 2x temporarily via saved copy to prevent Inf/loss on huge coords.
-                        let orig_pos: Vec<math.Vec2> = Vec.with_capacity(r.batch.vertices.len())
-                        for v in r.batch.vertices { orig_pos.push(v.pos) }
+                        // Scale 2D batch positions 2x temporarily (batch geometry is cleared right after rasterizing).
                         for v in mut r.batch.vertices {
                             v.pos = math.Vec2.new(
                                 if v.pos.x.is_finite() { std.f32.clamp(v.pos.x, -1.0e8f32, 1.0e8f32) * 2.0f32 } else { 0.0f32 },
@@ -979,9 +977,6 @@ pub fn SoftwareRenderer.flush(mut r: SoftwareRenderer) {
                             )
                         }
                         mfb.rasterize_batch(r.batch, r.textures)
-                        for vi in 0..orig_pos.len() {
-                            r.batch.vertices[vi].pos = orig_pos[vi]
-                        }
                         r.render_targets.slots[rt_i].msaa_fb = .Some(move mfb)
                     }
                     .None => {}
@@ -1157,7 +1152,8 @@ pub fn SoftwareRenderer.load_render_texture_msaa(
 ) -> fletch_core.RenderTextureId {
     if width == 0u32 || height == 0u32 { return fletch_core.RenderTextureId.NONE }
     let px_count = width.to_u64() * height.to_u64()
-    if px_count > 67108864u64 { return fletch_core.RenderTextureId.NONE }
+    let max_px = if samples >= 2u32 { 16777216u64 } else { 67108864u64 }
+    if px_count > max_px { return fletch_core.RenderTextureId.NONE }
     let tex = r.textures.insert(image.Image {
         w: width,
         h: height,
@@ -1176,7 +1172,8 @@ pub fn SoftwareRenderer.load_render_texture_hdr(
 ) -> fletch_core.RenderTextureId {
     if width == 0u32 || height == 0u32 { return fletch_core.RenderTextureId.NONE }
     let px_count = width.to_u64() * height.to_u64()
-    if px_count > 67108864u64 { return fletch_core.RenderTextureId.NONE }
+    let max_px = if samples >= 2u32 { 16777216u64 } else { 67108864u64 }
+    if px_count > max_px { return fletch_core.RenderTextureId.NONE }
     let tex = r.textures.insert_hdr(width, height)
     let dtex = r.textures.insert_depth(width, height)
     r.render_targets.insert_ex(width, height, tex, dtex, samples, true)
@@ -1394,12 +1391,14 @@ priv fn resolve_msaa_2x_into(src: view fletch_2d.Framebuffer, mut dst: fletch_2d
             if use_hdr {
                 for c in 0..3u64 {
                     let s = (src.hdr_pixels[b00 + c] + src.hdr_pixels[b10 + c] + src.hdr_pixels[b01 + c] + src.hdr_pixels[b11 + c]) * 0.25f32
-                    dst.hdr_pixels[db + c] = s
-                    dst.pixels[db + c] = color.to_srgb_u8(if s.is_finite() { std.f32.clamp(s, 0.0f32, 1.0f32) } else { 0.0f32 })
+                    let sf = if s.is_finite() { s } else { 0.0f32 }
+                    dst.hdr_pixels[db + c] = sf
+                    dst.pixels[db + c] = color.to_srgb_u8(std.f32.clamp(sf, 0.0f32, 1.0f32))
                 }
                 let sa = (src.hdr_pixels[b00 + 3u64] + src.hdr_pixels[b10 + 3u64] + src.hdr_pixels[b01 + 3u64] + src.hdr_pixels[b11 + 3u64]) * 0.25f32
-                dst.hdr_pixels[db + 3u64] = sa
-                dst.pixels[db + 3u64] = (if sa.is_finite() { std.f32.clamp(sa, 0.0f32, 1.0f32) } else { 0.0f32 } * 255.0f32 + 0.5f32).to_u8()
+                let saf = if sa.is_finite() { std.f32.clamp(sa, 0.0f32, 1.0f32) } else { 0.0f32 }
+                dst.hdr_pixels[db + 3u64] = saf
+                dst.pixels[db + 3u64] = (saf * 255.0f32 + 0.5f32).to_u8()
             } else {
                 for c in 0..3u64 {
                     let lin = (fletch_2d.srgb_to_linear_f32(src.pixels[b00 + c].to_f32() / 255.0f32)
@@ -1411,7 +1410,8 @@ priv fn resolve_msaa_2x_into(src: view fletch_2d.Framebuffer, mut dst: fletch_2d
                 let sa = src.pixels[b00 + 3u64].to_u64() + src.pixels[b10 + 3u64].to_u64() + src.pixels[b01 + 3u64].to_u64() + src.pixels[b11 + 3u64].to_u64()
                 dst.pixels[db + 3u64] = ((sa + 2u64) / 4u64).to_u8()
             }
-            let d00 = src.depth[sy0 * sw + sx0]
+            let d00_raw = src.depth[sy0 * sw + sx0]
+            let d00 = if d00_raw.is_finite() { std.f32.clamp(d00_raw, 0.0f32, 1.0f32) } else { 1.0f32 }
             let di = y.to_u64() * w.to_u64() + x.to_u64()
             if di < dst.depth.len() {
                 dst.depth[di] = d00
@@ -1883,19 +1883,19 @@ pub fn SoftwareRenderer.draw_shader_texture_impl(
     r.draw_shader_texture_depth_impl(id, tex, fletch_core.TextureId.NONE, dst, time, seed)
 }
 
-/// Reads the active framebuffer back as an RGBA8 `image.Image`.
+/// Flushes pending draws and reads the root framebuffer (`r.fb`) back as an RGBA8 `image.Image`.
 pub fn SoftwareRenderer.snapshot_image(mut r: SoftwareRenderer) -> image.Image {
     r.flush()
     r.fb.to_image()
 }
 
-/// Returns a deterministic hash of the active framebuffer pixels.
+/// Flushes pending draws and returns a deterministic hash of the root framebuffer (`r.fb`) pixels.
 pub fn SoftwareRenderer.checksum(mut r: SoftwareRenderer) -> u64 {
     r.flush()
     r.fb.checksum()
 }
 
-/// Returns the RGBA8 color at pixel `(x, y)`.
+/// Flushes pending draws and returns the RGBA8 color at `(x, y)` from the root framebuffer (`r.fb`).
 pub fn SoftwareRenderer.get_pixel(mut r: SoftwareRenderer, x: u32, y: u32) -> fletch_core.Rgba {
     r.flush()
     r.fb.get_pixel(x, y)
@@ -2042,6 +2042,7 @@ pub layer fletch.Headless.Software(width: u32, height: u32): fletch_2d.Draw, fle
     }
     fn unload_shader_3d(id: fletch_core.Shader3DId) -> bool {
         Shared.with_mutex(state) { mut r =>
+            r.flush_3d()
             if r.active_shader_3d == id { r.active_shader_3d = fletch_core.Shader3DId.NONE }
             r.shaders_3d.remove(id)
         }

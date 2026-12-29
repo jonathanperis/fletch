@@ -168,13 +168,45 @@ pub fn is_safe_open_url(url: str) -> bool {
     is_http || is_https || is_mailto
 }
 
-/// Validates app-data directory leaf names against traversal, separators, and unsafe characters.
+priv fn is_win_reserved_name(name: str) -> bool {
+    let bytes: [u8] = name
+    let stem_len = bytes.len()
+    for i in 0..bytes.len() {
+        if bytes[i] == '.' {
+            stem_len = i
+            break
+        }
+    }
+    while stem_len > 0u64 && bytes[stem_len - 1u64] == ' ' {
+        stem_len -= 1u64
+    }
+    if stem_len == 3u64 {
+        let c0 = ascii_lower_byte(bytes[0u64])
+        let c1 = ascii_lower_byte(bytes[1u64])
+        let c2 = ascii_lower_byte(bytes[2u64])
+        return (c0 == 'c' && c1 == 'o' && c2 == 'n')
+            || (c0 == 'p' && c1 == 'r' && c2 == 'n')
+            || (c0 == 'a' && c1 == 'u' && c2 == 'x')
+            || (c0 == 'n' && c1 == 'u' && c2 == 'l')
+    }
+    if stem_len == 4u64 {
+        let c0 = ascii_lower_byte(bytes[0u64])
+        let c1 = ascii_lower_byte(bytes[1u64])
+        let c2 = ascii_lower_byte(bytes[2u64])
+        let c3 = bytes[3u64]
+        let is_digit = c3 >= '0' && c3 <= '9'
+        return is_digit && ((c0 == 'c' && c1 == 'o' && c2 == 'm') || (c0 == 'l' && c1 == 'p' && c2 == 't'))
+    }
+    false
+}
+
+/// Validates app-data directory leaf names against traversal, separators, Windows reserved device names, trailing dots/spaces, and unsafe characters.
 pub fn is_safe_app_name(name: str) -> bool {
     let bytes: [u8] = name
     let n = bytes.len()
     if n == 0u64 || n > 128u64 { return false }
     if name == "." || name == ".." { return false }
-    if bytes[0u64] == ' ' || bytes[n - 1u64] == ' ' { return false }
+    if bytes[0u64] == ' ' || bytes[n - 1u64] == ' ' || bytes[n - 1u64] == '.' { return false }
     for i in 0..n {
         let b = bytes[i]
         let ok = (b >= 'A' && b <= 'Z')
@@ -186,6 +218,7 @@ pub fn is_safe_app_name(name: str) -> bool {
             || b == ' '
         if !ok { return false }
     }
+    if is_win_reserved_name(name) { return false }
     true
 }
 
@@ -283,6 +316,7 @@ pub service fletch_core.Headless.PlatformControl {
     fn last_opened_url() -> str
     fn last_filter_spec() -> str
     fn set_app_data_base(base_dir: str)
+    fn set_dialog_pending_polls(polls: u32)
 }
 
 priv struct HeadlessPlatformState {
@@ -294,6 +328,8 @@ priv struct HeadlessPlatformState {
     app_data_base: str
     pending_status: FileDialogStatus = .Idle
     pending_path: Option<str> = .None
+    dialog_pending_polls: u32 = 0u32
+    pending_polls_rem: u32 = 0u32
 }
 
 priv fn new_platform_state() -> Shared<Mutex<HeadlessPlatformState>> {
@@ -357,6 +393,7 @@ pub layer fletch_core.Headless.Platform: Clipboard, FileDialog, Shell, fletch_co
         let spec = format_file_filter_spec(filters)
         Shared.with_mutex(state) { mut s =>
             s.last_filter = spec
+            s.pending_polls_rem = s.dialog_pending_polls
             match pop_first_str(mut s.open_queue) {
                 .Some(p) => {
                     s.pending_status = .Ready
@@ -374,6 +411,7 @@ pub layer fletch_core.Headless.Platform: Clipboard, FileDialog, Shell, fletch_co
         let spec = format_file_filter_spec(filters)
         Shared.with_mutex(state) { mut s =>
             s.last_filter = spec
+            s.pending_polls_rem = s.dialog_pending_polls
             match pop_first_str(mut s.save_queue) {
                 .Some(p) => {
                     s.pending_status = .Ready
@@ -389,6 +427,10 @@ pub layer fletch_core.Headless.Platform: Clipboard, FileDialog, Shell, fletch_co
     }
     fn poll_file_dialog() -> FileDialogPollResult {
         Shared.with_mutex(state) { mut s =>
+            if s.pending_status != .Idle && s.pending_polls_rem > 0u32 {
+                s.pending_polls_rem = s.pending_polls_rem - 1u32
+                return FileDialogPollResult { status: .Pending, path: .None }
+            }
             let st = s.pending_status
             let p: Option<str> = match s.pending_path {
                 .Some(ref_p) => .Some(ref_p.clone()),
@@ -433,6 +475,9 @@ pub layer fletch_core.Headless.Platform: Clipboard, FileDialog, Shell, fletch_co
     fn set_app_data_base(base_dir: str) {
         Shared.with_mutex(state) { mut s => s.app_data_base = base_dir.clone() }
     }
+    fn set_dialog_pending_polls(polls: u32) {
+        Shared.with_mutex(state) { mut s => s.dialog_pending_polls = polls }
+    }
 }
 
 /// Headless platform test helper: queue open response.
@@ -458,4 +503,8 @@ pub fn fletch_core.Headless.Platform.last_filter_spec() -> str needs { fletch_co
 /// Headless platform test helper: set app data base.
 pub fn fletch_core.Headless.Platform.set_app_data_base(base_dir: str) needs { fletch_core.Headless.PlatformControl } {
     fletch_core.Headless.PlatformControl.set_app_data_base(base_dir)
+}
+/// Configures how many `.Pending` responses `poll_file_dialog()` returns before resolving a queued headless dialog.
+pub fn fletch_core.Headless.Platform.set_dialog_pending_polls(polls: u32) needs { fletch_core.Headless.PlatformControl } {
+    fletch_core.Headless.PlatformControl.set_dialog_pending_polls(polls)
 }
