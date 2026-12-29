@@ -684,8 +684,33 @@ void fletch_android_app_destroy(uint64_t handle) {
 }
 
 #if FLETCH_HAVE_ANDROID_NDK
+void fletch_android_unbind_window(uint64_t handle) {
+    if (handle == 0u) return;
+#if FLETCH_HAVE_VULKAN
+    FletchAndroidWindow *win = (FletchAndroidWindow *)(uintptr_t)handle;
+    if (win->vk_instance == VK_NULL_HANDLE || win->vk_surface == VK_NULL_HANDLE) return;
+#if FLETCH_HAVE_VK_RENDER
+    if (win->vk_dev != VK_NULL_HANDLE) {
+        (void)vk_drain_gpu(win);
+        vk_destroy_swapchain(win);
+    }
+#endif
+    vkDestroySurfaceKHR(win->vk_instance, win->vk_surface, NULL);
+    win->vk_surface = VK_NULL_HANDLE;
+#if FLETCH_HAVE_VK_RENDER
+    win->vk_sc_dirty = 1;
+#endif
+#else
+    (void)handle;
+#endif
+}
+
 int32_t fletch_android_bind_window(uint64_t handle, ANativeWindow *nw) {
-    if (handle == 0u || nw == NULL) return 0;
+    if (handle == 0u) return 0;
+    if (nw == NULL) {
+        fletch_android_unbind_window(handle);
+        return 1;
+    }
     FletchAndroidWindow *win = (FletchAndroidWindow *)(uintptr_t)handle;
     int32_t w = ANativeWindow_getWidth(nw);
     int32_t h = ANativeWindow_getHeight(nw);
