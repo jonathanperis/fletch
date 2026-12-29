@@ -713,7 +713,9 @@ export async function mountCollisionArenaWeb({
   const onUp = () => { dragging = false; };
   const onWheel = (ev) => { ev.preventDefault(); if (orbitZoom <= 0) orbitZoom = 9.4; orbitZoom = Math.max(5.4, Math.min(16.0, orbitZoom + ev.deltaY * 0.01)); };
   const onVis = () => { if (document.hidden) { pressedMask = 0; dragging = false; } };
+  const onBlur = () => { pressedMask = 0; dragging = false; };
   window.addEventListener("keydown", onKeyDown);
+  window.addEventListener("blur", onBlur);
   document.addEventListener("visibilitychange", onVis);
   canvas.addEventListener("pointerdown", onDown);
   window.addEventListener("pointermove", onMove);
@@ -767,6 +769,7 @@ export async function mountCollisionArenaWeb({
     stopLoop();
     audioHost.dispose();
     window.removeEventListener("keydown", onKeyDown);
+    window.removeEventListener("blur", onBlur);
     document.removeEventListener("visibilitychange", onVis);
     canvas.removeEventListener("pointerdown", onDown);
     window.removeEventListener("pointermove", onMove);
@@ -795,9 +798,9 @@ export async function mountCollisionArenaWeb({
   return {
     backend: backend.name,
     sendAction,
-    startAudioStream: (sr = 48000) => audioStreamer.start(sr),
-    stopAudioStream: () => audioStreamer.stop(),
-    isAudioStreaming: () => audioStreamer.isStreaming(),
+    startAudioStream: (sr = 48000) => audioHost.streamer.start(sr),
+    stopAudioStream: () => audioHost.streamer.stop(),
+    isAudioStreaming: () => audioHost.streamer.isStreaming(),
     dispose,
   };
 }
@@ -869,7 +872,9 @@ export async function mountShowcaseWeb({
   const onUp = () => { dragging = false; };
   const onWheel = (ev) => { ev.preventDefault(); zoom = Math.max(5.5, Math.min(18.0, zoom + ev.deltaY * 0.01)); };
   const onVis = () => { if (document.hidden) dragging = false; };
+  const onBlur = () => { dragging = false; };
   window.addEventListener("keydown", onKeyDown);
+  window.addEventListener("blur", onBlur);
   document.addEventListener("visibilitychange", onVis);
   canvas.addEventListener("pointerdown", onDown);
   window.addEventListener("pointermove", onMove);
@@ -935,6 +940,7 @@ export async function mountShowcaseWeb({
     disposed = true;
     stopLoop();
     window.removeEventListener("keydown", onKeyDown);
+    window.removeEventListener("blur", onBlur);
     document.removeEventListener("visibilitychange", onVis);
     canvas.removeEventListener("pointerdown", onDown);
     window.removeEventListener("pointermove", onMove);
@@ -1034,8 +1040,10 @@ export async function mountLanternHollowWeb({
   };
   const onDown = (ev) => { if (ev.button === 0) pressedMask |= 16; };
   const onVis = () => { if (document.hidden) { heldMask = 0; pressedMask = 0; } };
+  const onBlur = () => { heldMask = 0; pressedMask = 0; };
   window.addEventListener("keydown", onKeyDown);
   window.addEventListener("keyup", onKeyUp);
+  window.addEventListener("blur", onBlur);
   document.addEventListener("visibilitychange", onVis);
   canvas.addEventListener("pointerdown", onDown);
 
@@ -1089,6 +1097,7 @@ export async function mountLanternHollowWeb({
     audioHost.dispose();
     window.removeEventListener("keydown", onKeyDown);
     window.removeEventListener("keyup", onKeyUp);
+    window.removeEventListener("blur", onBlur);
     document.removeEventListener("visibilitychange", onVis);
     canvas.removeEventListener("pointerdown", onDown);
     backend.dispose();

@@ -2597,7 +2597,6 @@ test "PR 3B-2 Shader3D strict validation, WGSL textureSampleGrad, pow guards, an
     assert s3d_expect_compile_err("bad_arity", "fn helper(x: f32) -> f32 { return x * 2.0; }\nfn shade_3d(wpos: vec3f, wnrm: vec3f, uv: vec2f, vcol: vec4f) -> vec4f { return vec4f(helper(1.0, 2.0), 0.0, 0.0, 1.0); }\n")
     assert s3d_expect_compile_err("bad_swiz_z", "fn shade_3d(wpos: vec3f, wnrm: vec3f, uv: vec2f, vcol: vec4f) -> vec4f { return vec4f(uv.z, 0.0, 0.0, 1.0); }\n")
     assert s3d_expect_compile_err("bad_swiz_foo", "fn shade_3d(wpos: vec3f, wnrm: vec3f, uv: vec2f, vcol: vec4f) -> vec4f { return vec4f(wpos.foo, 0.0, 0.0, 1.0); }\n")
-    assert s3d_expect_compile_err("bad_vec2_bool", "fn shade_3d(wpos: vec3f, wnrm: vec3f, uv: vec2f, vcol: vec4f) -> vec4f { let b: vec2<bool> = vec2<bool>(true, false); return vcol; }\n")
     assert s3d_expect_compile_err("bad_mat3_i32", "fn shade_3d(wpos: vec3f, wnrm: vec3f, uv: vec2f, vcol: vec4f) -> vec4f { let m: mat3x3<i32> = mat3x3<i32>(1); return vcol; }\n")
     assert s3d_expect_compile_err("bad_assign_let", "fn shade_3d(wpos: vec3f, wnrm: vec3f, uv: vec2f, vcol: vec4f) -> vec4f { let x = 1.0; x = 2.0; return vec4f(x, 0.0, 0.0, 1.0); }\n")
     assert s3d_expect_compile_err("bad_assign_const", "const K: f32 = 1.0;\nfn shade_3d(wpos: vec3f, wnrm: vec3f, uv: vec2f, vcol: vec4f) -> vec4f { K = 2.0; return vec4f(K, 0.0, 0.0, 1.0); }\n")
@@ -2710,10 +2709,46 @@ test "PR 3B-2 Shader3D strict validation, WGSL textureSampleGrad, pow guards, an
 
 test "Shader3D GLSL ES 3.00 emits component-wise ivec/uvec select instead of invalid mix" {
     let s3d = Shader3DSlotMap.new()
-    let src = "fn shade_3d(wpos: vec3f, wnrm: vec3f, uv: vec2f, vcol: vec4f) -> vec4f {\n  let m = vec2<bool>(uv.x > 0.5, uv.y > 0.5);\n  let iv = select(vec2<i32>(1, 2), vec2<i32>(3, 4), m);\n  let uv2 = select(vec2<u32>(5u, 6u), vec2<u32>(7u, 8u), m);\n  return vec4f(f32(iv.x), f32(iv.y), f32(uv2.x), f32(uv2.y));\n}\n"
+    let src = "fn shade_3d(wpos: vec3f, wnrm: vec3f, uv: vec2f, vcol: vec4f) -> vec4f {\n  let m = vec2<bool>(uv.x > 0.5, uv.y > 0.5);\n  let iv = select(vec2<i32>(1, 2), vec2<i32>(3, 4), m);\n  let uv2 = select(vec2<u32>(5u, 6u), vec2<u32>(7u, 8u), m);\n  return vec4f(f32(iv.x) * 0.1, f32(iv.y) * 0.1, f32(uv2.x) * 0.1, f32(uv2.y) * 0.1);\n}\n"
     let id = s3d.load_wgsl("glsl300_ivec_select", src)?
     let .Some(p) = s3d.slots[id.id.to_u64()].prog else { assert false; return }
     let g3 = emit_glsl300_3d(p)
-    assert str_contains_3d(g3.2, "ivec2(") && str_contains_3d(g3.2, "uvec2(")
+    let wg = emit_wgsl_3d(p)
+    let ms = emit_msl_3d(p)
+    let hl = emit_hlsl50_3d(p)
+    assert str_contains_3d(g3.2, "bvec2(") && str_contains_3d(g3.2, "ivec2(") && str_contains_3d(g3.2, "uvec2(")
     assert !str_contains_3d(g3.2, "mix(ivec2(") && !str_contains_3d(g3.2, "mix(uvec2(")
+    assert str_contains_3d(wg, "vec2<bool>(")
+    assert str_contains_3d(ms, "bool2(")
+    assert str_contains_3d(hl, "bool2(")
+
+    let scene = Shader3DSceneUniforms.pack(math.Mat4.IDENTITY, math.Mat4.IDENTITY, math.Vec3.ZERO, 0.0f32, LightRig.default(), ShadowConfig.default(), Fog3D.off(), true)
+    let tmap = fletch_2d.TextureSlotMap.new()
+    let dd = S3dDerivDeltas.none()
+    let out_a = s3d.eval_fragment_ex_full_tang_env(id, math.Vec3.ZERO, math.Vec3.Y, math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32), math.Vec2.new(0.8f32, 0.2f32), (1.0f32, 1.0f32, 1.0f32, 1.0f32), scene, fletch_core.TextureId.NONE, tmap, 1.0f32, math.Vec2.ZERO, Skybox3D.default(), false, fletch_core.TextureId.NONE, Fog3D.off(), Material3DExt.default(), ExtraLights3D.empty(), math.Vec4.ZERO, math.Vec4.ZERO, dd)
+    assert std.f32.abs(out_a.0 - 0.3f32) < 1e-4f32 && std.f32.abs(out_a.1 - 0.2f32) < 1e-4f32
+    assert std.f32.abs(out_a.2 - 0.7f32) < 1e-4f32 && std.f32.abs(out_a.3 - 0.6f32) < 1e-4f32
+    let out_b = s3d.eval_fragment_ex_full_tang_env(id, math.Vec3.ZERO, math.Vec3.Y, math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32), math.Vec2.new(0.2f32, 0.8f32), (1.0f32, 1.0f32, 1.0f32, 1.0f32), scene, fletch_core.TextureId.NONE, tmap, 1.0f32, math.Vec2.ZERO, Skybox3D.default(), false, fletch_core.TextureId.NONE, Fog3D.off(), Material3DExt.default(), ExtraLights3D.empty(), math.Vec4.ZERO, math.Vec4.ZERO, dd)
+    assert std.f32.abs(out_b.0 - 0.1f32) < 1e-4f32 && std.f32.abs(out_b.1 - 0.4f32) < 1e-4f32
+    assert std.f32.abs(out_b.2 - 0.5f32) < 1e-4f32 && std.f32.abs(out_b.3 - 0.8f32) < 1e-4f32
+}
+
+test "W3-10 Shader3D apply_fog keeps LDR output in linear space without double-sRGB encode" {
+    let s3d = Shader3DSlotMap.new()
+    let src = "fn shade_3d(wpos: vec3f, wnrm: vec3f, uv: vec2f, vcol: vec4f) -> vec4f {\n  return vec4f(apply_fog(vec3f(0.25, 0.25, 0.25), wpos), 1.0);\n}\n"
+    let id = s3d.load_wgsl("w310_fog_ldr_hdr", src)?
+    let fog = Fog3D { mode: .Linear, color: fletch_core.Rgba.rgb(128u8, 128u8, 128u8), start: 1.0f32, end: 10.0f32, density: 0.1f32, base_height: 0.0f32, height_falloff: 0.0f32, height_density: 0.0f32, max_opacity: 1.0f32, sky_blend: 1.0f32 }
+    let sky = Skybox3D { zenith: fletch_core.Rgba.rgb(128u8, 128u8, 128u8), horizon: fletch_core.Rgba.rgb(128u8, 128u8, 128u8), ground: fletch_core.Rgba.rgb(128u8, 128u8, 128u8), sun_dir: math.Vec3.Y, ibl_strength: 0.0f32, sun_glow: 0.0f32 }
+    let tmap = fletch_2d.TextureSlotMap.new()
+    let dd = S3dDerivDeltas.none()
+    let sc_ldr = Shader3DSceneUniforms.pack(math.Mat4.IDENTITY, math.Mat4.IDENTITY, math.Vec3.ZERO, 0.0f32, LightRig.default(), ShadowConfig.default(), fog, false)
+    let sc_hdr = Shader3DSceneUniforms.pack(math.Mat4.IDENTITY, math.Mat4.IDENTITY, math.Vec3.ZERO, 0.0f32, LightRig.default(), ShadowConfig.default(), fog, true)
+    let ol = s3d.eval_fragment_ex_full_tang_env(id, math.Vec3.new(0.0f32, 0.0f32, 20.0f32), math.Vec3.Y, math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32), math.Vec2.ZERO, (1.0f32, 1.0f32, 1.0f32, 1.0f32), sc_ldr, fletch_core.TextureId.NONE, tmap, 1.0f32, math.Vec2.ZERO, sky, false, fletch_core.TextureId.NONE, fog, Material3DExt.default(), ExtraLights3D.empty(), math.Vec4.ZERO, math.Vec4.ZERO, dd)
+    let oh = s3d.eval_fragment_ex_full_tang_env(id, math.Vec3.new(0.0f32, 0.0f32, 20.0f32), math.Vec3.Y, math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32), math.Vec2.ZERO, (1.0f32, 1.0f32, 1.0f32, 1.0f32), sc_hdr, fletch_core.TextureId.NONE, tmap, 1.0f32, math.Vec2.ZERO, sky, false, fletch_core.TextureId.NONE, fog, Material3DExt.default(), ExtraLights3D.empty(), math.Vec4.ZERO, math.Vec4.ZERO, dd)
+    assert std.f32.abs(ol.0 - oh.0) < 0.01f32
+    let .Some(p) = s3d.slots[id.id.to_u64()].prog else { assert false; return }
+    let wg = emit_wgsl_3d(p)
+    let ms = emit_msl_3d(p)
+    assert !str_contains_3d(wg, "env_u3d_p.x <= 1.5")
+    assert !str_contains_3d(ms, "env_params.x <= 1.5")
 }
