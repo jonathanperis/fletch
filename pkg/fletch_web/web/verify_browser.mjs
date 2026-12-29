@@ -914,7 +914,7 @@ async function runM85Case(label, backendName, outName) {
     const must = (n) => ({ p: e.blood_alloc(n, 16) >>> 0, n });
     const ext3 = must(944);
     const cdesc = must(8 * 40), cdraw = must(8 * 1552), csrc = must(131072);
-    const c2desc = must(8 * 32), c2draw = must(8 * 352), c2src = must(65536);
+    const c2desc = must(8 * 32), c2draw = must(8 * 368), c2src = must(65536);
     const v3t = must(4096 * 16), tmd = must(8 * 16), tmt = must(4096 * 16), tc = must(4 * 4);
     const renderer = await createM15WebRenderer({ canvas, width: 320, height: 240, preferredBackend: "${backendName}" });
     const cleanup = () => {

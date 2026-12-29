@@ -1837,6 +1837,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
               prog,
               isQuad,
               usesScreen: (d.flags & 16) !== 0,
+              usesAux: (d.flags & 32) !== 0,
               flip: gl.getUniformLocation(prog, "u_flip_y"),
               res: gl.getUniformLocation(prog, "u_res"),
               srcTex: gl.getUniformLocation(prog, "_src_tex"),
@@ -1844,6 +1845,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
               shadowTex: gl.getUniformLocation(prog, "_shadow_tex"),
               screenTex: gl.getUniformLocation(prog, "_screen_tex"),
               screenFlip: gl.getUniformLocation(prog, "u_screen_flip_y"),
+              auxTex: [0, 1, 2, 3].map((i) => gl.getUniformLocation(prog, `_aux${i}_tex`)),
             });
           }
         }
@@ -2200,6 +2202,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
           c2ds.push({
             idx: ci, slot: sSlot, gen: sGen, srcTexSlot: c2dDrawsU32[b + 2], depthTexSlot: c2dDrawsU32[b + 3], targetRt, stencilMode, stencilRef, flags: c2dDrawsU32[b + 5],
             scX: c2dDrawsI32[b + 6], scY: c2dDrawsI32[b + 7], scW: c2dDrawsI32[b + 8], scH: c2dDrawsI32[b + 9], quadByteOff, quadCount,
+            aux: [c2dDrawsU32[b + 88], c2dDrawsU32[b + 89], c2dDrawsU32[b + 90], c2dDrawsU32[b + 91]],
           });
         }
         gl.bindBuffer(gl.ARRAY_BUFFER, vbC2d);
@@ -2750,6 +2753,16 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
               if (cEnt.screenTex) gl.uniform1i(cEnt.screenTex, 3);
               if (cEnt.screenFlip) gl.uniform1f(cEnt.screenFlip, flipY);
             }
+            if (cEnt.usesAux) {
+              for (let ai = 0; ai < 4; ai++) {
+                const as = c2.aux[ai];
+                const safeA = (selfTex !== 0 && as === selfTex) ? 0 : as;
+                gl.activeTexture(gl.TEXTURE4 + ai);
+                gl.bindSampler(4 + ai, glSamplers[1]);
+                gl.bindTexture(gl.TEXTURE_2D, texMap.get(safeA) || whiteTex);
+                if (cEnt.auxTex[ai]) gl.uniform1i(cEnt.auxTex[ai], 4 + ai);
+              }
+            }
             gl.activeTexture(gl.TEXTURE2);
             gl.bindSampler(2, null);
             gl.bindTexture(gl.TEXTURE_2D, (ex.hasShadow && ex.shadowMapSize > 0 && shadowTex) || dummyDepthTex);
@@ -2777,6 +2790,9 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
             }
             gl.bindSampler(0, null);
             if (cEnt.usesScreen) gl.bindSampler(3, null);
+            if (cEnt.usesAux) {
+              for (let ai = 0; ai < 4; ai++) gl.bindSampler(4 + ai, null);
+            }
             gl.disable(gl.SCISSOR_TEST);
           }
         }

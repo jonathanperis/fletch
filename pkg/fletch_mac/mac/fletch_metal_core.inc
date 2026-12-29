@@ -1023,6 +1023,7 @@ typedef struct FletchShaderSlot {
     uint32_t gen;
     uint32_t alive;
     uint8_t usesScreen;
+    uint8_t usesAux;
 } FletchShaderSlot;
 
 typedef struct FletchShader3DSlot {
@@ -1131,6 +1132,8 @@ static void fletch_epoch_advance(FletchEpoch *ep, uint64_t seq) {
     uint32_t customShader3dGen; \
     uint32_t customAuxSlot[8]; \
     uint32_t customAuxGen[8]; \
+    uint32_t shader2dAuxSlot[4]; \
+    uint32_t shader2dAuxGen[4]; \
     uint32_t customSceneDepthSlot; \
     uint32_t customSceneDepthGen; \
     FletchShader3DScene customScene3d; \
@@ -3217,6 +3220,7 @@ uint64_t FLETCH_MTL_FN(shader_create)(uint64_t handle, const uint8_t *msl_src, s
         ctx->shaderSlots[slot].gen = gen;
         ctx->shaderSlots[slot].alive = 1u;
         ctx->shaderSlots[slot].usesScreen = ([src rangeOfString:@"[[texture(3)]]"].location != NSNotFound) ? 1u : 0u;
+        ctx->shaderSlots[slot].usesAux = ([src rangeOfString:@"[[texture(4)]]"].location != NSNotFound) ? 1u : 0u;
         return ((uint64_t)gen << 32) | (uint64_t)slot;
     }
 }
@@ -3246,6 +3250,7 @@ int32_t FLETCH_MTL_FN(shader_destroy)(uint64_t handle, uint32_t slot, uint32_t g
         }
         ss->alive = 0u;
         ss->usesScreen = 0u;
+        ss->usesAux = 0u;
         ss->gen = (ss->gen == UINT32_MAX) ? 1u : (ss->gen + 1u);
         if (ctx->shaderFreeLen >= ctx->shaderFreeCap) {
             size_t newCap = ctx->shaderFreeCap * 2u;
@@ -3360,6 +3365,20 @@ int32_t FLETCH_MTL_FN(shader_draw_quads)(
             if (ss->usesScreen) {
                 [enc setFragmentTexture:(scTex != nil ? scTex : ctx->whiteTex) atIndex:3];
                 [enc setFragmentSamplerState:ctx->samplers[10] atIndex:3];
+            }
+            if (ss->usesAux) {
+                for (uint32_t ai = 0u; ai < 4u; ai++) {
+                    uint32_t aslot = ctx->shader2dAuxSlot[ai];
+                    uint32_t agen = ctx->shader2dAuxGen[ai];
+                    id<MTLSamplerState> aSamp = nil;
+                    id<MTLTexture> aTex = lookup_texture_and_sampler(ctx, aslot, agen, &aSamp);
+                    if (agen == 0u || (size_t)aslot >= ctx->texLen || ctx->texSlots[aslot].is_depth || aTex == target || is_active_rt_tex_slot(ctx, aslot, agen)) {
+                        aTex = ctx->whiteTex;
+                        aSamp = ctx->samplers[0];
+                    }
+                    [enc setFragmentTexture:aTex atIndex:(4u + ai)];
+                    [enc setFragmentSamplerState:aSamp atIndex:(4u + ai)];
+                }
             }
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:(NSUInteger)quad_count];
         }
@@ -3490,6 +3509,20 @@ int32_t FLETCH_MTL_FN(shader_draw_tex_depth)(
             if (ss->usesScreen) {
                 [enc setFragmentTexture:(scTex != nil ? scTex : ctx->whiteTex) atIndex:3];
                 [enc setFragmentSamplerState:ctx->samplers[10] atIndex:3];
+            }
+            if (ss->usesAux) {
+                for (uint32_t ai = 0u; ai < 4u; ai++) {
+                    uint32_t aslot = ctx->shader2dAuxSlot[ai];
+                    uint32_t agen = ctx->shader2dAuxGen[ai];
+                    id<MTLSamplerState> aSamp = nil;
+                    id<MTLTexture> aTex = lookup_texture_and_sampler(ctx, aslot, agen, &aSamp);
+                    if (agen == 0u || (size_t)aslot >= ctx->texLen || ctx->texSlots[aslot].is_depth || aTex == target || is_active_rt_tex_slot(ctx, aslot, agen)) {
+                        aTex = ctx->whiteTex;
+                        aSamp = ctx->samplers[0];
+                    }
+                    [enc setFragmentTexture:aTex atIndex:(4u + ai)];
+                    [enc setFragmentSamplerState:aSamp atIndex:(4u + ai)];
+                }
             }
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         }
@@ -4547,6 +4580,22 @@ int32_t FLETCH_MTL_FN(set_custom_shader_3d)(
         memcpy(ctx->customParams3d, params_ptr, cp);
     }
     return 1;
+}
+
+void FLETCH_MTL_FN(set_shader_aux_texture)(uint64_t handle, uint32_t slot_idx, uint32_t tex_slot, uint32_t tex_gen) {
+    if (handle == 0u || slot_idx >= 4u) return;
+    FLETCH_MTL_CTX *ctx = (__bridge FLETCH_MTL_CTX *)(void *)(uintptr_t)handle;
+    ctx->shader2dAuxSlot[slot_idx] = tex_slot;
+    ctx->shader2dAuxGen[slot_idx] = tex_gen;
+}
+
+void FLETCH_MTL_FN(clear_shader_aux_textures)(uint64_t handle) {
+    if (handle == 0u) return;
+    FLETCH_MTL_CTX *ctx = (__bridge FLETCH_MTL_CTX *)(void *)(uintptr_t)handle;
+    for (uint32_t i = 0u; i < 4u; i++) {
+        ctx->shader2dAuxSlot[i] = 0u;
+        ctx->shader2dAuxGen[i] = 0u;
+    }
 }
 
 void FLETCH_MTL_FN(set_custom_shader_3d_slot)(uint64_t handle, uint32_t slot_idx, uint32_t tex_slot, uint32_t tex_gen) {
