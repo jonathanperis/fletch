@@ -2984,3 +2984,59 @@ test "B17 render3d parity: Charlie sheen energy conservation and batch NaN guard
     assert wg.contains("sh_max")
     assert msl.contains("sh_max")
 }
+
+priv fn b17p1_render_non_pbr_ibl(
+    textures: fletch_2d.TextureSlotMap,
+    env_tex: fletch_core.TextureId,
+    cam: Camera3D,
+    rig: LightRig,
+    sky: Skybox3D,
+    quad: Mesh3D,
+    rough: f32,
+) -> fletch_core.Rgba {
+    let fb = fletch_2d.Framebuffer.new(16u32, 16u32)
+    fb.clear(fletch_core.BLACK)
+    let batch = Batcher3D.new()
+    batch.begin_camera(cam)
+    batch.set_light_rig(rig)
+    batch.set_material(Material3D { albedo: fletch_core.WHITE, metallic: 1.0f32, roughness: rough, specular: 0.5f32, emissive: fletch_core.BLACK, emissive_strength: 0.0f32 })
+    batch.push_mesh(quad, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE)
+    let no_sh: [f32; 0] = []
+    rasterize_batch_3d_env_ext_map(mut fb, batch, textures, no_sh, 0u32, 0u32, ShadowConfig.default(), CsmShadowConfig.default(), sky, true, env_tex)
+    fb.get_pixel(8u32, 8u32)
+}
+
+test "B17P1 render3d CPU non-PBR vertex-lit IBL uses roughness-blurred equirect samples" {
+    let textures = fletch_2d.TextureSlotMap.new()
+    // Build a high-frequency checkerboard equirectangular env map so roughness=1.0 differs clearly from 0.0.
+    let eq_img = fletch_2d.gen_image_color(16u32, 8u32, fletch_core.BLACK)
+    for y in 0..8u32 {
+        for x in 0..16u32 {
+            let bright = ((x + y) & 1u32) == 0u32
+            let col = if bright { fletch_core.WHITE } else { fletch_core.BLACK }
+            fletch_2d.image_set_pixel(mut eq_img, x, y, col)
+        }
+    }
+    let env_tex = textures.insert(move eq_img)
+    let cam = Camera3D {
+        position: math.Vec3.new(0.0f32, 3.0f32, 0.5f32),
+        target: math.Vec3.ZERO,
+        up: math.Vec3.Y,
+        fovy: 50.0f32,
+        projection: .Perspective,
+        z_near: 0.1f32,
+        z_far: 20.0f32,
+    }
+    let rig = LightRig.default()
+    rig.ambient_strength = 0.0f32
+    rig.lights[0] = Light3D.off()
+    let sky = Skybox3D { zenith: fletch_core.BLACK, horizon: fletch_core.BLACK, ground: fletch_core.BLACK, sun_dir: math.Vec3.Y, sun_glow: 0.0f32, ibl_strength: 1.0f32 }
+    let quad = gen_mesh_plane(4.0f32, 4.0f32, fletch_core.WHITE)
+    let p_sharp = b17p1_render_non_pbr_ibl(textures, env_tex, cam, rig, sky, quad, 0.0f32)
+    let p_rough = b17p1_render_non_pbr_ibl(textures, env_tex, cam, rig, sky, quad, 1.0f32)
+    assert p_sharp.r != p_rough.r || p_sharp.g != p_rough.g || p_sharp.b != p_rough.b
+    let avg_rough = (p_rough.r.to_i32() + p_rough.g.to_i32() + p_rough.b.to_i32()) / 3
+    let avg_sharp = (p_sharp.r.to_i32() + p_sharp.g.to_i32() + p_sharp.b.to_i32()) / 3
+    assert avg_rough != avg_sharp
+    let _ = textures.remove(env_tex)
+}
