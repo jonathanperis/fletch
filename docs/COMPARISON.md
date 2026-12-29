@@ -54,3 +54,4 @@ Where mature C/C++ engines and libraries remain ahead:
 2. **CPU image/batch raw loops:** Raw Clang C outperforms checked Blood loops on collision helpers (`RL-1`: `2.19×`), opaque CPU fills (`RL-2a`: `1.40×`), and `Vertex2D` quad staging (`RL-3`: `1.42×`).
 3. **Platform breadth & tooling:** No visual editor, no multi-window or HDR swapchain support, single-threaded default physics stepping, and Tier-2 Experimental status on iOS/Android until Simulator/Emulator runtime CI is added.
 4. **User compute & advanced GPU features:** No user compute shader pipeline, SSBOs, indirect draws, or general MRT render graphs — intentional scope limits to protect maintainability.
+5. **2D vertex color precision & API surface hygiene:** `Vertex2D.color` stores 8-bit sRGB `u8` channels (HDR 2D lighting uses float render targets and WGSL shaders), and public API surface trimming/doc coverage remains ongoing prior to `1.0`.

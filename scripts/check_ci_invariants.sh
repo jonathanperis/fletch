@@ -82,13 +82,32 @@ if ls docs/ADVERSARIAL-REVIEW-*.md docs/GAP-AUDIT-*.md docs/RAYLIB-PARITY-SPIKE.
 fi
 echo "ok: no internal audit/progress-note docs in docs/"
 
-# Guard against stale/fabricated doc symbols re-entering README, docs, or site.
-if grep -rnE 'CollisionFilter\.SOLID|source:[[:space:]]*\.Std\b|PulseAudio\(|CapsuleMover|307k tri gpu' README.md docs/ site/src/ >/dev/null 2>&1; then
+# Guard against stale/fabricated doc symbols re-entering README, docs, or authored site sources.
+if grep -rnE --exclude='api-*.json' 'CollisionFilter\.SOLID|source:[[:space:]]*\.Std\b|PulseAudio\(|CapsuleMover|307k tri gpu|spawn_body|TerraGame|draw_casters|: mut [A-Z]|fletch_audio\.Headless\.Audio([^ (A-Za-z0-9_]|$)' README.md docs/ site/src/ >/dev/null 2>&1; then
   echo "::error::Stale/non-existent API token found in documentation:" >&2
-  grep -rnE 'CollisionFilter\.SOLID|source:[[:space:]]*\.Std\b|PulseAudio\(|CapsuleMover|307k tri gpu' README.md docs/ site/src/ >&2
+  grep -rnE --exclude='api-*.json' 'CollisionFilter\.SOLID|source:[[:space:]]*\.Std\b|PulseAudio\(|CapsuleMover|307k tri gpu|spawn_body|TerraGame|draw_casters|: mut [A-Z]|fletch_audio\.Headless\.Audio([^ (A-Za-z0-9_]|$)' README.md docs/ site/src/ >&2
   exit 1
 fi
 echo "ok: no stale/fabricated API tokens in docs or site"
+
+# Verify verification.md and BENCHMARKS.md stay synced with site/src/data/web-host-sizes.json.
+if command -v node >/dev/null 2>&1; then
+  node --input-type=module -e '
+    import fs from "node:fs";
+    const sz = JSON.parse(fs.readFileSync("site/src/data/web-host-sizes.json", "utf8"));
+    const fmt = (n) => n.toLocaleString("en-US");
+    const initStr = fmt(sz.initialWebGpuBytes) + " B";
+    const totStr = fmt(sz.totalBytes) + " B";
+    for (const p of ["site/src/content/docs/verification.md", "docs/BENCHMARKS.md"]) {
+      const txt = fs.readFileSync(p, "utf8");
+      if (!txt.includes(initStr) || !txt.includes(totStr)) {
+        console.error(`::error::${p} out of sync with web-host-sizes.json (expected ${initStr} and ${totStr})`);
+        process.exit(1);
+      }
+    }
+    console.log(`ok: verification.md and BENCHMARKS.md match web-host-sizes.json (${initStr} / ${totStr})`);
+  '
+fi
 
 # Verify every fletch_win_* FFI symbol declared in win_ffi.blood has a C declaration in fletch_win.h.
 missing_win_syms="$(grep -oE '"fletch_win_[a-z0-9_]+"' pkg/fletch_win/win_ffi.blood | tr -d '"' | sort -u | while read -r sym; do

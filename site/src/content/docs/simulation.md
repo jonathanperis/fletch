@@ -54,7 +54,7 @@ For immediate-mode queries, provide `layer fletch_physics2d.Collision2D.World(ma
 
 ```blood
 let bdef = fletch_physics3d.Body3DDef.sphere(pos, 0.30f32, 5.2f32).with_bullet(true)
-let bid = pw.spawn_body(bdef)
+let bid = pw.spawn(bdef)
 let _ = cw.spawn_from_body3d(pw, bid, fletch_core.CollisionFilter.world_solid(), fletch_core.SurfacePropId.DEFAULT)
 let _ = pw.step_with_collision(mut cw, 1.0f32 / 60.0f32, 8u32)
 ```

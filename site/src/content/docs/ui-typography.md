@@ -54,7 +54,7 @@ Load fonts directly from in-memory bytes (`[u8]`):
 
 ```blood
 let atlas = fletch_2d.load_font_sdf(font_bytes, 32.0f32, 4.0f32)?
-fletch_2d.draw_text_sdf(atlas, "FLETCH STUDIO", math.Vec2.new(24.0f32, 24.0f32), 22.0f32, fletch_core.RAYWHITE)
+fletch_2d.draw_text_sdf(atlas, "FLETCH STUDIO", math.Vec2.new(24.0f32, 24.0f32), 0.75f32, fletch_core.RAYWHITE)
 ```
 
 Both `fletch_ui` and `fletch_2d` remain strictly `caps: []` and compile cleanly into zero-import Wasm32 builds.
