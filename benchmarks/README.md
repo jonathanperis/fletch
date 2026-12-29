@@ -11,14 +11,15 @@ bash benchmarks/run_benchmarks.sh
 
 By default, `run_benchmarks.sh` measures:
 
-1. **Pure-package test suite & determinism checks** (`blood test --skip-tag display`).
-2. **Release Wasm32 ThinLTO binary sizes** (raw + Node `zlib.gzipSync(..., { level: 9 })`), built via `scripts/build-site-wasm.sh --out-dir`.
-3. **JS web host sizes** (`bridge.mjs`, `wgsl.mjs`, `webgl2.mjs`, `demos.mjs`, `audio_worklet.js`).
-4. **Static proof verification** (`scripts/verify_prove_kernels.sh`, confirming zero remaining `checked` bounds checks across `ci/prove_kernels.txt`).
+1. **Release Wasm32 ThinLTO binary sizes** (raw + Node `zlib.gzipSync(..., { level: 9 })`), built via `scripts/build-site-wasm.sh --out-dir`.
+2. **JS web host sizes** (`bridge.mjs`, `wgsl.mjs`, `webgl2.mjs`, `demos.mjs`, `audio_worklet.js`).
+3. **Static proof verification** (`scripts/verify_prove_kernels.sh`, confirming zero remaining `checked` bounds checks across `ci/prove_kernels.txt`).
+
+Run `blood test --skip-tag display` separately for pure-package tests and determinism checks.
 
 ## Optional Native Microbenchmarks
 
-To run the headless Linux Vulkan/Software parity render and record frame-time output:
+To run the headless Linux Vulkan/Software parity render and print PNG byte sizes, visible chunks, and mismatched pixel counts:
 
 ```bash
 blood build terra_bot_linux.main --release
