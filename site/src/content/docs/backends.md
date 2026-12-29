@@ -37,6 +37,8 @@ External `.Git` consumers of native OS backends must declare `allow_callbacks: [
 - **iOS host linking:** emit a staticlib (`--emit staticlib --emit-header`) and compile `ios/fletch_ios.m` in Xcode against `Metal`, `UIKit`, `QuartzCore`, `GameController`, `AudioToolbox`, and `Foundation`.
 - **Android host linking:** compile `android/fletch_android.c` inside your NDK Gradle/CMake project (`aarch64-linux-android28+`) with Vulkan and `shaderc`.
 
+> **Tier 2 Experimental note:** `fletch_ios` and `fletch_android` are host-embedded FFI shims requiring external Xcode (`UIKit`/`CADisplayLink`) or Gradle (`NativeActivity`/`ALooper`) app entrypoints until mobile runtime CI is added.
+
 ## Zero-Import Wasm32 Deployment (`fletch_web`)
 
 `fletch_web.GpuPassCanvas` (and smaller `GpuPassCanvasLite`, which omits `Shader3DSlotMap`) record compact ABI-verified GPU command streams with zero CPU rasterizer or shader compiler linked in:

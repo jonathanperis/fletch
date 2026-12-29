@@ -48,7 +48,7 @@ Fletch uses `begin_island_step` + solve loop (`1T`) vs `provide { std.tasks.Pool
 | `3D-1c pile_4x128` (`8i` vs `10v/2p`) | `1.757 ms` (`0.544` / `1.145` / `0.066`) | `1.148 ms` (`0.529` / `0.522` / `0.070`) | `1.509 ms` (`solve=0.743`) | **`2.19×`** | `1.53×` | `0.763` / `0.343 ms` | `2.30×` / `3.34×` | `13447037827676823624` |
 | `3D-3b ragdoll_8x10` (`8i` vs `10v/2p`) | `0.399 ms` (`0.082` / `0.312` / `0.005`) | `0.218 ms` (`0.082` / `0.131` / `0.006`) | `0.282 ms` (`solve=0.172`) | **`2.39×`** | `1.83×` | `0.144` / `0.111 ms` | `2.77×` / `1.96×` | `12015123591022467863` |
 
-`chunk_len = 1` work-stealing spreads the 4 heavy piles evenly across all 4 physical cores (`2.19–2.39×` solve speedup); remaining serial share in `pile_4x128` is `begin_island_step` (`~0.52–0.57 ms`).
+`chunk_len = 1` work-stealing spreads the 4 heavy piles evenly across all 4 physical cores (`2.19–2.39×` solve speedup); remaining serial share in `pile_4x128` is `begin_island_step` (`~0.52–0.57 ms`). Note that Jolt `10v/2p` on `3D-1c pile_4x128 (8i)` drops from `1.319 ms` (`4v/2p`) to `0.763 ms` because its higher iteration count settles bodies to sleep (`awake=32/512`). On `2D-4` and `3D-4a`, the shared seeded ray-grid independently produces `1,758` hits on both workloads.
 
 ### 2D CPU Primitives (Pure Blood vs Raylib `6.2` C)
 
@@ -86,20 +86,20 @@ Fletch uses `begin_island_step` + solve loop (`1T`) vs `provide { std.tasks.Pool
 
 Always account for **total transfer** (`.wasm` plus shared modular JS host modules). Every `.wasm` artifact instantiates with **zero JS host imports** (`WebAssembly.instantiate(bytes, {})`).
 
-| Artifact | Raw Bytes | Gzip (`-9`) | Imports | Notes |
+| Artifact | Raw Bytes | Gzip (`-9`, Node `zlib`) | Imports | Notes |
 |---|---:|---:|---:|---|
-| `nebula_drift_web.wasm` | `305,806 B` | `117,992 B` | **0** | Playable 3D canyon flyer |
-| `terra_bot_web.wasm` | `801,053 B` | `312,025 B` | **0** | Playable 3D sandbox |
-| `collision_arena_web.wasm` | `959,943 B` | `377,057 B` | **0** | 4-scenario 3D physics & CCD showcase |
-| `lantern_hollow_web.wasm` | `1,338,573 B` | `478,801 B` | **0** | 2D indie craft showcase: ShaderQuad2D, stencil masking, sample_screen refraction |
-| `fletch_web.wasm` | `1,675,699 B` | `570,571 B` | **0** | PBR diorama + GPU skeletal skinning demo |
-| `bridge.mjs` *(initial WebGPU host)* | `143,303 B` | `32,774 B` | — | Core WebGPU + input + audio host |
+| `nebula_drift_web.wasm` | `305,846 B` | `119,021 B` | **0** | Playable 3D canyon flyer |
+| `terra_bot_web.wasm` | `802,924 B` | `316,707 B` | **0** | Playable 3D sandbox |
+| `collision_arena_web.wasm` | `962,342 B` | `382,117 B` | **0** | 4-scenario 3D physics & CCD showcase |
+| `lantern_hollow_web.wasm` | `1,345,848 B` | `483,004 B` | **0** | 2D indie craft showcase: ShaderQuad2D, stencil masking, sample_screen refraction |
+| `fletch_web.wasm` | `1,682,965 B` | `578,426 B` | **0** | PBR diorama + GPU skeletal skinning demo |
+| `bridge.mjs` *(initial WebGPU host)* | `143,602 B` | `32,876 B` | — | Core WebGPU + input + audio host |
 | `wgsl.mjs` *(initial WebGPU shaders)* | `70,003 B` | `15,271 B` | — | WGSL shader modules |
 | `audio_worklet.js` *(initial audio)* | `3,695 B` | `1,058 B` | — | `1024`-frame low-water AudioWorklet ring |
 | `webgl2.mjs` *(lazy fallback)* | `143,569 B` | `29,113 B` | — | Loaded only when WebGPU is unavailable |
-| `demos.mjs` *(demo harness)* | `40,342 B` | `6,614 B` | — | Site demo switcher & UI glue |
+| `demos.mjs` *(demo harness)* | `41,027 B` | `6,688 B` | — | Site demo switcher & UI glue |
 
-**Shared initial WebGPU JS payload:** `217,001 B` raw / `49,103 B` gzip (`400,912 B` / `84,830 B` gzip incl. lazy `webgl2.mjs` and site-only `demos.mjs`). Exact live sizes are regenerated in `site/src/data/web-host-sizes.json` by `site/scripts/gen-api-docs.mjs`.
+**Shared initial WebGPU JS payload:** `217,300 B` raw / `49,205 B` gzip (`401,896 B` / `85,006 B` gzip incl. lazy `webgl2.mjs` and site-only `demos.mjs`). All gzip-9 figures use Node `zlib.gzipSync({ level: 9 })`, matching `site/scripts/gen-api-docs.mjs` and `site/src/data/web-host-sizes.json`.
 
 ### Steady-State Wasm32 CPU Frame Timing (`1280×720`, Node V8, 5 warmup + 50 frames)
 
