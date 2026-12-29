@@ -461,6 +461,10 @@ pub struct PhysicsWorld2D {
     broken_joints: Vec<BrokenJointEvent2D>
     bullet_count: u32
     ccd_adv_frac: Vec<f32>
+    ccd_pre_pos: Vec<math.Vec2>
+    ccd_pre_vel: Vec<math.Vec2>
+    ccd_pre_ang_vel: Vec<f32>
+    ccd_partner: Vec<u32>
     ccd_fast_bodies: Vec<u32>
     contact_pre_vn: Vec<f32>
     pub hit_event_threshold: f32
@@ -1048,6 +1052,10 @@ pub fn PhysicsWorld2D.with_capacities(gravity: math.Vec2, max_bodies: u64, max_c
         broken_joints: Vec.with_capacity(jcap),
         bullet_count: 0u32,
         ccd_adv_frac: Vec.with_capacity(bcap),
+        ccd_pre_pos: Vec.with_capacity(bcap),
+        ccd_pre_vel: Vec.with_capacity(bcap),
+        ccd_pre_ang_vel: Vec.with_capacity(bcap),
+        ccd_partner: Vec.with_capacity(bcap),
         ccd_fast_bodies: Vec.with_capacity(bcap),
         contact_pre_vn: Vec.with_capacity(ccap),
         hit_event_threshold: 1.0f32,
@@ -1242,6 +1250,10 @@ pub fn PhysicsWorld2D.add_body(mut w: PhysicsWorld2D, def: Body2DDef) -> Body2DI
             if slot < w.torques.len() { w.torques[slot] = 0.0f32 }
             if slot < w.body_no_collide_cnt.len() { w.body_no_collide_cnt[slot] = 0u16 }
             if slot < w.ccd_adv_frac.len() { w.ccd_adv_frac[slot] = 0.0f32 }
+            if slot < w.ccd_pre_pos.len() { w.ccd_pre_pos[slot] = def.pos }
+            if slot < w.ccd_pre_vel.len() { w.ccd_pre_vel[slot] = def.vel }
+            if slot < w.ccd_pre_ang_vel.len() { w.ccd_pre_ang_vel[slot] = if def.fixed_rotation { 0.0f32 } else { def.ang_vel } }
+            if slot < w.ccd_partner.len() { w.ccd_partner[slot] = 0xFFFFFFFFu32 }
         } else {
             return Body2DId.NONE
         }
@@ -1261,6 +1273,10 @@ pub fn PhysicsWorld2D.add_body(mut w: PhysicsWorld2D, def: Body2DDef) -> Body2DI
         w.torques.push(0.0f32)
         w.body_no_collide_cnt.push(0u16)
         w.ccd_adv_frac.push(0.0f32)
+        w.ccd_pre_pos.push(def.pos)
+        w.ccd_pre_vel.push(def.vel)
+        w.ccd_pre_ang_vel.push(if def.fixed_rotation { 0.0f32 } else { def.ang_vel })
+        w.ccd_partner.push(0xFFFFFFFFu32)
     }
     w.live_count = w.live_count + 1u64
     let stored_av = w.bodies[slot_idx.to_u64()].ang_vel
@@ -1297,6 +1313,7 @@ pub fn PhysicsWorld2D.remove_body(mut w: PhysicsWorld2D, id: Body2DId) -> bool {
     if idx < w.forces.len() { w.forces[idx] = math.Vec2.ZERO }
     if idx < w.torques.len() { w.torques[idx] = 0.0f32 }
     if idx < w.ccd_adv_frac.len() { w.ccd_adv_frac[idx] = 0.0f32 }
+    if idx < w.ccd_partner.len() { w.ccd_partner[idx] = 0xFFFFFFFFu32 }
     w.broadphase.remove_body(id.id)
     w.bodies[idx].gen = next_body_gen(w.bodies[idx].gen)
     w.free_list.push(id.id)
@@ -1903,12 +1920,16 @@ priv fn pw2d_resolve_ccd_hit(
     let adv_mark = if best_toi > 0.0 { best_toi.to_f32() } else { -1.0f32 }
     w.ccd_adv_frac[i] = adv_mark
     if bb.kind == .Dynamic {
+        let partner_untouched = best_j < w.ccd_adv_frac.len() && w.ccd_adv_frac[best_j] == 0.0f32
         let new_pb = math.Vec2.new(
             (bb.pos.x.to_f64() + bb.vel.x.to_f64() * (best_toi * dt64) + n_ab.x * back).to_f32(),
             (bb.pos.y.to_f64() + bb.vel.y.to_f64() * (best_toi * dt64) + n_ab.y * back).to_f32(),
         )
         if new_pb.is_finite() { w.bodies[best_j].pos = new_pb }
         w.ccd_adv_frac[best_j] = adv_mark
+        if partner_untouched && i < w.ccd_partner.len() && w.ccd_partner[i] == 0xFFFFFFFFu32 {
+            w.ccd_partner[i] = best_j.to_u32()
+        }
     }
     let pb_pos = if bb.kind == .Dynamic { w.bodies[best_j].pos } else { bb.pos }
     let pa_pos = w.bodies[i].pos
@@ -1986,7 +2007,29 @@ priv fn pw2d_bullet_ccd(mut w: PhysicsWorld2D, grav: math.Vec2, dt: f32) {
         w.ccd_adv_frac.reserve(n_bodies - w.ccd_adv_frac.len())
         while w.ccd_adv_frac.len() < n_bodies { w.ccd_adv_frac.push(0.0f32) }
     }
-    for i in 0..n_bodies { w.ccd_adv_frac[i] = 0.0f32 }
+    if w.ccd_pre_pos.len() < n_bodies {
+        w.ccd_pre_pos.reserve(n_bodies - w.ccd_pre_pos.len())
+        while w.ccd_pre_pos.len() < n_bodies { w.ccd_pre_pos.push(math.Vec2.ZERO) }
+    }
+    if w.ccd_pre_vel.len() < n_bodies {
+        w.ccd_pre_vel.reserve(n_bodies - w.ccd_pre_vel.len())
+        while w.ccd_pre_vel.len() < n_bodies { w.ccd_pre_vel.push(math.Vec2.ZERO) }
+    }
+    if w.ccd_pre_ang_vel.len() < n_bodies {
+        w.ccd_pre_ang_vel.reserve(n_bodies - w.ccd_pre_ang_vel.len())
+        while w.ccd_pre_ang_vel.len() < n_bodies { w.ccd_pre_ang_vel.push(0.0f32) }
+    }
+    if w.ccd_partner.len() < n_bodies {
+        w.ccd_partner.reserve(n_bodies - w.ccd_partner.len())
+        while w.ccd_partner.len() < n_bodies { w.ccd_partner.push(0xFFFFFFFFu32) }
+    }
+    for i in 0..n_bodies {
+        w.ccd_adv_frac[i] = 0.0f32
+        w.ccd_pre_pos[i] = w.bodies[i].pos
+        w.ccd_pre_vel[i] = w.bodies[i].vel
+        w.ccd_pre_ang_vel[i] = w.bodies[i].ang_vel
+        w.ccd_partner[i] = 0xFFFFFFFFu32
+    }
     w.ccd_fast_bodies.clear()
     for i in 0..n_bodies {
         let b = w.bodies[i]
