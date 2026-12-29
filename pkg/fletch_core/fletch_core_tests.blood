@@ -959,3 +959,101 @@ test "B17 InputState cursor visibility combinations and GestureDetector extreme 
     assert std.f32.is_finite(s1.pinch_scale) && std.f32.is_finite(s1.pinch_angle)
 }
 
+test "B18P2 shortcut repeat, deadzone clamp, Camera2D guards, safe app name, pending dialog, replay deadzone, tilemap, codec, tween" {
+    let nan = 0.0f32 / 0.0f32
+
+    // 1. InputState.is_shortcut_pressed fires on key repeat (Ctrl+Key without Alt).
+    let inp = InputState.new()
+    inp.set_key(Key.LeftControl, true)
+    inp.set_key(Key.Z, true)
+    assert inp.is_shortcut_pressed(Key.Z)
+    inp.begin_frame()
+    inp.set_key(Key.LeftControl, true)
+    assert !inp.is_shortcut_pressed(Key.Z)
+    inp.set_key_repeat(Key.Z)
+    assert inp.is_shortcut_pressed(Key.Z)
+
+    // 2. Gamepad deadzone clamps to 0.9f32 (aligned with set_gamepad_deadzone doc).
+    inp.set_gamepad_connected(0u32, true, "pad")
+    inp.set_gamepad_deadzone(0.99f32)
+    inp.set_gamepad_axis(0u32, GamepadAxis.LeftX, 0.95f32)
+    assert inp.get_gamepad_axis_movement(0u32, GamepadAxis.LeftX) > 0.4f32
+
+    // 3. Camera2D.world_to_screen / screen_to_world handle tiny zoom and NaN safely.
+    let cam = Camera2D { offset: math.Vec2.new(100.0f32, 50.0f32), target: math.Vec2.new(5.0f32, 6.0f32), rotation: 0.0f32, zoom: 1e-9f32 }
+    assert cam.screen_to_world(math.Vec2.new(200.0f32, 200.0f32)).x == 5.0f32
+    assert cam.world_to_screen(math.Vec2.new(nan, 0.0f32)).x == 100.0f32
+    cam.zoom = nan
+    assert cam.screen_to_world(math.Vec2.new(10.0f32, 20.0f32)).y == 6.0f32
+
+    // 4. is_safe_app_name rejects Windows reserved device names and trailing dots.
+    assert !is_safe_app_name("CON")
+    assert !is_safe_app_name("nul.txt")
+    assert !is_safe_app_name("COM1")
+    assert !is_safe_app_name("lpt9.save")
+    assert !is_safe_app_name("mygame.")
+    assert is_safe_app_name("mygame_01")
+
+    // 5. Headless.Platform supports deterministic .Pending polls before returning queued response.
+    provide { fletch_core.Headless.Platform } {
+        fletch_core.Headless.Platform.queue_open_response("/tmp/demo.scene")
+        fletch_core.Headless.Platform.set_dialog_pending_polls(2u32)
+        let no_filters: [FileFilter; 0] = []
+        assert fletch_core.begin_open_file_dialog("Open", "", no_filters)
+        assert fletch_core.poll_file_dialog().status == .Pending
+        assert fletch_core.poll_file_dialog().status == .Pending
+        let done = fletch_core.poll_file_dialog()
+        assert done.status == .Ready
+        match done.path {
+            .Some(p) => assert p == "/tmp/demo.scene",
+            .None => assert false,
+        }
+    }
+
+    // 6. Headless.Replay saves & restores deadzone when REPLAY_FLAG_GP_POST_DZ is cleared.
+    let rec = InputRecorder.new(42u64)
+    let f0 = ReplayFrame.zero(0.016f32)
+    f0.flags = REPLAY_FLAG_GP_CONNECTED | REPLAY_FLAG_GP_POST_DZ
+    f0.gp_axis_x = 0.05f32
+    let f1 = ReplayFrame.zero(0.016f32)
+    f1.flags = REPLAY_FLAG_GP_CONNECTED
+    f1.gp_axis_x = 0.05f32
+    rec.record_frame(f0)
+    rec.record_frame(f1)
+    let rep = rec.finish()
+    provide { fletch_core.Headless.Replay(rep) } {
+        assert ReplayControl.advance_frame()
+        assert std.f32.abs(get_gamepad_axis_movement(0u32, GamepadAxis.LeftX) - 0.05f32) < 0.001f32
+        assert ReplayControl.advance_frame()
+        assert get_gamepad_axis_movement(0u32, GamepadAxis.LeftX) == 0.0f32
+        assert !ReplayControl.advance_frame()
+    }
+
+    // 7. TileMap2D caps oversized allocations and clamps zero-size move_and_slide to map bounds.
+    let huge = TileMap2D.new(5000u32, 5000u32, 16u32, 16u32)
+    assert huge.width == 0u32 && huge.height == 0u32 && huge.tiles.len() == 0u64
+    let tm = TileMap2D.new(4u32, 4u32, 16u32, 16u32)
+    let sr = tm.move_and_slide(RectF.new(2.0f32, 2.0f32, 0.0f32, 0.0f32), math.Vec2.new(-20.0f32, 200.0f32))
+    assert sr.hit_x && sr.hit_y && sr.rect.x == 0.0f32 && sr.rect.y == 64.0f32
+
+    // 8. decode_share_code_lenient ignores whitespace when enforcing max_encoded_bytes (strict stays strict).
+    let payload: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    let sc = encode_share_code("FLT1-", payload)
+    let body_len = sc.len() - 5u64
+    let body = sc[5u64..]
+    let spaced = "FLT1- ${body}\n  \t "
+    let dec_ok = decode_share_code_lenient(spaced, "FLT1-", body_len, 128u64)?
+    assert dec_ok.len() == 4u64 && dec_ok[0] == 1u8 && dec_ok[3] == 4u8
+    let dec_strict: Result<Vec<u8>, CodecError> = try {
+        .Ok(decode_share_code_capped(spaced, "FLT1-", body_len, 128u64)?)
+    } catch { e => .Err(e) }
+    assert dec_strict is .Err(CodecError.OutputLimitExceeded)
+
+    // 9. TweenF32.value stays finite even for extreme from/to spans.
+    let tw = TweenF32.new(-1.0e38f32, 1.0e38f32, 1.0f32, .Linear, .Once)
+    tw.elapsed = 0.5f32
+    let tv = tw.value()
+    assert std.f32.is_finite(tv)
+}
+
+
