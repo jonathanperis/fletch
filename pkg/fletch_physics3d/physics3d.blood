@@ -3770,6 +3770,8 @@ pub fn PhysicsWorld3D.new(gravity: math.Vec3, max_bodies: u64, max_contacts: u64
     let max_pairs = std.num.clamp(std.num.min(all_pairs, std.num.max(mc * 4u64, mb * 32u64 + 64u64)), 1u64, 65536u64)
     let prep = PrepTgsScratch3D.new(mc)
     prep.body_in_joint_island = Vec.filled(mb, 0u8)
+    prep.uf_parent = Vec.filled(mb, 0u32)
+    prep.uf_flag = Vec.filled(mb, 0u8)
     PhysicsWorld3D {
         gravity_v: safe_v3(gravity, math.Vec3.new(0.0f32, -9.81f32, 0.0f32)),
         bodies,
@@ -7656,25 +7658,38 @@ priv fn physics3d_solve_colored_tgs_aosoa(
                 w.prep_tgs.body_in_joint_island[ib] = 1u8
             }
         }
-        // Propagate joint-island membership along active non-sensor contacts (disconnected stacks stay hard TGS).
-        for _fp in 0..32u32 {
-            let changed = false
-            for ci in 0..n {
-                let c = w.contacts_buf[ci]
-                if c.is_sensor || c.body_a.is_none() || c.body_b.is_none() { continue }
-                let ia = c.body_a.id.to_u64()
-                let ib = c.body_b.id.to_u64()
-                if ia >= b_len || ib >= b_len || !w.bodies[ia].alive || !w.bodies[ib].alive { continue }
-                if !body_is_dynamic(w.bodies[ia].kind) || !body_is_dynamic(w.bodies[ib].kind) { continue }
-                let ma = w.prep_tgs.body_in_joint_island[ia]
-                let mb = w.prep_tgs.body_in_joint_island[ib]
-                if ma != mb {
-                    w.prep_tgs.body_in_joint_island[ia] = 1u8
-                    w.prep_tgs.body_in_joint_island[ib] = 1u8
-                    changed = true
-                }
+        // Propagate joint-island membership along active non-sensor contacts via O((V+E)*a(V)) union-find.
+        if w.prep_tgs.uf_parent.len() < b_len {
+            let extra = b_len - w.prep_tgs.uf_parent.len()
+            w.prep_tgs.uf_parent.reserve(extra)
+            w.prep_tgs.uf_flag.reserve(extra)
+            for _i in 0..extra {
+                w.prep_tgs.uf_parent.push(0u32)
+                w.prep_tgs.uf_flag.push(0u8)
             }
-            if !changed { break }
+        }
+        for i in 0..b_len {
+            w.prep_tgs.uf_parent[i] = i.to_u32()
+            w.prep_tgs.uf_flag[i] = w.prep_tgs.body_in_joint_island[i]
+        }
+        for ci in 0..n {
+            let c = w.contacts_buf[ci]
+            if c.is_sensor || c.body_a.is_none() || c.body_b.is_none() { continue }
+            let ia = c.body_a.id.to_u64()
+            let ib = c.body_b.id.to_u64()
+            if ia >= b_len || ib >= b_len || !w.bodies[ia].alive || !w.bodies[ib].alive { continue }
+            if !body_is_dynamic(w.bodies[ia].kind) || !body_is_dynamic(w.bodies[ib].kind) { continue }
+            let ra = uf_find_u32(mut w.prep_tgs.uf_parent, ia)
+            let rb = uf_find_u32(mut w.prep_tgs.uf_parent, ib)
+            if ra != rb {
+                let fl = w.prep_tgs.uf_flag[ra] | w.prep_tgs.uf_flag[rb]
+                w.prep_tgs.uf_parent[rb] = ra.to_u32()
+                w.prep_tgs.uf_flag[ra] = fl
+            }
+        }
+        for i in 0..b_len {
+            let r = uf_find_u32(mut w.prep_tgs.uf_parent, i)
+            w.prep_tgs.body_in_joint_island[i] = w.prep_tgs.uf_flag[r]
         }
     }
     for ji in 0..n_j {
