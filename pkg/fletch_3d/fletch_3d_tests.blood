@@ -1353,7 +1353,7 @@ test "property: GpuMeshSlotMap keeps live_count exact, validates indices, and re
 }
 
 test "M57 GGX, clearcoat, wrap-SSS, fog, 16 lights, and CSM/PCSS math" {
-    assert std.mem.size_of<Ext3DUniforms>() == 944u64
+    assert std.mem.size_of<Ext3DUniforms>() == 960u64
     assert std.mem.size_of<Shader3DSceneUniforms>() == 480u64
 
     let n = math.Vec3.Y
@@ -2891,3 +2891,61 @@ test "PR70 shader3d rejects non-int index and bool math args, and short-circuits
     }
 }
 
+
+test "beta16 Charlie velvet sheen math, Ext3DUniforms pack, and 5-target Shader3D emission" {
+    assert std.mem.size_of<Ext3DUniforms>() == 960u64
+    let n = math.Vec3.Y
+    let l_norm = math.Vec3.new(0.0f32, 0.99f32, 0.141f32).normalize_or_zero()
+    let v_norm = math.Vec3.new(0.0f32, 0.99f32, 0.141f32).normalize_or_zero()
+    let l_graze = math.Vec3.new(0.0f32, 0.22f32, 0.975f32).normalize_or_zero()
+    let v_graze = math.Vec3.new(0.0f32, 0.22f32, 0.975f32).normalize_or_zero()
+    let base = math.Vec3.new(0.25f32, 0.2f32, 0.35f32)
+    let lrgb = math.Vec3.new(1.0f32, 1.0f32, 1.0f32)
+    let ggx = Material3DExt.ggx()
+    let sh0 = Material3DExt.sheen(fletch_core.Rgba.rgb(255u8, 120u8, 64u8), 0.0f32, 0.4f32)
+    let sh_lo = Material3DExt.sheen(fletch_core.Rgba.rgb(255u8, 120u8, 64u8), 0.5f32, 0.45f32)
+    let sh_hi = Material3DExt.sheen(fletch_core.Rgba.rgb(255u8, 120u8, 64u8), 1.5f32, 0.45f32)
+    let base_norm = eval_pbr_ggx_light(n, v_norm, l_norm, base, lrgb, 0.0f32, 0.6f32, ggx)
+    let zero_norm = eval_pbr_ggx_light(n, v_norm, l_norm, base, lrgb, 0.0f32, 0.6f32, sh0)
+    assert zero_norm.x == base_norm.x && zero_norm.y == base_norm.y && zero_norm.z == base_norm.z
+    let base_graze = eval_pbr_ggx_light(n, v_graze, l_graze, base, lrgb, 0.0f32, 0.6f32, ggx)
+    let s_lo_norm = eval_pbr_ggx_light(n, v_norm, l_norm, base, lrgb, 0.0f32, 0.6f32, sh_lo)
+    let s_lo_graze = eval_pbr_ggx_light(n, v_graze, l_graze, base, lrgb, 0.0f32, 0.6f32, sh_lo)
+    let s_hi_graze = eval_pbr_ggx_light(n, v_graze, l_graze, base, lrgb, 0.0f32, 0.6f32, sh_hi)
+    let lift_norm = s_lo_norm.x - base_norm.x
+    let lift_graze = s_lo_graze.x - base_graze.x
+    assert lift_graze > lift_norm && lift_graze > 0.01f32
+    assert (s_lo_graze.x - base_graze.x) > (s_lo_graze.z - base_graze.z)
+    assert s_hi_graze.x > s_lo_graze.x
+    let sh_clamped = Material3DExt.sheen(fletch_core.WHITE, 9.0f32, 0.0f32)
+    let pk = Ext3DUniforms.pack(sh_clamped, Fog3D.off(), CsmShadowConfig.default(), ExtraLights3D.empty())
+    assert std.f32.abs(pk.sheen_color_rough[0] - 2.0f32) < 1e-4f32
+    assert std.f32.abs(pk.sheen_color_rough[3] - 0.05f32) < 1e-4f32
+    assert pk.is_active()
+    let sh_bp = Material3DExt { shading_model: .BlinnPhong, sheen_color: fletch_core.RED, sheen_strength: 0.8f32, sheen_roughness: 0.4f32 }
+    assert sh_bp.is_active()
+    let sh_off_bp = Material3DExt { shading_model: .BlinnPhong, sheen_color: fletch_core.BLACK, sheen_strength: 0.8f32, sheen_roughness: 0.4f32 }
+    assert !sh_off_bp.is_active()
+
+    let src = "fn shade_3d(wp: vec3f, wn: vec3f, uv: vec2f, col: vec4f) -> vec4f {\n  let lit = eval_extra_lights_pbr(wp, wn, vec3f(0.2, 0.2, 0.2), 0.0, 0.6);\n  return vec4f(lit, 1.0);\n}\n"
+    let sm = Shader3DSlotMap.new()
+    let sid = sm.load_wgsl("beta16_sheen_3d", src)?
+    let .Some(msl) = sm.emit_msl(sid) else { assert false; return }
+    let .Some(g4) = sm.emit_glsl450(sid) else { assert false; return }
+    let .Some(hl) = sm.emit_hlsl50(sid) else { assert false; return }
+    let .Some(wg) = sm.emit_wgsl(sid) else { assert false; return }
+    let .Some(g3) = sm.emit_glsl300(sid) else { assert false; return }
+    assert msl.contains("sheen_color_rough") && msl.contains("0.15915494")
+    assert g4.2.contains("sheen_color_rough") && g4.2.contains("0.15915494")
+    assert hl.contains("sheen_color_rough") && hl.contains("0.15915494")
+    assert wg.contains("sheen_color_rough") && wg.contains("0.15915494")
+    assert g3.2.contains("uniform vec4 u_ext[60];") && g3.2.contains("u_ext[59]")
+    let sc = Shader3DSceneUniforms.pack(math.Mat4.IDENTITY, math.Mat4.IDENTITY, math.Vec3.new(0.0f32, 0.22f32, 0.975f32), 0.0f32, LightRig.default(), ShadowConfig.default(), Fog3D.off(), true)
+    let ex = ExtraLights3D.empty()
+    let _ = ex.push(Light3D.directional(l_graze, fletch_core.WHITE, 1.0f32))
+    let tmap = fletch_2d.TextureSlotMap.new()
+    let dd = S3dDerivDeltas.none()
+    let c_off = sm.eval_fragment_ex_full_tang_env(sid, math.Vec3.ZERO, math.Vec3.Y, math.Vec4.new(1.0f32, 1.0f32, 1.0f32, 1.0f32), math.Vec2.ZERO, (1.0f32, 1.0f32, 1.0f32, 1.0f32), sc, fletch_core.TextureId.NONE, tmap, 1.0f32, math.Vec2.ZERO, Skybox3D.default(), false, fletch_core.TextureId.NONE, Fog3D.off(), ggx, ex, math.Vec4.ZERO, math.Vec4.ZERO, dd)
+    let c_on = sm.eval_fragment_ex_full_tang_env(sid, math.Vec3.ZERO, math.Vec3.Y, math.Vec4.new(1.0f32, 1.0f32, 1.0f32, 1.0f32), math.Vec2.ZERO, (1.0f32, 1.0f32, 1.0f32, 1.0f32), sc, fletch_core.TextureId.NONE, tmap, 1.0f32, math.Vec2.ZERO, Skybox3D.default(), false, fletch_core.TextureId.NONE, Fog3D.off(), sh_hi, ex, math.Vec4.ZERO, math.Vec4.ZERO, dd)
+    assert c_on.0 > c_off.0 + 0.01f32 && c_on.0 > c_on.2
+}

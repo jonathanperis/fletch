@@ -89,9 +89,10 @@ typedef struct FletchLinuxExt3DUniforms {
     float csm_params[4];
     float extra_meta[4];
     float extra_lights[48][4];
+    float sheen_color_rough[4];
 } FletchLinuxExt3DUniforms;
 
-_Static_assert(sizeof(FletchLinuxExt3DUniforms) == 944, "FletchLinuxExt3DUniforms must be 944 bytes");
+_Static_assert(sizeof(FletchLinuxExt3DUniforms) == 960, "FletchLinuxExt3DUniforms must be 960 bytes");
 
 typedef struct FletchLinuxShader3DScene {
     float vp[16];
