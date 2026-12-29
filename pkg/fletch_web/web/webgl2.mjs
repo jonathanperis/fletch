@@ -2056,7 +2056,14 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
       envArrC3d.set(envRaw, 0);
       envArrC3d[23] = envRaw[23] > 0.5 ? 2.0 : -1.0;
       envArrC1.set(envRaw, 0);
-      if (ex.csmEnabled) envArrC1.set(ext3dF32.subarray(20, 36), 0);
+      if (ex.csmEnabled) {
+        let picked = null;
+        for (let ei = 0; ei < ext3dPalCount; ei++) {
+          const v = getExt3dView(ei);
+          if (v[36] > 0.5) { picked = v; break; }
+        }
+        envArrC1.set((picked || ext3dF32).subarray(20, 36), 0);
+      }
 
       gl.bindBuffer(gl.ARRAY_BUFFER, vb3);
       if (d.v3Count > 0) {
