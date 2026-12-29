@@ -180,8 +180,8 @@ priv fn quad_partition_range(mut items: [QuadBvhItem3D], s: u64, e: u64, axis: u
     let split_val = mid_val
     if cnt >= 8u64 {
         let b_cnt: [u32; 8] = [0u32; 8]
-        let b_mnx: [f32; 8] = [1e30f32; 8]; let b_mny: [f32; 8] = [1e30f32; 8]; let b_mnz: [f32; 8] = [1e30f32; 8]
-        let b_mxx: [f32; 8] = [-1e30f32; 8]; let b_mxy: [f32; 8] = [-1e30f32; 8]; let b_mxz: [f32; 8] = [-1e30f32; 8]
+        let b_mnx: [f32; 8] = [std.f32.MAX; 8]; let b_mny: [f32; 8] = [std.f32.MAX; 8]; let b_mnz: [f32; 8] = [std.f32.MAX; 8]
+        let b_mxx: [f32; 8] = [-std.f32.MAX; 8]; let b_mxy: [f32; 8] = [-std.f32.MAX; 8]; let b_mxz: [f32; 8] = [-std.f32.MAX; 8]
         let span = cmax - cmin
         let inv_span = 8.0f32 / span
         if std.f32.is_finite(span) && span > 1e-12f32 && std.f32.is_finite(inv_span) {
@@ -198,14 +198,15 @@ priv fn quad_partition_range(mut items: [QuadBvhItem3D], s: u64, e: u64, axis: u
                 if it.max_y > b_mxy[bi] { b_mxy[bi] = it.max_y }
                 if it.max_z > b_mxz[bi] { b_mxz[bi] = it.max_z }
             }
-            let best_cost = 1e30f32
+            let best_cost = std.f32.MAX
+            let have_best = false
             let best_bin = 4u64
             for sb in 1u64..8u64 {
                 let lc = 0u32; let rc = 0u32
-                let lnx = 1e30f32; let lny = 1e30f32; let lnz = 1e30f32
-                let lxx = -1e30f32; let lxy = -1e30f32; let lxz = -1e30f32
-                let rnx = 1e30f32; let rny = 1e30f32; let rnz = 1e30f32
-                let rxx = -1e30f32; let rxy = -1e30f32; let rxz = -1e30f32
+                let lnx = std.f32.MAX; let lny = std.f32.MAX; let lnz = std.f32.MAX
+                let lxx = -std.f32.MAX; let lxy = -std.f32.MAX; let lxz = -std.f32.MAX
+                let rnx = std.f32.MAX; let rny = std.f32.MAX; let rnz = std.f32.MAX
+                let rxx = -std.f32.MAX; let rxy = -std.f32.MAX; let rxz = -std.f32.MAX
                 for bi in 0..8u64 {
                     if b_cnt[bi] == 0u32 { continue }
                     if bi < sb {
@@ -229,12 +230,13 @@ priv fn quad_partition_range(mut items: [QuadBvhItem3D], s: u64, e: u64, axis: u
                 if lc == 0u32 || rc == 0u32 { continue }
                 let cost = lc.to_f32() * quad_sah_area(lnx, lny, lnz, lxx, lxy, lxz)
                     + rc.to_f32() * quad_sah_area(rnx, rny, rnz, rxx, rxy, rxz)
-                if std.f32.is_finite(cost) && cost < best_cost {
+                if std.f32.is_finite(cost) && (!have_best || cost < best_cost) {
                     best_cost = cost
                     best_bin = sb
+                    have_best = true
                 }
             }
-            if best_cost < 1e29f32 {
+            if have_best {
                 split_val = cmin + (cmax - cmin) * (best_bin.to_f32() * 0.125f32)
             }
         }
@@ -287,21 +289,32 @@ pub fn QuadBvh3D.rebuild_from_items(mut tree: QuadBvh3D) {
         return
     }
     tree.nodes.push(QuadBvhNode3D.empty())
-    let st_node: [u32; 128] = [0u32; 128]
-    let st_s: [u32; 128] = [0u32; 128]
-    let st_e: [u32; 128] = [0u32; 128]
-    let st_d: [u8; 128] = [0u8; 128]
-    st_node[0u64] = 0u32
-    st_s[0u64] = 0u32
-    st_e[0u64] = n.to_u32()
-    st_d[0u64] = 0u8
+    let st_node_s: [u32; 64] = [0u32; 64]
+    let st_s_s: [u32; 64] = [0u32; 64]
+    let st_e_s: [u32; 64] = [0u32; 64]
+    let st_d_s: [u8; 64] = [0u8; 64]
+    let ov_node: Vec<u32> = []
+    let ov_s: Vec<u32> = []
+    let ov_e: Vec<u32> = []
+    let ov_d: Vec<u8> = []
+    st_node_s[0u64] = 0u32
+    st_s_s[0u64] = 0u32
+    st_e_s[0u64] = n.to_u32()
+    st_d_s[0u64] = 0u8
     let sp = 1u64
-    while sp > 0u64 {
-        sp = sp - 1u64
-        let ni = st_node[sp].to_u64()
-        let s = st_s[sp].to_u64()
-        let e = st_e[sp].to_u64()
-        let depth = st_d[sp]
+    while sp > 0u64 || ov_node.len() > 0u64 {
+        let (ni, s, e, depth) = match ov_node.try_pop() {
+            .Some(nv) => {
+                let sv = match ov_s.try_pop() { .Some(v) => v, .None => 0u32 }
+                let ev = match ov_e.try_pop() { .Some(v) => v, .None => 0u32 }
+                let dv = match ov_d.try_pop() { .Some(v) => v, .None => 0u8 }
+                (nv.to_u64(), sv.to_u64(), ev.to_u64(), dv)
+            },
+            .None => {
+                sp = sp - 1u64
+                (st_node_s[sp].to_u64(), st_s_s[sp].to_u64(), st_e_s[sp].to_u64(), st_d_s[sp])
+            },
+        }
         if ni >= tree.nodes.len() || s >= e || e > n { continue }
         let cnt = e - s
         let node = QuadBvhNode3D.empty()
@@ -380,12 +393,17 @@ pub fn QuadBvh3D.rebuild_from_items(mut tree: QuadBvh3D) {
                 node.min_z[lane] = bmnz
                 node.max_z[lane] = bmxz
                 node.child[lane] = child_idx
-                if sp < QUAD_BVH_STACK_CAP {
-                    st_node[sp] = child_idx
-                    st_s[sp] = cs.to_u32()
-                    st_e[sp] = ce.to_u32()
-                    st_d[sp] = next_depth
+                if sp < 64u64 {
+                    st_node_s[sp] = child_idx
+                    st_s_s[sp] = cs.to_u32()
+                    st_e_s[sp] = ce.to_u32()
+                    st_d_s[sp] = next_depth
                     sp = sp + 1u64
+                } else {
+                    ov_node.push(child_idx)
+                    ov_s.push(cs.to_u32())
+                    ov_e.push(ce.to_u32())
+                    ov_d.push(next_depth)
                 }
             }
         }
@@ -445,7 +463,8 @@ pub fn quad_bvh3d_query_aabb(
                     out_slots[out_n] = ch & QUAD_BVH_SLOT_MASK
                     out_n = out_n + 1u64
                 }
-            } else if ch.to_u64() < n_len && sp < QUAD_BVH_STACK_CAP {
+            } else if ch.to_u64() < n_len {
+                if sp >= QUAD_BVH_STACK_CAP { return out_n }
                 stack[sp] = ch
                 sp = sp + 1u64
             }
@@ -573,7 +592,7 @@ pub fn quad_bvh3d_query_ray(
         for pi in 0..pend_n {
             if pi < 4u64 {
                 if sp >= QUAD_BVH_STACK_CAP {
-                    return out_cap
+                    return out_n
                 }
                 stack[sp] = pend_c[pi]
                 sp = sp + 1u64

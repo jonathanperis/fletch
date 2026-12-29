@@ -381,12 +381,11 @@ pub fn TileGrid2D.bake_chains(g: view TileGrid2D) -> Vec<Chain2D> {
     let ox = g.origin.x.to_f64()
     let oy = g.origin.y.to_f64()
 
-    let ne_cap = mw_u * mh_u
-    let ex0: Vec<i64> = Vec.with_capacity(std.num.max(64u64, ne_cap))
-    let ey0: Vec<i64> = Vec.with_capacity(std.num.max(64u64, ne_cap))
-    let ex1: Vec<i64> = Vec.with_capacity(std.num.max(64u64, ne_cap))
-    let ey1: Vec<i64> = Vec.with_capacity(std.num.max(64u64, ne_cap))
-    let used: Vec<u8> = Vec.with_capacity(std.num.max(64u64, ne_cap))
+    let ex0: Vec<i64> = Vec.with_capacity(64u64)
+    let ey0: Vec<i64> = Vec.with_capacity(64u64)
+    let ex1: Vec<i64> = Vec.with_capacity(64u64)
+    let ey1: Vec<i64> = Vec.with_capacity(64u64)
+    let used: Vec<u8> = Vec.with_capacity(64u64)
 
     for ty_u in 0..g.map.height.to_u64() {
         let ty = ty_u.to_i64()
@@ -415,6 +414,24 @@ pub fn TileGrid2D.bake_chains(g: view TileGrid2D) -> Vec<Chain2D> {
     }
 
     let ne = used.len()
+    if ne == 0u64 { return out }
+    // Build O(E) open-addressing adjacency list keyed by bijective vertex key (x << 20 | y).
+    let ht_cap: u64 = 16u64
+    while ht_cap < ne * 2u64 { ht_cap = ht_cap << 1u64 }
+    let ht_mask = ht_cap - 1u64
+    let ht_key: Vec<u64> = Vec.filled(ht_cap, 0xFFFFFFFFFFFFFFFFu64)
+    let ht_head: Vec<i32> = Vec.filled(ht_cap, -1)
+    let e_next: Vec<i32> = Vec.filled(ne, -1)
+    for ei in 0..ne {
+        let key = (ex0[ei].to_u64() << 20u64) | ey0[ei].to_u64()
+        let h = (key ^ (key >> 17u64)).wrapping_mul(0xBF58476D1CE4E5B9u64) & ht_mask
+        while ht_head[h] != -1 && ht_key[h] != key {
+            h = (h + 1u64) & ht_mask
+        }
+        ht_key[h] = key
+        e_next[ei] = ht_head[h]
+        ht_head[h] = ei.to_i32()
+    }
     let raw_x: Vec<i64> = Vec.with_capacity(64u64)
     let raw_y: Vec<i64> = Vec.with_capacity(64u64)
     for start_i in 0..ne {
@@ -435,7 +452,15 @@ pub fn TileGrid2D.bake_chains(g: view TileGrid2D) -> Vec<Chain2D> {
             }
             let best_j = ne
             let best_prio = 0i32
-            for j in 0..ne {
+            let ckey = (cx.to_u64() << 20u64) | cy.to_u64()
+            let ch = (ckey ^ (ckey >> 17u64)).wrapping_mul(0xBF58476D1CE4E5B9u64) & ht_mask
+            while ht_head[ch] != -1 && ht_key[ch] != ckey {
+                ch = (ch + 1u64) & ht_mask
+            }
+            let ji = ht_head[ch]
+            while ji >= 0 {
+                let j = ji.to_u64()
+                ji = e_next[j]
                 if used[j] != 0u8 || ex0[j] != cx || ey0[j] != cy { continue }
                 let ndx = ex1[j] - cx; let ndy = ey1[j] - cy
                 let cross = pdx * ndy - pdy * ndx
@@ -1148,6 +1173,7 @@ priv struct ColSlot2D {
     gen: u32
     alive: bool
     motion: fletch_core.ColliderMotion
+    moved_this_step: bool
     shape: ColliderShape2D
     pos: math.Vec2
     rot: f32
@@ -1204,9 +1230,19 @@ priv struct WorldContact2D {
     collider: Collider2DId
     normal: math.Vec2 // points body -> world
     point: math.Vec2
+    local_pt: math.Vec2 // contact point in body-local space for warm-start matching
+    feature_id: u32
+    approach_speed: f32
+    collider_moving: bool
     penetration: f32
     combined_friction: f32
     combined_restitution: f32
+}
+
+priv fn world_contact_local_pt(b: view Body2D, wp: math.Vec2) -> math.Vec2 {
+    let dx = wp.x - b.pos.x
+    let dy = wp.y - b.pos.y
+    math.Vec2.new(dx * b.rot_c + dy * b.rot_s, -dx * b.rot_s + dy * b.rot_c)
 }
 
 /// Standalone zero-dynamics Source-inspired 2D collision world (`caps: []`).
@@ -1836,7 +1872,7 @@ pub fn CollisionWorld2D.spawn(mut w: CollisionWorld2D, def: Collider2DDef) -> Co
         if slot < w.slots.len() {
             let gen = w.slots[slot].gen
             w.slots[slot] = ColSlot2D {
-                gen, alive: true, motion: def.motion, shape: def.shape,
+                gen, alive: true, motion: def.motion, moved_this_step: false, shape: def.shape,
                 pos: def.pos, rot, filter: def.filter, surface: def.surface,
                 owner_body: def.owner_body, user_tag: def.user_tag,
                 min_x: ab.1, min_y: ab.2, max_x: ab.3, max_y: ab.4,
@@ -1849,7 +1885,7 @@ pub fn CollisionWorld2D.spawn(mut w: CollisionWorld2D, def: Collider2DDef) -> Co
     if w.slots.len() >= w.max_colliders { return Collider2DId.NONE }
     let idx = w.slots.len().to_u32()
     w.slots.push(ColSlot2D {
-        gen: 1u32, alive: true, motion: def.motion, shape: def.shape,
+        gen: 1u32, alive: true, motion: def.motion, moved_this_step: false, shape: def.shape,
         pos: def.pos, rot, filter: def.filter, surface: def.surface,
         owner_body: def.owner_body, user_tag: def.user_tag,
         min_x: ab.1, min_y: ab.2, max_x: ab.3, max_y: ab.4,
@@ -1882,8 +1918,10 @@ pub fn CollisionWorld2D.set_transform(mut w: CollisionWorld2D, id: Collider2DId,
     if !ab.0 || !std.f32.is_finite(ab.1) || !std.f32.is_finite(ab.2) || !std.f32.is_finite(ab.3) || !std.f32.is_finite(ab.4) {
         return false
     }
+    let moved = pos.x != w.slots[idx].pos.x || pos.y != w.slots[idx].pos.y || r != w.slots[idx].rot
     w.slots[idx].pos = pos
     w.slots[idx].rot = r
+    if moved { w.slots[idx].moved_this_step = true }
     w.slots[idx].min_x = ab.1
     w.slots[idx].min_y = ab.2
     w.slots[idx].max_x = ab.3
@@ -2720,11 +2758,21 @@ priv fn collide_convex_tilegrid(
         }
     }
     let loc_shape = Convex2DInfo { verts: lvs, normals: lns, count: shape.count, radius: shape.radius }
+    if loc_shape.count == 0u64 || !std.f64.is_finite(loc_shape.radius) {
+        return (false, v2d(0.0, -1.0), v2d(0.0, 0.0), 0.0, fallback_surf)
+    }
     let ox = g.origin.x.to_f64()
     let oy = g.origin.y.to_f64()
-    let mn_x = 1e30; let mn_y = 1e30; let mx_x = -1e30; let mx_y = -1e30
-    for i in 0..loc_shape.count {
+    let p0 = loc_shape.verts[0u64]
+    if !std.f64.is_finite(p0.x) || !std.f64.is_finite(p0.y) || !std.f64.is_finite(ox) || !std.f64.is_finite(oy) {
+        return (false, v2d(0.0, -1.0), v2d(0.0, 0.0), 0.0, fallback_surf)
+    }
+    let mn_x = p0.x; let mn_y = p0.y; let mx_x = p0.x; let mx_y = p0.y
+    for i in 1u64..loc_shape.count {
         let p = loc_shape.verts[i]
+        if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) {
+            return (false, v2d(0.0, -1.0), v2d(0.0, 0.0), 0.0, fallback_surf)
+        }
         if p.x < mn_x { mn_x = p.x }
         if p.y < mn_y { mn_y = p.y }
         if p.x > mx_x { mx_x = p.x }
@@ -2891,10 +2939,16 @@ priv fn collide_convex_tilegrid_multi(
         }
     }
     let loc_shape = Convex2DInfo { verts: lvs, normals: lns, count: shape.count, radius: shape.radius }
+    if loc_shape.count == 0u64 || !std.f64.is_finite(loc_shape.radius) { return (0u64, ns, pts, pens, surfs) }
     let ox = g.origin.x.to_f64(); let oy = g.origin.y.to_f64()
-    let mn_x = 1e30; let mn_y = 1e30; let mx_x = -1e30; let mx_y = -1e30
-    for i in 0..loc_shape.count {
+    let p0 = loc_shape.verts[0u64]
+    if !std.f64.is_finite(p0.x) || !std.f64.is_finite(p0.y) || !std.f64.is_finite(ox) || !std.f64.is_finite(oy) {
+        return (0u64, ns, pts, pens, surfs)
+    }
+    let mn_x = p0.x; let mn_y = p0.y; let mx_x = p0.x; let mx_y = p0.y
+    for i in 1u64..loc_shape.count {
         let p = loc_shape.verts[i]
+        if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) { return (0u64, ns, pts, pens, surfs) }
         if p.x < mn_x { mn_x = p.x }
         if p.y < mn_y { mn_y = p.y }
         if p.x > mx_x { mx_x = p.x }
@@ -6028,10 +6082,18 @@ priv fn try_push_world_contact_2d(
             let fb = if std.f32.is_finite(sp.friction) && sp.friction > 0.0f32 { std.f32.clamp(sp.friction, 0.0f32, 4.0f32).to_f64() } else { 0.0 }
             let mu = if fa * fb > 0.0 && std.f64.is_finite(fa * fb) { std.f32.clamp(std.f64.sqrt(fa * fb).to_f32(), 0.0f32, 4.0f32) } else { 0.0f32 }
             let rb = if std.f32.is_finite(sp.restitution) { std.f32.clamp(sp.restitution, 0.0f32, 1.0f32) } else { 0.0f32 }
+            let wp = v2d_to(mp)
+            let wn = v2d_to(mn)
+            let rx = wp.x - b.pos.x
+            let ry = wp.y - b.pos.y
+            let vn = -((b.vel.x - b.ang_vel * ry) * wn.x + (b.vel.y + b.ang_vel * rx) * wn.y)
+            let ap = if std.f32.is_finite(vn) && vn < 0.0f32 { -vn } else { 0.0f32 }
+            let cs_moving = cs.moved_this_step
             cw.world_contacts_scratch.push(WorldContact2D {
                 body_idx: bi.to_u32(), body_gen: b.gen,
                 collider: Collider2DId { id: si.to_u32(), gen: cs.gen },
-                normal: v2d_to(mn), point: v2d_to(mp), penetration: mpen.to_f32(),
+                normal: wn, point: wp, local_pt: world_contact_local_pt(b, wp),
+                feature_id: 0u32, approach_speed: ap, collider_moving: cs_moving, penetration: mpen.to_f32(),
                 combined_friction: mu, combined_restitution: std.f32.max(ra, rb),
             })
         }
@@ -6048,10 +6110,18 @@ priv fn try_push_world_contact_2d(
             let fb = if std.f32.is_finite(sp.friction) && sp.friction > 0.0f32 { std.f32.clamp(sp.friction, 0.0f32, 4.0f32).to_f64() } else { 0.0 }
             let mu = if fa * fb > 0.0 && std.f64.is_finite(fa * fb) { std.f32.clamp(std.f64.sqrt(fa * fb).to_f32(), 0.0f32, 4.0f32) } else { 0.0f32 }
             let rb = if std.f32.is_finite(sp.restitution) { std.f32.clamp(sp.restitution, 0.0f32, 1.0f32) } else { 0.0f32 }
+            let wp = v2d_to(mp)
+            let wn = v2d_to(mn)
+            let rx = wp.x - b.pos.x
+            let ry = wp.y - b.pos.y
+            let vn = -((b.vel.x - b.ang_vel * ry) * wn.x + (b.vel.y + b.ang_vel * rx) * wn.y)
+            let ap = if std.f32.is_finite(vn) && vn < 0.0f32 { -vn } else { 0.0f32 }
+            let cs_moving = cs.moved_this_step
             cw.world_contacts_scratch.push(WorldContact2D {
                 body_idx: bi.to_u32(), body_gen: b.gen,
                 collider: Collider2DId { id: si.to_u32(), gen: cs.gen },
-                normal: v2d_to(mn), point: v2d_to(mp), penetration: mpen.to_f32(),
+                normal: wn, point: wp, local_pt: world_contact_local_pt(b, wp),
+                feature_id: 0u32, approach_speed: ap, collider_moving: cs_moving, penetration: mpen.to_f32(),
                 combined_friction: mu, combined_restitution: std.f32.max(ra, rb),
             })
         }
@@ -6067,10 +6137,18 @@ priv fn try_push_world_contact_2d(
     let mu = if fa * fb > 0.0 && std.f64.is_finite(fa * fb) { std.f32.clamp(std.f64.sqrt(fa * fb).to_f32(), 0.0f32, 4.0f32) } else { 0.0f32 }
     let rb = if std.f32.is_finite(sp.restitution) { std.f32.clamp(sp.restitution, 0.0f32, 1.0f32) } else { 0.0f32 }
     let rest = std.f32.max(ra, rb)
+    let wp = v2d_to(hit.2)
+    let wn = v2d_to(hit.1)
+    let rx = wp.x - b.pos.x
+    let ry = wp.y - b.pos.y
+    let vn = -((b.vel.x - b.ang_vel * ry) * wn.x + (b.vel.y + b.ang_vel * rx) * wn.y)
+    let ap = if std.f32.is_finite(vn) && vn < 0.0f32 { -vn } else { 0.0f32 }
+    let cs_moving = cs.moved_this_step
     cw.world_contacts_scratch.push(WorldContact2D {
         body_idx: bi.to_u32(), body_gen: b.gen,
         collider: Collider2DId { id: si.to_u32(), gen: cs.gen },
-        normal: v2d_to(hit.1), point: v2d_to(hit.2), penetration: hit.3.to_f32(),
+        normal: wn, point: wp, local_pt: world_contact_local_pt(b, wp),
+        feature_id: 0u32, approach_speed: ap, collider_moving: cs_moving, penetration: hit.3.to_f32(),
         combined_friction: mu, combined_restitution: rest,
     })
 }
@@ -6467,6 +6545,28 @@ priv fn cw2d_bullet_ccd(mut pw: PhysicsWorld2D, mut cw: CollisionWorld2D, up_dir
     }
 }
 
+priv fn pw2d_prune_stale_world_pairs(mut pw: PhysicsWorld2D, cw: view CollisionWorld2D) {
+    let w = 0u64
+    let n = pw.prev_contact_pairs.len()
+    let c_len = cw.slots.len()
+    for i in 0..n {
+        let pp = pw.prev_contact_pairs[i]
+        let keep = if (pp.ib & 0x80000000u32) != 0u32 {
+            let si = (pp.ib & 0x7FFFFFFFu32).to_u64()
+            si < c_len && cw.slots[si].alive && cw.slots[si].gen == pp.gb && !cw.slots[si].filter.is_disabled() && !cw.slots[si].filter.is_sensor()
+        } else {
+            true
+        }
+        if keep {
+            if w != i { pw.prev_contact_pairs[w] = pp }
+            w = w + 1u64
+        }
+    }
+    while pw.prev_contact_pairs.len() > w {
+        let _ = pw.prev_contact_pairs.try_pop()
+    }
+}
+
 /// Steps `PhysicsWorld2D` against both its own bodies AND static/kinematic/unowned-dynamic colliders in `cw`
 /// (including rotated OBBs, Capsules, ConvexPolys, anti-ghost `Chain2D`, `TileGrid2D`, and `CFLAG_ONE_WAY`),
 /// applying `SurfacePropTable` combined friction/restitution and emitting Begin/End sensor events.
@@ -6488,11 +6588,18 @@ pub fn PhysicsWorld2D.step_with_collision(
         for elem in mut pw.torques { elem = 0.0f32 }
         return Physics2DStats { body_count: pw.live_count().to_u32(), active_count: 0u32, contact_count: 0u32, sensor_count: 0u32 }
     }
-    if pw.enable_sleeping && pw.awake_dyn_count == 0u64 && pw.moving_kin_count == 0u64 {
+    let any_world_moved = for si in 0..cw.slots.len() {
+        let cs = cw.slots[si]
+        if cs.alive && cs.moved_this_step && (cs.owner_body.is_none() || !pw.is_valid(cs.owner_body)) {
+            break true
+        }
+    } else { false }
+    if pw.enable_sleeping && pw.awake_dyn_count == 0u64 && pw.moving_kin_count == 0u64 && !any_world_moved && !pw2d_has_live_sensor(pw) {
         for elem in mut pw.forces { elem = math.Vec2.ZERO }
         for elem in mut pw.torques { elem = 0.0f32 }
         if pw.events_dirty {
-            pw2d_emit_contact_events(mut pw, pw.gravity, std.f32.clamp(raw_dt, 0.0f32, 0.05f32))
+            pw2d_prune_stale_world_pairs(mut pw, cw)
+            pw2d_emit_contact_events(mut pw, pw.gravity, std.f32.clamp(raw_dt, 0.0f32, 0.05f32), true)
             pw.events_dirty = false
         }
         let _ = cw.sync_and_detect_events()
@@ -6596,7 +6703,12 @@ pub fn PhysicsWorld2D.step_with_collision(
     }
 
     pw2d_record_contact_events_from_contacts(mut pw)
-    pw2d_emit_contact_events(mut pw, grav, dt)
+    for wi in 0..cw.world_contacts_scratch.len() {
+        let wc = cw.world_contacts_scratch[wi]
+        pw2d_record_contact_pair_key(mut pw, wc.body_idx, wc.body_gen, wc.collider.id | 0x80000000u32, wc.collider.gen, wc.point, wc.normal, wc.approach_speed, false)
+    }
+    pw2d_prune_stale_world_pairs(mut pw, cw)
+    pw2d_emit_contact_events(mut pw, grav, dt, true)
     pw.events_dirty = false
     for bi in 0..n_bodies {
         let b = pw.bodies[bi]
@@ -6604,7 +6716,10 @@ pub fn PhysicsWorld2D.step_with_collision(
             pw2d_sync_body_proxy(mut pw, bi)
         }
     }
-    pw2d_update_sleep_islands(mut pw, grav, dt)
+    pw2d_update_sleep_islands_ex(mut pw, grav, dt, cw.world_contacts_scratch)
+    for elem in mut cw.slots {
+        elem.moved_this_step = false
+    }
     let _ = cw.sync_from_physics2d(pw)
     let _ = cw.sync_and_detect_events()
     let total_contacts = n_body_c + n_world_c

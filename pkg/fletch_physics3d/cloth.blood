@@ -280,13 +280,12 @@ priv fn cloth_solve_one_constraint(
     let cy = ny * dlambda
     let cz = nz * dlambda
     if !std.f32.is_finite(cx) || !std.f32.is_finite(cy) || !std.f32.is_finite(cz) { return (false, lam) }
-    if wa > 0.0f32 {
-        let npa = math.Vec3.new(pa.x - cx * wa, pa.y - cy * wa, pa.z - cz * wa)
-        if npa.is_finite() { pos[ai] = npa }
-    }
-    if wb > 0.0f32 {
-        let npb = math.Vec3.new(pb.x + cx * wb, pb.y + cy * wb, pb.z + cz * wb)
-        if npb.is_finite() { pos[bi] = npb }
+    if wa > 0.0f32 || wb > 0.0f32 {
+        let npa = if wa > 0.0f32 { math.Vec3.new(pa.x - cx * wa, pa.y - cy * wa, pa.z - cz * wa) } else { pa }
+        let npb = if wb > 0.0f32 { math.Vec3.new(pb.x + cx * wb, pb.y + cy * wb, pb.z + cz * wb) } else { pb }
+        if !npa.is_finite() || !npb.is_finite() { return (false, lam) }
+        if wa > 0.0f32 { pos[ai] = npa }
+        if wb > 0.0f32 { pos[bi] = npb }
     }
     (true, new_lam)
 }
@@ -460,15 +459,20 @@ pub fn cloth_xpbd_solve_color_x8(
         let npbx = std.simd.f32x8.add(pbx, std.simd.f32x8.mul(corr_x, wb_v))
         let npby = std.simd.f32x8.add(pby, std.simd.f32x8.mul(corr_y, wb_v))
         let npbz = std.simd.f32x8.add(pbz, std.simd.f32x8.mul(corr_z, wb_v))
-        let pa_ok = c_ok & (wa_v > zero_v)
-            & (npax == npax) & (std.simd.f32x8.abs(npax) <= max_f_v)
+        let pa_fin = (npax == npax) & (std.simd.f32x8.abs(npax) <= max_f_v)
             & (npay == npay) & (std.simd.f32x8.abs(npay) <= max_f_v)
             & (npaz == npaz) & (std.simd.f32x8.abs(npaz) <= max_f_v)
-        let pb_ok = c_ok & (wb_v > zero_v)
-            & (npbx == npbx) & (std.simd.f32x8.abs(npbx) <= max_f_v)
+        let pb_fin = (npbx == npbx) & (std.simd.f32x8.abs(npbx) <= max_f_v)
             & (npby == npby) & (std.simd.f32x8.abs(npby) <= max_f_v)
             & (npbz == npbz) & (std.simd.f32x8.abs(npbz) <= max_f_v)
-        let store_lam = std.simd.f32x8.select(c_ok, new_lam, lam_v)
+        let wa_pos = wa_v > zero_v
+        let wb_pos = wb_v > zero_v
+        let pa_guard = (wa_v <= zero_v) | pa_fin
+        let pb_guard = (wb_v <= zero_v) | pb_fin
+        let commit_ok = c_ok & pa_guard & pb_guard
+        let pa_ok = commit_ok & wa_pos
+        let pb_ok = commit_ok & wb_pos
+        let store_lam = std.simd.f32x8.select(commit_ok, new_lam, lam_v)
         std.simd.f32x8.store_slice(store_lam, mut c_lam, ci)
 
         let ax_a = std.simd.f32x8.to_array(npax)
@@ -479,7 +483,7 @@ pub fn cloth_xpbd_solve_color_x8(
         let bz_a = std.simd.f32x8.to_array(npbz)
         let pa_m = std.simd.f32x8.to_array(std.simd.f32x8.select(pa_ok, one_v, zero_v))
         let pb_m = std.simd.f32x8.to_array(std.simd.f32x8.select(pb_ok, one_v, zero_v))
-        let ok_m = std.simd.f32x8.to_array(std.simd.f32x8.select(c_ok, one_v, zero_v))
+        let ok_m = std.simd.f32x8.to_array(std.simd.f32x8.select(commit_ok, one_v, zero_v))
         for k in 0..8u64 {
             if ok_m[k] != 0.0f32 {
                 if pa_m[k] != 0.0f32 {
@@ -1453,9 +1457,10 @@ priv fn cloth_resolve_world_complex_cached(
             true
         } else if is_trimesh && prev_ok {
             let prev_side = c.prev_pos[i].sub(best.point).dot(n)
-            cur_side < p_rad && prev_side >= -1e-4f32 && best.distance < tri_reach
+            let tri_tol = std.f32.max(1e-4f32, p_rad * 0.05f32)
+            cur_side < p_rad && prev_side >= -tri_tol && best.distance < tri_reach
         } else {
-            best.distance < p_rad && cur_side >= -1e-4f32
+            best.distance < p_rad && cur_side >= -std.f32.max(1e-4f32, p_rad * 0.05f32)
         }
         if !need_push { continue }
         let target = best.point.add(n.scale(p_rad))
