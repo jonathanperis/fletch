@@ -1350,7 +1350,7 @@ pub fn eval_pbr_ggx_light(
             spec_b = spec_b * (1.0f32 - cc_f * 0.5f32) + cc_s
         }
         if ext.sheen_strength > 0.0f32 {
-            let sh_str = std.f32.clamp(sanitize_f32(ext.sheen_strength, 0.0f32), 0.0f32, 2.0f32)
+            let sh_str = std.f32.clamp(sanitize_f32(ext.sheen_strength, 0.0f32), 0.0f32, 2.0f32) * (1.0f32 - metal)
             let sh_r = fletch_2d.srgb_to_linear_f32(ext.sheen_color.r.to_f32() / 255.0f32) * sh_str
             let sh_g = fletch_2d.srgb_to_linear_f32(ext.sheen_color.g.to_f32() / 255.0f32) * sh_str
             let sh_b = fletch_2d.srgb_to_linear_f32(ext.sheen_color.b.to_f32() / 255.0f32) * sh_str
@@ -4672,6 +4672,7 @@ priv fn rasterize_env_screen_tri_ext(
                                 a.wnrm.z * pc0 + b.wnrm.z * pc1 + c.wnrm.z * pc2,
                             ).normalize_or_zero()
                             let wn = if has_nm {
+                                // CPU default path prefers valid vertex tangents (`vtang`); default GPU shaders use screen-space `dpdx`/`dpdy` TBN (custom `Shader3D` uses vertex tangents on GPU too).
                                 let tx = a.vtang.x * pc0 + b.vtang.x * pc1 + c.vtang.x * pc2
                                 let ty = a.vtang.y * pc0 + b.vtang.y * pc1 + c.vtang.y * pc2
                                 let tz = a.vtang.z * pc0 + b.vtang.z * pc1 + c.vtang.z * pc2
@@ -4766,12 +4767,14 @@ priv fn rasterize_env_screen_tri_ext(
                                     let fi_g = f0_g + (std.f32.max(eff_sm, f0_g) - f0_g) * sch
                                     let fi_b = f0_b + (std.f32.max(eff_sm, f0_b) - f0_b) * sch
                                     let spec_atten = 0.15f32 + 0.85f32 * eff_sm * eff_sm
-                                    let cc_ibl = if mat_ext.clearcoat > 0.0f32 {
-                                        mat_ext.clearcoat * (1.0f32 - std.f32.clamp(mat_ext.clearcoat_roughness, 0.04f32, 1.0f32)) * (0.04f32 + 0.96f32 * sch) * 0.5f32
+                                    let cc_val = std.f32.clamp(sanitize_f32(mat_ext.clearcoat, 0.0f32), 0.0f32, 1.0f32)
+                                    let cc_r_val = std.f32.clamp(sanitize_f32(mat_ext.clearcoat_roughness, 0.04f32), 0.04f32, 1.0f32)
+                                    let cc_ibl = if cc_val > 0.0f32 {
+                                        cc_val * (1.0f32 - cc_r_val) * (0.04f32 + 0.96f32 * sch) * 0.5f32
                                     } else {
                                         0.0f32
                                     }
-                                    let sh_str = if mat_ext.sheen_strength > 0.0f32 { std.f32.clamp(sanitize_f32(mat_ext.sheen_strength, 0.0f32), 0.0f32, 2.0f32) } else { 0.0f32 }
+                                    let sh_str = if mat_ext.sheen_strength > 0.0f32 { std.f32.clamp(sanitize_f32(mat_ext.sheen_strength, 0.0f32), 0.0f32, 2.0f32) * (1.0f32 - eff_metal) } else { 0.0f32 }
                                     let sh_sr = std.f32.clamp(sanitize_f32(mat_ext.sheen_roughness, 0.5f32), 0.05f32, 1.0f32)
                                     let sh_f_ibl = if sh_str > 0.0f32 { (0.15f32 + 0.85f32 * sch) * (0.35f32 + 0.65f32 * sh_sr) * 0.35f32 * sh_str } else { 0.0f32 }
                                     let sh_ibl_r = if sh_f_ibl > 0.0f32 { fletch_2d.srgb_to_linear_f32(mat_ext.sheen_color.r.to_f32() / 255.0f32) * sh_str } else { 0.0f32 }
@@ -4789,16 +4792,19 @@ priv fn rasterize_env_screen_tri_ext(
                                     lit_g = lit_g + ((base_rgb.y * (1.0f32 - fi_g) * (1.0f32 - eff_metal) * (0.5f32 * sh_ibl_atten) + sh_cg) * hemi.1 * ao + env_s.1 * (fi_g * spec_atten + cc_ibl) * ao) * k
                                     lit_b = lit_b + ((base_rgb.z * (1.0f32 - fi_b) * (1.0f32 - eff_metal) * (0.5f32 * sh_ibl_atten) + sh_cb) * hemi.2 * ao + env_s.2 * (fi_b * spec_atten + cc_ibl) * ao) * k
                                 } else {
-                                    let cc_boost = if mat_ext.clearcoat > 0.0f32 { mat_ext.clearcoat * (1.0f32 - mat_ext.clearcoat_roughness) * 0.5f32 } else { 0.0f32 }
+                                    let cc_val = std.f32.clamp(sanitize_f32(mat_ext.clearcoat, 0.0f32), 0.0f32, 1.0f32)
+                                    let cc_r_val = std.f32.clamp(sanitize_f32(mat_ext.clearcoat_roughness, 0.04f32), 0.04f32, 1.0f32)
+                                    let cc_boost = if cc_val > 0.0f32 { cc_val * (1.0f32 - cc_r_val) * 0.5f32 } else { 0.0f32 }
                                     let sw = (0.25f32 + 0.75f32 * eff_metal) * eff_sm + cc_boost
                                     lit_r = lit_r + (base_rgb.x * hemi.0 * 0.5f32 * ao + env_s.0 * sw) * k
                                     lit_g = lit_g + (base_rgb.y * hemi.1 * 0.5f32 * ao + env_s.1 * sw) * k
                                     lit_b = lit_b + (base_rgb.z * hemi.2 * 0.5f32 * ao + env_s.2 * sw) * k
                                 }
                             }
-                            let em_r = (if ext_on || fb.hdr { fletch_2d.srgb_to_linear_f32(mat.emissive.r.to_f32() / 255.0f32) } else { mat.emissive.r.to_f32() / 255.0f32 }) * mat.emissive_strength
-                            let em_g = (if ext_on || fb.hdr { fletch_2d.srgb_to_linear_f32(mat.emissive.g.to_f32() / 255.0f32) } else { mat.emissive.g.to_f32() / 255.0f32 }) * mat.emissive_strength
-                            let em_b = (if ext_on || fb.hdr { fletch_2d.srgb_to_linear_f32(mat.emissive.b.to_f32() / 255.0f32) } else { mat.emissive.b.to_f32() / 255.0f32 }) * mat.emissive_strength
+                            let em_str = std.f32.max(sanitize_f32(mat.emissive_strength, 0.0f32), 0.0f32)
+                            let em_r = (if ext_on || fb.hdr { fletch_2d.srgb_to_linear_f32(mat.emissive.r.to_f32() / 255.0f32) } else { mat.emissive.r.to_f32() / 255.0f32 }) * em_str
+                            let em_g = (if ext_on || fb.hdr { fletch_2d.srgb_to_linear_f32(mat.emissive.g.to_f32() / 255.0f32) } else { mat.emissive.g.to_f32() / 255.0f32 }) * em_str
+                            let em_b = (if ext_on || fb.hdr { fletch_2d.srgb_to_linear_f32(mat.emissive.b.to_f32() / 255.0f32) } else { mat.emissive.b.to_f32() / 255.0f32 }) * em_str
                             if has_em {
                                 let em_s = textures.sample_rgba_f32(pbr_maps.emissive_map, u, v)
                                 em_r = em_r * em_s.0; em_g = em_g * em_s.1; em_b = em_b * em_s.2
