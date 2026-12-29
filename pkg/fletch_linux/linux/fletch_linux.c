@@ -63,8 +63,14 @@ FLETCH_LINUX_DEP_LIB("xkbcommon");
 #endif
 FLETCH_LINUX_DEP_LIB("X11");
 #endif
+#ifndef FLETCH_HAVE_VULKAN
 #if __has_include(<vulkan/vulkan.h>)
 #define FLETCH_HAVE_VULKAN 1
+#else
+#define FLETCH_HAVE_VULKAN 0
+#endif
+#endif
+#if FLETCH_HAVE_VULKAN
 #if FLETCH_HAVE_WAYLAND
 #define VK_USE_PLATFORM_WAYLAND_KHR 1
 #endif
@@ -74,8 +80,14 @@ FLETCH_LINUX_DEP_LIB("X11");
 #include <vulkan/vulkan.h>
 FLETCH_LINUX_DEP_LIB("vulkan");
 #endif
+#ifndef FLETCH_HAVE_SHADERC
 #if __has_include(<shaderc/shaderc.h>)
 #define FLETCH_HAVE_SHADERC 1
+#else
+#define FLETCH_HAVE_SHADERC 0
+#endif
+#endif
+#if FLETCH_HAVE_SHADERC
 #include <shaderc/shaderc.h>
 FLETCH_LINUX_DEP_LIB("shaderc");
 #endif
@@ -1283,6 +1295,12 @@ static void wl_seat_caps(void *data, struct wl_seat *seat, uint32_t caps) {
             wl_keyboard_add_listener(win->wl_keyboard, &k_wl_kb_listener, win);
         }
     } else if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) == 0u && win->wl_keyboard != NULL) {
+        for (uint32_t k = 0u; k < 256u; k++) {
+            if (win->wl_key_down[k]) {
+                win->wl_key_down[k] = 0u;
+                linux_push_event(win, FLETCH_EV_KEY_UP, k, 0.0f, 0.0f);
+            }
+        }
         win->wl_rep_active = 0;
         wl_keyboard_destroy(win->wl_keyboard);
         win->wl_keyboard = NULL;

@@ -1030,6 +1030,9 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
   const envStaging = new Uint8Array(M15_ENV_BUF_BYTES);
   const envC1Staging = new Uint8Array(M15_ENV_BUF_BYTES);
   const ext3dStaging = new Uint8Array(M15_EXT3D_BUF_BYTES);
+  let ext3dPalStaging = new Uint8Array(M15_EXT3D_BYTES);
+  let ext3dPalCount = 0;
+  let ext3dDrawIdx = null;
   let ext3dPerRtStaging = new Uint8Array((1 + M15_MAX_RTD) * M15_EXT3D_STRIDE);
   let ext3dPerRtF32 = new Float32Array(ext3dPerRtStaging.buffer);
   let hasExt3dPending = false;
@@ -1144,12 +1147,24 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
 
   const setExt3D = (bytes) => {
     ext3dStaging.fill(0);
+    ext3dPalCount = 0;
+    ext3dDrawIdx = null;
     if (bytes && bytes.byteLength >= M15_EXT3D_BYTES) {
       ext3dStaging.set(new Uint8Array(bytes.buffer, bytes.byteOffset, M15_EXT3D_BYTES), 0);
       hasExt3dPending = true;
     } else {
       hasExt3dPending = false;
     }
+  };
+  const setExt3DPalette = (bytes, count, idxU32) => {
+    const n = count | 0;
+    if (!bytes || n <= 0 || bytes.byteLength < n * M15_EXT3D_BYTES) { setExt3D(null); return; }
+    if (ext3dPalStaging.byteLength < n * M15_EXT3D_BYTES) ext3dPalStaging = new Uint8Array(n * M15_EXT3D_BYTES);
+    ext3dPalStaging.set(new Uint8Array(bytes.buffer, bytes.byteOffset, n * M15_EXT3D_BYTES), 0);
+    ext3dStaging.set(ext3dPalStaging.subarray(0, M15_EXT3D_BYTES), 0);
+    ext3dPalCount = n;
+    ext3dDrawIdx = idxU32 || null;
+    hasExt3dPending = true;
   };
 
   const getC3dShadowPipes = (slot, gen) => {
@@ -1537,6 +1552,8 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
         skinSd3Map.clear();
         skinD3xMap.clear();
         hasExt3dPending = false;
+        ext3dPalCount = 0;
+        ext3dDrawIdx = null;
         return null;
       }
       const sd3 = readM15D3Ex(e.memory, s.sd3.p, ex.shadowD3Count);
@@ -1710,7 +1727,8 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
         ef[18] = 1.0;
         ef[41] = 1.0;
       }
-      const needExtBytes = (1 + maxRtd) * M15_EXT3D_STRIDE;
+      const extCount = ext3dPalCount > 0 ? ext3dPalCount : 1;
+      const needExtBytes = (1 + maxRtd) * extCount * M15_EXT3D_STRIDE;
       const ge = ensureGpuBuf(ubExt3d, needExtBytes, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
       ubExt3d = ge.buf;
       if (needExtBytes > ext3dPerRtStaging.byteLength) {
@@ -1718,17 +1736,28 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
         ext3dPerRtF32 = new Float32Array(ext3dPerRtStaging.buffer);
       }
       const writeExtSlice = (slotIdx, vpW, vpH) => {
-        const off = slotIdx * M15_EXT3D_STRIDE;
-        ext3dPerRtStaging.set(ext3dStaging.subarray(0, M15_EXT3D_BYTES), off);
-        const fOff = off >>> 2;
-        ext3dPerRtF32[fOff + 42] = vpW;
-        ext3dPerRtF32[fOff + 43] = vpH;
+        for (let ei = 0; ei < extCount; ei++) {
+          const src = ext3dPalCount > 0 ? ext3dPalStaging.subarray(ei * M15_EXT3D_BYTES, (ei + 1) * M15_EXT3D_BYTES) : ext3dStaging.subarray(0, M15_EXT3D_BYTES);
+          const off = (slotIdx * extCount + ei) * M15_EXT3D_STRIDE;
+          ext3dPerRtStaging.set(src, off);
+          const fOff = off >>> 2;
+          ext3dPerRtF32[fOff + 42] = vpW;
+          ext3dPerRtF32[fOff + 43] = vpH;
+        }
       };
       writeExtSlice(0, curW, curH);
       for (const rt of rtds) {
         if (rt.rtSlot >= 1 && rt.rtSlot <= maxRtd) writeExtSlice(rt.rtSlot, rt.width, rt.height);
       }
       device.queue.writeBuffer(ubExt3d, 0, ext3dPerRtStaging, 0, needExtBytes);
+      hasExt3dPending = false;
+      ext3dPalCount = 0;
+      const frameExtIdx = ext3dDrawIdx;
+      ext3dDrawIdx = null;
+      const extOffFor = (rtSlot, d3i) => {
+        const ei = (frameExtIdx && d3i < frameExtIdx.length && frameExtIdx[d3i] < extCount) ? frameExtIdx[d3i] : 0;
+        return (rtSlot * extCount + ei) * M15_EXT3D_STRIDE;
+      };
       if (ge.grown) { rebuildC3dUBgs(); rebuildEnvBgs(shadowView || dummyShadowView); }
       envC1Staging.set(envStaging.subarray(0, M15_ENV_BYTES), 0);
       if (ex.csmEnabled) envC1Staging.set(ext3dStaging.subarray(80, 144), 0);
@@ -1991,7 +2020,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
                 pass.setPipeline(useDynC3 ? (getC3dDynPipe(cSlot, cGen, pipes.fmt, pipes.depthFmt, false, blendIdx, rsDt, rsDnw, rsCm) || cPipes.getP(blendIdx)) : cPipes.getP(blendIdx));
                 if (cTangBuf) pass.setVertexBuffer(1, cTangBuf);
               }
-              pass.setBindGroup(0, cEnvBindEnt !== whiteEnt ? c3dUBg : c3dUBgNoEnv, [(c3dIdx1 - 1) * M15_C3D_SCENE_STRIDE, (c3dIdx1 - 1) * M15_C3D_PARAMS_BYTES, rtSlot * M15_EXT3D_STRIDE]);
+              pass.setBindGroup(0, cEnvBindEnt !== whiteEnt ? c3dUBg : c3dUBgNoEnv, [(c3dIdx1 - 1) * M15_C3D_SCENE_STRIDE, (c3dIdx1 - 1) * M15_C3D_PARAMS_BYTES, extOffFor(rtSlot, d3i)]);
               pass.setBindGroup(1, cTexBg);
               pass.setBindGroup(2, shBg);
               if (item.instanceCount > 0) pass.drawIndexed(item.indexCount, item.instanceCount, item.firstIndex, 0, item.firstInstance);
@@ -2056,7 +2085,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
           }
           pass.setBindGroup(0, u3Bg, [item.uniformIdx * M15_U3_STRIDE]);
           pass.setBindGroup(1, bg3);
-          pass.setBindGroup(2, envBindEnt !== whiteEnt ? envBg : envBgNoTex, [rtSlot * M15_EXT3D_STRIDE]);
+          pass.setBindGroup(2, envBindEnt !== whiteEnt ? envBg : envBgNoTex, [extOffFor(rtSlot, d3i)]);
           if (item.instanceCount > 0) pass.drawIndexed(item.indexCount, item.instanceCount, item.firstIndex, 0, item.firstInstance);
           else pass.drawIndexed(item.indexCount, 1, item.firstIndex, 0, 0);
         }
@@ -2352,6 +2381,8 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
       skinSd3Map.clear();
       skinD3xMap.clear();
       hasExt3dPending = false;
+      ext3dPalCount = 0;
+      ext3dDrawIdx = null;
       return { d, ex };
   };
   const syncCompressedTextures = (descs, bytes) => {
@@ -2457,6 +2488,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
     syncMeshes,
     syncCompressedTextures,
     setExt3D,
+    setExt3DPalette,
     syncShaders3D,
     syncShaders2D,
     syncTangents3D,
@@ -3099,6 +3131,7 @@ export async function createM15WebRenderer({
     syncMeshes: (...a) => active.syncMeshes(...a),
     syncCompressedTextures: (...a) => active.syncCompressedTextures(...a),
     setExt3D: (...a) => active.setExt3D(...a),
+    setExt3DPalette: (...a) => active.setExt3DPalette(...a),
     syncShaders3D: (...a) => active.syncShaders3D(...a),
     syncShaders2D: (...a) => active.syncShaders2D(...a),
     syncTangents3D: (...a) => active.syncTangents3D(...a),
@@ -3194,6 +3227,9 @@ export async function mountM15Web({
     syncMeshes: backend.syncMeshes,
     syncCompressedTextures: backend.syncCompressedTextures,
     syncShaders2D: backend.syncShaders2D,
+    syncShaders3D: backend.syncShaders3D,
+    setExt3D: backend.setExt3D,
+    setExt3DPalette: backend.setExt3DPalette,
     syncTangents3D: backend.syncTangents3D,
     syncSkins3D: backend.syncSkins3D,
     dispose,
