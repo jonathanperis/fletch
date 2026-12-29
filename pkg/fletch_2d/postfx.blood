@@ -162,6 +162,7 @@ pub fn PostFxPass.dual_kawase_up(intensity: f32, offset: f32) -> PostFxPass {
 }
 
 /// Depth-aware miniature diorama tilt-shift / split depth-of-field bokeh pass (`sample_depth`).
+/// Uses a 16-tap IGN-rotated Golden-Angle Vogel disk with CoC-weighted foreground bleed rejection.
 pub fn PostFxPass.tilt_shift_dof(focus_depth: f32, focus_range: f32, max_blur_px: f32, tilt_weight: f32) -> PostFxPass {
     PostFxPass {
         kind: .TiltShiftDof,
@@ -580,6 +581,16 @@ pub fn postfx_wgsl_source(kind: PostFxKind) -> str {
             out.push("}\n")
         }
         .TiltShiftDof => {
+            out.push("fn dof_fract(x: f32) -> f32 {\n  return x - floor(x);\n}\n")
+            out.push("fn dof_wt(d0: f32, ds: f32, suv_y: f32, p0: f32, rng: f32, p3: f32) -> f32 {\n")
+            out.push("  let cy = clamp(suv_y, 0.0, 1.0);\n")
+            out.push("  let sd_coc = clamp(abs(ds - p0) / rng, 0.0, 1.0);\n")
+            out.push("  let st_coc = clamp(abs(cy - 0.5) * 2.0 - 0.18, 0.0, 1.0) / 0.82;\n")
+            out.push("  let s_coc = clamp(mix(sd_coc, max(sd_coc * 0.5, st_coc), p3), 0.0, 1.0);\n")
+            out.push("  let fg_gate = s_coc * clamp((s_coc - 0.05) / 0.30, 0.0, 1.0);\n")
+            out.push("  let bg_gate = 0.25 + 0.75 * s_coc;\n")
+            out.push("  return select(bg_gate, fg_gate, ds < d0 - 0.002);\n")
+            out.push("}\n")
             out.push("fn shade(uv: vec2f, px: vec2f) -> vec4f {\n")
             out.push("  let k = px.x * 0.0;\n")
             out.push("  let c0 = sample_tex(uv);\n")
@@ -590,18 +601,26 @@ pub fn postfx_wgsl_source(kind: PostFxKind) -> str {
             out.push("  let coc = clamp(mix(d_coc, max(d_coc * 0.5, t_coc), params.p3), 0.0, 1.0);\n")
             out.push("  let rad = coc * params.p2;\n")
             out.push("  if (rad <= 0.15) { return vec4f(clamp(c0.rgb + vec3f(k), vec3f(0.0), vec3f(65504.0)), c0.a); }\n")
-            out.push("  let tx = rad / max(frame.resolution.x, 1.0);\n")
-            out.push("  let ty = rad / max(frame.resolution.y, 1.0);\n")
+            out.push("  let fw = max(frame.resolution.x, 1.0);\n")
+            out.push("  let fh = max(frame.resolution.y, 1.0);\n")
+            out.push("  let tx = rad / fw;\n")
+            out.push("  let ty = rad / fh;\n")
+            out.push("  let ix = floor(uv.x * fw);\n")
+            out.push("  let iy = floor(uv.y * fh);\n")
+            out.push("  let f0 = ix * 0.06711056 + iy * 0.00583715;\n")
+            out.push("  let f1 = 52.9829189 * dof_fract(f0);\n")
+            out.push("  let ang = dof_fract(f1) * 6.2831853;\n")
+            out.push("  let ca = cos(ang);\n")
+            out.push("  let sa = sin(ang);\n")
             out.push("  var acc = c0.rgb;\n")
             out.push("  var wsum = 1.0;\n")
-            out.push("  let uv1 = uv + vec2f(tx * 0.5, ty * 0.0); let w1 = 0.25 + clamp(abs(sample_depth(uv1) - params.p0) / rng, 0.0, 1.0); acc += sample_tex(uv1).rgb * w1; wsum += w1;\n")
-            out.push("  let uv2 = uv + vec2f(-tx * 0.5, ty * 0.0); let w2 = 0.25 + clamp(abs(sample_depth(uv2) - params.p0) / rng, 0.0, 1.0); acc += sample_tex(uv2).rgb * w2; wsum += w2;\n")
-            out.push("  let uv3 = uv + vec2f(0.0, ty * 0.5); let w3 = 0.25 + clamp(abs(sample_depth(uv3) - params.p0) / rng, 0.0, 1.0); acc += sample_tex(uv3).rgb * w3; wsum += w3;\n")
-            out.push("  let uv4 = uv + vec2f(0.0, -ty * 0.5); let w4 = 0.25 + clamp(abs(sample_depth(uv4) - params.p0) / rng, 0.0, 1.0); acc += sample_tex(uv4).rgb * w4; wsum += w4;\n")
-            out.push("  let uv5 = uv + vec2f(tx * 0.707, ty * 0.707); let w5 = 0.25 + clamp(abs(sample_depth(uv5) - params.p0) / rng, 0.0, 1.0); acc += sample_tex(uv5).rgb * w5; wsum += w5;\n")
-            out.push("  let uv6 = uv + vec2f(-tx * 0.707, ty * 0.707); let w6 = 0.25 + clamp(abs(sample_depth(uv6) - params.p0) / rng, 0.0, 1.0); acc += sample_tex(uv6).rgb * w6; wsum += w6;\n")
-            out.push("  let uv7 = uv + vec2f(tx * 0.707, -ty * 0.707); let w7 = 0.25 + clamp(abs(sample_depth(uv7) - params.p0) / rng, 0.0, 1.0); acc += sample_tex(uv7).rgb * w7; wsum += w7;\n")
-            out.push("  let uv8 = uv + vec2f(-tx * 0.707, -ty * 0.707); let w8 = 0.25 + clamp(abs(sample_depth(uv8) - params.p0) / rng, 0.0, 1.0); acc += sample_tex(uv8).rgb * w8; wsum += w8;\n")
+            for ti in 0..16u64 {
+                let dx = VOGEL_16_X[ti]
+                let dy = VOGEL_16_Y[ti]
+                out.push("  let uv${ti} = uv + vec2f((${dx} * ca - ${dy} * sa) * tx, (${dx} * sa + ${dy} * ca) * ty);\n")
+                out.push("  let w${ti} = dof_wt(d0, sample_depth(uv${ti}), uv${ti}.y, params.p0, rng, params.p3);\n")
+                out.push("  acc += sample_tex(uv${ti}).rgb * w${ti}; wsum += w${ti};\n")
+            }
             out.push("  return vec4f(clamp(acc / max(wsum, 0.001) + vec3f(k), vec3f(0.0), vec3f(65504.0)), c0.a);\n")
             out.push("}\n")
         }
@@ -805,6 +824,24 @@ pub fn bind_postfx_params(mut shaders: ShaderSlotMap, id: fletch_core.ShaderId, 
     let ok3 = shaders.set_f32(id, "p3", pass.p3)
     let ok4 = shaders.set_color(id, "tint", pass.tint)
     ok0 && ok1 && ok2 && ok3 && ok4
+}
+
+priv const VOGEL_16_X: [f32; 16] = [
+    0.176777f32, -0.225772f32, 0.034558f32, 0.284571f32,
+    -0.522223f32, 0.494695f32, -0.165466f32, -0.315561f32,
+    0.684642f32, -0.712256f32, 0.343354f32, 0.253730f32,
+    -0.764746f32, 0.897134f32, -0.547507f32, -0.126487f32,
+]
+
+priv const VOGEL_16_Y: [f32; 16] = [
+    0.000000f32, 0.206826f32, -0.393771f32, 0.371173f32,
+    -0.092374f32, -0.314685f32, 0.615525f32, -0.607594f32,
+    0.250030f32, 0.294009f32, -0.733729f32, 0.808932f32,
+    -0.443186f32, -0.197232f32, 0.778772f32, -0.976090f32,
+]
+
+priv fn postfx_fract(x: f32) -> f32 {
+    x - std.f32.floor(x)
 }
 
 priv fn postfx_sample_rgb(textures: TextureSlotMap, tex: fletch_core.TextureId, u: f32, v: f32) -> (f32, f32, f32, f32) {
@@ -1092,13 +1129,28 @@ pub fn apply_postfx_cpu_depth(
                     } else {
                         let tx = rad / fw
                         let ty = rad / fh
+                        let ix = x.to_f32()
+                        let iy = y.to_f32()
+                        let f0 = ix * 0.06711056f32 + iy * 0.00583715f32
+                        let f1 = 52.9829189f32 * postfx_fract(f0)
+                        let ang = postfx_fract(f1) * 6.2831853f32
+                        let ca = std.f32.cos(ang)
+                        let sa = std.f32.sin(ang)
                         let ar = c0.0; let ag = c0.1; let ab = c0.2; let wsum = 1.0f32
-                        let oxs: [f32; 8] = [0.5f32, -0.5f32, 0.0f32, 0.0f32, 0.707f32, -0.707f32, 0.707f32, -0.707f32]
-                        let oys: [f32; 8] = [0.0f32, 0.0f32, 0.5f32, -0.5f32, 0.707f32, 0.707f32, -0.707f32, -0.707f32]
-                        for ti in 0..8u64 {
-                            let su = u + tx * oxs[ti]
-                            let sv = v + ty * oys[ti]
-                            let wt = 0.25f32 + std.f32.clamp(std.f32.abs(textures.sample_depth_f32(depth_tex, su, sv) - pass.p0) / rng, 0.0f32, 1.0f32)
+                        for ti in 0..16u64 {
+                            let dx = VOGEL_16_X[ti]
+                            let dy = VOGEL_16_Y[ti]
+                            let su = u + (dx * ca - dy * sa) * tx
+                            let sv = v + (dx * sa + dy * ca) * ty
+                            let ds = textures.sample_depth_f32(depth_tex, su, sv)
+                            let cy = std.f32.clamp(sv, 0.0f32, 1.0f32)
+                            let sd_coc = std.f32.clamp(std.f32.abs(ds - pass.p0) / rng, 0.0f32, 1.0f32)
+                            let st_coc = std.f32.clamp(std.f32.abs(cy - 0.5f32) * 2.0f32 - 0.18f32, 0.0f32, 1.0f32) / 0.82f32
+                            let s_blend = sd_coc + (std.f32.max(sd_coc * 0.5f32, st_coc) - sd_coc) * pass.p3
+                            let s_coc = std.f32.clamp(s_blend, 0.0f32, 1.0f32)
+                            let fg_gate = s_coc * std.f32.clamp((s_coc - 0.05f32) / 0.30f32, 0.0f32, 1.0f32)
+                            let bg_gate = 0.25f32 + 0.75f32 * s_coc
+                            let wt = if ds < d0 - 0.002f32 { fg_gate } else { bg_gate }
                             let sc = postfx_sample_rgb(textures, tex, su, sv)
                             ar = ar + sc.0 * wt
                             ag = ag + sc.1 * wt
