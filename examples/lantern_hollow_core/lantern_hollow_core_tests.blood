@@ -68,8 +68,10 @@ test "lantern_hollow_core render_plan shaders transpile across 5 targets and ren
     let sm = fletch_2d.ShaderSlotMap.new()
     let sp_id = sm.load_wgsl("lh_sprite", LANTERN_SPRITE_WGSL)?
     let hz_id = sm.load_wgsl("lh_haze", LANTERN_HAZE_WGSL)?
-    assert sm.uses_quad(sp_id) && !sm.uses_screen(sp_id)
-    assert sm.uses_screen(hz_id) && !sm.uses_quad(hz_id)
+    let gr_id = sm.load_wgsl("lh_grade", LANTERN_GRADE_WGSL)?
+    assert sm.uses_quad(sp_id) && !sm.uses_screen(sp_id) && !sm.uses_aux(sp_id)
+    assert sm.uses_screen(hz_id) && !sm.uses_quad(hz_id) && !sm.uses_aux(hz_id)
+    assert sm.uses_texture(gr_id) && sm.uses_aux(gr_id) && !sm.uses_quad(gr_id)
 
     assert sm.emit_msl_source(sp_id)?.contains("_FletchQuadIn")
     assert sm.emit_glsl450_source(sp_id)?.contains("layout(location=1) in vec2 _q_uv;")
@@ -82,6 +84,12 @@ test "lantern_hollow_core render_plan shaders transpile across 5 targets and ren
     assert sm.emit_glsl_es300_source(hz_id)?.contains("uniform sampler2D _screen_tex;")
     assert sm.emit_hlsl50_source(hz_id)?.contains("register(t3)")
     assert sm.emit_wgsl_2d_source(hz_id)?.contains("@binding(6) var _screen_tex")
+
+    assert sm.emit_msl_source(gr_id)?.contains("texture2d<float> _aux0_tex [[texture(4)]]")
+    assert sm.emit_glsl450_source(gr_id)?.contains("layout(set=0, binding=6) uniform sampler2D _aux0_tex;")
+    assert sm.emit_glsl_es300_source(gr_id)?.contains("uniform sampler2D _aux0_tex;")
+    assert sm.emit_hlsl50_source(gr_id)?.contains("Texture2D _aux0_tex : register(t4);")
+    assert sm.emit_wgsl_2d_source(gr_id)?.contains("@group(0) @binding(7) var _aux0_tex: texture_2d<f32>;")
 
     let sim = LanternHollowSim.new(12u64)
     sim.step_pure(LanternInput { swing_pressed: true, pulse_pressed: true }, 1.0f32 / 60.0f32)
@@ -111,11 +119,18 @@ test "lantern_hollow_core render_plan shaders transpile across 5 targets and ren
     let .Some((hz_sc, hz_p)) = sm.schema_and_vals(hz_id) else { assert false; return }
     let out_fb = fletch_2d.Framebuffer.new_hdr(64u32, 32u32)
     assert fletch_2d.eval_textured_wgsl_to_fb_screen(hz_prog, hz_sc, hz_p, tmap, fletch_core.TextureId.NONE, fletch_core.TextureId.NONE, bg_tex, fletch_core.RectF.new(0.0f32, 0.0f32, 64.0f32, 32.0f32), 0.5f32, 1.0f32, math.Vec2.ZERO, 0.0f32, mut out_fb)
+    let scene_tex = tmap.insert(out_fb.to_image())
+    let bloom_tex = tmap.insert(fletch_2d.gen_image_color(16u32, 8u32, fletch_core.Rgba.rgb(48u8, 32u8, 12u8)))
+    let gr_prog = fletch_2d.parse_textured_wgsl(LANTERN_GRADE_WGSL)?
+    let .Some((gr_sc, gr_p)) = sm.schema_and_vals(gr_id) else { assert false; return }
+    let grade_fb = fletch_2d.Framebuffer.new(64u32, 32u32)
+    let empty_sh: [f32] = []
+    assert fletch_2d.eval_textured_wgsl_to_fb_full_aux(gr_prog, gr_sc, gr_p, tmap, scene_tex, fletch_core.TextureId.NONE, fletch_core.TextureId.NONE, [bloom_tex, fletch_core.TextureId.NONE, fletch_core.TextureId.NONE, fletch_core.TextureId.NONE], empty_sh, 0u32, 0u32, fletch_core.RectF.new(0.0f32, 0.0f32, 64.0f32, 32.0f32), 0.5f32, 1.0f32, math.Vec2.ZERO, 0.0f32, mut grade_fb)
     let lit = 0u32
     for y in 0..32u32 {
         for x in 0..64u32 {
-            let c = out_fb.get_pixel(x, y)
-            if c.r > 60u8 || c.g > 60u8 || c.b > 60u8 { lit = lit + 1u32 }
+            let c = grade_fb.get_pixel(x, y)
+            if c.r > 40u8 || c.g > 40u8 || c.b > 40u8 { lit = lit + 1u32 }
         }
     }
     assert lit > 20u32
@@ -131,18 +146,14 @@ test "lantern_hollow_core full scene and SDF HUD render cleanly on Headless.Soft
     let img = provide { fletch.Headless.Software(160u32, 90u32) } {
         let sp_sh = fletch_2d.load_shader_wgsl("lh_sprite_sw", LANTERN_SPRITE_WGSL)?
         let hz_sh = fletch_2d.load_shader_wgsl("lh_haze_sw", LANTERN_HAZE_WGSL)?
+        let gr_sh = fletch_2d.load_shader_wgsl("lh_grade_sw", LANTERN_GRADE_WGSL)?
         let sdf_sh = fletch_2d.load_sdf_shader()?
         let atlas = build_lantern_sdf_font_atlas()
         let _ = atlas.upload()
-        let quads: Vec<fletch_2d.ShaderQuad2D> = []
-        let swing_p = fletch_2d.Path2D.new()
-        let cloak_p = fletch_2d.Path2D.new()
-        let pscratch = fletch_2d.PathScratch.new()
-        fletch_2d.clear_background(fletch_core.BLACK)
-        draw_lantern_hollow_scene(sim, sp_sh, hz_sh, 160.0f32, 90.0f32, mut quads, mut swing_p, mut cloak_p, mut pscratch)
-        draw_lantern_hollow_hud(sim, atlas, sdf_sh, 160.0f32, 90.0f32, true)
+        render_lantern_hollow_frame_hdr(sim, sp_sh, hz_sh, gr_sh, sdf_sh, atlas, 160u32, 90u32, true)
         let _ = atlas.unload()
         let _ = fletch_2d.unload_shader(sdf_sh)
+        let _ = fletch_2d.unload_shader(gr_sh)
         let _ = fletch_2d.unload_shader(hz_sh)
         let _ = fletch_2d.unload_shader(sp_sh)
         fletch.Headless.snapshot_image()
