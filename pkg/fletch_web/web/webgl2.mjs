@@ -456,7 +456,7 @@ vec3 evalGgxLightFs(vec3 wpos, vec3 nn, vec3 vdir, vec3 baseRgb, float metal, fl
       float cs = (ggxNdf(ndh, ca2) * smithGgx(ndv, ndl, ck) / denom) * cf * ndl;
       spec = spec * (1.0 - cf * 0.5) + vec3(cs);
     }
-    vec3 shCol = u_ext[59].xyz;
+    vec3 shCol = u_ext[59].xyz * (1.0 - metal);
     if (shCol.x + shCol.y + shCol.z > 0.0) {
       float sr = clamp(u_ext[59].w, 0.05, 1.0);
       float shMax = clamp(max(shCol.x, max(shCol.y, shCol.z)), 0.0, 1.0);
@@ -616,7 +616,7 @@ void main() {
     if ((pbrFlags & 2) != 0) {
       vec3 mr = texture(u_mr_tex, v_uv).xyz;
       if ((pbrFlags & 8) != 0) {
-        ao = 1.0 + (mr.x - 1.0) * u_data[24].z;
+        ao = 1.0 + (mr.x - 1.0) * clamp(u_data[24].z, 0.0, 1.0);
       }
       effRough = clamp(u_data[7].y * mr.y, 0.04, 1.0);
       effMetal = clamp(u_data[7].x * mr.z, 0.0, 1.0);
@@ -667,7 +667,7 @@ void main() {
         vec3 fIbl = f0 + (max(vec3(sm), f0) - f0) * schV;
         vec3 kdIbl = (vec3(1.0) - fIbl) * (1.0 - effMetal);
         float ccIbl = (u_ext[0].y > 0.0) ? (u_ext[0].y * (1.0 - clamp(u_ext[0].z, 0.04, 1.0)) * (0.04 + 0.96 * schV) * 0.5) : 0.0;
-        vec3 shC = u_ext[59].xyz;
+        vec3 shC = u_ext[59].xyz * (1.0 - effMetal);
         float shSr = clamp(u_ext[59].w, 0.05, 1.0);
         float shIblAtten = ((shC.x + shC.y + shC.z) > 0.0) ? (1.0 - clamp(max(shC.x, max(shC.y, shC.z)), 0.0, 1.0) * clamp(0.05 + 0.45 * omV * omV + 0.20 * shSr, 0.0, 0.65)) : 1.0;
         vec3 shIbl = ((shC.x + shC.y + shC.z) > 0.0) ? (shC * ((0.15 + 0.85 * schV) * (0.35 + 0.65 * shSr) * 0.35)) : vec3(0.0);
@@ -1181,9 +1181,14 @@ void main() {
       float subBase = clamp(abs(lAvg - lM) / max(rng, 0.0001), 0.0, 1.0);
       float subSm = subBase * subBase * (3.0 - 2.0 * subBase);
       float subBlend = subSm * subSm * clamp(u_p.y, 0.0, 1.0);
-      vec3 cEdge = sampleClamped(v_uv + perp * 0.5).rgb;
-      vec3 cA = sampleClamped(v_uv + perp * 0.5 - tang).rgb;
-      vec3 cB = sampleClamped(v_uv + perp * 0.5 + tang).rgb;
+      vec3 cP = sampleClamped(v_uv + perp).rgb;
+      vec3 cTM = sampleClamped(v_uv - tang).rgb;
+      vec3 cPTM = sampleClamped(v_uv + perp - tang).rgb;
+      vec3 cTP = sampleClamped(v_uv + tang).rgb;
+      vec3 cPTP = sampleClamped(v_uv + perp + tang).rgb;
+      vec3 cEdge = (cM.rgb + cP) * 0.5;
+      vec3 cA = (cTM + cPTM) * 0.5;
+      vec3 cB = (cTP + cPTP) * 0.5;
       vec3 eMix = cEdge * 0.5 + (cA + cB) * 0.25;
       float gMax = max(g1, g2);
       float edgeW = clamp(gMax / max(rng, 0.0001) * 0.5, 0.0, 0.5);
@@ -1574,6 +1579,8 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
           gl.bufferSubData(gl.ARRAY_BUFFER, 0, vertsBytes.subarray(vOff, vOff + vBytes));
           gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, entry.ibuf);
           gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER, 0, indicesBytes.subarray(iOff, iOff + iBytes));
+          if (entry.tbuf) { gl.deleteBuffer(entry.tbuf); entry.tbuf = null; entry.tCap = 0; entry.tVertCount = 0; entry.tGen = 0; }
+          if (entry.sbuf) { gl.deleteBuffer(entry.sbuf); entry.sbuf = null; entry.sCap = 0; entry.sVertCount = 0; entry.sGen = 0; }
           entry.vertCount = m.vertCount >>> 0;
           entry.indexCount = m.idxCount >>> 0;
           continue;
@@ -1718,10 +1725,11 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
   const rtVisitingGl = new Set();
   const copiedDepthRtsGl = new Set();
   const copiedColorRtsGl = new Set();
-  let screenGrabGl = null;
-  const ensureScreenGrabGl = (w, h, hdr) => {
-    if (!screenGrabGl || screenGrabGl.w !== w || screenGrabGl.h !== h || screenGrabGl.hdr !== hdr) {
-      if (screenGrabGl) { gl.deleteFramebuffer(screenGrabGl.fbo); gl.deleteTexture(screenGrabGl.tex); }
+  const screenGrabGlMap = new Map();
+  const ensureScreenGrabGl = (key, w, h, hdr) => {
+    let sg = screenGrabGlMap.get(key);
+    if (!sg || sg.w !== w || sg.h !== h || sg.hdr !== hdr) {
+      if (sg) { gl.deleteFramebuffer(sg.fbo); gl.deleteTexture(sg.tex); }
       const tex = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
@@ -1734,9 +1742,10 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
       gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      screenGrabGl = { tex, fbo, w, h, hdr };
+      sg = { tex, fbo, w, h, hdr };
+      screenGrabGlMap.set(key, sg);
     }
-    return screenGrabGl;
+    return sg;
   };
   const envArrWithTex = new Float32Array(36);
   const envArrC3d = new Float32Array(36);
@@ -2792,7 +2801,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
             }
             let sgTex = null;
             if (cEnt.usesScreen) {
-              const sg = ensureScreenGrabGl(vpW, vpH, Boolean(isHdr));
+              const sg = ensureScreenGrabGl(rtSlot, vpW, vpH, Boolean(isHdr));
               gl.disable(gl.SCISSOR_TEST);
               gl.colorMask(true, true, true, true);
               gl.bindFramebuffer(gl.READ_FRAMEBUFFER, activeFbo);
@@ -3166,7 +3175,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
         c3dProgCache.clear();
         c2dProgCache.clear();
         glAnisoSamplers.clear();
-        screenGrabGl = null;
+        screenGrabGlMap.clear();
         return;
       }
       for (const m of meshCache.values()) {
@@ -3211,7 +3220,8 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
       glAnisoSamplers.clear();
       gl.deleteTexture(whiteTex);
       gl.deleteTexture(dummyDepthTex);
-      if (screenGrabGl) { gl.deleteFramebuffer(screenGrabGl.fbo); gl.deleteTexture(screenGrabGl.tex); screenGrabGl = null; }
+      for (const sg of screenGrabGlMap.values()) { gl.deleteFramebuffer(sg.fbo); gl.deleteTexture(sg.tex); }
+      screenGrabGlMap.clear();
     },
   };
 }
