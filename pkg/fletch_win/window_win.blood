@@ -286,7 +286,9 @@ priv fn WinContext.push_active_custom_shader_3d(mut ctx: WinContext, cam: fletch
     WinSys.set_custom_shader_3d_slot(ctx.handle, 8u32, dtex.id, dtex.gen)
     let aux = ctx.shaders_3d.aux_texture(ctx.active_shader_3d)
     let params = ctx.shaders_3d.pack_params_1024(ctx.active_shader_3d)
-    let _ = WinSys.set_custom_shader_3d(ctx.handle, bslot, bgen, aux.id, aux.gen, pack_win_scene3d(sc), params)
+    if WinSys.set_custom_shader_3d(ctx.handle, bslot, bgen, aux.id, aux.gen, pack_win_scene3d(sc), params) == 0 {
+        ctx.frame_failed = true
+    }
 }
 
 pub fn WinContext.begin_shadow_cascade_3d(mut ctx: WinContext, cascade: u32, config: fletch_3d.CsmShadowConfig) needs { WinSys } {
@@ -373,6 +375,8 @@ pub fn WinContext.begin_shadow_pass_3d(mut ctx: WinContext, config: fletch_3d.Sh
         ctx.shadow_active = false
         ctx.shadow_failed = ctx.d3d_active
         ctx.shadow_cfg.enabled = false
+        ctx.csm_cfg.enabled = false
+        if ctx.d3d_active { ctx.sync_ext_3d() }
         return
     }
     let sz = std.num.clamp(config.map_size, 32u32, 2048u32)
@@ -471,8 +475,8 @@ pub fn WinContext.draw_skybox_3d(mut ctx: WinContext, sky: fletch_3d.Skybox3D) n
         return
     }
     let .Some(cam) = ctx.batch3d.camera else { return }
+    if ctx.shadow_active { return }
     if !sky.sky_shader.is_none() && ctx.shaders_3d.is_valid(sky.sky_shader) {
-        if ctx.shadow_active { return }
         let saved_rs = ctx.render_state_3d
         let saved_rs_active = ctx.render_state_3d_active
         let saved_sh = ctx.active_shader_3d
@@ -585,7 +589,11 @@ pub fn WinContext.load_mesh_gpu(mut ctx: WinContext, mesh: fletch_3d.Mesh3D) -> 
     if gen == 0u32 { return fletch_core.GpuMeshId.NONE }
     if mesh.tangents.len() == mesh.vertices.len() && mesh.tangents.len() > 0u64 {
         let tf = pack_tangents_f32(mesh.tangents)
-        let _ = WinSys.mesh_set_tangents(ctx.handle, slot, gen, tf)
+        if WinSys.mesh_set_tangents(ctx.handle, slot, gen, tf) == 0 {
+            let _ = WinSys.mesh_destroy(ctx.handle, slot, gen)
+            ctx.frame_failed = true
+            return fletch_core.GpuMeshId.NONE
+        }
     }
     fletch_core.GpuMeshId {
         id: slot,
@@ -613,7 +621,10 @@ pub fn WinContext.update_mesh_gpu(mut ctx: WinContext, id: fletch_core.GpuMeshId
     let ok = WinSys.mesh_update(ctx.handle, id.id, id.gen, ctx.v3_scratch, mesh.indices) != 0
     if ok && mesh.tangents.len() == mesh.vertices.len() && mesh.tangents.len() > 0u64 {
         let tf = pack_tangents_f32(mesh.tangents)
-        let _ = WinSys.mesh_set_tangents(ctx.handle, id.id, id.gen, tf)
+        if WinSys.mesh_set_tangents(ctx.handle, id.id, id.gen, tf) == 0 {
+            ctx.frame_failed = true
+            return false
+        }
     }
     ok
 }
@@ -778,7 +789,11 @@ pub fn WinContext.clear(mut ctx: WinContext, c: fletch_core.Rgba) needs { WinSys
         ctx.shadow_active = false
         ctx.shadow_failed = false
         ctx.shadow_cfg.enabled = false
-        if ctx.d3d_active { WinSys.shadow_clear(ctx.handle) }
+        ctx.csm_cfg.enabled = false
+        if ctx.d3d_active {
+            WinSys.shadow_clear(ctx.handle)
+            ctx.sync_ext_3d()
+        }
     }
     ctx.frame_failed = WinSys.clear_active(ctx.handle, c.r, c.g, c.b, c.a) == 0
 }
@@ -1247,8 +1262,12 @@ pub fn WinContext.snapshot_image(mut ctx: WinContext) -> image.Image needs { Win
         ctx.shadow_active = false
         ctx.shadow_failed = false
         ctx.shadow_cfg.enabled = false
+        ctx.csm_cfg.enabled = false
         ctx.batch3d.clear_geometry()
-        if ctx.d3d_active { WinSys.shadow_clear(ctx.handle) }
+        if ctx.d3d_active {
+            WinSys.shadow_clear(ctx.handle)
+            ctx.sync_ext_3d()
+        }
     }
     if ctx.frame_failed {
         if ctx.handle != 0u64 { WinSys.clear_2d(ctx.handle) }
@@ -1520,8 +1539,12 @@ priv fn WinContext.present_frame_impl(mut ctx: WinContext) needs { WinSys } {
         ctx.shadow_active = false
         ctx.shadow_failed = false
         ctx.shadow_cfg.enabled = false
+        ctx.csm_cfg.enabled = false
         ctx.batch3d.clear_geometry()
-        if ctx.d3d_active { WinSys.shadow_clear(ctx.handle) }
+        if ctx.d3d_active {
+            WinSys.shadow_clear(ctx.handle)
+            ctx.sync_ext_3d()
+        }
     }
     if ctx.frame_failed {
         if ctx.handle != 0u64 { WinSys.clear_2d(ctx.handle) }
@@ -1855,8 +1878,12 @@ pub layer fletch_win.Window(title: str, width: u32, height: u32): fletch_2d.Draw
                 ctx.shadow_active = false
                 ctx.shadow_failed = false
                 ctx.shadow_cfg.enabled = false
+                ctx.csm_cfg.enabled = false
                 ctx.batch3d.clear_geometry()
-                if ctx.d3d_active { WinSys.shadow_clear(ctx.handle) }
+                if ctx.d3d_active {
+                    WinSys.shadow_clear(ctx.handle)
+                    ctx.sync_ext_3d()
+                }
             }
             if ctx.handle != 0u64 { WinSys.clear_2d(ctx.handle) }
             ctx.batch3d.clear()

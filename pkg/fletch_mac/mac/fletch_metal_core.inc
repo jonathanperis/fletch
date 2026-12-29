@@ -5642,6 +5642,7 @@ int32_t FLETCH_MTL_FN(end_frame)(uint64_t handle) {
         ctx->frameOpen = NO;
         ctx->pendingClear = NO;
         ctx->pendingDepthClear = NO;
+        ctx->pendingStencilClear = NO;
         ctx->hasSubmitted = NO;
         return ok;
     }

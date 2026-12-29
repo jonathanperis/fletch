@@ -106,6 +106,45 @@ if command -v node >/dev/null 2>&1; then
       }
     }
     console.log(`ok: verification.md and BENCHMARKS.md match web-host-sizes.json (${initStr} / ${totStr})`);
+
+    const wasmSz = JSON.parse(fs.readFileSync("site/src/data/wasm-sizes.json", "utf8"));
+    for (const k of ["arena", "m15", "nebula", "terra", "lantern"]) {
+      const v = wasmSz[k];
+      if (!Number.isInteger(v) || v <= 0) {
+        console.error(`::error::site/src/data/wasm-sizes.json missing or invalid positive integer for ${k}: ${v}`);
+        process.exit(1);
+      }
+    }
+    console.log("ok: site/src/data/wasm-sizes.json has valid positive sizes for all 5 demos");
+
+    const fletchTs = fs.readFileSync("site/src/data/fletch.ts", "utf8");
+    const mTest = fletchTs.match(/testCount:\s*(\d+)/);
+    const mProp = fletchTs.match(/propertyCount:\s*(\d+)/);
+    if (!mTest || !mProp) {
+      console.error("::error::Missing testCount or propertyCount in site/src/data/fletch.ts");
+      process.exit(1);
+    }
+    let repoTests = 0;
+    let repoProps = 0;
+    const walk = (dir) => {
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (ent.name === ".blood") continue;
+        const full = `${dir}/${ent.name}`;
+        if (ent.isDirectory()) walk(full);
+        else if (ent.name.endsWith(".blood")) {
+          const src = fs.readFileSync(full, "utf8");
+          repoTests += (src.match(/^test "/gm) || []).length;
+          repoProps += (src.match(/^test "property:/gm) || []).length;
+        }
+      }
+    };
+    walk("pkg");
+    walk("examples");
+    if (Number(mTest[1]) !== repoTests || Number(mProp[1]) !== repoProps) {
+      console.error(`::error::site/src/data/fletch.ts counts out of sync (got testCount=${mTest[1]}, propertyCount=${mProp[1]}; actual repo tests=${repoTests}, properties=${repoProps})`);
+      process.exit(1);
+    }
+    console.log(`ok: site/src/data/fletch.ts matches repo tests (${repoTests}) and properties (${repoProps})`);
   '
 fi
 
