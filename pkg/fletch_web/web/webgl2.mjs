@@ -1166,6 +1166,8 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
     if (!disposed && typeof opts?.onDeviceLost === "function") opts.onDeviceLost({ reason: "destroyed", message: "webglcontextlost" });
   };
   const onContextRestored = (ev) => {
+    // createM15WebRenderer (bridge.mjs) disposes and recreates the backend on webglcontextrestored
+    // because handles from a lost WebGL context are permanently invalidated by the spec.
     if (!disposed && typeof opts?.onContextRestored === "function") opts.onContextRestored(ev);
   };
   canvas.addEventListener("webglcontextlost", onContextLost);
@@ -1620,6 +1622,10 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
   let c3dDrawsStaging = EMPTY_U8;
   const c2dProgCache = new Map();
   let c2dDrawsStaging = EMPTY_U8;
+  let c2dDrawsU32 = new Uint32Array(EMPTY_U8.buffer, 0, 0);
+  let c2dDrawsI32 = new Int32Array(EMPTY_U8.buffer, 0, 0);
+  let c2dDrawsF32 = new Float32Array(EMPTY_U8.buffer, 0, 0);
+  const fbQuadF32 = new Float32Array(16), fbQuadU8 = new Uint8Array(fbQuadF32.buffer);
   let c2dSrcStaging = EMPTY_U8;
   let c2dVStaging = new Float32Array(8 * 24);
   let c2dQuadsStaging = new Uint8Array(8 * 64);
@@ -1830,7 +1836,15 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
       }
     }
     c2dSrcStaging = src;
-    c2dDrawsStaging = drawsBytes ? (drawsBytes instanceof Uint8Array ? drawsBytes : new Uint8Array(drawsBytes)) : new Uint8Array(0);
+    const nextC2d = drawsBytes ? (drawsBytes instanceof Uint8Array ? drawsBytes : new Uint8Array(drawsBytes)) : EMPTY_U8;
+    if (nextC2d.buffer !== c2dDrawsStaging.buffer || nextC2d.byteOffset !== c2dDrawsStaging.byteOffset || nextC2d.byteLength !== c2dDrawsStaging.byteLength || c2dDrawsU32.buffer !== nextC2d.buffer) {
+      c2dDrawsStaging = nextC2d;
+      const c2Buf = (c2dDrawsStaging.byteOffset & 3) === 0 ? c2dDrawsStaging : c2dDrawsStaging.slice();
+      const c2Len = c2Buf.byteLength >>> 2;
+      c2dDrawsU32 = new Uint32Array(c2Buf.buffer, c2Buf.byteOffset, c2Len);
+      c2dDrawsI32 = new Int32Array(c2Buf.buffer, c2Buf.byteOffset, c2Len);
+      c2dDrawsF32 = new Float32Array(c2Buf.buffer, c2Buf.byteOffset, c2Len);
+    }
   };
 
   const syncTangents3D = (v3TangsF32, meshDescs, meshTangsF32) => {
@@ -2116,12 +2130,10 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
           next.set(c2dQuadsStaging.subarray(0, quadByteCursor));
           c2dQuadsStaging = next;
         };
+        const c2StrideW = M15_C2D_DRAW_BYTES >>> 2;
         for (let ci = 0; ci < c2dCount; ci++) {
-          const base = c2dDrawsStaging.byteOffset + ci * M15_C2D_DRAW_BYTES;
-          const u = new Uint32Array(c2dDrawsStaging.buffer, base, 16);
-          const i32 = new Int32Array(c2dDrawsStaging.buffer, base, 16);
-          const f = new Float32Array(c2dDrawsStaging.buffer, base, 16);
-          const rawRt = u[4];
+          const b = ci * c2StrideW;
+          const rawRt = c2dDrawsU32[b + 4];
           const targetRt = rawRt & 0xFF;
           const stencilMode = (rawRt >>> 16) & 0xFF;
           const stencilRef = (rawRt >>> 24) & 0xFF;
@@ -2131,17 +2143,25 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
               if (rt.rtSlot === targetRt) { vpW = rt.width; vpH = rt.height; break; }
             }
           }
-          const nx0 = (f[12] / vpW) * 2 - 1;
-          const nx1 = ((f[12] + f[14]) / vpW) * 2 - 1;
-          const ny0 = 1 - (f[13] / vpH) * 2;
-          const ny1 = 1 - ((f[13] + f[15]) / vpH) * 2;
-          c2dVStaging.set([nx0, ny0, 0, 0, nx0, ny1, 0, 1, nx1, ny1, 1, 1, nx0, ny0, 0, 0, nx1, ny1, 1, 1, nx1, ny0, 1, 0], ci * 24);
+          const dx = c2dDrawsF32[b + 12], dy = c2dDrawsF32[b + 13], dw = c2dDrawsF32[b + 14], dh = c2dDrawsF32[b + 15];
+          const nx0 = (dx / vpW) * 2 - 1;
+          const nx1 = ((dx + dw) / vpW) * 2 - 1;
+          const ny0 = 1 - (dy / vpH) * 2;
+          const ny1 = 1 - ((dy + dh) / vpH) * 2;
+          const vb = ci * 24;
+          c2dVStaging[vb] = nx0; c2dVStaging[vb + 1] = ny0; c2dVStaging[vb + 2] = 0; c2dVStaging[vb + 3] = 0;
+          c2dVStaging[vb + 4] = nx0; c2dVStaging[vb + 5] = ny1; c2dVStaging[vb + 6] = 0; c2dVStaging[vb + 7] = 1;
+          c2dVStaging[vb + 8] = nx1; c2dVStaging[vb + 9] = ny1; c2dVStaging[vb + 10] = 1; c2dVStaging[vb + 11] = 1;
+          c2dVStaging[vb + 12] = nx0; c2dVStaging[vb + 13] = ny0; c2dVStaging[vb + 14] = 0; c2dVStaging[vb + 15] = 0;
+          c2dVStaging[vb + 16] = nx1; c2dVStaging[vb + 17] = ny1; c2dVStaging[vb + 18] = 1; c2dVStaging[vb + 19] = 1;
+          c2dVStaging[vb + 20] = nx1; c2dVStaging[vb + 21] = ny0; c2dVStaging[vb + 22] = 1; c2dVStaging[vb + 23] = 0;
           c2dFrameStaging.set(c2dDrawsStaging.subarray(ci * M15_C2D_DRAW_BYTES + 64, ci * M15_C2D_DRAW_BYTES + 96), ci * uboAlign);
           c2dParamsStaging.set(c2dDrawsStaging.subarray(ci * M15_C2D_DRAW_BYTES + 96, ci * M15_C2D_DRAW_BYTES + 352), ci * uboAlign);
-          const cEnt = c2dProgCache.get(`${u[0]}:${u[1]}`);
+          const sSlot = c2dDrawsU32[b], sGen = c2dDrawsU32[b + 1];
+          const cEnt = c2dProgCache.get(`${sSlot}:${sGen}`);
           let quadByteOff = 0, quadCount = 0;
           if (cEnt && cEnt.isQuad) {
-            const qOff = u[10], qCnt = u[11];
+            const qOff = c2dDrawsU32[b + 10], qCnt = c2dDrawsU32[b + 11];
             if (qCnt > 0 && qOff + qCnt * 64 <= c2dSrcStaging.byteLength) {
               const qb = qCnt * 64;
               growQuadsGl(quadByteCursor + qb);
@@ -2149,14 +2169,17 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
               quadByteOff = quadByteCursor; quadCount = qCnt; quadByteCursor += qb;
             } else {
               growQuadsGl(quadByteCursor + 64);
-              const qf = new Float32Array(c2dQuadsStaging.buffer, c2dQuadsStaging.byteOffset + quadByteCursor, 16);
-              qf.set([f[12], f[13], f[14], f[15], 0, 0, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0]);
+              fbQuadF32[0] = dx; fbQuadF32[1] = dy; fbQuadF32[2] = dw; fbQuadF32[3] = dh;
+              fbQuadF32[4] = 0; fbQuadF32[5] = 0; fbQuadF32[6] = 1; fbQuadF32[7] = 1;
+              fbQuadF32[8] = 1; fbQuadF32[9] = 1; fbQuadF32[10] = 1; fbQuadF32[11] = 1;
+              fbQuadF32[12] = 0; fbQuadF32[13] = 0; fbQuadF32[14] = 0; fbQuadF32[15] = 0;
+              c2dQuadsStaging.set(fbQuadU8, quadByteCursor);
               quadByteOff = quadByteCursor; quadCount = 1; quadByteCursor += 64;
             }
           }
           c2ds.push({
-            idx: ci, slot: u[0], gen: u[1], srcTexSlot: u[2], depthTexSlot: u[3], targetRt, stencilMode, stencilRef, flags: u[5],
-            scX: i32[6], scY: i32[7], scW: i32[8], scH: i32[9], quadByteOff, quadCount,
+            idx: ci, slot: sSlot, gen: sGen, srcTexSlot: c2dDrawsU32[b + 2], depthTexSlot: c2dDrawsU32[b + 3], targetRt, stencilMode, stencilRef, flags: c2dDrawsU32[b + 5],
+            scX: c2dDrawsI32[b + 6], scY: c2dDrawsI32[b + 7], scW: c2dDrawsI32[b + 8], scH: c2dDrawsI32[b + 9], quadByteOff, quadCount,
           });
         }
         gl.bindBuffer(gl.ARRAY_BUFFER, vbC2d);

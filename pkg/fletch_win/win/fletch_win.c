@@ -2496,7 +2496,8 @@ uint64_t fletch_win_window_create(const char *title, uint32_t w, uint32_t h) {
 
     wchar_t wtitle[512];
     if (win_utf8_to_wide(title, wtitle, 512) <= 0) {
-        wcscpy(wtitle, L"fletch");
+        static const wchar_t kDefaultTitle[] = L"fletch";
+        memcpy(wtitle, kDefaultTitle, sizeof(kDefaultTitle));
     }
 
     UINT init_dpi = (UINT)(fletch_win_query_dpi_scale(NULL) * 96.0f + 0.5f);
