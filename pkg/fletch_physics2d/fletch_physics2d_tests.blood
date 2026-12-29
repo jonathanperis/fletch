@@ -2113,5 +2113,72 @@ test "B15 capsule-vs-poly Voronoi corner and CharacterState2D platformer suite" 
     assert st_yup.grounded
 }
 
+test "W3-09 physics2d static sensor vs solid, WorldContact2D warm-start slots, FPS2 bullet/joint validation" {
+    // 1. Static solid (id=0) overlapping Static sensor (id=1) matches brute-force contact count.
+    let wb = PhysicsWorld2D.new(math.Vec2.ZERO)
+    let wf = PhysicsWorld2D.new(math.Vec2.ZERO)
+    wb.enable_sleeping = false
+    wf.enable_sleeping = false
+    let _b0 = wb.add_body(Body2DDef.static_box(math.Vec2.ZERO, 2.0f32, 2.0f32))
+    let _f0 = wf.add_body(Body2DDef.static_box(math.Vec2.ZERO, 2.0f32, 2.0f32))
+    let sd = Body2DDef.static_box(math.Vec2.ZERO, 1.0f32, 1.0f32)
+    sd.is_sensor = true
+    let _b1 = wb.add_body(sd)
+    let _f1 = wf.add_body(sd)
+    let sb = wb.step_brute(1.0f32 / 60.0f32)
+    let sf = wf.step(1.0f32 / 60.0f32)
+    assert sf.sensor_count == sb.sensor_count && sf.sensor_count >= 1u32
+
+    // 2. Non-dynamic is_bullet normalizes and round-trips FPS2; corrupted joint_live_count rejected.
+    let ws = PhysicsWorld2D.new(math.Vec2.new(0.0f32, -9.8f32))
+    let bd_s = Body2DDef.static_box(math.Vec2.ZERO, 5.0f32, 1.0f32)
+    bd_s.is_bullet = true
+    let _bs = ws.add_body(bd_s)
+    let bytes = ws.capture_snapshot().to_bytes()
+    let .Some(parsed) = PhysicsSnapshot2D.from_bytes(bytes) else { assert false; return }
+    assert parsed.bullet_count == 0u32 && ws.restore_snapshot(parsed)
+    let bad_j = ws.capture_snapshot()
+    bad_j.joint_live_count = 9u64
+    assert PhysicsSnapshot2D.from_bytes(bad_j.to_bytes()) is .None
+
+    // 3. WorldContact2D multi-contact warm-start keeps 2 distinct TileGrid2D points in slots 0 and 1.
+    let pw = PhysicsWorld2D.new(math.Vec2.new(0.0f32, 9.8f32))
+    let cw = CollisionWorld2D.new(16u64)
+    let tm_w = fletch_core.TileMap2D.new(4u32, 2u32, 1u32, 1u32)
+    tm_w.set_solid(0, 1, true)
+    tm_w.set_solid(1, 1, true)
+    tm_w.set_solid(2, 1, true)
+    tm_w.set_solid(3, 1, true)
+    let tg = TileGrid2D.from_tilemap(move tm_w, math.Vec2.new(-2.0f32, 0.0f32))
+    let gid = cw.register_tilegrid(move tg)
+    let _ = cw.spawn(Collider2DDef.static_tilegrid(gid))
+    let bx = pw.add_body(Body2DDef.box_dyn(math.Vec2.new(0.0f32, 0.52f32), 0.6f32, 0.5f32, 1.0f32))
+    let _ = cw.spawn_from_body2d(pw, bx, fletch_core.CollisionFilter.world_solid(), fletch_core.SurfacePropId.DEFAULT)
+    cw.sync_broadphase()
+    let _ = pw.step_with_collision(mut cw, 1.0f32 / 60.0f32)
+    let _ = pw.step_with_collision(mut cw, 1.0f32 / 60.0f32)
+    let two_pts = false
+    for ci in 0..pw.manifold_cache.cnt.len() {
+        if pw.manifold_cache.stamps[ci] == pw.manifold_cache.cur_stamp && pw.manifold_cache.cnt[ci] >= 2u8 {
+            two_pts = true
+        }
+    }
+    assert two_pts
+
+    // 4. Despawning mirrored ConvexPoly2D body frees private cw poly slot.
+    let .Some(poly) = ConvexPoly2D.box_poly(0.5f32, 0.5f32, 0.0f32) else { assert false; return }
+    let pid = pw.register_poly(move poly)
+    let pb = pw.add_body(Body2DDef.poly_dyn(math.Vec2.new(0.0f32, 3.0f32), pid, 1.0f32))
+    let _ = cw.spawn_from_body2d(pw, pb, fletch_core.CollisionFilter.world_solid(), fletch_core.SurfacePropId.DEFAULT)
+    let alive_before = 0u64
+    for i in 0..cw.polys.len() { if cw.polys[i].alive { alive_before += 1u64 } }
+    assert alive_before == 1u64
+    assert pw.remove_body(pb)
+    let _ = cw.sync_from_physics2d(pw)
+    let alive_after = 0u64
+    for i in 0..cw.polys.len() { if cw.polys[i].alive { alive_after += 1u64 } }
+    assert alive_after == 0u64
+}
+
 
 
