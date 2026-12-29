@@ -1211,6 +1211,8 @@ priv fn validate_expr_ty(mut prog: Shader3DProg, vars: [S3dTypeVar], eid: u32, d
                 if lk == 5u8 || lk == 6u8 || rk == 5u8 || rk == 6u8 || !s3d_kinds_compatible(lk, l_lit, rk, r_lit) || !s3d_lanes_compatible(ll, rl) {
                     fail fletch_2d.ShaderError.CompileFailed { message: "incompatible operand types for '${op}' in 3D WGSL shader" }
                 }
+                if l_lit && rk == 3u8 { prog.exprs[e.b.to_u64()].ty = S3D_T_UINT; lt = S3D_T_UINT }
+                if r_lit && lk == 3u8 { prog.exprs[e.c.to_u64()].ty = S3D_T_UINT; rt = S3D_T_UINT }
                 let out_n = s3d_max_u8(ll, rl)
                 ty = if out_n > 1u8 { s3d_bool_of_lanes(out_n) } else { S3D_T_BOOL }
             } else if op == "<" || op == "<=" || op == ">" || op == ">=" {
@@ -1219,15 +1221,30 @@ priv fn validate_expr_ty(mut prog: Shader3DProg, vars: [S3dTypeVar], eid: u32, d
                 if !l_num || !r_num || !s3d_kinds_compatible(lk, l_lit, rk, r_lit) || !s3d_lanes_compatible(ll, rl) {
                     fail fletch_2d.ShaderError.CompileFailed { message: "incompatible operand types for '${op}' in 3D WGSL shader" }
                 }
+                if l_lit && rk == 3u8 { prog.exprs[e.b.to_u64()].ty = S3D_T_UINT; lt = S3D_T_UINT }
+                if r_lit && lk == 3u8 { prog.exprs[e.c.to_u64()].ty = S3D_T_UINT; rt = S3D_T_UINT }
                 let out_n = s3d_max_u8(ll, rl)
                 ty = if out_n > 1u8 { s3d_bool_of_lanes(out_n) } else { S3D_T_BOOL }
-            } else if op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" {
+            } else if op == "<<" || op == ">>" {
                 let l_int = lk == 2u8 || lk == 3u8
-                let r_int = rk == 2u8 || rk == 3u8
-                if !l_int || !r_int || !s3d_lanes_compatible(ll, rl) || ((op == "&" || op == "|" || op == "^") && !s3d_kinds_compatible(lk, l_lit, rk, r_lit)) {
+                let r_uint = rk == 3u8 || r_lit
+                if !l_int || !r_uint || ll != rl {
                     fail fletch_2d.ShaderError.CompileFailed { message: "incompatible integer operand types for '${op}' in 3D WGSL shader" }
                 }
-                ty = if ll >= rl { lt } else { rt }
+                if r_lit { prog.exprs[e.c.to_u64()].ty = S3D_T_UINT }
+                ty = lt
+            } else if op == "&" || op == "|" || op == "^" {
+                let l_int = lk == 2u8 || lk == 3u8
+                let r_int = rk == 2u8 || rk == 3u8
+                if !l_int || !r_int || !s3d_lanes_compatible(ll, rl) || !s3d_kinds_compatible(lk, l_lit, rk, r_lit) {
+                    fail fletch_2d.ShaderError.CompileFailed { message: "incompatible integer operand types for '${op}' in 3D WGSL shader" }
+                }
+                if l_lit && rk == 3u8 { prog.exprs[e.b.to_u64()].ty = S3D_T_UINT; lt = S3D_T_UINT }
+                if r_lit && lk == 3u8 { prog.exprs[e.c.to_u64()].ty = S3D_T_UINT; rt = S3D_T_UINT }
+                ty = if ll > rl { lt }
+                    else if rl > ll { rt }
+                    else if s3d_type_is_uint(rt) { rt }
+                    else { lt }
             } else if op == "*" && ((lt == S3D_T_MAT4F && rt == S3D_T_VEC4F) || (lt == S3D_T_VEC4F && rt == S3D_T_MAT4F)) {
                 ty = S3D_T_VEC4F
             } else if op == "*" && lt == S3D_T_MAT4F && rt == S3D_T_MAT4F {
@@ -1248,9 +1265,11 @@ priv fn validate_expr_ty(mut prog: Shader3DProg, vars: [S3dTypeVar], eid: u32, d
                 if !l_num || !r_num || !s3d_kinds_compatible(lk, l_lit, rk, r_lit) || !s3d_lanes_compatible(ll, rl) {
                     fail fletch_2d.ShaderError.CompileFailed { message: "incompatible operand types for '${op}' in 3D WGSL shader" }
                 }
+                if l_lit && rk == 3u8 { prog.exprs[e.b.to_u64()].ty = S3D_T_UINT; lt = S3D_T_UINT }
+                if r_lit && lk == 3u8 { prog.exprs[e.c.to_u64()].ty = S3D_T_UINT; rt = S3D_T_UINT }
                 ty = if ll > rl { lt }
                     else if rl > ll { rt }
-                    else if l_lit && rk == 3u8 { rt }
+                    else if s3d_type_is_uint(rt) { rt }
                     else { lt }
             }
             prog.exprs[eid.to_u64()].ty = ty
@@ -4566,8 +4585,8 @@ priv fn s3d_eval_bin(mut ctx: S3dExecCtx, op: view str, lv: S3dVal, rv: S3dVal) 
     let ll = s3d_type_lanes(lv.ty)
     let rl = s3d_type_lanes(rv.ty)
     let out_n = s3d_max_u8(ll, rl)
-    let use_i = s3d_type_is_int(lv.ty) || s3d_type_is_int(rv.ty)
-    let use_u = !use_i && (s3d_type_is_uint(lv.ty) || s3d_type_is_uint(rv.ty))
+    let use_u = s3d_type_is_uint(lv.ty) || s3d_type_is_uint(rv.ty)
+    let use_i = !use_u && (s3d_type_is_int(lv.ty) || s3d_type_is_int(rv.ty))
     if op == "<" || op == "<=" || op == ">" || op == ">=" || op == "==" || op == "!=" {
         let rb: [bool; 4] = [false; 4]
         for i in 0..out_n {
@@ -4597,25 +4616,44 @@ priv fn s3d_eval_bin(mut ctx: S3dExecCtx, op: view str, lv: S3dVal, rv: S3dVal) 
         if lv.ty == S3D_T_MAT4F && rv.ty == S3D_T_MAT4F { return s3d_push_mat(mut ctx, S3D_T_MAT4F, s3d_mat_mul_mat(s3d_get_mat(ctx, lv), s3d_get_mat(ctx, rv), 4u8)) }
         if (lv.ty == S3D_T_MAT3F || lv.ty == S3D_T_MAT4F) && rv.ty == S3D_T_FLOAT {
             let m = s3d_get_mat(ctx, lv)
-            let mc: u64 = if lv.ty == S3D_T_MAT3F { 9u64 } else { 16u64 }
-            for i in 0..mc { m[i] = m[i] * rv.f0 }
+            let dim: u64 = if lv.ty == S3D_T_MAT3F { 3u64 } else { 4u64 }
+            for c in 0..dim {
+                for r in 0..dim {
+                    let idx = c * 4u64 + r
+                    m[idx] = m[idx] * rv.f0
+                }
+            }
             return s3d_push_mat(mut ctx, lv.ty, m)
         }
         if lv.ty == S3D_T_FLOAT && (rv.ty == S3D_T_MAT3F || rv.ty == S3D_T_MAT4F) {
             let m = s3d_get_mat(ctx, rv)
-            let mc: u64 = if rv.ty == S3D_T_MAT3F { 9u64 } else { 16u64 }
-            for i in 0..mc { m[i] = lv.f0 * m[i] }
+            let dim: u64 = if rv.ty == S3D_T_MAT3F { 3u64 } else { 4u64 }
+            for c in 0..dim {
+                for r in 0..dim {
+                    let idx = c * 4u64 + r
+                    m[idx] = lv.f0 * m[idx]
+                }
+            }
             return s3d_push_mat(mut ctx, rv.ty, m)
         }
     }
     if (op == "+" || op == "-") && ((lv.ty == S3D_T_MAT3F && rv.ty == S3D_T_MAT3F) || (lv.ty == S3D_T_MAT4F && rv.ty == S3D_T_MAT4F)) {
         let ma = s3d_get_mat(ctx, lv)
         let mb = s3d_get_mat(ctx, rv)
-        let mc: u64 = if lv.ty == S3D_T_MAT3F { 9u64 } else { 16u64 }
-        for i in 0..mc { ma[i] = if op == "+" { ma[i] + mb[i] } else { ma[i] - mb[i] } }
+        let dim: u64 = if lv.ty == S3D_T_MAT3F { 3u64 } else { 4u64 }
+        for c in 0..dim {
+            for r in 0..dim {
+                let idx = c * 4u64 + r
+                ma[idx] = if op == "+" { ma[idx] + mb[idx] } else { ma[idx] - mb[idx] }
+            }
+        }
         return s3d_push_mat(mut ctx, lv.ty, ma)
     }
-    let out_ty = if ll >= rl { lv.ty } else { rv.ty }
+    let out_ty = if op == "<<" || op == ">>" { lv.ty }
+        else if ll > rl { lv.ty }
+        else if rl > ll { rv.ty }
+        else if s3d_type_is_uint(rv.ty) { rv.ty }
+        else { lv.ty }
     if use_i || use_u {
         let ru: [u32; 4] = [0u32; 4]
         for i in 0..out_n {
