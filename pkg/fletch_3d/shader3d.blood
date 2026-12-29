@@ -760,16 +760,20 @@ priv fn S3dParser.parse_unary(mut p: S3dParser, depth: u32) -> u32 fails { fletc
 }
 
 priv fn S3dParser.parse_bin_prec(mut p: S3dParser, prec: u32, depth: u32) -> u32 fails { fletch_2d.ShaderError } {
-    if prec > 6u32 { return p.parse_unary(depth)? }
+    if prec > 10u32 { return p.parse_unary(depth)? }
     let lhs = p.parse_bin_prec(prec + 1u32, depth)?
     loop {
         let op = ""
         if prec == 1u32 && p.is_punct("||") { op = "||" }
         else if prec == 2u32 && p.is_punct("&&") { op = "&&" }
-        else if prec == 3u32 && (p.is_punct("==") || p.is_punct("!=")) { op = p.tok_text(p.cur()) }
-        else if prec == 4u32 && (p.is_punct("<") || p.is_punct("<=") || p.is_punct(">") || p.is_punct(">=")) { op = p.tok_text(p.cur()) }
-        else if prec == 5u32 && (p.is_punct("+") || p.is_punct("-")) { op = p.tok_text(p.cur()) }
-        else if prec == 6u32 && (p.is_punct("*") || p.is_punct("/") || p.is_punct("%")) { op = p.tok_text(p.cur()) }
+        else if prec == 3u32 && p.is_punct("|") { op = "|" }
+        else if prec == 4u32 && p.is_punct("^") { op = "^" }
+        else if prec == 5u32 && p.is_punct("&") { op = "&" }
+        else if prec == 6u32 && (p.is_punct("==") || p.is_punct("!=")) { op = p.tok_text(p.cur()) }
+        else if prec == 7u32 && (p.is_punct("<") || p.is_punct("<=") || p.is_punct(">") || p.is_punct(">=")) { op = p.tok_text(p.cur()) }
+        else if prec == 8u32 && (p.is_punct("<<") || p.is_punct(">>")) { op = p.tok_text(p.cur()) }
+        else if prec == 9u32 && (p.is_punct("+") || p.is_punct("-")) { op = p.tok_text(p.cur()) }
+        else if prec == 10u32 && (p.is_punct("*") || p.is_punct("/") || p.is_punct("%")) { op = p.tok_text(p.cur()) }
         else { break }
         p.pos += 1u64
         let rhs = p.parse_bin_prec(prec + 1u32, depth)?
@@ -4591,6 +4595,25 @@ priv fn s3d_eval_bin(mut ctx: S3dExecCtx, op: view str, lv: S3dVal, rv: S3dVal) 
         if lv.ty == S3D_T_MAT4F && rv.ty == S3D_T_VEC4F { return s3d_mat_mul_vec(s3d_get_mat(ctx, lv), 4u8, rv) }
         if lv.ty == S3D_T_VEC4F && rv.ty == S3D_T_MAT4F { return s3d_vec_mul_mat(lv, s3d_get_mat(ctx, rv), 4u8) }
         if lv.ty == S3D_T_MAT4F && rv.ty == S3D_T_MAT4F { return s3d_push_mat(mut ctx, S3D_T_MAT4F, s3d_mat_mul_mat(s3d_get_mat(ctx, lv), s3d_get_mat(ctx, rv), 4u8)) }
+        if (lv.ty == S3D_T_MAT3F || lv.ty == S3D_T_MAT4F) && rv.ty == S3D_T_FLOAT {
+            let m = s3d_get_mat(ctx, lv)
+            let mc: u64 = if lv.ty == S3D_T_MAT3F { 9u64 } else { 16u64 }
+            for i in 0..mc { m[i] = m[i] * rv.f0 }
+            return s3d_push_mat(mut ctx, lv.ty, m)
+        }
+        if lv.ty == S3D_T_FLOAT && (rv.ty == S3D_T_MAT3F || rv.ty == S3D_T_MAT4F) {
+            let m = s3d_get_mat(ctx, rv)
+            let mc: u64 = if rv.ty == S3D_T_MAT3F { 9u64 } else { 16u64 }
+            for i in 0..mc { m[i] = lv.f0 * m[i] }
+            return s3d_push_mat(mut ctx, rv.ty, m)
+        }
+    }
+    if (op == "+" || op == "-") && ((lv.ty == S3D_T_MAT3F && rv.ty == S3D_T_MAT3F) || (lv.ty == S3D_T_MAT4F && rv.ty == S3D_T_MAT4F)) {
+        let ma = s3d_get_mat(ctx, lv)
+        let mb = s3d_get_mat(ctx, rv)
+        let mc: u64 = if lv.ty == S3D_T_MAT3F { 9u64 } else { 16u64 }
+        for i in 0..mc { ma[i] = if op == "+" { ma[i] + mb[i] } else { ma[i] - mb[i] } }
+        return s3d_push_mat(mut ctx, lv.ty, ma)
     }
     let out_ty = if ll >= rl { lv.ty } else { rv.ty }
     if use_i || use_u {
@@ -4604,6 +4627,11 @@ priv fn s3d_eval_bin(mut ctx: S3dExecCtx, op: view str, lv: S3dVal, rv: S3dVal) 
                 "*" => s3d_wrap_mul_u32(au, bu),
                 "/" => if use_i { s3d_safe_div_i32(au.to_i32(), bu.to_i32()).to_u32() } else { s3d_safe_div_u32(au, bu) },
                 "%" => if use_i { s3d_safe_mod_i32(au.to_i32(), bu.to_i32()).to_u32() } else { s3d_safe_mod_u32(au, bu) },
+                "&" => au & bu,
+                "|" => au | bu,
+                "^" => au ^ bu,
+                "<<" => au << (bu & 31u32),
+                ">>" => if s3d_type_is_int(lv.ty) { (au.to_i32() >> (bu & 31u32).to_i32()).to_u32() } else { au >> (bu & 31u32) },
                 _ => au,
             }
         }
