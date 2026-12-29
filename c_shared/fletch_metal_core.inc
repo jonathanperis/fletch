@@ -616,7 +616,7 @@ static const char *const kFletchMetalShaderSource =
     "                float u_scale = use_csm ? 0.5f : 1.0f;\n"
     "                if (ext.csm_params.z > 0.0f) {\n"
     "                    float sh_tan = min(sqrt(max(1.0f - sh_ndl * sh_ndl, 0.0f)) / max(sh_ndl, 0.22f), 3.0f);\n"
-    "                    float h = fract(sin(in.wpos.x * 12.9898f + in.wpos.z * 78.233f) * 43758.5453f);\n"
+    "                    float h = fract(sin(dot(in.wpos.xyz, float3(12.9898f, 37.719f, 78.233f))) * 43758.5453f);\n"
     "                    float rot = h * 6.2831853f;\n"
     "                    float sr = ext.csm_params.z * inv_sz;\n"
     "                    float bsum = 0.0f; float bcnt = 0.0f;\n"
@@ -1716,6 +1716,45 @@ static BOOL active_pending_stencil_clear(FLETCH_MTL_CTX *ctx) {
         return ctx->rtSlots[ctx->rtStack[ctx->rtDepth - 1]].pendingStencilClear;
     }
     return ctx->pendingStencilClear;
+}
+
+static BOOL msl_src_has_token(NSString *src, NSString *token) {
+    if (src == nil || token == nil || token.length == 0u) return NO;
+    NSUInteger len = src.length;
+    NSUInteger tlen = token.length;
+    NSUInteger i = 0u;
+    while (i + tlen <= len) {
+        unichar c = [src characterAtIndex:i];
+        if (c == '/' && i + 1u < len) {
+            unichar n = [src characterAtIndex:i + 1u];
+            if (n == '/') {
+                i += 2u;
+                while (i < len && [src characterAtIndex:i] != '\n') i++;
+                continue;
+            }
+            if (n == '*') {
+                i += 2u;
+                while (i + 1u < len && !([src characterAtIndex:i] == '*' && [src characterAtIndex:i + 1u] == '/')) i++;
+                i = (i + 1u < len) ? i + 2u : len;
+                continue;
+            }
+        }
+        if (c == '"') {
+            i++;
+            while (i < len) {
+                unichar q = [src characterAtIndex:i++];
+                if (q == '\\' && i < len) { i++; continue; }
+                if (q == '"') break;
+            }
+            continue;
+        }
+        if (c == [token characterAtIndex:0u] &&
+            [src compare:token options:0 range:NSMakeRange(i, tlen)] == NSOrderedSame) {
+            return YES;
+        }
+        i++;
+    }
+    return NO;
 }
 
 static uint32_t active_clear_stencil(FLETCH_MTL_CTX *ctx) {
@@ -3318,8 +3357,8 @@ uint64_t FLETCH_MTL_FN(shader_create)(uint64_t handle, const uint8_t *msl_src, s
         }
         ctx->shaderSlots[slot].gen = gen;
         ctx->shaderSlots[slot].alive = 1u;
-        ctx->shaderSlots[slot].usesScreen = ([src rangeOfString:@"[[texture(3)]]"].location != NSNotFound) ? 1u : 0u;
-        ctx->shaderSlots[slot].usesAux = ([src rangeOfString:@"[[texture(4)]]"].location != NSNotFound) ? 1u : 0u;
+        ctx->shaderSlots[slot].usesScreen = msl_src_has_token(src, @"[[texture(3)]]") ? 1u : 0u;
+        ctx->shaderSlots[slot].usesAux = msl_src_has_token(src, @"[[texture(4)]]") ? 1u : 0u;
         return ((uint64_t)gen << 32) | (uint64_t)slot;
     }
 }
@@ -3367,7 +3406,7 @@ int32_t FLETCH_MTL_FN(shader_destroy)(uint64_t handle, uint32_t slot, uint32_t g
     }
 }
 
-int32_t FLETCH_MTL_FN(shader_draw_quads)(
+static int32_t shader_draw_quads_ex(
     uint64_t handle,
     uint32_t slot,
     uint32_t gen,
@@ -3378,7 +3417,8 @@ int32_t FLETCH_MTL_FN(shader_draw_quads)(
     const uint8_t *params_bytes,
     size_t params_len,
     const float *quads_f32,
-    size_t quads_f32_len
+    size_t quads_f32_len,
+    BOOL forceBilinear
 ) {
     if (handle == 0u || gen == 0u || frame_bytes == NULL || frame_len < 32u) return 0;
     size_t quad_count = quads_f32_len / 16u;
@@ -3429,6 +3469,8 @@ int32_t FLETCH_MTL_FN(shader_draw_quads)(
             if (srcTex == target || is_active_rt_tex_slot(ctx, tex_slot, tex_gen)) {
                 srcTex = ctx->whiteTex;
                 srcSamp = ctx->samplers[0];
+            } else if (forceBilinear) {
+                srcSamp = ctx->samplers[10];
             }
             float frameFixed[8];
             memcpy(frameFixed, frame_bytes, 32u);
@@ -3485,6 +3527,22 @@ int32_t FLETCH_MTL_FN(shader_draw_quads)(
     }
 }
 
+int32_t FLETCH_MTL_FN(shader_draw_quads)(
+    uint64_t handle,
+    uint32_t slot,
+    uint32_t gen,
+    uint32_t tex_slot,
+    uint32_t tex_gen,
+    const uint8_t *frame_bytes,
+    size_t frame_len,
+    const uint8_t *params_bytes,
+    size_t params_len,
+    const float *quads_f32,
+    size_t quads_f32_len
+) {
+    return shader_draw_quads_ex(handle, slot, gen, tex_slot, tex_gen, frame_bytes, frame_len, params_bytes, params_len, quads_f32, quads_f32_len, NO);
+}
+
 int32_t FLETCH_MTL_FN(shader_draw_tex_depth)(
     uint64_t handle,
     uint32_t slot,
@@ -3536,7 +3594,7 @@ int32_t FLETCH_MTL_FN(shader_draw_tex_depth)(
                 1.0f, 1.0f, 1.0f, 1.0f,
                 0.0f, 0.0f, 0.0f, 0.0f,
             };
-            return FLETCH_MTL_FN(shader_draw_quads)(handle, slot, gen, tex_slot, tex_gen, frame_bytes, frame_len, params_bytes, params_len, single_quad, 16u);
+            return shader_draw_quads_ex(handle, slot, gen, tex_slot, tex_gen, frame_bytes, frame_len, params_bytes, params_len, single_quad, 16u, forceBilinear);
         }
         BOOL useExtra = useDst;
         int32_t ex = 0, ey = 0, ew = 0, eh = 0;
@@ -4210,7 +4268,7 @@ int32_t FLETCH_MTL_FN(push_mesh_2d)(
     }
     for (size_t k = 0u; k < index_count; k++) {
         if ((size_t)indices[k] >= vert_count) {
-            return 1;
+            return 0;
         }
     }
     uint32_t slot = ctx->ringIndex;
@@ -4614,7 +4672,7 @@ uint64_t FLETCH_MTL_FN(shader3d_create)(uint64_t handle, const uint8_t *msl_src,
         ctx->shader3dSlots[slot].psoShadowSkinInst = nil;
         ctx->shader3dSlots[slot].gen = gen;
         ctx->shader3dSlots[slot].alive = 1u;
-        ctx->shader3dSlots[slot].usesTangent = [src containsString:@"_tangs [[buffer(4)]]"] ? 1u : 0u;
+        ctx->shader3dSlots[slot].usesTangent = msl_src_has_token(src, @"_tangs [[buffer(4)]]") ? 1u : 0u;
         return ((uint64_t)gen << 32) | (uint64_t)slot;
     }
 }
@@ -5986,9 +6044,22 @@ int32_t FLETCH_MTL_FN(window_readback)(uint64_t handle, uint8_t *out_rgba, size_
         if (ctx->currentCmdBuf != nil) {
             id<MTLCommandBuffer> cb = ctx->currentCmdBuf;
             ctx->currentCmdBuf = nil;
+            ctx->lastSubmittedCmdBuf = nil;
+            uint64_t cbSeq = ctx->frameSeq;
+            FletchEpoch *ep = ctx->epochObj;
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull completed) {
+                (void)completed;
+                if (ep != nil) fletch_epoch_advance(ep, cbSeq);
+            }];
             [cb commit];
             [cb waitUntilCompleted];
+            fletch_epoch_advance(ep, cbSeq);
+            ctx->frameSeq += 1u;
             if (cb.status != MTLCommandBufferStatusCompleted) return 0;
+        }
+        if (ctx->lastSubmittedCmdBuf != nil) {
+            [ctx->lastSubmittedCmdBuf waitUntilCompleted];
+            ctx->lastSubmittedCmdBuf = nil;
         }
         return metal_readback_tex_rgba8(ctx, readTex, out_rgba, out_len);
     }
