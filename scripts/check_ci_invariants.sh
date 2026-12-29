@@ -73,7 +73,7 @@ for pkg in "${pure_pkgs[@]}"; do
 done
 echo "ok: all ${#pure_pkgs[@]} pure packages enforce caps: [], test_caps: [], zero ffi:"
 
-bash -n scripts/sync_shims.sh scripts/build-site-wasm.sh scripts/verify_prove_kernels.sh scripts/check_ci_invariants.sh
+bash -n scripts/sync_shims.sh scripts/build-site-wasm.sh scripts/verify_prove_kernels.sh scripts/check_ci_invariants.sh scripts/install_blood.sh
 echo "ok: shell script syntax verified"
 
 if ls docs/ADVERSARIAL-REVIEW-*.md docs/GAP-AUDIT-*.md docs/RAYLIB-PARITY-SPIKE.md >/dev/null 2>&1; then
@@ -99,9 +99,10 @@ if command -v node >/dev/null 2>&1; then
     const initStr = fmt(sz.initialWebGpuBytes) + " B";
     const totStr = fmt(sz.totalBytes) + " B";
     for (const p of ["site/src/content/docs/verification.md", "docs/BENCHMARKS.md"]) {
-      const txt = fs.readFileSync(p, "utf8");
-      if (!txt.includes(initStr) || !txt.includes(totStr)) {
-        console.error(`::error::${p} out of sync with web-host-sizes.json (expected ${initStr} and ${totStr})`);
+      const lines = fs.readFileSync(p, "utf8").split(/\r?\n/);
+      const sharedLine = lines.find((l) => /shared (web js host payload|initial webgpu js payload)/i.test(l));
+      if (!sharedLine || !sharedLine.includes(initStr) || !sharedLine.includes(totStr)) {
+        console.error(`::error::${p} shared web payload row out of sync with web-host-sizes.json (expected ${initStr} and ${totStr})`);
         process.exit(1);
       }
     }
@@ -115,16 +116,16 @@ if command -v node >/dev/null 2>&1; then
       ["terra", "terra_bot_web.wasm"],
       ["lantern", "lantern_hollow_web.wasm"],
     ];
-    const benchTxt = fs.readFileSync("docs/BENCHMARKS.md", "utf8");
+    const benchLines = fs.readFileSync("docs/BENCHMARKS.md", "utf8").split(/\r?\n/);
     for (const [k, fname] of wasmFileMap) {
       const v = wasmSz[k];
       if (!Number.isInteger(v) || v <= 0) {
         console.error(`::error::site/src/data/wasm-sizes.json missing or invalid positive integer for ${k}: ${v}`);
         process.exit(1);
       }
-      const expected = fmt(v) + " B";
-      if (!benchTxt.includes(expected)) {
-        console.error(`::error::docs/BENCHMARKS.md out of sync with wasm-sizes.json for ${fname} (expected ${expected})`);
+      const expected = `| \`${fname}\` | \`${fmt(v)} B\``;
+      if (!benchLines.some((l) => l.startsWith(expected))) {
+        console.error(`::error::docs/BENCHMARKS.md row out of sync with wasm-sizes.json for ${fname} (expected prefix ${expected})`);
         process.exit(1);
       }
     }
@@ -186,7 +187,7 @@ done
 echo "ok: all 5 native backend headers declare every *_ffi.blood symbol"
 
 if command -v node >/dev/null 2>&1; then
-  node site/scripts/gen-api-docs.mjs --check --require-type-docs
+  node site/scripts/gen-api-docs.mjs --check --require-all-docs
 elif [ -n "${CI:-}" ]; then
   echo "::error::node is required in CI to verify API docs and web-host-sizes.json" >&2
   exit 1
