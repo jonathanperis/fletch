@@ -172,6 +172,7 @@ static int32_t map_mac_keycode(unsigned short keycode) {
     MTLClearColor clearColor;
 #if !TARGET_OS_IPHONE
     NSEventModifierFlags prevMods;
+    uint8_t heldKeys[82];
 #endif
 
     FletchIosEvent events[FLETCH_IOS_EV_CAP];
@@ -308,11 +309,36 @@ static size_t fletch_ios_utf8_trunc_len(const char *s, size_t totalLen, size_t m
         [NSCursor unhide];
         cursorHidden = NO;
     }
-    // Match fletch_mac.m: emit KEY_UP for held modifier flags on focus loss.
-    if ((prevMods & NSEventModifierFlagShift) != 0) [self pushEventKind:FLETCH_IOS_EV_KEY_UP code:46u a:0.0f b:0.0f];
-    if ((prevMods & NSEventModifierFlagControl) != 0) [self pushEventKind:FLETCH_IOS_EV_KEY_UP code:48u a:0.0f b:0.0f];
-    if ((prevMods & NSEventModifierFlagOption) != 0) [self pushEventKind:FLETCH_IOS_EV_KEY_UP code:50u a:0.0f b:0.0f];
-    if ((prevMods & NSEventModifierFlagCommand) != 0) [self pushEventKind:FLETCH_IOS_EV_KEY_UP code:52u a:0.0f b:0.0f];
+    // Match fletch_mac.m: emit KEY_UP for held keys and modifier flags on focus loss.
+    for (uint32_t i = 0u; i < 82u; i++) {
+        if (heldKeys[i] != 0u) {
+            [self pushEventKind:FLETCH_IOS_EV_KEY_UP code:i a:0.0f b:0.0f];
+            heldKeys[i] = 0u;
+        }
+    }
+    static const struct { NSEventModifierFlags mask; uint32_t key; } kModMap[8] = {
+        { NX_DEVICELSHIFTKEYMASK, 46u },
+        { NX_DEVICERSHIFTKEYMASK, 47u },
+        { NX_DEVICELCTLKEYMASK,   48u },
+        { NX_DEVICERCTLKEYMASK,   49u },
+        { NX_DEVICELALTKEYMASK,   50u },
+        { NX_DEVICERALTKEYMASK,   51u },
+        { NX_DEVICELCMDKEYMASK,   52u },
+        { NX_DEVICERCMDKEYMASK,   53u },
+    };
+    BOOL emittedDev = NO;
+    for (int i = 0; i < 8; i++) {
+        if ((prevMods & kModMap[i].mask) != 0) {
+            [self pushEventKind:FLETCH_IOS_EV_KEY_UP code:kModMap[i].key a:0.0f b:0.0f];
+            emittedDev = YES;
+        }
+    }
+    if (!emittedDev) {
+        if ((prevMods & NSEventModifierFlagShift) != 0) [self pushEventKind:FLETCH_IOS_EV_KEY_UP code:46u a:0.0f b:0.0f];
+        if ((prevMods & NSEventModifierFlagControl) != 0) [self pushEventKind:FLETCH_IOS_EV_KEY_UP code:48u a:0.0f b:0.0f];
+        if ((prevMods & NSEventModifierFlagOption) != 0) [self pushEventKind:FLETCH_IOS_EV_KEY_UP code:50u a:0.0f b:0.0f];
+        if ((prevMods & NSEventModifierFlagCommand) != 0) [self pushEventKind:FLETCH_IOS_EV_KEY_UP code:52u a:0.0f b:0.0f];
+    }
     prevMods = 0;
 }
 #endif
@@ -534,6 +560,9 @@ static size_t fletch_ios_utf8_trunc_len(const char *s, size_t totalLen, size_t m
     }
     int32_t key = map_mac_keycode(event.keyCode);
     if (key >= 0) {
+        if (key < 82) {
+            c->heldKeys[key] = 1u;
+        }
         if (event.isARepeat) {
             [c pushEventKind:FLETCH_IOS_EV_KEY_REPEAT code:(uint32_t)key a:0.0f b:0.0f];
         } else {
@@ -558,6 +587,9 @@ static size_t fletch_ios_utf8_trunc_len(const char *s, size_t totalLen, size_t m
     }
     int32_t key = map_mac_keycode(event.keyCode);
     if (key >= 0) {
+        if (key < 82) {
+            c->heldKeys[key] = 0u;
+        }
         [c pushEventKind:FLETCH_IOS_EV_KEY_UP code:(uint32_t)key a:0.0f b:0.0f];
     }
 }
@@ -1104,6 +1136,7 @@ void fletch_ios_set_size(uint64_t handle, uint32_t w, uint32_t h) {
                 CGFloat s = ctx->window.backingScaleFactor;
                 if (s <= 0.0) s = 1.0;
                 ctx->scale = (float)s;
+                ctx->metalLayer.contentsScale = s;
                 ctx->metalLayer.drawableSize = CGSizeMake(floor((CGFloat)w * s + 0.5), floor((CGFloat)h * s + 0.5));
             }
         }
