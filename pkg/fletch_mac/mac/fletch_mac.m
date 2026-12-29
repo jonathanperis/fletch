@@ -1566,7 +1566,7 @@ static AudioObjectPropertyAddress fletch_mac_default_out_prop(void) {
 
 uint64_t fletch_mac_audio_create(uint32_t sample_rate, int32_t headless_null) {
     uint32_t sr = (sample_rate == 0u) ? 48000u : sample_rate;
-    FletchAudioCtx *ac = calloc(1u, sizeof(FletchAudioCtx));
+    FletchAudioCtx *ac = (FletchAudioCtx *)fletch_aligned64_calloc(sizeof(FletchAudioCtx));
     if (ac == NULL) {
         return 0u;
     }
@@ -1579,7 +1579,7 @@ uint64_t fletch_mac_audio_create(uint32_t sample_rate, int32_t headless_null) {
     ac->target_fill = (usable_cap < 1024u) ? (usable_cap / 2u) : 512u;
     if (ac->target_fill < 128u) ac->target_fill = usable_cap;
     if (!fletch_spsc_init(&ac->spsc, usable_cap)) {
-        free(ac);
+        fletch_aligned64_free(ac);
         return 0u;
     }
     if (!headless_null) {
@@ -1656,7 +1656,7 @@ void fletch_mac_audio_destroy(uint64_t handle) {
         ac->route_queue = NULL;
     }
     fletch_spsc_destroy(&ac->spsc);
-    free(ac);
+    fletch_aligned64_free(ac);
 }
 
 int32_t fletch_mac_audio_is_live(uint64_t handle) {
