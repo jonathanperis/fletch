@@ -4702,3 +4702,77 @@ test "B17 physics3d polish: large-coord GJK witness and single-island job_count 
     assert wa.state_checksum() == wb.state_checksum()
 }
 
+test "B17P1 physics3d: bullet CCD nudge sign, tiny sphere trimesh, long-range cast, snapshot invariants, and crease offset" {
+    // 1) Body-vs-body bullet CCD stops bullet on the near side of a thin wall (normal points out of wall toward bullet).
+    let w = PhysicsWorld3D.new(math.Vec3.ZERO, 8u64, 16u64)
+    w.use_tgs_solver = true
+    let _wall = w.spawn(Body3DDef.static_box(math.Vec3.new(2.0f32, 0.0f32, 0.0f32), math.Vec3.new(0.05f32, 2.0f32, 2.0f32)))
+    let bdef = Body3DDef.sphere(math.Vec3.new(0.0f32, 0.0f32, 0.0f32), 0.1f32, 1.0f32)
+    bdef.is_bullet = true
+    bdef.vel = math.Vec3.new(300.0f32, 0.0f32, 0.0f32)
+    let bid = w.spawn(bdef)
+    let _ = w.step(1.0f32 / 60.0f32, 4u32)
+    let .Some(b_after) = w.body(bid) else { assert false; return }
+    assert b_after.pos.x < 1.95f32 && b_after.pos.x > 0.5f32
+
+    // 2) Tiny sphere (radius 0.0005) vs trimesh must not inflate to 0.35.
+    let cw = CollisionWorld3D.new(16u64)
+    let tri_pos: [math.Vec3] = [
+        math.Vec3.new(-2.0f32, 0.0f32, -2.0f32),
+        math.Vec3.new(-2.0f32, 0.0f32, 2.0f32),
+        math.Vec3.new(2.0f32, 0.0f32, 2.0f32),
+        math.Vec3.new(2.0f32, 0.0f32, -2.0f32),
+    ]
+    let tri_idx: [u32] = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    let tm_bvh = fletch_3d.Bvh3D.build_triangles(tri_pos, tri_idx)
+    let tm_id = cw.register_trimesh(tm_bvh)
+    let _tm_col = cw.spawn(Collider3DDef {
+        shape: .TriMesh { mesh: tm_id },
+        pos: math.Vec3.ZERO,
+        rot: math.Quat.IDENTITY,
+        motion: .Static,
+        filter: fletch_core.CollisionFilter.world_solid(),
+        surface: fletch_core.SurfacePropId.DEFAULT,
+        owner_body: Body3DId.NONE,
+        owner_node: fletch_core.NodeId.NONE,
+        user_tag: 0u64,
+    })
+    cw.sync_broadphase()
+    let ov_buf: [Collider3DId; 4] = [Collider3DId.NONE; 4]
+    let ov_far = cw.overlap_shape_into(.Sphere { radius: 0.0005f32 }, math.Vec3.new(0.0f32, 0.05f32, 0.0f32), math.Quat.IDENTITY, QueryFilter3D.default(), mut ov_buf)
+    let ov_hit = cw.overlap_shape_into(.Sphere { radius: 0.0005f32 }, math.Vec3.new(0.0f32, 0.0003f32, 0.0f32), math.Quat.IDENTITY, QueryFilter3D.default(), mut ov_buf)
+    assert ov_far == 0u64 && ov_hit > 0u64
+
+    // 3) Long-range GJK cast past a small sphere with lateral clearance returns miss (no travel-scaled dup_eps false hit).
+    let pa = make_prim_sphere_f64(dv(0.0, 0.015, 0.0), 0.001)
+    let pb = make_prim_sphere_f64(dv(1000.0, 0.0, 0.0), 0.01)
+    let empty_v: [math.Vec3; 0] = []
+    assert gjk_cast_prims_f64(pa, empty_v, dv(1500.0, 0.0, 0.0), pb, empty_v, 0.0, 1.0) is .None
+
+    // 4) Snapshot restore enforces free_list completeness, joint invariants, and zero mutation on reject.
+    let ws = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 8u64, 8u64)
+    let s0 = ws.spawn(Body3DDef.box_dyn(math.Vec3.new(0.0f32, 1.0f32, 0.0f32), math.Vec3.splat(0.5f32), 1.0f32))
+    let s1 = ws.spawn(Body3DDef.box_dyn(math.Vec3.new(2.0f32, 1.0f32, 0.0f32), math.Vec3.splat(0.5f32), 1.0f32))
+    assert ws.despawn(s0)
+    let before_ck = ws.state_checksum()
+    let good = ws.capture_snapshot()
+    assert PhysicsSnapshot3D.from_bytes(good.to_bytes()) is .Some(_)
+    let bad_fl = ws.capture_snapshot()
+    bad_fl.free_list.push(s1.id)
+    assert !ws.restore_snapshot(bad_fl) && ws.state_checksum() == before_ck
+    let bad_fl_dup = ws.capture_snapshot()
+    bad_fl_dup.free_list.push(s0.id)
+    assert !ws.restore_snapshot(bad_fl_dup) && ws.state_checksum() == before_ck
+    let bad_b = ws.capture_snapshot()
+    bad_b.bodies[s1.id.to_u64()].inv_mass = 1e9f32
+    assert !ws.restore_snapshot(bad_b) && ws.state_checksum() == before_ck
+
+    // 5) Two-plane crease conflict preserves positive depenetration offsets on both walls while sliding along crease.
+    let planes: [MoverPlane3D; 2] = [
+        MoverPlane3D { normal: math.Vec3.X, offset: 0.25f32, collider: Collider3DId.NONE, surface: fletch_core.SurfacePropId.DEFAULT },
+        MoverPlane3D { normal: math.Vec3.Y, offset: 0.15f32, collider: Collider3DId.NONE, surface: fletch_core.SurfacePropId.DEFAULT },
+    ]
+    let res = solve_mover_planes(math.Vec3.new(-1.0f32, -1.0f32, 0.7f32), planes, 2u64)
+    assert res.x >= 0.249f32 && res.y >= 0.149f32 && std.f32.abs(res.z - 0.7f32) < 1e-4f32
+}
+
