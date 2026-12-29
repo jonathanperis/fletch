@@ -3060,3 +3060,74 @@ test "beta16 PlatformFromHandle preserves queues and dirty clipboard bridge acro
         assert !PlatformControl.is_clipboard_dirty()
     }
 }
+
+test "B17 Web dirty-gated export_skins_3d reuse bit and per-aux 2D sampler flags" {
+    let qm = fletch_3d.gen_mesh_cube(1.0f32, 1.0f32, 1.0f32, fletch_core.GOLD)
+    let vc = qm.vertices.len()
+    let skin = fletch_3d.SkinWeights {
+        joints: Vec.filled(vc, [0u16, 1u16, 0u16, 0u16]),
+        weights: Vec.filled(vc, [0.5f32, 0.5f32, 0.0f32, 0.0f32]),
+    }
+    let mats: Vec<math.Mat4> = [math.Mat4.IDENTITY, math.Mat4.from_translation(math.Vec3.new(2.0f32, 0.0f32, 0.0f32))]
+    let aux_src = "fn shade(uv: vec2f, px: vec2f) -> vec4f {\n  let k = px.x * 0.0;\n  return vec4f(sample_aux(0, uv).r + k, sample_aux(1, uv).g, 0.0, 1.0);\n}\n"
+    provide { GpuPassCanvas(64u32, 64u32) } {
+        FrameControl.enable_gpu_meshes()
+        let gm = fletch_3d.load_mesh_gpu_skinned(qm, skin)
+        let cam = fletch_3d.Camera3D { position: math.Vec3.new(0.0f32, 1.0f32, 5.0f32), target: math.Vec3.ZERO, up: math.Vec3.Y, fovy: 45.0f32, projection: .Perspective, z_near: 0.1f32, z_far: 20.0f32 }
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.draw_mesh_gpu_skinned(gm, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE, mats)
+        fletch_3d.end_mode_3d()
+
+        let md: [u32; 8] = [0u32; 8]
+        let sj: Vec<u8> = Vec.filled(vc * 4u64, 0u8)
+        let sw: Vec<f32> = Vec.filled(vc * 4u64, 0.0f32)
+        let sp: Vec<f32> = Vec.filled(2048u64, 0.0f32)
+        let sb: [u32; 12] = [0u32; 12]
+        let sc: [u32; 4] = [0u32; 4]
+        // Frame 1: full skin vertex export (MSB clear).
+        assert FrameControl.export_skins_3d(mut md, mut sj, mut sw, mut sp, mut sb, mut sc) == 1u32
+        let gen1 = md[3u64]
+        assert sc[0u64] == 1u32 && sc[1u64] == vc.to_u32() && (gen1 & 0x80000000u32) == 0u32 && md[2u64] == vc.to_u32()
+        // Frame 2: steady frame reuses uploaded skin (MSB set, 0 verts).
+        let empty_j: Vec<u8> = []
+        let empty_w: Vec<f32> = []
+        assert FrameControl.export_skins_3d(mut md, mut empty_j, mut empty_w, mut sp, mut sb, mut sc) == 1u32
+        assert sc[0u64] == 1u32 && sc[1u64] == 0u32 && md[1u64] == 0u32 && md[2u64] == 0u32
+        assert md[3u64] == (gen1 | 0x80000000u32)
+        // set_mesh_gpu_skin clears uploaded gen and bumps gen with MSB clear.
+        let new_j: Vec<u8> = Vec.filled(vc * 4u64, 0u8)
+        let new_w: Vec<f32> = Vec.filled(vc * 4u64, 0.25f32)
+        assert fletch_3d.set_mesh_gpu_skin(gm, new_j, new_w)
+        assert FrameControl.export_skins_3d(mut md, mut sj, mut sw, mut sp, mut sb, mut sc) == 1u32
+        let gen2 = md[3u64]
+        assert sc[1u64] == vc.to_u32() && (gen2 & 0x80000000u32) == 0u32 && gen2 > gen1
+        // update_mesh_gpu clears mesh_uploaded_gen and must force skin re-export (MSB clear).
+        FrameControl.reset_frame()
+        assert fletch_3d.update_mesh_gpu(gm, qm)
+        assert FrameControl.export_skins_3d(mut md, mut sj, mut sw, mut sp, mut sb, mut sc) == 1u32
+        assert sc[1u64] == vc.to_u32() && (md[3u64] & 0x80000000u32) == 0u32
+        // invalidate_gpu_caches forces full re-export again.
+        FrameControl.invalidate_gpu_caches()
+        assert FrameControl.export_skins_3d(mut md, mut sj, mut sw, mut sp, mut sb, mut sc) == 1u32
+        assert sc[1u64] == vc.to_u32() && (md[3u64] & 0x80000000u32) == 0u32
+
+        // Per-aux sampler flags packed into bits 24..25 of aux_tex_slots.
+        let sh = fletch_2d.load_shader_wgsl("b17_aux_sf", aux_src)?
+        let t0 = fletch_2d.load_texture_from_image(fletch_2d.gen_image_color(4u32, 4u32, fletch_core.RED))
+        let t1 = fletch_2d.load_texture_from_image(fletch_2d.gen_image_color(4u32, 4u32, fletch_core.GREEN))
+        fletch_2d.set_texture_filter(t0, .Point)
+        fletch_2d.set_texture_wrap(t0, .Clamp)
+        fletch_2d.set_texture_filter(t1, .Bilinear)
+        fletch_2d.set_texture_wrap(t1, .Repeat)
+        fletch_2d.set_shader_aux_texture(0u32, t0)
+        fletch_2d.set_shader_aux_texture(1u32, t1)
+        fletch_2d.draw_shader_texture(sh, fletch_core.TextureId.NONE, fletch_core.RectF.new(0.0f32, 0.0f32, 64.0f32, 64.0f32), 0.0f32, 0.0f32)
+        let cd: Vec<WebShader2DDesc> = Vec.filled(4u64, WebShader2DDesc { slot: 0u32, gen: 0u32, wgsl_off: 0u32, wgsl_len: 0u32, glsl_off: 0u32, glsl_len: 0u32, flags: 0u32, pad0: 0u32 })
+        let cdraw: Vec<WebShader2DDraw> = Vec.filled(4u64, WebShader2DDraw.zero())
+        let csrc: Vec<u8> = Vec.filled(65536u64, 0u8)
+        assert FrameControl.export_custom_shaders_2d(mut cd, mut cdraw, mut csrc) == 1u32
+        assert ((cdraw[0u64].aux_tex_slots[0u64] >> 24u32) & 3u32) == 0u32
+        assert ((cdraw[0u64].aux_tex_slots[1u64] >> 24u32) & 3u32) == 3u32
+        assert cdraw[0u64].aux_tex_slots[2u64] == 0u32
+    }
+}
