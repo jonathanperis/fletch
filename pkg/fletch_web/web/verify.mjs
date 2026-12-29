@@ -411,7 +411,36 @@ for (const b of [mv3, mi3, md3, mu3, mv2, mi2, md2, mtd, mtp, mhdr, msd3, md3x, 
   for (const b of [kv3, ki3, kd3, ku3, kv2, ki2, kd2, ktd, ktp, khdr, ksd3, kd3x, kinst, kd2x, krtd, kpfx, kenv, ksky, kehdr, kext3, kcdesc, kcdraw, kcsrc, kmd, kmv, kmi, kmc, kv3t, ktmd, ktmt, ktc, ksd, ksj, ksw, ksp, ksb, ksc]) e.blood_free(b.p, b.n);
 }
 
-console.log(`ok: ${wasmPath} (${bytes.length} bytes, 0 imports, fnv1a=${sum1}, peak=${peak.toFixed(3)}, gpu=${v3Count}v3/${i3Count}i3/${c3Count}c3/${v2Count}v2/${c2Count}c2, m15=${sd3C}sh/${d3xC}d3/${instC}inst/${d2xC}d2/${rtC}rt/${pfxC}pfx, gpumesh=ok, hdr_diorama=ok, m57_diorama=ok, m85=ok, showcase=ok, skin=ok, helpers=ok)`);
+// 11. Verify per-draw ext3d palette isolation (clearcoat + extra lights vs matte + empty).
+{
+  const ev3 = must(2048 * 36), ei3 = must(4096 * 4), ed3 = must(32 * 16), eu3 = must(32 * 400);
+  const ev2 = must(2048 * 20), ei2 = must(4096 * 4), ed2 = must(32 * 16), etd = must(8 * 16), etp = must(4096), ehdr = must(64);
+  const esd3 = must(16 * 32), ed3x = must(16 * 32), einst = must(16 * 80), ed2x = must(32 * 32);
+  const ertd = must(4 * 32), epfx = must(4 * 64), eenv = must(144), esky = must(192), eehdr = must(64);
+  const epal = must(8 * 944), eidx = must(16 * 4), ecnt = must(4);
+  const okPal = e.fletch_web_ext3d_palette_frame(
+    320, 240,
+    ev3.p, 2048, ei3.p, 4096, ed3.p, 32, eu3.p, 32,
+    ev2.p, 2048, ei2.p, 4096, ed2.p, 32, etd.p, 8, etp.p, 4096, ehdr.p,
+    esd3.p, 16, ed3x.p, 16, einst.p, 16, ed2x.p, 32, ertd.p, 4, epfx.p, 4,
+    eenv.p, esky.p, eehdr.p,
+    epal.p, 8, eidx.p, 16, ecnt.p, 1,
+  ) >>> 0;
+  assert.equal(okPal, 1, "fletch_web_ext3d_palette_frame failed");
+  const pcnt = new Uint32Array(e.memory.buffer, ecnt.p, 1)[0];
+  assert.ok(pcnt >= 2, `expected ext3d palette count >= 2, got ${pcnt}`);
+  const idxArr = new Uint32Array(e.memory.buffer, eidx.p, 2);
+  assert.equal(idxArr[0], 0);
+  assert.equal(idxArr[1], 1);
+  const pal0 = new Float32Array(e.memory.buffer, epal.p, 236);
+  const pal1 = new Float32Array(e.memory.buffer, epal.p + 944, 236);
+  assert.ok(pal0[1] > 0.5 && pal0[40] > 0.5, `expected clearcoat+extra_lights in slot 0, got cc=${pal0[1]} ex=${pal0[40]}`);
+  assert.equal(pal1[1], 0.0, `expected zero clearcoat bleed in slot 1, got ${pal1[1]}`);
+  assert.equal(pal1[40], 0.0, `expected zero extra_lights bleed in slot 1, got ${pal1[40]}`);
+  for (const b of [ev3, ei3, ed3, eu3, ev2, ei2, ed2, etd, etp, ehdr, esd3, ed3x, einst, ed2x, ertd, epfx, eenv, esky, eehdr, epal, eidx, ecnt]) e.blood_free(b.p, b.n);
+}
+
+console.log(`ok: ${wasmPath} (${bytes.length} bytes, 0 imports, fnv1a=${sum1}, peak=${peak.toFixed(3)}, gpu=${v3Count}v3/${i3Count}i3/${c3Count}c3/${v2Count}v2/${c2Count}c2, m15=${sd3C}sh/${d3xC}d3/${instC}inst/${d2xC}d2/${rtC}rt/${pfxC}pfx, gpumesh=ok, hdr_diorama=ok, m57_diorama=ok, m85=ok, showcase=ok, skin=ok, ext3d_palette=ok, helpers=ok)`);
 
 if (nebulaPath) {
   const nb = fs.readFileSync(nebulaPath);
@@ -704,7 +733,11 @@ if (terraPath) {
     assert.ok(t2extF[0] > 0.5, `expected terra v2 GGX PBR active (pbr_ext[0]=${t2extF[0]})`);
     assert.equal(runTerraV2(1), 1, "terra_web_frame_v2 inspector failed");
     assert.equal(runTerraV2(2), 1, "terra_web_frame_v2 shockwave failed");
-    terraV2Tag = `, v2=${v2RtC}rt/${v2PfxC}pfx`;
+    new Uint32Array(te.memory.buffer, inp.p, 8)[0] = 0x80000000 >>> 0;
+    assert.equal(runTerraV2(0), 1, "terra_web_frame_v2 warm failed");
+    const v2WarmHdr = new Uint32Array(te.memory.buffer, thdr.p, 16);
+    assert.equal(v2WarmHdr[8], 0, `expected 0 warmTexBytes on terra_bot_web v2 warm frame, got ${v2WarmHdr[8]}`);
+    terraV2Tag = `, v2=${v2RtC}rt/${v2PfxC}pfx, warmTexBytes=0`;
     for (const b of [v2v3, v2i3, v2d3, v2u3, v2v2, v2i2, v2d2, v2td, v2tp, v2sd3, v2d3x, v2inst, v2d2x, v2rt, v2pfx, v2ext3d]) te.blood_free(b.p, b.n);
   }
   for (const b of [st, inp, tv3, ti3, td3, tu3, tv2, ti2, td2, ttd, ttp, thdr, tsd3, td3x, tinstb, td2x, trtd, tpfx, tenv, tsky, tehdr, apcm]) te.blood_free(b.p, b.n);
@@ -864,6 +897,15 @@ if (lanternPath) {
   assert.ok(hdrWarm[7] >= 1, `expected cached SDF tex descriptor on warm lantern frame, got ${hdrWarm[7]}`);
   const td0 = new Uint32Array(le.memory.buffer, ltd.p, 4);
   assert.equal((td0[0] >>> 30) & 1, 1, "expected bit-30 reuse flag on warm lantern SDF atlas");
+  const ehWarm = new Uint32Array(le.memory.buffer, lehdr.p, 16);
+  const c2dDescWarm = ehWarm[14] & 0xFFFF;
+  assert.ok(c2dDescWarm >= 3, `expected >= 3 c2d descs on warm lantern frame, got ${c2dDescWarm}`);
+  const c2dDU = new Uint32Array(le.memory.buffer, lc2desc.p, c2dDescWarm * 8);
+  let warmSrcTotal = 0;
+  for (let di = 0; di < c2dDescWarm; di++) {
+    warmSrcTotal += c2dDU[di * 8 + 3] + c2dDU[di * 8 + 5];
+  }
+  assert.equal(warmSrcTotal, 0, `expected 0 warm WGSL/GLSL bytes on lantern_hollow_web, got ${warmSrcTotal}`);
 
   // Interactive input: move right + trigger pulse + swing and confirm player position moves.
   const pxBefore = new Float32Array(le.memory.buffer, st.p, 2)[0];
@@ -891,7 +933,7 @@ if (lanternPath) {
   assert.ok(lpeak > 0.01, `lantern audio peak too low: ${lpeak}`);
   assert.ok(lmaxDelta < 0.12, `lantern audio discontinuity too large: ${lmaxDelta}`);
   for (const b of [st, inp, lv3, li3, ld3, lu3, lv2, li2, ld2, ltd, ltp, lhdr, lsd3, ld3x, linstb, ld2x, lrtd, lpfx, lenv, lsky, lehdr, lc2desc, lc2draw, lc2src, lpcm]) le.blood_free(b.p, b.n);
-  console.log(`ok: ${lanternPath} (${lb.length} bytes, 0 imports, st=${stBytes}B, c2d=${c2dDescCold}/${c2dDrawCold}, rtd=${ehCold[4]}, pfx=${ehCold[5]}, warmTexBytes=0, audio_peak=${lpeak.toFixed(3)}, maxDelta=${lmaxDelta.toFixed(4)})`);
+  console.log(`ok: ${lanternPath} (${lb.length} bytes, 0 imports, st=${stBytes}B, c2d=${c2dDescCold}/${c2dDrawCold}, rtd=${ehCold[4]}, pfx=${ehCold[5]}, warmTexBytes=0, warmC2dSrcBytes=0, audio_peak=${lpeak.toFixed(3)}, maxDelta=${lmaxDelta.toFixed(4)})`);
 }
 
 // M72 host helper, touch, 4-gamepad, keyboard/modifier, and rumble checks.

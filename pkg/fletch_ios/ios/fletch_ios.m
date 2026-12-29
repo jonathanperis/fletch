@@ -308,6 +308,12 @@ static size_t fletch_ios_utf8_trunc_len(const char *s, size_t totalLen, size_t m
         [NSCursor unhide];
         cursorHidden = NO;
     }
+    // Match fletch_mac.m: emit KEY_UP for held modifier flags on focus loss.
+    if ((prevMods & NSEventModifierFlagShift) != 0) [self pushEventKind:FLETCH_IOS_EV_KEY_UP code:46u a:0.0f b:0.0f];
+    if ((prevMods & NSEventModifierFlagControl) != 0) [self pushEventKind:FLETCH_IOS_EV_KEY_UP code:48u a:0.0f b:0.0f];
+    if ((prevMods & NSEventModifierFlagOption) != 0) [self pushEventKind:FLETCH_IOS_EV_KEY_UP code:50u a:0.0f b:0.0f];
+    if ((prevMods & NSEventModifierFlagCommand) != 0) [self pushEventKind:FLETCH_IOS_EV_KEY_UP code:52u a:0.0f b:0.0f];
+    prevMods = 0;
 }
 #endif
 

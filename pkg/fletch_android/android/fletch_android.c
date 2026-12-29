@@ -24,16 +24,28 @@
 #include <android/input.h>
 FLETCH_ANDROID_DEP_LIB("android");
 #endif
+#ifndef FLETCH_HAVE_VULKAN
 #if __has_include(<vulkan/vulkan.h>)
 #define FLETCH_HAVE_VULKAN 1
+#else
+#define FLETCH_HAVE_VULKAN 0
+#endif
+#endif
+#if FLETCH_HAVE_VULKAN
 #if defined(FLETCH_HAVE_ANDROID_NDK) && FLETCH_HAVE_ANDROID_NDK
 #define VK_USE_PLATFORM_ANDROID_KHR 1
 #endif
 #include <vulkan/vulkan.h>
 FLETCH_ANDROID_DEP_LIB("vulkan");
 #endif
+#ifndef FLETCH_HAVE_SHADERC
 #if __has_include(<shaderc/shaderc.h>)
 #define FLETCH_HAVE_SHADERC 1
+#else
+#define FLETCH_HAVE_SHADERC 0
+#endif
+#endif
+#if FLETCH_HAVE_SHADERC
 #include <shaderc/shaderc.h>
 FLETCH_ANDROID_DEP_LIB("shaderc");
 #endif
@@ -349,8 +361,9 @@ static void try_init_vulkan(FletchAndroidWindow *win) {
         return;
     }
     win->vk_instance = inst;
-    if (want_surf) {
-    }
+    // Host-embedded contract: Android apps supply an ANativeWindow via the host bridge
+    // (windowed swapchain surfaces are attached by the host NDK layer when want_surf is set).
+    (void)want_surf;
     uint32_t dev_count = 0u;
     VkPhysicalDevice best_phys = VK_NULL_HANDLE;
     uint32_t best_qfam = 0u;

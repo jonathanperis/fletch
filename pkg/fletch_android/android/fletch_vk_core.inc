@@ -6372,6 +6372,8 @@ uint64_t FLETCH_VK_FN(rt_create_ex)(uint64_t handle, uint32_t w, uint32_t h, uin
         tslot = (uint32_t)win->vk_tex_len++;
         win->vk_tex[tslot].gen = 1u;
     }
+    // LDR render targets default to Point sampling for pixel-art crispness;
+    // scaled/offset FXAA passes override sampling via has_dst bit 1 (force_bilinear).
     FletchVkTexSlot *ts = &win->vk_tex[tslot];
     ts->width = w; ts->height = h; ts->mip_levels = 1u; ts->filter = use_hdr ? 1u : 0u; ts->wrap = 0u; ts->aniso = 0u; ts->is_srgb = 0u; ts->is_compressed = 0u; ts->rt_owned = 1u; ts->is_depth = 0u; ts->layout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (!vk_create_image_suballoc(win, w, h, 1u, VK_SAMPLE_COUNT_1_BIT, color_fmt,
@@ -7942,23 +7944,6 @@ uint64_t FLETCH_VK_FN(shader3d_create)(
                 vkDestroyShaderModule(win->vk_dev, m_vsi, NULL);
                 if (m_vsi_skin != VK_NULL_HANDLE) vkDestroyShaderModule(win->vk_dev, m_vsi_skin, NULL);
                 vkDestroyShaderModule(win->vk_dev, m_fs, NULL);
-                for (int b = 0; b < 4; b++) {
-                    if (ns.pipes[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes[b], NULL);
-                    if (ns.pipes_inst[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_inst[b], NULL);
-                    if (ns.pipes_skin_inst[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_skin_inst[b], NULL);
-                    if (ns.pipes_msaa[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_msaa[b], NULL);
-                    if (ns.pipes_inst_msaa[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_inst_msaa[b], NULL);
-                    if (ns.pipes_skin_inst_msaa[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_skin_inst_msaa[b], NULL);
-                    if (ns.pipes_hdr[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_hdr[b], NULL);
-                    if (ns.pipes_inst_hdr[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_inst_hdr[b], NULL);
-                    if (ns.pipes_skin_inst_hdr[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_skin_inst_hdr[b], NULL);
-                    if (ns.pipes_msaa_hdr[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_msaa_hdr[b], NULL);
-                    if (ns.pipes_inst_msaa_hdr[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_inst_msaa_hdr[b], NULL);
-                    if (ns.pipes_skin_inst_msaa_hdr[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_skin_inst_msaa_hdr[b], NULL);
-                }
-                if (ns.pipe_shadow != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipe_shadow, NULL);
-                if (ns.pipe_shadow_inst != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipe_shadow_inst, NULL);
-                if (ns.pipe_shadow_skin_inst != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipe_shadow_skin_inst, NULL);
                 return 0u;
             }
             win->vk_shaders_3d = next;
@@ -8139,7 +8124,7 @@ int32_t FLETCH_VK_FN(draw_skybox_3d)(
 #if FLETCH_HAVE_VK_RENDER
     if (handle == 0u || sky_u == NULL || env == NULL) return 0;
     FLETCH_VK_WIN *win = (FLETCH_VK_WIN *)(uintptr_t)handle;
-    if (!win->vk_ready) return 0;
+    if (!win->vk_ready || win->vk_shadow_active) return 0;
     VkImage img = VK_NULL_HANDLE;
     VkImageLayout *layout = NULL;
     VkFramebuffer fb = VK_NULL_HANDLE;
@@ -8993,14 +8978,16 @@ int32_t FLETCH_VK_FN(shader_draw_tex_depth)(
     if (!win->vk_ready || slot >= win->vk_sh_len) return 0;
     FletchVkShaderSlot *ss = &win->vk_shaders[slot];
     if (!ss->alive || ss->gen != gen) return 0;
+    int use_dst = (has_dst & 1) != 0;
+    int force_bilinear = (has_dst & 2) != 0;
     if (ss->is_quad && depth_gen == 0u) {
         float fw = 0.0f, fh = 0.0f;
         memcpy(&fw, frame_bytes, sizeof(float));
         memcpy(&fh, frame_bytes + 4u, sizeof(float));
-        float qx = has_dst ? dst_x : 0.0f;
-        float qy = has_dst ? dst_y : 0.0f;
-        float qw = has_dst ? dst_w : fw;
-        float qh = has_dst ? dst_h : fh;
+        float qx = use_dst ? dst_x : 0.0f;
+        float qy = use_dst ? dst_y : 0.0f;
+        float qw = use_dst ? dst_w : fw;
+        float qh = use_dst ? dst_h : fh;
         if (!isfinite(qx) || !isfinite(qy) || !isfinite(qw) || !isfinite(qh) || qw <= 0.0f || qh <= 0.0f) return 1;
         float single_quad[16] = {
             qx, qy, qw, qh,
@@ -9034,7 +9021,7 @@ int32_t FLETCH_VK_FN(shader_draw_tex_depth)(
         if (sx1 < x1) x1 = sx1;
         if (sy1 < y1) y1 = sy1;
     }
-    if (has_dst) {
+    if (use_dst) {
         if (!isfinite(dst_x) || !isfinite(dst_y) || !isfinite(dst_w) || !isfinite(dst_h) || dst_w <= 0.0f || dst_h <= 0.0f) return 1;
         double clx = fmax(-1000000.0, fmin(1000000.0, (double)dst_x)) * scx;
         double cly = fmax(-1000000.0, fmin(1000000.0, (double)dst_y)) * scy;
@@ -9059,7 +9046,7 @@ int32_t FLETCH_VK_FN(shader_draw_tex_depth)(
         FletchVkTexSlot *cand = &win->vk_tex[tex_slot];
         if (cand->alive && cand->gen == tex_gen && cand->view != VK_NULL_HANDLE && cand->image != img && !vk_is_active_rt_tex(win, tex_slot, tex_gen)) {
             src_view = cand->view;
-            src_samp = vk_tex_sampler(win, cand);
+            src_samp = force_bilinear ? win->vk_samplers[10] : vk_tex_sampler(win, cand);
             ts_slot = cand;
         }
     }
