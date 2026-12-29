@@ -496,6 +496,10 @@ pub fn Camera2D.default() -> Camera2D {
 
 /// Projects world-space coordinates to screen space.
 pub fn Camera2D.world_to_screen(cam: Camera2D, pos: math.Vec2) -> math.Vec2 {
+    if !pos.x.is_finite() || !pos.y.is_finite() || !cam.target.x.is_finite() || !cam.target.y.is_finite() ||
+       !cam.offset.x.is_finite() || !cam.offset.y.is_finite() || !cam.zoom.is_finite() || !cam.rotation.is_finite() {
+        return if cam.offset.x.is_finite() && cam.offset.y.is_finite() { cam.offset } else { math.Vec2.ZERO }
+    }
     let d = pos.sub(cam.target).scale(cam.zoom)
     if cam.rotation == 0.0f32 {
         return math.Vec2.new(d.x + cam.offset.x, d.y + cam.offset.y)
@@ -508,7 +512,11 @@ pub fn Camera2D.world_to_screen(cam: Camera2D, pos: math.Vec2) -> math.Vec2 {
 
 /// Converts screen-space coordinates to world space.
 pub fn Camera2D.screen_to_world(cam: Camera2D, pos: math.Vec2) -> math.Vec2 {
-    if cam.zoom == 0.0f32 { return cam.target }
+    if !pos.x.is_finite() || !pos.y.is_finite() || !cam.target.x.is_finite() || !cam.target.y.is_finite() ||
+       !cam.offset.x.is_finite() || !cam.offset.y.is_finite() || !cam.zoom.is_finite() || !cam.rotation.is_finite() ||
+       std.f32.abs(cam.zoom) < 1e-6f32 {
+        return if cam.target.x.is_finite() && cam.target.y.is_finite() { cam.target } else { math.Vec2.ZERO }
+    }
     let d = pos.sub(cam.offset)
     let sc = std.f32.sin_cos(cam.rotation * DEG_TO_RAD)
     let s = sc.0
@@ -516,11 +524,19 @@ pub fn Camera2D.screen_to_world(cam: Camera2D, pos: math.Vec2) -> math.Vec2 {
     let rx = d.x * c + d.y * s
     let ry = -d.x * s + d.y * c
     let inv = 1.0f32 / cam.zoom
-    math.Vec2.new(rx * inv + cam.target.x, ry * inv + cam.target.y)
+    let wx = rx * inv + cam.target.x
+    let wy = ry * inv + cam.target.y
+    if wx.is_finite() && wy.is_finite() { math.Vec2.new(wx, wy) } else { cam.target }
 }
 
 /// Returns the 2D view transform matrix for this camera.
 pub fn Camera2D.matrix(cam: Camera2D) -> math.Mat4 {
+    if !cam.target.x.is_finite() || !cam.target.y.is_finite() ||
+       !cam.offset.x.is_finite() || !cam.offset.y.is_finite() ||
+       !cam.zoom.is_finite() || std.f32.abs(cam.zoom) < 1e-6f32 ||
+       !cam.rotation.is_finite() {
+        return math.Mat4.IDENTITY
+    }
     let t_origin = math.Mat4.from_translation(math.Vec3.new(-cam.target.x, -cam.target.y, 0.0f32))
     let scale = math.Mat4.from_scale(math.Vec3.new(cam.zoom, cam.zoom, 1.0f32))
     let rot = math.Mat4.from_rotation_z(cam.rotation * DEG_TO_RAD)
@@ -918,9 +934,9 @@ pub fn InputState.modifiers(s: InputState) -> KeyModifiers {
     }
 }
 
-/// Returns `true` if shortcut pressed for this `InputState`.
+/// Returns `true` if `k` is pressed or repeating with the primary shortcut modifier (`Ctrl` without `Alt`, or `Super`).
 pub fn InputState.is_shortcut_pressed(s: InputState, k: Key) -> bool {
-    ((s.is_ctrl_down() && !s.is_alt_down()) || s.is_super_down()) && s.is_key_pressed(k)
+    ((s.is_ctrl_down() && !s.is_alt_down()) || s.is_super_down()) && (s.is_key_pressed(k) || s.is_key_pressed_repeat(k))
 }
 
 /// Pops and returns the next char item.
@@ -1242,7 +1258,7 @@ pub fn InputState.get_gamepad_axis_movement(s: InputState, pad: u32, axis: Gamep
     if idx >= s.gamepads.len() || !s.gamepads[idx].connected { return 0.0f32 }
     let raw = s.gamepads[idx].axes[axis.to_index()]
     if !std.f32.is_finite(raw) { return 0.0f32 }
-    let dz = if std.f32.is_finite(s.gamepad_deadzone) { std.f32.clamp(s.gamepad_deadzone, 0.0f32, 0.99f32) } else { 0.1f32 }
+    let dz = if std.f32.is_finite(s.gamepad_deadzone) { std.f32.clamp(s.gamepad_deadzone, 0.0f32, 0.9f32) } else { 0.1f32 }
     let mag = std.f32.abs(raw)
     if mag <= dz { return 0.0f32 }
     let scaled = std.f32.clamp((mag - dz) / std.f32.max(1.0f32 - dz, 0.001f32), 0.0f32, 1.0f32)
@@ -1410,7 +1426,7 @@ pub fn is_gamepad_button_released(pad: u32, btn: GamepadButton) -> bool needs { 
 pub fn is_gamepad_button_up(pad: u32, btn: GamepadButton) -> bool needs { Input } { Input.is_gamepad_button_up(pad, btn) }
 /// Returns the deadzone-adjusted axis reading for `axis` on gamepad slot `pad`.
 pub fn get_gamepad_axis_movement(pad: u32, axis: GamepadAxis) -> f32 needs { Input } { Input.get_gamepad_axis_movement(pad, axis) }
-/// Configures the global radial analog stick deadzone (`0.0..1.0`).
+/// Configures the global axial per-axis analog stick deadzone (`0.0..0.9`, clamped).
 pub fn set_gamepad_deadzone(deadzone: f32) needs { Input } { Input.set_gamepad_deadzone(deadzone) }
 /// Triggers dual-motor rumble (`0.0..1.0`) for `duration_sec`; returns `false` if unsupported.
 pub fn set_gamepad_vibration(pad: u32, left_motor: f32, right_motor: f32, duration_sec: f32) -> bool needs { Input } { Input.set_gamepad_vibration(pad, left_motor, right_motor, duration_sec) }
@@ -1447,7 +1463,7 @@ pub fn get_key_modifiers() -> KeyModifiers needs { Input } {
 }
 /// Returns `true` when key `k` is pressed or repeating with the platform primary shortcut modifier (`Ctrl` without `Alt`, or `Cmd`/`Super`).
 pub fn is_shortcut_pressed(k: Key) -> bool needs { Input } {
-    ((is_ctrl_down() && !is_alt_down()) || is_super_down()) && is_key_pressed(k)
+    ((is_ctrl_down() && !is_alt_down()) || is_super_down()) && (is_key_pressed(k) || is_key_pressed_repeat(k))
 }
 
 /// Cross-platform window lifecycle and cursor control service implemented by all native window/app layers.

@@ -88,11 +88,11 @@ Always account for **total transfer** (`.wasm` plus shared modular JS host modul
 
 | Artifact | Raw Bytes | Gzip (`-9`, Node `zlib`) | Imports | Notes |
 |---|---:|---:|---:|---|
-| `nebula_drift_web.wasm` | `309,421 B` | `120,543 B` | **0** | Playable 3D canyon flyer |
-| `terra_bot_web.wasm` | `813,943 B` | `320,372 B` | **0** | Playable 3D sandbox |
-| `collision_arena_web.wasm` | `976,013 B` | `387,520 B` | **0** | 4-scenario 3D physics & CCD showcase |
-| `lantern_hollow_web.wasm` | `1,315,676 B` | `472,659 B` | **0** | 2D indie craft showcase: ShaderQuad2D, stencil masking, sample_screen refraction |
-| `fletch_web.wasm` | `1,643,867 B` | `570,684 B` | **0** | PBR diorama + GPU skeletal skinning demo |
+| `nebula_drift_web.wasm` | `309,649 B` | `120,595 B` | **0** | Playable 3D canyon flyer |
+| `terra_bot_web.wasm` | `814,231 B` | `320,448 B` | **0** | Playable 3D sandbox |
+| `collision_arena_web.wasm` | `976,241 B` | `387,574 B` | **0** | 4-scenario 3D physics & CCD showcase |
+| `lantern_hollow_web.wasm` | `1,315,964 B` | `472,737 B` | **0** | 2D indie craft showcase: ShaderQuad2D, stencil masking, sample_screen refraction |
+| `fletch_web.wasm` | `1,644,095 B` | `570,851 B` | **0** | PBR diorama + GPU skeletal skinning demo |
 | `bridge.mjs` *(initial WebGPU host)* | `149,394 B` | `34,354 B` | — | Core WebGPU + input + audio host |
 | `wgsl.mjs` *(initial WebGPU shaders)* | `72,901 B` | `16,198 B` | — | WGSL shader modules |
 | `audio_worklet.js` *(initial audio)* | `3,695 B` | `1,058 B` | — | `1024`-frame low-water AudioWorklet ring |

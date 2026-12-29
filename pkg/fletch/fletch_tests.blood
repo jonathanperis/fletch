@@ -1823,3 +1823,45 @@ priv fn pr3b1_decal_wrap_draw_zero_alloc(mut p: fletch_3d.DecalPool3D, t: view f
     p.draw_on_terrain(t, fletch_core.TextureId.NONE, 0.03f32)
 }
 
+test "B18P2 MSAA 2x sample cap, finite HDR resolve, and unload_shader_3d flush" {
+    let r = SoftwareRenderer.new(64u32, 64u32)
+    // Oversized 4x MSAA target (> 16M px) is rejected cleanly.
+    let bad_msaa = r.load_render_texture_msaa(4097u32, 4097u32, 4u32)
+    assert bad_msaa.is_none()
+    let bad_hdr = r.load_render_texture_hdr(4097u32, 4097u32, 4u32)
+    assert bad_hdr.is_none()
+
+    // Non-finite HDR pixel resolves cleanly to finite 0.0f32 in both hdr_pixels and sRGB pixels.
+    let src = fletch_2d.Framebuffer.new_hdr(4u32, 4u32)
+    let dst = fletch_2d.Framebuffer.new_hdr(2u32, 2u32)
+    src.hdr_pixels[0] = 0.0f32 / 0.0f32
+    src.hdr_pixels[1] = 1.0f32 / 0.0f32
+    src.hdr_pixels[2] = 0.5f32
+    src.hdr_pixels[3] = 0.0f32 / 0.0f32
+    resolve_msaa_2x_into(src, mut dst)
+    assert dst.hdr_pixels[0] == 0.0f32 && dst.hdr_pixels[1] == 0.0f32 && dst.hdr_pixels[3] == 0.0f32
+    assert dst.hdr_pixels[2].is_finite()
+
+    // unload_shader_3d flushes pending 3D draws before removing the shader handle.
+    provide { fletch.Headless.Software(32u32, 32u32) } {
+        let sh = fletch_3d.load_shader_3d_wgsl("b18_flush", "fn shade_3d(wpos: vec3f, wnrm: vec3f, uv: vec2f, vcol: vec4f) -> vec4f { return vec4f(1.0, 0.0, 0.0, 1.0) + vec4f(wpos.x * 0.0 + wnrm.y * 0.0 + uv.x * 0.0 + vcol.a * 0.0); }")?
+        let cam = fletch_3d.Camera3D {
+            position: math.Vec3.new(0.0f32, 0.0f32, 3.0f32),
+            target: math.Vec3.ZERO,
+            up: math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+            fovy: 60.0f32,
+            z_near: 0.1f32,
+            z_far: 50.0f32,
+        }
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.begin_shader_mode_3d(sh, 0.0f32)
+        fletch_3d.draw_cube(math.Vec3.ZERO, 1.0f32, 1.0f32, 1.0f32, fletch_core.WHITE)
+        fletch_3d.end_shader_mode_3d()
+        assert fletch_3d.unload_shader_3d(sh)
+        fletch_3d.end_mode_3d()
+        let img = fletch.Headless.snapshot_image()
+        assert fletch_2d.image_get_pixel(img, 16u32, 16u32).r > 180u8
+    }
+}
+
+
