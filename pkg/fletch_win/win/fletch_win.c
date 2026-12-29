@@ -615,13 +615,16 @@ static const char *const kFletchHlslPs3D =
     "    }\n"
     "    return clamp(col, 0.0, max_rgb);\n"
     "}\n"
-    "float3 sample_env_equirect(float3 dir, float max_rgb) {\n"
+    "float3 sample_env_equirect(float3 dir, float rough, float max_rgb) {\n"
     "    float dl = length(dir);\n"
     "    float3 d = (dl > 1e-8) ? (dir / dl) : float3(0.0, 1.0, 0.0);\n"
     "    float u = atan2(d.z, d.x) * 0.15915494 + 0.5;\n"
     "    u = u - floor(u);\n"
     "    float v = acos(clamp(d.y, -1.0, 1.0)) * 0.31830989;\n"
-    "    return clamp(g_env.Sample(g_env_smp, float2(u, v)).rgb, 0.0, max_rgb);\n"
+    "    float ew = 1.0, eh = 1.0, mips = 1.0;\n"
+    "    g_env.GetDimensions(0, ew, eh, mips);\n"
+    "    float lod = saturate(rough) * max(mips - 1.0, 0.0);\n"
+    "    return clamp(g_env.SampleLevel(g_env_smp, float2(u, v), lod).rgb, 0.0, max_rgb);\n"
     "}\n"
     "float ggx_ndf(float ndh, float a2) {\n"
     "    float d = ndh * ndh * (a2 - 1.0) + 1.0;\n"
@@ -914,9 +917,9 @@ static const char *const kFletchHlslPs3D =
     "        }\n"
     "        if (sky_zenith.w > 0.5 && sky_horizon.w > 0.0) {\n"
     "            bool use_env_tex = sky_zenith.w > 1.5;\n"
-    "            float3 hemi = use_env_tex ? sample_env_equirect(nn, max_rgb) : eval_sky(nn, max_rgb);\n"
+    "            float3 hemi = use_env_tex ? sample_env_equirect(nn, 1.0, max_rgb) : eval_sky(nn, max_rgb);\n"
     "            float3 refl = nn * (2.0 * dot(nn, vdir)) - vdir;\n"
-    "            float3 env_s = use_env_tex ? sample_env_equirect(refl, max_rgb) : eval_sky(refl, max_rgb);\n"
+    "            float3 env_s = use_env_tex ? sample_env_equirect(refl, eff_rough, max_rgb) : eval_sky(refl, max_rgb);\n"
     "            if (ggx_on) {\n"
     "                float ndv_i = max(dot(nn, vdir), 0.001);\n"
     "                float f0_di = 0.04 * clamp(ext_extra_meta.y, 0.0, 2.0);\n"
@@ -951,12 +954,12 @@ static const char *const kFletchHlslPs3D =
     "        bool use_env_tex = sky_zenith.w > 1.5;\n"
     "        float nl = length(i.wnrm);\n"
     "        float3 wn = (nl > 1e-8) ? (i.wnrm / nl) : float3(0.0, 1.0, 0.0);\n"
-    "        float3 hemi = use_env_tex ? sample_env_equirect(wn, max_rgb) : eval_sky(wn, max_rgb);\n"
+    "        float3 hemi = use_env_tex ? sample_env_equirect(wn, 1.0, max_rgb) : eval_sky(wn, max_rgb);\n"
     "        float3 vd = camera_pos.xyz - i.wpos;\n"
     "        float vl = length(vd);\n"
     "        float3 vdir = (vl > 1e-8) ? (vd / vl) : float3(0.0, 0.0, 1.0);\n"
     "        float3 refl = wn * (2.0 * dot(wn, vdir)) - vdir;\n"
-    "        float3 env_s = use_env_tex ? sample_env_equirect(refl, max_rgb) : eval_sky(refl, max_rgb);\n"
+    "        float3 env_s = use_env_tex ? sample_env_equirect(refl, saturate(mat_pbr.y), max_rgb) : eval_sky(refl, max_rgb);\n"
     "        float metal = saturate(mat_pbr.x);\n"
     "        float sm = saturate(1.0 - mat_pbr.y);\n"
     "        float spec_w = (0.25 + 0.75 * metal) * sm;\n"
@@ -1217,8 +1220,11 @@ typedef struct FletchWinCtx {
     HCURSOR cursor_grabbing;
     uint32_t cursor_id;
     int32_t cursor_hidden;
+    int32_t cursor_user_hidden;
     int32_t cursor_locked;
     int32_t raw_input_registered;
+    double raw_mouse_x;
+    double raw_mouse_y;
     float mouse_x;
     float mouse_y;
     uint32_t mouse_buttons_down;
@@ -1573,6 +1579,7 @@ static int win_create_main_targets(FletchWinCtx *c, uint32_t w, uint32_t h) {
 
 static HWND volatile g_win_main_hwnd = NULL;
 static volatile LONG g_win_dpi_inited = 0;
+static volatile LONG g_win_raw_mouse_refs = 0;
 
 static void fletch_win_init_dpi_awareness(void) {
     if (InterlockedCompareExchange(&g_win_dpi_inited, 1, 0) != 0) return;
@@ -1836,8 +1843,10 @@ static LRESULT CALLBACK fletch_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                 if (GetRawInputData((HRAWINPUT)lp, RID_INPUT, &ri, &sz, sizeof(RAWINPUTHEADER)) != (UINT)-1 &&
                     ri.header.dwType == RIM_TYPEMOUSE &&
                     (ri.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0u) {
-                    c->mouse_x += (float)ri.data.mouse.lLastX;
-                    c->mouse_y += (float)ri.data.mouse.lLastY;
+                    c->raw_mouse_x += (double)ri.data.mouse.lLastX;
+                    c->raw_mouse_y += (double)ri.data.mouse.lLastY;
+                    c->mouse_x = (float)c->raw_mouse_x;
+                    c->mouse_y = (float)c->raw_mouse_y;
                     win_push_event(c, FLETCH_WIN_EV_MOUSE_MOVE, 0u, c->mouse_x, c->mouse_y);
                 }
             }
@@ -1938,8 +1947,10 @@ static LRESULT CALLBACK fletch_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                         float dx = mx - (float)cx;
                         float dy = my - (float)cy;
                         if (dx != 0.0f || dy != 0.0f) {
-                            c->mouse_x += dx;
-                            c->mouse_y += dy;
+                            c->raw_mouse_x += (double)dx;
+                            c->raw_mouse_y += (double)dy;
+                            c->mouse_x = (float)c->raw_mouse_x;
+                            c->mouse_y = (float)c->raw_mouse_y;
                             POINT sp = { cx, cy };
                             ClientToScreen(c->hwnd, &sp);
                             SetCursorPos(sp.x, sp.y);
@@ -1948,6 +1959,8 @@ static LRESULT CALLBACK fletch_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                         return 0;
                     }
                 }
+                c->raw_mouse_x = (double)mx;
+                c->raw_mouse_y = (double)my;
                 c->mouse_x = mx;
                 c->mouse_y = my;
                 win_push_event(c, FLETCH_WIN_EV_MOUSE_MOVE, 0u, mx, my);
@@ -2082,8 +2095,10 @@ static int win_init_d3d(FletchWinCtx *c, HWND hwnd, uint32_t w, uint32_t h) {
     {
         ID3DBlob *psdrb = NULL;
         if (win_compile_hlsl(kFletchHlslDepthResPs, "ps_main", "ps_5_0", &psdrb)) {
-            (void)ID3D11Device_CreatePixelShader(c->dev, ID3D10Blob_GetBufferPointer(psdrb), ID3D10Blob_GetBufferSize(psdrb), NULL, &c->ps_depth_res);
+            ok = ok && SUCCEEDED(ID3D11Device_CreatePixelShader(c->dev, ID3D10Blob_GetBufferPointer(psdrb), ID3D10Blob_GetBufferSize(psdrb), NULL, &c->ps_depth_res));
             ID3D10Blob_Release(psdrb);
+        } else {
+            ok = 0;
         }
     }
 
@@ -2665,7 +2680,9 @@ void fletch_win_destroy(uint64_t handle) {
     if (c->il2d != NULL) ID3D11InputLayout_Release(c->il2d);
     if (c->vs2d != NULL) ID3D11VertexShader_Release(c->vs2d);
     if (c->hwnd != NULL) {
-        if (c->cursor_locked) { ClipCursor(NULL); c->cursor_locked = 0; }
+        if (c->cursor_locked) { ClipCursor(NULL); }
+        c->cursor_locked = 0;
+        c->cursor_user_hidden = 0;
         if (c->cursor_hidden) { ShowCursor(TRUE); c->cursor_hidden = 0; }
         (void)InterlockedCompareExchangePointer((PVOID volatile *)&g_win_main_hwnd, NULL, (PVOID)c->hwnd);
         (void)SetWindowLongPtrW(c->hwnd, GWLP_USERDATA, 0);
@@ -2698,13 +2715,16 @@ void fletch_win_destroy(uint64_t handle) {
     }
     if (c->staging_tex != NULL) { ID3D11Texture2D_Release(c->staging_tex); c->staging_tex = NULL; }
     if (c->raw_input_registered) {
-        RAWINPUTDEVICE rid;
-        rid.usUsagePage = 0x01u;
-        rid.usUsage = 0x02u;
-        rid.dwFlags = RIDEV_REMOVE;
-        rid.hwndTarget = NULL;
-        (void)RegisterRawInputDevices(&rid, 1u, sizeof(rid));
         c->raw_input_registered = 0;
+        if (InterlockedDecrement(&g_win_raw_mouse_refs) <= 0) {
+            (void)InterlockedExchange(&g_win_raw_mouse_refs, 0);
+            RAWINPUTDEVICE rid;
+            rid.usUsagePage = 0x01u;
+            rid.usUsage = 0x02u;
+            rid.dwFlags = RIDEV_REMOVE;
+            rid.hwndTarget = NULL;
+            (void)RegisterRawInputDevices(&rid, 1u, sizeof(rid));
+        }
     }
     if (c->cursor_grab != NULL) { DestroyCursor(c->cursor_grab); c->cursor_grab = NULL; }
     if (c->cursor_grabbing != NULL) { DestroyCursor(c->cursor_grabbing); c->cursor_grabbing = NULL; }
@@ -3167,6 +3187,7 @@ uint64_t fletch_win_rt_create_ex(uint64_t handle, uint32_t w, uint32_t h, uint32
         win_reclaim_tex_slot(c, tslot);
         return 0u;
     }
+    /* Cross-backend convention: LDR RTs default to POINT for crisp 2D pixel art; HDR RTs default to Bilinear; FXAA forces bilinear via has_dst & 2. */
     ts->width = w; ts->height = h; ts->filter = use_hdr ? 1u : 0u; ts->wrap = 0u; ts->aniso = 0u; ts->is_srgb = 0u; ts->mip_levels = 1u; ts->rt_owned = 1u; ts->is_depth = 0u; ts->alive = 1u;
 
     uint32_t dslot = win_alloc_tex_slot(c);
@@ -3579,20 +3600,31 @@ void fletch_win_set_scissor(uint64_t handle, int32_t enabled, int32_t x, int32_t
     c->scissor_x = x; c->scissor_y = y; c->scissor_w = w; c->scissor_h = h;
 }
 
+static void win_sync_cursor_visibility(FletchWinCtx *c) {
+    if (c == NULL) return;
+    int32_t want_hidden = (c->cursor_user_hidden || c->cursor_locked) ? 1 : 0;
+    if (c->cursor_hidden == want_hidden) return;
+    c->cursor_hidden = want_hidden;
+    ShowCursor(want_hidden ? FALSE : TRUE);
+}
+
 void fletch_win_set_cursor_visible(uint64_t handle, int32_t visible) {
-    int32_t hide = visible ? 0 : 1;
     if (handle == 0u) { ShowCursor(visible ? TRUE : FALSE); return; }
     FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
-    if (c->cursor_hidden == hide) return;
-    c->cursor_hidden = hide;
-    ShowCursor(visible ? TRUE : FALSE);
+    c->cursor_user_hidden = visible ? 0 : 1;
+    win_sync_cursor_visibility(c);
 }
 
 void fletch_win_set_cursor_locked(uint64_t handle, int32_t locked) {
     if (handle == 0u) return;
     FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
-    c->cursor_locked = locked ? 1 : 0;
+    int32_t was_locked = c->cursor_locked;
     if (locked && c->hwnd != NULL && !c->offscreen) {
+        c->cursor_locked = 1;
+        if (!was_locked) {
+            c->raw_mouse_x = (double)c->mouse_x;
+            c->raw_mouse_y = (double)c->mouse_y;
+        }
         if (!c->raw_input_registered) {
             RAWINPUTDEVICE rid;
             rid.usUsagePage = 0x01u;
@@ -3601,22 +3633,36 @@ void fletch_win_set_cursor_locked(uint64_t handle, int32_t locked) {
             rid.hwndTarget = c->hwnd;
             if (RegisterRawInputDevices(&rid, 1u, sizeof(rid))) {
                 c->raw_input_registered = 1;
+                (void)InterlockedIncrement(&g_win_raw_mouse_refs);
             }
         }
         win_clip_cursor_to_client(c);
-        fletch_win_set_cursor_visible(handle, 0);
+        win_sync_cursor_visibility(c);
     } else {
+        c->cursor_locked = 0;
         if (c->raw_input_registered) {
-            RAWINPUTDEVICE rid;
-            rid.usUsagePage = 0x01u;
-            rid.usUsage = 0x02u;
-            rid.dwFlags = RIDEV_REMOVE;
-            rid.hwndTarget = NULL;
-            (void)RegisterRawInputDevices(&rid, 1u, sizeof(rid));
             c->raw_input_registered = 0;
+            if (InterlockedDecrement(&g_win_raw_mouse_refs) <= 0) {
+                (void)InterlockedExchange(&g_win_raw_mouse_refs, 0);
+                RAWINPUTDEVICE rid;
+                rid.usUsagePage = 0x01u;
+                rid.usUsage = 0x02u;
+                rid.dwFlags = RIDEV_REMOVE;
+                rid.hwndTarget = NULL;
+                (void)RegisterRawInputDevices(&rid, 1u, sizeof(rid));
+            }
         }
         ClipCursor(NULL);
-        fletch_win_set_cursor_visible(handle, 1);
+        if (was_locked && c->hwnd != NULL && !c->offscreen) {
+            POINT pt;
+            if (GetCursorPos(&pt) && ScreenToClient(c->hwnd, &pt)) {
+                c->mouse_x = (float)pt.x;
+                c->mouse_y = (float)pt.y;
+                c->raw_mouse_x = (double)pt.x;
+                c->raw_mouse_y = (double)pt.y;
+            }
+        }
+        win_sync_cursor_visibility(c);
     }
 }
 
@@ -5759,7 +5805,7 @@ int32_t fletch_win_shader_destroy(uint64_t handle, uint32_t slot, uint32_t gen) 
 }
 
 /* Draws a batch of instanced 2D custom shader quads (64 B per quad: rect, UV, tint, aux). */
-int32_t fletch_win_shader_draw_quads(
+static int32_t win_shader_draw_quads_ex(
     uint64_t handle,
     uint32_t slot,
     uint32_t gen,
@@ -5770,7 +5816,8 @@ int32_t fletch_win_shader_draw_quads(
     const uint8_t *params_bytes,
     size_t params_len,
     const float *quads_f32,
-    size_t quads_f32_len
+    size_t quads_f32_len,
+    int force_bilinear
 ) {
     /* Validate state and flush pending 2D batches before switching to the quad pipeline. */
     if (handle == 0u || gen == 0u || frame_bytes == NULL || frame_len < 32u) return 0;
@@ -5840,7 +5887,7 @@ int32_t fletch_win_shader_draw_quads(
         FletchWinTexSlot *ts = &c->tex[tex_slot];
         if (ts->alive && ts->gen == tex_gen && ts->srv != NULL) {
             src_srv = ts->srv;
-            src_samp = win_tex_sampler(c, ts);
+            src_samp = force_bilinear ? c->samplers[10] : win_tex_sampler(c, ts);
         }
     }
     ID3D11ShaderResourceView *sc_srv = ss->uses_screen ? win_capture_screen_grab(c) : NULL;
@@ -5887,6 +5934,22 @@ int32_t fletch_win_shader_draw_quads(
     return 1;
 }
 
+int32_t fletch_win_shader_draw_quads(
+    uint64_t handle,
+    uint32_t slot,
+    uint32_t gen,
+    uint32_t tex_slot,
+    uint32_t tex_gen,
+    const uint8_t *frame_bytes,
+    size_t frame_len,
+    const uint8_t *params_bytes,
+    size_t params_len,
+    const float *quads_f32,
+    size_t quads_f32_len
+) {
+    return win_shader_draw_quads_ex(handle, slot, gen, tex_slot, tex_gen, frame_bytes, frame_len, params_bytes, params_len, quads_f32, quads_f32_len, 0);
+}
+
 int32_t fletch_win_shader_draw_tex_depth(
     uint64_t handle,
     uint32_t slot,
@@ -5928,7 +5991,7 @@ int32_t fletch_win_shader_draw_tex_depth(
             1.0f, 1.0f, 1.0f, 1.0f,
             0.0f, 0.0f, 0.0f, 0.0f,
         };
-        return fletch_win_shader_draw_quads(handle, slot, gen, tex_slot, tex_gen, frame_bytes, frame_len, params_bytes, params_len, single_quad, 16u);
+        return win_shader_draw_quads_ex(handle, slot, gen, tex_slot, tex_gen, frame_bytes, frame_len, params_bytes, params_len, single_quad, 16u, force_bilinear);
     }
     ID3D11RenderTargetView *rtv = NULL;
     ID3D11DepthStencilView *dsv = NULL;

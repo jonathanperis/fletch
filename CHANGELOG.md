@@ -2,6 +2,22 @@
 
 All notable changes to **Fletch** are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases use Semantic Versioning.
 
+## [0.1.0-beta.16] - 2026-12-29
+
+### Added
+- **16-tap IGN-rotated Golden-Angle Vogel disk DoF:** Upgraded `PostFxPass.tilt_shift_dof` with CoC foreground bleed rejection across CPU evaluation and all 6 GPU backends.
+- **2D custom WGSL multi-texture aux bindings (`sample_aux(0..3)`):** Added `Draw.set_shader_aux_texture(slot, tex)` and `Draw.clear_shader_aux_textures()` across CPU and all 6 GPU backends (`WebShader2DDraw` ABI `352 -> 368 B`).
+- **Built-in 3D PBR Charlie velvet sheen:** Added `sheen_color`, `sheen_strength`, `sheen_roughness`, and `Material3DExt.sheen(...)` across CPU, Metal, Vulkan, D3D11, WebGPU, WebGL2, and custom `Shader3D` `eval_extra_lights_pbr` (`Ext3DUniforms` ABI `944 -> 960 B` via trailing `sheen_color_rough: [f32; 4]`).
+- **Persistent handle-backed `fletch_web` layers:** Added caller-owned `@derive(Copy, Eq)` handles with idempotent `.destroy()` and zero-`defer` layers (`WebGpuPassHandle` / `GpuPassCanvasFromHandle`, `WebInputHandle` / `InputFromHandle`, `WebPlatformHandle` / `PlatformFromHandle`), unifying `GpuPassCanvas`, `Input`, and `Platform` over the same helpers (`fletch_web.wasm` `-96,692 B`, `lantern_hollow_web.wasm` `-59,999 B`).
+- **Web host control helpers:** Added `FrameControl.resize(width, height)`, `FrameControl.invalidate_gpu_caches()`, `PlatformControl.is_clipboard_dirty()`, and `PlatformControl.take_dirty_clipboard()`.
+
+### Fixed
+- **D3D11 built-in PBR environment roughness:** `sample_env_equirect` now samples mipmaps via `GetDimensions` + `SampleLevel(..., lod)` so rough metallic reflections blur cleanly across mip levels.
+- **Windows cursor lock & raw-input isolation:** Separated explicit `cursor_user_hidden` intent from `cursor_locked` so `enable_cursor()` preserves prior `hide_cursor()` state, accumulated raw mouse deltas in `double`, resynced client cursor position on unlock, and reference-counted `RIDEV_REMOVE`.
+- **D3D11 shader/RT hardening:** Propagated `force_bilinear` (`has_dst & 2`) into `vs_quad` draws and included `ps_depth_res` compile/create status in initialization checks.
+- **MSL transpiler:** Reset `prev_def` on non-whitespace tokens in `rewrite_msl_fn_args` so nested helper calls inside inline vector constructors emit arguments instead of declarations.
+- **CI & Pages integrity:** Added `--check` and `--out-dir` modes to `scripts/build-site-wasm.sh` (preventing silent `wasm-sizes.json` drift in `pages.yml` and deduplicating Wasm builds in `ci.yml`), added `examples/lantern_hollow_web/` to Linux ASan, added non-empty `terra_bot` PNG checks on Linux/Windows, and added an explicit MSVC `/W3 /WX /std:c17` check in the Windows CI job.
+
 ## [0.1.0-beta.15] - 2026-12-28
 
 ### Added
