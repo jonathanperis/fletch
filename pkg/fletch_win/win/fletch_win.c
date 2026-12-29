@@ -4829,7 +4829,7 @@ int32_t fletch_win_begin_shadow_cascade_3d(
         td.Usage = D3D11_USAGE_DEFAULT;
         td.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
         if (!win_check_hr(c, ID3D11Device_CreateTexture2D(c->dev, &td, NULL, &c->shadow_tex))) {
-            c->shadow_active = 0; c->shadow_csm = 0; c->env3d.shadow_params[0] = 0.0f; c->env_dirty = 1;
+            c->shadow_active = 0; c->shadow_csm = 0; c->env3d.shadow_params[0] = 0.0f; c->env_dirty = 1; c->ext3d.csm_params[0] = 0.0f; c->ext_dirty = 1;
             return 0;
         }
         D3D11_DEPTH_STENCIL_VIEW_DESC dsvd;
@@ -4838,7 +4838,7 @@ int32_t fletch_win_begin_shadow_cascade_3d(
         dsvd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
         if (!win_check_hr(c, ID3D11Device_CreateDepthStencilView(c->dev, (ID3D11Resource *)c->shadow_tex, &dsvd, &c->shadow_dsv))) {
             ID3D11Texture2D_Release(c->shadow_tex); c->shadow_tex = NULL;
-            c->shadow_active = 0; c->shadow_csm = 0; c->env3d.shadow_params[0] = 0.0f; c->env_dirty = 1;
+            c->shadow_active = 0; c->shadow_csm = 0; c->env3d.shadow_params[0] = 0.0f; c->env_dirty = 1; c->ext3d.csm_params[0] = 0.0f; c->ext_dirty = 1;
             return 0;
         }
         D3D11_SHADER_RESOURCE_VIEW_DESC srvd;
@@ -4850,7 +4850,7 @@ int32_t fletch_win_begin_shadow_cascade_3d(
         if (!win_check_hr(c, ID3D11Device_CreateShaderResourceView(c->dev, (ID3D11Resource *)c->shadow_tex, &srvd, &c->shadow_srv))) {
             ID3D11DepthStencilView_Release(c->shadow_dsv); c->shadow_dsv = NULL;
             ID3D11Texture2D_Release(c->shadow_tex); c->shadow_tex = NULL;
-            c->shadow_active = 0; c->shadow_csm = 0; c->env3d.shadow_params[0] = 0.0f; c->env_dirty = 1;
+            c->shadow_active = 0; c->shadow_csm = 0; c->env3d.shadow_params[0] = 0.0f; c->env_dirty = 1; c->ext3d.csm_params[0] = 0.0f; c->ext_dirty = 1;
             return 0;
         }
         c->shadow_size = sz; c->shadow_w = aw; c->shadow_h = sz;

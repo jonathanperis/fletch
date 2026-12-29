@@ -703,19 +703,6 @@ pub fn MetalContext.draw_postfx_impl(
     ctx.draw_postfx_depth_impl(pass, tex, fletch_core.TextureId.NONE, dst, time)
 }
 
-priv fn push_camera_2d_to_mac(handle: u64, cam: fletch_core.Camera2D) needs { MetalSys } {
-    let sc = if cam.rotation == 0.0f32 { (0.0f32, 1.0f32) } else { std.f32.sin_cos(cam.rotation * fletch_core.DEG_TO_RAD) }
-    MetalSys.set_camera_2d(handle, cam.target.x, cam.target.y, cam.offset.x, cam.offset.y, cam.zoom, sc.0, sc.1)
-}
-
-pub fn MetalContext.begin_mode_2d(ctx: MetalContext, cam: fletch_core.Camera2D) needs { MetalSys } {
-    push_camera_2d_to_mac(ctx.handle, cam)
-}
-
-pub fn MetalContext.end_mode_2d(ctx: MetalContext) needs { MetalSys } {
-    MetalSys.clear_camera_2d(ctx.handle)
-}
-
 pub fn MetalContext.begin_mode_3d(mut ctx: MetalContext, cam: fletch_3d.Camera3D) needs { MetalSys } {
     ctx.flush()
     ctx.batch3d.begin_camera(cam)
@@ -825,10 +812,20 @@ pub fn MetalContext.set_extra_lights_3d(mut ctx: MetalContext, extra: fletch_3d.
     ctx.sync_ext_3d()
 }
 
+priv fn MetalContext.sync_shadow_disabled(mut ctx: MetalContext) needs { MetalSys } {
+    ctx.shadow_active = false
+    ctx.shadow_failed = true
+    ctx.shadow_cfg.enabled = false
+    ctx.csm_cfg.enabled = false
+    ctx.ext_3d_dirty = true
+    if ctx.handle != 0u64 { ctx.sync_ext_3d() }
+}
+
 pub fn MetalContext.begin_shadow_cascade_3d(mut ctx: MetalContext, cascade: u32, config: fletch_3d.CsmShadowConfig) needs { MetalSys } {
     ctx.flush()
     if ctx.handle == 0u64 || ctx.frame_failed {
-        ctx.shadow_active = false; ctx.shadow_failed = true; ctx.csm_cfg.enabled = false; return
+        ctx.sync_shadow_disabled()
+        return
     }
     let sz = std.num.clamp(config.cascade0.map_size, 32u32, 2048u32)
     ctx.csm_cfg = fletch_3d.CsmShadowConfig {
@@ -842,9 +839,8 @@ pub fn MetalContext.begin_shadow_cascade_3d(mut ctx: MetalContext, cascade: u32,
     let c_cfg = if cascade == 0u32 { ctx.csm_cfg.cascade0 } else { ctx.csm_cfg.cascade1 }
     let env = pack_metal_env(c_cfg, ctx.skybox, ctx.has_ibl, ctx.batch3d.pbr_maps.occlusion_strength)
     if MetalSys.begin_shadow_cascade_3d(ctx.handle, if cascade == 0u32 { 0u32 } else { 1u32 }, sz, env) == 0 {
-        ctx.shadow_active = false; ctx.shadow_failed = true; ctx.csm_cfg.enabled = false; ctx.shadow_cfg.enabled = false
-        ctx.ext_3d_dirty = true
         MetalSys.shadow_clear(ctx.handle)
+        ctx.sync_shadow_disabled()
         return
     }
     ctx.ext_3d_dirty = true
@@ -969,11 +965,7 @@ pub fn pack_metal_env(shadow: view fletch_3d.ShadowConfig, sky: fletch_3d.Skybox
 pub fn MetalContext.begin_shadow_pass_3d(mut ctx: MetalContext, config: fletch_3d.ShadowConfig) needs { MetalSys } {
     ctx.flush()
     if ctx.handle == 0u64 || ctx.frame_failed {
-        ctx.shadow_active = false
-        ctx.shadow_failed = true
-        ctx.shadow_cfg.enabled = false
-        ctx.csm_cfg.enabled = false
-        ctx.ext_3d_dirty = true
+        ctx.sync_shadow_disabled()
         return
     }
     let sz = std.num.clamp(config.map_size, 32u32, 2048u32)
@@ -1023,8 +1015,10 @@ pub fn MetalContext.end_shadow_pass_3d(mut ctx: MetalContext) needs { MetalSys }
     ctx.shadow_active = false
     if ctx.handle != 0u64 && MetalSys.shadow_end(ctx.handle) == 0 {
         ctx.shadow_cfg.enabled = false
+        ctx.csm_cfg.enabled = false
         ctx.ext_3d_dirty = true
         MetalSys.shadow_clear(ctx.handle)
+        ctx.sync_ext_3d()
     }
 }
 
@@ -1520,42 +1514,6 @@ pub fn MetalContext.flush_3d(mut ctx: MetalContext) needs { MetalSys } {
         ctx.frame_failed = true
     }
     ctx.batch3d.clear_geometry()
-}
-
-pub fn MetalContext.push_triangle(
-    mut ctx: MetalContext,
-    v0: fletch_2d.Vertex2D,
-    v1: fletch_2d.Vertex2D,
-    v2: fletch_2d.Vertex2D,
-    texture: fletch_core.TextureId,
-) needs { MetalSys } {
-    if MetalSys.push_triangle_2d(ctx.handle, v0, v1, v2, texture.id, texture.gen) == 0 {
-        ctx.frame_failed = true
-    }
-}
-
-pub fn MetalContext.push_quad(
-    mut ctx: MetalContext,
-    v0: fletch_2d.Vertex2D,
-    v1: fletch_2d.Vertex2D,
-    v2: fletch_2d.Vertex2D,
-    v3: fletch_2d.Vertex2D,
-    texture: fletch_core.TextureId,
-) needs { MetalSys } {
-    if MetalSys.push_quad_2d(ctx.handle, v0, v1, v2, v3, texture.id, texture.gen) == 0 {
-        ctx.frame_failed = true
-    }
-}
-
-pub fn MetalContext.push_mesh(
-    mut ctx: MetalContext,
-    vertices: [fletch_2d.Vertex2D],
-    indices: [u32],
-    texture: fletch_core.TextureId,
-) needs { MetalSys } {
-    if MetalSys.push_mesh_2d(ctx.handle, vertices, indices, texture.id, texture.gen) == 0 {
-        ctx.frame_failed = true
-    }
 }
 
 pub fn MetalContext.flush(mut ctx: MetalContext) needs { MetalSys } {

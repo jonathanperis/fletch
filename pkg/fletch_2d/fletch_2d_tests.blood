@@ -1665,3 +1665,33 @@ test "PR68 shader_cpu handles untyped K_A integer comparisons, loop bounds, and 
     assert px.r >= 253u8 && px.g == 255u8 && px.b == 255u8
 }
 
+test "PR70 shader_bridge, shader_transpile quad Y, and shader_cpu vec3i/int/inf fixes" {
+    assert !has_wgsl_call("fn shade(uv: vec2f, px: vec2f) -> vec4f { return foo.sample_tex(uv); }", "sample_tex")
+    assert has_wgsl_params_binding("struct Params { x: f32, }\n@group(0) @binding(1) var < uniform > params: Params;\n")
+    let q_src = "fn shade(uv: vec2f, px: vec2f) -> vec4f { return vec4f(quad_uv(), 0.0, 1.0); }\n"
+    let sm = ShaderSlotMap.new()
+    let sid = sm.load_wgsl("pr70_quad_fs_uv", q_src)?
+    let msl = sm.msl_source(sid) ?? ""
+    let hlsl = sm.hlsl50_source(sid) ?? ""
+    assert msl.contains("o.q_uv = float2(p.x, 1.0f - p.y);")
+    assert hlsl.contains("o.q_uv = float2(p.x, 1.0 - p.y);")
+    assert !detect_msl_builtins("float4 shader_fs() { return my_sample_tex(); }").sample_tex.is_some()
+
+    let c_src = "fn shade(uv: vec2f, px: vec2f) -> vec4f {\n  var v: vec3i;\n  let big: i32 = 16777217;\n  let b2: i32 = 16777218;\n  let exact_min = select(0.0, 1.0, min(big, b2) == big);\n  let exact_max = select(0.0, 1.0, max(big, b2) == b2);\n  let inf_v = 1e30 * 1e30;\n  let clamped_inf = clamp(inf_v, 0.0, 1.0);\n  let zero_ok = select(0.0, 1.0, v.x == 0 && v.y == 0 && v.z == 0);\n  let abs_ok = select(0.0, 1.0, min(16777217, 16777218) == 16777217);\n  let k = (uv.x + px.x) * 0.0;\n  return vec4f(exact_min * exact_max * abs_ok + k, clamped_inf, zero_ok, 1.0);\n}\n"
+    let csm = ShaderSlotMap.new()
+    let csid = csm.load_wgsl("pr70_cpu_vec_int_inf", c_src)?
+    let .Some((sc, pv)) = csm.schema_and_vals(csid) else { assert false; return }
+    let prog = parse_textured_wgsl(c_src)?
+    let fb = Framebuffer.new(2u32, 2u32)
+    let tm = TextureSlotMap.new()
+    let _ = eval_textured_wgsl_to_fb_depth_shadow_checked(
+        prog, sc, pv, tm,
+        fletch_core.TextureId.NONE, fletch_core.TextureId.NONE,
+        [], 0u32, 0u32,
+        fletch_core.RectF.new(0.0f32, 0.0f32, 2.0f32, 2.0f32),
+        0.0f32, 1.0f32, math.Vec2.ZERO, 0.0f32, mut fb,
+    )
+    let px = fb.get_pixel(0u32, 0u32)
+    assert px.r == 255u8 && px.g == 255u8 && px.b == 255u8
+}
+

@@ -332,10 +332,9 @@ static int vk_has_inst_ext(const char *want) {
 static void try_init_vulkan(FletchAndroidWindow *win) {
     const char *inst_exts[2];
     uint32_t inst_ext_count = 0u;
-    int want_surf = 0;
     if (vk_has_inst_ext(VK_KHR_SURFACE_EXTENSION_NAME)) {
 #if FLETCH_HAVE_ANDROID_NDK
-        if (!want_surf && vk_has_inst_ext(VK_KHR_ANDROID_SURFACE_EXTENSION_NAME)) {
+        if (vk_has_inst_ext(VK_KHR_ANDROID_SURFACE_EXTENSION_NAME)) {
             inst_exts[0] = VK_KHR_SURFACE_EXTENSION_NAME;
             inst_exts[1] = VK_KHR_ANDROID_SURFACE_EXTENSION_NAME;
             inst_ext_count = 2u;
@@ -361,9 +360,7 @@ static void try_init_vulkan(FletchAndroidWindow *win) {
         return;
     }
     win->vk_instance = inst;
-    // Host-embedded contract: Android apps supply an ANativeWindow via the host bridge
-    // (windowed swapchain surfaces are attached by the host NDK layer when want_surf is set).
-    (void)want_surf;
+    // Host-embedded contract: Android apps supply an ANativeWindow via the host bridge.
     uint32_t dev_count = 0u;
     VkPhysicalDevice best_phys = VK_NULL_HANDLE;
     uint32_t best_qfam = 0u;
