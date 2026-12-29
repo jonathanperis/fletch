@@ -3434,6 +3434,49 @@ static VkPipeline vk_get_or_create_skin_3d_pipe(FLETCH_VK_WIN *win, uint32_t bm,
     return *slot;
 }
 
+static VkPipeline vk_ensure_c3d_shadow_pipe(FLETCH_VK_WIN *win, FletchVkShader3DSlot *cs, int has_inst) {
+    if (cs == NULL || !cs->alive || win->vk_rp_shadow_load == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    VkPipeline *slot = has_inst ? &cs->pipe_shadow_inst : &cs->pipe_shadow;
+    VkShaderModule vs = has_inst ? cs->vsi_mod : cs->vs_mod;
+    if (*slot == VK_NULL_HANDLE && vs != VK_NULL_HANDLE) {
+        *slot = vk_create_pipeline_tang(win, vs, VK_NULL_HANDLE, 1, 0, 0, 0u, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_shadow_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, (int)cs->uses_tangent);
+    }
+    return *slot;
+}
+
+static VkPipeline vk_ensure_c3d_pipe(FLETCH_VK_WIN *win, FletchVkShader3DSlot *cs, uint32_t bm, int has_inst, int is_hdr, int is_msaa) {
+    if (cs == NULL || !cs->alive || bm >= 4u || cs->fs_mod == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    VkShaderModule vs = has_inst ? cs->vsi_mod : cs->vs_mod;
+    if (vs == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    if (is_hdr) {
+        if (!win->vk_hdr_ok || win->vk_rp_hdr_load == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+        if (is_msaa && win->vk_msaa_max > VK_SAMPLE_COUNT_1_BIT && win->vk_rp_hdr_msaa_load != VK_NULL_HANDLE) {
+            VkPipeline *slot = has_inst ? &cs->pipes_inst_msaa_hdr[bm] : &cs->pipes_msaa_hdr[bm];
+            if (*slot == VK_NULL_HANDLE) {
+                *slot = vk_create_pipeline_tang(win, vs, cs->fs_mod, 1, 0, 1, bm, win->vk_msaa_max, win->vk_pipe_layout_3d, win->vk_rp_hdr_msaa_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, (int)cs->uses_tangent);
+            }
+            if (*slot != VK_NULL_HANDLE) return *slot;
+        }
+        VkPipeline *slot = has_inst ? &cs->pipes_inst_hdr[bm] : &cs->pipes_hdr[bm];
+        if (*slot == VK_NULL_HANDLE) {
+            *slot = vk_create_pipeline_tang(win, vs, cs->fs_mod, 1, 0, 1, bm, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_hdr_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, (int)cs->uses_tangent);
+        }
+        return *slot;
+    }
+    if (is_msaa && win->vk_msaa_max > VK_SAMPLE_COUNT_1_BIT && win->vk_rp_msaa_load != VK_NULL_HANDLE) {
+        VkPipeline *slot = has_inst ? &cs->pipes_inst_msaa[bm] : &cs->pipes_msaa[bm];
+        if (*slot == VK_NULL_HANDLE) {
+            *slot = vk_create_pipeline_tang(win, vs, cs->fs_mod, 1, 0, 1, bm, win->vk_msaa_max, win->vk_pipe_layout_3d, win->vk_rp_msaa_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, (int)cs->uses_tangent);
+        }
+        if (*slot != VK_NULL_HANDLE) return *slot;
+    }
+    VkPipeline *slot = has_inst ? &cs->pipes_inst[bm] : &cs->pipes[bm];
+    if (*slot == VK_NULL_HANDLE) {
+        *slot = vk_create_pipeline_tang(win, vs, cs->fs_mod, 1, 0, 1, bm, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, (int)cs->uses_tangent);
+    }
+    return *slot;
+}
+
 static VkPipeline vk_ensure_c3d_skin_shadow_pipe(FLETCH_VK_WIN *win, FletchVkShader3DSlot *cs) {
     if (cs == NULL || cs->vsi_skin_mod == VK_NULL_HANDLE || win->vk_rp_shadow_load == VK_NULL_HANDLE) return VK_NULL_HANDLE;
     if (cs->pipe_shadow_skin_inst == VK_NULL_HANDLE) {
@@ -5440,7 +5483,7 @@ static int vk_submit_common(
         memcpy(ext_ptr, &win->vk_ext3d, sizeof(win->vk_ext3d));
         int use_c3d_sh = (win->vk_c3d_active && (size_t)win->vk_c3d_slot < win->vk_sh3d_len &&
             win->vk_shaders_3d[win->vk_c3d_slot].alive && win->vk_shaders_3d[win->vk_c3d_slot].gen == win->vk_c3d_gen &&
-            win->vk_shaders_3d[win->vk_c3d_slot].pipe_shadow != VK_NULL_HANDLE);
+            win->vk_shaders_3d[win->vk_c3d_slot].vs_mod != VK_NULL_HANDLE);
         VkImageView av[8]; VkSampler as[8];
         for (uint32_t ai = 0u; ai < 8u; ai++) { av[ai] = win->vk_white.view; as[ai] = win->vk_samplers[0]; }
         if (use_c3d_sh) {
@@ -5518,10 +5561,12 @@ static int vk_submit_common(
         VkPipeline sh_pipe = use_skin_sh
             ? skin_sh_pipe
             : (use_c3d_sh
-                ? (has_inst && win->vk_shaders_3d[win->vk_c3d_slot].pipe_shadow_inst != VK_NULL_HANDLE
-                    ? win->vk_shaders_3d[win->vk_c3d_slot].pipe_shadow_inst
-                    : win->vk_shaders_3d[win->vk_c3d_slot].pipe_shadow)
+                ? vk_ensure_c3d_shadow_pipe(win, &win->vk_shaders_3d[win->vk_c3d_slot], has_inst)
                 : (has_inst ? win->vk_pipe_shadow_inst : win->vk_pipe_shadow));
+        if (sh_pipe == VK_NULL_HANDLE) {
+            win->vk_pending_tang_count = 0u;
+            return 0;
+        }
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, sh_pipe);
         int32_t vx = (win->vk_shadow_csm && win->vk_shadow_cascade) ? (int32_t)win->vk_shadow_size : 0;
         VkViewport vp = { .x = (float)vx, .y = 0.0f, .width = (float)win->vk_shadow_size, .height = (float)win->vk_shadow_size, .minDepth = 0.0f, .maxDepth = 1.0f };
@@ -5629,13 +5674,7 @@ static int vk_submit_common(
                 if (pipe == VK_NULL_HANDLE) use_skin = 0;
             }
             if (pipe == VK_NULL_HANDLE) {
-                if (has_inst) {
-                    pipe = is_hdr ? (is_msaa && cs->pipes_inst_msaa_hdr[bm] != VK_NULL_HANDLE ? cs->pipes_inst_msaa_hdr[bm] : cs->pipes_inst_hdr[bm])
-                                  : (is_msaa && cs->pipes_inst_msaa[bm] != VK_NULL_HANDLE ? cs->pipes_inst_msaa[bm] : cs->pipes_inst[bm]);
-                } else {
-                    pipe = is_hdr ? (is_msaa && cs->pipes_msaa_hdr[bm] != VK_NULL_HANDLE ? cs->pipes_msaa_hdr[bm] : cs->pipes_hdr[bm])
-                                  : (is_msaa && cs->pipes_msaa[bm] != VK_NULL_HANDLE ? cs->pipes_msaa[bm] : cs->pipes[bm]);
-                }
+                pipe = vk_ensure_c3d_pipe(win, cs, bm, has_inst, is_hdr, is_msaa);
             }
         } else {
             if (use_skin) {
@@ -7888,52 +7927,7 @@ uint64_t FLETCH_VK_FN(shader3d_create)(
     memset(&ns, 0, sizeof(ns));
     int uses_tang = vk_bytes_contains(vs_src, vs_len, "layout(location=9) in vec4 a_tang");
     ns.uses_tangent = uses_tang ? 1u : 0u;
-    int ok = 1;
-    ns.pipe_shadow = vk_create_pipeline_tang(win, m_vs, VK_NULL_HANDLE, 1, 0, 0, 0u, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_shadow_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang);
-    ns.pipe_shadow_inst = vk_create_pipeline_tang(win, m_vsi, VK_NULL_HANDLE, 1, 0, 0, 0u, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_shadow_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang);
-    if (ns.pipe_shadow == VK_NULL_HANDLE || ns.pipe_shadow_inst == VK_NULL_HANDLE) ok = 0;
-    for (uint32_t b = 0u; b < 4u && ok; b++) {
-        ns.pipes[b] = vk_create_pipeline_tang(win, m_vs, m_fs, 1, 0, 1, b, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang);
-        ns.pipes_inst[b] = vk_create_pipeline_tang(win, m_vsi, m_fs, 1, 0, 1, b, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang);
-        if (ns.pipes[b] == VK_NULL_HANDLE || ns.pipes_inst[b] == VK_NULL_HANDLE) ok = 0;
-        if (ok && win->vk_msaa_max > VK_SAMPLE_COUNT_1_BIT && win->vk_rp_msaa_load != VK_NULL_HANDLE) {
-            ns.pipes_msaa[b] = vk_create_pipeline_tang(win, m_vs, m_fs, 1, 0, 1, b, win->vk_msaa_max, win->vk_pipe_layout_3d, win->vk_rp_msaa_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang);
-            ns.pipes_inst_msaa[b] = vk_create_pipeline_tang(win, m_vsi, m_fs, 1, 0, 1, b, win->vk_msaa_max, win->vk_pipe_layout_3d, win->vk_rp_msaa_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang);
-        }
-        if (ok && win->vk_hdr_ok && win->vk_rp_hdr_load != VK_NULL_HANDLE) {
-            ns.pipes_hdr[b] = vk_create_pipeline_tang(win, m_vs, m_fs, 1, 0, 1, b, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_hdr_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang);
-            ns.pipes_inst_hdr[b] = vk_create_pipeline_tang(win, m_vsi, m_fs, 1, 0, 1, b, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_hdr_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang);
-            if (ns.pipes_hdr[b] == VK_NULL_HANDLE || ns.pipes_inst_hdr[b] == VK_NULL_HANDLE) ok = 0;
-            if (ok && win->vk_msaa_max > VK_SAMPLE_COUNT_1_BIT && win->vk_rp_hdr_msaa_load != VK_NULL_HANDLE) {
-                ns.pipes_msaa_hdr[b] = vk_create_pipeline_tang(win, m_vs, m_fs, 1, 0, 1, b, win->vk_msaa_max, win->vk_pipe_layout_3d, win->vk_rp_hdr_msaa_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang);
-                ns.pipes_inst_msaa_hdr[b] = vk_create_pipeline_tang(win, m_vsi, m_fs, 1, 0, 1, b, win->vk_msaa_max, win->vk_pipe_layout_3d, win->vk_rp_hdr_msaa_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, uses_tang);
-            }
-        }
-    }
-    if (!ok) {
-        vkDestroyShaderModule(win->vk_dev, m_vs, NULL);
-        vkDestroyShaderModule(win->vk_dev, m_vsi, NULL);
-        if (m_vsi_skin != VK_NULL_HANDLE) vkDestroyShaderModule(win->vk_dev, m_vsi_skin, NULL);
-        vkDestroyShaderModule(win->vk_dev, m_fs, NULL);
-        for (int b = 0; b < 4; b++) {
-            if (ns.pipes[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes[b], NULL);
-            if (ns.pipes_inst[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_inst[b], NULL);
-            if (ns.pipes_skin_inst[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_skin_inst[b], NULL);
-            if (ns.pipes_msaa[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_msaa[b], NULL);
-            if (ns.pipes_inst_msaa[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_inst_msaa[b], NULL);
-            if (ns.pipes_skin_inst_msaa[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_skin_inst_msaa[b], NULL);
-            if (ns.pipes_hdr[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_hdr[b], NULL);
-            if (ns.pipes_inst_hdr[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_inst_hdr[b], NULL);
-            if (ns.pipes_skin_inst_hdr[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_skin_inst_hdr[b], NULL);
-            if (ns.pipes_msaa_hdr[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_msaa_hdr[b], NULL);
-            if (ns.pipes_inst_msaa_hdr[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_inst_msaa_hdr[b], NULL);
-            if (ns.pipes_skin_inst_msaa_hdr[b] != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipes_skin_inst_msaa_hdr[b], NULL);
-        }
-        if (ns.pipe_shadow != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipe_shadow, NULL);
-        if (ns.pipe_shadow_inst != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipe_shadow_inst, NULL);
-        if (ns.pipe_shadow_skin_inst != VK_NULL_HANDLE) vkDestroyPipeline(win->vk_dev, ns.pipe_shadow_skin_inst, NULL);
-        return 0u;
-    }
+    // Compile custom 3D pipelines lazily on first draw instead of stalling shader3d_create with 34 eager PSO builds.
     uint32_t slot = 0u, gen = 1u;
     if (win->vk_sh3d_free_len > 0u) {
         slot = win->vk_sh3d_free[--win->vk_sh3d_free_len];
