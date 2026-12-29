@@ -119,7 +119,7 @@ let _ = pw.finish_island_step(step)`,
   },
   fletch: {
     title: 'Umbrella & Headless Software',
-    tagline: 'Thin integration package bundling all 7 pure packages plus Headless.Software, 2D debug-draw bridges, and the 2D particle-in-world bridge.',
+    tagline: 'Thin integration package bundling the 4 core pure packages (fletch_core, fletch_2d, fletch_3d, fletch_physics2d) plus Headless.Software and 2D debug/particle bridges; fletch_audio, fletch_ui, and fletch_physics3d are opt-in siblings.',
     platform: 'Pure (All Targets)',
     tier: 'pure',
     tierLabel: 'Pure · Tier 1',
