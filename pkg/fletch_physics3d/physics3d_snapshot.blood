@@ -248,7 +248,7 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
     if snap.joint_states.len() != w.joint_states.len() || snap.joint_ext_states.len() != w.joint_ext_states.len() {
         return false
     }
-    if snap.mc_cap != mc_cap {
+    if snap.mc_cap != mc_cap || !snap.gravity_v.is_finite() || !std.f32.is_finite(snap.speculative_margin_val) {
         return false
     }
     if snap.free_list.len() > nb || snap.joint_free.len() > nj || snap.broken_joints.len() > nj {
@@ -329,7 +329,14 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
     let mc_strict_asc = true
     for i in 0..en_chk {
         let slot = snap.mc_indices[i].to_u64()
-        if slot >= mc_cap { return false }
+        if slot >= mc_cap || snap.mc_cnt[i] > 4u8 { return false }
+        let mb = i * 4u64
+        for m in 0..4u64 {
+            if !std.f32.is_finite(snap.mc_lx[mb + m]) || !std.f32.is_finite(snap.mc_ly[mb + m]) || !std.f32.is_finite(snap.mc_lz[mb + m])
+                || !std.f32.is_finite(snap.mc_jn[mb + m]) || !std.f32.is_finite(snap.mc_jtx[mb + m]) || !std.f32.is_finite(snap.mc_jty[mb + m]) || !std.f32.is_finite(snap.mc_jtz[mb + m]) {
+                return false
+            }
+        }
         if i > 0u64 && snap.mc_indices[i] <= snap.mc_indices[i - 1u64] {
             mc_strict_asc = false
         }
@@ -351,11 +358,32 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
         || snap.rc_contact_count > snap.rc_contacts.len() {
         return false
     }
+    for i in 0..snap.joint_states.len() {
+        let js = snap.joint_states[i]
+        if !std.f64.is_finite(js.j_lin) || !std.f64.is_finite(js.j_motor) || !std.f64.is_finite(js.j_lim) {
+            return false
+        }
+    }
+    for i in 0..snap.joint_ext_states.len() {
+        let je: view JointExtState3D = snap.joint_ext_states[i]
+        if !std.f64.is_finite(je.lin_x) || !std.f64.is_finite(je.lin_y) || !std.f64.is_finite(je.lin_z)
+            || !std.f64.is_finite(je.ang_x) || !std.f64.is_finite(je.ang_y) || !std.f64.is_finite(je.ang_z)
+            || !std.f64.is_finite(je.j_swing) || !std.f64.is_finite(je.j_twist) || !std.f64.is_finite(je.j_servo)
+            || !std.f64.is_finite(je.d6_jl0) || !std.f64.is_finite(je.d6_jl1) || !std.f64.is_finite(je.d6_jl2)
+            || !std.f64.is_finite(je.d6_ja0) || !std.f64.is_finite(je.d6_ja1) || !std.f64.is_finite(je.d6_ja2) {
+            return false
+        }
+    }
     for i in 0..snap.rc_pair_count {
         if i > 0u64 && snap.rc_keys[i] < snap.rc_keys[i - 1u64] { return false }
         let rs = snap.rc_start[i].to_u64()
         let rc = snap.rc_cnt[i].to_u64()
         if rs > snap.rc_contact_count || rc > snap.rc_contact_count - rs { return false }
+        if !std.f32.is_finite(snap.rc_ax[i]) || !std.f32.is_finite(snap.rc_ay[i]) || !std.f32.is_finite(snap.rc_az[i])
+            || !std.f32.is_finite(snap.rc_bx[i]) || !std.f32.is_finite(snap.rc_by[i]) || !std.f32.is_finite(snap.rc_bz[i])
+            || !snap.rc_qa[i].is_finite() || !snap.rc_qb[i].is_finite() {
+            return false
+        }
     }
 
     w.gravity_v = snap.gravity_v
@@ -635,15 +663,22 @@ pub fn PhysicsWorld3D.state_checksum(w: view PhysicsWorld3D) -> u64 {
         w.recycle_cache.prev_bx, w.recycle_cache.prev_by, w.recycle_cache.prev_bz,
         w.recycle_cache.prev_qa, w.recycle_cache.prev_qb, w.recycle_cache.prev_contacts,
     )
+    let h = fnv_f32(h, w.speculative_margin_val)
     let prev_st = if w.manifold_cache.cur_stamp > 1u32 { w.manifold_cache.cur_stamp - 1u32 } else { 0u32 }
     for i in 0..w.manifold_cache.stamps.len() {
         let s = w.manifold_cache.stamps[i]
         if s != 0u32 && (s == w.manifold_cache.cur_stamp || (prev_st > 0u32 && s == prev_st)) {
             h = fnv_u32(h, i.to_u32())
             h = fnv_u64(h, w.manifold_cache.keys[i])
+            h = fnv_u32(h, w.manifold_cache.gen_a[i])
+            h = fnv_u32(h, w.manifold_cache.gen_b[i])
+            h = fnv_u32(h, s)
             h = fnv_u8(h, w.manifold_cache.cnt[i])
             let b = i * 4u64
             for m in 0..4u64 {
+                h = fnv_f32(h, w.manifold_cache.lx[b + m])
+                h = fnv_f32(h, w.manifold_cache.ly[b + m])
+                h = fnv_f32(h, w.manifold_cache.lz[b + m])
                 h = fnv_f32(h, w.manifold_cache.jn[b + m])
                 h = fnv_f32(h, w.manifold_cache.jtx[b + m])
                 h = fnv_f32(h, w.manifold_cache.jty[b + m])
@@ -667,13 +702,20 @@ pub fn PhysicsSnapshot3D.checksum(snap: view PhysicsSnapshot3D) -> u64 {
         snap.rc_bx, snap.rc_by, snap.rc_bz,
         snap.rc_qa, snap.rc_qb, snap.rc_contacts,
     )
+    let h = fnv_f32(h, snap.speculative_margin_val)
     for i in 0..snap.mc_indices.len() {
         h = fnv_u32(h, snap.mc_indices[i])
         h = fnv_u64(h, snap.mc_keys[i])
+        h = fnv_u32(h, snap.mc_gen_a[i])
+        h = fnv_u32(h, snap.mc_gen_b[i])
+        h = fnv_u32(h, snap.mc_stamps[i])
         h = fnv_u8(h, snap.mc_cnt[i])
         let b = i * 4u64
         for m in 0..4u64 {
             if b + m < snap.mc_jn.len() {
+                h = fnv_f32(h, snap.mc_lx[b + m])
+                h = fnv_f32(h, snap.mc_ly[b + m])
+                h = fnv_f32(h, snap.mc_lz[b + m])
                 h = fnv_f32(h, snap.mc_jn[b + m])
                 h = fnv_f32(h, snap.mc_jtx[b + m])
                 h = fnv_f32(h, snap.mc_jty[b + m])

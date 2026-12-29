@@ -830,7 +830,7 @@ priv fn push_loop_head_frames(
 }
 
 priv fn music_try_restore_loop_wrap(mut slot: MusicSlot, target_f: u64, target_d: f64) -> bool {
-    if !slot.loop_wrap_ready || target_f != slot.loop_wrap_target || slot.loop_wrap_pcm_frames == 0u64 {
+    if !slot.loop_wrap_ready || slot.loop_wrap_pcm_frames == 0u64 || target_f < slot.loop_wrap_start_f || target_f >= slot.loop_wrap_start_f + slot.loop_wrap_pcm_frames {
         return false
     }
     let copy_n = std.num.min(slot.loop_wrap_pcm_frames * 2u64, std.num.min(slot.loop_wrap_pcm.len(), slot.pcm_buf.len()))
@@ -1611,6 +1611,7 @@ pub struct Voice {
     pub paused: bool = false
     pub base_volume: f32 = 1.0f32
     pub spatial: bool = false
+    pub spatial_gain: f32 = 1.0f32
     pub lpf_alpha: f32 = 1.0f32
     pub lpf_l: f32 = 0.0f32
     pub lpf_r: f32 = 0.0f32
@@ -1961,7 +1962,7 @@ pub fn Mixer.set_voice_volume(mut m: Mixer, voice_idx: i32, volume: f32) {
             let ratio = if m.voices[u].base_volume > 1e-6f32 {
                 m.voices[u].volume / m.voices[u].base_volume
             } else {
-                1.0f32
+                m.voices[u].spatial_gain
             }
             m.voices[u].base_volume = v
             m.voices[u].volume = safe_clamp(v * ratio, 0.0f32, 2.0f32, v)
@@ -2007,6 +2008,7 @@ pub fn Mixer.play_3d_on_bus_priority(
         let u = vi.to_u64()
         m.voices[u].base_volume = base_vol
         m.voices[u].spatial = true
+        m.voices[u].spatial_gain = sm.gain
         m.voices[u].lpf_alpha = sm.lpf_alpha
         m.voices[u].lpf_l = 0.0f32
         m.voices[u].lpf_r = 0.0f32
@@ -2055,6 +2057,7 @@ pub fn Mixer.update_voice_3d(mut m: Mixer, voice_idx: i32, source: AudioSource3D
     m.voices[u].pan = sm.pan
     m.voices[u].pitch = sm.pitch_scale
     m.voices[u].spatial = true
+    m.voices[u].spatial_gain = sm.gain
     m.voices[u].lpf_alpha = sm.lpf_alpha
 }
 
@@ -2335,7 +2338,8 @@ pub fn Mixer.play_music(mut m: Mixer, id: MusicId) {
     m.music[idx].declick_l = 0.0f32
     m.music[idx].declick_r = 0.0f32
     if (m.music[idx].kind == .Qoa || m.music[idx].kind == .Mp3 || m.music[idx].kind == .Ogg) && m.music[idx].buf_frames == 0u64 {
-        if !refill_music_stream(mut m.music[idx]) {
+        let primed = m.music[idx].played_frames < 1.0 && music_try_restore_loop_wrap(mut m.music[idx], 0u64, 0.0)
+        if !primed && !refill_music_stream(mut m.music[idx]) {
             m.music[idx].playing = false
         }
     }
@@ -2356,7 +2360,9 @@ pub fn Mixer.play_music_sync(mut m: Mixer, ids: [MusicId]) -> u32 {
         m.music[idx].buf_pos = 0.0
         m.music[idx].buf_frames = 0u64
         if m.music[idx].kind == .Qoa || m.music[idx].kind == .Mp3 || m.music[idx].kind == .Ogg {
-            music_stream_rewind(mut m.music[idx])
+            if !music_try_restore_loop_wrap(mut m.music[idx], 0u64, 0.0) {
+                music_stream_rewind(mut m.music[idx])
+            }
         }
         m.play_music(id)
         if m.music[idx].playing {
