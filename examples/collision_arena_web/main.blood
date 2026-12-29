@@ -7,6 +7,78 @@ priv const FLAG_INSPECTOR: u32 = 1u32
 priv const FLAG_PAUSED: u32 = 2u32
 priv const FLAG_SLOWMO: u32 = 4u32
 
+@overflow(wrap)
+priv fn hash_mix_u64(h: u64, v: u64) -> u64 {
+    (h ^ v) * 0x100000001b3u64
+}
+
+priv fn hash_f32(h: u64, x: f32) -> u64 {
+    let norm = if std.f32.is_finite(x) { if x == 0.0f32 { 0.0f32 } else { x } } else { 0.0f32 }
+    hash_mix_u64(h, norm.to_bits().to_u64())
+}
+
+/// Computes a deterministic 64-bit FNV-1a hash over active rigid-body kinematics, scenario, and step count.
+@overflow(wrap)
+pub fn arena_state_hash(s: view WebArenaState) -> u64 {
+    let h = 0xcbf29ce484222325u64
+    h = hash_mix_u64(h, s.scenario.to_u64())
+    h = hash_mix_u64(h, s.step_count.to_u64())
+    h = hash_mix_u64(h, s.body_count.to_u64())
+    h = hash_mix_u64(h, s.sleep_count.to_u64())
+    let nb_raw = match s.scenario {
+        0u32 => 22u64,
+        1u32 => 8u64,
+        2u32 => 14u64,
+        3u32 => 11u64,
+        _ => s.body_count.to_u64(),
+    }
+    let nb = std.num.min(std.num.min(nb_raw, s.body_count.to_u64()), MAX_DYN_BODIES)
+    for i in 0..nb {
+        let p3 = i * 3u64
+        let p4 = i * 4u64
+        h = hash_f32(h, s.body_pos[p3])
+        h = hash_f32(h, s.body_pos[p3 + 1u64])
+        h = hash_f32(h, s.body_pos[p3 + 2u64])
+        h = hash_f32(h, s.body_rot[p4])
+        h = hash_f32(h, s.body_rot[p4 + 1u64])
+        h = hash_f32(h, s.body_rot[p4 + 2u64])
+        h = hash_f32(h, s.body_rot[p4 + 3u64])
+        h = hash_f32(h, s.body_vel[p3])
+        h = hash_f32(h, s.body_vel[p3 + 1u64])
+        h = hash_f32(h, s.body_vel[p3 + 2u64])
+        h = hash_f32(h, s.body_ang[p3])
+        h = hash_f32(h, s.body_ang[p3 + 1u64])
+        h = hash_f32(h, s.body_ang[p3 + 2u64])
+        h = hash_mix_u64(h, s.body_sleep[i].to_u64())
+    }
+    if s.scenario == 1u32 {
+        for j in 0..4u64 {
+            h = hash_f32(h, s.mover_pos[j])
+            h = hash_f32(h, s.mover_vel[j])
+        }
+    } else if s.scenario == 3u32 {
+        for j in 0..105u64 {
+            h = hash_f32(h, s.cloth_pos[j])
+            h = hash_f32(h, s.cloth_vel[j])
+        }
+    }
+    h
+}
+
+priv fn hex_digit_char(n: u64) -> str {
+    match n & 15u64 {
+        0u64 => "0", 1u64 => "1", 2u64 => "2", 3u64 => "3",
+        4u64 => "4", 5u64 => "5", 6u64 => "6", 7u64 => "7",
+        8u64 => "8", 9u64 => "9", 10u64 => "A", 11u64 => "B",
+        12u64 => "C", 13u64 => "D", 14u64 => "E", _ => "F",
+    }
+}
+
+priv fn fmt_hex32(v: u32) -> str {
+    let x = v.to_u64()
+    "${hex_digit_char(x >> 28u64)}${hex_digit_char(x >> 24u64)}${hex_digit_char(x >> 20u64)}${hex_digit_char(x >> 16u64)}${hex_digit_char(x >> 12u64)}${hex_digit_char(x >> 8u64)}${hex_digit_char(x >> 4u64)}${hex_digit_char(x)}"
+}
+
 /// Caller-allocated flat simulation + camera + audio state for freestanding zero-import Wasm32.
 @repr(C)
 @derive(abi.C, abi.Wgsl)
@@ -1158,7 +1230,7 @@ priv fn render_arena_frame(
         fletch_3d.end_mode_3d()
     }
 
-    // Compact sleek glass telemetry card with amber left accent bar
+    // Compact sleek glass telemetry card with amber left accent bar + live deterministic state hash
     if w >= 320u32 {
         let mode_lbl = match sc {
             0u32 => "TOWER & CCD",
@@ -1167,11 +1239,14 @@ priv fn render_arena_frame(
             _ => "RAGDOLL CLOTH",
         }
         let insp = if (s.flags & FLAG_INSPECTOR) != 0u32 { "ON" } else { "OFF" }
-        fletch_2d.draw_rectangle(14, 14, 292, 38, fletch_core.Rgba.new(8u8, 12u8, 22u8, 182u8))
-        fletch_2d.draw_rectangle(14, 14, 3, 38, fletch_core.Rgba.rgb(246u8, 198u8, 96u8))
-        fletch_2d.draw_rectangle_lines(14, 14, 292, 38, fletch_core.Rgba.new(236u8, 186u8, 96u8, 125u8))
-        fletch_2d.draw_text("COLLISION ARENA  ${mode_lbl}", 24, 22, 8, fletch_core.RAYWHITE)
+        let pace = if (s.flags & FLAG_PAUSED) != 0u32 { " PAUSE" } else if (s.flags & FLAG_SLOWMO) != 0u32 { " SLOW" } else { "" }
+        let h32 = (arena_state_hash(s) & 0xFFFFFFFFu64).to_u32()
+        fletch_2d.draw_rectangle(14, 14, 316, 52, fletch_core.Rgba.new(8u8, 12u8, 22u8, 188u8))
+        fletch_2d.draw_rectangle(14, 14, 3, 52, fletch_core.Rgba.rgb(246u8, 198u8, 96u8))
+        fletch_2d.draw_rectangle_lines(14, 14, 316, 52, fletch_core.Rgba.new(236u8, 186u8, 96u8, 125u8))
+        fletch_2d.draw_text("COLLISION ARENA  ${mode_lbl}${pace}", 24, 22, 8, fletch_core.RAYWHITE)
         fletch_2d.draw_text("BOD ${s.body_count}  SLP ${s.sleep_count}  CNT ${s.contact_count}  DBG ${insp}", 24, 36, 8, fletch_core.Rgba.rgb(168u8, 212u8, 248u8))
+        fletch_2d.draw_text("F ${s.step_count}  HASH #${fmt_hex32(h32)}", 24, 50, 8, fletch_core.Rgba.rgb(118u8, 238u8, 192u8))
     }
 
     if !rt_bloom_b.is_none() { let _ = fletch_2d.unload_render_texture(rt_bloom_b) }
