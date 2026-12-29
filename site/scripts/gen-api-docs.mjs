@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -723,8 +724,21 @@ for (const pkg of packages) {
   }
 }
 
+function detectSourceRef() {
+  try {
+    const tag = execFileSync('git', ['describe', '--exact-match', '--tags', 'HEAD'], { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    if (tag) return tag;
+  } catch { /* not on an exact tag */ }
+  try {
+    const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    if (/^[0-9a-f]{40}$/.test(sha)) return sha;
+  } catch { /* git unavailable */ }
+  return 'main';
+}
+
+const sourceRef = detectSourceRef();
 const outDir = path.join(siteDir, 'src', 'data');
-const apiIndexJson = JSON.stringify({ packages }, null, 2);
+const apiIndexJson = JSON.stringify({ sourceRef, packages }, null, 2);
 
 const prioritySyms = searchSymbols.filter((s) => ['struct', 'enum', 'service', 'layer'].includes(s.kind));
 const freeFnSyms = searchSymbols.filter((s) => s.kind === 'fn');

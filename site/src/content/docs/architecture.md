@@ -106,8 +106,10 @@ All six hardware backends consume identical `@repr(C)` layouts checked at compil
 | `Vertex3D` | 36 B | XYZ position, normal, UV, packed RGBA8 color |
 | `DrawCmd` | 16 B | Batcher draw command header |
 | `Instance3D` | 80 B | 4×4 model matrix columns + RGBA tint |
-| `SkyboxUniforms` | 80 B | Procedural skybox, horizon bias, aurora, starfield |
+| `SkyboxUniforms` | 128 B | Inverse VP unprojection, procedural skybox, horizon bias, aurora, starfield |
 | `EnvShadowUniforms` | 144 B | Light-space matrix, PCF/CSM flags, IBL sky/ground |
 | `Uniforms3D` | 400 B | MVP, camera + PBR flags, material PBR, 4 core `Light3D` entries |
+| `Shader3DSceneUniforms` | 480 B | Custom 3D WGSL scene block (VP, model, light VP, camera, fog, rig lights) |
+| `Ext3DUniforms` | 960 B | Extended PBR (clearcoat, SSS, Charlie sheen), fog, 2-cascade CSM/PCSS, 12 extra lights |
 
 See [Backends & Web Deployment](/fletch/docs/backends/) for target support tiers and Wasm32 layout details.
