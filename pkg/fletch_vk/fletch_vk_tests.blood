@@ -65,3 +65,231 @@ test "fletch_vk env/ext/scene/tangent packing preserves shadow, sheen, fog, and 
     let m = pack_vk_uniforms_3d(math.Mat4.IDENTITY, math.Vec3.ZERO, fletch_3d.LightRig.default(), fletch_3d.Material3D.default(), fletch_3d.PbrMaterialMaps.default())
     assert std.f32.abs(m.mvp_w[3] - 1.0f32) < 1e-5f32
 }
+
+priv struct MockVkState {
+    w: u32 = 128u32
+    h: u32 = 96u32
+    scale: f32 = 1.5f32
+    next_rt: u32 = 1u32
+    rt_depth: u32 = 0u32
+    max_rt_depth: u32 = 0u32
+    fail_rt_end: bool = false
+    begin_frames: u32 = 0u32
+    end_frames: u32 = 0u32
+    destroys: u32 = 0u32
+    events: Vec<VkEvent> = []
+    events_drained: bool = false
+    pads: Vec<VkGamepad> = []
+}
+
+priv layer MockVkSys(state: Shared<Mutex<MockVkState>>): VkSys {
+    fn offscreen_create(w: u32, h: u32) -> u64 {
+        Shared.with_mutex(state) { mut s => s.w = w; s.h = h }
+        1u64
+    }
+    fn window_create(_title: str, w: u32, h: u32) -> u64 {
+        Shared.with_mutex(state) { mut s => s.w = w; s.h = h }
+        2u64
+    }
+    fn window_destroy(_handle: u64) { Shared.with_mutex(state) { mut s => s.destroys = s.destroys + 1u32 } }
+    fn width(_handle: u64) -> u32 { Shared.with_mutex(state) { s => s.w } }
+    fn height(_handle: u64) -> u32 { Shared.with_mutex(state) { s => s.h } }
+    fn now_ns() -> u64 { 1000000u64 }
+    fn poll_events(_handle: u64, mut out_events: [VkEvent]) -> u32 {
+        Shared.with_mutex(state) { mut s =>
+            if s.events_drained || s.events.len() == 0u64 { return 0u32 }
+            let n = std.num.min(s.events.len(), out_events.len())
+            for i in 0..n {
+                out_events[i] = s.events[i]
+            }
+            s.events_drained = true
+            n.to_u32()
+        }
+    }
+    fn poll_gamepads(_handle: u64, mut out_pads: [VkGamepad]) -> u32 {
+        Shared.with_mutex(state) { s =>
+            let n = std.num.min(s.pads.len(), out_pads.len())
+            for i in 0..n {
+                out_pads[i] = s.pads[i]
+            }
+            n.to_u32()
+        }
+    }
+    fn set_gamepad_vibration(_handle: u64, _pad: u32, _l: f32, _r: f32, _dur: f32) -> i32 { 1 }
+    fn key_code_to_key(code: u32) -> Option<fletch_core.Key> {
+        if code == 65u32 { .Some(.A) } else { .None }
+    }
+    fn vk_is_active(_handle: u64) -> i32 { 1 }
+    fn tex_create(_handle: u64, _w: u32, _h: u32, _rgba: [u8]) -> u64 { (1u64 << 32u64) | 1u64 }
+    fn tex_create_srgb(_handle: u64, _w: u32, _h: u32, _rgba: [u8]) -> u64 { (1u64 << 32u64) | 1u64 }
+    fn supports_compressed_texture(_handle: u64, _fmt: u32) -> i32 { 0 }
+    fn tex_create_compressed(_handle: u64, _w: u32, _h: u32, _fmt: u32, _mc: u32, _mb: [u8], _mo: [u64], _ms: [u64]) -> u64 { 0u64 }
+    fn tex_update(_handle: u64, _slot: u32, _gen: u32, _rgba: [u8]) -> i32 { 1 }
+    fn tex_update_rec(_handle: u64, _slot: u32, _gen: u32, _x: u32, _y: u32, _w: u32, _h: u32, _rgba: [u8]) -> i32 { 1 }
+    fn tex_set_filter(_handle: u64, _slot: u32, _gen: u32, _filter: u32) {}
+    fn tex_set_wrap(_handle: u64, _slot: u32, _gen: u32, _wrap: u32) {}
+    fn tex_set_anisotropy(_handle: u64, _slot: u32, _gen: u32, _max_anisotropy: u32) {}
+    fn tex_gen_mipmaps(_handle: u64, _slot: u32, _gen: u32) -> i32 { 1 }
+    fn tex_destroy(_handle: u64, _slot: u32, _gen: u32) -> i32 { 1 }
+    fn tex_valid(_handle: u64, _slot: u32, gen: u32) -> i32 { if gen != 0u32 { 1 } else { 0 } }
+    fn rt_create(_handle: u64, _w: u32, _h: u32) -> u64 {
+        Shared.with_mutex(state) { mut s =>
+            let id = s.next_rt
+            s.next_rt = s.next_rt + 1u32
+            (1u64 << 32u64) | id.to_u64()
+        }
+    }
+    fn rt_create_msaa(_handle: u64, _w: u32, _h: u32, _samples: u32) -> u64 { 0u64 }
+    fn rt_create_ex(_handle: u64, _w: u32, _h: u32, _samples: u32, _hdr: i32) -> u64 {
+        Shared.with_mutex(state) { mut s =>
+            let id = s.next_rt
+            s.next_rt = s.next_rt + 1u32
+            (1u64 << 32u64) | id.to_u64()
+        }
+    }
+    fn rt_tex_packed(_handle: u64, rt_slot: u32, rt_gen: u32) -> u64 { (rt_gen.to_u64() << 32u64) | rt_slot.to_u64() }
+    fn rt_depth_tex_packed(_handle: u64, rt_slot: u32, rt_gen: u32) -> u64 { (rt_gen.to_u64() << 32u64) | rt_slot.to_u64() }
+    fn rt_copy_depth(_handle: u64, _ss: u32, _sg: u32, _ds: u32, _dg: u32) -> i32 { 1 }
+    fn rt_copy_color(_handle: u64, _ss: u32, _sg: u32, _ds: u32, _dg: u32) -> i32 { 1 }
+    fn rt_destroy(_handle: u64, _slot: u32, _gen: u32) -> i32 { 1 }
+    fn rt_valid(_handle: u64, _slot: u32, gen: u32) -> i32 { if gen != 0u32 { 1 } else { 0 } }
+    fn rt_begin(_handle: u64, _slot: u32, _gen: u32) -> i32 {
+        Shared.with_mutex(state) { mut s =>
+            s.rt_depth = s.rt_depth + 1u32
+            if s.rt_depth > s.max_rt_depth { s.max_rt_depth = s.rt_depth }
+        }
+        1
+    }
+    fn rt_end(_handle: u64) -> i32 {
+        Shared.with_mutex(state) { mut s =>
+            if s.rt_depth > 0u32 { s.rt_depth = s.rt_depth - 1u32 }
+            if s.fail_rt_end { 0 } else { 1 }
+        }
+    }
+    fn rt_pop_discard(_handle: u64) {
+        Shared.with_mutex(state) { mut s =>
+            if s.rt_depth > 0u32 { s.rt_depth = s.rt_depth - 1u32 }
+        }
+    }
+    fn set_blend_mode(_handle: u64, _mode: u32) {}
+    fn set_stencil_mode(_handle: u64, _mode: u32, _rv: u32) {}
+    fn clear_stencil(_handle: u64, _val: u32) {}
+    fn set_render_state_3d(_handle: u64, _dt: u32, _dw: u32, _cm: u32, _bm: u32) {}
+    fn set_scissor(_handle: u64, _en: i32, _x: i32, _y: i32, _w: i32, _h: i32) {}
+    fn clear_active(_handle: u64, _r: u8, _g: u8, _b: u8, _a: u8) -> i32 { 1 }
+    fn offscreen_readback(_handle: u64, mut _out_rgba: [u8]) -> i32 { 1 }
+    fn has_swapchain(_handle: u64) -> i32 { 1 }
+    fn shader_create(_handle: u64, _glsl: [u8]) -> u64 { 0u64 }
+    fn shader_destroy(_handle: u64, _slot: u32, _gen: u32) -> i32 { 1 }
+    fn shader_draw(_handle: u64, _slot: u32, _gen: u32, _fb: [u8], _pb: [u8], _hd: i32, _x: f32, _y: f32, _w: f32, _h: f32) -> i32 { 1 }
+    fn shader_draw_tex(_handle: u64, _slot: u32, _gen: u32, _ts: u32, _tg: u32, _fb: [u8], _pb: [u8], _hd: i32, _x: f32, _y: f32, _w: f32, _h: f32) -> i32 { 1 }
+    fn shader_draw_tex_depth(_handle: u64, _slot: u32, _gen: u32, _ts: u32, _tg: u32, _ds: u32, _dg: u32, _fb: [u8], _pb: [u8], _hd: i32, _x: f32, _y: f32, _w: f32, _h: f32) -> i32 { 1 }
+    fn shader_draw_quads(_handle: u64, _slot: u32, _gen: u32, _ts: u32, _tg: u32, _fb: [u8], _pb: [u8], _q: [f32]) -> i32 { 1 }
+    fn set_shader_aux_texture(_handle: u64, _si: u32, _ts: u32, _tg: u32) {}
+    fn clear_shader_aux_textures(_handle: u64) {}
+    fn begin_frame(_handle: u64, _r: u8, _g: u8, _b: u8, _a: u8) -> i32 {
+        Shared.with_mutex(state) { mut s => s.begin_frames = s.begin_frames + 1u32 }
+        1
+    }
+    fn set_camera_2d(_handle: u64, _tx: f32, _ty: f32, _ox: f32, _oy: f32, _z: f32, _rs: f32, _rc: f32) {}
+    fn clear_camera_2d(_handle: u64) {}
+    fn clear_2d(_handle: u64) {}
+    fn push_triangle_2d(_handle: u64, _v0: fletch_2d.Vertex2D, _v1: fletch_2d.Vertex2D, _v2: fletch_2d.Vertex2D, _ts: u32, _tg: u32) -> i32 { 1 }
+    fn push_quad_2d(_handle: u64, _v0: fletch_2d.Vertex2D, _v1: fletch_2d.Vertex2D, _v2: fletch_2d.Vertex2D, _v3: fletch_2d.Vertex2D, _ts: u32, _tg: u32) -> i32 { 1 }
+    fn push_mesh_2d(_handle: u64, _v: [fletch_2d.Vertex2D], _i: [u32], _ts: u32, _tg: u32) -> i32 { 1 }
+    fn flush_2d(_handle: u64) -> i32 { 1 }
+    fn submit_batch(_handle: u64, _v: [VkVertex2D], _i: [u32], _c: [VkDrawCmd]) -> i32 { 1 }
+    fn submit_batch_3d(_handle: u64, _v: [VkVertex3D], _i: [u32], _c: [VkDrawCmd], _u: VkUniforms3D) -> i32 { 1 }
+    fn shadow_begin(_handle: u64, _sz: u32, _e: VkEnvShadowUniforms) -> i32 { 1 }
+    fn shadow_end(_handle: u64) -> i32 { 1 }
+    fn shadow_clear(_handle: u64) {}
+    fn set_env_3d(_handle: u64, _e: VkEnvShadowUniforms) {}
+    fn set_ext_3d(_handle: u64, _e: VkExt3DUniforms) {}
+    fn begin_shadow_cascade_3d(_handle: u64, _c: u32, _sz: u32, _e: VkEnvShadowUniforms) -> i32 { 1 }
+    fn shader3d_create(_handle: u64, _vs: [u8], _vsi: [u8], _fs: [u8]) -> u64 { 0u64 }
+    fn shader3d_destroy(_handle: u64, _slot: u32, _gen: u32) -> i32 { 1 }
+    fn set_custom_shader_3d(_handle: u64, _slot: u32, _gen: u32, _as: u32, _ag: u32, _sc: VkShader3DScene, _p: [u8]) -> i32 { 1 }
+    fn set_custom_shader_3d_slot(_handle: u64, _si: u32, _ts: u32, _tg: u32) {}
+    fn clear_custom_shader_3d(_handle: u64) {}
+    fn set_material_maps(_handle: u64, _ns: u32, _ng: u32, _ms: u32, _mg: u32, _es: u32, _eg: u32) {}
+    fn draw_skybox_3d(_handle: u64, _su: VkSkyboxUniforms, _e: VkEnvShadowUniforms) -> i32 { 1 }
+    fn submit_batch_3d_inst(_handle: u64, _v: [VkVertex3D], _i: [u32], _c: [VkDrawCmd], _in: [fletch_3d.Instance3D], _u: VkUniforms3D) -> i32 { 1 }
+    fn mesh_create(_handle: u64, _v: [VkVertex3D], _i: [u32]) -> u64 { 0u64 }
+    fn mesh_update(_handle: u64, _slot: u32, _gen: u32, _v: [VkVertex3D], _i: [u32]) -> i32 { 1 }
+    fn set_env_map_3d(_handle: u64, _slot: u32, _gen: u32) {}
+    fn mesh_destroy(_handle: u64, _slot: u32, _gen: u32) -> i32 { 1 }
+    fn mesh_valid(_handle: u64, _slot: u32, _gen: u32) -> i32 { 0 }
+    fn set_pending_tangents(_handle: u64, _t: [f32]) {}
+    fn mesh_set_tangents(_handle: u64, _slot: u32, _gen: u32, _t: [f32]) -> i32 { 1 }
+    fn set_pending_skin_palette(_handle: u64, _b: [f32]) {}
+    fn mesh_set_skin(_handle: u64, _slot: u32, _gen: u32, _j: [u8], _w: [f32]) -> i32 { 1 }
+    fn submit_mesh_3d(_handle: u64, _ms: u32, _mg: u32, _ts: u32, _tg: u32, _in: [fletch_3d.Instance3D], _u: VkUniforms3D) -> i32 { 1 }
+    fn end_frame(_handle: u64) -> i32 {
+        Shared.with_mutex(state) { mut s => s.end_frames = s.end_frames + 1u32 }
+        1
+    }
+    fn window_backend(_handle: u64) -> u32 { 1u32 }
+    fn vulkan_devices(_handle: u64) -> u32 { 1u32 }
+    fn set_mouse_cursor(_handle: u64, _cursor_id: u32) {}
+    fn set_cursor_hidden(_handle: u64, _hidden: i32) {}
+    fn set_cursor_locked(_handle: u64, _locked: i32) {}
+    fn set_title(_handle: u64, _title: str) {}
+    fn set_size(_handle: u64, w: u32, h: u32) { Shared.with_mutex(state) { mut s => s.w = w; s.h = h } }
+    fn toggle_fullscreen(_handle: u64) {}
+    fn backing_scale(_handle: u64) -> f32 { Shared.with_mutex(state) { s => s.scale } }
+    fn poll_dropped_file(_handle: u64, mut _out_utf8: [u8]) -> i32 { 0 }
+    fn get_ime_preedit(_handle: u64, mut _out_utf8: [u8], mut _cursor_out: [u32]) -> i32 { 0 }
+}
+
+test "B18P2 VkContext mock offscreen RT nesting and rt_end failure state" {
+    let st = Shared.new_mutex(MockVkState {})
+    provide { MockVkSys(st) } {
+        let ctx = VkContext.new_offscreen(160u32, 120u32)
+        assert ctx.vk_active && !ctx.frame_failed
+        let rt1 = ctx.load_render_texture(64u32, 48u32)
+        let rt2 = ctx.load_render_texture(32u32, 24u32)
+        ctx.begin_texture_mode(fletch_core.RenderTextureId.NONE)
+        assert ctx.target_stack.len() == 0u64
+        ctx.begin_texture_mode(rt1)
+        ctx.begin_texture_mode(rt2)
+        assert ctx.target_stack.len() == 2u64
+        let (aw, ah) = ctx.active_size()
+        assert aw == 32u32 && ah == 24u32
+        Shared.with_mutex(st) { mut s => s.fail_rt_end = true }
+        ctx.end_texture_mode()
+        assert ctx.frame_failed && ctx.target_stack.len() == 1u64
+        ctx.end_texture_mode()
+        assert ctx.target_stack.len() == 0u64
+        ctx.destroy()
+    }
+    Shared.release_mutex_with(move st) { move s =>
+        assert s.max_rt_depth == 2u32
+        assert s.rt_depth == 0u32
+        assert s.destroys == 1u32
+    }
+}
+
+test "B18P2 VkContext mock window relative mouse deltas and resize events" {
+    let evs: Vec<VkEvent> = [
+        VkEvent { kind: EV_KEY_DOWN, code: 65u32, a: 0.0f32, b: 0.0f32 },
+        VkEvent { kind: EV_MOUSE_MOVE, code: 0u32, a: 12.0f32, b: 24.0f32 },
+        VkEvent { kind: EV_MOUSE_MOVE, code: 1u32, a: -4.0f32, b: 6.0f32 },
+        VkEvent { kind: EV_RESIZE, code: 0u32, a: 400.0f32, b: 300.0f32 },
+        VkEvent { kind: EV_CLOSE, code: 0u32, a: 0.0f32, b: 0.0f32 },
+    ]
+    let st = Shared.new_mutex(MockVkState { events: evs })
+    provide { MockVkSys(st) } {
+        let ctx = VkContext.new("mock", 128u32, 96u32)
+        ctx.begin_drawing()
+        assert ctx.input.is_key_down(.A)
+        let mp = ctx.input.mouse_position()
+        assert std.f32.abs(mp.x - 8.0f32) < 1e-4f32 && std.f32.abs(mp.y - 30.0f32) < 1e-4f32
+        assert ctx.width == 400u32 && ctx.height == 300u32
+        assert ctx.input.is_window_resized()
+        assert ctx.input.window_should_close()
+        ctx.destroy()
+    }
+    Shared.release_mutex_with(move st) { move s =>
+        assert s.destroys == 1u32
+    }
+}

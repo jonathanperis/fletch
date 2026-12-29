@@ -85,6 +85,7 @@ FLETCH_ANDROID_DEP_LIB("aaudio");
 #define FLETCH_EV_TOUCH_UP 11u
 #define FLETCH_EV_TOUCH_MOVE 12u
 #define FLETCH_EV_TOUCH_CANCEL 13u
+#define FLETCH_EV_KEY_REPEAT 14u
 
 #define FLETCH_BACKEND_HEADLESS 0u
 #define FLETCH_BACKEND_WAYLAND 1u
@@ -454,6 +455,8 @@ uint64_t fletch_android_window_create(const char *title, uint32_t w, uint32_t h)
     win->width = w;
     win->height = h;
     win->backend = FLETCH_BACKEND_HEADLESS;
+    win->clear_rgba[3] = 255u;
+    win->pending_clear = 1;
     (void)title;
 #if FLETCH_HAVE_VULKAN
     try_init_vulkan(win);
@@ -791,7 +794,8 @@ int32_t fletch_android_handle_input_event(uint64_t handle, const AInputEvent *ev
         int32_t action = AKeyEvent_getAction(ev);
         int32_t code = AKeyEvent_getKeyCode(ev);
         if (action == AKEY_EVENT_ACTION_DOWN) {
-            linux_push_event(win, FLETCH_EV_KEY_DOWN, (uint32_t)code, 0.0f, 0.0f);
+            uint32_t kind = (AKeyEvent_getRepeatCount(ev) > 0) ? FLETCH_EV_KEY_REPEAT : FLETCH_EV_KEY_DOWN;
+            linux_push_event(win, kind, (uint32_t)code, 0.0f, 0.0f);
             return 1;
         }
         if (action == AKEY_EVENT_ACTION_UP) {
