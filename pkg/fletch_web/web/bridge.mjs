@@ -1760,7 +1760,15 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
       };
       if (ge.grown) { rebuildC3dUBgs(); rebuildEnvBgs(shadowView || dummyShadowView); }
       envC1Staging.set(envStaging.subarray(0, M15_ENV_BYTES), 0);
-      if (ex.csmEnabled) envC1Staging.set(ext3dStaging.subarray(80, 144), 0);
+      if (ex.csmEnabled) {
+        let csmOff = -1;
+        for (let ei = 0; ei < extCount; ei++) {
+          const base = ei * M15_EXT3D_STRIDE;
+          if (ext3dPerRtF32[(base >>> 2) + 36] > 0.5) { csmOff = base; break; }
+        }
+        if (csmOff >= 0) envC1Staging.set(ext3dPerRtStaging.subarray(csmOff + 80, csmOff + 144), 0);
+        else envC1Staging.set(ext3dStaging.subarray(80, 144), 0);
+      }
       device.queue.writeBuffer(ubEnvC1, 0, envC1Staging);
       const c3dCount = Math.floor(c3dDrawsStaging.byteLength / M15_C3D_DRAW_BYTES);
       if (c3dCount > 0) {
@@ -3168,11 +3176,16 @@ export async function mountM15Web({
   if (typeof e.__wasm_call_ctors === "function") e.__wasm_call_ctors();
 
   const s = allocM15Scratch(e, limits);
+  let ro = null;
   let backend = null;
+  const wrappedOnFallback = (ev) => {
+    if (ro && ev && ev.canvas) { ro.disconnect(); ro.observe(ev.canvas); }
+    if (typeof onFallback === "function") onFallback(ev);
+  };
   try {
     backend = await createM15WebRenderer({
       canvas, width, height, preferredBackend, allowSoftwareAdapter,
-      fallbackOnLost, onFallback, onDeviceLost, onUncapturedError,
+      fallbackOnLost, onFallback: wrappedOnFallback, onDeviceLost, onUncapturedError,
       onContextLost, onContextRestored,
     });
   } catch (err) {
@@ -3180,7 +3193,6 @@ export async function mountM15Web({
     throw err;
   }
 
-  let ro = null;
   if (observeResize && typeof ResizeObserver === "function") {
     ro = new ResizeObserver((entries) => {
       const cr = entries && entries[0] && entries[0].contentRect;
@@ -3188,7 +3200,7 @@ export async function mountM15Web({
         backend.resize(cr.width, cr.height, (typeof window !== "undefined" && window.devicePixelRatio) || 1);
       }
     });
-    ro.observe(canvas);
+    ro.observe(backend.canvas);
   }
 
   let tick = 0;

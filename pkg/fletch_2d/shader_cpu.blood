@@ -162,17 +162,42 @@ priv fn TswParser.expect_ident(mut p: TswParser) -> str fails { ShaderError } {
 }
 
 priv fn TswParser.skip_type(mut p: TswParser) {
-    if p.cur().kind == shader.T_IDENT {
-        p.pos += 1u64
-        if p.eat_punct("<") {
-            let depth: u32 = 1u32
-            while depth > 0u32 && p.cur().kind != shader.T_EOF {
-                if p.eat_punct("<") { depth += 1u32 }
-                else if p.eat_punct(">") { depth -= 1u32 }
-                else { p.pos += 1u64 }
+    let _ = p.read_type_elem_kind()
+}
+
+// Reads a WGSL type annotation, returning 0=none, 1=K_F, 2=K_I, 3=K_U, 4=K_B.
+priv fn TswParser.read_type_elem_kind(mut p: TswParser) -> u32 {
+    if p.cur().kind != shader.T_IDENT { return 0u32 }
+    let nm = p.tok_text(p.cur())
+    p.pos += 1u64
+    let kind: u32 = match nm {
+        "f32" | "vec2f" | "vec3f" | "vec4f" => 1u32,
+        "i32" | "vec2i" | "vec3i" | "vec4i" => 2u32,
+        "u32" | "vec2u" | "vec3u" | "vec4u" => 3u32,
+        "bool" | "vec2b" | "vec3b" | "vec4b" => 4u32,
+        _ => 0u32,
+    }
+    if p.eat_punct("<") {
+        let inner_k = if (nm == "vec2" || nm == "vec3" || nm == "vec4") && p.cur().kind == shader.T_IDENT {
+            match p.tok_text(p.cur()) {
+                "f32" => 1u32,
+                "i32" => 2u32,
+                "u32" => 3u32,
+                "bool" => 4u32,
+                _ => 0u32,
             }
+        } else {
+            0u32
+        }
+        if inner_k != 0u32 { kind = inner_k }
+        let depth: u32 = 1u32
+        while depth > 0u32 && p.cur().kind != shader.T_EOF {
+            if p.eat_punct("<") { depth += 1u32 }
+            else if p.eat_punct(">") { depth -= 1u32 }
+            else { p.pos += 1u64 }
         }
     }
+    kind
 }
 
 priv fn TswParser.skip_attrs(mut p: TswParser) {
@@ -371,15 +396,21 @@ priv fn TswParser.parse_stmt(mut p: TswParser, depth: u32) -> u32 fails { Shader
     if p.is_kw("let") || p.is_kw("var") || p.is_kw("const") {
         p.pos += 1u64
         let name = p.expect_ident()?
-        if p.eat_punct(":") { p.skip_type() }
+        let decl_k: u32 = if p.eat_punct(":") { p.read_type_elem_kind() } else { 0u32 }
         let init_e = if p.eat_punct("=") {
             p.parse_expr(depth + 1u32)?
         } else {
-            p.add_lit_expr(shader.vzero())
+            let zval = match decl_k {
+                2u32 => shader.vint(shader.K_I, 1u8, 0u32, 0u32, 0u32, 0u32),
+                3u32 => shader.vint(shader.K_U, 1u8, 0u32, 0u32, 0u32, 0u32),
+                4u32 => shader.vint(shader.K_B, 1u8, 0u32, 0u32, 0u32, 0u32),
+                _ => shader.vzero(),
+            }
+            p.add_lit_expr(zval)
         }
         let _ = p.eat_punct(";")
         let ni = p.intern_name(move name)
-        return p.add_stmt(TswStmt { op: TSW_S_LET, a: ni, b: init_e, c: 0u32, d: 0u32, n: 0u32 })
+        return p.add_stmt(TswStmt { op: TSW_S_LET, a: ni, b: init_e, c: decl_k, d: 0u32, n: 0u32 })
     }
     if p.is_kw("return") {
         p.pos += 1u64
@@ -961,11 +992,27 @@ priv fn tsw_eval_bin(op: str, a: shader.V, b: shader.V) -> shader.V {
         let b_int_cmp = b.k == shader.K_I || b.k == shader.K_U || b.k == shader.K_A || b.k == shader.K_B
         let out = shader.vint(shader.K_B, n, 0u32, 0u32, 0u32, 0u32)
         if a_int_cmp && b_int_cmp {
+            if a.k == shader.K_A && b.k == shader.K_A {
+                let hit = if op == "<" { a.ai < b.ai }
+                    else if op == "<=" { a.ai <= b.ai }
+                    else if op == ">" { a.ai > b.ai }
+                    else if op == ">=" { a.ai >= b.ai }
+                    else if op == "==" { a.ai == b.ai }
+                    else { a.ai != b.ai }
+                out.set_u(0u8, if hit { 1u32 } else { 0u32 })
+                return out
+            }
             let use_signed = (a.k == shader.K_I || b.k == shader.K_I) && a.k != shader.K_U && b.k != shader.K_U
+            let cmp_k = if use_signed { shader.K_I }
+                else if a.k == shader.K_U || b.k == shader.K_U { shader.K_U }
+                else if a.k == shader.K_B && b.k == shader.K_B { shader.K_B }
+                else { shader.K_I }
+            let ca = if a.k == shader.K_A { a.to_kind(cmp_k) } else { a }
+            let cb = if b.k == shader.K_A { b.to_kind(cmp_k) } else { b }
             for i in 0..n {
                 let hit = if use_signed {
-                    let xi = a.u(i).to_i32()
-                    let yi = b.u(i).to_i32()
+                    let xi = ca.u(i).to_i32()
+                    let yi = cb.u(i).to_i32()
                     if op == "<" { xi < yi }
                         else if op == "<=" { xi <= yi }
                         else if op == ">" { xi > yi }
@@ -973,8 +1020,8 @@ priv fn tsw_eval_bin(op: str, a: shader.V, b: shader.V) -> shader.V {
                         else if op == "==" { xi == yi }
                         else { xi != yi }
                 } else {
-                    let xu = a.u(i)
-                    let yu = b.u(i)
+                    let xu = ca.u(i)
+                    let yu = cb.u(i)
                     if op == "<" { xu < yu }
                         else if op == "<=" { xu <= yu }
                         else if op == ">" { xu > yu }
@@ -1286,6 +1333,16 @@ priv fn tsw_exec_stmt(
     if st.op == TSW_S_LET {
         let name = prog.names[st.a.to_u64()]
         let v = tsw_eval_expr(prog, mut vm, local_base, st.b, frame, schema, params, textures, tex, depth_tex, shadow_map, shadow_w, shadow_h)
+        if st.c != 0u32 && (v.k == shader.K_A || v.k == shader.K_AF) {
+            let tk = match st.c {
+                1u32 => shader.K_F,
+                2u32 => shader.K_I,
+                3u32 => shader.K_U,
+                4u32 => shader.K_B,
+                _ => v.k,
+            }
+            v = v.to_kind(tk)
+        }
         vm.locals.push(TswLocal { name: name.clone(), val: v })
     } else if st.op == TSW_S_ASSIGN {
         let name = prog.names[st.a.to_u64()]
