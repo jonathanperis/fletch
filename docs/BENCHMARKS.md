@@ -89,17 +89,17 @@ Always account for **total transfer** (`.wasm` plus shared modular JS host modul
 | Artifact | Raw Bytes | Gzip (`-9`, Node `zlib`) | Imports | Notes |
 |---|---:|---:|---:|---|
 | `nebula_drift_web.wasm` | `308,318 B` | `119,983 B` | **0** | Playable 3D canyon flyer |
-| `terra_bot_web.wasm` | `807,033 B` | `317,777 B` | **0** | Playable 3D sandbox |
-| `collision_arena_web.wasm` | `967,305 B` | `384,308 B` | **0** | 4-scenario 3D physics & CCD showcase |
-| `lantern_hollow_web.wasm` | `1,347,051 B` | `484,454 B` | **0** | 2D indie craft showcase: ShaderQuad2D, stencil masking, sample_screen refraction |
-| `fletch_web.wasm` | `1,709,497 B` | `587,275 B` | **0** | PBR diorama + GPU skeletal skinning demo |
+| `terra_bot_web.wasm` | `807,933 B` | `318,203 B` | **0** | Playable 3D sandbox |
+| `collision_arena_web.wasm` | `968,201 B` | `384,795 B` | **0** | 4-scenario 3D physics & CCD showcase |
+| `lantern_hollow_web.wasm` | `1,353,810 B` | `487,670 B` | **0** | 2D indie craft showcase: ShaderQuad2D, stencil masking, sample_screen refraction |
+| `fletch_web.wasm` | `1,716,473 B` | `589,390 B` | **0** | PBR diorama + GPU skeletal skinning demo |
 | `bridge.mjs` *(initial WebGPU host)* | `148,411 B` | `33,923 B` | — | Core WebGPU + input + audio host |
 | `wgsl.mjs` *(initial WebGPU shaders)* | `70,541 B` | `15,376 B` | — | WGSL shader modules |
 | `audio_worklet.js` *(initial audio)* | `3,695 B` | `1,058 B` | — | `1024`-frame low-water AudioWorklet ring |
-| `webgl2.mjs` *(lazy fallback)* | `146,930 B` | `29,924 B` | — | Loaded only when WebGPU is unavailable |
+| `webgl2.mjs` *(lazy fallback)* | `148,891 B` | `30,312 B` | — | Loaded only when WebGPU is unavailable |
 | `demos.mjs` *(demo harness)* | `41,483 B` | `6,690 B` | — | Site demo switcher & UI glue |
 
-**Shared initial WebGPU JS payload:** `222,647 B` raw / `50,357 B` gzip (`411,060 B` / `86,971 B` gzip incl. lazy `webgl2.mjs` and site-only `demos.mjs`). All gzip-9 figures use Node `zlib.gzipSync({ level: 9 })`, matching `site/scripts/gen-api-docs.mjs` and `site/src/data/web-host-sizes.json`.
+**Shared initial WebGPU JS payload:** `222,647 B` raw / `50,357 B` gzip (`413,021 B` / `87,359 B` gzip incl. lazy `webgl2.mjs` and site-only `demos.mjs`). All gzip-9 figures use Node `zlib.gzipSync({ level: 9 })`, matching `site/scripts/gen-api-docs.mjs` and `site/src/data/web-host-sizes.json`.
 
 ### Steady-State Wasm32 CPU Frame Timing (`1280×720`, Node V8, 5 warmup + 50 frames)
 

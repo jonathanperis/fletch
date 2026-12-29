@@ -414,21 +414,14 @@ pub fn Mixer.commit_prepared_crossfade(
     if !m.is_music_valid(to_id) { return (false, .None) }
     let dur = safe_clamp(duration_sec, 0.0f32, 600.0f32, 0.0f32)
     let sr = m.sample_rate.to_f32()
-    if dur <= 0.0f32 || sr <= 0.0f32 {
-        if m.is_music_valid(from_id) && (from_id.id != to_id.id || from_id.gen != to_id.gen) {
-            m.stop_music(from_id)
-        }
-        m.play_music(to_id)
-        return (true, .None)
-    }
-    let total_f = std.num.max((dur * sr).to_u64(), 1u64)
     let retired: Option<RetiredMusic> = .None
     let ti = to_id.id.to_u64()
-    if !m.music[ti].playing {
-        let ls = m.music[ti].loop_start_frame
-        let next_buf_frames: u64 = 0u64
-        let next_buf_pos: f64 = 0.0
-        let next_played: f64 = ls.to_f64()
+    let was_playing = m.music[ti].playing
+    let ls = m.music[ti].loop_start_frame
+    let next_buf_frames: u64 = 0u64
+    let next_buf_pos: f64 = 0.0
+    let next_played: f64 = ls.to_f64()
+    if !was_playing {
         match prep_opt {
             .Some(prep) => {
                 if m.music[ti].kind == prep.kind {
@@ -461,6 +454,30 @@ pub fn Mixer.commit_prepared_crossfade(
                 }
             }
         }
+    }
+    if dur <= 0.0f32 || sr <= 0.0f32 {
+        if !was_playing {
+            m.music[ti].played_frames = next_played
+            m.music[ti].buf_pos = next_buf_pos
+            m.music[ti].buf_frames = next_buf_frames
+            m.music[ti].loop_xf_rem = 0u64
+            m.music[ti].playing = true
+        }
+        m.music[ti].paused = false
+        m.music[ti].fade_start_gain = 1.0f32
+        m.music[ti].fade_cur_gain = 1.0f32
+        m.music[ti].fade_target_gain = 1.0f32
+        m.music[ti].fade_elapsed_frames = 0u64
+        m.music[ti].fade_total_frames = 0u64
+        m.music[ti].fade_active = false
+        m.music[ti].stop_on_fade_end = false
+        if m.is_music_valid(from_id) && (from_id.id != to_id.id || from_id.gen != to_id.gen) {
+            m.stop_music(from_id)
+        }
+        return (true, retired)
+    }
+    let total_f = std.num.max((dur * sr).to_u64(), 1u64)
+    if !was_playing {
         m.music[ti].played_frames = next_played
         m.music[ti].buf_pos = next_buf_pos
         m.music[ti].buf_frames = next_buf_frames
@@ -640,7 +657,6 @@ pub fn host_crossfade_music(
     to_id: MusicId,
     duration_sec: f32,
 ) -> bool {
-    let dur = safe_clamp(duration_sec, 0.0f32, 600.0f32, 0.0f32)
     let (valid, playing, ls) = with_mixer_box(raw, key) { mut m =>
         if !m.is_music_valid(to_id) { (false, false, 0u64) }
         else {
@@ -649,7 +665,7 @@ pub fn host_crossfade_music(
         }
     }
     if !valid { return false }
-    let prep_opt: Option<PreparedSeek> = if dur > 0.0f32 && !playing {
+    let prep_opt: Option<PreparedSeek> = if !playing {
         let src_opt = Shared.with_mutex(sources) { src => src.get(to_id) }
         match src_opt {
             .Some((kind, sr, total, bytes)) => {
