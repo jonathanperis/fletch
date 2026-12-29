@@ -2014,6 +2014,12 @@ static BOOL encode_empty_clear(FLETCH_MTL_CTX *ctx) {
     }
     [enc endEncoding];
     ctx->frameEncoderCount += 1u;
+    if (ctx->rtDepth > 0) {
+        int32_t rti = ctx->rtStack[ctx->rtDepth - 1];
+        if (rti >= 0 && (size_t)rti < ctx->rtLen && ctx->rtSlots[rti].alive && ctx->rtSlots[rti].msaaSamples > 1u && ctx->rtSlots[rti].msaaMemoryless) {
+            ctx->rtSlots[rti].msaaHasDrawn = 1u;
+        }
+    }
     mark_active_cleared(ctx);
     return YES;
 }
@@ -4604,6 +4610,7 @@ void FLETCH_MTL_FN(shadow_clear)(uint64_t handle) {
     ctx->shadowCascade = 0u;
     ctx->env3d.shadow_params[0] = 0.0f;
     ctx->ext3d.csm_params[0] = 0.0f;
+    ctx->ext3d.csm_params[2] = 0.0f;
 }
 
 void FLETCH_MTL_FN(set_env_3d)(uint64_t handle, const FletchEnvShadowUniforms *env) {

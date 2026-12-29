@@ -1204,6 +1204,8 @@ typedef struct FletchWinCtx {
     RECT saved_rect;
     DWORD saved_style;
     HCURSOR current_cursor;
+    HCURSOR cursor_grab;
+    HCURSOR cursor_grabbing;
     uint32_t cursor_id;
     int32_t cursor_hidden;
     int32_t cursor_locked;
@@ -2682,6 +2684,17 @@ void fletch_win_destroy(uint64_t handle) {
         }
     }
     if (c->staging_tex != NULL) { ID3D11Texture2D_Release(c->staging_tex); c->staging_tex = NULL; }
+    if (c->raw_input_registered) {
+        RAWINPUTDEVICE rid;
+        rid.usUsagePage = 0x01u;
+        rid.usUsage = 0x02u;
+        rid.dwFlags = RIDEV_REMOVE;
+        rid.hwndTarget = NULL;
+        (void)RegisterRawInputDevices(&rid, 1u, sizeof(rid));
+        c->raw_input_registered = 0;
+    }
+    if (c->cursor_grab != NULL) { DestroyCursor(c->cursor_grab); c->cursor_grab = NULL; }
+    if (c->cursor_grabbing != NULL) { DestroyCursor(c->cursor_grabbing); c->cursor_grabbing = NULL; }
     win_release_targets(c);
     if (c->swap != NULL) { IDXGISwapChain_Release(c->swap); c->swap = NULL; }
     if (c->ic != NULL) { ID3D11DeviceContext_Release(c->ic); c->ic = NULL; }
@@ -3628,25 +3641,69 @@ float fletch_win_backing_scale(uint64_t handle) {
     return fletch_win_query_dpi_scale(c->hwnd);
 }
 
+static HCURSOR win_create_hand_cursor(int closed) {
+    /* 32x32 1bpp AND/XOR masks (MSB first) for open-hand Grab and closed-hand Grabbing. */
+    uint8_t and_mask[128];
+    uint8_t xor_mask[128];
+    memset(and_mask, 0xFF, sizeof(and_mask));
+    memset(xor_mask, 0x00, sizeof(xor_mask));
+    static const uint16_t open_out[16] = {
+        0x0300u, 0x0C80u, 0x1B60u, 0x1B68u, 0x1FF4u, 0x1FF4u, 0x7FFCu, 0xCFFCu,
+        0xE7FCu, 0x7FF8u, 0x3FF8u, 0x1FF0u, 0x0FF0u, 0x07E0u, 0x07E0u, 0x0000u,
+    };
+    static const uint16_t open_in[16] = {
+        0x0000u, 0x0300u, 0x0480u, 0x0490u, 0x0008u, 0x0008u, 0x0008u, 0x3008u,
+        0x1808u, 0x0010u, 0x0010u, 0x0020u, 0x0020u, 0x0000u, 0x0000u, 0x0000u,
+    };
+    static const uint16_t shut_out[16] = {
+        0x0000u, 0x0000u, 0x0000u, 0x0660u, 0x1FF8u, 0x3FFCu, 0x7FFCu, 0x7FFCu,
+        0x7FFCu, 0x3FF8u, 0x1FF8u, 0x0FF0u, 0x07E0u, 0x07E0u, 0x0000u, 0x0000u,
+    };
+    static const uint16_t shut_in[16] = {
+        0x0000u, 0x0000u, 0x0000u, 0x0000u, 0x0660u, 0x1990u, 0x3008u, 0x3008u,
+        0x3008u, 0x1810u, 0x0010u, 0x0020u, 0x0020u, 0x0000u, 0x0000u, 0x0000u,
+    };
+    const uint16_t *om = closed ? shut_out : open_out;
+    const uint16_t *im = closed ? shut_in : open_in;
+    for (int y = 0; y < 16; y++) {
+        uint16_t a_bits = (uint16_t)(~om[y]);
+        uint16_t x_bits = im[y];
+        and_mask[y * 4 + 0] = (uint8_t)((a_bits >> 8) & 0xFFu);
+        and_mask[y * 4 + 1] = (uint8_t)(a_bits & 0xFFu);
+        xor_mask[y * 4 + 0] = (uint8_t)((x_bits >> 8) & 0xFFu);
+        xor_mask[y * 4 + 1] = (uint8_t)(x_bits & 0xFFu);
+    }
+    return CreateCursor(GetModuleHandleW(NULL), 8, 8, 32, 32, and_mask, xor_mask);
+}
+
 void fletch_win_set_mouse_cursor(uint64_t handle, uint32_t cursor_id) {
     if (handle == 0u) return;
     FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
-    LPCWSTR idc = MAKEINTRESOURCEW(32512);
-    switch (cursor_id) {
-        case 1u: idc = MAKEINTRESOURCEW(32649); break; /* IDC_HAND */
-        case 2u: idc = MAKEINTRESOURCEW(32513); break; /* IDC_IBEAM */
-        case 3u: idc = MAKEINTRESOURCEW(32515); break; /* IDC_CROSS */
-        case 4u: idc = MAKEINTRESOURCEW(32644); break; /* IDC_SIZEWE */
-        case 5u: idc = MAKEINTRESOURCEW(32645); break; /* IDC_SIZENS */
-        case 6u: idc = MAKEINTRESOURCEW(32643); break; /* IDC_SIZENESW */
-        case 7u: idc = MAKEINTRESOURCEW(32642); break; /* IDC_SIZENWSE */
-        case 8u: idc = MAKEINTRESOURCEW(32649); break; /* IDC_HAND */
-        case 9u: idc = MAKEINTRESOURCEW(32646); break; /* IDC_SIZEALL */
-        case 10u: idc = MAKEINTRESOURCEW(32648); break; /* IDC_NO */
-        default: idc = MAKEINTRESOURCEW(32512); break; /* IDC_ARROW */
+    HCURSOR hc = NULL;
+    if (cursor_id == 8u) {
+        if (c->cursor_grab == NULL) c->cursor_grab = win_create_hand_cursor(0);
+        hc = c->cursor_grab;
+    } else if (cursor_id == 9u) {
+        if (c->cursor_grabbing == NULL) c->cursor_grabbing = win_create_hand_cursor(1);
+        hc = c->cursor_grabbing;
+    }
+    if (hc == NULL) {
+        LPCWSTR idc = MAKEINTRESOURCEW(32512);
+        switch (cursor_id) {
+            case 1u: idc = MAKEINTRESOURCEW(32649); break; /* IDC_HAND */
+            case 2u: idc = MAKEINTRESOURCEW(32513); break; /* IDC_IBEAM */
+            case 3u: idc = MAKEINTRESOURCEW(32515); break; /* IDC_CROSS */
+            case 4u: idc = MAKEINTRESOURCEW(32644); break; /* IDC_SIZEWE */
+            case 5u: idc = MAKEINTRESOURCEW(32645); break; /* IDC_SIZENS */
+            case 6u: idc = MAKEINTRESOURCEW(32643); break; /* IDC_SIZENESW */
+            case 7u: idc = MAKEINTRESOURCEW(32642); break; /* IDC_SIZENWSE */
+            case 10u: idc = MAKEINTRESOURCEW(32648); break; /* IDC_NO */
+            default: idc = MAKEINTRESOURCEW(32512); break; /* IDC_ARROW */
+        }
+        hc = LoadCursorW(NULL, idc);
     }
     c->cursor_id = cursor_id;
-    c->current_cursor = LoadCursorW(NULL, idc);
+    c->current_cursor = hc;
     if (!c->offscreen && !c->cursor_hidden && c->current_cursor != NULL) {
         SetCursor(c->current_cursor);
     }
@@ -5670,6 +5727,7 @@ int32_t fletch_win_shader_destroy(uint64_t handle, uint32_t slot, uint32_t gen) 
     return 1;
 }
 
+/* Draws a batch of instanced 2D custom shader quads (64 B per quad: rect, UV, tint, aux). */
 int32_t fletch_win_shader_draw_quads(
     uint64_t handle,
     uint32_t slot,
@@ -5683,6 +5741,7 @@ int32_t fletch_win_shader_draw_quads(
     const float *quads_f32,
     size_t quads_f32_len
 ) {
+    /* Validate state and flush pending 2D batches before switching to the quad pipeline. */
     if (handle == 0u || gen == 0u || frame_bytes == NULL || frame_len < 32u) return 0;
     size_t quad_count = quads_f32_len / 16u;
     if (quad_count == 0u || quads_f32 == NULL) return 1;
@@ -5697,6 +5756,7 @@ int32_t fletch_win_shader_draw_quads(
     win_active_target(c, &rtv, &dsv, &aw, &ah);
     if (rtv == NULL || aw == 0u || ah == 0u) return 0;
 
+    /* Clip scissor rectangle in physical target pixels. */
     int64_t x0 = 0, y0 = 0, x1 = (int64_t)aw, y1 = (int64_t)ah;
     if (c->scissor_enabled) {
         int64_t sx0 = (int64_t)c->scissor_x, sy0 = (int64_t)c->scissor_y;
@@ -5710,6 +5770,7 @@ int32_t fletch_win_shader_draw_quads(
     D3D11_RECT sc;
     sc.left = (LONG)x0; sc.top = (LONG)y0; sc.right = (LONG)x1; sc.bottom = (LONG)y1;
 
+    /* Grow dynamic instance buffer on demand and upload packed quad descriptors. */
     size_t quad_bytes = quad_count * 64u;
     if (quad_bytes > (size_t)UINT_MAX) return 0;
     if (c->vb_sh_quad == NULL || quad_bytes > c->vb_sh_quad_cap) {
@@ -5734,6 +5795,7 @@ int32_t fletch_win_shader_draw_quads(
     memcpy(mapped.pData, quads_f32, quad_bytes);
     ID3D11DeviceContext_Unmap(c->ic, (ID3D11Resource *)c->vb_sh_quad, 0u);
 
+    /* Upload frame/params constant buffers and resolve source texture SRV. */
     uint8_t params_buf[4096];
     memset(params_buf, 0, sizeof(params_buf));
     size_t copy_n = (params_bytes != NULL && params_len > 0u) ? (params_len < sizeof(params_buf) ? params_len : sizeof(params_buf)) : 0u;

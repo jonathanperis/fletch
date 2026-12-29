@@ -364,6 +364,9 @@ priv fn s3d_type_from_name(name: str) -> u8 {
         "vec2u" => S3D_T_VEC2U,
         "vec3u" => S3D_T_VEC3U,
         "vec4u" => S3D_T_VEC4U,
+        "vec2b" => S3D_T_VEC2B,
+        "vec3b" => S3D_T_VEC3B,
+        "vec4b" => S3D_T_VEC4B,
         "mat3x3f" => S3D_T_MAT3F,
         "mat4x4f" => S3D_T_MAT4F,
         _ => S3D_T_UNKNOWN,
@@ -563,7 +566,7 @@ priv fn S3dParser.parse_type_ex(mut p: S3dParser) -> (u8, u32) fails { fletch_2d
     if (name == "vec2" || name == "vec3" || name == "vec4") && p.eat_punct("<") {
         let elem = p.expect_ident()?
         p.expect_punct(">")?
-        let suf = if elem == "f32" { "f" } else if elem == "i32" { "i" } else if elem == "u32" { "u" } else {
+        let suf = if elem == "f32" { "f" } else if elem == "i32" { "i" } else if elem == "u32" { "u" } else if elem == "bool" { "b" } else {
             fail fletch_2d.ShaderError.CompileFailed { message: "unsupported vector element type '${elem}' in 3D WGSL shader" }
         }
         return (s3d_type_from_name("${name}${suf}"), 0u32)
@@ -684,11 +687,16 @@ priv fn S3dParser.parse_primary(mut p: S3dParser, depth: u32) -> u32 fails { fle
         if (name == "vec2" || name == "vec3" || name == "vec4") && p.eat_punct("<") {
             let elem = p.expect_ident()?
             p.expect_punct(">")?
-            let suf = if elem == "i32" { "i" } else if elem == "u32" { "u" } else { "f" }
+            let suf = if elem == "f32" { "f" } else if elem == "i32" { "i" } else if elem == "u32" { "u" } else if elem == "bool" { "b" } else {
+                fail fletch_2d.ShaderError.CompileFailed { message: "unsupported vector element type '${elem}' in 3D WGSL shader" }
+            }
             call_name = "${name}${suf}"
         } else if (name == "mat3x3" || name == "mat4x4") && p.eat_punct("<") {
-            let _ = p.expect_ident()?
+            let elem = p.expect_ident()?
             p.expect_punct(">")?
+            if elem != "f32" {
+                fail fletch_2d.ShaderError.CompileFailed { message: "unsupported matrix element type '${elem}' in 3D WGSL shader" }
+            }
             call_name = "${name}f"
         }
         if p.eat_punct("(") {
@@ -2773,11 +2781,6 @@ priv fn s3d_emit_env_and_fog_helpers(tgt: u8) -> str {
     // Sky uniforms (`sky_zenith`, `sky_horizon`, `sky_ground`, `sun_dir_ibl`) are frame-global across `f3d_eval_sky_raw`, `f3d_sample_sky_ibl`, and fog sky-blend.
     out.push("  if (sblend > 0.0${f}) {\n")
     out.push("    ${s3d_t_vdecl(t, t.vec3_t, "scol", "clamp(f3d_eval_sky_raw(wpos - ${t.cam_pos}.xyz, 0.0${f}${env_call_arg}), ${v3_0}, ${s3d_t_v3s(t, "${t.env_u3d_p}.x")})")}\n")
-    out.push("    if (${t.env_u3d_p}.x <= 1.5${f}) {\n")
-    out.push("      ${s3d_t_decl(t, t.vec3_t, "sl", "clamp(scol, ${v3_0}, ${s3d_t_v3s(t, "1.0${f}")})")}\n")
-    out.push("      ${s3d_t_decl(t, t.vec3_t, "slo", "sl * 12.92${f}")}\n")
-    out.push("      ${s3d_t_decl(t, t.vec3_t, "shi", "pow(sl, ${s3d_t_v3s(t, "0.41666667${f}")}) * 1.055${f} - ${s3d_t_v3s(t, "0.055${f}")}")}\n")
-    out.push("      scol = ${s3d_t_v3(t, s3d_t_sel(t, "shi.x", "slo.x", "sl.x <= 0.0031308${f}"), s3d_t_sel(t, "shi.y", "slo.y", "sl.y <= 0.0031308${f}"), s3d_t_sel(t, "shi.z", "slo.z", "sl.z <= 0.0031308${f}"))};\n    }\n")
     out.push("    fcol = ${t.mix_fn}(fcol, scol, sblend);\n  }\n")
     out.push("  return ${t.mix_fn}(col, fcol, ff);\n}\n")
     out
@@ -3974,6 +3977,33 @@ priv fn s3d_eval_call(
     }
     if ct != S3D_T_UNKNOWN {
         let lanes = s3d_type_lanes(ct)
+        if s3d_type_is_bool(ct) {
+            if av.len() == 1u64 && s3d_type_lanes(av[0u64].ty) == 1u8 {
+                let b0 = if s3d_type_is_bool(av[0u64].ty) || s3d_type_is_int(av[0u64].ty) || s3d_type_is_uint(av[0u64].ty) {
+                    if av[0u64].u0 != 0u32 { 1u32 } else { 0u32 }
+                } else {
+                    if av[0u64].f0 != 0.0f32 { 1u32 } else { 0u32 }
+                }
+                return s3d_vi(ct, b0, b0, b0, b0)
+            }
+            let out_b: [u32; 4] = [0u32; 4]
+            let kb: u8 = 0u8
+            for i in 0..av.len() {
+                let al = s3d_type_lanes(av[i].ty)
+                let src_u = s3d_type_is_bool(av[i].ty) || s3d_type_is_int(av[i].ty) || s3d_type_is_uint(av[i].ty)
+                for j in 0..al {
+                    if kb < lanes {
+                        out_b[kb.to_u64()] = if src_u {
+                            if s3d_val_ulane(av[i], j) != 0u32 { 1u32 } else { 0u32 }
+                        } else {
+                            if s3d_val_lane(av[i], j) != 0.0f32 { 1u32 } else { 0u32 }
+                        }
+                        kb += 1u8
+                    }
+                }
+            }
+            return s3d_vi(ct, out_b[0], out_b[1], out_b[2], out_b[3])
+        }
         if s3d_type_is_int(ct) || s3d_type_is_uint(ct) {
             let is_i = s3d_type_is_int(ct)
             if av.len() == 1u64 && s3d_type_lanes(av[0u64].ty) == 1u8 {

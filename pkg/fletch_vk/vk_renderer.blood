@@ -123,6 +123,61 @@ priv fn pack_vk_light_dir_range(lt: fletch_3d.Light3D) -> [f32; 4] {
     [d.x, d.y, d.z, lt.range]
 }
 
+priv fn pack_vk_uniforms_3d(
+    vp: math.Mat4,
+    cam_pos: math.Vec3,
+    rig: view fletch_3d.LightRig,
+    mat: fletch_3d.Material3D,
+    live_maps: fletch_3d.PbrMaterialMaps,
+) -> VkUniforms3D {
+    let l0 = rig.lights[0u64]
+    let l1 = rig.lights[1u64]
+    let l2 = rig.lights[2u64]
+    let l3 = rig.lights[3u64]
+    VkUniforms3D {
+        mvp_x: [vp.x_axis.x, vp.x_axis.y, vp.x_axis.z, vp.x_axis.w],
+        mvp_y: [vp.y_axis.x, vp.y_axis.y, vp.y_axis.z, vp.y_axis.w],
+        mvp_z: [vp.z_axis.x, vp.z_axis.y, vp.z_axis.z, vp.z_axis.w],
+        mvp_w: [vp.w_axis.x, vp.w_axis.y, vp.w_axis.z, vp.w_axis.w],
+        camera_pos: [cam_pos.x, cam_pos.y, cam_pos.z, live_maps.flags_f32()],
+        ambient: [
+            rig.ambient_color.r.to_f32() / 255.0f32,
+            rig.ambient_color.g.to_f32() / 255.0f32,
+            rig.ambient_color.b.to_f32() / 255.0f32,
+            rig.ambient_strength,
+        ],
+        mat_albedo: [
+            mat.albedo.r.to_f32() / 255.0f32,
+            mat.albedo.g.to_f32() / 255.0f32,
+            mat.albedo.b.to_f32() / 255.0f32,
+            mat.albedo.a.to_f32() / 255.0f32,
+        ],
+        mat_pbr: [mat.metallic, mat.roughness, mat.specular, mat.emissive_strength],
+        mat_emissive: [
+            mat.emissive.r.to_f32() / 255.0f32,
+            mat.emissive.g.to_f32() / 255.0f32,
+            mat.emissive.b.to_f32() / 255.0f32,
+            live_maps.sanitized_normal_scale(),
+        ],
+        l0_pos_kind: pack_vk_light_pos_kind(l0),
+        l0_dir_range: pack_vk_light_dir_range(l0),
+        l0_color_int: pack_vk_light_color_int(l0),
+        l0_cone: [l0.inner_cos, l0.outer_cos, 0.0f32, 0.0f32],
+        l1_pos_kind: pack_vk_light_pos_kind(l1),
+        l1_dir_range: pack_vk_light_dir_range(l1),
+        l1_color_int: pack_vk_light_color_int(l1),
+        l1_cone: [l1.inner_cos, l1.outer_cos, 0.0f32, 0.0f32],
+        l2_pos_kind: pack_vk_light_pos_kind(l2),
+        l2_dir_range: pack_vk_light_dir_range(l2),
+        l2_color_int: pack_vk_light_color_int(l2),
+        l2_cone: [l2.inner_cos, l2.outer_cos, 0.0f32, 0.0f32],
+        l3_pos_kind: pack_vk_light_pos_kind(l3),
+        l3_dir_range: pack_vk_light_dir_range(l3),
+        l3_color_int: pack_vk_light_color_int(l3),
+        l3_cone: [l3.inner_cos, l3.outer_cos, live_maps.sanitized_occlusion(), 0.0f32],
+    }
+}
+
 priv fn pack_vk_light_color_int(lt: fletch_3d.Light3D) -> [f32; 4] {
     [
         lt.color.r.to_f32() / 255.0f32,
@@ -351,6 +406,7 @@ pub fn VkContext.begin_shadow_pass_3d(mut ctx: VkContext, config: fletch_3d.Shad
         }
         let env = pack_vk_env(ctx.shadow_cfg, ctx.skybox, ctx.has_ibl, ctx.batch3d.pbr_maps.occlusion_strength)
         ctx.csm_cfg.enabled = false
+        ctx.csm_cfg.pcss_radius = 0.0f32
         ctx.sync_ext_3d()
         if VkSys.shadow_begin(ctx.handle, sz, env) == 0 {
             ctx.shadow_active = false
@@ -394,8 +450,10 @@ pub fn VkContext.clear_shadow_map_3d(mut ctx: VkContext) needs { VkSys } {
     ctx.shadow_failed = false
     ctx.shadow_cfg.enabled = false
     ctx.csm_cfg.enabled = false
+    ctx.csm_cfg.pcss_radius = 0.0f32
     if ctx.vk_active {
         VkSys.shadow_clear(ctx.handle)
+        if vk_is_live(ctx) { ctx.sync_ext_3d() }
     }
 }
 
@@ -429,7 +487,7 @@ priv fn pack_tangents_f32(tangs: [math.Vec4]) -> Vec<f32> {
 }
 
 pub fn VkContext.draw_skybox_3d(mut ctx: VkContext, sky: fletch_3d.Skybox3D) needs { VkSys } {
-    if ctx.frame_failed || ctx.shadow_failed { return }
+    if ctx.frame_failed || ctx.shadow_failed || ctx.shadow_active { return }
     ctx.flush_3d()
     if ctx.frame_failed { return }
     if !vk_is_live(ctx) {
@@ -714,55 +772,10 @@ pub fn VkContext.draw_mesh_gpu_instanced(
     let vp = cam.view_projection(aspect)
     let rig = ctx.batch3d.light_rig
     let mat = ctx.batch3d.material
-    let l0 = rig.lights[0u64]
-    let l1 = rig.lights[1u64]
-    let l2 = rig.lights[2u64]
-    let l3 = rig.lights[3u64]
     let live_maps = live_vk_pbr_maps(ctx.handle, vk_is_live(ctx), ctx.batch3d.pbr_maps)
     ctx.sync_ext_3d()
     ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, sz.0, sz.1)
-    let u = VkUniforms3D {
-        mvp_x: [vp.x_axis.x, vp.x_axis.y, vp.x_axis.z, vp.x_axis.w],
-        mvp_y: [vp.y_axis.x, vp.y_axis.y, vp.y_axis.z, vp.y_axis.w],
-        mvp_z: [vp.z_axis.x, vp.z_axis.y, vp.z_axis.z, vp.z_axis.w],
-        mvp_w: [vp.w_axis.x, vp.w_axis.y, vp.w_axis.z, vp.w_axis.w],
-        camera_pos: [cam.position.x, cam.position.y, cam.position.z, live_maps.flags_f32()],
-        ambient: [
-            rig.ambient_color.r.to_f32() / 255.0f32,
-            rig.ambient_color.g.to_f32() / 255.0f32,
-            rig.ambient_color.b.to_f32() / 255.0f32,
-            rig.ambient_strength,
-        ],
-        mat_albedo: [
-            mat.albedo.r.to_f32() / 255.0f32,
-            mat.albedo.g.to_f32() / 255.0f32,
-            mat.albedo.b.to_f32() / 255.0f32,
-            mat.albedo.a.to_f32() / 255.0f32,
-        ],
-        mat_pbr: [mat.metallic, mat.roughness, mat.specular, mat.emissive_strength],
-        mat_emissive: [
-            mat.emissive.r.to_f32() / 255.0f32,
-            mat.emissive.g.to_f32() / 255.0f32,
-            mat.emissive.b.to_f32() / 255.0f32,
-            live_maps.sanitized_normal_scale(),
-        ],
-        l0_pos_kind: pack_vk_light_pos_kind(l0),
-        l0_dir_range: pack_vk_light_dir_range(l0),
-        l0_color_int: pack_vk_light_color_int(l0),
-        l0_cone: [l0.inner_cos, l0.outer_cos, 0.0f32, 0.0f32],
-        l1_pos_kind: pack_vk_light_pos_kind(l1),
-        l1_dir_range: pack_vk_light_dir_range(l1),
-        l1_color_int: pack_vk_light_color_int(l1),
-        l1_cone: [l1.inner_cos, l1.outer_cos, 0.0f32, 0.0f32],
-        l2_pos_kind: pack_vk_light_pos_kind(l2),
-        l2_dir_range: pack_vk_light_dir_range(l2),
-        l2_color_int: pack_vk_light_color_int(l2),
-        l2_cone: [l2.inner_cos, l2.outer_cos, 0.0f32, 0.0f32],
-        l3_pos_kind: pack_vk_light_pos_kind(l3),
-        l3_dir_range: pack_vk_light_dir_range(l3),
-        l3_color_int: pack_vk_light_color_int(l3),
-        l3_cone: [l3.inner_cos, l3.outer_cos, live_maps.sanitized_occlusion(), 0.0f32],
-    }
+    let u = pack_vk_uniforms_3d(vp, cam.position, rig, mat, live_maps)
     if VkSys.submit_mesh_3d(ctx.handle, id.id, id.gen, texture.id, texture.gen, instances, u) == 0 {
         ctx.frame_failed = true
     }
@@ -821,55 +834,10 @@ pub fn VkContext.draw_mesh_gpu_skinned_instanced(
     let vp = cam.view_projection(aspect)
     let rig = ctx.batch3d.light_rig
     let mat = ctx.batch3d.material
-    let l0 = rig.lights[0u64]
-    let l1 = rig.lights[1u64]
-    let l2 = rig.lights[2u64]
-    let l3 = rig.lights[3u64]
     let live_maps = live_vk_pbr_maps(ctx.handle, vk_is_live(ctx), ctx.batch3d.pbr_maps)
     ctx.sync_ext_3d()
     ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, sz.0, sz.1)
-    let u = VkUniforms3D {
-        mvp_x: [vp.x_axis.x, vp.x_axis.y, vp.x_axis.z, vp.x_axis.w],
-        mvp_y: [vp.y_axis.x, vp.y_axis.y, vp.y_axis.z, vp.y_axis.w],
-        mvp_z: [vp.z_axis.x, vp.z_axis.y, vp.z_axis.z, vp.z_axis.w],
-        mvp_w: [vp.w_axis.x, vp.w_axis.y, vp.w_axis.z, vp.w_axis.w],
-        camera_pos: [cam.position.x, cam.position.y, cam.position.z, live_maps.flags_f32()],
-        ambient: [
-            rig.ambient_color.r.to_f32() / 255.0f32,
-            rig.ambient_color.g.to_f32() / 255.0f32,
-            rig.ambient_color.b.to_f32() / 255.0f32,
-            rig.ambient_strength,
-        ],
-        mat_albedo: [
-            mat.albedo.r.to_f32() / 255.0f32,
-            mat.albedo.g.to_f32() / 255.0f32,
-            mat.albedo.b.to_f32() / 255.0f32,
-            mat.albedo.a.to_f32() / 255.0f32,
-        ],
-        mat_pbr: [mat.metallic, mat.roughness, mat.specular, mat.emissive_strength],
-        mat_emissive: [
-            mat.emissive.r.to_f32() / 255.0f32,
-            mat.emissive.g.to_f32() / 255.0f32,
-            mat.emissive.b.to_f32() / 255.0f32,
-            live_maps.sanitized_normal_scale(),
-        ],
-        l0_pos_kind: pack_vk_light_pos_kind(l0),
-        l0_dir_range: pack_vk_light_dir_range(l0),
-        l0_color_int: pack_vk_light_color_int(l0),
-        l0_cone: [l0.inner_cos, l0.outer_cos, 0.0f32, 0.0f32],
-        l1_pos_kind: pack_vk_light_pos_kind(l1),
-        l1_dir_range: pack_vk_light_dir_range(l1),
-        l1_color_int: pack_vk_light_color_int(l1),
-        l1_cone: [l1.inner_cos, l1.outer_cos, 0.0f32, 0.0f32],
-        l2_pos_kind: pack_vk_light_pos_kind(l2),
-        l2_dir_range: pack_vk_light_dir_range(l2),
-        l2_color_int: pack_vk_light_color_int(l2),
-        l2_cone: [l2.inner_cos, l2.outer_cos, 0.0f32, 0.0f32],
-        l3_pos_kind: pack_vk_light_pos_kind(l3),
-        l3_dir_range: pack_vk_light_dir_range(l3),
-        l3_color_int: pack_vk_light_color_int(l3),
-        l3_cone: [l3.inner_cos, l3.outer_cos, live_maps.sanitized_occlusion(), 0.0f32],
-    }
+    let u = pack_vk_uniforms_3d(vp, cam.position, rig, mat, live_maps)
     if skin_mats.len() > fletch_3d.MAX_BONES {
         ctx.frame_failed = true
         return
@@ -947,55 +915,10 @@ pub fn VkContext.flush_3d(mut ctx: VkContext) needs { VkSys } {
     let vp = cam.view_projection(aspect)
     let rig = ctx.batch3d.light_rig
     let mat = ctx.batch3d.material
-    let l0 = rig.lights[0u64]
-    let l1 = rig.lights[1u64]
-    let l2 = rig.lights[2u64]
-    let l3 = rig.lights[3u64]
     let live_maps = live_vk_pbr_maps(ctx.handle, vk_is_live(ctx), ctx.batch3d.pbr_maps)
     ctx.sync_ext_3d()
     ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, aw, ah)
-    let u = VkUniforms3D {
-        mvp_x: [vp.x_axis.x, vp.x_axis.y, vp.x_axis.z, vp.x_axis.w],
-        mvp_y: [vp.y_axis.x, vp.y_axis.y, vp.y_axis.z, vp.y_axis.w],
-        mvp_z: [vp.z_axis.x, vp.z_axis.y, vp.z_axis.z, vp.z_axis.w],
-        mvp_w: [vp.w_axis.x, vp.w_axis.y, vp.w_axis.z, vp.w_axis.w],
-        camera_pos: [cam.position.x, cam.position.y, cam.position.z, live_maps.flags_f32()],
-        ambient: [
-            rig.ambient_color.r.to_f32() / 255.0f32,
-            rig.ambient_color.g.to_f32() / 255.0f32,
-            rig.ambient_color.b.to_f32() / 255.0f32,
-            rig.ambient_strength,
-        ],
-        mat_albedo: [
-            mat.albedo.r.to_f32() / 255.0f32,
-            mat.albedo.g.to_f32() / 255.0f32,
-            mat.albedo.b.to_f32() / 255.0f32,
-            mat.albedo.a.to_f32() / 255.0f32,
-        ],
-        mat_pbr: [mat.metallic, mat.roughness, mat.specular, mat.emissive_strength],
-        mat_emissive: [
-            mat.emissive.r.to_f32() / 255.0f32,
-            mat.emissive.g.to_f32() / 255.0f32,
-            mat.emissive.b.to_f32() / 255.0f32,
-            live_maps.sanitized_normal_scale(),
-        ],
-        l0_pos_kind: pack_vk_light_pos_kind(l0),
-        l0_dir_range: pack_vk_light_dir_range(l0),
-        l0_color_int: pack_vk_light_color_int(l0),
-        l0_cone: [l0.inner_cos, l0.outer_cos, 0.0f32, 0.0f32],
-        l1_pos_kind: pack_vk_light_pos_kind(l1),
-        l1_dir_range: pack_vk_light_dir_range(l1),
-        l1_color_int: pack_vk_light_color_int(l1),
-        l1_cone: [l1.inner_cos, l1.outer_cos, 0.0f32, 0.0f32],
-        l2_pos_kind: pack_vk_light_pos_kind(l2),
-        l2_dir_range: pack_vk_light_dir_range(l2),
-        l2_color_int: pack_vk_light_color_int(l2),
-        l2_cone: [l2.inner_cos, l2.outer_cos, 0.0f32, 0.0f32],
-        l3_pos_kind: pack_vk_light_pos_kind(l3),
-        l3_dir_range: pack_vk_light_dir_range(l3),
-        l3_color_int: pack_vk_light_color_int(l3),
-        l3_cone: [l3.inner_cos, l3.outer_cos, live_maps.sanitized_occlusion(), 0.0f32],
-    }
+    let u = pack_vk_uniforms_3d(vp, cam.position, rig, mat, live_maps)
     if !ctx.active_shader_3d.is_none() && ctx.shaders_3d.uses_tangent(ctx.active_shader_3d) && ctx.batch3d.tangents.len() == ctx.batch3d.vertices.len() && ctx.batch3d.tangents.len() > 0u64 {
         let tf = pack_tangents_f32(ctx.batch3d.tangents)
         VkSys.set_pending_tangents(ctx.handle, tf)

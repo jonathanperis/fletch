@@ -2334,7 +2334,13 @@ pub fn Batcher3D.push_billboard(
     tint: fletch_core.Rgba,
 ) {
     let forward = cam.target.sub(cam.position).normalize_or_zero()
-    let right = forward.cross(cam.up).normalize_or_zero()
+    let right_raw = forward.cross(cam.up)
+    let right = if right_raw.length_sq() > 1e-10f32 {
+        right_raw.normalize_or_zero()
+    } else {
+        let alt_up = if std.f32.abs(forward.y) < 0.9f32 { math.Vec3.Y } else { math.Vec3.X }
+        forward.cross(alt_up).normalize_or_zero()
+    }
     let up = right.cross(forward).normalize_or_zero()
     let hr = right.scale(size.x * 0.5f32)
     let hu = up.scale(size.y * 0.5f32)
@@ -3590,6 +3596,7 @@ priv struct EnvClipVert {
     wpos: math.Vec3
     wnrm: math.Vec3
     uv: math.Vec2
+    vtang: math.Vec4
     other: math.Vec3
     dir0: math.Vec3
     base_rgb: math.Vec3
@@ -3599,14 +3606,14 @@ priv struct EnvClipVert {
 priv fn zero_env_clip_vert() -> EnvClipVert {
     EnvClipVert {
         clip: math.Vec4.ZERO, wpos: math.Vec3.ZERO, wnrm: math.Vec3.ZERO,
-        uv: math.Vec2.ZERO, other: math.Vec3.ZERO, dir0: math.Vec3.ZERO,
+        uv: math.Vec2.ZERO, vtang: math.Vec4.ZERO, other: math.Vec3.ZERO, dir0: math.Vec3.ZERO,
         base_rgb: math.Vec3.ZERO, a: 0.0f32,
     }
 }
 
 priv fn copy_env_clip_vert(v: view EnvClipVert) -> EnvClipVert {
     EnvClipVert {
-        clip: v.clip, wpos: v.wpos, wnrm: v.wnrm, uv: v.uv,
+        clip: v.clip, wpos: v.wpos, wnrm: v.wnrm, uv: v.uv, vtang: v.vtang,
         other: v.other, dir0: v.dir0, base_rgb: v.base_rgb, a: v.a,
     }
 }
@@ -3617,6 +3624,7 @@ priv fn lerp_env_clip(a: view EnvClipVert, b: view EnvClipVert, t: f32) -> EnvCl
         wpos: math.Vec3.lerp(a.wpos, b.wpos, t),
         wnrm: math.Vec3.lerp(a.wnrm, b.wnrm, t),
         uv: math.Vec2.lerp(a.uv, b.uv, t),
+        vtang: math.Vec4.lerp(a.vtang, b.vtang, t),
         other: math.Vec3.lerp(a.other, b.other, t),
         dir0: math.Vec3.lerp(a.dir0, b.dir0, t),
         base_rgb: math.Vec3.lerp(a.base_rgb, b.base_rgb, t),
@@ -3656,6 +3664,7 @@ priv struct EnvScreenVert {
     wpos: math.Vec3
     wnrm: math.Vec3
     uv: math.Vec2
+    vtang: math.Vec4
     other: math.Vec3
     dir0: math.Vec3
     base_rgb: math.Vec3
@@ -3672,6 +3681,7 @@ priv fn project_env_vert(cv: view EnvClipVert, fw: f32, fh: f32) -> EnvScreenVer
         wpos: cv.wpos,
         wnrm: cv.wnrm,
         uv: cv.uv,
+        vtang: cv.vtang,
         other: cv.other,
         dir0: cv.dir0,
         base_rgb: cv.base_rgb,
@@ -4491,7 +4501,18 @@ priv fn rasterize_env_screen_tri_ext(
                                 a.wnrm.z * pc0 + b.wnrm.z * pc1 + c.wnrm.z * pc2,
                             ).normalize_or_zero()
                             let wn = if has_nm {
-                                apply_normal_map(wn_interp, tbn.0, tbn.1, tbn.2, textures.sample(pbr_maps.normal_map, u, v), norm_scale)
+                                let tx = a.vtang.x * pc0 + b.vtang.x * pc1 + c.vtang.x * pc2
+                                let ty = a.vtang.y * pc0 + b.vtang.y * pc1 + c.vtang.y * pc2
+                                let tz = a.vtang.z * pc0 + b.vtang.z * pc1 + c.vtang.z * pc2
+                                let tw = a.vtang.w * pc0 + b.vtang.w * pc1 + c.vtang.w * pc2
+                                let vt = math.Vec3.new(tx, ty, tz)
+                                if std.f32.abs(tw) > 0.25f32 && vt.length_sq() > 1e-8f32 {
+                                    let t_u = vt.normalize_or_zero()
+                                    let b_sign = if tw < 0.0f32 { -1.0f32 } else { 1.0f32 }
+                                    apply_normal_map(wn_interp, true, t_u, wn_interp.cross(t_u).scale(b_sign), textures.sample(pbr_maps.normal_map, u, v), norm_scale)
+                                } else {
+                                    apply_normal_map(wn_interp, tbn.0, tbn.1, tbn.2, textures.sample(pbr_maps.normal_map, u, v), norm_scale)
+                                }
                             } else {
                                 if wn_interp.length_sq() > 1e-8f32 { wn_interp } else { math.Vec3.Y }
                             }
@@ -4693,6 +4714,7 @@ priv fn rasterize_env_screen_tri_ext(
 
 priv fn to_env_clip_vert(
     v: Vertex3D,
+    vtang: math.Vec4,
     vp: math.Mat4,
     rig: LightRig,
     view_pos: math.Vec3,
@@ -4705,6 +4727,7 @@ priv fn to_env_clip_vert(
         wpos: v.pos,
         wnrm: v.normal.normalize_or_zero(),
         uv: v.uv,
+        vtang,
         other: sp.0,
         dir0: sp.1,
         base_rgb: sp.2,
@@ -4748,10 +4771,14 @@ pub fn rasterize_batch_3d_env_ext_map(
                 if va.pos.is_finite() && vb.pos.is_finite() && vc.pos.is_finite() &&
                    va.normal.is_finite() && vb.normal.is_finite() && vc.normal.is_finite() &&
                    va.uv.is_finite() && vb.uv.is_finite() && vc.uv.is_finite() {
+                    let has_vt = batch.tangents.len() == v_len
+                    let ta = if has_vt { batch.tangents[i0] } else { math.Vec4.ZERO }
+                    let tb = if has_vt { batch.tangents[i1] } else { math.Vec4.ZERO }
+                    let tc = if has_vt { batch.tangents[i2] } else { math.Vec4.ZERO }
                     let poly: [EnvClipVert; 6] = [
-                        to_env_clip_vert(va, vp, batch.light_rig, cam.position, batch.material, fb.hdr),
-                        to_env_clip_vert(vb, vp, batch.light_rig, cam.position, batch.material, fb.hdr),
-                        to_env_clip_vert(vc, vp, batch.light_rig, cam.position, batch.material, fb.hdr),
+                        to_env_clip_vert(va, ta, vp, batch.light_rig, cam.position, batch.material, fb.hdr),
+                        to_env_clip_vert(vb, tb, vp, batch.light_rig, cam.position, batch.material, fb.hdr),
+                        to_env_clip_vert(vc, tc, vp, batch.light_rig, cam.position, batch.material, fb.hdr),
                         zero_env_clip_vert(), zero_env_clip_vert(), zero_env_clip_vert(),
                     ]
                     let buf1: [EnvClipVert; 6] = [

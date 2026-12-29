@@ -5532,6 +5532,22 @@ static int vk_submit_common(
         }
         VkCommandBuffer cb = vk_ensure_frame_cb(win);
         if (cb == VK_NULL_HANDLE) return 0;
+        VkPipeline skin_sh_pipe = VK_NULL_HANDLE;
+        if (req_skin) {
+            skin_sh_pipe = use_c3d_sh
+                ? vk_ensure_c3d_skin_shadow_pipe(win, &win->vk_shaders_3d[win->vk_c3d_slot])
+                : (vk_ensure_skin_shadow_pipe(win) ? win->vk_pipe_shadow_skin_inst : VK_NULL_HANDLE);
+        }
+        int use_skin_sh = (skin_sh_pipe != VK_NULL_HANDLE);
+        VkPipeline sh_pipe = use_skin_sh
+            ? skin_sh_pipe
+            : (use_c3d_sh
+                ? vk_ensure_c3d_shadow_pipe(win, &win->vk_shaders_3d[win->vk_c3d_slot], has_inst)
+                : (has_inst ? win->vk_pipe_shadow_inst : win->vk_pipe_shadow));
+        if (sh_pipe == VK_NULL_HANDLE) {
+            win->vk_pending_tang_count = 0u;
+            return 0;
+        }
         uint32_t sw = win->vk_shadow_w ? win->vk_shadow_w : win->vk_shadow_size;
         uint32_t sh = win->vk_shadow_h ? win->vk_shadow_h : win->vk_shadow_size;
         int do_clear = (win->vk_shadow_pending_clear || win->vk_shadow_layout == VK_IMAGE_LAYOUT_UNDEFINED);
@@ -5551,22 +5567,6 @@ static int vk_submit_common(
             .pClearValues = do_clear ? &cv : NULL,
         };
         vkCmdBeginRenderPass(cb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
-        VkPipeline skin_sh_pipe = VK_NULL_HANDLE;
-        if (req_skin) {
-            skin_sh_pipe = use_c3d_sh
-                ? vk_ensure_c3d_skin_shadow_pipe(win, &win->vk_shaders_3d[win->vk_c3d_slot])
-                : (vk_ensure_skin_shadow_pipe(win) ? win->vk_pipe_shadow_skin_inst : VK_NULL_HANDLE);
-        }
-        int use_skin_sh = (skin_sh_pipe != VK_NULL_HANDLE);
-        VkPipeline sh_pipe = use_skin_sh
-            ? skin_sh_pipe
-            : (use_c3d_sh
-                ? vk_ensure_c3d_shadow_pipe(win, &win->vk_shaders_3d[win->vk_c3d_slot], has_inst)
-                : (has_inst ? win->vk_pipe_shadow_inst : win->vk_pipe_shadow));
-        if (sh_pipe == VK_NULL_HANDLE) {
-            win->vk_pending_tang_count = 0u;
-            return 0;
-        }
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, sh_pipe);
         int32_t vx = (win->vk_shadow_csm && win->vk_shadow_cascade) ? (int32_t)win->vk_shadow_size : 0;
         VkViewport vp = { .x = (float)vx, .y = 0.0f, .width = (float)win->vk_shadow_size, .height = (float)win->vk_shadow_size, .minDepth = 0.0f, .maxDepth = 1.0f };
@@ -7760,6 +7760,7 @@ void FLETCH_VK_FN(shadow_clear)(uint64_t handle) {
     win->vk_shadow_cascade = 0u;
     win->vk_env3d.shadow_params[0] = 0.0f;
     win->vk_ext3d.csm_params[0] = 0.0f;
+    win->vk_ext3d.csm_params[2] = 0.0f;
     if (win->vk_ready && win->vk_dummy_shadow_view != VK_NULL_HANDLE) {
         win->vk_bound_shadow_view = win->vk_dummy_shadow_view;
     }
