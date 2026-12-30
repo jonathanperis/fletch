@@ -2701,7 +2701,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
         gl.bindSampler(11, null);
       };
 
-      const emit2dAndPfxGl = (rtSlot, vpW, vpH, flipY, overlayMode, depthMapGl, isHdr = false, activeFbo = null) => {
+      const emit2dAndPfxGl = (rtSlot, physSlot, vpW, vpH, flipY, overlayMode, depthMapGl, isHdr = false, activeFbo = null) => {
         const selfTex = rtSlot > 0 ? (rtSelfTex.get(rtSlot) || 0) : 0;
         const selfDepth = rtSlot > 0 ? (rtSelfDepth.get(rtSlot) || 0) : 0;
         gl.disable(gl.DEPTH_TEST);
@@ -2806,7 +2806,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
             }
             let sgTex = null;
             if (cEnt.usesScreen) {
-              const sg = ensureScreenGrabGl(rtSlot, vpW, vpH, Boolean(isHdr));
+              const sg = ensureScreenGrabGl(physSlot, vpW, vpH, Boolean(isHdr));
               gl.disable(gl.SCISSOR_TEST);
               gl.colorMask(true, true, true, true);
               gl.bindFramebuffer(gl.READ_FRAMEBUFFER, activeFbo);
@@ -3006,7 +3006,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
           gl.stencilMask(0xFF); gl.clearStencil(0); gl.clear(gl.STENCIL_BUFFER_BIT);
         }
         stencilInitedGl.add(rt.physSlot);
-        emit2dAndPfxGl(rt.passSlot, rt.width, rt.height, -1.0, false, depthMapGl, cached.hdr, cached.colorFbo);
+        emit2dAndPfxGl(rt.passSlot, rt.physSlot, rt.width, rt.height, -1.0, false, depthMapGl, cached.hdr, cached.colorFbo);
         gl.bindFramebuffer(gl.FRAMEBUFFER, cached.fbo);
         const rtHasSkyGl = (ex.hasSkybox & 1) !== 0 && (ex.hasSkybox >>> 8) === rt.passSlot;
         emit3d(rt.passSlot, rt.width, rt.height, -1.0, rtHasSkyGl, depthMapGl, 0);
@@ -3032,7 +3032,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
         // Bind color-only FBO during overlay PostFX so reading this RT's depthTex never triggers a GL feedback loop.
         gl.bindFramebuffer(gl.FRAMEBUFFER, cached.colorFbo);
         if (rt.depthTexSlot !== 0) depthMapGl.set(rt.depthTexSlot, cached.depthTex);
-        emit2dAndPfxGl(rt.passSlot, rt.width, rt.height, -1.0, true, depthMapGl, cached.hdr, cached.colorFbo);
+        emit2dAndPfxGl(rt.passSlot, rt.physSlot, rt.width, rt.height, -1.0, true, depthMapGl, cached.hdr, cached.colorFbo);
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         if (rt.texSlot !== 0) texMap.set(rt.texSlot, cached.colorTex);
       }
@@ -3047,10 +3047,10 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
       gl.clearDepth(1.0);
       gl.clearStencil(0);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
-      emit2dAndPfxGl(0, curW, curH, 1.0, false, depthMapGl, false, null);
+      emit2dAndPfxGl(0, 0, curW, curH, 1.0, false, depthMapGl, false, null);
       const mainHasSkyGl = (ex.hasSkybox & 1) !== 0 && (ex.hasSkybox >>> 8) === 0;
       emit3d(0, curW, curH, 1.0, mainHasSkyGl, depthMapGl);
-      emit2dAndPfxGl(0, curW, curH, 1.0, true, depthMapGl, false, null);
+      emit2dAndPfxGl(0, 0, curW, curH, 1.0, true, depthMapGl, false, null);
       gl.bindVertexArray(null);
       tb3VertCount = 0;
       skinSd3Map.clear();

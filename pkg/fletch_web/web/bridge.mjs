@@ -2183,6 +2183,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
         const loadColor = rt.preserveColor || didCopyColor;
         const loadDepth = rt.preserveDepth || didCopyDepth || copiedDepthRts.has(rt.passSlot);
         copiedDepthRts.delete(rt.passSlot);
+        if (!rt.preserveColor && !rt.preserveDepth) stencilInited.delete(rt.physSlot);
         run2dPass(srcCached.colorTex, entry.colorView, rtColorFmt, loadColor ? "load" : "clear", unpackClear(rt.clearRgba), rtPipes, rt.passSlot, rt.width, rt.height, false, rt.physSlot, rt.preserveDepth);
         const has3dP0 = d3x.some((item) => (item.targetRt & 0xFF) === rt.passSlot && (item.texSlot & 0x01000000) === 0);
         const has3dP1 = d3x.some((item) => (item.targetRt & 0xFF) === rt.passSlot && (item.texSlot & 0x01000000) !== 0);

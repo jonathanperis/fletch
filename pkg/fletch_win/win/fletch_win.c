@@ -194,7 +194,7 @@ static const char *const kFletchHlsl3D =
     "        float ndh = max(dot(nn, hn), 0.0);\n"
     "        if (ndh > 0.0) spec = pow(ndh, shininess) * mat_spec;\n"
     "    }\n"
-    "    return (base_rgb * diff_factor * ndl + spec_tint * spec) * ci.xyz * (ci.w * atten);\n"
+    "    return (base_rgb * diff_factor * ndl + spec_tint * spec) * ci.xyz * (max(ci.w, 0.0) * atten);\n"
     "}\n"
     "VSOut vs_main(VSIn v) {\n"
     "    VSOut o;\n"
@@ -317,7 +317,7 @@ static const char *const kFletchHlsl3DInst =
     "        float ndh = max(dot(nn, hn), 0.0);\n"
     "        if (ndh > 0.0) spec = pow(ndh, shininess) * mat_spec;\n"
     "    }\n"
-    "    return (base_rgb * diff_factor * ndl + spec_tint * spec) * ci.xyz * (ci.w * atten);\n"
+    "    return (base_rgb * diff_factor * ndl + spec_tint * spec) * ci.xyz * (max(ci.w, 0.0) * atten);\n"
     "}\n"
     "VSOut vs_main(VSIn v) {\n"
     "    Inst ins = g_insts[v.iid];\n"
@@ -453,7 +453,7 @@ static const char *const kFletchHlsl3DSkinInst =
     "        float ndh = max(dot(nn, hn), 0.0);\n"
     "        if (ndh > 0.0) spec = pow(ndh, shininess) * mat_spec;\n"
     "    }\n"
-    "    return (base_rgb * diff_factor * ndl + spec_tint * spec) * ci.xyz * (ci.w * atten);\n"
+    "    return (base_rgb * diff_factor * ndl + spec_tint * spec) * ci.xyz * (max(ci.w, 0.0) * atten);\n"
     "}\n"
     "VSOut vs_main(VSIn v) {\n"
     "    float3 lp = v.pos; float3 ln = v.nrm;\n"
@@ -596,7 +596,7 @@ static const char *const kFletchHlslPs3D =
     "        float ndh = max(dot(nn, hn), 0.0);\n"
     "        if (ndh > 0.0) spec = pow(ndh, shininess) * mat_spec;\n"
     "    }\n"
-    "    return (base_rgb * diff_f * ndl + spec_tint * spec) * ci.xyz * (ci.w * atten);\n"
+    "    return (base_rgb * diff_f * ndl + spec_tint * spec) * ci.xyz * (max(ci.w, 0.0) * atten);\n"
     "}\n"
     "float3 eval_sky(float3 dir, float max_rgb) {\n"
     "    float dl = length(dir);\n"
@@ -696,7 +696,7 @@ static const char *const kFletchHlslPs3D =
     "            float cs = ((cd * cg) / denom) * cf * ndl;\n"
     "            spec = spec * (1.0 - cf * 0.5) + float3(cs, cs, cs);\n"
     "        }\n"
-    "        float3 sh_col = ext_sheen_color_rough.xyz * (1.0 - metal);\n"
+    "        float3 sh_col = max(ext_sheen_color_rough.xyz, float3(0.0, 0.0, 0.0)) * (1.0 - metal);\n"
     "        if ((sh_col.x + sh_col.y + sh_col.z) > 0.0) {\n"
     "            float sr = clamp(ext_sheen_color_rough.w, 0.05, 1.0);\n"
     "            float sh_max = clamp(max(sh_col.x, max(sh_col.y, sh_col.z)), 0.0, 1.0);\n"
@@ -720,7 +720,7 @@ static const char *const kFletchHlslPs3D =
     "        float3 s_lin = float3(sx.x <= 0.04045 ? sx.x / 12.92 : pow((sx.x + 0.055) / 1.055, 2.4), sx.y <= 0.04045 ? sx.y / 12.92 : pow((sx.y + 0.055) / 1.055, 2.4), sx.z <= 0.04045 ? sx.z / 12.92 : pow((sx.z + 0.055) / 1.055, 2.4));\n"
     "        sss = s_lin * base_rgb * sa;\n"
     "    }\n"
-    "    return (diff + spec + sss) * ci.xyz * (ci.w * atten);\n"
+    "    return (diff + spec + sss) * ci.xyz * (max(ci.w, 0.0) * atten);\n"
     "}\n"
     "float2 vogel(int i, int total, float rot) {\n"
     "    float r = sqrt(((float)i + 0.5) / (float)total);\n"
@@ -928,14 +928,14 @@ static const char *const kFletchHlslPs3D =
     "                float om_v = 1.0 - ndv_i; float om_v2 = om_v * om_v; float sch_v = om_v2 * om_v2 * om_v;\n"
     "                float3 f_ibl = f0_i + (max(float3(sm, sm, sm), f0_i) - f0_i) * sch_v;\n"
     "                float3 kd_ibl = (float3(1.0, 1.0, 1.0) - f_ibl) * (1.0 - eff_metal);\n"
-    "                float cc_ibl = (ext_pbr.y > 0.0) ? (ext_pbr.y * (1.0 - clamp(ext_pbr.z, 0.04, 1.0)) * (0.04 + 0.96 * sch_v) * 0.5) : 0.0;\n"
-    "                float3 sh_c = ext_sheen_color_rough.xyz * (1.0 - eff_metal);\n"
+    "                float cc_ibl = (ext_pbr.y > 0.0) ? (clamp(ext_pbr.y, 0.0, 1.0) * (1.0 - clamp(ext_pbr.z, 0.04, 1.0)) * (0.04 + 0.96 * sch_v) * 0.5) : 0.0;\n"
+    "                float3 sh_c = max(ext_sheen_color_rough.xyz, float3(0.0, 0.0, 0.0)) * (1.0 - eff_metal);\n"
     "                float sh_sr = clamp(ext_sheen_color_rough.w, 0.05, 1.0);\n"
     "                float sh_ibl_atten = ((sh_c.x + sh_c.y + sh_c.z) > 0.0) ? (1.0 - clamp(max(sh_c.x, max(sh_c.y, sh_c.z)), 0.0, 1.0) * clamp(0.05 + 0.45 * om_v * om_v + 0.20 * sh_sr, 0.0, 0.65)) : 1.0;\n"
     "                float3 sh_ibl = ((sh_c.x + sh_c.y + sh_c.z) > 0.0) ? (sh_c * ((0.15 + 0.85 * sch_v) * (0.35 + 0.65 * sh_sr) * 0.35)) : float3(0.0, 0.0, 0.0);\n"
     "                lit += ((base_rgb * kd_ibl * (0.5 * sh_ibl_atten) + sh_ibl) * hemi * ao + env_s * (f_ibl * (0.15 + 0.85 * sm * sm) + float3(cc_ibl, cc_ibl, cc_ibl)) * ao) * sky_horizon.w;\n"
     "            } else {\n"
-    "                float cc_boost = (ext_pbr.y > 0.0) ? (ext_pbr.y * (1.0 - ext_pbr.z) * 0.5) : 0.0;\n"
+    "                float cc_boost = (ext_pbr.y > 0.0) ? (clamp(ext_pbr.y, 0.0, 1.0) * (1.0 - clamp(ext_pbr.z, 0.04, 1.0)) * 0.5) : 0.0;\n"
     "                float sw = (0.25 + 0.75 * eff_metal) * sm + cc_boost;\n"
     "                lit += (base_rgb * hemi * 0.5 * ao + env_s * sw) * sky_horizon.w;\n"
     "            }\n"
@@ -3298,13 +3298,34 @@ static int32_t win_tex_destroy_internal(uint64_t handle, uint32_t slot, uint32_t
         ID3D11ShaderResourceView *null_srvs[16];
         memset(null_srvs, 0, sizeof(null_srvs));
         ID3D11DeviceContext_PSSetShaderResources(c->ic, 0u, 16u, null_srvs);
-        if (c->env_map_slot == slot && c->env_map_gen == gen) {
-            c->env_map_slot = 0u;
-            c->env_map_gen = 0u;
-        }
-    } else if (c->env_map_slot == slot && c->env_map_gen == gen) {
+    }
+    if (c->env_map_slot == slot && c->env_map_gen == gen) {
         c->env_map_slot = 0u;
         c->env_map_gen = 0u;
+    }
+    if (c->pbr_normal_slot == slot && c->pbr_normal_gen == gen) {
+        c->pbr_normal_slot = 0u;
+        c->pbr_normal_gen = 0u;
+    }
+    if (c->pbr_mr_slot == slot && c->pbr_mr_gen == gen) {
+        c->pbr_mr_slot = 0u;
+        c->pbr_mr_gen = 0u;
+    }
+    if (c->pbr_em_slot == slot && c->pbr_em_gen == gen) {
+        c->pbr_em_slot = 0u;
+        c->pbr_em_gen = 0u;
+    }
+    for (int ai = 0; ai < 8; ai++) {
+        if (c->c3d_aux_slot[ai] == slot && c->c3d_aux_gen[ai] == gen) {
+            c->c3d_aux_slot[ai] = 0u;
+            c->c3d_aux_gen[ai] = 0u;
+        }
+    }
+    for (int ai = 0; ai < 4; ai++) {
+        if (c->c2d_aux_slot[ai] == slot && c->c2d_aux_gen[ai] == gen) {
+            c->c2d_aux_slot[ai] = 0u;
+            c->c2d_aux_gen[ai] = 0u;
+        }
     }
     if (s->srv != NULL) { ID3D11ShaderResourceView_Release(s->srv); s->srv = NULL; }
     if (s->tex != NULL) { ID3D11Texture2D_Release(s->tex); s->tex = NULL; }
@@ -3660,6 +3681,9 @@ int32_t fletch_win_rt_begin(uint64_t handle, uint32_t rt_slot, uint32_t rt_gen) 
     if (!c->d3d_ready || c->rt_depth >= 4 || rt_slot >= c->rt_len) return 0;
     FletchWinRtSlot *rt = &c->rt[rt_slot];
     if (!rt->alive || rt->gen != rt_gen) return 0;
+    for (int32_t si = 0; si < c->rt_depth; si++) {
+        if (c->rt_stack[si] == (int32_t)rt_slot) return 0;
+    }
     (void)fletch_win_flush_2d(handle);
     win_unbind_ps_srvs(c);
     c->rt_stack[c->rt_depth++] = (int32_t)rt_slot;
@@ -6003,6 +6027,7 @@ int32_t fletch_win_end_frame(uint64_t handle) {
 int32_t fletch_win_offscreen_readback(uint64_t handle, uint8_t *out_rgba, size_t out_len) {
     if (handle == 0u || out_rgba == NULL) return 0;
     FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
+    if (c->rt_depth > 0) return 0;
     if (c->width == 0u || c->height == 0u || (size_t)c->height > (SIZE_MAX / 4u) / (size_t)c->width) return 0;
     size_t need = (size_t)c->width * (size_t)c->height * 4u;
     if (!c->d3d_ready || c->color_tex == NULL || out_len < need) return 0;
@@ -7319,6 +7344,10 @@ int32_t fletch_win_file_dialog_poll(uint8_t *out_utf8, size_t cap, int32_t *out_
                 wrote = g_win_dlg_len;
                 g_win_dlg_status = 0;
                 g_win_dlg_len = 0;
+            } else {
+                g_win_dlg_status = 0;
+                g_win_dlg_len = 0;
+                st = 3;
             }
         } else {
             g_win_dlg_status = 0;
@@ -7364,13 +7393,15 @@ int32_t fletch_win_app_data_dir(const char *app_name, uint8_t *out_utf8, size_t 
     return wrote > 0 ? (int32_t)wrote : 0;
 }
 
+static size_t win_utf8_trunc_len(const char *s, size_t total_len, size_t max_bytes);
+
 int32_t fletch_win_poll_dropped_file(uint64_t handle, uint8_t *out_utf8, size_t cap) {
     if (handle == 0u || out_utf8 == NULL || cap == 0u) return 0;
     FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
     if (c->drop_count == 0u) return 0;
     const char *p = c->drop_paths[c->drop_head];
     size_t len = strnlen(p, 1023u);
-    size_t cp = len < cap ? len : cap;
+    size_t cp = win_utf8_trunc_len(p, len, cap);
     if (cp > 0u) memcpy(out_utf8, p, cp);
     c->drop_head = (c->drop_head + 1u) % 32u;
     c->drop_count -= 1u;

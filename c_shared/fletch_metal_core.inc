@@ -173,7 +173,7 @@ static const char *const kFletchMetalShaderSource =
     "            float cs = (fletch_ggx_ndf(ndh, ca2) * fletch_smith_ggx(ndv, ndl, ck) / denom) * cf * ndl;\n"
     "            spec = spec * (1.0f - cf * 0.5f) + float3(cs);\n"
     "        }\n"
-    "        float3 sh_col = ext.sheen_color_rough.xyz * (1.0f - metal);\n"
+    "        float3 sh_col = max(ext.sheen_color_rough.xyz, 0.0f) * (1.0f - metal);\n"
     "        if ((sh_col.x + sh_col.y + sh_col.z) > 0.0f) {\n"
     "            float sr = clamp(ext.sheen_color_rough.w, 0.05f, 1.0f);\n"
     "            float sh_max = clamp(max(sh_col.x, max(sh_col.y, sh_col.z)), 0.0f, 1.0f);\n"
@@ -351,7 +351,7 @@ static const char *const kFletchMetalShaderSource =
     "        float ndh = max(dot(nn, hn), 0.0f);\n"
     "        if (ndh > 0.0f) spec = pow(ndh, shininess) * mat_spec;\n"
     "    }\n"
-    "    return (base_rgb * diff_factor * ndl + spec_tint * spec) * color_int.xyz * (color_int.w * atten);\n"
+    "    return (base_rgb * diff_factor * ndl + spec_tint * spec) * color_int.xyz * (max(color_int.w, 0.0f) * atten);\n"
     "}\n"
     "\n"
     "vertex Varyings fletch_vs(\n"
@@ -746,14 +746,14 @@ static const char *const kFletchMetalShaderSource =
     "                float om_v = 1.0f - ndv_i; float om_v2 = om_v * om_v; float sch_v = om_v2 * om_v2 * om_v;\n"
     "                float3 f_ibl = f0_i + (max(float3(sm), f0_i) - f0_i) * sch_v;\n"
     "                float3 kd_ibl = (float3(1.0f) - f_ibl) * (1.0f - eff_metal);\n"
-    "                float cc_ibl = (ext.pbr_ext.y > 0.0f) ? (ext.pbr_ext.y * (1.0f - clamp(ext.pbr_ext.z, 0.04f, 1.0f)) * (0.04f + 0.96f * sch_v) * 0.5f) : 0.0f;\n"
-    "                float3 sh_c = ext.sheen_color_rough.xyz * (1.0f - eff_metal);\n"
+    "                float cc_ibl = (ext.pbr_ext.y > 0.0f) ? (clamp(ext.pbr_ext.y, 0.0f, 1.0f) * (1.0f - clamp(ext.pbr_ext.z, 0.04f, 1.0f)) * (0.04f + 0.96f * sch_v) * 0.5f) : 0.0f;\n"
+    "                float3 sh_c = max(ext.sheen_color_rough.xyz, 0.0f) * (1.0f - eff_metal);\n"
     "                float sh_sr = clamp(ext.sheen_color_rough.w, 0.05f, 1.0f);\n"
     "                float sh_ibl_atten = ((sh_c.x + sh_c.y + sh_c.z) > 0.0f) ? (1.0f - clamp(max(sh_c.x, max(sh_c.y, sh_c.z)), 0.0f, 1.0f) * clamp(0.05f + 0.45f * om_v * om_v + 0.20f * sh_sr, 0.0f, 0.65f)) : 1.0f;\n"
     "                float3 sh_ibl = ((sh_c.x + sh_c.y + sh_c.z) > 0.0f) ? (sh_c * ((0.15f + 0.85f * sch_v) * (0.35f + 0.65f * sh_sr) * 0.35f)) : float3(0.0f);\n"
     "                lit += ((base_rgb * kd_ibl * (0.5f * sh_ibl_atten) + sh_ibl) * hemi * ao + env_s * (f_ibl * (0.15f + 0.85f * sm * sm) + float3(cc_ibl)) * ao) * env.sky_horizon.w;\n"
     "            } else {\n"
-    "                float cc_boost = (ext.pbr_ext.y > 0.0f) ? (ext.pbr_ext.y * (1.0f - ext.pbr_ext.z) * 0.5f) : 0.0f;\n"
+    "                float cc_boost = (ext.pbr_ext.y > 0.0f) ? (clamp(ext.pbr_ext.y, 0.0f, 1.0f) * (1.0f - clamp(ext.pbr_ext.z, 0.04f, 1.0f)) * 0.5f) : 0.0f;\n"
     "                float sw = (0.25f + 0.75f * eff_metal) * sm + cc_boost;\n"
     "                lit += (base_rgb * hemi * 0.5f * ao + env_s * sw) * env.sky_horizon.w;\n"
     "            }\n"
@@ -1607,7 +1607,7 @@ static id<MTLTexture> active_target_texture(FLETCH_MTL_CTX *ctx) {
             if (rt->msaaSamples > 1u && rt->msaaColorTex != nil) {
                 return rt->msaaColorTex;
             }
-            if ((size_t)rt->tex_slot < ctx->texLen && ctx->texSlots[rt->tex_slot].alive) {
+            if ((size_t)rt->tex_slot < ctx->texLen && ctx->texSlots[rt->tex_slot].alive && ctx->texSlots[rt->tex_slot].gen == rt->tex_gen) {
                 return ctx->texSlots[rt->tex_slot].tex;
             }
         }
@@ -2120,7 +2120,7 @@ static BOOL encode_empty_clear(FLETCH_MTL_CTX *ctx) {
     rp.depthAttachment.clearDepth = 1.0;
     rp.stencilAttachment.texture = depth;
     rp.stencilAttachment.clearStencil = active_clear_stencil(ctx);
-    configure_msaa_resolve_pass(ctx, rp, YES, YES, YES);
+    configure_msaa_resolve_pass(ctx, rp, active_pending_clear(ctx), active_pending_depth_clear(ctx), active_pending_stencil_clear(ctx));
     id<MTLRenderCommandEncoder> enc = [ctx->currentCmdBuf renderCommandEncoderWithDescriptor:rp];
     if (enc == nil) {
         if (createdBuf) {
@@ -3144,7 +3144,7 @@ int32_t FLETCH_MTL_FN(rt_destroy)(uint64_t handle, uint32_t rt_slot, uint32_t rt
         for (int32_t si = 0; si < ctx->rtDepth; si++) {
             if (ctx->rtStack[si] == (int32_t)rt_slot) return 0;
         }
-        id<MTLTexture> rtColorTex = ((size_t)rt->tex_slot < ctx->texLen) ? ctx->texSlots[rt->tex_slot].tex : nil;
+        id<MTLTexture> rtColorTex = ((size_t)rt->tex_slot < ctx->texLen && ctx->texSlots[rt->tex_slot].alive && ctx->texSlots[rt->tex_slot].gen == rt->tex_gen) ? ctx->texSlots[rt->tex_slot].tex : nil;
         if (ctx->activeEncColor == rtColorTex || ctx->activeEncColor == rt->msaaColorTex ||
             ctx->activeEncDepth == rt->depthTex || ctx->activeEncDepth == rt->msaaDepthTex) {
             end_active_encoder(ctx);
@@ -3190,6 +3190,9 @@ int32_t FLETCH_MTL_FN(rt_begin)(uint64_t handle, uint32_t rt_slot, uint32_t rt_g
     if ((size_t)rt_slot >= ctx->rtLen || ctx->rtDepth >= 4) return 0;
     FletchRtSlot *rt = &ctx->rtSlots[rt_slot];
     if (!rt->alive || rt->gen != rt_gen) return 0;
+    for (int32_t si = 0; si < ctx->rtDepth; si++) {
+        if (ctx->rtStack[si] == (int32_t)rt_slot) return 0;
+    }
     end_active_encoder(ctx);
     ctx->rtStack[ctx->rtDepth] = (int32_t)rt_slot;
     ctx->rtDepth += 1;
@@ -3835,6 +3838,30 @@ static int32_t tex_destroy_internal(uint64_t handle, uint32_t slot, uint32_t gen
         if (ctx->envMapSlot == slot && ctx->envMapGen == gen) {
             ctx->envMapSlot = 0u;
             ctx->envMapGen = 0u;
+        }
+        if (ctx->pbrNormalSlot == slot && ctx->pbrNormalGen == gen) {
+            ctx->pbrNormalSlot = 0u;
+            ctx->pbrNormalGen = 0u;
+        }
+        if (ctx->pbrMrSlot == slot && ctx->pbrMrGen == gen) {
+            ctx->pbrMrSlot = 0u;
+            ctx->pbrMrGen = 0u;
+        }
+        if (ctx->pbrEmSlot == slot && ctx->pbrEmGen == gen) {
+            ctx->pbrEmSlot = 0u;
+            ctx->pbrEmGen = 0u;
+        }
+        for (int ai = 0; ai < 8; ai++) {
+            if (ctx->customAuxSlot[ai] == slot && ctx->customAuxGen[ai] == gen) {
+                ctx->customAuxSlot[ai] = 0u;
+                ctx->customAuxGen[ai] = 0u;
+            }
+        }
+        for (int ai = 0; ai < 4; ai++) {
+            if (ctx->shader2dAuxSlot[ai] == slot && ctx->shader2dAuxGen[ai] == gen) {
+                ctx->shader2dAuxSlot[ai] = 0u;
+                ctx->shader2dAuxGen[ai] = 0u;
+            }
         }
         s->tex = nil;
         s->alive = 0u;
