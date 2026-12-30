@@ -1185,6 +1185,11 @@ priv struct ColSlot2D {
     min_y: f32
     max_x: f32
     max_y: f32
+    prev_min_x: f32 = 0.0f32
+    prev_min_y: f32 = 0.0f32
+    prev_max_x: f32 = 0.0f32
+    prev_max_y: f32 = 0.0f32
+    has_prev_aabb: bool = false
 }
 
 @derive(Copy)
@@ -1919,9 +1924,23 @@ pub fn CollisionWorld2D.set_transform(mut w: CollisionWorld2D, id: Collider2DId,
         return false
     }
     let moved = pos.x != w.slots[idx].pos.x || pos.y != w.slots[idx].pos.y || r != w.slots[idx].rot
+    if moved {
+        if w.slots[idx].has_prev_aabb {
+            w.slots[idx].prev_min_x = std.f32.min(w.slots[idx].prev_min_x, w.slots[idx].min_x)
+            w.slots[idx].prev_min_y = std.f32.min(w.slots[idx].prev_min_y, w.slots[idx].min_y)
+            w.slots[idx].prev_max_x = std.f32.max(w.slots[idx].prev_max_x, w.slots[idx].max_x)
+            w.slots[idx].prev_max_y = std.f32.max(w.slots[idx].prev_max_y, w.slots[idx].max_y)
+        } else {
+            w.slots[idx].prev_min_x = w.slots[idx].min_x
+            w.slots[idx].prev_min_y = w.slots[idx].min_y
+            w.slots[idx].prev_max_x = w.slots[idx].max_x
+            w.slots[idx].prev_max_y = w.slots[idx].max_y
+            w.slots[idx].has_prev_aabb = true
+        }
+        w.slots[idx].moved_this_step = true
+    }
     w.slots[idx].pos = pos
     w.slots[idx].rot = r
-    if moved { w.slots[idx].moved_this_step = true }
     w.slots[idx].min_x = ab.1
     w.slots[idx].min_y = ab.2
     w.slots[idx].max_x = ab.3
@@ -6526,7 +6545,20 @@ priv fn cw2d_sweep_bullet_one(
             }
         }
     }
-    let _ = best_si
+    let approach = if vn < 0.0 { (-vn).to_f32() } else { 0.0f32 }
+    if best_si < cw.slots.len() && cw.slots[best_si].alive {
+        pw2d_record_contact_pair_key(
+            mut pw,
+            bi.to_u32(),
+            b.gen,
+            best_si.to_u32() | 0x80000000u32,
+            cw.slots[best_si].gen,
+            v2d_to(best_pt),
+            v2d_to(n_ab),
+            approach,
+            false,
+        )
+    }
     pw2d_sync_body_proxy(mut pw, bi)
     (resweep_partner, resweep_idx)
 }
@@ -6633,6 +6665,18 @@ pub fn PhysicsWorld2D.step_with_collision(
     if pw.bullet_count > 0u32 {
         cw2d_bullet_ccd(mut pw, mut cw, grav, up_dir, dt)
     }
+    if any_world_moved {
+        for si in 0..cw.slots.len() {
+            let cs = cw.slots[si]
+            if !cs.alive || (!cs.moved_this_step && !cs.has_prev_aabb) { continue }
+            if !cs.owner_body.is_none() && pw.is_valid(cs.owner_body) { continue }
+            let ux0 = if cs.has_prev_aabb { std.f32.min(cs.prev_min_x, cs.min_x) } else { cs.min_x }
+            let uy0 = if cs.has_prev_aabb { std.f32.min(cs.prev_min_y, cs.min_y) } else { cs.min_y }
+            let ux1 = if cs.has_prev_aabb { std.f32.max(cs.prev_max_x, cs.max_x) } else { cs.max_x }
+            let uy1 = if cs.has_prev_aabb { std.f32.max(cs.prev_max_y, cs.max_y) } else { cs.max_y }
+            pw2d_wake_aabb(mut pw, (true, ux0 - 0.05f32, uy0 - 0.05f32, ux1 + 0.05f32, uy1 + 0.05f32))
+        }
+    }
 
     // Collect dynamic body-vs-world contacts using O(1) body_mirror_scratch lookup.
     for bi in 0..n_bodies {
@@ -6719,6 +6763,7 @@ pub fn PhysicsWorld2D.step_with_collision(
     pw2d_update_sleep_islands_ex(mut pw, grav, dt, cw.world_contacts_scratch)
     for elem in mut cw.slots {
         elem.moved_this_step = false
+        elem.has_prev_aabb = false
     }
     let _ = cw.sync_from_physics2d(pw)
     let _ = cw.sync_and_detect_events()
