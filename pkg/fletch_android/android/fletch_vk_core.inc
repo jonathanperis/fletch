@@ -298,6 +298,7 @@ typedef struct FletchVkDynPipe {
     uint32_t vk_screen_grab_w; \
     uint32_t vk_screen_grab_h; \
     VkFormat vk_screen_grab_fmt; \
+    VkImageLayout vk_screen_grab_layout; \
     VkShaderModule vk_sh_vs; \
     VkShaderModule vk_sh_quad_vs; \
     FletchVkShaderSlot *vk_shaders; \
@@ -4488,7 +4489,7 @@ static void vk_destroy_renderer(FLETCH_VK_WIN *win) {
     if (win->vk_screen_grab_view != VK_NULL_HANDLE) { vkDestroyImageView(win->vk_dev, win->vk_screen_grab_view, NULL); win->vk_screen_grab_view = VK_NULL_HANDLE; }
     if (win->vk_screen_grab_img != VK_NULL_HANDLE) { vkDestroyImage(win->vk_dev, win->vk_screen_grab_img, NULL); win->vk_screen_grab_img = VK_NULL_HANDLE; }
     if (win->vk_screen_grab_mem != VK_NULL_HANDLE) { vkFreeMemory(win->vk_dev, win->vk_screen_grab_mem, NULL); win->vk_screen_grab_mem = VK_NULL_HANDLE; }
-    win->vk_screen_grab_w = 0u; win->vk_screen_grab_h = 0u; win->vk_screen_grab_fmt = VK_FORMAT_UNDEFINED;
+    win->vk_screen_grab_w = 0u; win->vk_screen_grab_h = 0u; win->vk_screen_grab_fmt = VK_FORMAT_UNDEFINED; win->vk_screen_grab_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (win->vk_rt != NULL) {
         for (size_t i = 0u; i < win->vk_rt_len; i++) {
             if (win->vk_rt[i].depth_res_fb != VK_NULL_HANDLE) vkDestroyFramebuffer(win->vk_dev, win->vk_rt[i].depth_res_fb, NULL);
@@ -7110,6 +7111,7 @@ static VkImageView vk_capture_screen_grab(
             win->vk_screen_grab_img = VK_NULL_HANDLE;
             win->vk_screen_grab_view = VK_NULL_HANDLE;
             win->vk_screen_grab_mem = VK_NULL_HANDLE;
+            win->vk_screen_grab_layout = VK_IMAGE_LAYOUT_UNDEFINED;
         }
         if (!vk_create_image(win, w, h, fmt,
                 VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
@@ -7118,14 +7120,16 @@ static VkImageView vk_capture_screen_grab(
             win->vk_screen_grab_w = 0u;
             win->vk_screen_grab_h = 0u;
             win->vk_screen_grab_fmt = VK_FORMAT_UNDEFINED;
+            win->vk_screen_grab_layout = VK_IMAGE_LAYOUT_UNDEFINED;
             return VK_NULL_HANDLE;
         }
         win->vk_screen_grab_w = w;
         win->vk_screen_grab_h = h;
         win->vk_screen_grab_fmt = fmt;
+        win->vk_screen_grab_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     }
     if (pend_clear || src_layout == VK_IMAGE_LAYOUT_UNDEFINED) {
-        vk_transition_image(cb, win->vk_screen_grab_img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        vk_transition_image(cb, win->vk_screen_grab_img, win->vk_screen_grab_layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         VkClearColorValue cv;
         memset(&cv, 0, sizeof(cv));
         cv.float32[0] = (float)clr[0] / 255.0f;
@@ -7141,9 +7145,10 @@ static VkImageView vk_capture_screen_grab(
         };
         vkCmdClearColorImage(cb, win->vk_screen_grab_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1u, &cr);
         vk_transition_image(cb, win->vk_screen_grab_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        win->vk_screen_grab_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     } else {
         vk_transition_image(cb, src_img, src_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        vk_transition_image(cb, win->vk_screen_grab_img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        vk_transition_image(cb, win->vk_screen_grab_img, win->vk_screen_grab_layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         if (is_msaa) {
             VkImageResolve res = {
                 .srcSubresource = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .mipLevel = 0u, .baseArrayLayer = 0u, .layerCount = 1u },
@@ -7166,6 +7171,7 @@ static VkImageView vk_capture_screen_grab(
         vk_transition_image(cb, src_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         *io_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         vk_transition_image(cb, win->vk_screen_grab_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        win->vk_screen_grab_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     }
     return win->vk_screen_grab_view;
 }
