@@ -4824,19 +4824,38 @@ test "B18P2 physics3d: cloth overflow guard, kinematic shallow wake, micro-scale
     let _ = pw.step(1.0f32 / 60.0f32, 4u32)
     assert pw.bodies[dyn_b.id.to_u64()].is_sleeping
 
-    // 3. step_islands_with_terrain emits real terrain contacts with explicit restitution/friction.
-    let pwi = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.8f32, 0.0f32), 64u64, 256u64)
+    // 3. step_islands_with_terrain honors caller restitution/friction on BOTH fallback (job_count == 0)
+    // and multi-island TGS parallel (job_count >= 2) paths.
     let terr = fletch_3d.TerrainField.flat(4u32, 4u32, 4.0f32, math.Vec3.new(-6.0f32, 0.0f32, -6.0f32), 0.0f32)
-    let _b0 = pwi.spawn(Body3DDef.box_dyn(math.Vec3.new(0.0f32, 0.4f32, 0.0f32), math.Vec3.splat(0.5f32), 1.0f32))
-    let st = pwi.begin_island_step_with_terrain(terr, 1.0f32 / 60.0f32, 6u32, 0.8f32, 0.2f32)
-    assert !st.early_exit
-    assert st.terrain_contact_count > 0u32
-    if st.job_count > 0u64 {
-        assert std.f32.abs(pwi.island_jobs[0u64].terrain_restitution - 0.8f32) < 1e-5f32
-        assert std.f32.abs(pwi.island_jobs[0u64].terrain_friction - 0.2f32) < 1e-5f32
-    }
-    let istats = pwi.finish_island_step_with_terrain(terr, st)
+    let pwi_lo = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.8f32, 0.0f32), 64u64, 256u64)
+    let b_lo = pwi_lo.spawn(Body3DDef.box_dyn(math.Vec3.new(0.0f32, 0.45f32, 0.0f32), math.Vec3.splat(0.5f32), 1.0f32))
+    pwi_lo.bodies[b_lo.id.to_u64()].vel = math.Vec3.new(4.0f32, -6.0f32, 0.0f32)
+    let st_lo = pwi_lo.begin_island_step_with_terrain(terr, 1.0f32 / 60.0f32, 6u32, 0.0f32, 0.9f32)
+    assert !st_lo.early_exit && st_lo.terrain_contact_count > 0u32 && st_lo.job_count == 0u64
+    assert std.f32.abs(st_lo.terrain_restitution - 0.0f32) < 1e-5f32
+    assert std.f32.abs(st_lo.terrain_friction - 0.9f32) < 1e-5f32
+    let _ = pwi_lo.finish_island_step_with_terrain(terr, st_lo)
+    let pwi_hi = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.8f32, 0.0f32), 64u64, 256u64)
+    let b_hi = pwi_hi.spawn(Body3DDef.box_dyn(math.Vec3.new(0.0f32, 0.45f32, 0.0f32), math.Vec3.splat(0.5f32), 1.0f32))
+    pwi_hi.bodies[b_hi.id.to_u64()].vel = math.Vec3.new(4.0f32, -6.0f32, 0.0f32)
+    let st_hi = pwi_hi.begin_island_step_with_terrain(terr, 1.0f32 / 60.0f32, 6u32, 0.85f32, 0.0f32)
+    assert !st_hi.early_exit && st_hi.terrain_contact_count > 0u32 && st_hi.job_count == 0u64
+    let istats = pwi_hi.finish_island_step_with_terrain(terr, st_hi)
     assert istats.terrain_contact_count > 0u32
+    assert pwi_hi.bodies[b_hi.id.to_u64()].vel.y > pwi_lo.bodies[b_lo.id.to_u64()].vel.y + 1.0f32
+    assert pwi_hi.bodies[b_hi.id.to_u64()].vel.x > pwi_lo.bodies[b_lo.id.to_u64()].vel.x + 0.5f32
+    let pwi_par = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.8f32, 0.0f32), 64u64, 256u64)
+    pwi_par.use_tgs_solver = true
+    let _p0 = pwi_par.spawn(Body3DDef.box_dyn(math.Vec3.new(-3.0f32, 0.4f32, 0.0f32), math.Vec3.splat(0.5f32), 1.0f32))
+    let _p1 = pwi_par.spawn(Body3DDef.box_dyn(math.Vec3.new(3.0f32, 0.4f32, 0.0f32), math.Vec3.splat(0.5f32), 1.0f32))
+    let st_par = pwi_par.begin_island_step_with_terrain(terr, 1.0f32 / 60.0f32, 6u32, 0.8f32, 0.2f32)
+    assert !st_par.early_exit && st_par.terrain_contact_count > 0u32 && st_par.job_count >= 2u64
+    assert std.f32.abs(pwi_par.island_jobs[0u64].terrain_restitution - 0.8f32) < 1e-5f32
+    assert std.f32.abs(pwi_par.island_jobs[0u64].terrain_friction - 0.2f32) < 1e-5f32
+    for ji in 0..st_par.job_count {
+        pwi_par.island_jobs[ji].solve()
+    }
+    let _ = pwi_par.finish_island_step_with_terrain(terr, st_par)
 
     // 4. Micro-scale GJK spheres preserve valid sub-1e-6 penetration.
     let p_a = math.Vec3.ZERO
@@ -4957,6 +4976,33 @@ test "physics3d: step_with_collision wakes on post-sync mutation and preserves f
     let _ = pw_f.step_with_collision(mut cw_f, 1.0f32 / 60.0f32, 4u32)
     assert pw_f.bodies[slp_f.id.to_u64()].is_sleeping
     assert cw_f.has_synced
+}
+
+test "physics3d: Cloth3D.step_in_physics_world damps tangential velocity over TriMesh collider" {
+    let pw = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 8u64, 64u64)
+    let cw = CollisionWorld3D.new(8u64)
+    let floor_mesh = fletch_3d.gen_mesh_plane(8.0f32, 8.0f32, fletch_core.WHITE)
+    let tm_id = cw.register_trimesh_from_mesh(floor_mesh)
+    let _tm = cw.spawn(Collider3DDef.static_trimesh(math.Vec3.ZERO, tm_id))
+    let c = Cloth3D.grid(2u32, 2u32, 0.5f32, math.Vec3.new(-0.25f32, 0.01f32, -0.25f32), math.Vec3.X, math.Vec3.Z, 0.001f32, 0.005f32, 0.01f32)
+    for i in 0..c.vel.len() {
+        c.vel[i] = math.Vec3.new(4.0f32, -2.0f32, 0.0f32)
+    }
+    let cfg = ClothConfig3D {
+        gravity: math.Vec3.new(0.0f32, -9.81f32, 0.0f32),
+        wind: math.Vec3.ZERO,
+        wind_turbulence: 0.0f32,
+        damping: 0.0f32,
+        drag: 0.0f32,
+        substeps: 2u32,
+        iterations: 2u32,
+        particle_radius: 0.04f32,
+        friction: 0.8f32,
+        dihedral_bend_compliance: 0.0f32,
+    }
+    c.step_in_physics_world(1.0f32 / 60.0f32, cfg, mut pw, cw, QueryFilter3D.default(), 0.1f32)
+    assert c.pos[0u64].y >= 0.039f32
+    assert c.vel[0u64].x < 3.9f32
 }
 
 

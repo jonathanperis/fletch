@@ -1031,20 +1031,27 @@ priv fn step_islands_broad_narrow_common(
     (active, out_n, sensor_n, terr_n)
 }
 
-priv fn step_islands_fallback_solve(mut w: PhysicsWorld3D, out_n: u64, dt: f32, iterations: u32) {
+priv fn step_islands_fallback_solve(
+    mut w: PhysicsWorld3D,
+    out_n: u64,
+    dt: f32,
+    iterations: u32,
+    terrain_restitution: f32,
+    terrain_friction: f32,
+) {
     if w.use_tgs_solver {
         let with_j = w.live_joints > 0u32 && has_active_dynamic_joint(w)
-        physics3d_solve_colored_tgs_aosoa(mut w, out_n, with_j, dt, iterations, 0.15f32, 0.65f32, false)
+        physics3d_solve_colored_tgs_aosoa(mut w, out_n, with_j, dt, iterations, terrain_restitution, terrain_friction, false)
         physics3d_integrate_pos(mut w.bodies, dt)
         if with_j {
             physics3d_relax_colored_tgs(mut w, dt)
             check_and_break_joints(mut w)
         }
     } else if w.live_joints > 0u32 && has_active_dynamic_joint(w) {
-        physics3d_solve_coupled(mut w.bodies, w.joints, mut w.joint_states, mut w.joint_ext_states, w.contacts_buf, out_n, dt, iterations, 0.15f32, 0.65f32, mut w.solver_states, mut w.body_counts, false, [])
+        physics3d_solve_coupled(mut w.bodies, w.joints, mut w.joint_states, mut w.joint_ext_states, w.contacts_buf, out_n, dt, iterations, terrain_restitution, terrain_friction, mut w.solver_states, mut w.body_counts, false, [])
         check_and_break_joints(mut w)
     } else {
-        physics3d_solve_contacts(mut w.bodies, w.contacts_buf, out_n, iterations, 0.15f32, 0.65f32, mut w.solver_states, mut w.body_counts)
+        physics3d_solve_contacts(mut w.bodies, w.contacts_buf, out_n, iterations, terrain_restitution, terrain_friction, mut w.solver_states, mut w.body_counts)
     }
 }
 
@@ -1059,6 +1066,10 @@ pub struct IslandStep3D {
     pub dt: f32
     pub iterations: u32
     pub early_exit: bool
+    /// Terrain restitution forwarded to both parallel island jobs and fallback solving.
+    pub terrain_restitution: f32 = 0.15f32
+    /// Terrain friction forwarded to both parallel island jobs and fallback solving.
+    pub terrain_friction: f32 = 0.65f32
 }
 
 /// Solves one disjoint island job produced by `PhysicsWorld3D.begin_island_step`.
@@ -1072,15 +1083,15 @@ pub fn IslandJob3D.solve(mut job: IslandJob3D) {
 pub fn PhysicsWorld3D.begin_island_step(mut w: PhysicsWorld3D, dt: f32, iterations: u32) -> IslandStep3D {
     if !std.f32.is_finite(dt) || dt <= 0.0f32 {
         clear_forces_and_contacts(mut w)
-        return IslandStep3D { active: 0u32, contact_count: 0u64, terrain_contact_count: 0u32, sensor_count: 0u32, job_count: 0u64, dt, iterations, early_exit: true }
+        return IslandStep3D { active: 0u32, contact_count: 0u64, terrain_contact_count: 0u32, sensor_count: 0u32, job_count: 0u64, dt, iterations, early_exit: true, terrain_restitution: 0.15f32, terrain_friction: 0.65f32 }
     }
     if w.enable_sleep && w.world_all_asleep {
         w.active_contacts = 0u64
-        return IslandStep3D { active: 0u32, contact_count: 0u64, terrain_contact_count: 0u32, sensor_count: 0u32, job_count: 0u64, dt, iterations, early_exit: true }
+        return IslandStep3D { active: 0u32, contact_count: 0u64, terrain_contact_count: 0u32, sensor_count: 0u32, job_count: 0u64, dt, iterations, early_exit: true, terrain_restitution: 0.15f32, terrain_friction: 0.65f32 }
     }
     let (active, out_n, sensor_n, _terr_n) = step_islands_broad_narrow_common(mut w, dt, false, .None)
     let job_n = prepare_island_jobs(mut w, out_n, dt, iterations, 0.15f32, 0.65f32)
-    IslandStep3D { active, contact_count: out_n, terrain_contact_count: 0u32, sensor_count: sensor_n, job_count: job_n, dt, iterations, early_exit: false }
+    IslandStep3D { active, contact_count: out_n, terrain_contact_count: 0u32, sensor_count: sensor_n, job_count: job_n, dt, iterations, early_exit: false, terrain_restitution: 0.15f32, terrain_friction: 0.65f32 }
 }
 
 /// Phase 1 of disjoint island stepping including `TerrainField` heightfield contacts and restitution/friction.
@@ -1092,17 +1103,19 @@ pub fn PhysicsWorld3D.begin_island_step_with_terrain(
     terrain_restitution: f32,
     terrain_friction: f32,
 ) -> IslandStep3D {
+    let t_rest = if std.f32.is_finite(terrain_restitution) { std.f32.clamp(terrain_restitution, 0.0f32, 1.0f32) } else { 0.15f32 }
+    let t_fric = if std.f32.is_finite(terrain_friction) { std.f32.max(terrain_friction, 0.0f32) } else { 0.65f32 }
     if !std.f32.is_finite(dt) || dt <= 0.0f32 {
         clear_forces_and_contacts(mut w)
-        return IslandStep3D { active: 0u32, contact_count: 0u64, terrain_contact_count: 0u32, sensor_count: 0u32, job_count: 0u64, dt, iterations, early_exit: true }
+        return IslandStep3D { active: 0u32, contact_count: 0u64, terrain_contact_count: 0u32, sensor_count: 0u32, job_count: 0u64, dt, iterations, early_exit: true, terrain_restitution: t_rest, terrain_friction: t_fric }
     }
     if w.enable_sleep && w.world_all_asleep {
         w.active_contacts = 0u64
-        return IslandStep3D { active: 0u32, contact_count: 0u64, terrain_contact_count: 0u32, sensor_count: 0u32, job_count: 0u64, dt, iterations, early_exit: true }
+        return IslandStep3D { active: 0u32, contact_count: 0u64, terrain_contact_count: 0u32, sensor_count: 0u32, job_count: 0u64, dt, iterations, early_exit: true, terrain_restitution: t_rest, terrain_friction: t_fric }
     }
     let (active, out_n, sensor_n, terr_n) = step_islands_broad_narrow_common(mut w, dt, true, .Some(terrain))
-    let job_n = prepare_island_jobs(mut w, out_n, dt, iterations, terrain_restitution, terrain_friction)
-    IslandStep3D { active, contact_count: out_n, terrain_contact_count: terr_n, sensor_count: sensor_n, job_count: job_n, dt, iterations, early_exit: false }
+    let job_n = prepare_island_jobs(mut w, out_n, dt, iterations, t_rest, t_fric)
+    IslandStep3D { active, contact_count: out_n, terrain_contact_count: terr_n, sensor_count: sensor_n, job_count: job_n, dt, iterations, early_exit: false, terrain_restitution: t_rest, terrain_friction: t_fric }
 }
 
 priv fn finish_island_step_common(
@@ -1118,7 +1131,9 @@ priv fn finish_island_step_common(
     if job_n > 0u64 {
         commit_island_jobs(mut w, job_n, st.dt)
     } else {
-        step_islands_fallback_solve(mut w, out_n, st.dt, st.iterations)
+        let t_rest = if std.f32.is_finite(st.terrain_restitution) { std.f32.clamp(st.terrain_restitution, 0.0f32, 1.0f32) } else { 0.15f32 }
+        let t_fric = if std.f32.is_finite(st.terrain_friction) { std.f32.max(st.terrain_friction, 0.0f32) } else { 0.65f32 }
+        step_islands_fallback_solve(mut w, out_n, st.dt, st.iterations, t_rest, t_fric)
     }
     if w.use_tgs_solver {
         apply_bullet_ccd_bodies(mut w)

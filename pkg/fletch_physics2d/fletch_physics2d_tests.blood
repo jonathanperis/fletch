@@ -2306,7 +2306,12 @@ test "B17 blind fixes: occluded bullet CCD rollback and extreme TileGrid coords"
     // DEFAULT wall surface restitution is 0.15 => rebound vel ~ -45 m/s (not -300 from occluded partner).
     assert b_after.vel.x < -30.0f32 && b_after.vel.x > -60.0f32
     assert std.f32.abs(p_after.pos.x - 2.5f32) < 1e-4f32 && std.f32.abs(p_after.vel.x) < 1e-4f32
-    assert pw.contact_events.len() == 0u64
+    let saw_wall_ev = false
+    for ev in pw.contact_events {
+        assert ev.body_a != pid && ev.body_b != pid
+        if ev.body_a == bid || ev.body_b == bid { saw_wall_ev = true }
+    }
+    assert saw_wall_ev
 
     // 1b) Symmetric bullet-vs-bullet occlusion: B2 (idx=1) hits cw wall at x=1.5 before colliding
     // with B1 (idx=0) at x=1.0; B1 must roll back, purge the phantom pair, and re-sweep into the wall.
@@ -2329,7 +2334,14 @@ test "B17 blind fixes: occluded bullet CCD rollback and extreme TileGrid coords"
     let .Some(b2_a) = pw_bb.get_body(b2) else { assert false; return }
     assert b1_a.pos.x < 1.45f32 && b1_a.vel.x < -30.0f32 && b1_a.vel.x > -60.0f32
     assert b2_a.pos.x > 1.55f32 && b2_a.vel.x > 30.0f32 && b2_a.vel.x < 60.0f32
-    assert pw_bb.contact_events.len() == 0u64
+    let b1_wall = false
+    let b2_wall = false
+    for ev in pw_bb.contact_events {
+        assert !((ev.body_a == b1 && ev.body_b == b2) || (ev.body_a == b2 && ev.body_b == b1))
+        if ev.body_a == b1 || ev.body_b == b1 { b1_wall = true }
+        if ev.body_a == b2 || ev.body_b == b2 { b2_wall = true }
+    }
+    assert b1_wall && b2_wall
 
     // 2) TileGrid2D overlap and sweep at extreme 1e20 coordinates must return cleanly without trapping.
     let cw2 = CollisionWorld2D.new(8u64)
@@ -2466,6 +2478,47 @@ test "B18P2 physics2d: negative sub_group snapshot, world-contact events, sleep 
     assert wire_w.len() > 0u64
     let .Some(parsed_w) = PhysicsSnapshot2D.from_bytes(wire_w) else { assert false; return }
     assert pw_w.restore_snapshot(parsed_w)
+}
+
+test "physics2d: moved unowned collider wakes sleeping body and CCD wall hit emits contact events" {
+    // 1. Moving an unowned CollisionWorld2D platform out from beneath a sleeping body wakes it.
+    let pw = PhysicsWorld2D.with_capacity(math.Vec2.new(0.0f32, 9.81f32), 16u64, 128u64)
+    pw.enable_sleeping = true
+    let cw = CollisionWorld2D.new(16u64)
+    let plat_def = Collider2DDef.static_box(math.Vec2.new(0.0f32, 0.5f32), 4.0f32, 0.5f32)
+    plat_def.motion = .Kinematic
+    let plat = cw.spawn(plat_def)
+    let box_id = pw.add_body(Body2DDef {
+        kind: .Dynamic, shape: .Box { half_w: 0.5f32, half_h: 0.5f32 }, pos: math.Vec2.new(0.0f32, -0.5f32),
+        vel: math.Vec2.ZERO, mass: 1.0f32, restitution: 0.0f32, friction: 0.5f32,
+        linear_damping: 0.0f32, gravity_scale: 1.0f32, layer: 1u32, mask: 0xFFFFFFFFu32, is_sensor: false,
+    })
+    assert pw.sleep_body(box_id)
+    assert pw.is_sleeping(box_id)
+    assert cw.set_transform(plat, math.Vec2.new(12.0f32, 0.5f32), 0.0f32)
+    let _ = pw.step_with_collision(mut cw, 1.0f32 / 60.0f32)
+    assert !pw.is_sleeping(box_id)
+
+    // 2. Fast bullet CCD bounce against a static CollisionWorld2D wall emits Begin/Hit events.
+    let pw_b = PhysicsWorld2D.with_capacity(math.Vec2.ZERO, 16u64, 128u64)
+    let cw_b = CollisionWorld2D.new(16u64)
+    let _wall = cw_b.spawn(Collider2DDef.static_box(math.Vec2.new(5.0f32, 0.0f32), 0.5f32, 10.0f32))
+    let bul = pw_b.add_body(Body2DDef {
+        kind: .Dynamic, shape: .Circle { radius: 0.25f32 }, pos: math.Vec2.new(0.0f32, 0.0f32),
+        vel: math.Vec2.new(400.0f32, 0.0f32), mass: 1.0f32, restitution: 0.5f32, friction: 0.0f32,
+        linear_damping: 0.0f32, gravity_scale: 0.0f32, layer: 1u32, mask: 0xFFFFFFFFu32, is_sensor: false,
+    })
+    let _ = pw_b.set_body_bullet(bul, true)
+    let _ = pw_b.step_with_collision(mut cw_b, 1.0f32 / 60.0f32)
+    let evs = pw_b.contact_events()
+    let saw_begin = false
+    let saw_hit = false
+    for e in evs {
+        if e.kind == .Begin { saw_begin = true }
+        if e.kind == .Hit { saw_hit = true }
+    }
+    assert saw_begin
+    assert saw_hit
 }
 
 
