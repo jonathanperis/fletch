@@ -1077,3 +1077,80 @@ test "fletch_ui: confirm, escape, and cancel flags are consumed without leaking 
     }
 }
 
+test "ui studio layout clamping, hex paste at caret 0, dropdown reopen, and sibling modal swap" {
+    let cps = UiColorPickerState.new()
+    cps.hex_buf[0u64] = '#'
+    cps.hex_buf[1u64] = '1'
+    cps.hex_buf[2u64] = '1'
+    cps.hex_buf[3u64] = '2'
+    cps.hex_buf[4u64] = '2'
+    cps.hex_buf[5u64] = '3'
+    cps.hex_buf[6u64] = '3'
+    cps.hex_buf[7u64] = '4'
+    cps.hex_buf[8u64] = '4'
+    cps.hex_len = 9u8
+    let paste_hash: [u8; 7] = ['#', 'F', 'F', '0', '0', '0', '0']
+    assert cp_hex_replace_bytes(mut cps, 0u8, 0u8, paste_hash)
+    assert cp_hex_string(cps) == "#FF000011"
+
+    let vp = fletch_core.Rect { x: 0, y: 0, w: 320, h: 240 }
+    let no_chars: [u32] = []
+    provide { UiMockDraw(320u32, 240u32) } {
+        let ui = UiContext.new(UiStyle.dark())
+        // Color picker handles narrow 40x40 bounds and externally mutated NaN HSV state.
+        let cp_s = UiColorPickerState.new()
+        let col = fletch_core.Rgba.new(100u8, 150u8, 200u8, 255u8)
+        ui.begin_frame_raw(idle_input(), no_chars)
+        let _ = ui_color_picker(mut ui, 21u32, fletch_core.Rect { x: 0, y: 0, w: 40, h: 40 }, mut col, mut cp_s)
+        cp_s.hue = 0.0f32 / 0.0f32
+        cp_s.sat = 0.0f32 / 0.0f32
+        cp_s.val = 0.0f32 / 0.0f32
+        cp_s.alpha = 0.0f32 / 0.0f32
+        let _ = ui_color_picker(mut ui, 21u32, fletch_core.Rect { x: 0, y: 0, w: 40, h: 40 }, mut col, mut cp_s)
+        assert cp_s.hue.is_finite() && cp_s.sat.is_finite() && cp_s.val.is_finite() && cp_s.alpha.is_finite()
+        ui.end_frame()
+
+        // Outline row huge depth saturates safely without checked multiply trap.
+        let row = UiOutlineRowState { has_children: true, expanded: false, selected: false }
+        ui.begin_frame_raw(idle_input(), no_chars)
+        let _ = ui_outline_row(mut ui, 22u32, fletch_core.Rect { x: 0, y: 0, w: 120, h: 20 }, "node", 2000000000, mut row)
+        ui.end_frame()
+
+        // Tabs with more labels than pixel width stop inside bounds.
+        let tabs: [str; 8] = ["A", "B", "C", "D", "E", "F", "G", "H"]
+        let act = 0
+        ui.begin_frame_raw(idle_input(), no_chars)
+        let _ = ui_tabs(mut ui, 23u32, fletch_core.Rect { x: 0, y: 0, w: 4, h: 20 }, tabs, mut act)
+        ui.end_frame()
+
+        // Dropdown resets popup_nav_idx to updated selection on programmatic close -> reopen.
+        let items: [str; 3] = ["One", "Two", "Three"]
+        let sel = 0
+        let open = true
+        ui.begin_frame_raw(idle_input(), no_chars)
+        let _ = ui_dropdown_ex(mut ui, 24u32, fletch_core.Rect { x: 0, y: 0, w: 80, h: 20 }, items, mut sel, mut open, 120)
+        ui.popup_nav_idx = 2
+        ui.end_frame()
+        ui.begin_frame_raw(idle_input(), no_chars)
+        ui.end_frame()
+        sel = 1
+        ui.begin_frame_raw(idle_input(), no_chars)
+        let _ = ui_dropdown_ex(mut ui, 24u32, fletch_core.Rect { x: 0, y: 0, w: 80, h: 20 }, items, mut sel, mut open, 120)
+        assert ui.popup_nav_idx == 1
+        ui.end_frame()
+
+        // Same-depth modal swap clears stale focus_id and active_id.
+        ui.begin_frame_raw(idle_input(), no_chars)
+        ui_begin_modal(mut ui, fletch_core.Rect { x: 10, y: 10, w: 200, h: 120 }, "Modal A", vp)
+        ui.focus_id = 55u32
+        ui.active_id = 55u32
+        ui_end_modal(mut ui)
+        ui.end_frame()
+        ui.begin_frame_raw(idle_input(), no_chars)
+        ui_begin_modal(mut ui, fletch_core.Rect { x: 10, y: 10, w: 200, h: 120 }, "Modal B", vp)
+        assert ui.focus_id == 0u32 && ui.active_id == 0u32
+        ui_end_modal(mut ui)
+        ui.end_frame()
+    }
+}
+
