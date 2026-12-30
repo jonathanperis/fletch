@@ -872,7 +872,13 @@ if (checkOnly) {
   }
 } else {
   const writeIfChanged = (filePath, nextContent) => {
-    if (fs.existsSync(filePath) && fs.readFileSync(filePath, 'utf8') === nextContent) return;
+    let prev = null;
+    try {
+      prev = fs.readFileSync(filePath, 'utf8');
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') throw err;
+    }
+    if (prev === nextContent) return;
     fs.writeFileSync(filePath, nextContent);
   };
   fs.mkdirSync(outDir, { recursive: true });
