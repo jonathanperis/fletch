@@ -1420,10 +1420,12 @@ pub fn physics3d_integrate(mut bodies: [Body3D], gravity: math.Vec3, dt: f32) ->
         } else {
             match kind {
                 .Kinematic => {
-                    let new_p = safe_v3(bodies[i].pos, math.Vec3.ZERO).add(safe_v3(bodies[i].vel, math.Vec3.ZERO).scale(safe_dt))
+                    let v = apply_axis_lock_v3(safe_v3(bodies[i].vel, math.Vec3.ZERO), bodies[i].lock_lin_axes)
+                    let new_p = safe_v3(bodies[i].pos, math.Vec3.ZERO).add(v.scale(safe_dt))
                     if new_p.is_finite() { bodies[i].pos = new_p }
                     let rot = if bodies[i].rot.is_finite() { bodies[i].rot.normalize_or_identity() } else { math.Quat.IDENTITY }
-                    let next_q = math.Quat.integrate(rot, safe_v3(bodies[i].ang_vel, math.Vec3.ZERO), safe_dt).normalize_or_identity()
+                    let av = apply_axis_lock_v3(safe_v3(bodies[i].ang_vel, math.Vec3.ZERO), bodies[i].lock_ang_axes)
+                    let next_q = math.Quat.integrate(rot, av, safe_dt).normalize_or_identity()
                     if next_q.is_finite() { bodies[i].rot = next_q }
                 }
                 .Static | .Dynamic => {}
@@ -5779,10 +5781,12 @@ pub fn PhysicsWorld3D.set_rotation(mut w: PhysicsWorld3D, id: Body3DId, rot: mat
 pub fn PhysicsWorld3D.set_velocity(mut w: PhysicsWorld3D, id: Body3DId, vel: math.Vec3) {
     if w.is_alive(id) && vel.is_finite() {
         let idx = id.id.to_u64()
+        if w.bodies[idx].kind == .Static { return }
         let prev = w.bodies[idx].vel
-        w.bodies[idx].vel = vel
-        if vel.length_sq() > 0.0f32 {
-            if w.bodies[idx].kind == .Kinematic && w.enable_sleep && (vel.sub(prev)).length_sq() > 0.0f32 {
+        let v = apply_axis_lock_v3(vel, w.bodies[idx].lock_lin_axes)
+        w.bodies[idx].vel = v
+        if v.length_sq() > 0.0f32 {
+            if w.bodies[idx].kind == .Kinematic && w.enable_sleep && (v.sub(prev)).length_sq() > 0.0f32 {
                 w.wake_all()
             } else {
                 wake_body_idx(mut w, idx)
@@ -5795,10 +5799,12 @@ pub fn PhysicsWorld3D.set_velocity(mut w: PhysicsWorld3D, id: Body3DId, vel: mat
 pub fn PhysicsWorld3D.set_angular_velocity(mut w: PhysicsWorld3D, id: Body3DId, ang_vel: math.Vec3) {
     if w.is_alive(id) && ang_vel.is_finite() {
         let idx = id.id.to_u64()
+        if w.bodies[idx].kind == .Static { return }
         let prev = w.bodies[idx].ang_vel
-        w.bodies[idx].ang_vel = ang_vel
-        if ang_vel.length_sq() > 0.0f32 {
-            if w.bodies[idx].kind == .Kinematic && w.enable_sleep && (ang_vel.sub(prev)).length_sq() > 0.0f32 {
+        let av = apply_axis_lock_v3(ang_vel, w.bodies[idx].lock_ang_axes)
+        w.bodies[idx].ang_vel = av
+        if av.length_sq() > 0.0f32 {
+            if w.bodies[idx].kind == .Kinematic && w.enable_sleep && (av.sub(prev)).length_sq() > 0.0f32 {
                 w.wake_all()
             } else {
                 wake_body_idx(mut w, idx)
@@ -8693,8 +8699,9 @@ pub fn PhysicsWorld3D.step_brute(mut w: PhysicsWorld3D, dt: f32, iterations: u32
     step_impl(mut w, false, dt, iterations)
 }
 
-priv fn apply_terrain_bullet_ccd(mut w: PhysicsWorld3D, terrain: view fletch_3d.TerrainField) {
+priv fn apply_terrain_bullet_ccd(mut w: PhysicsWorld3D, terrain: view fletch_3d.TerrainField, terrain_restitution: f32) {
     if w.bullet_count > 0u32 && terrain.is_valid() {
+        let tr_r = if std.f32.is_finite(terrain_restitution) { std.f32.clamp(terrain_restitution, 0.0f32, 1.0f32) } else { 0.15f32 }
         let b_lim = std.num.min(w.bodies.len(), std.num.min(w.prev_pos.len(), w.prev_rot.len()))
         for bi in 0..b_lim {
             let ba = w.bodies[bi]
@@ -8716,7 +8723,7 @@ priv fn apply_terrain_bullet_ccd(mut w: PhysicsWorld3D, terrain: view fletch_3d.
                 let vn = ba.vel.dot(th.normal)
                 if vn < 0.0f32 && std.f32.is_finite(vn) {
                     let ra = if std.f32.is_finite(ba.restitution) { std.f32.clamp(ba.restitution, 0.0f32, 1.0f32) } else { 0.0f32 }
-                    let e = if -vn > 0.5f32 { std.f32.max(ra, 0.15f32) } else { 0.0f32 }
+                    let e = if -vn > 0.5f32 { std.f32.max(ra, tr_r) } else { 0.0f32 }
                     let n_eff = apply_axis_lock_v3(th.normal, ba.lock_lin_axes)
                     let n_eff_lsq = n_eff.dot(n_eff)
                     if n_eff_lsq > 1e-8f32 {
@@ -8766,7 +8773,7 @@ pub fn PhysicsWorld3D.step_on_terrain(
     } else {
         let a = physics3d_integrate(mut w.bodies, w.gravity_v, dt)
         apply_bullet_ccd_bodies(mut w)
-        apply_terrain_bullet_ccd(mut w, terrain)
+        apply_terrain_bullet_ccd(mut w, terrain, 0.18f32)
         a
     }
     let out_n = 0u64
@@ -8810,7 +8817,7 @@ pub fn PhysicsWorld3D.step_on_terrain(
             check_and_break_joints(mut w)
         }
         apply_bullet_ccd_bodies(mut w)
-        apply_terrain_bullet_ccd(mut w, terrain)
+        apply_terrain_bullet_ccd(mut w, terrain, 0.18f32)
     } else if w.live_joints > 0u32 && has_active_dynamic_joint(w) {
         physics3d_solve_coupled(mut w.bodies, w.joints, mut w.joint_states, mut w.joint_ext_states, w.contacts_buf, out_n, dt, iterations, 0.18f32, 0.68f32, mut w.solver_states, mut w.body_counts, false, [])
         check_and_break_joints(mut w)

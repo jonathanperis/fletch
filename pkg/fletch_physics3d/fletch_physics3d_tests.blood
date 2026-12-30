@@ -5402,6 +5402,90 @@ test "B18P1 physics3d: compound start_solid shadow, locked-axis CCD impulse and 
     assert pw_tr.bodies[tr_bul.id.to_u64()].vel.y >= -0.01f32
 }
 
+test "B18P1 physics3d: world CCD ignores live mirrored bodies, start_solid sphere, terrain restitution, island kin wake" {
+    let dt = 1.0f32 / 60.0f32
+
+    // 1. Bullet crossing a moving mirrored dynamic body that misses at t=0.45 must NOT bounce off its end-of-step mirror.
+    let pw_m = PhysicsWorld3D.new(math.Vec3.ZERO, 16u64, 64u64)
+    pw_m.set_tgs_solver_enabled(true)
+    let cw_m = CollisionWorld3D.new(16u64)
+    let bd = Body3DDef.sphere(math.Vec3.new(-1.0f32, 0.0f32, 0.0f32), 0.2f32, 1.0f32)
+    bd.vel = math.Vec3.new(200.0f32, 0.0f32, 0.0f32)
+    bd.restitution = 0.5f32
+    bd.is_bullet = true
+    let bul = pw_m.spawn(bd)
+    let td = Body3DDef.box_dyn(math.Vec3.new(0.5f32, -2.0f32, 0.0f32), math.Vec3.new(0.3f32, 0.3f32, 0.3f32), 1.0f32)
+    td.vel = math.Vec3.new(0.0f32, 120.0f32, 0.0f32)
+    let tgt = pw_m.spawn(td)
+    let _bm = cw_m.spawn_from_body3d(pw_m, bul, fletch_core.CollisionFilter.prop(), fletch_core.SurfacePropId.DEFAULT)
+    let _tm = cw_m.spawn_from_body3d(pw_m, tgt, fletch_core.CollisionFilter.prop(), fletch_core.SurfacePropId.DEFAULT)
+    cw_m.sync_broadphase()
+    let _ = pw_m.step_with_collision(mut cw_m, dt, 8u32)
+    assert pw_m.bodies[bul.id.to_u64()].pos.x > 1.5f32
+    assert pw_m.bodies[bul.id.to_u64()].vel.x > 190.0f32
+
+    // 2. Single-shape sphere bullet starting overlapping a cw box (start_solid) still stops at a thin cw wall ahead.
+    let pw_s = PhysicsWorld3D.new(math.Vec3.ZERO, 16u64, 64u64)
+    pw_s.set_tgs_solver_enabled(true)
+    let cw_s = CollisionWorld3D.new(16u64)
+    let _ov = cw_s.spawn(Collider3DDef.static_box(math.Vec3.ZERO, math.Vec3.new(0.2f32, 0.2f32, 0.2f32)))
+    let _tw = cw_s.spawn(Collider3DDef.static_box(math.Vec3.new(2.0f32, 0.0f32, 0.0f32), math.Vec3.new(0.1f32, 2.0f32, 2.0f32)))
+    cw_s.sync_broadphase()
+    let sd = Body3DDef.sphere(math.Vec3.ZERO, 0.25f32, 1.0f32)
+    sd.vel = math.Vec3.new(300.0f32, 0.0f32, 0.0f32)
+    sd.restitution = 0.0f32
+    sd.is_bullet = true
+    let sbul = pw_s.spawn(sd)
+    let _ = pw_s.step_with_collision(mut cw_s, dt, 8u32)
+    assert pw_s.bodies[sbul.id.to_u64()].pos.x < 1.9f32
+    assert pw_s.bodies[sbul.id.to_u64()].vel.x <= 0.0f32
+
+    // 3. step_islands_with_terrain honors caller terrain_restitution in apply_terrain_bullet_ccd.
+    let flat = fletch_3d.TerrainField.flat(9u32, 9u32, 1.0f32, math.Vec3.new(-4.0f32, 0.0f32, -4.0f32), 0.0f32)
+    let pw_tr = PhysicsWorld3D.new(math.Vec3.ZERO, 16u64, 64u64)
+    pw_tr.set_tgs_solver_enabled(true)
+    let trd = Body3DDef.sphere(math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 0.25f32, 1.0f32)
+    trd.vel = math.Vec3.new(0.0f32, -200.0f32, 0.0f32)
+    trd.restitution = 0.0f32
+    trd.is_bullet = true
+    let trb = pw_tr.spawn(trd)
+    let st = pw_tr.begin_island_step_with_terrain(flat, dt, 8u32, 0.9f32, 0.65f32)
+    for ji in 0..st.job_count {
+        pw_tr.island_jobs[ji].solve()
+    }
+    let _ = pw_tr.finish_island_step_with_terrain(flat, st)
+    assert pw_tr.bodies[trb.id.to_u64()].vel.y > 100.0f32
+
+    // 4. step_islands with dyn_root_cnt >= 2 wakes and resolves sleeping dynamic body touched by moving kinematic body.
+    let pw_k = PhysicsWorld3D.new(math.Vec3.ZERO, 16u64, 64u64)
+    pw_k.set_tgs_solver_enabled(true)
+    pw_k.enable_sleep = true
+    let _a1 = pw_k.spawn(Body3DDef.sphere(math.Vec3.new(10.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32))
+    let _a2 = pw_k.spawn(Body3DDef.sphere(math.Vec3.new(20.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32))
+    let slp_d = Body3DDef.box_dyn(math.Vec3.ZERO, math.Vec3.new(0.5f32, 0.5f32, 0.5f32), 1.0f32)
+    let slp = pw_k.spawn(slp_d)
+    pw_k.set_body_sleep_state(slp, true)
+    let kin_d = Body3DDef.static_box(math.Vec3.new(-0.98f32, 0.0f32, 0.0f32), math.Vec3.new(0.5f32, 0.5f32, 0.5f32))
+    kin_d.kind = .Kinematic
+    kin_d.vel = math.Vec3.new(5.0f32, 0.0f32, 0.0f32)
+    let _kin = pw_k.spawn(kin_d)
+    let _ = pw_k.step_islands(dt, 8u32)
+    assert !pw_k.bodies[slp.id.to_u64()].is_sleeping
+    assert pw_k.bodies[slp.id.to_u64()].vel.x > 0.0f32
+
+    // 5. set_velocity ignores .Static bodies and masks lock_lin_axes on dynamic bodies.
+    let stat_id = pw_k.spawn(Body3DDef.static_box(math.Vec3.new(30.0f32, 0.0f32, 0.0f32), math.Vec3.new(0.5f32, 0.5f32, 0.5f32)))
+    pw_k.set_velocity(stat_id, math.Vec3.new(10.0f32, 0.0f32, 0.0f32))
+    assert pw_k.bodies[stat_id.id.to_u64()].vel.length_sq() == 0.0f32
+    let lk_d = Body3DDef.sphere(math.Vec3.new(40.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32)
+    lk_d.lock_lin_axes = 2u8
+    let lk_id = pw_k.spawn(lk_d)
+    pw_k.set_velocity(lk_id, math.Vec3.new(3.0f32, 9.0f32, 4.0f32))
+    assert pw_k.bodies[lk_id.id.to_u64()].vel.x == 3.0f32
+    assert pw_k.bodies[lk_id.id.to_u64()].vel.y == 0.0f32
+    assert pw_k.bodies[lk_id.id.to_u64()].vel.z == 4.0f32
+}
+
 
 
 

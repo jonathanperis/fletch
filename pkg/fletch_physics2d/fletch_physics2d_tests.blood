@@ -1964,13 +1964,13 @@ test "B15 sensor dedup, 20-part compound warm-start, and CCD fixes" {
     let _ = pw_2b.set_velocity(b_early, math.Vec2.new(-600.0f32, 0.0f32))
     let tgt = pw_2b.add_body(Body2DDef.circle(math.Vec2.new(0.0f32, 0.0f32), 0.3f32, 1.0f32))
     let _ = pw_2b.step(dt)
-    // b_early knocks tgt left (-375), then b_late collides head-on with rebounding tgt (+234.375) without tunneling; total px = 0.
+    // Analytical 3-body continuous timeline (e=0.25): E-T at t=0.05, L-T at t=0.4808, E-T at t=0.6214 -> (62.109375, -52.734375, -9.375), total px = 0.
     let v_early = pw_2b.bodies[b_early.id.to_u64()].vel.x
     let v_late = pw_2b.bodies[b_late.id.to_u64()].vel.x
     let v_tgt = pw_2b.bodies[tgt.id.to_u64()].vel.x
-    assert v_early > -500.0f32
-    assert v_tgt > 200.0f32
-    assert v_late < 0.0f32
+    assert std.f32.abs(v_early - 62.109375f32) < 0.25f32
+    assert std.f32.abs(v_tgt - (-52.734375f32)) < 0.25f32
+    assert std.f32.abs(v_late - (-9.375f32)) < 0.25f32
     assert std.f32.abs(v_early + v_late + v_tgt) < 1e-2f32
 }
 
@@ -3040,10 +3040,10 @@ test "B18P1 unified pw+cw CCD: multi-bullet shared target, stopped bullet, and t
     assert b1c_res.pos.x > b2c_res.pos.x
     assert b2c_res.pos.x > -3.9f32
 
-    // Case D: bullet bouncing at t==0 off a pw static wall into a thin cw wall must stop/bounce at the cw wall.
+    // Case D: bullet bouncing at t==0 off a pw static wall into a thin cw wall at x=3.5 (t=0.75) rebounds cleanly without tunneling.
     let pw_d = PhysicsWorld2D.new(math.Vec2.ZERO)
     let cw_d = CollisionWorld2D.new(16u64)
-    let _wd = cw_d.spawn(Collider2DDef.static_box(math.Vec2.new(1.5f32, 0.0f32), 0.05f32, 2.0f32))
+    let _wd = cw_d.spawn(Collider2DDef.static_box(math.Vec2.new(3.5f32, 0.0f32), 0.05f32, 2.0f32))
     cw_d.sync_broadphase()
     let pw_wall_d = Body2DDef.static_box(math.Vec2.new(-1.0f32, 0.0f32), 0.5f32, 2.0f32)
     pw_wall_d.restitution = 1.0f32
@@ -3053,7 +3053,93 @@ test "B18P1 unified pw+cw CCD: multi-bullet shared target, stopped bullet, and t
     let bd_id = pw_d.add_body(bd_def)
     let _ = pw_d.step_with_collision(mut cw_d, dt)
     let .Some(bd_res) = pw_d.get_body(bd_id) else { assert false; return }
-    assert bd_res.pos.x < 1.45f32 && bd_res.vel.x < -100.0f32
+    assert bd_res.pos.x < 3.45f32 && bd_res.vel.x < -100.0f32
+}
+
+test "B18P1 chronological multi-bounce CCD: t=0 interleaving, struck bullet, pure step bounce, corner" {
+    let dt = 1.0f32 / 60.0f32
+
+    // P1-1: B touches pw wall W1 at t==0 while B2 approaches thin cw wall M from the other side.
+    let pw1 = PhysicsWorld2D.new(math.Vec2.ZERO)
+    let cw1 = CollisionWorld2D.new(16u64)
+    let _m1 = cw1.spawn(Collider2DDef.static_box(math.Vec2.new(-1.0f32, 0.0f32), 0.05f32, 2.0f32))
+    cw1.sync_broadphase()
+    let w1 = Body2DDef.static_box(math.Vec2.new(0.2f32, 0.0f32), 0.1f32, 2.0f32)
+    w1.restitution = 1.0f32
+    let _w1id = pw1.add_body(w1)
+    let b_def = Body2DDef.circle(math.Vec2.new(0.0f32, 0.0f32), 0.1f32, 1.0f32)
+    b_def.is_bullet = true; b_def.restitution = 1.0f32; b_def.vel = math.Vec2.new(300.0f32, 0.0f32)
+    let b_id = pw1.add_body(b_def)
+    let b2_def = Body2DDef.circle(math.Vec2.new(-2.0f32, 0.0f32), 0.1f32, 1.0f32)
+    b2_def.is_bullet = true; b2_def.restitution = 1.0f32; b2_def.vel = math.Vec2.new(100.0f32, 0.0f32)
+    let b2_id = pw1.add_body(b2_def)
+    let _ = pw1.step_with_collision(mut cw1, dt)
+    let .Some(b_r) = pw1.get_body(b_id) else { assert false; return }
+    let .Some(b2_r) = pw1.get_body(b2_id) else { assert false; return }
+    assert b_r.pos.x > -0.95f32
+    assert b2_r.pos.x < -1.05f32
+    for ev in pw1.contact_events {
+        assert !((ev.body_a == b_id && ev.body_b == b2_id) || (ev.body_a == b2_id && ev.body_b == b_id))
+    }
+
+    // P1-2: stationary is_bullet B1 struck at t>0 by heavy fast bullet B0 must bounce off thin cw wall W.
+    let pw2 = PhysicsWorld2D.new(math.Vec2.ZERO)
+    let cw2 = CollisionWorld2D.new(16u64)
+    let _w2 = cw2.spawn(Collider2DDef.static_box(math.Vec2.new(2.0f32, 0.0f32), 0.05f32, 2.0f32))
+    cw2.sync_broadphase()
+    let b0d = Body2DDef.circle(math.Vec2.new(0.0f32, 0.0f32), 0.1f32, 10.0f32)
+    b0d.is_bullet = true; b0d.restitution = 1.0f32; b0d.vel = math.Vec2.new(300.0f32, 0.0f32)
+    let _b0 = pw2.add_body(b0d)
+    let b1d = Body2DDef.circle(math.Vec2.new(1.0f32, 0.0f32), 0.1f32, 1.0f32)
+    b1d.is_bullet = true; b1d.restitution = 1.0f32; b1d.vel = math.Vec2.ZERO
+    let b1 = pw2.add_body(b1d)
+    let _ = pw2.step_with_collision(mut cw2, dt)
+    let .Some(b1_r) = pw2.get_body(b1) else { assert false; return }
+    // Exact 9-bounce elastic pinball (m=10 vs m=1 vs wall at x=1.95) ends at x1=1.8368 (< 1.95), v1=+74.70.
+    assert b1_r.pos.x < 1.95f32 && std.f32.abs(b1_r.vel.x - 74.696846f32) < 1.0f32
+
+    // P1-3: pure PhysicsWorld2D.step (no cw) bounces t==0 bullet off W1 into thin static wall W2 without tunneling.
+    let pw3 = PhysicsWorld2D.new(math.Vec2.ZERO)
+    let _pw3_w1 = pw3.add_body(w1)
+    let w2_p = Body2DDef.static_box(math.Vec2.new(-1.0f32, 0.0f32), 0.05f32, 2.0f32)
+    w2_p.restitution = 1.0f32
+    let _pw3_w2 = pw3.add_body(w2_p)
+    let b3 = pw3.add_body(b_def)
+    let _ = pw3.step(dt)
+    let .Some(b3_r) = pw3.get_body(b3) else { assert false; return }
+    assert b3_r.pos.x > -0.95f32 && b3_r.vel.x > 0.0f32
+
+    // 4. 90-degree corner bounce at t==0 rebounds off both touching walls without tunneling.
+    let pw4 = PhysicsWorld2D.new(math.Vec2.ZERO)
+    let cw4 = CollisionWorld2D.new(16u64)
+    let _top = cw4.spawn(Collider2DDef.static_box(math.Vec2.new(0.0f32, -0.2f32), 2.0f32, 0.1f32))
+    cw4.sync_broadphase()
+    let _right = pw4.add_body(w1)
+    let bc_def = Body2DDef.circle(math.Vec2.new(0.0f32, 0.0f32), 0.1f32, 1.0f32)
+    bc_def.is_bullet = true; bc_def.restitution = 1.0f32; bc_def.vel = math.Vec2.new(300.0f32, -300.0f32)
+    let bc_id = pw4.add_body(bc_def)
+    let _ = pw4.step_with_collision(mut cw4, dt)
+    let .Some(bc_r) = pw4.get_body(bc_id) else { assert false; return }
+    assert bc_r.pos.x < 0.1f32 && bc_r.pos.y > -0.1f32
+    assert bc_r.vel.x < 0.0f32 && bc_r.vel.y > 0.0f32
+
+    // 5. Deflected target hitting a bullet that had no Pass-1 hit still resolves (no tunneling).
+    let pw5 = PhysicsWorld2D.new(math.Vec2.ZERO)
+    let cw5 = CollisionWorld2D.new(16u64)
+    let heavy_def = Body2DDef.circle(math.Vec2.new(-2.0f32, 0.0f32), 0.1f32, 10.0f32)
+    heavy_def.is_bullet = true; heavy_def.restitution = 1.0f32; heavy_def.vel = math.Vec2.new(300.0f32, 0.0f32)
+    let _hv = pw5.add_body(heavy_def)
+    let mid_def = Body2DDef.circle(math.Vec2.new(-1.0f32, 0.0f32), 0.1f32, 1.0f32)
+    mid_def.restitution = 1.0f32; mid_def.vel = math.Vec2.ZERO
+    let mid = pw5.add_body(mid_def)
+    let late_def = Body2DDef.circle(math.Vec2.new(1.0f32, 0.0f32), 0.1f32, 1.0f32)
+    late_def.is_bullet = true; late_def.restitution = 1.0f32; late_def.vel = math.Vec2.ZERO
+    let late = pw5.add_body(late_def)
+    let _ = pw5.step_with_collision(mut cw5, dt)
+    let .Some(mid_r) = pw5.get_body(mid) else { assert false; return }
+    let .Some(late_r) = pw5.get_body(late) else { assert false; return }
+    assert late_r.vel.x > 100.0f32
+    assert mid_r.pos.x < late_r.pos.x
 }
 
 
