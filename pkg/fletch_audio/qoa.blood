@@ -114,7 +114,7 @@ priv fn qoa_read_u64_be(bytes: [u8], pos: u64) -> Option<u64> {
 /// Encodes interleaved stereo `f32` PCM (`[-1.0, 1.0]`) into spec-compliant `"qoaf"` QOA bytes.
 pub fn qoa_encode_stereo_f32(sample_rate: u32, stereo: [f32]) -> Vec<u8> {
     let sr = if sample_rate == 0u32 { 48000u32 } else { sample_rate }
-    let total_frames = stereo.len() / 2u64
+    let total_frames = std.num.min(stereo.len() / 2u64, 0xFFFFFFFFu64)
     let out: Vec<u8> = Vec.with_capacity(8u64 + (total_frames / 20u64 + 2u64) * 18u64)
     // "qoaf" + total samples per channel
     qoa_write_u32_be(mut out, 0x716F6166u32)
@@ -266,7 +266,23 @@ pub fn QoaStream.open(bytes: [u8]) -> QoaStream fails { QoaError } {
     let payload_bytes = bytes.len() - 8u64
     let max_slices = payload_bytes / (ch.to_u64() * 8u64)
     let max_frames_from_bytes = std.num.max(fsamples, max_slices * QOA_SLICE_LEN)
-    let raw_total = if declared_frames > 0u64 { declared_frames } else { fsamples }
+    let raw_total = if declared_frames > 0u64 {
+        declared_frames
+    } else {
+        let scan_pos = 8u64
+        let scanned = 0u64
+        while scan_pos + 8u64 <= bytes.len() {
+            let fch = bytes[scan_pos].to_u64()
+            let ffs = (qoa_read_u16_be(bytes, scan_pos + 4u64) ?? 0u16).to_u64()
+            let fsz = (qoa_read_u16_be(bytes, scan_pos + 6u64) ?? 0u16).to_u64()
+            if fch != ch.to_u64() || ffs == 0u64 || ffs > QOA_FRAME_LEN || fsz < 8u64 + fch * 16u64 || fsz > bytes.len() - scan_pos {
+                break
+            }
+            scanned = scanned + ffs
+            scan_pos = scan_pos + fsz
+        }
+        if scanned > 0u64 { scanned } else { fsamples }
+    }
     let total = if raw_total > max_frames_from_bytes { max_frames_from_bytes } else { raw_total }
     QoaStream {
         data,
