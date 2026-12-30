@@ -2166,7 +2166,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
       }
 
       const maxRtd = Math.max(M15_MAX_RTD, (lim && lim.maxRtd) || M15_MAX_RTD);
-      const maxPhysRtd = Math.min(64, maxRtd);
+      const maxPhysRtd = Math.min(127, maxRtd);
       rtSelfTex.clear(); rtSelfDepth.clear();
       for (const rt of rtds) {
         if (rt.passSlot < 1 || rt.passSlot > 127 || rt.physSlot < 1 || rt.physSlot > maxPhysRtd || rt.width < 1 || rt.height < 1 || rt.width > 4096 || rt.height > 4096) continue;
@@ -3012,8 +3012,15 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
         emit3d(rt.passSlot, rt.width, rt.height, -1.0, rtHasSkyGl, depthMapGl, 0);
         const has3dP1Gl = d3x.some((item) => (item.targetRt & 0xFF) === rt.passSlot && (item.texSlot & 0x01000000) !== 0);
         if (has3dP1Gl) {
+          const rtOrdGl = orderedRtsGl.indexOf(rt);
           for (const dstRt of orderedRtsGl) {
             if (dstRt.copyDepthFromRt === rt.passSlot && dstRt.physSlot !== rt.physSlot) {
+              const dstOrdGl = orderedRtsGl.indexOf(dstRt);
+              let clashGl = false;
+              for (let k = rtOrdGl + 1; k < dstOrdGl; k++) {
+                if (orderedRtsGl[k].physSlot === dstRt.physSlot) { clashGl = true; break; }
+              }
+              if (clashGl) continue;
               const dstCached = rtCache.get(dstRt.physSlot);
               if (dstCached && dstCached.w === cached.w && dstCached.h === cached.h) {
                 gl.bindFramebuffer(gl.READ_FRAMEBUFFER, cached.fbo);

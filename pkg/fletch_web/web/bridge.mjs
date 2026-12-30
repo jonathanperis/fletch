@@ -1453,7 +1453,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
       }
 
       const maxRtd = Math.max(M15_MAX_RTD, (lim && lim.maxRtd) || M15_MAX_RTD);
-      const maxPhysRtd = Math.min(64, maxRtd);
+      const maxPhysRtd = Math.min(127, maxRtd);
       seenRtSlots.clear(); rtMap.clear(); depthMap.clear();
       const dropRtAux = (k) => {
         const sc = stencilCache.get(k); if (sc) { sc.tex.destroy(); stencilCache.delete(k); }
@@ -2203,8 +2203,15 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
           rpd.end();
         }
         if (has3dP1 && srcCached) {
+          const rtOrd = orderedRts.indexOf(rt);
           for (const dstRt of orderedRts) {
             if (dstRt.copyDepthFromRt === rt.passSlot && dstRt.physSlot !== rt.physSlot) {
+              const dstOrd = orderedRts.indexOf(dstRt);
+              let clash = false;
+              for (let k = rtOrd + 1; k < dstOrd; k++) {
+                if (orderedRts[k].physSlot === dstRt.physSlot) { clash = true; break; }
+              }
+              if (clash) continue;
               const dstCached = rtCache.get(dstRt.physSlot);
               if (dstCached && dstCached.w === srcCached.w && dstCached.h === srcCached.h) {
                 enc.copyTextureToTexture({ texture: srcCached.depthTex }, { texture: dstCached.depthTex }, [srcCached.w, srcCached.h, 1]);
@@ -2760,7 +2767,7 @@ export function createWebHostHelpers() {
         const baseUrl = new URL(base);
         const baseOrigin = (loc?.origin && loc.origin !== "null") ? loc.origin : baseUrl.origin;
         if (baseOrigin === "null") {
-          if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url) || url.startsWith("//") || url.startsWith("/\\") || url.startsWith("\\\\")) {
+          if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url) || url.startsWith("//") || url.startsWith("/\\") || url.startsWith("\\\\") || url.startsWith("\\/")) {
             return false;
           }
         } else {
@@ -2952,8 +2959,8 @@ export async function createM15WebRenderer({
     if (!disposed && preferredBackend === "auto" && fallbackOnLost && active && active.name === "webgpu") {
       const prevCanvas = activeCanvas;
       try { active.dispose(); } catch {}
-      glMod = await loadWebGl2();
-      if (disposed) return;
+      try { glMod = await loadWebGl2(); } catch { glMod = null; }
+      if (disposed || !glMod) return;
       let glBackend = glMod.createM15WebGl2Backend(activeCanvas, curW, curH, glOpts, GL2_SHARED);
       if (!glBackend && activeCanvas.parentNode && typeof document !== "undefined" && typeof document.createElement === "function") {
         const nextCanvas = document.createElement("canvas");

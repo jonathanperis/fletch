@@ -141,12 +141,20 @@ priv fn open_music_slot_from_bytes(kind: MusicKind, bytes: [u8]) -> Option<Music
     }
 }
 
-/// Opens, seeks, and pre-fills a compressed music stream outside `BoxLease`.
-pub fn prepare_music_seek(kind: MusicKind, sr: u32, total: u64, bytes: [u8], seconds: f32) -> Option<PreparedSeek> {
+priv fn retire_prepared_seek(move prep: PreparedSeek) -> Option<RetiredMusic> {
+    let empty_h: Vec<f32> = []
+    let empty_w: Vec<f32> = []
+    .Some(RetiredMusic {
+        qoa: prep.qoa, mp3: prep.mp3, ogg: prep.ogg, wav: .None,
+        pcm_buf: prep.pcm_buf, qoa_loop_head: empty_h, loop_wrap_pcm: empty_w,
+        loop_wrap_ogg: OggCursor.empty(), loop_wrap_mp3: Mp3Cursor.empty(),
+    })
+}
+
+priv fn prepare_music_seek_frame(kind: MusicKind, sr: u32, total: u64, bytes: [u8], frame: u64) -> Option<PreparedSeek> {
     if sr == 0u32 { return .None }
-    let target_f = clamp_seek_sec(seconds, 1000000.0f32).to_f64() * sr.to_f64()
     let max_f = if total > 0u64 { total - 1u64 } else { 0u64 }
-    let target_u = std.num.min(target_f.to_u64(), max_f)
+    let target_u = std.num.min(frame, max_f)
     let .Some(slot) = open_music_slot_from_bytes(kind, bytes) else { return .None }
     if !music_stream_seek_and_fill(mut slot, target_u) { return .None }
     let qoa = std.mem.replace(mut slot.qoa, .None)
@@ -162,11 +170,18 @@ pub fn prepare_music_seek(kind: MusicKind, sr: u32, total: u64, bytes: [u8], sec
     })
 }
 
+/// Opens, seeks, and pre-fills a compressed music stream outside `BoxLease`.
+pub fn prepare_music_seek(kind: MusicKind, sr: u32, total: u64, bytes: [u8], seconds: f32) -> Option<PreparedSeek> {
+    if sr == 0u32 { return .None }
+    let target_f = clamp_seek_sec(seconds, 1000000.0f32).to_f64() * sr.to_f64()
+    prepare_music_seek_frame(kind, sr, total, bytes, target_f.to_u64())
+}
+
 /// Atomically swaps a pre-primed compressed stream into `m` in `O(1)` time; returns retired buffers to drop outside the lock.
 pub fn Mixer.commit_prepared_seek(mut m: Mixer, id: MusicId, move prep: PreparedSeek) -> (bool, Option<RetiredMusic>) {
-    if !m.is_music_valid(id) { return (false, .None) }
+    if !m.is_music_valid(id) { return (false, retire_prepared_seek(move prep)) }
     let idx = id.id.to_u64()
-    if m.music[idx].kind != prep.kind { return (false, .None) }
+    if m.music[idx].kind != prep.kind { return (false, retire_prepared_seek(move prep)) }
     m.music[idx].loop_xf_rem = 0u64
     let old_qoa = std.mem.replace(mut m.music[idx].qoa, move prep.qoa)
     let old_mp3 = std.mem.replace(mut m.music[idx].mp3, move prep.mp3)
@@ -412,7 +427,10 @@ pub fn Mixer.commit_prepared_crossfade(
     duration_sec: f32,
     move prep_opt: Option<PreparedSeek>,
 ) -> (bool, Option<RetiredMusic>) {
-    if !m.is_music_valid(to_id) { return (false, .None) }
+    if !m.is_music_valid(to_id) {
+        let ret: Option<RetiredMusic> = match prep_opt { .Some(p) => retire_prepared_seek(move p), .None => .None }
+        return (false, ret)
+    }
     let dur = safe_clamp(duration_sec, 0.0f32, 600.0f32, 0.0f32)
     let sr = m.sample_rate.to_f32()
     let retired: Option<RetiredMusic> = .None
@@ -422,7 +440,9 @@ pub fn Mixer.commit_prepared_crossfade(
     let next_buf_frames: u64 = 0u64
     let next_buf_pos: f64 = 0.0
     let next_played: f64 = ls.to_f64()
-    if !was_playing {
+    if was_playing {
+        retired = match prep_opt { .Some(p) => retire_prepared_seek(move p), .None => .None }
+    } else {
         match prep_opt {
             .Some(prep) => {
                 if m.music[ti].kind == prep.kind {
@@ -441,7 +461,7 @@ pub fn Mixer.commit_prepared_crossfade(
                         loop_wrap_ogg: OggCursor.empty(), loop_wrap_mp3: Mp3Cursor.empty(),
                     })
                 } else {
-                    return (false, .None)
+                    return (false, retire_prepared_seek(move prep))
                 }
             }
             .None => {
@@ -727,9 +747,8 @@ pub fn host_crossfade_music(
             .Some((kind, sr, total, bytes)) => {
                 if sr == 0u32 { .None }
                 else {
-                    let seek_sec = (ls.to_f64() / sr.to_f64()).to_f32()
-                    let p = prepare_music_seek(kind, sr, total, bytes, seek_sec)
-                    if p is .Some(_) { p } else { prepare_music_seek(kind, sr, total, bytes, 0.0f32) }
+                    let p = prepare_music_seek_frame(kind, sr, total, bytes, ls)
+                    if p is .Some(_) { p } else { prepare_music_seek_frame(kind, sr, total, bytes, 0u64) }
                 }
             }
             .None => .None,

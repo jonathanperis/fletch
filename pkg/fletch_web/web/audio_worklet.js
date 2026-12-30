@@ -45,6 +45,7 @@ class FletchAudioProcessor extends AudioWorkletProcessor {
         const l = msg.left;
         const r = msg.right;
         if (!(l instanceof Float32Array) || !(r instanceof Float32Array)) {
+          this.needPending = false;
           return;
         }
         const req = Math.min(l.length | 0, r.length | 0);
@@ -86,10 +87,12 @@ class FletchAudioProcessor extends AudioWorkletProcessor {
       const first = Math.min(take, RING_FRAMES - this.readPos);
       outL.set(this.left.subarray(this.readPos, this.readPos + first), 0);
       if (outR) outR.set(this.right.subarray(this.readPos, this.readPos + first), 0);
+      else for (let i = 0; i < first; i++) outL[i] = 0.5 * (outL[i] + this.right[this.readPos + i]);
       const second = take - first;
       if (second > 0) {
         outL.set(this.left.subarray(0, second), first);
         if (outR) outR.set(this.right.subarray(0, second), first);
+        else for (let i = 0; i < second; i++) outL[first + i] = 0.5 * (outL[first + i] + this.right[i]);
       }
       this.readPos = (this.readPos + take) & RING_MASK;
       this.queued -= take;
