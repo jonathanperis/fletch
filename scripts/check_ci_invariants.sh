@@ -116,6 +116,7 @@ else
     const benchLinesForHost = fs.readFileSync("docs/BENCHMARKS.md", "utf8").split(/\r?\n/);
     const hostFileMap = [
       ["bridge.mjs", sz.bridgeBytes, sz.bridgeGzBytes],
+      ["host.mjs", sz.hostBytes, sz.hostGzBytes],
       ["wgsl.mjs", sz.wgslBytes, sz.wgslGzBytes],
       ["audio_worklet.js", sz.audioWorkletBytes, sz.audioWorkletGzBytes],
       ["webgl2.mjs", sz.webgl2Bytes, sz.webgl2GzBytes],

@@ -45,7 +45,7 @@ External `.Git` consumers of native OS backends must declare `allow_callbacks: [
 
 - Instantiates every `.wasm` module with `{}` (**0 imports**).
 - Prefers **WebGPU**, lazy-loads **WebGL2** only if WebGPU is unavailable, and supports Canvas2D fallback on basic scenes.
-- Vendors modular JS assets from `pkg/fletch_web/web/`: `bridge.mjs`, `wgsl.mjs`, `audio_worklet.js` (initial WebGPU path), plus lazy `webgl2.mjs` and optional `demos.mjs`.
+- Vendors modular JS assets from `pkg/fletch_web/web/`: `bridge.mjs`, `host.mjs`, `wgsl.mjs`, `audio_worklet.js` (initial WebGPU path), plus lazy `webgl2.mjs` and optional `demos.mjs`.
 - Streams stereo `f32` audio through a 16,384-frame `AudioWorklet` ring buffer with `AudioBufferSourceNode` fallback.
 - Provides `createWebHostHelpers()` for `fetchBytes`, `localStorage`, URL params/hashes, clipboard, external link opening, file drop, and blob downloads.
 - Supports persistent caller-owned handles across multiple Wasm `@export` `provide` scopes via `WebGpuPassHandle` + `GpuPassCanvasFromHandle`, `WebInputHandle` + `InputFromHandle`, and `WebPlatformHandle` + `PlatformFromHandle` (zero teardown on scope exit; explicit idempotent `.destroy()`).

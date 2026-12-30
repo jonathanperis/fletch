@@ -111,6 +111,7 @@ if [ "${CUSTOM_OUT}" -eq 1 ]; then
 fi
 
 cp "${ROOT_DIR}/pkg/fletch_web/web/bridge.mjs" "${OUT_DIR}/bridge.mjs"
+cp "${ROOT_DIR}/pkg/fletch_web/web/host.mjs" "${OUT_DIR}/host.mjs"
 cp "${ROOT_DIR}/pkg/fletch_web/web/wgsl.mjs" "${OUT_DIR}/wgsl.mjs"
 cp "${ROOT_DIR}/pkg/fletch_web/web/webgl2.mjs" "${OUT_DIR}/webgl2.mjs"
 cp "${ROOT_DIR}/pkg/fletch_web/web/demos.mjs" "${OUT_DIR}/demos.mjs"

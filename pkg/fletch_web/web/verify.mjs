@@ -1,7 +1,7 @@
 // Zero-dependency Node verifier for freestanding zero-import fletch_web & nebula_drift_web Wasm32 builds.
 import fs from "node:fs";
 import assert from "node:assert/strict";
-import { allocM15Scratch, freeM15Scratch, readM15MeshDescs, readM15Ext3D, readM15Shader3DDescs, readM15Shader3DDraws, readM15SkinMeshDescs, readM15SkinBindings, createWebHostHelpers, createAudioStreamer, attachWebInputListeners, WEB_INPUT_PACKET_EX_BYTES } from "./bridge.mjs";
+import { allocM15Scratch, freeM15Scratch, readM15MeshDescs, readM15Ext3D, readM15Shader3DDescs, readM15Shader3DDraws, readM15SkinMeshDescs, readM15SkinBindings, createWebHostHelpers, createAudioStreamer, attachWebInputListeners, createM15WebRenderer, WEB_INPUT_PACKET_EX_BYTES } from "./bridge.mjs";
 
 const args = process.argv.slice(2);
 if (args.length < 1) {
@@ -1292,10 +1292,10 @@ if (lanternPath) {
 
     // PR 3C-2a: bridge.mjs diet, lazy wgsl/webgl2/demos splits, DOM key table, and visibilitychange.
     const bridgeBytes = fs.statSync(new URL("./bridge.mjs", import.meta.url)).size;
-    assert.ok(bridgeBytes < 150000, `bridge.mjs must stay < 150000 B raw, got ${bridgeBytes}`);
+    assert.ok(bridgeBytes <= 130000, `bridge.mjs must stay <= 130000 B raw, got ${bridgeBytes}`);
     const bridgeSrc = fs.readFileSync(new URL("./bridge.mjs", import.meta.url), "utf8");
     assert.ok(!/^\s*import\s+[^(\n]*['"]\.\/(wgsl|webgl2|demos)\.mjs['"]/m.test(bridgeSrc), "bridge.mjs must not statically import wgsl.mjs, webgl2.mjs, or demos.mjs");
-    for (const leaf of ["./wgsl.mjs", "./webgl2.mjs"]) {
+    for (const leaf of ["./host.mjs", "./wgsl.mjs", "./webgl2.mjs"]) {
       const leafSrc = fs.readFileSync(new URL(leaf, import.meta.url), "utf8");
       assert.ok(!/^\s*import\s+/m.test(leafSrc), `${leaf} must have zero static imports`);
     }
@@ -1485,11 +1485,283 @@ if (lanternPath) {
     assert.ok(gl2Src.includes("sampleClamped(v_uv + perp)") && gl2Src.includes("if (entry.tbuf) { gl.deleteBuffer(entry.tbuf)"), "webgl2.mjs must use 2-tap FXAA and invalidate tbuf/sbuf on in-place syncMeshes");
     const wgslSrc = fs.readFileSync(new URL("./wgsl.mjs", import.meta.url), "utf8");
     assert.ok(wgslSrc.includes("clamp(u3.l3_cone.z, 0.0, 1.0)") && wgslSrc.includes("ext.sheen_color_rough.xyz * (1.0 - metal)") && wgslSrc.includes("apply_fog_3d(lit_pbr, in.wpos, u3.camera_pos.xyz, hdr_max_p, lin_col)") && wgslSrc.includes("sample_clamped(in.uv + perp)"), "wgsl.mjs must clamp AO, attenuate metal sheen, pass lin_col to apply_fog_3d, and use 2-tap FXAA");
-    assert.ok(bridgeBytes <= 145000, `bridge.mjs must stay <= 145000 B raw, got ${bridgeBytes}`);
+    assert.ok(bridgeBytes <= 130000, `bridge.mjs must stay <= 130000 B raw, got ${bridgeBytes}`);
     assert.ok(bridgeSrc.includes("c2dBgCache.clear()") && bridgeSrc.includes("c3dDynPipeCache.clear()") && bridgeSrc.includes("dropRtAux(rt.physSlot)") && bridgeSrc.includes("if (entry.tbuf) { entry.tbuf.destroy()"), "bridge.mjs must clear c2dBgCache/c3dDynPipeCache, drop RT aux caches on recreate, and invalidate tbuf/sbuf on in-place syncMeshes");
     assert.ok(bridgeSrc.includes("mipLevelCount: validMips"), "bridge.mjs must pass validMips to createTexture");
     const demosSrc = fs.readFileSync(new URL("./demos.mjs", import.meta.url), "utf8");
     assert.ok(demosSrc.includes("rebindCanvas(ev.canvas)"), "demos.mjs mountFletchWeb must rebind input listeners on fallback canvas replacement");
+
+    // B20PR2: AudioWorklet + createAudioStreamer transferred buffer recycling (zero steady-state allocations).
+    {
+      const workletSrc = fs.readFileSync(new URL("./audio_worklet.js", import.meta.url), "utf8");
+      let ProcCtor = null;
+      const workletPosts = [];
+      class MockAudioWorkletProcessor {
+        constructor() {
+          this.port = {
+            onmessage: null,
+            close() {},
+            postMessage(msg, xfer) { workletPosts.push({ msg, xfer }); },
+          };
+        }
+      }
+      new Function("AudioWorkletProcessor", "registerProcessor", workletSrc)(
+        MockAudioWorkletProcessor,
+        (_name, ctor) => { ProcCtor = ctor; },
+      );
+      assert.ok(typeof ProcCtor === "function", "audio_worklet.js must register FletchAudioProcessor");
+      const proc = new ProcCtor();
+      const nonRecL = new Float32Array(1024), nonRecR = new Float32Array(1024);
+      proc.port.onmessage({ data: { type: "push", left: nonRecL, right: nonRecR } });
+      assert.equal(proc.recycleQueue.length, 0, "non-recycling push must leave recycleQueue empty");
+      const recL = new Float32Array(1024), recR = new Float32Array(1024);
+      proc.port.onmessage({ data: { type: "push", left: recL, right: recR, recycle: true } });
+      assert.equal(proc.recycleQueue.length, 1, "recycling push must enqueue pair");
+      proc.queued = 512;
+      proc.needPending = false;
+      proc.process([], [[new Float32Array(128), new Float32Array(128)]]);
+      assert.equal(workletPosts.length, 1);
+      assert.equal(workletPosts[0].msg.type, "need");
+      assert.equal(workletPosts[0].msg.recycle.length, 1);
+      assert.equal(workletPosts[0].msg.recycle[0][0].buffer, recL.buffer);
+      assert.equal(workletPosts[0].msg.recycle[0][1].buffer, recR.buffer);
+      assert.equal(workletPosts[0].xfer.length, 2);
+      assert.equal(proc.recycleQueue.length, 0);
+
+      // Pair with createAudioStreamer and confirm steady-state pushes reuse exact ArrayBuffer instances.
+      const prevAwn = Object.getOwnPropertyDescriptor(globalThis, "AudioWorkletNode");
+      const sentMsgs = [];
+      let streamerProc = null;
+      const mockCtx = {
+        state: "running",
+        sampleRate: 48000,
+        destination: {},
+        audioWorklet: { addModule: () => Promise.resolve() },
+        resume: () => Promise.resolve(),
+        addEventListener() {},
+        removeEventListener() {},
+      };
+      class MockAudioWorkletNode {
+        constructor() {
+          streamerProc = new ProcCtor();
+          this.port = {
+            onmessage: null,
+            postMessage: (msg, xfer) => {
+              sentMsgs.push({ msg, xfer });
+              if (msg.type === "push") streamerProc.port.onmessage({ data: msg });
+            },
+          };
+          streamerProc.port.postMessage = (msg) => {
+            if (this.port.onmessage) this.port.onmessage({ data: msg });
+          };
+        }
+        connect() {}
+        disconnect() {}
+      }
+      const pcmOut = new Float32Array(2048);
+      Object.defineProperty(globalThis, "AudioWorkletNode", { value: MockAudioWorkletNode, configurable: true, writable: true });
+      const streamer = createAudioStreamer(() => mockCtx, () => pcmOut, () => {});
+      try {
+        const ok = await streamer.start(48000);
+        assert.equal(ok, true);
+        assert.equal(sentMsgs.length, 2);
+        const bufSet = new Set([sentMsgs[0].msg.left.buffer, sentMsgs[0].msg.right.buffer, sentMsgs[1].msg.left.buffer, sentMsgs[1].msg.right.buffer]);
+        assert.equal(sentMsgs[0].msg.recycle, true);
+        assert.equal(sentMsgs[1].msg.recycle, true);
+        for (let i = 0; i < 6; i++) {
+          streamerProc.queued = 512;
+          streamerProc.needPending = false;
+          streamerProc.process([], [[new Float32Array(128), new Float32Array(128)]]);
+        }
+        assert.equal(sentMsgs.length, 8);
+        for (let i = 2; i < 8; i++) {
+          assert.ok(bufSet.has(sentMsgs[i].msg.left.buffer), `steady-state push ${i} must reuse left buffer`);
+          assert.ok(bufSet.has(sentMsgs[i].msg.right.buffer), `steady-state push ${i} must reuse right buffer`);
+        }
+      } finally {
+        streamer.stop(true);
+        if (prevAwn) Object.defineProperty(globalThis, "AudioWorkletNode", prevAwn); else delete globalThis.AudioWorkletNode;
+      }
+    }
+
+    // B20PR2: Mock WebGPU device verifying single main pass, coalesced ubExt3d write, fs_3d_vlit vs fs_3d, and state-shadow dedup.
+    {
+      const prevGpu = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+      const prevSh = Object.getOwnPropertyDescriptor(globalThis, "GPUShaderStage");
+      const prevBu = Object.getOwnPropertyDescriptor(globalThis, "GPUBufferUsage");
+      const prevTu = Object.getOwnPropertyDescriptor(globalThis, "GPUTextureUsage");
+      const stats = {
+        passes: [], writes: new Map(), fragEps: new Set(),
+        setPipe: 0, skipPipe: 0, setVb: 0, setIb: 0, setBg: 0, setSc: 0,
+      };
+      const mkBuf = (desc) => ({ size: desc.size, usage: desc.usage, destroy() {} });
+      const mkTex = (desc) => ({ size: desc.size, format: desc.format, createView() { return { _tex: this }; }, destroy() {} });
+      const makeMockDevice = () => {
+        const bglLayouts = [];
+        return {
+          lost: new Promise(() => {}),
+          addEventListener() {},
+          queue: {
+            writeBuffer(buf) { stats.writes.set(buf, (stats.writes.get(buf) || 0) + 1); },
+            writeTexture() {},
+            submit() {},
+          },
+          createShaderModule: (d) => ({ code: d.code, getCompilationInfo: () => Promise.resolve({ messages: [] }) }),
+          createBindGroupLayout: (d) => { bglLayouts.push(d); return { _id: bglLayouts.length }; },
+          createPipelineLayout: (d) => d,
+          createBindGroup: (d) => d,
+          createSampler: (d) => d,
+          createBuffer: mkBuf,
+          createTexture: mkTex,
+          createRenderPipeline: (d) => {
+            if (d.fragment?.entryPoint) stats.fragEps.add(d.fragment.entryPoint);
+            return { _ep: d.fragment?.entryPoint || "", _vs: d.vertex?.entryPoint || "" };
+          },
+          createCommandEncoder: () => ({
+            copyTextureToTexture() {},
+            beginRenderPass: (desc) => {
+              stats.passes.push(desc);
+              return {
+                setViewport() {},
+                setPipeline(p) { stats.setPipe += 1; this._p = p; },
+                setVertexBuffer() { stats.setVb += 1; },
+                setIndexBuffer() { stats.setIb += 1; },
+                setScissorRect() { stats.setSc += 1; },
+                setStencilReference() {},
+                setBindGroup() { stats.setBg += 1; },
+                draw() {},
+                drawIndexed() {},
+                end() {},
+              };
+            },
+            finish: () => ({}),
+          }),
+          destroy() {},
+        };
+      };
+      const mainTex = mkTex({ size: [800, 600], format: "bgra8unorm" });
+      const mockCanvas = {
+        width: 800, height: 600,
+        getContext: (kind) => kind === "webgpu" ? { configure() {}, getCurrentTexture: () => mainTex } : null,
+      };
+      const runMockWebGpu = async (wasmModExports, limits, drawFn) => {
+        stats.passes.length = 0; stats.writes.clear(); stats.fragEps.clear();
+        stats.setPipe = 0; stats.setVb = 0; stats.setIb = 0; stats.setBg = 0; stats.setSc = 0;
+        const dev = makeMockDevice();
+        const mockGpu = {
+          requestAdapter: async () => ({ features: new Set(), isFallbackAdapter: false, info: {}, requestDevice: async () => dev }),
+          getPreferredCanvasFormat: () => "bgra8unorm",
+        };
+        Object.defineProperty(globalThis, "navigator", { value: { gpu: mockGpu }, configurable: true, writable: true });
+        Object.defineProperty(globalThis, "GPUShaderStage", { value: { VERTEX: 1, FRAGMENT: 2 }, configurable: true, writable: true });
+        Object.defineProperty(globalThis, "GPUBufferUsage", { value: { VERTEX: 1, INDEX: 2, UNIFORM: 4, COPY_DST: 8 }, configurable: true, writable: true });
+        Object.defineProperty(globalThis, "GPUTextureUsage", { value: { TEXTURE_BINDING: 1, COPY_DST: 2, RENDER_ATTACHMENT: 4, COPY_SRC: 8 }, configurable: true, writable: true });
+        const renderer = await createM15WebRenderer({ canvas: mockCanvas, width: 800, height: 600, preferredBackend: "webgpu" });
+        const sc = allocM15Scratch(wasmModExports, limits);
+        try {
+          await drawFn(wasmModExports, sc, renderer);
+          return {
+            passCount: stats.passes.length,
+            extWrites: [...stats.writes.entries()].filter(([b]) => b.usage === 12 && b.size >= 1024 && b.size % 1024 === 0),
+            maxWritesPerBuf: Math.max(0, ...stats.writes.values()),
+            fragEps: new Set(stats.fragEps),
+            setPipe: stats.setPipe, setVb: stats.setVb, setIb: stats.setIb, setBg: stats.setBg, setSc: stats.setSc,
+          };
+        } finally {
+          freeM15Scratch(wasmModExports, sc);
+          renderer.dispose();
+        }
+      };
+      try {
+        // 1. fletch_web.wasm (vertex-lit main scene + shadow pass, single main pass).
+        const m15Res = await runMockWebGpu(e, null, (ex, sc, r) => {
+          assert.ok(r.render(ex, sc, 0));
+        });
+        assert.ok(m15Res.fragEps.has("fs_3d_vlit"), `m15 vertex-lit draws must use fs_3d_vlit, got ${[...m15Res.fragEps]}`);
+        assert.equal(m15Res.maxWritesPerBuf, 1, `every GPU buffer must be written at most once per frame, got ${m15Res.maxWritesPerBuf}`);
+        const m15MainPasses = stats.passes.filter((p) => p.colorAttachments?.some((a) => a.view._tex === mainTex));
+        assert.equal(m15MainPasses.length, 1, `fletch_web main canvas must use 1 render pass, got ${m15MainPasses.length}`);
+
+        const bigLim = { maxV3: 65536, maxI3: 196608, maxD3: 512, maxU3: 512, maxV2: 8192, maxI2: 24576, maxD2: 128, maxTd: 64, maxTp: 4194304, maxSd3: 256, maxD3x: 512, maxInst: 512, maxD2x: 128, maxRtd: 16, maxPfx: 24 };
+        // 2. terra_bot_web.wasm (Ext3D/PBR scene with offscreen RTs, single main pass, single ubExt3d write).
+        if (terraPath) {
+          const te = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(terraPath)), {}).exports;
+          if (typeof te.__wasm_call_ctors === "function") te.__wasm_call_ctors();
+          const tRes = await runMockWebGpu(te, bigLim, (ex, sc, r) => {
+            const stBytes = ex.terra_web_state_bytes() >>> 0;
+            const pSt = ex.blood_alloc(stBytes, 16) >>> 0;
+            const pInp = ex.blood_alloc(32, 16) >>> 0;
+            const pExt = ex.blood_alloc(960, 16) >>> 0;
+            ex.terra_web_init(42, pSt);
+            new Uint32Array(ex.memory.buffer, pInp, 8).fill(0);
+            const ok = ex.terra_web_frame_v2(
+              pSt, pInp, 0.016, 800, 600, 0.0, 0.0, 1.0, 0,
+              sc.v3.p, sc.lim.maxV3, sc.i3.p, sc.lim.maxI3, sc.d3.p, sc.lim.maxD3, sc.u3.p, sc.lim.maxU3,
+              sc.v2.p, sc.lim.maxV2, sc.i2.p, sc.lim.maxI2, sc.d2.p, sc.lim.maxD2, sc.td.p, sc.lim.maxTd, sc.tp.p, sc.lim.maxTp, sc.hdr.p,
+              sc.sd3.p, sc.lim.maxSd3, sc.d3x.p, sc.lim.maxD3x, sc.inst.p, sc.lim.maxInst, sc.d2x.p, sc.lim.maxD2x, sc.rtd.p, sc.lim.maxRtd, sc.pfx.p, sc.lim.maxPfx,
+              sc.env.p, sc.sky.p, sc.ehdr.p, pExt,
+            );
+            assert.equal(ok >>> 0, 1);
+            r.setExt3D(new Uint8Array(ex.memory.buffer, pExt, 960));
+            assert.ok(r.renderPrepared(ex, sc));
+            ex.blood_free(pExt, 960);
+            ex.blood_free(pInp, 32);
+            ex.blood_free(pSt, stBytes);
+          });
+          assert.ok(tRes.fragEps.has("fs_3d"), `terra PBR/Ext3D draws must use fs_3d, got ${[...tRes.fragEps]}`);
+          const ubExtWrites = [...stats.writes.entries()].filter(([b, c]) => (b.usage & 4) !== 0 && b.size >= 9 * 1024 && c > 0);
+          assert.ok(ubExtWrites.length >= 1 && ubExtWrites.every(([, c]) => c === 1), `ubExt3d must coalesce to 1 writeBuffer/frame, got ${JSON.stringify(ubExtWrites.map(([b, c]) => [b.size, c]))}`);
+          const terraMainPasses = stats.passes.filter((p) => p.colorAttachments?.some((a) => a.view._tex === mainTex));
+          assert.equal(terraMainPasses.length, 1, `terra_bot main canvas must use 1 render pass, got ${terraMainPasses.length}`);
+        }
+
+        // 3. lantern_hollow_web.wasm (2D + custom shader + stencil/screen-grab).
+        if (lanternPath) {
+          const le = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(lanternPath)), {}).exports;
+          if (typeof le.__wasm_call_ctors === "function") le.__wasm_call_ctors();
+          const lRes = await runMockWebGpu(le, bigLim, (ex, sc, r) => {
+            const stBytes = ex.lantern_web_state_bytes() >>> 0;
+            const pSt = ex.blood_alloc(stBytes, 16) >>> 0;
+            const pInp = ex.blood_alloc(32, 16) >>> 0;
+            const pC2dDesc = ex.blood_alloc(16 * 32, 16) >>> 0;
+            const pC2dDraw = ex.blood_alloc(32 * 368, 16) >>> 0;
+            const pC2dSrc = ex.blood_alloc(131072, 16) >>> 0;
+            ex.lantern_web_init(42, pSt);
+            new Uint32Array(ex.memory.buffer, pInp, 8).fill(0);
+            const ok = ex.lantern_web_frame(
+              pSt, pInp, 1 / 60, 800, 600,
+              sc.v3.p, sc.lim.maxV3, sc.i3.p, sc.lim.maxI3, sc.d3.p, sc.lim.maxD3, sc.u3.p, sc.lim.maxU3,
+              sc.v2.p, sc.lim.maxV2, sc.i2.p, sc.lim.maxI2, sc.d2.p, sc.lim.maxD2, sc.td.p, sc.lim.maxTd, sc.tp.p, sc.lim.maxTp, sc.hdr.p,
+              sc.sd3.p, sc.lim.maxSd3, sc.d3x.p, sc.lim.maxD3x, sc.inst.p, sc.lim.maxInst, sc.d2x.p, sc.lim.maxD2x, sc.rtd.p, sc.lim.maxRtd, sc.pfx.p, sc.lim.maxPfx,
+              sc.env.p, sc.sky.p, sc.ehdr.p,
+              pC2dDesc, 16, pC2dDraw, 32, pC2dSrc, 131072,
+            );
+            assert.equal(ok >>> 0, 1);
+            const eh = new Uint32Array(ex.memory.buffer, sc.ehdr.p, 16);
+            const nDesc = eh[14] & 0xFFFF, nDraw = eh[14] >>> 16, nSrc = eh[15];
+            const du = new Uint32Array(ex.memory.buffer, pC2dDesc, nDesc * 8);
+            const descs = [];
+            for (let i = 0; i < nDesc; i++) {
+              descs.push({ slot: du[i * 8], gen: du[i * 8 + 1], flags: du[i * 8 + 2], wgslOff: du[i * 8 + 3], wgslLen: du[i * 8 + 4] & 0x1FFFFFFF, glslOff: du[i * 8 + 5], glslLen: du[i * 8 + 6] & 0x1FFFFFFF });
+            }
+            r.syncShaders2D(descs, new Uint8Array(ex.memory.buffer, pC2dSrc, nSrc), new Uint8Array(ex.memory.buffer, pC2dDraw, nDraw * 368));
+            assert.ok(r.renderPrepared(ex, sc));
+            ex.blood_free(pC2dSrc, 131072);
+            ex.blood_free(pC2dDraw, 32 * 368);
+            ex.blood_free(pC2dDesc, 16 * 32);
+            ex.blood_free(pInp, 32);
+            ex.blood_free(pSt, stBytes);
+          });
+          assert.ok(lRes.passCount >= 1 && lRes.maxWritesPerBuf === 1, `lantern mock WebGPU failed: passes=${lRes.passCount} maxWrites=${lRes.maxWritesPerBuf}`);
+          assert.ok(lRes.setPipe > 0 && lRes.setBg > 0);
+        }
+      } finally {
+        if (prevGpu) Object.defineProperty(globalThis, "navigator", prevGpu); else delete globalThis.navigator;
+        if (prevSh) Object.defineProperty(globalThis, "GPUShaderStage", prevSh); else delete globalThis.GPUShaderStage;
+        if (prevBu) Object.defineProperty(globalThis, "GPUBufferUsage", prevBu); else delete globalThis.GPUBufferUsage;
+        if (prevTu) Object.defineProperty(globalThis, "GPUTextureUsage", prevTu); else delete globalThis.GPUTextureUsage;
+      }
+    }
   } finally {
     if (prevLoc) Object.defineProperty(globalThis, "location", prevLoc); else delete globalThis.location;
     if (prevHist) Object.defineProperty(globalThis, "history", prevHist); else delete globalThis.history;
