@@ -617,7 +617,7 @@ export const ABI_STRUCTS: AbiStruct[] = [
     id: 'uniforms3d',
     label: 'Uniforms3D · 400 B',
     size: 400,
-    bindings: 'Metal [[buffer(1)]] · Vulkan binding 0 · D3D11 b0 · WebGPU @group(0) @binding(0) (512B dyn stride)',
+    bindings: 'Metal [[buffer(1)]] · Vulkan set 0 binding 0 · D3D11 b0 · WebGPU @group(0) @binding(0) (512B dyn stride)',
     ruler: ['0x000', '0x060', '0x090', '0x110', '0x190'],
     fields: [
       { name: 'mvp[16]', type: 'mat4x4<f32>', offset: '0x000', bytes: 64, tone: 'mat', note: 'column-major ZO [0,1] clip transform' },
@@ -854,7 +854,7 @@ export const BACKEND_TARGETS: BackendTarget[] = [
   {
     pkg: 'pkg/fletch_android',
     platform: 'Android arm64 (Tier-2 Exp.)',
-    gpu: 'Vulkan 1.0/1.1 + shaderc (NDK)',
+    gpu: 'Vulkan 1.0 + shaderc (NDK)',
     audio: 'AAudio pull + recovery',
     input: 'AMotionEvent + AKeyEvent',
     ci: 'NDK C23 compile + host Lavapipe',

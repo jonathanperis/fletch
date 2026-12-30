@@ -181,7 +181,7 @@ let _ = pw.finish_island_step(step)`,
   },
   fletch_android: {
     title: 'Android Vulkan & AAudio',
-    tagline: 'ANativeWindow, Vulkan 1.0/1.1 + shaderc with 3-frame command ring, AInputEvent multi-touch/keys, and lock-free AAudio pull thread with disconnect recovery.',
+    tagline: 'ANativeWindow, Vulkan 1.0 + shaderc with 3-frame command ring, AInputEvent multi-touch/keys, and lock-free AAudio pull thread with disconnect recovery.',
     platform: 'Android arm64',
     tier: 'backend',
     tierLabel: 'Tier 2 Experimental',

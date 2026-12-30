@@ -67,7 +67,7 @@ GitHub Actions executes every required check automatically, with explicit bounda
 
 - **Linux Vulkan (`ubuntu-24.04`):** Runs on Mesa Lavapipe (software Vulkan) with Xvfb and headless Weston for X11/Wayland swapchain tests — no physical GPU.
 - **Windows D3D11 (`windows-2022`):** Runs on Microsoft WARP (software D3D11 rasterizer) plus MSVC `/W3 /WX` — no physical GPU.
-- **Browser WebGPU / WebGL2 (`verify_browser.mjs --ci-software`):** Runs Chromium SwiftShader software WebGL2/WebGPU in CI. Release gates additionally run read-only Apple Silicon hardware Metal Chrome CDP verification.
+- **Browser WebGL2 / Canvas2D (`verify_browser.mjs --ci-software`):** Runs Chromium SwiftShader software WebGL2, Canvas2D, AudioWorklet, and resilience checks in CI (skipping `webgpu` and `parity-*`, which execute on hardware Metal/GPU release gates). Release gates additionally run read-only Apple Silicon hardware Metal Chrome CDP verification.
 - **macOS (`macos-15` arm64):** Runs live Metal GPU checks and builds `fletch_ios` device/simulator staticlibs.
 - **iOS & Android (Tier 2 Experimental):** Verified by compile, link, staticlib/NDK symbol export, and host stub checks only; no Simulator or Emulator runtime CI runs yet.
 
