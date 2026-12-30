@@ -42,7 +42,7 @@ deps: [
 
 ### Pure 2D Game + UI on Wasm32
 
-Zero FFI, zero callbacks, zero JS host imports:
+Zero FFI, zero callbacks, zero JS host imports (`fletch_web` transitively depends on `fletch_3d` for its unified WebGPU/WebGL2 command stream):
 
 ```blood
 deps: [

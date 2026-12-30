@@ -735,16 +735,18 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
   ]);
   let lost = false;
   let disposed = false;
+  const reportErr = (ev) => {
+    if (!disposed && typeof opts?.onUncapturedError === "function") try { opts.onUncapturedError(ev); } catch {}
+  };
   device.lost?.then?.((info) => {
     lost = true;
-    if (!disposed && typeof opts?.onDeviceLost === "function") Promise.resolve(opts.onDeviceLost(info)).catch(() => {});
-  }, () => {});
-  device.addEventListener?.("uncapturederror", (ev) => {
-    if (!disposed && typeof opts?.onUncapturedError === "function") opts.onUncapturedError(ev);
-  });
+    if (!disposed && typeof opts?.onDeviceLost === "function") return opts.onDeviceLost(info);
+  })?.catch?.(() => {});
+  device.addEventListener?.("uncapturederror", reportErr);
   const compressedTexMask = 3 | (hasBc ? (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) : 0) | (hasAstc ? (1 << 6) | (1 << 7) : 0);
   const ctx = canvas.getContext("webgpu");
   if (!ctx) { disposed = true; lost = true; device.destroy(); return null; }
+  try {
   const format = navigator.gpu.getPreferredCanvasFormat();
   ctx.configure({ device, format, alphaMode: "opaque", usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
 
@@ -1040,7 +1042,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
         if (m.type === "error") {
           sawError = true;
           const err = new Error(`${label} WGSL error (${m.lineNum}:${m.linePos}): ${m.message}`);
-          if (typeof opts?.onUncapturedError === "function") opts.onUncapturedError({ error: err });
+          if (typeof opts?.onUncapturedError === "function") reportErr({ error: err });
           else console.error(err);
         }
       }
@@ -2327,8 +2329,8 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
   };
   const resize = (newW, newH, dpr = 1) => {
     const scale = (Number.isFinite(dpr) && dpr > 0) ? dpr : 1;
-    const pw = Math.max(1, Math.min(8192, Math.round((Number.isFinite(newW) ? newW : curW) * scale)));
-    const ph = Math.max(1, Math.min(8192, Math.round((Number.isFinite(newH) ? newH : curH) * scale)));
+    const pw = Math.max(1, Math.min(8192, Math.round(Number.isFinite(newW) ? newW * scale : curW)));
+    const ph = Math.max(1, Math.min(8192, Math.round(Number.isFinite(newH) ? newH * scale : curH)));
     if (lost || disposed) return { width: curW, height: curH };
     if (pw === curW && ph === curH && canvas.width === pw && canvas.height === ph) return { width: curW, height: curH };
     curW = pw;
@@ -2394,6 +2396,11 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
       device.destroy();
     },
   };
+  } catch (err) {
+    disposed = true; lost = true;
+    try { device.destroy(); } catch {}
+    throw err;
+  }
 }
 
 const DOM_CODE_TO_KEY_INDEX = (() => {
@@ -2957,7 +2964,11 @@ export async function createM15WebRenderer({
     }
     if (!disposed && ok) safeCall(onContextRestored, ev);
   };
-  const glOpts = { onContextLost, onContextRestored: handleContextRestored, onDeviceLost };
+  const glOpts = {
+    onContextLost: (e) => safeCall(onContextLost, e),
+    onContextRestored: handleContextRestored,
+    onDeviceLost: (i) => safeCall(onDeviceLost, i),
+  };
   const handleGpuLost = async (info) => {
     if (!initDone) { earlyLost = info || { reason: "lost", message: "" }; return; }
     if (!disposed && preferredBackend === "auto" && fallbackOnLost && active?.name === "webgpu") {
@@ -2992,7 +3003,10 @@ export async function createM15WebRenderer({
       const info = earlyLost || { reason: "lost", message: "WebGPU device lost during init" };
       earlyLost = null;
       await handleGpuLost(info);
-      if (active?.name === "webgpu" && active.isLost?.() && preferredBackend === "webgpu") throw new Error("WebGPU device lost during init");
+      if (active?.name === "webgpu" && active.isLost?.() && preferredBackend === "webgpu") {
+        try { active.dispose(); } catch {}
+        throw new Error("WebGPU device lost during init");
+      }
     }
     if (!active && preferredBackend === "webgpu") throw new Error("WebGPU requested but unavailable for M15");
   }
@@ -3066,7 +3080,7 @@ export async function mountM15Web({
   let backend = null;
   const wrappedOnFallback = (ev) => {
     if (ro && ev && ev.canvas) { ro.disconnect(); ro.observe(ev.canvas); }
-    if (typeof onFallback === "function") onFallback(ev);
+    if (typeof onFallback === "function") try { onFallback(ev); } catch {}
   };
   try {
     backend = await createM15WebRenderer({
