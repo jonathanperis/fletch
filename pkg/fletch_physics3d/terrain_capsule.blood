@@ -195,10 +195,139 @@ pub fn terrain_collide_capsule(t: view fletch_3d.TerrainField, cap: Capsule3D, s
     terrain_collide_capsule_cells(t.heights_slice(), t.cols(), t.rows(), t.cell_size(), t.origin(), cap, safe_skin)
 }
 
+priv fn terrain_collide_tiny_sphere(t: view fletch_3d.TerrainField, center: math.Vec3, radius: f32) -> fletch_3d.TerrainContact3D {
+    let cols = t.cols()
+    let rows = t.rows()
+    let cell_size = t.cell_size()
+    let origin = t.origin()
+    if !t.is_valid() || !terrain_cap_dims_valid(cols, rows, cell_size, origin) {
+        return fletch_3d.TerrainContact3D.MISS
+    }
+    let b = t.bounds()
+    if center.x + radius < b.min.x || center.x - radius > b.max.x
+        || center.z + radius < b.min.z || center.z - radius > b.max.z
+        || center.y - radius > b.max.y
+    {
+        return fletch_3d.TerrainContact3D.MISS
+    }
+    let cs64 = cell_size.to_f64()
+    let ox64 = origin.x.to_f64()
+    let oy64 = origin.y.to_f64()
+    let oz64 = origin.z.to_f64()
+    let c64 = dv_from_v3(center)
+    let r64 = radius.to_f64()
+    let r2 = r64 * r64
+    let max_cx = cols - 2u32
+    let max_cz = rows - 2u32
+    let max_x_world = ox64 + (cols - 1u32).to_f64() * cs64
+    let max_z_world = oz64 + (rows - 1u32).to_f64() * cs64
+    let gx0 = std.f64.clamp(std.f64.floor((c64.x - r64 - ox64) / cs64), 0.0, max_cx.to_f64())
+    let gx1 = std.f64.clamp(std.f64.floor((c64.x + r64 - ox64) / cs64), 0.0, max_cx.to_f64())
+    let gz0 = std.f64.clamp(std.f64.floor((c64.z - r64 - oz64) / cs64), 0.0, max_cz.to_f64())
+    let gz1 = std.f64.clamp(std.f64.floor((c64.z + r64 - oz64) / cs64), 0.0, max_cz.to_f64())
+    let cx0 = std.num.min(gx0.to_u32(), max_cx)
+    let cx1 = std.num.min(gx1.to_u32(), max_cx)
+    let cz0 = std.num.min(gz0.to_u32(), max_cz)
+    let cz1 = std.num.min(gz1.to_u32(), max_cz)
+    let best = fletch_3d.TerrainContact3D.MISS
+    let cz = cz0
+    while cz <= cz1 {
+        let z0 = oz64 + cz.to_f64() * cs64
+        let z1 = oz64 + (cz + 1u32).to_f64() * cs64
+        let cx = cx0
+        while cx <= cx1 {
+            let x0 = ox64 + cx.to_f64() * cs64
+            let x1 = ox64 + (cx + 1u32).to_f64() * cs64
+            let raw_a = t.height_at_vertex(cx, cz)
+            let raw_b = t.height_at_vertex(cx + 1u32, cz)
+            let raw_d = t.height_at_vertex(cx, cz + 1u32)
+            let raw_e = t.height_at_vertex(cx + 1u32, cz + 1u32)
+            let ha = if std.f32.is_finite(raw_a) && std.f64.is_finite(oy64 + raw_a.to_f64()) { oy64 + raw_a.to_f64() } else { oy64 }
+            let hb = if std.f32.is_finite(raw_b) && std.f64.is_finite(oy64 + raw_b.to_f64()) { oy64 + raw_b.to_f64() } else { oy64 }
+            let hd = if std.f32.is_finite(raw_d) && std.f64.is_finite(oy64 + raw_d.to_f64()) { oy64 + raw_d.to_f64() } else { oy64 }
+            let he = if std.f32.is_finite(raw_e) && std.f64.is_finite(oy64 + raw_e.to_f64()) { oy64 + raw_e.to_f64() } else { oy64 }
+            let va = dv(x0, ha, z0)
+            let vb = dv(x1, hb, z0)
+            let vd = dv(x0, hd, z1)
+            let ve = dv(x1, he, z1)
+            let (cp0, tn0) = closest_point_on_tri_f64(c64, va, vd, vb)
+            let up0 = if tn0.y < 0.0 { dv_neg(tn0) } else { tn0 }
+            let d0 = dv_sub(c64, cp0)
+            let d2_0 = dv_len_sq(d0)
+            if d2_0 <= r2 {
+                let dist0 = std.f64.sqrt(d2_0)
+                let (n0, pen0) = if dist0 > 1e-12 && dv_dot(d0, up0) < 0.0 {
+                    (up0, r64 + dist0)
+                } else {
+                    (if dist0 > 1e-12 { dv_scale(d0, 1.0 / dist0) } else { up0 }, r64 - dist0)
+                }
+                let p0_f = pen0.to_f32()
+                if std.f32.is_finite(p0_f) && p0_f > best.penetration && dv_is_finite(n0) && dv_is_finite(cp0) {
+                    best = fletch_3d.TerrainContact3D { hit: true, normal: dv_to_v3(n0), point: dv_to_v3(cp0), penetration: p0_f, cell_x: cx, cell_z: cz }
+                }
+            }
+            let (cp1, tn1) = closest_point_on_tri_f64(c64, vb, vd, ve)
+            let up1 = if tn1.y < 0.0 { dv_neg(tn1) } else { tn1 }
+            let d1 = dv_sub(c64, cp1)
+            let d2_1 = dv_len_sq(d1)
+            if d2_1 <= r2 {
+                let dist1 = std.f64.sqrt(d2_1)
+                let (n1, pen1) = if dist1 > 1e-12 && dv_dot(d1, up1) < 0.0 {
+                    (up1, r64 + dist1)
+                } else {
+                    (if dist1 > 1e-12 { dv_scale(d1, 1.0 / dist1) } else { up1 }, r64 - dist1)
+                }
+                let p1_f = pen1.to_f32()
+                if std.f32.is_finite(p1_f) && p1_f > best.penetration && dv_is_finite(n1) && dv_is_finite(cp1) {
+                    best = fletch_3d.TerrainContact3D { hit: true, normal: dv_to_v3(n1), point: dv_to_v3(cp1), penetration: p1_f, cell_x: cx, cell_z: cz }
+                }
+            }
+            cx = cx + 1u32
+        }
+        cz = cz + 1u32
+    }
+    if c64.x >= ox64 && c64.z >= oz64 && c64.x <= max_x_world && c64.z <= max_z_world {
+        let gx = std.f64.clamp((c64.x - ox64) / cs64, 0.0, (cols - 1u32).to_f64())
+        let gz = std.f64.clamp((c64.z - oz64) / cs64, 0.0, (rows - 1u32).to_f64())
+        let scx = if std.f64.floor(gx) >= (cols - 1u32).to_f64() { cols - 2u32 } else { std.f64.floor(gx).to_u32() }
+        let scz = if std.f64.floor(gz) >= (rows - 1u32).to_f64() { rows - 2u32 } else { std.f64.floor(gz).to_u32() }
+        let fx = std.f64.clamp(gx - scx.to_f64(), 0.0, 1.0)
+        let fz = std.f64.clamp(gz - scz.to_f64(), 0.0, 1.0)
+        let raw_sa = t.height_at_vertex(scx, scz)
+        let raw_sb = t.height_at_vertex(scx + 1u32, scz)
+        let raw_sd = t.height_at_vertex(scx, scz + 1u32)
+        let raw_se = t.height_at_vertex(scx + 1u32, scz + 1u32)
+        let ha = if std.f32.is_finite(raw_sa) && std.f64.is_finite(oy64 + raw_sa.to_f64()) { raw_sa.to_f64() } else { 0.0 }
+        let hb = if std.f32.is_finite(raw_sb) && std.f64.is_finite(oy64 + raw_sb.to_f64()) { raw_sb.to_f64() } else { 0.0 }
+        let hd = if std.f32.is_finite(raw_sd) && std.f64.is_finite(oy64 + raw_sd.to_f64()) { raw_sd.to_f64() } else { 0.0 }
+        let he = if std.f32.is_finite(raw_se) && std.f64.is_finite(oy64 + raw_se.to_f64()) { raw_se.to_f64() } else { 0.0 }
+        let surf_y = oy64 + tc_sample_cell_height_f64(ha, hb, hd, he, fx, fz)
+        if std.f64.is_finite(surf_y) && c64.y < surf_y {
+            let n = tc_sample_cell_normal_f64(ha, hb, hd, he, cs64, fx, fz)
+            let ny = std.f64.clamp(n.y.to_f64(), 0.0, 1.0)
+            let pen = ((surf_y - c64.y) * ny + r64).to_f32()
+            if std.f32.is_finite(pen) && pen > best.penetration {
+                best = fletch_3d.TerrainContact3D {
+                    hit: true,
+                    normal: n,
+                    point: math.Vec3.new(center.x, surf_y.to_f32(), center.z),
+                    penetration: pen,
+                    cell_x: scx,
+                    cell_z: scz,
+                }
+            }
+        }
+    }
+    best
+}
+
 /// Tests a 3D sphere against a `TerrainField` heightmap and returns the deepest contact.
 pub fn terrain_collide_sphere(t: view fletch_3d.TerrainField, center: math.Vec3, radius: f32) -> fletch_3d.TerrainContact3D {
-    if !center.is_finite() || !std.f32.is_finite(radius) || radius < 0.001f32 || radius > 1.0e38f32 {
+    if !center.is_finite() || !std.f32.is_finite(radius) || radius <= 0.0f32 || radius > 1.0e38f32 {
         return fletch_3d.TerrainContact3D.MISS
+    }
+    if radius < 0.001f32 {
+        return terrain_collide_tiny_sphere(t, center, radius)
     }
     let base_y = center.y - radius
     if !std.f32.is_finite(base_y) { return fletch_3d.TerrainContact3D.MISS }
