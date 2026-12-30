@@ -1311,14 +1311,28 @@ priv fn physics3d_integrate_vel(mut bodies: [Body3D], gravity: math.Vec3, dt: f3
     active
 }
 
-priv fn physics3d_integrate_pos(mut bodies: [Body3D], dt: f32) {
+priv fn physics3d_integrate_pos(mut bodies: [Body3D], kin_moved: [u8], dt: f32) {
     if !std.f32.is_finite(dt) || dt <= 0.0f32 { return }
     let safe_dt = std.f32.clamp(dt, 0.0f32, 0.05f32)
     let b_len = bodies.len()
     for i in 0..b_len {
         if !bodies[i].alive || bodies[i].is_sleeping { continue }
         match bodies[i].kind {
-            .Dynamic | .Kinematic => {
+            .Dynamic => {
+                let v = apply_axis_lock_v3(safe_v3(bodies[i].vel, math.Vec3.ZERO), bodies[i].lock_lin_axes)
+                let new_p = safe_v3(bodies[i].pos, math.Vec3.ZERO).add(v.scale(safe_dt))
+                if new_p.is_finite() {
+                    bodies[i].pos = new_p
+                }
+                let rot = if bodies[i].rot.is_finite() { bodies[i].rot.normalize_or_identity() } else { math.Quat.IDENTITY }
+                let w = apply_axis_lock_v3(safe_v3(bodies[i].ang_vel, math.Vec3.ZERO), bodies[i].lock_ang_axes)
+                let next_q = math.Quat.integrate(rot, w, safe_dt).normalize_or_identity()
+                if next_q.is_finite() {
+                    bodies[i].rot = next_q
+                }
+            }
+            .Kinematic => {
+                if i < kin_moved.len() && (kin_moved[i] & 2u8) != 0u8 { continue }
                 let v = apply_axis_lock_v3(safe_v3(bodies[i].vel, math.Vec3.ZERO), bodies[i].lock_lin_axes)
                 let new_p = safe_v3(bodies[i].pos, math.Vec3.ZERO).add(v.scale(safe_dt))
                 if new_p.is_finite() {
@@ -1336,9 +1350,7 @@ priv fn physics3d_integrate_pos(mut bodies: [Body3D], dt: f32) {
     }
 }
 
-/// Semi-implicit Euler linear + angular integration over a flat `Body3D` slice.
-/// Zero heap allocations; clears force/torque accumulators and guards finiteness.
-pub fn physics3d_integrate(mut bodies: [Body3D], gravity: math.Vec3, dt: f32) -> u32 {
+priv fn physics3d_integrate_ex(mut bodies: [Body3D], kin_moved: [u8], gravity: math.Vec3, dt: f32) -> u32 {
     if !std.f32.is_finite(dt) || dt <= 0.0f32 { return 0u32 }
     let safe_dt = std.f32.clamp(dt, 0.0f32, 0.05f32)
     let gx = safe_f32(gravity.x, 0.0f32)
@@ -1420,13 +1432,17 @@ pub fn physics3d_integrate(mut bodies: [Body3D], gravity: math.Vec3, dt: f32) ->
         } else {
             match kind {
                 .Kinematic => {
-                    let v = apply_axis_lock_v3(safe_v3(bodies[i].vel, math.Vec3.ZERO), bodies[i].lock_lin_axes)
-                    let new_p = safe_v3(bodies[i].pos, math.Vec3.ZERO).add(v.scale(safe_dt))
-                    if new_p.is_finite() { bodies[i].pos = new_p }
-                    let rot = if bodies[i].rot.is_finite() { bodies[i].rot.normalize_or_identity() } else { math.Quat.IDENTITY }
-                    let av = apply_axis_lock_v3(safe_v3(bodies[i].ang_vel, math.Vec3.ZERO), bodies[i].lock_ang_axes)
-                    let next_q = math.Quat.integrate(rot, av, safe_dt).normalize_or_identity()
-                    if next_q.is_finite() { bodies[i].rot = next_q }
+                    if i < kin_moved.len() && (kin_moved[i] & 2u8) != 0u8 {
+                        // Pose already placed by sync_to_physics3d_with_dt for this step.
+                    } else {
+                        let v = apply_axis_lock_v3(safe_v3(bodies[i].vel, math.Vec3.ZERO), bodies[i].lock_lin_axes)
+                        let new_p = safe_v3(bodies[i].pos, math.Vec3.ZERO).add(v.scale(safe_dt))
+                        if new_p.is_finite() { bodies[i].pos = new_p }
+                        let rot = if bodies[i].rot.is_finite() { bodies[i].rot.normalize_or_identity() } else { math.Quat.IDENTITY }
+                        let av = apply_axis_lock_v3(safe_v3(bodies[i].ang_vel, math.Vec3.ZERO), bodies[i].lock_ang_axes)
+                        let next_q = math.Quat.integrate(rot, av, safe_dt).normalize_or_identity()
+                        if next_q.is_finite() { bodies[i].rot = next_q }
+                    }
                 }
                 .Static | .Dynamic => {}
             }
@@ -1435,6 +1451,13 @@ pub fn physics3d_integrate(mut bodies: [Body3D], gravity: math.Vec3, dt: f32) ->
         bodies[i].torque = math.Vec3.ZERO
     }
     active
+}
+
+/// Semi-implicit Euler linear + angular integration over a flat `Body3D` slice.
+/// Zero heap allocations; clears force/torque accumulators and guards finiteness.
+pub fn physics3d_integrate(mut bodies: [Body3D], gravity: math.Vec3, dt: f32) -> u32 {
+    let empty_km: [u8; 0] = []
+    physics3d_integrate_ex(mut bodies, empty_km, gravity, dt)
 }
 
 /// Deterministic X-axis Sweep-and-Prune broadphase returning canonical sorted `(lo << 32) | hi` pairs.
@@ -3769,6 +3792,16 @@ pub struct PhysicsWorld3D {
     use_tgs_solver: bool
     color_scratch: SolverColorScratch3D
     ccd_pos_scratch: Vec<math.Vec3>
+    ccd_t_scratch: Vec<f64>
+    ccd_hit_bi: Vec<u32>
+    ccd_hit_bj: Vec<u32>
+    ccd_hit_t: Vec<f64>
+    ccd_hit_nx: Vec<f32>
+    ccd_hit_ny: Vec<f32>
+    ccd_hit_nz: Vec<f32>
+    ccd_hit_surf: Vec<fletch_core.SurfacePropId>
+    ccd_hit_is_world: Vec<bool>
+    ccd_hit_init_pen: Vec<f32>
     static_tree: QuadBvh3D
     awake_tree: QuadBvh3D
     static_dirty: bool
@@ -3865,6 +3898,16 @@ pub fn PhysicsWorld3D.new(gravity: math.Vec3, max_bodies: u64, max_contacts: u64
         use_tgs_solver: false,
         color_scratch: SolverColorScratch3D.new(mb, mc),
         ccd_pos_scratch: Vec.filled(mb, math.Vec3.ZERO),
+        ccd_t_scratch: Vec.filled(mb, 1.0),
+        ccd_hit_bi: Vec.with_capacity(64u64),
+        ccd_hit_bj: Vec.with_capacity(64u64),
+        ccd_hit_t: Vec.with_capacity(64u64),
+        ccd_hit_nx: Vec.with_capacity(64u64),
+        ccd_hit_ny: Vec.with_capacity(64u64),
+        ccd_hit_nz: Vec.with_capacity(64u64),
+        ccd_hit_surf: Vec.with_capacity(64u64),
+        ccd_hit_is_world: Vec.with_capacity(64u64),
+        ccd_hit_init_pen: Vec.with_capacity(64u64),
         static_tree: QuadBvh3D.new(mb),
         awake_tree: QuadBvh3D.new(mb),
         static_dirty: true,
@@ -5563,12 +5606,171 @@ priv fn ccd_cast_body_pair(
     }
 }
 
-priv fn apply_bullet_ccd_bodies(mut w: PhysicsWorld3D) {
-    if w.bullet_count == 0u32 { return }
-    let b_len = std.num.min(w.bodies.len(), std.num.min(w.prev_pos.len(), std.num.min(w.prev_rot.len(), w.ccd_pos_scratch.len())))
+priv fn pw3d_reset_ccd_scratch(mut w: PhysicsWorld3D, b_len: u64) {
     for i in 0..b_len {
         w.ccd_pos_scratch[i] = w.bodies[i].pos
+        if i < w.ccd_t_scratch.len() { w.ccd_t_scratch[i] = 1.0 }
     }
+    w.ccd_hit_bi.clear()
+    w.ccd_hit_bj.clear()
+    w.ccd_hit_t.clear()
+    w.ccd_hit_nx.clear()
+    w.ccd_hit_ny.clear()
+    w.ccd_hit_nz.clear()
+    w.ccd_hit_surf.clear()
+    w.ccd_hit_is_world.clear()
+    w.ccd_hit_init_pen.clear()
+}
+
+priv fn pw3d_push_ccd_hit(
+    mut w: PhysicsWorld3D,
+    bi: u32,
+    bj: u32,
+    t: f64,
+    n: math.Vec3,
+    surf: fletch_core.SurfacePropId,
+    is_world: bool,
+    init_pen: f32,
+) {
+    w.ccd_hit_bi.push(bi)
+    w.ccd_hit_bj.push(bj)
+    w.ccd_hit_t.push(t)
+    w.ccd_hit_nx.push(n.x)
+    w.ccd_hit_ny.push(n.y)
+    w.ccd_hit_nz.push(n.z)
+    w.ccd_hit_surf.push(surf)
+    w.ccd_hit_is_world.push(is_world)
+    w.ccd_hit_init_pen.push(init_pen)
+}
+
+priv fn pw3d_ccd_hit_less(w: view PhysicsWorld3D, a: u64, b: u64) -> bool {
+    let ta = w.ccd_hit_t[a]
+    let tb = w.ccd_hit_t[b]
+    if ta != tb { return ta < tb }
+    let wa = if w.ccd_hit_is_world[a] { 0u8 } else { 1u8 }
+    let wb = if w.ccd_hit_is_world[b] { 0u8 } else { 1u8 }
+    if wa != wb { return wa < wb }
+    let ba = w.ccd_hit_bi[a]
+    let bb = w.ccd_hit_bi[b]
+    if ba != bb { return ba < bb }
+    w.ccd_hit_bj[a] < w.ccd_hit_bj[b]
+}
+
+priv fn pw3d_sort_ccd_hits(mut w: PhysicsWorld3D) {
+    let n = w.ccd_hit_t.len()
+    for i in 1..n {
+        let j = i
+        while j > 0u64 && pw3d_ccd_hit_less(w, j, j - 1u64) {
+            let p = j - 1u64
+            let tb = w.ccd_hit_bi[p]; w.ccd_hit_bi[p] = w.ccd_hit_bi[j]; w.ccd_hit_bi[j] = tb
+            let tj = w.ccd_hit_bj[p]; w.ccd_hit_bj[p] = w.ccd_hit_bj[j]; w.ccd_hit_bj[j] = tj
+            let tt = w.ccd_hit_t[p]; w.ccd_hit_t[p] = w.ccd_hit_t[j]; w.ccd_hit_t[j] = tt
+            let tx = w.ccd_hit_nx[p]; w.ccd_hit_nx[p] = w.ccd_hit_nx[j]; w.ccd_hit_nx[j] = tx
+            let ty = w.ccd_hit_ny[p]; w.ccd_hit_ny[p] = w.ccd_hit_ny[j]; w.ccd_hit_ny[j] = ty
+            let tz = w.ccd_hit_nz[p]; w.ccd_hit_nz[p] = w.ccd_hit_nz[j]; w.ccd_hit_nz[j] = tz
+            let ts = w.ccd_hit_surf[p]; w.ccd_hit_surf[p] = w.ccd_hit_surf[j]; w.ccd_hit_surf[j] = ts
+            let tw = w.ccd_hit_is_world[p]; w.ccd_hit_is_world[p] = w.ccd_hit_is_world[j]; w.ccd_hit_is_world[j] = tw
+            let tp = w.ccd_hit_init_pen[p]; w.ccd_hit_init_pen[p] = w.ccd_hit_init_pen[j]; w.ccd_hit_init_pen[j] = tp
+            j = p
+        }
+    }
+}
+
+priv fn pw3d_resolve_ccd_body_hit(mut w: PhysicsWorld3D, b_len: u64, bi: u64, bj: u64, t_in: f64, n_in: math.Vec3) {
+    if bi >= b_len || bj >= b_len || bi >= w.ccd_t_scratch.len() || bj >= w.ccd_t_scratch.len() { return }
+    if t_in >= w.ccd_t_scratch[bi] { return }
+    let eff_t = t_in
+    let n_out = n_in
+    if w.bodies[bj].kind == .Dynamic && w.ccd_t_scratch[bj] < 1.0 {
+        let t_bj = w.ccd_t_scratch[bj]
+        let rem = 1.0 - t_bj
+        if t_bj >= w.ccd_t_scratch[bi] || rem <= 1e-9 { return }
+        let empty_v: [math.Vec3; 0] = []
+        let p0 = w.prev_pos[bi]
+        let q0 = w.prev_rot[bi]
+        let delta_a = w.bodies[bi].pos.sub(p0)
+        let pa_tbj = dv_to_v3(dv_add(dv_from_v3(p0), dv_scale(dv_from_v3(delta_a), t_bj)))
+        let da_rem = dv_to_v3(dv_scale(dv_from_v3(delta_a), rem))
+        let u_max = std.f64.clamp((w.ccd_t_scratch[bi] - t_bj) / rem, 0.0, 1.0)
+        if !pa_tbj.is_finite() || !da_rem.is_finite() { return }
+        match ccd_cast_body_pair(w.hulls, w.compounds, empty_v, w.bodies[bi], pa_tbj, q0, w.bodies[bj], w.ccd_pos_scratch[bj], w.prev_rot[bj], da_rem, u_max) {
+            .Some((u, n2)) => {
+                eff_t = t_bj + u * rem
+                n_out = dv_to_v3(n2)
+            }
+            .None => { return }
+        }
+        if eff_t >= w.ccd_t_scratch[bi] { return }
+    }
+    let ba_c = w.bodies[bi]
+    let bb_c = w.bodies[bj]
+    let p0 = w.prev_pos[bi]
+    let delta_a = ba_c.pos.sub(p0)
+    let ima = eff_inv_m_along(ba_c.inv_mass, ba_c.lock_lin_axes, n_out)
+    let imb = if bb_c.kind == .Dynamic { eff_inv_m_along(bb_c.inv_mass, bb_c.lock_lin_axes, n_out) } else { 0.0f32 }
+    let dual_clamp = imb > 0.0f32 && eff_t < w.ccd_t_scratch[bj]
+    let min_ext_a = std.f32.max(0.01f32, body_shape_min_extent(w.hulls, w.compounds, ba_c.shape))
+    let base_nudge = std.f32.min(0.004f32, min_ext_a * 0.1f32)
+    let nudge_a = if dual_clamp { base_nudge * 0.5f32 } else { base_nudge }
+    let hit_pa = dv_to_v3(dv_add(dv_from_v3(p0), dv_scale(dv_from_v3(delta_a), eff_t)))
+    let np_a_raw = hit_pa.add(n_out.scale(nudge_a))
+    let np_a = p0.add(apply_axis_lock_v3(np_a_raw.sub(p0), ba_c.lock_lin_axes))
+    if np_a.is_finite() {
+        w.ccd_pos_scratch[bi] = np_a
+        w.ccd_t_scratch[bi] = eff_t
+    }
+    if dual_clamp {
+        let bp0 = w.prev_pos[bj]
+        let delta_b = bb_c.pos.sub(bp0)
+        let hit_pb = dv_to_v3(dv_add(dv_from_v3(bp0), dv_scale(dv_from_v3(delta_b), eff_t)))
+        let np_b_raw = hit_pb.sub(n_out.scale(base_nudge * 0.5f32))
+        let np_b = bp0.add(apply_axis_lock_v3(np_b_raw.sub(bp0), bb_c.lock_lin_axes))
+        if np_b.is_finite() {
+            w.ccd_pos_scratch[bj] = np_b
+            w.ccd_t_scratch[bj] = eff_t
+        }
+    }
+    let rel_v = ba_c.vel.sub(bb_c.vel)
+    let vn = rel_v.dot(n_out)
+    if vn < 0.0f32 && std.f32.is_finite(vn) {
+        let isum = ima + imb
+        if isum > 0.0f32 && std.f32.is_finite(isum) {
+            let e = if -vn > 1.0f32 { std.num.max(ba_c.restitution, bb_c.restitution) } else { 0.0f32 }
+            let j_imp = (-(1.0f32 + e) * vn) / isum
+            if std.f32.is_finite(j_imp) {
+                if ima > 0.0f32 {
+                    let nva = apply_axis_lock_v3(ba_c.vel.add(n_out.scale(j_imp * ba_c.inv_mass)), ba_c.lock_lin_axes)
+                    if nva.is_finite() { w.bodies[bi].vel = nva }
+                }
+                if imb > 0.0f32 {
+                    wake_body_idx(mut w, bj)
+                    let nvb = apply_axis_lock_v3(bb_c.vel.sub(n_out.scale(j_imp * bb_c.inv_mass)), bb_c.lock_lin_axes)
+                    if nvb.is_finite() { w.bodies[bj].vel = nvb }
+                } else if bb_c.kind == .Dynamic && bb_c.is_sleeping {
+                    wake_body_idx(mut w, bj)
+                }
+            }
+        }
+    } else if bb_c.kind == .Dynamic && bb_c.is_sleeping {
+        wake_body_idx(mut w, bj)
+    }
+}
+
+priv fn pw3d_commit_ccd_positions(mut w: PhysicsWorld3D, b_len: u64) -> bool {
+    let any = false
+    for i in 0..b_len {
+        if i < w.ccd_t_scratch.len() && w.bodies[i].alive && w.bodies[i].kind == .Dynamic && w.ccd_t_scratch[i] < 1.0 {
+            w.bodies[i].pos = w.ccd_pos_scratch[i]
+            any = true
+        }
+    }
+    any
+}
+
+priv fn apply_bullet_ccd_bodies(mut w: PhysicsWorld3D) {
+    if w.bullet_count == 0u32 { return }
+    let b_len = std.num.min(w.bodies.len(), std.num.min(w.prev_pos.len(), std.num.min(w.prev_rot.len(), std.num.min(w.ccd_pos_scratch.len(), w.ccd_t_scratch.len()))))
+    pw3d_reset_ccd_scratch(mut w, b_len)
     ensure_quad_bvhs(mut w)
     let empty_v: [math.Vec3; 0] = []
     for bi in 0..b_len {
@@ -5582,7 +5784,6 @@ priv fn apply_bullet_ccd_bodies(mut w: PhysicsWorld3D) {
         let min_ext = std.f32.max(0.01f32, body_shape_min_extent(w.hulls, w.compounds, ba.shape))
         let thresh = 0.5f32 * min_ext
         if d_len_sq <= thresh * thresh { continue }
-        let da64 = dv_from_v3(delta_a)
         let q0 = w.prev_rot[bi]
         let (mn0, mx0) = body_world_aabb(p0, q0, ba.shape, ba.bound_center_local, ba.bound_half_extents)
         let (mn1, mx1) = body_world_aabb(p1, ba.rot, ba.shape, ba.bound_center_local, ba.bound_half_extents)
@@ -5651,52 +5852,19 @@ priv fn apply_bullet_ccd_bodies(mut w: PhysicsWorld3D) {
                 }
             }
         }
-        if found {
-            let nudge = std.f32.min(0.004f32, min_ext * 0.1f32)
-            let n_out = dv_to_v3(hit_n)
-            let hit_p = dv_to_v3(dv_add(dv_from_v3(p0), dv_scale(da64, best_t)))
-            let np_raw = hit_p.add(n_out.scale(nudge))
-            let np = p0.add(apply_axis_lock_v3(np_raw.sub(p0), ba.lock_lin_axes))
-            if np.is_finite() {
-                w.ccd_pos_scratch[bi] = np
-            }
-            if hit_bj < b_len {
-                let ba_c = w.bodies[bi]
-                let bb_c = w.bodies[hit_bj]
-                let rel_v = ba_c.vel.sub(bb_c.vel)
-                let vn = rel_v.dot(n_out)
-                if vn < 0.0f32 && std.f32.is_finite(vn) {
-                    let ima = eff_inv_m_along(ba_c.inv_mass, ba_c.lock_lin_axes, n_out)
-                    let imb = if bb_c.kind == .Dynamic { eff_inv_m_along(bb_c.inv_mass, bb_c.lock_lin_axes, n_out) } else { 0.0f32 }
-                    let isum = ima + imb
-                    if isum > 0.0f32 && std.f32.is_finite(isum) {
-                        let e = if -vn > 1.0f32 { std.num.max(ba_c.restitution, bb_c.restitution) } else { 0.0f32 }
-                        let j_imp = (-(1.0f32 + e) * vn) / isum
-                        if std.f32.is_finite(j_imp) {
-                            if ima > 0.0f32 {
-                                let nva = apply_axis_lock_v3(ba_c.vel.add(n_out.scale(j_imp * ba_c.inv_mass)), ba_c.lock_lin_axes)
-                                if nva.is_finite() { w.bodies[bi].vel = nva }
-                            }
-                            if imb > 0.0f32 {
-                                wake_body_idx(mut w, hit_bj)
-                                let nvb = apply_axis_lock_v3(bb_c.vel.sub(n_out.scale(j_imp * bb_c.inv_mass)), bb_c.lock_lin_axes)
-                                if nvb.is_finite() { w.bodies[hit_bj].vel = nvb }
-                            } else if bb_c.kind == .Dynamic && bb_c.is_sleeping {
-                                wake_body_idx(mut w, hit_bj)
-                            }
-                        }
-                    }
-                } else if bb_c.kind == .Dynamic && bb_c.is_sleeping {
-                    wake_body_idx(mut w, hit_bj)
-                }
-            }
+        if found && hit_bj < b_len {
+            pw3d_push_ccd_hit(mut w, bi.to_u32(), hit_bj.to_u32(), best_t, dv_to_v3(hit_n), fletch_core.SurfacePropId.DEFAULT, false, 0.0f32)
         }
     }
-    for bi in 0..b_len {
-        if w.bodies[bi].alive && w.bodies[bi].is_bullet {
-            w.bodies[bi].pos = w.ccd_pos_scratch[bi]
-        }
+    pw3d_sort_ccd_hits(mut w)
+    for k in 0..w.ccd_hit_t.len() {
+        let bi = w.ccd_hit_bi[k].to_u64()
+        let bj = w.ccd_hit_bj[k].to_u64()
+        let t = w.ccd_hit_t[k]
+        let n = math.Vec3.new(w.ccd_hit_nx[k], w.ccd_hit_ny[k], w.ccd_hit_nz[k])
+        pw3d_resolve_ccd_body_hit(mut w, b_len, bi, bj, t, n)
     }
+    let _ = pw3d_commit_ccd_positions(mut w, b_len)
 }
 
 /// Returns a copy of `Body3D` for `id` if live.
@@ -5760,8 +5928,17 @@ pub fn PhysicsWorld3D.set_rotation(mut w: PhysicsWorld3D, id: Body3DId, rot: mat
         let lsq = rot.x * rot.x + rot.y * rot.y + rot.z * rot.z + rot.w * rot.w
         let nrot = if std.f32.abs(lsq - 1.0f32) <= 1e-5f32 { rot } else { rot.normalize_or_identity() }
         let prev = w.bodies[idx].rot
-        let dot = std.f32.abs(prev.x * nrot.x + prev.y * nrot.y + prev.z * nrot.z + prev.w * nrot.w)
-        if dot >= 0.9999995f32 { return }
+        let same_dx = prev.x - nrot.x
+        let same_dy = prev.y - nrot.y
+        let same_dz = prev.z - nrot.z
+        let same_dw = prev.w - nrot.w
+        let same_d2 = same_dx * same_dx + same_dy * same_dy + same_dz * same_dz + same_dw * same_dw
+        let opp_dx = prev.x + nrot.x
+        let opp_dy = prev.y + nrot.y
+        let opp_dz = prev.z + nrot.z
+        let opp_dw = prev.w + nrot.w
+        let opp_d2 = opp_dx * opp_dx + opp_dy * opp_dy + opp_dz * opp_dz + opp_dw * opp_dw
+        if std.f32.min(same_d2, opp_d2) <= 1e-12f32 { return }
         w.bodies[idx].rot = nrot
         w.recycle_cache.invalidate()
         w.awake_dirty = true
@@ -5785,6 +5962,9 @@ pub fn PhysicsWorld3D.set_velocity(mut w: PhysicsWorld3D, id: Body3DId, vel: mat
         let prev = w.bodies[idx].vel
         let v = apply_axis_lock_v3(vel, w.bodies[idx].lock_lin_axes)
         w.bodies[idx].vel = v
+        if w.bodies[idx].kind == .Kinematic && idx < w.kin_moved.len() {
+            w.kin_moved[idx] = w.kin_moved[idx] & 1u8
+        }
         if v.length_sq() > 0.0f32 {
             if w.bodies[idx].kind == .Kinematic && w.enable_sleep && (v.sub(prev)).length_sq() > 0.0f32 {
                 w.wake_all()
@@ -5803,6 +5983,9 @@ pub fn PhysicsWorld3D.set_angular_velocity(mut w: PhysicsWorld3D, id: Body3DId, 
         let prev = w.bodies[idx].ang_vel
         let av = apply_axis_lock_v3(ang_vel, w.bodies[idx].lock_ang_axes)
         w.bodies[idx].ang_vel = av
+        if w.bodies[idx].kind == .Kinematic && idx < w.kin_moved.len() {
+            w.kin_moved[idx] = w.kin_moved[idx] & 1u8
+        }
         if av.length_sq() > 0.0f32 {
             if w.bodies[idx].kind == .Kinematic && w.enable_sleep && (av.sub(prev)).length_sq() > 0.0f32 {
                 w.wake_all()
@@ -5841,7 +6024,6 @@ pub fn PhysicsWorld3D.set_body_kind(mut w: PhysicsWorld3D, id: Body3DId, kind: B
     }
     let idx = id.id.to_u64()
     let was_support = !body_is_dynamic(w.bodies[idx].kind)
-    let was_static = match w.bodies[idx].kind { .Static => true, .Dynamic | .Kinematic => false }
     let hull_inertia = math.Vec3.new(1.0f32, 1.0f32, 1.0f32)
     if w.bodies[idx].shape is .ConvexHull { hull } {
         if w.is_hull_valid(hull) {
@@ -5874,7 +6056,7 @@ pub fn PhysicsWorld3D.set_body_kind(mut w: PhysicsWorld3D, id: Body3DId, kind: B
         .Dynamic => {
             wake_body_idx(mut w, idx)
             if was_support && w.enable_sleep { w.wake_all() }
-            if was_static && w.bodies[idx].gravity_scale == 0.0f32 {
+            if was_support && w.bodies[idx].gravity_scale == 0.0f32 {
                 w.bodies[idx].gravity_scale = 1.0f32
             }
         }
@@ -8631,7 +8813,7 @@ priv fn step_impl(
     let active = if w.use_tgs_solver {
         physics3d_integrate_vel(mut w.bodies, w.gravity_v, dt)
     } else {
-        let a = physics3d_integrate(mut w.bodies, w.gravity_v, dt)
+        let a = physics3d_integrate_ex(mut w.bodies, w.kin_moved, w.gravity_v, dt)
         apply_bullet_ccd_bodies(mut w)
         a
     }
@@ -8668,7 +8850,7 @@ priv fn step_impl(
     if w.use_tgs_solver {
         let with_j = w.live_joints > 0u32 && has_active_dynamic_joint(w)
         physics3d_solve_colored_tgs_aosoa(mut w, out_n, with_j, dt, iterations, 0.15f32, 0.65f32, false)
-        physics3d_integrate_pos(mut w.bodies, dt)
+        physics3d_integrate_pos(mut w.bodies, w.kin_moved, dt)
         if with_j {
             physics3d_relax_colored_tgs(mut w, dt)
             check_and_break_joints(mut w)
@@ -8773,7 +8955,7 @@ pub fn PhysicsWorld3D.step_on_terrain(
     let active = if w.use_tgs_solver {
         physics3d_integrate_vel(mut w.bodies, w.gravity_v, dt)
     } else {
-        let a = physics3d_integrate(mut w.bodies, w.gravity_v, dt)
+        let a = physics3d_integrate_ex(mut w.bodies, w.kin_moved, w.gravity_v, dt)
         apply_bullet_ccd_bodies(mut w)
         apply_terrain_bullet_ccd(mut w, terrain, 0.18f32)
         a
@@ -8813,7 +8995,7 @@ pub fn PhysicsWorld3D.step_on_terrain(
     if w.use_tgs_solver {
         let with_j = w.live_joints > 0u32 && has_active_dynamic_joint(w)
         physics3d_solve_colored_tgs_aosoa(mut w, out_n, with_j, dt, iterations, 0.18f32, 0.68f32, false)
-        physics3d_integrate_pos(mut w.bodies, dt)
+        physics3d_integrate_pos(mut w.bodies, w.kin_moved, dt)
         if with_j {
             physics3d_relax_colored_tgs(mut w, dt)
             check_and_break_joints(mut w)

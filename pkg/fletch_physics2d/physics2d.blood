@@ -2830,7 +2830,15 @@ priv fn pw2d_wake_contact_partners(mut w: PhysicsWorld2D, dt: f32) {
         let ba = w.bodies[ia]
         let bb = w.bodies[ib]
         if c.separation > 0.0f32 {
-            let vn = (bb.vel.x - ba.vel.x) * c.normal.x + (bb.vel.y - ba.vel.y) * c.normal.y
+            let rax = c.point.x - ba.pos.x
+            let ray = c.point.y - ba.pos.y
+            let rbx = c.point.x - bb.pos.x
+            let rby = c.point.y - bb.pos.y
+            let wa = if ba.fixed_rotation { 0.0f32 } else { ba.ang_vel }
+            let wb = if bb.fixed_rotation { 0.0f32 } else { bb.ang_vel }
+            let rvx = (bb.vel.x - wb * rby) - (ba.vel.x - wa * ray)
+            let rvy = (bb.vel.y + wb * rbx) - (ba.vel.y + wa * rax)
+            let vn = rvx * c.normal.x + rvy * c.normal.y
             if !std.f32.is_finite(vn) || c.separation + vn * dt > 0.0f32 { continue }
         }
         let a_active = (ba.kind == .Dynamic && !ba.is_sleeping) || (ba.kind == .Kinematic && (ba.vel.x != 0.0f32 || ba.vel.y != 0.0f32 || ba.ang_vel != 0.0f32))
@@ -3375,6 +3383,34 @@ priv fn pw2d_warm_start_joint_vel(
     st
 }
 
+priv fn pw2d_wake_jn_partners(mut w: PhysicsWorld2D, n_bodies: u64, active_c: u64) {
+    for slot in 0..active_c {
+        if slot >= w.tgs_scratch.jn.len() || slot >= w.tgs_scratch.ia.len() || slot >= w.tgs_scratch.ib.len() { break }
+        if w.tgs_scratch.jn[slot] > 0.0f32 {
+            let sia = w.tgs_scratch.ia[slot].to_u64()
+            if sia < n_bodies && w.bodies[sia].alive && w.bodies[sia].kind == .Dynamic && w.bodies[sia].is_sleeping {
+                if w.bodies[sia].island_id != 0xFFFFFFFFu32 { pw2d_wake_island(mut w, w.bodies[sia].island_id) }
+                if w.bodies[sia].is_sleeping {
+                    w.bodies[sia].is_sleeping = false
+                    w.bodies[sia].sleep_timer = 0.0f32
+                    w.awake_dyn_count = w.awake_dyn_count + 1u64
+                    w.broadphase.mark_moved(sia.to_u32())
+                }
+            }
+            let sib = w.tgs_scratch.ib[slot].to_u64()
+            if sib < n_bodies && w.bodies[sib].alive && w.bodies[sib].kind == .Dynamic && w.bodies[sib].is_sleeping {
+                if w.bodies[sib].island_id != 0xFFFFFFFFu32 { pw2d_wake_island(mut w, w.bodies[sib].island_id) }
+                if w.bodies[sib].is_sleeping {
+                    w.bodies[sib].is_sleeping = false
+                    w.bodies[sib].sleep_timer = 0.0f32
+                    w.awake_dyn_count = w.awake_dyn_count + 1u64
+                    w.broadphase.mark_moved(sib.to_u32())
+                }
+            }
+        }
+    }
+}
+
 priv fn pw2d_run_tgs_solver_ex(
     mut w: PhysicsWorld2D,
     grav: math.Vec2,
@@ -3739,7 +3775,8 @@ priv fn pw2d_run_tgs_solver_ex(
         }
     }
 
-    // 5. Commit velocities, integrate positions + angles.
+    // 5. Wake any sleeping dynamic bodies that received a positive normal impulse, then commit velocities and integrate.
+    pw2d_wake_jn_partners(mut w, n_bodies, active_c)
     for i in 0..n_bodies {
         if w.bodies[i].alive && w.bodies[i].kind == .Dynamic && !w.bodies[i].is_sleeping {
             let vx = w.tgs_scratch.b_vx[i]
@@ -3911,7 +3948,8 @@ priv fn pw2d_run_tgs_solver_ex(
         }
     }
 
-    // 7. Commit relaxed velocities & store converged impulses back to cache + Contact2D.
+    // 7. Wake any sleeping dynamic bodies pushed during relaxation, commit relaxed velocities & cache positive impulses.
+    pw2d_wake_jn_partners(mut w, n_bodies, active_c)
     for i in 0..n_bodies {
         if w.bodies[i].alive && w.bodies[i].kind == .Dynamic && !w.bodies[i].is_sleeping {
             let vx = w.tgs_scratch.b_vx[i]
@@ -3935,15 +3973,17 @@ priv fn pw2d_run_tgs_solver_ex(
                 w.contacts[orig].tangent_impulse = jt_v
             }
         }
-        w.manifold_cache.store_point(
-            w.tgs_scratch.cache_key[slot],
-            w.tgs_scratch.cache_ga[slot],
-            w.tgs_scratch.cache_gb[slot],
-            w.tgs_scratch.feature_id[slot],
-            math.Vec2.new(w.tgs_scratch.local_bx[slot], w.tgs_scratch.local_by[slot]),
-            jn_v,
-            jt_v,
-        )
+        if jn_v > 0.0f32 {
+            w.manifold_cache.store_point(
+                w.tgs_scratch.cache_key[slot],
+                w.tgs_scratch.cache_ga[slot],
+                w.tgs_scratch.cache_gb[slot],
+                w.tgs_scratch.feature_id[slot],
+                math.Vec2.new(w.tgs_scratch.local_bx[slot], w.tgs_scratch.local_by[slot]),
+                jn_v,
+                jt_v,
+            )
+        }
     }
 
     // 8. Compute joint reaction forces/torques, emit BrokenJointEvent2D, and reap broken joints.

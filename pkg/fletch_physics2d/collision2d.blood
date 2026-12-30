@@ -1190,6 +1190,7 @@ priv struct ColSlot2D {
     prev_max_x: f32 = 0.0f32
     prev_max_y: f32 = 0.0f32
     has_prev_aabb: bool = false
+    owned_shape: bool = false
 }
 
 @derive(Copy)
@@ -1364,14 +1365,41 @@ pub fn CollisionWorld2D.new(max_colliders: u64) -> CollisionWorld2D {
     }
 }
 
+priv fn cw2d_release_owned_shape(mut w: CollisionWorld2D, shape: ColliderShape2D) {
+    match shape {
+        .ConvexPoly { poly } => { let _ = w.unregister_poly(poly) }
+        .Compound { compound } => {
+            let sub_polys: Vec<ConvexPoly2DId> = []
+            if get_col_compound_slot(w, compound) is .Some(ci) {
+                let pts = w.compounds[ci].compound.parts
+                for pk in 0..pts.len() {
+                    if pts[pk].shape is .ConvexPoly { poly } {
+                        sub_polys.push(poly)
+                    }
+                }
+            }
+            let _ = w.unregister_compound(compound)
+            for pk in 0..sub_polys.len() { let _ = w.unregister_poly(sub_polys[pk]) }
+        }
+        _ => {}
+    }
+}
+
 /// Clears all entries and transient state from this `CollisionWorld2D`.
 pub fn CollisionWorld2D.clear(mut w: CollisionWorld2D) {
     let had_unowned = false
+    let owned_shapes: Vec<ColliderShape2D> = []
     for s in mut w.slots {
         if s.alive && s.owner_body.is_none() { had_unowned = true }
+        if s.alive && s.owned_shape { owned_shapes.push(s.shape) }
         s.alive = false
+        s.owned_shape = false
+        s.shape = .Circle { radius: 0.0f32 }
         s.owner_body = Body2DId.NONE
         s.gen = next_col2d_gen(s.gen)
+    }
+    for k in 0..owned_shapes.len() {
+        cw2d_release_owned_shape(mut w, owned_shapes[k])
     }
     if had_unowned || w.has_invalidated_aabb { w.wake_all_sleeping = true }
     w.has_invalidated_aabb = false
@@ -1965,11 +1993,16 @@ pub fn CollisionWorld2D.despawn(mut w: CollisionWorld2D, id: Collider2DId) -> bo
         cw2d_record_invalidated_aabb(mut w, ux0, uy0, ux1, uy1)
     }
     let motion = w.slots[idx].motion
+    let was_owned = w.slots[idx].owned_shape
+    let dead_shape = w.slots[idx].shape
     w.slots[idx].alive = false
+    w.slots[idx].owned_shape = false
+    w.slots[idx].shape = .Circle { radius: 0.0f32 }
     w.slots[idx].owner_body = Body2DId.NONE
     w.slots[idx].gen = next_col2d_gen(w.slots[idx].gen)
     w.free_list.push(id.id)
     if w.live_count > 0u64 { w.live_count = w.live_count - 1u64 }
+    if was_owned { cw2d_release_owned_shape(mut w, dead_shape) }
     if motion == .Static { w.static_dirty = true } else { w.dyn_dirty = true }
     true
 }
@@ -5856,9 +5889,21 @@ pub fn CollisionWorld2D.spawn_from_body2d(
     } else {
         filter
     }
-    cw.spawn(Collider2DDef {
+    let is_owned = match shape {
+        .ConvexPoly { .. } | .Compound { .. } => true,
+        _ => false,
+    }
+    let cid = cw.spawn(Collider2DDef {
         shape, pos: b.pos, rot: b.angle, motion, filter: f, surface, owner_body: body, user_tag: body.id.to_u64(),
     })
+    if cid.is_none() {
+        if is_owned { cw2d_release_owned_shape(mut cw, shape) }
+        return Collider2DId.NONE
+    }
+    if is_owned {
+        cw.slots[cid.id.to_u64()].owned_shape = true
+    }
+    cid
 }
 
 /// Mirrors dynamic/kinematic body transforms from `PhysicsWorld2D` into this collision world.
@@ -5879,30 +5924,16 @@ pub fn CollisionWorld2D.sync_from_physics2d(mut cw: CollisionWorld2D, pw: view P
         if !s.alive || s.owner_body.is_none() { continue }
         let bi = s.owner_body.id.to_u64()
         if bi >= nb || !pw.bodies[bi].alive || pw.bodies[bi].gen != s.owner_body.gen {
+            let was_owned = cw.slots[i].owned_shape
             let dead_shape = cw.slots[i].shape
             cw.slots[i].alive = false
+            cw.slots[i].owned_shape = false
             cw.slots[i].shape = .Circle { radius: 0.0f32 }
             cw.slots[i].owner_body = Body2DId.NONE
             cw.slots[i].gen = next_col2d_gen(cw.slots[i].gen)
             cw.free_list.push(i.to_u32())
             if cw.live_count > 0u64 { cw.live_count = cw.live_count - 1u64 }
-            match dead_shape {
-                .ConvexPoly { poly } => { let _ = cw.unregister_poly(poly) }
-                .Compound { compound } => {
-                    let sub_polys: Vec<ConvexPoly2DId> = []
-                    if get_col_compound_slot(cw, compound) is .Some(ci) {
-                        let pts = cw.compounds[ci].compound.parts
-                        for pk in 0..pts.len() {
-                            if pts[pk].shape is .ConvexPoly { poly } {
-                                sub_polys.push(poly)
-                            }
-                        }
-                    }
-                    let _ = cw.unregister_compound(compound)
-                    for pk in 0..sub_polys.len() { let _ = cw.unregister_poly(sub_polys[pk]) }
-                }
-                _ => {}
-            }
+            if was_owned { cw2d_release_owned_shape(mut cw, dead_shape) }
             if s.motion == .Static { cw.static_dirty = true } else { cw.dyn_dirty = true }
             updated = updated + 1u64
             continue
