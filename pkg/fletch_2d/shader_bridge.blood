@@ -42,6 +42,8 @@ priv struct ShaderSlot {
     shader_obj: Option<shader.Shader>
     schema: Option<shader.Schema>
     vals: Vec<shader.V>
+    id_str: str
+    effective_src: str
     raw_msl: Option<str>
     wgsl_source: str
     msl_builtins: MslBuiltins
@@ -283,20 +285,90 @@ priv fn count_wgsl_top_fns(src: view str) -> u64 {
     count
 }
 
+@derive(Copy)
+priv struct WgslBuiltinFlags {
+    uses_texture: bool = false
+    uses_depth: bool = false
+    uses_shadow: bool = false
+    uses_screen: bool = false
+    uses_aux: bool = false
+    uses_q_uv: bool = false
+    uses_q_size: bool = false
+    uses_q_auv: bool = false
+    uses_q_tint: bool = false
+    uses_q_aux: bool = false
+    has_budget_var: bool = false
+}
+
+priv fn scan_wgsl_builtins(src: view str) -> WgslBuiltinFlags {
+    let f = WgslBuiltinFlags {}
+    let sn = src.len()
+    let i: u64 = 0u64
+    while i < sn {
+        if is_wgsl_id_byte(src.byte(i)) {
+            let start = i
+            while i < sn && is_wgsl_id_byte(src.byte(i)) { i += 1u64 }
+            let tok = src[start..i]
+            if tok == shader.BUDGET_VAR {
+                f.has_budget_var = true
+            } else {
+                let p = start
+                while p > 0u64 && (src.byte(p - 1u64) == ' ' || src.byte(p - 1u64) == '\t' || src.byte(p - 1u64) == '\r' || src.byte(p - 1u64) == '\n') {
+                    p -= 1u64
+                }
+                if p == 0u64 || src.byte(p - 1u64) != '.' {
+                    let k = i
+                    while k < sn && (src.byte(k) == ' ' || src.byte(k) == '\t' || src.byte(k) == '\r' || src.byte(k) == '\n') {
+                        k += 1u64
+                    }
+                    if k < sn && src.byte(k) == '(' {
+                        if tok == "sample_tex" { f.uses_texture = true }
+                        else if tok == "sample_depth" { f.uses_depth = true }
+                        else if tok == "sample_shadow" { f.uses_shadow = true }
+                        else if tok == "sample_screen" { f.uses_screen = true }
+                        else if tok == "sample_aux" { f.uses_aux = true }
+                        else if tok == "quad_uv" { f.uses_q_uv = true }
+                        else if tok == "quad_size" { f.uses_q_size = true }
+                        else if tok == "quad_atlas_uv" { f.uses_q_auv = true }
+                        else if tok == "quad_tint" { f.uses_q_tint = true }
+                        else if tok == "quad_aux" { f.uses_q_aux = true }
+                    }
+                }
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    f
+}
+
+priv fn rebase_wgsl_err(e: shader.Error, head: u64, body: u64) -> str {
+    if e.line == 0u64 { return e.text() }
+    if e.line > head && e.line <= head + body + 1u64 {
+        return "line ${e.line - head}: ${e.msg}"
+    }
+    "(prelude/entry line ${e.line}) ${e.msg}"
+}
+
 /// Parses and validates a WGSL fragment shader (`pkg/shader`).
-/// MSL 3.x, GLSL 450, and HLSL 5.0 codegen run lazily on demand via `*_source()` so CPU/Wasm builds avoid unused emitter weight.
+/// MSL 3.x, GLSL 450, HLSL 5.0 codegen, and CPU-interpreter `shader.Shader` state run lazily on demand
+/// so Web/Wasm32 and GPU-only paths parse WGSL once without unused emitter overhead.
 pub fn ShaderSlotMap.load_wgsl(mut m: ShaderSlotMap, id: str, source: str) -> fletch_core.ShaderId fails { ShaderError } {
     let stripped_src = strip_wgsl_comments(source)
-    let uses_texture = has_wgsl_call(stripped_src, "sample_tex")
-    let uses_depth = has_wgsl_call(stripped_src, "sample_depth")
-    let uses_shadow = has_wgsl_call(stripped_src, "sample_shadow")
-    let uses_screen = has_wgsl_call(stripped_src, "sample_screen")
-    let uses_aux = has_wgsl_call(stripped_src, "sample_aux")
-    let uses_q_uv = has_wgsl_call(stripped_src, "quad_uv")
-    let uses_q_size = has_wgsl_call(stripped_src, "quad_size")
-    let uses_q_auv = has_wgsl_call(stripped_src, "quad_atlas_uv")
-    let uses_q_tint = has_wgsl_call(stripped_src, "quad_tint")
-    let uses_q_aux = has_wgsl_call(stripped_src, "quad_aux")
+    let bf = scan_wgsl_builtins(stripped_src)
+    if bf.has_budget_var {
+        fail ShaderError.CompileFailed { message: "reserved shader identifier `${shader.BUDGET_VAR}`" }
+    }
+    let uses_texture = bf.uses_texture
+    let uses_depth = bf.uses_depth
+    let uses_shadow = bf.uses_shadow
+    let uses_screen = bf.uses_screen
+    let uses_aux = bf.uses_aux
+    let uses_q_uv = bf.uses_q_uv
+    let uses_q_size = bf.uses_q_size
+    let uses_q_auv = bf.uses_q_auv
+    let uses_q_tint = bf.uses_q_tint
+    let uses_q_aux = bf.uses_q_aux
     let uses_quad = uses_q_uv || uses_q_size || uses_q_auv || uses_q_tint || uses_q_aux
     let cur_fi = count_wgsl_top_fns(shader.WGSL_HOST) + count_wgsl_top_fns(shader.WGSL_PRELUDE)
     let msl_builtins = MslBuiltins {}
@@ -367,27 +439,34 @@ pub fn ShaderSlotMap.load_wgsl(mut m: ShaderSlotMap, id: str, source: str) -> fl
     } else {
         source.clone()
     }
-    let sh = try { shader.load_source(id, effective_src)? } catch {
-        e => fail ShaderError.CompileFailed { message: e.text() }
+    if effective_src.len() > shader.MAX_SOURCE {
+        fail ShaderError.CompileFailed { message: "WGSL exceeds 64 KiB" }
     }
-    // Derive the public Schema + default param values directly because `Shader.schema` is sealed in v0.0.22.
-    let head = shader.line_count(shader.WGSL_HOST) + shader.line_count(shader.WGSL_PRELUDE) + extra_head
+    let base_head = shader.line_count(shader.WGSL_HOST) + shader.line_count(shader.WGSL_PRELUDE)
+    let head = base_head + extra_head
+    let body_lines = shader.line_count(source)
     let prog = try { shader.parse(shader.assemble(effective_src))? } catch {
-        e => fail ShaderError.CompileFailed { message: e.text() }
+        e => fail ShaderError.CompileFailed { message: rebase_wgsl_err(e, head, body_lines) }
+    }
+    try { shader.eval_consts(mut prog)? } catch {
+        e => fail ShaderError.CompileFailed { message: rebase_wgsl_err(e, head, body_lines) }
     }
     let schema = try { shader.derive_schema(source, prog, head)? } catch {
         e => fail ShaderError.CompileFailed { message: e.text() }
     }
     let vals = shader.default_values(schema)
     let wgsl_src = source.clone()
+    let id_str = id.clone()
     if m.free_list.len() > 0u64 {
         let idx = m.free_list.try_pop() ?? 0u32
         let slot_i = idx.to_u64()
         let gen = m.slots[slot_i].gen
         m.slots[slot_i].alive = true
-        m.slots[slot_i].shader_obj = .Some(move sh)
+        m.slots[slot_i].shader_obj = .None
         m.slots[slot_i].schema = .Some(move schema)
         m.slots[slot_i].vals = move vals
+        m.slots[slot_i].id_str = move id_str
+        m.slots[slot_i].effective_src = move effective_src
         m.slots[slot_i].raw_msl = .None
         m.slots[slot_i].wgsl_source = move wgsl_src
         m.slots[slot_i].msl_builtins = move msl_builtins
@@ -407,9 +486,11 @@ pub fn ShaderSlotMap.load_wgsl(mut m: ShaderSlotMap, id: str, source: str) -> fl
     m.slots.push(ShaderSlot {
         gen,
         alive: true,
-        shader_obj: .Some(move sh),
+        shader_obj: .None,
         schema: .Some(move schema),
         vals: move vals,
+        id_str: move id_str,
+        effective_src: move effective_src,
         raw_msl: .None,
         wgsl_source: move wgsl_src,
         msl_builtins: move msl_builtins,
@@ -444,6 +525,8 @@ pub fn ShaderSlotMap.remove(mut m: ShaderSlotMap, id: fletch_core.ShaderId) -> b
     m.slots[idx].shader_obj = .None
     m.slots[idx].schema = .None
     m.slots[idx].vals.clear()
+    m.slots[idx].id_str = ""
+    m.slots[idx].effective_src = ""
     m.slots[idx].raw_msl = .None
     m.slots[idx].wgsl_source = ""
     m.slots[idx].msl_builtins = MslBuiltins {}
@@ -474,7 +557,15 @@ priv fn shader_raw_msl(m: ShaderSlotMap, id: fletch_core.ShaderId) -> Option<str
                 .None
             }
         },
-        .None => .None,
+        .None => try {
+            let sh = shader.load_source(m.slots[idx].id_str, m.slots[idx].effective_src)?
+            .Some(sh.msl()?)
+        } catch {
+            err => {
+                let _ = err.text()
+                .None
+            }
+        },
     }
 }
 
@@ -483,6 +574,12 @@ priv fn shader_raw_msl_mut(mut m: ShaderSlotMap, id: fletch_core.ShaderId) -> st
     let idx = id.id.to_u64()
     if m.slots[idx].raw_msl is .Some(cached) {
         return cached.clone()
+    }
+    if m.slots[idx].shader_obj is .None {
+        let sh_built = try { shader.load_source(m.slots[idx].id_str, m.slots[idx].effective_src)? } catch {
+            err => fail ShaderError.CompileFailed { message: err.text() }
+        }
+        m.slots[idx].shader_obj = .Some(move sh_built)
     }
     let raw = match m.slots[idx].shader_obj {
         .Some(sh) => try { sh.msl()? } catch {
@@ -856,6 +953,24 @@ pub fn pack_shader_params_bytes(vals: [shader.V]) -> Vec<u8> {
     out
 }
 
+/// Packs the 32-byte `Frame` uniform buffer on the stack and writes `struct Params` into `out_params` (zero heap allocation).
+pub fn ShaderSlotMap.pack_uniforms_into(
+    m: view ShaderSlotMap,
+    id: fletch_core.ShaderId,
+    w: u32,
+    h: u32,
+    time: f32,
+    dpr: f32,
+    ptr: math.Vec2,
+    seed: f32,
+    mut out_params: Vec<u8>,
+) -> Option<[u8; 32]> {
+    if !m.is_valid(id) { return .None }
+    let idx = id.id.to_u64()
+    pack_shader_params_into(m.slots[idx].vals, mut out_params)
+    .Some(pack_shader_frame_arr(w, h, time, dpr, ptr, seed))
+}
+
 /// Packs uniforms into ABI uniform or vertex layout.
 pub fn ShaderSlotMap.pack_uniforms(
     m: ShaderSlotMap,
@@ -898,7 +1013,15 @@ pub fn ShaderSlotMap.render_cpu(
                 e => fail ShaderError.RenderFailed { message: e.text() }
             }
         }
-        .None => fail ShaderError.InvalidShader,
+        .None => {
+            let sh = try { shader.load_source(m.slots[idx].id_str, m.slots[idx].effective_src)? } catch {
+                e => fail ShaderError.CompileFailed { message: e.text() }
+            }
+            let frame = shader.frame_values(w.to_u64(), h.to_u64(), time, dpr, ptr.x, ptr.y, seed)
+            try { sh.render_frame(m.slots[idx].vals.clone(), frame, mut out)? } catch {
+                e => fail ShaderError.RenderFailed { message: e.text() }
+            }
+        }
     }
 }
 
