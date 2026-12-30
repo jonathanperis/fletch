@@ -3095,7 +3095,7 @@ priv fn collide_convex_tilegrid_multi(
                         let wn = if has_rot { v2d_rot(v2d_neg(n_ts), rc, rs) } else { v2d_neg(n_ts) }
                         let wp = if has_rot { v2d_add(gp64, v2d_rot(pt, rc, rs)) } else { v2d_add(gp64, pt) }
                         let prev_cnt = cnt
-                        if loc_shape.count >= 3u64 && std.f64.abs(n_ts.x) + std.f64.abs(n_ts.y) > 0.99 {
+                        if loc_shape.count >= 3u64 && std.f64.max(std.f64.abs(n_ts.x), std.f64.abs(n_ts.y)) > 0.995 {
                             let tv1 = if n_ts.y < -0.5 { v2d(x0, y0) } else if n_ts.y > 0.5 { v2d(x1, y1) } else if n_ts.x > 0.5 { v2d(x1, y0) } else { v2d(x0, y1) }
                             let tv2 = if n_ts.y < -0.5 { v2d(x1, y0) } else if n_ts.y > 0.5 { v2d(x0, y1) } else if n_ts.x > 0.5 { v2d(x1, y1) } else { v2d(x0, y0) }
                             let wv1 = if has_rot { v2d_add(gp64, v2d_rot(tv1, rc, rs)) } else { v2d_add(gp64, tv1) }
@@ -6510,20 +6510,23 @@ priv fn cw2d_sweep_bullet_one(
     if prev_frac > 0.0f32 && bi < pw.ccd_partner.len() {
         let p_raw = pw.ccd_partner[bi]
         if p_raw != 0xFFFFFFFFu32 {
-            let pj = p_raw.to_u64()
-            if pj < pw.bodies.len() && pj < pw.ccd_pre_pos.len() && pj < pw.ccd_pre_vel.len() && pj < pw.ccd_pre_ang_vel.len() && pj < pw.ccd_adv_frac.len() {
-                pw.bodies[pj].pos = pw.ccd_pre_pos[pj]
-                pw.bodies[pj].vel = pw.ccd_pre_vel[pj]
-                pw.bodies[pj].ang_vel = pw.ccd_pre_ang_vel[pj]
-                pw.ccd_adv_frac[pj] = 0.0f32
-                if pj < pw.ccd_partner.len() && pw.ccd_partner[pj] == bi.to_u32() {
-                    pw.ccd_partner[pj] = 0xFFFFFFFFu32
-                }
+            let rollback_pose = (p_raw & 0x80000000u32) != 0u32
+            let pj = (p_raw & 0x7FFFFFFFu32).to_u64()
+            if pj < pw.bodies.len() {
                 pw2d_purge_contact_pair(mut pw, bi.to_u32(), b.gen, pj.to_u32(), pw.bodies[pj].gen)
-                pw2d_sync_body_proxy(mut pw, pj)
-                if pj < bi && pw.bodies[pj].alive && pw.bodies[pj].kind == .Dynamic && pw.bodies[pj].is_bullet && !pw.bodies[pj].is_sleeping && !pw.bodies[pj].is_sensor {
-                    resweep_partner = true
-                    resweep_idx = pj
+                if rollback_pose && pj < pw.ccd_pre_pos.len() && pj < pw.ccd_pre_vel.len() && pj < pw.ccd_pre_ang_vel.len() && pj < pw.ccd_adv_frac.len() {
+                    pw.bodies[pj].pos = pw.ccd_pre_pos[pj]
+                    pw.bodies[pj].vel = pw.ccd_pre_vel[pj]
+                    pw.bodies[pj].ang_vel = pw.ccd_pre_ang_vel[pj]
+                    pw.ccd_adv_frac[pj] = 0.0f32
+                    if pj < pw.ccd_partner.len() && (pw.ccd_partner[pj] & 0x7FFFFFFFu32) == bi.to_u32() {
+                        pw.ccd_partner[pj] = 0xFFFFFFFFu32
+                    }
+                    pw2d_sync_body_proxy(mut pw, pj)
+                    if pj < bi && pw.bodies[pj].alive && pw.bodies[pj].kind == .Dynamic && pw.bodies[pj].is_bullet && !pw.bodies[pj].is_sleeping && !pw.bodies[pj].is_sensor {
+                        resweep_partner = true
+                        resweep_idx = pj
+                    }
                 }
             }
             pw.ccd_partner[bi] = 0xFFFFFFFFu32
@@ -6720,11 +6723,7 @@ pub fn PhysicsWorld2D.step_with_collision(
     let up_dir = if grav.length_sq() > 1e-6f32 { v2d_norm_or(v2d_from(grav.neg()), v2d(0.0, -1.0)) } else { v2d(0.0, -1.0) }
     pw2d_wake_jointed_kinematics(mut pw)
     let active_count = physics2d_integrate_vel(mut pw.bodies, mut pw.forces, mut pw.torques, grav, dt)
-    if pw.bullet_count > 0u32 { pw2d_bullet_ccd(mut pw, grav, dt) }
-    let sensor_count = pw2d_collect_broadphase_contacts(mut pw, grav, dt)
-    sort_contacts_canonical_2d(mut pw.contacts)
-    pw2d_wake_contact_partners(mut pw, dt)
-    pw2d_capture_pre_solve_vn(mut pw)
+    if pw.bullet_count > 0u32 { pw2d_bullet_ccd_ex(mut pw, grav, dt, true) }
 
     let _ = cw.sync_from_physics2d(pw)
     cw.sync_broadphase()
@@ -6742,7 +6741,12 @@ pub fn PhysicsWorld2D.step_with_collision(
     let max_wc = std.num.clamp(cw.max_colliders * 4u64, 1024u64, 65536u64)
     if pw.bullet_count > 0u32 {
         cw2d_bullet_ccd(mut pw, mut cw, grav, up_dir, dt)
+        pw2d_commit_ccd_sensors(mut pw)
     }
+    let sensor_count = pw2d_collect_broadphase_contacts(mut pw, grav, dt)
+    sort_contacts_canonical_2d(mut pw.contacts)
+    pw2d_wake_contact_partners(mut pw, dt)
+    pw2d_capture_pre_solve_vn(mut pw)
 
     // Collect dynamic body-vs-world contacts using O(1) body_mirror_scratch lookup.
     for bi in 0..n_bodies {

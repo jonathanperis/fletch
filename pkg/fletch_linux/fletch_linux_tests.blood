@@ -2300,3 +2300,30 @@ test "Vulkan draw_shader_texture_depth routes quad-mode shaders through quad pip
         assert fletch_2d.unload_render_texture(rt)
     }
 }
+
+@target(os: "linux")
+test "Vulkan consecutive sample_screen draws preserve WAR barrier order" {
+    let shift_left = "fn shade(uv: vec2f, px: vec2f) -> vec4f { let _k = px.x * 0.0; return sample_screen(uv + vec2f(-0.5, 0.0)); }\n"
+    let shift_up = "fn shade(uv: vec2f, px: vec2f) -> vec4f { let _k = px.x * 0.0; return sample_screen(uv + vec2f(0.5, -0.5)); }\n"
+    provide { LinuxSys, fletch_linux.Offscreen(64u32, 64u32) } {
+        let vk_on = fletch_linux.OffscreenControl.vulkan_is_active()
+        let sh1 = fletch_2d.load_shader_wgsl("pr_k_sc_1", shift_left)?
+        let sh2 = fletch_2d.load_shader_wgsl("pr_k_sc_2", shift_up)?
+        fletch_2d.clear_background(fletch_core.Rgba.new(0u8, 0u8, 255u8, 255u8))
+        fletch_2d.draw_rectangle(0i32, 0i32, 32i32, 32i32, fletch_core.Rgba.new(255u8, 0u8, 0u8, 255u8))
+        // Draw #1 captures top-left red into top-right.
+        fletch_2d.draw_shader_quad(sh1, fletch_core.RectF.new(32.0f32, 0.0f32, 32.0f32, 32.0f32), 0.0f32, 0.0f32)
+        // Draw #2 captures updated top-right red into bottom-left on the same command buffer.
+        fletch_2d.draw_shader_quad(sh2, fletch_core.RectF.new(0.0f32, 32.0f32, 32.0f32, 32.0f32), 0.0f32, 0.0f32)
+        let img = fletch_linux.OffscreenControl.snapshot_image()
+        assert !fletch_linux.OffscreenControl.last_frame_failed()
+        if vk_on {
+            let tr = fletch_2d.image_get_pixel(img, 48u32, 16u32)
+            let bl = fletch_2d.image_get_pixel(img, 16u32, 48u32)
+            assert tr.r > 240u8 && tr.b < 10u8
+            assert bl.r > 240u8 && bl.b < 10u8
+        }
+        assert fletch_2d.unload_shader(sh2)
+        assert fletch_2d.unload_shader(sh1)
+    }
+}
