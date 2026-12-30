@@ -2945,10 +2945,13 @@ export async function createM15WebRenderer({
   activeCanvas.width = curW;
   activeCanvas.height = curH;
   let glMod = null;
+  const tryCreateGl = (c) => {
+    try { return glMod.createM15WebGl2Backend(c, curW, curH, glOpts, GL2_SHARED); } catch { return null; }
+  };
   const handleContextRestored = (ev) => {
     if (!disposed && active && active.name === "webgl2" && glMod) {
       try { active.dispose(); } catch {}
-      const rebuilt = glMod.createM15WebGl2Backend(activeCanvas, curW, curH, glOpts, GL2_SHARED);
+      const rebuilt = tryCreateGl(activeCanvas);
       if (rebuilt) active = rebuilt;
       else if (typeof onDeviceLost === "function") onDeviceLost({ reason: "webglcontextrestored-failed", message: "failed to recreate WebGL2 backend" });
     }
@@ -2960,25 +2963,28 @@ export async function createM15WebRenderer({
       const prevCanvas = activeCanvas;
       try { active.dispose(); } catch {}
       try { glMod = await loadWebGl2(); } catch { glMod = null; }
-      if (disposed || !glMod) return;
-      let glBackend = glMod.createM15WebGl2Backend(activeCanvas, curW, curH, glOpts, GL2_SHARED);
-      if (!glBackend && activeCanvas.parentNode && typeof document !== "undefined" && typeof document.createElement === "function") {
-        const nextCanvas = document.createElement("canvas");
-        nextCanvas.id = activeCanvas.id;
-        nextCanvas.className = activeCanvas.className;
-        nextCanvas.style.cssText = activeCanvas.style.cssText;
-        nextCanvas.width = curW;
-        nextCanvas.height = curH;
-        nextCanvas.tabIndex = activeCanvas.tabIndex;
-        if (activeCanvas.ariaLabel) nextCanvas.ariaLabel = activeCanvas.ariaLabel;
-        activeCanvas.parentNode.replaceChild(nextCanvas, activeCanvas);
-        activeCanvas = nextCanvas;
-        glBackend = glMod.createM15WebGl2Backend(activeCanvas, curW, curH, glOpts, GL2_SHARED);
-      }
-      if (glBackend) {
-        active = glBackend;
-        if (typeof onFallback === "function") {
-          onFallback({ backend: "webgl2", canvas: activeCanvas, previousCanvas: prevCanvas, info });
+      if (!disposed && glMod) {
+        let glBackend = tryCreateGl(activeCanvas);
+        if (!glBackend && activeCanvas.parentNode && typeof document !== "undefined" && typeof document.createElement === "function") {
+          const nextCanvas = document.createElement("canvas");
+          nextCanvas.id = activeCanvas.id;
+          nextCanvas.className = activeCanvas.className;
+          nextCanvas.style.cssText = activeCanvas.style.cssText;
+          nextCanvas.width = curW;
+          nextCanvas.height = curH;
+          nextCanvas.tabIndex = activeCanvas.tabIndex;
+          if (activeCanvas.ariaLabel) nextCanvas.ariaLabel = activeCanvas.ariaLabel;
+          glBackend = tryCreateGl(nextCanvas);
+          if (glBackend) {
+            activeCanvas.parentNode.replaceChild(nextCanvas, activeCanvas);
+            activeCanvas = nextCanvas;
+          }
+        }
+        if (glBackend) {
+          active = glBackend;
+          if (typeof onFallback === "function") {
+            onFallback({ backend: "webgl2", canvas: activeCanvas, previousCanvas: prevCanvas, info });
+          }
         }
       }
     }
