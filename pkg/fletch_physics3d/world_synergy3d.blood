@@ -1385,7 +1385,7 @@ priv fn trace_pw_hull_in_cw(
     let temp_id = ConvexHullId { id: cw.hulls.len().to_u32(), gen: 1u32 }
     let moved_hull = std.mem.replace(mut pw.hulls[hi].hull, empty_hull_3d())
     cw.hulls.push(ColHullSlot { alive: true, gen: 1u32, hull: moved_hull })
-    let exact_tr = cw.trace_hull(.ConvexHull { hull: temp_id }, p0, q0, delta, qf)
+    let exact_tr = trace_hull_impl(cw, .ConvexHull { hull: temp_id }, p0, q0, delta, qf, pw.bodies, true)
     let restored = try {
         let tmp_slot = cw.hulls.pop()?
         pw.hulls[hi].hull = tmp_slot.hull
@@ -1415,6 +1415,8 @@ priv fn apply_world_bullet_ccd(mut pw: PhysicsWorld3D, mut cw: CollisionWorld3D)
             let q0 = pw.prev_rot[bi]
             let qf_mask = derive_filter_from_body3d(ba).mask
             let skip_ccd = false
+            let has_mirror = false
+            let mirror_surface = fletch_core.SurfacePropId.DEFAULT
             let mirror_shape: Option<ColliderShape3D> = .None
             if bi < cw.body_mirror_scratch.len() {
                 let ms = cw.body_mirror_scratch[bi]
@@ -1424,6 +1426,8 @@ priv fn apply_world_bullet_ccd(mut pw: PhysicsWorld3D, mut cw: CollisionWorld3D)
                         if mslot.filter.is_disabled() || mslot.filter.is_sensor() {
                             skip_ccd = true
                         } else {
+                            has_mirror = true
+                            mirror_surface = mslot.surface
                             qf_mask = mslot.filter.mask
                             mirror_shape = .Some(mslot.shape)
                         }
@@ -1439,11 +1443,11 @@ priv fn apply_world_bullet_ccd(mut pw: PhysicsWorld3D, mut cw: CollisionWorld3D)
                 ignore_sub_group: 0,
             }
             let tr_opt: Option<TraceResult3D> = match ba.shape {
-                .Sphere { radius } => .Some(cw.trace_hull(.Sphere { radius }, p0, q0, delta, qf)),
-                .Box { half_extents } => .Some(cw.trace_hull(.Box { half_extents }, p0, q0, delta, qf)),
-                .Capsule { radius, half_height } => .Some(cw.trace_hull(.Capsule { radius, half_height }, p0, q0, delta, qf)),
-                .Cylinder { radius, half_height } => .Some(cw.trace_hull(.Cylinder { radius, half_height }, p0, q0, delta, qf)),
-                .TaperedCapsule { bottom_radius, top_radius, half_height } => .Some(cw.trace_hull(.TaperedCapsule { bottom_radius, top_radius, half_height }, p0, q0, delta, qf)),
+                .Sphere { radius } => .Some(trace_hull_impl(cw, .Sphere { radius }, p0, q0, delta, qf, pw.bodies, true)),
+                .Box { half_extents } => .Some(trace_hull_impl(cw, .Box { half_extents }, p0, q0, delta, qf, pw.bodies, true)),
+                .Capsule { radius, half_height } => .Some(trace_hull_impl(cw, .Capsule { radius, half_height }, p0, q0, delta, qf, pw.bodies, true)),
+                .Cylinder { radius, half_height } => .Some(trace_hull_impl(cw, .Cylinder { radius, half_height }, p0, q0, delta, qf, pw.bodies, true)),
+                .TaperedCapsule { bottom_radius, top_radius, half_height } => .Some(trace_hull_impl(cw, .TaperedCapsule { bottom_radius, top_radius, half_height }, p0, q0, delta, qf, pw.bodies, true)),
                 .Compound { compound } => {
                     let ci = lookup_compound_idx(pw.compounds, compound)
                     if ci < pw.compounds.len() {
@@ -1457,7 +1461,7 @@ priv fn apply_world_bullet_ccd(mut pw: PhysicsWorld3D, mut cw: CollisionWorld3D)
                             let wr0 = q0.mul(pt.local_rot).normalize_or_identity()
                             let cand_opt: Option<TraceResult3D> = match pt.shape {
                                 .ConvexHull { hull: sub_hull } => trace_pw_hull_in_cw(mut pw, mut cw, sub_hull, wp0, wr0, delta, qf),
-                                _ => .Some(cw.trace_hull(pt.shape, wp0, wr0, delta, qf)),
+                                _ => .Some(trace_hull_impl(cw, pt.shape, wp0, wr0, delta, qf, pw.bodies, true)),
                             }
                             if cand_opt is .Some(cand) {
                                 if cand.hit && !cand.start_solid && (!best_tr.hit || cand.fraction < best_tr.fraction) {
@@ -1481,7 +1485,7 @@ priv fn apply_world_bullet_ccd(mut pw: PhysicsWorld3D, mut cw: CollisionWorld3D)
                         }
                     }
                     if mirror_hull is .Some(cw_h) {
-                        .Some(cw.trace_hull(.ConvexHull { hull: cw_h }, p0, q0, delta, qf))
+                        .Some(trace_hull_impl(cw, .ConvexHull { hull: cw_h }, p0, q0, delta, qf, pw.bodies, true))
                     } else {
                         trace_pw_hull_in_cw(mut pw, mut cw, hull, p0, q0, delta, qf)
                     }
@@ -1498,10 +1502,8 @@ priv fn apply_world_bullet_ccd(mut pw: PhysicsWorld3D, mut cw: CollisionWorld3D)
                     }
                     let vn = ba.vel.dot(tr.normal)
                     if vn < 0.0f32 && std.f32.is_finite(vn) {
-                        let sp = cw.surfaces.get(tr.surface)
-                        let ra = if std.f32.is_finite(ba.restitution) { std.f32.clamp(ba.restitution, 0.0f32, 1.0f32) } else { 0.0f32 }
-                        let rb = if std.f32.is_finite(sp.restitution) { std.f32.clamp(sp.restitution, 0.0f32, 1.0f32) } else { 0.0f32 }
-                        let e = if -vn > 0.5f32 { std.f32.max(ra, rb) } else { 0.0f32 }
+                        let (_, e_comb) = combine_body_world_props(ba, has_mirror, mirror_surface, tr.surface, cw.surfaces)
+                        let e = if -vn > 0.5f32 { e_comb } else { 0.0f32 }
                         let n_eff = apply_axis_lock_v3(tr.normal, ba.lock_lin_axes)
                         let n_eff_lsq = n_eff.dot(n_eff)
                         if n_eff_lsq > 1e-8f32 {

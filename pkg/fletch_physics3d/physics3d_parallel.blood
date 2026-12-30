@@ -735,10 +735,20 @@ priv fn prepare_island_jobs(mut w: PhysicsWorld3D, out_n: u64, dt: f32, iteratio
         if c.is_sensor || c.body_b.is_none() { continue }
         let ib = c.body_b.id.to_u64()
         let ia = c.body_a.id.to_u64()
-        let pick = if ib < b_len && w.bodies[ib].alive && body_is_dynamic(w.bodies[ib].kind) && !(w.enable_sleep && w.bodies[ib].is_sleeping) {
+        let b_dyn = ib < b_len && w.bodies[ib].alive && body_is_dynamic(w.bodies[ib].kind)
+        let a_dyn = !c.body_a.is_none() && ia < b_len && w.bodies[ia].alive && body_is_dynamic(w.bodies[ia].kind)
+        let pick = if b_dyn && !(w.enable_sleep && w.bodies[ib].is_sleeping) {
             ib
-        } else if !c.body_a.is_none() && ia < b_len && w.bodies[ia].alive && body_is_dynamic(w.bodies[ia].kind) && !(w.enable_sleep && w.bodies[ia].is_sleeping) {
+        } else if a_dyn && !(w.enable_sleep && w.bodies[ia].is_sleeping) {
             ia
+        } else if b_dyn && w.enable_sleep && w.bodies[ib].is_sleeping && !c.body_a.is_none() && ia < b_len && w.bodies[ia].alive && w.bodies[ia].kind == .Kinematic {
+            let ka = w.bodies[ia]
+            let km = ka.vel.length_sq() > 0.0f32 || ka.ang_vel.length_sq() > 0.0f32 || (ia < w.kin_moved.len() && w.kin_moved[ia] != 0u8) || c.penetration > 0.005f32
+            if km { wake_body_idx(mut w, ib); ib } else { b_len }
+        } else if a_dyn && w.enable_sleep && w.bodies[ia].is_sleeping && ib < b_len && w.bodies[ib].alive && w.bodies[ib].kind == .Kinematic {
+            let kb = w.bodies[ib]
+            let km = kb.vel.length_sq() > 0.0f32 || kb.ang_vel.length_sq() > 0.0f32 || (ib < w.kin_moved.len() && w.kin_moved[ib] != 0u8) || c.penetration > 0.005f32
+            if km { wake_body_idx(mut w, ia); ia } else { b_len }
         } else {
             b_len
         }
@@ -985,6 +995,7 @@ priv fn step_islands_broad_narrow_common(
     dt: f32,
     use_terrain: bool,
     terrain_opt: Option<view fletch_3d.TerrainField>,
+    terrain_restitution: f32,
 ) -> (u32, u64, u32, u32) {
     w.broken_joints.clear()
     if use_terrain { w.recycle_cache.invalidate() }
@@ -996,7 +1007,7 @@ priv fn step_islands_broad_narrow_common(
         let a = physics3d_integrate(mut w.bodies, w.gravity_v, dt)
         apply_bullet_ccd_bodies(mut w)
         match terrain_opt {
-            .Some(t) => { apply_terrain_bullet_ccd(mut w, t) }
+            .Some(t) => { apply_terrain_bullet_ccd(mut w, t, terrain_restitution) }
             .None => {}
         }
         a
@@ -1102,7 +1113,7 @@ pub fn PhysicsWorld3D.begin_island_step(mut w: PhysicsWorld3D, dt: f32, iteratio
         w.active_contacts = 0u64
         return IslandStep3D { active: 0u32, contact_count: 0u64, terrain_contact_count: 0u32, sensor_count: 0u32, job_count: 0u64, dt, iterations, early_exit: true, terrain_restitution: 0.15f32, terrain_friction: 0.65f32 }
     }
-    let (active, out_n, sensor_n, _terr_n) = step_islands_broad_narrow_common(mut w, dt, false, .None)
+    let (active, out_n, sensor_n, _terr_n) = step_islands_broad_narrow_common(mut w, dt, false, .None, 0.15f32)
     let job_n = prepare_island_jobs(mut w, out_n, dt, iterations, 0.15f32, 0.65f32)
     IslandStep3D { active, contact_count: out_n, terrain_contact_count: 0u32, sensor_count: sensor_n, job_count: job_n, dt, iterations, early_exit: false, terrain_restitution: 0.15f32, terrain_friction: 0.65f32 }
 }
@@ -1127,7 +1138,7 @@ pub fn PhysicsWorld3D.begin_island_step_with_terrain(
         w.active_contacts = 0u64
         return IslandStep3D { active: 0u32, contact_count: 0u64, terrain_contact_count: 0u32, sensor_count: 0u32, job_count: 0u64, dt, iterations, early_exit: true, terrain_restitution: t_rest, terrain_friction: t_fric }
     }
-    let (active, out_n, sensor_n, terr_n) = step_islands_broad_narrow_common(mut w, dt, true, .Some(terrain))
+    let (active, out_n, sensor_n, terr_n) = step_islands_broad_narrow_common(mut w, dt, true, .Some(terrain), t_rest)
     let job_n = prepare_island_jobs(mut w, out_n, dt, iterations, t_rest, t_fric)
     IslandStep3D { active, contact_count: out_n, terrain_contact_count: terr_n, sensor_count: sensor_n, job_count: job_n, dt, iterations, early_exit: false, terrain_restitution: t_rest, terrain_friction: t_fric }
 }
@@ -1152,7 +1163,10 @@ priv fn finish_island_step_common(
     if w.use_tgs_solver {
         apply_bullet_ccd_bodies(mut w)
         match terrain_opt {
-            .Some(t) => { apply_terrain_bullet_ccd(mut w, t) }
+            .Some(t) => {
+                let t_r_ccd = if std.f32.is_finite(st.terrain_restitution) { std.f32.clamp(st.terrain_restitution, 0.0f32, 1.0f32) } else { 0.15f32 }
+                apply_terrain_bullet_ccd(mut w, t, t_r_ccd)
+            }
             .None => {}
         }
     }
