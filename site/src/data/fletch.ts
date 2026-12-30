@@ -96,7 +96,6 @@ export interface ProductionShowcase {
 
 const fmtKb = (b: number) => `${Math.round(b / 1000)} KB`;
 const fmtBytes = (b: number) => `${b.toLocaleString('en-US')} B`;
-const nebulaPctVsBaseline = Math.abs(Math.round(((wasmSizes.nebula - 718244) / 718244) * 1000) / 10);
 
 const arenaBytes = (wasmSizes as { arena?: number }).arena ?? 0;
 const lanternBytes = (wasmSizes as { lantern?: number }).lantern ?? 0;
@@ -132,7 +131,6 @@ export const WASM_METRICS = {
   hostGzKb: fmtKb(hostGzBytes),
   hostTotalKb: fmtKb(webHostSizes.totalBytes),
   hostTotalGzKb: fmtKb(webHostSizes.totalGzBytes),
-  nebulaPctVsBaseline: `${nebulaPctVsBaseline}%`,
   clangMajor: wasmSizes.clangMajor,
   lldMajor: wasmSizes.lldMajor,
 } as const;
@@ -212,7 +210,7 @@ export const BENCH_TABS: BenchTab[] = [
     id: 'head-to-head',
     label: 'Head-to-Head',
     headlineStamp: '1.19×',
-    headlineCopy: 'of Jolt v5.7.0 (profilers/asserts OFF) on 3D raycasts and 1.42× of raw C on 50k quad batching (EPYC 9355P, commit c5193cae). Bars scale proportionally to 5.95× (worst ratio).',
+    headlineCopy: 'slower than Jolt v5.7.0 (profilers/asserts OFF) on 3D raycasts and 1.42× slower than raw C on 50k quad batching (EPYC 9355P, commit c5193cae). Bars scale proportionally to 5.95× (worst ratio).',
     leftHead: 'workload (epyc 9355p, median)',
     fletchHead: 'fletch',
     baselineHead: 'competitor',
@@ -254,7 +252,7 @@ export const BENCH_TABS: BenchTab[] = [
         sub: 'vs Box2D 3.2.0 (1758 vs 1655 hits)',
         fletchVal: '643.8 µs',
         baselineVal: '407.3 µs',
-        gain: '1.58× of Box2D',
+        gain: '1.58× slower',
         barPct: 26.6,
       },
       {
@@ -294,7 +292,7 @@ export const BENCH_TABS: BenchTab[] = [
         sub: '2.39× solve speedup · bit-exact',
         fletchVal: '0.218 ms',
         baselineVal: '0.111 ms',
-        gain: '1.96× of Jolt 4T',
+        gain: '1.96× slower (4T)',
         barPct: 33.0,
       },
       {
@@ -302,7 +300,7 @@ export const BENCH_TABS: BenchTab[] = [
         sub: '2.26× solve speedup · bit-exact',
         fletchVal: '0.959 ms',
         baselineVal: '0.623 ms',
-        gain: '1.54× of Jolt 4T',
+        gain: '1.54× slower (4T)',
         barPct: 25.9,
       },
       {
@@ -310,7 +308,7 @@ export const BENCH_TABS: BenchTab[] = [
         sub: '2.19× solve speedup · Jolt 10v/2p asleep 480/512',
         fletchVal: '1.148 ms',
         baselineVal: '0.343 ms',
-        gain: '3.34× of Jolt 4T',
+        gain: '3.34× slower (4T)',
         barPct: 56.1,
       },
       {
@@ -318,7 +316,7 @@ export const BENCH_TABS: BenchTab[] = [
         sub: 'vs Jolt 5.7.0 · exact parity',
         fletchVal: '394.1 µs',
         baselineVal: '331.2 µs',
-        gain: '1.19× of Jolt',
+        gain: '1.19× slower',
         barPct: 20.0,
       },
       {
@@ -326,7 +324,7 @@ export const BENCH_TABS: BenchTab[] = [
         sub: '1.21× Phys3D · exact parity',
         fletchVal: '478.5 µs',
         baselineVal: '331.2 µs',
-        gain: '1.44× of Jolt',
+        gain: '1.44× slower',
         barPct: 24.3,
       },
       {
@@ -334,7 +332,7 @@ export const BENCH_TABS: BenchTab[] = [
         sub: 'exact hit parity (723/886)',
         fletchVal: '332.7 µs',
         baselineVal: '151.9 µs',
-        gain: '2.19× of RL',
+        gain: '2.19× slower',
         barPct: 36.8,
       },
       {
@@ -342,7 +340,7 @@ export const BENCH_TABS: BenchTab[] = [
         sub: 'opaque clear + rect · exact sink',
         fletchVal: '0.054 ms',
         baselineVal: '0.039 ms',
-        gain: '1.40× of RL',
+        gain: '1.40× slower',
         barPct: 23.5,
       },
       {
@@ -350,7 +348,7 @@ export const BENCH_TABS: BenchTab[] = [
         sub: 'sinf/cosf · exact sink',
         fletchVal: '0.707 ms',
         baselineVal: '0.499 ms',
-        gain: '1.42× of C',
+        gain: '1.42× slower',
         barPct: 23.8,
       },
     ],
@@ -546,8 +544,8 @@ export const BENCH_TABS: BenchTab[] = [
   {
     id: 'wasm',
     label: 'Wasm32',
-    headlineStamp: WASM_METRICS.nebulaPctVsBaseline,
-    headlineCopy: `smaller Nebula Drift binary via lazy shader emission & ThinLTO — all five browser modules link with zero JS host imports (initial WebGPU JS host: ${WASM_METRICS.hostRawKb} raw / ${WASM_METRICS.hostGzKb} gz; lazy WebGL2 + demos: ${WASM_METRICS.hostTotalKb} total raw).`,
+    headlineStamp: '0 imports',
+    headlineCopy: `${WASM_METRICS.nebulaKb}–${WASM_METRICS.m15Kb} raw across 5 zero-import browser modules (initial WebGPU JS host: ${WASM_METRICS.hostRawKb} raw / ${WASM_METRICS.hostGzKb} gz; lazy WebGL2 + demos: ${WASM_METRICS.hostTotalKb} total raw).`,
     leftHead: 'artifact (--release --opt z, thinlto)',
     fletchHead: 'raw size',
     baselineHead: 'notes / share',
@@ -556,8 +554,8 @@ export const BENCH_TABS: BenchTab[] = [
         label: 'nebula_drift_web.wasm',
         sub: 'playable 3D canyon flyer · 0 imports',
         fletchVal: WASM_METRICS.nebulaKb,
-        baselineVal: '718 KB (early pre-split)',
-        gain: `−${WASM_METRICS.nebulaPctVsBaseline}`,
+        baselineVal: fmtBytes(wasmSizes.nebula),
+        gain: '0 imports',
         barPct: wasmBarPct(wasmSizes.nebula),
       },
       {
@@ -655,7 +653,7 @@ export const ABI_STRUCTS: AbiStruct[] = [
     id: 'shader3dscene',
     label: 'Shader3DSceneUniforms · 480 B',
     size: 480,
-    bindings: 'Custom Shader3D uniform block across Metal, Vulkan, D3D11, WebGPU, WebGL2',
+    bindings: 'Metal VS [[buffer(1)]] / FS [[buffer(0)]] · Vulkan set 0 binding 0 · D3D11 register(b0) · WebGPU @group(0) @binding(0) · WebGL2 u3d_* uniforms',
     ruler: ['0x000', '0x040', '0x080', '0x0C0', '0x120', '0x1E0'],
     fields: [
       { name: 'vp', type: 'mat4x4<f32>', offset: '0x000', bytes: 64, tone: 'mat', note: 'view-projection matrix' },
@@ -810,7 +808,7 @@ export const PROVED_KERNELS: ProvedKernel[] = [
 
 export const PROOF_SAMPLE = {
   fn: 'fletch_physics3d.physics3d_sap_pairs',
-  file: 'pkg/fletch_physics3d/physics3d.blood:1440',
+  file: 'pkg/fletch_physics3d/physics3d.blood:1465',
   output: `$ blood profile fletch_physics3d.physics3d_sap_pairs --prove
 43 proved, 0 checked (100.0% loop-proved)
 
@@ -975,7 +973,7 @@ export const PRODUCTION_SHOWCASE: ProductionShowcase = {
     { label: 'WebGPU / WebGL2 (M1)', value: '60.09 / 60.02 fps' },
     { label: 'Native Metal (M1)', value: '68.8 fps' },
     { label: 'Wasm32 (0 imports)', value: '3.53 MB raw' },
-    { label: 'JS Bundle / Heap', value: '−92.7% · 3.84 MB' },
+    { label: 'Shared JS Host', value: `${WASM_METRICS.hostGzKb} gz` },
   ],
 };
 

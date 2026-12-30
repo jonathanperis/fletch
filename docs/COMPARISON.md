@@ -6,7 +6,7 @@ An objective engineering comparison of Fletch (`v0.1.0-beta.18`) against establi
 
 - **Pure-core isolation (`caps: []`, zero FFI):** Unlike C/C++ engines where game code links directly against platform libraries, Fletch keeps rendering graphs, physics, terrain, navigation, typography, UI, and audio codecs strictly pure. Headless golden-frame CI and deterministic replays require no display server or GPU.
 - **Static bounds-check elimination:** `92` hot-loop kernels compile with zero residual bounds checks verified via `blood profile <fn> --prove` (`[1-9][0-9]* proved`, `0 checked`) on every Linux CI run.
-- **Zero-import Wasm32:** Freestanding browser builds instantiate with `{}` (zero JS host imports), smaller than typical Emscripten/C#/Godot/Unity web exports — while lean JS-only WebGL libraries (Three.js) or minimal Rust Wasm starters avoid an engine physics/codec bundle. Fletch reports its lean floor (`nebula_drift_web.wasm`: `310 KB` raw / `121 KB` gz) and flagship PBR/physics bundles (`0.82–1.65 MB` raw) alongside the modular JS host payload (`bridge.mjs` + `wgsl.mjs` + `audio_worklet.js`).
+- **Zero-import Wasm32:** Freestanding browser builds instantiate with `{}` (zero JS host imports), smaller than typical Emscripten/C#/Godot/Unity web exports — while lean JS-only WebGL libraries (Three.js) or minimal Rust Wasm starters avoid an engine physics/codec bundle. Fletch reports its lean floor (`nebula_drift_web.wasm`: `316 KB` raw / `122 KB` gz, `1 KB = 1,000 B`) and flagship PBR/physics bundles (`0.85–1.67 MB` raw) alongside the modular JS host payload (`bridge.mjs` + `wgsl.mjs` + `audio_worklet.js`).
 - **Built-in pure-Blood typography, vector paths & codecs:** TrueType/TTC/CFF1/SDF/OpenType (`GSUB`/`GPOS`/bidi), analytic AA `Path2D`, KTX2 (BC3/BC7/ASTC), and 5 audio codecs (WAV, FLAC, QOA, streaming Ogg Vorbis I, MP3) ship with zero external C dependencies.
 - **Single-source WGSL shaders:** One WGSL shader targets CPU, Metal, Vulkan, D3D11, WebGPU, and WebGL2 without external offline shader compilation pipelines.
 - **Production proof point:** [Super Mango Whimsy](https://jonathanperis.dev/super-mango-whimsy/) (7-world, 35-stage 3D platformer + live editor) runs pure Blood on Fletch at `60 fps` WebGPU/WebGL2 and `68.8 fps` native M1 Metal (`3.53 MB` raw zero-import Wasm32).
@@ -17,7 +17,7 @@ An objective engineering comparison of Fletch (`v0.1.0-beta.18`) against establi
 |---|---|---|---|---|---|---|
 | Core safety & purity | Pure `caps: []`, checked + `--prove` | C, manual safety | C, manual safety | LuaJIT (GC) | C++/GDScript | Rust, zero GC |
 | Wasm32 model | `0` imports, WebGPU→WebGL2→Canvas2D | Emscripten glue | Emscripten glue | `love.js` | Large WASM + COOP/COEP | `wasm-bindgen` |
-| 2D sprite throughput | Metal BunnyMark: 250k / 9.93 ms *(cross-API ref vs GL)*; CPU batcher `1.42×` raw C | Transfer buffers + SSBO | Thread-local `rlgl` | Retained `SpriteBatch` + arrays | Node overhead | GPU-instanced |
+| 2D sprite throughput | Metal BunnyMark: 250k / 9.93 ms; CPU batcher `1.42×` slower than raw C | Transfer buffers + SSBO | Thread-local `rlgl` | Retained `SpriteBatch` + arrays | Node overhead | GPU-instanced |
 | Batched 2D custom shaders | Instanced `ShaderQuad2D` + 1-draw SDF text | Full custom pipelines | `BeginShaderMode` on batches | Custom vertex+pixel shaders | `ShaderMaterial` per item | `Material2d` WGSL |
 | Blend modes & stencil | 6 blends (`Screen`/`Subtract`) + 2D stencil + `sample_screen` | Full | Extended blends + stencil | Full blends + stencil + MRT | Full + stencil + screen texture | Full `wgpu` |
 | User compute / SSBO / MRT | Not supported (explicit non-goal) | Native | None | Native | Native | Native |
@@ -42,7 +42,7 @@ An objective engineering comparison of Fletch (`v0.1.0-beta.18`) against establi
 | Sleeping worlds | **`86.2 ns` (2D) / `106.4 ns` (3D)** `O(1)` all-asleep early-exit | `460.6 ns` (2D) | `321.3 ns` (3D) | Island sleeping |
 | 3D raycast (2,000 rays) | `394.1 µs` (`Phys3D`) / `478.5 µs` (`Coll3D`, `3D-4b`) | — | **`331.2 µs`** (`1.19×` / `1.44×` faster) | SIMD `Qbvh` |
 | 2D raycast (2,000 rays) | `1,533.9 µs` (`Phys2D`, `2D-4a`) / `643.8 µs` (`Coll2D`, `2D-4b`) | **`407.3 µs`** (`3.77×` / `1.58×` faster) | — | SIMD `Qbvh` |
-| 2D CPU primitives | `RL-1` `332.7 µs` (`2.19×` RL 6.2) · `RL-3` `0.707 ms` (`1.42×` raw C) | — | — | — |
+| 2D CPU primitives | `RL-1` `332.7 µs` (`2.19×` slower than RL 6.2) · `RL-3` `0.707 ms` (`1.42×` slower than raw C) | — | — | — |
 | Multi-threading | Pure 3-phase islands (`2.19–2.39×` solve at `4T`, bit-exact) | Built-in task scheduler | Built-in job system (`LargeIslandSplitter`) | `rayon` parallel pipeline |
 | Determinism & rollback | `"FPS2"` / `"FPS3"` snapshots + `"FRPL"` replays | Deterministic single-thread | Cross-platform deterministic + `StateRecorder` | `enhanced-determinism` + `serde` |
 | Memory & bounds guarantees | Checked Blood + `0 checked` `--prove` kernels | C (manual) | C++ (manual) | Rust |
@@ -51,7 +51,7 @@ An objective engineering comparison of Fletch (`v0.1.0-beta.18`) against establi
 
 Where mature C/C++ engines and libraries remain ahead:
 
-1. **Active rigid-body solver speed:** Box2D `v3.2.0` is `2.72–5.95×` faster on active 2D piles/stacks; Jolt `v5.7.0` (profilers/asserts OFF) is `2.42–2.82×` faster single-threaded on active 3D piles and ragdolls (with `IslandJob3D` `4T` achieving `2.19–2.39×` parallel solve speedup at bit-exact checksum parity, `1.54–3.34×` of Jolt `4T`).
+1. **Active rigid-body solver speed:** Box2D `v3.2.0` is `2.72–5.95×` faster on active 2D piles/stacks; Jolt `v5.7.0` (profilers/asserts OFF) is `2.42–2.82×` faster single-threaded on active 3D piles and ragdolls (with `IslandJob3D` `4T` achieving `2.19–2.39×` parallel solve speedup at bit-exact checksum parity, `1.54–3.34×` slower than Jolt `4T`).
 2. **CPU image/batch raw loops:** Raw Clang C outperforms checked Blood loops on collision helpers (`RL-1`: `2.19×`), opaque CPU fills (`RL-2a`: `1.40×`), and `Vertex2D` quad staging (`RL-3`: `1.42×`).
 3. **Platform breadth & tooling:** No visual editor, no multi-window or HDR swapchain support, single-threaded default physics stepping, and Tier-2 Experimental status on iOS/Android (Blood `0.0.22` supports `Ffi.{common,macos,linux,windows}` and `@target` Linux/macOS/Windows/Wasm; no direct `ios:`/`android:` manifest `Link` blocks or mobile runtime CI yet).
 4. **User compute & advanced GPU features:** No user compute shader pipeline, SSBOs, indirect draws, or general MRT render graphs — intentional scope limits to protect maintainability.
