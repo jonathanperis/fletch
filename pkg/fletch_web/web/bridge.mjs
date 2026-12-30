@@ -206,7 +206,7 @@ export function createAudioStreamer(getAudioCtx, renderInterleavedFn, fallbackFn
       node.port.postMessage({ type: "push", left, right }, [left.buffer, right.buffer]);
       return true;
     } catch {
-      // Clear worklet needPending latch immediately via stop+fallback so audio never stalls silent (B01).
+      // Reset worklet latch via stop+fallback.
       const r = activeRate;
       stop(false);
       triggerFallback(r);
@@ -737,8 +737,8 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
   let disposed = false;
   device.lost?.then?.((info) => {
     lost = true;
-    if (!disposed && typeof opts?.onDeviceLost === "function") opts.onDeviceLost(info);
-  });
+    if (!disposed && typeof opts?.onDeviceLost === "function") Promise.resolve(opts.onDeviceLost(info)).catch(() => {});
+  }, () => {});
   device.addEventListener?.("uncapturederror", (ev) => {
     if (!disposed && typeof opts?.onUncapturedError === "function") opts.onUncapturedError(ev);
   });
@@ -1265,7 +1265,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
     }
   };
 
-  // Upload or evict retained static GPU meshes exported by `FrameControl.export_gpu_meshes`.
+  // Sync retained GPU meshes.
   const syncMeshes = (descs, vertsBytes, indicesBytes) => {
     if (lost || disposed) return;
     syncSeen.clear(); const alive = syncSeen;
@@ -2137,7 +2137,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
         }
       };
 
-      // 2. Offscreen GPU RenderTexture2D passes ordered by `passOrder` + topological depth/color-copy order so producers populate texMap/depthMap before consumers.
+      // 2. Offscreen GPU RT passes in topological order.
       const byPass = [...rtds].sort((a, b) => (a.passOrder || 0x7FFFFFFF) - (b.passOrder || 0x7FFFFFFF));
       rtBySlot.clear(); for (const rt of byPass) rtBySlot.set(rt.passSlot, rt);
       orderedRts.length = 0; rtVisited.clear(); rtVisiting.clear();
@@ -2239,7 +2239,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
         if (rt.texSlot !== 0) texMap.set(rt.texSlot, entry.ent);
       }
 
-      // 3. Main canvas pass (clear + bg 2D/PostFX -> depth-attached 3D + skybox -> overlay 2D/PostFX HUD).
+      // 3. Main pass (2D bg -> 3D/sky -> 2D overlay).
       const mainPipes = getPipesForFormat(format, "depth24plus");
       const targetTex = ctx.getCurrentTexture();
       const targetView = targetTex.createView();
@@ -2326,9 +2326,9 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
     }
   };
   const resize = (newW, newH, dpr = 1) => {
-    const scale = (typeof dpr === "number" && Number.isFinite(dpr) && dpr > 0) ? dpr : 1;
-    const pw = Math.max(1, Math.min(8192, Math.round(newW * scale)));
-    const ph = Math.max(1, Math.min(8192, Math.round(newH * scale)));
+    const scale = (Number.isFinite(dpr) && dpr > 0) ? dpr : 1;
+    const pw = Math.max(1, Math.min(8192, Math.round((Number.isFinite(newW) ? newW : curW) * scale)));
+    const ph = Math.max(1, Math.min(8192, Math.round((Number.isFinite(newH) ? newH : curH) * scale)));
     if (lost || disposed) return { width: curW, height: curH };
     if (pw === curW && ph === curH && canvas.width === pw && canvas.height === ph) return { width: curW, height: curH };
     curW = pw;
@@ -2588,7 +2588,7 @@ export function attachWebInputListeners(canvas, state = null, options = {}) {
       }
       inp.pressed.clear();
       inp.repeat.clear();
-      // By default (touchEmulatesMouse=true) active touches OR MouseButton.Left (bit 0) for single-pointer UI.
+      // Active touches OR MouseButton.Left when touchEmulatesMouse.
       u32[9] = ((inp.mouseButtons & 31) | (touchEmulatesMouse && inp.touches.size > 0 ? 1 : 0)) >>> 0;
       f32[10] = Number.isFinite(inp.mouseX) ? inp.mouseX : 0;
       f32[11] = Number.isFinite(inp.mouseY) ? inp.mouseY : 0;
@@ -2944,56 +2944,59 @@ export async function createM15WebRenderer({
   let active = null;
   activeCanvas.width = curW;
   activeCanvas.height = curH;
-  let glMod = null;
-  const tryCreateGl = (c) => {
-    try { return glMod.createM15WebGl2Backend(c, curW, curH, glOpts, GL2_SHARED); } catch { return null; }
-  };
+  let glMod = null, initDone = false, earlyLost = null;
+  const safeCall = (fn, arg) => { if (typeof fn === "function") try { fn(arg); } catch {} };
+  const tryCreateGl = (c) => { try { return glMod.createM15WebGl2Backend(c, curW, curH, glOpts, GL2_SHARED); } catch { return null; } };
   const handleContextRestored = (ev) => {
-    if (!disposed && active && active.name === "webgl2" && glMod) {
+    let ok = true;
+    if (!disposed && active?.name === "webgl2" && glMod) {
       try { active.dispose(); } catch {}
       const rebuilt = tryCreateGl(activeCanvas);
       if (rebuilt) active = rebuilt;
-      else if (typeof onDeviceLost === "function") onDeviceLost({ reason: "webglcontextrestored-failed", message: "failed to recreate WebGL2 backend" });
+      else { ok = false; safeCall(onDeviceLost, { reason: "webglcontextrestored-failed", message: "WebGL2 recreate failed" }); }
     }
-    if (!disposed && typeof onContextRestored === "function") onContextRestored(ev);
+    if (!disposed && ok) safeCall(onContextRestored, ev);
   };
   const glOpts = { onContextLost, onContextRestored: handleContextRestored, onDeviceLost };
   const handleGpuLost = async (info) => {
-    if (!disposed && preferredBackend === "auto" && fallbackOnLost && active && active.name === "webgpu") {
+    if (!initDone) { earlyLost = info || { reason: "lost", message: "" }; return; }
+    if (!disposed && preferredBackend === "auto" && fallbackOnLost && active?.name === "webgpu") {
       const prevCanvas = activeCanvas;
       try { active.dispose(); } catch {}
       try { glMod = await loadWebGl2(); } catch { glMod = null; }
       if (!disposed && glMod) {
         let glBackend = tryCreateGl(activeCanvas);
-        if (!glBackend && activeCanvas.parentNode && typeof document !== "undefined" && typeof document.createElement === "function") {
-          const nextCanvas = document.createElement("canvas");
-          nextCanvas.id = activeCanvas.id;
-          nextCanvas.className = activeCanvas.className;
-          nextCanvas.style.cssText = activeCanvas.style.cssText;
-          nextCanvas.width = curW;
-          nextCanvas.height = curH;
-          nextCanvas.tabIndex = activeCanvas.tabIndex;
-          if (activeCanvas.ariaLabel) nextCanvas.ariaLabel = activeCanvas.ariaLabel;
-          glBackend = tryCreateGl(nextCanvas);
+        if (!glBackend && activeCanvas.parentNode && typeof document?.createElement === "function") {
+          const nc = document.createElement("canvas");
+          nc.id = activeCanvas.id; nc.className = activeCanvas.className; nc.style.cssText = activeCanvas.style.cssText;
+          nc.width = curW; nc.height = curH; nc.tabIndex = activeCanvas.tabIndex;
+          if (activeCanvas.ariaLabel) nc.ariaLabel = activeCanvas.ariaLabel;
+          glBackend = tryCreateGl(nc);
           if (glBackend) {
-            activeCanvas.parentNode.replaceChild(nextCanvas, activeCanvas);
-            activeCanvas = nextCanvas;
+            try { activeCanvas.parentNode.replaceChild(nc, activeCanvas); activeCanvas = nc; }
+            catch { try { glBackend.dispose(); } catch {} glBackend = null; }
           }
         }
         if (glBackend) {
           active = glBackend;
-          if (typeof onFallback === "function") {
-            onFallback({ backend: "webgl2", canvas: activeCanvas, previousCanvas: prevCanvas, info });
-          }
+          safeCall(onFallback, { backend: "webgl2", canvas: activeCanvas, previousCanvas: prevCanvas, info });
         }
       }
     }
-    if (!disposed && typeof onDeviceLost === "function") onDeviceLost(info);
+    if (!disposed) safeCall(onDeviceLost, info);
   };
   if (preferredBackend === "auto" || preferredBackend === "webgpu") {
     active = await createM15WebGpuBackend(activeCanvas, curW, curH, { allowSoftwareAdapter, onDeviceLost: handleGpuLost, onUncapturedError });
+    initDone = true;
+    if (active && (earlyLost || active.isLost?.())) {
+      const info = earlyLost || { reason: "lost", message: "WebGPU device lost during init" };
+      earlyLost = null;
+      await handleGpuLost(info);
+      if (active?.name === "webgpu" && active.isLost?.() && preferredBackend === "webgpu") throw new Error("WebGPU device lost during init");
+    }
     if (!active && preferredBackend === "webgpu") throw new Error("WebGPU requested but unavailable for M15");
   }
+  initDone = true;
   if (!active && (preferredBackend === "auto" || preferredBackend === "webgl2")) {
     glMod = await loadWebGl2();
     active = glMod.createM15WebGl2Backend(activeCanvas, curW, curH, glOpts, GL2_SHARED);

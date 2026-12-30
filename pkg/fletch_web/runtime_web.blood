@@ -1354,6 +1354,13 @@ priv fn WebGpuRecorder.touch_active_rt_if_resumed(mut r: WebGpuRecorder) {
     }
 }
 
+priv fn WebGpuRecorder.resolve_active_rt_for_write(mut r: WebGpuRecorder) -> u32 {
+    if r.active_rt_id() > 0u32 {
+        r.touch_active_rt_if_resumed()
+    }
+    r.active_rt_id()
+}
+
 priv fn find_sorted_u32(xs: [u32], len: u64, target: u32) -> u32 {
     let lo: u64 = 0u64
     let hi: u64 = len
@@ -2290,6 +2297,8 @@ pub fn WebGpuRecorder.retire_rt_slot(mut r: WebGpuRecorder, rt_slot: u32) {
     r.rt_reentry_descs = keep_re
     if rt_slot >= 1u32 && rt_slot <= 16u32 {
         r.rt_latest_pass_slot[rt_slot.to_u64()] = 0u32
+        r.post_depth_copy_mask = r.post_depth_copy_mask & (0xFFFFFFFFu32 ^ (1u32 << rt_slot))
+        r.post_depth_copy_seq[rt_slot.to_u64()] = 0u32
     }
     for ps in phys_pass_slots {
         r.retired_pass_slots.push(ps)
@@ -2389,8 +2398,7 @@ priv fn WebGpuRecorder.clear_stencil_impl(mut r: WebGpuRecorder, val: u8, use_gp
         return
     }
     if use_gpu_flush || r.gpu_rt_mode {
-        let target_rt = if r.gpu_rt_mode { r.active_rt_id() } else { 0u32 }
-        if target_rt > 0u32 { r.touch_active_rt_if_resumed() }
+        let target_rt = if r.gpu_rt_mode { r.resolve_active_rt_for_write() } else { 0u32 }
         let overlay_bit: u32 = if r.rt_has_3d_drawn(target_rt) { 1u32 } else { 0u32 }
         let (sc_x, sc_y, sc_w, sc_h) = match r.scissor {
             .Some(sc) => (sc.x, sc.y, sc.w, sc.h),
@@ -3846,8 +3854,7 @@ pub fn WebShader2DState.push_draw_from(
     let dh = std.num.clamp(r.active_height(), 1u32, 4096u32)
     let .Some((fbytes, pbytes)) = sm.pack_uniforms(id, dw, dh, time, 1.0f32, math.Vec2.new(0.5f32, 0.5f32), seed) else { return }
     if pbytes.len() > 256u64 { return }
-    let active_rt = r.active_rt_id()
-    if active_rt > 0u32 { r.touch_active_rt_if_resumed() }
+    let active_rt = r.resolve_active_rt_for_write()
     let overlay_bit: u32 = if r.rt_has_3d_drawn(active_rt) { 1u32 } else { 0u32 }
     let flags = r.pack_d2_flags(overlay_bit, 0u32, active_rt)
     let (sc_x, sc_y, sc_w, sc_h) = match r.scissor {
@@ -3947,8 +3954,7 @@ pub fn WebShader2DState.push_quads_draw_from(
     let dh = std.num.clamp(r.active_height(), 1u32, 4096u32)
     let .Some((fbytes, pbytes)) = sm.pack_uniforms(id, dw, dh, time, 1.0f32, math.Vec2.new(0.5f32, 0.5f32), seed) else { return }
     if pbytes.len() > 256u64 { return }
-    let active_rt = r.active_rt_id()
-    if active_rt > 0u32 { r.touch_active_rt_if_resumed() }
+    let active_rt = r.resolve_active_rt_for_write()
     let overlay_bit: u32 = if r.rt_has_3d_drawn(active_rt) { 1u32 } else { 0u32 }
     let flags = r.pack_d2_flags(overlay_bit, 0u32, active_rt)
     let (sc_x, sc_y, sc_w, sc_h) = match r.scissor {
@@ -4147,8 +4153,7 @@ pub fn WebGpuRecorder.flush_2d(mut r: WebGpuRecorder) {
             return
         }
     }
-    let target_rt = if r.gpu_rt_mode { r.active_rt_id() } else { 0u32 }
-    if target_rt > 0u32 { r.touch_active_rt_if_resumed() }
+    let target_rt = if r.gpu_rt_mode { r.resolve_active_rt_for_write() } else { 0u32 }
     let v_base = r.v2.len().to_u32()
     let i_base = r.i2.len().to_u32()
     for i in 0..r.batch.vertices.len() {
@@ -4269,7 +4274,7 @@ pub fn WebGpuRecorder.flush_3d_c3d(mut r: WebGpuRecorder, c3d_idx1: u32) {
             return
         }
     }
-    let target_rt = if r.gpu_rt_mode { r.active_rt_id() } else { 0u32 }
+    let target_rt = if r.gpu_rt_mode { r.resolve_active_rt_for_write() } else { 0u32 }
     r.mark_3d_drawn(target_rt)
     let ah = r.active_height()
     let aw = r.active_width()
@@ -4352,8 +4357,7 @@ pub fn WebGpuRecorder.load_wgsl_lazy(mut r: WebGpuRecorder, id: str, source: str
 
 priv fn WebGpuRecorder.flush_2d_gpu(mut r: WebGpuRecorder) {
     if r.batch.is_empty() { return }
-    let target_rt = r.active_rt_id()
-    if target_rt > 0u32 { r.touch_active_rt_if_resumed() }
+    let target_rt = r.resolve_active_rt_for_write()
     let v_base = r.v2.len().to_u32()
     let i_base = r.i2.len().to_u32()
     for i in 0..r.batch.vertices.len() {
@@ -4445,7 +4449,7 @@ priv fn WebGpuRecorder.flush_3d_gpu_c3d(mut r: WebGpuRecorder, c3d_idx1: u32) {
             return
         }
     }
-    let target_rt = r.active_rt_id()
+    let target_rt = r.resolve_active_rt_for_write()
     r.mark_3d_drawn(target_rt)
     let ah = r.active_height()
     let aw = r.active_width()
@@ -4527,6 +4531,13 @@ priv fn WebGpuRecorder.clear_gpu(mut r: WebGpuRecorder, c: fletch_core.Rgba) {
         if rt_slot > 0u32 {
             r.touch_active_rt_if_resumed()
             let act_pass = r.active_rt_id()
+            let cleared_copy_src = r.rt_pass_copy_depth_src(act_pass)
+            if cleared_copy_src != 0u32 {
+                let csrc_phys = r.rt_desc_phys_slot(cleared_copy_src)
+                if csrc_phys < 17u32 {
+                    r.post_depth_copy_seq[csrc_phys.to_u64()] = 0u32
+                }
+            }
             for i in 0..r.rt_descs.len() {
                 if r.rt_descs[i].rt_slot == act_pass {
                     r.rt_descs[i].clear_rgba = pack_web_rgba(c)
@@ -4894,7 +4905,7 @@ priv fn WebGpuRecorder.draw_mesh_instanced_gpu_c3d(mut r: WebGpuRecorder, mesh: 
         return
     }
     let .Some(cam) = r.batch3d.camera else { return }
-    let target_rt = r.active_rt_id()
+    let target_rt = r.resolve_active_rt_for_write()
     r.mark_3d_drawn(target_rt)
     let ah = r.active_height()
     let aw = r.active_width()
@@ -4938,8 +4949,7 @@ pub fn WebGpuRecorder.push_postfx_cmd(
         let src_tex_slot = r.map_tex_slot(color_tex)
         let depth_slot = r.map_tex_slot(depth_tex)
         let safe_depth_slot = if depth_slot <= 0xFFFFu32 { depth_slot } else { 0u32 }
-        let active_rt = r.active_rt_id()
-        if active_rt > 0u32 { r.touch_active_rt_if_resumed() }
+        let active_rt = r.resolve_active_rt_for_write()
         let overlay_bit: u32 = if r.rt_has_3d_drawn(active_rt) { 1u32 } else { 0u32 }
         let flags = r.pack_d2_flags(overlay_bit, 0u32, active_rt)
         let target_rt = (active_rt & 0xFFu32) | (safe_depth_slot << 16u32)
@@ -4997,8 +5007,7 @@ pub fn WebGpuRecorder.push_postfx_cmd_gpu(
     let src_tex_slot = r.map_tex_slot(color_tex)
     let depth_slot = r.map_tex_slot(depth_tex)
     let safe_depth_slot = if depth_slot <= 0xFFFFu32 { depth_slot } else { 0u32 }
-    let active_rt = r.active_rt_id()
-    if active_rt > 0u32 { r.touch_active_rt_if_resumed() }
+    let active_rt = r.resolve_active_rt_for_write()
     let overlay_bit: u32 = if r.rt_has_3d_drawn(active_rt) { 1u32 } else { 0u32 }
     let flags = r.pack_d2_flags(overlay_bit, 0u32, active_rt)
     let target_rt = (active_rt & 0xFFu32) | (safe_depth_slot << 16u32)
@@ -5099,8 +5108,7 @@ pub fn WebGpuRecorder.draw_shader_texture_depth_impl(
         mut fb,
     )
     let slot = r.stage_texture(fb.to_image())
-    let target_rt = if r.gpu_rt_mode { r.active_rt_id() } else { 0u32 }
-    if target_rt > 0u32 { r.touch_active_rt_if_resumed() }
+    let target_rt = if r.gpu_rt_mode { r.resolve_active_rt_for_write() } else { 0u32 }
     let v_base = r.v2.len().to_u32()
     let i_base = r.i2.len().to_u32()
     let white = pack_web_rgba(fletch_core.WHITE)
@@ -5186,8 +5194,7 @@ pub fn WebGpuRecorder.draw_shader_quads_impl(
     r.v2.push(WebVertex2D { px: 0.0f32, py: fh, u: 0.0f32, v: 1.0f32, rgba: white })
     r.i2.push(v_base); r.i2.push(v_base + 1u32); r.i2.push(v_base + 2u32)
     r.i2.push(v_base); r.i2.push(v_base + 2u32); r.i2.push(v_base + 3u32)
-    let active_rt = if r.gpu_rt_mode { r.active_rt_id() } else { 0u32 }
-    if active_rt > 0u32 { r.touch_active_rt_if_resumed() }
+    let active_rt = if r.gpu_rt_mode { r.resolve_active_rt_for_write() } else { 0u32 }
     let overlay_bit: u32 = if r.rt_has_3d_drawn(active_rt) { 1u32 } else { 0u32 }
     let bcode = web_blend_code(r.blend_mode)
     let blend_bits = ((bcode & 3u32) << 3u32) | (if (bcode & 4u32) != 0u32 { 64u32 } else { 0u32 })
@@ -5224,8 +5231,7 @@ pub fn WebGpuRecorder.draw_shader_quad_impl(
     if !ok { return }
     let img = image.Image { w: sw, h: sh, pixels: rgba }
     let slot = r.stage_texture(img)
-    let target_rt = if r.gpu_rt_mode { r.active_rt_id() } else { 0u32 }
-    if target_rt > 0u32 { r.touch_active_rt_if_resumed() }
+    let target_rt = if r.gpu_rt_mode { r.resolve_active_rt_for_write() } else { 0u32 }
     let v_base = r.v2.len().to_u32()
     let i_base = r.i2.len().to_u32()
     let white = pack_web_rgba(fletch_core.WHITE)
@@ -5710,7 +5716,7 @@ pub fn WebGpuRecorder.emit_retained_mesh_draw_c3d(
         return
     }
     let .Some(cam) = r.batch3d.camera else { return }
-    let target_rt = r.active_rt_id()
+    let target_rt = r.resolve_active_rt_for_write()
     r.mark_3d_drawn(target_rt)
     let ah = r.active_height()
     let aw = r.active_width()
@@ -5792,7 +5798,7 @@ priv fn WebGpuRecorder.draw_mesh_slot_legacy_gpu_c3d(
         return
     }
     let .Some(cam) = r.batch3d.camera else { return }
-    let target_rt = r.active_rt_id()
+    let target_rt = r.resolve_active_rt_for_write()
     r.mark_3d_drawn(target_rt)
     let ah = r.active_height()
     let aw = r.active_width()
@@ -5898,7 +5904,7 @@ priv fn WebGpuRecorder.draw_mesh_slot_legacy_gpu_skinned_c3d(
         return
     }
     let .Some(cam) = r.batch3d.camera else { return }
-    let target_rt = r.active_rt_id()
+    let target_rt = r.resolve_active_rt_for_write()
     r.mark_3d_drawn(target_rt)
     let ah = r.active_height()
     let aw = r.active_width()
@@ -6723,8 +6729,8 @@ priv fn WebGpuRecorder.unload_texture_after_flush(mut r: WebGpuRecorder, id: fle
 }
 
 priv fn WebGpuRecorder.clear_gpu_with_shaders(mut r: WebGpuRecorder, mut s2d: WebShader2DState, mut s3d: WebShader3DState, c: fletch_core.Rgba) {
-    let clear_rt = r.active_rt_id()
     r.clear_gpu(c)
+    let clear_rt = r.active_rt_id()
     s2d.clear_rt_draws(clear_rt)
     r.sync_draw_seq_after_clear_with_c2d(mut s2d)
     compact_c3d_draws_after_clear(mut r, mut s3d)
@@ -6824,7 +6830,7 @@ priv fn WebGpuRecorder.draw_skybox_gpu_pass(mut r: WebGpuRecorder, cam: fletch_3
     let fw = r.active_width()
     let fh = r.active_height()
     if fw == 0u32 || fh == 0u32 { return }
-    let rt_id = r.active_rt_id()
+    let rt_id = r.resolve_active_rt_for_write()
     if rt_id > 0u32 { r.mark_rt_pass_touched(rt_id) }
     r.sky_draw_skybox = sky
     r.sky_target_rt = rt_id

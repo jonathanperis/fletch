@@ -103,4 +103,4 @@ If you are migrating from the pre-split monolithic `pkg/fletch` release, move sy
 | `terrain.collide_capsule(...)` / `terrain.collide_sphere(...)` | `fletch_physics3d.terrain_collide_capsule(...)` / `fletch_physics3d.terrain_collide_sphere(...)` |
 | `em3d.update_in_world(...)` / `em2d.update_in_world(...)` | `fletch_physics3d.update_particles_3d_in_world(...)` / `fletch.update_particles_2d_in_world(...)` |
 | `NavMesh3D.from_collision_terrain(...)` | `fletch_physics3d.navmesh3d_from_collision_terrain(...)` |
-| `PhysicsWorld3D.step_parallel(...)` | `begin_island_step` → `island_jobs[i].solve()` → `finish_island_step` |
+| `PhysicsWorld3D.step_parallel(...)` | `begin_island_step` → `pw.island_jobs[i].solve()` → `finish_island_step` |

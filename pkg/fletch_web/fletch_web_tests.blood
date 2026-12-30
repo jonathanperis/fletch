@@ -3351,6 +3351,41 @@ test "WebGpuRecorder emits ordered re-entry passes for DualKawaseBloomChain and 
         bloom2.unload()
         let _ = fletch_2d.unload_render_texture(depth_copy_rt)
         let _ = fletch_2d.unload_render_texture(scene_rt)
+
+        // Nested begin_texture_mode(A) -> draw 2D+3D -> begin_texture_mode(B) -> draw -> end -> draw 2D+3D on resumed A
+        // must route resumed 2D and 3D draws to A's newly opened re-entry pass ordered strictly after B.
+        FrameControl.reset_frame()
+        let rt_na = fletch_2d.load_render_texture(64u32, 64u32)
+        let rt_nb = fletch_2d.load_render_texture(64u32, 64u32)
+        fletch_2d.begin_texture_mode(rt_na)
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_2d.draw_rectangle(0, 0, 8, 8, fletch_core.RED)
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.draw_cube(math.Vec3.ZERO, 1.0f32, 1.0f32, 1.0f32, fletch_core.RED)
+        fletch_3d.end_mode_3d()
+        fletch_2d.begin_texture_mode(rt_nb)
+        fletch_2d.clear_background(fletch_core.GREEN)
+        fletch_2d.draw_rectangle(0, 0, 8, 8, fletch_core.GREEN)
+        fletch_2d.end_texture_mode()
+        fletch_2d.draw_rectangle(8, 8, 8, 8, fletch_core.BLUE)
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.draw_cube(math.Vec3.new(1.0f32, 0.0f32, 0.0f32), 0.5f32, 0.5f32, 0.5f32, fletch_core.BLUE)
+        fletch_3d.end_mode_3d()
+        fletch_2d.end_texture_mode()
+        assert FrameControl.export_frame(mut v3b, mut i3b, mut d3b, mut u3b, mut v2, mut i2, mut d2, mut td, mut tp, mut hdr) == 1u32
+        assert FrameControl.export_m15_ext(mut sd3, mut d3e, mut ins, mut d2e, mut rtd, mut pfx, mut env, mut sky, mut ehdr) == 1u32
+        assert ehdr.rt_count == 3u32
+        let na_phys = rtd[0u64].rt_slot & 0xFFu32
+        let nb_pad0 = rtd[1u64].pad0
+        let na_re_pass = rtd[2u64].rt_slot & 0xFFu32
+        assert na_re_pass >= 17u32 && ((rtd[2u64].rt_slot >> 8u32) & 0xFFu32) == na_phys && rtd[2u64].pad0 > nb_pad0
+        assert ehdr.d3_ex_count == 2u32
+        assert (d3e[0u64].target_rt & 0xFFu32) == na_phys
+        assert (d3e[1u64].target_rt & 0xFFu32) == na_re_pass
+        assert ehdr.d2_ex_count == 3u32
+        assert ((d2e[2u64].flags >> 8u32) & 0xFFu32) == na_re_pass
+        let _ = fletch_2d.unload_render_texture(rt_nb)
+        let _ = fletch_2d.unload_render_texture(rt_na)
     }
 }
 
