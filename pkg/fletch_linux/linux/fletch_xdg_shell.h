@@ -415,7 +415,7 @@ struct zwp_relative_pointer_v1_listener {
 
 static const struct wl_message fletch_zwp_pc_requests[] = {
     { "destroy", "", fletch_xdg_types + 0 },
-    { "lock_pointer", "noo?ou", fletch_xdg_types + 24 },
+    { "lock_pointer", "noo?ou", fletch_xdg_types + 23 },
 };
 
 static const struct wl_interface fletch_zwp_pointer_constraints_v1_interface = {
@@ -427,7 +427,7 @@ static const struct wl_interface fletch_zwp_pointer_constraints_v1_interface = {
 static const struct wl_message fletch_zwp_lp_requests[] = {
     { "destroy", "", fletch_xdg_types + 0 },
     { "set_cursor_position_hint", "ff", fletch_xdg_types + 0 },
-    { "set_region", "?o", fletch_xdg_types + 27 },
+    { "set_region", "?o", fletch_xdg_types + 26 },
 };
 
 static const struct wl_message fletch_zwp_lp_events[] = {
@@ -443,7 +443,7 @@ static const struct wl_interface fletch_zwp_locked_pointer_v1_interface = {
 
 static const struct wl_message fletch_zwp_rpm_requests[] = {
     { "destroy", "", fletch_xdg_types + 0 },
-    { "get_relative_pointer", "no", fletch_xdg_types + 29 },
+    { "get_relative_pointer", "no", fletch_xdg_types + 28 },
 };
 
 static const struct wl_interface fletch_zwp_relative_pointer_manager_v1_interface = {

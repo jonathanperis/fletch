@@ -1071,6 +1071,7 @@ static const char *const kFletchVkFs3D =
     "    float up = clamp(d.y, 0.0, 1.0);\n"
     "    float dn = clamp(-d.y, 0.0, 1.0);\n"
     "    float mid = 1.0 - up - dn;\n"
+    "    // Skybox3D channels evaluate as direct [0, 1] radiance matching eval_sky_rgb and fog.sky_blend == 1.0.\n"
     "    vec3 col = env.sky_horizon.xyz * mid + env.sky_zenith.xyz * up + env.sky_ground.xyz * dn;\n"
     "    float sg = env.sun_dir_ibl.w;\n"
     "    if (sg > 0.0) {\n"
@@ -1214,6 +1215,7 @@ static const char *const kFletchVkFs3D =
     "    }\n"
     "    float ff = clamp(max(fd, fh), 0.0, ext.fog_height.z);\n"
     "    vec3 fcol = linCol ? srgbToLin3(ext.fog_color_mode.xyz) : ext.fog_color_mode.xyz;\n"
+    "    // Skybox3D channels evaluate as direct [0, 1] radiance so fog.sky_blend == 1.0 matches draw_skybox_3d seamlessly.\n"
     "    if (ext.fog_height.w > 0.0) {\n"
     "        fcol = mix(fcol, evalSky(wpos - camPos, maxRgb), ext.fog_height.w);\n"
     "    }\n"
@@ -1541,6 +1543,7 @@ static const char *const kFletchVkFsSkybox =
     "    float up = clamp(ey, 0.0, 1.0);\n"
     "    float dn = clamp(-ey, 0.0, 1.0);\n"
     "    float mid = 1.0 - up - dn;\n"
+    "    // Skybox3D channels evaluate as direct [0, 1] radiance matching eval_sky_rgb and fog.sky_blend == 1.0.\n"
     "    vec3 col = env.sky_horizon.xyz * mid + env.sky_zenith.xyz * up + env.sky_ground.xyz * dn;\n"
     "    float sg = env.sun_dir_ibl.w;\n"
     "    if (sg > 0.0) {\n"
@@ -6604,6 +6607,19 @@ uint64_t FLETCH_VK_FN(rt_create_ex)(uint64_t handle, uint32_t w, uint32_t h, uin
     rt->depth_fb_view = (vk_depth_barrier_aspect(win) != VK_IMAGE_ASPECT_DEPTH_BIT)
         ? vk_create_image_view_2d(win, d_img, win->vk_depth_fmt, vk_depth_barrier_aspect(win))
         : VK_NULL_HANDLE;
+    if (vk_depth_barrier_aspect(win) != VK_IMAGE_ASPECT_DEPTH_BIT && rt->depth_fb_view == VK_NULL_HANDLE) {
+        if (dgen != 0u) {
+            rt->depth_img = VK_NULL_HANDLE; rt->depth_mem = VK_NULL_HANDLE; rt->depth_view = VK_NULL_HANDLE;
+            (void)vk_tex_destroy_internal(handle, dslot, dgen, 1);
+        } else {
+            vkDestroyImageView(win->vk_dev, rt->depth_view, NULL); rt->depth_view = VK_NULL_HANDLE;
+            vkDestroyImage(win->vk_dev, rt->depth_img, NULL); rt->depth_img = VK_NULL_HANDLE;
+            vkFreeMemory(win->vk_dev, rt->depth_mem, NULL); rt->depth_mem = VK_NULL_HANDLE;
+        }
+        (void)vk_tex_destroy_internal(handle, tslot, win->vk_tex[tslot].gen, 1);
+        vk_reclaim_rt_slot(win, rslot);
+        return 0u;
+    }
     rt->depth_layout = win->vk_depth_sampled_ok ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
     rt->msaa_depth_sample_view = VK_NULL_HANDLE;
     rt->msaa_depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -7174,12 +7190,16 @@ int32_t FLETCH_VK_FN(rt_end)(uint64_t handle) {
         FLETCH_VK_FN(rt_pop_discard)(handle);
         return 0;
     }
-    int32_t rt_i = win->vk_rt_stack[--win->vk_rt_depth];
+    int32_t rt_i = win->vk_rt_stack[win->vk_rt_depth - 1];
     FletchVkRtSlot *rt = &win->vk_rt[rt_i];
-    if (!rt->alive || rt->tex_slot >= win->vk_tex_len) return 0;
+    if (!rt->alive || rt->tex_slot >= win->vk_tex_len) { --win->vk_rt_depth; return 0; }
     FletchVkTexSlot *tx = &win->vk_tex[rt->tex_slot];
-    if (!tx->alive || tx->gen != rt->tex_gen) return 0;
-    if (!vk_flush_2d_internal(win)) return 0;
+    if (!tx->alive || tx->gen != rt->tex_gen) { --win->vk_rt_depth; return 0; }
+    if (!vk_flush_2d_internal(win)) {
+        FLETCH_VK_FN(rt_pop_discard)(handle);
+        return 0;
+    }
+    --win->vk_rt_depth;
     VkCommandBuffer cb = vk_ensure_frame_cb(win);
     if (cb == VK_NULL_HANDLE) return 0;
     int did_msaa_clear = 0;
@@ -7484,7 +7504,7 @@ int32_t FLETCH_VK_FN(push_triangle_2d)(
 #if FLETCH_HAVE_VK_RENDER
     if (handle == 0u || v0 == NULL || v1 == NULL || v2 == NULL) return 0;
     FLETCH_VK_WIN *win = (FLETCH_VK_WIN *)(uintptr_t)handle;
-    if (!win->vk_ready || win->vk_lost) return 1;
+    if (!win->vk_ready || win->vk_lost) return 0;
     if (UINT32_MAX - win->staged_2d_vcount < 3u || UINT32_MAX - win->staged_2d_icount < 3u) return 0;
     const size_t vbytes = 3u * sizeof(FLETCH_VK_TYPE(Vertex2D));
     const size_t ibytes = 3u * sizeof(uint32_t);
@@ -7524,7 +7544,7 @@ int32_t FLETCH_VK_FN(push_quad_2d)(
 #if FLETCH_HAVE_VK_RENDER
     if (handle == 0u || v0 == NULL || v1 == NULL || v2 == NULL || v3 == NULL) return 0;
     FLETCH_VK_WIN *win = (FLETCH_VK_WIN *)(uintptr_t)handle;
-    if (!win->vk_ready || win->vk_lost) return 1;
+    if (!win->vk_ready || win->vk_lost) return 0;
     if (UINT32_MAX - win->staged_2d_vcount < 4u || UINT32_MAX - win->staged_2d_icount < 6u) return 0;
     const size_t vbytes = 4u * sizeof(FLETCH_VK_TYPE(Vertex2D));
     const size_t ibytes = 6u * sizeof(uint32_t);
