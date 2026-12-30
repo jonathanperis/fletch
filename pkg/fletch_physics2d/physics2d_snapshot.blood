@@ -297,10 +297,10 @@ pub fn PhysicsSnapshot2D.capture_into(mut snap: PhysicsSnapshot2D, w: view Physi
     snap.mc_indices.clear(); snap.mc_keys.clear(); snap.mc_gen_a.clear(); snap.mc_gen_b.clear()
     snap.mc_stamps.clear(); snap.mc_cnt.clear()
     snap.mc_feat.clear(); snap.mc_lx.clear(); snap.mc_ly.clear(); snap.mc_jn.clear(); snap.mc_jt.clear()
-    let prev_st = if w.manifold_cache.cur_stamp > 1u32 { w.manifold_cache.cur_stamp - 1u32 } else { 0u32 }
+    let prev_st = if w.manifold_cache.cur_stamp > 1u32 { w.manifold_cache.cur_stamp - 1u32 } else { 0xFFFFFFFFu32 }
     for i in 0..w.manifold_cache.stamps.len() {
         let s = w.manifold_cache.stamps[i]
-        if s != 0u32 && (s == w.manifold_cache.cur_stamp || (prev_st > 0u32 && s == prev_st)) {
+        if s != 0u32 && (s == w.manifold_cache.cur_stamp || s == prev_st) {
             snap.mc_indices.push(i.to_u32())
             snap.mc_keys.push(w.manifold_cache.keys[i])
             snap.mc_gen_a.push(w.manifold_cache.gen_a[i])
@@ -340,13 +340,29 @@ pub fn PhysicsSnapshot2D.restore(snap: view PhysicsSnapshot2D, mut w: PhysicsWor
             }
         }
     }
+    let chk_free = nb <= w.island_scratch.wake_flag.len()
+    if chk_free {
+        for i in 0..nb { w.island_scratch.wake_flag[i] = 0u8 }
+    }
     for i in 0..snap.free_list.len() {
         let idx = snap.free_list[i].to_u64()
         if idx >= nb || snap.bodies[idx].alive { return false }
+        if chk_free {
+            if w.island_scratch.wake_flag[idx] != 0u8 { return false }
+            w.island_scratch.wake_flag[idx] = 1u8
+        }
+    }
+    let chk_jfree = nj <= w.island_scratch.can_sleep.len()
+    if chk_jfree {
+        for i in 0..nj { w.island_scratch.can_sleep[i] = 0u8 }
     }
     for i in 0..snap.joint_free.len() {
         let idx = snap.joint_free[i].to_u64()
         if idx >= nj || snap.joints[idx].alive { return false }
+        if chk_jfree {
+            if w.island_scratch.can_sleep[idx] != 0u8 { return false }
+            w.island_scratch.can_sleep[idx] = 1u8
+        }
     }
     for i in 0..nj {
         let jt: view Joint2D = snap.joints[i]
@@ -948,6 +964,7 @@ pub fn PhysicsSnapshot2D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot2D> {
             if !shape_ok { return .None }
             if im < 0.0f32 || ii < 0.0f32 || rest < 0.0f32 || fric < 0.0f32 || ld < 0.0f32 || ad < 0.0f32 || st < 0.0f32 { return .None }
             if kind != .Dynamic && (im != 0.0f32 || ii != 0.0f32 || slp) { return .None }
+            if !aslp && slp { return .None }
             if fr && ii != 0.0f32 { return .None }
             let exp_c = std.f64.cos(angle.to_f64()).to_f32()
             let exp_s = std.f64.sin(angle.to_f64()).to_f32()
@@ -1136,7 +1153,8 @@ pub fn PhysicsSnapshot2D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot2D> {
         let .Some(gb) = fps2_read_u32(bytes, mut cur) else { return .None }
         let .Some(st) = fps2_read_u32(bytes, mut cur) else { return .None }
         let .Some(cnt) = fps2_read_u8(bytes, mut cur) else { return .None }
-        if cnt > 2u8 || st == 0u32 || st > mcs { return .None }
+        let prev_mcs = if mcs > 1u32 { mcs - 1u32 } else { 0xFFFFFFFFu32 }
+        if cnt > 2u8 || st == 0u32 || (st != mcs && st != prev_mcs) { return .None }
         snap.mc_indices.push(idx); snap.mc_keys.push(key)
         snap.mc_gen_a.push(ga); snap.mc_gen_b.push(gb)
         snap.mc_stamps.push(st); snap.mc_cnt.push(cnt)
@@ -1146,6 +1164,7 @@ pub fn PhysicsSnapshot2D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot2D> {
             let .Some(ly) = fps2_read_f32(bytes, mut cur) else { return .None }
             let .Some(jn) = fps2_read_f32(bytes, mut cur) else { return .None }
             let .Some(jt) = fps2_read_f32(bytes, mut cur) else { return .None }
+            if jn < 0.0f32 { return .None }
             snap.mc_feat.push(ft); snap.mc_lx.push(lx); snap.mc_ly.push(ly); snap.mc_jn.push(jn); snap.mc_jt.push(jt)
         }
     }

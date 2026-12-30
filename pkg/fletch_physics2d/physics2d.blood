@@ -512,7 +512,7 @@ pub const MAX_PHYSICS2D_BODIES: u64 = 65536u64
 pub const MAX_PHYSICS2D_JOINTS: u64 = 65536u64
 
 priv fn next_body_gen(gen: u32) -> u32 {
-    if gen == 0xFFFFFFFFu32 { 1u32 } else { gen + 1u32 }
+    if gen == 0xFFFFFFFFu32 { 0xFFFFFFFFu32 } else { gen + 1u32 }
 }
 
 priv fn pw2d_world_scale(w: view PhysicsWorld2D, grav: math.Vec2) -> f32 {
@@ -807,8 +807,45 @@ priv fn pw2d_compute_inv_inertia(w: view PhysicsWorld2D, shape: Shape2D, mass: f
                 let (pa, pi_unit) = pw2d_subshape_area_inertia(w, pt.shape)
                 let pm = pa * dens
                 let lp = v2d_from(pt.local_pos)
+                let cross_term = match pt.shape {
+                    .ConvexPoly { poly } => {
+                        match pw2d_get_poly_slot(w, poly) {
+                            .Some(pi) => {
+                                let pl = w.polys[pi].poly
+                                let n = pl.count.to_u64()
+                                let sa = 0.0
+                                let cx = 0.0
+                                let cy = 0.0
+                                for pk in 0..n {
+                                    let pk2 = if pk + 1u64 < n { pk + 1u64 } else { 0u64 }
+                                    let v1 = v2d_from(pl.verts[pk])
+                                    let v2 = v2d_from(pl.verts[pk2])
+                                    let cr = v2d_cross(v1, v2)
+                                    sa = sa + cr
+                                    cx = cx + (v1.x + v2.x) * cr
+                                    cy = cy + (v1.y + v2.y) * cr
+                                }
+                                if std.f64.abs(sa) > 1e-12 {
+                                    let inv_3sa = 1.0 / (3.0 * sa)
+                                    let c_loc = v2d(cx * inv_3sa, cy * inv_3sa)
+                                    let lr = pt.local_rot.to_f64()
+                                    let c_rot = if std.f64.is_finite(lr) && lr != 0.0 {
+                                        v2d_rot(c_loc, std.f64.cos(lr), std.f64.sin(lr))
+                                    } else {
+                                        c_loc
+                                    }
+                                    2.0 * (lp.x * c_rot.x + lp.y * c_rot.y)
+                                } else {
+                                    0.0
+                                }
+                            }
+                            .None => 0.0,
+                        }
+                    }
+                    _ => 0.0,
+                }
                 total_w = total_w + pm
-                total_i = total_i + pi_unit * dens + pm * v2d_len_sq(lp)
+                total_i = total_i + pi_unit * dens + pm * std.f64.max(0.0, v2d_len_sq(lp) + cross_term)
             }
             if total_w > 1e-12 { (total_i / total_w) * m64 } else { m64 }
         }
@@ -1007,6 +1044,21 @@ priv fn pw2d_wake_island(mut w: PhysicsWorld2D, target_island: u32) {
     }
 }
 
+priv fn pw2d_wake_body_or_island(mut w: PhysicsWorld2D, body_idx: u64) {
+    if body_idx >= w.bodies.len() { return }
+    if !w.bodies[body_idx].alive || w.bodies[body_idx].kind != .Dynamic || !w.bodies[body_idx].is_sleeping { return }
+    let isl = w.bodies[body_idx].island_id
+    if isl != 0xFFFFFFFFu32 {
+        pw2d_wake_island(mut w, isl)
+    }
+    if w.bodies[body_idx].is_sleeping {
+        w.bodies[body_idx].is_sleeping = false
+        w.bodies[body_idx].sleep_timer = 0.0f32
+        w.awake_dyn_count = w.awake_dyn_count + 1u64
+        w.broadphase.mark_moved(body_idx.to_u32())
+    }
+}
+
 priv fn pw2d_wake_aabb(mut w: PhysicsWorld2D, ab: (bool, f32, f32, f32, f32)) {
     if !ab.0 { return }
     let scale = pw2d_world_scale(w, w.gravity)
@@ -1020,7 +1072,7 @@ priv fn pw2d_wake_aabb(mut w: PhysicsWorld2D, ab: (bool, f32, f32, f32, f32)) {
     for k in 0..n {
         let bi = w.broadphase.cand_scratch[k].to_u64()
         if bi < w.bodies.len() && w.bodies[bi].alive && w.bodies[bi].kind == .Dynamic && w.bodies[bi].is_sleeping {
-            pw2d_wake_island(mut w, w.bodies[bi].island_id)
+            pw2d_wake_body_or_island(mut w, bi)
         }
     }
 }
@@ -1341,8 +1393,9 @@ pub fn PhysicsWorld2D.remove_body(mut w: PhysicsWorld2D, id: Body2DId) -> bool {
     if idx < w.ccd_adv_frac.len() { w.ccd_adv_frac[idx] = 0.0f32 }
     if idx < w.ccd_hit_cnt.len() { w.ccd_hit_cnt[idx] = 0u8 }
     w.broadphase.remove_body(id.id)
+    let was_exhausted = w.bodies[idx].gen == 0xFFFFFFFFu32
     w.bodies[idx].gen = next_body_gen(w.bodies[idx].gen)
-    w.free_list.push(id.id)
+    if !was_exhausted { w.free_list.push(id.id) }
     if w.live_count > 0u64 { w.live_count = w.live_count - 1u64 }
     if was_dyn_awake && w.awake_dyn_count > 0u64 { w.awake_dyn_count = w.awake_dyn_count - 1u64 }
     if was_moving_kin && w.moving_kin_count > 0u64 { w.moving_kin_count = w.moving_kin_count - 1u64 }
@@ -1395,17 +1448,15 @@ pub fn PhysicsWorld2D.set_body_bullet(mut w: PhysicsWorld2D, id: Body2DId, is_bu
 pub fn PhysicsWorld2D.wake_body(mut w: PhysicsWorld2D, id: Body2DId) -> bool {
     if !w.is_valid(id) { return false }
     let idx = id.id.to_u64()
-    if w.bodies[idx].kind == .Dynamic && w.bodies[idx].is_sleeping {
-        pw2d_wake_island(mut w, w.bodies[idx].island_id)
-    }
+    pw2d_wake_body_or_island(mut w, idx)
     true
 }
 
-/// Marks a body as sleeping when sleep is allowed.
+/// Marks a body as sleeping when sleep is enabled and allowed for the body.
 pub fn PhysicsWorld2D.sleep_body(mut w: PhysicsWorld2D, id: Body2DId) -> bool {
     if !w.is_valid(id) { return false }
     let idx = id.id.to_u64()
-    if w.bodies[idx].kind == .Dynamic && !w.bodies[idx].allow_sleep { return false }
+    if !w.enable_sleeping || (w.bodies[idx].kind == .Dynamic && !w.bodies[idx].allow_sleep) { return false }
     if w.bodies[idx].kind == .Dynamic && !w.bodies[idx].is_sleeping {
         w.bodies[idx].is_sleeping = true
         w.bodies[idx].sleep_timer = w.sleep_time_threshold
@@ -1464,7 +1515,7 @@ pub fn PhysicsWorld2D.set_velocity(mut w: PhysicsWorld2D, id: Body2DId, vel: mat
 pub fn PhysicsWorld2D.set_angular_velocity(mut w: PhysicsWorld2D, id: Body2DId, ang_vel: f32) -> bool {
     if !std.f32.is_finite(ang_vel) || !w.is_valid(id) { return false }
     let idx = id.id.to_u64()
-    w.bodies[idx].ang_vel = if w.bodies[idx].fixed_rotation { 0.0f32 } else { ang_vel }
+    w.bodies[idx].ang_vel = if w.bodies[idx].fixed_rotation { 0.0f32 } else { std.f32.clamp(ang_vel, -60.0f32, 60.0f32) }
     if w.bodies[idx].kind == .Dynamic && std.f32.abs(w.bodies[idx].ang_vel) > 0.0f32 {
         let _ = w.wake_body(id)
     } else if w.bodies[idx].kind == .Kinematic {
@@ -1520,7 +1571,7 @@ pub fn PhysicsWorld2D.apply_angular_impulse(mut w: PhysicsWorld2D, id: Body2DId,
     if w.bodies[idx].kind == .Dynamic && w.bodies[idx].inv_inertia > 0.0f32 {
         let nw = w.bodies[idx].ang_vel + impulse * w.bodies[idx].inv_inertia
         if !std.f32.is_finite(nw) { return false }
-        w.bodies[idx].ang_vel = nw
+        w.bodies[idx].ang_vel = std.f32.clamp(nw, -60.0f32, 60.0f32)
         if impulse != 0.0f32 { let _ = w.wake_body(id) }
     }
     true
@@ -1538,7 +1589,7 @@ pub fn PhysicsWorld2D.apply_impulse_at_point(mut w: PhysicsWorld2D, id: Body2DId
     let nw = b.ang_vel + (rx * impulse.y - ry * impulse.x) * b.inv_inertia
     if !nv.is_finite() || !std.f32.is_finite(nw) { return false }
     w.bodies[idx].vel = nv
-    w.bodies[idx].ang_vel = nw
+    w.bodies[idx].ang_vel = std.f32.clamp(nw, -60.0f32, 60.0f32)
     if impulse.length_sq() > 0.0f32 { let _ = w.wake_body(id) }
     true
 }
@@ -1887,7 +1938,8 @@ priv fn pw2d_sweep_bodies_toi_rot(
             rel_d, max_toi,
         )
     }
-    let n_sub = 4u64
+    let max_spin = std.f64.max(spin_a, spin_b)
+    let n_sub = std.num.clamp(std.f64.ceil(max_spin / 0.25).to_u64(), 4u64, 16u64)
     let inv_sub = 1.0 / n_sub.to_f64()
     for sk in 0..n_sub {
         let t0 = sk.to_f64() * inv_sub
@@ -1995,7 +2047,7 @@ priv fn pw2d_resolve_ccd_hit(
     let ba = w.bodies[i]
     let bb = w.bodies[best_j]
     if bb.kind == .Dynamic && bb.is_sleeping {
-        pw2d_wake_island(mut w, bb.island_id)
+        pw2d_wake_body_or_island(mut w, best_j)
     }
     let prev_i_frac = if i < w.ccd_adv_frac.len() { std.f64.clamp(w.ccd_adv_frac[i].to_f64(), 0.0, 1.0) } else { 0.0 }
     let eff_toi = std.f64.clamp(best_toi, prev_i_frac, 1.0)
@@ -2107,6 +2159,38 @@ priv fn pw2d_resolve_ccd_hit(
                     if iib > 0.0 {
                         let nwb = (wb + rb_x_n * j_imp * iib).to_f32()
                         if std.f32.is_finite(nwb) { w.bodies[best_j].ang_vel = std.f32.clamp(nwb, -60.0f32, 60.0f32) }
+                    }
+                    // Coulomb tangent friction matching world CCD contacts.
+                    let mu = std.f64.sqrt(std.f64.max(0.0, ba.friction.to_f64() * bb.friction.to_f64()))
+                    if mu > 0.0 {
+                        let tx = -n_ab.y
+                        let ty = n_ab.x
+                        let rvx_t = (w.bodies[best_j].vel.x.to_f64() - w.bodies[best_j].ang_vel.to_f64() * rb_y) - (w.bodies[i].vel.x.to_f64() - w.bodies[i].ang_vel.to_f64() * ra_y)
+                        let rvy_t = (w.bodies[best_j].vel.y.to_f64() + w.bodies[best_j].ang_vel.to_f64() * rb_x) - (w.bodies[i].vel.y.to_f64() + w.bodies[i].ang_vel.to_f64() * ra_x)
+                        let vt = rvx_t * tx + rvy_t * ty
+                        let ra_x_t = ra_x * ty - ra_y * tx
+                        let rb_x_t = rb_x * ty - rb_y * tx
+                        let isum_t = ima + imb + ra_x_t * ra_x_t * iia + rb_x_t * rb_x_t * iib
+                        if isum_t > 0.0 && std.f64.is_finite(isum_t) {
+                            let jt_lim = mu * j_imp
+                            let jt_imp = std.f64.clamp(-vt / isum_t, -jt_lim, jt_lim)
+                            if std.f64.is_finite(jt_imp) {
+                                let tva = math.Vec2.new((w.bodies[i].vel.x.to_f64() - tx * jt_imp * ima).to_f32(), (w.bodies[i].vel.y.to_f64() - ty * jt_imp * ima).to_f32())
+                                if tva.is_finite() { w.bodies[i].vel = tva }
+                                if iia > 0.0 {
+                                    let twa = (w.bodies[i].ang_vel.to_f64() - ra_x_t * jt_imp * iia).to_f32()
+                                    if std.f32.is_finite(twa) { w.bodies[i].ang_vel = std.f32.clamp(twa, -60.0f32, 60.0f32) }
+                                }
+                                if imb > 0.0 {
+                                    let tvb = math.Vec2.new((w.bodies[best_j].vel.x.to_f64() + tx * jt_imp * imb).to_f32(), (w.bodies[best_j].vel.y.to_f64() + ty * jt_imp * imb).to_f32())
+                                    if tvb.is_finite() { w.bodies[best_j].vel = tvb }
+                                }
+                                if iib > 0.0 {
+                                    let twb = (w.bodies[best_j].ang_vel.to_f64() + rb_x_t * jt_imp * iib).to_f32()
+                                    if std.f32.is_finite(twb) { w.bodies[best_j].ang_vel = std.f32.clamp(twb, -60.0f32, 60.0f32) }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2844,10 +2928,10 @@ priv fn pw2d_wake_contact_partners(mut w: PhysicsWorld2D, dt: f32) {
         let a_active = (ba.kind == .Dynamic && !ba.is_sleeping) || (ba.kind == .Kinematic && (ba.vel.x != 0.0f32 || ba.vel.y != 0.0f32 || ba.ang_vel != 0.0f32))
         let b_active = (bb.kind == .Dynamic && !bb.is_sleeping) || (bb.kind == .Kinematic && (bb.vel.x != 0.0f32 || bb.vel.y != 0.0f32 || bb.ang_vel != 0.0f32))
         if a_active && bb.kind == .Dynamic && bb.is_sleeping {
-            pw2d_wake_island(mut w, bb.island_id)
+            pw2d_wake_body_or_island(mut w, ib)
         }
         if b_active && ba.kind == .Dynamic && ba.is_sleeping {
-            pw2d_wake_island(mut w, ba.island_id)
+            pw2d_wake_body_or_island(mut w, ia)
         }
     }
 }
@@ -3782,8 +3866,23 @@ priv fn pw2d_run_tgs_solver_ex(
             let vx = w.tgs_scratch.b_vx[i]
             let vy = w.tgs_scratch.b_vy[i]
             let av = w.tgs_scratch.b_w[i]
-            if std.f32.is_finite(vx) && std.f32.is_finite(vy) { w.bodies[i].vel = math.Vec2.new(vx, vy) }
-            if std.f32.is_finite(av) && !w.bodies[i].fixed_rotation { w.bodies[i].ang_vel = std.f32.clamp(av, -60.0f32, 60.0f32) }
+            if std.f32.is_finite(vx) && std.f32.is_finite(vy) {
+                w.bodies[i].vel = math.Vec2.new(vx, vy)
+            } else {
+                w.bodies[i].vel = math.Vec2.ZERO
+                w.tgs_scratch.b_vx[i] = 0.0f32
+                w.tgs_scratch.b_vy[i] = 0.0f32
+            }
+            if !w.bodies[i].fixed_rotation {
+                if std.f32.is_finite(av) {
+                    let clamped_av = std.f32.clamp(av, -60.0f32, 60.0f32)
+                    w.bodies[i].ang_vel = clamped_av
+                    w.tgs_scratch.b_w[i] = clamped_av
+                } else {
+                    w.bodies[i].ang_vel = 0.0f32
+                    w.tgs_scratch.b_w[i] = 0.0f32
+                }
+            }
         }
     }
     physics2d_integrate_pos(mut w.bodies, dt)
@@ -3955,9 +4054,22 @@ priv fn pw2d_run_tgs_solver_ex(
             let vx = w.tgs_scratch.b_vx[i]
             let vy = w.tgs_scratch.b_vy[i]
             let av = w.tgs_scratch.b_w[i]
-            if std.f32.is_finite(vx) && std.f32.is_finite(vy) { w.bodies[i].vel = math.Vec2.new(vx, vy) }
-            if std.f32.is_finite(av) && !w.bodies[i].fixed_rotation {
-                w.bodies[i].ang_vel = std.f32.clamp(av, -60.0f32, 60.0f32)
+            if std.f32.is_finite(vx) && std.f32.is_finite(vy) {
+                w.bodies[i].vel = math.Vec2.new(vx, vy)
+            } else {
+                w.bodies[i].vel = math.Vec2.ZERO
+                w.tgs_scratch.b_vx[i] = 0.0f32
+                w.tgs_scratch.b_vy[i] = 0.0f32
+            }
+            if !w.bodies[i].fixed_rotation {
+                if std.f32.is_finite(av) {
+                    let clamped_av = std.f32.clamp(av, -60.0f32, 60.0f32)
+                    w.bodies[i].ang_vel = clamped_av
+                    w.tgs_scratch.b_w[i] = clamped_av
+                } else {
+                    w.bodies[i].ang_vel = 0.0f32
+                    w.tgs_scratch.b_w[i] = 0.0f32
+                }
             }
         }
     }
@@ -4073,21 +4185,11 @@ priv fn pw2d_wake_jointed_kinematics(mut w: PhysicsWorld2D) {
             let b_active = (bb.kind == .Kinematic && (bb.vel.x != 0.0f32 || bb.vel.y != 0.0f32 || bb.ang_vel != 0.0f32))
                 || (bb.kind == .Dynamic && !bb.is_sleeping)
             if a_active && bb.kind == .Dynamic && bb.is_sleeping {
-                pw2d_wake_island(mut w, bb.island_id)
-                if w.bodies[ib].is_sleeping {
-                    w.bodies[ib].is_sleeping = false
-                    w.bodies[ib].sleep_timer = 0.0f32
-                    w.awake_dyn_count = w.awake_dyn_count + 1u64
-                }
+                pw2d_wake_body_or_island(mut w, ib)
                 woke_any = true
             }
             if b_active && ba.kind == .Dynamic && ba.is_sleeping {
-                pw2d_wake_island(mut w, ba.island_id)
-                if w.bodies[ia].is_sleeping {
-                    w.bodies[ia].is_sleeping = false
-                    w.bodies[ia].sleep_timer = 0.0f32
-                    w.awake_dyn_count = w.awake_dyn_count + 1u64
-                }
+                pw2d_wake_body_or_island(mut w, ia)
                 woke_any = true
             }
         }
@@ -4230,7 +4332,14 @@ priv fn pw2d_collect_broadphase_contacts(mut w: PhysicsWorld2D, grav: math.Vec2,
         let b = w.bodies[i]
         if !b.alive || b.is_sleeping { continue }
         if b.kind == .Dynamic || b.kind == .Kinematic {
-            pw2d_sync_body_proxy_vel(mut w, i, b.vel.x * dt, b.vel.y * dt)
+            let spin = if b.fixed_rotation { 0.0f32 } else { std.f32.abs(b.ang_vel) * dt }
+            let ab_s = pw2d_body_aabb(w, b)
+            let rot_pad = if ab_s.0 && spin > 0.25f32 { std.f32.max(ab_s.3 - ab_s.1, ab_s.4 - ab_s.2) * 0.5f32 } else { 0.0f32 }
+            if rot_pad > 0.0f32 && ab_s.0 {
+                w.broadphase.update_body(i.to_u32(), pw2d_tree_kind(b.kind), ab_s.1 - rot_pad, ab_s.2 - rot_pad, ab_s.3 + rot_pad, ab_s.4 + rot_pad, b.vel.x * dt, b.vel.y * dt, !b.is_sleeping)
+            } else {
+                pw2d_sync_body_proxy_vel(mut w, i, b.vel.x * dt, b.vel.y * dt)
+            }
         }
     }
 
@@ -4259,8 +4368,11 @@ priv fn pw2d_collect_broadphase_contacts(mut w: PhysicsWorld2D, grav: math.Vec2,
         if !is_awake_dyn && !is_active_non_dyn { continue }
         let ab_a = pw2d_body_aabb(w, ba)
         if !ab_a.0 { continue }
-        let qx0 = ab_a.1 - spec_pad; let qy0 = ab_a.2 - spec_pad
-        let qx1 = ab_a.3 + spec_pad; let qy1 = ab_a.4 + spec_pad
+        let spin_a = if ba.fixed_rotation { 0.0f32 } else { std.f32.abs(ba.ang_vel) * dt }
+        let rot_pad_a = if spin_a > 0.25f32 { std.f32.max(ab_a.3 - ab_a.1, ab_a.4 - ab_a.2) * 0.5f32 } else { 0.0f32 }
+        let qpad = spec_pad + rot_pad_a
+        let qx0 = ab_a.1 - qpad; let qy0 = ab_a.2 - qpad
+        let qx1 = ab_a.3 + qpad; let qy1 = ab_a.4 + qpad
 
         // Query Dynamic tree. Awake dynamics skip awake `j < i`; active non-dynamics only check
         // sleeping dynamics (awake dynamics already query kinematic/static trees -> zero duplicates).
