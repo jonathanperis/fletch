@@ -832,6 +832,136 @@ pub fn physics3d_solve_aosoa_block_x8(
     run_n
 }
 
+/// Scalar TGS contact solver honoring partial and full linear DOF masks (`lock_lin_axes` in `1..7`) per impulse.
+priv fn physics3d_solve_aosoa_range_locked(
+    bodies: [Body3D],
+    mut prep: PrepTgsScratch3D,
+    mut b_vx: [f32],
+    mut b_vy: [f32],
+    mut b_vz: [f32],
+    mut b_wx: [f32],
+    mut b_wy: [f32],
+    mut b_wz: [f32],
+    start: u64,
+    cnt: u64,
+    bias_rate: f32,
+    mass_scale: f32,
+    impulse_scale: f32,
+    inv_dt: f32,
+    max_push_vel: f32,
+    use_rest: bool,
+) {
+    let p_cap = prep.ia.len()
+    let b_len = std.num.min(bodies.len(), std.num.min(b_vx.len(), std.num.min(b_vy.len(), std.num.min(b_vz.len(), std.num.min(b_wx.len(), std.num.min(b_wy.len(), b_wz.len()))))))
+    if cnt == 0u64 || start >= p_cap || b_len == 0u64 { return }
+    if !std.f32.is_finite(inv_dt) || inv_dt < 0.0f32 || !std.f32.is_finite(max_push_vel) || max_push_vel < 0.0f32 { return }
+    let end_i = start + std.num.min(cnt, p_cap - start)
+    let br_s = if std.f32.is_finite(bias_rate) && bias_rate > 0.0f32 { bias_rate } else { 0.0f32 }
+    let ms_s = if std.f32.is_finite(mass_scale) && mass_scale > 0.0f32 { mass_scale } else { 0.0f32 }
+    let is_s = if std.f32.is_finite(impulse_scale) && impulse_scale > 0.0f32 { impulse_scale } else { 0.0f32 }
+    for pi in start..end_i {
+        let a = prep.ia[pi]
+        let b = prep.ib[pi]
+        let au = a.to_u64()
+        let bu = b.to_u64()
+        let ima = prep.inv_ma[pi]
+        let imb = prep.inv_mb[pi]
+        let lock_la = if a != 0xFFFFFFFFu32 && au < b_len { bodies[au].lock_lin_axes } else { 0u8 }
+        let lock_lb = if b != 0xFFFFFFFFu32 && bu < b_len { bodies[bu].lock_lin_axes } else { 0u8 }
+        let imax = if (lock_la & 1u8) != 0u8 { 0.0f32 } else { ima }
+        let imay = if (lock_la & 2u8) != 0u8 { 0.0f32 } else { ima }
+        let imaz = if (lock_la & 4u8) != 0u8 { 0.0f32 } else { ima }
+        let imbx = if (lock_lb & 1u8) != 0u8 { 0.0f32 } else { imb }
+        let imby = if (lock_lb & 2u8) != 0u8 { 0.0f32 } else { imb }
+        let imbz = if (lock_lb & 4u8) != 0u8 { 0.0f32 } else { imb }
+        let vax = if a != 0xFFFFFFFFu32 && au < b_len { b_vx[au] } else { 0.0f32 }
+        let vay = if a != 0xFFFFFFFFu32 && au < b_len { b_vy[au] } else { 0.0f32 }
+        let vaz = if a != 0xFFFFFFFFu32 && au < b_len { b_vz[au] } else { 0.0f32 }
+        let wax = if a != 0xFFFFFFFFu32 && au < b_len { b_wx[au] } else { 0.0f32 }
+        let way = if a != 0xFFFFFFFFu32 && au < b_len { b_wy[au] } else { 0.0f32 }
+        let waz = if a != 0xFFFFFFFFu32 && au < b_len { b_wz[au] } else { 0.0f32 }
+        let vbx = if b != 0xFFFFFFFFu32 && bu < b_len { b_vx[bu] } else { 0.0f32 }
+        let vby = if b != 0xFFFFFFFFu32 && bu < b_len { b_vy[bu] } else { 0.0f32 }
+        let vbz = if b != 0xFFFFFFFFu32 && bu < b_len { b_vz[bu] } else { 0.0f32 }
+        let wbx = if b != 0xFFFFFFFFu32 && bu < b_len { b_wx[bu] } else { 0.0f32 }
+        let wby = if b != 0xFFFFFFFFu32 && bu < b_len { b_wy[bu] } else { 0.0f32 }
+        let wbz = if b != 0xFFFFFFFFu32 && bu < b_len { b_wz[bu] } else { 0.0f32 }
+
+        let lnx = prep.nx[pi]; let lny = prep.ny[pi]; let lnz = prep.nz[pi]
+        let vn = (vbx - vax) * lnx + (vby - vay) * lny + (vbz - vaz) * lnz
+            + (wbx * prep.rn_bx[pi] + wby * prep.rn_by[pi] + wbz * prep.rn_bz[pi])
+            - (wax * prep.rn_ax[pi] + way * prep.rn_ay[pi] + waz * prep.rn_az[pi])
+        let vn_eff = if use_rest { vn - prep.rest_bias[pi] } else { vn }
+        let s = prep.sep[pi]
+        let bias = if s < 0.0f32 { std.f32.min(-s * br_s, max_push_vel) } else { -s * inv_dt }
+        let old_j = prep.jn[pi]
+        let cand_j = std.f32.max(old_j + ms_s * (bias - vn_eff) * prep.inv_kn[pi] - is_s * old_j, 0.0f32)
+        let nj = if std.f32.is_finite(cand_j) { cand_j } else { 0.0f32 }
+        let dj = nj - old_j
+        prep.jn[pi] = nj
+        vax = vax - lnx * dj * imax; vay = vay - lny * dj * imay; vaz = vaz - lnz * dj * imaz
+        vbx = vbx + lnx * dj * imbx; vby = vby + lny * dj * imby; vbz = vbz + lnz * dj * imbz
+        wax = wax - prep.irn_ax[pi] * dj; way = way - prep.irn_ay[pi] * dj; waz = waz - prep.irn_az[pi] * dj
+        wbx = wbx + prep.irn_bx[pi] * dj; wby = wby + prep.irn_by[pi] * dj; wbz = wbz + prep.irn_bz[pi] * dj
+
+        let ot1 = prep.jt1[pi]; let ot2 = prep.jt2[pi]
+        if nj > 0.0f32 || ot1 != 0.0f32 || ot2 != 0.0f32 {
+            let lt1x = prep.t1x[pi]; let lt1y = prep.t1y[pi]; let lt1z = prep.t1z[pi]
+            let lt2x = prep.t2x[pi]; let lt2y = prep.t2y[pi]; let lt2z = prep.t2z[pi]
+            let c1 = 0.0f32
+            let c2 = 0.0f32
+            if nj > 0.0f32 {
+                let vt1 = (vbx - vax) * lt1x + (vby - vay) * lt1y + (vbz - vaz) * lt1z
+                    + (wbx * prep.rt1_bx[pi] + wby * prep.rt1_by[pi] + wbz * prep.rt1_bz[pi])
+                    - (wax * prep.rt1_ax[pi] + way * prep.rt1_ay[pi] + waz * prep.rt1_az[pi])
+                let djt1 = -vt1 * prep.inv_kt1[pi]
+                let tvax = vax - lt1x * djt1 * imax; let tvay = vay - lt1y * djt1 * imay; let tvaz = vaz - lt1z * djt1 * imaz
+                let tvbx = vbx + lt1x * djt1 * imbx; let tvby = vby + lt1y * djt1 * imby; let tvbz = vbz + lt1z * djt1 * imbz
+                let twax = wax - prep.irt1_ax[pi] * djt1; let tway = way - prep.irt1_ay[pi] * djt1; let twaz = waz - prep.irt1_az[pi] * djt1
+                let twbx = wbx + prep.irt1_bx[pi] * djt1; let twby = wby + prep.irt1_by[pi] * djt1; let twbz = wbz + prep.irt1_bz[pi] * djt1
+                let vt2 = (tvbx - tvax) * lt2x + (tvby - tvay) * lt2y + (tvbz - tvaz) * lt2z
+                    + (twbx * prep.rt2_bx[pi] + twby * prep.rt2_by[pi] + twbz * prep.rt2_bz[pi])
+                    - (twax * prep.rt2_ax[pi] + tway * prep.rt2_ay[pi] + twaz * prep.rt2_az[pi])
+                let djt2 = -vt2 * prep.inv_kt2[pi]
+                c1 = if std.f32.is_finite(ot1 + djt1) { ot1 + djt1 } else { 0.0f32 }
+                c2 = if std.f32.is_finite(ot2 + djt2) { ot2 + djt2 } else { 0.0f32 }
+                let max_jt = nj * prep.mu[pi]
+                let cl2 = c1 * c1 + c2 * c2
+                let max2 = max_jt * max_jt
+                if !std.f32.is_finite(cl2) || !std.f32.is_finite(max2) {
+                    c1 = 0.0f32; c2 = 0.0f32
+                } else if cl2 > max2 {
+                    let sc = max_jt / std.f32.sqrt(std.f32.max(cl2, 1e-12f32))
+                    c1 = c1 * sc; c2 = c2 * sc
+                }
+            }
+            let df1 = c1 - ot1; let df2 = c2 - ot2
+            prep.jt1[pi] = c1; prep.jt2[pi] = c2
+            let fx = lt1x * df1 + lt2x * df2; let fy = lt1y * df1 + lt2y * df2; let fz = lt1z * df1 + lt2z * df2
+            vax = vax - fx * imax; vay = vay - fy * imay; vaz = vaz - fz * imaz
+            vbx = vbx + fx * imbx; vby = vby + fy * imby; vbz = vbz + fz * imbz
+            wax = wax - (prep.irt1_ax[pi] * df1 + prep.irt2_ax[pi] * df2)
+            way = way - (prep.irt1_ay[pi] * df1 + prep.irt2_ay[pi] * df2)
+            waz = waz - (prep.irt1_az[pi] * df1 + prep.irt2_az[pi] * df2)
+            wbx = wbx + (prep.irt1_bx[pi] * df1 + prep.irt2_bx[pi] * df2)
+            wby = wby + (prep.irt1_by[pi] * df1 + prep.irt2_by[pi] * df2)
+            wbz = wbz + (prep.irt1_bz[pi] * df1 + prep.irt2_bz[pi] * df2)
+        }
+        if b != 0xFFFFFFFFu32 && bu < b_len && imb > 0.0f32 {
+            b_vx[bu] = if (lock_lb & 1u8) != 0u8 { 0.0f32 } else { vbx }
+            b_vy[bu] = if (lock_lb & 2u8) != 0u8 { 0.0f32 } else { vby }
+            b_vz[bu] = if (lock_lb & 4u8) != 0u8 { 0.0f32 } else { vbz }
+            b_wx[bu] = wbx; b_wy[bu] = wby; b_wz[bu] = wbz
+        }
+        if a != 0xFFFFFFFFu32 && au < b_len && ima > 0.0f32 {
+            b_vx[au] = if (lock_la & 1u8) != 0u8 { 0.0f32 } else { vax }
+            b_vy[au] = if (lock_la & 2u8) != 0u8 { 0.0f32 } else { vay }
+            b_vz[au] = if (lock_la & 4u8) != 0u8 { 0.0f32 } else { vaz }
+            b_wx[au] = wax; b_wy[au] = way; b_wz[au] = waz
+        }
+    }
+}
+
 priv fn tgs_to_world_dir(ax: [math.Vec3; 3], v: math.Vec3) -> math.Vec3 {
     ax[0u64].scale(v.x).add(ax[1u64].scale(v.y)).add(ax[2u64].scale(v.z))
 }

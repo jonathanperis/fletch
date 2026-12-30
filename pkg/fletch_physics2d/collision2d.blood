@@ -1284,6 +1284,28 @@ pub struct CollisionWorld2D {
     world_jt_scratch: Vec<f32>
     world_rb_scratch: Vec<f32>
     body_wc_count_scratch: Vec<u32>
+    priv wake_all_sleeping: bool = false
+    priv has_invalidated_aabb: bool = false
+    priv inv_min_x: f32 = 0.0f32
+    priv inv_min_y: f32 = 0.0f32
+    priv inv_max_x: f32 = 0.0f32
+    priv inv_max_y: f32 = 0.0f32
+}
+
+priv fn cw2d_record_invalidated_aabb(mut w: CollisionWorld2D, x0: f32, y0: f32, x1: f32, y1: f32) {
+    if !std.f32.is_finite(x0) || !std.f32.is_finite(y0) || !std.f32.is_finite(x1) || !std.f32.is_finite(y1) {
+        w.wake_all_sleeping = true
+        return
+    }
+    if !w.has_invalidated_aabb {
+        w.inv_min_x = x0; w.inv_min_y = y0; w.inv_max_x = x1; w.inv_max_y = y1
+        w.has_invalidated_aabb = true
+    } else {
+        w.inv_min_x = std.f32.min(w.inv_min_x, x0)
+        w.inv_min_y = std.f32.min(w.inv_min_y, y0)
+        w.inv_max_x = std.f32.max(w.inv_max_x, x1)
+        w.inv_max_y = std.f32.max(w.inv_max_y, y1)
+    }
 }
 
 /// Constructs a new `CollisionWorld2D` with default initial state.
@@ -1324,16 +1346,23 @@ pub fn CollisionWorld2D.new(max_colliders: u64) -> CollisionWorld2D {
         world_jt_scratch: Vec.with_capacity(std.num.min(cap * 4u64, 1024u64)),
         world_rb_scratch: Vec.with_capacity(std.num.min(cap * 4u64, 1024u64)),
         body_wc_count_scratch: Vec.with_capacity(std.num.min(cap, 256u64)),
+        wake_all_sleeping: false,
+        has_invalidated_aabb: false,
+        inv_min_x: 0.0f32, inv_min_y: 0.0f32, inv_max_x: 0.0f32, inv_max_y: 0.0f32,
     }
 }
 
 /// Clears all entries and transient state from this `CollisionWorld2D`.
 pub fn CollisionWorld2D.clear(mut w: CollisionWorld2D) {
+    let had_unowned = false
     for s in mut w.slots {
+        if s.alive && s.owner_body.is_none() { had_unowned = true }
         s.alive = false
         s.owner_body = Body2DId.NONE
         s.gen = next_col2d_gen(s.gen)
     }
+    if had_unowned || w.has_invalidated_aabb { w.wake_all_sleeping = true }
+    w.has_invalidated_aabb = false
     w.free_list.clear()
     let i = w.slots.len()
     while i > 0u64 {
@@ -1404,6 +1433,9 @@ pub fn CollisionWorld2D.is_alive(w: view CollisionWorld2D, id: Collider2DId) -> 
 pub fn CollisionWorld2D.set_filter(mut w: CollisionWorld2D, id: Collider2DId, filter: fletch_core.CollisionFilter) -> bool {
     if !w.is_valid(id) { return false }
     let idx = id.id.to_u64()
+    if w.slots[idx].owner_body.is_none() {
+        cw2d_record_invalidated_aabb(mut w, w.slots[idx].min_x, w.slots[idx].min_y, w.slots[idx].max_x, w.slots[idx].max_y)
+    }
     w.slots[idx].filter = filter
     if w.slots[idx].motion == .Static { w.static_dirty = true } else { w.dyn_dirty = true }
     true
@@ -1904,6 +1936,14 @@ pub fn CollisionWorld2D.spawn(mut w: CollisionWorld2D, def: Collider2DDef) -> Co
 pub fn CollisionWorld2D.despawn(mut w: CollisionWorld2D, id: Collider2DId) -> bool {
     if !w.is_valid(id) { return false }
     let idx = id.id.to_u64()
+    if w.slots[idx].owner_body.is_none() {
+        let cs = w.slots[idx]
+        let ux0 = if cs.has_prev_aabb { std.f32.min(cs.prev_min_x, cs.min_x) } else { cs.min_x }
+        let uy0 = if cs.has_prev_aabb { std.f32.min(cs.prev_min_y, cs.min_y) } else { cs.min_y }
+        let ux1 = if cs.has_prev_aabb { std.f32.max(cs.prev_max_x, cs.max_x) } else { cs.max_x }
+        let uy1 = if cs.has_prev_aabb { std.f32.max(cs.prev_max_y, cs.max_y) } else { cs.max_y }
+        cw2d_record_invalidated_aabb(mut w, ux0, uy0, ux1, uy1)
+    }
     let motion = w.slots[idx].motion
     w.slots[idx].alive = false
     w.slots[idx].owner_body = Body2DId.NONE
@@ -6581,6 +6621,7 @@ priv fn pw2d_prune_stale_world_pairs(mut pw: PhysicsWorld2D, cw: view CollisionW
     let w = 0u64
     let n = pw.prev_contact_pairs.len()
     let c_len = cw.slots.len()
+    let max_ev = pw.pair_cap
     for i in 0..n {
         let pp = pw.prev_contact_pairs[i]
         let keep = if (pp.ib & 0x80000000u32) != 0u32 {
@@ -6592,6 +6633,15 @@ priv fn pw2d_prune_stale_world_pairs(mut pw: PhysicsWorld2D, cw: view CollisionW
         if keep {
             if w != i { pw.prev_contact_pairs[w] = pp }
             w = w + 1u64
+        } else if pw.contact_events.len() < max_ev {
+            pw.contact_events.push(ContactEvent2D {
+                kind: .End,
+                body_a: Body2DId { id: pp.ia, gen: pp.ga },
+                body_b: Body2DId { id: pp.ib, gen: pp.gb },
+                point: math.Vec2.new(pp.px, pp.py),
+                normal: math.Vec2.new(pp.nx, pp.ny),
+                approach_speed: 0.0f32,
+            })
         }
     }
     while pw.prev_contact_pairs.len() > w {
@@ -6626,16 +6676,42 @@ pub fn PhysicsWorld2D.step_with_collision(
             break true
         }
     } else { false }
-    if pw.enable_sleeping && pw.awake_dyn_count == 0u64 && pw.moving_kin_count == 0u64 && !any_world_moved && !pw2d_has_live_sensor(pw) {
+    let any_world_changed = any_world_moved || cw.wake_all_sleeping || cw.has_invalidated_aabb
+    if pw.enable_sleeping && pw.awake_dyn_count == 0u64 && pw.moving_kin_count == 0u64 && !any_world_changed && !pw2d_has_live_sensor(pw) {
         for elem in mut pw.forces { elem = math.Vec2.ZERO }
         for elem in mut pw.torques { elem = 0.0f32 }
         if pw.events_dirty {
-            pw2d_prune_stale_world_pairs(mut pw, cw)
             pw2d_emit_contact_events(mut pw, pw.gravity, std.f32.clamp(raw_dt, 0.0f32, 0.05f32), true)
+            pw2d_prune_stale_world_pairs(mut pw, cw)
             pw.events_dirty = false
         }
         let _ = cw.sync_and_detect_events()
         return Physics2DStats { body_count: pw.live_count().to_u32(), active_count: 0u32, contact_count: 0u32, sensor_count: 0u32 }
+    }
+    if cw.wake_all_sleeping {
+        for bi in 0..n_bodies {
+            let b = pw.bodies[bi]
+            if b.alive && b.kind == .Dynamic && b.is_sleeping {
+                pw2d_wake_island(mut pw, b.island_id)
+            }
+        }
+        cw.wake_all_sleeping = false
+    }
+    if cw.has_invalidated_aabb {
+        pw2d_wake_aabb(mut pw, (true, cw.inv_min_x - 0.05f32, cw.inv_min_y - 0.05f32, cw.inv_max_x + 0.05f32, cw.inv_max_y + 0.05f32))
+        cw.has_invalidated_aabb = false
+    }
+    if any_world_moved {
+        for si in 0..cw.slots.len() {
+            let cs = cw.slots[si]
+            if !cs.alive || (!cs.moved_this_step && !cs.has_prev_aabb) { continue }
+            if !cs.owner_body.is_none() && pw.is_valid(cs.owner_body) { continue }
+            let ux0 = if cs.has_prev_aabb { std.f32.min(cs.prev_min_x, cs.min_x) } else { cs.min_x }
+            let uy0 = if cs.has_prev_aabb { std.f32.min(cs.prev_min_y, cs.min_y) } else { cs.min_y }
+            let ux1 = if cs.has_prev_aabb { std.f32.max(cs.prev_max_x, cs.max_x) } else { cs.max_x }
+            let uy1 = if cs.has_prev_aabb { std.f32.max(cs.prev_max_y, cs.max_y) } else { cs.max_y }
+            pw2d_wake_aabb(mut pw, (true, ux0 - 0.05f32, uy0 - 0.05f32, ux1 + 0.05f32, uy1 + 0.05f32))
+        }
     }
     let dt = std.f32.clamp(raw_dt, 0.0f32, 0.05f32)
     let grav = if pw.gravity.is_finite() { pw.gravity } else { math.Vec2.ZERO }
@@ -6664,18 +6740,6 @@ pub fn PhysicsWorld2D.step_with_collision(
     let max_wc = std.num.clamp(cw.max_colliders * 4u64, 1024u64, 65536u64)
     if pw.bullet_count > 0u32 {
         cw2d_bullet_ccd(mut pw, mut cw, grav, up_dir, dt)
-    }
-    if any_world_moved {
-        for si in 0..cw.slots.len() {
-            let cs = cw.slots[si]
-            if !cs.alive || (!cs.moved_this_step && !cs.has_prev_aabb) { continue }
-            if !cs.owner_body.is_none() && pw.is_valid(cs.owner_body) { continue }
-            let ux0 = if cs.has_prev_aabb { std.f32.min(cs.prev_min_x, cs.min_x) } else { cs.min_x }
-            let uy0 = if cs.has_prev_aabb { std.f32.min(cs.prev_min_y, cs.min_y) } else { cs.min_y }
-            let ux1 = if cs.has_prev_aabb { std.f32.max(cs.prev_max_x, cs.max_x) } else { cs.max_x }
-            let uy1 = if cs.has_prev_aabb { std.f32.max(cs.prev_max_y, cs.max_y) } else { cs.max_y }
-            pw2d_wake_aabb(mut pw, (true, ux0 - 0.05f32, uy0 - 0.05f32, ux1 + 0.05f32, uy1 + 0.05f32))
-        }
     }
 
     // Collect dynamic body-vs-world contacts using O(1) body_mirror_scratch lookup.
@@ -6751,8 +6815,8 @@ pub fn PhysicsWorld2D.step_with_collision(
         let wc = cw.world_contacts_scratch[wi]
         pw2d_record_contact_pair_key(mut pw, wc.body_idx, wc.body_gen, wc.collider.id | 0x80000000u32, wc.collider.gen, wc.point, wc.normal, wc.approach_speed, false)
     }
-    pw2d_prune_stale_world_pairs(mut pw, cw)
     pw2d_emit_contact_events(mut pw, grav, dt, true)
+    pw2d_prune_stale_world_pairs(mut pw, cw)
     pw.events_dirty = false
     for bi in 0..n_bodies {
         let b = pw.bodies[bi]
