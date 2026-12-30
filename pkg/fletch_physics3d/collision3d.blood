@@ -3783,6 +3783,105 @@ priv fn ray_vs_subshape_f64(
     }
 }
 
+priv fn hf_cell_h_f64(field: view fletch_3d.TerrainField, cx: u32, cz: u32, fx: f64, fz: f64) -> f64 {
+    let oy = field.origin().y.to_f64()
+    let ha = oy + field.height_at_vertex(cx, cz).to_f64()
+    let hb = oy + field.height_at_vertex(cx + 1u32, cz).to_f64()
+    let hd = oy + field.height_at_vertex(cx, cz + 1u32).to_f64()
+    let he = oy + field.height_at_vertex(cx + 1u32, cz + 1u32).to_f64()
+    if fx + fz <= 1.0 {
+        ha + fx * (hb - ha) + fz * (hd - ha)
+    } else {
+        he + (1.0 - fx) * (hd - he) + (1.0 - fz) * (hb - he)
+    }
+}
+
+priv fn hf_ray_stays_solid_f64(
+    field: view fletch_3d.TerrainField,
+    lo: P3DVec,
+    ld: P3DVec,
+    max_dist: f64,
+) -> bool {
+    if max_dist <= 0.0 { return true }
+    let cols = field.cols()
+    let rows = field.rows()
+    if cols < 2u32 || rows < 2u32 { return false }
+    let cs = field.cell_size().to_f64()
+    if !std.f64.is_finite(cs) || cs <= 1e-12 { return false }
+    let org = field.origin()
+    let max_x = (cols - 1u32).to_f64()
+    let max_z = (rows - 1u32).to_f64()
+    let gx0 = (lo.x - org.x.to_f64()) / cs
+    let gz0 = (lo.z - org.z.to_f64()) / cs
+    let dgx = ld.x / cs
+    let dgz = ld.z / cs
+    if !std.f64.is_finite(gx0) || !std.f64.is_finite(gz0) || !std.f64.is_finite(dgx) || !std.f64.is_finite(dgz) {
+        return false
+    }
+    if gx0 < 0.0 || gz0 < 0.0 || gx0 > max_x || gz0 > max_z { return false }
+    let gx_end = gx0 + dgx * max_dist
+    let gz_end = gz0 + dgz * max_dist
+    if !std.f64.is_finite(gx_end) || !std.f64.is_finite(gz_end) { return false }
+    if gx_end < 0.0 || gx_end > max_x || gz_end < 0.0 || gz_end > max_z { return false }
+
+    let ix0 = std.f64.floor(gx0).to_i64()
+    let iz0 = std.f64.floor(gz0).to_i64()
+    let max_cx = (cols - 2u32).to_i64()
+    let max_cz = (rows - 2u32).to_i64()
+    let cx_i = std.num.clamp(ix0, 0i64, max_cx)
+    let cz_i = std.num.clamp(iz0, 0i64, max_cz)
+    let step_x: i64 = if dgx > 0.0 { 1i64 } else if dgx < 0.0 { -1i64 } else { 0i64 }
+    let step_z: i64 = if dgz > 0.0 { 1i64 } else if dgz < 0.0 { -1i64 } else { 0i64 }
+    let inf_t = 1e308
+    let raw_dx = if dgx > 0.0 { 1.0 / dgx } else if dgx < 0.0 { -1.0 / dgx } else { inf_t }
+    let raw_dz = if dgz > 0.0 { 1.0 / dgz } else if dgz < 0.0 { -1.0 / dgz } else { inf_t }
+    let t_delta_x = if std.f64.is_finite(raw_dx) { raw_dx } else { inf_t }
+    let t_delta_z = if std.f64.is_finite(raw_dz) { raw_dz } else { inf_t }
+    let raw_mx = if dgx > 0.0 { ((cx_i + 1i64).to_f64() - gx0) / dgx } else if dgx < 0.0 { (cx_i.to_f64() - gx0) / dgx } else { inf_t }
+    let raw_mz = if dgz > 0.0 { ((cz_i + 1i64).to_f64() - gz0) / dgz } else if dgz < 0.0 { (cz_i.to_f64() - gz0) / dgz } else { inf_t }
+    let t_max_x = if std.f64.is_finite(raw_mx) { raw_mx } else { inf_t }
+    let t_max_z = if std.f64.is_finite(raw_mz) { raw_mz } else { inf_t }
+
+    let max_steps = cols.to_u64() + rows.to_u64() + 4u64
+    let t0 = 0.0
+    for _st in 0..max_steps {
+        let cx = cx_i.to_u32()
+        let cz = cz_i.to_u32()
+        let t1 = std.f64.min(max_dist, std.f64.min(t_max_x, t_max_z))
+        if !std.f64.is_finite(t1) { return false }
+        let fx0 = std.f64.clamp(gx0 + dgx * t0 - cx_i.to_f64(), 0.0, 1.0)
+        let fz0 = std.f64.clamp(gz0 + dgz * t0 - cz_i.to_f64(), 0.0, 1.0)
+        let fx1 = std.f64.clamp(gx0 + dgx * t1 - cx_i.to_f64(), 0.0, 1.0)
+        let fz1 = std.f64.clamp(gz0 + dgz * t1 - cz_i.to_f64(), 0.0, 1.0)
+        if t0 > 0.0 && lo.y + ld.y * t0 > hf_cell_h_f64(field, cx, cz, fx0, fz0) { return false }
+        let s0 = fx0 + fz0 - 1.0
+        let s1 = fx1 + fz1 - 1.0
+        if s0 * s1 < 0.0 {
+            let td = t0 + (t1 - t0) * (-s0 / (s1 - s0))
+            let fxd = std.f64.clamp(gx0 + dgx * td - cx_i.to_f64(), 0.0, 1.0)
+            let fzd = std.f64.clamp(gz0 + dgz * td - cz_i.to_f64(), 0.0, 1.0)
+            if td > 0.0 && lo.y + ld.y * td > hf_cell_h_f64(field, cx, cz, fxd, fzd) { return false }
+        }
+        if t1 > 0.0 && lo.y + ld.y * t1 > hf_cell_h_f64(field, cx, cz, fx1, fz1) { return false }
+        if t1 >= max_dist { return true }
+        t0 = t1
+        if t_max_x < t_max_z {
+            cx_i = cx_i + step_x
+            t_max_x = t_max_x + t_delta_x
+        } else if t_max_z < t_max_x {
+            cz_i = cz_i + step_z
+            t_max_z = t_max_z + t_delta_z
+        } else {
+            cx_i = cx_i + step_x
+            t_max_x = t_max_x + t_delta_x
+            cz_i = cz_i + step_z
+            t_max_z = t_max_z + t_delta_z
+        }
+        if cx_i < 0i64 || cx_i > max_cx || cz_i < 0i64 || cz_i > max_cz { return false }
+    }
+    false
+}
+
 priv fn ray_vs_slot(
     w: view CollisionWorld3D,
     o: P3DVec,
@@ -3836,28 +3935,7 @@ priv fn ray_vs_slot(
                     let ln = dv_from_v3(tf.sample_normal(lo.x.to_f32(), lo.z.to_f32()))
                     let wn = dv_norm_or(dv_to_world(ax, dv(0.0, 0.0, 0.0), ln), dv_neg(d))
                     if dv_dot(wn, d) > 0.0 { wn = dv_neg(wn) }
-                    let all_solid_hf = if max_dist <= 0.0 {
-                        true
-                    } else {
-                        let step_len = std.f64.max(tf.cell_size().to_f64() * 0.5, 1e-3)
-                        let steps = std.num.clamp(std.f64.ceil(max_dist / step_len).to_u64(), 1u64, 512u64)
-                        let stayed_solid = for st_i in 1..steps + 1u64 {
-                            let frac_s = st_i.to_f64() / steps.to_f64()
-                            let dist_s = frac_s * max_dist
-                            let sx = lo.x + ld.x * dist_s
-                            let sy = lo.y + ld.y * dist_s
-                            let sz = lo.z + ld.z * dist_s
-                            match tf.sample_height(sx.to_f32(), sz.to_f32()) {
-                                .Some(ty_s) => {
-                                    if sy > ty_s.to_f64() { break false }
-                                }
-                                .None => { break false }
-                            }
-                        } else {
-                            true
-                        }
-                        stayed_solid
-                    }
+                    let all_solid_hf = hf_ray_stays_solid_f64(tf, lo, ld, max_dist)
                     return TraceResult3D {
                         hit: true,
                         start_solid: true,

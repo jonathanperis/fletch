@@ -6195,10 +6195,11 @@ pub fn PhysicsWorld3D.apply_impulse(mut w: PhysicsWorld3D, id: Body3DId, impulse
     let idx = id.id.to_u64()
     let inv_m = w.bodies[idx].inv_mass
     if body_is_dynamic(w.bodies[idx].kind) && inv_m > 0.0f32 {
+        let masked_imp = apply_axis_lock_v3(impulse, w.bodies[idx].lock_lin_axes)
         let nv = apply_axis_lock_v3(w.bodies[idx].vel.add(impulse.scale(inv_m)), w.bodies[idx].lock_lin_axes)
         if nv.is_finite() {
             w.bodies[idx].vel = nv
-            if impulse.length_sq() > 0.0f32 { wake_body_idx(mut w, idx) }
+            if masked_imp.length_sq() > 0.0f32 { wake_body_idx(mut w, idx) }
         }
     }
 }
@@ -6238,12 +6239,13 @@ pub fn PhysicsWorld3D.apply_impulse_at_point(mut w: PhysicsWorld3D, id: Body3DId
     if body_is_dynamic(w.bodies[idx].kind) && inv_m > 0.0f32 {
         let r = world_pt.sub(w.bodies[idx].pos)
         let masked_ti = apply_axis_lock_v3(r.cross(impulse), w.bodies[idx].lock_ang_axes)
+        let masked_imp = apply_axis_lock_v3(impulse, w.bodies[idx].lock_lin_axes)
         let nv = apply_axis_lock_v3(w.bodies[idx].vel.add(impulse.scale(inv_m)), w.bodies[idx].lock_lin_axes)
         let nw = apply_axis_lock_v3(w.bodies[idx].ang_vel.add(world_inv_inertia_mul(w.bodies[idx].rot, w.bodies[idx].inv_inertia_local, masked_ti)), w.bodies[idx].lock_ang_axes)
         if nv.is_finite() && nw.is_finite() {
             w.bodies[idx].vel = nv
             w.bodies[idx].ang_vel = nw
-            if impulse.length_sq() > 0.0f32 { wake_body_idx(mut w, idx) }
+            if masked_imp.length_sq() > 0.0f32 || masked_ti.length_sq() > 0.0f32 { wake_body_idx(mut w, idx) }
         }
     }
 }
@@ -9298,15 +9300,18 @@ priv fn sphere_cast_prim_ca_f64(
     let .Some(desc) = shape3d_to_desc(sh) else { return .None }
     let verts = shape3d_hull_verts(sh, hulls, empty_v)
     let sph_d: ConvexShapeDesc3D = .Sphere { radius: r.to_f32() }
-    let step_floor = std.f64.max(1e-6, best * 1e-6)
+    let step_floor = 1e-6
     let t = 0.0
     let prev_t = 0.0
-    for _it in 0..32u64 {
+    for _it in 0..64u64 {
         let p_cur = dv_to_v3(dv_add(o, dv_scale(d, t)))
         let .Some((sep, dist, pt_a, pt_b, n_ab)) = gjk_distance_desc(sph_d, p_cur, math.Quat.IDENTITY, empty_v, desc, pos, rot, verts) else { return .None }
+        let n_b_to_a = dv_neg(dv_from_v3(n_ab))
+        let approach = -dv_dot(d, n_b_to_a)
         if !sep || dist <= 1e-4f32 {
+            if sep && t == 0.0 && approach <= 1e-6 { return .None }
             let hit_t = t
-            let hit_n = dv_neg(dv_from_v3(n_ab))
+            let hit_n = n_b_to_a
             let hit_p = dv_from_v3(pt_b)
             if !sep && t > prev_t {
                 let lo = prev_t
@@ -9331,8 +9336,6 @@ priv fn sphere_cast_prim_ca_f64(
             }
             return .Some((hit_t, hit_n, hit_p))
         }
-        let n_b_to_a = dv_neg(dv_from_v3(n_ab))
-        let approach = -dv_dot(d, n_b_to_a)
         if approach <= 1e-6 { return .None }
         let dt = dist.to_f64() / approach
         prev_t = t

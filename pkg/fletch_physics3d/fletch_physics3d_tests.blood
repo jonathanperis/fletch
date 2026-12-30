@@ -6054,6 +6054,73 @@ test "physics3d: torque lock pre-mask, kin_moved preservation, heightfield ray v
     // 6. terrain_collide_capsule_cells rejects negative height.
     let neg_cap = Capsule3D { base: math.Vec3.new(2.0f32, 5.0f32, 2.0f32), height: -1.0f32, radius: 0.5f32 }
     assert !terrain_collide_capsule_cells(heights, 5u32, 5u32, 1.0f32, math.Vec3.ZERO, neg_cap, 0.02f32).hit
+
+    // 7. Exact Heightfield DDA catches an interior narrow valley even across large grids without fixed-step undersampling.
+    let wide_h: Vec<f32> = Vec.filled(600u64 * 4u64, 5.0f32)
+    wide_h[2u64 * 600u64 + 300u64] = 0.0f32
+    let wide_tf = fletch_3d.TerrainField.new(600u32, 4u32, 1.0f32, math.Vec3.ZERO, wide_h)
+    let cw_wide = CollisionWorld3D.new(4u64)
+    let wide_hf = cw_wide.register_heightfield(move wide_tf)
+    let _whf_col = cw_wide.spawn(Collider3DDef {
+        shape: .Heightfield { field: wide_hf },
+        pos: math.Vec3.ZERO,
+        rot: math.Quat.IDENTITY,
+        motion: .Static,
+        filter: fletch_core.CollisionFilter.world_solid(),
+        surface: fletch_core.SurfacePropId.DEFAULT,
+        owner_body: Body3DId.NONE,
+        owner_node: fletch_core.NodeId.NONE,
+        user_tag: 0u64,
+    })
+    cw_wide.sync_broadphase()
+    let tr_wide = cw_wide.trace_ray(math.Vec3.new(0.5f32, 3.0f32, 2.0f32), math.Vec3.X, 598.0f32, QueryFilter3D.default())
+    assert tr_wide.hit && tr_wide.start_solid && !tr_wide.all_solid
+
+    // 8. sphere_cast_prim_ca_f64 moving away from a near-surface cylinder returns .None.
+    let empty_h: [ConvexHullSlot; 0] = []
+    assert sphere_cast_prim_ca_f64(
+        dv(1.50005, 0.0, 0.0),
+        dv(1.0, 0.0, 0.0),
+        0.5,
+        .Cylinder { radius: 1.0f32, half_height: 1.0f32 },
+        math.Vec3.ZERO,
+        math.Quat.IDENTITY,
+        empty_h,
+        10.0,
+    ) is .None
+
+    // 9. gjk_cast_prims_f64 long sweep hits a thin box cleanly (no travel-scaled stall false miss).
+    let pa_sw = make_prim_sphere_f64(dv(0.0, 0.0, 0.0), 0.1)
+    let pb_thin = make_prim_box_f64(dv(500.0, 0.0, 0.0), math.Quat.IDENTITY, dv(0.05, 1.0, 1.0))
+    let empty_pts: [math.Vec3; 0] = []
+    assert gjk_cast_prims_f64(pa_sw, empty_pts, dv(1000.0, 0.0, 0.0), pb_thin, empty_pts, 0.0, 1.0) is .Some(_)
+
+    // 10. sync_to_graph3d skips a child whose parent has zero scale (mat4_decompose_col returns 0).
+    let g_zs = fletch_core.TransformGraph3D.new()
+    let parent_zs = g_zs.spawn(fletch_core.Transform3D.from_trs(math.Vec3.ZERO, math.Quat.IDENTITY, math.Vec3.ZERO))
+    let child_zs = g_zs.spawn_child(parent_zs, fletch_core.Transform3D.from_trs(math.Vec3.new(2.0f32, 3.0f32, 4.0f32), math.Quat.IDENTITY, math.Vec3.ONE))
+    let _ = g_zs.update_world_transforms()
+    let cw_zs = CollisionWorld3D.new(4u64)
+    let col_zs = cw_zs.spawn(Collider3DDef.static_box(math.Vec3.new(9.0f32, 9.0f32, 9.0f32), math.Vec3.ONE))
+    cw_zs.slots[col_zs.id.to_u64()].owner_node = child_zs
+    assert cw_zs.sync_to_graph3d(mut g_zs) == 0u64
+
+    // 11. sync_from_physics3d updates static_sensor_count on .Dynamic -> .Static sensor promotion.
+    let pw_sp = PhysicsWorld3D.new(math.Vec3.ZERO, 4u64, 4u64)
+    let bid_sp = pw_sp.spawn(Body3DDef.box_dyn(math.Vec3.ZERO, math.Vec3.ONE, 1.0f32))
+    let cw_sp = CollisionWorld3D.new(4u64)
+    let sd_sp = Collider3DDef.static_box(math.Vec3.ZERO, math.Vec3.ONE)
+    sd_sp.motion = .Dynamic
+    sd_sp.filter = fletch_core.CollisionFilter.trigger()
+    sd_sp.owner_body = bid_sp
+    let _cid_sp = cw_sp.spawn(sd_sp)
+    assert cw_sp.static_sensor_count == 0u64
+    pw_sp.bodies[bid_sp.id.to_u64()].kind = .Static
+    let _ = cw_sp.sync_from_physics3d(pw_sp)
+    assert cw_sp.static_sensor_count == 1u64
+    pw_sp.bodies[bid_sp.id.to_u64()].kind = .Dynamic
+    let _ = cw_sp.sync_from_physics3d(pw_sp)
+    assert cw_sp.static_sensor_count == 0u64
 }
 
 
