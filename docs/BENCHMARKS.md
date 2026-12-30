@@ -88,7 +88,7 @@ Always account for **total transfer** (`.wasm` plus shared modular JS host modul
 
 | Artifact | Raw Bytes | Gzip (`-9`, Node `zlib`) | Imports | Notes |
 |---|---:|---:|---:|---|
-| `nebula_drift_web.wasm` | `310,249 B` | `120,752 B` | **0** | Playable 3D canyon flyer |
+| `nebula_drift_web.wasm` | `310,236 B` | `120,745 B` | **0** | Playable 3D canyon flyer |
 | `terra_bot_web.wasm` | `817,365 B` | `321,454 B` | **0** | Playable 3D sandbox |
 | `collision_arena_web.wasm` | `981,147 B` | `389,059 B` | **0** | 4-scenario 3D physics & CCD showcase |
 | `lantern_hollow_web.wasm` | `1,318,570 B` | `473,253 B` | **0** | 2D indie craft showcase: ShaderQuad2D, stencil masking, sample_screen refraction |
