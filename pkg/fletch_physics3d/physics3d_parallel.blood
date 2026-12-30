@@ -80,8 +80,18 @@ priv fn solve_island_color_range(
     inv_dt: f32,
     max_bias_vel: f32,
     enable_fric: bool,
+    any_lin_lock: bool,
 ) {
     if cnt == 0u64 { return }
+    if any_lin_lock {
+        physics3d_solve_aosoa_range_locked(
+            job.bodies, mut job.prep_tgs,
+            mut job.b_vx, mut job.b_vy, mut job.b_vz,
+            mut job.b_wx, mut job.b_wy, mut job.b_wz,
+            start, cnt, bias_rate, mass_scale, impulse_scale, inv_dt, max_bias_vel, enable_fric,
+        )
+        return
+    }
     if col == PHYSICS3D_OVERFLOW_COLOR {
         for pi in start..(start + cnt) {
             let _ = physics3d_solve_aosoa_block_x8(
@@ -362,17 +372,19 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
                 }
                 let imp_w = unit_n.scale(w_jn).add(t1.scale(w_jt1)).add(t2.scale(w_jt2))
                 if imp_w.is_finite() {
-                    job.b_vx[ib] = job.b_vx[ib] + imp_w.x * inv_mb
-                    job.b_vy[ib] = job.b_vy[ib] + imp_w.y * inv_mb
-                    job.b_vz[ib] = job.b_vz[ib] + imp_w.z * inv_mb
+                    let dw_vb = apply_axis_lock_v3(imp_w.scale(inv_mb), lock_lb)
+                    job.b_vx[ib] = job.b_vx[ib] + dw_vb.x
+                    job.b_vy[ib] = job.b_vy[ib] + dw_vb.y
+                    job.b_vz[ib] = job.b_vz[ib] + dw_vb.z
                     let dwb = irn_b.scale(w_jn).add(irt1_b.scale(w_jt1)).add(irt2_b.scale(w_jt2))
                     job.b_wx[ib] = job.b_wx[ib] + dwb.x
                     job.b_wy[ib] = job.b_wy[ib] + dwb.y
                     job.b_wz[ib] = job.b_wz[ib] + dwb.z
                     if !is_terrain && inv_ma > 0.0f32 {
-                        job.b_vx[ia] = job.b_vx[ia] - imp_w.x * inv_ma
-                        job.b_vy[ia] = job.b_vy[ia] - imp_w.y * inv_ma
-                        job.b_vz[ia] = job.b_vz[ia] - imp_w.z * inv_ma
+                        let dw_va = apply_axis_lock_v3(imp_w.scale(inv_ma), lock_la)
+                        job.b_vx[ia] = job.b_vx[ia] - dw_va.x
+                        job.b_vy[ia] = job.b_vy[ia] - dw_va.y
+                        job.b_vz[ia] = job.b_vz[ia] - dw_va.z
                         let dwa = irn_a.scale(w_jn).add(irt1_a.scale(w_jt1)).add(irt2_a.scale(w_jt2))
                         job.b_wx[ia] = job.b_wx[ia] - dwa.x
                         job.b_wy[ia] = job.b_wy[ia] - dwa.y
@@ -383,8 +395,8 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
 
             job.prep_tgs.ia[dst] = if is_terrain { 0xFFFFFFFFu32 } else { ia.to_u32() }
             job.prep_tgs.ib[dst] = ib.to_u32()
-            job.prep_tgs.inv_ma[dst] = if lock_la == 7u8 { 0.0f32 } else { inv_ma }
-            job.prep_tgs.inv_mb[dst] = if lock_lb == 7u8 { 0.0f32 } else { inv_mb }
+            job.prep_tgs.inv_ma[dst] = inv_ma
+            job.prep_tgs.inv_mb[dst] = inv_mb
             job.prep_tgs.nx[dst] = unit_n.x; job.prep_tgs.ny[dst] = unit_n.y; job.prep_tgs.nz[dst] = unit_n.z
             job.prep_tgs.t1x[dst] = t1.x; job.prep_tgs.t1y[dst] = t1.y; job.prep_tgs.t1z[dst] = t1.z
             job.prep_tgs.t2x[dst] = t2.x; job.prep_tgs.t2y[dst] = t2.y; job.prep_tgs.t2z[dst] = t2.z
@@ -434,8 +446,8 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
             let hard_cnt = job.prep_tgs.col_hard_count[col].to_u64()
             let soft_cnt = cnt - hard_cnt
             if cnt == 0u64 { continue }
-            solve_island_color_range(mut job, col, start, hard_cnt, 0.0f32, 1.0f32, 0.0f32, inv_dt, 4.0f32, true)
-            solve_island_color_range(mut job, col, start + hard_cnt, soft_cnt, soft_bias, soft_ms, soft_is, inv_dt, 2.0f32, true)
+            solve_island_color_range(mut job, col, start, hard_cnt, 0.0f32, 1.0f32, 0.0f32, inv_dt, 4.0f32, true, any_lin_lock)
+            solve_island_color_range(mut job, col, start + hard_cnt, soft_cnt, soft_bias, soft_ms, soft_is, inv_dt, 2.0f32, true, any_lin_lock)
         }
         if n_j > 0u64 {
             for i in 0..b_len {
@@ -538,7 +550,7 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
                 let start = job.prep_tgs.col_start[col].to_u64()
                 let hard_cnt = job.prep_tgs.col_hard_count[col].to_u64()
                 if hard_cnt == 0u64 { continue }
-                solve_island_color_range(mut job, col, start, hard_cnt, split_bias_rate, 1.0f32, 0.0f32, inv_dt, 4.0f32, false)
+                solve_island_color_range(mut job, col, start, hard_cnt, split_bias_rate, 1.0f32, 0.0f32, inv_dt, 4.0f32, false, any_lin_lock)
             }
         }
         for i in 0..b_len {
@@ -586,7 +598,7 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
                 let soft_cnt = job.prep_tgs.col_count[col].to_u64() - hard_cnt
                 if soft_cnt == 0u64 { continue }
                 let soft_start = start + hard_cnt
-                solve_island_color_range(mut job, col, soft_start, soft_cnt, 0.0f32, 1.0f32, 0.0f32, inv_dt, 0.0f32, true)
+                solve_island_color_range(mut job, col, soft_start, soft_cnt, 0.0f32, 1.0f32, 0.0f32, inv_dt, 0.0f32, true, any_lin_lock)
             }
             for i in 0..b_len {
                 if job.body_counts[i] > 0u32 && job.bodies[i].inv_mass > 0.0f32 {

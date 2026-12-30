@@ -9180,10 +9180,6 @@ static int32_t vk_shader_draw_quads_ex(
     uint32_t bm = win->blend_mode < 7u ? win->blend_mode : 0u;
     uint32_t sm = win->stencil_mode <= 4u ? win->stencil_mode : 0u;
     VkPipeline sh_pipe = vk_get_2d_st_pipe(win, ss->is_quad ? 2u : 1u, slot, gen, is_hdr, is_msaa, bm, sm);
-    if (sh_pipe == VK_NULL_HANDLE && is_msaa) {
-        is_msaa = 0;
-        sh_pipe = vk_get_2d_st_pipe(win, ss->is_quad ? 2u : 1u, slot, gen, is_hdr, 0, bm, sm);
-    }
     if (sh_pipe == VK_NULL_HANDLE) return 0;
     VkRenderPass sh_rp = vk_active_rp(win, do_clear, is_msaa, is_hdr);
     VkRenderPassBeginInfo rpbi = {
@@ -9444,10 +9440,6 @@ int32_t FLETCH_VK_FN(shader_draw_tex_depth)(
     uint32_t bm = win->blend_mode < 7u ? win->blend_mode : 0u;
     uint32_t sm = win->stencil_mode <= 4u ? win->stencil_mode : 0u;
     VkPipeline sh_pipe = vk_get_2d_st_pipe(win, ss->is_quad ? 2u : 1u, slot, gen, is_hdr, is_msaa, bm, sm);
-    if (sh_pipe == VK_NULL_HANDLE && is_msaa) {
-        is_msaa = 0;
-        sh_pipe = vk_get_2d_st_pipe(win, ss->is_quad ? 2u : 1u, slot, gen, is_hdr, 0, bm, sm);
-    }
     if (sh_pipe == VK_NULL_HANDLE) return 0;
     VkRenderPass sh_rp = vk_active_rp(win, do_clear, is_msaa, is_hdr);
     VkRenderPassBeginInfo rpbi = {
