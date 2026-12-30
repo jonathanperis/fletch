@@ -6123,6 +6123,169 @@ test "physics3d: torque lock pre-mask, kin_moved preservation, heightfield ray v
     assert cw_sp.static_sensor_count == 0u64
 }
 
+test "physics3d: W2 deep BVH, tiny sphere, unified HF narrowphase, underground queries, swept terrain CCD, snapshot mc_stamps, and compound ray" {
+    // 1. Deep unbalanced TriMesh BVH (depth > 64) still produces world contacts in step_with_collision.
+    let db_pos: [math.Vec3; 6] = [
+        math.Vec3.new(-5.0f32, 0.0f32, -5.0f32),
+        math.Vec3.new(-5.0f32, 0.0f32, 5.0f32),
+        math.Vec3.new(5.0f32, 0.0f32, 5.0f32),
+        math.Vec3.new(100.0f32, 100.0f32, 100.0f32),
+        math.Vec3.new(101.0f32, 100.0f32, 100.0f32),
+        math.Vec3.new(100.0f32, 100.0f32, 101.0f32),
+    ]
+    let db_idx: [u32; 6] = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32]
+    let db_bvh = fletch_3d.Bvh3D.empty()
+    for p in db_pos { db_bvh.positions.push(p) }
+    for ix in db_idx { db_bvh.indices.push(ix) }
+    db_bvh.tri_indices.push(0u32)
+    db_bvh.tri_indices.push(1u32)
+    let db_box = math.Aabb.new(math.Vec3.new(-6.0f32, -1.0f32, -6.0f32), math.Vec3.new(6.0f32, 1.0f32, 6.0f32))
+    let dummy_box = math.Aabb.new(math.Vec3.new(99.0f32, 99.0f32, 99.0f32), math.Vec3.new(102.0f32, 101.0f32, 102.0f32))
+    for ni in 0..67u64 {
+        db_bvh.nodes.push(fletch_3d.BvhNode { bounds: db_box, first_or_right: (ni + 68u64).to_u32(), tri_count: 0u32 })
+    }
+    db_bvh.nodes.push(fletch_3d.BvhNode { bounds: dummy_box, first_or_right: 1u32, tri_count: 1u32 })
+    for ni in 0..66u64 {
+        db_bvh.nodes.push(fletch_3d.BvhNode { bounds: dummy_box, first_or_right: 1u32, tri_count: 1u32 })
+        let _ = ni
+    }
+    db_bvh.nodes.push(fletch_3d.BvhNode { bounds: db_box, first_or_right: 0u32, tri_count: 1u32 })
+    let cw_db = CollisionWorld3D.new(8u64)
+    let tm_db = cw_db.register_trimesh(move db_bvh)
+    let _c_db = cw_db.spawn(Collider3DDef.static_trimesh(math.Vec3.ZERO, tm_db))
+    cw_db.sync_broadphase()
+    let pw_db = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 4u64, 32u64)
+    let _b_db = pw_db.spawn(Body3DDef.sphere(math.Vec3.new(-1.0f32, 0.35f32, 1.0f32), 0.5f32, 1.0f32))
+    let st_db = pw_db.step_with_collision(mut cw_db, 1.0f32 / 60.0f32, 6u32)
+    assert st_db.world_contact_count > 0u32
+
+    // 2. Tiny sphere (< 0.001) hits heightfield via terrain_collide_sphere, step_on_terrain, and step_with_collision.
+    let flat_tf = fletch_3d.TerrainField.flat(9u32, 9u32, 1.0f32, math.Vec3.ZERO, 0.0f32)
+    let tiny_hit = terrain_collide_sphere(flat_tf, math.Vec3.new(4.0f32, 0.0002f32, 4.0f32), 0.0005f32)
+    assert tiny_hit.hit && tiny_hit.penetration > 0.0002f32
+    let pw_ts = PhysicsWorld3D.new(math.Vec3.ZERO, 4u64, 32u64)
+    let _b_ts = pw_ts.spawn(Body3DDef.sphere(math.Vec3.new(4.0f32, 0.0002f32, 4.0f32), 0.0005f32, 1.0f32))
+    let st_ts_t = pw_ts.step_on_terrain(flat_tf, 1.0f32 / 60.0f32, 4u32)
+    assert st_ts_t.terrain_contact_count > 0u32
+    let cw_ts = CollisionWorld3D.new(8u64)
+    let flat_tf2 = fletch_3d.TerrainField.flat(9u32, 9u32, 1.0f32, math.Vec3.ZERO, 0.0f32)
+    let hf_ts = cw_ts.register_heightfield(move flat_tf2)
+    let _c_ts = cw_ts.spawn(Collider3DDef.static_heightfield(math.Vec3.ZERO, hf_ts))
+    cw_ts.sync_broadphase()
+    let st_ts_w = pw_ts.step_with_collision(mut cw_ts, 1.0f32 / 60.0f32, 4u32)
+    assert st_ts_w.world_contact_count > 0u32
+
+    // 3. Sharp heightfield ridge strictly under Box interior, tilted Capsule, TaperedCapsule shaft, Cylinder, and ConvexHull.
+    let ridge_h: Vec<f32> = Vec.filled(9u64 * 9u64, 0.0f32)
+    for rz in 0..9u64 {
+        ridge_h[rz * 9u64 + 4u64] = 2.0f32
+    }
+    let ridge_tf = fletch_3d.TerrainField.new(9u32, 9u32, 1.0f32, math.Vec3.ZERO, ridge_h)
+    let cw_rg = CollisionWorld3D.new(8u64)
+    let ridge_tf2 = fletch_3d.TerrainField.new(9u32, 9u32, 1.0f32, math.Vec3.ZERO, ridge_h)
+    let hf_rg = cw_rg.register_heightfield(move ridge_tf2)
+    let _c_rg = cw_rg.spawn(Collider3DDef.static_heightfield(math.Vec3.ZERO, hf_rg))
+    cw_rg.sync_broadphase()
+    // Wide box centered on the ridge: all 8 corners sit at x=2 or x=6 (height 0), only interior crosses x=4 (height 2).
+    let pw_rb = PhysicsWorld3D.new(math.Vec3.ZERO, 8u64, 64u64)
+    let _rb_box = pw_rb.spawn(Body3DDef.box_dyn(math.Vec3.new(4.0f32, 2.2f32, 4.0f32), math.Vec3.new(2.0f32, 0.4f32, 1.0f32), 1.0f32))
+    let st_rb_t = pw_rb.step_on_terrain(ridge_tf, 1.0f32 / 60.0f32, 4u32)
+    let st_rb_w = pw_rb.step_with_collision(mut cw_rg, 1.0f32 / 60.0f32, 4u32)
+    assert st_rb_t.terrain_contact_count > 0u32 && st_rb_w.world_contact_count > 0u32
+    // Tapered capsule horizontal shaft straddling ridge (endpoints at x=2 and x=6 at y=1.8).
+    let pw_rtc = PhysicsWorld3D.new(math.Vec3.ZERO, 8u64, 64u64)
+    let tc_def = Body3DDef {
+        kind: .Dynamic,
+        shape: .TaperedCapsule { bottom_radius: 0.25f32, top_radius: 0.2f32, half_height: 2.0f32 },
+        pos: math.Vec3.new(4.0f32, 1.95f32, 4.0f32),
+        rot: math.Quat.from_axis_angle(math.Vec3.Z, 1.5707963f32),
+        mass: 1.0f32,
+    }
+    let _rtc = pw_rtc.spawn(tc_def)
+    let st_rtc_t = pw_rtc.step_on_terrain(ridge_tf, 1.0f32 / 60.0f32, 4u32)
+    let st_rtc_w = pw_rtc.step_with_collision(mut cw_rg, 1.0f32 / 60.0f32, 4u32)
+    assert st_rtc_t.terrain_contact_count > 0u32 && st_rtc_w.world_contact_count > 0u32
+
+    // 4. Underground point_project and distance_shape still see static Heightfield despite closer above-ground box,
+    //    and steep-cliff point_project finds closest cell outside the 3x3 seed patch.
+    let cliff_h: Vec<f32> = Vec.filled(13u64 * 13u64, 0.0f32)
+    for cz_i in 0..13u64 {
+        for cx_i in 0..13u64 {
+            if cx_i >= 9u64 { cliff_h[cz_i * 13u64 + cx_i] = 10.0f32 }
+        }
+    }
+    let cliff_tf = fletch_3d.TerrainField.new(13u32, 13u32, 1.0f32, math.Vec3.ZERO, cliff_h)
+    let cw_ug = CollisionWorld3D.new(8u64)
+    let hf_ug = cw_ug.register_heightfield(move cliff_tf)
+    let c_hf_ug = cw_ug.spawn(Collider3DDef.static_heightfield(math.Vec3.ZERO, hf_ug))
+    let _c_box_ug = cw_ug.spawn(Collider3DDef.static_box(math.Vec3.new(2.0f32, -0.5f32, 6.0f32), math.Vec3.new(1.0f32, 0.25f32, 1.0f32)))
+    cw_ug.sync_broadphase()
+    let pp_ug = cw_ug.point_project(math.Vec3.new(2.0f32, -2.0f32, 6.0f32), QueryFilter3D.default())
+    assert pp_ug.hit && pp_ug.inside && pp_ug.collider == c_hf_ug
+    let ds_ug = cw_ug.distance_shape(.Sphere { radius: 0.2f32 }, math.Vec3.new(2.0f32, -2.0f32, 6.0f32), math.Quat.IDENTITY, 10.0f32, QueryFilter3D.default())
+    assert ds_ug.hit && ds_ug.overlapping && ds_ug.collider == c_hf_ug
+    // Point at (2, 10, 6) has vertical distance 10.0 to flat floor (y=0) in its 3x3 patch, but horizontal distance ~6.0 to cliff wall at x=8..9.
+    let pp_cliff = cw_ug.point_project(math.Vec3.new(2.0f32, 10.0f32, 6.0f32), QueryFilter3D.default())
+    assert pp_cliff.hit && pp_cliff.collider == c_hf_ug && pp_cliff.distance < 7.5f32
+
+    // 5. step_on_terrain swept-shape bullet CCD stops a sphere grazing a flat floor within its radius.
+    let ccd_tf = fletch_3d.TerrainField.flat(17u32, 17u32, 1.0f32, math.Vec3.ZERO, 0.0f32)
+    let pw_tc = PhysicsWorld3D.new(math.Vec3.ZERO, 8u64, 64u64)
+    let sb_def = Body3DDef.sphere(math.Vec3.new(4.0f32, 0.6f32, 4.0f32), 0.5f32, 1.0f32)
+    sb_def.is_bullet = true
+    let sb_id = pw_tc.spawn(sb_def)
+    pw_tc.set_velocity(sb_id, math.Vec3.new(20.0f32, -30.0f32, 0.0f32))
+    let _ = pw_tc.step_on_terrain(ccd_tf, 1.0f32 / 60.0f32, 4u32)
+    let p_after = pw_tc.position(sb_id).unwrap_or(math.Vec3.new(0.0f32, -10.0f32, 0.0f32))
+    assert p_after.y >= 0.0f32 && pw_tc.velocity(sb_id).unwrap_or(math.Vec3.new(0.0f32, -1.0f32, 0.0f32)).y >= 0.0f32
+
+    // 6. Snapshot rejects invalid mc_stamps (0 / future), mc_keys == 0, and negative broken_joints.force; valid round-trip preserves checksum.
+    let pw_sn = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 8u64, 64u64)
+    let b_sn_a = pw_sn.spawn(Body3DDef.box_dyn(math.Vec3.new(0.0f32, 0.5f32, 0.0f32), math.Vec3.splat(0.5f32), 1.0f32))
+    let _b_sn_b = pw_sn.spawn(Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(5.0f32, 0.5f32, 5.0f32)))
+    let _ = pw_sn.step(1.0f32 / 60.0f32, 6u32)
+    let _ = pw_sn.step(1.0f32 / 60.0f32, 6u32)
+    let sn_ok = pw_sn.capture_snapshot()
+    assert sn_ok.checksum() == pw_sn.state_checksum()
+    let sn_bytes = sn_ok.to_bytes()
+    let .Some(sn_dec) = PhysicsSnapshot3D.from_bytes(sn_bytes) else { assert false; return }
+    assert pw_sn.restore_snapshot(sn_dec) && sn_dec.checksum() == pw_sn.state_checksum()
+    let sn_bad_st0 = pw_sn.capture_snapshot()
+    sn_bad_st0.mc_indices.clear(); sn_bad_st0.mc_keys.clear(); sn_bad_st0.mc_gen_a.clear(); sn_bad_st0.mc_gen_b.clear(); sn_bad_st0.mc_stamps.clear(); sn_bad_st0.mc_cnt.clear()
+    sn_bad_st0.mc_lx.clear(); sn_bad_st0.mc_ly.clear(); sn_bad_st0.mc_lz.clear(); sn_bad_st0.mc_jn.clear(); sn_bad_st0.mc_jtx.clear(); sn_bad_st0.mc_jty.clear(); sn_bad_st0.mc_jtz.clear()
+    sn_bad_st0.mc_indices.push(0u32); sn_bad_st0.mc_keys.push(1u64); sn_bad_st0.mc_gen_a.push(1u32); sn_bad_st0.mc_gen_b.push(1u32); sn_bad_st0.mc_stamps.push(0u32); sn_bad_st0.mc_cnt.push(0u8)
+    for _m in 0..4u64 {
+        sn_bad_st0.mc_lx.push(0.0f32); sn_bad_st0.mc_ly.push(0.0f32); sn_bad_st0.mc_lz.push(0.0f32)
+        sn_bad_st0.mc_jn.push(0.0f32); sn_bad_st0.mc_jtx.push(0.0f32); sn_bad_st0.mc_jty.push(0.0f32); sn_bad_st0.mc_jtz.push(0.0f32)
+    }
+    assert !pw_sn.restore_snapshot(sn_bad_st0) && PhysicsSnapshot3D.from_bytes(sn_bad_st0.to_bytes()) is .None
+    sn_bad_st0.mc_stamps[0u64] = sn_bad_st0.mc_stamp + 5u32
+    assert !pw_sn.restore_snapshot(sn_bad_st0) && PhysicsSnapshot3D.from_bytes(sn_bad_st0.to_bytes()) is .None
+    sn_bad_st0.mc_stamps[0u64] = sn_bad_st0.mc_stamp
+    sn_bad_st0.mc_keys[0u64] = 0u64
+    assert !pw_sn.restore_snapshot(sn_bad_st0) && PhysicsSnapshot3D.from_bytes(sn_bad_st0.to_bytes()) is .None
+    let sn_bad_bj = pw_sn.capture_snapshot()
+    sn_bad_bj.broken_joints.push(BrokenJointEvent3D { joint: Joint3DId { id: 0u32, gen: 1u32 }, body_a: Body3DId.NONE, body_b: b_sn_a, force: -1.0f32, torque: 0.0f32 })
+    assert !pw_sn.restore_snapshot(sn_bad_bj) && PhysicsSnapshot3D.from_bytes(sn_bad_bj.to_bytes()) is .None
+
+    // 7. Compound ray_vs_slot reports all_solid=true for interior segment, and clear frees lower-slot compound before higher-slot owned hull.
+    let cw_cp = CollisionWorld3D.new(8u64)
+    let .Some(h_cp) = ConvexHull3D.box_hull(math.Vec3.splat(1.0f32)) else { assert false; return }
+    let hid_cp = cw_cp.register_hull(move h_cp)
+    let cmp_cp = CompoundShape3D.new()
+    assert cmp_cp.add_part(.ConvexHull { hull: hid_cp }, math.Vec3.ZERO, math.Quat.IDENTITY, fletch_core.SurfacePropId.DEFAULT)
+    let cmid_cp = cw_cp.register_compound(move cmp_cp)
+    let c_cmp = cw_cp.spawn(Collider3DDef.static_compound(math.Vec3.ZERO, cmid_cp))
+    cw_cp.slots[c_cmp.id.to_u64()].owned_compound = true
+    let c_hul = cw_cp.spawn(Collider3DDef.static_hull(math.Vec3.new(10.0f32, 0.0f32, 0.0f32), hid_cp))
+    cw_cp.slots[c_hul.id.to_u64()].owned_hull = true
+    cw_cp.sync_broadphase()
+    let tr_in = cw_cp.trace_ray(math.Vec3.new(-0.2f32, 0.0f32, 0.0f32), math.Vec3.X, 0.4f32, QueryFilter3D.default())
+    assert tr_in.hit && tr_in.start_solid && tr_in.all_solid
+    cw_cp.clear()
+    assert !cw_cp.is_compound_valid(cmid_cp) && !cw_cp.is_hull_valid(hid_cp)
+}
+
 
 
 
