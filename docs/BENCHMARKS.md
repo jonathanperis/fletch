@@ -5,7 +5,7 @@ All benchmarks run with release optimization (`--release`, LLVM `-O3`, ThinLTO f
 ## 1. Test Environments & Methodology
 
 - **Linux CPU / Head-to-Head Host:** Linux `6.8.0-155-generic x86_64`, AMD EPYC 9355P (4 vCPU, 15 GiB RAM), `Ubuntu clang 18.1.3` (`-O3 -march=x86-64-v3`, AVX2/FMA/F16C, AVX-512 off), `blood 0.0.22 --release`.
-- **macOS GPU Host:** Apple M1 (`arm64`, 8 cores, 16 GB RAM), Darwin `27.3.0`, Metal offscreen (`800×600`, zero-mutex 3-slot staging ring, all 3 slots warmed prior to timing, 20 timed iterations).
+- **macOS GPU Host:** Apple M1 (`arm64`, 8 cores, 16 GiB RAM), Darwin `27.3.0`, Metal offscreen (`800×600`, zero-mutex 3-slot staging ring, all 3 slots warmed prior to timing, 20 timed iterations).
 - **Methodology:** Head-to-head runs perform `1` warmup + `5` timed runs and report the **median**. External competitor binaries are pinned at exact commits and built from source on the same machine and ISA (the C/C++ reference harnesses are unvendored external builds reproducible from the documented commits and flags).
 
 Pinned competitor baselines used in Section 2:
@@ -15,7 +15,7 @@ Pinned competitor baselines used in Section 2:
 
 ## 2. Head-to-Head vs Box2D, Jolt Physics & Raylib
 
-Measured on AMD EPYC 9355P (4 distinct physical cores, `Thread(s) per core: 1`, `taskset -c 0-3` for MT runs, Fletch commit `c5193cae`).
+Measured on AMD EPYC 9355P (4 distinct physical cores, `Thread(s) per core: 1`, `taskset -c 0-3` for MT runs, Fletch commit `c5193cae`, `2026-12-28`, pre-`v0.1.0-beta.15–beta.19` physics/BVH fixes).
 
 ### 2D Physics & Queries (`fletch_physics2d` vs Box2D `v3.2.0`)
 
@@ -65,7 +65,7 @@ Fletch uses `begin_island_step` + solve loop (`1T`) vs `provide { std.tasks.Pool
 
 ### Metal 2D BunnyMark (Apple M1, `--release`, 3-slot warmed ring)
 
-> *Note:* The directional Raylib `v6.2` footnote below compares a macOS **OpenGL** build with unpinned commit/flags against Fletch direct-to-**Metal**; treat it as directional rather than an apples-to-apples cross-API benchmark.
+> *Note:* Captured on `v0.1.0-beta.14–15` / `c5193cae` baselines. The directional Raylib `v6.2` footnote below compares a macOS **OpenGL** build with unpinned commit/flags against Fletch direct-to-**Metal**; treat it as directional rather than an apples-to-apples cross-API benchmark.
 
 | Bunnies | Vertices | `step` | `per_quad` | `bulk` | `bulk` FPS |
 |---:|---:|---:|---:|---:|---:|
@@ -84,15 +84,15 @@ Fletch uses `begin_island_step` + solve loop (`1T`) vs `provide { std.tasks.Pool
 
 ## 4. Web Payload & Frame Times (`--release --opt z`, ThinLTO)
 
-Always account for **total transfer** (`.wasm` plus shared modular JS host modules). Every `.wasm` artifact instantiates with **zero JS host imports** (`WebAssembly.instantiate(bytes, {})`).
+Always account for **total transfer** (`.wasm` plus shared modular JS host modules). Sizes use decimal SI units (`1 KB = 1,000 B`), matching `site/src/data/wasm-sizes.json` and `site/src/data/web-host-sizes.json`. Byte counts track `HEAD` CI builds; steady-state frame times below were captured on `v0.1.0-beta.18` (`a9c21238`). Every `.wasm` artifact instantiates with **zero JS host imports** (`WebAssembly.instantiate(bytes, {})`).
 
 | Artifact | Raw Bytes | Gzip (`-9`, Node `zlib`) | Imports | Notes |
 |---|---:|---:|---:|---|
-| `nebula_drift_web.wasm` | `317,307 B` | `122,427 B` | **0** | Playable 3D canyon flyer (CI harness) |
+| `nebula_drift_web.wasm` | `317,307 B` | `123,858 B` | **0** | Playable 3D canyon flyer (CI harness) |
 | `terra_bot_web.wasm` | `865,035 B` | `340,559 B` | **0** | Playable 3D alpine sandbox (flagship) |
-| `collision_arena_web.wasm` | `1,029,125 B` | `406,622 B` | **0** | 4-scenario 3D physics & CCD showcase (flagship) |
-| `lantern_hollow_web.wasm` | `1,334,850 B` | `475,412 B` | **0** | 2D craft showcase: ShaderQuad2D, stencil, sample_screen, sample_aux (flagship) |
-| `fletch_web.wasm` | `1,667,475 B` | `573,056 B` | **0** | PBR diorama + GPU skeletal skinning harness (CI harness) |
+| `collision_arena_web.wasm` | `1,029,093 B` | `406,608 B` | **0** | 4-scenario 3D physics & CCD showcase (flagship) |
+| `lantern_hollow_web.wasm` | `1,334,850 B` | `477,856 B` | **0** | 2D craft showcase: ShaderQuad2D, stencil, sample_screen, sample_aux (flagship) |
+| `fletch_web.wasm` | `1,667,475 B` | `579,387 B` | **0** | PBR diorama + GPU skeletal skinning harness (CI harness) |
 | `bridge.mjs` *(initial WebGPU host)* | `144,313 B` | `32,974 B` | — | Core WebGPU + input + audio host |
 | `wgsl.mjs` *(initial WebGPU shaders)* | `78,259 B` | `17,055 B` | — | WGSL shader modules |
 | `audio_worklet.js` *(initial audio)* | `3,885 B` | `1,107 B` | — | `1024`-frame low-water AudioWorklet ring |
@@ -113,7 +113,7 @@ Always account for **total transfer** (`.wasm` plus shared modular JS host modul
 
 ## 5. Pure-Blood Subsystem Microbenchmarks (`--release`)
 
-> *Note:* Subsystem microbenchmarks below were captured on mixed-shape/earlier revisions and differ in iteration count and scene setup from the matched-seed head-to-head workloads in Section 2.
+> *Note:* Subsystem microbenchmarks below are `v0.1.0-beta.10–14` milestone captures on mixed-shape/earlier revisions and differ in iteration count and scene setup from the matched-seed head-to-head workloads in Section 2.
 
 ### Physics (`fletch_physics2d`, `fletch_physics3d`)
 
@@ -199,7 +199,18 @@ Always account for **total transfer** (`.wasm` plus shared modular JS host modul
 | `InputReplay.to_bytes` / `from_bytes` (1,000 frames) | Apple M1 | **`0.012 / 0.013 ms`** | `"FRPL"` v1 (`44,020 B`) |
 | `ui_studio_virtual_list_100k_1000` (100k rows) | Apple M1 | **`14.8 ns/pass`** | Zero alloc visible range |
 
-## 6. Static Loop & Bounds Proofs (`--prove`)
+## 6. Production Application Workload (`Super Mango Whimsy`)
+
+Measured on **Apple M1** (Google Chrome 159 hardware Metal, `1280×720`, Super Mango Whimsy PR `#118` @ `78039a22`, `2026-12-30`, pinned to Fletch `v0.1.0-beta.18` @ `a9c21238`):
+
+| Metric | Value | Notes |
+|---|---|---|
+| WebGPU frame rate | **`60.15 fps`** (`16.63 ms` avg, `18.6 ms` p95) | `35/35` stages, `4/4` portraits, `0` errors, `Δpipelines = 0` across 240-frame walk + 8 switches |
+| WebGL2 frame rate | **`55.1 fps`** (`18.15 ms` avg) | Fallback path, `Δshaders = 0` |
+| Wasm32 payload (`--release --opt z`, ThinLTO) | `3.75 MB` raw / `1.43 MB` gz | `beta.16` PR `#76` (`3,753,473 B` / `1,434,416 B` gz); `0` JS imports, `43` exports (`1 KB = 1,000 B`) |
+| Native Metal (`mango_mac` release) | `7/7` worlds pass (`m_fail = 0`, `t_fail = 0`) | `w5_p1` (`y >= 90`) luminance parity: `|ΔmeanY| = 0.46` vs WebGPU, `0.06` vs WebGL2 (with PR `#117` DAG `bloom_up`) |
+
+## 7. Static Loop & Bounds Proofs (`--prove`)
 
 Fletch maintains a canonical list of `92` hot-loop kernels in [ci/prove_kernels.txt](../ci/prove_kernels.txt). Linux CI executes `blood profile <fn> --prove` standalone on every entry and asserts both non-vacuous proof output (`'(^|[^0-9])[1-9][0-9]* proved([^0-9]|$)'`) and zero residual checks (`'(^|[^0-9])0 checked([^0-9]|$)'`).
 
@@ -210,12 +221,12 @@ export PATH="$HOME/.blood/bin:$PATH"
 bash scripts/verify_prove_kernels.sh
 ```
 
-## 7. How to Reproduce
+## 8. How to Reproduce
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 
-# Native GPU & subsystem harnesses
+# Native GPU & subsystem harnesses (macOS-only; requires fletch_mac/Metal)
 blood build showcase.main --release -o /tmp/showcase_rel
 FLETCH_BENCH_BUNNIES=50000 /tmp/showcase_rel
 FLETCH_BENCH_BUNNIES=100000 /tmp/showcase_rel

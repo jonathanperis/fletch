@@ -31,7 +31,7 @@ Coverage spans physics solvers (`physics3d_solve_aosoa_block_x8`, `physics2d_sol
 
 ## Honest Head-to-Head Benchmarks
 
-Measured on **AMD EPYC 9355P** (Ubuntu 24.04, Clang 18.1.3 `-O3 -march=x86-64-v3`, `blood 0.0.22 --release`, commit `c5193cae`), `1` warmup + `5` timed runs (median reported). Jolt `v5.7.0` built with `-DPROFILER_IN_DEBUG_AND_RELEASE=OFF -DDEBUG_RENDERER_IN_DEBUG_AND_RELEASE=OFF -DUSE_ASSERTS=OFF`.
+Measured on **AMD EPYC 9355P** (Ubuntu 24.04, Clang 18.1.3 `-O3 -march=x86-64-v3`, `blood 0.0.22 --release`, commit `c5193cae`, `2026-12-28`, pre-`v0.1.0-beta.15–beta.19` physics/BVH fixes), `1` warmup + `5` timed runs (median reported). External C/C++ reference harnesses are unvendored builds reproducible from the documented commits and flags in `docs/BENCHMARKS.md` §1. Jolt `v5.7.0` built with `-DPROFILER_IN_DEBUG_AND_RELEASE=OFF -DDEBUG_RENDERER_IN_DEBUG_AND_RELEASE=OFF -DUSE_ASSERTS=OFF`.
 
 | Workload | Fletch (`c5193cae`) | Competitor | Ratio (`Fletch / Comp.`) |
 |---|---:|---:|---:|
@@ -74,6 +74,7 @@ GitHub Actions executes every required check automatically, with explicit bounda
 ## Reproduce Locally
 
 ```sh
+# macOS-only: showcase.main targets fletch_mac / Metal
 blood build showcase.main --release -o /tmp/showcase_rel
 FLETCH_BENCH_BUNNIES=250000 /tmp/showcase_rel
 FLETCH_BENCH_ENGINE=1 /tmp/showcase_rel
