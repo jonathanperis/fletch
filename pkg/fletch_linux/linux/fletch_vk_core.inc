@@ -634,12 +634,12 @@ static const char *const kFletchVkVs3D =
     "        vec3 vBase = vHdr ? srgbToLin3(baseRgb) : baseRgb;\n"
     "        vec3 vEm = vHdr ? srgbToLin3(u.mat_emissive.rgb) : u.mat_emissive.rgb;\n"
     "        vec3 specTint = vec3(1.0) + (vBase - vec3(1.0)) * metal;\n"
-    "        vec3 other = vBase * (u.ambient.rgb * u.ambient.w);\n"
+    "        vec3 other = vBase * (u.ambient.rgb * max(u.ambient.w, 0.0));\n"
     "        vec3 dir0 = evalLight(a_pos, nn, vdir, vBase, diffFactor, specTint, shininess, u.mat_pbr.z, u.l0_pk, u.l0_dr, u.l0_ci, u.l0_cp);\n"
     "        other += evalLight(a_pos, nn, vdir, vBase, diffFactor, specTint, shininess, u.mat_pbr.z, u.l1_pk, u.l1_dr, u.l1_ci, u.l1_cp);\n"
     "        other += evalLight(a_pos, nn, vdir, vBase, diffFactor, specTint, shininess, u.mat_pbr.z, u.l2_pk, u.l2_dr, u.l2_ci, u.l2_cp);\n"
     "        other += evalLight(a_pos, nn, vdir, vBase, diffFactor, specTint, shininess, u.mat_pbr.z, u.l3_pk, u.l3_dr, u.l3_ci, u.l3_cp);\n"
-    "        other += vEm * u.mat_pbr.w;\n"
+    "        other += vEm * max(u.mat_pbr.w, 0.0);\n"
     "        if (env.shadow_params.x < 0.5) {\n"
     "            vec3 sum = other + dir0;\n"
     "            float v_max = vHdr ? 65504.0 : 1.0;\n"
@@ -786,12 +786,12 @@ static const char *const kFletchVkVs3DInst =
     "        vec3 vBase = vHdr ? srgbToLin3(baseRgb) : baseRgb;\n"
     "        vec3 vEm = vHdr ? srgbToLin3(u.mat_emissive.rgb) : u.mat_emissive.rgb;\n"
     "        vec3 specTint = vec3(1.0) + (vBase - vec3(1.0)) * metal;\n"
-    "        vec3 other = vBase * (u.ambient.rgb * u.ambient.w);\n"
+    "        vec3 other = vBase * (u.ambient.rgb * max(u.ambient.w, 0.0));\n"
     "        vec3 dir0 = evalLight(wpos, nn, vdir, vBase, diffFactor, specTint, shininess, u.mat_pbr.z, u.l0_pk, u.l0_dr, u.l0_ci, u.l0_cp);\n"
     "        other += evalLight(wpos, nn, vdir, vBase, diffFactor, specTint, shininess, u.mat_pbr.z, u.l1_pk, u.l1_dr, u.l1_ci, u.l1_cp);\n"
     "        other += evalLight(wpos, nn, vdir, vBase, diffFactor, specTint, shininess, u.mat_pbr.z, u.l2_pk, u.l2_dr, u.l2_ci, u.l2_cp);\n"
     "        other += evalLight(wpos, nn, vdir, vBase, diffFactor, specTint, shininess, u.mat_pbr.z, u.l3_pk, u.l3_dr, u.l3_ci, u.l3_cp);\n"
-    "        other += vEm * u.mat_pbr.w;\n"
+    "        other += vEm * max(u.mat_pbr.w, 0.0);\n"
     "        if (env.shadow_params.x < 0.5) {\n"
     "            vec3 sum = other + dir0;\n"
     "            float v_max = vHdr ? 65504.0 : 1.0;\n"
@@ -954,12 +954,12 @@ static const char *const kFletchVkVs3DSkinInst =
     "        vec3 vBase = vHdr ? srgbToLin3(baseRgb) : baseRgb;\n"
     "        vec3 vEm = vHdr ? srgbToLin3(u.mat_emissive.rgb) : u.mat_emissive.rgb;\n"
     "        vec3 specTint = vec3(1.0) + (vBase - vec3(1.0)) * metal;\n"
-    "        vec3 other = vBase * (u.ambient.rgb * u.ambient.w);\n"
+    "        vec3 other = vBase * (u.ambient.rgb * max(u.ambient.w, 0.0));\n"
     "        vec3 dir0 = evalLight(wpos, nn, vdir, vBase, diffFactor, specTint, shininess, u.mat_pbr.z, u.l0_pk, u.l0_dr, u.l0_ci, u.l0_cp);\n"
     "        other += evalLight(wpos, nn, vdir, vBase, diffFactor, specTint, shininess, u.mat_pbr.z, u.l1_pk, u.l1_dr, u.l1_ci, u.l1_cp);\n"
     "        other += evalLight(wpos, nn, vdir, vBase, diffFactor, specTint, shininess, u.mat_pbr.z, u.l2_pk, u.l2_dr, u.l2_ci, u.l2_cp);\n"
     "        other += evalLight(wpos, nn, vdir, vBase, diffFactor, specTint, shininess, u.mat_pbr.z, u.l3_pk, u.l3_dr, u.l3_ci, u.l3_cp);\n"
-    "        other += vEm * u.mat_pbr.w;\n"
+    "        other += vEm * max(u.mat_pbr.w, 0.0);\n"
     "        if (env.shadow_params.x < 0.5) {\n"
     "            vec3 sum = other + dir0;\n"
     "            float v_max = vHdr ? 65504.0 : 1.0;\n"
@@ -1353,7 +1353,7 @@ static const char *const kFletchVkFs3D =
     "        vec3 vd = u.camera_pos.xyz - v_wpos;\n"
     "        float vl = length(vd);\n"
     "        vec3 vdir = (vl > 1e-8) ? (vd / vl) : vec3(0.0, 0.0, 1.0);\n"
-    "        vec3 lit = base_rgb * (u.ambient.rgb * u.ambient.w * ao);\n"
+    "        vec3 lit = base_rgb * (u.ambient.rgb * max(u.ambient.w, 0.0) * ao);\n"
     "        if (ggxOn) {\n"
     "            lit += evalGgxLight(v_wpos, nn, vdir, base_rgb, eff_metal, eff_rough, u.l0_pk, u.l0_dr, u.l0_ci, u.l0_cp) * sh;\n"
     "            lit += evalGgxLight(v_wpos, nn, vdir, base_rgb, eff_metal, eff_rough, u.l1_pk, u.l1_dr, u.l1_ci, u.l1_cp);\n"
@@ -1402,7 +1402,7 @@ static const char *const kFletchVkFs3D =
     "                lit += (base_rgb * hemi * 0.5 * ao + env_s * sw) * env.sky_horizon.w;\n"
     "            }\n"
     "        }\n"
-    "        vec3 em = (linCol ? srgbToLin3(u.mat_emissive.rgb) : u.mat_emissive.rgb) * u.mat_pbr.w;\n"
+    "        vec3 em = (linCol ? srgbToLin3(u.mat_emissive.rgb) : u.mat_emissive.rgb) * max(u.mat_pbr.w, 0.0);\n"
     "        if ((pbr_flags & 4) != 0) {\n"
     "            em *= texture(u_em_tex, v_uv).rgb;\n"
     "        }\n"
@@ -1555,7 +1555,7 @@ static const char *const kFletchVkFsSkybox =
     "        col += vec3(1.0, 0.96, 0.85) * (g32 * sg);\n"
     "    }\n"
     "    float sky_max = (su.cam_pos.w > 1.5) ? 65504.0 : 1.0;\n"
-    "    col = min(col, vec3(sky_max));\n"
+    "    col = clamp(col, vec3(0.0), vec3(sky_max));\n"
     "    float star_density = su.fx_params.x;\n"
     "    float aurora_strength = su.fx_params.y;\n"
     "    float t_sky = (isnan(su.fx_params.z) || isinf(su.fx_params.z)) ? 0.0 : su.fx_params.z;\n"
@@ -5593,12 +5593,10 @@ static int vk_submit_common(
     if (req_skin) {
         void *bp = NULL;
         if (!vk_arena_alloc(win, 4096u, win->vk_ubo_align, &bone_buf, &bone_off, &bp)) {
-            req_skin = 0;
-            bone_buf = win->vk_dummy_bones_buf;
-            bone_off = 0u;
-        } else {
-            memcpy(bp, win->vk_pending_skin_bones, 4096u);
+            win->vk_pending_tang_count = 0u;
+            return 0;
         }
+        memcpy(bp, win->vk_pending_skin_bones, 4096u);
     }
     if (is_3d && win->vk_shadow_active && win->vk_shadow_fb != VK_NULL_HANDLE) {
         if ((!use_static && index_count > SIZE_MAX / sizeof(uint32_t)) || (instances != NULL && instance_count > SIZE_MAX / sizeof(FLETCH_VK_TYPE(Instance3D)))) { win->vk_pending_tang_count = 0u; return 0; }
@@ -5939,19 +5937,19 @@ static int vk_submit_common(
         } else {
             if ((pbr_flags & 1) != 0 && win->pbr_normal_gen != 0u && win->pbr_normal_slot < win->vk_tex_len) {
                 FletchVkTexSlot *ts = &win->vk_tex[win->pbr_normal_slot];
-                if (ts->alive && ts->gen == win->pbr_normal_gen && ts->view != VK_NULL_HANDLE && ts->image != img && !vk_is_active_rt_tex(win, win->pbr_normal_slot, win->pbr_normal_gen) && ts->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                if (ts->alive && ts->gen == win->pbr_normal_gen && !ts->is_depth && ts->view != VK_NULL_HANDLE && ts->image != img && !vk_is_active_rt_tex(win, win->pbr_normal_slot, win->pbr_normal_gen) && ts->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
                     nm_v = ts->view; nm_s = vk_tex_sampler(win, ts);
                 }
             }
             if ((pbr_flags & 2) != 0 && win->pbr_mr_gen != 0u && win->pbr_mr_slot < win->vk_tex_len) {
                 FletchVkTexSlot *ts = &win->vk_tex[win->pbr_mr_slot];
-                if (ts->alive && ts->gen == win->pbr_mr_gen && ts->view != VK_NULL_HANDLE && ts->image != img && !vk_is_active_rt_tex(win, win->pbr_mr_slot, win->pbr_mr_gen) && ts->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                if (ts->alive && ts->gen == win->pbr_mr_gen && !ts->is_depth && ts->view != VK_NULL_HANDLE && ts->image != img && !vk_is_active_rt_tex(win, win->pbr_mr_slot, win->pbr_mr_gen) && ts->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
                     mr_v = ts->view; mr_s = vk_tex_sampler(win, ts);
                 }
             }
             if ((pbr_flags & 4) != 0 && win->pbr_em_gen != 0u && win->pbr_em_slot < win->vk_tex_len) {
                 FletchVkTexSlot *ts = &win->vk_tex[win->pbr_em_slot];
-                if (ts->alive && ts->gen == win->pbr_em_gen && ts->view != VK_NULL_HANDLE && ts->image != img && !vk_is_active_rt_tex(win, win->pbr_em_slot, win->pbr_em_gen) && ts->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                if (ts->alive && ts->gen == win->pbr_em_gen && !ts->is_depth && ts->view != VK_NULL_HANDLE && ts->image != img && !vk_is_active_rt_tex(win, win->pbr_em_slot, win->pbr_em_gen) && ts->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
                     em_v = ts->view; em_s = vk_tex_sampler(win, ts);
                 }
             }
@@ -5977,7 +5975,7 @@ static int vk_submit_common(
             VkSampler ts_s = win->vk_samplers[0];
             if (cmds[i].tex_gen != 0u && cmds[i].tex_slot < win->vk_tex_len) {
                 FletchVkTexSlot *ts = &win->vk_tex[cmds[i].tex_slot];
-                if (ts->alive && ts->gen == cmds[i].tex_gen && ts->view != VK_NULL_HANDLE && ts->image != img && !vk_is_active_rt_tex(win, cmds[i].tex_slot, cmds[i].tex_gen) && ts->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                if (ts->alive && ts->gen == cmds[i].tex_gen && !ts->is_depth && ts->view != VK_NULL_HANDLE && ts->image != img && !vk_is_active_rt_tex(win, cmds[i].tex_slot, cmds[i].tex_gen) && ts->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
                     tv = ts->view; ts_s = vk_tex_sampler(win, ts);
                 }
             }
@@ -6046,7 +6044,7 @@ static int vk_submit_common(
             ds = s0_arr[i];
         } else if (cmds[i].tex_gen != 0u && cmds[i].tex_slot < win->vk_tex_len) {
             FletchVkTexSlot *ts = &win->vk_tex[cmds[i].tex_slot];
-            if (ts->alive && ts->gen == cmds[i].tex_gen && ts->image != img && !vk_is_active_rt_tex(win, cmds[i].tex_slot, cmds[i].tex_gen) && ts->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            if (ts->alive && ts->gen == cmds[i].tex_gen && !ts->is_depth && ts->image != img && !vk_is_active_rt_tex(win, cmds[i].tex_slot, cmds[i].tex_gen) && ts->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
                 ds = vk_lookup_desc(win, cmds[i].tex_slot, cmds[i].tex_gen);
             }
         }

@@ -38,6 +38,7 @@ pub struct VkContext {
     pub stencil_mode: fletch_2d.StencilMode = .Off
     pub frame_failed: bool = false
     pub events_polled: bool = false
+    pub pbr_maps_dirty: bool = true
 }
 
 priv fn build_vk_context(handle: u64, offscreen: bool, width: u32, height: u32) -> VkContext needs { VkSys } {
@@ -147,7 +148,7 @@ priv fn pack_vk_uniforms_3d(
             rig.ambient_color.r.to_f32() / 255.0f32,
             rig.ambient_color.g.to_f32() / 255.0f32,
             rig.ambient_color.b.to_f32() / 255.0f32,
-            rig.ambient_strength,
+            if std.f32.is_finite(rig.ambient_strength) && rig.ambient_strength > 0.0f32 { rig.ambient_strength } else { 0.0f32 },
         ],
         mat_albedo: [
             mat.albedo.r.to_f32() / 255.0f32,
@@ -155,7 +156,7 @@ priv fn pack_vk_uniforms_3d(
             mat.albedo.b.to_f32() / 255.0f32,
             mat.albedo.a.to_f32() / 255.0f32,
         ],
-        mat_pbr: [mat.metallic, mat.roughness, mat.specular, mat.emissive_strength],
+        mat_pbr: [mat.metallic, mat.roughness, mat.specular, if std.f32.is_finite(mat.emissive_strength) && mat.emissive_strength > 0.0f32 { mat.emissive_strength } else { 0.0f32 }],
         mat_emissive: [
             mat.emissive.r.to_f32() / 255.0f32,
             mat.emissive.g.to_f32() / 255.0f32,
@@ -636,7 +637,7 @@ pub fn VkContext.draw_mesh_instanced_3d(
             rig.ambient_color.r.to_f32() / 255.0f32,
             rig.ambient_color.g.to_f32() / 255.0f32,
             rig.ambient_color.b.to_f32() / 255.0f32,
-            rig.ambient_strength,
+            if std.f32.is_finite(rig.ambient_strength) && rig.ambient_strength > 0.0f32 { rig.ambient_strength } else { 0.0f32 },
         ],
         mat_albedo: [
             mat.albedo.r.to_f32() / 255.0f32,
@@ -644,7 +645,7 @@ pub fn VkContext.draw_mesh_instanced_3d(
             mat.albedo.b.to_f32() / 255.0f32,
             mat.albedo.a.to_f32() / 255.0f32,
         ],
-        mat_pbr: [mat.metallic, mat.roughness, mat.specular, mat.emissive_strength],
+        mat_pbr: [mat.metallic, mat.roughness, mat.specular, if std.f32.is_finite(mat.emissive_strength) && mat.emissive_strength > 0.0f32 { mat.emissive_strength } else { 0.0f32 }],
         mat_emissive: [
             mat.emissive.r.to_f32() / 255.0f32,
             mat.emissive.g.to_f32() / 255.0f32,
@@ -1194,6 +1195,7 @@ pub fn VkContext.unload_texture(mut ctx: VkContext, id: fletch_core.TextureId) -
     if ctx.vk_active {
         if id.is_none() { return false }
         ctx.flush()
+        ctx.pbr_maps_dirty = true
         VkSys.tex_destroy(ctx.handle, id.id, id.gen) != 0
     } else {
         ctx.textures.remove(id)
@@ -1899,7 +1901,7 @@ pub fn drain_vk_events(mut ctx: VkContext) needs { VkSys } {
             let gname = if nlen > 0u64 {
                 std.text.from_utf8_lossy(ctx.gamepad_scratch[gi].name[0u64..nlen])
             } else {
-                "evdev-js"
+                "gamepad"
             }
             ctx.input.set_gamepad_connected(gi.to_u32(), true, gname)
             for bi in 0..fletch_core.GAMEPAD_BUTTON_COUNT {
@@ -2051,6 +2053,7 @@ pub fn VkContext.end_mode_3d_impl(mut ctx: VkContext) needs { VkSys } {
     ctx.render_state_3d = fletch_core.RenderState3D.default()
     ctx.render_state_3d_active = false
     ctx.batch3d.set_material_maps(fletch_3d.PbrMaterialMaps.default())
+    ctx.pbr_maps_dirty = true
     ctx.batch3d.set_material_ext(fletch_3d.Material3DExt.default())
     ctx.batch3d.set_material(fletch_3d.Material3D.default())
     if ctx.handle != 0u64 {
@@ -2064,9 +2067,10 @@ pub fn VkContext.end_mode_3d_impl(mut ctx: VkContext) needs { VkSys } {
 
 /// Flushes pending 3D draws and binds updated PBR material texture maps.
 pub fn VkContext.set_material_maps_3d_impl(mut ctx: VkContext, maps: fletch_3d.PbrMaterialMaps) needs { VkSys } {
-    if maps == ctx.batch3d.pbr_maps { return }
+    if maps == ctx.batch3d.pbr_maps && !ctx.pbr_maps_dirty { return }
     ctx.flush_3d()
     ctx.batch3d.set_material_maps(maps)
+    ctx.pbr_maps_dirty = false
     if ctx.vk_active {
         let live = live_vk_pbr_maps(ctx.handle, vk_is_live(ctx), maps)
         VkSys.set_material_maps(
