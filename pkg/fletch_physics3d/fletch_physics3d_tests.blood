@@ -5486,6 +5486,183 @@ test "B18P1 physics3d: world CCD ignores live mirrored bodies, start_solid spher
     assert pw_k.bodies[lk_id.id.to_u64()].vel.z == 4.0f32
 }
 
+test "B18P2 physics3d: sync_to_physics3d wake, set_body_kind wake, world CCD filter, 3-plane TriMesh corner, despawn ghost, restitution parity, snapshot invariants" {
+    let dt = 1.0f32 / 60.0f32
+
+    // P1-1: sync_to_physics3d & sync_to_physics3d_with_dt wake sleeping bodies, set kin_moved, and mask axis locks.
+    let pw_sy = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 16u64, 64u64)
+    pw_sy.set_tgs_solver_enabled(true)
+    pw_sy.enable_sleep = true
+    let cw_sy = CollisionWorld3D.new(16u64)
+    let kdef = Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(2.0f32, 0.5f32, 2.0f32))
+    kdef.kind = .Kinematic
+    kdef.lock_lin_axes = 2u8
+    let kin = pw_sy.spawn(kdef)
+    let kin_c = cw_sy.spawn_from_body3d(pw_sy, kin, fletch_core.CollisionFilter.world_solid(), fletch_core.SurfacePropId.DEFAULT)
+    let crate_id = pw_sy.spawn(Body3DDef.box_dyn(math.Vec3.new(0.0f32, 0.5f32, 0.0f32), math.Vec3.new(0.5f32, 0.5f32, 0.5f32), 1.0f32))
+    pw_sy.set_body_sleep_state(crate_id, true)
+    pw_sy.world_all_asleep = true
+    assert cw_sy.set_transform(kin_c, math.Vec3.new(0.5f32, 1.0f32, 0.0f32), math.Quat.IDENTITY)
+    assert cw_sy.sync_to_physics3d_with_dt(mut pw_sy, dt) == 1u64
+    assert !pw_sy.world_all_asleep
+    assert pw_sy.kin_moved[kin.id.to_u64()] == 1u8
+    assert pw_sy.bodies[kin.id.to_u64()].vel.y == 0.0f32
+    assert pw_sy.bodies[kin.id.to_u64()].vel.x > 0.0f32
+    assert !pw_sy.bodies[crate_id.id.to_u64()].is_sleeping
+    // Plain sync_to_physics3d also wakes sleepers when collider moves.
+    pw_sy.set_body_sleep_state(crate_id, true)
+    pw_sy.world_all_asleep = true
+    assert cw_sy.set_transform(kin_c, math.Vec3.new(10.0f32, 1.0f32, 0.0f32), math.Quat.IDENTITY)
+    assert cw_sy.sync_to_physics3d(mut pw_sy) == 1u64
+    assert !pw_sy.world_all_asleep
+    assert !pw_sy.bodies[crate_id.id.to_u64()].is_sleeping
+
+    // P1-2: set_body_kind promoting static/kinematic support to .Dynamic wakes sleeping body resting above it.
+    let pw_bk = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 16u64, 64u64)
+    pw_bk.enable_sleep = true
+    let fl_bk = pw_bk.spawn(Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(5.0f32, 0.5f32, 5.0f32)))
+    let top_bk = pw_bk.spawn(Body3DDef.box_dyn(math.Vec3.new(0.0f32, 0.5f32, 0.0f32), math.Vec3.new(0.5f32, 0.5f32, 0.5f32), 1.0f32))
+    pw_bk.set_body_sleep_state(top_bk, true)
+    pw_bk.world_all_asleep = true
+    assert pw_bk.set_body_kind(fl_bk, .Dynamic, 2.0f32)
+    assert !pw_bk.world_all_asleep
+    assert !pw_bk.bodies[top_bk.id.to_u64()].is_sleeping
+
+    // P1-3: apply_world_bullet_ccd honors solver_mask, group, sub_group, and target mask.
+    let pw_f = PhysicsWorld3D.new(math.Vec3.ZERO, 16u64, 64u64)
+    pw_f.set_tgs_solver_enabled(true)
+    let cw_f = CollisionWorld3D.new(16u64)
+    let det_only = fletch_core.CollisionFilter.world_solid()
+    det_only.solver_mask = 0u32
+    let _w_det = cw_f.spawn(Collider3DDef.static_box(math.Vec3.new(1.0f32, 0.0f32, 0.0f32), math.Vec3.new(0.1f32, 2.0f32, 2.0f32)).with_filter(det_only))
+    let sg_wall = fletch_core.CollisionFilter.world_solid().with_sub_group(-7)
+    let _w_sg = cw_f.spawn(Collider3DDef.static_box(math.Vec3.new(2.0f32, 0.0f32, 0.0f32), math.Vec3.new(0.1f32, 2.0f32, 2.0f32)).with_filter(sg_wall))
+    cw_f.sync_broadphase()
+    let bf_d = Body3DDef.sphere(math.Vec3.ZERO, 0.2f32, 1.0f32)
+    bf_d.is_bullet = true; bf_d.vel = math.Vec3.new(300.0f32, 0.0f32, 0.0f32)
+    let bfid = pw_f.spawn(bf_d)
+    let _bmf = cw_f.spawn_from_body3d(pw_f, bfid, fletch_core.CollisionFilter.prop().with_sub_group(-7), fletch_core.SurfacePropId.DEFAULT)
+    let _ = pw_f.step_with_collision(mut cw_f, dt, 8u32)
+    assert pw_f.bodies[bfid.id.to_u64()].pos.x > 4.0f32
+    assert pw_f.bodies[bfid.id.to_u64()].vel.x > 240.0f32
+
+    // P1-4: 3-plane concave TriMesh corner (floor + X-wall + Z-wall) emits all 3 normals and stops sphere + box cleanly.
+    let pw_tm = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 16u64, 64u64)
+    pw_tm.set_tgs_solver_enabled(true)
+    let cw_tm = CollisionWorld3D.new(16u64)
+    let m_fl = fletch_3d.gen_mesh_cube(6.0f32, 0.4f32, 6.0f32, fletch_core.WHITE)
+    let m_xw = fletch_3d.gen_mesh_cube(0.4f32, 6.0f32, 6.0f32, fletch_core.WHITE)
+    let m_zw = fletch_3d.gen_mesh_cube(6.0f32, 6.0f32, 0.4f32, fletch_core.WHITE)
+    let corner_m = fletch_3d.Mesh3D { vertices: [], indices: [] }
+    for vi in 0..m_fl.vertices.len() {
+        let v = m_fl.vertices[vi]
+        v.pos = v.pos.add(math.Vec3.new(0.0f32, -0.2f32, 0.0f32))
+        corner_m.vertices.push(v)
+    }
+    for ii in 0..m_fl.indices.len() { corner_m.indices.push(m_fl.indices[ii]) }
+    let base_x = corner_m.vertices.len().to_u32()
+    for vi in 0..m_xw.vertices.len() {
+        let v = m_xw.vertices[vi]
+        v.pos = v.pos.add(math.Vec3.new(-0.2f32, 2.8f32, 0.0f32))
+        corner_m.vertices.push(v)
+    }
+    for ii in 0..m_xw.indices.len() { corner_m.indices.push(m_xw.indices[ii] + base_x) }
+    let base_z = corner_m.vertices.len().to_u32()
+    for vi in 0..m_zw.vertices.len() {
+        let v = m_zw.vertices[vi]
+        v.pos = v.pos.add(math.Vec3.new(0.0f32, 2.8f32, -0.2f32))
+        corner_m.vertices.push(v)
+    }
+    for ii in 0..m_zw.indices.len() { corner_m.indices.push(m_zw.indices[ii] + base_z) }
+    let (_tmi, _tmc) = cw_tm.spawn_mesh_collider(corner_m, math.Vec3.ZERO, math.Quat.IDENTITY, fletch_core.CollisionFilter.world_solid(), fletch_core.SurfacePropId.CONCRETE)
+    cw_tm.sync_broadphase()
+    let csd = Body3DDef.sphere(math.Vec3.new(0.45f32, 0.45f32, 0.45f32), 0.5f32, 1.0f32)
+    csd.vel = math.Vec3.new(-2.0f32, -2.0f32, -2.0f32)
+    let csid = pw_tm.spawn(csd)
+    let _ = pw_tm.step_with_collision(mut cw_tm, dt, 8u32)
+    let saw_nx = false
+    let saw_ny = false
+    let saw_nz = false
+    for wi in 0..cw_tm.world_contacts_scratch.len() {
+        let wc = cw_tm.world_contacts_scratch[wi]
+        if wc.body_idx == csid.id {
+            if wc.normal.x > 0.8f32 { saw_nx = true }
+            if wc.normal.y > 0.8f32 { saw_ny = true }
+            if wc.normal.z > 0.8f32 { saw_nz = true }
+        }
+    }
+    assert saw_nx && saw_ny && saw_nz
+    let cbd = Body3DDef.box_dyn(math.Vec3.new(0.55f32, 0.55f32, 0.55f32), math.Vec3.new(0.5f32, 0.5f32, 0.5f32), 1.0f32)
+    cbd.vel = math.Vec3.new(-2.0f32, -2.0f32, -2.0f32)
+    cbd.lock_ang_axes = 7u8
+    let cbid = pw_tm.spawn(cbd)
+    for _s in 0..20u64 {
+        pw_tm.set_velocity(csid, pw_tm.bodies[csid.id.to_u64()].vel.add(math.Vec3.new(-0.2f32, 0.0f32, -0.2f32)))
+        pw_tm.set_velocity(cbid, pw_tm.bodies[cbid.id.to_u64()].vel.add(math.Vec3.new(-0.2f32, 0.0f32, -0.2f32)))
+        let _ = pw_tm.step_with_collision(mut cw_tm, dt, 8u32)
+    }
+    assert pw_tm.bodies[csid.id.to_u64()].pos.x > 0.40f32 && pw_tm.bodies[csid.id.to_u64()].pos.y > 0.40f32 && pw_tm.bodies[csid.id.to_u64()].pos.z > 0.40f32
+    assert pw_tm.bodies[cbid.id.to_u64()].pos.x > 0.40f32 && pw_tm.bodies[cbid.id.to_u64()].pos.y > 0.40f32 && pw_tm.bodies[cbid.id.to_u64()].pos.z > 0.40f32
+
+    // P1-5: pw.despawn followed immediately by step_with_collision has zero 1-frame zombie ghost collision.
+    let pw_g = PhysicsWorld3D.new(math.Vec3.ZERO, 16u64, 64u64)
+    pw_g.set_tgs_solver_enabled(true)
+    let cw_g = CollisionWorld3D.new(16u64)
+    let ghost_id = pw_g.spawn(Body3DDef.static_box(math.Vec3.new(1.0f32, 0.0f32, 0.0f32), math.Vec3.new(0.3f32, 2.0f32, 2.0f32)))
+    let _ghost_m = cw_g.spawn_from_body3d(pw_g, ghost_id, fletch_core.CollisionFilter.world_solid(), fletch_core.SurfacePropId.DEFAULT)
+    cw_g.sync_broadphase()
+    let bg_d = Body3DDef.sphere(math.Vec3.ZERO, 0.25f32, 1.0f32)
+    bg_d.is_bullet = true; bg_d.vel = math.Vec3.new(200.0f32, 0.0f32, 0.0f32)
+    let bg_id = pw_g.spawn(bg_d)
+    assert pw_g.despawn(ghost_id)
+    let _ = pw_g.step_with_collision(mut cw_g, dt, 8u32)
+    assert pw_g.bodies[bg_id.id.to_u64()].pos.x > 2.5f32
+    assert pw_g.bodies[bg_id.id.to_u64()].vel.x > 190.0f32
+
+    // P1-6: Restitution max combine rule & 1.0 m/s threshold match across discrete TGS, coupled, islands, and CCD.
+    let pw_rm = PhysicsWorld3D.new(math.Vec3.ZERO, 16u64, 64u64)
+    pw_rm.set_tgs_solver_enabled(true)
+    let rm_fl = Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(5.0f32, 0.5f32, 5.0f32))
+    rm_fl.restitution = 0.0f32
+    let _rfl = pw_rm.spawn(rm_fl)
+    let rm_ball = Body3DDef.sphere(math.Vec3.new(0.0f32, 0.49f32, 0.0f32), 0.5f32, 1.0f32)
+    rm_ball.restitution = 0.9f32; rm_ball.vel = math.Vec3.new(0.0f32, -6.0f32, 0.0f32)
+    let rbid = pw_rm.spawn(rm_ball)
+    let _ = pw_rm.step(dt, 8u32)
+    assert pw_rm.bodies[rbid.id.to_u64()].vel.y > 4.0f32
+    // Impact at -0.8 m/s (below 1.0 threshold) does not bounce even in CCD.
+    let pw_th = PhysicsWorld3D.new(math.Vec3.ZERO, 16u64, 64u64)
+    pw_th.set_tgs_solver_enabled(true)
+    let th_fl = Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(5.0f32, 0.5f32, 5.0f32))
+    th_fl.restitution = 0.9f32
+    let _tfl = pw_th.spawn(th_fl)
+    let th_ball = Body3DDef.sphere(math.Vec3.new(0.0f32, 0.49f32, 0.0f32), 0.5f32, 1.0f32)
+    th_ball.is_bullet = true; th_ball.restitution = 0.9f32; th_ball.vel = math.Vec3.new(0.0f32, -0.8f32, 0.0f32)
+    let tbid = pw_th.spawn(th_ball)
+    let _ = pw_th.step(dt, 8u32)
+    assert pw_th.bodies[tbid.id.to_u64()].vel.y <= 0.1f32
+
+    // P1-7: restore_snapshot and from_bytes reject invalid kind/mass/inertia/bullet/sleep/axis-lock/mc_stamp invariants.
+    let pw_sn = PhysicsWorld3D.new(math.Vec3.ZERO, 8u64, 64u64)
+    let s_id = pw_sn.spawn(Body3DDef.static_box(math.Vec3.ZERO, math.Vec3.splat(0.5f32)))
+    let d_id = pw_sn.spawn(Body3DDef.sphere(math.Vec3.new(5.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32))
+    let good = pw_sn.capture_snapshot()
+    let b1 = good.clone(); b1.bodies[s_id.id.to_u64()].inv_mass = 1.0f32
+    assert !pw_sn.restore_snapshot(b1) && PhysicsSnapshot3D.from_bytes(b1.to_bytes()) is .None
+    let b2 = good.clone(); b2.bodies[s_id.id.to_u64()].is_bullet = true
+    assert !pw_sn.restore_snapshot(b2) && PhysicsSnapshot3D.from_bytes(b2.to_bytes()) is .None
+    let b3 = good.clone(); b3.bodies[s_id.id.to_u64()].is_sleeping = true
+    assert !pw_sn.restore_snapshot(b3) && PhysicsSnapshot3D.from_bytes(b3.to_bytes()) is .None
+    let b4 = good.clone(); b4.bodies[d_id.id.to_u64()].inv_mass = 0.0f32
+    assert !pw_sn.restore_snapshot(b4) && PhysicsSnapshot3D.from_bytes(b4.to_bytes()) is .None
+    let b5 = good.clone(); b5.world_all_asleep = true
+    assert !pw_sn.restore_snapshot(b5) && PhysicsSnapshot3D.from_bytes(b5.to_bytes()) is .None
+    let b6 = good.clone(); b6.bodies[d_id.id.to_u64()].lock_lin_axes = 8u8
+    assert !pw_sn.restore_snapshot(b6) && PhysicsSnapshot3D.from_bytes(b6.to_bytes()) is .None
+    let b7 = good.clone(); b7.mc_stamp = 0u32
+    assert !pw_sn.restore_snapshot(b7) && PhysicsSnapshot3D.from_bytes(b7.to_bytes()) is .None
+}
+
 
 
 

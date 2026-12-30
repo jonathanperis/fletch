@@ -3142,6 +3142,125 @@ test "B18P1 chronological multi-bounce CCD: t=0 interleaving, struck bullet, pur
     assert mid_r.pos.x < late_r.pos.x
 }
 
+test "B18P2 physics2d: woken sleeping bullet sweep, spinning bullet angular CCD, jointed sleep_body, snapshot events_dirty" {
+    let dt = 1.0f32 / 60.0f32
+
+    // P1-1: Sleeping is_bullet struck by heavy fast bullet wakes, sweeps remainder of frame, and stops at thin wall (no tunneling).
+    let pw = PhysicsWorld2D.new(math.Vec2.ZERO)
+    let w_def = Body2DDef.static_box(math.Vec2.new(2.0f32, 0.0f32), 0.05f32, 4.0f32)
+    w_def.restitution = 0.0f32
+    let _wall = pw.add_body(w_def)
+    let b0_def = Body2DDef.circle(math.Vec2.new(0.0f32, 0.0f32), 0.1f32, 10.0f32)
+    b0_def.is_bullet = true; b0_def.restitution = 0.25f32; b0_def.vel = math.Vec2.new(300.0f32, 0.0f32)
+    let _b0 = pw.add_body(b0_def)
+    let b1_def = Body2DDef.circle(math.Vec2.new(1.0f32, 0.0f32), 0.1f32, 1.0f32)
+    b1_def.is_bullet = true; b1_def.restitution = 0.25f32; b1_def.vel = math.Vec2.ZERO
+    let b1 = pw.add_body(b1_def)
+    assert pw.sleep_body(b1)
+    assert pw.is_sleeping(b1)
+    let _ = pw.step(dt)
+    let .Some(b1_r) = pw.get_body(b1) else { assert false; return }
+    assert !b1_r.is_sleeping
+    assert b1_r.pos.x < 1.95f32
+
+    // Same P1-1 check under step_with_collision with cw thin wall.
+    let pw_u = PhysicsWorld2D.new(math.Vec2.ZERO)
+    let cw_u = CollisionWorld2D.new(16u64)
+    let _cw_wall = cw_u.spawn(Collider2DDef.static_box(math.Vec2.new(2.0f32, 0.0f32), 0.05f32, 4.0f32))
+    cw_u.sync_broadphase()
+    let _b0u = pw_u.add_body(b0_def)
+    let b1u = pw_u.add_body(b1_def)
+    assert pw_u.sleep_body(b1u)
+    let _ = pw_u.step_with_collision(mut cw_u, dt)
+    let .Some(b1u_r) = pw_u.get_body(b1u) else { assert false; return }
+    assert !b1u_r.is_sleeping
+    assert b1u_r.pos.x < 1.95f32
+
+    // P1-2: Spinning box bullet hitting a wall has no angular teleport and matches analytical ang0 + w0*toi*dt + w1*(1-toi)*dt.
+    let pw_sp = PhysicsWorld2D.new(math.Vec2.ZERO)
+    let sp_w = Body2DDef.static_box(math.Vec2.new(1.0f32, 0.0f32), 0.05f32, 4.0f32)
+    sp_w.restitution = 1.0f32
+    let _spw = pw_sp.add_body(sp_w)
+    let sp_def = Body2DDef.box_dyn(math.Vec2.new(0.0f32, 0.0f32), 0.1f32, 0.1f32, 1.0f32)
+    sp_def.is_bullet = true; sp_def.restitution = 1.0f32
+    sp_def.vel = math.Vec2.new(120.0f32, 0.0f32)
+    sp_def.ang_vel = 30.0f32
+    let sp = pw_sp.add_body(sp_def)
+    let _ = pw_sp.step(dt)
+    let .Some(sp_r) = pw_sp.get_body(sp) else { assert false; return }
+    let w1 = sp_r.ang_vel
+    let exp_ang_lo = std.f32.min(30.0f32, w1) * dt
+    let exp_ang_hi = std.f32.max(30.0f32, w1) * dt
+    assert sp_r.angle >= exp_ang_lo - 0.05f32 && sp_r.angle <= exp_ang_hi + 0.05f32
+    assert std.f32.abs(sp_r.rot_c - std.f64.cos(sp_r.angle.to_f64()).to_f32()) < 1e-4f32
+    assert std.f32.abs(sp_r.rot_s - std.f64.sin(sp_r.angle.to_f64()).to_f32()) < 1e-4f32
+
+    // Direct test: verify pw2d_apply_ccd_pos_correction subtracts w_final * frac * dt.
+    let pw_ang = PhysicsWorld2D.new(math.Vec2.ZERO)
+    let ang_def = Body2DDef.circle(math.Vec2.ZERO, 0.1f32, 1.0f32)
+    ang_def.is_bullet = true
+    ang_def.ang_vel = 20.0f32
+    let aid = pw_ang.add_body(ang_def)
+    let aidx = aid.id.to_u64()
+    pw_ang.bodies[aidx].vel = math.Vec2.new(10.0f32, 0.0f32)
+    pw_ang.bodies[aidx].angle = 20.0f32 * 0.5f32 * dt
+    pw_ang.bodies[aidx].ang_vel = -20.0f32
+    if pw_ang.ccd_adv_frac.len() <= aidx {
+        while pw_ang.ccd_adv_frac.len() <= aidx { pw_ang.ccd_adv_frac.push(0.0f32) }
+    }
+    pw_ang.ccd_adv_frac[aidx] = 0.5f32
+    physics2d_integrate_pos(mut pw_ang.bodies, dt)
+    pw2d_apply_ccd_pos_correction(mut pw_ang, dt)
+    let exp_exact = (20.0f32 * 0.5f32 - 20.0f32 * 0.5f32) * dt
+    assert std.f32.abs(pw_ang.bodies[aidx].angle - exp_exact) < 1e-5f32
+
+    // P1-3 + P2-2: sleep_body honors allow_sleep and jointed sleeping partner wakes cleanly (no phantom anchor).
+    let pw_j = PhysicsWorld2D.new(math.Vec2.ZERO)
+    let ja = pw_j.add_body(Body2DDef.box_dyn(math.Vec2.ZERO, 0.5f32, 0.5f32, 1.0f32))
+    let jb = pw_j.add_body(Body2DDef.box_dyn(math.Vec2.new(2.0f32, 0.0f32), 0.5f32, 0.5f32, 1.0f32))
+    pw_j.bodies[ja.id.to_u64()].allow_sleep = false
+    assert !pw_j.sleep_body(ja)
+    assert !pw_j.is_sleeping(ja)
+    pw_j.bodies[ja.id.to_u64()].allow_sleep = true
+    let _jj = pw_j.add_joint(Joint2DDef.weld(ja, jb, math.Vec2.new(1.0f32, 0.0f32), math.Vec2.new(-1.0f32, 0.0f32)))
+    assert pw_j.sleep_body(ja)
+    pw_j.bodies[jb.id.to_u64()].vel = math.Vec2.new(10.0f32, 0.0f32)
+    let _ = pw_j.step(dt)
+    let .Some(ja_r) = pw_j.get_body(ja) else { assert false; return }
+    let .Some(jb_r) = pw_j.get_body(jb) else { assert false; return }
+    assert !ja_r.is_sleeping
+    assert ja_r.vel.x > 0.0f32
+    assert std.f32.abs((ja_r.vel.x + jb_r.vel.x) - 10.0f32) < 0.5f32
+
+    // P2-1: PhysicsSnapshot2D preserves events_dirty across capture/to_bytes/from_bytes/restore on sleeping world.
+    let pw_ev = PhysicsWorld2D.new(math.Vec2.ZERO)
+    let ev_b = pw_ev.add_body(Body2DDef.box_dyn(math.Vec2.ZERO, 0.5f32, 0.5f32, 1.0f32))
+    let ev_rm = pw_ev.add_body(Body2DDef.box_dyn(math.Vec2.new(5.0f32, 0.0f32), 0.5f32, 0.5f32, 1.0f32))
+    assert pw_ev.sleep_body(ev_b)
+    assert pw_ev.remove_body(ev_rm)
+    assert pw_ev.events_dirty
+    let sn_ev = pw_ev.capture_snapshot()
+    assert sn_ev.checksum() == pw_ev.state_checksum()
+    let wire_ev = sn_ev.to_bytes()
+    let .Some(rt_ev) = PhysicsSnapshot2D.from_bytes(wire_ev) else { assert false; return }
+    assert rt_ev.checksum() == sn_ev.checksum()
+    let pw_ev2 = PhysicsWorld2D.new(math.Vec2.ZERO)
+    assert pw_ev2.restore_snapshot(rt_ev)
+    assert pw_ev2.events_dirty
+    let _ = pw_ev2.step(dt)
+    assert !pw_ev2.events_dirty
+    // Non-dynamic sleeping body rejected by from_bytes and restore.
+    let bad_slp = pw_ev.capture_snapshot()
+    bad_slp.bodies[ev_rm.id.to_u64()].alive = true
+    bad_slp.bodies[ev_rm.id.to_u64()].gen = 1u32
+    bad_slp.bodies[ev_rm.id.to_u64()].kind = .Static
+    bad_slp.bodies[ev_rm.id.to_u64()].inv_mass = 0.0f32
+    bad_slp.bodies[ev_rm.id.to_u64()].inv_inertia = 0.0f32
+    bad_slp.bodies[ev_rm.id.to_u64()].is_sleeping = true
+    assert !pw_ev2.restore_snapshot(bad_slp)
+    assert PhysicsSnapshot2D.from_bytes(bad_slp.to_bytes()) is .None
+}
+
 
 
 

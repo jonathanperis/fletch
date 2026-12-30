@@ -505,15 +505,26 @@ pub fn CollisionWorld3D.sync_to_physics3d(cw: view CollisionWorld3D, mut pw: Phy
         if !pw.is_alive(s.owner_body) { continue }
         let bi = s.owner_body.id.to_u64()
         if pw.bodies[bi].kind != .Kinematic { continue }
+        if !s.pos.is_finite() || !s.rot.is_finite() { continue }
+        let nrot = s.rot.normalize_or_identity()
         let old_p = pw.bodies[bi].pos
         let old_r = pw.bodies[bi].rot
         let changed = old_p.x != s.pos.x || old_p.y != s.pos.y || old_p.z != s.pos.z
-            || old_r.x != s.rot.x || old_r.y != s.rot.y || old_r.z != s.rot.z || old_r.w != s.rot.w
+            || old_r.x != nrot.x || old_r.y != nrot.y || old_r.z != nrot.z || old_r.w != nrot.w
         pw.bodies[bi].pos = s.pos
-        pw.bodies[bi].rot = s.rot
+        pw.bodies[bi].rot = nrot
         pw.bodies[bi].vel = math.Vec3.ZERO
         pw.bodies[bi].ang_vel = math.Vec3.ZERO
-        if changed { updated = updated + 1u64 }
+        if changed {
+            if bi < pw.kin_moved.len() { pw.kin_moved[bi] = 1u8 }
+            updated = updated + 1u64
+        }
+    }
+    if updated > 0u64 {
+        pw.recycle_cache.invalidate()
+        pw.static_dirty = true
+        pw.awake_dirty = true
+        if pw.enable_sleep { pw.wake_all() }
     }
     updated
 }
@@ -532,22 +543,31 @@ pub fn CollisionWorld3D.sync_to_physics3d_with_dt(cw: view CollisionWorld3D, mut
         if !pw.is_alive(s.owner_body) { continue }
         let bi = s.owner_body.id.to_u64()
         if pw.bodies[bi].kind != .Kinematic { continue }
+        if !s.pos.is_finite() || !s.rot.is_finite() { continue }
+        let nrot = s.rot.normalize_or_identity()
         let old_p = pw.bodies[bi].pos
         let old_r = pw.bodies[bi].rot
         let changed = old_p.x != s.pos.x || old_p.y != s.pos.y || old_p.z != s.pos.z
-            || old_r.x != s.rot.x || old_r.y != s.rot.y || old_r.z != s.rot.z || old_r.w != s.rot.w
-        if changed && s.pos.is_finite() && s.rot.is_finite() {
-            let lv = s.pos.sub(old_p).scale(inv_dt)
-            let av = quat_delta_omega(old_r, s.rot, dt)
+            || old_r.x != nrot.x || old_r.y != nrot.y || old_r.z != nrot.z || old_r.w != nrot.w
+        if changed {
+            let lv = apply_axis_lock_v3(s.pos.sub(old_p).scale(inv_dt), pw.bodies[bi].lock_lin_axes)
+            let av = apply_axis_lock_v3(quat_delta_omega(old_r, nrot, dt), pw.bodies[bi].lock_ang_axes)
             pw.bodies[bi].pos = s.pos
-            pw.bodies[bi].rot = s.rot
+            pw.bodies[bi].rot = nrot
             pw.bodies[bi].vel = if lv.is_finite() { lv } else { math.Vec3.ZERO }
             pw.bodies[bi].ang_vel = if av.is_finite() { av } else { math.Vec3.ZERO }
+            if bi < pw.kin_moved.len() { pw.kin_moved[bi] = 1u8 }
             updated = updated + 1u64
         } else {
             pw.bodies[bi].vel = math.Vec3.ZERO
             pw.bodies[bi].ang_vel = math.Vec3.ZERO
         }
+    }
+    if updated > 0u64 {
+        pw.recycle_cache.invalidate()
+        pw.static_dirty = true
+        pw.awake_dirty = true
+        if pw.enable_sleep { pw.wake_all() }
     }
     updated
 }
@@ -876,6 +896,18 @@ priv fn emit_prim_vs_mesh_or_hf_3d(
         let c1_pen: [f64; 16] = [0.0; 16]
         let c1_n: [P3DVec; 16] = [dv(0.0, 1.0, 0.0); 16]
         let c1_len = 0u64
+        let c2_pt: [P3DVec; 16] = [dv(0.0, 0.0, 0.0); 16]
+        let c2_pen: [f64; 16] = [0.0; 16]
+        let c2_n: [P3DVec; 16] = [dv(0.0, 1.0, 0.0); 16]
+        let c2_len = 0u64
+        let c3_pt: [P3DVec; 16] = [dv(0.0, 0.0, 0.0); 16]
+        let c3_pen: [f64; 16] = [0.0; 16]
+        let c3_n: [P3DVec; 16] = [dv(0.0, 1.0, 0.0); 16]
+        let c3_len = 0u64
+        let ov_pt: [P3DVec; 4] = [dv(0.0, 0.0, 0.0); 4]
+        let ov_pen: [f64; 4] = [0.0; 4]
+        let ov_n: [P3DVec; 4] = [dv(0.0, 1.0, 0.0); 4]
+        let ov_len = 0u64
         while sp > 0u64 && sp <= 64u64 {
             sp = sp - 1u64
             let ni = stack[sp].to_u64()
@@ -957,6 +989,30 @@ priv fn emit_prim_vs_mesh_or_hf_3d(
                             for kk in 1..16u64 { if c1_pen[kk] < c1_pen[min_i] { min_i = kk } }
                             if pen64 > c1_pen[min_i] { c1_pt[min_i] = pt64; c1_pen[min_i] = pen64; c1_n[min_i] = n64 }
                         }
+                    } else if c2_len == 0u64 || dv_dot(n64, c2_n[0u64]) >= 0.85 {
+                        if c2_len < 16u64 {
+                            c2_pt[c2_len] = pt64; c2_pen[c2_len] = pen64; c2_n[c2_len] = n64; c2_len = c2_len + 1u64
+                        } else {
+                            let min_i = 0u64
+                            for kk in 1..16u64 { if c2_pen[kk] < c2_pen[min_i] { min_i = kk } }
+                            if pen64 > c2_pen[min_i] { c2_pt[min_i] = pt64; c2_pen[min_i] = pen64; c2_n[min_i] = n64 }
+                        }
+                    } else if c3_len == 0u64 || dv_dot(n64, c3_n[0u64]) >= 0.85 {
+                        if c3_len < 16u64 {
+                            c3_pt[c3_len] = pt64; c3_pen[c3_len] = pen64; c3_n[c3_len] = n64; c3_len = c3_len + 1u64
+                        } else {
+                            let min_i = 0u64
+                            for kk in 1..16u64 { if c3_pen[kk] < c3_pen[min_i] { min_i = kk } }
+                            if pen64 > c3_pen[min_i] { c3_pt[min_i] = pt64; c3_pen[min_i] = pen64; c3_n[min_i] = n64 }
+                        }
+                    } else {
+                        if ov_len < 4u64 {
+                            ov_pt[ov_len] = pt64; ov_pen[ov_len] = pen64; ov_n[ov_len] = n64; ov_len = ov_len + 1u64
+                        } else {
+                            let min_i = 0u64
+                            for kk in 1..4u64 { if ov_pen[kk] < ov_pen[min_i] { min_i = kk } }
+                            if pen64 > ov_pen[min_i] { ov_pt[min_i] = pt64; ov_pen[min_i] = pen64; ov_n[min_i] = n64 }
+                        }
                     }
                 }
             } else {
@@ -988,6 +1044,27 @@ priv fn emit_prim_vs_mesh_or_hf_3d(
                 let wpt = dv_to_v3(dv_to_world(w_ax, w_p64, e_pt[k]))
                 push_world_contact_3d(mut out_wc, bi, b_gen, cid, wn, wpt, e_pen[k].to_f32(), mu, rest, surf, max_wc, mut truncated)
             }
+        }
+        if c2_len > 0u64 {
+            let em2 = reduce_spread_candidates_4(c2_pt, c2_pen, c2_n, c2_len, mut e_pt, mut e_pen, mut e_n)
+            for k in 0..em2 {
+                let wn = dv_to_v3(dv_to_world(w_ax, dv(0.0, 0.0, 0.0), e_n[k]))
+                let wpt = dv_to_v3(dv_to_world(w_ax, w_p64, e_pt[k]))
+                push_world_contact_3d(mut out_wc, bi, b_gen, cid, wn, wpt, e_pen[k].to_f32(), mu, rest, surf, max_wc, mut truncated)
+            }
+        }
+        if c3_len > 0u64 {
+            let em3 = reduce_spread_candidates_4(c3_pt, c3_pen, c3_n, c3_len, mut e_pt, mut e_pen, mut e_n)
+            for k in 0..em3 {
+                let wn = dv_to_v3(dv_to_world(w_ax, dv(0.0, 0.0, 0.0), e_n[k]))
+                let wpt = dv_to_v3(dv_to_world(w_ax, w_p64, e_pt[k]))
+                push_world_contact_3d(mut out_wc, bi, b_gen, cid, wn, wpt, e_pen[k].to_f32(), mu, rest, surf, max_wc, mut truncated)
+            }
+        }
+        for k in 0..ov_len {
+            let wn = dv_to_v3(dv_to_world(w_ax, dv(0.0, 0.0, 0.0), ov_n[k]))
+            let wpt = dv_to_v3(dv_to_world(w_ax, w_p64, ov_pt[k]))
+            push_world_contact_3d(mut out_wc, bi, b_gen, cid, wn, wpt, ov_pen[k].to_f32(), mu, rest, surf, max_wc, mut truncated)
         }
         return
     }
@@ -1326,8 +1403,8 @@ priv fn try_push_world_slot_3d(
     if si >= cw.slots.len() || bi >= pw.bodies.len() { return }
     let cs = cw.slots[si]
     if !cs.alive || cs.filter.is_disabled() || cs.filter.is_sensor() { return }
-    // Never double-collide against a collider owned by a live PhysicsWorld3D body.
-    if !cs.owner_body.is_none() && pw.is_alive(cs.owner_body) { return }
+    // Never double-collide against a collider owned by a PhysicsWorld3D body (stale dead mirrors are reaped pre-solve).
+    if !cs.owner_body.is_none() { return }
     if !body_filter.can_solve(cs.filter) { return }
     if cs.aabb_max.x < bmin.x || cs.aabb_min.x > bmax.x
         || cs.aabb_max.y < bmin.y || cs.aabb_min.y > bmax.y
@@ -1368,6 +1445,16 @@ priv fn try_push_world_slot_3d(
     }
 }
 
+priv fn cw_has_dead_body_mirror(cw: view CollisionWorld3D, pw: view PhysicsWorld3D) -> bool {
+    for i in 0..cw.slots.len() {
+        let s = cw.slots[i]
+        if s.alive && !s.owner_body.is_none() && !pw.is_alive(s.owner_body) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn trace_pw_hull_in_cw(
     mut pw: PhysicsWorld3D,
     mut cw: CollisionWorld3D,
@@ -1376,6 +1463,7 @@ priv fn trace_pw_hull_in_cw(
     q0: math.Quat,
     delta: math.Vec3,
     qf: QueryFilter3D,
+    solve_filter: fletch_core.CollisionFilter,
 ) -> Option<TraceResult3D> {
     let hi = lookup_hull_idx(pw.hulls, hull)
     if hi >= pw.hulls.len() || cw.hulls.len() >= 4294967295u64 {
@@ -1385,7 +1473,7 @@ priv fn trace_pw_hull_in_cw(
     let temp_id = ConvexHullId { id: cw.hulls.len().to_u32(), gen: 1u32 }
     let moved_hull = std.mem.replace(mut pw.hulls[hi].hull, empty_hull_3d())
     cw.hulls.push(ColHullSlot { alive: true, gen: 1u32, hull: moved_hull })
-    let exact_tr = trace_hull_impl(cw, .ConvexHull { hull: temp_id }, p0, q0, delta, qf, pw.bodies, true)
+    let exact_tr = trace_hull_impl(cw, .ConvexHull { hull: temp_id }, p0, q0, delta, qf, true, true, true, solve_filter)
     let restored = try {
         let tmp_slot = cw.hulls.pop()?
         pw.hulls[hi].hull = tmp_slot.hull
@@ -1413,7 +1501,7 @@ priv fn apply_world_bullet_ccd(mut pw: PhysicsWorld3D, mut cw: CollisionWorld3D)
             if d_lsq <= (0.5f32 * min_ext) * (0.5f32 * min_ext) { continue }
             let body_id = Body3DId { id: bi.to_u32(), gen: ba.gen }
             let q0 = pw.prev_rot[bi]
-            let qf_mask = derive_filter_from_body3d(ba).mask
+            let body_filter = derive_filter_from_body3d(ba)
             let skip_ccd = false
             let has_mirror = false
             let mirror_surface = fletch_core.SurfacePropId.DEFAULT
@@ -1428,26 +1516,26 @@ priv fn apply_world_bullet_ccd(mut pw: PhysicsWorld3D, mut cw: CollisionWorld3D)
                         } else {
                             has_mirror = true
                             mirror_surface = mslot.surface
-                            qf_mask = mslot.filter.mask
+                            body_filter = mslot.filter
                             mirror_shape = .Some(mslot.shape)
                         }
                     }
                 }
             }
-            if skip_ccd { continue }
+            if skip_ccd || body_filter.is_disabled() || body_filter.is_sensor() || body_filter.solver_mask == 0u32 { continue }
             let qf = QueryFilter3D {
-                mask: qf_mask,
+                mask: body_filter.mask & body_filter.solver_mask,
                 include_sensors: false,
                 ignore_collider: Collider3DId.NONE,
                 ignore_body: body_id,
-                ignore_sub_group: 0,
+                ignore_sub_group: if body_filter.sub_group < 0 { body_filter.sub_group } else { 0 },
             }
             let tr_opt: Option<TraceResult3D> = match ba.shape {
-                .Sphere { radius } => .Some(trace_hull_impl(cw, .Sphere { radius }, p0, q0, delta, qf, pw.bodies, true)),
-                .Box { half_extents } => .Some(trace_hull_impl(cw, .Box { half_extents }, p0, q0, delta, qf, pw.bodies, true)),
-                .Capsule { radius, half_height } => .Some(trace_hull_impl(cw, .Capsule { radius, half_height }, p0, q0, delta, qf, pw.bodies, true)),
-                .Cylinder { radius, half_height } => .Some(trace_hull_impl(cw, .Cylinder { radius, half_height }, p0, q0, delta, qf, pw.bodies, true)),
-                .TaperedCapsule { bottom_radius, top_radius, half_height } => .Some(trace_hull_impl(cw, .TaperedCapsule { bottom_radius, top_radius, half_height }, p0, q0, delta, qf, pw.bodies, true)),
+                .Sphere { radius } => .Some(trace_hull_impl(cw, .Sphere { radius }, p0, q0, delta, qf, true, true, true, body_filter)),
+                .Box { half_extents } => .Some(trace_hull_impl(cw, .Box { half_extents }, p0, q0, delta, qf, true, true, true, body_filter)),
+                .Capsule { radius, half_height } => .Some(trace_hull_impl(cw, .Capsule { radius, half_height }, p0, q0, delta, qf, true, true, true, body_filter)),
+                .Cylinder { radius, half_height } => .Some(trace_hull_impl(cw, .Cylinder { radius, half_height }, p0, q0, delta, qf, true, true, true, body_filter)),
+                .TaperedCapsule { bottom_radius, top_radius, half_height } => .Some(trace_hull_impl(cw, .TaperedCapsule { bottom_radius, top_radius, half_height }, p0, q0, delta, qf, true, true, true, body_filter)),
                 .Compound { compound } => {
                     let ci = lookup_compound_idx(pw.compounds, compound)
                     if ci < pw.compounds.len() {
@@ -1460,8 +1548,8 @@ priv fn apply_world_bullet_ccd(mut pw: PhysicsWorld3D, mut cw: CollisionWorld3D)
                             let wp0 = dv_to_v3(dv_to_world(ax0, p0_w, dv_from_v3(pt.local_pos)))
                             let wr0 = q0.mul(pt.local_rot).normalize_or_identity()
                             let cand_opt: Option<TraceResult3D> = match pt.shape {
-                                .ConvexHull { hull: sub_hull } => trace_pw_hull_in_cw(mut pw, mut cw, sub_hull, wp0, wr0, delta, qf),
-                                _ => .Some(trace_hull_impl(cw, pt.shape, wp0, wr0, delta, qf, pw.bodies, true)),
+                                .ConvexHull { hull: sub_hull } => trace_pw_hull_in_cw(mut pw, mut cw, sub_hull, wp0, wr0, delta, qf, body_filter),
+                                _ => .Some(trace_hull_impl(cw, pt.shape, wp0, wr0, delta, qf, true, true, true, body_filter)),
                             }
                             if cand_opt is .Some(cand) {
                                 if cand.hit && !cand.start_solid && (!best_tr.hit || cand.fraction < best_tr.fraction) {
@@ -1485,9 +1573,9 @@ priv fn apply_world_bullet_ccd(mut pw: PhysicsWorld3D, mut cw: CollisionWorld3D)
                         }
                     }
                     if mirror_hull is .Some(cw_h) {
-                        .Some(trace_hull_impl(cw, .ConvexHull { hull: cw_h }, p0, q0, delta, qf, pw.bodies, true))
+                        .Some(trace_hull_impl(cw, .ConvexHull { hull: cw_h }, p0, q0, delta, qf, true, true, true, body_filter))
                     } else {
-                        trace_pw_hull_in_cw(mut pw, mut cw, hull, p0, q0, delta, qf)
+                        trace_pw_hull_in_cw(mut pw, mut cw, hull, p0, q0, delta, qf, body_filter)
                     }
                 },
             }
@@ -1503,7 +1591,7 @@ priv fn apply_world_bullet_ccd(mut pw: PhysicsWorld3D, mut cw: CollisionWorld3D)
                     let vn = ba.vel.dot(tr.normal)
                     if vn < 0.0f32 && std.f32.is_finite(vn) {
                         let (_, e_comb) = combine_body_world_props(ba, has_mirror, mirror_surface, tr.surface, cw.surfaces)
-                        let e = if -vn > 0.5f32 { e_comb } else { 0.0f32 }
+                        let e = if -vn > 1.0f32 { e_comb } else { 0.0f32 }
                         let n_eff = apply_axis_lock_v3(tr.normal, ba.lock_lin_axes)
                         let n_eff_lsq = n_eff.dot(n_eff)
                         if n_eff_lsq > 1e-8f32 {
@@ -1552,6 +1640,10 @@ pub fn PhysicsWorld3D.step_with_collision(
         pw.wake_all()
     }
     if pw.enable_sleep && pw.world_all_asleep {
+        if cw_has_dead_body_mirror(cw, pw) {
+            let _ = cw.sync_from_physics3d(pw)
+            cw.sync_broadphase()
+        }
         pw.active_contacts = 0u64
         cw.sensor_events.clear()
         return Physics3DWorldStats {
@@ -1568,7 +1660,7 @@ pub fn PhysicsWorld3D.step_with_collision(
     snapshot_bullet_prev_poses(mut pw)
     let active = if pw.use_tgs_solver {
         let a = physics3d_integrate_vel(mut pw.bodies, pw.gravity_v, dt)
-        if cw.static_dirty || cw.dyn_dirty {
+        if cw.static_dirty || cw.dyn_dirty || cw_has_dead_body_mirror(cw, pw) {
             let _ = cw.sync_from_physics3d(pw)
             cw.sync_broadphase()
         }
@@ -1577,7 +1669,7 @@ pub fn PhysicsWorld3D.step_with_collision(
     } else {
         let a = physics3d_integrate(mut pw.bodies, pw.gravity_v, dt)
         apply_bullet_ccd_bodies(mut pw)
-        if pw.bullet_count > 0u32 || cw.static_dirty || cw.dyn_dirty {
+        if pw.bullet_count > 0u32 || cw.static_dirty || cw.dyn_dirty || cw_has_dead_body_mirror(cw, pw) {
             let _ = cw.sync_from_physics3d(pw)
             cw.sync_broadphase()
         }

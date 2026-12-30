@@ -256,7 +256,7 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
     if snap.joint_states.len() != w.joint_states.len() || snap.joint_ext_states.len() != w.joint_ext_states.len() {
         return false
     }
-    if snap.mc_cap != mc_cap || !snap.gravity_v.is_finite() || !std.f32.is_finite(snap.speculative_margin_val) || snap.speculative_margin_val < 0.0f32 {
+    if snap.mc_stamp == 0u32 || snap.mc_cap != mc_cap || !snap.gravity_v.is_finite() || !std.f32.is_finite(snap.speculative_margin_val) || snap.speculative_margin_val < 0.0f32 {
         return false
     }
     if !std.f32.is_finite(snap.sleep_lin_tol) || snap.sleep_lin_tol < 0.0f32
@@ -272,6 +272,7 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
     }
     // Validate hull/compound handle liveness, finiteness, and physical invariants before mutating `w`.
     let dead_body_cnt = 0u64
+    let any_awake_dyn = false
     for i in 0..nb {
         let b: view Body3D = snap.bodies[i]
         if !b.alive {
@@ -279,6 +280,7 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
             continue
         }
         if b.gen == 0u32 { return false }
+        if b.lock_lin_axes > 7u8 || b.lock_ang_axes > 7u8 { return false }
         if !b.pos.is_finite() || !b.vel.is_finite() || !b.ang_vel.is_finite() || !b.rot.is_finite()
             || !b.force.is_finite() || !b.torque.is_finite() || !std.f32.is_finite(b.sleep_timer)
             || !std.f32.is_finite(b.inv_mass) || b.inv_mass < 0.0f32 || b.inv_mass > 1e6f32 {
@@ -286,6 +288,20 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
         }
         if !b.inv_inertia_local.is_finite() || b.inv_inertia_local.x < 0.0f32 || b.inv_inertia_local.y < 0.0f32 || b.inv_inertia_local.z < 0.0f32 {
             return false
+        }
+        match b.kind {
+            .Dynamic => {
+                if b.inv_mass <= 0.0f32 { return false }
+                if !b.is_sleeping { any_awake_dyn = true }
+            }
+            .Static | .Kinematic => {
+                if b.inv_mass != 0.0f32
+                    || b.inv_inertia_local.x != 0.0f32 || b.inv_inertia_local.y != 0.0f32 || b.inv_inertia_local.z != 0.0f32
+                    || b.is_bullet || b.is_sleeping
+                {
+                    return false
+                }
+            }
         }
         if !std.f32.is_finite(b.restitution) || b.restitution < 0.0f32 || b.restitution > 2.0f32
             || !std.f32.is_finite(b.friction) || b.friction < 0.0f32 || b.friction > 10.0f32
@@ -312,6 +328,7 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
         }
         if !sh_ok { return false }
     }
+    if snap.world_all_asleep && any_awake_dyn { return false }
     // Validate free_list bounds, uniqueness, dead-slot liveness, and capacity without mutating `w`.
     // Note: freshly initialized unused slots (`!alive && gen != 0`) are found via linear scan in `spawn`,
     // so `free_list` only tracks explicitly despawned slots (`free_list.len() <= dead_body_cnt`).
@@ -493,6 +510,11 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
             || !snap.rc_qa[i].is_finite() || !snap.rc_qb[i].is_finite() {
             return false
         }
+        let qa_lsq = snap.rc_qa[i].x * snap.rc_qa[i].x + snap.rc_qa[i].y * snap.rc_qa[i].y + snap.rc_qa[i].z * snap.rc_qa[i].z + snap.rc_qa[i].w * snap.rc_qa[i].w
+        let qb_lsq = snap.rc_qb[i].x * snap.rc_qb[i].x + snap.rc_qb[i].y * snap.rc_qb[i].y + snap.rc_qb[i].z * snap.rc_qb[i].z + snap.rc_qb[i].w * snap.rc_qb[i].w
+        if !std.f32.is_finite(qa_lsq) || qa_lsq < 1e-6f32 || !std.f32.is_finite(qb_lsq) || qb_lsq < 1e-6f32 {
+            return false
+        }
     }
     for i in 0..snap.rc_contact_count {
         let c: view Contact3D = snap.rc_contacts[i]
@@ -549,7 +571,7 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
     for i in 0..snap.broken_joints.len() { w.broken_joints.push(snap.broken_joints[i]) }
 
     w.manifold_cache.clear()
-    w.manifold_cache.cur_stamp = if snap.mc_stamp > 0u32 { snap.mc_stamp } else { 1u32 }
+    w.manifold_cache.cur_stamp = snap.mc_stamp
     let en = snap.mc_indices.len()
     for i in 0..en {
         let slot = snap.mc_indices[i].to_u64()
@@ -1215,6 +1237,7 @@ pub fn PhysicsSnapshot3D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot3D> {
 
     let .Some(nb) = sc_u32(bytes, mut cur) else { return .None }
     if nb.to_u64() > 4096u64 { return .None }
+    let any_awake_dyn = false
     for _i in 0..nb.to_u64() {
         let .Some(gen) = sc_u32(bytes, mut cur) else { return .None }
         let .Some(alive) = sc_bool(bytes, mut cur) else { return .None }
@@ -1245,12 +1268,31 @@ pub fn PhysicsSnapshot3D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot3D> {
         let .Some(torque) = sc_v3(bytes, mut cur) else { return .None }
         let .Some(bound_center_local) = sc_v3(bytes, mut cur) else { return .None }
         let .Some(bound_half_extents) = sc_v3(bytes, mut cur) else { return .None }
-        if inv_mass < 0.0f32 || inv_inertia_local.x < 0.0f32 || inv_inertia_local.y < 0.0f32 || inv_inertia_local.z < 0.0f32 {
+        if inv_mass < 0.0f32 || inv_mass > 1e6f32 || inv_inertia_local.x < 0.0f32 || inv_inertia_local.y < 0.0f32 || inv_inertia_local.z < 0.0f32 {
             return .None
         }
-        if restitution < 0.0f32 || friction < 0.0f32 || linear_damping < 0.0f32 || angular_damping < 0.0f32
+        if restitution < 0.0f32 || restitution > 2.0f32 || friction < 0.0f32 || friction > 10.0f32
+            || linear_damping < 0.0f32 || linear_damping > 100.0f32 || angular_damping < 0.0f32 || angular_damping > 100.0f32
             || bound_half_extents.x < 0.0f32 || bound_half_extents.y < 0.0f32 || bound_half_extents.z < 0.0f32 {
             return .None
+        }
+        if lock_lin_axes > 7u8 || lock_ang_axes > 7u8 { return .None }
+        if alive {
+            if gen == 0u32 { return .None }
+            match kind {
+                .Dynamic => {
+                    if inv_mass <= 0.0f32 { return .None }
+                    if !is_sleeping { any_awake_dyn = true }
+                }
+                .Static | .Kinematic => {
+                    if inv_mass != 0.0f32
+                        || inv_inertia_local.x != 0.0f32 || inv_inertia_local.y != 0.0f32 || inv_inertia_local.z != 0.0f32
+                        || is_bullet || is_sleeping
+                    {
+                        return .None
+                    }
+                }
+            }
         }
         let q_lsq = rot.x * rot.x + rot.y * rot.y + rot.z * rot.z + rot.w * rot.w
         if !std.f32.is_finite(q_lsq) || q_lsq < 1e-6f32 { return .None }
@@ -1267,9 +1309,10 @@ pub fn PhysicsSnapshot3D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot3D> {
             gen, alive, kind, shape, pos, rot, vel, ang_vel, inv_mass, inv_inertia_local,
             restitution, friction, linear_damping, angular_damping, gravity_scale,
             layer, mask, is_sensor, is_bullet, is_sleeping, sleep_timer, island_id,
-            lock_lin_axes: lock_lin_axes & 7u8, lock_ang_axes: lock_ang_axes & 7u8, force, torque, bound_center_local, bound_half_extents,
+            lock_lin_axes, lock_ang_axes, force, torque, bound_center_local, bound_half_extents,
         })
     }
+    if snap.world_all_asleep && any_awake_dyn { return .None }
     let .Some(nfl) = sc_u32(bytes, mut cur) else { return .None }
     if nfl.to_u64() > nb.to_u64() { return .None }
     for fi in 0..nfl.to_u64() {
@@ -1432,6 +1475,7 @@ pub fn PhysicsSnapshot3D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot3D> {
     }
 
     let .Some(mc_stamp) = sc_u32(bytes, mut cur) else { return .None }
+    if mc_stamp == 0u32 { return .None }
     let .Some(mc_cap) = sc_u64(bytes, mut cur) else { return .None }
     if mc_cap < 64u64 || mc_cap > 32768u64 || (mc_cap & (mc_cap - 1u64)) != 0u64 { return .None }
     let .Some(nmc) = sc_u32(bytes, mut cur) else { return .None }
@@ -1484,6 +1528,9 @@ pub fn PhysicsSnapshot3D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot3D> {
         let .Some(bz) = sc_f32(bytes, mut cur) else { return .None }
         let .Some(qa) = sc_q(bytes, mut cur) else { return .None }
         let .Some(qb) = sc_q(bytes, mut cur) else { return .None }
+        let qa_lsq = qa.x * qa.x + qa.y * qa.y + qa.z * qa.z + qa.w * qa.w
+        let qb_lsq = qb.x * qb.x + qb.y * qb.y + qb.z * qb.z + qb.w * qb.w
+        if !std.f32.is_finite(qa_lsq) || qa_lsq < 1e-6f32 || !std.f32.is_finite(qb_lsq) || qb_lsq < 1e-6f32 { return .None }
         snap.rc_keys.push(k); snap.rc_start.push(st); snap.rc_cnt.push(cn)
         snap.rc_ax.push(ax); snap.rc_ay.push(ay); snap.rc_az.push(az)
         snap.rc_bx.push(bx); snap.rc_by.push(by); snap.rc_bz.push(bz)
