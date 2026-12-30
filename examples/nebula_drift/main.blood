@@ -23,7 +23,7 @@ priv fn write_png(path: str, img: image.Image) -> u64 needs { std.sys.Fs } fails
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     if std.sys.Env.var_non_empty("NEBULA_HEADLESS_PNG") is .Some(mtl_path) {
-        let mtl_img = provide { fletch_mac.MacSys, fletch_mac.Offscreen(640u32, 480u32) } {
+        let (mtl_img, mtl_ok) = provide { fletch_mac.MacSys, fletch_mac.Offscreen(640u32, 480u32) } {
             let g = nebula_core.NebulaState.new(42u64)
             let _ = g.step_pure(0.22f32, 0.08f32, true, 0.016f32)
             for _i in 0..18u64 { let _ = g.step_pure(0.15f32, 0.04f32, false, 0.016f32) }
@@ -31,8 +31,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
             let assets = nebula_core.NebulaAssets.create()
             nebula_core.render_nebula_frame(g, assets, 640u32, 480u32)
             let img = fletch_mac.Offscreen.snapshot_image()
+            let ok = fletch_mac.Offscreen.is_active() && !fletch_mac.Offscreen.last_frame_failed()
             assets.destroy()
-            img
+            (img, ok)
+        }
+        if !mtl_ok {
+            std.sys.Stdio.eprintln("nebula_drift: metal offscreen inactive or frame failed")
+            return 1u8
         }
         let sw_img = provide { fletch.Headless.Software(640u32, 480u32) } {
             let g = nebula_core.NebulaState.new(42u64)
@@ -58,13 +63,23 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
                     "nebula_drift snapshots: metal=${mn}B (${mtl_path}) mismatched=${diff_rep.mismatched}\n",
                 )?
             }
+            if diff_rep.mismatched > 128u64 {
+                std.sys.Stdio.eprintln("nebula_drift: metal vs software diff exceeded threshold (${diff_rep.mismatched} > 128)")
+                return 1u8
+            }
             if std.sys.Env.var_non_empty("NEBULA_POSTFX_PNG") is .Some(pfx_path) {
-                let pfx_mtl = provide { fletch_mac.MacSys, fletch_mac.Offscreen(640u32, 480u32) } {
+                let (pfx_mtl, pfx_ok) = provide { fletch_mac.MacSys, fletch_mac.Offscreen(640u32, 480u32) } {
                     let rt = fletch_2d.load_texture_from_image(mtl_img)
                     fletch_2d.clear_background(fletch_core.BLACK)
                     fletch_2d.draw_postfx(fletch_2d.PostFxPass.crt(0.32f32, 0.08f32, 0.35f32), rt, fletch_core.RectF.new(0.0f32, 0.0f32, 640.0f32, 480.0f32), 0.0f32)
                     let _ = fletch_2d.unload_texture(rt)
-                    fletch_mac.Offscreen.snapshot_image()
+                    let img = fletch_mac.Offscreen.snapshot_image()
+                    let ok = fletch_mac.Offscreen.is_active() && !fletch_mac.Offscreen.last_frame_failed()
+                    (img, ok)
+                }
+                if !pfx_ok {
+                    std.sys.Stdio.eprintln("nebula_drift: postfx metal offscreen inactive or frame failed")
+                    return 1u8
                 }
                 let pfx_sw = provide { fletch.Headless.Software(640u32, 480u32) } {
                     let rt = fletch_2d.load_texture_from_image(sw_img)
@@ -76,6 +91,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
                 let pn = write_png(pfx_path, pfx_mtl)?
                 let pdiff = image.diff(pfx_sw, pfx_mtl, image.DiffOptions.within(3u8))?
                 std.sys.Stdio.write_out("nebula_drift postfx crt: metal=${pn}B (${pfx_path}) mismatched=${pdiff.mismatched}\n")?
+                if pdiff.mismatched > 128u64 {
+                    std.sys.Stdio.eprintln("nebula_drift: postfx metal vs software diff exceeded threshold (${pdiff.mismatched} > 128)")
+                    return 1u8
+                }
             }
             return 0u8
         } catch {

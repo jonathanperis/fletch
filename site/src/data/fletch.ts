@@ -150,8 +150,8 @@ export const SITE_META = {
   testCount: 619,
   propertyCount: 70,
   proofCount: 92,
-  workloadCount: 97,
-  sectionCount: 7,
+  workloadCount: 87,
+  sectionCount: 8,
 } as const;
 
 export const BENCH_TABS: BenchTab[] = [
@@ -357,7 +357,7 @@ export const BENCH_TABS: BenchTab[] = [
     id: 'collision',
     label: 'Collision',
     headlineStamp: '0.98 ms',
-    headlineCopy: 'per frame for a unified 64-body 3D world (bodies, joints, mover, cloth, decals) on Apple M1 — plus 1.20 ms 2D / 1.97 ms 3D BVH traces (28× / 11× vs internal brute-force) and 3.04 ms exact f64 GJK-Raycast hulls. Bars scale proportionally to 97.84 ms (unified 100-frame workload).',
+    headlineCopy: 'per frame for a unified 64-body 3D world (bodies, joints, mover, cloth, decals) on Apple M1 — plus 1.20 ms 2D / 1.97 ms 3D BVH traces (28× / 11× vs internal brute-force) and 3.04 ms exact f64 GJK-Raycast hulls. Bars scale proportionally to 97.84 ms (unified 100-frame workload; earlier-revision captures, docs/BENCHMARKS.md §5).',
     leftHead: 'workload (apple m1, --release)',
     fletchHead: 'fletch',
     baselineHead: 'ref / unit',
@@ -467,7 +467,7 @@ export const BENCH_TABS: BenchTab[] = [
     id: 'world',
     label: 'World & AI',
     headlineStamp: '23.9 µs',
-    headlineCopy: 'per NavMesh3D funnel path query across 932 rolling polygons with obstacles — plus 60.5 µs FlowField2D rebuilds and 0.070 ms 10k-box frustum culling.',
+    headlineCopy: 'per NavMesh3D funnel path query across 932 rolling polygons with obstacles — plus 60.5 µs FlowField2D rebuilds and 0.070 ms 10k-box frustum culling (earlier-revision captures, docs/BENCHMARKS.md §5).',
     leftHead: 'workload (apple m1, --release)',
     fletchHead: 'fletch',
     baselineHead: 'ref',
@@ -510,7 +510,7 @@ export const BENCH_TABS: BenchTab[] = [
     id: 'audio',
     label: 'Audio',
     headlineStamp: '508.5×',
-    headlineCopy: 'realtime mixing for 8 spatial 3D voices + QOA streaming — and 249.3× realtime with 8-comb reverb, chorus, and soft-clipper armed.',
+    headlineCopy: 'realtime mixing for 8 spatial 3D voices + QOA streaming — and 249.3× realtime with 8-comb reverb, chorus, and soft-clipper armed (earlier-revision captures, docs/BENCHMARKS.md §5).',
     leftHead: 'workload (48,128 stereo frames)',
     fletchHead: 'render',
     baselineHead: '1× realtime',
@@ -898,10 +898,10 @@ export const WASM_DEMOS: WasmDemo[] = [
     ],
     snippet: [
       '// examples/collision_arena_web — pure Blood, 0 JS imports',
-      'let bdef = fletch_physics3d.Body3DDef.sphere(pos, 0.30f32, 5.2f32).with_bullet(true)',
+      'let bdef = fletch_physics3d.Body3DDef.sphere(pos, 0.32f32, 8.4f32).with_bullet(true)',
       'let _ = pw.step_with_collision(mut cw, step_dt, 8u32)',
       'let h32 = (arena_state_hash(s) & 0xFFFFFFFFu64).to_u32()',
-      'fletch_2d.draw_text("F ${s.step_count}  HASH #${fmt_hex32(h32)}", 24, 50, 8, MINT)',
+      'fletch_2d.draw_text("F ${s.step_count}  HASH #${fmt_hex32(h32)}", 24, 50, 8, fletch_core.Rgba.rgb(118u8, 238u8, 192u8))',
     ],
   },
   {
@@ -924,13 +924,11 @@ export const WASM_DEMOS: WasmDemo[] = [
     ],
     snippet: [
       '// examples/terra_bot_web — pure Blood, 0 JS imports',
-      'pub fn step_and_draw(mut w: TerraWorld, mut a: TerraAssets, dt: f32)',
-      '    needs { fletch_2d.Draw, fletch_3d.Draw3D } {',
-      '    let _ = w.step_fixed(mx, mz, turn, dt)',
-      '    let _ = terra_core.render_terra_frame_v2(',
-      '        w, mut a, 1280u32, 720u32, yaw, pitch, zoom, false',
-      '    )',
-      '}',
+      'let _ = world.step_fixed(mx, mz, turn, safe_dt)',
+      'let vc = terra_core.render_terra_frame_v2_cached(',
+      '    world, mut assets, w, h, orbit_yaw, orbit_pitch, orbit_zoom,',
+      '    (extra_flags & 1u32) != 0u32, pack',
+      ')',
     ],
   },
   {
@@ -970,9 +968,9 @@ export const PRODUCTION_SHOWCASE: ProductionShowcase = {
   editorUrl: 'https://jonathanperis.dev/super-mango-whimsy/editor/',
   repoUrl: 'https://github.com/jonathanperis/super-mango-whimsy',
   metrics: [
-    { label: 'WebGPU / WebGL2 (M1)', value: '60.09 / 60.02 fps' },
-    { label: 'Native Metal (M1)', value: '68.8 fps' },
-    { label: 'Wasm32 (0 imports)', value: '3.53 MB raw' },
+    { label: 'WebGPU / WebGL2 (M1)', value: '60.15 / 55.1 fps' },
+    { label: 'Native Metal (M1)', value: '7/7 worlds · |ΔY| ≤ 0.46' },
+    { label: 'Wasm32 (beta.16, 0 imp.)', value: '3.75 MB raw / 1.43 MB gz' },
     { label: 'Shared JS Host', value: `${WASM_METRICS.hostGzKb} gz` },
   ],
 };
