@@ -57,7 +57,7 @@ All OS, GPU, and audio FFI lives inside thin backend packages:
 - **Tier 1:** `pkg/fletch_mac` (AppKit + Metal + CoreAudio + GameController), `pkg/fletch_linux` (Wayland `xdg-shell`/X11 + Vulkan 1.0/`shaderc` + PulseAudio/ALSA + `evdev`), `pkg/fletch_win` (Win32 + D3D11/WARP + WASAPI + XInput), `pkg/fletch_web` (zero-FFI Wasm32 + WebGPU/WebGL2/Canvas2D + `AudioWorklet`).
 - **Tier 2 Experimental:** `pkg/fletch_ios` (UIKit + Metal staticlib + `AudioUnit` + `GCController`), `pkg/fletch_android` (`ANativeWindow` + Vulkan 1.0/1.1/`shaderc` + `AAudio` + `AInputEvent`). Blood `0.0.22` limits `Ffi` manifest `Link` blocks to `{common, macos, linux, windows}` and `@target` to `"linux" | "macos" | "windows" | "wasm"`, so iOS and Android remain host-embedded bridges rather than standalone CLI targets.
 
-Core pure packages (`fletch_core`, `fletch_audio`, `fletch_2d`, `fletch_ui`, `40,103` lib LOC, plus `fletch_3d` at `23,661` lib LOC) stay distinct from the optional, frozen physics stack (`fletch_physics2d`, `fletch_physics3d`, `48,006` lib LOC) and platform C/Obj-C/JS shims.
+Core pure packages (`fletch_core`, `fletch_audio`, `fletch_2d`, `fletch_ui`, `40,519` lib LOC, plus `fletch_3d` at `23,670` lib LOC) stay distinct from the optional, frozen physics stack (`fletch_physics2d`, `fletch_physics3d`, `48,676` lib LOC) and platform C/Obj-C/JS shims.
 
 To prevent drift across platform shims, canonical C and Objective-C implementations live in `c_shared/`:
 - `c_shared/fletch_metal_core.inc` — shared Metal renderer core for macOS and iOS.
@@ -98,7 +98,7 @@ To prevent drift across platform shims, canonical C and Objective-C implementati
 
 ## 6. Verification Model
 
-- **Static bounds proofs:** `ci/prove_kernels.txt` lists `92` hot-loop kernels verified standalone via `blood profile <fn> --prove` against `0 checked` on Linux, macOS, and Windows CI.
+- **Static bounds proofs:** `ci/prove_kernels.txt` lists `92` hot-loop kernels verified standalone via `blood profile <fn> --prove` against `[1-9][0-9]* proved` and `0 checked` on Linux CI.
 - **Deterministic replays & property fuzzing:** Binary `"FRPL"` v1 input streams replay identically via `Headless.Replay`, and `std.Tape` property tests fuzz parsers, physics, audio codecs, and invariants (`--seeds 0:64`).
 - **Sanitizer & parity checks:** Native Vulkan (Lavapipe + Weston/X11) and Metal (macOS/iOS) suites run under ASan+LSan, comparing hardware offscreen output against `Headless.Software` via `image.diff`.
 - **Zero-import web verification:** `pkg/fletch_web/web/verify.mjs` asserts zero Wasm imports, ABI integrity, and deterministic output; CI/Pages runs `verify_browser.mjs --ci-software` (WebGL2 + Canvas2D + AudioWorklet + resilience), while hardware WebGPU and `parity-*` gates run on Metal/GPU hosts.

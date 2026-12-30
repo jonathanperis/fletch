@@ -814,7 +814,7 @@ export const PROOF_SAMPLE = {
   output: `$ blood profile fletch_physics3d.physics3d_sap_pairs --prove
 43 proved, 0 checked (100.0% loop-proved)
 
-# CI strict gate across ubuntu-24.04 · macos-15 · windows-2022:
+# CI strict gate on Linux (ubuntu-24.04):
 grep -Eq '(^|[^0-9])[1-9][0-9]* proved([^0-9]|$)' && grep -Eq '(^|[^0-9])0 checked([^0-9]|$)'   # 92 / 92 kernels pass`,
 } as const;
 

@@ -31,7 +31,7 @@ On macOS arm64, replace `terra_bot_linux.main` with `terra_bot.main` to measure 
 
 ## Cross-Engine Comparisons
 
-Comparisons against Box2D, Jolt Physics, Rapier, Bevy, and Raylib in [docs/BENCHMARKS.md](../docs/BENCHMARKS.md) should be measured on identical hardware, resolution, solver iteration counts, and release flags (`--release` / `-O3`), recording:
+Comparisons against Box2D, Jolt Physics, and Raylib in [docs/BENCHMARKS.md](../docs/BENCHMARKS.md) are measured externally (the head-to-head C/C++ harness is not vendored in this repository) on identical hardware, resolution, solver iteration counts, and release flags (`--release` / `-O3`), recording:
 
 - CPU model, core count, RAM, OS, and compiler versions (`blood --version`, `clang --version`, `wasm-ld --version`).
 - Warmup iterations discarded before sampling and median / p95 / p99 step or frame time in milliseconds.

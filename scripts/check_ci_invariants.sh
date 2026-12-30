@@ -13,7 +13,7 @@ if [ ! -f "$LIST" ]; then
 fi
 
 kernel_count="$(grep -vE '^[[:space:]]*(#|$)' "$LIST" | wc -l | tr -d ' ')"
-unique_count="$(grep -vE '^[[:space:]]*(#|$)' "$LIST" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' | sort -u | wc -l | tr -d ' ')"
+unique_count="$(grep -vE '^[[:space:]]*(#|$)' "$LIST" | sed -E 's/[[:space:]]*#.*$//; s/^[[:space:]]+//; s/[[:space:]]+$//' | sort -u | wc -l | tr -d ' ')"
 if [ "$kernel_count" -lt 92 ]; then
   echo "::error::Expected >= 92 kernels in ${LIST}, found ${kernel_count}" >&2
   exit 1
@@ -73,7 +73,7 @@ for pkg in "${pure_pkgs[@]}"; do
 done
 echo "ok: all ${#pure_pkgs[@]} pure packages enforce caps: [], test_caps: [], zero ffi:"
 
-bash -n scripts/sync_shims.sh scripts/build-site-wasm.sh scripts/verify_prove_kernels.sh scripts/check_ci_invariants.sh scripts/install_blood.sh scripts/retry.sh
+bash -n scripts/sync_shims.sh scripts/build-site-wasm.sh scripts/verify_prove_kernels.sh scripts/check_ci_invariants.sh scripts/install_blood.sh scripts/retry.sh benchmarks/run_benchmarks.sh
 echo "ok: shell script syntax verified"
 
 if ls docs/ADVERSARIAL-REVIEW-*.md docs/GAP-AUDIT-*.md docs/RAYLIB-PARITY-SPIKE.md >/dev/null 2>&1; then
@@ -91,7 +91,12 @@ fi
 echo "ok: no stale/fabricated API tokens in docs or site"
 
 # Verify verification.md and BENCHMARKS.md stay synced with site/src/data/web-host-sizes.json.
-if command -v node >/dev/null 2>&1; then
+if ! command -v node >/dev/null 2>&1; then
+  if [ -n "${CI:-}" ]; then
+    echo "::error::node is required in CI to verify web-host-sizes.json, wasm-sizes.json, and API docs" >&2
+    exit 1
+  fi
+else
   node --input-type=module -e '
     import fs from "node:fs";
     const sz = JSON.parse(fs.readFileSync("site/src/data/web-host-sizes.json", "utf8"));
@@ -128,6 +133,10 @@ if command -v node >/dev/null 2>&1; then
         console.error(`::error::docs/BENCHMARKS.md row out of sync with wasm-sizes.json for ${fname} (expected prefix ${expected})`);
         process.exit(1);
       }
+    }
+    if (!/^\d+$/.test(String(wasmSz.clangMajor || "")) || !/^\d+$/.test(String(wasmSz.lldMajor || ""))) {
+      console.error(`::error::site/src/data/wasm-sizes.json invalid clangMajor/lldMajor: ${wasmSz.clangMajor}/${wasmSz.lldMajor}`);
+      process.exit(1);
     }
     console.log("ok: site/src/data/wasm-sizes.json valid and synced with docs/BENCHMARKS.md");
 
