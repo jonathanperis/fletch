@@ -93,13 +93,13 @@ Always account for **total transfer** (`.wasm` plus shared modular JS host modul
 | `collision_arena_web.wasm` | `1,010,708 B` | `399,894 B` | **0** | 4-scenario 3D physics & CCD showcase (flagship) |
 | `lantern_hollow_web.wasm` | `1,327,913 B` | `476,403 B` | **0** | 2D craft showcase: ShaderQuad2D, stencil, sample_screen, sample_aux (flagship) |
 | `fletch_web.wasm` | `1,649,472 B` | `573,054 B` | **0** | PBR diorama + GPU skeletal skinning harness (CI harness) |
-| `bridge.mjs` *(initial WebGPU host)* | `144,877 B` | `33,345 B` | — | Core WebGPU + input + audio host |
-| `wgsl.mjs` *(initial WebGPU shaders)* | `78,372 B` | `17,072 B` | — | WGSL shader modules |
+| `bridge.mjs` *(initial WebGPU host)* | `143,825 B` | `32,853 B` | — | Core WebGPU + input + audio host |
+| `wgsl.mjs` *(initial WebGPU shaders)* | `78,259 B` | `17,055 B` | — | WGSL shader modules |
 | `audio_worklet.js` *(initial audio)* | `3,695 B` | `1,058 B` | — | `1024`-frame low-water AudioWorklet ring |
-| `webgl2.mjs` *(lazy fallback)* | `156,343 B` | `32,178 B` | — | Loaded only when WebGPU is unavailable |
-| `demos.mjs` *(demo harness)* | `42,665 B` | `6,820 B` | — | Site demo switcher & UI glue |
+| `webgl2.mjs` *(lazy fallback)* | `157,951 B` | `32,499 B` | — | Loaded only when WebGPU is unavailable |
+| `demos.mjs` *(demo harness)* | `47,325 B` | `7,969 B` | — | Site demo switcher & UI glue |
 
-**Shared initial WebGPU JS payload:** `226,944 B` raw / `51,475 B` gzip (`425,952 B` / `90,473 B` gzip incl. lazy `webgl2.mjs` and site-only `demos.mjs`). All gzip-9 figures use Node `zlib.gzipSync({ level: 9 })`, matching `site/scripts/gen-api-docs.mjs` and `site/src/data/web-host-sizes.json`.
+**Shared initial WebGPU JS payload:** `225,779 B` raw / `50,966 B` gzip (`431,055 B` / `91,434 B` gzip incl. lazy `webgl2.mjs` and site-only `demos.mjs`). All gzip-9 figures use Node `zlib.gzipSync({ level: 9 })`, matching `site/scripts/gen-api-docs.mjs` and `site/src/data/web-host-sizes.json`.
 
 ### Steady-State Wasm32 CPU Frame Timing (`1280×720`, Node V8, 5 warmup + 50 frames)
 

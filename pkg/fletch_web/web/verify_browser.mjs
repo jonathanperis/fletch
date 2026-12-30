@@ -1272,6 +1272,74 @@ if (!ciSoftware) {
   await runExt3dPaletteCase("ext3d-palette-webgpu", "webgpu", "fletch_ext3d_palette_webgpu.png");
 }
 await runExt3dPaletteCase("ext3d-palette-webgl2", "webgl2", "fletch_ext3d_palette_webgl2.png");
+
+async function runBloomChainCase(label, backendName, fileName) {
+  const cdp = await openTab(`${baseUrl}/?mode=blank&backend=${backendName}&w=320&h=240`);
+  const setupExpr = `(async () => {
+    const { createM15WebRenderer, allocM15Scratch, freeM15Scratch } = await import("./bridge.mjs");
+    document.body.innerHTML = "";
+    document.body.style.margin = "0";
+    const canvas = document.createElement("canvas");
+    canvas.width = 320; canvas.height = 240;
+    canvas.style.display = "block";
+    document.body.appendChild(canvas);
+    const res = await fetch("./fletch_web.wasm");
+    const { instance } = await WebAssembly.instantiate(await res.arrayBuffer(), {});
+    const e = instance.exports;
+    if (typeof e.__wasm_call_ctors === "function") e.__wasm_call_ctors();
+    const s = allocM15Scratch(e);
+    const renderer = await createM15WebRenderer({ canvas, width: 320, height: 240, preferredBackend: "${backendName}" });
+    const ok = e.fletch_web_bloom_chain_frame(
+      320, 240,
+      s.v3.p, s.lim.maxV3, s.i3.p, s.lim.maxI3, s.d3.p, s.lim.maxD3, s.u3.p, s.lim.maxU3,
+      s.v2.p, s.lim.maxV2, s.i2.p, s.lim.maxI2, s.d2.p, s.lim.maxD2, s.td.p, s.lim.maxTd, s.tp.p, s.lim.maxTp, s.hdr.p,
+      s.sd3.p, s.lim.maxSd3, s.d3x.p, s.lim.maxD3x, s.inst.p, s.lim.maxInst, s.d2x.p, s.lim.maxD2x,
+      s.rtd.p, s.lim.maxRtd, s.pfx.p, s.lim.maxPfx, s.env.p, s.sky.p, s.ehdr.p,
+    ) >>> 0;
+    const out = renderer.renderPrepared(e, s);
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const actual = renderer.backend;
+    renderer.dispose();
+    freeM15Scratch(e, s);
+    return { ok, actual, rendered: Boolean(out) };
+  })()`;
+  const r = await cdp.send("Runtime.evaluate", { expression: setupExpr, awaitPromise: true, returnByValue: true });
+  if (r.exceptionDetails) { cdp.close(); throw new Error(`${label} exception: ${r.exceptionDetails.exception?.description || r.exceptionDetails.text}`); }
+  const v = r.result.value;
+  if (!v || v.ok !== 1 || !v.rendered || v.actual !== backendName) { cdp.close(); throw new Error(`${label} unexpected result: ${JSON.stringify(v)}`); }
+  const shot = await cdp.send("Page.captureScreenshot", { format: "png" });
+  const pngBuf = Buffer.from(shot.data, "base64");
+  const outPng = path.join(outDir, fileName);
+  fs.writeFileSync(outPng, pngBuf);
+  const filteredIssues = cdp.issues.filter((m) => !m.includes("favicon"));
+  await cdp.send("Runtime.evaluate", { expression: "window.__fletchMount?.dispose?.()", returnByValue: true }).catch(() => {});
+  cdp.close();
+  if (filteredIssues.length > 0) throw new Error(`${label}: browser issues: ${filteredIssues.join(" | ")}`);
+  const img = decodePngRgba(pngBuf);
+  const avgLuma = (x0, x1, y0, y1) => {
+    let sum = 0, n = 0;
+    for (let y = y0; y < Math.min(y1, img.h); y++) {
+      for (let x = x0; x < Math.min(x1, img.w); x++) {
+        const o = y * img.stride + x * img.bpp;
+        sum += 0.2126 * img.recon[o] + 0.7152 * img.recon[o + 1] + 0.0722 * img.recon[o + 2];
+        n += 1;
+      }
+    }
+    return sum / Math.max(n, 1);
+  };
+  const cornerLuma = avgLuma(0, 32, 0, 32);
+  const haloLuma = avgLuma(110, 128, 112, 128);
+  const centerLuma = avgLuma(148, 172, 108, 132);
+  if (cornerLuma > 25.0) throw new Error(`${label}: bloom veil flooded dark background (corner=${cornerLuma.toFixed(1)}, center=${centerLuma.toFixed(1)})`);
+  if (centerLuma < 170.0) throw new Error(`${label}: emissive center too dim (center=${centerLuma.toFixed(1)})`);
+  if (haloLuma <= cornerLuma + 5.0) throw new Error(`${label}: missing bloom halo around center (corner=${cornerLuma.toFixed(1)}, halo=${haloLuma.toFixed(1)})`);
+  console.log(`OK ${label}: actual=${v.actual} corner=${cornerLuma.toFixed(1)} halo=${haloLuma.toFixed(1)} center=${centerLuma.toFixed(1)} png=${outPng}`);
+}
+
+if (!ciSoftware) {
+  await runBloomChainCase("bloom-chain-webgpu", "webgpu", "fletch_bloom_chain_webgpu.png");
+}
+await runBloomChainCase("bloom-chain-webgl2", "webgl2", "fletch_bloom_chain_webgl2.png");
 if (!ciSoftware) {
   for (const [pname, aFile, bFile] of [
     ["gpumesh", "gpumesh-webgpu.png", "gpumesh-webgl2.png"],
@@ -1280,6 +1348,7 @@ if (!ciSoftware) {
     ["m85", "fletch_m85_webgpu.png", "fletch_m85_webgl2.png"],
     ["skin", "fletch_skin_webgpu.png", "fletch_skin_webgl2.png"],
     ["ext3d-palette", "fletch_ext3d_palette_webgpu.png", "fletch_ext3d_palette_webgl2.png"],
+    ["bloom-chain", "fletch_bloom_chain_webgpu.png", "fletch_bloom_chain_webgl2.png"],
   ]) {
     const mae = computePngMae(fs.readFileSync(path.join(outDir, aFile)), fs.readFileSync(path.join(outDir, bFile)));
     if (mae >= 8.0) throw new Error(`parity-${pname}: WebGPU vs WebGL2 MAE too high (${mae.toFixed(2)} >= 8.0)`);
