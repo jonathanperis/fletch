@@ -291,9 +291,9 @@ pub fn lantern_web_state_bytes() -> u32 {
     std.mem.size_of<WebLanternState>().to_u32()
 }
 
-/// Initializes a deterministic Lantern Hollow state with an active shockwave and swing arc
+/// Initializes a deterministic Lantern Hollow simulation with an active shockwave and swing arc
 /// so Frame 1 and poster captures immediately display every 2D craft primitive.
-priv fn lantern_web_init_state(seed: u32) -> WebLanternState {
+priv fn make_initial_lantern_sim(seed: u32) -> lantern_hollow_core.LanternHollowSim {
     let eff_seed = if seed == 0u32 { 42u32 } else { seed }
     let sim = lantern_hollow_core.LanternHollowSim.new(eff_seed.to_u64())
     sim.player.pos = math.Vec2.new(7.4f32, 9.25f32)
@@ -330,7 +330,12 @@ priv fn lantern_web_init_state(seed: u32) -> WebLanternState {
         value: 50,
         is_heal: true,
     })
-    pack_state(sim, 0u32, 1.4f32, eff_seed)
+    sim
+}
+
+priv fn lantern_web_init_state(seed: u32) -> WebLanternState {
+    let eff_seed = if seed == 0u32 { 42u32 } else { seed }
+    pack_state(make_initial_lantern_sim(eff_seed), 0u32, 1.4f32, eff_seed)
 }
 
 pub fn lantern_web_init_impl(seed: u32, mut out_state: WebLanternState) {
@@ -416,9 +421,9 @@ pub fn lantern_web_frame_impl(
         sim.step_pure(inp, safe_dt)
     }
 
-    // Stateless Wasm export pattern: reconstruct GpuPassCanvas per frame and reuse cached texture slots across warm frames.
+    // Stateless Wasm export pattern: reconstruct GpuPassCanvas2D per frame (omits unused 3D shader state).
     let show_inspector = (flags & FLAG_INSPECTOR) != 0u32
-    let ok = provide { fletch_web.GpuPassCanvas(w, h) } {
+    let ok = provide { fletch_web.GpuPassCanvas2D(w, h) } {
         let sp_sh = try {
             fletch_2d.load_shader_wgsl("lh_sprite", lantern_hollow_core.LANTERN_SPRITE_WGSL)?
         } catch {
@@ -578,6 +583,252 @@ pub fn lantern_web_mix_audio(
     mut out_pcm: [f32],
 ) -> u32 {
     lantern_web_mix_audio_impl(mut state, sample_rate, mut out_pcm)
+}
+
+priv struct LanternWebSession {
+    gpu: fletch_web.WebGpuPass2DHandle
+    sim: lantern_hollow_core.LanternHollowSim
+    flags: u32
+    attract_timer: f32
+    seed: u32
+    sp_sh: fletch_core.ShaderId
+    hz_sh: fletch_core.ShaderId
+    grade_sh: fletch_core.ShaderId
+    sdf_sh: fletch_core.ShaderId
+    sdf_tex: fletch_core.TextureId
+    sdf_atlas: fletch_2d.FontAtlas
+    rts: lantern_hollow_core.LanternHollowRenderTargets
+    warm_synced: bool
+    shader_cached: bool
+}
+
+/// Creates a persistent Lantern Hollow Web session holding compiled 2D shaders, SDF atlas, and HDR RTs.
+@export("lantern_web_session_create")
+pub fn lantern_web_session_create(seed: u32, w: u32, h: u32) -> u64 {
+    if w == 0u32 || h == 0u32 || w > 16384u32 || h > 16384u32 { return 0u64 }
+    let eff_seed = if seed == 0u32 { 42u32 } else { seed }
+    let gpu = fletch_web.WebGpuPass2DHandle.new(w, h)
+    if !gpu.is_valid() { return 0u64 }
+    let init_res: Option<(fletch_core.ShaderId, fletch_core.ShaderId, fletch_core.ShaderId, fletch_core.ShaderId, fletch_core.TextureId, fletch_2d.FontAtlas, lantern_hollow_core.LanternHollowRenderTargets)> = provide { fletch_web.GpuPassCanvas2DFromHandle(gpu) } {
+        let sp_sh = try {
+            fletch_2d.load_shader_wgsl("lh_sprite", lantern_hollow_core.LANTERN_SPRITE_WGSL)?
+        } catch {
+            fletch_2d.ShaderError.CompileFailed { .. } | fletch_2d.ShaderError.InvalidShader | fletch_2d.ShaderError.RenderFailed { .. } => {
+                gpu.destroy()
+                return 0u64
+            }
+        }
+        let hz_sh = try {
+            fletch_2d.load_shader_wgsl("lh_haze", lantern_hollow_core.LANTERN_HAZE_WGSL)?
+        } catch {
+            fletch_2d.ShaderError.CompileFailed { .. } | fletch_2d.ShaderError.InvalidShader | fletch_2d.ShaderError.RenderFailed { .. } => {
+                let _ = fletch_2d.unload_shader(sp_sh)
+                gpu.destroy()
+                return 0u64
+            }
+        }
+        let grade_sh = try {
+            fletch_2d.load_shader_wgsl("lh_grade", lantern_hollow_core.LANTERN_GRADE_WGSL)?
+        } catch {
+            fletch_2d.ShaderError.CompileFailed { .. } | fletch_2d.ShaderError.InvalidShader | fletch_2d.ShaderError.RenderFailed { .. } => {
+                let _ = fletch_2d.unload_shader(hz_sh)
+                let _ = fletch_2d.unload_shader(sp_sh)
+                gpu.destroy()
+                return 0u64
+            }
+        }
+        let sdf_sh = try {
+            fletch_2d.load_sdf_shader()?
+        } catch {
+            fletch_2d.ShaderError.CompileFailed { .. } | fletch_2d.ShaderError.InvalidShader | fletch_2d.ShaderError.RenderFailed { .. } => {
+                let _ = fletch_2d.unload_shader(grade_sh)
+                let _ = fletch_2d.unload_shader(hz_sh)
+                let _ = fletch_2d.unload_shader(sp_sh)
+                gpu.destroy()
+                return 0u64
+            }
+        }
+        let sdf_atlas = lantern_hollow_core.build_lantern_sdf_font_atlas()
+        let sdf_tex = sdf_atlas.upload()
+        fletch_2d.set_texture_filter(sdf_tex, .Bilinear)
+        let rts = lantern_hollow_core.LanternHollowRenderTargets.create(w, h)
+        .Some((sp_sh, hz_sh, grade_sh, sdf_sh, sdf_tex, move sdf_atlas, move rts))
+    }
+    match init_res {
+        .Some((sp_sh, hz_sh, grade_sh, sdf_sh, sdf_tex, sdf_atlas, rts)) => {
+            std.hot.box_new<LanternWebSession>(LanternWebSession {
+                gpu,
+                sim: make_initial_lantern_sim(eff_seed),
+                flags: 0u32,
+                attract_timer: 1.4f32,
+                seed: eff_seed,
+                sp_sh,
+                hz_sh,
+                grade_sh,
+                sdf_sh,
+                sdf_tex,
+                sdf_atlas,
+                rts,
+                warm_synced: false,
+                shader_cached: false,
+            })
+        }
+        .None => {
+            gpu.destroy()
+            0u64
+        }
+    }
+}
+
+/// Steps and renders one frame on a persistent Lantern Hollow session with zero per-frame asset rebuilds.
+@export("lantern_web_session_frame")
+pub fn lantern_web_session_frame(
+    session_h: u64,
+    mut state: WebLanternState,
+    input: fletch_web.WebInputPacket,
+    dt: f32,
+    w: u32,
+    h: u32,
+    mut out_v3: [fletch_web.WebVertex3D],
+    mut out_i3: [u32],
+    mut out_d3: [fletch_web.WebDraw3DItem],
+    mut out_u3: [fletch_web.WebUniforms3D],
+    mut out_v2: [fletch_web.WebVertex2D],
+    mut out_i2: [u32],
+    mut out_d2: [fletch_web.WebDraw2DItem],
+    mut out_tex_desc: [fletch_web.WebTexUpload],
+    mut out_tex_px: [u8],
+    mut out_hdr: fletch_web.WebSceneHeader,
+    mut out_shadow_d3: [fletch_web.WebDraw3DExItem],
+    mut out_d3_ex: [fletch_web.WebDraw3DExItem],
+    mut out_inst: [fletch_web.WebInstance3D],
+    mut out_d2_ex: [fletch_web.WebDraw2DExItem],
+    mut out_rt_desc: [fletch_web.WebRtDesc],
+    mut out_postfx: [fletch_web.WebPostFxCmd],
+    mut out_env: fletch_web.WebEnvShadowUniforms,
+    mut out_sky: fletch_web.WebSkyboxUniforms,
+    mut out_ext_hdr: fletch_web.WebM15ExtHeader,
+    mut out_c2d_descs: [fletch_web.WebShader2DDesc],
+    mut out_c2d_draws: [fletch_web.WebShader2DDraw],
+    mut out_c2d_src: [u8],
+) -> u32 {
+    if w == 0u32 || h == 0u32 || w > 16384u32 || h > 16384u32 { return 0u32 }
+    let .Some(sess) = std.hot.try_box_take<LanternWebSession>(session_h) else { return 0u32 }
+    let km = input.key_mask
+    let kp = input.key_pressed_mask
+    if (kp & 128u32) != 0u32 {
+        sess.sim = make_initial_lantern_sim(sess.seed)
+        sess.flags = 0u32
+        sess.attract_timer = 1.4f32
+    } else {
+        sess.sim.drone_phase_a = san_phase(state.drone_phase_a)
+        sess.sim.drone_phase_b = san_phase(state.drone_phase_b)
+        sess.sim.lfo_phase = san_phase(state.lfo_phase)
+        sess.sim.chime_phase = san_phase(state.chime_phase)
+        sess.sim.chime_freq = san_f32(state.chime_freq, 20.0f32, 20000.0f32, 523.25f32)
+        sess.sim.chime_env = san_f32(state.chime_env, 0.0f32, 1.0f32, 0.0f32)
+        sess.sim.pulse_phase = san_phase(state.pulse_phase)
+        sess.sim.pulse_env = san_f32(state.pulse_env, 0.0f32, 1.0f32, 0.0f32)
+        sess.sim.swing_phase = san_phase(state.swing_phase)
+        sess.sim.swing_env = san_f32(state.swing_env, 0.0f32, 1.0f32, 0.0f32)
+    }
+    if (kp & 64u32) != 0u32 { sess.flags = sess.flags ^ FLAG_INSPECTOR }
+    let user_act = ((km & 0x3Fu32) != 0u32) || ((kp & 0x3Fu32) != 0u32)
+    if user_act { sess.flags = sess.flags | FLAG_INTERACTED }
+    let move_x: f32 = (if (km & 2u32) != 0u32 { 1.0f32 } else { 0.0f32 }) - (if (km & 1u32) != 0u32 { 1.0f32 } else { 0.0f32 })
+    let pulse_pressed = (kp & 32u32) != 0u32
+    let swing_pressed = (kp & 16u32) != 0u32
+    let safe_dt = if std.f32.is_finite(dt) && dt > 0.0f32 { std.f32.clamp(dt, 0.0f32, 0.05f32) } else { 0.0f32 }
+    if (sess.flags & FLAG_INTERACTED) == 0u32 && safe_dt > 0.0f32 {
+        sess.attract_timer = sess.attract_timer + safe_dt
+        if sess.attract_timer >= 2.8f32 {
+            sess.attract_timer = 0.0f32
+            pulse_pressed = true
+        }
+    }
+    let inp = lantern_hollow_core.LanternInput {
+        move_x,
+        jump_pressed: (kp & 4u32) != 0u32,
+        jump_held: (km & 4u32) != 0u32,
+        drop_through: (km & 8u32) != 0u32,
+        pulse_pressed,
+        swing_pressed,
+    }
+    if safe_dt > 0.0f32 {
+        sess.sim.step_pure(inp, safe_dt)
+    }
+    let show_inspector = (sess.flags & FLAG_INSPECTOR) != 0u32
+    let tex_cached = (km & KEY_TEX_CACHED) != 0u32
+    let ok = provide { fletch_web.GpuPassCanvas2DFromHandle(sess.gpu) } {
+        if w != sess.rts.width || h != sess.rts.height {
+            sess.rts.destroy()
+            sess.rts = lantern_hollow_core.LanternHollowRenderTargets.create(w, h)
+            fletch_web.FrameControl.resize(w, h)
+        }
+        if !tex_cached && sess.warm_synced {
+            fletch_web.FrameControl.invalidate_gpu_caches()
+            sess.warm_synced = false
+            sess.shader_cached = false
+        }
+        fletch_web.FrameControl.reset_frame()
+        if sess.warm_synced && !sess.shader_cached {
+            let _ = fletch_web.FrameControl.reuse_cached_shader_2d(sess.sp_sh, false, false, false, true)
+            let _ = fletch_web.FrameControl.reuse_cached_shader_2d(sess.hz_sh, false, false, true, false)
+            let _ = fletch_web.FrameControl.reuse_cached_shader_2d(sess.grade_sh, true, false, false, false)
+            let _ = fletch_web.FrameControl.reuse_cached_shader_2d(sess.sdf_sh, true, false, false, true)
+            sess.shader_cached = true
+        }
+        sess.rts.render(sess.sim, sess.sp_sh, sess.hz_sh, sess.grade_sh, sess.sdf_sh, sess.sdf_atlas, show_inspector)
+        let ok_base = fletch_web.FrameControl.export_frame(
+            mut out_v3, mut out_i3, mut out_d3, mut out_u3,
+            mut out_v2, mut out_i2, mut out_d2, mut out_tex_desc, mut out_tex_px, mut out_hdr,
+        )
+        let ok_ext = if ok_base != 0u32 {
+            fletch_web.FrameControl.export_m15_ext(
+                mut out_shadow_d3, mut out_d3_ex, mut out_inst, mut out_d2_ex,
+                mut out_rt_desc, mut out_postfx, mut out_env, mut out_sky, mut out_ext_hdr,
+            )
+        } else {
+            0u32
+        }
+        let ok_c2d = if ok_base != 0u32 && ok_ext != 0u32 {
+            fletch_web.FrameControl.export_custom_shaders_2d(mut out_c2d_descs, mut out_c2d_draws, mut out_c2d_src)
+        } else {
+            0u32
+        }
+        if ok_base != 0u32 && ok_ext != 0u32 && ok_c2d != 0u32 {
+            sess.warm_synced = true
+            1u32
+        } else {
+            0u32
+        }
+    }
+    if ok != 0u32 {
+        state = pack_state(sess.sim, sess.flags, sess.attract_timer, sess.seed)
+        out_hdr.score = if sess.sim.score > 0 { sess.sim.score.to_u32() } else { 0u32 }
+        out_hdr.shield_pct = if sess.sim.hp > 0 { sess.sim.hp.to_u32() } else { 0u32 }
+        out_hdr.cam_mode = if show_inspector { 1u32 } else { 0u32 }
+        out_hdr.dsp_preset = if sess.sim.pulse.active { 1u32 } else { 0u32 }
+    }
+    let _ = std.hot.try_box_put<LanternWebSession>(session_h, move sess)
+    ok
+}
+
+/// Releases all shaders, textures, render targets, and host box memory owned by a Lantern Hollow session.
+@export("lantern_web_session_destroy")
+pub fn lantern_web_session_destroy(session_h: u64) {
+    let .Some(sess) = std.hot.try_box_take<LanternWebSession>(session_h) else { return }
+    provide { fletch_web.GpuPassCanvas2DFromHandle(sess.gpu) } {
+        sess.rts.destroy()
+        let _ = fletch_2d.unload_texture(sess.sdf_tex)
+        let _ = fletch_2d.unload_shader(sess.sdf_sh)
+        let _ = fletch_2d.unload_shader(sess.grade_sh)
+        let _ = fletch_2d.unload_shader(sess.hz_sh)
+        let _ = fletch_2d.unload_shader(sess.sp_sh)
+    }
+    sess.gpu.destroy()
+    let _ = std.hot.try_box_put<LanternWebSession>(session_h, move sess)
+    let _ = std.hot.try_box_drop<LanternWebSession>(session_h)
 }
 
 pub fn root() {}

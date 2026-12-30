@@ -369,6 +369,48 @@ for (const b of [mv3, mi3, md3, mu3, mv2, mi2, md2, mtd, mtp, mhdr, msd3, md3x, 
     assert.ok((seh[6] & 1) === 1 && (seh[6] >>> 8) >= 1, `expected HDR RT skybox bit in showcase has_skybox=${seh[6]}`);
     assert.ok(seh[10] >= 2 && seh[11] >= 2, `expected water + monolith custom 3D shaders, got ${seh[10]}/${seh[11]}`);
   }
+  // Persistent ShowcaseWebSession: cold -> warm (0B tex/c3d) -> Aurora toggle (caches both IBL probes) -> 30f zero heap growth -> context loss -> destroy.
+  if (typeof e.fletch_web_showcase_session_create === "function") {
+    const sh = BigInt(e.fletch_web_showcase_session_create(320, 240));
+    assert.ok(sh !== 0n, "fletch_web_showcase_session_create failed");
+    const runShowSess = (t, flags) => e.fletch_web_showcase_session_frame(
+      sh, 320, 240, t, 0.45, 0.21, 9.4, flags >>> 0,
+      sv3.p, 65536, si3.p, 196608, sd3.p, 512, su3.p, 512,
+      sv2.p, 8192, si2.p, 24576, sd2.p, 128, std.p, 64, stp.p, 4194304, shdr.p,
+      ssd3.p, 256, sd3x.p, 512, sinst.p, 512, sd2x.p, 128, srtd.p, 16, spfx.p, 24,
+      senv.p, ssky.p, sehdr.p,
+      sext3.p, scdesc.p, 16, scdraw.p, 32, scsrc.p, 262144,
+      sc2desc.p, 8, sc2draw.p, 8, sc2src.p, 65536,
+      sv3t.p, 65536 * 4, stmd.p, 8 * 4, stmt.p, 65536 * 4, stc.p, 4,
+    ) >>> 0;
+    assert.equal(runShowSess(1.0, 0), 1, "showcase session cold frame failed");
+    const shCold = new Uint32Array(e.memory.buffer, shdr.p, 16);
+    const sehCold = new Uint32Array(e.memory.buffer, sehdr.p, 16);
+    assert.ok(shCold[8] > 0 && sehCold[12] > 0, `expected cold showcase upload, got tex=${shCold[8]} c3d=${sehCold[12]}`);
+    assert.equal(runShowSess(1.016, 0x80000000), 1, "showcase session warm frame failed");
+    const shWarm = new Uint32Array(e.memory.buffer, shdr.p, 16);
+    const sehWarm = new Uint32Array(e.memory.buffer, sehdr.p, 16);
+    assert.equal(shWarm[8], 0, `expected 0 warm texBytes on showcase session, got ${shWarm[8]}`);
+    assert.equal(sehWarm[12], 0, `expected 0 warm c3dSrcBytes on showcase session, got ${sehWarm[12]}`);
+    // Both day & aurora IBL probes were exported on cold frame 1, so toggling between Day & Aurora is 0 B.
+    assert.equal(runShowSess(1.032, 0x80000001), 1, "showcase session aurora toggle frame failed");
+    assert.equal(new Uint32Array(e.memory.buffer, shdr.p, 16)[8], 0, "expected 0 texBytes on first aurora toggle");
+    assert.equal(runShowSess(1.048, 0x80000001), 1, "showcase session aurora warm frame failed");
+    assert.equal(new Uint32Array(e.memory.buffer, shdr.p, 16)[8], 0, "expected 0 texBytes on repeat aurora frame");
+    assert.equal(runShowSess(1.064, 0x80000000), 1, "showcase session day warm toggle failed");
+    assert.equal(new Uint32Array(e.memory.buffer, shdr.p, 16)[8], 0, "expected 0 texBytes toggling back to day");
+    assert.equal(new Uint32Array(e.memory.buffer, sehdr.p, 16)[12], 0, "expected 0 c3dSrcBytes across mode toggles");
+    const memBefore = e.memory.buffer.byteLength;
+    for (let i = 0; i < 30; i++) assert.equal(runShowSess(1.1 + i * 0.016, 0x80000000 | (i & 1)), 1);
+    assert.equal(e.memory.buffer.byteLength, memBefore, "showcase session Wasm memory grew across 30 frames");
+    // Context-loss recovery (KEY_TEX_CACHED cleared) re-emits pixels & shader sources.
+    assert.equal(runShowSess(1.6, 0), 1, "showcase session context-loss frame failed");
+    assert.ok(new Uint32Array(e.memory.buffer, shdr.p, 16)[8] > 0, "expected tex re-upload after context loss");
+    assert.ok(new Uint32Array(e.memory.buffer, sehdr.p, 16)[12] > 0, "expected c3d re-export after context loss");
+    assert.equal(runShowSess(1.616, 0x80000000), 1, "showcase session post-recovery warm frame failed");
+    assert.equal(new Uint32Array(e.memory.buffer, shdr.p, 16)[8], 0, "expected 0 texBytes after recovery warm");
+    e.fletch_web_showcase_session_destroy(sh);
+  }
   for (const b of [sv3, si3, sd3, su3, sv2, si2, sd2, std, stp, shdr, ssd3, sd3x, sinst, sd2x, srtd, spfx, senv, ssky, sehdr, sext3, scdesc, scdraw, scsrc, sc2desc, sc2draw, sc2src, sv3t, stmd, stmt, stc]) e.blood_free(b.p, b.n);
 }
 
@@ -776,6 +818,30 @@ if (terraPath) {
     assert.equal(runTerraV2(0), 1, "terra_web_frame_v2 warm failed");
     const v2WarmHdr = new Uint32Array(te.memory.buffer, thdr.p, 16);
     assert.equal(v2WarmHdr[8], 0, `expected 0 warmTexBytes on terra_bot_web v2 warm frame, got ${v2WarmHdr[8]}`);
+    if (typeof te.terra_web_session_create === "function") {
+      const th = BigInt(te.terra_web_session_create(42, 640, 480));
+      assert.ok(th !== 0n, "terra_web_session_create failed");
+      const runTerraSess = (flags) => te.terra_web_session_frame_v2(
+        th, st.p, inp.p, 0.016, 640, 480, 0.0, 0.0, 1.0, flags,
+        v2v3.p, 65536, v2i3.p, 196608, v2d3.p, 512, v2u3.p, 512,
+        v2v2.p, 8192, v2i2.p, 24576, v2d2.p, 128, v2td.p, 64, v2tp.p, 4194304, thdr.p,
+        v2sd3.p, 256, v2d3x.p, 512, v2inst.p, 512, v2d2x.p, 128, v2rt.p, 16, v2pfx.p, 24,
+        tenv.p, tsky.p, tehdr.p, v2ext3d.p,
+      ) >>> 0;
+      new Uint32Array(te.memory.buffer, inp.p, 8)[0] = 0;
+      assert.equal(runTerraSess(0), 1, "terra session cold frame failed");
+      assert.ok(new Uint32Array(te.memory.buffer, thdr.p, 16)[8] > 0, "expected terra session cold tex upload");
+      new Uint32Array(te.memory.buffer, inp.p, 8)[0] = 0x80000000 >>> 0;
+      assert.equal(runTerraSess(0), 1, "terra session warm frame failed");
+      assert.equal(new Uint32Array(te.memory.buffer, thdr.p, 16)[8], 0, "expected 0 texBytes on terra session warm frame");
+      const tMemBefore = te.memory.buffer.byteLength;
+      for (let i = 0; i < 30; i++) assert.equal(runTerraSess(0), 1);
+      assert.equal(te.memory.buffer.byteLength, tMemBefore, "terra session Wasm memory grew across 30 frames");
+      new Uint32Array(te.memory.buffer, inp.p, 8)[0] = 0;
+      assert.equal(runTerraSess(0), 1, "terra session context-loss frame failed");
+      assert.ok(new Uint32Array(te.memory.buffer, thdr.p, 16)[8] > 0, "expected terra session tex re-upload after context loss");
+      te.terra_web_session_destroy(th);
+    }
     terraV2Tag = `, v2=${v2RtC}rt/${v2PfxC}pfx, warmTexBytes=0`;
     for (const b of [v2v3, v2i3, v2d3, v2u3, v2v2, v2i2, v2d2, v2td, v2tp, v2sd3, v2d3x, v2inst, v2d2x, v2rt, v2pfx, v2ext3d]) te.blood_free(b.p, b.n);
   }
@@ -920,6 +986,8 @@ if (lanternPath) {
   const c2dDescCold = ehCold[14] & 0xFFFF;
   const c2dDrawCold = ehCold[14] >>> 16;
   const c2dSrcCold = ehCold[15];
+  const rtdCold = ehCold[4];
+  const pfxCold = ehCold[5];
   assert.ok(ehCold[3] > 0, `expected d2_ex > 0 on lantern cold frame, got ${ehCold[3]}`);
   assert.ok(ehCold[4] >= 3, `expected rtd >= 3 on lantern cold frame, got ${ehCold[4]}`);
   assert.ok(ehCold[5] >= 3, `expected pfx >= 3 on lantern cold frame, got ${ehCold[5]}`);
@@ -971,8 +1039,43 @@ if (lanternPath) {
   }
   assert.ok(lpeak > 0.01, `lantern audio peak too low: ${lpeak}`);
   assert.ok(lmaxDelta < 0.12, `lantern audio discontinuity too large: ${lmaxDelta}`);
+  if (typeof le.lantern_web_session_create === "function") {
+    const lh = BigInt(le.lantern_web_session_create(42, 800, 600));
+    assert.ok(lh !== 0n, "lantern_web_session_create failed");
+    const runLanternSess = () => le.lantern_web_session_frame(
+      lh, st.p, inp.p, 1 / 60, 800, 600,
+      lv3.p, 65536, li3.p, 196608, ld3.p, 512, lu3.p, 512,
+      lv2.p, 8192, li2.p, 24576, ld2.p, 128, ltd.p, 64, ltp.p, 4194304, lhdr.p,
+      lsd3.p, 256, ld3x.p, 512, linstb.p, 512, ld2x.p, 128, lrtd.p, 16, lpfx.p, 24,
+      lenv.p, lsky.p, lehdr.p,
+      lc2desc.p, 16, lc2draw.p, 32, lc2src.p, 131072,
+    ) >>> 0;
+    const sumLanternSrc = () => {
+      const n = new Uint32Array(le.memory.buffer, lehdr.p, 16)[14] & 0xFFFF;
+      const du = new Uint32Array(le.memory.buffer, lc2desc.p, n * 8);
+      let tot = 0;
+      for (let di = 0; di < n; di++) tot += du[di * 8 + 3] + du[di * 8 + 5];
+      return tot;
+    };
+    new Uint32Array(le.memory.buffer, inp.p, 8).fill(0);
+    assert.equal(runLanternSess(), 1, "lantern session cold frame failed");
+    assert.ok(new Uint32Array(le.memory.buffer, lhdr.p, 16)[8] >= 256 * 96 * 4, "expected lantern session cold SDF upload");
+    assert.ok(sumLanternSrc() > 100, "expected lantern session cold c2d src");
+    new Uint32Array(le.memory.buffer, inp.p, 8)[0] = 0x80000000 >>> 0;
+    assert.equal(runLanternSess(), 1, "lantern session warm frame failed");
+    assert.equal(new Uint32Array(le.memory.buffer, lhdr.p, 16)[8], 0, "expected 0 texBytes on lantern session warm frame");
+    assert.equal(sumLanternSrc(), 0, "expected 0 c2d shader src bytes on lantern session warm frame");
+    const lMemBefore = le.memory.buffer.byteLength;
+    for (let i = 0; i < 30; i++) assert.equal(runLanternSess(), 1);
+    assert.equal(le.memory.buffer.byteLength, lMemBefore, "lantern session Wasm memory grew across 30 frames");
+    new Uint32Array(le.memory.buffer, inp.p, 8)[0] = 0;
+    assert.equal(runLanternSess(), 1, "lantern session context-loss frame failed");
+    assert.ok(new Uint32Array(le.memory.buffer, lhdr.p, 16)[8] >= 256 * 96 * 4, "expected lantern session SDF re-upload after context loss");
+    assert.ok(sumLanternSrc() > 100, "expected lantern session c2d src re-export after context loss");
+    le.lantern_web_session_destroy(lh);
+  }
   for (const b of [st, inp, lv3, li3, ld3, lu3, lv2, li2, ld2, ltd, ltp, lhdr, lsd3, ld3x, linstb, ld2x, lrtd, lpfx, lenv, lsky, lehdr, lc2desc, lc2draw, lc2src, lpcm]) le.blood_free(b.p, b.n);
-  console.log(`ok: ${lanternPath} (${lb.length} bytes, 0 imports, st=${stBytes}B, c2d=${c2dDescCold}/${c2dDrawCold}, rtd=${ehCold[4]}, pfx=${ehCold[5]}, warmTexBytes=0, warmC2dSrcBytes=0, audio_peak=${lpeak.toFixed(3)}, maxDelta=${lmaxDelta.toFixed(4)})`);
+  console.log(`ok: ${lanternPath} (${lb.length} bytes, 0 imports, st=${stBytes}B, c2d=${c2dDescCold}/${c2dDrawCold}, rtd=${rtdCold}, pfx=${pfxCold}, warmTexBytes=0, warmC2dSrcBytes=0, audio_peak=${lpeak.toFixed(3)}, maxDelta=${lmaxDelta.toFixed(4)})`);
 }
 
 // M72 host helper, touch, 4-gamepad, keyboard/modifier, and rumble checks.

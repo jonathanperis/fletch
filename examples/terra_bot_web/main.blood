@@ -685,4 +685,234 @@ pub fn terra_web_mix_audio(
     frames.to_u32()
 }
 
+priv struct TerraWebSession {
+    gpu: fletch_web.WebGpuPassLiteHandle
+    world: terra_core.TerraWorld
+    assets: terra_core.TerraAssets
+    pack: terra_core.TerraV2TexPack
+    rts: terra_core.TerraV2RenderTargets
+    seed: u32
+    warm_synced: bool
+}
+
+/// Creates a persistent Terra Bot HDR v2 session holding static meshes, PBR textures, and render targets.
+@export("terra_web_session_create")
+pub fn terra_web_session_create(seed: u32, w: u32, h: u32) -> u64 {
+    if w == 0u32 || h == 0u32 || w > 16384u32 || h > 16384u32 { return 0u64 }
+    let eff_seed = if seed == 0u32 { 42u32 } else { seed }
+    let gpu = fletch_web.WebGpuPassLiteHandle.new(w, h)
+    if !gpu.is_valid() { return 0u64 }
+    let world = terra_core.TerraWorld.new(eff_seed.to_u64())
+    for _i in 0..36u64 {
+        let _ = world.step_fixed(0.28f32, -0.76f32, 0.24f32, 1.0f32 / 60.0f32)
+    }
+    let (pack, assets, rts) = provide { fletch_web.GpuPassCanvasLiteFromHandle(gpu) } {
+        let (t_alb_img, t_norm_img, t_mra_img) = terra_core.make_alpine_terrain_pbr()
+        let (c_alb_img, c_norm_img, c_mra_img) = terra_core.make_alpine_crate_pbr()
+        let (m_norm_img, m_mra_img) = terra_core.make_mech_metal_pbr()
+        let alpine_sky = terra_core.terra_v2_sky(0.0f32)
+        let dust_tex = fletch_2d.load_texture_from_image(terra_core.make_dust_image())
+        let terrain_v2_tex = fletch_2d.load_texture_srgb(t_alb_img)
+        let t_norm_tex = fletch_2d.load_texture_from_image(t_norm_img)
+        let t_mra_tex = fletch_2d.load_texture_from_image(t_mra_img)
+        let crate_v2_tex = fletch_2d.load_texture_srgb(c_alb_img)
+        let c_norm_tex = fletch_2d.load_texture_from_image(c_norm_img)
+        let c_mra_tex = fletch_2d.load_texture_from_image(c_mra_img)
+        let m_norm_tex = fletch_2d.load_texture_from_image(m_norm_img)
+        let m_mra_tex = fletch_2d.load_texture_from_image(m_mra_img)
+        let env_tex = fletch_2d.load_texture_from_image(fletch_3d.gen_env_equirect_from_skybox(alpine_sky, 64u32, 32u32))
+        fletch_2d.set_texture_filter(dust_tex, .Bilinear)
+        fletch_2d.set_texture_wrap(terrain_v2_tex, .Repeat)
+        fletch_2d.set_texture_filter(terrain_v2_tex, .Trilinear)
+        fletch_2d.set_texture_anisotropy(terrain_v2_tex, 16u32)
+        fletch_2d.set_texture_wrap(t_norm_tex, .Repeat)
+        fletch_2d.set_texture_filter(t_norm_tex, .Trilinear)
+        fletch_2d.set_texture_anisotropy(t_norm_tex, 16u32)
+        fletch_2d.set_texture_wrap(t_mra_tex, .Repeat)
+        fletch_2d.set_texture_filter(t_mra_tex, .Trilinear)
+        fletch_2d.set_texture_anisotropy(t_mra_tex, 16u32)
+        fletch_2d.set_texture_wrap(crate_v2_tex, .Repeat)
+        fletch_2d.set_texture_filter(crate_v2_tex, .Trilinear)
+        fletch_2d.set_texture_anisotropy(crate_v2_tex, 16u32)
+        fletch_2d.set_texture_wrap(c_norm_tex, .Repeat)
+        fletch_2d.set_texture_filter(c_norm_tex, .Trilinear)
+        fletch_2d.set_texture_anisotropy(c_norm_tex, 16u32)
+        fletch_2d.set_texture_wrap(c_mra_tex, .Repeat)
+        fletch_2d.set_texture_filter(c_mra_tex, .Trilinear)
+        fletch_2d.set_texture_anisotropy(c_mra_tex, 16u32)
+        fletch_2d.set_texture_wrap(m_norm_tex, .Repeat)
+        fletch_2d.set_texture_filter(m_norm_tex, .Trilinear)
+        fletch_2d.set_texture_anisotropy(m_norm_tex, 16u32)
+        fletch_2d.set_texture_wrap(m_mra_tex, .Repeat)
+        fletch_2d.set_texture_filter(m_mra_tex, .Trilinear)
+        fletch_2d.set_texture_anisotropy(m_mra_tex, 16u32)
+        fletch_2d.set_texture_wrap(env_tex, .Repeat)
+        fletch_2d.set_texture_filter(env_tex, .Bilinear)
+        let p = terra_core.TerraV2TexPack {
+            terrain_tex: terrain_v2_tex,
+            terrain_maps: fletch_3d.PbrMaterialMaps { normal_map: t_norm_tex, metallic_roughness_map: t_mra_tex, emissive_map: fletch_core.TextureId.NONE, normal_scale: 0.18f32, occlusion_strength: 0.88f32, use_mr_ao: true },
+            crate_tex: crate_v2_tex,
+            crate_maps: fletch_3d.PbrMaterialMaps { normal_map: c_norm_tex, metallic_roughness_map: c_mra_tex, emissive_map: fletch_core.TextureId.NONE, normal_scale: 1.05f32, occlusion_strength: 0.90f32, use_mr_ao: true },
+            mech_maps: fletch_3d.PbrMaterialMaps { normal_map: m_norm_tex, metallic_roughness_map: m_mra_tex, emissive_map: fletch_core.TextureId.NONE, normal_scale: 0.45f32, occlusion_strength: 0.85f32, use_mr_ao: true },
+            env_tex,
+        }
+        let a = terra_core.TerraAssets.create_v2(world, dust_tex)
+        let rt = terra_core.TerraV2RenderTargets.create(w, h)
+        (move p, move a, move rt)
+    }
+    std.hot.box_new<TerraWebSession>(TerraWebSession {
+        gpu,
+        world,
+        assets,
+        pack,
+        rts,
+        seed: eff_seed,
+        warm_synced: false,
+    })
+}
+
+/// Steps and renders one HDR v2 frame on a persistent Terra Bot session with zero per-frame asset rebuilds.
+@export("terra_web_session_frame_v2")
+pub fn terra_web_session_frame_v2(
+    session_h: u64,
+    mut state: WebTerraState,
+    input: fletch_web.WebInputPacket,
+    dt: f32,
+    w: u32,
+    h: u32,
+    orbit_yaw: f32,
+    orbit_pitch: f32,
+    orbit_zoom: f32,
+    extra_flags: u32,
+    mut out_v3: [fletch_web.WebVertex3D],
+    mut out_i3: [u32],
+    mut out_d3: [fletch_web.WebDraw3DItem],
+    mut out_u3: [fletch_web.WebUniforms3D],
+    mut out_v2: [fletch_web.WebVertex2D],
+    mut out_i2: [u32],
+    mut out_d2: [fletch_web.WebDraw2DItem],
+    mut out_tex_desc: [fletch_web.WebTexUpload],
+    mut out_tex_px: [u8],
+    mut out_hdr: fletch_web.WebSceneHeader,
+    mut out_shadow_d3: [fletch_web.WebDraw3DExItem],
+    mut out_d3_ex: [fletch_web.WebDraw3DExItem],
+    mut out_inst: [fletch_web.WebInstance3D],
+    mut out_d2_ex: [fletch_web.WebDraw2DExItem],
+    mut out_rt_desc: [fletch_web.WebRtDesc],
+    mut out_postfx: [fletch_web.WebPostFxCmd],
+    mut out_env: fletch_web.WebEnvShadowUniforms,
+    mut out_sky: fletch_web.WebSkyboxUniforms,
+    mut out_ext_hdr: fletch_web.WebM15ExtHeader,
+    mut out_ext3d: fletch_web.WebExt3DUniforms,
+) -> u32 {
+    if w == 0u32 || h == 0u32 || w > 16384u32 || h > 16384u32 { return 0u32 }
+    let .Some(sess) = std.hot.try_box_take<TerraWebSession>(session_h) else { return 0u32 }
+    if (input.key_pressed_mask & 256u32) != 0u32 {
+        let fresh = terra_core.TerraWorld.new(sess.seed.to_u64())
+        fresh.decals.clear()
+        sess.world = fresh
+    }
+    let mx: f32 = clamp_finite(input.gp_axes_x, -1.0f32, 1.0f32, 0.0f32)
+    let mz: f32 = clamp_finite(input.gp_axes_y, -1.0f32, 1.0f32, 0.0f32)
+    let turn: f32 = 0.0f32
+    if (input.key_mask & 1u32) != 0u32 { mx = mx - 1.0f32 }
+    if (input.key_mask & 2u32) != 0u32 { mx = mx + 1.0f32 }
+    if (input.key_mask & 4u32) != 0u32 { mz = mz - 1.0f32 }
+    if (input.key_mask & 8u32) != 0u32 { mz = mz + 1.0f32 }
+    if (input.key_mask & 16u32) != 0u32 { turn = turn + 1.0f32 }
+    if (input.key_mask & 32u32) != 0u32 { turn = turn - 1.0f32 }
+    if (input.key_pressed_mask & 64u32) != 0u32 { sess.world.cycle_camera() }
+    if (input.key_pressed_mask & 128u32) != 0u32 { sess.world.toggle_shadows() }
+    if (extra_flags & 2u32) != 0u32 {
+        let origin = math.Vec3.new(sess.world.walker_pos.x, sess.world.body_y, sess.world.walker_pos.y)
+        for pi in 0..6u64 {
+            let cid = sess.world.crate_ids[pi]
+            if sess.world.physics.position(cid) is .Some(bp) {
+                let d = bp.sub(origin)
+                let dist = std.f32.max(d.length(), 0.4f32)
+                let dir = d.scale(1.0f32 / dist)
+                let imp = math.Vec3.new(dir.x * 16.0f32, 11.5f32, dir.z * 16.0f32)
+                sess.world.physics.set_body_sleep_state(cid, false)
+                sess.world.physics.apply_impulse(cid, imp)
+            }
+        }
+    }
+    let paused = std.f32.is_finite(dt) && dt == 0.0f32
+    if !paused {
+        let safe_dt = if std.f32.is_finite(dt) && dt > 0.0f32 { std.f32.clamp(dt, 0.0f32, 0.05f32) } else { 1.0f32 / 60.0f32 }
+        let _ = sess.world.step_fixed(mx, mz, turn, safe_dt)
+    }
+    push_web_hud_trail(mut sess.world, w, h)
+    let tex_cached = (input.key_mask & KEY_TEX_CACHED) != 0u32
+    let (ok, vis_chunks) = provide { fletch_web.GpuPassCanvasLiteFromHandle(sess.gpu) } {
+        if w != sess.rts.width || h != sess.rts.height {
+            sess.rts.destroy()
+            sess.rts = terra_core.TerraV2RenderTargets.create(w, h)
+            fletch_web.FrameControl.resize(w, h)
+        }
+        if !tex_cached && sess.warm_synced {
+            fletch_web.FrameControl.invalidate_gpu_caches()
+            sess.warm_synced = false
+        }
+        fletch_web.FrameControl.reset_frame()
+        let vc = sess.rts.render(sess.world, mut sess.assets, orbit_yaw, orbit_pitch, orbit_zoom, (extra_flags & 1u32) != 0u32, sess.pack)
+        let ok_base = fletch_web.FrameControl.export_frame(
+            mut out_v3, mut out_i3, mut out_d3, mut out_u3,
+            mut out_v2, mut out_i2, mut out_d2, mut out_tex_desc, mut out_tex_px, mut out_hdr,
+        )
+        let ok_ext = if ok_base != 0u32 {
+            fletch_web.FrameControl.export_m15_ext(
+                mut out_shadow_d3, mut out_d3_ex, mut out_inst, mut out_d2_ex,
+                mut out_rt_desc, mut out_postfx, mut out_env, mut out_sky, mut out_ext_hdr,
+            )
+        } else {
+            0u32
+        }
+        let ok_e3d = if ok_ext != 0u32 {
+            fletch_web.FrameControl.export_ext_3d(mut out_ext3d)
+        } else {
+            0u32
+        }
+        let done = if ok_base != 0u32 && ok_ext != 0u32 && ok_e3d != 0u32 {
+            sess.warm_synced = true
+            1u32
+        } else {
+            0u32
+        }
+        (done, vc)
+    }
+    if ok != 0u32 {
+        state = pack_state(sess.world, sess.seed, state.audio_phase_l, state.audio_phase_r, state.audio_phase_lfo)
+        out_hdr.score = vis_chunks
+        out_hdr.shield_pct = if sess.world.arm_result.reached { 100u32 } else { 50u32 }
+        out_hdr.cam_mode = state.cam_mode
+        out_hdr.dsp_preset = state.shadows_enabled
+    }
+    let _ = std.hot.try_box_put<TerraWebSession>(session_h, move sess)
+    ok
+}
+
+/// Releases all textures, render targets, and host box memory owned by a Terra Bot session.
+@export("terra_web_session_destroy")
+pub fn terra_web_session_destroy(session_h: u64) {
+    let .Some(sess) = std.hot.try_box_take<TerraWebSession>(session_h) else { return }
+    provide { fletch_web.GpuPassCanvasLiteFromHandle(sess.gpu) } {
+        sess.rts.destroy()
+        let _ = fletch_2d.unload_texture(sess.pack.env_tex)
+        let _ = fletch_2d.unload_texture(sess.pack.mech_maps.metallic_roughness_map)
+        let _ = fletch_2d.unload_texture(sess.pack.mech_maps.normal_map)
+        let _ = fletch_2d.unload_texture(sess.pack.crate_maps.metallic_roughness_map)
+        let _ = fletch_2d.unload_texture(sess.pack.crate_tex)
+        let _ = fletch_2d.unload_texture(sess.pack.crate_maps.normal_map)
+        let _ = fletch_2d.unload_texture(sess.pack.terrain_maps.metallic_roughness_map)
+        let _ = fletch_2d.unload_texture(sess.pack.terrain_maps.normal_map)
+        let _ = fletch_2d.unload_texture(sess.pack.terrain_tex)
+        if !sess.assets.terrain_tex.is_none() { let _ = fletch_2d.unload_texture(sess.assets.terrain_tex) }
+        if !sess.assets.dust_tex.is_none() { let _ = fletch_2d.unload_texture(sess.assets.dust_tex) }
+    }
+    sess.gpu.destroy()
+    let _ = std.hot.try_box_put<TerraWebSession>(session_h, move sess)
+    let _ = std.hot.try_box_drop<TerraWebSession>(session_h)
+}
+
 pub fn root() {}
