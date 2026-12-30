@@ -7,7 +7,7 @@ priv const FPS3_MAGIC_0: u8 = 70u8 // 'F'
 priv const FPS3_MAGIC_1: u8 = 80u8 // 'P'
 priv const FPS3_MAGIC_2: u8 = 83u8 // 'S'
 priv const FPS3_MAGIC_3: u8 = 51u8 // '3'
-priv const FPS3_VERSION: u32 = 2u32
+priv const FPS3_VERSION: u32 = 3u32
 priv const FPS3_MAX_WIRE_BYTES: u64 = 16777216u64
 
 /// Complete deterministic snapshot of `PhysicsWorld3D` simulation state including
@@ -31,6 +31,7 @@ pub struct PhysicsSnapshot3D {
     free_list: Vec<u32>
     prev_pos: Vec<math.Vec3>
     prev_rot: Vec<math.Quat>
+    kin_moved: Vec<u8>
     joints: Vec<Joint3D>
     joint_free: Vec<u32>
     joint_states: Vec<JointSolverState3D>
@@ -75,7 +76,7 @@ pub fn PhysicsSnapshot3D.empty() -> PhysicsSnapshot3D {
         enable_sleep: false, sleep_lin_tol: 0.05f32, sleep_ang_tol: 0.05f32, sleep_time_threshold: 0.5f32,
         island_count_val: 0u32, use_tgs_solver: false, world_all_asleep: false,
         speculative_margin_val: 0.0f32, active_contacts: 0u64,
-        bodies: [], free_list: [], prev_pos: [], prev_rot: [],
+        bodies: [], free_list: [], prev_pos: [], prev_rot: [], kin_moved: [],
         joints: [], joint_free: [], joint_states: [], joint_ext_states: [], broken_joints: [],
         mc_stamp: 1u32, mc_cap: 0u64, mc_indices: [], mc_keys: [], mc_gen_a: [], mc_gen_b: [], mc_stamps: [], mc_cnt: [],
         mc_lx: [], mc_ly: [], mc_lz: [], mc_jn: [], mc_jtx: [], mc_jty: [], mc_jtz: [],
@@ -109,7 +110,7 @@ pub fn PhysicsSnapshot3D.with_capacity(max_bodies: u64, max_joints: u64, max_con
         island_count_val: 0u32, use_tgs_solver: false, world_all_asleep: false,
         speculative_margin_val: 0.0f32, active_contacts: 0u64,
         bodies: Vec.with_capacity(mb), free_list: Vec.with_capacity(mb),
-        prev_pos: Vec.with_capacity(mb), prev_rot: Vec.with_capacity(mb),
+        prev_pos: Vec.with_capacity(mb), prev_rot: Vec.with_capacity(mb), kin_moved: Vec.with_capacity(mb),
         joints: Vec.with_capacity(mj), joint_free: Vec.with_capacity(mj),
         joint_states: Vec.with_capacity(mj), joint_ext_states: Vec.with_capacity(mj),
         broken_joints: Vec.with_capacity(mj),
@@ -162,6 +163,8 @@ pub fn PhysicsWorld3D.capture_snapshot_into(w: view PhysicsWorld3D, mut snap: Ph
     for i in 0..w.prev_pos.len() { snap.prev_pos.push(w.prev_pos[i]) }
     snap.prev_rot.clear()
     for i in 0..w.prev_rot.len() { snap.prev_rot.push(w.prev_rot[i]) }
+    snap.kin_moved.clear()
+    for i in 0..w.kin_moved.len() { snap.kin_moved.push(w.kin_moved[i]) }
 
     snap.joints.clear()
     for i in 0..w.joints.len() { snap.joints.push(duplicate_joint_3d(w.joints[i])) }
@@ -244,8 +247,11 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
     if snap.bodies.len() != nb || snap.joints.len() != nj {
         return false
     }
-    if snap.prev_pos.len() != w.prev_pos.len() || snap.prev_rot.len() != w.prev_rot.len() {
+    if snap.prev_pos.len() != w.prev_pos.len() || snap.prev_rot.len() != w.prev_rot.len() || snap.kin_moved.len() != w.kin_moved.len() {
         return false
+    }
+    for i in 0..snap.kin_moved.len() {
+        if snap.kin_moved[i] > 1u8 { return false }
     }
     if snap.joint_states.len() != w.joint_states.len() || snap.joint_ext_states.len() != w.joint_ext_states.len() {
         return false
@@ -503,7 +509,7 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
     w.island_count_val = snap.island_count_val
     w.use_tgs_solver = snap.use_tgs_solver
     w.world_all_asleep = snap.world_all_asleep
-    for km in mut w.kin_moved { km = 0u8 }
+    for i in 0..w.kin_moved.len() { w.kin_moved[i] = snap.kin_moved[i] }
     w.speculative_margin_val = snap.speculative_margin_val
     // Never expose stale or unchecked contacts_buf slots after restore.
     w.active_contacts = 0u64
@@ -775,6 +781,7 @@ pub fn PhysicsWorld3D.state_checksum(w: view PhysicsWorld3D) -> u64 {
         w.recycle_cache.prev_qa, w.recycle_cache.prev_qb, w.recycle_cache.prev_contacts,
     )
     let h = fnv_f32(h, w.speculative_margin_val)
+    for i in 0..w.kin_moved.len() { h = fnv_u8(h, w.kin_moved[i]) }
     let prev_st = if w.manifold_cache.cur_stamp > 1u32 { w.manifold_cache.cur_stamp - 1u32 } else { 0u32 }
     for i in 0..w.manifold_cache.stamps.len() {
         let s = w.manifold_cache.stamps[i]
@@ -815,6 +822,7 @@ pub fn PhysicsSnapshot3D.checksum(snap: view PhysicsSnapshot3D) -> u64 {
         snap.rc_qa, snap.rc_qb, snap.rc_contacts,
     )
     let h = fnv_f32(h, snap.speculative_margin_val)
+    for i in 0..snap.kin_moved.len() { h = fnv_u8(h, snap.kin_moved[i]) }
     for i in 0..snap.mc_indices.len() {
         h = fnv_u32(h, snap.mc_indices[i])
         h = fnv_u64(h, snap.mc_keys[i])
@@ -906,6 +914,7 @@ pub fn PhysicsSnapshot3D.to_bytes(snap: view PhysicsSnapshot3D) -> Vec<u8> {
     }
     let est_bytes = 256u64
         + snap.bodies.len() * 160u64
+        + snap.kin_moved.len()
         + snap.joints.len() * 256u64
         + snap.mc_indices.len() * 140u64
         + snap.rc_pair_count * 72u64
@@ -961,6 +970,8 @@ pub fn PhysicsSnapshot3D.to_bytes(snap: view PhysicsSnapshot3D) -> Vec<u8> {
     for i in 0..snap.prev_pos.len() { snap_push_v3(mut out, snap.prev_pos[i]) }
     snap_push_u32(mut out, snap.prev_rot.len().to_u32())
     for i in 0..snap.prev_rot.len() { snap_push_q(mut out, snap.prev_rot[i]) }
+    snap_push_u32(mut out, snap.kin_moved.len().to_u32())
+    for i in 0..snap.kin_moved.len() { out.push(snap.kin_moved[i]) }
 
     snap_push_u32(mut out, snap.joints.len().to_u32())
     for i in 0..snap.joints.len() {
@@ -1281,6 +1292,13 @@ pub fn PhysicsSnapshot3D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot3D> {
     for _i in 0..npr.to_u64() {
         let .Some(q) = sc_q(bytes, mut cur) else { return .None }
         snap.prev_rot.push(q)
+    }
+    let .Some(nkm) = sc_u32(bytes, mut cur) else { return .None }
+    if nkm != nb { return .None }
+    for _i in 0..nkm.to_u64() {
+        let .Some(km) = sc_u8(bytes, mut cur) else { return .None }
+        if km > 1u8 { return .None }
+        snap.kin_moved.push(km)
     }
 
     let .Some(nj) = sc_u32(bytes, mut cur) else { return .None }

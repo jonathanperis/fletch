@@ -42,7 +42,7 @@ pub fn SoundClip.frames(c: SoundClip) -> u64 {
     c.samples.len() / 2u64
 }
 
-/// Creates a mono `SoundClip` from normalized `f32` samples.
+/// Creates a stereo-duplicated `SoundClip` from normalized mono `f32` samples.
 pub fn SoundClip.from_mono_f32(sample_rate: u32, mono: [f32]) -> SoundClip {
     let samples: Vec<f32> = Vec.with_capacity(mono.len() * 2u64)
     for i in 0..mono.len() {
@@ -2274,7 +2274,7 @@ pub fn Mixer.insert_music_qoa_with_buf(mut m: Mixer, move stream: QoaStream, mov
     let sr = stream.sample_rate
     let total = stream.total_frames
     for i in 0..m.music.len() {
-        if !m.music[i].alive {
+        if !m.music[i].alive && m.music[i].gen != 0u32 {
             let gen = m.music[i].gen
             reset_music_slot_with_buf(mut m.music[i], .Qoa, sr, total, move buf)
             m.music[i].qoa = .Some(move stream)
@@ -2307,7 +2307,7 @@ pub fn Mixer.insert_music_wav(mut m: Mixer, move clip: SoundClip) -> MusicId fai
     let sr = clip.sample_rate
     let total = clip.samples.len() / 2u64
     for i in 0..m.music.len() {
-        if !m.music[i].alive {
+        if !m.music[i].alive && m.music[i].gen != 0u32 {
             let gen = m.music[i].gen
             reset_music_slot(mut m.music[i], .Wav, sr, total)
             m.music[i].wav = .Some(move clip)
@@ -2328,7 +2328,7 @@ pub fn Mixer.insert_music_ogg_with_buf(mut m: Mixer, move stream: OggStream, mov
     let sr = stream.sample_rate
     let total = stream.total_frames
     for i in 0..m.music.len() {
-        if !m.music[i].alive {
+        if !m.music[i].alive && m.music[i].gen != 0u32 {
             let gen = m.music[i].gen
             reset_music_slot_with_buf(mut m.music[i], .Ogg, sr, total, move buf)
             m.music[i].ogg = .Some(move stream)
@@ -2355,7 +2355,7 @@ pub fn Mixer.insert_music_mp3_with_buf(mut m: Mixer, move stream: Mp3Stream, mov
     let sr = stream.sample_rate
     let total = stream.total_frames
     for i in 0..m.music.len() {
-        if !m.music[i].alive {
+        if !m.music[i].alive && m.music[i].gen != 0u32 {
             let gen = m.music[i].gen
             reset_music_slot_with_buf(mut m.music[i], .Mp3, sr, total, move buf)
             m.music[i].mp3 = .Some(move stream)
@@ -2411,7 +2411,7 @@ pub fn Mixer.take_unload_music(mut m: Mixer, id: MusicId) -> Option<RetiredMusic
     m.music[idx].loop_wrap_pcm_frames = 0u64
     m.music[idx].loop_xf_rem = 0u64
     m.music[idx].declick_rem = 0u64
-    m.music[idx].gen = next_sound_gen(m.music[idx].gen)
+    m.music[idx].gen = if m.music[idx].gen == 0xFFFFFFFFu32 { 0u32 } else { next_sound_gen(m.music[idx].gen) }
     .Some(RetiredMusic { qoa, mp3, ogg, wav, pcm_buf, qoa_loop_head, loop_wrap_pcm, loop_wrap_ogg, loop_wrap_mp3 })
 }
 
@@ -2541,14 +2541,14 @@ pub fn Mixer.set_music_loop_points(
 ) -> bool {
     if !m.is_music_valid(id) { return false }
     let idx = id.id.to_u64()
-    let sr = m.music[idx].sample_rate.to_f32()
+    let sr = m.music[idx].sample_rate.to_f64()
     let total = m.music[idx].total_frames
-    if sr <= 0.0f32 || total == 0u64 { return false }
-    let s_sec = safe_clamp(start_sec, 0.0f32, 1000000.0f32, 0.0f32)
-    let e_sec = safe_clamp(end_sec, 0.0f32, 1000000.0f32, 0.0f32)
-    let xf_sec = safe_clamp(xfade_sec, 0.0f32, 60.0f32, 0.0f32)
+    if sr <= 0.0 || total == 0u64 { return false }
+    let s_sec = safe_clamp(start_sec, 0.0f32, 1000000.0f32, 0.0f32).to_f64()
+    let e_sec = safe_clamp(end_sec, 0.0f32, 1000000.0f32, 0.0f32).to_f64()
+    let xf_sec = safe_clamp(xfade_sec, 0.0f32, 60.0f32, 0.0f32).to_f64()
     let ls = std.num.min((s_sec * sr).to_u64(), total - 1u64)
-    let le = if e_sec <= 0.0f32 { total } else { std.num.min((e_sec * sr).to_u64(), total) }
+    let le = if e_sec <= 0.0 { total } else { std.num.min((e_sec * sr).to_u64(), total) }
     if le <= ls { return false }
     let span = le - ls
     let xf = std.num.min((xf_sec * sr).to_u64(), span / 2u64)
@@ -3264,6 +3264,12 @@ pub fn Mixer.render_interleaved(mut m: Mixer, mut out: [f32]) -> u64 {
                                     bframes = m.music[mi].buf_frames
                                     bpos = m.music[mi].buf_pos
                                     played = target
+                                    eof_reached = false
+                                    q_xf_rem = 0u64
+                                } else if m.rt_pull_mode && m.music[mi].loop_wrap_ready && music_try_restore_loop_wrap(mut m.music[mi], m.music[mi].loop_wrap_target, m.music[mi].loop_wrap_target.to_f64()) {
+                                    bframes = m.music[mi].buf_frames
+                                    bpos = m.music[mi].buf_pos
+                                    played = m.music[mi].loop_wrap_target.to_f64()
                                     eof_reached = false
                                     q_xf_rem = 0u64
                                 } else if !m.rt_pull_mode && music_stream_seek_and_fill(mut m.music[mi], tf) {
