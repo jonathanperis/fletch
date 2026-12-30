@@ -35,6 +35,7 @@ pub struct WinContext {
     pub stencil_mode: fletch_2d.StencilMode = .Off
     pub frame_failed: bool = false
     pub events_polled: bool = false
+    pub pbr_maps_dirty: bool = true
 }
 
 priv fn build_win_context(handle: u64, offscreen: bool, width: u32, height: u32) -> WinContext needs { WinSys } {
@@ -123,6 +124,7 @@ pub fn WinContext.try_recover_device(mut ctx: WinContext) -> bool needs { WinSys
     ctx.stencil_mode = .Off
     ctx.render_state_3d_active = false
     ctx.has_ibl = false
+    ctx.pbr_maps_dirty = true
     ctx.frame_failed = !ok
     if ok && ctx.offscreen {
         ctx.frame_failed = WinSys.begin_frame(ctx.handle, ctx.clear_color.r, ctx.clear_color.g, ctx.clear_color.b, ctx.clear_color.a) == 0
@@ -254,7 +256,7 @@ priv fn build_win_uniforms_3d(
             rig.ambient_color.r.to_f32() / 255.0f32,
             rig.ambient_color.g.to_f32() / 255.0f32,
             rig.ambient_color.b.to_f32() / 255.0f32,
-            rig.ambient_strength,
+            if std.f32.is_finite(rig.ambient_strength) && rig.ambient_strength > 0.0f32 { rig.ambient_strength } else { 0.0f32 },
         ],
         mat_albedo: [
             mat.albedo.r.to_f32() / 255.0f32,
@@ -262,7 +264,7 @@ priv fn build_win_uniforms_3d(
             mat.albedo.b.to_f32() / 255.0f32,
             mat.albedo.a.to_f32() / 255.0f32,
         ],
-        mat_pbr: [mat.metallic, mat.roughness, mat.specular, mat.emissive_strength],
+        mat_pbr: [mat.metallic, mat.roughness, mat.specular, if std.f32.is_finite(mat.emissive_strength) && mat.emissive_strength > 0.0f32 { mat.emissive_strength } else { 0.0f32 }],
         mat_emissive: [
             mat.emissive.r.to_f32() / 255.0f32,
             mat.emissive.g.to_f32() / 255.0f32,
@@ -1038,6 +1040,7 @@ pub fn WinContext.gen_texture_mipmaps(mut ctx: WinContext, id: fletch_core.Textu
 pub fn WinContext.unload_texture(mut ctx: WinContext, id: fletch_core.TextureId) -> bool needs { WinSys } {
     if ctx.handle == 0u64 || id.is_none() { return false }
     ctx.flush()
+    ctx.pbr_maps_dirty = true
     WinSys.tex_destroy(ctx.handle, id.id, id.gen) != 0
 }
 
@@ -1588,6 +1591,7 @@ priv fn WinContext.end_mode_3d_impl(mut ctx: WinContext) needs { WinSys } {
     ctx.render_state_3d = fletch_core.RenderState3D.default()
     ctx.render_state_3d_active = false
     ctx.batch3d.set_material_maps(fletch_3d.PbrMaterialMaps.default())
+    ctx.pbr_maps_dirty = true
     ctx.batch3d.set_material_ext(fletch_3d.Material3DExt.default())
     ctx.batch3d.set_material(fletch_3d.Material3D.default())
     if ctx.d3d_active {
@@ -1600,9 +1604,10 @@ priv fn WinContext.end_mode_3d_impl(mut ctx: WinContext) needs { WinSys } {
 }
 
 priv fn WinContext.set_material_maps_3d_impl(mut ctx: WinContext, maps: fletch_3d.PbrMaterialMaps) needs { WinSys } {
-    if maps == ctx.batch3d.pbr_maps { return }
+    if maps == ctx.batch3d.pbr_maps && !ctx.pbr_maps_dirty { return }
     ctx.flush_3d()
     ctx.batch3d.set_material_maps(maps)
+    ctx.pbr_maps_dirty = false
     if ctx.d3d_active {
         let live = live_win_pbr_maps(ctx.handle, is_d3d_live(ctx), maps)
         WinSys.set_material_maps(

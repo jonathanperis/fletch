@@ -2842,18 +2842,18 @@ int32_t fletch_linux_audio_start_pull(uint64_t handle, uint64_t ctx) {
         return 0;
     }
     FletchLinuxAudio *ac = (FletchLinuxAudio *)(uintptr_t)handle;
-    if (atomic_load_explicit(&ac->pull_started, memory_order_acquire)) {
+    int expected = 0;
+    if (!atomic_compare_exchange_strong_explicit(&ac->pull_started, &expected, 1, memory_order_acq_rel, memory_order_acquire)) {
         return 1;
     }
     ac->pull_ctx = ctx;
     ac->pull_cb = fletch_linux_audio_pull_cb;
-    atomic_store_explicit(&ac->pull_started, 1, memory_order_release);
     if (pthread_create(&ac->pull_worker, NULL, linux_audio_pull_worker, ac) == 0) {
         return 1;
     }
-    atomic_store_explicit(&ac->pull_started, 0, memory_order_release);
     ac->pull_ctx = 0u;
     ac->pull_cb = NULL;
+    atomic_store_explicit(&ac->pull_started, 0, memory_order_release);
     return 0;
 }
 
@@ -3091,7 +3091,11 @@ uint32_t fletch_linux_poll_gamepads(uint64_t handle, FletchLinuxGamepad *out_pad
                 char namebuf[64];
                 memset(namebuf, 0, sizeof(namebuf));
                 if (ioctl(fd, JSIOCGNAME(63), namebuf) >= 0) {
-                    memcpy(win->js_state[i].name, namebuf, 63u);
+                    namebuf[63] = '\0';
+                    size_t nlen = strnlen(namebuf, 63u);
+                    size_t cp = linux_utf8_trunc_len(namebuf, nlen, 63u);
+                    if (cp > 0u) memcpy(win->js_state[i].name, namebuf, cp);
+                    win->js_state[i].name[cp] = 0u;
                 }
                 uint8_t naxes = 0u, nbtns = 0u;
                 win->js_axes_count[i] = 0u;
@@ -3420,7 +3424,7 @@ int32_t fletch_linux_clipboard_set(const uint8_t *utf8, size_t len) {
         }
     }
     (void)pthread_mutex_lock(&g_fletch_clip_mu);
-    size_t cp = len < sizeof(g_fletch_clip_buf) ? len : sizeof(g_fletch_clip_buf);
+    size_t cp = linux_utf8_trunc_len((const char *)src, len, sizeof(g_fletch_clip_buf));
     if (cp > 0u) memcpy(g_fletch_clip_buf, src, cp);
     g_fletch_clip_len = cp;
     (void)pthread_mutex_unlock(&g_fletch_clip_mu);
@@ -3467,6 +3471,9 @@ int32_t fletch_linux_decode_uri_list(const uint8_t *in_bytes, size_t in_len, uin
                 }
             }
             if (in_bytes[i] != 0u) out_utf8[wpos++] = in_bytes[i];
+        }
+        if (wpos == cap && (pos < in_len && lend < in_len)) {
+            wpos = linux_utf8_trunc_len((const char *)out_utf8, wpos, cap - 1u);
         }
         pos = lend;
     }
@@ -3851,8 +3858,14 @@ static int32_t fletch_linux_try_portal_dialog(
         return -1;
     }
     char expected_path[256];
-    strncpy(expected_path, req_path, sizeof(expected_path) - 1u);
-    expected_path[sizeof(expected_path) - 1u] = '\0';
+    int ep_n = snprintf(expected_path, sizeof(expected_path), "%s", req_path);
+    if (ep_n < 0 || (size_t)ep_n >= sizeof(expected_path)) {
+        g_dbus.msg_unref(reply);
+        if (match_added) g_dbus.bus_remove_match(conn, match_rule, NULL);
+        g_dbus.conn_close(conn);
+        g_dbus.conn_unref(conn);
+        return -1;
+    }
     g_dbus.msg_unref(reply);
     int32_t out_len = 0;
     for (int wait_i = 0; wait_i < 6000; wait_i++) {
@@ -4118,10 +4131,10 @@ int32_t fletch_linux_file_dialog_begin(
             uint64_t next_gen = g_fletch_dlg_gen + 1u;
             job->is_save = is_save;
             job->gen = next_gen;
-            if (title != NULL) (void)snprintf(job->title, sizeof(job->title), "%s", title);
-            if (default_dir != NULL) (void)snprintf(job->default_dir, sizeof(job->default_dir), "%s", default_dir);
-            if (default_name != NULL) (void)snprintf(job->default_name, sizeof(job->default_name), "%s", default_name);
-            if (filter_spec != NULL) (void)snprintf(job->filter_spec, sizeof(job->filter_spec), "%s", filter_spec);
+            if (title != NULL) { size_t l = linux_utf8_trunc_len(title, strnlen(title, sizeof(job->title)), sizeof(job->title) - 1u); if (l > 0u) memcpy(job->title, title, l); job->title[l] = '\0'; }
+            if (default_dir != NULL) { size_t l = linux_utf8_trunc_len(default_dir, strnlen(default_dir, sizeof(job->default_dir)), sizeof(job->default_dir) - 1u); if (l > 0u) memcpy(job->default_dir, default_dir, l); job->default_dir[l] = '\0'; }
+            if (default_name != NULL) { size_t l = linux_utf8_trunc_len(default_name, strnlen(default_name, sizeof(job->default_name)), sizeof(job->default_name) - 1u); if (l > 0u) memcpy(job->default_name, default_name, l); job->default_name[l] = '\0'; }
+            if (filter_spec != NULL) { size_t l = linux_utf8_trunc_len(filter_spec, strnlen(filter_spec, sizeof(job->filter_spec)), sizeof(job->filter_spec) - 1u); if (l > 0u) memcpy(job->filter_spec, filter_spec, l); job->filter_spec[l] = '\0'; }
             pthread_t th;
             pthread_attr_t attr;
             (void)pthread_attr_init(&attr);

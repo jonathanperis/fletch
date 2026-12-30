@@ -222,12 +222,12 @@ static const char *const kFletchHlsl3D =
     "        float3 v_base = v_hdr ? srgb_to_lin3(base_rgb) : base_rgb;\n"
     "        float3 v_em = v_hdr ? srgb_to_lin3(mat_emissive.rgb) : mat_emissive.rgb;\n"
     "        float3 spec_tint = float3(1.0, 1.0, 1.0) + (v_base - float3(1.0, 1.0, 1.0)) * metal;\n"
-    "        float3 other = v_base * (ambient.rgb * ambient.w);\n"
+    "        float3 other = v_base * (ambient.rgb * max(ambient.w, 0.0));\n"
     "        float3 dir0 = eval_light(v.pos, nn, vdir, v_base, diff_factor, spec_tint, shininess, mat_pbr.z, l0_pk, l0_dr, l0_ci, l0_cp);\n"
     "        other += eval_light(v.pos, nn, vdir, v_base, diff_factor, spec_tint, shininess, mat_pbr.z, l1_pk, l1_dr, l1_ci, l1_cp);\n"
     "        other += eval_light(v.pos, nn, vdir, v_base, diff_factor, spec_tint, shininess, mat_pbr.z, l2_pk, l2_dr, l2_ci, l2_cp);\n"
     "        other += eval_light(v.pos, nn, vdir, v_base, diff_factor, spec_tint, shininess, mat_pbr.z, l3_pk, l3_dr, l3_ci, l3_cp);\n"
-    "        other += v_em * mat_pbr.w;\n"
+    "        other += v_em * max(mat_pbr.w, 0.0);\n"
     "        if (shadow_params.x < 0.5) {\n"
     "            float3 sum = other + dir0;\n"
     "            float v_max = v_hdr ? 65504.0 : 1.0;\n"
@@ -353,12 +353,12 @@ static const char *const kFletchHlsl3DInst =
     "        float3 v_base = v_hdr ? srgb_to_lin3(base_rgb) : base_rgb;\n"
     "        float3 v_em = v_hdr ? srgb_to_lin3(mat_emissive.rgb) : mat_emissive.rgb;\n"
     "        float3 spec_tint = float3(1.0, 1.0, 1.0) + (v_base - float3(1.0, 1.0, 1.0)) * metal;\n"
-    "        float3 other = v_base * (ambient.rgb * ambient.w);\n"
+    "        float3 other = v_base * (ambient.rgb * max(ambient.w, 0.0));\n"
     "        float3 dir0 = eval_light(wpos, nn, vdir, v_base, diff_factor, spec_tint, shininess, mat_pbr.z, l0_pk, l0_dr, l0_ci, l0_cp);\n"
     "        other += eval_light(wpos, nn, vdir, v_base, diff_factor, spec_tint, shininess, mat_pbr.z, l1_pk, l1_dr, l1_ci, l1_cp);\n"
     "        other += eval_light(wpos, nn, vdir, v_base, diff_factor, spec_tint, shininess, mat_pbr.z, l2_pk, l2_dr, l2_ci, l2_cp);\n"
     "        other += eval_light(wpos, nn, vdir, v_base, diff_factor, spec_tint, shininess, mat_pbr.z, l3_pk, l3_dr, l3_ci, l3_cp);\n"
-    "        other += v_em * mat_pbr.w;\n"
+    "        other += v_em * max(mat_pbr.w, 0.0);\n"
     "        if (shadow_params.x < 0.5) {\n"
     "            float3 sum = other + dir0;\n"
     "            float v_max = v_hdr ? 65504.0 : 1.0;\n"
@@ -502,12 +502,12 @@ static const char *const kFletchHlsl3DSkinInst =
     "        float3 v_base = v_hdr ? srgb_to_lin3(base_rgb) : base_rgb;\n"
     "        float3 v_em = v_hdr ? srgb_to_lin3(mat_emissive.rgb) : mat_emissive.rgb;\n"
     "        float3 spec_tint = float3(1.0, 1.0, 1.0) + (v_base - float3(1.0, 1.0, 1.0)) * metal;\n"
-    "        float3 other = v_base * (ambient.rgb * ambient.w);\n"
+    "        float3 other = v_base * (ambient.rgb * max(ambient.w, 0.0));\n"
     "        float3 dir0 = eval_light(wpos, nn, vdir, v_base, diff_factor, spec_tint, shininess, mat_pbr.z, l0_pk, l0_dr, l0_ci, l0_cp);\n"
     "        other += eval_light(wpos, nn, vdir, v_base, diff_factor, spec_tint, shininess, mat_pbr.z, l1_pk, l1_dr, l1_ci, l1_cp);\n"
     "        other += eval_light(wpos, nn, vdir, v_base, diff_factor, spec_tint, shininess, mat_pbr.z, l2_pk, l2_dr, l2_ci, l2_cp);\n"
     "        other += eval_light(wpos, nn, vdir, v_base, diff_factor, spec_tint, shininess, mat_pbr.z, l3_pk, l3_dr, l3_ci, l3_cp);\n"
-    "        other += v_em * mat_pbr.w;\n"
+    "        other += v_em * max(mat_pbr.w, 0.0);\n"
     "        if (shadow_params.x < 0.5) {\n"
     "            float3 sum = other + dir0;\n"
     "            float v_max = v_hdr ? 65504.0 : 1.0;\n"
@@ -891,7 +891,7 @@ static const char *const kFletchHlslPs3D =
     "        float3 vd = camera_pos.xyz - i.wpos;\n"
     "        float vl = length(vd);\n"
     "        float3 vdir = (vl > 1e-8) ? (vd / vl) : float3(0.0, 0.0, 1.0);\n"
-    "        float3 lit = base_rgb * (ambient.xyz * ambient.w * ao);\n"
+    "        float3 lit = base_rgb * (ambient.xyz * max(ambient.w, 0.0) * ao);\n"
     "        if (ggx_on) {\n"
     "            lit += eval_ggx_light_ps(i.wpos, nn, vdir, base_rgb, eff_metal, eff_rough, l0_pk, l0_dr, l0_ci, l0_cp) * sh;\n"
     "            lit += eval_ggx_light_ps(i.wpos, nn, vdir, base_rgb, eff_metal, eff_rough, l1_pk, l1_dr, l1_ci, l1_cp);\n"
@@ -942,7 +942,7 @@ static const char *const kFletchHlslPs3D =
     "        }\n"
     "        float3 ex = saturate(mat_emissive.xyz);\n"
     "        float3 lin_em = lin_col ? float3(ex.x <= 0.04045 ? ex.x / 12.92 : pow((ex.x + 0.055) / 1.055, 2.4), ex.y <= 0.04045 ? ex.y / 12.92 : pow((ex.y + 0.055) / 1.055, 2.4), ex.z <= 0.04045 ? ex.z / 12.92 : pow((ex.z + 0.055) / 1.055, 2.4)) : mat_emissive.xyz;\n"
-    "        float3 em = lin_em * mat_pbr.w;\n"
+    "        float3 em = lin_em * max(mat_pbr.w, 0.0);\n"
     "        if ((pbr_flags & 4) != 0) {\n"
     "            em *= g_emissive.Sample(g_em_smp, i.uv).xyz;\n"
     "        }\n"
@@ -1053,6 +1053,7 @@ static const char *const kFletchHlslSkyboxPs =
     "        col += float3(1.0, 0.96, 0.85) * (g32 * sg);\n"
     "    }\n"
     "    float sky_max = (cam_pos.w > 1.5) ? 65504.0 : 1.0;\n"
+    "    col = clamp(col, 0.0, sky_max);\n"
     "    float star_density = fx_params.x;\n"
     "    float aurora_strength = fx_params.y;\n"
     "    float t_sky = (isnan(fx_params.z) || isinf(fx_params.z)) ? 0.0 : fx_params.z;\n"
@@ -1842,6 +1843,8 @@ static LRESULT CALLBACK fletch_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         case WM_KILLFOCUS:
             if (c != NULL) {
                 c->pending_high_surrogate = 0u;
+                c->ime_preedit[0] = '\0';
+                c->ime_cursor = 0u;
                 win_release_all_mouse_btns(c);
                 for (uint32_t vk = 0u; vk < 256u; vk++) {
                     if (c->keys_down[vk] != 0u) {
@@ -3327,6 +3330,10 @@ static int32_t win_tex_destroy_internal(uint64_t handle, uint32_t slot, uint32_t
             c->c2d_aux_gen[ai] = 0u;
         }
     }
+    if (c->c3d_depth_slot == slot && c->c3d_depth_gen == gen) {
+        c->c3d_depth_slot = 0u;
+        c->c3d_depth_gen = 0u;
+    }
     if (s->srv != NULL) { ID3D11ShaderResourceView_Release(s->srv); s->srv = NULL; }
     if (s->tex != NULL) { ID3D11Texture2D_Release(s->tex); s->tex = NULL; }
     s->mip_levels = 0u;
@@ -4366,7 +4373,7 @@ static int win_submit_common(
             srvd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
             srvd.Buffer.FirstElement = 0u;
             srvd.Buffer.NumElements = (UINT)(c->dyn_inst_cap / sizeof(FletchWinInstance3D));
-            if (FAILED(ID3D11Device_CreateShaderResourceView(c->dev, (ID3D11Resource *)c->dyn_inst, &srvd, &c->dyn_inst_srv))) {
+            if (!win_check_hr(c, ID3D11Device_CreateShaderResourceView(c->dev, (ID3D11Resource *)c->dyn_inst, &srvd, &c->dyn_inst_srv))) {
                 c->pending_tang_count = 0u;
                 return 0;
             }
@@ -4482,6 +4489,7 @@ static int win_submit_common(
                 if (c->c3d_aux_gen[ai] != 0u && c->c3d_aux_slot[ai] < c->tex_len &&
                     !win_is_active_rt_tex(c, c->c3d_aux_slot[ai], c->c3d_aux_gen[ai]) &&
                     c->tex[c->c3d_aux_slot[ai]].alive && c->tex[c->c3d_aux_slot[ai]].gen == c->c3d_aux_gen[ai] &&
+                    !c->tex[c->c3d_aux_slot[ai]].is_depth &&
                     c->tex[c->c3d_aux_slot[ai]].srv != NULL && c->tex[c->c3d_aux_slot[ai]].tex != c->shadow_tex) {
                     aux_srvs[ai] = c->tex[c->c3d_aux_slot[ai]].srv;
                     aux_smps[ai] = win_tex_sampler(c, &c->tex[c->c3d_aux_slot[ai]]);
@@ -4570,6 +4578,7 @@ static int win_submit_common(
                 if (c->c3d_aux_gen[ai] != 0u && c->c3d_aux_slot[ai] < c->tex_len &&
                     !win_is_active_rt_tex(c, c->c3d_aux_slot[ai], c->c3d_aux_gen[ai]) &&
                     c->tex[c->c3d_aux_slot[ai]].alive && c->tex[c->c3d_aux_slot[ai]].gen == c->c3d_aux_gen[ai] &&
+                    !c->tex[c->c3d_aux_slot[ai]].is_depth &&
                     c->tex[c->c3d_aux_slot[ai]].srv != NULL) {
                     FletchWinTexSlot *ats = &c->tex[c->c3d_aux_slot[ai]];
                     aux_srvs[ai] = ats->srv;
@@ -4638,21 +4647,21 @@ static int win_submit_common(
             ID3D11SamplerState *pbr_smps[3] = { c->samplers[0], c->samplers[0], c->samplers[0] };
             if ((pbr_flags & 1) != 0 && c->pbr_normal_gen != 0u && c->pbr_normal_slot < c->tex_len &&
                 !win_is_active_rt_tex(c, c->pbr_normal_slot, c->pbr_normal_gen) &&
-                c->tex[c->pbr_normal_slot].alive && c->tex[c->pbr_normal_slot].gen == c->pbr_normal_gen && c->tex[c->pbr_normal_slot].srv != NULL) {
+                c->tex[c->pbr_normal_slot].alive && c->tex[c->pbr_normal_slot].gen == c->pbr_normal_gen && !c->tex[c->pbr_normal_slot].is_depth && c->tex[c->pbr_normal_slot].srv != NULL) {
                 FletchWinTexSlot *pts = &c->tex[c->pbr_normal_slot];
                 pbr_srvs[0] = pts->srv;
                 pbr_smps[0] = win_tex_sampler(c, pts);
             }
             if ((pbr_flags & 2) != 0 && c->pbr_mr_gen != 0u && c->pbr_mr_slot < c->tex_len &&
                 !win_is_active_rt_tex(c, c->pbr_mr_slot, c->pbr_mr_gen) &&
-                c->tex[c->pbr_mr_slot].alive && c->tex[c->pbr_mr_slot].gen == c->pbr_mr_gen && c->tex[c->pbr_mr_slot].srv != NULL) {
+                c->tex[c->pbr_mr_slot].alive && c->tex[c->pbr_mr_slot].gen == c->pbr_mr_gen && !c->tex[c->pbr_mr_slot].is_depth && c->tex[c->pbr_mr_slot].srv != NULL) {
                 FletchWinTexSlot *pts = &c->tex[c->pbr_mr_slot];
                 pbr_srvs[1] = pts->srv;
                 pbr_smps[1] = win_tex_sampler(c, pts);
             }
             if ((pbr_flags & 4) != 0 && c->pbr_em_gen != 0u && c->pbr_em_slot < c->tex_len &&
                 !win_is_active_rt_tex(c, c->pbr_em_slot, c->pbr_em_gen) &&
-                c->tex[c->pbr_em_slot].alive && c->tex[c->pbr_em_slot].gen == c->pbr_em_gen && c->tex[c->pbr_em_slot].srv != NULL) {
+                c->tex[c->pbr_em_slot].alive && c->tex[c->pbr_em_slot].gen == c->pbr_em_gen && !c->tex[c->pbr_em_slot].is_depth && c->tex[c->pbr_em_slot].srv != NULL) {
                 FletchWinTexSlot *pts = &c->tex[c->pbr_em_slot];
                 pbr_srvs[2] = pts->srv;
                 pbr_smps[2] = win_tex_sampler(c, pts);
@@ -4669,7 +4678,7 @@ static int win_submit_common(
             if (tgen != 0u && tslot < c->tex_len &&
                 !win_is_active_rt_tex(c, tslot, tgen)) {
                 FletchWinTexSlot *ts = &c->tex[tslot];
-                if (ts->alive && ts->gen == tgen && ts->srv != NULL) {
+                if (ts->alive && ts->gen == tgen && !ts->is_depth && ts->srv != NULL) {
                     srv = ts->srv;
                     uint32_t fi = ts->filter <= 2u ? (uint32_t)ts->filter : 1u;
                     uint32_t ai = ts->aniso <= 4u ? (uint32_t)ts->aniso : 0u;
@@ -4718,7 +4727,7 @@ static int win_submit_common(
             if (tgen != 0u && tslot < c->tex_len &&
                 !win_is_active_rt_tex(c, tslot, tgen)) {
                 FletchWinTexSlot *ts = &c->tex[tslot];
-                if (ts->alive && ts->gen == tgen && ts->srv != NULL) {
+                if (ts->alive && ts->gen == tgen && !ts->is_depth && ts->srv != NULL) {
                     srv = ts->srv;
                     uint32_t fi = ts->filter <= 2u ? (uint32_t)ts->filter : 1u;
                     uint32_t ai = ts->aniso <= 4u ? (uint32_t)ts->aniso : 0u;
@@ -5035,7 +5044,7 @@ int32_t fletch_win_flush_2d(uint64_t handle) {
         uint32_t tgen = c->staged_2d_cmds[i].tex_gen;
         if (tgen != 0u && tslot < c->tex_len && !win_is_active_rt_tex(c, tslot, tgen)) {
             FletchWinTexSlot *ts = &c->tex[tslot];
-            if (ts->alive && ts->gen == tgen && ts->srv != NULL) {
+            if (ts->alive && ts->gen == tgen && !ts->is_depth && ts->srv != NULL) {
                 srv = ts->srv;
                 uint32_t fi = ts->filter <= 2u ? (uint32_t)ts->filter : 1u;
                 uint32_t ai = ts->aniso <= 4u ? (uint32_t)ts->aniso : 0u;
@@ -5321,7 +5330,7 @@ uint64_t fletch_win_shader3d_create(uint64_t handle, const uint8_t *hlsl_src, si
     HRESULT h2 = ID3D11Device_CreateVertexShader(c->dev, ID3D10Blob_GetBufferPointer(vbi), ID3D10Blob_GetBufferSize(vbi), NULL, &vs_inst);
     HRESULT h3 = ID3D11Device_CreatePixelShader(c->dev, ID3D10Blob_GetBufferPointer(pb), ID3D10Blob_GetBufferSize(pb), NULL, &ps);
     if (vbsi != NULL) {
-        if (FAILED(ID3D11Device_CreateVertexShader(c->dev, ID3D10Blob_GetBufferPointer(vbsi), ID3D10Blob_GetBufferSize(vbsi), NULL, &vs_skin_inst))) vs_skin_inst = NULL;
+        if (!win_check_hr(c, ID3D11Device_CreateVertexShader(c->dev, ID3D10Blob_GetBufferPointer(vbsi), ID3D10Blob_GetBufferSize(vbsi), NULL, &vs_skin_inst))) vs_skin_inst = NULL;
     }
     if (uses_tang) {
         D3D11_INPUT_ELEMENT_DESC ie3t[5] = {
@@ -5331,7 +5340,7 @@ uint64_t fletch_win_shader3d_create(uint64_t handle, const uint8_t *hlsl_src, si
             { "COLOR",    0u, DXGI_FORMAT_R8G8B8A8_UNORM, 0u, 32u, D3D11_INPUT_PER_VERTEX_DATA, 0u },
             { "TEXCOORD", 5u, DXGI_FORMAT_R32G32B32A32_FLOAT, 1u, 0u, D3D11_INPUT_PER_VERTEX_DATA, 0u },
         };
-        if (FAILED(ID3D11Device_CreateInputLayout(c->dev, ie3t, 5u, ID3D10Blob_GetBufferPointer(vb), ID3D10Blob_GetBufferSize(vb), &il_tang))) {
+        if (!win_check_hr(c, ID3D11Device_CreateInputLayout(c->dev, ie3t, 5u, ID3D10Blob_GetBufferPointer(vb), ID3D10Blob_GetBufferSize(vb), &il_tang))) {
             il_tang = NULL;
         }
         if (vbsi != NULL) {
@@ -5344,22 +5353,22 @@ uint64_t fletch_win_shader3d_create(uint64_t handle, const uint8_t *hlsl_src, si
                 { "BLENDINDICES", 0u, DXGI_FORMAT_R8G8B8A8_UINT, 2u, 0u, D3D11_INPUT_PER_VERTEX_DATA, 0u },
                 { "BLENDWEIGHT",  0u, DXGI_FORMAT_R32G32B32A32_FLOAT, 2u, 4u, D3D11_INPUT_PER_VERTEX_DATA, 0u },
             };
-            if (FAILED(ID3D11Device_CreateInputLayout(c->dev, ie3st, 7u, ID3D10Blob_GetBufferPointer(vbsi), ID3D10Blob_GetBufferSize(vbsi), &il_skin_tang))) {
+            if (!win_check_hr(c, ID3D11Device_CreateInputLayout(c->dev, ie3st, 7u, ID3D10Blob_GetBufferPointer(vbsi), ID3D10Blob_GetBufferSize(vbsi), &il_skin_tang))) {
                 il_skin_tang = NULL;
             }
         }
     }
     if (vbsi != NULL) ID3D10Blob_Release(vbsi);
     if (vsb != NULL) {
-        if (FAILED(ID3D11Device_CreateVertexShader(c->dev, ID3D10Blob_GetBufferPointer(vsb), ID3D10Blob_GetBufferSize(vsb), NULL, &vs_sh))) vs_sh = NULL;
+        if (!win_check_hr(c, ID3D11Device_CreateVertexShader(c->dev, ID3D10Blob_GetBufferPointer(vsb), ID3D10Blob_GetBufferSize(vsb), NULL, &vs_sh))) vs_sh = NULL;
         ID3D10Blob_Release(vsb);
     }
     if (vsbi != NULL) {
-        if (FAILED(ID3D11Device_CreateVertexShader(c->dev, ID3D10Blob_GetBufferPointer(vsbi), ID3D10Blob_GetBufferSize(vsbi), NULL, &vs_sh_inst))) vs_sh_inst = NULL;
+        if (!win_check_hr(c, ID3D11Device_CreateVertexShader(c->dev, ID3D10Blob_GetBufferPointer(vsbi), ID3D10Blob_GetBufferSize(vsbi), NULL, &vs_sh_inst))) vs_sh_inst = NULL;
         ID3D10Blob_Release(vsbi);
     }
     if (vsbsi != NULL) {
-        if (FAILED(ID3D11Device_CreateVertexShader(c->dev, ID3D10Blob_GetBufferPointer(vsbsi), ID3D10Blob_GetBufferSize(vsbsi), NULL, &vs_sh_skin_inst))) vs_sh_skin_inst = NULL;
+        if (!win_check_hr(c, ID3D11Device_CreateVertexShader(c->dev, ID3D10Blob_GetBufferPointer(vsbsi), ID3D10Blob_GetBufferSize(vsbsi), NULL, &vs_sh_skin_inst))) vs_sh_skin_inst = NULL;
         ID3D10Blob_Release(vsbsi);
     }
     ID3D10Blob_Release(vb); ID3D10Blob_Release(vbi); ID3D10Blob_Release(pb);
@@ -5868,7 +5877,7 @@ int32_t fletch_win_mesh_set_tangents(uint64_t handle, uint32_t slot, uint32_t ge
     memset(&sd, 0, sizeof(sd));
     sd.pSysMem = tangs;
     ID3D11Buffer *ntb = NULL;
-    if (FAILED(ID3D11Device_CreateBuffer(c->dev, &bd, &sd, &ntb)) || ntb == NULL) return 0;
+    if (!win_check_hr(c, ID3D11Device_CreateBuffer(c->dev, &bd, &sd, &ntb)) || ntb == NULL) return 0;
     if (ms->tb != NULL) ID3D11Buffer_Release(ms->tb);
     ms->tb = ntb;
     ms->tb_cap = tbytes;
@@ -5961,7 +5970,7 @@ int32_t fletch_win_mesh_set_skin(
     ID3D11Buffer *nsb = NULL;
     HRESULT hr = ID3D11Device_CreateBuffer(c->dev, &bd, &sd, &nsb);
     free(tmp);
-    if (FAILED(hr) || nsb == NULL) return 0;
+    if (!win_check_hr(c, hr) || nsb == NULL) return 0;
     if (ms->sb != NULL) ID3D11Buffer_Release(ms->sb);
     ms->sb = nsb;
     ms->sb_cap = sbytes;
@@ -6230,7 +6239,7 @@ static int32_t win_shader_draw_quads_ex(
     ID3D11SamplerState *src_samp = c->samplers[0];
     if (tex_gen != 0u && tex_slot < c->tex_len && !win_is_active_rt_tex(c, tex_slot, tex_gen)) {
         FletchWinTexSlot *ts = &c->tex[tex_slot];
-        if (ts->alive && ts->gen == tex_gen && ts->srv != NULL) {
+        if (ts->alive && ts->gen == tex_gen && !ts->is_depth && ts->srv != NULL) {
             src_srv = ts->srv;
             src_samp = force_bilinear ? c->samplers[10] : win_tex_sampler(c, ts);
         }
@@ -6386,7 +6395,7 @@ int32_t fletch_win_shader_draw_tex_depth(
     ID3D11SamplerState *src_samp = c->samplers[0];
     if (tex_gen != 0u && tex_slot < c->tex_len && !win_is_active_rt_tex(c, tex_slot, tex_gen)) {
         FletchWinTexSlot *ts = &c->tex[tex_slot];
-        if (ts->alive && ts->gen == tex_gen && ts->srv != NULL) {
+        if (ts->alive && ts->gen == tex_gen && !ts->is_depth && ts->srv != NULL) {
             src_srv = ts->srv;
             src_samp = force_bilinear ? c->samplers[10] : win_tex_sampler(c, ts);
         }
@@ -7295,6 +7304,8 @@ static DWORD WINAPI fletch_win_dlg_thread(LPVOID param) {
     return 0;
 }
 
+static size_t win_utf8_trunc_len(const char *s, size_t total_len, size_t max_bytes);
+
 int32_t fletch_win_file_dialog_begin(
     int32_t is_save,
     const char *title,
@@ -7314,10 +7325,10 @@ int32_t fletch_win_file_dialog_begin(
     }
     job->owner = (HWND)InterlockedCompareExchangePointer((PVOID volatile *)&g_win_main_hwnd, NULL, NULL);
     job->is_save = is_save;
-    if (title != NULL) { size_t l = strnlen(title, sizeof(job->title) - 1u); memcpy(job->title, title, l); }
-    if (default_dir != NULL) { size_t l = strnlen(default_dir, sizeof(job->default_dir) - 1u); memcpy(job->default_dir, default_dir, l); }
-    if (default_name != NULL) { size_t l = strnlen(default_name, sizeof(job->default_name) - 1u); memcpy(job->default_name, default_name, l); }
-    if (filter_spec != NULL) { size_t l = strnlen(filter_spec, sizeof(job->filter_spec) - 1u); memcpy(job->filter_spec, filter_spec, l); }
+    if (title != NULL) { size_t l = win_utf8_trunc_len(title, strnlen(title, sizeof(job->title)), sizeof(job->title) - 1u); if (l > 0u) memcpy(job->title, title, l); job->title[l] = '\0'; }
+    if (default_dir != NULL) { size_t l = win_utf8_trunc_len(default_dir, strnlen(default_dir, sizeof(job->default_dir)), sizeof(job->default_dir) - 1u); if (l > 0u) memcpy(job->default_dir, default_dir, l); job->default_dir[l] = '\0'; }
+    if (default_name != NULL) { size_t l = win_utf8_trunc_len(default_name, strnlen(default_name, sizeof(job->default_name)), sizeof(job->default_name) - 1u); if (l > 0u) memcpy(job->default_name, default_name, l); job->default_name[l] = '\0'; }
+    if (filter_spec != NULL) { size_t l = win_utf8_trunc_len(filter_spec, strnlen(filter_spec, sizeof(job->filter_spec)), sizeof(job->filter_spec) - 1u); if (l > 0u) memcpy(job->filter_spec, filter_spec, l); job->filter_spec[l] = '\0'; }
     g_win_dlg_status = 1;
     g_win_dlg_len = 0;
     InterlockedExchange(&g_win_dlg_lock, 0);

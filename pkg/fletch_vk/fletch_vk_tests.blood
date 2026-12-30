@@ -82,6 +82,7 @@ priv struct MockVkState {
     events: Vec<VkEvent> = []
     events_drained: bool = false
     pads: Vec<VkGamepad> = []
+    mat_map_calls: u32 = 0u32
 }
 
 priv layer MockVkSys(state: Shared<Mutex<MockVkState>>): VkSys {
@@ -217,7 +218,9 @@ priv layer MockVkSys(state: Shared<Mutex<MockVkState>>): VkSys {
     fn set_custom_shader_3d(_handle: u64, _slot: u32, _gen: u32, _as: u32, _ag: u32, _sc: VkShader3DScene, _p: [u8]) -> i32 { 1 }
     fn set_custom_shader_3d_slot(_handle: u64, _si: u32, _ts: u32, _tg: u32) {}
     fn clear_custom_shader_3d(_handle: u64) {}
-    fn set_material_maps(_handle: u64, _ns: u32, _ng: u32, _ms: u32, _mg: u32, _es: u32, _eg: u32) {}
+    fn set_material_maps(_handle: u64, _ns: u32, _ng: u32, _ms: u32, _mg: u32, _es: u32, _eg: u32) {
+        Shared.with_mutex(state) { mut s => s.mat_map_calls = s.mat_map_calls + 1u32 }
+    }
     fn draw_skybox_3d(_handle: u64, _su: VkSkyboxUniforms, _e: VkEnvShadowUniforms) -> i32 { 1 }
     fn submit_batch_3d_inst(_handle: u64, _v: [VkVertex3D], _i: [u32], _c: [VkDrawCmd], _in: [fletch_3d.Instance3D], _u: VkUniforms3D) -> i32 { 1 }
     fn mesh_create(_handle: u64, _v: [VkVertex3D], _i: [u32]) -> u64 { 0u64 }
@@ -283,7 +286,10 @@ test "VkContext mock window relative mouse deltas and resize events" {
         VkEvent { kind: EV_RESIZE, code: 0u32, a: 400.0f32, b: 300.0f32 },
         VkEvent { kind: EV_CLOSE, code: 0u32, a: 0.0f32, b: 0.0f32 },
     ]
-    let st = Shared.new_mutex(MockVkState { events: evs })
+    let st = Shared.new_mutex(MockVkState {
+        events: evs,
+        pads: [VkGamepad { connected: 1u32, buttons: [0u8; 16], axes: [0.0f32; 6], name: [0u8; 64] }],
+    })
     provide { MockVkSys(st) } {
         let ctx = VkContext.new("mock", 128u32, 96u32)
         ctx.begin_drawing()
@@ -293,6 +299,7 @@ test "VkContext mock window relative mouse deltas and resize events" {
         assert ctx.width == 400u32 && ctx.height == 300u32
         assert ctx.input.is_window_resized()
         assert ctx.input.window_should_close()
+        assert ctx.input.get_gamepad_name(0u32) == "gamepad"
         ctx.destroy()
     }
     Shared.release_mutex_with(move st) { move s =>
@@ -314,9 +321,24 @@ test "VkContext mock push_mesh_2d, shadow_begin, and texture frame_failed guards
         let img = fletch_2d.gen_image_color(2u32, 2u32, fletch_core.RED)
         assert !ctx.update_texture(tid, img)
         assert !ctx.gen_texture_mipmaps(tid)
+        // Verify ambient/emissive non-negative finite clamping and pbr_maps_dirty re-bind.
+        let neg_rig = fletch_3d.LightRig.default()
+        neg_rig.ambient_strength = -3.0f32
+        let neg_mat = fletch_3d.Material3D.default()
+        neg_mat.emissive_strength = -2.0f32
+        let u_neg = pack_vk_uniforms_3d(math.Mat4.IDENTITY, math.Vec3.ZERO, neg_rig, neg_mat, fletch_3d.PbrMaterialMaps.default())
+        assert u_neg.ambient[3u64] == 0.0f32 && u_neg.mat_pbr[3u64] == 0.0f32
+        let nan_rig = fletch_3d.LightRig.default()
+        nan_rig.ambient_strength = 0.0f32 / 0.0f32
+        let nan_mat = fletch_3d.Material3D.default()
+        nan_mat.emissive_strength = 0.0f32 / 0.0f32
+        let u_nan = pack_vk_uniforms_3d(math.Mat4.IDENTITY, math.Vec3.ZERO, nan_rig, nan_mat, fletch_3d.PbrMaterialMaps.default())
+        assert u_nan.ambient[3u64] == 0.0f32 && u_nan.mat_pbr[3u64] == 0.0f32
+        ctx.pbr_maps_dirty = true
+        ctx.set_material_maps_3d_impl(fletch_3d.PbrMaterialMaps.default())
         ctx.destroy()
     }
     Shared.release_mutex_with(move st) { move s =>
-        assert s.destroys == 1u32
+        assert s.destroys == 1u32 && s.mat_map_calls == 1u32
     }
 }

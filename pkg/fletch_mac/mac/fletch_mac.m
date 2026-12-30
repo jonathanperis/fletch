@@ -1641,16 +1641,16 @@ int32_t fletch_mac_audio_start_pull(uint64_t handle, uint64_t ctx) {
         return 0;
     }
     FletchAudioCtx *ac = (FletchAudioCtx *)(uintptr_t)handle;
-    if (atomic_load_explicit(&ac->pull_started, memory_order_acquire)) {
+    int expected = 0;
+    if (!atomic_compare_exchange_strong_explicit(&ac->pull_started, &expected, 1, memory_order_acq_rel, memory_order_acquire)) {
         return 1;
     }
     ac->pull_ctx = ctx;
-    atomic_store_explicit(&ac->pull_started, 1, memory_order_release);
     if (pthread_create(&ac->pull_worker, NULL, fletch_mac_audio_pull_worker, ac) == 0) {
         return 1;
     }
-    atomic_store_explicit(&ac->pull_started, 0, memory_order_release);
     ac->pull_ctx = 0u;
+    atomic_store_explicit(&ac->pull_started, 0, memory_order_release);
     return 0;
 }
 
@@ -1914,8 +1914,9 @@ uint32_t fletch_mac_poll_gamepads(FletchMacGamepad *out_pads, size_t cap) {
             NSString *vendor = ctrl.vendorName != nil ? ctrl.vendorName : @"GameController";
             const char *cstr = [vendor UTF8String];
             if (cstr != NULL) {
-                size_t len = strnlen(cstr, 63u);
-                memcpy(dst->name, cstr, len);
+                size_t total = strlen(cstr);
+                size_t len = fletch_mac_utf8_trunc_len(cstr, total, 63u);
+                if (len > 0u) memcpy(dst->name, cstr, len);
                 dst->name[len] = 0u;
             }
             dst->buttons[0] = gp.buttonA.pressed ? 1u : 0u;
@@ -2224,7 +2225,7 @@ int32_t fletch_mac_poll_dropped_file(uint64_t handle, uint8_t *out_utf8, size_t 
         if (ctx->dropCount == 0u) return 0;
         const char *p = ctx->dropPaths[ctx->dropHead];
         size_t len = strnlen(p, 1023u);
-        size_t cp = len < cap ? len : cap;
+        size_t cp = fletch_mac_utf8_trunc_len(p, len, cap);
         if (cp > 0u) memcpy(out_utf8, p, cp);
         ctx->dropHead = (ctx->dropHead + 1u) % 32u;
         ctx->dropCount -= 1u;
