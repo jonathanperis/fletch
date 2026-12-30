@@ -94,7 +94,7 @@ export interface ProductionShowcase {
   metrics: ProductionMetric[];
 }
 
-const fmtKb = (b: number) => `${Math.round(b / 1000)} KB`;
+const fmtKb = (b: number) => `${Math.round(b / 1000).toLocaleString('en-US')} KB`;
 const fmtBytes = (b: number) => `${b.toLocaleString('en-US')} B`;
 
 const arenaBytes = (wasmSizes as { arena?: number }).arena ?? 0;
@@ -969,7 +969,7 @@ export const PRODUCTION_SHOWCASE: ProductionShowcase = {
   repoUrl: 'https://github.com/jonathanperis/super-mango-whimsy',
   metrics: [
     { label: 'WebGPU / WebGL2 (M1)', value: '60.15 / 55.1 fps' },
-    { label: 'Native Metal (M1)', value: '7/7 worlds · |ΔY| ≤ 0.46' },
+    { label: 'Native Metal (M1)', value: '7/7 worlds · w5_p1 |ΔY| ≤ 0.46' },
     { label: 'Wasm32 (beta.16, 0 imp.)', value: '3.75 MB raw / 1.43 MB gz' },
     { label: 'Shared JS Host', value: `${WASM_METRICS.hostGzKb} gz` },
   ],

@@ -3297,6 +3297,60 @@ test "WebGpuRecorder emits ordered re-entry passes for DualKawaseBloomChain and 
 
         chain.unload()
         assert fletch_2d.unload_texture(src)
+
+        // Phase 0 -> copy_render_texture_depth -> Phase 1 water -> bloom.render -> re-enter scene_rt for bloom.composite
+        // must open a fresh re-entry pass ordered strictly after bloom (not stay trapped in pass 1).
+        FrameControl.reset_frame()
+        let scene_rt = fletch_2d.load_render_texture_hdr(64u32, 64u32, 1u32)
+        let depth_copy_rt = fletch_2d.load_render_texture(64u32, 64u32)
+        let bloom2 = fletch_2d.DualKawaseBloomChain.create(64u32, 64u32, 2u32)
+        let cam = fletch_3d.Camera3D { position: math.Vec3.new(0.0f32, 0.0f32, 5.0f32) }
+        fletch_2d.begin_texture_mode(scene_rt)
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.draw_cube(math.Vec3.ZERO, 1.0f32, 1.0f32, 1.0f32, fletch_core.WHITE)
+        fletch_3d.end_mode_3d()
+        fletch_2d.end_texture_mode()
+        assert fletch_2d.copy_render_texture_depth(scene_rt, depth_copy_rt)
+        fletch_2d.begin_texture_mode(scene_rt)
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.draw_cube(math.Vec3.new(1.0f32, 0.0f32, 0.0f32), 0.5f32, 0.5f32, 0.5f32, fletch_core.BLUE)
+        fletch_3d.end_mode_3d()
+        fletch_2d.end_texture_mode()
+        let _ = bloom2.render(fletch_2d.render_texture_color(scene_rt), 0.5f32, 0.25f32, 1.0f32)
+        fletch_2d.begin_texture_mode(scene_rt)
+        bloom2.composite(fletch_core.RectF.new(0.0f32, 0.0f32, 64.0f32, 64.0f32), 0.75f32, 1.0f32)
+        fletch_2d.end_texture_mode()
+        let v3b: Vec<WebVertex3D> = Vec.filled(128u64, WebVertex3D { px: 0.0f32, py: 0.0f32, pz: 0.0f32, nx: 0.0f32, ny: 1.0f32, nz: 0.0f32, u: 0.0f32, v: 0.0f32, rgba: 0u32 })
+        let i3b: Vec<u32> = Vec.filled(128u64, 0u32)
+        let d3b: Vec<WebDraw3DItem> = Vec.filled(8u64, WebDraw3DItem { first_index: 0u32, index_count: 0u32, uniform_idx: 0u32, tex_slot: 0u32 })
+        let u3b: Vec<WebUniforms3D> = Vec.filled(8u64, WebUniforms3D.zero())
+        assert FrameControl.export_frame(mut v3b, mut i3b, mut d3b, mut u3b, mut v2, mut i2, mut d2, mut td, mut tp, mut hdr) == 1u32
+        assert FrameControl.export_m15_ext(mut sd3, mut d3e, mut ins, mut d2e, mut rtd, mut pfx, mut env, mut sky, mut ehdr) == 1u32
+        assert ehdr.d3_ex_count == 2u32
+        assert (d3e[0u64].tex_slot & 0x01000000u32) == 0u32
+        assert (d3e[1u64].tex_slot & 0x01000000u32) != 0u32
+        let max_bloom_pad0: u32 = 0u32
+        let scene_reentry_pass: u32 = 0u32
+        let scene_reentry_pad0: u32 = 0u32
+        let scene_phys = rtd[0u64].rt_slot & 0xFFu32
+        for ri in 0..ehdr.rt_count.to_u64() {
+            let rd = rtd[ri]
+            let ps = rd.rt_slot & 0xFFu32
+            let phys = if ps >= 17u32 { (rd.rt_slot >> 8u32) & 0xFFu32 } else { ps }
+            if phys == scene_phys && ps >= 17u32 {
+                scene_reentry_pass = ps
+                scene_reentry_pad0 = rd.pad0
+            } else if phys != scene_phys && rd.pad0 > max_bloom_pad0 {
+                max_bloom_pad0 = rd.pad0
+            }
+        }
+        assert scene_reentry_pass >= 17u32 && scene_reentry_pad0 > max_bloom_pad0
+        let comp_pfx = pfx[ehdr.postfx_count.to_u64() - 1u64]
+        assert (comp_pfx.target_rt & 0xFFu32) == scene_reentry_pass
+        bloom2.unload()
+        let _ = fletch_2d.unload_render_texture(depth_copy_rt)
+        let _ = fletch_2d.unload_render_texture(scene_rt)
     }
 }
 

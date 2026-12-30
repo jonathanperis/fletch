@@ -831,6 +831,7 @@ pub struct WebGpuRecorder {
     pub rt_pass_seq: u32
     pub resumed_rt_dirty: bool
     pub post_depth_copy_mask: u32
+    pub post_depth_copy_seq: [u32; 17]
     pub pending_retire_rt_slots: Vec<u32>
     pub gpu_meshes: fletch_3d.GpuMeshSlotMap
     pub mesh_gpu_slots: Vec<u32>
@@ -917,6 +918,7 @@ pub fn WebGpuRecorder.new(width: u32, height: u32) -> WebGpuRecorder {
         rt_pass_seq: 0u32,
         resumed_rt_dirty: false,
         post_depth_copy_mask: 0u32,
+        post_depth_copy_seq: [0u32; 17],
         pending_retire_rt_slots: [],
         gpu_meshes: fletch_3d.GpuMeshSlotMap.new(),
         mesh_gpu_slots: [],
@@ -1151,6 +1153,16 @@ priv fn WebGpuRecorder.rt_pass_pad0(r: WebGpuRecorder, pass_slot: u32) -> u32 {
     0u32
 }
 
+priv fn WebGpuRecorder.rt_pass_copy_depth_src(r: WebGpuRecorder, pass_slot: u32) -> u32 {
+    for i in 0..r.rt_descs.len() {
+        if (r.rt_descs[i].rt_slot & 0xFFu32) == pass_slot { return (r.rt_descs[i].pad1 >> 17u32) & 0xFFu32 }
+    }
+    for i in 0..r.rt_reentry_descs.len() {
+        if (r.rt_reentry_descs[i].rt_slot & 0xFFu32) == pass_slot { return (r.rt_reentry_descs[i].pad1 >> 17u32) & 0xFFu32 }
+    }
+    0u32
+}
+
 priv fn WebGpuRecorder.set_rt_pass_pad0(mut r: WebGpuRecorder, pass_slot: u32, seq: u32) {
     for i in 0..r.rt_descs.len() {
         if (r.rt_descs[i].rt_slot & 0xFFu32) == pass_slot {
@@ -1220,6 +1232,7 @@ priv fn WebGpuRecorder.next_rt_pass_seq(mut r: WebGpuRecorder) -> u32 {
             }
         }
         r.rt_pass_seq = vals.len().to_u32()
+        r.post_depth_copy_seq = [0u32; 17]
     }
     r.rt_pass_seq = r.rt_pass_seq + 1u32
     r.rt_pass_seq
@@ -1227,6 +1240,8 @@ priv fn WebGpuRecorder.next_rt_pass_seq(mut r: WebGpuRecorder) -> u32 {
 
 priv fn WebGpuRecorder.open_reentry_pass(mut r: WebGpuRecorder, phys_slot: u32, preserve_color: bool, preserve_depth: bool) -> u32 {
     if phys_slot == 0u32 || phys_slot > 16u32 || r.next_reentry_pass_slot >= 128u32 { return 0u32 }
+    r.post_depth_copy_mask = r.post_depth_copy_mask & (0xFFFFFFFFu32 ^ (1u32 << phys_slot))
+    r.post_depth_copy_seq[phys_slot.to_u64()] = 0u32
     let base_opt: Option<WebRtDesc> = for i in 0..r.rt_descs.len() {
         if r.rt_descs[i].rt_slot == phys_slot { break .Some(r.rt_descs[i]) }
     } else { .None }
@@ -1298,7 +1313,7 @@ pub fn WebGpuRecorder.stamp_rt_pass(mut r: WebGpuRecorder, rt: fletch_core.Rende
     let cur_p = r.latest_pass_slot(phys_slot)
     let cur_pad0 = r.rt_pass_pad0(cur_p)
     // Preserve Phase 0 -> copy_render_texture_depth -> Phase 1 water on the same pass descriptor.
-    if phys_slot < 32u32 && (r.post_depth_copy_mask & (1u32 << phys_slot)) != 0u32 && cur_pad0 != 0u32 {
+    if phys_slot < 17u32 && (r.post_depth_copy_mask & (1u32 << phys_slot)) != 0u32 && cur_pad0 != 0u32 && r.rt_pass_seq == r.post_depth_copy_seq[phys_slot.to_u64()] {
         if r.target_pass_stack.len() > 0u64 && r.target_stack.len() > 0u64 && r.map_rt_slot(r.target_stack[r.target_stack.len() - 1u64]) == phys_slot {
             r.target_pass_stack[r.target_pass_stack.len() - 1u64] = cur_p
         }
@@ -1312,8 +1327,16 @@ pub fn WebGpuRecorder.stamp_rt_pass(mut r: WebGpuRecorder, rt: fletch_core.Rende
         }
         return
     }
+    let prev_seq = r.rt_pass_seq
     let seq = r.next_rt_pass_seq()
     r.set_rt_pass_pad0(cur_p, seq)
+    let copy_src_pass = r.rt_pass_copy_depth_src(cur_p)
+    if copy_src_pass != 0u32 {
+        let copy_src_phys = r.rt_desc_phys_slot(copy_src_pass)
+        if copy_src_phys < 17u32 && (r.post_depth_copy_mask & (1u32 << copy_src_phys)) != 0u32 && r.post_depth_copy_seq[copy_src_phys.to_u64()] == prev_seq {
+            r.post_depth_copy_seq[copy_src_phys.to_u64()] = seq
+        }
+    }
     if phys_slot >= 1u32 && phys_slot <= 16u32 {
         r.rt_latest_pass_slot[phys_slot.to_u64()] = cur_p
     }
@@ -2120,6 +2143,7 @@ pub fn WebGpuRecorder.reset_frame(mut r: WebGpuRecorder) {
     r.rt_pass_seq = 0u32
     r.resumed_rt_dirty = false
     r.post_depth_copy_mask = 0u32
+    r.post_depth_copy_seq = [0u32; 17]
     r.has_3d_drawn_words = [0u32; 4]
     r.rt_pass_touched_words = [0u32; 4]
     r.rt_reentry_descs.clear()
@@ -4533,6 +4557,9 @@ priv fn WebGpuRecorder.clear_gpu(mut r: WebGpuRecorder, c: fletch_core.Rgba) {
             if phys_slot < 32u32 {
                 r.post_depth_copy_mask = r.post_depth_copy_mask & (0xFFFFFFFFu32 ^ (1u32 << phys_slot))
             }
+            if phys_slot < 17u32 {
+                r.post_depth_copy_seq[phys_slot.to_u64()] = 0u32
+            }
             r.batch.clear_geometry()
             r.batch3d.clear_geometry()
             r.clear_3d_drawn(act_pass)
@@ -4657,6 +4684,9 @@ pub fn WebGpuRecorder.copy_render_texture_depth(mut r: WebGpuRecorder, src: flet
         }
         if !updated { return false }
         r.post_depth_copy_mask = r.post_depth_copy_mask | (1u32 << src_phys)
+        if src_phys < 17u32 {
+            r.post_depth_copy_seq[src_phys.to_u64()] = r.rt_pass_seq
+        }
         return true
     }
     let si = src.id.to_u64()

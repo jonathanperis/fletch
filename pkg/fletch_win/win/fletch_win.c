@@ -949,7 +949,9 @@ static const char *const kFletchHlslPs3D =
     "        lit += em;\n"
     "        lit = apply_fog_ps(lit, i.wpos, camera_pos.xyz, max_rgb, lin_col);\n"
     "        float4 out_pbr = float4(clamp(lit, 0.0, max_rgb), saturate(i.alpha * alb.w));\n"
+    "#ifndef FLETCH_OPAQUE_3D\n"
     "        if (out_pbr.a <= 0.0) discard;\n"
+    "#endif\n"
     "        return out_pbr;\n"
     "    }\n"
     "    float3 lit = i.other + i.dir0 * sh;\n"
@@ -972,7 +974,9 @@ static const char *const kFletchHlslPs3D =
     "    }\n"
     "    float4 out_col = u_tex.Sample(u_smp, i.uv) * float4(clamp(lit, 0.0, max_rgb), i.alpha);\n"
     "    out_col.rgb = apply_fog_ps(out_col.rgb, i.wpos, camera_pos.xyz, max_rgb, hdr_on);\n"
+    "#ifndef FLETCH_OPAQUE_3D\n"
     "    if (out_col.a <= 0.0) discard;\n"
+    "#endif\n"
     "    return out_col;\n"
     "}\n";
 
@@ -1289,6 +1293,7 @@ typedef struct FletchWinCtx {
     ID3D11InputLayout *il3d_skin;
     ID3D11PixelShader *ps;
     ID3D11PixelShader *ps3d;
+    ID3D11PixelShader *ps3d_opaque;
     ID3D11PixelShader *ps_sky;
     ID3D11PixelShader *ps_depth_res;
     ID3D11Buffer *cb2d;
@@ -2064,12 +2069,16 @@ static LRESULT CALLBACK fletch_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
     }
 }
 
-static int win_compile_hlsl_len(const char *src, size_t src_len, const char *entry, const char *profile, ID3DBlob **out_blob) {
+static int win_compile_hlsl_macros(const char *src, size_t src_len, const D3D_SHADER_MACRO *macros, const char *entry, const char *profile, ID3DBlob **out_blob) {
     ID3DBlob *err = NULL;
-    HRESULT hr = D3DCompile(src, src_len, "fletch.hlsl", NULL, NULL, entry, profile, 0u, 0u, out_blob, &err);
+    HRESULT hr = D3DCompile(src, src_len, "fletch.hlsl", macros, NULL, entry, profile, 0u, 0u, out_blob, &err);
     if (FAILED(hr) && err != NULL) win_log_d3d_err("fletch_win: HLSL compile failed: ", err);
     if (err != NULL) ID3D10Blob_Release(err);
     return SUCCEEDED(hr) && *out_blob != NULL;
+}
+
+static int win_compile_hlsl_len(const char *src, size_t src_len, const char *entry, const char *profile, ID3DBlob **out_blob) {
+    return win_compile_hlsl_macros(src, src_len, NULL, entry, profile, out_blob);
 }
 
 static int win_compile_hlsl(const char *src, const char *entry, const char *profile, ID3DBlob **out_blob) {
@@ -2115,7 +2124,8 @@ static int win_init_d3d(FletchWinCtx *c, HWND hwnd, uint32_t w, uint32_t h) {
     if (!win_create_main_targets(c, w, h)) return 0;
 
     ID3DBlob *vs2b = NULL, *vs3b = NULL, *vs3ib = NULL, *vsshb = NULL, *vsshib = NULL, *vsskyb = NULL;
-    ID3DBlob *psb = NULL, *ps3b = NULL, *psskyb = NULL;
+    ID3DBlob *psb = NULL, *ps3b = NULL, *ps3ob = NULL, *psskyb = NULL;
+    static const D3D_SHADER_MACRO kOpaque3dMacros[] = { { "FLETCH_OPAQUE_3D", "1" }, { NULL, NULL } };
     if (!win_compile_hlsl(kFletchHlsl2D, "vs_main", "vs_5_0", &vs2b)) return 0;
     ID3DBlob *vs3sib = NULL, *vsshsib = NULL;
     if (!win_compile_hlsl(kFletchHlsl3D, "vs_main", "vs_5_0", &vs3b) ||
@@ -2127,6 +2137,7 @@ static int win_init_d3d(FletchWinCtx *c, HWND hwnd, uint32_t w, uint32_t h) {
         !win_compile_hlsl(kFletchHlslSkyboxVs, "vs_main", "vs_5_0", &vsskyb) ||
         !win_compile_hlsl(kFletchHlslPs, "ps_main", "ps_5_0", &psb) ||
         !win_compile_hlsl(kFletchHlslPs3D, "ps_main", "ps_5_0", &ps3b) ||
+        !win_compile_hlsl_macros(kFletchHlslPs3D, strlen(kFletchHlslPs3D), kOpaque3dMacros, "ps_main", "ps_5_0", &ps3ob) ||
         !win_compile_hlsl(kFletchHlslSkyboxPs, "ps_main", "ps_5_0", &psskyb)) {
         if (vs2b) ID3D10Blob_Release(vs2b);
         if (vs3b) ID3D10Blob_Release(vs3b);
@@ -2138,6 +2149,7 @@ static int win_init_d3d(FletchWinCtx *c, HWND hwnd, uint32_t w, uint32_t h) {
         if (vsskyb) ID3D10Blob_Release(vsskyb);
         if (psb) ID3D10Blob_Release(psb);
         if (ps3b) ID3D10Blob_Release(ps3b);
+        if (ps3ob) ID3D10Blob_Release(ps3ob);
         if (psskyb) ID3D10Blob_Release(psskyb);
         return 0;
     }
@@ -2153,6 +2165,7 @@ static int win_init_d3d(FletchWinCtx *c, HWND hwnd, uint32_t w, uint32_t h) {
     ok = ok && SUCCEEDED(ID3D11Device_CreateVertexShader(c->dev, ID3D10Blob_GetBufferPointer(vsskyb), ID3D10Blob_GetBufferSize(vsskyb), NULL, &c->vs_sky));
     ok = ok && SUCCEEDED(ID3D11Device_CreatePixelShader(c->dev, ID3D10Blob_GetBufferPointer(psb), ID3D10Blob_GetBufferSize(psb), NULL, &c->ps));
     ok = ok && SUCCEEDED(ID3D11Device_CreatePixelShader(c->dev, ID3D10Blob_GetBufferPointer(ps3b), ID3D10Blob_GetBufferSize(ps3b), NULL, &c->ps3d));
+    ok = ok && SUCCEEDED(ID3D11Device_CreatePixelShader(c->dev, ID3D10Blob_GetBufferPointer(ps3ob), ID3D10Blob_GetBufferSize(ps3ob), NULL, &c->ps3d_opaque));
     ok = ok && SUCCEEDED(ID3D11Device_CreatePixelShader(c->dev, ID3D10Blob_GetBufferPointer(psskyb), ID3D10Blob_GetBufferSize(psskyb), NULL, &c->ps_sky));
     {
         ID3DBlob *psdrb = NULL;
@@ -2188,7 +2201,7 @@ static int win_init_d3d(FletchWinCtx *c, HWND hwnd, uint32_t w, uint32_t h) {
     ok = ok && SUCCEEDED(ID3D11Device_CreateInputLayout(c->dev, ie3s, 6u, ID3D10Blob_GetBufferPointer(vs3sib), ID3D10Blob_GetBufferSize(vs3sib), &c->il3d_skin));
     ID3D10Blob_Release(vs2b); ID3D10Blob_Release(vs3b); ID3D10Blob_Release(vs3ib); ID3D10Blob_Release(vs3sib);
     ID3D10Blob_Release(vsshb); ID3D10Blob_Release(vsshib); ID3D10Blob_Release(vsshsib); ID3D10Blob_Release(vsskyb);
-    ID3D10Blob_Release(psb); ID3D10Blob_Release(ps3b); ID3D10Blob_Release(psskyb);
+    ID3D10Blob_Release(psb); ID3D10Blob_Release(ps3b); ID3D10Blob_Release(ps3ob); ID3D10Blob_Release(psskyb);
     if (!ok) return 0;
 
     D3D11_BUFFER_DESC cbd;
@@ -2796,6 +2809,7 @@ static void win_release_d3d_all(FletchWinCtx *c, int keep_slot_arrays) {
     if (c->cb2d != NULL) { ID3D11Buffer_Release(c->cb2d); c->cb2d = NULL; }
     if (c->ps_depth_res != NULL) { ID3D11PixelShader_Release(c->ps_depth_res); c->ps_depth_res = NULL; }
     if (c->ps_sky != NULL) { ID3D11PixelShader_Release(c->ps_sky); c->ps_sky = NULL; }
+    if (c->ps3d_opaque != NULL) { ID3D11PixelShader_Release(c->ps3d_opaque); c->ps3d_opaque = NULL; }
     if (c->ps3d != NULL) { ID3D11PixelShader_Release(c->ps3d); c->ps3d = NULL; }
     if (c->ps != NULL) { ID3D11PixelShader_Release(c->ps); c->ps = NULL; }
     if (c->il3d_skin != NULL) { ID3D11InputLayout_Release(c->il3d_skin); c->il3d_skin = NULL; }
@@ -4633,7 +4647,7 @@ static int win_submit_common(
             }
             ID3D11Buffer *cbs[3] = { c->cb3d, c->cb_env, c->cb_ext3d };
             ID3D11DeviceContext_VSSetShader(c->ic, use_skin ? c->vs3d_skin_inst : (instanced ? c->vs3d_inst : c->vs3d), NULL, 0u);
-            ID3D11DeviceContext_PSSetShader(c->ic, c->ps3d, NULL, 0u);
+            ID3D11DeviceContext_PSSetShader(c->ic, (bm == 4u && c->ps3d_opaque != NULL) ? c->ps3d_opaque : c->ps3d, NULL, 0u);
             ID3D11DeviceContext_VSSetConstantBuffers(c->ic, 0u, 3u, cbs);
             ID3D11DeviceContext_PSSetConstantBuffers(c->ic, 0u, 3u, cbs);
         }
@@ -7014,6 +7028,8 @@ static int32_t fletch_win_is_safe_app_name(const char *name) {
     return 1;
 }
 
+static size_t win_utf8_trunc_len(const char *s, size_t total_len, size_t max_bytes);
+
 int32_t fletch_win_clipboard_get(uint8_t *out_utf8, size_t cap) {
     if (out_utf8 == NULL || cap == 0u) return 0;
     if (!OpenClipboard(NULL)) return 0;
@@ -7034,10 +7050,7 @@ int32_t fletch_win_clipboard_get(uint8_t *out_utf8, size_t cap) {
                     if (tmp != NULL) {
                         int wrote = WideCharToMultiByte(CP_UTF8, 0u, ws, wlen, tmp, needed, NULL, NULL);
                         if (wrote > 0) {
-                            size_t cp = cap < (size_t)wrote ? cap : (size_t)wrote;
-                            while (cp > 0u && cp < (size_t)wrote && (((unsigned char)tmp[cp]) & 0xC0u) == 0x80u) {
-                                cp -= 1u;
-                            }
+                            size_t cp = win_utf8_trunc_len(tmp, (size_t)wrote, cap);
                             if (cp > 0u) memcpy(out_utf8, tmp, cp);
                             out_n = (cp > (size_t)INT32_MAX) ? INT32_MAX : (int32_t)cp;
                         }
@@ -7359,6 +7372,7 @@ int32_t fletch_win_file_dialog_poll(uint8_t *out_utf8, size_t cap, int32_t *out_
                 g_win_dlg_status = 0;
                 g_win_dlg_len = 0;
                 st = 3;
+                wrote = -1;
             }
         } else {
             g_win_dlg_status = 0;

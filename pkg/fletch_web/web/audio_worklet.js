@@ -49,7 +49,7 @@ class FletchAudioProcessor extends AudioWorkletProcessor {
           return;
         }
         const req = Math.min(l.length | 0, r.length | 0);
-        if (req <= 0) return;
+        if (req <= 0) { this.needPending = false; return; }
         const space = RING_FRAMES - this.queued;
         const count = Math.min(req, space);
         if (count < req) {

@@ -63,8 +63,10 @@ To keep `fletch_physics3d` strictly `caps: []` and Wasm32-clean, multi-threaded 
 
 ```blood
 let step = pw.begin_island_step(1.0f32 / 60.0f32, 8u32)
-for i in 0..step.island_jobs.len() {
-    step.island_jobs[i].solve()
+if !step.early_exit {
+    for i in 0..step.job_count {
+        pw.island_jobs[i].solve()
+    }
 }
 let stats = pw.finish_island_step(step)
 ```
