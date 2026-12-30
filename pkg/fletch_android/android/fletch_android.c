@@ -528,8 +528,14 @@ uint64_t fletch_android_audio_create(uint32_t sample_rate, int32_t headless_null
     if (ac == NULL) {
         return 0u;
     }
+    atomic_init(&ac->pull_started, 0);
     atomic_init(&ac->stop_req, 0);
     atomic_init(&ac->audio_live, 0);
+    atomic_init(&ac->had_live, 0);
+#if FLETCH_HAVE_AAUDIO
+    atomic_init(&ac->need_reopen, 0);
+    atomic_init(&ac->active_stream, (uintptr_t)0u);
+#endif
     ac->sample_rate = sr;
     ac->headless = headless_null;
     uint32_t usable_cap = headless_null ? sr : 4096u;
@@ -542,8 +548,6 @@ uint64_t fletch_android_audio_create(uint32_t sample_rate, int32_t headless_null
 
     if (!headless_null) {
 #if FLETCH_HAVE_AAUDIO
-        atomic_init(&ac->need_reopen, 0);
-        atomic_init(&ac->active_stream, (uintptr_t)0u);
         if (!atomic_load_explicit(&ac->audio_live, memory_order_acquire)) {
             if (fletch_android_aaudio_open(ac, 0)) {
                 if (pthread_create(&ac->recover_worker, NULL, fletch_android_aaudio_recover_worker, ac) == 0) {
@@ -700,6 +704,7 @@ void fletch_android_unbind_window(uint64_t handle) {
 #endif
     vkDestroySurfaceKHR(win->vk_instance, win->vk_surface, NULL);
     win->vk_surface = VK_NULL_HANDLE;
+    win->backend = FLETCH_BACKEND_HEADLESS;
 #if FLETCH_HAVE_VK_RENDER
     win->vk_sc_dirty = 1;
 #endif

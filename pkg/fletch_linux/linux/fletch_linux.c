@@ -999,7 +999,7 @@ static void wl_touch_down(
 ) {
     (void)touch; (void)serial; (void)time_ms; (void)surface;
     FletchLinuxWindow *win = (FletchLinuxWindow *)data;
-    if (win == NULL || win->cursor_locked) return;
+    if (win == NULL) return;
     linux_push_event(win, FLETCH_EV_TOUCH_DOWN, (uint32_t)id, (float)wl_fixed_to_double(x), (float)wl_fixed_to_double(y));
 }
 
@@ -1012,7 +1012,7 @@ static void wl_touch_up(
 ) {
     (void)touch; (void)serial; (void)time_ms;
     FletchLinuxWindow *win = (FletchLinuxWindow *)data;
-    if (win == NULL || win->cursor_locked) return;
+    if (win == NULL) return;
     linux_push_event(win, FLETCH_EV_TOUCH_UP, (uint32_t)id, 0.0f, 0.0f);
 }
 
@@ -1026,7 +1026,7 @@ static void wl_touch_motion(
 ) {
     (void)touch; (void)time_ms;
     FletchLinuxWindow *win = (FletchLinuxWindow *)data;
-    if (win == NULL || win->cursor_locked) return;
+    if (win == NULL) return;
     linux_push_event(win, FLETCH_EV_TOUCH_MOVE, (uint32_t)id, (float)wl_fixed_to_double(x), (float)wl_fixed_to_double(y));
 }
 
@@ -1037,7 +1037,7 @@ static void wl_touch_frame(void *data, struct wl_touch *touch) {
 static void wl_touch_cancel(void *data, struct wl_touch *touch) {
     (void)touch;
     FletchLinuxWindow *win = (FletchLinuxWindow *)data;
-    if (win == NULL || win->cursor_locked) return;
+    if (win == NULL) return;
     linux_push_event(win, FLETCH_EV_TOUCH_CANCEL, 0u, 0.0f, 0.0f);
 }
 
@@ -1098,7 +1098,7 @@ static void xdg_toplevel_configure_cb(
 static void xdg_toplevel_close_cb(void *data, struct xdg_toplevel *tl) {
     (void)tl;
     FletchLinuxWindow *win = (FletchLinuxWindow *)data;
-    if (win == NULL || win->cursor_locked) return;
+    if (win == NULL) return;
     linux_push_event(win, FLETCH_EV_CLOSE, 0u, 0.0f, 0.0f);
 }
 
@@ -2805,6 +2805,7 @@ uint64_t fletch_linux_audio_create(uint32_t sample_rate, int32_t headless_null) 
     if (ac == NULL) {
         return 0u;
     }
+    atomic_init(&ac->pull_started, 0);
     atomic_init(&ac->stop_req, 0);
     atomic_init(&ac->audio_live, 0);
     atomic_init(&ac->pa_latency_frames, 0u);
@@ -3193,7 +3194,7 @@ uint32_t fletch_linux_poll_gamepads(uint64_t handle, FletchLinuxGamepad *out_pad
                 }
                 errno = 0;
             }
-            if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+            if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
 #if FLETCH_HAVE_FF_RUMBLE
                 if (win->js_ev_fds[i] >= 0) {
                     if (win->js_ff_id[i] >= 0) {
@@ -3393,7 +3394,7 @@ int32_t fletch_linux_clipboard_get(uint8_t *out_utf8, size_t cap) {
         if (fletch_linux_run_capture(sargv, out_utf8, cap, &n)) return n;
     }
     (void)pthread_mutex_lock(&g_fletch_clip_mu);
-    size_t cp = g_fletch_clip_len < cap ? g_fletch_clip_len : cap;
+    size_t cp = linux_utf8_trunc_len((const char *)g_fletch_clip_buf, g_fletch_clip_len, cap);
     if (cp > 0u) memcpy(out_utf8, g_fletch_clip_buf, cp);
     (void)pthread_mutex_unlock(&g_fletch_clip_mu);
     return (int32_t)cp;
@@ -4554,7 +4555,7 @@ int32_t fletch_linux_poll_dropped_file(uint64_t handle, uint8_t *out_utf8, size_
     if (win->drop_count == 0u) return 0;
     const char *p = win->drop_paths[win->drop_head];
     size_t len = strnlen(p, 1023u);
-    size_t cp = len < cap ? len : cap;
+    size_t cp = linux_utf8_trunc_len(p, len, cap);
     if (cp > 0u) memcpy(out_utf8, p, cp);
     win->drop_head = (win->drop_head + 1u) % 32u;
     win->drop_count -= 1u;

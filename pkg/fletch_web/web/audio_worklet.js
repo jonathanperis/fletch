@@ -44,7 +44,7 @@ class FletchAudioProcessor extends AudioWorkletProcessor {
       if (msg.type === "push" && !this.stopped && this.left && this.right) {
         const l = msg.left;
         const r = msg.right;
-        if (!ArrayBuffer.isView(l) || !ArrayBuffer.isView(r) || typeof l.length !== "number" || typeof r.length !== "number") {
+        if (!(l instanceof Float32Array) || !(r instanceof Float32Array)) {
           return;
         }
         const req = Math.min(l.length | 0, r.length | 0);
