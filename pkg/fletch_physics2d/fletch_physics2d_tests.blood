@@ -3261,6 +3261,68 @@ test "B18P2 physics2d: woken sleeping bullet sweep, spinning bullet angular CCD,
     assert PhysicsSnapshot2D.from_bytes(bad_slp.to_bytes()) is .None
 }
 
+test "B18P3 physics2d" {
+    let dt = 1.0f32 / 60.0f32
+
+    // P1-1a: Rotating bar wakes sleeping dynamic circle via angular velocity term in speculative contact.
+    let pw_rot = PhysicsWorld2D.new(math.Vec2.ZERO)
+    let bar_def = Body2DDef.box_dyn(math.Vec2.ZERO, 1.5f32, 0.1f32, 10.0f32)
+    bar_def.ang_vel = 5.0f32
+    let _bar = pw_rot.add_body(bar_def)
+    let ball = pw_rot.add_body(Body2DDef.circle(math.Vec2.new(1.2f32, 0.365f32), 0.25f32, 1.0f32))
+    assert pw_rot.sleep_body(ball)
+    let _ = pw_rot.step(dt)
+    let .Some(ball_r) = pw_rot.get_body(ball) else { assert false; return }
+    assert !ball_r.is_sleeping
+
+    // P1-1b: C -> A -> sleeping B chain wakes B when solver produces jn > 0 on speculative (A, B).
+    let pw_ch = PhysicsWorld2D.new(math.Vec2.ZERO)
+    let b_b = pw_ch.add_body(Body2DDef.box_dyn(math.Vec2.new(2.0f32, 0.0f32), 0.5f32, 0.5f32, 1.0f32))
+    let b_a = pw_ch.add_body(Body2DDef.box_dyn(math.Vec2.new(0.985f32, 0.0f32), 0.5f32, 0.5f32, 1.0f32))
+    let c_def = Body2DDef.box_dyn(math.Vec2.new(-0.015f32, 0.0f32), 0.5f32, 0.5f32, 1.0f32)
+    c_def.vel = math.Vec2.new(15.0f32, 0.0f32)
+    let _b_c = pw_ch.add_body(c_def)
+    assert pw_ch.sleep_body(b_b)
+    let _ = pw_ch.step(dt)
+    let .Some(ba_r) = pw_ch.get_body(b_a) else { assert false; return }
+    let .Some(bb_r) = pw_ch.get_body(b_b) else { assert false; return }
+    assert !ba_r.is_sleeping && !bb_r.is_sleeping
+    assert bb_r.vel.x > 0.5f32
+
+    // P1-2a: 600 cycles of spawn_from_body2d (Compound containing ConvexPoly) + despawn reclaim owned shapes cleanly.
+    let pw_l = PhysicsWorld2D.new(math.Vec2.ZERO)
+    let .Some(tri) = ConvexPoly2D.regular(4u32, 0.3f32, 0.0f32) else { assert false; return }
+    let poly_id = pw_l.register_poly(move tri)
+    let comp = CompoundShape2D.new()
+    comp.add_box(math.Vec2.new(-0.3f32, 0.0f32), 0.0f32, 0.2f32, 0.2f32, 1.0f32)
+    comp.parts.push(CompoundPart2D {
+        shape: .ConvexPoly { poly: poly_id },
+        local_pos: math.Vec2.new(0.3f32, 0.0f32),
+        local_rot: 0.0f32,
+        density: 1.0f32,
+    })
+    let comp_id = pw_l.register_compound(move comp)
+    let b_poly = pw_l.add_body(Body2DDef.poly_dyn(math.Vec2.ZERO, poly_id, 1.0f32))
+    let b_comp = pw_l.add_body(Body2DDef.compound_dyn(math.Vec2.new(2.0f32, 0.0f32), comp_id, 1.0f32))
+    let cw_l = CollisionWorld2D.new(64u64)
+    for _cyc in 0..600u64 {
+        let cp = cw_l.spawn_from_body2d(pw_l, b_poly, fletch_core.CollisionFilter.world_solid(), fletch_core.SurfacePropId.DEFAULT)
+        let cc = cw_l.spawn_from_body2d(pw_l, b_comp, fletch_core.CollisionFilter.world_solid(), fletch_core.SurfacePropId.DEFAULT)
+        assert !cp.is_none() && !cc.is_none()
+        assert cw_l.despawn(cp) && cw_l.despawn(cc)
+    }
+
+    // P1-2b: 60 cycles x 10 owned mirrors (600 total) + clear() reclaim both polys and compounds.
+    for _cyc in 0..60u64 {
+        for _k in 0..10u64 {
+            let cc = cw_l.spawn_from_body2d(pw_l, b_comp, fletch_core.CollisionFilter.world_solid(), fletch_core.SurfacePropId.DEFAULT)
+            assert !cc.is_none()
+        }
+        cw_l.clear()
+        assert cw_l.collider_count() == 0u64
+    }
+}
+
 
 
 
