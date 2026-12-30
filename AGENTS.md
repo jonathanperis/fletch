@@ -1,6 +1,6 @@
 # Fletch (Blood)
 
-Native 2D/3D game and graphics engine written in **Blood `0.0.22`** *(earlier Bend 2 archive preserved at git tag `archive/bend2`)*.
+Native 2D/3D game and graphics engine written in **Blood `0.0.22`**.
 
 ## Toolchain & References
 
