@@ -30,14 +30,19 @@ def decode_png_rgba(path: Path) -> tuple[int, int, bytes]:
         raise ValueError(f"{path}: invalid PNG signature")
     pos = 8
     width = height = bit_depth = color_type = interlace = 0
+    seen_iend = False
     idat = bytearray()
     while pos + 8 <= len(data):
         length, ctype = struct.unpack(">I4s", data[pos : pos + 8])
         pos += 8
         chunk = data[pos : pos + length]
-        if len(chunk) != length:
+        if len(chunk) != length or pos + length + 4 > len(data):
             raise ValueError(f"{path}: truncated chunk {ctype!r}")
-        pos += length + 4  # skip CRC
+        crc_expected = struct.unpack(">I", data[pos + length : pos + length + 4])[0]
+        crc_actual = zlib.crc32(ctype + chunk) & 0xFFFFFFFF
+        if crc_actual != crc_expected:
+            raise ValueError(f"{path}: CRC mismatch in chunk {ctype!r} ({crc_actual:#x} != {crc_expected:#x})")
+        pos += length + 4
         if ctype == b"IHDR":
             if length != 13:
                 raise ValueError(f"{path}: bad IHDR length {length}")
@@ -49,7 +54,10 @@ def decode_png_rgba(path: Path) -> tuple[int, int, bytes]:
         elif ctype == b"IDAT":
             idat.extend(chunk)
         elif ctype == b"IEND":
+            seen_iend = True
             break
+    if not seen_iend:
+        raise ValueError(f"{path}: missing IEND chunk")
     if width <= 0 or height <= 0:
         raise ValueError(f"{path}: missing or empty IHDR")
     bpp = 3 if color_type == 2 else 4
@@ -98,25 +106,27 @@ def decode_png_rgba(path: Path) -> tuple[int, int, bytes]:
                 out[base + x * 4 + 2] = cur[x * 3 + 2]
                 out[base + x * 4 + 3] = 255
         prev, cur = cur, prev
-    return width, height, bytes(out)
+    return width, height, bpp, bytes(out)
 
 
 def main(argv: list[str]) -> int:
     if len(argv) < 3:
-        print("usage: check_png_parity.py <gpu.png> <sw.png> [within=3] [max_mismatch=512]", file=sys.stderr)
+        print("usage: check_png_parity.py <gpu.png> <sw.png> [within=3] [max_mismatch=auto]", file=sys.stderr)
         return 2
     gpu_path = Path(argv[1])
     sw_path = Path(argv[2])
     within = int(argv[3]) if len(argv) >= 4 else 3
-    max_mismatch = int(argv[4]) if len(argv) >= 5 else 512
 
-    gw, gh, gpx = decode_png_rgba(gpu_path)
-    sw, sh, spx = decode_png_rgba(sw_path)
+    gw, gh, gbpp, gpx = decode_png_rgba(gpu_path)
+    sw, sh, sbpp, spx = decode_png_rgba(sw_path)
     if (gw, gh) != (sw, sh):
         print(f"error: dimension mismatch {gw}x{gh} vs {sw}x{sh}", file=sys.stderr)
         return 1
 
     total = gw * gh
+    default_max = min(512, max(1, total // 100))
+    max_mismatch = int(argv[4]) if len(argv) >= 5 else default_max
+    eff_bpp = max(gbpp, sbpp)
     mismatched = 0
     diff_sum = 0
     min_luma = 255
@@ -135,7 +145,7 @@ def main(argv: list[str]) -> int:
         if luma > max_luma:
             max_luma = luma
 
-    mae = diff_sum / (total * 4.0)
+    mae = diff_sum / (total * float(eff_bpp))
     span = max_luma - min_luma
     if span < 16:
         print(f"error: {gpu_path} appears nearly flat (luma_span={span})", file=sys.stderr)

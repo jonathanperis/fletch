@@ -5,7 +5,14 @@ $dst = "$HOME\.blood\toolchains\v$version"
 $binDir = Join-Path $dst "bin"
 $bloodExe = Join-Path $binDir "blood.exe"
 
-if (-not (Test-Path $bloodExe)) {
+$needInstall = -not (Test-Path $bloodExe)
+if (-not $needInstall) {
+  $installedVer = (& $bloodExe --version 2>&1 | Out-String)
+  if ($installedVer -notmatch [regex]::Escape($version)) {
+    $needInstall = $true
+  }
+}
+if ($needInstall) {
   $url = "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-windows-x86_64.zip"
   $expected = "52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff"
   $zip = "$env:TEMP\blood.zip"
@@ -20,6 +27,7 @@ if (-not (Test-Path $bloodExe)) {
   }
   $actual = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLower()
   if ($actual -ne $expected) {
+    Remove-Item -Force -ErrorAction SilentlyContinue $zip
     throw "SHA256 mismatch: expected $expected, got $actual"
   }
   New-Item -ItemType Directory -Force -Path $dst | Out-Null
@@ -27,11 +35,20 @@ if (-not (Test-Path $bloodExe)) {
   Remove-Item -Force $zip
 }
 
-if (-not (Test-Path $bloodExe)) {
+$needInstall = -not (Test-Path $bloodExe)
+if (-not $needInstall) {
+  $installedVer = (& $bloodExe --version 2>&1 | Out-String)
+  if ($installedVer -notmatch [regex]::Escape($version)) {
+    $needInstall = $true
+  }
+}
+if ($needInstall) {
   throw "bin\blood.exe not found in archive"
 }
 
 if ($env:GITHUB_PATH) {
   Add-Content -Path $env:GITHUB_PATH -Value $binDir
+} elseif ($env:PATH -notlike "*$binDir*") {
+  $env:PATH = "$binDir;$env:PATH"
 }
 & $bloodExe --version

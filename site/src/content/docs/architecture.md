@@ -102,8 +102,8 @@ Platform packages stay thin by sharing three canonical native/host cores instead
 
 | Backend Family | Shared Core | Target Packages | Graphics & Audio Stack |
 |---|---|---|---|
-| **Apple Metal** | `c_shared/fletch_metal_core.inc` + `fletch_metal_core` | `fletch_mac` (Tier 1), `fletch_ios` (Tier 2) | Metal 3 / MSL, CoreAudio / AudioToolbox, SPSC ring |
-| **Vulkan** | `c_shared/fletch_vk_core.inc` + `fletch_vk` | `fletch_linux` (Tier 1), `fletch_android` (Tier 2) | Vulkan 1.2/1.3, PulseAudio/ALSA or AAudio, SPSC ring |
+| **Apple Metal** | `c_shared/fletch_metal_core.inc` + `fletch_metal_core` | `fletch_mac` (Tier 1), `fletch_ios` (Tier 2) | Metal (MSL 3.x via `pkg/shader`), CoreAudio / AudioToolbox, SPSC ring |
+| **Vulkan** | `c_shared/fletch_vk_core.inc` + `fletch_vk` | `fletch_linux` (Tier 1), `fletch_android` (Tier 2) | Vulkan 1.0 (Linux) / 1.0–1.1 (Android) + `shaderc`, PulseAudio/ALSA or AAudio, SPSC ring |
 | **Windows Direct3D** | `pkg/fletch_win/win/fletch_win.c` | `fletch_win` (Tier 1) | Direct3D 11 / HLSL, WASAPI, XInput, SPSC ring |
 | **Web (Wasm32)** | `pkg/fletch_web/web/{bridge,wgsl,webgl2}.mjs` | `fletch_web` (Tier 1) | WebGPU (`wgsl.mjs`), WebGL2 (`webgl2.mjs`), Canvas2D, `AudioWorklet` |
 
@@ -126,3 +126,9 @@ All six hardware backends consume identical `@repr(C)` layouts checked at compil
 | `Ext3DUniforms` | 960 B | Extended PBR (clearcoat, SSS, Charlie sheen), fog, 2-cascade CSM/PCSS, 12 extra lights |
 
 See [Backends & Web Deployment](/fletch/docs/backends/) for target support tiers and Wasm32 layout details.
+
+## Structural Constraints & Ceilings
+
+- **Physics scope freeze & pure-Blood trade-off:** Fletch retains its pure-Blood (`caps: []`, zero-import Wasm32) split-world `CollisionWorld`/`PhysicsWorld` stack rather than wrapping Box2D or Jolt in C++. Active rigid-body pile throughput trails mature C/C++ solvers, so new physics shapes, joints, and soft-body features remain frozen in favor of modular splits, reproducible benchmarking, and solver polish.
+- **Blood `0.0.22` pre-alpha toolchain & mobile manifests:** The pinned `toolchain: "0.0.22"` carries no pre-`1.0` backwards-compatibility guarantee and currently lacks standalone `ios:`/`android:` FFI manifest targets; `fletch_ios` and `fletch_android` remain host-embedded bridges compiled and link-checked with strict C23/Obj-C++ shims (see [Backends & Web Deployment](/fletch/docs/backends/) and [Verification](/fletch/docs/verification/)).
+- **Single-maintainer scope discipline:** Maintenance rests primarily on one author, so FFI shims stay minimal, shared through `c_shared/`, and guarded by automated CI (`--asan`, `--prove`, pixel parity, and API-doc drift checks).
