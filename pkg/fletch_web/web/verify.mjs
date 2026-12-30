@@ -1349,12 +1349,13 @@ if (lanternPath) {
     // Verify webgl2.mjs HDR RT fallback compares wantHdr instead of resolved hdr.
     const gl2Src = fs.readFileSync(new URL("./webgl2.mjs", import.meta.url), "utf8");
     assert.ok(gl2Src.includes("cached.wantHdr !== wantHdr") && gl2Src.includes("hdr: actualHdr, wantHdr"), "webgl2.mjs must cache wantHdr to prevent HDR fallback FBO thrashing");
-    assert.ok(gl2Src.includes("screenGrabGlMap") && gl2Src.includes("clamp(u_data[24].z, 0.0, 1.0)") && gl2Src.includes("u_ext[59].xyz * (1.0 - metal)"), "webgl2.mjs must include per-RT screenGrab map, AO clamp, and dielectric sheen");
+    assert.ok(gl2Src.includes("screenGrabGlMap") && gl2Src.includes("dropSg(rt.rtSlot)") && gl2Src.includes("dropSg(rtSlot)") && gl2Src.includes("screenGrabGlMap.delete(0)"), "webgl2.mjs must evict screenGrabGlMap on RT recreate, RT eviction, and resize");
+    assert.ok(gl2Src.includes("clamp(u_data[24].z, 0.0, 1.0)") && gl2Src.includes("u_ext[59].xyz * (1.0 - metal)") && gl2Src.includes("applyFog3d(litPbr, v_wpos, u_data[4].xyz, hdrMaxP, linCol)"), "webgl2.mjs must clamp AO, attenuate metal sheen, and pass linCol to applyFog3d");
     assert.ok(gl2Src.includes("sampleClamped(v_uv + perp)") && gl2Src.includes("if (entry.tbuf) { gl.deleteBuffer(entry.tbuf)"), "webgl2.mjs must use 2-tap FXAA and invalidate tbuf/sbuf on in-place syncMeshes");
     const wgslSrc = fs.readFileSync(new URL("./wgsl.mjs", import.meta.url), "utf8");
-    assert.ok(wgslSrc.includes("clamp(u3.l3_cone.z, 0.0, 1.0)") && wgslSrc.includes("ext.sheen_color_rough.xyz * (1.0 - metal)") && wgslSrc.includes("sample_clamped(in.uv + perp)"), "wgsl.mjs must clamp AO, attenuate metal sheen, and use 2-tap FXAA");
+    assert.ok(wgslSrc.includes("clamp(u3.l3_cone.z, 0.0, 1.0)") && wgslSrc.includes("ext.sheen_color_rough.xyz * (1.0 - metal)") && wgslSrc.includes("apply_fog_3d(lit_pbr, in.wpos, u3.camera_pos.xyz, hdr_max_p, lin_col)") && wgslSrc.includes("sample_clamped(in.uv + perp)"), "wgsl.mjs must clamp AO, attenuate metal sheen, pass lin_col to apply_fog_3d, and use 2-tap FXAA");
     assert.ok(bridgeBytes <= 145000, `bridge.mjs must stay <= 145000 B raw, got ${bridgeBytes}`);
-    assert.ok(bridgeSrc.includes("c2dBgCache.clear()") && bridgeSrc.includes("if (entry.tbuf) { entry.tbuf.destroy()"), "bridge.mjs must clear c2dBgCache on resize and invalidate tbuf/sbuf on in-place syncMeshes");
+    assert.ok(bridgeSrc.includes("c2dBgCache.clear()") && bridgeSrc.includes("c3dDynPipeCache.clear()") && bridgeSrc.includes("dropRtAux(rt.rtSlot)") && bridgeSrc.includes("if (entry.tbuf) { entry.tbuf.destroy()"), "bridge.mjs must clear c2dBgCache/c3dDynPipeCache, drop RT aux caches on recreate, and invalidate tbuf/sbuf on in-place syncMeshes");
     assert.ok(bridgeSrc.includes("mipLevelCount: validMips"), "bridge.mjs must pass validMips to createTexture");
     assert.ok(bridgeSrc.includes("rebindCanvas(ev.canvas)"), "bridge.mjs mountWeb must rebind input listeners on fallback canvas replacement");
   } finally {
