@@ -1871,7 +1871,9 @@ int32_t fletch_mac_set_gamepad_vibration(uint64_t handle, uint32_t pad, float le
                     played = 1;
                 }
             }
-            if (played == 0 && ctx->hapticEnginesL[pad] == nil && ctx->hapticEnginesR[pad] == nil) {
+            if (played == 0) {
+                fletch_mac_clear_haptic_slot(ctx, (int)pad);
+                ctx->hapticControllers[pad] = target;
                 CHHapticEngine *defEng = [target.haptics createEngineWithLocality:GCHapticsLocalityDefault];
                 if (defEng != nil) {
                     defEng.resetHandler = ^{};
@@ -2135,13 +2137,16 @@ int32_t fletch_mac_file_dialog_begin(
                     [lock lock];
                     if (resp == NSModalResponseOK && panel.URL != nil) {
                         const char *p = panel.URL.fileSystemRepresentation;
-                        size_t n = (p != NULL) ? strnlen(p, sizeof(g_fletch_mac_dlg_path) - 1u) : 0u;
-                        if (n > 0u) {
+                        size_t n = (p != NULL) ? strlen(p) : 0u;
+                        if (n > 0u && n < sizeof(g_fletch_mac_dlg_path)) {
                             memcpy(g_fletch_mac_dlg_path, p, n);
                             g_fletch_mac_dlg_path[n] = '\0';
                             g_fletch_mac_dlg_len = n;
                             g_fletch_mac_dlg_status = 2;
                         } else {
+                            if (n >= sizeof(g_fletch_mac_dlg_path)) {
+                                NSLog(@"fletch_mac: selected file path length %zu exceeds buffer limit %zu", n, sizeof(g_fletch_mac_dlg_path) - 1u);
+                            }
                             g_fletch_mac_dlg_status = 3;
                         }
                     } else {
