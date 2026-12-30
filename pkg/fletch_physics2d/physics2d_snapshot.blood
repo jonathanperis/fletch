@@ -191,6 +191,7 @@ pub struct PhysicsSnapshot2D {
     bullet_count: u32
     awake_dyn_count: u64
     moving_kin_count: u64
+    events_dirty: bool
     bodies: Vec<Body2D>
     forces: Vec<math.Vec2>
     torques: Vec<f32>
@@ -221,7 +222,7 @@ pub fn PhysicsSnapshot2D.empty() -> PhysicsSnapshot2D {
         length_units_per_meter: 0.0f32, speculative_distance: 0.02f32,
         enable_sleeping: true, sleep_time_threshold: 0.5f32, hit_event_threshold: 1.0f32,
         live_count: 0u64, joint_live_count: 0u64, no_collide_joints: 0u32,
-        bullet_count: 0u32, awake_dyn_count: 0u64, moving_kin_count: 0u64,
+        bullet_count: 0u32, awake_dyn_count: 0u64, moving_kin_count: 0u64, events_dirty: false,
         bodies: [], forces: [], torques: [], free_list: [],
         joints: [], joint_states: [], joint_free: [], prev_contact_pairs: [],
         mc_stamp: 1u32, mc_indices: [], mc_keys: [], mc_gen_a: [], mc_gen_b: [],
@@ -240,7 +241,7 @@ pub fn PhysicsSnapshot2D.with_capacity(max_bodies: u64, max_joints: u64, max_con
         length_units_per_meter: 0.0f32, speculative_distance: 0.02f32,
         enable_sleeping: true, sleep_time_threshold: 0.5f32, hit_event_threshold: 1.0f32,
         live_count: 0u64, joint_live_count: 0u64, no_collide_joints: 0u32,
-        bullet_count: 0u32, awake_dyn_count: 0u64, moving_kin_count: 0u64,
+        bullet_count: 0u32, awake_dyn_count: 0u64, moving_kin_count: 0u64, events_dirty: false,
         bodies: Vec.with_capacity(mb), forces: Vec.with_capacity(mb),
         torques: Vec.with_capacity(mb), free_list: Vec.with_capacity(mb),
         joints: Vec.with_capacity(mj), joint_states: Vec.with_capacity(mj),
@@ -272,6 +273,7 @@ pub fn PhysicsSnapshot2D.capture_into(mut snap: PhysicsSnapshot2D, w: view Physi
     snap.bullet_count = w.bullet_count
     snap.awake_dyn_count = w.awake_dyn_count
     snap.moving_kin_count = w.moving_kin_count
+    snap.events_dirty = w.events_dirty
 
     snap.bodies.clear()
     for i in 0..w.bodies.len() { snap.bodies.push(Body2D.duplicate(w.bodies[i])) }
@@ -330,6 +332,7 @@ pub fn PhysicsSnapshot2D.restore(snap: view PhysicsSnapshot2D, mut w: PhysicsWor
     for i in 0..nb {
         let b: view Body2D = snap.bodies[i]
         if b.alive {
+            if b.kind != .Dynamic && b.is_sleeping { return false }
             match b.shape {
                 .ConvexPoly { poly } => { if pw2d_get_poly_slot(w, poly) is .None { return false } }
                 .Compound { compound } => { if pw2d_get_compound_slot(w, compound) is .None { return false } }
@@ -364,7 +367,7 @@ pub fn PhysicsSnapshot2D.restore(snap: view PhysicsSnapshot2D, mut w: PhysicsWor
     w.enable_sleeping = snap.enable_sleeping
     w.sleep_time_threshold = snap.sleep_time_threshold
     w.hit_event_threshold = snap.hit_event_threshold
-    w.events_dirty = false
+    w.events_dirty = snap.events_dirty
 
     w.bodies.clear()
     for i in 0..nb { w.bodies.push(Body2D.duplicate(snap.bodies[i])) }
@@ -540,6 +543,7 @@ priv fn fps2_hash_core(
     bullet_count: u32,
     awake_dyn_count: u64,
     moving_kin_count: u64,
+    events_dirty: bool,
     bodies: [Body2D],
     forces: [math.Vec2],
     torques: [f32],
@@ -566,6 +570,7 @@ priv fn fps2_hash_core(
     h = fps2_fnv_u32(h, bullet_count)
     h = fps2_fnv_u64(h, awake_dyn_count)
     h = fps2_fnv_u64(h, moving_kin_count)
+    h = fps2_fnv_u8(h, if events_dirty { 1u8 } else { 0u8 })
     h = fps2_fnv_u32(h, mc_stamp)
     h = fps2_fnv_u64(h, bodies.len())
     for i in 0..bodies.len() {
@@ -651,7 +656,7 @@ pub fn PhysicsWorld2D.state_hash(w: view PhysicsWorld2D) -> u64 {
         w.length_units_per_meter, w.speculative_distance, w.enable_sleeping,
         w.sleep_time_threshold, w.hit_event_threshold,
         w.live_count, w.joint_live_count, w.no_collide_joints, w.bullet_count,
-        w.awake_dyn_count, w.moving_kin_count,
+        w.awake_dyn_count, w.moving_kin_count, w.events_dirty,
         w.bodies, w.forces, w.torques, w.free_list,
         w.joints, w.joint_states, w.joint_free, w.prev_contact_pairs,
         w.manifold_cache.cur_stamp,
@@ -682,7 +687,7 @@ pub fn PhysicsSnapshot2D.checksum(snap: view PhysicsSnapshot2D) -> u64 {
         snap.length_units_per_meter, snap.speculative_distance, snap.enable_sleeping,
         snap.sleep_time_threshold, snap.hit_event_threshold,
         snap.live_count, snap.joint_live_count, snap.no_collide_joints, snap.bullet_count,
-        snap.awake_dyn_count, snap.moving_kin_count,
+        snap.awake_dyn_count, snap.moving_kin_count, snap.events_dirty,
         snap.bodies, snap.forces, snap.torques, snap.free_list,
         snap.joints, snap.joint_states, snap.joint_free, snap.prev_contact_pairs,
         snap.mc_stamp,
@@ -747,6 +752,7 @@ pub fn PhysicsSnapshot2D.to_bytes(snap: view PhysicsSnapshot2D) -> Vec<u8> {
     fps2_push_u32(mut out, snap.bullet_count)
     fps2_push_u64(mut out, snap.awake_dyn_count)
     fps2_push_u64(mut out, snap.moving_kin_count)
+    out.push(if snap.events_dirty { 1u8 } else { 0u8 })
 
     fps2_push_u32(mut out, snap.bodies.len().to_u32())
     for i in 0..snap.bodies.len() {
@@ -881,6 +887,7 @@ pub fn PhysicsSnapshot2D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot2D> {
     let .Some(bc) = fps2_read_u32(bytes, mut cur) else { return .None }
     let .Some(adc) = fps2_read_u64(bytes, mut cur) else { return .None }
     let .Some(mkc) = fps2_read_u64(bytes, mut cur) else { return .None }
+    let .Some(evd) = fps2_read_bool(bytes, mut cur) else { return .None }
     if lc > MAX_PHYSICS2D_BODIES || jlc > MAX_PHYSICS2D_JOINTS || adc > MAX_PHYSICS2D_BODIES || mkc > MAX_PHYSICS2D_BODIES {
         return .None
     }
@@ -892,7 +899,7 @@ pub fn PhysicsSnapshot2D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot2D> {
     snap.length_units_per_meter = lupm; snap.speculative_distance = sd
     snap.enable_sleeping = es; snap.sleep_time_threshold = stt; snap.hit_event_threshold = het
     snap.live_count = lc; snap.joint_live_count = jlc; snap.no_collide_joints = ncj
-    snap.bullet_count = bc; snap.awake_dyn_count = adc; snap.moving_kin_count = mkc
+    snap.bullet_count = bc; snap.awake_dyn_count = adc; snap.moving_kin_count = mkc; snap.events_dirty = evd
 
     let .Some(nb) = fps2_read_u32(bytes, mut cur) else { return .None }
     if nb.to_u64() > MAX_PHYSICS2D_BODIES || nb.to_u64() > (bytes.len() - cur.pos) / 96u64 { return .None }
@@ -940,7 +947,7 @@ pub fn PhysicsSnapshot2D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot2D> {
             }
             if !shape_ok { return .None }
             if im < 0.0f32 || ii < 0.0f32 || rest < 0.0f32 || fric < 0.0f32 || ld < 0.0f32 || ad < 0.0f32 || st < 0.0f32 { return .None }
-            if kind != .Dynamic && (im != 0.0f32 || ii != 0.0f32) { return .None }
+            if kind != .Dynamic && (im != 0.0f32 || ii != 0.0f32 || slp) { return .None }
             if fr && ii != 0.0f32 { return .None }
             let exp_c = std.f64.cos(angle.to_f64()).to_f32()
             let exp_s = std.f64.sin(angle.to_f64()).to_f32()
