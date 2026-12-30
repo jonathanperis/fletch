@@ -5084,6 +5084,70 @@ test "fletch_physics3d: TGS serial and parallel honor partial linear locks, warm
     assert wa1.length() > 1e-3f32
 }
 
+test "fletch_physics3d: Distance and Spring joints honor linear axis locks in k_lin and position split" {
+    // 1. Fully locked body attached to displaced world anchor produces zero phantom reaction force and never breaks.
+    let pw = PhysicsWorld3D.new(math.Vec3.ZERO, 16u64, 64u64)
+    pw.set_tgs_solver_enabled(true)
+    let d_lock = Body3DDef.box_dyn(math.Vec3.new(2.0f32, 0.0f32, 0.0f32), math.Vec3.new(0.5f32, 0.5f32, 0.5f32), 1.0f32)
+    let b_lock = pw.spawn(d_lock)
+    assert pw.set_body_dof_locks(b_lock, 7u8, 7u8)
+    let jd = pw.add_joint(Joint3DDef {
+        kind: .Distance, body_a: Body3DId.NONE, body_b: b_lock,
+        local_anchor_a: math.Vec3.ZERO, local_anchor_b: math.Vec3.ZERO,
+        rest_length: 1.0f32, min_length: -1.0f32, break_force: 1.0f32,
+    })
+    let js = pw.add_joint(Joint3DDef {
+        kind: .Spring, body_a: Body3DId.NONE, body_b: b_lock,
+        local_anchor_a: math.Vec3.ZERO, local_anchor_b: math.Vec3.ZERO,
+        rest_length: 1.0f32, stiffness: 500.0f32, damping: 10.0f32, break_force: 1.0f32,
+    })
+    for _i in 0..5u32 { let _ = pw.step(1.0f32 / 60.0f32, 8u32) }
+    assert pw.is_joint_valid(jd) && pw.is_joint_valid(js)
+    assert pw.joint_reaction_force(jd) == 0.0f32
+    assert pw.joint_reaction_force(js) == 0.0f32
+
+    // 2. Partial Z-lock (4u8) on diagonal Distance joint with 1 iteration cancels full free-X velocity in one step.
+    let pw_p = PhysicsWorld3D.new(math.Vec3.ZERO, 16u64, 64u64)
+    pw_p.set_tgs_solver_enabled(true)
+    let dp = Body3DDef.box_dyn(math.Vec3.new(2.0f32, 0.0f32, 2.0f32), math.Vec3.new(0.5f32, 0.5f32, 0.5f32), 1.0f32)
+    dp.vel = math.Vec3.new(10.0f32, 0.0f32, 0.0f32)
+    let bp = pw_p.spawn(dp)
+    assert pw_p.set_body_dof_locks(bp, 4u8, 7u8)
+    let _jp = pw_p.add_joint(Joint3DDef {
+        kind: .Distance, body_a: Body3DId.NONE, body_b: bp,
+        local_anchor_a: math.Vec3.ZERO, local_anchor_b: math.Vec3.ZERO,
+        rest_length: 1.0f32, min_length: -1.0f32,
+    })
+    let _ = pw_p.step(1.0f32 / 60.0f32, 1u32)
+    assert pw_p.bodies[bp.id.to_u64()].vel.z == 0.0f32
+    // Unmasked k_lin = 1.0 leaves vel.x ~ +5.0 after 1 iteration; masked k_lin = 0.5 cancels it to 0.0.
+    assert std.f32.abs(pw_p.bodies[bp.id.to_u64()].vel.x) < 1e-4f32
+
+    // 3. Position projection splits 100% of error onto free dynamic body joined to equal-mass locked body.
+    let pw_pos = PhysicsWorld3D.new(math.Vec3.ZERO, 16u64, 64u64)
+    pw_pos.set_tgs_solver_enabled(true)
+    let b_anc = pw_pos.spawn(Body3DDef.box_dyn(math.Vec3.ZERO, math.Vec3.new(0.5f32, 0.5f32, 0.5f32), 1.0f32))
+    assert pw_pos.set_body_dof_locks(b_anc, 7u8, 7u8)
+    let b_free = pw_pos.spawn(Body3DDef.box_dyn(math.Vec3.new(1.4f32, 0.0f32, 0.0f32), math.Vec3.new(0.5f32, 0.5f32, 0.5f32), 1.0f32))
+    let _jpos = pw_pos.add_joint(Joint3DDef {
+        kind: .Distance, body_a: b_anc, body_b: b_free,
+        local_anchor_a: math.Vec3.ZERO, local_anchor_b: math.Vec3.ZERO,
+        rest_length: 1.0f32, min_length: -1.0f32,
+    })
+    let pw_ref = PhysicsWorld3D.new(math.Vec3.ZERO, 16u64, 64u64)
+    pw_ref.set_tgs_solver_enabled(true)
+    let br_free = pw_ref.spawn(Body3DDef.box_dyn(math.Vec3.new(1.4f32, 0.0f32, 0.0f32), math.Vec3.new(0.5f32, 0.5f32, 0.5f32), 1.0f32))
+    let _jref = pw_ref.add_joint(Joint3DDef {
+        kind: .Distance, body_a: Body3DId.NONE, body_b: br_free,
+        local_anchor_a: math.Vec3.ZERO, local_anchor_b: math.Vec3.ZERO,
+        rest_length: 1.0f32, min_length: -1.0f32,
+    })
+    let _ = pw_pos.step(1.0f32 / 60.0f32, 8u32)
+    let _ = pw_ref.step(1.0f32 / 60.0f32, 8u32)
+    assert pw_pos.bodies[b_anc.id.to_u64()].pos.x == 0.0f32
+    assert std.f32.abs(pw_pos.bodies[b_free.id.to_u64()].pos.x - pw_ref.bodies[br_free.id.to_u64()].pos.x) < 1e-4f32
+}
+
 
 
 

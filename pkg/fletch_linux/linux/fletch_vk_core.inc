@@ -3466,24 +3466,29 @@ static VkPipeline vk_get_or_create_skin_3d_pipe(FLETCH_VK_WIN *win, uint32_t bm,
     VkPipeline *slot = NULL;
     VkRenderPass rp = VK_NULL_HANDLE;
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
-    if (is_hdr && is_msaa && win->vk_hdr_ok && win->vk_msaa_max > VK_SAMPLE_COUNT_1_BIT && win->vk_rp_hdr_msaa_load != VK_NULL_HANDLE) {
-        slot = &win->vk_pipe3d_skin_inst_msaa_hdr[bm];
-        rp = win->vk_rp_hdr_msaa_load;
-        samples = win->vk_msaa_max;
-    } else if (is_hdr && win->vk_hdr_ok && win->vk_rp_hdr_load != VK_NULL_HANDLE) {
-        slot = &win->vk_pipe3d_skin_inst_hdr[bm];
-        rp = win->vk_rp_hdr_load;
-        samples = VK_SAMPLE_COUNT_1_BIT;
-    } else if (!is_hdr && is_msaa && win->vk_msaa_max > VK_SAMPLE_COUNT_1_BIT && win->vk_rp_msaa_load != VK_NULL_HANDLE) {
+    if (is_hdr) {
+        if (!win->vk_hdr_ok) return VK_NULL_HANDLE;
+        if (is_msaa) {
+            if (win->vk_msaa_max <= VK_SAMPLE_COUNT_1_BIT || win->vk_rp_hdr_msaa_load == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+            slot = &win->vk_pipe3d_skin_inst_msaa_hdr[bm];
+            rp = win->vk_rp_hdr_msaa_load;
+            samples = win->vk_msaa_max;
+        } else {
+            if (win->vk_rp_hdr_load == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+            slot = &win->vk_pipe3d_skin_inst_hdr[bm];
+            rp = win->vk_rp_hdr_load;
+            samples = VK_SAMPLE_COUNT_1_BIT;
+        }
+    } else if (is_msaa) {
+        if (win->vk_msaa_max <= VK_SAMPLE_COUNT_1_BIT || win->vk_rp_msaa_load == VK_NULL_HANDLE) return VK_NULL_HANDLE;
         slot = &win->vk_pipe3d_skin_inst_msaa[bm];
         rp = win->vk_rp_msaa_load;
         samples = win->vk_msaa_max;
-    } else if (!is_hdr && win->vk_rp_load != VK_NULL_HANDLE) {
+    } else {
+        if (win->vk_rp_load == VK_NULL_HANDLE) return VK_NULL_HANDLE;
         slot = &win->vk_pipe3d_skin_inst[bm];
         rp = win->vk_rp_load;
         samples = VK_SAMPLE_COUNT_1_BIT;
-    } else {
-        return VK_NULL_HANDLE;
     }
     if (*slot == VK_NULL_HANDLE) {
         *slot = vk_create_pipeline_ex2(win, win->vk_vs3_skin_inst, win->vk_fs3, 1, 0, 1, bm, samples, win->vk_pipe_layout_3d, rp, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, 0, 1);
@@ -3505,31 +3510,35 @@ static VkPipeline vk_ensure_c3d_pipe(FLETCH_VK_WIN *win, FletchVkShader3DSlot *c
     if (cs == NULL || !cs->alive || bm >= 4u || cs->fs_mod == VK_NULL_HANDLE) return VK_NULL_HANDLE;
     VkShaderModule vs = has_inst ? cs->vsi_mod : cs->vs_mod;
     if (vs == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    VkPipeline *slot = NULL;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     if (is_hdr) {
-        if (!win->vk_hdr_ok || win->vk_rp_hdr_load == VK_NULL_HANDLE) return VK_NULL_HANDLE;
-        if (is_msaa && win->vk_msaa_max > VK_SAMPLE_COUNT_1_BIT && win->vk_rp_hdr_msaa_load != VK_NULL_HANDLE) {
-            VkPipeline *slot = has_inst ? &cs->pipes_inst_msaa_hdr[bm] : &cs->pipes_msaa_hdr[bm];
-            if (*slot == VK_NULL_HANDLE) {
-                *slot = vk_create_pipeline_tang(win, vs, cs->fs_mod, 1, 0, 1, bm, win->vk_msaa_max, win->vk_pipe_layout_3d, win->vk_rp_hdr_msaa_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, (int)cs->uses_tangent);
-            }
-            if (*slot != VK_NULL_HANDLE) return *slot;
+        if (!win->vk_hdr_ok) return VK_NULL_HANDLE;
+        if (is_msaa) {
+            if (win->vk_msaa_max <= VK_SAMPLE_COUNT_1_BIT || win->vk_rp_hdr_msaa_load == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+            slot = has_inst ? &cs->pipes_inst_msaa_hdr[bm] : &cs->pipes_msaa_hdr[bm];
+            rp = win->vk_rp_hdr_msaa_load;
+            samples = win->vk_msaa_max;
+        } else {
+            if (win->vk_rp_hdr_load == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+            slot = has_inst ? &cs->pipes_inst_hdr[bm] : &cs->pipes_hdr[bm];
+            rp = win->vk_rp_hdr_load;
+            samples = VK_SAMPLE_COUNT_1_BIT;
         }
-        VkPipeline *slot = has_inst ? &cs->pipes_inst_hdr[bm] : &cs->pipes_hdr[bm];
-        if (*slot == VK_NULL_HANDLE) {
-            *slot = vk_create_pipeline_tang(win, vs, cs->fs_mod, 1, 0, 1, bm, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_hdr_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, (int)cs->uses_tangent);
-        }
-        return *slot;
+    } else if (is_msaa) {
+        if (win->vk_msaa_max <= VK_SAMPLE_COUNT_1_BIT || win->vk_rp_msaa_load == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+        slot = has_inst ? &cs->pipes_inst_msaa[bm] : &cs->pipes_msaa[bm];
+        rp = win->vk_rp_msaa_load;
+        samples = win->vk_msaa_max;
+    } else {
+        if (win->vk_rp_load == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+        slot = has_inst ? &cs->pipes_inst[bm] : &cs->pipes[bm];
+        rp = win->vk_rp_load;
+        samples = VK_SAMPLE_COUNT_1_BIT;
     }
-    if (is_msaa && win->vk_msaa_max > VK_SAMPLE_COUNT_1_BIT && win->vk_rp_msaa_load != VK_NULL_HANDLE) {
-        VkPipeline *slot = has_inst ? &cs->pipes_inst_msaa[bm] : &cs->pipes_msaa[bm];
-        if (*slot == VK_NULL_HANDLE) {
-            *slot = vk_create_pipeline_tang(win, vs, cs->fs_mod, 1, 0, 1, bm, win->vk_msaa_max, win->vk_pipe_layout_3d, win->vk_rp_msaa_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, (int)cs->uses_tangent);
-        }
-        if (*slot != VK_NULL_HANDLE) return *slot;
-    }
-    VkPipeline *slot = has_inst ? &cs->pipes_inst[bm] : &cs->pipes[bm];
     if (*slot == VK_NULL_HANDLE) {
-        *slot = vk_create_pipeline_tang(win, vs, cs->fs_mod, 1, 0, 1, bm, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, (int)cs->uses_tangent);
+        *slot = vk_create_pipeline_tang(win, vs, cs->fs_mod, 1, 0, 1, bm, samples, win->vk_pipe_layout_3d, rp, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, (int)cs->uses_tangent);
     }
     return *slot;
 }
@@ -3544,31 +3553,37 @@ static VkPipeline vk_ensure_c3d_skin_shadow_pipe(FLETCH_VK_WIN *win, FletchVkSha
 
 static VkPipeline vk_get_or_create_c3d_skin_pipe(FLETCH_VK_WIN *win, FletchVkShader3DSlot *cs, uint32_t bm, int is_hdr, int is_msaa) {
     if (cs == NULL || cs->vsi_skin_mod == VK_NULL_HANDLE || cs->fs_mod == VK_NULL_HANDLE || bm >= 4u) return VK_NULL_HANDLE;
-    int try_msaa = (is_msaa && win->vk_msaa_max > VK_SAMPLE_COUNT_1_BIT);
+    VkPipeline *slot = NULL;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     if (is_hdr) {
-        if (!win->vk_hdr_ok || win->vk_rp_hdr_load == VK_NULL_HANDLE) return VK_NULL_HANDLE;
-        if (try_msaa && win->vk_rp_hdr_msaa_load != VK_NULL_HANDLE) {
-            if (cs->pipes_skin_inst_msaa_hdr[bm] == VK_NULL_HANDLE) {
-                cs->pipes_skin_inst_msaa_hdr[bm] = vk_create_pipeline_ex2(win, cs->vsi_skin_mod, cs->fs_mod, 1, 0, 1, bm, win->vk_msaa_max, win->vk_pipe_layout_3d, win->vk_rp_hdr_msaa_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, (int)cs->uses_tangent, 1);
-            }
-            if (cs->pipes_skin_inst_msaa_hdr[bm] != VK_NULL_HANDLE) return cs->pipes_skin_inst_msaa_hdr[bm];
+        if (!win->vk_hdr_ok) return VK_NULL_HANDLE;
+        if (is_msaa) {
+            if (win->vk_msaa_max <= VK_SAMPLE_COUNT_1_BIT || win->vk_rp_hdr_msaa_load == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+            slot = &cs->pipes_skin_inst_msaa_hdr[bm];
+            rp = win->vk_rp_hdr_msaa_load;
+            samples = win->vk_msaa_max;
+        } else {
+            if (win->vk_rp_hdr_load == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+            slot = &cs->pipes_skin_inst_hdr[bm];
+            rp = win->vk_rp_hdr_load;
+            samples = VK_SAMPLE_COUNT_1_BIT;
         }
-        if (cs->pipes_skin_inst_hdr[bm] == VK_NULL_HANDLE) {
-            cs->pipes_skin_inst_hdr[bm] = vk_create_pipeline_ex2(win, cs->vsi_skin_mod, cs->fs_mod, 1, 0, 1, bm, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_hdr_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, (int)cs->uses_tangent, 1);
-        }
-        return cs->pipes_skin_inst_hdr[bm];
+    } else if (is_msaa) {
+        if (win->vk_msaa_max <= VK_SAMPLE_COUNT_1_BIT || win->vk_rp_msaa_load == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+        slot = &cs->pipes_skin_inst_msaa[bm];
+        rp = win->vk_rp_msaa_load;
+        samples = win->vk_msaa_max;
+    } else {
+        if (win->vk_rp_load == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+        slot = &cs->pipes_skin_inst[bm];
+        rp = win->vk_rp_load;
+        samples = VK_SAMPLE_COUNT_1_BIT;
     }
-    if (win->vk_rp_load == VK_NULL_HANDLE) return VK_NULL_HANDLE;
-    if (try_msaa && win->vk_rp_msaa_load != VK_NULL_HANDLE) {
-        if (cs->pipes_skin_inst_msaa[bm] == VK_NULL_HANDLE) {
-            cs->pipes_skin_inst_msaa[bm] = vk_create_pipeline_ex2(win, cs->vsi_skin_mod, cs->fs_mod, 1, 0, 1, bm, win->vk_msaa_max, win->vk_pipe_layout_3d, win->vk_rp_msaa_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, (int)cs->uses_tangent, 1);
-        }
-        if (cs->pipes_skin_inst_msaa[bm] != VK_NULL_HANDLE) return cs->pipes_skin_inst_msaa[bm];
+    if (*slot == VK_NULL_HANDLE) {
+        *slot = vk_create_pipeline_ex2(win, cs->vsi_skin_mod, cs->fs_mod, 1, 0, 1, bm, samples, win->vk_pipe_layout_3d, rp, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, (int)cs->uses_tangent, 1);
     }
-    if (cs->pipes_skin_inst[bm] == VK_NULL_HANDLE) {
-        cs->pipes_skin_inst[bm] = vk_create_pipeline_ex2(win, cs->vsi_skin_mod, cs->fs_mod, 1, 0, 1, bm, VK_SAMPLE_COUNT_1_BIT, win->vk_pipe_layout_3d, win->vk_rp_load, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE, (int)cs->uses_tangent, 1);
-    }
-    return cs->pipes_skin_inst[bm];
+    return *slot;
 }
 
 static VkPipeline vk_get_or_create_3d_pipe(
@@ -3621,12 +3636,13 @@ static VkPipeline vk_get_or_create_3d_pipe(
         fs = (bm == 4u && win->vk_fs3_opaque != VK_NULL_HANDLE) ? win->vk_fs3_opaque : win->vk_fs3;
     }
     if (vs == VK_NULL_HANDLE || fs == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    if (is_hdr && !win->vk_hdr_ok) return VK_NULL_HANDLE;
+    if (is_msaa && win->vk_msaa_max <= VK_SAMPLE_COUNT_1_BIT) return VK_NULL_HANDLE;
     VkRenderPass rp = is_hdr
-        ? (is_msaa && win->vk_rp_hdr_msaa_load != VK_NULL_HANDLE ? win->vk_rp_hdr_msaa_load : win->vk_rp_hdr_load)
-        : (is_msaa && win->vk_rp_msaa_load != VK_NULL_HANDLE ? win->vk_rp_msaa_load : win->vk_rp_load);
+        ? (is_msaa ? win->vk_rp_hdr_msaa_load : win->vk_rp_hdr_load)
+        : (is_msaa ? win->vk_rp_msaa_load : win->vk_rp_load);
     if (rp == VK_NULL_HANDLE) return VK_NULL_HANDLE;
-    VkSampleCountFlagBits samples = (is_msaa && ((is_hdr && win->vk_rp_hdr_msaa_load != VK_NULL_HANDLE) || (!is_hdr && win->vk_rp_msaa_load != VK_NULL_HANDLE)))
-        ? win->vk_msaa_max : VK_SAMPLE_COUNT_1_BIT;
+    VkSampleCountFlagBits samples = is_msaa ? win->vk_msaa_max : VK_SAMPLE_COUNT_1_BIT;
     VkCompareOp cmp = (key.depth_test == 2u) ? VK_COMPARE_OP_ALWAYS
         : (key.depth_test == 1u) ? VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_LESS;
     VkBool32 dw = key.depth_no_write ? VK_FALSE : VK_TRUE;
@@ -9005,6 +9021,8 @@ static int32_t vk_shader_draw_quads_ex(
     uint32_t gen,
     uint32_t tex_slot,
     uint32_t tex_gen,
+    uint32_t depth_slot,
+    uint32_t depth_gen,
     const uint8_t *frame_bytes,
     size_t frame_len,
     const uint8_t *params_bytes,
@@ -9060,6 +9078,15 @@ static int32_t vk_shader_draw_quads_ex(
             src_view = cand->view;
             src_samp = force_bilinear ? win->vk_samplers[10] : vk_tex_sampler(win, cand);
             ts_slot = cand;
+        }
+    }
+    VkImageView d_view = win->vk_dummy_shadow_view;
+    FletchVkTexSlot *ds_slot = NULL;
+    if (depth_gen != 0u && depth_slot < win->vk_tex_len) {
+        FletchVkTexSlot *cand = &win->vk_tex[depth_slot];
+        if (cand->alive && cand->gen == depth_gen && cand->is_depth && cand->view != VK_NULL_HANDLE && !vk_is_active_rt_tex(win, depth_slot, depth_gen)) {
+            d_view = cand->view;
+            ds_slot = cand;
         }
     }
     VkImageView sh_bv = (win->vk_bound_shadow_view != VK_NULL_HANDLE) ? win->vk_bound_shadow_view : win->vk_dummy_shadow_view;
@@ -9121,7 +9148,7 @@ static int32_t vk_shader_draw_quads_ex(
     VkDescriptorBufferInfo fbi = { .buffer = frame_buf, .offset = frame_off, .range = 32u };
     VkDescriptorBufferInfo pbi = { .buffer = params_buf, .offset = params_off, .range = 4096u };
     VkDescriptorImageInfo sii = { .sampler = src_samp, .imageView = src_view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-    VkDescriptorImageInfo dii = { .sampler = win->vk_shadow_sampler, .imageView = win->vk_dummy_shadow_view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkDescriptorImageInfo dii = { .sampler = win->vk_shadow_sampler, .imageView = d_view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     VkDescriptorImageInfo sh_ii = { .sampler = win->vk_shadow_sampler, .imageView = sh_bv, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     VkDescriptorImageInfo sc_ii = { .sampler = sc_samp, .imageView = sc_view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     VkDescriptorImageInfo aux_ii[4];
@@ -9168,6 +9195,11 @@ static int32_t vk_shader_draw_quads_ex(
             aux_slots[ai]->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         }
     }
+    if (ds_slot != NULL && ds_slot->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        vk_transition_image_ex(cb, ds_slot->image, vk_depth_barrier_aspect(win), 0u, 1u,
+            ds_slot->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        ds_slot->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
     if (!do_clear && *layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) vk_transition_image(cb, img, *layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     vk_prepare_active_rt_depth(win, cb, do_clear);
     VkClearValue clears[2];
@@ -9179,7 +9211,7 @@ static int32_t vk_shader_draw_quads_ex(
     clears[1].depthStencil.stencil = 0u;
     uint32_t bm = win->blend_mode < 7u ? win->blend_mode : 0u;
     uint32_t sm = win->stencil_mode <= 4u ? win->stencil_mode : 0u;
-    VkPipeline sh_pipe = vk_get_2d_st_pipe(win, ss->is_quad ? 2u : 1u, slot, gen, is_hdr, is_msaa, bm, sm);
+    VkPipeline sh_pipe = vk_get_2d_st_pipe(win, 2u, slot, gen, is_hdr, is_msaa, bm, sm);
     if (sh_pipe == VK_NULL_HANDLE) return 0;
     VkRenderPass sh_rp = vk_active_rp(win, do_clear, is_msaa, is_hdr);
     VkRenderPassBeginInfo rpbi = {
@@ -9209,7 +9241,7 @@ static int32_t vk_shader_draw_quads_ex(
     win->vk_frame_has_cmds = 1;
     return 1;
 #else
-    (void)handle; (void)slot; (void)gen; (void)tex_slot; (void)tex_gen;
+    (void)handle; (void)slot; (void)gen; (void)tex_slot; (void)tex_gen; (void)depth_slot; (void)depth_gen;
     (void)frame_bytes; (void)frame_len; (void)params_bytes; (void)params_len;
     (void)quads_f32; (void)quads_f32_len; (void)force_bilinear;
     return 0;
@@ -9229,7 +9261,7 @@ int32_t FLETCH_VK_FN(shader_draw_quads)(
     const float *quads_f32,
     size_t quads_f32_len
 ) {
-    return vk_shader_draw_quads_ex(handle, slot, gen, tex_slot, tex_gen, frame_bytes, frame_len, params_bytes, params_len, quads_f32, quads_f32_len, 0);
+    return vk_shader_draw_quads_ex(handle, slot, gen, tex_slot, tex_gen, 0u, 0u, frame_bytes, frame_len, params_bytes, params_len, quads_f32, quads_f32_len, 0);
 }
 
 int32_t FLETCH_VK_FN(shader_draw_tex_depth)(
@@ -9258,7 +9290,7 @@ int32_t FLETCH_VK_FN(shader_draw_tex_depth)(
     if (!ss->alive || ss->gen != gen) return 0;
     int use_dst = (has_dst & 1) != 0;
     int force_bilinear = (has_dst & 2) != 0;
-    if (ss->is_quad && depth_gen == 0u) {
+    if (ss->is_quad) {
         float fw = 0.0f, fh = 0.0f;
         memcpy(&fw, frame_bytes, sizeof(float));
         memcpy(&fh, frame_bytes + 4u, sizeof(float));
@@ -9273,7 +9305,7 @@ int32_t FLETCH_VK_FN(shader_draw_tex_depth)(
             1.0f, 1.0f, 1.0f, 1.0f,
             0.0f, 0.0f, 0.0f, 0.0f,
         };
-        return vk_shader_draw_quads_ex(handle, slot, gen, tex_slot, tex_gen, frame_bytes, frame_len, params_bytes, params_len, single_quad, 16u, force_bilinear);
+        return vk_shader_draw_quads_ex(handle, slot, gen, tex_slot, tex_gen, depth_slot, depth_gen, frame_bytes, frame_len, params_bytes, params_len, single_quad, 16u, force_bilinear);
     }
     if (!vk_flush_2d_internal(win)) return 0;
 
@@ -9439,7 +9471,7 @@ int32_t FLETCH_VK_FN(shader_draw_tex_depth)(
     clears[1].depthStencil.stencil = 0u;
     uint32_t bm = win->blend_mode < 7u ? win->blend_mode : 0u;
     uint32_t sm = win->stencil_mode <= 4u ? win->stencil_mode : 0u;
-    VkPipeline sh_pipe = vk_get_2d_st_pipe(win, ss->is_quad ? 2u : 1u, slot, gen, is_hdr, is_msaa, bm, sm);
+    VkPipeline sh_pipe = vk_get_2d_st_pipe(win, 1u, slot, gen, is_hdr, is_msaa, bm, sm);
     if (sh_pipe == VK_NULL_HANDLE) return 0;
     VkRenderPass sh_rp = vk_active_rp(win, do_clear, is_msaa, is_hdr);
     VkRenderPassBeginInfo rpbi = {
