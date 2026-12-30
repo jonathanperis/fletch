@@ -226,6 +226,7 @@ static const char *const kFletchMetalShaderSource =
     "    }\n"
     "    float ff = clamp(max(fd, fh), 0.0f, ext.fog_height.z);\n"
     "    float3 fcol = lin_col ? fletch_srgb_to_linear3(ext.fog_color_mode.xyz) : ext.fog_color_mode.xyz;\n"
+    "    // Skybox3D channels evaluate as direct [0, 1] radiance so fog.sky_blend == 1.0 matches draw_skybox_3d seamlessly.\n"
     "    if (ext.fog_height.w > 0.0f) {\n"
     "        float3 sc = fletch_eval_sky_rgb(wpos - cam_pos, env, max_rgb);\n"
     "        fcol = mix(fcol, sc, ext.fog_height.w);\n"
@@ -274,6 +275,7 @@ static const char *const kFletchMetalShaderSource =
     "    float up = clamp(d.y, 0.0f, 1.0f);\n"
     "    float dn = clamp(-d.y, 0.0f, 1.0f);\n"
     "    float mid = 1.0f - up - dn;\n"
+    "    // Skybox3D channels evaluate as direct [0, 1] radiance matching eval_sky_rgb and fog.sky_blend == 1.0.\n"
     "    float3 col = env.sky_horizon.xyz * mid + env.sky_zenith.xyz * up + env.sky_ground.xyz * dn;\n"
     "    float sun_glow = env.sun_dir_ibl.w;\n"
     "    if (sun_glow > 0.0f) {\n"
@@ -926,6 +928,7 @@ static const char *const kFletchMetalShaderSource =
     "    float up = clamp(ey, 0.0f, 1.0f);\n"
     "    float dn = clamp(-ey, 0.0f, 1.0f);\n"
     "    float mid = 1.0f - up - dn;\n"
+    "    // Skybox3D channels evaluate as direct [0, 1] radiance matching eval_sky_rgb and fog.sky_blend == 1.0.\n"
     "    float3 col = env.sky_horizon.xyz * mid + env.sky_zenith.xyz * up + env.sky_ground.xyz * dn;\n"
     "    float sg = env.sun_dir_ibl.w;\n"
     "    if (sg > 0.0f) {\n"
@@ -1908,9 +1911,9 @@ static void configure_msaa_resolve_pass(
 static id<MTLRenderPipelineState> get_builtin_2d_pso(FLETCH_MTL_CTX *ctx, uint32_t fi, uint32_t bi, uint32_t msaa, BOOL useHdr);
 static id<MTLRenderPipelineState> build_render_pso(FLETCH_MTL_CTX *ctx, id<MTLFunction> vsFn, id<MTLFunction> fsFn, MTLPixelFormat colorFmt, uint32_t bi, uint32_t sampleCount, BOOL withDepth, const char *label);
 
-static void promote_active_rt_msaa_to_private(FLETCH_MTL_CTX *ctx, FletchRtSlot *rt, BOOL needRestore) {
+static BOOL promote_active_rt_msaa_to_private(FLETCH_MTL_CTX *ctx, FletchRtSlot *rt, BOOL needRestore) {
     if (ctx == NULL || rt == NULL || !rt->msaaMemoryless || rt->msaaSamples <= 1u || rt->width == 0u || rt->height == 0u) {
-        return;
+        return YES;
     }
     MTLPixelFormat colorFmt = rt->hdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
     MTLTextureDescriptor *mc =
@@ -1935,7 +1938,7 @@ static void promote_active_rt_msaa_to_private(FLETCH_MTL_CTX *ctx, FletchRtSlot 
     md.usage = MTLTextureUsageRenderTarget;
     id<MTLTexture> privDepth = [ctx->device newTextureWithDescriptor:md];
     if (privColor == nil || privDepth == nil) {
-        return;
+        return NO;
     }
     id<MTLTexture> resolveTex = ((size_t)rt->tex_slot < ctx->texLen &&
                                  ctx->texSlots[rt->tex_slot].alive &&
@@ -1946,7 +1949,7 @@ static void promote_active_rt_msaa_to_private(FLETCH_MTL_CTX *ctx, FletchRtSlot 
         rt->msaaColorTex = privColor;
         rt->msaaDepthTex = privDepth;
         rt->msaaMemoryless = 0u;
-        return;
+        return YES;
     }
     // Metal forbids blit copies across sample counts (1x -> 4x), so restore color (and resolved depth when available)
     // via a fullscreen quad. Acquire pipeline + encoder before swapping handles so failure leaves the active RT intact.
@@ -1964,7 +1967,7 @@ static void promote_active_rt_msaa_to_private(FLETCH_MTL_CTX *ctx, FletchRtSlot 
         rpso = get_builtin_2d_pso(ctx, active_format_index(ctx), 4u, rt->msaaSamples, rt->hdr != 0u);
     }
     if (rpso == nil) {
-        return;
+        return NO;
     }
     MTLRenderPassDescriptor *rrp = [MTLRenderPassDescriptor renderPassDescriptor];
     rrp.colorAttachments[0].texture = privColor;
@@ -1980,7 +1983,7 @@ static void promote_active_rt_msaa_to_private(FLETCH_MTL_CTX *ctx, FletchRtSlot 
     rrp.stencilAttachment.storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> renc = [ctx->currentCmdBuf renderCommandEncoderWithDescriptor:rrp];
     if (renc == nil) {
-        return;
+        return NO;
     }
     rt->msaaColorTex = privColor;
     rt->msaaDepthTex = privDepth;
@@ -2013,6 +2016,7 @@ static void promote_active_rt_msaa_to_private(FLETCH_MTL_CTX *ctx, FletchRtSlot 
     [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
     [renc endEncoding];
     ctx->frameEncoderCount += 1u;
+    return YES;
 }
 
 static id<MTLRenderCommandEncoder> acquire_render_encoder(
@@ -2046,7 +2050,10 @@ static id<MTLRenderCommandEncoder> acquire_render_encoder(
             BOOL stencilWrite = (ctx->stencilMode == 1u || ctx->stencilMode == 4u);
             if (rt->msaaSamples > 1u && rt->msaaMemoryless && rt->msaaColorTex != nil &&
                 (needRestore || stencilWrite)) {
-                promote_active_rt_msaa_to_private(ctx, rt, needRestore);
+                if (!promote_active_rt_msaa_to_private(ctx, rt, needRestore)) {
+                    if (createdBuf) ctx->currentCmdBuf = nil;
+                    return nil;
+                }
                 target = rt->msaaColorTex;
                 depth = rt->msaaDepthTex;
             }
@@ -3072,7 +3079,7 @@ int32_t FLETCH_MTL_FN(rt_copy_color)(uint64_t handle, uint32_t src_slot, uint32_
 static id<MTLTexture> capture_screen_grab(FLETCH_MTL_CTX *ctx, id<MTLTexture> target, id<MTLTexture> depth) {
     if (target == nil) return nil;
     if (active_pending_clear(ctx)) {
-        (void)acquire_render_encoder(ctx, target, depth, NO, NULL);
+        if (acquire_render_encoder(ctx, target, depth, NO, NULL) == nil) return nil;
     }
     end_active_encoder(ctx);
     id<MTLTexture> src = target;
@@ -5050,7 +5057,7 @@ static int32_t submit_batch_3d_impl(
             instBuf = ctx->instBuf[slot];
         }
 
-        // Pre-resolve dynamic tangent and skin bone buffers BEFORE acquire_render_encoder so any ring growth never ends an active encoder (A1-P0-3).
+        // Pre-resolve dynamic tangent and skin bone buffers BEFORE acquire_render_encoder so any ring growth never ends an active encoder.
         BOOL wantsTang = NO;
         if (ctx->customShader3dActive && (size_t)ctx->customShader3dSlot < ctx->shader3dLen &&
             ctx->shader3dSlots[ctx->customShader3dSlot].alive &&
@@ -6010,6 +6017,7 @@ uint64_t FLETCH_MTL_FN(window_readback_size)(uint64_t handle) {
         FLETCH_MTL_CTX *ctx = (__bridge FLETCH_MTL_CTX *)(void *)(uintptr_t)handle;
         id<MTLTexture> readTex = nil;
         if (ctx->offscreen) {
+            if (ctx->rtDepth > 0) return 0u;
             readTex = ctx->offscreenTex;
         } else {
             id<MTLTexture> target = active_target_texture(ctx);

@@ -751,12 +751,9 @@ static const char *const kFletchHlslPs3D =
     "        float3 fc = saturate(fcol);\n"
     "        fcol = float3(fc.x <= 0.04045 ? fc.x / 12.92 : pow((fc.x + 0.055) / 1.055, 2.4), fc.y <= 0.04045 ? fc.y / 12.92 : pow((fc.y + 0.055) / 1.055, 2.4), fc.z <= 0.04045 ? fc.z / 12.92 : pow((fc.z + 0.055) / 1.055, 2.4));\n"
     "    }\n"
+    "    // Skybox3D channels evaluate as direct [0, 1] radiance so fog.sky_blend == 1.0 matches draw_skybox_3d seamlessly.\n"
     "    if (ext_fog_height.w > 0.0) {\n"
     "        float3 sky_f = eval_sky(wpos - cam_pos, max_rgb);\n"
-    "        if (!lin_col) {\n"
-    "            float3 sx = saturate(sky_f);\n"
-    "            sky_f = float3(sx.x <= 0.0031308 ? sx.x * 12.92 : 1.055 * pow(sx.x, 1.0 / 2.4) - 0.055, sx.y <= 0.0031308 ? sx.y * 12.92 : 1.055 * pow(sx.y, 1.0 / 2.4) - 0.055, sx.z <= 0.0031308 ? sx.z * 12.92 : 1.055 * pow(sx.z, 1.0 / 2.4) - 0.055);\n"
-    "        }\n"
     "        fcol = lerp(fcol, sky_f, ext_fog_height.w);\n"
     "    }\n"
     "    return lerp(col, fcol, ff);\n"
@@ -2393,6 +2390,9 @@ static int win_init_d3d(FletchWinCtx *c, HWND hwnd, uint32_t w, uint32_t h) {
         if (FAILED(ID3D11Device_CreateSamplerState(c->dev, &sd, &c->env_sampler))) return 0;
     }
 
+    c->msaa4_supported = 0;
+    c->msaa4_hdr_supported = 0;
+    c->msaa4_quality = 0u;
     UINT msaa_q_c = 0u;
     UINT msaa_q_d = 0u;
     UINT msaa_q_h = 0u;
@@ -2813,10 +2813,35 @@ static void win_release_d3d_all(FletchWinCtx *c, int keep_slot_arrays) {
     if (c->ic != NULL) { ID3D11DeviceContext_Release(c->ic); c->ic = NULL; }
     if (c->dev != NULL) { ID3D11Device_Release(c->dev); c->dev = NULL; }
     c->rt_depth = 0;
+    c->msaa4_supported = 0;
+    c->msaa4_hdr_supported = 0;
+    c->msaa4_quality = 0u;
     c->env_map_slot = 0u;
     c->env_map_gen = 0u;
+    c->pbr_normal_slot = 0u;
+    c->pbr_normal_gen = 0u;
+    c->pbr_mr_slot = 0u;
+    c->pbr_mr_gen = 0u;
+    c->pbr_em_slot = 0u;
+    c->pbr_em_gen = 0u;
+    c->c3d_active = 0;
+    c->c3d_slot = 0u;
+    c->c3d_gen = 0u;
+    c->c3d_depth_slot = 0u;
+    c->c3d_depth_gen = 0u;
+    memset(c->c3d_aux_slot, 0, sizeof(c->c3d_aux_slot));
+    memset(c->c3d_aux_gen, 0, sizeof(c->c3d_aux_gen));
+    memset(c->c2d_aux_slot, 0, sizeof(c->c2d_aux_slot));
+    memset(c->c2d_aux_gen, 0, sizeof(c->c2d_aux_gen));
     c->shadow_active = 0;
+    c->shadow_csm = 0;
+    c->shadow_cascade = 0u;
     c->shadow_size = 0u;
+    c->env3d.shadow_params[0] = 0.0f;
+    c->ext3d.csm_params[0] = 0.0f;
+    c->env_dirty = 1;
+    c->ext_dirty = 1;
+    c->occluded = 0;
     c->staged_2d_vlen = 0u;
     c->staged_2d_ilen = 0u;
     c->staged_2d_clen = 0u;
@@ -6916,7 +6941,7 @@ static int32_t fletch_win_is_safe_url(const char *url) {
     if (n == 0u || n > 2048u) return 0;
     for (size_t i = 0u; i < n; i++) {
         unsigned char b = (unsigned char)url[i];
-        if (b <= 0x20u || b == 0x7Fu || b == '"' || b == '\'' || b == '`') return 0;
+        if (b <= 0x20u || b == 0x7Fu || b == '"' || b == '\'' || b == '`' || b == '\\') return 0;
     }
     if (n > 7u && _strnicmp(url, "http://", 7u) == 0) return 1;
     if (n > 8u && _strnicmp(url, "https://", 8u) == 0) return 1;
@@ -6929,7 +6954,7 @@ static int32_t fletch_win_is_safe_app_name(const char *name) {
     size_t n = strnlen(name, 129u);
     if (n == 0u || n > 128u) return 0;
     if ((n == 1u && name[0] == '.') || (n == 2u && name[0] == '.' && name[1] == '.')) return 0;
-    if (name[0] == ' ' || name[n - 1u] == ' ') return 0;
+    if (name[0] == ' ' || name[n - 1u] == ' ' || name[n - 1u] == '.') return 0;
     for (size_t i = 0u; i < n; i++) {
         unsigned char b = (unsigned char)name[i];
         int ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')

@@ -41,9 +41,7 @@ struct U2D {
 }
 
 @fragment fn fs_main(in: Vary) -> @location(0) vec4f {
-  let col = textureSample(tex, samp, in.uv) * in.col;
-  if (col.a <= 0.0) { discard; }
-  return col;
+  return textureSample(tex, samp, in.uv) * in.col;
 }
 `;
 
@@ -313,6 +311,7 @@ fn vogel_sample(i: i32, total: i32, rot: f32) -> vec2f {
   return vec2f(cos(th) * r, sin(th) * r);
 }
 
+// Skybox3D channels evaluate as direct [0, 1] radiance so fog.sky_blend == 1.0 matches draw_skybox_3d seamlessly.
 fn apply_fog_3d(col: vec3f, wpos: vec3f, cam_pos: vec3f, hdr_max: f32, lin_col: bool) -> vec3f {
   let mode = ext.fog_color_mode.w;
   if (mode < 0.5 || ext.fog_height.z <= 0.0) { return col; }
