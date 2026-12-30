@@ -4,6 +4,27 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="$HOME/.blood/bin:$PATH"
 
+RUN_SIZES=1
+RUN_PROVE=1
+RUN_CPU=1
+RUN_WASM_CPU=1
+
+for arg in "$@"; do
+  case "$arg" in
+    --all)
+      RUN_SIZES=1; RUN_PROVE=1; RUN_CPU=1; RUN_WASM_CPU=1 ;;
+    --cpu-only)
+      RUN_SIZES=0; RUN_PROVE=0; RUN_CPU=1; RUN_WASM_CPU=0 ;;
+    --wasm-only)
+      RUN_SIZES=1; RUN_PROVE=0; RUN_CPU=0; RUN_WASM_CPU=1 ;;
+    --sizes-only)
+      RUN_SIZES=1; RUN_PROVE=1; RUN_CPU=0; RUN_WASM_CPU=0 ;;
+    *)
+      echo "usage: $0 [--all | --cpu-only | --wasm-only | --sizes-only]" >&2
+      exit 2 ;;
+  esac
+done
+
 OUT_DIR="$(mktemp -d)"
 trap 'rm -rf "${OUT_DIR}"' EXIT
 
@@ -30,10 +51,11 @@ fi
 
 cd "${ROOT_DIR}"
 
-echo ""
-echo "--- Wasm32 Release ThinLTO Sizes (raw / gzip -9) ---"
-bash scripts/build-site-wasm.sh --out-dir "${OUT_DIR}" >/dev/null
-node -e '
+if [ "${RUN_SIZES}" -eq 1 ]; then
+  echo ""
+  echo "--- Wasm32 Release ThinLTO Sizes (raw / gzip -9) ---"
+  bash scripts/build-site-wasm.sh --out-dir "${OUT_DIR}" >/dev/null
+  node -e '
 const fs = require("node:fs");
 const path = require("node:path");
 const zlib = require("node:zlib");
@@ -45,9 +67,9 @@ for (const name of ["collision_arena_web.wasm", "fletch_web.wasm", "nebula_drift
 }
 ' "${OUT_DIR}"
 
-echo ""
-echo "--- Web Host JS Sizes (raw / gzip -9) ---"
-node -e '
+  echo ""
+  echo "--- Web Host JS Sizes (raw / gzip -9) ---"
+  node -e '
 const fs = require("node:fs");
 const path = require("node:path");
 const zlib = require("node:zlib");
@@ -58,7 +80,23 @@ for (const name of ["bridge.mjs", "wgsl.mjs", "webgl2.mjs", "demos.mjs", "audio_
   console.log(`${name.padEnd(28)} raw=${String(buf.length).padStart(9)} B  gz=${String(gz.length).padStart(9)} B`);
 }
 ' "${ROOT_DIR}/pkg/fletch_web/web"
+fi
 
-echo ""
-echo "--- Static Prover Kernels ---"
-bash scripts/verify_prove_kernels.sh
+if [ "${RUN_WASM_CPU}" -eq 1 ]; then
+  echo ""
+  echo "--- Wasm32 Steady-State CPU Frame Timing (1280x720, Node V8) ---"
+  node benchmarks/bench_wasm_cpu.mjs "${OUT_DIR}"
+fi
+
+if [ "${RUN_CPU}" -eq 1 ]; then
+  echo ""
+  echo "--- Cross-Platform CPU Benchmarks (examples/bench_cpu, --release) ---"
+  blood build bench_cpu.main --release -o "${OUT_DIR}/bench_cpu" >/dev/null
+  "${OUT_DIR}/bench_cpu"
+fi
+
+if [ "${RUN_PROVE}" -eq 1 ]; then
+  echo ""
+  echo "--- Static Prover Kernels ---"
+  bash scripts/verify_prove_kernels.sh
+fi
