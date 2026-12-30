@@ -1956,7 +1956,7 @@ test "B15 sensor dedup, 20-part compound warm-start, and CCD fixes" {
     }
     assert !hit_sens && pw_gs.bodies[bul_g.id.to_u64()].pos.x < 3.0f32
 
-    // 5. CCD two bullets hitting one target: earlier bullet (t=0.1) is never skipped by later bullet (t=0.8).
+    // 5. CCD two bullets hitting one target: earlier bullet hits first, then later bullet also hits the rebounding target.
     let pw_2b = PhysicsWorld2D.with_capacity(math.Vec2.ZERO, 8u64, 32u64)
     let b_late = pw_2b.add_body(Body2DDef.circle(math.Vec2.new(-8.0f32, 0.0f32), 0.2f32, 1.0f32).with_bullet(true))
     let _ = pw_2b.set_velocity(b_late, math.Vec2.new(600.0f32, 0.0f32))
@@ -1964,10 +1964,14 @@ test "B15 sensor dedup, 20-part compound warm-start, and CCD fixes" {
     let _ = pw_2b.set_velocity(b_early, math.Vec2.new(-600.0f32, 0.0f32))
     let tgt = pw_2b.add_body(Body2DDef.circle(math.Vec2.new(0.0f32, 0.0f32), 0.3f32, 1.0f32))
     let _ = pw_2b.step(dt)
-    // Equal-mass collision with default restitution transfers momentum (from -600 toward 0).
-    assert pw_2b.bodies[b_early.id.to_u64()].vel.x > -500.0f32
-    assert pw_2b.bodies[tgt.id.to_u64()].vel.x < -300.0f32
-    let _ = b_late
+    // b_early knocks tgt left (-375), then b_late collides head-on with rebounding tgt (+234.375) without tunneling; total px = 0.
+    let v_early = pw_2b.bodies[b_early.id.to_u64()].vel.x
+    let v_late = pw_2b.bodies[b_late.id.to_u64()].vel.x
+    let v_tgt = pw_2b.bodies[tgt.id.to_u64()].vel.x
+    assert v_early > -500.0f32
+    assert v_tgt > 200.0f32
+    assert v_late < 0.0f32
+    assert std.f32.abs(v_early + v_late + v_tgt) < 1e-2f32
 }
 
 test "B15 manifold cache 8-probe safety, FPS2 strict validation, and query_awake_pairs mi==0 resume" {
@@ -2834,6 +2838,132 @@ test "fletch_physics2d: empty-step stamp expiry, char post-slide sweep, bullet f
     })
     let _ = pw_tg.step_with_collision(mut cw_tg, 0.02f32)
     assert pw_tg.bodies[tg_bul.id.to_u64()].pos.x > -0.1f32 && pw_tg.bodies[tg_bul.id.to_u64()].vel.x > 140.0f32
+}
+
+test "fletch_physics2d: crossing-segment MTV, multi-bullet CCD, one-way depth, toi=0 cw sweep, cw sensor CCD, deep dedup" {
+    // 1. Vertical capsule crossing a horizontal one-sided Chain2D floor produces upward floor contact (never falls through).
+    let cw_x = CollisionWorld2D.new(8u64)
+    let floor_pts: [math.Vec2; 2] = [math.Vec2.new(0.0f32, 10.0f32), math.Vec2.new(10.0f32, 10.0f32)]
+    let .Some(fl_ch) = Chain2D.open(floor_pts, true) else { assert false; return }
+    let fl_id = cw_x.register_chain(move fl_ch)
+    let _fl_col = cw_x.spawn(Collider2DDef.static_chain(fl_id))
+    let cap_ext = extract_subshape_world_verts(cw_x, .Capsule { radius: 0.3f32, half_height: 0.5f32 }, math.Vec2.new(5.0f32, 9.8f32), 0.0f32)
+    assert cap_ext.0
+    let (chit, cn, _cpt, cpen) = collide_convex_chain_seg(cap_ext.1, v2d(0.0, 10.0), false, v2d(0.0, 10.0), v2d(10.0, 10.0), v2d(10.0, 10.0), false, true)
+    assert chit && cn.y > 0.9 && cpen > 0.3
+
+    // 2. Second bullet hitting an already-resolved dynamic body (and a stopped first bullet) does not tunnel.
+    let pw_m2 = PhysicsWorld2D.with_capacity(math.Vec2.ZERO, 16u64, 64u64)
+    let dyn_t = pw_m2.add_body(Body2DDef.box_dyn(math.Vec2.new(1.0f32, 0.0f32), 0.2f32, 0.5f32, 10.0f32))
+    let _ba = pw_m2.add_body(Body2DDef {
+        kind: .Dynamic, shape: .Circle { radius: 0.05f32 },
+        pos: math.Vec2.new(0.4f32, 0.1f32), vel: math.Vec2.new(100.0f32, 0.0f32),
+        mass: 1.0f32, restitution: 0.0f32, is_bullet: true,
+    })
+    let bb = pw_m2.add_body(Body2DDef {
+        kind: .Dynamic, shape: .Circle { radius: 0.05f32 },
+        pos: math.Vec2.new(0.0f32, -0.1f32), vel: math.Vec2.new(120.0f32, 0.0f32),
+        mass: 1.0f32, restitution: 0.0f32, is_bullet: true,
+    })
+    let _ = pw_m2.step(0.02f32)
+    assert pw_m2.bodies[bb.id.to_u64()].pos.x <= pw_m2.bodies[dyn_t.id.to_u64()].pos.x + 0.05f32
+
+    // 3. Falling bullet starting deeply inside a one-way box passes through instead of snapping upward.
+    let cw_ow = CollisionWorld2D.new(8u64)
+    let ow_id = cw_ow.spawn(Collider2DDef.one_way_box(math.Vec2.new(0.0f32, 0.0f32), 2.0f32, 0.5f32))
+    let b_ext = extract_subshape_world_verts(cw_ow, .Circle { radius: 0.1f32 }, math.Vec2.new(0.0f32, 0.0f32), 0.0f32)
+    assert b_ext.0
+    let ow_sr = sweep_convex_vs_slot_2d(cw_ow, b_ext.1, v2d(0.0, 2.0), ow_id.id.to_u64(), v2d(0.0, -1.0), 1.0)
+    assert !ow_sr.0
+
+    // 4. Bullet starting touching a pw body (toi == 0) bouncing toward a thin cw wall still sweeps and hits cw wall.
+    let pw_t0 = PhysicsWorld2D.with_capacity(math.Vec2.ZERO, 16u64, 64u64)
+    let cw_t0 = CollisionWorld2D.new(16u64)
+    let _cw_w0 = cw_t0.spawn(Collider2DDef.static_box(math.Vec2.new(-1.0f32, 0.0f32), 0.05f32, 2.0f32))
+    let _pw_w0 = pw_t0.add_body(Body2DDef.static_box(math.Vec2.new(0.2f32, 0.0f32), 0.1f32, 2.0f32))
+    let b_t0 = pw_t0.add_body(Body2DDef {
+        kind: .Dynamic, shape: .Circle { radius: 0.1f32 },
+        pos: math.Vec2.new(0.0f32, 0.0f32), vel: math.Vec2.new(150.0f32, 0.0f32),
+        mass: 1.0f32, restitution: 1.0f32, is_bullet: true,
+    })
+    let _ = pw_t0.step_with_collision(mut cw_t0, 0.02f32)
+    // cw wall right face is -0.95, radius is 0.1 => bullet stops at x >= -0.95 instead of tunneling to -3.0.
+    assert pw_t0.bodies[b_t0.id.to_u64()].pos.x >= -0.95f32
+
+    // 5. Fast mirrored bullet crossing a thin cw trigger emits SensorEvent2D.Begin then .End; occluded emits nothing.
+    let pw_cs = PhysicsWorld2D.with_capacity(math.Vec2.ZERO, 8u64, 32u64)
+    let cw_cs = CollisionWorld2D.new(8u64)
+    let trig = cw_cs.spawn(Collider2DDef.trigger_box(math.Vec2.new(1.0f32, 0.0f32), 0.05f32, 2.0f32))
+    let b_cs = pw_cs.add_body(Body2DDef {
+        kind: .Dynamic, shape: .Circle { radius: 0.05f32 },
+        pos: math.Vec2.new(0.0f32, 0.0f32), vel: math.Vec2.new(150.0f32, 0.0f32),
+        mass: 1.0f32, is_bullet: true,
+    })
+    let m_cs = cw_cs.spawn_from_body2d(pw_cs, b_cs, fletch_core.CollisionFilter.prop(), fletch_core.SurfacePropId.DEFAULT)
+    let _ = pw_cs.step_with_collision(mut cw_cs, 0.02f32)
+    let saw_b = false
+    for si in 0..cw_cs.sensor_event_count() {
+        if cw_cs.sensor_event_at(si) is .Some(ev) {
+            if ev.kind == .Begin && ev.sensor == trig && ev.other == m_cs { saw_b = true }
+        }
+    }
+    assert saw_b
+    let _ = pw_cs.step_with_collision(mut cw_cs, 0.02f32)
+    let saw_e = false
+    for si in 0..cw_cs.sensor_event_count() {
+        if cw_cs.sensor_event_at(si) is .Some(ev) {
+            if ev.kind == .End && ev.sensor == trig && ev.other == m_cs { saw_e = true }
+        }
+    }
+    assert saw_e
+
+    // Occluded thin cw trigger behind an earlier cw solid wall emits zero sensor event.
+    let pw_occ = PhysicsWorld2D.with_capacity(math.Vec2.ZERO, 8u64, 32u64)
+    let cw_occ = CollisionWorld2D.new(8u64)
+    let _occ_wall = cw_occ.spawn(Collider2DDef.static_box(math.Vec2.new(0.5f32, 0.0f32), 0.05f32, 2.0f32))
+    let _occ_trig = cw_occ.spawn(Collider2DDef.trigger_box(math.Vec2.new(1.2f32, 0.0f32), 0.05f32, 2.0f32))
+    let b_occ = pw_occ.add_body(Body2DDef {
+        kind: .Dynamic, shape: .Circle { radius: 0.05f32 },
+        pos: math.Vec2.new(0.0f32, 0.0f32), vel: math.Vec2.new(150.0f32, 0.0f32),
+        mass: 1.0f32, is_bullet: true,
+    })
+    let _m_occ = cw_occ.spawn_from_body2d(pw_occ, b_occ, fletch_core.CollisionFilter.prop(), fletch_core.SurfacePropId.DEFAULT)
+    let _ = pw_occ.step_with_collision(mut cw_occ, 0.02f32)
+    assert cw_occ.sensor_event_count() == 0u64
+
+    // 6. One-way Chain2D concave vertex joining flat top to vertical edge does not block horizontally after replacement.
+    let cw_cv = CollisionWorld2D.new(8u64)
+    let cv_pts: [math.Vec2; 3] = [
+        math.Vec2.new(0.0f32, 10.0f32),
+        math.Vec2.new(10.0f32, 10.0f32),
+        math.Vec2.new(10.0f32, 0.0f32),
+    ]
+    let .Some(cv_ch) = Chain2D.open(cv_pts, true) else { assert false; return }
+    let cv_id = cw_cv.register_chain(move cv_ch)
+    let cv_col = cw_cv.spawn(Collider2DDef.static_chain(cv_id).with_filter(fletch_core.CollisionFilter {
+        contents: fletch_core.CONTENTS_SOLID, mask: fletch_core.MASK_ALL, solver_mask: fletch_core.MASK_ALL,
+        group: fletch_core.CGROUP_WORLD, sub_group: 0, flags: fletch_core.CFLAG_ONE_WAY,
+    }))
+    let cv_ext = extract_subshape_world_verts(cw_cv, .Circle { radius: 0.5f32 }, math.Vec2.new(9.6f32, 9.2f32), 0.0f32)
+    assert cv_ext.0
+    let cv_sr = sweep_convex_chain_2d(cw_cv, cv_ext.1, v2d(0.1, 1.0), cw_cv.slots[cv_col.id.to_u64()], cv_id, true, v2d(0.0, -1.0), 1.0)
+    if cv_sr.0 {
+        assert v2d_dot(cv_sr.2, v2d(0.0, -1.0)) > 0.5
+    }
+
+    // 7. Deeply overlapping box on multi-tile TileGrid2D floor depenetrates at most 0.5 * pen (deduped per collider).
+    let pw_dp = PhysicsWorld2D.with_capacity(math.Vec2.ZERO, 8u64, 32u64)
+    let cw_dp = CollisionWorld2D.new(8u64)
+    let tm_dp = fletch_core.TileMap2D.new(4u32, 2u32, 1u32, 1u32)
+    for tx in 0..4i32 {
+        tm_dp.set_tile(tx, 0, 1u16)
+        tm_dp.set_solid(tx, 0, true)
+    }
+    let _ = cw_dp.spawn_tilemap(move tm_dp, math.Vec2.new(-2.0f32, 0.0f32), fletch_core.CollisionFilter.world_solid(), fletch_core.SurfacePropId.DEFAULT)
+    let dp_box = pw_dp.add_body(Body2DDef.box_dyn(math.Vec2.new(0.0f32, 0.1f32), 1.2f32, 0.8f32, 1.0f32))
+    let _ = pw_dp.step_with_collision(mut cw_dp, 1.0f32 / 60.0f32)
+    // Max single-point pen on top face y=0.0 is 0.1 + 0.8 = 0.9 => 0.5 * (0.9 - slop) = 0.4475 (~ -0.35 to -0.40 with TGS), never > 0.9.
+    assert pw_dp.bodies[dp_box.id.to_u64()].pos.y > -0.5f32
 }
 
 
