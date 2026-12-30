@@ -5322,6 +5322,86 @@ test "fletch_physics3d: broken_joints clears on early exits and world/terrain bu
     assert pw_t.bodies[tbul.id.to_u64()].vel.y >= 0.0f32
 }
 
+test "B18P1 physics3d: compound start_solid shadow, locked-axis CCD impulse and terrain lock" {
+    let dt = 1.0f32 / 60.0f32
+
+    // 1. Compound bullet: part 0 starts overlapping a cw box (start_solid) while part 1 sweeps a thin cw wall ahead.
+    let pw_c = PhysicsWorld3D.new(math.Vec3.ZERO, 16u64, 64u64)
+    pw_c.set_tgs_solver_enabled(true)
+    let cw_c = CollisionWorld3D.new(16u64)
+    let _ov_box = cw_c.spawn(Collider3DDef.static_box(math.Vec3.new(0.0f32, 0.0f32, 0.0f32), math.Vec3.new(0.2f32, 0.2f32, 0.2f32)))
+    let _thin_wall = cw_c.spawn(Collider3DDef.static_box(math.Vec3.new(2.0f32, 0.0f32, 0.0f32), math.Vec3.new(0.1f32, 2.0f32, 2.0f32)))
+    cw_c.sync_broadphase()
+    let comp = CompoundShape3D.new()
+    assert comp.add_part(.Sphere { radius: 0.25f32 }, math.Vec3.ZERO, math.Quat.IDENTITY, fletch_core.SurfacePropId.DEFAULT)
+    assert comp.add_part(.Sphere { radius: 0.25f32 }, math.Vec3.new(0.8f32, 0.0f32, 0.0f32), math.Quat.IDENTITY, fletch_core.SurfacePropId.DEFAULT)
+    let cid = pw_c.register_compound(move comp)
+    assert !cid.is_none()
+    let cd = Body3DDef.compound(math.Vec3.ZERO, cid, 1.0f32)
+    cd.vel = math.Vec3.new(300.0f32, 0.0f32, 0.0f32)
+    cd.restitution = 0.0f32
+    cd.is_bullet = true
+    let cbul = pw_c.spawn(cd)
+    let _ = pw_c.step_with_collision(mut cw_c, dt, 8u32)
+    assert pw_c.bodies[cbul.id.to_u64()].pos.x < 1.9f32
+    assert pw_c.bodies[cbul.id.to_u64()].vel.x <= 0.0f32
+
+    // 2a. Bullet hitting fully linearly-locked dynamic body resolves full inward velocity (not half-speed).
+    let pw_l = PhysicsWorld3D.new(math.Vec3.ZERO, 16u64, 64u64)
+    pw_l.set_tgs_solver_enabled(true)
+    let b_def = Body3DDef.sphere(math.Vec3.ZERO, 0.25f32, 1.0f32)
+    b_def.vel = math.Vec3.new(100.0f32, 0.0f32, 0.0f32)
+    b_def.restitution = 0.0f32
+    b_def.is_bullet = true
+    let bul = pw_l.spawn(b_def)
+    let t_def = Body3DDef.sphere(math.Vec3.new(1.0f32, 0.0f32, 0.0f32), 0.25f32, 1.0f32)
+    t_def.lock_lin_axes = 7u8
+    let tgt = pw_l.spawn(t_def)
+    let _ = pw_l.step(dt, 8u32)
+    assert pw_l.bodies[bul.id.to_u64()].vel.x <= 0.01f32
+    assert std.f32.abs(pw_l.bodies[tgt.id.to_u64()].pos.x - 1.0f32) < 1e-4f32
+
+    // 2b. Partially locked bullet (Y locked) hitting a sloped cw wall preserves pos.y and vel.y == 0.
+    let pw_s = PhysicsWorld3D.new(math.Vec3.ZERO, 16u64, 64u64)
+    pw_s.set_tgs_solver_enabled(true)
+    let cw_s = CollisionWorld3D.new(16u64)
+    let sw_def = Collider3DDef.static_box(math.Vec3.new(1.5f32, 0.0f32, 0.0f32), math.Vec3.new(0.2f32, 4.0f32, 4.0f32))
+    sw_def.rot = math.Quat.from_axis_angle(math.Vec3.Z, 0.4f32)
+    let _sw = cw_s.spawn(sw_def)
+    cw_s.sync_broadphase()
+    let bs_def = Body3DDef.sphere(math.Vec3.new(0.0f32, 0.5f32, 0.0f32), 0.25f32, 1.0f32)
+    bs_def.vel = math.Vec3.new(200.0f32, 0.0f32, 0.0f32)
+    bs_def.restitution = 0.0f32
+    bs_def.lock_lin_axes = 2u8
+    bs_def.is_bullet = true
+    let bsl = pw_s.spawn(bs_def)
+    let _ = pw_s.step_with_collision(mut cw_s, dt, 8u32)
+    assert std.f32.abs(pw_s.bodies[bsl.id.to_u64()].pos.y - 0.5f32) < 1e-5f32
+    assert std.f32.abs(pw_s.bodies[bsl.id.to_u64()].vel.y) < 1e-5f32
+    assert pw_s.bodies[bsl.id.to_u64()].vel.x <= 0.01f32
+
+    // 3. Terrain bullet CCD keeps locked linear axis strictly fixed on a sloped TerrainField.
+    let slope = fletch_3d.TerrainField.flat(9u32, 9u32, 1.0f32, math.Vec3.new(-4.0f32, 0.0f32, -4.0f32), 0.0f32)
+    for gz in 0u32..9u32 {
+        for gx in 0u32..9u32 {
+            let _ = slope.set_height_at_vertex(gx, gz, gx.to_f32() * 0.4f32)
+        }
+    }
+    slope.recompute_bounds()
+    let pw_tr = PhysicsWorld3D.new(math.Vec3.ZERO, 16u64, 64u32.to_u64())
+    pw_tr.set_tgs_solver_enabled(true)
+    let tr_def = Body3DDef.sphere(math.Vec3.new(-2.0f32, 2.0f32, 0.0f32), 0.25f32, 1.0f32)
+    tr_def.vel = math.Vec3.new(200.0f32, -200.0f32, 0.0f32)
+    tr_def.restitution = 0.0f32
+    tr_def.lock_lin_axes = 1u8
+    tr_def.is_bullet = true
+    let tr_bul = pw_tr.spawn(tr_def)
+    let _ = pw_tr.step_on_terrain(slope, dt, 8u32)
+    assert std.f32.abs(pw_tr.bodies[tr_bul.id.to_u64()].pos.x - (-2.0f32)) < 1e-5f32
+    assert std.f32.abs(pw_tr.bodies[tr_bul.id.to_u64()].vel.x) < 1e-5f32
+    assert pw_tr.bodies[tr_bul.id.to_u64()].vel.y >= -0.01f32
+}
+
 
 
 

@@ -461,10 +461,6 @@ pub struct PhysicsWorld2D {
     broken_joints: Vec<BrokenJointEvent2D>
     bullet_count: u32
     ccd_adv_frac: Vec<f32>
-    ccd_pre_pos: Vec<math.Vec2>
-    ccd_pre_vel: Vec<math.Vec2>
-    ccd_pre_ang_vel: Vec<f32>
-    ccd_partner: Vec<u32>
     ccd_fast_bodies: Vec<u32>
     ccd_ov_bi: Vec<u32>
     ccd_ov_bj: Vec<u32>
@@ -1066,10 +1062,6 @@ pub fn PhysicsWorld2D.with_capacities(gravity: math.Vec2, max_bodies: u64, max_c
         broken_joints: Vec.with_capacity(jcap),
         bullet_count: 0u32,
         ccd_adv_frac: Vec.with_capacity(bcap),
-        ccd_pre_pos: Vec.with_capacity(bcap),
-        ccd_pre_vel: Vec.with_capacity(bcap),
-        ccd_pre_ang_vel: Vec.with_capacity(bcap),
-        ccd_partner: Vec.with_capacity(bcap),
         ccd_fast_bodies: Vec.with_capacity(bcap),
         ccd_ov_bi: Vec.with_capacity(64u64),
         ccd_ov_bj: Vec.with_capacity(64u64),
@@ -1278,10 +1270,6 @@ pub fn PhysicsWorld2D.add_body(mut w: PhysicsWorld2D, def: Body2DDef) -> Body2DI
             if slot < w.torques.len() { w.torques[slot] = 0.0f32 }
             if slot < w.body_no_collide_cnt.len() { w.body_no_collide_cnt[slot] = 0u16 }
             if slot < w.ccd_adv_frac.len() { w.ccd_adv_frac[slot] = 0.0f32 }
-            if slot < w.ccd_pre_pos.len() { w.ccd_pre_pos[slot] = def.pos }
-            if slot < w.ccd_pre_vel.len() { w.ccd_pre_vel[slot] = def.vel }
-            if slot < w.ccd_pre_ang_vel.len() { w.ccd_pre_ang_vel[slot] = if def.fixed_rotation { 0.0f32 } else { def.ang_vel } }
-            if slot < w.ccd_partner.len() { w.ccd_partner[slot] = 0xFFFFFFFFu32 }
         } else {
             return Body2DId.NONE
         }
@@ -1301,10 +1289,6 @@ pub fn PhysicsWorld2D.add_body(mut w: PhysicsWorld2D, def: Body2DDef) -> Body2DI
         w.torques.push(0.0f32)
         w.body_no_collide_cnt.push(0u16)
         w.ccd_adv_frac.push(0.0f32)
-        w.ccd_pre_pos.push(def.pos)
-        w.ccd_pre_vel.push(def.vel)
-        w.ccd_pre_ang_vel.push(if def.fixed_rotation { 0.0f32 } else { def.ang_vel })
-        w.ccd_partner.push(0xFFFFFFFFu32)
     }
     w.live_count = w.live_count + 1u64
     let stored_av = w.bodies[slot_idx.to_u64()].ang_vel
@@ -1341,7 +1325,6 @@ pub fn PhysicsWorld2D.remove_body(mut w: PhysicsWorld2D, id: Body2DId) -> bool {
     if idx < w.forces.len() { w.forces[idx] = math.Vec2.ZERO }
     if idx < w.torques.len() { w.torques[idx] = 0.0f32 }
     if idx < w.ccd_adv_frac.len() { w.ccd_adv_frac[idx] = 0.0f32 }
-    if idx < w.ccd_partner.len() { w.ccd_partner[idx] = 0xFFFFFFFFu32 }
     w.broadphase.remove_body(id.id)
     w.bodies[idx].gen = next_body_gen(w.bodies[idx].gen)
     w.free_list.push(id.id)
@@ -1792,50 +1775,6 @@ priv fn pw2d_min_body_extent(w: view PhysicsWorld2D, b: view Body2D) -> f32 {
     }
 }
 
-priv fn pw2d_purge_contact_pair(mut w: PhysicsWorld2D, ia: u32, ga: u32, ib: u32, gb: u32) {
-    let wc = 0u64
-    let nc = w.contacts.len()
-    let nvn = w.contact_pre_vn.len()
-    for ci in 0..nc {
-        let c = w.contacts[ci]
-        let match_fwd = c.body_a.id == ia && c.body_a.gen == ga && c.body_b.id == ib && c.body_b.gen == gb
-        let match_rev = c.body_a.id == ib && c.body_a.gen == gb && c.body_b.id == ia && c.body_b.gen == ga
-        if !match_fwd && !match_rev {
-            if wc != ci {
-                w.contacts[wc] = c
-                if ci < nvn && wc < nvn {
-                    w.contact_pre_vn[wc] = w.contact_pre_vn[ci]
-                }
-            }
-            wc = wc + 1u64
-        }
-    }
-    while w.contacts.len() > wc {
-        let _ = w.contacts.try_pop()
-    }
-    if nvn >= nc {
-        while w.contact_pre_vn.len() > wc {
-            let _ = w.contact_pre_vn.try_pop()
-        }
-    }
-    let wp = 0u64
-    let np = w.cur_contact_pairs.len()
-    for pi in 0..np {
-        let pk = w.cur_contact_pairs[pi]
-        let match_fwd = pk.ia == ia && pk.ga == ga && pk.ib == ib && pk.gb == gb
-        let match_rev = pk.ia == ib && pk.ga == gb && pk.ib == ia && pk.gb == ga
-        if !match_fwd && !match_rev {
-            if wp != pi {
-                w.cur_contact_pairs[wp] = pk
-            }
-            wp = wp + 1u64
-        }
-    }
-    while w.cur_contact_pairs.len() > wp {
-        let _ = w.cur_contact_pairs.try_pop()
-    }
-}
-
 priv fn pw2d_record_contact_pair_key(mut w: PhysicsWorld2D, ia: u32, ga: u32, ib: u32, gb: u32, pt: math.Vec2, n: math.Vec2, approach: f32, is_sens: bool) {
     let (a_id, a_gen, b_id, b_gen, nx, ny) = if ia <= ib {
         (ia, ga, ib, gb, n.x, n.y)
@@ -2009,14 +1948,6 @@ priv fn pw2d_resolve_ccd_hit(
         } else {
             w.ccd_adv_frac[best_j] = adv_mark
         }
-        if partner_untouched && i < w.ccd_partner.len() && w.ccd_partner[i] == 0xFFFFFFFFu32 {
-            w.ccd_partner[i] = best_j.to_u32() | 0x80000000u32
-            if bb.is_bullet && best_j < w.ccd_partner.len() && w.ccd_partner[best_j] == 0xFFFFFFFFu32 {
-                w.ccd_partner[best_j] = i.to_u32() | 0x80000000u32
-            }
-        }
-    } else if i < w.ccd_partner.len() && w.ccd_partner[i] == 0xFFFFFFFFu32 {
-        w.ccd_partner[i] = best_j.to_u32()
     }
     let pb_pos = if bb.kind == .Dynamic { w.bodies[best_j].pos } else { bb.pos }
     let pa_pos = w.bodies[i].pos
@@ -2128,31 +2059,85 @@ priv fn pw2d_commit_ccd_sensors(mut w: PhysicsWorld2D) {
     w.ccd_sens_py.clear()
 }
 
-priv fn pw2d_sweep_bullet_one(
+priv fn pw2d_compact_ccd_sensors_for(mut w: PhysicsWorld2D, bi_u32: u32, sens_base: u64, max_t: f64) {
+    let sens_cnt = w.ccd_sens_j.len()
+    let dst_s = sens_base
+    for sk in sens_base..sens_cnt {
+        if w.ccd_sens_bi[sk] != bi_u32 || w.ccd_sens_t[sk] <= max_t {
+            if dst_s != sk {
+                w.ccd_sens_bi[dst_s] = w.ccd_sens_bi[sk]
+                w.ccd_sens_j[dst_s] = w.ccd_sens_j[sk]
+                w.ccd_sens_t[dst_s] = w.ccd_sens_t[sk]
+                w.ccd_sens_nx[dst_s] = w.ccd_sens_nx[sk]
+                w.ccd_sens_ny[dst_s] = w.ccd_sens_ny[sk]
+                w.ccd_sens_px[dst_s] = w.ccd_sens_px[sk]
+                w.ccd_sens_py[dst_s] = w.ccd_sens_py[sk]
+            }
+            dst_s = dst_s + 1u64
+        }
+    }
+    while w.ccd_sens_j.len() > dst_s {
+        let _ = w.ccd_sens_bi.try_pop()
+        let _ = w.ccd_sens_j.try_pop()
+        let _ = w.ccd_sens_t.try_pop()
+        let _ = w.ccd_sens_nx.try_pop()
+        let _ = w.ccd_sens_ny.try_pop()
+        let _ = w.ccd_sens_px.try_pop()
+        let _ = w.ccd_sens_py.try_pop()
+    }
+}
+
+priv fn pw2d_init_ccd_scratch(mut w: PhysicsWorld2D, dt: f32) {
+    w.ccd_sens_bi.clear()
+    w.ccd_sens_j.clear()
+    w.ccd_sens_t.clear()
+    w.ccd_sens_nx.clear()
+    w.ccd_sens_ny.clear()
+    w.ccd_sens_px.clear()
+    w.ccd_sens_py.clear()
+    let n_bodies = w.bodies.len()
+    if w.ccd_adv_frac.len() < n_bodies {
+        w.ccd_adv_frac.reserve(n_bodies - w.ccd_adv_frac.len())
+        while w.ccd_adv_frac.len() < n_bodies { w.ccd_adv_frac.push(0.0f32) }
+    }
+    for i in 0..n_bodies {
+        w.ccd_adv_frac[i] = 0.0f32
+    }
+    w.ccd_fast_bodies.clear()
+    for i in 0..n_bodies {
+        let b = w.bodies[i]
+        if !b.alive || b.is_sleeping || b.kind == .Static { continue }
+        let spd = b.vel.length()
+        let min_ext = std.f32.max(pw2d_min_body_extent(w, b), 0.01f32)
+        if std.f32.is_finite(spd) && spd * dt > 0.25f32 * min_ext {
+            w.ccd_fast_bodies.push(i.to_u32())
+        }
+    }
+    w.ccd_ov_bi.clear()
+    w.ccd_ov_bj.clear()
+    w.ccd_ov_toi.clear()
+    w.ccd_ov_nx.clear()
+    w.ccd_ov_ny.clear()
+    w.ccd_ov_px.clear()
+    w.ccd_ov_py.clear()
+}
+
+priv fn pw2d_sweep_bullet_query(
     mut w: PhysicsWorld2D,
     i: u64,
     dt: f32,
     dt64: f64,
     scale: f64,
-    rest_thresh: f64,
     has_excl: bool,
     defer_sensors: bool,
-    skip_adv_dyn: bool,
-) {
+    replace_sens: bool,
+    allow_adv_dyn: bool,
+    min_toi: f64,
+) -> (bool, u64, f64, Vec2D, Vec2D, u64) {
     let n_bodies = w.bodies.len()
-    if i >= n_bodies || i >= w.ccd_adv_frac.len() || w.ccd_adv_frac[i] != 0.0f32 { return }
-    let ba = w.bodies[i]
-    if !ba.alive || ba.kind != .Dynamic || !ba.is_bullet || ba.is_sleeping || ba.is_sensor { return }
-    let spd = ba.vel.length()
-    let spin_a = if ba.fixed_rotation { 0.0f32 } else { std.f32.abs(ba.ang_vel) * dt }
-    let min_ext = std.f32.max(pw2d_min_body_extent(w, ba), 0.01f32)
-    let a_is_fast = (std.f32.is_finite(spd) && spd * dt > 0.25f32 * min_ext) || spin_a > 0.25f32
-    if !a_is_fast && w.ccd_fast_bodies.len() == 0u64 { return }
-    let ab = pw2d_body_aabb(w, ba)
-    if !ab.0 { return }
     let bi_u32 = i.to_u32()
     // Drop stale deferred sensor hits from Pass 1 for this bullet before re-sweeping against full range.
-    if defer_sensors {
+    if defer_sensors && replace_sens {
         let dst_p = 0u64
         let old_sc = w.ccd_sens_j.len()
         for sk in 0..old_sc {
@@ -2179,6 +2164,25 @@ priv fn pw2d_sweep_bullet_one(
             let _ = w.ccd_sens_py.try_pop()
         }
     }
+    let sens_base = w.ccd_sens_j.len()
+    if i >= n_bodies || i >= w.ccd_adv_frac.len() || w.ccd_adv_frac[i] != 0.0f32 {
+        return (false, n_bodies, 1.0, v2d(1.0, 0.0), v2d(0.0, 0.0), sens_base)
+    }
+    let ba = w.bodies[i]
+    if !ba.alive || ba.kind != .Dynamic || !ba.is_bullet || ba.is_sleeping || ba.is_sensor {
+        return (false, n_bodies, 1.0, v2d(1.0, 0.0), v2d(0.0, 0.0), sens_base)
+    }
+    let spd = ba.vel.length()
+    let spin_a = if ba.fixed_rotation { 0.0f32 } else { std.f32.abs(ba.ang_vel) * dt }
+    let min_ext = std.f32.max(pw2d_min_body_extent(w, ba), 0.01f32)
+    let a_is_fast = (std.f32.is_finite(spd) && spd * dt > 0.25f32 * min_ext) || spin_a > 0.25f32
+    if !a_is_fast && w.ccd_fast_bodies.len() == 0u64 {
+        return (false, n_bodies, 1.0, v2d(1.0, 0.0), v2d_from(ba.pos), sens_base)
+    }
+    let ab = pw2d_body_aabb(w, ba)
+    if !ab.0 {
+        return (false, n_bodies, 1.0, v2d(1.0, 0.0), v2d_from(ba.pos), sens_base)
+    }
     let cands: [u32; 256] = [0u32; 256]
     let ex = ba.vel.x * dt; let ey = ba.vel.y * dt
     let rot_pad = if spin_a > 0.25f32 { std.f32.max(ab.3 - ab.1, ab.4 - ab.2) * 0.5f32 } else { 0.0f32 }
@@ -2196,7 +2200,6 @@ priv fn pw2d_sweep_bullet_one(
     let best_j = n_bodies
     let best_n = v2d(1.0, 0.0)
     let best_pt = v2d_from(ba.pos)
-    let sens_base = w.ccd_sens_j.len()
     for ck in 0..total_tests {
         let j = if ck < n_cand {
             if nc < 256u64 { cands[ck].to_u64() } else { ck }
@@ -2206,8 +2209,7 @@ priv fn pw2d_sweep_bullet_one(
         if j == i || j >= n_bodies { continue }
         let bb = w.bodies[j]
         if !bb.alive { continue }
-        let bb_adv = bb.kind == .Dynamic && j < w.ccd_adv_frac.len() && w.ccd_adv_frac[j] != 0.0f32
-        if skip_adv_dyn && bb_adv { continue }
+        let bb_adv = allow_adv_dyn && bb.kind == .Dynamic && j < w.ccd_adv_frac.len() && w.ccd_adv_frac[j] != 0.0f32
         if ck >= n_cand {
             let abb = pw2d_body_aabb(w, bb)
             if !abb.0 { continue }
@@ -2265,7 +2267,7 @@ priv fn pw2d_sweep_bullet_one(
             wp_hit = v2d_add(pt, v2d_scale(v2d_from(bb.vel), ts * dt64))
         }
         if is_sens {
-            if h && toi >= 0.0 && toi <= best_toi && w.ccd_sens_j.len() < 4096u64 {
+            if h && toi >= 0.0 && (min_toi <= 0.0 || toi > min_toi) && toi <= best_toi && w.ccd_sens_j.len() < 4096u64 {
                 w.ccd_sens_bi.push(bi_u32)
                 w.ccd_sens_j.push(j.to_u32())
                 w.ccd_sens_t.push(toi)
@@ -2276,38 +2278,15 @@ priv fn pw2d_sweep_bullet_one(
             }
             continue
         }
-        if h && toi >= 0.0 && (toi < best_toi || (toi == best_toi && j < best_j)) {
+        if h && toi >= 0.0 && (min_toi <= 0.0 || toi > min_toi) && (toi < best_toi || (toi == best_toi && j < best_j)) {
             best_hit = true; best_toi = toi; best_j = j; best_n = n_ab
             best_pt = wp_hit
         }
     }
-    let sens_cnt = w.ccd_sens_j.len()
     if defer_sensors {
-        let dst_s = sens_base
-        for sk in sens_base..sens_cnt {
-            if w.ccd_sens_t[sk] <= best_toi {
-                if dst_s != sk {
-                    w.ccd_sens_bi[dst_s] = w.ccd_sens_bi[sk]
-                    w.ccd_sens_j[dst_s] = w.ccd_sens_j[sk]
-                    w.ccd_sens_t[dst_s] = w.ccd_sens_t[sk]
-                    w.ccd_sens_nx[dst_s] = w.ccd_sens_nx[sk]
-                    w.ccd_sens_ny[dst_s] = w.ccd_sens_ny[sk]
-                    w.ccd_sens_px[dst_s] = w.ccd_sens_px[sk]
-                    w.ccd_sens_py[dst_s] = w.ccd_sens_py[sk]
-                }
-                dst_s = dst_s + 1u64
-            }
-        }
-        while w.ccd_sens_j.len() > dst_s {
-            let _ = w.ccd_sens_bi.try_pop()
-            let _ = w.ccd_sens_j.try_pop()
-            let _ = w.ccd_sens_t.try_pop()
-            let _ = w.ccd_sens_nx.try_pop()
-            let _ = w.ccd_sens_ny.try_pop()
-            let _ = w.ccd_sens_px.try_pop()
-            let _ = w.ccd_sens_py.try_pop()
-        }
+        pw2d_compact_ccd_sensors_for(mut w, bi_u32, sens_base, best_toi)
     } else {
+        let sens_cnt = w.ccd_sens_j.len()
         for sk in sens_base..sens_cnt {
             if w.ccd_sens_t[sk] <= best_toi {
                 let sj_id = w.ccd_sens_j[sk]
@@ -2332,68 +2311,33 @@ priv fn pw2d_sweep_bullet_one(
             let _ = w.ccd_sens_py.try_pop()
         }
     }
-    if best_hit && best_j < n_bodies {
-        pw2d_resolve_ccd_hit(mut w, i, best_j, best_toi, best_n, best_pt, dt64, scale, rest_thresh)
+    (best_hit, best_j, best_toi, best_n, best_pt, sens_base)
+}
+
+priv fn pw2d_sweep_bullet_one(
+    mut w: PhysicsWorld2D,
+    i: u64,
+    dt: f32,
+    dt64: f64,
+    scale: f64,
+    rest_thresh: f64,
+    has_excl: bool,
+) {
+    let q = pw2d_sweep_bullet_query(mut w, i, dt, dt64, scale, has_excl, true, true, true, 0.0)
+    if q.0 && q.1 < w.bodies.len() {
+        pw2d_resolve_ccd_hit(mut w, i, q.1, q.2, q.3, q.4, dt64, scale, rest_thresh)
     }
 }
 
 priv fn pw2d_bullet_ccd(mut w: PhysicsWorld2D, grav: math.Vec2, dt: f32) {
-    pw2d_bullet_ccd_ex(mut w, grav, dt, false)
-}
-
-priv fn pw2d_bullet_ccd_ex(mut w: PhysicsWorld2D, grav: math.Vec2, dt: f32, defer_sensors: bool) {
-    w.ccd_sens_bi.clear()
-    w.ccd_sens_j.clear()
-    w.ccd_sens_t.clear()
-    w.ccd_sens_nx.clear()
-    w.ccd_sens_ny.clear()
-    w.ccd_sens_px.clear()
-    w.ccd_sens_py.clear()
     if w.bullet_count == 0u32 || !std.f32.is_finite(dt) || dt <= 0.0f32 { return }
     let n_bodies = w.bodies.len()
-    if w.ccd_adv_frac.len() < n_bodies {
-        w.ccd_adv_frac.reserve(n_bodies - w.ccd_adv_frac.len())
-        while w.ccd_adv_frac.len() < n_bodies { w.ccd_adv_frac.push(0.0f32) }
-    }
-    if w.ccd_pre_pos.len() < n_bodies {
-        w.ccd_pre_pos.reserve(n_bodies - w.ccd_pre_pos.len())
-        while w.ccd_pre_pos.len() < n_bodies { w.ccd_pre_pos.push(math.Vec2.ZERO) }
-    }
-    if w.ccd_pre_vel.len() < n_bodies {
-        w.ccd_pre_vel.reserve(n_bodies - w.ccd_pre_vel.len())
-        while w.ccd_pre_vel.len() < n_bodies { w.ccd_pre_vel.push(math.Vec2.ZERO) }
-    }
-    if w.ccd_pre_ang_vel.len() < n_bodies {
-        w.ccd_pre_ang_vel.reserve(n_bodies - w.ccd_pre_ang_vel.len())
-        while w.ccd_pre_ang_vel.len() < n_bodies { w.ccd_pre_ang_vel.push(0.0f32) }
-    }
-    if w.ccd_partner.len() < n_bodies {
-        w.ccd_partner.reserve(n_bodies - w.ccd_partner.len())
-        while w.ccd_partner.len() < n_bodies { w.ccd_partner.push(0xFFFFFFFFu32) }
-    }
-    for i in 0..n_bodies {
-        w.ccd_adv_frac[i] = 0.0f32
-        w.ccd_pre_pos[i] = w.bodies[i].pos
-        w.ccd_pre_vel[i] = w.bodies[i].vel
-        w.ccd_pre_ang_vel[i] = w.bodies[i].ang_vel
-        w.ccd_partner[i] = 0xFFFFFFFFu32
-    }
-    w.ccd_fast_bodies.clear()
-    for i in 0..n_bodies {
-        let b = w.bodies[i]
-        if !b.alive || b.is_sleeping || b.kind == .Static { continue }
-        let spd = b.vel.length()
-        let min_ext = std.f32.max(pw2d_min_body_extent(w, b), 0.01f32)
-        if std.f32.is_finite(spd) && spd * dt > 0.25f32 * min_ext {
-            w.ccd_fast_bodies.push(i.to_u32())
-        }
-    }
+    pw2d_init_ccd_scratch(mut w, dt)
     let scale = pw2d_world_scale(w, grav).to_f64()
     let g_mag = std.f64.sqrt(grav.x.to_f64() * grav.x.to_f64() + grav.y.to_f64() * grav.y.to_f64())
     let dt64 = dt.to_f64()
     let rest_thresh = g_mag * dt64 * 1.5
     let has_excl = w.no_collide_joints > 0u32
-    let cands: [u32; 256] = [0u32; 256]
 
     // Pass 1: collect earliest solid hits against unmodified t=0 poses so two bullets
     // targeting the same dynamic body resolve in chronological TOI order (zero target-skip).
@@ -2405,148 +2349,16 @@ priv fn pw2d_bullet_ccd_ex(mut w: PhysicsWorld2D, grav: math.Vec2, dt: f32, defe
     let hit_px: [f64; 64] = [0.0; 64]
     let hit_py: [f64; 64] = [0.0; 64]
     let hit_cnt = 0u64
-    w.ccd_ov_bi.clear()
-    w.ccd_ov_bj.clear()
-    w.ccd_ov_toi.clear()
-    w.ccd_ov_nx.clear()
-    w.ccd_ov_ny.clear()
-    w.ccd_ov_px.clear()
-    w.ccd_ov_py.clear()
 
     for i in 0..n_bodies {
-        let ba = w.bodies[i]
-        if !ba.alive || ba.kind != .Dynamic || !ba.is_bullet || ba.is_sleeping || ba.is_sensor { continue }
-        let spd = ba.vel.length()
-        let spin_a = if ba.fixed_rotation { 0.0f32 } else { std.f32.abs(ba.ang_vel) * dt }
-        let min_ext = std.f32.max(pw2d_min_body_extent(w, ba), 0.01f32)
-        let a_is_fast = (std.f32.is_finite(spd) && spd * dt > 0.25f32 * min_ext) || spin_a > 0.25f32
-        if !a_is_fast && w.ccd_fast_bodies.len() == 0u64 { continue }
-        let ab = pw2d_body_aabb(w, ba)
-        if !ab.0 { continue }
-        let ex = ba.vel.x * dt; let ey = ba.vel.y * dt
-        let rot_pad = if spin_a > 0.25f32 { std.f32.max(ab.3 - ab.1, ab.4 - ab.2) * 0.5f32 } else { 0.0f32 }
-        let pad = 0.1f32 * scale.to_f32() + rot_pad
-        let qx0 = std.f32.min(ab.1, ab.1 + ex) - pad
-        let qy0 = std.f32.min(ab.2, ab.2 + ey) - pad
-        let qx1 = std.f32.max(ab.3, ab.3 + ex) + pad
-        let qy1 = std.f32.max(ab.4, ab.4 + ey) + pad
-        let nc = if a_is_fast { w.broadphase.query_aabb(qx0, qy0, qx1, qy1, mut cands) } else { 0u64 }
-        let n_cand = if nc < 256u64 { nc } else { n_bodies }
-        let n_fast = w.ccd_fast_bodies.len()
-        let total_tests = n_cand + n_fast
-        let best_hit = false
-        let best_toi = 1.0
-        let best_j = n_bodies
-        let best_n = v2d(1.0, 0.0)
-        let best_pt = v2d_from(ba.pos)
-        let sens_base = w.ccd_sens_j.len()
-        for ck in 0..total_tests {
-            let j = if ck < n_cand {
-                if nc < 256u64 { cands[ck].to_u64() } else { ck }
-            } else {
-                w.ccd_fast_bodies[ck - n_cand].to_u64()
-            }
-            if j == i || j >= n_bodies { continue }
-            let bb = w.bodies[j]
-            if !bb.alive { continue }
-            if ck >= n_cand {
-                let abb = pw2d_body_aabb(w, bb)
-                if !abb.0 { continue }
-                let jex = bb.vel.x * dt; let jey = bb.vel.y * dt
-                let jx0 = std.f32.min(abb.1, abb.1 + jex)
-                let jy0 = std.f32.min(abb.2, abb.2 + jey)
-                let jx1 = std.f32.max(abb.3, abb.3 + jex)
-                let jy1 = std.f32.max(abb.4, abb.4 + jey)
-                if jx1 < qx0 || jx0 > qx1 || jy1 < qy0 || jy0 > qy1 { continue }
-            }
-            let (ok, is_sens) = pw2d_can_pair_bodies(ba, bb)
-            if !ok { continue }
-            if has_excl && i < w.body_no_collide_cnt.len() && j < w.body_no_collide_cnt.len()
-                && w.body_no_collide_cnt[i] > 0u16 && w.body_no_collide_cnt[j] > 0u16
-                && pw2d_pair_excluded_by_joint(w.joints, i.to_u32(), ba.gen, j.to_u32(), bb.gen)
-            {
-                continue
-            }
-            let rel_d = v2d((ba.vel.x.to_f64() - bb.vel.x.to_f64()) * dt64, (ba.vel.y.to_f64() - bb.vel.y.to_f64()) * dt64)
-            if v2d_len_sq(rel_d) <= 1e-12 && spin_a <= 0.25f32 && std.f32.abs(bb.ang_vel) * dt <= 0.25f32 { continue }
-            let (h, toi, n_ab, pt) = pw2d_sweep_bodies_toi_rot(w, ba, bb, rel_d, dt64, best_toi)
-            if is_sens {
-                if h && toi >= 0.0 && toi <= best_toi && w.ccd_sens_j.len() < 4096u64 {
-                    let wp_s = v2d_add(pt, v2d_scale(v2d_from(bb.vel), toi * dt64))
-                    w.ccd_sens_bi.push(i.to_u32())
-                    w.ccd_sens_j.push(j.to_u32())
-                    w.ccd_sens_t.push(toi)
-                    w.ccd_sens_nx.push(n_ab.x)
-                    w.ccd_sens_ny.push(n_ab.y)
-                    w.ccd_sens_px.push(wp_s.x)
-                    w.ccd_sens_py.push(wp_s.y)
-                }
-                continue
-            }
-            if h && toi >= 0.0 && (toi < best_toi || (toi == best_toi && j < best_j)) {
-                best_hit = true; best_toi = toi; best_j = j; best_n = n_ab
-                best_pt = v2d_add(pt, v2d_scale(v2d_from(bb.vel), toi * dt64))
-            }
-        }
-        // Only keep/emit sensors strictly reachable before the solid wall hit (no ghost sensors).
-        let sens_cnt = w.ccd_sens_j.len()
-        if defer_sensors {
-            let dst_s = sens_base
-            for sk in sens_base..sens_cnt {
-                if w.ccd_sens_t[sk] <= best_toi {
-                    if dst_s != sk {
-                        w.ccd_sens_bi[dst_s] = w.ccd_sens_bi[sk]
-                        w.ccd_sens_j[dst_s] = w.ccd_sens_j[sk]
-                        w.ccd_sens_t[dst_s] = w.ccd_sens_t[sk]
-                        w.ccd_sens_nx[dst_s] = w.ccd_sens_nx[sk]
-                        w.ccd_sens_ny[dst_s] = w.ccd_sens_ny[sk]
-                        w.ccd_sens_px[dst_s] = w.ccd_sens_px[sk]
-                        w.ccd_sens_py[dst_s] = w.ccd_sens_py[sk]
-                    }
-                    dst_s = dst_s + 1u64
-                }
-            }
-            while w.ccd_sens_j.len() > dst_s {
-                let _ = w.ccd_sens_bi.try_pop()
-                let _ = w.ccd_sens_j.try_pop()
-                let _ = w.ccd_sens_t.try_pop()
-                let _ = w.ccd_sens_nx.try_pop()
-                let _ = w.ccd_sens_ny.try_pop()
-                let _ = w.ccd_sens_px.try_pop()
-                let _ = w.ccd_sens_py.try_pop()
-            }
-        } else {
-            for sk in sens_base..sens_cnt {
-                if w.ccd_sens_t[sk] <= best_toi {
-                    let sj_id = w.ccd_sens_j[sk]
-                    let sj = sj_id.to_u64()
-                    if sj < n_bodies {
-                        pw2d_record_contact_pair_key(
-                            mut w, i.to_u32(), ba.gen, sj_id, w.bodies[sj].gen,
-                            math.Vec2.new(w.ccd_sens_px[sk].to_f32(), w.ccd_sens_py[sk].to_f32()),
-                            math.Vec2.new(w.ccd_sens_nx[sk].to_f32(), w.ccd_sens_ny[sk].to_f32()),
-                            0.0f32, true,
-                        )
-                    }
-                }
-            }
-            while w.ccd_sens_j.len() > sens_base {
-                let _ = w.ccd_sens_bi.try_pop()
-                let _ = w.ccd_sens_j.try_pop()
-                let _ = w.ccd_sens_t.try_pop()
-                let _ = w.ccd_sens_nx.try_pop()
-                let _ = w.ccd_sens_ny.try_pop()
-                let _ = w.ccd_sens_px.try_pop()
-                let _ = w.ccd_sens_py.try_pop()
-            }
-        }
-        if !best_hit || best_j >= n_bodies { continue }
+        let q = pw2d_sweep_bullet_query(mut w, i, dt, dt64, scale, has_excl, true, false, false, 0.0)
+        if !q.0 || q.1 >= n_bodies { continue }
         if hit_cnt < 64u64 && w.ccd_ov_bi.len() == 0u64 {
             hit_bi[hit_cnt] = i.to_u32()
-            hit_bj[hit_cnt] = best_j.to_u32()
-            hit_toi[hit_cnt] = best_toi
-            hit_nx[hit_cnt] = best_n.x; hit_ny[hit_cnt] = best_n.y
-            hit_px[hit_cnt] = best_pt.x; hit_py[hit_cnt] = best_pt.y
+            hit_bj[hit_cnt] = q.1.to_u32()
+            hit_toi[hit_cnt] = q.2
+            hit_nx[hit_cnt] = q.3.x; hit_ny[hit_cnt] = q.3.y
+            hit_px[hit_cnt] = q.4.x; hit_py[hit_cnt] = q.4.y
             hit_cnt = hit_cnt + 1u64
         } else {
             if w.ccd_ov_bi.len() == 0u64 {
@@ -2556,8 +2368,8 @@ priv fn pw2d_bullet_ccd_ex(mut w: PhysicsWorld2D, grav: math.Vec2, dt: f32, defe
                 }
             }
             if w.ccd_ov_bi.len() < 4096u64 {
-                w.ccd_ov_bi.push(i.to_u32()); w.ccd_ov_bj.push(best_j.to_u32()); w.ccd_ov_toi.push(best_toi)
-                w.ccd_ov_nx.push(best_n.x); w.ccd_ov_ny.push(best_n.y); w.ccd_ov_px.push(best_pt.x); w.ccd_ov_py.push(best_pt.y)
+                w.ccd_ov_bi.push(i.to_u32()); w.ccd_ov_bj.push(q.1.to_u32()); w.ccd_ov_toi.push(q.2)
+                w.ccd_ov_nx.push(q.3.x); w.ccd_ov_ny.push(q.3.y); w.ccd_ov_px.push(q.4.x); w.ccd_ov_py.push(q.4.y)
             }
         }
     }
@@ -2589,13 +2401,14 @@ priv fn pw2d_bullet_ccd_ex(mut w: PhysicsWorld2D, grav: math.Vec2, dt: f32, defe
             if bi >= n_bodies || bj >= n_bodies { continue }
             if w.ccd_adv_frac[bi] != 0.0f32 { continue }
             if any_resolved || w.ccd_adv_frac[bj] != 0.0f32 {
-                pw2d_sweep_bullet_one(mut w, bi, dt, dt64, scale, rest_thresh, has_excl, defer_sensors, false)
+                pw2d_sweep_bullet_one(mut w, bi, dt, dt64, scale, rest_thresh, has_excl)
                 any_resolved = true
                 continue
             }
             pw2d_resolve_ccd_hit(mut w, bi, bj, w.ccd_ov_toi[hk], v2d(w.ccd_ov_nx[hk], w.ccd_ov_ny[hk]), v2d(w.ccd_ov_px[hk], w.ccd_ov_py[hk]), dt64, scale, rest_thresh)
             any_resolved = true
         }
+        pw2d_commit_ccd_sensors(mut w)
         return
     }
     for a in 1u64..hit_cnt {
@@ -2622,13 +2435,14 @@ priv fn pw2d_bullet_ccd_ex(mut w: PhysicsWorld2D, grav: math.Vec2, dt: f32, defe
         if bi >= n_bodies || bj >= n_bodies { continue }
         if w.ccd_adv_frac[bi] != 0.0f32 { continue }
         if any_resolved || w.ccd_adv_frac[bj] != 0.0f32 {
-            pw2d_sweep_bullet_one(mut w, bi, dt, dt64, scale, rest_thresh, has_excl, defer_sensors, false)
+            pw2d_sweep_bullet_one(mut w, bi, dt, dt64, scale, rest_thresh, has_excl)
             any_resolved = true
             continue
         }
         pw2d_resolve_ccd_hit(mut w, bi, bj, hit_toi[hk], v2d(hit_nx[hk], hit_ny[hk]), v2d(hit_px[hk], hit_py[hk]), dt64, scale, rest_thresh)
         any_resolved = true
     }
+    pw2d_commit_ccd_sensors(mut w)
 }
 
 priv fn pw2d_capture_pre_solve_vn(mut w: PhysicsWorld2D) {

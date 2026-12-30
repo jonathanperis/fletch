@@ -5653,7 +5653,8 @@ priv fn apply_bullet_ccd_bodies(mut w: PhysicsWorld3D) {
             let nudge = std.f32.min(0.004f32, min_ext * 0.1f32)
             let n_out = dv_to_v3(hit_n)
             let hit_p = dv_to_v3(dv_add(dv_from_v3(p0), dv_scale(da64, best_t)))
-            let np = hit_p.add(n_out.scale(nudge))
+            let np_raw = hit_p.add(n_out.scale(nudge))
+            let np = p0.add(apply_axis_lock_v3(np_raw.sub(p0), ba.lock_lin_axes))
             if np.is_finite() {
                 w.ccd_pos_scratch[bi] = np
             }
@@ -5663,19 +5664,23 @@ priv fn apply_bullet_ccd_bodies(mut w: PhysicsWorld3D) {
                 let rel_v = ba_c.vel.sub(bb_c.vel)
                 let vn = rel_v.dot(n_out)
                 if vn < 0.0f32 && std.f32.is_finite(vn) {
-                    let ima = ba_c.inv_mass
-                    let imb = if bb_c.kind == .Dynamic { bb_c.inv_mass } else { 0.0f32 }
+                    let ima = eff_inv_m_along(ba_c.inv_mass, ba_c.lock_lin_axes, n_out)
+                    let imb = if bb_c.kind == .Dynamic { eff_inv_m_along(bb_c.inv_mass, bb_c.lock_lin_axes, n_out) } else { 0.0f32 }
                     let isum = ima + imb
                     if isum > 0.0f32 && std.f32.is_finite(isum) {
                         let e = if -vn > 0.5f32 { std.num.max(ba_c.restitution, bb_c.restitution) } else { 0.0f32 }
                         let j_imp = (-(1.0f32 + e) * vn) / isum
                         if std.f32.is_finite(j_imp) {
-                            let nva = apply_axis_lock_v3(ba_c.vel.add(n_out.scale(j_imp * ima)), ba_c.lock_lin_axes)
-                            if nva.is_finite() { w.bodies[bi].vel = nva }
+                            if ima > 0.0f32 {
+                                let nva = apply_axis_lock_v3(ba_c.vel.add(n_out.scale(j_imp * ba_c.inv_mass)), ba_c.lock_lin_axes)
+                                if nva.is_finite() { w.bodies[bi].vel = nva }
+                            }
                             if imb > 0.0f32 {
                                 wake_body_idx(mut w, hit_bj)
-                                let nvb = apply_axis_lock_v3(bb_c.vel.sub(n_out.scale(j_imp * imb)), bb_c.lock_lin_axes)
+                                let nvb = apply_axis_lock_v3(bb_c.vel.sub(n_out.scale(j_imp * bb_c.inv_mass)), bb_c.lock_lin_axes)
                                 if nvb.is_finite() { w.bodies[hit_bj].vel = nvb }
+                            } else if bb_c.kind == .Dynamic && bb_c.is_sleeping {
+                                wake_body_idx(mut w, hit_bj)
                             }
                         }
                     }
@@ -8705,14 +8710,20 @@ priv fn apply_terrain_bullet_ccd(mut w: PhysicsWorld3D, terrain: view fletch_3d.
             let th = terrain.raycast(ray, d_len)
             // Only pull closer within [0, d_len] on downward-facing terrain hits so Body3D wall clamps hold.
             if th.hit && th.t >= 0.0f32 && th.t <= d_len && delta.dot(th.normal) < 0.0f32 {
-                let target_p = th.point.add(th.normal.scale(std.f32.max(0.0f32, min_ext - 0.004f32)))
+                let raw_target = th.point.add(th.normal.scale(std.f32.max(0.0f32, min_ext - 0.004f32)))
+                let target_p = p0.add(apply_axis_lock_v3(raw_target.sub(p0), ba.lock_lin_axes))
                 if target_p.is_finite() { w.bodies[bi].pos = target_p }
                 let vn = ba.vel.dot(th.normal)
                 if vn < 0.0f32 && std.f32.is_finite(vn) {
                     let ra = if std.f32.is_finite(ba.restitution) { std.f32.clamp(ba.restitution, 0.0f32, 1.0f32) } else { 0.0f32 }
                     let e = if -vn > 0.5f32 { std.f32.max(ra, 0.15f32) } else { 0.0f32 }
-                    let nva = apply_axis_lock_v3(ba.vel.add(th.normal.scale(-(1.0f32 + e) * vn)), ba.lock_lin_axes)
-                    if nva.is_finite() { w.bodies[bi].vel = nva }
+                    let n_eff = apply_axis_lock_v3(th.normal, ba.lock_lin_axes)
+                    let n_eff_lsq = n_eff.dot(n_eff)
+                    if n_eff_lsq > 1e-8f32 {
+                        let dv = -(1.0f32 + e) * vn / n_eff_lsq
+                        let nva = apply_axis_lock_v3(ba.vel.add(n_eff.scale(dv)), ba.lock_lin_axes)
+                        if nva.is_finite() { w.bodies[bi].vel = nva }
+                    }
                 }
             }
         }
