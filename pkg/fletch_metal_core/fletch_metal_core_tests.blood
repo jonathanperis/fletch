@@ -85,6 +85,7 @@ priv struct MockMetalState {
     events: Vec<MetalEvent> = []
     events_drained: bool = false
     pads: Vec<MetalGamepad> = []
+    mat_map_calls: u32 = 0u32
 }
 
 priv layer MockMetalSys(state: Shared<Mutex<MockMetalState>>): MetalSys {
@@ -223,7 +224,9 @@ priv layer MockMetalSys(state: Shared<Mutex<MockMetalState>>): MetalSys {
     fn set_custom_shader_3d_slot(_handle: u64, _si: u32, _ts: u32, _tg: u32) {}
     fn clear_custom_shader_3d(_handle: u64) {}
     fn tex_is_valid(_handle: u64, _slot: u32, gen: u32) -> i32 { if gen != 0u32 { 1 } else { 0 } }
-    fn set_material_maps(_handle: u64, _ns: u32, _ng: u32, _ms: u32, _mg: u32, _es: u32, _eg: u32) {}
+    fn set_material_maps(_handle: u64, _ns: u32, _ng: u32, _ms: u32, _mg: u32, _es: u32, _eg: u32) {
+        Shared.with_mutex(state) { mut s => s.mat_map_calls = s.mat_map_calls + 1u32 }
+    }
     fn draw_skybox_3d(_handle: u64, _su: MetalSkyboxUniforms, _e: MetalEnvShadowUniforms) -> i32 { 1 }
     fn submit_batch_3d_inst(_handle: u64, _v: [fletch_3d.Vertex3D], _i: [u32], _c: [MetalDrawCmd], _in: [fletch_3d.Instance3D], _u: MetalUniforms3D) -> i32 { 1 }
     fn mesh_create(_handle: u64, _v: [fletch_3d.Vertex3D], _i: [u32]) -> u64 { 0u64 }
@@ -354,9 +357,25 @@ test "MetalContext mock readback sizing, readback abort, push_mesh_2d, and shado
         let v0 = fletch_2d.Vertex2D.solid(math.Vec2.ZERO, fletch_core.WHITE)
         ctx.push_mesh_2d_impl([v0, v0, v0], [0u32, 1u32, 2u32], fletch_core.TextureId.NONE)
         assert ctx.frame_failed
+        // Verify ambient/emissive non-negative finite clamping and pbr_maps_dirty re-bind.
+        let neg_rig = fletch_3d.LightRig.default()
+        neg_rig.ambient_strength = -2.5f32
+        let neg_mat = fletch_3d.Material3D.default()
+        neg_mat.emissive_strength = -1.25f32
+        let test_cam = fletch_3d.Camera3D { position: math.Vec3.new(0.0f32, 0.0f32, 5.0f32) }
+        let u_neg = uniforms_from_camera(test_cam, neg_rig, neg_mat, fletch_3d.PbrMaterialMaps.default(), 64u32, 64u32)
+        assert u_neg.ambient[3u64] == 0.0f32 && u_neg.mat_pbr[3u64] == 0.0f32
+        let nan_rig = fletch_3d.LightRig.default()
+        nan_rig.ambient_strength = 0.0f32 / 0.0f32
+        let nan_mat = fletch_3d.Material3D.default()
+        nan_mat.emissive_strength = 0.0f32 / 0.0f32
+        let u_nan = uniforms_from_camera(test_cam, nan_rig, nan_mat, fletch_3d.PbrMaterialMaps.default(), 64u32, 64u32)
+        assert u_nan.ambient[3u64] == 0.0f32 && u_nan.mat_pbr[3u64] == 0.0f32
+        ctx.pbr_maps_dirty = true
+        ctx.set_material_maps_3d(fletch_3d.PbrMaterialMaps.default())
         ctx.destroy()
     }
     Shared.release_mutex_with(move st2) { move s =>
-        assert s.destroys == 1u32
+        assert s.destroys == 1u32 && s.mat_map_calls == 1u32
     }
 }

@@ -434,12 +434,12 @@ static const char *const kFletchMetalShaderSource =
     "        float3 v_base = v_hdr ? fletch_srgb_to_linear3(base_rgb) : base_rgb;\n"
     "        float3 v_em = v_hdr ? fletch_srgb_to_linear3(u.mat_emissive.xyz) : u.mat_emissive.xyz;\n"
     "        float3 spec_tint = float3(1.0f) + (v_base - float3(1.0f)) * metal;\n"
-    "        float3 other = v_base * (u.ambient.xyz * u.ambient.w);\n"
+    "        float3 other = v_base * (u.ambient.xyz * max(u.ambient.w, 0.0f));\n"
     "        float3 dir0 = fletch_eval_light(wpos, nn, vdir, v_base, diff_factor, spec_tint, shininess, u.mat_pbr.z, u.l0_pos_kind, u.l0_dir_range, u.l0_color_int, u.l0_cone);\n"
     "        other += fletch_eval_light(wpos, nn, vdir, v_base, diff_factor, spec_tint, shininess, u.mat_pbr.z, u.l1_pos_kind, u.l1_dir_range, u.l1_color_int, u.l1_cone);\n"
     "        other += fletch_eval_light(wpos, nn, vdir, v_base, diff_factor, spec_tint, shininess, u.mat_pbr.z, u.l2_pos_kind, u.l2_dir_range, u.l2_color_int, u.l2_cone);\n"
     "        other += fletch_eval_light(wpos, nn, vdir, v_base, diff_factor, spec_tint, shininess, u.mat_pbr.z, u.l3_pos_kind, u.l3_dir_range, u.l3_color_int, u.l3_cone);\n"
-    "        other += v_em * u.mat_pbr.w;\n"
+    "        other += v_em * max(u.mat_pbr.w, 0.0f);\n"
     "        if (env.shadow_params.x < 0.5f) {\n"
     "            float3 sum = other + dir0;\n"
     "            float v_max = v_hdr ? 65504.0f : 1.0f;\n"
@@ -715,7 +715,7 @@ static const char *const kFletchMetalShaderSource =
     "        float3 vd = u.camera_pos.xyz - in.wpos;\n"
     "        float vl = length(vd);\n"
     "        float3 vdir = (vl > 1e-8f) ? (vd / vl) : float3(0.0f, 0.0f, 1.0f);\n"
-    "        float3 lit = base_rgb * (u.ambient.xyz * u.ambient.w * ao);\n"
+    "        float3 lit = base_rgb * (u.ambient.xyz * max(u.ambient.w, 0.0f) * ao);\n"
     "        int ecnt = min(int(ext.extra_meta.x + 0.5f), 12);\n"
     "        if (ggx_on) {\n"
     "            lit += fletch_eval_ggx_light(in.wpos, nn, vdir, base_rgb, eff_metal, eff_rough, ext, u.l0_pos_kind, u.l0_dir_range, u.l0_color_int, u.l0_cone) * sh;\n"
@@ -758,7 +758,7 @@ static const char *const kFletchMetalShaderSource =
     "                lit += (base_rgb * hemi * 0.5f * ao + env_s * sw) * env.sky_horizon.w;\n"
     "            }\n"
     "        }\n"
-    "        float3 em = (lin_col ? fletch_srgb_to_linear3(u.mat_emissive.xyz) : u.mat_emissive.xyz) * u.mat_pbr.w;\n"
+    "        float3 em = (lin_col ? fletch_srgb_to_linear3(u.mat_emissive.xyz) : u.mat_emissive.xyz) * max(u.mat_pbr.w, 0.0f);\n"
     "        if ((pbr_flags & 4) != 0) {\n"
     "            em *= em_tex.sample(s_em, in.uv).xyz;\n"
     "        }\n"
@@ -1576,7 +1576,7 @@ static id<MTLTexture> lookup_texture_and_sampler(
         return ctx->whiteTex;
     }
     FletchTexSlot *s = &ctx->texSlots[slot];
-    if (!s->alive || s->gen != gen || s->tex == nil) {
+    if (!s->alive || s->gen != gen || s->is_depth || s->tex == nil) {
         if (outSampler != NULL) *outSampler = ctx->samplers[0];
         return ctx->whiteTex;
     }
@@ -3863,9 +3863,14 @@ static int32_t tex_destroy_internal(uint64_t handle, uint32_t slot, uint32_t gen
                 ctx->shader2dAuxGen[ai] = 0u;
             }
         }
+        if (ctx->customSceneDepthSlot == slot && ctx->customSceneDepthGen == gen) {
+            ctx->customSceneDepthSlot = 0u;
+            ctx->customSceneDepthGen = 0u;
+        }
         s->tex = nil;
         s->alive = 0u;
         s->rt_owned = 0u;
+        s->is_depth = 0u;
         s->gen = (s->gen == UINT32_MAX) ? 1u : (s->gen + 1u);
         if (ctx->texFreeLen >= ctx->texFreeCap) {
             size_t newCap = ctx->texFreeCap * 2u;
@@ -3939,6 +3944,9 @@ int32_t FLETCH_MTL_FN(begin_frame)(uint64_t handle, uint8_t r, uint8_t g, uint8_
             end_active_encoder(ctx);
             [ctx->currentCmdBuf commit];
             [ctx->currentCmdBuf waitUntilCompleted];
+            if (ctx->epochObj != nil) {
+                fletch_epoch_advance(ctx->epochObj, ctx->frameSeq);
+            }
             ctx->currentCmdBuf = nil;
             ctx->currentDrawable = nil;
         }
@@ -5010,8 +5018,13 @@ static id<MTLBuffer> resolve_skin_bone_buf_for_draw(
     size_t start = (ctx->skinBoneOff[ringSlot] + 255u) & ~(size_t)255u;
     size_t need = 4096u;
     if (ctx->skinBoneBuf[ringSlot] == nil || start + need > ctx->skinBoneCap[ringSlot]) {
-        size_t newCap = ctx->skinBoneCap[ringSlot] == 0u ? 65536u : ctx->skinBoneCap[ringSlot] * 2u;
+        size_t maxLen = (size_t)ctx->device.maxBufferLength;
+        if (need > maxLen) return nil;
+        size_t curCap = ctx->skinBoneCap[ringSlot];
+        size_t newCap = curCap == 0u ? 65536u : (curCap > SIZE_MAX / 2u ? maxLen : curCap * 2u);
         if (newCap < need) newCap = need;
+        if (newCap > maxLen) newCap = maxLen;
+        if (need > newCap) return nil;
         id<MTLBuffer> nb = [ctx->device newBufferWithLength:newCap options:MTLResourceStorageModeShared];
         if (nb == nil) return nil;
         ctx->skinBoneBuf[ringSlot] = nb;
