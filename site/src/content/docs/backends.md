@@ -17,7 +17,7 @@ All OS, GPU, and audio FFI lives strictly inside thin backend packages. Every ba
 | [`fletch_win`](/fletch/api/fletch_win/) | Windows x64 | Direct3D 11 (WARP fallback, 2D staging ring) | WASAPI event pull | Win32 + XInput | Tier 1 (CI WARP) |
 | [`fletch_web`](/fletch/api/fletch_web/) | Wasm32 | WebGPU · WebGL2 · Canvas2D | `AudioWorklet` (`1024`-frame) | DOM KB/Mouse/Touch/Gamepad | Tier 1 (ThinLTO + verify.mjs; `--ci-software` in CI, WebGPU on GPU hosts) |
 | [`fletch_ios`](/fletch/api/fletch_ios/) | iOS arm64 / Sim | Metal (`UIKit` staticlib) | CoreAudio `AudioUnit` pull | `UITouch` (10) + `GCController` | Tier 2 Experimental (compile/link + ASan) |
-| [`fletch_android`](/fletch/api/fletch_android/) | Android arm64 | Vulkan 1.0/1.1 + `shaderc` (NDK) | `AAudio` pull | `AMotionEvent` + `AKeyEvent` | Tier 2 Experimental (NDK compile + host ASan) |
+| [`fletch_android`](/fletch/api/fletch_android/) | Android arm64 | Vulkan 1.0 + `shaderc` (NDK) | `AAudio` pull | `AMotionEvent` + `AKeyEvent` | Tier 2 Experimental (NDK compile + host ASan) |
 
 All six hardware GPU backends (Tier 1 CI + Tier 2 Experimental) support `PbrMaterialMaps` with dedicated per-map samplers, Cook-Torrance GGX / clearcoat / wrap-SSS, distance + height fog, 16 local lights, 2-cascade CSM / PCSS soft shadows, custom WGSL `Shader3D`, hardware GPU skeletal skinning (`64` bones), procedural skyboxes and IBL, GPU instancing, KTX2 compressed textures, linear HDR `RGBA16F` + readable `Depth32F` targets, `4×` MSAA offscreen targets, all 16 `PostFxKind` presets, and 2D indie craft primitives (`ShaderQuad2D`, `BlendMode.Screen`/`.Subtract`, stencil masking, `sample_screen`, and `sample_aux(0..3)`).
 

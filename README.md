@@ -89,7 +89,7 @@ Callback names by backend: `fletch_mac_audio_pull_cb`, `fletch_ios_audio_pull_cb
 | Windows x64 | `pkg/fletch_win` | Direct3D 11 (WARP fallback) | WASAPI event pull | Tier 1 (CI WARP) |
 | Web (Wasm32) | `pkg/fletch_web` | WebGPU · WebGL2 · Canvas2D | `AudioWorklet` | Tier 1 (CI ThinLTO + verifier) |
 | iOS arm64 / Sim | `pkg/fletch_ios` | Metal (`UIKit` staticlib) | CoreAudio `AudioUnit` pull | Tier 2 Experimental (compile/link + ASan only) |
-| Android arm64 | `pkg/fletch_android` | Vulkan 1.0/1.1 + `shaderc` (NDK) | `AAudio` pull | Tier 2 Experimental (NDK compile + host ASan only) |
+| Android arm64 | `pkg/fletch_android` | Vulkan 1.0 + `shaderc` (NDK) | `AAudio` pull | Tier 2 Experimental (NDK compile + host ASan only) |
 
 ## Package Architecture
 
