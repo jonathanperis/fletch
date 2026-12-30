@@ -117,6 +117,11 @@ pub fn WinContext.try_recover_device(mut ctx: WinContext) -> bool needs { WinSys
     ctx.postfx_cache = [fletch_core.ShaderId.NONE; 16]
     ctx.shadow_active = false
     ctx.shadow_failed = false
+    ctx.shadow_cfg.enabled = false
+    ctx.csm_cfg.enabled = false
+    ctx.blend_mode = .Alpha
+    ctx.stencil_mode = .Off
+    ctx.render_state_3d_active = false
     ctx.has_ibl = false
     ctx.frame_failed = !ok
     if ok && ctx.offscreen {
@@ -364,7 +369,10 @@ pub fn WinContext.begin_shadow_cascade_3d(mut ctx: WinContext, cascade: u32, con
 pub fn WinContext.load_shader_3d_wgsl(mut ctx: WinContext, id: str, source: str) -> fletch_core.Shader3DId needs { WinSys } fails { fletch_2d.ShaderError } {
     if ctx.handle == 0u64 { fail fletch_2d.ShaderError.InvalidShader }
     let sid = ctx.shaders_3d.load_wgsl(id, source)?
-    if !is_d3d_live(ctx) { return sid }
+    if !is_d3d_live(ctx) {
+        let _ = ctx.shaders_3d.remove(sid)
+        fail fletch_2d.ShaderError.CompileFailed { message: "D3D11 device is inactive" }
+    }
     let .Some(hlsl) = ctx.shaders_3d.emit_hlsl50(sid) else {
         let _ = ctx.shaders_3d.remove(sid)
         fail fletch_2d.ShaderError.CompileFailed { message: "failed to emit HLSL 5.0 3D shader" }
@@ -1059,6 +1067,10 @@ priv fn WinContext.load_render_texture_ex(ctx: WinContext, rt_w: u32, rt_h: u32,
     let tp = WinSys.rt_tex_packed(ctx.handle, slot, gen)
     let ts = (tp & 0xFFFFFFFFu64).to_u32()
     let tg = (tp >> 32u64).to_u32()
+    if tp == 0u64 || tg == 0u32 {
+        let _ = WinSys.rt_destroy(ctx.handle, slot, gen)
+        return fletch_core.RenderTextureId.NONE
+    }
     let dp = WinSys.rt_depth_tex_packed(ctx.handle, slot, gen)
     let ds = (dp & 0xFFFFFFFFu64).to_u32()
     let dg = (dp >> 32u64).to_u32()
@@ -2073,8 +2085,12 @@ pub layer fletch_win.Window(title: str, width: u32, height: u32): fletch_2d.Draw
         Shared.with_mutex(state) { mut ctx =>
             if ctx.handle != 0u64 && new_w > 0u32 && new_h > 0u32 {
                 WinSys.set_size(ctx.handle, new_w, new_h)
-                ctx.width = new_w
-                ctx.height = new_h
+                let rw = WinSys.width(ctx.handle)
+                let rh = WinSys.height(ctx.handle)
+                if rw > 0u32 && rh > 0u32 {
+                    ctx.width = rw
+                    ctx.height = rh
+                }
             }
         }
     }

@@ -534,8 +534,8 @@ uint64_t fletch_android_audio_create(uint32_t sample_rate, int32_t headless_null
     atomic_init(&ac->audio_live, 0);
     ac->sample_rate = sr;
     ac->headless = headless_null;
-    uint32_t usable_cap = headless_null ? sr : 1024u;
-    ac->target_fill = (usable_cap < 1024u) ? (usable_cap / 2u) : 512u;
+    uint32_t usable_cap = headless_null ? sr : 4096u;
+    ac->target_fill = (usable_cap < 1024u) ? (usable_cap / 2u) : 1024u;
     if (ac->target_fill < 128u) ac->target_fill = usable_cap;
     if (!fletch_spsc_init(&ac->spsc, usable_cap)) {
         fletch_aligned64_free(ac);

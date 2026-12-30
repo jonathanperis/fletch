@@ -484,6 +484,7 @@ int32_t fletch_mac_submit_mesh_3d(
 );
 int32_t fletch_mac_end_frame(uint64_t handle);
 int32_t fletch_mac_offscreen_readback(uint64_t handle, uint8_t *out_rgba, size_t out_len);
+uint64_t fletch_mac_window_readback_size(uint64_t handle);
 int32_t fletch_mac_window_readback(uint64_t handle, uint8_t *out_rgba, size_t out_len);
 
 uint64_t fletch_mac_audio_create(uint32_t sample_rate, int32_t headless_null);

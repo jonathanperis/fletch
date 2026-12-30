@@ -1194,7 +1194,7 @@ static const char *const kFletchVkFs3D =
     "    float th = float(i) * 2.39996323 + rot;\n"
     "    return vec2(cos(th) * r, sin(th) * r);\n"
     "}\n"
-    "vec3 applyFog(vec3 col, vec3 wpos, vec3 camPos, float maxRgb) {\n"
+    "vec3 applyFog(vec3 col, vec3 wpos, vec3 camPos, float maxRgb, bool linCol) {\n"
     "    float mode = ext.fog_color_mode.w;\n"
     "    if (mode < 0.5 || ext.fog_height.z <= 0.0) return col;\n"
     "    float dist = length(wpos - camPos);\n"
@@ -1213,7 +1213,7 @@ static const char *const kFletchVkFs3D =
     "        fh = clamp(exp(-dy * ext.fog_params.w) * ext.fog_height.y * (1.0 - exp(-dist * 0.08)), 0.0, 1.0);\n"
     "    }\n"
     "    float ff = clamp(max(fd, fh), 0.0, ext.fog_height.z);\n"
-    "    vec3 fcol = maxRgb > 1.5 ? srgbToLin3(ext.fog_color_mode.xyz) : ext.fog_color_mode.xyz;\n"
+    "    vec3 fcol = linCol ? srgbToLin3(ext.fog_color_mode.xyz) : ext.fog_color_mode.xyz;\n"
     "    if (ext.fog_height.w > 0.0) {\n"
     "        fcol = mix(fcol, evalSky(wpos - camPos, maxRgb), ext.fog_height.w);\n"
     "    }\n"
@@ -1404,7 +1404,7 @@ static const char *const kFletchVkFs3D =
     "            em *= texture(u_em_tex, v_uv).rgb;\n"
     "        }\n"
     "        lit += em;\n"
-    "        lit = applyFog(lit, v_wpos, u.camera_pos.xyz, max_rgb);\n"
+    "        lit = applyFog(lit, v_wpos, u.camera_pos.xyz, max_rgb, linCol);\n"
     "        o_col = vec4(clamp(lit, 0.0, max_rgb), clamp(v_alpha * alb.a, 0.0, 1.0));\n"
     "#ifndef FLETCH_OPAQUE_3D\n"
     "        if (o_col.a <= 0.0) discard;\n"
@@ -6715,6 +6715,7 @@ uint64_t FLETCH_VK_FN(rt_create_ex)(uint64_t handle, uint32_t w, uint32_t h, uin
             .layers = 1u,
         };
         if (vkCreateFramebuffer(win->vk_dev, &fbci, NULL, &rt->fb) != VK_SUCCESS) {
+            if (rt->depth_fb_view != VK_NULL_HANDLE) { vkDestroyImageView(win->vk_dev, rt->depth_fb_view, NULL); rt->depth_fb_view = VK_NULL_HANDLE; }
             if (dgen != 0u) {
                 rt->depth_img = VK_NULL_HANDLE; rt->depth_mem = VK_NULL_HANDLE; rt->depth_view = VK_NULL_HANDLE;
                 (void)vk_tex_destroy_internal(handle, dslot, dgen, 1);
@@ -6741,6 +6742,7 @@ uint64_t FLETCH_VK_FN(rt_create_ex)(uint64_t handle, uint32_t w, uint32_t h, uin
             if (rt->msaa_color_view != VK_NULL_HANDLE) { vkDestroyImageView(win->vk_dev, rt->msaa_color_view, NULL); rt->msaa_color_view = VK_NULL_HANDLE; }
             if (rt->msaa_color_img != VK_NULL_HANDLE) { vkDestroyImage(win->vk_dev, rt->msaa_color_img, NULL); rt->msaa_color_img = VK_NULL_HANDLE; }
             if (rt->msaa_color_mem != VK_NULL_HANDLE) { vkFreeMemory(win->vk_dev, rt->msaa_color_mem, NULL); rt->msaa_color_mem = VK_NULL_HANDLE; }
+            if (rt->depth_fb_view != VK_NULL_HANDLE) { vkDestroyImageView(win->vk_dev, rt->depth_fb_view, NULL); rt->depth_fb_view = VK_NULL_HANDLE; }
             if (dgen != 0u) {
                 rt->depth_img = VK_NULL_HANDLE; rt->depth_mem = VK_NULL_HANDLE; rt->depth_view = VK_NULL_HANDLE;
                 (void)vk_tex_destroy_internal(handle, dslot, dgen, 1);

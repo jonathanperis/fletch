@@ -74,6 +74,10 @@ priv struct MockMetalState {
     rt_depth: u32 = 0u32
     max_rt_depth: u32 = 0u32
     fail_rt_end: bool = false
+    fail_push_mesh: bool = false
+    fail_shadow_begin: bool = false
+    fail_readback: bool = false
+    readback_sz: u64 = 0u64
     begin_frames: u32 = 0u32
     end_frames: u32 = 0u32
     abort_frames: u32 = 0u32
@@ -199,11 +203,15 @@ priv layer MockMetalSys(state: Shared<Mutex<MockMetalState>>): MetalSys {
     fn clear_2d(_handle: u64) {}
     fn push_triangle_2d(_handle: u64, _v0: fletch_2d.Vertex2D, _v1: fletch_2d.Vertex2D, _v2: fletch_2d.Vertex2D, _ts: u32, _tg: u32) -> i32 { 1 }
     fn push_quad_2d(_handle: u64, _v0: fletch_2d.Vertex2D, _v1: fletch_2d.Vertex2D, _v2: fletch_2d.Vertex2D, _v3: fletch_2d.Vertex2D, _ts: u32, _tg: u32) -> i32 { 1 }
-    fn push_mesh_2d(_handle: u64, _v: [fletch_2d.Vertex2D], _i: [u32], _ts: u32, _tg: u32) -> i32 { 1 }
+    fn push_mesh_2d(_handle: u64, _v: [fletch_2d.Vertex2D], _i: [u32], _ts: u32, _tg: u32) -> i32 {
+        Shared.with_mutex(state) { s => if s.fail_push_mesh { 0 } else { 1 } }
+    }
     fn flush_2d(_handle: u64) -> i32 { 1 }
     fn submit_batch(_handle: u64, _v: [fletch_2d.Vertex2D], _i: [u32], _c: [MetalDrawCmd]) -> i32 { 1 }
     fn submit_batch_3d(_handle: u64, _v: [fletch_3d.Vertex3D], _i: [u32], _c: [MetalDrawCmd], _u: MetalUniforms3D) -> i32 { 1 }
-    fn shadow_begin(_handle: u64, _sz: u32, _e: MetalEnvShadowUniforms) -> i32 { 1 }
+    fn shadow_begin(_handle: u64, _sz: u32, _e: MetalEnvShadowUniforms) -> i32 {
+        Shared.with_mutex(state) { s => if s.fail_shadow_begin { 0 } else { 1 } }
+    }
     fn shadow_end(_handle: u64) -> i32 { 1 }
     fn shadow_clear(_handle: u64) {}
     fn set_env_3d(_handle: u64, _e: MetalEnvShadowUniforms) {}
@@ -234,12 +242,15 @@ priv layer MockMetalSys(state: Shared<Mutex<MockMetalState>>): MetalSys {
         1
     }
     fn offscreen_readback(_handle: u64, mut _out_rgba: [u8]) -> i32 { 1 }
-    fn window_readback(_handle: u64, mut _out_rgba: [u8]) -> i32 { 1 }
+    fn window_readback_size(_handle: u64) -> u64 { Shared.with_mutex(state) { s => s.readback_sz } }
+    fn window_readback(_handle: u64, mut _out_rgba: [u8]) -> i32 {
+        Shared.with_mutex(state) { s => if s.fail_readback { 0 } else { 1 } }
+    }
     fn poll_dropped_file(_handle: u64, mut _out_utf8: [u8]) -> i32 { 0 }
     fn get_ime_preedit(_handle: u64, mut _out_utf8: [u8], mut _cursor_out: [u32]) -> i32 { 0 }
 }
 
-test "B18P2 MetalContext mock offscreen RT nesting and frame failure recovery" {
+test "MetalContext mock offscreen RT nesting and frame failure recovery" {
     let st = Shared.new_mutex(MockMetalState {})
     provide { MockMetalSys(st) } {
         let ctx = MetalContext.new_offscreen(160u32, 120u32)
@@ -271,7 +282,7 @@ test "B18P2 MetalContext mock offscreen RT nesting and frame failure recovery" {
     }
 }
 
-test "B18P2 MetalContext mock window events relative mouse and gamepad names" {
+test "MetalContext mock window events relative mouse and gamepad names" {
     let named_pad = MetalGamepad { connected: 1u32, buttons: [0u8; 16], axes: [0.0f32; 6], name: [0u8; 64] }
     named_pad.name[0u64] = 68u8 // 'D'
     named_pad.name[1u64] = 117u8 // 'u'
@@ -317,6 +328,35 @@ test "B18P2 MetalContext mock window events relative mouse and gamepad names" {
     Shared.release_mutex_with(move st) { move s =>
         assert s.begin_frames == 2u32
         assert s.end_frames == 2u32
+        assert s.destroys == 1u32
+    }
+}
+
+test "MetalContext mock readback sizing, readback abort, push_mesh_2d, and shadow_begin failures" {
+    let st = Shared.new_mutex(MockMetalState { readback_sz: (200u64 << 32u64) | 150u64, fail_readback: true, fail_push_mesh: true, fail_shadow_begin: true })
+    provide { MockMetalSys(st) } {
+        let ctx = MetalContext.new_window("mock-fail", 128u32, 96u32)
+        ctx.begin_drawing()
+        let img = ctx.snapshot_image()
+        assert img.w == 200u32 && img.h == 150u32
+        assert ctx.frame_failed && !ctx.frame_open
+        ctx.destroy()
+    }
+    Shared.release_mutex_with(move st) { move s =>
+        assert s.abort_frames == 2u32 && s.destroys == 1u32
+    }
+    let st2 = Shared.new_mutex(MockMetalState { fail_push_mesh: true, fail_shadow_begin: true })
+    provide { MockMetalSys(st2) } {
+        let ctx = MetalContext.new_offscreen(64u32, 64u32)
+        let sh = fletch_3d.ShadowConfig.ortho_for_light(math.Vec3.Y, math.Vec3.ZERO, 8.0f32, 0.1f32, 20.0f32, 256u32, 0.005f32, 0.5f32)
+        ctx.begin_shadow_pass_3d(sh)
+        assert ctx.shadow_failed
+        let v0 = fletch_2d.Vertex2D.solid(math.Vec2.ZERO, fletch_core.WHITE)
+        ctx.push_mesh_2d_impl([v0, v0, v0], [0u32, 1u32, 2u32], fletch_core.TextureId.NONE)
+        assert ctx.frame_failed
+        ctx.destroy()
+    }
+    Shared.release_mutex_with(move st2) { move s =>
         assert s.destroys == 1u32
     }
 }
