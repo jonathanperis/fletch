@@ -39,10 +39,21 @@ if [ "${CUSTOM_OUT}" -eq 0 ]; then
   mkdir -p "$(dirname "${SIZES_JSON}")"
 fi
 
-export PATH="$HOME/.blood/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:/usr/local/opt/llvm/bin:/usr/local/opt/lld/bin:/opt/homebrew/bin:$PATH"
+export PATH="$HOME/.blood/bin:$HOME/.local/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:/usr/local/opt/llvm/bin:/usr/local/opt/lld/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 CC_BIN="${BLOOD_CC:-clang}"
 LD_BIN="${BLOOD_WASM_LD:-wasm-ld}"
+WASM_OPT_BIN="${WASM_OPT:-wasm-opt}"
+
+if ! command -v "${WASM_OPT_BIN}" >/dev/null 2>&1; then
+  echo "error: wasm-opt not found (run bash scripts/install_binaryen.sh)" >&2
+  exit 1
+fi
+WASM_OPT_VER="$("${WASM_OPT_BIN}" --version | head -n 1)"
+if ! printf '%s\n' "${WASM_OPT_VER}" | grep -Fq "version_133"; then
+  echo "error: expected Binaryen version_133, got '${WASM_OPT_VER}'" >&2
+  exit 1
+fi
 
 CC_VER="$("${CC_BIN}" --version | head -n 1)"
 LD_VER="$("${LD_BIN}" --version | head -n 1)"
@@ -84,6 +95,15 @@ BLOOD_CC="${CC_BIN}" BLOOD_WASM_LD="${LD_BIN}" \
   blood build lantern_hollow_web.root \
     --target wasm32-unknown-unknown --emit cdylib --release --opt z \
     -o "${OUT_DIR}/lantern_hollow_web.wasm"
+
+for wasm_name in collision_arena_web.wasm fletch_web.wasm nebula_drift_web.wasm terra_bot_web.wasm lantern_hollow_web.wasm; do
+  opt_tmp="${OUT_DIR}/${wasm_name}.opt"
+  "${WASM_OPT_BIN}" -Oz \
+    --enable-simd --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int \
+    --converge --strip-debug --strip-producers \
+    "${OUT_DIR}/${wasm_name}" -o "${opt_tmp}"
+  mv "${opt_tmp}" "${OUT_DIR}/${wasm_name}"
+done
 
 if [ "${CUSTOM_OUT}" -eq 1 ]; then
   ls -lh "${OUT_DIR}/collision_arena_web.wasm" "${OUT_DIR}/fletch_web.wasm" "${OUT_DIR}/nebula_drift_web.wasm" "${OUT_DIR}/terra_bot_web.wasm" "${OUT_DIR}/lantern_hollow_web.wasm"

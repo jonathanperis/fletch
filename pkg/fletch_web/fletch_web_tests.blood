@@ -3545,3 +3545,101 @@ test "compact_v3_after_clear slices and clears v3_tangs alongside v3" {
         assert fletch_2d.unload_render_texture(rt_b)
     }
 }
+
+test "B20PR1 lite/2D handles, dirty-gated RGBA8 texture export, and cached Shader3D export" {
+    let v3: Vec<WebVertex3D> = Vec.filled(64u64, WebVertex3D { px: 0.0f32, py: 0.0f32, pz: 0.0f32, nx: 0.0f32, ny: 1.0f32, nz: 0.0f32, u: 0.0f32, v: 0.0f32, rgba: 0u32 })
+    let i3: Vec<u32> = Vec.filled(128u64, 0u32)
+    let d3: Vec<WebDraw3DItem> = Vec.filled(8u64, WebDraw3DItem { first_index: 0u32, index_count: 0u32, uniform_idx: 0u32, tex_slot: 0u32 })
+    let u3: Vec<WebUniforms3D> = Vec.filled(8u64, WebUniforms3D.zero())
+    let v2: Vec<WebVertex2D> = Vec.filled(64u64, WebVertex2D { px: 0.0f32, py: 0.0f32, u: 0.0f32, v: 0.0f32, rgba: 0u32 })
+    let i2: Vec<u32> = Vec.filled(128u64, 0u32)
+    let d2: Vec<WebDraw2DItem> = Vec.filled(8u64, WebDraw2DItem { first_index: 0u32, index_count: 0u32, tex_slot: 0u32, flags: 0u32 })
+    let td: Vec<WebTexUpload> = Vec.filled(8u64, WebTexUpload { slot: 0u32, width: 0u32, height: 0u32, byte_offset: 0u32 })
+    let tp: Vec<u8> = Vec.filled(1024u64, 0u8)
+    let hdr = WebSceneHeader { v3_count: 0u32, i3_count: 0u32, d3_count: 0u32, u3_count: 0u32, v2_count: 0u32, i2_count: 0u32, d2_count: 0u32, tex_count: 0u32, tex_bytes: 0u32, clear_rgba: 0u32, width: 0u32, height: 0u32, score: 0u32, shield_pct: 0u32, cam_mode: 0u32, dsp_preset: 0u32 }
+
+    // 1. WebGpuPassLiteHandle: automatic dirty-gated RGBA8 export + invalidate_gpu_caches re-upload.
+    let lite = WebGpuPassLiteHandle.new(64u32, 48u32)
+    assert lite.is_valid()
+    provide { GpuPassCanvasLiteFromHandle(lite) } {
+        let tex = fletch_2d.load_texture_from_image(fletch_2d.gen_image_color(4u32, 4u32, fletch_core.GOLD))
+        assert fletch_2d.is_texture_valid(tex)
+        fletch_2d.draw_texture(tex, 0, 0, fletch_core.WHITE)
+        assert FrameControl.export_frame(mut v3, mut i3, mut d3, mut u3, mut v2, mut i2, mut d2, mut td, mut tp, mut hdr) == 1u32
+        assert hdr.tex_count == 1u32 && hdr.tex_bytes == 64u32 && (td[0u64].slot & 0x40000000u32) == 0u32
+
+        FrameControl.reset_frame()
+        fletch_2d.draw_texture(tex, 4, 4, fletch_core.WHITE)
+        assert FrameControl.export_frame(mut v3, mut i3, mut d3, mut u3, mut v2, mut i2, mut d2, mut td, mut tp, mut hdr) == 1u32
+        assert hdr.tex_count == 1u32 && hdr.tex_bytes == 0u32
+        assert (td[0u64].slot & 0x40000000u32) != 0u32 && td[0u64].width == 0u32 && td[0u64].height == 0u32
+
+        fletch_2d.set_texture_anisotropy(tex, 16u32)
+        FrameControl.reset_frame()
+        fletch_2d.draw_texture(tex, 0, 0, fletch_core.WHITE)
+        assert FrameControl.export_frame(mut v3, mut i3, mut d3, mut u3, mut v2, mut i2, mut d2, mut td, mut tp, mut hdr) == 1u32
+        assert hdr.tex_count == 1u32 && hdr.tex_bytes == 64u32 && (td[0u64].slot & 0x40000000u32) == 0u32
+
+        FrameControl.reset_frame()
+        fletch_2d.draw_texture(tex, 2, 2, fletch_core.WHITE)
+        assert FrameControl.export_frame(mut v3, mut i3, mut d3, mut u3, mut v2, mut i2, mut d2, mut td, mut tp, mut hdr) == 1u32
+        assert hdr.tex_count == 1u32 && hdr.tex_bytes == 0u32
+
+        FrameControl.invalidate_gpu_caches()
+        FrameControl.reset_frame()
+        fletch_2d.draw_texture(tex, 0, 0, fletch_core.WHITE)
+        assert FrameControl.export_frame(mut v3, mut i3, mut d3, mut u3, mut v2, mut i2, mut d2, mut td, mut tp, mut hdr) == 1u32
+        assert hdr.tex_count == 1u32 && hdr.tex_bytes == 64u32 && (td[0u64].slot & 0x40000000u32) == 0u32
+        let _ = fletch_2d.unload_texture(tex)
+    }
+    lite.destroy()
+    assert !lite.is_valid()
+
+    // 2. WebGpuPass2DHandle: custom 2D shaders work, 3D shaders rejected, cached flags persist across reset_frame.
+    let h2d = WebGpuPass2DHandle.new(64u32, 48u32)
+    assert h2d.is_valid()
+    provide { GpuPassCanvas2DFromHandle(h2d) } {
+        let src2 = "fn shade(uv: vec2f, px: vec2f) -> vec4f { return vec4f(uv.x, uv.y, px.x * 0.0, 1.0); }\n"
+        let sh2 = try { fletch_2d.load_shader_wgsl("b20_h2d_sh", src2)? } catch { fletch_2d.ShaderError.InvalidShader | fletch_2d.ShaderError.CompileFailed { .. } | fletch_2d.ShaderError.RenderFailed { .. } => fletch_core.ShaderId.NONE }
+        assert !sh2.is_none()
+        let bad3 = try { fletch_3d.load_shader_3d_wgsl("b20_no_3d", "fn shade_3d(wpos: vec3f, normal: vec3f, uv: vec2f, color: vec4f) -> vec4f { return vec4f(1.0); }")? } catch { fletch_2d.ShaderError.InvalidShader | fletch_2d.ShaderError.CompileFailed { .. } | fletch_2d.ShaderError.RenderFailed { .. } => fletch_core.Shader3DId.NONE }
+        assert bad3.is_none()
+        let _ = FrameControl.reuse_cached_shader_2d(sh2, false, false, false, false)
+        fletch_2d.draw_shader(sh2, 0.0f32, 0.0f32)
+        let cd2: Vec<WebShader2DDesc> = Vec.filled(4u64, WebShader2DDesc { slot: 0u32, gen: 0u32, wgsl_off: 0u32, wgsl_len: 0u32, glsl_off: 0u32, glsl_len: 0u32, flags: 0u32, pad0: 0u32 })
+        let dr2: Vec<WebShader2DDraw> = Vec.filled(4u64, WebShader2DDraw.zero())
+        let sr2: Vec<u8> = Vec.filled(65536u64, 0u8)
+        assert FrameControl.export_custom_shaders_2d(mut cd2, mut dr2, mut sr2) == 1u32
+        assert cd2[0u64].wgsl_len == 0u32 && cd2[0u64].glsl_len == 0u32
+        FrameControl.reset_frame()
+        fletch_2d.draw_shader(sh2, 1.0f32, 0.0f32)
+        assert FrameControl.export_custom_shaders_2d(mut cd2, mut dr2, mut sr2) == 1u32
+        assert cd2[0u64].wgsl_len == 0u32 && cd2[0u64].glsl_len == 0u32
+        let _ = fletch_2d.unload_shader(sh2)
+    }
+    h2d.destroy()
+    assert !h2d.is_valid()
+
+    // 3. WebGpuPassHandle: reuse_cached_shader_3d emits zero-byte source descriptors until invalidate_gpu_caches.
+    let full_h = WebGpuPassHandle.new(64u32, 48u32)
+    provide { GpuPassCanvasFromHandle(full_h) } {
+        let src3 = "fn shade_3d(wpos: vec3f, normal: vec3f, uv: vec2f, color: vec4f) -> vec4f { return vec4f(uv.x + (wpos.x + normal.x + color.r) * 0.0, uv.y, 0.5, 1.0); }\n"
+        let sh3 = try { fletch_3d.load_shader_3d_wgsl("b20_c3d", src3)? } catch { fletch_2d.ShaderError.InvalidShader | fletch_2d.ShaderError.CompileFailed { .. } | fletch_2d.ShaderError.RenderFailed { .. } => fletch_core.Shader3DId.NONE }
+        assert !sh3.is_none()
+        let cd3: Vec<WebShader3DDesc> = Vec.filled(4u64, WebShader3DDesc { slot: 0u32, gen: 0u32, wgsl_off: 0u32, wgsl_len: 0u32, vs_off: 0u32, vs_len: 0u32, vsi_off: 0u32, vsi_len: 0u32, fs_off: 0u32, fs_len: 0u32 })
+        let dr3: Vec<WebShader3DDraw> = Vec.filled(4u64, WebShader3DDraw { shader_slot: 0u32, shader_gen: 0u32, aux_tex_slots: [0u32; 8], scene_depth_slot: 0u32, flags: 0u32, scene: WebShader3DScene { vp_x: [0.0f32; 4], vp_y: [0.0f32; 4], vp_z: [0.0f32; 4], vp_w: [0.0f32; 4], model_x: [0.0f32; 4], model_y: [0.0f32; 4], model_z: [0.0f32; 4], model_w: [0.0f32; 4], light_vp_x: [0.0f32; 4], light_vp_y: [0.0f32; 4], light_vp_z: [0.0f32; 4], light_vp_w: [0.0f32; 4], camera_pos: [0.0f32; 4], light_dir: [0.0f32; 4], light_color: [0.0f32; 4], fog_color: [0.0f32; 4], fog_params: [0.0f32; 4], env_params: [0.0f32; 4], rig_lights: [[0.0f32; 4]; 12] }, params: [[0u32; 4]; 64] })
+        let sr3: Vec<u8> = Vec.filled(65536u64, 0u8)
+        assert FrameControl.export_custom_shaders_3d(mut cd3, mut dr3, mut sr3) == 1u32
+        assert (cd3[0u64].wgsl_len & 0x1FFFFFFFu32) > 0u32 && cd3[0u64].vs_len > 0u32
+        let _ = FrameControl.reuse_cached_shader_3d(sh3)
+        FrameControl.reset_frame()
+        assert FrameControl.export_custom_shaders_3d(mut cd3, mut dr3, mut sr3) == 1u32
+        assert (cd3[0u64].wgsl_len & 0x1FFFFFFFu32) == 0u32 && cd3[0u64].vs_len == 0u32 && cd3[0u64].fs_len == 0u32
+        FrameControl.invalidate_gpu_caches()
+        FrameControl.reset_frame()
+        assert FrameControl.export_custom_shaders_3d(mut cd3, mut dr3, mut sr3) == 1u32
+        assert (cd3[0u64].wgsl_len & 0x1FFFFFFFu32) > 0u32 && cd3[0u64].vs_len > 0u32
+        let _ = fletch_3d.unload_shader_3d(sh3)
+    }
+    full_h.destroy()
+}
