@@ -1449,9 +1449,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
     const clamped = sz > 0 ? Math.max(32, Math.min(2048, sz)) : 0;
     const isCsm = Boolean(csmEnabled);
     if (clamped <= 0) {
-      if (!envBg || !envBgNoTex) rebuildEnvBgs(dummyShadowView);
-      c3dShBgCache.clear();
-      curShadowViewId = 0;
+      if (curShadowViewId !== 0 || !envBg || !envBgNoTex) { rebuildEnvBgs(dummyShadowView); c3dShBgCache.clear(); c2dBgCache.clear(); curShadowViewId = 0; }
       return dummyShadowView;
     }
     if (!shadowTex || shadowSize !== clamped || shadowIsCsm !== isCsm) {
@@ -1567,12 +1565,16 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
       if (needVp > vpStaging.length) vpStaging = new Float32Array(needVp);
       seenRtSlots.clear(); rtMap.clear(); depthMap.clear();
       vpStaging[0] = curW; vpStaging[1] = curH;
+      const dropRtAux = (k) => {
+        const sc = stencilCache.get(k); if (sc) { sc.tex.destroy(); stencilCache.delete(k); }
+        const sg = screenGrabCache.get(k); if (sg) { sg.tex.destroy(); screenGrabCache.delete(k); }
+      };
       for (const rt of rtds) {
         if (rt.rtSlot < 1 || rt.rtSlot > maxRtd || rt.width < 1 || rt.height < 1 || rt.width > 4096 || rt.height > 4096) continue;
         seenRtSlots.add(rt.rtSlot);
         let cached = rtCache.get(rt.rtSlot);
         if (!cached || cached.w !== rt.width || cached.h !== rt.height || cached.texSlot !== rt.texSlot || cached.depthTexSlot !== rt.depthTexSlot || cached.hdr !== rt.hdr) {
-          if (cached) { cached.colorTex.destroy(); cached.depthTex.destroy(); }
+          if (cached) { cached.colorTex.destroy(); cached.depthTex.destroy(); dropRtAux(rt.rtSlot); }
           const colorFmt = rt.hdr ? "rgba16float" : "rgba8unorm";
           const colorTex = device.createTexture({ size: [rt.width, rt.height], format: colorFmt, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST });
           const dTex = device.createTexture({ size: [rt.width, rt.height], format: "depth32float", usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST });
@@ -1592,10 +1594,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
           cached.colorTex.destroy();
           cached.depthTex.destroy();
           rtCache.delete(rtSlot);
-          const sc = stencilCache.get(rtSlot);
-          if (sc) { sc.tex.destroy(); stencilCache.delete(rtSlot); }
-          const sg = screenGrabCache.get(rtSlot);
-          if (sg) { sg.tex.destroy(); screenGrabCache.delete(rtSlot); }
+          dropRtAux(rtSlot);
           invalidatePbr = true;
         }
       }
@@ -2368,16 +2367,16 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
       if (!validMips) { if (cached) { cached.tex.destroy(); texCache.delete(cd.slot); invalidated = true; } continue; }
       seen.add(cd.slot);
       const [h1, h2] = hashRgbaWords(bytes, cd.byteOffset, cd.byteLen);
-      const cAniso = ((cd.pad || 0) >>> 2) & 7, cSflags = (cd.pad || 0) & 3;
+      const cAniso = ((cd.pad || 0) >>> 2) & 7;
       const same = cached?.isCompressed && cached.w === cd.width && cached.h === cd.height && cached.fmt === cd.fmt && (cached.mipCount || 1) === validMips;
-      if (same && cached.byteLen === cd.byteLen && cached.h1 === h1 && cached.h2 === h2) { cached.aniso = cAniso; cached.sflags = cSflags; continue; }
+      if (same && cached.byteLen === cd.byteLen && cached.h1 === h1 && cached.h2 === h2) { cached.aniso = cAniso; continue; }
       if (!same) {
         if (cached) { cached.tex.destroy(); invalidated = true; }
         const t = device.createTexture({ size: [cd.width, cd.height], mipLevelCount: validMips, format: gpuFmts[cd.fmt], usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
         const tv = t.createView();
-        cached = { tex: t, view: tv, w: cd.width, h: cd.height, fmt: cd.fmt, mipCount: validMips, byteLen: cd.byteLen, h1, h2, aniso: cAniso, sflags: cSflags, isCompressed: true, ent: makeTexEntries(tv) };
+        cached = { tex: t, view: tv, w: cd.width, h: cd.height, fmt: cd.fmt, mipCount: validMips, byteLen: cd.byteLen, h1, h2, aniso: cAniso, isCompressed: true, ent: makeTexEntries(tv) };
         texCache.set(cd.slot, cached);
-      } else { cached.aniso = cAniso; cached.sflags = cSflags; cached.byteLen = cd.byteLen; cached.h1 = h1; cached.h2 = h2; }
+      } else { cached.aniso = cAniso; cached.byteLen = cd.byteLen; cached.h1 = h1; cached.h2 = h2; }
       for (let lv = 0; lv < validMips; lv++) {
         const [off, sz, bpr, by, cw, ch] = mips[lv];
         device.queue.writeTexture({ texture: cached.tex, mipLevel: lv }, bytes.subarray(off, off + sz), { bytesPerRow: bpr, rowsPerImage: by }, [cw, ch]);
@@ -2459,7 +2458,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
       vb3.destroy(); ib3.destroy(); tb3.destroy(); if (fallbackTangBuf) fallbackTangBuf.destroy(); instBuf.destroy(); ub3.destroy(); ubBones.destroy();
       vb2.destroy(); ib2.destroy(); ub2.destroy();
       vbC2d.destroy(); vbUnitQuad.destroy(); vbC2dQuads.destroy(); ubC2dFrame.destroy(); ubC2dParams.destroy();
-      c3dShaderCache.clear(); c3dTexBgCache.clear(); c3dShBgCache.clear();
+      c3dShaderCache.clear(); c3dDynPipeCache.clear(); c3dTexBgCache.clear(); c3dShBgCache.clear();
       ubEnv.destroy(); ubEnvNoTex.destroy(); ubEnvC1.destroy(); ubEnvC3d.destroy(); ubExt3d.destroy();
       ubC3dScene.destroy(); ubC3dParams.destroy();
       ubSky.destroy(); vbPfx.destroy(); ubPfx.destroy();
