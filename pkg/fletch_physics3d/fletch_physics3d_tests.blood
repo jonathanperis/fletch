@@ -5180,6 +5180,43 @@ test "fletch_physics3d: step_with_collision clears broken_joints and primitive d
     assert body3d_ang_drift_arm(pw2.bodies[sph.id.to_u64()]) >= 6.0f32
 }
 
+test "fletch_physics3d: world bullet CCD backs out along normal and traces compound ConvexHull parts" {
+    // 1. Sphere bullet against static CollisionWorld3D wall must back out to the approaching side (never inside wall).
+    let pw = PhysicsWorld3D.new(math.Vec3.ZERO, 16u64, 64u64)
+    pw.set_tgs_solver_enabled(true)
+    let cw = CollisionWorld3D.new(16u64)
+    let _wall = cw.spawn(Collider3DDef.static_box(math.Vec3.new(1.0f32, 0.0f32, 0.0f32), math.Vec3.new(0.2f32, 2.0f32, 2.0f32)))
+    cw.sync_broadphase()
+    let sd = Body3DDef.sphere(math.Vec3.ZERO, 0.25f32, 1.0f32)
+    sd.vel = math.Vec3.new(200.0f32, 0.0f32, 0.0f32)
+    sd.is_bullet = true
+    let bul = pw.spawn(sd)
+    let _ = pw.step_with_collision(mut cw, 1.0f32 / 60.0f32, 8u32)
+    let bx = pw.bodies[bul.id.to_u64()].pos.x
+    // Wall left face is 0.8, sphere radius is 0.25 => contact center is 0.55; outward backoff keeps bx <= 0.55.
+    assert bx <= 0.55f32 && bx >= 0.4f32
+
+    // 2. Compound bullet containing a ConvexHull sub-shape must not tunnel through a thin static world wall.
+    let pw_c = PhysicsWorld3D.new(math.Vec3.ZERO, 16u64, 64u64)
+    pw_c.set_tgs_solver_enabled(true)
+    let cw_c = CollisionWorld3D.new(16u64)
+    let _thin_wall = cw_c.spawn(Collider3DDef.static_box(math.Vec3.new(1.5f32, 0.0f32, 0.0f32), math.Vec3.new(0.1f32, 2.0f32, 2.0f32)))
+    cw_c.sync_broadphase()
+    let .Some(hull) = ConvexHull3D.box_hull(math.Vec3.new(0.2f32, 0.2f32, 0.2f32)) else { assert false; return }
+    let hid = pw_c.register_convex_hull(move hull)
+    let comp = CompoundShape3D.new()
+    assert comp.add_part(.ConvexHull { hull: hid }, math.Vec3.ZERO, math.Quat.IDENTITY, fletch_core.SurfacePropId.INHERIT)
+    let cid = pw_c.register_compound(move comp)
+    let cd = Body3DDef.compound(math.Vec3.ZERO, cid, 1.0f32)
+    cd.vel = math.Vec3.new(300.0f32, 0.0f32, 0.0f32)
+    cd.is_bullet = true
+    let cbul = pw_c.spawn(cd)
+    let _ = pw_c.step_with_collision(mut cw_c, 1.0f32 / 60.0f32, 8u32)
+    let cx = pw_c.bodies[cbul.id.to_u64()].pos.x
+    // Thin wall left face is 1.4, hull half-x is 0.2 => stops strictly <= 1.2 instead of tunneling to 5.0.
+    assert cx <= 1.2f32 && cx >= 0.9f32
+}
+
 
 
 

@@ -3757,10 +3757,17 @@ static void vk_prepare_active_rt_depth(FLETCH_VK_WIN *win, VkCommandBuffer cb, i
         if (rt->msaa_depth_img != VK_NULL_HANDLE && rt->msaa_depth_layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
             vk_transition_image_ex(cb, rt->msaa_depth_img, d_aspect, 0u, 1u,
                 rt->msaa_depth_layout, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+            rt->msaa_depth_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            win->vk_frame_has_cmds = 1;
         }
     } else if (rt->depth_img != VK_NULL_HANDLE && rt->depth_layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
         vk_transition_image_ex(cb, rt->depth_img, d_aspect, 0u, 1u,
             rt->depth_layout, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        rt->depth_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        if (rt->depth_tex_gen != 0u && rt->depth_tex_slot < win->vk_tex_len) {
+            win->vk_tex[rt->depth_tex_slot].layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        }
+        win->vk_frame_has_cmds = 1;
     }
 }
 
@@ -7173,6 +7180,7 @@ static VkImageView vk_capture_screen_grab(
         vk_transition_image(cb, win->vk_screen_grab_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         win->vk_screen_grab_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     }
+    win->vk_frame_has_cmds = 1;
     return win->vk_screen_grab_view;
 }
 #endif
@@ -9131,12 +9139,20 @@ static int32_t vk_shader_draw_quads_ex(
         memcpy(quad_ptr, quads_f32, quad_bytes);
     }
 
-    // Optionally capture the active color target before drawing shaders that call `sample_screen`.
-    VkCommandBuffer cb = vk_ensure_frame_cb(win);
-    if (cb == VK_NULL_HANDLE) return 0;
+    // Resolve pipeline and descriptor set before recording any command buffer mutations or transitions.
     int is_hdr = vk_active_is_hdr(win);
     int do_clear = (*pend_clear || *layout == VK_IMAGE_LAYOUT_UNDEFINED);
     int is_msaa = (vk_active_msaa(win) > 1u);
+    uint32_t bm = win->blend_mode < 7u ? win->blend_mode : 0u;
+    uint32_t sm = win->stencil_mode <= 4u ? win->stencil_mode : 0u;
+    VkPipeline sh_pipe = vk_get_2d_st_pipe(win, 2u, slot, gen, is_hdr, is_msaa, bm, sm);
+    if (sh_pipe == VK_NULL_HANDLE) return 0;
+    VkDescriptorSet sh_ds = VK_NULL_HANDLE;
+    if (!vk_alloc_frame_desc(win, win->vk_sh_dsl, &sh_ds)) return 0;
+    VkCommandBuffer cb = vk_ensure_frame_cb(win);
+    if (cb == VK_NULL_HANDLE) return 0;
+
+    // Optionally capture the active color target before drawing shaders that call `sample_screen`.
     VkImageView sc_view = win->vk_white.view;
     VkSampler sc_samp = win->vk_samplers[0];
     if (ss->uses_screen) {
@@ -9148,9 +9164,7 @@ static int32_t vk_shader_draw_quads_ex(
         }
     }
 
-    // Allocate and populate the 10-binding descriptor set (frame, params, color, depth, shadow, screen, aux 0..3).
-    VkDescriptorSet sh_ds = VK_NULL_HANDLE;
-    if (!vk_alloc_frame_desc(win, win->vk_sh_dsl, &sh_ds)) return 0;
+    // Populate the 10-binding descriptor set (frame, params, color, depth, shadow, screen, aux 0..3).
     VkDescriptorBufferInfo fbi = { .buffer = frame_buf, .offset = frame_off, .range = 32u };
     VkDescriptorBufferInfo pbi = { .buffer = params_buf, .offset = params_off, .range = 4096u };
     VkDescriptorImageInfo sii = { .sampler = src_samp, .imageView = src_view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
@@ -9215,10 +9229,6 @@ static int32_t vk_shader_draw_quads_ex(
     clears[0].color.float32[3] = (float)clr[3] / 255.0f;
     clears[1].depthStencil.depth = 1.0f;
     clears[1].depthStencil.stencil = 0u;
-    uint32_t bm = win->blend_mode < 7u ? win->blend_mode : 0u;
-    uint32_t sm = win->stencil_mode <= 4u ? win->stencil_mode : 0u;
-    VkPipeline sh_pipe = vk_get_2d_st_pipe(win, 2u, slot, gen, is_hdr, is_msaa, bm, sm);
-    if (sh_pipe == VK_NULL_HANDLE) return 0;
     VkRenderPass sh_rp = vk_active_rp(win, do_clear, is_msaa, is_hdr);
     VkRenderPassBeginInfo rpbi = {
         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
@@ -9392,11 +9402,19 @@ int32_t FLETCH_VK_FN(shader_draw_tex_depth)(
     memset(params_ptr, 0, 4096u);
     if (copy_n > 0u) memcpy(params_ptr, params_bytes, copy_n);
 
-    VkCommandBuffer cb = vk_ensure_frame_cb(win);
-    if (cb == VK_NULL_HANDLE) return 0;
+    // Resolve pipeline and descriptor set before recording any command buffer mutations or transitions.
     int is_hdr = vk_active_is_hdr(win);
     int do_clear = (*pend_clear || *layout == VK_IMAGE_LAYOUT_UNDEFINED);
     int is_msaa = (vk_active_msaa(win) > 1u);
+    uint32_t bm = win->blend_mode < 7u ? win->blend_mode : 0u;
+    uint32_t sm = win->stencil_mode <= 4u ? win->stencil_mode : 0u;
+    VkPipeline sh_pipe = vk_get_2d_st_pipe(win, 1u, slot, gen, is_hdr, is_msaa, bm, sm);
+    if (sh_pipe == VK_NULL_HANDLE) return 0;
+    VkDescriptorSet sh_ds = VK_NULL_HANDLE;
+    if (!vk_alloc_frame_desc(win, win->vk_sh_dsl, &sh_ds)) return 0;
+    VkCommandBuffer cb = vk_ensure_frame_cb(win);
+    if (cb == VK_NULL_HANDLE) return 0;
+
     VkImageView sc_view = win->vk_white.view;
     VkSampler sc_samp = win->vk_samplers[0];
     if (ss->uses_screen) {
@@ -9408,9 +9426,7 @@ int32_t FLETCH_VK_FN(shader_draw_tex_depth)(
         }
     }
 
-    // Allocate and populate the 10-binding descriptor set (frame, params, color, depth, shadow, screen, aux 0..3).
-    VkDescriptorSet sh_ds = VK_NULL_HANDLE;
-    if (!vk_alloc_frame_desc(win, win->vk_sh_dsl, &sh_ds)) return 0;
+    // Populate the 10-binding descriptor set (frame, params, color, depth, shadow, screen, aux 0..3).
     VkDescriptorBufferInfo fbi = { .buffer = frame_buf, .offset = frame_off, .range = 32u };
     VkDescriptorBufferInfo pbi = { .buffer = params_buf, .offset = params_off, .range = 4096u };
     VkDescriptorImageInfo sii = { .sampler = src_samp, .imageView = src_view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
@@ -9475,10 +9491,6 @@ int32_t FLETCH_VK_FN(shader_draw_tex_depth)(
     clears[0].color.float32[3] = (float)clr[3] / 255.0f;
     clears[1].depthStencil.depth = 1.0f;
     clears[1].depthStencil.stencil = 0u;
-    uint32_t bm = win->blend_mode < 7u ? win->blend_mode : 0u;
-    uint32_t sm = win->stencil_mode <= 4u ? win->stencil_mode : 0u;
-    VkPipeline sh_pipe = vk_get_2d_st_pipe(win, 1u, slot, gen, is_hdr, is_msaa, bm, sm);
-    if (sh_pipe == VK_NULL_HANDLE) return 0;
     VkRenderPass sh_rp = vk_active_rp(win, do_clear, is_msaa, is_hdr);
     VkRenderPassBeginInfo rpbi = {
         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
