@@ -13,6 +13,13 @@ echo "Commit:     $(git -C "${ROOT_DIR}" rev-parse --short HEAD)"
 echo "Blood:      $(blood --version)"
 if [ -n "${BLOOD_CC:-}" ]; then
   echo "BLOOD_CC:   ${BLOOD_CC} ($("${BLOOD_CC}" --version | head -n 1))"
+elif command -v clang >/dev/null 2>&1; then
+  echo "clang:      $(clang --version | head -n 1)"
+fi
+if [ -n "${BLOOD_WASM_LD:-}" ]; then
+  echo "WASM_LD:    ${BLOOD_WASM_LD} ($("${BLOOD_WASM_LD}" --version | head -n 1))"
+elif command -v wasm-ld >/dev/null 2>&1; then
+  echo "wasm-ld:    $(wasm-ld --version | head -n 1)"
 fi
 
 cd "${ROOT_DIR}"

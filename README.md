@@ -16,7 +16,7 @@ Fletch pairs Raylib-style immediate-mode ergonomics with a strictly pure core (`
 - **Modular 10-package pure DAG:** Depend only on what you ship — `fletch_audio` locks only `math` and `flac`; `fletch_physics2d` locks only `fletch_core` and `math`; `fletch_vk` and `fletch_metal_core` share pure GPU renderer wrappers across desktop/mobile backends; or depend on the thin `pkg/fletch` umbrella for everything.
 - **Single-source WGSL shaders:** Write 2D post-FX and 3D vertex/fragment shaders once in WGSL and emit MSL 3.x, GLSL 450, HLSL 5.0, WGSL, and GLSL ES 3.00 alongside CPU evaluation.
 - **Zero-import Wasm32:** Freestanding browser builds instantiate with `WebAssembly.instantiate(bytes, {})` — zero JS host imports, automatic WebGPU → WebGL2 → Canvas2D fallback, and streaming `AudioWorklet` output.
-- **Static loop proofs:** Hot loops across physics, broadphase, cloth, rendering, typography, navigation, and audio are verified with `blood profile <fn> --prove` (`0 checked`) on Linux, macOS, and Windows CI.
+- **Static loop proofs:** Hot loops across physics, broadphase, cloth, rendering, typography, navigation, and audio are verified with `blood profile <fn> --prove` (`[1-9][0-9]* proved` and `0 checked`) on Linux CI.
 
 ## Quick Example
 
@@ -117,11 +117,11 @@ All 10 pure packages declare `caps: []`, `test_caps: []`, and zero FFI. See the 
 | `examples/hello_physics3d/` | Minimal pure-Blood 3D rigid-body simulation starter |
 | `examples/star_runner/` | Playable 3D+2D+audio mini-game |
 | `examples/showcase/` | Multi-scene stress suite and benchmark harnesses (`FLETCH_BENCH_*`) |
-| `examples/nebula_drift/` + `nebula_drift_web/` | Canyon flyer 3D game sharing `examples/nebula_core/` across native & Wasm32 |
-| `examples/terra_bot/` + `terra_bot_{linux,win,web}/` | 3D sandbox (terrain, IK, physics, decals) sharing `examples/terra_core/` |
-| `examples/collision_arena_web/` | Interactive 3D physics, CCD, ghost-edge, hull SAT, ragdoll & cloth web showcase |
-| `examples/lantern_hollow_core/` + `lantern_hollow_web/` | Zero-import Wasm32 2D craft showcase (`ShaderQuad2D`, `BlendMode.Screen`/`.Subtract`, stencil masking, `sample_screen`, SDF HUD) |
-| `examples/fletch_web_demo/` | Standalone PBR & WGSL shader diorama web showcase |
+| `examples/nebula_drift/` + `nebula_drift_web/` | Canyon flyer 3D game sharing `examples/nebula_core/` (web binary is an internal CI harness) |
+| `examples/terra_bot/` + `terra_bot_{linux,win,web}/` | 3D sandbox flagship (terrain, IK, physics, decals) sharing `examples/terra_core/` |
+| `examples/collision_arena_web/` | Interactive 3D physics, CCD, ghost-edge, hull SAT, ragdoll & cloth flagship web demo |
+| `examples/lantern_hollow_core/` + `lantern_hollow_web/` | Zero-import Wasm32 2D craft flagship (`ShaderQuad2D`, `BlendMode.Screen`/`.Subtract`, stencil masking, `sample_screen`, `sample_aux`, SDF HUD) |
+| `examples/fletch_web_demo/` | Internal CI verification harness for PBR & WGSL shader dioramas |
 
 ## Building & Testing from Source
 
