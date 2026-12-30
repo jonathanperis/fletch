@@ -149,7 +149,7 @@ export const SITE_META = {
   authorGithub: 'https://github.com/jonathanperis',
   bmcUrl: 'https://buymeacoffee.com/jonathanperis',
   pixKey: '19362f78-50ac-49fc-ad02-a67527d15e5a',
-  testCount: 615,
+  testCount: 617,
   propertyCount: 70,
   proofCount: 92,
   workloadCount: 97,
@@ -629,7 +629,7 @@ export const ABI_STRUCTS: AbiStruct[] = [
       { name: 'l0', type: '4 × vec4<f32>', offset: '0x090', bytes: 64, tone: 'light', note: 'light 0: Dir / Point / Spot + range + cone' },
       { name: 'l1', type: '4 × vec4<f32>', offset: '0x0D0', bytes: 64, tone: 'light', note: 'light 1: Dir / Point / Spot + range + cone' },
       { name: 'l2', type: '4 × vec4<f32>', offset: '0x110', bytes: 64, tone: 'light', note: 'light 2: Dir / Point / Spot + range + cone' },
-      { name: 'l3', type: '4 × vec4<f32>', offset: '0x150', bytes: 64, tone: 'light', note: 'light 3 (+12 lights via ExtraLights3D = 16 total)' },
+      { name: 'l3', type: '4 × vec4<f32>', offset: '0x150', bytes: 64, tone: 'light', note: 'light 3 (+12 lights via ExtraLights3D = 16 total); l3_cone[3] (0x18C) carries the internal HDR flag' },
     ],
   },
   {

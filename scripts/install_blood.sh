@@ -4,7 +4,8 @@ set -euo pipefail
 VERSION="0.0.22"
 BLOOD_BIN="${HOME}/.blood/bin/blood"
 
-if [ -x "${BLOOD_BIN}" ] && "${BLOOD_BIN}" --version 2>/dev/null | grep -qF "${VERSION}"; then
+VER_REGEX="(^|[^0-9])${VERSION//./\.}([^0-9]|$)"
+if [ -x "${BLOOD_BIN}" ] && "${BLOOD_BIN}" --version 2>/dev/null | grep -Eq "${VER_REGEX}"; then
   if [ -n "${GITHUB_PATH:-}" ]; then
     echo "${HOME}/.blood/bin" >> "${GITHUB_PATH}"
   fi
@@ -39,6 +40,7 @@ curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL "${URL}" -o "${TMP_DIR}/
 echo "${EXPECTED}  ${TMP_DIR}/blood.tar.gz" | "${SHA_CMD[@]}"
 
 DST="${HOME}/.blood/toolchains/v${VERSION}"
+rm -rf "${DST}"
 mkdir -p "${DST}" "${HOME}/.blood/bin" "${TMP_DIR}/extract"
 tar -xzf "${TMP_DIR}/blood.tar.gz" -C "${TMP_DIR}/extract"
 if [ -f "${TMP_DIR}/extract/blood" ]; then
@@ -47,7 +49,11 @@ else
   mv "${TMP_DIR}/extract"/*/* "${DST}/"
 fi
 ln -sf "${DST}" "${HOME}/.blood/default"
-ln -sf "${HOME}/.blood/default/blood" "${BLOOD_BIN}"
+ln -sf "${DST}/blood" "${BLOOD_BIN}"
+if ! "${BLOOD_BIN}" --version 2>/dev/null | grep -Eq "${VER_REGEX}"; then
+  echo "error: installed Blood binary does not match version ${VERSION}" >&2
+  exit 1
+fi
 
 if [ -n "${GITHUB_PATH:-}" ]; then
   echo "${HOME}/.blood/bin" >> "${GITHUB_PATH}"
