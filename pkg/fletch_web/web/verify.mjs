@@ -1762,6 +1762,111 @@ if (lanternPath) {
         if (prevTu) Object.defineProperty(globalThis, "GPUTextureUsage", prevTu); else delete globalThis.GPUTextureUsage;
       }
     }
+
+    // B20PR3: Mock WebGL2 render test verifying UBO bindings (3/4/5), 0 per-draw uniform1i, 0 built-in 3D uniform4fv, and invalidateFramebuffer.
+    {
+      const glCounts = { uniform1i: 0, uniform4fv: 0, bindFbo: 0, invalidate: 0, uboSlots: new Set(), useProg: 0 };
+      const fboList = [];
+      const mkGl2 = () => {
+        const base = {
+          INVALID_INDEX: 0xffffffff, FRAMEBUFFER_COMPLETE: 28,
+          DEPTH_ATTACHMENT: 0x8d00, COLOR_ATTACHMENT0: 0x8ce0, STENCIL_ATTACHMENT: 0x8d20,
+          FRAMEBUFFER: 0x8d40, READ_FRAMEBUFFER: 0x8ca8, DRAW_FRAMEBUFFER: 0x8ca9,
+          UNIFORM_BUFFER_OFFSET_ALIGNMENT: 0x8a34, MAX_TEXTURE_IMAGE_UNITS: 0x8872,
+          getExtension: () => ({}),
+          getParameter: (p) => (p === 0x8a34 ? 256 : p === 0x8872 ? 16 : 0),
+          isContextLost: () => false,
+          createShader: () => ({}), shaderSource() {}, compileShader() {},
+          getShaderParameter: () => true, getShaderInfoLog: () => "", deleteShader() {},
+          createProgram: () => ({}), attachShader() {}, linkProgram() {},
+          getProgramParameter: () => true, getProgramInfoLog: () => "", deleteProgram() {},
+          getUniformBlockIndex: () => 1, uniformBlockBinding() {},
+          getUniformLocation: () => ({}),
+          createBuffer: () => ({}), createVertexArray: () => ({}),
+          createTexture: () => ({}), createSampler: () => ({}),
+          createFramebuffer: () => { const f = { _id: fboList.length + 1 }; fboList.push(f); return f; },
+          createRenderbuffer: () => ({}),
+          checkFramebufferStatus: () => 28,
+          useProgram() { glCounts.useProg += 1; },
+          uniform1i() { glCounts.uniform1i += 1; },
+          uniform4fv() { glCounts.uniform4fv += 1; },
+          bindFramebuffer(t, f) { if (t === 0x8d40) glCounts.bindFbo += 1; },
+          bindBufferRange(_t, slot) { glCounts.uboSlots.add(slot); },
+          invalidateFramebuffer(_t, atts) { if (Array.isArray(atts) && atts.includes(0x8d00)) glCounts.invalidate += 1; },
+        };
+        let nextEnum = 100;
+        const enums = new Map();
+        return new Proxy(base, {
+          get(target, prop) {
+            if (prop in target) return target[prop];
+            if (typeof prop === "string" && /^[A-Z0-9_]+$/.test(prop)) {
+              if (!enums.has(prop)) enums.set(prop, nextEnum++);
+              return enums.get(prop);
+            }
+            return () => {};
+          },
+        });
+      };
+      const glCanvas = { width: 800, height: 600, addEventListener() {}, removeEventListener() {}, getContext: (k) => (k === "webgl2" ? mkGl2() : null) };
+      const bigLim = { maxV3: 65536, maxI3: 196608, maxD3: 512, maxU3: 512, maxV2: 8192, maxI2: 24576, maxD2: 128, maxTd: 64, maxTp: 4194304, maxSd3: 256, maxD3x: 512, maxInst: 512, maxD2x: 128, maxRtd: 16, maxPfx: 24 };
+      const runGl = async (ex, lim, fn) => {
+        fboList.length = 0;
+        const r = await createM15WebRenderer({ canvas: glCanvas, width: 800, height: 600, preferredBackend: "webgl2" });
+        const sc = allocM15Scratch(ex, lim);
+        const ctx = fn.init?.(ex, sc, r);
+        await fn.frame(ex, sc, r, ctx);
+        glCounts.uniform1i = 0; glCounts.uniform4fv = 0; glCounts.bindFbo = 0; glCounts.invalidate = 0; glCounts.uboSlots.clear(); glCounts.useProg = 0;
+        await fn.frame(ex, sc, r, ctx);
+        const out = { uniform1i: glCounts.uniform1i, uniform4fv: glCounts.uniform4fv, bindFbo: glCounts.bindFbo, invalidate: glCounts.invalidate, uboSlots: new Set(glCounts.uboSlots), useProg: glCounts.useProg };
+        fn.cleanup?.(ex, ctx);
+        freeM15Scratch(ex, sc);
+        r.dispose();
+        return out;
+      };
+      const m15Gl = await runGl(e, null, { frame: (ex, sc, r) => assert.ok(r.render(ex, sc, 1)) });
+      assert.equal(m15Gl.uniform1i, 0, `m15 WebGL2 steady frame must emit 0 uniform1i, got ${m15Gl.uniform1i}`);
+      assert.equal(m15Gl.uniform4fv, 1, `m15 WebGL2 built-in 3D must emit only 1 uniform4fv (sky), got ${m15Gl.uniform4fv}`);
+      for (const slot of [3, 4, 5]) assert.ok(m15Gl.uboSlots.has(slot), `m15 WebGL2 must bind UBO slot ${slot}, got ${[...m15Gl.uboSlots]}`);
+      if (terraPath) {
+        const te = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(terraPath)), {}).exports;
+        if (typeof te.__wasm_call_ctors === "function") te.__wasm_call_ctors();
+        const tGl = await runGl(te, bigLim, {
+          init: (ex) => { const sz = ex.terra_web_state_bytes() >>> 0; const st = ex.blood_alloc(sz, 16) >>> 0; const inp = ex.blood_alloc(32, 16) >>> 0; const ext = ex.blood_alloc(960, 16) >>> 0; ex.terra_web_init(42, st); return { sz, st, inp, ext }; },
+          frame: (ex, sc, r, c) => { new Uint32Array(ex.memory.buffer, c.inp, 8).fill(0); ex.terra_web_frame_v2(c.st, c.inp, 0.016, 800, 600, 0, 0, 1, 0, sc.v3.p, sc.lim.maxV3, sc.i3.p, sc.lim.maxI3, sc.d3.p, sc.lim.maxD3, sc.u3.p, sc.lim.maxU3, sc.v2.p, sc.lim.maxV2, sc.i2.p, sc.lim.maxI2, sc.d2.p, sc.lim.maxD2, sc.td.p, sc.lim.maxTd, sc.tp.p, sc.lim.maxTp, sc.hdr.p, sc.sd3.p, sc.lim.maxSd3, sc.d3x.p, sc.lim.maxD3x, sc.inst.p, sc.lim.maxInst, sc.d2x.p, sc.lim.maxD2x, sc.rtd.p, sc.lim.maxRtd, sc.pfx.p, sc.lim.maxPfx, sc.env.p, sc.sky.p, sc.ehdr.p, c.ext); r.setExt3D(new Uint8Array(ex.memory.buffer, c.ext, 960)); assert.ok(r.renderPrepared(ex, sc)); },
+          cleanup: (ex, c) => { ex.blood_free(c.ext, 960); ex.blood_free(c.inp, 32); ex.blood_free(c.st, c.sz); },
+        });
+        assert.equal(tGl.uniform1i, 0, `terra WebGL2 steady frame must emit 0 uniform1i, got ${tGl.uniform1i}`);
+        assert.equal(tGl.uniform4fv, 1, `terra WebGL2 steady frame must emit only 1 uniform4fv (sky), got ${tGl.uniform4fv}`);
+        for (const slot of [3, 4, 5]) assert.ok(tGl.uboSlots.has(slot), `terra WebGL2 must bind UBO slot ${slot}`);
+        assert.ok(tGl.bindFbo < 15, `terra WebGL2 pure-PostFX RTs must skip wasted fbo binds, got ${tGl.bindFbo}`);
+        // Verify invalidateFramebuffer fires on an offscreen 3D RT whose depthTexSlot is 0 and unused downstream.
+        const invGl = await runGl(te, bigLim, {
+          init: (ex) => { const sz = ex.terra_web_state_bytes() >>> 0; const st = ex.blood_alloc(sz, 16) >>> 0; const inp = ex.blood_alloc(32, 16) >>> 0; const ext = ex.blood_alloc(960, 16) >>> 0; ex.terra_web_init(42, st); return { sz, st, inp, ext }; },
+          frame: (ex, sc, r, c) => {
+            new Uint32Array(ex.memory.buffer, c.inp, 8).fill(0);
+            ex.terra_web_frame_v2(c.st, c.inp, 0.016, 800, 600, 0, 0, 1, 0, sc.v3.p, sc.lim.maxV3, sc.i3.p, sc.lim.maxI3, sc.d3.p, sc.lim.maxD3, sc.u3.p, sc.lim.maxU3, sc.v2.p, sc.lim.maxV2, sc.i2.p, sc.lim.maxI2, sc.d2.p, sc.lim.maxD2, sc.td.p, sc.lim.maxTd, sc.tp.p, sc.lim.maxTp, sc.hdr.p, sc.sd3.p, sc.lim.maxSd3, sc.d3x.p, sc.lim.maxD3x, sc.inst.p, sc.lim.maxInst, sc.d2x.p, sc.lim.maxD2x, sc.rtd.p, sc.lim.maxRtd, sc.pfx.p, sc.lim.maxPfx, sc.env.p, sc.sky.p, sc.ehdr.p, c.ext);
+            const eh = new Uint32Array(ex.memory.buffer, sc.ehdr.p, 16);
+            const rtCnt = eh[4];
+            const ru = new Uint32Array(ex.memory.buffer, sc.rtd.p, rtCnt * 8);
+            for (let i = 0; i < rtCnt; i++) ru[i * 8 + 7] &= ~(0xFFFF | (0xFF << 17));
+            r.setExt3D(new Uint8Array(ex.memory.buffer, c.ext, 960));
+            assert.ok(r.renderPrepared(ex, sc));
+          },
+          cleanup: (ex, c) => { ex.blood_free(c.ext, 960); ex.blood_free(c.inp, 32); ex.blood_free(c.st, c.sz); },
+        });
+        assert.ok(invGl.invalidate >= 1, `terra offscreen 3D RT with unused depth must call invalidateFramebuffer, got ${invGl.invalidate}`);
+      }
+      if (lanternPath) {
+        const le = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(lanternPath)), {}).exports;
+        if (typeof le.__wasm_call_ctors === "function") le.__wasm_call_ctors();
+        const lGl = await runGl(le, bigLim, {
+          init: (ex) => { const sz = ex.lantern_web_state_bytes() >>> 0; const st = ex.blood_alloc(sz, 16) >>> 0; const inp = ex.blood_alloc(32, 16) >>> 0; const cd = ex.blood_alloc(16 * 32, 16) >>> 0; const cdr = ex.blood_alloc(32 * 368, 16) >>> 0; const cs = ex.blood_alloc(131072, 16) >>> 0; ex.lantern_web_init(42, st); return { sz, st, inp, cd, cdr, cs }; },
+          frame: (ex, sc, r, c) => { new Uint32Array(ex.memory.buffer, c.inp, 8).fill(0); ex.lantern_web_frame(c.st, c.inp, 1 / 60, 800, 600, sc.v3.p, sc.lim.maxV3, sc.i3.p, sc.lim.maxI3, sc.d3.p, sc.lim.maxD3, sc.u3.p, sc.lim.maxU3, sc.v2.p, sc.lim.maxV2, sc.i2.p, sc.lim.maxI2, sc.d2.p, sc.lim.maxD2, sc.td.p, sc.lim.maxTd, sc.tp.p, sc.lim.maxTp, sc.hdr.p, sc.sd3.p, sc.lim.maxSd3, sc.d3x.p, sc.lim.maxD3x, sc.inst.p, sc.lim.maxInst, sc.d2x.p, sc.lim.maxD2x, sc.rtd.p, sc.lim.maxRtd, sc.pfx.p, sc.lim.maxPfx, sc.env.p, sc.sky.p, sc.ehdr.p, c.cd, 16, c.cdr, 32, c.cs, 131072); const eh = new Uint32Array(ex.memory.buffer, sc.ehdr.p, 16); const nd = eh[14] & 0xFFFF, ndr = eh[14] >>> 16, ns = eh[15]; const du = new Uint32Array(ex.memory.buffer, c.cd, nd * 8); const ds = []; for (let i = 0; i < nd; i++) ds.push({ slot: du[i * 8], gen: du[i * 8 + 1], flags: du[i * 8 + 2], wgslOff: du[i * 8 + 3], wgslLen: du[i * 8 + 4] & 0x1FFFFFFF, glslOff: du[i * 8 + 5], glslLen: du[i * 8 + 6] & 0x1FFFFFFF }); r.syncShaders2D(ds, new Uint8Array(ex.memory.buffer, c.cs, ns), new Uint8Array(ex.memory.buffer, c.cdr, ndr * 368)); assert.ok(r.renderPrepared(ex, sc)); },
+          cleanup: (ex, c) => { ex.blood_free(c.cs, 131072); ex.blood_free(c.cdr, 32 * 368); ex.blood_free(c.cd, 16 * 32); ex.blood_free(c.inp, 32); ex.blood_free(c.st, c.sz); },
+        });
+        assert.equal(lGl.uniform1i, 0, `lantern WebGL2 steady frame must emit 0 uniform1i, got ${lGl.uniform1i}`);
+      }
+    }
   } finally {
     if (prevLoc) Object.defineProperty(globalThis, "location", prevLoc); else delete globalThis.location;
     if (prevHist) Object.defineProperty(globalThis, "history", prevHist); else delete globalThis.history;

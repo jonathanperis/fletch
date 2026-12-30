@@ -97,10 +97,10 @@ Always account for **total transfer** (`.wasm` plus shared modular JS host modul
 | `host.mjs` *(initial host helpers)* | `29,918 B` | `7,659 B` | — | AudioWorklet streamer, DOM input & web host helpers |
 | `wgsl.mjs` *(initial WebGPU shaders)* | `81,304 B` | `17,750 B` | — | WGSL shader modules & pipeline/layout builders |
 | `audio_worklet.js` *(initial audio)* | `4,686 B` | `1,296 B` | — | `1024`-frame low-water AudioWorklet ring (buffer recycling) |
-| `webgl2.mjs` *(lazy fallback)* | `158,384 B` | `32,605 B` | — | Loaded only when WebGPU is unavailable |
+| `webgl2.mjs` *(lazy fallback)* | `160,702 B` | `35,142 B` | — | Loaded only when WebGPU is unavailable |
 | `demos.mjs` *(demo harness)* | `51,100 B` | `8,300 B` | — | Site demo switcher & UI glue |
 
-**Shared initial WebGPU JS payload:** `241,946 B` raw / `55,747 B` gzip (`451,430 B` / `96,652 B` gzip incl. lazy `webgl2.mjs` and site-only `demos.mjs`). All gzip-9 figures use Node `zlib.gzipSync({ level: 9 })`, matching `site/scripts/gen-api-docs.mjs` and `site/src/data/web-host-sizes.json`.
+**Shared initial WebGPU JS payload:** `241,946 B` raw / `55,747 B` gzip (`453,748 B` / `99,189 B` gzip incl. lazy `webgl2.mjs` and site-only `demos.mjs`). All gzip-9 figures use Node `zlib.gzipSync({ level: 9 })`, matching `site/scripts/gen-api-docs.mjs` and `site/src/data/web-host-sizes.json`.
 
 ### Steady-State Wasm32 CPU Frame Timing (`1280×720`, Node V8, 5 warmup + 50 frames)
 
