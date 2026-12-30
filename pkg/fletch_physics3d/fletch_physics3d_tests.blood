@@ -5846,6 +5846,122 @@ test "B18P3 physics3d" {
     assert std.f32.abs(pv.y) < 1e-4f32
 }
 
+test "B18P4 physics3d" {
+    let dt = 1.0f32 / 60.0f32
+
+    // P1-1a: With default enable_sleep == false, kin_moved clears after step 1 so step 2 coasts at derived velocity.
+    let pw_k = PhysicsWorld3D.new(math.Vec3.ZERO, 16u64, 64u64)
+    assert !pw_k.enable_sleep
+    let cw_k = CollisionWorld3D.new(16u64)
+    let kdef = Body3DDef.static_box(math.Vec3.ZERO, math.Vec3.splat(0.5f32))
+    kdef.kind = .Kinematic
+    let kid = pw_k.spawn(kdef)
+    let kcid = cw_k.spawn_from_body3d(pw_k, kid, fletch_core.CollisionFilter.world_solid(), fletch_core.SurfacePropId.DEFAULT)
+    assert cw_k.set_transform(kcid, math.Vec3.new(1.0f32, 0.0f32, 0.0f32), math.Quat.IDENTITY)
+    assert cw_k.sync_to_physics3d_with_dt(mut pw_k, dt) == 1u64
+    assert pw_k.kin_moved[kid.id.to_u64()] == 3u8
+    let _ = pw_k.step(dt, 4u32)
+    assert pw_k.kin_moved[kid.id.to_u64()] == 0u8
+    let .Some(kp1) = pw_k.position(kid) else { assert false; return }
+    assert std.f32.abs(kp1.x - 1.0f32) < 1e-4f32
+    let _ = pw_k.step(dt, 4u32)
+    let .Some(kp2) = pw_k.position(kid) else { assert false; return }
+    assert kp2.x > 1.5f32
+
+    // P1-1b: despawn + spawn reusing slot clears kin_moved so a new kinematic moves on step 1.
+    assert cw_k.set_transform(kcid, math.Vec3.new(5.0f32, 0.0f32, 0.0f32), math.Quat.IDENTITY)
+    assert cw_k.sync_to_physics3d_with_dt(mut pw_k, dt) == 1u64
+    assert pw_k.despawn(kid)
+    let kdef2 = Body3DDef.static_box(math.Vec3.ZERO, math.Vec3.splat(0.5f32))
+    kdef2.kind = .Kinematic
+    kdef2.vel = math.Vec3.new(12.0f32, 0.0f32, 0.0f32)
+    let kid2 = pw_k.spawn(kdef2)
+    assert pw_k.kin_moved[kid2.id.to_u64()] == 0u8
+    let _ = pw_k.step(dt, 4u32)
+    let .Some(kp3) = pw_k.position(kid2) else { assert false; return }
+    assert kp3.x > 0.1f32
+
+    // P1-2a: Standalone CCD crossing bullets — when bj stops early on wall B, bi re-sweeps and still stops at wall A.
+    let pw_c = PhysicsWorld3D.new(math.Vec3.ZERO, 16u64, 64u64)
+    let ba_def = Body3DDef.sphere(math.Vec3.new(0.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32)
+    ba_def.is_bullet = true
+    ba_def.vel = math.Vec3.new(240.0f32, 0.0f32, 0.0f32)
+    let bb_def = Body3DDef.sphere(math.Vec3.new(1.5f32, -1.8f32, 0.0f32), 0.5f32, 1.0f32)
+    bb_def.is_bullet = true
+    bb_def.vel = math.Vec3.new(0.0f32, 240.0f32, 0.0f32)
+    let bi_c = pw_c.spawn(ba_def)
+    let bj_c = pw_c.spawn(bb_def)
+    let _wb_c = pw_c.spawn(Body3DDef.static_box(math.Vec3.new(1.5f32, -1.1f32, 0.0f32), math.Vec3.new(0.2f32, 0.05f32, 1.0f32)))
+    let _wa_c = pw_c.spawn(Body3DDef.static_box(math.Vec3.new(2.5f32, 0.0f32, 0.0f32), math.Vec3.new(0.1f32, 3.0f32, 3.0f32)))
+    let _ = pw_c.step(dt, 4u32)
+    let .Some(pa_c) = pw_c.position(bi_c) else { assert false; return }
+    let .Some(pb_c) = pw_c.position(bj_c) else { assert false; return }
+    assert pb_c.y < -1.15f32
+    assert pa_c.x < 2.4f32
+
+    // P1-2b: Unified step_with_collision crossing bullets with static cw walls — neither bullet tunnels.
+    let pw_u = PhysicsWorld3D.new(math.Vec3.ZERO, 16u64, 64u64)
+    let cw_u = CollisionWorld3D.new(16u64)
+    let _wb_u = cw_u.spawn(Collider3DDef.static_box(math.Vec3.new(1.5f32, -1.1f32, 0.0f32), math.Vec3.new(0.2f32, 0.05f32, 1.0f32)))
+    let _wa_u = cw_u.spawn(Collider3DDef.static_box(math.Vec3.new(2.5f32, 0.0f32, 0.0f32), math.Vec3.new(0.1f32, 3.0f32, 3.0f32)))
+    cw_u.sync_broadphase()
+    let bi_u = pw_u.spawn(ba_def)
+    let bj_u = pw_u.spawn(bb_def)
+    let _ = pw_u.step_with_collision(mut cw_u, dt, 4u32)
+    let .Some(pa_u) = pw_u.position(bi_u) else { assert false; return }
+    let .Some(pb_u) = pw_u.position(bj_u) else { assert false; return }
+    assert pb_u.y < -1.15f32
+    assert pa_u.x < 2.4f32
+
+    // P1-2c: Shifted-TOI repro — bj stops behind wall A so bi's re-verified hit shifts later; re-sweep hits wall A first.
+    let pw_sh = PhysicsWorld3D.new(math.Vec3.ZERO, 16u64, 64u64)
+    let sh_a_def = Body3DDef.sphere(math.Vec3.new(0.0f32, 0.0f32, 0.0f32), 0.25f32, 1.0f32)
+    sh_a_def.is_bullet = true
+    sh_a_def.vel = math.Vec3.new(240.0f32, 0.0f32, 0.0f32)
+    let sh_b_def = Body3DDef.sphere(math.Vec3.new(3.0f32, -1.0f32, 0.0f32), 0.25f32, 1.0f32)
+    sh_b_def.is_bullet = true
+    sh_b_def.vel = math.Vec3.new(-240.0f32, 120.0f32, 0.0f32)
+    let sh_a = pw_sh.spawn(sh_a_def)
+    let sh_b = pw_sh.spawn(sh_b_def)
+    let _sh_wb = pw_sh.spawn(Body3DDef.static_box(math.Vec3.new(2.5f32, -0.5f32, 0.0f32), math.Vec3.new(0.05f32, 0.05f32, 1.0f32)))
+    let _sh_wa = pw_sh.spawn(Body3DDef.static_box(math.Vec3.new(2.0f32, 0.0f32, 0.0f32), math.Vec3.new(0.1f32, 3.0f32, 3.0f32)))
+    let _ = pw_sh.step(dt, 4u32)
+    let .Some(sh_pa) = pw_sh.position(sh_a) else { assert false; return }
+    let _ = sh_b
+    assert sh_pa.x < 1.9f32
+
+    // P1-3: sync_from_graph3d + sync_broadphase wakes sleepers on both node move and node despawn.
+    let pw_g = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 16u64, 64u64)
+    pw_g.enable_sleep = true
+    let cw_g = CollisionWorld3D.new(16u64)
+    let graph = fletch_core.TransformGraph3D.new()
+    let fl_node = graph.spawn(fletch_core.Transform3D {
+        pos: math.Vec3.new(0.0f32, -0.5f32, 0.0f32),
+        rot: math.Quat.IDENTITY,
+        scale: math.Vec3.ONE,
+    })
+    let fl_def = Collider3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(5.0f32, 0.5f32, 5.0f32))
+    fl_def.owner_node = fl_node
+    let _fl_c = cw_g.spawn(fl_def)
+    cw_g.sync_broadphase()
+    let box_g = pw_g.spawn(Body3DDef.box_dyn(math.Vec3.new(0.0f32, 0.5f32, 0.0f32), math.Vec3.splat(0.5f32), 1.0f32))
+    pw_g.set_body_sleep_state(box_g, true)
+    pw_g.world_all_asleep = true
+    assert graph.set_local_pos(fl_node, math.Vec3.new(0.0f32, -5.0f32, 0.0f32))
+    assert cw_g.sync_from_graph3d(mut graph) == 1u64
+    cw_g.sync_broadphase()
+    let _ = pw_g.step_with_collision(mut cw_g, dt, 8u32)
+    assert !pw_g.is_body_sleeping(box_g) && !pw_g.world_all_asleep
+
+    pw_g.set_body_sleep_state(box_g, true)
+    pw_g.world_all_asleep = true
+    assert graph.despawn(fl_node)
+    assert cw_g.sync_from_graph3d(mut graph) == 1u64
+    cw_g.sync_broadphase()
+    let _ = pw_g.step_with_collision(mut cw_g, dt, 8u32)
+    assert !pw_g.is_body_sleeping(box_g) && !pw_g.world_all_asleep
+}
+
 
 
 
