@@ -24,7 +24,7 @@ def paeth(a: int, b: int, c: int) -> int:
     return c
 
 
-def decode_png_rgba(path: Path) -> tuple[int, int, bytes]:
+def decode_png_rgba(path: Path) -> tuple[int, int, int, bytes]:
     data = path.read_bytes()
     if len(data) < 8 or data[:8] != PNG_SIG:
         raise ValueError(f"{path}: invalid PNG signature")
