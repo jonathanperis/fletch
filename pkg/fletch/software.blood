@@ -94,6 +94,7 @@ pub struct SoftwareRenderer {
     pub skybox: fletch_3d.Skybox3D
     pub has_ibl: bool = false
     pub env_map_tex: fletch_core.TextureId = fletch_core.TextureId.NONE
+    sky_dome_cache: Option<fletch_3d.Mesh3D> = .None
     pub blend_mode: fletch_core.BlendMode = .Alpha
     pub stencil_mode: fletch_2d.StencilMode = .Off
     pub render_state_3d: fletch_core.RenderState3D = fletch_core.RenderState3D.default()
@@ -323,11 +324,12 @@ pub fn SoftwareRenderer.begin_shadow_cascade_3d(mut r: SoftwareRenderer, cascade
         pcss_radius: config.pcss_radius,
         enabled: true,
     }
+    let c = if cascade == 0u32 { config.cascade0 } else { config.cascade1 }
     r.shadow_cfg = fletch_3d.ShadowConfig {
-        light_vp: config.cascade0.light_vp,
-        map_size: config.cascade0.map_size,
-        bias: config.cascade0.bias,
-        strength: config.cascade0.strength,
+        light_vp: c.light_vp,
+        map_size: c.map_size,
+        bias: c.bias,
+        strength: c.strength,
         enabled: true,
     }
     r.shadow_cascade = if cascade == 0u32 { 0u32 } else { 1u32 }
@@ -393,14 +395,23 @@ pub fn SoftwareRenderer.draw_skybox_3d(mut r: SoftwareRenderer, sky: fletch_3d.S
         let saved_bm = r.blend_mode
         let s_hi = std.f32.max(cam.z_far * 0.92f32, 0.5f32)
         let s = std.f32.clamp(cam.z_far * 0.85f32, std.f32.min(std.f32.max(cam.z_near * 2.0f32, 0.5f32), s_hi), s_hi)
-        let dome = fletch_3d.gen_sky_dome_mesh(16u32, 32u32)
+        if r.sky_dome_cache is .None {
+            r.sky_dome_cache = .Some(fletch_3d.gen_sky_dome_mesh(16u32, 32u32))
+        }
         let xf = math.Mat4.from_scale_rotation_translation(math.Vec3.new(s, s, s), math.Quat.IDENTITY, cam.position)
         r.blend_mode = .Alpha
         r.render_state_3d = fletch_core.RenderState3D { depth_test: .LessEqual, depth_write: false, cull_mode: .None, blend_mode: .Alpha }
         r.render_state_3d_active = true
         r.active_shader_3d = sky.sky_shader
         r.active_shader_3d_time = sky.time_sec
-        r.render_custom_mesh_3d(dome.vertices, dome.tangents, dome.indices, xf, 0u32, fletch_core.TextureId.NONE, fletch_core.WHITE)
+        let dome_opt = std.mem.replace(mut r.sky_dome_cache, .None)
+        match dome_opt {
+            .Some(dome) => {
+                r.render_custom_mesh_3d(dome.vertices, dome.tangents, dome.indices, xf, 0u32, fletch_core.TextureId.NONE, fletch_core.WHITE)
+                r.sky_dome_cache = .Some(move dome)
+            }
+            .None => {}
+        }
         r.blend_mode = saved_bm
         r.render_state_3d = saved_rs
         r.render_state_3d_active = saved_rs_active
@@ -1151,6 +1162,7 @@ pub fn SoftwareRenderer.load_render_texture_msaa(
     samples: u32,
 ) -> fletch_core.RenderTextureId {
     if width == 0u32 || height == 0u32 { return fletch_core.RenderTextureId.NONE }
+    if samples >= 2u32 && (width > 8192u32 || height > 8192u32) { return fletch_core.RenderTextureId.NONE }
     let px_count = width.to_u64() * height.to_u64()
     let max_px = if samples >= 2u32 { 16777216u64 } else { 67108864u64 }
     if px_count > max_px { return fletch_core.RenderTextureId.NONE }
@@ -1171,6 +1183,7 @@ pub fn SoftwareRenderer.load_render_texture_hdr(
     samples: u32,
 ) -> fletch_core.RenderTextureId {
     if width == 0u32 || height == 0u32 { return fletch_core.RenderTextureId.NONE }
+    if samples >= 2u32 && (width > 8192u32 || height > 8192u32) { return fletch_core.RenderTextureId.NONE }
     let px_count = width.to_u64() * height.to_u64()
     let max_px = if samples >= 2u32 { 16777216u64 } else { 67108864u64 }
     if px_count > max_px { return fletch_core.RenderTextureId.NONE }
@@ -1376,7 +1389,13 @@ priv fn resolve_msaa_2x_into(src: view fletch_2d.Framebuffer, mut dst: fletch_2d
     let w = dst.width
     let h = dst.height
     let sw = src.width.to_u64()
-    let use_hdr = dst.hdr && src.hdr && src.hdr_pixels.len() >= src.width.to_u64() * src.height.to_u64() * 4u64 && dst.hdr_pixels.len() >= w.to_u64() * h.to_u64() * 4u64
+    let sh = src.height.to_u64()
+    let dst_px = w.to_u64() * h.to_u64()
+    let src_px = sw * sh
+    if sw < w.to_u64() * 2u64 || sh < h.to_u64() * 2u64 { return }
+    if src.pixels.len() < src_px * 4u64 || dst.pixels.len() < dst_px * 4u64 { return }
+    if src.depth.len() < src_px || dst.depth.len() < dst_px { return }
+    let use_hdr = dst.hdr && src.hdr && src.hdr_pixels.len() >= src_px * 4u64 && dst.hdr_pixels.len() >= dst_px * 4u64
     for y in 0..h {
         let sy0 = (y * 2u32).to_u64()
         let sy1 = sy0 + 1u64
@@ -1580,6 +1599,7 @@ pub fn SoftwareRenderer.draw_shader_impl(
                             mfb.render_state_3d = r.render_state_3d
                             mfb.scissor = scale_scissor_2x(r.scissor)
                             composite_shader_pixels(mut mfb, mrgba, mw, mh, scale_opt_rect_2x(dst))
+                            r.draw_calls = r.draw_calls + 1u64
                         }
                         r.render_targets.slots[rt_i].msaa_fb = .Some(move mfb)
                     }
@@ -1611,6 +1631,7 @@ pub fn SoftwareRenderer.draw_shader_impl(
                     rfb.render_state_3d = r.render_state_3d
                     rfb.scissor = r.scissor
                     composite_shader_pixels(mut rfb, rgba, w, h, dst)
+                    r.draw_calls = r.draw_calls + 1u64
                     r.render_targets.slots[rt_i].fb = .Some(move rfb)
                 }
                 .None => {}
@@ -1623,6 +1644,7 @@ pub fn SoftwareRenderer.draw_shader_impl(
     r.fb.render_state_3d = r.render_state_3d
     r.fb.scissor = r.scissor
     composite_shader_pixels(mut r.fb, rgba, w, h, dst)
+    r.draw_calls = r.draw_calls + 1u64
 }
 
 /// Draws postfx depth impl using the active rendering context.
@@ -1649,6 +1671,7 @@ pub fn SoftwareRenderer.draw_postfx_depth_impl(
                         mfb.render_state_3d = r.render_state_3d
                         mfb.scissor = scale_scissor_2x(r.scissor)
                         fletch_2d.apply_postfx_cpu_depth(mut mfb, r.textures, color_tex, depth_tex, scale_rect_2x(dst), pass, time)
+                        r.draw_calls = r.draw_calls + 1u64
                         r.render_targets.slots[rt_i].msaa_fb = .Some(move mfb)
                     }
                     .None => {}
@@ -1662,6 +1685,7 @@ pub fn SoftwareRenderer.draw_postfx_depth_impl(
                         rfb.render_state_3d = r.render_state_3d
                         rfb.scissor = r.scissor
                         fletch_2d.apply_postfx_cpu_depth(mut rfb, r.textures, color_tex, depth_tex, dst, pass, time)
+                        r.draw_calls = r.draw_calls + 1u64
                         r.render_targets.slots[rt_i].fb = .Some(move rfb)
                     }
                     .None => {}
@@ -1675,6 +1699,7 @@ pub fn SoftwareRenderer.draw_postfx_depth_impl(
     r.fb.render_state_3d = r.render_state_3d
     r.fb.scissor = r.scissor
     fletch_2d.apply_postfx_cpu_depth(mut r.fb, r.textures, color_tex, depth_tex, dst, pass, time)
+    r.draw_calls = r.draw_calls + 1u64
 }
 
 /// Draws postfx impl using the active rendering context.
@@ -1749,6 +1774,7 @@ pub fn SoftwareRenderer.draw_shader_texture_depth_impl(
             let rt_i = rt.id.to_u64()
             let aux_safe = filter_shader_aux(r.shader_aux_tex, rt.texture)
             let safe_tex = if !rt.texture.is_none() && tex.id == rt.texture.id && tex.gen == rt.texture.gen { fletch_core.TextureId.NONE } else { tex }
+            let safe_depth = if !rt.depth_texture.is_none() && depth_tex.id == rt.depth_texture.id && depth_tex.gen == rt.depth_texture.gen { fletch_core.TextureId.NONE } else { depth_tex }
             let use_msaa = r.render_targets.slots[rt_i].msaa_samples > 1u32 && r.render_targets.slots[rt_i].msaa_fb is .Some(_)
             if use_msaa {
                 let prev_m = std.mem.replace(mut r.render_targets.slots[rt_i].msaa_fb, .None)
@@ -1759,7 +1785,8 @@ pub fn SoftwareRenderer.draw_shader_texture_depth_impl(
                         mfb.render_state_3d = r.render_state_3d
                         mfb.scissor = scale_scissor_2x(r.scissor)
                         let sc_tex = if use_screen { snapshot_fb_to_tex(mut r.textures, mfb) } else { fletch_core.TextureId.NONE }
-                        let _ = fletch_2d.eval_textured_wgsl_to_fb_full_aux(r.tex_progs[pi].prog, schema, vals, r.textures, safe_tex, depth_tex, sc_tex, aux_safe, r.shadow_map, sh_w, sh_h, scale_rect_2x(dst), time, 2.0f32, ptr, seed, mut mfb)
+                        let _ = fletch_2d.eval_textured_wgsl_to_fb_full_aux(r.tex_progs[pi].prog, schema, vals, r.textures, safe_tex, safe_depth, sc_tex, aux_safe, r.shadow_map, sh_w, sh_h, scale_rect_2x(dst), time, 2.0f32, ptr, seed, mut mfb)
+                        r.draw_calls = r.draw_calls + 1u64
                         if !sc_tex.is_none() { let _ = r.textures.remove(sc_tex) }
                         r.render_targets.slots[rt_i].msaa_fb = .Some(move mfb)
                     }
@@ -1774,7 +1801,8 @@ pub fn SoftwareRenderer.draw_shader_texture_depth_impl(
                         rfb.render_state_3d = r.render_state_3d
                         rfb.scissor = r.scissor
                         let sc_tex = if use_screen { snapshot_fb_to_tex(mut r.textures, rfb) } else { fletch_core.TextureId.NONE }
-                        let _ = fletch_2d.eval_textured_wgsl_to_fb_full_aux(r.tex_progs[pi].prog, schema, vals, r.textures, safe_tex, depth_tex, sc_tex, aux_safe, r.shadow_map, sh_w, sh_h, dst, time, 1.0f32, ptr, seed, mut rfb)
+                        let _ = fletch_2d.eval_textured_wgsl_to_fb_full_aux(r.tex_progs[pi].prog, schema, vals, r.textures, safe_tex, safe_depth, sc_tex, aux_safe, r.shadow_map, sh_w, sh_h, dst, time, 1.0f32, ptr, seed, mut rfb)
+                        r.draw_calls = r.draw_calls + 1u64
                         if !sc_tex.is_none() { let _ = r.textures.remove(sc_tex) }
                         r.render_targets.slots[rt_i].fb = .Some(move rfb)
                     }
@@ -1790,6 +1818,7 @@ pub fn SoftwareRenderer.draw_shader_texture_depth_impl(
     r.fb.scissor = r.scissor
     let sc_tex = if use_screen { snapshot_fb_to_tex(mut r.textures, r.fb) } else { fletch_core.TextureId.NONE }
     let _ = fletch_2d.eval_textured_wgsl_to_fb_full_aux(r.tex_progs[pi].prog, schema, vals, r.textures, tex, depth_tex, sc_tex, r.shader_aux_tex, r.shadow_map, sh_w, sh_h, dst, time, 1.0f32, ptr, seed, mut r.fb)
+    r.draw_calls = r.draw_calls + 1u64
     if !sc_tex.is_none() { let _ = r.textures.remove(sc_tex) }
 }
 

@@ -4824,16 +4824,19 @@ test "B18P2 physics3d: cloth overflow guard, kinematic shallow wake, micro-scale
     let _ = pw.step(1.0f32 / 60.0f32, 4u32)
     assert pw.bodies[dyn_b.id.to_u64()].is_sleeping
 
-    // 3. step_islands_with_terrain accepts explicit terrain restitution and friction cleanly.
+    // 3. step_islands_with_terrain emits real terrain contacts with explicit restitution/friction.
     let pwi = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.8f32, 0.0f32), 64u64, 256u64)
-    let _b0 = pwi.spawn(Body3DDef.box_dyn(math.Vec3.new(0.0f32, 0.5f32, 0.0f32), math.Vec3.splat(0.5f32), 1.0f32))
-    let st = pwi.begin_island_step_with_terrain(1.0f32 / 60.0f32, 6u32, 0.8f32, 0.2f32)
+    let terr = fletch_3d.TerrainField.flat(4u32, 4u32, 4.0f32, math.Vec3.new(-6.0f32, 0.0f32, -6.0f32), 0.0f32)
+    let _b0 = pwi.spawn(Body3DDef.box_dyn(math.Vec3.new(0.0f32, 0.4f32, 0.0f32), math.Vec3.splat(0.5f32), 1.0f32))
+    let st = pwi.begin_island_step_with_terrain(terr, 1.0f32 / 60.0f32, 6u32, 0.8f32, 0.2f32)
     assert !st.early_exit
+    assert st.terrain_contact_count > 0u32
     if st.job_count > 0u64 {
         assert std.f32.abs(pwi.island_jobs[0u64].terrain_restitution - 0.8f32) < 1e-5f32
         assert std.f32.abs(pwi.island_jobs[0u64].terrain_friction - 0.2f32) < 1e-5f32
     }
-    let _ = pwi.finish_island_step(st)
+    let istats = pwi.finish_island_step_with_terrain(terr, st)
+    assert istats.terrain_contact_count > 0u32
 
     // 4. Micro-scale GJK spheres preserve valid sub-1e-6 penetration.
     let p_a = math.Vec3.ZERO
@@ -4888,6 +4891,42 @@ test "B18P2 physics3d: cloth overflow guard, kinematic shallow wake, micro-scale
     let rd = Ragdoll3D.spawn_from_defs(mut pw_r, rd_limbs, rd_joints, math.Vec3.ZERO, math.Quat.IDENTITY, false)
     let _ = rd.sync_to_pose_into(pw_r, skel, math.Vec3.ZERO, math.Quat.IDENTITY, mut pose, mut w_mats)
     assert std.f32.abs(w_mats[269u64].w_axis.x - 269.0f32) < 1e-2f32
+
+    // Kinematic teleport kin_moved persists across FPS3 snapshot wire round-trip and wakes sleeping dynamic neighbor.
+    let pwk = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.8f32, 0.0f32), 16u64, 128u64)
+    pwk.enable_sleep = true
+    let kin_def = Body3DDef.static_box(math.Vec3.new(0.0f32, 0.0f32, 0.0f32), math.Vec3.splat(1.0f32))
+    kin_def.kind = .Kinematic
+    let kid = pwk.spawn(kin_def)
+    let did = pwk.spawn(Body3DDef.box_dyn(math.Vec3.new(0.0f32, 1.5f32, 0.0f32), math.Vec3.splat(0.5f32), 1.0f32))
+    pwk.bodies[did.id.to_u64()].is_sleeping = true
+    pwk.world_all_asleep = true
+    pwk.set_position(kid, math.Vec3.new(0.0f32, 0.2f32, 0.0f32))
+    assert pwk.kin_moved[kid.id.to_u64()] == 1u8
+    let sn_k = pwk.capture_snapshot()
+    let wire_k = sn_k.to_bytes()
+    assert wire_k.len() > 0u64
+    let .Some(rt_k) = PhysicsSnapshot3D.from_bytes(wire_k) else { assert false; return }
+    assert pwk.restore_snapshot(rt_k)
+    assert pwk.kin_moved[kid.id.to_u64()] == 1u8
+
+    // Alternating step_on_terrain and step invalidates recycle_cache cleanly.
+    let pwt = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.8f32, 0.0f32), 16u64, 128u64)
+    let tr2 = fletch_3d.TerrainField.flat(4u32, 4u32, 4.0f32, math.Vec3.new(-6.0f32, 0.0f32, -6.0f32), 0.0f32)
+    let _tb = pwt.spawn(Body3DDef.box_dyn(math.Vec3.new(0.0f32, 0.4f32, 0.0f32), math.Vec3.splat(0.5f32), 1.0f32))
+    let _ = pwt.step(1.0f32 / 60.0f32, 4u32)
+    let _ = pwt.step_on_terrain(tr2, 1.0f32 / 60.0f32, 4u32)
+    assert pwt.recycle_cache.prev_pair_count == 0u64
+
+    // Eccentric body lever arm includes bound_center_local.length() during recycle checks.
+    let pwe = PhysicsWorld3D.new(math.Vec3.ZERO, 16u64, 128u64)
+    let ea = pwe.spawn(Body3DDef.box_dyn(math.Vec3.ZERO, math.Vec3.splat(0.5f32), 1.0f32))
+    let eb = pwe.spawn(Body3DDef.box_dyn(math.Vec3.new(0.2f32, 0.0f32, 0.0f32), math.Vec3.splat(0.5f32), 1.0f32))
+    pwe.bodies[ea.id.to_u64()].bound_center_local = math.Vec3.new(10.0f32, 0.0f32, 0.0f32)
+    let _ = pwe.step(1.0f32 / 60.0f32, 4u32)
+    pwe.set_rotation(ea, math.Quat.from_axis_angle(math.Vec3.Y, 0.01f32))
+    let _ = pwe.step(1.0f32 / 60.0f32, 4u32)
+    assert pwe.active_contacts > 0u64 && pwe.bodies[eb.id.to_u64()].pos.is_finite()
 }
 
 
