@@ -390,12 +390,13 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
             if dup_j { return false }
         }
     }
-    // Validate broken_joints event bounds and finiteness.
+    // Validate broken_joints event bounds, generations, and non-negative finiteness.
     for i in 0..snap.broken_joints.len() {
         let bj: view BrokenJointEvent3D = snap.broken_joints[i]
-        if bj.joint.id.to_u64() >= nj || bj.body_b.id.to_u64() >= nb { return false }
-        if !bj.body_a.is_none() && bj.body_a.id.to_u64() >= nb { return false }
-        if !std.f32.is_finite(bj.force) || !std.f32.is_finite(bj.torque) { return false }
+        if bj.joint.id.to_u64() >= nj || bj.joint.gen == 0u32 { return false }
+        if bj.body_b.id.to_u64() >= nb || bj.body_b.gen == 0u32 { return false }
+        if !bj.body_a.is_none() && (bj.body_a.id.to_u64() >= nb || bj.body_a.gen == 0u32) { return false }
+        if !std.f32.is_finite(bj.force) || bj.force < 0.0f32 || !std.f32.is_finite(bj.torque) || bj.torque < 0.0f32 { return false }
     }
     // Validate alive joints reference live bodies with matching generations.
     for i in 0..nj {
@@ -462,10 +463,18 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
         || snap.mc_jn.len() < need_mc4 || snap.mc_jtx.len() < need_mc4 || snap.mc_jty.len() < need_mc4 || snap.mc_jtz.len() < need_mc4 {
         return false
     }
+    if snap.mc_stamp == 0u32 { return false }
+    let prev_st = if snap.mc_stamp > 1u32 { snap.mc_stamp - 1u32 } else { 0u32 }
     let mc_strict_asc = true
     for i in 0..en_chk {
         let slot = snap.mc_indices[i].to_u64()
         if slot >= mc_cap || snap.mc_cnt[i] > 4u8 { return false }
+        let st = snap.mc_stamps[i]
+        let key = snap.mc_keys[i]
+        let ga = snap.mc_gen_a[i]
+        let gb = snap.mc_gen_b[i]
+        if st == 0u32 || (st != snap.mc_stamp && (prev_st == 0u32 || st != prev_st)) { return false }
+        if key == 0u64 || gb == 0u32 || ((key >> 63u64) == 0u64 && ga == 0u32) { return false }
         let mb = i * 4u64
         for m in 0..4u64 {
             if !std.f32.is_finite(snap.mc_lx[mb + m]) || !std.f32.is_finite(snap.mc_ly[mb + m]) || !std.f32.is_finite(snap.mc_lz[mb + m])
@@ -966,9 +975,10 @@ pub fn PhysicsSnapshot3D.to_bytes(snap: view PhysicsSnapshot3D) -> Vec<u8> {
         return Vec.new()
     }
     let est_bytes = 256u64
-        + snap.bodies.len() * 160u64
+        + snap.bodies.len() * 224u64
         + snap.kin_moved.len()
-        + snap.joints.len() * 256u64
+        + snap.joints.len() * 464u64
+        + snap.broken_joints.len() * 32u64
         + snap.mc_indices.len() * 140u64
         + snap.rc_pair_count * 72u64
         + snap.rc_contact_count * 52u64
@@ -1357,13 +1367,12 @@ pub fn PhysicsSnapshot3D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot3D> {
     if snap.world_all_asleep && any_awake_dyn { return .None }
     let .Some(nfl) = sc_u32(bytes, mut cur) else { return .None }
     if nfl.to_u64() > nb.to_u64() { return .None }
-    for fi in 0..nfl.to_u64() {
+    let fl_seen: Vec<bool> = Vec.filled(nb.to_u64(), false)
+    for _fi in 0..nfl.to_u64() {
         let .Some(v) = sc_u32(bytes, mut cur) else { return .None }
-        if v >= nb || snap.bodies[v.to_u64()].alive || snap.bodies[v.to_u64()].gen == 0u32 { return .None }
-        let dup_f = for k in 0..fi {
-            if snap.free_list[k] == v { break true }
-        } else { false }
-        if dup_f { return .None }
+        let vu = v.to_u64()
+        if v >= nb || snap.bodies[vu].alive || snap.bodies[vu].gen == 0u32 || fl_seen[vu] { return .None }
+        fl_seen[vu] = true
         snap.free_list.push(v)
     }
     let .Some(npp) = sc_u32(bytes, mut cur) else { return .None }
@@ -1483,13 +1492,12 @@ pub fn PhysicsSnapshot3D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot3D> {
     }
     let .Some(njf) = sc_u32(bytes, mut cur) else { return .None }
     if njf.to_u64() > nj.to_u64() { return .None }
-    for fi in 0..njf.to_u64() {
+    let jf_seen: Vec<bool> = Vec.filled(nj.to_u64(), false)
+    for _fi in 0..njf.to_u64() {
         let .Some(v) = sc_u32(bytes, mut cur) else { return .None }
-        if v >= nj || snap.joints[v.to_u64()].alive || snap.joints[v.to_u64()].gen == 0u32 { return .None }
-        let dup_jf = for k in 0..fi {
-            if snap.joint_free[k] == v { break true }
-        } else { false }
-        if dup_jf { return .None }
+        let vu = v.to_u64()
+        if v >= nj || snap.joints[vu].alive || snap.joints[vu].gen == 0u32 || jf_seen[vu] { return .None }
+        jf_seen[vu] = true
         snap.joint_free.push(v)
     }
     let .Some(njs) = sc_u32(bytes, mut cur) else { return .None }
@@ -1540,6 +1548,9 @@ pub fn PhysicsSnapshot3D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot3D> {
         let .Some(bb_gen) = sc_u32(bytes, mut cur) else { return .None }
         let .Some(force) = sc_f32(bytes, mut cur) else { return .None }
         let .Some(torque) = sc_f32(bytes, mut cur) else { return .None }
+        if jid >= nj || jgen == 0u32 || bb_id >= nb || bb_gen == 0u32 { return .None }
+        if !((ba_id == 0xFFFFFFFFu32 && ba_gen == 0u32) || (ba_id < nb && ba_gen != 0u32)) { return .None }
+        if !std.f32.is_finite(force) || force < 0.0f32 || !std.f32.is_finite(torque) || torque < 0.0f32 { return .None }
         snap.broken_joints.push(BrokenJointEvent3D {
             joint: Joint3DId { id: jid, gen: jgen },
             body_a: Body3DId { id: ba_id, gen: ba_gen },
@@ -1550,6 +1561,7 @@ pub fn PhysicsSnapshot3D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot3D> {
 
     let .Some(mc_stamp) = sc_u32(bytes, mut cur) else { return .None }
     if mc_stamp == 0u32 { return .None }
+    let prev_st = if mc_stamp > 1u32 { mc_stamp - 1u32 } else { 0u32 }
     let .Some(mc_cap) = sc_u64(bytes, mut cur) else { return .None }
     if mc_cap < 64u64 || mc_cap > 32768u64 || (mc_cap & (mc_cap - 1u64)) != 0u64 { return .None }
     let .Some(nmc) = sc_u32(bytes, mut cur) else { return .None }
@@ -1567,6 +1579,8 @@ pub fn PhysicsSnapshot3D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot3D> {
         let .Some(st) = sc_u32(bytes, mut cur) else { return .None }
         let .Some(cnt) = sc_u8(bytes, mut cur) else { return .None }
         if cnt > 4u8 { return .None }
+        if st == 0u32 || (st != mc_stamp && (prev_st == 0u32 || st != prev_st)) { return .None }
+        if key == 0u64 || gb == 0u32 || ((key >> 63u64) == 0u64 && ga == 0u32) { return .None }
         snap.mc_indices.push(slot); snap.mc_keys.push(key); snap.mc_gen_a.push(ga)
         snap.mc_gen_b.push(gb); snap.mc_stamps.push(st); snap.mc_cnt.push(cnt)
         for _m in 0..4u64 {

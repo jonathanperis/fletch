@@ -904,6 +904,7 @@ priv fn emit_prim_vs_mesh_or_hf_3d(
         }
         let tri_prim = make_prim_hull_f64(dv(0.0, 0.0, 0.0), math.Quat.IDENTITY)
         let stack: [u32; 64] = [0u32; 64]
+        let ov: Vec<u32> = []
         let sp = 1u64
         let n_len = bvh.nodes.len()
         let c0_pt: [P3DVec; 16] = [dv(0.0, 0.0, 0.0); 16]
@@ -926,9 +927,14 @@ priv fn emit_prim_vs_mesh_or_hf_3d(
         let ov_pen: [f64; 4] = [0.0; 4]
         let ov_n: [P3DVec; 4] = [dv(0.0, 1.0, 0.0); 4]
         let ov_len = 0u64
-        while sp > 0u64 && sp <= 64u64 {
-            sp = sp - 1u64
-            let ni = stack[sp].to_u64()
+        while sp > 0u64 || ov.len() > 0u64 {
+            let ni = match ov.try_pop() {
+                .Some(v) => v.to_u64(),
+                .None => {
+                    sp = sp - 1u64
+                    stack[sp].to_u64()
+                }
+            }
             if ni >= n_len { continue }
             let node = bvh.nodes[ni]
             if node.bounds.max.x < mn_l.x || node.bounds.min.x > mx_l.x
@@ -1036,11 +1042,13 @@ priv fn emit_prim_vs_mesh_or_hf_3d(
             } else {
                 let left = ni + 1u64
                 let right = node.first_or_right.to_u64()
-                if right > ni && right < n_len && sp + 2u64 <= 64u64 {
-                    stack[sp] = right.to_u32(); sp = sp + 1u64
-                    if left < n_len { stack[sp] = left.to_u32(); sp = sp + 1u64 }
-                } else if left < n_len && sp < 64u64 {
-                    stack[sp] = left.to_u32(); sp = sp + 1u64
+                if right > ni && right < n_len {
+                    if sp < 64u64 { stack[sp] = right.to_u32(); sp = sp + 1u64 } else { ov.push(right.to_u32()) }
+                    if left < n_len {
+                        if sp < 64u64 { stack[sp] = left.to_u32(); sp = sp + 1u64 } else { ov.push(left.to_u32()) }
+                    }
+                } else if left < n_len {
+                    if sp < 64u64 { stack[sp] = left.to_u32(); sp = sp + 1u64 } else { ov.push(left.to_u32()) }
                 }
             }
         }
@@ -1087,282 +1095,34 @@ priv fn emit_prim_vs_mesh_or_hf_3d(
         return
     }
 
-    // Heightfield terrain aligned with `physics3d.blood:emit_terrain_contacts` (WS1-07).
+    // Heightfield terrain unified with `physics3d.blood:emit_terrain_shape_candidates`.
     if !col_hf_valid(cw_hfs, hf_id) { return }
     let field: view fletch_3d.TerrainField = cw_hfs[hf_id.id.to_u64()].field
     let ox64 = field.origin().x.to_f64()
     let oz64 = field.origin().z.to_f64()
     let max_x64 = ox64 + field.world_width().to_f64()
     let max_z64 = oz64 + field.world_depth().to_f64()
-    let b_ax = dquat_axes(lq)
-    let lp64 = dv_from_v3(lp)
-    match b_shape {
-        .Sphere { radius } => {
-            let tc = terrain_collide_sphere(field, lp, radius)
-            if tc.hit {
-                let wn = dv_to_v3(dv_to_world(w_ax, dv(0.0, 0.0, 0.0), dv_from_v3(tc.normal)))
-                let wpt = dv_to_v3(dv_to_world(w_ax, w_p64, dv_from_v3(tc.point)))
-                push_world_contact_3d(mut out_wc, bi, b_gen, cid, wn, wpt, tc.penetration, mu, rest, surf, max_wc, mut truncated)
-            }
-        },
-        .Box { half_extents } => {
-            let he = dv_from_v3(half_extents)
-            let cand_pt: [P3DVec; 16] = [dv(0.0, 0.0, 0.0); 16]
-            let cand_pen: [f64; 16] = [0.0; 16]
-            let cand_n: [P3DVec; 16] = [dv(0.0, 1.0, 0.0); 16]
-            let found = 0u64
-            for k in 0..8u64 {
-                let sx = if (k & 1u64) == 0u64 { -he.x } else { he.x }
-                let sy = if (k & 2u64) == 0u64 { -he.y } else { he.y }
-                let sz = if (k & 4u64) == 0u64 { -he.z } else { he.z }
-                let vw = dv_to_world(b_ax, lp64, dv(sx, sy, sz))
-                if !dv_is_finite(vw) || vw.x < ox64 || vw.x > max_x64 || vw.z < oz64 || vw.z > max_z64 { continue }
-                let gy = field.sample_height_clamped(vw.x.to_f32(), vw.z.to_f32()).to_f64()
-                if vw.y < gy {
-                    let gn_raw = field.sample_normal(vw.x.to_f32(), vw.z.to_f32())
-                    let gn = terrain_normal_filtered(field, vw.x.to_f32(), vw.z.to_f32(), dv_to_v3(vw), gn_raw)
-                    if !gn.is_finite() { continue }
-                    let ny = std.f32.clamp(gn.y, 0.0f32, 1.0f32).to_f64()
-                    if ny <= 1e-4 { continue }
-                    let pen = (gy - vw.y) * ny
-                    if pen > 0.0 && std.f64.is_finite(pen) && found < 16u64 {
-                        let gn64 = dv_from_v3(gn)
-                        cand_pt[found] = dv_add(vw, dv_scale(gn64, pen))
-                        cand_pen[found] = pen
-                        cand_n[found] = gn64
-                        found = found + 1u64
-                    }
-                }
-            }
-            // Oriented bottom-center probe prevents wide crates from slicing over ridges (WS1-07).
-            if dv_is_finite(lp64) && lp64.x >= ox64 && lp64.x <= max_x64 && lp64.z >= oz64 && lp64.z <= max_z64 {
-                let vert_ext = std.f64.abs(b_ax[0u64].y) * he.x + std.f64.abs(b_ax[1u64].y) * he.y + std.f64.abs(b_ax[2u64].y) * he.z
-                let c_bot = dv(lp64.x, lp64.y - vert_ext, lp64.z)
-                let gy = field.sample_height_clamped(lp.x, lp.z).to_f64()
-                if c_bot.y < gy {
-                    let gn_raw = field.sample_normal(lp.x, lp.z)
-                    let gn = terrain_normal_filtered(field, lp.x, lp.z, dv_to_v3(c_bot), gn_raw)
-                    if gn.is_finite() {
-                        let ny = std.f32.clamp(gn.y, 0.0f32, 1.0f32).to_f64()
-                        if ny > 1e-4 {
-                            let pen = (gy - c_bot.y) * ny
-                            if pen > 0.0 && std.f64.is_finite(pen) && found < 16u64 {
-                                let gn64 = dv_from_v3(gn)
-                                cand_pt[found] = dv_add(c_bot, dv_scale(gn64, pen))
-                                cand_pen[found] = pen
-                                cand_n[found] = gn64
-                                found = found + 1u64
-                            }
-                        }
-                    }
-                }
-            }
-            if found > 0u64 {
-                let e_pt: [P3DVec; 4] = [dv(0.0, 0.0, 0.0); 4]
-                let e_pen: [f64; 4] = [0.0; 4]
-                let e_n: [P3DVec; 4] = [dv(0.0, 1.0, 0.0); 4]
-                let em = reduce_spread_candidates_4(cand_pt, cand_pen, cand_n, found, mut e_pt, mut e_pen, mut e_n)
-                for k in 0..em {
-                    let wn = dv_to_v3(dv_to_world(w_ax, dv(0.0, 0.0, 0.0), e_n[k]))
-                    let wpt = dv_to_v3(dv_to_world(w_ax, w_p64, e_pt[k]))
-                    push_world_contact_3d(mut out_wc, bi, b_gen, cid, wn, wpt, e_pen[k].to_f32(), mu, rest, surf, max_wc, mut truncated)
-                }
-            }
-        },
-        .Capsule { radius, half_height } => {
-            let hh = half_height.to_f64()
-            if hh <= 1e-4 {
-                let tc = terrain_collide_sphere(field, lp, radius)
-                if tc.hit && tc.penetration > 0.0f32 && tc.normal.is_finite() && tc.point.is_finite() {
-                    let wn = dv_to_v3(dv_to_world(w_ax, dv(0.0, 0.0, 0.0), dv_from_v3(tc.normal)))
-                    let wpt = dv_to_v3(dv_to_world(w_ax, w_p64, dv_from_v3(tc.point)))
-                    push_world_contact_3d(mut out_wc, bi, b_gen, cid, wn, wpt, tc.penetration, mu, rest, surf, max_wc, mut truncated)
-                }
-            } else {
-                let ay = b_ax[1u64]
-                let step_len = std.f64.max(radius.to_f64(), 0.05)
-                let segs = std.num.clamp(((hh * 2.0) / step_len).to_u64() + 1u64, 2u64, 7u64)
-                let probe_u: [f64; 8] = [0.0; 8]
-                probe_u[0u64] = -1.0
-                probe_u[1u64] = 1.0
-                let pn = 2u64
-                for si in 1..segs {
-                    if pn >= 8u64 { break }
-                    probe_u[pn] = -1.0 + (2.0 * si.to_f64()) / segs.to_f64()
-                    pn = pn + 1u64
-                }
-                let best_pen: [f32; 2] = [0.0f32; 2]
-                let best_pt: [math.Vec3; 2] = [math.Vec3.ZERO; 2]
-                let best_n: [math.Vec3; 2] = [math.Vec3.Y; 2]
-                let found = 0u64
-                for pi in 0..pn {
-                    let sample_p = dv_to_v3(dv_add(lp64, dv_scale(ay, hh * probe_u[pi])))
-                    let tc = terrain_collide_sphere(field, sample_p, radius)
-                    if tc.hit && tc.penetration > 0.0f32 && tc.normal.is_finite() && tc.point.is_finite() {
-                        let dup = for di in 0..found {
-                            if tc.point.sub(best_pt[di]).length_sq() < 1e-6f32 { break true }
-                        } else { false }
-                        if dup { continue }
-                        if found < 2u64 {
-                            best_pen[found] = tc.penetration
-                            best_pt[found] = tc.point
-                            best_n[found] = tc.normal
-                            found = found + 1u64
-                        } else {
-                            let min_idx = if best_pen[1u64] < best_pen[0u64] { 1u64 } else { 0u64 }
-                            if tc.penetration > best_pen[min_idx] {
-                                best_pen[min_idx] = tc.penetration
-                                best_pt[min_idx] = tc.point
-                                best_n[min_idx] = tc.normal
-                            }
-                        }
-                    }
-                }
-                for k in 0..found {
-                    let wn = dv_to_v3(dv_to_world(w_ax, dv(0.0, 0.0, 0.0), dv_from_v3(best_n[k])))
-                    let wpt = dv_to_v3(dv_to_world(w_ax, w_p64, dv_from_v3(best_pt[k])))
-                    push_world_contact_3d(mut out_wc, bi, b_gen, cid, wn, wpt, best_pen[k], mu, rest, surf, max_wc, mut truncated)
-                }
-            }
-        },
-        .ConvexHull { hull: hb } => {
-            let hbi = lookup_hull_idx(pw_hulls, hb)
-            if hbi >= pw_hulls.len() { return }
-            let h: view ConvexHull3D = pw_hulls[hbi].hull
-            let cand_pt: [P3DVec; 16] = [dv(0.0, 0.0, 0.0); 16]
-            let cand_pen: [f64; 16] = [0.0; 16]
-            let cand_n: [P3DVec; 16] = [dv(0.0, 1.0, 0.0); 16]
-            let found = 0u64
-            for vi in 0..h.vertices.len() {
-                let vw = dv_to_world(b_ax, lp64, dv_from_v3(h.vertices[vi]))
-                if !dv_is_finite(vw) || vw.x < ox64 || vw.x > max_x64 || vw.z < oz64 || vw.z > max_z64 { continue }
-                let gy = field.sample_height_clamped(vw.x.to_f32(), vw.z.to_f32()).to_f64()
-                if vw.y < gy {
-                    let gn_raw = field.sample_normal(vw.x.to_f32(), vw.z.to_f32())
-                    let gn = terrain_normal_filtered(field, vw.x.to_f32(), vw.z.to_f32(), dv_to_v3(vw), gn_raw)
-                    if !gn.is_finite() { continue }
-                    let ny = std.f32.clamp(gn.y, 0.0f32, 1.0f32).to_f64()
-                    if ny <= 1e-4 { continue }
-                    let pen = (gy - vw.y) * ny
-                    if pen > 0.0 && std.f64.is_finite(pen) {
-                        let gn64 = dv_from_v3(gn)
-                        let pt = dv_add(vw, dv_scale(gn64, pen))
-                        if found < 16u64 {
-                            cand_pt[found] = pt; cand_pen[found] = pen; cand_n[found] = gn64; found = found + 1u64
-                        } else {
-                            let min_i = 0u64
-                            for kk in 1..16u64 { if cand_pen[kk] < cand_pen[min_i] { min_i = kk } }
-                            if pen > cand_pen[min_i] { cand_pt[min_i] = pt; cand_pen[min_i] = pen; cand_n[min_i] = gn64 }
-                        }
-                    }
-                }
-            }
-            let vn = h.vertices.len()
-            for fi in 0..h.face_normals.len() {
-                let wn_f = dv_to_world(b_ax, dv(0.0, 0.0, 0.0), dv_from_v3(h.face_normals[fi]))
-                if wn_f.y > -0.1 { continue }
-                let fb = fi * 3u64
-                if fb + 2u64 >= h.face_tris.len() { break }
-                let ia = h.face_tris[fb].to_u64()
-                let ib = h.face_tris[fb + 1u64].to_u64()
-                let ic = h.face_tris[fb + 2u64].to_u64()
-                if ia >= vn || ib >= vn || ic >= vn { continue }
-                let fc_l = dv_scale(dv_add(dv_add(dv_from_v3(h.vertices[ia]), dv_from_v3(h.vertices[ib])), dv_from_v3(h.vertices[ic])), 1.0 / 3.0)
-                let vw = dv_to_world(b_ax, lp64, fc_l)
-                if !dv_is_finite(vw) || vw.x < ox64 || vw.x > max_x64 || vw.z < oz64 || vw.z > max_z64 { continue }
-                let gy = field.sample_height_clamped(vw.x.to_f32(), vw.z.to_f32()).to_f64()
-                if vw.y < gy {
-                    let gn_raw = field.sample_normal(vw.x.to_f32(), vw.z.to_f32())
-                    let gn = terrain_normal_filtered(field, vw.x.to_f32(), vw.z.to_f32(), dv_to_v3(vw), gn_raw)
-                    if !gn.is_finite() { continue }
-                    let ny = std.f32.clamp(gn.y, 0.0f32, 1.0f32).to_f64()
-                    if ny <= 1e-4 { continue }
-                    let pen = (gy - vw.y) * ny
-                    if pen > 0.0 && std.f64.is_finite(pen) {
-                        let gn64 = dv_from_v3(gn)
-                        let pt = dv_add(vw, dv_scale(gn64, pen))
-                        if found < 16u64 {
-                            cand_pt[found] = pt; cand_pen[found] = pen; cand_n[found] = gn64; found = found + 1u64
-                        } else {
-                            let min_i = 0u64
-                            for kk in 1..16u64 { if cand_pen[kk] < cand_pen[min_i] { min_i = kk } }
-                            if pen > cand_pen[min_i] { cand_pt[min_i] = pt; cand_pen[min_i] = pen; cand_n[min_i] = gn64 }
-                        }
-                    }
-                }
-            }
-            if found > 0u64 {
-                let e_pt: [P3DVec; 4] = [dv(0.0, 0.0, 0.0); 4]
-                let e_pen: [f64; 4] = [0.0; 4]
-                let e_n: [P3DVec; 4] = [dv(0.0, 1.0, 0.0); 4]
-                let em = reduce_spread_candidates_4(cand_pt, cand_pen, cand_n, found, mut e_pt, mut e_pen, mut e_n)
-                for k in 0..em {
-                    let wn = dv_to_v3(dv_to_world(w_ax, dv(0.0, 0.0, 0.0), e_n[k]))
-                    let wpt = dv_to_v3(dv_to_world(w_ax, w_p64, e_pt[k]))
-                    push_world_contact_3d(mut out_wc, bi, b_gen, cid, wn, wpt, e_pen[k].to_f32(), mu, rest, surf, max_wc, mut truncated)
-                }
-            }
-        },
-        .Cylinder { radius, half_height } => {
-            let r = radius.to_f64(); let hh = half_height.to_f64()
-            let cand_pt: [P3DVec; 16] = [dv(0.0, 0.0, 0.0); 16]
-            let cand_pen: [f64; 16] = [0.0; 16]
-            let cand_n: [P3DVec; 16] = [dv(0.0, 1.0, 0.0); 16]
-            let found = 0u64
-            let tau = 6.283185307179586
-            for cap_s in 0..2u64 {
-                let py = if cap_s == 0u64 { -hh } else { hh }
-                for k in 0..6u64 {
-                    let a = tau * k.to_f64() / 6.0
-                    let vw = dv_to_world(b_ax, lp64, dv(std.f64.cos(a) * r, py, std.f64.sin(a) * r))
-                    if !dv_is_finite(vw) || vw.x < ox64 || vw.x > max_x64 || vw.z < oz64 || vw.z > max_z64 { continue }
-                    let gy = field.sample_height_clamped(vw.x.to_f32(), vw.z.to_f32()).to_f64()
-                    if vw.y < gy {
-                        let gn_raw = field.sample_normal(vw.x.to_f32(), vw.z.to_f32())
-                        let gn = terrain_normal_filtered(field, vw.x.to_f32(), vw.z.to_f32(), dv_to_v3(vw), gn_raw)
-                        if !gn.is_finite() { continue }
-                        let ny = std.f32.clamp(gn.y, 0.0f32, 1.0f32).to_f64()
-                        if ny <= 1e-4 { continue }
-                        let pen = (gy - vw.y) * ny
-                        if pen > 0.0 && std.f64.is_finite(pen) && found < 16u64 {
-                            let gn64 = dv_from_v3(gn)
-                            cand_pt[found] = dv_add(vw, dv_scale(gn64, pen))
-                            cand_pen[found] = pen; cand_n[found] = gn64; found = found + 1u64
-                        }
-                    }
-                }
-            }
-            if found > 0u64 {
-                let e_pt: [P3DVec; 4] = [dv(0.0, 0.0, 0.0); 4]
-                let e_pen: [f64; 4] = [0.0; 4]
-                let e_n: [P3DVec; 4] = [dv(0.0, 1.0, 0.0); 4]
-                let em = reduce_spread_candidates_4(cand_pt, cand_pen, cand_n, found, mut e_pt, mut e_pen, mut e_n)
-                for k in 0..em {
-                    let wn = dv_to_v3(dv_to_world(w_ax, dv(0.0, 0.0, 0.0), e_n[k]))
-                    let wpt = dv_to_v3(dv_to_world(w_ax, w_p64, e_pt[k]))
-                    push_world_contact_3d(mut out_wc, bi, b_gen, cid, wn, wpt, e_pen[k].to_f32(), mu, rest, surf, max_wc, mut truncated)
-                }
-            }
-        },
-        .TaperedCapsule { bottom_radius, top_radius, half_height } => {
-            let ay = b_ax[1u64]
-            let hh = half_height.to_f64()
-            let p_bot = dv_to_v3(dv_sub(lp64, dv_scale(ay, hh)))
-            let p_top = dv_to_v3(dv_add(lp64, dv_scale(ay, hh)))
-            let tc0 = terrain_collide_sphere(field, p_bot, bottom_radius)
-            if tc0.hit && tc0.penetration > 0.0f32 && tc0.normal.is_finite() && tc0.point.is_finite() {
-                let wn = dv_to_v3(dv_to_world(w_ax, dv(0.0, 0.0, 0.0), dv_from_v3(tc0.normal)))
-                let wpt = dv_to_v3(dv_to_world(w_ax, w_p64, dv_from_v3(tc0.point)))
-                push_world_contact_3d(mut out_wc, bi, b_gen, cid, wn, wpt, tc0.penetration, mu, rest, surf, max_wc, mut truncated)
-            }
-            let tc1 = terrain_collide_sphere(field, p_top, top_radius)
-            if tc1.hit && tc1.penetration > 0.0f32 && tc1.normal.is_finite() && tc1.point.is_finite() {
-                let wn = dv_to_v3(dv_to_world(w_ax, dv(0.0, 0.0, 0.0), dv_from_v3(tc1.normal)))
-                let wpt = dv_to_v3(dv_to_world(w_ax, w_p64, dv_from_v3(tc1.point)))
-                push_world_contact_3d(mut out_wc, bi, b_gen, cid, wn, wpt, tc1.penetration, mu, rest, surf, max_wc, mut truncated)
-            }
-        },
-        .Compound { .. } => {},
+    let cand_pt: [P3DVec; 16] = [dv(0.0, 0.0, 0.0); 16]
+    let cand_pen: [f64; 16] = [0.0; 16]
+    let cand_n: [P3DVec; 16] = [dv(0.0, 1.0, 0.0); 16]
+    let found = 0u64
+    emit_terrain_shape_candidates(b_shape, lp, lq, pw_hulls, field, ox64, oz64, max_x64, max_z64, mut cand_pt, mut cand_pen, mut cand_n, mut found)
+    if found <= 4u64 {
+        for k in 0..found {
+            let wn = dv_to_v3(dv_to_world(w_ax, dv(0.0, 0.0, 0.0), cand_n[k]))
+            let wpt = dv_to_v3(dv_to_world(w_ax, w_p64, cand_pt[k]))
+            push_world_contact_3d(mut out_wc, bi, b_gen, cid, wn, wpt, cand_pen[k].to_f32(), mu, rest, surf, max_wc, mut truncated)
+        }
+    } else {
+        let e_pt: [P3DVec; 4] = [dv(0.0, 0.0, 0.0); 4]
+        let e_pen: [f64; 4] = [0.0; 4]
+        let e_n: [P3DVec; 4] = [dv(0.0, 1.0, 0.0); 4]
+        let em = reduce_spread_candidates_4(cand_pt, cand_pen, cand_n, found, mut e_pt, mut e_pen, mut e_n)
+        for k in 0..em {
+            let wn = dv_to_v3(dv_to_world(w_ax, dv(0.0, 0.0, 0.0), e_n[k]))
+            let wpt = dv_to_v3(dv_to_world(w_ax, w_p64, e_pt[k]))
+            push_world_contact_3d(mut out_wc, bi, b_gen, cid, wn, wpt, e_pen[k].to_f32(), mu, rest, surf, max_wc, mut truncated)
+        }
     }
 }
 
@@ -2912,7 +2672,8 @@ pub fn Cloth3D.step_in_physics_world(
     let prim_bodies: [Body3DId; 32] = [Body3DId.NONE; 32]
     let complex_ids: [Collider3DId; 32] = [Collider3DId.NONE; 32]
     let (col_n, hf_id, complex_n) = extract_cloth_colliders_ex_into(cw, q_min, q_max, solid_qf, mut col_buf, mut prim_bodies, mut complex_ids)
-    let substeps = std.num.clamp(config.substeps, 1u32, 16u32)
+    let max_ss = std.num.max(1u32, (safe_dt / 1e-5f32).to_u32())
+    let substeps = std.num.min(std.num.clamp(config.substeps, 1u32, 16u32), max_ss)
     let sub_dt = safe_dt / substeps.to_f32()
     let sub_cfg = ClothConfig3D {
         gravity: config.gravity, wind: config.wind, wind_turbulence: config.wind_turbulence,
@@ -3067,8 +2828,37 @@ pub fn Cloth3D.step_in_physics_world(
             }
             if moved_complex {
                 for ci in 0..col_n {
-                    let (hit, np, _norm, _pen) = cloth_project_collider_one(c.pos[i], col_buf[ci], p_rad)
-                    if hit && np.is_finite() { c.pos[i] = np }
+                    let disp_ref = c.pos[i]
+                    let (hit, np, norm, pen) = cloth_project_collider_one(c.pos[i], col_buf[ci], p_rad)
+                    if !hit || !np.is_finite() || !norm.is_finite() { continue }
+                    let n = cloth_safe_normalize(norm, math.Vec3.Y)
+                    c.pos[i] = np
+                    let bid = prim_bodies[ci]
+                    let b_vel = if !bid.is_none() && pw.is_alive(bid) {
+                        let b_idx = bid.id.to_u64()
+                        let bv_lin = pw.bodies[b_idx].vel
+                        let bv_ang = pw.bodies[b_idx].ang_vel
+                        let bv = bv_lin.add(bv_ang.cross(disp_ref.sub(pw.bodies[b_idx].pos)))
+                        if bv.is_finite() { bv } else { bv_lin }
+                    } else { math.Vec3.ZERO }
+                    let cvn = c.vel[i].sub(b_vel).dot(n)
+                    if cvn < 0.0f32 {
+                        c.vel[i] = c.vel[i].sub(n.scale(cvn))
+                    }
+                    if fric > 0.0f32 && pen > 0.0f32 {
+                        let dv_step = disp_ref.sub(c.prev_pos[i])
+                        let vt = dv_step.sub(n.scale(dv_step.dot(n)))
+                        let vl = vt.length()
+                        if std.f32.is_finite(vl) && vl > 1e-7f32 {
+                            let fs = std.f32.clamp(fric * pen / vl, 0.0f32, 1.0f32)
+                            let fp = c.pos[i].sub(vt.scale(fs))
+                            if fp.is_finite() { c.pos[i] = fp }
+                            let v_rel = c.vel[i].sub(b_vel)
+                            let vt_vel = v_rel.sub(n.scale(v_rel.dot(n)))
+                            let nv = c.vel[i].sub(vt_vel.scale(fs))
+                            if nv.is_finite() { c.vel[i] = nv }
+                        }
+                    }
                 }
             }
             if (moved_prim || moved_complex) && has_hf {

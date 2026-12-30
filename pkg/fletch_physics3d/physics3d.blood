@@ -7197,6 +7197,17 @@ priv fn push_terrain_cand(
     mut cand_n: [P3DVec; 16],
     mut found: u64,
 ) {
+    if !dv_is_finite(pt) || !dv_is_finite(gn) || !std.f64.is_finite(pen) || pen <= 0.0 {
+        return
+    }
+    for k in 0..found {
+        if dv_len_sq(dv_sub(pt, cand_pt[k])) < 1e-6 && dv_dot(gn, cand_n[k]) >= 0.85 {
+            if pen > cand_pen[k] {
+                cand_pt[k] = pt; cand_pen[k] = pen; cand_n[k] = gn
+            }
+            return
+        }
+    }
     if found < 16u64 {
         cand_pt[found] = pt; cand_pen[found] = pen; cand_n[found] = gn; found = found + 1u64
     } else {
@@ -7204,6 +7215,52 @@ priv fn push_terrain_cand(
         for k in 1..16u64 { if cand_pen[k] < cand_pen[min_i] { min_i = k } }
         if pen > cand_pen[min_i] { cand_pt[min_i] = pt; cand_pen[min_i] = pen; cand_n[min_i] = gn }
     }
+}
+
+priv fn make_prim_for_shape3d_f64(sh: Shape3D, p: P3DVec, q: math.Quat) -> GjkPrim {
+    match sh {
+        .Sphere { radius } => make_prim_sphere_f64(p, radius.to_f64()),
+        .Box { half_extents } => make_prim_box_f64(p, q, dv_from_v3(half_extents)),
+        .Capsule { radius, half_height } => make_prim_capsule_f64(p, q, radius.to_f64(), half_height.to_f64()),
+        .Cylinder { radius, half_height } => make_prim_cylinder_f64(p, q, radius.to_f64(), half_height.to_f64()),
+        .TaperedCapsule { bottom_radius, top_radius, half_height } => make_prim_tapered_capsule_f64(p, q, bottom_radius.to_f64(), top_radius.to_f64(), half_height.to_f64()),
+        _ => make_prim_hull_f64(p, q),
+    }
+}
+
+priv fn emit_terrain_gjk_epa_tri(
+    prim_a: GjkPrim,
+    verts_a: [math.Vec3],
+    tri_prim: GjkPrim,
+    p: math.Vec3,
+    terrain: view fletch_3d.TerrainField,
+    cx: u32,
+    cz: u32,
+    tri_half: u32,
+    v0: math.Vec3,
+    v1: math.Vec3,
+    v2: math.Vec3,
+    mut cand_pt: [P3DVec; 16],
+    mut cand_pen: [f64; 16],
+    mut cand_n: [P3DVec; 16],
+    mut found: u64,
+) {
+    let tri_v: [math.Vec3; 3] = [v0, v1, v2]
+    let c = gjk_epa_prims(prim_a, verts_a, tri_prim, tri_v)
+    if !c.hit || !std.f32.is_finite(c.penetration) || c.penetration <= 0.0f32 || !c.point.is_finite() || !c.normal.is_finite() {
+        return
+    }
+    let tn_raw = v1.sub(v0).cross(v2.sub(v0)).normalize_or_zero()
+    let tn = if tn_raw.y < 0.0f32 { tn_raw.neg() } else { tn_raw }
+    let cn = c.normal.neg()
+    if tn.length_sq() > 0.25f32 && tn.dot(p.sub(v0)) >= -0.02f32 && cn.dot(tn) < 0.0f32 {
+        cn = tn
+    }
+    let (gv, gn_filt) = filter_heightfield_contact_ghost(terrain, cx, cz, tri_half, c.point, cn)
+    if gv == .Skip || gv == .Drop { return }
+    let n_final = if gv == .Snap { gn_filt } else { cn }
+    if !n_final.is_finite() { return }
+    push_terrain_cand(dv_from_v3(c.point), c.penetration.to_f64(), dv_from_v3(n_final), mut cand_pt, mut cand_pen, mut cand_n, mut found)
 }
 
 priv fn emit_terrain_shape_candidates(
@@ -7221,6 +7278,8 @@ priv fn emit_terrain_shape_candidates(
     mut cand_n: [P3DVec; 16],
     mut found: u64,
 ) {
+    if !p.is_finite() || !q.is_finite() { return }
+    let qn = q.normalize_or_identity()
     match sh {
         .Sphere { radius } => {
             let tc = terrain_collide_sphere(terrain, p, radius)
@@ -7228,9 +7287,111 @@ priv fn emit_terrain_shape_candidates(
                 let gn = terrain_normal_filtered(terrain, tc.point.x, tc.point.z, tc.point, tc.normal)
                 push_terrain_cand(dv_from_v3(tc.point), tc.penetration.to_f64(), dv_from_v3(gn), mut cand_pt, mut cand_pen, mut cand_n, mut found)
             }
+            return
         }
+        .Capsule { radius, half_height } => {
+            if half_height <= 1e-4f32 {
+                let tc = terrain_collide_sphere(terrain, p, radius)
+                if tc.hit && tc.penetration > 0.0f32 && tc.normal.is_finite() && tc.point.is_finite() {
+                    let gn = terrain_normal_filtered(terrain, tc.point.x, tc.point.z, tc.point, tc.normal)
+                    push_terrain_cand(dv_from_v3(tc.point), tc.penetration.to_f64(), dv_from_v3(gn), mut cand_pt, mut cand_pen, mut cand_n, mut found)
+                }
+                return
+            }
+            let is_upright = std.f64.abs(dquat_rot_vec(qn, dv(0.0, 1.0, 0.0)).y) > 0.9999
+            if is_upright && radius >= 0.001f32 {
+                let cap = Capsule3D {
+                    base: math.Vec3.new(p.x, p.y - (half_height + radius), p.z),
+                    height: (half_height + radius) * 2.0f32,
+                    radius,
+                }
+                let tc = terrain_collide_capsule(terrain, cap, 0.0f32)
+                if tc.hit && tc.penetration > 0.0f32 && tc.normal.is_finite() && tc.point.is_finite() {
+                    let gn = terrain_normal_filtered(terrain, tc.point.x, tc.point.z, tc.point, tc.normal)
+                    push_terrain_cand(dv_from_v3(tc.point), tc.penetration.to_f64(), dv_from_v3(gn), mut cand_pt, mut cand_pen, mut cand_n, mut found)
+                }
+                return
+            }
+        }
+        .Compound { .. } => return,
+        _ => {}
+    }
+
+    // Exact cell-triangle GJK+EPA for Box, Cylinder, TaperedCapsule, ConvexHull, and tilted/tiny Capsule.
+    let empty_v: [math.Vec3; 0] = []
+    let verts_a: [math.Vec3] = match sh {
+        .ConvexHull { hull } => {
+            let hi = lookup_hull_idx(hulls, hull)
+            if hi >= hulls.len() { return }
+            hulls[hi].hull.vertices
+        }
+        _ => empty_v,
+    }
+    let (mn_l, mx_l) = match sh {
+        .ConvexHull { .. } => convex_hull_world_aabb(verts_a, p, qn),
+        _ => body_world_aabb(p, qn, sh, math.Vec3.ZERO, math.Vec3.ZERO),
+    }
+    let cols = terrain.cols()
+    let rows = terrain.rows()
+    let cs = terrain.cell_size().to_f64()
+    let org = terrain.origin()
+    let tb = terrain.bounds()
+    if cols >= 2u32 && rows >= 2u32 && cs > 1e-6 && org.is_finite()
+        && mx_l.y >= tb.min.y - 1e-4f32 && mn_l.y <= tb.max.y + 1e-4f32
+    {
+        let max_cx = (cols - 2u32).to_i64()
+        let max_cz = (rows - 2u32).to_i64()
+        let fx0 = std.f64.floor((mn_l.x.to_f64() - ox64) / cs)
+        let fz0 = std.f64.floor((mn_l.z.to_f64() - oz64) / cs)
+        let fx1 = std.f64.floor((mx_l.x.to_f64() - ox64) / cs)
+        let fz1 = std.f64.floor((mx_l.z.to_f64() - oz64) / cs)
+        if std.f64.is_finite(fx0) && std.f64.is_finite(fz0) && std.f64.is_finite(fx1) && std.f64.is_finite(fz1)
+            && fx1 >= 0.0 && fz1 >= 0.0 && fx0 <= max_cx.to_f64() && fz0 <= max_cz.to_f64()
+        {
+            let cx0 = std.f64.clamp(fx0, 0.0, max_cx.to_f64()).to_i64().to_u32()
+            let cz0 = std.f64.clamp(fz0, 0.0, max_cz.to_f64()).to_i64().to_u32()
+            let cx1 = std.f64.clamp(fx1, 0.0, max_cx.to_f64()).to_i64().to_u32()
+            let cz1 = std.f64.clamp(fz1, 0.0, max_cz.to_f64()).to_i64().to_u32()
+            let prim_a = make_prim_for_shape3d_f64(sh, dv_from_v3(p), qn)
+            let tri_prim = make_prim_hull_f64(dv(0.0, 0.0, 0.0), math.Quat.IDENTITY)
+            let oy = org.y.to_f64()
+            let cz = cz0
+            while cz <= cz1 {
+                let z0 = (oz64 + cz.to_f64() * cs).to_f32()
+                let z1 = (oz64 + (cz + 1u32).to_f64() * cs).to_f32()
+                let cx = cx0
+                while cx <= cx1 {
+                    let x0 = (ox64 + cx.to_f64() * cs).to_f32()
+                    let x1 = (ox64 + (cx + 1u32).to_f64() * cs).to_f32()
+                    let r00 = terrain.height_at_vertex(cx, cz)
+                    let r10 = terrain.height_at_vertex(cx + 1u32, cz)
+                    let r01 = terrain.height_at_vertex(cx, cz + 1u32)
+                    let r11 = terrain.height_at_vertex(cx + 1u32, cz + 1u32)
+                    let h00 = if std.f32.is_finite(r00) && std.f64.is_finite(oy + r00.to_f64()) { (oy + r00.to_f64()).to_f32() } else { org.y }
+                    let h10 = if std.f32.is_finite(r10) && std.f64.is_finite(oy + r10.to_f64()) { (oy + r10.to_f64()).to_f32() } else { org.y }
+                    let h01 = if std.f32.is_finite(r01) && std.f64.is_finite(oy + r01.to_f64()) { (oy + r01.to_f64()).to_f32() } else { org.y }
+                    let h11 = if std.f32.is_finite(r11) && std.f64.is_finite(oy + r11.to_f64()) { (oy + r11.to_f64()).to_f32() } else { org.y }
+                    let mn_y = std.f32.min(std.f32.min(h00, h10), std.f32.min(h01, h11))
+                    let mx_y = std.f32.max(std.f32.max(h00, h10), std.f32.max(h01, h11))
+                    if mx_l.y >= mn_y - 1e-4f32 && mn_l.y <= mx_y + 1e-4f32 {
+                        let va = math.Vec3.new(x0, h00, z0)
+                        let vb = math.Vec3.new(x1, h10, z0)
+                        let vd = math.Vec3.new(x0, h01, z1)
+                        let ve = math.Vec3.new(x1, h11, z1)
+                        emit_terrain_gjk_epa_tri(prim_a, verts_a, tri_prim, p, terrain, cx, cz, 0u32, va, vd, vb, mut cand_pt, mut cand_pen, mut cand_n, mut found)
+                        emit_terrain_gjk_epa_tri(prim_a, verts_a, tri_prim, p, terrain, cx, cz, 1u32, vb, vd, ve, mut cand_pt, mut cand_pen, mut cand_n, mut found)
+                    }
+                    cx = cx + 1u32
+                }
+                cz = cz + 1u32
+            }
+        }
+    }
+
+    // Retain multi-point flat-face support for Box/Cylinder/ConvexHull resting inside large terrain triangles.
+    match sh {
         .Box { half_extents } => {
-            let ax = dquat_axes(q)
+            let ax = dquat_axes(qn)
             let pc = dv_from_v3(p)
             let hx = half_extents.x.to_f64(); let hy = half_extents.y.to_f64(); let hz = half_extents.z.to_f64()
             for ci in 0..8u64 {
@@ -7268,23 +7429,8 @@ priv fn emit_terrain_shape_candidates(
                 }
             }
         }
-        .Capsule { radius, half_height } => {
-            let hh = half_height.to_f64()
-            let ay = dquat_rot_vec(q, dv(0.0, 1.0, 0.0))
-            let pc = dv_from_v3(p)
-            let samples = if hh <= 1e-4 { 1u64 } else { 3u64 }
-            let uvals: [f64; 3] = [-1.0, 1.0, 0.0]
-            for pi in 0..samples {
-                let sp = dv_to_v3(dv_add(pc, dv_scale(ay, hh * uvals[pi])))
-                let tc = terrain_collide_sphere(terrain, sp, radius)
-                if tc.hit && tc.penetration > 0.0f32 && tc.normal.is_finite() && tc.point.is_finite() {
-                    let gn = terrain_normal_filtered(terrain, tc.point.x, tc.point.z, tc.point, tc.normal)
-                    push_terrain_cand(dv_from_v3(tc.point), tc.penetration.to_f64(), dv_from_v3(gn), mut cand_pt, mut cand_pen, mut cand_n, mut found)
-                }
-            }
-        }
         .Cylinder { radius, half_height } => {
-            let ax = dquat_axes(q)
+            let ax = dquat_axes(qn)
             let pc = dv_from_v3(p)
             let r = radius.to_f64(); let hh = half_height.to_f64()
             let signs: [f64; 2] = [-1.0, 1.0]
@@ -7308,47 +7454,88 @@ priv fn emit_terrain_shape_candidates(
                 }
             }
         }
-        .TaperedCapsule { bottom_radius, top_radius, half_height } => {
-            let ay = dquat_rot_vec(q, dv(0.0, 1.0, 0.0))
-            let pc = dv_from_v3(p)
-            let hh = half_height.to_f64()
-            let p_bot = dv_to_v3(dv_sub(pc, dv_scale(ay, hh)))
-            let p_top = dv_to_v3(dv_add(pc, dv_scale(ay, hh)))
-            let tc_b = terrain_collide_sphere(terrain, p_bot, bottom_radius)
-            if tc_b.hit && tc_b.penetration > 0.0f32 && tc_b.normal.is_finite() && tc_b.point.is_finite() {
-                let gn = terrain_normal_filtered(terrain, tc_b.point.x, tc_b.point.z, tc_b.point, tc_b.normal)
-                push_terrain_cand(dv_from_v3(tc_b.point), tc_b.penetration.to_f64(), dv_from_v3(gn), mut cand_pt, mut cand_pen, mut cand_n, mut found)
-            }
-            let tc_t = terrain_collide_sphere(terrain, p_top, top_radius)
-            if tc_t.hit && tc_t.penetration > 0.0f32 && tc_t.normal.is_finite() && tc_t.point.is_finite() {
-                let gn = terrain_normal_filtered(terrain, tc_t.point.x, tc_t.point.z, tc_t.point, tc_t.normal)
-                push_terrain_cand(dv_from_v3(tc_t.point), tc_t.penetration.to_f64(), dv_from_v3(gn), mut cand_pt, mut cand_pen, mut cand_n, mut found)
-            }
-        }
         .ConvexHull { hull } => {
             let hi = lookup_hull_idx(hulls, hull)
-            if hi >= hulls.len() { return }
-            let h: view ConvexHull3D = hulls[hi].hull
-            let ax = dquat_axes(q)
-            let pc = dv_from_v3(p)
-            for vi in 0..h.vertices.len() {
-                let vw = dv_to_world(ax, pc, dv_from_v3(h.vertices[vi]))
-                if !dv_is_finite(vw) || vw.x < ox64 || vw.x > max_x64 || vw.z < oz64 || vw.z > max_z64 { continue }
-                let gy = terrain.sample_height_clamped(vw.x.to_f32(), vw.z.to_f32()).to_f64()
-                if vw.y < gy {
-                    let gn_v = terrain_normal_filtered(terrain, vw.x.to_f32(), vw.z.to_f32(), dv_to_v3(vw), terrain.sample_normal(vw.x.to_f32(), vw.z.to_f32()))
-                    let ny = std.f32.clamp(gn_v.y, 0.0f32, 1.0f32).to_f64()
-                    if ny > 1e-4 && gn_v.is_finite() {
-                        let pen = (gy - vw.y) * ny
-                        if pen > 0.0 && std.f64.is_finite(pen) {
-                            let gn64 = dv_from_v3(gn_v)
-                            push_terrain_cand(dv_add(vw, dv_scale(gn64, pen)), pen, gn64, mut cand_pt, mut cand_pen, mut cand_n, mut found)
+            if hi < hulls.len() {
+                let h: view ConvexHull3D = hulls[hi].hull
+                let ax = dquat_axes(qn)
+                let pc = dv_from_v3(p)
+                for vi in 0..h.vertices.len() {
+                    let vw = dv_to_world(ax, pc, dv_from_v3(h.vertices[vi]))
+                    if !dv_is_finite(vw) || vw.x < ox64 || vw.x > max_x64 || vw.z < oz64 || vw.z > max_z64 { continue }
+                    let gy = terrain.sample_height_clamped(vw.x.to_f32(), vw.z.to_f32()).to_f64()
+                    if vw.y < gy {
+                        let gn_v = terrain_normal_filtered(terrain, vw.x.to_f32(), vw.z.to_f32(), dv_to_v3(vw), terrain.sample_normal(vw.x.to_f32(), vw.z.to_f32()))
+                        let ny = std.f32.clamp(gn_v.y, 0.0f32, 1.0f32).to_f64()
+                        if ny > 1e-4 && gn_v.is_finite() {
+                            let pen = (gy - vw.y) * ny
+                            if pen > 0.0 && std.f64.is_finite(pen) {
+                                let gn64 = dv_from_v3(gn_v)
+                                push_terrain_cand(dv_add(vw, dv_scale(gn64, pen)), pen, gn64, mut cand_pt, mut cand_pen, mut cand_n, mut found)
+                            }
+                        }
+                    }
+                }
+                let vn = h.vertices.len()
+                for fi in 0..h.face_normals.len() {
+                    let wn_f = dv_to_world(ax, dv(0.0, 0.0, 0.0), dv_from_v3(h.face_normals[fi]))
+                    if wn_f.y > -0.1 { continue }
+                    let fb = fi * 3u64
+                    if fb + 2u64 >= h.face_tris.len() { break }
+                    let ia = h.face_tris[fb].to_u64()
+                    let ib = h.face_tris[fb + 1u64].to_u64()
+                    let ic = h.face_tris[fb + 2u64].to_u64()
+                    if ia >= vn || ib >= vn || ic >= vn { continue }
+                    let fc_l = dv_scale(dv_add(dv_add(dv_from_v3(h.vertices[ia]), dv_from_v3(h.vertices[ib])), dv_from_v3(h.vertices[ic])), 1.0 / 3.0)
+                    let vw = dv_to_world(ax, pc, fc_l)
+                    if !dv_is_finite(vw) || vw.x < ox64 || vw.x > max_x64 || vw.z < oz64 || vw.z > max_z64 { continue }
+                    let gy = terrain.sample_height_clamped(vw.x.to_f32(), vw.z.to_f32()).to_f64()
+                    if vw.y < gy {
+                        let gn_v = terrain_normal_filtered(terrain, vw.x.to_f32(), vw.z.to_f32(), dv_to_v3(vw), terrain.sample_normal(vw.x.to_f32(), vw.z.to_f32()))
+                        let ny = std.f32.clamp(gn_v.y, 0.0f32, 1.0f32).to_f64()
+                        if ny > 1e-4 && gn_v.is_finite() {
+                            let pen = (gy - vw.y) * ny
+                            if pen > 0.0 && std.f64.is_finite(pen) {
+                                let gn64 = dv_from_v3(gn_v)
+                                push_terrain_cand(dv_add(vw, dv_scale(gn64, pen)), pen, gn64, mut cand_pt, mut cand_pen, mut cand_n, mut found)
+                            }
                         }
                     }
                 }
             }
         }
-        .Compound { .. } => {}
+        _ => {}
+    }
+
+    // Underground recovery fallback when a shape lies completely beneath terrain triangles.
+    if found == 0u64 {
+        let probe_p = p
+        let found_u = match terrain.sample_height(probe_p.x, probe_p.z) {
+            .Some(ty) => probe_p.y < ty,
+            .None => false,
+        }
+        if !found_u {
+            match sh {
+                .Capsule { half_height, .. } | .TaperedCapsule { half_height, .. } => {
+                    let ay = dquat_rot_vec(qn, dv(0.0, 1.0, 0.0))
+                    let p_lo = dv_to_v3(dv_sub(dv_from_v3(p), dv_scale(ay, half_height.to_f64())))
+                    let p_hi = dv_to_v3(dv_add(dv_from_v3(p), dv_scale(ay, half_height.to_f64())))
+                    probe_p = if p_lo.y <= p_hi.y { p_lo } else { p_hi }
+                }
+                _ => {}
+            }
+        }
+        if terrain.sample_height(probe_p.x, probe_p.z) is .Some(ty) {
+            if probe_p.y < ty {
+                let n = terrain.sample_normal(probe_p.x, probe_p.z)
+                if n.is_finite() {
+                    let pen = (ty - probe_p.y) * std.f32.max(0.05f32, n.y)
+                    if pen > 0.0f32 && std.f32.is_finite(pen) {
+                        push_terrain_cand(dv_from_v3(math.Vec3.new(probe_p.x, ty, probe_p.z)), pen.to_f64(), dv_from_v3(n), mut cand_pt, mut cand_pen, mut cand_n, mut found)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -8967,38 +9154,232 @@ pub fn PhysicsWorld3D.step_brute(mut w: PhysicsWorld3D, dt: f32, iterations: u32
     step_impl(mut w, false, dt, iterations)
 }
 
+priv fn sweep_body_shape_vs_tri_f64(
+    sh: Shape3D,
+    hulls: [ConvexHullSlot],
+    compounds: [CompoundSlot3D],
+    empty_v: [math.Vec3],
+    p0: math.Vec3,
+    q0: math.Quat,
+    delta64: P3DVec,
+    v0: math.Vec3,
+    v1: math.Vec3,
+    v2: math.Vec3,
+    max_t: f64,
+    min_ext: f32,
+) -> Option<(f64, P3DVec, P3DVec, f32)> {
+    let tri_prim = make_prim_hull_f64(dv(0.0, 0.0, 0.0), math.Quat.IDENTITY)
+    let tri_v: [math.Vec3; 3] = [v0, v1, v2]
+    let p0_64 = dv_from_v3(p0)
+    let q0_n = q0.normalize_or_identity()
+    let max_init_pen = std.f32.min(0.02f32, min_ext * 0.25f32)
+    match sh {
+        .Compound { compound } => {
+            let ci = lookup_compound_idx(compounds, compound)
+            if ci >= compounds.len() { return .None }
+            let comp: view CompoundShape3D = compounds[ci].comp
+            let ax0 = dquat_axes(q0_n)
+            let best_t = max_t
+            let best_n = dv(0.0, 1.0, 0.0)
+            let best_pt = dv(0.0, 0.0, 0.0)
+            let best_pen = 0.0f32
+            let found = false
+            for pi in 0..comp.parts.len() {
+                let pt = comp.parts[pi]
+                let wp0 = dv_to_world(ax0, p0_64, dv_from_v3(pt.local_pos))
+                let wr0 = q0_n.mul(pt.local_rot).normalize_or_identity()
+                let sub_sh = subshape_to_shape3d(pt.shape)
+                let verts_a: [math.Vec3] = match sub_sh {
+                    .ConvexHull { hull } => {
+                        let hi = lookup_hull_idx(hulls, hull)
+                        if hi >= hulls.len() { continue }
+                        hulls[hi].hull.vertices
+                    }
+                    _ => empty_v,
+                }
+                let prim_a = make_prim_for_shape3d_f64(sub_sh, wp0, wr0)
+                if gjk_cast_prims_f64(prim_a, verts_a, delta64, tri_prim, tri_v, 0.0, best_t) is .Some((t, n, pt_b)) {
+                    if t >= 0.0 && t < best_t && dv_dot(n, delta64) < 0.0 && dv_is_finite(n) && dv_is_finite(pt_b) {
+                        best_t = t
+                        best_n = n
+                        best_pt = pt_b
+                        best_pen = if t == 0.0 {
+                            let c_ov = gjk_epa_prims(prim_a, verts_a, tri_prim, tri_v)
+                            if c_ov.hit && std.f32.is_finite(c_ov.penetration) && c_ov.penetration > 0.0f32 {
+                                std.f32.min(c_ov.penetration, max_init_pen)
+                            } else { 0.0f32 }
+                        } else { 0.0f32 }
+                        found = true
+                    }
+                }
+            }
+            if found { .Some((best_t, best_n, best_pt, best_pen)) } else { .None }
+        }
+        _ => {
+            let verts_a: [math.Vec3] = match sh {
+                .ConvexHull { hull } => {
+                    let hi = lookup_hull_idx(hulls, hull)
+                    if hi >= hulls.len() { return .None }
+                    hulls[hi].hull.vertices
+                }
+                _ => empty_v,
+            }
+            let prim_a = make_prim_for_shape3d_f64(sh, p0_64, q0_n)
+            if gjk_cast_prims_f64(prim_a, verts_a, delta64, tri_prim, tri_v, 0.0, max_t) is .Some((t, n, pt_b)) {
+                if t >= 0.0 && t < max_t && dv_dot(n, delta64) < 0.0 && dv_is_finite(n) && dv_is_finite(pt_b) {
+                    let init_pen = if t == 0.0 {
+                        let c_ov = gjk_epa_prims(prim_a, verts_a, tri_prim, tri_v)
+                        if c_ov.hit && std.f32.is_finite(c_ov.penetration) && c_ov.penetration > 0.0f32 {
+                            std.f32.min(c_ov.penetration, max_init_pen)
+                        } else { 0.0f32 }
+                    } else { 0.0f32 }
+                    return .Some((t, n, pt_b, init_pen))
+                }
+            }
+            .None
+        }
+    }
+}
+
 priv fn apply_terrain_bullet_ccd(mut w: PhysicsWorld3D, terrain: view fletch_3d.TerrainField, terrain_restitution: f32) {
-    if w.bullet_count > 0u32 && terrain.is_valid() {
-        let tr_r = if std.f32.is_finite(terrain_restitution) { std.f32.clamp(terrain_restitution, 0.0f32, 1.0f32) } else { 0.15f32 }
-        let b_lim = std.num.min(w.bodies.len(), std.num.min(w.prev_pos.len(), w.prev_rot.len()))
-        for bi in 0..b_lim {
-            let ba = w.bodies[bi]
-            if !ba.alive || !ba.is_bullet || ba.kind != .Dynamic || ba.is_sensor { continue }
-            let p0 = w.prev_pos[bi]
-            let p1 = ba.pos
-            let delta = p1.sub(p0)
-            let d_len = delta.length()
-            if !std.f32.is_finite(d_len) || d_len <= 1e-4f32 { continue }
-            let min_ext = std.f32.max(0.01f32, body_shape_min_extent(w.hulls, w.compounds, ba.shape))
-            if d_len <= 0.5f32 * min_ext { continue }
+    if w.bullet_count == 0u32 || !terrain.is_valid() { return }
+    let cols = terrain.cols()
+    let rows = terrain.rows()
+    let cs = terrain.cell_size().to_f64()
+    let org = terrain.origin()
+    if cols < 2u32 || rows < 2u32 || cs <= 1e-6 || !org.is_finite() { return }
+    let tb = terrain.bounds()
+    let ox64 = org.x.to_f64()
+    let oy64 = org.y.to_f64()
+    let oz64 = org.z.to_f64()
+    let max_cx = (cols - 2u32).to_i64()
+    let max_cz = (rows - 2u32).to_i64()
+    let empty_v: [math.Vec3; 0] = []
+    let tr_r = if std.f32.is_finite(terrain_restitution) { std.f32.clamp(terrain_restitution, 0.0f32, 1.0f32) } else { 0.15f32 }
+    let b_lim = std.num.min(w.bodies.len(), std.num.min(w.prev_pos.len(), w.prev_rot.len()))
+    for bi in 0..b_lim {
+        let ba = w.bodies[bi]
+        if !ba.alive || !ba.is_bullet || ba.kind != .Dynamic || ba.is_sensor { continue }
+        let wall_t = if bi < w.ccd_t_scratch.len() { w.ccd_t_scratch[bi] } else { 1.0 }
+        if wall_t <= 0.0 { continue }
+        let p0 = w.prev_pos[bi]
+        let q0 = w.prev_rot[bi]
+        let p1 = ba.pos
+        let delta = p1.sub(p0)
+        let d_len = delta.length()
+        if !std.f32.is_finite(d_len) || d_len <= 1e-4f32 { continue }
+        let min_ext = std.f32.max(0.01f32, body_shape_min_extent(w.hulls, w.compounds, ba.shape))
+        if d_len <= 0.5f32 * min_ext { continue }
+
+        let (mn0, mx0) = body_world_aabb(p0, q0, ba.shape, ba.bound_center_local, ba.bound_half_extents)
+        let (mn1, mx1) = body_world_aabb(p1, ba.rot, ba.shape, ba.bound_center_local, ba.bound_half_extents)
+        let smin = math.Vec3.new(std.f32.min(mn0.x, mn1.x), std.f32.min(mn0.y, mn1.y), std.f32.min(mn0.z, mn1.z))
+        let smax = math.Vec3.new(std.f32.max(mx0.x, mx1.x), std.f32.max(mx0.y, mx1.y), std.f32.max(mx0.z, mx1.z))
+        let best_t = 1.0
+        let best_n = dv(0.0, 1.0, 0.0)
+        let best_init_pen = 0.0f32
+        let found = false
+        let delta64 = dv_from_v3(delta)
+
+        if smax.y >= tb.min.y - 1e-4f32 && smin.y <= tb.max.y + 1e-4f32 {
+            let fx0 = std.f64.floor((smin.x.to_f64() - ox64) / cs)
+            let fz0 = std.f64.floor((smin.z.to_f64() - oz64) / cs)
+            let fx1 = std.f64.floor((smax.x.to_f64() - ox64) / cs)
+            let fz1 = std.f64.floor((smax.z.to_f64() - oz64) / cs)
+            if std.f64.is_finite(fx0) && std.f64.is_finite(fz0) && std.f64.is_finite(fx1) && std.f64.is_finite(fz1)
+                && fx1 >= 0.0 && fz1 >= 0.0 && fx0 <= max_cx.to_f64() && fz0 <= max_cz.to_f64()
+            {
+                let cx0 = std.f64.clamp(fx0, 0.0, max_cx.to_f64()).to_i64().to_u32()
+                let cz0 = std.f64.clamp(fz0, 0.0, max_cz.to_f64()).to_i64().to_u32()
+                let cx1 = std.f64.clamp(fx1, 0.0, max_cx.to_f64()).to_i64().to_u32()
+                let cz1 = std.f64.clamp(fz1, 0.0, max_cz.to_f64()).to_i64().to_u32()
+                let c0 = dv(
+                    (mn0.x.to_f64() + mx0.x.to_f64()) * 0.5,
+                    (mn0.y.to_f64() + mx0.y.to_f64()) * 0.5,
+                    (mn0.z.to_f64() + mx0.z.to_f64()) * 0.5,
+                )
+                let he_x = (mx0.x.to_f64() - mn0.x.to_f64()) * 0.5 + 1e-3
+                let he_y = (mx0.y.to_f64() - mn0.y.to_f64()) * 0.5 + 1e-3
+                let he_z = (mx0.z.to_f64() - mn0.z.to_f64()) * 0.5 + 1e-3
+                let cz = cz0
+                while cz <= cz1 {
+                    let z0 = oz64 + cz.to_f64() * cs
+                    let z1 = oz64 + (cz + 1u32).to_f64() * cs
+                    let cx = cx0
+                    while cx <= cx1 {
+                        let x0 = ox64 + cx.to_f64() * cs
+                        let x1 = ox64 + (cx + 1u32).to_f64() * cs
+                        let r00 = terrain.height_at_vertex(cx, cz)
+                        let r10 = terrain.height_at_vertex(cx + 1u32, cz)
+                        let r01 = terrain.height_at_vertex(cx, cz + 1u32)
+                        let r11 = terrain.height_at_vertex(cx + 1u32, cz + 1u32)
+                        let h00 = if std.f32.is_finite(r00) && std.f64.is_finite(oy64 + r00.to_f64()) { oy64 + r00.to_f64() } else { oy64 }
+                        let h10 = if std.f32.is_finite(r10) && std.f64.is_finite(oy64 + r10.to_f64()) { oy64 + r10.to_f64() } else { oy64 }
+                        let h01 = if std.f32.is_finite(r01) && std.f64.is_finite(oy64 + r01.to_f64()) { oy64 + r01.to_f64() } else { oy64 }
+                        let h11 = if std.f32.is_finite(r11) && std.f64.is_finite(oy64 + r11.to_f64()) { oy64 + r11.to_f64() } else { oy64 }
+                        let mn_y = std.f64.min(std.f64.min(h00, h10), std.f64.min(h01, h11))
+                        let mx_y = std.f64.max(std.f64.max(h00, h10), std.f64.max(h01, h11))
+                        let exp_mn = dv(x0 - he_x, mn_y - he_y, z0 - he_z)
+                        let exp_mx = dv(x1 + he_x, mx_y + he_y, z1 + he_z)
+                        let (slab_hit, _, _) = col_ray_aabb_slab_f64(c0, delta64, exp_mn, exp_mx, best_t)
+                        if slab_hit {
+                            let va = math.Vec3.new(x0.to_f32(), h00.to_f32(), z0.to_f32())
+                            let vb = math.Vec3.new(x1.to_f32(), h10.to_f32(), z0.to_f32())
+                            let vd = math.Vec3.new(x0.to_f32(), h01.to_f32(), z1.to_f32())
+                            let ve = math.Vec3.new(x1.to_f32(), h11.to_f32(), z1.to_f32())
+                            if sweep_body_shape_vs_tri_f64(ba.shape, w.hulls, w.compounds, empty_v, p0, q0, delta64, va, vd, vb, best_t, min_ext) is .Some((t0, n0, pt0, ip0)) {
+                                let (gv0, fn0) = filter_heightfield_contact_ghost(terrain, cx, cz, 0u32, dv_to_v3(pt0), dv_to_v3(n0))
+                                if gv0 != .Skip && gv0 != .Drop {
+                                    let nf0 = if gv0 == .Snap && dv_dot(dv_from_v3(fn0), delta64) < 0.0 { dv_from_v3(fn0) } else { n0 }
+                                    best_t = t0; best_n = nf0; best_init_pen = ip0; found = true
+                                }
+                            }
+                            if sweep_body_shape_vs_tri_f64(ba.shape, w.hulls, w.compounds, empty_v, p0, q0, delta64, vb, vd, ve, best_t, min_ext) is .Some((t1, n1, pt1, ip1)) {
+                                let (gv1, fn1) = filter_heightfield_contact_ghost(terrain, cx, cz, 1u32, dv_to_v3(pt1), dv_to_v3(n1))
+                                if gv1 != .Skip && gv1 != .Drop {
+                                    let nf1 = if gv1 == .Snap && dv_dot(dv_from_v3(fn1), delta64) < 0.0 { dv_from_v3(fn1) } else { n1 }
+                                    best_t = t1; best_n = nf1; best_init_pen = ip1; found = true
+                                }
+                            }
+                        }
+                        cx = cx + 1u32
+                    }
+                    cz = cz + 1u32
+                }
+            }
+        }
+        // Fallback center-ray check for pathological start-above/end-below tunneling missed by cell bounds.
+        if !found {
             let ray = math.Ray.new(p0, delta.scale(1.0f32 / d_len))
             let th = terrain.raycast(ray, d_len)
-            // Only pull closer within [0, d_len] on downward-facing terrain hits so Body3D wall clamps hold.
-            if th.hit && th.t >= 0.0f32 && th.t <= d_len && delta.dot(th.normal) < 0.0f32 {
-                let raw_target = th.point.add(th.normal.scale(std.f32.max(0.0f32, min_ext - 0.004f32)))
-                let target_p = p0.add(apply_axis_lock_v3(raw_target.sub(p0), ba.lock_lin_axes))
-                if target_p.is_finite() { w.bodies[bi].pos = target_p }
-                let vn = ba.vel.dot(th.normal)
-                if vn < 0.0f32 && std.f32.is_finite(vn) {
-                    let ra = if std.f32.is_finite(ba.restitution) { std.f32.clamp(ba.restitution, 0.0f32, 1.0f32) } else { 0.0f32 }
-                    let e = if -vn > 1.0f32 { std.f32.max(ra, tr_r) } else { 0.0f32 }
-                    let n_eff = apply_axis_lock_v3(th.normal, ba.lock_lin_axes)
-                    let n_eff_lsq = n_eff.dot(n_eff)
-                    if n_eff_lsq > 1e-8f32 {
-                        let dv = -(1.0f32 + e) * vn / n_eff_lsq
-                        let nva = apply_axis_lock_v3(ba.vel.add(n_eff.scale(dv)), ba.lock_lin_axes)
-                        if nva.is_finite() { w.bodies[bi].vel = nva }
-                    }
+            if th.hit && th.t >= 0.0f32 && th.t < d_len && delta.dot(th.normal) < 0.0f32 {
+                best_t = (th.t / d_len).to_f64()
+                best_n = dv_from_v3(th.normal)
+                best_init_pen = 0.0f32
+                found = true
+            }
+        }
+        if found && best_t < 1.0 {
+            let eff_t = best_t * wall_t
+            if bi < w.ccd_t_scratch.len() && eff_t >= w.ccd_t_scratch[bi] { continue }
+            let n_v3 = dv_to_v3(dv_norm_or(best_n, dv(0.0, 1.0, 0.0)))
+            let nudge = std.f32.min(0.004f32, min_ext * 0.1f32) + best_init_pen
+            let raw_target = p0.add(delta.scale(best_t.to_f32())).add(n_v3.scale(nudge))
+            let target_p = p0.add(apply_axis_lock_v3(raw_target.sub(p0), ba.lock_lin_axes))
+            if target_p.is_finite() {
+                w.bodies[bi].pos = target_p
+                if bi < w.ccd_t_scratch.len() { w.ccd_t_scratch[bi] = eff_t }
+            }
+            let vn = ba.vel.dot(n_v3)
+            if vn < 0.0f32 && std.f32.is_finite(vn) {
+                let ra = if std.f32.is_finite(ba.restitution) { std.f32.clamp(ba.restitution, 0.0f32, 1.0f32) } else { 0.0f32 }
+                let e = if -vn > 1.0f32 { std.f32.max(ra, tr_r) } else { 0.0f32 }
+                let n_eff = apply_axis_lock_v3(n_v3, ba.lock_lin_axes)
+                let n_eff_lsq = n_eff.dot(n_eff)
+                if n_eff_lsq > 1e-8f32 {
+                    let dv_imp = -(1.0f32 + e) * vn / n_eff_lsq
+                    let nva = apply_axis_lock_v3(ba.vel.add(n_eff.scale(dv_imp)), ba.lock_lin_axes)
+                    if nva.is_finite() { w.bodies[bi].vel = nva }
                 }
             }
         }
@@ -9569,15 +9950,16 @@ pub fn PhysicsWorld3D.raycast(
     if use_trees {
         for pass in 0..2u32 {
             let use_awake_list = pass == 1u32 && w.awake_dirty
+            let q_best = std.f64.min(best * (1.0 + 1e-6) + 1e-6, 3.4e38).to_f32()
             let nc = if pass == 0u32 {
                 if w.static_tree.root != QUAD_BVH_NONE {
-                    quad_bvh3d_query_ray(w.static_tree.nodes, w.static_tree.root, origin, d_f32, best.to_f32(), mut cand_buf)
+                    quad_bvh3d_query_ray(w.static_tree.nodes, w.static_tree.root, origin, d_f32, q_best, mut cand_buf)
                 } else { 0u64 }
             } else if use_awake_list {
                 w.awake_indices.len()
             } else {
                 if w.awake_tree.root != QUAD_BVH_NONE {
-                    quad_bvh3d_query_ray(w.awake_tree.nodes, w.awake_tree.root, origin, d_f32, best.to_f32(), mut cand_buf)
+                    quad_bvh3d_query_ray(w.awake_tree.nodes, w.awake_tree.root, origin, d_f32, q_best, mut cand_buf)
                 } else { 0u64 }
             }
             if !use_awake_list && nc >= 512u64 {
