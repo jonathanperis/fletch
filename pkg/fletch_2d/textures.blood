@@ -758,13 +758,109 @@ priv fn sample_image_bilinear(ref_img: view image.Image, wu: f32, wv: f32, wrap:
     }
 }
 
+priv fn fetch_pixel_f32(ref_img: view image.Image, x: i64, y: i64, wrap: fletch_core.TextureWrap, is_srgb: bool) -> (f32, f32, f32, f32) {
+    let c = fetch_pixel(ref_img, x, y, wrap)
+    let inv = 1.0f32 / 255.0f32
+    let r = c.r.to_f32() * inv
+    let g = c.g.to_f32() * inv
+    let b = c.b.to_f32() * inv
+    let a = c.a.to_f32() * inv
+    if is_srgb {
+        (srgb_to_linear_f32(r), srgb_to_linear_f32(g), srgb_to_linear_f32(b), a)
+    } else {
+        (r, g, b, a)
+    }
+}
+
+priv fn sample_image_bilinear_f32(ref_img: view image.Image, wu: f32, wv: f32, wrap: fletch_core.TextureWrap, is_srgb: bool) -> (f32, f32, f32, f32) {
+    let px = wu * ref_img.w.to_f32() - 0.5f32
+    let py = wv * ref_img.h.to_f32() - 0.5f32
+    let x0 = std.f32.floor(px).to_i64()
+    let y0 = std.f32.floor(py).to_i64()
+    let fx = px - x0.to_f32()
+    let fy = py - y0.to_f32()
+    let c00 = fetch_pixel_f32(ref_img, x0, y0, wrap, is_srgb)
+    let c10 = fetch_pixel_f32(ref_img, x0 + 1i64, y0, wrap, is_srgb)
+    let c01 = fetch_pixel_f32(ref_img, x0, y0 + 1i64, wrap, is_srgb)
+    let c11 = fetch_pixel_f32(ref_img, x0 + 1i64, y0 + 1i64, wrap, is_srgb)
+    let w00 = (1.0f32 - fx) * (1.0f32 - fy)
+    let w10 = fx * (1.0f32 - fy)
+    let w01 = (1.0f32 - fx) * fy
+    let w11 = fx * fy
+    (
+        c00.0 * w00 + c10.0 * w10 + c01.0 * w01 + c11.0 * w11,
+        c00.1 * w00 + c10.1 * w10 + c01.1 * w01 + c11.1 * w11,
+        c00.2 * w00 + c10.2 * w10 + c01.2 * w01 + c11.2 * w11,
+        c00.3 * w00 + c10.3 * w10 + c01.3 * w01 + c11.3 * w11,
+    )
+}
+
+/// Samples a texture at an explicit mipmap level in linear float RGBA (`lod = 0.0` is base image),
+/// decoding `.Srgb` texels before bilinear and trilinear blending.
+pub fn TextureSlotMap.sample_lod_rgba_f32(m: TextureSlotMap, id: fletch_core.TextureId, u: f32, v: f32, lod: f32) -> (f32, f32, f32, f32) {
+    if !m.is_valid(id) || !std.f32.is_finite(u) || !std.f32.is_finite(v) || !std.f32.is_finite(lod) {
+        return (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    let idx = id.id.to_u64()
+    let mips_len = m.slots[idx].mipmaps.len()
+    if mips_len == 0u64 || lod <= 0.0f32 {
+        return m.sample_rgba_f32(id, u, v)
+    }
+    let wrap = m.slots[idx].wrap
+    let is_srgb = m.slots[idx].color_space == .Srgb
+    let wu = match wrap {
+        .Clamp => std.f32.clamp(u, 0.0f32, 1.0f32),
+        .Repeat => {
+            let f = u - std.f32.floor(u)
+            if f >= 1.0f32 || f < 0.0f32 { 0.0f32 } else { f }
+        }
+    }
+    let wv = match wrap {
+        .Clamp => std.f32.clamp(v, 0.0f32, 1.0f32),
+        .Repeat => {
+            let f = v - std.f32.floor(v)
+            if f >= 1.0f32 || f < 0.0f32 { 0.0f32 } else { f }
+        }
+    }
+    let max_lod = mips_len.to_f32()
+    let cl = std.f32.clamp(lod, 0.0f32, max_lod)
+    let l0 = std.f32.floor(cl).to_u64()
+    let l1 = std.num.min(l0 + 1u64, mips_len)
+    let t = cl - l0.to_f32()
+    let c0 = if l0 == 0u64 {
+        match m.slots[idx].img {
+            .Some(base) => sample_image_bilinear_f32(base, wu, wv, wrap, is_srgb),
+            .None => (0.0f32, 0.0f32, 0.0f32, 0.0f32),
+        }
+    } else {
+        sample_image_bilinear_f32(m.slots[idx].mipmaps[l0 - 1u64], wu, wv, wrap, is_srgb)
+    }
+    if l1 == l0 || t <= 0.001f32 { return c0 }
+    let c1 = sample_image_bilinear_f32(m.slots[idx].mipmaps[l1 - 1u64], wu, wv, wrap, is_srgb)
+    (
+        c0.0 + (c1.0 - c0.0) * t,
+        c0.1 + (c1.1 - c0.1) * t,
+        c0.2 + (c1.2 - c0.2) * t,
+        c0.3 + (c1.3 - c0.3) * t,
+    )
+}
+
 /// Samples a texture at an explicit mipmap level (`lod = 0.0` is base image), interpolating levels for `Trilinear`.
 pub fn TextureSlotMap.sample_lod(m: TextureSlotMap, id: fletch_core.TextureId, u: f32, v: f32, lod: f32) -> fletch_core.Rgba {
-    if !m.is_valid(id) { return fletch_core.BLANK }
+    if !m.is_valid(id) || !std.f32.is_finite(u) || !std.f32.is_finite(v) || !std.f32.is_finite(lod) { return fletch_core.BLANK }
     let idx = id.id.to_u64()
     let mips_len = m.slots[idx].mipmaps.len()
     if mips_len == 0u64 || lod <= 0.0f32 {
         return m.sample(id, u, v)
+    }
+    if m.slots[idx].color_space == .Srgb {
+        let c = m.sample_lod_rgba_f32(id, u, v, lod)
+        return fletch_core.Rgba {
+            r: std.f32.clamp(c.0 * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).to_u8(),
+            g: std.f32.clamp(c.1 * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).to_u8(),
+            b: std.f32.clamp(c.2 * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).to_u8(),
+            a: std.f32.clamp(c.3 * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).to_u8(),
+        }
     }
     let wrap = m.slots[idx].wrap
     let wu = match wrap {
@@ -912,7 +1008,7 @@ pub fn TextureSlotMap.sample(m: TextureSlotMap, id: fletch_core.TextureId, u: f3
             }
             let wv = match wrap {
                 .Clamp => std.f32.clamp(v, 0.0f32, 1.0f32),
-                .Repeat => v - std.f32.floor(v),
+                .Repeat => if std.f32.is_finite(v) { let r = v - std.f32.floor(v); if r >= 1.0f32 || r < 0.0f32 { 0.0f32 } else { r } } else { 0.0f32 },
             }
             match filter {
                 .Point => {

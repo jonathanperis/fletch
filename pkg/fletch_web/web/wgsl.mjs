@@ -304,7 +304,7 @@ fn eval_ggx_light(
     let sa = (wndl * 0.5 + back * back * 0.5) * clamp(ext.pbr_ext.w, 0.0, 2.0) * (1.0 - metal);
     sss = srgb_to_linear3(ext.sss_color_wrap.xyz) * base_rgb * sa;
   }
-  return (diff + spec + sss) * color_int.xyz * (color_int.w * atten);
+  return (diff + spec + sss) * color_int.xyz * (max(color_int.w, 0.0) * atten);
 }
 
 fn vogel_sample(i: i32, total: i32, rot: f32) -> vec2f {
@@ -313,7 +313,7 @@ fn vogel_sample(i: i32, total: i32, rot: f32) -> vec2f {
   return vec2f(cos(th) * r, sin(th) * r);
 }
 
-fn apply_fog_3d(col: vec3f, wpos: vec3f, cam_pos: vec3f, hdr_max: f32) -> vec3f {
+fn apply_fog_3d(col: vec3f, wpos: vec3f, cam_pos: vec3f, hdr_max: f32, lin_col: bool) -> vec3f {
   let mode = ext.fog_color_mode.w;
   if (mode < 0.5 || ext.fog_height.z <= 0.0) { return col; }
   let dist = length(wpos - cam_pos);
@@ -332,7 +332,7 @@ fn apply_fog_3d(col: vec3f, wpos: vec3f, cam_pos: vec3f, hdr_max: f32) -> vec3f 
     fh = clamp(exp(-dy * ext.fog_params.w) * ext.fog_height.y * (1.0 - exp(-dist * 0.08)), 0.0, 1.0);
   }
   let ff = clamp(max(fd, fh), 0.0, ext.fog_height.z);
-  var fcol = select(ext.fog_color_mode.xyz, srgb_to_linear3(ext.fog_color_mode.xyz), hdr_max > 1.5);
+  var fcol = select(ext.fog_color_mode.xyz, srgb_to_linear3(ext.fog_color_mode.xyz), lin_col);
   if (ext.fog_height.w > 0.0) {
     fcol = mix(fcol, eval_sky_rgb(wpos - cam_pos, env, hdr_max), ext.fog_height.w);
   }
@@ -379,7 +379,7 @@ fn eval_light(
     let ndh = max(dot(nn, hn), 0.0);
     if (ndh > 0.0) { spec = pow(ndh, shininess) * mat_spec; }
   }
-  return (base_rgb * diff_factor * ndl + spec_tint * spec) * color_int.xyz * (color_int.w * atten);
+  return (base_rgb * diff_factor * ndl + spec_tint * spec) * color_int.xyz * (max(color_int.w, 0.0) * atten);
 }
 
 fn shade_3d_vert(wpos: vec3f, n: vec3f, uv: vec2f, vcol: vec4f) -> Vary3D {
@@ -519,7 +519,8 @@ struct F3dSkinBones { cols: array<vec4f, 256> };
 @fragment fn fs_3d(in: Vary3D) -> @location(0) vec4f {
   var sh = 1.0;
   if (env.shadow_params.x > 0.5) {
-    let use_csm = ext.csm_params.x > 0.5;
+    let dims = vec2i(textureDimensions(shadow_tex));
+    let use_csm = ext.csm_params.x > 0.5 && dims.x > dims.y;
     let cam_dist = length(in.wpos - u3.camera_pos.xyz);
     let use_c1 = use_csm && (cam_dist > ext.csm_params.y);
     var lvp = env.light_vp;
@@ -530,7 +531,6 @@ struct F3dSkinBones { cols: array<vec4f, 256> };
       let ux_loc = ndc.x * 0.5 + 0.5;
       let uvy = 0.5 - ndc.y * 0.5;
       if (ndc.z >= 0.0 && ndc.z <= 1.0 && ux_loc >= 0.0 && ux_loc <= 1.0 && uvy >= 0.0 && uvy <= 1.0) {
-        let dims = vec2i(textureDimensions(shadow_tex));
         let casc_w = select(dims.x, dims.x / 2, use_csm);
         let x0 = select(0, casc_w, use_csm && use_c1);
         let x1 = x0 + max(casc_w - 1, 0);
@@ -700,7 +700,7 @@ struct F3dSkinBones { cols: array<vec4f, 256> };
       em *= textureSample(em_tex, samp_em, in.uv).xyz;
     }
     lit_pbr += em;
-    lit_pbr = apply_fog_3d(lit_pbr, in.wpos, u3.camera_pos.xyz, hdr_max_p);
+    lit_pbr = apply_fog_3d(lit_pbr, in.wpos, u3.camera_pos.xyz, hdr_max_p, lin_col);
     let out_pbr = vec4f(clamp(lit_pbr, vec3f(0.0), vec3f(hdr_max_p)), clamp(in.alpha * alb.w, 0.0, 1.0));
     if (out_pbr.a <= 0.0) { discard; }
     return out_pbr;
