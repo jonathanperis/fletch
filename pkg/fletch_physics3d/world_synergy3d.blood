@@ -1368,6 +1368,35 @@ priv fn try_push_world_slot_3d(
     }
 }
 
+priv fn trace_pw_hull_in_cw(
+    mut pw: PhysicsWorld3D,
+    mut cw: CollisionWorld3D,
+    hull: ConvexHullId,
+    p0: math.Vec3,
+    q0: math.Quat,
+    delta: math.Vec3,
+    qf: QueryFilter3D,
+) -> Option<TraceResult3D> {
+    let hi = lookup_hull_idx(pw.hulls, hull)
+    if hi >= pw.hulls.len() || cw.hulls.len() >= 4294967295u64 {
+        return .None
+    }
+    // Temporarily move the exact hull into cw.hulls so unmirrored convex bullets never under-approximate.
+    let temp_id = ConvexHullId { id: cw.hulls.len().to_u32(), gen: 1u32 }
+    let moved_hull = std.mem.replace(mut pw.hulls[hi].hull, empty_hull_3d())
+    cw.hulls.push(ColHullSlot { alive: true, gen: 1u32, hull: moved_hull })
+    let exact_tr = cw.trace_hull(.ConvexHull { hull: temp_id }, p0, q0, delta, qf)
+    let restored = try {
+        let tmp_slot = cw.hulls.pop()?
+        pw.hulls[hi].hull = tmp_slot.hull
+        true
+    } catch {
+        std.NotFound { .. } => false,
+    }
+    let _ = restored
+    .Some(exact_tr)
+}
+
 priv fn apply_world_bullet_ccd(mut pw: PhysicsWorld3D, mut cw: CollisionWorld3D) {
     if pw.bullet_count > 0u32 {
         let any_world_ccd_hit = false
@@ -1418,18 +1447,22 @@ priv fn apply_world_bullet_ccd(mut pw: PhysicsWorld3D, mut cw: CollisionWorld3D)
                 .Compound { compound } => {
                     let ci = lookup_compound_idx(pw.compounds, compound)
                     if ci < pw.compounds.len() {
-                        let parts = pw.compounds[ci].comp.parts
+                        let part_count = pw.compounds[ci].comp.parts.len()
                         let ax0 = dquat_axes(q0)
                         let p0_w = dv_from_v3(p0)
                         let best_tr = TraceResult3D.MISS
-                        for pi in 0..parts.len() {
-                            let pt = parts[pi]
-                            if pt.shape is .ConvexHull { .. } { continue }
+                        for pi in 0..part_count {
+                            let pt = pw.compounds[ci].comp.parts[pi]
                             let wp0 = dv_to_v3(dv_to_world(ax0, p0_w, dv_from_v3(pt.local_pos)))
                             let wr0 = q0.mul(pt.local_rot).normalize_or_identity()
-                            let cand = cw.trace_hull(pt.shape, wp0, wr0, delta, qf)
-                            if cand.hit && (!best_tr.hit || cand.fraction < best_tr.fraction) {
-                                best_tr = cand
+                            let cand_opt: Option<TraceResult3D> = match pt.shape {
+                                .ConvexHull { hull: sub_hull } => trace_pw_hull_in_cw(mut pw, mut cw, sub_hull, wp0, wr0, delta, qf),
+                                _ => .Some(cw.trace_hull(pt.shape, wp0, wr0, delta, qf)),
+                            }
+                            if cand_opt is .Some(cand) {
+                                if cand.hit && (!best_tr.hit || cand.fraction < best_tr.fraction) {
+                                    best_tr = cand
+                                }
                             }
                         }
                         if best_tr.hit { .Some(best_tr) } else { .None }
@@ -1450,32 +1483,14 @@ priv fn apply_world_bullet_ccd(mut pw: PhysicsWorld3D, mut cw: CollisionWorld3D)
                     if mirror_hull is .Some(cw_h) {
                         .Some(cw.trace_hull(.ConvexHull { hull: cw_h }, p0, q0, delta, qf))
                     } else {
-                        let hi = lookup_hull_idx(pw.hulls, hull)
-                        if hi < pw.hulls.len() && cw.hulls.len() < 4294967295u64 {
-                            // Temporarily move the exact hull into cw.hulls so unmirrored convex bullets never under-approximate.
-                            let temp_id = ConvexHullId { id: cw.hulls.len().to_u32(), gen: 1u32 }
-                            let moved_hull = std.mem.replace(mut pw.hulls[hi].hull, empty_hull_3d())
-                            cw.hulls.push(ColHullSlot { alive: true, gen: 1u32, hull: moved_hull })
-                            let exact_tr = cw.trace_hull(.ConvexHull { hull: temp_id }, p0, q0, delta, qf)
-                            let restored = try {
-                                let tmp_slot = cw.hulls.pop()?
-                                pw.hulls[hi].hull = tmp_slot.hull
-                                true
-                            } catch {
-                                std.NotFound { .. } => false,
-                            }
-                            let _ = restored
-                            .Some(exact_tr)
-                        } else {
-                            .None
-                        }
+                        trace_pw_hull_in_cw(mut pw, mut cw, hull, p0, q0, delta, qf)
                     }
                 },
             }
             if tr_opt is .Some(tr) {
                 if tr.hit && !tr.start_solid && tr.fraction < 1.0f32 {
                     let nudge = std.f32.min(0.004f32, min_ext * 0.1f32)
-                    let np = p0.add(delta.scale(tr.fraction)).sub(tr.normal.scale(nudge))
+                    let np = p0.add(delta.scale(tr.fraction)).add(tr.normal.scale(nudge))
                     if np.is_finite() {
                         pw.bodies[bi].pos = np
                         any_world_ccd_hit = true

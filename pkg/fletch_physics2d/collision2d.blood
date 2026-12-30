@@ -4544,263 +4544,12 @@ priv fn sweep_subshape_vs_slot_2d(
 
     // Continuous exact sweeps against Chain2D and TileGrid2D for ALL shapes (zero tunneling).
     if s.shape is .Chain { chain } {
-        let .Some(ci) = get_chain_slot(w, chain) else { return (false, false, best_frac, v2d(0.0, -1.0), v2d_from(start), s.surface) }
-        let ch = w.chains[ci].chain
-        let seg_bvh = w.chains[ci].seg_bvh
-        let n_pts = ch.points.len()
-        let n_segs = ch.segment_count()
-        let cp = v2d_from(s.pos)
-        let rc = std.f64.cos(s.rot.to_f64())
-        let rs = std.f64.sin(s.rot.to_f64())
-        let lmn_x = 1e308; let lmn_y = 1e308; let lmx_x = -1e308; let lmx_y = -1e308
-        let ld = v2d_inv_rot(d64, rc, rs)
-        for vi in 0..ext0.1.count {
-            let lp = v2d_inv_rot(v2d_sub(ext0.1.verts[vi], cp), rc, rs)
-            lmn_x = std.f64.min(lmn_x, std.f64.min(lp.x, lp.x + ld.x * best_frac))
-            lmn_y = std.f64.min(lmn_y, std.f64.min(lp.y, lp.y + ld.y * best_frac))
-            lmx_x = std.f64.max(lmx_x, std.f64.max(lp.x, lp.x + ld.x * best_frac))
-            lmx_y = std.f64.max(lmx_y, std.f64.max(lp.y, lp.y + ld.y * best_frac))
-        }
-        lmn_x = lmn_x - ext0.1.radius - 1e-3; lmn_y = lmn_y - ext0.1.radius - 1e-3
-        lmx_x = lmx_x + ext0.1.radius + 1e-3; lmx_y = lmx_y + ext0.1.radius + 1e-3
-        let smn_x = 1e308; let smn_y = 1e308; let smx_x = -1e308; let smx_y = -1e308
-        for vi in 0..ext0.1.count {
-            let p = ext0.1.verts[vi]
-            smn_x = std.f64.min(smn_x, std.f64.min(p.x, p.x + d64.x * best_frac))
-            smn_y = std.f64.min(smn_y, std.f64.min(p.y, p.y + d64.y * best_frac))
-            smx_x = std.f64.max(smx_x, std.f64.max(p.x, p.x + d64.x * best_frac))
-            smx_y = std.f64.max(smx_y, std.f64.max(p.y, p.y + d64.y * best_frac))
-        }
-        smn_x = smn_x - ext0.1.radius - 1e-3; smn_y = smn_y - ext0.1.radius - 1e-3
-        smx_x = smx_x + ext0.1.radius + 1e-3; smx_y = smx_y + ext0.1.radius + 1e-3
-        let seg_vs: [Vec2D; 8] = [v2d(0.0, 0.0); 8]
-        let seg_ns: [Vec2D; 8] = [v2d(0.0, -1.0); 8]
-        let hit_any = false
-        let bt = best_frac
-        let bn = v2d(0.0, -1.0)
-        let bpt = v2d_from(start)
-        let cands: [u32; 256] = [0u32; 256]
-        let use_bvh = false
-        let n_cand = n_segs
-        if seg_bvh.root != QUAD_BVH2D_NONE {
-            let lpad = std.f32.max(1e-3f32, std.f32.max(std.f32.max(std.f32.abs(lmn_x.to_f32()), std.f32.abs(lmx_x.to_f32())), std.f32.max(std.f32.abs(lmn_y.to_f32()), std.f32.abs(lmx_y.to_f32()))) * 1e-5f32)
-            let nc = quad_bvh2d_query_aabb(seg_bvh.nodes, seg_bvh.root, lmn_x.to_f32() - lpad, lmn_y.to_f32() - lpad, lmx_x.to_f32() + lpad, lmx_y.to_f32() + lpad, mut cands)
-            if nc < 256u64 {
-                use_bvh = true
-                n_cand = nc
-            }
-        }
-        let a_cen_sw = shape_centroid_2d(ext0.1)
-        for ci_k in 0..n_cand {
-            let i = if use_bvh { cands[ci_k].to_u64() } else { ci_k }
-            if i >= n_segs { continue }
-            let i2 = if i + 1u64 < n_pts { i + 1u64 } else { 0u64 }
-            let v1 = v2d_add(cp, v2d_rot(v2d_from(ch.points[i]), rc, rs))
-            let v2 = v2d_add(cp, v2d_rot(v2d_from(ch.points[i2]), rc, rs))
-            if std.f64.max(v1.x, v2.x) < smn_x || std.f64.min(v1.x, v2.x) > smx_x
-                || std.f64.max(v1.y, v2.y) < smn_y || std.f64.min(v1.y, v2.y) > smx_y
-            {
-                continue
-            }
-            let e = v2d_sub(v2, v1)
-            let e_len_sq = v2d_len_sq(e)
-            if e_len_sq <= 1e-18 { continue }
-            let n_cur = v2d_edge_normal(e)
-            if ch.one_sided && v2d_dot(d64, n_cur) > 0.0 { continue }
-            seg_vs[0u64] = v1; seg_vs[1u64] = v2
-            seg_ns[0u64] = n_cur; seg_ns[1u64] = v2d_neg(n_cur)
-            let seg = Convex2DInfo { verts: seg_vs, normals: seg_ns, count: 2u64, radius: 0.0 }
-            let sr = ca_sweep_convex_pair_2d(ext0.1, d64, seg, bt)
-            if sr.0 && sr.1 <= bt {
-                let hit_n = sr.2
-                if ch.one_sided && v2d_dot(hit_n, n_cur) <= 0.0 { continue }
-                if is_one_way && v2d_dot(hit_n, eff_up) <= 0.5 { continue }
-                let cen_t = v2d_add(a_cen_sw, v2d_scale(d64, sr.1))
-                let side = if ch.one_sided || v2d_dot(v2d_sub(cen_t, v1), n_cur) >= 0.0 { 1.0 } else { -1.0 }
-                let oriented_n = v2d_scale(n_cur, side)
-                // Project swept contact onto segment `[v1, v2]` for exact Voronoi seam test.
-                let (seg_pt, _) = closest_pt_on_seg_2d(sr.3, v1, v2)
-                let d_v1 = v2d_dot(v2d_sub(seg_pt, v1), e)
-                let ghost = false
-                if d_v1 <= 1e-6 * e_len_sq && (ch.closed || i > 0u64) {
-                    let i0 = if i > 0u64 { i - 1u64 } else { n_pts - 1u64 }
-                    let v0 = v2d_add(cp, v2d_rot(v2d_from(ch.points[i0]), rc, rs))
-                    let e_prev = v2d_sub(v1, v0)
-                    let e_prev_lsq = v2d_len_sq(e_prev)
-                    if e_prev_lsq > 1e-18 {
-                        let oriented_prev = v2d_scale(v2d_edge_normal(e_prev), side)
-                        let turn = v2d_cross(e_prev, e) * side
-                        let turn_eps = 1e-6 * std.f64.sqrt(e_prev_lsq * e_len_sq)
-                        let is_flat_or_concave = turn < -turn_eps || (std.f64.abs(turn) <= turn_eps && v2d_dot(e_prev, e) >= 0.0)
-                        let adj_ok = ch.one_sided || v2d_dot(v2d_sub(cen_t, v1), oriented_prev) >= -1e-6
-                        if is_flat_or_concave && adj_ok {
-                            if v2d_dot(d64, oriented_n) >= -1e-9 {
-                                ghost = true
-                            } else {
-                                hit_n = oriented_n
-                            }
-                        } else {
-                            hit_n = clamp_normal_voronoi_2d(hit_n, oriented_prev, oriented_n, side)
-                            if v2d_dot(d64, hit_n) >= -1e-9 { ghost = true }
-                        }
-                    }
-                }
-                if !ghost && d_v1 >= (1.0 - 1e-6) * e_len_sq && (ch.closed || i + 1u64 < n_segs) {
-                    let i3 = if i2 + 1u64 < n_pts { i2 + 1u64 } else { 0u64 }
-                    let v3 = v2d_add(cp, v2d_rot(v2d_from(ch.points[i3]), rc, rs))
-                    let e_next = v2d_sub(v3, v2)
-                    let e_next_lsq = v2d_len_sq(e_next)
-                    if e_next_lsq > 1e-18 {
-                        let oriented_next = v2d_scale(v2d_edge_normal(e_next), side)
-                        let turn = v2d_cross(e, e_next) * side
-                        let turn_eps = 1e-6 * std.f64.sqrt(e_len_sq * e_next_lsq)
-                        let is_flat_or_concave = turn < -turn_eps || (std.f64.abs(turn) <= turn_eps && v2d_dot(e, e_next) >= 0.0)
-                        let adj_ok = ch.one_sided || v2d_dot(v2d_sub(cen_t, v2), oriented_next) >= -1e-6
-                        if is_flat_or_concave && adj_ok {
-                            if v2d_dot(d64, oriented_n) >= -1e-9 {
-                                ghost = true
-                            } else {
-                                hit_n = oriented_n
-                            }
-                        } else {
-                            hit_n = clamp_normal_voronoi_2d(hit_n, oriented_n, oriented_next, side)
-                            if v2d_dot(d64, hit_n) >= -1e-9 { ghost = true }
-                        }
-                    }
-                }
-                if !ghost {
-                    hit_any = true; bt = sr.1; bn = hit_n; bpt = sr.3
-                }
-            }
-        }
-        return if hit_any { (true, false, bt, bn, bpt, s.surface) } else { (false, false, best_frac, v2d(0.0, -1.0), v2d_from(start), s.surface) }
+        let (hit_any, bt, bn, bpt, bsurf) = sweep_convex_chain_2d(w, ext0.1, d64, s, chain, is_one_way, eff_up, best_frac)
+        return if hit_any { (true, false, bt, bn, bpt, bsurf) } else { (false, false, best_frac, v2d(0.0, -1.0), v2d_from(start), s.surface) }
     }
 
     if s.shape is .TileGrid { grid } {
-        let .Some(gi) = get_tilegrid_slot(w, grid) else { return (false, false, best_frac, v2d(0.0, -1.0), v2d_from(start), s.surface) }
-        let g = w.tilegrids[gi].grid
-        let tw = g.map.tile_w.to_f64()
-        let th = g.map.tile_h.to_f64()
-        if tw <= 0.0 || th <= 0.0 || g.map.width == 0u32 || g.map.height == 0u32 {
-            return (false, false, best_frac, v2d(0.0, -1.0), v2d_from(start), s.surface)
-        }
-        let has_rot = std.f32.abs(s.rot) > 1e-6f32
-        let rc = std.f64.cos(s.rot.to_f64())
-        let rs = std.f64.sin(s.rot.to_f64())
-        let gp64 = v2d_from(s.pos)
-        let lvs: [Vec2D; 8] = [v2d(0.0, 0.0); 8]
-        let lns: [Vec2D; 8] = [v2d(0.0, -1.0); 8]
-        for vi in 0..ext0.1.count {
-            lvs[vi] = if has_rot { v2d_inv_rot(v2d_sub(ext0.1.verts[vi], gp64), rc, rs) } else { v2d_sub(ext0.1.verts[vi], gp64) }
-            lns[vi] = if has_rot { v2d_inv_rot(ext0.1.normals[vi], rc, rs) } else { ext0.1.normals[vi] }
-        }
-        let ld = if has_rot { v2d_inv_rot(d64, rc, rs) } else { d64 }
-        let loc_a = Convex2DInfo { verts: lvs, normals: lns, count: ext0.1.count, radius: ext0.1.radius }
-        let ox = g.origin.x.to_f64(); let oy = g.origin.y.to_f64()
-        let lmn_x = 1e308; let lmn_y = 1e308; let lmx_x = -1e308; let lmx_y = -1e308
-        for vi in 0..loc_a.count {
-            lmn_x = std.f64.min(lmn_x, loc_a.verts[vi].x); lmn_y = std.f64.min(lmn_y, loc_a.verts[vi].y)
-            lmx_x = std.f64.max(lmx_x, loc_a.verts[vi].x); lmx_y = std.f64.max(lmx_y, loc_a.verts[vi].y)
-        }
-        lmn_x = lmn_x - loc_a.radius; lmn_y = lmn_y - loc_a.radius
-        lmx_x = lmx_x + loc_a.radius; lmx_y = lmx_y + loc_a.radius
-        let lc_x = (lmn_x + lmx_x) * 0.5; let lc_y = (lmn_y + lmx_y) * 0.5
-        let he_x = (lmx_x - lmn_x) * 0.5; let he_y = (lmx_y - lmn_y) * 0.5
-        let smn_x = std.f64.min(lmn_x, lmn_x + ld.x * best_frac)
-        let smn_y = std.f64.min(lmn_y, lmn_y + ld.y * best_frac)
-        let smx_x = std.f64.max(lmx_x, lmx_x + ld.x * best_frac)
-        let smx_y = std.f64.max(lmx_y, lmx_y + ld.y * best_frac)
-        if g.map.width == 0u32 || g.map.height == 0u32 {
-            return (false, false, best_frac, v2d(0.0, -1.0), v2d_from(start), s.surface)
-        }
-        let fc0 = std.f64.floor((smn_x - ox) / tw)
-        let fr0 = std.f64.floor((smn_y - oy) / th)
-        let fc1 = std.f64.floor((smx_x - ox) / tw)
-        let fr1 = std.f64.floor((smx_y - oy) / th)
-        let max_c_f = (g.map.width - 1u32).to_f64()
-        let max_r_f = (g.map.height - 1u32).to_f64()
-        if !fc0.is_finite() || !fr0.is_finite() || !fc1.is_finite() || !fr1.is_finite() ||
-            fc1 < 0.0 || fr1 < 0.0 || fc0 > max_c_f || fr0 > max_r_f {
-            return (false, false, best_frac, v2d(0.0, -1.0), v2d_from(start), s.surface)
-        }
-        let c0 = std.f64.clamp(fc0, 0.0, max_c_f).to_i64()
-        let r0 = std.f64.clamp(fr0, 0.0, max_r_f).to_i64()
-        let c1 = std.f64.clamp(fc1, 0.0, max_c_f).to_i64()
-        let r1 = std.f64.clamp(fr1, 0.0, max_r_f).to_i64()
-        if c1 < c0 || r1 < r0 {
-            return (false, false, best_frac, v2d(0.0, -1.0), v2d_from(start), s.surface)
-        }
-        let box_vs: [Vec2D; 8] = [v2d(0.0, 0.0); 8]
-        let box_ns: [Vec2D; 8] = [
-            v2d(0.0, -1.0), v2d(1.0, 0.0), v2d(0.0, 1.0), v2d(-1.0, 0.0),
-            v2d(0.0, -1.0), v2d(0.0, -1.0), v2d(0.0, -1.0), v2d(0.0, -1.0),
-        ]
-        let hit_any = false
-        let bt = best_frac
-        let bn = v2d(0.0, -1.0)
-        let bpt = v2d(0.0, 0.0)
-        let bsurf = s.surface
-        let ty = r0
-        while ty <= r1 {
-            let tx = c0
-            while tx <= c1 {
-                if tilegrid_cell_solid(g, tx, ty) {
-                    let x0 = ox + tx.to_f64() * tw; let y0 = oy + ty.to_f64() * th
-                    let x1 = x0 + tw; let y1 = y0 + th
-                    let (sh, _, _) = col2d_ray_aabb_slab_f64(lc_x, lc_y, ld.x, ld.y, x0 - he_x, y0 - he_y, x1 + he_x, y1 + he_y, bt)
-                    if sh {
-                        box_vs[0u64] = v2d(x0, y0); box_vs[1u64] = v2d(x1, y0)
-                        box_vs[2u64] = v2d(x1, y1); box_vs[3u64] = v2d(x0, y1)
-                        let tb = Convex2DInfo { verts: box_vs, normals: box_ns, count: 4u64, radius: 0.0 }
-                        let sr = ca_sweep_convex_pair_2d(loc_a, ld, tb, bt)
-                        if sr.0 && sr.1 <= bt {
-                            let hn = sr.2
-                            let skip = false
-                            if std.f64.abs(hn.x) >= std.f64.abs(hn.y) {
-                                let sdx = if hn.x > 0.0 { 1i64 } else { -1i64 }
-                                if tilegrid_cell_solid(g, tx + sdx, ty) {
-                                    if std.f64.abs(hn.y) > 1e-4 {
-                                        let sdy = if hn.y > 0.0 { 1i64 } else { -1i64 }
-                                        if tilegrid_cell_solid(g, tx, ty + sdy) { skip = true }
-                                        else { hn = v2d(0.0, sdy.to_f64()) }
-                                    } else { skip = true }
-                                } else if std.f64.abs(hn.y) > 1e-4 {
-                                    let sdy = if hn.y > 0.0 { 1i64 } else { -1i64 }
-                                    if tilegrid_cell_solid(g, tx, ty + sdy) {
-                                        hn = v2d(sdx.to_f64(), 0.0)
-                                    }
-                                }
-                            } else {
-                                let sdy = if hn.y > 0.0 { 1i64 } else { -1i64 }
-                                if tilegrid_cell_solid(g, tx, ty + sdy) {
-                                    if std.f64.abs(hn.x) > 1e-4 {
-                                        let sdx = if hn.x > 0.0 { 1i64 } else { -1i64 }
-                                        if tilegrid_cell_solid(g, tx + sdx, ty) { skip = true }
-                                        else { hn = v2d(sdx.to_f64(), 0.0) }
-                                    } else { skip = true }
-                                } else if std.f64.abs(hn.x) > 1e-4 {
-                                    let sdx = if hn.x > 0.0 { 1i64 } else { -1i64 }
-                                    if tilegrid_cell_solid(g, tx + sdx, ty) {
-                                        hn = v2d(0.0, sdy.to_f64())
-                                    }
-                                }
-                            }
-                            if !skip && v2d_dot(ld, hn) >= -1e-9 {
-                                skip = true
-                            }
-                            let wn = if has_rot { v2d_rot(hn, rc, rs) } else { hn }
-                            if !skip && (!is_one_way || v2d_dot(wn, eff_up) > 0.5) {
-                                hit_any = true; bt = sr.1; bn = wn
-                                bpt = if has_rot { v2d_add(gp64, v2d_rot(sr.3, rc, rs)) } else { v2d_add(gp64, sr.3) }
-                                bsurf = tilegrid_surface_at(g, tx, ty, s.surface)
-                            }
-                        }
-                    }
-                }
-                tx = tx + 1i64
-            }
-            ty = ty + 1i64
-        }
+        let (hit_any, bt, bn, bpt, bsurf) = sweep_convex_tilegrid_2d(w, ext0.1, d64, s, grid, is_one_way, eff_up, best_frac)
         return if hit_any { (true, false, bt, bn, bpt, bsurf) } else { (false, false, best_frac, v2d(0.0, -1.0), v2d_from(start), s.surface) }
     }
 
@@ -6214,6 +5963,282 @@ priv fn try_push_world_contact_2d(
     })
 }
 
+priv fn sweep_convex_chain_2d(
+    w: view CollisionWorld2D,
+    ext0: view Convex2DInfo,
+    d64: Vec2D,
+    s: view ColSlot2D,
+    chain: Chain2DId,
+    is_one_way: bool,
+    eff_up: Vec2D,
+    best_frac: f64,
+) -> (bool, f64, Vec2D, Vec2D, fletch_core.SurfacePropId) {
+    let .Some(ci) = get_chain_slot(w, chain) else { return (false, best_frac, v2d(0.0, -1.0), v2d(0.0, 0.0), s.surface) }
+    let ch = w.chains[ci].chain
+    let seg_bvh = w.chains[ci].seg_bvh
+    let n_pts = ch.points.len()
+    let n_segs = ch.segment_count()
+    let cp = v2d_from(s.pos)
+    let rc = std.f64.cos(s.rot.to_f64())
+    let rs = std.f64.sin(s.rot.to_f64())
+    let lmn_x = 1e308; let lmn_y = 1e308; let lmx_x = -1e308; let lmx_y = -1e308
+    let ld = v2d_inv_rot(d64, rc, rs)
+    for vi in 0..ext0.count {
+        let lp = v2d_inv_rot(v2d_sub(ext0.verts[vi], cp), rc, rs)
+        lmn_x = std.f64.min(lmn_x, std.f64.min(lp.x, lp.x + ld.x * best_frac))
+        lmn_y = std.f64.min(lmn_y, std.f64.min(lp.y, lp.y + ld.y * best_frac))
+        lmx_x = std.f64.max(lmx_x, std.f64.max(lp.x, lp.x + ld.x * best_frac))
+        lmx_y = std.f64.max(lmx_y, std.f64.max(lp.y, lp.y + ld.y * best_frac))
+    }
+    lmn_x = lmn_x - ext0.radius - 1e-3; lmn_y = lmn_y - ext0.radius - 1e-3
+    lmx_x = lmx_x + ext0.radius + 1e-3; lmx_y = lmx_y + ext0.radius + 1e-3
+    let smn_x = 1e308; let smn_y = 1e308; let smx_x = -1e308; let smx_y = -1e308
+    for vi in 0..ext0.count {
+        let p = ext0.verts[vi]
+        smn_x = std.f64.min(smn_x, std.f64.min(p.x, p.x + d64.x * best_frac))
+        smn_y = std.f64.min(smn_y, std.f64.min(p.y, p.y + d64.y * best_frac))
+        smx_x = std.f64.max(smx_x, std.f64.max(p.x, p.x + d64.x * best_frac))
+        smx_y = std.f64.max(smx_y, std.f64.max(p.y, p.y + d64.y * best_frac))
+    }
+    smn_x = smn_x - ext0.radius - 1e-3; smn_y = smn_y - ext0.radius - 1e-3
+    smx_x = smx_x + ext0.radius + 1e-3; smx_y = smx_y + ext0.radius + 1e-3
+    let seg_vs: [Vec2D; 8] = [v2d(0.0, 0.0); 8]
+    let seg_ns: [Vec2D; 8] = [v2d(0.0, -1.0); 8]
+    let hit_any = false
+    let bt = best_frac
+    let bn = v2d(0.0, -1.0)
+    let bpt = v2d(0.0, 0.0)
+    let cands: [u32; 256] = [0u32; 256]
+    let use_bvh = false
+    let n_cand = n_segs
+    if seg_bvh.root != QUAD_BVH2D_NONE {
+        let lpad = std.f32.max(1e-3f32, std.f32.max(std.f32.max(std.f32.abs(lmn_x.to_f32()), std.f32.abs(lmx_x.to_f32())), std.f32.max(std.f32.abs(lmn_y.to_f32()), std.f32.abs(lmx_y.to_f32()))) * 1e-5f32)
+        let nc = quad_bvh2d_query_aabb(seg_bvh.nodes, seg_bvh.root, lmn_x.to_f32() - lpad, lmn_y.to_f32() - lpad, lmx_x.to_f32() + lpad, lmx_y.to_f32() + lpad, mut cands)
+        if nc < 256u64 {
+            use_bvh = true
+            n_cand = nc
+        }
+    }
+    let a_cen_sw = shape_centroid_2d(ext0)
+    for ci_k in 0..n_cand {
+        let i = if use_bvh { cands[ci_k].to_u64() } else { ci_k }
+        if i >= n_segs { continue }
+        let i2 = if i + 1u64 < n_pts { i + 1u64 } else { 0u64 }
+        let v1 = v2d_add(cp, v2d_rot(v2d_from(ch.points[i]), rc, rs))
+        let v2 = v2d_add(cp, v2d_rot(v2d_from(ch.points[i2]), rc, rs))
+        if std.f64.max(v1.x, v2.x) < smn_x || std.f64.min(v1.x, v2.x) > smx_x
+            || std.f64.max(v1.y, v2.y) < smn_y || std.f64.min(v1.y, v2.y) > smx_y
+        {
+            continue
+        }
+        let e = v2d_sub(v2, v1)
+        let e_len_sq = v2d_len_sq(e)
+        if e_len_sq <= 1e-18 { continue }
+        let n_cur = v2d_edge_normal(e)
+        if ch.one_sided && v2d_dot(d64, n_cur) > 0.0 { continue }
+        seg_vs[0u64] = v1; seg_vs[1u64] = v2
+        seg_ns[0u64] = n_cur; seg_ns[1u64] = v2d_neg(n_cur)
+        let seg = Convex2DInfo { verts: seg_vs, normals: seg_ns, count: 2u64, radius: 0.0 }
+        let sr = ca_sweep_convex_pair_2d(ext0, d64, seg, bt)
+        if sr.0 && sr.1 <= bt {
+            let hit_n = sr.2
+            if ch.one_sided && v2d_dot(hit_n, n_cur) <= 0.0 { continue }
+            if is_one_way && v2d_dot(hit_n, eff_up) <= 0.5 { continue }
+            let cen_t = v2d_add(a_cen_sw, v2d_scale(d64, sr.1))
+            let side = if ch.one_sided || v2d_dot(v2d_sub(cen_t, v1), n_cur) >= 0.0 { 1.0 } else { -1.0 }
+            let oriented_n = v2d_scale(n_cur, side)
+            // Project swept contact onto segment `[v1, v2]` for exact Voronoi seam test.
+            let (seg_pt, _) = closest_pt_on_seg_2d(sr.3, v1, v2)
+            let d_v1 = v2d_dot(v2d_sub(seg_pt, v1), e)
+            let ghost = false
+            if d_v1 <= 1e-6 * e_len_sq && (ch.closed || i > 0u64) {
+                let i0 = if i > 0u64 { i - 1u64 } else { n_pts - 1u64 }
+                let v0 = v2d_add(cp, v2d_rot(v2d_from(ch.points[i0]), rc, rs))
+                let e_prev = v2d_sub(v1, v0)
+                let e_prev_lsq = v2d_len_sq(e_prev)
+                if e_prev_lsq > 1e-18 {
+                    let oriented_prev = v2d_scale(v2d_edge_normal(e_prev), side)
+                    let turn = v2d_cross(e_prev, e) * side
+                    let turn_eps = 1e-6 * std.f64.sqrt(e_prev_lsq * e_len_sq)
+                    let is_flat_or_concave = turn < -turn_eps || (std.f64.abs(turn) <= turn_eps && v2d_dot(e_prev, e) >= 0.0)
+                    let adj_ok = ch.one_sided || v2d_dot(v2d_sub(cen_t, v1), oriented_prev) >= -1e-6
+                    if is_flat_or_concave && adj_ok {
+                        if v2d_dot(d64, oriented_n) >= -1e-9 {
+                            ghost = true
+                        } else {
+                            hit_n = oriented_n
+                        }
+                    } else {
+                        hit_n = clamp_normal_voronoi_2d(hit_n, oriented_prev, oriented_n, side)
+                        if v2d_dot(d64, hit_n) >= -1e-9 { ghost = true }
+                    }
+                }
+            }
+            if !ghost && d_v1 >= (1.0 - 1e-6) * e_len_sq && (ch.closed || i + 1u64 < n_segs) {
+                let i3 = if i2 + 1u64 < n_pts { i2 + 1u64 } else { 0u64 }
+                let v3 = v2d_add(cp, v2d_rot(v2d_from(ch.points[i3]), rc, rs))
+                let e_next = v2d_sub(v3, v2)
+                let e_next_lsq = v2d_len_sq(e_next)
+                if e_next_lsq > 1e-18 {
+                    let oriented_next = v2d_scale(v2d_edge_normal(e_next), side)
+                    let turn = v2d_cross(e, e_next) * side
+                    let turn_eps = 1e-6 * std.f64.sqrt(e_len_sq * e_next_lsq)
+                    let is_flat_or_concave = turn < -turn_eps || (std.f64.abs(turn) <= turn_eps && v2d_dot(e, e_next) >= 0.0)
+                    let adj_ok = ch.one_sided || v2d_dot(v2d_sub(cen_t, v2), oriented_next) >= -1e-6
+                    if is_flat_or_concave && adj_ok {
+                        if v2d_dot(d64, oriented_n) >= -1e-9 {
+                            ghost = true
+                        } else {
+                            hit_n = oriented_n
+                        }
+                    } else {
+                        hit_n = clamp_normal_voronoi_2d(hit_n, oriented_n, oriented_next, side)
+                        if v2d_dot(d64, hit_n) >= -1e-9 { ghost = true }
+                    }
+                }
+            }
+            if !ghost {
+                hit_any = true; bt = sr.1; bn = hit_n; bpt = sr.3
+            }
+        }
+    }
+    if hit_any { (true, bt, bn, bpt, s.surface) } else { (false, best_frac, v2d(0.0, -1.0), v2d(0.0, 0.0), s.surface) }
+}
+
+priv fn sweep_convex_tilegrid_2d(
+    w: view CollisionWorld2D,
+    ext0: view Convex2DInfo,
+    d64: Vec2D,
+    s: view ColSlot2D,
+    grid: TileGrid2DId,
+    is_one_way: bool,
+    eff_up: Vec2D,
+    best_frac: f64,
+) -> (bool, f64, Vec2D, Vec2D, fletch_core.SurfacePropId) {
+    let .Some(gi) = get_tilegrid_slot(w, grid) else { return (false, best_frac, v2d(0.0, -1.0), v2d(0.0, 0.0), s.surface) }
+    let g = w.tilegrids[gi].grid
+    let tw = g.map.tile_w.to_f64()
+    let th = g.map.tile_h.to_f64()
+    if tw <= 0.0 || th <= 0.0 || g.map.width == 0u32 || g.map.height == 0u32 {
+        return (false, best_frac, v2d(0.0, -1.0), v2d(0.0, 0.0), s.surface)
+    }
+    let has_rot = std.f32.abs(s.rot) > 1e-6f32
+    let rc = std.f64.cos(s.rot.to_f64())
+    let rs = std.f64.sin(s.rot.to_f64())
+    let gp64 = v2d_from(s.pos)
+    let lvs: [Vec2D; 8] = [v2d(0.0, 0.0); 8]
+    let lns: [Vec2D; 8] = [v2d(0.0, -1.0); 8]
+    for vi in 0..ext0.count {
+        lvs[vi] = if has_rot { v2d_inv_rot(v2d_sub(ext0.verts[vi], gp64), rc, rs) } else { v2d_sub(ext0.verts[vi], gp64) }
+        lns[vi] = if has_rot { v2d_inv_rot(ext0.normals[vi], rc, rs) } else { ext0.normals[vi] }
+    }
+    let ld = if has_rot { v2d_inv_rot(d64, rc, rs) } else { d64 }
+    let loc_a = Convex2DInfo { verts: lvs, normals: lns, count: ext0.count, radius: ext0.radius }
+    let ox = g.origin.x.to_f64(); let oy = g.origin.y.to_f64()
+    let lmn_x = 1e308; let lmn_y = 1e308; let lmx_x = -1e308; let lmx_y = -1e308
+    for vi in 0..loc_a.count {
+        lmn_x = std.f64.min(lmn_x, loc_a.verts[vi].x); lmn_y = std.f64.min(lmn_y, loc_a.verts[vi].y)
+        lmx_x = std.f64.max(lmx_x, loc_a.verts[vi].x); lmx_y = std.f64.max(lmx_y, loc_a.verts[vi].y)
+    }
+    lmn_x = lmn_x - loc_a.radius; lmn_y = lmn_y - loc_a.radius
+    lmx_x = lmx_x + loc_a.radius; lmx_y = lmx_y + loc_a.radius
+    let lc_x = (lmn_x + lmx_x) * 0.5; let lc_y = (lmn_y + lmx_y) * 0.5
+    let he_x = (lmx_x - lmn_x) * 0.5; let he_y = (lmx_y - lmn_y) * 0.5
+    let smn_x = std.f64.min(lmn_x, lmn_x + ld.x * best_frac)
+    let smn_y = std.f64.min(lmn_y, lmn_y + ld.y * best_frac)
+    let smx_x = std.f64.max(lmx_x, lmx_x + ld.x * best_frac)
+    let smx_y = std.f64.max(lmx_y, lmx_y + ld.y * best_frac)
+    let fc0 = std.f64.floor((smn_x - ox) / tw)
+    let fr0 = std.f64.floor((smn_y - oy) / th)
+    let fc1 = std.f64.floor((smx_x - ox) / tw)
+    let fr1 = std.f64.floor((smx_y - oy) / th)
+    let max_c_f = (g.map.width - 1u32).to_f64()
+    let max_r_f = (g.map.height - 1u32).to_f64()
+    if !fc0.is_finite() || !fr0.is_finite() || !fc1.is_finite() || !fr1.is_finite() ||
+        fc1 < 0.0 || fr1 < 0.0 || fc0 > max_c_f || fr0 > max_r_f {
+        return (false, best_frac, v2d(0.0, -1.0), v2d(0.0, 0.0), s.surface)
+    }
+    let c0 = std.f64.clamp(fc0, 0.0, max_c_f).to_i64()
+    let r0 = std.f64.clamp(fr0, 0.0, max_r_f).to_i64()
+    let c1 = std.f64.clamp(fc1, 0.0, max_c_f).to_i64()
+    let r1 = std.f64.clamp(fr1, 0.0, max_r_f).to_i64()
+    if c1 < c0 || r1 < r0 {
+        return (false, best_frac, v2d(0.0, -1.0), v2d(0.0, 0.0), s.surface)
+    }
+    let box_vs: [Vec2D; 8] = [v2d(0.0, 0.0); 8]
+    let box_ns: [Vec2D; 8] = [
+        v2d(0.0, -1.0), v2d(1.0, 0.0), v2d(0.0, 1.0), v2d(-1.0, 0.0),
+        v2d(0.0, -1.0), v2d(0.0, -1.0), v2d(0.0, -1.0), v2d(0.0, -1.0),
+    ]
+    let hit_any = false
+    let bt = best_frac
+    let bn = v2d(0.0, -1.0)
+    let bpt = v2d(0.0, 0.0)
+    let bsurf = s.surface
+    let ty = r0
+    while ty <= r1 {
+        let tx = c0
+        while tx <= c1 {
+            if tilegrid_cell_solid(g, tx, ty) {
+                let x0 = ox + tx.to_f64() * tw; let y0 = oy + ty.to_f64() * th
+                let x1 = x0 + tw; let y1 = y0 + th
+                let (sh, _, _) = col2d_ray_aabb_slab_f64(lc_x, lc_y, ld.x, ld.y, x0 - he_x, y0 - he_y, x1 + he_x, y1 + he_y, bt)
+                if sh {
+                    box_vs[0u64] = v2d(x0, y0); box_vs[1u64] = v2d(x1, y0)
+                    box_vs[2u64] = v2d(x1, y1); box_vs[3u64] = v2d(x0, y1)
+                    let tb = Convex2DInfo { verts: box_vs, normals: box_ns, count: 4u64, radius: 0.0 }
+                    let sr = ca_sweep_convex_pair_2d(loc_a, ld, tb, bt)
+                    if sr.0 && sr.1 <= bt {
+                        let hn = sr.2
+                        let skip = false
+                        if std.f64.abs(hn.x) >= std.f64.abs(hn.y) {
+                            let sdx = if hn.x > 0.0 { 1i64 } else { -1i64 }
+                            if tilegrid_cell_solid(g, tx + sdx, ty) {
+                                if std.f64.abs(hn.y) > 1e-4 {
+                                    let sdy = if hn.y > 0.0 { 1i64 } else { -1i64 }
+                                    if tilegrid_cell_solid(g, tx, ty + sdy) { skip = true }
+                                    else { hn = v2d(0.0, sdy.to_f64()) }
+                                } else { skip = true }
+                            } else if std.f64.abs(hn.y) > 1e-4 {
+                                let sdy = if hn.y > 0.0 { 1i64 } else { -1i64 }
+                                if tilegrid_cell_solid(g, tx, ty + sdy) {
+                                    hn = v2d(sdx.to_f64(), 0.0)
+                                }
+                            }
+                        } else {
+                            let sdy = if hn.y > 0.0 { 1i64 } else { -1i64 }
+                            if tilegrid_cell_solid(g, tx, ty + sdy) {
+                                if std.f64.abs(hn.x) > 1e-4 {
+                                    let sdx = if hn.x > 0.0 { 1i64 } else { -1i64 }
+                                    if tilegrid_cell_solid(g, tx + sdx, ty) { skip = true }
+                                    else { hn = v2d(sdx.to_f64(), 0.0) }
+                                } else { skip = true }
+                            } else if std.f64.abs(hn.x) > 1e-4 {
+                                let sdx = if hn.x > 0.0 { 1i64 } else { -1i64 }
+                                if tilegrid_cell_solid(g, tx + sdx, ty) {
+                                    hn = v2d(0.0, sdy.to_f64())
+                                }
+                            }
+                        }
+                        if !skip && v2d_dot(ld, hn) >= -1e-9 {
+                            skip = true
+                        }
+                        let wn = if has_rot { v2d_rot(hn, rc, rs) } else { hn }
+                        if !skip && (!is_one_way || v2d_dot(wn, eff_up) > 0.5) {
+                            hit_any = true; bt = sr.1; bn = wn
+                            bpt = if has_rot { v2d_add(gp64, v2d_rot(sr.3, rc, rs)) } else { v2d_add(gp64, sr.3) }
+                            bsurf = tilegrid_surface_at(g, tx, ty, s.surface)
+                        }
+                    }
+                }
+            }
+            tx = tx + 1i64
+        }
+        ty = ty + 1i64
+    }
+    if hit_any { (true, bt, bn, bpt, bsurf) } else { (false, best_frac, v2d(0.0, -1.0), v2d(0.0, 0.0), s.surface) }
+}
+
 priv fn sweep_convex_vs_slot_2d(
     cw: view CollisionWorld2D,
     ext0: view Convex2DInfo,
@@ -6235,131 +6260,11 @@ priv fn sweep_convex_vs_slot_2d(
     if is_one_way && v2d_dot(d64, eff_up) > 1e-4 {
         return (false, best_frac, v2d(0.0, -1.0), v2d(0.0, 0.0), s.surface)
     }
-    let a_cen_sw = shape_centroid_2d(ext0)
     if s.shape is .Chain { chain } {
-        let .Some(ci) = get_chain_slot(cw, chain) else { return (false, best_frac, v2d(0.0, -1.0), v2d(0.0, 0.0), s.surface) }
-        let ch = cw.chains[ci].chain
-        let n_pts = ch.points.len()
-        if n_pts < 2u64 { return (false, best_frac, v2d(0.0, -1.0), v2d(0.0, 0.0), s.surface) }
-        let n_segs = if ch.closed { n_pts } else { n_pts - 1u64 }
-        let cp = v2d_from(s.pos)
-        let rc = std.f64.cos(s.rot.to_f64())
-        let rs = std.f64.sin(s.rot.to_f64())
-        let seg_vs: [Vec2D; 8] = [v2d(0.0, 0.0); 8]
-        let seg_ns: [Vec2D; 8] = [v2d(0.0, -1.0); 8]
-        let mn_x = 1e308; let mn_y = 1e308; let mx_x = -1e308; let mx_y = -1e308
-        for vi in 0..ext0.count {
-            mn_x = std.f64.min(mn_x, ext0.verts[vi].x); mn_y = std.f64.min(mn_y, ext0.verts[vi].y)
-            mx_x = std.f64.max(mx_x, ext0.verts[vi].x); mx_y = std.f64.max(mx_y, ext0.verts[vi].y)
-        }
-        mn_x = mn_x - ext0.radius; mn_y = mn_y - ext0.radius
-        mx_x = mx_x + ext0.radius; mx_y = mx_y + ext0.radius
-        let smn_x = std.f64.min(mn_x, mn_x + d64.x * best_frac)
-        let smn_y = std.f64.min(mn_y, mn_y + d64.y * best_frac)
-        let smx_x = std.f64.max(mx_x, mx_x + d64.x * best_frac)
-        let smx_y = std.f64.max(mx_y, mx_y + d64.y * best_frac)
-        let hit_any = false; let bt = best_frac; let bn = v2d(0.0, -1.0); let bpt = v2d(0.0, 0.0)
-        for i in 0..n_segs {
-            let i2 = if i + 1u64 < n_pts { i + 1u64 } else { 0u64 }
-            let v1 = v2d_add(cp, v2d_rot(v2d_from(ch.points[i]), rc, rs))
-            let v2 = v2d_add(cp, v2d_rot(v2d_from(ch.points[i2]), rc, rs))
-            if std.f64.max(v1.x, v2.x) < smn_x || std.f64.min(v1.x, v2.x) > smx_x
-                || std.f64.max(v1.y, v2.y) < smn_y || std.f64.min(v1.y, v2.y) > smx_y { continue }
-            let e = v2d_sub(v2, v1)
-            if v2d_len_sq(e) <= 1e-18 { continue }
-            let n_cur = v2d_edge_normal(e)
-            if ch.one_sided && v2d_dot(d64, n_cur) > 0.0 { continue }
-            seg_vs[0u64] = v1; seg_vs[1u64] = v2
-            seg_ns[0u64] = n_cur; seg_ns[1u64] = v2d_neg(n_cur)
-            let seg = Convex2DInfo { verts: seg_vs, normals: seg_ns, count: 2u64, radius: 0.0 }
-            let sr = ca_sweep_convex_pair_2d(ext0, d64, seg, bt)
-            if sr.0 && sr.1 <= bt {
-                let hit_n = sr.2
-                if ch.one_sided && v2d_dot(hit_n, n_cur) <= 0.0 { continue }
-                if is_one_way && v2d_dot(hit_n, eff_up) <= 0.5 { continue }
-                let cen_t = v2d_add(a_cen_sw, v2d_scale(d64, sr.1))
-                let side = if ch.one_sided || v2d_dot(v2d_sub(cen_t, v1), n_cur) >= 0.0 { 1.0 } else { -1.0 }
-                if v2d_dot(d64, v2d_scale(n_cur, side)) < 0.0 || !ch.one_sided {
-                    hit_any = true; bt = sr.1; bn = hit_n; bpt = sr.3
-                }
-            }
-        }
-        return if hit_any { (true, bt, bn, bpt, s.surface) } else { (false, best_frac, v2d(0.0, -1.0), v2d(0.0, 0.0), s.surface) }
+        return sweep_convex_chain_2d(cw, ext0, d64, s, chain, is_one_way, eff_up, best_frac)
     }
     if s.shape is .TileGrid { grid } {
-        let .Some(gi) = get_tilegrid_slot(cw, grid) else { return (false, best_frac, v2d(0.0, -1.0), v2d(0.0, 0.0), s.surface) }
-        let g = cw.tilegrids[gi].grid
-        let tw = g.map.tile_w.to_f64(); let th = g.map.tile_h.to_f64()
-        if tw <= 0.0 || th <= 0.0 || g.map.width == 0u32 || g.map.height == 0u32 {
-            return (false, best_frac, v2d(0.0, -1.0), v2d(0.0, 0.0), s.surface)
-        }
-        let has_rot = std.f32.abs(s.rot) > 1e-6f32
-        let rc = std.f64.cos(s.rot.to_f64()); let rs = std.f64.sin(s.rot.to_f64())
-        let gp64 = v2d_from(s.pos)
-        let lvs: [Vec2D; 8] = [v2d(0.0, 0.0); 8]
-        let lns: [Vec2D; 8] = [v2d(0.0, -1.0); 8]
-        for vi in 0..ext0.count {
-            lvs[vi] = if has_rot { v2d_inv_rot(v2d_sub(ext0.verts[vi], gp64), rc, rs) } else { v2d_sub(ext0.verts[vi], gp64) }
-            lns[vi] = if has_rot { v2d_inv_rot(ext0.normals[vi], rc, rs) } else { ext0.normals[vi] }
-        }
-        let ld = if has_rot { v2d_inv_rot(d64, rc, rs) } else { d64 }
-        let loc_a = Convex2DInfo { verts: lvs, normals: lns, count: ext0.count, radius: ext0.radius }
-        let ox = g.origin.x.to_f64(); let oy = g.origin.y.to_f64()
-        let lmn_x = 1e308; let lmn_y = 1e308; let lmx_x = -1e308; let lmx_y = -1e308
-        for vi in 0..loc_a.count {
-            lmn_x = std.f64.min(lmn_x, loc_a.verts[vi].x); lmn_y = std.f64.min(lmn_y, loc_a.verts[vi].y)
-            lmx_x = std.f64.max(lmx_x, loc_a.verts[vi].x); lmx_y = std.f64.max(lmx_y, loc_a.verts[vi].y)
-        }
-        lmn_x = lmn_x - loc_a.radius; lmn_y = lmn_y - loc_a.radius
-        lmx_x = lmx_x + loc_a.radius; lmx_y = lmx_y + loc_a.radius
-        let smn_x = std.f64.min(lmn_x, lmn_x + ld.x * best_frac)
-        let smn_y = std.f64.min(lmn_y, lmn_y + ld.y * best_frac)
-        let smx_x = std.f64.max(lmx_x, lmx_x + ld.x * best_frac)
-        let smx_y = std.f64.max(lmx_y, lmx_y + ld.y * best_frac)
-        if g.map.width == 0u32 || g.map.height == 0u32 {
-            return (false, best_frac, v2d(0.0, -1.0), v2d(0.0, 0.0), s.surface)
-        }
-        let fc0 = std.f64.floor((smn_x - ox) / tw); let fr0 = std.f64.floor((smn_y - oy) / th)
-        let fc1 = std.f64.floor((smx_x - ox) / tw); let fr1 = std.f64.floor((smx_y - oy) / th)
-        let max_c_f = (g.map.width - 1u32).to_f64()
-        let max_r_f = (g.map.height - 1u32).to_f64()
-        if !fc0.is_finite() || !fr0.is_finite() || !fc1.is_finite() || !fr1.is_finite() ||
-            fc1 < 0.0 || fr1 < 0.0 || fc0 > max_c_f || fr0 > max_r_f {
-            return (false, best_frac, v2d(0.0, -1.0), v2d(0.0, 0.0), s.surface)
-        }
-        let c0 = std.f64.clamp(fc0, 0.0, max_c_f).to_i64(); let r0 = std.f64.clamp(fr0, 0.0, max_r_f).to_i64()
-        let c1 = std.f64.clamp(fc1, 0.0, max_c_f).to_i64(); let r1 = std.f64.clamp(fr1, 0.0, max_r_f).to_i64()
-        if c1 < c0 || r1 < r0 { return (false, best_frac, v2d(0.0, -1.0), v2d(0.0, 0.0), s.surface) }
-        let box_vs: [Vec2D; 8] = [v2d(0.0, 0.0); 8]
-        let box_ns: [Vec2D; 8] = [
-            v2d(0.0, -1.0), v2d(1.0, 0.0), v2d(0.0, 1.0), v2d(-1.0, 0.0),
-            v2d(0.0, -1.0), v2d(0.0, -1.0), v2d(0.0, -1.0), v2d(0.0, -1.0),
-        ]
-        let hit_any = false; let bt = best_frac; let bn = v2d(0.0, -1.0); let bpt = v2d(0.0, 0.0); let bsurf = s.surface
-        let ty = r0
-        while ty <= r1 {
-            let tx = c0
-            while tx <= c1 {
-                if tilegrid_cell_solid(g, tx, ty) {
-                    let x0 = ox + tx.to_f64() * tw; let y0 = oy + ty.to_f64() * th
-                    box_vs[0u64] = v2d(x0, y0); box_vs[1u64] = v2d(x0 + tw, y0)
-                    box_vs[2u64] = v2d(x0 + tw, y0 + th); box_vs[3u64] = v2d(x0, y0 + th)
-                    let tb = Convex2DInfo { verts: box_vs, normals: box_ns, count: 4u64, radius: 0.0 }
-                    let sr = ca_sweep_convex_pair_2d(loc_a, ld, tb, bt)
-                    if sr.0 && sr.1 <= bt {
-                        let wn = if has_rot { v2d_rot(sr.2, rc, rs) } else { sr.2 }
-                        if !is_one_way || v2d_dot(wn, eff_up) > 0.5 {
-                            hit_any = true; bt = sr.1; bn = wn
-                            bpt = if has_rot { v2d_add(gp64, v2d_rot(sr.3, rc, rs)) } else { v2d_add(gp64, sr.3) }
-                            bsurf = tilegrid_surface_at(g, tx, ty, s.surface)
-                        }
-                    }
-                }
-                tx = tx + 1i64
-            }
-            ty = ty + 1i64
-        }
-        return if hit_any { (true, bt, bn, bpt, bsurf) } else { (false, best_frac, v2d(0.0, -1.0), v2d(0.0, 0.0), s.surface) }
+        return sweep_convex_tilegrid_2d(cw, ext0, d64, s, grid, is_one_way, eff_up, best_frac)
     }
     if s.shape is .Compound { compound } {
         let .Some(ci) = get_col_compound_slot(cw, compound) else { return (false, best_frac, v2d(0.0, -1.0), v2d(0.0, 0.0), s.surface) }
@@ -6523,7 +6428,7 @@ priv fn cw2d_sweep_bullet_one(
                         pw.ccd_partner[pj] = 0xFFFFFFFFu32
                     }
                     pw2d_sync_body_proxy(mut pw, pj)
-                    if pj < bi && pw.bodies[pj].alive && pw.bodies[pj].kind == .Dynamic && pw.bodies[pj].is_bullet && !pw.bodies[pj].is_sleeping && !pw.bodies[pj].is_sensor {
+                    if pw.bodies[pj].alive && pw.bodies[pj].kind == .Dynamic && pw.bodies[pj].is_bullet && !pw.bodies[pj].is_sleeping && !pw.bodies[pj].is_sensor {
                         resweep_partner = true
                         resweep_idx = pj
                     }
@@ -6614,10 +6519,21 @@ priv fn cw2d_bullet_ccd(mut pw: PhysicsWorld2D, mut cw: CollisionWorld2D, grav: 
     let dt64 = dt.to_f64()
     let scale = pw2d_world_scale(pw, grav).to_f64()
     let rest_thresh = 1.0 * scale
+    let g_mag = std.f64.sqrt(grav.x.to_f64() * grav.x.to_f64() + grav.y.to_f64() * grav.y.to_f64())
+    let pw_rest_thresh = g_mag * dt64 * 1.5
+    let has_excl = pw.no_collide_joints > 0u32
     for bi in 0..n_bodies {
         let rb = cw2d_sweep_bullet_one(mut pw, mut cw, bi, up_dir, dt, dt64, scale, rest_thresh)
-        if rb.0 {
-            let _ = cw2d_sweep_bullet_one(mut pw, mut cw, rb.1, up_dir, dt, dt64, scale, rest_thresh)
+        let rounds = 0u64
+        while rb.0 && rounds < 4u64 {
+            let pj = rb.1
+            pw2d_sweep_bullet_one(mut pw, pj, dt, dt64, scale, pw_rest_thresh, has_excl, true)
+            if pj < bi {
+                rb = cw2d_sweep_bullet_one(mut pw, mut cw, pj, up_dir, dt, dt64, scale, rest_thresh)
+                rounds = rounds + 1u64
+            } else {
+                break
+            }
         }
     }
 }
@@ -6690,6 +6606,7 @@ pub fn PhysicsWorld2D.step_with_collision(
             pw2d_prune_stale_world_pairs(mut pw, cw)
             pw.events_dirty = false
         }
+        let _ = cw.sync_from_physics2d(pw)
         let _ = cw.sync_and_detect_events()
         return Physics2DStats { body_count: pw.live_count().to_u32(), active_count: 0u32, contact_count: 0u32, sensor_count: 0u32 }
     }
@@ -6809,6 +6726,7 @@ pub fn PhysicsWorld2D.step_with_collision(
 
     let n_body_c = pw.contacts.len()
     let n_world_c = cw.world_contacts_scratch.len()
+    pw.manifold_cache.advance_stamp()
     if n_body_c + n_world_c > 0u64 || pw.joint_live_count > 0u64 {
         pw2d_run_tgs_solver_ex(mut pw, grav, dt, cw.world_contacts_scratch)
     } else {
