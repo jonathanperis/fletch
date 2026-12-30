@@ -2959,7 +2959,7 @@ priv fn s3d_emit_env_and_fog_helpers(tgt: u8) -> str {
     out.push("  ${s3d_t_decl(t, t.f32_t, "fh", s3d_t_sel(t, "0.0${f}", "clamp(exp(-max(wpos.y - fbase, 0.0${f}) * ffall) * hdens * (1.0${f} - exp(-dist * 0.08${f})), 0.0${f}, 1.0${f})", "hdens > 0.0${f} && ffall > 0.0${f}"))}\n")
     out.push("  ${s3d_t_decl(t, t.f32_t, "ff", "clamp(max(fd, fh), 0.0${f}, max_op)")}\n")
     out.push("  ${s3d_t_vdecl(t, t.vec3_t, "fcol", s3d_t_sel(t, "${t.fog_c}.xyz", "${t.fog_cm}.xyz", "use_ext"))}\n")
-    out.push("  if (${t.env_u3d_p}.x > 1.5${f}) {\n")
+    out.push("  if (${t.env_u3d_p}.x > 1.5${f} || ${t.pbr_e}.x > 0.5${f} || ${t.pbr_e}.y > 0.0${f} || ${t.pbr_e}.w > 0.0${f} || (${t.sheen_e}.x + ${t.sheen_e}.y + ${t.sheen_e}.z) > 0.0${f}) {\n")
     out.push("    ${s3d_t_decl(t, t.vec3_t, "fx", "clamp(fcol, ${v3_0}, ${s3d_t_v3s(t, "1.0${f}")})")}\n")
     out.push("    ${s3d_t_decl(t, t.vec3_t, "flo", "fx / 12.92${f}")}\n")
     out.push("    ${s3d_t_decl(t, t.vec3_t, "fhi", "pow((fx + ${s3d_t_v3s(t, "0.055${f}")}) / 1.055${f}, ${s3d_t_v3s(t, "2.4${f}")})")}\n")
@@ -3737,7 +3737,7 @@ priv fn s3d_eval_sky_raw_cpu(dir: math.Vec3, roughness: f32, sky: Skybox3D) -> (
     (cr, cg, cb)
 }
 
-priv fn s3d_apply_fog_cpu(col: S3dVal, wpos: S3dVal, sc: view Shader3DSceneUniforms, fog: Fog3D, sky: Skybox3D) -> S3dVal {
+priv fn s3d_apply_fog_cpu(col: S3dVal, wpos: S3dVal, sc: view Shader3DSceneUniforms, fog: Fog3D, sky: Skybox3D, mat_ext: Material3DExt) -> S3dVal {
     let ext_mode = fog_mode_code(fog.mode)
     let use_ext = ext_mode >= 0.5f32
     let m = if use_ext { ext_mode } else { sc.fog_color[3] }
@@ -3771,9 +3771,10 @@ priv fn s3d_apply_fog_cpu(col: S3dVal, wpos: S3dVal, sc: view Shader3DSceneUnifo
     let raw_fr = if use_ext { fog.color.r.to_f32() / 255.0f32 } else { sc.fog_color[0] }
     let raw_fg = if use_ext { fog.color.g.to_f32() / 255.0f32 } else { sc.fog_color[1] }
     let raw_fb = if use_ext { fog.color.b.to_f32() / 255.0f32 } else { sc.fog_color[2] }
-    let fr = if sc.env_params[0] > 1.5f32 { fletch_2d.srgb_to_linear_f32(raw_fr) } else { raw_fr }
-    let fg = if sc.env_params[0] > 1.5f32 { fletch_2d.srgb_to_linear_f32(raw_fg) } else { raw_fg }
-    let fb = if sc.env_params[0] > 1.5f32 { fletch_2d.srgb_to_linear_f32(raw_fb) } else { raw_fb }
+    let lin_col = sc.env_params[0] > 1.5f32 || mat_ext.is_active()
+    let fr = if lin_col { fletch_2d.srgb_to_linear_f32(raw_fr) } else { raw_fr }
+    let fg = if lin_col { fletch_2d.srgb_to_linear_f32(raw_fg) } else { raw_fg }
+    let fb = if lin_col { fletch_2d.srgb_to_linear_f32(raw_fb) } else { raw_fb }
     if sblend > 0.0f32 {
         let (sr, sg, sb) = s3d_eval_sky_raw_cpu(math.Vec3.new(dx, dy, dz), 0.0f32, sky)
         let mx = sc.env_params[0]
@@ -4365,7 +4366,7 @@ priv fn s3d_eval_call(
         }
         return s3d_vf(S3D_T_FLOAT, ctx.shadow_val, 0.0f32, 0.0f32, 0.0f32)
     }
-    if nm == "apply_fog" && av.len() >= 2u64 { return s3d_apply_fog_cpu(av[0u64], av[1u64], ctx.scene, ctx.fog, ctx.sky) }
+    if nm == "apply_fog" && av.len() >= 2u64 { return s3d_apply_fog_cpu(av[0u64], av[1u64], ctx.scene, ctx.fog, ctx.sky, ctx.mat_ext) }
     if nm == "mod" && av.len() >= 2u64 {
         let n = s3d_max_u8(s3d_type_lanes(av[0u64].ty), s3d_type_lanes(av[1u64].ty))
         let out_ty = if s3d_type_lanes(av[0u64].ty) >= s3d_type_lanes(av[1u64].ty) { av[0u64].ty } else { av[1u64].ty }
@@ -5236,6 +5237,7 @@ priv fn s3d_split_indexed_name(name: str) -> (str, u32, bool) {
     for i in (lb + 1u64)..(n - 1u64) {
         let ch = name.byte(i)
         if ch < '0' || ch > '9' { return (name.clone(), 0u32, false) }
+        if idx > 100000u32 { return (name.clone(), 0u32, false) }
         idx = idx * 10u32 + (ch - '0').to_u32()
     }
     (name[0u64..lb].clone(), idx, true)

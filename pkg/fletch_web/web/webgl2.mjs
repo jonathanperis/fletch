@@ -8,7 +8,6 @@ uniform sampler2D u_tex;
 out vec4 o_col;
 void main() {
   o_col = texture(u_tex, v_uv) * v_col;
-  if (o_col.a <= 0.0) discard;
 }`;
 
 function compileGlProgram(gl, vsSrc, fsSrc) {
@@ -485,6 +484,7 @@ vec2 vogelSample(int i, int total, float rot) {
   float th = float(i) * 2.39996323 + rot;
   return vec2(cos(th) * r, sin(th) * r);
 }
+// Skybox3D channels evaluate as direct [0, 1] radiance so fog.sky_blend == 1.0 matches draw_skybox_3d seamlessly.
 vec3 applyFog3d(vec3 col, vec3 wpos, vec3 camPos, float hdrMax, bool linCol) {
   float mode = u_ext[2].w;
   if (mode < 0.5 || u_ext[4].z <= 0.0) return col;
