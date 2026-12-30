@@ -286,7 +286,7 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
         if b.gen == 0u32 { return false }
         if b.lock_lin_axes > 7u8 || b.lock_ang_axes > 7u8 { return false }
         if !b.pos.is_finite() || !b.vel.is_finite() || !b.ang_vel.is_finite() || !b.rot.is_finite()
-            || !b.force.is_finite() || !b.torque.is_finite() || !std.f32.is_finite(b.sleep_timer)
+            || !b.force.is_finite() || !b.torque.is_finite() || !std.f32.is_finite(b.sleep_timer) || b.sleep_timer < 0.0f32
             || !std.f32.is_finite(b.inv_mass) || b.inv_mass < 0.0f32 || b.inv_mass > 1e6f32 {
             return false
         }
@@ -395,7 +395,11 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
         let bj: view BrokenJointEvent3D = snap.broken_joints[i]
         if bj.joint.id.to_u64() >= nj || bj.joint.gen == 0u32 { return false }
         if bj.body_b.id.to_u64() >= nb || bj.body_b.gen == 0u32 { return false }
-        if !bj.body_a.is_none() && (bj.body_a.id.to_u64() >= nb || bj.body_a.gen == 0u32) { return false }
+        if bj.body_a.gen == 0u32 {
+            if bj.body_a.id != 0u32 { return false }
+        } else if bj.body_a.id.to_u64() >= nb {
+            return false
+        }
         if !std.f32.is_finite(bj.force) || bj.force < 0.0f32 || !std.f32.is_finite(bj.torque) || bj.torque < 0.0f32 { return false }
     }
     // Validate alive joints reference live bodies with matching generations.
@@ -403,7 +407,9 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
         let j: view Joint3D = snap.joints[i]
         if !j.alive { continue }
         if j.gen == 0u32 { return false }
-        if !j.body_a.is_none() {
+        if j.body_a.gen == 0u32 {
+            if j.body_a.id != 0u32 { return false }
+        } else {
             let ia = j.body_a.id.to_u64()
             if ia >= nb || !snap.bodies[ia].alive || snap.bodies[ia].gen != j.body_a.gen { return false }
             if j.body_a == j.body_b { return false }
@@ -1317,6 +1323,7 @@ pub fn PhysicsSnapshot3D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot3D> {
             || bound_half_extents.x < 0.0f32 || bound_half_extents.y < 0.0f32 || bound_half_extents.z < 0.0f32 {
             return .None
         }
+        if !std.f32.is_finite(sleep_timer) || sleep_timer < 0.0f32 { return .None }
         if lock_lin_axes > 7u8 || lock_ang_axes > 7u8 { return .None }
         if alive {
             if gen == 0u32 { return .None }
@@ -1345,18 +1352,18 @@ pub fn PhysicsSnapshot3D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot3D> {
                     }
                 }
             }
+            let q_lsq = rot.x * rot.x + rot.y * rot.y + rot.z * rot.z + rot.w * rot.w
+            if !std.f32.is_finite(q_lsq) || q_lsq < 1e-6f32 { return .None }
+            let sh_ok = match shape {
+                .Sphere { radius } => radius > 0.0f32,
+                .Box { half_extents } => half_extents.x > 0.0f32 && half_extents.y > 0.0f32 && half_extents.z > 0.0f32,
+                .Capsule { radius, half_height } => radius > 0.0f32 && half_height >= 0.0f32,
+                .Cylinder { radius, half_height } => radius > 0.0f32 && half_height > 0.0f32,
+                .TaperedCapsule { bottom_radius, top_radius, half_height } => bottom_radius > 0.0f32 && top_radius > 0.0f32 && half_height >= 0.0f32,
+                .ConvexHull { .. } | .Compound { .. } => true,
+            }
+            if !sh_ok { return .None }
         }
-        let q_lsq = rot.x * rot.x + rot.y * rot.y + rot.z * rot.z + rot.w * rot.w
-        if !std.f32.is_finite(q_lsq) || q_lsq < 1e-6f32 { return .None }
-        let sh_ok = match shape {
-            .Sphere { radius } => radius > 0.0f32,
-            .Box { half_extents } => half_extents.x > 0.0f32 && half_extents.y > 0.0f32 && half_extents.z > 0.0f32,
-            .Capsule { radius, half_height } => radius > 0.0f32 && half_height >= 0.0f32,
-            .Cylinder { radius, half_height } => radius > 0.0f32 && half_height > 0.0f32,
-            .TaperedCapsule { bottom_radius, top_radius, half_height } => bottom_radius > 0.0f32 && top_radius > 0.0f32 && half_height >= 0.0f32,
-            .ConvexHull { .. } | .Compound { .. } => true,
-        }
-        if !sh_ok { return .None }
         snap.bodies.push(Body3D {
             gen, alive, kind, shape, pos, rot, vel, ang_vel, inv_mass, inv_inertia_local,
             restitution, friction, linear_damping, angular_damping, gravity_scale,
@@ -1383,8 +1390,12 @@ pub fn PhysicsSnapshot3D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot3D> {
     }
     let .Some(npr) = sc_u32(bytes, mut cur) else { return .None }
     if npr != nb { return .None }
-    for _i in 0..npr.to_u64() {
+    for pri in 0..npr.to_u64() {
         let .Some(q) = sc_q(bytes, mut cur) else { return .None }
+        if pri < nb.to_u64() && snap.bodies[pri].alive {
+            let p_lsq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+            if !std.f32.is_finite(p_lsq) || p_lsq < 1e-6f32 { return .None }
+        }
         snap.prev_rot.push(q)
     }
     let .Some(nkm) = sc_u32(bytes, mut cur) else { return .None }
@@ -1456,8 +1467,9 @@ pub fn PhysicsSnapshot3D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot3D> {
             if gen == 0u32 { return .None }
             let rq_lsq = ref_q_rel.x * ref_q_rel.x + ref_q_rel.y * ref_q_rel.y + ref_q_rel.z * ref_q_rel.z + ref_q_rel.w * ref_q_rel.w
             if !std.f32.is_finite(rq_lsq) || rq_lsq < 1e-6f32 { return .None }
-            let ba_none = ba_gen == 0u32
-            if !ba_none {
+            if ba_gen == 0u32 {
+                if ba_id != 0u32 { return .None }
+            } else {
                 let ia = ba_id.to_u64()
                 if ia >= nb.to_u64() || !snap.bodies[ia].alive || snap.bodies[ia].gen != ba_gen { return .None }
                 if ba_id == bb_id && ba_gen == bb_gen { return .None }
@@ -1549,7 +1561,7 @@ pub fn PhysicsSnapshot3D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot3D> {
         let .Some(force) = sc_f32(bytes, mut cur) else { return .None }
         let .Some(torque) = sc_f32(bytes, mut cur) else { return .None }
         if jid >= nj || jgen == 0u32 || bb_id >= nb || bb_gen == 0u32 { return .None }
-        if !((ba_id == 0xFFFFFFFFu32 && ba_gen == 0u32) || (ba_id < nb && ba_gen != 0u32)) { return .None }
+        if !((ba_id == 0u32 && ba_gen == 0u32) || (ba_id < nb && ba_gen != 0u32)) { return .None }
         if !std.f32.is_finite(force) || force < 0.0f32 || !std.f32.is_finite(torque) || torque < 0.0f32 { return .None }
         snap.broken_joints.push(BrokenJointEvent3D {
             joint: Joint3DId { id: jid, gen: jgen },

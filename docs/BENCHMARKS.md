@@ -88,18 +88,18 @@ Always account for **total transfer** (`.wasm` plus shared modular JS host modul
 
 | Artifact | Raw Bytes | Gzip (`-9`, Node `zlib`) | Imports | Notes |
 |---|---:|---:|---:|---|
-| `nebula_drift_web.wasm` | `317,307 B` | `123,858 B` | **0** | Playable 3D canyon flyer (CI harness) |
-| `terra_bot_web.wasm` | `865,035 B` | `340,559 B` | **0** | Playable 3D alpine sandbox (flagship) |
-| `collision_arena_web.wasm` | `1,029,093 B` | `406,608 B` | **0** | 4-scenario 3D physics & CCD showcase (flagship) |
-| `lantern_hollow_web.wasm` | `1,334,850 B` | `477,856 B` | **0** | 2D craft showcase: ShaderQuad2D, stencil, sample_screen, sample_aux (flagship) |
-| `fletch_web.wasm` | `1,667,475 B` | `579,387 B` | **0** | PBR diorama + GPU skeletal skinning harness (CI harness) |
-| `bridge.mjs` *(initial WebGPU host)* | `144,313 B` | `32,974 B` | — | Core WebGPU + input + audio host |
+| `nebula_drift_web.wasm` | `317,434 B` | `124,026 B` | **0** | Playable 3D canyon flyer (CI harness) |
+| `terra_bot_web.wasm` | `865,114 B` | `340,694 B` | **0** | Playable 3D alpine sandbox (flagship) |
+| `collision_arena_web.wasm` | `1,029,534 B` | `406,851 B` | **0** | 4-scenario 3D physics & CCD showcase (flagship) |
+| `lantern_hollow_web.wasm` | `1,335,281 B` | `478,021 B` | **0** | 2D craft showcase: ShaderQuad2D, stencil, sample_screen, sample_aux (flagship) |
+| `fletch_web.wasm` | `1,667,893 B` | `579,449 B` | **0** | PBR diorama + GPU skeletal skinning harness (CI harness) |
+| `bridge.mjs` *(initial WebGPU host)* | `144,392 B` | `33,019 B` | — | Core WebGPU + input + audio host |
 | `wgsl.mjs` *(initial WebGPU shaders)* | `78,259 B` | `17,055 B` | — | WGSL shader modules |
-| `audio_worklet.js` *(initial audio)* | `3,885 B` | `1,107 B` | — | `1024`-frame low-water AudioWorklet ring |
+| `audio_worklet.js` *(initial audio)* | `3,915 B` | `1,113 B` | — | `1024`-frame low-water AudioWorklet ring |
 | `webgl2.mjs` *(lazy fallback)* | `158,349 B` | `32,604 B` | — | Loaded only when WebGPU is unavailable |
 | `demos.mjs` *(demo harness)* | `47,325 B` | `7,969 B` | — | Site demo switcher & UI glue |
 
-**Shared initial WebGPU JS payload:** `226,457 B` raw / `51,136 B` gzip (`432,131 B` / `91,709 B` gzip incl. lazy `webgl2.mjs` and site-only `demos.mjs`). All gzip-9 figures use Node `zlib.gzipSync({ level: 9 })`, matching `site/scripts/gen-api-docs.mjs` and `site/src/data/web-host-sizes.json`.
+**Shared initial WebGPU JS payload:** `226,566 B` raw / `51,187 B` gzip (`432,240 B` / `91,760 B` gzip incl. lazy `webgl2.mjs` and site-only `demos.mjs`). All gzip-9 figures use Node `zlib.gzipSync({ level: 9 })`, matching `site/scripts/gen-api-docs.mjs` and `site/src/data/web-host-sizes.json`.
 
 ### Steady-State Wasm32 CPU Frame Timing (`1280×720`, Node V8, 5 warmup + 50 frames)
 

@@ -1027,6 +1027,8 @@ if (lanternPath) {
     assert.equal(h.replaceUrl("https://evil.example/x"), false);
     assert.equal(h.replaceUrl("//evil.example/x"), false);
     assert.equal(h.replaceUrl("/\\evil.example/x"), false);
+    assert.equal(h.replaceUrl("\\/evil.example/x"), false);
+    assert.equal(h.replaceUrl("\\\\evil.example/x"), false);
     assert.equal(h.replaceUrl("javascript:alert(1)"), false);
     assert.equal(h.replaceUrl("relative/page.html"), true);
     mockLoc.href = "https://example.com/";
