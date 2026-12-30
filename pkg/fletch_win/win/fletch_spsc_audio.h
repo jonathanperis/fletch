@@ -80,6 +80,7 @@ static inline void fletch_spsc_store_rel(fletch_spsc_idx_t *p, uint32_t v) {
 // Returns the number of stereo frames written (`0` if mixer box is transiently busy).
 typedef uint32_t (*fletch_audio_pull_cb_t)(uint64_t ctx, float *out_pcm, size_t sample_count);
 
+// `head` and `tail` are separated by 128 bytes to prevent false sharing regardless of base heap alignment.
 typedef struct FletchSpscRing {
     float *buf;
     uint32_t ring_slots;
@@ -98,8 +99,9 @@ static inline uint32_t fletch_spsc_next_pow2(uint32_t v) {
     return p;
 }
 
+// Precondition: `r` must be zero-initialized (or previously cleared by `fletch_spsc_destroy`).
 static inline int fletch_spsc_init(FletchSpscRing *r, uint32_t usable_cap) {
-    if (r == NULL || usable_cap == 0u || usable_cap > (1u << 24u)) {
+    if (r == NULL || r->buf != NULL || usable_cap == 0u || usable_cap > (1u << 24u)) {
         return 0;
     }
     uint32_t min_slots = usable_cap < 256u ? 256u : usable_cap;

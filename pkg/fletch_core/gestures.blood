@@ -80,6 +80,45 @@ priv fn wrap_angle_pi(a: f32) -> f32 {
     if std.f32.is_finite(r) { r } else { 0.0f32 }
 }
 
+priv fn finish_primary_release(mut gd: GestureDetector) {
+    let sdx = gd.last_pos.x.to_f64() - gd.start_pos.x.to_f64()
+    let sdy = gd.last_pos.y.to_f64() - gd.start_pos.y.to_f64()
+    let rx = sdx.to_f32()
+    let ry = sdy.to_f32()
+    let total_d = if rx.is_finite() && ry.is_finite() { math.Vec2.new(rx, ry) } else { math.Vec2.ZERO }
+    let dist64 = std.f64.sqrt(sdx * sdx + sdy * sdy)
+    let swipe_thr = if std.f32.is_finite(gd.swipe_threshold_px) && gd.swipe_threshold_px >= 0.0f32 { gd.swipe_threshold_px.to_f64() } else { 42.0 }
+    let drag_thr = if std.f32.is_finite(gd.drag_threshold_px) && gd.drag_threshold_px >= 0.0f32 { gd.drag_threshold_px.to_f64() } else { 8.0 }
+    let hold_min = if std.f32.is_finite(gd.hold_min_sec) && gd.hold_min_sec >= 0.0f32 { gd.hold_min_sec } else { 0.45f32 }
+    let dt_win = if std.f32.is_finite(gd.double_tap_window_sec) && gd.double_tap_window_sec >= 0.0f32 { gd.double_tap_window_sec } else { 0.35f32 }
+    if dist64 >= swipe_thr && gd.press_elapsed <= hold_min {
+        gd.state.current = classify_swipe(total_d)
+        gd.state.drag_delta = total_d
+        gd.has_last_tap = false
+    } else if !gd.moved_far && !gd.hold_emitted && gd.press_elapsed <= hold_min {
+        let ldx = gd.start_pos.x.to_f64() - gd.last_tap_pos.x.to_f64()
+        let ldy = gd.start_pos.y.to_f64() - gd.last_tap_pos.y.to_f64()
+        let tap_dist64 = std.f64.sqrt(ldx * ldx + ldy * ldy)
+        let near_prev = gd.has_last_tap &&
+            gd.last_tap_age <= dt_win &&
+            tap_dist64 <= drag_thr * 3.0
+        if near_prev {
+            gd.state.current = .DoubleTap
+            gd.has_last_tap = false
+        } else {
+            gd.state.current = .Tap
+            gd.has_last_tap = true
+            gd.last_tap_age = 0.0f32
+            gd.last_tap_pos = gd.start_pos
+        }
+    }
+    gd.active_primary = false
+    gd.primary_id = -1
+    gd.moved_far = false
+    gd.hold_emitted = false
+    gd.press_elapsed = 0.0f32
+}
+
 /// Steps the gesture detector from active touch contacts and frame `dt` (seconds).
 pub fn GestureDetector.update(mut gd: GestureDetector, touches: [TouchPoint], dt: f32) -> GestureState {
     let safe_dt = if std.f32.is_finite(dt) && dt > 0.0f32 { dt } else { 0.0f32 }
@@ -181,6 +220,10 @@ pub fn GestureDetector.update(mut gd: GestureDetector, touches: [TouchPoint], dt
             return gd.state
         }
         if !gd.active_primary || !found_prim {
+            // Finalize a lifted primary contact before rebinding on a same-frame finger swap.
+            if gd.active_primary && !found_prim {
+                finish_primary_release(mut gd)
+            }
             gd.active_primary = true
             gd.primary_id = first_id
             gd.start_pos = p0
@@ -192,7 +235,9 @@ pub fn GestureDetector.update(mut gd: GestureDetector, touches: [TouchPoint], dt
             gd.press_elapsed = gd.press_elapsed + safe_dt
             let step_dx = prim_pos.x.to_f64() - gd.last_pos.x.to_f64()
             let step_dy = prim_pos.y.to_f64() - gd.last_pos.y.to_f64()
-            let step_d = math.Vec2.new(step_dx.to_f32(), step_dy.to_f32())
+            let sx = step_dx.to_f32()
+            let sy = step_dy.to_f32()
+            let step_d = if sx.is_finite() && sy.is_finite() { math.Vec2.new(sx, sy) } else { math.Vec2.ZERO }
             gd.last_pos = prim_pos
             let drag_thr = if std.f32.is_finite(gd.drag_threshold_px) && gd.drag_threshold_px >= 0.0f32 { gd.drag_threshold_px.to_f64() } else { 8.0 }
             let hold_min = if std.f32.is_finite(gd.hold_min_sec) && gd.hold_min_sec >= 0.0f32 { gd.hold_min_sec } else { 0.45f32 }
@@ -214,40 +259,7 @@ pub fn GestureDetector.update(mut gd: GestureDetector, touches: [TouchPoint], dt
     // Released all contacts.
     gd.suppress_after_pinch = false
     if gd.active_primary {
-        let sdx = gd.last_pos.x.to_f64() - gd.start_pos.x.to_f64()
-        let sdy = gd.last_pos.y.to_f64() - gd.start_pos.y.to_f64()
-        let total_d = math.Vec2.new(sdx.to_f32(), sdy.to_f32())
-        let dist64 = std.f64.sqrt(sdx * sdx + sdy * sdy)
-        let swipe_thr = if std.f32.is_finite(gd.swipe_threshold_px) && gd.swipe_threshold_px >= 0.0f32 { gd.swipe_threshold_px.to_f64() } else { 42.0 }
-        let drag_thr = if std.f32.is_finite(gd.drag_threshold_px) && gd.drag_threshold_px >= 0.0f32 { gd.drag_threshold_px.to_f64() } else { 8.0 }
-        let hold_min = if std.f32.is_finite(gd.hold_min_sec) && gd.hold_min_sec >= 0.0f32 { gd.hold_min_sec } else { 0.45f32 }
-        let dt_win = if std.f32.is_finite(gd.double_tap_window_sec) && gd.double_tap_window_sec >= 0.0f32 { gd.double_tap_window_sec } else { 0.35f32 }
-        if dist64 >= swipe_thr && gd.press_elapsed <= hold_min {
-            gd.state.current = classify_swipe(total_d)
-            gd.state.drag_delta = total_d
-            gd.has_last_tap = false
-        } else if !gd.moved_far && !gd.hold_emitted && gd.press_elapsed <= hold_min {
-            let ldx = gd.start_pos.x.to_f64() - gd.last_tap_pos.x.to_f64()
-            let ldy = gd.start_pos.y.to_f64() - gd.last_tap_pos.y.to_f64()
-            let tap_dist64 = std.f64.sqrt(ldx * ldx + ldy * ldy)
-            let near_prev = gd.has_last_tap &&
-                gd.last_tap_age <= dt_win &&
-                tap_dist64 <= drag_thr * 3.0
-            if near_prev {
-                gd.state.current = .DoubleTap
-                gd.has_last_tap = false
-            } else {
-                gd.state.current = .Tap
-                gd.has_last_tap = true
-                gd.last_tap_age = 0.0f32
-                gd.last_tap_pos = gd.start_pos
-            }
-        }
-        gd.active_primary = false
-        gd.primary_id = -1
-        gd.moved_far = false
-        gd.hold_emitted = false
-        gd.press_elapsed = 0.0f32
+        finish_primary_release(mut gd)
     }
     gd.state
 }
