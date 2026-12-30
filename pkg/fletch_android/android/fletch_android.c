@@ -90,6 +90,7 @@ FLETCH_ANDROID_DEP_LIB("aaudio");
 #define FLETCH_BACKEND_HEADLESS 0u
 #define FLETCH_BACKEND_WAYLAND 1u
 #define FLETCH_BACKEND_X11 2u
+#define FLETCH_BACKEND_ANDROID 3u
 
 #define FLETCH_VK_WIN FletchAndroidWindow
 #define FLETCH_VK_TYPE(name) FletchAndroid##name
@@ -241,18 +242,15 @@ static int fletch_android_aaudio_open(FletchAndroidAudio *ac, int is_reopen) {
         }
         atomic_store_explicit(&ac->active_stream, (uintptr_t)stream, memory_order_release);
         atomic_store_explicit(&ac->audio_live, 1, memory_order_release);
-        if (!is_reopen) {
-            atomic_store_explicit(&ac->had_live, 1, memory_order_release);
-        }
         if (AAudioStream_requestStart(stream) == AAUDIO_OK) {
+            if (!is_reopen) {
+                atomic_store_explicit(&ac->had_live, 1, memory_order_release);
+            }
             ac->aaudio = stream;
             ok = 1;
         } else {
             atomic_store_explicit(&ac->active_stream, (uintptr_t)0u, memory_order_release);
             atomic_store_explicit(&ac->audio_live, 0, memory_order_release);
-            if (!is_reopen) {
-                atomic_store_explicit(&ac->had_live, 0, memory_order_release);
-            }
             (void)AAudioStream_close(stream);
         }
     }
@@ -291,7 +289,7 @@ static void *fletch_android_aaudio_recover_worker(void *arg) {
 #endif
 
 #if FLETCH_HAVE_ANDROID_NDK
-static void linux_push_event(
+static void android_push_event(
     FletchAndroidWindow *win,
     uint32_t kind,
     uint32_t code,
@@ -550,6 +548,8 @@ uint64_t fletch_android_audio_create(uint32_t sample_rate, int32_t headless_null
             if (fletch_android_aaudio_open(ac, 0)) {
                 if (pthread_create(&ac->recover_worker, NULL, fletch_android_aaudio_recover_worker, ac) == 0) {
                     ac->recover_started = 1;
+                } else {
+                    fprintf(stderr, "fletch_android: failed to create AAudio recovery thread\n");
                 }
             }
         }
@@ -720,7 +720,7 @@ int32_t fletch_android_bind_window(uint64_t handle, ANativeWindow *nw) {
     if (w > 0 && h > 0) {
         win->width = (uint32_t)w;
         win->height = (uint32_t)h;
-        linux_push_event(win, FLETCH_EV_RESIZE, 0u, (float)w, (float)h);
+        android_push_event(win, FLETCH_EV_RESIZE, 0u, (float)w, (float)h);
     }
 #if FLETCH_HAVE_VULKAN
 #if FLETCH_HAVE_VK_RENDER
@@ -771,8 +771,13 @@ int32_t fletch_android_bind_window(uint64_t handle, ANativeWindow *nw) {
                     bind_ok = 0;
                 }
             } else {
+                vkDestroySurfaceKHR(win->vk_instance, win->vk_surface, NULL);
+                win->vk_surface = VK_NULL_HANDLE;
                 bind_ok = 0;
             }
+        }
+        if (bind_ok && !win->vk_lost && win->vk_surface != VK_NULL_HANDLE) {
+            win->backend = FLETCH_BACKEND_ANDROID;
         }
 #endif
     }
@@ -795,11 +800,11 @@ int32_t fletch_android_handle_input_event(uint64_t handle, const AInputEvent *ev
         int32_t code = AKeyEvent_getKeyCode(ev);
         if (action == AKEY_EVENT_ACTION_DOWN) {
             uint32_t kind = (AKeyEvent_getRepeatCount(ev) > 0) ? FLETCH_EV_KEY_REPEAT : FLETCH_EV_KEY_DOWN;
-            linux_push_event(win, kind, (uint32_t)code, 0.0f, 0.0f);
+            android_push_event(win, kind, (uint32_t)code, 0.0f, 0.0f);
             return 1;
         }
         if (action == AKEY_EVENT_ACTION_UP) {
-            linux_push_event(win, FLETCH_EV_KEY_UP, (uint32_t)code, 0.0f, 0.0f);
+            android_push_event(win, FLETCH_EV_KEY_UP, (uint32_t)code, 0.0f, 0.0f);
             return 1;
         }
         return 0;
@@ -810,14 +815,14 @@ int32_t fletch_android_handle_input_event(uint64_t handle, const AInputEvent *ev
         size_t ptr_idx = (size_t)((action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT);
         size_t count = AMotionEvent_getPointerCount(ev);
         if (masked == AMOTION_EVENT_ACTION_CANCEL) {
-            linux_push_event(win, FLETCH_EV_TOUCH_CANCEL, 0u, 0.0f, 0.0f);
+            android_push_event(win, FLETCH_EV_TOUCH_CANCEL, 0u, 0.0f, 0.0f);
             return 1;
         }
         if (masked == AMOTION_EVENT_ACTION_MOVE) {
             for (size_t i = 0u; i < count; i++) {
                 int32_t pid = AMotionEvent_getPointerId(ev, i);
                 if (pid >= 0 && pid < INT32_MAX) {
-                    linux_push_event(win, FLETCH_EV_TOUCH_MOVE, (uint32_t)pid + 1u, AMotionEvent_getX(ev, i), AMotionEvent_getY(ev, i));
+                    android_push_event(win, FLETCH_EV_TOUCH_MOVE, (uint32_t)pid + 1u, AMotionEvent_getX(ev, i), AMotionEvent_getY(ev, i));
                 }
             }
             return 1;
@@ -828,11 +833,11 @@ int32_t fletch_android_handle_input_event(uint64_t handle, const AInputEvent *ev
             float x = AMotionEvent_getX(ev, ptr_idx);
             float y = AMotionEvent_getY(ev, ptr_idx);
             if (masked == AMOTION_EVENT_ACTION_DOWN || masked == AMOTION_EVENT_ACTION_POINTER_DOWN) {
-                linux_push_event(win, FLETCH_EV_TOUCH_DOWN, (uint32_t)pid + 1u, x, y);
+                android_push_event(win, FLETCH_EV_TOUCH_DOWN, (uint32_t)pid + 1u, x, y);
                 return 1;
             }
             if (masked == AMOTION_EVENT_ACTION_UP || masked == AMOTION_EVENT_ACTION_POINTER_UP) {
-                linux_push_event(win, FLETCH_EV_TOUCH_UP, (uint32_t)pid + 1u, x, y);
+                android_push_event(win, FLETCH_EV_TOUCH_UP, (uint32_t)pid + 1u, x, y);
                 return 1;
             }
         }

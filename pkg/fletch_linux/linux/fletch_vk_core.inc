@@ -1555,6 +1555,7 @@ static const char *const kFletchVkFsSkybox =
     "        col += vec3(1.0, 0.96, 0.85) * (g32 * sg);\n"
     "    }\n"
     "    float sky_max = (su.cam_pos.w > 1.5) ? 65504.0 : 1.0;\n"
+    "    col = min(col, vec3(sky_max));\n"
     "    float star_density = su.fx_params.x;\n"
     "    float aurora_strength = su.fx_params.y;\n"
     "    float t_sky = (isnan(su.fx_params.z) || isinf(su.fx_params.z)) ? 0.0 : su.fx_params.z;\n"
@@ -3870,7 +3871,7 @@ static int vk_flush_main_clear(FLETCH_VK_WIN *win) {
 static int vk_resize_main_target(FLETCH_VK_WIN *win, uint32_t w, uint32_t h) {
     if (!win->vk_ready || win->vk_lost || w == 0u || h == 0u) return 0;
     if (win->vk_color_w == w && win->vk_color_h == h && win->vk_fb != VK_NULL_HANDLE) return 1;
-    (void)vk_flush_2d_internal(win);
+    if (!vk_flush_2d_internal(win)) return 0;
     VkImage nc_img = VK_NULL_HANDLE, nd_img = VK_NULL_HANDLE;
     VkDeviceMemory nc_mem = VK_NULL_HANDLE, nd_mem = VK_NULL_HANDLE;
     VkImageView nc_view = VK_NULL_HANDLE, nd_view = VK_NULL_HANDLE;
@@ -5428,7 +5429,7 @@ static inline int vk_append_staged_2d_cmd(FLETCH_VK_WIN *win, uint32_t tex_slot,
         win->staged_2d_cmd_cap = nc;
     }
     FLETCH_VK_TYPE(DrawCmd) cmd = {
-        .first_index = win->staged_2d_icount - added_indices,
+        .first_index = win->staged_2d_icount,
         .index_count = added_indices,
         .tex_slot = tex_slot,
         .tex_gen = tex_gen,
@@ -5660,7 +5661,7 @@ static int vk_submit_common(
             for (uint32_t ai = 0u; ai < 8u; ai++) {
                 if (win->vk_c3d_aux_gen[ai] != 0u && win->vk_c3d_aux_slot[ai] < win->vk_tex_len) {
                     FletchVkTexSlot *ts = &win->vk_tex[win->vk_c3d_aux_slot[ai]];
-                    if (ts->alive && ts->gen == win->vk_c3d_aux_gen[ai] && ts->view != VK_NULL_HANDLE &&
+                    if (ts->alive && ts->gen == win->vk_c3d_aux_gen[ai] && !ts->is_depth && ts->view != VK_NULL_HANDLE &&
                         ts->image != win->vk_shadow_img && ts->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
                         av[ai] = ts->view; as[ai] = vk_tex_sampler(win, ts);
                     }
@@ -5924,7 +5925,7 @@ static int vk_submit_common(
             for (uint32_t ai = 0u; ai < 8u; ai++) {
                 if (win->vk_c3d_aux_gen[ai] != 0u && win->vk_c3d_aux_slot[ai] < win->vk_tex_len) {
                     FletchVkTexSlot *ts = &win->vk_tex[win->vk_c3d_aux_slot[ai]];
-                    if (ts->alive && ts->gen == win->vk_c3d_aux_gen[ai] && ts->view != VK_NULL_HANDLE && ts->image != img && !vk_is_active_rt_tex(win, win->vk_c3d_aux_slot[ai], win->vk_c3d_aux_gen[ai]) && ts->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                    if (ts->alive && ts->gen == win->vk_c3d_aux_gen[ai] && !ts->is_depth && ts->view != VK_NULL_HANDLE && ts->image != img && !vk_is_active_rt_tex(win, win->vk_c3d_aux_slot[ai], win->vk_c3d_aux_gen[ai]) && ts->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
                         *avs[ai] = ts->view; *ass[ai] = vk_tex_sampler(win, ts);
                     }
                 }
@@ -6354,7 +6355,7 @@ int32_t FLETCH_VK_FN(tex_gen_mipmaps)(uint64_t handle, uint32_t slot, uint32_t g
     while (max_dim > 1u) { max_dim >>= 1u; mips += 1u; }
     if (s->mip_levels >= mips) return 1;
     if (win->vk_lost) return 0;
-    (void)vk_flush_2d_internal(win);
+    if (!vk_flush_2d_internal(win)) return 0;
     VkImage new_img = VK_NULL_HANDLE;
     FletchVkAlloc new_alloc;
     memset(&new_alloc, 0, sizeof(new_alloc));
@@ -6438,7 +6439,7 @@ void FLETCH_VK_FN(tex_set_wrap)(uint64_t handle, uint32_t slot, uint32_t gen, ui
     FLETCH_VK_WIN *win = (FLETCH_VK_WIN *)(uintptr_t)handle;
     if (!win->vk_ready || slot >= win->vk_tex_len) return;
     FletchVkTexSlot *s = &win->vk_tex[slot];
-    if (!s->alive || s->gen != gen) return;
+    if (!s->alive || s->gen != gen || s->is_depth) return;
     uint8_t nw = (uint8_t)(wrap ? 1u : 0u);
     if (s->wrap == nw) return;
     (void)vk_flush_2d_internal(win);
@@ -6483,6 +6484,13 @@ static int32_t vk_tex_destroy_internal(uint64_t handle, uint32_t slot, uint32_t 
     if (win->pbr_mr_slot == slot && win->pbr_mr_gen == gen) { win->pbr_mr_slot = 0u; win->pbr_mr_gen = 0u; }
     if (win->pbr_em_slot == slot && win->pbr_em_gen == gen) { win->pbr_em_slot = 0u; win->pbr_em_gen = 0u; }
     if (win->env_map_slot == slot && win->env_map_gen == gen) { win->env_map_slot = 0u; win->env_map_gen = 0u; }
+    for (uint32_t ai = 0u; ai < 8u; ai++) {
+        if (win->vk_c3d_aux_slot[ai] == slot && win->vk_c3d_aux_gen[ai] == gen) { win->vk_c3d_aux_slot[ai] = 0u; win->vk_c3d_aux_gen[ai] = 0u; }
+    }
+    for (uint32_t ai = 0u; ai < 4u; ai++) {
+        if (win->vk_c2d_aux_slot[ai] == slot && win->vk_c2d_aux_gen[ai] == gen) { win->vk_c2d_aux_slot[ai] = 0u; win->vk_c2d_aux_gen[ai] = 0u; }
+    }
+    if (win->vk_c3d_depth_slot == slot && win->vk_c3d_depth_gen == gen) { win->vk_c3d_depth_slot = 0u; win->vk_c3d_depth_gen = 0u; }
     if (s->desc != VK_NULL_HANDLE) { vk_retire_desc_safe(win, s->desc); s->desc = VK_NULL_HANDLE; }
     vk_retire_img_safe(win, s->image, s->view, s->alloc);
     s->image = VK_NULL_HANDLE; s->view = VK_NULL_HANDLE; memset(&s->alloc, 0, sizeof(s->alloc));
@@ -6570,7 +6578,13 @@ uint64_t FLETCH_VK_FN(rt_create_ex)(uint64_t handle, uint32_t w, uint32_t h, uin
     }
     ts->alive = 1u;
 
-    VkImageUsageFlags d_usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | (win->vk_depth_sampled_ok ? VK_IMAGE_USAGE_SAMPLED_BIT : 0u);
+    VkFormatProperties dfp;
+    vkGetPhysicalDeviceFormatProperties(win->vk_phys, win->vk_depth_fmt, &dfp);
+    const VkFormatFeatureFlags df_xfer = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    VkImageUsageFlags d_xfer_use = ((dfp.optimalTilingFeatures & df_xfer) == df_xfer)
+        ? (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+        : 0u;
+    VkImageUsageFlags d_usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | d_xfer_use | (win->vk_depth_sampled_ok ? VK_IMAGE_USAGE_SAMPLED_BIT : 0u);
     VkImage d_img = VK_NULL_HANDLE;
     VkDeviceMemory d_mem = VK_NULL_HANDLE;
     VkImageView d_view = VK_NULL_HANDLE;
@@ -6744,6 +6758,7 @@ uint64_t FLETCH_VK_FN(rt_create_ex)(uint64_t handle, uint32_t w, uint32_t h, uin
                         } else {
                             if (rt->depth_res_fb != VK_NULL_HANDLE) { vkDestroyFramebuffer(win->vk_dev, rt->depth_res_fb, NULL); rt->depth_res_fb = VK_NULL_HANDLE; }
                             if (rt->depth_res_desc != VK_NULL_HANDLE) { vkFreeDescriptorSets(win->vk_dev, win->vk_desc_pool, 1u, &rt->depth_res_desc); rt->depth_res_desc = VK_NULL_HANDLE; }
+                            if (rt->msaa_depth_sample_view != VK_NULL_HANDLE) { vkDestroyImageView(win->vk_dev, rt->msaa_depth_sample_view, NULL); rt->msaa_depth_sample_view = VK_NULL_HANDLE; }
                         }
                     }
                 }
@@ -6837,6 +6852,7 @@ uint64_t FLETCH_VK_FN(rt_depth_tex_packed)(uint64_t handle, uint32_t rt_slot, ui
     if (!win->vk_ready || rt_slot >= win->vk_rt_len) return 0u;
     FletchVkRtSlot *rt = &win->vk_rt[rt_slot];
     if (!rt->alive || rt->gen != rt_gen || rt->depth_tex_gen == 0u) return 0u;
+    if (rt->msaa_samples > 1u && rt->depth_res_fb == VK_NULL_HANDLE) return 0u;
     return (uint64_t)rt->depth_tex_slot | ((uint64_t)rt->depth_tex_gen << 32u);
 #else
     (void)handle; (void)rt_slot; (void)rt_gen;
@@ -6939,6 +6955,10 @@ int32_t FLETCH_VK_FN(rt_copy_depth)(uint64_t handle, uint32_t src_slot, uint32_t
     if (src->depth_img == VK_NULL_HANDLE || dst->depth_img == VK_NULL_HANDLE) return 0;
     if (dst->msaa_samples > 1u) return 0;
     if (src->msaa_samples > 1u && src->depth_res_fb == VK_NULL_HANDLE) return 0;
+    VkFormatProperties dfp;
+    vkGetPhysicalDeviceFormatProperties(win->vk_phys, win->vk_depth_fmt, &dfp);
+    const VkFormatFeatureFlags df_xfer = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    if ((dfp.optimalTilingFeatures & df_xfer) != df_xfer) return 0;
     if (!vk_flush_2d_internal(win)) return 0;
     VkCommandBuffer cb = vk_ensure_frame_cb(win);
     if (cb == VK_NULL_HANDLE) return 0;
@@ -7203,7 +7223,10 @@ int32_t FLETCH_VK_FN(rt_begin)(uint64_t handle, uint32_t rt_slot, uint32_t rt_ge
     if (!win->vk_ready || win->vk_rt_depth >= 4 || rt_slot >= win->vk_rt_len) return 0;
     FletchVkRtSlot *rt = &win->vk_rt[rt_slot];
     if (!rt->alive || rt->gen != rt_gen) return 0;
-    (void)vk_flush_2d_internal(win);
+    for (int si = 0; si < win->vk_rt_depth; si++) {
+        if (win->vk_rt_stack[si] == (int32_t)rt_slot) return 0;
+    }
+    if (!vk_flush_2d_internal(win)) return 0;
     win->vk_rt_stack[win->vk_rt_depth++] = (int32_t)rt_slot;
     return 1;
 #else
@@ -7238,16 +7261,19 @@ int32_t FLETCH_VK_FN(rt_end)(uint64_t handle) {
     }
     int32_t rt_i = win->vk_rt_stack[win->vk_rt_depth - 1];
     FletchVkRtSlot *rt = &win->vk_rt[rt_i];
-    if (!rt->alive || rt->tex_slot >= win->vk_tex_len) { --win->vk_rt_depth; return 0; }
+    if (!rt->alive || rt->tex_slot >= win->vk_tex_len) { FLETCH_VK_FN(rt_pop_discard)(handle); return 0; }
     FletchVkTexSlot *tx = &win->vk_tex[rt->tex_slot];
-    if (!tx->alive || tx->gen != rt->tex_gen) { --win->vk_rt_depth; return 0; }
+    if (!tx->alive || tx->gen != rt->tex_gen) { FLETCH_VK_FN(rt_pop_discard)(handle); return 0; }
     if (!vk_flush_2d_internal(win)) {
         FLETCH_VK_FN(rt_pop_discard)(handle);
         return 0;
     }
-    --win->vk_rt_depth;
     VkCommandBuffer cb = vk_ensure_frame_cb(win);
-    if (cb == VK_NULL_HANDLE) return 0;
+    if (cb == VK_NULL_HANDLE) {
+        FLETCH_VK_FN(rt_pop_discard)(handle);
+        return 0;
+    }
+    --win->vk_rt_depth;
     int did_msaa_clear = 0;
     int is_hdr = (rt->hdr != 0u);
     VkImageAspectFlags d_aspect = vk_depth_barrier_aspect(win);
@@ -7567,11 +7593,12 @@ int32_t FLETCH_VK_FN(push_triangle_2d)(
     }
     uint32_t base = win->staged_2d_vcount;
     dstI[0] = base; dstI[1] = base + 1u; dstI[2] = base + 2u;
+    if (!vk_append_staged_2d_cmd(win, tex_slot, tex_gen, 3u)) return 0;
     f->vb2d_off += vbytes;
     f->ib2d_off += ibytes;
     win->staged_2d_vcount = base + 3u;
     win->staged_2d_icount += 3u;
-    return vk_append_staged_2d_cmd(win, tex_slot, tex_gen, 3u) ? 1 : 0;
+    return 1;
 #else
     (void)handle; (void)v0; (void)v1; (void)v2; (void)tex_slot; (void)tex_gen;
     return 1;
@@ -7609,11 +7636,12 @@ int32_t FLETCH_VK_FN(push_quad_2d)(
     uint32_t base = win->staged_2d_vcount;
     dstI[0] = base; dstI[1] = base + 1u; dstI[2] = base + 2u;
     dstI[3] = base; dstI[4] = base + 2u; dstI[5] = base + 3u;
+    if (!vk_append_staged_2d_cmd(win, tex_slot, tex_gen, 6u)) return 0;
     f->vb2d_off += vbytes;
     f->ib2d_off += ibytes;
     win->staged_2d_vcount = base + 4u;
     win->staged_2d_icount += 6u;
-    return vk_append_staged_2d_cmd(win, tex_slot, tex_gen, 6u) ? 1 : 0;
+    return 1;
 #else
     (void)handle; (void)v0; (void)v1; (void)v2; (void)v3; (void)tex_slot; (void)tex_gen;
     return 1;
@@ -7631,7 +7659,8 @@ int32_t FLETCH_VK_FN(push_mesh_2d)(
 ) {
 #if FLETCH_HAVE_VK_RENDER
     if (handle == 0u) return 0;
-    if (vert_count == 0u || index_count < 3u || (index_count % 3u) != 0u) return 1;
+    if (vert_count == 0u || index_count == 0u) return 1;
+    if (index_count < 3u || (index_count % 3u) != 0u) return 0;
     if (verts == NULL || indices == NULL) return 0;
     FLETCH_VK_WIN *win = (FLETCH_VK_WIN *)(uintptr_t)handle;
     if (!win->vk_ready || win->vk_lost) return 0;
@@ -7655,11 +7684,12 @@ int32_t FLETCH_VK_FN(push_mesh_2d)(
     }
     uint32_t base = win->staged_2d_vcount;
     for (size_t k = 0u; k < index_count; k++) dstI[k] = base + indices[k];
+    if (!vk_append_staged_2d_cmd(win, tex_slot, tex_gen, (uint32_t)index_count)) return 0;
     f->vb2d_off += vbytes;
     f->ib2d_off += ibytes;
     win->staged_2d_vcount = base + (uint32_t)vert_count;
     win->staged_2d_icount += (uint32_t)index_count;
-    return vk_append_staged_2d_cmd(win, tex_slot, tex_gen, (uint32_t)index_count) ? 1 : 0;
+    return 1;
 #else
     (void)handle; (void)verts; (void)vert_count; (void)indices; (void)index_count; (void)tex_slot; (void)tex_gen;
     return 1;
@@ -7705,6 +7735,7 @@ int32_t FLETCH_VK_FN(offscreen_readback)(uint64_t handle, uint8_t *out_rgba, siz
 #if FLETCH_HAVE_VK_RENDER
     if (handle == 0u || out_rgba == NULL) return 0;
     FLETCH_VK_WIN *win = (FLETCH_VK_WIN *)(uintptr_t)handle;
+    if (win->vk_rt_depth > 0) return 0;
     uint32_t rw = win->vk_color_w > 0u ? win->vk_color_w : win->width;
     uint32_t rh = win->vk_color_h > 0u ? win->vk_color_h : win->height;
     if (rw == 0u || rh == 0u) return 0;
@@ -7712,8 +7743,10 @@ int32_t FLETCH_VK_FN(offscreen_readback)(uint64_t handle, uint8_t *out_rgba, siz
     uint64_t rmax_px = (uint64_t)SIZE_MAX / 4u;
     if (rpx > rmax_px) return 0;
     size_t need = (size_t)(rpx * 4u);
-    size_t log_need = (size_t)win->width * (size_t)win->height * 4u;
-    int downsample = (!FLETCH_VK_IS_ANDROID) && (rw != win->width || rh != win->height) && out_len < need && out_len >= log_need && win->width > 0u && win->height > 0u;
+    uint64_t lpx = (uint64_t)win->width * (uint64_t)win->height;
+    int log_ok = lpx > 0u && lpx <= rmax_px;
+    size_t log_need = log_ok ? (size_t)(lpx * 4u) : SIZE_MAX;
+    int downsample = (!FLETCH_VK_IS_ANDROID) && log_ok && (rw != win->width || rh != win->height) && out_len < need && out_len >= log_need;
     if (!win->vk_ready || (!downsample && out_len < need)) return 0;
     if (!vk_flush_2d_internal(win)) return 0;
     if (!vk_flush_main_clear(win)) return 0;
@@ -7778,8 +7811,8 @@ int32_t FLETCH_VK_FN(begin_frame)(uint64_t handle, uint8_t r, uint8_t g, uint8_t
 #if FLETCH_HAVE_VK_RENDER
     if (win->vk_lost) return 0;
     if (win->frame_open && win->vk_frame_recording && win->vk_frame_has_cmds) {
-        (void)vk_flush_2d_internal(win);
-        (void)vk_submit_frame_cb(win, VK_NULL_HANDLE, 0u, VK_NULL_HANDLE, 0);
+        if (!vk_flush_2d_internal(win)) return 0;
+        if (!vk_submit_frame_cb(win, VK_NULL_HANDLE, 0u, VK_NULL_HANDLE, 0)) return 0;
     }
     uint32_t phys_w = win->width * FLETCH_VK_WL_SCALE(win);
     uint32_t phys_h = win->height * FLETCH_VK_WL_SCALE(win);
@@ -7906,7 +7939,7 @@ int32_t FLETCH_VK_FN(shadow_begin)(
     win->vk_shadow_cascade = 0u;
     win->vk_env3d = *env;
     win->vk_bound_shadow_view = win->vk_dummy_shadow_view;
-    (void)vk_flush_2d_internal(win);
+    if (!vk_flush_2d_internal(win)) return 0;
     win->vk_shadow_active = 1;
     win->vk_shadow_pending_clear = 1;
     return 1;
@@ -8064,7 +8097,7 @@ int32_t FLETCH_VK_FN(begin_shadow_cascade_3d)(
         win->vk_shadow_vp1 = *env;
         win->vk_shadow_cascade = 1u;
     }
-    (void)vk_flush_2d_internal(win);
+    if (!vk_flush_2d_internal(win)) return 0;
     win->vk_shadow_csm = 1;
     win->vk_bound_shadow_view = win->vk_dummy_shadow_view;
     win->vk_shadow_active = 1;

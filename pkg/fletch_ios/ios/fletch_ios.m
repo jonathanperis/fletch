@@ -504,7 +504,16 @@ static void fletch_ios_stop_haptic_player(id __strong *slot);
 - (void)willMoveToWindow:(UIWindow *)newWindow {
     [super willMoveToWindow:newWindow];
     if (newWindow == nil) {
-        for (NSUInteger i = 0u; i < _touchSlots.count; i++) _touchSlots[i] = [NSNull null];
+        BOOL hadActive = NO;
+        for (NSUInteger i = 0u; i < _touchSlots.count; i++) {
+            if (_touchSlots[i] != [NSNull null]) {
+                hadActive = YES;
+                _touchSlots[i] = [NSNull null];
+            }
+        }
+        if (hadActive && ctx != nil) {
+            [ctx pushEventKind:FLETCH_IOS_EV_TOUCH_CANCEL code:0u a:0.0f b:0.0f];
+        }
     }
 }
 - (void)clearTouchSlots {
@@ -600,12 +609,30 @@ static void fletch_ios_stop_haptic_player(id __strong *slot);
             [c pushEventKind:FLETCH_IOS_EV_KEY_DOWN code:(uint32_t)key a:0.0f b:0.0f];
         }
     }
-    NSString *chars = event.characters;
+    NSEventModifierFlags mods = event.modifierFlags;
+    BOOL hasChord = (mods & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) != 0u;
+    NSString *chars = hasChord ? nil : event.characters;
     if (chars != nil && chars.length > 0u) {
         for (NSUInteger i = 0u; i < chars.length; i++) {
             unichar ch = [chars characterAtIndex:i];
-            if (ch >= 32u && ch != 127u && (ch < 0xF700u || ch > 0xF8FFu)) {
-                [c pushEventKind:FLETCH_IOS_EV_CHAR code:(uint32_t)ch a:0.0f b:0.0f];
+            uint32_t cp = (uint32_t)ch;
+            if (ch >= 0xD800u && ch <= 0xDBFFu) {
+                if (i + 1u < chars.length) {
+                    unichar lo = [chars characterAtIndex:i + 1u];
+                    if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+                        cp = 0x10000u + (((uint32_t)(ch - 0xD800u)) << 10u) + (uint32_t)(lo - 0xDC00u);
+                        i += 1u;
+                    } else {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            } else if (ch >= 0xDC00u && ch <= 0xDFFFu) {
+                continue;
+            }
+            if (cp >= 32u && cp != 127u && (cp < 0xF700u || cp > 0xF8FFu)) {
+                [c pushEventKind:FLETCH_IOS_EV_CHAR code:cp a:0.0f b:0.0f];
             }
         }
     }
@@ -1783,7 +1810,9 @@ int32_t fletch_ios_set_gamepad_vibration(uint64_t handle, uint32_t pad, float le
                     played = 1;
                 }
             }
-            if (played == 0 && ctx->hapticEnginesL[pad] == nil && ctx->hapticEnginesR[pad] == nil) {
+            if (played == 0) {
+                fletch_ios_clear_haptic_slot(ctx, (int)pad);
+                ctx->hapticControllers[pad] = target;
                 CHHapticEngine *defEng = [target.haptics createEngineWithLocality:GCHapticsLocalityDefault];
                 if (defEng != nil) {
                     defEng.resetHandler = ^{};
@@ -1938,7 +1967,6 @@ int32_t fletch_ios_shell_open_url(const char *url) {
         if (u == nil) return 0;
 #if TARGET_OS_IPHONE
         UIApplication *app = [UIApplication sharedApplication];
-        if (![app canOpenURL:u]) return 0;
         [app openURL:u options:@{} completionHandler:nil];
         return 1;
 #else

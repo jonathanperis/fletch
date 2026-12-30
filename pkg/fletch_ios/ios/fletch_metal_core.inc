@@ -195,7 +195,7 @@ static const char *const kFletchMetalShaderSource =
     "        float sa = (wndl * 0.5f + back * back * 0.5f) * clamp(ext.pbr_ext.w, 0.0f, 2.0f) * (1.0f - metal);\n"
     "        sss = fletch_srgb_to_linear3(ext.sss_color_wrap.xyz) * base_rgb * sa;\n"
     "    }\n"
-    "    return (diff + spec + sss) * color_int.xyz * (color_int.w * atten);\n"
+    "    return (diff + spec + sss) * color_int.xyz * (max(color_int.w, 0.0f) * atten);\n"
     "}\n"
     "\n"
     "static inline float2 fletch_vogel(int i, int total, float rot) {\n"
@@ -2208,7 +2208,7 @@ static id<MTLRenderPipelineState> get_builtin_2d_pso(FLETCH_MTL_CTX *ctx, uint32
             MTLPixelFormat fmt = useHdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
             *slot = build_render_pso(ctx, ctx->fnVs, ctx->fnFs, fmt, bi, 4u, YES, "builtin2d_msaa");
         }
-        if (*slot != nil) return *slot;
+        return *slot;
     }
     if (fi > 2u) fi = 0u;
     if (ctx->pipeline2d[fi][bi] == nil) {
@@ -2230,7 +2230,7 @@ static id<MTLRenderPipelineState> get_builtin_3d_pso(FLETCH_MTL_CTX *ctx, uint32
             MTLPixelFormat fmt = useHdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
             *slot = build_render_pso(ctx, vsFn, fsFn, fmt, bi, 4u, YES, "builtin3d_msaa");
         }
-        if (*slot != nil) return *slot;
+        return *slot;
     }
     if (fi > 2u) fi = 0u;
     __strong id<MTLRenderPipelineState> *slot =
@@ -2259,7 +2259,7 @@ static id<MTLRenderPipelineState> get_builtin_skybox_pso(FLETCH_MTL_CTX *ctx, ui
             MTLPixelFormat fmt = useHdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
             *slot = build_render_pso(ctx, ctx->fnVsSky, ctx->fnFsSky, fmt, 0u, 4u, NO, "builtin_skybox_msaa");
         }
-        if (*slot != nil) return *slot;
+        return *slot;
     }
     if (fi > 2u) fi = 0u;
     if (ctx->pipelineSkybox[fi] == nil) {
@@ -2276,7 +2276,7 @@ static id<MTLRenderPipelineState> get_shader2d_pso(FLETCH_MTL_CTX *ctx, FletchSh
             MTLPixelFormat fmt = useHdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
             *slot = build_render_pso(ctx, ss->vs, ss->fs, fmt, bi, 4u, YES, "shader2d_msaa");
         }
-        if (*slot != nil) return *slot;
+        return *slot;
     }
     if (fi > 2u) fi = 0u;
     if (ss->pso[fi][bi] == nil) {
@@ -2294,7 +2294,7 @@ static id<MTLRenderPipelineState> get_shader2d_quad_pso(FLETCH_MTL_CTX *ctx, Fle
             MTLPixelFormat fmt = useHdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
             *slot = build_render_pso(ctx, ss->vsQuad, ss->fs, fmt, bi, 4u, YES, "shader2d_quad_msaa");
         }
-        if (*slot != nil) return *slot;
+        return *slot;
     }
     if (fi > 2u) fi = 0u;
     if (ss->psoQuad[fi][bi] == nil) {
@@ -2316,7 +2316,7 @@ static id<MTLRenderPipelineState> get_shader3d_pso(FLETCH_MTL_CTX *ctx, FletchSh
             MTLPixelFormat fmt = useHdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
             *slot = build_render_pso(ctx, vsFn, cs->fs, fmt, bi, 4u, YES, "shader3d_msaa");
         }
-        if (*slot != nil) return *slot;
+        return *slot;
     }
     if (fi > 2u) fi = 0u;
     __strong id<MTLRenderPipelineState> *slot =
@@ -3213,8 +3213,13 @@ int32_t FLETCH_MTL_FN(rt_end)(uint64_t handle) {
         ctx->rtDepth -= 1;
         return 0;
     }
-    // Flush an empty clear if the RT was opened and cleared without emitting geometry.
-    if (active_pending_clear(ctx)) {
+    // Flush an empty clear if the RT was opened and cleared (color, depth, or stencil) without emitting geometry.
+    int32_t rt_top = ctx->rtStack[ctx->rtDepth - 1];
+    BOOL has_any_pending_clear = active_pending_clear(ctx);
+    if (!has_any_pending_clear && rt_top >= 0 && (size_t)rt_top < ctx->rtLen) {
+        has_any_pending_clear = ctx->rtSlots[rt_top].pendingDepthClear || ctx->rtSlots[rt_top].pendingStencilClear;
+    }
+    if (has_any_pending_clear) {
         BOOL okClear = NO;
         @autoreleasepool {
             okClear = encode_empty_clear(ctx);
@@ -6028,7 +6033,8 @@ uint64_t FLETCH_MTL_FN(window_readback_size)(uint64_t handle) {
                 if (rti >= 0 && (size_t)rti < ctx->rtLen && ctx->rtSlots[rti].alive) {
                     FletchRtSlot *rt = &ctx->rtSlots[rti];
                     if (rt->msaaSamples > 1u && rt->msaaColorTex != nil &&
-                        (size_t)rt->tex_slot < ctx->texLen && ctx->texSlots[rt->tex_slot].alive) {
+                        (size_t)rt->tex_slot < ctx->texLen && ctx->texSlots[rt->tex_slot].alive &&
+                        ctx->texSlots[rt->tex_slot].gen == rt->tex_gen) {
                         readTex = ctx->texSlots[rt->tex_slot].tex;
                     }
                 }
@@ -6064,7 +6070,8 @@ int32_t FLETCH_MTL_FN(window_readback)(uint64_t handle, uint8_t *out_rgba, size_
             if (rti >= 0 && (size_t)rti < ctx->rtLen && ctx->rtSlots[rti].alive) {
                 FletchRtSlot *rt = &ctx->rtSlots[rti];
                 if (rt->msaaSamples > 1u && rt->msaaColorTex != nil &&
-                    (size_t)rt->tex_slot < ctx->texLen && ctx->texSlots[rt->tex_slot].alive) {
+                    (size_t)rt->tex_slot < ctx->texLen && ctx->texSlots[rt->tex_slot].alive &&
+                    ctx->texSlots[rt->tex_slot].gen == rt->tex_gen) {
                     readTex = ctx->texSlots[rt->tex_slot].tex;
                 }
             }
