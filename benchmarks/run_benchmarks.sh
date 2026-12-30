@@ -10,6 +10,12 @@ trap 'rm -rf "${OUT_DIR}"' EXIT
 echo "=== Fletch Benchmark Harness ==="
 echo "Date (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 echo "Commit:     $(git -C "${ROOT_DIR}" rev-parse --short HEAD)"
+echo "OS:         $(uname -srm)"
+if command -v lscpu >/dev/null 2>&1; then
+  echo "CPU:        $(lscpu | awk -F: '/Model name/ {sub(/^[ \t]+/, "", $2); print $2; exit}')"
+elif command -v sysctl >/dev/null 2>&1; then
+  echo "CPU:        $(sysctl -n machdep.cpu.brand_string 2>/dev/null || uname -p)"
+fi
 echo "Blood:      $(blood --version)"
 if [ -n "${BLOOD_CC:-}" ]; then
   echo "BLOOD_CC:   ${BLOOD_CC} ($("${BLOOD_CC}" --version | head -n 1))"

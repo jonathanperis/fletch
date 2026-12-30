@@ -49,7 +49,11 @@ LD_VER="$("${LD_BIN}" --version | head -n 1)"
 CC_MAJOR="$(printf '%s\n' "${CC_VER}" | sed -nE 's/.*version ([0-9]+)\..*/\1/p' | head -n 1)"
 LD_MAJOR="$(printf '%s\n' "${LD_VER}" | sed -nE 's/.*LLD ([0-9]+)\..*/\1/p' | head -n 1)"
 
-if [ -n "${CC_MAJOR}" ] && [ -n "${LD_MAJOR}" ] && [ "${CC_MAJOR}" != "${LD_MAJOR}" ]; then
+if [ -z "${CC_MAJOR}" ] || [ -z "${LD_MAJOR}" ]; then
+  echo "error: failed to parse LLVM majors from ${CC_BIN} ('${CC_VER}') / ${LD_BIN} ('${LD_VER}')" >&2
+  exit 1
+fi
+if [ "${CC_MAJOR}" != "${LD_MAJOR}" ]; then
   echo "error: mismatched LLVM majors: ${CC_BIN} (${CC_MAJOR}) vs ${LD_BIN} (${LD_MAJOR})" >&2
   exit 1
 fi

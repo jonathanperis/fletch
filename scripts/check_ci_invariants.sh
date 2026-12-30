@@ -97,21 +97,38 @@ if ! command -v node >/dev/null 2>&1; then
     exit 1
   fi
 else
-  node --input-type=module -e '
+  EXPECTED_VER="$expected_ver" node --input-type=module -e '
     import fs from "node:fs";
     const sz = JSON.parse(fs.readFileSync("site/src/data/web-host-sizes.json", "utf8"));
     const fmt = (n) => n.toLocaleString("en-US");
     const initStr = fmt(sz.initialWebGpuBytes) + " B";
+    const initGzStr = fmt(sz.initialWebGpuGzBytes) + " B";
     const totStr = fmt(sz.totalBytes) + " B";
+    const totGzStr = fmt(sz.totalGzBytes) + " B";
     for (const p of ["site/src/content/docs/verification.md", "docs/BENCHMARKS.md"]) {
       const lines = fs.readFileSync(p, "utf8").split(/\r?\n/);
       const sharedLine = lines.find((l) => /shared (web js host payload|initial webgpu js payload)/i.test(l));
-      if (!sharedLine || !sharedLine.includes(initStr) || !sharedLine.includes(totStr)) {
-        console.error(`::error::${p} shared web payload row out of sync with web-host-sizes.json (expected ${initStr} and ${totStr})`);
+      if (!sharedLine || !sharedLine.includes(initStr) || !sharedLine.includes(initGzStr) || !sharedLine.includes(totStr) || !sharedLine.includes(totGzStr)) {
+        console.error(`::error::${p} shared web payload row out of sync with web-host-sizes.json (expected ${initStr} / ${initGzStr} and ${totStr} / ${totGzStr})`);
         process.exit(1);
       }
     }
-    console.log(`ok: verification.md and BENCHMARKS.md match web-host-sizes.json (${initStr} / ${totStr})`);
+    const benchLinesForHost = fs.readFileSync("docs/BENCHMARKS.md", "utf8").split(/\r?\n/);
+    const hostFileMap = [
+      ["bridge.mjs", sz.bridgeBytes, sz.bridgeGzBytes],
+      ["wgsl.mjs", sz.wgslBytes, sz.wgslGzBytes],
+      ["audio_worklet.js", sz.audioWorkletBytes, sz.audioWorkletGzBytes],
+      ["webgl2.mjs", sz.webgl2Bytes, sz.webgl2GzBytes],
+      ["demos.mjs", sz.demosBytes, sz.demosGzBytes],
+    ];
+    for (const [fname, rawB, gzB] of hostFileMap) {
+      const row = benchLinesForHost.find((l) => l.startsWith(`| \`${fname}\``));
+      if (!row || !row.includes(`\`${fmt(rawB)} B\``) || !row.includes(`\`${fmt(gzB)} B\``)) {
+        console.error(`::error::docs/BENCHMARKS.md row out of sync with web-host-sizes.json for ${fname} (expected ${fmt(rawB)} B / ${fmt(gzB)} B)`);
+        process.exit(1);
+      }
+    }
+    console.log(`ok: verification.md and BENCHMARKS.md match web-host-sizes.json (${initStr} / ${initGzStr}, ${totStr} / ${totGzStr})`);
 
     const wasmSz = JSON.parse(fs.readFileSync("site/src/data/wasm-sizes.json", "utf8"));
     const wasmFileMap = [
@@ -141,6 +158,13 @@ else
     console.log("ok: site/src/data/wasm-sizes.json valid and synced with docs/BENCHMARKS.md");
 
     const fletchTs = fs.readFileSync("site/src/data/fletch.ts", "utf8");
+    const mVer = fletchTs.match(/version:\s*\x27([^\x27]+)\x27/);
+    const expVer = process.env.EXPECTED_VER || "";
+    if (!mVer || (expVer && mVer[1].replace(/^v/, "") !== expVer)) {
+      console.error(`::error::site/src/data/fletch.ts SITE_META.version (${mVer ? mVer[1] : "missing"}) out of sync with manifests (${expVer})`);
+      process.exit(1);
+    }
+    console.log(`ok: site/src/data/fletch.ts version matches manifests (${mVer[1]})`);
     const mTest = fletchTs.match(/testCount:\s*(\d+)/);
     const mProp = fletchTs.match(/propertyCount:\s*(\d+)/);
     const mProof = fletchTs.match(/proofCount:\s*(\d+)/);

@@ -871,10 +871,14 @@ if (checkOnly) {
     }
   }
 } else {
+  const writeIfChanged = (filePath, nextContent) => {
+    if (fs.existsSync(filePath) && fs.readFileSync(filePath, 'utf8') === nextContent) return;
+    fs.writeFileSync(filePath, nextContent);
+  };
   fs.mkdirSync(outDir, { recursive: true });
-  fs.writeFileSync(path.join(outDir, 'api-index.json'), apiIndexJson);
-  fs.writeFileSync(path.join(outDir, 'api-search.json'), apiSearchJson);
-  fs.writeFileSync(path.join(outDir, 'web-host-sizes.json'), webHostSizesJson);
+  writeIfChanged(path.join(outDir, 'api-index.json'), apiIndexJson);
+  writeIfChanged(path.join(outDir, 'api-search.json'), apiSearchJson);
+  writeIfChanged(path.join(outDir, 'web-host-sizes.json'), webHostSizesJson);
 }
 
 // Verify PROVED_KERNELS in fletch.ts matches ci/prove_kernels.txt

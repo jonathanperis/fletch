@@ -38,6 +38,10 @@ for fn in "${kernels[@]}"; do
     echo "::error::No proved checks reported in $fn"
     exit 1
   }
+  if echo "$out" | grep -Eq '(^|[^0-9])[1-9][0-9]* checked([^0-9]|$)'; then
+    echo "::error::Proof regression (non-zero checked) in $fn"
+    exit 1
+  fi
   echo "$out" | grep -Eq '(^|[^0-9])0 checked([^0-9]|$)' || {
     echo "::error::Proof regression in $fn"
     exit 1
