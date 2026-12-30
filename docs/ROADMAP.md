@@ -2,7 +2,7 @@
 
 Fletch focuses on a clear product lane: **lean immediate-mode ergonomics, a pure `caps: []` Blood core, statically proved deterministic hot loops, and a fast native + zero-import Wasm32 runtime.** New engine work is driven by concrete friction from real playable games rather than speculative feature checklists.
 
-## Current Capabilities (`v0.1.0-beta.17`)
+## Current Capabilities (`v0.1.0-beta.18`)
 
 - **Modular pure-core DAG:** 10 `caps: []` packages (`fletch_core`, `fletch_audio`, `fletch_physics2d`, `fletch_2d`, `fletch_ui`, `fletch_3d`, `fletch_vk`, `fletch_metal_core`, `fletch_physics3d`, thin `fletch` umbrella) with zero FFI and zero `std.*` effect leaks.
 - **2D & 3D rendering:** Immediate-mode 2D `Batcher`, KTX2 BC3/BC7/ASTC with `KTXorientation`, analytic AA `Path2D`, instanced `ShaderQuad2D`, multi-texture 2D aux bindings (`sample_aux(0..3)`), `BlendMode.Screen`/`.Subtract`, 2D stencil masking, `sample_screen` / `copy_render_texture_color`, 16 `PostFxKind` passes (`AgxTonemap`, Dual-Kawase bloom, 12–16 tap Golden-Angle Vogel `tilt_shift_dof`, SSAO, mist, SSR, CAS, FXAA), 16-light PBR GGX/clearcoat/SSS/Charlie velvet sheen, CSM/PCSS soft shadows, `Skybox3D`/IBL, retained `GpuMeshId`, instancing, hardware GPU skeletal skinning (`64` bones), glTF 2.0/OBJ, QEM LOD, and single-source WGSL `Shader3D`.
