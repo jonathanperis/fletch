@@ -11,6 +11,7 @@ if (!lastmod) {
   } catch {
     lastmod = '2026-12-30';
   }
+  if (!lastmod) lastmod = '2026-12-30';
 }
 
 export const GET: APIRoute = async () => {

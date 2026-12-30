@@ -8,8 +8,6 @@ Fletch pairs Raylib-style immediate-mode ergonomics with a strictly pure core (`
 - **API Reference:** [jonathanperis.dev/fletch/api/](https://jonathanperis.dev/fletch/api/)
 - **Live Wasm32 Demos:** [jonathanperis.dev/fletch/demos/](https://jonathanperis.dev/fletch/demos/)
 
-> The earlier Bend 2 implementation is preserved at git tag `archive/bend2`.
-
 ## Key Highlights
 
 - **Pure-core architecture (`caps: []`):** All 10 pure packages declare zero capabilities, zero FFI, and zero `std.*` effect leaks. Games test deterministically with `Headless.Software`, `Headless.Audio`, `std.Tape` property shrinking, and binary `"FRPL"` input replays without a window server or GPU.
@@ -137,7 +135,7 @@ blood test --skip-tag display
 blood run hello_frame.main
 ```
 
-Pass explicit paths to `blood lint pkg/ examples/` so the linter skips `.blood/pkgs/`. See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) to run performance suites and Wasm32 verification scripts.
+Pass explicit paths to `blood lint pkg/ examples/` so the linter skips `.blood/pkgs/`. See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) to run performance suites and Wasm32 verification scripts (head-to-head C/C++ reference harnesses are unvendored external builds reproducible from the documented commits and flags).
 
 ## Documentation
 

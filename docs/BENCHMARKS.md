@@ -6,7 +6,7 @@ All benchmarks run with release optimization (`--release`, LLVM `-O3`, ThinLTO f
 
 - **Linux CPU / Head-to-Head Host:** Linux `6.8.0-155-generic x86_64`, AMD EPYC 9355P (4 vCPU, 15 GiB RAM), `Ubuntu clang 18.1.3` (`-O3 -march=x86-64-v3`, AVX2/FMA/F16C, AVX-512 off), `blood 0.0.22 --release`.
 - **macOS GPU Host:** Apple M1 (`arm64`, 8 cores, 16 GB RAM), Darwin `27.3.0`, Metal offscreen (`800×600`, zero-mutex 3-slot staging ring, all 3 slots warmed prior to timing, 20 timed iterations).
-- **Methodology:** Head-to-head runs perform `1` warmup + `5` timed runs and report the **median**. External competitor binaries are pinned at exact commits and built from source on the same machine and ISA.
+- **Methodology:** Head-to-head runs perform `1` warmup + `5` timed runs and report the **median**. External competitor binaries are pinned at exact commits and built from source on the same machine and ISA (the C/C++ reference harnesses are unvendored external builds reproducible from the documented commits and flags).
 
 Pinned competitor baselines used in Section 2:
 - **Box2D `v3.2.0`** (`178495ba35695aefe9c321e569d2277f06db3b90`), `BOX2D_AVX2=ON`, `workerCount=1`, `subStepCount=4`.
