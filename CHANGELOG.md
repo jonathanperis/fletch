@@ -2,6 +2,30 @@
 
 All notable changes to **Fletch** are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases use Semantic Versioning.
 
+## [0.1.0-beta.19] - 2026-12-30
+
+### Added
+- **Multi-pass render-target re-entry on WebGPU & WebGL2 (`fletch_web`):** Added `WebRtDesc` re-entry pass tracking, `resolve_active_rt_for_write()`, and `post_depth_copy_seq` propagation so `DualKawaseBloomChain` (`mip_count > 1`) and nested render-target scopes preserve chronological submission order instead of overwriting a single pass slot.
+- **Web parity & regression tests:** Added end-to-end `bloom_chain` WebGPU/WebGL2 parity checks in `verify_browser.mjs` plus nested-RT 2D+3D, resumed-HDR 3D-first, and resumed-RT `clear_background` custom 2D shader regression tests in `fletch_web_tests.blood`.
+
+### Changed
+- **Synchronized documentation & metrics:** Updated repository and site metrics (`16` packages, `123,156` pure lib LOC, `3,765/3,765` documented symbols, `619` tests, `70` properties, `92` proved kernels, `91` benchmark rows), API reference tier filtering (`essential` vs `low-level`/`internal`), and benchmark provenance (including Apple M1 Super Mango Whimsy cross-backend measurements).
+- **Desktop example & parity checks:** Hardened `fletch_mac.Offscreen`, `terra_bot*`, `showcase`, and parity runners to check `last_frame_failed()` and fail explicitly on offscreen or hull errors.
+
+### Fixed
+- **Web runtime & browser host (`fletch_web`):**
+  - Switched `WebGpuRecorder.active_rt_is_hdr()` to `active_phys_rt_id()` so resumed HDR re-entry passes (`>= 17`) retain HDR range across 3D, skybox, and custom 3D shader draws.
+  - Cleared `post_depth_copy_mask` / `post_depth_copy_seq` before the `next_reentry_pass_slot >= 128` early return in `open_reentry_pass`, cleared `post_depth_copy_mask[csrc_phys]` in `clear_gpu` when no remaining descriptor references `csrc_phys`, routed `clear_gpu_with_shaders` using the post-touch active pass slot, and uploaded tangents in the `shadow_active` branch of `flush_3d_gpu_c3d`.
+  - Deferred early WebGPU `device.lost` fallback in `bridge.mjs` until initialization finishes (`initDone`/`earlyLost`), destroyed `device` if post-`getContext("webgpu")` init throws, disposed `active` before throwing on `preferredBackend === "webgpu"` early loss, chained outer `.catch?.(() => {})` on `device.lost`, isolated `onUncapturedError` (`reportErr`), `glOpts` callbacks (`safeCall`), and `onFallback`, wrapped `replaceChild` with `glBackend.dispose()` cleanup, skipped `onContextRestored` when `tryCreateGl` returns `null`, fixed non-finite `resize()` `dpr` double-scaling in `bridge.mjs` and `webgl2.mjs`, and reset `needPending` in `audio_worklet.js` when `req <= 0`.
+  - Kept `bridge.mjs` under the `145 KB` raw budget (`144,823 B` raw / `33,108 B` gz9).
+- **2D/3D physics & snapshots (`fletch_physics2d`, `fletch_physics3d`):**
+  - Fixed world-anchored `Body3DId.NONE` joint restore and dead-slot/`prev_rot`/`sleep_timer` parity in `physics3d_snapshot.blood`, scale-invariant 3D GJK distance reduction (`gjk_dist_reduce`), cloth substep clamping, heightfield 3×3 seed height sanitization and `f64` AABB distance, terrain/mesh CCD edge cases, and 2D wake/inertia/projection/snapshot guards.
+- **Native backends, UI & audio:**
+  - Lazily compiled D3D11 `ps3d_opaque` on first `bm == 4u` draw and unified UTF-8 truncation in `fletch_win.c`; hardened Metal, Vulkan, and D3D11 depth-binding guards, light strength clamps, and `c_shared/` shims (`9/9` mirrors).
+  - Fixed audio SPSC/streaming loop edge cases and UI modal/popup/layout and EOF input handling.
+- **Docs & tooling (`site/`, `docs/`):**
+  - Fixed compiling `fletch_physics3d` island-job examples (`site/scripts/gen-api-docs.mjs`, `site/src/content/docs/packages.md`), replaced the invalid `/* */` comment in the `fletch_mac` API example with `//`, avoided `existsSync` TOCTOU in `writeIfChanged`, synced `wasm-sizes.json` / `web-host-sizes.json` / `docs/BENCHMARKS.md` §4 / `verification.md`, and standardized `Raylib 6.2`, `PostFxPass.agx`, `docs/COMPARISON.md` (`318 KB` lean floor), `SITE_META.workloadCount` (`91`), and `site/src/pages/index.astro` snippets.
+
 ## [0.1.0-beta.18] - 2026-12-30
 
 ### Added
