@@ -4487,7 +4487,7 @@ priv fn update_sleep_islands(mut w: PhysicsWorld3D, contact_count: u64, dt: f32)
         if p_idx >= b_len || !w.island_awake[p_idx] { continue }
         let vel_fin = w.bodies[i].vel.is_finite() && w.bodies[i].ang_vel.is_finite()
         let moving = !vel_fin || w.bodies[i].vel.length_sq() > lin2 || w.bodies[i].ang_vel.length_sq() > ang2
-        if moving || !w.bodies[i].is_sleeping || !w.bodies[p_idx].alive {
+        if moving || !w.bodies[i].is_sleeping || !w.bodies[p_idx].alive || !body_is_dynamic(w.bodies[p_idx].kind) {
             w.prev_island_woke[p_idx] = true
         }
     }
@@ -5230,7 +5230,6 @@ pub fn PhysicsWorld3D.despawn(mut w: PhysicsWorld3D, id: Body3DId) -> bool {
     }
     if w.live_count > 0u32 { w.live_count = w.live_count - 1u32 }
     if was_support && w.enable_sleep { w.wake_all() }
-    if idx < w.kin_moved.len() { w.kin_moved[idx] = 0u8 }
     w.static_dirty = true
     w.awake_dirty = true
     w.recycle_cache.invalidate()
@@ -5771,7 +5770,12 @@ priv fn pw3d_resolve_ccd_body_hit(
     let imb = if bb_c.kind == .Dynamic { eff_inv_m_along(bb_c.inv_mass, bb_c.lock_lin_axes, n_out) } else { 0.0f32 }
     let dual_clamp = imb > 0.0f32 && eff_t < w.ccd_t_scratch[bj]
     let min_ext_a = std.f32.max(0.01f32, body_shape_min_extent(w.hulls, w.compounds, ba_c.shape))
-    let base_nudge = std.f32.min(0.004f32, min_ext_a * 0.1f32)
+    let min_ext_eff = if dual_clamp {
+        std.f32.min(min_ext_a, std.f32.max(0.01f32, body_shape_min_extent(w.hulls, w.compounds, bb_c.shape)))
+    } else {
+        min_ext_a
+    }
+    let base_nudge = std.f32.min(0.004f32, min_ext_eff * 0.1f32)
     let nudge_a = if dual_clamp { base_nudge * 0.5f32 } else { base_nudge }
     let hit_pa = dv_to_v3(dv_add(dv_from_v3(p0), dv_scale(dv_from_v3(delta_a), eff_t)))
     let np_a_raw = hit_pa.add(n_out.scale(nudge_a))
@@ -5980,19 +5984,16 @@ pub fn PhysicsWorld3D.set_position(mut w: PhysicsWorld3D, id: Body3DId, pos: mat
     if w.is_alive(id) && pos.is_finite() {
         let idx = id.id.to_u64()
         let moved = pos.x != w.bodies[idx].pos.x || pos.y != w.bodies[idx].pos.y || pos.z != w.bodies[idx].pos.z
+        if !moved { return }
         w.bodies[idx].pos = pos
-        if moved {
-            w.recycle_cache.invalidate()
-            w.awake_dirty = true
-            if !body_is_dynamic(w.bodies[idx].kind) {
-                w.static_dirty = true
-                if w.bodies[idx].kind == .Kinematic && idx < w.kin_moved.len() {
-                    w.kin_moved[idx] = 1u8
-                }
-                if w.enable_sleep { w.wake_all() }
-            } else {
-                wake_body_idx(mut w, idx)
+        w.recycle_cache.invalidate()
+        w.awake_dirty = true
+        if !body_is_dynamic(w.bodies[idx].kind) {
+            w.static_dirty = true
+            if w.bodies[idx].kind == .Kinematic && idx < w.kin_moved.len() {
+                w.kin_moved[idx] = w.kin_moved[idx] | 1u8
             }
+            if w.enable_sleep { w.wake_all() }
         } else {
             wake_body_idx(mut w, idx)
         }
@@ -6023,7 +6024,7 @@ pub fn PhysicsWorld3D.set_rotation(mut w: PhysicsWorld3D, id: Body3DId, rot: mat
         if !body_is_dynamic(w.bodies[idx].kind) {
             w.static_dirty = true
             if w.bodies[idx].kind == .Kinematic && idx < w.kin_moved.len() {
-                w.kin_moved[idx] = 1u8
+                w.kin_moved[idx] = w.kin_moved[idx] | 1u8
             }
             if w.enable_sleep { w.wake_all() }
         } else {
@@ -6220,10 +6221,11 @@ pub fn PhysicsWorld3D.apply_torque_impulse(mut w: PhysicsWorld3D, id: Body3DId, 
     if !w.is_alive(id) || !torque_imp.is_finite() { return }
     let idx = id.id.to_u64()
     if body_is_dynamic(w.bodies[idx].kind) {
-        let nw = apply_axis_lock_v3(w.bodies[idx].ang_vel.add(world_inv_inertia_mul(w.bodies[idx].rot, w.bodies[idx].inv_inertia_local, torque_imp)), w.bodies[idx].lock_ang_axes)
+        let masked_ti = apply_axis_lock_v3(torque_imp, w.bodies[idx].lock_ang_axes)
+        let nw = apply_axis_lock_v3(w.bodies[idx].ang_vel.add(world_inv_inertia_mul(w.bodies[idx].rot, w.bodies[idx].inv_inertia_local, masked_ti)), w.bodies[idx].lock_ang_axes)
         if nw.is_finite() {
             w.bodies[idx].ang_vel = nw
-            if torque_imp.length_sq() > 0.0f32 { wake_body_idx(mut w, idx) }
+            if masked_ti.length_sq() > 0.0f32 { wake_body_idx(mut w, idx) }
         }
     }
 }
@@ -6235,8 +6237,9 @@ pub fn PhysicsWorld3D.apply_impulse_at_point(mut w: PhysicsWorld3D, id: Body3DId
     let inv_m = w.bodies[idx].inv_mass
     if body_is_dynamic(w.bodies[idx].kind) && inv_m > 0.0f32 {
         let r = world_pt.sub(w.bodies[idx].pos)
+        let masked_ti = apply_axis_lock_v3(r.cross(impulse), w.bodies[idx].lock_ang_axes)
         let nv = apply_axis_lock_v3(w.bodies[idx].vel.add(impulse.scale(inv_m)), w.bodies[idx].lock_lin_axes)
-        let nw = apply_axis_lock_v3(w.bodies[idx].ang_vel.add(world_inv_inertia_mul(w.bodies[idx].rot, w.bodies[idx].inv_inertia_local, r.cross(impulse))), w.bodies[idx].lock_ang_axes)
+        let nw = apply_axis_lock_v3(w.bodies[idx].ang_vel.add(world_inv_inertia_mul(w.bodies[idx].rot, w.bodies[idx].inv_inertia_local, masked_ti)), w.bodies[idx].lock_ang_axes)
         if nv.is_finite() && nw.is_finite() {
             w.bodies[idx].vel = nv
             w.bodies[idx].ang_vel = nw
@@ -8886,7 +8889,7 @@ priv fn step_impl(
             sensor_count: 0u32,
         }
     }
-    w.recycle_cache.invalidate()
+    if !use_sap { w.recycle_cache.invalidate() }
     if w.joint_partner_dirty { rebuild_joint_partners(mut w) }
     snapshot_bullet_prev_poses(mut w)
     let active = if w.use_tgs_solver {
@@ -9295,18 +9298,45 @@ priv fn sphere_cast_prim_ca_f64(
     let .Some(desc) = shape3d_to_desc(sh) else { return .None }
     let verts = shape3d_hull_verts(sh, hulls, empty_v)
     let sph_d: ConvexShapeDesc3D = .Sphere { radius: r.to_f32() }
+    let step_floor = std.f64.max(1e-6, best * 1e-6)
     let t = 0.0
+    let prev_t = 0.0
     for _it in 0..32u64 {
         let p_cur = dv_to_v3(dv_add(o, dv_scale(d, t)))
         let .Some((sep, dist, pt_a, pt_b, n_ab)) = gjk_distance_desc(sph_d, p_cur, math.Quat.IDENTITY, empty_v, desc, pos, rot, verts) else { return .None }
         if !sep || dist <= 1e-4f32 {
-            return .Some((t, dv_neg(dv_from_v3(n_ab)), dv_from_v3(pt_b)))
+            let hit_t = t
+            let hit_n = dv_neg(dv_from_v3(n_ab))
+            let hit_p = dv_from_v3(pt_b)
+            if !sep && t > prev_t {
+                let lo = prev_t
+                let hi = t
+                for _bi in 0..8u64 {
+                    let mid = 0.5 * (lo + hi)
+                    let pm = dv_to_v3(dv_add(o, dv_scale(d, mid)))
+                    match gjk_distance_desc(sph_d, pm, math.Quat.IDENTITY, empty_v, desc, pos, rot, verts) {
+                        .Some((m_sep, m_dist, _ma, m_pb, m_nab)) => {
+                            if !m_sep || m_dist <= 1e-4f32 {
+                                hi = mid
+                                hit_t = mid
+                                hit_n = dv_neg(dv_from_v3(m_nab))
+                                hit_p = dv_from_v3(m_pb)
+                            } else {
+                                lo = mid
+                            }
+                        }
+                        .None => { break }
+                    }
+                }
+            }
+            return .Some((hit_t, hit_n, hit_p))
         }
         let n_b_to_a = dv_neg(dv_from_v3(n_ab))
         let approach = -dv_dot(d, n_b_to_a)
         if approach <= 1e-6 { return .None }
         let dt = dist.to_f64() / approach
-        t = t + std.num.max(dt, 1e-4)
+        prev_t = t
+        t = t + std.num.max(dt, step_floor)
         if t > best { return .None }
     }
     let _ = o
