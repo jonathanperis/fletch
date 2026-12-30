@@ -88,11 +88,11 @@ Always account for **total transfer** (`.wasm` plus shared modular JS host modul
 
 | Artifact | Raw Bytes | Gzip (`-9`, Node `zlib`) | Imports | Notes |
 |---|---:|---:|---:|---|
-| `nebula_drift_web.wasm` | `316,224 B` | `123,502 B` | **0** | Playable 3D canyon flyer (CI harness) |
-| `terra_bot_web.wasm` | `848,546 B` | `333,236 B` | **0** | Playable 3D alpine sandbox (flagship) |
-| `collision_arena_web.wasm` | `1,015,839 B` | `401,718 B` | **0** | 4-scenario 3D physics & CCD showcase (flagship) |
-| `lantern_hollow_web.wasm` | `1,333,191 B` | `477,593 B` | **0** | 2D craft showcase: ShaderQuad2D, stencil, sample_screen, sample_aux (flagship) |
-| `fletch_web.wasm` | `1,666,408 B` | `579,121 B` | **0** | PBR diorama + GPU skeletal skinning harness (CI harness) |
+| `nebula_drift_web.wasm` | `316,318 B` | `123,524 B` | **0** | Playable 3D canyon flyer (CI harness) |
+| `terra_bot_web.wasm` | `848,640 B` | `333,267 B` | **0** | Playable 3D alpine sandbox (flagship) |
+| `collision_arena_web.wasm` | `1,015,933 B` | `401,744 B` | **0** | 4-scenario 3D physics & CCD showcase (flagship) |
+| `lantern_hollow_web.wasm` | `1,333,285 B` | `477,600 B` | **0** | 2D craft showcase: ShaderQuad2D, stencil, sample_screen, sample_aux (flagship) |
+| `fletch_web.wasm` | `1,666,502 B` | `579,143 B` | **0** | PBR diorama + GPU skeletal skinning harness (CI harness) |
 | `bridge.mjs` *(initial WebGPU host)* | `143,825 B` | `32,853 B` | — | Core WebGPU + input + audio host |
 | `wgsl.mjs` *(initial WebGPU shaders)* | `78,259 B` | `17,055 B` | — | WGSL shader modules |
 | `audio_worklet.js` *(initial audio)* | `3,695 B` | `1,058 B` | — | `1024`-frame low-water AudioWorklet ring |

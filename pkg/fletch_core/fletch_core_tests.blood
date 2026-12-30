@@ -1088,4 +1088,62 @@ test "fletch_core: Headless.Replay.set_gamepad_deadzone persists across advance_
     }
 }
 
+test "fletch_core: replay EOF clears held buttons, gesture swap emits tap, and math helpers stay finite" {
+    let rec = InputRecorder.new(7u64)
+    let f0 = ReplayFrame.zero(0.016f32)
+    f0.key_bits[0u64] = 1u32 << Key.A.to_index().to_u32()
+    f0.mouse_buttons = 1u8
+    f0.flags = REPLAY_FLAG_GP_CONNECTED
+    f0.gp_buttons = 1u16
+    rec.record_frame(f0)
+    let rep = rec.finish()
+    provide { fletch_core.Headless.Replay(rep) } {
+        assert ReplayControl.advance_frame()
+        assert is_key_down(Key.A)
+        assert is_mouse_button_down(MouseButton.Left)
+        assert is_gamepad_button_down(0u32, GamepadButton.FaceDown)
+        assert !ReplayControl.advance_frame()
+        assert !is_key_down(Key.A)
+        assert !is_mouse_button_down(MouseButton.Left)
+        assert !is_gamepad_button_down(0u32, GamepadButton.FaceDown)
+    }
+
+    let gd = GestureDetector.new()
+    let t1: [TouchPoint; 10] = [TouchPoint.NONE; 10]
+    t1[0] = TouchPoint { id: 1, pos: math.Vec2.new(100.0f32, 100.0f32), active: true }
+    let t2: [TouchPoint; 10] = [TouchPoint.NONE; 10]
+    t2[0] = TouchPoint { id: 2, pos: math.Vec2.new(200.0f32, 200.0f32), active: true }
+    let _ = gd.update(t1, 0.016f32)
+    assert gd.update(t2, 0.016f32).current == .Tap
+
+    // Extreme coordinate differences stay finite across gestures, camera, mouse delta, and splines.
+    let big_a: [TouchPoint; 10] = [TouchPoint.NONE; 10]
+    big_a[0] = TouchPoint { id: 3, pos: math.Vec2.new(-3.0e38f32, 0.0f32), active: true }
+    let big_b: [TouchPoint; 10] = [TouchPoint.NONE; 10]
+    big_b[0] = TouchPoint { id: 3, pos: math.Vec2.new(3.0e38f32, 0.0f32), active: true }
+    let gd2 = GestureDetector.new()
+    let _ = gd2.update(big_a, 0.016f32)
+    let gs = gd2.update(big_b, 0.016f32)
+    assert gs.drag_delta.x.is_finite() && gs.drag_delta.y.is_finite()
+
+    let cam = Camera2D { offset: math.Vec2.ZERO, target: math.Vec2.new(-3.0e38f32, 0.0f32), rotation: 0.0f32, zoom: 2.0f32 }
+    let sc = cam.world_to_screen(math.Vec2.new(3.0e38f32, 0.0f32))
+    assert sc.x.is_finite() && sc.y.is_finite()
+
+    let inp = InputState.new()
+    inp.mouse_prev = math.Vec2.new(-3.0e38f32, 0.0f32)
+    inp.mouse_pos = math.Vec2.new(3.0e38f32, 0.0f32)
+    let md = inp.mouse_delta()
+    assert md.x.is_finite() && md.y.is_finite()
+
+    let nan_v2 = math.Vec2.new(0.0f32 / 0.0f32, 1.0f32)
+    let b2 = bezier_cubic_2d(math.Vec2.ZERO, nan_v2, math.Vec2.ZERO, math.Vec2.ONE, 0.5f32)
+    let c2 = catmull_rom_2d(math.Vec2.ZERO, math.Vec2.ONE, nan_v2, math.Vec2.ZERO, 0.5f32)
+    assert b2.x.is_finite() && b2.y.is_finite() && c2.x.is_finite() && c2.y.is_finite()
+    let nan_v3 = math.Vec3.new(0.0f32 / 0.0f32, 1.0f32, 0.0f32)
+    let b3 = bezier_cubic_3d(math.Vec3.ZERO, nan_v3, math.Vec3.ZERO, math.Vec3.ONE, 0.5f32)
+    let c3 = catmull_rom_3d(math.Vec3.ZERO, math.Vec3.ONE, nan_v3, math.Vec3.ZERO, 0.5f32)
+    assert b3.x.is_finite() && b3.y.is_finite() && b3.z.is_finite() && c3.x.is_finite() && c3.y.is_finite() && c3.z.is_finite()
+}
+
 

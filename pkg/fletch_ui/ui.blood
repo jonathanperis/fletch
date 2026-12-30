@@ -223,6 +223,8 @@ pub struct UiContext {
     stick_right_held: bool
     clip_stack: Vec<fletch_core.Rect>
     clip_depth: u64
+    prev_modal_top_key: u64 = 0u64
+    modal_top_key: u64 = 0u64
     prev_scroll_hot_id: u32 = 0u32
     cur_scroll_hot_id: u32 = 0u32
 }
@@ -476,6 +478,8 @@ priv fn apply_raw_input(mut ui: UiContext, inp: UiRawInput, chars: [u32], char_n
     ui.prev_modal_max_depth = ui.modal_max_depth
     ui.prev_modal_active = ui.prev_modal_max_depth > 0u32
     ui.prev_modal_rect = ui.top_modal_rect
+    ui.prev_modal_top_key = ui.modal_top_key
+    ui.modal_top_key = 0u64
     ui.top_modal_rect = fletch_core.Rect { x: 0, y: 0, w: 0, h: 0 }
     ui.modal_max_depth = 0u32
     ui.modal_depth = 0u32
@@ -748,6 +752,15 @@ pub fn ui_draw_focus_ring(ui: view UiContext, id: u32, bounds: fletch_core.Rect)
     }
 }
 
+@overflow(wrap)
+priv fn hash_modal_title(title: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for ti in 0..title.len() {
+        h = (h ^ title.byte(ti).to_u64()) * 1099511628211u64
+    }
+    h
+}
+
 /// Begins a modal dialog that traps keyboard/gamepad focus and blocks interaction with background widgets.
 pub fn ui_begin_modal(mut ui: UiContext, bounds: fletch_core.Rect, title: str, viewport: fletch_core.Rect) needs { fletch_2d.Draw } {
     if viewport.w > 0 && viewport.h > 0 {
@@ -763,13 +776,15 @@ pub fn ui_begin_modal(mut ui: UiContext, bounds: fletch_core.Rect, title: str, v
     if ui.modal_depth > ui.modal_max_depth {
         ui.modal_max_depth = ui.modal_depth
     }
+    let mkey = hash_modal_title(title)
     if ui.modal_depth >= ui.modal_max_depth {
         ui.top_modal_rect = bounds
+        ui.modal_top_key = mkey
     }
     ui.modal_active = true
     ui.in_modal = true
     ui.modal_rect = bounds
-    if ui.modal_depth > ui.prev_modal_max_depth {
+    if ui.modal_depth > ui.prev_modal_max_depth || (ui.modal_depth == ui.prev_modal_max_depth && ui.prev_modal_max_depth > 0u32 && mkey != ui.prev_modal_top_key) {
         ui.active_id = 0u32
         ui.active_sub = 0u8
         ui.focus_id = 0u32
@@ -1350,7 +1365,7 @@ priv fn textbox_ex_core(
         }
     }
     if state.dragging {
-        if ui.mouse_down && is_valid_id && ui.active_id == id && !ui_is_blocked_by_modal(ui) {
+        if ui.mouse_down && is_valid_id && ui.active_id == id && !ui_is_blocked_by_modal(ui) && !ui_is_blocked_by_popup(ui) {
             let rel_x = ui.mouse.x - (bounds.x + pad).to_f32() + state.scroll_x
             let pos = tb_byte_at_x(ui, text, rel_x)
             state.set_caret(pos, true)
@@ -1515,7 +1530,7 @@ priv fn textbox_ex_core(
     ui_draw_border(bounds, s.border_width, if focused { s.accent } else if hovered { s.control_hover } else { s.border })
     ui_draw_focus_ring(ui, id, bounds)
     let clip_r = fletch_core.Rect { x: bounds.x + pad, y: bounds.y + 1, w: inner_w, h: std.num.max(0, bounds.h - 2) }
-    let eff_clip = if ui.clip_depth > 0u64 { rect_intersect_i64(ui.clip_stack[ui.clip_depth - 1u64], clip_r) } else { clip_r }
+    let eff_clip = if ui.clip_depth > 0u64 && ui.clip_depth <= ui.clip_stack.len() { rect_intersect_i64(ui.clip_stack[ui.clip_depth - 1u64], clip_r) } else { clip_r }
     fletch_2d.begin_scissor_mode(eff_clip.x, eff_clip.y, eff_clip.w, eff_clip.h)
     let base_x = bounds.x + pad - state.scroll_x.to_i32()
     let ty = clamp_i64_to_i32(bounds.y.to_i64() + (bounds.h.to_i64() - fh.to_i64()) / 2i64)
@@ -1546,7 +1561,7 @@ priv fn textbox_ex_core(
         let ch = std.num.max(1, bounds.h - std.num.min(6, (bounds.h / 4) * 2))
         fletch_2d.draw_rectangle(cx, cy, 2, ch, s.accent)
     }
-    if ui.clip_depth > 0u64 {
+    if ui.clip_depth > 0u64 && ui.clip_depth <= ui.clip_stack.len() {
         let parent = ui.clip_stack[ui.clip_depth - 1u64]
         fletch_2d.begin_scissor_mode(parent.x, parent.y, parent.w, parent.h)
     } else {
@@ -1675,7 +1690,7 @@ pub fn ui_textbox(
     let ty = clamp_i64_to_i32(bounds.y.to_i64() + (bounds.h.to_i64() - fh.to_i64()) / 2i64)
     if show_ime {
         let clip_r = fletch_core.Rect { x: bounds.x + pad, y: bounds.y + 1, w: inner_w, h: std.num.max(0, bounds.h - 2) }
-        let eff_clip = if ui.clip_depth > 0u64 { rect_intersect_i64(ui.clip_stack[ui.clip_depth - 1u64], clip_r) } else { clip_r }
+        let eff_clip = if ui.clip_depth > 0u64 && ui.clip_depth <= ui.clip_stack.len() { rect_intersect_i64(ui.clip_stack[ui.clip_depth - 1u64], clip_r) } else { clip_r }
         fletch_2d.begin_scissor_mode(eff_clip.x, eff_clip.y, eff_clip.w, eff_clip.h)
         let shown_w = ui.measure_text(shown)
         let ime_w = ui.measure_text(ui.ime.preedit)
@@ -1695,7 +1710,7 @@ pub fn ui_textbox(
             let ch = std.num.max(1, bounds.h - std.num.min(6, (bounds.h / 4) * 2))
             fletch_2d.draw_rectangle(ix + ime_cur_w, cy, 2, ch, s.accent)
         }
-        if ui.clip_depth > 0u64 {
+        if ui.clip_depth > 0u64 && ui.clip_depth <= ui.clip_stack.len() {
             let parent = ui.clip_stack[ui.clip_depth - 1u64]
             fletch_2d.begin_scissor_mode(parent.x, parent.y, parent.w, parent.h)
         } else {
@@ -1755,7 +1770,7 @@ pub fn ui_begin_scroll(
         ui_draw_border(fletch_core.Rect { x: bounds.x, y: bounds.y, w: bw, h: bh_i }, s.border_width, s.border)
     }
     let clean_r = fletch_core.Rect { x: bounds.x, y: bounds.y, w: bw, h: bh_i }
-    let clip_r = if ui.clip_depth > 0u64 {
+    let clip_r = if ui.clip_depth > 0u64 && ui.clip_depth <= ui.clip_stack.len() {
         rect_intersect_i64(ui.clip_stack[ui.clip_depth - 1u64], clean_r)
     } else {
         clean_r

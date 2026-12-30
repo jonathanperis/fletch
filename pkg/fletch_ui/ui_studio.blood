@@ -266,7 +266,7 @@ pub fn ui_dropdown_ex(
             ui.popup_scroll_y = 0.0f32
             ui.popup_scroll_owner = id
         }
-        if ui.popup_nav_owner != id || ui.popup_nav_idx < 0 || ui.popup_nav_idx >= count {
+        if ui.popup_nav_owner != id || !ui.prev_popup_active || ui.prev_popup_id != id || ui.popup_nav_idx < 0 || ui.popup_nav_idx >= count {
             ui.popup_nav_owner = id
             ui.popup_nav_idx = selected
         }
@@ -429,13 +429,18 @@ pub fn ui_tabs(
     let s = ui.style
     let tab_w = std.num.max(1, bounds.w / count)
     let fh = ui.line_height()
+    let bounds_end = bounds.x.to_i64() + bounds.w.to_i64()
     for i in 0..labels.len() {
-        let tx = clamp_i64_to_i32(bounds.x.to_i64() + i.to_i64() * tab_w.to_i64())
+        let tx64 = bounds.x.to_i64() + i.to_i64() * tab_w.to_i64()
+        if tx64 >= bounds_end { break }
+        let tx = clamp_i64_to_i32(tx64)
+        let rem = bounds_end - tx64
         let tw = if i + 1u64 == labels.len() {
-            std.num.max(1, clamp_i64_to_i32(bounds.x.to_i64() + bounds.w.to_i64() - tx.to_i64()))
+            clamp_i64_to_i32(rem)
         } else {
-            tab_w
+            clamp_i64_to_i32(std.num.min(tab_w.to_i64(), rem))
         }
+        if tw <= 0 { break }
         let tr = fletch_core.Rect { x: tx, y: bounds.y, w: tw, h: bounds.h }
         let is_active = i.to_i32() == active_tab
         let hovered = ui_point_in_ctx(ui, tr, ui.mouse)
@@ -741,7 +746,7 @@ pub fn ui_draw_pending_popup(mut ui: UiContext, viewport: fletch_core.Rect) need
         let thumb_y = r.y + 1 + std.f32.round(travel.to_f32() * (sy / max_scroll)).to_i32()
         fletch_2d.draw_rectangle(r.x + r.w - bar_w - 1, thumb_y, bar_w, thumb_h, s.accent)
     }
-    if ui.clip_depth > 0u64 {
+    if ui.clip_depth > 0u64 && ui.clip_depth <= ui.clip_stack.len() {
         let parent = ui.clip_stack[ui.clip_depth - 1u64]
         fletch_2d.begin_scissor_mode(parent.x, parent.y, parent.w, parent.h)
     } else {
@@ -827,12 +832,11 @@ priv fn cp_hex_replace_bytes(mut s: UiColorPickerState, lo_raw: u8, hi_raw: u8, 
     for i in 0..lo {
         if k < 9u64 { out[k] = s.hex_buf[i]; k = k + 1u64 }
     }
-    let suffix_has_hash = hi < n && s.hex_buf[hi] == '#'
     let inserted = 0u64
     for i in 0..ins.len() {
         let b = ins[i]
         if k >= 9u64 { break }
-        if cp_is_hex_digit(b) || (b == '#' && k == 0u64 && !suffix_has_hash) {
+        if cp_is_hex_digit(b) || (b == '#' && k == 0u64) {
             out[k] = b
             k = k + 1u64
             inserted = inserted + 1u64
@@ -896,10 +900,12 @@ priv fn color_picker_core(
     let s = ui.style
     let pad = ui_pad(s)
     let fh = ui.line_height()
-    let bar_w = std.num.clamp(bounds.w / 8, 10, 18)
+    let avail_w = std.num.max(3, bounds.w - pad * 4)
+    let bar_w = std.num.clamp(bounds.w / 8, 1, 18)
+    if bar_w * 2 >= avail_w { bar_w = std.num.max(1, avail_w / 4) }
     let footer_h = std.num.max(16, fh + 6)
-    let sv_w = std.num.max(16, bounds.w - bar_w * 2 - pad * 4)
-    let sv_h = std.num.max(16, bounds.h - footer_h - pad * 3)
+    let sv_w = std.num.max(1, avail_w - bar_w * 2)
+    let sv_h = std.num.max(1, bounds.h - footer_h - pad * 3)
     let sv_r = fletch_core.Rect { x: bounds.x + pad, y: bounds.y + pad, w: sv_w, h: sv_h }
     let hue_r = fletch_core.Rect { x: sv_r.x + sv_r.w + pad, y: sv_r.y, w: bar_w, h: sv_h }
     let alpha_r = fletch_core.Rect { x: hue_r.x + hue_r.w + pad, y: sv_r.y, w: bar_w, h: sv_h }
@@ -913,7 +919,9 @@ priv fn color_picker_core(
     let did_cut = false
     let cut_slice = ""
     let fy = sv_r.y + sv_r.h + pad
-    let hex_r = fletch_core.Rect { x: sv_r.x + 24, y: fy, w: std.num.max(32, bounds.x + bounds.w - pad - (sv_r.x + 24)), h: footer_h }
+    let sw_gap = std.num.min(24, std.num.max(0, bounds.w - pad * 2 - 8))
+    let hex_x = sv_r.x + sw_gap
+    let hex_r = fletch_core.Rect { x: hex_x, y: fy, w: std.num.max(0, bounds.x + bounds.w - pad - hex_x), h: footer_h }
     let blocked = ui_is_blocked_by_modal(ui)
     if blocked {
         state.hex_dragging = false
@@ -984,15 +992,16 @@ priv fn color_picker_core(
             state.hex_dragging = true
         }
     }
+    let drag_blocked = blocked || ui_is_blocked_by_popup(ui)
     if state.hex_dragging {
-        if id != 0u32 && ui.mouse_down && ui.active_id == id && ui.active_sub == 4u8 && !blocked {
+        if id != 0u32 && ui.mouse_down && ui.active_id == id && ui.active_sub == 4u8 && !drag_blocked {
             let pos = cp_hex_idx_at_x(ui, state, ui.mouse.x - (hex_r.x + 4).to_f32())
             cp_hex_set_caret(mut state, pos, true)
         } else {
             state.hex_dragging = false
         }
     }
-    if id != 0u32 && ui.active_id == id && (ui.mouse_down || ui.mouse_pressed) && !blocked {
+    if id != 0u32 && ui.active_id == id && (ui.mouse_down || ui.mouse_pressed) && !drag_blocked {
         if ui.active_sub == 1u8 {
             state.sat = std.f32.clamp((ui.mouse.x - sv_r.x.to_f32()) / sv_r.w.to_f32(), 0.0f32, 1.0f32)
             state.val = std.f32.clamp(1.0f32 - (ui.mouse.y - sv_r.y.to_f32()) / sv_r.h.to_f32(), 0.0f32, 1.0f32)
@@ -1129,6 +1138,11 @@ priv fn color_picker_core(
         }
     }
 
+    // Re-sanitize HSVA state before rendering in case callers mutated state externally.
+    state.hue = if state.hue.is_finite() { std.f32.clamp(state.hue, 0.0f32, 360.0f32) } else { 0.0f32 }
+    state.sat = if state.sat.is_finite() { std.f32.clamp(state.sat, 0.0f32, 1.0f32) } else { 0.0f32 }
+    state.val = if state.val.is_finite() { std.f32.clamp(state.val, 0.0f32, 1.0f32) } else { 0.0f32 }
+    state.alpha = if state.alpha.is_finite() { std.f32.clamp(state.alpha, 0.0f32, 1.0f32) } else { 1.0f32 }
     // Smooth interpolated 2-pass SV square (horizontal pure-hue gradient + vertical transparent-to-black gradient).
     let pure_hue = fletch_core.color_from_hsv(state.hue, 1.0f32, 1.0f32)
     fletch_2d.draw_rectangle_gradient_h(sv_r.x, sv_r.y, sv_r.w, sv_r.h, fletch_core.WHITE, pure_hue)
@@ -1175,15 +1189,18 @@ priv fn color_picker_core(
     fletch_2d.draw_rectangle(alpha_r.x - 1, ay - 1, alpha_r.w + 2, 3, fletch_core.WHITE)
     ui_draw_border(alpha_r, 1, s.border)
 
-    fletch_2d.draw_rectangle(sv_r.x, fy, 20, footer_h, color)
-    ui_draw_border(fletch_core.Rect { x: sv_r.x, y: fy, w: 20, h: footer_h }, 1, s.border)
+    let swatch_w = std.num.min(20, std.num.max(0, hex_x - sv_r.x - 4))
+    if swatch_w > 0 {
+        fletch_2d.draw_rectangle(sv_r.x, fy, swatch_w, footer_h, color)
+        ui_draw_border(fletch_core.Rect { x: sv_r.x, y: fy, w: swatch_w, h: footer_h }, 1, s.border)
+    }
     fletch_2d.draw_rectangle(hex_r.x, hex_r.y, hex_r.w, hex_r.h, if state.hex_editing { s.control_active } else { s.control_bg })
     ui_draw_border(hex_r, 1, if state.hex_editing { s.accent } else { s.border })
     ui_draw_focus_ring(ui, id, bounds)
     let shown_hex = if state.hex_editing { cp_hex_string(state) } else { format_rgba_hex(color) }
     let rng = cp_hex_sel_range(state)
     let hex_clip = fletch_core.Rect { x: hex_r.x + 2, y: hex_r.y + 1, w: std.num.max(0, hex_r.w - 4), h: std.num.max(0, hex_r.h - 2) }
-    let eff_clip = if ui.clip_depth > 0u64 { rect_intersect_i64(ui.clip_stack[ui.clip_depth - 1u64], hex_clip) } else { hex_clip }
+    let eff_clip = if ui.clip_depth > 0u64 && ui.clip_depth <= ui.clip_stack.len() { rect_intersect_i64(ui.clip_stack[ui.clip_depth - 1u64], hex_clip) } else { hex_clip }
     fletch_2d.begin_scissor_mode(eff_clip.x, eff_clip.y, eff_clip.w, eff_clip.h)
     let tx0 = hex_r.x + 4
     let ty0 = fy + (footer_h - fh) / 2
@@ -1197,7 +1214,7 @@ priv fn color_picker_core(
         let cx = tx0 + ui.measure_text(shown_hex[0u64..std.num.min(state.hex_cursor.to_u64(), shown_hex.len())])
         fletch_2d.draw_rectangle(cx, hex_r.y + 2, 2, std.num.max(1, hex_r.h - 4), s.accent)
     }
-    if ui.clip_depth > 0u64 {
+    if ui.clip_depth > 0u64 && ui.clip_depth <= ui.clip_stack.len() {
         let parent = ui.clip_stack[ui.clip_depth - 1u64]
         fletch_2d.begin_scissor_mode(parent.x, parent.y, parent.w, parent.h)
     } else {
@@ -1358,7 +1375,7 @@ priv fn multiline_edit_core(
         }
     }
     if state.dragging {
-        if ui.mouse_down && id != 0u32 && ui.active_id == id && !ui_is_blocked_by_modal(ui) {
+        if ui.mouse_down && id != 0u32 && ui.active_id == id && !ui_is_blocked_by_modal(ui) && !ui_is_blocked_by_popup(ui) {
             let ly0 = (bounds.y + pad).to_f32() - state.scroll_y
             let raw_row = if std.f32.is_finite(ui.mouse.y) && std.f32.is_finite(ly0) { std.f32.clamp((ui.mouse.y - ly0) / row_h.to_f32(), 0.0f32, (vlines.len() - 1u64).to_f32()) } else { 0.0f32 }
             let row_i = std.num.clamp(raw_row.to_i64(), 0i64, (vlines.len() - 1u64).to_i64()).to_u64()
@@ -1599,7 +1616,7 @@ priv fn multiline_edit_core(
         else if cx_abs - state.scroll_x < 0.0f32 { state.scroll_x = cx_abs }
         state.scroll_x = if state.scroll_x.is_finite() { std.f32.clamp(state.scroll_x, 0.0f32, max_sx) } else { 0.0f32 }
     }
-    let content_h = (vlines.len().to_i32() * row_h + pad * 2).to_f32()
+    let content_h = clamp_i64_to_i32(vlines.len().to_i64() * row_h.to_i64() + pad.to_i64() * 2i64).to_f32()
     let max_sy = std.f32.max(0.0f32, content_h - bounds.h.to_f32())
     let wheeled = hovered && ui.wheel_y != 0.0f32
     if wheeled {
@@ -1617,7 +1634,7 @@ priv fn multiline_edit_core(
     }
     state.scroll_y = if state.scroll_y.is_finite() { std.f32.clamp(state.scroll_y, 0.0f32, max_sy) } else { 0.0f32 }
     fletch_2d.draw_rectangle(bounds.x, bounds.y, bounds.w, bounds.h, if focused { s.control_active } else { s.control_bg })
-    let eff_clip = if ui.clip_depth > 0u64 { rect_intersect_i64(ui.clip_stack[ui.clip_depth - 1u64], bounds) } else { bounds }
+    let eff_clip = if ui.clip_depth > 0u64 && ui.clip_depth <= ui.clip_stack.len() { rect_intersect_i64(ui.clip_stack[ui.clip_depth - 1u64], bounds) } else { bounds }
     fletch_2d.begin_scissor_mode(eff_clip.x, eff_clip.y, eff_clip.w, eff_clip.h)
     let rng = state.selection_range(text.len())
     let sx_off = if state.word_wrap { 0 } else { state.scroll_x.to_i32() }
@@ -1714,6 +1731,7 @@ pub fn ui_multiline_textbox_clipboard(
 }
 
 /// Computes the visible row range `[first_row, end_row)` for a virtualized list/outline.
+/// Note: `content_h` is returned as `f32`, which has exact 1-pixel precision up to ~16.7M px.
 pub fn ui_virtual_list_range(total_rows: u64, viewport_h: i32, row_h: i32, scroll_y: f32) -> UiVirtualRange {
     if total_rows == 0u64 || viewport_h <= 0 || row_h <= 0 {
         return UiVirtualRange { first_row: 0u64, end_row: 0u64, content_h: 0.0f32 }
@@ -1882,27 +1900,27 @@ pub fn ui_outline_row(
     let s = ui.style
     let fh = ui.line_height()
     let pad = ui_pad(s)
-    let indent = std.num.max(0, depth) * 12
+    let indent = clamp_i64_to_i32(std.num.max(0i64, depth.to_i64()) * 12i64)
+    let gx = clamp_i64_to_i32(bounds.x.to_i64() + pad.to_i64() + indent.to_i64())
+    let chev_r = fletch_core.Rect { x: gx, y: bounds.y, w: 14, h: bounds.h }
     let hovered = ui_point_in_ctx(ui, bounds, ui.mouse)
     if id != 0u32 {
         ui_register_focusable(mut ui, id, bounds)
         if hovered && ui.mouse_pressed && ui.active_id == 0u32 {
             ui.active_id = id
-            ui.active_sub = if row.has_children && ui_point_in_ctx(ui, fletch_core.Rect { x: bounds.x + pad + indent, y: bounds.y, w: 14, h: bounds.h }, ui.mouse) { 1u8 } else { 0u8 }
+            ui.active_sub = if row.has_children && ui_point_in_ctx(ui, chev_r, ui.mouse) { 1u8 } else { 0u8 }
         }
     }
     if row.selected || hovered {
         fletch_2d.draw_rectangle(bounds.x, bounds.y, bounds.w, bounds.h, if row.selected { s.selection_bg } else { s.control_hover })
     }
     ui_draw_focus_ring(ui, id, bounds)
-    let gx = bounds.x + pad + indent
-    let chev_r = fletch_core.Rect { x: gx, y: bounds.y, w: 14, h: bounds.h }
     let chev_clicked = false
     let pressed_here = id != 0u32 && ui.active_id == id
     let nav_here = id != 0u32 && ui.gamepad_mode && ui.nav_focus_id == id && !ui_is_blocked_by_modal(ui) && !ui_is_blocked_by_popup(ui)
     if row.has_children {
         let chev = if row.expanded { "v" } else { ">" }
-        ui.draw_text_at(chev, gx + 2, bounds.y + (bounds.h - fh) / 2, s.accent)
+        ui.draw_text_at(chev, clamp_i64_to_i32(gx.to_i64() + 2i64), bounds.y + (bounds.h - fh) / 2, s.accent)
         let nav_collapse = nav_here && ui.nav_left && row.expanded
         let nav_expand = nav_here && ui.nav_right && !row.expanded
         if (pressed_here && ui.active_sub == 1u8 && ui_point_in_ctx(ui, chev_r, ui.mouse) && ui.mouse_released) || nav_collapse || nav_expand {
@@ -1912,7 +1930,7 @@ pub fn ui_outline_row(
             chev_clicked = true
         }
     }
-    ui.draw_text_at(label, gx + 16, bounds.y + (bounds.h - fh) / 2, s.text)
+    ui.draw_text_at(label, clamp_i64_to_i32(gx.to_i64() + 16i64), bounds.y + (bounds.h - fh) / 2, s.text)
     let nav_sel = nav_here && ui.nav_confirm
     if nav_sel { ui.nav_confirm = false }
     (!chev_clicked && pressed_here && ui.active_sub == 0u8 && hovered && ui.mouse_released) || nav_sel
