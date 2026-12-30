@@ -440,7 +440,33 @@ for (const b of [mv3, mi3, md3, mu3, mv2, mi2, md2, mtd, mtp, mhdr, msd3, md3x, 
   for (const b of [ev3, ei3, ed3, eu3, ev2, ei2, ed2, etd, etp, ehdr, esd3, ed3x, einst, ed2x, ertd, epfx, eenv, esky, eehdr, epal, eidx, ecnt]) e.blood_free(b.p, b.n);
 }
 
-console.log(`ok: ${wasmPath} (${bytes.length} bytes, 0 imports, fnv1a=${sum1}, peak=${peak.toFixed(3)}, gpu=${v3Count}v3/${i3Count}i3/${c3Count}c3/${v2Count}v2/${c2Count}c2, m15=${sd3C}sh/${d3xC}d3/${instC}inst/${d2xC}d2/${rtC}rt/${pfxC}pfx, gpumesh=ok, hdr_diorama=ok, m57_diorama=ok, m85=ok, showcase=ok, skin=ok, ext3d_palette=ok, helpers=ok)`);
+{
+  const bv3 = must(2048 * 36), bi3 = must(4096 * 4), bd3 = must(32 * 16), bu3 = must(32 * 400);
+  const bv2 = must(2048 * 20), bi2 = must(4096 * 4), bd2 = must(32 * 16), btd = must(8 * 16), btp = must(4096), bhdr = must(64);
+  const bsd3 = must(16 * 32), bd3x = must(16 * 32), binst = must(16 * 80), bd2x = must(32 * 32);
+  const brtd = must(16 * 32), bpfx = must(16 * 64), benv = must(144), bsky = must(192), behdr = must(64);
+  const okBloom = e.fletch_web_bloom_chain_frame(
+    320, 240,
+    bv3.p, 2048, bi3.p, 4096, bd3.p, 32, bu3.p, 32,
+    bv2.p, 2048, bi2.p, 4096, bd2.p, 32, btd.p, 8, btp.p, 4096, bhdr.p,
+    bsd3.p, 16, bd3x.p, 16, binst.p, 16, bd2x.p, 32, brtd.p, 16, bpfx.p, 16,
+    benv.p, bsky.p, behdr.p,
+  ) >>> 0;
+  assert.equal(okBloom, 1, "fletch_web_bloom_chain_frame failed");
+  const beh = new Uint32Array(e.memory.buffer, behdr.p, 16);
+  const rtCnt = beh[4], pfxCnt = beh[5];
+  assert.equal(rtCnt, 7, `expected 7 RT passes (scene + 3 down + 2 up + composite), got ${rtCnt}`);
+  assert.equal(pfxCnt, 7, `expected 7 PostFX cmds (3 down + 2 up + composite + agx), got ${pfxCnt}`);
+  const rtWords = new Uint32Array(e.memory.buffer, brtd.p, rtCnt * 8);
+  const rtOrder = (i) => rtWords[i * 8 + 6];
+  const rtRawSlot = (i) => rtWords[i * 8];
+  assert.ok(rtOrder(1) < rtOrder(2) && rtOrder(2) < rtOrder(3), "downsample passOrder must ascend");
+  assert.ok(rtOrder(3) < rtOrder(4) && rtOrder(4) < rtOrder(5) && rtOrder(5) < rtOrder(6), "upsample + composite passOrder must follow downsample");
+  assert.ok((rtRawSlot(4) & 0x10000) !== 0 && (rtRawSlot(5) & 0x10000) !== 0 && (rtRawSlot(6) & 0x10000) !== 0, "re-entry passes must preserve prior color");
+  for (const b of [bv3, bi3, bd3, bu3, bv2, bi2, bd2, btd, btp, bhdr, bsd3, bd3x, binst, bd2x, brtd, bpfx, benv, bsky, behdr]) e.blood_free(b.p, b.n);
+}
+
+console.log(`ok: ${wasmPath} (${bytes.length} bytes, 0 imports, fnv1a=${sum1}, peak=${peak.toFixed(3)}, gpu=${v3Count}v3/${i3Count}i3/${c3Count}c3/${v2Count}v2/${c2Count}c2, m15=${sd3C}sh/${d3xC}d3/${instC}inst/${d2xC}d2/${rtC}rt/${pfxC}pfx, gpumesh=ok, hdr_diorama=ok, m57_diorama=ok, m85=ok, showcase=ok, skin=ok, ext3d_palette=ok, bloom_chain=ok, helpers=ok)`);
 
 if (nebulaPath) {
   const nb = fs.readFileSync(nebulaPath);
@@ -1349,15 +1375,16 @@ if (lanternPath) {
     // Verify webgl2.mjs HDR RT fallback compares wantHdr instead of resolved hdr.
     const gl2Src = fs.readFileSync(new URL("./webgl2.mjs", import.meta.url), "utf8");
     assert.ok(gl2Src.includes("cached.wantHdr !== wantHdr") && gl2Src.includes("hdr: actualHdr, wantHdr"), "webgl2.mjs must cache wantHdr to prevent HDR fallback FBO thrashing");
-    assert.ok(gl2Src.includes("screenGrabGlMap") && gl2Src.includes("dropSg(rt.rtSlot)") && gl2Src.includes("dropSg(rtSlot)") && gl2Src.includes("screenGrabGlMap.delete(0)"), "webgl2.mjs must evict screenGrabGlMap on RT recreate, RT eviction, and resize");
+    assert.ok(gl2Src.includes("screenGrabGlMap") && gl2Src.includes("dropSg(rt.physSlot)") && gl2Src.includes("dropSg(rtSlot)") && gl2Src.includes("screenGrabGlMap.delete(0)"), "webgl2.mjs must evict screenGrabGlMap on RT recreate, RT eviction, and resize");
     assert.ok(gl2Src.includes("clamp(u_data[24].z, 0.0, 1.0)") && gl2Src.includes("u_ext[59].xyz * (1.0 - metal)") && gl2Src.includes("applyFog3d(litPbr, v_wpos, u_data[4].xyz, hdrMaxP, linCol)"), "webgl2.mjs must clamp AO, attenuate metal sheen, and pass linCol to applyFog3d");
     assert.ok(gl2Src.includes("sampleClamped(v_uv + perp)") && gl2Src.includes("if (entry.tbuf) { gl.deleteBuffer(entry.tbuf)"), "webgl2.mjs must use 2-tap FXAA and invalidate tbuf/sbuf on in-place syncMeshes");
     const wgslSrc = fs.readFileSync(new URL("./wgsl.mjs", import.meta.url), "utf8");
     assert.ok(wgslSrc.includes("clamp(u3.l3_cone.z, 0.0, 1.0)") && wgslSrc.includes("ext.sheen_color_rough.xyz * (1.0 - metal)") && wgslSrc.includes("apply_fog_3d(lit_pbr, in.wpos, u3.camera_pos.xyz, hdr_max_p, lin_col)") && wgslSrc.includes("sample_clamped(in.uv + perp)"), "wgsl.mjs must clamp AO, attenuate metal sheen, pass lin_col to apply_fog_3d, and use 2-tap FXAA");
     assert.ok(bridgeBytes <= 145000, `bridge.mjs must stay <= 145000 B raw, got ${bridgeBytes}`);
-    assert.ok(bridgeSrc.includes("c2dBgCache.clear()") && bridgeSrc.includes("c3dDynPipeCache.clear()") && bridgeSrc.includes("dropRtAux(rt.rtSlot)") && bridgeSrc.includes("if (entry.tbuf) { entry.tbuf.destroy()"), "bridge.mjs must clear c2dBgCache/c3dDynPipeCache, drop RT aux caches on recreate, and invalidate tbuf/sbuf on in-place syncMeshes");
+    assert.ok(bridgeSrc.includes("c2dBgCache.clear()") && bridgeSrc.includes("c3dDynPipeCache.clear()") && bridgeSrc.includes("dropRtAux(rt.physSlot)") && bridgeSrc.includes("if (entry.tbuf) { entry.tbuf.destroy()"), "bridge.mjs must clear c2dBgCache/c3dDynPipeCache, drop RT aux caches on recreate, and invalidate tbuf/sbuf on in-place syncMeshes");
     assert.ok(bridgeSrc.includes("mipLevelCount: validMips"), "bridge.mjs must pass validMips to createTexture");
-    assert.ok(bridgeSrc.includes("rebindCanvas(ev.canvas)"), "bridge.mjs mountWeb must rebind input listeners on fallback canvas replacement");
+    const demosSrc = fs.readFileSync(new URL("./demos.mjs", import.meta.url), "utf8");
+    assert.ok(demosSrc.includes("rebindCanvas(ev.canvas)"), "demos.mjs mountFletchWeb must rebind input listeners on fallback canvas replacement");
   } finally {
     if (prevLoc) Object.defineProperty(globalThis, "location", prevLoc); else delete globalThis.location;
     if (prevHist) Object.defineProperty(globalThis, "history", prevHist); else delete globalThis.history;

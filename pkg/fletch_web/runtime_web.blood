@@ -229,6 +229,9 @@ pub struct WebMeshDesc {
 }
 
 /// 32-byte GPU offscreen `RenderTexture2D` descriptor.
+/// `rt_slot`: bits `0..7` = logical pass slot (`1..127`, matching draw `target_rt`),
+/// bits `8..15` = owning physical RT slot (`0` = same as pass slot, else `1..16`),
+/// bit `16` = preserve prior color contents (`load`), bit `17` = preserve prior depth contents (`load`).
 @repr(C)
 @derive(abi.C, abi.Wgsl, Copy, Eq)
 pub struct WebRtDesc {
@@ -266,7 +269,7 @@ pub struct WebM15ExtHeader {
 
 /// 960-byte extended 3D PBR/Fog/CSM/12-extra-lights/sheen uniform block matching `fletch_3d.Ext3DUniforms`.
 @repr(C)
-@derive(abi.C, Eq)
+@derive(abi.C, abi.Wgsl, Eq)
 pub struct WebExt3DUniforms {
     pub pbr_ext: [f32; 4]
     pub sss_color_wrap: [f32; 4]
@@ -529,7 +532,8 @@ priv fn pack_web_pbr_slots(mut r: WebGpuRecorder, maps: fletch_3d.PbrMaterialMap
 }
 
 priv fn WebGpuRecorder.rt_phase_bit(r: WebGpuRecorder, target_rt_slot: u32) -> u32 {
-    if target_rt_slot > 0u32 && target_rt_slot < 32u32 && (r.post_depth_copy_mask & (1u32 << target_rt_slot)) != 0u32 {
+    let phys_slot = r.rt_desc_phys_slot(target_rt_slot)
+    if phys_slot > 0u32 && phys_slot < 32u32 && (r.post_depth_copy_mask & (1u32 << phys_slot)) != 0u32 {
         0x01000000u32
     } else {
         0u32
@@ -770,6 +774,8 @@ pub struct WebGpuRecorder {
     pub clear_color: fletch_core.Rgba
     pub has_3d_drawn: bool
     pub has_3d_drawn_mask: u32
+    pub has_3d_drawn_words: [u32; 4] = [0u32; 4]
+    pub rt_pass_touched_words: [u32; 4] = [0u32; 4]
     pub shadow_cfg: fletch_3d.ShadowConfig
     pub shadow_active: bool
     pub ibl_skybox: fletch_3d.Skybox3D
@@ -788,6 +794,7 @@ pub struct WebGpuRecorder {
     pub textures: fletch_2d.TextureSlotMap
     pub render_targets: fletch_2d.RenderTextureSlotMap
     pub target_stack: Vec<fletch_core.RenderTextureId>
+    pub target_pass_stack: Vec<u32> = []
     pub shaders: Option<fletch_2d.ShaderSlotMap>
     pub next_tex_slot: u32
     pub v3: Vec<WebVertex3D>
@@ -809,6 +816,10 @@ pub struct WebGpuRecorder {
     pub instances: Vec<WebInstance3D>
     pub d2_ex: Vec<WebDraw2DExItem>
     pub rt_descs: Vec<WebRtDesc>
+    pub rt_reentry_descs: Vec<WebRtDesc> = []
+    pub next_reentry_pass_slot: u32 = 17u32
+    pub rt_latest_pass_slot: [u32; 17] = [0u32; 17]
+    pub retired_pass_slots: Vec<u32> = []
     pub postfx_cmds: Vec<WebPostFxCmd>
     pub rt_id_to_slot: Vec<(u32, u32)>
     pub next_rt_slot: u32
@@ -1090,22 +1101,82 @@ pub fn WebGpuRecorder.map_rt_slot(r: WebGpuRecorder, rt: fletch_core.RenderTextu
     }
 }
 
-/// Returns the numeric slot ID of the top active render target, or `0` for the main surface.
+/// Returns the numeric logical pass slot ID of the top active render target (`1..127`), or `0` for the main surface.
 pub fn WebGpuRecorder.active_rt_id(r: WebGpuRecorder) -> u32 {
+    if r.target_pass_stack.len() > 0u64 {
+        return r.target_pass_stack[r.target_pass_stack.len() - 1u64]
+    }
     if r.target_stack.len() == 0u64 { return 0u32 }
     let rt = r.target_stack[r.target_stack.len() - 1u64]
     r.map_rt_slot(rt)
 }
 
-/// Records that a draw or clear touched the specified render target this frame.
-pub fn WebGpuRecorder.stamp_rt_pass(mut r: WebGpuRecorder, rt: fletch_core.RenderTextureId) {
-    let rt_slot = r.map_rt_slot(rt)
-    if rt_slot == 0u32 { return }
-    // Renormalize surviving pad0 values before hitting 0x7FFFFFFF so ordering never ties (N02).
+/// Returns the owning physical RT slot (`1..16`) of the top active render target, or `0` for the main surface.
+pub fn WebGpuRecorder.active_phys_rt_id(r: WebGpuRecorder) -> u32 {
+    if r.target_stack.len() == 0u64 { return 0u32 }
+    let rt = r.target_stack[r.target_stack.len() - 1u64]
+    r.map_rt_slot(rt)
+}
+
+priv fn WebGpuRecorder.rt_desc_phys_slot(r: WebGpuRecorder, pass_slot: u32) -> u32 {
+    if pass_slot == 0u32 { return 0u32 }
+    if pass_slot <= 16u32 { return pass_slot }
+    for i in 0..r.rt_reentry_descs.len() {
+        let raw = r.rt_reentry_descs[i].rt_slot
+        if (raw & 0xFFu32) == pass_slot {
+            let p = (raw >> 8u32) & 0xFFu32
+            return if p != 0u32 { p } else { pass_slot }
+        }
+    }
+    pass_slot
+}
+
+priv fn WebGpuRecorder.latest_pass_slot(r: WebGpuRecorder, phys_slot: u32) -> u32 {
+    if phys_slot >= 1u32 && phys_slot <= 16u32 {
+        let lp = r.rt_latest_pass_slot[phys_slot.to_u64()]
+        if lp != 0u32 { return lp }
+    }
+    phys_slot
+}
+
+priv fn WebGpuRecorder.rt_pass_pad0(r: WebGpuRecorder, pass_slot: u32) -> u32 {
+    for i in 0..r.rt_descs.len() {
+        if (r.rt_descs[i].rt_slot & 0xFFu32) == pass_slot { return r.rt_descs[i].pad0 }
+    }
+    for i in 0..r.rt_reentry_descs.len() {
+        if (r.rt_reentry_descs[i].rt_slot & 0xFFu32) == pass_slot { return r.rt_reentry_descs[i].pad0 }
+    }
+    0u32
+}
+
+priv fn WebGpuRecorder.set_rt_pass_pad0(mut r: WebGpuRecorder, pass_slot: u32, seq: u32) {
+    for i in 0..r.rt_descs.len() {
+        if (r.rt_descs[i].rt_slot & 0xFFu32) == pass_slot {
+            r.rt_descs[i].pad0 = seq
+            return
+        }
+    }
+    for i in 0..r.rt_reentry_descs.len() {
+        if (r.rt_reentry_descs[i].rt_slot & 0xFFu32) == pass_slot {
+            r.rt_reentry_descs[i].pad0 = seq
+            return
+        }
+    }
+}
+
+priv fn WebGpuRecorder.next_rt_pass_seq(mut r: WebGpuRecorder) -> u32 {
+    // Renormalize surviving pad0 values before hitting 0x7FFFFFFF so ordering never ties.
     if r.rt_pass_seq >= 0x7FFFFFFEu32 {
         let vals: Vec<u32> = []
         for i in 0..r.rt_descs.len() {
             let p = r.rt_descs[i].pad0
+            if p > 0u32 {
+                let seen = for v in vals { if v == p { break true } } else { false }
+                if !seen { vals.push(p) }
+            }
+        }
+        for i in 0..r.rt_reentry_descs.len() {
+            let p = r.rt_reentry_descs[i].pad0
             if p > 0u32 {
                 let seen = for v in vals { if v == p { break true } } else { false }
                 if !seen { vals.push(p) }
@@ -1134,17 +1205,119 @@ pub fn WebGpuRecorder.stamp_rt_pass(mut r: WebGpuRecorder, rt: fletch_core.Rende
                 d.pad0 = mapped
             }
         }
+        for d in mut r.rt_reentry_descs {
+            if d.pad0 > 0u32 {
+                let mapped: u32 = 0u32
+                for k in 0..vals.len() {
+                    if vals[k] == d.pad0 {
+                        mapped = k.to_u32() + 1u32
+                        break
+                    }
+                }
+                d.pad0 = mapped
+            }
+        }
         r.rt_pass_seq = vals.len().to_u32()
     }
     r.rt_pass_seq = r.rt_pass_seq + 1u32
-    for i in 0..r.rt_descs.len() {
-        if r.rt_descs[i].rt_slot == rt_slot {
-            if rt_slot < 32u32 && (r.post_depth_copy_mask & (1u32 << rt_slot)) != 0u32 && r.rt_descs[i].pad0 != 0u32 {
-                break
-            }
-            r.rt_descs[i].pad0 = r.rt_pass_seq
-            break
+    r.rt_pass_seq
+}
+
+priv fn WebGpuRecorder.open_reentry_pass(mut r: WebGpuRecorder, phys_slot: u32, preserve_color: bool, preserve_depth: bool) -> u32 {
+    if phys_slot == 0u32 || phys_slot > 16u32 || r.next_reentry_pass_slot >= 128u32 { return 0u32 }
+    let base_opt: Option<WebRtDesc> = for i in 0..r.rt_descs.len() {
+        if r.rt_descs[i].rt_slot == phys_slot { break .Some(r.rt_descs[i]) }
+    } else { .None }
+    let .Some(base) = base_opt else { return 0u32 }
+    let pass_slot = r.next_reentry_pass_slot
+    r.next_reentry_pass_slot = r.next_reentry_pass_slot + 1u32
+    let p_flags = (if preserve_color { 0x10000u32 } else { 0u32 }) | (if preserve_depth { 0x20000u32 } else { 0u32 })
+    let seq = r.next_rt_pass_seq()
+    r.rt_reentry_descs.push(WebRtDesc {
+        rt_slot: pass_slot | (phys_slot << 8u32) | p_flags,
+        tex_slot: base.tex_slot,
+        width: base.width,
+        height: base.height,
+        clear_rgba: base.clear_rgba,
+        samples: base.samples,
+        pad0: seq,
+        pad1: base.pad1 & 0x0001FFFFu32,
+    })
+    r.rt_latest_pass_slot[phys_slot.to_u64()] = pass_slot
+    pass_slot
+}
+
+priv fn WebGpuRecorder.push_rt_target(mut r: WebGpuRecorder, rt: fletch_core.RenderTextureId) {
+    let phys_slot = r.map_rt_slot(rt)
+    r.resumed_rt_dirty = false
+    r.target_stack.push(rt)
+    r.target_pass_stack.push(if phys_slot > 0u32 { r.latest_pass_slot(phys_slot) } else { 0u32 })
+    r.stamp_rt_pass(rt)
+}
+
+priv fn WebGpuRecorder.pop_rt_target(mut r: WebGpuRecorder) -> Option<fletch_core.RenderTextureId> {
+    let _ = r.target_pass_stack.try_pop()
+    r.target_stack.try_pop()
+}
+
+priv fn WebGpuRecorder.mark_rt_pass_touched(mut r: WebGpuRecorder, pass_slot: u32) {
+    let ps = pass_slot & 0xFFu32
+    if ps > 0u32 && ps < 128u32 {
+        let wi = (ps >> 5u32).to_u64()
+        let bi = ps & 31u32
+        r.rt_pass_touched_words[wi] = r.rt_pass_touched_words[wi] | (1u32 << bi)
+    }
+}
+
+priv fn WebGpuRecorder.clear_rt_pass_touched(mut r: WebGpuRecorder, pass_slot: u32) {
+    let ps = pass_slot & 0xFFu32
+    if ps > 0u32 && ps < 128u32 {
+        let wi = (ps >> 5u32).to_u64()
+        let bi = ps & 31u32
+        r.rt_pass_touched_words[wi] = r.rt_pass_touched_words[wi] & (0xFFFFFFFFu32 ^ (1u32 << bi))
+    }
+}
+
+priv fn WebGpuRecorder.is_rt_pass_touched(r: WebGpuRecorder, pass_slot: u32) -> bool {
+    let ps = pass_slot & 0xFFu32
+    if ps > 0u32 && ps < 128u32 {
+        let wi = (ps >> 5u32).to_u64()
+        let bi = ps & 31u32
+        (r.rt_pass_touched_words[wi] & (1u32 << bi)) != 0u32
+    } else {
+        false
+    }
+}
+
+/// Records that a draw or clear touched the specified render target this frame.
+pub fn WebGpuRecorder.stamp_rt_pass(mut r: WebGpuRecorder, rt: fletch_core.RenderTextureId) {
+    let phys_slot = r.map_rt_slot(rt)
+    if phys_slot == 0u32 { return }
+    let cur_p = r.latest_pass_slot(phys_slot)
+    let cur_pad0 = r.rt_pass_pad0(cur_p)
+    // Preserve Phase 0 -> copy_render_texture_depth -> Phase 1 water on the same pass descriptor.
+    if phys_slot < 32u32 && (r.post_depth_copy_mask & (1u32 << phys_slot)) != 0u32 && cur_pad0 != 0u32 {
+        if r.target_pass_stack.len() > 0u64 && r.target_stack.len() > 0u64 && r.map_rt_slot(r.target_stack[r.target_stack.len() - 1u64]) == phys_slot {
+            r.target_pass_stack[r.target_pass_stack.len() - 1u64] = cur_p
         }
+        return
+    }
+    if cur_pad0 != 0u32 && cur_pad0 < r.rt_pass_seq && r.is_rt_pass_touched(cur_p) {
+        let new_p = r.open_reentry_pass(phys_slot, true, true)
+        if new_p != 0u32 {
+            if r.target_pass_stack.len() > 0u64 && r.target_stack.len() > 0u64 && r.map_rt_slot(r.target_stack[r.target_stack.len() - 1u64]) == phys_slot {
+                r.target_pass_stack[r.target_pass_stack.len() - 1u64] = new_p
+            }
+            return
+        }
+    }
+    let seq = r.next_rt_pass_seq()
+    r.set_rt_pass_pad0(cur_p, seq)
+    if phys_slot >= 1u32 && phys_slot <= 16u32 {
+        r.rt_latest_pass_slot[phys_slot.to_u64()] = cur_p
+    }
+    if r.target_pass_stack.len() > 0u64 && r.target_stack.len() > 0u64 && r.map_rt_slot(r.target_stack[r.target_stack.len() - 1u64]) == phys_slot {
+        r.target_pass_stack[r.target_pass_stack.len() - 1u64] = cur_p
     }
 }
 
@@ -1191,10 +1364,13 @@ priv fn sort_u32_ciura(mut xs: Vec<u32>) {
 }
 
 priv fn WebGpuRecorder.sync_draw_seq_impl(mut r: WebGpuRecorder, mut c2d_draws: [WebShader2DDraw]) {
-    // Preserve surviving RT execution order across main-canvas and per-RT clears (N01/Q01).
+    // Preserve surviving RT execution order across main-canvas and per-RT clears.
     let max_rt_seq: u32 = 0u32
     for i in 0..r.rt_descs.len() {
         if r.rt_descs[i].pad0 > max_rt_seq { max_rt_seq = r.rt_descs[i].pad0 }
+    }
+    for i in 0..r.rt_reentry_descs.len() {
+        if r.rt_reentry_descs[i].pad0 > max_rt_seq { max_rt_seq = r.rt_reentry_descs[i].pad0 }
     }
     r.rt_pass_seq = max_rt_seq
     if r.d2_ex.len() == 0u64 && r.postfx_cmds.len() == 0u64 && c2d_draws.len() == 0u64 {
@@ -1262,6 +1438,11 @@ priv fn WebGpuRecorder.mark_3d_drawn(mut r: WebGpuRecorder, target_rt: u32) {
     if target_rt < 32u32 {
         r.has_3d_drawn_mask = r.has_3d_drawn_mask | (1u32 << target_rt)
     }
+    if target_rt < 128u32 {
+        let wi = (target_rt >> 5u32).to_u64()
+        let bi = target_rt & 31u32
+        r.has_3d_drawn_words[wi] = r.has_3d_drawn_words[wi] | (1u32 << bi)
+    }
 }
 
 priv fn WebGpuRecorder.clear_3d_drawn(mut r: WebGpuRecorder, target_rt: u32) {
@@ -1269,11 +1450,18 @@ priv fn WebGpuRecorder.clear_3d_drawn(mut r: WebGpuRecorder, target_rt: u32) {
     if target_rt < 32u32 {
         r.has_3d_drawn_mask = r.has_3d_drawn_mask & (0xFFFFFFFFu32 ^ (1u32 << target_rt))
     }
+    if target_rt < 128u32 {
+        let wi = (target_rt >> 5u32).to_u64()
+        let bi = target_rt & 31u32
+        r.has_3d_drawn_words[wi] = r.has_3d_drawn_words[wi] & (0xFFFFFFFFu32 ^ (1u32 << bi))
+    }
 }
 
 priv fn WebGpuRecorder.rt_has_3d_drawn(r: WebGpuRecorder, target_rt: u32) -> bool {
-    if target_rt < 32u32 {
-        (r.has_3d_drawn_mask & (1u32 << target_rt)) != 0u32
+    if target_rt < 128u32 {
+        let wi = (target_rt >> 5u32).to_u64()
+        let bi = target_rt & 31u32
+        (r.has_3d_drawn_words[wi] & (1u32 << bi)) != 0u32
     } else {
         false
     }
@@ -1899,6 +2087,7 @@ pub fn WebGpuRecorder.reset_frame(mut r: WebGpuRecorder) {
     r.batch3d.fog = fletch_3d.Fog3D.off()
     r.batch3d.extra_lights = fletch_3d.ExtraLights3D.empty()
     r.target_stack.clear()
+    r.target_pass_stack.clear()
     r.blend_mode = .Alpha
     r.stencil_mode = .Off
     r.render_state_3d = fletch_core.RenderState3D.default()
@@ -1908,6 +2097,12 @@ pub fn WebGpuRecorder.reset_frame(mut r: WebGpuRecorder) {
     r.rt_pass_seq = 0u32
     r.resumed_rt_dirty = false
     r.post_depth_copy_mask = 0u32
+    r.has_3d_drawn_words = [0u32; 4]
+    r.rt_pass_touched_words = [0u32; 4]
+    r.rt_reentry_descs.clear()
+    r.next_reentry_pass_slot = 17u32
+    r.rt_latest_pass_slot = [0u32; 17]
+    r.retired_pass_slots.clear()
     for d in mut r.rt_descs {
         d.pad0 = 0u32
         d.pad1 = d.pad1 & 0x0001FFFFu32
@@ -1979,13 +2174,30 @@ pub fn WebGpuRecorder.retire_rt_slot(mut r: WebGpuRecorder, rt_slot: u32) {
     if retired_depth_slot != 0u32 {
         r.clear_tex_slot_aliases(retired_depth_slot)
     }
+    let phys_pass_slots: Vec<u32> = [rt_slot]
+    for i in 0..r.rt_reentry_descs.len() {
+        let raw = r.rt_reentry_descs[i].rt_slot
+        if ((raw >> 8u32) & 0xFFu32) == rt_slot {
+            phys_pass_slots.push(raw & 0xFFu32)
+        }
+    }
     let sampled = (retired_tex_slot != 0u32 && r.is_tex_slot_referenced(retired_tex_slot))
         || (retired_depth_slot != 0u32 && r.is_tex_slot_referenced(retired_depth_slot))
         || (for j in 0..r.rt_descs.len() {
-            if r.rt_descs[j].rt_slot != rt_slot && (
-                ((r.rt_descs[j].pad1 >> 17u32) & 0xFFu32) == rt_slot ||
-                ((r.rt_descs[j].pad1 >> 25u32) & 0x7Fu32) == rt_slot
-            ) { break true }
+            if r.rt_descs[j].rt_slot != rt_slot {
+                let d_src = (r.rt_descs[j].pad1 >> 17u32) & 0xFFu32
+                let c_src = (r.rt_descs[j].pad1 >> 25u32) & 0x7Fu32
+                let hit = for ps in phys_pass_slots { if d_src == ps || c_src == ps { break true } } else { false }
+                if hit { break true }
+            }
+        } else { false })
+        || (for j in 0..r.rt_reentry_descs.len() {
+            if ((r.rt_reentry_descs[j].rt_slot >> 8u32) & 0xFFu32) != rt_slot {
+                let d_src = (r.rt_reentry_descs[j].pad1 >> 17u32) & 0xFFu32
+                let c_src = (r.rt_reentry_descs[j].pad1 >> 25u32) & 0x7Fu32
+                let hit = for ps in phys_pass_slots { if d_src == ps || c_src == ps { break true } } else { false }
+                if hit { break true }
+            }
         } else { false })
     if sampled {
         // Keep WebRtDesc and its offscreen draws alive until reset_frame() when current-frame draws sample it (W07).
@@ -2022,18 +2234,38 @@ pub fn WebGpuRecorder.retire_rt_slot(mut r: WebGpuRecorder, rt_slot: u32) {
         }
     }
     r.rt_descs = keep_rt
+    let keep_re: Vec<WebRtDesc> = []
+    for i in 0..r.rt_reentry_descs.len() {
+        if ((r.rt_reentry_descs[i].rt_slot >> 8u32) & 0xFFu32) != rt_slot {
+            keep_re.push(r.rt_reentry_descs[i])
+        }
+    }
+    r.rt_reentry_descs = keep_re
+    if rt_slot >= 1u32 && rt_slot <= 16u32 {
+        r.rt_latest_pass_slot[rt_slot.to_u64()] = 0u32
+    }
+    for ps in phys_pass_slots {
+        r.retired_pass_slots.push(ps)
+    }
     let keep_d2: Vec<WebDraw2DExItem> = []
     for i in 0..r.d2_ex.len() {
-        if ((r.d2_ex[i].flags >> 8u32) & 255u32) != rt_slot { keep_d2.push(r.d2_ex[i]) }
+        let tr = (r.d2_ex[i].flags >> 8u32) & 255u32
+        let drop_it = for ps in phys_pass_slots { if tr == ps { break true } } else { false }
+        if !drop_it { keep_d2.push(r.d2_ex[i]) }
     }
     r.d2_ex = keep_d2
-    r.drop_d3_ex_for_rt(rt_slot)
+    for ps in phys_pass_slots {
+        r.drop_d3_ex_for_rt(ps)
+        r.clear_3d_drawn(ps)
+        r.clear_rt_pass_touched(ps)
+    }
     let keep_pfx: Vec<WebPostFxCmd> = []
     for i in 0..r.postfx_cmds.len() {
-        if (r.postfx_cmds[i].target_rt & 0xFFu32) != rt_slot { keep_pfx.push(r.postfx_cmds[i]) }
+        let tr = r.postfx_cmds[i].target_rt & 0xFFu32
+        let drop_it = for ps in phys_pass_slots { if tr == ps { break true } } else { false }
+        if !drop_it { keep_pfx.push(r.postfx_cmds[i]) }
     }
     r.postfx_cmds = keep_pfx
-    r.clear_3d_drawn(rt_slot)
     r.compact_v2_after_clear()
     r.compact_v3_after_clear()
     r.sync_draw_seq_after_clear()
@@ -2127,6 +2359,7 @@ priv fn WebGpuRecorder.clear_stencil_impl(mut r: WebGpuRecorder, val: u8, use_gp
             sc_w,
             sc_h,
         })
+        r.mark_rt_pass_touched(target_rt)
     }
 }
 
@@ -3591,6 +3824,7 @@ pub fn WebShader2DState.push_draw_from(
             }
         }
     }
+    r.mark_rt_pass_touched(rt_key)
     s.c2d_draws.push(WebShader2DDraw {
         shader_slot: id.id,
         shader_gen: id.gen,
@@ -3703,6 +3937,7 @@ pub fn WebShader2DState.push_quads_draw_from(
         for ci in 0..4u64 { push_f32_le_bytes(mut s.c2d_quad_bytes, q.color[ci]) }
         for ai in 0..4u64 { push_f32_le_bytes(mut s.c2d_quad_bytes, q.aux[ai]) }
     }
+    r.mark_rt_pass_touched(rt_key)
     s.c2d_draws.push(WebShader2DDraw {
         shader_slot: id.id,
         shader_gen: id.gen,
@@ -3900,6 +4135,7 @@ pub fn WebGpuRecorder.flush_2d(mut r: WebGpuRecorder) {
             })
         }
         if r.gpu_rt_mode {
+            r.mark_rt_pass_touched(target_rt)
             r.d2_ex.push(WebDraw2DExItem {
                 first_index: i_base + cmd.first_index,
                 index_count: cmd.index_count,
@@ -4027,6 +4263,7 @@ pub fn WebGpuRecorder.flush_3d_c3d(mut r: WebGpuRecorder, c3d_idx1: u32) {
             })
         }
         if r.gpu_rt_mode {
+            r.mark_rt_pass_touched(target_rt)
             r.d3_ex.push(WebDraw3DExItem {
                 first_index: i_base + cmd.first_index,
                 index_count: cmd.index_count,
@@ -4102,6 +4339,7 @@ priv fn WebGpuRecorder.flush_2d_gpu(mut r: WebGpuRecorder) {
                 flags: overlay_bit | sflags,
             })
         }
+        r.mark_rt_pass_touched(target_rt)
         r.d2_ex.push(WebDraw2DExItem {
             first_index: i_base + cmd.first_index,
             index_count: cmd.index_count,
@@ -4200,6 +4438,7 @@ priv fn WebGpuRecorder.flush_3d_gpu_c3d(mut r: WebGpuRecorder, c3d_idx1: u32) {
                 tex_slot: slot,
             })
         }
+        r.mark_rt_pass_touched(target_rt)
         r.d3_ex.push(WebDraw3DExItem {
             first_index: i_base + cmd.first_index,
             index_count: cmd.index_count,
@@ -4237,28 +4476,45 @@ priv fn WebGpuRecorder.clear_gpu_draws_for_rt(mut r: WebGpuRecorder, rt_slot: u3
 priv fn WebGpuRecorder.clear_gpu(mut r: WebGpuRecorder, c: fletch_core.Rgba) {
     if r.target_stack.len() > 0u64 {
         let rt_slot = r.active_rt_id()
+        let phys_slot = r.active_phys_rt_id()
         if rt_slot > 0u32 {
             r.touch_active_rt_if_resumed()
+            let act_pass = r.active_rt_id()
             for i in 0..r.rt_descs.len() {
-                if r.rt_descs[i].rt_slot == rt_slot {
+                if r.rt_descs[i].rt_slot == act_pass {
                     r.rt_descs[i].clear_rgba = pack_web_rgba(c)
                     r.rt_descs[i].pad1 = r.rt_descs[i].pad1 & 0x0001FFFFu32
                 } else {
-                    if ((r.rt_descs[i].pad1 >> 17u32) & 0xFFu32) == rt_slot {
+                    if ((r.rt_descs[i].pad1 >> 17u32) & 0xFFu32) == act_pass {
                         r.rt_descs[i].pad1 = r.rt_descs[i].pad1 & 0xFE01FFFFu32
                     }
-                    if ((r.rt_descs[i].pad1 >> 25u32) & 0x7Fu32) == rt_slot {
+                    if ((r.rt_descs[i].pad1 >> 25u32) & 0x7Fu32) == act_pass {
                         r.rt_descs[i].pad1 = r.rt_descs[i].pad1 & 0x01FFFFFFu32
                     }
                 }
             }
-            if rt_slot < 32u32 {
-                r.post_depth_copy_mask = r.post_depth_copy_mask & (0xFFFFFFFFu32 ^ (1u32 << rt_slot))
+            for i in 0..r.rt_reentry_descs.len() {
+                if (r.rt_reentry_descs[i].rt_slot & 0xFFu32) == act_pass {
+                    r.rt_reentry_descs[i].rt_slot = r.rt_reentry_descs[i].rt_slot & (0xFFFFFFFFu32 ^ 0x30000u32)
+                    r.rt_reentry_descs[i].clear_rgba = pack_web_rgba(c)
+                    r.rt_reentry_descs[i].pad1 = r.rt_reentry_descs[i].pad1 & 0x0001FFFFu32
+                } else {
+                    if ((r.rt_reentry_descs[i].pad1 >> 17u32) & 0xFFu32) == act_pass {
+                        r.rt_reentry_descs[i].pad1 = r.rt_reentry_descs[i].pad1 & 0xFE01FFFFu32
+                    }
+                    if ((r.rt_reentry_descs[i].pad1 >> 25u32) & 0x7Fu32) == act_pass {
+                        r.rt_reentry_descs[i].pad1 = r.rt_reentry_descs[i].pad1 & 0x01FFFFFFu32
+                    }
+                }
+            }
+            if act_pass == phys_slot && phys_slot < 32u32 {
+                r.post_depth_copy_mask = r.post_depth_copy_mask & (0xFFFFFFFFu32 ^ (1u32 << phys_slot))
             }
             r.batch.clear_geometry()
             r.batch3d.clear_geometry()
-            r.clear_3d_drawn(rt_slot)
-            r.clear_gpu_draws_for_rt(rt_slot)
+            r.clear_3d_drawn(act_pass)
+            r.clear_gpu_draws_for_rt(act_pass)
+            r.mark_rt_pass_touched(act_pass)
             r.prune_unused_textures()
         }
         return
@@ -4340,18 +4596,43 @@ pub fn WebGpuRecorder.copy_render_texture_depth(mut r: WebGpuRecorder, src: flet
         if act.id == src.id || act.id == dst.id { return false }
     }
     if r.gpu_rt_mode {
-        let src_slot = r.map_rt_slot(src)
-        let dst_slot = r.map_rt_slot(dst)
-        if src_slot == 0u32 || dst_slot == 0u32 || src_slot >= 32u32 { return false }
+        let src_phys = r.map_rt_slot(src)
+        let dst_phys = r.map_rt_slot(dst)
+        if src_phys == 0u32 || dst_phys == 0u32 || src_phys >= 32u32 { return false }
+        let dst_ok = for i in 0..r.rt_descs.len() {
+            if r.rt_descs[i].rt_slot == dst_phys { break r.rt_descs[i].samples <= 1u32 }
+        } else { false }
+        if !dst_ok { return false }
+        let src_pass = r.latest_pass_slot(src_phys)
+        let dst_pass = r.latest_pass_slot(dst_phys)
+        let src_pad0 = r.rt_pass_pad0(src_pass)
+        let dst_pad0 = r.rt_pass_pad0(dst_pass)
+        if dst_pad0 != 0u32 && (dst_pad0 < src_pad0 || r.is_rt_pass_touched(dst_pass)) {
+            let new_dst = r.open_reentry_pass(dst_phys, true, false)
+            if new_dst != 0u32 { dst_pass = new_dst }
+        } else if dst_pad0 == 0u32 {
+            r.set_rt_pass_pad0(dst_pass, r.next_rt_pass_seq())
+            if dst_phys >= 1u32 && dst_phys <= 16u32 {
+                r.rt_latest_pass_slot[dst_phys.to_u64()] = dst_pass
+            }
+        }
         let updated = for i in 0..r.rt_descs.len() {
-            if r.rt_descs[i].rt_slot == dst_slot {
+            if r.rt_descs[i].rt_slot == dst_pass {
                 if r.rt_descs[i].samples > 1u32 { break false }
-                r.rt_descs[i].pad1 = (r.rt_descs[i].pad1 & 0xFE01FFFFu32) | ((src_slot & 0xFFu32) << 17u32)
+                r.rt_descs[i].pad1 = (r.rt_descs[i].pad1 & 0xFE01FFFFu32) | ((src_pass & 0xFFu32) << 17u32)
                 break true
             }
-        } else { false }
+        } else {
+            for i in 0..r.rt_reentry_descs.len() {
+                if (r.rt_reentry_descs[i].rt_slot & 0xFFu32) == dst_pass {
+                    if r.rt_reentry_descs[i].samples > 1u32 { break false }
+                    r.rt_reentry_descs[i].pad1 = (r.rt_reentry_descs[i].pad1 & 0xFE01FFFFu32) | ((src_pass & 0xFFu32) << 17u32)
+                    break true
+                }
+            } else { false }
+        }
         if !updated { return false }
-        r.post_depth_copy_mask = r.post_depth_copy_mask | (1u32 << src_slot)
+        r.post_depth_copy_mask = r.post_depth_copy_mask | (1u32 << src_phys)
         return true
     }
     let si = src.id.to_u64()
@@ -4406,16 +4687,41 @@ pub fn WebGpuRecorder.copy_render_texture_color(mut r: WebGpuRecorder, src: flet
         if act.id == src.id || act.id == dst.id { return false }
     }
     if r.gpu_rt_mode {
-        let src_slot = r.map_rt_slot(src)
-        let dst_slot = r.map_rt_slot(dst)
-        if src_slot == 0u32 || dst_slot == 0u32 || src_slot >= 32u32 { return false }
+        let src_phys = r.map_rt_slot(src)
+        let dst_phys = r.map_rt_slot(dst)
+        if src_phys == 0u32 || dst_phys == 0u32 || src_phys >= 32u32 { return false }
+        let dst_ok = for i in 0..r.rt_descs.len() {
+            if r.rt_descs[i].rt_slot == dst_phys { break r.rt_descs[i].samples <= 1u32 }
+        } else { false }
+        if !dst_ok { return false }
+        let src_pass = r.latest_pass_slot(src_phys)
+        let dst_pass = r.latest_pass_slot(dst_phys)
+        let src_pad0 = r.rt_pass_pad0(src_pass)
+        let dst_pad0 = r.rt_pass_pad0(dst_pass)
+        if dst_pad0 != 0u32 && (dst_pad0 < src_pad0 || r.is_rt_pass_touched(dst_pass)) {
+            let new_dst = r.open_reentry_pass(dst_phys, false, true)
+            if new_dst != 0u32 { dst_pass = new_dst }
+        } else if dst_pad0 == 0u32 {
+            r.set_rt_pass_pad0(dst_pass, r.next_rt_pass_seq())
+            if dst_phys >= 1u32 && dst_phys <= 16u32 {
+                r.rt_latest_pass_slot[dst_phys.to_u64()] = dst_pass
+            }
+        }
         let updated = for i in 0..r.rt_descs.len() {
-            if r.rt_descs[i].rt_slot == dst_slot {
+            if r.rt_descs[i].rt_slot == dst_pass {
                 if r.rt_descs[i].samples > 1u32 { break false }
-                r.rt_descs[i].pad1 = (r.rt_descs[i].pad1 & 0x01FFFFFFu32) | ((src_slot & 0x7Fu32) << 25u32)
+                r.rt_descs[i].pad1 = (r.rt_descs[i].pad1 & 0x01FFFFFFu32) | ((src_pass & 0x7Fu32) << 25u32)
                 break true
             }
-        } else { false }
+        } else {
+            for i in 0..r.rt_reentry_descs.len() {
+                if (r.rt_reentry_descs[i].rt_slot & 0xFFu32) == dst_pass {
+                    if r.rt_reentry_descs[i].samples > 1u32 { break false }
+                    r.rt_reentry_descs[i].pad1 = (r.rt_reentry_descs[i].pad1 & 0x01FFFFFFu32) | ((src_pass & 0x7Fu32) << 25u32)
+                    break true
+                }
+            } else { false }
+        }
         return updated
     }
     let si = src.id.to_u64()
@@ -4546,6 +4852,7 @@ priv fn WebGpuRecorder.draw_mesh_instanced_gpu_c3d(mut r: WebGpuRecorder, mesh: 
     let b3 = r.effective_3d_blend()
     let pbr_flags = pack_c3d_color_flags(c3d_idx1, pack_web_pbr_slots(mut r, live_maps, b3), b3)
     let packed_slot = r.pack_d3_tex_slot(tex_slot, texture, live_maps)
+    r.mark_rt_pass_touched(target_rt)
     r.d3_ex.push(WebDraw3DExItem {
         first_index: i_base,
         index_count: mesh.indices.len().to_u32(),
@@ -4582,6 +4889,7 @@ pub fn WebGpuRecorder.push_postfx_cmd(
         let overlay_bit: u32 = if r.rt_has_3d_drawn(active_rt) { 1u32 } else { 0u32 }
         let flags = r.pack_d2_flags(overlay_bit, 0u32, active_rt)
         let target_rt = (active_rt & 0xFFu32) | (safe_depth_slot << 16u32)
+        r.mark_rt_pass_touched(active_rt)
         r.postfx_cmds.push(WebPostFxCmd {
             kind: web_postfx_code(pass.kind),
             src_tex_slot,
@@ -4640,6 +4948,7 @@ pub fn WebGpuRecorder.push_postfx_cmd_gpu(
     let overlay_bit: u32 = if r.rt_has_3d_drawn(active_rt) { 1u32 } else { 0u32 }
     let flags = r.pack_d2_flags(overlay_bit, 0u32, active_rt)
     let target_rt = (active_rt & 0xFFu32) | (safe_depth_slot << 16u32)
+    r.mark_rt_pass_touched(active_rt)
     r.postfx_cmds.push(WebPostFxCmd {
         kind: web_postfx_code(pass.kind),
         src_tex_slot,
@@ -4761,6 +5070,7 @@ pub fn WebGpuRecorder.draw_shader_texture_depth_impl(
             .Some(sc) => (sc.x, sc.y, sc.w, sc.h),
             .None => (0i32, 0i32, 0i32, 0i32),
         }
+        r.mark_rt_pass_touched(target_rt)
         r.d2_ex.push(WebDraw2DExItem {
             first_index: i_base,
             index_count: 6u32,
@@ -4822,8 +5132,12 @@ pub fn WebGpuRecorder.draw_shader_quads_impl(
     r.v2.push(WebVertex2D { px: 0.0f32, py: fh, u: 0.0f32, v: 1.0f32, rgba: white })
     r.i2.push(v_base); r.i2.push(v_base + 1u32); r.i2.push(v_base + 2u32)
     r.i2.push(v_base); r.i2.push(v_base + 2u32); r.i2.push(v_base + 3u32)
-    let overlay_bit: u32 = if r.rt_has_3d_drawn(0u32) { 1u32 } else { 0u32 }
-    r.d2.push(WebDraw2DItem { first_index: i_base, index_count: 6u32, tex_slot: slot, flags: overlay_bit | 2u32 })
+    let active_rt = if r.gpu_rt_mode { r.active_rt_id() } else { 0u32 }
+    if active_rt > 0u32 { r.touch_active_rt_if_resumed() }
+    let overlay_bit: u32 = if r.rt_has_3d_drawn(active_rt) { 1u32 } else { 0u32 }
+    let bcode = web_blend_code(r.blend_mode)
+    let blend_bits = ((bcode & 3u32) << 3u32) | (if (bcode & 4u32) != 0u32 { 64u32 } else { 0u32 })
+    r.d2.push(WebDraw2DItem { first_index: i_base, index_count: 6u32, tex_slot: slot, flags: overlay_bit | 2u32 | blend_bits })
 }
 
 /// Draws a single textured quad with a custom 2D shader.
@@ -4882,6 +5196,7 @@ pub fn WebGpuRecorder.draw_shader_quad_impl(
             .Some(sc) => (sc.x, sc.y, sc.w, sc.h),
             .None => (0i32, 0i32, 0i32, 0i32),
         }
+        r.mark_rt_pass_touched(target_rt)
         r.d2_ex.push(WebDraw2DExItem {
             first_index: i_base,
             index_count: 6u32,
@@ -5353,6 +5668,7 @@ pub fn WebGpuRecorder.emit_retained_mesh_draw_c3d(
     let b3 = r.effective_3d_blend()
     let pbr_flags = pack_c3d_color_flags(c3d_idx1, pack_web_pbr_slots(mut r, live_maps, b3), b3)
     let packed_slot = r.pack_d3_tex_slot(tex_slot, texture, live_maps)
+    r.mark_rt_pass_touched(target_rt)
     r.d3_ex.push(WebDraw3DExItem {
         first_index: 0u32,
         index_count: live_index_count,
@@ -5434,6 +5750,7 @@ priv fn WebGpuRecorder.draw_mesh_slot_legacy_gpu_c3d(
     let b3 = r.effective_3d_blend()
     let pbr_flags = pack_c3d_color_flags(c3d_idx1, pack_web_pbr_slots(mut r, live_maps, b3), b3)
     let packed_slot = r.pack_d3_tex_slot(tex_slot, texture, live_maps)
+    r.mark_rt_pass_touched(target_rt)
     r.d3_ex.push(WebDraw3DExItem {
         first_index: i_base,
         index_count: counts.1.to_u32(),
@@ -5539,6 +5856,7 @@ priv fn WebGpuRecorder.draw_mesh_slot_legacy_gpu_skinned_c3d(
     let b3 = r.effective_3d_blend()
     let pbr_flags = pack_c3d_color_flags(c3d_idx1, pack_web_pbr_slots(mut r, live_maps, b3), b3)
     let packed_slot = r.pack_d3_tex_slot(tex_slot, texture, live_maps)
+    r.mark_rt_pass_touched(target_rt)
     r.d3_ex.push(WebDraw3DExItem {
         first_index: i_base,
         index_count: counts.1.to_u32(),
@@ -5954,14 +6272,17 @@ priv fn export_m15_ext_direct(
     c3d_lens: (u32, u32, u32),
     c2d_lens: (u32, u32, u32),
 ) -> u32 {
+    let total_rt = r.rt_descs.len() + r.rt_reentry_descs.len()
     if r.shadow_d3.len() > out_shadow_d3.len() || r.d3_ex.len() > out_d3_ex.len() { return 0u32 }
     if r.instances.len() > out_inst.len() || r.d2_ex.len() > out_d2_ex.len() { return 0u32 }
-    if r.rt_descs.len() > out_rt_desc.len() || r.postfx_cmds.len() > out_postfx.len() { return 0u32 }
+    if total_rt > out_rt_desc.len() || r.postfx_cmds.len() > out_postfx.len() { return 0u32 }
     for i in 0..r.shadow_d3.len() { out_shadow_d3[i] = r.shadow_d3[i] }
     for i in 0..r.d3_ex.len() { out_d3_ex[i] = r.d3_ex[i] }
     for i in 0..r.instances.len() { out_inst[i] = r.instances[i] }
     for i in 0..r.d2_ex.len() { out_d2_ex[i] = r.d2_ex[i] }
     for i in 0..r.rt_descs.len() { out_rt_desc[i] = r.rt_descs[i] }
+    let base_rt_len = r.rt_descs.len()
+    for i in 0..r.rt_reentry_descs.len() { out_rt_desc[base_rt_len + i] = r.rt_reentry_descs[i] }
     for i in 0..r.postfx_cmds.len() { out_postfx[i] = r.postfx_cmds[i] }
     let env_sky = if r.has_ibl {
         r.ibl_skybox
@@ -5979,7 +6300,7 @@ priv fn export_m15_ext_direct(
         d3_ex_count: r.d3_ex.len().to_u32(),
         inst_count: r.instances.len().to_u32(),
         d2_ex_count: r.d2_ex.len().to_u32(),
-        rt_count: r.rt_descs.len().to_u32(),
+        rt_count: total_rt.to_u32(),
         postfx_count: r.postfx_cmds.len().to_u32(),
         has_skybox: if r.has_skybox { (r.sky_target_rt << 8u32) | 1u32 } else { 0u32 },
         has_shadow: if r.shadow_cfg.enabled { 1u32 } else { 0u32 },
@@ -6010,14 +6331,17 @@ priv fn export_m15_ext_impl(
     c2d_lens: (u32, u32, u32),
 ) -> u32 {
     Shared.with_mutex(state) { mut r =>
+        let total_rt = r.rt_descs.len() + r.rt_reentry_descs.len()
         if r.shadow_d3.len() > out_shadow_d3.len() || r.d3_ex.len() > out_d3_ex.len() { return 0u32 }
         if r.instances.len() > out_inst.len() || r.d2_ex.len() > out_d2_ex.len() { return 0u32 }
-        if r.rt_descs.len() > out_rt_desc.len() || r.postfx_cmds.len() > out_postfx.len() { return 0u32 }
+        if total_rt > out_rt_desc.len() || r.postfx_cmds.len() > out_postfx.len() { return 0u32 }
         for i in 0..r.shadow_d3.len() { out_shadow_d3[i] = r.shadow_d3[i] }
         for i in 0..r.d3_ex.len() { out_d3_ex[i] = r.d3_ex[i] }
         for i in 0..r.instances.len() { out_inst[i] = r.instances[i] }
         for i in 0..r.d2_ex.len() { out_d2_ex[i] = r.d2_ex[i] }
         for i in 0..r.rt_descs.len() { out_rt_desc[i] = r.rt_descs[i] }
+        let base_rt_len = r.rt_descs.len()
+        for i in 0..r.rt_reentry_descs.len() { out_rt_desc[base_rt_len + i] = r.rt_reentry_descs[i] }
         for i in 0..r.postfx_cmds.len() { out_postfx[i] = r.postfx_cmds[i] }
         let env_sky = if r.has_ibl {
             r.ibl_skybox
@@ -6035,7 +6359,7 @@ priv fn export_m15_ext_impl(
             d3_ex_count: r.d3_ex.len().to_u32(),
             inst_count: r.instances.len().to_u32(),
             d2_ex_count: r.d2_ex.len().to_u32(),
-            rt_count: r.rt_descs.len().to_u32(),
+            rt_count: total_rt.to_u32(),
             postfx_count: r.postfx_cmds.len().to_u32(),
             has_skybox: if r.has_skybox { (r.sky_target_rt << 8u32) | 1u32 } else { 0u32 },
             has_shadow: if r.shadow_cfg.enabled { 1u32 } else { 0u32 },
@@ -6447,6 +6771,7 @@ priv fn WebGpuRecorder.draw_skybox_gpu_pass(mut r: WebGpuRecorder, cam: fletch_3
     let fh = r.active_height()
     if fw == 0u32 || fh == 0u32 { return }
     let rt_id = r.active_rt_id()
+    if rt_id > 0u32 { r.mark_rt_pass_touched(rt_id) }
     r.sky_draw_skybox = sky
     r.sky_target_rt = rt_id
     r.has_skybox = true
@@ -6738,9 +7063,7 @@ pub layer fletch_web.GpuPassCanvasLite(width: u32, height: u32): fletch_2d.Draw,
             r.flush_3d_gpu()
             r.flush_2d_gpu()
             if r.render_targets.is_valid(rt) && r.map_rt_slot(rt) > 0u32 {
-                r.resumed_rt_dirty = false
-                r.target_stack.push(rt)
-                r.stamp_rt_pass(rt)
+                r.push_rt_target(rt)
             }
         }
     }
@@ -6749,7 +7072,7 @@ pub layer fletch_web.GpuPassCanvasLite(width: u32, height: u32): fletch_2d.Draw,
             if r.target_stack.len() == 0u64 { return }
             r.flush_3d_gpu()
             r.flush_2d_gpu()
-            let _ = r.target_stack.try_pop()
+            let _ = r.pop_rt_target()
             r.resumed_rt_dirty = r.target_stack.len() > 0u64
         }
     }
@@ -7180,7 +7503,11 @@ priv fn WebGpuPassHandle.h_unload_render_texture(h: WebGpuPassHandle, rt: fletch
         b.rec.flush_2d_gpu()
         let (ok, clear_slot) = b.rec.unload_rt_after_flush(rt, true)
         if clear_slot > 0u32 {
+            let retired = std.mem.replace(mut b.rec.retired_pass_slots, [])
             b.s2d.clear_rt_draws(clear_slot)
+            for ps in retired {
+                if ps != clear_slot { b.s2d.clear_rt_draws(ps) }
+            }
             b.rec.sync_draw_seq_after_clear_with_c2d(mut b.s2d)
         }
         ok
@@ -7194,9 +7521,7 @@ priv fn WebGpuPassHandle.h_begin_texture_mode(h: WebGpuPassHandle, rt: fletch_co
         flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d)
         b.rec.flush_2d_gpu()
         if b.rec.render_targets.is_valid(rt) && b.rec.map_rt_slot(rt) > 0u32 {
-            b.rec.resumed_rt_dirty = false
-            b.rec.target_stack.push(rt)
-            b.rec.stamp_rt_pass(rt)
+            b.rec.push_rt_target(rt)
         }
         true
     }
@@ -7206,7 +7531,7 @@ priv fn WebGpuPassHandle.h_end_texture_mode(h: WebGpuPassHandle) {
         if b.rec.target_stack.len() == 0u64 { return true }
         flush_3d_gpu_with_s3d(mut b.rec, mut b.s3d)
         b.rec.flush_2d_gpu()
-        let _ = b.rec.target_stack.try_pop()
+        let _ = b.rec.pop_rt_target()
         b.rec.resumed_rt_dirty = b.rec.target_stack.len() > 0u64
         true
     }
@@ -8118,7 +8443,14 @@ pub layer fletch_web.GpuCanvas(width: u32, height: u32): fletch_2d.Draw, fletch_
             r.flush_2d()
             let (ok, clear_slot) = r.unload_rt_after_flush(rt, false)
             if clear_slot > 0u32 {
-                Shared.with_mutex(s2d_state) { mut s2d => s2d.clear_rt_draws(clear_slot); r.sync_draw_seq_after_clear_with_c2d(mut s2d) }
+                let retired = std.mem.replace(mut r.retired_pass_slots, [])
+                Shared.with_mutex(s2d_state) { mut s2d =>
+                    s2d.clear_rt_draws(clear_slot)
+                    for ps in retired {
+                        if ps != clear_slot { s2d.clear_rt_draws(ps) }
+                    }
+                    r.sync_draw_seq_after_clear_with_c2d(mut s2d)
+                }
             }
             ok
         }
@@ -8131,9 +8463,7 @@ pub layer fletch_web.GpuCanvas(width: u32, height: u32): fletch_2d.Draw, fletch_
             Shared.with_mutex(s3d_state) { mut s3d => flush_3d_with_s3d(mut r, mut s3d) }
             r.flush_2d()
             if r.render_targets.is_valid(rt) && (!r.gpu_rt_mode || r.map_rt_slot(rt) > 0u32) {
-                r.resumed_rt_dirty = false
-                r.target_stack.push(rt)
-                r.stamp_rt_pass(rt)
+                r.push_rt_target(rt)
             }
         }
     }
@@ -8142,7 +8472,7 @@ pub layer fletch_web.GpuCanvas(width: u32, height: u32): fletch_2d.Draw, fletch_
             if r.target_stack.len() == 0u64 { return }
             Shared.with_mutex(s3d_state) { mut s3d => flush_3d_with_s3d(mut r, mut s3d) }
             r.flush_2d()
-            let .Some(rt) = r.target_stack.try_pop() else { return }
+            let .Some(rt) = r.pop_rt_target() else { return }
             if r.gpu_rt_mode {
                 r.resumed_rt_dirty = r.target_stack.len() > 0u64
                 return

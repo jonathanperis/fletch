@@ -1993,3 +1993,27 @@ test "fletch_2d: zero-alpha pixels preserve blend-mode semantics without GPU-sty
     }
 }
 
+test "fletch_2d: sample_tex_clamped linearizes sRGB, sub-rect PostFX uses local coords, and HDR Screen matches GPU" {
+    let tm = TextureSlotMap.new()
+    let tid = tm.insert(image.Image { w: 2u32, h: 1u32, pixels: [128u8, 128u8, 128u8, 255u8, 128u8, 128u8, 128u8, 255u8] })
+    tm.set_color_space(tid, .Srgb)
+    let c_pt = tm.sample_tex_clamped(tid, 0.25f32, 0.5f32)
+    assert c_pt.r >= 52u8 && c_pt.r <= 58u8
+
+    // CrtScanline at dst.y = 0 vs dst.y = 1 must produce identical scanline modulation.
+    let src_t = tm.insert(gen_image_color(8u32, 8u32, fletch_core.WHITE))
+    let fb_a = Framebuffer.new(16u32, 16u32)
+    let fb_b = Framebuffer.new(16u32, 16u32)
+    let scan = PostFxPass.crt(0.8f32, 0.0f32, 0.0f32)
+    apply_postfx_cpu(mut fb_a, tm, src_t, fletch_core.RectF.new(0.0f32, 0.0f32, 8.0f32, 8.0f32), scan, 0.0f32)
+    apply_postfx_cpu(mut fb_b, tm, src_t, fletch_core.RectF.new(0.0f32, 1.0f32, 8.0f32, 8.0f32), scan, 0.0f32)
+    assert fb_a.get_pixel(2u32, 2u32).r == fb_b.get_pixel(2u32, 3u32).r
+
+    // HDR Screen with dr = 2.0, sr = 0.5 computes sr * (1 - dr) + dr = 1.5 (unclamped ONE_MINUS_DST_COLOR).
+    let hfb = Framebuffer.new_hdr(2u32, 2u32)
+    hfb.set_pixel_hdr(0, 0, 2.0f32, 0.0f32, 0.0f32, 1.0f32)
+    hfb.blend = .Screen
+    hfb.set_pixel_hdr(0, 0, 0.5f32, 0.0f32, 0.0f32, 1.0f32)
+    assert std.f32.abs(hfb.hdr_pixels[0u64] - 1.5f32) < 1e-4f32
+}
+

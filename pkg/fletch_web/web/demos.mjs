@@ -3,6 +3,7 @@ import {
   M15_DEFAULT_LIMITS,
   M15_EXT3D_BYTES,
   allocM15Scratch,
+  attachWebInputListeners,
   createAudioStreamer,
   createM15WebRenderer,
   freeM15Scratch,
@@ -136,7 +137,7 @@ const SHOWCASE_DEMO_LIMITS = {
   maxV2: 8192, maxI2: 24576, maxD2: 128,
   maxTd: 64, maxTp: 4194304,
   maxSd3: 256, maxD3x: 512, maxInst: 512,
-  maxD2x: 128, maxRtd: 16, maxPfx: 24,
+  maxD2x: 128, maxRtd: 32, maxPfx: 24,
 };
 
 function allocNebulaScratch(e) {
@@ -939,18 +940,18 @@ export async function mountShowcaseWeb({
       const eh = new Uint32Array(e.memory.buffer, s.ehdr.p, 16);
       const tCounts = new Uint32Array(e.memory.buffer, tc.p, 4);
       const extBytes = readM15Ext3D(e.memory, ext3.p);
-      const descs = readM15Shader3DDescs(e.memory, cdesc.p, eh[10]);
-      const draws = readM15Shader3DDraws(e.memory, cdraw.p, eh[11]);
-      const src = new Uint8Array(e.memory.buffer, csrc.p, eh[12]).slice();
-      const c2dDescC = eh[14] & 0xFFFF;
-      const c2dDrawC = eh[14] >>> 16;
-      const c2dSrcB = eh[15];
+      const descs = readM15Shader3DDescs(e.memory, cdesc.p, Math.min(eh[10], 16));
+      const draws = readM15Shader3DDraws(e.memory, cdraw.p, Math.min(eh[11], 32));
+      const src = new Uint8Array(e.memory.buffer, csrc.p, Math.min(eh[12], 262144)).slice();
+      const c2dDescC = Math.min(eh[14] & 0xFFFF, 8);
+      const c2dDrawC = Math.min(eh[14] >>> 16, 8);
+      const c2dSrcB = Math.min(eh[15], 65536);
       const descs2 = c2dDescC > 0 ? readM15Shader2DDescs(e.memory, c2desc.p, c2dDescC) : [];
       const draws2 = c2dDrawC > 0 ? readM15Shader2DDraws(e.memory, c2draw.p, c2dDrawC) : new Uint8Array(0);
       const src2 = c2dSrcB > 0 ? new Uint8Array(e.memory.buffer, c2src.p, c2dSrcB).slice() : new Uint8Array(0);
-      const v3Tangs = tCounts[0] > 0 ? new Float32Array(e.memory.buffer, v3t.p, tCounts[0]).slice() : new Float32Array(0);
-      const mDescs = tCounts[1] > 0 ? readM15TangentMeshDescs(e.memory, tmd.p, tCounts[1]) : [];
-      const mTangs = tCounts[2] > 0 ? new Float32Array(e.memory.buffer, tmt.p, tCounts[2]).slice() : new Float32Array(0);
+      const v3Tangs = tCounts[0] > 0 ? new Float32Array(e.memory.buffer, v3t.p, Math.min(tCounts[0], lim.maxV3 * 4)).slice() : new Float32Array(0);
+      const mDescs = tCounts[1] > 0 ? readM15TangentMeshDescs(e.memory, tmd.p, Math.min(tCounts[1], 8)) : [];
+      const mTangs = tCounts[2] > 0 ? new Float32Array(e.memory.buffer, tmt.p, Math.min(tCounts[2], lim.maxV3 * 4)).slice() : new Float32Array(0);
       backend.setExt3D(extBytes);
       backend.syncShaders3D(descs, src, draws);
       backend.syncShaders2D(descs2, src2, draws2);
@@ -1110,9 +1111,9 @@ export async function mountLanternHollowWeb({
     const wasmBuildMs = performance.now() - wt0;
     if (ok) {
       const eh = new Uint32Array(e.memory.buffer, s.ehdr.p, 16);
-      const c2dDescC = eh[14] & 0xFFFF;
-      const c2dDrawC = eh[14] >>> 16;
-      const c2dSrcB = eh[15];
+      const c2dDescC = Math.min(eh[14] & 0xFFFF, 16);
+      const c2dDrawC = Math.min(eh[14] >>> 16, 32);
+      const c2dSrcB = Math.min(eh[15], 131072);
       const descs2 = c2dDescC > 0 ? readM15Shader2DDescs(e.memory, c2desc.p, c2dDescC) : [];
       const draws2 = c2dDrawC > 0 ? readM15Shader2DDraws(e.memory, c2draw.p, c2dDrawC) : new Uint8Array(0);
       const src2 = c2dSrcB > 0 ? new Uint8Array(e.memory.buffer, c2src.p, c2dSrcB).slice() : new Uint8Array(0);
@@ -1159,6 +1160,121 @@ export async function mountLanternHollowWeb({
     startAudioStream: (sr = 48000) => audioHost.streamer.start(sr),
     stopAudioStream: () => audioHost.streamer.stop(),
     isAudioStreaming: () => audioHost.streamer.isStreaming(),
+    dispose,
+  };
+}
+
+function createCanvas2dBackend(canvas, width, height, e) {
+  const ctx = canvas.getContext("2d");
+  const byteLen = width * height * 4;
+  let fbPtr = e.blood_alloc(byteLen, 16) >>> 0;
+  if (!fbPtr) throw new Error("blood_alloc failed for framebuffer");
+  return {
+    name: "canvas2d",
+    render(_e, _p, tick) {
+      e.fletch_web_render_demo_rgba(width, height, tick >>> 0, fbPtr, byteLen);
+      const view = new Uint8ClampedArray(e.memory.buffer, fbPtr, byteLen);
+      ctx.putImageData(new ImageData(new Uint8ClampedArray(view), width, height), 0, 0);
+    },
+    dispose() {
+      if (fbPtr) { e.blood_free(fbPtr, byteLen); fbPtr = 0; }
+    },
+  };
+}
+
+export async function mountFletchWeb({
+  wasmUrl,
+  canvas,
+  width = 320,
+  height = 240,
+  preferredBackend = "auto",
+  onFrame = null,
+  onAudioStop = null,
+}) {
+  const e = await instantiateDemoWasm(wasmUrl);
+  canvas.width = width;
+  canvas.height = height;
+  let backend = null;
+  let m15Scratch = null;
+  let inputCtl = null;
+  if (preferredBackend !== "canvas2d") {
+    try {
+      m15Scratch = allocM15Scratch(e);
+      backend = await createM15WebRenderer({ canvas, width, height, preferredBackend, onFallback: (ev) => { if (ev?.canvas) inputCtl?.rebindCanvas(ev.canvas); } });
+    } catch (err) {
+      if (m15Scratch) { freeM15Scratch(e, m15Scratch); m15Scratch = null; }
+      if (preferredBackend !== "auto") throw err;
+    }
+  }
+  if (!backend && (preferredBackend === "auto" || preferredBackend === "canvas2d")) {
+    backend = createCanvas2dBackend(canvas, width, height, e);
+  }
+  if (!backend) throw new Error(`requested backend "${preferredBackend}" unavailable`);
+  inputCtl = attachWebInputListeners(backend.canvas || canvas);
+  let tick = 0, rafId = 0, audioCtx = null, disposed = false, tonePhase = 0;
+  let tonePtr = 0, toneCap = 0;
+  const step = () => {
+    if (disposed) return;
+    inputCtl.pollGamepads();
+    if (m15Scratch) backend.render(e, m15Scratch, tick >>> 0);
+    else backend.render(e, null, tick >>> 0);
+    if (disposed) return;
+    if (onFrame) onFrame(tick >>> 0);
+    tick = (tick + 1) >>> 0;
+    rafId = requestAnimationFrame(step);
+  };
+  const mixTone = (frames = 4096, sr = 48000, freq = 440, cont = false) => {
+    if (disposed) return null;
+    const floats = frames * 2, bytes = floats * 4;
+    if (bytes > toneCap) {
+      if (tonePtr) e.blood_free(tonePtr, toneCap);
+      tonePtr = e.blood_alloc(bytes, 16) >>> 0;
+      toneCap = tonePtr ? bytes : 0;
+    }
+    if (!tonePtr) throw new Error("blood_alloc failed for PCM buffer");
+    if (cont && typeof e.fletch_web_mix_sine_stereo_phase === "function") {
+      tonePhase = e.fletch_web_mix_sine_stereo_phase(sr, freq, tonePhase, tonePtr, floats);
+    } else {
+      e.fletch_web_mix_sine_stereo(sr, freq, tonePtr, floats);
+    }
+    return new Float32Array(e.memory.buffer, tonePtr, floats).slice();
+  };
+  const playTestTone = (freq = 440, sr = 48000, frames = 4800) => {
+    if (disposed) return;
+    if (!audioCtx) audioCtx = new AudioContext({ sampleRate: sr });
+    const pcm = mixTone(frames, sr, freq, false);
+    if (!pcm) return;
+    const buf = audioCtx.createBuffer(2, frames, sr);
+    const l = buf.getChannelData(0), r = buf.getChannelData(1);
+    for (let i = 0; i < frames; i++) { l[i] = pcm[i * 2]; r[i] = pcm[i * 2 + 1]; }
+    const src = audioCtx.createBufferSource();
+    src.buffer = buf; src.connect(audioCtx.destination); src.start();
+  };
+  const audioStreamer = createAudioStreamer(
+    (sr) => (audioCtx || (audioCtx = new AudioContext({ sampleRate: sr }))),
+    (frames, sr) => mixTone(frames, sr, 440, true),
+    (sr) => playTestTone(440, sr, 4800),
+    onAudioStop,
+  );
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    cancelAnimationFrame(rafId);
+    audioStreamer.stop(true);
+    inputCtl.dispose();
+    if (tonePtr) { e.blood_free(tonePtr, toneCap); tonePtr = 0; toneCap = 0; }
+    backend.dispose();
+    if (m15Scratch) freeM15Scratch(e, m15Scratch);
+    if (audioCtx) { try { Promise.resolve(audioCtx.close()).catch(() => {}); } catch {} audioCtx = null; }
+  };
+  try { step(); } catch (err) { dispose(); throw err; }
+  return {
+    backend: backend.name,
+    input: inputCtl.state,
+    playTestTone,
+    startAudioStream: (sr = 48000) => audioStreamer.start(sr),
+    stopAudioStream: () => { tonePhase = 0; audioStreamer.stop(); },
+    isAudioStreaming: () => audioStreamer.isStreaming(),
     dispose,
   };
 }
