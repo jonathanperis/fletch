@@ -1937,7 +1937,14 @@ static LRESULT CALLBACK fletch_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                             ImmGetCompositionStringW(himc, GCS_COMPSTR, wbuf, (DWORD)(wcount * sizeof(wchar_t)));
                             int ulen = WideCharToMultiByte(CP_UTF8, 0u, wbuf, (int)wcount, c->ime_preedit, 511, NULL, NULL);
                             c->ime_preedit[ulen > 0 ? ulen : 0] = '\0';
-                            c->ime_cursor = (ulen > 0) ? (uint32_t)ulen : 0u;
+                            LONG cur_w = ImmGetCompositionStringW(himc, GCS_CURSORPOS, NULL, 0);
+                            if (cur_w > 0 && ulen > 0) {
+                                int cw_clamped = ((size_t)cur_w < wcount) ? (int)cur_w : (int)wcount;
+                                int ucur = WideCharToMultiByte(CP_UTF8, 0u, wbuf, cw_clamped, NULL, 0, NULL, NULL);
+                                c->ime_cursor = (ucur > 0 && ucur <= ulen) ? (uint32_t)ucur : (uint32_t)ulen;
+                            } else {
+                                c->ime_cursor = (cur_w == 0) ? 0u : ((ulen > 0) ? (uint32_t)ulen : 0u);
+                            }
                         } else {
                             c->ime_preedit[0] = '\0';
                             c->ime_cursor = 0u;
@@ -4670,6 +4677,7 @@ static int win_submit_common(
                 ID3D11DeviceContext_PSSetShaderResources(c->ic, 3u, 3u, null_pbr);
             }
             ID3D11DeviceContext_PSSetShaderResources(c->ic, 0u, 2u, null_srvs);
+            ID3D11DeviceContext_PSSetShaderResources(c->ic, 6u, 1u, &null_srv);
         }
     } else {
         FletchWinUniforms2D u2;
@@ -6827,7 +6835,15 @@ uint64_t fletch_win_audio_create(uint32_t sample_rate, int32_t headless_null) {
     if (!headless_null) {
         a->init_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
         a->reopen_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
-        if (a->init_ev != NULL && a->stop_ev != NULL && a->reopen_ev != NULL) {
+        if (a->init_ev == NULL || a->stop_ev == NULL || a->reopen_ev == NULL) {
+            if (a->reopen_ev != NULL) CloseHandle(a->reopen_ev);
+            if (a->init_ev != NULL) CloseHandle(a->init_ev);
+            if (a->stop_ev != NULL) CloseHandle(a->stop_ev);
+            fletch_spsc_destroy(&a->spsc);
+            fletch_aligned64_free(a);
+            return 0u;
+        }
+        {
             InterlockedIncrement(&a->ref_count);
             a->worker = CreateThread(NULL, 0u, fletch_win_audio_worker, a, 0u, NULL);
             if (a->worker != NULL) {
@@ -6979,6 +6995,20 @@ int32_t fletch_win_clipboard_get(uint8_t *out_utf8, size_t cap) {
                 if (needed > 0 && (size_t)needed <= cap) {
                     int wrote = WideCharToMultiByte(CP_UTF8, 0u, ws, wlen, (char *)out_utf8, needed, NULL, NULL);
                     if (wrote > 0) out_n = (int32_t)wrote;
+                } else if (needed > 0) {
+                    char *tmp = (char *)malloc((size_t)needed);
+                    if (tmp != NULL) {
+                        int wrote = WideCharToMultiByte(CP_UTF8, 0u, ws, wlen, tmp, needed, NULL, NULL);
+                        if (wrote > 0) {
+                            size_t cp = cap < (size_t)wrote ? cap : (size_t)wrote;
+                            while (cp > 0u && cp < (size_t)wrote && (((unsigned char)tmp[cp]) & 0xC0u) == 0x80u) {
+                                cp -= 1u;
+                            }
+                            if (cp > 0u) memcpy(out_utf8, tmp, cp);
+                            out_n = (cp > (size_t)INT32_MAX) ? INT32_MAX : (int32_t)cp;
+                        }
+                        free(tmp);
+                    }
                 }
             }
             GlobalUnlock(h);

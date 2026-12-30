@@ -1,6 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 // Linux backend shim (Wayland/X11 + Vulkan probe + PulseAudio/ALSA).
-// Optional desktop headers are probed via `__has_include` and emitted through ELF `.deplibs`
+// Optional desktop headers are probed via `__has_include` and linked via `libs:` in package.blood
 // so headless CI builds stay clean while full desktop environments get live backends.
 #include <dlfcn.h>
 #include <errno.h>
@@ -31,7 +31,6 @@
 #if defined(__has_include)
 #if __has_include(<wayland-client.h>)
 #define FLETCH_HAVE_WAYLAND 1
-#include <unistd.h>
 #include <wayland-client.h>
 FLETCH_LINUX_DEP_LIB("wayland-client");
 #endif
@@ -831,6 +830,7 @@ static void wl_ptr_motion(
 ) {
     (void)ptr; (void)time_ms;
     FletchLinuxWindow *win = (FletchLinuxWindow *)data;
+    if (win == NULL || win->cursor_locked) return;
     linux_push_event(
         win,
         FLETCH_EV_MOUSE_MOVE,
@@ -854,6 +854,8 @@ static void wl_ptr_button(
     if (button == 0x110u) code = 0u;
     else if (button == 0x111u) code = 1u;
     else if (button == 0x112u) code = 2u;
+    else if (button == 0x113u) code = 3u;
+    else if (button == 0x114u) code = 4u;
     linux_push_event(
         win,
         state != 0u ? FLETCH_EV_MOUSE_DOWN : FLETCH_EV_MOUSE_UP,
@@ -997,6 +999,7 @@ static void wl_touch_down(
 ) {
     (void)touch; (void)serial; (void)time_ms; (void)surface;
     FletchLinuxWindow *win = (FletchLinuxWindow *)data;
+    if (win == NULL || win->cursor_locked) return;
     linux_push_event(win, FLETCH_EV_TOUCH_DOWN, (uint32_t)id, (float)wl_fixed_to_double(x), (float)wl_fixed_to_double(y));
 }
 
@@ -1009,6 +1012,7 @@ static void wl_touch_up(
 ) {
     (void)touch; (void)serial; (void)time_ms;
     FletchLinuxWindow *win = (FletchLinuxWindow *)data;
+    if (win == NULL || win->cursor_locked) return;
     linux_push_event(win, FLETCH_EV_TOUCH_UP, (uint32_t)id, 0.0f, 0.0f);
 }
 
@@ -1022,6 +1026,7 @@ static void wl_touch_motion(
 ) {
     (void)touch; (void)time_ms;
     FletchLinuxWindow *win = (FletchLinuxWindow *)data;
+    if (win == NULL || win->cursor_locked) return;
     linux_push_event(win, FLETCH_EV_TOUCH_MOVE, (uint32_t)id, (float)wl_fixed_to_double(x), (float)wl_fixed_to_double(y));
 }
 
@@ -1032,6 +1037,7 @@ static void wl_touch_frame(void *data, struct wl_touch *touch) {
 static void wl_touch_cancel(void *data, struct wl_touch *touch) {
     (void)touch;
     FletchLinuxWindow *win = (FletchLinuxWindow *)data;
+    if (win == NULL || win->cursor_locked) return;
     linux_push_event(win, FLETCH_EV_TOUCH_CANCEL, 0u, 0.0f, 0.0f);
 }
 
@@ -1092,6 +1098,7 @@ static void xdg_toplevel_configure_cb(
 static void xdg_toplevel_close_cb(void *data, struct xdg_toplevel *tl) {
     (void)tl;
     FletchLinuxWindow *win = (FletchLinuxWindow *)data;
+    if (win == NULL || win->cursor_locked) return;
     linux_push_event(win, FLETCH_EV_CLOSE, 0u, 0.0f, 0.0f);
 }
 
@@ -2365,7 +2372,7 @@ uint32_t fletch_linux_poll_events(uint64_t handle, FletchLinuxEvent *out_events,
                     } else if (b == 7u) {
                         linux_push_event(win, FLETCH_EV_MOUSE_WHEEL, 0u, 1.0f, 0.0f);
                     } else {
-                        uint32_t code = (b == 1u) ? 0u : (b == 3u) ? 1u : (b == 2u) ? 2u : (uint32_t)b;
+                        uint32_t code = (b == 1u) ? 0u : (b == 3u) ? 1u : (b == 2u) ? 2u : (b == 8u) ? 3u : (b == 9u) ? 4u : (uint32_t)b;
                         linux_push_event(win, FLETCH_EV_MOUSE_DOWN, code, (float)xev.xbutton.x, (float)xev.xbutton.y);
                     }
                     break;
@@ -2373,7 +2380,7 @@ uint32_t fletch_linux_poll_events(uint64_t handle, FletchLinuxEvent *out_events,
                 case ButtonRelease: {
                     unsigned int b = xev.xbutton.button;
                     if (b != 4u && b != 5u && b != 6u && b != 7u) {
-                        uint32_t code = (b == 1u) ? 0u : (b == 3u) ? 1u : (b == 2u) ? 2u : (uint32_t)b;
+                        uint32_t code = (b == 1u) ? 0u : (b == 3u) ? 1u : (b == 2u) ? 2u : (b == 8u) ? 3u : (b == 9u) ? 4u : (uint32_t)b;
                         linux_push_event(win, FLETCH_EV_MOUSE_UP, code, (float)xev.xbutton.x, (float)xev.xbutton.y);
                     }
                     break;
@@ -3410,14 +3417,13 @@ int32_t fletch_linux_clipboard_set(const uint8_t *utf8, size_t len) {
             char *sargv[] = { (char *)"xsel", (char *)"--clipboard", (char *)"--input", NULL };
             if (fletch_linux_run_stdin(sargv, src, len)) ok = 1;
         }
-        if (!ok) return 0;
     }
     (void)pthread_mutex_lock(&g_fletch_clip_mu);
     size_t cp = len < sizeof(g_fletch_clip_buf) ? len : sizeof(g_fletch_clip_buf);
     if (cp > 0u) memcpy(g_fletch_clip_buf, src, cp);
     g_fletch_clip_len = cp;
     (void)pthread_mutex_unlock(&g_fletch_clip_mu);
-    return 1;
+    return ok ? 1 : 0;
 }
 
 static int fletch_linux_hex_digit(uint8_t b) {
@@ -4170,10 +4176,19 @@ int32_t fletch_linux_file_dialog_poll(uint8_t *out_utf8, size_t cap, int32_t *ou
             (void)close(g_fletch_dlg_fd);
             g_fletch_dlg_fd = -1;
             g_fletch_dlg_pid = -1;
+            int dlg_trunc = (g_fletch_dlg_len == sizeof(g_fletch_dlg_buf) &&
+                g_fletch_dlg_buf[g_fletch_dlg_len - 1u] != '\n' &&
+                g_fletch_dlg_buf[g_fletch_dlg_len - 1u] != '\r');
             while (g_fletch_dlg_len > 0u && (g_fletch_dlg_buf[g_fletch_dlg_len - 1u] == '\n' || g_fletch_dlg_buf[g_fletch_dlg_len - 1u] == '\r')) {
                 g_fletch_dlg_len -= 1u;
             }
-            g_fletch_dlg_status = (WIFEXITED(status) && WEXITSTATUS(status) == 0 && g_fletch_dlg_len > 0u) ? 2 : 3;
+            if (dlg_trunc) {
+                fprintf(stderr, "fletch_linux: file dialog path exceeds %zu-byte internal buffer\n", sizeof(g_fletch_dlg_buf) - 1u);
+                g_fletch_dlg_len = 0u;
+                g_fletch_dlg_status = 3;
+            } else {
+                g_fletch_dlg_status = (WIFEXITED(status) && WEXITSTATUS(status) == 0 && g_fletch_dlg_len > 0u) ? 2 : 3;
+            }
         } else if (wp < 0) {
             (void)close(g_fletch_dlg_fd);
             g_fletch_dlg_fd = -1;
@@ -4354,9 +4369,15 @@ void fletch_linux_set_cursor_locked(uint64_t handle, int32_t locked) {
         return;
     }
 #endif
-    win->cursor_locked = want;
 #if FLETCH_HAVE_WAYLAND
-    wl_sync_pointer_lock(win);
+    if (win->backend == FLETCH_BACKEND_WAYLAND) {
+        win->cursor_locked = (want && win->wl_pc_mgr != NULL && win->wl_rpm_mgr != NULL) ? 1 : 0;
+        wl_sync_pointer_lock(win);
+    } else {
+        win->cursor_locked = want;
+    }
+#else
+    win->cursor_locked = want;
 #endif
     fletch_linux_sync_cursor_visibility(handle, win);
 }
@@ -4384,6 +4405,12 @@ void fletch_linux_set_title(uint64_t handle, const char *title) {
 void fletch_linux_set_size(uint64_t handle, uint32_t w, uint32_t h) {
     if (handle == 0u || w == 0u || h == 0u) return;
     FletchLinuxWindow *win = (FletchLinuxWindow *)(uintptr_t)handle;
+#if FLETCH_HAVE_WAYLAND
+    if (win->backend == FLETCH_BACKEND_WAYLAND) {
+        // Wayland compositors govern toplevel size; wait for xdg_toplevel.configure.
+        return;
+    }
+#endif
     win->width = w;
     win->height = h;
 #if FLETCH_HAVE_VK_RENDER

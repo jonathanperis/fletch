@@ -45,7 +45,7 @@ static const struct wl_interface fletch_zwp_locked_pointer_v1_interface;
 static const struct wl_interface fletch_zwp_relative_pointer_manager_v1_interface;
 static const struct wl_interface fletch_zwp_relative_pointer_v1_interface;
 
-static const struct wl_interface *fletch_xdg_types[32] = {
+static const struct wl_interface *fletch_xdg_types[41] = {
     NULL,
     NULL,
     NULL,
@@ -76,6 +76,15 @@ static const struct wl_interface *fletch_xdg_types[32] = {
     NULL,
     &fletch_zwp_relative_pointer_v1_interface,
     &wl_pointer_interface,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    &wl_seat_interface,
+    NULL,
+    NULL,
     NULL,
 };
 
@@ -119,7 +128,7 @@ static const struct wl_message fletch_xdg_toplevel_requests[] = {
     { "set_parent", "?o", fletch_xdg_types + 11 },
     { "set_title", "s", fletch_xdg_types + 0 },
     { "set_app_id", "s", fletch_xdg_types + 0 },
-    { "show_window_menu", "ouii", fletch_xdg_types + 12 },
+    { "show_window_menu", "ouii", fletch_xdg_types + 36 },
     { "move", "ou", fletch_xdg_types + 12 },
     { "resize", "ouu", fletch_xdg_types + 12 },
     { "set_max_size", "ii", fletch_xdg_types + 0 },
@@ -457,7 +466,7 @@ static const struct wl_message fletch_zwp_rp_requests[] = {
 };
 
 static const struct wl_message fletch_zwp_rp_events[] = {
-    { "relative_motion", "uuffff", fletch_xdg_types + 0 },
+    { "relative_motion", "uuffff", fletch_xdg_types + 30 },
 };
 
 static const struct wl_interface fletch_zwp_relative_pointer_v1_interface = {
