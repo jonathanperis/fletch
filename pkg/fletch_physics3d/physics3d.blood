@@ -1642,6 +1642,10 @@ pub fn physics3d_solve_contacts(
 
             let pa = if is_terrain { c.point } else { bodies[ia].pos }
             let qa = if is_terrain { math.Quat.IDENTITY } else { bodies[ia].rot }
+            let lock_la = if is_terrain { 0u8 } else { bodies[ia].lock_lin_axes }
+            let lock_aa = if is_terrain { 0u8 } else { bodies[ia].lock_ang_axes }
+            let lock_lb = bodies[ib].lock_lin_axes
+            let lock_ab = bodies[ib].lock_ang_axes
             let va = if is_terrain { math.Vec3.ZERO } else { bodies[ia].vel }
             let wa = if is_terrain { math.Vec3.ZERO } else { bodies[ia].ang_vel }
             let inv_ia = if is_terrain { math.Vec3.ZERO } else { bodies[ia].inv_inertia_local }
@@ -1660,11 +1664,9 @@ pub fn physics3d_solve_contacts(
             let vn = rv.dot(unit_n)
             if !std.f32.is_finite(vn) { continue }
 
-            let ra_cn = if is_terrain { math.Vec3.ZERO } else { ra.cross(unit_n) }
-            let rb_cn = rb.cross(unit_n)
-            let ang_ta = if is_terrain { 0.0f32 } else { world_inv_inertia_mul(qa, inv_ia, ra_cn).cross(ra).dot(unit_n) }
-            let ang_tb = world_inv_inertia_mul(qb, inv_ib, rb_cn).cross(rb).dot(unit_n)
-            let denom = inv_ma + inv_mb + ang_ta + ang_tb
+            let ang_ta = if is_terrain { 0.0f32 } else { apply_axis_lock_v3(world_inv_inertia_mul(qa, inv_ia, apply_axis_lock_v3(ra.cross(unit_n), lock_aa)), lock_aa).cross(ra).dot(unit_n) }
+            let ang_tb = apply_axis_lock_v3(world_inv_inertia_mul(qb, inv_ib, apply_axis_lock_v3(rb.cross(unit_n), lock_ab)), lock_ab).cross(rb).dot(unit_n)
+            let denom = eff_inv_m_along(inv_ma, lock_la, unit_n) + eff_inv_m_along(inv_mb, lock_lb, unit_n) + ang_ta + ang_tb
             if denom <= 1e-8f32 || !std.f32.is_finite(denom) { continue }
 
             let old_jn = solver_states[ci].jn_acc
@@ -1674,10 +1676,10 @@ pub fn physics3d_solve_contacts(
             let apply_jn = new_jn - old_jn
             let imp = unit_n.scale(apply_jn)
 
-            let nva = va.sub(imp.scale(inv_ma))
-            let nwa = if is_terrain { math.Vec3.ZERO } else { wa.sub(world_inv_inertia_mul(qa, inv_ia, ra.cross(imp))) }
-            let nvb = vb.add(imp.scale(inv_mb))
-            let nwb = wb.add(world_inv_inertia_mul(qb, inv_ib, rb.cross(imp)))
+            let nva = apply_axis_lock_v3(va.sub(apply_axis_lock_v3(imp.scale(inv_ma), lock_la)), lock_la)
+            let nwa = if is_terrain { math.Vec3.ZERO } else { apply_axis_lock_v3(wa.sub(apply_axis_lock_v3(world_inv_inertia_mul(qa, inv_ia, apply_axis_lock_v3(ra.cross(imp), lock_aa)), lock_aa)), lock_aa) }
+            let nvb = apply_axis_lock_v3(vb.add(apply_axis_lock_v3(imp.scale(inv_mb), lock_lb)), lock_lb)
+            let nwb = apply_axis_lock_v3(wb.add(apply_axis_lock_v3(world_inv_inertia_mul(qb, inv_ib, apply_axis_lock_v3(rb.cross(imp), lock_ab)), lock_ab)), lock_ab)
 
             // Accumulated sequential 2-axis tangent Coulomb disk friction (runs even when djn == 0 if jn_acc > 0).
             let new_jt1 = solver_states[ci].jt1_acc
@@ -1686,21 +1688,21 @@ pub fn physics3d_solve_contacts(
                 let mu = std.f32.sqrt(std.f32.max(fric_a * fric_b, 0.0f32))
                 let max_jt = new_jn * mu
                 let (t1, t2) = tangent_basis(unit_n)
-                let d1 = inv_ma + inv_mb
-                    + (if is_terrain { 0.0f32 } else { world_inv_inertia_mul(qa, inv_ia, ra.cross(t1)).cross(ra).dot(t1) })
-                    + world_inv_inertia_mul(qb, inv_ib, rb.cross(t1)).cross(rb).dot(t1)
+                let d1 = eff_inv_m_along(inv_ma, lock_la, t1) + eff_inv_m_along(inv_mb, lock_lb, t1)
+                    + (if is_terrain { 0.0f32 } else { apply_axis_lock_v3(world_inv_inertia_mul(qa, inv_ia, apply_axis_lock_v3(ra.cross(t1), lock_aa)), lock_aa).cross(ra).dot(t1) })
+                    + apply_axis_lock_v3(world_inv_inertia_mul(qb, inv_ib, apply_axis_lock_v3(rb.cross(t1), lock_ab)), lock_ab).cross(rb).dot(t1)
                 let rv_t1 = nvb.add(nwb.cross(rb)).sub(nva.add(nwa.cross(ra)))
                 let djt1 = if d1 > 1e-8f32 { -rv_t1.dot(t1) / d1 } else { 0.0f32 }
                 let tmp_f1 = t1.scale(djt1)
-                let tva = nva.sub(tmp_f1.scale(inv_ma))
-                let twa = if is_terrain { math.Vec3.ZERO } else { nwa.sub(world_inv_inertia_mul(qa, inv_ia, ra.cross(tmp_f1))) }
-                let tvb = nvb.add(tmp_f1.scale(inv_mb))
-                let twb = nwb.add(world_inv_inertia_mul(qb, inv_ib, rb.cross(tmp_f1)))
+                let tva = nva.sub(apply_axis_lock_v3(tmp_f1.scale(inv_ma), lock_la))
+                let twa = if is_terrain { math.Vec3.ZERO } else { nwa.sub(apply_axis_lock_v3(world_inv_inertia_mul(qa, inv_ia, apply_axis_lock_v3(ra.cross(tmp_f1), lock_aa)), lock_aa)) }
+                let tvb = nvb.add(apply_axis_lock_v3(tmp_f1.scale(inv_mb), lock_lb))
+                let twb = nwb.add(apply_axis_lock_v3(world_inv_inertia_mul(qb, inv_ib, apply_axis_lock_v3(rb.cross(tmp_f1), lock_ab)), lock_ab))
 
                 // Update relative velocity after t1 impulse before solving t2 (handles K12 coupling, S09).
-                let d2 = inv_ma + inv_mb
-                    + (if is_terrain { 0.0f32 } else { world_inv_inertia_mul(qa, inv_ia, ra.cross(t2)).cross(ra).dot(t2) })
-                    + world_inv_inertia_mul(qb, inv_ib, rb.cross(t2)).cross(rb).dot(t2)
+                let d2 = eff_inv_m_along(inv_ma, lock_la, t2) + eff_inv_m_along(inv_mb, lock_lb, t2)
+                    + (if is_terrain { 0.0f32 } else { apply_axis_lock_v3(world_inv_inertia_mul(qa, inv_ia, apply_axis_lock_v3(ra.cross(t2), lock_aa)), lock_aa).cross(ra).dot(t2) })
+                    + apply_axis_lock_v3(world_inv_inertia_mul(qb, inv_ib, apply_axis_lock_v3(rb.cross(t2), lock_ab)), lock_ab).cross(rb).dot(t2)
                 let rv_t2 = tvb.add(twb.cross(rb)).sub(tva.add(twa.cross(ra)))
                 let djt2 = if d2 > 1e-8f32 { -rv_t2.dot(t2) / d2 } else { 0.0f32 }
 
@@ -1716,10 +1718,10 @@ pub fn physics3d_solve_contacts(
                 let app2 = cand2 - new_jt2
                 let f_imp = t1.scale(app1).add(t2.scale(app2))
                 if f_imp.is_finite() {
-                    nva = nva.sub(f_imp.scale(inv_ma))
-                    if !is_terrain { nwa = nwa.sub(world_inv_inertia_mul(qa, inv_ia, ra.cross(f_imp))) }
-                    nvb = nvb.add(f_imp.scale(inv_mb))
-                    nwb = nwb.add(world_inv_inertia_mul(qb, inv_ib, rb.cross(f_imp)))
+                    nva = apply_axis_lock_v3(nva.sub(apply_axis_lock_v3(f_imp.scale(inv_ma), lock_la)), lock_la)
+                    if !is_terrain { nwa = apply_axis_lock_v3(nwa.sub(apply_axis_lock_v3(world_inv_inertia_mul(qa, inv_ia, apply_axis_lock_v3(ra.cross(f_imp), lock_aa)), lock_aa)), lock_aa) }
+                    nvb = apply_axis_lock_v3(nvb.add(apply_axis_lock_v3(f_imp.scale(inv_mb), lock_lb)), lock_lb)
+                    nwb = apply_axis_lock_v3(nwb.add(apply_axis_lock_v3(world_inv_inertia_mul(qb, inv_ib, apply_axis_lock_v3(rb.cross(f_imp), lock_ab)), lock_ab)), lock_ab)
                     new_jt1 = cand1
                     new_jt2 = cand2
                 }
@@ -1727,11 +1729,11 @@ pub fn physics3d_solve_contacts(
             let b_ok = nvb.is_finite() && nwb.is_finite()
             let a_ok = is_terrain || (nva.is_finite() && nwa.is_finite())
             if b_ok && a_ok {
-                bodies[ib].vel = apply_axis_lock_v3(nvb, bodies[ib].lock_lin_axes)
-                bodies[ib].ang_vel = apply_axis_lock_v3(nwb, bodies[ib].lock_ang_axes)
+                bodies[ib].vel = nvb
+                bodies[ib].ang_vel = nwb
                 if !is_terrain && ia < b_len {
-                    bodies[ia].vel = apply_axis_lock_v3(nva, bodies[ia].lock_lin_axes)
-                    bodies[ia].ang_vel = apply_axis_lock_v3(nwa, bodies[ia].lock_ang_axes)
+                    bodies[ia].vel = nva
+                    bodies[ia].ang_vel = nwa
                 }
                 solver_states[ci].jn_acc = new_jn
                 solver_states[ci].jt1_acc = new_jt1
@@ -1761,7 +1763,9 @@ pub fn physics3d_solve_contacts(
         }
         let inv_ma = if is_terrain { 0.0f32 } else { bodies[ia].inv_mass }
         let inv_mb = bodies[ib].inv_mass
-        let inv_sum = inv_ma + inv_mb
+        let lock_la = if is_terrain { 0u8 } else { bodies[ia].lock_lin_axes }
+        let lock_lb = bodies[ib].lock_lin_axes
+        let inv_sum = eff_inv_m_along(inv_ma, lock_la, unit_n) + eff_inv_m_along(inv_mb, lock_lb, unit_n)
         if inv_sum <= 0.0f32 { continue }
         let cnt_b = if inv_mb > 0.0f32 && ib < bc_len && body_counts[ib] > 0u32 { body_counts[ib] } else { 1u32 }
         let cnt_a = if !is_terrain && inv_ma > 0.0f32 && ia < bc_len && body_counts[ia] > 0u32 { body_counts[ia] } else { 1u32 }
@@ -1769,8 +1773,8 @@ pub fn physics3d_solve_contacts(
         let corr_mag = (std.f32.min(depth * 0.45f32, 0.25f32) / div) / inv_sum
         let corr = unit_n.scale(corr_mag)
         if !corr.is_finite() { continue }
-        let npb = bodies[ib].pos.add(corr.scale(inv_mb))
-        let npa = if is_terrain { math.Vec3.ZERO } else { bodies[ia].pos.sub(corr.scale(inv_ma)) }
+        let npb = bodies[ib].pos.add(apply_axis_lock_v3(corr.scale(inv_mb), lock_lb))
+        let npa = if is_terrain { math.Vec3.ZERO } else { bodies[ia].pos.sub(apply_axis_lock_v3(corr.scale(inv_ma), lock_la)) }
         if npb.is_finite() && (is_terrain || npa.is_finite()) {
             bodies[ib].pos = npb
             if !is_terrain && ia < b_len {
@@ -4121,6 +4125,7 @@ pub fn PhysicsWorld3D.set_body_dof_locks(mut w: PhysicsWorld3D, id: Body3DId, li
     w.bodies[idx].ang_vel = apply_axis_lock_v3(w.bodies[idx].ang_vel, am)
     w.bodies[idx].force = apply_axis_lock_v3(w.bodies[idx].force, lm)
     w.bodies[idx].torque = apply_axis_lock_v3(w.bodies[idx].torque, am)
+    wake_body_idx(mut w, idx)
     true
 }
 

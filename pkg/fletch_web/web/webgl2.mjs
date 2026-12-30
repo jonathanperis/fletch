@@ -2475,7 +2475,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
           const texAniso = safeSlot !== 0 ? (texAnisoMap.get(safeSlot) || 0) : 0;
           const pbrMask = item.flags & 0x3FFFFFFF;
           const rsOpaque = (item.texSlot & 0x02000000) !== 0;
-          setGlBlend(rsOpaque ? 4 : ((item.flags >>> 30) & 3));
+          setGlBlend(rsOpaque ? 4 : (((item.flags >>> 30) & 3) | ((item.texSlot >>> 24) & 4)));
           const rawNs = pbrMask & 1023;
           const rawMs = (pbrMask >>> 10) & 1023;
           const rawEs = (pbrMask >>> 20) & 1023;

@@ -1132,6 +1132,7 @@ pub struct Broadphase2D {
     pub pair_stamp: Vec<u32>
     pub cur_stamp: u32
     pub resume_skip: u64
+    priv moved_cursor: u64 = 0u64
 }
 
 /// Constructs a new `Broadphase2D` with default initial state.
@@ -1149,6 +1150,7 @@ pub fn Broadphase2D.new(max_bodies: u64) -> Broadphase2D {
         pair_stamp: Vec.filled(cap, 0u32),
         cur_stamp: 1u32,
         resume_skip: 0u64,
+        moved_cursor: 0u64,
     }
 }
 
@@ -1164,6 +1166,7 @@ pub fn Broadphase2D.clear(mut bp: Broadphase2D) {
     for s in mut bp.pair_stamp { s = 0u32 }
     bp.cur_stamp = 1u32
     bp.resume_skip = 0u64
+    bp.moved_cursor = 0u64
 }
 
 /// Ensures broadphase tables cover at least `body_idx`.
@@ -1181,7 +1184,7 @@ pub fn Broadphase2D.ensure_body_cap(mut bp: Broadphase2D, body_idx: u64) {
 pub fn Broadphase2D.mark_moved(mut bp: Broadphase2D, body_idx: u32) {
     let bu = body_idx.to_u64()
     if bu >= bp.moved_marks.len() { return }
-    if bp.moved_marks[bu] == 0u8 {
+    if bp.moved_marks[bu] != 1u8 {
         bp.moved_marks[bu] = 1u8
         bp.moved_bodies.push(body_idx)
     }
@@ -1419,11 +1422,24 @@ pub fn Broadphase2D.query_awake_pairs(
     out_b.clear()
     let m_len = bp.moved_bodies.len()
     if m_len == 0u64 || max_pairs == 0u64 { return 0u64 }
+    let start_mi = bp.moved_cursor
+    if start_mi >= m_len {
+        for mi in 0..m_len {
+            let ia_u = bp.moved_bodies[mi].to_u64()
+            if ia_u < bp.moved_marks.len() && bp.moved_marks[ia_u] == 2u8 {
+                bp.moved_marks[ia_u] = 0u8
+            }
+        }
+        bp.moved_bodies.clear()
+        bp.moved_cursor = 0u64
+        bp.resume_skip = 0u64
+        return 0u64
+    }
     let emitted = 0u64
-    let processed_end = 0u64
+    let processed_end = start_mi
     let init_skip = bp.resume_skip
     bp.resume_skip = 0u64
-    for mi in 0..m_len {
+    for mi in start_mi..m_len {
         if emitted >= max_pairs { break }
         let ia = bp.moved_bodies[mi]
         let ia_u = ia.to_u64()
@@ -1453,7 +1469,7 @@ pub fn Broadphase2D.query_awake_pairs(
         }
         let stamp = bp2d_advance_stamp(mut bp)
         bp.pair_stamp[ia_u] = stamp
-        let skip_left = if mi == 0u64 { init_skip } else { 0u64 }
+        let skip_left = if mi == start_mi { init_skip } else { 0u64 }
 
         let nc_dyn = dyn_bvh2d_query_aabb(bp.dynamic_tree.nodes, bp.dynamic_tree.root, x0, y0, x1, y1, mut bp.cand_scratch)
         for ci in 0..nc_dyn {
@@ -1517,46 +1533,38 @@ pub fn Broadphase2D.query_awake_pairs(
             }
         }
         if body_truncated {
-            if mi > 0u64 {
+            if mi > start_mi {
                 while out_a.len() > body_start_emitted { let _ = out_a.try_pop() }
                 while out_b.len() > body_start_emitted { let _ = out_b.try_pop() }
                 emitted = body_start_emitted
                 bp.moved_marks[ia_u] = 1u8
                 processed_end = mi
+                bp.resume_skip = 0u64
             } else {
                 bp.resume_skip = init_skip + emitted
                 bp.moved_marks[ia_u] = 1u8
-                processed_end = 0u64
+                processed_end = start_mi
             }
             break
         }
-        if mi == 0u64 {
+        if mi == start_mi {
             bp.resume_skip = 0u64
         }
         processed_end = mi + 1u64
     }
-    for mi in 0..processed_end {
-        let ia_u = bp.moved_bodies[mi].to_u64()
-        if ia_u < bp.moved_marks.len() && bp.moved_marks[ia_u] == 2u8 {
-            bp.moved_marks[ia_u] = 0u8
-        }
-    }
     if processed_end >= m_len {
-        bp.moved_bodies.clear()
-    } else {
-        // Compact remaining unprocessed entries in-place without allocating.
-        let keep = 0u64
-        for mi in processed_end..m_len {
-            let b_id = bp.moved_bodies[mi]
-            let bu = b_id.to_u64()
-            if bu < bp.moved_marks.len() && bp.moved_marks[bu] == 1u8 {
-                bp.moved_bodies[keep] = b_id
-                keep = keep + 1u64
+        for mi in 0..m_len {
+            let ia_u = bp.moved_bodies[mi].to_u64()
+            if ia_u < bp.moved_marks.len() && bp.moved_marks[ia_u] == 2u8 {
+                bp.moved_marks[ia_u] = 0u8
             }
         }
-        while bp.moved_bodies.len() > keep {
-            let _ = bp.moved_bodies.try_pop()
-        }
+        bp.moved_bodies.clear()
+        bp.moved_cursor = 0u64
+        bp.resume_skip = 0u64
+    } else {
+        // Keep processed marks set to 2u8 until the truncated sweep finishes so resume calls never re-emit (ib, ia).
+        bp.moved_cursor = processed_end
     }
     emitted
 }
