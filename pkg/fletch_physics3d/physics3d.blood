@@ -2715,7 +2715,8 @@ priv fn solve_single_joint_vel_ex(
                 let err = dist - rest_l
                 let r_a_u = dv_cross(ra, u)
                 let r_b_u = dv_cross(rb, u)
-                let k_lin = inv_ma + inv_mb
+                let k_lin = dv_dot(apply_axis_lock_d3(u, lock_la), u) * inv_ma
+                    + dv_dot(apply_axis_lock_d3(u, lock_lb), u) * inv_mb
                     + (if dyn_a { dv_dot(r_a_u, dv_inv_inertia_mul_locked(qa, inv_ia, r_a_u, lock_aa)) } else { 0.0 })
                     + (if dyn_b { dv_dot(r_b_u, dv_inv_inertia_mul_locked(qb, inv_ib, r_b_u, lock_ab)) } else { 0.0 })
                 let k = jnt.stiffness.to_f64()
@@ -2757,7 +2758,8 @@ priv fn solve_single_joint_vel_ex(
                     let vn = dv_dot(rv, u)
                     let r_a_u = dv_cross(ra, u)
                     let r_b_u = dv_cross(rb, u)
-                    let k_lin = inv_ma + inv_mb
+                    let k_lin = dv_dot(apply_axis_lock_d3(u, lock_la), u) * inv_ma
+                        + dv_dot(apply_axis_lock_d3(u, lock_lb), u) * inv_mb
                         + (if dyn_a { dv_dot(r_a_u, dv_inv_inertia_mul_locked(qa, inv_ia, r_a_u, lock_aa)) } else { 0.0 })
                         + (if dyn_b { dv_dot(r_b_u, dv_inv_inertia_mul_locked(qb, inv_ib, r_b_u, lock_ab)) } else { 0.0 })
                     if k_lin > 1e-18 && std.f64.is_finite(k_lin) {
@@ -3352,8 +3354,19 @@ priv fn project_single_joint_pos(jnt: view Joint3D, mut bodies: [Body3D]) {
     if a_asleep && b_asleep { return }
     let inv_ma = if dyn_a { bodies[ia].inv_mass.to_f64() } else { 0.0 }
     let inv_mb = if dyn_b { bodies[ib].inv_mass.to_f64() } else { 0.0 }
-    let inv_sum = inv_ma + inv_mb
-    if !std.f64.is_finite(inv_sum) || inv_sum <= 1e-12 { return }
+    let lock_la = if dyn_a { bodies[ia].lock_lin_axes } else { 7u8 }
+    let lock_lb = if dyn_b { bodies[ib].lock_lin_axes } else { 7u8 }
+    let ima_x = if (lock_la & 1u8) != 0u8 { 0.0 } else { inv_ma }
+    let ima_y = if (lock_la & 2u8) != 0u8 { 0.0 } else { inv_ma }
+    let ima_z = if (lock_la & 4u8) != 0u8 { 0.0 } else { inv_ma }
+    let imb_x = if (lock_lb & 1u8) != 0u8 { 0.0 } else { inv_mb }
+    let imb_y = if (lock_lb & 2u8) != 0u8 { 0.0 } else { inv_mb }
+    let imb_z = if (lock_lb & 4u8) != 0u8 { 0.0 } else { inv_mb }
+    let sum_x = ima_x + imb_x
+    let sum_y = ima_y + imb_y
+    let sum_z = ima_z + imb_z
+    if !std.f64.is_finite(sum_x) || !std.f64.is_finite(sum_y) || !std.f64.is_finite(sum_z)
+        || (sum_x <= 1e-12 && sum_y <= 1e-12 && sum_z <= 1e-12) { return }
     let qa = if is_world { math.Quat.IDENTITY } else { bodies[ia].rot }
     let pa_w = if is_world {
         dv_from_v3(jnt.local_anchor_a)
@@ -3407,12 +3420,20 @@ priv fn project_single_joint_pos(jnt: view Joint3D, mut bodies: [Body3D]) {
     }
     if dv_is_finite(corr) && dv_len_sq(corr) > 0.0 {
         if dyn_a && inv_ma > 0.0 {
-            let corr_a = apply_axis_lock_d3(dv_scale(corr, inv_ma / inv_sum), bodies[ia].lock_lin_axes)
+            let corr_a = dv(
+                if sum_x > 1e-12 { corr.x * (ima_x / sum_x) } else { 0.0 },
+                if sum_y > 1e-12 { corr.y * (ima_y / sum_y) } else { 0.0 },
+                if sum_z > 1e-12 { corr.z * (ima_z / sum_z) } else { 0.0 },
+            )
             let np = dv_to_v3(dv_add(dv_from_v3(bodies[ia].pos), corr_a))
             if np.is_finite() { bodies[ia].pos = np }
         }
         if dyn_b && inv_mb > 0.0 {
-            let corr_b = apply_axis_lock_d3(dv_scale(corr, inv_mb / inv_sum), bodies[ib].lock_lin_axes)
+            let corr_b = dv(
+                if sum_x > 1e-12 { corr.x * (imb_x / sum_x) } else { 0.0 },
+                if sum_y > 1e-12 { corr.y * (imb_y / sum_y) } else { 0.0 },
+                if sum_z > 1e-12 { corr.z * (imb_z / sum_z) } else { 0.0 },
+            )
             let np = dv_to_v3(dv_sub(dv_from_v3(bodies[ib].pos), corr_b))
             if np.is_finite() { bodies[ib].pos = np }
         }
