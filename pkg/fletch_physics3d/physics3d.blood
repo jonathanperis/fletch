@@ -5894,7 +5894,7 @@ pub fn PhysicsWorld3D.apply_impulse(mut w: PhysicsWorld3D, id: Body3DId, impulse
     let idx = id.id.to_u64()
     let inv_m = w.bodies[idx].inv_mass
     if body_is_dynamic(w.bodies[idx].kind) && inv_m > 0.0f32 {
-        let nv = w.bodies[idx].vel.add(impulse.scale(inv_m))
+        let nv = apply_axis_lock_v3(w.bodies[idx].vel.add(impulse.scale(inv_m)), w.bodies[idx].lock_lin_axes)
         if nv.is_finite() {
             w.bodies[idx].vel = nv
             if impulse.length_sq() > 0.0f32 { wake_body_idx(mut w, idx) }
@@ -5920,7 +5920,7 @@ pub fn PhysicsWorld3D.apply_torque_impulse(mut w: PhysicsWorld3D, id: Body3DId, 
     if !w.is_alive(id) || !torque_imp.is_finite() { return }
     let idx = id.id.to_u64()
     if body_is_dynamic(w.bodies[idx].kind) {
-        let nw = w.bodies[idx].ang_vel.add(world_inv_inertia_mul(w.bodies[idx].rot, w.bodies[idx].inv_inertia_local, torque_imp))
+        let nw = apply_axis_lock_v3(w.bodies[idx].ang_vel.add(world_inv_inertia_mul(w.bodies[idx].rot, w.bodies[idx].inv_inertia_local, torque_imp)), w.bodies[idx].lock_ang_axes)
         if nw.is_finite() {
             w.bodies[idx].ang_vel = nw
             if torque_imp.length_sq() > 0.0f32 { wake_body_idx(mut w, idx) }
@@ -5935,8 +5935,8 @@ pub fn PhysicsWorld3D.apply_impulse_at_point(mut w: PhysicsWorld3D, id: Body3DId
     let inv_m = w.bodies[idx].inv_mass
     if body_is_dynamic(w.bodies[idx].kind) && inv_m > 0.0f32 {
         let r = world_pt.sub(w.bodies[idx].pos)
-        let nv = w.bodies[idx].vel.add(impulse.scale(inv_m))
-        let nw = w.bodies[idx].ang_vel.add(world_inv_inertia_mul(w.bodies[idx].rot, w.bodies[idx].inv_inertia_local, r.cross(impulse)))
+        let nv = apply_axis_lock_v3(w.bodies[idx].vel.add(impulse.scale(inv_m)), w.bodies[idx].lock_lin_axes)
+        let nw = apply_axis_lock_v3(w.bodies[idx].ang_vel.add(world_inv_inertia_mul(w.bodies[idx].rot, w.bodies[idx].inv_inertia_local, r.cross(impulse))), w.bodies[idx].lock_ang_axes)
         if nv.is_finite() && nw.is_finite() {
             w.bodies[idx].vel = nv
             w.bodies[idx].ang_vel = nw
@@ -7368,21 +7368,29 @@ priv fn emit_pairs_with_recycle(
                     w.recycle_cache.chk_bx[pi] = bb.pos.x; w.recycle_cache.chk_by[pi] = bb.pos.y; w.recycle_cache.chk_bz[pi] = bb.pos.z
                     w.recycle_cache.chk_cax[pi] = w.recycle_cache.prev_ax[pj]; w.recycle_cache.chk_cay[pi] = w.recycle_cache.prev_ay[pj]; w.recycle_cache.chk_caz[pi] = w.recycle_cache.prev_az[pj]
                     w.recycle_cache.chk_cbx[pi] = w.recycle_cache.prev_bx[pj]; w.recycle_cache.chk_cby[pi] = w.recycle_cache.prev_by[pj]; w.recycle_cache.chk_cbz[pi] = w.recycle_cache.prev_bz[pj]
-                    let arm_a = if ba.bound_half_extents.is_finite() {
+                    let arm_a_ok = ba.bound_center_local.is_finite() && ba.bound_half_extents.is_finite()
+                    let arm_b_ok = bb.bound_center_local.is_finite() && bb.bound_half_extents.is_finite()
+                    let arm_a = if arm_a_ok {
+                        let ca = ba.bound_center_local.length()
                         let la = ba.bound_half_extents.length()
-                        if std.f32.is_finite(la) && la > 0.0f32 { std.num.max(1.0f32, la) } else { 4.0f32 }
+                        let tot = ca + la
+                        if std.f32.is_finite(tot) && tot > 0.0f32 { std.num.max(1.0f32, tot) } else { 4.0f32 }
                     } else {
-                        4.0f32
+                        -1.0f32
                     }
-                    let arm_b = if bb.bound_half_extents.is_finite() {
+                    let arm_b = if arm_b_ok {
+                        let cb = bb.bound_center_local.length()
                         let lb = bb.bound_half_extents.length()
-                        if std.f32.is_finite(lb) && lb > 0.0f32 { std.num.max(1.0f32, lb) } else { 4.0f32 }
+                        let tot = cb + lb
+                        if std.f32.is_finite(tot) && tot > 0.0f32 { std.num.max(1.0f32, tot) } else { 4.0f32 }
                     } else {
-                        4.0f32
+                        -1.0f32
                     }
-                    w.recycle_cache.chk_ang[pi] = quat_ang_drift(ba.rot, w.recycle_cache.prev_qa[pj]) * arm_a + quat_ang_drift(bb.rot, w.recycle_cache.prev_qb[pj]) * arm_b
-                    w.recycle_cache.chk_flags[pi] = 0u32
-                    w.recycle_cache.chk_prev_i[pi] = pj.to_u32()
+                    if arm_a >= 0.0f32 && arm_b >= 0.0f32 {
+                        w.recycle_cache.chk_ang[pi] = quat_ang_drift(ba.rot, w.recycle_cache.prev_qa[pj]) * arm_a + quat_ang_drift(bb.rot, w.recycle_cache.prev_qb[pj]) * arm_b
+                        w.recycle_cache.chk_flags[pi] = 0u32
+                        w.recycle_cache.chk_prev_i[pi] = pj.to_u32()
+                    }
                 }
             }
         }
@@ -7532,12 +7540,18 @@ priv fn ensure_contact_capacity_3d(mut w: PhysicsWorld3D, need: u64) {
         && need <= w.color_scratch.color_of.len()
         && need <= w.color_scratch.color_order.len()
         && need <= w.prep_tgs.ia.len()
+        && need <= w.island_c_next.len()
     {
         return
     }
     let zero_c = Contact3D {
         body_a: Body3DId.NONE, body_b: Body3DId.NONE,
         normal: math.Vec3.Y, point: math.Vec3.ZERO, penetration: 0.0f32, is_sensor: false,
+    }
+    if w.island_c_next.len() < need {
+        let extra = need - w.island_c_next.len()
+        w.island_c_next.reserve(extra)
+        for _i in 0..extra { w.island_c_next.push(0xFFFFFFFFu32) }
     }
     if w.contacts_buf.len() < need {
         let extra = need - w.contacts_buf.len()
@@ -8535,6 +8549,7 @@ priv fn step_impl(
         }
     }
     w.broken_joints.clear()
+    w.recycle_cache.invalidate()
     if w.joint_partner_dirty { rebuild_joint_partners(mut w) }
     snapshot_bullet_prev_poses(mut w)
     let active = if w.use_tgs_solver {
@@ -8662,6 +8677,7 @@ pub fn PhysicsWorld3D.step_on_terrain(
         }
     }
     w.broken_joints.clear()
+    w.recycle_cache.invalidate()
     if w.joint_partner_dirty { rebuild_joint_partners(mut w) }
     snapshot_bullet_prev_poses(mut w)
     let active = if w.use_tgs_solver {
