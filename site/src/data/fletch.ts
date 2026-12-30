@@ -149,7 +149,7 @@ export const SITE_META = {
   authorGithub: 'https://github.com/jonathanperis',
   bmcUrl: 'https://buymeacoffee.com/jonathanperis',
   pixKey: '19362f78-50ac-49fc-ad02-a67527d15e5a',
-  testCount: 613,
+  testCount: 614,
   propertyCount: 70,
   proofCount: 92,
   workloadCount: 97,

@@ -119,7 +119,7 @@ priv fn sanitize_rot2d(angle: f32) -> f32 {
 }
 
 priv fn next_col2d_gen(gen: u32) -> u32 {
-    if gen == 0xFFFFFFFFu32 { 1u32 } else { gen + 1u32 }
+    if gen == 0xFFFFFFFFu32 { 0xFFFFFFFFu32 } else { gen + 1u32 }
 }
 
 // ---------------------------------------------------------------------------
@@ -1388,18 +1388,18 @@ priv fn cw2d_release_owned_shape(mut w: CollisionWorld2D, shape: ColliderShape2D
 /// Clears all entries and transient state from this `CollisionWorld2D`.
 pub fn CollisionWorld2D.clear(mut w: CollisionWorld2D) {
     let had_unowned = false
-    let owned_shapes: Vec<ColliderShape2D> = []
-    for s in mut w.slots {
-        if s.alive && s.owner_body.is_none() { had_unowned = true }
-        if s.alive && s.owned_shape { owned_shapes.push(s.shape) }
-        s.alive = false
-        s.owned_shape = false
-        s.shape = .Circle { radius: 0.0f32 }
-        s.owner_body = Body2DId.NONE
-        s.gen = next_col2d_gen(s.gen)
-    }
-    for k in 0..owned_shapes.len() {
-        cw2d_release_owned_shape(mut w, owned_shapes[k])
+    for i in 0..w.slots.len() {
+        let was_alive = w.slots[i].alive
+        let was_unowned = was_alive && w.slots[i].owner_body.is_none()
+        let was_owned = was_alive && w.slots[i].owned_shape
+        let dead_shape = w.slots[i].shape
+        if was_unowned { had_unowned = true }
+        w.slots[i].alive = false
+        w.slots[i].owned_shape = false
+        w.slots[i].shape = .Circle { radius: 0.0f32 }
+        w.slots[i].owner_body = Body2DId.NONE
+        w.slots[i].gen = next_col2d_gen(w.slots[i].gen)
+        if was_owned { cw2d_release_owned_shape(mut w, dead_shape) }
     }
     if had_unowned || w.has_invalidated_aabb { w.wake_all_sleeping = true }
     w.has_invalidated_aabb = false
@@ -1407,7 +1407,9 @@ pub fn CollisionWorld2D.clear(mut w: CollisionWorld2D) {
     let i = w.slots.len()
     while i > 0u64 {
         i = i - 1u64
-        w.free_list.push(i.to_u32())
+        if w.slots[i].gen != 0xFFFFFFFFu32 {
+            w.free_list.push(i.to_u32())
+        }
     }
     w.live_count = 0u64
     w.static_bvh_nodes.clear()
@@ -1999,8 +2001,9 @@ pub fn CollisionWorld2D.despawn(mut w: CollisionWorld2D, id: Collider2DId) -> bo
     w.slots[idx].owned_shape = false
     w.slots[idx].shape = .Circle { radius: 0.0f32 }
     w.slots[idx].owner_body = Body2DId.NONE
+    let was_exhausted = w.slots[idx].gen == 0xFFFFFFFFu32
     w.slots[idx].gen = next_col2d_gen(w.slots[idx].gen)
-    w.free_list.push(id.id)
+    if !was_exhausted { w.free_list.push(id.id) }
     if w.live_count > 0u64 { w.live_count = w.live_count - 1u64 }
     if was_owned { cw2d_release_owned_shape(mut w, dead_shape) }
     if motion == .Static { w.static_dirty = true } else { w.dyn_dirty = true }
@@ -3850,7 +3853,13 @@ priv fn insert_ray_hit2d(mut out: [TraceResult2D], mut count: u64, cand: TraceRe
         pos = pos - 1u64
     }
     out[pos] = cand
-    if count == out.len() { out[out.len() - 1u64].distance.to_f64() } else { cur_max }
+    if count == out.len() {
+        let last = out[out.len() - 1u64].distance.to_f64()
+        let ulp = std.f64.max(1e-12, std.f64.abs(last) * 2.5e-7)
+        std.f64.min(cur_max, last + ulp)
+    } else {
+        cur_max
+    }
 }
 
 /// Collects all ray intersections along the segment into `out`.
@@ -4208,16 +4217,23 @@ priv fn point_project_slot_2d(
                     let th = g.map.tile_h.to_f64()
                     let mw_i = g.map.width.to_i64()
                     let mh_i = g.map.height.to_i64()
-                    let has_rot = std.f32.abs(s.rot) > 1e-6f32
-                    let rc = std.f64.cos(s.rot.to_f64())
-                    let rs = std.f64.sin(s.rot.to_f64())
-                    let gp64 = v2d_from(s.pos)
-                    let lp = if has_rot { v2d_inv_rot(v2d_sub(p, gp64), rc, rs) } else { v2d_sub(p, gp64) }
-                    let ox = g.origin.x.to_f64()
-                    let oy = g.origin.y.to_f64()
-                    let cx_i = std.num.clamp(std.f64.floor((lp.x - ox) / tw).to_i64(), 0i64, mw_i - 1i64)
-                    let cy_i = std.num.clamp(std.f64.floor((lp.y - oy) / th).to_i64(), 0i64, mh_i - 1i64)
-                    let ins = tilegrid_cell_solid(g, std.f64.floor((lp.x - ox) / tw).to_i64(), std.f64.floor((lp.y - oy) / th).to_i64())
+                    if tw <= 0.0 || th <= 0.0 || !std.f64.is_finite(tw) || !std.f64.is_finite(th) || mw_i <= 0i64 || mh_i <= 0i64 {
+                        (false, false, p, v2d(0.0, -1.0), 1e30, s.surface)
+                    } else {
+                        let has_rot = std.f32.abs(s.rot) > 1e-6f32
+                        let rc = std.f64.cos(s.rot.to_f64())
+                        let rs = std.f64.sin(s.rot.to_f64())
+                        let gp64 = v2d_from(s.pos)
+                        let lp = if has_rot { v2d_inv_rot(v2d_sub(p, gp64), rc, rs) } else { v2d_sub(p, gp64) }
+                        let ox = g.origin.x.to_f64()
+                        let oy = g.origin.y.to_f64()
+                        let fx = std.f64.floor((lp.x - ox) / tw)
+                        let fy = std.f64.floor((lp.y - oy) / th)
+                        let raw_cx = if std.f64.is_finite(fx) && fx >= -1e15 && fx <= 1e15 { fx.to_i64() } else if fx < 0.0 { -1i64 } else { mw_i }
+                        let raw_cy = if std.f64.is_finite(fy) && fy >= -1e15 && fy <= 1e15 { fy.to_i64() } else if fy < 0.0 { -1i64 } else { mh_i }
+                        let cx_i = std.num.clamp(raw_cx, 0i64, mw_i - 1i64)
+                        let cy_i = std.num.clamp(raw_cy, 0i64, mh_i - 1i64)
+                        let ins = tilegrid_cell_solid(g, raw_cx, raw_cy)
                     let max_ring = std.num.max(mw_i, mh_i)
                     let min_step = std.f64.min(tw, th)
                     let bd: f64 = 1e30
@@ -4274,6 +4290,7 @@ priv fn point_project_slot_2d(
                     let wq = if has_rot { v2d_add(gp64, v2d_rot(bq, rc, rs)) } else { v2d_add(gp64, bq) }
                     let wn = if has_rot { v2d_rot(bn, rc, rs) } else { bn }
                     (bd < 1e29, ins, wq, wn, bd, bsurf)
+                    }
                 }
             }
         }
@@ -5930,8 +5947,9 @@ pub fn CollisionWorld2D.sync_from_physics2d(mut cw: CollisionWorld2D, pw: view P
             cw.slots[i].owned_shape = false
             cw.slots[i].shape = .Circle { radius: 0.0f32 }
             cw.slots[i].owner_body = Body2DId.NONE
+            let was_exhausted = cw.slots[i].gen == 0xFFFFFFFFu32
             cw.slots[i].gen = next_col2d_gen(cw.slots[i].gen)
-            cw.free_list.push(i.to_u32())
+            if !was_exhausted { cw.free_list.push(i.to_u32()) }
             if cw.live_count > 0u64 { cw.live_count = cw.live_count - 1u64 }
             if was_owned { cw2d_release_owned_shape(mut cw, dead_shape) }
             if s.motion == .Static { cw.static_dirty = true } else { cw.dyn_dirty = true }
@@ -7082,7 +7100,7 @@ pub fn PhysicsWorld2D.step_with_collision(
         for bi in 0..n_bodies {
             let b = pw.bodies[bi]
             if b.alive && b.kind == .Dynamic && b.is_sleeping {
-                pw2d_wake_island(mut pw, b.island_id)
+                pw2d_wake_body_or_island(mut pw, bi)
             }
         }
         cw.wake_all_sleeping = false
