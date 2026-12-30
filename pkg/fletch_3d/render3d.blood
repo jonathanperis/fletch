@@ -1035,6 +1035,7 @@ pub fn eval_fog_factor(fog: Fog3D, wpos: math.Vec3, cam_pos: math.Vec3) -> f32 {
 }
 
 /// Two-cascade directional shadow map + optional PCSS soft-shadow blocker search configuration.
+/// Both cascades share `cascade0.strength` across CPU and GPU backends (`env.shadow_params.z`).
 pub struct CsmShadowConfig {
     pub cascade0: ShadowConfig = ShadowConfig.default()
     pub cascade1: ShadowConfig = ShadowConfig.default()
@@ -2946,6 +2947,7 @@ pub fn GpuMeshSlotMap.remove(mut map: GpuMeshSlotMap, id: fletch_core.GpuMeshId)
 }
 
 /// Replaces vertex and index buffers for an existing live `GpuMeshId` handle in place.
+/// The returned `GpuMeshId` value passed by the caller keeps its creation-time `vertex_count`/`index_count`; live counts are tracked inside the slotmap.
 pub fn GpuMeshSlotMap.update(mut map: GpuMeshSlotMap, id: fletch_core.GpuMeshId, mesh: Mesh3D) -> bool {
     if !map.is_valid(id) || !validate_gpu_mesh_indices(mesh.indices, mesh.vertices.len()) {
         return false
@@ -3931,7 +3933,7 @@ pub fn sample_shadow_csm_pcss(
     let use_c1 = use_csm && cam_dist > csm.split_dist
     let lvp = if use_csm { if use_c1 { csm.cascade1.light_vp } else { csm.cascade0.light_vp } } else { config.light_vp }
     let bias = if use_csm { if use_c1 { csm.cascade1.bias } else { csm.cascade0.bias } } else { config.bias }
-    let strength = if use_csm { if use_c1 { csm.cascade1.strength } else { csm.cascade0.strength } } else { config.strength }
+    let strength = if use_csm { csm.cascade0.strength } else { config.strength }
     let lclip = lvp.mul_vec4(wpos.extend(1.0f32))
     if lclip.w <= 1e-6f32 { return 1.0f32 }
     let inv_w = 1.0f32 / lclip.w
@@ -4429,7 +4431,7 @@ priv fn eval_light_pbr(
             atten = d_att * std.f32.clamp((ct - lt.outer_cos) / span, 0.0f32, 1.0f32)
         }
     }
-    if !std.f32.is_finite(atten) || atten <= 0.0f32 || !std.f32.is_finite(lt.intensity) { return math.Vec3.ZERO }
+    if !std.f32.is_finite(atten) || atten <= 0.0f32 || !std.f32.is_finite(lt.intensity) || lt.intensity <= 0.0f32 { return math.Vec3.ZERO }
     let ndl = std.f32.max(nn.dot(lvec), 0.0f32)
     let spec: f32 = 0.0f32
     if ndl > 0.0f32 && mat_spec > 0.0f32 {
@@ -4439,7 +4441,7 @@ priv fn eval_light_pbr(
             spec = std.f32.pow(ndh, shininess) * mat_spec
         }
     }
-    let scale = lt.intensity * atten
+    let scale = std.f32.max(lt.intensity, 0.0f32) * atten
     let cr = lt.color.r.to_f32() / 255.0f32
     let cg = lt.color.g.to_f32() / 255.0f32
     let cb = lt.color.b.to_f32() / 255.0f32
@@ -4536,8 +4538,8 @@ priv fn eval_light_ggx_one(
             atten = d_att * std.f32.clamp((ct - lt.outer_cos) / span, 0.0f32, 1.0f32)
         }
     }
-    if !std.f32.is_finite(atten) || atten <= 0.0f32 || !std.f32.is_finite(lt.intensity) { return math.Vec3.ZERO }
-    let scale = lt.intensity * atten
+    if !std.f32.is_finite(atten) || atten <= 0.0f32 || !std.f32.is_finite(lt.intensity) || lt.intensity <= 0.0f32 { return math.Vec3.ZERO }
+    let scale = std.f32.max(lt.intensity, 0.0f32) * atten
     let lrgb = math.Vec3.new(
         (lt.color.r.to_f32() / 255.0f32) * scale,
         (lt.color.g.to_f32() / 255.0f32) * scale,
