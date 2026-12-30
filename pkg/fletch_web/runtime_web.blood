@@ -1239,9 +1239,10 @@ priv fn WebGpuRecorder.next_rt_pass_seq(mut r: WebGpuRecorder) -> u32 {
 }
 
 priv fn WebGpuRecorder.open_reentry_pass(mut r: WebGpuRecorder, phys_slot: u32, preserve_color: bool, preserve_depth: bool) -> u32 {
-    if phys_slot == 0u32 || phys_slot > 16u32 || r.next_reentry_pass_slot >= 128u32 { return 0u32 }
+    if phys_slot == 0u32 || phys_slot > 16u32 { return 0u32 }
     r.post_depth_copy_mask = r.post_depth_copy_mask & (0xFFFFFFFFu32 ^ (1u32 << phys_slot))
     r.post_depth_copy_seq[phys_slot.to_u64()] = 0u32
+    if r.next_reentry_pass_slot >= 128u32 { return 0u32 }
     let base_opt: Option<WebRtDesc> = for i in 0..r.rt_descs.len() {
         if r.rt_descs[i].rt_slot == phys_slot { break .Some(r.rt_descs[i]) }
     } else { .None }
@@ -2580,7 +2581,7 @@ priv fn WebGpuRecorder.record_tex_id(mut r: WebGpuRecorder, id: fletch_core.Text
 
 /// Returns `true` when the currently bound render target uses an HDR floating-point format.
 pub fn WebGpuRecorder.active_rt_is_hdr(r: WebGpuRecorder) -> bool {
-    let rt_slot = r.active_rt_id()
+    let rt_slot = r.active_phys_rt_id()
     if rt_slot == 0u32 { return false }
     for i in 0..r.rt_descs.len() {
         if r.rt_descs[i].rt_slot == rt_slot {
@@ -4414,6 +4415,9 @@ priv fn WebGpuRecorder.flush_3d_gpu_c3d(mut r: WebGpuRecorder, c3d_idx1: u32) {
     if r.shadow_active {
         let v_base = r.v3.len().to_u32()
         let i_base = r.i3.len().to_u32()
+        if c3d_idx1 > 0u32 && r.batch3d.tangents.len() == r.batch3d.vertices.len() && r.batch3d.tangents.len() > 0u64 {
+            r.append_v3_tangs(v_base.to_u64(), r.batch3d.tangents)
+        }
         for i in 0..r.batch3d.vertices.len() {
             let v = r.batch3d.vertices[i]
             r.v3.push(WebVertex3D {
@@ -4532,11 +4536,9 @@ priv fn WebGpuRecorder.clear_gpu(mut r: WebGpuRecorder, c: fletch_core.Rgba) {
             r.touch_active_rt_if_resumed()
             let act_pass = r.active_rt_id()
             let cleared_copy_src = r.rt_pass_copy_depth_src(act_pass)
-            if cleared_copy_src != 0u32 {
-                let csrc_phys = r.rt_desc_phys_slot(cleared_copy_src)
-                if csrc_phys < 17u32 {
-                    r.post_depth_copy_seq[csrc_phys.to_u64()] = 0u32
-                }
+            let csrc_phys = if cleared_copy_src != 0u32 { r.rt_desc_phys_slot(cleared_copy_src) } else { 0u32 }
+            if csrc_phys > 0u32 && csrc_phys < 17u32 {
+                r.post_depth_copy_seq[csrc_phys.to_u64()] = 0u32
             }
             for i in 0..r.rt_descs.len() {
                 if r.rt_descs[i].rt_slot == act_pass {
@@ -4563,6 +4565,20 @@ priv fn WebGpuRecorder.clear_gpu(mut r: WebGpuRecorder, c: fletch_core.Rgba) {
                     if ((r.rt_reentry_descs[i].pad1 >> 25u32) & 0x7Fu32) == act_pass {
                         r.rt_reentry_descs[i].pad1 = r.rt_reentry_descs[i].pad1 & 0x01FFFFFFu32
                     }
+                }
+            }
+            if csrc_phys > 0u32 && csrc_phys < 17u32 {
+                let has_other_copy = for i in 0..r.rt_descs.len() {
+                    let s = (r.rt_descs[i].pad1 >> 17u32) & 0xFFu32
+                    if s != 0u32 && r.rt_desc_phys_slot(s) == csrc_phys { break true }
+                } else {
+                    for i in 0..r.rt_reentry_descs.len() {
+                        let s = (r.rt_reentry_descs[i].pad1 >> 17u32) & 0xFFu32
+                        if s != 0u32 && r.rt_desc_phys_slot(s) == csrc_phys { break true }
+                    } else { false }
+                }
+                if !has_other_copy {
+                    r.post_depth_copy_mask = r.post_depth_copy_mask & (0xFFFFFFFFu32 ^ (1u32 << csrc_phys))
                 }
             }
             if phys_slot < 32u32 {

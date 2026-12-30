@@ -161,7 +161,9 @@ let _ = pw.finish_island_step(step)`,
     fletch_mac.MacSys,
     fletch_mac.Window("App", 1280u32, 720u32),
     fletch_mac.CoreAudio(48000u32, false),
-} { /* game loop */ }`,
+} {
+    // game loop
+}`,
   },
   fletch_ios: {
     title: 'iOS Metal & AudioUnit',
