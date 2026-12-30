@@ -618,7 +618,7 @@ static const char *const kFletchHlslPs3D =
     "float3 sample_env_equirect(float3 dir, float rough, float max_rgb) {\n"
     "    float dl = length(dir);\n"
     "    float3 d = (dl > 1e-8) ? (dir / dl) : float3(0.0, 1.0, 0.0);\n"
-    "    float u = atan2(d.z, d.x) * 0.15915494 + 0.5;\n"
+    "    float u = (abs(d.x) > 1e-6 || abs(d.z) > 1e-6) ? (atan2(d.z, d.x) * 0.15915494 + 0.5) : 0.5;\n"
     "    u = u - floor(u);\n"
     "    float v = acos(clamp(d.y, -1.0, 1.0)) * 0.31830989;\n"
     "    float ew = 1.0, eh = 1.0, mips = 1.0;\n"
@@ -727,7 +727,7 @@ static const char *const kFletchHlslPs3D =
     "    float th = (float)i * 2.39996323 + rot;\n"
     "    return float2(cos(th) * r, sin(th) * r);\n"
     "}\n"
-    "float3 apply_fog_ps(float3 col, float3 wpos, float3 cam_pos, float max_rgb) {\n"
+    "float3 apply_fog_ps(float3 col, float3 wpos, float3 cam_pos, float max_rgb, bool lin_col) {\n"
     "    float mode = ext_fog_color_mode.w;\n"
     "    if (mode < 0.5 || ext_fog_height.z <= 0.0) return col;\n"
     "    float dist = length(wpos - cam_pos);\n"
@@ -747,13 +747,13 @@ static const char *const kFletchHlslPs3D =
     "    }\n"
     "    float ff = clamp(max(fd, fh), 0.0, ext_fog_height.z);\n"
     "    float3 fcol = ext_fog_color_mode.xyz;\n"
-    "    if (max_rgb > 1.5) {\n"
+    "    if (lin_col) {\n"
     "        float3 fc = saturate(fcol);\n"
     "        fcol = float3(fc.x <= 0.04045 ? fc.x / 12.92 : pow((fc.x + 0.055) / 1.055, 2.4), fc.y <= 0.04045 ? fc.y / 12.92 : pow((fc.y + 0.055) / 1.055, 2.4), fc.z <= 0.04045 ? fc.z / 12.92 : pow((fc.z + 0.055) / 1.055, 2.4));\n"
     "    }\n"
     "    if (ext_fog_height.w > 0.0) {\n"
     "        float3 sky_f = eval_sky(wpos - cam_pos, max_rgb);\n"
-    "        if (max_rgb <= 1.5) {\n"
+    "        if (!lin_col) {\n"
     "            float3 sx = saturate(sky_f);\n"
     "            sky_f = float3(sx.x <= 0.0031308 ? sx.x * 12.92 : 1.055 * pow(sx.x, 1.0 / 2.4) - 0.055, sx.y <= 0.0031308 ? sx.y * 12.92 : 1.055 * pow(sx.y, 1.0 / 2.4) - 0.055, sx.z <= 0.0031308 ? sx.z * 12.92 : 1.055 * pow(sx.z, 1.0 / 2.4) - 0.055);\n"
     "        }\n"
@@ -950,7 +950,7 @@ static const char *const kFletchHlslPs3D =
     "            em *= g_emissive.Sample(g_em_smp, i.uv).xyz;\n"
     "        }\n"
     "        lit += em;\n"
-    "        lit = apply_fog_ps(lit, i.wpos, camera_pos.xyz, max_rgb);\n"
+    "        lit = apply_fog_ps(lit, i.wpos, camera_pos.xyz, max_rgb, lin_col);\n"
     "        float4 out_pbr = float4(clamp(lit, 0.0, max_rgb), saturate(i.alpha * alb.w));\n"
     "        if (out_pbr.a <= 0.0) discard;\n"
     "        return out_pbr;\n"
@@ -974,7 +974,7 @@ static const char *const kFletchHlslPs3D =
     "        lit += (v_base_ibl * hemi * 0.5 + env_s * spec_w) * sky_horizon.w;\n"
     "    }\n"
     "    float4 out_col = u_tex.Sample(u_smp, i.uv) * float4(clamp(lit, 0.0, max_rgb), i.alpha);\n"
-    "    out_col.rgb = apply_fog_ps(out_col.rgb, i.wpos, camera_pos.xyz, max_rgb);\n"
+    "    out_col.rgb = apply_fog_ps(out_col.rgb, i.wpos, camera_pos.xyz, max_rgb, hdr_on);\n"
     "    if (out_col.a <= 0.0) discard;\n"
     "    return out_col;\n"
     "}\n";
@@ -4059,9 +4059,16 @@ static int win_upload_dyn_buf(FletchWinCtx *c, ID3D11Buffer *buf, const void *sr
     return 1;
 }
 
+static int win_is_ident_char(uint8_t ch) {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+           (ch >= '0' && ch <= '9') || ch == '_';
+}
+
 static int win_bytes_contains(const uint8_t *hay, size_t hay_len, const char *needle) {
     size_t nlen = strlen(needle);
     if (hay == NULL || nlen == 0u || hay_len < nlen) return 0;
+    int lead_ident = win_is_ident_char((uint8_t)needle[0]);
+    int trail_ident = win_is_ident_char((uint8_t)needle[nlen - 1u]);
     size_t i = 0u;
     while (i + nlen <= hay_len) {
         if (hay[i] == '/' && i + 1u < hay_len) {
@@ -4077,16 +4084,109 @@ static int win_bytes_contains(const uint8_t *hay, size_t hay_len, const char *ne
                 continue;
             }
         }
-        if (hay[i] == '"') {
-            i++;
+        if (hay[i] == '"' || hay[i] == '\'') {
+            uint8_t delim = hay[i++];
             while (i < hay_len) {
                 uint8_t q = hay[i++];
                 if (q == '\\' && i < hay_len) { i++; continue; }
-                if (q == '"') break;
+                if (q == delim) break;
             }
             continue;
         }
-        if (hay[i] == (uint8_t)needle[0] && memcmp(hay + i, needle, nlen) == 0) return 1;
+        if (hay[i] == (uint8_t)needle[0] && memcmp(hay + i, needle, nlen) == 0) {
+            int ok_l = !lead_ident || i == 0u || !win_is_ident_char(hay[i - 1u]);
+            int ok_r = !trail_ident || (i + nlen >= hay_len) || !win_is_ident_char(hay[i + nlen]);
+            if (ok_l && ok_r) return 1;
+        }
+        i++;
+    }
+    return 0;
+}
+
+static size_t win_skip_hlsl_ws_comments(const uint8_t *hay, size_t hay_len, size_t i) {
+    while (i < hay_len) {
+        if (hay[i] == ' ' || hay[i] == '\t' || hay[i] == '\r' || hay[i] == '\n') { i++; continue; }
+        if (hay[i] == '/' && i + 1u < hay_len && hay[i + 1u] == '/') {
+            i += 2u;
+            while (i < hay_len && hay[i] != '\n') i++;
+            continue;
+        }
+        if (hay[i] == '/' && i + 1u < hay_len && hay[i + 1u] == '*') {
+            i += 2u;
+            while (i + 1u < hay_len && !(hay[i] == '*' && hay[i + 1u] == '/')) i++;
+            i = (i + 1u < hay_len) ? i + 2u : hay_len;
+            continue;
+        }
+        break;
+    }
+    return i;
+}
+
+static int win_hlsl_has_tang_texcoord5(const uint8_t *hay, size_t hay_len) {
+    if (hay == NULL || hay_len == 0u) return 0;
+    size_t i = 0u;
+    while (i < hay_len) {
+        i = win_skip_hlsl_ws_comments(hay, hay_len, i);
+        if (i >= hay_len) break;
+        if (hay[i] == '"' || hay[i] == '\'') {
+            uint8_t delim = hay[i++];
+            while (i < hay_len) {
+                uint8_t q = hay[i++];
+                if (q == '\\' && i < hay_len) { i++; continue; }
+                if (q == delim) break;
+            }
+            continue;
+        }
+        if (i + 6u <= hay_len && memcmp(hay + i, "float4", 6u) == 0 &&
+            (i == 0u || !win_is_ident_char(hay[i - 1u])) &&
+            (i + 6u >= hay_len || !win_is_ident_char(hay[i + 6u]))) {
+            size_t j = win_skip_hlsl_ws_comments(hay, hay_len, i + 6u);
+            if (j + 4u <= hay_len && memcmp(hay + j, "tang", 4u) == 0 &&
+                (j + 4u >= hay_len || !win_is_ident_char(hay[j + 4u]))) {
+                j = win_skip_hlsl_ws_comments(hay, hay_len, j + 4u);
+                if (j < hay_len && hay[j] == ':') {
+                    j = win_skip_hlsl_ws_comments(hay, hay_len, j + 1u);
+                    if (j + 9u <= hay_len && memcmp(hay + j, "TEXCOORD5", 9u) == 0 &&
+                        (j + 9u >= hay_len || !win_is_ident_char(hay[j + 9u]))) {
+                        j = win_skip_hlsl_ws_comments(hay, hay_len, j + 9u);
+                        if (j < hay_len && hay[j] == ';') return 1;
+                    }
+                }
+            }
+        }
+        i++;
+    }
+    return 0;
+}
+
+static int win_hlsl_has_register_t3(const uint8_t *hay, size_t hay_len) {
+    if (hay == NULL || hay_len == 0u) return 0;
+    size_t i = 0u;
+    while (i < hay_len) {
+        i = win_skip_hlsl_ws_comments(hay, hay_len, i);
+        if (i >= hay_len) break;
+        if (hay[i] == '"' || hay[i] == '\'') {
+            uint8_t delim = hay[i++];
+            while (i < hay_len) {
+                uint8_t q = hay[i++];
+                if (q == '\\' && i < hay_len) { i++; continue; }
+                if (q == delim) break;
+            }
+            continue;
+        }
+        if (i + 8u <= hay_len && memcmp(hay + i, "register", 8u) == 0 &&
+            (i == 0u || !win_is_ident_char(hay[i - 1u])) &&
+            (i + 8u >= hay_len || !win_is_ident_char(hay[i + 8u]))) {
+            size_t j = win_skip_hlsl_ws_comments(hay, hay_len, i + 8u);
+            if (j < hay_len && hay[j] == '(') {
+                j = win_skip_hlsl_ws_comments(hay, hay_len, j + 1u);
+                if (j + 2u <= hay_len && memcmp(hay + j, "t3", 2u) == 0 &&
+                    (j + 2u >= hay_len || !win_is_ident_char(hay[j + 2u]))) {
+                    j = win_skip_hlsl_ws_comments(hay, hay_len, j + 2u);
+                    if (j < hay_len && hay[j] == ')') return 1;
+                }
+            }
+        }
         i++;
     }
     return 0;
@@ -4696,7 +4796,7 @@ int32_t fletch_win_push_triangle_2d(
 ) {
     if (handle == 0u || v0 == NULL || v1 == NULL || v2 == NULL) return 0;
     FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
-    if (!c->d3d_ready) return 1;
+    if (!c->d3d_ready) return 0;
     if (c->staged_2d_vlen > (size_t)UINT32_MAX - 3u || c->staged_2d_ilen > (size_t)UINT32_MAX - 3u) return 0;
     if (!win_reserve_2d_cpu(c, 3u, 3u)) return 0;
     uint32_t base = (uint32_t)c->staged_2d_vlen;
@@ -4726,7 +4826,7 @@ int32_t fletch_win_push_quad_2d(
 ) {
     if (handle == 0u || v0 == NULL || v1 == NULL || v2 == NULL || v3 == NULL) return 0;
     FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
-    if (!c->d3d_ready) return 1;
+    if (!c->d3d_ready) return 0;
     if (c->staged_2d_vlen > (size_t)UINT32_MAX - 4u || c->staged_2d_ilen > (size_t)UINT32_MAX - 6u) return 0;
     if (!win_reserve_2d_cpu(c, 4u, 6u)) return 0;
     uint32_t base = (uint32_t)c->staged_2d_vlen;
@@ -4757,14 +4857,15 @@ int32_t fletch_win_push_mesh_2d(
     uint32_t tex_gen
 ) {
     if (handle == 0u) return 0;
-    if (vert_count == 0u || index_count < 3u || (index_count % 3u) != 0u) return 1;
+    if (vert_count == 0u) return 1;
+    if (index_count < 3u || (index_count % 3u) != 0u) return 0;
     if (verts == NULL || indices == NULL) return 0;
     FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
-    if (!c->d3d_ready) return 1;
+    if (!c->d3d_ready) return 0;
     if (vert_count > (size_t)UINT32_MAX || index_count > (size_t)UINT32_MAX) return 0;
     if (c->staged_2d_vlen > (size_t)UINT32_MAX - vert_count || c->staged_2d_ilen > (size_t)UINT32_MAX - index_count) return 0;
     for (size_t i = 0u; i < index_count; i++) {
-        if ((size_t)indices[i] >= vert_count) return 1;
+        if ((size_t)indices[i] >= vert_count) return 0;
     }
     if (!win_reserve_2d_cpu(c, vert_count, index_count)) return 0;
     uint32_t base = (uint32_t)c->staged_2d_vlen;
@@ -4785,7 +4886,7 @@ int32_t fletch_win_flush_2d(uint64_t handle) {
     if (handle == 0u) return 0;
     FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
     if (c->staged_2d_ilen == 0u || c->staged_2d_clen == 0u) return 1;
-    if (!c->d3d_ready) { fletch_win_clear_2d(handle); return 1; }
+    if (!c->d3d_ready) { fletch_win_clear_2d(handle); return 0; }
     ID3D11RenderTargetView *rtv = NULL;
     ID3D11DepthStencilView *dsv = NULL;
     uint32_t aw = 0u, ah = 0u;
@@ -5158,7 +5259,7 @@ uint64_t fletch_win_shader3d_create(uint64_t handle, const uint8_t *hlsl_src, si
     ID3D11VertexShader *vs = NULL, *vs_inst = NULL, *vs_skin_inst = NULL, *vs_sh = NULL, *vs_sh_inst = NULL, *vs_sh_skin_inst = NULL;
     ID3D11PixelShader *ps = NULL;
     ID3D11InputLayout *il_tang = NULL, *il_skin_tang = NULL;
-    int uses_tang = win_bytes_contains(hlsl_src, hlsl_len, "float4 tang : TEXCOORD5;");
+    int uses_tang = win_hlsl_has_tang_texcoord5(hlsl_src, hlsl_len);
     HRESULT h1 = ID3D11Device_CreateVertexShader(c->dev, ID3D10Blob_GetBufferPointer(vb), ID3D10Blob_GetBufferSize(vb), NULL, &vs);
     HRESULT h2 = ID3D11Device_CreateVertexShader(c->dev, ID3D10Blob_GetBufferPointer(vbi), ID3D10Blob_GetBufferSize(vbi), NULL, &vs_inst);
     HRESULT h3 = ID3D11Device_CreatePixelShader(c->dev, ID3D10Blob_GetBufferPointer(pb), ID3D10Blob_GetBufferSize(pb), NULL, &ps);
@@ -5697,6 +5798,7 @@ int32_t fletch_win_mesh_set_tangents(uint64_t handle, uint32_t slot, uint32_t ge
         return 1;
     }
     size_t vcount = float_count / 4u;
+    if ((float_count % 4u) != 0u || vcount != (size_t)ms->vert_count) return 0;
     if (vcount > SIZE_MAX / (4u * sizeof(float))) return 0;
     size_t tbytes = vcount * 4u * sizeof(float);
     if (tbytes > (size_t)UINT_MAX) return 0;
@@ -5902,7 +6004,7 @@ uint64_t fletch_win_shader_create(uint64_t handle, const uint8_t *hlsl_src, size
     int compiled = win_compile_hlsl_len((const char *)hlsl_src, hlsl_len, "vs_main", "vs_5_0", &vsb) &&
                    win_compile_hlsl_len((const char *)hlsl_src, hlsl_len, "ps_main", "ps_5_0", &psb);
     int has_quad = win_bytes_contains(hlsl_src, hlsl_len, "vs_quad_main");
-    int uses_screen = win_bytes_contains(hlsl_src, hlsl_len, "register(t3)");
+    int uses_screen = win_hlsl_has_register_t3(hlsl_src, hlsl_len);
     if (compiled && has_quad) {
         compiled = win_compile_hlsl_len((const char *)hlsl_src, hlsl_len, "vs_quad_main", "vs_5_0", &vqsb);
     }
@@ -6730,6 +6832,7 @@ int32_t fletch_win_audio_start_pull(uint64_t handle, uint64_t ctx) {
     if (handle == 0u || ctx == 0u || fletch_win_audio_pull_cb == NULL ||
         fletch_win_audio_pull_cb == fletch_win_audio_pull_cb_fallback) return 0;
     FletchWinAudio *a = (FletchWinAudio *)(uintptr_t)handle;
+    if (!InterlockedCompareExchange(&a->audio_live, 0, 0)) return 0;
     LONG prev = InterlockedCompareExchange(&a->pull_started, 1, 0);
     if (prev == 2) return 1;
     if (prev != 0) return 0;

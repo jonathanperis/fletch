@@ -40,8 +40,12 @@ static const struct wl_interface fletch_wp_cursor_shape_manager_v1_interface;
 static const struct wl_interface fletch_wp_cursor_shape_device_v1_interface;
 static const struct wl_interface fletch_zwp_text_input_manager_v3_interface;
 static const struct wl_interface fletch_zwp_text_input_v3_interface;
+static const struct wl_interface fletch_zwp_pointer_constraints_v1_interface;
+static const struct wl_interface fletch_zwp_locked_pointer_v1_interface;
+static const struct wl_interface fletch_zwp_relative_pointer_manager_v1_interface;
+static const struct wl_interface fletch_zwp_relative_pointer_v1_interface;
 
-static const struct wl_interface *fletch_xdg_types[24] = {
+static const struct wl_interface *fletch_xdg_types[32] = {
     NULL,
     NULL,
     NULL,
@@ -65,6 +69,13 @@ static const struct wl_interface *fletch_xdg_types[24] = {
     &wl_surface_interface,
     NULL,
     NULL,
+    &fletch_zwp_locked_pointer_v1_interface,
+    &wl_surface_interface,
+    &wl_pointer_interface,
+    &wl_region_interface,
+    NULL,
+    &fletch_zwp_relative_pointer_v1_interface,
+    &wl_pointer_interface,
     NULL,
 };
 
@@ -375,6 +386,154 @@ static inline void fletch_zwp_ti_commit(struct zwp_text_input_v3 *ti) {
 static inline void fletch_zwp_ti_destroy(struct zwp_text_input_v3 *ti) {
     wl_proxy_marshal((struct wl_proxy *)ti, 0u);
     wl_proxy_destroy((struct wl_proxy *)ti);
+}
+
+// --- pointer-constraints-unstable-v1 & relative-pointer-unstable-v1 ---
+
+struct zwp_pointer_constraints_v1;
+struct zwp_locked_pointer_v1;
+struct zwp_relative_pointer_manager_v1;
+struct zwp_relative_pointer_v1;
+
+struct zwp_locked_pointer_v1_listener {
+    void (*locked)(void *data, struct zwp_locked_pointer_v1 *lp);
+    void (*unlocked)(void *data, struct zwp_locked_pointer_v1 *lp);
+};
+
+struct zwp_relative_pointer_v1_listener {
+    void (*relative_motion)(
+        void *data,
+        struct zwp_relative_pointer_v1 *rp,
+        uint32_t utime_hi,
+        uint32_t utime_lo,
+        wl_fixed_t dx,
+        wl_fixed_t dy,
+        wl_fixed_t dx_unaccel,
+        wl_fixed_t dy_unaccel
+    );
+};
+
+static const struct wl_message fletch_zwp_pc_requests[] = {
+    { "destroy", "", fletch_xdg_types + 0 },
+    { "lock_pointer", "noo?ou", fletch_xdg_types + 24 },
+};
+
+static const struct wl_interface fletch_zwp_pointer_constraints_v1_interface = {
+    "zwp_pointer_constraints_v1", 1,
+    2, fletch_zwp_pc_requests,
+    0, NULL,
+};
+
+static const struct wl_message fletch_zwp_lp_requests[] = {
+    { "destroy", "", fletch_xdg_types + 0 },
+    { "set_cursor_position_hint", "ff", fletch_xdg_types + 0 },
+    { "set_region", "?o", fletch_xdg_types + 27 },
+};
+
+static const struct wl_message fletch_zwp_lp_events[] = {
+    { "locked", "", fletch_xdg_types + 0 },
+    { "unlocked", "", fletch_xdg_types + 0 },
+};
+
+static const struct wl_interface fletch_zwp_locked_pointer_v1_interface = {
+    "zwp_locked_pointer_v1", 1,
+    3, fletch_zwp_lp_requests,
+    2, fletch_zwp_lp_events,
+};
+
+static const struct wl_message fletch_zwp_rpm_requests[] = {
+    { "destroy", "", fletch_xdg_types + 0 },
+    { "get_relative_pointer", "no", fletch_xdg_types + 29 },
+};
+
+static const struct wl_interface fletch_zwp_relative_pointer_manager_v1_interface = {
+    "zwp_relative_pointer_manager_v1", 1,
+    2, fletch_zwp_rpm_requests,
+    0, NULL,
+};
+
+static const struct wl_message fletch_zwp_rp_requests[] = {
+    { "destroy", "", fletch_xdg_types + 0 },
+};
+
+static const struct wl_message fletch_zwp_rp_events[] = {
+    { "relative_motion", "uuffff", fletch_xdg_types + 0 },
+};
+
+static const struct wl_interface fletch_zwp_relative_pointer_v1_interface = {
+    "zwp_relative_pointer_v1", 1,
+    1, fletch_zwp_rp_requests,
+    1, fletch_zwp_rp_events,
+};
+
+static inline struct zwp_locked_pointer_v1 *fletch_zwp_pc_lock_pointer(
+    struct zwp_pointer_constraints_v1 *mgr,
+    struct wl_surface *surface,
+    struct wl_pointer *pointer,
+    struct wl_region *region,
+    uint32_t lifetime
+) {
+    struct wl_proxy *id = wl_proxy_marshal_constructor(
+        (struct wl_proxy *)mgr,
+        1u,
+        &fletch_zwp_locked_pointer_v1_interface,
+        NULL,
+        surface,
+        pointer,
+        region,
+        lifetime
+    );
+    return (struct zwp_locked_pointer_v1 *)id;
+}
+
+static inline void fletch_zwp_pc_destroy(struct zwp_pointer_constraints_v1 *mgr) {
+    wl_proxy_marshal((struct wl_proxy *)mgr, 0u);
+    wl_proxy_destroy((struct wl_proxy *)mgr);
+}
+
+static inline int fletch_zwp_lp_add_listener(
+    struct zwp_locked_pointer_v1 *lp,
+    const struct zwp_locked_pointer_v1_listener *listener,
+    void *data
+) {
+    return wl_proxy_add_listener((struct wl_proxy *)lp, (void (**)(void))listener, data);
+}
+
+static inline void fletch_zwp_lp_destroy(struct zwp_locked_pointer_v1 *lp) {
+    wl_proxy_marshal((struct wl_proxy *)lp, 0u);
+    wl_proxy_destroy((struct wl_proxy *)lp);
+}
+
+static inline struct zwp_relative_pointer_v1 *fletch_zwp_rpm_get_relative_pointer(
+    struct zwp_relative_pointer_manager_v1 *mgr,
+    struct wl_pointer *pointer
+) {
+    struct wl_proxy *id = wl_proxy_marshal_constructor(
+        (struct wl_proxy *)mgr,
+        1u,
+        &fletch_zwp_relative_pointer_v1_interface,
+        NULL,
+        pointer
+    );
+    return (struct zwp_relative_pointer_v1 *)id;
+}
+
+static inline void fletch_zwp_rpm_destroy(struct zwp_relative_pointer_manager_v1 *mgr) {
+    wl_proxy_marshal((struct wl_proxy *)mgr, 0u);
+    wl_proxy_destroy((struct wl_proxy *)mgr);
+}
+
+static inline int fletch_zwp_rp_add_listener(
+    struct zwp_relative_pointer_v1 *rp,
+    const struct zwp_relative_pointer_v1_listener *listener,
+    void *data
+) {
+    return wl_proxy_add_listener((struct wl_proxy *)rp, (void (**)(void))listener, data);
+}
+
+static inline void fletch_zwp_rp_destroy(struct zwp_relative_pointer_v1 *rp) {
+    wl_proxy_marshal((struct wl_proxy *)rp, 0u);
+    wl_proxy_destroy((struct wl_proxy *)rp);
 }
 
 #endif // FLETCH_HAVE_WAYLAND

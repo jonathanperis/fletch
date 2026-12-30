@@ -267,6 +267,17 @@ typedef struct FletchLinuxWindow {
     struct FletchWlOfferState *wl_offers;
     struct zwp_text_input_manager_v3 *wl_ti_mgr;
     struct zwp_text_input_v3 *wl_ti;
+    struct zwp_pointer_constraints_v1 *wl_pc_mgr;
+    struct zwp_locked_pointer_v1 *wl_locked_ptr;
+    struct zwp_relative_pointer_manager_v1 *wl_rpm_mgr;
+    struct zwp_relative_pointer_v1 *wl_rel_ptr;
+    uint32_t wl_ptr_ver;
+    int32_t wl_axis_v_disc;
+    int32_t wl_axis_h_disc;
+    float wl_axis_v_val;
+    float wl_axis_h_val;
+    int32_t wl_axis_v_seen;
+    int32_t wl_axis_h_seen;
     char wl_ti_preedit_pend[512];
     uint32_t wl_ti_cursor_pend;
     char wl_ti_commit_pend[512];
@@ -302,6 +313,9 @@ typedef struct FletchLinuxWindow {
     Window x11_xdnd_source;
     int32_t x11_xdnd_accept;
     int32_t x11_xkb_detectable;
+    int32_t x11_warping;
+    int x11_warp_ignore_x;
+    int x11_warp_ignore_y;
     uint8_t x11_key_down[256];
     XIM x11_xim;
     XIC x11_xic;
@@ -849,6 +863,55 @@ static void wl_ptr_button(
     );
 }
 
+static void wl_locked_ptr_locked(void *d, struct zwp_locked_pointer_v1 *lp) { (void)d; (void)lp; }
+static void wl_locked_ptr_unlocked(void *d, struct zwp_locked_pointer_v1 *lp) { (void)d; (void)lp; }
+static const struct zwp_locked_pointer_v1_listener k_wl_locked_ptr_listener = {
+    .locked = wl_locked_ptr_locked,
+    .unlocked = wl_locked_ptr_unlocked,
+};
+
+static void wl_rel_ptr_motion(
+    void *data,
+    struct zwp_relative_pointer_v1 *rp,
+    uint32_t utime_hi,
+    uint32_t utime_lo,
+    wl_fixed_t dx,
+    wl_fixed_t dy,
+    wl_fixed_t dx_unaccel,
+    wl_fixed_t dy_unaccel
+) {
+    (void)rp; (void)utime_hi; (void)utime_lo; (void)dx; (void)dy;
+    FletchLinuxWindow *win = (FletchLinuxWindow *)data;
+    if (win == NULL || !win->cursor_locked) return;
+    linux_push_event(win, FLETCH_EV_MOUSE_MOVE, 1u, (float)wl_fixed_to_double(dx_unaccel), (float)wl_fixed_to_double(dy_unaccel));
+}
+
+static const struct zwp_relative_pointer_v1_listener k_wl_rel_ptr_listener = {
+    .relative_motion = wl_rel_ptr_motion,
+};
+
+static void wl_sync_pointer_lock(FletchLinuxWindow *win) {
+    if (win == NULL || win->backend != FLETCH_BACKEND_WAYLAND) return;
+    if (win->cursor_locked && win->wl_pointer != NULL && win->wl_surface != NULL) {
+        if (win->wl_pc_mgr != NULL && win->wl_locked_ptr == NULL) {
+            win->wl_locked_ptr = fletch_zwp_pc_lock_pointer(win->wl_pc_mgr, win->wl_surface, win->wl_pointer, NULL, 2u);
+            if (win->wl_locked_ptr != NULL) {
+                (void)fletch_zwp_lp_add_listener(win->wl_locked_ptr, &k_wl_locked_ptr_listener, win);
+            }
+        }
+        if (win->wl_rpm_mgr != NULL && win->wl_rel_ptr == NULL) {
+            win->wl_rel_ptr = fletch_zwp_rpm_get_relative_pointer(win->wl_rpm_mgr, win->wl_pointer);
+            if (win->wl_rel_ptr != NULL) {
+                (void)fletch_zwp_rp_add_listener(win->wl_rel_ptr, &k_wl_rel_ptr_listener, win);
+            }
+        }
+    } else {
+        if (win->wl_rel_ptr != NULL) { fletch_zwp_rp_destroy(win->wl_rel_ptr); win->wl_rel_ptr = NULL; }
+        if (win->wl_locked_ptr != NULL) { fletch_zwp_lp_destroy(win->wl_locked_ptr); win->wl_locked_ptr = NULL; }
+    }
+    if (win->wl_display != NULL) (void)wl_display_flush(win->wl_display);
+}
+
 static void wl_ptr_axis(
     void *data,
     struct wl_pointer *ptr,
@@ -859,17 +922,56 @@ static void wl_ptr_axis(
     (void)ptr; (void)time_ms;
     FletchLinuxWindow *win = (FletchLinuxWindow *)data;
     float v = (float)wl_fixed_to_double(value);
+    if (win->wl_ptr_ver < 5u) {
+        float norm = v / 15.0f;
+        if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) {
+            linux_push_event(win, FLETCH_EV_MOUSE_WHEEL, 0u, 0.0f, -norm);
+        } else {
+            linux_push_event(win, FLETCH_EV_MOUSE_WHEEL, 0u, norm, 0.0f);
+        }
+        return;
+    }
     if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) {
-        linux_push_event(win, FLETCH_EV_MOUSE_WHEEL, 0u, 0.0f, -v);
+        win->wl_axis_v_val += v;
+        win->wl_axis_v_seen = 1;
     } else {
-        linux_push_event(win, FLETCH_EV_MOUSE_WHEEL, 0u, v, 0.0f);
+        win->wl_axis_h_val += v;
+        win->wl_axis_h_seen = 1;
     }
 }
 
-static void wl_ptr_frame(void *d, struct wl_pointer *p) { (void)d; (void)p; }
+static void wl_ptr_frame(void *data, struct wl_pointer *p) {
+    (void)p;
+    FletchLinuxWindow *win = (FletchLinuxWindow *)data;
+    if (win == NULL) return;
+    if (win->wl_axis_v_seen || win->wl_axis_v_disc != 0) {
+        float dy = (win->wl_axis_v_disc != 0) ? -(float)win->wl_axis_v_disc : -(win->wl_axis_v_val / 15.0f);
+        if (dy != 0.0f) linux_push_event(win, FLETCH_EV_MOUSE_WHEEL, 0u, 0.0f, dy);
+        win->wl_axis_v_disc = 0;
+        win->wl_axis_v_val = 0.0f;
+        win->wl_axis_v_seen = 0;
+    }
+    if (win->wl_axis_h_seen || win->wl_axis_h_disc != 0) {
+        float dx = (win->wl_axis_h_disc != 0) ? (float)win->wl_axis_h_disc : (win->wl_axis_h_val / 15.0f);
+        if (dx != 0.0f) linux_push_event(win, FLETCH_EV_MOUSE_WHEEL, 0u, dx, 0.0f);
+        win->wl_axis_h_disc = 0;
+        win->wl_axis_h_val = 0.0f;
+        win->wl_axis_h_seen = 0;
+    }
+}
+
 static void wl_ptr_axis_source(void *d, struct wl_pointer *p, uint32_t s) { (void)d; (void)p; (void)s; }
 static void wl_ptr_axis_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t a) { (void)d; (void)p; (void)t; (void)a; }
-static void wl_ptr_axis_discrete(void *d, struct wl_pointer *p, uint32_t a, int32_t v) { (void)d; (void)p; (void)a; (void)v; }
+static void wl_ptr_axis_discrete(void *data, struct wl_pointer *p, uint32_t axis, int32_t discrete) {
+    (void)p;
+    FletchLinuxWindow *win = (FletchLinuxWindow *)data;
+    if (win == NULL) return;
+    if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) {
+        win->wl_axis_v_disc += discrete;
+    } else {
+        win->wl_axis_h_disc += discrete;
+    }
+}
 
 static const struct wl_pointer_listener k_wl_ptr_listener = {
     .enter = wl_ptr_enter,
@@ -1335,17 +1437,22 @@ static void wl_seat_caps(void *data, struct wl_seat *seat, uint32_t caps) {
     if ((caps & WL_SEAT_CAPABILITY_POINTER) != 0u && win->wl_pointer == NULL) {
         win->wl_pointer = wl_seat_get_pointer(seat);
         if (win->wl_pointer != NULL) {
+            win->wl_ptr_ver = wl_proxy_get_version((struct wl_proxy *)win->wl_pointer);
             wl_pointer_add_listener(win->wl_pointer, &k_wl_ptr_listener, win);
             if (win->wl_cursor_shape_mgr != NULL && win->wl_cursor_shape_dev == NULL) {
                 win->wl_cursor_shape_dev = fletch_wp_cursor_shape_mgr_get_pointer(win->wl_cursor_shape_mgr, win->wl_pointer);
             }
+            if (win->cursor_locked) wl_sync_pointer_lock(win);
         }
     } else if ((caps & WL_SEAT_CAPABILITY_POINTER) == 0u && win->wl_pointer != NULL) {
+        if (win->wl_rel_ptr != NULL) { fletch_zwp_rp_destroy(win->wl_rel_ptr); win->wl_rel_ptr = NULL; }
+        if (win->wl_locked_ptr != NULL) { fletch_zwp_lp_destroy(win->wl_locked_ptr); win->wl_locked_ptr = NULL; }
         if (win->wl_cursor_shape_dev != NULL) {
             fletch_wp_cursor_shape_dev_destroy(win->wl_cursor_shape_dev);
             win->wl_cursor_shape_dev = NULL;
         }
         win->wl_ptr_entered = 0;
+        win->wl_ptr_ver = 0u;
         wl_pointer_destroy(win->wl_pointer);
         win->wl_pointer = NULL;
     }
@@ -1442,6 +1549,10 @@ static void wl_reg_global(
         win->wl_dnd_mgr = wl_registry_bind(reg, id, &wl_data_device_manager_interface, dver);
     } else if (strcmp(interface, fletch_zwp_text_input_manager_v3_interface.name) == 0 && win->wl_ti_mgr == NULL) {
         win->wl_ti_mgr = wl_registry_bind(reg, id, &fletch_zwp_text_input_manager_v3_interface, 1u);
+    } else if (strcmp(interface, fletch_zwp_pointer_constraints_v1_interface.name) == 0 && win->wl_pc_mgr == NULL) {
+        win->wl_pc_mgr = wl_registry_bind(reg, id, &fletch_zwp_pointer_constraints_v1_interface, 1u);
+    } else if (strcmp(interface, fletch_zwp_relative_pointer_manager_v1_interface.name) == 0 && win->wl_rpm_mgr == NULL) {
+        win->wl_rpm_mgr = wl_registry_bind(reg, id, &fletch_zwp_relative_pointer_manager_v1_interface, 1u);
     }
 }
 
@@ -1473,6 +1584,10 @@ static void wl_cleanup(FletchLinuxWindow *win) {
     if (win->xkb_keymap != NULL) { xkb_keymap_unref(win->xkb_keymap); win->xkb_keymap = NULL; }
     if (win->xkb_ctx != NULL) { xkb_context_unref(win->xkb_ctx); win->xkb_ctx = NULL; }
 #endif
+    if (win->wl_rel_ptr != NULL) { fletch_zwp_rp_destroy(win->wl_rel_ptr); win->wl_rel_ptr = NULL; }
+    if (win->wl_locked_ptr != NULL) { fletch_zwp_lp_destroy(win->wl_locked_ptr); win->wl_locked_ptr = NULL; }
+    if (win->wl_rpm_mgr != NULL) { fletch_zwp_rpm_destroy(win->wl_rpm_mgr); win->wl_rpm_mgr = NULL; }
+    if (win->wl_pc_mgr != NULL) { fletch_zwp_pc_destroy(win->wl_pc_mgr); win->wl_pc_mgr = NULL; }
     if (win->wl_ti != NULL) { fletch_zwp_ti_destroy(win->wl_ti); win->wl_ti = NULL; }
     if (win->wl_ti_mgr != NULL) { fletch_zwp_ti_mgr_destroy(win->wl_ti_mgr); win->wl_ti_mgr = NULL; }
     if (win->wl_dnd_offer != NULL) { wl_destroy_tracked_offer(win, win->wl_dnd_offer); win->wl_dnd_offer = NULL; }
@@ -2245,6 +2360,10 @@ uint32_t fletch_linux_poll_events(uint64_t handle, FletchLinuxEvent *out_events,
                         linux_push_event(win, FLETCH_EV_MOUSE_WHEEL, 0u, 0.0f, 1.0f);
                     } else if (b == 5u) {
                         linux_push_event(win, FLETCH_EV_MOUSE_WHEEL, 0u, 0.0f, -1.0f);
+                    } else if (b == 6u) {
+                        linux_push_event(win, FLETCH_EV_MOUSE_WHEEL, 0u, -1.0f, 0.0f);
+                    } else if (b == 7u) {
+                        linux_push_event(win, FLETCH_EV_MOUSE_WHEEL, 0u, 1.0f, 0.0f);
                     } else {
                         uint32_t code = (b == 1u) ? 0u : (b == 3u) ? 1u : (b == 2u) ? 2u : (uint32_t)b;
                         linux_push_event(win, FLETCH_EV_MOUSE_DOWN, code, (float)xev.xbutton.x, (float)xev.xbutton.y);
@@ -2253,14 +2372,33 @@ uint32_t fletch_linux_poll_events(uint64_t handle, FletchLinuxEvent *out_events,
                 }
                 case ButtonRelease: {
                     unsigned int b = xev.xbutton.button;
-                    if (b != 4u && b != 5u) {
+                    if (b != 4u && b != 5u && b != 6u && b != 7u) {
                         uint32_t code = (b == 1u) ? 0u : (b == 3u) ? 1u : (b == 2u) ? 2u : (uint32_t)b;
                         linux_push_event(win, FLETCH_EV_MOUSE_UP, code, (float)xev.xbutton.x, (float)xev.xbutton.y);
                     }
                     break;
                 }
                 case MotionNotify:
-                    linux_push_event(win, FLETCH_EV_MOUSE_MOVE, 0u, (float)xev.xmotion.x, (float)xev.xmotion.y);
+                    if (win->cursor_locked) {
+                        if (win->x11_warping && xev.xmotion.x == win->x11_warp_ignore_x && xev.xmotion.y == win->x11_warp_ignore_y) {
+                            win->x11_warping = 0;
+                            break;
+                        }
+                        int cx = (int)(win->width / 2u);
+                        int cy = (int)(win->height / 2u);
+                        int dx = xev.xmotion.x - cx;
+                        int dy = xev.xmotion.y - cy;
+                        if (dx != 0 || dy != 0) {
+                            linux_push_event(win, FLETCH_EV_MOUSE_MOVE, 1u, (float)dx, (float)dy);
+                            win->x11_warping = 1;
+                            win->x11_warp_ignore_x = cx;
+                            win->x11_warp_ignore_y = cy;
+                            (void)XWarpPointer(win->x11_display, None, win->x11_window, 0, 0, 0u, 0u, cx, cy);
+                            XFlush(win->x11_display);
+                        }
+                    } else {
+                        linux_push_event(win, FLETCH_EV_MOUSE_MOVE, 0u, (float)xev.xmotion.x, (float)xev.xmotion.y);
+                    }
                     break;
                 case ConfigureNotify:
                     if (xev.xconfigure.width > 0 && xev.xconfigure.height > 0) {
@@ -3256,24 +3394,29 @@ int32_t fletch_linux_clipboard_get(uint8_t *out_utf8, size_t cap) {
 
 int32_t fletch_linux_clipboard_set(const uint8_t *utf8, size_t len) {
     const uint8_t *src = (utf8 != NULL) ? utf8 : (const uint8_t *)"";
+    int ok = 1;
+    if (fletch_linux_has_display()) {
+        ok = 0;
+        const char *wl = getenv("WAYLAND_DISPLAY");
+        if (wl != NULL && wl[0] != '\0') {
+            char *argv[] = { (char *)"wl-copy", NULL };
+            if (fletch_linux_run_stdin(argv, src, len)) ok = 1;
+        }
+        if (!ok) {
+            char *xargv[] = { (char *)"xclip", (char *)"-selection", (char *)"clipboard", NULL };
+            if (fletch_linux_run_stdin(xargv, src, len)) ok = 1;
+        }
+        if (!ok) {
+            char *sargv[] = { (char *)"xsel", (char *)"--clipboard", (char *)"--input", NULL };
+            if (fletch_linux_run_stdin(sargv, src, len)) ok = 1;
+        }
+        if (!ok) return 0;
+    }
     (void)pthread_mutex_lock(&g_fletch_clip_mu);
     size_t cp = len < sizeof(g_fletch_clip_buf) ? len : sizeof(g_fletch_clip_buf);
     if (cp > 0u) memcpy(g_fletch_clip_buf, src, cp);
     g_fletch_clip_len = cp;
     (void)pthread_mutex_unlock(&g_fletch_clip_mu);
-
-    if (fletch_linux_has_display()) {
-        const char *wl = getenv("WAYLAND_DISPLAY");
-        if (wl != NULL && wl[0] != '\0') {
-            char *argv[] = { (char *)"wl-copy", NULL };
-            if (fletch_linux_run_stdin(argv, src, len)) return 1;
-        }
-        char *xargv[] = { (char *)"xclip", (char *)"-selection", (char *)"clipboard", NULL };
-        if (fletch_linux_run_stdin(xargv, src, len)) return 1;
-        char *sargv[] = { (char *)"xsel", (char *)"--clipboard", (char *)"--input", NULL };
-        if (fletch_linux_run_stdin(sargv, src, len)) return 1;
-        return 0;
-    }
     return 1;
 }
 
@@ -4182,18 +4325,38 @@ void fletch_linux_set_cursor_hidden(uint64_t handle, int32_t hidden) {
 void fletch_linux_set_cursor_locked(uint64_t handle, int32_t locked) {
     if (handle == 0u) return;
     FletchLinuxWindow *win = (FletchLinuxWindow *)(uintptr_t)handle;
-    win->cursor_locked = locked ? 1 : 0;
+    int32_t want = locked ? 1 : 0;
 #if FLETCH_HAVE_X11
     if (win->backend == FLETCH_BACKEND_X11 && win->x11_display != NULL) {
-        if (win->cursor_locked) {
-            (void)XGrabPointer(win->x11_display, win->x11_window, True,
+        if (want) {
+            int gr = XGrabPointer(win->x11_display, win->x11_window, True,
                 ButtonPressMask | ButtonReleaseMask | PointerMotionMask,
                 GrabModeAsync, GrabModeAsync, win->x11_window, None, CurrentTime);
+            if (gr == GrabSuccess) {
+                win->cursor_locked = 1;
+                int cx = (int)(win->width / 2u);
+                int cy = (int)(win->height / 2u);
+                win->x11_warping = 1;
+                win->x11_warp_ignore_x = cx;
+                win->x11_warp_ignore_y = cy;
+                (void)XWarpPointer(win->x11_display, None, win->x11_window, 0, 0, 0u, 0u, cx, cy);
+            } else {
+                win->cursor_locked = 0;
+                win->x11_warping = 0;
+            }
         } else {
+            win->cursor_locked = 0;
+            win->x11_warping = 0;
             XUngrabPointer(win->x11_display, CurrentTime);
         }
         XFlush(win->x11_display);
+        fletch_linux_sync_cursor_visibility(handle, win);
+        return;
     }
+#endif
+    win->cursor_locked = want;
+#if FLETCH_HAVE_WAYLAND
+    wl_sync_pointer_lock(win);
 #endif
     fletch_linux_sync_cursor_visibility(handle, win);
 }
