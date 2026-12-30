@@ -463,8 +463,18 @@ pub fn CollisionWorld3D.sync_from_physics3d(mut cw: CollisionWorld3D, pw: view P
                     let _ = cw.unregister_compound(compound)
                 }
             }
-            if cw.has_synced && s.owner_body.is_none() { cw.world_mutated_for_sleep = true }
-            if s.motion == .Static { cw.static_dirty = true } else { cw.dyn_dirty = true }
+            if s.motion == .Static {
+                cw.static_dirty = true
+                if old_shape is .Heightfield { .. } && cw.static_hf_collider_count > 0u64 {
+                    cw.static_hf_collider_count = cw.static_hf_collider_count - 1u64
+                }
+                if is_sensor_event_filter(s.filter) && cw.static_sensor_count > 0u64 {
+                    cw.static_sensor_count = cw.static_sensor_count - 1u64
+                }
+            } else {
+                cw.dyn_dirty = true
+                let _ = cw.dyn_bvh.remove_leaf(i.to_u32())
+            }
             updated = updated + 1u64
             continue
         }
@@ -2090,8 +2100,19 @@ pub fn CollisionWorld3D.sync_from_graph3d(mut cw: CollisionWorld3D, mut graph: f
                     let _ = cw.unregister_compound(compound)
                 }
             }
-            if cw.has_synced && s.owner_body.is_none() { cw.world_mutated_for_sleep = true }
-            if s.motion == .Static { cw.static_dirty = true } else { cw.dyn_dirty = true }
+            if cw.has_synced { cw.world_mutated_for_sleep = true }
+            if s.motion == .Static {
+                cw.static_dirty = true
+                if old_shape is .Heightfield { .. } && cw.static_hf_collider_count > 0u64 {
+                    cw.static_hf_collider_count = cw.static_hf_collider_count - 1u64
+                }
+                if is_sensor_event_filter(s.filter) && cw.static_sensor_count > 0u64 {
+                    cw.static_sensor_count = cw.static_sensor_count - 1u64
+                }
+            } else {
+                cw.dyn_dirty = true
+                let _ = cw.dyn_bvh.remove_leaf(i.to_u32())
+            }
             updated = updated + 1u64
             continue
         }
@@ -2435,7 +2456,10 @@ pub fn CharacterState3D.step_in_physics_world(
             plat_ang_vel = p_w
             plat_yaw_delta = p_w.dot(up_u) * dt
             // Skip pre-step carry on jump frames (including buffered jumps) so platform_vel is not applied twice in one tick.
-            let will_jump = (inp.jump_pressed || st.jump_buffer > dt) && (st.grounded || st.coyote_timer > 0.0f32)
+            let (pre_fc, pre_fs, _pre_fid) = cw.point_contents_filtered(st.pos.add(up_u.scale(r * 0.5f32)), qf)
+            let pre_sp = cw.surface_prop(pre_fs)
+            let pre_in_water = (pre_fc & fletch_core.CONTENTS_WATER) != 0u32 || (pre_sp.flags & fletch_core.SURF_LIQUID) != 0u32
+            let will_jump = !pre_in_water && (inp.jump_pressed || st.jump_buffer > dt) && (st.grounded || st.coyote_timer > 0.0f32)
             if !will_jump {
                 let w_len = p_w.length()
                 let rot_rel = if w_len > 1e-5f32 {
@@ -2501,7 +2525,7 @@ pub fn CharacterState3D.step_in_physics_world(
         if st.grounded && !res.ground_body.is_none() && pw.is_alive(res.ground_body) {
             let gbi = res.ground_body.id.to_u64()
             if gbi < pw.bodies.len() && pw.bodies[gbi].kind == .Dynamic && pw.bodies[gbi].inv_mass > 0.0f32 {
-                let g_val = if std.f32.is_finite(config.gravity) && config.gravity >= 0.0f32 { config.gravity } else { 9.81f32 }
+                let g_val = if std.f32.is_finite(config.gravity) && config.gravity >= 0.0f32 { std.f32.min(config.gravity, 200.0f32) } else { 9.81f32 }
                 let w_j = m_char * g_val * dt
                 if std.f32.is_finite(w_j) && w_j > 1e-5f32 {
                     pw.wake_body(res.ground_body)
@@ -2553,7 +2577,14 @@ pub fn CharacterState3D.sync_inner_body(
     if target_pos.sub(prev_p).length_sq() > 1e-10f32 {
         pw.set_position(inner_body, target_pos)
     }
-    pw.set_rotation(inner_body, up_rot)
+    let prev_r = pw.bodies[bi].rot
+    let same_r = (prev_r.x - up_rot.x) * (prev_r.x - up_rot.x) + (prev_r.y - up_rot.y) * (prev_r.y - up_rot.y)
+        + (prev_r.z - up_rot.z) * (prev_r.z - up_rot.z) + (prev_r.w - up_rot.w) * (prev_r.w - up_rot.w)
+    let opp_r = (prev_r.x + up_rot.x) * (prev_r.x + up_rot.x) + (prev_r.y + up_rot.y) * (prev_r.y + up_rot.y)
+        + (prev_r.z + up_rot.z) * (prev_r.z + up_rot.z) + (prev_r.w + up_rot.w) * (prev_r.w + up_rot.w)
+    if std.f32.min(same_r, opp_r) > 1e-12f32 {
+        pw.set_rotation(inner_body, up_rot)
+    }
     let prev_v = pw.bodies[bi].vel
     if st.vel.sub(prev_v).length_sq() > 1e-10f32 {
         pw.set_velocity(inner_body, st.vel)
@@ -2899,16 +2930,23 @@ pub fn Cloth3D.step_in_physics_world(
         }
         for i in 0..pn {
             if c.inv_mass[i] <= 0.0f32 || !c.pos[i].is_finite() { continue }
-            let disp_ref = c.pos[i]
             let moved_prim = false
             for ci in 0..col_n {
+                let disp_ref = c.pos[i]
                 let (hit, np, norm, pen) = cloth_project_collider_one(c.pos[i], col_buf[ci], p_rad)
                 if !hit || !np.is_finite() || !norm.is_finite() { continue }
                 let n = cloth_safe_normalize(norm, math.Vec3.Y)
                 c.pos[i] = np
                 moved_prim = true
                 let bid = prim_bodies[ci]
-                let b_vel = if !bid.is_none() && pw.is_alive(bid) { pw.bodies[bid.id.to_u64()].vel } else { math.Vec3.ZERO }
+                let b_vel = if !bid.is_none() && pw.is_alive(bid) {
+                    let b_idx = bid.id.to_u64()
+                    let bv_lin = pw.bodies[b_idx].vel
+                    let bv_ang = pw.bodies[b_idx].ang_vel
+                    let r_arm = disp_ref.sub(pw.bodies[b_idx].pos)
+                    let bv = bv_lin.add(bv_ang.cross(r_arm))
+                    if bv.is_finite() { bv } else { bv_lin }
+                } else { math.Vec3.ZERO }
                 if !bid.is_none() && pw.is_alive(bid) {
                     let bi = bid.id.to_u64()
                     if bi < pw.bodies.len() && pw.bodies[bi].kind == .Dynamic {
@@ -2963,22 +3001,30 @@ pub fn Cloth3D.step_in_physics_world(
                         n = n.neg()
                     }
                     let cur_side = c.pos[i].sub(best.point).dot(n)
+                    let tri_tol = cloth_tri_seam_tol(p_rad)
                     let need_push = if best.inside {
                         true
                     } else if is_trimesh && prev_ok {
                         let prev_side = c.prev_pos[i].sub(best.point).dot(n)
-                        cur_side < p_rad && prev_side >= -1e-4f32 && best.distance < tri_reach
+                        cur_side < p_rad && prev_side >= -tri_tol && best.distance < tri_reach
                     } else {
-                        best.distance < p_rad && cur_side >= -1e-4f32
+                        best.distance < p_rad && cur_side >= -tri_tol
                     }
                     if need_push {
+                        let disp_ref = c.pos[i]
                         let target = best.point.add(n.scale(p_rad))
                         if target.is_finite() {
                             let pen = std.f32.max(0.0f32, target.sub(c.pos[i]).dot(n))
                             c.pos[i] = target
                             moved_complex = true
                             let owner_b = if cw.is_alive(best.collider) { cw.slots[best.collider.id.to_u64()].owner_body } else { Body3DId.NONE }
-                            let b_vel = if !owner_b.is_none() && pw.is_alive(owner_b) { pw.bodies[owner_b.id.to_u64()].vel } else { math.Vec3.ZERO }
+                            let b_vel = if !owner_b.is_none() && pw.is_alive(owner_b) {
+                                let b_idx = owner_b.id.to_u64()
+                                let bv_lin = pw.bodies[b_idx].vel
+                                let bv_ang = pw.bodies[b_idx].ang_vel
+                                let bv = bv_lin.add(bv_ang.cross(best.point.sub(pw.bodies[b_idx].pos)))
+                                if bv.is_finite() { bv } else { bv_lin }
+                            } else { math.Vec3.ZERO }
                             if !owner_b.is_none() && pw.is_alive(owner_b) {
                                 let bi = owner_b.id.to_u64()
                                 if bi < pw.bodies.len() && pw.bodies[bi].kind == .Dynamic {

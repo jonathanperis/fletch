@@ -2788,6 +2788,18 @@ pub fn CollisionWorld3D.set_transform(mut w: CollisionWorld3D, id: Collider3DId,
     let (mn, mx) = collider_world_aabb_calc(w, w.slots[si].shape, pos, nrot)
     if !mn.is_finite() || !mx.is_finite() { return false }
     let prev_pos = w.slots[si].pos
+    let prev_rot = w.slots[si].rot
+    let same_d2 = (prev_rot.x - nrot.x) * (prev_rot.x - nrot.x)
+        + (prev_rot.y - nrot.y) * (prev_rot.y - nrot.y)
+        + (prev_rot.z - nrot.z) * (prev_rot.z - nrot.z)
+        + (prev_rot.w - nrot.w) * (prev_rot.w - nrot.w)
+    let opp_d2 = (prev_rot.x + nrot.x) * (prev_rot.x + nrot.x)
+        + (prev_rot.y + nrot.y) * (prev_rot.y + nrot.y)
+        + (prev_rot.z + nrot.z) * (prev_rot.z + nrot.z)
+        + (prev_rot.w + nrot.w) * (prev_rot.w + nrot.w)
+    let moved = pos.x != prev_pos.x || pos.y != prev_pos.y || pos.z != prev_pos.z
+        || std.f32.min(same_d2, opp_d2) > 1e-12f32
+    if !moved { return true }
     w.slots[si].pos = pos
     w.slots[si].rot = nrot
     w.slots[si].aabb_min = mn
@@ -2834,7 +2846,11 @@ pub fn CollisionWorld3D.set_filter(mut w: CollisionWorld3D, id: Collider3DId, fi
 /// Updates surface on this `CollisionWorld3D`.
 pub fn CollisionWorld3D.set_surface(mut w: CollisionWorld3D, id: Collider3DId, surface: fletch_core.SurfacePropId) -> bool {
     if !w.is_alive(id) { return false }
-    w.slots[id.id.to_u64()].surface = surface
+    let si = id.id.to_u64()
+    if w.slots[si].surface != surface {
+        w.slots[si].surface = surface
+        if w.has_synced { w.world_mutated_for_sleep = true }
+    }
     true
 }
 
@@ -3820,10 +3836,32 @@ priv fn ray_vs_slot(
                     let ln = dv_from_v3(tf.sample_normal(lo.x.to_f32(), lo.z.to_f32()))
                     let wn = dv_norm_or(dv_to_world(ax, dv(0.0, 0.0, 0.0), ln), dv_neg(d))
                     if dv_dot(wn, d) > 0.0 { wn = dv_neg(wn) }
+                    let all_solid_hf = if max_dist <= 0.0 {
+                        true
+                    } else {
+                        let step_len = std.f64.max(tf.cell_size().to_f64() * 0.5, 1e-3)
+                        let steps = std.num.clamp(std.f64.ceil(max_dist / step_len).to_u64(), 1u64, 512u64)
+                        let stayed_solid = for st_i in 1..steps + 1u64 {
+                            let frac_s = st_i.to_f64() / steps.to_f64()
+                            let dist_s = frac_s * max_dist
+                            let sx = lo.x + ld.x * dist_s
+                            let sy = lo.y + ld.y * dist_s
+                            let sz = lo.z + ld.z * dist_s
+                            match tf.sample_height(sx.to_f32(), sz.to_f32()) {
+                                .Some(ty_s) => {
+                                    if sy > ty_s.to_f64() { break false }
+                                }
+                                .None => { break false }
+                            }
+                        } else {
+                            true
+                        }
+                        stayed_solid
+                    }
                     return TraceResult3D {
                         hit: true,
                         start_solid: true,
-                        all_solid: tf.sample_height((lo.x + ld.x * max_dist).to_f32(), (lo.z + ld.z * max_dist).to_f32()) is .Some(ty_end) && (lo.y + ld.y * max_dist) <= ty_end.to_f64(),
+                        all_solid: all_solid_hf,
                         fraction: 0.0f32,
                         distance: 0.0f32,
                         end_pos: dv_to_v3(o),
@@ -5387,6 +5425,7 @@ priv fn point_contents_inner(
 
 /// Source-style `point_contents`: unions `CONTENTS_*` flags across all colliders enclosing `point`,
 /// returning `(contents_mask, primary_surface, primary_collider)`. Prioritizes `CONTENTS_SOLID`.
+/// Heightfields are assumed `.Static` for the broadphase exemption fast path.
 pub fn CollisionWorld3D.point_contents(w: view CollisionWorld3D, point: math.Vec3) -> (u32, fletch_core.SurfacePropId, Collider3DId) {
     point_contents_inner(w, point, false, QueryFilter3D.default())
 }
@@ -6919,6 +6958,8 @@ priv fn release_col3d_shared(move c: Shared<Mutex<CollisionWorld3D>>) {
 }
 
 /// Self-contained `Collision3D` layer (no ambient globals, deterministic LIFO teardown).
+/// Stack-backed scratch buffers avoid heap allocations up to `8` hits (`trace_*_all_into`),
+/// `16` contacts/planes (`collide_*_into`), and `64` colliders (`overlap_*_into`).
 pub layer fletch_physics3d.Collision3D.World(max_colliders: u64): Collision3D, fletch_physics3d.Collision3D.Control {
     let state: Shared<Mutex<CollisionWorld3D>> = new_col3d_shared(max_colliders)
     defer release_col3d_shared(move state)
