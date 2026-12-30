@@ -1,9 +1,17 @@
+import { execSync } from 'node:child_process';
 import type { APIRoute } from 'astro';
 import { getCollection } from 'astro:content';
 import { SITE_META } from '../data/fletch';
 import apiData from '../data/api-index.json';
 
-const lastmod = new Date().toISOString().slice(0, 10);
+let lastmod = process.env.SITE_LASTMOD || '';
+if (!lastmod) {
+  try {
+    lastmod = execSync('git log -1 --format=%cs', { encoding: 'utf8' }).trim();
+  } catch {
+    lastmod = '2026-12-30';
+  }
+}
 
 export const GET: APIRoute = async () => {
   const docs = (await getCollection('docs')).sort((a, b) => a.data.order - b.data.order);
