@@ -2682,6 +2682,160 @@ test "fletch_physics2d: tile-corner clipping, occluded bullet CCD, and inverted 
     assert pw_j.restore_snapshot(parsed_j)
 }
 
+test "fletch_physics2d: empty-step stamp expiry, char post-slide sweep, bullet fallback, sleep sync, seam anti-ghosting" {
+    // 1. manifold_cache.cur_stamp advances on contact-free active steps across step, step_brute, and step_with_collision.
+    let pw_s = PhysicsWorld2D.with_capacity(math.Vec2.new(0.0f32, 9.8f32), 8u64, 32u64)
+    pw_s.enable_sleeping = false
+    let _fl_s = pw_s.add_body(Body2DDef.static_box(math.Vec2.new(0.0f32, 1.0f32), 10.0f32, 0.5f32))
+    let bx_s = pw_s.add_body(Body2DDef.box_dyn(math.Vec2.new(0.0f32, 0.0f32), 0.5f32, 0.5f32, 1.0f32))
+    for _k in 0..8u32 { let _ = pw_s.step(1.0f32 / 60.0f32) }
+    let st0 = pw_s.manifold_cache.cur_stamp
+    pw_s.bodies[bx_s.id.to_u64()].pos = math.Vec2.new(0.0f32, -100.0f32)
+    pw_s.bodies[bx_s.id.to_u64()].vel = math.Vec2.ZERO
+    pw2d_sync_body_proxy(mut pw_s, bx_s.id.to_u64())
+    let _ = pw_s.step(1.0f32 / 60.0f32)
+    let st1 = pw_s.manifold_cache.cur_stamp
+    assert st1 == st0 + 1u32
+    let _ = pw_s.step_brute(1.0f32 / 60.0f32)
+    assert pw_s.manifold_cache.cur_stamp == st1 + 1u32
+    let cw_s = CollisionWorld2D.new(8u64)
+    let _ = pw_s.step_with_collision(mut cw_s, 1.0f32 / 60.0f32)
+    assert pw_s.manifold_cache.cur_stamp == st1 + 2u32
+
+    // 2. Grounded CharacterState2D.step sweeps slid translation against thin vertical walls.
+    let cw_ch = CollisionWorld2D.new(8u64)
+    let _ch_fl = cw_ch.spawn(Collider2DDef.static_box(math.Vec2.new(0.0f32, 0.0f32), 10.0f32, 0.5f32))
+    let _ch_wall = cw_ch.spawn(Collider2DDef.static_box(math.Vec2.new(1.2f32, -2.0f32), 0.05f32, 2.0f32))
+    cw_ch.sync_broadphase()
+    let cfg = CharacterConfig2D.default()
+    let qf = QueryFilter2D.default()
+    let st_ch = CharacterState2D.at(math.Vec2.new(0.0f32, -0.5f32 - cfg.half_height - cfg.radius))
+    for _f in 0..5u64 { st_ch.step(cfg, CharacterInput2D {}, cw_ch, qf, 1.0f32 / 60.0f32) }
+    st_ch.vel = math.Vec2.new(120.0f32, 2.0f32)
+    st_ch.step(cfg, CharacterInput2D { move_x: 120.0f32 }, cw_ch, qf, 1.0f32 / 60.0f32)
+    assert st_ch.pos.x < 1.15f32 && st_ch.on_wall
+
+    // 3. Pure pw Pass 2 preempted bullet re-sweeps and hits fallback static pw wall instead of tunneling.
+    let pw_p = PhysicsWorld2D.with_capacity(math.Vec2.ZERO, 16u64, 64u64)
+    let _pw_p_wall = pw_p.add_body(Body2DDef.static_box(math.Vec2.new(1.5f32, 0.0f32), 0.1f32, 1.0f32))
+    let dyn_d = pw_p.add_body(Body2DDef.box_dyn(math.Vec2.new(1.0f32, 0.0f32), 0.05f32, 0.5f32, 1.0f32))
+    let _bul_a = pw_p.add_body(Body2DDef {
+        kind: .Dynamic, shape: .Circle { radius: 0.04f32 },
+        pos: math.Vec2.new(0.7f32, 0.08f32), vel: math.Vec2.new(200.0f32, 0.0f32),
+        mass: 10.0f32, restitution: 0.0f32, is_bullet: true,
+    })
+    let bul_b = pw_p.add_body(Body2DDef {
+        kind: .Dynamic, shape: .Circle { radius: 0.04f32 },
+        pos: math.Vec2.new(0.0f32, -0.08f32), vel: math.Vec2.new(120.0f32, 0.0f32),
+        mass: 1.0f32, restitution: 0.0f32, is_bullet: true,
+    })
+    let _ = dyn_d
+    let _ = pw_p.step(0.02f32)
+    assert pw_p.bodies[bul_b.id.to_u64()].pos.x < 1.4f32
+
+    // 4. Mixed pw+cw rollback fallback pw static wall catches rolled-back bullet in BOTH (a,b) and (b,a) orders.
+    for ord in 0..2u32 {
+        let pw_m = PhysicsWorld2D.with_capacity(math.Vec2.ZERO, 16u64, 64u64)
+        let cw_m = CollisionWorld2D.new(16u64)
+        let _cw_wm = cw_m.spawn(Collider2DDef.static_box(math.Vec2.new(0.25f32, 0.08f32), 0.05f32, 0.05f32))
+        let _pw_wm = pw_m.add_body(Body2DDef.static_box(math.Vec2.new(0.0f32, -0.08f32), 0.05f32, 0.1f32))
+        let mb_id = Body2DId.NONE
+        if ord == 0u32 {
+            let _ma = pw_m.add_body(Body2DDef {
+                kind: .Dynamic, shape: .Circle { radius: 0.05f32 },
+                pos: math.Vec2.new(0.0f32, 0.06f32), vel: math.Vec2.new(100.0f32, 0.0f32),
+                mass: 1.0f32, restitution: 0.0f32, is_bullet: true,
+            })
+            mb_id = pw_m.add_body(Body2DDef {
+                kind: .Dynamic, shape: .Circle { radius: 0.05f32 },
+                pos: math.Vec2.new(1.0f32, -0.04f32), vel: math.Vec2.new(-100.0f32, 0.0f32),
+                mass: 1.0f32, restitution: 0.0f32, is_bullet: true,
+            })
+        } else {
+            mb_id = pw_m.add_body(Body2DDef {
+                kind: .Dynamic, shape: .Circle { radius: 0.05f32 },
+                pos: math.Vec2.new(1.0f32, -0.04f32), vel: math.Vec2.new(-100.0f32, 0.0f32),
+                mass: 1.0f32, restitution: 0.0f32, is_bullet: true,
+            })
+            let _ma = pw_m.add_body(Body2DDef {
+                kind: .Dynamic, shape: .Circle { radius: 0.05f32 },
+                pos: math.Vec2.new(0.0f32, 0.06f32), vel: math.Vec2.new(100.0f32, 0.0f32),
+                mass: 1.0f32, restitution: 0.0f32, is_bullet: true,
+            })
+        }
+        let _ = pw_m.step_with_collision(mut cw_m, 0.02f32)
+        // pw wall right face is 0.05, bullet radius is 0.05 => stops at x >= 0.05 instead of tunneling to -1.0.
+        assert pw_m.bodies[mb_id.id.to_u64()].pos.x >= 0.05f32
+    }
+
+    // 5. Sleeping step_with_collision syncs removed mirrored bodies and emits SensorEvent2D.End.
+    let pw_sl = PhysicsWorld2D.with_capacity(math.Vec2.ZERO, 8u64, 32u64)
+    pw_sl.enable_sleeping = true
+    pw_sl.sleep_time_threshold = 0.05f32
+    let cw_sl = CollisionWorld2D.new(8u64)
+    let _trig = cw_sl.spawn(Collider2DDef.trigger_box(math.Vec2.ZERO, 1.0f32, 1.0f32))
+    let sb = pw_sl.add_body(Body2DDef.box_dyn(math.Vec2.ZERO, 0.25f32, 0.25f32, 1.0f32))
+    let mirror = cw_sl.spawn_from_body2d(pw_sl, sb, fletch_core.CollisionFilter.prop(), fletch_core.SurfacePropId.DEFAULT)
+    let _ = pw_sl.step_with_collision(mut cw_sl, 0.02f32)
+    let saw_begin = false
+    for si in 0..cw_sl.sensor_event_count() {
+        if cw_sl.sensor_event_at(si) is .Some(ev) {
+            if ev.kind == .Begin && ev.other == mirror { saw_begin = true }
+        }
+    }
+    assert saw_begin
+    for _k in 0..8u32 { let _ = pw_sl.step_with_collision(mut cw_sl, 0.02f32) }
+    assert pw_sl.bodies[sb.id.to_u64()].is_sleeping
+    assert cw_sl.is_alive(mirror)
+    assert pw_sl.remove_body(sb)
+    let _ = pw_sl.step_with_collision(mut cw_sl, 0.02f32)
+    assert !cw_sl.is_alive(mirror)
+    let saw_end = false
+    for si in 0..cw_sl.sensor_event_count() {
+        if cw_sl.sensor_event_at(si) is .Some(ev) {
+            if ev.kind == .End && ev.other == mirror { saw_end = true }
+        }
+    }
+    assert saw_end
+
+    // 6. Fast bullet skimming flat Chain2D and TileGrid2D seams glides smoothly without ghost stops.
+    let pw_ch = PhysicsWorld2D.with_capacity(math.Vec2.ZERO, 8u64, 32u64)
+    let cw_ch2 = CollisionWorld2D.new(8u64)
+    let pts: [math.Vec2; 5] = [
+        math.Vec2.new(-5.0f32, 0.0f32),
+        math.Vec2.new(-2.0f32, 0.0f32),
+        math.Vec2.new(0.0f32, 0.0f32),
+        math.Vec2.new(2.0f32, 0.0f32),
+        math.Vec2.new(5.0f32, 0.0f32),
+    ]
+    let .Some(ch) = Chain2D.open(pts, false) else { assert false; return }
+    let ch_id = cw_ch2.register_chain(move ch)
+    let _ch_col = cw_ch2.spawn(Collider2DDef.static_chain(ch_id))
+    let ch_bul = pw_ch.add_body(Body2DDef {
+        kind: .Dynamic, shape: .Circle { radius: 0.1f32 },
+        pos: math.Vec2.new(-3.0f32, -0.105f32), vel: math.Vec2.new(150.0f32, 0.0f32),
+        mass: 1.0f32, restitution: 0.0f32, friction: 0.0f32, is_bullet: true,
+    })
+    let _ = pw_ch.step_with_collision(mut cw_ch2, 0.02f32)
+    assert pw_ch.bodies[ch_bul.id.to_u64()].pos.x > -0.1f32 && pw_ch.bodies[ch_bul.id.to_u64()].vel.x > 140.0f32
+
+    let pw_tg = PhysicsWorld2D.with_capacity(math.Vec2.ZERO, 8u64, 32u64)
+    let cw_tg = CollisionWorld2D.new(8u64)
+    let tm2 = fletch_core.TileMap2D.new(10u32, 2u32, 1u32, 1u32)
+    for tx in 0..10i32 {
+        tm2.set_tile(tx, 0, 1u16)
+        tm2.set_solid(tx, 0, true)
+    }
+    let (_tgc, _tgi) = cw_tg.spawn_tilemap(move tm2, math.Vec2.new(-5.0f32, 0.0f32), fletch_core.CollisionFilter.world_solid(), fletch_core.SurfacePropId.DEFAULT)
+    let tg_bul = pw_tg.add_body(Body2DDef {
+        kind: .Dynamic, shape: .Circle { radius: 0.1f32 },
+        pos: math.Vec2.new(-3.0f32, -0.105f32), vel: math.Vec2.new(150.0f32, 0.0f32),
+        mass: 1.0f32, restitution: 0.0f32, friction: 0.0f32, is_bullet: true,
+    })
+    let _ = pw_tg.step_with_collision(mut cw_tg, 0.02f32)
+    assert pw_tg.bodies[tg_bul.id.to_u64()].pos.x > -0.1f32 && pw_tg.bodies[tg_bul.id.to_u64()].vel.x > 140.0f32
+}
+
 
 
 
