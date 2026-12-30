@@ -2606,11 +2606,13 @@ pub fn Cloth3D.step_in_physics_world(
         for i in 0..pn {
             if c.inv_mass[i] <= 0.0f32 || !c.pos[i].is_finite() { continue }
             let disp_ref = c.pos[i]
+            let moved_prim = false
             for ci in 0..col_n {
                 let (hit, np, norm, pen) = cloth_project_collider_one(c.pos[i], col_buf[ci], p_rad)
                 if !hit || !np.is_finite() || !norm.is_finite() { continue }
                 let n = cloth_safe_normalize(norm, math.Vec3.Y)
                 c.pos[i] = np
+                moved_prim = true
                 let bid = prim_bodies[ci]
                 let b_vel = if !bid.is_none() && pw.is_alive(bid) { pw.bodies[bid.id.to_u64()].vel } else { math.Vec3.ZERO }
                 if !bid.is_none() && pw.is_alive(bid) {
@@ -2629,15 +2631,21 @@ pub fn Cloth3D.step_in_physics_world(
                     c.vel[i] = c.vel[i].sub(n.scale(cvn))
                 }
                 if fric > 0.0f32 && pen > 0.0f32 {
-                    let vt = disp_ref.sub(c.prev_pos[i]).sub(n.scale(disp_ref.sub(c.prev_pos[i]).dot(n)))
+                    let dv_step = disp_ref.sub(c.prev_pos[i])
+                    let vt = dv_step.sub(n.scale(dv_step.dot(n)))
                     let vl = vt.length()
                     if std.f32.is_finite(vl) && vl > 1e-7f32 {
                         let fs = std.f32.clamp(fric * pen / vl, 0.0f32, 1.0f32)
                         let fp = c.pos[i].sub(vt.scale(fs))
                         if fp.is_finite() { c.pos[i] = fp }
+                        let v_rel = c.vel[i].sub(b_vel)
+                        let vt_vel = v_rel.sub(n.scale(v_rel.dot(n)))
+                        let nv = c.vel[i].sub(vt_vel.scale(fs))
+                        if nv.is_finite() { c.vel[i] = nv }
                     }
                 }
             }
+            let moved_complex = false
             if complex_n > 0u64 {
                 let best = PointProject3D {
                     hit: false, inside: false, point: c.pos[i], normal: math.Vec3.Y,
@@ -2674,6 +2682,7 @@ pub fn Cloth3D.step_in_physics_world(
                         if target.is_finite() {
                             let pen = std.f32.max(0.0f32, target.sub(c.pos[i]).dot(n))
                             c.pos[i] = target
+                            moved_complex = true
                             let owner_b = if cw.is_alive(best.collider) { cw.slots[best.collider.id.to_u64()].owner_body } else { Body3DId.NONE }
                             let b_vel = if !owner_b.is_none() && pw.is_alive(owner_b) { pw.bodies[owner_b.id.to_u64()].vel } else { math.Vec3.ZERO }
                             if !owner_b.is_none() && pw.is_alive(owner_b) {
@@ -2691,8 +2700,36 @@ pub fn Cloth3D.step_in_physics_world(
                             if cvn < 0.0f32 {
                                 c.vel[i] = c.vel[i].sub(n.scale(cvn))
                             }
+                            if fric > 0.0f32 && pen > 0.0f32 {
+                                let dv_step = disp_ref.sub(c.prev_pos[i])
+                                let vt = dv_step.sub(n.scale(dv_step.dot(n)))
+                                let vl = vt.length()
+                                if std.f32.is_finite(vl) && vl > 1e-7f32 {
+                                    let fs = std.f32.clamp(fric * pen / vl, 0.0f32, 1.0f32)
+                                    let fp = c.pos[i].sub(vt.scale(fs))
+                                    if fp.is_finite() { c.pos[i] = fp }
+                                    let v_rel = c.vel[i].sub(b_vel)
+                                    let vt_vel = v_rel.sub(n.scale(v_rel.dot(n)))
+                                    let nv = c.vel[i].sub(vt_vel.scale(fs))
+                                    if nv.is_finite() { c.vel[i] = nv }
+                                }
+                            }
                         }
                     }
+                }
+            }
+            if moved_complex {
+                for ci in 0..col_n {
+                    let (hit, np, _norm, _pen) = cloth_project_collider_one(c.pos[i], col_buf[ci], p_rad)
+                    if hit && np.is_finite() { c.pos[i] = np }
+                }
+            }
+            if (moved_prim || moved_complex) && has_hf {
+                let hf = cw.heightfields[hf_id.id.to_u64()].field
+                let min_y = hf.sample_height_clamped(c.pos[i].x, c.pos[i].z) + p_rad
+                if std.f32.is_finite(min_y) && c.pos[i].y < min_y {
+                    c.pos[i] = math.Vec3.new(c.pos[i].x, min_y, c.pos[i].z)
+                    if c.vel[i].y < 0.0f32 { c.vel[i] = math.Vec3.new(c.vel[i].x, 0.0f32, c.vel[i].z) }
                 }
             }
         }
