@@ -1274,14 +1274,26 @@ if (!ciSoftware) {
 await runExt3dPaletteCase("ext3d-palette-webgl2", "webgl2", "fletch_ext3d_palette_webgl2.png");
 
 async function runBloomChainCase(label, backendName, fileName) {
-  const cdp = await openTab(`${baseUrl}/?mode=blank&backend=${backendName}&w=320&h=240`);
+  const targets = await waitForPort(`http://127.0.0.1:${dbgPort}/json/list`);
+  const page = targets.find((t) => t.type === "page");
+  const cdp = makeCdp(page.webSocketDebuggerUrl);
+  await cdp.open;
+  await cdp.send("Page.enable");
+  await cdp.send("Runtime.enable");
+  await cdp.send("Log.enable");
+  await cdp.send("Emulation.setDeviceMetricsOverride", { width: 320, height: 240, deviceScaleFactor: 1, mobile: false });
+  const loaded = cdp.onceEvent("Page.loadEventFired");
+  await cdp.send("Page.navigate", { url: `http://127.0.0.1:${port}/index.html?mode=demo&backend=canvas2d` });
+  await loaded;
   const setupExpr = `(async () => {
     const { createM15WebRenderer, allocM15Scratch, freeM15Scratch } = await import("./bridge.mjs");
     document.body.innerHTML = "";
     document.body.style.margin = "0";
+    document.body.style.padding = "0";
+    document.body.style.background = "#000";
     const canvas = document.createElement("canvas");
     canvas.width = 320; canvas.height = 240;
-    canvas.style.display = "block";
+    canvas.style.display = "block"; canvas.style.width = "320px"; canvas.style.height = "240px";
     document.body.appendChild(canvas);
     const res = await fetch("./fletch_web.wasm");
     const { instance } = await WebAssembly.instantiate(await res.arrayBuffer(), {});
