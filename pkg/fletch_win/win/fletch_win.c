@@ -1294,6 +1294,7 @@ typedef struct FletchWinCtx {
     ID3D11PixelShader *ps;
     ID3D11PixelShader *ps3d;
     ID3D11PixelShader *ps3d_opaque;
+    int ps3d_opaque_tried;
     ID3D11PixelShader *ps_sky;
     ID3D11PixelShader *ps_depth_res;
     ID3D11Buffer *cb2d;
@@ -2124,8 +2125,7 @@ static int win_init_d3d(FletchWinCtx *c, HWND hwnd, uint32_t w, uint32_t h) {
     if (!win_create_main_targets(c, w, h)) return 0;
 
     ID3DBlob *vs2b = NULL, *vs3b = NULL, *vs3ib = NULL, *vsshb = NULL, *vsshib = NULL, *vsskyb = NULL;
-    ID3DBlob *psb = NULL, *ps3b = NULL, *ps3ob = NULL, *psskyb = NULL;
-    static const D3D_SHADER_MACRO kOpaque3dMacros[] = { { "FLETCH_OPAQUE_3D", "1" }, { NULL, NULL } };
+    ID3DBlob *psb = NULL, *ps3b = NULL, *psskyb = NULL;
     if (!win_compile_hlsl(kFletchHlsl2D, "vs_main", "vs_5_0", &vs2b)) return 0;
     ID3DBlob *vs3sib = NULL, *vsshsib = NULL;
     if (!win_compile_hlsl(kFletchHlsl3D, "vs_main", "vs_5_0", &vs3b) ||
@@ -2137,7 +2137,6 @@ static int win_init_d3d(FletchWinCtx *c, HWND hwnd, uint32_t w, uint32_t h) {
         !win_compile_hlsl(kFletchHlslSkyboxVs, "vs_main", "vs_5_0", &vsskyb) ||
         !win_compile_hlsl(kFletchHlslPs, "ps_main", "ps_5_0", &psb) ||
         !win_compile_hlsl(kFletchHlslPs3D, "ps_main", "ps_5_0", &ps3b) ||
-        !win_compile_hlsl_macros(kFletchHlslPs3D, strlen(kFletchHlslPs3D), kOpaque3dMacros, "ps_main", "ps_5_0", &ps3ob) ||
         !win_compile_hlsl(kFletchHlslSkyboxPs, "ps_main", "ps_5_0", &psskyb)) {
         if (vs2b) ID3D10Blob_Release(vs2b);
         if (vs3b) ID3D10Blob_Release(vs3b);
@@ -2149,7 +2148,6 @@ static int win_init_d3d(FletchWinCtx *c, HWND hwnd, uint32_t w, uint32_t h) {
         if (vsskyb) ID3D10Blob_Release(vsskyb);
         if (psb) ID3D10Blob_Release(psb);
         if (ps3b) ID3D10Blob_Release(ps3b);
-        if (ps3ob) ID3D10Blob_Release(ps3ob);
         if (psskyb) ID3D10Blob_Release(psskyb);
         return 0;
     }
@@ -2165,7 +2163,6 @@ static int win_init_d3d(FletchWinCtx *c, HWND hwnd, uint32_t w, uint32_t h) {
     ok = ok && SUCCEEDED(ID3D11Device_CreateVertexShader(c->dev, ID3D10Blob_GetBufferPointer(vsskyb), ID3D10Blob_GetBufferSize(vsskyb), NULL, &c->vs_sky));
     ok = ok && SUCCEEDED(ID3D11Device_CreatePixelShader(c->dev, ID3D10Blob_GetBufferPointer(psb), ID3D10Blob_GetBufferSize(psb), NULL, &c->ps));
     ok = ok && SUCCEEDED(ID3D11Device_CreatePixelShader(c->dev, ID3D10Blob_GetBufferPointer(ps3b), ID3D10Blob_GetBufferSize(ps3b), NULL, &c->ps3d));
-    ok = ok && SUCCEEDED(ID3D11Device_CreatePixelShader(c->dev, ID3D10Blob_GetBufferPointer(ps3ob), ID3D10Blob_GetBufferSize(ps3ob), NULL, &c->ps3d_opaque));
     ok = ok && SUCCEEDED(ID3D11Device_CreatePixelShader(c->dev, ID3D10Blob_GetBufferPointer(psskyb), ID3D10Blob_GetBufferSize(psskyb), NULL, &c->ps_sky));
     {
         ID3DBlob *psdrb = NULL;
@@ -2201,7 +2198,7 @@ static int win_init_d3d(FletchWinCtx *c, HWND hwnd, uint32_t w, uint32_t h) {
     ok = ok && SUCCEEDED(ID3D11Device_CreateInputLayout(c->dev, ie3s, 6u, ID3D10Blob_GetBufferPointer(vs3sib), ID3D10Blob_GetBufferSize(vs3sib), &c->il3d_skin));
     ID3D10Blob_Release(vs2b); ID3D10Blob_Release(vs3b); ID3D10Blob_Release(vs3ib); ID3D10Blob_Release(vs3sib);
     ID3D10Blob_Release(vsshb); ID3D10Blob_Release(vsshib); ID3D10Blob_Release(vsshsib); ID3D10Blob_Release(vsskyb);
-    ID3D10Blob_Release(psb); ID3D10Blob_Release(ps3b); ID3D10Blob_Release(ps3ob); ID3D10Blob_Release(psskyb);
+    ID3D10Blob_Release(psb); ID3D10Blob_Release(ps3b); ID3D10Blob_Release(psskyb);
     if (!ok) return 0;
 
     D3D11_BUFFER_DESC cbd;
@@ -2810,6 +2807,7 @@ static void win_release_d3d_all(FletchWinCtx *c, int keep_slot_arrays) {
     if (c->ps_depth_res != NULL) { ID3D11PixelShader_Release(c->ps_depth_res); c->ps_depth_res = NULL; }
     if (c->ps_sky != NULL) { ID3D11PixelShader_Release(c->ps_sky); c->ps_sky = NULL; }
     if (c->ps3d_opaque != NULL) { ID3D11PixelShader_Release(c->ps3d_opaque); c->ps3d_opaque = NULL; }
+    c->ps3d_opaque_tried = 0;
     if (c->ps3d != NULL) { ID3D11PixelShader_Release(c->ps3d); c->ps3d = NULL; }
     if (c->ps != NULL) { ID3D11PixelShader_Release(c->ps); c->ps = NULL; }
     if (c->il3d_skin != NULL) { ID3D11InputLayout_Release(c->il3d_skin); c->il3d_skin = NULL; }
@@ -4647,6 +4645,15 @@ static int win_submit_common(
             }
             ID3D11Buffer *cbs[3] = { c->cb3d, c->cb_env, c->cb_ext3d };
             ID3D11DeviceContext_VSSetShader(c->ic, use_skin ? c->vs3d_skin_inst : (instanced ? c->vs3d_inst : c->vs3d), NULL, 0u);
+            if (bm == 4u && c->ps3d_opaque == NULL && !c->ps3d_opaque_tried) {
+                c->ps3d_opaque_tried = 1;
+                static const D3D_SHADER_MACRO kOpaque3dMacros[] = { { "FLETCH_OPAQUE_3D", "1" }, { NULL, NULL } };
+                ID3DBlob *ps3ob = NULL;
+                if (win_compile_hlsl_macros(kFletchHlslPs3D, strlen(kFletchHlslPs3D), kOpaque3dMacros, "ps_main", "ps_5_0", &ps3ob)) {
+                    (void)win_check_hr(c, ID3D11Device_CreatePixelShader(c->dev, ID3D10Blob_GetBufferPointer(ps3ob), ID3D10Blob_GetBufferSize(ps3ob), NULL, &c->ps3d_opaque));
+                    ID3D10Blob_Release(ps3ob);
+                }
+            }
             ID3D11DeviceContext_PSSetShader(c->ic, (bm == 4u && c->ps3d_opaque != NULL) ? c->ps3d_opaque : c->ps3d, NULL, 0u);
             ID3D11DeviceContext_VSSetConstantBuffers(c->ic, 0u, 3u, cbs);
             ID3D11DeviceContext_PSSetConstantBuffers(c->ic, 0u, 3u, cbs);
