@@ -206,7 +206,7 @@ static const char *const kFletchMetalShaderSource =
     "\n"
     "static inline float3 fletch_eval_sky_rgb(float3 dir, constant FletchEnvShadowUniforms &env, float max_rgb);\n"
     "\n"
-    "static inline float3 fletch_apply_fog(float3 col, float3 wpos, float3 cam_pos, constant FletchExt3DUniforms &ext, constant FletchEnvShadowUniforms &env, float max_rgb) {\n"
+    "static inline float3 fletch_apply_fog(float3 col, float3 wpos, float3 cam_pos, constant FletchExt3DUniforms &ext, constant FletchEnvShadowUniforms &env, float max_rgb, bool lin_col) {\n"
     "    float mode = ext.fog_color_mode.w;\n"
     "    if (mode < 0.5f || ext.fog_height.z <= 0.0f) return col;\n"
     "    float dist = length(wpos - cam_pos);\n"
@@ -225,7 +225,7 @@ static const char *const kFletchMetalShaderSource =
     "        fh = clamp(exp(-dy * ext.fog_params.w) * ext.fog_height.y * (1.0f - exp(-dist * 0.08f)), 0.0f, 1.0f);\n"
     "    }\n"
     "    float ff = clamp(max(fd, fh), 0.0f, ext.fog_height.z);\n"
-    "    float3 fcol = max_rgb > 1.5f ? fletch_srgb_to_linear3(ext.fog_color_mode.xyz) : ext.fog_color_mode.xyz;\n"
+    "    float3 fcol = lin_col ? fletch_srgb_to_linear3(ext.fog_color_mode.xyz) : ext.fog_color_mode.xyz;\n"
     "    if (ext.fog_height.w > 0.0f) {\n"
     "        float3 sc = fletch_eval_sky_rgb(wpos - cam_pos, env, max_rgb);\n"
     "        fcol = mix(fcol, sc, ext.fog_height.w);\n"
@@ -761,7 +761,7 @@ static const char *const kFletchMetalShaderSource =
     "            em *= em_tex.sample(s_em, in.uv).xyz;\n"
     "        }\n"
     "        lit += em;\n"
-    "        lit = fletch_apply_fog(lit, in.wpos, u.camera_pos.xyz, ext, env, max_rgb);\n"
+    "        lit = fletch_apply_fog(lit, in.wpos, u.camera_pos.xyz, ext, env, max_rgb, lin_col);\n"
     "        float4 out_pbr = float4(clamp(lit, 0.0f, max_rgb), clamp(in.alpha * alb.w, 0.0f, 1.0f));\n"
     "        return out_pbr;\n"
     "    }\n"
@@ -3264,6 +3264,8 @@ void FLETCH_MTL_FN(abort_frame)(uint64_t handle) {
         ctx->hasSubmitted = NO;
         ctx->shadowActive = NO;
         ctx->shadowPendingClear = NO;
+        ctx->pendingTangCount = 0u;
+        ctx->pendingSkinCount = 0u;
         ctx->env3d.shadow_params[0] = 0.0f;
     }
 }
@@ -5999,6 +6001,36 @@ int32_t FLETCH_MTL_FN(offscreen_readback)(uint64_t handle, uint8_t *out_rgba, si
             ctx->lastSubmittedCmdBuf = nil;
         }
         return metal_readback_tex_rgba8(ctx, ctx->offscreenTex, out_rgba, out_len);
+    }
+}
+
+uint64_t FLETCH_MTL_FN(window_readback_size)(uint64_t handle) {
+    if (handle == 0u) return 0u;
+    @autoreleasepool {
+        FLETCH_MTL_CTX *ctx = (__bridge FLETCH_MTL_CTX *)(void *)(uintptr_t)handle;
+        id<MTLTexture> readTex = nil;
+        if (ctx->offscreen) {
+            readTex = ctx->offscreenTex;
+        } else {
+            id<MTLTexture> target = active_target_texture(ctx);
+            if (target == nil) return 0u;
+            readTex = target;
+            if (ctx->rtDepth > 0) {
+                int32_t rti = ctx->rtStack[ctx->rtDepth - 1];
+                if (rti >= 0 && (size_t)rti < ctx->rtLen && ctx->rtSlots[rti].alive) {
+                    FletchRtSlot *rt = &ctx->rtSlots[rti];
+                    if (rt->msaaSamples > 1u && rt->msaaColorTex != nil &&
+                        (size_t)rt->tex_slot < ctx->texLen && ctx->texSlots[rt->tex_slot].alive) {
+                        readTex = ctx->texSlots[rt->tex_slot].tex;
+                    }
+                }
+            }
+        }
+        if (readTex == nil || readTex.sampleCount > 1u) return 0u;
+        NSUInteger tw = readTex.width;
+        NSUInteger th = readTex.height;
+        if (tw == 0u || th == 0u || tw > 0xFFFFFFFFu || th > 0xFFFFFFFFu) return 0u;
+        return (((uint64_t)tw) << 32u) | ((uint64_t)th);
     }
 }
 

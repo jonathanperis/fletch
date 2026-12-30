@@ -331,7 +331,7 @@ pub fn VkContext.begin_shadow_cascade_3d(mut ctx: VkContext, cascade: u32, confi
             ctx.shadow_active = false; ctx.shadow_failed = true; ctx.csm_cfg.enabled = false; ctx.shadow_cfg.enabled = false; ctx.frame_failed = true; return
         }
         let c_cfg = if cascade == 0u32 { ctx.csm_cfg.cascade0 } else { ctx.csm_cfg.cascade1 }
-        let env = pack_vk_env(c_cfg, ctx.skybox, ctx.has_ibl, ctx.batch3d.pbr_maps.occlusion_strength)
+        let env = pack_vk_env(c_cfg, ctx.skybox, ctx.has_ibl, ctx.batch3d.pbr_maps.sanitized_occlusion())
         if VkSys.begin_shadow_cascade_3d(ctx.handle, if cascade == 0u32 { 0u32 } else { 1u32 }, sz, env) == 0 {
             ctx.shadow_active = false; ctx.shadow_failed = true; ctx.csm_cfg.enabled = false; ctx.shadow_cfg.enabled = false
             VkSys.shadow_clear(ctx.handle)
@@ -431,7 +431,7 @@ pub fn VkContext.begin_shadow_pass_3d(mut ctx: VkContext, config: fletch_3d.Shad
             ctx.frame_failed = true
             return
         }
-        let env = pack_vk_env(ctx.shadow_cfg, ctx.skybox, ctx.has_ibl, ctx.batch3d.pbr_maps.occlusion_strength)
+        let env = pack_vk_env(ctx.shadow_cfg, ctx.skybox, ctx.has_ibl, ctx.batch3d.pbr_maps.sanitized_occlusion())
         ctx.csm_cfg.enabled = false
         ctx.csm_cfg.pcss_radius = 0.0f32
         ctx.sync_ext_3d()
@@ -498,7 +498,7 @@ pub fn VkContext.set_ibl_3d(mut ctx: VkContext, sky: fletch_3d.Skybox3D) needs {
     ctx.skybox = sky
     ctx.has_ibl = sky.ibl_strength > 0.0f32
     if vk_is_live(ctx) {
-        let env = pack_vk_env(ctx.shadow_cfg, ctx.skybox, ctx.has_ibl, ctx.batch3d.pbr_maps.occlusion_strength)
+        let env = pack_vk_env(ctx.shadow_cfg, ctx.skybox, ctx.has_ibl, ctx.batch3d.pbr_maps.sanitized_occlusion())
         VkSys.set_env_3d(ctx.handle, env)
     }
 }
@@ -579,7 +579,7 @@ pub fn VkContext.draw_skybox_3d(mut ctx: VkContext, sky: fletch_3d.Skybox3D) nee
         aurora_a: [sky.aurora_color_a.r.to_f32() / 255.0f32, sky.aurora_color_a.g.to_f32() / 255.0f32, sky.aurora_color_a.b.to_f32() / 255.0f32, 1.0f32],
         aurora_b: [sky.aurora_color_b.r.to_f32() / 255.0f32, sky.aurora_color_b.g.to_f32() / 255.0f32, sky.aurora_color_b.b.to_f32() / 255.0f32, 1.0f32],
     }
-    let env = pack_vk_env(ctx.shadow_cfg, sky, true, ctx.batch3d.pbr_maps.occlusion_strength)
+    let env = pack_vk_env(ctx.shadow_cfg, sky, true, ctx.batch3d.pbr_maps.sanitized_occlusion())
     if VkSys.draw_skybox_3d(ctx.handle, sky_u, env) == 0 {
         ctx.frame_failed = true
     }
@@ -1110,8 +1110,9 @@ pub fn VkContext.load_texture_compressed(
 /// Replaces full RGBA pixel contents of an existing texture handle.
 pub fn VkContext.update_texture(mut ctx: VkContext, id: fletch_core.TextureId, img: image.Image) -> bool needs { VkSys } {
     if ctx.vk_active {
-        if id.is_none() || img.w != id.width || img.h != id.height { return false }
+        if ctx.frame_failed || id.is_none() || img.w != id.width || img.h != id.height { return false }
         ctx.flush()
+        if ctx.frame_failed { return false }
         VkSys.tex_update(ctx.handle, id.id, id.gen, img.pixels) != 0
     } else {
         ctx.textures.update(id, img)
@@ -1121,8 +1122,9 @@ pub fn VkContext.update_texture(mut ctx: VkContext, id: fletch_core.TextureId, i
 /// Replaces pixels inside the integer sub-rectangle `rec` of a texture handle.
 pub fn VkContext.update_texture_rec(mut ctx: VkContext, id: fletch_core.TextureId, rec: fletch_core.Rect, pixels: [u8]) -> bool needs { VkSys } {
     if ctx.vk_active {
-        if id.is_none() || rec.x < 0 || rec.y < 0 || rec.w <= 0 || rec.h <= 0 { return false }
+        if ctx.frame_failed || id.is_none() || rec.x < 0 || rec.y < 0 || rec.w <= 0 || rec.h <= 0 { return false }
         ctx.flush()
+        if ctx.frame_failed { return false }
         VkSys.tex_update_rec(
             ctx.handle,
             id.id,
@@ -1174,8 +1176,9 @@ pub fn VkContext.set_texture_anisotropy(mut ctx: VkContext, id: fletch_core.Text
 /// Generates a full mipmap chain for the given texture handle.
 pub fn VkContext.gen_texture_mipmaps(mut ctx: VkContext, id: fletch_core.TextureId) -> bool needs { VkSys } {
     if ctx.vk_active {
-        if id.is_none() { return false }
+        if ctx.frame_failed || id.is_none() { return false }
         ctx.flush()
+        if ctx.frame_failed { return false }
         VkSys.tex_gen_mipmaps(ctx.handle, id.id, id.gen) != 0
     } else {
         ctx.textures.gen_mipmaps(id)
@@ -1671,7 +1674,6 @@ pub fn VkContext.draw_shader_texture_depth_impl(
     ctx.draw_shader_texture_depth_flags(id, tex, depth_tex, dst, time, seed, 1)
 }
 
-/// Draws a batch of per-instance `ShaderQuad2D` sprites using shader `id`, falling back to per-quad draws when `!uses_quad(id)`.
 /// Binds `tex` to auxiliary 2D custom shader slot `0..3` for `sample_aux(slot, uv)`.
 pub fn VkContext.set_shader_aux_texture_impl(mut ctx: VkContext, slot: u32, tex: fletch_core.TextureId) needs { VkSys } {
     if !vk_is_live(ctx) || slot >= fletch_2d.SHADER_2D_MAX_AUX_SLOTS { return }
@@ -1684,7 +1686,7 @@ pub fn VkContext.clear_shader_aux_textures_impl(mut ctx: VkContext) needs { VkSy
     VkSys.clear_shader_aux_textures(ctx.handle)
 }
 
-/// Draws a batch of `ShaderQuad2D` instances using a custom 2D shader.
+/// Draws a batch of per-instance `ShaderQuad2D` sprites using shader `id`, falling back to per-quad draws when `!uses_quad(id)`.
 pub fn VkContext.draw_shader_quads_impl(
     mut ctx: VkContext,
     id: fletch_core.ShaderId,
