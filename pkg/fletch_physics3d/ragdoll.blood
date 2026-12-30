@@ -76,6 +76,7 @@ pub struct Ragdoll3D {
     pub is_dynamic: bool
     scratch_local: Vec<math.Mat4>
     scratch_world: Vec<math.Mat4>
+    scratch_visited: Vec<u8>
 }
 
 /// Returns the number of limbs in this ragdoll.
@@ -258,6 +259,7 @@ pub fn Ragdoll3D.spawn_from_defs(
         is_dynamic: start_dynamic && any_live,
         scratch_local: Vec.filled(max_node, math.Mat4.IDENTITY),
         scratch_world: Vec.filled(max_node, math.Mat4.IDENTITY),
+        scratch_visited: Vec.filled(max_node, 0u8),
     }
     if rag.is_dynamic {
         attach_ragdoll_joints(mut rag, mut w)
@@ -337,19 +339,28 @@ pub fn Ragdoll3D.spawn_humanoid_preset(
     Ragdoll3D.spawn_from_defs(mut w, limbs, joints, root_pos, root_rot, start_dynamic)
 }
 
+priv fn mat4_decompose_col(c: math.Vec3, fallback: math.Vec3) -> (f32, math.Vec3) {
+    if !c.is_finite() { return (1.0f32, fallback) }
+    let ax = std.f32.abs(c.x)
+    let ay = std.f32.abs(c.y)
+    let az = std.f32.abs(c.z)
+    let m = std.f32.max(ax, std.f32.max(ay, az))
+    if m <= 1e-6f32 || !std.f32.is_finite(m) { return (1.0f32, fallback) }
+    let inv_m = 1.0f32 / m
+    let sc = math.Vec3.new(c.x * inv_m, c.y * inv_m, c.z * inv_m)
+    let unit_len = std.f32.sqrt(sc.length_sq())
+    let len = m * unit_len
+    if !std.f32.is_finite(len) || len <= 1e-6f32 { return (1.0f32, fallback) }
+    (len, sc.scale(1.0f32 / unit_len))
+}
+
 // Orthonormal Gram-Schmidt decomposition preserving reflections cleanly via signed scale (G07).
 priv fn mat4_decompose_trs(m: math.Mat4) -> (math.Vec3, math.Quat, math.Vec3) {
     let t = m.w_axis.truncate()
     let safe_t = if t.is_finite() { t } else { math.Vec3.ZERO }
-    let c0 = m.x_axis.truncate()
-    let c1 = m.y_axis.truncate()
-    let c2 = m.z_axis.truncate()
-    let sx = if c0.is_finite() && c0.length_sq() > 1e-12f32 { c0.length() } else { 1.0f32 }
-    let sy = if c1.is_finite() && c1.length_sq() > 1e-12f32 { c1.length() } else { 1.0f32 }
-    let sz = if c2.is_finite() && c2.length_sq() > 1e-12f32 { c2.length() } else { 1.0f32 }
-    let x = if c0.is_finite() && c0.length_sq() > 1e-12f32 { c0.scale(1.0f32 / sx) } else { math.Vec3.X }
-    let y0 = if c1.is_finite() && c1.length_sq() > 1e-12f32 { c1.scale(1.0f32 / sy) } else { math.Vec3.Y }
-    let z0 = if c2.is_finite() && c2.length_sq() > 1e-12f32 { c2.scale(1.0f32 / sz) } else { math.Vec3.Z }
+    let (sx, x) = mat4_decompose_col(m.x_axis.truncate(), math.Vec3.X)
+    let (sy, y0) = mat4_decompose_col(m.y_axis.truncate(), math.Vec3.Y)
+    let (sz, z0) = mat4_decompose_col(m.z_axis.truncate(), math.Vec3.Z)
     if x.dot(y0.cross(z0)) < 0.0f32 {
         sx = -sx
         x = x.neg()
@@ -440,16 +451,17 @@ priv fn compute_pose_world_mats_into(
     root_m: math.Mat4,
     mut local_mats: [math.Mat4],
     mut world_mats: [math.Mat4],
+    mut visited: [u8],
 ) {
     let n = skel.nodes.len()
-    if n == 0u64 || local_mats.len() < n || world_mats.len() < n { return }
+    if n == 0u64 || local_mats.len() < n || world_mats.len() < n || visited.len() < n { return }
     let pose_n = std.num.min(pose.translations.len(), std.num.min(pose.rotations.len(), pose.scales.len()))
     let ta_len = pose.trs_active.len()
     for i in 0..n {
         let nd: view fletch_3d.JointNode = skel.nodes[i]
         local_mats[i] = node_local_mat(nd, pose, i, pose_n, ta_len)
+        visited[i] = 0u8
     }
-    let visited: Vec<u8> = Vec.filled(n, 0u8)
     let stamp: u8 = 0u8
     for i in 0..n {
         stamp = if stamp == 255u8 { for k in 0..n { visited[k] = 0u8 }; 1u8 } else { stamp + 1u8 }
@@ -493,8 +505,12 @@ pub fn Ragdoll3D.set_kinematic_pose(
         r.scratch_world.reserve(n - r.scratch_world.len())
         while r.scratch_world.len() < n { r.scratch_world.push(math.Mat4.IDENTITY) }
     }
+    if r.scratch_visited.len() < n {
+        r.scratch_visited.reserve(n - r.scratch_visited.len())
+        while r.scratch_visited.len() < n { r.scratch_visited.push(0u8) }
+    }
     let root_m = math.Mat4.from_rotation_translation(root_rot.normalize_or_identity(), root_pos)
-    compute_pose_world_mats_into(skel, pose, root_m, mut r.scratch_local, mut r.scratch_world)
+    compute_pose_world_mats_into(skel, pose, root_m, mut r.scratch_local, mut r.scratch_world, mut r.scratch_visited)
     let safe_dt = if std.f32.is_finite(dt) && dt > 1e-5f32 { dt } else { 0.0f32 }
     for i in 0..r.limbs.len() {
         let bid = r.limbs[i]
@@ -777,15 +793,14 @@ pub fn Ragdoll3D.sync_to_pose_into(
         if !mat4_is_finite_r(lm) { continue }
         let (lt, lq, ls) = mat4_decompose_trs(lm)
         if !lt.is_finite() || !lq.is_finite() || !ls.is_finite() { continue }
+        if ni >= ta_len && skel.nodes[ni].has_matrix { continue }
         out_pose.translations[ni] = lt
         out_pose.rotations[ni] = lq
         out_pose.scales[ni] = ls
         if ni < ta_len {
             out_pose.trs_active[ni] = true
-            synced = synced + 1u64
-        } else if !skel.nodes[ni].has_matrix {
-            synced = synced + 1u64
         }
+        synced = synced + 1u64
     }
     synced
 }
