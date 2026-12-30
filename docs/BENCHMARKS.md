@@ -11,7 +11,7 @@ All benchmarks run with release optimization (`--release`, LLVM `-O3`, ThinLTO f
 Pinned competitor baselines used in Section 2:
 - **Box2D `v3.2.0`** (`178495ba35695aefe9c321e569d2277f06db3b90`), `BOX2D_AVX2=ON`, `workerCount=1`, `subStepCount=4`.
 - **Jolt Physics `v5.7.0`** (`cf16769bb0ede9c45d57d06068ff0689e9702f5c`), CMake `Release` (`-DPROFILER_IN_DEBUG_AND_RELEASE=OFF -DDEBUG_RENDERER_IN_DEBUG_AND_RELEASE=OFF -DUSE_ASSERTS=OFF`, `USE_AVX2=ON`, `USE_AVX512=OFF`), `JobSystemSingleThreaded` (`1T`) and `JobSystemThreadPool(..., 3)` (`4T`).
-- **Raylib `6.2`** (`02566453880e06bec97f5b8160fa6fe1e98397ca`), unmodified shape collision and RGBA8 image routines, plus a standalone C `sinf`/`cosf` `Vertex2D` + `u32` quad staging baseline. *(Section 3 compares Fletch direct-to-Metal BunnyMark against Raylib `v6.2` on macOS OpenGL, which uses a different graphics API and unpinned build flags.)*
+- **Raylib `6.2`** (`02566453880e06bec97f5b8160fa6fe1e98397ca`), unmodified shape collision and RGBA8 image routines, plus a standalone C `sinf`/`cosf` `Vertex2D` + `u32` quad staging baseline. *(Section 3 compares Fletch direct-to-Metal BunnyMark against Raylib `6.2` on macOS OpenGL, which uses a different graphics API and unpinned build flags.)*
 
 ## 2. Head-to-Head vs Box2D, Jolt Physics & Raylib
 
@@ -88,18 +88,18 @@ Always account for **total transfer** (`.wasm` plus shared modular JS host modul
 
 | Artifact | Raw Bytes | Gzip (`-9`, Node `zlib`) | Imports | Notes |
 |---|---:|---:|---:|---|
-| `nebula_drift_web.wasm` | `317,514 B` | `124,043 B` | **0** | Playable 3D canyon flyer (CI harness) |
-| `terra_bot_web.wasm` | `865,194 B` | `340,707 B` | **0** | Playable 3D alpine sandbox (flagship) |
-| `collision_arena_web.wasm` | `1,029,614 B` | `406,870 B` | **0** | 4-scenario 3D physics & CCD showcase (flagship) |
-| `lantern_hollow_web.wasm` | `1,335,280 B` | `477,992 B` | **0** | 2D craft showcase: ShaderQuad2D, stencil, sample_screen, sample_aux (flagship) |
-| `fletch_web.wasm` | `1,667,929 B` | `579,467 B` | **0** | PBR diorama + GPU skeletal skinning harness (CI harness) |
-| `bridge.mjs` *(initial WebGPU host)* | `144,529 B` | `33,028 B` | — | Core WebGPU + input + audio host |
+| `nebula_drift_web.wasm` | `317,746 B` | `124,046 B` | **0** | Playable 3D canyon flyer (CI harness) |
+| `terra_bot_web.wasm` | `865,426 B` | `340,692 B` | **0** | Playable 3D alpine sandbox (flagship) |
+| `collision_arena_web.wasm` | `1,029,846 B` | `406,856 B` | **0** | 4-scenario 3D physics & CCD showcase (flagship) |
+| `lantern_hollow_web.wasm` | `1,335,512 B` | `478,028 B` | **0** | 2D craft showcase: ShaderQuad2D, stencil, sample_screen, sample_aux (flagship) |
+| `fletch_web.wasm` | `1,668,161 B` | `579,486 B` | **0** | PBR diorama + GPU skeletal skinning harness (CI harness) |
+| `bridge.mjs` *(initial WebGPU host)* | `144,823 B` | `33,108 B` | — | Core WebGPU + input + audio host |
 | `wgsl.mjs` *(initial WebGPU shaders)* | `78,259 B` | `17,055 B` | — | WGSL shader modules |
 | `audio_worklet.js` *(initial audio)* | `3,915 B` | `1,113 B` | — | `1024`-frame low-water AudioWorklet ring |
-| `webgl2.mjs` *(lazy fallback)* | `158,509 B` | `32,638 B` | — | Loaded only when WebGPU is unavailable |
+| `webgl2.mjs` *(lazy fallback)* | `158,384 B` | `32,605 B` | — | Loaded only when WebGPU is unavailable |
 | `demos.mjs` *(demo harness)* | `47,325 B` | `7,969 B` | — | Site demo switcher & UI glue |
 
-**Shared initial WebGPU JS payload:** `226,703 B` raw / `51,196 B` gzip (`432,537 B` / `91,803 B` gzip incl. lazy `webgl2.mjs` and site-only `demos.mjs`). All gzip-9 figures use Node `zlib.gzipSync({ level: 9 })`, matching `site/scripts/gen-api-docs.mjs` and `site/src/data/web-host-sizes.json`.
+**Shared initial WebGPU JS payload:** `226,997 B` raw / `51,276 B` gzip (`432,706 B` / `91,850 B` gzip incl. lazy `webgl2.mjs` and site-only `demos.mjs`). All gzip-9 figures use Node `zlib.gzipSync({ level: 9 })`, matching `site/scripts/gen-api-docs.mjs` and `site/src/data/web-host-sizes.json`.
 
 ### Steady-State Wasm32 CPU Frame Timing (`1280×720`, Node V8, 5 warmup + 50 frames)
 

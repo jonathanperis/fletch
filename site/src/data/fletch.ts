@@ -150,7 +150,7 @@ export const SITE_META = {
   testCount: 619,
   propertyCount: 70,
   proofCount: 92,
-  workloadCount: 87,
+  workloadCount: 91,
   sectionCount: 8,
 } as const;
 
@@ -159,7 +159,7 @@ export const BENCH_TABS: BenchTab[] = [
     id: 'metal',
     label: 'Metal 2D/3D',
     headlineStamp: '100 fps',
-    headlineCopy: 'at 250k bunnies (1M verts/frame, 9.93 ms bulk) and 850 fps on 307.2k-tri retained GpuMeshId scenes on Apple M1 Metal. Bars scale within Fletch Metal workloads; cross-API Raylib v6.2 OpenGL figures are noted in docs/BENCHMARKS.md §3.',
+    headlineCopy: 'at 250k bunnies (1M verts/frame, 9.93 ms bulk) and 850 fps on 307.2k-tri retained GpuMeshId scenes on Apple M1 Metal. Bars scale within Fletch Metal workloads; cross-API Raylib 6.2 OpenGL figures are noted in docs/BENCHMARKS.md §3.',
     leftHead: 'workload (apple m1, --release)',
     fletchHead: 'fletch metal',
     baselineHead: 'compare / fps',

@@ -80,7 +80,7 @@ fletch_2d.end_texture_mode()
 
 let ssao = fletch_2d.PostFxPass.ssao_contact(12.0f32, 0.02f32, 0.35f32, 0.25f32)
 fletch_2d.draw_postfx_depth(ssao, fletch_2d.render_texture_color(hdr_rt), fletch_2d.render_texture_depth(hdr_rt), full_rect, t)
-fletch_2d.draw_postfx(fletch_2d.PostFxPass.agx(1.0f32, 1.0f32, 1.0f32, 0.15f32), fletch_2d.render_texture_color(hdr_rt), full_rect, t)
+fletch_2d.draw_postfx(fletch_2d.PostFxPass.agx(1.0f32, 1.0f32, 1.0f32, 1.0f32), fletch_2d.render_texture_color(hdr_rt), full_rect, t)
 ```
 
 > Pass `gamma: 1.0f32` to `PostFxPass.agx` when targeting an sRGB swapchain or already-encoded framebuffer so shadows are not double-gamma-encoded.
