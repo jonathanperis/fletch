@@ -2,6 +2,27 @@
 
 All notable changes to **Fletch** are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases use Semantic Versioning.
 
+## [0.1.0-beta.18] - 2026-12-30
+
+### Added
+- **Curated flagship web showcase:** Consolidated the live website showcase around three self-contained, zero-import WebGPU/WebGL2 demos (`Terra Bot`, `Collision Arena`, and `Lantern Hollow`) with HDR grading, modular asset/scenario splits, and live frame telemetry, alongside deterministic headless tests for `hello_frame` and `hello_mac`.
+- **Cross-backend parity & benchmark tooling:** Added PNG parity checks, reproducible benchmark harness scripts, and API stability-tier filtering in the generated `/api/` reference.
+
+### Changed
+- **Single MIT license:** Standardized the repository on a single MIT license (`fc781bd0`, `2026-12-29`).
+- **Documentation & API polish:** Rewrote 178 constructor, destroy, and core API doc comments across core, UI, 2D, 3D, audio, and software rendering packages; synchronized `PROVED_KERNELS` counts, CI runner references, Vulkan 1.0 requirements, and pure-library metrics (`16` packages, `122,012` pure lib LOC, `3,764/3,764` documented, `607` tests, `70` properties, `92` proved kernels).
+
+### Fixed
+- **2D & 3D physics and collision invariants:**
+  - Unified 2D `PhysicsWorld2D` + `CollisionWorld2D` chronological multi-bounce bullet CCD with symmetric rollback and sensor compaction, fixed speculative contact waking (including angular closing velocity and solver normal-impulse waking), kept load-bearing speculative contacts (`separation > 0 && normal_impulse > 0`) inside sleep islands, clamped `ang_vel` in both velocity commit steps, and reclaimed owned `ConvexPoly`/`Compound` handles via `ColSlot2D.owned_shape` across `spawn_from_body2d`, `despawn`, `clear`, and `sync_from_physics2d`.
+  - Unified 3D world+body bullet CCD (`apply_unified_ccd_with_collision`) with `CollisionWorld3D` sweep bounding, mirror-aware `can_solve` and `SurfaceProp` restitution parity, shallow inward `start_solid` thin-wall stopping, piecewise-linear dynamic target re-verification with bounded sorted re-sweeps on dropped or shifted-TOI hits, dual-clamping of fast non-bullet dynamic targets, and full position commit.
+  - Encoded kinematic placement state in `kin_moved` to prevent double-integration on `sync_to_physics3d_with_dt`, cleared `kin_moved` unconditionally across steps (including `enable_sleep == false`) and on `spawn`/`despawn`/`set_body_kind`, switched `set_rotation` to antipodal-aware fine-turn comparison (`<= 1e-12`), restored `gravity_scale = 1.0` when promoting `Static` or `Kinematic` bodies with `gravity_scale == 0.0`, propagated `world_mutated_for_sleep` across `CollisionWorld3D` mutations including `sync_from_graph3d` and `clear()` while preserving fresh unsynced sleep state, and allowed zero-gravity `CharacterState3D.step_in_physics_world` without injecting downward weight impulses.
+  - Hardened snapshot validation (`FPS2`/`FPS3`), axis-lock DOF handling, joint break clearing, restitution combine/threshold parity, and `TriMesh`/heightfield corner contacts.
+- **Rendering, UI, audio & platform backends:**
+  - Aligned 2D alpha blending, HDR fog linearity, PBR sheen/fog parity, sampling guards, WGSL `pow` base clamping, and GPU cleanup across `fletch_2d`, `fletch_3d`, and `fletch_web`.
+  - Fixed Vulkan quad-depth, MSAA/HDR pipelines, screen-grab/suspended render-target depth layout tracking, shader token scanning, and Linux/Android clipboard, URI, and dialog paths.
+  - Fixed Metal/D3D11 readback epoch tracking, audio SPSC ring alignment, WAV/QOA/Ogg/MP3/DSP guards, UI dropdown/scroll/gamepad navigation leaks, and removed remaining `innerHTML` calls from `DemoStage`.
+
 ## [0.1.0-beta.17] - 2026-12-29
 
 ### Fixed
