@@ -21,10 +21,34 @@ priv fn write_png_file(path: str, img: image.Image) -> u64 needs { std.sys.Fs } 
     png.len()
 }
 
+priv fn sort_u64(mut xs: [u64]) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j = j - 1u64
+        }
+        xs[j] = key
+        i = i + 1u64
+    }
+}
+
+priv fn percentile_ms(sorted_ns: [u64], pct: u64) -> f64 {
+    let n = sorted_ns.len()
+    if n == 0u64 { return 0.0 }
+    let idx = ((n - 1u64) * pct) / 100u64
+    sorted_ns[idx].to_f64() / 1000000.0
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
-    // 0. Headless CPU engine subsystem benchmark mode (BVH, frustum, particles, skin/morph, mixer+QOA, replay).
+    // 0. Headless CPU engine subsystem benchmark mode (delegates to cross-platform bench_cpu).
     if std.sys.Env.var_non_empty("FLETCH_BENCH_ENGINE") is .Some(_) {
-        return run_engine_benchmarks()
+        return provide { std.tasks.PoolTasks } {
+            bench_cpu.run_all_benchmarks()
+        }
     }
 
     // 0b. Retained GpuMeshId vs streaming 3D throughput benchmark (256k static tris + 51.2k shadow tris = 307.2k tris/frame).
@@ -77,43 +101,60 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
             let ret_ck = fletch_mac.Offscreen.checksum()
             assert fletch_mac.Offscreen.is_active() && !fletch_mac.Offscreen.last_frame_failed()
             assert stream_ck == ret_ck
-            let s0 = std.perf.now_ns()
-            for _f in 0..30u64 {
-                fletch_2d.clear_background(fletch_core.SLATE)
-                fletch_3d.begin_shadow_pass_3d(sc)
-                fletch_3d.draw_mesh_instanced_3d(torus, sh_insts, fletch_core.TextureId.NONE)
-                fletch_3d.end_shadow_pass_3d()
-                fletch_3d.begin_mode_3d(cam)
-                fletch_3d.draw_mesh_instanced_3d(torus, color_insts, fletch_core.TextureId.NONE)
-                fletch_3d.end_mode_3d()
-                fletch_mac.Offscreen.present()
+            // ABBA interleaved timing: 4 blocks of 15 frames (stream, retained, retained, stream = 60 frames/path).
+            let stream_ns: Vec<u64> = Vec.with_capacity(60u64)
+            let ret_ns: Vec<u64> = Vec.with_capacity(60u64)
+            let s_total: u64 = 0u64
+            let r_total: u64 = 0u64
+            for blk in 0..4u64 {
+                let is_ret = blk == 1u64 || blk == 2u64
+                for _f in 0..15u64 {
+                    let t0 = std.perf.now_ns()
+                    fletch_2d.clear_background(fletch_core.SLATE)
+                    fletch_3d.begin_shadow_pass_3d(sc)
+                    if is_ret {
+                        fletch_3d.draw_mesh_gpu_instanced(g_torus, sh_insts, fletch_core.TextureId.NONE)
+                    } else {
+                        fletch_3d.draw_mesh_instanced_3d(torus, sh_insts, fletch_core.TextureId.NONE)
+                    }
+                    fletch_3d.end_shadow_pass_3d()
+                    fletch_3d.begin_mode_3d(cam)
+                    if is_ret {
+                        fletch_3d.draw_mesh_gpu_instanced(g_torus, color_insts, fletch_core.TextureId.NONE)
+                    } else {
+                        fletch_3d.draw_mesh_instanced_3d(torus, color_insts, fletch_core.TextureId.NONE)
+                    }
+                    fletch_3d.end_mode_3d()
+                    fletch_mac.Offscreen.present()
+                    let dt = std.perf.now_ns() - t0
+                    if is_ret {
+                        ret_ns.push(dt)
+                        r_total = r_total + dt
+                    } else {
+                        stream_ns.push(dt)
+                        s_total = s_total + dt
+                    }
+                }
             }
-            let s1 = std.perf.now_ns()
-            let r0 = std.perf.now_ns()
-            for _f in 0..30u64 {
-                fletch_2d.clear_background(fletch_core.SLATE)
-                fletch_3d.begin_shadow_pass_3d(sc)
-                fletch_3d.draw_mesh_gpu_instanced(g_torus, sh_insts, fletch_core.TextureId.NONE)
-                fletch_3d.end_shadow_pass_3d()
-                fletch_3d.begin_mode_3d(cam)
-                fletch_3d.draw_mesh_gpu_instanced(g_torus, color_insts, fletch_core.TextureId.NONE)
-                fletch_3d.end_mode_3d()
-                fletch_mac.Offscreen.present()
-            }
-            let r1 = std.perf.now_ns()
             assert fletch_mac.Offscreen.is_active() && !fletch_mac.Offscreen.last_frame_failed()
             let ck = fletch_mac.Offscreen.checksum()
             assert ck == stream_ck
             let _ = fletch_3d.unload_mesh_gpu(g_torus)
-            (s1 - s0, r1 - r0, tris_per * 100u64, tris_per * 20u64, ck)
+            sort_u64(mut stream_ns)
+            sort_u64(mut ret_ns)
+            (
+                s_total, r_total, tris_per * 100u64, tris_per * 20u64, ck,
+                percentile_ms(stream_ns, 50u64), percentile_ms(stream_ns, 95u64),
+                percentile_ms(ret_ns, 50u64), percentile_ms(ret_ns, 95u64),
+            )
         }
-        let stream_ms = res.0.to_f64() / 30000000.0
-        let ret_ms = res.1.to_f64() / 30000000.0
+        let stream_ms = res.0.to_f64() / 60000000.0
+        let ret_ms = res.1.to_f64() / 60000000.0
         let ret_fps = if ret_ms > 0.0 { 1000.0 / ret_ms } else { 0.0 }
         let sp = if ret_ms > 0.0 { stream_ms / ret_ms } else { 0.0 }
         try {
             std.sys.Stdio.write_out(
-                "gpumesh_307k (${res.2} static + ${res.3} shadow = ${res.2 + res.3} tris/frame, 800x600 Metal): stream=${stream_ms}ms retained=${ret_ms}ms (${ret_fps.to_i32()} fps, ${sp}x) ck=${res.4}\n",
+                "gpumesh_307k (${res.2} static + ${res.3} shadow = ${res.2 + res.3} tris/frame, 800x600 Metal): stream=${stream_ms}ms retained=${ret_ms}ms (${ret_fps.to_i32()} fps, ${sp}x) ck=${res.4} med_stream=${res.5}ms p95_stream=${res.6}ms med_ret=${res.7}ms p95_ret=${res.8}ms\n",
             )?
         } catch {
             std.sys.IoError { .. } => return 1u8,
@@ -127,7 +168,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
         let bench = provide { fletch_mac.MacSys, fletch_mac.Offscreen(800u32, 600u32) } {
             let tex = fletch_2d.load_texture_from_image(make_bunny_image())
             let state = BunnyMarkState.new(count, 800.0f32, 600.0f32, 42u64)
-            // Warm up all 3 Metal ring buffer slots so timed iterations never pay buffer-growth reallocs.
+            // Warm up all 3 Metal ring buffer slots for BOTH per_quad and bulk paths before timing.
+            for _w in 0..3u64 {
+                fletch_2d.clear_background(fletch_core.SLATE)
+                state.render_per_quad(tex)
+                fletch_mac.Offscreen.present()
+            }
             for _w in 0..3u64 {
                 fletch_2d.clear_background(fletch_core.SLATE)
                 state.render_bulk(tex)
@@ -140,33 +186,50 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
             }
             let t1 = std.perf.now_ns()
 
-            let p0 = std.perf.now_ns()
-            for _i in 0..20u64 {
-                fletch_2d.clear_background(fletch_core.SLATE)
-                state.render_per_quad(tex)
-                fletch_mac.Offscreen.present()
+            // ABBA interleaved timing: 4 blocks of 10 frames (per_quad, bulk, bulk, per_quad = 40 frames/path).
+            let pq_ns: Vec<u64> = Vec.with_capacity(40u64)
+            let bk_ns: Vec<u64> = Vec.with_capacity(40u64)
+            let pq_total: u64 = 0u64
+            let bk_total: u64 = 0u64
+            for blk in 0..4u64 {
+                let is_bulk = blk == 1u64 || blk == 2u64
+                for _i in 0..10u64 {
+                    let f0 = std.perf.now_ns()
+                    fletch_2d.clear_background(fletch_core.SLATE)
+                    if is_bulk {
+                        state.render_bulk(tex)
+                    } else {
+                        state.render_per_quad(tex)
+                    }
+                    fletch_mac.Offscreen.present()
+                    let dt = std.perf.now_ns() - f0
+                    if is_bulk {
+                        bk_ns.push(dt)
+                        bk_total = bk_total + dt
+                    } else {
+                        pq_ns.push(dt)
+                        pq_total = pq_total + dt
+                    }
+                }
             }
-            let p1 = std.perf.now_ns()
-
-            let b0 = std.perf.now_ns()
-            for _i in 0..20u64 {
-                fletch_2d.clear_background(fletch_core.SLATE)
-                state.render_bulk(tex)
-                fletch_mac.Offscreen.present()
-            }
-            let b1 = std.perf.now_ns()
             let failed = !fletch_mac.Offscreen.is_active() || fletch_mac.Offscreen.last_frame_failed()
             let _ = fletch_2d.unload_texture(tex)
-            (t1 - t0, p1 - p0, b1 - b0, count, failed)
+            sort_u64(mut pq_ns)
+            sort_u64(mut bk_ns)
+            (
+                t1 - t0, pq_total, bk_total, count, failed,
+                percentile_ms(pq_ns, 50u64), percentile_ms(pq_ns, 95u64),
+                percentile_ms(bk_ns, 50u64), percentile_ms(bk_ns, 95u64),
+            )
         }
         if bench.4 { return 1u8 }
         let step_ms = bench.0.to_f64() / 20000000.0
-        let per_quad_ms = bench.1.to_f64() / 20000000.0
-        let bulk_ms = bench.2.to_f64() / 20000000.0
+        let per_quad_ms = bench.1.to_f64() / 40000000.0
+        let bulk_ms = bench.2.to_f64() / 40000000.0
         let bulk_fps = if bulk_ms > 0.0 { 1000.0 / bulk_ms } else { 0.0 }
         try {
             std.sys.Stdio.write_out(
-                "bunnymark (${bench.3} bunnies, ${bench.3 * 4u64} verts): step=${step_ms}ms per_quad=${per_quad_ms}ms bulk=${bulk_ms}ms (${bulk_fps.to_i32()} fps)\n",
+                "bunnymark (${bench.3} bunnies, ${bench.3 * 4u64} verts): step=${step_ms}ms per_quad=${per_quad_ms}ms bulk=${bulk_ms}ms (${bulk_fps.to_i32()} fps) med_pq=${bench.5}ms p95_pq=${bench.6}ms med_bulk=${bench.7}ms p95_bulk=${bench.8}ms\n",
             )?
         } catch {
             std.sys.IoError { .. } => return 1u8,
