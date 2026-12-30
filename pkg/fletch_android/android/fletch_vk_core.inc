@@ -3786,6 +3786,17 @@ static void vk_mark_active_rt_depth_attached(FLETCH_VK_WIN *win) {
     }
 }
 
+static void vk_sync_rt_depth_tex_layout(FLETCH_VK_WIN *win, uint32_t tex_slot, uint32_t tex_gen, VkImageLayout new_layout) {
+    if (tex_gen == 0u || tex_slot >= win->vk_tex_len) return;
+    for (size_t i = 0u; i < win->vk_rt_len; i++) {
+        FletchVkRtSlot *rt = &win->vk_rt[i];
+        if (rt->alive && rt->msaa_samples <= 1u && rt->depth_tex_gen != 0u &&
+            rt->depth_tex_slot == tex_slot && rt->depth_tex_gen == tex_gen) {
+            rt->depth_layout = new_layout;
+        }
+    }
+}
+
 static int vk_is_active_rt_tex(const FLETCH_VK_WIN *win, uint32_t tex_slot, uint32_t tex_gen) {
     if (win->vk_rt_depth <= 0 || tex_gen == 0u || tex_slot >= win->vk_tex_len) return 0;
     int32_t rt_i = win->vk_rt_stack[win->vk_rt_depth - 1];
@@ -9219,6 +9230,7 @@ static int32_t vk_shader_draw_quads_ex(
         vk_transition_image_ex(cb, ds_slot->image, vk_depth_barrier_aspect(win), 0u, 1u,
             ds_slot->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         ds_slot->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        vk_sync_rt_depth_tex_layout(win, depth_slot, depth_gen, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
     if (!do_clear && *layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) vk_transition_image(cb, img, *layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     vk_prepare_active_rt_depth(win, cb, do_clear);
@@ -9481,6 +9493,7 @@ int32_t FLETCH_VK_FN(shader_draw_tex_depth)(
         vk_transition_image_ex(cb, ds_slot->image, vk_depth_barrier_aspect(win), 0u, 1u,
             ds_slot->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         ds_slot->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        vk_sync_rt_depth_tex_layout(win, depth_slot, depth_gen, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
     if (!do_clear && *layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) vk_transition_image(cb, img, *layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     vk_prepare_active_rt_depth(win, cb, do_clear);

@@ -1273,6 +1273,11 @@ pub struct CollisionWorld2D {
     dyn_count: u64
     dyn_dirty: bool
     unmirrored_dyn_scratch: Vec<ColAabbEntry2D>
+    unmirrored_dyn_sensors_scratch: Vec<ColAabbEntry2D>
+    ccd_sens_bi: Vec<u32>
+    ccd_sens_ms: Vec<u32>
+    ccd_sens_si: Vec<u32>
+    ccd_sens_t: Vec<f64>
     cand_scratch: Vec<u32>
     pair_scratch: Vec<u64>
     prev_sensors: Vec<SensorPair2D>
@@ -1335,6 +1340,11 @@ pub fn CollisionWorld2D.new(max_colliders: u64) -> CollisionWorld2D {
         dyn_count: 0u64,
         dyn_dirty: true,
         unmirrored_dyn_scratch: Vec.with_capacity(std.num.min(cap, 128u64)),
+        unmirrored_dyn_sensors_scratch: Vec.with_capacity(32u64),
+        ccd_sens_bi: Vec.with_capacity(32u64),
+        ccd_sens_ms: Vec.with_capacity(32u64),
+        ccd_sens_si: Vec.with_capacity(32u64),
+        ccd_sens_t: Vec.with_capacity(32u64),
         cand_scratch: Vec.filled(cand_cap, 0u32),
         pair_scratch: Vec.filled(pair_cap, 0u64),
         prev_sensors: Vec.with_capacity(32u64),
@@ -1385,6 +1395,11 @@ pub fn CollisionWorld2D.clear(mut w: CollisionWorld2D) {
     w.world_jt_scratch.clear()
     w.world_rb_scratch.clear()
     w.body_wc_count_scratch.clear()
+    w.unmirrored_dyn_sensors_scratch.clear()
+    w.ccd_sens_bi.clear()
+    w.ccd_sens_ms.clear()
+    w.ccd_sens_si.clear()
+    w.ccd_sens_t.clear()
 }
 
 /// Returns the current collider count in this `CollisionWorld2D`.
@@ -2301,14 +2316,45 @@ priv fn closest_convex_witness_2d(a: view Convex2DInfo, b: view Convex2DInfo) ->
             let t = v2d_cross(diff, e2) / denom
             let u = v2d_cross(diff, e1) / denom
             if t >= 0.0 && t <= 1.0 && u >= 0.0 && u <= 1.0 {
-                let ip = v2d_add(a.verts[0u64], v2d_scale(e1, t))
-                let en = v2d_edge_normal(e1)
-                let mid_a = v2d_scale(v2d_add(a.verts[0u64], a.verts[1u64]), 0.5)
-                let mid_b = v2d_scale(v2d_add(b.verts[0u64], b.verts[1u64]), 0.5)
-                let n = if v2d_dot(v2d_sub(mid_b, mid_a), en) >= 0.0 { en } else { v2d_neg(en) }
-                let pa = v2d_add(ip, v2d_scale(n, a.radius))
-                let pb = v2d_sub(ip, v2d_scale(n, b.radius))
-                return (rsum > 0.0, n, pa, pb, -rsum)
+                // Exact 4-axis SAT MTV across {+en2, -en2, +en1, -en1} so crossing segments pick the shallowest push axis.
+                let a0 = a.verts[0u64]; let a1 = a.verts[1u64]
+                let b0 = b.verts[0u64]; let b1 = b.verts[1u64]
+                let en1 = v2d_edge_normal(e1)
+                let en2 = v2d_edge_normal(e2)
+                let axes: [Vec2D; 4] = [en2, v2d_neg(en2), en1, v2d_neg(en1)]
+                let best_depth = 1e308
+                let best_n = en2
+                let best_from_b = true
+                let best_a_hi = a0
+                let best_b_lo = b0
+                for ak in 0..4u64 {
+                    let uc = axes[ak]
+                    let da0 = v2d_dot(a0, uc); let da1 = v2d_dot(a1, uc)
+                    let (a_max, a_hi) = if da0 >= da1 { (da0, a0) } else { (da1, a1) }
+                    let db0 = v2d_dot(b0, uc); let db1 = v2d_dot(b1, uc)
+                    let (b_min, b_lo) = if db0 <= db1 { (db0, b0) } else { (db1, b1) }
+                    let depth = a_max - b_min
+                    if depth < best_depth {
+                        best_depth = depth
+                        best_n = uc
+                        best_from_b = ak < 2u64
+                        best_a_hi = a_hi
+                        best_b_lo = b_lo
+                    }
+                }
+                let pa_c = best_a_hi
+                let pb_c = best_b_lo
+                if best_from_b {
+                    let (proj_b, _) = closest_pt_on_seg_2d(v2d_sub(best_a_hi, v2d_scale(best_n, best_depth)), b0, b1)
+                    pb_c = proj_b
+                } else {
+                    let (proj_a, _) = closest_pt_on_seg_2d(v2d_add(best_b_lo, v2d_scale(best_n, best_depth)), a0, a1)
+                    pa_c = proj_a
+                }
+                let pa = v2d_add(pa_c, v2d_scale(best_n, a.radius))
+                let pb = v2d_sub(pb_c, v2d_scale(best_n, b.radius))
+                let sdist = -(best_depth + rsum)
+                return (sdist < 0.0, best_n, pa, pb, sdist)
             }
         }
         let best_dsq = 1e30
@@ -5605,6 +5651,41 @@ pub fn CollisionWorld2D.sync_and_detect_events(mut w: CollisionWorld2D) -> u64 {
         }
     }
 
+    // Merge swept thin-sensor hits captured during cw2d_bullet_ccd before sorting/deduping.
+    for ck in 0..w.ccd_sens_si.len() {
+        let ms = w.ccd_sens_ms[ck].to_u64()
+        let si = w.ccd_sens_si[ck].to_u64()
+        if ms >= w.slots.len() || si >= w.slots.len() { continue }
+        let sa = w.slots[ms]
+        let sb = w.slots[si]
+        if !sa.alive || !sb.alive || sa.filter.is_disabled() || sb.filter.is_disabled() { continue }
+        if !sa.filter.can_detect(sb.filter) { continue }
+        if wants_sensor_events_2d(sb.filter) {
+            if w.cur_sensors.len() < MAX_COL2D_SENSOR_PAIRS {
+                w.cur_sensors.push(SensorPair2D {
+                    sensor_slot: si.to_u32(), sensor_gen: sb.gen, other_slot: ms.to_u32(), other_gen: sa.gen,
+                    sensor_tag: sb.user_tag, other_tag: sa.user_tag, surface: sb.surface,
+                })
+            } else {
+                w.sensor_truncated = true
+            }
+        }
+        if wants_sensor_events_2d(sa.filter) {
+            if w.cur_sensors.len() < MAX_COL2D_SENSOR_PAIRS {
+                w.cur_sensors.push(SensorPair2D {
+                    sensor_slot: ms.to_u32(), sensor_gen: sa.gen, other_slot: si.to_u32(), other_gen: sb.gen,
+                    sensor_tag: sa.user_tag, other_tag: sb.user_tag, surface: sa.surface,
+                })
+            } else {
+                w.sensor_truncated = true
+            }
+        }
+    }
+    w.ccd_sens_bi.clear()
+    w.ccd_sens_ms.clear()
+    w.ccd_sens_si.clear()
+    w.ccd_sens_t.clear()
+
     // Shell-sort + in-place dedup + O(N+M) two-pointer merge-diff.
     sort_sensor_pairs_2d(mut w.cur_sensors)
     let ulen = 0u64
@@ -6097,6 +6178,7 @@ priv fn sweep_convex_chain_2d(
                     }
                 }
             }
+            if !ghost && is_one_way && v2d_dot(hit_n, eff_up) <= 0.5 { ghost = true }
             if !ghost {
                 hit_any = true; bt = sr.1; bn = hit_n; bpt = sr.3
             }
@@ -6260,6 +6342,16 @@ priv fn sweep_convex_vs_slot_2d(
     if is_one_way && v2d_dot(d64, eff_up) > 1e-4 {
         return (false, best_frac, v2d(0.0, -1.0), v2d(0.0, 0.0), s.surface)
     }
+    if is_one_way {
+        let h0 = subshape_vs_slot_2d(cw, ext0, s)
+        if h0.0 {
+            let hit_n0 = v2d_neg(h0.1)
+            if h0.3 <= 1e-4 && v2d_dot(d64, eff_up) < -1e-6 && v2d_dot(hit_n0, eff_up) > 0.5 {
+                return (true, 0.0, hit_n0, h0.2, h0.4)
+            }
+            return (false, best_frac, v2d(0.0, -1.0), v2d(0.0, 0.0), s.surface)
+        }
+    }
     if s.shape is .Chain { chain } {
         return sweep_convex_chain_2d(cw, ext0, d64, s, chain, is_one_way, eff_up, best_frac)
     }
@@ -6313,7 +6405,27 @@ priv fn cw2d_sweep_bullet_one(
     let b = pw.bodies[bi]
     if !b.alive || b.kind != .Dynamic || !b.is_bullet || b.is_sleeping || b.is_sensor { return (false, 0u64) }
     let prev_frac = if bi < pw.ccd_adv_frac.len() { pw.ccd_adv_frac[bi] } else { 0.0f32 }
-    if prev_frac < 0.0f32 { return (false, 0u64) }
+    let bi_u32 = bi.to_u32()
+    let dst_s0 = 0u64
+    let old_sc = cw.ccd_sens_si.len()
+    for sk in 0..old_sc {
+        if cw.ccd_sens_bi[sk] != bi_u32 {
+            if dst_s0 != sk {
+                cw.ccd_sens_bi[dst_s0] = cw.ccd_sens_bi[sk]
+                cw.ccd_sens_ms[dst_s0] = cw.ccd_sens_ms[sk]
+                cw.ccd_sens_si[dst_s0] = cw.ccd_sens_si[sk]
+                cw.ccd_sens_t[dst_s0] = cw.ccd_sens_t[sk]
+            }
+            dst_s0 = dst_s0 + 1u64
+        }
+    }
+    while cw.ccd_sens_si.len() > dst_s0 {
+        let _ = cw.ccd_sens_bi.try_pop()
+        let _ = cw.ccd_sens_ms.try_pop()
+        let _ = cw.ccd_sens_si.try_pop()
+        let _ = cw.ccd_sens_t.try_pop()
+    }
+    let sens_base = cw.ccd_sens_si.len()
     let use_pre = prev_frac > 0.0f32 && bi < pw.ccd_pre_pos.len() && bi < pw.ccd_pre_vel.len() && bi < pw.ccd_pre_ang_vel.len()
     let start_p = if use_pre { pw.ccd_pre_pos[bi] } else { b.pos }
     let sweep_vel = if use_pre { pw.ccd_pre_vel[bi] } else { b.vel }
@@ -6334,9 +6446,13 @@ priv fn cw2d_sweep_bullet_one(
     let qy0 = std.f32.min(ab0.2, ab0.2 + d64.y.to_f32()) - pad
     let qx1 = std.f32.max(ab0.3, ab0.3 + d64.x.to_f32()) + pad
     let qy1 = std.f32.max(ab0.4, ab0.4 + d64.y.to_f32()) + pad
+    let has_mirror = false
+    let mirror_slot = 0u32
     let body_filter = if bi < cw.body_mirror_scratch.len() && cw.body_mirror_scratch[bi] != 0xFFFFFFFFu32 {
         let ms = cw.body_mirror_scratch[bi].to_u64()
         if ms < cw.slots.len() && cw.slots[ms].alive {
+            has_mirror = true
+            mirror_slot = ms.to_u32()
             cw.slots[ms].filter
         } else {
             fletch_core.CollisionFilter {
@@ -6383,10 +6499,34 @@ priv fn cw2d_sweep_bullet_one(
                 let si = cw.cand_scratch[ci].to_u64()
                 if si >= cw.slots.len() { continue }
                 let cs = cw.slots[si]
-                if !cs.alive || cs.filter.is_disabled() || cs.filter.is_sensor() { continue }
+                if !cs.alive || cs.filter.is_disabled() { continue }
                 if !cs.owner_body.is_none() && pw.is_valid(cs.owner_body) { continue }
-                if !body_filter.can_solve(cs.filter) { continue }
                 if cs.max_x < qx0 || cs.min_x > qx1 || cs.max_y < qy0 || cs.min_y > qy1 { continue }
+                if cs.filter.is_sensor() {
+                    if has_mirror && body_filter.can_detect(cs.filter) && (wants_sensor_events_2d(cs.filter) || wants_sensor_events_2d(body_filter)) && cw.ccd_sens_si.len() < 4096u64 {
+                        let hit_s: bool = false
+                        let st: f64 = 1.0
+                        let ov_s = subshape_vs_slot_2d(cw, ext.1, cs)
+                        if ov_s.0 {
+                            hit_s = true
+                            st = 0.0f64
+                        } else {
+                            let srs = sweep_convex_vs_slot_2d(cw, ext.1, d64, si, up_dir, best_t)
+                            if srs.0 && srs.1 >= 0.0f64 && srs.1 <= best_t {
+                                hit_s = true
+                                st = srs.1
+                            }
+                        }
+                        if hit_s {
+                            cw.ccd_sens_bi.push(bi_u32)
+                            cw.ccd_sens_ms.push(mirror_slot)
+                            cw.ccd_sens_si.push(si.to_u32())
+                            cw.ccd_sens_t.push(st)
+                        }
+                    }
+                    continue
+                }
+                if !body_filter.can_solve(cs.filter) { continue }
                 let sr = sweep_convex_vs_slot_2d(cw, ext.1, d64, si, up_dir, best_t)
                 if sr.0 && sr.1 < best_t {
                     hit_any = true; best_t = sr.1; best_n = sr.2; best_pt = sr.3; best_surf = sr.4; best_si = si
@@ -6408,6 +6548,58 @@ priv fn cw2d_sweep_bullet_one(
                 hit_any = true; best_t = sr.1; best_n = sr.2; best_pt = sr.3; best_surf = sr.4; best_si = si
             }
         }
+        if has_mirror {
+            for ei in 0..cw.unmirrored_dyn_sensors_scratch.len() {
+                let e = cw.unmirrored_dyn_sensors_scratch[ei]
+                if e.min_x > qx1 { break }
+                if e.max_x < qx0 || e.max_y < qy0 || e.min_y > qy1 { continue }
+                let si = e.slot.to_u64()
+                if si >= cw.slots.len() { continue }
+                let cs = cw.slots[si]
+                if !cs.alive || cs.filter.is_disabled() || !cs.filter.is_sensor() { continue }
+                if !cs.owner_body.is_none() && pw.is_valid(cs.owner_body) { continue }
+                if !body_filter.can_detect(cs.filter) || !(wants_sensor_events_2d(cs.filter) || wants_sensor_events_2d(body_filter)) { continue }
+                if cw.ccd_sens_si.len() >= 4096u64 { break }
+                let hit_s: bool = false
+                let st: f64 = 1.0
+                let ov_s = subshape_vs_slot_2d(cw, ext.1, cs)
+                if ov_s.0 {
+                    hit_s = true
+                    st = 0.0f64
+                } else {
+                    let srs = sweep_convex_vs_slot_2d(cw, ext.1, d64, si, up_dir, best_t)
+                    if srs.0 && srs.1 >= 0.0f64 && srs.1 <= best_t {
+                        hit_s = true
+                        st = srs.1
+                    }
+                }
+                if hit_s {
+                    cw.ccd_sens_bi.push(bi_u32)
+                    cw.ccd_sens_ms.push(mirror_slot)
+                    cw.ccd_sens_si.push(si.to_u32())
+                    cw.ccd_sens_t.push(st)
+                }
+            }
+        }
+    }
+    let dst_sc = sens_base
+    let cur_sc = cw.ccd_sens_si.len()
+    for sk in sens_base..cur_sc {
+        if cw.ccd_sens_t[sk] <= best_t {
+            if dst_sc != sk {
+                cw.ccd_sens_bi[dst_sc] = cw.ccd_sens_bi[sk]
+                cw.ccd_sens_ms[dst_sc] = cw.ccd_sens_ms[sk]
+                cw.ccd_sens_si[dst_sc] = cw.ccd_sens_si[sk]
+                cw.ccd_sens_t[dst_sc] = cw.ccd_sens_t[sk]
+            }
+            dst_sc = dst_sc + 1u64
+        }
+    }
+    while cw.ccd_sens_si.len() > dst_sc {
+        let _ = cw.ccd_sens_bi.try_pop()
+        let _ = cw.ccd_sens_ms.try_pop()
+        let _ = cw.ccd_sens_si.try_pop()
+        let _ = cw.ccd_sens_t.try_pop()
     }
     if !hit_any { return (false, 0u64) }
     let resweep_partner = false
@@ -6527,7 +6719,7 @@ priv fn cw2d_bullet_ccd(mut pw: PhysicsWorld2D, mut cw: CollisionWorld2D, grav: 
         let rounds = 0u64
         while rb.0 && rounds < 4u64 {
             let pj = rb.1
-            pw2d_sweep_bullet_one(mut pw, pj, dt, dt64, scale, pw_rest_thresh, has_excl, true)
+            pw2d_sweep_bullet_one(mut pw, pj, dt, dt64, scale, pw_rest_thresh, has_excl, true, true)
             if pj < bi {
                 rb = cw2d_sweep_bullet_one(mut pw, mut cw, pj, up_dir, dt, dt64, scale, rest_thresh)
                 rounds = rounds + 1u64
@@ -6645,15 +6837,24 @@ pub fn PhysicsWorld2D.step_with_collision(
     let _ = cw.sync_from_physics2d(pw)
     cw.sync_broadphase()
     cw.unmirrored_dyn_scratch.clear()
+    cw.unmirrored_dyn_sensors_scratch.clear()
+    cw.ccd_sens_bi.clear()
+    cw.ccd_sens_ms.clear()
+    cw.ccd_sens_si.clear()
+    cw.ccd_sens_t.clear()
     for ei in 0..cw.dyn_count {
         if ei >= cw.dyn_entries.len() { break }
         let e = cw.dyn_entries[ei]
         let si = e.slot.to_u64()
         if si >= cw.slots.len() { continue }
         let cs = cw.slots[si]
-        if !cs.alive || cs.filter.is_disabled() || cs.filter.is_sensor() { continue }
+        if !cs.alive || cs.filter.is_disabled() { continue }
         if !cs.owner_body.is_none() && pw.is_valid(cs.owner_body) { continue }
-        cw.unmirrored_dyn_scratch.push(e)
+        if cs.filter.is_sensor() {
+            cw.unmirrored_dyn_sensors_scratch.push(e)
+        } else {
+            cw.unmirrored_dyn_scratch.push(e)
+        }
     }
     let max_wc = std.num.clamp(cw.max_colliders * 4u64, 1024u64, 65536u64)
     if pw.bullet_count > 0u32 {

@@ -5217,6 +5217,111 @@ test "fletch_physics3d: world bullet CCD backs out along normal and traces compo
     assert cx <= 1.2f32 && cx >= 0.9f32
 }
 
+test "fletch_physics3d: broken_joints clears on early exits and world/terrain bullet CCD resolves velocity" {
+    // 1. Stale broken_joints clears on dt == 0 and world_all_asleep across step, step_on_terrain, and island steps.
+    let pw = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -20.0f32, 0.0f32), 16u64, 64u64)
+    pw.set_tgs_solver_enabled(true)
+    let flat = fletch_3d.TerrainField.flat(9u32, 9u32, 1.0f32, math.Vec3.new(-4.0f32, 0.0f32, -4.0f32), 0.0f32)
+    let b = pw.spawn(Body3DDef.box_dyn(math.Vec3.new(0.0f32, 5.0f32, 0.0f32), math.Vec3.new(0.5f32, 0.5f32, 0.5f32), 1.0f32))
+    let _j = pw.add_joint(Joint3DDef {
+        kind: .Distance, body_a: Body3DId.NONE, body_b: b,
+        local_anchor_a: math.Vec3.new(0.0f32, 6.0f32, 0.0f32), local_anchor_b: math.Vec3.ZERO,
+        rest_length: 1.0f32, min_length: -1.0f32, break_force: 0.1f32,
+    })
+    let broke = false
+    for _k in 0..4u32 {
+        let _ = pw.step(1.0f32 / 60.0f32, 8u32)
+        if pw.broken_joint_event_count() > 0u64 { broke = true; break }
+    }
+    assert broke
+    let _ = pw.step(0.0f32, 8u32)
+    assert pw.broken_joint_event_count() == 0u64
+
+    let _j2 = pw.add_joint(Joint3DDef {
+        kind: .Distance, body_a: Body3DId.NONE, body_b: b,
+        local_anchor_a: math.Vec3.new(0.0f32, 6.0f32, 0.0f32), local_anchor_b: math.Vec3.ZERO,
+        rest_length: 1.0f32, min_length: -1.0f32, break_force: 0.1f32,
+    })
+    broke = false
+    for _k in 0..4u32 {
+        let _ = pw.step_on_terrain(flat, 1.0f32 / 60.0f32, 8u32)
+        if pw.broken_joint_event_count() > 0u64 { broke = true; break }
+    }
+    assert broke
+    let _ = pw.step_on_terrain(flat, 0.0f32, 8u32)
+    assert pw.broken_joint_event_count() == 0u64
+
+    let _j3 = pw.add_joint(Joint3DDef {
+        kind: .Distance, body_a: Body3DId.NONE, body_b: b,
+        local_anchor_a: math.Vec3.new(0.0f32, 6.0f32, 0.0f32), local_anchor_b: math.Vec3.ZERO,
+        rest_length: 1.0f32, min_length: -1.0f32, break_force: 0.1f32,
+    })
+    broke = false
+    for _k in 0..4u32 {
+        let _ = pw.step(1.0f32 / 60.0f32, 8u32)
+        if pw.broken_joint_event_count() > 0u64 { broke = true; break }
+    }
+    assert broke
+    let _ = pw.begin_island_step(0.0f32, 8u32)
+    assert pw.broken_joint_event_count() == 0u64
+
+    let _j4 = pw.add_joint(Joint3DDef {
+        kind: .Distance, body_a: Body3DId.NONE, body_b: b,
+        local_anchor_a: math.Vec3.new(0.0f32, 6.0f32, 0.0f32), local_anchor_b: math.Vec3.ZERO,
+        rest_length: 1.0f32, min_length: -1.0f32, break_force: 0.1f32,
+    })
+    broke = false
+    for _k in 0..4u32 {
+        let _ = pw.step(1.0f32 / 60.0f32, 8u32)
+        if pw.broken_joint_event_count() > 0u64 { broke = true; break }
+    }
+    assert broke
+    let _ = pw.begin_island_step_with_terrain(flat, 0.0f32, 8u32, 0.15f32, 0.65f32)
+    assert pw.broken_joint_event_count() == 0u64
+
+    // Also verify world_all_asleep clears stale broken_joints.
+    let _j5 = pw.add_joint(Joint3DDef {
+        kind: .Distance, body_a: Body3DId.NONE, body_b: b,
+        local_anchor_a: math.Vec3.new(0.0f32, 6.0f32, 0.0f32), local_anchor_b: math.Vec3.ZERO,
+        rest_length: 1.0f32, min_length: -1.0f32, break_force: 0.1f32,
+    })
+    broke = false
+    for _k in 0..4u32 {
+        let _ = pw.step(1.0f32 / 60.0f32, 8u32)
+        if pw.broken_joint_event_count() > 0u64 { broke = true; break }
+    }
+    assert broke
+    pw.enable_sleep = true
+    pw.world_all_asleep = true
+    let _ = pw.step(1.0f32 / 60.0f32, 8u32)
+    assert pw.broken_joint_event_count() == 0u64
+
+    // 2. World bullet CCD reflects/stops inward normal velocity instead of pinning against the wall.
+    let pw_w = PhysicsWorld3D.new(math.Vec3.ZERO, 16u64, 64u64)
+    pw_w.set_tgs_solver_enabled(true)
+    let cw_w = CollisionWorld3D.new(16u64)
+    let _wall = cw_w.spawn(Collider3DDef.static_box(math.Vec3.new(1.0f32, 0.0f32, 0.0f32), math.Vec3.new(0.2f32, 2.0f32, 2.0f32)))
+    cw_w.sync_broadphase()
+    let sd = Body3DDef.sphere(math.Vec3.ZERO, 0.25f32, 1.0f32)
+    sd.vel = math.Vec3.new(200.0f32, 0.0f32, 0.0f32)
+    sd.restitution = 0.5f32
+    sd.is_bullet = true
+    let wbul = pw_w.spawn(sd)
+    let _ = pw_w.step_with_collision(mut cw_w, 1.0f32 / 60.0f32, 8u32)
+    assert pw_w.bodies[wbul.id.to_u64()].vel.x <= 0.0f32
+
+    // 3. Terrain bullet CCD reflects/stops downward normal velocity instead of pinning into the ground.
+    let pw_t = PhysicsWorld3D.new(math.Vec3.ZERO, 16u64, 64u64)
+    pw_t.set_tgs_solver_enabled(true)
+    let td = Body3DDef.sphere(math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 0.25f32, 1.0f32)
+    td.vel = math.Vec3.new(0.0f32, -200.0f32, 0.0f32)
+    td.restitution = 0.5f32
+    td.is_bullet = true
+    let tbul = pw_t.spawn(td)
+    let _ = pw_t.step_on_terrain(flat, 1.0f32 / 60.0f32, 8u32)
+    assert pw_t.bodies[tbul.id.to_u64()].vel.y >= 0.0f32
+}
+
 
 
 
