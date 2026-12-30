@@ -114,8 +114,10 @@ fletch_3d.end_mode_3d()`,
     tierLabel: 'Pure · Tier 1',
     guideSlug: 'simulation',
     example: `let step = pw.begin_island_step(1.0f32 / 60.0f32, 8u32)
-for i in 0..step.island_jobs.len() {
-    step.island_jobs[i].solve()
+if !step.early_exit {
+    for i in 0..step.job_count {
+        pw.island_jobs[i].solve()
+    }
 }
 let _ = pw.finish_island_step(step)`,
   },

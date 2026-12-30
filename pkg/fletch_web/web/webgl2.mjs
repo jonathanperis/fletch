@@ -3166,8 +3166,10 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
   };
   const resize = (newW, newH, dpr = 1) => {
     const scale = (typeof dpr === "number" && Number.isFinite(dpr) && dpr > 0) ? dpr : 1;
-    const pw = Math.max(1, Math.min(8192, Math.round(newW * scale)));
-    const ph = Math.max(1, Math.min(8192, Math.round(newH * scale)));
+    const w0 = (typeof newW === "number" && Number.isFinite(newW)) ? newW : curW;
+    const h0 = (typeof newH === "number" && Number.isFinite(newH)) ? newH : curH;
+    const pw = Math.max(1, Math.min(8192, Math.round(w0 * scale)));
+    const ph = Math.max(1, Math.min(8192, Math.round(h0 * scale)));
     if (lost || disposed || gl.isContextLost()) return { width: curW, height: curH };
     if (pw === curW && ph === curH && canvas.width === pw && canvas.height === ph) return { width: curW, height: curH };
     curW = pw;
