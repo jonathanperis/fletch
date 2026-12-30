@@ -1925,7 +1925,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
           const ent = texMap.get(safeSlot) || whiteEnt;
           const texAniso = safeSlot !== 0 ? (texAnisoMap.get(safeSlot) || 0) : 0;
           const pbrMask = item.flags & 0x3FFFFFFF;
-          const blendIdx = rsOpaque ? 4 : ((item.flags >>> 30) & 3);
+          const blendIdx = rsOpaque ? 4 : (((item.flags >>> 30) & 3) | ((item.texSlot >>> 24) & 4));
           const c3dTag = (item.targetRt >>> 8) & 0xFF;
           const c3dIdx1 = c3dTag > 0 ? ((item.flags & 0xFFFF) || c3dTag) : 0;
           if (c3dIdx1 > 0 && c3dIdx1 <= c3dCount) {

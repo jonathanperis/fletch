@@ -1506,9 +1506,9 @@ export function createM15WebGpuPipelines(device, mods, layouts) {
       holder = {
         fmt,
         depthFmt,
-        getP3: (bi) => getDynPipe3(fmt, depthFmt, false, bi & 3, 0, 0, 0, false),
-        getP3Inst: (bi) => getDynPipe3(fmt, depthFmt, true, bi & 3, 0, 0, 0, false),
-        getP3SkinInst: (bi) => getDynPipe3(fmt, depthFmt, true, bi & 3, 0, 0, 0, true),
+        getP3: (bi) => getDynPipe3(fmt, depthFmt, false, (bi >= 0 && bi < 7) ? bi : 0, 0, 0, 0, false),
+        getP3Inst: (bi) => getDynPipe3(fmt, depthFmt, true, (bi >= 0 && bi < 7) ? bi : 0, 0, 0, 0, false),
+        getP3SkinInst: (bi) => getDynPipe3(fmt, depthFmt, true, (bi >= 0 && bi < 7) ? bi : 0, 0, 0, 0, true),
         getPSky() {
           if (!pSky) {
             pSky = device.createRenderPipeline({
@@ -1649,9 +1649,9 @@ export function createM15CustomShaderPipes(device, layouts, caches) {
       holder = {
         usesTangent: entry.usesTangent,
         hasSkin: entry.hasSkin,
-        getP: (bi) => getC3dDynPipe(slot, gen, fmt, depthFmt, false, bi & 3, 0, 0, 0, false),
-        getPInst: (bi) => getC3dDynPipe(slot, gen, fmt, depthFmt, true, bi & 3, 0, 0, 0, false),
-        getPSkinInst: (bi) => entry.hasSkin ? getC3dDynPipe(slot, gen, fmt, depthFmt, true, bi & 3, 0, 0, 0, true) : null,
+        getP: (bi) => getC3dDynPipe(slot, gen, fmt, depthFmt, false, (bi >= 0 && bi < 7) ? bi : 0, 0, 0, 0, false),
+        getPInst: (bi) => getC3dDynPipe(slot, gen, fmt, depthFmt, true, (bi >= 0 && bi < 7) ? bi : 0, 0, 0, 0, false),
+        getPSkinInst: (bi) => entry.hasSkin ? getC3dDynPipe(slot, gen, fmt, depthFmt, true, (bi >= 0 && bi < 7) ? bi : 0, 0, 0, 0, true) : null,
       };
       entry.pipes.set(pkey, holder);
     }

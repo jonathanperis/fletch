@@ -6670,6 +6670,9 @@ uint64_t FLETCH_VK_FN(rt_create_ex)(uint64_t handle, uint32_t w, uint32_t h, uin
                     if (vk_depth_barrier_aspect(win) != VK_IMAGE_ASPECT_DEPTH_BIT) {
                         rt->msaa_depth_sample_view = vk_create_image_view_2d(win, rt->msaa_depth_img, win->vk_depth_fmt, VK_IMAGE_ASPECT_DEPTH_BIT);
                     }
+                    VkImageView msaa_d_sample_view = (vk_depth_barrier_aspect(win) != VK_IMAGE_ASPECT_DEPTH_BIT)
+                        ? rt->msaa_depth_sample_view
+                        : rt->msaa_depth_view;
                     VkImageView dr_att = (rt->depth_fb_view != VK_NULL_HANDLE) ? rt->depth_fb_view : rt->depth_view;
                     VkFramebufferCreateInfo dr_fbci = {
                         .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
@@ -6686,25 +6689,27 @@ uint64_t FLETCH_VK_FN(rt_create_ex)(uint64_t handle, uint32_t w, uint32_t h, uin
                         .descriptorSetCount = 1u,
                         .pSetLayouts = &win->vk_depth_res_dsl,
                     };
-                    if (vkCreateFramebuffer(win->vk_dev, &dr_fbci, NULL, &rt->depth_res_fb) == VK_SUCCESS &&
-                        vkAllocateDescriptorSets(win->vk_dev, &dr_dsai, &rt->depth_res_desc) == VK_SUCCESS) {
-                        VkDescriptorImageInfo dr_ii = {
-                            .sampler = win->vk_shadow_sampler,
-                            .imageView = (rt->msaa_depth_sample_view != VK_NULL_HANDLE) ? rt->msaa_depth_sample_view : rt->msaa_depth_view,
-                            .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                        };
-                        VkWriteDescriptorSet dr_w = {
-                            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                            .dstSet = rt->depth_res_desc,
-                            .dstBinding = 0u,
-                            .descriptorCount = 1u,
-                            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                            .pImageInfo = &dr_ii,
-                        };
-                        vkUpdateDescriptorSets(win->vk_dev, 1u, &dr_w, 0u, NULL);
-                    } else {
-                        if (rt->depth_res_fb != VK_NULL_HANDLE) { vkDestroyFramebuffer(win->vk_dev, rt->depth_res_fb, NULL); rt->depth_res_fb = VK_NULL_HANDLE; }
-                        if (rt->depth_res_desc != VK_NULL_HANDLE) { vkFreeDescriptorSets(win->vk_dev, win->vk_desc_pool, 1u, &rt->depth_res_desc); rt->depth_res_desc = VK_NULL_HANDLE; }
+                    if (msaa_d_sample_view != VK_NULL_HANDLE) {
+                        if (vkCreateFramebuffer(win->vk_dev, &dr_fbci, NULL, &rt->depth_res_fb) == VK_SUCCESS &&
+                            vkAllocateDescriptorSets(win->vk_dev, &dr_dsai, &rt->depth_res_desc) == VK_SUCCESS) {
+                            VkDescriptorImageInfo dr_ii = {
+                                .sampler = win->vk_shadow_sampler,
+                                .imageView = msaa_d_sample_view,
+                                .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            };
+                            VkWriteDescriptorSet dr_w = {
+                                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                .dstSet = rt->depth_res_desc,
+                                .dstBinding = 0u,
+                                .descriptorCount = 1u,
+                                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                .pImageInfo = &dr_ii,
+                            };
+                            vkUpdateDescriptorSets(win->vk_dev, 1u, &dr_w, 0u, NULL);
+                        } else {
+                            if (rt->depth_res_fb != VK_NULL_HANDLE) { vkDestroyFramebuffer(win->vk_dev, rt->depth_res_fb, NULL); rt->depth_res_fb = VK_NULL_HANDLE; }
+                            if (rt->depth_res_desc != VK_NULL_HANDLE) { vkFreeDescriptorSets(win->vk_dev, win->vk_desc_pool, 1u, &rt->depth_res_desc); rt->depth_res_desc = VK_NULL_HANDLE; }
+                        }
                     }
                 }
             }
