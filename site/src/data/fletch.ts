@@ -112,6 +112,8 @@ export const WASM_METRICS = {
   terraBytes: wasmSizes.terra,
   bridgeBytes: webHostSizes.bridgeBytes,
   bridgeGzBytes: webHostSizes.bridgeGzBytes,
+  hostBytes: webHostSizes.hostBytes,
+  hostGzBytes: webHostSizes.hostGzBytes,
   wgslBytes: webHostSizes.wgslBytes,
   webgl2Bytes: webHostSizes.webgl2Bytes,
   demosBytes: webHostSizes.demosBytes,
@@ -592,7 +594,7 @@ export const BENCH_TABS: BenchTab[] = [
       },
       {
         label: 'WebGPU JS host (initial)',
-        sub: 'bridge.mjs + wgsl.mjs + audio_worklet.js',
+        sub: 'bridge.mjs + host.mjs + wgsl.mjs + audio_worklet.js',
         fletchVal: WASM_METRICS.hostRawKb,
         baselineVal: `${WASM_METRICS.hostGzKb} gz`,
         gain: 'shared host',

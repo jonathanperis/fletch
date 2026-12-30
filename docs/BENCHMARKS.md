@@ -93,13 +93,14 @@ Always account for **total transfer** (`.wasm` plus shared modular JS host modul
 | `collision_arena_web.wasm` | `877,040 B` | `371,280 B` | **0** | 4-scenario 3D physics & CCD showcase (flagship) |
 | `lantern_hollow_web.wasm` | `803,903 B` | `335,996 B` | **0** | 2D craft showcase: ShaderQuad2D, stencil, sample_screen, sample_aux (flagship) |
 | `fletch_web.wasm` | `1,498,692 B` | `578,218 B` | **0** | PBR diorama + GPU skeletal skinning harness (CI harness) |
-| `bridge.mjs` *(initial WebGPU host)* | `144,823 B` | `33,108 B` | — | Core WebGPU + input + audio host |
-| `wgsl.mjs` *(initial WebGPU shaders)* | `78,259 B` | `17,055 B` | — | WGSL shader modules |
-| `audio_worklet.js` *(initial audio)* | `3,915 B` | `1,113 B` | — | `1024`-frame low-water AudioWorklet ring |
+| `bridge.mjs` *(initial WebGPU host)* | `126,038 B` | `29,042 B` | — | Core WebGPU renderer & backend dispatcher |
+| `host.mjs` *(initial host helpers)* | `29,836 B` | `7,640 B` | — | AudioWorklet streamer, DOM input & web host helpers |
+| `wgsl.mjs` *(initial WebGPU shaders)* | `81,304 B` | `17,750 B` | — | WGSL shader modules & pipeline/layout builders |
+| `audio_worklet.js` *(initial audio)* | `4,686 B` | `1,296 B` | — | `1024`-frame low-water AudioWorklet ring (buffer recycling) |
 | `webgl2.mjs` *(lazy fallback)* | `158,384 B` | `32,605 B` | — | Loaded only when WebGPU is unavailable |
 | `demos.mjs` *(demo harness)* | `51,100 B` | `8,300 B` | — | Site demo switcher & UI glue |
 
-**Shared initial WebGPU JS payload:** `226,997 B` raw / `51,276 B` gzip (`436,481 B` / `92,181 B` gzip incl. lazy `webgl2.mjs` and site-only `demos.mjs`). All gzip-9 figures use Node `zlib.gzipSync({ level: 9 })`, matching `site/scripts/gen-api-docs.mjs` and `site/src/data/web-host-sizes.json`.
+**Shared initial WebGPU JS payload:** `241,864 B` raw / `55,728 B` gzip (`451,348 B` / `96,633 B` gzip incl. lazy `webgl2.mjs` and site-only `demos.mjs`). All gzip-9 figures use Node `zlib.gzipSync({ level: 9 })`, matching `site/scripts/gen-api-docs.mjs` and `site/src/data/web-host-sizes.json`.
 
 ### Steady-State Wasm32 CPU Frame Timing (`1280×720`, Node V8, 5 warmup + 50 frames)
 

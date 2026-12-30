@@ -769,17 +769,20 @@ function measureAsset(filename) {
   return { bytes: buf.length, gzBytes: zlib.gzipSync(buf, { level: 9 }).length };
 }
 const bridge = measureAsset('bridge.mjs');
+const host = measureAsset('host.mjs');
 const wgsl = measureAsset('wgsl.mjs');
 const webgl2 = measureAsset('webgl2.mjs');
 const demos = measureAsset('demos.mjs');
 const worklet = measureAsset('audio_worklet.js');
-const initialWebGpuBytes = bridge.bytes + wgsl.bytes + worklet.bytes;
-const initialWebGpuGzBytes = bridge.gzBytes + wgsl.gzBytes + worklet.gzBytes;
+const initialWebGpuBytes = bridge.bytes + host.bytes + wgsl.bytes + worklet.bytes;
+const initialWebGpuGzBytes = bridge.gzBytes + host.gzBytes + wgsl.gzBytes + worklet.gzBytes;
 const totalBytes = initialWebGpuBytes + webgl2.bytes + demos.bytes;
 const totalGzBytes = initialWebGpuGzBytes + webgl2.gzBytes + demos.gzBytes;
 const expectedWebSizesObj = {
   bridgeBytes: bridge.bytes,
   bridgeGzBytes: bridge.gzBytes,
+  hostBytes: host.bytes,
+  hostGzBytes: host.gzBytes,
   wgslBytes: wgsl.bytes,
   wgslGzBytes: wgsl.gzBytes,
   webgl2Bytes: webgl2.bytes,
@@ -831,7 +834,7 @@ if (checkOnly) {
         mismatches.push(`${k}=${av} (expected ${ev})`);
       }
     }
-    if (actualObj.initialWebGpuGzBytes !== actualObj.bridgeGzBytes + actualObj.wgslGzBytes + actualObj.audioWorkletGzBytes) {
+    if (actualObj.initialWebGpuGzBytes !== actualObj.bridgeGzBytes + actualObj.hostGzBytes + actualObj.wgslGzBytes + actualObj.audioWorkletGzBytes) {
       mismatches.push('initialWebGpuGzBytes sum mismatch');
     }
     if (actualObj.totalGzBytes !== actualObj.initialWebGpuGzBytes + actualObj.webgl2GzBytes + actualObj.demosGzBytes) {
