@@ -435,7 +435,7 @@ pub fn load_obj_bytes(bytes: [u8]) -> Model3D fails { ModelError } {
                                     .Some(idx) => uvs[idx],
                                     .None => math.Vec2.ZERO,
                                 }
-                                if verts.len() >= 0xFFFFFFF0u64 { fail ModelError.OutOfBounds }
+                                if verts.len() >= MAX_OBJ_TOTAL_VERTS { fail ModelError.OutOfBounds }
                                 vidx = verts.len().to_u32()
                                 verts.push(Vertex3D.new(positions[vi], normals[n_idx], uv, fletch_core.WHITE))
                                 ht_vi[slot] = vi
@@ -584,11 +584,11 @@ priv fn parse_glb_buffer_views(
                         .None => 0u64,
                     }
                     if buf_idx != 0u64 { fail ModelError.UnsupportedFormat }
-                    let eoff = json_u64_or(ext, "byteOffset", 0u64)
-                    let elen = json_u64_or(ext, "byteLength", 0u64)
+                    let eoff = json_u64_req(ext, "byteOffset", 0u64)?
+                    let elen = json_u64_req(ext, "byteLength", 0u64)?
                     if eoff > bin.len() || elen > bin.len() - eoff { fail ModelError.OutOfBounds }
-                    let estride = json_u64_or(ext, "byteStride", 0u64)
-                    let ecount = json_u64_or(ext, "count", 0u64)
+                    let estride = json_u64_req(ext, "byteStride", 0u64)?
+                    let ecount = json_u64_req(ext, "count", 0u64)?
                     let mode_s = match ext.get_view("mode") { .Some(mv) => mv.as_str() ?? "", .None => "" }
                     let .Some(mode) = parse_meshopt_mode(mode_s) else { fail ModelError.UnsupportedFormat }
                     let filt_s = match ext.get_view("filter") {
@@ -619,7 +619,7 @@ priv fn parse_glb_buffer_views(
                     total_decoded = total_decoded + dec.len()
                     let di = decoded_bufs.len().to_i64()
                     let dlen = dec.len()
-                    let raw_bv_stride = json_u64_or(bv_v, "byteStride", 0u64)
+                    let raw_bv_stride = json_u64_req(bv_v, "byteStride", 0u64)?
                     if mode != .Attributes && raw_bv_stride != 0u64 {
                         fail ModelError.InvalidGlb
                     }
@@ -1059,9 +1059,9 @@ priv fn parse_glb_accessors_safe(root: view std.json.Value) -> Vec<GlbAccessor> 
             },
             .None => fail ModelError.UnsupportedFormat,
         }
-        let off = json_u64_or(a_v, "byteOffset", 0u64)
-        let count = json_u64_or(a_v, "count", 0u64)
-        let raw_comp = json_u64_or(a_v, "componentType", 0u64)
+        let off = json_u64_req(a_v, "byteOffset", 0u64)?
+        let count = json_u64_req(a_v, "count", 0u64)?
+        let raw_comp = json_u64_req(a_v, "componentType", 0u64)?
         if raw_comp > 0xFFFFFFFFu64 { fail ModelError.UnsupportedFormat }
         let comp_type = raw_comp.to_u32()
         let tstr = match a_v.get_view("type") {
@@ -1453,6 +1453,8 @@ priv fn parse_glb_primitive(
             }
         }
         .None => {
+            if total_indices > MAX_GLB_TOTAL_INDICES || vcount > MAX_GLB_TOTAL_INDICES - total_indices { fail ModelError.OutOfBounds }
+            total_indices += vcount
             for k in 0..vcount {
                 idxs.push(k.to_u32())
             }
@@ -2360,9 +2362,12 @@ pub fn parse_glb_animated_bytes(bytes: [u8]) -> ParsedAnimatedGlb fails { ModelE
                             let seen_chain: Vec<bool> = Vec.filled(ncount, false)
                             let cur_n: i32 = ni.to_i32()
                             let step: u64 = 0u64
+                            let depth: u32 = 0u32
                             while cur_n >= 0 && cur_n.to_u64() < ncount && step < ncount {
                                 let cu = cur_n.to_u64()
                                 if seen_chain[cu] { break }
+                                if depth > 32u32 { fail ModelError.OutOfBounds }
+                                depth += 1u32
                                 seen_chain[cu] = true
                                 chain.push(cu)
                                 cur_n = parent_of[cu]
@@ -2375,6 +2380,7 @@ pub fn parse_glb_animated_bytes(bytes: [u8]) -> ParsedAnimatedGlb fails { ModelE
                                     world_m = world_m.mul(parse_node_transform(anv))
                                 }
                             }
+                            if !world_m.is_finite() { fail ModelError.InvalidGlb }
                             for pi in 0..prims_v.len() {
                                 if parts.len() >= MAX_GLB_PARTS { break }
                                 if prims_v.at_view(pi) is .Some(prim_obj) && prim_obj.is_object() {

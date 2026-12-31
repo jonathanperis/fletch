@@ -82,11 +82,11 @@ function createDemoAudioHost(e, mixFn, getStatePtr, onAudioStop, { withSlice = f
   };
 }
 
-function runDemoLoop(stepOnce, dispose, initialTs) {
+function runDemoLoop(stepOnce, dispose, initialTs, isDisposed = () => false) {
   let rafId = 0;
   let stopped = false;
   const tick = (ts) => {
-    if (stopped) return;
+    if (stopped || isDisposed()) { stopped = true; return; }
     try {
       stepOnce(ts);
     } catch (err) {
@@ -95,7 +95,7 @@ function runDemoLoop(stepOnce, dispose, initialTs) {
       dispose();
       throw err;
     }
-    if (stopped) return;
+    if (stopped || isDisposed()) { stopped = true; return; }
     rafId = requestAnimationFrame(tick);
   };
   try {
@@ -656,12 +656,13 @@ export async function mountTerraWeb({
     document.removeEventListener("visibilitychange", onVis);
     window.removeEventListener("pointermove", onTMove);
     window.removeEventListener("pointerup", onTUp);
+    window.removeEventListener("pointercancel", onTUp);
     bindCanvas(curCanvas, false);
     backend.dispose();
     if (sessionH) { e.terra_web_session_destroy(sessionH); sessionH = 0n; }
     freeNebulaScratch(e, s);
   };
-  stopLoop = runDemoLoop(stepFrame, dispose, lastTs);
+  stopLoop = runDemoLoop(stepFrame, dispose, lastTs, () => disposed);
   const sendAction = (action) => {
     if (action === "cam") { pressedMask |= 64; terraZoom = 0; }
     else if (action === "shadows") pressedMask |= 128;
@@ -770,6 +771,7 @@ export async function mountCollisionArenaWeb({
   document.addEventListener("visibilitychange", onVis);
   window.addEventListener("pointermove", onMove);
   window.addEventListener("pointerup", onUp);
+  window.addEventListener("pointercancel", onUp);
   bindCanvas = (c, on) => {
     const fn = on ? "addEventListener" : "removeEventListener";
     c[fn]("pointerdown", onDown);
@@ -828,12 +830,13 @@ export async function mountCollisionArenaWeb({
     document.removeEventListener("visibilitychange", onVis);
     window.removeEventListener("pointermove", onMove);
     window.removeEventListener("pointerup", onUp);
+    window.removeEventListener("pointercancel", onUp);
     bindCanvas(curCanvas, false);
     backend.dispose();
     freeNebulaScratch(e, s);
   };
 
-  stopLoop = runDemoLoop(stepFrame, dispose, lastTs);
+  stopLoop = runDemoLoop(stepFrame, dispose, lastTs, () => disposed);
 
   const sendAction = (action) => {
     switch (action) {
@@ -947,6 +950,7 @@ export async function mountShowcaseWeb({
   document.addEventListener("visibilitychange", onVis);
   window.addEventListener("pointermove", onMove);
   window.addEventListener("pointerup", onUp);
+  window.addEventListener("pointercancel", onUp);
   bindCanvas = (c, on) => {
     const fn = on ? "addEventListener" : "removeEventListener";
     c[fn]("pointerdown", onDown);
@@ -1030,13 +1034,14 @@ export async function mountShowcaseWeb({
     document.removeEventListener("visibilitychange", onVis);
     window.removeEventListener("pointermove", onMove);
     window.removeEventListener("pointerup", onUp);
+    window.removeEventListener("pointercancel", onUp);
     bindCanvas(curCanvas, false);
     backend.dispose();
     if (sessionH) { e.fletch_web_showcase_session_destroy(sessionH); sessionH = 0n; }
     for (const b of extras) e.blood_free(b.p, b.n);
     freeM15Scratch(e, s);
   };
-  stopLoop = runDemoLoop(stepFrame, dispose, lastTs);
+  stopLoop = runDemoLoop(stepFrame, dispose, lastTs, () => disposed);
   const sendAction = (action) => {
     if (action === "lighting") { flags ^= 1; if (!sessionH) texWarm = false; }
     else if (action === "colliders") flags ^= 2;

@@ -4163,6 +4163,7 @@ int32_t fletch_win_rt_copy_depth(uint64_t handle, uint32_t src_slot, uint32_t sr
     }
     if (src->depth_tex == NULL || dst->depth_tex == NULL) return 0;
     if (dst->msaa_samples > 1u) return 0;
+    if (!fletch_win_flush_2d(handle)) { fletch_win_clear_2d(handle); return 0; }
     win_resolve_rt_depth_now(c, src);
     ID3D11DeviceContext_OMSetRenderTargets(c->ic, 0u, NULL, NULL);
     win_unbind_ps_srvs(c);
@@ -4189,7 +4190,7 @@ int32_t fletch_win_rt_copy_color(uint64_t handle, uint32_t src_slot, uint32_t sr
     FletchWinTexSlot *dtx = &c->tex[dst->tex_slot];
     if (!stx->alive || stx->gen != src->tex_gen || stx->tex == NULL) return 0;
     if (!dtx->alive || dtx->gen != dst->tex_gen || dtx->tex == NULL) return 0;
-    (void)fletch_win_flush_2d(handle);
+    if (!fletch_win_flush_2d(handle)) { fletch_win_clear_2d(handle); return 0; }
     ID3D11DeviceContext_OMSetRenderTargets(c->ic, 0u, NULL, NULL);
     win_unbind_ps_srvs(c);
     win_reset_state_shadow(c);
@@ -6804,8 +6805,8 @@ static int32_t win_shader_draw_quads_ex(
     memset(params_buf, 0, sizeof(params_buf));
     size_t copy_n = (params_bytes != NULL && params_len > 0u) ? (params_len < sizeof(params_buf) ? params_len : sizeof(params_buf)) : 0u;
     if (copy_n > 0u) memcpy(params_buf, params_bytes, copy_n);
-    (void)win_update_cb(c, c->cb_sh_frame, frame_bytes, 32u);
-    (void)win_update_cb(c, c->cb_sh_params, params_buf, 4096u);
+    if (!win_update_cb(c, c->cb_sh_frame, frame_bytes, 32u) ||
+        !win_update_cb(c, c->cb_sh_params, params_buf, 4096u)) return 0;
 
     ID3D11ShaderResourceView *src_srv = c->white_srv;
     ID3D11SamplerState *src_samp = c->samplers[0];
@@ -6958,8 +6959,8 @@ int32_t fletch_win_shader_draw_tex_depth(
     if (copy_n > 0u) {
         memcpy(params_buf, params_bytes, copy_n);
     }
-    (void)win_update_cb(c, c->cb_sh_frame, frame_bytes, 32u);
-    (void)win_update_cb(c, c->cb_sh_params, params_buf, 4096u);
+    if (!win_update_cb(c, c->cb_sh_frame, frame_bytes, 32u) ||
+        !win_update_cb(c, c->cb_sh_params, params_buf, 4096u)) return 0;
 
     ID3D11ShaderResourceView *src_srv = c->white_srv;
     ID3D11SamplerState *src_samp = c->samplers[0];

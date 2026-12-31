@@ -490,6 +490,9 @@ pub fn DynamicBvh2D.move_proxy(
     if pdy < 0.0f32 { fy0 = fy0 + pdy } else { fy1 = fy1 + pdy }
     if !dbvh2d_aabb_valid(fx0, fy0, fx1, fy1) {
         fx0 = min_x - m; fy0 = min_y - m; fx1 = max_x + m; fy1 = max_y + m
+        if !dbvh2d_aabb_valid(fx0, fy0, fx1, fy1) {
+            fx0 = min_x; fy0 = min_y; fx1 = max_x; fy1 = max_y
+        }
     }
     dbvh2d_remove_leaf(mut tree, proxy_id)
     tree.nodes[pu].min_x = fx0
@@ -574,6 +577,7 @@ pub fn dyn_bvh2d_query_aabb(
     stack[0u64] = root
     let sp: u64 = 1u64
     let out_n: u64 = 0u64
+    let overflowed = false
     while sp > 0u64 && sp <= DYN_BVH2D_STACK_CAP && out_n < o_cap {
         sp = sp - 1u64
         let ni = stack[sp].to_u64()
@@ -594,13 +598,29 @@ pub fn dyn_bvh2d_query_aabb(
                 stack[sp] = c1
                 sp = sp + 1u64
             } else if c1 != DYN_BVH2D_NONE && c1.to_u64() < n_len {
-                return o_cap
+                overflowed = true
+                break
             }
             if c2 != DYN_BVH2D_NONE && c2.to_u64() < n_len && sp < DYN_BVH2D_STACK_CAP {
                 stack[sp] = c2
                 sp = sp + 1u64
             } else if c2 != DYN_BVH2D_NONE && c2.to_u64() < n_len {
-                return o_cap
+                overflowed = true
+                break
+            }
+        }
+    }
+    if overflowed {
+        out_n = 0u64
+        for ni in 0..n_len {
+            let nd = nodes[ni]
+            if nd.child1 != DYN_BVH2D_NONE || nd.user_id == DYN_BVH2D_NONE { continue }
+            if nd.max_x < qmin_x || nd.min_x > qmax_x || nd.max_y < qmin_y || nd.min_y > qmax_y { continue }
+            if out_n < o_cap {
+                out_ids[out_n] = nd.user_id
+                out_n = out_n + 1u64
+            } else {
+                break
             }
         }
     }
@@ -664,6 +684,7 @@ pub fn dyn_bvh2d_query_ray(
     stack[0u64] = root
     let sp: u64 = 1u64
     let out_n: u64 = 0u64
+    let overflowed = false
     while sp > 0u64 && sp <= DYN_BVH2D_STACK_CAP && out_n < o_cap {
         sp = sp - 1u64
         let ni = stack[sp].to_u64()
@@ -684,13 +705,29 @@ pub fn dyn_bvh2d_query_ray(
                 stack[sp] = c1
                 sp = sp + 1u64
             } else if c1 != DYN_BVH2D_NONE && c1.to_u64() < n_len {
-                return o_cap
+                overflowed = true
+                break
             }
             if c2 != DYN_BVH2D_NONE && c2.to_u64() < n_len && sp < DYN_BVH2D_STACK_CAP {
                 stack[sp] = c2
                 sp = sp + 1u64
             } else if c2 != DYN_BVH2D_NONE && c2.to_u64() < n_len {
-                return o_cap
+                overflowed = true
+                break
+            }
+        }
+    }
+    if overflowed {
+        out_n = 0u64
+        for ni in 0..n_len {
+            let nd = nodes[ni]
+            if nd.child1 != DYN_BVH2D_NONE || nd.user_id == DYN_BVH2D_NONE { continue }
+            if !dbvh2d_ray_slab_hit(ox, oy, inv_dx, inv_dy, nd.min_x, nd.min_y, nd.max_x, nd.max_y, max_t) { continue }
+            if out_n < o_cap {
+                out_ids[out_n] = nd.user_id
+                out_n = out_n + 1u64
+            } else {
+                break
             }
         }
     }
@@ -1006,6 +1043,7 @@ pub fn quad_bvh2d_query_aabb(
     stack[0u64] = root
     let sp: u64 = 1u64
     let out_n: u64 = 0u64
+    let overflowed = false
     while sp > 0u64 && sp <= QUAD_BVH2D_STACK_CAP && out_n < out_cap {
         sp = sp - 1u64
         let ni = stack[sp].to_u64()
@@ -1031,8 +1069,33 @@ pub fn quad_bvh2d_query_aabb(
                 stack[sp] = ch
                 sp = sp + 1u64
             } else if ch.to_u64() < n_len {
-                return out_cap
+                overflowed = true
+                break
             }
+        }
+        if overflowed { break }
+    }
+    if overflowed {
+        out_n = 0u64
+        for ni in 0..n_len {
+            let nd = nodes[ni]
+            let mnx = std.simd.f32x4.from_array(nd.min_x)
+            let mxx = std.simd.f32x4.from_array(nd.max_x)
+            let mny = std.simd.f32x4.from_array(nd.min_y)
+            let mxy = std.simd.f32x4.from_array(nd.max_y)
+            let mask = std.simd.boolx4.bitmask((mnx <= qmxx) & (mxx >= qmnx) & (mny <= qmxy) & (mxy >= qmny))
+            if mask == 0u32 { continue }
+            for k in 0..4u64 {
+                if ((mask >> k.to_u32()) & 1u32) == 0u32 { continue }
+                let ch = nd.child[k]
+                if ch != QUAD_BVH2D_NONE && (ch & QUAD_BVH2D_LEAF_BIT) != 0u32 {
+                    if out_n < out_cap {
+                        out_slots[out_n] = ch & QUAD_BVH2D_SLOT_MASK
+                        out_n = out_n + 1u64
+                    }
+                }
+            }
+            if out_n >= out_cap { break }
         }
     }
     out_n
@@ -1074,6 +1137,7 @@ pub fn quad_bvh2d_query_ray(
     stack[0u64] = root
     let sp: u64 = 1u64
     let out_n: u64 = 0u64
+    let overflowed = false
     while sp > 0u64 && sp <= QUAD_BVH2D_STACK_CAP && out_n < out_cap {
         sp = sp - 1u64
         let ni = stack[sp].to_u64()
@@ -1115,8 +1179,45 @@ pub fn quad_bvh2d_query_ray(
                 stack[sp] = ch
                 sp = sp + 1u64
             } else if ch.to_u64() < n_len {
-                return out_cap
+                overflowed = true
+                break
             }
+        }
+        if overflowed { break }
+    }
+    if overflowed {
+        out_n = 0u64
+        for ni in 0..n_len {
+            let nd = nodes[ni]
+            let mnx = std.simd.f32x4.sub(std.simd.f32x4.from_array(nd.min_x), slop_v)
+            let mxx = std.simd.f32x4.add(std.simd.f32x4.from_array(nd.max_x), slop_v)
+            let mny = std.simd.f32x4.sub(std.simd.f32x4.from_array(nd.min_y), slop_v)
+            let mxy = std.simd.f32x4.add(std.simd.f32x4.from_array(nd.max_y), slop_v)
+            let tx0 = std.simd.f32x4.mul(std.simd.f32x4.sub(mnx, ox_v), idx_v)
+            let tx1 = std.simd.f32x4.mul(std.simd.f32x4.sub(mxx, ox_v), idx_v)
+            let tmin_x = if zx { zero_v } else { std.simd.f32x4.min(tx0, tx1) }
+            let tmax_x = if zx { max_t_v } else { std.simd.f32x4.max(tx0, tx1) }
+            let ok_x = if zx { (ox_v >= mnx) & (ox_v <= mxx) } else { all_true }
+            let ty0 = std.simd.f32x4.mul(std.simd.f32x4.sub(mny, oy_v), idy_v)
+            let ty1 = std.simd.f32x4.mul(std.simd.f32x4.sub(mxy, oy_v), idy_v)
+            let tmin_y = if zy { zero_v } else { std.simd.f32x4.min(ty0, ty1) }
+            let tmax_y = if zy { max_t_v } else { std.simd.f32x4.max(ty0, ty1) }
+            let ok_y = if zy { (oy_v >= mny) & (oy_v <= mxy) } else { all_true }
+            let tmin = std.simd.f32x4.max(std.simd.f32x4.max(tmin_x, tmin_y), zero_v)
+            let tmax = std.simd.f32x4.min(std.simd.f32x4.min(tmax_x, tmax_y), max_t_v)
+            let mask = std.simd.boolx4.bitmask((mnx <= mxx) & (mny <= mxy) & ok_x & ok_y & (tmax >= tmin))
+            if mask == 0u32 { continue }
+            for k in 0..4u64 {
+                if ((mask >> k.to_u32()) & 1u32) == 0u32 { continue }
+                let ch = nd.child[k]
+                if ch != QUAD_BVH2D_NONE && (ch & QUAD_BVH2D_LEAF_BIT) != 0u32 {
+                    if out_n < out_cap {
+                        out_slots[out_n] = ch & QUAD_BVH2D_SLOT_MASK
+                        out_n = out_n + 1u64
+                    }
+                }
+            }
+            if out_n >= out_cap { break }
         }
     }
     out_n
@@ -1325,6 +1426,7 @@ priv fn dbvh2d_query_aabb_append(
     stack[0u64] = root
     let sp: u64 = 1u64
     let out_n = start_n
+    let overflowed = false
     while sp > 0u64 && sp <= DYN_BVH2D_STACK_CAP && out_n < o_cap {
         sp = sp - 1u64
         let ni = stack[sp].to_u64()
@@ -1343,9 +1445,27 @@ priv fn dbvh2d_query_aabb_append(
             let c2 = nd.child2
             if c1 != DYN_BVH2D_NONE && c1.to_u64() < n_len && sp < DYN_BVH2D_STACK_CAP {
                 stack[sp] = c1; sp = sp + 1u64
+            } else if c1 != DYN_BVH2D_NONE && c1.to_u64() < n_len {
+                overflowed = true; break
             }
             if c2 != DYN_BVH2D_NONE && c2.to_u64() < n_len && sp < DYN_BVH2D_STACK_CAP {
                 stack[sp] = c2; sp = sp + 1u64
+            } else if c2 != DYN_BVH2D_NONE && c2.to_u64() < n_len {
+                overflowed = true; break
+            }
+        }
+    }
+    if overflowed {
+        out_n = start_n
+        for ni in 0..n_len {
+            let nd = nodes[ni]
+            if nd.child1 != DYN_BVH2D_NONE || nd.user_id == DYN_BVH2D_NONE { continue }
+            if nd.max_x < qmin_x || nd.min_x > qmax_x || nd.max_y < qmin_y || nd.min_y > qmax_y { continue }
+            if out_n < o_cap {
+                out_ids[out_n] = nd.user_id
+                out_n = out_n + 1u64
+            } else {
+                break
             }
         }
     }
@@ -1377,6 +1497,7 @@ priv fn dbvh2d_query_ray_append(
     stack[0u64] = root
     let sp: u64 = 1u64
     let out_n = start_n
+    let overflowed = false
     while sp > 0u64 && sp <= DYN_BVH2D_STACK_CAP && out_n < o_cap {
         sp = sp - 1u64
         let ni = stack[sp].to_u64()
@@ -1395,9 +1516,27 @@ priv fn dbvh2d_query_ray_append(
             let c2 = nd.child2
             if c1 != DYN_BVH2D_NONE && c1.to_u64() < n_len && sp < DYN_BVH2D_STACK_CAP {
                 stack[sp] = c1; sp = sp + 1u64
+            } else if c1 != DYN_BVH2D_NONE && c1.to_u64() < n_len {
+                overflowed = true; break
             }
             if c2 != DYN_BVH2D_NONE && c2.to_u64() < n_len && sp < DYN_BVH2D_STACK_CAP {
                 stack[sp] = c2; sp = sp + 1u64
+            } else if c2 != DYN_BVH2D_NONE && c2.to_u64() < n_len {
+                overflowed = true; break
+            }
+        }
+    }
+    if overflowed {
+        out_n = start_n
+        for ni in 0..n_len {
+            let nd = nodes[ni]
+            if nd.child1 != DYN_BVH2D_NONE || nd.user_id == DYN_BVH2D_NONE { continue }
+            if !dbvh2d_ray_slab_hit(ox, oy, inv_dx, inv_dy, nd.min_x, nd.min_y, nd.max_x, nd.max_y, max_t) { continue }
+            if out_n < o_cap {
+                out_ids[out_n] = nd.user_id
+                out_n = out_n + 1u64
+            } else {
+                break
             }
         }
     }

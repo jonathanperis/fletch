@@ -273,8 +273,12 @@ pub fn TextureSlotMap.remove(mut m: TextureSlotMap, id: fletch_core.TextureId) -
     m.slots[idx].mipmaps = []
     m.slots[idx].hdr_pixels = []
     m.slots[idx].depth_pixels = []
-    m.slots[idx].gen = next_texture_gen(m.slots[idx].gen)
-    m.free_list.push(id.id)
+    if m.slots[idx].gen == 0xFFFFFFFFu32 {
+        m.slots[idx].gen = 0u32
+    } else {
+        m.slots[idx].gen = m.slots[idx].gen + 1u32
+        m.free_list.push(id.id)
+    }
     m.live_count = m.live_count - 1u64
     true
 }
@@ -465,8 +469,10 @@ pub fn TextureSlotMap.sample_rgba_f32(m: TextureSlotMap, id: fletch_core.Texture
             let p = fetch_pixel(img, tx, ty, wrap)
             return (srgb_u8_to_linear(p.r), srgb_u8_to_linear(p.g), srgb_u8_to_linear(p.b), p.a.to_f32() * inv)
         }
-        let fx = u * w.to_f32() - 0.5f32
-        let fy = v * h.to_f32() - 0.5f32
+        let cu = if wrap == .Repeat { let f = u - std.f32.floor(u); if f < 0.0f32 { f + 1.0f32 } else { f } } else { std.f32.clamp(u, 0.0f32, 1.0f32) }
+        let cv = if wrap == .Repeat { let f = v - std.f32.floor(v); if f < 0.0f32 { f + 1.0f32 } else { f } } else { std.f32.clamp(v, 0.0f32, 1.0f32) }
+        let fx = cu * w.to_f32() - 0.5f32
+        let fy = cv * h.to_f32() - 0.5f32
         let x0 = std.f32.floor(fx).to_i64()
         let y0 = std.f32.floor(fy).to_i64()
         let tx_f = fx - x0.to_f32()
@@ -741,6 +747,9 @@ pub fn TextureSlotMap.update_rec(mut m: TextureSlotMap, id: fletch_core.TextureI
 priv fn gen_mip_level_from(prev: view image.Image, srgb: bool) -> image.Image {
     let pw = prev.w
     let ph = prev.h
+    if pw == 0u32 || ph == 0u32 || prev.pixels.len() < pw.to_u64() * ph.to_u64() * 4u64 {
+        return image.Image { w: 0u32, h: 0u32, pixels: [] }
+    }
     let nw = std.num.max(pw / 2u32, 1u32)
     let nh = std.num.max(ph / 2u32, 1u32)
     let npx: Vec<u8> = Vec.with_capacity_u8(nw.to_u64() * nh.to_u64() * 4u64)
@@ -785,8 +794,10 @@ priv fn gen_mip_level_from(prev: view image.Image, srgb: bool) -> image.Image {
 /// premultiplied-alpha weighting and optional IEC 61966-2-1 sRGB-linear filtering.
 pub fn gen_image_mipmaps_ex(img: view image.Image, srgb: bool) -> Vec<image.Image> {
     let out: Vec<image.Image> = []
-    if img.w <= 1u32 && img.h <= 1u32 { return out }
+    if img.w == 0u32 || img.h == 0u32 || (img.w <= 1u32 && img.h <= 1u32) { return out }
+    if img.pixels.len() < img.w.to_u64() * img.h.to_u64() * 4u64 { return out }
     let next_lv = gen_mip_level_from(img, srgb)
+    if next_lv.w == 0u32 || next_lv.h == 0u32 { return out }
     out.push(move next_lv)
     while out[out.len() - 1u64].w > 1u32 || out[out.len() - 1u64].h > 1u32 {
         let lv = gen_mip_level_from(out[out.len() - 1u64], srgb)
@@ -2168,7 +2179,7 @@ pub fn image_height_to_normal(height_img: view image.Image, strength: f32) -> im
     if w == 0u32 || h == 0u32 || height_img.pixels.len() < wu * hu * 4u64 {
         return image.Image { w: 0u32, h: 0u32, pixels: [] }
     }
-    let s = if std.f32.is_finite(strength) && strength >= 0.0f32 { strength } else { 1.0f32 }
+    let s = if std.f32.is_finite(strength) && strength >= 0.0f32 { std.f32.min(strength, 1024.0f32) } else { 1.0f32 }
     let inv = 1.0f32 / (3.0f32 * 255.0f32)
     let out: Vec<u8> = Vec.filled(wu * hu * 4u64, 255u8)
     for y in 0..hu {

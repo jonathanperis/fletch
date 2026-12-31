@@ -991,7 +991,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
         const bytes = vc * 16;
         if (entry.tbuf && entry.tGen === cleanGen && entry.tVertCount === vc) continue;
         if (!entry.tbuf || bytes > entry.tCap) {
-          if (entry.tbuf) entry.tbuf.destroy();
+          if (entry.tbuf) { entry.tbuf.destroy(); entry.tbuf = null; entry.tCap = 0; entry.tVertCount = 0; entry.tGen = 0; }
           entry.tbuf = device.createBuffer({ size: Math.max(16, bytes), usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
           entry.tCap = Math.max(16, bytes);
         }
@@ -1029,7 +1029,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
     }
     if (Array.isArray(bindings) && skinPalCount > 0) {
       for (const b of bindings) {
-        if (!b || b.palIdx >= skinPalCount) continue;
+        if (!b || !(b.palIdx >= 0 && b.palIdx < skinPalCount)) continue;
         if (b.tag === 1) skinSd3Map.set(b.drawIdx, b.palIdx);
         else skinD3xMap.set(b.drawIdx, b.palIdx);
       }
@@ -1046,13 +1046,13 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
           if (entry.sbuf && entry.sGen === rawGen) seen.add(md.slot);
           continue;
         }
-        seen.add(md.slot);
         const vc = md.vCount >>> 0, vOff = md.vOff >>> 0;
         if (vc === 0 || !jointsU8 || !weightsF32 || !inRange(vOff * 4, vc * 4, jointsU8.length) || !inRange(vOff * 4, vc * 4, weightsF32.length)) continue;
+        seen.add(md.slot);
         if (entry.sbuf && entry.sGen === rawGen && entry.sVertCount === vc) continue;
         const packed = packSkinVertBytes(jointsU8, vOff, weightsF32, vc);
         if (!entry.sbuf || packed.byteLength > entry.sCap) {
-          if (entry.sbuf) entry.sbuf.destroy();
+          if (entry.sbuf) { entry.sbuf.destroy(); entry.sbuf = null; entry.sCap = 0; entry.sVertCount = 0; entry.sGen = 0; }
           entry.sbuf = device.createBuffer({ size: Math.max(20, packed.byteLength), usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
           entry.sCap = Math.max(20, packed.byteLength);
         }
@@ -2110,7 +2110,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
           rtColorCleared = rtDepthCleared = true;
         }
         if (rt.depthTexSlot !== 0) depthMap.set(rt.depthTexSlot, { view: entry.depthView, viewId: entry.depthViewId });
-        if (hasOv2d && !ovDone) { run2dPass(srcCached.colorTex, entry.colorView, rtColorFmt, rtColorCleared ? "load" : "clear", rtColorCleared ? null : rtClr, rtPipes, rt.passSlot, rt.width, rt.height, true, rt.physSlot, true); rtColorCleared = true; }
+        if (hasOv2d && !ovDone) { run2dPass(srcCached.colorTex, entry.colorView, rtColorFmt, rtColorCleared ? "load" : "clear", rtColorCleared ? null : rtClr, rtPipes, rt.passSlot, rt.width, rt.height, rt.preserveDepth, rt.physSlot, true); rtColorCleared = true; }
         if (!rtColorCleared && rt.texSlot !== 0) beginPass(enc, entry.colorView, "clear", rtClr, null, "load", rt.width, rt.height).end();
         if (rt.texSlot !== 0) texMap.set(rt.texSlot, entry.ent);
       }
@@ -2287,6 +2287,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
   };
   } catch (err) {
     disposed = true; lost = true;
+    try { device.removeEventListener?.("uncapturederror", reportErr); } catch {}
     try { device.destroy(); } catch {}
     throw err;
   }
@@ -2381,9 +2382,10 @@ export async function createM15WebRenderer({
       const info = earlyLost || { reason: "lost", message: "WebGPU device lost during init" };
       earlyLost = null;
       await handleGpuLost(info);
-      if (active?.name === "webgpu" && active.isLost?.() && preferredBackend === "webgpu") {
+      if (active?.name === "webgpu" && active.isLost?.()) {
         try { active.dispose(); } catch {}
-        throw new Error("WebGPU device lost during init");
+        active = null;
+        if (preferredBackend === "webgpu") throw new Error("WebGPU device lost during init");
       }
     }
     if (!active && preferredBackend === "webgpu") throw new Error("WebGPU requested but unavailable for M15");

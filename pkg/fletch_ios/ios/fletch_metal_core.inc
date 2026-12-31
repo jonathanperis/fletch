@@ -1491,7 +1491,8 @@ static BOOL init_metal_common(FLETCH_MTL_CTX *ctx, MTLPixelFormat colorFormat) {
     initRp.depthAttachment.loadAction = MTLLoadActionClear;
     initRp.depthAttachment.storeAction = MTLStoreActionStore;
     initRp.depthAttachment.clearDepth = 1.0;
-    id<MTLRenderCommandEncoder> initEnc = [initCb renderCommandEncoderWithDescriptor:initRp];
+    id<MTLRenderCommandEncoder> initEnc = initCb != nil ? [initCb renderCommandEncoderWithDescriptor:initRp] : nil;
+    if (initCb == nil || initEnc == nil) return NO;
     [initEnc endEncoding];
     [initCb commit];
     [initCb waitUntilCompleted];
@@ -3138,16 +3139,16 @@ int32_t FLETCH_MTL_FN(rt_copy_depth)(uint64_t handle, uint32_t src_slot, uint32_
             createdBuf = (ctx->currentCmdBuf != nil);
         }
         if (ctx->currentCmdBuf == nil) return 0;
-        if (src->pendingDepthClear) {
+        if (src->pendingDepthClear || src->pendingStencilClear) {
             MTLRenderPassDescriptor *crp = [MTLRenderPassDescriptor renderPassDescriptor];
             crp.depthAttachment.texture = dst->depthTex;
-            crp.depthAttachment.loadAction = MTLLoadActionClear;
+            crp.depthAttachment.loadAction = src->pendingDepthClear ? MTLLoadActionClear : MTLLoadActionLoad;
             crp.depthAttachment.storeAction = MTLStoreActionStore;
             crp.depthAttachment.clearDepth = 1.0;
             crp.stencilAttachment.texture = dst->depthTex;
-            crp.stencilAttachment.loadAction = MTLLoadActionClear;
+            crp.stencilAttachment.loadAction = src->pendingStencilClear ? MTLLoadActionClear : MTLLoadActionLoad;
             crp.stencilAttachment.storeAction = MTLStoreActionStore;
-            crp.stencilAttachment.clearStencil = 0u;
+            crp.stencilAttachment.clearStencil = (uint32_t)src->clearStencilVal;
             id<MTLRenderCommandEncoder> cenc = [ctx->currentCmdBuf renderCommandEncoderWithDescriptor:crp];
             if (cenc == nil) {
                 if (createdBuf) ctx->currentCmdBuf = nil;
@@ -3155,8 +3156,26 @@ int32_t FLETCH_MTL_FN(rt_copy_depth)(uint64_t handle, uint32_t src_slot, uint32_
             }
             [cenc endEncoding];
             ctx->frameEncoderCount += 1u;
-            dst->pendingDepthClear = NO;
-            dst->pendingStencilClear = NO;
+            if (src->pendingDepthClear) dst->pendingDepthClear = NO;
+            if (src->pendingStencilClear) dst->pendingStencilClear = NO;
+            if (!src->pendingDepthClear) {
+                id<MTLBlitCommandEncoder> dblit = [ctx->currentCmdBuf blitCommandEncoder];
+                if (dblit == nil) {
+                    if (createdBuf) ctx->currentCmdBuf = nil;
+                    return 0;
+                }
+                [dblit copyFromTexture:src->depthTex
+                           sourceSlice:0
+                           sourceLevel:0
+                          sourceOrigin:MTLOriginMake(0, 0, 0)
+                            sourceSize:MTLSizeMake(src->width, src->height, 1)
+                             toTexture:dst->depthTex
+                      destinationSlice:0
+                      destinationLevel:0
+                     destinationOrigin:MTLOriginMake(0, 0, 0)];
+                [dblit endEncoding];
+                dst->pendingDepthClear = NO;
+            }
             if (!ctx->frameOpen && createdBuf) {
                 [ctx->currentCmdBuf commit];
                 ctx->lastSubmittedCmdBuf = ctx->currentCmdBuf;
@@ -3181,7 +3200,9 @@ int32_t FLETCH_MTL_FN(rt_copy_depth)(uint64_t handle, uint32_t src_slot, uint32_
         [blit endEncoding];
         if (dst->msaaSamples <= 1u) {
             dst->pendingDepthClear = NO;
-            dst->pendingStencilClear = NO;
+            if (src->msaaSamples <= 1u) {
+                dst->pendingStencilClear = NO;
+            }
         }
         if (!ctx->frameOpen && createdBuf) {
             [ctx->currentCmdBuf commit];
@@ -3713,8 +3734,11 @@ static int32_t shader_draw_quads_ex(
             [enc setFragmentTexture:srcTex atIndex:0];
             [enc setFragmentSamplerState:srcSamp atIndex:0];
             id<MTLTexture> depthBindTex = ctx->dummyShadowTex;
-            if (depth_gen != 0u && (size_t)depth_slot < ctx->texLen && ctx->texSlots[depth_slot].alive && ctx->texSlots[depth_slot].gen == depth_gen && ctx->texSlots[depth_slot].tex != nil) {
-                depthBindTex = ctx->texSlots[depth_slot].tex;
+            if (depth_gen != 0u && (size_t)depth_slot < ctx->texLen && !is_active_rt_tex_slot(ctx, depth_slot, depth_gen)) {
+                FletchTexSlot *ds = &ctx->texSlots[depth_slot];
+                if (ds->alive && ds->gen == depth_gen && ds->is_depth && ds->tex != nil && ds->tex != depth) {
+                    depthBindTex = ds->tex;
+                }
             }
             [enc setFragmentTexture:depthBindTex atIndex:1];
             [enc setFragmentSamplerState:ctx->samplers[0] atIndex:1];
@@ -5262,6 +5286,7 @@ static id<MTLBuffer> resolve_skin_bone_buf_for_draw(
         ctx->skinBoneBuf[ringSlot] = nb;
         ctx->skinBoneCap[ringSlot] = newCap;
         ctx->skinBoneOff[ringSlot] = 0u;
+        ctx->encState.vsBuf[6] = nil;
         start = 0u;
     }
     memcpy((uint8_t *)ctx->skinBoneBuf[ringSlot].contents + start, ctx->pendingSkinBones, need);
