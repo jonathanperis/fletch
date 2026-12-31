@@ -1686,14 +1686,11 @@ static id<MTLTexture> ensure_depth_texture(FLETCH_MTL_CTX *ctx, id<MTLTexture> t
                                                          width:target.width
                                                         height:target.height
                                                      mipmapped:NO];
-    BOOL useMemless = NO;
-    if (@available(macOS 11.0, iOS 13.0, *)) {
-        useMemless = [ctx->device supportsFamily:MTLGPUFamilyApple1];
-    }
-    dd.storageMode = useMemless ? MTLStorageModeMemoryless : MTLStorageModePrivate;
+    // Default main depth/stencil to MTLStorageModePrivate so mid-frame encoder restarts preserve contents.
+    dd.storageMode = MTLStorageModePrivate;
     dd.usage = MTLTextureUsageRenderTarget;
     ctx->depthTex = [ctx->device newTextureWithDescriptor:dd];
-    ctx->mainDepthMemoryless = (ctx->depthTex != nil && useMemless);
+    ctx->mainDepthMemoryless = NO;
     ctx->pendingDepthClear = YES;
     ctx->pendingStencilClear = YES;
     ctx->clearStencilVal = 0u;
@@ -4676,6 +4673,7 @@ int32_t FLETCH_MTL_FN(submit_batch)(
 
         id<MTLRenderCommandEncoder> enc = acquire_render_encoder(ctx, target, depth, NO, NULL);
         if (enc == nil) return 0;
+        mtl_reset_enc_state(ctx);
         MTLViewport vp = { 0.0, 0.0, (double)target.width, (double)target.height, 0.0, 1.0 };
         [enc setViewport:vp];
         uint32_t fi = active_format_index(ctx);

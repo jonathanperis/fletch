@@ -5087,9 +5087,10 @@ static int win_submit_common(
             memcpy(sc_sh.vp, senv->light_vp, sizeof(sc_sh.vp));
             (void)win_update_cb(c, c->cb_c3d_scene, &sc_sh, sizeof(sc_sh));
             if (!c->sh.c3d_params_valid || memcmp(c->sh.c3d_params_cache, c->c3d_params, 1024u) != 0) {
-                (void)win_update_cb(c, c->cb_c3d_params, c->c3d_params, 1024u);
-                memcpy(c->sh.c3d_params_cache, c->c3d_params, 1024u);
-                c->sh.c3d_params_valid = 1u;
+                if (win_update_cb(c, c->cb_c3d_params, c->c3d_params, 1024u)) {
+                    memcpy(c->sh.c3d_params_cache, c->c3d_params, 1024u);
+                    c->sh.c3d_params_valid = 1u;
+                }
             }
             ID3D11Buffer *scbs[2] = { c->cb_c3d_scene, c->cb_c3d_params };
             win_sh_set_vs(c, (use_skin && cs->vs_shadow_skin_inst != NULL) ? cs->vs_shadow_skin_inst : ((instanced && cs->vs_shadow_inst != NULL) ? cs->vs_shadow_inst : cs->vs_shadow));
@@ -5139,9 +5140,10 @@ static int win_submit_common(
             sc_copy.env_params[0] = win_active_is_hdr(c) ? 65504.0f : 1.0f;
             (void)win_update_cb(c, c->cb_c3d_scene, &sc_copy, sizeof(sc_copy));
             if (!c->sh.c3d_params_valid || memcmp(c->sh.c3d_params_cache, c->c3d_params, 1024u) != 0) {
-                (void)win_update_cb(c, c->cb_c3d_params, c->c3d_params, 1024u);
-                memcpy(c->sh.c3d_params_cache, c->c3d_params, 1024u);
-                c->sh.c3d_params_valid = 1u;
+                if (win_update_cb(c, c->cb_c3d_params, c->c3d_params, 1024u)) {
+                    memcpy(c->sh.c3d_params_cache, c->c3d_params, 1024u);
+                    c->sh.c3d_params_valid = 1u;
+                }
             }
             ID3D11ShaderResourceView *c_env_srv = c->white_srv;
             int c_has_env = 0;
@@ -5304,10 +5306,11 @@ static int win_submit_common(
         if (!c->sh.cb2d_valid || c->sh.cb2d_w != (float)aw || c->sh.cb2d_h != (float)ah) {
             FletchWinUniforms2D u2;
             u2.viewport_w = (float)aw; u2.viewport_h = (float)ah; u2.pad0 = 0.0f; u2.pad1 = 0.0f;
-            (void)win_update_cb(c, c->cb2d, &u2, sizeof(u2));
-            c->sh.cb2d_valid = 1u;
-            c->sh.cb2d_w = (float)aw;
-            c->sh.cb2d_h = (float)ah;
+            if (win_update_cb(c, c->cb2d, &u2, sizeof(u2))) {
+                c->sh.cb2d_valid = 1u;
+                c->sh.cb2d_w = (float)aw;
+                c->sh.cb2d_h = (float)ah;
+            }
         }
         win_sh_set_vs(c, c->vs2d);
         win_sh_set_ps(c, c->ps);
@@ -5590,6 +5593,7 @@ int32_t fletch_win_flush_2d(uint64_t handle) {
     memcpy((uint8_t *)mv.pData + voff, c->staged_2d_verts, vbytes);
     ID3D11DeviceContext_Unmap(c->ic, (ID3D11Resource *)c->ring_vb2d, 0u);
     if (!win_check_hr(c, ID3D11DeviceContext_Map(c->ic, (ID3D11Resource *)c->ring_ib2d, 0u, map_mode, 0u, &mi)) || mi.pData == NULL) {
+        c->ring_2d_need_discard = 1;
         fletch_win_clear_2d(handle); return 0;
     }
     memcpy((uint8_t *)mi.pData + ioff, c->staged_2d_indices, ibytes);
@@ -5626,10 +5630,11 @@ int32_t fletch_win_flush_2d(uint64_t handle) {
     if (!c->sh.cb2d_valid || c->sh.cb2d_w != (float)aw || c->sh.cb2d_h != (float)ah) {
         FletchWinUniforms2D u2;
         u2.viewport_w = (float)aw; u2.viewport_h = (float)ah; u2.pad0 = 0.0f; u2.pad1 = 0.0f;
-        (void)win_update_cb(c, c->cb2d, &u2, sizeof(u2));
-        c->sh.cb2d_valid = 1u;
-        c->sh.cb2d_w = (float)aw;
-        c->sh.cb2d_h = (float)ah;
+        if (win_update_cb(c, c->cb2d, &u2, sizeof(u2))) {
+            c->sh.cb2d_valid = 1u;
+            c->sh.cb2d_w = (float)aw;
+            c->sh.cb2d_h = (float)ah;
+        }
     }
     win_sh_set_vs(c, c->vs2d);
     win_sh_set_ps(c, c->ps);

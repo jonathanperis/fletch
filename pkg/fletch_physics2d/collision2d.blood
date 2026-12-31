@@ -3807,7 +3807,12 @@ pub fn CollisionWorld2D.trace_ray(w: view CollisionWorld2D, origin: math.Vec2, d
     let inv_dy_f = col2d_safe_inv_dir(dir64.y)
     let zx_f = inv_dx_f == 0.0f32 || std.f32.abs(inv_dx_f) >= 1e29f32
     let zy_f = inv_dy_f == 0.0f32 || std.f32.abs(inv_dy_f) >= 1e29f32
-    if !w.static_dirty && w.static_quad_bvh.root != QUAD_BVH2D_NONE {
+    let near_axis = (dir64.x != 0.0 && std.f64.abs(dir64.x) < 1e-6) || (dir64.y != 0.0 && std.f64.abs(dir64.y) < 1e-6)
+    let use_f32_fast = !near_axis && max_dist <= 1e6f32 && origin.length() <= 1e5f32
+    let orig_mag = std.f32.max(std.f32.abs(origin.x), std.f32.abs(origin.y))
+    let slab_pad = std.f32.max(1e-4f32, orig_mag * 1e-5f32 + best_t.to_f32() * 1e-4f32)
+    let overflowed = false
+    if use_f32_fast && !w.static_dirty && w.static_quad_bvh.root != QUAD_BVH2D_NONE {
         let qnodes = w.static_quad_bvh.nodes
         let qlen = qnodes.len()
         let ox_v = std.simd.f32x4.splat(origin.x)
@@ -3816,21 +3821,22 @@ pub fn CollisionWorld2D.trace_ray(w: view CollisionWorld2D, origin: math.Vec2, d
         let idy_v = std.simd.f32x4.splat(if zy_f { 0.0f32 } else { inv_dy_f })
         let zero_v = std.simd.f32x4.splat(0.0f32)
         let all_true = std.simd.boolx4.splat(true)
-        let max_t_v = std.simd.f32x4.splat(best_t.to_f32() + 1e-4f32)
+        let pad_v = std.simd.f32x4.splat(slab_pad)
+        let max_t_v = std.simd.f32x4.splat(best_t.to_f32() + slab_pad)
         let stack: [u32; 128] = [0u32; 128]
         let stack_t: [f32; 128] = [0.0f32; 128]
         stack[0u64] = w.static_quad_bvh.root
         let sp: u64 = 1u64
         while sp > 0u64 && sp <= QUAD_BVH2D_STACK_CAP {
             sp = sp - 1u64
-            if stack_t[sp] > best_t.to_f32() + 1e-4f32 { continue }
+            if stack_t[sp] > best_t.to_f32() + slab_pad { continue }
             let ni = stack[sp].to_u64()
             if ni >= qlen { continue }
             let nd = qnodes[ni]
-            let mnx = std.simd.f32x4.from_array(nd.min_x)
-            let mxx = std.simd.f32x4.from_array(nd.max_x)
-            let mny = std.simd.f32x4.from_array(nd.min_y)
-            let mxy = std.simd.f32x4.from_array(nd.max_y)
+            let mnx = std.simd.f32x4.sub(std.simd.f32x4.from_array(nd.min_x), pad_v)
+            let mxx = std.simd.f32x4.add(std.simd.f32x4.from_array(nd.max_x), pad_v)
+            let mny = std.simd.f32x4.sub(std.simd.f32x4.from_array(nd.min_y), pad_v)
+            let mxy = std.simd.f32x4.add(std.simd.f32x4.from_array(nd.max_y), pad_v)
             let tx0 = std.simd.f32x4.mul(std.simd.f32x4.sub(mnx, ox_v), idx_v)
             let tx1 = std.simd.f32x4.mul(std.simd.f32x4.sub(mxx, ox_v), idx_v)
             let tmin_x = if zx_f { zero_v } else { std.simd.f32x4.min(tx0, tx1) }
@@ -3859,7 +3865,9 @@ pub fn CollisionWorld2D.trace_ray(w: view CollisionWorld2D, origin: math.Vec2, d
                     let r = trace_ray_slot_2d(w, slot_idx, orig64, dir64, best_t, qf)
                     if r.0 && (!best.hit || r.2 < best_t || (r.2 == best_t && slot_idx < best.collider.id.to_u64())) {
                         best_t = r.2
-                        max_t_v = std.simd.f32x4.splat(best_t.to_f32() + 1e-4f32)
+                        slab_pad = std.f32.max(1e-4f32, orig_mag * 1e-5f32 + best_t.to_f32() * 1e-4f32)
+                        pad_v = std.simd.f32x4.splat(slab_pad)
+                        max_t_v = std.simd.f32x4.splat(best_t.to_f32() + slab_pad)
                         best = make_trace_hit2d(slot_idx, w.slots[slot_idx], orig64, dir64, max_dist.to_f64(), r.1, r.2, r.3, r.4)
                     }
                 } else if ch.to_u64() < qlen {
@@ -3878,34 +3886,41 @@ pub fn CollisionWorld2D.trace_ray(w: view CollisionWorld2D, origin: math.Vec2, d
                 }
             }
             for k in 0..n_ch {
-                if sp < QUAD_BVH2D_STACK_CAP && child_t[k] <= best_t.to_f32() + 1e-4f32 {
-                    stack[sp] = child_idx[k]
-                    stack_t[sp] = child_t[k]
-                    sp = sp + 1u64
+                if child_t[k] <= best_t.to_f32() + slab_pad {
+                    if sp < QUAD_BVH2D_STACK_CAP {
+                        stack[sp] = child_idx[k]
+                        stack_t[sp] = child_t[k]
+                        sp = sp + 1u64
+                    } else {
+                        overflowed = true
+                    }
                 }
             }
         }
-    } else if w.static_dirty {
+    }
+    if !use_f32_fast || w.static_dirty || overflowed {
         for i in 0..w.slots.len() {
             if !w.slots[i].alive || w.slots[i].motion != .Static { continue }
             let r = trace_ray_slot_2d(w, i, orig64, dir64, best_t, qf)
             if r.0 && (!best.hit || r.2 < best_t || (r.2 == best_t && i < best.collider.id.to_u64())) {
                 best_t = r.2
+                slab_pad = std.f32.max(1e-4f32, orig_mag * 1e-5f32 + best_t.to_f32() * 1e-4f32)
                 best = make_trace_hit2d(i, w.slots[i], orig64, dir64, max_dist.to_f64(), r.1, r.2, r.3, r.4)
             }
         }
     }
 
     // Dynamic/Kinematic colliders.
-    if !w.dyn_dirty {
+    if use_f32_fast && !w.dyn_dirty {
         for ei in 0..w.dyn_count {
             if ei >= w.dyn_entries.len() { break }
             let e = w.dyn_entries[ei]
-            if !col2d_ray_aabb_hit(origin.x, origin.y, inv_dx_f, inv_dy_f, e.min_x - 1e-4f32, e.min_y - 1e-4f32, e.max_x + 1e-4f32, e.max_y + 1e-4f32, best_t.to_f32() + 1e-4f32) { continue }
+            if !col2d_ray_aabb_hit(origin.x, origin.y, inv_dx_f, inv_dy_f, e.min_x - slab_pad, e.min_y - slab_pad, e.max_x + slab_pad, e.max_y + slab_pad, best_t.to_f32() + slab_pad) { continue }
             let slot_idx = e.slot.to_u64()
             let r = trace_ray_slot_2d(w, slot_idx, orig64, dir64, best_t, qf)
             if r.0 && (!best.hit || r.2 < best_t || (r.2 == best_t && slot_idx < best.collider.id.to_u64())) {
                 best_t = r.2
+                slab_pad = std.f32.max(1e-4f32, orig_mag * 1e-5f32 + best_t.to_f32() * 1e-4f32)
                 best = make_trace_hit2d(slot_idx, w.slots[slot_idx], orig64, dir64, max_dist.to_f64(), r.1, r.2, r.3, r.4)
             }
         }

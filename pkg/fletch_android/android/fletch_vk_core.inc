@@ -201,6 +201,7 @@ typedef struct FletchVkMeshSlot {
     VkBuffer dyn_ibuf[FLETCH_VK_FRAMES_IN_FLIGHT];
     FletchVkAlloc dyn_ialloc[FLETCH_VK_FRAMES_IN_FLIGHT];
     size_t dyn_icap[FLETCH_VK_FRAMES_IN_FLIGHT];
+    uint64_t dyn_drawn_frame[FLETCH_VK_FRAMES_IN_FLIGHT];
     uint8_t is_dynamic;
     uint32_t vert_count;
     uint32_t index_count;
@@ -9290,6 +9291,7 @@ uint64_t FLETCH_VK_FN(mesh_create)(
     memset(ms->dyn_ibuf, 0, sizeof(ms->dyn_ibuf));
     memset(ms->dyn_ialloc, 0, sizeof(ms->dyn_ialloc));
     memset(ms->dyn_icap, 0, sizeof(ms->dyn_icap));
+    memset(ms->dyn_drawn_frame, 0, sizeof(ms->dyn_drawn_frame));
     ms->vert_count = (uint32_t)vert_count;
     ms->index_count = (uint32_t)index_count;
     ms->alive = 1u;
@@ -9330,6 +9332,22 @@ int32_t FLETCH_VK_FN(mesh_update)(
         ms->vbuf = VK_NULL_HANDLE; memset(&ms->valloc, 0, sizeof(ms->valloc)); ms->vbuf_cap = 0u;
         ms->ibuf = VK_NULL_HANDLE; memset(&ms->ialloc, 0, sizeof(ms->ialloc)); ms->ibuf_cap = 0u;
         ms->is_dynamic = 1u;
+    }
+    uint64_t cur_seq = win->vk_submit_seq + 1u;
+    if (ms->dyn_drawn_frame[fi] == cur_seq) {
+        if (ms->dyn_vbuf[fi] != VK_NULL_HANDLE) {
+            vk_retire_buf_alloc_safe(win, ms->dyn_vbuf[fi], ms->dyn_valloc[fi]);
+            ms->dyn_vbuf[fi] = VK_NULL_HANDLE;
+            memset(&ms->dyn_valloc[fi], 0, sizeof(ms->dyn_valloc[fi]));
+            ms->dyn_vcap[fi] = 0u;
+        }
+        if (ms->dyn_ibuf[fi] != VK_NULL_HANDLE) {
+            vk_retire_buf_alloc_safe(win, ms->dyn_ibuf[fi], ms->dyn_ialloc[fi]);
+            ms->dyn_ibuf[fi] = VK_NULL_HANDLE;
+            memset(&ms->dyn_ialloc[fi], 0, sizeof(ms->dyn_ialloc[fi]));
+            ms->dyn_icap[fi] = 0u;
+        }
+        ms->dyn_drawn_frame[fi] = 0u;
     }
     if (ms->dyn_vbuf[fi] == VK_NULL_HANDLE || vbytes > ms->dyn_vcap[fi]) {
         VkBuffer nb = VK_NULL_HANDLE;
@@ -9625,6 +9643,10 @@ int32_t FLETCH_VK_FN(submit_mesh_3d)(
     FletchVkMeshSlot *ms = &win->vk_meshes[mesh_slot];
     if (!ms->alive || ms->gen != mesh_gen || ms->vbuf == VK_NULL_HANDLE || ms->ibuf == VK_NULL_HANDLE) { win->vk_pending_skin_count = 0u; return 1; }
     FLETCH_VK_TYPE(DrawCmd) cmd = { 0u, ms->index_count, tex_slot, tex_gen };
+    if (ms->is_dynamic) {
+        uint32_t fi = win->vk_frame_idx % FLETCH_VK_FRAMES_IN_FLIGHT;
+        ms->dyn_drawn_frame[fi] = win->vk_submit_seq + 1u;
+    }
     return vk_submit_common(win, 1, NULL, (size_t)ms->vert_count * sizeof(FLETCH_VK_TYPE(Vertex3D)), NULL, ms->index_count, &cmd, 1u, instances, instance_count, uniforms, ms->vbuf, ms->ibuf, ms->tbuf, ms->tang_count, ms->sbuf, ms->skin_count);
 #else
     (void)handle; (void)mesh_slot; (void)mesh_gen; (void)tex_slot; (void)tex_gen; (void)instances; (void)instance_count; (void)uniforms;
@@ -9852,7 +9874,9 @@ static int32_t vk_shader_draw_quads_ex(
     VkImageView sh_bv = (win->vk_bound_shadow_view != VK_NULL_HANDLE) ? win->vk_bound_shadow_view : win->vk_dummy_shadow_view;
 
     // Upload frame uniforms, shader params, and packed quad buffer into per-frame ring slices.
+    if (quad_count > (SIZE_MAX - 65536u) / 64u) return 0;
     size_t quad_bytes = quad_count * 64u;
+    if (!vk_arena_ensure_cap(win, 32u + 4096u + (VkDeviceSize)quad_bytes + 3u * vk_max_align(16u, win->vk_ubo_align))) return 0;
     VkBuffer frame_buf = VK_NULL_HANDLE, params_buf = VK_NULL_HANDLE, quad_buf = VK_NULL_HANDLE;
     VkDeviceSize frame_off = 0u, params_off = 0u, quad_off = 0u;
     void *frame_ptr = NULL, *params_ptr = NULL, *quad_ptr = NULL;
@@ -10115,6 +10139,7 @@ int32_t FLETCH_VK_FN(shader_draw_tex_depth)(
     }
     VkImageView sh_bv = (win->vk_bound_shadow_view != VK_NULL_HANDLE) ? win->vk_bound_shadow_view : win->vk_dummy_shadow_view;
 
+    if (!vk_arena_ensure_cap(win, 32u + 4096u + 2u * vk_max_align(16u, win->vk_ubo_align))) return 0;
     VkBuffer frame_buf = VK_NULL_HANDLE, params_buf = VK_NULL_HANDLE;
     VkDeviceSize frame_off = 0u, params_off = 0u;
     void *frame_ptr = NULL, *params_ptr = NULL;

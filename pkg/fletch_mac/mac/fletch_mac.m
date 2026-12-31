@@ -515,7 +515,7 @@ static void fletch_mac_stop_haptic_player(id __strong *slot);
 - (CALayer *)makeBackingLayer {
     CAMetalLayer *layer = [CAMetalLayer layer];
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-    layer.framebufferOnly = YES;
+    layer.framebufferOnly = NO;
     return layer;
 }
 
