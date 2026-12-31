@@ -84,7 +84,7 @@ Fletch uses `begin_island_step` + solve loop (`1T`) vs `provide { std.tasks.Pool
 
 ## 4. Web Payload & Frame Times (`--release --opt z`, ThinLTO)
 
-Always account for **total transfer** (`.wasm` plus shared modular JS host modules). Sizes use decimal SI units (`1 KB = 1,000 B`), matching `site/src/data/wasm-sizes.json` and `site/src/data/web-host-sizes.json`. Byte counts track `HEAD` CI builds; steady-state frame times below were captured on `v0.1.0-beta.18` (`a9c21238`). Every `.wasm` artifact instantiates with **zero JS host imports** (`WebAssembly.instantiate(bytes, {})`).
+Always account for **total transfer** (`.wasm` plus shared modular JS host modules). Sizes use decimal SI units (`1 KB = 1,000 B`), matching `site/src/data/wasm-sizes.json` and `site/src/data/web-host-sizes.json`. Byte counts track `HEAD` CI builds; steady-state frame times below were captured on `v0.1.0-beta.20` (`15743081`). Every `.wasm` artifact instantiates with **zero JS host imports** (`WebAssembly.instantiate(bytes, {})`).
 
 | Artifact | Raw Bytes | Gzip (`-9`, Node `zlib`) | Imports | Notes |
 |---|---:|---:|---:|---|
@@ -104,13 +104,15 @@ Always account for **total transfer** (`.wasm` plus shared modular JS host modul
 
 ### Steady-State Wasm32 CPU Frame Timing (`1280×720`, Node V8, `10` warmup [`12` arena] + `50` frames)
 
-| Demo | Median (Avg) | CPU FPS | Steady-State Texture Upload |
-|---|---:|---:|---:|
-| `nebula_drift_web` | **`0.75 ms`** (`1.32 ms`) | `1,333` | `0 B/frame` (`6` cached) |
-| `collision_arena_web` | **`1.55 ms`** (`1.94 ms`) | `643` | `0 B/frame` (`11` cached) |
-| `terra_bot_web` | **`3.03 ms`** (`3.79 ms`) | `330` | `0 B/frame` (`10` cached) |
-| `fletch_web` diorama | **`3.10 ms`** (`3.85 ms`) | `323` | `0 B/frame` (`6` cached) |
-| `lantern_hollow_web` | **`7.24 ms`** (`7.31 ms`) | `138` | `0 B/frame` (`warmTexBytes=0`) |
+| Demo | Median (Avg) | p95 | CPU FPS | Steady-State Texture Upload |
+|---|---:|---:|---:|---:|
+| `nebula_drift_web` | **`0.967 ms`** (`1.012 ms`) | `1.302 ms` | `1,034` | `0 B/frame` (`warmTexBytes=0`) |
+| `collision_arena_web` | **`0.729 ms`** (`0.735 ms`) | `0.896 ms` | `1,372` | `0 B/frame` (`warmTexBytes=0`) |
+| `terra_bot_web` (`v2`) | **`1.420 ms`** (`1.473 ms`) | `1.887 ms` | `704` | `0 B/frame` (`warmTexBytes=0`) |
+| `terra_bot_session_v2` *(persistent)* | **`1.274 ms`** (`1.283 ms`) | `1.434 ms` | `785` | `0 B/frame` (`warmTexBytes=0`) |
+| `fletch_web` diorama | **`2.951 ms`** (`3.105 ms`) | `3.819 ms` | `339` | `0 B/frame` (`warmTexBytes=0`) |
+| `lantern_hollow_web` | **`2.537 ms`** (`2.593 ms`) | `2.873 ms` | `394` | `0 B/frame` (`warmTexBytes=0`) |
+| `lantern_hollow_session` *(persistent)* | **`1.322 ms`** (`1.323 ms`) | `1.409 ms` | `756` | `0 B/frame` (`warmTexBytes=0`) |
 
 ## 5. Pure-Blood Subsystem Microbenchmarks (`--release`)
 
@@ -202,7 +204,7 @@ Always account for **total transfer** (`.wasm` plus shared modular JS host modul
 
 ### `v0.1.0-beta.20` Quiet Linux Suite (`examples/bench_cpu` & `bench_wasm_cpu.mjs`, EPYC 9355P)
 
-Measured standalone on AMD EPYC 9355P (`blood 0.0.22 --release`, `clang 18.1.3`, `wasm-ld 18.1.3`, `2026-12-31`), comparing `v0.1.0-beta.19` (`87677472`) against `v0.1.0-beta.20` (`24110a08`):
+Measured standalone on AMD EPYC 9355P (`blood 0.0.22 --release`, `clang 18.1.3`, `wasm-ld 18.1.3`, `2026-12-31`), comparing `v0.1.0-beta.19` (`87677472`) against `v0.1.0-beta.20` (`24110a08` CPU, `15743081` Wasm32):
 
 | Workload | `beta.19` (`87677472`) | `beta.20` (`24110a08`) | Delta |
 |---|---:|---:|---:|
@@ -229,11 +231,11 @@ Measured standalone on AMD EPYC 9355P (`blood 0.0.22 --release`, `clang 18.1.3`,
 | `3d_bullet_ccd_256x60` | `75.008 ms` | **`56.424 ms`** | **`1.33×` faster** |
 | `path2d_fill_aa_128x128` | `97.5 µs` | **`73.9 µs`** | **`1.32×` faster** |
 | `ogg_vorbis decode_ms` / `seek_ms` | `0.378 ms` / `74.4 µs` | **`0.305 ms` / `57.3 µs`** | **`1.24×` / `1.30×` faster** |
-| `nebula_drift_web_v2` (Wasm32 Node V8) | `1.790 ms` (`559 fps`) | **`0.944 ms`** (`1,059 fps`) | **`1.90×` faster** |
-| `collision_arena_web` (Wasm32 Node V8) | `1.468 ms` (`681 fps`) | **`0.809 ms`** (`1,236 fps`) | **`1.81×` faster** |
-| `terra_bot_web_v2` (Wasm32 Node V8) | `2.975 ms` (`336 fps`) | **`1.384 ms`** (`722 fps`, **`1.262 ms`** session) | **`2.15×` / `2.36×` faster** |
-| `fletch_web_diorama` (Wasm32 Node V8) | `7.870 ms` (`127 fps`) | **`2.782 ms`** (`359 fps`) | **`2.83×` faster** |
-| `lantern_hollow_web` (Wasm32 Node V8) | `4.685 ms` (`213 fps`) | **`2.490 ms`** (`402 fps`, **`1.215 ms`** session) | **`1.88×` / `3.86×` faster** |
+| `nebula_drift_web_v2` (Wasm32 Node V8) | `1.790 ms` (`559 fps`) | **`0.967 ms`** (`1,034 fps`) | **`1.85×` faster** |
+| `collision_arena_web` (Wasm32 Node V8) | `1.468 ms` (`681 fps`) | **`0.729 ms`** (`1,372 fps`) | **`2.01×` faster** |
+| `terra_bot_web_v2` (Wasm32 Node V8) | `2.975 ms` (`336 fps`) | **`1.420 ms`** (`704 fps`, **`1.274 ms`** session) | **`2.10×` / `2.34×` faster** |
+| `fletch_web_diorama` (Wasm32 Node V8) | `7.870 ms` (`127 fps`) | **`2.951 ms`** (`339 fps`) | **`2.67×` faster** |
+| `lantern_hollow_web` (Wasm32 Node V8) | `4.685 ms` (`213 fps`) | **`2.537 ms`** (`394 fps`, **`1.322 ms`** session) | **`1.85×` / `3.54×` faster** |
 
 ## 6. Production Application Workload (`Super Mango Whimsy`)
 
