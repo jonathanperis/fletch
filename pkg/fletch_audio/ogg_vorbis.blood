@@ -78,14 +78,11 @@ priv fn ogg_i64_le(bytes: [u8], off: u64) -> i64 {
     (lo | (hi << 32u64)).to_i64()
 }
 
-priv struct OggPacket {
-    data: Vec<u8>
-}
-
-priv fn parse_ogg_packets(bytes: [u8]) -> (Vec<OggPacket>, i64) fails { AudioError } {
+priv fn parse_ogg_packets(bytes: [u8]) -> (Vec<u8>, Vec<u64>, i64) fails { AudioError } {
     if bytes.len() < 27u64 { fail AudioError.InvalidOgg }
-    let packets: Vec<OggPacket> = []
-    let cur: Vec<u8> = []
+    let packet_bytes: Vec<u8> = Vec.with_capacity_u8(bytes.len())
+    let packet_offs: Vec<u64> = [0u64]
+    let cur_len: u64 = 0u64
     let pos: u64 = 0u64
     let target_serial: u32 = 0u32
     let have_serial = false
@@ -124,7 +121,7 @@ priv fn parse_ogg_packets(bytes: [u8]) -> (Vec<OggPacket>, i64) fails { AudioErr
         if serial == target_serial {
             if saw_bos && page_seq != expected_seq { fail AudioError.InvalidOgg }
             let continued = (header_type & 0x01u8) != 0u8
-            if continued != (cur.len() > 0u64) { fail AudioError.InvalidOgg }
+            if continued != (cur_len > 0u64) { fail AudioError.InvalidOgg }
             expected_seq = if page_seq == 0xFFFFFFFFu32 { 0u32 } else { page_seq + 1u32 }
             if (header_type & 0x02u8) != 0u8 { saw_bos = true }
             if granule > 0i64 { last_granule = granule }
@@ -136,14 +133,14 @@ priv fn parse_ogg_packets(bytes: [u8]) -> (Vec<OggPacket>, i64) fails { AudioErr
                 }
                 payload_bytes = payload_bytes + sl
                 for k in 0..sl {
-                    cur.push(bytes[body_off + k])
+                    packet_bytes.push(bytes[body_off + k])
                 }
+                cur_len = cur_len + sl
                 body_off = body_off + sl
                 if sl < 255u64 {
-                    if packets.len() >= MAX_OGG_PACKETS { fail AudioError.InvalidOgg }
-                    packets.push(OggPacket { data: cur })
-                    let next_cur: Vec<u8> = []
-                    cur = next_cur
+                    if packet_offs.len() - 1u64 >= MAX_OGG_PACKETS { fail AudioError.InvalidOgg }
+                    packet_offs.push(packet_bytes.len())
+                    cur_len = 0u64
                 }
             }
             if (header_type & 0x04u8) != 0u8 {
@@ -152,8 +149,8 @@ priv fn parse_ogg_packets(bytes: [u8]) -> (Vec<OggPacket>, i64) fails { AudioErr
         }
         pos = pos + page_len
     }
-    if !saw_bos || packets.len() < 3u64 { fail AudioError.InvalidOgg }
-    (packets, last_granule)
+    if !saw_bos || packet_offs.len() < 4u64 { fail AudioError.InvalidOgg }
+    (packet_bytes, packet_offs, last_granule)
 }
 
 priv struct BitReader {
@@ -200,43 +197,61 @@ priv fn BitReader.read_bit(mut br: BitReader) -> u32 {
 
 @derive(Copy)
 priv struct BitCursor {
-    bit_pos: u64
-    bit_len: u64
+    bit_buf: u64
+    bit_cnt: u32
+    byte_pos: u64
+    data_len: u64
     eof: bool
 }
 
 priv fn BitCursor.new(byte_len: u64) -> BitCursor {
-    BitCursor { bit_pos: 0u64, bit_len: byte_len * 8u64, eof: false }
+    BitCursor { bit_buf: 0u64, bit_cnt: 0u32, byte_pos: 0u64, data_len: byte_len, eof: false }
+}
+
+@overflow(wrap)
+priv fn BitCursor.refill(mut bc: BitCursor, data: [u8]) {
+    let dlen = data.len()
+    let lim = if bc.data_len < dlen { bc.data_len } else { dlen }
+    while bc.bit_cnt <= 56u32 && bc.byte_pos < lim {
+        bc.bit_buf = bc.bit_buf | (data[bc.byte_pos].to_u64() << bc.bit_cnt.to_u64())
+        bc.byte_pos = bc.byte_pos + 1u64
+        bc.bit_cnt = bc.bit_cnt + 8u32
+    }
 }
 
 priv fn BitCursor.read_bit(mut bc: BitCursor, data: [u8]) -> u32 {
-    if bc.bit_pos >= bc.bit_len {
-        bc.eof = true
-        return 0u32
+    if bc.bit_cnt == 0u32 {
+        bc.refill(data)
+        if bc.bit_cnt == 0u32 {
+            bc.eof = true
+            return 0u32
+        }
     }
-    let byte_i = bc.bit_pos >> 3u64
-    if byte_i >= data.len() {
-        bc.eof = true
-        return 0u32
-    }
-    let bit_i = (bc.bit_pos & 7u64).to_u32()
-    bc.bit_pos = bc.bit_pos + 1u64
-    (data[byte_i].to_u32() >> bit_i) & 1u32
+    let b = (bc.bit_buf & 1u64).to_u32()
+    bc.bit_buf = bc.bit_buf >> 1u64
+    bc.bit_cnt = bc.bit_cnt - 1u32
+    b
 }
 
 priv fn BitCursor.read_bits(mut bc: BitCursor, data: [u8], count: u32) -> u32 {
     if count == 0u32 { return 0u32 }
     let c = if count > 32u32 { 32u32 } else { count }
-    let out: u32 = 0u32
-    for i in 0..c {
-        if bc.bit_pos >= bc.bit_len {
-            bc.eof = true
-            return out
-        }
-        let b = bc.read_bit(data)
-        if bc.eof { return out }
-        out = out | (b << i)
+    if bc.bit_cnt < c {
+        bc.refill(data)
     }
+    if bc.bit_cnt >= c {
+        let mask: u64 = if c == 32u32 { 0xFFFFFFFFu64 } else { (1u64 << c.to_u64()) - 1u64 }
+        let out = (bc.bit_buf & mask).to_u32()
+        bc.bit_buf = bc.bit_buf >> c.to_u64()
+        bc.bit_cnt = bc.bit_cnt - c
+        return out
+    }
+    let avail = bc.bit_cnt
+    let mask: u64 = if avail == 0u32 { 0u64 } else { (1u64 << avail.to_u64()) - 1u64 }
+    let out = (bc.bit_buf & mask).to_u32()
+    bc.bit_buf = 0u64
+    bc.bit_cnt = 0u32
+    bc.eof = true
     out
 }
 
@@ -287,14 +302,25 @@ priv fn lookup1_values(entries: u64, dim: u64) -> u64 {
     r_safe
 }
 
+priv const HUFF_FAST_BITS: u32 = 8u32
+priv const HUFF_FAST_SIZE: u64 = 256u64
+
 priv struct HuffTrie {
     left: Vec<i32>
     right: Vec<i32>
     sym: Vec<i32>
+    fast_sym: Vec<i32>
+    fast_len: Vec<u8>
 }
 
 priv fn HuffTrie.new() -> HuffTrie {
-    HuffTrie { left: [-1], right: [-1], sym: [-1] }
+    HuffTrie {
+        left: [-1],
+        right: [-1],
+        sym: [-1],
+        fast_sym: Vec.filled(HUFF_FAST_SIZE, -1),
+        fast_len: Vec.filled(HUFF_FAST_SIZE, 0u8),
+    }
 }
 
 priv fn HuffTrie.insert(mut t: HuffTrie, code_msb: u32, len: u32, symbol: i32) {
@@ -316,19 +342,51 @@ priv fn HuffTrie.insert(mut t: HuffTrie, code_msb: u32, len: u32, symbol: i32) {
         }
     }
     t.sym[node] = symbol
+    if len <= HUFF_FAST_BITS {
+        let rev: u64 = 0u64
+        for i in 0..len {
+            let bit = ((code_msb >> (len - 1u32 - i)) & 1u32).to_u64()
+            rev = rev | (bit << i.to_u64())
+        }
+        let suf_count = 1u64 << (HUFF_FAST_BITS - len).to_u64()
+        let len_u8 = len.to_u8()
+        for suf in 0..suf_count {
+            let idx = rev | (suf << len.to_u64())
+            t.fast_sym[idx] = symbol
+            t.fast_len[idx] = len_u8
+        }
+    }
 }
 
+@overflow(wrap)
 priv fn HuffTrie.decode_cur(t: view HuffTrie, mut bc: BitCursor, data: [u8]) -> i32 {
     if t.left.len() == 0u64 { return -1 }
+    if bc.bit_cnt < HUFF_FAST_BITS {
+        bc.refill(data)
+    }
+    if bc.bit_cnt > 0u32 && t.fast_len.len() >= HUFF_FAST_SIZE && t.fast_sym.len() >= HUFF_FAST_SIZE {
+        let idx = bc.bit_buf & (HUFF_FAST_SIZE - 1u64)
+        let fl = t.fast_len[idx].to_u32()
+        if fl > 0u32 && fl <= bc.bit_cnt {
+            bc.bit_buf = bc.bit_buf >> fl.to_u64()
+            bc.bit_cnt = bc.bit_cnt - fl
+            return t.fast_sym[idx]
+        }
+    }
     let node: u64 = 0u64
     for _step in 0..33u32 {
         let s = t.sym[node]
         if s >= 0 { return s }
-        if bc.bit_pos >= bc.bit_len {
-            bc.eof = true
-            return -1
+        if bc.bit_cnt == 0u32 {
+            bc.refill(data)
+            if bc.bit_cnt == 0u32 {
+                bc.eof = true
+                return -1
+            }
         }
-        let bit = bc.read_bit(data)
+        let bit = (bc.bit_buf & 1u64).to_u32()
+        bc.bit_buf = bc.bit_buf >> 1u64
+        bc.bit_cnt = bc.bit_cnt - 1u32
         let next = if bit == 0u32 { t.left[node] } else { t.right[node] }
         if next < 0 { return -1 }
         node = next.to_u64()
@@ -400,32 +458,48 @@ priv struct VorbisCodebook {
     seq_p: bool
     lookup_values: u64
     mults: Vec<f32>
+    flat_vq: Vec<f32>
+    has_flat_vq: bool
 }
 
+@overflow(wrap)
 priv fn VorbisCodebook.decode_vq_cur(cb: view VorbisCodebook, mut bc: BitCursor, data: [u8], mut out: [f32]) -> bool {
     let entry = cb.trie.decode_cur(mut bc, data)
     if entry < 0 { return false }
     let e = entry.to_u64()
+    let dim = cb.dim
+    if cb.has_flat_vq {
+        let base = e * dim
+        if base + dim <= cb.flat_vq.len() && dim <= out.len() {
+            for j in 0..dim {
+                out[j] = cb.flat_vq[base + j]
+            }
+            return true
+        }
+        return false
+    }
     if cb.lookup_type == 1u32 && cb.lookup_values > 0u64 {
         let last = 0.0f32
         let div: u64 = 1u64
-        for j in 0..cb.dim {
+        for j in 0..dim {
             let off = (e / div) % cb.lookup_values
-            let v = cb.mults[off] * cb.delta_val + cb.min_val + last
+            let v = cb.mults[off] + last
             if j < out.len() { out[j] = v }
             if cb.seq_p { last = v }
             div = div * cb.lookup_values
         }
         true
     } else if cb.lookup_type == 2u32 {
-        let last = 0.0f32
-        let base = e * cb.dim
-        for j in 0..cb.dim {
-            let v = cb.mults[base + j] * cb.delta_val + cb.min_val + last
-            if j < out.len() { out[j] = v }
-            if cb.seq_p { last = v }
+        let base = e * dim
+        if base + dim <= cb.mults.len() {
+            for j in 0..dim {
+                let v = cb.mults[base + j]
+                if j < out.len() { out[j] = v }
+            }
+            true
+        } else {
+            false
         }
-        true
     } else {
         false
     }
@@ -470,6 +544,8 @@ priv fn parse_codebook(mut br: BitReader) -> VorbisCodebook fails { AudioError }
     let seq_p = false
     let lookup_values: u64 = 0u64
     let mults: Vec<f32> = []
+    let flat_vq: Vec<f32> = []
+    let has_flat_vq = false
     if lookup_type == 1u32 || lookup_type == 2u32 {
         min_val = vorbis_float32_unpack(br.read_bits(32u32))
         delta_val = vorbis_float32_unpack(br.read_bits(32u32))
@@ -481,13 +557,39 @@ priv fn parse_codebook(mut br: BitReader) -> VorbisCodebook fails { AudioError }
         mults.reserve(init_cap)
         for _i in 0..lookup_values {
             if br.eof { fail AudioError.InvalidOgg }
-            mults.push(br.read_bits(val_bits).to_f32())
+            mults.push(br.read_bits(val_bits).to_f32() * delta_val + min_val)
+        }
+        if lookup_type == 2u32 && seq_p {
+            for e in 0..entries {
+                let last = 0.0f32
+                let base = e * dim
+                for j in 0..dim {
+                    let v = mults[base + j] + last
+                    mults[base + j] = v
+                    last = v
+                }
+            }
+        } else if lookup_type == 1u32 && lookup_values > 0u64 && dim > 0u64 && entries <= 4096u64 / dim {
+            let total_vq = entries * dim
+            flat_vq.reserve(total_vq)
+            for e in 0..entries {
+                let last = 0.0f32
+                let div: u64 = 1u64
+                for _j in 0..dim {
+                    let off = (e / div) % lookup_values
+                    let v = mults[off] + last
+                    flat_vq.push(v)
+                    if seq_p { last = v }
+                    div = div * lookup_values
+                }
+            }
+            has_flat_vq = true
         }
     } else if lookup_type != 0u32 {
         fail AudioError.UnsupportedFormat
     }
     if br.eof { fail AudioError.InvalidOgg }
-    VorbisCodebook { dim, entries, lookup_type, trie, min_val, delta_val, seq_p, lookup_values, mults }
+    VorbisCodebook { dim, entries, lookup_type, trie, min_val, delta_val, seq_p, lookup_values, mults, flat_vq, has_flat_vq }
 }
 
 priv struct Floor1Cfg {
@@ -500,6 +602,9 @@ priv struct Floor1Cfg {
     multiplier: u32
     rangebits: u32
     x_list: Vec<u16>
+    sorted_order: Vec<u64>
+    low_nb: Vec<u64>
+    high_nb: Vec<u64>
 }
 
 priv fn parse_floor1(mut br: BitReader) -> Floor1Cfg fails { AudioError } {
@@ -551,7 +656,26 @@ priv fn parse_floor1(mut br: BitReader) -> Floor1Cfg fails { AudioError } {
         }
     }
     if br.eof { fail AudioError.InvalidOgg }
-    Floor1Cfg { partitions, part_classes, class_dims, class_subclasses, class_masterbooks, subclass_books, multiplier, rangebits, x_list }
+    let values = x_list.len()
+    let sorted_order: Vec<u64> = Vec.with_capacity(values)
+    for i in 0..values { sorted_order.push(i) }
+    for i in 1..values {
+        let key = sorted_order[i]
+        let kx = x_list[key]
+        let j = i
+        while j > 0u64 && x_list[sorted_order[j - 1u64]] > kx {
+            sorted_order[j] = sorted_order[j - 1u64]
+            j -= 1u64
+        }
+        sorted_order[j] = key
+    }
+    let low_nb: Vec<u64> = Vec.filled(values, 0u64)
+    let high_nb: Vec<u64> = Vec.filled(values, 0u64)
+    for i in 2..values {
+        low_nb[i] = low_neighbor(x_list, i)
+        high_nb[i] = high_neighbor(x_list, i)
+    }
+    Floor1Cfg { partitions, part_classes, class_dims, class_subclasses, class_masterbooks, subclass_books, multiplier, rangebits, x_list, sorted_order, low_nb, high_nb }
 }
 
 // Vorbis I inverse-dB floor lookup: 256 steps at 140/256 = 0.546875 dB (-139.453125 dB..0 dB).
@@ -724,6 +848,7 @@ priv struct ModeCfg {
     mapping: u64
 }
 
+@overflow(wrap)
 priv fn fft_rad2_in_place(mut re: [f32], mut im: [f32]) {
     let m = re.len()
     let j: u64 = 0u64
@@ -917,8 +1042,8 @@ priv fn decode_floor1_packet_cur(
     final_y[0u64] = std.num.clamp(fy[0u64], 0, rng)
     final_y[1u64] = std.num.clamp(fy[1u64], 0, rng)
     for i in 2..values {
-        let lo = low_neighbor(fl.x_list, i)
-        let hi = high_neighbor(fl.x_list, i)
+        let lo = fl.low_nb[i]
+        let hi = fl.high_nb[i]
         let pred = render_point(fl.x_list[lo].to_i32(), final_y[lo], fl.x_list[hi].to_i32(), final_y[hi], fl.x_list[i].to_i32())
         let val = std.num.clamp(fy[i], 0, rng)
         let highroom = rng - pred
@@ -952,29 +1077,18 @@ priv fn apply_floor1_curve_scratch(
     fl: view Floor1Cfg,
     final_y: [i32],
     step2: [bool],
-    mut order: [u64],
+    mut _order: [u64],
     mut spec: [f32],
 ) {
     let values = fl.x_list.len()
-    if values == 0u64 || values > order.len() { return }
-    for i in 0..values { order[i] = i }
-    for i in 1..values {
-        let key = order[i]
-        let kx = fl.x_list[key]
-        let j = i
-        while j > 0u64 && fl.x_list[order[j - 1u64]] > kx {
-            order[j] = order[j - 1u64]
-            j -= 1u64
-        }
-        order[j] = key
-    }
+    if values == 0u64 || values > fl.sorted_order.len() { return }
     let mult = fl.multiplier.to_i32()
     let hx: i32 = 0
-    let hy: i32 = final_y[order[0u64]] * mult
+    let hy: i32 = final_y[fl.sorted_order[0u64]] * mult
     let lx: i32 = 0
     let ly: i32 = hy
     for k in 1..values {
-        let idx = order[k]
+        let idx = fl.sorted_order[k]
         if step2[idx] {
             hy = final_y[idx] * mult
             hx = fl.x_list[idx].to_i32()
@@ -1048,15 +1162,29 @@ priv fn decode_residue_packet_cur(
                                 let step: u64 = 0u64
                                 while step < res.part_size {
                                     if !cbs[bi].decode_vq_cur(mut bc, data, mut tmp_vec) { return }
-                                    for j in 0..dim {
-                                        let pos = off_base + step + j
-                                        if pos < r_end {
-                                            let ch = pos % ch_count
-                                            let k = pos / ch_count
+                                    let pos = off_base + step
+                                    if ch_count == 2u64 {
+                                        for j in 0..dim {
+                                            if pos >= r_end { break }
+                                            let k = pos >> 1u64
+                                            if k < n_half {
+                                                let flat_i = (pos & 1u64) * n_half + k
+                                                out_flat[flat_i] = out_flat[flat_i] + tmp_vec[j]
+                                            }
+                                            pos = pos + 1u64
+                                        }
+                                    } else {
+                                        let ch = pos % ch_count
+                                        let k = pos / ch_count
+                                        for j in 0..dim {
+                                            if pos >= r_end { break }
                                             if k < n_half {
                                                 let flat_i = ch * n_half + k
                                                 out_flat[flat_i] = out_flat[flat_i] + tmp_vec[j]
                                             }
+                                            pos = pos + 1u64
+                                            ch = ch + 1u64
+                                            if ch >= ch_count { ch = 0u64; k = k + 1u64 }
                                         }
                                     }
                                     step = step + dim
@@ -1140,6 +1268,7 @@ priv fn decode_residue_packet_cur(
 }
 
 /// Fast N/4-point complex FFT IMDCT using precomputed twiddle tables (`tw_re`/`tw_im` of length `n / 4`).
+@overflow(wrap)
 priv fn imdct_n4_scratch(
     spec: [f32],
     n2: u64,
@@ -1203,7 +1332,8 @@ pub struct OggStream {
     pub channels: u32
     pub total_frames: u64
     pub pos_frames: u64
-    packets: Vec<OggPacket>
+    packet_bytes: Vec<u8>
+    packet_offs: Vec<u64>
     packet_idx: u64
     packet_start_frames: Vec<u64>
     last_granule: i64
@@ -1247,10 +1377,12 @@ pub struct OggStream {
 /// Parses and opens a new `OggStream` over the provided encoded bytes.
 pub fn OggStream.open(bytes: [u8]) -> OggStream fails { AudioError } {
     let ogg = parse_ogg_packets(bytes)?
-    let packets = ogg.0
-    let last_granule = ogg.1
+    let packet_bytes = ogg.0
+    let packet_offs = ogg.1
+    let last_granule = ogg.2
+    let num_packets = packet_offs.len() - 1u64
 
-    let id_p = packets[0u64].data
+    let id_p = packet_bytes[packet_offs[0u64]..packet_offs[1u64]]
     if id_p.len() < 30u64 || id_p[0u64] != 1u8 ||
        id_p[1u64] != 'v' || id_p[2u64] != 'o' || id_p[3u64] != 'r' ||
        id_p[4u64] != 'b' || id_p[5u64] != 'i' || id_p[6u64] != 's' {
@@ -1270,14 +1402,14 @@ pub fn OggStream.open(bytes: [u8]) -> OggStream fails { AudioError } {
     }
     if (id_p[29u64] & 1u8) == 0u8 { fail AudioError.InvalidOgg }
 
-    let cm_p = packets[1u64].data
+    let cm_p = packet_bytes[packet_offs[1u64]..packet_offs[2u64]]
     if cm_p.len() < 7u64 || cm_p[0u64] != 3u8 ||
        cm_p[1u64] != 'v' || cm_p[2u64] != 'o' || cm_p[3u64] != 'r' ||
        cm_p[4u64] != 'b' || cm_p[5u64] != 'i' || cm_p[6u64] != 's' {
         fail AudioError.InvalidOgg
     }
 
-    let su_p = packets[2u64].data
+    let su_p = packet_bytes[packet_offs[2u64]..packet_offs[3u64]]
     if su_p.len() < 7u64 || su_p[0u64] != 5u8 ||
        su_p[1u64] != 'v' || su_p[2u64] != 'o' || su_p[3u64] != 'r' ||
        su_p[4u64] != 'b' || su_p[5u64] != 'i' || su_p[6u64] != 's' {
@@ -1364,13 +1496,13 @@ pub fn OggStream.open(bytes: [u8]) -> OggStream fails { AudioError } {
     if br.read_bit() == 0u32 || br.eof { fail AudioError.InvalidOgg }
 
     // Pre-index cumulative output frame offsets per packet for O(log N) seek_frame.
-    let packet_start_frames: Vec<u64> = Vec.filled(packets.len(), 0u64)
+    let packet_start_frames: Vec<u64> = Vec.filled(num_packets, 0u64)
     let cum_frames: u64 = 0u64
     let idx_prev_n: u64 = 0u64
     let idx_have_prev = false
-    for pi in 3..packets.len() {
+    for pi in 3..num_packets {
         packet_start_frames[pi] = cum_frames
-        let pkt = packets[pi].data
+        let pkt = packet_bytes[packet_offs[pi]..packet_offs[pi + 1u64]]
         if pkt.len() == 0u64 { continue }
         let bc = BitCursor.new(pkt.len())
         if bc.read_bit(pkt) != 0u32 { continue }
@@ -1422,7 +1554,8 @@ pub fn OggStream.open(bytes: [u8]) -> OggStream fails { AudioError } {
         channels: channels.to_u32(),
         total_frames,
         pos_frames: 0u64,
-        packets,
+        packet_bytes,
+        packet_offs,
         packet_idx: 3u64,
         packet_start_frames,
         last_granule,
@@ -1510,23 +1643,37 @@ pub fn OggStream.rewind(mut st: OggStream) {
 
 /// Seeks playback to the requested position.
 pub fn OggStream.seek_frame(mut st: OggStream, target_frame: u64) -> bool {
-    if st.total_frames == 0u64 || st.packets.len() <= 3u64 { return false }
+    let num_packets = if st.packet_offs.len() > 0u64 { st.packet_offs.len() - 1u64 } else { 0u64 }
+    if st.total_frames == 0u64 || num_packets <= 3u64 { return false }
     let target = if target_frame >= st.total_frames { st.total_frames - 1u64 } else { target_frame }
     if target == 0u64 {
         st.rewind()
         return true
     }
-    let found: u64 = 3u64
-    let have_found = false
-    for pi in 3..st.packets.len() {
-        let pkt = st.packets[pi].data
-        if pkt.len() == 0u64 || (pkt[0u64] & 1u8) != 0u8 { continue }
-        if st.packet_start_frames[pi] <= target {
-            found = pi
-            have_found = true
+    // Binary search for the last packet index in [3, num_packets) with packet_start_frames[pi] <= target.
+    let lo: u64 = 3u64
+    let hi: u64 = num_packets
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if st.packet_start_frames[mid] <= target {
+            lo = mid + 1u64
         } else {
+            hi = mid
+        }
+    }
+    let found = if lo > 3u64 { lo - 1u64 } else { 3u64 }
+    let have_found = false
+    let scan_back = found
+    loop {
+        let p0 = st.packet_offs[scan_back]
+        let p1 = st.packet_offs[scan_back + 1u64]
+        if p1 > p0 && (st.packet_bytes[p0] & 1u8) == 0u8 {
+            found = scan_back
+            have_found = true
             break
         }
+        if scan_back <= 3u64 { break }
+        scan_back -= 1u64
     }
     if !have_found {
         st.rewind()
@@ -1537,8 +1684,9 @@ pub fn OggStream.seek_frame(mut st: OggStream, target_frame: u64) -> bool {
     let scan = found
     while scan > 3u64 {
         scan -= 1u64
-        let prev_pkt = st.packets[scan].data
-        if prev_pkt.len() > 0u64 && (prev_pkt[0u64] & 1u8) == 0u8 {
+        let pp0 = st.packet_offs[scan]
+        let pp1 = st.packet_offs[scan + 1u64]
+        if pp1 > pp0 && (st.packet_bytes[pp0] & 1u8) == 0u8 {
             prime = scan
             break
         }
@@ -1603,10 +1751,11 @@ pub fn OggStream.extract_loop_head(mut st: OggStream, ls: u64, want: u64) -> (Ve
 pub fn OggStream.decode_next_frame(mut st: OggStream, mut out_stereo: [f32]) -> u64 {
     let channels = st.channels.to_u64()
     if channels == 0u64 || out_stereo.len() < OGG_MAX_FRAME_LEN * 2u64 || st.pos_frames >= st.total_frames { return 0u64 }
-    while st.packet_idx < st.packets.len() {
+    let num_packets = if st.packet_offs.len() > 0u64 { st.packet_offs.len() - 1u64 } else { 0u64 }
+    while st.packet_idx < num_packets {
         let pi = st.packet_idx
         st.packet_idx = pi + 1u64
-        let pkt = st.packets[pi].data
+        let pkt = st.packet_bytes[st.packet_offs[pi]..st.packet_offs[pi + 1u64]]
         if pkt.len() == 0u64 { continue }
         let bc = BitCursor.new(pkt.len())
         if bc.read_bit(pkt) != 0u32 { continue }

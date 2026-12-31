@@ -2,7 +2,7 @@
 
 **A native 2D/3D game and graphics engine written in [Blood](https://blood-lang.org).**
 
-Fletch pairs Raylib-style immediate-mode ergonomics with a strictly pure core (`caps: []`, zero FFI). One simulation runs deterministically inside headless CI software rasterization, natively on macOS Metal, Linux Vulkan, Windows D3D11, and in browsers via zero-import Wasm32 (`+51 KB` gz initial WebGPU JS host; WebGPU with WebGL2 and Canvas2D fallback) — backed by `93` statically proved bounds-check-free kernels.
+Fletch pairs Raylib-style immediate-mode ergonomics with a strictly pure core (`caps: []`, zero FFI). One simulation runs deterministically inside headless CI software rasterization, natively on macOS Metal, Linux Vulkan, Windows D3D11, and in browsers via zero-import Wasm32 (`+51 KB` gz initial WebGPU JS host; WebGPU with WebGL2 and Canvas2D fallback) — backed by `96` statically proved bounds-check-free kernels.
 
 - **Documentation:** [jonathanperis.dev/fletch/docs/](https://jonathanperis.dev/fletch/docs/)
 - **API Reference:** [jonathanperis.dev/fletch/api/](https://jonathanperis.dev/fletch/api/)
