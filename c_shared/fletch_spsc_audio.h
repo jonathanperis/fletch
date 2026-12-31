@@ -12,6 +12,9 @@
 #endif
 #include <malloc.h>
 #include <windows.h>
+#if defined(_M_X64) || defined(__x86_64__)
+#include <xmmintrin.h>
+#endif
 #if defined(_MSC_VER)
 #define FLETCH_SPSC_ALIGN64 __declspec(align(64))
 #define FLETCH_SPSC_ALIGN128 __declspec(align(128))
@@ -19,14 +22,20 @@
 #define FLETCH_SPSC_ALIGN64 __attribute__((aligned(64)))
 #define FLETCH_SPSC_ALIGN128 __attribute__((aligned(128)))
 #endif
-static inline void *fletch_aligned64_calloc(size_t size) {
+static inline void *fletch_aligned128_calloc(size_t size) {
     if (size == 0u) return NULL;
-    void *p = _aligned_malloc(size, 64u);
+    void *p = _aligned_malloc(size, 128u);
     if (p != NULL) memset(p, 0, size);
     return p;
 }
-static inline void fletch_aligned64_free(void *ptr) {
+static inline void fletch_aligned128_free(void *ptr) {
     if (ptr != NULL) _aligned_free(ptr);
+}
+static inline void *fletch_aligned64_calloc(size_t size) {
+    return fletch_aligned128_calloc(size);
+}
+static inline void fletch_aligned64_free(void *ptr) {
+    fletch_aligned128_free(ptr);
 }
 typedef volatile LONG fletch_spsc_idx_t;
 static inline uint32_t fletch_spsc_load_acq(const fletch_spsc_idx_t *p) {
@@ -52,17 +61,26 @@ static inline void fletch_spsc_store_rel(fletch_spsc_idx_t *p, uint32_t v) {
 }
 #else
 #include <stdatomic.h>
+#if defined(__x86_64__)
+#include <xmmintrin.h>
+#endif
 #define FLETCH_SPSC_ALIGN64 __attribute__((aligned(64)))
 #define FLETCH_SPSC_ALIGN128 __attribute__((aligned(128)))
-static inline void *fletch_aligned64_calloc(size_t size) {
+static inline void *fletch_aligned128_calloc(size_t size) {
     if (size == 0u) return NULL;
     void *p = NULL;
-    if (posix_memalign(&p, 64u, size) != 0 || p == NULL) return NULL;
+    if (posix_memalign(&p, 128u, size) != 0 || p == NULL) return NULL;
     memset(p, 0, size);
     return p;
 }
-static inline void fletch_aligned64_free(void *ptr) {
+static inline void fletch_aligned128_free(void *ptr) {
     free(ptr);
+}
+static inline void *fletch_aligned64_calloc(size_t size) {
+    return fletch_aligned128_calloc(size);
+}
+static inline void fletch_aligned64_free(void *ptr) {
+    fletch_aligned128_free(ptr);
 }
 typedef _Atomic uint32_t fletch_spsc_idx_t;
 static inline uint32_t fletch_spsc_load_acq(const fletch_spsc_idx_t *p) {
@@ -76,11 +94,45 @@ static inline void fletch_spsc_store_rel(fletch_spsc_idx_t *p, uint32_t v) {
 }
 #endif
 
+// Enables hardware flush-to-zero / denormals-are-zero on audio pull threads to avoid subnormal stalls.
+static inline uint64_t fletch_audio_ftz_enter(void) {
+#if defined(__x86_64__) || defined(_M_X64)
+    unsigned int prev = _mm_getcsr();
+    _mm_setcsr(prev | 0x8040u);
+    return (uint64_t)prev;
+#elif defined(__clang__) && defined(__aarch64__)
+#if __has_builtin(__builtin_arm_rsr64) && __has_builtin(__builtin_arm_wsr64)
+    uint64_t prev = __builtin_arm_rsr64("fpcr");
+    __builtin_arm_wsr64("fpcr", prev | (1ULL << 24u));
+    return prev;
+#else
+    return 0ULL;
+#endif
+#else
+    return 0ULL;
+#endif
+}
+
+static inline void fletch_audio_ftz_leave(uint64_t prev) {
+#if defined(__x86_64__) || defined(_M_X64)
+    _mm_setcsr((unsigned int)prev);
+#elif defined(__clang__) && defined(__aarch64__)
+#if __has_builtin(__builtin_arm_wsr64)
+    __builtin_arm_wsr64("fpcr", prev);
+#else
+    (void)prev;
+#endif
+#else
+    (void)prev;
+#endif
+}
+
 // Matches Blood `@c_fn` signature `(ctx: u64, mut out_pcm: [f32]) -> u32`.
 // Returns the number of stereo frames written (`0` if mixer box is transiently busy).
 typedef uint32_t (*fletch_audio_pull_cb_t)(uint64_t ctx, float *out_pcm, size_t sample_count);
 
-// `head` and `tail` are separated by 128 bytes to prevent false sharing regardless of base heap alignment.
+// `head` (+ producer-local `cached_tail`) and `tail` (+ consumer-local `cached_head`) are separated
+// by 128 bytes to prevent false sharing. Allocate enclosing structs with `fletch_aligned128_calloc`.
 typedef struct FletchSpscRing {
     float *buf;
     uint32_t ring_slots;
@@ -88,7 +140,9 @@ typedef struct FletchSpscRing {
     uint32_t usable_cap;
     uint32_t pad_;
     FLETCH_SPSC_ALIGN128 fletch_spsc_idx_t head;
+    uint32_t cached_tail;
     FLETCH_SPSC_ALIGN128 fletch_spsc_idx_t tail;
+    uint32_t cached_head;
 } FletchSpscRing;
 
 static inline uint32_t fletch_spsc_next_pow2(uint32_t v) {
@@ -109,7 +163,7 @@ static inline int fletch_spsc_init(FletchSpscRing *r, uint32_t usable_cap) {
     if (slots < usable_cap) {
         return 0;
     }
-    float *buf = (float *)fletch_aligned64_calloc((size_t)slots * 2u * sizeof(float));
+    float *buf = (float *)fletch_aligned128_calloc((size_t)slots * 2u * sizeof(float));
     if (buf == NULL) {
         return 0;
     }
@@ -118,6 +172,8 @@ static inline int fletch_spsc_init(FletchSpscRing *r, uint32_t usable_cap) {
     r->mask = slots - 1u;
     r->usable_cap = usable_cap;
     r->pad_ = 0u;
+    r->cached_tail = 0u;
+    r->cached_head = 0u;
     fletch_spsc_store_rel(&r->head, 0u);
     fletch_spsc_store_rel(&r->tail, 0u);
     return 1;
@@ -130,11 +186,53 @@ static inline void fletch_spsc_destroy(FletchSpscRing *r) {
     if (r == NULL) {
         return;
     }
-    fletch_aligned64_free(r->buf);
+    fletch_aligned128_free(r->buf);
     r->buf = NULL;
     r->ring_slots = 0u;
     r->mask = 0u;
     r->usable_cap = 0u;
+    r->cached_tail = 0u;
+    r->cached_head = 0u;
+}
+
+// Returns a zero-copy contiguous writable span in `r->buf` for the producer thread.
+// Must be paired with `fletch_spsc_commit_write(r, got)` where `got <= returned`.
+static inline uint32_t fletch_spsc_write_span(FletchSpscRing *r, uint32_t max_frames, float **out_ptr) {
+    if (out_ptr != NULL) {
+        *out_ptr = NULL;
+    }
+    if (r == NULL || r->buf == NULL || max_frames == 0u || out_ptr == NULL) {
+        return 0u;
+    }
+    uint32_t h = fletch_spsc_load_rlx(&r->head);
+    uint32_t t = r->cached_tail;
+    uint32_t used = h - t;
+    uint32_t space = used < r->usable_cap ? (r->usable_cap - used) : 0u;
+    if (space < max_frames) {
+        t = fletch_spsc_load_acq(&r->tail);
+        r->cached_tail = t;
+        used = h - t;
+        space = used < r->usable_cap ? (r->usable_cap - used) : 0u;
+    }
+    if (space == 0u) {
+        return 0u;
+    }
+    uint32_t off = h & r->mask;
+    uint32_t contig = r->ring_slots - off;
+    uint32_t take = max_frames < space ? max_frames : space;
+    if (take > contig) {
+        take = contig;
+    }
+    *out_ptr = r->buf + (size_t)off * 2u;
+    return take;
+}
+
+static inline void fletch_spsc_commit_write(FletchSpscRing *r, uint32_t frames) {
+    if (r == NULL || r->buf == NULL || frames == 0u) {
+        return;
+    }
+    uint32_t h = fletch_spsc_load_rlx(&r->head);
+    fletch_spsc_store_rel(&r->head, h + frames);
 }
 
 static inline uint32_t fletch_spsc_push(FletchSpscRing *r, const float *pcm, uint32_t frames) {
@@ -142,12 +240,18 @@ static inline uint32_t fletch_spsc_push(FletchSpscRing *r, const float *pcm, uin
         return 0u;
     }
     uint32_t h = fletch_spsc_load_rlx(&r->head);
-    uint32_t t = fletch_spsc_load_acq(&r->tail);
+    uint32_t t = r->cached_tail;
     uint32_t used = h - t;
-    if (used >= r->usable_cap) {
+    uint32_t space = used < r->usable_cap ? (r->usable_cap - used) : 0u;
+    if (space < frames) {
+        t = fletch_spsc_load_acq(&r->tail);
+        r->cached_tail = t;
+        used = h - t;
+        space = used < r->usable_cap ? (r->usable_cap - used) : 0u;
+    }
+    if (space == 0u) {
         return 0u;
     }
-    uint32_t space = r->usable_cap - used;
     uint32_t take = frames < space ? frames : space;
     uint32_t off = h & r->mask;
     uint32_t first = r->ring_slots - off;
@@ -170,8 +274,13 @@ static inline uint32_t fletch_spsc_pop(FletchSpscRing *r, float *out_pcm, uint32
     uint32_t take = 0u;
     if (r->buf != NULL) {
         uint32_t t = fletch_spsc_load_rlx(&r->tail);
-        uint32_t h = fletch_spsc_load_acq(&r->head);
+        uint32_t h = r->cached_head;
         uint32_t avail = h - t;
+        if (avail < frames) {
+            h = fletch_spsc_load_acq(&r->head);
+            r->cached_head = h;
+            avail = h - t;
+        }
         if (avail > r->usable_cap) {
             avail = r->usable_cap;
         }
@@ -218,6 +327,7 @@ static inline void fletch_spsc_clear_consumer(FletchSpscRing *r) {
         return;
     }
     uint32_t h = fletch_spsc_load_acq(&r->head);
+    r->cached_head = h;
     fletch_spsc_store_rel(&r->tail, h);
 }
 

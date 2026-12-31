@@ -1519,16 +1519,16 @@ typedef struct FletchWinCtx {
 
 typedef struct FletchWinAudio {
     FletchSpscRing spsc;
-    volatile LONG hw_pad_frames;
-    uint32_t sample_rate;
-    uint32_t target_fill;
-    int32_t headless;
+    FLETCH_SPSC_ALIGN128 volatile LONG hw_pad_frames;
+    FLETCH_SPSC_ALIGN128 volatile LONG stop_req;
     volatile LONG audio_live;
-    volatile LONG stop_req;
     volatile LONG device_changed;
     volatile LONG had_live;
     volatile LONG pull_started;
     volatile LONG ref_count;
+    uint32_t sample_rate;
+    uint32_t target_fill;
+    int32_t headless;
     uint64_t pull_ctx;
     HANDLE worker;
     HANDLE pull_worker;
@@ -7161,25 +7161,78 @@ static IMMNotificationClientVtbl kFletchWinNotifVtbl = {
     win_notif_prop,
 };
 
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002u
+#endif
+
+typedef HANDLE (WINAPI *PFN_FletchAvSetMmThreadCharacteristicsW)(LPCWSTR, LPDWORD);
+typedef BOOL (WINAPI *PFN_FletchAvRevertMmThreadCharacteristics)(HANDLE);
+typedef HANDLE (WINAPI *PFN_FletchCreateWaitableTimerExW)(LPSECURITY_ATTRIBUTES, LPCWSTR, DWORD, DWORD);
+
+static void win_audio_sleep_hi_res(HANDLE stop_ev, HANDLE timer, LONGLONG rel_100ns) {
+    if (timer != NULL) {
+        LARGE_INTEGER due;
+        due.QuadPart = rel_100ns;
+        if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) {
+            HANDLE waits[2] = { stop_ev, timer };
+            (void)WaitForMultipleObjects(2u, waits, FALSE, 20u);
+            return;
+        }
+    }
+    (void)WaitForSingleObject(stop_ev, 2u);
+}
+
 static DWORD WINAPI fletch_win_audio_pull_worker(LPVOID arg) {
     FletchWinAudio *a = (FletchWinAudio *)arg;
-    float tmp[512];
-    while (InterlockedCompareExchange(&a->stop_req, 0, 0) == 0) {
+    (void)fletch_audio_ftz_enter();
+    HMODULE avrt_mod = LoadLibraryW(L"avrt.dll");
+    PFN_FletchAvSetMmThreadCharacteristicsW fn_av_set = NULL;
+    PFN_FletchAvRevertMmThreadCharacteristics fn_av_rev = NULL;
+    HANDLE avrt_handle = NULL;
+    if (avrt_mod != NULL) {
+        fn_av_set = (PFN_FletchAvSetMmThreadCharacteristicsW)(void *)GetProcAddress(avrt_mod, "AvSetMmThreadCharacteristicsW");
+        fn_av_rev = (PFN_FletchAvRevertMmThreadCharacteristics)(void *)GetProcAddress(avrt_mod, "AvRevertMmThreadCharacteristics");
+        if (fn_av_set != NULL) {
+            DWORD task_idx = 0u;
+            avrt_handle = fn_av_set(L"Pro Audio", &task_idx);
+        }
+    }
+    HMODULE k32_mod = GetModuleHandleW(L"kernel32.dll");
+    HANDLE hi_timer = NULL;
+    if (k32_mod != NULL) {
+        PFN_FletchCreateWaitableTimerExW fn_ct = (PFN_FletchCreateWaitableTimerExW)(void *)GetProcAddress(k32_mod, "CreateWaitableTimerExW");
+        if (fn_ct != NULL) {
+            hi_timer = fn_ct(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        }
+    }
+    while (fletch_spsc_load_acq(&a->stop_req) == 0u) {
         uint32_t q = fletch_spsc_queued(&a->spsc);
         if (q < a->target_fill) {
             uint32_t want = a->target_fill - q;
-            if (want > 256u) want = 256u;
-            uint32_t got = fletch_win_audio_pull_cb(a->pull_ctx, tmp, (size_t)want * 2u);
-            if (got > 0u) {
-                if (got > want) got = want;
-                (void)fletch_spsc_push(&a->spsc, tmp, got);
+            if (want > 1024u) want = 1024u;
+            float *dst = NULL;
+            uint32_t span = fletch_spsc_write_span(&a->spsc, want, &dst);
+            if (span > 0u && dst != NULL) {
+                uint32_t got = fletch_win_audio_pull_cb(a->pull_ctx, dst, (size_t)span * 2u);
+                if (got > 0u) {
+                    if (got > span) got = span;
+                    fletch_spsc_commit_write(&a->spsc, got);
+                    if (got == span && q + got < a->target_fill) {
+                        continue;
+                    }
+                } else {
+                    win_audio_sleep_hi_res(a->stop_ev, hi_timer, -5000LL);
+                }
             } else {
-                WaitForSingleObject(a->stop_ev, 1u);
+                win_audio_sleep_hi_res(a->stop_ev, hi_timer, -20000LL);
             }
         } else {
-            WaitForSingleObject(a->stop_ev, 2u);
+            win_audio_sleep_hi_res(a->stop_ev, hi_timer, -20000LL);
         }
     }
+    if (hi_timer != NULL) CloseHandle(hi_timer);
+    if (avrt_handle != NULL && fn_av_rev != NULL) (void)fn_av_rev(avrt_handle);
+    if (avrt_mod != NULL) FreeLibrary(avrt_mod);
     return 0u;
 }
 
@@ -7303,12 +7356,12 @@ static DWORD WINAPI fletch_win_audio_worker(LPVOID arg) {
     int use_event = 0;
     int started = 0;
 
-    if (InterlockedCompareExchange(&a->stop_req, 0, 0) == 0 &&
+    if (fletch_spsc_load_acq(&a->stop_req) == 0u &&
         SUCCEEDED(CoCreateInstance(&kFletchClsidMMDeviceEnumerator, NULL, CLSCTX_ALL, &kFletchIidIMMDeviceEnumerator, (void **)&en)) && en != NULL) {
-        if (InterlockedCompareExchange(&a->stop_req, 0, 0) == 0) {
+        if (fletch_spsc_load_acq(&a->stop_req) == 0u) {
             started = win_audio_open_client(a, en, buf_ev, &mm_dev, &client, &render, &bf, &use_event);
         }
-        if (started && InterlockedCompareExchange(&a->stop_req, 0, 0) == 0) {
+        if (started && fletch_spsc_load_acq(&a->stop_req) == 0u) {
             InterlockedExchange(&a->had_live, 1);
             InterlockedExchange(&a->audio_live, 1);
             notif = (FletchWinNotifClient *)calloc(1u, sizeof(FletchWinNotifClient));
@@ -7329,7 +7382,7 @@ static DWORD WINAPI fletch_win_audio_worker(LPVOID arg) {
     }
 
     if (started && en != NULL) {
-        while (InterlockedCompareExchange(&a->stop_req, 0, 0) == 0) {
+        while (fletch_spsc_load_acq(&a->stop_req) == 0u) {
             if (InterlockedExchange(&a->device_changed, 0) != 0) {
                 InterlockedExchange(&a->audio_live, 0);
                 InterlockedExchange(&a->hw_pad_frames, 0);
@@ -7338,7 +7391,7 @@ static DWORD WINAPI fletch_win_audio_worker(LPVOID arg) {
                 if (client != NULL) { IAudioClient_Release(client); client = NULL; }
                 if (mm_dev != NULL) { IMMDevice_Release(mm_dev); mm_dev = NULL; }
                 fletch_spsc_clear_consumer(&a->spsc);
-                while (InterlockedCompareExchange(&a->stop_req, 0, 0) == 0) {
+                while (fletch_spsc_load_acq(&a->stop_req) == 0u) {
                     if (win_audio_open_client(a, en, buf_ev, &mm_dev, &client, &render, &bf, &use_event)) {
                         InterlockedExchange(&a->audio_live, 1);
                         break;
@@ -7533,19 +7586,19 @@ uint32_t fletch_win_audio_pull_test(uint64_t handle, float *out_pcm, size_t samp
 uint32_t fletch_win_audio_queued_frames(uint64_t handle) {
     if (!handle) return 0u;
     FletchWinAudio *a = (FletchWinAudio *)(uintptr_t)handle;
-    if (!a->headless && InterlockedCompareExchange(&a->had_live, 0, 0) != 0 &&
-        InterlockedCompareExchange(&a->audio_live, 0, 0) == 0) {
+    if (!a->headless && fletch_spsc_load_acq(&a->had_live) != 0u &&
+        fletch_spsc_load_acq(&a->audio_live) == 0u) {
         return 0u;
     }
     uint64_t q = (uint64_t)fletch_spsc_queued(&a->spsc) +
-        (uint64_t)(uint32_t)InterlockedCompareExchange(&a->hw_pad_frames, 0, 0);
+        (uint64_t)fletch_spsc_load_acq(&a->hw_pad_frames);
     return q > (uint64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)q;
 }
 
 int32_t fletch_win_audio_is_live(uint64_t handle) {
     if (!handle) return 0;
     FletchWinAudio *a = (FletchWinAudio *)(uintptr_t)handle;
-    return InterlockedCompareExchange(&a->audio_live, 0, 0) != 0 ? 1 : 0;
+    return fletch_spsc_load_acq(&a->audio_live) != 0u ? 1 : 0;
 }
 
 static int32_t fletch_win_is_safe_url(const char *url) {
