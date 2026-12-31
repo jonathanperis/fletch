@@ -67,6 +67,7 @@ priv fn qoa_div(v: i64, scalefactor: u64) -> i32 {
     (n + sv - sn).to_i32()
 }
 
+@overflow(wrap)
 @inline
 priv fn qoa_lms_predict(h0: i64, h1: i64, h2: i64, h3: i64, w0: i64, w1: i64, w2: i64, w3: i64) -> i64 {
     let p = w0 * h0 + w1 * h1 + w2 * h2 + w3 * h3
@@ -348,9 +349,99 @@ pub fn QoaStream.seek_frame(mut s: QoaStream, frame_idx: u64) -> bool {
     false
 }
 
+/// Decodes a single validated stereo (`ch == 2`) QOA frame starting at `pos` into interleaved `out_stereo`.
+/// Returns the number of stereo frames decoded (0 if bounds checks reject the frame).
+@overflow(wrap)
+pub fn qoa_decode_frame_stereo(data: [u8], pos: u64, fsamples: u64, mut out_stereo: [f32]) -> u64 {
+    if fsamples == 0u64 || fsamples > QOA_FRAME_LEN { return 0u64 }
+    let num_slices = (fsamples + QOA_SLICE_LEN - 1u64) / QOA_SLICE_LEN
+    let expected = 8u64 + 32u64 + num_slices * 16u64
+    let dlen = data.len()
+    if pos > dlen || dlen - pos < expected { return 0u64 }
+    let out_len = out_stereo.len()
+    if fsamples * 2u64 > out_len { return 0u64 }
+
+    let h0_l: i64 = (((data[pos + 8u64].to_u16() << 8u16) | data[pos + 9u64].to_u16()).to_i16()).to_i64()
+    let h1_l: i64 = (((data[pos + 10u64].to_u16() << 8u16) | data[pos + 11u64].to_u16()).to_i16()).to_i64()
+    let h2_l: i64 = (((data[pos + 12u64].to_u16() << 8u16) | data[pos + 13u64].to_u16()).to_i16()).to_i64()
+    let h3_l: i64 = (((data[pos + 14u64].to_u16() << 8u16) | data[pos + 15u64].to_u16()).to_i16()).to_i64()
+    let w0_l: i64 = (((data[pos + 16u64].to_u16() << 8u16) | data[pos + 17u64].to_u16()).to_i16()).to_i64()
+    let w1_l: i64 = (((data[pos + 18u64].to_u16() << 8u16) | data[pos + 19u64].to_u16()).to_i16()).to_i64()
+    let w2_l: i64 = (((data[pos + 20u64].to_u16() << 8u16) | data[pos + 21u64].to_u16()).to_i16()).to_i64()
+    let w3_l: i64 = (((data[pos + 22u64].to_u16() << 8u16) | data[pos + 23u64].to_u16()).to_i16()).to_i64()
+
+    let h0_r: i64 = (((data[pos + 24u64].to_u16() << 8u16) | data[pos + 25u64].to_u16()).to_i16()).to_i64()
+    let h1_r: i64 = (((data[pos + 26u64].to_u16() << 8u16) | data[pos + 27u64].to_u16()).to_i16()).to_i64()
+    let h2_r: i64 = (((data[pos + 28u64].to_u16() << 8u16) | data[pos + 29u64].to_u16()).to_i16()).to_i64()
+    let h3_r: i64 = (((data[pos + 30u64].to_u16() << 8u16) | data[pos + 31u64].to_u16()).to_i16()).to_i64()
+    let w0_r: i64 = (((data[pos + 32u64].to_u16() << 8u16) | data[pos + 33u64].to_u16()).to_i16()).to_i64()
+    let w1_r: i64 = (((data[pos + 34u64].to_u16() << 8u16) | data[pos + 35u64].to_u16()).to_i16()).to_i64()
+    let w2_r: i64 = (((data[pos + 36u64].to_u16() << 8u16) | data[pos + 37u64].to_u16()).to_i16()).to_i64()
+    let w3_r: i64 = (((data[pos + 38u64].to_u16() << 8u16) | data[pos + 39u64].to_u16()).to_i16()).to_i64()
+
+    let inv_32768 = 1.0f32 / 32768.0f32
+    let p = pos + 40u64
+    let sample_off = 0u64
+    let slice_idx = 0u64
+    while slice_idx < num_slices {
+        let slen = std.num.min(fsamples - sample_off, QOA_SLICE_LEN)
+        let sp = pos + 40u64 + slice_idx * 16u64
+        if sp + 16u64 > dlen { return 0u64 }
+        let slice_l = (data[sp].to_u64() << 56u64) | (data[sp + 1u64].to_u64() << 48u64) |
+            (data[sp + 2u64].to_u64() << 40u64) | (data[sp + 3u64].to_u64() << 32u64) |
+            (data[sp + 4u64].to_u64() << 24u64) | (data[sp + 5u64].to_u64() << 16u64) |
+            (data[sp + 6u64].to_u64() << 8u64) | data[sp + 7u64].to_u64()
+        let slice_r = (data[sp + 8u64].to_u64() << 56u64) | (data[sp + 9u64].to_u64() << 48u64) |
+            (data[sp + 10u64].to_u64() << 40u64) | (data[sp + 11u64].to_u64() << 32u64) |
+            (data[sp + 12u64].to_u64() << 24u64) | (data[sp + 13u64].to_u64() << 16u64) |
+            (data[sp + 14u64].to_u64() << 8u64) | data[sp + 15u64].to_u64()
+        let sf_l = (slice_l >> 60u64) & 15u64
+        let sf_r = (slice_r >> 60u64) & 15u64
+        let tab_l = sf_l * 8u64
+        let tab_r = sf_r * 8u64
+        let shift_bits = 57u64
+        for si in 0..slen {
+            let qr_l = (slice_l >> shift_bits) & 7u64
+            let qr_r = (slice_r >> shift_bits) & 7u64
+            if shift_bits >= 3u64 { shift_bits = shift_bits - 3u64 }
+
+            let pred_l = (w0_l * h0_l + w1_l * h1_l + w2_l * h2_l + w3_l * h3_l) >> 13i64
+            let dq_l = QOA_DEQUANT_TAB[tab_l + qr_l].to_i64()
+            let recon_l = qoa_clamp_i16(pred_l + dq_l).to_i64()
+            let delta_l = dq_l >> 4i64
+            w0_l = qoa_clamp_i64(w0_l + (if h0_l < 0i64 { -delta_l } else { delta_l }), -32768i64, 32767i64)
+            w1_l = qoa_clamp_i64(w1_l + (if h1_l < 0i64 { -delta_l } else { delta_l }), -32768i64, 32767i64)
+            w2_l = qoa_clamp_i64(w2_l + (if h2_l < 0i64 { -delta_l } else { delta_l }), -32768i64, 32767i64)
+            w3_l = qoa_clamp_i64(w3_l + (if h3_l < 0i64 { -delta_l } else { delta_l }), -32768i64, 32767i64)
+            h0_l = h1_l; h1_l = h2_l; h2_l = h3_l; h3_l = recon_l
+
+            let pred_r = (w0_r * h0_r + w1_r * h1_r + w2_r * h2_r + w3_r * h3_r) >> 13i64
+            let dq_r = QOA_DEQUANT_TAB[tab_r + qr_r].to_i64()
+            let recon_r = qoa_clamp_i16(pred_r + dq_r).to_i64()
+            let delta_r = dq_r >> 4i64
+            w0_r = qoa_clamp_i64(w0_r + (if h0_r < 0i64 { -delta_r } else { delta_r }), -32768i64, 32767i64)
+            w1_r = qoa_clamp_i64(w1_r + (if h1_r < 0i64 { -delta_r } else { delta_r }), -32768i64, 32767i64)
+            w2_r = qoa_clamp_i64(w2_r + (if h2_r < 0i64 { -delta_r } else { delta_r }), -32768i64, 32767i64)
+            w3_r = qoa_clamp_i64(w3_r + (if h3_r < 0i64 { -delta_r } else { delta_r }), -32768i64, 32767i64)
+            h0_r = h1_r; h1_r = h2_r; h2_r = h3_r; h3_r = recon_r
+
+            let base = (sample_off + si) * 2u64
+            if base < out_len && base + 1u64 < out_len {
+                out_stereo[base] = recon_l.to_f32() * inv_32768
+                out_stereo[base + 1u64] = recon_r.to_f32() * inv_32768
+            }
+        }
+        p = p + 16u64
+        sample_off = sample_off + slen
+        slice_idx = slice_idx + 1u64
+    }
+    fsamples
+}
+
 /// Decodes the next QOA frame as interleaved stereo `f32` samples into `out_stereo` with zero heap allocation.
 /// `out_stereo` must hold at least `2 * QOA_FRAME_LEN` (`10240`) floats to accept a full QOA frame.
 /// Returns the number of stereo frames decoded (0 at end of stream or on malformed frame).
+@overflow(wrap)
 pub fn QoaStream.decode_next_frame(mut s: QoaStream, mut out_stereo: [f32]) -> u64 {
     let pos = s.byte_pos
     if pos + 8u64 > s.data.len() { return 0u64 }
@@ -362,11 +453,63 @@ pub fn QoaStream.decode_next_frame(mut s: QoaStream, mut out_stereo: [f32]) -> u
     let num_slices = (fsamples + QOA_SLICE_LEN - 1u64) / QOA_SLICE_LEN
     let expected = 8u64 + ch * 16u64 + num_slices * ch * 8u64
     if fsize < expected || fsize > s.data.len() - pos { return 0u64 }
-    if fsamples * 2u64 > out_stereo.len() { return 0u64 }
+    let out_len = out_stereo.len()
+    if fsamples * 2u64 > out_len { return 0u64 }
+
+    if ch == 2u64 {
+        let got = qoa_decode_frame_stereo(s.data, pos, fsamples, mut out_stereo)
+        if got > 0u64 {
+            s.byte_pos = pos + fsize
+            s.pos_frames = s.pos_frames + got
+        }
+        return got
+    }
+
+    let inv_32768 = 1.0f32 / 32768.0f32
+    let p = pos + 8u64
+    if ch == 1u64 {
+        let h0 = (qoa_read_u16_be(s.data, p) ?? 0u16).to_i16().to_i64()
+        let h1 = (qoa_read_u16_be(s.data, p + 2u64) ?? 0u16).to_i16().to_i64()
+        let h2 = (qoa_read_u16_be(s.data, p + 4u64) ?? 0u16).to_i16().to_i64()
+        let h3 = (qoa_read_u16_be(s.data, p + 6u64) ?? 0u16).to_i16().to_i64()
+        let w0 = (qoa_read_u16_be(s.data, p + 8u64) ?? 0u16).to_i16().to_i64()
+        let w1 = (qoa_read_u16_be(s.data, p + 10u64) ?? 0u16).to_i16().to_i64()
+        let w2 = (qoa_read_u16_be(s.data, p + 12u64) ?? 0u16).to_i16().to_i64()
+        let w3 = (qoa_read_u16_be(s.data, p + 14u64) ?? 0u16).to_i16().to_i64()
+        p = p + 16u64
+        let sample_off = 0u64
+        while sample_off < fsamples {
+            let slen = std.num.min(fsamples - sample_off, QOA_SLICE_LEN)
+            let slice = qoa_read_u64_be(s.data, p) ?? 0u64
+            p = p + 8u64
+            let tab = ((slice >> 60u64) & 15u64) * 8u64
+            let shift_bits = 57u64
+            for si in 0..slen {
+                let qr = (slice >> shift_bits) & 7u64
+                if shift_bits >= 3u64 { shift_bits = shift_bits - 3u64 }
+                let pred = qoa_lms_predict(h0, h1, h2, h3, w0, w1, w2, w3)
+                let dq = QOA_DEQUANT_TAB[tab + qr].to_i64()
+                let recon = qoa_clamp_i16(pred + dq).to_i64()
+                let delta = dq >> 4i64
+                w0 = qoa_clamp_i64(w0 + (if h0 < 0i64 { -delta } else { delta }), -32768i64, 32767i64)
+                w1 = qoa_clamp_i64(w1 + (if h1 < 0i64 { -delta } else { delta }), -32768i64, 32767i64)
+                w2 = qoa_clamp_i64(w2 + (if h2 < 0i64 { -delta } else { delta }), -32768i64, 32767i64)
+                w3 = qoa_clamp_i64(w3 + (if h3 < 0i64 { -delta } else { delta }), -32768i64, 32767i64)
+                h0 = h1; h1 = h2; h2 = h3; h3 = recon
+                let out_f = recon.to_f32() * inv_32768
+                let base = (sample_off + si) * 2u64
+                out_stereo[base] = out_f
+                out_stereo[base + 1u64] = out_f
+            }
+            sample_off = sample_off + slen
+        }
+        s.byte_pos = pos + fsize
+        s.pos_frames = s.pos_frames + fsamples
+        return fsamples
+    }
 
     let h: [i64; 32] = [0i64; 32]
     let w: [i64; 32] = [0i64; 32]
-    let p = pos + 8u64
     for c in 0..ch {
         let cb = c * 4u64
         for i in 0..4u64 {
@@ -381,13 +524,11 @@ pub fn QoaStream.decode_next_frame(mut s: QoaStream, mut out_stereo: [f32]) -> u
         }
     }
 
-    let inv_g = if ch > 2u64 { 1.0f32 / (1.0f32 + 0.70710678f32 * ((ch - 2u64).to_f32() * 0.5f32)) } else { 1.0f32 }
-    if ch > 2u64 {
-        for fi in 0..fsamples {
-            let base = fi * 2u64
-            out_stereo[base] = 0.0f32
-            out_stereo[base + 1u64] = 0.0f32
-        }
+    let inv_g = 1.0f32 / (1.0f32 + 0.70710678f32 * ((ch - 2u64).to_f32() * 0.5f32))
+    for fi in 0..fsamples {
+        let base = fi * 2u64
+        out_stereo[base] = 0.0f32
+        out_stereo[base + 1u64] = 0.0f32
     }
     let sample_off = 0u64
     while sample_off < fsamples {
@@ -395,7 +536,7 @@ pub fn QoaStream.decode_next_frame(mut s: QoaStream, mut out_stereo: [f32]) -> u
         for c in 0..ch {
             let slice = qoa_read_u64_be(s.data, p) ?? 0u64
             p = p + 8u64
-            let sf = (slice >> 60u64) & 15u64
+            let tab = ((slice >> 60u64) & 15u64) * 8u64
             let cb = c * 4u64
             let h0 = h[cb]
             let h1 = h[cb + 1u64]
@@ -410,7 +551,7 @@ pub fn QoaStream.decode_next_frame(mut s: QoaStream, mut out_stereo: [f32]) -> u
                 let qr = (slice >> shift_bits) & 7u64
                 if shift_bits >= 3u64 { shift_bits = shift_bits - 3u64 }
                 let pred = qoa_lms_predict(h0, h1, h2, h3, w0, w1, w2, w3)
-                let dq = QOA_DEQUANT_TAB[sf * 8u64 + qr].to_i64()
+                let dq = QOA_DEQUANT_TAB[tab + qr].to_i64()
                 let recon = qoa_clamp_i16(pred + dq).to_i64()
                 let delta = dq >> 4i64
                 w0 = qoa_clamp_i64(w0 + (if h0 < 0i64 { -delta } else { delta }), -32768i64, 32767i64)
@@ -419,38 +560,31 @@ pub fn QoaStream.decode_next_frame(mut s: QoaStream, mut out_stereo: [f32]) -> u
                 w3 = qoa_clamp_i64(w3 + (if h3 < 0i64 { -delta } else { delta }), -32768i64, 32767i64)
                 h0 = h1; h1 = h2; h2 = h3; h3 = recon
 
-                let out_f = recon.to_f32() / 32768.0f32
+                let out_f = recon.to_f32() * inv_32768
                 let base = (sample_off + si) * 2u64
-                if ch == 1u64 {
-                    out_stereo[base] = out_f
-                    out_stereo[base + 1u64] = out_f
-                } else if ch == 2u64 {
-                    if c == 0u64 { out_stereo[base] = out_f } else { out_stereo[base + 1u64] = out_f }
-                } else {
-                    // Downmix >2ch QOA streams into stereo preserving center/surround/LFE energy.
-                    if c == 0u64 {
-                        out_stereo[base] = out_stereo[base] + out_f * inv_g
-                    } else if c == 1u64 {
-                        out_stereo[base + 1u64] = out_stereo[base + 1u64] + out_f * inv_g
-                    } else if ch == 3u64 {
-                        let cw = out_f * (0.70710678f32 * inv_g)
-                        out_stereo[base] = out_stereo[base] + cw
-                        out_stereo[base + 1u64] = out_stereo[base + 1u64] + cw
-                    } else if ch == 5u64 || ch == 6u64 {
-                        if c == 2u64 || (ch >= 6u64 && c == 3u64) {
-                            let w_c = (if c == 2u64 { 0.70710678f32 } else { 0.5f32 }) * inv_g
-                            out_stereo[base] = out_stereo[base] + out_f * w_c
-                            out_stereo[base + 1u64] = out_stereo[base + 1u64] + out_f * w_c
-                        } else if (c & 1u64) == 0u64 {
-                            out_stereo[base] = out_stereo[base] + out_f * (0.70710678f32 * inv_g)
-                        } else {
-                            out_stereo[base + 1u64] = out_stereo[base + 1u64] + out_f * (0.70710678f32 * inv_g)
-                        }
+                // Downmix >2ch QOA streams into stereo preserving center/surround/LFE energy.
+                if c == 0u64 {
+                    out_stereo[base] = out_stereo[base] + out_f * inv_g
+                } else if c == 1u64 {
+                    out_stereo[base + 1u64] = out_stereo[base + 1u64] + out_f * inv_g
+                } else if ch == 3u64 {
+                    let cw = out_f * (0.70710678f32 * inv_g)
+                    out_stereo[base] = out_stereo[base] + cw
+                    out_stereo[base + 1u64] = out_stereo[base + 1u64] + cw
+                } else if ch == 5u64 || ch == 6u64 {
+                    if c == 2u64 || (ch >= 6u64 && c == 3u64) {
+                        let w_c = (if c == 2u64 { 0.70710678f32 } else { 0.5f32 }) * inv_g
+                        out_stereo[base] = out_stereo[base] + out_f * w_c
+                        out_stereo[base + 1u64] = out_stereo[base + 1u64] + out_f * w_c
                     } else if (c & 1u64) == 0u64 {
                         out_stereo[base] = out_stereo[base] + out_f * (0.70710678f32 * inv_g)
                     } else {
                         out_stereo[base + 1u64] = out_stereo[base + 1u64] + out_f * (0.70710678f32 * inv_g)
                     }
+                } else if (c & 1u64) == 0u64 {
+                    out_stereo[base] = out_stereo[base] + out_f * (0.70710678f32 * inv_g)
+                } else {
+                    out_stereo[base + 1u64] = out_stereo[base + 1u64] + out_f * (0.70710678f32 * inv_g)
                 }
             }
             h[cb] = h0; h[cb + 1u64] = h1; h[cb + 2u64] = h2; h[cb + 3u64] = h3
@@ -458,12 +592,10 @@ pub fn QoaStream.decode_next_frame(mut s: QoaStream, mut out_stereo: [f32]) -> u
         }
         sample_off = sample_off + slen
     }
-    if ch > 2u64 {
-        for fi in 0..fsamples {
-            let base = fi * 2u64
-            out_stereo[base] = std.f32.clamp(out_stereo[base], -1.0f32, 1.0f32)
-            out_stereo[base + 1u64] = std.f32.clamp(out_stereo[base + 1u64], -1.0f32, 1.0f32)
-        }
+    for fi in 0..fsamples {
+        let base = fi * 2u64
+        out_stereo[base] = std.f32.clamp(out_stereo[base], -1.0f32, 1.0f32)
+        out_stereo[base + 1u64] = std.f32.clamp(out_stereo[base + 1u64], -1.0f32, 1.0f32)
     }
 
     s.byte_pos = pos + fsize

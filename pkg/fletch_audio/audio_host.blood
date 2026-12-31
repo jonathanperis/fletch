@@ -61,6 +61,47 @@ pub fn HostAudioSources.get(h: view HostAudioSources, id: MusicId) -> Option<(Mu
     .Some((h.slots[idx].kind, h.slots[idx].sample_rate, h.slots[idx].total_frames, h.slots[idx].bytes.clone()))
 }
 
+/// Prepares a compressed music seek directly from the stored source buffer without cloning encoded bytes.
+/// Returns `(found, prepared_seek)`.
+pub fn HostAudioSources.prepare_seek(h: view HostAudioSources, id: MusicId, seconds: f32) -> (bool, Option<PreparedSeek>) {
+    let idx = id.id.to_u64()
+    if id.gen == 0u32 || idx >= h.slots.len() || h.slots[idx].gen != id.gen || h.slots[idx].kind == .None || h.slots[idx].kind == .Wav {
+        return (false, .None)
+    }
+    let e = h.slots[idx]
+    (true, prepare_music_seek(e.kind, e.sample_rate, e.total_frames, e.bytes, seconds))
+}
+
+/// Prepares a compressed music seek to `frame` (falling back to frame `0` when requested) without cloning encoded bytes.
+/// Returns `(found, prepared_seek)`.
+pub fn HostAudioSources.prepare_seek_frame(h: view HostAudioSources, id: MusicId, frame: u64) -> (bool, Option<PreparedSeek>) {
+    let idx = id.id.to_u64()
+    if id.gen == 0u32 || idx >= h.slots.len() || h.slots[idx].gen != id.gen || h.slots[idx].kind == .None || h.slots[idx].kind == .Wav {
+        return (false, .None)
+    }
+    let e = h.slots[idx]
+    if e.sample_rate == 0u32 { return (true, .None) }
+    let p = prepare_music_seek_frame(e.kind, e.sample_rate, e.total_frames, e.bytes, frame)
+    if p is .Some(_) { (true, p) } else { (true, prepare_music_seek_frame(e.kind, e.sample_rate, e.total_frames, e.bytes, 0u64)) }
+}
+
+/// Prepares loop crossfade head and wrap snapshot directly from stored source bytes without cloning.
+/// Returns `(found, prepared_loop_points)`.
+pub fn HostAudioSources.prepare_loop_points(
+    h: view HostAudioSources,
+    id: MusicId,
+    start_sec: f32,
+    end_sec: f32,
+    xfade_sec: f32,
+) -> (bool, Option<PreparedLoopPoints>) {
+    let idx = id.id.to_u64()
+    if id.gen == 0u32 || idx >= h.slots.len() || h.slots[idx].gen != id.gen || h.slots[idx].kind == .None || h.slots[idx].kind == .Wav {
+        return (false, .None)
+    }
+    let e = h.slots[idx]
+    (true, prepare_music_loop_points(e.kind, e.sample_rate, e.total_frames, e.bytes, start_sec, end_sec, xfade_sec))
+}
+
 /// Pre-decoded stream + PCM buffer prepared completely outside the real-time audio lock.
 pub struct PreparedSeek {
     pub kind: MusicKind
@@ -694,34 +735,30 @@ pub fn host_unload_music(raw: u64, key: std.hot.BoxKey<Mixer>, sources: Shared<M
 
 /// Shared host audio backend helper: seek music.
 pub fn host_seek_music(raw: u64, key: std.hot.BoxKey<Mixer>, sources: Shared<Mutex<HostAudioSources>>, id: MusicId, seconds: f32) -> bool {
-    let src_opt = Shared.with_mutex(sources) { src => src.get(id) }
-    match src_opt {
-        .Some((kind, sr, total, bytes)) => {
-            let .Some(prep) = prepare_music_seek(kind, sr, total, bytes, seconds) else { return false }
-            let (lease, m) = acquire_mixer_box(raw, key)
-            let (ok, retired) = m.commit_prepared_seek(id, move prep)
-            std.hot.box_restore(move lease, move m)
-            let _drop_outside = retired
-            ok
-        }
-        .None => with_mixer_box(raw, key) { mut m => m.seek_music(id, seconds) },
+    let (found, prep_opt) = Shared.with_mutex(sources) { src => src.prepare_seek(id, seconds) }
+    if !found {
+        return with_mixer_box(raw, key) { mut m => m.seek_music(id, seconds) }
     }
+    let .Some(prep) = prep_opt else { return false }
+    let (lease, m) = acquire_mixer_box(raw, key)
+    let (ok, retired) = m.commit_prepared_seek(id, move prep)
+    std.hot.box_restore(move lease, move m)
+    let _drop_outside = retired
+    ok
 }
 
 /// Shared host audio backend helper: set music loop points.
 pub fn host_set_music_loop_points(raw: u64, key: std.hot.BoxKey<Mixer>, sources: Shared<Mutex<HostAudioSources>>, id: MusicId, start_sec: f32, end_sec: f32, xfade_sec: f32) -> bool {
-    let src_opt = Shared.with_mutex(sources) { src => src.get(id) }
-    match src_opt {
-        .Some((kind, sr, total, bytes)) => {
-            let .Some(prep) = prepare_music_loop_points(kind, sr, total, bytes, start_sec, end_sec, xfade_sec) else { return false }
-            let (lease, m) = acquire_mixer_box(raw, key)
-            let (ok, retired) = m.commit_prepared_loop_points(id, move prep)
-            std.hot.box_restore(move lease, move m)
-            let _drop_outside = retired
-            ok
-        }
-        .None => with_mixer_box(raw, key) { mut m => m.set_music_loop_points(id, start_sec, end_sec, xfade_sec) },
+    let (found, prep_opt) = Shared.with_mutex(sources) { src => src.prepare_loop_points(id, start_sec, end_sec, xfade_sec) }
+    if !found {
+        return with_mixer_box(raw, key) { mut m => m.set_music_loop_points(id, start_sec, end_sec, xfade_sec) }
     }
+    let .Some(prep) = prep_opt else { return false }
+    let (lease, m) = acquire_mixer_box(raw, key)
+    let (ok, retired) = m.commit_prepared_loop_points(id, move prep)
+    std.hot.box_restore(move lease, move m)
+    let _drop_outside = retired
+    ok
 }
 
 /// Shared host audio backend helper: crossfade music.
@@ -742,17 +779,7 @@ pub fn host_crossfade_music(
     }
     if !valid { return false }
     let prep_opt: Option<PreparedSeek> = if !playing {
-        let src_opt = Shared.with_mutex(sources) { src => src.get(to_id) }
-        match src_opt {
-            .Some((kind, sr, total, bytes)) => {
-                if sr == 0u32 { .None }
-                else {
-                    let p = prepare_music_seek_frame(kind, sr, total, bytes, ls)
-                    if p is .Some(_) { p } else { prepare_music_seek_frame(kind, sr, total, bytes, 0u64) }
-                }
-            }
-            .None => .None,
-        }
+        Shared.with_mutex(sources) { src => src.prepare_seek_frame(to_id, ls).1 }
     } else {
         .None
     }

@@ -1710,6 +1710,55 @@ test "B18P2 audio DSP cache, WAV extensible, slot exhaustion, MP3 scale, QOA/Ogg
     assert m_wf.get_music_time_played(mid_wf) == 0.0f32
 }
 
+test "PR11A mp3_ldexp_q2 accuracy, Ogg binary seek_frame, and HostAudioSources zero-clone prepare" {
+    // 1. Verify IEEE-754 bit-shift mp3_ldexp_q2 matches std.f64.pow across [-200, 400).
+    let y: f32 = 1.375f32
+    let e: i32 = -200
+    while e < 400 {
+        let got = mp3_ldexp_q2(y, e)
+        let ref_d = y.to_f64() * std.f64.pow(2.0, -e.to_f64() * 0.25)
+        let exp = if ref_d.is_finite() { ref_d.to_f32() } else { 0.0f32 }
+        if exp == 0.0f32 {
+            assert std.f32.abs(got) <= 1.0e-37f32
+        } else {
+            let rel = std.f32.abs(got - exp) / std.f32.abs(exp)
+            assert rel < 1.0e-6f32
+        }
+        e += 1
+    }
+    assert mp3_ldexp_q2(0.0f32, 12) == 0.0f32
+
+    // 2. Verify OggStream.seek_frame binary search lands cleanly at start, mid, and near-end.
+    let ogg = decode_hex_fixture(M12_SINE440_OGG_HEX)
+    let st = OggStream.open(ogg)?
+    assert st.total_frames > 1000u64
+    let targets: [u64; 4] = [0u64, st.total_frames / 4u64, st.total_frames / 2u64, st.total_frames - 1u64]
+    let fbuf: Vec<f32> = Vec.filled(OGG_MAX_FRAME_LEN * 2u64, 0.0f32)
+    for t in targets {
+        assert st.seek_frame(t)
+        assert st.pos_frames <= t
+        let got = st.decode_next_frame(mut fbuf)
+        assert got > 0u64 || t == st.total_frames - 1u64
+    }
+
+    // 3. Verify HostAudioSources.prepare_seek / prepare_seek_frame / prepare_loop_points work without cloning.
+    let clip = SoundClip.sine(48000u32, 440.0f32, 0.25f32, 0.5f32)
+    let qoa_bytes = qoa_encode_stereo_f32(48000u32, clip.samples)
+    let m = Mixer.new(48000u32)
+    let src = HostAudioSources.new()
+    let mid = m.load_music_qoa(qoa_bytes)?
+    src.record(mid, .Qoa, qoa_bytes)
+    let (found_sk, sk_opt) = src.prepare_seek(mid, 0.1f32)
+    assert found_sk && sk_opt is .Some(_)
+    let (found_sf, sf_opt) = src.prepare_seek_frame(mid, 2400u64)
+    assert found_sf && sf_opt is .Some(_)
+    let (found_lp, lp_opt) = src.prepare_loop_points(mid, 0.02f32, 0.18f32, 0.01f32)
+    assert found_lp && lp_opt is .Some(_)
+    src.remove(mid)
+    let (found_rm, rm_opt) = src.prepare_seek(mid, 0.0f32)
+    assert !found_rm && rm_opt is .None
+}
+
 
 
 
