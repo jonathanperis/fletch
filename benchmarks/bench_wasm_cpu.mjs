@@ -11,7 +11,7 @@ let warmup = 10;
 for (let i = 0; i < args.length; i++) {
   if (args[i] === "--frames" && args[i + 1]) {
     const v = Number.parseInt(args[++i], 10);
-    frames = Number.isInteger(v) && v >= 0 ? v : 50;
+    frames = Number.isInteger(v) && v >= 1 ? v : 50;
   }
   else if (args[i] === "--warmup" && args[i + 1]) {
     const v = Number.parseInt(args[++i], 10);
@@ -43,6 +43,10 @@ function instantiateZeroImport(filePath) {
 }
 
 function summarize(name, bytes, cold0Ms, samplesMs, warmTexBytes) {
+  if (samplesMs.length === 0) {
+    console.log(`${name.padEnd(22)} raw=${String(bytes).padStart(9)} B  cold0=${cold0Ms.toFixed(2).padStart(6)}ms  samples=0  warmTexBytes=${warmTexBytes}`);
+    return;
+  }
   const sorted = samplesMs.slice().sort((a, b) => a - b);
   const med = sorted[Math.floor((sorted.length - 1) * 0.5)];
   const p95 = sorted[Math.floor((sorted.length - 1) * 0.95)];

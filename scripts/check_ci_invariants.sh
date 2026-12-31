@@ -76,6 +76,80 @@ echo "ok: all ${#pure_pkgs[@]} pure packages enforce caps: [], test_caps: [], ze
 
 python3 - "${pure_pkgs[@]}" <<'PY'
 import glob, re, sys
+
+def iter_pub_headers(text):
+    # Strip // line comments and string literals cheaply while tracking brace depth.
+    i, n = 0, len(text)
+    pat = re.compile(r'(?m)^pub\s+(?:fn|service|layer)\b')
+    for m in pat.finditer(text):
+        start = m.start()
+        j = m.end()
+        paren = 0
+        bracket = 0
+        in_needs = False
+        needs_depth = 0
+        header_end = n
+        while j < n:
+            ch = text[j]
+            if ch == '/' and j + 1 < n and text[j + 1] == '/':
+                nl = text.find('\n', j + 2)
+                j = n if nl == -1 else nl + 1
+                continue
+            if ch == '"':
+                j += 1
+                while j < n:
+                    if text[j] == '\\':
+                        j += 2
+                        continue
+                    if text[j] == '"':
+                        j += 1
+                        break
+                    j += 1
+                continue
+            if ch == '(':
+                paren += 1
+            elif ch == ')' and paren > 0:
+                paren -= 1
+            elif ch == '[':
+                bracket += 1
+            elif ch == ']' and bracket > 0:
+                bracket -= 1
+            elif paren == 0 and bracket == 0:
+                if in_needs:
+                    if ch == '{':
+                        needs_depth += 1
+                    elif ch == '}':
+                        needs_depth -= 1
+                        if needs_depth == 0:
+                            in_needs = False
+                else:
+                    if ch == ';' or ch == '{':
+                        header_end = j
+                        break
+                    if text.startswith('needs', j) and (j == 0 or not (text[j - 1].isalnum() or text[j - 1] == '_')) and (j + 5 >= n or not (text[j + 5].isalnum() or text[j + 5] == '_')):
+                        k = j + 5
+                        while k < n and text[k].isspace():
+                            k += 1
+                        if k < n and text[k] == '{':
+                            in_needs = True
+                            needs_depth = 1
+                            j = k + 1
+                            continue
+            j += 1
+        yield start, text[start:header_end]
+
+def find_std_leaks(text):
+    out = []
+    for start, sig in iter_pub_headers(text):
+        if re.search(r'\bneeds\s*\{[^}]*\bstd\.', sig):
+            line = text.count("\n", 0, start) + 1
+            out.append(f"{line}: {sig.splitlines()[0]}")
+    return out
+
+# Self-test multi-line signature leak detection so regex regressions fail immediately.
+assert len(find_std_leaks("pub fn f(\n  x: i32\n) -> i32 needs { std.Io } {}")) == 1
+assert len(find_std_leaks("pub fn ok(\n  x: i32\n) -> i32 needs { Draw } { std.num.min(x, 1) }")) == 0
+
 leaks = []
 for pkg in sys.argv[1:]:
     for path in sorted(glob.glob(f"pkg/{pkg}/*.blood")):
@@ -83,11 +157,8 @@ for pkg in sys.argv[1:]:
             continue
         with open(path, "r", encoding="utf-8") as fh:
             text = fh.read()
-        for m in re.finditer(r'(?m)^pub\s+(?:fn|service|layer)\b[^{;\n]*(?:\n[ \t]+[^({\n]*)*', text):
-            sig = m.group(0)
-            if re.search(r'\bneeds\b[\s\S]*\bstd\.', sig):
-                line = text.count("\n", 0, m.start()) + 1
-                leaks.append(f"{path}:{line}: {sig.splitlines()[0]}")
+        for hit in find_std_leaks(text):
+            leaks.append(f"{path}:{hit}")
 if leaks:
     for item in leaks:
         print(f"::error::Pure package leaks std.* effect in pub signature: {item}", file=sys.stderr)

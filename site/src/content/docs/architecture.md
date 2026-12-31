@@ -107,7 +107,7 @@ Platform packages stay thin by sharing three canonical native/host cores instead
 | **Windows Direct3D** | `pkg/fletch_win/win/fletch_win.c` | `fletch_win` (Tier 1) | Direct3D 11 / HLSL, WASAPI, XInput, SPSC ring |
 | **Web (Wasm32)** | `pkg/fletch_web/web/{bridge,host,wgsl,webgl2}.mjs` | `fletch_web` (Tier 1) | WebGPU (`wgsl.mjs`), WebGL2 (`webgl2.mjs`), Canvas2D, `AudioWorklet` |
 
-All native OS targets share `c_shared/fletch_spsc_audio.h` (verified `9/9` synced by `scripts/sync_shims.sh --check`). Core pure packages remain strictly separate from the optional frozen physics stack and the deduplicated C/Obj-C (including headers) and JS runtime backends; exact per-package counts are generated live by `site/scripts/gen-api-docs.mjs` and documented in `docs/ARCHITECTURE.md`.
+All native OS targets share `c_shared/fletch_spsc_audio.h` (verified `9/9` synced by `scripts/sync_shims.sh --check`). Core pure packages remain strictly separate from the optional frozen physics stack and the deduplicated C/Obj-C (including headers) and JS runtime backends; `site/scripts/gen-api-docs.mjs` tracks Blood `.blood` LOC and JS web-host byte budgets, while exact deduplicated native/JS runtime totals live in `docs/ARCHITECTURE.md`.
 
 ## Universal GPU ABI
 

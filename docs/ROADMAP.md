@@ -26,7 +26,7 @@ To keep Fletch small, maintainable, and fast across platforms, the following are
 - Hand-rolling a `@compute` WGSL-to-MSL/GLSL/HLSL/WebGPU/CPU transpiler.
 - Speculative SSBO, indirect draw, 4-target MRT, HDR swapchain, multi-window, or `AssetWatch` infrastructure unless a real shipping game requires it.
 - Adding new physics shapes, joints, or soft-body features before optimizing and simplifying the existing split-world stack.
-- Vendor-specific or external C runtime dependencies inside the 10 pure packages.
+- Vendor-specific or external C runtime dependencies inside the 10 pure packages (and zero-FFI `fletch_web`).
 
 ## Structural Decisions & Constraints
 
