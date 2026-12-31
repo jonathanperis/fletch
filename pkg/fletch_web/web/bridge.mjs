@@ -2110,7 +2110,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
           rtColorCleared = rtDepthCleared = true;
         }
         if (rt.depthTexSlot !== 0) depthMap.set(rt.depthTexSlot, { view: entry.depthView, viewId: entry.depthViewId });
-        if (hasOv2d && !ovDone) { run2dPass(srcCached.colorTex, entry.colorView, rtColorFmt, rtColorCleared ? "load" : "clear", rtColorCleared ? null : rtClr, rtPipes, rt.passSlot, rt.width, rt.height, rt.preserveDepth, rt.physSlot, true); rtColorCleared = true; }
+        if (hasOv2d && !ovDone) { run2dPass(srcCached.colorTex, entry.colorView, rtColorFmt, rtColorCleared ? "load" : "clear", rtColorCleared ? null : rtClr, rtPipes, rt.passSlot, rt.width, rt.height, true, rt.physSlot, rt.preserveDepth); rtColorCleared = true; }
         if (!rtColorCleared && rt.texSlot !== 0) beginPass(enc, entry.colorView, "clear", rtClr, null, "load", rt.width, rt.height).end();
         if (rt.texSlot !== 0) texMap.set(rt.texSlot, entry.ent);
       }
@@ -2329,7 +2329,7 @@ export async function createM15WebRenderer({
   let active = null;
   activeCanvas.width = curW;
   activeCanvas.height = curH;
-  let glMod = null, initDone = false, earlyLost = null;
+  let glMod = null, initDone = false, earlyLost = null, glFallbackTried = false;
   const safeCall = (fn, arg) => { if (typeof fn === "function") try { fn(arg); } catch {} };
   const tryCreateGl = (c) => { try { return glMod.createM15WebGl2Backend(c, curW, curH, glOpts, GL2_SHARED); } catch { return null; } };
   const handleContextRestored = (ev) => {
@@ -2351,6 +2351,7 @@ export async function createM15WebRenderer({
     if (!initDone) { earlyLost = info || { reason: "lost", message: "" }; return; }
     if (!disposed && preferredBackend === "auto" && fallbackOnLost && active?.name === "webgpu") {
       const prevCanvas = activeCanvas;
+      glFallbackTried = true;
       try { active.dispose(); } catch {}
       try { glMod = await loadWebGl2(); } catch { glMod = null; }
       if (!disposed && glMod) {
@@ -2383,7 +2384,9 @@ export async function createM15WebRenderer({
       earlyLost = null;
       await handleGpuLost(info);
       if (active?.name === "webgpu" && active.isLost?.()) {
-        try { active.dispose(); } catch {}
+        if (!glFallbackTried) {
+          try { active.dispose(); } catch {}
+        }
         active = null;
         if (preferredBackend === "webgpu") throw new Error("WebGPU device lost during init");
       }
@@ -2391,7 +2394,7 @@ export async function createM15WebRenderer({
     if (!active && preferredBackend === "webgpu") throw new Error("WebGPU requested but unavailable for M15");
   }
   initDone = true;
-  if (!active && (preferredBackend === "auto" || preferredBackend === "webgl2")) {
+  if (!active && !glFallbackTried && (preferredBackend === "auto" || preferredBackend === "webgl2")) {
     glMod = await loadWebGl2();
     active = glMod.createM15WebGl2Backend(activeCanvas, curW, curH, glOpts, GL2_SHARED);
     if (!active && preferredBackend === "webgl2") throw new Error("WebGL2 requested but unavailable for M15");

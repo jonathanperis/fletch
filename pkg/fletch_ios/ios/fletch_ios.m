@@ -909,8 +909,8 @@ uint64_t fletch_ios_window_create(const char *title, uint32_t w, uint32_t h) {
         layer.device = ctx->device;
         layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
         // Kept readable upfront for synchronous readback and screen-grab parity;
-    // mtl_ensure_layer_readable guards external host-created layers.
-    layer.framebufferOnly = NO;
+        // mtl_ensure_layer_readable guards external host-created layers.
+        layer.framebufferOnly = NO;
         layer.contentsScale = scale;
         layer.drawableSize = CGSizeMake(floor((CGFloat)w * scale + 0.5), floor((CGFloat)h * scale + 0.5));
         ctx->offscreen = NO;

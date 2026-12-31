@@ -2828,6 +2828,7 @@ uint64_t fletch_linux_audio_create(uint32_t sample_rate, int32_t headless_null) 
     atomic_init(&ac->pull_started, 0);
     atomic_init(&ac->stop_req, 0);
     atomic_init(&ac->audio_live, 0);
+    atomic_init(&ac->had_live, 0);
     atomic_init(&ac->pa_latency_frames, 0u);
     ac->sample_rate = sr;
     ac->headless = headless_null;
@@ -2842,10 +2843,11 @@ uint64_t fletch_linux_audio_create(uint32_t sample_rate, int32_t headless_null) 
     if (!headless_null) {
 #if FLETCH_HAVE_PULSE || FLETCH_HAVE_ALSA
         if (linux_audio_open_backend(ac)) {
+            atomic_store_explicit(&ac->had_live, 1, memory_order_release);
             if (pthread_create(&ac->worker, NULL, linux_audio_worker, ac) == 0) {
                 ac->worker_started = 1;
-                atomic_store_explicit(&ac->had_live, 1, memory_order_release);
             } else {
+                atomic_store_explicit(&ac->had_live, 0, memory_order_release);
                 linux_audio_close_backend(ac);
                 atomic_store_explicit(&ac->audio_live, 0, memory_order_release);
             }

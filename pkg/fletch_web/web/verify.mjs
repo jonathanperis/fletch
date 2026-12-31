@@ -1692,6 +1692,24 @@ if (lanternPath) {
         const m15MainPasses = stats.passes.filter((p) => p.colorAttachments?.some((a) => a.view._tex === mainTex));
         assert.equal(m15MainPasses.length, 1, `fletch_web main canvas must use 1 render pass, got ${m15MainPasses.length}`);
 
+        // Offscreen RT overlay-only 2D draw with stencilMode=1 must enter overlayMode=true and clear stencil.
+        const ovRes = await runMockWebGpu(e, null, (ex, sc, r) => {
+          const hdr = new Uint32Array(ex.memory.buffer, sc.hdr.p, 16);
+          hdr.fill(0); hdr[4] = 4; hdr[5] = 6; hdr[9] = 0xff000000; hdr[10] = 800; hdr[11] = 600;
+          const ehdr = new Uint32Array(ex.memory.buffer, sc.ehdr.p, 16);
+          ehdr.fill(0); ehdr[3] = 1; ehdr[4] = 1;
+          new Uint32Array(ex.memory.buffer, sc.i2.p, 6).set([0, 1, 2, 0, 2, 3]);
+          new Uint32Array(ex.memory.buffer, sc.rtd.p, 8).set([1, 1, 64, 64, 0xff000000, 1, 1, 0]);
+          new Uint32Array(ex.memory.buffer, sc.d2x.p, 8).set([0, 6, (1 << 16), 1 | (1 << 8), 0, 0, 64, 64]);
+          assert.ok(r.renderPrepared(ex, sc));
+        });
+        assert.ok(ovRes, "offscreen RT overlay stencil mock run must complete");
+        const offOvPasses = stats.passes.filter((p) => p.colorAttachments?.some((a) => a.view._tex !== mainTex));
+        assert.ok(
+          offOvPasses.some((p) => p.depthStencilAttachment?.stencilLoadOp === "clear"),
+          `offscreen RT overlay 2D stencil draw must set stencilLoadOp="clear", got ${JSON.stringify(offOvPasses.map((p) => p.depthStencilAttachment?.stencilLoadOp ?? null))}`,
+        );
+
         const bigLim = { maxV3: 65536, maxI3: 196608, maxD3: 512, maxU3: 512, maxV2: 8192, maxI2: 24576, maxD2: 128, maxTd: 64, maxTp: 4194304, maxSd3: 256, maxD3x: 512, maxInst: 512, maxD2x: 128, maxRtd: 16, maxPfx: 24 };
         // 2. terra_bot_web.wasm (Ext3D/PBR scene with offscreen RTs, single main pass, single ubExt3d write).
         if (terraPath) {

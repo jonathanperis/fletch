@@ -798,6 +798,10 @@ int32_t fletch_android_bind_window(uint64_t handle, ANativeWindow *nw) {
                 bind_ok = 0;
             } else if (sup_r == VK_SUCCESS && sup == VK_TRUE) {
                 if (vk_create_swapchain(win) < 0) {
+                    vk_drain_gpu(win);
+                    vkDestroySurfaceKHR(win->vk_instance, win->vk_surface, NULL);
+                    win->vk_surface = VK_NULL_HANDLE;
+                    win->vk_sc_dirty = 1;
                     bind_ok = 0;
                 }
             } else {
