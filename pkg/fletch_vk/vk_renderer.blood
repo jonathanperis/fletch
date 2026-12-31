@@ -26,7 +26,18 @@ pub struct VkContext {
     pub skybox: fletch_3d.Skybox3D
     pub has_ibl: bool = false
     pub sky_dome_mesh: fletch_core.GpuMeshId = fletch_core.GpuMeshId.NONE
-    pub v3_scratch: Vec<VkVertex3D>
+    pub ext_3d_dirty: bool = true
+    pub live_pbr_maps: fletch_3d.PbrMaterialMaps = fletch_3d.PbrMaterialMaps.default()
+    pub has_staged_2d: bool = false
+    pub c3d_pushed_active: bool = false
+    pub c3d_slots_dirty: bool = true
+    pub c3d_last_id: fletch_core.Shader3DId = fletch_core.Shader3DId.NONE
+    pub u3d_dirty: bool = true
+    pub cached_u3d: Option<VkUniforms3D> = .None
+    pub shader_frame_scratch: Vec<u8>
+    pub shader_params_scratch: Vec<u8>
+    pub shader3d_params_scratch: Vec<u8>
+    pub skin_scratch: [f32; 1024] = [0.0f32; 1024]
     pub cmd_scratch: Vec<VkDrawCmd>
     pub event_scratch: Vec<VkEvent>
     pub gamepad_scratch: Vec<VkGamepad>
@@ -42,7 +53,6 @@ pub struct VkContext {
 }
 
 priv fn build_vk_context(handle: u64, offscreen: bool, width: u32, height: u32) -> VkContext needs { VkSys } {
-    let v3_scratch: Vec<VkVertex3D> = Vec.with_capacity(4096u64)
     let cmd_scratch: Vec<VkDrawCmd> = Vec.with_capacity(256u64)
     let event_scratch: Vec<VkEvent> = Vec.filled(64u64, VkEvent { kind: 0u32, code: 0u32, a: 0.0f32, b: 0.0f32 })
     let gamepad_scratch: Vec<VkGamepad> = Vec.with_capacity(fletch_core.MAX_GAMEPADS)
@@ -73,7 +83,9 @@ priv fn build_vk_context(handle: u64, offscreen: bool, width: u32, height: u32) 
         shadow_failed: false,
         skybox: fletch_3d.Skybox3D.default(),
         has_ibl: false,
-        v3_scratch,
+        shader_frame_scratch: Vec.with_capacity_u8(32u64),
+        shader_params_scratch: Vec.with_capacity_u8(256u64),
+        shader3d_params_scratch: Vec.with_capacity_u8(1024u64),
         cmd_scratch,
         event_scratch,
         gamepad_scratch,
@@ -266,19 +278,57 @@ priv fn pack_vk_scene3d(s: view fletch_3d.Shader3DSceneUniforms) -> VkShader3DSc
 }
 
 /// Flushes dirty extended 3D uniforms (fog, CSM, extra lights, PBR ext, sheen) to the backend.
-pub fn VkContext.sync_ext_3d(ctx: view VkContext) needs { VkSys } {
-    if !vk_is_live(ctx) { return }
+pub fn VkContext.sync_ext_3d(mut ctx: VkContext) needs { VkSys } {
+    if !ctx.vk_active || ctx.handle == 0u64 || !ctx.ext_3d_dirty { return }
     VkSys.set_ext_3d(ctx.handle, pack_vk_ext(ctx.batch3d.material_ext, ctx.batch3d.fog, ctx.csm_cfg, ctx.batch3d.extra_lights))
+    ctx.ext_3d_dirty = false
+}
+
+priv fn VkContext.resolve_live_pbr_maps(mut ctx: VkContext) -> fletch_3d.PbrMaterialMaps needs { VkSys } {
+    if ctx.pbr_maps_dirty {
+        ctx.live_pbr_maps = live_vk_pbr_maps(ctx.handle, ctx.vk_active && ctx.handle != 0u64, ctx.batch3d.pbr_maps)
+        ctx.pbr_maps_dirty = false
+    }
+    ctx.live_pbr_maps
+}
+
+priv fn VkContext.resolve_uniforms_3d(mut ctx: VkContext, cam: fletch_3d.Camera3D, aw: u32, ah: u32) -> VkUniforms3D needs { VkSys } {
+    if ctx.u3d_dirty {
+        let aspect = if ah > 0u32 { aw.to_f32() / ah.to_f32() } else { 1.0f32 }
+        let vp = cam.view_projection(aspect)
+        let live_maps = ctx.resolve_live_pbr_maps()
+        let u = pack_vk_uniforms_3d(vp, cam.position, ctx.batch3d.light_rig, ctx.batch3d.material, live_maps)
+        ctx.cached_u3d = .Some(u)
+        ctx.u3d_dirty = false
+        return u
+    }
+    match ctx.cached_u3d {
+        .Some(u) => u,
+        .None => {
+            let aspect = if ah > 0u32 { aw.to_f32() / ah.to_f32() } else { 1.0f32 }
+            let vp = cam.view_projection(aspect)
+            let live_maps = ctx.resolve_live_pbr_maps()
+            let u = pack_vk_uniforms_3d(vp, cam.position, ctx.batch3d.light_rig, ctx.batch3d.material, live_maps)
+            ctx.cached_u3d = .Some(u)
+            u
+        }
+    }
 }
 
 priv fn VkContext.push_active_custom_shader_3d(mut ctx: VkContext, cam: fletch_3d.Camera3D, model: math.Mat4, w: u32, h: u32) needs { VkSys } {
-    if !vk_is_live(ctx) { return }
+    if !ctx.vk_active || ctx.handle == 0u64 { return }
     if ctx.active_shader_3d.is_none() {
-        VkSys.clear_custom_shader_3d(ctx.handle)
+        if ctx.c3d_pushed_active {
+            VkSys.clear_custom_shader_3d(ctx.handle)
+            ctx.c3d_pushed_active = false
+        }
         return
     }
     let .Some((bslot, bgen)) = ctx.shaders_3d.backend_handle(ctx.active_shader_3d) else {
-        VkSys.clear_custom_shader_3d(ctx.handle)
+        if ctx.c3d_pushed_active {
+            VkSys.clear_custom_shader_3d(ctx.handle)
+            ctx.c3d_pushed_active = false
+        }
         return
     }
     let aspect = if h > 0u32 { w.to_f32() / h.to_f32() } else { 1.0f32 }
@@ -290,29 +340,37 @@ priv fn VkContext.push_active_custom_shader_3d(mut ctx: VkContext, cam: fletch_3
     }
     let cpos = if ctx.shadow_active { math.Vec3.ZERO } else { cam.position }
     let sc = fletch_3d.Shader3DSceneUniforms.pack(vp, model, cpos, ctx.active_shader_3d_time, ctx.batch3d.light_rig, ctx.shadow_cfg, ctx.batch3d.fog, false)
-    for si in 0..8u32 {
-        let tex = ctx.shaders_3d.aux_texture_slot(ctx.active_shader_3d, si)
-        VkSys.set_custom_shader_3d_slot(ctx.handle, si, tex.id, tex.gen)
+    if ctx.c3d_slots_dirty || ctx.c3d_last_id != ctx.active_shader_3d {
+        for si in 0..8u32 {
+            let tex = ctx.shaders_3d.aux_texture_slot(ctx.active_shader_3d, si)
+            VkSys.set_custom_shader_3d_slot(ctx.handle, si, tex.id, tex.gen)
+        }
+        let dtex = ctx.shaders_3d.scene_depth_texture(ctx.active_shader_3d)
+        VkSys.set_custom_shader_3d_slot(ctx.handle, 8u32, dtex.id, dtex.gen)
+        ctx.c3d_slots_dirty = false
+        ctx.c3d_last_id = ctx.active_shader_3d
     }
-    let dtex = ctx.shaders_3d.scene_depth_texture(ctx.active_shader_3d)
-    VkSys.set_custom_shader_3d_slot(ctx.handle, 8u32, dtex.id, dtex.gen)
     let aux = ctx.shaders_3d.aux_texture(ctx.active_shader_3d)
-    let params = ctx.shaders_3d.pack_params_1024(ctx.active_shader_3d)
-    if VkSys.set_custom_shader_3d(ctx.handle, bslot, bgen, aux.id, aux.gen, pack_vk_scene3d(sc), params) == 0 {
+    let _ = ctx.shaders_3d.pack_params_1024_into(ctx.active_shader_3d, mut ctx.shader3d_params_scratch)
+    if VkSys.set_custom_shader_3d(ctx.handle, bslot, bgen, aux.id, aux.gen, pack_vk_scene3d(sc), ctx.shader3d_params_scratch) == 0 {
         ctx.frame_failed = true
     }
+    ctx.c3d_pushed_active = true
 }
 
 /// Flushes pending draws and begins shadow-map rendering for the specified CSM cascade.
 pub fn VkContext.begin_shadow_cascade_3d(mut ctx: VkContext, cascade: u32, config: fletch_3d.CsmShadowConfig) needs { VkSys } {
+    ctx.u3d_dirty = true
     if ctx.frame_failed {
         ctx.shadow_active = false; ctx.shadow_failed = true; ctx.csm_cfg.enabled = false; ctx.shadow_cfg.enabled = false
+        ctx.ext_3d_dirty = true
         if ctx.vk_active { ctx.sync_ext_3d() }
         return
     }
     ctx.flush()
     if ctx.frame_failed {
         ctx.shadow_active = false; ctx.shadow_failed = true; ctx.csm_cfg.enabled = false; ctx.shadow_cfg.enabled = false
+        ctx.ext_3d_dirty = true
         if ctx.vk_active { ctx.sync_ext_3d() }
         return
     }
@@ -336,9 +394,11 @@ pub fn VkContext.begin_shadow_cascade_3d(mut ctx: VkContext, cascade: u32, confi
         if VkSys.begin_shadow_cascade_3d(ctx.handle, if cascade == 0u32 { 0u32 } else { 1u32 }, sz, env) == 0 {
             ctx.shadow_active = false; ctx.shadow_failed = true; ctx.csm_cfg.enabled = false; ctx.shadow_cfg.enabled = false
             VkSys.shadow_clear(ctx.handle)
+            ctx.ext_3d_dirty = true
             ctx.sync_ext_3d()
             return
         }
+        ctx.ext_3d_dirty = true
         ctx.sync_ext_3d()
     }
 }
@@ -365,6 +425,8 @@ pub fn VkContext.load_shader_3d_wgsl(mut ctx: VkContext, id: str, source: str) -
 pub fn VkContext.unload_shader_3d(mut ctx: VkContext, id: fletch_core.Shader3DId) -> bool needs { VkSys } {
     if ctx.active_shader_3d == id {
         ctx.active_shader_3d = fletch_core.Shader3DId.NONE
+        ctx.c3d_pushed_active = false
+        ctx.c3d_slots_dirty = true
         if ctx.vk_active && ctx.handle != 0u64 { VkSys.clear_custom_shader_3d(ctx.handle) }
     }
     if ctx.vk_active && ctx.handle != 0u64 {
@@ -381,9 +443,11 @@ pub fn VkContext.begin_shader_mode_3d(mut ctx: VkContext, id: fletch_core.Shader
     if ctx.shaders_3d.is_valid(id) {
         ctx.active_shader_3d = id
         ctx.active_shader_3d_time = time
+        if ctx.c3d_last_id != id { ctx.c3d_slots_dirty = true }
     } else {
         ctx.active_shader_3d = fletch_core.Shader3DId.NONE
-        if ctx.vk_active && ctx.handle != 0u64 { VkSys.clear_custom_shader_3d(ctx.handle) }
+        if ctx.c3d_pushed_active && ctx.vk_active && ctx.handle != 0u64 { VkSys.clear_custom_shader_3d(ctx.handle) }
+        ctx.c3d_pushed_active = false
     }
 }
 
@@ -391,16 +455,19 @@ pub fn VkContext.begin_shader_mode_3d(mut ctx: VkContext, id: fletch_core.Shader
 pub fn VkContext.end_shader_mode_3d(mut ctx: VkContext) needs { VkSys } {
     ctx.flush_3d()
     ctx.active_shader_3d = fletch_core.Shader3DId.NONE
-    if ctx.vk_active && ctx.handle != 0u64 { VkSys.clear_custom_shader_3d(ctx.handle) }
+    if ctx.c3d_pushed_active && ctx.vk_active && ctx.handle != 0u64 { VkSys.clear_custom_shader_3d(ctx.handle) }
+    ctx.c3d_pushed_active = false
 }
 
 /// Flushes pending draws and begins rendering the directional shadow map pass.
 pub fn VkContext.begin_shadow_pass_3d(mut ctx: VkContext, config: fletch_3d.ShadowConfig) needs { VkSys } {
+    ctx.u3d_dirty = true
     if ctx.frame_failed {
         ctx.shadow_active = false
         ctx.shadow_failed = true
         ctx.shadow_cfg.enabled = false
         ctx.csm_cfg.enabled = false
+        ctx.ext_3d_dirty = true
         if ctx.vk_active { ctx.sync_ext_3d() }
         return
     }
@@ -410,6 +477,7 @@ pub fn VkContext.begin_shadow_pass_3d(mut ctx: VkContext, config: fletch_3d.Shad
         ctx.shadow_failed = true
         ctx.shadow_cfg.enabled = false
         ctx.csm_cfg.enabled = false
+        ctx.ext_3d_dirty = true
         if ctx.vk_active { ctx.sync_ext_3d() }
         return
     }
@@ -435,6 +503,7 @@ pub fn VkContext.begin_shadow_pass_3d(mut ctx: VkContext, config: fletch_3d.Shad
         let env = pack_vk_env(ctx.shadow_cfg, ctx.skybox, ctx.has_ibl, ctx.batch3d.pbr_maps.sanitized_occlusion())
         ctx.csm_cfg.enabled = false
         ctx.csm_cfg.pcss_radius = 0.0f32
+        ctx.ext_3d_dirty = true
         ctx.sync_ext_3d()
         if VkSys.shadow_begin(ctx.handle, sz, env) == 0 {
             ctx.shadow_active = false
@@ -442,6 +511,7 @@ pub fn VkContext.begin_shadow_pass_3d(mut ctx: VkContext, config: fletch_3d.Shad
             ctx.shadow_cfg.enabled = false
             ctx.csm_cfg.enabled = false
             VkSys.shadow_clear(ctx.handle)
+            ctx.ext_3d_dirty = true
             ctx.sync_ext_3d()
         }
     }
@@ -449,6 +519,7 @@ pub fn VkContext.begin_shadow_pass_3d(mut ctx: VkContext, config: fletch_3d.Shad
 
 /// Flushes shadow-pass geometry and exits the active shadow render pass.
 pub fn VkContext.end_shadow_pass_3d(mut ctx: VkContext) needs { VkSys } {
+    ctx.u3d_dirty = true
     if ctx.shadow_failed {
         ctx.batch3d.clear_geometry()
         ctx.shadow_active = false
@@ -464,6 +535,7 @@ pub fn VkContext.end_shadow_pass_3d(mut ctx: VkContext) needs { VkSys } {
         ctx.csm_cfg.enabled = false
         if ctx.vk_active {
             VkSys.shadow_clear(ctx.handle)
+            ctx.ext_3d_dirty = true
             ctx.sync_ext_3d()
         }
         return
@@ -474,6 +546,7 @@ pub fn VkContext.end_shadow_pass_3d(mut ctx: VkContext) needs { VkSys } {
             ctx.shadow_cfg.enabled = false
             ctx.csm_cfg.enabled = false
             VkSys.shadow_clear(ctx.handle)
+            ctx.ext_3d_dirty = true
             ctx.sync_ext_3d()
         }
     }
@@ -515,14 +588,7 @@ pub fn VkContext.set_env_map_3d(mut ctx: VkContext, tex: fletch_core.TextureId) 
     }
 }
 
-priv fn pack_tangents_f32(tangs: [math.Vec4]) -> Vec<f32> {
-    let out: Vec<f32> = Vec.with_capacity(tangs.len() * 4u64)
-    for i in 0..tangs.len() {
-        let t = tangs[i]
-        out.push(t.x); out.push(t.y); out.push(t.z); out.push(t.w)
-    }
-    out
-}
+
 
 /// Renders the procedural skybox/atmosphere using the active camera and `Skybox3D` config.
 pub fn VkContext.draw_skybox_3d(mut ctx: VkContext, sky: fletch_3d.Skybox3D) needs { VkSys } {
@@ -562,6 +628,8 @@ pub fn VkContext.draw_skybox_3d(mut ctx: VkContext, sky: fletch_3d.Skybox3D) nee
         ctx.flush_3d()
         ctx.active_shader_3d = saved_sh
         ctx.active_shader_3d_time = saved_t
+        ctx.c3d_slots_dirty = true
+        ctx.c3d_pushed_active = !saved_sh.is_none()
         if saved_sh.is_none() { VkSys.clear_custom_shader_3d(ctx.handle) }
         VkSys.set_blend_mode(ctx.handle, blend_mode_code(saved_bm))
         if saved_rs_active { ctx.begin_render_state_3d(saved_rs) } else { ctx.end_render_state_3d() }
@@ -594,7 +662,7 @@ pub fn VkContext.draw_mesh_instanced_3d(
     texture: fletch_core.TextureId,
 ) needs { VkSys } {
     if ctx.frame_failed || ctx.shadow_failed || instances.len() == 0u64 || mesh.indices.len() == 0u64 { return }
-    if !vk_is_live(ctx) {
+    if !ctx.vk_active || ctx.handle == 0u64 {
         if ctx.vk_active { ctx.frame_failed = true }
         return
     }
@@ -604,71 +672,11 @@ pub fn VkContext.draw_mesh_instanced_3d(
     }
     ctx.flush_3d()
     if ctx.frame_failed { return }
-    ctx.v3_scratch.clear()
-    for i in 0..mesh.vertices.len() {
-        let v = mesh.vertices[i]
-        ctx.v3_scratch.push(VkVertex3D {
-            px: v.pos.x, py: v.pos.y, pz: v.pos.z,
-            nx: v.normal.x, ny: v.normal.y, nz: v.normal.z,
-            u: v.uv.x, v: v.uv.y,
-            rgba: pack_rgba_u32(v.color),
-        })
-    }
-    let sz = ctx.active_size()
-    let aspect = if sz.1 > 0u32 { sz.0.to_f32() / sz.1.to_f32() } else { 1.0f32 }
-    let vp = cam.view_projection(aspect)
-    let rig = ctx.batch3d.light_rig
-    let mat = ctx.batch3d.material
-    let l0 = rig.lights[0u64]
-    let l1 = rig.lights[1u64]
-    let l2 = rig.lights[2u64]
-    let l3 = rig.lights[3u64]
-    let live_maps = live_vk_pbr_maps(ctx.handle, vk_is_live(ctx), ctx.batch3d.pbr_maps)
+    let (aw, ah) = ctx.active_size()
     ctx.sync_ext_3d()
-    ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, sz.0, sz.1)
+    ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, aw, ah)
     if ctx.frame_failed { return }
-    let u = VkUniforms3D {
-        mvp_x: [vp.x_axis.x, vp.x_axis.y, vp.x_axis.z, vp.x_axis.w],
-        mvp_y: [vp.y_axis.x, vp.y_axis.y, vp.y_axis.z, vp.y_axis.w],
-        mvp_z: [vp.z_axis.x, vp.z_axis.y, vp.z_axis.z, vp.z_axis.w],
-        mvp_w: [vp.w_axis.x, vp.w_axis.y, vp.w_axis.z, vp.w_axis.w],
-        camera_pos: [cam.position.x, cam.position.y, cam.position.z, live_maps.flags_f32()],
-        ambient: [
-            rig.ambient_color.r.to_f32() / 255.0f32,
-            rig.ambient_color.g.to_f32() / 255.0f32,
-            rig.ambient_color.b.to_f32() / 255.0f32,
-            if std.f32.is_finite(rig.ambient_strength) && rig.ambient_strength > 0.0f32 { rig.ambient_strength } else { 0.0f32 },
-        ],
-        mat_albedo: [
-            mat.albedo.r.to_f32() / 255.0f32,
-            mat.albedo.g.to_f32() / 255.0f32,
-            mat.albedo.b.to_f32() / 255.0f32,
-            mat.albedo.a.to_f32() / 255.0f32,
-        ],
-        mat_pbr: [mat.metallic, mat.roughness, mat.specular, if std.f32.is_finite(mat.emissive_strength) && mat.emissive_strength > 0.0f32 { mat.emissive_strength } else { 0.0f32 }],
-        mat_emissive: [
-            mat.emissive.r.to_f32() / 255.0f32,
-            mat.emissive.g.to_f32() / 255.0f32,
-            mat.emissive.b.to_f32() / 255.0f32,
-            live_maps.sanitized_normal_scale(),
-        ],
-        l0_pos_kind: pack_vk_light_pos_kind(l0),
-        l0_dir_range: pack_vk_light_dir_range(l0),
-        l0_color_int: pack_vk_light_color_int(l0),
-        l0_cone: [l0.inner_cos, l0.outer_cos, 0.0f32, 0.0f32],
-        l1_pos_kind: pack_vk_light_pos_kind(l1),
-        l1_dir_range: pack_vk_light_dir_range(l1),
-        l1_color_int: pack_vk_light_color_int(l1),
-        l1_cone: [l1.inner_cos, l1.outer_cos, 0.0f32, 0.0f32],
-        l2_pos_kind: pack_vk_light_pos_kind(l2),
-        l2_dir_range: pack_vk_light_dir_range(l2),
-        l2_color_int: pack_vk_light_color_int(l2),
-        l2_cone: [l2.inner_cos, l2.outer_cos, 0.0f32, 0.0f32],
-        l3_pos_kind: pack_vk_light_pos_kind(l3),
-        l3_dir_range: pack_vk_light_dir_range(l3),
-        l3_color_int: pack_vk_light_color_int(l3),
-        l3_cone: [l3.inner_cos, l3.outer_cos, live_maps.sanitized_occlusion(), 0.0f32],
-    }
+    let u = ctx.resolve_uniforms_3d(cam, aw, ah)
     let cmds: [VkDrawCmd; 1] = [VkDrawCmd {
         first_index: 0u32,
         index_count: mesh.indices.len().to_u32(),
@@ -676,10 +684,9 @@ pub fn VkContext.draw_mesh_instanced_3d(
         tex_gen: texture.gen,
     }]
     if !ctx.active_shader_3d.is_none() && ctx.shaders_3d.uses_tangent(ctx.active_shader_3d) && mesh.tangents.len() == mesh.vertices.len() && mesh.tangents.len() > 0u64 {
-        let tf = pack_tangents_f32(mesh.tangents)
-        VkSys.set_pending_tangents(ctx.handle, tf)
+        VkSys.set_pending_tangents(ctx.handle, mesh.tangents)
     }
-    if VkSys.submit_batch_3d_inst(ctx.handle, ctx.v3_scratch, mesh.indices, cmds, instances, u) == 0 {
+    if VkSys.submit_batch_3d_inst(ctx.handle, mesh.vertices, mesh.indices, cmds, instances, u) == 0 {
         ctx.frame_failed = true
     }
 }
@@ -692,24 +699,13 @@ pub fn VkContext.load_mesh_gpu(mut ctx: VkContext, mesh: fletch_3d.Mesh3D) -> fl
     if !vk_is_live(ctx) || !fletch_3d.validate_gpu_mesh_indices(mesh.indices, mesh.vertices.len()) {
         return fletch_core.GpuMeshId.NONE
     }
-    ctx.v3_scratch.clear()
-    for i in 0..mesh.vertices.len() {
-        let v = mesh.vertices[i]
-        ctx.v3_scratch.push(VkVertex3D {
-            px: v.pos.x, py: v.pos.y, pz: v.pos.z,
-            nx: v.normal.x, ny: v.normal.y, nz: v.normal.z,
-            u: v.uv.x, v: v.uv.y,
-            rgba: pack_rgba_u32(v.color),
-        })
-    }
-    let packed = VkSys.mesh_create(ctx.handle, ctx.v3_scratch, mesh.indices)
+    let packed = VkSys.mesh_create(ctx.handle, mesh.vertices, mesh.indices)
     if packed == 0u64 { return fletch_core.GpuMeshId.NONE }
     let slot = (packed & 0xFFFFFFFFu64).to_u32()
     let gen = (packed >> 32u64).to_u32()
     if gen == 0u32 { return fletch_core.GpuMeshId.NONE }
     if mesh.tangents.len() == mesh.vertices.len() && mesh.tangents.len() > 0u64 {
-        let tf = pack_tangents_f32(mesh.tangents)
-        if VkSys.mesh_set_tangents(ctx.handle, slot, gen, tf) == 0 {
+        if VkSys.mesh_set_tangents(ctx.handle, slot, gen, mesh.tangents) == 0 {
             let _ = VkSys.mesh_destroy(ctx.handle, slot, gen)
             ctx.frame_failed = true
             return fletch_core.GpuMeshId.NONE
@@ -733,20 +729,9 @@ pub fn VkContext.update_mesh_gpu(mut ctx: VkContext, id: fletch_core.GpuMeshId, 
         return false
     }
     ctx.flush_3d()
-    ctx.v3_scratch.clear()
-    for i in 0..mesh.vertices.len() {
-        let v = mesh.vertices[i]
-        ctx.v3_scratch.push(VkVertex3D {
-            px: v.pos.x, py: v.pos.y, pz: v.pos.z,
-            nx: v.normal.x, ny: v.normal.y, nz: v.normal.z,
-            u: v.uv.x, v: v.uv.y,
-            rgba: pack_rgba_u32(v.color),
-        })
-    }
-    let ok = VkSys.mesh_update(ctx.handle, id.id, id.gen, ctx.v3_scratch, mesh.indices) != 0
+    let ok = VkSys.mesh_update(ctx.handle, id.id, id.gen, mesh.vertices, mesh.indices) != 0
     if ok && mesh.tangents.len() == mesh.vertices.len() && mesh.tangents.len() > 0u64 {
-        let tf = pack_tangents_f32(mesh.tangents)
-        if VkSys.mesh_set_tangents(ctx.handle, id.id, id.gen, tf) == 0 {
+        if VkSys.mesh_set_tangents(ctx.handle, id.id, id.gen, mesh.tangents) == 0 {
             ctx.frame_failed = true
             return false
         }
@@ -812,27 +797,21 @@ pub fn VkContext.draw_mesh_gpu_instanced(
     texture: fletch_core.TextureId,
 ) needs { VkSys } {
     if ctx.frame_failed || ctx.shadow_failed || id.gen == 0u32 || instances.len() == 0u64 { return }
-    if !vk_is_live(ctx) {
+    if !ctx.vk_active || ctx.handle == 0u64 {
         if ctx.vk_active { ctx.frame_failed = true }
         return
     }
-    if !ctx.is_mesh_gpu_valid(id) { return }
     let cam = match ctx.batch3d.camera {
         .Some(c) => c,
         .None => if ctx.shadow_active { fletch_3d.Camera3D { position: math.Vec3.ZERO } } else { return },
     }
     ctx.flush_3d()
     if ctx.frame_failed { return }
-    let sz = ctx.active_size()
-    let aspect = if sz.1 > 0u32 { sz.0.to_f32() / sz.1.to_f32() } else { 1.0f32 }
-    let vp = cam.view_projection(aspect)
-    let rig = ctx.batch3d.light_rig
-    let mat = ctx.batch3d.material
-    let live_maps = live_vk_pbr_maps(ctx.handle, vk_is_live(ctx), ctx.batch3d.pbr_maps)
+    let (aw, ah) = ctx.active_size()
     ctx.sync_ext_3d()
-    ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, sz.0, sz.1)
+    ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, aw, ah)
     if ctx.frame_failed { return }
-    let u = pack_vk_uniforms_3d(vp, cam.position, rig, mat, live_maps)
+    let u = ctx.resolve_uniforms_3d(cam, aw, ah)
     if VkSys.submit_mesh_3d(ctx.handle, id.id, id.gen, texture.id, texture.gen, instances, u) == 0 {
         ctx.frame_failed = true
     }
@@ -878,11 +857,10 @@ pub fn VkContext.draw_mesh_gpu_skinned_instanced(
         return
     }
     if ctx.frame_failed || ctx.shadow_failed || id.gen == 0u32 || instances.len() == 0u64 { return }
-    if !vk_is_live(ctx) {
+    if !ctx.vk_active || ctx.handle == 0u64 {
         if ctx.vk_active { ctx.frame_failed = true }
         return
     }
-    if !ctx.is_mesh_gpu_valid(id) { return }
     if skin_mats.len() > fletch_3d.MAX_BONES {
         ctx.frame_failed = true
         return
@@ -893,23 +871,18 @@ pub fn VkContext.draw_mesh_gpu_skinned_instanced(
     }
     ctx.flush_3d()
     if ctx.frame_failed { return }
-    let sz = ctx.active_size()
-    let aspect = if sz.1 > 0u32 { sz.0.to_f32() / sz.1.to_f32() } else { 1.0f32 }
-    let vp = cam.view_projection(aspect)
-    let rig = ctx.batch3d.light_rig
-    let mat = ctx.batch3d.material
-    let live_maps = live_vk_pbr_maps(ctx.handle, vk_is_live(ctx), ctx.batch3d.pbr_maps)
+    let (aw, ah) = ctx.active_size()
     ctx.sync_ext_3d()
-    ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, sz.0, sz.1)
+    ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, aw, ah)
     if ctx.frame_failed { return }
-    let u = pack_vk_uniforms_3d(vp, cam.position, rig, mat, live_maps)
-    let pal: [f32; 1024] = [0.0f32; 1024]
-    let packed = fletch_3d.pack_skin_palette_into(skin_mats, mut pal)
+    let u = ctx.resolve_uniforms_3d(cam, aw, ah)
+    let flen = skin_mats.len() * 16u64
+    let packed = fletch_3d.pack_skin_palette_into(skin_mats, mut ctx.skin_scratch[0u64..flen])
     if packed == 0u32 && skin_mats.len() > 0u64 {
         ctx.frame_failed = true
         return
     }
-    VkSys.set_pending_skin_palette(ctx.handle, pal)
+    VkSys.set_pending_skin_palette(ctx.handle, ctx.skin_scratch[0u64..flen])
     if VkSys.submit_mesh_3d(ctx.handle, id.id, id.gen, texture.id, texture.gen, instances, u) == 0 {
         ctx.frame_failed = true
     }
@@ -925,6 +898,7 @@ priv fn wrap_code(w: fletch_core.TextureWrap) -> u32 {
 /// Clears queued draws and fills the active render target with `c`.
 pub fn VkContext.clear(mut ctx: VkContext, c: fletch_core.Rgba) needs { VkSys } {
     if ctx.handle != 0u64 { VkSys.clear_2d(ctx.handle) }
+    ctx.has_staged_2d = false
     ctx.batch3d.clear()
     ctx.clear_color = c
     if ctx.handle == 0u64 { return }
@@ -936,6 +910,7 @@ pub fn VkContext.clear(mut ctx: VkContext, c: fletch_core.Rgba) needs { VkSys } 
         ctx.csm_cfg.enabled = false
         if ctx.vk_active {
             VkSys.shadow_clear(ctx.handle)
+            ctx.ext_3d_dirty = true
             ctx.sync_ext_3d()
         }
     }
@@ -957,16 +932,6 @@ pub fn VkContext.flush_3d(mut ctx: VkContext) needs { VkSys } {
         .Some(c) => c,
         .None => if ctx.shadow_active { fletch_3d.Camera3D { position: math.Vec3.ZERO } } else { return },
     }
-    ctx.v3_scratch.clear()
-    for i in 0..ctx.batch3d.vertices.len() {
-        let v = ctx.batch3d.vertices[i]
-        ctx.v3_scratch.push(VkVertex3D {
-            px: v.pos.x, py: v.pos.y, pz: v.pos.z,
-            nx: v.normal.x, ny: v.normal.y, nz: v.normal.z,
-            u: v.uv.x, v: v.uv.y,
-            rgba: pack_rgba_u32(v.color),
-        })
-    }
     ctx.cmd_scratch.clear()
     for i in 0..ctx.batch3d.commands.len() {
         let cmd = ctx.batch3d.commands[i]
@@ -978,20 +943,14 @@ pub fn VkContext.flush_3d(mut ctx: VkContext) needs { VkSys } {
         })
     }
     let (aw, ah) = ctx.active_size()
-    let aspect = if ah > 0u32 { aw.to_f32() / ah.to_f32() } else { 1.0f32 }
-    let vp = cam.view_projection(aspect)
-    let rig = ctx.batch3d.light_rig
-    let mat = ctx.batch3d.material
-    let live_maps = live_vk_pbr_maps(ctx.handle, vk_is_live(ctx), ctx.batch3d.pbr_maps)
     ctx.sync_ext_3d()
     ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, aw, ah)
     if ctx.frame_failed { ctx.batch3d.clear_geometry(); return }
-    let u = pack_vk_uniforms_3d(vp, cam.position, rig, mat, live_maps)
+    let u = ctx.resolve_uniforms_3d(cam, aw, ah)
     if !ctx.active_shader_3d.is_none() && ctx.shaders_3d.uses_tangent(ctx.active_shader_3d) && ctx.batch3d.tangents.len() == ctx.batch3d.vertices.len() && ctx.batch3d.tangents.len() > 0u64 {
-        let tf = pack_tangents_f32(ctx.batch3d.tangents)
-        VkSys.set_pending_tangents(ctx.handle, tf)
+        VkSys.set_pending_tangents(ctx.handle, ctx.batch3d.tangents)
     }
-    if VkSys.submit_batch_3d(ctx.handle, ctx.v3_scratch, ctx.batch3d.indices, ctx.cmd_scratch, u) == 0 {
+    if VkSys.submit_batch_3d(ctx.handle, ctx.batch3d.vertices, ctx.batch3d.indices, ctx.cmd_scratch, u) == 0 {
         ctx.frame_failed = true
     }
     ctx.batch3d.clear_geometry()
@@ -1002,8 +961,11 @@ pub fn VkContext.flush(mut ctx: VkContext) needs { VkSys } {
     ctx.flush_3d()
     if ctx.handle == 0u64 || ctx.frame_failed {
         if ctx.handle != 0u64 { VkSys.clear_2d(ctx.handle) }
+        ctx.has_staged_2d = false
         return
     }
+    if !ctx.has_staged_2d { return }
+    ctx.has_staged_2d = false
     if VkSys.flush_2d(ctx.handle) == 0 {
         ctx.frame_failed = true
     }
@@ -1196,6 +1158,8 @@ pub fn VkContext.unload_texture(mut ctx: VkContext, id: fletch_core.TextureId) -
         if id.is_none() { return false }
         ctx.flush()
         ctx.pbr_maps_dirty = true
+        ctx.u3d_dirty = true
+        ctx.c3d_slots_dirty = true
         VkSys.tex_destroy(ctx.handle, id.id, id.gen) != 0
     } else {
         ctx.textures.remove(id)
@@ -1214,8 +1178,8 @@ pub fn VkContext.is_texture_valid(ctx: VkContext, id: fletch_core.TextureId) -> 
 
 /// Flushes pending draws and switches the active 2D blend mode.
 pub fn VkContext.begin_blend_mode(mut ctx: VkContext, mode: fletch_core.BlendMode) needs { VkSys } {
+    if ctx.blend_mode == mode { return }
     ctx.flush()
-    ctx.flush_3d()
     if ctx.handle != 0u64 {
         VkSys.set_blend_mode(ctx.handle, blend_mode_code(mode))
         ctx.blend_mode = mode
@@ -1224,8 +1188,8 @@ pub fn VkContext.begin_blend_mode(mut ctx: VkContext, mode: fletch_core.BlendMod
 
 /// Flushes pending draws and restores the default alpha blend mode.
 pub fn VkContext.end_blend_mode(mut ctx: VkContext) needs { VkSys } {
+    if ctx.blend_mode == .Alpha { return }
     ctx.flush()
-    ctx.flush_3d()
     if ctx.handle != 0u64 {
         VkSys.set_blend_mode(ctx.handle, 0u32)
         ctx.blend_mode = .Alpha
@@ -1471,6 +1435,9 @@ pub fn VkContext.unload_render_texture(mut ctx: VkContext, rt: fletch_core.Rende
     if ctx.vk_active {
         if rt.is_none() { return false }
         ctx.flush()
+        ctx.pbr_maps_dirty = true
+        ctx.u3d_dirty = true
+        ctx.c3d_slots_dirty = true
         VkSys.rt_destroy(ctx.handle, rt.id, rt.gen) != 0
     } else {
         match ctx.render_targets.remove_pair(rt) {
@@ -1507,6 +1474,7 @@ pub fn VkContext.begin_texture_mode(mut ctx: VkContext, rt: fletch_core.RenderTe
         if ctx.frame_failed { return }
         if VkSys.rt_begin(ctx.handle, rt.id, rt.gen) != 0 {
             ctx.target_stack.push(rt)
+            ctx.u3d_dirty = true
         } else {
             ctx.frame_failed = true
         }
@@ -1520,6 +1488,7 @@ pub fn VkContext.begin_texture_mode(mut ctx: VkContext, rt: fletch_core.RenderTe
 /// Flushes pending draws and pops the top render target back to the previous surface.
 pub fn VkContext.end_texture_mode(mut ctx: VkContext) needs { VkSys } {
     if ctx.target_stack.len() == 0u64 { return }
+    ctx.u3d_dirty = true
     if ctx.vk_active {
         if ctx.frame_failed {
             if ctx.handle != 0u64 { VkSys.clear_2d(ctx.handle) }
@@ -1617,15 +1586,17 @@ pub fn VkContext.draw_shader_impl(
     ctx.flush()
     if ctx.frame_failed { return }
     let sz = ctx.active_size()
-    let .Some((frame_bytes, params_bytes)) = ctx.shaders.pack_uniforms(id, sz.0, sz.1, time, 1.0f32, math.Vec2.new(0.5f32, 0.5f32), seed) else { return }
+    let .Some(farr) = ctx.shaders.pack_uniforms_into(id, sz.0, sz.1, time, 1.0f32, math.Vec2.new(0.5f32, 0.5f32), seed, mut ctx.shader_params_scratch) else { return }
+    ctx.shader_frame_scratch.clear()
+    for fi in 0..32u64 { ctx.shader_frame_scratch.push(farr[fi]) }
     match dst {
         .Some(r) => {
-            if VkSys.shader_draw(ctx.handle, bslot, bgen, frame_bytes, params_bytes, 1, r.x, r.y, r.w, r.h) == 0 {
+            if VkSys.shader_draw(ctx.handle, bslot, bgen, ctx.shader_frame_scratch, ctx.shader_params_scratch, 1, r.x, r.y, r.w, r.h) == 0 {
                 ctx.frame_failed = true
             }
         }
         .None => {
-            if VkSys.shader_draw(ctx.handle, bslot, bgen, frame_bytes, params_bytes, 0, 0.0f32, 0.0f32, 0.0f32, 0.0f32) == 0 {
+            if VkSys.shader_draw(ctx.handle, bslot, bgen, ctx.shader_frame_scratch, ctx.shader_params_scratch, 0, 0.0f32, 0.0f32, 0.0f32, 0.0f32) == 0 {
                 ctx.frame_failed = true
             }
         }
@@ -1663,8 +1634,10 @@ priv fn VkContext.draw_shader_texture_depth_flags(
     ctx.flush()
     if ctx.frame_failed { return }
     let sz = ctx.active_size()
-    let .Some((frame_bytes, params_bytes)) = ctx.shaders.pack_uniforms(id, sz.0, sz.1, time, 1.0f32, math.Vec2.new(0.5f32, 0.5f32), seed) else { return }
-    if VkSys.shader_draw_tex_depth(ctx.handle, bslot, bgen, tex.id, tex.gen, depth_tex.id, depth_tex.gen, frame_bytes, params_bytes, has_dst, dst.x, dst.y, dst.w, dst.h) == 0 {
+    let .Some(farr) = ctx.shaders.pack_uniforms_into(id, sz.0, sz.1, time, 1.0f32, math.Vec2.new(0.5f32, 0.5f32), seed, mut ctx.shader_params_scratch) else { return }
+    ctx.shader_frame_scratch.clear()
+    for fi in 0..32u64 { ctx.shader_frame_scratch.push(farr[fi]) }
+    if VkSys.shader_draw_tex_depth(ctx.handle, bslot, bgen, tex.id, tex.gen, depth_tex.id, depth_tex.gen, ctx.shader_frame_scratch, ctx.shader_params_scratch, has_dst, dst.x, dst.y, dst.w, dst.h) == 0 {
         ctx.frame_failed = true
     }
 }
@@ -1718,9 +1691,10 @@ pub fn VkContext.draw_shader_quads_impl(
     ctx.flush()
     if ctx.frame_failed { return }
     let sz = ctx.active_size()
-    let .Some((frame_bytes, params_bytes)) = ctx.shaders.pack_uniforms(id, sz.0, sz.1, time, 1.0f32, math.Vec2.new(0.5f32, 0.5f32), seed) else { return }
-    let packed = fletch_2d.pack_shader_quads_f32(quads)
-    if VkSys.shader_draw_quads(ctx.handle, bslot, bgen, tex.id, tex.gen, frame_bytes, params_bytes, packed) == 0 {
+    let .Some(farr) = ctx.shaders.pack_uniforms_into(id, sz.0, sz.1, time, 1.0f32, math.Vec2.new(0.5f32, 0.5f32), seed, mut ctx.shader_params_scratch) else { return }
+    ctx.shader_frame_scratch.clear()
+    for fi in 0..32u64 { ctx.shader_frame_scratch.push(farr[fi]) }
+    if VkSys.shader_draw_quads(ctx.handle, bslot, bgen, tex.id, tex.gen, ctx.shader_frame_scratch, ctx.shader_params_scratch, quads) == 0 {
         ctx.frame_failed = true
     }
 }
@@ -1951,6 +1925,7 @@ pub fn VkContext.begin_drawing(mut ctx: VkContext) needs { VkSys } {
         }
     }
     if ctx.handle != 0u64 { VkSys.clear_2d(ctx.handle) }
+    ctx.has_staged_2d = false
     ctx.batch3d.clear()
     while ctx.target_stack.len() > 0u64 {
         if ctx.vk_active { VkSys.rt_pop_discard(ctx.handle) }
@@ -1970,6 +1945,7 @@ pub fn VkContext.present_frame(mut ctx: VkContext) needs { VkSys } {
         ctx.batch3d.clear_geometry()
         if ctx.vk_active {
             VkSys.shadow_clear(ctx.handle)
+            ctx.ext_3d_dirty = true
             ctx.sync_ext_3d()
         }
     }
@@ -1998,6 +1974,7 @@ pub fn VkContext.present_frame(mut ctx: VkContext) needs { VkSys } {
         ctx.batch3d.clear()
         return
     }
+    ctx.has_staged_2d = false
     if VkSys.end_frame(ctx.handle) == 0 {
         ctx.frame_failed = true
     }
@@ -2016,6 +1993,7 @@ pub fn VkContext.end_mode_2d_impl(mut ctx: VkContext) needs { VkSys } {
 /// Appends a textured or colored 2D triangle, latching `frame_failed` on backend error.
 pub fn VkContext.push_triangle_2d_impl(mut ctx: VkContext, v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, texture: fletch_core.TextureId) needs { VkSys } {
     if ctx.handle != 0u64 && !ctx.frame_failed {
+        ctx.has_staged_2d = true
         if VkSys.push_triangle_2d(ctx.handle, v0, v1, v2, texture.id, texture.gen) == 0 {
             ctx.frame_failed = true
         }
@@ -2025,6 +2003,7 @@ pub fn VkContext.push_triangle_2d_impl(mut ctx: VkContext, v0: fletch_2d.Vertex2
 /// Appends a textured or colored 2D quad, latching `frame_failed` on backend error.
 pub fn VkContext.push_quad_2d_impl(mut ctx: VkContext, v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, v3: fletch_2d.Vertex2D, texture: fletch_core.TextureId) needs { VkSys } {
     if ctx.handle != 0u64 && !ctx.frame_failed {
+        ctx.has_staged_2d = true
         if VkSys.push_quad_2d(ctx.handle, v0, v1, v2, v3, texture.id, texture.gen) == 0 {
             ctx.frame_failed = true
         }
@@ -2034,6 +2013,7 @@ pub fn VkContext.push_quad_2d_impl(mut ctx: VkContext, v0: fletch_2d.Vertex2D, v
 /// Appends an indexed 2D mesh, latching `frame_failed` on backend error.
 pub fn VkContext.push_mesh_2d_impl(mut ctx: VkContext, vertices: [fletch_2d.Vertex2D], indices: [u32], texture: fletch_core.TextureId) needs { VkSys } {
     if ctx.handle != 0u64 && !ctx.frame_failed {
+        ctx.has_staged_2d = true
         if VkSys.push_mesh_2d(ctx.handle, vertices, indices, texture.id, texture.gen) == 0 {
             ctx.frame_failed = true
         }
@@ -2044,6 +2024,7 @@ pub fn VkContext.push_mesh_2d_impl(mut ctx: VkContext, vertices: [fletch_2d.Vert
 pub fn VkContext.begin_mode_3d_impl(mut ctx: VkContext, camera: fletch_3d.Camera3D) needs { VkSys } {
     ctx.flush()
     ctx.batch3d.begin_camera(camera)
+    ctx.u3d_dirty = true
 }
 
 /// Flushes pending 3D draws and resets shader, material, and render state overrides.
@@ -2054,12 +2035,17 @@ pub fn VkContext.end_mode_3d_impl(mut ctx: VkContext) needs { VkSys } {
     ctx.render_state_3d_active = false
     ctx.batch3d.set_material_maps(fletch_3d.PbrMaterialMaps.default())
     ctx.pbr_maps_dirty = true
+    ctx.ext_3d_dirty = true
+    ctx.c3d_pushed_active = false
+    ctx.c3d_slots_dirty = true
+    ctx.u3d_dirty = true
     ctx.batch3d.set_material_ext(fletch_3d.Material3DExt.default())
     ctx.batch3d.set_material(fletch_3d.Material3D.default())
     if ctx.handle != 0u64 {
         VkSys.clear_custom_shader_3d(ctx.handle)
         VkSys.set_material_maps(ctx.handle, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
         VkSys.set_render_state_3d(ctx.handle, 0u32, 1u32, 0u32, 0u32)
+        ctx.ext_3d_dirty = true
         if ctx.vk_active { ctx.sync_ext_3d() }
     }
     ctx.batch3d.end_camera()
@@ -2070,9 +2056,10 @@ pub fn VkContext.set_material_maps_3d_impl(mut ctx: VkContext, maps: fletch_3d.P
     if maps == ctx.batch3d.pbr_maps && !ctx.pbr_maps_dirty { return }
     ctx.flush_3d()
     ctx.batch3d.set_material_maps(maps)
-    ctx.pbr_maps_dirty = false
+    ctx.pbr_maps_dirty = true
+    ctx.u3d_dirty = true
     if ctx.vk_active {
-        let live = live_vk_pbr_maps(ctx.handle, vk_is_live(ctx), maps)
+        let live = ctx.resolve_live_pbr_maps()
         VkSys.set_material_maps(
             ctx.handle,
             live.normal_map.id, live.normal_map.gen,
@@ -2088,6 +2075,7 @@ pub fn VkContext.set_material_maps_3d_impl(mut ctx: VkContext, maps: fletch_3d.P
 pub fn VkContext.set_material_ext_3d_impl(mut ctx: VkContext, ext: fletch_3d.Material3DExt) needs { VkSys } {
     ctx.flush_3d()
     ctx.batch3d.set_material_ext(ext)
+    ctx.ext_3d_dirty = true
     ctx.sync_ext_3d()
 }
 
@@ -2095,6 +2083,7 @@ pub fn VkContext.set_material_ext_3d_impl(mut ctx: VkContext, ext: fletch_3d.Mat
 pub fn VkContext.set_fog_3d_impl(mut ctx: VkContext, fog: fletch_3d.Fog3D) needs { VkSys } {
     ctx.flush_3d()
     ctx.batch3d.set_fog(fog)
+    ctx.ext_3d_dirty = true
     ctx.sync_ext_3d()
 }
 
@@ -2102,6 +2091,7 @@ pub fn VkContext.set_fog_3d_impl(mut ctx: VkContext, fog: fletch_3d.Fog3D) needs
 pub fn VkContext.set_extra_lights_3d_impl(mut ctx: VkContext, extra: fletch_3d.ExtraLights3D) needs { VkSys } {
     ctx.flush_3d()
     ctx.batch3d.set_extra_lights(extra)
+    ctx.ext_3d_dirty = true
     ctx.sync_ext_3d()
 }
 

@@ -8732,17 +8732,17 @@ int32_t FLETCH_VK_FN(mesh_valid)(uint64_t handle, uint32_t slot, uint32_t gen) {
 #endif
 }
 
-void FLETCH_VK_FN(set_pending_tangents)(uint64_t handle, const float *tangs, size_t float_count) {
+void FLETCH_VK_FN(set_pending_tangents)(uint64_t handle, const float *tangs, size_t vec4_count) {
 #if FLETCH_HAVE_VK_RENDER
     if (handle == 0u) return;
     FLETCH_VK_WIN *win = (FLETCH_VK_WIN *)(uintptr_t)handle;
-    if (tangs == NULL || float_count < 4u) {
+    if (tangs == NULL || vec4_count == 0u) {
         win->vk_pending_tang_count = 0u;
         return;
     }
-    size_t vcount = float_count / 4u;
+    if (vec4_count > SIZE_MAX / (4u * sizeof(float))) return;
+    size_t vcount = vec4_count;
     size_t nfloats = vcount * 4u;
-    if (nfloats > SIZE_MAX / sizeof(float)) return;
     if (nfloats > win->vk_pending_tang_cap) {
         float *nf = realloc(win->vk_pending_tangs, nfloats * sizeof(float));
         if (nf == NULL) { win->vk_pending_tang_count = 0u; return; }
@@ -8752,18 +8752,18 @@ void FLETCH_VK_FN(set_pending_tangents)(uint64_t handle, const float *tangs, siz
     memcpy(win->vk_pending_tangs, tangs, nfloats * sizeof(float));
     win->vk_pending_tang_count = vcount;
 #else
-    (void)handle; (void)tangs; (void)float_count;
+    (void)handle; (void)tangs; (void)vec4_count;
 #endif
 }
 
-int32_t FLETCH_VK_FN(mesh_set_tangents)(uint64_t handle, uint32_t slot, uint32_t gen, const float *tangs, size_t float_count) {
+int32_t FLETCH_VK_FN(mesh_set_tangents)(uint64_t handle, uint32_t slot, uint32_t gen, const float *tangs, size_t vec4_count) {
 #if FLETCH_HAVE_VK_RENDER
     if (handle == 0u || gen == 0u) return 0;
     FLETCH_VK_WIN *win = (FLETCH_VK_WIN *)(uintptr_t)handle;
     if (!win->vk_ready || win->vk_lost || slot >= win->vk_mesh_len) return 0;
     FletchVkMeshSlot *ms = &win->vk_meshes[slot];
     if (!ms->alive || ms->gen != gen) return 0;
-    if (tangs == NULL || float_count < 4u) {
+    if (tangs == NULL || vec4_count == 0u) {
         vk_retire_buf_alloc_safe(win, ms->tbuf, ms->talloc);
         ms->tbuf = VK_NULL_HANDLE;
         memset(&ms->talloc, 0, sizeof(ms->talloc));
@@ -8771,7 +8771,7 @@ int32_t FLETCH_VK_FN(mesh_set_tangents)(uint64_t handle, uint32_t slot, uint32_t
         ms->tang_count = 0u;
         return 1;
     }
-    size_t vcount = float_count / 4u;
+    size_t vcount = vec4_count;
     if (vcount > SIZE_MAX / (4u * sizeof(float))) return 0;
     size_t tbytes = vcount * 4u * sizeof(float);
     VkBuffer tb = VK_NULL_HANDLE;
@@ -8789,7 +8789,7 @@ int32_t FLETCH_VK_FN(mesh_set_tangents)(uint64_t handle, uint32_t slot, uint32_t
     ms->tbuf = tb; ms->talloc = ta; ms->tbuf_cap = (size_t)cap; ms->tang_count = (uint32_t)vcount;
     return 1;
 #else
-    (void)handle; (void)slot; (void)gen; (void)tangs; (void)float_count;
+    (void)handle; (void)slot; (void)gen; (void)tangs; (void)vec4_count;
     return 0;
 #endif
 }
@@ -9317,10 +9317,11 @@ int32_t FLETCH_VK_FN(shader_draw_quads)(
     size_t frame_len,
     const uint8_t *params_bytes,
     size_t params_len,
-    const float *quads_f32,
-    size_t quads_f32_len
+    const float *quads,
+    size_t quad_count
 ) {
-    return vk_shader_draw_quads_ex(handle, slot, gen, tex_slot, tex_gen, 0u, 0u, frame_bytes, frame_len, params_bytes, params_len, quads_f32, quads_f32_len, 0);
+    if (quad_count > SIZE_MAX / 16u) return 0;
+    return vk_shader_draw_quads_ex(handle, slot, gen, tex_slot, tex_gen, 0u, 0u, frame_bytes, frame_len, params_bytes, params_len, quads, quad_count * 16u, 0);
 }
 
 int32_t FLETCH_VK_FN(shader_draw_tex_depth)(

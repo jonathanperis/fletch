@@ -514,7 +514,7 @@ static void fletch_mac_stop_haptic_player(id __strong *slot);
 - (CALayer *)makeBackingLayer {
     CAMetalLayer *layer = [CAMetalLayer layer];
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-    layer.framebufferOnly = NO;
+    layer.framebufferOnly = YES;
     return layer;
 }
 
@@ -1105,6 +1105,14 @@ void fletch_mac_destroy(uint64_t handle) {
         if (ctx->semAcquired && ctx->frameSem != nil) {
             dispatch_semaphore_signal(ctx->frameSem);
             ctx->semAcquired = NO;
+        }
+        if (ctx->frameSem != nil) {
+            for (int i = 0; i < FLETCH_RING_SLOTS; i++) {
+                dispatch_semaphore_wait(ctx->frameSem, DISPATCH_TIME_FOREVER);
+            }
+            for (int i = 0; i < FLETCH_RING_SLOTS; i++) {
+                dispatch_semaphore_signal(ctx->frameSem);
+            }
         }
         ctx->currentDrawable = nil;
         if (ctx->window != nil) {

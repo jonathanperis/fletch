@@ -17,7 +17,19 @@ pub struct WinContext {
     pub render_state_3d: fletch_core.RenderState3D = fletch_core.RenderState3D.default()
     pub render_state_3d_active: bool = false
     pub postfx_cache: [fletch_core.ShaderId; 16]
-    pub v3_scratch: Vec<WinVertex3D>
+    pub sky_dome_mesh: fletch_core.GpuMeshId = fletch_core.GpuMeshId.NONE
+    pub ext_3d_dirty: bool = true
+    pub live_pbr_maps: fletch_3d.PbrMaterialMaps = fletch_3d.PbrMaterialMaps.default()
+    pub has_staged_2d: bool = false
+    pub c3d_pushed_active: bool = false
+    pub c3d_slots_dirty: bool = true
+    pub c3d_last_id: fletch_core.Shader3DId = fletch_core.Shader3DId.NONE
+    pub u3d_dirty: bool = true
+    pub cached_u3d: Option<WinUniforms3D> = .None
+    pub shader_frame_scratch: Vec<u8>
+    pub shader_params_scratch: Vec<u8>
+    pub shader3d_params_scratch: Vec<u8>
+    pub skin_scratch: [f32; 1024] = [0.0f32; 1024]
     pub cmd_scratch: Vec<WinDrawCmd>
     pub event_scratch: Vec<WinEvent>
     pub gamepad_scratch: Vec<WinGamepad>
@@ -39,7 +51,6 @@ pub struct WinContext {
 }
 
 priv fn build_win_context(handle: u64, offscreen: bool, width: u32, height: u32) -> WinContext needs { WinSys } {
-    let v3_scratch: Vec<WinVertex3D> = Vec.with_capacity(4096u64)
     let cmd_scratch: Vec<WinDrawCmd> = Vec.with_capacity(256u64)
     let event_scratch: Vec<WinEvent> = Vec.filled(64u64, WinEvent { kind: 0u32, code: 0u32, a: 0.0f32, b: 0.0f32 })
     let gamepad_scratch: Vec<WinGamepad> = Vec.with_capacity(fletch_core.MAX_GAMEPADS)
@@ -65,7 +76,9 @@ priv fn build_win_context(handle: u64, offscreen: bool, width: u32, height: u32)
         active_shader_3d: fletch_core.Shader3DId.NONE,
         active_shader_3d_time: 0.0f32,
         postfx_cache: [fletch_core.ShaderId.NONE; 16],
-        v3_scratch,
+        shader_frame_scratch: Vec.with_capacity_u8(32u64),
+        shader_params_scratch: Vec.with_capacity_u8(256u64),
+        shader3d_params_scratch: Vec.with_capacity_u8(1024u64),
         cmd_scratch,
         event_scratch,
         gamepad_scratch,
@@ -115,6 +128,12 @@ pub fn WinContext.try_recover_device(mut ctx: WinContext) -> bool needs { WinSys
     ctx.shaders = fletch_2d.ShaderSlotMap.new()
     ctx.shaders_3d = fletch_3d.Shader3DSlotMap.new()
     ctx.active_shader_3d = fletch_core.Shader3DId.NONE
+    ctx.sky_dome_mesh = fletch_core.GpuMeshId.NONE
+    ctx.ext_3d_dirty = true
+    ctx.c3d_pushed_active = false
+    ctx.c3d_slots_dirty = true
+    ctx.u3d_dirty = true
+    ctx.has_staged_2d = false
     ctx.postfx_cache = [fletch_core.ShaderId.NONE; 16]
     ctx.shadow_active = false
     ctx.shadow_failed = false
@@ -290,19 +309,57 @@ priv fn build_win_uniforms_3d(
     }
 }
 
-priv fn WinContext.sync_ext_3d(ctx: view WinContext) needs { WinSys } {
-    if !is_d3d_live(ctx) { return }
+priv fn WinContext.sync_ext_3d(mut ctx: WinContext) needs { WinSys } {
+    if !ctx.d3d_active || ctx.handle == 0u64 || !ctx.ext_3d_dirty { return }
     WinSys.set_ext_3d(ctx.handle, pack_win_ext(ctx.batch3d.material_ext, ctx.batch3d.fog, ctx.csm_cfg, ctx.batch3d.extra_lights))
+    ctx.ext_3d_dirty = false
+}
+
+priv fn WinContext.resolve_live_pbr_maps(mut ctx: WinContext) -> fletch_3d.PbrMaterialMaps needs { WinSys } {
+    if ctx.pbr_maps_dirty {
+        ctx.live_pbr_maps = live_win_pbr_maps(ctx.handle, ctx.d3d_active && ctx.handle != 0u64, ctx.batch3d.pbr_maps)
+        ctx.pbr_maps_dirty = false
+    }
+    ctx.live_pbr_maps
+}
+
+priv fn WinContext.resolve_uniforms_3d(mut ctx: WinContext, cam: fletch_3d.Camera3D, aw: u32, ah: u32) -> WinUniforms3D needs { WinSys } {
+    if ctx.u3d_dirty {
+        let aspect = if ah > 0u32 { aw.to_f32() / ah.to_f32() } else { 1.0f32 }
+        let vp = cam.view_projection(aspect)
+        let live_maps = ctx.resolve_live_pbr_maps()
+        let u = build_win_uniforms_3d(ctx, cam, vp, live_maps)
+        ctx.cached_u3d = .Some(u)
+        ctx.u3d_dirty = false
+        return u
+    }
+    match ctx.cached_u3d {
+        .Some(u) => u,
+        .None => {
+            let aspect = if ah > 0u32 { aw.to_f32() / ah.to_f32() } else { 1.0f32 }
+            let vp = cam.view_projection(aspect)
+            let live_maps = ctx.resolve_live_pbr_maps()
+            let u = build_win_uniforms_3d(ctx, cam, vp, live_maps)
+            ctx.cached_u3d = .Some(u)
+            u
+        }
+    }
 }
 
 priv fn WinContext.push_active_custom_shader_3d(mut ctx: WinContext, cam: fletch_3d.Camera3D, model: math.Mat4, w: u32, h: u32) needs { WinSys } {
-    if !is_d3d_live(ctx) { return }
+    if !ctx.d3d_active || ctx.handle == 0u64 { return }
     if ctx.active_shader_3d.is_none() {
-        WinSys.clear_custom_shader_3d(ctx.handle)
+        if ctx.c3d_pushed_active {
+            WinSys.clear_custom_shader_3d(ctx.handle)
+            ctx.c3d_pushed_active = false
+        }
         return
     }
     let .Some((bslot, bgen)) = ctx.shaders_3d.backend_handle(ctx.active_shader_3d) else {
-        WinSys.clear_custom_shader_3d(ctx.handle)
+        if ctx.c3d_pushed_active {
+            WinSys.clear_custom_shader_3d(ctx.handle)
+            ctx.c3d_pushed_active = false
+        }
         return
     }
     let aspect = if h > 0u32 { w.to_f32() / h.to_f32() } else { 1.0f32 }
@@ -314,29 +371,37 @@ priv fn WinContext.push_active_custom_shader_3d(mut ctx: WinContext, cam: fletch
     }
     let cpos = if ctx.shadow_active { math.Vec3.ZERO } else { cam.position }
     let sc = fletch_3d.Shader3DSceneUniforms.pack(vp, model, cpos, ctx.active_shader_3d_time, ctx.batch3d.light_rig, ctx.shadow_cfg, ctx.batch3d.fog, false)
-    for si in 0..8u32 {
-        let tex = ctx.shaders_3d.aux_texture_slot(ctx.active_shader_3d, si)
-        WinSys.set_custom_shader_3d_slot(ctx.handle, si, tex.id, tex.gen)
+    if ctx.c3d_slots_dirty || ctx.c3d_last_id != ctx.active_shader_3d {
+        for si in 0..8u32 {
+            let tex = ctx.shaders_3d.aux_texture_slot(ctx.active_shader_3d, si)
+            WinSys.set_custom_shader_3d_slot(ctx.handle, si, tex.id, tex.gen)
+        }
+        let dtex = ctx.shaders_3d.scene_depth_texture(ctx.active_shader_3d)
+        WinSys.set_custom_shader_3d_slot(ctx.handle, 8u32, dtex.id, dtex.gen)
+        ctx.c3d_slots_dirty = false
+        ctx.c3d_last_id = ctx.active_shader_3d
     }
-    let dtex = ctx.shaders_3d.scene_depth_texture(ctx.active_shader_3d)
-    WinSys.set_custom_shader_3d_slot(ctx.handle, 8u32, dtex.id, dtex.gen)
     let aux = ctx.shaders_3d.aux_texture(ctx.active_shader_3d)
-    let params = ctx.shaders_3d.pack_params_1024(ctx.active_shader_3d)
-    if WinSys.set_custom_shader_3d(ctx.handle, bslot, bgen, aux.id, aux.gen, pack_win_scene3d(sc), params) == 0 {
+    let _ = ctx.shaders_3d.pack_params_1024_into(ctx.active_shader_3d, mut ctx.shader3d_params_scratch)
+    if WinSys.set_custom_shader_3d(ctx.handle, bslot, bgen, aux.id, aux.gen, pack_win_scene3d(sc), ctx.shader3d_params_scratch) == 0 {
         ctx.frame_failed = true
     }
+    ctx.c3d_pushed_active = true
 }
 
 /// Flushes pending draws and begins shadow-map rendering for the specified CSM cascade.
 pub fn WinContext.begin_shadow_cascade_3d(mut ctx: WinContext, cascade: u32, config: fletch_3d.CsmShadowConfig) needs { WinSys } {
+    ctx.u3d_dirty = true
     if ctx.frame_failed {
         ctx.shadow_active = false; ctx.shadow_failed = true; ctx.csm_cfg.enabled = false; ctx.shadow_cfg.enabled = false
+        ctx.ext_3d_dirty = true
         if ctx.d3d_active { ctx.sync_ext_3d() }
         return
     }
     ctx.flush()
     if ctx.frame_failed {
         ctx.shadow_active = false; ctx.shadow_failed = true; ctx.csm_cfg.enabled = false; ctx.shadow_cfg.enabled = false
+        ctx.ext_3d_dirty = true
         if ctx.d3d_active { ctx.sync_ext_3d() }
         return
     }
@@ -360,9 +425,11 @@ pub fn WinContext.begin_shadow_cascade_3d(mut ctx: WinContext, cascade: u32, con
         if WinSys.begin_shadow_cascade_3d(ctx.handle, if cascade == 0u32 { 0u32 } else { 1u32 }, sz, env) == 0 {
             ctx.shadow_active = false; ctx.shadow_failed = true; ctx.csm_cfg.enabled = false; ctx.shadow_cfg.enabled = false
             WinSys.shadow_clear(ctx.handle)
+            ctx.ext_3d_dirty = true
             ctx.sync_ext_3d()
             return
         }
+        ctx.ext_3d_dirty = true
         ctx.sync_ext_3d()
     }
 }
@@ -392,6 +459,8 @@ pub fn WinContext.load_shader_3d_wgsl(mut ctx: WinContext, id: str, source: str)
 pub fn WinContext.unload_shader_3d(mut ctx: WinContext, id: fletch_core.Shader3DId) -> bool needs { WinSys } {
     if ctx.active_shader_3d == id {
         ctx.active_shader_3d = fletch_core.Shader3DId.NONE
+        ctx.c3d_pushed_active = false
+        ctx.c3d_slots_dirty = true
         if ctx.d3d_active && ctx.handle != 0u64 { WinSys.clear_custom_shader_3d(ctx.handle) }
     }
     if ctx.d3d_active && ctx.handle != 0u64 {
@@ -408,9 +477,11 @@ pub fn WinContext.begin_shader_mode_3d(mut ctx: WinContext, id: fletch_core.Shad
     if ctx.shaders_3d.is_valid(id) {
         ctx.active_shader_3d = id
         ctx.active_shader_3d_time = time
+        if ctx.c3d_last_id != id { ctx.c3d_slots_dirty = true }
     } else {
         ctx.active_shader_3d = fletch_core.Shader3DId.NONE
-        if ctx.d3d_active && ctx.handle != 0u64 { WinSys.clear_custom_shader_3d(ctx.handle) }
+        if ctx.c3d_pushed_active && ctx.d3d_active && ctx.handle != 0u64 { WinSys.clear_custom_shader_3d(ctx.handle) }
+        ctx.c3d_pushed_active = false
     }
 }
 
@@ -418,11 +489,13 @@ pub fn WinContext.begin_shader_mode_3d(mut ctx: WinContext, id: fletch_core.Shad
 pub fn WinContext.end_shader_mode_3d(mut ctx: WinContext) needs { WinSys } {
     ctx.flush_3d()
     ctx.active_shader_3d = fletch_core.Shader3DId.NONE
-    if ctx.d3d_active && ctx.handle != 0u64 { WinSys.clear_custom_shader_3d(ctx.handle) }
+    if ctx.c3d_pushed_active && ctx.d3d_active && ctx.handle != 0u64 { WinSys.clear_custom_shader_3d(ctx.handle) }
+    ctx.c3d_pushed_active = false
 }
 
 /// Flushes pending draws and begins rendering the directional shadow map pass.
 pub fn WinContext.begin_shadow_pass_3d(mut ctx: WinContext, config: fletch_3d.ShadowConfig) needs { WinSys } {
+    ctx.u3d_dirty = true
     ctx.flush()
     if ctx.handle == 0u64 || ctx.frame_failed || !is_d3d_live(ctx) {
         if ctx.d3d_active && !is_d3d_live(ctx) { ctx.frame_failed = true }
@@ -430,6 +503,7 @@ pub fn WinContext.begin_shadow_pass_3d(mut ctx: WinContext, config: fletch_3d.Sh
         ctx.shadow_failed = ctx.d3d_active
         ctx.shadow_cfg.enabled = false
         ctx.csm_cfg.enabled = false
+        ctx.ext_3d_dirty = true
         if ctx.d3d_active { ctx.sync_ext_3d() }
         return
     }
@@ -443,6 +517,7 @@ pub fn WinContext.begin_shadow_pass_3d(mut ctx: WinContext, config: fletch_3d.Sh
     }
     let env = pack_win_env(ctx.shadow_cfg, ctx.skybox, ctx.has_ibl, ctx.batch3d.pbr_maps.occlusion_strength)
     ctx.csm_cfg.enabled = false
+    ctx.ext_3d_dirty = true
     ctx.sync_ext_3d()
     if WinSys.shadow_begin(ctx.handle, sz, env) == 0 {
         ctx.shadow_active = false
@@ -457,6 +532,7 @@ pub fn WinContext.begin_shadow_pass_3d(mut ctx: WinContext, config: fletch_3d.Sh
 
 /// Flushes shadow-pass geometry and exits the active shadow render pass.
 pub fn WinContext.end_shadow_pass_3d(mut ctx: WinContext) needs { WinSys } {
+    ctx.u3d_dirty = true
     if ctx.shadow_failed {
         ctx.batch3d.clear_geometry()
         ctx.shadow_active = false
@@ -472,6 +548,7 @@ pub fn WinContext.end_shadow_pass_3d(mut ctx: WinContext) needs { WinSys } {
         ctx.csm_cfg.enabled = false
         if ctx.d3d_active {
             WinSys.shadow_clear(ctx.handle)
+            ctx.ext_3d_dirty = true
             ctx.sync_ext_3d()
         }
         return
@@ -481,6 +558,7 @@ pub fn WinContext.end_shadow_pass_3d(mut ctx: WinContext) needs { WinSys } {
         ctx.shadow_cfg.enabled = false
         ctx.csm_cfg.enabled = false
         WinSys.shadow_clear(ctx.handle)
+        ctx.ext_3d_dirty = true
         ctx.sync_ext_3d()
     }
 }
@@ -520,14 +598,7 @@ pub fn WinContext.set_env_map_3d(mut ctx: WinContext, tex: fletch_core.TextureId
     }
 }
 
-priv fn pack_tangents_f32(tangs: [math.Vec4]) -> Vec<f32> {
-    let out: Vec<f32> = Vec.with_capacity(tangs.len() * 4u64)
-    for i in 0..tangs.len() {
-        let t = tangs[i]
-        out.push(t.x); out.push(t.y); out.push(t.z); out.push(t.w)
-    }
-    out
-}
+
 
 /// Renders the procedural skybox/atmosphere using the active camera and `Skybox3D` config.
 pub fn WinContext.draw_skybox_3d(mut ctx: WinContext, sky: fletch_3d.Skybox3D) needs { WinSys } {
@@ -547,17 +618,27 @@ pub fn WinContext.draw_skybox_3d(mut ctx: WinContext, sky: fletch_3d.Skybox3D) n
         let saved_bm = ctx.blend_mode
         let s_hi = std.f32.max(cam.z_far * 0.92f32, 0.5f32)
         let s = std.f32.clamp(cam.z_far * 0.85f32, std.f32.min(std.f32.max(cam.z_near * 2.0f32, 0.5f32), s_hi), s_hi)
-        let dome = fletch_3d.gen_sky_dome_mesh(16u32, 32u32)
+        if ctx.sky_dome_mesh.is_none() || !ctx.is_mesh_gpu_valid(ctx.sky_dome_mesh) {
+            let dome = fletch_3d.gen_sky_dome_mesh(16u32, 32u32)
+            ctx.sky_dome_mesh = ctx.load_mesh_gpu(dome)
+        }
         let xf = math.Mat4.from_scale_rotation_translation(math.Vec3.new(s, s, s), math.Quat.IDENTITY, cam.position)
         let insts: [fletch_3d.Instance3D; 1] = [fletch_3d.Instance3D.from_transform(xf, fletch_core.WHITE)]
         WinSys.set_blend_mode(ctx.handle, 0u32)
         ctx.begin_render_state_3d(fletch_core.RenderState3D { depth_test: .LessEqual, depth_write: false, cull_mode: .None, blend_mode: .Alpha })
         ctx.active_shader_3d = sky.sky_shader
         ctx.active_shader_3d_time = sky.time_sec
-        ctx.draw_mesh_instanced_3d(dome, insts, fletch_core.TextureId.NONE)
+        if !ctx.sky_dome_mesh.is_none() {
+            ctx.draw_mesh_gpu_instanced(ctx.sky_dome_mesh, insts, fletch_core.TextureId.NONE)
+        } else {
+            let dome = fletch_3d.gen_sky_dome_mesh(16u32, 32u32)
+            ctx.draw_mesh_instanced_3d(dome, insts, fletch_core.TextureId.NONE)
+        }
         ctx.flush_3d()
         ctx.active_shader_3d = saved_sh
         ctx.active_shader_3d_time = saved_t
+        ctx.c3d_slots_dirty = true
+        ctx.c3d_pushed_active = !saved_sh.is_none()
         if saved_sh.is_none() { WinSys.clear_custom_shader_3d(ctx.handle) }
         WinSys.set_blend_mode(ctx.handle, blend_mode_code(saved_bm))
         if saved_rs_active { ctx.begin_render_state_3d(saved_rs) } else { ctx.end_render_state_3d() }
@@ -590,7 +671,7 @@ pub fn WinContext.draw_mesh_instanced_3d(
     texture: fletch_core.TextureId,
 ) needs { WinSys } {
     if ctx.frame_failed || ctx.shadow_failed || instances.len() == 0u64 || mesh.indices.len() == 0u64 { return }
-    if !is_d3d_live(ctx) {
+    if !ctx.d3d_active || ctx.handle == 0u64 {
         if ctx.d3d_active { ctx.frame_failed = true }
         return
     }
@@ -600,24 +681,11 @@ pub fn WinContext.draw_mesh_instanced_3d(
     }
     ctx.flush_3d()
     if ctx.frame_failed { return }
-    ctx.v3_scratch.clear()
-    for i in 0..mesh.vertices.len() {
-        let v = mesh.vertices[i]
-        ctx.v3_scratch.push(WinVertex3D {
-            px: v.pos.x, py: v.pos.y, pz: v.pos.z,
-            nx: v.normal.x, ny: v.normal.y, nz: v.normal.z,
-            u: v.uv.x, v: v.uv.y,
-            rgba: pack_rgba_u32(v.color),
-        })
-    }
-    let sz = ctx.active_size()
-    let aspect = if sz.1 > 0u32 { sz.0.to_f32() / sz.1.to_f32() } else { 1.0f32 }
-    let vp = cam.view_projection(aspect)
-    let live_maps = live_win_pbr_maps(ctx.handle, is_d3d_live(ctx), ctx.batch3d.pbr_maps)
+    let (aw, ah) = ctx.active_size()
     ctx.sync_ext_3d()
-    ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, sz.0, sz.1)
+    ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, aw, ah)
     if ctx.frame_failed { return }
-    let u = build_win_uniforms_3d(ctx, cam, vp, live_maps)
+    let u = ctx.resolve_uniforms_3d(cam, aw, ah)
     let cmds: [WinDrawCmd; 1] = [WinDrawCmd {
         first_index: 0u32,
         index_count: mesh.indices.len().to_u32(),
@@ -625,10 +693,9 @@ pub fn WinContext.draw_mesh_instanced_3d(
         tex_gen: texture.gen,
     }]
     if !ctx.active_shader_3d.is_none() && ctx.shaders_3d.uses_tangent(ctx.active_shader_3d) && mesh.tangents.len() == mesh.vertices.len() && mesh.tangents.len() > 0u64 {
-        let tf = pack_tangents_f32(mesh.tangents)
-        WinSys.set_pending_tangents(ctx.handle, tf)
+        WinSys.set_pending_tangents(ctx.handle, mesh.tangents)
     }
-    if WinSys.submit_batch_3d_inst(ctx.handle, ctx.v3_scratch, mesh.indices, cmds, instances, u) == 0 {
+    if WinSys.submit_batch_3d_inst(ctx.handle, mesh.vertices, mesh.indices, cmds, instances, u) == 0 {
         ctx.frame_failed = true
     }
 }
@@ -638,24 +705,13 @@ pub fn WinContext.load_mesh_gpu(mut ctx: WinContext, mesh: fletch_3d.Mesh3D) -> 
     if !is_d3d_live(ctx) || !fletch_3d.validate_gpu_mesh_indices(mesh.indices, mesh.vertices.len()) {
         return fletch_core.GpuMeshId.NONE
     }
-    ctx.v3_scratch.clear()
-    for i in 0..mesh.vertices.len() {
-        let v = mesh.vertices[i]
-        ctx.v3_scratch.push(WinVertex3D {
-            px: v.pos.x, py: v.pos.y, pz: v.pos.z,
-            nx: v.normal.x, ny: v.normal.y, nz: v.normal.z,
-            u: v.uv.x, v: v.uv.y,
-            rgba: pack_rgba_u32(v.color),
-        })
-    }
-    let packed = WinSys.mesh_create(ctx.handle, ctx.v3_scratch, mesh.indices)
+    let packed = WinSys.mesh_create(ctx.handle, mesh.vertices, mesh.indices)
     if packed == 0u64 { return fletch_core.GpuMeshId.NONE }
     let slot = (packed & 0xFFFFFFFFu64).to_u32()
     let gen = (packed >> 32u64).to_u32()
     if gen == 0u32 { return fletch_core.GpuMeshId.NONE }
     if mesh.tangents.len() == mesh.vertices.len() && mesh.tangents.len() > 0u64 {
-        let tf = pack_tangents_f32(mesh.tangents)
-        if WinSys.mesh_set_tangents(ctx.handle, slot, gen, tf) == 0 {
+        if WinSys.mesh_set_tangents(ctx.handle, slot, gen, mesh.tangents) == 0 {
             let _ = WinSys.mesh_destroy(ctx.handle, slot, gen)
             ctx.frame_failed = true
             return fletch_core.GpuMeshId.NONE
@@ -675,20 +731,9 @@ pub fn WinContext.update_mesh_gpu(mut ctx: WinContext, id: fletch_core.GpuMeshId
         return false
     }
     ctx.flush_3d()
-    ctx.v3_scratch.clear()
-    for i in 0..mesh.vertices.len() {
-        let v = mesh.vertices[i]
-        ctx.v3_scratch.push(WinVertex3D {
-            px: v.pos.x, py: v.pos.y, pz: v.pos.z,
-            nx: v.normal.x, ny: v.normal.y, nz: v.normal.z,
-            u: v.uv.x, v: v.uv.y,
-            rgba: pack_rgba_u32(v.color),
-        })
-    }
-    let ok = WinSys.mesh_update(ctx.handle, id.id, id.gen, ctx.v3_scratch, mesh.indices) != 0
+    let ok = WinSys.mesh_update(ctx.handle, id.id, id.gen, mesh.vertices, mesh.indices) != 0
     if ok && mesh.tangents.len() == mesh.vertices.len() && mesh.tangents.len() > 0u64 {
-        let tf = pack_tangents_f32(mesh.tangents)
-        if WinSys.mesh_set_tangents(ctx.handle, id.id, id.gen, tf) == 0 {
+        if WinSys.mesh_set_tangents(ctx.handle, id.id, id.gen, mesh.tangents) == 0 {
             ctx.frame_failed = true
             return false
         }
@@ -746,25 +791,21 @@ pub fn WinContext.draw_mesh_gpu_instanced(
     texture: fletch_core.TextureId,
 ) needs { WinSys } {
     if ctx.frame_failed || ctx.shadow_failed || id.gen == 0u32 || instances.len() == 0u64 { return }
-    if !is_d3d_live(ctx) {
+    if !ctx.d3d_active || ctx.handle == 0u64 {
         if ctx.d3d_active { ctx.frame_failed = true }
         return
     }
-    if !ctx.is_mesh_gpu_valid(id) { return }
     let cam = match ctx.batch3d.camera {
         .Some(c) => c,
         .None => if ctx.shadow_active { fletch_3d.Camera3D { position: math.Vec3.ZERO } } else { return },
     }
     ctx.flush_3d()
     if ctx.frame_failed { return }
-    let sz = ctx.active_size()
-    let aspect = if sz.1 > 0u32 { sz.0.to_f32() / sz.1.to_f32() } else { 1.0f32 }
-    let vp = cam.view_projection(aspect)
-    let live_maps = live_win_pbr_maps(ctx.handle, is_d3d_live(ctx), ctx.batch3d.pbr_maps)
+    let (aw, ah) = ctx.active_size()
     ctx.sync_ext_3d()
-    ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, sz.0, sz.1)
+    ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, aw, ah)
     if ctx.frame_failed { return }
-    let u = build_win_uniforms_3d(ctx, cam, vp, live_maps)
+    let u = ctx.resolve_uniforms_3d(cam, aw, ah)
     if WinSys.submit_mesh_3d(ctx.handle, id.id, id.gen, texture.id, texture.gen, instances, u) == 0 {
         ctx.frame_failed = true
     }
@@ -806,11 +847,10 @@ pub fn WinContext.draw_mesh_gpu_skinned_instanced(
         ctx.draw_mesh_gpu_instanced(id, instances, texture)
         return
     }
-    if ctx.frame_failed || ctx.shadow_failed || id.gen == 0u32 || instances.len() == 0u64 || !is_d3d_live(ctx) {
-        if ctx.d3d_active && !is_d3d_live(ctx) { ctx.frame_failed = true }
+    if ctx.frame_failed || ctx.shadow_failed || id.gen == 0u32 || instances.len() == 0u64 || !ctx.d3d_active || ctx.handle == 0u64 {
+        if ctx.d3d_active && ctx.handle == 0u64 { ctx.frame_failed = true }
         return
     }
-    if !ctx.is_mesh_gpu_valid(id) { return }
     if skin_mats.len() > fletch_3d.MAX_BONES {
         ctx.frame_failed = true
         return
@@ -821,21 +861,18 @@ pub fn WinContext.draw_mesh_gpu_skinned_instanced(
     }
     ctx.flush_3d()
     if ctx.frame_failed { return }
-    let sz = ctx.active_size()
-    let aspect = if sz.1 > 0u32 { sz.0.to_f32() / sz.1.to_f32() } else { 1.0f32 }
-    let vp = cam.view_projection(aspect)
-    let live_maps = live_win_pbr_maps(ctx.handle, is_d3d_live(ctx), ctx.batch3d.pbr_maps)
+    let (aw, ah) = ctx.active_size()
     ctx.sync_ext_3d()
-    ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, sz.0, sz.1)
+    ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, aw, ah)
     if ctx.frame_failed { return }
-    let u = build_win_uniforms_3d(ctx, cam, vp, live_maps)
-    let pal: [f32; 1024] = [0.0f32; 1024]
-    let packed = fletch_3d.pack_skin_palette_into(skin_mats, mut pal)
-    if packed == 0u64 {
+    let u = ctx.resolve_uniforms_3d(cam, aw, ah)
+    let flen = skin_mats.len() * 16u64
+    let packed = fletch_3d.pack_skin_palette_into(skin_mats, mut ctx.skin_scratch[0u64..flen])
+    if packed == 0u32 && skin_mats.len() > 0u64 {
         ctx.frame_failed = true
         return
     }
-    WinSys.set_pending_skin_palette(ctx.handle, pal)
+    WinSys.set_pending_skin_palette(ctx.handle, ctx.skin_scratch[0u64..flen])
     if WinSys.submit_mesh_3d(ctx.handle, id.id, id.gen, texture.id, texture.gen, instances, u) == 0 {
         ctx.frame_failed = true
     }
@@ -859,7 +896,7 @@ priv fn fnv1a_bytes(bytes: [u8]) -> u64 {
 
 /// Clears queued draws and fills the active render target with `c`.
 pub fn WinContext.clear(mut ctx: WinContext, c: fletch_core.Rgba) needs { WinSys } {
-    if ctx.handle != 0u64 { WinSys.clear_2d(ctx.handle) }
+    if ctx.handle != 0u64 { WinSys.clear_2d(ctx.handle); ctx.has_staged_2d = false }
     ctx.batch3d.clear()
     ctx.clear_color = c
     if ctx.handle == 0u64 { return }
@@ -871,6 +908,7 @@ pub fn WinContext.clear(mut ctx: WinContext, c: fletch_core.Rgba) needs { WinSys
         ctx.csm_cfg.enabled = false
         if ctx.d3d_active {
             WinSys.shadow_clear(ctx.handle)
+            ctx.ext_3d_dirty = true
             ctx.sync_ext_3d()
         }
     }
@@ -884,16 +922,6 @@ pub fn WinContext.flush_3d(mut ctx: WinContext) needs { WinSys } {
         .Some(c) => c,
         .None => if ctx.shadow_active { fletch_3d.Camera3D { position: math.Vec3.ZERO } } else { return },
     }
-    ctx.v3_scratch.clear()
-    for i in 0..ctx.batch3d.vertices.len() {
-        let v = ctx.batch3d.vertices[i]
-        ctx.v3_scratch.push(WinVertex3D {
-            px: v.pos.x, py: v.pos.y, pz: v.pos.z,
-            nx: v.normal.x, ny: v.normal.y, nz: v.normal.z,
-            u: v.uv.x, v: v.uv.y,
-            rgba: pack_rgba_u32(v.color),
-        })
-    }
     ctx.cmd_scratch.clear()
     for i in 0..ctx.batch3d.commands.len() {
         let cmd = ctx.batch3d.commands[i]
@@ -905,18 +933,14 @@ pub fn WinContext.flush_3d(mut ctx: WinContext) needs { WinSys } {
         })
     }
     let (aw, ah) = ctx.active_size()
-    let aspect = if ah > 0u32 { aw.to_f32() / ah.to_f32() } else { 1.0f32 }
-    let vp = cam.view_projection(aspect)
-    let live_maps = live_win_pbr_maps(ctx.handle, is_d3d_live(ctx), ctx.batch3d.pbr_maps)
     ctx.sync_ext_3d()
     ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, aw, ah)
     if ctx.frame_failed { ctx.batch3d.clear_geometry(); return }
-    let u = build_win_uniforms_3d(ctx, cam, vp, live_maps)
+    let u = ctx.resolve_uniforms_3d(cam, aw, ah)
     if !ctx.active_shader_3d.is_none() && ctx.shaders_3d.uses_tangent(ctx.active_shader_3d) && ctx.batch3d.tangents.len() == ctx.batch3d.vertices.len() && ctx.batch3d.tangents.len() > 0u64 {
-        let tf = pack_tangents_f32(ctx.batch3d.tangents)
-        WinSys.set_pending_tangents(ctx.handle, tf)
+        WinSys.set_pending_tangents(ctx.handle, ctx.batch3d.tangents)
     }
-    if WinSys.submit_batch_3d(ctx.handle, ctx.v3_scratch, ctx.batch3d.indices, ctx.cmd_scratch, u) == 0 {
+    if WinSys.submit_batch_3d(ctx.handle, ctx.batch3d.vertices, ctx.batch3d.indices, ctx.cmd_scratch, u) == 0 {
         ctx.frame_failed = true
     }
     ctx.batch3d.clear_geometry()
@@ -926,9 +950,12 @@ pub fn WinContext.flush_3d(mut ctx: WinContext) needs { WinSys } {
 pub fn WinContext.flush(mut ctx: WinContext) needs { WinSys } {
     ctx.flush_3d()
     if ctx.handle == 0u64 || ctx.frame_failed {
-        if ctx.handle != 0u64 { WinSys.clear_2d(ctx.handle) }
+        if ctx.handle != 0u64 { WinSys.clear_2d(ctx.handle); ctx.has_staged_2d = false }
+        ctx.has_staged_2d = false
         return
     }
+    if !ctx.has_staged_2d { return }
+    ctx.has_staged_2d = false
     if WinSys.flush_2d(ctx.handle) == 0 {
         ctx.frame_failed = true
     }
@@ -1041,6 +1068,8 @@ pub fn WinContext.unload_texture(mut ctx: WinContext, id: fletch_core.TextureId)
     if ctx.handle == 0u64 || id.is_none() { return false }
     ctx.flush()
     ctx.pbr_maps_dirty = true
+    ctx.u3d_dirty = true
+    ctx.c3d_slots_dirty = true
     WinSys.tex_destroy(ctx.handle, id.id, id.gen) != 0
 }
 
@@ -1115,6 +1144,9 @@ pub fn WinContext.copy_render_texture_color(mut ctx: WinContext, src: fletch_cor
 pub fn WinContext.unload_render_texture(mut ctx: WinContext, rt: fletch_core.RenderTextureId) -> bool needs { WinSys } {
     if ctx.handle == 0u64 || rt.is_none() { return false }
     ctx.flush()
+    ctx.pbr_maps_dirty = true
+    ctx.u3d_dirty = true
+    ctx.c3d_slots_dirty = true
     WinSys.rt_destroy(ctx.handle, rt.id, rt.gen) != 0
 }
 
@@ -1143,6 +1175,7 @@ pub fn WinContext.begin_texture_mode(mut ctx: WinContext, rt: fletch_core.Render
     }
     if WinSys.rt_begin(ctx.handle, rt.id, rt.gen) != 0 {
         ctx.target_stack.push(rt)
+        ctx.u3d_dirty = true
     } else {
         ctx.rt_skip_depth = ctx.rt_skip_depth + 1u32
     }
@@ -1155,8 +1188,9 @@ pub fn WinContext.end_texture_mode(mut ctx: WinContext) needs { WinSys } {
         return
     }
     if ctx.handle == 0u64 || ctx.target_stack.len() == 0u64 { return }
+    ctx.u3d_dirty = true
     if ctx.frame_failed {
-        if ctx.handle != 0u64 { WinSys.clear_2d(ctx.handle) }
+        if ctx.handle != 0u64 { WinSys.clear_2d(ctx.handle); ctx.has_staged_2d = false }
         ctx.batch3d.clear()
         WinSys.rt_pop_discard(ctx.handle)
         let _ = ctx.target_stack.try_pop()
@@ -1164,7 +1198,7 @@ pub fn WinContext.end_texture_mode(mut ctx: WinContext) needs { WinSys } {
     }
     ctx.flush()
     if ctx.frame_failed {
-        if ctx.handle != 0u64 { WinSys.clear_2d(ctx.handle) }
+        if ctx.handle != 0u64 { WinSys.clear_2d(ctx.handle); ctx.has_staged_2d = false }
         ctx.batch3d.clear()
         WinSys.rt_pop_discard(ctx.handle)
         let _ = ctx.target_stack.try_pop()
@@ -1247,15 +1281,17 @@ pub fn WinContext.draw_shader_impl(
     ctx.flush()
     if ctx.frame_failed { return }
     let sz = ctx.active_size()
-    let .Some((frame_bytes, params_bytes)) = ctx.shaders.pack_uniforms(id, sz.0, sz.1, time, 1.0f32, math.Vec2.new(0.5f32, 0.5f32), seed) else { return }
+    let .Some(farr) = ctx.shaders.pack_uniforms_into(id, sz.0, sz.1, time, 1.0f32, math.Vec2.new(0.5f32, 0.5f32), seed, mut ctx.shader_params_scratch) else { return }
+    ctx.shader_frame_scratch.clear()
+    for fi in 0..32u64 { ctx.shader_frame_scratch.push(farr[fi]) }
     match dst {
         .Some(r) => {
-            if WinSys.shader_draw(ctx.handle, bslot, bgen, frame_bytes, params_bytes, 1, r.x, r.y, r.w, r.h) == 0 {
+            if WinSys.shader_draw(ctx.handle, bslot, bgen, ctx.shader_frame_scratch, ctx.shader_params_scratch, 1, r.x, r.y, r.w, r.h) == 0 {
                 ctx.frame_failed = true
             }
         }
         .None => {
-            if WinSys.shader_draw(ctx.handle, bslot, bgen, frame_bytes, params_bytes, 0, 0.0f32, 0.0f32, 0.0f32, 0.0f32) == 0 {
+            if WinSys.shader_draw(ctx.handle, bslot, bgen, ctx.shader_frame_scratch, ctx.shader_params_scratch, 0, 0.0f32, 0.0f32, 0.0f32, 0.0f32) == 0 {
                 ctx.frame_failed = true
             }
         }
@@ -1293,8 +1329,10 @@ priv fn WinContext.draw_shader_texture_depth_flags(
     ctx.flush()
     if ctx.frame_failed { return }
     let sz = ctx.active_size()
-    let .Some((frame_bytes, params_bytes)) = ctx.shaders.pack_uniforms(id, sz.0, sz.1, time, 1.0f32, math.Vec2.new(0.5f32, 0.5f32), seed) else { return }
-    if WinSys.shader_draw_tex_depth(ctx.handle, bslot, bgen, tex.id, tex.gen, depth_tex.id, depth_tex.gen, frame_bytes, params_bytes, has_dst, dst.x, dst.y, dst.w, dst.h) == 0 {
+    let .Some(farr) = ctx.shaders.pack_uniforms_into(id, sz.0, sz.1, time, 1.0f32, math.Vec2.new(0.5f32, 0.5f32), seed, mut ctx.shader_params_scratch) else { return }
+    ctx.shader_frame_scratch.clear()
+    for fi in 0..32u64 { ctx.shader_frame_scratch.push(farr[fi]) }
+    if WinSys.shader_draw_tex_depth(ctx.handle, bslot, bgen, tex.id, tex.gen, depth_tex.id, depth_tex.gen, ctx.shader_frame_scratch, ctx.shader_params_scratch, has_dst, dst.x, dst.y, dst.w, dst.h) == 0 {
         ctx.frame_failed = true
     }
 }
@@ -1336,9 +1374,10 @@ pub fn WinContext.draw_shader_quads_impl(
     ctx.flush()
     if ctx.frame_failed { return }
     let sz = ctx.active_size()
-    let .Some((frame_bytes, params_bytes)) = ctx.shaders.pack_uniforms(id, sz.0, sz.1, time, 1.0f32, math.Vec2.new(0.5f32, 0.5f32), seed) else { return }
-    let packed = fletch_2d.pack_shader_quads_f32(quads)
-    if WinSys.shader_draw_quads(ctx.handle, bslot, bgen, tex.id, tex.gen, frame_bytes, params_bytes, packed) == 0 {
+    let .Some(farr) = ctx.shaders.pack_uniforms_into(id, sz.0, sz.1, time, 1.0f32, math.Vec2.new(0.5f32, 0.5f32), seed, mut ctx.shader_params_scratch) else { return }
+    ctx.shader_frame_scratch.clear()
+    for fi in 0..32u64 { ctx.shader_frame_scratch.push(farr[fi]) }
+    if WinSys.shader_draw_quads(ctx.handle, bslot, bgen, tex.id, tex.gen, ctx.shader_frame_scratch, ctx.shader_params_scratch, quads) == 0 {
         ctx.frame_failed = true
     }
 }
@@ -1411,7 +1450,7 @@ pub fn WinContext.snapshot_image(mut ctx: WinContext) -> image.Image needs { Win
         }
     }
     if ctx.frame_failed {
-        if ctx.handle != 0u64 { WinSys.clear_2d(ctx.handle) }
+        if ctx.handle != 0u64 { WinSys.clear_2d(ctx.handle); ctx.has_staged_2d = false }
         ctx.batch3d.clear()
         while ctx.target_stack.len() > 0u64 {
             if ctx.handle != 0u64 {
@@ -1425,7 +1464,7 @@ pub fn WinContext.snapshot_image(mut ctx: WinContext) -> image.Image needs { Win
     }
     ctx.flush()
     if ctx.frame_failed {
-        if ctx.handle != 0u64 { WinSys.clear_2d(ctx.handle) }
+        if ctx.handle != 0u64 { WinSys.clear_2d(ctx.handle); ctx.has_staged_2d = false }
         ctx.batch3d.clear()
     }
     while ctx.target_stack.len() > 0u64 {
@@ -1559,6 +1598,7 @@ pub fn WinContext.end_mode_2d(mut ctx: WinContext) needs { WinSys } {
 /// Appends a single 2D triangle to the active 2D batch.
 pub fn WinContext.push_triangle_2d(mut ctx: WinContext, v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, texture: fletch_core.TextureId) needs { WinSys } {
     if ctx.handle == 0u64 || ctx.frame_failed { return }
+    ctx.has_staged_2d = true
     if WinSys.push_triangle_2d(ctx.handle, v0, v1, v2, texture.id, texture.gen) == 0 {
         ctx.frame_failed = true
     }
@@ -1567,6 +1607,7 @@ pub fn WinContext.push_triangle_2d(mut ctx: WinContext, v0: fletch_2d.Vertex2D, 
 /// Appends a 2D textured quad to the active 2D batch.
 pub fn WinContext.push_quad_2d(mut ctx: WinContext, v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, v3: fletch_2d.Vertex2D, texture: fletch_core.TextureId) needs { WinSys } {
     if ctx.handle == 0u64 || ctx.frame_failed { return }
+    ctx.has_staged_2d = true
     if WinSys.push_quad_2d(ctx.handle, v0, v1, v2, v3, texture.id, texture.gen) == 0 {
         ctx.frame_failed = true
     }
@@ -1575,6 +1616,7 @@ pub fn WinContext.push_quad_2d(mut ctx: WinContext, v0: fletch_2d.Vertex2D, v1: 
 /// Appends an indexed 2D triangle mesh to the active 2D batch.
 pub fn WinContext.push_mesh_2d(mut ctx: WinContext, vertices: [fletch_2d.Vertex2D], indices: [u32], texture: fletch_core.TextureId) needs { WinSys } {
     if ctx.handle == 0u64 || ctx.frame_failed { return }
+    ctx.has_staged_2d = true
     if WinSys.push_mesh_2d(ctx.handle, vertices, indices, texture.id, texture.gen) == 0 {
         ctx.frame_failed = true
     }
@@ -1583,6 +1625,7 @@ pub fn WinContext.push_mesh_2d(mut ctx: WinContext, vertices: [fletch_2d.Vertex2
 priv fn WinContext.begin_mode_3d_impl(mut ctx: WinContext, camera: fletch_3d.Camera3D) needs { WinSys } {
     ctx.flush()
     ctx.batch3d.begin_camera(camera)
+    ctx.u3d_dirty = true
 }
 
 priv fn WinContext.end_mode_3d_impl(mut ctx: WinContext) needs { WinSys } {
@@ -1592,12 +1635,17 @@ priv fn WinContext.end_mode_3d_impl(mut ctx: WinContext) needs { WinSys } {
     ctx.render_state_3d_active = false
     ctx.batch3d.set_material_maps(fletch_3d.PbrMaterialMaps.default())
     ctx.pbr_maps_dirty = true
+    ctx.ext_3d_dirty = true
+    ctx.c3d_pushed_active = false
+    ctx.c3d_slots_dirty = true
+    ctx.u3d_dirty = true
     ctx.batch3d.set_material_ext(fletch_3d.Material3DExt.default())
     ctx.batch3d.set_material(fletch_3d.Material3D.default())
     if ctx.d3d_active {
         WinSys.clear_custom_shader_3d(ctx.handle)
         WinSys.set_material_maps(ctx.handle, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
         WinSys.set_render_state_3d(ctx.handle, 0u32, 1u32, 0u32, 0u32)
+        ctx.ext_3d_dirty = true
         ctx.sync_ext_3d()
     }
     ctx.batch3d.end_camera()
@@ -1607,9 +1655,10 @@ priv fn WinContext.set_material_maps_3d_impl(mut ctx: WinContext, maps: fletch_3
     if maps == ctx.batch3d.pbr_maps && !ctx.pbr_maps_dirty { return }
     ctx.flush_3d()
     ctx.batch3d.set_material_maps(maps)
-    ctx.pbr_maps_dirty = false
+    ctx.pbr_maps_dirty = true
+    ctx.u3d_dirty = true
     if ctx.d3d_active {
-        let live = live_win_pbr_maps(ctx.handle, is_d3d_live(ctx), maps)
+        let live = ctx.resolve_live_pbr_maps()
         WinSys.set_material_maps(
             ctx.handle,
             live.normal_map.id, live.normal_map.gen,
@@ -1633,28 +1682,33 @@ priv fn WinContext.push_mesh_3d_impl(mut ctx: WinContext, mesh: fletch_3d.Mesh3D
 priv fn WinContext.set_material_ext_3d_impl(mut ctx: WinContext, ext: fletch_3d.Material3DExt) needs { WinSys } {
     ctx.flush_3d()
     ctx.batch3d.set_material_ext(ext)
+    ctx.ext_3d_dirty = true
     ctx.sync_ext_3d()
 }
 
 priv fn WinContext.set_fog_3d_impl(mut ctx: WinContext, fog: fletch_3d.Fog3D) needs { WinSys } {
     ctx.flush_3d()
     ctx.batch3d.set_fog(fog)
+    ctx.ext_3d_dirty = true
     ctx.sync_ext_3d()
 }
 
 priv fn WinContext.set_extra_lights_3d_impl(mut ctx: WinContext, extra: fletch_3d.ExtraLights3D) needs { WinSys } {
     ctx.flush_3d()
     ctx.batch3d.set_extra_lights(extra)
+    ctx.ext_3d_dirty = true
     ctx.sync_ext_3d()
 }
 
 priv fn WinContext.begin_blend_mode_impl(mut ctx: WinContext, mode: fletch_core.BlendMode) needs { WinSys } {
+    if ctx.blend_mode == mode { return }
     ctx.flush()
     WinSys.set_blend_mode(ctx.handle, blend_mode_code(mode))
     ctx.blend_mode = mode
 }
 
 priv fn WinContext.end_blend_mode_impl(mut ctx: WinContext) needs { WinSys } {
+    if ctx.blend_mode == .Alpha { return }
     ctx.flush()
     WinSys.set_blend_mode(ctx.handle, 0u32)
     ctx.blend_mode = .Alpha
@@ -1695,11 +1749,12 @@ priv fn WinContext.present_frame_impl(mut ctx: WinContext) needs { WinSys } {
         ctx.batch3d.clear_geometry()
         if ctx.d3d_active {
             WinSys.shadow_clear(ctx.handle)
+            ctx.ext_3d_dirty = true
             ctx.sync_ext_3d()
         }
     }
     if ctx.frame_failed {
-        if ctx.handle != 0u64 { WinSys.clear_2d(ctx.handle) }
+        if ctx.handle != 0u64 { WinSys.clear_2d(ctx.handle); ctx.has_staged_2d = false }
         ctx.batch3d.clear()
         while ctx.target_stack.len() > 0u64 {
             if ctx.handle != 0u64 { WinSys.rt_pop_discard(ctx.handle) }
@@ -1721,10 +1776,11 @@ priv fn WinContext.present_frame_impl(mut ctx: WinContext) needs { WinSys } {
     }
     ctx.rt_skip_depth = 0u32
     if ctx.frame_failed {
-        if ctx.handle != 0u64 { WinSys.clear_2d(ctx.handle) }
+        if ctx.handle != 0u64 { WinSys.clear_2d(ctx.handle); ctx.has_staged_2d = false }
         ctx.batch3d.clear()
         return
     }
+    ctx.has_staged_2d = false
     if WinSys.end_frame(ctx.handle) == 0 {
         ctx.frame_failed = true
     }
@@ -1745,9 +1801,9 @@ pub layer fletch_win.Offscreen(width: u32, height: u32): fletch_2d.Draw, fletch_
     fn flush() { Shared.with_mutex(state) { mut ctx => ctx.flush() } }
     fn begin_mode_3d(camera: fletch_3d.Camera3D) { Shared.with_mutex(state) { mut ctx => ctx.begin_mode_3d_impl(camera) } }
     fn end_mode_3d() { Shared.with_mutex(state) { mut ctx => ctx.end_mode_3d_impl() } }
-    fn set_light_3d(light: fletch_3d.DirLight) { Shared.with_mutex(state) { mut ctx => ctx.flush_3d(); ctx.batch3d.set_light(light) } }
-    fn set_light_rig_3d(rig: fletch_3d.LightRig) { Shared.with_mutex(state) { mut ctx => ctx.flush_3d(); ctx.batch3d.set_light_rig(rig) } }
-    fn set_material_3d(mat: fletch_3d.Material3D) { Shared.with_mutex(state) { mut ctx => ctx.flush_3d(); ctx.batch3d.set_material(mat) } }
+    fn set_light_3d(light: fletch_3d.DirLight) { Shared.with_mutex(state) { mut ctx => ctx.flush_3d(); ctx.batch3d.set_light(light); ctx.u3d_dirty = true } }
+    fn set_light_rig_3d(rig: fletch_3d.LightRig) { Shared.with_mutex(state) { mut ctx => ctx.flush_3d(); ctx.batch3d.set_light_rig(rig); ctx.u3d_dirty = true } }
+    fn set_material_3d(mat: fletch_3d.Material3D) { Shared.with_mutex(state) { mut ctx => ctx.flush_3d(); ctx.batch3d.set_material(mat); ctx.u3d_dirty = true } }
     fn set_material_maps_3d(maps: fletch_3d.PbrMaterialMaps) { Shared.with_mutex(state) { mut ctx => ctx.set_material_maps_3d_impl(maps) } }
     fn push_triangle_3d(v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut ctx => ctx.batch3d.push_triangle(v0, v1, v2, texture) } }
     fn push_quad_3d(v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, v3: fletch_3d.Vertex3D, texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut ctx => ctx.batch3d.push_quad(v0, v1, v2, v3, texture) } }
@@ -1785,9 +1841,9 @@ pub layer fletch_win.Offscreen(width: u32, height: u32): fletch_2d.Draw, fletch_
     fn set_shader_3d_vec4(id: fletch_core.Shader3DId, name: str, v: math.Vec4) -> bool { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec4(id, name, v) } }
     fn set_shader_3d_vec4_at(id: fletch_core.Shader3DId, name: str, index: u32, v: math.Vec4) -> bool { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec4_at(id, name, index, v) } }
     fn set_shader_3d_color(id: fletch_core.Shader3DId, name: str, c: fletch_core.Rgba) -> bool { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_color(id, name, c) } }
-    fn set_shader_3d_texture(id: fletch_core.Shader3DId, tex: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_aux_texture(id, tex) } }
-    fn set_shader_3d_texture_slot(id: fletch_core.Shader3DId, slot: u32, tex: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_aux_texture_slot(id, slot, tex) } }
-    fn set_shader_3d_scene_depth(id: fletch_core.Shader3DId, depth_tex: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_scene_depth_texture(id, depth_tex) } }
+    fn set_shader_3d_texture(id: fletch_core.Shader3DId, tex: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { mut ctx => { let ok = ctx.shaders_3d.set_aux_texture(id, tex); if ok { ctx.c3d_slots_dirty = true }; ok } } }
+    fn set_shader_3d_texture_slot(id: fletch_core.Shader3DId, slot: u32, tex: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { mut ctx => { let ok = ctx.shaders_3d.set_aux_texture_slot(id, slot, tex); if ok { ctx.c3d_slots_dirty = true }; ok } } }
+    fn set_shader_3d_scene_depth(id: fletch_core.Shader3DId, depth_tex: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { mut ctx => { let ok = ctx.shaders_3d.set_scene_depth_texture(id, depth_tex); if ok { ctx.c3d_slots_dirty = true }; ok } } }
     fn begin_shader_mode_3d(id: fletch_core.Shader3DId, time: f32) { Shared.with_mutex(state) { mut ctx => ctx.begin_shader_mode_3d(id, time) } }
     fn end_shader_mode_3d() { Shared.with_mutex(state) { mut ctx => ctx.end_shader_mode_3d() } }
     fn load_texture_from_image(img: image.Image) -> fletch_core.TextureId { Shared.with_mutex(state) { ctx => ctx.load_texture(img) } }
@@ -1866,9 +1922,9 @@ pub layer fletch_win.Window(title: str, width: u32, height: u32): fletch_2d.Draw
     fn flush() { Shared.with_mutex(state) { mut ctx => ctx.flush() } }
     fn begin_mode_3d(camera: fletch_3d.Camera3D) { Shared.with_mutex(state) { mut ctx => ctx.begin_mode_3d_impl(camera) } }
     fn end_mode_3d() { Shared.with_mutex(state) { mut ctx => ctx.end_mode_3d_impl() } }
-    fn set_light_3d(light: fletch_3d.DirLight) { Shared.with_mutex(state) { mut ctx => ctx.flush_3d(); ctx.batch3d.set_light(light) } }
-    fn set_light_rig_3d(rig: fletch_3d.LightRig) { Shared.with_mutex(state) { mut ctx => ctx.flush_3d(); ctx.batch3d.set_light_rig(rig) } }
-    fn set_material_3d(mat: fletch_3d.Material3D) { Shared.with_mutex(state) { mut ctx => ctx.flush_3d(); ctx.batch3d.set_material(mat) } }
+    fn set_light_3d(light: fletch_3d.DirLight) { Shared.with_mutex(state) { mut ctx => ctx.flush_3d(); ctx.batch3d.set_light(light); ctx.u3d_dirty = true } }
+    fn set_light_rig_3d(rig: fletch_3d.LightRig) { Shared.with_mutex(state) { mut ctx => ctx.flush_3d(); ctx.batch3d.set_light_rig(rig); ctx.u3d_dirty = true } }
+    fn set_material_3d(mat: fletch_3d.Material3D) { Shared.with_mutex(state) { mut ctx => ctx.flush_3d(); ctx.batch3d.set_material(mat); ctx.u3d_dirty = true } }
     fn set_material_maps_3d(maps: fletch_3d.PbrMaterialMaps) { Shared.with_mutex(state) { mut ctx => ctx.set_material_maps_3d_impl(maps) } }
     fn push_triangle_3d(v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut ctx => ctx.batch3d.push_triangle(v0, v1, v2, texture) } }
     fn push_quad_3d(v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, v3: fletch_3d.Vertex3D, texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut ctx => ctx.batch3d.push_quad(v0, v1, v2, v3, texture) } }
@@ -1906,9 +1962,9 @@ pub layer fletch_win.Window(title: str, width: u32, height: u32): fletch_2d.Draw
     fn set_shader_3d_vec4(id: fletch_core.Shader3DId, name: str, v: math.Vec4) -> bool { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec4(id, name, v) } }
     fn set_shader_3d_vec4_at(id: fletch_core.Shader3DId, name: str, index: u32, v: math.Vec4) -> bool { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec4_at(id, name, index, v) } }
     fn set_shader_3d_color(id: fletch_core.Shader3DId, name: str, c: fletch_core.Rgba) -> bool { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_color(id, name, c) } }
-    fn set_shader_3d_texture(id: fletch_core.Shader3DId, tex: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_aux_texture(id, tex) } }
-    fn set_shader_3d_texture_slot(id: fletch_core.Shader3DId, slot: u32, tex: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_aux_texture_slot(id, slot, tex) } }
-    fn set_shader_3d_scene_depth(id: fletch_core.Shader3DId, depth_tex: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_scene_depth_texture(id, depth_tex) } }
+    fn set_shader_3d_texture(id: fletch_core.Shader3DId, tex: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { mut ctx => { let ok = ctx.shaders_3d.set_aux_texture(id, tex); if ok { ctx.c3d_slots_dirty = true }; ok } } }
+    fn set_shader_3d_texture_slot(id: fletch_core.Shader3DId, slot: u32, tex: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { mut ctx => { let ok = ctx.shaders_3d.set_aux_texture_slot(id, slot, tex); if ok { ctx.c3d_slots_dirty = true }; ok } } }
+    fn set_shader_3d_scene_depth(id: fletch_core.Shader3DId, depth_tex: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { mut ctx => { let ok = ctx.shaders_3d.set_scene_depth_texture(id, depth_tex); if ok { ctx.c3d_slots_dirty = true }; ok } } }
     fn begin_shader_mode_3d(id: fletch_core.Shader3DId, time: f32) { Shared.with_mutex(state) { mut ctx => ctx.begin_shader_mode_3d(id, time) } }
     fn end_shader_mode_3d() { Shared.with_mutex(state) { mut ctx => ctx.end_shader_mode_3d() } }
     fn load_texture_from_image(img: image.Image) -> fletch_core.TextureId { Shared.with_mutex(state) { ctx => ctx.load_texture(img) } }
@@ -2041,10 +2097,11 @@ pub layer fletch_win.Window(title: str, width: u32, height: u32): fletch_2d.Draw
                 ctx.batch3d.clear_geometry()
                 if ctx.d3d_active {
                     WinSys.shadow_clear(ctx.handle)
+                    ctx.ext_3d_dirty = true
                     ctx.sync_ext_3d()
                 }
             }
-            if ctx.handle != 0u64 { WinSys.clear_2d(ctx.handle) }
+            if ctx.handle != 0u64 { WinSys.clear_2d(ctx.handle); ctx.has_staged_2d = false }
             ctx.batch3d.clear()
             while ctx.target_stack.len() > 0u64 {
                 if ctx.handle != 0u64 { WinSys.rt_pop_discard(ctx.handle) }
@@ -2099,6 +2156,7 @@ pub layer fletch_win.Window(title: str, width: u32, height: u32): fletch_2d.Draw
                 if rw > 0u32 && rh > 0u32 {
                     ctx.width = rw
                     ctx.height = rh
+                    ctx.u3d_dirty = true
                 }
             }
         }

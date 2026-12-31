@@ -260,8 +260,8 @@ int32_t fletch_android_shader_draw_quads(
     size_t frame_len,
     const uint8_t *params_bytes,
     size_t params_len,
-    const float *quads_f32,
-    size_t quads_f32_len
+    const float *quads,
+    size_t quad_count
 );
 void fletch_android_clear_2d(uint64_t handle);
 int32_t fletch_android_push_triangle_2d(
@@ -398,8 +398,8 @@ int32_t fletch_android_mesh_update(
 );
 int32_t fletch_android_mesh_destroy(uint64_t handle, uint32_t slot, uint32_t gen);
 int32_t fletch_android_mesh_valid(uint64_t handle, uint32_t slot, uint32_t gen);
-void fletch_android_set_pending_tangents(uint64_t handle, const float *tangs, size_t float_count);
-int32_t fletch_android_mesh_set_tangents(uint64_t handle, uint32_t slot, uint32_t gen, const float *tangs, size_t float_count);
+void fletch_android_set_pending_tangents(uint64_t handle, const float *tangs, size_t vec4_count);
+int32_t fletch_android_mesh_set_tangents(uint64_t handle, uint32_t slot, uint32_t gen, const float *tangs, size_t vec4_count);
 void fletch_android_set_pending_skin_palette(uint64_t handle, const float *bones, size_t float_count);
 int32_t fletch_android_mesh_set_skin(uint64_t handle, uint32_t slot, uint32_t gen, const uint8_t *joints, size_t joint_count, const float *weights, size_t weight_count);
 int32_t fletch_android_submit_mesh_3d(
