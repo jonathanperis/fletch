@@ -74,13 +74,31 @@ for pkg in "${pure_pkgs[@]}"; do
 done
 echo "ok: all ${#pure_pkgs[@]} pure packages enforce caps: [], test_caps: [], zero ffi:"
 
-if grep -rnE '^pub (fn|service|layer).*needs .*std\.' pkg/{fletch,fletch_core,fletch_2d,fletch_3d,fletch_physics2d,fletch_physics3d,fletch_audio,fletch_ui,fletch_metal_core,fletch_vk}/*.blood >/dev/null 2>&1; then
-  echo "::error::Pure package leaks std.* effect in pub signature" >&2
-  exit 1
-fi
-echo "ok: zero std.* effect leaks in pure-package pub signatures"
+python3 - "${pure_pkgs[@]}" <<'PY'
+import glob, re, sys
+leaks = []
+for pkg in sys.argv[1:]:
+    for path in sorted(glob.glob(f"pkg/{pkg}/*.blood")):
+        if path.endswith("_tests.blood"):
+            continue
+        with open(path, "r", encoding="utf-8") as fh:
+            text = fh.read()
+        for m in re.finditer(r'(?m)^pub\s+(?:fn|service|layer)\b[^{;\n]*(?:\n[ \t]+[^({\n]*)*', text):
+            sig = m.group(0)
+            if re.search(r'\bneeds\b[\s\S]*\bstd\.', sig):
+                line = text.count("\n", 0, m.start()) + 1
+                leaks.append(f"{path}:{line}: {sig.splitlines()[0]}")
+if leaks:
+    for item in leaks:
+        print(f"::error::Pure package leaks std.* effect in pub signature: {item}", file=sys.stderr)
+    sys.exit(1)
+PY
+echo "ok: zero std.* effect leaks in all ${#pure_pkgs[@]} pure-package pub signatures"
 
 bash -n scripts/sync_shims.sh scripts/build-site-wasm.sh scripts/verify_prove_kernels.sh scripts/check_ci_invariants.sh scripts/install_blood.sh scripts/install_binaryen.sh scripts/retry.sh benchmarks/run_benchmarks.sh
+if command -v node >/dev/null 2>&1; then
+  node --check benchmarks/bench_wasm_cpu.mjs
+fi
 if command -v python3 >/dev/null 2>&1; then
   python3 -m py_compile scripts/check_png_parity.py
 fi

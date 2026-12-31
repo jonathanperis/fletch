@@ -10,7 +10,7 @@ Fletch pairs Raylib-style immediate-mode ergonomics with a strictly pure core (`
 
 ## Key Highlights
 
-- **Pure-core architecture (`caps: []`):** All 10 pure packages declare zero capabilities, zero FFI, and zero `std.*` effect leaks. Games test deterministically with `Headless.Software`, `Headless.Audio`, `std.Tape` property shrinking, and binary `"FRPL"` input replays without a window server or GPU.
+- **Pure-core architecture (`caps: []`):** All 10 pure engine packages plus zero-FFI `fletch_web` declare zero capabilities, zero FFI, and zero `std.*` effect leaks. Games test deterministically with `Headless.Software`, `Headless.Audio`, `std.Tape` property shrinking, and binary `"FRPL"` input replays without a window server or GPU.
 - **Modular 10-package pure DAG:** Depend only on what you ship — `fletch_audio` locks only `math` and `flac`; `fletch_physics2d` locks only `fletch_core` and `math`; `fletch_vk` and `fletch_metal_core` share pure GPU renderer wrappers across desktop/mobile backends; or depend on the thin `pkg/fletch` umbrella for everything.
 - **Single-source WGSL shaders:** Write 2D post-FX and 3D vertex/fragment shaders once in WGSL and emit MSL 3.x, GLSL 450, HLSL 5.0, WGSL, and GLSL ES 3.00 alongside CPU evaluation.
 - **Zero-import Wasm32:** Freestanding browser builds instantiate with `WebAssembly.instantiate(bytes, {})` — zero JS host imports, automatic WebGPU → WebGL2 → Canvas2D fallback, and streaming `AudioWorklet` output.
@@ -91,7 +91,7 @@ Callback names by backend: `fletch_mac_audio_pull_cb`, `fletch_ios_audio_pull_cb
 
 ## Package Architecture
 
-All 10 pure packages declare `caps: []`, `test_caps: []`, and zero FFI. See the live [API Reference](https://jonathanperis.dev/fletch/api/) for exact module breakdowns, signatures, and doc comments.
+All 10 pure engine packages (plus zero-FFI `fletch_web`) declare `caps: []`, `test_caps: []`, and zero FFI. See the live [API Reference](https://jonathanperis.dev/fletch/api/) for exact module breakdowns, signatures, and doc comments.
 
 | Package | Role | Direct Dependencies |
 |---|---|---|
