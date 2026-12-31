@@ -17,7 +17,7 @@ Fletch ships first-class tools to verify gameplay correctness, memory safety, ze
 
 ## Static Bounds-Check Proofs (`--prove`)
 
-Blood's `blood profile <fn> --prove` pass statically verifies array/slice indexing inside a function (run standalone, never mixed with other flags). Fletch enforces **`92` platform-independent hot-loop kernels at `0 checked`** on Linux CI using the canonical list in `ci/prove_kernels.txt`:
+Blood's `blood profile <fn> --prove` pass statically verifies array/slice indexing inside a function (run standalone, never mixed with other flags). Fletch enforces **`93` platform-independent hot-loop kernels at `0 checked`** on Linux CI using the canonical list in `ci/prove_kernels.txt`:
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"

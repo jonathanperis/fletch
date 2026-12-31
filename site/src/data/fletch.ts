@@ -151,7 +151,7 @@ export const SITE_META = {
   pixKey: '19362f78-50ac-49fc-ad02-a67527d15e5a',
   testCount: 624,
   propertyCount: 70,
-  proofCount: 92,
+  proofCount: 93,
   workloadCount: 91,
   sectionCount: 8,
 } as const;
@@ -806,6 +806,7 @@ export const PROVED_KERNELS: ProvedKernel[] = [
   { fn: 'fletch_audio.audio_apply_biquad_stereo', module: 'audio.blood', proved: 9, category: 'Rendering & Anim', note: 'stereo biquad filter kernel' },
   { fn: 'fletch_3d.pack_skin_weights_into', module: 'anim.blood', proved: 70, category: 'Rendering & Anim', note: 'GPU skin weight packer (20 B/vert)' },
   { fn: 'fletch_3d.pack_skin_palette_into', module: 'anim.blood', proved: 40, category: 'Rendering & Anim', note: 'GPU bone matrix palette packer' },
+  { fn: 'fletch_2d.fb_clear_rgba_simd', module: 'framebuffer.blood', proved: 20, category: 'Rendering & Anim', note: 'portable 16-pixel u8x32 RGBA8 clear' },
 ];
 
 export const PROOF_SAMPLE = {
@@ -815,7 +816,7 @@ export const PROOF_SAMPLE = {
 43 proved, 0 checked (100.0% loop-proved)
 
 # CI strict gate on Linux (ubuntu-24.04):
-grep -Eq '(^|[^0-9])[1-9][0-9]* proved([^0-9]|$)' && grep -Eq '(^|[^0-9])0 checked([^0-9]|$)'   # 92 / 92 kernels pass`,
+grep -Eq '(^|[^0-9])[1-9][0-9]* proved([^0-9]|$)' && grep -Eq '(^|[^0-9])0 checked([^0-9]|$)'   # 93 / 93 kernels pass`,
 } as const;
 
 export const BACKEND_TARGETS: BackendTarget[] = [
@@ -988,5 +989,5 @@ export const DOCS_NAV: DocNavEntry[] = [
   { slug: 'world-ai', title: 'Terrain, Navigation & AI', section: 'Physics & World', order: 8, shortDesc: 'TerrainField DDA, scatter, decals, Bvh3D, IK, TileMap2D, GridAStar, FlowField2D, and NavMesh3D.' },
   { slug: 'audio-input', title: 'Audio, Input & Replays', section: 'Audio, Platform & Proof', order: 9, shortDesc: 'Standalone audio codecs, voice stealing, pull threads, DSP, input/IME/OS services, and FRPL replays.' },
   { slug: 'backends', title: 'Backends & Web Deployment', section: 'Audio, Platform & Proof', order: 10, shortDesc: 'Tier-1/Tier-2 target matrix, native linking, zero-import Wasm32, WebGPU/WebGL2 fallback, and ThinLTO.' },
-  { slug: 'verification', title: 'Testing, Proofs & Benchmarks', section: 'Audio, Platform & Proof', order: 11, shortDesc: 'Headless testing, FRPL replays, property fuzzing, 92 proved kernels, and honest head-to-head benchmarks.' },
+  { slug: 'verification', title: 'Testing, Proofs & Benchmarks', section: 'Audio, Platform & Proof', order: 11, shortDesc: 'Headless testing, FRPL replays, property fuzzing, 93 proved kernels, and honest head-to-head benchmarks.' },
 ];
