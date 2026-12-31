@@ -154,12 +154,18 @@ priv fn nav3d_min_allowed_cost(f: view NavFilter3D) -> f32 {
     if found { best } else { 1.0f32 }
 }
 
+priv const NAV3D_GRID_DIM: u64 = 16u64
+
 /// Pure-Blood 3D convex navigation mesh with area masks, zero-alloc A*, and funnel smoothing.
 pub struct NavMesh3D {
     priv vertices: Vec<math.Vec3>
     priv polys: Vec<NavPoly3D>
     priv bounds_min: math.Vec3
     priv bounds_max: math.Vec3
+    priv grid_offsets: Vec<u32>
+    priv grid_polys: Vec<u32>
+    priv grid_inv_w: f32
+    priv grid_inv_h: f32
 }
 
 /// Returns an empty `NavMesh3D` instance.
@@ -169,6 +175,10 @@ pub fn NavMesh3D.empty() -> NavMesh3D {
         polys: [],
         bounds_min: math.Vec3.ZERO,
         bounds_max: math.Vec3.ZERO,
+        grid_offsets: [],
+        grid_polys: [],
+        grid_inv_w: 0.0f32,
+        grid_inv_h: 0.0f32,
     }
 }
 
@@ -237,6 +247,11 @@ pub fn NavMesh3D.translate(mut nav: NavMesh3D, offset: math.Vec3) -> bool {
         }
         nav.bounds_min = mn
         nav.bounds_max = mx
+        let (go, gp, iw, ih) = nav3d_build_grid(nav.polys, nav.bounds_min, nav.bounds_max)
+        nav.grid_offsets = go
+        nav.grid_polys = gp
+        nav.grid_inv_w = iw
+        nav.grid_inv_h = ih
     }
     true
 }
@@ -652,6 +667,69 @@ priv fn nav3d_link_adjacency(mut polys: Vec<NavPoly3D>) {
     }
 }
 
+priv fn nav3d_build_grid(polys: [NavPoly3D], bmin: math.Vec3, bmax: math.Vec3) -> (Vec<u32>, Vec<u32>, f32, f32) {
+    let pn = polys.len()
+    let span_x = bmax.x - bmin.x
+    let span_z = bmax.z - bmin.z
+    if pn < 16u64 || !std.f32.is_finite(span_x) || !std.f32.is_finite(span_z) || span_x <= 1e-5f32 || span_z <= 1e-5f32 {
+        return ([], [], 0.0f32, 0.0f32)
+    }
+    let dim = NAV3D_GRID_DIM
+    let dim_max_f = (dim - 1u64).to_f32()
+    let cells = dim * dim
+    let inv_w = dim.to_f32() / span_x
+    let inv_h = dim.to_f32() / span_z
+    let counts: Vec<u32> = Vec.filled(cells, 0u32)
+    for pi in 0..pn {
+        let poly = polys[pi]
+        let cx0 = std.f32.clamp(std.f32.floor((poly.aabb_min.x - bmin.x) * inv_w), 0.0f32, dim_max_f).to_u64()
+        let cx1 = std.f32.clamp(std.f32.floor((poly.aabb_max.x - bmin.x) * inv_w), 0.0f32, dim_max_f).to_u64()
+        let cz0 = std.f32.clamp(std.f32.floor((poly.aabb_min.z - bmin.z) * inv_h), 0.0f32, dim_max_f).to_u64()
+        let cz1 = std.f32.clamp(std.f32.floor((poly.aabb_max.z - bmin.z) * inv_h), 0.0f32, dim_max_f).to_u64()
+        let cz = cz0
+        while cz <= cz1 {
+            let row = cz * dim
+            let cx = cx0
+            while cx <= cx1 {
+                let ci = row + cx
+                counts[ci] = counts[ci] + 1u32
+                cx = cx + 1u64
+            }
+            cz = cz + 1u64
+        }
+    }
+    let offsets: Vec<u32> = Vec.filled(cells + 1u64, 0u32)
+    let total = 0u64
+    for ci in 0..cells {
+        offsets[ci] = total.to_u32()
+        total = total + counts[ci].to_u64()
+    }
+    offsets[cells] = total.to_u32()
+    let write_pos: Vec<u32> = offsets.clone()
+    let grid_polys: Vec<u32> = Vec.filled(total, 0u32)
+    for pi in 0..pn {
+        let poly = polys[pi]
+        let cx0 = std.f32.clamp(std.f32.floor((poly.aabb_min.x - bmin.x) * inv_w), 0.0f32, dim_max_f).to_u64()
+        let cx1 = std.f32.clamp(std.f32.floor((poly.aabb_max.x - bmin.x) * inv_w), 0.0f32, dim_max_f).to_u64()
+        let cz0 = std.f32.clamp(std.f32.floor((poly.aabb_min.z - bmin.z) * inv_h), 0.0f32, dim_max_f).to_u64()
+        let cz1 = std.f32.clamp(std.f32.floor((poly.aabb_max.z - bmin.z) * inv_h), 0.0f32, dim_max_f).to_u64()
+        let cz = cz0
+        while cz <= cz1 {
+            let row = cz * dim
+            let cx = cx0
+            while cx <= cx1 {
+                let ci = row + cx
+                let dst = write_pos[ci].to_u64()
+                grid_polys[dst] = pi.to_u32()
+                write_pos[ci] = write_pos[ci] + 1u32
+                cx = cx + 1u64
+            }
+            cz = cz + 1u64
+        }
+    }
+    (offsets, grid_polys, inv_w, inv_h)
+}
+
 priv fn nav3d_finalize(move vertices: Vec<math.Vec3>, move polys: Vec<NavPoly3D>) -> NavMesh3D {
     let _ = nav3d_compute_poly_bounds(vertices, mut polys)
     let bmin = math.Vec3.ZERO
@@ -670,11 +748,16 @@ priv fn nav3d_finalize(move vertices: Vec<math.Vec3>, move polys: Vec<NavPoly3D>
             if mx.z > bmax.z { bmax.z = mx.z }
         }
     }
+    let (grid_offsets, grid_polys, grid_inv_w, grid_inv_h) = nav3d_build_grid(polys, bmin, bmax)
     NavMesh3D {
         vertices,
         polys,
         bounds_min: bmin,
         bounds_max: bmax,
+        grid_offsets,
+        grid_polys,
+        grid_inv_w,
+        grid_inv_h,
     }
 }
 
@@ -1179,20 +1262,76 @@ pub fn NavMesh3D.find_nearest_poly(
     let best_poly = NAV3D_NONE
     let best_pos = math.Vec3.ZERO
     let best_d2 = std.f64.INFINITY
-    for pi in 0..nav.polys.len() {
-        let poly = nav.polys[pi]
-        if !filter.allows(poly.area) { continue }
-        if poly.aabb_max.x < qmin.x || poly.aabb_min.x > qmax.x { continue }
-        if poly.aabb_max.y < qmin.y || poly.aabb_min.y > qmax.y { continue }
-        if poly.aabb_max.z < qmin.z || poly.aabb_min.z > qmax.z { continue }
-        let (cp, d2) = nav3d_closest_on_poly_d2(nav, poly, pos)
-        if std.f32.abs(cp.x - pos.x) > ex + slack || std.f32.abs(cp.y - pos.y) > ey + slack || std.f32.abs(cp.z - pos.z) > ez + slack {
-            continue
+    let dim = NAV3D_GRID_DIM
+    let cells = dim * dim
+    if nav.grid_offsets.len() == cells + 1u64 && nav.grid_inv_w > 0.0f32 && nav.grid_inv_h > 0.0f32 {
+        if nav.bounds_max.x >= qmin.x && nav.bounds_min.x <= qmax.x
+            && nav.bounds_max.y >= qmin.y && nav.bounds_min.y <= qmax.y
+            && nav.bounds_max.z >= qmin.z && nav.bounds_min.z <= qmax.z
+        {
+            let dim_max_f = (dim - 1u64).to_f32()
+            let inv_w = nav.grid_inv_w
+            let inv_h = nav.grid_inv_h
+            let bmin_x = nav.bounds_min.x
+            let bmin_z = nav.bounds_min.z
+            let cx0 = std.f32.clamp(std.f32.floor((qmin.x - bmin_x) * inv_w), 0.0f32, dim_max_f).to_u64()
+            let cx1 = std.f32.clamp(std.f32.floor((qmax.x - bmin_x) * inv_w), 0.0f32, dim_max_f).to_u64()
+            let cz0 = std.f32.clamp(std.f32.floor((qmin.z - bmin_z) * inv_h), 0.0f32, dim_max_f).to_u64()
+            let cz1 = std.f32.clamp(std.f32.floor((qmax.z - bmin_z) * inv_h), 0.0f32, dim_max_f).to_u64()
+            let cz = cz0
+            while cz <= cz1 {
+                let row = cz * dim
+                let cx = cx0
+                while cx <= cx1 {
+                    let ci = row + cx
+                    let s0 = nav.grid_offsets[ci].to_u64()
+                    let s1 = nav.grid_offsets[ci + 1u64].to_u64()
+                    for gi in s0..s1 {
+                        let pi_u32 = nav.grid_polys[gi]
+                        let poly = nav.polys[pi_u32.to_u64()]
+                        if !filter.allows(poly.area) { continue }
+                        if poly.aabb_max.x < qmin.x || poly.aabb_min.x > qmax.x { continue }
+                        if poly.aabb_max.y < qmin.y || poly.aabb_min.y > qmax.y { continue }
+                        if poly.aabb_max.z < qmin.z || poly.aabb_min.z > qmax.z { continue }
+                        // Evaluate each overlapping polygon once at (max(cx0, pcx0), max(cz0, pcz0)).
+                        if cx > cx0 || cz > cz0 {
+                            let pcx0 = std.f32.clamp(std.f32.floor((poly.aabb_min.x - bmin_x) * inv_w), 0.0f32, dim_max_f).to_u64()
+                            let pcz0 = std.f32.clamp(std.f32.floor((poly.aabb_min.z - bmin_z) * inv_h), 0.0f32, dim_max_f).to_u64()
+                            if (cx != cx0 && cx != pcx0) || (cz != cz0 && cz != pcz0) {
+                                continue
+                            }
+                        }
+                        let (cp, d2) = nav3d_closest_on_poly_d2(nav, poly, pos)
+                        if std.f32.abs(cp.x - pos.x) > ex + slack || std.f32.abs(cp.y - pos.y) > ey + slack || std.f32.abs(cp.z - pos.z) > ez + slack {
+                            continue
+                        }
+                        if std.f64.is_finite(d2) && d2 < best_d2 {
+                            best_d2 = d2
+                            best_poly = pi_u32
+                            best_pos = cp
+                        }
+                    }
+                    cx = cx + 1u64
+                }
+                cz = cz + 1u64
+            }
         }
-        if std.f64.is_finite(d2) && d2 < best_d2 {
-            best_d2 = d2
-            best_poly = pi.to_u32()
-            best_pos = cp
+    } else {
+        for pi in 0..nav.polys.len() {
+            let poly = nav.polys[pi]
+            if !filter.allows(poly.area) { continue }
+            if poly.aabb_max.x < qmin.x || poly.aabb_min.x > qmax.x { continue }
+            if poly.aabb_max.y < qmin.y || poly.aabb_min.y > qmax.y { continue }
+            if poly.aabb_max.z < qmin.z || poly.aabb_min.z > qmax.z { continue }
+            let (cp, d2) = nav3d_closest_on_poly_d2(nav, poly, pos)
+            if std.f32.abs(cp.x - pos.x) > ex + slack || std.f32.abs(cp.y - pos.y) > ey + slack || std.f32.abs(cp.z - pos.z) > ez + slack {
+                continue
+            }
+            if std.f64.is_finite(d2) && d2 < best_d2 {
+                best_d2 = d2
+                best_poly = pi.to_u32()
+                best_pos = cp
+            }
         }
     }
     if best_poly != NAV3D_NONE {
@@ -1232,6 +1371,7 @@ pub struct NavQuery3D {
     priv portal_left: Vec<math.Vec3>
     priv portal_right: Vec<math.Vec3>
     priv raw_waypoints: Vec<math.Vec3>
+    priv raw_wp_portal: Vec<u64>
 }
 
 /// Allocates reusable A* and funnel-corridor scratch buffers for `NavMesh3D` queries.
@@ -1252,6 +1392,7 @@ pub fn NavQuery3D.new(poly_cap: u64) -> NavQuery3D {
         portal_left: Vec.with_capacity(cap + 2u64),
         portal_right: Vec.with_capacity(cap + 2u64),
         raw_waypoints: Vec.with_capacity(cap + 4u64),
+        raw_wp_portal: Vec.with_capacity(cap + 4u64),
     }
 }
 
@@ -1364,11 +1505,22 @@ priv fn nav3d_push_waypoint(mut out: Vec<math.Vec3>, p: math.Vec3) {
     out.push(p)
 }
 
+priv fn nav3d_push_waypoint_indexed(mut out: Vec<math.Vec3>, mut out_p: Vec<u64>, p: math.Vec3, portal_i: u64) {
+    if out.len() > 0u64 {
+        let prev = out[out.len() - 1u64]
+        if prev.sub(p).length_sq() <= 1e-6f32 { return }
+    }
+    out.push(p)
+    out_p.push(portal_i)
+}
+
 priv fn nav3d_emit_ridge_points(
     a: math.Vec3,
     b: math.Vec3,
     pleft: [math.Vec3],
     pright: [math.Vec3],
+    p0: u64,
+    p1: u64,
     mut out: Vec<math.Vec3>,
 ) {
     let dx = b.x.to_f64() - a.x.to_f64()
@@ -1378,7 +1530,10 @@ priv fn nav3d_emit_ridge_points(
     let n_portals = std.num.min(pleft.len(), pright.len())
     let prev_t = 0.0
     if n_portals < 3u64 { return }
-    for mi in 1..(n_portals - 1u64) {
+    let lo = std.num.max(p0 + 1u64, 1u64)
+    let hi = std.num.min(p1, n_portals - 1u64)
+    if lo >= hi { return }
+    for mi in lo..hi {
         let pl = pleft[mi]
         let pr = pright[mi]
         let ex = pr.x.to_f64() - pl.x.to_f64()
@@ -1414,6 +1569,7 @@ priv fn nav3d_funnel_smooth(
     mut pleft: Vec<math.Vec3>,
     mut pright: Vec<math.Vec3>,
     mut raw_wp: Vec<math.Vec3>,
+    mut raw_wp_p: Vec<u64>,
     mut out: Vec<math.Vec3>,
 ) {
     out.clear()
@@ -1427,6 +1583,7 @@ priv fn nav3d_funnel_smooth(
     pleft.clear()
     pright.clear()
     raw_wp.clear()
+    raw_wp_p.clear()
     pleft.push(start_pos)
     pright.push(start_pos)
     let vn = nav.vertices.len()
@@ -1459,7 +1616,7 @@ priv fn nav3d_funnel_smooth(
     let apex_i = 0u64
     let left_i = 0u64
     let right_i = 0u64
-    nav3d_push_waypoint(mut raw_wp, apex)
+    nav3d_push_waypoint_indexed(mut raw_wp, mut raw_wp_p, apex, 0u64)
 
     // Terminates in at most N*(N+1)/2 restarts since apex_i strictly increases (N03).
     let max_steps = n_portals * (n_portals + 1u64) / 2u64 + 16u64
@@ -1478,7 +1635,7 @@ priv fn nav3d_funnel_smooth(
                     right_i = i
                     right_set = true
                 } else {
-                    nav3d_push_waypoint(mut raw_wp, left)
+                    nav3d_push_waypoint_indexed(mut raw_wp, mut raw_wp_p, left, left_i)
                     apex = left
                     apex_i = left_i
                     left = apex
@@ -1501,7 +1658,7 @@ priv fn nav3d_funnel_smooth(
                     left_i = i
                     left_set = true
                 } else {
-                    nav3d_push_waypoint(mut raw_wp, right)
+                    nav3d_push_waypoint_indexed(mut raw_wp, mut raw_wp_p, right, right_i)
                     apex = right
                     apex_i = right_i
                     left = apex
@@ -1517,14 +1674,14 @@ priv fn nav3d_funnel_smooth(
         }
         i = i + 1u64
     }
-    nav3d_push_waypoint(mut raw_wp, end_pos)
+    nav3d_push_waypoint_indexed(mut raw_wp, mut raw_wp_p, end_pos, n_portals - 1u64)
 
     // Re-insert 3D height ridge points along straight XZ chords when terrain deviates > 5cm (N06).
     let rn = raw_wp.len()
     if rn > 0u64 {
         nav3d_push_waypoint(mut out, raw_wp[0u64])
         for k in 0..(rn - 1u64) {
-            nav3d_emit_ridge_points(raw_wp[k], raw_wp[k + 1u64], pleft, pright, mut out)
+            nav3d_emit_ridge_points(raw_wp[k], raw_wp[k + 1u64], pleft, pright, raw_wp_p[k], raw_wp_p[k + 1u64], mut out)
             nav3d_push_waypoint(mut out, raw_wp[k + 1u64])
         }
     }
@@ -1572,7 +1729,7 @@ pub fn NavQuery3D.find_path_into(
     navq_push_or_decrease(mut q, sp.poly)
 
     let best_poly = sp.poly
-    let (_, best_h2) = nav3d_closest_on_poly_d2(nav, nav.polys[start_i], gp.pos)
+    let best_h2 = nav.polys[start_i].center.sub(gp.pos).length_sq()
     let reached = false
     let max_iters = pn * 2u64 + 16u64
     let iters = 0u64
@@ -1589,8 +1746,8 @@ pub fn NavQuery3D.find_path_into(
             break
         }
         let cur_poly = nav.polys[cur_u]
-        let (_, cur_h2) = nav3d_closest_on_poly_d2(nav, cur_poly, gp.pos)
-        if std.f64.is_finite(cur_h2) && cur_h2 < best_h2 {
+        let cur_h2 = cur_poly.center.sub(gp.pos).length_sq()
+        if std.f32.is_finite(cur_h2) && cur_h2 < best_h2 {
             best_h2 = cur_h2
             best_poly = cur
         }
@@ -1652,7 +1809,7 @@ pub fn NavQuery3D.find_path_into(
     } else {
         nav3d_closest_on_poly(nav, nav.polys[end_poly.to_u64()], gp.pos)
     }
-    nav3d_funnel_smooth(nav, q.corridor, sp.pos, end_pos, mut q.portal_left, mut q.portal_right, mut q.raw_waypoints, mut out_waypoints)
+    nav3d_funnel_smooth(nav, q.corridor, sp.pos, end_pos, mut q.portal_left, mut q.portal_right, mut q.raw_waypoints, mut q.raw_wp_portal, mut out_waypoints)
     let total_cost = q.g_score[end_poly.to_u64()]
     if !std.f32.is_finite(total_cost) { total_cost = 0.0f32 }
     NavPathResult {

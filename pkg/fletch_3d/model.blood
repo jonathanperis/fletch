@@ -293,14 +293,66 @@ priv fn ensure_flat_normals(mut verts: Vec<Vertex3D>, idxs: [u32]) {
     }
 }
 
+@overflow(wrap)
+priv fn obj_vert_hash(vi: u64, ti_enc: u64, ni_enc: u64) -> u64 {
+    let h = vi * 0x9E3779B97F4A7C15u64 ^ (ti_enc * 0xBF58476D1CE4E5B9u64) ^ (ni_enc * 0x94D049BB133111EBu64)
+    h ^ (h >> 30u64)
+}
+
+@overflow(wrap)
+priv fn obj_dedup_grow(
+    mut ht_vi: Vec<u64>,
+    mut ht_ti: Vec<u64>,
+    mut ht_ni: Vec<u64>,
+    mut ht_val: Vec<u32>,
+) {
+    let old_cap = ht_val.len()
+    let new_cap = if old_cap < 64u64 { 64u64 } else { old_cap * 2u64 }
+    let n_vi: Vec<u64> = Vec.filled(new_cap, 0u64)
+    let n_ti: Vec<u64> = Vec.filled(new_cap, 0u64)
+    let n_ni: Vec<u64> = Vec.filled(new_cap, 0u64)
+    let n_val: Vec<u32> = Vec.filled(new_cap, 0xFFFFFFFFu32)
+    let mask = new_cap - 1u64
+    for i in 0..old_cap {
+        let v = ht_val[i]
+        if v == 0xFFFFFFFFu32 { continue }
+        let kvi = ht_vi[i]
+        let kti = ht_ti[i]
+        let kni = ht_ni[i]
+        let slot = obj_vert_hash(kvi, kti, kni) & mask
+        while n_val[slot] != 0xFFFFFFFFu32 {
+            slot = (slot + 1u64) & mask
+        }
+        n_vi[slot] = kvi
+        n_ti[slot] = kti
+        n_ni[slot] = kni
+        n_val[slot] = v
+    }
+    ht_vi = move n_vi
+    ht_ti = move n_ti
+    ht_ni = move n_ni
+    ht_val = move n_val
+}
+
 /// Bounds-checked pure-Blood Wavefront `.obj` parser supporting `v`, `vt`, `vn`, and n-gon `f`.
 pub fn load_obj_bytes(bytes: [u8]) -> Model3D fails { ModelError } {
     if bytes.len() == 0u64 { fail ModelError.InvalidObj }
-    let positions: Vec<math.Vec3> = []
-    let uvs: Vec<math.Vec2> = []
-    let normals: Vec<math.Vec3> = []
-    let verts: Vec<Vertex3D> = []
-    let idxs: Vec<u32> = []
+    let est_verts = std.num.clamp(bytes.len() / 32u64, 16u64, 65536u64)
+    let positions: Vec<math.Vec3> = Vec.with_capacity(est_verts)
+    let uvs: Vec<math.Vec2> = Vec.with_capacity(est_verts)
+    let normals: Vec<math.Vec3> = Vec.with_capacity(est_verts)
+    let verts: Vec<Vertex3D> = Vec.with_capacity(est_verts)
+    let idxs: Vec<u32> = Vec.with_capacity(est_verts * 3u64)
+    let ht_cap = 64u64
+    while ht_cap < est_verts * 2u64 && ht_cap < 131072u64 {
+        ht_cap = ht_cap * 2u64
+    }
+    let ht_vi: Vec<u64> = Vec.filled(ht_cap, 0u64)
+    let ht_ti: Vec<u64> = Vec.filled(ht_cap, 0u64)
+    let ht_ni: Vec<u64> = Vec.filled(ht_cap, 0u64)
+    let ht_val: Vec<u32> = Vec.filled(ht_cap, 0xFFFFFFFFu32)
+    let ht_used = 0u64
+    let face_idxs: Vec<u32> = Vec.with_capacity(8u64)
 
     let line_start = 0u64
     while line_start < bytes.len() {
@@ -342,8 +394,7 @@ pub fn load_obj_bytes(bytes: [u8]) -> Model3D fails { ModelError } {
                 let .Some(nz) = parse_f32_slice(bytes, tz.0, tz.1) else { fail ModelError.InvalidObj }
                 normals.push(math.Vec3.new(nx, ny, nz).normalize_or_zero())
             } else if kw_len == 1u64 && bytes[t0.0] == 102u8 {
-                let face_base = verts.len().to_u32()
-                let face_count = 0u64
+                face_idxs.clear()
                 let cur = t0.2
                 while true {
                     let tf = read_obj_token(bytes, cur, line_end)
@@ -353,24 +404,59 @@ pub fn load_obj_bytes(bytes: [u8]) -> Model3D fails { ModelError } {
                     ) else {
                         fail ModelError.OutOfBounds
                     }
-                    let uv = match ti {
-                        .Some(idx) => uvs[idx],
-                        .None => math.Vec2.ZERO,
+                    let vidx = 0xFFFFFFFFu32
+                    match ni {
+                        .Some(n_idx) => {
+                            let ti_enc = match ti { .Some(idx) => idx + 1u64, .None => 0u64 }
+                            let ni_enc = n_idx + 1u64
+                            if (ht_used + 1u64) * 2u64 >= ht_val.len() {
+                                obj_dedup_grow(mut ht_vi, mut ht_ti, mut ht_ni, mut ht_val)
+                            }
+                            let mask = ht_val.len() - 1u64
+                            let slot = obj_vert_hash(vi, ti_enc, ni_enc) & mask
+                            while ht_val[slot] != 0xFFFFFFFFu32 {
+                                if ht_vi[slot] == vi && ht_ti[slot] == ti_enc && ht_ni[slot] == ni_enc {
+                                    vidx = ht_val[slot]
+                                    break
+                                }
+                                slot = (slot + 1u64) & mask
+                            }
+                            if vidx == 0xFFFFFFFFu32 {
+                                let uv = match ti {
+                                    .Some(idx) => uvs[idx],
+                                    .None => math.Vec2.ZERO,
+                                }
+                                if verts.len() >= 0xFFFFFFF0u64 { fail ModelError.OutOfBounds }
+                                vidx = verts.len().to_u32()
+                                verts.push(Vertex3D.new(positions[vi], normals[n_idx], uv, fletch_core.WHITE))
+                                ht_vi[slot] = vi
+                                ht_ti[slot] = ti_enc
+                                ht_ni[slot] = ni_enc
+                                ht_val[slot] = vidx
+                                ht_used += 1u64
+                            }
+                        }
+                        .None => {
+                            // Keep per-face vertices when normals are absent so ensure_flat_normals stays crisp.
+                            let uv = match ti {
+                                .Some(idx) => uvs[idx],
+                                .None => math.Vec2.ZERO,
+                            }
+                            if verts.len() >= 0xFFFFFFF0u64 { fail ModelError.OutOfBounds }
+                            vidx = verts.len().to_u32()
+                            verts.push(Vertex3D.new(positions[vi], math.Vec3.ZERO, uv, fletch_core.WHITE))
+                        }
                     }
-                    let nrm = match ni {
-                        .Some(idx) => normals[idx],
-                        .None => math.Vec3.ZERO,
-                    }
-                    if verts.len() >= 0xFFFFFFF0u64 { fail ModelError.OutOfBounds }
-                    verts.push(Vertex3D.new(positions[vi], nrm, uv, fletch_core.WHITE))
-                    face_count += 1u64
+                    face_idxs.push(vidx)
                     cur = tf.2
                 }
+                let face_count = face_idxs.len()
                 if face_count < 3u64 { fail ModelError.InvalidObj }
+                let i0 = face_idxs[0u64]
                 for k in 1u64..(face_count - 1u64) {
-                    idxs.push(face_base)
-                    idxs.push(face_base + k.to_u32())
-                    idxs.push(face_base + k.to_u32() + 1u32)
+                    idxs.push(i0)
+                    idxs.push(face_idxs[k])
+                    idxs.push(face_idxs[k + 1u64])
                 }
             }
         }
@@ -1180,66 +1266,111 @@ priv fn parse_glb_primitive(
     }
     let encode_srgb = mat.material_ext.shading_model != .BlinnPhong
     let vcount = pos_acc.count
+    let pos_cs = component_byte_size(pos_acc.component_type)
+    let pos_eb = pos_cs * pos_acc.components
+    let pos_stride = if pos_bv.stride == 0u64 { pos_eb } else { pos_bv.stride }
+    if pos_cs == 0u64 || pos_eb > pos_stride || pos_acc.offset > pos_bv.length { fail ModelError.OutOfBounds }
+    if vcount > 0u64 && (vcount - 1u64) > (pos_bv.length - pos_acc.offset - pos_eb) / pos_stride { fail ModelError.OutOfBounds }
+    let has_nrm = false
+    let nrm_acc = pos_acc
+    let nrm_bv = pos_bv
+    let nrm_src: [u8] = pos_src
+    match nrm_opt {
+        .Some(na) => {
+            nrm_acc = na
+            nrm_bv = bvs[na.view_idx]
+            nrm_src = bv_bytes(nrm_bv, bin, decoded)
+            has_nrm = true
+        }
+        .None => {}
+    }
+    let has_uv = false
+    let uv_acc = pos_acc
+    let uv_bv = pos_bv
+    let uv_src: [u8] = pos_src
+    match uv_opt {
+        .Some(ta) => {
+            uv_acc = ta
+            uv_bv = bvs[ta.view_idx]
+            uv_src = bv_bytes(uv_bv, bin, decoded)
+            has_uv = true
+        }
+        .None => {}
+    }
+    let has_col = false
+    let col_acc = pos_acc
+    let col_bv = pos_bv
+    let col_src: [u8] = pos_src
+    match col_opt {
+        .Some(ca) => {
+            col_acc = ca
+            col_bv = bvs[ca.view_idx]
+            col_src = bv_bytes(col_bv, bin, decoded)
+            has_col = true
+        }
+        .None => {}
+    }
     let verts: Vec<Vertex3D> = Vec.with_capacity(vcount)
+    let pos_bv_ok = pos_acc.offset <= pos_bv.length &&
+        pos_bv.length - pos_acc.offset >= 12u64 &&
+        pos_stride >= 12u64 &&
+        (vcount == 0u64 || (vcount - 1u64) <= (pos_bv.length - pos_acc.offset - 12u64) / pos_stride)
+    let pos_src_ok = pos_bv.offset <= pos_src.len() &&
+        pos_acc.offset <= pos_src.len() - pos_bv.offset
+    let pos_base = if pos_src_ok { pos_bv.offset + pos_acc.offset } else { 0u64 }
+    let pos_f32_fast = pos_acc.component_type == 5126u32 && pos_acc.components == 3u64 &&
+        pos_bv_ok && pos_src_ok &&
+        pos_src.len() - pos_base >= 12u64 &&
+        (vcount == 0u64 || (vcount - 1u64) <= (pos_src.len() - pos_base - 12u64) / pos_stride)
     for vi in 0..vcount {
-        let px = read_acc_f32(pos_src, pos_bv, pos_acc, vi, 0u64)?
-        let py = read_acc_f32(pos_src, pos_bv, pos_acc, vi, 1u64)?
-        let pz = read_acc_f32(pos_src, pos_bv, pos_acc, vi, 2u64)?
-        let nrm = match nrm_opt {
-            .Some(na) => {
-                if vi < na.count {
-                    let nbv = bvs[na.view_idx]
-                    let nsrc = bv_bytes(nbv, bin, decoded)
-                    math.Vec3.new(
-                        read_acc_f32(nsrc, nbv, na, vi, 0u64)?,
-                        read_acc_f32(nsrc, nbv, na, vi, 1u64)?,
-                        read_acc_f32(nsrc, nbv, na, vi, 2u64)?,
-                    ).normalize_or_zero()
-                } else {
-                    math.Vec3.ZERO
-                }
-            }
-            .None => math.Vec3.ZERO,
+        let px: f32 = 0.0f32
+        let py: f32 = 0.0f32
+        let pz: f32 = 0.0f32
+        if pos_f32_fast {
+            let po = pos_base + vi * pos_stride
+            let .Some(x0) = read_glb_f32_le(pos_src, po) else { fail ModelError.InvalidGlb }
+            let .Some(y0) = read_glb_f32_le(pos_src, po + 4u64) else { fail ModelError.InvalidGlb }
+            let .Some(z0) = read_glb_f32_le(pos_src, po + 8u64) else { fail ModelError.InvalidGlb }
+            px = x0; py = y0; pz = z0
+        } else {
+            px = read_acc_f32(pos_src, pos_bv, pos_acc, vi, 0u64)?
+            py = read_acc_f32(pos_src, pos_bv, pos_acc, vi, 1u64)?
+            pz = read_acc_f32(pos_src, pos_bv, pos_acc, vi, 2u64)?
         }
-        let uv = match uv_opt {
-            .Some(ta) => {
-                if vi < ta.count {
-                    let tbv = bvs[ta.view_idx]
-                    let tsrc = bv_bytes(tbv, bin, decoded)
-                    math.Vec2.new(
-                        read_acc_f32(tsrc, tbv, ta, vi, 0u64)?,
-                        read_acc_f32(tsrc, tbv, ta, vi, 1u64)?,
-                    )
-                } else {
-                    math.Vec2.ZERO
-                }
-            }
-            .None => math.Vec2.ZERO,
+        let nrm = if has_nrm && vi < nrm_acc.count {
+            math.Vec3.new(
+                read_acc_f32(nrm_src, nrm_bv, nrm_acc, vi, 0u64)?,
+                read_acc_f32(nrm_src, nrm_bv, nrm_acc, vi, 1u64)?,
+                read_acc_f32(nrm_src, nrm_bv, nrm_acc, vi, 2u64)?,
+            ).normalize_or_zero()
+        } else {
+            math.Vec3.ZERO
         }
-        let col = match col_opt {
-            .Some(ca) => {
-                if vi < ca.count {
-                    let cbv = bvs[ca.view_idx]
-                    let csrc = bv_bytes(cbv, bin, decoded)
-                    let cr = read_acc_f32(csrc, cbv, ca, vi, 0u64)?
-                    let cg = read_acc_f32(csrc, cbv, ca, vi, 1u64)?
-                    let cb = read_acc_f32(csrc, cbv, ca, vi, 2u64)?
-                    let cal = if ca.components == 4u64 { read_acc_f32(csrc, cbv, ca, vi, 3u64)? } else { 1.0f32 }
-                    if encode_srgb {
-                        fletch_core.Rgba.new(
-                            unit_to_u8(fletch_2d.linear_to_srgb_f32(cr)),
-                            unit_to_u8(fletch_2d.linear_to_srgb_f32(cg)),
-                            unit_to_u8(fletch_2d.linear_to_srgb_f32(cb)),
-                            unit_to_u8(cal),
-                        )
-                    } else {
-                        fletch_core.Rgba.new(unit_to_u8(cr), unit_to_u8(cg), unit_to_u8(cb), unit_to_u8(cal))
-                    }
-                } else {
-                    fletch_core.WHITE
-                }
+        let uv = if has_uv && vi < uv_acc.count {
+            math.Vec2.new(
+                read_acc_f32(uv_src, uv_bv, uv_acc, vi, 0u64)?,
+                read_acc_f32(uv_src, uv_bv, uv_acc, vi, 1u64)?,
+            )
+        } else {
+            math.Vec2.ZERO
+        }
+        let col = if has_col && vi < col_acc.count {
+            let cr = read_acc_f32(col_src, col_bv, col_acc, vi, 0u64)?
+            let cg = read_acc_f32(col_src, col_bv, col_acc, vi, 1u64)?
+            let cb = read_acc_f32(col_src, col_bv, col_acc, vi, 2u64)?
+            let cal = if col_acc.components == 4u64 { read_acc_f32(col_src, col_bv, col_acc, vi, 3u64)? } else { 1.0f32 }
+            if encode_srgb {
+                fletch_core.Rgba.new(
+                    unit_to_u8(fletch_2d.linear_to_srgb_f32(cr)),
+                    unit_to_u8(fletch_2d.linear_to_srgb_f32(cg)),
+                    unit_to_u8(fletch_2d.linear_to_srgb_f32(cb)),
+                    unit_to_u8(cal),
+                )
+            } else {
+                fletch_core.Rgba.new(unit_to_u8(cr), unit_to_u8(cg), unit_to_u8(cb), unit_to_u8(cal))
             }
-            .None => fletch_core.WHITE,
+        } else {
+            fletch_core.WHITE
         }
         verts.push(Vertex3D.new(math.Vec3.new(px, py, pz), nrm, uv, col))
     }
@@ -1253,10 +1384,36 @@ priv fn parse_glb_primitive(
             if iacc.view_idx >= bvs.len() || iacc.count > 786432u64 { fail ModelError.OutOfBounds }
             let ibv = bvs[iacc.view_idx]
             let isrc = bv_bytes(ibv, bin, decoded)
-            for k in 0..iacc.count {
-                let idx = read_acc_index(isrc, ibv, iacc, k)?
-                if idx.to_u64() >= vcount { fail ModelError.OutOfBounds }
-                idxs.push(idx)
+            idxs.reserve(iacc.count)
+            let ics = component_byte_size(iacc.component_type)
+            let istride = if ibv.stride == 0u64 { ics } else { ibv.stride }
+            let ibv_ok = ics > 0u64 && iacc.components == 1u64 && ics <= istride &&
+                iacc.offset <= ibv.length && ibv.length - iacc.offset >= ics &&
+                (iacc.count == 0u64 || (iacc.count - 1u64) <= (ibv.length - iacc.offset - ics) / istride)
+            let isrc_ok = ibv.offset <= isrc.len() && iacc.offset <= isrc.len() - ibv.offset
+            let ibase = if isrc_ok { ibv.offset + iacc.offset } else { 0u64 }
+            let idx_fast = ibv_ok && isrc_ok &&
+                isrc.len() - ibase >= ics &&
+                (iacc.count == 0u64 || (iacc.count - 1u64) <= (isrc.len() - ibase - ics) / istride)
+            if idx_fast && iacc.component_type == 5123u32 {
+                for k in 0..iacc.count {
+                    let .Some(v16) = read_glb_u16_le(isrc, ibase + k * istride) else { fail ModelError.InvalidGlb }
+                    let idx = v16.to_u32()
+                    if idx.to_u64() >= vcount { fail ModelError.OutOfBounds }
+                    idxs.push(idx)
+                }
+            } else if idx_fast && iacc.component_type == 5125u32 {
+                for k in 0..iacc.count {
+                    let .Some(idx) = read_glb_u32_le(isrc, ibase + k * istride) else { fail ModelError.InvalidGlb }
+                    if idx.to_u64() >= vcount { fail ModelError.OutOfBounds }
+                    idxs.push(idx)
+                }
+            } else {
+                for k in 0..iacc.count {
+                    let idx = read_acc_index(isrc, ibv, iacc, k)?
+                    if idx.to_u64() >= vcount { fail ModelError.OutOfBounds }
+                    idxs.push(idx)
+                }
             }
         }
         .None => {

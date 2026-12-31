@@ -2452,6 +2452,71 @@ test "PR 3B-1 model extreme exponents, scenes filter, multi-skin, and CUBICSPLIN
     let apose = SkeletonPose.for_skeleton(skel0)
     sample_skeleton_pose_into(skel0, .Some(parsed.clips[0u64]), 0.5f32, false, mut apose)
     assert std.f32.abs(apose.translations[0u64].x - 1.5f32) < 1e-4f32
+
+    // OBJ dedup: explicit `vn` deduplicates shared corners; missing `vn` keeps per-face corners for flat shading.
+    let obj_vn_src = std.bytes.of_str("v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvn 0 0 1\nf 1//1 2//1 3//1\nf 1//1 3//1 4//1\n")
+    let obj_vn = load_obj_bytes(obj_vn_src)?
+    assert obj_vn.parts[0u64].mesh.vertices.len() == 4u64
+    let obj_flat_src = std.bytes.of_str("v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3\nf 1 3 4\n")
+    let obj_flat = load_obj_bytes(obj_flat_src)?
+    assert obj_flat.parts[0u64].mesh.vertices.len() == 6u64
+
+    // Bvh3D exact zero-direction ray-AABB handling on flat/axis-aligned triangles and huge max_dist.
+    let bpos: Vec<math.Vec3> = [
+        math.Vec3.new(2.0f32, -1.0f32, -1.0f32),
+        math.Vec3.new(2.0f32, 1.0f32, -1.0f32),
+        math.Vec3.new(2.0f32, 1.0f32, 1.0f32),
+        math.Vec3.new(2.0f32, -1.0f32, 1.0f32),
+    ]
+    let bidx: Vec<u32> = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    let bvh_wall = Bvh3D.build_triangles(bpos, bidx)
+    let hit_w = bvh_wall.raycast(math.Ray.new(math.Vec3.new(0.0f32, 0.0f32, 0.0f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32)), 1e30f32)
+    assert hit_w.hit && std.f32.abs(hit_w.distance - 2.0f32) < 1e-4f32
+    let miss_w = bvh_wall.raycast(math.Ray.new(math.Vec3.new(0.0f32, 2.0f32, 0.0f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32)), 1e30f32)
+    assert !miss_w.hit
+    let fpos: Vec<math.Vec3> = [
+        math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(0.0f32, 0.0f32, 2.0f32),
+        math.Vec3.new(2.0f32, 0.0f32, 0.0f32),
+    ]
+    let fidx: Vec<u32> = [0u32, 1u32, 2u32]
+    let bvh_flat = Bvh3D.build_triangles(fpos, fidx)
+    let hit_f = bvh_flat.raycast(math.Ray.new(math.Vec3.new(0.5f32, 1.0f32, 0.5f32), math.Vec3.new(0.0f32, -1.0f32, 0.0f32)), 1e30f32)
+    assert hit_f.hit && std.f32.abs(hit_f.distance - 1.0f32) < 1e-4f32
+    let miss_f = bvh_flat.raycast(math.Ray.new(math.Vec3.new(0.5f32, 0.001f32, 0.5f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32)), 1e30f32)
+    assert !miss_f.hit
+
+    // NavMesh3D 16x16 grid: huge query extents never trap, and translate rebuilds grid cleanly.
+    let nverts: Vec<math.Vec3> = []
+    let nidxs: Vec<u32> = []
+    for rz in 0..5u32 {
+        for rx in 0..5u32 {
+            nverts.push(math.Vec3.new(rx.to_f32() * 2.0f32, 0.0f32, rz.to_f32() * 2.0f32))
+        }
+    }
+    for rz in 0..4u32 {
+        for rx in 0..4u32 {
+            let v0 = rz * 5u32 + rx
+            let v1 = v0 + 1u32
+            let v2 = v0 + 5u32
+            let v3 = v2 + 1u32
+            nidxs.push(v0); nidxs.push(v2); nidxs.push(v1)
+            nidxs.push(v1); nidxs.push(v2); nidxs.push(v3)
+        }
+    }
+    let nav = NavMesh3D.from_triangles(nverts, nidxs, 45.0f32, 0.01f32)
+    let nf = NavFilter3D.default()
+    let big_ext = math.Vec3.new(1e30f32, 1e30f32, 1e30f32)
+    let .Some(np0) = nav.find_nearest_poly(math.Vec3.new(3.0f32, 0.0f32, 3.0f32), big_ext, nf) else {
+        assert false
+        return
+    }
+    assert nav.translate(math.Vec3.new(50.0f32, -2.0f32, -40.0f32))
+    let .Some(np1) = nav.find_nearest_poly(math.Vec3.new(53.0f32, -2.0f32, -37.0f32), math.Vec3.new(1.0f32, 1.0f32, 1.0f32), nf) else {
+        assert false
+        return
+    }
+    assert np1.poly == np0.poly
 }
 
 test "PR 3B-1 particles exp drag/cone, decal ring wrap, meshopt guard, lod UV/floors, bvh tiny dir" {
