@@ -61,6 +61,26 @@ pub struct FontAtlas {
     pub page_textures: Vec<fletch_core.TextureId>
     pub is_sdf: bool = false
     pub sdf_spread: f32 = 0.0f32
+    /// Sorted `(codepoint, glyph_index)` entries enabling `O(log G)` lookup for non-ASCII glyphs.
+    sorted_glyph_cp: Vec<u32> = []
+    sorted_glyph_idx: Vec<u32> = []
+}
+
+/// Reusable scratch buffers for zero-allocation GPU SDF text submission.
+pub struct SdfTextScratch {
+    quads: Vec<ShaderQuad2D>
+    page_keys: Vec<u32>
+    page_texs: Vec<fletch_core.TextureId>
+    page_quads: Vec<Vec<ShaderQuad2D>>
+}
+
+/// Creates a reusable `SdfTextScratch` buffer for `draw_text_sdf_gpu_into`.
+pub fn SdfTextScratch.new() -> SdfTextScratch {
+    let quads: Vec<ShaderQuad2D> = []
+    let page_keys: Vec<u32> = []
+    let page_texs: Vec<fletch_core.TextureId> = []
+    let page_quads: Vec<Vec<ShaderQuad2D>> = []
+    SdfTextScratch { quads, page_keys, page_texs, page_quads }
 }
 
 /// Ordered fallback font chain querying primary then secondary `FontAtlas` entries per codepoint.
@@ -1353,7 +1373,7 @@ priv fn parse_kerning(
     out
 }
 
-priv fn point_to_segment_dist(px: f32, py: f32, e: Edge) -> f32 {
+priv fn point_to_segment_dist_sq(px: f32, py: f32, e: Edge) -> f32 {
     let abx = e.x1 - e.x0
     let aby = e.y1 - e.y0
     let denom = abx * abx + aby * aby
@@ -1364,7 +1384,7 @@ priv fn point_to_segment_dist(px: f32, py: f32, e: Edge) -> f32 {
     }
     let dx = px - (e.x0 + t * abx)
     let dy = py - (e.y0 + t * aby)
-    std.f32.sqrt(dx * dx + dy * dy)
+    dx * dx + dy * dy
 }
 
 priv fn rasterize_edges_sdf(edges: [Edge], spread_px: f32) -> (u32, u32, i32, i32, Vec<u8>) {
@@ -1374,16 +1394,26 @@ priv fn rasterize_edges_sdf(edges: [Edge], spread_px: f32) -> (u32, u32, i32, i3
     }
     let spread = if std.f32.is_finite(spread_px) { std.f32.clamp(spread_px, 1.0f32, 16.0f32) } else { 4.0f32 }
     let pad = std.f32.ceil(spread).to_i32()
+    let en = edges.len()
     let min_x = edges[0u64].x0
     let max_x = edges[0u64].x0
     let min_y = edges[0u64].y0
     let max_y = edges[0u64].y0
-    for i in 0..edges.len() {
+    let e_x0: Vec<f32> = Vec.with_capacity(en)
+    let e_x1: Vec<f32> = Vec.with_capacity(en)
+    let e_y0: Vec<f32> = Vec.with_capacity(en)
+    let e_y1: Vec<f32> = Vec.with_capacity(en)
+    for i in 0..en {
         let e = edges[i]
-        min_x = std.f32.min(min_x, std.f32.min(e.x0, e.x1))
-        max_x = std.f32.max(max_x, std.f32.max(e.x0, e.x1))
-        min_y = std.f32.min(min_y, std.f32.min(e.y0, e.y1))
-        max_y = std.f32.max(max_y, std.f32.max(e.y0, e.y1))
+        let lx = if e.x0 < e.x1 { e.x0 } else { e.x1 }
+        let hx = if e.x0 > e.x1 { e.x0 } else { e.x1 }
+        let ly = if e.y0 < e.y1 { e.y0 } else { e.y1 }
+        let hy = if e.y0 > e.y1 { e.y0 } else { e.y1 }
+        e_x0.push(lx); e_x1.push(hx); e_y0.push(ly); e_y1.push(hy)
+        if lx < min_x { min_x = lx }
+        if hx > max_x { max_x = hx }
+        if ly < min_y { min_y = ly }
+        if hy > max_y { max_y = hy }
     }
     if !std.f32.is_finite(min_x) || !std.f32.is_finite(max_x) || !std.f32.is_finite(min_y) || !std.f32.is_finite(max_y) {
         let empty: Vec<u8> = []
@@ -1401,17 +1431,24 @@ priv fn rasterize_edges_sdf(edges: [Edge], spread_px: f32) -> (u32, u32, i32, i3
         let empty: Vec<u8> = []
         return (0u32, 0u32, 0, 0, empty)
     }
+    let max_d = spread * 2.0f32
+    let max_d2 = max_d * max_d
+    let inv_spread_127 = 127.0f32 / spread
     let alpha: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64())
     for py in 0..h {
         let sy = (iy0 + py.to_i64()).to_f32() + 0.5f32
         for px in 0..w {
             let sx = (ix0 + px.to_i64()).to_f32() + 0.5f32
-            let best_d = spread * 2.0f32
+            let best_d2 = max_d2
             let winding: i32 = 0
-            for ei in 0..edges.len() {
+            for ei in 0..en {
                 let e = edges[ei]
-                let d = point_to_segment_dist(sx, sy, e)
-                if d < best_d { best_d = d }
+                let dx_box = if sx < e_x0[ei] { e_x0[ei] - sx } else if sx > e_x1[ei] { sx - e_x1[ei] } else { 0.0f32 }
+                let dy_box = if sy < e_y0[ei] { e_y0[ei] - sy } else if sy > e_y1[ei] { sy - e_y1[ei] } else { 0.0f32 }
+                if dx_box * dx_box + dy_box * dy_box < best_d2 {
+                    let d2 = point_to_segment_dist_sq(sx, sy, e)
+                    if d2 < best_d2 { best_d2 = d2 }
+                }
                 let up = e.y0 <= sy && e.y1 > sy
                 let dn = e.y1 <= sy && e.y0 > sy
                 if up || dn {
@@ -1422,8 +1459,9 @@ priv fn rasterize_edges_sdf(edges: [Edge], spread_px: f32) -> (u32, u32, i32, i3
                     }
                 }
             }
+            let best_d = std.f32.sqrt(best_d2)
             let signed_d = if winding != 0 { best_d } else { -best_d }
-            let encoded = std.f32.clamp(128.0f32 + (signed_d / spread) * 127.0f32 + 0.5f32, 0.0f32, 255.0f32)
+            let encoded = std.f32.clamp(128.0f32 + signed_d * inv_spread_127 + 0.5f32, 0.0f32, 255.0f32)
             alpha.push(encoded.to_u8())
         }
     }
@@ -1759,6 +1797,7 @@ pub fn build_font_atlas(ttf_bytes: [u8], size_px: f32, codepoints: [u32]) -> Fon
             let gap = info.line_gap.to_f32() * scale
             let pages: Vec<image.Image> = [packed.0.clone()]
             let page_textures: Vec<fletch_core.TextureId> = [fletch_core.TextureId.NONE]
+            let (sg_cp, sg_idx) = build_sorted_glyph_index(packed.1)
             return FontAtlas {
                 size_px,
                 ascent: asc,
@@ -1772,6 +1811,8 @@ pub fn build_font_atlas(ttf_bytes: [u8], size_px: f32, codepoints: [u32]) -> Fon
                 texture: fletch_core.TextureId.NONE,
                 pages,
                 page_textures,
+                sorted_glyph_cp: sg_cp,
+                sorted_glyph_idx: sg_idx,
             }
         }
     }
@@ -1798,6 +1839,7 @@ pub fn build_font_atlas_paged(
     let desc = info.descent.to_f32() * scale
     let gap = info.line_gap.to_f32() * scale
     let first_img = pages[0u64].clone()
+    let (sg_cp, sg_idx) = build_sorted_glyph_index(packed.1)
     FontAtlas {
         size_px,
         ascent: asc,
@@ -1811,6 +1853,8 @@ pub fn build_font_atlas_paged(
         texture: fletch_core.TextureId.NONE,
         pages,
         page_textures,
+        sorted_glyph_cp: sg_cp,
+        sorted_glyph_idx: sg_idx,
     }
 }
 
@@ -1841,6 +1885,7 @@ pub fn build_font_atlas_sdf(
     let desc = info.descent.to_f32() * scale
     let gap = info.line_gap.to_f32() * scale
     let first_img = pages[0u64].clone()
+    let (sg_cp, sg_idx) = build_sorted_glyph_index(packed.1)
     FontAtlas {
         size_px,
         ascent: asc,
@@ -1856,6 +1901,8 @@ pub fn build_font_atlas_sdf(
         page_textures,
         is_sdf: true,
         sdf_spread: spread,
+        sorted_glyph_cp: sg_cp,
+        sorted_glyph_idx: sg_idx,
     }
 }
 
@@ -1931,11 +1978,62 @@ pub fn load_sdf_shader() -> fletch_core.ShaderId needs { Draw } fails { ShaderEr
     load_shader_wgsl("fletch_sdf_glyph", SDF_GLYPH_WGSL)?
 }
 
+priv fn build_sorted_glyph_index(glyphs: [GlyphMetrics]) -> (Vec<u32>, Vec<u32>) {
+    let n = glyphs.len()
+    let cps: Vec<u32> = Vec.with_capacity(n)
+    let idxs: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let cp = glyphs[i].codepoint
+        if cp >= 128u32 {
+            cps.push(cp)
+            idxs.push(i.to_u32())
+        }
+    }
+    let m = cps.len()
+    let gap = m / 2u64
+    while gap > 0u64 {
+        let i = gap
+        while i < m {
+            let kc = cps[i]
+            let ki = idxs[i]
+            let j = i
+            while j >= gap && cps[j - gap] > kc {
+                cps[j] = cps[j - gap]
+                idxs[j] = idxs[j - gap]
+                j = j - gap
+            }
+            cps[j] = kc
+            idxs[j] = ki
+            i = i + 1u64
+        }
+        gap = gap / 2u64
+    }
+    (cps, idxs)
+}
+
 priv fn find_glyph_index(atlas: FontAtlas, cp: u32) -> Option<u64> {
     if cp < 128u32 {
         let mapped = atlas.ascii_map[cp.to_u64()]
         if mapped != TTF_NO_GLYPH {
             return .Some(mapped.to_u64())
+        }
+        return .None
+    }
+    let sn = atlas.sorted_glyph_cp.len()
+    if sn > 0u64 && sn == atlas.sorted_glyph_idx.len() {
+        let lo: u64 = 0u64
+        let hi: u64 = sn
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            let mc = atlas.sorted_glyph_cp[mid]
+            if mc < cp {
+                lo = mid + 1u64
+            } else if mc > cp {
+                hi = mid
+            } else {
+                let gi = atlas.sorted_glyph_idx[mid].to_u64()
+                return if gi < atlas.glyphs.len() { .Some(gi) } else { .None }
+            }
         }
         return .None
     }
@@ -2163,15 +2261,15 @@ pub fn draw_text_sdf(
     }
 }
 
-/// GPU shader path for SDF text rendering using `SDF_GLYPH_WGSL` and batched `draw_shader_quads` (1 draw call per atlas page).
-/// Operates in screen space; project world coordinates via `Camera2D` or call after `end_mode_2d()`.
-pub fn draw_text_sdf_gpu(
+/// Zero-allocation GPU SDF text path reusing `scratch` buffers with a fast single-page atlas path.
+pub fn draw_text_sdf_gpu_into(
     atlas: FontAtlas,
     sdf_shader: fletch_core.ShaderId,
     text: str,
     pos: math.Vec2,
     scale: f32,
     tint: fletch_core.Rgba,
+    mut scratch: SdfTextScratch,
 ) needs { Draw } {
     if !is_shader_valid(sdf_shader) || !scale.is_finite() || scale <= 0.0f32 { return }
     let s = std.f32.max(scale, 0.05f32)
@@ -2179,15 +2277,65 @@ pub fn draw_text_sdf_gpu(
     let tint_f: [f32; 4] = [tint.r.to_f32() / 255.0f32, tint.g.to_f32() / 255.0f32, tint.b.to_f32() / 255.0f32, tint.a.to_f32() / 255.0f32]
     let edge_f: [f32; 4] = [0.5f32, smoothing, 0.0f32, 0.0f32]
     let bytes: [u8] = text
-    let page_keys: Vec<u32> = []
-    let page_texs: Vec<fletch_core.TextureId> = []
-    let page_quads: Vec<Vec<ShaderQuad2D>> = []
     let pen_x = pos.x
     let baseline_y = pos.y + atlas.ascent * s
     let prev_cp: u32 = TTF_NO_GLYPH
     let cursor: u64 = 0u64
     let nl: u32 = '\n'
     let cr: u32 = '\r'
+    if atlas.page_textures.len() <= 1u64 {
+        let ptex = glyph_page_texture(atlas, 0u32)
+        if ptex.is_none() || ptex.width == 0u32 || ptex.height == 0u32 { return }
+        let inv_w = 1.0f32 / ptex.width.to_f32()
+        let inv_h = 1.0f32 / ptex.height.to_f32()
+        scratch.quads.clear()
+        while cursor < bytes.len() {
+            let dec = fletch_core.decode_utf8_next(bytes, cursor)
+            let cp = dec.0
+            cursor = dec.1
+            if cp == nl {
+                pen_x = pos.x
+                baseline_y = baseline_y + atlas.line_height * s
+                prev_cp = TTF_NO_GLYPH
+            } else if cp != cr {
+                if prev_cp != TTF_NO_GLYPH {
+                    pen_x = pen_x + kern_amount(atlas, prev_cp, cp) * s
+                }
+                if find_glyph_index(atlas, cp) is .Some(gi) {
+                    let g = atlas.glyphs[gi]
+                    if g.width > 0u32 && g.height > 0u32 {
+                        let gw = g.width.to_f32()
+                        let gh = g.height.to_f32()
+                        scratch.quads.push(ShaderQuad2D.new(
+                            fletch_core.RectF.new(
+                                pen_x + g.bearing_x.to_f32() * s,
+                                baseline_y + g.bearing_y.to_f32() * s,
+                                gw * s,
+                                gh * s,
+                            ),
+                            fletch_core.RectF.new(
+                                g.atlas_x.to_f32() * inv_w,
+                                g.atlas_y.to_f32() * inv_h,
+                                gw * inv_w,
+                                gh * inv_h,
+                            ),
+                            tint_f,
+                            edge_f,
+                        ))
+                    }
+                    pen_x = pen_x + g.advance * s
+                }
+                prev_cp = cp
+            }
+        }
+        if scratch.quads.len() > 0u64 {
+            draw_shader_quads(sdf_shader, ptex, scratch.quads, 0.0f32, 0.0f32)
+        }
+        return
+    }
+    scratch.page_keys.clear()
+    scratch.page_texs.clear()
+    for pq in mut scratch.page_quads { pq.clear() }
     while cursor < bytes.len() {
         let dec = fletch_core.decode_utf8_next(bytes, cursor)
         let cp = dec.0
@@ -2204,39 +2352,45 @@ pub fn draw_text_sdf_gpu(
                 let g = atlas.glyphs[gi]
                 let ptex = glyph_page_texture(atlas, g.page)
                 if g.width > 0u32 && g.height > 0u32 && !ptex.is_none() && ptex.width > 0u32 && ptex.height > 0u32 {
-                    let iw = ptex.width.to_f32()
-                    let ih = ptex.height.to_f32()
+                    let inv_w = 1.0f32 / ptex.width.to_f32()
+                    let inv_h = 1.0f32 / ptex.height.to_f32()
+                    let gw = g.width.to_f32()
+                    let gh = g.height.to_f32()
                     let q = ShaderQuad2D.new(
                         fletch_core.RectF.new(
                             pen_x + g.bearing_x.to_f32() * s,
                             baseline_y + g.bearing_y.to_f32() * s,
-                            g.width.to_f32() * s,
-                            g.height.to_f32() * s,
+                            gw * s,
+                            gh * s,
                         ),
                         fletch_core.RectF.new(
-                            g.atlas_x.to_f32() / iw,
-                            g.atlas_y.to_f32() / ih,
-                            g.width.to_f32() / iw,
-                            g.height.to_f32() / ih,
+                            g.atlas_x.to_f32() * inv_w,
+                            g.atlas_y.to_f32() * inv_h,
+                            gw * inv_w,
+                            gh * inv_h,
                         ),
                         tint_f,
                         edge_f,
                     )
-                    let pi: u64 = page_keys.len()
-                    for k in 0..page_keys.len() {
-                        if page_keys[k] == g.page {
+                    let pi: u64 = scratch.page_keys.len()
+                    for k in 0..scratch.page_keys.len() {
+                        if scratch.page_keys[k] == g.page {
                             pi = k
                             break
                         }
                     }
-                    if pi == page_keys.len() {
-                        page_keys.push(g.page)
-                        page_texs.push(ptex)
-                        let fresh: Vec<ShaderQuad2D> = []
-                        fresh.push(q)
-                        page_quads.push(move fresh)
+                    if pi == scratch.page_keys.len() {
+                        scratch.page_keys.push(g.page)
+                        scratch.page_texs.push(ptex)
+                        if pi >= scratch.page_quads.len() {
+                            let fresh: Vec<ShaderQuad2D> = []
+                            fresh.push(q)
+                            scratch.page_quads.push(move fresh)
+                        } else {
+                            scratch.page_quads[pi].push(q)
+                        }
                     } else {
-                        page_quads[pi].push(q)
+                        scratch.page_quads[pi].push(q)
                     }
                 }
                 pen_x = pen_x + g.advance * s
@@ -2244,9 +2398,23 @@ pub fn draw_text_sdf_gpu(
             prev_cp = cp
         }
     }
-    for pi in 0..page_texs.len() {
-        draw_shader_quads(sdf_shader, page_texs[pi], page_quads[pi], 0.0f32, 0.0f32)
+    for pi in 0..scratch.page_texs.len() {
+        draw_shader_quads(sdf_shader, scratch.page_texs[pi], scratch.page_quads[pi], 0.0f32, 0.0f32)
     }
+}
+
+/// GPU shader path for SDF text rendering using `SDF_GLYPH_WGSL` and batched `draw_shader_quads` (1 draw call per atlas page).
+/// Operates in screen space; project world coordinates via `Camera2D` or call after `end_mode_2d()`.
+pub fn draw_text_sdf_gpu(
+    atlas: FontAtlas,
+    sdf_shader: fletch_core.ShaderId,
+    text: str,
+    pos: math.Vec2,
+    scale: f32,
+    tint: fletch_core.Rgba,
+) needs { Draw } {
+    let scratch = SdfTextScratch.new()
+    draw_text_sdf_gpu_into(atlas, sdf_shader, text, pos, scale, tint, mut scratch)
 }
 
 priv fn stack_find_glyph(stack: FontStack, cp: u32) -> Option<(u64, u64)> {

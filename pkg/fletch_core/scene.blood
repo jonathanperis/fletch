@@ -155,6 +155,8 @@ pub struct TransformGraph3D {
     stack: Vec<u32>
     visit_stamp: Vec<u32>
     visit_gen: u32
+    dirty_roots: Vec<u32>
+    root_queued: Vec<u8>
 }
 
 priv fn next_node_gen(gen: u32) -> u32 {
@@ -173,6 +175,8 @@ pub fn TransformGraph3D.with_capacity(cap: u64) -> TransformGraph3D {
     let free_list: Vec<u32> = Vec.with_capacity(c)
     let stack: Vec<u32> = Vec.filled(c, 0u32)
     let visit_stamp: Vec<u32> = Vec.filled(c, 0u32)
+    let dirty_roots: Vec<u32> = Vec.with_capacity(c)
+    let root_queued: Vec<u8> = Vec.filled(c, 0u8)
     TransformGraph3D {
         nodes,
         free_list,
@@ -181,6 +185,8 @@ pub fn TransformGraph3D.with_capacity(cap: u64) -> TransformGraph3D {
         stack,
         visit_stamp,
         visit_gen: 0u32,
+        dirty_roots,
+        root_queued,
     }
 }
 
@@ -215,20 +221,51 @@ priv fn graph_ensure_scratch(mut g: TransformGraph3D, needed: u64) {
             g.visit_stamp.push(0u32)
         }
     }
+    if g.root_queued.len() < needed {
+        g.root_queued.reserve(needed - g.root_queued.len())
+        while g.root_queued.len() < needed {
+            g.root_queued.push(0u8)
+        }
+    }
+}
+
+priv fn graph_queue_root(mut g: TransformGraph3D, idx: u64) {
+    if idx < g.root_queued.len() && g.root_queued[idx] == 0u8 {
+        g.root_queued[idx] = 1u8
+        g.dirty_roots.push(idx.to_u32())
+    }
 }
 
 priv fn graph_mark_ancestors_dirty(mut g: TransformGraph3D, start_idx: u64) {
     if start_idx >= g.nodes.len() { return }
     let cur = g.nodes[start_idx].parent
+    if cur.gen == 0u32 {
+        graph_queue_root(mut g, start_idx)
+        return
+    }
     let steps: u64 = 0u64
     let limit = g.nodes.len()
+    let hit_root = false
     while cur.gen != 0u32 && steps < limit {
         let pi = cur.id.to_u64()
         if pi >= g.nodes.len() || !g.nodes[pi].alive || g.nodes[pi].gen != cur.gen { break }
-        if g.nodes[pi].subtree_dirty { break }
+        let was_sub = g.nodes[pi].subtree_dirty
         g.nodes[pi].subtree_dirty = true
-        cur = g.nodes[pi].parent
+        let next_p = g.nodes[pi].parent
+        if next_p.gen == 0u32 {
+            graph_queue_root(mut g, pi)
+            hit_root = true
+            break
+        }
+        if was_sub {
+            hit_root = true
+            break
+        }
+        cur = next_p
         steps = steps + 1u64
+    }
+    if !hit_root {
+        graph_queue_root(mut g, start_idx)
     }
 }
 
@@ -303,6 +340,7 @@ pub fn TransformGraph3D.spawn(mut g: TransformGraph3D, local: Transform3D) -> No
             }
             g.live_count = g.live_count + 1u64
             g.dirty_any = true
+            graph_queue_root(mut g, slot)
             return NodeId { id: idx, gen }
         }
     }
@@ -323,6 +361,7 @@ pub fn TransformGraph3D.spawn(mut g: TransformGraph3D, local: Transform3D) -> No
     graph_ensure_scratch(mut g, g.nodes.len())
     g.live_count = g.live_count + 1u64
     g.dirty_any = true
+    graph_queue_root(mut g, idx.to_u64())
     NodeId { id: idx, gen }
 }
 
@@ -399,6 +438,7 @@ pub fn TransformGraph3D.despawn(mut g: TransformGraph3D, id: NodeId) -> bool {
         g.nodes[ci].next_sibling = NodeId.NONE
         g.nodes[ci].dirty = true
         g.dirty_any = true
+        graph_queue_root(mut g, ci)
         ch = nxt
         steps = steps + 1u64
     }
@@ -550,8 +590,12 @@ pub fn TransformGraph3D.update_world_transforms(mut g: TransformGraph3D) -> u32 
         g.visit_gen
     }
     let updated: u32 = 0u32
-    for root_i in 0..n_nodes {
-        if root_i >= g.nodes.len() { break }
+    let dr_n = g.dirty_roots.len()
+    for dr_i in 0..dr_n {
+        if dr_i >= g.dirty_roots.len() { break }
+        let root_i = g.dirty_roots[dr_i].to_u64()
+        if root_i < g.root_queued.len() { g.root_queued[root_i] = 0u8 }
+        if root_i >= g.nodes.len() { continue }
         let rn = g.nodes[root_i]
         if !rn.alive || rn.parent.gen != 0u32 || (!rn.dirty && !rn.subtree_dirty) { continue }
         if root_i >= g.visit_stamp.len() || g.visit_stamp[root_i] == gen { continue }
@@ -614,6 +658,7 @@ pub fn TransformGraph3D.update_world_transforms(mut g: TransformGraph3D) -> u32 
             }
         }
     }
+    g.dirty_roots.clear()
     g.dirty_any = false
     updated
 }

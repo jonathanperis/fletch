@@ -332,14 +332,17 @@ pub fn Path2D.polygon(mut p: Path2D, points: [math.Vec2], closed: bool) {
     }
 }
 
-priv fn eval_ellipse_arc_point(cx: f32, cy: f32, rx: f32, ry: f32, rot: f32, theta: f32) -> math.Vec2 {
-    let cr = std.f32.cos(rot)
-    let sr = std.f32.sin(rot)
+priv fn eval_ellipse_arc_point_sc(cx: f32, cy: f32, rx: f32, ry: f32, cr: f32, sr: f32, theta: f32) -> math.Vec2 {
     let ct = std.f32.cos(theta)
     let st = std.f32.sin(theta)
     let lx = rx * ct
     let ly = ry * st
     math.Vec2.new(cx + cr * lx - sr * ly, cy + sr * lx + cr * ly)
+}
+
+priv fn eval_ellipse_arc_point(cx: f32, cy: f32, rx: f32, ry: f32, rot: f32, theta: f32) -> math.Vec2 {
+    let (sr, cr) = std.f32.sin_cos(rot)
+    eval_ellipse_arc_point_sc(cx, cy, rx, ry, cr, sr, theta)
 }
 
 priv fn transform_arc_exact(
@@ -649,6 +652,8 @@ pub struct PathScratch {
     pub seg_x: Vec<f32>
     pub seg_y: Vec<f32>
     pub seg_quads: Vec<f32>
+    aet: Vec<u64> = []
+    aa_order: Vec<u64> = []
 }
 
 /// Allocates reusable flattening, ear-clipping, and stroke-expansion scratch buffers for `Path2D`.
@@ -858,7 +863,8 @@ pub fn flatten_into(path: Path2D, tolerance: f32, mut scratch: PathScratch) {
             }
             .Arc { cx, cy, rx, ry, rot, start_angle, sweep_angle } => {
                 if scratch.contour_pts.len() >= PATH2D_MAX_SEGMENTS { break }
-                let p0 = eval_ellipse_arc_point(cx, cy, rx, ry, rot, start_angle)
+                let (sr, cr) = std.f32.sin_cos(rot)
+                let p0 = eval_ellipse_arc_point_sc(cx, cy, rx, ry, cr, sr, start_angle)
                 if !has_pen {
                     scratch.contour_starts.push(scratch.contour_pts.len())
                     scratch.contour_closed.push(false)
@@ -884,7 +890,7 @@ pub fn flatten_into(path: Path2D, tolerance: f32, mut scratch: PathScratch) {
                 let si: u32 = 1u32
                 while si <= segs {
                     let ang = start_angle + sweep_angle * (si.to_f32() / segs.to_f32())
-                    let pt = eval_ellipse_arc_point(cx, cy, rx, ry, rot, ang)
+                    let pt = eval_ellipse_arc_point_sc(cx, cy, rx, ry, cr, sr, ang)
                     push_flat_pt(mut scratch, pt.x, pt.y)
                     px = pt.x; py = pt.y
                     si = si + 1u32
@@ -1146,7 +1152,8 @@ pub fn dash_into(path: Path2D, dashes: [f32], phase: f32, mut out: Path2D) {
                 px = x; py = y
             }
             .Arc { cx, cy, rx, ry, rot, start_angle, sweep_angle } => {
-                let p0 = eval_ellipse_arc_point(cx, cy, rx, ry, rot, start_angle)
+                let (sr, cr) = std.f32.sin_cos(rot)
+                let p0 = eval_ellipse_arc_point_sc(cx, cy, rx, ry, cr, sr, start_angle)
                 if !has_pen {
                     sx = p0.x; sy = p0.y; px = p0.x; py = p0.y; has_pen = true
                 } else if std.f32.abs(p0.x - px) > 1e-5f32 || std.f32.abs(p0.y - py) > 1e-5f32 {
@@ -1160,7 +1167,7 @@ pub fn dash_into(path: Path2D, dashes: [f32], phase: f32, mut out: Path2D) {
                 let prev_ap = p0
                 for ak in 1..13u32 {
                     let ang = start_angle + sweep_angle * (ak.to_f32() / 12.0f32)
-                    let np = eval_ellipse_arc_point(cx, cy, rx, ry, rot, ang)
+                    let np = eval_ellipse_arc_point_sc(cx, cy, rx, ry, cr, sr, ang)
                     arc_len = arc_len + std.f32.sqrt((np.x - prev_ap.x) * (np.x - prev_ap.x) + (np.y - prev_ap.y) * (np.y - prev_ap.y))
                     prev_ap = np
                 }
@@ -1177,7 +1184,7 @@ pub fn dash_into(path: Path2D, dashes: [f32], phase: f32, mut out: Path2D) {
                     }
                     let sub_sw = left_sw * frac
                     if drawing {
-                        let sp = eval_ellipse_arc_point(cx, cy, rx, ry, rot, cur_a)
+                        let sp = eval_ellipse_arc_point_sc(cx, cy, rx, ry, cr, sr, cur_a)
                         if !pen_down { out.move_to(sp.x, sp.y); pen_down = true }
                         out.ellipse_arc(cx, cy, rx, ry, rot, cur_a, sub_sw)
                     } else {
@@ -1190,7 +1197,7 @@ pub fn dash_into(path: Path2D, dashes: [f32], phase: f32, mut out: Path2D) {
                     remaining = std.f32.max(0.0f32, remaining - used)
                 }
                 if left > 1e-5f32 && std.f32.abs(left_sw) > 1e-5f32 { pen_down = false }
-                let pe = eval_ellipse_arc_point(cx, cy, rx, ry, rot, start_angle + sweep_angle)
+                let pe = eval_ellipse_arc_point_sc(cx, cy, rx, ry, cr, sr, start_angle + sweep_angle)
                 px = pe.x; py = pe.y; has_pen = true
             }
             .Close => {
@@ -1615,6 +1622,11 @@ pub fn path2d_tessellate_fill_into(path: Path2D, rule: FillRule, color: fletch_c
         scratch.active_idx.push(ei)
     }
     sort_active_edges(mut scratch.active_x, mut scratch.active_dir, mut scratch.active_idx, en)
+    // Preserve min_y-sorted edge order in row_edges for Active Edge Table scanline sweeping.
+    scratch.row_edges.clear()
+    for oi in 0..en {
+        scratch.row_edges.push(scratch.active_idx[oi])
+    }
     for ai in 0..en {
         let ea = scratch.edges[scratch.active_idx[ai]]
         let ax_lo = std.f32.min(ea.x0, ea.x1); let ax_hi = std.f32.max(ea.x0, ea.x1)
@@ -1648,6 +1660,8 @@ pub fn path2d_tessellate_fill_into(path: Path2D, rule: FillRule, color: fletch_c
             ylen = ylen + 1u64
         }
     }
+    scratch.aet.clear()
+    let next_ei: u64 = 0u64
     let si: u64 = 0u64
     while si + 1u64 < ylen {
         let y0 = scratch.y_cuts[si]
@@ -1655,20 +1669,38 @@ pub fn path2d_tessellate_fill_into(path: Path2D, rule: FillRule, color: fletch_c
         si = si + 1u64
         if y1 - y0 <= 1e-6 { continue }
         let ym = 0.5 * (y0 + y1)
+        // Evict edges that ended above ym.
+        let keep: u64 = 0u64
+        for ai in 0..scratch.aet.len() {
+            let ei = scratch.aet[ai]
+            let e = scratch.edges[ei]
+            if std.f32.max(e.y0, e.y1).to_f64() > ym {
+                scratch.aet[keep] = ei
+                keep = keep + 1u64
+            }
+        }
+        scratch.aet.truncate(keep)
+        while next_ei < en {
+            let ei = scratch.row_edges[next_ei]
+            let e = scratch.edges[ei]
+            let lo = std.f32.min(e.y0, e.y1).to_f64()
+            if lo > ym { break }
+            if std.f32.max(e.y0, e.y1).to_f64() > ym {
+                scratch.aet.push(ei)
+            }
+            next_ei = next_ei + 1u64
+        }
         scratch.active_x.clear()
         scratch.active_dir.clear()
         scratch.active_idx.clear()
-        for ei in 0..en {
+        for ai in 0..scratch.aet.len() {
+            let ei = scratch.aet[ai]
             let e = scratch.edges[ei]
             let ey0 = e.y0.to_f64(); let ey1 = e.y1.to_f64()
-            let lo = std.f64.min(ey0, ey1)
-            let hi = std.f64.max(ey0, ey1)
-            if lo <= ym && hi > ym {
-                let xm = e.x0.to_f64() + ((ym - ey0) / (ey1 - ey0)) * (e.x1.to_f64() - e.x0.to_f64())
-                scratch.active_x.push(xm)
-                scratch.active_dir.push(if ey1 > ey0 { 1 } else { -1 })
-                scratch.active_idx.push(ei)
-            }
+            let xm = e.x0.to_f64() + ((ym - ey0) / (ey1 - ey0)) * (e.x1.to_f64() - e.x0.to_f64())
+            scratch.active_x.push(xm)
+            scratch.active_dir.push(if ey1 > ey0 { 1 } else { -1 })
+            scratch.active_idx.push(ei)
         }
         let an = scratch.active_x.len()
         if an < 2u64 { continue }
@@ -1772,6 +1804,23 @@ pub fn path2d_rasterize_edges_aa(
     let clip_x1_f = ix1.to_f32()
     let origin = ix0.to_f64()
     let right_lim = origin + w.to_f64()
+    // Pre-sort non-horizontal edges by min_y once using PathScratch buffers (zero alloc when warm).
+    s.active_x.clear()
+    s.active_dir.clear()
+    s.aa_order.clear()
+    for ei in 0..en {
+        let e = s.edges[ei]
+        if e.y0 == e.y1 || std.f32.min(e.x0, e.x1) >= clip_x1_f { continue }
+        s.active_x.push(std.f32.min(e.y0, e.y1).to_f64())
+        s.active_dir.push(0)
+        s.aa_order.push(ei)
+    }
+    let aa_en = s.aa_order.len()
+    if aa_en > 1u64 {
+        sort_active_edges(mut s.active_x, mut s.active_dir, mut s.aa_order, aa_en)
+    }
+    s.aet.clear()
+    let aa_next: u64 = 0u64
     let py = iy0
     while py < iy1 {
         let ry0 = py.to_f64()
@@ -1781,14 +1830,30 @@ pub fn path2d_rasterize_edges_aa(
         s.y_cuts.clear()
         s.y_cuts.push(ry0)
         s.y_cuts.push(ry1)
-        for ei in 0..en {
+        let keep: u64 = 0u64
+        for ai in 0..s.aet.len() {
+            let ei = s.aet[ai]
             let e = s.edges[ei]
-            if std.f32.min(e.x0, e.x1) >= clip_x1_f { continue }
-            let y0 = e.y0.to_f64(); let y1 = e.y1.to_f64()
-            if y0 == y1 { continue }
-            let elo = std.f64.min(y0, y1)
-            let ehi = std.f64.max(y0, y1)
-            if ehi <= ry0 || elo >= ry1 { continue }
+            if std.f32.max(e.y0, e.y1).to_f64() > ry0 {
+                s.aet[keep] = ei
+                keep = keep + 1u64
+            }
+        }
+        s.aet.truncate(keep)
+        while aa_next < aa_en {
+            let ei = s.aa_order[aa_next]
+            let e = s.edges[ei]
+            if std.f32.min(e.y0, e.y1).to_f64() >= ry1 { break }
+            if std.f32.max(e.y0, e.y1).to_f64() > ry0 {
+                s.aet.push(ei)
+            }
+            aa_next = aa_next + 1u64
+        }
+        for ai in 0..s.aet.len() {
+            let ei = s.aet[ai]
+            let e = s.edges[ei]
+            let elo = std.f32.min(e.y0, e.y1).to_f64()
+            let ehi = std.f32.max(e.y0, e.y1).to_f64()
             s.row_edges.push(ei)
             if elo > ry0 + 1e-9 && elo < ry1 - 1e-9 { s.y_cuts.push(elo) }
             if ehi > ry0 + 1e-9 && ehi < ry1 - 1e-9 { s.y_cuts.push(ehi) }
