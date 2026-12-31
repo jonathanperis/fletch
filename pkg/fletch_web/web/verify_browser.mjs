@@ -1062,6 +1062,7 @@ async function runSkinCase(label, backendName, outName) {
       for (const b of [ext3, cdesc, cdraw, csrc, md, mv, mi, mc, v3t, tmd, tmt, tc, sdesc, sj, sw, spal, sbind, scnt]) e.blood_free(b.p, b.n);
       freeM15Scratch(e, s);
     };
+    let lastPose = null;
     window.__skinCleanup = cleanup;
     window.__skinRenderPose = async (pose) => {
       const ok = e.fletch_web_build_skin_frame(
@@ -1100,9 +1101,22 @@ async function runSkinCase(label, backendName, outName) {
       renderer.syncShaders3D(descs, src, draws);
       renderer.syncTangents3D(v3Tangs, tmDescs, tmTangs);
       renderer.syncSkins3D(skDescs, skJ, skW, skP, skB);
+      lastPose = { mDescs, mVerts, mIdxs, v3Tangs, tmDescs, skDescs, skP, skB };
       const out = renderer.renderPrepared(e, s);
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       return { backend: renderer.backend, ok: Boolean(out), meshes: mCounts[0], skins: sCounts[0], pals: sCounts[2], binds: sCounts[3], startupPsoCount, framePsoCount: origCreatePipe ? psoCount : -1 };
+    };
+    window.__skinInPlaceReuseCheck = async () => {
+      if (!lastPose) throw new Error("missing prior skin pose");
+      const dirtyMeshes = lastPose.mDescs.map((m) => ({ ...m, flags: (m.flags | 1) >>> 0 }));
+      const reuseTangs = lastPose.tmDescs.map((d) => ({ slot: d.slot, fOff: 0, fCount: 0, gen: ((d.gen & 0x7FFFFFFF) | 0x80000000) >>> 0 }));
+      const reuseSkins = lastPose.skDescs.map((d) => ({ slot: d.slot, vOff: 0, vCount: 0, gen: ((d.gen & 0x7FFFFFFF) | 0x80000000) >>> 0 }));
+      renderer.syncMeshes(dirtyMeshes, lastPose.mVerts, lastPose.mIdxs);
+      renderer.syncTangents3D(lastPose.v3Tangs, reuseTangs, new Float32Array(0));
+      renderer.syncSkins3D(reuseSkins, new Uint8Array(0), new Float32Array(0), lastPose.skP, lastPose.skB);
+      const out = renderer.renderPrepared(e, s);
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      return { ok: Boolean(out), dirtyMeshes: dirtyMeshes.length, reuseSkins: reuseSkins.length, reuseTangs: reuseTangs.length };
     };
     return await window.__skinRenderPose(0);
   })()`;
@@ -1139,20 +1153,38 @@ async function runSkinCase(label, backendName, outName) {
     }
   }
   const shotPosed = await cdp.send("Page.captureScreenshot", { format: "png" });
-  await cdp.send("Runtime.evaluate", { expression: "window.__skinCleanup && window.__skinCleanup()" });
   const pngPosed = Buffer.from(shotPosed.data, "base64");
+  const r2 = await cdp.send("Runtime.evaluate", { expression: "window.__skinInPlaceReuseCheck()", awaitPromise: true, returnByValue: true });
+  if (r2.exceptionDetails) {
+    await cdp.send("Runtime.evaluate", { expression: "window.__skinCleanup && window.__skinCleanup()" });
+    cdp.close();
+    throw new Error(`${label} in-place reuse exception: ${r2.exceptionDetails.exception?.description || r2.exceptionDetails.text}`);
+  }
+  const v2 = r2.result.value;
+  if (!v2 || !v2.ok || v2.reuseSkins < 1) {
+    await cdp.send("Runtime.evaluate", { expression: "window.__skinCleanup && window.__skinCleanup()" });
+    cdp.close();
+    throw new Error(`${label} in-place reuse unexpected result: ${JSON.stringify(v2)}`);
+  }
+  const shotAfterInPlace = await cdp.send("Page.captureScreenshot", { format: "png" });
+  await cdp.send("Runtime.evaluate", { expression: "window.__skinCleanup && window.__skinCleanup()" });
+  const pngAfterInPlace = Buffer.from(shotAfterInPlace.data, "base64");
   const outPng = path.join(outDir, outName);
-  fs.writeFileSync(outPng, pngPosed);
+  fs.writeFileSync(outPng, pngAfterInPlace);
   const diffPx = countPngDiffPx(pngRest, pngPosed, 4);
-  const stats = countCenterColorBuckets(pngPosed);
+  const inPlaceDiff = countPngDiffPx(pngPosed, pngAfterInPlace, 2);
+  const inPlaceRestDiff = countPngDiffPx(pngRest, pngAfterInPlace, 4);
+  const stats = countCenterColorBuckets(pngAfterInPlace);
   const filteredIssues = cdp.issues.filter((s) => !s.includes("favicon.ico"));
   await cdp.send("Runtime.evaluate", { expression: "window.__fletchMount?.dispose?.()", returnByValue: true }).catch(() => {});
   cdp.close();
   if (filteredIssues.length > 0) throw new Error(`${label}: browser issues: ${filteredIssues.join(" | ")}`);
   if (stats.buckets < 12) throw new Error(`${label}: center canvas looks flat (${stats.buckets} color buckets)`);
   if (diffPx < 400) throw new Error(`${label}: rest vs posed diff too small (${diffPx} px)`);
+  if (inPlaceDiff !== 0) throw new Error(`${label}: in-place syncMeshes + reuse=1 changed rendered pose (${inPlaceDiff} px)`);
+  if (inPlaceRestDiff < 400) throw new Error(`${label}: in-place syncMeshes + reuse=1 reverted toward rest pose (${inPlaceRestDiff} px)`);
   const psoNote = backendName === "webgpu" ? ` startupPso=${v0.startupPsoCount} framePso=${v1.framePsoCount}` : "";
-  console.log(`OK ${label}: actual=${v0.backend} meshes=${v0.meshes} skins=${v0.skins} pals=${v0.pals} binds=${v0.binds}${psoNote} poseDiff=${diffPx} centerColorBuckets=${stats.buckets} png=${outPng}`);
+  console.log(`OK ${label}: actual=${v0.backend} meshes=${v0.meshes} skins=${v0.skins} pals=${v0.pals} binds=${v0.binds}${psoNote} poseDiff=${diffPx} inPlaceDiff=${inPlaceDiff} centerColorBuckets=${stats.buckets} png=${outPng}`);
 }
 
 if (!ciSoftware) {

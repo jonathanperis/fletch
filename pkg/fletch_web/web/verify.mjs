@@ -1492,11 +1492,11 @@ if (lanternPath) {
     assert.ok(gl2Src.includes("cached.wantHdr !== wantHdr") && gl2Src.includes("hdr: actualHdr, wantHdr"), "webgl2.mjs must cache wantHdr to prevent HDR fallback FBO thrashing");
     assert.ok(gl2Src.includes("screenGrabGlMap") && gl2Src.includes("dropSg(rt.physSlot)") && gl2Src.includes("dropSg(rtSlot)") && gl2Src.includes("screenGrabGlMap.delete(0)"), "webgl2.mjs must evict screenGrabGlMap on RT recreate, RT eviction, and resize");
     assert.ok(gl2Src.includes("clamp(u_data[24].z, 0.0, 1.0)") && gl2Src.includes("u_ext[59].xyz * (1.0 - metal)") && gl2Src.includes("applyFog3d(litPbr, v_wpos, u_data[4].xyz, hdrMaxP, linCol)"), "webgl2.mjs must clamp AO, attenuate metal sheen, and pass linCol to applyFog3d");
-    assert.ok(gl2Src.includes("sampleClamped(v_uv + perp)") && gl2Src.includes("if (entry.tbuf) { gl.deleteBuffer(entry.tbuf)"), "webgl2.mjs must use 2-tap FXAA and invalidate tbuf/sbuf on in-place syncMeshes");
+    assert.ok(gl2Src.includes("sampleClamped(v_uv + perp)") && gl2Src.includes("if (entry.tbuf && entry.tVertCount !== nextVc) { gl.deleteBuffer(entry.tbuf)") && gl2Src.includes("if (entry.sbuf && entry.sVertCount !== nextVc) { gl.deleteBuffer(entry.sbuf)"), "webgl2.mjs must use 2-tap FXAA and guard tbuf/sbuf invalidation on vertCount change in syncMeshes");
     const wgslSrc = fs.readFileSync(new URL("./wgsl.mjs", import.meta.url), "utf8");
     assert.ok(wgslSrc.includes("clamp(u3.l3_cone.z, 0.0, 1.0)") && wgslSrc.includes("ext.sheen_color_rough.xyz * (1.0 - metal)") && wgslSrc.includes("apply_fog_3d(lit_pbr, in.wpos, u3.camera_pos.xyz, hdr_max_p, lin_col)") && wgslSrc.includes("sample_clamped(in.uv + perp)"), "wgsl.mjs must clamp AO, attenuate metal sheen, pass lin_col to apply_fog_3d, and use 2-tap FXAA");
     assert.ok(bridgeBytes <= 130000, `bridge.mjs must stay <= 130000 B raw, got ${bridgeBytes}`);
-    assert.ok(bridgeSrc.includes("c2dBgCache.clear()") && bridgeSrc.includes("c3dDynPipeCache.clear()") && bridgeSrc.includes("dropRtAux(rt.physSlot)") && bridgeSrc.includes("if (entry.tbuf) { entry.tbuf.destroy()"), "bridge.mjs must clear c2dBgCache/c3dDynPipeCache, drop RT aux caches on recreate, and invalidate tbuf/sbuf on in-place syncMeshes");
+    assert.ok(bridgeSrc.includes("c2dBgCache.clear()") && bridgeSrc.includes("c3dDynPipeCache.clear()") && bridgeSrc.includes("dropRtAux(rt.physSlot)") && bridgeSrc.includes("if (entry.tbuf && entry.tVertCount !== nextVc) { entry.tbuf.destroy()") && bridgeSrc.includes("if (entry.sbuf && entry.sVertCount !== nextVc) { entry.sbuf.destroy()"), "bridge.mjs must clear c2dBgCache/c3dDynPipeCache, drop RT aux caches on recreate, and guard tbuf/sbuf invalidation on vertCount change in syncMeshes");
     assert.ok(bridgeSrc.includes("mipLevelCount: validMips"), "bridge.mjs must pass validMips to createTexture");
     const demosSrc = fs.readFileSync(new URL("./demos.mjs", import.meta.url), "utf8");
     assert.ok(demosSrc.includes("rebindCanvas(ev.canvas)"), "demos.mjs mountFletchWeb must rebind input listeners on fallback canvas replacement");
@@ -1603,8 +1603,13 @@ if (lanternPath) {
       const stats = {
         passes: [], writes: new Map(), fragEps: new Set(),
         setPipe: 0, skipPipe: 0, setVb: 0, setIb: 0, setBg: 0, setSc: 0,
+        recordBufs: false, createdBufs: [], bufWrites: [],
       };
-      const mkBuf = (desc) => ({ size: desc.size, usage: desc.usage, destroy() {} });
+      const mkBuf = (desc) => {
+        const b = { size: desc.size, usage: desc.usage, destroyed: 0, destroy() { this.destroyed += 1; } };
+        if (stats.recordBufs) stats.createdBufs.push(b);
+        return b;
+      };
       const mkTex = (desc) => ({ size: desc.size, format: desc.format, createView() { return { _tex: this }; }, destroy() {} });
       const makeMockDevice = () => {
         const bglLayouts = [];
@@ -1612,7 +1617,18 @@ if (lanternPath) {
           lost: new Promise(() => {}),
           addEventListener() {},
           queue: {
-            writeBuffer(buf) { stats.writes.set(buf, (stats.writes.get(buf) || 0) + 1); },
+            writeBuffer(buf, _dstOff, data, srcOff, len) {
+              stats.writes.set(buf, (stats.writes.get(buf) || 0) + 1);
+              if (stats.recordBufs) {
+                let bytes = null;
+                if (data instanceof ArrayBuffer) {
+                  bytes = new Uint8Array(data, srcOff || 0, len ?? (data.byteLength - (srcOff || 0))).slice();
+                } else if (ArrayBuffer.isView(data)) {
+                  bytes = new Uint8Array(data.buffer, data.byteOffset + (srcOff || 0), len ?? (data.byteLength - (srcOff || 0))).slice();
+                }
+                stats.bufWrites.push({ buf, bytes });
+              }
+            },
             writeTexture() {},
             submit() {},
           },
@@ -1779,6 +1795,87 @@ if (lanternPath) {
           assert.ok(lRes.passCount >= 1 && lRes.maxWritesPerBuf === 1, `lantern mock WebGPU failed: passes=${lRes.passCount} maxWrites=${lRes.maxWritesPerBuf}`);
           assert.ok(lRes.setPipe > 0 && lRes.setBg > 0);
         }
+
+        // B21: WebGPU syncMeshes preserves tbuf/sbuf across same-vertCount in-place & index-only recreate,
+        // overwrites tbuf on reuse=0, and destroys on vertCount or gen change.
+        await runMockWebGpu(e, null, (_ex, _sc, r) => {
+          const v3 = new Uint8Array(3 * 36);
+          const i3 = new Uint8Array(3 * 4);
+          const i6 = new Uint8Array(6 * 4);
+          const tang1 = new Float32Array([1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1]);
+          const tang2 = new Float32Array([2, 0, 0, 1, 0, 2, 0, 1, 0, 0, 2, 1]);
+          const tangSmall = new Float32Array([3, 0, 0, 1, 0, 3, 0, 1]);
+          const skinJ = new Uint8Array(3 * 4);
+          const skinW = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+          const skinJ2 = new Uint8Array(2 * 4);
+          const skinW2 = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0]);
+          const pal = new Float32Array(1024);
+          const emptyF = new Float32Array(0), emptyU = new Uint8Array(0);
+          stats.recordBufs = true;
+          try {
+            stats.createdBufs.length = 0; stats.bufWrites.length = 0;
+            r.syncMeshes([{ meshSlot: 1, gen: 1, vertOff: 0, vertCount: 3, idxOff: 0, idxCount: 3, flags: 3 }], v3, i3);
+            assert.equal(stats.createdBufs.length, 2, "initial syncMeshes must create vbuf+ibuf");
+            const [vbuf1, ibuf1] = stats.createdBufs;
+            stats.createdBufs.length = 0;
+            r.syncTangents3D(emptyF, [{ slot: 1, fOff: 0, fCount: 12, gen: 1 }], tang1);
+            assert.equal(stats.createdBufs.length, 1, "initial syncTangents3D must create tbuf");
+            const tbuf1 = stats.createdBufs[0];
+            stats.createdBufs.length = 0;
+            r.syncSkins3D([{ slot: 1, vOff: 0, vCount: 3, gen: 1 }], skinJ, skinW, pal, []);
+            assert.equal(stats.createdBufs.length, 1, "initial syncSkins3D must create sbuf");
+            const sbuf1 = stats.createdBufs[0];
+            const tw0 = stats.writes.get(tbuf1) || 0;
+            const sw0 = stats.writes.get(sbuf1) || 0;
+            // (a) Same-vertCount in-place + reuse=1 preserves tbuf/sbuf with 0 destroys and 0 re-uploads.
+            r.syncMeshes([{ meshSlot: 1, gen: 1, vertOff: 0, vertCount: 3, idxOff: 0, idxCount: 3, flags: 3 }], v3, i3);
+            r.syncTangents3D(emptyF, [{ slot: 1, fOff: 0, fCount: 0, gen: (1 | 0x80000000) >>> 0 }], emptyF);
+            r.syncSkins3D([{ slot: 1, vOff: 0, vCount: 0, gen: (1 | 0x80000000) >>> 0 }], emptyU, emptyF, pal, []);
+            assert.equal(tbuf1.destroyed, 0, "WebGPU in-place same-vertCount must preserve tbuf");
+            assert.equal(sbuf1.destroyed, 0, "WebGPU in-place same-vertCount must preserve sbuf");
+            assert.equal(stats.writes.get(tbuf1) || 0, tw0, "WebGPU reuse=1 must not re-upload tbuf");
+            assert.equal(stats.writes.get(sbuf1) || 0, sw0, "WebGPU reuse=1 must not re-upload sbuf");
+            // (b) Same-vertCount in-place + reuse=0 overwrites tbuf in-place with updated tangent floats.
+            stats.bufWrites.length = 0;
+            r.syncMeshes([{ meshSlot: 1, gen: 1, vertOff: 0, vertCount: 3, idxOff: 0, idxCount: 3, flags: 3 }], v3, i3);
+            r.syncTangents3D(emptyF, [{ slot: 1, fOff: 0, fCount: 12, gen: 1 }], tang2);
+            r.syncSkins3D([{ slot: 1, vOff: 0, vCount: 0, gen: (1 | 0x80000000) >>> 0 }], emptyU, emptyF, pal, []);
+            assert.equal(tbuf1.destroyed, 0, "WebGPU reuse=0 same-vertCount must update tbuf in-place");
+            assert.equal(sbuf1.destroyed, 0, "WebGPU tangent update must preserve sbuf");
+            assert.equal(stats.writes.get(tbuf1) || 0, tw0 + 1, "WebGPU reuse=0 must write fresh tangents");
+            const tWrite = stats.bufWrites.find((w) => w.buf === tbuf1);
+            assert.ok(tWrite && new Float32Array(tWrite.bytes.buffer)[0] === 2.0, "WebGPU tbuf write must contain new tangent data");
+            assert.equal(stats.writes.get(sbuf1) || 0, sw0, "WebGPU reuse=1 must still skip sbuf upload");
+            // (c) Index-only growth (same gen & vertCount) preserves tbuf/sbuf across recreate.
+            stats.createdBufs.length = 0;
+            r.syncMeshes([{ meshSlot: 1, gen: 1, vertOff: 0, vertCount: 3, idxOff: 0, idxCount: 6, flags: 3 }], v3, i6);
+            assert.equal(vbuf1.destroyed, 1, "WebGPU index-only recreate must destroy old vbuf");
+            assert.equal(ibuf1.destroyed, 1, "WebGPU index-only recreate must destroy old ibuf");
+            assert.equal(tbuf1.destroyed, 0, "WebGPU index-only recreate must preserve tbuf");
+            assert.equal(sbuf1.destroyed, 0, "WebGPU index-only recreate must preserve sbuf");
+            r.syncTangents3D(emptyF, [{ slot: 1, fOff: 0, fCount: 0, gen: (1 | 0x80000000) >>> 0 }], emptyF);
+            r.syncSkins3D([{ slot: 1, vOff: 0, vCount: 0, gen: (1 | 0x80000000) >>> 0 }], emptyU, emptyF, pal, []);
+            assert.equal(tbuf1.destroyed, 0, "WebGPU post-recreate reuse=1 must keep tbuf alive");
+            assert.equal(sbuf1.destroyed, 0, "WebGPU post-recreate reuse=1 must keep sbuf alive");
+            // (d) Changed vertCount in-place (3 -> 2) immediately destroys tbuf & sbuf.
+            r.syncMeshes([{ meshSlot: 1, gen: 1, vertOff: 0, vertCount: 2, idxOff: 0, idxCount: 3, flags: 3 }], v3, i3);
+            assert.equal(tbuf1.destroyed, 1, "WebGPU changed vertCount must destroy tbuf");
+            assert.equal(sbuf1.destroyed, 1, "WebGPU changed vertCount must destroy sbuf");
+            // (e) Generation change (gen 1 -> 2, same vertCount) destroys new tbuf & sbuf.
+            stats.createdBufs.length = 0;
+            r.syncTangents3D(emptyF, [{ slot: 1, fOff: 0, fCount: 8, gen: 1 }], tangSmall);
+            r.syncSkins3D([{ slot: 1, vOff: 0, vCount: 2, gen: 1 }], skinJ2, skinW2, pal, []);
+            assert.equal(stats.createdBufs.length, 2, "WebGPU must recreate tbuf+sbuf for 2-vert mesh");
+            const [tbuf2, sbuf2] = stats.createdBufs;
+            r.syncMeshes([{ meshSlot: 1, gen: 2, vertOff: 0, vertCount: 2, idxOff: 0, idxCount: 3, flags: 3 }], v3, i3);
+            assert.equal(tbuf2.destroyed, 1, "WebGPU gen change must destroy tbuf");
+            assert.equal(sbuf2.destroyed, 1, "WebGPU gen change must destroy sbuf");
+          } finally {
+            stats.recordBufs = false;
+            stats.createdBufs.length = 0;
+            stats.bufWrites.length = 0;
+          }
+        });
       } finally {
         if (prevGpu) Object.defineProperty(globalThis, "navigator", prevGpu); else delete globalThis.navigator;
         if (prevSh) Object.defineProperty(globalThis, "GPUShaderStage", prevSh); else delete globalThis.GPUShaderStage;
@@ -1789,11 +1886,12 @@ if (lanternPath) {
 
     // B20PR3: Mock WebGL2 render test verifying UBO bindings (3/4/5), 0 per-draw uniform1i, 0 built-in 3D uniform4fv, and invalidateFramebuffer.
     {
-      const glCounts = { uniform1i: 0, uniform4fv: 0, bindFbo: 0, invalidate: 0, uboSlots: new Set(), useProg: 0, blendEqs: [] };
+      const glCounts = { uniform1i: 0, uniform4fv: 0, bindFbo: 0, invalidate: 0, uboSlots: new Set(), useProg: 0, blendEqs: [], recordBufs: false, createdBufs: [], bufWrites: [], boundArrayBuf: null };
       const fboList = [];
       const mkGl2 = () => {
         const base = {
           INVALID_INDEX: 0xffffffff, FRAMEBUFFER_COMPLETE: 28,
+          ARRAY_BUFFER: 0x8892,
           FUNC_ADD: 0x8006, FUNC_REVERSE_SUBTRACT: 0x800b,
           DEPTH_ATTACHMENT: 0x8d00, COLOR_ATTACHMENT0: 0x8ce0, STENCIL_ATTACHMENT: 0x8d20,
           FRAMEBUFFER: 0x8d40, READ_FRAMEBUFFER: 0x8ca8, DRAW_FRAMEBUFFER: 0x8ca9,
@@ -1807,7 +1905,12 @@ if (lanternPath) {
           getProgramParameter: () => true, getProgramInfoLog: () => "", deleteProgram() {},
           getUniformBlockIndex: () => 1, uniformBlockBinding() {},
           getUniformLocation: () => ({}),
-          createBuffer: () => ({}), createVertexArray: () => ({}),
+          createBuffer: () => { const b = { deleted: 0 }; if (glCounts.recordBufs) glCounts.createdBufs.push(b); return b; },
+          deleteBuffer: (b) => { if (b) b.deleted = (b.deleted || 0) + 1; },
+          bindBuffer: (t, b) => { if (t === 0x8892) glCounts.boundArrayBuf = b; },
+          bufferData: (t, d) => { if (glCounts.recordBufs && t === 0x8892 && glCounts.boundArrayBuf && ArrayBuffer.isView(d)) glCounts.bufWrites.push({ buf: glCounts.boundArrayBuf, bytes: new Uint8Array(d.buffer, d.byteOffset, d.byteLength).slice() }); },
+          bufferSubData: (t, _o, d) => { if (glCounts.recordBufs && t === 0x8892 && glCounts.boundArrayBuf && ArrayBuffer.isView(d)) glCounts.bufWrites.push({ buf: glCounts.boundArrayBuf, bytes: new Uint8Array(d.buffer, d.byteOffset, d.byteLength).slice() }); },
+          createVertexArray: () => ({}),
           createTexture: () => ({}), createSampler: () => ({}),
           createFramebuffer: () => { const f = { _id: fboList.length + 1 }; fboList.push(f); return f; },
           createRenderbuffer: () => ({}),
@@ -1920,6 +2023,87 @@ if (lanternPath) {
         const revIdx = eqs.indexOf(0x800b);
         assert.ok(revIdx >= 0 && eqs.slice(revIdx + 1).includes(0x8006), `WebGL2 blendEquationSeparate must restore FUNC_ADD after 6->4->0, got ${eqs.map((x) => x.toString(16)).join(",")}`);
       }
+      // B21: WebGL2 syncMeshes preserves tbuf/sbuf across same-vertCount in-place & index-only recreate,
+      // overwrites tbuf on reuse=0, and deletes on vertCount or gen change.
+      await runGl(e, null, {
+        frame: () => {},
+        init: (_ex, _sc, r) => {
+          const v3 = new Uint8Array(3 * 36);
+          const i3 = new Uint8Array(3 * 4);
+          const i6 = new Uint8Array(6 * 4);
+          const tang1 = new Float32Array([1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1]);
+          const tang2 = new Float32Array([2, 0, 0, 1, 0, 2, 0, 1, 0, 0, 2, 1]);
+          const tangSmall = new Float32Array([3, 0, 0, 1, 0, 3, 0, 1]);
+          const skinJ = new Uint8Array(3 * 4);
+          const skinW = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+          const skinJ2 = new Uint8Array(2 * 4);
+          const skinW2 = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0]);
+          const pal = new Float32Array(1024);
+          const emptyF = new Float32Array(0), emptyU = new Uint8Array(0);
+          glCounts.recordBufs = true;
+          try {
+            glCounts.createdBufs.length = 0; glCounts.bufWrites.length = 0;
+            r.syncMeshes([{ meshSlot: 1, gen: 1, vertOff: 0, vertCount: 3, idxOff: 0, idxCount: 3, flags: 3 }], v3, i3);
+            assert.equal(glCounts.createdBufs.length, 2, "initial GL syncMeshes must create vbuf+ibuf");
+            const [vbuf1, ibuf1] = glCounts.createdBufs;
+            glCounts.createdBufs.length = 0;
+            r.syncTangents3D(emptyF, [{ slot: 1, fOff: 0, fCount: 12, gen: 1 }], tang1);
+            assert.equal(glCounts.createdBufs.length, 1, "initial GL syncTangents3D must create tbuf");
+            const tbuf1 = glCounts.createdBufs[0];
+            glCounts.createdBufs.length = 0;
+            r.syncSkins3D([{ slot: 1, vOff: 0, vCount: 3, gen: 1 }], skinJ, skinW, pal, []);
+            assert.equal(glCounts.createdBufs.length, 1, "initial GL syncSkins3D must create sbuf");
+            const sbuf1 = glCounts.createdBufs[0];
+            // (a) Same-vertCount in-place + reuse=1 preserves tbuf/sbuf with 0 deletes and 0 re-uploads.
+            glCounts.bufWrites.length = 0;
+            r.syncMeshes([{ meshSlot: 1, gen: 1, vertOff: 0, vertCount: 3, idxOff: 0, idxCount: 3, flags: 3 }], v3, i3);
+            r.syncTangents3D(emptyF, [{ slot: 1, fOff: 0, fCount: 0, gen: (1 | 0x80000000) >>> 0 }], emptyF);
+            r.syncSkins3D([{ slot: 1, vOff: 0, vCount: 0, gen: (1 | 0x80000000) >>> 0 }], emptyU, emptyF, pal, []);
+            assert.equal(tbuf1.deleted, 0, "WebGL2 in-place same-vertCount must preserve tbuf");
+            assert.equal(sbuf1.deleted, 0, "WebGL2 in-place same-vertCount must preserve sbuf");
+            assert.equal(glCounts.bufWrites.filter((w) => w.buf === tbuf1).length, 0, "WebGL2 reuse=1 must not re-upload tbuf");
+            assert.equal(glCounts.bufWrites.filter((w) => w.buf === sbuf1).length, 0, "WebGL2 reuse=1 must not re-upload sbuf");
+            // (b) Same-vertCount in-place + reuse=0 overwrites tbuf in-place with updated tangent floats.
+            glCounts.bufWrites.length = 0;
+            r.syncMeshes([{ meshSlot: 1, gen: 1, vertOff: 0, vertCount: 3, idxOff: 0, idxCount: 3, flags: 3 }], v3, i3);
+            r.syncTangents3D(emptyF, [{ slot: 1, fOff: 0, fCount: 12, gen: 1 }], tang2);
+            r.syncSkins3D([{ slot: 1, vOff: 0, vCount: 0, gen: (1 | 0x80000000) >>> 0 }], emptyU, emptyF, pal, []);
+            assert.equal(tbuf1.deleted, 0, "WebGL2 reuse=0 same-vertCount must update tbuf in-place");
+            assert.equal(sbuf1.deleted, 0, "WebGL2 tangent update must preserve sbuf");
+            const glTWrites = glCounts.bufWrites.filter((w) => w.buf === tbuf1);
+            assert.equal(glTWrites.length, 1, "WebGL2 reuse=0 must write fresh tangents");
+            assert.equal(new Float32Array(glTWrites[0].bytes.buffer)[0], 2.0, "WebGL2 tbuf write must contain new tangent data");
+            assert.equal(glCounts.bufWrites.filter((w) => w.buf === sbuf1).length, 0, "WebGL2 reuse=1 must still skip sbuf upload");
+            // (c) Index-only growth (same gen & vertCount) preserves tbuf/sbuf across recreate.
+            r.syncMeshes([{ meshSlot: 1, gen: 1, vertOff: 0, vertCount: 3, idxOff: 0, idxCount: 6, flags: 3 }], v3, i6);
+            assert.equal(vbuf1.deleted, 1, "WebGL2 index-only recreate must delete old vbuf");
+            assert.equal(ibuf1.deleted, 1, "WebGL2 index-only recreate must delete old ibuf");
+            assert.equal(tbuf1.deleted, 0, "WebGL2 index-only recreate must preserve tbuf");
+            assert.equal(sbuf1.deleted, 0, "WebGL2 index-only recreate must preserve sbuf");
+            r.syncTangents3D(emptyF, [{ slot: 1, fOff: 0, fCount: 0, gen: (1 | 0x80000000) >>> 0 }], emptyF);
+            r.syncSkins3D([{ slot: 1, vOff: 0, vCount: 0, gen: (1 | 0x80000000) >>> 0 }], emptyU, emptyF, pal, []);
+            assert.equal(tbuf1.deleted, 0, "WebGL2 post-recreate reuse=1 must keep tbuf alive");
+            assert.equal(sbuf1.deleted, 0, "WebGL2 post-recreate reuse=1 must keep sbuf alive");
+            // (d) Changed vertCount in-place (3 -> 2) immediately deletes tbuf & sbuf.
+            r.syncMeshes([{ meshSlot: 1, gen: 1, vertOff: 0, vertCount: 2, idxOff: 0, idxCount: 3, flags: 3 }], v3, i3);
+            assert.equal(tbuf1.deleted, 1, "WebGL2 changed vertCount must delete tbuf");
+            assert.equal(sbuf1.deleted, 1, "WebGL2 changed vertCount must delete sbuf");
+            // (e) Generation change (gen 1 -> 2, same vertCount) deletes new tbuf & sbuf.
+            glCounts.createdBufs.length = 0;
+            r.syncTangents3D(emptyF, [{ slot: 1, fOff: 0, fCount: 8, gen: 1 }], tangSmall);
+            r.syncSkins3D([{ slot: 1, vOff: 0, vCount: 2, gen: 1 }], skinJ2, skinW2, pal, []);
+            assert.equal(glCounts.createdBufs.length, 2, "WebGL2 must recreate tbuf+sbuf for 2-vert mesh");
+            const [tbuf2, sbuf2] = glCounts.createdBufs;
+            r.syncMeshes([{ meshSlot: 1, gen: 2, vertOff: 0, vertCount: 2, idxOff: 0, idxCount: 3, flags: 3 }], v3, i3);
+            assert.equal(tbuf2.deleted, 1, "WebGL2 gen change must delete tbuf");
+            assert.equal(sbuf2.deleted, 1, "WebGL2 gen change must delete sbuf");
+          } finally {
+            glCounts.recordBufs = false;
+            glCounts.createdBufs.length = 0;
+            glCounts.bufWrites.length = 0;
+          }
+        },
+      });
     }
   } finally {
     if (prevLoc) Object.defineProperty(globalThis, "location", prevLoc); else delete globalThis.location;

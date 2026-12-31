@@ -1704,9 +1704,10 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
           gl.bufferSubData(gl.ARRAY_BUFFER, 0, vertsBytes.subarray(vOff, vOff + vBytes));
           gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, entry.ibuf);
           gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER, 0, indicesBytes.subarray(iOff, iOff + iBytes));
-          if (entry.tbuf) { gl.deleteBuffer(entry.tbuf); entry.tbuf = null; entry.tCap = 0; entry.tVertCount = 0; entry.tGen = 0; }
-          if (entry.sbuf) { gl.deleteBuffer(entry.sbuf); entry.sbuf = null; entry.sCap = 0; entry.sVertCount = 0; entry.sGen = 0; }
-          entry.vertCount = m.vertCount >>> 0;
+          const nextVc = m.vertCount >>> 0;
+          if (entry.tbuf && entry.tVertCount !== nextVc) { gl.deleteBuffer(entry.tbuf); entry.tbuf = null; entry.tCap = 0; entry.tVertCount = 0; entry.tGen = 0; }
+          if (entry.sbuf && entry.sVertCount !== nextVc) { gl.deleteBuffer(entry.sbuf); entry.sbuf = null; entry.sCap = 0; entry.sVertCount = 0; entry.sGen = 0; }
+          entry.vertCount = nextVc;
           entry.indexCount = m.idxCount >>> 0;
           continue;
         }
@@ -1751,15 +1752,23 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
           if (mibuf) gl.deleteBuffer(mibuf);
           throw err;
         }
+        const nextVc = m.vertCount >>> 0;
+        const keepT = Boolean(entry && entry.gen === m.gen && entry.tbuf && entry.tVertCount === nextVc);
+        const keepS = Boolean(entry && entry.gen === m.gen && entry.sbuf && entry.sVertCount === nextVc);
         if (entry) {
           gl.deleteVertexArray(entry.vao3);
           gl.deleteVertexArray(entry.vao3Inst);
           gl.deleteBuffer(entry.vbuf);
           gl.deleteBuffer(entry.ibuf);
-          if (entry.tbuf) gl.deleteBuffer(entry.tbuf);
-          if (entry.sbuf) gl.deleteBuffer(entry.sbuf);
+          if (entry.tbuf && !keepT) gl.deleteBuffer(entry.tbuf);
+          if (entry.sbuf && !keepS) gl.deleteBuffer(entry.sbuf);
         }
-        meshCache.set(m.meshSlot, { vbuf: mvbuf, ibuf: mibuf, tbuf: null, tCap: 0, tVertCount: 0, tGen: 0, sbuf: null, sCap: 0, sVertCount: 0, sGen: 0, vCap: vBytes, iCap: iBytes, vao3: mvao3, vao3Inst: mvao3Inst, vertCount: m.vertCount >>> 0, indexCount: m.idxCount >>> 0, gen: m.gen >>> 0 });
+        meshCache.set(m.meshSlot, {
+          vbuf: mvbuf, ibuf: mibuf,
+          tbuf: keepT ? entry.tbuf : null, tCap: keepT ? entry.tCap : 0, tVertCount: keepT ? entry.tVertCount : 0, tGen: keepT ? entry.tGen : 0,
+          sbuf: keepS ? entry.sbuf : null, sCap: keepS ? entry.sCap : 0, sVertCount: keepS ? entry.sVertCount : 0, sGen: keepS ? entry.sGen : 0,
+          vCap: vBytes, iCap: iBytes, vao3: mvao3, vao3Inst: mvao3Inst, vertCount: nextVc, indexCount: m.idxCount >>> 0, gen: m.gen >>> 0,
+        });
       }
     }
     for (const [slot, entry] of meshCache.entries()) {
@@ -2097,7 +2106,6 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
         if (vc === 0 || !meshTangsF32 || !inRange(md.fOff >>> 0, vc * 4, meshTangsF32.length)) continue;
         seen.add(md.slot);
         const bytes = vc * 16;
-        if (entry.tbuf && entry.tGen === cleanGen && entry.tVertCount === vc) continue;
         if (!entry.tbuf) entry.tbuf = gl.createBuffer();
         gl.bindBuffer(gl.ARRAY_BUFFER, entry.tbuf);
         const slice = new Uint8Array(meshTangsF32.buffer, meshTangsF32.byteOffset + (md.fOff >>> 0) * 4, bytes);
