@@ -841,7 +841,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
   const seenRtSlots = new Set(), rtMap = new Map(), depthMap = new Map(), rtBySlot = new Map();
   const orderedRts = [], rtVisited = new Set(), rtVisiting = new Set(), copiedDepthRts = new Set();
   const envF32 = new Float32Array(envStaging.buffer, envStaging.byteOffset, 36);
-  const ext3dF32 = new Float32Array(ext3dStaging.buffer, ext3dStaging.byteOffset, 44);
+  const ext3dF32 = new Float32Array(ext3dStaging.buffer, ext3dStaging.byteOffset, M15_EXT3D_BYTES >>> 2);
   let c3dDrawsU32 = new Uint32Array(0);
   let c2dDrawsU32 = new Uint32Array(0), c2dDrawsI32 = new Int32Array(0), c2dDrawsF32 = new Float32Array(0);
   let getViews = null;

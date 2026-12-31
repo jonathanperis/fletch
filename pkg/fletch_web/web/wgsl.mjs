@@ -1240,6 +1240,9 @@ fn bloom_tap(uv: vec2f, thr: f32) -> vec3f {
         let gy = (dd - du) * 0.5;
         let sn = normalize(vec3f(gx * 24.0, gy * 24.0, -1.0));
         let up_w = clamp(-sn.y * 4.0 + 0.65, 0.0, 1.0);
+        if (up_w <= 0.0) {
+          col = c0;
+        } else {
         let raw_rd = vec2f(-2.0 * sn.z * sn.x, -2.0 * sn.z * sn.y - 0.15);
         let rd_len = length(raw_rd);
         let safe_len = max(rd_len, 0.0001);
@@ -1270,6 +1273,7 @@ fn bloom_tap(uv: vec2f, thr: f32) -> vec3f {
           let hw = clamp(hit_f * ef * up_w * pfx.p.x, 0.0, 1.0);
           let hc = sample_clamped(hit_uv).rgb * tr;
           col = vec4f(mix(c0.rgb, hc, hw), c0.a);
+        }
         }
       }
     }

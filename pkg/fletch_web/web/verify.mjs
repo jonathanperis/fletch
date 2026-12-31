@@ -1,7 +1,8 @@
 // Zero-dependency Node verifier for freestanding zero-import fletch_web & nebula_drift_web Wasm32 builds.
 import fs from "node:fs";
+import zlib from "node:zlib";
 import assert from "node:assert/strict";
-import { allocM15Scratch, freeM15Scratch, readM15MeshDescs, readM15Ext3D, readM15Shader3DDescs, readM15Shader3DDraws, readM15SkinMeshDescs, readM15SkinBindings, createWebHostHelpers, createAudioStreamer, attachWebInputListeners, createM15WebRenderer, WEB_INPUT_PACKET_EX_BYTES } from "./bridge.mjs";
+import { allocM15Scratch, freeM15Scratch, readM15MeshDescs, readM15Ext3D, readM15Shader2DDescs, readM15Shader3DDescs, readM15Shader3DDraws, readM15SkinMeshDescs, readM15SkinBindings, createWebHostHelpers, createAudioStreamer, attachWebInputListeners, createM15WebRenderer, WEB_INPUT_PACKET_EX_BYTES } from "./bridge.mjs";
 
 const args = process.argv.slice(2);
 if (args.length < 1) {
@@ -1293,6 +1294,15 @@ if (lanternPath) {
     // PR 3C-2a: bridge.mjs diet, lazy wgsl/webgl2/demos splits, DOM key table, and visibilitychange.
     const bridgeBytes = fs.statSync(new URL("./bridge.mjs", import.meta.url)).size;
     assert.ok(bridgeBytes <= 130000, `bridge.mjs must stay <= 130000 B raw, got ${bridgeBytes}`);
+    const hostBytes = fs.statSync(new URL("./host.mjs", import.meta.url)).size;
+    assert.ok(hostBytes <= 35000, `host.mjs must stay <= 35000 B raw, got ${hostBytes}`);
+    const wgslBytes = fs.statSync(new URL("./wgsl.mjs", import.meta.url)).size;
+    const workletBytes = fs.statSync(new URL("./audio_worklet.js", import.meta.url)).size;
+    const initHostGz = zlib.gzipSync(fs.readFileSync(new URL("./bridge.mjs", import.meta.url)), { level: 9 }).length
+      + zlib.gzipSync(fs.readFileSync(new URL("./host.mjs", import.meta.url)), { level: 9 }).length
+      + zlib.gzipSync(fs.readFileSync(new URL("./wgsl.mjs", import.meta.url)), { level: 9 }).length
+      + zlib.gzipSync(fs.readFileSync(new URL("./audio_worklet.js", import.meta.url)), { level: 9 }).length;
+    assert.ok(initHostGz <= 60000 && wgslBytes > 0 && workletBytes > 0, `initial WebGPU JS host gz must stay <= 60000 B, got ${initHostGz}`);
     const bridgeSrc = fs.readFileSync(new URL("./bridge.mjs", import.meta.url), "utf8");
     assert.ok(!/^\s*import\s+[^(\n]*['"]\.\/(wgsl|webgl2|demos)\.mjs['"]/m.test(bridgeSrc), "bridge.mjs must not statically import wgsl.mjs, webgl2.mjs, or demos.mjs");
     for (const leaf of ["./host.mjs", "./wgsl.mjs", "./webgl2.mjs"]) {
@@ -1739,11 +1749,7 @@ if (lanternPath) {
             assert.equal(ok >>> 0, 1);
             const eh = new Uint32Array(ex.memory.buffer, sc.ehdr.p, 16);
             const nDesc = eh[14] & 0xFFFF, nDraw = eh[14] >>> 16, nSrc = eh[15];
-            const du = new Uint32Array(ex.memory.buffer, pC2dDesc, nDesc * 8);
-            const descs = [];
-            for (let i = 0; i < nDesc; i++) {
-              descs.push({ slot: du[i * 8], gen: du[i * 8 + 1], flags: du[i * 8 + 2], wgslOff: du[i * 8 + 3], wgslLen: du[i * 8 + 4] & 0x1FFFFFFF, glslOff: du[i * 8 + 5], glslLen: du[i * 8 + 6] & 0x1FFFFFFF });
-            }
+            const descs = readM15Shader2DDescs(ex.memory, pC2dDesc, nDesc);
             r.syncShaders2D(descs, new Uint8Array(ex.memory.buffer, pC2dSrc, nSrc), new Uint8Array(ex.memory.buffer, pC2dDraw, nDraw * 368));
             assert.ok(r.renderPrepared(ex, sc));
             ex.blood_free(pC2dSrc, 131072);
@@ -1765,11 +1771,12 @@ if (lanternPath) {
 
     // B20PR3: Mock WebGL2 render test verifying UBO bindings (3/4/5), 0 per-draw uniform1i, 0 built-in 3D uniform4fv, and invalidateFramebuffer.
     {
-      const glCounts = { uniform1i: 0, uniform4fv: 0, bindFbo: 0, invalidate: 0, uboSlots: new Set(), useProg: 0 };
+      const glCounts = { uniform1i: 0, uniform4fv: 0, bindFbo: 0, invalidate: 0, uboSlots: new Set(), useProg: 0, blendEqs: [] };
       const fboList = [];
       const mkGl2 = () => {
         const base = {
           INVALID_INDEX: 0xffffffff, FRAMEBUFFER_COMPLETE: 28,
+          FUNC_ADD: 0x8006, FUNC_REVERSE_SUBTRACT: 0x800b,
           DEPTH_ATTACHMENT: 0x8d00, COLOR_ATTACHMENT0: 0x8ce0, STENCIL_ATTACHMENT: 0x8d20,
           FRAMEBUFFER: 0x8d40, READ_FRAMEBUFFER: 0x8ca8, DRAW_FRAMEBUFFER: 0x8ca9,
           UNIFORM_BUFFER_OFFSET_ALIGNMENT: 0x8a34, MAX_TEXTURE_IMAGE_UNITS: 0x8872,
@@ -1790,6 +1797,7 @@ if (lanternPath) {
           useProgram() { glCounts.useProg += 1; },
           uniform1i() { glCounts.uniform1i += 1; },
           uniform4fv() { glCounts.uniform4fv += 1; },
+          blendEquationSeparate(rgb) { glCounts.blendEqs.push(rgb); },
           bindFramebuffer(t, f) { if (t === 0x8d40) glCounts.bindFbo += 1; },
           bindBufferRange(_t, slot) { glCounts.uboSlots.add(slot); },
           invalidateFramebuffer(_t, atts) { if (Array.isArray(atts) && atts.includes(0x8d00)) glCounts.invalidate += 1; },
@@ -1861,10 +1869,38 @@ if (lanternPath) {
         if (typeof le.__wasm_call_ctors === "function") le.__wasm_call_ctors();
         const lGl = await runGl(le, bigLim, {
           init: (ex) => { const sz = ex.lantern_web_state_bytes() >>> 0; const st = ex.blood_alloc(sz, 16) >>> 0; const inp = ex.blood_alloc(32, 16) >>> 0; const cd = ex.blood_alloc(16 * 32, 16) >>> 0; const cdr = ex.blood_alloc(32 * 368, 16) >>> 0; const cs = ex.blood_alloc(131072, 16) >>> 0; ex.lantern_web_init(42, st); return { sz, st, inp, cd, cdr, cs }; },
-          frame: (ex, sc, r, c) => { new Uint32Array(ex.memory.buffer, c.inp, 8).fill(0); ex.lantern_web_frame(c.st, c.inp, 1 / 60, 800, 600, sc.v3.p, sc.lim.maxV3, sc.i3.p, sc.lim.maxI3, sc.d3.p, sc.lim.maxD3, sc.u3.p, sc.lim.maxU3, sc.v2.p, sc.lim.maxV2, sc.i2.p, sc.lim.maxI2, sc.d2.p, sc.lim.maxD2, sc.td.p, sc.lim.maxTd, sc.tp.p, sc.lim.maxTp, sc.hdr.p, sc.sd3.p, sc.lim.maxSd3, sc.d3x.p, sc.lim.maxD3x, sc.inst.p, sc.lim.maxInst, sc.d2x.p, sc.lim.maxD2x, sc.rtd.p, sc.lim.maxRtd, sc.pfx.p, sc.lim.maxPfx, sc.env.p, sc.sky.p, sc.ehdr.p, c.cd, 16, c.cdr, 32, c.cs, 131072); const eh = new Uint32Array(ex.memory.buffer, sc.ehdr.p, 16); const nd = eh[14] & 0xFFFF, ndr = eh[14] >>> 16, ns = eh[15]; const du = new Uint32Array(ex.memory.buffer, c.cd, nd * 8); const ds = []; for (let i = 0; i < nd; i++) ds.push({ slot: du[i * 8], gen: du[i * 8 + 1], flags: du[i * 8 + 2], wgslOff: du[i * 8 + 3], wgslLen: du[i * 8 + 4] & 0x1FFFFFFF, glslOff: du[i * 8 + 5], glslLen: du[i * 8 + 6] & 0x1FFFFFFF }); r.syncShaders2D(ds, new Uint8Array(ex.memory.buffer, c.cs, ns), new Uint8Array(ex.memory.buffer, c.cdr, ndr * 368)); assert.ok(r.renderPrepared(ex, sc)); },
+          frame: (ex, sc, r, c) => { new Uint32Array(ex.memory.buffer, c.inp, 8).fill(0); ex.lantern_web_frame(c.st, c.inp, 1 / 60, 800, 600, sc.v3.p, sc.lim.maxV3, sc.i3.p, sc.lim.maxI3, sc.d3.p, sc.lim.maxD3, sc.u3.p, sc.lim.maxU3, sc.v2.p, sc.lim.maxV2, sc.i2.p, sc.lim.maxI2, sc.d2.p, sc.lim.maxD2, sc.td.p, sc.lim.maxTd, sc.tp.p, sc.lim.maxTp, sc.hdr.p, sc.sd3.p, sc.lim.maxSd3, sc.d3x.p, sc.lim.maxD3x, sc.inst.p, sc.lim.maxInst, sc.d2x.p, sc.lim.maxD2x, sc.rtd.p, sc.lim.maxRtd, sc.pfx.p, sc.lim.maxPfx, sc.env.p, sc.sky.p, sc.ehdr.p, c.cd, 16, c.cdr, 32, c.cs, 131072); const eh = new Uint32Array(ex.memory.buffer, sc.ehdr.p, 16); const nd = eh[14] & 0xFFFF, ndr = eh[14] >>> 16, ns = eh[15]; const ds = readM15Shader2DDescs(ex.memory, c.cd, nd); r.syncShaders2D(ds, new Uint8Array(ex.memory.buffer, c.cs, ns), new Uint8Array(ex.memory.buffer, c.cdr, ndr * 368)); assert.ok(r.renderPrepared(ex, sc)); },
           cleanup: (ex, c) => { ex.blood_free(c.cs, 131072); ex.blood_free(c.cdr, 32 * 368); ex.blood_free(c.cd, 16 * 32); ex.blood_free(c.inp, 32); ex.blood_free(c.st, c.sz); },
         });
         assert.equal(lGl.uniform1i, 0, `lantern WebGL2 steady frame must emit 0 uniform1i, got ${lGl.uniform1i}`);
+      }
+      // Verify WebGL2 blendEquationSeparate resets from FUNC_REVERSE_SUBTRACT (6) -> disabled (4) -> FUNC_ADD (0).
+      {
+        glCounts.blendEqs = [];
+        const bGl = await runGl(e, null, {
+          frame: (ex, sc, r) => {
+            const hdr = new Uint32Array(ex.memory.buffer, sc.hdr.p, 16);
+            hdr.fill(0);
+            hdr[4] = 12; hdr[5] = 18; hdr[6] = 0; hdr[9] = 0xff000000; hdr[10] = 800; hdr[11] = 600;
+            const ehdr = new Uint32Array(ex.memory.buffer, sc.ehdr.p, 16);
+            ehdr.fill(0); ehdr[3] = 3;
+            const i2 = new Uint32Array(ex.memory.buffer, sc.i2.p, 18);
+            i2.set([0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7, 8, 9, 10, 8, 10, 11]);
+            const d2x = new Uint32Array(ex.memory.buffer, sc.d2x.p, 24);
+            d2x.fill(0);
+            // 3 quads: mode 6 (flags=80), mode 4 (flags=64), mode 0 (flags=0).
+            const modes = [80, 64, 0];
+            for (let q = 0; q < 3; q++) {
+              d2x[q * 8] = q * 6; d2x[q * 8 + 1] = 6; d2x[q * 8 + 2] = 0; d2x[q * 8 + 3] = modes[q];
+              d2x[q * 8 + 6] = 800; d2x[q * 8 + 7] = 600;
+            }
+            assert.ok(r.renderPrepared(ex, sc));
+          },
+        });
+        assert.ok(bGl, "blend 6->4->0 mock run must complete");
+        const eqs = glCounts.blendEqs;
+        const revIdx = eqs.indexOf(0x800b);
+        assert.ok(revIdx >= 0 && eqs.slice(revIdx + 1).includes(0x8006), `WebGL2 blendEquationSeparate must restore FUNC_ADD after 6->4->0, got ${eqs.map((x) => x.toString(16)).join(",")}`);
       }
     }
   } finally {
