@@ -105,18 +105,20 @@ for wasm_name in collision_arena_web.wasm fletch_web.wasm nebula_drift_web.wasm 
   mv "${opt_tmp}" "${OUT_DIR}/${wasm_name}"
 done
 
-if [ "${CUSTOM_OUT}" -eq 1 ] || [ "${CHECK_ONLY:-0}" -eq 1 ]; then
+if [ "${CUSTOM_OUT}" -eq 1 ]; then
   ls -lh "${OUT_DIR}/collision_arena_web.wasm" "${OUT_DIR}/fletch_web.wasm" "${OUT_DIR}/nebula_drift_web.wasm" "${OUT_DIR}/terra_bot_web.wasm" "${OUT_DIR}/lantern_hollow_web.wasm"
-  if [ "${CUSTOM_OUT}" -eq 1 ]; then exit 0; fi
+  exit 0
 fi
 
-if [ "${CHECK_ONLY:-0}" -ne 1 ]; then
-  cp "${ROOT_DIR}/pkg/fletch_web/web/bridge.mjs" "${OUT_DIR}/bridge.mjs"
-  cp "${ROOT_DIR}/pkg/fletch_web/web/host.mjs" "${OUT_DIR}/host.mjs"
-  cp "${ROOT_DIR}/pkg/fletch_web/web/wgsl.mjs" "${OUT_DIR}/wgsl.mjs"
-  cp "${ROOT_DIR}/pkg/fletch_web/web/webgl2.mjs" "${OUT_DIR}/webgl2.mjs"
-  cp "${ROOT_DIR}/pkg/fletch_web/web/demos.mjs" "${OUT_DIR}/demos.mjs"
-  cp "${ROOT_DIR}/pkg/fletch_web/web/audio_worklet.js" "${OUT_DIR}/audio_worklet.js"
+cp "${ROOT_DIR}/pkg/fletch_web/web/bridge.mjs" "${OUT_DIR}/bridge.mjs"
+cp "${ROOT_DIR}/pkg/fletch_web/web/host.mjs" "${OUT_DIR}/host.mjs"
+cp "${ROOT_DIR}/pkg/fletch_web/web/wgsl.mjs" "${OUT_DIR}/wgsl.mjs"
+cp "${ROOT_DIR}/pkg/fletch_web/web/webgl2.mjs" "${OUT_DIR}/webgl2.mjs"
+cp "${ROOT_DIR}/pkg/fletch_web/web/demos.mjs" "${OUT_DIR}/demos.mjs"
+cp "${ROOT_DIR}/pkg/fletch_web/web/audio_worklet.js" "${OUT_DIR}/audio_worklet.js"
+
+if [ "${CHECK_ONLY:-0}" -eq 1 ]; then
+  ls -lh "${OUT_DIR}/collision_arena_web.wasm" "${OUT_DIR}/fletch_web.wasm" "${OUT_DIR}/nebula_drift_web.wasm" "${OUT_DIR}/terra_bot_web.wasm" "${OUT_DIR}/lantern_hollow_web.wasm"
 fi
 
 ARENA_BYTES="$(wc -c < "${OUT_DIR}/collision_arena_web.wasm" | tr -d ' ')"

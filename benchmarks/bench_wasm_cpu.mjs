@@ -9,7 +9,10 @@ let wasmDir = ".";
 let frames = 50;
 let warmup = 10;
 for (let i = 0; i < args.length; i++) {
-  if (args[i] === "--frames" && args[i + 1]) frames = Math.max(1, Number.parseInt(args[++i], 10) || 50);
+  if (args[i] === "--frames" && args[i + 1]) {
+    const v = Number.parseInt(args[++i], 10);
+    frames = Number.isInteger(v) && v >= 0 ? v : 50;
+  }
   else if (args[i] === "--warmup" && args[i + 1]) {
     const v = Number.parseInt(args[++i], 10);
     warmup = Number.isInteger(v) && v >= 0 ? v : 10;
