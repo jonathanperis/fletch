@@ -36,17 +36,26 @@ pub const BVH_LEAF_SIZE: u64 = 4u64
 /// Fixed traversal stack depth for allocation-free `Bvh3D` queries.
 pub const BVH_STACK_CAP: u64 = 64u64
 
+@derive(Copy)
+priv struct BvhTriPacked {
+    p0: math.Vec3
+    e1: math.Vec3
+    e2: math.Vec3
+    tri_idx: u32
+}
+
 /// Flat iterative BVH3D acceleration structure built over triangle soup (`caps: []`, zero-alloc raycast).
 pub struct Bvh3D {
     pub nodes: Vec<BvhNode>
     pub tri_indices: Vec<u32>
     pub positions: Vec<math.Vec3>
     pub indices: Vec<u32>
+    packed_tris: Vec<BvhTriPacked>
 }
 
 /// Returns an empty `Bvh3D` instance.
 pub fn Bvh3D.empty() -> Bvh3D {
-    Bvh3D { nodes: [], tri_indices: [], positions: [], indices: [] }
+    Bvh3D { nodes: [], tri_indices: [], positions: [], indices: [], packed_tris: [] }
 }
 
 priv fn bvh_tri_bounds(
@@ -76,6 +85,13 @@ priv fn bvh_axis_val(v: math.Vec3, axis: u32) -> f32 {
         1u32 => v.y,
         _ => v.z,
     }
+}
+
+priv fn bvh_aabb_half_area(b: math.Aabb) -> f32 {
+    let dx = b.max.x - b.min.x
+    let dy = b.max.y - b.min.y
+    let dz = b.max.z - b.min.z
+    dx * dy + dy * dz + dz * dx
 }
 
 priv fn bvh_build_range(
@@ -129,13 +145,67 @@ priv fn bvh_build_range(
         return node_idx
     }
 
-    let split_pos = (bvh_axis_val(cmin, axis).to_f64() + span64 * 0.5).to_f32()
+    // 8-bin SAH split along the longest centroid axis.
+    let cmin_a = bvh_axis_val(cmin, axis).to_f64()
+    let inv_span = 8.0 / span64
+    let bin_bounds: [math.Aabb; 8] = [math.Aabb.EMPTY; 8]
+    let bin_counts: [u32; 8] = [0u32; 8]
+    for k in start..end {
+        let ti = bvh.tri_indices[k].to_u64()
+        let cv = if ti < tri_centers.len() { bvh_axis_val(tri_centers[ti], axis).to_f64() } else { cmin_a }
+        let bi_i = std.num.clamp(((cv - cmin_a) * inv_span).to_i32(), 0, 7)
+        let bi = bi_i.to_u64()
+        let tb = if ti < tri_bounds.len() { tri_bounds[ti] } else { math.Aabb.EMPTY }
+        if bin_counts[bi] == 0u32 {
+            bin_bounds[bi] = tb
+        } else {
+            bin_bounds[bi] = math.Aabb.new(math.Vec3.min(bin_bounds[bi].min, tb.min), math.Vec3.max(bin_bounds[bi].max, tb.max))
+        }
+        bin_counts[bi] += 1u32
+    }
+    let left_area: [f32; 7] = [0.0f32; 7]
+    let left_cnt: [u32; 7] = [0u32; 7]
+    let lb = math.Aabb.EMPTY
+    let lc: u32 = 0u32
+    for bi in 0..7u64 {
+        if bin_counts[bi] > 0u32 {
+            lb = if lc == 0u32 { bin_bounds[bi] } else { math.Aabb.new(math.Vec3.min(lb.min, bin_bounds[bi].min), math.Vec3.max(lb.max, bin_bounds[bi].max)) }
+            lc += bin_counts[bi]
+        }
+        left_cnt[bi] = lc
+        left_area[bi] = if lc > 0u32 { bvh_aabb_half_area(lb) } else { 0.0f32 }
+    }
+    let best_bin: i32 = -1
+    let best_cost: f32 = 3.4e38f32
+    let rb = math.Aabb.EMPTY
+    let rc: u32 = 0u32
+    let ri_k: u64 = 7u64
+    while ri_k > 0u64 {
+        let b_idx = ri_k
+        if bin_counts[b_idx] > 0u32 {
+            rb = if rc == 0u32 { bin_bounds[b_idx] } else { math.Aabb.new(math.Vec3.min(rb.min, bin_bounds[b_idx].min), math.Vec3.max(rb.max, bin_bounds[b_idx].max)) }
+            rc += bin_counts[b_idx]
+        }
+        let s_idx = ri_k - 1u64
+        let lc_s = left_cnt[s_idx]
+        if lc_s > 0u32 && rc > 0u32 {
+            let cost = left_area[s_idx] * lc_s.to_f32() + bvh_aabb_half_area(rb) * rc.to_f32()
+            if cost < best_cost {
+                best_cost = cost
+                best_bin = ri_k.to_i32()
+            }
+        }
+        ri_k -= 1u64
+    }
+
+    let split_bin = if best_bin > 0 { best_bin } else { 4 }
     let mid = start
     let i = start
     while i < end {
         let ti = bvh.tri_indices[i].to_u64()
-        let cv = if ti < tri_centers.len() { bvh_axis_val(tri_centers[ti], axis) } else { split_pos }
-        if cv < split_pos {
+        let cv = if ti < tri_centers.len() { bvh_axis_val(tri_centers[ti], axis).to_f64() } else { cmin_a }
+        let bi_i = std.num.clamp(((cv - cmin_a) * inv_span).to_i32(), 0, 7)
+        if bi_i < split_bin {
             let tmp = bvh.tri_indices[mid]
             bvh.tri_indices[mid] = bvh.tri_indices[i]
             bvh.tri_indices[i] = tmp
@@ -190,9 +260,29 @@ pub fn Bvh3D.build_triangles(positions: [math.Vec3], indices: [u32]) -> Bvh3D {
         tri_indices,
         positions: pos_copy,
         indices: idx_copy,
+        packed_tris: [],
     }
     let n_live = bvh.tri_indices.len()
     let _root = bvh_build_range(mut bvh, tri_bounds, tri_centers, 0u64, n_live, 0u32)
+    let packed: Vec<BvhTriPacked> = Vec.with_capacity(n_live)
+    let plen = bvh.positions.len()
+    let ilen = bvh.indices.len()
+    for s in 0..n_live {
+        let ti = bvh.tri_indices[s].to_u64()
+        let base = ti * 3u64
+        if base + 2u64 < ilen {
+            let i0 = bvh.indices[base].to_u64()
+            let i1 = bvh.indices[base + 1u64].to_u64()
+            let i2 = bvh.indices[base + 2u64].to_u64()
+            if i0 < plen && i1 < plen && i2 < plen {
+                let p0 = bvh.positions[i0]
+                let p1 = bvh.positions[i1]
+                let p2 = bvh.positions[i2]
+                packed.push(BvhTriPacked { p0, e1: p1.sub(p0), e2: p2.sub(p0), tri_idx: ti.to_u32() })
+            }
+        }
+    }
+    bvh.packed_tris = move packed
     bvh
 }
 
@@ -314,88 +404,155 @@ pub fn Bvh3D.raycast(bvh: view Bvh3D, ray: math.Ray, max_dist: f32) -> BvhHit {
     bvh_raycast_min_t(bvh, ray, 1e-6, max_dist)
 }
 
+@inline
+priv fn bvh_ray_aabb_f32(
+    ox: f32, oy: f32, oz: f32,
+    zx: bool, zy: bool, zz: bool,
+    inv_dx: f32, inv_dy: f32, inv_dz: f32,
+    box: math.Aabb,
+    max_d: f32,
+) -> (bool, f32) {
+    let tmin = 0.0f32
+    let tmax = max_d
+    if zx {
+        if ox < box.min.x || ox > box.max.x { return (false, 0.0f32) }
+    } else {
+        let tx0 = (box.min.x - ox) * inv_dx
+        let tx1 = (box.max.x - ox) * inv_dx
+        let xlo = if tx0 < tx1 { tx0 } else { tx1 }
+        let xhi = if tx0 > tx1 { tx0 } else { tx1 }
+        if xlo > tmin { tmin = xlo }
+        if xhi < tmax { tmax = xhi }
+        if tmin > tmax { return (false, 0.0f32) }
+    }
+    if zy {
+        if oy < box.min.y || oy > box.max.y { return (false, 0.0f32) }
+    } else {
+        let ty0 = (box.min.y - oy) * inv_dy
+        let ty1 = (box.max.y - oy) * inv_dy
+        let ylo = if ty0 < ty1 { ty0 } else { ty1 }
+        let yhi = if ty0 > ty1 { ty0 } else { ty1 }
+        if ylo > tmin { tmin = ylo }
+        if yhi < tmax { tmax = yhi }
+        if tmin > tmax { return (false, 0.0f32) }
+    }
+    if zz {
+        if oz < box.min.z || oz > box.max.z { return (false, 0.0f32) }
+    } else {
+        let tz0 = (box.min.z - oz) * inv_dz
+        let tz1 = (box.max.z - oz) * inv_dz
+        let zlo = if tz0 < tz1 { tz0 } else { tz1 }
+        let zhi = if tz0 > tz1 { tz0 } else { tz1 }
+        if zlo > tmin { tmin = zlo }
+        if zhi < tmax { tmax = zhi }
+        if tmin > tmax { return (false, 0.0f32) }
+    }
+    (tmax >= tmin, tmin)
+}
+
+@overflow(wrap)
 priv fn bvh_raycast_min_t(bvh: view Bvh3D, ray: math.Ray, min_t: f64, max_dist: f32) -> BvhHit {
     let n_len = bvh.nodes.len()
     if n_len == 0u64 || !ray.is_finite() || !std.f32.is_finite(max_dist) || max_dist <= 0.0f32 {
         return BvhHit.MISS
     }
     let nodes: [BvhNode] = bvh.nodes
-    if nodes.len() == 0u64 { return BvhHit.MISS }
-    let tris: [u32] = bvh.tri_indices
-    let idxs: [u32] = bvh.indices
-    let pos: [math.Vec3] = bvh.positions
-    let ox = ray.origin.x.to_f64()
-    let oy = ray.origin.y.to_f64()
-    let oz = ray.origin.z.to_f64()
-    let zx = ray.dir.x == 0.0f32
-    let zy = ray.dir.y == 0.0f32
-    let zz = ray.dir.z == 0.0f32
-    let inv_dx = if zx { 0.0 } else { 1.0 / ray.dir.x.to_f64() }
-    let inv_dy = if zy { 0.0 } else { 1.0 / ray.dir.y.to_f64() }
-    let inv_dz = if zz { 0.0 } else { 1.0 / ray.dir.z.to_f64() }
-    let root_hit = bvh_ray_aabb_pre(ox, oy, oz, zx, zy, zz, inv_dx, inv_dy, inv_dz, nodes[0u64].bounds, max_dist)
+    let packed: [BvhTriPacked] = bvh.packed_tris
+    let pk_len = packed.len()
+    if nodes.len() == 0u64 || pk_len == 0u64 { return BvhHit.MISS }
+    let ox = ray.origin.x
+    let oy = ray.origin.y
+    let oz = ray.origin.z
+    let dx = ray.dir.x
+    let dy = ray.dir.y
+    let dz = ray.dir.z
+    let zx = dx == 0.0f32
+    let zy = dy == 0.0f32
+    let zz = dz == 0.0f32
+    let inv_dx = if zx { 0.0f32 } else { 1.0f32 / dx }
+    let inv_dy = if zy { 0.0f32 } else { 1.0f32 / dy }
+    let inv_dz = if zz { 0.0f32 } else { 1.0f32 / dz }
+    let root_hit = bvh_ray_aabb_f32(ox, oy, oz, zx, zy, zz, inv_dx, inv_dy, inv_dz, nodes[0u64].bounds, max_dist)
     if !root_hit.0 { return BvhHit.MISS }
     let stack: [u32; 64] = [0u32; 64]
+    let stack_t: [f32; 64] = [0.0f32; 64]
+    stack_t[0] = root_hit.1
     let sp: u64 = 1u64
     let best_t = max_dist
+    let min_t_f = min_t.to_f32()
     let hit = false
+    let best_slot: u64 = 0u64
     let best_tri: u32 = 0u32
-    let best_nrm = math.Vec3.ZERO
-    let t_len = tris.len()
-    let i_len = idxs.len()
-    let p_len = pos.len()
+    let nodes_len = nodes.len()
     while sp > 0u64 && sp <= BVH_STACK_CAP {
         sp -= 1u64
+        if stack_t[sp] > best_t { continue }
         let ni = stack[sp].to_u64()
-        if ni >= nodes.len() { continue }
+        if ni >= nodes_len { continue }
         let node = nodes[ni]
-        let box_hit = bvh_ray_aabb_pre(ox, oy, oz, zx, zy, zz, inv_dx, inv_dy, inv_dz, node.bounds, best_t)
-        if !box_hit.0 { continue }
         if node.tri_count > 0u32 {
             let start = node.first_or_right.to_u64()
             let count = node.tri_count.to_u64()
-            for k in 0..count {
-                let slot = start + k
-                if slot < t_len {
-                    let ti = tris[slot].to_u64()
-                    let base = ti * 3u64
-                    if base + 2u64 < i_len {
-                        let i0 = idxs[base].to_u64()
-                        let i1 = idxs[base + 1u64].to_u64()
-                        let i2 = idxs[base + 2u64].to_u64()
-                        if i0 < p_len && i1 < p_len && i2 < p_len {
-                            let res = bvh_ray_triangle_min_t(ray, pos[i0], pos[i1], pos[i2], min_t)
-                            if res.0 && res.1 <= best_t {
-                                best_t = res.1
-                                best_tri = ti.to_u32()
-                                best_nrm = res.2
-                                hit = true
-                            }
-                        }
+            let end_s = std.num.min(start + count, pk_len)
+            for slot in start..end_s {
+                if slot < pk_len {
+                    let tri = packed[slot]
+                    let e1 = tri.e1
+                    let e2 = tri.e2
+                    let hx = dy * e2.z - dz * e2.y
+                    let hy = dz * e2.x - dx * e2.z
+                    let hz = dx * e2.y - dy * e2.x
+                    let a = e1.x * hx + e1.y * hy + e1.z * hz
+                    if std.f32.abs(a) < 1e-20f32 { continue }
+                    let f = 1.0f32 / a
+                    let sx = ox - tri.p0.x
+                    let sy = oy - tri.p0.y
+                    let sz = oz - tri.p0.z
+                    let u = f * (sx * hx + sy * hy + sz * hz)
+                    if !(u >= -1e-6f32 && u <= 1.000001f32) { continue }
+                    let qx = sy * e1.z - sz * e1.y
+                    let qy = sz * e1.x - sx * e1.z
+                    let qz = sx * e1.y - sy * e1.x
+                    let v = f * (dx * qx + dy * qy + dz * qz)
+                    if !(v >= -1e-6f32 && u + v <= 1.000001f32) { continue }
+                    let t = f * (e2.x * qx + e2.y * qy + e2.z * qz)
+                    if t >= min_t_f && t <= best_t {
+                        best_t = t
+                        best_slot = slot
+                        best_tri = tri.tri_idx
+                        hit = true
                     }
                 }
             }
         } else {
             let li = ni + 1u64
             let ri = node.first_or_right.to_u64()
-            let lh = if li < nodes.len() { bvh_ray_aabb_pre(ox, oy, oz, zx, zy, zz, inv_dx, inv_dy, inv_dz, nodes[li].bounds, best_t) } else { (false, 0.0f32) }
-            let rh = if ri > ni && ri < nodes.len() { bvh_ray_aabb_pre(ox, oy, oz, zx, zy, zz, inv_dx, inv_dy, inv_dz, nodes[ri].bounds, best_t) } else { (false, 0.0f32) }
+            let lh = if li < nodes_len { bvh_ray_aabb_f32(ox, oy, oz, zx, zy, zz, inv_dx, inv_dy, inv_dz, nodes[li].bounds, best_t) } else { (false, 0.0f32) }
+            let rh = if ri > ni && ri < nodes_len { bvh_ray_aabb_f32(ox, oy, oz, zx, zy, zz, inv_dx, inv_dy, inv_dz, nodes[ri].bounds, best_t) } else { (false, 0.0f32) }
             if lh.0 && rh.0 {
                 if lh.1 <= rh.1 {
-                    if sp < BVH_STACK_CAP { stack[sp] = ri.to_u32(); sp += 1u64 }
-                    if sp < BVH_STACK_CAP { stack[sp] = li.to_u32(); sp += 1u64 }
+                    if sp < BVH_STACK_CAP { stack[sp] = ri.to_u32(); stack_t[sp] = rh.1; sp += 1u64 }
+                    if sp < BVH_STACK_CAP { stack[sp] = li.to_u32(); stack_t[sp] = lh.1; sp += 1u64 }
                 } else {
-                    if sp < BVH_STACK_CAP { stack[sp] = li.to_u32(); sp += 1u64 }
-                    if sp < BVH_STACK_CAP { stack[sp] = ri.to_u32(); sp += 1u64 }
+                    if sp < BVH_STACK_CAP { stack[sp] = li.to_u32(); stack_t[sp] = lh.1; sp += 1u64 }
+                    if sp < BVH_STACK_CAP { stack[sp] = ri.to_u32(); stack_t[sp] = rh.1; sp += 1u64 }
                 }
             } else if lh.0 {
-                if sp < BVH_STACK_CAP { stack[sp] = li.to_u32(); sp += 1u64 }
+                if sp < BVH_STACK_CAP { stack[sp] = li.to_u32(); stack_t[sp] = lh.1; sp += 1u64 }
             } else if rh.0 {
-                if sp < BVH_STACK_CAP { stack[sp] = ri.to_u32(); sp += 1u64 }
+                if sp < BVH_STACK_CAP { stack[sp] = ri.to_u32(); stack_t[sp] = rh.1; sp += 1u64 }
             }
         }
     }
     if !hit { return BvhHit.MISS }
+    let best_nrm = math.Vec3.ZERO
+    if best_slot < pk_len {
+        let bt = packed[best_slot]
+        best_nrm = normalize_cross_f64(
+            bt.e1.x.to_f64(), bt.e1.y.to_f64(), bt.e1.z.to_f64(),
+            bt.e2.x.to_f64(), bt.e2.y.to_f64(), bt.e2.z.to_f64(),
+        )
+    }
     BvhHit {
         hit: true,
         distance: best_t,
