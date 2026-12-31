@@ -652,7 +652,17 @@ pub fn lantern_web_session_create(seed: u32, w: u32, h: u32) -> u64 {
         let sdf_tex = sdf_atlas.upload()
         fletch_2d.set_texture_filter(sdf_tex, .Bilinear)
         let rts = lantern_hollow_core.LanternHollowRenderTargets.create(w, h)
-        .Some((sp_sh, hz_sh, grade_sh, sdf_sh, sdf_tex, move sdf_atlas, move rts))
+        if !rts.is_valid() {
+            rts.destroy()
+            let _ = fletch_2d.unload_texture(sdf_tex)
+            let _ = fletch_2d.unload_shader(sdf_sh)
+            let _ = fletch_2d.unload_shader(grade_sh)
+            let _ = fletch_2d.unload_shader(hz_sh)
+            let _ = fletch_2d.unload_shader(sp_sh)
+            .None
+        } else {
+            .Some((sp_sh, hz_sh, grade_sh, sdf_sh, sdf_tex, move sdf_atlas, move rts))
+        }
     }
     match init_res {
         .Some((sp_sh, hz_sh, grade_sh, sdf_sh, sdf_tex, sdf_atlas, rts)) => {
@@ -760,47 +770,58 @@ pub fn lantern_web_session_frame(
     let show_inspector = (sess.flags & FLAG_INSPECTOR) != 0u32
     let tex_cached = (km & KEY_TEX_CACHED) != 0u32
     let ok = provide { fletch_web.GpuPassCanvas2DFromHandle(sess.gpu) } {
+        let resize_ok = true
         if w != sess.rts.width || h != sess.rts.height {
-            sess.rts.destroy()
-            sess.rts = lantern_hollow_core.LanternHollowRenderTargets.create(w, h)
-            fletch_web.FrameControl.resize(w, h)
+            let new_rts = lantern_hollow_core.LanternHollowRenderTargets.create(w, h)
+            if !new_rts.is_valid() {
+                new_rts.destroy()
+                resize_ok = false
+            } else {
+                sess.rts.destroy()
+                sess.rts = move new_rts
+                fletch_web.FrameControl.resize(w, h)
+            }
         }
-        if !tex_cached && sess.warm_synced {
-            fletch_web.FrameControl.invalidate_gpu_caches()
-            sess.warm_synced = false
-            sess.shader_cached = false
-        }
-        fletch_web.FrameControl.reset_frame()
-        if sess.warm_synced && !sess.shader_cached {
-            let _ = fletch_web.FrameControl.reuse_cached_shader_2d(sess.sp_sh, false, false, false, true)
-            let _ = fletch_web.FrameControl.reuse_cached_shader_2d(sess.hz_sh, false, false, true, false)
-            let _ = fletch_web.FrameControl.reuse_cached_shader_2d(sess.grade_sh, true, false, false, false)
-            let _ = fletch_web.FrameControl.reuse_cached_shader_2d(sess.sdf_sh, true, false, false, true)
-            sess.shader_cached = true
-        }
-        sess.rts.render(sess.sim, sess.sp_sh, sess.hz_sh, sess.grade_sh, sess.sdf_sh, sess.sdf_atlas, show_inspector)
-        let ok_base = fletch_web.FrameControl.export_frame(
-            mut out_v3, mut out_i3, mut out_d3, mut out_u3,
-            mut out_v2, mut out_i2, mut out_d2, mut out_tex_desc, mut out_tex_px, mut out_hdr,
-        )
-        let ok_ext = if ok_base != 0u32 {
-            fletch_web.FrameControl.export_m15_ext(
-                mut out_shadow_d3, mut out_d3_ex, mut out_inst, mut out_d2_ex,
-                mut out_rt_desc, mut out_postfx, mut out_env, mut out_sky, mut out_ext_hdr,
+        if !resize_ok {
+            0u32
+        } else {
+            if !tex_cached && sess.warm_synced {
+                fletch_web.FrameControl.invalidate_gpu_caches()
+                sess.warm_synced = false
+                sess.shader_cached = false
+            }
+            fletch_web.FrameControl.reset_frame()
+            if sess.warm_synced && !sess.shader_cached {
+                let c0 = fletch_web.FrameControl.reuse_cached_shader_2d(sess.sp_sh, false, false, false, true)
+                let c1 = fletch_web.FrameControl.reuse_cached_shader_2d(sess.hz_sh, false, false, true, false)
+                let c2 = fletch_web.FrameControl.reuse_cached_shader_2d(sess.grade_sh, true, false, false, false)
+                let c3 = fletch_web.FrameControl.reuse_cached_shader_2d(sess.sdf_sh, true, false, false, true)
+                sess.shader_cached = !c0.is_none() && !c1.is_none() && !c2.is_none() && !c3.is_none()
+            }
+            sess.rts.render(sess.sim, sess.sp_sh, sess.hz_sh, sess.grade_sh, sess.sdf_sh, sess.sdf_atlas, show_inspector)
+            let ok_base = fletch_web.FrameControl.export_frame(
+                mut out_v3, mut out_i3, mut out_d3, mut out_u3,
+                mut out_v2, mut out_i2, mut out_d2, mut out_tex_desc, mut out_tex_px, mut out_hdr,
             )
-        } else {
-            0u32
-        }
-        let ok_c2d = if ok_base != 0u32 && ok_ext != 0u32 {
-            fletch_web.FrameControl.export_custom_shaders_2d(mut out_c2d_descs, mut out_c2d_draws, mut out_c2d_src)
-        } else {
-            0u32
-        }
-        if ok_base != 0u32 && ok_ext != 0u32 && ok_c2d != 0u32 {
-            sess.warm_synced = true
-            1u32
-        } else {
-            0u32
+            let ok_ext = if ok_base != 0u32 {
+                fletch_web.FrameControl.export_m15_ext(
+                    mut out_shadow_d3, mut out_d3_ex, mut out_inst, mut out_d2_ex,
+                    mut out_rt_desc, mut out_postfx, mut out_env, mut out_sky, mut out_ext_hdr,
+                )
+            } else {
+                0u32
+            }
+            let ok_c2d = if ok_base != 0u32 && ok_ext != 0u32 {
+                fletch_web.FrameControl.export_custom_shaders_2d(mut out_c2d_descs, mut out_c2d_draws, mut out_c2d_src)
+            } else {
+                0u32
+            }
+            if ok_base != 0u32 && ok_ext != 0u32 && ok_c2d != 0u32 {
+                sess.warm_synced = true
+                1u32
+            } else {
+                0u32
+            }
         }
     }
     if ok != 0u32 {

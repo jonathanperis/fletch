@@ -857,6 +857,7 @@ pub struct WebGpuRecorder {
     pub pending_retire_comp_slots: Vec<u32>
     pub draw_seq: u32
     pub rt_pass_seq: u32
+    priv last_copy_only_pass: u32
     pub resumed_rt_dirty: bool
     pub post_depth_copy_mask: u32
     pub post_depth_copy_seq: [u32; 17]
@@ -952,6 +953,7 @@ pub fn WebGpuRecorder.new(width: u32, height: u32) -> WebGpuRecorder {
         pending_retire_comp_slots: [],
         draw_seq: 0u32,
         rt_pass_seq: 0u32,
+        last_copy_only_pass: 0u32,
         resumed_rt_dirty: false,
         post_depth_copy_mask: 0u32,
         post_depth_copy_seq: [0u32; 17],
@@ -1199,6 +1201,16 @@ priv fn WebGpuRecorder.rt_pass_copy_depth_src(r: WebGpuRecorder, pass_slot: u32)
     0u32
 }
 
+priv fn WebGpuRecorder.rt_pass_copy_color_src(r: WebGpuRecorder, pass_slot: u32) -> u32 {
+    for i in 0..r.rt_descs.len() {
+        if (r.rt_descs[i].rt_slot & 0xFFu32) == pass_slot { return (r.rt_descs[i].pad1 >> 25u32) & 0x7Fu32 }
+    }
+    for i in 0..r.rt_reentry_descs.len() {
+        if (r.rt_reentry_descs[i].rt_slot & 0xFFu32) == pass_slot { return (r.rt_reentry_descs[i].pad1 >> 25u32) & 0x7Fu32 }
+    }
+    0u32
+}
+
 priv fn WebGpuRecorder.set_rt_pass_pad0(mut r: WebGpuRecorder, pass_slot: u32, seq: u32) {
     for i in 0..r.rt_descs.len() {
         if (r.rt_descs[i].rt_slot & 0xFFu32) == pass_slot {
@@ -1316,6 +1328,9 @@ priv fn WebGpuRecorder.pop_rt_target(mut r: WebGpuRecorder) -> Option<fletch_cor
 
 priv fn WebGpuRecorder.mark_rt_pass_touched(mut r: WebGpuRecorder, pass_slot: u32) {
     let ps = pass_slot & 0xFFu32
+    if r.last_copy_only_pass == ps {
+        r.last_copy_only_pass = 0u32
+    }
     if ps > 0u32 && ps < 128u32 {
         let wi = (ps >> 5u32).to_u64()
         let bi = ps & 31u32
@@ -2274,6 +2289,7 @@ pub fn WebGpuRecorder.reset_frame(mut r: WebGpuRecorder) {
     r.scissor = .None
     r.draw_seq = 0u32
     r.rt_pass_seq = 0u32
+    r.last_copy_only_pass = 0u32
     r.resumed_rt_dirty = false
     r.post_depth_copy_mask = 0u32
     r.post_depth_copy_seq = [0u32; 17]
@@ -4970,7 +4986,8 @@ pub fn WebGpuRecorder.copy_render_texture_depth(mut r: WebGpuRecorder, src: flet
         let dst_pass = r.latest_pass_slot(dst_phys)
         let src_pad0 = r.rt_pass_pad0(src_pass)
         let dst_pad0 = r.rt_pass_pad0(dst_pass)
-        if dst_pad0 != 0u32 && (dst_pad0 < src_pad0 || r.is_rt_pass_touched(dst_pass)) {
+        let can_pair_copy = dst_pass == r.last_copy_only_pass && dst_pad0 == r.rt_pass_seq && r.rt_pass_copy_depth_src(dst_pass) == 0u32 && r.rt_pass_copy_color_src(dst_pass) == src_pass
+        if dst_pad0 != 0u32 && (dst_pad0 < src_pad0 || (r.is_rt_pass_touched(dst_pass) && !can_pair_copy)) {
             let new_dst = r.open_reentry_pass(dst_phys, true, false)
             if new_dst != 0u32 { dst_pass = new_dst }
         } else if dst_pad0 == 0u32 {
@@ -4995,6 +5012,8 @@ pub fn WebGpuRecorder.copy_render_texture_depth(mut r: WebGpuRecorder, src: flet
             } else { false }
         }
         if !updated { return false }
+        r.mark_rt_pass_touched(dst_pass)
+        r.last_copy_only_pass = dst_pass & 0xFFu32
         r.post_depth_copy_mask = r.post_depth_copy_mask | (1u32 << src_phys)
         if src_phys < 17u32 {
             r.post_depth_copy_seq[src_phys.to_u64()] = r.rt_pass_seq
@@ -5064,7 +5083,8 @@ pub fn WebGpuRecorder.copy_render_texture_color(mut r: WebGpuRecorder, src: flet
         let dst_pass = r.latest_pass_slot(dst_phys)
         let src_pad0 = r.rt_pass_pad0(src_pass)
         let dst_pad0 = r.rt_pass_pad0(dst_pass)
-        if dst_pad0 != 0u32 && (dst_pad0 < src_pad0 || r.is_rt_pass_touched(dst_pass)) {
+        let can_pair_copy = dst_pass == r.last_copy_only_pass && dst_pad0 == r.rt_pass_seq && r.rt_pass_copy_color_src(dst_pass) == 0u32 && r.rt_pass_copy_depth_src(dst_pass) == src_pass
+        if dst_pad0 != 0u32 && (dst_pad0 < src_pad0 || (r.is_rt_pass_touched(dst_pass) && !can_pair_copy)) {
             let new_dst = r.open_reentry_pass(dst_phys, false, true)
             if new_dst != 0u32 { dst_pass = new_dst }
         } else if dst_pad0 == 0u32 {
@@ -5087,6 +5107,10 @@ pub fn WebGpuRecorder.copy_render_texture_color(mut r: WebGpuRecorder, src: flet
                     break true
                 }
             } else { false }
+        }
+        if updated {
+            r.mark_rt_pass_touched(dst_pass)
+            r.last_copy_only_pass = dst_pass & 0xFFu32
         }
         return updated
     }

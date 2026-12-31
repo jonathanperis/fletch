@@ -2167,7 +2167,7 @@ pub fn physics2d_integrate_pos(mut bodies: [Body2D], dt: f32) {
                     let na = bodies[i].angle + da
                     if std.f32.is_finite(na) {
                         bodies[i].angle = na
-                        if std.f32.abs(da) < 0.25f32 {
+                        if std.f32.abs(da) < 0.05f32 {
                             let da2 = da * da
                             let dc = 1.0f32 - 0.5f32 * da2
                             let ds = da * (1.0f32 - 0.16666667f32 * da2)
@@ -4717,6 +4717,7 @@ priv fn pw2d_update_sleep_islands_ex(mut w: PhysicsWorld2D, grav: math.Vec2, dt:
             if w.bodies[i].alive && w.bodies[i].kind == .Dynamic && w.bodies[i].is_sleeping {
                 w.bodies[i].is_sleeping = false
                 w.bodies[i].sleep_timer = 0.0f32
+                w.broadphase.mark_moved(i.to_u32())
             }
         }
         pw2d_refresh_counts(mut w)
@@ -4884,12 +4885,43 @@ priv fn pw2d_body_fat_aabb(bp: view Broadphase2D, idx: u64) -> (bool, f32, f32, 
     }
 }
 
-priv fn pw2d_body_aabb_drift_arm(b: view Body2D) -> f32 {
+priv fn pw2d_subshape_drift_arm(w: view PhysicsWorld2D, s: SubShape2D) -> f32 {
+    match s {
+        .Circle { radius } => radius,
+        .Box { half_w, half_h } => std.f32.sqrt(half_w * half_w + half_h * half_h),
+        .Capsule { radius, half_height } => radius + half_height,
+        .ConvexPoly { poly } => {
+            let .Some(pi) = pw2d_get_poly_slot(w, poly) else { return 1.0f32 }
+            let pl = w.polys[pi].poly
+            let max_r2 = 0.0f32
+            let n = pl.count.to_u64()
+            for k in 0..n {
+                let v = pl.verts[k]
+                let d2 = v.x * v.x + v.y * v.y
+                if d2 > max_r2 { max_r2 = d2 }
+            }
+            std.f32.sqrt(max_r2) + std.f32.max(pl.radius, 0.0f32)
+        }
+    }
+}
+
+priv fn pw2d_body_aabb_drift_arm(w: view PhysicsWorld2D, b: view Body2D) -> f32 {
     match b.shape {
         .Circle { radius } => radius,
         .Box { half_w, half_h } => std.f32.sqrt(half_w * half_w + half_h * half_h),
         .Capsule { radius, half_height } => radius + half_height,
-        _ => 1.0f32,
+        .ConvexPoly { poly } => pw2d_subshape_drift_arm(w, .ConvexPoly { poly }),
+        .Compound { compound } => {
+            let .Some(ci) = pw2d_get_compound_slot(w, compound) else { return 1.0f32 }
+            let parts = w.compounds[ci].compound.parts
+            let max_arm = 0.0f32
+            for k in 0..parts.len() {
+                let pt = parts[k]
+                let arm = pt.local_pos.length() + pw2d_subshape_drift_arm(w, pt.shape)
+                if arm > max_arm { max_arm = arm }
+            }
+            max_arm
+        }
     }
 }
 
@@ -5066,8 +5098,8 @@ priv fn pw2d_collect_broadphase_contacts(mut w: PhysicsWorld2D, grav: math.Vec2,
             {
                 let pc = w.recycle_cache.prev_cnt[pj].to_u64()
                 if pc > 0u64 {
-                    let arm_a = pw2d_body_aabb_drift_arm(ba)
-                    let arm_b = pw2d_body_aabb_drift_arm(bb)
+                    let arm_a = pw2d_body_aabb_drift_arm(w, ba)
+                    let arm_b = pw2d_body_aabb_drift_arm(w, bb)
                     w.recycle_cache.chk_ax[pi] = ba.pos.x; w.recycle_cache.chk_ay[pi] = ba.pos.y
                     w.recycle_cache.chk_aang[pi] = ba.angle * arm_a
                     w.recycle_cache.chk_bx[pi] = bb.pos.x; w.recycle_cache.chk_by[pi] = bb.pos.y
@@ -5099,7 +5131,13 @@ priv fn pw2d_collect_broadphase_contacts(mut w: PhysicsWorld2D, grav: math.Vec2,
     for pi in 0..pair_n {
         if w.contacts.len() >= ccap { store_ok = false; break }
         let key = w.bp_active_pairs[pi]
-        if key == prev_key { continue }
+        if key == prev_key {
+            if store_ok {
+                w.recycle_cache.cur_keys[pi] = 0xFFFFFFFFFFFFFFFFu64
+                w.recycle_cache.cur_cnt[pi] = 0u8
+            }
+            continue
+        }
         prev_key = key
         let ia = key >> 32u64
         let ib = key & 0xFFFFFFFFu64

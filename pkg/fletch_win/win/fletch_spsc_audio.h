@@ -100,13 +100,25 @@ static inline uint64_t fletch_audio_ftz_enter(void) {
     unsigned int prev = _mm_getcsr();
     _mm_setcsr(prev | 0x8040u);
     return (uint64_t)prev;
-#elif defined(__clang__) && defined(__aarch64__)
+#elif (defined(__clang__) || defined(__GNUC__)) && defined(__aarch64__)
+#if defined(__has_builtin)
 #if __has_builtin(__builtin_arm_rsr64) && __has_builtin(__builtin_arm_wsr64)
     uint64_t prev = __builtin_arm_rsr64("fpcr");
     __builtin_arm_wsr64("fpcr", prev | (1ULL << 24u));
     return prev;
 #else
-    return 0ULL;
+    uint64_t prev = 0ULL;
+    __asm__ __volatile__("mrs %0, fpcr" : "=r"(prev));
+    uint64_t next = prev | (1ULL << 24u);
+    __asm__ __volatile__("msr fpcr, %0" :: "r"(next));
+    return prev;
+#endif
+#else
+    uint64_t prev = 0ULL;
+    __asm__ __volatile__("mrs %0, fpcr" : "=r"(prev));
+    uint64_t next = prev | (1ULL << 24u);
+    __asm__ __volatile__("msr fpcr, %0" :: "r"(next));
+    return prev;
 #endif
 #else
     return 0ULL;
@@ -116,11 +128,15 @@ static inline uint64_t fletch_audio_ftz_enter(void) {
 static inline void fletch_audio_ftz_leave(uint64_t prev) {
 #if defined(__x86_64__) || defined(_M_X64)
     _mm_setcsr((unsigned int)prev);
-#elif defined(__clang__) && defined(__aarch64__)
+#elif (defined(__clang__) || defined(__GNUC__)) && defined(__aarch64__)
+#if defined(__has_builtin)
 #if __has_builtin(__builtin_arm_wsr64)
     __builtin_arm_wsr64("fpcr", prev);
 #else
-    (void)prev;
+    __asm__ __volatile__("msr fpcr, %0" :: "r"(prev));
+#endif
+#else
+    __asm__ __volatile__("msr fpcr, %0" :: "r"(prev));
 #endif
 #else
     (void)prev;
