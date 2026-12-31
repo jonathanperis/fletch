@@ -3225,8 +3225,13 @@ static int vk_replace_tex_desc_deferred(FLETCH_VK_WIN *win, FletchVkTexSlot *slo
         if (vk_ensure_frame_cb(win) != VK_NULL_HANDLE) {
             vk_retire_desc(win, &win->vk_frames[win->vk_frame_idx], old_ds);
         } else {
-            (void)vkDeviceWaitIdle(win->vk_dev);
-            vkFreeDescriptorSets(win->vk_dev, win->vk_desc_pool, 1u, &old_ds);
+            VkResult wr = vkDeviceWaitIdle(win->vk_dev);
+            if (wr == VK_SUCCESS) {
+                vkFreeDescriptorSets(win->vk_dev, win->vk_desc_pool, 1u, &old_ds);
+            } else if (wr == VK_ERROR_DEVICE_LOST) {
+                win->vk_ready = 0;
+                win->vk_lost = 1;
+            }
         }
     }
     return 1;
@@ -6542,7 +6547,10 @@ static int vk_submit_common(
     int32_t *pend_clear = NULL;
     uint8_t *clr = NULL;
     vk_active_target(win, &img, &layout, &fb, &aw, &ah, &pend_clear, &clr);
-    if (fb == VK_NULL_HANDLE || aw == 0u || ah == 0u) return 0;
+    if (fb == VK_NULL_HANDLE || aw == 0u || ah == 0u) {
+        if (is_3d) win->vk_pending_tang_count = 0u;
+        return 0;
+    }
 
     VkRect2D sc = { .offset = { .x = 0, .y = 0 }, .extent = { .width = aw, .height = ah } };
     if (win->scissor_enabled) {
@@ -6556,14 +6564,20 @@ static int vk_submit_common(
         if (y0 < 0) y0 = 0;
         if (x1 > (int64_t)aw) x1 = (int64_t)aw;
         if (y1 > (int64_t)ah) y1 = (int64_t)ah;
-        if (x1 <= x0 || y1 <= y0) return 1;
+        if (x1 <= x0 || y1 <= y0) {
+            if (is_3d) win->vk_pending_tang_count = 0u;
+            return 1;
+        }
         sc.offset.x = (int32_t)x0;
         sc.offset.y = (int32_t)y0;
         sc.extent.width = (uint32_t)(x1 - x0);
         sc.extent.height = (uint32_t)(y1 - y0);
     }
 
-    if (vert_bytes == 0u || index_count == 0u) return 1;
+    if (vert_bytes == 0u || index_count == 0u) {
+        if (is_3d) win->vk_pending_tang_count = 0u;
+        return 1;
+    }
 
     VkBuffer vb = static_vb, ib = static_ib;
     VkDeviceSize vb_off = 0u, ib_off = 0u;
@@ -6572,6 +6586,7 @@ static int vk_submit_common(
         void *vp = NULL, *ip = NULL;
         if (!vk_arena_alloc(win, (VkDeviceSize)vert_bytes, 16u, &vb, &vb_off, &vp) ||
             !vk_arena_alloc(win, (VkDeviceSize)idx_bytes, 16u, &ib, &ib_off, &ip)) {
+            if (is_3d) win->vk_pending_tang_count = 0u;
             return 0;
         }
         memcpy(vp, verts, vert_bytes);
@@ -6582,9 +6597,13 @@ static int vk_submit_common(
     int has_inst = 0;
     if (is_3d && instances != NULL && instance_count > 0u) {
         size_t ibytes = instance_count * sizeof(FLETCH_VK_TYPE(Instance3D));
-        if (!vk_inst_alloc(win, instances, (VkDeviceSize)ibytes, &inst_off)) return 0;
+        if (!vk_inst_alloc(win, instances, (VkDeviceSize)ibytes, &inst_off)) {
+            win->vk_pending_tang_count = 0u;
+            return 0;
+        }
         has_inst = 1;
     } else if (is_3d && !vk_inst_ensure_buf(win, sizeof(FLETCH_VK_TYPE(Instance3D)))) {
+        win->vk_pending_tang_count = 0u;
         return 0;
     }
 
@@ -6628,7 +6647,10 @@ static int vk_submit_common(
     } else {
         pipe = vk_get_2d_st_pipe(win, 0u, 0u, 0u, is_hdr, is_msaa, bm, win->stencil_mode);
     }
-    if (pipe == VK_NULL_HANDLE) return 0;
+    if (pipe == VK_NULL_HANDLE) {
+        if (is_3d) win->vk_pending_tang_count = 0u;
+        return 0;
+    }
 
     VkBuffer tb = VK_NULL_HANDLE;
     VkDeviceSize tb_off = 0u;
@@ -6903,7 +6925,7 @@ int32_t FLETCH_VK_FN(supports_compressed_texture)(uint64_t handle, uint32_t fmt)
     if (vf == VK_FORMAT_UNDEFINED) return 0;
     VkFormatProperties fp;
     vkGetPhysicalDeviceFormatProperties(win->vk_phys, vf, &fp);
-    VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT | (fmt < 2u ? VK_FORMAT_FEATURE_TRANSFER_SRC_BIT : 0u);
     return ((fp.optimalTilingFeatures & need) == need) ? 1 : 0;
 #else
     (void)handle; (void)fmt;
@@ -6969,7 +6991,7 @@ uint64_t FLETCH_VK_FN(tex_create_compressed)(uint64_t handle, uint32_t w, uint32
     s->is_srgb = (fmt == 1u || fmt == 3u || fmt == 5u || fmt == 7u) ? 1u : 0u;
     s->rt_owned = 0u; s->is_depth = 0u; s->is_compressed = (uint8_t)is_blk; s->layout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (!vk_create_image_suballoc(win, w, h, mip_count, VK_SAMPLE_COUNT_1_BIT, vf,
-            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | (is_blk ? 0u : VK_IMAGE_USAGE_TRANSFER_SRC_BIT),
             VK_IMAGE_ASPECT_COLOR_BIT, &s->image, &s->alloc, &s->view)) {
         vk_reclaim_tex_slot(win, slot);
         return 0u;

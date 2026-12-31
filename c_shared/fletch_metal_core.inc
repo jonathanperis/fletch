@@ -3140,13 +3140,51 @@ int32_t FLETCH_MTL_FN(rt_copy_depth)(uint64_t handle, uint32_t src_slot, uint32_
         }
         if (ctx->currentCmdBuf == nil) return 0;
         if (src->pendingDepthClear || src->pendingStencilClear) {
+            BOOL copyDepthOnly = !src->pendingDepthClear;
+            BOOL copyStencilOnly = !src->pendingStencilClear;
+            BOOL needPlaneCopy = (copyDepthOnly || copyStencilOnly);
+            id<MTLBuffer> stage = nil;
+            size_t rowBytes = 0u;
+            size_t imgBytes = 0u;
+            MTLBlitOption planeOpt = MTLBlitOptionNone;
+            if (needPlaneCopy) {
+                if (src->depthTex.pixelFormat != MTLPixelFormatDepth32Float_Stencil8 ||
+                    dst->depthTex.pixelFormat != MTLPixelFormatDepth32Float_Stencil8) {
+                    if (!(copyDepthOnly &&
+                          src->depthTex.pixelFormat == MTLPixelFormatDepth32Float &&
+                          dst->depthTex.pixelFormat == MTLPixelFormatDepth32Float)) {
+                        if (createdBuf) ctx->currentCmdBuf = nil;
+                        return 0;
+                    }
+                    planeOpt = MTLBlitOptionNone;
+                } else {
+                    planeOpt = copyDepthOnly ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionStencilFromDepthStencil;
+                }
+                size_t bpp = copyDepthOnly ? 4u : 1u;
+                size_t rawRow = (size_t)src->width * bpp;
+                if (rawRow > SIZE_MAX - 255u) {
+                    if (createdBuf) ctx->currentCmdBuf = nil;
+                    return 0;
+                }
+                rowBytes = (rawRow + 255u) & ~(size_t)255u;
+                if (rowBytes == 0u || (size_t)src->height > SIZE_MAX / rowBytes) {
+                    if (createdBuf) ctx->currentCmdBuf = nil;
+                    return 0;
+                }
+                imgBytes = rowBytes * (size_t)src->height;
+                stage = [ctx->device newBufferWithLength:imgBytes options:MTLResourceStorageModePrivate];
+                if (stage == nil) {
+                    if (createdBuf) ctx->currentCmdBuf = nil;
+                    return 0;
+                }
+            }
             MTLRenderPassDescriptor *crp = [MTLRenderPassDescriptor renderPassDescriptor];
             crp.depthAttachment.texture = dst->depthTex;
-            crp.depthAttachment.loadAction = src->pendingDepthClear ? MTLLoadActionClear : MTLLoadActionLoad;
+            crp.depthAttachment.loadAction = src->pendingDepthClear ? MTLLoadActionClear : MTLLoadActionDontCare;
             crp.depthAttachment.storeAction = MTLStoreActionStore;
             crp.depthAttachment.clearDepth = 1.0;
             crp.stencilAttachment.texture = dst->depthTex;
-            crp.stencilAttachment.loadAction = src->pendingStencilClear ? MTLLoadActionClear : MTLLoadActionLoad;
+            crp.stencilAttachment.loadAction = src->pendingStencilClear ? MTLLoadActionClear : MTLLoadActionDontCare;
             crp.stencilAttachment.storeAction = MTLStoreActionStore;
             crp.stencilAttachment.clearStencil = (uint32_t)src->clearStencilVal;
             id<MTLRenderCommandEncoder> cenc = [ctx->currentCmdBuf renderCommandEncoderWithDescriptor:crp];
@@ -3156,9 +3194,7 @@ int32_t FLETCH_MTL_FN(rt_copy_depth)(uint64_t handle, uint32_t src_slot, uint32_
             }
             [cenc endEncoding];
             ctx->frameEncoderCount += 1u;
-            if (src->pendingDepthClear) dst->pendingDepthClear = NO;
-            if (src->pendingStencilClear) dst->pendingStencilClear = NO;
-            if (!src->pendingDepthClear) {
+            if (needPlaneCopy) {
                 id<MTLBlitCommandEncoder> dblit = [ctx->currentCmdBuf blitCommandEncoder];
                 if (dblit == nil) {
                     if (createdBuf) ctx->currentCmdBuf = nil;
@@ -3169,12 +3205,26 @@ int32_t FLETCH_MTL_FN(rt_copy_depth)(uint64_t handle, uint32_t src_slot, uint32_
                            sourceLevel:0
                           sourceOrigin:MTLOriginMake(0, 0, 0)
                             sourceSize:MTLSizeMake(src->width, src->height, 1)
-                             toTexture:dst->depthTex
-                      destinationSlice:0
-                      destinationLevel:0
-                     destinationOrigin:MTLOriginMake(0, 0, 0)];
+                              toBuffer:stage
+                     destinationOffset:0
+                destinationBytesPerRow:rowBytes
+              destinationBytesPerImage:imgBytes
+                               options:planeOpt];
+                [dblit copyFromBuffer:stage
+                         sourceOffset:0
+                    sourceBytesPerRow:rowBytes
+                  sourceBytesPerImage:imgBytes
+                           sourceSize:MTLSizeMake(src->width, src->height, 1)
+                            toTexture:dst->depthTex
+                     destinationSlice:0
+                     destinationLevel:0
+                    destinationOrigin:MTLOriginMake(0, 0, 0)
+                              options:planeOpt];
                 [dblit endEncoding];
-                dst->pendingDepthClear = NO;
+            }
+            dst->pendingDepthClear = NO;
+            if (src->pendingStencilClear || src->msaaSamples <= 1u) {
+                dst->pendingStencilClear = NO;
             }
             if (!ctx->frameOpen && createdBuf) {
                 [ctx->currentCmdBuf commit];

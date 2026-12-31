@@ -370,7 +370,7 @@ export async function mountNebulaWeb({
     backend.dispose();
     freeNebulaScratch(e, s);
   };
-  stopLoop = runDemoLoop(stepFrame, dispose, lastTs);
+  stopLoop = runDemoLoop(stepFrame, dispose, lastTs, () => disposed);
   const sendAction = (action) => {
     if (action === "cam") pressedMask |= 32;
     else if (action === "dsp") pressedMask |= 64;
@@ -1224,7 +1224,7 @@ export async function mountLanternHollowWeb({
     freeM15Scratch(e, s);
   };
 
-  stopLoop = runDemoLoop(stepFrame, dispose, lastTs);
+  stopLoop = runDemoLoop(stepFrame, dispose, lastTs, () => disposed);
 
   const sendAction = (action) => {
     switch (action) {
@@ -1302,6 +1302,7 @@ export async function mountFletchWeb({
       else backend.render(e, null, tick >>> 0);
       if (disposed) return;
       if (onFrame) onFrame(tick >>> 0);
+      if (disposed) return;
     } catch (err) {
       dispose();
       throw err;
