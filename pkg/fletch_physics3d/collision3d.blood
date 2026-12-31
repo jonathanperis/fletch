@@ -4512,7 +4512,6 @@ pub fn CollisionWorld3D.trace_ray(
     let best = max_dist.to_f64()
     let end_miss = dv_to_v3(dv_add(o64, dv_scale(ud, best)))
     let out = TraceResult3D.miss(end_miss, max_dist)
-    let prep = prep_ray_slab_f64(ud)
     let used_quad = false
     let near_axis = (std.f64.abs(ud.x) > 0.0 && std.f64.abs(ud.x) < 1e-6)
         || (std.f64.abs(ud.y) > 0.0 && std.f64.abs(ud.y) < 1e-6)
@@ -4520,14 +4519,118 @@ pub fn CollisionWorld3D.trace_ray(
     let use_quad_fast = !w.static_dirty && w.static_quad_bvh.root != QUAD_BVH_NONE
         && !near_axis && max_dist <= 1e6f32 && origin.length() <= 1e5f32
     if use_quad_fast {
-        let cand_buf: [u32; 512] = [0u32; 512]
-        let q_max_t = if max_dist < 1e30f32 { std.f32.min(max_dist * 1.0001f32 + 1e-4f32, 1e30f32) } else { max_dist }
-        let nc = quad_bvh3d_query_ray(w.static_quad_bvh.nodes, w.static_quad_bvh.root, origin, dv_to_v3(ud), q_max_t, mut cand_buf)
-        if nc < 512u64 {
-            used_quad = true
-            for ck in 0..nc {
-                let si = cand_buf[ck].to_u64()
-                if si >= w.slots.len() || !slot_matches_qfilter(w.slots[si], si, qf) { continue }
+        let ud_f = dv_to_v3(ud)
+        let zx = std.f32.abs(ud_f.x) < 1e-12f32
+        let zy = std.f32.abs(ud_f.y) < 1e-12f32
+        let zz = std.f32.abs(ud_f.z) < 1e-12f32
+        if !(zx && zy && zz) {
+            let idx_s = if zx { 0.0f32 } else { 1.0f32 / ud_f.x }
+            let idy_s = if zy { 0.0f32 } else { 1.0f32 / ud_f.y }
+            let idz_s = if zz { 0.0f32 } else { 1.0f32 / ud_f.z }
+            if std.f32.is_finite(idx_s) && std.f32.is_finite(idy_s) && std.f32.is_finite(idz_s) {
+                let ox_v = std.simd.f32x4.splat(origin.x)
+                let oy_v = std.simd.f32x4.splat(origin.y)
+                let oz_v = std.simd.f32x4.splat(origin.z)
+                let idx_v = std.simd.f32x4.splat(idx_s)
+                let idy_v = std.simd.f32x4.splat(idy_s)
+                let idz_v = std.simd.f32x4.splat(idz_s)
+                let zero_v = std.simd.f32x4.splat(0.0f32)
+                let q_max_t = if max_dist < 1e30f32 { std.f32.min(max_dist * 1.0001f32 + 1e-4f32, 1e30f32) } else { max_dist }
+                let max_t_v = std.simd.f32x4.splat(q_max_t)
+                let gamma3_v = std.simd.f32x4.splat(1.0000004f32)
+                let all_true = std.simd.boolx4.splat(true)
+                let nodes = w.static_quad_bvh.nodes
+                let n_len = nodes.len()
+                let st_n: [u32; 128] = [0u32; 128]
+                let st_t: [f32; 128] = [0.0f32; 128]
+                st_n[0u64] = w.static_quad_bvh.root
+                st_t[0u64] = 0.0f32
+                let sp = 1u64
+                let overflowed = false
+                while sp > 0u64 {
+                    sp = sp - 1u64
+                    if st_t[sp] > q_max_t { continue }
+                    let ni = st_n[sp].to_u64()
+                    if ni >= n_len { continue }
+                    let nd = nodes[ni]
+                    let mnx = std.simd.f32x4.from_array(nd.min_x)
+                    let mxx = std.simd.f32x4.from_array(nd.max_x)
+                    let mny = std.simd.f32x4.from_array(nd.min_y)
+                    let mxy = std.simd.f32x4.from_array(nd.max_y)
+                    let mnz = std.simd.f32x4.from_array(nd.min_z)
+                    let mxz = std.simd.f32x4.from_array(nd.max_z)
+                    let tx0 = std.simd.f32x4.mul(std.simd.f32x4.sub(mnx, ox_v), idx_v)
+                    let tx1 = std.simd.f32x4.mul(std.simd.f32x4.sub(mxx, ox_v), idx_v)
+                    let tmin_x = if zx { zero_v } else { std.simd.f32x4.min(tx0, tx1) }
+                    let tmax_x = if zx { max_t_v } else { std.simd.f32x4.max(tx0, tx1) }
+                    let ok_x = if zx { (ox_v >= mnx) & (ox_v <= mxx) } else { all_true }
+                    let ty0 = std.simd.f32x4.mul(std.simd.f32x4.sub(mny, oy_v), idy_v)
+                    let ty1 = std.simd.f32x4.mul(std.simd.f32x4.sub(mxy, oy_v), idy_v)
+                    let tmin_y = if zy { zero_v } else { std.simd.f32x4.min(ty0, ty1) }
+                    let tmax_y = if zy { max_t_v } else { std.simd.f32x4.max(ty0, ty1) }
+                    let ok_y = if zy { (oy_v >= mny) & (oy_v <= mxy) } else { all_true }
+                    let tz0 = std.simd.f32x4.mul(std.simd.f32x4.sub(mnz, oz_v), idz_v)
+                    let tz1 = std.simd.f32x4.mul(std.simd.f32x4.sub(mxz, oz_v), idz_v)
+                    let tmin_z = if zz { zero_v } else { std.simd.f32x4.min(tz0, tz1) }
+                    let tmax_z = if zz { max_t_v } else { std.simd.f32x4.max(tz0, tz1) }
+                    let ok_z = if zz { (oz_v >= mnz) & (oz_v <= mxz) } else { all_true }
+                    let tmin = std.simd.f32x4.max(std.simd.f32x4.max(tmin_x, tmin_y), std.simd.f32x4.max(tmin_z, zero_v))
+                    let tmax = std.simd.f32x4.mul(std.simd.f32x4.min(std.simd.f32x4.min(tmax_x, tmax_y), std.simd.f32x4.min(tmax_z, max_t_v)), gamma3_v)
+                    let hit_m = (mnx <= mxx) & (mny <= mxy) & (mnz <= mxz) & ok_x & ok_y & ok_z & (tmax >= tmin)
+                    let hit_mask = std.simd.boolx4.bitmask(hit_m)
+                    if hit_mask == 0u32 { continue }
+                    let tmin_arr = std.simd.f32x4.to_array(tmin)
+                    let pend_c: [u32; 4] = [0u32; 4]
+                    let pend_t: [f32; 4] = [0.0f32; 4]
+                    let pend_n = 0u64
+                    for k in 0..4u64 {
+                        if ((hit_mask >> k.to_u32()) & 1u32) == 0u32 { continue }
+                        let ch = nd.child[k]
+                        if ch == QUAD_BVH_NONE { continue }
+                        if (ch & QUAD_BVH_LEAF_BIT) != 0u32 {
+                            let si = (ch & QUAD_BVH_SLOT_MASK).to_u64()
+                            if si >= w.slots.len() || !slot_matches_qfilter(w.slots[si], si, qf) { continue }
+                            let cand = ray_vs_slot(w, o64, ud, si, best)
+                            if cand.hit && (!out.hit || cand.distance.to_f64() < best || (cand.distance.to_f64() == best && si < out.collider.id.to_u64())) {
+                                best = cand.distance.to_f64()
+                                out = cand
+                                q_max_t = if best < 1e30 { std.f32.min((best * 1.0001 + 1e-4).to_f32(), 1e30f32) } else { max_dist }
+                                max_t_v = std.simd.f32x4.splat(q_max_t)
+                            }
+                        } else if ch.to_u64() < n_len && pend_n < 4u64 {
+                            pend_c[pend_n] = ch; pend_t[pend_n] = tmin_arr[k]; pend_n = pend_n + 1u64
+                        }
+                    }
+                    for i in 1u64..pend_n {
+                        let kc = pend_c[i]; let kt = pend_t[i]; let j = i
+                        while j > 0u64 && pend_t[j - 1u64] < kt {
+                            pend_c[j] = pend_c[j - 1u64]; pend_t[j] = pend_t[j - 1u64]; j = j - 1u64
+                        }
+                        pend_c[j] = kc; pend_t[j] = kt
+                    }
+                    for pi in 0..pend_n {
+                        if pend_t[pi] > q_max_t { continue }
+                        if sp >= QUAD_BVH_STACK_CAP { overflowed = true; break }
+                        st_n[sp] = pend_c[pi]; st_t[sp] = pend_t[pi]; sp = sp + 1u64
+                    }
+                    if overflowed { break }
+                }
+                if !overflowed {
+                    used_quad = true
+                } else {
+                    best = max_dist.to_f64()
+                    out = TraceResult3D.miss(end_miss, max_dist)
+                }
+            }
+        }
+    }
+    let zero_he = dv(0.0, 0.0, 0.0)
+    if used_quad {
+        if w.dyn_bvh.root != DYN_BVH_NONE {
+            let prep = prep_ray_slab_f64(ud)
+            let dyn_cur = WorldBvhCursor3D.new_dyn_only(w)
+            while dyn_cur.next_ray(w, o64, prep, zero_he, best, true) is .Some((si, _, _)) {
+                if !slot_matches_qfilter(w.slots[si], si, qf) { continue }
                 let cand = ray_vs_slot(w, o64, ud, si, best)
                 if cand.hit && (!out.hit || cand.distance.to_f64() < best || (cand.distance.to_f64() == best && si < out.collider.id.to_u64())) {
                     best = cand.distance.to_f64()
@@ -4535,19 +4638,8 @@ pub fn CollisionWorld3D.trace_ray(
                 }
             }
         }
-    }
-    let zero_he = dv(0.0, 0.0, 0.0)
-    if used_quad {
-        let dyn_cur = WorldBvhCursor3D.new_dyn_only(w)
-        while dyn_cur.next_ray(w, o64, prep, zero_he, best, true) is .Some((si, _, _)) {
-            if !slot_matches_qfilter(w.slots[si], si, qf) { continue }
-            let cand = ray_vs_slot(w, o64, ud, si, best)
-            if cand.hit && (!out.hit || cand.distance.to_f64() < best || (cand.distance.to_f64() == best && si < out.collider.id.to_u64())) {
-                best = cand.distance.to_f64()
-                out = cand
-            }
-        }
     } else {
+        let prep = prep_ray_slab_f64(ud)
         let cur = WorldBvhCursor3D.new(w)
         while cur.next_ray(w, o64, prep, zero_he, best, true) is .Some((si, _, _)) {
             if !slot_matches_qfilter(w.slots[si], si, qf) { continue }

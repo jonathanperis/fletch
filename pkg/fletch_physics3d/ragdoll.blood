@@ -474,24 +474,41 @@ priv fn compute_pose_world_mats_into(
         local_mats[i] = node_local_mat(nd, pose, i, pose_n, ta_len)
         visited[i] = 0u8
     }
-    let stamp: u8 = 0u8
+    // visited state: 0 = unvisited, 1 = on active stack (cycle guard), 2 = memoized in world_mats.
+    let chain_s: [u64; 256] = [0u64; 256]
+    let chain_v: Vec<u64> = []
     for i in 0..n {
-        stamp = if stamp == 255u8 { for k in 0..n { visited[k] = 0u8 }; 1u8 } else { stamp + 1u8 }
-        visited[i] = stamp
-        let acc = local_mats[i]
-        let p = skel.nodes[i].parent
-        let depth = 0u64
-        while p >= 0 && p.to_u64() < n && depth < n {
-            let pu = p.to_u64()
-            if visited[pu] == stamp { break }
-            visited[pu] = stamp
-            let cand = local_mats[pu].mul(acc)
-            acc = if mat4_is_finite_r(cand) { cand } else { math.Mat4.IDENTITY }
-            p = skel.nodes[pu].parent
-            depth = depth + 1u64
+        if visited[i] == 2u8 { continue }
+        let c_len = 0u64
+        let cur = i
+        let parent_wm = root_m
+        while cur < n {
+            let st = visited[cur]
+            if st == 2u8 {
+                parent_wm = world_mats[cur]
+                break
+            }
+            if st == 1u8 {
+                parent_wm = root_m
+                break
+            }
+            visited[cur] = 1u8
+            if c_len < 256u64 { chain_s[c_len] = cur } else { chain_v.push(cur) }
+            c_len = c_len + 1u64
+            let p = skel.nodes[cur].parent
+            if p < 0 || p.to_u64() >= n { break }
+            cur = p.to_u64()
         }
-        let wm = root_m.mul(acc)
-        world_mats[i] = if mat4_is_finite_r(wm) { wm } else { math.Mat4.IDENTITY }
+        let wm = parent_wm
+        let ci = c_len
+        while ci > 0u64 {
+            ci = ci - 1u64
+            let ni = if ci < 256u64 { chain_s[ci] } else { chain_v[ci - 256u64] }
+            let cand = wm.mul(local_mats[ni])
+            wm = if mat4_is_finite_r(cand) { cand } else { math.Mat4.IDENTITY }
+            world_mats[ni] = wm
+            visited[ni] = 2u8
+        }
     }
 }
 
@@ -673,35 +690,47 @@ pub fn Ragdoll3D.sync_to_pose_into(
         }
     }
 
-    // Pass 1: seed world_scratch with cycle-guarded root_m * local_chain (zero alloc for <=256 bones, dynamic fallback above).
+    // Pass 1: memoized root_m * local_chain (zero alloc for <=256 bones, dynamic fallback above).
     let visited_s: [u8; 256] = [0u8; 256]
     let visited_v: Vec<u8> = []
     if !use_lut { visited_v = Vec.filled(n, 0u8) }
-    let stamp: u8 = 0u8
+    let stamp: u8 = 2u8
+    let pchain_s: [u64; 256] = [0u64; 256]
+    let pchain_v: Vec<u64> = []
     for i in 0..n {
-        if stamp == 255u8 {
-            if use_lut { for k in 0..n { visited_s[k] = 0u8 } } else { for k in 0..n { visited_v[k] = 0u8 } }
-            stamp = 1u8
-        } else {
-            stamp = stamp + 1u8
+        let cur_st = if use_lut { visited_s[i] } else { visited_v[i] }
+        if cur_st == 2u8 { continue }
+        let c_len = 0u64
+        let cur = i
+        let parent_wm = root_m
+        while cur < n {
+            let st = if use_lut { visited_s[cur] } else { visited_v[cur] }
+            if st == 2u8 {
+                parent_wm = world_scratch[cur]
+                break
+            }
+            if st == 1u8 {
+                parent_wm = root_m
+                break
+            }
+            if use_lut { visited_s[cur] = 1u8 } else { visited_v[cur] = 1u8 }
+            if c_len < 256u64 { pchain_s[c_len] = cur } else { pchain_v.push(cur) }
+            c_len = c_len + 1u64
+            let p = skel.nodes[cur].parent
+            if p < 0 || p.to_u64() >= n { break }
+            cur = p.to_u64()
         }
-        if use_lut { visited_s[i] = stamp } else { visited_v[i] = stamp }
-        let acc = node_local_mat(skel.nodes[i], out_pose, i, pose_n, ta_len)
-        let p = skel.nodes[i].parent
-        let depth = 0u64
-        while p >= 0 && p.to_u64() < n && depth < n {
-            let pu = p.to_u64()
-            let seen = if use_lut { visited_s[pu] == stamp } else { visited_v[pu] == stamp }
-            if seen { break }
-            if use_lut { visited_s[pu] = stamp } else { visited_v[pu] = stamp }
-            let pm = node_local_mat(skel.nodes[pu], out_pose, pu, pose_n, ta_len)
-            let cand = pm.mul(acc)
-            acc = if mat4_is_finite_r(cand) { cand } else { math.Mat4.IDENTITY }
-            p = skel.nodes[pu].parent
-            depth = depth + 1u64
+        let wm = parent_wm
+        let ci = c_len
+        while ci > 0u64 {
+            ci = ci - 1u64
+            let ni = if ci < 256u64 { pchain_s[ci] } else { pchain_v[ci - 256u64] }
+            let lm = node_local_mat(skel.nodes[ni], out_pose, ni, pose_n, ta_len)
+            let cand = wm.mul(lm)
+            wm = if mat4_is_finite_r(cand) { cand } else { math.Mat4.IDENTITY }
+            world_scratch[ni] = wm
+            if use_lut { visited_s[ni] = 2u8 } else { visited_v[ni] = 2u8 }
         }
-        let wm = root_m.mul(acc)
-        world_scratch[i] = if mat4_is_finite_r(wm) { wm } else { math.Mat4.IDENTITY }
     }
 
     // Pass 2: overwrite mapped bone world transforms (subtracting bone-local offset, deduping duplicate bone_nodes).

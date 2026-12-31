@@ -122,6 +122,9 @@ pub struct PrepTgsScratch3D {
     pub col_start: [u32; 12]
     pub col_count: [u32; 12]
     pub col_hard_count: [u32; 12]
+    priv pcol_start: [u32; 96]
+    priv pcol_count: [u32; 96]
+    priv pcol_hard_count: [u32; 96]
     pub body_in_joint_island: Vec<u8>
     pub uf_parent: Vec<u32>
     pub uf_flag: Vec<u8>
@@ -169,6 +172,9 @@ pub fn PrepTgsScratch3D.new(cap: u64) -> PrepTgsScratch3D {
         col_start: [0u32; 12],
         col_count: [0u32; 12],
         col_hard_count: [0u32; 12],
+        pcol_start: [0u32; 96],
+        pcol_count: [0u32; 96],
+        pcol_hard_count: [0u32; 96],
         body_in_joint_island: [],
         uf_parent: [],
         uf_flag: [],
@@ -694,9 +700,15 @@ pub fn physics3d_solve_aosoa_block_x8(
         let max2 = std.simd.f32x8.mul(max_jt, max_jt)
         let cl_ok = (cl2 == cl2) & (cl2 <= max_f_v) & (max2 == max2) & (max2 <= max_f_v)
         let over_m = cl_ok & (cl2 > max2)
-        let sc = std.simd.f32x8.div(max_jt, std.simd.f32x8.sqrt(std.simd.f32x8.max(cl2, eps_v)))
-        let nt1 = std.simd.f32x8.select(cl_ok, std.simd.f32x8.select(over_m, std.simd.f32x8.mul(c1, sc), c1), zero_v)
-        let nt2 = std.simd.f32x8.select(cl_ok, std.simd.f32x8.select(over_m, std.simd.f32x8.mul(c2, sc), c2), zero_v)
+        let nt1 = c1
+        let nt2 = c2
+        if std.simd.boolx8.bitmask(over_m) != 0u32 {
+            let sc = std.simd.f32x8.div(max_jt, std.simd.f32x8.sqrt(std.simd.f32x8.max(cl2, eps_v)))
+            nt1 = std.simd.f32x8.select(over_m, std.simd.f32x8.mul(c1, sc), c1)
+            nt2 = std.simd.f32x8.select(over_m, std.simd.f32x8.mul(c2, sc), c2)
+        }
+        nt1 = std.simd.f32x8.select(cl_ok, nt1, zero_v)
+        nt2 = std.simd.f32x8.select(cl_ok, nt2, zero_v)
         let df1 = std.simd.f32x8.sub(nt1, old_t1)
         let df2 = std.simd.f32x8.sub(nt2, old_t2)
         std.simd.f32x8.store_slice(nt1, mut jt1, pi)
@@ -830,6 +842,220 @@ pub fn physics3d_solve_aosoa_block_x8(
         pi = pi + 1u64
     }
     run_n
+}
+
+priv fn physics3d_solve_aosoa_range_scalar(
+    mut prep: PrepTgsScratch3D,
+    mut b_vx: [f32], mut b_vy: [f32], mut b_vz: [f32],
+    mut b_wx: [f32], mut b_wy: [f32], mut b_wz: [f32],
+    start: u64,
+    cnt: u64,
+    bias_rate: f32,
+    mass_scale: f32,
+    impulse_scale: f32,
+    inv_dt: f32,
+    max_push_vel: f32,
+    use_rest: bool,
+    solve_friction: bool,
+) {
+    let p_cap = prep.ia.len()
+    let b_len = std.num.min(b_vx.len(), std.num.min(b_vy.len(), std.num.min(b_vz.len(), std.num.min(b_wx.len(), std.num.min(b_wy.len(), b_wz.len())))))
+    if cnt == 0u64 || start >= p_cap || b_len == 0u64 { return }
+    if !std.f32.is_finite(inv_dt) || inv_dt < 0.0f32 || !std.f32.is_finite(max_push_vel) || max_push_vel < 0.0f32 { return }
+    let br_s = if std.f32.is_finite(bias_rate) && bias_rate > 0.0f32 { bias_rate } else { 0.0f32 }
+    let ms_s = if std.f32.is_finite(mass_scale) && mass_scale > 0.0f32 { mass_scale } else { 0.0f32 }
+    let is_s = if std.f32.is_finite(impulse_scale) && impulse_scale > 0.0f32 { impulse_scale } else { 0.0f32 }
+    let end_i = std.num.min(start + cnt, p_cap)
+    let pi = start
+    while pi < end_i {
+        let a = prep.ia[pi]; let b = prep.ib[pi]
+        let au = a.to_u64(); let bu = b.to_u64()
+        let ima = prep.inv_ma[pi]; let imb = prep.inv_mb[pi]
+        let has_a = a != 0xFFFFFFFFu32 && au < b_len
+        let has_b = b != 0xFFFFFFFFu32 && bu < b_len
+        let vax = if has_a { b_vx[au] } else { 0.0f32 }
+        let vay = if has_a { b_vy[au] } else { 0.0f32 }
+        let vaz = if has_a { b_vz[au] } else { 0.0f32 }
+        let wax = if has_a { b_wx[au] } else { 0.0f32 }
+        let way = if has_a { b_wy[au] } else { 0.0f32 }
+        let waz = if has_a { b_wz[au] } else { 0.0f32 }
+        let vbx = if has_b { b_vx[bu] } else { 0.0f32 }
+        let vby = if has_b { b_vy[bu] } else { 0.0f32 }
+        let vbz = if has_b { b_vz[bu] } else { 0.0f32 }
+        let wbx = if has_b { b_wx[bu] } else { 0.0f32 }
+        let wby = if has_b { b_wy[bu] } else { 0.0f32 }
+        let wbz = if has_b { b_wz[bu] } else { 0.0f32 }
+        let lnx = prep.nx[pi]; let lny = prep.ny[pi]; let lnz = prep.nz[pi]
+        let vn = (vbx - vax) * lnx + (vby - vay) * lny + (vbz - vaz) * lnz
+            + (wbx * prep.rn_bx[pi] + wby * prep.rn_by[pi] + wbz * prep.rn_bz[pi])
+            - (wax * prep.rn_ax[pi] + way * prep.rn_ay[pi] + waz * prep.rn_az[pi])
+        let vn_eff = if use_rest { vn - prep.rest_bias[pi] } else { vn }
+        let s = prep.sep[pi]
+        let bias = if s < 0.0f32 { std.f32.min(-s * br_s, max_push_vel) } else { -s * inv_dt }
+        let old_j = prep.jn[pi]
+        let cand_j = std.f32.max(old_j + ms_s * (bias - vn_eff) * prep.inv_kn[pi] - is_s * old_j, 0.0f32)
+        let nj = if std.f32.is_finite(cand_j) { cand_j } else { 0.0f32 }
+        let dj = nj - old_j
+        prep.jn[pi] = nj
+        if dj != 0.0f32 {
+            vax = vax - lnx * dj * ima; vay = vay - lny * dj * ima; vaz = vaz - lnz * dj * ima
+            vbx = vbx + lnx * dj * imb; vby = vby + lny * dj * imb; vbz = vbz + lnz * dj * imb
+            wax = wax - prep.irn_ax[pi] * dj; way = way - prep.irn_ay[pi] * dj; waz = waz - prep.irn_az[pi] * dj
+            wbx = wbx + prep.irn_bx[pi] * dj; wby = wby + prep.irn_by[pi] * dj; wbz = wbz + prep.irn_bz[pi] * dj
+        }
+        if solve_friction {
+            let ot1 = prep.jt1[pi]; let ot2 = prep.jt2[pi]
+            if nj > 0.0f32 || ot1 != 0.0f32 || ot2 != 0.0f32 {
+                let lt1x = prep.t1x[pi]; let lt1y = prep.t1y[pi]; let lt1z = prep.t1z[pi]
+                let lt2x = prep.t2x[pi]; let lt2y = prep.t2y[pi]; let lt2z = prep.t2z[pi]
+                let c1 = 0.0f32; let c2 = 0.0f32
+                if nj > 0.0f32 {
+                    let vt1 = (vbx - vax) * lt1x + (vby - vay) * lt1y + (vbz - vaz) * lt1z
+                        + (wbx * prep.rt1_bx[pi] + wby * prep.rt1_by[pi] + wbz * prep.rt1_bz[pi])
+                        - (wax * prep.rt1_ax[pi] + way * prep.rt1_ay[pi] + waz * prep.rt1_az[pi])
+                    let djt1 = -vt1 * prep.inv_kt1[pi]
+                    let tvax = vax - lt1x * djt1 * ima; let tvay = vay - lt1y * djt1 * ima; let tvaz = vaz - lt1z * djt1 * ima
+                    let tvbx = vbx + lt1x * djt1 * imb; let tvby = vby + lt1y * djt1 * imb; let tvbz = vbz + lt1z * djt1 * imb
+                    let twax = wax - prep.irt1_ax[pi] * djt1; let tway = way - prep.irt1_ay[pi] * djt1; let twaz = waz - prep.irt1_az[pi] * djt1
+                    let twbx = wbx + prep.irt1_bx[pi] * djt1; let twby = wby + prep.irt1_by[pi] * djt1; let twbz = wbz + prep.irt1_bz[pi] * djt1
+                    let vt2 = (tvbx - tvax) * lt2x + (tvby - tvay) * lt2y + (tvbz - tvaz) * lt2z
+                        + (twbx * prep.rt2_bx[pi] + twby * prep.rt2_by[pi] + twbz * prep.rt2_bz[pi])
+                        - (twax * prep.rt2_ax[pi] + tway * prep.rt2_ay[pi] + twaz * prep.rt2_az[pi])
+                    let djt2 = -vt2 * prep.inv_kt2[pi]
+                    c1 = if std.f32.is_finite(ot1 + djt1) { ot1 + djt1 } else { 0.0f32 }
+                    c2 = if std.f32.is_finite(ot2 + djt2) { ot2 + djt2 } else { 0.0f32 }
+                    let max_jt = nj * prep.mu[pi]
+                    let cl2 = c1 * c1 + c2 * c2
+                    let max2 = max_jt * max_jt
+                    if !std.f32.is_finite(cl2) || !std.f32.is_finite(max2) {
+                        c1 = 0.0f32; c2 = 0.0f32
+                    } else if cl2 > max2 {
+                        let sc = max_jt / std.f32.sqrt(std.f32.max(cl2, 1e-12f32))
+                        c1 = c1 * sc; c2 = c2 * sc
+                    }
+                }
+                let df1 = c1 - ot1; let df2 = c2 - ot2
+                prep.jt1[pi] = c1; prep.jt2[pi] = c2
+                let fx = lt1x * df1 + lt2x * df2; let fy = lt1y * df1 + lt2y * df2; let fz = lt1z * df1 + lt2z * df2
+                vax = vax - fx * ima; vay = vay - fy * ima; vaz = vaz - fz * ima
+                vbx = vbx + fx * imb; vby = vby + fy * imb; vbz = vbz + fz * imb
+                wax = wax - (prep.irt1_ax[pi] * df1 + prep.irt2_ax[pi] * df2)
+                way = way - (prep.irt1_ay[pi] * df1 + prep.irt2_ay[pi] * df2)
+                waz = waz - (prep.irt1_az[pi] * df1 + prep.irt2_az[pi] * df2)
+                wbx = wbx + (prep.irt1_bx[pi] * df1 + prep.irt2_bx[pi] * df2)
+                wby = wby + (prep.irt1_by[pi] * df1 + prep.irt2_by[pi] * df2)
+                wbz = wbz + (prep.irt1_bz[pi] * df1 + prep.irt2_bz[pi] * df2)
+            }
+        }
+        if has_b && imb > 0.0f32 {
+            b_vx[bu] = vbx; b_vy[bu] = vby; b_vz[bu] = vbz
+            b_wx[bu] = wbx; b_wy[bu] = wby; b_wz[bu] = wbz
+        }
+        if has_a && ima > 0.0f32 {
+            b_vx[au] = vax; b_vy[au] = vay; b_vz[au] = vaz
+            b_wx[au] = wax; b_wy[au] = way; b_wz[au] = waz
+        }
+        pi = pi + 1u64
+    }
+}
+
+priv fn physics3d_solve_aosoa_normal_x8(
+    mut prep: PrepTgsScratch3D,
+    mut b_vx: [f32], mut b_vy: [f32], mut b_vz: [f32],
+    mut b_wx: [f32], mut b_wy: [f32], mut b_wz: [f32],
+    start: u64,
+    cnt: u64,
+    bias_rate: f32,
+    inv_dt: f32,
+    max_push_vel: f32,
+    scalar_only: bool,
+) {
+    if scalar_only {
+        physics3d_solve_aosoa_range_scalar(mut prep, mut b_vx, mut b_vy, mut b_vz, mut b_wx, mut b_wy, mut b_wz, start, cnt, bias_rate, 1.0f32, 0.0f32, inv_dt, max_push_vel, false, false)
+        return
+    }
+    let p_cap = prep.ia.len()
+    let b_len = std.num.min(b_vx.len(), std.num.min(b_vy.len(), std.num.min(b_vz.len(), std.num.min(b_wx.len(), std.num.min(b_wy.len(), b_wz.len())))))
+    if cnt == 0u64 || start >= p_cap || b_len == 0u64 { return }
+    if !std.f32.is_finite(inv_dt) || inv_dt < 0.0f32 || !std.f32.is_finite(max_push_vel) || max_push_vel < 0.0f32 { return }
+    let br_s = if std.f32.is_finite(bias_rate) && bias_rate > 0.0f32 { bias_rate } else { 0.0f32 }
+    let end_i = std.num.min(start + cnt, p_cap)
+    let zero_v = std.simd.f32x8.splat(0.0f32)
+    let max_f_v = std.simd.f32x8.splat(3.4028234e38f32)
+    let br_v = std.simd.f32x8.splat(br_s)
+    let inv_dt_v = std.simd.f32x8.splat(inv_dt)
+    let max_pv_v = std.simd.f32x8.splat(max_push_vel)
+    let pi = start
+    while pi + 8u64 <= end_i && pi + 8u64 <= p_cap {
+        let g_vax: [f32; 8] = [0.0f32; 8]; let g_vay: [f32; 8] = [0.0f32; 8]; let g_vaz: [f32; 8] = [0.0f32; 8]
+        let g_wax: [f32; 8] = [0.0f32; 8]; let g_way: [f32; 8] = [0.0f32; 8]; let g_waz: [f32; 8] = [0.0f32; 8]
+        let g_vbx: [f32; 8] = [0.0f32; 8]; let g_vby: [f32; 8] = [0.0f32; 8]; let g_vbz: [f32; 8] = [0.0f32; 8]
+        let g_wbx: [f32; 8] = [0.0f32; 8]; let g_wby: [f32; 8] = [0.0f32; 8]; let g_wbz: [f32; 8] = [0.0f32; 8]
+        let g_ia: [u32; 8] = [0xFFFFFFFFu32; 8]; let g_ib: [u32; 8] = [0xFFFFFFFFu32; 8]
+        for k in 0..8u64 {
+            let idx = pi + k
+            let a = prep.ia[idx]; let b = prep.ib[idx]
+            g_ia[k] = a; g_ib[k] = b
+            let au = a.to_u64()
+            if a != 0xFFFFFFFFu32 && au < b_len {
+                g_vax[k] = b_vx[au]; g_vay[k] = b_vy[au]; g_vaz[k] = b_vz[au]
+                g_wax[k] = b_wx[au]; g_way[k] = b_wy[au]; g_waz[k] = b_wz[au]
+            }
+            let bu = b.to_u64()
+            if b != 0xFFFFFFFFu32 && bu < b_len {
+                g_vbx[k] = b_vx[bu]; g_vby[k] = b_vy[bu]; g_vbz[k] = b_vz[bu]
+                g_wbx[k] = b_wx[bu]; g_wby[k] = b_wy[bu]; g_wbz[k] = b_wz[bu]
+            }
+        }
+        let vax = std.simd.f32x8.from_array(g_vax); let vay = std.simd.f32x8.from_array(g_vay); let vaz = std.simd.f32x8.from_array(g_vaz)
+        let wax = std.simd.f32x8.from_array(g_wax); let way = std.simd.f32x8.from_array(g_way); let waz = std.simd.f32x8.from_array(g_waz)
+        let vbx = std.simd.f32x8.from_array(g_vbx); let vby = std.simd.f32x8.from_array(g_vby); let vbz = std.simd.f32x8.from_array(g_vbz)
+        let wbx = std.simd.f32x8.from_array(g_wbx); let wby = std.simd.f32x8.from_array(g_wby); let wbz = std.simd.f32x8.from_array(g_wbz)
+        let ima = std.simd.f32x8.load_slice(prep.inv_ma, pi)
+        let imb = std.simd.f32x8.load_slice(prep.inv_mb, pi)
+        let lnx = std.simd.f32x8.load_slice(prep.nx, pi); let lny = std.simd.f32x8.load_slice(prep.ny, pi); let lnz = std.simd.f32x8.load_slice(prep.nz, pi)
+        let vn = std.simd.f32x8.mul(std.simd.f32x8.sub(vbx, vax), lnx)
+        let vn = std.simd.f32x8.add(vn, std.simd.f32x8.mul(std.simd.f32x8.sub(vby, vay), lny))
+        let vn = std.simd.f32x8.add(vn, std.simd.f32x8.mul(std.simd.f32x8.sub(vbz, vaz), lnz))
+        let vn = std.simd.f32x8.add(vn, std.simd.f32x8.add(std.simd.f32x8.mul(wbx, std.simd.f32x8.load_slice(prep.rn_bx, pi)), std.simd.f32x8.add(std.simd.f32x8.mul(wby, std.simd.f32x8.load_slice(prep.rn_by, pi)), std.simd.f32x8.mul(wbz, std.simd.f32x8.load_slice(prep.rn_bz, pi)))))
+        let vn = std.simd.f32x8.sub(vn, std.simd.f32x8.add(std.simd.f32x8.mul(wax, std.simd.f32x8.load_slice(prep.rn_ax, pi)), std.simd.f32x8.add(std.simd.f32x8.mul(way, std.simd.f32x8.load_slice(prep.rn_ay, pi)), std.simd.f32x8.mul(waz, std.simd.f32x8.load_slice(prep.rn_az, pi)))))
+        let sep_v = std.simd.f32x8.load_slice(prep.sep, pi)
+        let pen_bias = std.simd.f32x8.min(std.simd.f32x8.mul(std.simd.f32x8.neg(sep_v), br_v), max_pv_v)
+        let spec_bias = std.simd.f32x8.mul(std.simd.f32x8.neg(sep_v), inv_dt_v)
+        let bias_v = std.simd.f32x8.select(sep_v < zero_v, pen_bias, spec_bias)
+        let old_jn = std.simd.f32x8.load_slice(prep.jn, pi)
+        let cand_jn = std.simd.f32x8.max(std.simd.f32x8.add(old_jn, std.simd.f32x8.mul(std.simd.f32x8.sub(bias_v, vn), std.simd.f32x8.load_slice(prep.inv_kn, pi))), zero_v)
+        let new_jn = std.simd.f32x8.select((cand_jn == cand_jn) & (std.simd.f32x8.abs(cand_jn) <= max_f_v), cand_jn, zero_v)
+        let djn = std.simd.f32x8.sub(new_jn, old_jn)
+        std.simd.f32x8.store_slice(new_jn, mut prep.jn, pi)
+        let da_n = std.simd.f32x8.mul(djn, ima)
+        let db_n = std.simd.f32x8.mul(djn, imb)
+        vax = std.simd.f32x8.sub(vax, std.simd.f32x8.mul(lnx, da_n)); vay = std.simd.f32x8.sub(vay, std.simd.f32x8.mul(lny, da_n)); vaz = std.simd.f32x8.sub(vaz, std.simd.f32x8.mul(lnz, da_n))
+        vbx = std.simd.f32x8.add(vbx, std.simd.f32x8.mul(lnx, db_n)); vby = std.simd.f32x8.add(vby, std.simd.f32x8.mul(lny, db_n)); vbz = std.simd.f32x8.add(vbz, std.simd.f32x8.mul(lnz, db_n))
+        wax = std.simd.f32x8.sub(wax, std.simd.f32x8.mul(std.simd.f32x8.load_slice(prep.irn_ax, pi), djn)); way = std.simd.f32x8.sub(way, std.simd.f32x8.mul(std.simd.f32x8.load_slice(prep.irn_ay, pi), djn)); waz = std.simd.f32x8.sub(waz, std.simd.f32x8.mul(std.simd.f32x8.load_slice(prep.irn_az, pi), djn))
+        wbx = std.simd.f32x8.add(wbx, std.simd.f32x8.mul(std.simd.f32x8.load_slice(prep.irn_bx, pi), djn)); wby = std.simd.f32x8.add(wby, std.simd.f32x8.mul(std.simd.f32x8.load_slice(prep.irn_by, pi), djn)); wbz = std.simd.f32x8.add(wbz, std.simd.f32x8.mul(std.simd.f32x8.load_slice(prep.irn_bz, pi), djn))
+        let o_vax = std.simd.f32x8.to_array(vax); let o_vay = std.simd.f32x8.to_array(vay); let o_vaz = std.simd.f32x8.to_array(vaz)
+        let o_wax = std.simd.f32x8.to_array(wax); let o_way = std.simd.f32x8.to_array(way); let o_waz = std.simd.f32x8.to_array(waz)
+        let o_vbx = std.simd.f32x8.to_array(vbx); let o_vby = std.simd.f32x8.to_array(vby); let o_vbz = std.simd.f32x8.to_array(vbz)
+        let o_wbx = std.simd.f32x8.to_array(wbx); let o_wby = std.simd.f32x8.to_array(wby); let o_wbz = std.simd.f32x8.to_array(wbz)
+        for k in 0..8u64 {
+            let idx = pi + k
+            let bu = g_ib[k].to_u64()
+            if g_ib[k] != 0xFFFFFFFFu32 && bu < b_len && prep.inv_mb[idx] > 0.0f32 {
+                b_vx[bu] = o_vbx[k]; b_vy[bu] = o_vby[k]; b_vz[bu] = o_vbz[k]
+                b_wx[bu] = o_wbx[k]; b_wy[bu] = o_wby[k]; b_wz[bu] = o_wbz[k]
+            }
+            let au = g_ia[k].to_u64()
+            if g_ia[k] != 0xFFFFFFFFu32 && au < b_len && prep.inv_ma[idx] > 0.0f32 {
+                b_vx[au] = o_vax[k]; b_vy[au] = o_vay[k]; b_vz[au] = o_vaz[k]
+                b_wx[au] = o_wax[k]; b_wy[au] = o_way[k]; b_wz[au] = o_waz[k]
+            }
+        }
+        pi = pi + 8u64
+    }
+    if pi < end_i {
+        physics3d_solve_aosoa_range_scalar(mut prep, mut b_vx, mut b_vy, mut b_vz, mut b_wx, mut b_wy, mut b_wz, pi, end_i - pi, bias_rate, 1.0f32, 0.0f32, inv_dt, max_push_vel, false, false)
+    }
 }
 
 /// Scalar TGS contact solver honoring partial and full linear DOF masks (`lock_lin_axes` in `1..7`) per impulse.
