@@ -1141,35 +1141,38 @@ void main() {
       float gy = (dd - du) * 0.5;
       vec3 sn = normalize(vec3(gx * 24.0, gy * 24.0, -1.0));
       float upW = clamp(-sn.y * 4.0 + 0.65, 0.0, 1.0);
-      if (upW <= 0.0) return vec3(0.0);
-      vec2 rawRd = vec2(-2.0 * sn.z * sn.x, -2.0 * sn.z * sn.y - 0.15);
-      float rdLen = length(rawRd);
-      vec2 rdir = rdLen > 0.0001 ? (rawRd / max(rdLen, 0.0001)) : vec2(0.0, -1.0);
-      float stepPx = max(u_p.y, 4.0) * 0.125;
-      float rayDz = max((gx * rdir.x + gy * rdir.y) * stepPx * 0.55, 0.0);
-      vec2 hitUv = v_uv; float hitF = 0.0;
-      vec2 stepUv = vec2(rdir.x * tx, rdir.y * ty) * stepPx;
-      for (int si = 1; si <= 8; si++) {
-        float sf = float(si);
-        vec2 suv = v_uv + stepUv * sf;
-        if (suv.x <= 0.01 || suv.x >= 0.99 || suv.y <= 0.01 || suv.y >= 0.99) break;
-        float rayD = d0 + rayDz * sf;
-        float sd = sampleDepthClamped(suv);
-        if (sd < 0.999 && sd < (rayD - 0.0005) && (rayD - sd) < u_p.z && (d0 - sd) < u_p.z) {
-          hitUv = suv;
-          hitF = float(9 - si) / 9.0;
-          break;
-        }
-      }
-      if (hitF <= 0.0) {
+      if (upW <= 0.0) {
         col = c0;
       } else {
-        float ex = min(hitUv.x, 1.0 - hitUv.x);
-        float ey = min(hitUv.y, 1.0 - hitUv.y);
-        float ef = clamp(min(ex, ey) * u_p.w * 4.0, 0.0, 1.0);
-        float hw = clamp(hitF * ef * upW * u_p.x, 0.0, 1.0);
-        vec3 hc = sampleClamped(hitUv).rgb * tr;
-        col = vec4(mix(c0.rgb, hc, hw), c0.a);
+        vec2 rawRd = vec2(-2.0 * sn.z * sn.x, -2.0 * sn.z * sn.y - 0.15);
+        float rdLen = length(rawRd);
+        vec2 rdir = rdLen > 0.0001 ? (rawRd / max(rdLen, 0.0001)) : vec2(0.0, -1.0);
+        float stepPx = max(u_p.y, 4.0) * 0.125;
+        float rayDz = max((gx * rdir.x + gy * rdir.y) * stepPx * 0.55, 0.0);
+        vec2 hitUv = v_uv; float hitF = 0.0;
+        vec2 stepUv = vec2(rdir.x * tx, rdir.y * ty) * stepPx;
+        for (int si = 1; si <= 8; si++) {
+          float sf = float(si);
+          vec2 suv = v_uv + stepUv * sf;
+          if (suv.x <= 0.01 || suv.x >= 0.99 || suv.y <= 0.01 || suv.y >= 0.99) break;
+          float rayD = d0 + rayDz * sf;
+          float sd = sampleDepthClamped(suv);
+          if (sd < 0.999 && sd < (rayD - 0.0005) && (rayD - sd) < u_p.z && (d0 - sd) < u_p.z) {
+            hitUv = suv;
+            hitF = float(9 - si) / 9.0;
+            break;
+          }
+        }
+        if (hitF <= 0.0) {
+          col = c0;
+        } else {
+          float ex = min(hitUv.x, 1.0 - hitUv.x);
+          float ey = min(hitUv.y, 1.0 - hitUv.y);
+          float ef = clamp(min(ex, ey) * u_p.w * 4.0, 0.0, 1.0);
+          float hw = clamp(hitF * ef * upW * u_p.x, 0.0, 1.0);
+          vec3 hc = sampleClamped(hitUv).rgb * tr;
+          col = vec4(mix(c0.rgb, hc, hw), c0.a);
+        }
       }
     }
   } else if (kind == 15) {
@@ -2141,7 +2144,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
     }
     if (Array.isArray(bindings) && skinPalCount > 0) {
       for (const b of bindings) {
-        if (!b || b.palIdx >= skinPalCount) continue;
+        if (!b || !(b.palIdx >= 0 && b.palIdx < skinPalCount)) continue;
         if (b.tag === 1) skinSd3Map.set(b.drawIdx, b.palIdx);
         else skinD3xMap.set(b.drawIdx, b.palIdx);
       }
@@ -2158,12 +2161,12 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
           if (entry.sbuf && entry.sGen === rawGen) seen.add(md.slot);
           continue;
         }
-        seen.add(md.slot);
         const vc = md.vCount >>> 0;
         const vOff = md.vOff >>> 0;
         if (vc === 0 || !jointsU8 || !weightsF32 ||
             !inRange(vOff * 4, vc * 4, jointsU8.length) ||
             !inRange(vOff * 4, vc * 4, weightsF32.length)) continue;
+        seen.add(md.slot);
         if (entry.sbuf && entry.sGen === rawGen && entry.sVertCount === vc) continue;
         const packed = packSkinVertBytes(jointsU8, vOff, weightsF32, vc);
         if (!entry.sbuf) entry.sbuf = gl.createBuffer();
@@ -2364,6 +2367,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
         return (phys * extCount + ei) * extUboStride;
       };
 
+      bindVao(null);
       gl.bindBuffer(gl.ARRAY_BUFFER, vb3);
       if (d.v3Count > 0) {
         vb3Cap = ensureGlCap(vb3, gl.ARRAY_BUFFER, vb3Cap, d.v3Count * 36);
@@ -2377,7 +2381,6 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
         instCap = ensureGlCap(instBuf, gl.ARRAY_BUFFER, instCap, ex.instCount * 80);
         gl.bufferSubData(gl.ARRAY_BUFFER, 0, mv.u8.subarray(s.inst.p, s.inst.p + ex.instCount * 80));
       }
-      if (d.v2Count > 0 || d.i2Count > 0) bindVao(null);
       if (d.v2Count > 0) {
         vb2Cap = ensureGlCap(vb2, gl.ARRAY_BUFFER, vb2Cap, d.v2Count * 20);
         gl.bufferSubData(gl.ARRAY_BUFFER, 0, mv.u8.subarray(s.v2.p, s.v2.p + d.v2Count * 20));
@@ -2881,8 +2884,6 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
         const rt = rtds[i];
         if (rt.passSlot < 1 || rt.passSlot > 127 || rt.physSlot < 1 || rt.physSlot > maxPhysRtd || rt.width < 1 || rt.height < 1 || rt.width > 4096 || rt.height > 4096) continue;
         if (seenRtSlots.has(rt.physSlot)) {
-          const prev = rtCache.get(rt.physSlot);
-          if (!prev || prev.w !== rt.width || prev.h !== rt.height || prev.wantHdr !== Boolean(rt.hdr && hasHdrFbo)) continue;
           continue;
         }
         seenRtSlots.add(rt.physSlot);
@@ -2968,6 +2969,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
         if (!seenRtSlots.has(rt.physSlot)) continue;
         const cached = rtCache.get(rt.physSlot);
         if (!cached) continue;
+        if (cached.w !== rt.width || cached.h !== rt.height || cached.wantHdr !== Boolean(rt.hdr && hasHdrFbo)) continue;
         setScissorOff();
         let didCopyColorGl = false, didCopyDepthGl = false;
         if (rt.copyColorFromRt > 0) {

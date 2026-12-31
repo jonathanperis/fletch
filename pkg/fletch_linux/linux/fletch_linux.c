@@ -356,7 +356,7 @@ typedef struct FletchLinuxAudio {
     uint32_t sample_rate;
     uint32_t target_fill;
     int32_t headless;
-    int32_t had_live;
+    _Atomic int32_t had_live;
     uint64_t pull_ctx;
     fletch_audio_pull_cb_t pull_cb;
 #if FLETCH_HAVE_PULSE
@@ -2657,7 +2657,7 @@ static int linux_audio_recover(FletchLinuxAudio *ac) {
     atomic_store_explicit(&ac->audio_live, 0, memory_order_release);
     linux_audio_close_backend(ac);
     fletch_spsc_clear_consumer(&ac->spsc);
-    if (!ac->had_live) {
+    if (!atomic_load_explicit(&ac->had_live, memory_order_acquire)) {
         return 0;
     }
     struct timespec tick = { .tv_sec = 0, .tv_nsec = 10000000L };
@@ -2844,7 +2844,7 @@ uint64_t fletch_linux_audio_create(uint32_t sample_rate, int32_t headless_null) 
         if (linux_audio_open_backend(ac)) {
             if (pthread_create(&ac->worker, NULL, linux_audio_worker, ac) == 0) {
                 ac->worker_started = 1;
-                ac->had_live = 1;
+                atomic_store_explicit(&ac->had_live, 1, memory_order_release);
             } else {
                 linux_audio_close_backend(ac);
                 atomic_store_explicit(&ac->audio_live, 0, memory_order_release);
@@ -2907,7 +2907,7 @@ uint32_t fletch_linux_audio_push(uint64_t handle, const float *pcm, size_t sampl
     if (atomic_load_explicit(&ac->pull_started, memory_order_acquire)) {
         return 0u;
     }
-    if (!ac->headless && ac->had_live && !atomic_load_explicit(&ac->audio_live, memory_order_acquire)) {
+    if (!ac->headless && atomic_load_explicit(&ac->had_live, memory_order_acquire) && !atomic_load_explicit(&ac->audio_live, memory_order_acquire)) {
         return 0u;
     }
     size_t req_sz = sample_count / 2u;
@@ -2927,7 +2927,7 @@ uint32_t fletch_linux_audio_pull_test(uint64_t handle, float *out_pcm, size_t sa
 uint32_t fletch_linux_audio_queued_frames(uint64_t handle) {
     if (handle == 0u) return 0u;
     FletchLinuxAudio *ac = (FletchLinuxAudio *)(uintptr_t)handle;
-    if (!ac->headless && ac->had_live && !atomic_load_explicit(&ac->audio_live, memory_order_acquire)) {
+    if (!ac->headless && atomic_load_explicit(&ac->had_live, memory_order_acquire) && !atomic_load_explicit(&ac->audio_live, memory_order_acquire)) {
         return 0u;
     }
     uint64_t q = (uint64_t)fletch_spsc_queued(&ac->spsc) +

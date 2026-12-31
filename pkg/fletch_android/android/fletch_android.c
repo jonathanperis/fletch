@@ -780,6 +780,12 @@ int32_t fletch_android_bind_window(uint64_t handle, ANativeWindow *nw) {
 #if FLETCH_HAVE_VK_RENDER
         if (win->vk_ready && !win->vk_lost && w > 0 && h > 0) {
             if (!vk_resize_main_target(win, win->width, win->height)) {
+                vk_drain_gpu(win);
+                if (win->vk_surface != VK_NULL_HANDLE) {
+                    vkDestroySurfaceKHR(win->vk_instance, win->vk_surface, NULL);
+                    win->vk_surface = VK_NULL_HANDLE;
+                }
+                win->vk_sc_dirty = 1;
                 bind_ok = 0;
             }
         }

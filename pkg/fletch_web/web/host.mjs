@@ -64,9 +64,10 @@ export function createAudioStreamer(getAudioCtx, renderInterleavedFn, fallbackFn
       stateResuming = true;
       stateResumeAttempts += 1;
       try {
-        const p = stateListenerCtx.resume();
+        const pCtx = stateListenerCtx;
+        const p = pCtx.resume();
         if (p && typeof p.then === "function") {
-          p.then(() => { if (stateListenerCtx?.state === "running") stateResumeAttempts = 0; }, () => {}).finally(() => { stateResuming = false; });
+          p.then(() => { if (stateListenerCtx === pCtx && pCtx.state === "running") stateResumeAttempts = 0; }, () => {}).finally(() => { if (stateListenerCtx === pCtx) stateResuming = false; });
         } else {
           stateResuming = false;
         }
