@@ -31,7 +31,8 @@ To keep Fletch small, maintainable, and fast across platforms, the following are
 ## Structural Decisions & Constraints
 
 - **Physics scope freeze & pure-Blood trade-off:** Fletch intentionally retains its pure-Blood (`caps: []`, zero-import Wasm32) split-world `CollisionWorld`/`PhysicsWorld` stack rather than wrapping Box2D or Jolt in C++. Active rigid-body pile throughput trails mature C/C++ solvers (see `docs/BENCHMARKS.md` and `benchmarks/README.md`), so new physics shapes, joints, and soft-body features are frozen in favor of modular splits, reproducible benchmarking, and solver polish.
-- **Blood `0.0.22` pre-alpha toolchain & mobile manifests:** `toolchain: "0.0.22"` carries no pre-`1.0` backwards-compatibility guarantee and currently lacks standalone `ios:`/`android:` FFI manifest targets; `fletch_ios` and `fletch_android` maintain strict C23/Objective-C shims, NDK/iOS staticlib checks, and host stub coverage so manifest wiring can land directly when upstream Blood adds mobile FFI keys. Maintenance currently rests on a single primary author; keep shims small, documented, and verified by CI (`--asan`, `--prove`, pixel parity) to minimize contributor onboarding cost.
+- **Pre-`1.0` API surface stabilization:** Before `1.0`, audit and trim the public surface (`3,797` pub symbols across `16` packages) once Blood exits pre-alpha (`0.0.22`) and ownership semantics stabilize.
+- **Tier-2 mobile feature freeze:** `fletch_ios` and `fletch_android` are frozen to ABI compile/link parity until upstream Blood adds `ios:`/`android:` manifest targets and Simulator/Emulator runtime CI exists.
 
 ## Support Tiers
 

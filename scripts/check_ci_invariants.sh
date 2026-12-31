@@ -51,6 +51,7 @@ pure_pkgs=(
   fletch_ui
   fletch_vk
   fletch_metal_core
+  fletch_web
 )
 for pkg in "${pure_pkgs[@]}"; do
   manifest="pkg/${pkg}/package.blood"
@@ -73,8 +74,17 @@ for pkg in "${pure_pkgs[@]}"; do
 done
 echo "ok: all ${#pure_pkgs[@]} pure packages enforce caps: [], test_caps: [], zero ffi:"
 
+if grep -rnE '^pub (fn|service|layer).*needs .*std\.' pkg/{fletch,fletch_core,fletch_2d,fletch_3d,fletch_physics2d,fletch_physics3d,fletch_audio,fletch_ui,fletch_metal_core,fletch_vk}/*.blood >/dev/null 2>&1; then
+  echo "::error::Pure package leaks std.* effect in pub signature" >&2
+  exit 1
+fi
+echo "ok: zero std.* effect leaks in pure-package pub signatures"
+
 bash -n scripts/sync_shims.sh scripts/build-site-wasm.sh scripts/verify_prove_kernels.sh scripts/check_ci_invariants.sh scripts/install_blood.sh scripts/install_binaryen.sh scripts/retry.sh benchmarks/run_benchmarks.sh
-echo "ok: shell script syntax verified"
+if command -v python3 >/dev/null 2>&1; then
+  python3 -m py_compile scripts/check_png_parity.py
+fi
+echo "ok: shell and Python script syntax verified"
 
 if ls docs/ADVERSARIAL-REVIEW-*.md docs/GAP-AUDIT-*.md docs/RAYLIB-PARITY-SPIKE.md >/dev/null 2>&1; then
   echo "::error::Internal audit/progress-note docs are forbidden under docs/" >&2
@@ -220,6 +230,23 @@ else
       }
     }
     console.log(`ok: docs/ and site verification.md match ci/prove_kernels.txt (${k})`);
+    const ft = fs.readFileSync("site/src/data/fletch.ts", "utf8");
+    if (/\b\d+ proved kernels\b/.test(ft)) {
+      console.error("::error::site/src/data/fletch.ts hardcodes proved kernels count instead of ${SITE_META.proofCount}");
+      process.exit(1);
+    }
+    if (!ft.includes("# " + k + " / " + k + " kernels pass")) {
+      console.error(`::error::site/src/data/fletch.ts PROOF_SAMPLE out of sync with ci/prove_kernels.txt (${k})`);
+      process.exit(1);
+    }
+    const ws = JSON.parse(fs.readFileSync("site/src/data/wasm-sizes.json", "utf8"));
+    const cmp = fs.readFileSync("docs/COMPARISON.md", "utf8");
+    const nebKb = Math.round(ws.nebula / 1000);
+    if (!cmp.includes("`" + nebKb + " KB` raw")) {
+      console.error(`::error::docs/COMPARISON.md lean floor out of sync with wasm-sizes.json (expected ${nebKb} KB raw)`);
+      process.exit(1);
+    }
+    console.log("ok: site/src/data/fletch.ts DOCS_NAV/PROOF_SAMPLE and docs/COMPARISON.md lean floor synced");
   '
 fi
 

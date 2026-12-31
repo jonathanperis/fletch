@@ -5,7 +5,7 @@ section: Start
 order: 3
 ---
 
-Every Fletch subsystem outside the thin platform shims is pure Blood (`caps: []`, zero FFI). This page covers the core design patterns you will use across every game built on Fletch.
+Every Fletch subsystem outside the native platform backends (`c_shared/` + platform C/Obj-C/JS hosts) is pure Blood (`caps: []`, zero FFI). This page covers the core design patterns you will use across every game built on Fletch.
 
 ## Composition on Blood Standard Packages
 
