@@ -2,6 +2,35 @@
 
 All notable changes to **Fletch** are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases use Semantic Versioning.
 
+## [0.1.0-beta.20] - 2026-12-31
+
+### Added
+- **Cross-platform CPU benchmark harness (`examples/bench_cpu`):** Extracted headless CPU benchmarks out of `examples/showcase` into a standalone package with warmup, median/p95 reporting, Ogg Vorbis/MP3 streaming decode, 32-voice SFX+DSP chains, and decaying silence-tail denormal checks.
+- **Modular Web host split (`host.mjs`) & WebGL2 UBOs (`fletch_web`):** Split DOM input, AudioWorklet streaming, and host utilities from `bridge.mjs` into `pkg/fletch_web/web/host.mjs` (keeping `bridge.mjs` under `130 KB` raw), added WebGL2 `std140` UBOs with link-time sampler bindings and GL state caching, and added persistent session exports and `GpuPassCanvas2D`.
+- **Dirty-gated GPU skinning export (`fletch_web`):** Added `0x80000000` MSB reuse signaling to skin-export buffers so static skinned meshes avoid redundant per-frame uploads.
+- **Expanded loop-proof coverage:** Grew `ci/prove_kernels.txt` to `105` verified zero-checked kernels (`sort_contacts_canonical_2d`, `pw2d_sort_pair_keys`, `pw2d_sort_contact_pairs`, `physics3d_solve_prep_joints_soa`, `finish_joints_soa_3d`, `cloth_xpbd_solve_scalar_range`, `apply_sphere_rolling_resistance`, `fb_blend_span_additive_simd`, `fb_blend_span_multiply_simd`, `fb_blend_span_premul_simd`, `audio_process_reverb_stereo`, `audio_mix_sfx_unity_simd`, `qoa_decode_frame_stereo`).
+
+### Changed
+- **2D & 3D physics performance (`fletch_physics2d`, `fletch_physics3d`):** Switched 3D contact solving to a 24-color manifold solver, Gottschalk `f32` SAT, `QuadBvh3D` in-place refit, inline raycasts, swept-AABB CCD with rotational drift padding, `PrepJoint3D` L1 SoA joint solving, and slim island commits.
+- **Rendering, UI, loaders & audio performance (`fletch_2d`, `fletch_3d`, `fletch_core`, `fletch_ui`, `fletch_audio`):** Added AgX and sRGB LUT tonemapping, portable SIMD framebuffer clear/blend spans (`alpha`, `additive`, `multiply`, `premul`), hoisted PostFX passes, zero-alloc SDF/Path2D/UI paths, SAH BVH construction, NavMesh spatial grids, OBJ vertex deduplication, GLB fast paths, faster MP3/Ogg/QOA decoders, SIMD reverb and unity-pitch SFX mixing, and zero-clone host seek.
+- **Synchronized documentation & CI invariants:** Updated repository and site metrics (`16` packages, `128,461` pure lib LOC, `3,797/3,797` documented symbols, `628` tests, `70` properties, `105` proved kernels) and added an automated docs-vs-`ci/prove_kernels.txt` proof-count check to `scripts/check_ci_invariants.sh`.
+
+### Fixed
+- **Native backends & shared shims (`c_shared/`, `fletch_vk`, `fletch_mac`, `fletch_ios`, `fletch_win`):**
+  - Guarded Vulkan quad-arena capacity against overflow before first allocation and tracked per-in-flight-frame dynamic mesh submission via monotonic `vk_submit_seq` before retiring/reallocating buffers.
+  - Reset cached Metal render-encoder state after encoder acquisition, defaulted `depthTex` to `MTLStorageModePrivate`, and set `layer.framebufferOnly = NO`.
+  - Gated D3D11 constant-buffer validity flags on successful `win_update_cb` calls and triggered `ring_2d_need_discard` on index-buffer map failure.
+  - Enabled AArch64 FTZ/DAZ guards under both Clang and GCC with inline-asm `mrs`/`msr fpcr` fallback in `c_shared/fletch_spsc_audio.h`.
+- **Web runtime & demos (`fletch_web`, `examples/`):**
+  - Preserved copy-channel pairing across immediate opposite-channel `copy_render_texture_depth`/`copy_render_texture_color` calls without allowing draws or re-entries to reorder past `src`, preserved `ext3d` sheen floats, reset GL blend equations, and hardened `verify.mjs`.
+  - Checked `LanternHollowRenderTargets.is_valid` on create/resize without clobbering active targets on failed resize, gated `shader_cached` on all 4 shader slots, guarded partial HDR RT unload, and verified `Offscreen.checksum()` parity in `showcase`.
+- **2D & 3D physics correctness (`fletch_physics2d`, `fletch_physics3d`):**
+  - Marked woken bodies moved in the `!enable_sleeping` path, computed exact `.ConvexPoly`/`.Compound` rotational drift arms, tightened Taylor thresholds, cleared duplicate pair keys, and guarded `CollisionWorld2D.trace_ray` near-axis/large-origin queries with `f64` fallback.
+  - Added `orig_slop` tracking in 3D ray/shape casts, CCD rotational sweep pads, `quad_bvh3d_refit_from_items` validation, shared-edge capsule BVH slope/index tie-breaking, and unlocked 2×2 sub-block inversion for 1-axis linear locks in `inv_sym_3x3_f64`.
+- **2D/3D rendering, UI & audio correctness (`fletch_2d`, `fletch_3d`, `fletch_core`, `fletch_ui`, `fletch_audio`):**
+  - Advanced arc-ring vertices, bounded AgX LUT shadow error to `<= 1 LSB` via direct fallback below `gam_lut`/`pre_lut` thresholds, guarded `check_collision_circle_rec` against NaN bounds, invalidated mipmaps on texture slice updates, scissor-clipped oversized virtual UI rows, and detached `TransformGraph3D.spawn_child` from root queues.
+  - Bounded GLB position accessor byte lengths (`ModelError.OutOfBounds`), tightened skin-weight single-bone fast-path guards, dispatched `Bvh3D.raycast` to exact `f64` on near-axis/invalid-inverse rays with exact `[0,1]` barycentric bounds, retired rejected prepared audio loop points, and clamped `mp3_reorder` source indices.
+
 ## [0.1.0-beta.19] - 2026-12-30
 
 ### Added

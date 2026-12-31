@@ -102,7 +102,7 @@ Always account for **total transfer** (`.wasm` plus shared modular JS host modul
 
 **Shared initial WebGPU JS payload:** `243,218 B` raw / `55,950 B` gzip (`456,478 B` / `99,587 B` gzip incl. lazy `webgl2.mjs` and site-only `demos.mjs`). All gzip-9 figures use Node `zlib.gzipSync({ level: 9 })`, matching `site/scripts/gen-api-docs.mjs` and `site/src/data/web-host-sizes.json`.
 
-### Steady-State Wasm32 CPU Frame Timing (`1280×720`, Node V8, 5 warmup + 50 frames)
+### Steady-State Wasm32 CPU Frame Timing (`1280×720`, Node V8, `10` warmup [`12` arena] + `50` frames)
 
 | Demo | Median (Avg) | CPU FPS | Steady-State Texture Upload |
 |---|---:|---:|---:|
