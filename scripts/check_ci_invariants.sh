@@ -77,31 +77,39 @@ echo "ok: all ${#pure_pkgs[@]} pure packages enforce caps: [], test_caps: [], ze
 python3 - "${pure_pkgs[@]}" <<'PY'
 import glob, re, sys
 
-def iter_pub_headers(text):
-    # Strip // line comments and string literals cheaply while tracking brace depth.
-    i, n = 0, len(text)
+def find_std_leaks(text):
+    out = []
+    n = len(text)
     pat = re.compile(r'(?m)^pub\s+(?:fn|service|layer)\b')
+    def skip_ws_and_comments(idx):
+        while idx < n:
+            if text[idx].isspace():
+                idx += 1
+            elif text[idx] == '/' and idx + 1 < n and text[idx + 1] == '/':
+                nl = text.find('\n', idx + 2)
+                idx = n if nl == -1 else nl + 1
+            else:
+                break
+        return idx
     for m in pat.finditer(text):
         start = m.start()
         j = m.end()
         paren = 0
         bracket = 0
-        in_needs = False
-        needs_depth = 0
-        header_end = n
         while j < n:
             ch = text[j]
             if ch == '/' and j + 1 < n and text[j + 1] == '/':
                 nl = text.find('\n', j + 2)
                 j = n if nl == -1 else nl + 1
                 continue
-            if ch == '"':
+            if ch == '"' or ch == "'":
+                q = ch
                 j += 1
                 while j < n:
                     if text[j] == '\\':
                         j += 2
                         continue
-                    if text[j] == '"':
+                    if text[j] == q:
                         j += 1
                         break
                     j += 1
@@ -115,40 +123,64 @@ def iter_pub_headers(text):
             elif ch == ']' and bracket > 0:
                 bracket -= 1
             elif paren == 0 and bracket == 0:
-                if in_needs:
-                    if ch == '{':
-                        needs_depth += 1
-                    elif ch == '}':
-                        needs_depth -= 1
-                        if needs_depth == 0:
-                            in_needs = False
-                else:
-                    if ch == ';' or ch == '{':
-                        header_end = j
-                        break
-                    if text.startswith('needs', j) and (j == 0 or not (text[j - 1].isalnum() or text[j - 1] == '_')) and (j + 5 >= n or not (text[j + 5].isalnum() or text[j + 5] == '_')):
-                        k = j + 5
-                        while k < n and text[k].isspace():
+                if ch == ';' or ch == '{':
+                    break
+                if (text.startswith('needs', j)
+                    and (j == 0 or not (text[j - 1].isalnum() or text[j - 1] == '_'))
+                    and (j + 5 >= n or not (text[j + 5].isalnum() or text[j + 5] == '_'))):
+                    k = skip_ws_and_comments(j + 5)
+                    if k < n and text[k] == '{':
+                        # Collect comment/string-stripped contents of the entire needs { ... } block.
+                        depth = 1
+                        k += 1
+                        parts = []
+                        while k < n and depth > 0:
+                            c = text[k]
+                            if c == '/' and k + 1 < n and text[k + 1] == '/':
+                                nl = text.find('\n', k + 2)
+                                k = n if nl == -1 else nl + 1
+                                parts.append(' ')
+                                continue
+                            if c == '"' or c == "'":
+                                q = c
+                                k += 1
+                                while k < n:
+                                    if text[k] == '\\':
+                                        k += 2
+                                        continue
+                                    if text[k] == q:
+                                        k += 1
+                                        break
+                                    k += 1
+                                parts.append(' ')
+                                continue
+                            if c == '{':
+                                depth += 1
+                                parts.append(c)
+                            elif c == '}':
+                                depth -= 1
+                                if depth > 0:
+                                    parts.append(c)
+                            else:
+                                parts.append(c)
                             k += 1
-                        if k < n and text[k] == '{':
-                            in_needs = True
-                            needs_depth = 1
-                            j = k + 1
-                            continue
+                        needs_body = ''.join(parts)
+                        if re.search(r'\bstd\.', needs_body):
+                            line = text.count("\n", 0, start) + 1
+                            out.append(f"{line}: {text[start:text.find(chr(10), start) if chr(10) in text[start:] else n]}")
+                        j = k
+                        continue
             j += 1
-        yield start, text[start:header_end]
-
-def find_std_leaks(text):
-    out = []
-    for start, sig in iter_pub_headers(text):
-        if re.search(r'\bneeds\s*\{[^}]*\bstd\.', sig):
-            line = text.count("\n", 0, start) + 1
-            out.append(f"{line}: {sig.splitlines()[0]}")
     return out
 
-# Self-test multi-line signature leak detection so regex regressions fail immediately.
+# Self-test multi-line, nested-brace, comment, and string cases so regressions fail immediately.
 assert len(find_std_leaks("pub fn f(\n  x: i32\n) -> i32 needs { std.Io } {}")) == 1
+assert len(find_std_leaks("pub fn f() -> i32 needs { Foo { a: 1 }, std.Io } {}")) == 1
+assert len(find_std_leaks("pub fn f() -> i32 needs // cap\n{ std.Io } {}")) == 1
 assert len(find_std_leaks("pub fn ok(\n  x: i32\n) -> i32 needs { Draw } { std.num.min(x, 1) }")) == 0
+assert len(find_std_leaks("pub fn ok(\n  x: i32, // was: needs { std.Io }\n) -> i32 {}")) == 0
+assert len(find_std_leaks("pub fn ok() -> i32 needs {\n  // avoid std.Io\n  Draw\n} {}")) == 0
+assert len(find_std_leaks('pub fn ok(s: str = "needs { std.Io }") -> i32 {}')) == 0
 
 leaks = []
 for pkg in sys.argv[1:]:
