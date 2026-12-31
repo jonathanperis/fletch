@@ -10,188 +10,200 @@ pub service fletch_mac.OffscreenControl {
     fn last_frame_encoder_count() -> u32
 }
 
-priv fn new_offscreen_state(width: u32, height: u32) -> Shared<Mutex<fletch_metal_core.MetalContext>> needs { MacSys } {
+priv fn new_offscreen_state(width: u32, height: u32) -> Shared<Mutex<Vec<fletch_metal_core.MetalContext>>> needs { MacSys } {
     provide { MacMetalSys() } {
-        Shared.new_mutex(fletch_metal_core.MetalContext.new_offscreen(width, height))
+        let v: Vec<fletch_metal_core.MetalContext> = Vec.with_capacity(1u64)
+        v.push(fletch_metal_core.MetalContext.new_offscreen(width, height))
+        Shared.new_mutex(move v)
     }
 }
 
-priv fn new_window_state(title: str, width: u32, height: u32) -> Shared<Mutex<fletch_metal_core.MetalContext>> needs { MacSys } {
+priv fn new_window_state(title: str, width: u32, height: u32) -> Shared<Mutex<Vec<fletch_metal_core.MetalContext>>> needs { MacSys } {
     provide { MacMetalSys() } {
-        Shared.new_mutex(fletch_metal_core.MetalContext.new_window(title, width, height))
+        let v: Vec<fletch_metal_core.MetalContext> = Vec.with_capacity(1u64)
+        v.push(fletch_metal_core.MetalContext.new_window(title, width, height))
+        Shared.new_mutex(move v)
     }
 }
 
-priv fn release_mac_state(move s: Shared<Mutex<fletch_metal_core.MetalContext>>) needs { MacSys } {
+priv fn release_mac_state(move s: Shared<Mutex<Vec<fletch_metal_core.MetalContext>>>) needs { MacSys } {
     provide { MacMetalSys() } {
-        Shared.release_mutex_with(move s) { move ctx => ctx.destroy() }
+        Shared.release_mutex_with(move s) { move v =>
+            match v.try_pop() {
+                .Some(ctx) => ctx.destroy(),
+                .None => {},
+            }
+        }
     }
 }
 
 /// Headless Metal render-to-texture provider implementing `fletch_2d.Draw` and `fletch_3d.Draw3D`.
 pub layer fletch_mac.Offscreen(width: u32, height: u32): fletch_2d.Draw, fletch_3d.Draw3D, fletch_mac.OffscreenControl needs { MacSys } {
-    let state: Shared<Mutex<fletch_metal_core.MetalContext>> = new_offscreen_state(width, height)
+    let state: Shared<Mutex<Vec<fletch_metal_core.MetalContext>>> = new_offscreen_state(width, height)
     defer release_mac_state(move state)
     fn width() -> u32 {
         provide { MacMetalSys() } {
-            Shared.with_mutex(state) { ctx =>
-                ctx.active_width()
+            Shared.with_mutex(state) { cv =>
+                cv[0u64].active_width()
             }
         }
     }
     fn height() -> u32 {
         provide { MacMetalSys() } {
-            Shared.with_mutex(state) { ctx =>
-                ctx.active_height()
+            Shared.with_mutex(state) { cv =>
+                cv[0u64].active_height()
             }
         }
     }
-    fn clear(c: fletch_core.Rgba) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.clear(c) } } }
+    fn clear(c: fletch_core.Rgba) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].clear(c) } } }
     fn begin_mode_2d(camera: fletch_core.Camera2D) {
         provide { MacMetalSys() } {
-            Shared.with_mutex(state) { mut ctx =>
-                ctx.begin_mode_2d_impl(camera)
+            Shared.with_mutex(state) { mut cv =>
+                cv[0u64].begin_mode_2d_impl(camera)
             }
         }
     }
     fn end_mode_2d() {
         provide { MacMetalSys() } {
-            Shared.with_mutex(state) { mut ctx =>
-                ctx.end_mode_2d_impl()
+            Shared.with_mutex(state) { mut cv =>
+                cv[0u64].end_mode_2d_impl()
             }
         }
     }
     fn push_triangle(v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, texture: fletch_core.TextureId) {
-        Shared.with_mutex(state) { mut ctx =>
-            if ctx.handle != 0u64 && !ctx.frame_failed {
-                ctx.has_staged_2d = true
-                if MacSys.push_triangle_2d(ctx.handle, v0, v1, v2, texture.id, texture.gen) == 0 {
-                    ctx.frame_failed = true
+        Shared.with_mutex(state) { mut cv =>
+            let h = cv[0u64].handle
+            if h != 0u64 && !cv[0u64].frame_failed {
+                cv[0u64].has_staged_2d = true
+                if MacSys.push_triangle_2d(h, v0, v1, v2, texture.id, texture.gen) == 0 {
+                    cv[0u64].frame_failed = true
                 }
             }
         }
     }
     fn push_quad(v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, v3: fletch_2d.Vertex2D, texture: fletch_core.TextureId) {
-        Shared.with_mutex(state) { mut ctx =>
-            if ctx.handle != 0u64 && !ctx.frame_failed {
-                ctx.has_staged_2d = true
-                if MacSys.push_quad_2d(ctx.handle, v0, v1, v2, v3, texture.id, texture.gen) == 0 {
-                    ctx.frame_failed = true
+        Shared.with_mutex(state) { mut cv =>
+            let h = cv[0u64].handle
+            if h != 0u64 && !cv[0u64].frame_failed {
+                cv[0u64].has_staged_2d = true
+                if MacSys.push_quad_2d(h, v0, v1, v2, v3, texture.id, texture.gen) == 0 {
+                    cv[0u64].frame_failed = true
                 }
             }
         }
     }
     fn push_mesh(vertices: [fletch_2d.Vertex2D], indices: [u32], texture: fletch_core.TextureId) {
-        Shared.with_mutex(state) { mut ctx =>
-            if ctx.handle != 0u64 && !ctx.frame_failed {
-                ctx.has_staged_2d = true
-                if MacSys.push_mesh_2d(ctx.handle, vertices, indices, texture.id, texture.gen) == 0 {
-                    ctx.frame_failed = true
+        Shared.with_mutex(state) { mut cv =>
+            let h = cv[0u64].handle
+            if h != 0u64 && !cv[0u64].frame_failed {
+                cv[0u64].has_staged_2d = true
+                if MacSys.push_mesh_2d(h, vertices, indices, texture.id, texture.gen) == 0 {
+                    cv[0u64].frame_failed = true
                 }
             }
         }
     }
-    fn flush() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.flush() } } }
-    fn begin_mode_3d(camera: fletch_3d.Camera3D) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.begin_mode_3d(camera) } } }
-    fn end_mode_3d() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.end_mode_3d() } } }
-    fn set_light_3d(light: fletch_3d.DirLight) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_light_3d(light) } } }
-    fn set_light_rig_3d(rig: fletch_3d.LightRig) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_light_rig_3d(rig) } } }
-    fn set_material_3d(mat: fletch_3d.Material3D) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_material_3d(mat) } } }
-    fn set_material_maps_3d(maps: fletch_3d.PbrMaterialMaps) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_material_maps_3d(maps) } } }
-    fn set_material_ext_3d(ext: fletch_3d.Material3DExt) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_material_ext_3d(ext) } } }
-    fn get_material_state_3d() -> (fletch_3d.Material3D, fletch_3d.PbrMaterialMaps, fletch_3d.Material3DExt) { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.get_material_state_3d() } } }
-    fn set_fog_3d(fog: fletch_3d.Fog3D) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_fog_3d(fog) } } }
-    fn set_extra_lights_3d(extra: fletch_3d.ExtraLights3D) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_extra_lights_3d(extra) } } }
-    fn begin_shadow_pass_3d(config: fletch_3d.ShadowConfig) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.begin_shadow_pass_3d(config) } } }
-    fn begin_shadow_cascade_3d(cascade: u32, config: fletch_3d.CsmShadowConfig) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.begin_shadow_cascade_3d(cascade, config) } } }
-    fn end_shadow_pass_3d() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.end_shadow_pass_3d() } } }
-    fn clear_shadow_map_3d() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.clear_shadow_map_3d() } } }
-    fn set_ibl_3d(sky: fletch_3d.Skybox3D) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_ibl_3d(sky) } } }
-    fn set_env_map_3d(tex: fletch_core.TextureId) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_env_map_3d(tex) } } }
-    fn draw_skybox_3d(sky: fletch_3d.Skybox3D) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_skybox_3d(sky) } } }
-    fn draw_mesh_instanced_3d(mesh: fletch_3d.Mesh3D, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_instanced_3d(mesh, instances, texture) } } }
-    fn load_mesh_gpu(mesh: fletch_3d.Mesh3D) -> fletch_core.GpuMeshId { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_mesh_gpu(mesh) } } }
-    fn update_mesh_gpu(id: fletch_core.GpuMeshId, mesh: fletch_3d.Mesh3D) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.update_mesh_gpu(id, mesh) } } }
-    fn unload_mesh_gpu(id: fletch_core.GpuMeshId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.unload_mesh_gpu(id) } } }
-    fn is_mesh_gpu_valid(id: fletch_core.GpuMeshId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.is_mesh_gpu_valid(id) } } }
-    fn draw_mesh_gpu(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu(id, transform, texture, tint) } } }
-    fn draw_mesh_gpu_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_instanced(id, instances, texture) } } }
-    fn set_mesh_gpu_skin(id: fletch_core.GpuMeshId, joints: [u8], weights: [f32]) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_mesh_gpu_skin(id, joints, weights) } } }
-    fn draw_mesh_gpu_skinned(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba, skin_mats: [math.Mat4]) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_skinned(id, transform, texture, tint, skin_mats) } } }
-    fn draw_mesh_gpu_skinned_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId, skin_mats: [math.Mat4]) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_skinned_instanced(id, instances, texture, skin_mats) } } }
-    fn begin_render_state_3d(rs: fletch_core.RenderState3D) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.begin_render_state_3d(rs) } } }
-    fn end_render_state_3d() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.end_render_state_3d() } } }
-    fn load_shader_3d_wgsl(id: str, source: str) -> fletch_core.Shader3DId fails { fletch_2d.ShaderError } { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_shader_3d_wgsl(id, source)? } } }
-    fn unload_shader_3d(id: fletch_core.Shader3DId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.unload_shader_3d(id) } } }
-    fn is_shader_3d_valid(id: fletch_core.Shader3DId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.shaders_3d.is_valid(id) } } }
-    fn set_shader_3d_f32(id: fletch_core.Shader3DId, name: str, value: f32) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_f32(id, name, value) } } }
-    fn set_shader_3d_vec2(id: fletch_core.Shader3DId, name: str, v: math.Vec2) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec2(id, name, v) } } }
-    fn set_shader_3d_vec3(id: fletch_core.Shader3DId, name: str, v: math.Vec3) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec3(id, name, v) } } }
-    fn set_shader_3d_vec4(id: fletch_core.Shader3DId, name: str, v: math.Vec4) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec4(id, name, v) } } }
-    fn set_shader_3d_vec4_at(id: fletch_core.Shader3DId, name: str, index: u32, v: math.Vec4) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec4_at(id, name, index, v) } } }
-    fn set_shader_3d_color(id: fletch_core.Shader3DId, name: str, c: fletch_core.Rgba) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_color(id, name, c) } } }
-    fn set_shader_3d_texture(id: fletch_core.Shader3DId, tex: fletch_core.TextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => { let ok = ctx.shaders_3d.set_aux_texture(id, tex); if ok { ctx.c3d_slots_dirty = true }; ok } } } }
-    fn set_shader_3d_texture_slot(id: fletch_core.Shader3DId, slot: u32, tex: fletch_core.TextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => { let ok = ctx.shaders_3d.set_aux_texture_slot(id, slot, tex); if ok { ctx.c3d_slots_dirty = true }; ok } } } }
-    fn set_shader_3d_scene_depth(id: fletch_core.Shader3DId, depth_tex: fletch_core.TextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => { let ok = ctx.shaders_3d.set_scene_depth_texture(id, depth_tex); if ok { ctx.c3d_slots_dirty = true }; ok } } } }
-    fn begin_shader_mode_3d(id: fletch_core.Shader3DId, time: f32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.begin_shader_mode_3d(id, time) } } }
-    fn end_shader_mode_3d() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.end_shader_mode_3d() } } }
-    fn push_triangle_3d(v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut ctx => ctx.push_triangle_3d(v0, v1, v2, texture) } }
-    fn push_quad_3d(v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, v3: fletch_3d.Vertex3D, texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut ctx => ctx.push_quad_3d(v0, v1, v2, v3, texture) } }
-    fn push_mesh_3d(mesh: fletch_3d.Mesh3D, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.push_mesh_3d(mesh, transform, texture, tint) } } }
-    fn flush_3d() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.flush_3d() } } }
-    fn load_texture_from_image(img: image.Image) -> fletch_core.TextureId { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_texture_from_image(img) } } }
-    fn load_texture_srgb(img: image.Image) -> fletch_core.TextureId { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_texture_srgb(img) } } }
-    fn supports_compressed_texture(format: fletch_core.CompressedTextureFormat) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.supports_compressed_texture(format) } } }
-    fn load_texture_compressed(width: u32, height: u32, format: fletch_core.CompressedTextureFormat, mip_bytes: [u8], mip_offsets: [u64], mip_sizes: [u64]) -> fletch_core.TextureId { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_texture_compressed(width, height, format, mip_bytes, mip_offsets, mip_sizes) } } }
-    fn update_texture(id: fletch_core.TextureId, img: image.Image) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.update_texture(id, img) } } }
-    fn update_texture_rec(id: fletch_core.TextureId, rec: fletch_core.Rect, pixels: [u8]) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.update_texture_rec(id, rec, pixels) } } }
-    fn set_texture_filter(id: fletch_core.TextureId, filter: fletch_core.TextureFilter) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_texture_filter(id, filter) } } }
-    fn set_texture_wrap(id: fletch_core.TextureId, wrap: fletch_core.TextureWrap) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_texture_wrap(id, wrap) } } }
-    fn set_texture_anisotropy(id: fletch_core.TextureId, max_anisotropy: u32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_texture_anisotropy(id, max_anisotropy) } } }
-    fn gen_texture_mipmaps(id: fletch_core.TextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.gen_texture_mipmaps(id) } } }
-    fn unload_texture(id: fletch_core.TextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.unload_texture(id) } } }
-    fn is_texture_valid(id: fletch_core.TextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.is_texture_valid(id) } } }
-    fn begin_blend_mode(mode: fletch_core.BlendMode) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.begin_blend_mode(mode) } } }
-    fn end_blend_mode() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.end_blend_mode() } } }
-    fn clear_stencil(val: u8) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.clear_stencil_impl(val) } } }
-    fn set_stencil_mode(mode: fletch_2d.StencilMode) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_stencil_mode_impl(mode) } } }
+    fn flush() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].flush() } } }
+    fn begin_mode_3d(camera: fletch_3d.Camera3D) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].begin_mode_3d(camera) } } }
+    fn end_mode_3d() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].end_mode_3d() } } }
+    fn set_light_3d(light: fletch_3d.DirLight) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].set_light_3d(light) } } }
+    fn set_light_rig_3d(rig: fletch_3d.LightRig) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].set_light_rig_3d(rig) } } }
+    fn set_material_3d(mat: fletch_3d.Material3D) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].set_material_3d(mat) } } }
+    fn set_material_maps_3d(maps: fletch_3d.PbrMaterialMaps) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].set_material_maps_3d(maps) } } }
+    fn set_material_ext_3d(ext: fletch_3d.Material3DExt) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].set_material_ext_3d(ext) } } }
+    fn get_material_state_3d() -> (fletch_3d.Material3D, fletch_3d.PbrMaterialMaps, fletch_3d.Material3DExt) { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].get_material_state_3d() } } }
+    fn set_fog_3d(fog: fletch_3d.Fog3D) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].set_fog_3d(fog) } } }
+    fn set_extra_lights_3d(extra: fletch_3d.ExtraLights3D) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].set_extra_lights_3d(extra) } } }
+    fn begin_shadow_pass_3d(config: fletch_3d.ShadowConfig) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].begin_shadow_pass_3d(config) } } }
+    fn begin_shadow_cascade_3d(cascade: u32, config: fletch_3d.CsmShadowConfig) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].begin_shadow_cascade_3d(cascade, config) } } }
+    fn end_shadow_pass_3d() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].end_shadow_pass_3d() } } }
+    fn clear_shadow_map_3d() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].clear_shadow_map_3d() } } }
+    fn set_ibl_3d(sky: fletch_3d.Skybox3D) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].set_ibl_3d(sky) } } }
+    fn set_env_map_3d(tex: fletch_core.TextureId) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].set_env_map_3d(tex) } } }
+    fn draw_skybox_3d(sky: fletch_3d.Skybox3D) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].draw_skybox_3d(sky) } } }
+    fn draw_mesh_instanced_3d(mesh: fletch_3d.Mesh3D, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].draw_mesh_instanced_3d(mesh, instances, texture) } } }
+    fn load_mesh_gpu(mesh: fletch_3d.Mesh3D) -> fletch_core.GpuMeshId { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].load_mesh_gpu(mesh) } } }
+    fn update_mesh_gpu(id: fletch_core.GpuMeshId, mesh: fletch_3d.Mesh3D) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].update_mesh_gpu(id, mesh) } } }
+    fn unload_mesh_gpu(id: fletch_core.GpuMeshId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].unload_mesh_gpu(id) } } }
+    fn is_mesh_gpu_valid(id: fletch_core.GpuMeshId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].is_mesh_gpu_valid(id) } } }
+    fn draw_mesh_gpu(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].draw_mesh_gpu(id, transform, texture, tint) } } }
+    fn draw_mesh_gpu_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].draw_mesh_gpu_instanced(id, instances, texture) } } }
+    fn set_mesh_gpu_skin(id: fletch_core.GpuMeshId, joints: [u8], weights: [f32]) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].set_mesh_gpu_skin(id, joints, weights) } } }
+    fn draw_mesh_gpu_skinned(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba, skin_mats: [math.Mat4]) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].draw_mesh_gpu_skinned(id, transform, texture, tint, skin_mats) } } }
+    fn draw_mesh_gpu_skinned_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId, skin_mats: [math.Mat4]) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].draw_mesh_gpu_skinned_instanced(id, instances, texture, skin_mats) } } }
+    fn begin_render_state_3d(rs: fletch_core.RenderState3D) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].begin_render_state_3d(rs) } } }
+    fn end_render_state_3d() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].end_render_state_3d() } } }
+    fn load_shader_3d_wgsl(id: str, source: str) -> fletch_core.Shader3DId fails { fletch_2d.ShaderError } { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].load_shader_3d_wgsl(id, source)? } } }
+    fn unload_shader_3d(id: fletch_core.Shader3DId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].unload_shader_3d(id) } } }
+    fn is_shader_3d_valid(id: fletch_core.Shader3DId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].shaders_3d.is_valid(id) } } }
+    fn set_shader_3d_f32(id: fletch_core.Shader3DId, name: str, value: f32) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].shaders_3d.set_f32(id, name, value) } } }
+    fn set_shader_3d_vec2(id: fletch_core.Shader3DId, name: str, v: math.Vec2) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].shaders_3d.set_vec2(id, name, v) } } }
+    fn set_shader_3d_vec3(id: fletch_core.Shader3DId, name: str, v: math.Vec3) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].shaders_3d.set_vec3(id, name, v) } } }
+    fn set_shader_3d_vec4(id: fletch_core.Shader3DId, name: str, v: math.Vec4) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].shaders_3d.set_vec4(id, name, v) } } }
+    fn set_shader_3d_vec4_at(id: fletch_core.Shader3DId, name: str, index: u32, v: math.Vec4) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].shaders_3d.set_vec4_at(id, name, index, v) } } }
+    fn set_shader_3d_color(id: fletch_core.Shader3DId, name: str, c: fletch_core.Rgba) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].shaders_3d.set_color(id, name, c) } } }
+    fn set_shader_3d_texture(id: fletch_core.Shader3DId, tex: fletch_core.TextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => { let ok = cv[0u64].shaders_3d.set_aux_texture(id, tex); if ok { cv[0u64].c3d_slots_dirty = true }; ok } } } }
+    fn set_shader_3d_texture_slot(id: fletch_core.Shader3DId, slot: u32, tex: fletch_core.TextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => { let ok = cv[0u64].shaders_3d.set_aux_texture_slot(id, slot, tex); if ok { cv[0u64].c3d_slots_dirty = true }; ok } } } }
+    fn set_shader_3d_scene_depth(id: fletch_core.Shader3DId, depth_tex: fletch_core.TextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => { let ok = cv[0u64].shaders_3d.set_scene_depth_texture(id, depth_tex); if ok { cv[0u64].c3d_slots_dirty = true }; ok } } } }
+    fn begin_shader_mode_3d(id: fletch_core.Shader3DId, time: f32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].begin_shader_mode_3d(id, time) } } }
+    fn end_shader_mode_3d() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].end_shader_mode_3d() } } }
+    fn push_triangle_3d(v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut cv => cv[0u64].push_triangle_3d(v0, v1, v2, texture) } }
+    fn push_quad_3d(v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, v3: fletch_3d.Vertex3D, texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut cv => cv[0u64].push_quad_3d(v0, v1, v2, v3, texture) } }
+    fn push_mesh_3d(mesh: fletch_3d.Mesh3D, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].push_mesh_3d(mesh, transform, texture, tint) } } }
+    fn flush_3d() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].flush_3d() } } }
+    fn load_texture_from_image(img: image.Image) -> fletch_core.TextureId { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].load_texture_from_image(img) } } }
+    fn load_texture_srgb(img: image.Image) -> fletch_core.TextureId { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].load_texture_srgb(img) } } }
+    fn supports_compressed_texture(format: fletch_core.CompressedTextureFormat) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].supports_compressed_texture(format) } } }
+    fn load_texture_compressed(width: u32, height: u32, format: fletch_core.CompressedTextureFormat, mip_bytes: [u8], mip_offsets: [u64], mip_sizes: [u64]) -> fletch_core.TextureId { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].load_texture_compressed(width, height, format, mip_bytes, mip_offsets, mip_sizes) } } }
+    fn update_texture(id: fletch_core.TextureId, img: image.Image) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].update_texture(id, img) } } }
+    fn update_texture_rec(id: fletch_core.TextureId, rec: fletch_core.Rect, pixels: [u8]) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].update_texture_rec(id, rec, pixels) } } }
+    fn set_texture_filter(id: fletch_core.TextureId, filter: fletch_core.TextureFilter) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].set_texture_filter(id, filter) } } }
+    fn set_texture_wrap(id: fletch_core.TextureId, wrap: fletch_core.TextureWrap) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].set_texture_wrap(id, wrap) } } }
+    fn set_texture_anisotropy(id: fletch_core.TextureId, max_anisotropy: u32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].set_texture_anisotropy(id, max_anisotropy) } } }
+    fn gen_texture_mipmaps(id: fletch_core.TextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].gen_texture_mipmaps(id) } } }
+    fn unload_texture(id: fletch_core.TextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].unload_texture(id) } } }
+    fn is_texture_valid(id: fletch_core.TextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].is_texture_valid(id) } } }
+    fn begin_blend_mode(mode: fletch_core.BlendMode) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].begin_blend_mode(mode) } } }
+    fn end_blend_mode() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].end_blend_mode() } } }
+    fn clear_stencil(val: u8) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].clear_stencil_impl(val) } } }
+    fn set_stencil_mode(mode: fletch_2d.StencilMode) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].set_stencil_mode_impl(mode) } } }
     fn stencil_mode() -> fletch_2d.StencilMode {
-        Shared.with_mutex(state) { ctx => ctx.stencil_mode_impl() }
+        Shared.with_mutex(state) { cv => cv[0u64].stencil_mode_impl() }
     }
-    fn begin_scissor_mode(x: i32, y: i32, w: i32, h: i32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.begin_scissor_mode(x, y, w, h) } } }
-    fn end_scissor_mode() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.end_scissor_mode() } } }
-    fn load_render_texture(rt_w: u32, rt_h: u32) -> fletch_core.RenderTextureId { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_render_texture(rt_w, rt_h) } } }
-    fn load_render_texture_msaa(rt_w: u32, rt_h: u32, samples: u32) -> fletch_core.RenderTextureId { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_render_texture_msaa(rt_w, rt_h, samples) } } }
-    fn load_render_texture_hdr(rt_w: u32, rt_h: u32, samples: u32) -> fletch_core.RenderTextureId { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_render_texture_hdr(rt_w, rt_h, samples) } } }
-    fn copy_render_texture_depth(src: fletch_core.RenderTextureId, dst: fletch_core.RenderTextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.copy_render_texture_depth(src, dst) } } }
-    fn copy_render_texture_color(src: fletch_core.RenderTextureId, dst: fletch_core.RenderTextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.copy_render_texture_color(src, dst) } } }
-    fn unload_render_texture(rt: fletch_core.RenderTextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.unload_render_texture(rt) } } }
-    fn is_render_texture_valid(rt: fletch_core.RenderTextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.is_render_texture_valid(rt) } } }
-    fn begin_texture_mode(rt: fletch_core.RenderTextureId) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.begin_texture_mode(rt) } } }
-    fn end_texture_mode() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.end_texture_mode() } } }
-    fn load_shader_wgsl(id: str, source: str) -> fletch_core.ShaderId fails { fletch_2d.ShaderError } { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_shader_wgsl(id, source)? } } }
-    fn unload_shader(id: fletch_core.ShaderId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.unload_shader(id) } } }
-    fn is_shader_valid(id: fletch_core.ShaderId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.shaders.is_valid(id) } } }
-    fn set_shader_f32(id: fletch_core.ShaderId, name: str, value: f32) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders.set_f32(id, name, value) } } }
-    fn set_shader_vec2(id: fletch_core.ShaderId, name: str, v: math.Vec2) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders.set_vec2(id, name, v) } } }
-    fn set_shader_vec3(id: fletch_core.ShaderId, name: str, v: math.Vec3) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders.set_vec3(id, name, v) } } }
-    fn set_shader_vec4(id: fletch_core.ShaderId, name: str, v: math.Vec4) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders.set_vec4(id, name, v) } } }
-    fn set_shader_color(id: fletch_core.ShaderId, name: str, c: fletch_core.Rgba) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders.set_color(id, name, c) } } }
-    fn draw_shader(id: fletch_core.ShaderId, time: f32, seed: f32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_shader_impl(id, .None, time, seed) } } }
-    fn draw_shader_quad(id: fletch_core.ShaderId, dst: fletch_core.RectF, time: f32, seed: f32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_shader_impl(id, .Some(dst), time, seed) } } }
-    fn draw_shader_texture(id: fletch_core.ShaderId, tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32, seed: f32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_shader_texture_impl(id, tex, dst, time, seed) } } }
-    fn draw_shader_texture_depth(id: fletch_core.ShaderId, tex: fletch_core.TextureId, depth_tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32, seed: f32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_shader_texture_depth_impl(id, tex, depth_tex, dst, time, seed) } } }
-    fn draw_shader_quads(id: fletch_core.ShaderId, tex: fletch_core.TextureId, quads: [fletch_2d.ShaderQuad2D], time: f32, seed: f32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_shader_quads_impl(id, tex, quads, time, seed) } } }
-    fn set_shader_aux_texture(slot: u32, tex: fletch_core.TextureId) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_shader_aux_texture_impl(slot, tex) } } }
-    fn clear_shader_aux_textures() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.clear_shader_aux_textures_impl() } } }
-    fn draw_postfx(pass: fletch_2d.PostFxPass, tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_postfx_impl(pass, tex, dst, time) } } }
-    fn draw_postfx_depth(pass: fletch_2d.PostFxPass, color_tex: fletch_core.TextureId, depth_tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_postfx_depth_impl(pass, color_tex, depth_tex, dst, time) } } }
-    fn snapshot_image() -> image.Image { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.snapshot_image() } } }
-    fn checksum() -> u64 { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.checksum() } } }
-    fn present_offscreen() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.end_drawing() } } }
-    fn is_active() -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.handle != 0u64 && !ctx.frame_failed } } }
-    fn last_frame_failed() -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.frame_failed } } }
-    fn last_frame_encoder_count() -> u32 { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.last_frame_encoder_count() } } }
+    fn begin_scissor_mode(x: i32, y: i32, w: i32, h: i32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].begin_scissor_mode(x, y, w, h) } } }
+    fn end_scissor_mode() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].end_scissor_mode() } } }
+    fn load_render_texture(rt_w: u32, rt_h: u32) -> fletch_core.RenderTextureId { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].load_render_texture(rt_w, rt_h) } } }
+    fn load_render_texture_msaa(rt_w: u32, rt_h: u32, samples: u32) -> fletch_core.RenderTextureId { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].load_render_texture_msaa(rt_w, rt_h, samples) } } }
+    fn load_render_texture_hdr(rt_w: u32, rt_h: u32, samples: u32) -> fletch_core.RenderTextureId { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].load_render_texture_hdr(rt_w, rt_h, samples) } } }
+    fn copy_render_texture_depth(src: fletch_core.RenderTextureId, dst: fletch_core.RenderTextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].copy_render_texture_depth(src, dst) } } }
+    fn copy_render_texture_color(src: fletch_core.RenderTextureId, dst: fletch_core.RenderTextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].copy_render_texture_color(src, dst) } } }
+    fn unload_render_texture(rt: fletch_core.RenderTextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].unload_render_texture(rt) } } }
+    fn is_render_texture_valid(rt: fletch_core.RenderTextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].is_render_texture_valid(rt) } } }
+    fn begin_texture_mode(rt: fletch_core.RenderTextureId) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].begin_texture_mode(rt) } } }
+    fn end_texture_mode() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].end_texture_mode() } } }
+    fn load_shader_wgsl(id: str, source: str) -> fletch_core.ShaderId fails { fletch_2d.ShaderError } { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].load_shader_wgsl(id, source)? } } }
+    fn unload_shader(id: fletch_core.ShaderId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].unload_shader(id) } } }
+    fn is_shader_valid(id: fletch_core.ShaderId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].shaders.is_valid(id) } } }
+    fn set_shader_f32(id: fletch_core.ShaderId, name: str, value: f32) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].shaders.set_f32(id, name, value) } } }
+    fn set_shader_vec2(id: fletch_core.ShaderId, name: str, v: math.Vec2) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].shaders.set_vec2(id, name, v) } } }
+    fn set_shader_vec3(id: fletch_core.ShaderId, name: str, v: math.Vec3) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].shaders.set_vec3(id, name, v) } } }
+    fn set_shader_vec4(id: fletch_core.ShaderId, name: str, v: math.Vec4) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].shaders.set_vec4(id, name, v) } } }
+    fn set_shader_color(id: fletch_core.ShaderId, name: str, c: fletch_core.Rgba) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].shaders.set_color(id, name, c) } } }
+    fn draw_shader(id: fletch_core.ShaderId, time: f32, seed: f32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].draw_shader_impl(id, .None, time, seed) } } }
+    fn draw_shader_quad(id: fletch_core.ShaderId, dst: fletch_core.RectF, time: f32, seed: f32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].draw_shader_impl(id, .Some(dst), time, seed) } } }
+    fn draw_shader_texture(id: fletch_core.ShaderId, tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32, seed: f32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].draw_shader_texture_impl(id, tex, dst, time, seed) } } }
+    fn draw_shader_texture_depth(id: fletch_core.ShaderId, tex: fletch_core.TextureId, depth_tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32, seed: f32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].draw_shader_texture_depth_impl(id, tex, depth_tex, dst, time, seed) } } }
+    fn draw_shader_quads(id: fletch_core.ShaderId, tex: fletch_core.TextureId, quads: [fletch_2d.ShaderQuad2D], time: f32, seed: f32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].draw_shader_quads_impl(id, tex, quads, time, seed) } } }
+    fn set_shader_aux_texture(slot: u32, tex: fletch_core.TextureId) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].set_shader_aux_texture_impl(slot, tex) } } }
+    fn clear_shader_aux_textures() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].clear_shader_aux_textures_impl() } } }
+    fn draw_postfx(pass: fletch_2d.PostFxPass, tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].draw_postfx_impl(pass, tex, dst, time) } } }
+    fn draw_postfx_depth(pass: fletch_2d.PostFxPass, color_tex: fletch_core.TextureId, depth_tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].draw_postfx_depth_impl(pass, color_tex, depth_tex, dst, time) } } }
+    fn snapshot_image() -> image.Image { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].snapshot_image() } } }
+    fn checksum() -> u64 { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].checksum() } } }
+    fn present_offscreen() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].end_drawing() } } }
+    fn is_active() -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].handle != 0u64 && !cv[0u64].frame_failed } } }
+    fn last_frame_failed() -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].frame_failed } } }
+    fn last_frame_encoder_count() -> u32 { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].last_frame_encoder_count() } } }
 }
 
 /// Reads back the active rendered frame into a CPU `image.Image`.
@@ -226,276 +238,279 @@ pub fn fletch_mac.Offscreen.last_frame_encoder_count() -> u32 needs { fletch_mac
 
 /// Native macOS AppKit window + `CAMetalLayer` provider implementing `Draw`, `Draw3D`, `Input`, `Time`, and `fletch.WindowControl`.
 pub layer fletch_mac.Window(title: str, width: u32, height: u32): fletch_2d.Draw, fletch_3d.Draw3D, fletch_core.Input, fletch_core.Time, fletch_core.WindowControl needs { MacSys } {
-    let state: Shared<Mutex<fletch_metal_core.MetalContext>> = new_window_state(title, width, height)
+    let state: Shared<Mutex<Vec<fletch_metal_core.MetalContext>>> = new_window_state(title, width, height)
     defer release_mac_state(move state)
     fn width() -> u32 {
         provide { MacMetalSys() } {
-            Shared.with_mutex(state) { ctx =>
-                ctx.active_width()
+            Shared.with_mutex(state) { cv =>
+                cv[0u64].active_width()
             }
         }
     }
     fn height() -> u32 {
         provide { MacMetalSys() } {
-            Shared.with_mutex(state) { ctx =>
-                ctx.active_height()
+            Shared.with_mutex(state) { cv =>
+                cv[0u64].active_height()
             }
         }
     }
-    fn clear(c: fletch_core.Rgba) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.clear(c) } } }
+    fn clear(c: fletch_core.Rgba) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].clear(c) } } }
     fn begin_mode_2d(camera: fletch_core.Camera2D) {
         provide { MacMetalSys() } {
-            Shared.with_mutex(state) { mut ctx =>
-                ctx.begin_mode_2d_impl(camera)
+            Shared.with_mutex(state) { mut cv =>
+                cv[0u64].begin_mode_2d_impl(camera)
             }
         }
     }
     fn end_mode_2d() {
         provide { MacMetalSys() } {
-            Shared.with_mutex(state) { mut ctx =>
-                ctx.end_mode_2d_impl()
+            Shared.with_mutex(state) { mut cv =>
+                cv[0u64].end_mode_2d_impl()
             }
         }
     }
     fn push_triangle(v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, texture: fletch_core.TextureId) {
-        Shared.with_mutex(state) { mut ctx =>
-            if ctx.handle != 0u64 && !ctx.frame_failed {
-                ctx.has_staged_2d = true
-                if MacSys.push_triangle_2d(ctx.handle, v0, v1, v2, texture.id, texture.gen) == 0 {
-                    ctx.frame_failed = true
+        Shared.with_mutex(state) { mut cv =>
+            let h = cv[0u64].handle
+            if h != 0u64 && !cv[0u64].frame_failed {
+                cv[0u64].has_staged_2d = true
+                if MacSys.push_triangle_2d(h, v0, v1, v2, texture.id, texture.gen) == 0 {
+                    cv[0u64].frame_failed = true
                 }
             }
         }
     }
     fn push_quad(v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, v3: fletch_2d.Vertex2D, texture: fletch_core.TextureId) {
-        Shared.with_mutex(state) { mut ctx =>
-            if ctx.handle != 0u64 && !ctx.frame_failed {
-                ctx.has_staged_2d = true
-                if MacSys.push_quad_2d(ctx.handle, v0, v1, v2, v3, texture.id, texture.gen) == 0 {
-                    ctx.frame_failed = true
+        Shared.with_mutex(state) { mut cv =>
+            let h = cv[0u64].handle
+            if h != 0u64 && !cv[0u64].frame_failed {
+                cv[0u64].has_staged_2d = true
+                if MacSys.push_quad_2d(h, v0, v1, v2, v3, texture.id, texture.gen) == 0 {
+                    cv[0u64].frame_failed = true
                 }
             }
         }
     }
     fn push_mesh(vertices: [fletch_2d.Vertex2D], indices: [u32], texture: fletch_core.TextureId) {
-        Shared.with_mutex(state) { mut ctx =>
-            if ctx.handle != 0u64 && !ctx.frame_failed {
-                ctx.has_staged_2d = true
-                if MacSys.push_mesh_2d(ctx.handle, vertices, indices, texture.id, texture.gen) == 0 {
-                    ctx.frame_failed = true
+        Shared.with_mutex(state) { mut cv =>
+            let h = cv[0u64].handle
+            if h != 0u64 && !cv[0u64].frame_failed {
+                cv[0u64].has_staged_2d = true
+                if MacSys.push_mesh_2d(h, vertices, indices, texture.id, texture.gen) == 0 {
+                    cv[0u64].frame_failed = true
                 }
             }
         }
     }
-    fn flush() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.flush() } } }
-    fn begin_mode_3d(camera: fletch_3d.Camera3D) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.begin_mode_3d(camera) } } }
-    fn end_mode_3d() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.end_mode_3d() } } }
-    fn set_light_3d(light: fletch_3d.DirLight) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_light_3d(light) } } }
-    fn set_light_rig_3d(rig: fletch_3d.LightRig) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_light_rig_3d(rig) } } }
-    fn set_material_3d(mat: fletch_3d.Material3D) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_material_3d(mat) } } }
-    fn set_material_maps_3d(maps: fletch_3d.PbrMaterialMaps) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_material_maps_3d(maps) } } }
-    fn set_material_ext_3d(ext: fletch_3d.Material3DExt) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_material_ext_3d(ext) } } }
-    fn get_material_state_3d() -> (fletch_3d.Material3D, fletch_3d.PbrMaterialMaps, fletch_3d.Material3DExt) { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.get_material_state_3d() } } }
-    fn set_fog_3d(fog: fletch_3d.Fog3D) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_fog_3d(fog) } } }
-    fn set_extra_lights_3d(extra: fletch_3d.ExtraLights3D) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_extra_lights_3d(extra) } } }
-    fn begin_shadow_pass_3d(config: fletch_3d.ShadowConfig) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.begin_shadow_pass_3d(config) } } }
-    fn begin_shadow_cascade_3d(cascade: u32, config: fletch_3d.CsmShadowConfig) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.begin_shadow_cascade_3d(cascade, config) } } }
-    fn end_shadow_pass_3d() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.end_shadow_pass_3d() } } }
-    fn clear_shadow_map_3d() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.clear_shadow_map_3d() } } }
-    fn set_ibl_3d(sky: fletch_3d.Skybox3D) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_ibl_3d(sky) } } }
-    fn set_env_map_3d(tex: fletch_core.TextureId) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_env_map_3d(tex) } } }
-    fn draw_skybox_3d(sky: fletch_3d.Skybox3D) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_skybox_3d(sky) } } }
-    fn draw_mesh_instanced_3d(mesh: fletch_3d.Mesh3D, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_instanced_3d(mesh, instances, texture) } } }
-    fn load_mesh_gpu(mesh: fletch_3d.Mesh3D) -> fletch_core.GpuMeshId { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_mesh_gpu(mesh) } } }
-    fn update_mesh_gpu(id: fletch_core.GpuMeshId, mesh: fletch_3d.Mesh3D) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.update_mesh_gpu(id, mesh) } } }
-    fn unload_mesh_gpu(id: fletch_core.GpuMeshId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.unload_mesh_gpu(id) } } }
-    fn is_mesh_gpu_valid(id: fletch_core.GpuMeshId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.is_mesh_gpu_valid(id) } } }
-    fn draw_mesh_gpu(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu(id, transform, texture, tint) } } }
-    fn draw_mesh_gpu_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_instanced(id, instances, texture) } } }
-    fn set_mesh_gpu_skin(id: fletch_core.GpuMeshId, joints: [u8], weights: [f32]) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_mesh_gpu_skin(id, joints, weights) } } }
-    fn draw_mesh_gpu_skinned(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba, skin_mats: [math.Mat4]) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_skinned(id, transform, texture, tint, skin_mats) } } }
-    fn draw_mesh_gpu_skinned_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId, skin_mats: [math.Mat4]) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_skinned_instanced(id, instances, texture, skin_mats) } } }
-    fn begin_render_state_3d(rs: fletch_core.RenderState3D) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.begin_render_state_3d(rs) } } }
-    fn end_render_state_3d() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.end_render_state_3d() } } }
-    fn load_shader_3d_wgsl(id: str, source: str) -> fletch_core.Shader3DId fails { fletch_2d.ShaderError } { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_shader_3d_wgsl(id, source)? } } }
-    fn unload_shader_3d(id: fletch_core.Shader3DId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.unload_shader_3d(id) } } }
-    fn is_shader_3d_valid(id: fletch_core.Shader3DId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.shaders_3d.is_valid(id) } } }
-    fn set_shader_3d_f32(id: fletch_core.Shader3DId, name: str, value: f32) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_f32(id, name, value) } } }
-    fn set_shader_3d_vec2(id: fletch_core.Shader3DId, name: str, v: math.Vec2) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec2(id, name, v) } } }
-    fn set_shader_3d_vec3(id: fletch_core.Shader3DId, name: str, v: math.Vec3) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec3(id, name, v) } } }
-    fn set_shader_3d_vec4(id: fletch_core.Shader3DId, name: str, v: math.Vec4) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec4(id, name, v) } } }
-    fn set_shader_3d_vec4_at(id: fletch_core.Shader3DId, name: str, index: u32, v: math.Vec4) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec4_at(id, name, index, v) } } }
-    fn set_shader_3d_color(id: fletch_core.Shader3DId, name: str, c: fletch_core.Rgba) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_color(id, name, c) } } }
-    fn set_shader_3d_texture(id: fletch_core.Shader3DId, tex: fletch_core.TextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => { let ok = ctx.shaders_3d.set_aux_texture(id, tex); if ok { ctx.c3d_slots_dirty = true }; ok } } } }
-    fn set_shader_3d_texture_slot(id: fletch_core.Shader3DId, slot: u32, tex: fletch_core.TextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => { let ok = ctx.shaders_3d.set_aux_texture_slot(id, slot, tex); if ok { ctx.c3d_slots_dirty = true }; ok } } } }
-    fn set_shader_3d_scene_depth(id: fletch_core.Shader3DId, depth_tex: fletch_core.TextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => { let ok = ctx.shaders_3d.set_scene_depth_texture(id, depth_tex); if ok { ctx.c3d_slots_dirty = true }; ok } } } }
-    fn begin_shader_mode_3d(id: fletch_core.Shader3DId, time: f32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.begin_shader_mode_3d(id, time) } } }
-    fn end_shader_mode_3d() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.end_shader_mode_3d() } } }
-    fn push_triangle_3d(v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut ctx => ctx.push_triangle_3d(v0, v1, v2, texture) } }
-    fn push_quad_3d(v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, v3: fletch_3d.Vertex3D, texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut ctx => ctx.push_quad_3d(v0, v1, v2, v3, texture) } }
-    fn push_mesh_3d(mesh: fletch_3d.Mesh3D, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.push_mesh_3d(mesh, transform, texture, tint) } } }
-    fn flush_3d() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.flush_3d() } } }
-    fn load_texture_from_image(img: image.Image) -> fletch_core.TextureId { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_texture_from_image(img) } } }
-    fn load_texture_srgb(img: image.Image) -> fletch_core.TextureId { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_texture_srgb(img) } } }
-    fn supports_compressed_texture(format: fletch_core.CompressedTextureFormat) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.supports_compressed_texture(format) } } }
-    fn load_texture_compressed(width: u32, height: u32, format: fletch_core.CompressedTextureFormat, mip_bytes: [u8], mip_offsets: [u64], mip_sizes: [u64]) -> fletch_core.TextureId { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_texture_compressed(width, height, format, mip_bytes, mip_offsets, mip_sizes) } } }
-    fn update_texture(id: fletch_core.TextureId, img: image.Image) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.update_texture(id, img) } } }
-    fn update_texture_rec(id: fletch_core.TextureId, rec: fletch_core.Rect, pixels: [u8]) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.update_texture_rec(id, rec, pixels) } } }
-    fn set_texture_filter(id: fletch_core.TextureId, filter: fletch_core.TextureFilter) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_texture_filter(id, filter) } } }
-    fn set_texture_wrap(id: fletch_core.TextureId, wrap: fletch_core.TextureWrap) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_texture_wrap(id, wrap) } } }
-    fn set_texture_anisotropy(id: fletch_core.TextureId, max_anisotropy: u32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_texture_anisotropy(id, max_anisotropy) } } }
-    fn gen_texture_mipmaps(id: fletch_core.TextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.gen_texture_mipmaps(id) } } }
-    fn unload_texture(id: fletch_core.TextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.unload_texture(id) } } }
-    fn is_texture_valid(id: fletch_core.TextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.is_texture_valid(id) } } }
-    fn begin_blend_mode(mode: fletch_core.BlendMode) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.begin_blend_mode(mode) } } }
-    fn end_blend_mode() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.end_blend_mode() } } }
-    fn clear_stencil(val: u8) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.clear_stencil_impl(val) } } }
-    fn set_stencil_mode(mode: fletch_2d.StencilMode) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_stencil_mode_impl(mode) } } }
+    fn flush() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].flush() } } }
+    fn begin_mode_3d(camera: fletch_3d.Camera3D) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].begin_mode_3d(camera) } } }
+    fn end_mode_3d() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].end_mode_3d() } } }
+    fn set_light_3d(light: fletch_3d.DirLight) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].set_light_3d(light) } } }
+    fn set_light_rig_3d(rig: fletch_3d.LightRig) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].set_light_rig_3d(rig) } } }
+    fn set_material_3d(mat: fletch_3d.Material3D) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].set_material_3d(mat) } } }
+    fn set_material_maps_3d(maps: fletch_3d.PbrMaterialMaps) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].set_material_maps_3d(maps) } } }
+    fn set_material_ext_3d(ext: fletch_3d.Material3DExt) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].set_material_ext_3d(ext) } } }
+    fn get_material_state_3d() -> (fletch_3d.Material3D, fletch_3d.PbrMaterialMaps, fletch_3d.Material3DExt) { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].get_material_state_3d() } } }
+    fn set_fog_3d(fog: fletch_3d.Fog3D) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].set_fog_3d(fog) } } }
+    fn set_extra_lights_3d(extra: fletch_3d.ExtraLights3D) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].set_extra_lights_3d(extra) } } }
+    fn begin_shadow_pass_3d(config: fletch_3d.ShadowConfig) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].begin_shadow_pass_3d(config) } } }
+    fn begin_shadow_cascade_3d(cascade: u32, config: fletch_3d.CsmShadowConfig) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].begin_shadow_cascade_3d(cascade, config) } } }
+    fn end_shadow_pass_3d() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].end_shadow_pass_3d() } } }
+    fn clear_shadow_map_3d() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].clear_shadow_map_3d() } } }
+    fn set_ibl_3d(sky: fletch_3d.Skybox3D) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].set_ibl_3d(sky) } } }
+    fn set_env_map_3d(tex: fletch_core.TextureId) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].set_env_map_3d(tex) } } }
+    fn draw_skybox_3d(sky: fletch_3d.Skybox3D) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].draw_skybox_3d(sky) } } }
+    fn draw_mesh_instanced_3d(mesh: fletch_3d.Mesh3D, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].draw_mesh_instanced_3d(mesh, instances, texture) } } }
+    fn load_mesh_gpu(mesh: fletch_3d.Mesh3D) -> fletch_core.GpuMeshId { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].load_mesh_gpu(mesh) } } }
+    fn update_mesh_gpu(id: fletch_core.GpuMeshId, mesh: fletch_3d.Mesh3D) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].update_mesh_gpu(id, mesh) } } }
+    fn unload_mesh_gpu(id: fletch_core.GpuMeshId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].unload_mesh_gpu(id) } } }
+    fn is_mesh_gpu_valid(id: fletch_core.GpuMeshId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].is_mesh_gpu_valid(id) } } }
+    fn draw_mesh_gpu(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].draw_mesh_gpu(id, transform, texture, tint) } } }
+    fn draw_mesh_gpu_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].draw_mesh_gpu_instanced(id, instances, texture) } } }
+    fn set_mesh_gpu_skin(id: fletch_core.GpuMeshId, joints: [u8], weights: [f32]) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].set_mesh_gpu_skin(id, joints, weights) } } }
+    fn draw_mesh_gpu_skinned(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba, skin_mats: [math.Mat4]) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].draw_mesh_gpu_skinned(id, transform, texture, tint, skin_mats) } } }
+    fn draw_mesh_gpu_skinned_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId, skin_mats: [math.Mat4]) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].draw_mesh_gpu_skinned_instanced(id, instances, texture, skin_mats) } } }
+    fn begin_render_state_3d(rs: fletch_core.RenderState3D) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].begin_render_state_3d(rs) } } }
+    fn end_render_state_3d() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].end_render_state_3d() } } }
+    fn load_shader_3d_wgsl(id: str, source: str) -> fletch_core.Shader3DId fails { fletch_2d.ShaderError } { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].load_shader_3d_wgsl(id, source)? } } }
+    fn unload_shader_3d(id: fletch_core.Shader3DId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].unload_shader_3d(id) } } }
+    fn is_shader_3d_valid(id: fletch_core.Shader3DId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].shaders_3d.is_valid(id) } } }
+    fn set_shader_3d_f32(id: fletch_core.Shader3DId, name: str, value: f32) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].shaders_3d.set_f32(id, name, value) } } }
+    fn set_shader_3d_vec2(id: fletch_core.Shader3DId, name: str, v: math.Vec2) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].shaders_3d.set_vec2(id, name, v) } } }
+    fn set_shader_3d_vec3(id: fletch_core.Shader3DId, name: str, v: math.Vec3) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].shaders_3d.set_vec3(id, name, v) } } }
+    fn set_shader_3d_vec4(id: fletch_core.Shader3DId, name: str, v: math.Vec4) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].shaders_3d.set_vec4(id, name, v) } } }
+    fn set_shader_3d_vec4_at(id: fletch_core.Shader3DId, name: str, index: u32, v: math.Vec4) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].shaders_3d.set_vec4_at(id, name, index, v) } } }
+    fn set_shader_3d_color(id: fletch_core.Shader3DId, name: str, c: fletch_core.Rgba) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].shaders_3d.set_color(id, name, c) } } }
+    fn set_shader_3d_texture(id: fletch_core.Shader3DId, tex: fletch_core.TextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => { let ok = cv[0u64].shaders_3d.set_aux_texture(id, tex); if ok { cv[0u64].c3d_slots_dirty = true }; ok } } } }
+    fn set_shader_3d_texture_slot(id: fletch_core.Shader3DId, slot: u32, tex: fletch_core.TextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => { let ok = cv[0u64].shaders_3d.set_aux_texture_slot(id, slot, tex); if ok { cv[0u64].c3d_slots_dirty = true }; ok } } } }
+    fn set_shader_3d_scene_depth(id: fletch_core.Shader3DId, depth_tex: fletch_core.TextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => { let ok = cv[0u64].shaders_3d.set_scene_depth_texture(id, depth_tex); if ok { cv[0u64].c3d_slots_dirty = true }; ok } } } }
+    fn begin_shader_mode_3d(id: fletch_core.Shader3DId, time: f32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].begin_shader_mode_3d(id, time) } } }
+    fn end_shader_mode_3d() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].end_shader_mode_3d() } } }
+    fn push_triangle_3d(v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut cv => cv[0u64].push_triangle_3d(v0, v1, v2, texture) } }
+    fn push_quad_3d(v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, v3: fletch_3d.Vertex3D, texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut cv => cv[0u64].push_quad_3d(v0, v1, v2, v3, texture) } }
+    fn push_mesh_3d(mesh: fletch_3d.Mesh3D, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].push_mesh_3d(mesh, transform, texture, tint) } } }
+    fn flush_3d() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].flush_3d() } } }
+    fn load_texture_from_image(img: image.Image) -> fletch_core.TextureId { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].load_texture_from_image(img) } } }
+    fn load_texture_srgb(img: image.Image) -> fletch_core.TextureId { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].load_texture_srgb(img) } } }
+    fn supports_compressed_texture(format: fletch_core.CompressedTextureFormat) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].supports_compressed_texture(format) } } }
+    fn load_texture_compressed(width: u32, height: u32, format: fletch_core.CompressedTextureFormat, mip_bytes: [u8], mip_offsets: [u64], mip_sizes: [u64]) -> fletch_core.TextureId { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].load_texture_compressed(width, height, format, mip_bytes, mip_offsets, mip_sizes) } } }
+    fn update_texture(id: fletch_core.TextureId, img: image.Image) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].update_texture(id, img) } } }
+    fn update_texture_rec(id: fletch_core.TextureId, rec: fletch_core.Rect, pixels: [u8]) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].update_texture_rec(id, rec, pixels) } } }
+    fn set_texture_filter(id: fletch_core.TextureId, filter: fletch_core.TextureFilter) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].set_texture_filter(id, filter) } } }
+    fn set_texture_wrap(id: fletch_core.TextureId, wrap: fletch_core.TextureWrap) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].set_texture_wrap(id, wrap) } } }
+    fn set_texture_anisotropy(id: fletch_core.TextureId, max_anisotropy: u32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].set_texture_anisotropy(id, max_anisotropy) } } }
+    fn gen_texture_mipmaps(id: fletch_core.TextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].gen_texture_mipmaps(id) } } }
+    fn unload_texture(id: fletch_core.TextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].unload_texture(id) } } }
+    fn is_texture_valid(id: fletch_core.TextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].is_texture_valid(id) } } }
+    fn begin_blend_mode(mode: fletch_core.BlendMode) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].begin_blend_mode(mode) } } }
+    fn end_blend_mode() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].end_blend_mode() } } }
+    fn clear_stencil(val: u8) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].clear_stencil_impl(val) } } }
+    fn set_stencil_mode(mode: fletch_2d.StencilMode) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].set_stencil_mode_impl(mode) } } }
     fn stencil_mode() -> fletch_2d.StencilMode {
-        Shared.with_mutex(state) { ctx => ctx.stencil_mode_impl() }
+        Shared.with_mutex(state) { cv => cv[0u64].stencil_mode_impl() }
     }
-    fn begin_scissor_mode(x: i32, y: i32, w: i32, h: i32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.begin_scissor_mode(x, y, w, h) } } }
-    fn end_scissor_mode() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.end_scissor_mode() } } }
-    fn load_render_texture(rt_w: u32, rt_h: u32) -> fletch_core.RenderTextureId { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_render_texture(rt_w, rt_h) } } }
-    fn load_render_texture_msaa(rt_w: u32, rt_h: u32, samples: u32) -> fletch_core.RenderTextureId { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_render_texture_msaa(rt_w, rt_h, samples) } } }
-    fn load_render_texture_hdr(rt_w: u32, rt_h: u32, samples: u32) -> fletch_core.RenderTextureId { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_render_texture_hdr(rt_w, rt_h, samples) } } }
-    fn copy_render_texture_depth(src: fletch_core.RenderTextureId, dst: fletch_core.RenderTextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.copy_render_texture_depth(src, dst) } } }
-    fn copy_render_texture_color(src: fletch_core.RenderTextureId, dst: fletch_core.RenderTextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.copy_render_texture_color(src, dst) } } }
-    fn unload_render_texture(rt: fletch_core.RenderTextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.unload_render_texture(rt) } } }
-    fn is_render_texture_valid(rt: fletch_core.RenderTextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.is_render_texture_valid(rt) } } }
-    fn begin_texture_mode(rt: fletch_core.RenderTextureId) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.begin_texture_mode(rt) } } }
-    fn end_texture_mode() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.end_texture_mode() } } }
-    fn load_shader_wgsl(id: str, source: str) -> fletch_core.ShaderId fails { fletch_2d.ShaderError } { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.load_shader_wgsl(id, source)? } } }
-    fn unload_shader(id: fletch_core.ShaderId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.unload_shader(id) } } }
-    fn is_shader_valid(id: fletch_core.ShaderId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.shaders.is_valid(id) } } }
-    fn set_shader_f32(id: fletch_core.ShaderId, name: str, value: f32) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders.set_f32(id, name, value) } } }
-    fn set_shader_vec2(id: fletch_core.ShaderId, name: str, v: math.Vec2) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders.set_vec2(id, name, v) } } }
-    fn set_shader_vec3(id: fletch_core.ShaderId, name: str, v: math.Vec3) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders.set_vec3(id, name, v) } } }
-    fn set_shader_vec4(id: fletch_core.ShaderId, name: str, v: math.Vec4) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders.set_vec4(id, name, v) } } }
-    fn set_shader_color(id: fletch_core.ShaderId, name: str, c: fletch_core.Rgba) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.shaders.set_color(id, name, c) } } }
-    fn draw_shader(id: fletch_core.ShaderId, time: f32, seed: f32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_shader_impl(id, .None, time, seed) } } }
-    fn draw_shader_quad(id: fletch_core.ShaderId, dst: fletch_core.RectF, time: f32, seed: f32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_shader_impl(id, .Some(dst), time, seed) } } }
-    fn draw_shader_texture(id: fletch_core.ShaderId, tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32, seed: f32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_shader_texture_impl(id, tex, dst, time, seed) } } }
-    fn draw_shader_texture_depth(id: fletch_core.ShaderId, tex: fletch_core.TextureId, depth_tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32, seed: f32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_shader_texture_depth_impl(id, tex, depth_tex, dst, time, seed) } } }
-    fn draw_shader_quads(id: fletch_core.ShaderId, tex: fletch_core.TextureId, quads: [fletch_2d.ShaderQuad2D], time: f32, seed: f32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_shader_quads_impl(id, tex, quads, time, seed) } } }
-    fn set_shader_aux_texture(slot: u32, tex: fletch_core.TextureId) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.set_shader_aux_texture_impl(slot, tex) } } }
-    fn clear_shader_aux_textures() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.clear_shader_aux_textures_impl() } } }
-    fn draw_postfx(pass: fletch_2d.PostFxPass, tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_postfx_impl(pass, tex, dst, time) } } }
-    fn draw_postfx_depth(pass: fletch_2d.PostFxPass, color_tex: fletch_core.TextureId, depth_tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.draw_postfx_depth_impl(pass, color_tex, depth_tex, dst, time) } } }
-    fn is_key_down(k: fletch_core.Key) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.input.is_key_down(k) } } }
-    fn is_key_pressed(k: fletch_core.Key) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.input.is_key_pressed(k) } } }
-    fn is_key_pressed_repeat(k: fletch_core.Key) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.input.is_key_pressed_repeat(k) } } }
-    fn is_key_released(k: fletch_core.Key) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.input.is_key_released(k) } } }
-    fn is_key_up(k: fletch_core.Key) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.input.is_key_up(k) } } }
-    fn get_char_pressed() -> u32 { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.input.pop_char() } } }
-    fn is_cursor_hidden() -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.input.is_cursor_hidden() } } }
-    fn is_mouse_button_down(b: fletch_core.MouseButton) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.input.is_mouse_button_down(b) } } }
-    fn is_mouse_button_pressed(b: fletch_core.MouseButton) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.input.is_mouse_button_pressed(b) } } }
-    fn is_mouse_button_released(b: fletch_core.MouseButton) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.input.is_mouse_button_released(b) } } }
-    fn is_mouse_button_up(b: fletch_core.MouseButton) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.input.is_mouse_button_up(b) } } }
-    fn mouse_position() -> math.Vec2 { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.input.mouse_position() } } }
-    fn mouse_delta() -> math.Vec2 { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.input.mouse_delta() } } }
-    fn mouse_wheel_move() -> math.Vec2 { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.input.mouse_wheel_move() } } }
-    fn window_should_close() -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.input.window_should_close() } } }
+    fn begin_scissor_mode(x: i32, y: i32, w: i32, h: i32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].begin_scissor_mode(x, y, w, h) } } }
+    fn end_scissor_mode() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].end_scissor_mode() } } }
+    fn load_render_texture(rt_w: u32, rt_h: u32) -> fletch_core.RenderTextureId { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].load_render_texture(rt_w, rt_h) } } }
+    fn load_render_texture_msaa(rt_w: u32, rt_h: u32, samples: u32) -> fletch_core.RenderTextureId { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].load_render_texture_msaa(rt_w, rt_h, samples) } } }
+    fn load_render_texture_hdr(rt_w: u32, rt_h: u32, samples: u32) -> fletch_core.RenderTextureId { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].load_render_texture_hdr(rt_w, rt_h, samples) } } }
+    fn copy_render_texture_depth(src: fletch_core.RenderTextureId, dst: fletch_core.RenderTextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].copy_render_texture_depth(src, dst) } } }
+    fn copy_render_texture_color(src: fletch_core.RenderTextureId, dst: fletch_core.RenderTextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].copy_render_texture_color(src, dst) } } }
+    fn unload_render_texture(rt: fletch_core.RenderTextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].unload_render_texture(rt) } } }
+    fn is_render_texture_valid(rt: fletch_core.RenderTextureId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].is_render_texture_valid(rt) } } }
+    fn begin_texture_mode(rt: fletch_core.RenderTextureId) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].begin_texture_mode(rt) } } }
+    fn end_texture_mode() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].end_texture_mode() } } }
+    fn load_shader_wgsl(id: str, source: str) -> fletch_core.ShaderId fails { fletch_2d.ShaderError } { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].load_shader_wgsl(id, source)? } } }
+    fn unload_shader(id: fletch_core.ShaderId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].unload_shader(id) } } }
+    fn is_shader_valid(id: fletch_core.ShaderId) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].shaders.is_valid(id) } } }
+    fn set_shader_f32(id: fletch_core.ShaderId, name: str, value: f32) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].shaders.set_f32(id, name, value) } } }
+    fn set_shader_vec2(id: fletch_core.ShaderId, name: str, v: math.Vec2) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].shaders.set_vec2(id, name, v) } } }
+    fn set_shader_vec3(id: fletch_core.ShaderId, name: str, v: math.Vec3) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].shaders.set_vec3(id, name, v) } } }
+    fn set_shader_vec4(id: fletch_core.ShaderId, name: str, v: math.Vec4) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].shaders.set_vec4(id, name, v) } } }
+    fn set_shader_color(id: fletch_core.ShaderId, name: str, c: fletch_core.Rgba) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].shaders.set_color(id, name, c) } } }
+    fn draw_shader(id: fletch_core.ShaderId, time: f32, seed: f32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].draw_shader_impl(id, .None, time, seed) } } }
+    fn draw_shader_quad(id: fletch_core.ShaderId, dst: fletch_core.RectF, time: f32, seed: f32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].draw_shader_impl(id, .Some(dst), time, seed) } } }
+    fn draw_shader_texture(id: fletch_core.ShaderId, tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32, seed: f32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].draw_shader_texture_impl(id, tex, dst, time, seed) } } }
+    fn draw_shader_texture_depth(id: fletch_core.ShaderId, tex: fletch_core.TextureId, depth_tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32, seed: f32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].draw_shader_texture_depth_impl(id, tex, depth_tex, dst, time, seed) } } }
+    fn draw_shader_quads(id: fletch_core.ShaderId, tex: fletch_core.TextureId, quads: [fletch_2d.ShaderQuad2D], time: f32, seed: f32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].draw_shader_quads_impl(id, tex, quads, time, seed) } } }
+    fn set_shader_aux_texture(slot: u32, tex: fletch_core.TextureId) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].set_shader_aux_texture_impl(slot, tex) } } }
+    fn clear_shader_aux_textures() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].clear_shader_aux_textures_impl() } } }
+    fn draw_postfx(pass: fletch_2d.PostFxPass, tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].draw_postfx_impl(pass, tex, dst, time) } } }
+    fn draw_postfx_depth(pass: fletch_2d.PostFxPass, color_tex: fletch_core.TextureId, depth_tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].draw_postfx_depth_impl(pass, color_tex, depth_tex, dst, time) } } }
+    fn is_key_down(k: fletch_core.Key) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].input.is_key_down(k) } } }
+    fn is_key_pressed(k: fletch_core.Key) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].input.is_key_pressed(k) } } }
+    fn is_key_pressed_repeat(k: fletch_core.Key) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].input.is_key_pressed_repeat(k) } } }
+    fn is_key_released(k: fletch_core.Key) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].input.is_key_released(k) } } }
+    fn is_key_up(k: fletch_core.Key) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].input.is_key_up(k) } } }
+    fn get_char_pressed() -> u32 { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].input.pop_char() } } }
+    fn is_cursor_hidden() -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].input.is_cursor_hidden() } } }
+    fn is_mouse_button_down(b: fletch_core.MouseButton) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].input.is_mouse_button_down(b) } } }
+    fn is_mouse_button_pressed(b: fletch_core.MouseButton) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].input.is_mouse_button_pressed(b) } } }
+    fn is_mouse_button_released(b: fletch_core.MouseButton) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].input.is_mouse_button_released(b) } } }
+    fn is_mouse_button_up(b: fletch_core.MouseButton) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].input.is_mouse_button_up(b) } } }
+    fn mouse_position() -> math.Vec2 { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].input.mouse_position() } } }
+    fn mouse_delta() -> math.Vec2 { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].input.mouse_delta() } } }
+    fn mouse_wheel_move() -> math.Vec2 { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].input.mouse_wheel_move() } } }
+    fn window_should_close() -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].input.window_should_close() } } }
     fn set_mouse_cursor(cursor: fletch_core.MouseCursor) {
         provide { MacMetalSys() } {
-            Shared.with_mutex(state) { mut ctx =>
-                ctx.input.set_mouse_cursor(cursor)
-                if ctx.handle != 0u64 { MacSys.set_mouse_cursor(ctx.handle, cursor.to_u32()) }
+            Shared.with_mutex(state) { mut cv =>
+                cv[0u64].input.set_mouse_cursor(cursor)
+                if cv[0u64].handle != 0u64 { MacSys.set_mouse_cursor(cv[0u64].handle, cursor.to_u32()) }
             }
         }
     }
-    fn get_mouse_cursor() -> fletch_core.MouseCursor { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.input.get_mouse_cursor() } } }
-    fn is_window_resized() -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.input.is_window_resized() } } }
-    fn is_close_requested() -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.input.is_close_requested() } } }
-    fn cancel_window_close() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.input.cancel_window_close() } } }
-    fn is_gamepad_available(pad: u32) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.input.is_gamepad_available(pad) } } }
-    fn get_gamepad_name(pad: u32) -> str { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.input.get_gamepad_name(pad) } } }
-    fn is_gamepad_button_down(pad: u32, btn: fletch_core.GamepadButton) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.input.is_gamepad_button_down(pad, btn) } } }
-    fn is_gamepad_button_pressed(pad: u32, btn: fletch_core.GamepadButton) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.input.is_gamepad_button_pressed(pad, btn) } } }
-    fn is_gamepad_button_released(pad: u32, btn: fletch_core.GamepadButton) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.input.is_gamepad_button_released(pad, btn) } } }
-    fn is_gamepad_button_up(pad: u32, btn: fletch_core.GamepadButton) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.input.is_gamepad_button_up(pad, btn) } } }
-    fn get_gamepad_axis_movement(pad: u32, axis: fletch_core.GamepadAxis) -> f32 { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.input.get_gamepad_axis_movement(pad, axis) } } }
-    fn set_gamepad_deadzone(deadzone: f32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.input.set_gamepad_deadzone(deadzone) } } }
+    fn get_mouse_cursor() -> fletch_core.MouseCursor { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].input.get_mouse_cursor() } } }
+    fn is_window_resized() -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].input.is_window_resized() } } }
+    fn is_close_requested() -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].input.is_close_requested() } } }
+    fn cancel_window_close() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].input.cancel_window_close() } } }
+    fn is_gamepad_available(pad: u32) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].input.is_gamepad_available(pad) } } }
+    fn get_gamepad_name(pad: u32) -> str { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].input.get_gamepad_name(pad) } } }
+    fn is_gamepad_button_down(pad: u32, btn: fletch_core.GamepadButton) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].input.is_gamepad_button_down(pad, btn) } } }
+    fn is_gamepad_button_pressed(pad: u32, btn: fletch_core.GamepadButton) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].input.is_gamepad_button_pressed(pad, btn) } } }
+    fn is_gamepad_button_released(pad: u32, btn: fletch_core.GamepadButton) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].input.is_gamepad_button_released(pad, btn) } } }
+    fn is_gamepad_button_up(pad: u32, btn: fletch_core.GamepadButton) -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].input.is_gamepad_button_up(pad, btn) } } }
+    fn get_gamepad_axis_movement(pad: u32, axis: fletch_core.GamepadAxis) -> f32 { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].input.get_gamepad_axis_movement(pad, axis) } } }
+    fn set_gamepad_deadzone(deadzone: f32) { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].input.set_gamepad_deadzone(deadzone) } } }
     fn set_gamepad_vibration(pad: u32, left_motor: f32, right_motor: f32, duration_sec: f32) -> bool {
         provide { MacMetalSys() } {
-            Shared.with_mutex(state) { mut ctx =>
-                if !ctx.input.is_gamepad_available(pad) { return false }
-                if MacSys.set_gamepad_vibration(ctx.handle, pad, left_motor, right_motor, duration_sec) == 0 {
+            Shared.with_mutex(state) { mut cv =>
+                if !cv[0u64].input.is_gamepad_available(pad) { return false }
+                if MacSys.set_gamepad_vibration(cv[0u64].handle, pad, left_motor, right_motor, duration_sec) == 0 {
                     return false
                 }
-                ctx.input.set_gamepad_vibration(pad, left_motor, right_motor, duration_sec)
+                cv[0u64].input.set_gamepad_vibration(pad, left_motor, right_motor, duration_sec)
             }
         }
     }
-    fn get_touch_point_count() -> u32 { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.input.touch_point_count() } } }
-    fn get_touch_position(index: u32) -> math.Vec2 { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.input.touch_position(index) } } }
-    fn get_touch_point_id(index: u32) -> i32 { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.input.touch_point_id(index) } } }
-    fn dropped_files() -> Vec<str> { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.input.dropped_files() } } }
-    fn text_input() -> str { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.input.text_input() } } }
-    fn ime_composition() -> fletch_core.ImeComposition { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.input.ime_composition() } } }
-    fn frame_time() -> f32 { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.clock.dt } } }
-    fn elapsed() -> f64 { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.clock.elapsed } } }
-    fn frame_count() -> u64 { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.clock.frame } } }
-    fn fps() -> u32 { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.clock.fps() } } }
-    fn poll_events() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.poll_events() } } }
-    fn begin_drawing() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.begin_drawing() } } }
-    fn end_drawing() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.end_drawing() } } }
-    fn is_active() -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.handle != 0u64 } } }
-    fn last_frame_failed() -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { ctx => ctx.frame_failed } } }
+    fn get_touch_point_count() -> u32 { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].input.touch_point_count() } } }
+    fn get_touch_position(index: u32) -> math.Vec2 { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].input.touch_position(index) } } }
+    fn get_touch_point_id(index: u32) -> i32 { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].input.touch_point_id(index) } } }
+    fn dropped_files() -> Vec<str> { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].input.dropped_files() } } }
+    fn text_input() -> str { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].input.text_input() } } }
+    fn ime_composition() -> fletch_core.ImeComposition { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].input.ime_composition() } } }
+    fn frame_time() -> f32 { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].clock.dt } } }
+    fn elapsed() -> f64 { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].clock.elapsed } } }
+    fn frame_count() -> u64 { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].clock.frame } } }
+    fn fps() -> u32 { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].clock.fps() } } }
+    fn poll_events() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].poll_events() } } }
+    fn begin_drawing() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].begin_drawing() } } }
+    fn end_drawing() { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].end_drawing() } } }
+    fn is_active() -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].handle != 0u64 } } }
+    fn last_frame_failed() -> bool { provide { MacMetalSys() } { Shared.with_mutex(state) { cv => cv[0u64].frame_failed } } }
     fn backing_scale() -> f32 {
         provide { MacMetalSys() } {
-            Shared.with_mutex(state) { ctx =>
-                if ctx.handle != 0u64 { MacSys.scale(ctx.handle) } else { 1.0f32 }
+            Shared.with_mutex(state) { cv =>
+                if cv[0u64].handle != 0u64 { MacSys.scale(cv[0u64].handle) } else { 1.0f32 }
             }
         }
     }
     fn hide_cursor() {
         provide { MacMetalSys() } {
-            Shared.with_mutex(state) { mut ctx =>
-                if ctx.handle != 0u64 { MacSys.set_cursor_hidden(ctx.handle, 1) }
-                ctx.input.set_cursor_hidden(true)
+            Shared.with_mutex(state) { mut cv =>
+                if cv[0u64].handle != 0u64 { MacSys.set_cursor_hidden(cv[0u64].handle, 1) }
+                cv[0u64].input.set_cursor_hidden(true)
             }
         }
     }
     fn show_cursor() {
         provide { MacMetalSys() } {
-            Shared.with_mutex(state) { mut ctx =>
-                if ctx.handle != 0u64 { MacSys.set_cursor_hidden(ctx.handle, 0) }
-                ctx.input.set_cursor_hidden(false)
+            Shared.with_mutex(state) { mut cv =>
+                if cv[0u64].handle != 0u64 { MacSys.set_cursor_hidden(cv[0u64].handle, 0) }
+                cv[0u64].input.set_cursor_hidden(false)
             }
         }
     }
     fn disable_cursor() {
         provide { MacMetalSys() } {
-            Shared.with_mutex(state) { mut ctx =>
-                if ctx.handle != 0u64 { MacSys.set_cursor_locked(ctx.handle, 1) }
-                ctx.input.set_cursor_locked(true)
+            Shared.with_mutex(state) { mut cv =>
+                if cv[0u64].handle != 0u64 { MacSys.set_cursor_locked(cv[0u64].handle, 1) }
+                cv[0u64].input.set_cursor_locked(true)
             }
         }
     }
     fn enable_cursor() {
         provide { MacMetalSys() } {
-            Shared.with_mutex(state) { mut ctx =>
-                if ctx.handle != 0u64 { MacSys.set_cursor_locked(ctx.handle, 0) }
-                ctx.input.set_cursor_locked(false)
+            Shared.with_mutex(state) { mut cv =>
+                if cv[0u64].handle != 0u64 { MacSys.set_cursor_locked(cv[0u64].handle, 0) }
+                cv[0u64].input.set_cursor_locked(false)
             }
         }
     }
     fn toggle_fullscreen() {
         provide { MacMetalSys() } {
-            Shared.with_mutex(state) { ctx =>
-                if ctx.handle != 0u64 { MacSys.toggle_fullscreen(ctx.handle) }
+            Shared.with_mutex(state) { cv =>
+                if cv[0u64].handle != 0u64 { MacSys.toggle_fullscreen(cv[0u64].handle) }
             }
         }
     }
     fn set_window_title(new_title: str) {
         provide { MacMetalSys() } {
-            Shared.with_mutex(state) { ctx =>
-                if ctx.handle != 0u64 {
+            Shared.with_mutex(state) { cv =>
+                if cv[0u64].handle != 0u64 {
                     provide { std.mem.Arena } {
                         let cs = try { std.ffi.CStr.from_str(new_title)? } catch { std.Malformed { .. } => c"fletch" }
-                        MacSys.set_title(ctx.handle, cs)
+                        MacSys.set_title(cv[0u64].handle, cs)
                     }
                 }
             }
@@ -503,17 +518,17 @@ pub layer fletch_mac.Window(title: str, width: u32, height: u32): fletch_2d.Draw
     }
     fn set_window_size(new_w: u32, new_h: u32) {
         provide { MacMetalSys() } {
-            Shared.with_mutex(state) { mut ctx =>
-                if ctx.handle != 0u64 && new_w > 0u32 && new_h > 0u32 {
-                    MacSys.set_size(ctx.handle, new_w, new_h)
-                    ctx.width = new_w
-                    ctx.height = new_h
-                    ctx.u3d_dirty = true
+            Shared.with_mutex(state) { mut cv =>
+                if cv[0u64].handle != 0u64 && new_w > 0u32 && new_h > 0u32 {
+                    MacSys.set_size(cv[0u64].handle, new_w, new_h)
+                    cv[0u64].width = new_w
+                    cv[0u64].height = new_h
+                    cv[0u64].u3d_dirty = true
                 }
             }
         }
     }
-    fn take_screenshot_image() -> image.Image { provide { MacMetalSys() } { Shared.with_mutex(state) { mut ctx => ctx.snapshot_image() } } }
+    fn take_screenshot_image() -> image.Image { provide { MacMetalSys() } { Shared.with_mutex(state) { mut cv => cv[0u64].snapshot_image() } } }
 }
 
 /// Drains pending OS input and window events into the input state.
