@@ -57,8 +57,8 @@ Fletch is close to C/C++ libraries on BVH raycasts (`1.19–1.58×`), CPU image 
 
 ## GPU & Web Payload Summary
 
-- **Metal 2D BunnyMark (Apple M1 `--release`, 3-slot warmed):** `50k` bunnies in `2.20 ms` (`454 fps`), `100k` in `4.05 ms` (`247 fps`), `250k` (`1M` verts/frame) in `9.93 ms` (`100 fps`). *(Compared directionally against Raylib `6.2` macOS OpenGL `16.86 ms` — different graphics API, unpinned build flags.)*
-- **Retained 3D `GpuMeshId` (Apple M1 Metal `--release`):** `256k` static + `51.2k` shadow = `307.2k` tris/frame in `1.18 ms` (`850 fps`, `1.16×` vs streaming).
+- **Metal 2D BunnyMark (Apple M1 `--release`, 3-slot warmed):** `50k` bunnies in `0.71 ms` (`1,410 fps`), `100k` in `1.57 ms` (`637 fps`), `250k` (`1M` verts/frame) in `4.69 ms` bulk / `8.15 ms` per-quad (`213 fps`). *(Compared directionally against Raylib `6.2` macOS OpenGL `16.86 ms` — different graphics API, unpinned build flags.)*
+- **Retained 3D `GpuMeshId` (Apple M1 Metal `--release`):** `256k` static + `51.2k` shadow = `307.2k` tris/frame in `0.87 ms` (`1,151 fps`, `1.17×` vs streaming).
 - **Shared Web JS Host Payload:** Initial WebGPU host (`bridge.mjs` + `host.mjs` + `wgsl.mjs` + `audio_worklet.js`) is `243,218 B` raw / `55,950 B` gz (`456,478 B` / `99,587 B` gz incl. lazy `webgl2.mjs` + `demos.mjs`). All 5 Wasm32 demos instantiate with `0` imports.
 
 ## CI Hardware-Runner Boundaries

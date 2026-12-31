@@ -5,7 +5,7 @@ All benchmarks run with release optimization (`--release`, LLVM `-O3`, ThinLTO f
 ## 1. Test Environments & Methodology
 
 - **Linux CPU / Head-to-Head Host:** Linux `6.8.0-155-generic x86_64`, AMD EPYC 9355P (4 vCPU, 15 GiB RAM), `Ubuntu clang 18.1.3` (`-O3 -march=x86-64-v3`, AVX2/FMA/F16C, AVX-512 off), `blood 0.0.22 --release`.
-- **macOS GPU Host:** Apple M1 (`arm64`, 8 cores, 16 GiB RAM), Darwin `27.3.0`, Metal offscreen (`800×600`, zero-mutex 3-slot staging ring, all 3 slots warmed prior to timing, 20 timed iterations).
+- **macOS GPU Host:** Apple M1 (`arm64`, 8 cores, 16 GiB RAM), Darwin `27.3.0`, Metal offscreen (`800×600`, 3-slot warmed staging ring, all 3 slots warmed prior to timing, 20 timed ABBA iterations per path).
 - **Methodology:** Head-to-head runs perform `1` warmup + `5` timed runs and report the **median**. External competitor binaries are pinned at exact commits and built from source on the same machine and ISA (the C/C++ reference harnesses are unvendored external builds reproducible from the documented commits and flags).
 
 Pinned competitor baselines used in Section 2:
@@ -65,13 +65,15 @@ Fletch uses `begin_island_step` + solve loop (`1T`) vs `provide { std.tasks.Pool
 
 ### Metal 2D BunnyMark (Apple M1, `--release`, 3-slot warmed ring)
 
-> *Note:* Captured on `v0.1.0-beta.14–15` / `c5193cae` baselines. The directional Raylib `v6.2` footnote below compares a macOS **OpenGL** build with unpinned commit/flags against Fletch direct-to-**Metal**; treat it as directional rather than an apples-to-apples cross-API benchmark.
+> *Note:* Captured on `v0.1.0-beta.20` (`58ccee51`, ABBA interleaved `20` frames/path, 3-slot warmed ring). The directional Raylib `v6.2` footnote below compares a macOS **OpenGL** build with unpinned commit/flags against Fletch direct-to-**Metal**; treat it as directional rather than an apples-to-apples cross-API benchmark.
 
 | Bunnies | Vertices | `step` | `per_quad` | `bulk` | `bulk` FPS |
 |---:|---:|---:|---:|---:|---:|
-| 50,000 | 200,000 | 0.138 ms | 2.733 ms | 2.199 ms | 454 |
-| 100,000 | 400,000 | 0.299 ms | 4.664 ms | 4.048 ms | 247 |
-| 250,000 | 1,000,000 | 0.832 ms | **10.702 ms** | **9.933 ms** | **100** |
+| 50,000 | 200,000 | 0.152 ms | 1.721 ms | 0.709 ms | 1,410 |
+| 100,000 | 400,000 | 0.303 ms | 3.361 ms | 1.570 ms | 637 |
+| 250,000 | 1,000,000 | 1.025 ms | **8.147 ms** | **4.695 ms** | **213** |
+
+*ABBA median / p95 (`per_quad` | `bulk`):* `50k` `1.699 / 1.845 ms` | `0.688 / 0.849 ms`; `100k` `3.208 / 3.938 ms` | `1.602 / 1.696 ms`; `250k` `7.514 / 10.804 ms` | `4.833 / 4.942 ms`.
 
 *Directional cross-API footnote:* An unpinned Raylib `v6.2` macOS **OpenGL** build measured `4.49 ms` (`223 fps`), `7.64 ms` (`131 fps`), and `16.86 ms` (`59 fps`) at `50k` / `100k` / `250k` bunnies respectively. Because the graphics API and compiler flags differ, it is excluded from the Metal table above.
 
@@ -79,7 +81,7 @@ Fletch uses `begin_island_step` + solve loop (`1T`) vs `provide { std.tasks.Pool
 
 | Workload | Host / Backend | Result | Notes |
 |---|---|---|---|
-| `gpumesh_307k` (`256k` static + `51.2k` shadow tris, `800×600`) | Apple M1 Metal `--release` | **`1.176 ms` (`850 fps`)** vs `1.367 ms` streaming | `1.16×` faster, matching checksums |
+| `gpumesh_307k` (`256k` static + `51.2k` shadow tris, `800×600`) | Apple M1 Metal `--release` | **`0.869 ms` (`1,151 fps`)** vs `1.012 ms` streaming | `1.17×` faster (`med 0.865 ms`, `p95 0.954 ms`, `ck=6173766312871265867`) |
 | Vulkan 2D ring + readback (`500` quads/frame, `320×240`) | Linux Lavapipe CPU Vulkan | **`0.302 ms/frame`** | Zero-mutex 2D staging ring + 3-frame ring |
 
 ## 4. Web Payload & Frame Times (`--release --opt z`, ThinLTO)
@@ -273,29 +275,20 @@ FLETCH_BENCH_ENGINE=1 /tmp/showcase_rel
 FLETCH_BENCH_GPUMESH=1 /tmp/showcase_rel
 rm -f /tmp/showcase_rel
 
-# Wasm32 zero-import builds & Node/browser verification
-BLOOD_CC=clang BLOOD_WASM_LD=wasm-ld \
-  blood build fletch_web_demo.root --target wasm32-unknown-unknown --emit cdylib --release --opt z -o /tmp/fletch_web.wasm
-BLOOD_CC=clang BLOOD_WASM_LD=wasm-ld \
-  blood build nebula_drift_web.root --target wasm32-unknown-unknown --emit cdylib --release --opt z -o /tmp/nebula_drift_web.wasm
-BLOOD_CC=clang BLOOD_WASM_LD=wasm-ld \
-  blood build terra_bot_web.root --target wasm32-unknown-unknown --emit cdylib --release --opt z -o /tmp/terra_bot_web.wasm
-BLOOD_CC=clang BLOOD_WASM_LD=wasm-ld \
-  blood build collision_arena_web.root --target wasm32-unknown-unknown --emit cdylib --release --opt z -o /tmp/collision_arena_web.wasm
-BLOOD_CC=clang BLOOD_WASM_LD=wasm-ld \
-  blood build lantern_hollow_web.root --target wasm32-unknown-unknown --emit cdylib --release --opt z -o /tmp/lantern_hollow_web.wasm
+# Wasm32 zero-import builds (Blood --release --opt z + Binaryen version_133 wasm-opt -Oz) & Node/browser verification
+bash scripts/build-site-wasm.sh --out-dir /tmp/fletch_wasm_out
 
-node pkg/fletch_web/web/verify.mjs /tmp/fletch_web.wasm \
-  --nebula /tmp/nebula_drift_web.wasm \
-  --terra /tmp/terra_bot_web.wasm \
-  --arena /tmp/collision_arena_web.wasm \
-  --lantern /tmp/lantern_hollow_web.wasm
+node pkg/fletch_web/web/verify.mjs /tmp/fletch_wasm_out/fletch_web.wasm \
+  --nebula /tmp/fletch_wasm_out/nebula_drift_web.wasm \
+  --terra /tmp/fletch_wasm_out/terra_bot_web.wasm \
+  --arena /tmp/fletch_wasm_out/collision_arena_web.wasm \
+  --lantern /tmp/fletch_wasm_out/lantern_hollow_web.wasm
 
-node pkg/fletch_web/web/verify_browser.mjs /tmp/fletch_web.wasm \
-  --nebula /tmp/nebula_drift_web.wasm \
-  --terra /tmp/terra_bot_web.wasm \
-  --arena /tmp/collision_arena_web.wasm \
-  --lantern /tmp/lantern_hollow_web.wasm \
+node pkg/fletch_web/web/verify_browser.mjs /tmp/fletch_wasm_out/fletch_web.wasm \
+  --nebula /tmp/fletch_wasm_out/nebula_drift_web.wasm \
+  --terra /tmp/fletch_wasm_out/terra_bot_web.wasm \
+  --arena /tmp/fletch_wasm_out/collision_arena_web.wasm \
+  --lantern /tmp/fletch_wasm_out/lantern_hollow_web.wasm \
   --ci-software /tmp/fletch_ci_browser
 ```
 

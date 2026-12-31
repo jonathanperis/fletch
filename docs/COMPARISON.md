@@ -18,7 +18,7 @@ An objective engineering comparison of Fletch (`v0.1.0-beta.20`) against establi
 |---|---|---|---|---|---|---|
 | Core safety & purity | Pure `caps: []`, checked + `--prove` | C, manual safety | C, manual safety | LuaJIT (GC) | C++/GDScript | Rust, zero GC |
 | Wasm32 model | `0` imports, WebGPU→WebGL2→Canvas2D | Emscripten glue | Emscripten glue | `love.js` | Large WASM + COOP/COEP | `wasm-bindgen` |
-| 2D sprite throughput | Metal BunnyMark: 250k / 9.93 ms; CPU batcher `1.42×` slower than raw C | Transfer buffers + SSBO | Thread-local `rlgl` | Retained `SpriteBatch` + arrays | Node overhead | GPU-instanced |
+| 2D sprite throughput | Metal BunnyMark: 250k / 4.69 ms bulk (8.15 ms per_quad); CPU batcher `1.42×` slower than raw C | Transfer buffers + SSBO | Thread-local `rlgl` | Retained `SpriteBatch` + arrays | Node overhead | GPU-instanced |
 | Batched 2D custom shaders | Instanced `ShaderQuad2D` + 1-draw SDF text | Full custom pipelines | `BeginShaderMode` on batches | Custom vertex+pixel shaders | `ShaderMaterial` per item | `Material2d` WGSL |
 | Blend modes & stencil | 6 blends (`Screen`/`Subtract`) + 2D stencil + `sample_screen` | Full | Extended blends + stencil | Full blends + stencil + MRT | Full + stencil + screen texture | Full `wgpu` |
 | User compute / SSBO / MRT | Not supported (explicit non-goal) | Native | None | Native | Native | Native |

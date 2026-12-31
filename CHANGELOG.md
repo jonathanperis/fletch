@@ -13,10 +13,12 @@ All notable changes to **Fletch** are documented in this file. The format follow
 ### Changed
 - **2D & 3D physics performance (`fletch_physics2d`, `fletch_physics3d`):** Switched 3D contact solving to a 24-color manifold solver, Gottschalk `f32` SAT, `QuadBvh3D` in-place refit, inline raycasts, swept-AABB CCD with rotational drift padding, `PrepJoint3D` L1 SoA joint solving, and slim island commits.
 - **Rendering, UI, loaders & audio performance (`fletch_2d`, `fletch_3d`, `fletch_core`, `fletch_ui`, `fletch_audio`):** Added AgX and sRGB LUT tonemapping, portable SIMD framebuffer clear/blend spans (`alpha`, `additive`, `multiply`, `premul`), hoisted PostFX passes, zero-alloc SDF/Path2D/UI paths, SAH BVH construction, NavMesh spatial grids, OBJ vertex deduplication, GLB fast paths, faster MP3/Ogg/QOA decoders, SIMD reverb and unity-pitch SFX mixing, and zero-clone host seek.
-- **Synchronized documentation & CI invariants:** Updated repository and site metrics (`16` packages, `129,021` pure lib LOC, `3,797/3,797` documented symbols, `637` tests, `70` properties, `105` proved kernels) and added an automated docs-vs-`ci/prove_kernels.txt` proof-count check to `scripts/check_ci_invariants.sh`.
+- **Synchronized documentation & CI invariants:** Updated repository and site metrics (`16` packages, `129,030` pure lib LOC, `3,797/3,797` documented symbols, `637` tests, `70` properties, `105` proved kernels) and added an automated docs-vs-`ci/prove_kernels.txt` proof-count check to `scripts/check_ci_invariants.sh`.
 
 ### Fixed
 - **Native backends & shared shims (`c_shared/`, `fletch_vk`, `fletch_mac`, `fletch_ios`, `fletch_win`):**
+  - Boxed native render contexts (`MetalContext`, `VkContext`, `WinContext`) in single-element `Shared<Mutex<Vec<Context>>>` across all 5 OS backends, heap-allocated `skin_scratch`, hoisted `handle` on hot 2D pushes, and removed per-call `provide` wrappers from hot push paths so `Shared.with_mutex` moves only a `24 B` `Vec` header instead of multi-kilobyte `memcpy`/`memset` cycles.
+  - Fixed 2× ABBA frame-count denominators in `examples/showcase/main.blood` (`FLETCH_BENCH_BUNNIES` and `FLETCH_BENCH_GPUMESH`).
   - Guarded Vulkan quad-arena capacity against overflow before first allocation and tracked per-in-flight-frame dynamic mesh submission via monotonic `vk_submit_seq` before retiring/reallocating buffers.
   - Reset cached Metal render-encoder state after encoder acquisition, defaulted `depthTex` to `MTLStorageModePrivate`, and set `layer.framebufferOnly = NO`.
   - Gated D3D11 constant-buffer validity flags on successful `win_update_cb` calls and triggered `ring_2d_need_discard` on index-buffer map failure.
