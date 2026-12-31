@@ -399,8 +399,93 @@ priv fn bvh_ray_triangle_min_t(
     }
 }
 
+priv fn bvh_raycast_exact_f64(bvh: view Bvh3D, ray: math.Ray, min_t: f64, max_dist: f32) -> BvhHit {
+    let n_len = bvh.nodes.len()
+    let ti_len = bvh.tri_indices.len()
+    let pos_len = bvh.positions.len()
+    let idx_len = bvh.indices.len()
+    if n_len == 0u64 || ti_len == 0u64 || !ray.is_finite() || !std.f32.is_finite(max_dist) || max_dist <= 0.0f32 {
+        return BvhHit.MISS
+    }
+    let ox = ray.origin.x.to_f64(); let oy = ray.origin.y.to_f64(); let oz = ray.origin.z.to_f64()
+    let dx = ray.dir.x.to_f64(); let dy = ray.dir.y.to_f64(); let dz = ray.dir.z.to_f64()
+    let zx = dx == 0.0; let zy = dy == 0.0; let zz = dz == 0.0
+    let inv_dx = if zx { 0.0 } else { 1.0 / dx }
+    let inv_dy = if zy { 0.0 } else { 1.0 / dy }
+    let inv_dz = if zz { 0.0 } else { 1.0 / dz }
+    let root_hit = bvh_ray_aabb_pre(ox, oy, oz, zx, zy, zz, inv_dx, inv_dy, inv_dz, bvh.nodes[0u64].bounds, max_dist)
+    if !root_hit.0 { return BvhHit.MISS }
+    let stack: [u32; 64] = [0u32; 64]
+    let stack_t: [f32; 64] = [0.0f32; 64]
+    stack_t[0] = root_hit.1
+    let sp: u64 = 1u64
+    let best_t = max_dist
+    let hit = false
+    let best_tri: u32 = 0u32
+    let best_nrm = math.Vec3.ZERO
+    while sp > 0u64 && sp <= BVH_STACK_CAP {
+        sp -= 1u64
+        if stack_t[sp] > best_t { continue }
+        let ni = stack[sp].to_u64()
+        if ni >= n_len { continue }
+        let node = bvh.nodes[ni]
+        if node.tri_count > 0u32 {
+            let start = node.first_or_right.to_u64()
+            let end_s = std.num.min(start + node.tri_count.to_u64(), ti_len)
+            for slot in start..end_s {
+                let tri = bvh.tri_indices[slot]
+                let ib = tri.to_u64() * 3u64
+                if ib + 2u64 >= idx_len { continue }
+                let i0 = bvh.indices[ib].to_u64()
+                let i1 = bvh.indices[ib + 1u64].to_u64()
+                let i2 = bvh.indices[ib + 2u64].to_u64()
+                if i0 >= pos_len || i1 >= pos_len || i2 >= pos_len { continue }
+                let r = bvh_ray_triangle_min_t(ray, bvh.positions[i0], bvh.positions[i1], bvh.positions[i2], min_t)
+                if r.0 && r.1 <= best_t {
+                    best_t = r.1
+                    best_tri = tri
+                    best_nrm = r.2
+                    hit = true
+                }
+            }
+        } else {
+            let li = ni + 1u64
+            let ri = node.first_or_right.to_u64()
+            let lh = if li < n_len { bvh_ray_aabb_pre(ox, oy, oz, zx, zy, zz, inv_dx, inv_dy, inv_dz, bvh.nodes[li].bounds, best_t) } else { (false, 0.0f32) }
+            let rh = if ri > ni && ri < n_len { bvh_ray_aabb_pre(ox, oy, oz, zx, zy, zz, inv_dx, inv_dy, inv_dz, bvh.nodes[ri].bounds, best_t) } else { (false, 0.0f32) }
+            if lh.0 && rh.0 {
+                if lh.1 <= rh.1 {
+                    if sp < BVH_STACK_CAP { stack[sp] = ri.to_u32(); stack_t[sp] = rh.1; sp += 1u64 }
+                    if sp < BVH_STACK_CAP { stack[sp] = li.to_u32(); stack_t[sp] = lh.1; sp += 1u64 }
+                } else {
+                    if sp < BVH_STACK_CAP { stack[sp] = li.to_u32(); stack_t[sp] = lh.1; sp += 1u64 }
+                    if sp < BVH_STACK_CAP { stack[sp] = ri.to_u32(); stack_t[sp] = rh.1; sp += 1u64 }
+                }
+            } else if lh.0 {
+                if sp < BVH_STACK_CAP { stack[sp] = li.to_u32(); stack_t[sp] = lh.1; sp += 1u64 }
+            } else if rh.0 {
+                if sp < BVH_STACK_CAP { stack[sp] = ri.to_u32(); stack_t[sp] = rh.1; sp += 1u64 }
+            }
+        }
+    }
+    if !hit { return BvhHit.MISS }
+    BvhHit { hit: true, distance: best_t, point: ray.at(best_t), normal: best_nrm, tri_index: best_tri }
+}
+
 /// Zero-allocation iterative raycast returning the closest hit within `[1e-6, max_dist]`.
 pub fn Bvh3D.raycast(bvh: view Bvh3D, ray: math.Ray, max_dist: f32) -> BvhHit {
+    if !ray.is_finite() || !std.f32.is_finite(max_dist) || max_dist <= 0.0f32 {
+        return BvhHit.MISS
+    }
+    let near_axis = (ray.dir.x != 0.0f32 && std.f32.abs(ray.dir.x) < 1e-6f32)
+        || (ray.dir.y != 0.0f32 && std.f32.abs(ray.dir.y) < 1e-6f32)
+        || (ray.dir.z != 0.0f32 && std.f32.abs(ray.dir.z) < 1e-6f32)
+    let inv_ok = (ray.dir.x == 0.0f32 || std.f32.is_finite(1.0f32 / ray.dir.x))
+        && (ray.dir.y == 0.0f32 || std.f32.is_finite(1.0f32 / ray.dir.y))
+        && (ray.dir.z == 0.0f32 || std.f32.is_finite(1.0f32 / ray.dir.z))
+    if bvh.packed_tris.len() != bvh.tri_indices.len() || near_axis || !inv_ok {
+        return bvh_raycast_exact_f64(bvh, ray, 1e-6, max_dist)
+    }
     bvh_raycast_min_t(bvh, ray, 1e-6, max_dist)
 }
 
@@ -509,12 +594,12 @@ priv fn bvh_raycast_min_t(bvh: view Bvh3D, ray: math.Ray, min_t: f64, max_dist: 
                     let sy = oy - tri.p0.y
                     let sz = oz - tri.p0.z
                     let u = f * (sx * hx + sy * hy + sz * hz)
-                    if !(u >= -1e-6f32 && u <= 1.000001f32) { continue }
+                    if !(u >= 0.0f32 && u <= 1.0f32) { continue }
                     let qx = sy * e1.z - sz * e1.y
                     let qy = sz * e1.x - sx * e1.z
                     let qz = sx * e1.y - sy * e1.x
                     let v = f * (dx * qx + dy * qy + dz * qz)
-                    if !(v >= -1e-6f32 && u + v <= 1.000001f32) { continue }
+                    if !(v >= 0.0f32 && u + v <= 1.0f32) { continue }
                     let t = f * (e2.x * qx + e2.y * qy + e2.z * qz)
                     if t >= min_t_f && t <= best_t {
                         best_t = t
