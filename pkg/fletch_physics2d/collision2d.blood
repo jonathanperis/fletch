@@ -1177,6 +1177,8 @@ priv struct ColSlot2D {
     shape: ColliderShape2D
     pos: math.Vec2
     rot: f32
+    rot_c: f32 = 1.0f32
+    rot_s: f32 = 0.0f32
     filter: fletch_core.CollisionFilter
     surface: fletch_core.SurfacePropId
     owner_body: Body2DId
@@ -1269,6 +1271,7 @@ pub struct CollisionWorld2D {
     body_mirror_scratch: Vec<u32>
     static_bvh_nodes: Vec<ColBvhNode2D>
     static_bvh_slots: Vec<u32>
+    static_quad_bvh: QuadBvh2D
     static_dirty: bool
     dyn_entries: Vec<ColAabbEntry2D>
     dyn_count: u64
@@ -1337,6 +1340,7 @@ pub fn CollisionWorld2D.new(max_colliders: u64) -> CollisionWorld2D {
         body_mirror_scratch: Vec.filled(std.num.min(cap, 256u64), 0xFFFFFFFFu32),
         static_bvh_nodes: Vec.with_capacity(std.num.min(cap * 2u64, 512u64)),
         static_bvh_slots: Vec.with_capacity(std.num.min(cap, 256u64)),
+        static_quad_bvh: QuadBvh2D.new(std.num.min(cap, 256u64)),
         static_dirty: true,
         dyn_entries: Vec.with_capacity(std.num.min(cap, 128u64)),
         dyn_count: 0u64,
@@ -1414,6 +1418,7 @@ pub fn CollisionWorld2D.clear(mut w: CollisionWorld2D) {
     w.live_count = 0u64
     w.static_bvh_nodes.clear()
     w.static_bvh_slots.clear()
+    w.static_quad_bvh.clear()
     w.static_dirty = true
     w.dyn_entries.clear()
     w.dyn_count = 0u64
@@ -1956,9 +1961,10 @@ pub fn CollisionWorld2D.spawn(mut w: CollisionWorld2D, def: Collider2DDef) -> Co
         let slot = idx.to_u64()
         if slot < w.slots.len() {
             let gen = w.slots[slot].gen
+            let rsc = std.f32.sin_cos(rot)
             w.slots[slot] = ColSlot2D {
                 gen, alive: true, motion: def.motion, moved_this_step: false, shape: def.shape,
-                pos: def.pos, rot, filter: def.filter, surface: def.surface,
+                pos: def.pos, rot, rot_c: rsc.1, rot_s: rsc.0, filter: def.filter, surface: def.surface,
                 owner_body: def.owner_body, user_tag: def.user_tag,
                 min_x: ab.1, min_y: ab.2, max_x: ab.3, max_y: ab.4,
             }
@@ -1970,9 +1976,10 @@ pub fn CollisionWorld2D.spawn(mut w: CollisionWorld2D, def: Collider2DDef) -> Co
     }
     if w.slots.len() >= w.max_colliders { return Collider2DId.NONE }
     let idx = w.slots.len().to_u32()
+    let rsc = std.f32.sin_cos(rot)
     w.slots.push(ColSlot2D {
         gen: 1u32, alive: true, motion: def.motion, moved_this_step: false, shape: def.shape,
-        pos: def.pos, rot, filter: def.filter, surface: def.surface,
+        pos: def.pos, rot, rot_c: rsc.1, rot_s: rsc.0, filter: def.filter, surface: def.surface,
         owner_body: def.owner_body, user_tag: def.user_tag,
         min_x: ab.1, min_y: ab.2, max_x: ab.3, max_y: ab.4,
     })
@@ -2035,8 +2042,11 @@ pub fn CollisionWorld2D.set_transform(mut w: CollisionWorld2D, id: Collider2DId,
         }
         w.slots[idx].moved_this_step = true
     }
+    let rsc = std.f32.sin_cos(r)
     w.slots[idx].pos = pos
     w.slots[idx].rot = r
+    w.slots[idx].rot_c = rsc.1
+    w.slots[idx].rot_s = rsc.0
     w.slots[idx].min_x = ab.1
     w.slots[idx].min_y = ab.2
     w.slots[idx].max_x = ab.3
@@ -2144,8 +2154,17 @@ pub fn CollisionWorld2D.sync_broadphase(mut w: CollisionWorld2D) {
                 w.static_bvh_slots.push(i.to_u32())
             }
         }
+        w.static_quad_bvh.clear()
         if w.static_bvh_slots.len() > 0u64 {
             let _ = build_col2d_bvh_rec(mut w.static_bvh_nodes, mut w.static_bvh_slots, w.slots, 0u64, w.static_bvh_slots.len(), 0u32)
+            for si in 0..w.static_bvh_slots.len() {
+                let sidx = w.static_bvh_slots[si]
+                let cs = w.slots[sidx.to_u64()]
+                w.static_quad_bvh.items.push(QuadBvhItem2D {
+                    min_x: cs.min_x, min_y: cs.min_y, max_x: cs.max_x, max_y: cs.max_y, slot: sidx,
+                })
+            }
+            w.static_quad_bvh.rebuild_from_items()
         }
         w.static_dirty = false
     }
@@ -3612,10 +3631,56 @@ priv fn trace_ray_slot_2d(
             (r.0, r.1, r.2, r.3, s.surface)
         }
         .Box { half_w, half_h } => {
-            let ext = extract_subshape_world_verts(w, .Box { half_w, half_h }, s.pos, s.rot)
-            if !ext.0 { return (false, false, max_t, v2d(0.0, -1.0), s.surface) }
-            let r = ray_convex_2d_f64(orig, dir, ext.1, max_t)
-            (r.0, r.1, r.2, r.3, s.surface)
+            if !std.f32.is_finite(half_w) || !std.f32.is_finite(half_h) || half_w <= 0.0f32 || half_h <= 0.0f32 {
+                return (false, false, max_t, v2d(0.0, -1.0), s.surface)
+            }
+            let rel_x = (orig.x - s.pos.x.to_f64()).to_f32()
+            let rel_y = (orig.y - s.pos.y.to_f64()).to_f32()
+            let cf = s.rot_c
+            let sf = s.rot_s
+            let ox = rel_x * cf + rel_y * sf
+            let oy = -rel_x * sf + rel_y * cf
+            let dxf = dir.x.to_f32()
+            let dyf = dir.y.to_f32()
+            let dx = dxf * cf + dyf * sf
+            let dy = -dxf * sf + dyf * cf
+            let tmin = 0.0f32
+            let tmax = max_t.to_f32()
+            let nx = 0.0f32
+            let ny = 0.0f32
+            if std.f32.abs(dx) <= 1e-8f32 {
+                if ox < -half_w || ox > half_w { return (false, false, max_t, v2d(0.0, -1.0), s.surface) }
+            } else {
+                let inv = 1.0f32 / dx
+                let t1 = (-half_w - ox) * inv
+                let t2 = (half_w - ox) * inv
+                let sgn = -1.0f32
+                if t1 > t2 { let tmp = t1; t1 = t2; t2 = tmp; sgn = 1.0f32 }
+                if t1 > tmin { tmin = t1; nx = sgn; ny = 0.0f32 }
+                if t2 < tmax { tmax = t2 }
+                if tmin > tmax { return (false, false, max_t, v2d(0.0, -1.0), s.surface) }
+            }
+            if std.f32.abs(dy) <= 1e-8f32 {
+                if oy < -half_h || oy > half_h { return (false, false, max_t, v2d(0.0, -1.0), s.surface) }
+            } else {
+                let inv = 1.0f32 / dy
+                let t1 = (-half_h - oy) * inv
+                let t2 = (half_h - oy) * inv
+                let sgn = -1.0f32
+                if t1 > t2 { let tmp = t1; t1 = t2; t2 = tmp; sgn = 1.0f32 }
+                if t1 > tmin { tmin = t1; nx = 0.0f32; ny = sgn }
+                if t2 < tmax { tmax = t2 }
+                if tmin > tmax { return (false, false, max_t, v2d(0.0, -1.0), s.surface) }
+            }
+            if tmin <= tmax && tmin <= max_t.to_f32() {
+                if tmin == 0.0f32 && nx == 0.0f32 && ny == 0.0f32 {
+                    return (true, true, 0.0, v2d(-dir.x, -dir.y), s.surface)
+                }
+                let wnx = (nx * cf - ny * sf).to_f64()
+                let wny = (nx * sf + ny * cf).to_f64()
+                return (true, false, tmin.to_f64(), v2d(wnx, wny), s.surface)
+            }
+            (false, false, max_t, v2d(0.0, -1.0), s.surface)
         }
         .Capsule { radius, half_height } => {
             let ext = extract_subshape_world_verts(w, .Capsule { radius, half_height }, s.pos, s.rot)
@@ -3738,46 +3803,85 @@ pub fn CollisionWorld2D.trace_ray(w: view CollisionWorld2D, origin: math.Vec2, d
     let best_t = max_dist.to_f64()
     let best = TraceResult2D.miss(origin.add(ndir.scale(max_dist)), max_dist)
 
-    if !w.static_dirty && w.static_bvh_nodes.len() > 0u64 {
-        let stack: [u32; 64] = [0u32; 64]
+    let inv_dx_f = col2d_safe_inv_dir(dir64.x)
+    let inv_dy_f = col2d_safe_inv_dir(dir64.y)
+    let zx_f = inv_dx_f == 0.0f32 || std.f32.abs(inv_dx_f) >= 1e29f32
+    let zy_f = inv_dy_f == 0.0f32 || std.f32.abs(inv_dy_f) >= 1e29f32
+    if !w.static_dirty && w.static_quad_bvh.root != QUAD_BVH2D_NONE {
+        let qnodes = w.static_quad_bvh.nodes
+        let qlen = qnodes.len()
+        let ox_v = std.simd.f32x4.splat(origin.x)
+        let oy_v = std.simd.f32x4.splat(origin.y)
+        let idx_v = std.simd.f32x4.splat(if zx_f { 0.0f32 } else { inv_dx_f })
+        let idy_v = std.simd.f32x4.splat(if zy_f { 0.0f32 } else { inv_dy_f })
+        let zero_v = std.simd.f32x4.splat(0.0f32)
+        let all_true = std.simd.boolx4.splat(true)
+        let max_t_v = std.simd.f32x4.splat(best_t.to_f32() + 1e-4f32)
+        let stack: [u32; 128] = [0u32; 128]
+        let stack_t: [f32; 128] = [0.0f32; 128]
+        stack[0u64] = w.static_quad_bvh.root
         let sp: u64 = 1u64
-        let n_len = w.static_bvh_nodes.len()
-        while sp > 0u64 && sp <= COL2D_BVH_STACK_CAP {
+        while sp > 0u64 && sp <= QUAD_BVH2D_STACK_CAP {
             sp = sp - 1u64
+            if stack_t[sp] > best_t.to_f32() + 1e-4f32 { continue }
             let ni = stack[sp].to_u64()
-            if ni >= n_len { continue }
-            let node = w.static_bvh_nodes[ni]
-            let (nh, _, _) = col2d_ray_aabb_slab_f64(orig64.x, orig64.y, dir64.x, dir64.y, node.min_x.to_f64(), node.min_y.to_f64(), node.max_x.to_f64(), node.max_y.to_f64(), best_t)
-            if !nh { continue }
-            if node.count > 0u32 {
-                let start = node.first_or_right.to_u64()
-                for k in 0..node.count.to_u64() {
-                    let si = start + k
-                    if si >= w.static_bvh_slots.len() { break }
-                    let slot_idx = w.static_bvh_slots[si].to_u64()
+            if ni >= qlen { continue }
+            let nd = qnodes[ni]
+            let mnx = std.simd.f32x4.from_array(nd.min_x)
+            let mxx = std.simd.f32x4.from_array(nd.max_x)
+            let mny = std.simd.f32x4.from_array(nd.min_y)
+            let mxy = std.simd.f32x4.from_array(nd.max_y)
+            let tx0 = std.simd.f32x4.mul(std.simd.f32x4.sub(mnx, ox_v), idx_v)
+            let tx1 = std.simd.f32x4.mul(std.simd.f32x4.sub(mxx, ox_v), idx_v)
+            let tmin_x = if zx_f { zero_v } else { std.simd.f32x4.min(tx0, tx1) }
+            let tmax_x = if zx_f { max_t_v } else { std.simd.f32x4.max(tx0, tx1) }
+            let ok_x = if zx_f { (ox_v >= mnx) & (ox_v <= mxx) } else { all_true }
+            let ty0 = std.simd.f32x4.mul(std.simd.f32x4.sub(mny, oy_v), idy_v)
+            let ty1 = std.simd.f32x4.mul(std.simd.f32x4.sub(mxy, oy_v), idy_v)
+            let tmin_y = if zy_f { zero_v } else { std.simd.f32x4.min(ty0, ty1) }
+            let tmax_y = if zy_f { max_t_v } else { std.simd.f32x4.max(ty0, ty1) }
+            let ok_y = if zy_f { (oy_v >= mny) & (oy_v <= mxy) } else { all_true }
+            let tmin_v = std.simd.f32x4.max(std.simd.f32x4.max(tmin_x, tmin_y), zero_v)
+            let tmax_v = std.simd.f32x4.min(std.simd.f32x4.min(tmax_x, tmax_y), max_t_v)
+            let non_empty = (mnx <= mxx) & (mny <= mxy)
+            let mask = std.simd.boolx4.bitmask(non_empty & ok_x & ok_y & (tmax_v >= tmin_v))
+            if mask == 0u32 { continue }
+            let tmin_arr = std.simd.f32x4.to_array(tmin_v)
+            let child_idx: [u32; 4] = [0u32; 4]
+            let child_t: [f32; 4] = [0.0f32; 4]
+            let n_ch: u64 = 0u64
+            for k in 0..4u64 {
+                if ((mask >> k.to_u32()) & 1u32) == 0u32 { continue }
+                let ch = nd.child[k]
+                if ch == QUAD_BVH2D_NONE { continue }
+                if (ch & QUAD_BVH2D_LEAF_BIT) != 0u32 {
+                    let slot_idx = (ch & QUAD_BVH2D_SLOT_MASK).to_u64()
                     let r = trace_ray_slot_2d(w, slot_idx, orig64, dir64, best_t, qf)
                     if r.0 && (!best.hit || r.2 < best_t || (r.2 == best_t && slot_idx < best.collider.id.to_u64())) {
                         best_t = r.2
+                        max_t_v = std.simd.f32x4.splat(best_t.to_f32() + 1e-4f32)
                         best = make_trace_hit2d(slot_idx, w.slots[slot_idx], orig64, dir64, max_dist.to_f64(), r.1, r.2, r.3, r.4)
                     }
+                } else if ch.to_u64() < qlen {
+                    child_idx[n_ch] = ch
+                    child_t[n_ch] = tmin_arr[k]
+                    n_ch = n_ch + 1u64
                 }
-            } else {
-                let right = node.first_or_right.to_u64()
-                let left = ni + 1u64
-                let lh: (bool, f64, f64) = if left < n_len {
-                    col2d_ray_aabb_slab_f64(orig64.x, orig64.y, dir64.x, dir64.y, w.static_bvh_nodes[left].min_x.to_f64(), w.static_bvh_nodes[left].min_y.to_f64(), w.static_bvh_nodes[left].max_x.to_f64(), w.static_bvh_nodes[left].max_y.to_f64(), best_t)
-                } else { (false, 0.0, 0.0) }
-                let rh: (bool, f64, f64) = if right > ni && right < n_len {
-                    col2d_ray_aabb_slab_f64(orig64.x, orig64.y, dir64.x, dir64.y, w.static_bvh_nodes[right].min_x.to_f64(), w.static_bvh_nodes[right].min_y.to_f64(), w.static_bvh_nodes[right].max_x.to_f64(), w.static_bvh_nodes[right].max_y.to_f64(), best_t)
-                } else { (false, 0.0, 0.0) }
-                if lh.0 && rh.0 && sp + 2u64 <= 64u64 {
-                    if lh.1 <= rh.1 { stack[sp] = right.to_u32(); stack[sp + 1u64] = left.to_u32() }
-                    else { stack[sp] = left.to_u32(); stack[sp + 1u64] = right.to_u32() }
-                    sp = sp + 2u64
-                } else if lh.0 && sp < 64u64 {
-                    stack[sp] = left.to_u32(); sp = sp + 1u64
-                } else if rh.0 && sp < 64u64 {
-                    stack[sp] = right.to_u32(); sp = sp + 1u64
+            }
+            // Push farthest-first so closest child pops first and shrinks best_t immediately.
+            for a in 0..n_ch {
+                for b in (a + 1u64)..n_ch {
+                    if child_t[a] < child_t[b] {
+                        let tc = child_idx[a]; child_idx[a] = child_idx[b]; child_idx[b] = tc
+                        let tt = child_t[a]; child_t[a] = child_t[b]; child_t[b] = tt
+                    }
+                }
+            }
+            for k in 0..n_ch {
+                if sp < QUAD_BVH2D_STACK_CAP && child_t[k] <= best_t.to_f32() + 1e-4f32 {
+                    stack[sp] = child_idx[k]
+                    stack_t[sp] = child_t[k]
+                    sp = sp + 1u64
                 }
             }
         }
@@ -3797,8 +3901,7 @@ pub fn CollisionWorld2D.trace_ray(w: view CollisionWorld2D, origin: math.Vec2, d
         for ei in 0..w.dyn_count {
             if ei >= w.dyn_entries.len() { break }
             let e = w.dyn_entries[ei]
-            let (eh, _, _) = col2d_ray_aabb_slab_f64(orig64.x, orig64.y, dir64.x, dir64.y, e.min_x.to_f64(), e.min_y.to_f64(), e.max_x.to_f64(), e.max_y.to_f64(), best_t)
-            if !eh { continue }
+            if !col2d_ray_aabb_hit(origin.x, origin.y, inv_dx_f, inv_dy_f, e.min_x - 1e-4f32, e.min_y - 1e-4f32, e.max_x + 1e-4f32, e.max_y + 1e-4f32, best_t.to_f32() + 1e-4f32) { continue }
             let slot_idx = e.slot.to_u64()
             let r = trace_ray_slot_2d(w, slot_idx, orig64, dir64, best_t, qf)
             if r.0 && (!best.hit || r.2 < best_t || (r.2 == best_t && slot_idx < best.collider.id.to_u64())) {
@@ -5964,6 +6067,8 @@ pub fn CollisionWorld2D.sync_from_physics2d(mut cw: CollisionWorld2D, pw: view P
             if ab.0 && std.f32.is_finite(ab.1) && std.f32.is_finite(ab.2) && std.f32.is_finite(ab.3) && std.f32.is_finite(ab.4) {
                 cw.slots[i].pos = bp
                 cw.slots[i].rot = ba
+                cw.slots[i].rot_c = pw.bodies[bi].rot_c
+                cw.slots[i].rot_s = pw.bodies[bi].rot_s
                 cw.slots[i].min_x = ab.1
                 cw.slots[i].min_y = ab.2
                 cw.slots[i].max_x = ab.3

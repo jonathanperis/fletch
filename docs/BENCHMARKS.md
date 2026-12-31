@@ -91,7 +91,7 @@ Always account for **total transfer** (`.wasm` plus shared modular JS host modul
 | `nebula_drift_web.wasm` | `259,922 B` | `115,764 B` | **0** | Playable 3D canyon flyer (CI harness) |
 | `terra_bot_web.wasm` | `812,651 B` | `337,941 B` | **0** | Playable 3D alpine sandbox (flagship) |
 | `collision_arena_web.wasm` | `877,040 B` | `371,280 B` | **0** | 4-scenario 3D physics & CCD showcase (flagship) |
-| `lantern_hollow_web.wasm` | `803,498 B` | `335,894 B` | **0** | 2D craft showcase: ShaderQuad2D, stencil, sample_screen, sample_aux (flagship) |
+| `lantern_hollow_web.wasm` | `803,903 B` | `335,996 B` | **0** | 2D craft showcase: ShaderQuad2D, stencil, sample_screen, sample_aux (flagship) |
 | `fletch_web.wasm` | `1,498,692 B` | `578,218 B` | **0** | PBR diorama + GPU skeletal skinning harness (CI harness) |
 | `bridge.mjs` *(initial WebGPU host)* | `144,823 B` | `33,108 B` | — | Core WebGPU + input + audio host |
 | `wgsl.mjs` *(initial WebGPU shaders)* | `78,259 B` | `17,055 B` | — | WGSL shader modules |
