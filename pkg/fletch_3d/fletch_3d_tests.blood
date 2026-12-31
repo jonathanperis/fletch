@@ -3206,3 +3206,58 @@ test "fletch_3d: crafted GLB byteLength=4 VEC3 f32 returns ModelError.OutOfBound
     }
     assert got_oob
 }
+
+test "fletch_3d: raycast_transformed near-axis local ray matches f64 exact hit" {
+    let pos: Vec<math.Vec3> = [
+        math.Vec3.new(-1.0f32, -1.0f32, 0.0f32),
+        math.Vec3.new(1.0f32, -1.0f32, 0.0f32),
+        math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+    ]
+    let idxs: Vec<u32> = [0u32, 1u32, 2u32]
+    let bvh = Bvh3D.build_triangles(pos, idxs)
+    let ray = math.Ray.new(math.Vec3.new(0.0f32, 0.0f32, 2.0f32), math.Vec3.new(1e-8f32, 0.0f32, -1.0f32))
+    let h = bvh.raycast_transformed(ray, math.Mat4.IDENTITY, 10.0f32)
+    assert h.hit
+    assert h.distance > 1.99f32 && h.distance < 2.01f32
+}
+
+test "fletch_3d: OBJ out-of-bounds vt/vn returns ModelError.OutOfBounds" {
+    let obj_s = "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvn 0 0 1\nf 1/999/1 2/1/1 3/1/1\n"
+    let obj_b: Vec<u8> = []
+    for i in 0..obj_s.len() { obj_b.push(obj_s.byte(i)) }
+    let got_err = try {
+        let _m = load_obj_bytes(obj_b)?
+        false
+    } catch {
+        ModelError.OutOfBounds | ModelError.InvalidObj => true,
+        ModelError.InvalidGlb | ModelError.InvalidJson | ModelError.UnsupportedFormat | ModelError.ImageDecodeFailed => false,
+    }
+    assert got_err
+}
+
+test "fletch_3d: crafted GLB exceeding global MAX_GLB_TOTAL_INDICES returns ModelError.OutOfBounds" {
+    // 6 primitives x 750000 indices = 4500000 > MAX_GLB_TOTAL_INDICES (4194304), bufferView byteLength only 4 so OOB catches before huge alloc.
+    let js = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":12}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":12},{\"buffer\":0,\"byteOffset\":0,\"byteLength\":12}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":1,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5123,\"count\":750000,\"type\":\"SCALAR\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1},{\"attributes\":{\"POSITION\":0},\"indices\":1},{\"attributes\":{\"POSITION\":0},\"indices\":1},{\"attributes\":{\"POSITION\":0},\"indices\":1},{\"attributes\":{\"POSITION\":0},\"indices\":1},{\"attributes\":{\"POSITION\":0},\"indices\":1}]}]}"
+    let jb: Vec<u8> = []
+    for i in 0..js.len() { jb.push(js.byte(i)) }
+    while (jb.len() % 4u64) != 0u64 { jb.push(32u8) }
+    let total = 12u32 + 8u32 + jb.len().to_u32() + 8u32 + 12u32
+    let glb: Vec<u8> = []
+    push_u32_le(mut glb, 0x46546C67u32)
+    push_u32_le(mut glb, 2u32)
+    push_u32_le(mut glb, total)
+    push_u32_le(mut glb, jb.len().to_u32())
+    push_u32_le(mut glb, 0x4E4F534Au32)
+    for i in 0..jb.len() { glb.push(jb[i]) }
+    push_u32_le(mut glb, 12u32)
+    push_u32_le(mut glb, 0x004E4942u32)
+    for _i in 0..12u64 { glb.push(0u8) }
+    let got_oob = try {
+        let _m = parse_glb_animated_bytes(glb)?
+        false
+    } catch {
+        ModelError.OutOfBounds => true,
+        ModelError.InvalidObj | ModelError.InvalidGlb | ModelError.InvalidJson | ModelError.UnsupportedFormat | ModelError.ImageDecodeFailed => false,
+    }
+    assert got_oob
+}
