@@ -1141,6 +1141,7 @@ void main() {
       float gy = (dd - du) * 0.5;
       vec3 sn = normalize(vec3(gx * 24.0, gy * 24.0, -1.0));
       float upW = clamp(-sn.y * 4.0 + 0.65, 0.0, 1.0);
+      if (upW <= 0.0) return vec3(0.0);
       vec2 rawRd = vec2(-2.0 * sn.z * sn.x, -2.0 * sn.z * sn.y - 0.15);
       float rdLen = length(rawRd);
       vec2 rdir = rdLen > 0.0001 ? (rawRd / max(rdLen, 0.0001)) : vec2(0.0, -1.0);
@@ -2153,8 +2154,11 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
         if (!entry) continue;
         const rawGen = (md.gen & 0x7FFFFFFF) >>> 0;
         const reuse = ((md.gen >>> 31) & 1) !== 0;
+        if (reuse) {
+          if (entry.sbuf && entry.sGen === rawGen) seen.add(md.slot);
+          continue;
+        }
         seen.add(md.slot);
-        if (reuse) continue;
         const vc = md.vCount >>> 0;
         const vOff = md.vOff >>> 0;
         if (vc === 0 || !jointsU8 || !weightsF32 ||
@@ -2373,6 +2377,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
         instCap = ensureGlCap(instBuf, gl.ARRAY_BUFFER, instCap, ex.instCount * 80);
         gl.bufferSubData(gl.ARRAY_BUFFER, 0, mv.u8.subarray(s.inst.p, s.inst.p + ex.instCount * 80));
       }
+      if (d.v2Count > 0 || d.i2Count > 0) bindVao(null);
       if (d.v2Count > 0) {
         vb2Cap = ensureGlCap(vb2, gl.ARRAY_BUFFER, vb2Cap, d.v2Count * 20);
         gl.bufferSubData(gl.ARRAY_BUFFER, 0, mv.u8.subarray(s.v2.p, s.v2.p + d.v2Count * 20));
@@ -2875,7 +2880,11 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
       for (let i = 0; i < rtds.length; i++) {
         const rt = rtds[i];
         if (rt.passSlot < 1 || rt.passSlot > 127 || rt.physSlot < 1 || rt.physSlot > maxPhysRtd || rt.width < 1 || rt.height < 1 || rt.width > 4096 || rt.height > 4096) continue;
-        if (seenRtSlots.has(rt.physSlot)) continue;
+        if (seenRtSlots.has(rt.physSlot)) {
+          const prev = rtCache.get(rt.physSlot);
+          if (!prev || prev.w !== rt.width || prev.h !== rt.height || prev.wantHdr !== Boolean(rt.hdr && hasHdrFbo)) continue;
+          continue;
+        }
         seenRtSlots.add(rt.physSlot);
         const wantHdr = Boolean(rt.hdr && hasHdrFbo);
         let cached = rtCache.get(rt.physSlot);
@@ -2995,7 +3004,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
         const hasOv2d = (rf & 32) !== 0, hasOvSt = (rf & 64) !== 0;
         const rtHasSkyGl = (ex.hasSkybox & 1) !== 0 && (ex.hasSkybox >>> 8) === rt.passSlot;
         const hasAny3d = has3dP0 || rtHasSkyGl || has3dP1;
-        const needStClear = Boolean(cached.stencilRb && (!(rt.preserveColor || rt.preserveDepth) || !stencilInitedGl.has(rt.physSlot)));
+        let needStClear = Boolean(cached.stencilRb && (!(rt.preserveColor || rt.preserveDepth) || !stencilInitedGl.has(rt.physSlot)));
         if (!hasAny3d) {
           if (rt.depthTexSlot !== 0 && !loadDepthGl) {
             setFbo(cached.fbo); setVp(rt.width, rt.height); setDepthMask(true);
@@ -3017,7 +3026,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
           if (cBits !== 0) gl.clear(cBits);
           if (hasBg2d) {
             setFbo(cached.colorFbo);
-            if (hasBgSt && needStClear) { setStencilMask(0xFF); gl.clearStencil(0); gl.clear(gl.STENCIL_BUFFER_BIT); stencilInitedGl.add(rt.physSlot); }
+            if (hasBgSt && needStClear) { setStencilMask(0xFF); gl.clearStencil(0); gl.clear(gl.STENCIL_BUFFER_BIT); stencilInitedGl.add(rt.physSlot); needStClear = false; }
             emit2dAndPfxGl(rt.passSlot, rt.physSlot, rt.width, rt.height, -1.0, false, depthMapGl, cached.hdr, cached.colorFbo);
             setFbo(cached.fbo);
           }

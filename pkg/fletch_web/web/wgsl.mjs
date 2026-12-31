@@ -1576,10 +1576,11 @@ export function createM15WebGpuPipelines(device, mods, layouts) {
     if (!p) {
       const entryPt = isSkinned ? "vs_3d_skin_inst" : (hasInst ? "vs_3d_inst" : "vs_3d");
       const bufs = isSkinned ? [v3Layout, instLayout, skinLayout] : (hasInst ? [v3Layout, instLayout] : [v3Layout]);
+      const bi = (blendIdx >= 0 && blendIdx < 7) ? blendIdx : 0;
       p = device.createRenderPipeline({
         layout: isSkinned ? dynSkinPipe3Layout : dynPipe3Layout,
         vertex: { module: mod3, entryPoint: entryPt, buffers: bufs },
-        fragment: { module: mod3, entryPoint: isVlit ? "fs_3d_vlit" : "fs_3d", targets: [blendIdx === 4 ? { format: fmt } : { format: fmt, blend: M15_WEBGPU_BLENDS[blendIdx] }] },
+        fragment: { module: mod3, entryPoint: isVlit ? "fs_3d_vlit" : "fs_3d", targets: [bi === 4 ? { format: fmt } : { format: fmt, blend: M15_WEBGPU_BLENDS[bi] }] },
         primitive: { topology: "triangle-list", frontFace: "ccw", cullMode: gpuCullModes[cm] || "none" },
         depthStencil: { format: depthFmt, depthWriteEnabled: !dnw, depthCompare: gpuDepthCmps[dt] || "less" },
       });
@@ -1754,10 +1755,11 @@ export function createM15CustomShaderPipes(device, layouts, caches) {
           ? (entry.usesTangent ? [v3Layout, instLayout, tangLayout] : [v3Layout, instLayout])
           : (entry.usesTangent ? [v3Layout, tangLayout] : [v3Layout]);
       const entryPt = useSkin ? "vs_c3d_skin_inst" : (hasInst ? "vs_c3d_inst" : "vs_c3d");
+      const bi = (blendIdx >= 0 && blendIdx < 7) ? blendIdx : 0;
       p = device.createRenderPipeline({
         layout: useSkin ? c3dSkinPipeLayout : c3dPipeLayout,
         vertex: { module: entry.mod, entryPoint: entryPt, buffers: bufs },
-        fragment: { module: entry.mod, entryPoint: "fs_c3d", targets: [blendIdx === 4 ? { format: fmt } : { format: fmt, blend: M15_WEBGPU_BLENDS[blendIdx] }] },
+        fragment: { module: entry.mod, entryPoint: "fs_c3d", targets: [bi === 4 ? { format: fmt } : { format: fmt, blend: M15_WEBGPU_BLENDS[bi] }] },
         primitive: { topology: "triangle-list", frontFace: "ccw", cullMode: gpuCullModes[cm] || "none" },
         depthStencil: { format: depthFmt, depthWriteEnabled: !dnw, depthCompare: gpuDepthCmps[dt] || "less" },
       });

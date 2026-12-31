@@ -408,7 +408,7 @@ pub fn terra_web_frame(
     mut out_sky: fletch_web.WebSkyboxUniforms,
     mut out_ext_hdr: fletch_web.WebM15ExtHeader,
 ) -> u32 {
-    if w == 0u32 || h == 0u32 { return 0u32 }
+    if w == 0u32 || h == 0u32 || w > 16384u32 || h > 16384u32 { return 0u32 }
     let norm_seed = if state.seed == 0u32 { 42u32 } else { state.seed }
     let world = if (input.key_pressed_mask & 256u32) != 0u32 {
         let fresh = terra_core.TerraWorld.new(norm_seed.to_u64())
@@ -498,7 +498,7 @@ pub fn terra_web_frame_v2(
     mut out_ext_hdr: fletch_web.WebM15ExtHeader,
     mut out_ext3d: fletch_web.WebExt3DUniforms,
 ) -> u32 {
-    if w == 0u32 || h == 0u32 { return 0u32 }
+    if w == 0u32 || h == 0u32 || w > 16384u32 || h > 16384u32 { return 0u32 }
     let norm_seed = if state.seed == 0u32 { 42u32 } else { state.seed }
     let world = if (input.key_pressed_mask & 256u32) != 0u32 {
         let fresh = terra_core.TerraWorld.new(norm_seed.to_u64())
@@ -698,7 +698,7 @@ priv struct TerraWebSession {
 /// Creates a persistent Terra Bot HDR v2 session holding static meshes, PBR textures, and render targets.
 @export("terra_web_session_create")
 pub fn terra_web_session_create(seed: u32, w: u32, h: u32) -> u64 {
-    if w == 0u32 || h == 0u32 || w > 16384u32 || h > 16384u32 { return 0u64 }
+    if w == 0u32 || h == 0u32 || w > 4096u32 || h > 4096u32 { return 0u64 }
     let eff_seed = if seed == 0u32 { 42u32 } else { seed }
     let gpu = fletch_web.WebGpuPassLiteHandle.new(w, h)
     if !gpu.is_valid() { return 0u64 }
@@ -759,6 +759,23 @@ pub fn terra_web_session_create(seed: u32, w: u32, h: u32) -> u64 {
         let a = terra_core.TerraAssets.create_v2(world, dust_tex)
         let rt = terra_core.TerraV2RenderTargets.create(w, h)
         (move p, move a, move rt)
+    }
+    if !rts.is_valid() {
+        provide { fletch_web.GpuPassCanvasLiteFromHandle(gpu) } {
+            rts.destroy()
+            assets.destroy()
+            fletch_2d.unload_texture(pack.env_tex)
+            fletch_2d.unload_texture(pack.mech_maps.metallic_roughness_map)
+            fletch_2d.unload_texture(pack.mech_maps.normal_map)
+            fletch_2d.unload_texture(pack.crate_maps.metallic_roughness_map)
+            fletch_2d.unload_texture(pack.crate_maps.normal_map)
+            fletch_2d.unload_texture(pack.crate_tex)
+            fletch_2d.unload_texture(pack.terrain_maps.metallic_roughness_map)
+            fletch_2d.unload_texture(pack.terrain_maps.normal_map)
+            fletch_2d.unload_texture(pack.terrain_tex)
+        }
+        gpu.destroy()
+        return 0u64
     }
     std.hot.box_new<TerraWebSession>(TerraWebSession {
         gpu,
@@ -837,49 +854,66 @@ pub fn terra_web_session_frame_v2(
             }
         }
     }
-    let paused = std.f32.is_finite(dt) && dt == 0.0f32
+    let paused = !std.f32.is_finite(dt) || dt <= 0.0f32
     if !paused {
-        let safe_dt = if std.f32.is_finite(dt) && dt > 0.0f32 { std.f32.clamp(dt, 0.0f32, 0.05f32) } else { 1.0f32 / 60.0f32 }
+        let safe_dt = std.f32.clamp(dt, 0.0f32, 0.05f32)
         let _ = sess.world.step_fixed(mx, mz, turn, safe_dt)
     }
     push_web_hud_trail(mut sess.world, w, h)
     let tex_cached = (input.key_mask & KEY_TEX_CACHED) != 0u32
     let (ok, vis_chunks) = provide { fletch_web.GpuPassCanvasLiteFromHandle(sess.gpu) } {
-        if w != sess.rts.width || h != sess.rts.height {
-            sess.rts.destroy()
-            sess.rts = terra_core.TerraV2RenderTargets.create(w, h)
-            fletch_web.FrameControl.resize(w, h)
+        let resized_ok = if w != sess.rts.width || h != sess.rts.height {
+            if w > 4096u32 || h > 4096u32 {
+                false
+            } else {
+                let new_rts = terra_core.TerraV2RenderTargets.create(w, h)
+                if !new_rts.is_valid() {
+                    new_rts.destroy()
+                    false
+                } else {
+                    sess.rts.destroy()
+                    sess.rts = move new_rts
+                    fletch_web.FrameControl.resize(w, h)
+                    true
+                }
+            }
+        } else {
+            true
         }
-        if !tex_cached && sess.warm_synced {
-            fletch_web.FrameControl.invalidate_gpu_caches()
-            sess.warm_synced = false
-        }
-        fletch_web.FrameControl.reset_frame()
-        let vc = sess.rts.render(sess.world, mut sess.assets, orbit_yaw, orbit_pitch, orbit_zoom, (extra_flags & 1u32) != 0u32, sess.pack)
-        let ok_base = fletch_web.FrameControl.export_frame(
-            mut out_v3, mut out_i3, mut out_d3, mut out_u3,
-            mut out_v2, mut out_i2, mut out_d2, mut out_tex_desc, mut out_tex_px, mut out_hdr,
-        )
-        let ok_ext = if ok_base != 0u32 {
-            fletch_web.FrameControl.export_m15_ext(
-                mut out_shadow_d3, mut out_d3_ex, mut out_inst, mut out_d2_ex,
-                mut out_rt_desc, mut out_postfx, mut out_env, mut out_sky, mut out_ext_hdr,
+        if !resized_ok {
+            (0u32, 0u32)
+        } else {
+            if !tex_cached && sess.warm_synced {
+                fletch_web.FrameControl.invalidate_gpu_caches()
+                sess.warm_synced = false
+            }
+            fletch_web.FrameControl.reset_frame()
+            let vc = sess.rts.render(sess.world, mut sess.assets, orbit_yaw, orbit_pitch, orbit_zoom, (extra_flags & 1u32) != 0u32, sess.pack)
+            let ok_base = fletch_web.FrameControl.export_frame(
+                mut out_v3, mut out_i3, mut out_d3, mut out_u3,
+                mut out_v2, mut out_i2, mut out_d2, mut out_tex_desc, mut out_tex_px, mut out_hdr,
             )
-        } else {
-            0u32
+            let ok_ext = if ok_base != 0u32 {
+                fletch_web.FrameControl.export_m15_ext(
+                    mut out_shadow_d3, mut out_d3_ex, mut out_inst, mut out_d2_ex,
+                    mut out_rt_desc, mut out_postfx, mut out_env, mut out_sky, mut out_ext_hdr,
+                )
+            } else {
+                0u32
+            }
+            let ok_e3d = if ok_ext != 0u32 {
+                fletch_web.FrameControl.export_ext_3d(mut out_ext3d)
+            } else {
+                0u32
+            }
+            let done = if ok_base != 0u32 && ok_ext != 0u32 && ok_e3d != 0u32 {
+                sess.warm_synced = true
+                1u32
+            } else {
+                0u32
+            }
+            (done, vc)
         }
-        let ok_e3d = if ok_ext != 0u32 {
-            fletch_web.FrameControl.export_ext_3d(mut out_ext3d)
-        } else {
-            0u32
-        }
-        let done = if ok_base != 0u32 && ok_ext != 0u32 && ok_e3d != 0u32 {
-            sess.warm_synced = true
-            1u32
-        } else {
-            0u32
-        }
-        (done, vc)
     }
     if ok != 0u32 {
         state = pack_state(sess.world, sess.seed, state.audio_phase_l, state.audio_phase_r, state.audio_phase_lfo)

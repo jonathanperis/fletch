@@ -515,6 +515,8 @@ static void fletch_mac_stop_haptic_player(id __strong *slot);
 - (CALayer *)makeBackingLayer {
     CAMetalLayer *layer = [CAMetalLayer layer];
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    // Kept readable upfront so synchronous frame-1 readback and screen-grab work without a drawable transition;
+    // mtl_ensure_layer_readable remains in fletch_metal_core.inc as a guard for external embedded layers.
     layer.framebufferOnly = NO;
     return layer;
 }

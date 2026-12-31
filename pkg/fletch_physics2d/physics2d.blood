@@ -2466,7 +2466,8 @@ priv fn pw2d_bullet_aabb_rem(
     let ex = ba.vel.x * rem_dt.to_f32()
     let ey = ba.vel.y * rem_dt.to_f32()
     let spin_a = if ba.fixed_rotation { 0.0f32 } else { std.f32.abs(ba.ang_vel) * rem_dt.to_f32() }
-    let rot_pad = if spin_a > 0.25f32 { std.f32.max(ab.3 - ab.1, ab.4 - ab.2) * 0.5f32 } else { 0.0f32 }
+    let arm_a = pw2d_body_aabb_drift_arm(w, ba)
+    let rot_pad = if spin_a > 0.0f32 && arm_a > 0.0f32 { arm_a * std.f32.min(spin_a, 2.0f32) } else { 0.0f32 }
     let pad = 0.1f32 * scale.to_f32() + rot_pad
     (
         true,
@@ -2881,7 +2882,8 @@ priv fn pw2d_sweep_bullet_query(
     }
     let cands: [u32; 256] = [0u32; 256]
     let ex = ba.vel.x * rem_dt_i; let ey = ba.vel.y * rem_dt_i
-    let rot_pad = if spin_a_rem > 0.25f32 { std.f32.max(ab.3 - ab.1, ab.4 - ab.2) * 0.5f32 } else { 0.0f32 }
+    let arm_a = pw2d_body_aabb_drift_arm(w, ba)
+    let rot_pad = if spin_a_rem > 0.0f32 && arm_a > 0.0f32 { arm_a * std.f32.min(spin_a_rem, 2.0f32) } else { 0.0f32 }
     let pad = 0.1f32 * scale.to_f32() + rot_pad
     let qx0 = std.f32.min(ab.1, ab.1 + ex) - pad
     let qy0 = std.f32.min(ab.2, ab.2 + ey) - pad
@@ -2917,10 +2919,13 @@ priv fn pw2d_sweep_bullet_query(
             if !abb.0 { continue }
             let rem_dt_j = std.f64.max(0.0, 1.0 - t_j) * dt64
             let jex = bb.vel.x * rem_dt_j.to_f32(); let jey = bb.vel.y * rem_dt_j.to_f32()
-            let jx0 = std.f32.min(abb.1, abb.1 + jex)
-            let jy0 = std.f32.min(abb.2, abb.2 + jey)
-            let jx1 = std.f32.max(abb.3, abb.3 + jex)
-            let jy1 = std.f32.max(abb.4, abb.4 + jey)
+            let spin_b = if bb.fixed_rotation { 0.0f32 } else { std.f32.abs(bb.ang_vel) * rem_dt_j.to_f32() }
+            let arm_b = pw2d_body_aabb_drift_arm(w, bb)
+            let jrot = if spin_b > 0.0f32 && arm_b > 0.0f32 { arm_b * std.f32.min(spin_b, 2.0f32) } else { 0.0f32 }
+            let jx0 = std.f32.min(abb.1, abb.1 + jex) - jrot
+            let jy0 = std.f32.min(abb.2, abb.2 + jey) - jrot
+            let jx1 = std.f32.max(abb.3, abb.3 + jex) + jrot
+            let jy1 = std.f32.max(abb.4, abb.4 + jey) + jrot
             if jx1 < qx0 || jx0 > qx1 || jy1 < qy0 || jy0 > qy1 { continue }
         }
         let (ok, is_sens) = pw2d_can_pair_bodies(ba, bb)
@@ -4947,7 +4952,8 @@ priv fn pw2d_collect_broadphase_contacts(mut w: PhysicsWorld2D, grav: math.Vec2,
             w.aabb_x0[i] = ab_s.1; w.aabb_y0[i] = ab_s.2; w.aabb_x1[i] = ab_s.3; w.aabb_y1[i] = ab_s.4
             if ab_s.0 {
                 let spin = if b.fixed_rotation { 0.0f32 } else { std.f32.abs(b.ang_vel) * dt }
-                let rot_pad = if spin > 0.25f32 { std.f32.max(ab_s.3 - ab_s.1, ab_s.4 - ab_s.2) * 0.5f32 } else { 0.0f32 }
+                let arm_b = pw2d_body_aabb_drift_arm(w, b)
+                let rot_pad = if spin > 0.0f32 && arm_b > 0.0f32 { arm_b * std.f32.min(spin, 2.0f32) } else { 0.0f32 }
                 let pad = spec_pad + rot_pad
                 w.broadphase.update_body(i.to_u32(), pw2d_tree_kind(b.kind), ab_s.1 - pad, ab_s.2 - pad, ab_s.3 + pad, ab_s.4 + pad, b.vel.x * dt, b.vel.y * dt, !b.is_sleeping)
             }
@@ -5502,7 +5508,9 @@ priv fn pw2d_ray_body(w: view PhysicsWorld2D, b: view Body2D, orig: Vec2D, ndir:
             (r.0, r.2, r.3)
         }
         .Box { half_w, half_h } => {
-            if radius == 0.0 && std.f32.is_finite(half_w) && std.f32.is_finite(half_h) && half_w > 0.0f32 && half_h > 0.0f32 {
+            let near_axis_b = (std.f64.abs(ndir.x) > 0.0 && std.f64.abs(ndir.x) < 1e-6) || (std.f64.abs(ndir.y) > 0.0 && std.f64.abs(ndir.y) < 1e-6)
+            let rel_mag = std.f64.max(std.f64.abs(orig.x - bp.x), std.f64.abs(orig.y - bp.y))
+            if radius == 0.0 && !near_axis_b && rel_mag <= 1e5 && best_d <= 1e6 && std.f32.is_finite(half_w) && std.f32.is_finite(half_h) && half_w > 0.0f32 && half_h > 0.0f32 {
                 let rel_x = (orig.x - bp.x).to_f32()
                 let rel_y = (orig.y - bp.y).to_f32()
                 let cf = b.rot_c
@@ -5620,7 +5628,9 @@ pub fn PhysicsWorld2D.circle_cast(
     let r64 = radius.to_f64()
     let best = RayHit2D.MISS
     let best_d = max_dist.to_f64()
-    if w.bodies.len() > 16u64 {
+    let near_axis = (std.f32.abs(ndir.x) > 0.0f32 && std.f32.abs(ndir.x) < 1e-6f32)
+        || (std.f32.abs(ndir.y) > 0.0f32 && std.f32.abs(ndir.y) < 1e-6f32)
+    if w.bodies.len() > 16u64 && !near_axis && max_dist <= 1e6f32 && origin.length() <= 1e5f32 {
         let ex = origin.x + ndir.x * max_dist
         let ey = origin.y + ndir.y * max_dist
         let pad = radius + 0.01f32
@@ -5689,7 +5699,9 @@ pub fn PhysicsWorld2D.raycast(
     let d64 = v2d_from(ndir)
     let best = RayHit2D.MISS
     let best_d = max_dist.to_f64()
-    if w.bodies.len() > 16u64 {
+    let near_axis = (std.f32.abs(ndir.x) > 0.0f32 && std.f32.abs(ndir.x) < 1e-6f32)
+        || (std.f32.abs(ndir.y) > 0.0f32 && std.f32.abs(ndir.y) < 1e-6f32)
+    if w.bodies.len() > 16u64 && !near_axis && max_dist <= 1e6f32 && origin.length() <= 1e5f32 {
         let inv_dx = pw2d_safe_inv_dir(ndir.x)
         let inv_dy = pw2d_safe_inv_dir(ndir.y)
         let cands: [u32; 256] = [0u32; 256]
