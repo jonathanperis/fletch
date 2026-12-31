@@ -1450,7 +1450,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
   const INV_DEPTH = [gl.DEPTH_ATTACHMENT];
   const gs = {
     prog: null, vao: undefined, fbo: undefined, vpW: -1, vpH: -1,
-    blend: -1, stMode: -1, stRef: -1, cMask: -1, stMask: -1,
+    blend: -1, blendEq: -1, stMode: -1, stRef: -1, cMask: -1, stMask: -1,
     depthTest: -1, depthMask: -1, depthFunc: 0,
     cull: -1, frontFace: 0, scOn: -1, scX: -1, scY: -1, scW: -1, scH: -1,
     actTex: -1, tex: new Array(12), smp: new Array(12),
@@ -1460,7 +1460,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
   };
   const resetGlState = () => {
     gs.prog = null; gs.vao = undefined; gs.fbo = undefined; gs.vpW = gs.vpH = -1;
-    gs.blend = gs.stMode = gs.stRef = gs.cMask = gs.stMask = -1;
+    gs.blend = gs.blendEq = gs.stMode = gs.stRef = gs.cMask = gs.stMask = -1;
     gs.depthTest = gs.depthMask = gs.cull = gs.scOn = -1; gs.depthFunc = gs.frontFace = 0;
     gs.scX = gs.scY = gs.scW = gs.scH = -1; gs.actTex = -1;
     gs.tex.fill(undefined); gs.smp.fill(undefined);
@@ -1521,11 +1521,17 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
     }
     if (prev === -1 || prev === 4) gl.enable(gl.BLEND);
     if (idx === 6) {
-      gl.blendEquationSeparate(gl.FUNC_REVERSE_SUBTRACT, gl.FUNC_ADD);
+      if (gs.blendEq !== gl.FUNC_REVERSE_SUBTRACT) {
+        gl.blendEquationSeparate(gl.FUNC_REVERSE_SUBTRACT, gl.FUNC_ADD);
+        gs.blendEq = gl.FUNC_REVERSE_SUBTRACT;
+      }
       gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE, gl.ZERO, gl.ONE);
       return;
     }
-    if (prev === -1 || prev === 6) gl.blendEquationSeparate(gl.FUNC_ADD, gl.FUNC_ADD);
+    if (gs.blendEq !== gl.FUNC_ADD) {
+      gl.blendEquationSeparate(gl.FUNC_ADD, gl.FUNC_ADD);
+      gs.blendEq = gl.FUNC_ADD;
+    }
     if (idx === 1) gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE, gl.ZERO, gl.ONE);
     else if (idx === 2) gl.blendFuncSeparate(gl.DST_COLOR, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
     else if (idx === 3) gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
