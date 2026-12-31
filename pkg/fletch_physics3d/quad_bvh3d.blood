@@ -448,9 +448,10 @@ pub fn QuadBvh3D.rebuild_from_items(mut tree: QuadBvh3D) {
 priv fn quad_bvh3d_refit_from_items(mut tree: QuadBvh3D) -> bool {
     let n = tree.items.len()
     let nl = tree.nodes.len()
-    if n == 0u64 || n != tree.leaf_count || nl == 0u64 || tree.root == QUAD_BVH_NONE || tree.item_node.len() < n || tree.item_lane.len() < n || tree.node_parent.len() < nl {
+    if n == 0u64 || n != tree.leaf_count || nl == 0u64 || tree.root != 0u32 || tree.item_node.len() < n || tree.item_lane.len() < n || tree.node_parent.len() < nl || tree.node_parent_lane.len() < nl {
         return false
     }
+    // Validate every item and parent-link before mutating any node.
     for i in 0..n {
         let it = tree.items[i]
         if !quad_item_finite(it) { return false }
@@ -458,6 +459,18 @@ priv fn quad_bvh3d_refit_from_items(mut tree: QuadBvh3D) -> bool {
         let lane = tree.item_lane[i].to_u64()
         if ni >= nl || lane >= 4u64 { return false }
         if tree.nodes[ni].child[lane] != (QUAD_BVH_LEAF_BIT | it.slot) { return false }
+    }
+    let chk_ni = nl
+    while chk_ni > 1u64 {
+        chk_ni = chk_ni - 1u64
+        let p = tree.node_parent[chk_ni]
+        if p == QUAD_BVH_NONE || p.to_u64() >= chk_ni { return false }
+        if tree.node_parent_lane[chk_ni].to_u64() >= 4u64 { return false }
+    }
+    for i in 0..n {
+        let it = tree.items[i]
+        let ni = tree.item_node[i].to_u64()
+        let lane = tree.item_lane[i].to_u64()
         tree.nodes[ni].min_x[lane] = it.min_x
         tree.nodes[ni].max_x[lane] = it.max_x
         tree.nodes[ni].min_y[lane] = it.min_y
@@ -469,11 +482,9 @@ priv fn quad_bvh3d_refit_from_items(mut tree: QuadBvh3D) -> bool {
     while ni > 1u64 {
         ni = ni - 1u64
         let p = tree.node_parent[ni]
-        if p == QUAD_BVH_NONE || p.to_u64() >= ni { continue }
         let plane = tree.node_parent_lane[ni].to_u64()
-        if plane >= 4u64 { continue }
-        let mnx = 1e30f32; let mny = 1e30f32; let mnz = 1e30f32
-        let mxx = -1e30f32; let mxy = -1e30f32; let mxz = -1e30f32
+        let mnx = std.f32.MAX; let mny = std.f32.MAX; let mnz = std.f32.MAX
+        let mxx = -std.f32.MAX; let mxy = -std.f32.MAX; let mxz = -std.f32.MAX
         for k in 0..4u64 {
             if tree.nodes[ni].child[k] == QUAD_BVH_NONE { continue }
             if tree.nodes[ni].min_x[k] < mnx { mnx = tree.nodes[ni].min_x[k] }
@@ -616,23 +627,25 @@ pub fn quad_bvh3d_query_ray(
     let zero_v = std.simd.f32x4.splat(0.0f32)
     let max_t_v = std.simd.f32x4.splat(max_t)
     let gamma3_v = std.simd.f32x4.splat(1.0000004f32)
+    let orig_slop = std.simd.f32x4.splat(std.f32.max(std.f32.abs(origin.x), std.f32.max(std.f32.abs(origin.y), std.f32.abs(origin.z))) * 1e-5f32)
     let all_true = std.simd.boolx4.splat(true)
 
     let stack: [u32; 128] = [0u32; 128]
     stack[0u64] = root
     let sp: u64 = 1u64
     let out_n: u64 = 0u64
+    let overflowed = false
     while sp > 0u64 && sp <= QUAD_BVH_STACK_CAP && out_n < out_cap {
         sp = sp - 1u64
         let ni = stack[sp].to_u64()
         if ni >= n_len { continue }
         let nd = nodes[ni]
-        let mnx = std.simd.f32x4.from_array(nd.min_x)
-        let mxx = std.simd.f32x4.from_array(nd.max_x)
-        let mny = std.simd.f32x4.from_array(nd.min_y)
-        let mxy = std.simd.f32x4.from_array(nd.max_y)
-        let mnz = std.simd.f32x4.from_array(nd.min_z)
-        let mxz = std.simd.f32x4.from_array(nd.max_z)
+        let mnx = std.simd.f32x4.sub(std.simd.f32x4.from_array(nd.min_x), orig_slop)
+        let mxx = std.simd.f32x4.add(std.simd.f32x4.from_array(nd.max_x), orig_slop)
+        let mny = std.simd.f32x4.sub(std.simd.f32x4.from_array(nd.min_y), orig_slop)
+        let mxy = std.simd.f32x4.add(std.simd.f32x4.from_array(nd.max_y), orig_slop)
+        let mnz = std.simd.f32x4.sub(std.simd.f32x4.from_array(nd.min_z), orig_slop)
+        let mxz = std.simd.f32x4.add(std.simd.f32x4.from_array(nd.max_z), orig_slop)
 
         let tx0 = std.simd.f32x4.mul(std.simd.f32x4.sub(mnx, ox_v), idx_v)
         let tx1 = std.simd.f32x4.mul(std.simd.f32x4.sub(mxx, ox_v), idx_v)
@@ -698,12 +711,30 @@ pub fn quad_bvh3d_query_ray(
         for pi in 0..pend_n {
             if pi < 4u64 {
                 if sp >= QUAD_BVH_STACK_CAP {
-                    return out_n
+                    overflowed = true
+                    break
                 }
                 stack[sp] = pend_c[pi]
                 sp = sp + 1u64
             }
         }
+        if overflowed { break }
+    }
+    if overflowed {
+        let lin_n: u64 = 0u64
+        for ni in 0..n_len {
+            if lin_n >= out_cap { break }
+            let nd = nodes[ni]
+            for k in 0..4u64 {
+                if lin_n >= out_cap { break }
+                let ch = nd.child[k]
+                if ch != QUAD_BVH_NONE && (ch & QUAD_BVH_LEAF_BIT) != 0u32 {
+                    out_slots[lin_n] = ch & QUAD_BVH_SLOT_MASK
+                    lin_n = lin_n + 1u64
+                }
+            }
+        }
+        return lin_n
     }
     out_n
 }

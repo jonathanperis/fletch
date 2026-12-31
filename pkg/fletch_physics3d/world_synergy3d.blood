@@ -1377,8 +1377,11 @@ priv fn cw3d_sweep_single_bullet_unified(mut pw: PhysicsWorld3D, mut cw: Collisi
     if best_t > 0.0 {
         let (mn0, mx0) = body_world_aabb(p0, q0, ba.shape, ba.bound_center_local, ba.bound_half_extents)
         let (mn1, mx1) = body_world_aabb(p1, ba.rot, ba.shape, ba.bound_center_local, ba.bound_half_extents)
-        let smin = math.Vec3.new(std.f32.min(mn0.x, mn1.x) - 0.5f32, std.f32.min(mn0.y, mn1.y) - 0.5f32, std.f32.min(mn0.z, mn1.z) - 0.5f32)
-        let smax = math.Vec3.new(std.f32.max(mx0.x, mx1.x) + 0.5f32, std.f32.max(mx0.y, mx1.y) + 0.5f32, std.f32.max(mx0.z, mx1.z) + 0.5f32)
+        let arm_a = body3d_ang_drift_arm(ba)
+        let rot_pad_a = quat_ang_drift(ba.rot, q0) * (if arm_a > 0.0f32 { arm_a } else { 0.0f32 })
+        let pad_a = 0.5f32 + rot_pad_a
+        let smin = math.Vec3.new(std.f32.min(mn0.x, mn1.x) - pad_a, std.f32.min(mn0.y, mn1.y) - pad_a, std.f32.min(mn0.z, mn1.z) - pad_a)
+        let smax = math.Vec3.new(std.f32.max(mx0.x, mx1.x) + pad_a, std.f32.max(mx0.y, mx1.y) + pad_a, std.f32.max(mx0.z, mx1.z) + pad_a)
         let sa = if bi < m_len { cw.body_mirror_scratch[bi] } else { 0xFFFFFFFFu32 }
         let static_overflow = false
         if pw.static_tree.root != QUAD_BVH_NONE {
@@ -1444,14 +1447,17 @@ priv fn cw3d_sweep_single_bullet_unified(mut pw: PhysicsWorld3D, mut cw: Collisi
                 if !bb.alive || bb.is_sensor { continue }
                 if (ba.layer & bb.mask) == 0u32 || (bb.layer & ba.mask) == 0u32 { continue }
                 if bj < pw.body_aabb_min.len() && bj < pw.prev_pos.len() && bj < pw.prev_rot.len() {
-                    let bmn = pw.body_aabb_min[bj]
-                    let bmx = pw.body_aabb_max[bj]
-                    let rot_pad = quat_ang_drift(bb.rot, pw.prev_rot[bj]) * body3d_ang_drift_arm(bb)
-                    let pdx = std.f32.abs(bb.pos.x - pw.prev_pos[bj].x) + rot_pad + 0.05f32
-                    let pdy = std.f32.abs(bb.pos.y - pw.prev_pos[bj].y) + rot_pad + 0.05f32
-                    let pdz = std.f32.abs(bb.pos.z - pw.prev_pos[bj].z) + rot_pad + 0.05f32
-                    if bmx.x + pdx < smin.x || bmn.x - pdx > smax.x || bmx.y + pdy < smin.y || bmn.y - pdy > smax.y || bmx.z + pdz < smin.z || bmn.z - pdz > smax.z {
-                        continue
+                    let arm_b = body3d_ang_drift_arm(bb)
+                    if arm_b >= 0.0f32 {
+                        let bmn = pw.body_aabb_min[bj]
+                        let bmx = pw.body_aabb_max[bj]
+                        let rot_pad = quat_ang_drift(bb.rot, pw.prev_rot[bj]) * arm_b
+                        let pdx = std.f32.abs(bb.pos.x - pw.prev_pos[bj].x) + rot_pad + 0.05f32
+                        let pdy = std.f32.abs(bb.pos.y - pw.prev_pos[bj].y) + rot_pad + 0.05f32
+                        let pdz = std.f32.abs(bb.pos.z - pw.prev_pos[bj].z) + rot_pad + 0.05f32
+                        if bmx.x + pdx < smin.x || bmn.x - pdx > smax.x || bmx.y + pdy < smin.y || bmn.y - pdy > smax.y || bmx.z + pdz < smin.z || bmn.z - pdz > smax.z {
+                            continue
+                        }
                     }
                 }
                 if pair_blocked_by_joint(pw, bi, bj) { continue }
@@ -1734,14 +1740,32 @@ pub fn PhysicsWorld3D.step_with_collision(
         if body_filter.is_disabled() || body_filter.is_sensor() { continue }
         if cw.static_bvh_nodes.len() > 0u64 {
             let nc = collision3d_bvh_aabb_candidates(cw.static_bvh_nodes, cw.static_slot_ids, bmin, bmax, mut cw.cand_scratch)
-            for ci in 0..nc {
-                try_push_world_slot_3d(pw, bi, cw.cand_scratch[ci].to_u64(), bmin, bmax, body_filter, has_mirror, body_surface, max_wc, mut cw, mut wc_truncated)
+            if nc >= cw.cand_scratch.len() {
+                for si in 0..cw.static_slot_ids.len() {
+                    try_push_world_slot_3d(pw, bi, cw.static_slot_ids[si].to_u64(), bmin, bmax, body_filter, has_mirror, body_surface, max_wc, mut cw, mut wc_truncated)
+                }
+            } else {
+                for ci in 0..nc {
+                    try_push_world_slot_3d(pw, bi, cw.cand_scratch[ci].to_u64(), bmin, bmax, body_filter, has_mirror, body_surface, max_wc, mut cw, mut wc_truncated)
+                }
             }
         }
         if !cw.dyn_dirty && cw.dyn_bvh.root != DYN_BVH_NONE && cw.dyn_bvh.nodes.len() > 0u64 {
             let dn = collision3d_dyn_bvh_aabb_candidates(cw.dyn_bvh.nodes, cw.dyn_bvh.root, bmin, bmax, mut cw.cand_scratch)
-            for ci in 0..dn {
-                try_push_world_slot_3d(pw, bi, cw.cand_scratch[ci].to_u64(), bmin, bmax, body_filter, has_mirror, body_surface, max_wc, mut cw, mut wc_truncated)
+            if dn >= cw.cand_scratch.len() {
+                for ei in 0..cw.dyn_count {
+                    if ei >= cw.dyn_entries.len() { break }
+                    let e = cw.dyn_entries[ei]
+                    if e.min_x > bmax.x { break }
+                    if e.max_x < bmin.x || e.max_y < bmin.y || e.min_y > bmax.y || e.max_z < bmin.z || e.min_z > bmax.z {
+                        continue
+                    }
+                    try_push_world_slot_3d(pw, bi, e.slot.to_u64(), bmin, bmax, body_filter, has_mirror, body_surface, max_wc, mut cw, mut wc_truncated)
+                }
+            } else {
+                for ci in 0..dn {
+                    try_push_world_slot_3d(pw, bi, cw.cand_scratch[ci].to_u64(), bmin, bmax, body_filter, has_mirror, body_surface, max_wc, mut cw, mut wc_truncated)
+                }
             }
         } else {
             for ei in 0..cw.dyn_count {
