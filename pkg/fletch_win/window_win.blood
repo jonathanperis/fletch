@@ -29,7 +29,7 @@ pub struct WinContext {
     pub shader_frame_scratch: Vec<u8>
     pub shader_params_scratch: Vec<u8>
     pub shader3d_params_scratch: Vec<u8>
-    pub skin_scratch: [f32; 1024] = [0.0f32; 1024]
+    pub skin_scratch: Vec<f32>
     pub cmd_scratch: Vec<WinDrawCmd>
     pub event_scratch: Vec<WinEvent>
     pub gamepad_scratch: Vec<WinGamepad>
@@ -79,6 +79,7 @@ priv fn build_win_context(handle: u64, offscreen: bool, width: u32, height: u32)
         shader_frame_scratch: Vec.with_capacity_u8(32u64),
         shader_params_scratch: Vec.with_capacity_u8(256u64),
         shader3d_params_scratch: Vec.with_capacity_u8(1024u64),
+        skin_scratch: Vec.filled(1024u64, 0.0f32),
         cmd_scratch,
         event_scratch,
         gamepad_scratch,
@@ -867,6 +868,9 @@ pub fn WinContext.draw_mesh_gpu_skinned_instanced(
     if ctx.frame_failed { return }
     let u = ctx.resolve_uniforms_3d(cam, aw, ah)
     let flen = skin_mats.len() * 16u64
+    if ctx.skin_scratch.len() < flen {
+        ctx.skin_scratch = Vec.filled(flen, 0.0f32)
+    }
     let packed = fletch_3d.pack_skin_palette_into(skin_mats, mut ctx.skin_scratch[0u64..flen])
     if packed == 0u32 && skin_mats.len() > 0u64 {
         ctx.frame_failed = true
@@ -1570,16 +1574,25 @@ pub service fletch_win.WindowControl {
     fn try_recover_device() -> bool
 }
 
-priv fn new_win_offscreen_state(width: u32, height: u32) -> Shared<Mutex<WinContext>> needs { WinSys } {
-    Shared.new_mutex(WinContext.new_offscreen(width, height))
+priv fn new_win_offscreen_state(width: u32, height: u32) -> Shared<Mutex<Vec<WinContext>>> needs { WinSys } {
+    let v: Vec<WinContext> = Vec.with_capacity(1u64)
+    v.push(WinContext.new_offscreen(width, height))
+    Shared.new_mutex(move v)
 }
 
-priv fn new_win_window_state(title: str, width: u32, height: u32) -> Shared<Mutex<WinContext>> needs { WinSys } {
-    Shared.new_mutex(WinContext.new_window(title, width, height))
+priv fn new_win_window_state(title: str, width: u32, height: u32) -> Shared<Mutex<Vec<WinContext>>> needs { WinSys } {
+    let v: Vec<WinContext> = Vec.with_capacity(1u64)
+    v.push(WinContext.new_window(title, width, height))
+    Shared.new_mutex(move v)
 }
 
-priv fn release_win_state(move s: Shared<Mutex<WinContext>>) needs { WinSys } {
-    Shared.release_mutex_with(move s) { move ctx => ctx.destroy() }
+priv fn release_win_state(move s: Shared<Mutex<Vec<WinContext>>>) needs { WinSys } {
+    Shared.release_mutex_with(move s) { move v =>
+        match v.try_pop() {
+            .Some(ctx) => ctx.destroy(),
+            .None => {},
+        }
+    }
 }
 
 /// Flushes pending draws and activates the specified `Camera2D` transform.
@@ -1788,382 +1801,382 @@ priv fn WinContext.present_frame_impl(mut ctx: WinContext) needs { WinSys } {
 
 /// Offscreen D3D11 renderer (auto WARP software fallback on headless Windows) implementing `Draw` + `Draw3D`.
 pub layer fletch_win.Offscreen(width: u32, height: u32): fletch_2d.Draw, fletch_3d.Draw3D, fletch_win.OffscreenControl needs { WinSys } {
-    let state: Shared<Mutex<WinContext>> = new_win_offscreen_state(width, height)
+    let state: Shared<Mutex<Vec<WinContext>>> = new_win_offscreen_state(width, height)
     defer release_win_state(move state)
-    fn width() -> u32 { Shared.with_mutex(state) { ctx => ctx.active_size().0 } }
-    fn height() -> u32 { Shared.with_mutex(state) { ctx => ctx.active_size().1 } }
-    fn clear(c: fletch_core.Rgba) { Shared.with_mutex(state) { mut ctx => ctx.clear(c) } }
-    fn begin_mode_2d(camera: fletch_core.Camera2D) { Shared.with_mutex(state) { mut ctx => ctx.begin_mode_2d(camera) } }
-    fn end_mode_2d() { Shared.with_mutex(state) { mut ctx => ctx.end_mode_2d() } }
-    fn push_triangle(v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut ctx => ctx.push_triangle_2d(v0, v1, v2, texture) } }
-    fn push_quad(v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, v3: fletch_2d.Vertex2D, texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut ctx => ctx.push_quad_2d(v0, v1, v2, v3, texture) } }
-    fn push_mesh(vertices: [fletch_2d.Vertex2D], indices: [u32], texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut ctx => ctx.push_mesh_2d(vertices, indices, texture) } }
-    fn flush() { Shared.with_mutex(state) { mut ctx => ctx.flush() } }
-    fn begin_mode_3d(camera: fletch_3d.Camera3D) { Shared.with_mutex(state) { mut ctx => ctx.begin_mode_3d_impl(camera) } }
-    fn end_mode_3d() { Shared.with_mutex(state) { mut ctx => ctx.end_mode_3d_impl() } }
-    fn set_light_3d(light: fletch_3d.DirLight) { Shared.with_mutex(state) { mut ctx => ctx.flush_3d(); ctx.batch3d.set_light(light); ctx.u3d_dirty = true } }
-    fn set_light_rig_3d(rig: fletch_3d.LightRig) { Shared.with_mutex(state) { mut ctx => ctx.flush_3d(); ctx.batch3d.set_light_rig(rig); ctx.u3d_dirty = true } }
-    fn set_material_3d(mat: fletch_3d.Material3D) { Shared.with_mutex(state) { mut ctx => ctx.flush_3d(); ctx.batch3d.set_material(mat); ctx.u3d_dirty = true } }
-    fn set_material_maps_3d(maps: fletch_3d.PbrMaterialMaps) { Shared.with_mutex(state) { mut ctx => ctx.set_material_maps_3d_impl(maps) } }
-    fn push_triangle_3d(v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut ctx => ctx.batch3d.push_triangle(v0, v1, v2, texture) } }
-    fn push_quad_3d(v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, v3: fletch_3d.Vertex3D, texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut ctx => ctx.batch3d.push_quad(v0, v1, v2, v3, texture) } }
-    fn push_mesh_3d(mesh: fletch_3d.Mesh3D, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba) { Shared.with_mutex(state) { mut ctx => ctx.push_mesh_3d_impl(mesh, transform, texture, tint) } }
-    fn flush_3d() { Shared.with_mutex(state) { mut ctx => ctx.flush_3d() } }
-    fn begin_shadow_pass_3d(config: fletch_3d.ShadowConfig) { Shared.with_mutex(state) { mut ctx => ctx.begin_shadow_pass_3d(config) } }
-    fn set_material_ext_3d(ext: fletch_3d.Material3DExt) { Shared.with_mutex(state) { mut ctx => ctx.set_material_ext_3d_impl(ext) } }
-    fn get_material_state_3d() -> (fletch_3d.Material3D, fletch_3d.PbrMaterialMaps, fletch_3d.Material3DExt) { Shared.with_mutex(state) { ctx => (ctx.batch3d.material, ctx.batch3d.pbr_maps, ctx.batch3d.material_ext) } }
-    fn set_fog_3d(fog: fletch_3d.Fog3D) { Shared.with_mutex(state) { mut ctx => ctx.set_fog_3d_impl(fog) } }
-    fn set_extra_lights_3d(extra: fletch_3d.ExtraLights3D) { Shared.with_mutex(state) { mut ctx => ctx.set_extra_lights_3d_impl(extra) } }
-    fn begin_shadow_cascade_3d(cascade: u32, config: fletch_3d.CsmShadowConfig) { Shared.with_mutex(state) { mut ctx => ctx.begin_shadow_cascade_3d(cascade, config) } }
-    fn end_shadow_pass_3d() { Shared.with_mutex(state) { mut ctx => ctx.end_shadow_pass_3d() } }
-    fn clear_shadow_map_3d() { Shared.with_mutex(state) { mut ctx => ctx.clear_shadow_map_3d() } }
-    fn set_ibl_3d(sky: fletch_3d.Skybox3D) { Shared.with_mutex(state) { mut ctx => ctx.set_ibl_3d(sky) } }
-    fn set_env_map_3d(tex: fletch_core.TextureId) { Shared.with_mutex(state) { mut ctx => ctx.set_env_map_3d(tex) } }
-    fn draw_skybox_3d(sky: fletch_3d.Skybox3D) { Shared.with_mutex(state) { mut ctx => ctx.draw_skybox_3d(sky) } }
-    fn draw_mesh_instanced_3d(mesh: fletch_3d.Mesh3D, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_instanced_3d(mesh, instances, texture) } }
-    fn load_mesh_gpu(mesh: fletch_3d.Mesh3D) -> fletch_core.GpuMeshId { Shared.with_mutex(state) { mut ctx => ctx.load_mesh_gpu(mesh) } }
-    fn update_mesh_gpu(id: fletch_core.GpuMeshId, mesh: fletch_3d.Mesh3D) -> bool { Shared.with_mutex(state) { mut ctx => ctx.update_mesh_gpu(id, mesh) } }
-    fn unload_mesh_gpu(id: fletch_core.GpuMeshId) -> bool { Shared.with_mutex(state) { mut ctx => ctx.unload_mesh_gpu(id) } }
-    fn is_mesh_gpu_valid(id: fletch_core.GpuMeshId) -> bool { Shared.with_mutex(state) { ctx => ctx.is_mesh_gpu_valid(id) } }
-    fn draw_mesh_gpu(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba) { Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu(id, transform, texture, tint) } }
-    fn draw_mesh_gpu_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_instanced(id, instances, texture) } }
-    fn set_mesh_gpu_skin(id: fletch_core.GpuMeshId, joints: [u8], weights: [f32]) -> bool { Shared.with_mutex(state) { mut ctx => ctx.set_mesh_gpu_skin(id, joints, weights) } }
-    fn draw_mesh_gpu_skinned(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba, skin_mats: [math.Mat4]) { Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_skinned(id, transform, texture, tint, skin_mats) } }
-    fn draw_mesh_gpu_skinned_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId, skin_mats: [math.Mat4]) { Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_skinned_instanced(id, instances, texture, skin_mats) } }
-    fn begin_render_state_3d(rs: fletch_core.RenderState3D) { Shared.with_mutex(state) { mut ctx => ctx.begin_render_state_3d(rs) } }
-    fn end_render_state_3d() { Shared.with_mutex(state) { mut ctx => ctx.end_render_state_3d() } }
-    fn load_shader_3d_wgsl(id: str, source: str) -> fletch_core.Shader3DId fails { fletch_2d.ShaderError } { Shared.with_mutex(state) { mut ctx => ctx.load_shader_3d_wgsl(id, source)? } }
-    fn unload_shader_3d(id: fletch_core.Shader3DId) -> bool { Shared.with_mutex(state) { mut ctx => ctx.unload_shader_3d(id) } }
-    fn is_shader_3d_valid(id: fletch_core.Shader3DId) -> bool { Shared.with_mutex(state) { ctx => ctx.shaders_3d.is_valid(id) } }
-    fn set_shader_3d_f32(id: fletch_core.Shader3DId, name: str, value: f32) -> bool { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_f32(id, name, value) } }
-    fn set_shader_3d_vec2(id: fletch_core.Shader3DId, name: str, v: math.Vec2) -> bool { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec2(id, name, v) } }
-    fn set_shader_3d_vec3(id: fletch_core.Shader3DId, name: str, v: math.Vec3) -> bool { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec3(id, name, v) } }
-    fn set_shader_3d_vec4(id: fletch_core.Shader3DId, name: str, v: math.Vec4) -> bool { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec4(id, name, v) } }
-    fn set_shader_3d_vec4_at(id: fletch_core.Shader3DId, name: str, index: u32, v: math.Vec4) -> bool { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec4_at(id, name, index, v) } }
-    fn set_shader_3d_color(id: fletch_core.Shader3DId, name: str, c: fletch_core.Rgba) -> bool { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_color(id, name, c) } }
-    fn set_shader_3d_texture(id: fletch_core.Shader3DId, tex: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { mut ctx => { let ok = ctx.shaders_3d.set_aux_texture(id, tex); if ok { ctx.c3d_slots_dirty = true }; ok } } }
-    fn set_shader_3d_texture_slot(id: fletch_core.Shader3DId, slot: u32, tex: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { mut ctx => { let ok = ctx.shaders_3d.set_aux_texture_slot(id, slot, tex); if ok { ctx.c3d_slots_dirty = true }; ok } } }
-    fn set_shader_3d_scene_depth(id: fletch_core.Shader3DId, depth_tex: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { mut ctx => { let ok = ctx.shaders_3d.set_scene_depth_texture(id, depth_tex); if ok { ctx.c3d_slots_dirty = true }; ok } } }
-    fn begin_shader_mode_3d(id: fletch_core.Shader3DId, time: f32) { Shared.with_mutex(state) { mut ctx => ctx.begin_shader_mode_3d(id, time) } }
-    fn end_shader_mode_3d() { Shared.with_mutex(state) { mut ctx => ctx.end_shader_mode_3d() } }
-    fn load_texture_from_image(img: image.Image) -> fletch_core.TextureId { Shared.with_mutex(state) { ctx => ctx.load_texture(img) } }
-    fn load_texture_srgb(img: image.Image) -> fletch_core.TextureId { Shared.with_mutex(state) { ctx => ctx.load_texture_srgb(img) } }
-    fn supports_compressed_texture(format: fletch_core.CompressedTextureFormat) -> bool { Shared.with_mutex(state) { ctx => ctx.supports_compressed_texture(format) } }
-    fn load_texture_compressed(width: u32, height: u32, format: fletch_core.CompressedTextureFormat, mip_bytes: [u8], mip_offsets: [u64], mip_sizes: [u64]) -> fletch_core.TextureId { Shared.with_mutex(state) { ctx => ctx.load_texture_compressed(width, height, format, mip_bytes, mip_offsets, mip_sizes) } }
-    fn update_texture(id: fletch_core.TextureId, img: image.Image) -> bool { Shared.with_mutex(state) { mut ctx => ctx.update_texture(id, img) } }
-    fn update_texture_rec(id: fletch_core.TextureId, rec: fletch_core.Rect, pixels: [u8]) -> bool { Shared.with_mutex(state) { mut ctx => ctx.update_texture_rec(id, rec, pixels) } }
-    fn set_texture_filter(id: fletch_core.TextureId, filter: fletch_core.TextureFilter) { Shared.with_mutex(state) { mut ctx => ctx.set_texture_filter(id, filter) } }
-    fn set_texture_wrap(id: fletch_core.TextureId, wrap: fletch_core.TextureWrap) { Shared.with_mutex(state) { mut ctx => ctx.set_texture_wrap(id, wrap) } }
-    fn set_texture_anisotropy(id: fletch_core.TextureId, max_anisotropy: u32) { Shared.with_mutex(state) { mut ctx => ctx.set_texture_anisotropy(id, max_anisotropy) } }
-    fn gen_texture_mipmaps(id: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { mut ctx => ctx.gen_texture_mipmaps(id) } }
-    fn unload_texture(id: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { mut ctx => ctx.unload_texture(id) } }
-    fn is_texture_valid(id: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { ctx => ctx.is_texture_valid(id) } }
-    fn begin_blend_mode(mode: fletch_core.BlendMode) { Shared.with_mutex(state) { mut ctx => ctx.begin_blend_mode_impl(mode) } }
-    fn end_blend_mode() { Shared.with_mutex(state) { mut ctx => ctx.end_blend_mode_impl() } }
-    fn clear_stencil(val: u8) { Shared.with_mutex(state) { mut ctx => ctx.clear_stencil_impl(val) } }
-    fn set_stencil_mode(mode: fletch_2d.StencilMode) { Shared.with_mutex(state) { mut ctx => ctx.set_stencil_mode_impl(mode) } }
-    fn stencil_mode() -> fletch_2d.StencilMode { Shared.with_mutex(state) { ctx => ctx.stencil_mode } }
-    fn begin_scissor_mode(x: i32, y: i32, w: i32, h: i32) { Shared.with_mutex(state) { mut ctx => ctx.begin_scissor_mode_impl(x, y, w, h) } }
-    fn end_scissor_mode() { Shared.with_mutex(state) { mut ctx => ctx.end_scissor_mode_impl() } }
-    fn load_render_texture(rt_w: u32, rt_h: u32) -> fletch_core.RenderTextureId { Shared.with_mutex(state) { ctx => ctx.load_render_texture(rt_w, rt_h) } }
-    fn load_render_texture_msaa(rt_w: u32, rt_h: u32, samples: u32) -> fletch_core.RenderTextureId { Shared.with_mutex(state) { ctx => ctx.load_render_texture_msaa(rt_w, rt_h, samples) } }
-    fn load_render_texture_hdr(rt_w: u32, rt_h: u32, samples: u32) -> fletch_core.RenderTextureId { Shared.with_mutex(state) { ctx => ctx.load_render_texture_hdr(rt_w, rt_h, samples) } }
-    fn copy_render_texture_depth(src: fletch_core.RenderTextureId, dst: fletch_core.RenderTextureId) -> bool { Shared.with_mutex(state) { mut ctx => ctx.copy_render_texture_depth(src, dst) } }
-    fn copy_render_texture_color(src: fletch_core.RenderTextureId, dst: fletch_core.RenderTextureId) -> bool { Shared.with_mutex(state) { mut ctx => ctx.copy_render_texture_color(src, dst) } }
-    fn unload_render_texture(rt: fletch_core.RenderTextureId) -> bool { Shared.with_mutex(state) { mut ctx => ctx.unload_render_texture(rt) } }
-    fn is_render_texture_valid(rt: fletch_core.RenderTextureId) -> bool { Shared.with_mutex(state) { ctx => ctx.is_render_texture_valid(rt) } }
-    fn begin_texture_mode(rt: fletch_core.RenderTextureId) { Shared.with_mutex(state) { mut ctx => ctx.begin_texture_mode(rt) } }
-    fn end_texture_mode() { Shared.with_mutex(state) { mut ctx => ctx.end_texture_mode() } }
-    fn load_shader_wgsl(id: str, source: str) -> fletch_core.ShaderId fails { fletch_2d.ShaderError } { Shared.with_mutex(state) { mut ctx => ctx.load_shader_wgsl(id, source)? } }
-    fn unload_shader(id: fletch_core.ShaderId) -> bool { Shared.with_mutex(state) { mut ctx => ctx.unload_shader(id) } }
-    fn is_shader_valid(id: fletch_core.ShaderId) -> bool { Shared.with_mutex(state) { ctx => ctx.shaders.is_valid(id) } }
-    fn set_shader_f32(id: fletch_core.ShaderId, name: str, value: f32) -> bool { Shared.with_mutex(state) { mut ctx => ctx.shaders.set_f32(id, name, value) } }
-    fn set_shader_vec2(id: fletch_core.ShaderId, name: str, v: math.Vec2) -> bool { Shared.with_mutex(state) { mut ctx => ctx.shaders.set_vec2(id, name, v) } }
-    fn set_shader_vec3(id: fletch_core.ShaderId, name: str, v: math.Vec3) -> bool { Shared.with_mutex(state) { mut ctx => ctx.shaders.set_vec3(id, name, v) } }
-    fn set_shader_vec4(id: fletch_core.ShaderId, name: str, v: math.Vec4) -> bool { Shared.with_mutex(state) { mut ctx => ctx.shaders.set_vec4(id, name, v) } }
-    fn set_shader_color(id: fletch_core.ShaderId, name: str, c: fletch_core.Rgba) -> bool { Shared.with_mutex(state) { mut ctx => ctx.shaders.set_color(id, name, c) } }
-    fn draw_shader(id: fletch_core.ShaderId, time: f32, seed: f32) { Shared.with_mutex(state) { mut ctx => ctx.draw_shader_impl(id, .None, time, seed) } }
-    fn draw_shader_quad(id: fletch_core.ShaderId, dst: fletch_core.RectF, time: f32, seed: f32) { Shared.with_mutex(state) { mut ctx => ctx.draw_shader_impl(id, .Some(dst), time, seed) } }
-    fn draw_shader_texture(id: fletch_core.ShaderId, tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32, seed: f32) { Shared.with_mutex(state) { mut ctx => ctx.draw_shader_texture_impl(id, tex, dst, time, seed) } }
-    fn draw_shader_texture_depth(id: fletch_core.ShaderId, tex: fletch_core.TextureId, depth_tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32, seed: f32) { Shared.with_mutex(state) { mut ctx => ctx.draw_shader_texture_depth_impl(id, tex, depth_tex, dst, time, seed) } }
-    fn draw_shader_quads(id: fletch_core.ShaderId, tex: fletch_core.TextureId, quads: [fletch_2d.ShaderQuad2D], time: f32, seed: f32) { Shared.with_mutex(state) { mut ctx => ctx.draw_shader_quads_impl(id, tex, quads, time, seed) } }
-    fn set_shader_aux_texture(slot: u32, tex: fletch_core.TextureId) { Shared.with_mutex(state) { mut ctx => ctx.set_shader_aux_texture_impl(slot, tex) } }
-    fn clear_shader_aux_textures() { Shared.with_mutex(state) { mut ctx => ctx.clear_shader_aux_textures_impl() } }
-    fn draw_postfx(pass: fletch_2d.PostFxPass, tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32) { Shared.with_mutex(state) { mut ctx => ctx.draw_postfx_impl(pass, tex, dst, time) } }
-    fn draw_postfx_depth(pass: fletch_2d.PostFxPass, tex: fletch_core.TextureId, depth_tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32) { Shared.with_mutex(state) { mut ctx => ctx.draw_postfx_depth_impl(pass, tex, depth_tex, dst, time) } }
-    fn snapshot_image() -> image.Image { Shared.with_mutex(state) { mut ctx => ctx.snapshot_image() } }
+    fn width() -> u32 { Shared.with_mutex(state) { cv => cv[0u64].active_size().0 } }
+    fn height() -> u32 { Shared.with_mutex(state) { cv => cv[0u64].active_size().1 } }
+    fn clear(c: fletch_core.Rgba) { Shared.with_mutex(state) { mut cv => cv[0u64].clear(c) } }
+    fn begin_mode_2d(camera: fletch_core.Camera2D) { Shared.with_mutex(state) { mut cv => cv[0u64].begin_mode_2d(camera) } }
+    fn end_mode_2d() { Shared.with_mutex(state) { mut cv => cv[0u64].end_mode_2d() } }
+    fn push_triangle(v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut cv => cv[0u64].push_triangle_2d(v0, v1, v2, texture) } }
+    fn push_quad(v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, v3: fletch_2d.Vertex2D, texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut cv => cv[0u64].push_quad_2d(v0, v1, v2, v3, texture) } }
+    fn push_mesh(vertices: [fletch_2d.Vertex2D], indices: [u32], texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut cv => cv[0u64].push_mesh_2d(vertices, indices, texture) } }
+    fn flush() { Shared.with_mutex(state) { mut cv => cv[0u64].flush() } }
+    fn begin_mode_3d(camera: fletch_3d.Camera3D) { Shared.with_mutex(state) { mut cv => cv[0u64].begin_mode_3d_impl(camera) } }
+    fn end_mode_3d() { Shared.with_mutex(state) { mut cv => cv[0u64].end_mode_3d_impl() } }
+    fn set_light_3d(light: fletch_3d.DirLight) { Shared.with_mutex(state) { mut cv => cv[0u64].flush_3d(); cv[0u64].batch3d.set_light(light); cv[0u64].u3d_dirty = true } }
+    fn set_light_rig_3d(rig: fletch_3d.LightRig) { Shared.with_mutex(state) { mut cv => cv[0u64].flush_3d(); cv[0u64].batch3d.set_light_rig(rig); cv[0u64].u3d_dirty = true } }
+    fn set_material_3d(mat: fletch_3d.Material3D) { Shared.with_mutex(state) { mut cv => cv[0u64].flush_3d(); cv[0u64].batch3d.set_material(mat); cv[0u64].u3d_dirty = true } }
+    fn set_material_maps_3d(maps: fletch_3d.PbrMaterialMaps) { Shared.with_mutex(state) { mut cv => cv[0u64].set_material_maps_3d_impl(maps) } }
+    fn push_triangle_3d(v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut cv => cv[0u64].batch3d.push_triangle(v0, v1, v2, texture) } }
+    fn push_quad_3d(v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, v3: fletch_3d.Vertex3D, texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut cv => cv[0u64].batch3d.push_quad(v0, v1, v2, v3, texture) } }
+    fn push_mesh_3d(mesh: fletch_3d.Mesh3D, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba) { Shared.with_mutex(state) { mut cv => cv[0u64].push_mesh_3d_impl(mesh, transform, texture, tint) } }
+    fn flush_3d() { Shared.with_mutex(state) { mut cv => cv[0u64].flush_3d() } }
+    fn begin_shadow_pass_3d(config: fletch_3d.ShadowConfig) { Shared.with_mutex(state) { mut cv => cv[0u64].begin_shadow_pass_3d(config) } }
+    fn set_material_ext_3d(ext: fletch_3d.Material3DExt) { Shared.with_mutex(state) { mut cv => cv[0u64].set_material_ext_3d_impl(ext) } }
+    fn get_material_state_3d() -> (fletch_3d.Material3D, fletch_3d.PbrMaterialMaps, fletch_3d.Material3DExt) { Shared.with_mutex(state) { cv => (cv[0u64].batch3d.material, cv[0u64].batch3d.pbr_maps, cv[0u64].batch3d.material_ext) } }
+    fn set_fog_3d(fog: fletch_3d.Fog3D) { Shared.with_mutex(state) { mut cv => cv[0u64].set_fog_3d_impl(fog) } }
+    fn set_extra_lights_3d(extra: fletch_3d.ExtraLights3D) { Shared.with_mutex(state) { mut cv => cv[0u64].set_extra_lights_3d_impl(extra) } }
+    fn begin_shadow_cascade_3d(cascade: u32, config: fletch_3d.CsmShadowConfig) { Shared.with_mutex(state) { mut cv => cv[0u64].begin_shadow_cascade_3d(cascade, config) } }
+    fn end_shadow_pass_3d() { Shared.with_mutex(state) { mut cv => cv[0u64].end_shadow_pass_3d() } }
+    fn clear_shadow_map_3d() { Shared.with_mutex(state) { mut cv => cv[0u64].clear_shadow_map_3d() } }
+    fn set_ibl_3d(sky: fletch_3d.Skybox3D) { Shared.with_mutex(state) { mut cv => cv[0u64].set_ibl_3d(sky) } }
+    fn set_env_map_3d(tex: fletch_core.TextureId) { Shared.with_mutex(state) { mut cv => cv[0u64].set_env_map_3d(tex) } }
+    fn draw_skybox_3d(sky: fletch_3d.Skybox3D) { Shared.with_mutex(state) { mut cv => cv[0u64].draw_skybox_3d(sky) } }
+    fn draw_mesh_instanced_3d(mesh: fletch_3d.Mesh3D, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut cv => cv[0u64].draw_mesh_instanced_3d(mesh, instances, texture) } }
+    fn load_mesh_gpu(mesh: fletch_3d.Mesh3D) -> fletch_core.GpuMeshId { Shared.with_mutex(state) { mut cv => cv[0u64].load_mesh_gpu(mesh) } }
+    fn update_mesh_gpu(id: fletch_core.GpuMeshId, mesh: fletch_3d.Mesh3D) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].update_mesh_gpu(id, mesh) } }
+    fn unload_mesh_gpu(id: fletch_core.GpuMeshId) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].unload_mesh_gpu(id) } }
+    fn is_mesh_gpu_valid(id: fletch_core.GpuMeshId) -> bool { Shared.with_mutex(state) { cv => cv[0u64].is_mesh_gpu_valid(id) } }
+    fn draw_mesh_gpu(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba) { Shared.with_mutex(state) { mut cv => cv[0u64].draw_mesh_gpu(id, transform, texture, tint) } }
+    fn draw_mesh_gpu_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut cv => cv[0u64].draw_mesh_gpu_instanced(id, instances, texture) } }
+    fn set_mesh_gpu_skin(id: fletch_core.GpuMeshId, joints: [u8], weights: [f32]) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].set_mesh_gpu_skin(id, joints, weights) } }
+    fn draw_mesh_gpu_skinned(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba, skin_mats: [math.Mat4]) { Shared.with_mutex(state) { mut cv => cv[0u64].draw_mesh_gpu_skinned(id, transform, texture, tint, skin_mats) } }
+    fn draw_mesh_gpu_skinned_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId, skin_mats: [math.Mat4]) { Shared.with_mutex(state) { mut cv => cv[0u64].draw_mesh_gpu_skinned_instanced(id, instances, texture, skin_mats) } }
+    fn begin_render_state_3d(rs: fletch_core.RenderState3D) { Shared.with_mutex(state) { mut cv => cv[0u64].begin_render_state_3d(rs) } }
+    fn end_render_state_3d() { Shared.with_mutex(state) { mut cv => cv[0u64].end_render_state_3d() } }
+    fn load_shader_3d_wgsl(id: str, source: str) -> fletch_core.Shader3DId fails { fletch_2d.ShaderError } { Shared.with_mutex(state) { mut cv => cv[0u64].load_shader_3d_wgsl(id, source)? } }
+    fn unload_shader_3d(id: fletch_core.Shader3DId) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].unload_shader_3d(id) } }
+    fn is_shader_3d_valid(id: fletch_core.Shader3DId) -> bool { Shared.with_mutex(state) { cv => cv[0u64].shaders_3d.is_valid(id) } }
+    fn set_shader_3d_f32(id: fletch_core.Shader3DId, name: str, value: f32) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].shaders_3d.set_f32(id, name, value) } }
+    fn set_shader_3d_vec2(id: fletch_core.Shader3DId, name: str, v: math.Vec2) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].shaders_3d.set_vec2(id, name, v) } }
+    fn set_shader_3d_vec3(id: fletch_core.Shader3DId, name: str, v: math.Vec3) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].shaders_3d.set_vec3(id, name, v) } }
+    fn set_shader_3d_vec4(id: fletch_core.Shader3DId, name: str, v: math.Vec4) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].shaders_3d.set_vec4(id, name, v) } }
+    fn set_shader_3d_vec4_at(id: fletch_core.Shader3DId, name: str, index: u32, v: math.Vec4) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].shaders_3d.set_vec4_at(id, name, index, v) } }
+    fn set_shader_3d_color(id: fletch_core.Shader3DId, name: str, c: fletch_core.Rgba) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].shaders_3d.set_color(id, name, c) } }
+    fn set_shader_3d_texture(id: fletch_core.Shader3DId, tex: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { mut cv => { let ok = cv[0u64].shaders_3d.set_aux_texture(id, tex); if ok { cv[0u64].c3d_slots_dirty = true }; ok } } }
+    fn set_shader_3d_texture_slot(id: fletch_core.Shader3DId, slot: u32, tex: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { mut cv => { let ok = cv[0u64].shaders_3d.set_aux_texture_slot(id, slot, tex); if ok { cv[0u64].c3d_slots_dirty = true }; ok } } }
+    fn set_shader_3d_scene_depth(id: fletch_core.Shader3DId, depth_tex: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { mut cv => { let ok = cv[0u64].shaders_3d.set_scene_depth_texture(id, depth_tex); if ok { cv[0u64].c3d_slots_dirty = true }; ok } } }
+    fn begin_shader_mode_3d(id: fletch_core.Shader3DId, time: f32) { Shared.with_mutex(state) { mut cv => cv[0u64].begin_shader_mode_3d(id, time) } }
+    fn end_shader_mode_3d() { Shared.with_mutex(state) { mut cv => cv[0u64].end_shader_mode_3d() } }
+    fn load_texture_from_image(img: image.Image) -> fletch_core.TextureId { Shared.with_mutex(state) { cv => cv[0u64].load_texture(img) } }
+    fn load_texture_srgb(img: image.Image) -> fletch_core.TextureId { Shared.with_mutex(state) { cv => cv[0u64].load_texture_srgb(img) } }
+    fn supports_compressed_texture(format: fletch_core.CompressedTextureFormat) -> bool { Shared.with_mutex(state) { cv => cv[0u64].supports_compressed_texture(format) } }
+    fn load_texture_compressed(width: u32, height: u32, format: fletch_core.CompressedTextureFormat, mip_bytes: [u8], mip_offsets: [u64], mip_sizes: [u64]) -> fletch_core.TextureId { Shared.with_mutex(state) { cv => cv[0u64].load_texture_compressed(width, height, format, mip_bytes, mip_offsets, mip_sizes) } }
+    fn update_texture(id: fletch_core.TextureId, img: image.Image) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].update_texture(id, img) } }
+    fn update_texture_rec(id: fletch_core.TextureId, rec: fletch_core.Rect, pixels: [u8]) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].update_texture_rec(id, rec, pixels) } }
+    fn set_texture_filter(id: fletch_core.TextureId, filter: fletch_core.TextureFilter) { Shared.with_mutex(state) { mut cv => cv[0u64].set_texture_filter(id, filter) } }
+    fn set_texture_wrap(id: fletch_core.TextureId, wrap: fletch_core.TextureWrap) { Shared.with_mutex(state) { mut cv => cv[0u64].set_texture_wrap(id, wrap) } }
+    fn set_texture_anisotropy(id: fletch_core.TextureId, max_anisotropy: u32) { Shared.with_mutex(state) { mut cv => cv[0u64].set_texture_anisotropy(id, max_anisotropy) } }
+    fn gen_texture_mipmaps(id: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].gen_texture_mipmaps(id) } }
+    fn unload_texture(id: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].unload_texture(id) } }
+    fn is_texture_valid(id: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { cv => cv[0u64].is_texture_valid(id) } }
+    fn begin_blend_mode(mode: fletch_core.BlendMode) { Shared.with_mutex(state) { mut cv => cv[0u64].begin_blend_mode_impl(mode) } }
+    fn end_blend_mode() { Shared.with_mutex(state) { mut cv => cv[0u64].end_blend_mode_impl() } }
+    fn clear_stencil(val: u8) { Shared.with_mutex(state) { mut cv => cv[0u64].clear_stencil_impl(val) } }
+    fn set_stencil_mode(mode: fletch_2d.StencilMode) { Shared.with_mutex(state) { mut cv => cv[0u64].set_stencil_mode_impl(mode) } }
+    fn stencil_mode() -> fletch_2d.StencilMode { Shared.with_mutex(state) { cv => cv[0u64].stencil_mode } }
+    fn begin_scissor_mode(x: i32, y: i32, w: i32, h: i32) { Shared.with_mutex(state) { mut cv => cv[0u64].begin_scissor_mode_impl(x, y, w, h) } }
+    fn end_scissor_mode() { Shared.with_mutex(state) { mut cv => cv[0u64].end_scissor_mode_impl() } }
+    fn load_render_texture(rt_w: u32, rt_h: u32) -> fletch_core.RenderTextureId { Shared.with_mutex(state) { cv => cv[0u64].load_render_texture(rt_w, rt_h) } }
+    fn load_render_texture_msaa(rt_w: u32, rt_h: u32, samples: u32) -> fletch_core.RenderTextureId { Shared.with_mutex(state) { cv => cv[0u64].load_render_texture_msaa(rt_w, rt_h, samples) } }
+    fn load_render_texture_hdr(rt_w: u32, rt_h: u32, samples: u32) -> fletch_core.RenderTextureId { Shared.with_mutex(state) { cv => cv[0u64].load_render_texture_hdr(rt_w, rt_h, samples) } }
+    fn copy_render_texture_depth(src: fletch_core.RenderTextureId, dst: fletch_core.RenderTextureId) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].copy_render_texture_depth(src, dst) } }
+    fn copy_render_texture_color(src: fletch_core.RenderTextureId, dst: fletch_core.RenderTextureId) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].copy_render_texture_color(src, dst) } }
+    fn unload_render_texture(rt: fletch_core.RenderTextureId) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].unload_render_texture(rt) } }
+    fn is_render_texture_valid(rt: fletch_core.RenderTextureId) -> bool { Shared.with_mutex(state) { cv => cv[0u64].is_render_texture_valid(rt) } }
+    fn begin_texture_mode(rt: fletch_core.RenderTextureId) { Shared.with_mutex(state) { mut cv => cv[0u64].begin_texture_mode(rt) } }
+    fn end_texture_mode() { Shared.with_mutex(state) { mut cv => cv[0u64].end_texture_mode() } }
+    fn load_shader_wgsl(id: str, source: str) -> fletch_core.ShaderId fails { fletch_2d.ShaderError } { Shared.with_mutex(state) { mut cv => cv[0u64].load_shader_wgsl(id, source)? } }
+    fn unload_shader(id: fletch_core.ShaderId) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].unload_shader(id) } }
+    fn is_shader_valid(id: fletch_core.ShaderId) -> bool { Shared.with_mutex(state) { cv => cv[0u64].shaders.is_valid(id) } }
+    fn set_shader_f32(id: fletch_core.ShaderId, name: str, value: f32) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].shaders.set_f32(id, name, value) } }
+    fn set_shader_vec2(id: fletch_core.ShaderId, name: str, v: math.Vec2) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].shaders.set_vec2(id, name, v) } }
+    fn set_shader_vec3(id: fletch_core.ShaderId, name: str, v: math.Vec3) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].shaders.set_vec3(id, name, v) } }
+    fn set_shader_vec4(id: fletch_core.ShaderId, name: str, v: math.Vec4) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].shaders.set_vec4(id, name, v) } }
+    fn set_shader_color(id: fletch_core.ShaderId, name: str, c: fletch_core.Rgba) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].shaders.set_color(id, name, c) } }
+    fn draw_shader(id: fletch_core.ShaderId, time: f32, seed: f32) { Shared.with_mutex(state) { mut cv => cv[0u64].draw_shader_impl(id, .None, time, seed) } }
+    fn draw_shader_quad(id: fletch_core.ShaderId, dst: fletch_core.RectF, time: f32, seed: f32) { Shared.with_mutex(state) { mut cv => cv[0u64].draw_shader_impl(id, .Some(dst), time, seed) } }
+    fn draw_shader_texture(id: fletch_core.ShaderId, tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32, seed: f32) { Shared.with_mutex(state) { mut cv => cv[0u64].draw_shader_texture_impl(id, tex, dst, time, seed) } }
+    fn draw_shader_texture_depth(id: fletch_core.ShaderId, tex: fletch_core.TextureId, depth_tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32, seed: f32) { Shared.with_mutex(state) { mut cv => cv[0u64].draw_shader_texture_depth_impl(id, tex, depth_tex, dst, time, seed) } }
+    fn draw_shader_quads(id: fletch_core.ShaderId, tex: fletch_core.TextureId, quads: [fletch_2d.ShaderQuad2D], time: f32, seed: f32) { Shared.with_mutex(state) { mut cv => cv[0u64].draw_shader_quads_impl(id, tex, quads, time, seed) } }
+    fn set_shader_aux_texture(slot: u32, tex: fletch_core.TextureId) { Shared.with_mutex(state) { mut cv => cv[0u64].set_shader_aux_texture_impl(slot, tex) } }
+    fn clear_shader_aux_textures() { Shared.with_mutex(state) { mut cv => cv[0u64].clear_shader_aux_textures_impl() } }
+    fn draw_postfx(pass: fletch_2d.PostFxPass, tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32) { Shared.with_mutex(state) { mut cv => cv[0u64].draw_postfx_impl(pass, tex, dst, time) } }
+    fn draw_postfx_depth(pass: fletch_2d.PostFxPass, tex: fletch_core.TextureId, depth_tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32) { Shared.with_mutex(state) { mut cv => cv[0u64].draw_postfx_depth_impl(pass, tex, depth_tex, dst, time) } }
+    fn snapshot_image() -> image.Image { Shared.with_mutex(state) { mut cv => cv[0u64].snapshot_image() } }
     fn checksum() -> u64 {
-        let img = Shared.with_mutex(state) { mut ctx => ctx.snapshot_image() }
+        let img = Shared.with_mutex(state) { mut cv => cv[0u64].snapshot_image() }
         fnv1a_bytes(img.pixels)
     }
-    fn present() { Shared.with_mutex(state) { mut ctx => ctx.present_frame_impl() } }
-    fn d3d_is_active() -> bool { Shared.with_mutex(state) { ctx => is_d3d_live(ctx) } }
-    fn try_recover_device() -> bool { Shared.with_mutex(state) { mut ctx => ctx.try_recover_device() } }
+    fn present() { Shared.with_mutex(state) { mut cv => cv[0u64].present_frame_impl() } }
+    fn d3d_is_active() -> bool { Shared.with_mutex(state) { cv => is_d3d_live(cv[0u64]) } }
+    fn try_recover_device() -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].try_recover_device() } }
     fn d3d_is_warp() -> bool {
-        Shared.with_mutex(state) { ctx =>
-            ctx.handle != 0u64 && WinSys.d3d_is_warp(ctx.handle) != 0
+        Shared.with_mutex(state) { cv =>
+            cv[0u64].handle != 0u64 && WinSys.d3d_is_warp(cv[0u64].handle) != 0
         }
     }
-    fn last_frame_failed() -> bool { Shared.with_mutex(state) { ctx => ctx.frame_failed } }
+    fn last_frame_failed() -> bool { Shared.with_mutex(state) { cv => cv[0u64].frame_failed } }
 }
 
 /// Interactive Win32 + D3D11 + XInput window provider implementing `fletch.WindowControl` and `fletch_win.WindowControl`.
 pub layer fletch_win.Window(title: str, width: u32, height: u32): fletch_2d.Draw, fletch_3d.Draw3D, fletch_core.Input, fletch_core.Time, fletch_core.WindowControl, fletch_win.WindowControl needs { WinSys } {
-    let state: Shared<Mutex<WinContext>> = new_win_window_state(title, width, height)
+    let state: Shared<Mutex<Vec<WinContext>>> = new_win_window_state(title, width, height)
     defer release_win_state(move state)
-    fn width() -> u32 { Shared.with_mutex(state) { ctx => ctx.active_size().0 } }
-    fn height() -> u32 { Shared.with_mutex(state) { ctx => ctx.active_size().1 } }
-    fn clear(c: fletch_core.Rgba) { Shared.with_mutex(state) { mut ctx => ctx.clear(c) } }
-    fn begin_mode_2d(camera: fletch_core.Camera2D) { Shared.with_mutex(state) { mut ctx => ctx.begin_mode_2d(camera) } }
-    fn end_mode_2d() { Shared.with_mutex(state) { mut ctx => ctx.end_mode_2d() } }
-    fn push_triangle(v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut ctx => ctx.push_triangle_2d(v0, v1, v2, texture) } }
-    fn push_quad(v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, v3: fletch_2d.Vertex2D, texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut ctx => ctx.push_quad_2d(v0, v1, v2, v3, texture) } }
-    fn push_mesh(vertices: [fletch_2d.Vertex2D], indices: [u32], texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut ctx => ctx.push_mesh_2d(vertices, indices, texture) } }
-    fn flush() { Shared.with_mutex(state) { mut ctx => ctx.flush() } }
-    fn begin_mode_3d(camera: fletch_3d.Camera3D) { Shared.with_mutex(state) { mut ctx => ctx.begin_mode_3d_impl(camera) } }
-    fn end_mode_3d() { Shared.with_mutex(state) { mut ctx => ctx.end_mode_3d_impl() } }
-    fn set_light_3d(light: fletch_3d.DirLight) { Shared.with_mutex(state) { mut ctx => ctx.flush_3d(); ctx.batch3d.set_light(light); ctx.u3d_dirty = true } }
-    fn set_light_rig_3d(rig: fletch_3d.LightRig) { Shared.with_mutex(state) { mut ctx => ctx.flush_3d(); ctx.batch3d.set_light_rig(rig); ctx.u3d_dirty = true } }
-    fn set_material_3d(mat: fletch_3d.Material3D) { Shared.with_mutex(state) { mut ctx => ctx.flush_3d(); ctx.batch3d.set_material(mat); ctx.u3d_dirty = true } }
-    fn set_material_maps_3d(maps: fletch_3d.PbrMaterialMaps) { Shared.with_mutex(state) { mut ctx => ctx.set_material_maps_3d_impl(maps) } }
-    fn push_triangle_3d(v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut ctx => ctx.batch3d.push_triangle(v0, v1, v2, texture) } }
-    fn push_quad_3d(v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, v3: fletch_3d.Vertex3D, texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut ctx => ctx.batch3d.push_quad(v0, v1, v2, v3, texture) } }
-    fn push_mesh_3d(mesh: fletch_3d.Mesh3D, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba) { Shared.with_mutex(state) { mut ctx => ctx.push_mesh_3d_impl(mesh, transform, texture, tint) } }
-    fn flush_3d() { Shared.with_mutex(state) { mut ctx => ctx.flush_3d() } }
-    fn begin_shadow_pass_3d(config: fletch_3d.ShadowConfig) { Shared.with_mutex(state) { mut ctx => ctx.begin_shadow_pass_3d(config) } }
-    fn set_material_ext_3d(ext: fletch_3d.Material3DExt) { Shared.with_mutex(state) { mut ctx => ctx.set_material_ext_3d_impl(ext) } }
-    fn get_material_state_3d() -> (fletch_3d.Material3D, fletch_3d.PbrMaterialMaps, fletch_3d.Material3DExt) { Shared.with_mutex(state) { ctx => (ctx.batch3d.material, ctx.batch3d.pbr_maps, ctx.batch3d.material_ext) } }
-    fn set_fog_3d(fog: fletch_3d.Fog3D) { Shared.with_mutex(state) { mut ctx => ctx.set_fog_3d_impl(fog) } }
-    fn set_extra_lights_3d(extra: fletch_3d.ExtraLights3D) { Shared.with_mutex(state) { mut ctx => ctx.set_extra_lights_3d_impl(extra) } }
-    fn begin_shadow_cascade_3d(cascade: u32, config: fletch_3d.CsmShadowConfig) { Shared.with_mutex(state) { mut ctx => ctx.begin_shadow_cascade_3d(cascade, config) } }
-    fn end_shadow_pass_3d() { Shared.with_mutex(state) { mut ctx => ctx.end_shadow_pass_3d() } }
-    fn clear_shadow_map_3d() { Shared.with_mutex(state) { mut ctx => ctx.clear_shadow_map_3d() } }
-    fn set_ibl_3d(sky: fletch_3d.Skybox3D) { Shared.with_mutex(state) { mut ctx => ctx.set_ibl_3d(sky) } }
-    fn set_env_map_3d(tex: fletch_core.TextureId) { Shared.with_mutex(state) { mut ctx => ctx.set_env_map_3d(tex) } }
-    fn draw_skybox_3d(sky: fletch_3d.Skybox3D) { Shared.with_mutex(state) { mut ctx => ctx.draw_skybox_3d(sky) } }
-    fn draw_mesh_instanced_3d(mesh: fletch_3d.Mesh3D, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_instanced_3d(mesh, instances, texture) } }
-    fn load_mesh_gpu(mesh: fletch_3d.Mesh3D) -> fletch_core.GpuMeshId { Shared.with_mutex(state) { mut ctx => ctx.load_mesh_gpu(mesh) } }
-    fn update_mesh_gpu(id: fletch_core.GpuMeshId, mesh: fletch_3d.Mesh3D) -> bool { Shared.with_mutex(state) { mut ctx => ctx.update_mesh_gpu(id, mesh) } }
-    fn unload_mesh_gpu(id: fletch_core.GpuMeshId) -> bool { Shared.with_mutex(state) { mut ctx => ctx.unload_mesh_gpu(id) } }
-    fn is_mesh_gpu_valid(id: fletch_core.GpuMeshId) -> bool { Shared.with_mutex(state) { ctx => ctx.is_mesh_gpu_valid(id) } }
-    fn draw_mesh_gpu(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba) { Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu(id, transform, texture, tint) } }
-    fn draw_mesh_gpu_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_instanced(id, instances, texture) } }
-    fn set_mesh_gpu_skin(id: fletch_core.GpuMeshId, joints: [u8], weights: [f32]) -> bool { Shared.with_mutex(state) { mut ctx => ctx.set_mesh_gpu_skin(id, joints, weights) } }
-    fn draw_mesh_gpu_skinned(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba, skin_mats: [math.Mat4]) { Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_skinned(id, transform, texture, tint, skin_mats) } }
-    fn draw_mesh_gpu_skinned_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId, skin_mats: [math.Mat4]) { Shared.with_mutex(state) { mut ctx => ctx.draw_mesh_gpu_skinned_instanced(id, instances, texture, skin_mats) } }
-    fn begin_render_state_3d(rs: fletch_core.RenderState3D) { Shared.with_mutex(state) { mut ctx => ctx.begin_render_state_3d(rs) } }
-    fn end_render_state_3d() { Shared.with_mutex(state) { mut ctx => ctx.end_render_state_3d() } }
-    fn load_shader_3d_wgsl(id: str, source: str) -> fletch_core.Shader3DId fails { fletch_2d.ShaderError } { Shared.with_mutex(state) { mut ctx => ctx.load_shader_3d_wgsl(id, source)? } }
-    fn unload_shader_3d(id: fletch_core.Shader3DId) -> bool { Shared.with_mutex(state) { mut ctx => ctx.unload_shader_3d(id) } }
-    fn is_shader_3d_valid(id: fletch_core.Shader3DId) -> bool { Shared.with_mutex(state) { ctx => ctx.shaders_3d.is_valid(id) } }
-    fn set_shader_3d_f32(id: fletch_core.Shader3DId, name: str, value: f32) -> bool { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_f32(id, name, value) } }
-    fn set_shader_3d_vec2(id: fletch_core.Shader3DId, name: str, v: math.Vec2) -> bool { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec2(id, name, v) } }
-    fn set_shader_3d_vec3(id: fletch_core.Shader3DId, name: str, v: math.Vec3) -> bool { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec3(id, name, v) } }
-    fn set_shader_3d_vec4(id: fletch_core.Shader3DId, name: str, v: math.Vec4) -> bool { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec4(id, name, v) } }
-    fn set_shader_3d_vec4_at(id: fletch_core.Shader3DId, name: str, index: u32, v: math.Vec4) -> bool { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_vec4_at(id, name, index, v) } }
-    fn set_shader_3d_color(id: fletch_core.Shader3DId, name: str, c: fletch_core.Rgba) -> bool { Shared.with_mutex(state) { mut ctx => ctx.shaders_3d.set_color(id, name, c) } }
-    fn set_shader_3d_texture(id: fletch_core.Shader3DId, tex: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { mut ctx => { let ok = ctx.shaders_3d.set_aux_texture(id, tex); if ok { ctx.c3d_slots_dirty = true }; ok } } }
-    fn set_shader_3d_texture_slot(id: fletch_core.Shader3DId, slot: u32, tex: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { mut ctx => { let ok = ctx.shaders_3d.set_aux_texture_slot(id, slot, tex); if ok { ctx.c3d_slots_dirty = true }; ok } } }
-    fn set_shader_3d_scene_depth(id: fletch_core.Shader3DId, depth_tex: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { mut ctx => { let ok = ctx.shaders_3d.set_scene_depth_texture(id, depth_tex); if ok { ctx.c3d_slots_dirty = true }; ok } } }
-    fn begin_shader_mode_3d(id: fletch_core.Shader3DId, time: f32) { Shared.with_mutex(state) { mut ctx => ctx.begin_shader_mode_3d(id, time) } }
-    fn end_shader_mode_3d() { Shared.with_mutex(state) { mut ctx => ctx.end_shader_mode_3d() } }
-    fn load_texture_from_image(img: image.Image) -> fletch_core.TextureId { Shared.with_mutex(state) { ctx => ctx.load_texture(img) } }
-    fn load_texture_srgb(img: image.Image) -> fletch_core.TextureId { Shared.with_mutex(state) { ctx => ctx.load_texture_srgb(img) } }
-    fn supports_compressed_texture(format: fletch_core.CompressedTextureFormat) -> bool { Shared.with_mutex(state) { ctx => ctx.supports_compressed_texture(format) } }
-    fn load_texture_compressed(width: u32, height: u32, format: fletch_core.CompressedTextureFormat, mip_bytes: [u8], mip_offsets: [u64], mip_sizes: [u64]) -> fletch_core.TextureId { Shared.with_mutex(state) { ctx => ctx.load_texture_compressed(width, height, format, mip_bytes, mip_offsets, mip_sizes) } }
-    fn update_texture(id: fletch_core.TextureId, img: image.Image) -> bool { Shared.with_mutex(state) { mut ctx => ctx.update_texture(id, img) } }
-    fn update_texture_rec(id: fletch_core.TextureId, rec: fletch_core.Rect, pixels: [u8]) -> bool { Shared.with_mutex(state) { mut ctx => ctx.update_texture_rec(id, rec, pixels) } }
-    fn set_texture_filter(id: fletch_core.TextureId, filter: fletch_core.TextureFilter) { Shared.with_mutex(state) { mut ctx => ctx.set_texture_filter(id, filter) } }
-    fn set_texture_wrap(id: fletch_core.TextureId, wrap: fletch_core.TextureWrap) { Shared.with_mutex(state) { mut ctx => ctx.set_texture_wrap(id, wrap) } }
-    fn set_texture_anisotropy(id: fletch_core.TextureId, max_anisotropy: u32) { Shared.with_mutex(state) { mut ctx => ctx.set_texture_anisotropy(id, max_anisotropy) } }
-    fn gen_texture_mipmaps(id: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { mut ctx => ctx.gen_texture_mipmaps(id) } }
-    fn unload_texture(id: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { mut ctx => ctx.unload_texture(id) } }
-    fn is_texture_valid(id: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { ctx => ctx.is_texture_valid(id) } }
-    fn begin_blend_mode(mode: fletch_core.BlendMode) { Shared.with_mutex(state) { mut ctx => ctx.begin_blend_mode_impl(mode) } }
-    fn end_blend_mode() { Shared.with_mutex(state) { mut ctx => ctx.end_blend_mode_impl() } }
-    fn clear_stencil(val: u8) { Shared.with_mutex(state) { mut ctx => ctx.clear_stencil_impl(val) } }
-    fn set_stencil_mode(mode: fletch_2d.StencilMode) { Shared.with_mutex(state) { mut ctx => ctx.set_stencil_mode_impl(mode) } }
-    fn stencil_mode() -> fletch_2d.StencilMode { Shared.with_mutex(state) { ctx => ctx.stencil_mode } }
-    fn begin_scissor_mode(x: i32, y: i32, w: i32, h: i32) { Shared.with_mutex(state) { mut ctx => ctx.begin_scissor_mode_impl(x, y, w, h) } }
-    fn end_scissor_mode() { Shared.with_mutex(state) { mut ctx => ctx.end_scissor_mode_impl() } }
-    fn load_render_texture(rt_w: u32, rt_h: u32) -> fletch_core.RenderTextureId { Shared.with_mutex(state) { ctx => ctx.load_render_texture(rt_w, rt_h) } }
-    fn load_render_texture_msaa(rt_w: u32, rt_h: u32, samples: u32) -> fletch_core.RenderTextureId { Shared.with_mutex(state) { ctx => ctx.load_render_texture_msaa(rt_w, rt_h, samples) } }
-    fn load_render_texture_hdr(rt_w: u32, rt_h: u32, samples: u32) -> fletch_core.RenderTextureId { Shared.with_mutex(state) { ctx => ctx.load_render_texture_hdr(rt_w, rt_h, samples) } }
-    fn copy_render_texture_depth(src: fletch_core.RenderTextureId, dst: fletch_core.RenderTextureId) -> bool { Shared.with_mutex(state) { mut ctx => ctx.copy_render_texture_depth(src, dst) } }
-    fn copy_render_texture_color(src: fletch_core.RenderTextureId, dst: fletch_core.RenderTextureId) -> bool { Shared.with_mutex(state) { mut ctx => ctx.copy_render_texture_color(src, dst) } }
-    fn unload_render_texture(rt: fletch_core.RenderTextureId) -> bool { Shared.with_mutex(state) { mut ctx => ctx.unload_render_texture(rt) } }
-    fn is_render_texture_valid(rt: fletch_core.RenderTextureId) -> bool { Shared.with_mutex(state) { ctx => ctx.is_render_texture_valid(rt) } }
-    fn begin_texture_mode(rt: fletch_core.RenderTextureId) { Shared.with_mutex(state) { mut ctx => ctx.begin_texture_mode(rt) } }
-    fn end_texture_mode() { Shared.with_mutex(state) { mut ctx => ctx.end_texture_mode() } }
-    fn load_shader_wgsl(id: str, source: str) -> fletch_core.ShaderId fails { fletch_2d.ShaderError } { Shared.with_mutex(state) { mut ctx => ctx.load_shader_wgsl(id, source)? } }
-    fn unload_shader(id: fletch_core.ShaderId) -> bool { Shared.with_mutex(state) { mut ctx => ctx.unload_shader(id) } }
-    fn is_shader_valid(id: fletch_core.ShaderId) -> bool { Shared.with_mutex(state) { ctx => ctx.shaders.is_valid(id) } }
-    fn set_shader_f32(id: fletch_core.ShaderId, name: str, value: f32) -> bool { Shared.with_mutex(state) { mut ctx => ctx.shaders.set_f32(id, name, value) } }
-    fn set_shader_vec2(id: fletch_core.ShaderId, name: str, v: math.Vec2) -> bool { Shared.with_mutex(state) { mut ctx => ctx.shaders.set_vec2(id, name, v) } }
-    fn set_shader_vec3(id: fletch_core.ShaderId, name: str, v: math.Vec3) -> bool { Shared.with_mutex(state) { mut ctx => ctx.shaders.set_vec3(id, name, v) } }
-    fn set_shader_vec4(id: fletch_core.ShaderId, name: str, v: math.Vec4) -> bool { Shared.with_mutex(state) { mut ctx => ctx.shaders.set_vec4(id, name, v) } }
-    fn set_shader_color(id: fletch_core.ShaderId, name: str, c: fletch_core.Rgba) -> bool { Shared.with_mutex(state) { mut ctx => ctx.shaders.set_color(id, name, c) } }
-    fn draw_shader(id: fletch_core.ShaderId, time: f32, seed: f32) { Shared.with_mutex(state) { mut ctx => ctx.draw_shader_impl(id, .None, time, seed) } }
-    fn draw_shader_quad(id: fletch_core.ShaderId, dst: fletch_core.RectF, time: f32, seed: f32) { Shared.with_mutex(state) { mut ctx => ctx.draw_shader_impl(id, .Some(dst), time, seed) } }
-    fn draw_shader_texture(id: fletch_core.ShaderId, tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32, seed: f32) { Shared.with_mutex(state) { mut ctx => ctx.draw_shader_texture_impl(id, tex, dst, time, seed) } }
-    fn draw_shader_texture_depth(id: fletch_core.ShaderId, tex: fletch_core.TextureId, depth_tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32, seed: f32) { Shared.with_mutex(state) { mut ctx => ctx.draw_shader_texture_depth_impl(id, tex, depth_tex, dst, time, seed) } }
-    fn draw_shader_quads(id: fletch_core.ShaderId, tex: fletch_core.TextureId, quads: [fletch_2d.ShaderQuad2D], time: f32, seed: f32) { Shared.with_mutex(state) { mut ctx => ctx.draw_shader_quads_impl(id, tex, quads, time, seed) } }
-    fn set_shader_aux_texture(slot: u32, tex: fletch_core.TextureId) { Shared.with_mutex(state) { mut ctx => ctx.set_shader_aux_texture_impl(slot, tex) } }
-    fn clear_shader_aux_textures() { Shared.with_mutex(state) { mut ctx => ctx.clear_shader_aux_textures_impl() } }
-    fn draw_postfx(pass: fletch_2d.PostFxPass, tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32) { Shared.with_mutex(state) { mut ctx => ctx.draw_postfx_impl(pass, tex, dst, time) } }
-    fn draw_postfx_depth(pass: fletch_2d.PostFxPass, tex: fletch_core.TextureId, depth_tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32) { Shared.with_mutex(state) { mut ctx => ctx.draw_postfx_depth_impl(pass, tex, depth_tex, dst, time) } }
-    fn is_key_down(k: fletch_core.Key) -> bool { Shared.with_mutex(state) { ctx => ctx.input.is_key_down(k) } }
-    fn is_key_pressed(k: fletch_core.Key) -> bool { Shared.with_mutex(state) { ctx => ctx.input.is_key_pressed(k) } }
-    fn is_key_pressed_repeat(k: fletch_core.Key) -> bool { Shared.with_mutex(state) { ctx => ctx.input.is_key_pressed_repeat(k) } }
-    fn is_key_released(k: fletch_core.Key) -> bool { Shared.with_mutex(state) { ctx => ctx.input.is_key_released(k) } }
-    fn is_key_up(k: fletch_core.Key) -> bool { Shared.with_mutex(state) { ctx => ctx.input.is_key_up(k) } }
-    fn get_char_pressed() -> u32 { Shared.with_mutex(state) { mut ctx => ctx.input.pop_char() } }
-    fn is_cursor_hidden() -> bool { Shared.with_mutex(state) { ctx => ctx.input.is_cursor_hidden() } }
-    fn is_mouse_button_down(b: fletch_core.MouseButton) -> bool { Shared.with_mutex(state) { ctx => ctx.input.is_mouse_button_down(b) } }
-    fn is_mouse_button_pressed(b: fletch_core.MouseButton) -> bool { Shared.with_mutex(state) { ctx => ctx.input.is_mouse_button_pressed(b) } }
-    fn is_mouse_button_released(b: fletch_core.MouseButton) -> bool { Shared.with_mutex(state) { ctx => ctx.input.is_mouse_button_released(b) } }
-    fn is_mouse_button_up(b: fletch_core.MouseButton) -> bool { Shared.with_mutex(state) { ctx => ctx.input.is_mouse_button_up(b) } }
-    fn mouse_position() -> math.Vec2 { Shared.with_mutex(state) { ctx => ctx.input.mouse_position() } }
-    fn mouse_delta() -> math.Vec2 { Shared.with_mutex(state) { ctx => ctx.input.mouse_delta() } }
-    fn mouse_wheel_move() -> math.Vec2 { Shared.with_mutex(state) { ctx => ctx.input.mouse_wheel_move() } }
-    fn window_should_close() -> bool { Shared.with_mutex(state) { ctx => ctx.input.window_should_close() } }
+    fn width() -> u32 { Shared.with_mutex(state) { cv => cv[0u64].active_size().0 } }
+    fn height() -> u32 { Shared.with_mutex(state) { cv => cv[0u64].active_size().1 } }
+    fn clear(c: fletch_core.Rgba) { Shared.with_mutex(state) { mut cv => cv[0u64].clear(c) } }
+    fn begin_mode_2d(camera: fletch_core.Camera2D) { Shared.with_mutex(state) { mut cv => cv[0u64].begin_mode_2d(camera) } }
+    fn end_mode_2d() { Shared.with_mutex(state) { mut cv => cv[0u64].end_mode_2d() } }
+    fn push_triangle(v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut cv => cv[0u64].push_triangle_2d(v0, v1, v2, texture) } }
+    fn push_quad(v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, v3: fletch_2d.Vertex2D, texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut cv => cv[0u64].push_quad_2d(v0, v1, v2, v3, texture) } }
+    fn push_mesh(vertices: [fletch_2d.Vertex2D], indices: [u32], texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut cv => cv[0u64].push_mesh_2d(vertices, indices, texture) } }
+    fn flush() { Shared.with_mutex(state) { mut cv => cv[0u64].flush() } }
+    fn begin_mode_3d(camera: fletch_3d.Camera3D) { Shared.with_mutex(state) { mut cv => cv[0u64].begin_mode_3d_impl(camera) } }
+    fn end_mode_3d() { Shared.with_mutex(state) { mut cv => cv[0u64].end_mode_3d_impl() } }
+    fn set_light_3d(light: fletch_3d.DirLight) { Shared.with_mutex(state) { mut cv => cv[0u64].flush_3d(); cv[0u64].batch3d.set_light(light); cv[0u64].u3d_dirty = true } }
+    fn set_light_rig_3d(rig: fletch_3d.LightRig) { Shared.with_mutex(state) { mut cv => cv[0u64].flush_3d(); cv[0u64].batch3d.set_light_rig(rig); cv[0u64].u3d_dirty = true } }
+    fn set_material_3d(mat: fletch_3d.Material3D) { Shared.with_mutex(state) { mut cv => cv[0u64].flush_3d(); cv[0u64].batch3d.set_material(mat); cv[0u64].u3d_dirty = true } }
+    fn set_material_maps_3d(maps: fletch_3d.PbrMaterialMaps) { Shared.with_mutex(state) { mut cv => cv[0u64].set_material_maps_3d_impl(maps) } }
+    fn push_triangle_3d(v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut cv => cv[0u64].batch3d.push_triangle(v0, v1, v2, texture) } }
+    fn push_quad_3d(v0: fletch_3d.Vertex3D, v1: fletch_3d.Vertex3D, v2: fletch_3d.Vertex3D, v3: fletch_3d.Vertex3D, texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut cv => cv[0u64].batch3d.push_quad(v0, v1, v2, v3, texture) } }
+    fn push_mesh_3d(mesh: fletch_3d.Mesh3D, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba) { Shared.with_mutex(state) { mut cv => cv[0u64].push_mesh_3d_impl(mesh, transform, texture, tint) } }
+    fn flush_3d() { Shared.with_mutex(state) { mut cv => cv[0u64].flush_3d() } }
+    fn begin_shadow_pass_3d(config: fletch_3d.ShadowConfig) { Shared.with_mutex(state) { mut cv => cv[0u64].begin_shadow_pass_3d(config) } }
+    fn set_material_ext_3d(ext: fletch_3d.Material3DExt) { Shared.with_mutex(state) { mut cv => cv[0u64].set_material_ext_3d_impl(ext) } }
+    fn get_material_state_3d() -> (fletch_3d.Material3D, fletch_3d.PbrMaterialMaps, fletch_3d.Material3DExt) { Shared.with_mutex(state) { cv => (cv[0u64].batch3d.material, cv[0u64].batch3d.pbr_maps, cv[0u64].batch3d.material_ext) } }
+    fn set_fog_3d(fog: fletch_3d.Fog3D) { Shared.with_mutex(state) { mut cv => cv[0u64].set_fog_3d_impl(fog) } }
+    fn set_extra_lights_3d(extra: fletch_3d.ExtraLights3D) { Shared.with_mutex(state) { mut cv => cv[0u64].set_extra_lights_3d_impl(extra) } }
+    fn begin_shadow_cascade_3d(cascade: u32, config: fletch_3d.CsmShadowConfig) { Shared.with_mutex(state) { mut cv => cv[0u64].begin_shadow_cascade_3d(cascade, config) } }
+    fn end_shadow_pass_3d() { Shared.with_mutex(state) { mut cv => cv[0u64].end_shadow_pass_3d() } }
+    fn clear_shadow_map_3d() { Shared.with_mutex(state) { mut cv => cv[0u64].clear_shadow_map_3d() } }
+    fn set_ibl_3d(sky: fletch_3d.Skybox3D) { Shared.with_mutex(state) { mut cv => cv[0u64].set_ibl_3d(sky) } }
+    fn set_env_map_3d(tex: fletch_core.TextureId) { Shared.with_mutex(state) { mut cv => cv[0u64].set_env_map_3d(tex) } }
+    fn draw_skybox_3d(sky: fletch_3d.Skybox3D) { Shared.with_mutex(state) { mut cv => cv[0u64].draw_skybox_3d(sky) } }
+    fn draw_mesh_instanced_3d(mesh: fletch_3d.Mesh3D, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut cv => cv[0u64].draw_mesh_instanced_3d(mesh, instances, texture) } }
+    fn load_mesh_gpu(mesh: fletch_3d.Mesh3D) -> fletch_core.GpuMeshId { Shared.with_mutex(state) { mut cv => cv[0u64].load_mesh_gpu(mesh) } }
+    fn update_mesh_gpu(id: fletch_core.GpuMeshId, mesh: fletch_3d.Mesh3D) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].update_mesh_gpu(id, mesh) } }
+    fn unload_mesh_gpu(id: fletch_core.GpuMeshId) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].unload_mesh_gpu(id) } }
+    fn is_mesh_gpu_valid(id: fletch_core.GpuMeshId) -> bool { Shared.with_mutex(state) { cv => cv[0u64].is_mesh_gpu_valid(id) } }
+    fn draw_mesh_gpu(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba) { Shared.with_mutex(state) { mut cv => cv[0u64].draw_mesh_gpu(id, transform, texture, tint) } }
+    fn draw_mesh_gpu_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId) { Shared.with_mutex(state) { mut cv => cv[0u64].draw_mesh_gpu_instanced(id, instances, texture) } }
+    fn set_mesh_gpu_skin(id: fletch_core.GpuMeshId, joints: [u8], weights: [f32]) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].set_mesh_gpu_skin(id, joints, weights) } }
+    fn draw_mesh_gpu_skinned(id: fletch_core.GpuMeshId, transform: math.Mat4, texture: fletch_core.TextureId, tint: fletch_core.Rgba, skin_mats: [math.Mat4]) { Shared.with_mutex(state) { mut cv => cv[0u64].draw_mesh_gpu_skinned(id, transform, texture, tint, skin_mats) } }
+    fn draw_mesh_gpu_skinned_instanced(id: fletch_core.GpuMeshId, instances: [fletch_3d.Instance3D], texture: fletch_core.TextureId, skin_mats: [math.Mat4]) { Shared.with_mutex(state) { mut cv => cv[0u64].draw_mesh_gpu_skinned_instanced(id, instances, texture, skin_mats) } }
+    fn begin_render_state_3d(rs: fletch_core.RenderState3D) { Shared.with_mutex(state) { mut cv => cv[0u64].begin_render_state_3d(rs) } }
+    fn end_render_state_3d() { Shared.with_mutex(state) { mut cv => cv[0u64].end_render_state_3d() } }
+    fn load_shader_3d_wgsl(id: str, source: str) -> fletch_core.Shader3DId fails { fletch_2d.ShaderError } { Shared.with_mutex(state) { mut cv => cv[0u64].load_shader_3d_wgsl(id, source)? } }
+    fn unload_shader_3d(id: fletch_core.Shader3DId) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].unload_shader_3d(id) } }
+    fn is_shader_3d_valid(id: fletch_core.Shader3DId) -> bool { Shared.with_mutex(state) { cv => cv[0u64].shaders_3d.is_valid(id) } }
+    fn set_shader_3d_f32(id: fletch_core.Shader3DId, name: str, value: f32) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].shaders_3d.set_f32(id, name, value) } }
+    fn set_shader_3d_vec2(id: fletch_core.Shader3DId, name: str, v: math.Vec2) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].shaders_3d.set_vec2(id, name, v) } }
+    fn set_shader_3d_vec3(id: fletch_core.Shader3DId, name: str, v: math.Vec3) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].shaders_3d.set_vec3(id, name, v) } }
+    fn set_shader_3d_vec4(id: fletch_core.Shader3DId, name: str, v: math.Vec4) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].shaders_3d.set_vec4(id, name, v) } }
+    fn set_shader_3d_vec4_at(id: fletch_core.Shader3DId, name: str, index: u32, v: math.Vec4) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].shaders_3d.set_vec4_at(id, name, index, v) } }
+    fn set_shader_3d_color(id: fletch_core.Shader3DId, name: str, c: fletch_core.Rgba) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].shaders_3d.set_color(id, name, c) } }
+    fn set_shader_3d_texture(id: fletch_core.Shader3DId, tex: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { mut cv => { let ok = cv[0u64].shaders_3d.set_aux_texture(id, tex); if ok { cv[0u64].c3d_slots_dirty = true }; ok } } }
+    fn set_shader_3d_texture_slot(id: fletch_core.Shader3DId, slot: u32, tex: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { mut cv => { let ok = cv[0u64].shaders_3d.set_aux_texture_slot(id, slot, tex); if ok { cv[0u64].c3d_slots_dirty = true }; ok } } }
+    fn set_shader_3d_scene_depth(id: fletch_core.Shader3DId, depth_tex: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { mut cv => { let ok = cv[0u64].shaders_3d.set_scene_depth_texture(id, depth_tex); if ok { cv[0u64].c3d_slots_dirty = true }; ok } } }
+    fn begin_shader_mode_3d(id: fletch_core.Shader3DId, time: f32) { Shared.with_mutex(state) { mut cv => cv[0u64].begin_shader_mode_3d(id, time) } }
+    fn end_shader_mode_3d() { Shared.with_mutex(state) { mut cv => cv[0u64].end_shader_mode_3d() } }
+    fn load_texture_from_image(img: image.Image) -> fletch_core.TextureId { Shared.with_mutex(state) { cv => cv[0u64].load_texture(img) } }
+    fn load_texture_srgb(img: image.Image) -> fletch_core.TextureId { Shared.with_mutex(state) { cv => cv[0u64].load_texture_srgb(img) } }
+    fn supports_compressed_texture(format: fletch_core.CompressedTextureFormat) -> bool { Shared.with_mutex(state) { cv => cv[0u64].supports_compressed_texture(format) } }
+    fn load_texture_compressed(width: u32, height: u32, format: fletch_core.CompressedTextureFormat, mip_bytes: [u8], mip_offsets: [u64], mip_sizes: [u64]) -> fletch_core.TextureId { Shared.with_mutex(state) { cv => cv[0u64].load_texture_compressed(width, height, format, mip_bytes, mip_offsets, mip_sizes) } }
+    fn update_texture(id: fletch_core.TextureId, img: image.Image) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].update_texture(id, img) } }
+    fn update_texture_rec(id: fletch_core.TextureId, rec: fletch_core.Rect, pixels: [u8]) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].update_texture_rec(id, rec, pixels) } }
+    fn set_texture_filter(id: fletch_core.TextureId, filter: fletch_core.TextureFilter) { Shared.with_mutex(state) { mut cv => cv[0u64].set_texture_filter(id, filter) } }
+    fn set_texture_wrap(id: fletch_core.TextureId, wrap: fletch_core.TextureWrap) { Shared.with_mutex(state) { mut cv => cv[0u64].set_texture_wrap(id, wrap) } }
+    fn set_texture_anisotropy(id: fletch_core.TextureId, max_anisotropy: u32) { Shared.with_mutex(state) { mut cv => cv[0u64].set_texture_anisotropy(id, max_anisotropy) } }
+    fn gen_texture_mipmaps(id: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].gen_texture_mipmaps(id) } }
+    fn unload_texture(id: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].unload_texture(id) } }
+    fn is_texture_valid(id: fletch_core.TextureId) -> bool { Shared.with_mutex(state) { cv => cv[0u64].is_texture_valid(id) } }
+    fn begin_blend_mode(mode: fletch_core.BlendMode) { Shared.with_mutex(state) { mut cv => cv[0u64].begin_blend_mode_impl(mode) } }
+    fn end_blend_mode() { Shared.with_mutex(state) { mut cv => cv[0u64].end_blend_mode_impl() } }
+    fn clear_stencil(val: u8) { Shared.with_mutex(state) { mut cv => cv[0u64].clear_stencil_impl(val) } }
+    fn set_stencil_mode(mode: fletch_2d.StencilMode) { Shared.with_mutex(state) { mut cv => cv[0u64].set_stencil_mode_impl(mode) } }
+    fn stencil_mode() -> fletch_2d.StencilMode { Shared.with_mutex(state) { cv => cv[0u64].stencil_mode } }
+    fn begin_scissor_mode(x: i32, y: i32, w: i32, h: i32) { Shared.with_mutex(state) { mut cv => cv[0u64].begin_scissor_mode_impl(x, y, w, h) } }
+    fn end_scissor_mode() { Shared.with_mutex(state) { mut cv => cv[0u64].end_scissor_mode_impl() } }
+    fn load_render_texture(rt_w: u32, rt_h: u32) -> fletch_core.RenderTextureId { Shared.with_mutex(state) { cv => cv[0u64].load_render_texture(rt_w, rt_h) } }
+    fn load_render_texture_msaa(rt_w: u32, rt_h: u32, samples: u32) -> fletch_core.RenderTextureId { Shared.with_mutex(state) { cv => cv[0u64].load_render_texture_msaa(rt_w, rt_h, samples) } }
+    fn load_render_texture_hdr(rt_w: u32, rt_h: u32, samples: u32) -> fletch_core.RenderTextureId { Shared.with_mutex(state) { cv => cv[0u64].load_render_texture_hdr(rt_w, rt_h, samples) } }
+    fn copy_render_texture_depth(src: fletch_core.RenderTextureId, dst: fletch_core.RenderTextureId) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].copy_render_texture_depth(src, dst) } }
+    fn copy_render_texture_color(src: fletch_core.RenderTextureId, dst: fletch_core.RenderTextureId) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].copy_render_texture_color(src, dst) } }
+    fn unload_render_texture(rt: fletch_core.RenderTextureId) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].unload_render_texture(rt) } }
+    fn is_render_texture_valid(rt: fletch_core.RenderTextureId) -> bool { Shared.with_mutex(state) { cv => cv[0u64].is_render_texture_valid(rt) } }
+    fn begin_texture_mode(rt: fletch_core.RenderTextureId) { Shared.with_mutex(state) { mut cv => cv[0u64].begin_texture_mode(rt) } }
+    fn end_texture_mode() { Shared.with_mutex(state) { mut cv => cv[0u64].end_texture_mode() } }
+    fn load_shader_wgsl(id: str, source: str) -> fletch_core.ShaderId fails { fletch_2d.ShaderError } { Shared.with_mutex(state) { mut cv => cv[0u64].load_shader_wgsl(id, source)? } }
+    fn unload_shader(id: fletch_core.ShaderId) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].unload_shader(id) } }
+    fn is_shader_valid(id: fletch_core.ShaderId) -> bool { Shared.with_mutex(state) { cv => cv[0u64].shaders.is_valid(id) } }
+    fn set_shader_f32(id: fletch_core.ShaderId, name: str, value: f32) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].shaders.set_f32(id, name, value) } }
+    fn set_shader_vec2(id: fletch_core.ShaderId, name: str, v: math.Vec2) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].shaders.set_vec2(id, name, v) } }
+    fn set_shader_vec3(id: fletch_core.ShaderId, name: str, v: math.Vec3) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].shaders.set_vec3(id, name, v) } }
+    fn set_shader_vec4(id: fletch_core.ShaderId, name: str, v: math.Vec4) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].shaders.set_vec4(id, name, v) } }
+    fn set_shader_color(id: fletch_core.ShaderId, name: str, c: fletch_core.Rgba) -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].shaders.set_color(id, name, c) } }
+    fn draw_shader(id: fletch_core.ShaderId, time: f32, seed: f32) { Shared.with_mutex(state) { mut cv => cv[0u64].draw_shader_impl(id, .None, time, seed) } }
+    fn draw_shader_quad(id: fletch_core.ShaderId, dst: fletch_core.RectF, time: f32, seed: f32) { Shared.with_mutex(state) { mut cv => cv[0u64].draw_shader_impl(id, .Some(dst), time, seed) } }
+    fn draw_shader_texture(id: fletch_core.ShaderId, tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32, seed: f32) { Shared.with_mutex(state) { mut cv => cv[0u64].draw_shader_texture_impl(id, tex, dst, time, seed) } }
+    fn draw_shader_texture_depth(id: fletch_core.ShaderId, tex: fletch_core.TextureId, depth_tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32, seed: f32) { Shared.with_mutex(state) { mut cv => cv[0u64].draw_shader_texture_depth_impl(id, tex, depth_tex, dst, time, seed) } }
+    fn draw_shader_quads(id: fletch_core.ShaderId, tex: fletch_core.TextureId, quads: [fletch_2d.ShaderQuad2D], time: f32, seed: f32) { Shared.with_mutex(state) { mut cv => cv[0u64].draw_shader_quads_impl(id, tex, quads, time, seed) } }
+    fn set_shader_aux_texture(slot: u32, tex: fletch_core.TextureId) { Shared.with_mutex(state) { mut cv => cv[0u64].set_shader_aux_texture_impl(slot, tex) } }
+    fn clear_shader_aux_textures() { Shared.with_mutex(state) { mut cv => cv[0u64].clear_shader_aux_textures_impl() } }
+    fn draw_postfx(pass: fletch_2d.PostFxPass, tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32) { Shared.with_mutex(state) { mut cv => cv[0u64].draw_postfx_impl(pass, tex, dst, time) } }
+    fn draw_postfx_depth(pass: fletch_2d.PostFxPass, tex: fletch_core.TextureId, depth_tex: fletch_core.TextureId, dst: fletch_core.RectF, time: f32) { Shared.with_mutex(state) { mut cv => cv[0u64].draw_postfx_depth_impl(pass, tex, depth_tex, dst, time) } }
+    fn is_key_down(k: fletch_core.Key) -> bool { Shared.with_mutex(state) { cv => cv[0u64].input.is_key_down(k) } }
+    fn is_key_pressed(k: fletch_core.Key) -> bool { Shared.with_mutex(state) { cv => cv[0u64].input.is_key_pressed(k) } }
+    fn is_key_pressed_repeat(k: fletch_core.Key) -> bool { Shared.with_mutex(state) { cv => cv[0u64].input.is_key_pressed_repeat(k) } }
+    fn is_key_released(k: fletch_core.Key) -> bool { Shared.with_mutex(state) { cv => cv[0u64].input.is_key_released(k) } }
+    fn is_key_up(k: fletch_core.Key) -> bool { Shared.with_mutex(state) { cv => cv[0u64].input.is_key_up(k) } }
+    fn get_char_pressed() -> u32 { Shared.with_mutex(state) { mut cv => cv[0u64].input.pop_char() } }
+    fn is_cursor_hidden() -> bool { Shared.with_mutex(state) { cv => cv[0u64].input.is_cursor_hidden() } }
+    fn is_mouse_button_down(b: fletch_core.MouseButton) -> bool { Shared.with_mutex(state) { cv => cv[0u64].input.is_mouse_button_down(b) } }
+    fn is_mouse_button_pressed(b: fletch_core.MouseButton) -> bool { Shared.with_mutex(state) { cv => cv[0u64].input.is_mouse_button_pressed(b) } }
+    fn is_mouse_button_released(b: fletch_core.MouseButton) -> bool { Shared.with_mutex(state) { cv => cv[0u64].input.is_mouse_button_released(b) } }
+    fn is_mouse_button_up(b: fletch_core.MouseButton) -> bool { Shared.with_mutex(state) { cv => cv[0u64].input.is_mouse_button_up(b) } }
+    fn mouse_position() -> math.Vec2 { Shared.with_mutex(state) { cv => cv[0u64].input.mouse_position() } }
+    fn mouse_delta() -> math.Vec2 { Shared.with_mutex(state) { cv => cv[0u64].input.mouse_delta() } }
+    fn mouse_wheel_move() -> math.Vec2 { Shared.with_mutex(state) { cv => cv[0u64].input.mouse_wheel_move() } }
+    fn window_should_close() -> bool { Shared.with_mutex(state) { cv => cv[0u64].input.window_should_close() } }
     fn set_mouse_cursor(cursor: fletch_core.MouseCursor) {
-        Shared.with_mutex(state) { mut ctx =>
-            ctx.input.set_mouse_cursor(cursor)
-            if ctx.handle != 0u64 { WinSys.set_mouse_cursor(ctx.handle, cursor.to_u32()) }
+        Shared.with_mutex(state) { mut cv =>
+            cv[0u64].input.set_mouse_cursor(cursor)
+            if cv[0u64].handle != 0u64 { WinSys.set_mouse_cursor(cv[0u64].handle, cursor.to_u32()) }
         }
     }
-    fn get_mouse_cursor() -> fletch_core.MouseCursor { Shared.with_mutex(state) { ctx => ctx.input.get_mouse_cursor() } }
+    fn get_mouse_cursor() -> fletch_core.MouseCursor { Shared.with_mutex(state) { cv => cv[0u64].input.get_mouse_cursor() } }
     fn backing_scale() -> f32 {
-        Shared.with_mutex(state) { ctx =>
-            if ctx.handle != 0u64 { WinSys.backing_scale(ctx.handle) } else { ctx.input.get_backing_scale() }
+        Shared.with_mutex(state) { cv =>
+            if cv[0u64].handle != 0u64 { WinSys.backing_scale(cv[0u64].handle) } else { cv[0u64].input.get_backing_scale() }
         }
     }
-    fn is_window_resized() -> bool { Shared.with_mutex(state) { ctx => ctx.input.is_window_resized() } }
-    fn is_close_requested() -> bool { Shared.with_mutex(state) { ctx => ctx.input.is_close_requested() } }
-    fn cancel_window_close() { Shared.with_mutex(state) { mut ctx => ctx.input.cancel_window_close() } }
-    fn is_gamepad_available(pad: u32) -> bool { Shared.with_mutex(state) { ctx => ctx.input.is_gamepad_available(pad) } }
-    fn get_gamepad_name(pad: u32) -> str { Shared.with_mutex(state) { ctx => ctx.input.get_gamepad_name(pad) } }
-    fn is_gamepad_button_down(pad: u32, btn: fletch_core.GamepadButton) -> bool { Shared.with_mutex(state) { ctx => ctx.input.is_gamepad_button_down(pad, btn) } }
-    fn is_gamepad_button_pressed(pad: u32, btn: fletch_core.GamepadButton) -> bool { Shared.with_mutex(state) { ctx => ctx.input.is_gamepad_button_pressed(pad, btn) } }
-    fn is_gamepad_button_released(pad: u32, btn: fletch_core.GamepadButton) -> bool { Shared.with_mutex(state) { ctx => ctx.input.is_gamepad_button_released(pad, btn) } }
-    fn is_gamepad_button_up(pad: u32, btn: fletch_core.GamepadButton) -> bool { Shared.with_mutex(state) { ctx => ctx.input.is_gamepad_button_up(pad, btn) } }
-    fn get_gamepad_axis_movement(pad: u32, axis: fletch_core.GamepadAxis) -> f32 { Shared.with_mutex(state) { ctx => ctx.input.get_gamepad_axis_movement(pad, axis) } }
-    fn set_gamepad_deadzone(deadzone: f32) { Shared.with_mutex(state) { mut ctx => ctx.input.set_gamepad_deadzone(deadzone) } }
+    fn is_window_resized() -> bool { Shared.with_mutex(state) { cv => cv[0u64].input.is_window_resized() } }
+    fn is_close_requested() -> bool { Shared.with_mutex(state) { cv => cv[0u64].input.is_close_requested() } }
+    fn cancel_window_close() { Shared.with_mutex(state) { mut cv => cv[0u64].input.cancel_window_close() } }
+    fn is_gamepad_available(pad: u32) -> bool { Shared.with_mutex(state) { cv => cv[0u64].input.is_gamepad_available(pad) } }
+    fn get_gamepad_name(pad: u32) -> str { Shared.with_mutex(state) { cv => cv[0u64].input.get_gamepad_name(pad) } }
+    fn is_gamepad_button_down(pad: u32, btn: fletch_core.GamepadButton) -> bool { Shared.with_mutex(state) { cv => cv[0u64].input.is_gamepad_button_down(pad, btn) } }
+    fn is_gamepad_button_pressed(pad: u32, btn: fletch_core.GamepadButton) -> bool { Shared.with_mutex(state) { cv => cv[0u64].input.is_gamepad_button_pressed(pad, btn) } }
+    fn is_gamepad_button_released(pad: u32, btn: fletch_core.GamepadButton) -> bool { Shared.with_mutex(state) { cv => cv[0u64].input.is_gamepad_button_released(pad, btn) } }
+    fn is_gamepad_button_up(pad: u32, btn: fletch_core.GamepadButton) -> bool { Shared.with_mutex(state) { cv => cv[0u64].input.is_gamepad_button_up(pad, btn) } }
+    fn get_gamepad_axis_movement(pad: u32, axis: fletch_core.GamepadAxis) -> f32 { Shared.with_mutex(state) { cv => cv[0u64].input.get_gamepad_axis_movement(pad, axis) } }
+    fn set_gamepad_deadzone(deadzone: f32) { Shared.with_mutex(state) { mut cv => cv[0u64].input.set_gamepad_deadzone(deadzone) } }
     fn set_gamepad_vibration(pad: u32, left_motor: f32, right_motor: f32, duration_sec: f32) -> bool {
-        Shared.with_mutex(state) { mut ctx =>
-            if !ctx.input.is_gamepad_available(pad) { return false }
-            if WinSys.set_gamepad_vibration(ctx.handle, pad, left_motor, right_motor, duration_sec) == 0 {
+        Shared.with_mutex(state) { mut cv =>
+            if !cv[0u64].input.is_gamepad_available(pad) { return false }
+            if WinSys.set_gamepad_vibration(cv[0u64].handle, pad, left_motor, right_motor, duration_sec) == 0 {
                 return false
             }
-            ctx.input.set_gamepad_vibration(pad, left_motor, right_motor, duration_sec)
+            cv[0u64].input.set_gamepad_vibration(pad, left_motor, right_motor, duration_sec)
         }
     }
-    fn get_touch_point_count() -> u32 { Shared.with_mutex(state) { ctx => ctx.input.touch_point_count() } }
-    fn get_touch_position(index: u32) -> math.Vec2 { Shared.with_mutex(state) { ctx => ctx.input.touch_position(index) } }
-    fn get_touch_point_id(index: u32) -> i32 { Shared.with_mutex(state) { ctx => ctx.input.touch_point_id(index) } }
-    fn dropped_files() -> Vec<str> { Shared.with_mutex(state) { ctx => ctx.input.dropped_files() } }
-    fn text_input() -> str { Shared.with_mutex(state) { ctx => ctx.input.text_input() } }
-    fn ime_composition() -> fletch_core.ImeComposition { Shared.with_mutex(state) { ctx => ctx.input.ime_composition() } }
-    fn frame_time() -> f32 { Shared.with_mutex(state) { ctx => ctx.clock.dt } }
-    fn elapsed() -> f64 { Shared.with_mutex(state) { ctx => ctx.clock.elapsed } }
-    fn frame_count() -> u64 { Shared.with_mutex(state) { ctx => ctx.clock.frame } }
-    fn fps() -> u32 { Shared.with_mutex(state) { ctx => ctx.clock.fps() } }
+    fn get_touch_point_count() -> u32 { Shared.with_mutex(state) { cv => cv[0u64].input.touch_point_count() } }
+    fn get_touch_position(index: u32) -> math.Vec2 { Shared.with_mutex(state) { cv => cv[0u64].input.touch_position(index) } }
+    fn get_touch_point_id(index: u32) -> i32 { Shared.with_mutex(state) { cv => cv[0u64].input.touch_point_id(index) } }
+    fn dropped_files() -> Vec<str> { Shared.with_mutex(state) { cv => cv[0u64].input.dropped_files() } }
+    fn text_input() -> str { Shared.with_mutex(state) { cv => cv[0u64].input.text_input() } }
+    fn ime_composition() -> fletch_core.ImeComposition { Shared.with_mutex(state) { cv => cv[0u64].input.ime_composition() } }
+    fn frame_time() -> f32 { Shared.with_mutex(state) { cv => cv[0u64].clock.dt } }
+    fn elapsed() -> f64 { Shared.with_mutex(state) { cv => cv[0u64].clock.elapsed } }
+    fn frame_count() -> u64 { Shared.with_mutex(state) { cv => cv[0u64].clock.frame } }
+    fn fps() -> u32 { Shared.with_mutex(state) { cv => cv[0u64].clock.fps() } }
     fn poll_events() {
-        Shared.with_mutex(state) { mut ctx =>
-            drain_win_events(mut ctx)
+        Shared.with_mutex(state) { mut cv =>
+            drain_win_events(mut cv[0u64])
             let now = WinSys.now_ns()
-            let dt_ns = if now > ctx.last_ns { now - ctx.last_ns } else { 0u64 }
-            ctx.last_ns = now
-            ctx.clock.step((dt_ns.to_f64() / 1000000000.0).to_f32())
-            ctx.events_polled = true
+            let dt_ns = if now > cv[0u64].last_ns { now - cv[0u64].last_ns } else { 0u64 }
+            cv[0u64].last_ns = now
+            cv[0u64].clock.step((dt_ns.to_f64() / 1000000000.0).to_f32())
+            cv[0u64].events_polled = true
         }
     }
     fn begin_drawing() {
-        Shared.with_mutex(state) { mut ctx =>
-            if !ctx.events_polled {
-                drain_win_events(mut ctx)
+        Shared.with_mutex(state) { mut cv =>
+            if !cv[0u64].events_polled {
+                drain_win_events(mut cv[0u64])
                 let now = WinSys.now_ns()
-                let dt_ns = if now > ctx.last_ns { now - ctx.last_ns } else { 0u64 }
-                ctx.last_ns = now
-                ctx.clock.step((dt_ns.to_f64() / 1000000000.0).to_f32())
+                let dt_ns = if now > cv[0u64].last_ns { now - cv[0u64].last_ns } else { 0u64 }
+                cv[0u64].last_ns = now
+                cv[0u64].clock.step((dt_ns.to_f64() / 1000000000.0).to_f32())
             }
-            ctx.events_polled = false
-            if ctx.shadow_active || ctx.shadow_failed {
-                ctx.shadow_active = false
-                ctx.shadow_failed = false
-                ctx.shadow_cfg.enabled = false
-                ctx.csm_cfg.enabled = false
-                ctx.batch3d.clear_geometry()
-                if ctx.d3d_active {
-                    WinSys.shadow_clear(ctx.handle)
-                    ctx.ext_3d_dirty = true
-                    ctx.sync_ext_3d()
+            cv[0u64].events_polled = false
+            if cv[0u64].shadow_active || cv[0u64].shadow_failed {
+                cv[0u64].shadow_active = false
+                cv[0u64].shadow_failed = false
+                cv[0u64].shadow_cfg.enabled = false
+                cv[0u64].csm_cfg.enabled = false
+                cv[0u64].batch3d.clear_geometry()
+                if cv[0u64].d3d_active {
+                    WinSys.shadow_clear(cv[0u64].handle)
+                    cv[0u64].ext_3d_dirty = true
+                    cv[0u64].sync_ext_3d()
                 }
             }
-            if ctx.handle != 0u64 { WinSys.clear_2d(ctx.handle); ctx.has_staged_2d = false }
-            ctx.batch3d.clear()
-            while ctx.target_stack.len() > 0u64 {
-                if ctx.handle != 0u64 { WinSys.rt_pop_discard(ctx.handle) }
-                let _ = ctx.target_stack.try_pop()
+            if cv[0u64].handle != 0u64 { WinSys.clear_2d(cv[0u64].handle); cv[0u64].has_staged_2d = false }
+            cv[0u64].batch3d.clear()
+            while cv[0u64].target_stack.len() > 0u64 {
+                if cv[0u64].handle != 0u64 { WinSys.rt_pop_discard(cv[0u64].handle) }
+                let _ = cv[0u64].target_stack.try_pop()
             }
-            ctx.rt_skip_depth = 0u32
-            ctx.frame_failed = WinSys.begin_frame(ctx.handle, ctx.clear_color.r, ctx.clear_color.g, ctx.clear_color.b, ctx.clear_color.a) == 0
+            cv[0u64].rt_skip_depth = 0u32
+            cv[0u64].frame_failed = WinSys.begin_frame(cv[0u64].handle, cv[0u64].clear_color.r, cv[0u64].clear_color.g, cv[0u64].clear_color.b, cv[0u64].clear_color.a) == 0
         }
     }
-    fn end_drawing() { Shared.with_mutex(state) { mut ctx => ctx.present_frame_impl() } }
-    fn is_active() -> bool { Shared.with_mutex(state) { ctx => is_d3d_live(ctx) } }
-    fn last_frame_failed() -> bool { Shared.with_mutex(state) { ctx => ctx.frame_failed } }
+    fn end_drawing() { Shared.with_mutex(state) { mut cv => cv[0u64].present_frame_impl() } }
+    fn is_active() -> bool { Shared.with_mutex(state) { cv => is_d3d_live(cv[0u64]) } }
+    fn last_frame_failed() -> bool { Shared.with_mutex(state) { cv => cv[0u64].frame_failed } }
     fn hide_cursor() {
-        Shared.with_mutex(state) { mut ctx =>
-            ctx.input.set_cursor_hidden(true)
-            WinSys.set_cursor_visible(ctx.handle, 0)
+        Shared.with_mutex(state) { mut cv =>
+            cv[0u64].input.set_cursor_hidden(true)
+            WinSys.set_cursor_visible(cv[0u64].handle, 0)
         }
     }
     fn show_cursor() {
-        Shared.with_mutex(state) { mut ctx =>
-            ctx.input.set_cursor_hidden(false)
-            WinSys.set_cursor_visible(ctx.handle, 1)
+        Shared.with_mutex(state) { mut cv =>
+            cv[0u64].input.set_cursor_hidden(false)
+            WinSys.set_cursor_visible(cv[0u64].handle, 1)
         }
     }
     fn disable_cursor() {
-        Shared.with_mutex(state) { mut ctx =>
-            if ctx.handle != 0u64 { WinSys.set_cursor_locked(ctx.handle, 1) }
-            ctx.input.set_cursor_locked(true)
+        Shared.with_mutex(state) { mut cv =>
+            if cv[0u64].handle != 0u64 { WinSys.set_cursor_locked(cv[0u64].handle, 1) }
+            cv[0u64].input.set_cursor_locked(true)
         }
     }
     fn enable_cursor() {
-        Shared.with_mutex(state) { mut ctx =>
-            if ctx.handle != 0u64 { WinSys.set_cursor_locked(ctx.handle, 0) }
-            ctx.input.set_cursor_locked(false)
+        Shared.with_mutex(state) { mut cv =>
+            if cv[0u64].handle != 0u64 { WinSys.set_cursor_locked(cv[0u64].handle, 0) }
+            cv[0u64].input.set_cursor_locked(false)
         }
     }
-    fn toggle_fullscreen() { Shared.with_mutex(state) { ctx => WinSys.toggle_fullscreen(ctx.handle) } }
+    fn toggle_fullscreen() { Shared.with_mutex(state) { cv => WinSys.toggle_fullscreen(cv[0u64].handle) } }
     fn set_window_title(new_title: str) {
-        Shared.with_mutex(state) { ctx =>
+        Shared.with_mutex(state) { cv =>
             provide { std.mem.Arena } {
                 let cs = try { std.ffi.CStr.from_str(new_title)? } catch { std.Malformed { .. } => c"fletch" }
-                WinSys.set_title(ctx.handle, cs)
+                WinSys.set_title(cv[0u64].handle, cs)
             }
         }
     }
     fn set_window_size(new_w: u32, new_h: u32) {
-        Shared.with_mutex(state) { mut ctx =>
-            if ctx.handle != 0u64 && new_w > 0u32 && new_h > 0u32 {
-                WinSys.set_size(ctx.handle, new_w, new_h)
-                let rw = WinSys.width(ctx.handle)
-                let rh = WinSys.height(ctx.handle)
+        Shared.with_mutex(state) { mut cv =>
+            if cv[0u64].handle != 0u64 && new_w > 0u32 && new_h > 0u32 {
+                WinSys.set_size(cv[0u64].handle, new_w, new_h)
+                let rw = WinSys.width(cv[0u64].handle)
+                let rh = WinSys.height(cv[0u64].handle)
                 if rw > 0u32 && rh > 0u32 {
-                    ctx.width = rw
-                    ctx.height = rh
-                    ctx.u3d_dirty = true
+                    cv[0u64].width = rw
+                    cv[0u64].height = rh
+                    cv[0u64].u3d_dirty = true
                 }
             }
         }
     }
-    fn take_screenshot_image() -> image.Image { Shared.with_mutex(state) { mut ctx => ctx.snapshot_image() } }
-    fn d3d_is_active() -> bool { Shared.with_mutex(state) { ctx => is_d3d_live(ctx) } }
-    fn try_recover_device() -> bool { Shared.with_mutex(state) { mut ctx => ctx.try_recover_device() } }
+    fn take_screenshot_image() -> image.Image { Shared.with_mutex(state) { mut cv => cv[0u64].snapshot_image() } }
+    fn d3d_is_active() -> bool { Shared.with_mutex(state) { cv => is_d3d_live(cv[0u64]) } }
+    fn try_recover_device() -> bool { Shared.with_mutex(state) { mut cv => cv[0u64].try_recover_device() } }
 }
 
 /// Polls pending Win32 window and input events through `fletch_core.WindowControl`.
