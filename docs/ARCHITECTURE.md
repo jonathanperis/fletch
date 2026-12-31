@@ -98,7 +98,7 @@ To prevent drift across platform shims, canonical C and Objective-C implementati
 
 ## 6. Verification Model
 
-- **Static bounds proofs:** `ci/prove_kernels.txt` lists `92` hot-loop kernels verified standalone via `blood profile <fn> --prove` against `[1-9][0-9]* proved` and `0 checked` on Linux CI.
+- **Static bounds proofs:** `ci/prove_kernels.txt` lists `105` hot-loop kernels verified standalone via `blood profile <fn> --prove` against `[1-9][0-9]* proved` and `0 checked` on Linux CI.
 - **Deterministic replays & property fuzzing:** Binary `"FRPL"` v1 input streams replay identically via `Headless.Replay`, and `std.Tape` property tests fuzz parsers, physics, audio codecs, and invariants (`--seeds 0:64`).
 - **Sanitizer & parity checks:** Native Vulkan (Lavapipe + Weston/X11) and Metal (macOS/iOS) suites run under ASan+LSan, comparing hardware offscreen output against `Headless.Software` via `image.diff`.
 - **Zero-import web verification:** `pkg/fletch_web/web/verify.mjs` asserts zero Wasm imports, ABI integrity, and deterministic output; CI/Pages runs `verify_browser.mjs --ci-software` (WebGL2 + Canvas2D + AudioWorklet + resilience), while hardware WebGPU and `parity-*` gates run on Metal/GPU hosts.

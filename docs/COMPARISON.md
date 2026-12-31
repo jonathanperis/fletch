@@ -1,11 +1,11 @@
 # Fletch Engine & Physics Comparison
 
-An objective engineering comparison of Fletch (`v0.1.0-beta.19`) against established game engines and physics libraries (late-2026 baselines). Quantitative numbers come from reproducible runs documented in [BENCHMARKS.md](BENCHMARKS.md).
+An objective engineering comparison of Fletch (`v0.1.0-beta.20`) against established game engines and physics libraries (late-2026 baselines). Quantitative numbers come from reproducible runs documented in [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Structural Strengths
 
 - **Pure-core isolation (`caps: []`, zero FFI):** Unlike C/C++ engines where game code links directly against platform libraries, Fletch keeps rendering graphs, physics, terrain, navigation, typography, UI, and audio codecs strictly pure. Headless golden-frame CI and deterministic replays require no display server or GPU.
-- **Static bounds-check elimination:** `92` hot-loop kernels compile with zero residual bounds checks verified via `blood profile <fn> --prove` (`[1-9][0-9]* proved`, `0 checked`) on every Linux CI run.
+- **Static bounds-check elimination:** `105` hot-loop kernels compile with zero residual bounds checks verified via `blood profile <fn> --prove` (`[1-9][0-9]* proved`, `0 checked`) on every Linux CI run.
 - **Zero-import Wasm32:** Freestanding browser builds instantiate with `{}` (zero JS host imports), smaller than typical Emscripten/C#/Godot/Unity web exports — while lean JS-only WebGL libraries (Three.js) or minimal Rust Wasm starters avoid an engine physics/codec bundle. Fletch reports its lean floor (`nebula_drift_web.wasm`: `318 KB` raw / `124 KB` gz, `1 KB = 1,000 B`) and flagship PBR/physics bundles (`0.87–1.67 MB` raw) alongside the modular JS host payload (`bridge.mjs` + `host.mjs` + `wgsl.mjs` + `audio_worklet.js`).
 - **Built-in pure-Blood typography, vector paths & codecs:** TrueType/TTC/CFF1/SDF/OpenType (`GSUB`/`GPOS`/bidi), analytic AA `Path2D`, KTX2 (BC3/BC7/ASTC), and 5 audio codecs (WAV, FLAC, QOA, streaming Ogg Vorbis I, MP3) ship with zero external C dependencies.
 - **Single-source WGSL shaders:** One WGSL shader targets CPU, Metal, Vulkan, D3D11, WebGPU, and WebGL2 without external offline shader compilation pipelines.
@@ -31,7 +31,7 @@ An objective engineering comparison of Fletch (`v0.1.0-beta.19`) against establi
 - **Sokol (`sokol_gfx` / `sokol_app`):** Minimal single-header C libraries with tiny binaries and direct Metal/D3D11/Vulkan/WebGPU/GL ergonomics. Sokol intentionally stops at thin OS/GFX wrappers, whereas Fletch bundles physics, collision, UI, typography, codecs, and single-source WGSL translation.
 - **Three.js:** The standard JavaScript/TypeScript WebGL2/WebGPU 3D scene library with a vast ecosystem, mature glTF/PBR materials, and a smaller initial runtime download for pure-browser 3D scenes. Three.js leaves physics, collision, audio codecs, deterministic replays, and native desktop binaries to separate libraries, whereas Fletch runs one pure `caps: []` simulation across native Metal/Vulkan/D3D11 and zero-import Wasm32.
 - **Macroquad:** Ergonomic single-crate Rust 2D/3D engine with zero-setup native + Wasm32 builds; lightweight rendering scope without Fletch's split physics/collision stack, CSM/PBR/skinning pipeline, or `--prove` static bounds verification.
-- **Bones (`spacemandev-git/bones-games-engine`):** Blood-native AI-first game engine targeting native and WebGPU from a single source without a traditional visual editor. Fletch differs in emphasizing Raylib-style explicit immediate-mode APIs, a 10-package pure `caps: []` DAG, `92` statically proved hot-loop kernels, and built-in collision/physics/typography/audio codecs. *(Distinct from `fishfolk/bones`, the Rust/Bevy rollback meta-engine.)*
+- **Bones (`spacemandev-git/bones-games-engine`):** Blood-native AI-first game engine targeting native and WebGPU from a single source without a traditional visual editor. Fletch differs in emphasizing Raylib-style explicit immediate-mode APIs, a 10-package pure `caps: []` DAG, `105` statically proved hot-loop kernels, and built-in collision/physics/typography/audio codecs. *(Distinct from `fishfolk/bones`, the Rust/Bevy rollback meta-engine.)*
 
 ## Physics & Collision Comparison
 

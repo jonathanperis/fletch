@@ -74,7 +74,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const zlib = require("node:zlib");
 const dir = process.argv[1];
-for (const name of ["bridge.mjs", "wgsl.mjs", "webgl2.mjs", "demos.mjs", "audio_worklet.js"]) {
+for (const name of ["bridge.mjs", "host.mjs", "wgsl.mjs", "webgl2.mjs", "demos.mjs", "audio_worklet.js"]) {
   const buf = fs.readFileSync(path.join(dir, name));
   const gz = zlib.gzipSync(buf, { level: 9 });
   console.log(`${name.padEnd(28)} raw=${String(buf.length).padStart(9)} B  gz=${String(gz.length).padStart(9)} B`);

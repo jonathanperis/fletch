@@ -19,7 +19,7 @@ Supported flags:
 By default, `run_benchmarks.sh` measures:
 
 1. **Release Wasm32 ThinLTO binary sizes** (raw + Node `zlib.gzipSync(..., { level: 9 })`), built via `scripts/build-site-wasm.sh --out-dir`.
-2. **JS web host sizes** (`bridge.mjs`, `wgsl.mjs`, `webgl2.mjs`, `demos.mjs`, `audio_worklet.js`).
+2. **JS web host sizes** (`bridge.mjs`, `host.mjs`, `wgsl.mjs`, `webgl2.mjs`, `demos.mjs`, `audio_worklet.js`).
 3. **Wasm32 steady-state CPU frame times** (`benchmarks/bench_wasm_cpu.mjs`, `1280x720`, Node V8, reporting `cold0`, `median`, `avg`, `p95`, `cpu_fps`, and `warmTexBytes`).
 4. **Cross-platform CPU benchmarks** (`examples/bench_cpu`, `--release`, selectable via `FLETCH_BENCH_SUITE=core|extra|all`), covering physics piles, 4T multi-island scaling, CCD, BVH raycasts, 2D collision/framebuffer/batcher primitives, Path2D AA, env prefiltering, SDF font baking and text layout, Ogg Vorbis/MP3 decode and seek, and mixer DSP/denormal tails.
 5. **Static proof verification** (`scripts/verify_prove_kernels.sh`, confirming zero remaining `checked` bounds checks across `ci/prove_kernels.txt`).

@@ -2,14 +2,14 @@
 
 Fletch focuses on a clear product lane: **lean immediate-mode ergonomics, a pure `caps: []` Blood core, statically proved deterministic hot loops, and a fast native + zero-import Wasm32 runtime.** New engine work is driven by concrete friction from real playable games rather than speculative feature checklists.
 
-## Current Capabilities (`v0.1.0-beta.19`)
+## Current Capabilities (`v0.1.0-beta.20`)
 
 - **Modular pure-core DAG:** 10 `caps: []` packages (`fletch_core`, `fletch_audio`, `fletch_physics2d`, `fletch_2d`, `fletch_ui`, `fletch_3d`, `fletch_vk`, `fletch_metal_core`, `fletch_physics3d`, thin `fletch` umbrella) with zero FFI and zero `std.*` effect leaks.
 - **2D & 3D rendering:** Immediate-mode 2D `Batcher`, KTX2 BC3/BC7/ASTC with `KTXorientation`, analytic AA `Path2D`, instanced `ShaderQuad2D`, multi-texture 2D aux bindings (`sample_aux(0..3)`), `BlendMode.Screen`/`.Subtract`, 2D stencil masking, `sample_screen` / `copy_render_texture_color`, 16 `PostFxKind` passes (`AgxTonemap`, Dual-Kawase bloom, 12–16 tap Golden-Angle Vogel `tilt_shift_dof`, SSAO, mist, SSR, CAS, FXAA), 16-light PBR GGX/clearcoat/SSS/Charlie velvet sheen, CSM/PCSS soft shadows, `Skybox3D`/IBL, retained `GpuMeshId`, instancing, hardware GPU skeletal skinning (`64` bones), glTF 2.0/OBJ, QEM LOD, and single-source WGSL `Shader3D`.
 - **Collision & physics:** Separate trace/sweep `CollisionWorld2D/3D` and rigid-body `PhysicsWorld2D/3D` (3-DOF 2D and full 3D), dual-tree SIMD BVHs, anti-ghost `Chain2D`/`TriMesh`, GJK/EPA, bullet CCD, sleep islands, pure 3-phase parallel island stepping, `Ragdoll3D`, XPBD `Cloth3D`, character movers, and `"FPS2"`/`"FPS3"` rollback snapshots.
 - **UI, typography, world & AI:** Zero-global `UiContext` and Studio widgets, pure-Blood TTF/TTC/CFF1/SDF/OpenType (`GSUB`/`GPOS`/bidi) text, `TerrainField` DDA heightfields, prop scatter, decals, `Bvh3D`, `NavMesh3D` funnel pathing, `TileMap2D`, `GridAStar`, `FlowField2D`, flocking, and IK.
 - **Audio, input & replays:** Standalone WAV/FLAC/QOA/streaming Ogg Vorbis I & MP3 codecs, priority voice stealing, 3D spatial audio, DSP (`Reverb`, `Chorus`, `Delay`, `LowPassQ`, `HighShelf`, `SoftClip`), lock-free OS pull-thread audio with hot-plug recovery, 82-key input/IME/gamepad/multi-touch/gestures, OS utilities (`Clipboard`, `FileDialog`, `Shell`), and `"FRPL"` binary replays.
-- **Cross-platform runtime & verification:** 7 targets sharing `c_shared/` Metal/Vulkan/SPSC cores, zero-import Wasm32 WebGPU/WebGL2/Canvas2D + `AudioWorklet`, and `92` CI-enforced `--prove` kernels (`0 checked`).
+- **Cross-platform runtime & verification:** 7 targets sharing `c_shared/` Metal/Vulkan/SPSC cores, zero-import Wasm32 WebGPU/WebGL2/Canvas2D + `AudioWorklet`, and `105` CI-enforced `--prove` kernels (`0 checked`).
 
 ## Near-Term Priorities
 

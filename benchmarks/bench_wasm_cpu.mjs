@@ -163,6 +163,25 @@ function measure(name, bytes, runFn, hdrPtr, memory, warmupCount, frameCount, be
       hdr.p, e.memory, warmup, frames,
       () => { new Uint32Array(e.memory.buffer, inp.p, 1)[0] = 0x80000000 >>> 0; },
     );
+    if (typeof e.terra_web_session_create === "function" && typeof e.terra_web_session_frame_v2 === "function") {
+      new Uint32Array(e.memory.buffer, inp.p, 8).fill(0);
+      e.terra_web_init(42, st.p);
+      const sess = e.terra_web_session_create(42, W, H);
+      assert.ok(sess !== 0n && sess !== 0, "terra_bot_session_v2: create failed");
+      measure(
+        "terra_bot_session_v2", bytes,
+        () => e.terra_web_session_frame_v2(
+          sess, st.p, inp.p, 0.016, W, H, 0.0, 0.0, 1.0, 0,
+          v3.p, 65536, i3.p, 196608, d3.p, 512, u3.p, 512,
+          v2.p, 8192, i2.p, 24576, d2.p, 128, td.p, 64, tp.p, 4194304, hdr.p,
+          sd3.p, 256, d3x.p, 512, inst.p, 512, d2x.p, 128, rtd.p, 16, pfx.p, 24,
+          env.p, sky.p, ehdr.p, ext3d.p,
+        ),
+        hdr.p, e.memory, warmup, frames,
+        () => { new Uint32Array(e.memory.buffer, inp.p, 1)[0] = 0x80000000 >>> 0; },
+      );
+      if (typeof e.terra_web_session_destroy === "function") e.terra_web_session_destroy(sess);
+    }
     freeAll(bufs);
   }
 }
@@ -184,7 +203,7 @@ function measure(name, bytes, runFn, hdrPtr, memory, warmupCount, frameCount, be
     measure(
       "fletch_web_diorama", bytes,
       (fi) => e.fletch_web_build_showcase_frame(
-        W, H, 1.5 + fi * 0.016, 0.45, 0.21, 9.4, 0,
+        W, H, 1.5 + fi * 0.016, 0.45, 0.21, 9.4, fi === 0 ? 0 : (0x80000000 >>> 0),
         v3.p, 65536, i3.p, 196608, d3.p, 512, u3.p, 512,
         v2.p, 8192, i2.p, 24576, d2.p, 128, td.p, 64, tp.p, 4194304, hdr.p,
         sd3.p, 256, d3x.p, 512, inst.p, 512, d2x.p, 128, rtd.p, 16, pfx.p, 24,
@@ -226,6 +245,26 @@ function measure(name, bytes, runFn, hdrPtr, memory, warmupCount, frameCount, be
       hdr.p, e.memory, warmup, frames,
       () => { new Uint32Array(e.memory.buffer, inp.p, 1)[0] = 0x80000000 >>> 0; },
     );
+    if (typeof e.lantern_web_session_create === "function" && typeof e.lantern_web_session_frame === "function") {
+      new Uint32Array(e.memory.buffer, inp.p, 8).fill(0);
+      e.lantern_web_init(42, st.p);
+      const sess = e.lantern_web_session_create(42, W, H);
+      assert.ok(sess !== 0n && sess !== 0, "lantern_hollow_session: create failed");
+      measure(
+        "lantern_hollow_session", bytes,
+        () => e.lantern_web_session_frame(
+          sess, st.p, inp.p, 1 / 60, W, H,
+          v3.p, 65536, i3.p, 196608, d3.p, 512, u3.p, 512,
+          v2.p, 8192, i2.p, 24576, d2.p, 128, td.p, 64, tp.p, 4194304, hdr.p,
+          sd3.p, 256, d3x.p, 512, inst.p, 512, d2x.p, 128, rtd.p, 16, pfx.p, 24,
+          env.p, sky.p, ehdr.p,
+          c2desc.p, 16, c2draw.p, 32, c2src.p, 131072,
+        ),
+        hdr.p, e.memory, warmup, frames,
+        () => { new Uint32Array(e.memory.buffer, inp.p, 1)[0] = 0x80000000 >>> 0; },
+      );
+      if (typeof e.lantern_web_session_destroy === "function") e.lantern_web_session_destroy(sess);
+    }
     freeAll(bufs);
   }
 }

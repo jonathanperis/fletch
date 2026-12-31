@@ -213,7 +213,7 @@ Measured on **Apple M1** (Google Chrome 159 hardware Metal, `1280×720`, Super M
 
 ## 7. Static Loop & Bounds Proofs (`--prove`)
 
-Fletch maintains a canonical list of `92` hot-loop kernels in [ci/prove_kernels.txt](../ci/prove_kernels.txt). Linux CI executes `blood profile <fn> --prove` standalone on every entry and asserts both non-vacuous proof output (`'(^|[^0-9])[1-9][0-9]* proved([^0-9]|$)'`) and zero residual checks (`'(^|[^0-9])0 checked([^0-9]|$)'`).
+Fletch maintains a canonical list of `105` hot-loop kernels in [ci/prove_kernels.txt](../ci/prove_kernels.txt). Linux CI executes `blood profile <fn> --prove` standalone on every entry and asserts both non-vacuous proof output (`'(^|[^0-9])[1-9][0-9]* proved([^0-9]|$)'`) and zero residual checks (`'(^|[^0-9])0 checked([^0-9]|$)'`).
 
 Run the entire suite locally via:
 

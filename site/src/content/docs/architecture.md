@@ -105,7 +105,7 @@ Platform packages stay thin by sharing three canonical native/host cores instead
 | **Apple Metal** | `c_shared/fletch_metal_core.inc` + `fletch_metal_core` | `fletch_mac` (Tier 1), `fletch_ios` (Tier 2) | Metal (MSL 3.x via `pkg/shader`), CoreAudio / AudioToolbox, SPSC ring |
 | **Vulkan** | `c_shared/fletch_vk_core.inc` + `fletch_vk` | `fletch_linux` (Tier 1), `fletch_android` (Tier 2) | Vulkan 1.0 + `shaderc`, PulseAudio/ALSA or AAudio, SPSC ring |
 | **Windows Direct3D** | `pkg/fletch_win/win/fletch_win.c` | `fletch_win` (Tier 1) | Direct3D 11 / HLSL, WASAPI, XInput, SPSC ring |
-| **Web (Wasm32)** | `pkg/fletch_web/web/{bridge,wgsl,webgl2}.mjs` | `fletch_web` (Tier 1) | WebGPU (`wgsl.mjs`), WebGL2 (`webgl2.mjs`), Canvas2D, `AudioWorklet` |
+| **Web (Wasm32)** | `pkg/fletch_web/web/{bridge,host,wgsl,webgl2}.mjs` | `fletch_web` (Tier 1) | WebGPU (`wgsl.mjs`), WebGL2 (`webgl2.mjs`), Canvas2D, `AudioWorklet` |
 
 All native OS targets share `c_shared/fletch_spsc_audio.h` (verified `9/9` synced by `scripts/sync_shims.sh --check`).
 
