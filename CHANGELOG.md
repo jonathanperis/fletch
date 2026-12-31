@@ -2,6 +2,13 @@
 
 All notable changes to **Fletch** are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases use Semantic Versioning.
 
+## [0.1.0-beta.21] - 2026-12-31
+
+### Fixed
+- **WebGPU & WebGL2 retained skin/tangent preservation (`fletch_web`):** Preserved `entry.sbuf` and `entry.tbuf` in `bridge.mjs` and `webgl2.mjs` across same-`vertCount` in-place `syncMeshes` updates and index-only buffer reallocations (matching Metal, Vulkan, D3D11, and `GpuMeshSlotMap.update`), while still destroying both buffers immediately on `vertCount` or generation changes so GPU-skinned meshes using MSB `0x80000000` reuse bits do not revert to bind pose.
+- **In-place tangent overwrites (`fletch_web`):** Removed the redundant `entry.tGen === cleanGen && entry.tVertCount === vc` early-out in `syncTangents3D` across `bridge.mjs` and `webgl2.mjs` so explicit `reuse=0` uploads update existing tangent buffers in-place while steady-state frames continue skipping uploads via `0x80000000`.
+- **Regression coverage (`fletch_web`):** Added mock WebGPU and WebGL2 tests in `verify.mjs` covering same-`vertCount` preservation, `reuse=0` tangent overwrite, index-only growth, `vertCount` change, and generation eviction, plus an end-to-end in-place `syncMeshes` + `reuse=1` check in `verify_browser.mjs` (`runSkinCase`, asserting `inPlaceDiff === 0`).
+
 ## [0.1.0-beta.20] - 2026-12-31
 
 ### Added

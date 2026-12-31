@@ -41,23 +41,23 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 
 Swap only the `provide` block to target a live native window (`fletch_mac.Window`, `fletch_linux.Window`, `fletch_win.Window`) with CoreAudio, PulseAudio/ALSA, or WASAPI output.
 
-## Installation (`v0.1.0-beta.20`, Blood `0.0.22`)
+## Installation (`v0.1.0-beta.21`, Blood `0.0.22`)
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 
 # Full pure umbrella (caps: [], zero FFI)
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.20 --path pkg/fletch
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.21 --path pkg/fletch
 
 # Or pick individual pure packages:
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.20 --path pkg/fletch_audio
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.20 --path pkg/fletch_physics2d
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.21 --path pkg/fletch_audio
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.21 --path pkg/fletch_physics2d
 
 # Browser target (zero FFI, zero callbacks, zero JS imports):
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.20 --path pkg/fletch_web
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.21 --path pkg/fletch_web
 
 # Native target (macOS example; swap for fletch_linux or fletch_win):
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.20 --path pkg/fletch_mac --allow-ffi
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.21 --path pkg/fletch_mac --allow-ffi
 blood pkg lock && blood pkg fetch
 ```
 
@@ -68,7 +68,7 @@ Dep {
     name: "fletch_mac",
     source: .Git,
     url: "https://github.com/jonathanperis/fletch",
-    tag: "v0.1.0-beta.20",
+    tag: "v0.1.0-beta.21",
     path: "pkg/fletch_mac",
     allow_ffi: true,
     allow_callbacks: ["fletch_mac_audio_pull_cb"],
