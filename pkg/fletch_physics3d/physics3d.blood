@@ -6087,16 +6087,17 @@ priv fn pw3d_sweep_single_bullet_bodies(mut w: PhysicsWorld3D, b_len: u64, bi: u
             let bb = w.bodies[bj]
             if !bb.alive || bb.is_sensor { continue }
             if (ba.layer & bb.mask) == 0u32 || (bb.layer & ba.mask) == 0u32 { continue }
-            if bj < w.body_aabb_min.len() && bj < w.prev_pos.len() {
-                let bmn = w.body_aabb_min[bj]
-                let bmx = w.body_aabb_max[bj]
-                let pdx = std.f32.abs(bb.pos.x - w.prev_pos[bj].x) + 0.05f32
-                let pdy = std.f32.abs(bb.pos.y - w.prev_pos[bj].y) + 0.05f32
-                let pdz = std.f32.abs(bb.pos.z - w.prev_pos[bj].z) + 0.05f32
-                if bmx.x + pdx < smin.x || bmn.x - pdx > smax.x || bmx.y + pdy < smin.y || bmn.y - pdy > smax.y || bmx.z + pdz < smin.z || bmn.z - pdz > smax.z {
-                    continue
+                if bj < w.body_aabb_min.len() && bj < w.prev_pos.len() && bj < w.prev_rot.len() {
+                    let bmn = w.body_aabb_min[bj]
+                    let bmx = w.body_aabb_max[bj]
+                    let rot_pad = quat_ang_drift(bb.rot, w.prev_rot[bj]) * body3d_ang_drift_arm(bb)
+                    let pdx = std.f32.abs(bb.pos.x - w.prev_pos[bj].x) + rot_pad + 0.05f32
+                    let pdy = std.f32.abs(bb.pos.y - w.prev_pos[bj].y) + rot_pad + 0.05f32
+                    let pdz = std.f32.abs(bb.pos.z - w.prev_pos[bj].z) + rot_pad + 0.05f32
+                    if bmx.x + pdx < smin.x || bmn.x - pdx > smax.x || bmx.y + pdy < smin.y || bmn.y - pdy > smax.y || bmx.z + pdz < smin.z || bmn.z - pdz > smax.z {
+                        continue
+                    }
                 }
-            }
             if pair_blocked_by_joint(w, bi, bj) { continue }
             if pw3d_cast_bullet_vs_target(w, empty_v, ba, p0, q0, delta_a, bj, best_t) is .Some((t, n)) {
                 if t < best_t {
@@ -10046,16 +10047,21 @@ pub fn PhysicsWorld3D.raycast(
     let d = dv_norm_or(raw_d, dv(0.0, 0.0, -1.0))
     let best = max_dist.to_f64()
     let hit = RayHit3D.MISS
-    let use_trees = !w.static_dirty && (w.static_tree.root != QUAD_BVH_NONE || w.awake_tree.root != QUAD_BVH_NONE || w.awake_indices.len() > 0u64)
     let d_f32 = dv_to_v3(d)
+    let near_axis = (std.f64.abs(d.x) > 0.0 && std.f64.abs(d.x) < 1e-6)
+        || (std.f64.abs(d.y) > 0.0 && std.f64.abs(d.y) < 1e-6)
+        || (std.f64.abs(d.z) > 0.0 && std.f64.abs(d.z) < 1e-6)
+    let zx = std.f32.abs(d_f32.x) < 1e-12f32
+    let zy = std.f32.abs(d_f32.y) < 1e-12f32
+    let zz = std.f32.abs(d_f32.z) < 1e-12f32
+    let idx_s = if zx { 0.0f32 } else { 1.0f32 / d_f32.x }
+    let idy_s = if zy { 0.0f32 } else { 1.0f32 / d_f32.y }
+    let idz_s = if zz { 0.0f32 } else { 1.0f32 / d_f32.z }
+    let inv_ok = !(zx && zy && zz) && std.f32.is_finite(idx_s) && std.f32.is_finite(idy_s) && std.f32.is_finite(idz_s)
+    let orig_slop = (std.f32.max(std.f32.abs(origin.x), std.f32.max(std.f32.abs(origin.y), std.f32.abs(origin.z))) * 1e-5f32).to_f64()
+    let use_trees = !w.static_dirty && !near_axis && max_dist <= 1e6f32 && origin.length() <= 1e5f32 && inv_ok
+        && (w.static_tree.root != QUAD_BVH_NONE || w.awake_tree.root != QUAD_BVH_NONE || w.awake_indices.len() > 0u64)
     if use_trees {
-        let zx = std.f32.abs(d_f32.x) < 1e-12f32
-        let zy = std.f32.abs(d_f32.y) < 1e-12f32
-        let zz = std.f32.abs(d_f32.z) < 1e-12f32
-        let idx_s = if zx { 0.0f32 } else { 1.0f32 / d_f32.x }
-        let idy_s = if zy { 0.0f32 } else { 1.0f32 / d_f32.y }
-        let idz_s = if zz { 0.0f32 } else { 1.0f32 / d_f32.z }
-        let inv_ok = !(zx && zy && zz) && std.f32.is_finite(idx_s) && std.f32.is_finite(idy_s) && std.f32.is_finite(idz_s)
         let ox_v = std.simd.f32x4.splat(origin.x)
         let oy_v = std.simd.f32x4.splat(origin.y)
         let oz_v = std.simd.f32x4.splat(origin.z)
@@ -10084,7 +10090,7 @@ pub fn PhysicsWorld3D.raycast(
                 let nodes = if pass == 0u32 { w.static_tree.nodes } else { w.awake_tree.nodes }
                 let n_len = nodes.len()
                 if root == QUAD_BVH_NONE || n_len == 0u64 || !inv_ok { continue }
-                let q_best = std.f64.min(best * (1.0 + 1e-6) + 1e-6, 3.4e38).to_f32()
+                let q_best = std.f64.min(best * (1.0 + 1e-6) + 1e-6 + orig_slop, 3.4e38).to_f32()
                 let max_t_v = std.simd.f32x4.splat(q_best)
                 let st_n: [u32; 128] = [0u32; 128]
                 let st_t: [f32; 128] = [0.0f32; 128]
@@ -10127,7 +10133,7 @@ pub fn PhysicsWorld3D.raycast(
                                 if t < best || !hit.hit {
                                     best = t
                                     hit = RayHit3D { hit: true, body: Body3DId { id: i.to_u32(), gen: w.bodies[i].gen }, distance: t.to_f32(), point: dv_to_v3(dv_add(o, dv_scale(d, t))), normal: dv_to_v3(n) }
-                                    q_best = std.f64.min(best * (1.0 + 1e-6) + 1e-6, 3.4e38).to_f32()
+                                    q_best = std.f64.min(best * (1.0 + 1e-6) + 1e-6 + orig_slop, 3.4e38).to_f32()
                                     max_t_v = std.simd.f32x4.splat(q_best)
                                 }
                             }
