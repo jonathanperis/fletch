@@ -576,7 +576,7 @@ static void fletch_ios_stop_haptic_player(id __strong *slot);
 - (CALayer *)makeBackingLayer {
     CAMetalLayer *layer = [CAMetalLayer layer];
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-    layer.framebufferOnly = NO;
+    layer.framebufferOnly = YES;
     return layer;
 }
 
@@ -905,7 +905,7 @@ uint64_t fletch_ios_window_create(const char *title, uint32_t w, uint32_t h) {
         CAMetalLayer *layer = (CAMetalLayer *)view.layer;
         layer.device = ctx->device;
         layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-        layer.framebufferOnly = NO;
+        layer.framebufferOnly = YES;
         layer.contentsScale = scale;
         layer.drawableSize = CGSizeMake(floor((CGFloat)w * scale + 0.5), floor((CGFloat)h * scale + 0.5));
         ctx->offscreen = NO;
@@ -1022,6 +1022,14 @@ void fletch_ios_destroy(uint64_t handle) {
         if (ctx->semAcquired && ctx->frameSem != nil) {
             dispatch_semaphore_signal(ctx->frameSem);
             ctx->semAcquired = NO;
+        }
+        if (ctx->frameSem != nil) {
+            for (int i = 0; i < FLETCH_RING_SLOTS; i++) {
+                dispatch_semaphore_wait(ctx->frameSem, DISPATCH_TIME_FOREVER);
+            }
+            for (int i = 0; i < FLETCH_RING_SLOTS; i++) {
+                dispatch_semaphore_signal(ctx->frameSem);
+            }
         }
         ctx->currentDrawable = nil;
         if (@available(iOS 14.0, macOS 11.0, *)) {

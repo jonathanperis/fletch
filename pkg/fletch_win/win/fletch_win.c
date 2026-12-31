@@ -5852,16 +5852,16 @@ int32_t fletch_win_mesh_valid(uint64_t handle, uint32_t slot, uint32_t gen) {
     return (ms->alive && ms->gen == gen && ms->vb != NULL && ms->ib != NULL) ? 1 : 0;
 }
 
-void fletch_win_set_pending_tangents(uint64_t handle, const float *tangs, size_t float_count) {
+void fletch_win_set_pending_tangents(uint64_t handle, const float *tangs, size_t vec4_count) {
     if (handle == 0u) return;
     FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
-    if (tangs == NULL || float_count < 4u) {
+    if (tangs == NULL || vec4_count == 0u) {
         c->pending_tang_count = 0u;
         return;
     }
-    size_t vcount = float_count / 4u;
+    if (vec4_count > SIZE_MAX / (4u * sizeof(float))) return;
+    size_t vcount = vec4_count;
     size_t nfloats = vcount * 4u;
-    if (nfloats > SIZE_MAX / sizeof(float)) return;
     if (nfloats > c->pending_tang_cap) {
         float *nf = (float *)realloc(c->pending_tangs, nfloats * sizeof(float));
         if (nf == NULL) { c->pending_tang_count = 0u; return; }
@@ -5872,20 +5872,20 @@ void fletch_win_set_pending_tangents(uint64_t handle, const float *tangs, size_t
     c->pending_tang_count = vcount;
 }
 
-int32_t fletch_win_mesh_set_tangents(uint64_t handle, uint32_t slot, uint32_t gen, const float *tangs, size_t float_count) {
+int32_t fletch_win_mesh_set_tangents(uint64_t handle, uint32_t slot, uint32_t gen, const float *tangs, size_t vec4_count) {
     if (handle == 0u || gen == 0u) return 0;
     FletchWinCtx *c = (FletchWinCtx *)(uintptr_t)handle;
     if (!c->d3d_ready || slot >= c->mesh_len) return 0;
     FletchWinMeshSlot *ms = &c->meshes[slot];
     if (!ms->alive || ms->gen != gen) return 0;
-    if (tangs == NULL || float_count < 4u) {
+    if (tangs == NULL || vec4_count == 0u) {
         if (ms->tb != NULL) { ID3D11Buffer_Release(ms->tb); ms->tb = NULL; }
         ms->tb_cap = 0u;
         ms->tang_count = 0u;
         return 1;
     }
-    size_t vcount = float_count / 4u;
-    if ((float_count % 4u) != 0u || vcount != (size_t)ms->vert_count) return 0;
+    size_t vcount = vec4_count;
+    if (vcount != (size_t)ms->vert_count) return 0;
     if (vcount > SIZE_MAX / (4u * sizeof(float))) return 0;
     size_t tbytes = vcount * 4u * sizeof(float);
     if (tbytes > (size_t)UINT_MAX) return 0;
@@ -6320,10 +6320,11 @@ int32_t fletch_win_shader_draw_quads(
     size_t frame_len,
     const uint8_t *params_bytes,
     size_t params_len,
-    const float *quads_f32,
-    size_t quads_f32_len
+    const float *quads,
+    size_t quad_count
 ) {
-    return win_shader_draw_quads_ex(handle, slot, gen, tex_slot, tex_gen, frame_bytes, frame_len, params_bytes, params_len, quads_f32, quads_f32_len, 0);
+    if (quad_count > SIZE_MAX / 16u) return 0;
+    return win_shader_draw_quads_ex(handle, slot, gen, tex_slot, tex_gen, frame_bytes, frame_len, params_bytes, params_len, quads, quad_count * 16u, 0);
 }
 
 int32_t fletch_win_shader_draw_tex_depth(

@@ -24,6 +24,16 @@ pub struct MetalContext {
     pub ext_3d_dirty: bool = true
     pub pbr_maps_dirty: bool = true
     pub live_pbr_maps: fletch_3d.PbrMaterialMaps = fletch_3d.PbrMaterialMaps.default()
+    pub has_staged_2d: bool = false
+    pub c3d_pushed_active: bool = false
+    pub c3d_slots_dirty: bool = true
+    pub c3d_last_id: fletch_core.Shader3DId = fletch_core.Shader3DId.NONE
+    pub u3d_dirty: bool = true
+    pub cached_u3d: Option<MetalUniforms3D> = .None
+    pub shader_frame_scratch: Vec<u8>
+    pub shader_params_scratch: Vec<u8>
+    pub shader3d_params_scratch: Vec<u8>
+    pub skin_scratch: [f32; 1024] = [0.0f32; 1024]
     pub cmd_scratch: Vec<MetalDrawCmd>
     pub event_scratch: Vec<MetalEvent>
     pub gamepad_scratch: Vec<MetalGamepad>
@@ -75,6 +85,9 @@ pub fn MetalContext.new_offscreen(width: u32, height: u32) -> MetalContext needs
         shadow_failed: false,
         skybox: fletch_3d.Skybox3D.default(),
         has_ibl: false,
+        shader_frame_scratch: Vec.with_capacity_u8(32u64),
+        shader_params_scratch: Vec.with_capacity_u8(256u64),
+        shader3d_params_scratch: Vec.with_capacity_u8(1024u64),
         cmd_scratch,
         event_scratch: new_event_scratch(),
         gamepad_scratch: new_gamepad_scratch(),
@@ -116,6 +129,9 @@ pub fn MetalContext.new_window(title: str, width: u32, height: u32) -> MetalCont
         shadow_failed: false,
         skybox: fletch_3d.Skybox3D.default(),
         has_ibl: false,
+        shader_frame_scratch: Vec.with_capacity_u8(32u64),
+        shader_params_scratch: Vec.with_capacity_u8(256u64),
+        shader3d_params_scratch: Vec.with_capacity_u8(1024u64),
         cmd_scratch,
         event_scratch: new_event_scratch(),
         gamepad_scratch: new_gamepad_scratch(),
@@ -185,6 +201,7 @@ priv fn drain_events(mut ctx: MetalContext) needs { MetalSys } {
             } else if ev.kind == EV_RESIZE {
                 ctx.width = ev.a.to_u32_sat()
                 ctx.height = ev.b.to_u32_sat()
+                ctx.u3d_dirty = true
                 ctx.input.mark_window_resized()
                 if ctx.handle != 0u64 {
                     ctx.input.set_backing_scale(MetalSys.scale(ctx.handle))
@@ -256,6 +273,7 @@ pub fn MetalContext.clear(mut ctx: MetalContext, c: fletch_core.Rgba) needs { Me
             ctx.frame_open = false
         }
         MetalSys.clear_2d(ctx.handle)
+        ctx.has_staged_2d = false
         let ok = MetalSys.clear_active(ctx.handle, c.r, c.g, c.b, c.a) != 0
         ctx.frame_failed = !ok
         if ctx.rt_depth == 0u32 {
@@ -370,20 +388,18 @@ pub fn MetalContext.gen_texture_mipmaps(mut ctx: MetalContext, id: fletch_core.T
 
 /// Flushes pending draws and switches the active 2D blend mode.
 pub fn MetalContext.begin_blend_mode(mut ctx: MetalContext, mode: fletch_core.BlendMode) needs { MetalSys } {
-    if ctx.handle == 0u64 { return }
+    if ctx.handle == 0u64 || ctx.blend_mode == mode { return }
     ctx.flush()
-    ctx.flush_3d()
-    if ctx.frame_failed { MetalSys.clear_2d(ctx.handle) }
+    if ctx.frame_failed { MetalSys.clear_2d(ctx.handle); ctx.has_staged_2d = false }
     MetalSys.set_blend_mode(ctx.handle, blend_mode_code(mode))
     ctx.blend_mode = mode
 }
 
 /// Flushes pending draws and restores the default alpha blend mode.
 pub fn MetalContext.end_blend_mode(mut ctx: MetalContext) needs { MetalSys } {
-    if ctx.handle == 0u64 { return }
+    if ctx.handle == 0u64 || ctx.blend_mode == .Alpha { return }
     ctx.flush()
-    ctx.flush_3d()
-    if ctx.frame_failed { MetalSys.clear_2d(ctx.handle) }
+    if ctx.frame_failed { MetalSys.clear_2d(ctx.handle); ctx.has_staged_2d = false }
     MetalSys.set_blend_mode(ctx.handle, 0u32)
     ctx.blend_mode = .Alpha
 }
@@ -495,6 +511,9 @@ pub fn MetalContext.unload_render_texture(mut ctx: MetalContext, rt: fletch_core
         ctx.target_stack.clear()
         ctx.frame_open = false
     }
+    ctx.pbr_maps_dirty = true
+    ctx.u3d_dirty = true
+    ctx.c3d_slots_dirty = true
     MetalSys.rt_destroy(ctx.handle, rt.id, rt.gen) != 0
 }
 
@@ -505,12 +524,12 @@ pub fn MetalContext.is_render_texture_valid(ctx: MetalContext, rt: fletch_core.R
 }
 
 /// Returns the active render target or root viewport dimensions as `(width, height)`.
-pub fn MetalContext.active_size(ctx: view MetalContext) -> (u32, u32) needs { MetalSys } {
+pub fn MetalContext.active_size(ctx: view MetalContext) -> (u32, u32) {
     if ctx.rt_depth > 0u32 && ctx.target_stack.len() >= ctx.rt_depth.to_u64() {
         let rt = ctx.target_stack[ctx.rt_depth.to_u64() - 1u64]
         (rt.width, rt.height)
     } else {
-        (MetalSys.width(ctx.handle), MetalSys.height(ctx.handle))
+        (ctx.width, ctx.height)
     }
 }
 
@@ -523,12 +542,14 @@ pub fn MetalContext.begin_texture_mode(mut ctx: MetalContext, rt: fletch_core.Re
         if ctx.rt_depth == 0u32 { ctx.target_stack.clear() }
         ctx.target_stack.push(rt)
         ctx.rt_depth = ctx.rt_depth + 1u32
+        ctx.u3d_dirty = true
     }
 }
 
 /// Flushes pending draws and pops the top render target back to the previous surface.
 pub fn MetalContext.end_texture_mode(mut ctx: MetalContext) needs { MetalSys } {
     if ctx.handle == 0u64 || ctx.rt_depth == 0u32 { return }
+    ctx.u3d_dirty = true
     if ctx.frame_failed {
         ctx.batch3d.clear()
         MetalSys.clear_2d(ctx.handle)
@@ -618,15 +639,17 @@ pub fn MetalContext.draw_shader_impl(
     let sz = ctx.active_size()
     let w = sz.0
     let h = sz.1
-    let .Some((frame_bytes, params_bytes)) = ctx.shaders.pack_uniforms(id, w, h, time, 1.0f32, math.Vec2.new(0.5f32, 0.5f32), seed) else { return }
+    let .Some(farr) = ctx.shaders.pack_uniforms_into(id, w, h, time, 1.0f32, math.Vec2.new(0.5f32, 0.5f32), seed, mut ctx.shader_params_scratch) else { return }
+    ctx.shader_frame_scratch.clear()
+    for fi in 0..32u64 { ctx.shader_frame_scratch.push(farr[fi]) }
     match dst {
         .Some(r) => {
-            if MetalSys.shader_draw(ctx.handle, bslot, bgen, frame_bytes, params_bytes, 1, r.x, r.y, r.w, r.h, time, seed) == 0 {
+            if MetalSys.shader_draw(ctx.handle, bslot, bgen, ctx.shader_frame_scratch, ctx.shader_params_scratch, 1, r.x, r.y, r.w, r.h, time, seed) == 0 {
                 ctx.frame_failed = true
             }
         }
         .None => {
-            if MetalSys.shader_draw(ctx.handle, bslot, bgen, frame_bytes, params_bytes, 0, 0.0f32, 0.0f32, 0.0f32, 0.0f32, time, seed) == 0 {
+            if MetalSys.shader_draw(ctx.handle, bslot, bgen, ctx.shader_frame_scratch, ctx.shader_params_scratch, 0, 0.0f32, 0.0f32, 0.0f32, 0.0f32, time, seed) == 0 {
                 ctx.frame_failed = true
             }
         }
@@ -650,8 +673,10 @@ priv fn MetalContext.draw_shader_texture_depth_flags(
     let sz = ctx.active_size()
     let w = sz.0
     let h = sz.1
-    let .Some((frame_bytes, params_bytes)) = ctx.shaders.pack_uniforms(id, w, h, time, 1.0f32, math.Vec2.new(0.5f32, 0.5f32), seed) else { return }
-    if MetalSys.shader_draw_tex_depth(ctx.handle, bslot, bgen, tex.id, tex.gen, depth_tex.id, depth_tex.gen, frame_bytes, params_bytes, has_dst, dst.x, dst.y, dst.w, dst.h, time, seed) == 0 {
+    let .Some(farr) = ctx.shaders.pack_uniforms_into(id, w, h, time, 1.0f32, math.Vec2.new(0.5f32, 0.5f32), seed, mut ctx.shader_params_scratch) else { return }
+    ctx.shader_frame_scratch.clear()
+    for fi in 0..32u64 { ctx.shader_frame_scratch.push(farr[fi]) }
+    if MetalSys.shader_draw_tex_depth(ctx.handle, bslot, bgen, tex.id, tex.gen, depth_tex.id, depth_tex.gen, ctx.shader_frame_scratch, ctx.shader_params_scratch, has_dst, dst.x, dst.y, dst.w, dst.h, time, seed) == 0 {
         ctx.frame_failed = true
     }
 }
@@ -691,9 +716,10 @@ pub fn MetalContext.draw_shader_quads_impl(
     let sz = ctx.active_size()
     let w = sz.0
     let h = sz.1
-    let .Some((frame_bytes, params_bytes)) = ctx.shaders.pack_uniforms(id, w, h, time, 1.0f32, math.Vec2.new(0.5f32, 0.5f32), seed) else { return }
-    let packed = fletch_2d.pack_shader_quads_f32(quads)
-    if MetalSys.shader_draw_quads(ctx.handle, bslot, bgen, tex.id, tex.gen, frame_bytes, params_bytes, packed) == 0 {
+    let .Some(farr) = ctx.shaders.pack_uniforms_into(id, w, h, time, 1.0f32, math.Vec2.new(0.5f32, 0.5f32), seed, mut ctx.shader_params_scratch) else { return }
+    ctx.shader_frame_scratch.clear()
+    for fi in 0..32u64 { ctx.shader_frame_scratch.push(farr[fi]) }
+    if MetalSys.shader_draw_quads(ctx.handle, bslot, bgen, tex.id, tex.gen, ctx.shader_frame_scratch, ctx.shader_params_scratch, quads) == 0 {
         ctx.frame_failed = true
     }
 }
@@ -764,6 +790,7 @@ pub fn MetalContext.draw_postfx_impl(
 pub fn MetalContext.begin_mode_3d(mut ctx: MetalContext, cam: fletch_3d.Camera3D) needs { MetalSys } {
     ctx.flush()
     ctx.batch3d.begin_camera(cam)
+    ctx.u3d_dirty = true
 }
 
 /// Flushes pending 3D geometry and exits 3D camera mode.
@@ -780,6 +807,9 @@ pub fn MetalContext.end_mode_3d(mut ctx: MetalContext) needs { MetalSys } {
     ctx.render_state_3d_active = false
     ctx.ext_3d_dirty = true
     ctx.pbr_maps_dirty = true
+    ctx.c3d_pushed_active = false
+    ctx.c3d_slots_dirty = true
+    ctx.u3d_dirty = true
     ctx.sync_ext_3d()
     ctx.batch3d.end_camera()
 }
@@ -823,11 +853,17 @@ pub fn MetalContext.sync_ext_3d(mut ctx: MetalContext) needs { MetalSys } {
 
 priv fn MetalContext.push_active_custom_shader_3d(mut ctx: MetalContext, cam: fletch_3d.Camera3D, model: math.Mat4, w: u32, h: u32) needs { MetalSys } {
     if ctx.active_shader_3d.is_none() {
-        MetalSys.clear_custom_shader_3d(ctx.handle)
+        if ctx.c3d_pushed_active {
+            MetalSys.clear_custom_shader_3d(ctx.handle)
+            ctx.c3d_pushed_active = false
+        }
         return
     }
     let .Some((bslot, bgen)) = ctx.shaders_3d.backend_handle(ctx.active_shader_3d) else {
-        MetalSys.clear_custom_shader_3d(ctx.handle)
+        if ctx.c3d_pushed_active {
+            MetalSys.clear_custom_shader_3d(ctx.handle)
+            ctx.c3d_pushed_active = false
+        }
         return
     }
     let aspect = if h > 0u32 { w.to_f32() / h.to_f32() } else { 1.0f32 }
@@ -839,17 +875,22 @@ priv fn MetalContext.push_active_custom_shader_3d(mut ctx: MetalContext, cam: fl
     }
     let cpos = if ctx.shadow_active { math.Vec3.ZERO } else { cam.position }
     let sc = fletch_3d.Shader3DSceneUniforms.pack(vp, model, cpos, ctx.active_shader_3d_time, ctx.batch3d.light_rig, ctx.shadow_cfg, ctx.batch3d.fog, false)
-    for si in 0..8u32 {
-        let tex = ctx.shaders_3d.aux_texture_slot(ctx.active_shader_3d, si)
-        MetalSys.set_custom_shader_3d_slot(ctx.handle, si, tex.id, tex.gen)
+    if ctx.c3d_slots_dirty || ctx.c3d_last_id != ctx.active_shader_3d {
+        for si in 0..8u32 {
+            let tex = ctx.shaders_3d.aux_texture_slot(ctx.active_shader_3d, si)
+            MetalSys.set_custom_shader_3d_slot(ctx.handle, si, tex.id, tex.gen)
+        }
+        let dtex = ctx.shaders_3d.scene_depth_texture(ctx.active_shader_3d)
+        MetalSys.set_custom_shader_3d_slot(ctx.handle, 8u32, dtex.id, dtex.gen)
+        ctx.c3d_slots_dirty = false
+        ctx.c3d_last_id = ctx.active_shader_3d
     }
-    let dtex = ctx.shaders_3d.scene_depth_texture(ctx.active_shader_3d)
-    MetalSys.set_custom_shader_3d_slot(ctx.handle, 8u32, dtex.id, dtex.gen)
     let aux = ctx.shaders_3d.aux_texture(ctx.active_shader_3d)
-    let params = ctx.shaders_3d.pack_params_1024(ctx.active_shader_3d)
-    if MetalSys.set_custom_shader_3d(ctx.handle, bslot, bgen, aux.id, aux.gen, pack_metal_scene3d(sc), params) == 0 {
+    let _ = ctx.shaders_3d.pack_params_1024_into(ctx.active_shader_3d, mut ctx.shader3d_params_scratch)
+    if MetalSys.set_custom_shader_3d(ctx.handle, bslot, bgen, aux.id, aux.gen, pack_metal_scene3d(sc), ctx.shader3d_params_scratch) == 0 {
         ctx.frame_failed = true
     }
+    ctx.c3d_pushed_active = true
 }
 
 /// Sets extended PBR properties (clearcoat, SSS, IOR, Charlie sheen) for 3D draws.
@@ -887,6 +928,7 @@ priv fn MetalContext.sync_shadow_disabled(mut ctx: MetalContext) needs { MetalSy
 
 /// Flushes pending draws and begins shadow-map rendering for the specified CSM cascade.
 pub fn MetalContext.begin_shadow_cascade_3d(mut ctx: MetalContext, cascade: u32, config: fletch_3d.CsmShadowConfig) needs { MetalSys } {
+    ctx.u3d_dirty = true
     ctx.flush()
     if ctx.handle == 0u64 || ctx.frame_failed {
         ctx.sync_shadow_disabled()
@@ -936,6 +978,8 @@ pub fn MetalContext.load_shader_3d_wgsl(mut ctx: MetalContext, id: str, source: 
 pub fn MetalContext.unload_shader_3d(mut ctx: MetalContext, id: fletch_core.Shader3DId) -> bool needs { MetalSys } {
     if ctx.active_shader_3d == id {
         ctx.active_shader_3d = fletch_core.Shader3DId.NONE
+        ctx.c3d_pushed_active = false
+        ctx.c3d_slots_dirty = true
         if ctx.handle != 0u64 { MetalSys.clear_custom_shader_3d(ctx.handle) }
     }
     if ctx.handle != 0u64 {
@@ -952,9 +996,11 @@ pub fn MetalContext.begin_shader_mode_3d(mut ctx: MetalContext, id: fletch_core.
     if ctx.shaders_3d.is_valid(id) {
         ctx.active_shader_3d = id
         ctx.active_shader_3d_time = time
+        if ctx.c3d_last_id != id { ctx.c3d_slots_dirty = true }
     } else {
         ctx.active_shader_3d = fletch_core.Shader3DId.NONE
-        if ctx.handle != 0u64 { MetalSys.clear_custom_shader_3d(ctx.handle) }
+        if ctx.c3d_pushed_active && ctx.handle != 0u64 { MetalSys.clear_custom_shader_3d(ctx.handle) }
+        ctx.c3d_pushed_active = false
     }
 }
 
@@ -962,25 +1008,48 @@ pub fn MetalContext.begin_shader_mode_3d(mut ctx: MetalContext, id: fletch_core.
 pub fn MetalContext.end_shader_mode_3d(mut ctx: MetalContext) needs { MetalSys } {
     ctx.flush_3d()
     ctx.active_shader_3d = fletch_core.Shader3DId.NONE
-    if ctx.handle != 0u64 { MetalSys.clear_custom_shader_3d(ctx.handle) }
+    if ctx.c3d_pushed_active && ctx.handle != 0u64 { MetalSys.clear_custom_shader_3d(ctx.handle) }
+    ctx.c3d_pushed_active = false
+}
+
+priv fn MetalContext.resolve_uniforms_3d(mut ctx: MetalContext, cam: fletch_3d.Camera3D, aw: u32, ah: u32) -> MetalUniforms3D needs { MetalSys } {
+    if ctx.u3d_dirty {
+        let live = ctx.resolve_live_pbr_maps()
+        let u = uniforms_from_camera(cam, ctx.batch3d.light_rig, ctx.batch3d.material, live, aw, ah)
+        ctx.cached_u3d = .Some(u)
+        ctx.u3d_dirty = false
+        return u
+    }
+    match ctx.cached_u3d {
+        .Some(u) => u,
+        .None => {
+            let live = ctx.resolve_live_pbr_maps()
+            let u = uniforms_from_camera(cam, ctx.batch3d.light_rig, ctx.batch3d.material, live, aw, ah)
+            ctx.cached_u3d = .Some(u)
+            u
+        }
+    }
 }
 
 /// Sets a single light entry inside the active 3D light rig.
 pub fn MetalContext.set_light_3d(mut ctx: MetalContext, light: fletch_3d.DirLight) needs { MetalSys } {
     ctx.flush_3d()
     ctx.batch3d.set_light(light)
+    ctx.u3d_dirty = true
 }
 
 /// Sets the primary 4-light `LightRig` for subsequent 3D draws.
 pub fn MetalContext.set_light_rig_3d(mut ctx: MetalContext, rig: fletch_3d.LightRig) needs { MetalSys } {
     ctx.flush_3d()
     ctx.batch3d.set_light_rig(rig)
+    ctx.u3d_dirty = true
 }
 
 /// Sets the base `Material3D` properties for subsequent 3D draws.
 pub fn MetalContext.set_material_3d(mut ctx: MetalContext, mat: fletch_3d.Material3D) needs { MetalSys } {
     ctx.flush_3d()
     ctx.batch3d.set_material(mat)
+    ctx.u3d_dirty = true
 }
 
 priv fn live_metal_pbr_maps(handle: u64, maps: fletch_3d.PbrMaterialMaps) -> fletch_3d.PbrMaterialMaps needs { MetalSys } {
@@ -1009,6 +1078,7 @@ pub fn MetalContext.set_material_maps_3d(mut ctx: MetalContext, maps: fletch_3d.
     ctx.flush_3d()
     ctx.batch3d.set_material_maps(maps)
     ctx.pbr_maps_dirty = true
+    ctx.u3d_dirty = true
     let live = ctx.resolve_live_pbr_maps()
     MetalSys.set_material_maps(
         ctx.handle,
@@ -1038,6 +1108,7 @@ pub fn pack_metal_env(shadow: view fletch_3d.ShadowConfig, sky: fletch_3d.Skybox
 
 /// Flushes pending draws and begins rendering the directional shadow map pass.
 pub fn MetalContext.begin_shadow_pass_3d(mut ctx: MetalContext, config: fletch_3d.ShadowConfig) needs { MetalSys } {
+    ctx.u3d_dirty = true
     ctx.flush()
     if ctx.handle == 0u64 || ctx.frame_failed {
         ctx.sync_shadow_disabled()
@@ -1071,6 +1142,7 @@ pub fn MetalContext.begin_shadow_pass_3d(mut ctx: MetalContext, config: fletch_3
 
 /// Flushes shadow-pass geometry and exits the active shadow render pass.
 pub fn MetalContext.end_shadow_pass_3d(mut ctx: MetalContext) needs { MetalSys } {
+    ctx.u3d_dirty = true
     if ctx.shadow_failed {
         ctx.batch3d.clear_geometry()
         ctx.shadow_active = false
@@ -1135,14 +1207,7 @@ pub fn MetalContext.set_env_map_3d(mut ctx: MetalContext, tex: fletch_core.Textu
     }
 }
 
-priv fn pack_tangents_f32(tangs: [math.Vec4]) -> Vec<f32> {
-    let out: Vec<f32> = Vec.with_capacity(tangs.len() * 4u64)
-    for i in 0..tangs.len() {
-        let t = tangs[i]
-        out.push(t.x); out.push(t.y); out.push(t.z); out.push(t.w)
-    }
-    out
-}
+
 
 /// Renders the procedural skybox/atmosphere using the active camera and `Skybox3D` config.
 pub fn MetalContext.draw_skybox_3d(mut ctx: MetalContext, sky: fletch_3d.Skybox3D) needs { MetalSys } {
@@ -1176,6 +1241,8 @@ pub fn MetalContext.draw_skybox_3d(mut ctx: MetalContext, sky: fletch_3d.Skybox3
         ctx.flush_3d()
         ctx.active_shader_3d = saved_sh
         ctx.active_shader_3d_time = saved_t
+        ctx.c3d_slots_dirty = true
+        ctx.c3d_pushed_active = !saved_sh.is_none()
         if saved_sh.is_none() { MetalSys.clear_custom_shader_3d(ctx.handle) }
         MetalSys.set_blend_mode(ctx.handle, blend_mode_code(saved_bm))
         if saved_rs_active { ctx.begin_render_state_3d(saved_rs) } else { ctx.end_render_state_3d() }
@@ -1189,8 +1256,7 @@ pub fn MetalContext.draw_skybox_3d(mut ctx: MetalContext, sky: fletch_3d.Skybox3
         }
         ctx.frame_open = true
     }
-    let aw = MetalSys.width(ctx.handle)
-    let ah = MetalSys.height(ctx.handle)
+    let (aw, ah) = ctx.active_size()
     if aw == 0u32 || ah == 0u32 { return }
     let .Some(inv_vp) = cam.view_projection(aw.to_f32() / ah.to_f32()).try_inverse() else { return }
     let sky_u = MetalSkyboxUniforms {
@@ -1231,12 +1297,10 @@ pub fn MetalContext.draw_mesh_instanced_3d(
         }
         ctx.frame_open = true
     }
-    let aw = MetalSys.width(ctx.handle)
-    let ah = MetalSys.height(ctx.handle)
+    let (aw, ah) = ctx.active_size()
     ctx.sync_ext_3d()
     ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, aw, ah)
-    let live = ctx.resolve_live_pbr_maps()
-    let u = uniforms_from_camera(cam, ctx.batch3d.light_rig, ctx.batch3d.material, live, aw, ah)
+    let u = ctx.resolve_uniforms_3d(cam, aw, ah)
     let cmds: [MetalDrawCmd; 1] = [MetalDrawCmd {
         first_index: 0u32,
         index_count: mesh.indices.len().to_u32(),
@@ -1244,8 +1308,7 @@ pub fn MetalContext.draw_mesh_instanced_3d(
         tex_gen: texture.gen,
     }]
     if !ctx.active_shader_3d.is_none() && ctx.shaders_3d.uses_tangent(ctx.active_shader_3d) && mesh.tangents.len() == mesh.vertices.len() && mesh.tangents.len() > 0u64 {
-        let tf = pack_tangents_f32(mesh.tangents)
-        MetalSys.set_pending_tangents(ctx.handle, tf)
+        MetalSys.set_pending_tangents(ctx.handle, mesh.tangents)
     }
     if MetalSys.submit_batch_3d_inst(ctx.handle, mesh.vertices, mesh.indices, cmds, instances, u) == 0 {
         ctx.frame_failed = true
@@ -1263,8 +1326,7 @@ pub fn MetalContext.load_mesh_gpu(mut ctx: MetalContext, mesh: fletch_3d.Mesh3D)
     let gen = (packed >> 32u64).to_u32()
     if gen == 0u32 { return fletch_core.GpuMeshId.NONE }
     if mesh.tangents.len() == mesh.vertices.len() && mesh.tangents.len() > 0u64 {
-        let tf = pack_tangents_f32(mesh.tangents)
-        if MetalSys.mesh_set_tangents(ctx.handle, slot, gen, tf) == 0 {
+        if MetalSys.mesh_set_tangents(ctx.handle, slot, gen, mesh.tangents) == 0 {
             let _ = MetalSys.mesh_destroy(ctx.handle, slot, gen)
             ctx.frame_failed = true
             return fletch_core.GpuMeshId.NONE
@@ -1286,8 +1348,7 @@ pub fn MetalContext.update_mesh_gpu(mut ctx: MetalContext, id: fletch_core.GpuMe
     ctx.flush_3d()
     let ok = MetalSys.mesh_update(ctx.handle, id.id, id.gen, mesh.vertices, mesh.indices) != 0
     if ok && mesh.tangents.len() == mesh.vertices.len() && mesh.tangents.len() > 0u64 {
-        let tf = pack_tangents_f32(mesh.tangents)
-        if MetalSys.mesh_set_tangents(ctx.handle, id.id, id.gen, tf) == 0 {
+        if MetalSys.mesh_set_tangents(ctx.handle, id.id, id.gen, mesh.tangents) == 0 {
             ctx.frame_failed = true
             return false
         }
@@ -1345,7 +1406,6 @@ pub fn MetalContext.draw_mesh_gpu_instanced(
     texture: fletch_core.TextureId,
 ) needs { MetalSys } {
     if ctx.handle == 0u64 || ctx.frame_failed || ctx.shadow_failed || id.gen == 0u32 || instances.len() == 0u64 { return }
-    if MetalSys.mesh_valid(ctx.handle, id.id, id.gen) == 0 { return }
     let cam = match ctx.batch3d.camera {
         .Some(c) => c,
         .None => if ctx.shadow_active { fletch_3d.Camera3D { position: math.Vec3.ZERO } } else { return },
@@ -1359,13 +1419,12 @@ pub fn MetalContext.draw_mesh_gpu_instanced(
             return
         }
         ctx.frame_open = true
+        ctx.has_staged_2d = false
     }
-    let aw = MetalSys.width(ctx.handle)
-    let ah = MetalSys.height(ctx.handle)
+    let (aw, ah) = ctx.active_size()
     ctx.sync_ext_3d()
     ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, aw, ah)
-    let live = ctx.resolve_live_pbr_maps()
-    let u = uniforms_from_camera(cam, ctx.batch3d.light_rig, ctx.batch3d.material, live, aw, ah)
+    let u = ctx.resolve_uniforms_3d(cam, aw, ah)
     if MetalSys.submit_mesh_3d(ctx.handle, id.id, id.gen, texture.id, texture.gen, instances, u) == 0 {
         ctx.frame_failed = true
     }
@@ -1408,7 +1467,10 @@ pub fn MetalContext.draw_mesh_gpu_skinned_instanced(
         return
     }
     if ctx.handle == 0u64 || ctx.frame_failed || ctx.shadow_failed || id.gen == 0u32 || instances.len() == 0u64 { return }
-    if MetalSys.mesh_valid(ctx.handle, id.id, id.gen) == 0 { return }
+    if skin_mats.len() > fletch_3d.MAX_BONES {
+        ctx.frame_failed = true
+        return
+    }
     let cam = match ctx.batch3d.camera {
         .Some(c) => c,
         .None => if ctx.shadow_active { fletch_3d.Camera3D { position: math.Vec3.ZERO } } else { return },
@@ -1422,24 +1484,19 @@ pub fn MetalContext.draw_mesh_gpu_skinned_instanced(
             return
         }
         ctx.frame_open = true
+        ctx.has_staged_2d = false
     }
-    let aw = MetalSys.width(ctx.handle)
-    let ah = MetalSys.height(ctx.handle)
-    if skin_mats.len() > fletch_3d.MAX_BONES {
-        ctx.frame_failed = true
-        return
-    }
+    let (aw, ah) = ctx.active_size()
     ctx.sync_ext_3d()
     ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, aw, ah)
-    let live = ctx.resolve_live_pbr_maps()
-    let u = uniforms_from_camera(cam, ctx.batch3d.light_rig, ctx.batch3d.material, live, aw, ah)
-    let pal: [f32; 1024] = [0.0f32; 1024]
-    let packed = fletch_3d.pack_skin_palette_into(skin_mats, mut pal)
+    let u = ctx.resolve_uniforms_3d(cam, aw, ah)
+    let flen = skin_mats.len() * 16u64
+    let packed = fletch_3d.pack_skin_palette_into(skin_mats, mut ctx.skin_scratch[0u64..flen])
     if packed == 0u32 && skin_mats.len() > 0u64 {
         ctx.frame_failed = true
         return
     }
-    MetalSys.set_pending_skin_palette(ctx.handle, pal)
+    MetalSys.set_pending_skin_palette(ctx.handle, ctx.skin_scratch[0u64..flen])
     if MetalSys.submit_mesh_3d(ctx.handle, id.id, id.gen, texture.id, texture.gen, instances, u) == 0 {
         ctx.frame_failed = true
     }
@@ -1598,15 +1655,12 @@ pub fn MetalContext.flush_3d(mut ctx: MetalContext) needs { MetalSys } {
             tex_gen: cmd.texture.gen,
         })
     }
-    let aw = MetalSys.width(ctx.handle)
-    let ah = MetalSys.height(ctx.handle)
+    let (aw, ah) = ctx.active_size()
     ctx.sync_ext_3d()
     ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, aw, ah)
-    let live = ctx.resolve_live_pbr_maps()
-    let u = uniforms_from_camera(cam, ctx.batch3d.light_rig, ctx.batch3d.material, live, aw, ah)
+    let u = ctx.resolve_uniforms_3d(cam, aw, ah)
     if !ctx.active_shader_3d.is_none() && ctx.shaders_3d.uses_tangent(ctx.active_shader_3d) && ctx.batch3d.tangents.len() == ctx.batch3d.vertices.len() && ctx.batch3d.tangents.len() > 0u64 {
-        let tf = pack_tangents_f32(ctx.batch3d.tangents)
-        MetalSys.set_pending_tangents(ctx.handle, tf)
+        MetalSys.set_pending_tangents(ctx.handle, ctx.batch3d.tangents)
     }
     if MetalSys.submit_batch_3d(ctx.handle, ctx.batch3d.vertices, ctx.batch3d.indices, ctx.cmd_scratch, u) == 0 {
         ctx.frame_failed = true
@@ -1617,7 +1671,8 @@ pub fn MetalContext.flush_3d(mut ctx: MetalContext) needs { MetalSys } {
 /// Flushes queued 3D and 2D draw batches to the backend.
 pub fn MetalContext.flush(mut ctx: MetalContext) needs { MetalSys } {
     ctx.flush_3d()
-    if ctx.handle == 0u64 || ctx.frame_failed { return }
+    if ctx.handle == 0u64 || ctx.frame_failed || !ctx.has_staged_2d { return }
+    ctx.has_staged_2d = false
     if MetalSys.flush_2d(ctx.handle) == 0 {
         ctx.frame_failed = true
     }
@@ -1728,6 +1783,7 @@ pub fn MetalContext.end_drawing(mut ctx: MetalContext) needs { MetalSys } {
             ctx.frame_failed = true
         }
         ctx.frame_open = false
+        ctx.has_staged_2d = false
     }
 }
 
@@ -1801,6 +1857,8 @@ pub fn MetalContext.unload_texture(mut ctx: MetalContext, id: fletch_core.Textur
         ctx.frame_open = false
     }
     ctx.pbr_maps_dirty = true
+    ctx.u3d_dirty = true
+    ctx.c3d_slots_dirty = true
     MetalSys.tex_destroy(ctx.handle, id.id, id.gen) != 0
 }
 
@@ -1944,6 +2002,7 @@ pub fn MetalContext.end_mode_2d_impl(mut ctx: MetalContext) needs { MetalSys } {
 /// Appends a textured or colored 2D triangle, latching `frame_failed` on backend error.
 pub fn MetalContext.push_triangle_2d_impl(mut ctx: MetalContext, v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, texture: fletch_core.TextureId) needs { MetalSys } {
     if ctx.handle != 0u64 && !ctx.frame_failed {
+        ctx.has_staged_2d = true
         if MetalSys.push_triangle_2d(ctx.handle, v0, v1, v2, texture.id, texture.gen) == 0 {
             ctx.frame_failed = true
         }
@@ -1953,6 +2012,7 @@ pub fn MetalContext.push_triangle_2d_impl(mut ctx: MetalContext, v0: fletch_2d.V
 /// Appends a textured or colored 2D quad, latching `frame_failed` on backend error.
 pub fn MetalContext.push_quad_2d_impl(mut ctx: MetalContext, v0: fletch_2d.Vertex2D, v1: fletch_2d.Vertex2D, v2: fletch_2d.Vertex2D, v3: fletch_2d.Vertex2D, texture: fletch_core.TextureId) needs { MetalSys } {
     if ctx.handle != 0u64 && !ctx.frame_failed {
+        ctx.has_staged_2d = true
         if MetalSys.push_quad_2d(ctx.handle, v0, v1, v2, v3, texture.id, texture.gen) == 0 {
             ctx.frame_failed = true
         }
@@ -1962,6 +2022,7 @@ pub fn MetalContext.push_quad_2d_impl(mut ctx: MetalContext, v0: fletch_2d.Verte
 /// Appends an indexed 2D mesh, latching `frame_failed` on backend error.
 pub fn MetalContext.push_mesh_2d_impl(mut ctx: MetalContext, vertices: [fletch_2d.Vertex2D], indices: [u32], texture: fletch_core.TextureId) needs { MetalSys } {
     if ctx.handle != 0u64 && !ctx.frame_failed {
+        ctx.has_staged_2d = true
         if MetalSys.push_mesh_2d(ctx.handle, vertices, indices, texture.id, texture.gen) == 0 {
             ctx.frame_failed = true
         }
