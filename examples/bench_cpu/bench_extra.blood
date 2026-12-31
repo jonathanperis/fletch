@@ -231,8 +231,9 @@ pub fn run_extra_benchmarks() -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
     let t_p2_1 = std.perf.now_ns()
     let p2_ms = (t_p2_1 - t_p2_0).to_f64() / 1000000.0
 
-    // 2. 3D-1b pile_512 (8x8x8 boxes, 4i, 1 warmup + 40 steps, 1T).
+    // 2. 3D-1b pile_512 (8x8x8 boxes, TGS, 4i, 1 warmup + 40 steps, 1T).
     let pw3 = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 520u64, 4096u64)
+    pw3.set_tgs_solver_enabled(true)
     let _ = pw3.spawn(fletch_physics3d.Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(16.0f32, 0.5f32, 16.0f32)))
     for i in 0..512u64 {
         let gx = (i % 8u64).to_f32() - 3.5f32
@@ -250,9 +251,11 @@ pub fn run_extra_benchmarks() -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
     let t_p3_1 = std.perf.now_ns()
     let p3_ms = (t_p3_1 - t_p3_0).to_f64() / 1000000.0
 
-    // 3. 3D-1c pile_4x128 (4 separated 4x8x4 piles, 4i, 1T vs 4T PoolTasks with bit-exact checksum).
+    // 3. 3D-1c pile_4x128 (4 separated 4x8x4 piles, TGS, 4i, 1T vs 4T PoolTasks with bit-exact checksum).
     let wa = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 520u64, 4096u64)
     let wb = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 520u64, 4096u64)
+    wa.set_tgs_solver_enabled(true)
+    wb.set_tgs_solver_enabled(true)
     let fl3 = fletch_physics3d.Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(60.0f32, 0.5f32, 60.0f32))
     let _ = wa.spawn(fl3); let _ = wb.spawn(fl3)
     for island in 0..4u64 {
@@ -294,6 +297,48 @@ pub fn run_extra_benchmarks() -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
     let i1_ms = (t_i1_1 - t_i1_0).to_f64() / 1000000.0
     let i4_ms = (t_i4_1 - t_i4_0).to_f64() / 1000000.0
     let i_spd = if i4_ms > 0.0 { i1_ms / i4_ms } else { 0.0 }
+
+    // 3b. 3D-3 ragdoll_8x10_tgs (8x10 humanoids = 80 limbs, 72 joints, TGS 6i, 40-step warmup + 100 steps, 1T vs 4T).
+    let rag_a = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 96u64, 512u64)
+    let rag_b = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 96u64, 512u64)
+    rag_a.set_tgs_solver_enabled(true)
+    rag_b.set_tgs_solver_enabled(true)
+    let rag_fl = fletch_physics3d.Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(30.0f32, 0.5f32, 30.0f32))
+    let _ = rag_a.spawn(rag_fl); let _ = rag_b.spawn(rag_fl)
+    for ri in 0..8u64 {
+        let rx = (ri % 4u64).to_f32() * 2.5f32 - 3.75f32
+        let rz = (ri / 4u64).to_f32() * 2.5f32 - 1.25f32
+        let r_a = fletch_physics3d.Ragdoll3D.spawn_humanoid_preset(mut rag_a, math.Vec3.new(rx, 1.5f32, rz), math.Quat.IDENTITY, 1.0f32, true)
+        let r_b = fletch_physics3d.Ragdoll3D.spawn_humanoid_preset(mut rag_b, math.Vec3.new(rx, 1.5f32, rz), math.Quat.IDENTITY, 1.0f32, true)
+        if rag_a.position(r_a.limb_id(2u64)) is .Some(rp) {
+            r_a.apply_limb_impulse(mut rag_a, 2u64, math.Vec3.new(1.5f32, 0.0f32, 0.6f32), rp)
+        }
+        if rag_b.position(r_b.limb_id(2u64)) is .Some(rp) {
+            r_b.apply_limb_impulse(mut rag_b, 2u64, math.Vec3.new(1.5f32, 0.0f32, 0.6f32), rp)
+        }
+    }
+    for _wu in 0..40u64 { let _ = rag_a.step_islands(dt60, 6u32); let _ = rag_b.step_islands(dt60, 6u32) }
+    let rag_tgs_c = 0u64
+    let t_rt1_0 = std.perf.now_ns()
+    for _it in 0..100u64 { rag_tgs_c = rag_tgs_c + rag_a.step_islands(dt60, 6u32).contact_count.to_u64() }
+    let t_rt1_1 = std.perf.now_ns()
+    let t_rt4_0 = std.perf.now_ns()
+    for _it in 0..100u64 {
+        let st_r = rag_b.begin_island_step(dt60, 6u32)
+        if !st_r.early_exit && st_r.job_count >= 2u64 {
+            std.tasks.par_for_chunks_mut(mut rag_b.island_jobs[0..st_r.job_count], 1u64) { _ci, mut chunk =>
+                if chunk.len() > 0u64 { chunk[0u64].solve() }
+            }
+        }
+        let _ = rag_b.finish_island_step(st_r)
+    }
+    let t_rt4_1 = std.perf.now_ns()
+    let rag_ck_a = rag_a.state_checksum()
+    let rag_ck_b = rag_b.state_checksum()
+    assert rag_ck_a == rag_ck_b
+    let rt1_ms = (t_rt1_1 - t_rt1_0).to_f64() / 1000000.0
+    let rt4_ms = (t_rt4_1 - t_rt4_0).to_f64() / 1000000.0
+    let rt_spd = if rt4_ms > 0.0 { rt1_ms / rt4_ms } else { 0.0 }
 
     // 4. 3D-ccd bullet_ccd_256 (256 awake boxes + 8 fast bullet spheres, 1 warmup + 60 steps).
     let pw_ccd = fletch_physics3d.PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 270u64, 2048u64)
@@ -629,6 +674,8 @@ BANJO BILLION JAB A BAIL"
         std.sys.Stdio.write_out("  3d_pile_512x40_4i=${p3_ms}ms per_step_ms=${p3_ms / 40.0} contacts=${p3_contacts}
 ")?
         std.sys.Stdio.write_out("  3d_pile_4x128x40_1t=${i1_ms}ms 4t=${i4_ms}ms speedup=${i_spd}x ck=${ck_a}
+")?
+        std.sys.Stdio.write_out("  3d_ragdoll_8x10_tgs_1t=${rt1_ms}ms 4t=${rt4_ms}ms speedup=${rt_spd}x contacts=${rag_tgs_c} ck=${rag_ck_a}
 ")?
         std.sys.Stdio.write_out("  3d_bullet_ccd_256x60=${ccd_ms}ms per_step_ms=${ccd_ms / 60.0} contacts=${ccd_contacts}
 ")?

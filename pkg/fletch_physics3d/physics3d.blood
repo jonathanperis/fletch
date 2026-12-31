@@ -2737,7 +2737,7 @@ priv fn apply_sphere_rolling_resistance(
     mut b_wz: [f32],
 ) {
     let b_len = std.num.min(bodies.len(), std.num.min(body_inv_i.len(), std.num.min(b_wx.len(), std.num.min(b_wy.len(), b_wz.len()))))
-    let p_cap = std.num.min(ia_arr.len(), std.num.min(ib_arr.len(), std.num.min(sep_arr.len(), std.num.min(mu_arr.len(), std.num.min(jn_arr.len(), nx_arr.len())))))
+    let p_cap = std.num.min(ia_arr.len(), std.num.min(ib_arr.len(), std.num.min(sep_arr.len(), std.num.min(mu_arr.len(), std.num.min(jn_arr.len(), std.num.min(nx_arr.len(), std.num.min(ny_arr.len(), nz_arr.len())))))))
     for col in 0..PHYSICS3D_COLOR_COUNT {
         let start = col_start[col].to_u64()
         let cnt = col_count[col].to_u64()
@@ -3659,6 +3659,14 @@ priv fn physics3d_solve_coupled(
     mut body_counts: [u32],
     use_prescored: bool,
     contact_mu: [f32],
+    mut body_inv_i: [InvInertia3D],
+    mut b_vx: [f32],
+    mut b_vy: [f32],
+    mut b_vz: [f32],
+    mut b_wx: [f32],
+    mut b_wy: [f32],
+    mut b_wz: [f32],
+    mut prep_joints: Vec<PrepJoint3D>,
 ) {
     if !std.f32.is_finite(dt) || dt <= 0.0f32 { return }
     let dt64 = std.f64.clamp(dt.to_f64(), 1e-4, 0.05)
@@ -3736,6 +3744,18 @@ priv fn physics3d_solve_coupled(
             }
         }
     }
+
+    let has_j_fallback = if n_j > 0u64 {
+        prepare_joints_soa_3d(
+            joints, joint_states, joint_ext_states, bodies,
+            mut body_counts, mut body_inv_i,
+            mut b_vx, mut b_vy, mut b_vz, mut b_wx, mut b_wy, mut b_wz,
+            mut prep_joints, dt64, inv_dt, false, true, false,
+        )
+    } else {
+        false
+    }
+    let b_sync_lim = std.num.min(bodies.len(), std.num.min(b_vx.len(), std.num.min(b_vy.len(), std.num.min(b_vz.len(), std.num.min(b_wx.len(), std.num.min(b_wy.len(), b_wz.len()))))))
 
     // Interleaved velocity iterations: positions stay unchanged until after velocity convergence.
     for _iter in 0..iters {
@@ -3838,12 +3858,72 @@ priv fn physics3d_solve_coupled(
                 solver_states[ci].jt2_acc = new_jt2
             }
         }
-        for ji in 0..n_j {
-            let jnt: view Joint3D = joints[ji]
-            let st = joint_states[ji]
-            let (_did, nst) = solve_single_joint_vel_ex(jnt, mut st, mut joint_ext_states[ji], mut bodies, dt64, inv_dt, false)
-            joint_states[ji] = nst
+        if n_j > 0u64 {
+            if n_c > 0u64 {
+                for pi in 0..prep_joints.len() {
+                    let pj = prep_joints[pi]
+                    if pj.kind == 0u8 { continue }
+                    let ia_u = pj.ia.to_u64()
+                    if pj.ia != 0xFFFFFFFFu32 && ia_u < b_sync_lim {
+                        let va = if bodies[ia_u].kind == .Static { math.Vec3.ZERO } else { bodies[ia_u].vel }
+                        let wa = if bodies[ia_u].kind == .Static { math.Vec3.ZERO } else { bodies[ia_u].ang_vel }
+                        b_vx[ia_u] = va.x; b_vy[ia_u] = va.y; b_vz[ia_u] = va.z
+                        b_wx[ia_u] = wa.x; b_wy[ia_u] = wa.y; b_wz[ia_u] = wa.z
+                    }
+                    let ib_u = pj.ib.to_u64()
+                    if pj.ib != 0xFFFFFFFFu32 && ib_u < b_sync_lim {
+                        let vb = if bodies[ib_u].kind == .Static { math.Vec3.ZERO } else { bodies[ib_u].vel }
+                        let wb = if bodies[ib_u].kind == .Static { math.Vec3.ZERO } else { bodies[ib_u].ang_vel }
+                        b_vx[ib_u] = vb.x; b_vy[ib_u] = vb.y; b_vz[ib_u] = vb.z
+                        b_wx[ib_u] = wb.x; b_wy[ib_u] = wb.y; b_wz[ib_u] = wb.z
+                    }
+                }
+            }
+            solve_prep_joints_soa_with_fallback(
+                mut prep_joints, joints, mut joint_states, mut joint_ext_states, mut bodies,
+                mut b_vx, mut b_vy, mut b_vz, mut b_wx, mut b_wy, mut b_wz,
+                dt64, inv_dt, false, has_j_fallback,
+            )
+            if n_c > 0u64 {
+                for pi in 0..prep_joints.len() {
+                    let pj = prep_joints[pi]
+                    if pj.kind == 0u8 { continue }
+                    let ia_u = pj.ia.to_u64()
+                    if pj.ia != 0xFFFFFFFFu32 && pj.inv_ma > 0.0f32 && ia_u < b_sync_lim {
+                        let nva = apply_axis_lock_v3(math.Vec3.new(b_vx[ia_u], b_vy[ia_u], b_vz[ia_u]), bodies[ia_u].lock_lin_axes)
+                        let nwa = apply_axis_lock_v3(math.Vec3.new(b_wx[ia_u], b_wy[ia_u], b_wz[ia_u]), bodies[ia_u].lock_ang_axes)
+                        if nva.is_finite() && nwa.is_finite() { bodies[ia_u].vel = nva; bodies[ia_u].ang_vel = nwa }
+                    }
+                    let ib_u = pj.ib.to_u64()
+                    if pj.ib != 0xFFFFFFFFu32 && pj.inv_mb > 0.0f32 && ib_u < b_sync_lim {
+                        let nvb = apply_axis_lock_v3(math.Vec3.new(b_vx[ib_u], b_vy[ib_u], b_vz[ib_u]), bodies[ib_u].lock_lin_axes)
+                        let nwb = apply_axis_lock_v3(math.Vec3.new(b_wx[ib_u], b_wy[ib_u], b_wz[ib_u]), bodies[ib_u].lock_ang_axes)
+                        if nvb.is_finite() && nwb.is_finite() { bodies[ib_u].vel = nvb; bodies[ib_u].ang_vel = nwb }
+                    }
+                }
+            }
         }
+    }
+    if n_j > 0u64 {
+        if n_c == 0u64 {
+            for pi in 0..prep_joints.len() {
+                let pj = prep_joints[pi]
+                if pj.kind == 0u8 { continue }
+                let ia_u = pj.ia.to_u64()
+                if pj.ia != 0xFFFFFFFFu32 && pj.inv_ma > 0.0f32 && ia_u < b_sync_lim {
+                    let nva = apply_axis_lock_v3(math.Vec3.new(b_vx[ia_u], b_vy[ia_u], b_vz[ia_u]), bodies[ia_u].lock_lin_axes)
+                    let nwa = apply_axis_lock_v3(math.Vec3.new(b_wx[ia_u], b_wy[ia_u], b_wz[ia_u]), bodies[ia_u].lock_ang_axes)
+                    if nva.is_finite() && nwa.is_finite() { bodies[ia_u].vel = nva; bodies[ia_u].ang_vel = nwa }
+                }
+                let ib_u = pj.ib.to_u64()
+                if pj.ib != 0xFFFFFFFFu32 && pj.inv_mb > 0.0f32 && ib_u < b_sync_lim {
+                    let nvb = apply_axis_lock_v3(math.Vec3.new(b_vx[ib_u], b_vy[ib_u], b_vz[ib_u]), bodies[ib_u].lock_lin_axes)
+                    let nwb = apply_axis_lock_v3(math.Vec3.new(b_wx[ib_u], b_wy[ib_u], b_wz[ib_u]), bodies[ib_u].lock_ang_axes)
+                    if nvb.is_finite() && nwb.is_finite() { bodies[ib_u].vel = nvb; bodies[ib_u].ang_vel = nwb }
+                }
+            }
+        }
+        finish_joints_soa_3d(mut joint_states, mut joint_ext_states, prep_joints, inv_dt, false)
     }
 
     // Positional projection after all velocity iterations complete.
@@ -3965,6 +4045,7 @@ pub struct PhysicsWorld3D {
     b_wy: Vec<f32>
     b_wz: Vec<f32>
     prep_tgs: PrepTgsScratch3D
+    prep_joints: Vec<PrepJoint3D>
     manifold_cache: ContactManifoldCache3D
     recycle_cache: ContactRecycleCache3D
     contact_mu_buf: Vec<f32>
@@ -4074,6 +4155,7 @@ pub fn PhysicsWorld3D.new(gravity: math.Vec3, max_bodies: u64, max_contacts: u64
         b_wy: Vec.filled(mb, 0.0f32),
         b_wz: Vec.filled(mb, 0.0f32),
         prep_tgs: prep,
+        prep_joints: Vec.with_capacity(mj),
         manifold_cache: ContactManifoldCache3D.new(mc),
         recycle_cache: ContactRecycleCache3D.new(max_pairs, mc),
         contact_mu_buf: Vec.filled(mc, 0.5f32),
@@ -8420,6 +8502,1008 @@ priv fn warm_start_single_joint_3d(
     st
 }
 
+@derive(Copy)
+priv struct PrepJoint3D {
+    joint_idx: u32
+    ia: u32
+    ib: u32
+    kind: u8
+    flags: u8
+    lim_mode: u8
+    motor_mode: u8
+    lock_la: u8
+    lock_lb: u8
+    inv_ma: f32
+    inv_mb: f32
+    iia: InvInertia3D
+    iib: InvInertia3D
+    ra_x: f32
+    ra_y: f32
+    ra_z: f32
+    rb_x: f32
+    rb_y: f32
+    rb_z: f32
+    pt_rhs_x: f32
+    pt_rhs_y: f32
+    pt_rhs_z: f32
+    kp_xx: f32
+    kp_yy: f32
+    kp_zz: f32
+    kp_xy: f32
+    kp_xz: f32
+    kp_yz: f32
+    ms: f32
+    cfm_frac: f32
+    ang_rhs_x: f32
+    ang_rhs_y: f32
+    ang_rhs_z: f32
+    ka_xx: f32
+    ka_yy: f32
+    ka_zz: f32
+    ka_xy: f32
+    ka_xz: f32
+    ka_yz: f32
+    ax_x: f32
+    ax_y: f32
+    ax_z: f32
+    inv_k_ax: f32
+    b1_x: f32
+    b1_y: f32
+    b1_z: f32
+    b2_x: f32
+    b2_y: f32
+    b2_z: f32
+    hb_rhs1: f32
+    hb_rhs2: f32
+    hi_00: f32
+    hi_01: f32
+    hi_11: f32
+    sw_ax_x: f32
+    sw_ax_y: f32
+    sw_ax_z: f32
+    sw_inv_k: f32
+    sw_rhs: f32
+    lim_bias: f32
+    motor_rhs: f32
+    motor_gamma: f32
+    motor_inv_k: f32
+    motor_max_j: f32
+    lin_x: f32
+    lin_y: f32
+    lin_z: f32
+    ang_x: f32
+    ang_y: f32
+    ang_z: f32
+    j_lin: f32
+    j_lim: f32
+    j_motor: f32
+    j_servo: f32
+    j_swing: f32
+    j_twist: f32
+}
+
+priv fn inv_sym_3x3_f64(c0: P3DVec, c1: P3DVec, c2: P3DVec) -> (f32, f32, f32, f32, f32, f32) {
+    let a00 = c0.x; let a01 = c1.x; let a02 = c2.x
+    let a10 = c0.y; let a11 = c1.y; let a12 = c2.y
+    let a20 = c0.z; let a21 = c1.z; let a22 = c2.z
+    let m00 = a11 * a22 - a12 * a21
+    let m01 = -(a10 * a22 - a12 * a20)
+    let m02 = a10 * a21 - a11 * a20
+    let det = a00 * m00 + a01 * m01 + a02 * m02
+    let scale = std.f64.abs(a00 * a11 * a22)
+    if !std.f64.is_finite(det) || !std.f64.is_finite(scale) || scale <= 1e-36 || std.f64.abs(det) <= 1e-12 * scale {
+        let xx = if std.f64.abs(a00) > 1e-18 { (1.0 / a00).to_f32() } else { 0.0f32 }
+        let yy = if std.f64.abs(a11) > 1e-18 { (1.0 / a11).to_f32() } else { 0.0f32 }
+        let zz = if std.f64.abs(a22) > 1e-18 { (1.0 / a22).to_f32() } else { 0.0f32 }
+        return (xx, yy, zz, 0.0f32, 0.0f32, 0.0f32)
+    }
+    let inv_d = 1.0 / det
+    let m11 = a00 * a22 - a02 * a20
+    let m12 = -(a00 * a21 - a01 * a20)
+    let m22 = a00 * a11 - a01 * a10
+    (
+        (m00 * inv_d).to_f32(),
+        (m11 * inv_d).to_f32(),
+        (m22 * inv_d).to_f32(),
+        (m01 * inv_d).to_f32(),
+        (m02 * inv_d).to_f32(),
+        (m12 * inv_d).to_f32(),
+    )
+}
+
+priv fn ensure_joint_body_mirrored(
+    bodies: [Body3D],
+    idx: u64,
+    mut body_counts: [u32],
+    mut body_inv_i: [InvInertia3D],
+    mut b_vx: [f32], mut b_vy: [f32], mut b_vz: [f32],
+    mut b_wx: [f32], mut b_wy: [f32], mut b_wz: [f32],
+    touch_counts: bool,
+    refresh_pose: bool,
+) {
+    if idx >= bodies.len() || idx >= body_inv_i.len() || idx >= b_vx.len() { return }
+    let is_static = bodies[idx].kind == .Static
+    let is_kin = bodies[idx].kind == .Kinematic
+    let is_dyn = body_is_dynamic(bodies[idx].kind)
+    if touch_counts {
+        if idx >= body_counts.len() { return }
+        if body_counts[idx] == 0u32 {
+            body_inv_i[idx] = if is_dyn {
+                apply_ang_lock_inv_i(inv_inertia_3d_from_body(bodies[idx].rot, bodies[idx].inv_inertia_local), bodies[idx].lock_ang_axes)
+            } else {
+                InvInertia3D.zero()
+            }
+            if is_static {
+                b_vx[idx] = 0.0f32; b_vy[idx] = 0.0f32; b_vz[idx] = 0.0f32
+                b_wx[idx] = 0.0f32; b_wy[idx] = 0.0f32; b_wz[idx] = 0.0f32
+            } else if is_kin {
+                let v0 = bodies[idx].vel
+                let w0 = bodies[idx].ang_vel
+                b_vx[idx] = v0.x; b_vy[idx] = v0.y; b_vz[idx] = v0.z
+                b_wx[idx] = w0.x; b_wy[idx] = w0.y; b_wz[idx] = w0.z
+            } else {
+                let v0 = apply_axis_lock_v3(bodies[idx].vel, bodies[idx].lock_lin_axes)
+                let w0 = apply_axis_lock_v3(bodies[idx].ang_vel, bodies[idx].lock_ang_axes)
+                b_vx[idx] = v0.x; b_vy[idx] = v0.y; b_vz[idx] = v0.z
+                b_wx[idx] = w0.x; b_wy[idx] = w0.y; b_wz[idx] = w0.z
+            }
+            body_counts[idx] = 1u32
+            return
+        }
+    }
+    if !touch_counts || refresh_pose {
+        body_inv_i[idx] = if is_dyn {
+            apply_ang_lock_inv_i(inv_inertia_3d_from_body(bodies[idx].rot, bodies[idx].inv_inertia_local), bodies[idx].lock_ang_axes)
+        } else {
+            InvInertia3D.zero()
+        }
+    }
+    if !touch_counts || is_kin {
+        if is_static {
+            b_vx[idx] = 0.0f32; b_vy[idx] = 0.0f32; b_vz[idx] = 0.0f32
+            b_wx[idx] = 0.0f32; b_wy[idx] = 0.0f32; b_wz[idx] = 0.0f32
+        } else if is_kin {
+            let v0 = bodies[idx].vel
+            let w0 = bodies[idx].ang_vel
+            b_vx[idx] = v0.x; b_vy[idx] = v0.y; b_vz[idx] = v0.z
+            b_wx[idx] = w0.x; b_wy[idx] = w0.y; b_wz[idx] = w0.z
+        } else {
+            let v0 = apply_axis_lock_v3(bodies[idx].vel, bodies[idx].lock_lin_axes)
+            let w0 = apply_axis_lock_v3(bodies[idx].ang_vel, bodies[idx].lock_ang_axes)
+            b_vx[idx] = v0.x; b_vy[idx] = v0.y; b_vz[idx] = v0.z
+            b_wx[idx] = w0.x; b_wy[idx] = w0.y; b_wz[idx] = w0.z
+        }
+    }
+}
+
+priv fn prepare_joints_soa_3d(
+    joints: [Joint3D],
+    joint_states: [JointSolverState3D],
+    joint_ext: [JointExtState3D],
+    bodies: [Body3D],
+    mut body_counts: [u32],
+    mut body_inv_i: [InvInertia3D],
+    mut b_vx: [f32], mut b_vy: [f32], mut b_vz: [f32],
+    mut b_wx: [f32], mut b_wy: [f32], mut b_wz: [f32],
+    mut out_prep: Vec<PrepJoint3D>,
+    dt64: f64,
+    inv_dt64: f64,
+    touch_counts: bool,
+    refresh_pose: bool,
+    relax_only: bool,
+) -> bool {
+    out_prep.clear()
+    let b_len = bodies.len()
+    let n_j = std.num.min(joints.len(), std.num.min(joint_states.len(), joint_ext.len()))
+    let has_fallback = false
+    for ji in 0..n_j {
+        let jnt: view Joint3D = joints[ji]
+        if !jnt.alive { continue }
+        if relax_only && jnt.kind == .Spring { continue }
+        let ib = jnt.body_b.id.to_u64()
+        if jnt.body_b.is_none() || ib >= b_len || !bodies[ib].alive || bodies[ib].gen != jnt.body_b.gen { continue }
+        let is_world = jnt.body_a.is_none()
+        let raw_ia = jnt.body_a.id.to_u64()
+        let ia = 0u64
+        if !is_world {
+            if raw_ia >= b_len || raw_ia == ib || !bodies[raw_ia].alive || bodies[raw_ia].gen != jnt.body_a.gen { continue }
+            ia = raw_ia
+        }
+        let dyn_a = !is_world && body_is_dynamic(bodies[ia].kind)
+        let dyn_b = body_is_dynamic(bodies[ib].kind)
+        let a_asleep = is_world || bodies[ia].kind == .Static || bodies[ia].is_sleeping
+        let b_asleep = bodies[ib].kind == .Static || bodies[ib].is_sleeping
+        if a_asleep && b_asleep { continue }
+        let inv_ma64 = if dyn_a { bodies[ia].inv_mass.to_f64() } else { 0.0 }
+        let inv_mb64 = if dyn_b { bodies[ib].inv_mass.to_f64() } else { 0.0 }
+        if !std.f64.is_finite(inv_ma64) || !std.f64.is_finite(inv_mb64) || inv_ma64 + inv_mb64 <= 1e-12 { continue }
+
+        if !is_world {
+            ensure_joint_body_mirrored(bodies, ia, mut body_counts, mut body_inv_i, mut b_vx, mut b_vy, mut b_vz, mut b_wx, mut b_wy, mut b_wz, touch_counts, refresh_pose)
+        }
+        ensure_joint_body_mirrored(bodies, ib, mut body_counts, mut body_inv_i, mut b_vx, mut b_vy, mut b_vz, mut b_wx, mut b_wy, mut b_wz, touch_counts, refresh_pose)
+
+        let p_ia = if is_world || bodies[ia].kind == .Static { 0xFFFFFFFFu32 } else { ia.to_u32() }
+        let p_ib = if bodies[ib].kind == .Static { 0xFFFFFFFFu32 } else { ib.to_u32() }
+        let lock_la = if dyn_a { bodies[ia].lock_lin_axes } else { 0u8 }
+        let lock_aa = if dyn_a { bodies[ia].lock_ang_axes } else { 0u8 }
+        let lock_lb = if dyn_b { bodies[ib].lock_lin_axes } else { 0u8 }
+        let lock_ab = if dyn_b { bodies[ib].lock_ang_axes } else { 0u8 }
+        let iia = if dyn_a && ia < body_inv_i.len() { body_inv_i[ia] } else { InvInertia3D.zero() }
+        let iib = if dyn_b && ib < body_inv_i.len() { body_inv_i[ib] } else { InvInertia3D.zero() }
+        let st = joint_states[ji]
+        let ext: view JointExtState3D = joint_ext[ji]
+
+        let p = PrepJoint3D {
+            joint_idx: ji.to_u32(), ia: p_ia, ib: p_ib,
+            kind: 0u8, flags: 0u8, lim_mode: 0u8, motor_mode: 0u8,
+            lock_la, lock_lb,
+            inv_ma: inv_ma64.to_f32(), inv_mb: inv_mb64.to_f32(),
+            iia, iib,
+            ra_x: 0.0f32, ra_y: 0.0f32, ra_z: 0.0f32,
+            rb_x: 0.0f32, rb_y: 0.0f32, rb_z: 0.0f32,
+            pt_rhs_x: 0.0f32, pt_rhs_y: 0.0f32, pt_rhs_z: 0.0f32,
+            kp_xx: 0.0f32, kp_yy: 0.0f32, kp_zz: 0.0f32, kp_xy: 0.0f32, kp_xz: 0.0f32, kp_yz: 0.0f32,
+            ms: 1.0f32, cfm_frac: 0.0f32,
+            ang_rhs_x: 0.0f32, ang_rhs_y: 0.0f32, ang_rhs_z: 0.0f32,
+            ka_xx: 0.0f32, ka_yy: 0.0f32, ka_zz: 0.0f32, ka_xy: 0.0f32, ka_xz: 0.0f32, ka_yz: 0.0f32,
+            ax_x: 0.0f32, ax_y: 0.0f32, ax_z: 0.0f32, inv_k_ax: 0.0f32,
+            b1_x: 0.0f32, b1_y: 0.0f32, b1_z: 0.0f32,
+            b2_x: 0.0f32, b2_y: 0.0f32, b2_z: 0.0f32,
+            hb_rhs1: 0.0f32, hb_rhs2: 0.0f32,
+            hi_00: 0.0f32, hi_01: 0.0f32, hi_11: 0.0f32,
+            sw_ax_x: 0.0f32, sw_ax_y: 0.0f32, sw_ax_z: 0.0f32, sw_inv_k: 0.0f32, sw_rhs: 0.0f32,
+            lim_bias: 0.0f32,
+            motor_rhs: 0.0f32, motor_gamma: 0.0f32, motor_inv_k: 0.0f32, motor_max_j: 0.0f32,
+            lin_x: if relax_only { 0.0f32 } else { ext.lin_x.to_f32() },
+            lin_y: if relax_only { 0.0f32 } else { ext.lin_y.to_f32() },
+            lin_z: if relax_only { 0.0f32 } else { ext.lin_z.to_f32() },
+            ang_x: if relax_only { 0.0f32 } else { ext.ang_x.to_f32() },
+            ang_y: if relax_only { 0.0f32 } else { ext.ang_y.to_f32() },
+            ang_z: if relax_only { 0.0f32 } else { ext.ang_z.to_f32() },
+            j_lin: st.j_lin.to_f32(),
+            j_lim: st.j_lim.to_f32(),
+            j_motor: if relax_only { 0.0f32 } else { st.j_motor.to_f32() },
+            j_servo: if relax_only { 0.0f32 } else { ext.j_servo.to_f32() },
+            j_swing: ext.j_swing.to_f32(),
+            j_twist: ext.j_twist.to_f32(),
+        }
+
+        let qa = if is_world { math.Quat.IDENTITY } else { bodies[ia].rot }
+        let qb = bodies[ib].rot
+        let inv_ia = if dyn_a { bodies[ia].inv_inertia_local } else { math.Vec3.ZERO }
+        let inv_ib = if dyn_b { bodies[ib].inv_inertia_local } else { math.Vec3.ZERO }
+        let pa_c = if is_world { dv(0.0, 0.0, 0.0) } else { dv_from_v3(bodies[ia].pos) }
+        let pb_c = dv_from_v3(bodies[ib].pos)
+        let ra = if is_world { dv(0.0, 0.0, 0.0) } else { dquat_rot_vec(qa, dv_from_v3(jnt.local_anchor_a)) }
+        let rb = dquat_rot_vec(qb, dv_from_v3(jnt.local_anchor_b))
+        let pa_w = if is_world { dv_from_v3(jnt.local_anchor_a) } else { dv_add(pa_c, ra) }
+        let pb_w = dv_add(pb_c, rb)
+        p.ra_x = ra.x.to_f32(); p.ra_y = ra.y.to_f32(); p.ra_z = ra.z.to_f32()
+        p.rb_x = rb.x.to_f32(); p.rb_y = rb.y.to_f32(); p.rb_z = rb.z.to_f32()
+
+        let (raw_bias, raw_cfm) = joint_softness_params(jnt.softness_hz, jnt.softness_zeta, dt64)
+        let bias_rate = if relax_only { 0.0 } else { raw_bias }
+        let cfm_frac = if relax_only { 0.0 } else { raw_cfm }
+        let ms64 = 1.0 - cfm_frac
+        p.ms = ms64.to_f32()
+        p.cfm_frac = cfm_frac.to_f32()
+
+        match jnt.kind {
+            .Spring => {
+                let d = dv_sub(pb_w, pa_w)
+                let dsq = dv_len_sq(d)
+                if !std.f64.is_finite(dsq) { continue }
+                let rest_l = jnt.rest_length.to_f64()
+                let has_dir = dsq > 1e-14
+                let dist = if has_dir { std.f64.sqrt(dsq) } else { 0.0 }
+                let u = if has_dir {
+                    dv_scale(d, 1.0 / dist)
+                } else if rest_l > 0.0 {
+                    dv(0.0, 1.0, 0.0)
+                } else {
+                    let va = if p_ia == 0xFFFFFFFFu32 || ia >= b_vx.len() { dv(0.0, 0.0, 0.0) } else { dv(b_vx[ia].to_f64(), b_vy[ia].to_f64(), b_vz[ia].to_f64()) }
+                    let wa = if p_ia == 0xFFFFFFFFu32 || ia >= b_wx.len() { dv(0.0, 0.0, 0.0) } else { dv(b_wx[ia].to_f64(), b_wy[ia].to_f64(), b_wz[ia].to_f64()) }
+                    let vb = if p_ib == 0xFFFFFFFFu32 || ib >= b_vx.len() { dv(0.0, 0.0, 0.0) } else { dv(b_vx[ib].to_f64(), b_vy[ib].to_f64(), b_vz[ib].to_f64()) }
+                    let wb = if p_ib == 0xFFFFFFFFu32 || ib >= b_wx.len() { dv(0.0, 0.0, 0.0) } else { dv(b_wx[ib].to_f64(), b_wy[ib].to_f64(), b_wz[ib].to_f64()) }
+                    let rv = dv_sub(dv_add(vb, dv_cross(wb, rb)), dv_add(va, dv_cross(wa, ra)))
+                    dv_norm_or(rv, dv(0.0, 1.0, 0.0))
+                }
+                let r_a_u = dv_cross(ra, u)
+                let r_b_u = dv_cross(rb, u)
+                let k_lin = dv_dot(apply_axis_lock_d3(u, lock_la), u) * inv_ma64
+                    + dv_dot(apply_axis_lock_d3(u, lock_lb), u) * inv_mb64
+                    + (if dyn_a { dv_dot(r_a_u, dv_inv_inertia_mul_locked(qa, inv_ia, r_a_u, lock_aa)) } else { 0.0 })
+                    + (if dyn_b { dv_dot(r_b_u, dv_inv_inertia_mul_locked(qb, inv_ib, r_b_u, lock_ab)) } else { 0.0 })
+                let k = jnt.stiffness.to_f64()
+                let c = jnt.damping.to_f64()
+                let denom_sc = dt64 * (c + dt64 * k)
+                if denom_sc <= 1e-12 || k_lin <= 1e-18 || !std.f64.is_finite(denom_sc) || !std.f64.is_finite(k_lin) { continue }
+                let gamma = 1.0 / denom_sc
+                let beta = (dt64 * k) / (c + dt64 * k)
+                p.kind = 1u8
+                p.ax_x = u.x.to_f32(); p.ax_y = u.y.to_f32(); p.ax_z = u.z.to_f32()
+                p.motor_rhs = (beta * inv_dt64 * (dist - rest_l)).to_f32()
+                p.motor_gamma = gamma.to_f32()
+                p.motor_inv_k = (1.0 / (k_lin + gamma)).to_f32()
+                out_prep.push(p)
+            }
+            .Distance => {
+                let d = dv_sub(pb_w, pa_w)
+                let dsq = dv_len_sq(d)
+                if !std.f64.is_finite(dsq) { continue }
+                let rest_l = jnt.rest_length.to_f64()
+                let min_l = jnt.min_length.to_f64()
+                let bilateral = min_l < 0.0 || rest_l - min_l <= 1e-9
+                let has_dir = dsq > 1e-14
+                let dist = if has_dir { std.f64.sqrt(dsq) } else { 0.0 }
+                let va = if p_ia == 0xFFFFFFFFu32 || ia >= b_vx.len() { dv(0.0, 0.0, 0.0) } else { dv(b_vx[ia].to_f64(), b_vy[ia].to_f64(), b_vz[ia].to_f64()) }
+                let wa = if p_ia == 0xFFFFFFFFu32 || ia >= b_wx.len() { dv(0.0, 0.0, 0.0) } else { dv(b_wx[ia].to_f64(), b_wy[ia].to_f64(), b_wz[ia].to_f64()) }
+                let vb = if p_ib == 0xFFFFFFFFu32 || ib >= b_vx.len() { dv(0.0, 0.0, 0.0) } else { dv(b_vx[ib].to_f64(), b_vy[ib].to_f64(), b_vz[ib].to_f64()) }
+                let wb = if p_ib == 0xFFFFFFFFu32 || ib >= b_wx.len() { dv(0.0, 0.0, 0.0) } else { dv(b_wx[ib].to_f64(), b_wy[ib].to_f64(), b_wz[ib].to_f64()) }
+                let rv = dv_sub(dv_add(vb, dv_cross(wb, rb)), dv_add(va, dv_cross(wa, ra)))
+                let need_dir = has_dir || (bilateral && rest_l > 0.0) || min_l > 0.0 || (rest_l == 0.0 && bilateral && dv_len_sq(rv) > 1e-14)
+                if !need_dir { continue }
+                let u = if has_dir { dv_scale(d, 1.0 / dist) } else if (bilateral && rest_l > 0.0) || min_l > 0.0 { dv(0.0, 1.0, 0.0) } else { dv_norm_or(rv, dv(0.0, 1.0, 0.0)) }
+                let r_a_u = dv_cross(ra, u)
+                let r_b_u = dv_cross(rb, u)
+                let k_lin = dv_dot(apply_axis_lock_d3(u, lock_la), u) * inv_ma64
+                    + dv_dot(apply_axis_lock_d3(u, lock_lb), u) * inv_mb64
+                    + (if dyn_a { dv_dot(r_a_u, dv_inv_inertia_mul_locked(qa, inv_ia, r_a_u, lock_aa)) } else { 0.0 })
+                    + (if dyn_b { dv_dot(r_b_u, dv_inv_inertia_mul_locked(qb, inv_ib, r_b_u, lock_ab)) } else { 0.0 })
+                if k_lin <= 1e-18 || !std.f64.is_finite(k_lin) { continue }
+                p.kind = 2u8
+                p.ax_x = u.x.to_f32(); p.ax_y = u.y.to_f32(); p.ax_z = u.z.to_f32()
+                p.inv_k_ax = (1.0 / k_lin).to_f32()
+                if bilateral {
+                    p.lim_mode = 1u8
+                    p.lim_bias = (-(bias_rate * (dist - rest_l))).to_f32()
+                } else if dist >= rest_l {
+                    p.lim_mode = 3u8
+                    p.lim_bias = (-(bias_rate * (dist - rest_l))).to_f32()
+                } else if dist <= min_l {
+                    p.lim_mode = 2u8
+                    p.lim_bias = (-(bias_rate * (dist - min_l))).to_f32()
+                } else {
+                    p.lim_mode = 0u8
+                    p.j_lin = 0.0f32
+                }
+                out_prep.push(p)
+            }
+            .BallSocket | .Hinge | .Fixed | .SwingTwist => {
+                let err = dv_sub(pb_w, pa_w)
+                let err_l = std.f64.sqrt(dv_len_sq(err))
+                let slop_err = if cfm_frac > 0.0 { err } else if err_l > 0.004 { dv_scale(err, (err_l - 0.004) / err_l) } else { dv(0.0, 0.0, 0.0) }
+                p.pt_rhs_x = (-bias_rate * slop_err.x).to_f32()
+                p.pt_rhs_y = (-bias_rate * slop_err.y).to_f32()
+                p.pt_rhs_z = (-bias_rate * slop_err.z).to_f32()
+                let c0 = k_point_col_locked(inv_ma64, lock_la, qa, inv_ia, ra, dyn_a, lock_aa, inv_mb64, lock_lb, qb, inv_ib, rb, lock_ab, dv(1.0, 0.0, 0.0))
+                let c1 = k_point_col_locked(inv_ma64, lock_la, qa, inv_ia, ra, dyn_a, lock_aa, inv_mb64, lock_lb, qb, inv_ib, rb, lock_ab, dv(0.0, 1.0, 0.0))
+                let c2 = k_point_col_locked(inv_ma64, lock_la, qa, inv_ia, ra, dyn_a, lock_aa, inv_mb64, lock_lb, qb, inv_ib, rb, lock_ab, dv(0.0, 0.0, 1.0))
+                let (kpxx, kpyy, kpzz, kpxy, kpxz, kpyz) = inv_sym_3x3_f64(c0, c1, c2)
+                p.kp_xx = kpxx; p.kp_yy = kpyy; p.kp_zz = kpzz
+                p.kp_xy = kpxy; p.kp_xz = kpxz; p.kp_yz = kpyz
+
+                match jnt.kind {
+                    .BallSocket => { p.kind = 3u8 }
+                    .Fixed => {
+                        p.kind = 5u8
+                        let q_target = qa.mul(jnt.ref_q_rel).normalize_or_identity()
+                        let err_w = quat_err_rotvec_f64(qb, q_target)
+                        p.ang_rhs_x = (bias_rate * err_w.x).to_f32()
+                        p.ang_rhs_y = (bias_rate * err_w.y).to_f32()
+                        p.ang_rhs_z = (bias_rate * err_w.z).to_f32()
+                        let a0 = dv_add(
+                            if dyn_a { dv_inv_inertia_mul_locked(qa, inv_ia, dv(1.0, 0.0, 0.0), lock_aa) } else { dv(0.0, 0.0, 0.0) },
+                            if dyn_b { dv_inv_inertia_mul_locked(qb, inv_ib, dv(1.0, 0.0, 0.0), lock_ab) } else { dv(0.0, 0.0, 0.0) },
+                        )
+                        let a1 = dv_add(
+                            if dyn_a { dv_inv_inertia_mul_locked(qa, inv_ia, dv(0.0, 1.0, 0.0), lock_aa) } else { dv(0.0, 0.0, 0.0) },
+                            if dyn_b { dv_inv_inertia_mul_locked(qb, inv_ib, dv(0.0, 1.0, 0.0), lock_ab) } else { dv(0.0, 0.0, 0.0) },
+                        )
+                        let a2 = dv_add(
+                            if dyn_a { dv_inv_inertia_mul_locked(qa, inv_ia, dv(0.0, 0.0, 1.0), lock_aa) } else { dv(0.0, 0.0, 0.0) },
+                            if dyn_b { dv_inv_inertia_mul_locked(qb, inv_ib, dv(0.0, 0.0, 1.0), lock_ab) } else { dv(0.0, 0.0, 0.0) },
+                        )
+                        let (kaxx, kayy, kazz, kaxy, kaxz, kayz) = inv_sym_3x3_f64(a0, a1, a2)
+                        p.ka_xx = kaxx; p.ka_yy = kayy; p.ka_zz = kazz
+                        p.ka_xy = kaxy; p.ka_xz = kaxz; p.ka_yz = kayz
+                    }
+                    .Hinge => {
+                        p.kind = 4u8
+                        let ax_a = dv_norm_or(dquat_rot_vec(qa, dv_from_v3(jnt.local_axis_a)), dv(0.0, 1.0, 0.0))
+                        let ax_b = dv_norm_or(dquat_rot_vec(qb, dv_from_v3(jnt.local_axis_b)), dv(0.0, 1.0, 0.0))
+                        let (b1, b2) = dv_basis(ax_a)
+                        let align_err = if dv_dot(ax_a, ax_b) < -0.99 { dv_scale(b1, 3.141592653589793) } else { dv_cross(ax_a, ax_b) }
+                        p.ax_x = ax_a.x.to_f32(); p.ax_y = ax_a.y.to_f32(); p.ax_z = ax_a.z.to_f32()
+                        p.b1_x = b1.x.to_f32(); p.b1_y = b1.y.to_f32(); p.b1_z = b1.z.to_f32()
+                        p.b2_x = b2.x.to_f32(); p.b2_y = b2.y.to_f32(); p.b2_z = b2.z.to_f32()
+                        p.hb_rhs1 = (-bias_rate * dv_dot(align_err, b1)).to_f32()
+                        p.hb_rhs2 = (-bias_rate * dv_dot(align_err, b2)).to_f32()
+                        let s1 = dv_add(
+                            if dyn_a { dv_inv_inertia_mul_locked(qa, inv_ia, b1, lock_aa) } else { dv(0.0, 0.0, 0.0) },
+                            if dyn_b { dv_inv_inertia_mul_locked(qb, inv_ib, b1, lock_ab) } else { dv(0.0, 0.0, 0.0) },
+                        )
+                        let s2 = dv_add(
+                            if dyn_a { dv_inv_inertia_mul_locked(qa, inv_ia, b2, lock_aa) } else { dv(0.0, 0.0, 0.0) },
+                            if dyn_b { dv_inv_inertia_mul_locked(qb, inv_ib, b2, lock_ab) } else { dv(0.0, 0.0, 0.0) },
+                        )
+                        let k00 = dv_dot(b1, s1) * (1.0 + cfm_frac)
+                        let k01 = dv_dot(b1, s2)
+                        let k11 = dv_dot(b2, s2) * (1.0 + cfm_frac)
+                        let det2 = k00 * k11 - k01 * k01
+                        let scale2 = std.f64.abs(k00 * k11)
+                        if std.f64.is_finite(det2) && scale2 > 1e-36 && std.f64.abs(det2) > 1e-12 * scale2 {
+                            let inv_d2 = 1.0 / det2
+                            p.hi_00 = (k11 * inv_d2).to_f32()
+                            p.hi_01 = (-k01 * inv_d2).to_f32()
+                            p.hi_11 = (k00 * inv_d2).to_f32()
+                            p.flags = p.flags | 1u8
+                        }
+                        let k_ax = dv_dot(ax_a, dv_add(
+                            if dyn_a { dv_inv_inertia_mul_locked(qa, inv_ia, ax_a, lock_aa) } else { dv(0.0, 0.0, 0.0) },
+                            if dyn_b { dv_inv_inertia_mul_locked(qb, inv_ib, ax_a, lock_ab) } else { dv(0.0, 0.0, 0.0) },
+                        ))
+                        if k_ax > 1e-18 && std.f64.is_finite(k_ax) {
+                            p.inv_k_ax = (1.0 / k_ax).to_f32()
+                            let ref_a_w = dv_norm_or(dquat_rot_vec(qa, dv_from_v3(jnt.ref_a)), b1)
+                            let ref_b_raw = dquat_rot_vec(qb, dv_from_v3(jnt.ref_b))
+                            let ref_b_w = parallel_transport_perp(ref_b_raw, ax_b, ax_a)
+                            let perp_a = dv_cross(ax_a, ref_a_w)
+                            let ang = std.f64.atan2(dv_dot(ref_b_w, perp_a), dv_dot(ref_b_w, ref_a_w))
+                            let pi = 3.141592653589793
+                            if !relax_only && jnt.servo_enabled && jnt.max_motor_torque > 0.0f32 {
+                                let err_s = jnt.servo_target.to_f64() - ang
+                                if err_s > pi { err_s = err_s - 2.0 * pi } else if err_s < -pi { err_s = err_s + 2.0 * pi }
+                                let kp = jnt.servo_stiffness.to_f64()
+                                let kd = jnt.servo_damping.to_f64()
+                                let denom_pd = dt64 * (kd + dt64 * kp)
+                                if denom_pd > 1e-12 && std.f64.is_finite(denom_pd) {
+                                    let gamma_pd = 1.0 / denom_pd
+                                    let beta_pd = (dt64 * kp) / (kd + dt64 * kp)
+                                    p.motor_mode = 2u8
+                                    p.motor_rhs = (beta_pd * inv_dt64 * err_s).to_f32()
+                                    p.motor_gamma = gamma_pd.to_f32()
+                                    p.motor_inv_k = (1.0 / (k_ax + gamma_pd)).to_f32()
+                                    p.motor_max_j = (jnt.max_motor_torque.to_f64() * dt64).to_f32()
+                                }
+                            } else if !relax_only && jnt.max_motor_torque > 0.0f32 {
+                                p.motor_mode = 1u8
+                                p.motor_rhs = jnt.motor_speed
+                                p.motor_inv_k = (1.0 / k_ax).to_f32()
+                                p.motor_max_j = (jnt.max_motor_torque.to_f64() * dt64).to_f32()
+                            }
+                            if jnt.enable_limits && jnt.lower_angle <= jnt.upper_angle {
+                                let lo = jnt.lower_angle.to_f64()
+                                let hi = jnt.upper_angle.to_f64()
+                                let mid = 0.5 * (lo + hi)
+                                let half = 0.5 * (hi - lo)
+                                let rel = ang - mid
+                                if rel > pi { rel = rel - 2.0 * pi } else if rel < -pi { rel = rel + 2.0 * pi }
+                                if half <= 1e-6 {
+                                    p.lim_mode = 1u8
+                                    p.lim_bias = (bias_rate * (-rel)).to_f32()
+                                } else if half < pi - 1e-6 {
+                                    if rel <= -half {
+                                        p.lim_mode = 2u8
+                                        p.lim_bias = (bias_rate * (-half - rel)).to_f32()
+                                    } else if rel >= half {
+                                        p.lim_mode = 3u8
+                                        p.lim_bias = (bias_rate * (half - rel)).to_f32()
+                                    } else {
+                                        p.j_lim = 0.0f32
+                                    }
+                                } else {
+                                    p.j_lim = 0.0f32
+                                }
+                            }
+                        }
+                    }
+                    .SwingTwist => {
+                        p.kind = 6u8
+                        let ax_a = dv_norm_or(dquat_rot_vec(qa, dv_from_v3(jnt.local_axis_a)), dv(0.0, 1.0, 0.0))
+                        let ax_b = dv_norm_or(dquat_rot_vec(qb, dv_from_v3(jnt.local_axis_b)), dv(0.0, 1.0, 0.0))
+                        let (b1, _b2) = dv_basis(ax_a)
+                        let ref_a_w = dv_norm_or(dquat_rot_vec(qa, dv_from_v3(jnt.ref_a)), b1)
+                        let bin_a_w = dv_norm_or(dv_cross(ax_a, ref_a_w), dv(0.0, 0.0, 1.0))
+                        p.ax_x = ax_a.x.to_f32(); p.ax_y = ax_a.y.to_f32(); p.ax_z = ax_a.z.to_f32()
+                        let active_swing = false
+                        if jnt.enable_limits {
+                            let cos_s = std.f64.clamp(dv_dot(ax_a, ax_b), -1.0, 1.0)
+                            let swing_ang = std.f64.acos(cos_s)
+                            let lim_y = std.f64.max(jnt.swing_limit_y.to_f64(), 1e-3)
+                            let lim_z = std.f64.max(jnt.swing_limit_z.to_f64(), 1e-3)
+                            if swing_ang > 1e-4 {
+                                let s_axis_raw = dv_cross(ax_a, ax_b)
+                                let s_len = std.f64.sqrt(dv_len_sq(s_axis_raw))
+                                let s_axis = if s_len > 1e-9 { dv_scale(s_axis_raw, 1.0 / s_len) } else { ref_a_w }
+                                let sy = dv_dot(s_axis, ref_a_w) * swing_ang
+                                let sz = dv_dot(s_axis, bin_a_w) * swing_ang
+                                let ey = sy / lim_y
+                                let ez = sz / lim_z
+                                let ell = std.f64.sqrt(ey * ey + ez * ez)
+                                if ell > 1.0 {
+                                    let corr_ax = dv_norm_or(dv_add(dv_scale(ref_a_w, ey / lim_y), dv_scale(bin_a_w, ez / lim_z)), s_axis)
+                                    let s_err = if cfm_frac > 0.0 { (ell - 1.0) * std.f64.min(lim_y, lim_z) } else { std.f64.max(0.0, (ell - 1.0) * std.f64.min(lim_y, lim_z) - 0.02) }
+                                    let k_sw = dv_dot(corr_ax, dv_add(
+                                        if dyn_a { dv_inv_inertia_mul_locked(qa, inv_ia, corr_ax, lock_aa) } else { dv(0.0, 0.0, 0.0) },
+                                        if dyn_b { dv_inv_inertia_mul_locked(qb, inv_ib, corr_ax, lock_ab) } else { dv(0.0, 0.0, 0.0) },
+                                    ))
+                                    if k_sw > 1e-18 && std.f64.is_finite(k_sw) {
+                                        p.sw_ax_x = corr_ax.x.to_f32(); p.sw_ax_y = corr_ax.y.to_f32(); p.sw_ax_z = corr_ax.z.to_f32()
+                                        p.sw_inv_k = (1.0 / k_sw).to_f32()
+                                        p.sw_rhs = (-bias_rate * s_err).to_f32()
+                                        p.flags = p.flags | 2u8
+                                        active_swing = true
+                                    }
+                                }
+                            }
+                        }
+                        if !active_swing { p.j_swing = 0.0f32 }
+                        let ref_b_w = parallel_transport_perp(dquat_rot_vec(qb, dv_from_v3(jnt.ref_b)), ax_b, ax_a)
+                        let tw_ang = std.f64.atan2(dv_dot(ref_b_w, bin_a_w), dv_dot(ref_b_w, ref_a_w))
+                        let tw_lo = jnt.twist_lower.to_f64()
+                        let tw_hi = jnt.twist_upper.to_f64()
+                        let k_tw = dv_dot(ax_a, dv_add(
+                            if dyn_a { dv_inv_inertia_mul_locked(qa, inv_ia, ax_a, lock_aa) } else { dv(0.0, 0.0, 0.0) },
+                            if dyn_b { dv_inv_inertia_mul_locked(qb, inv_ib, ax_a, lock_ab) } else { dv(0.0, 0.0, 0.0) },
+                        ))
+                        if k_tw > 1e-18 && std.f64.is_finite(k_tw) {
+                            p.inv_k_ax = (1.0 / k_tw).to_f32()
+                            if !relax_only && jnt.servo_enabled && jnt.max_motor_torque > 0.0f32 {
+                                let pi = 3.141592653589793
+                                let err_s = jnt.servo_target.to_f64() - tw_ang
+                                if err_s > pi { err_s = err_s - 2.0 * pi } else if err_s < -pi { err_s = err_s + 2.0 * pi }
+                                let kp = jnt.servo_stiffness.to_f64()
+                                let kd = jnt.servo_damping.to_f64()
+                                let denom_pd = dt64 * (kd + dt64 * kp)
+                                if denom_pd > 1e-12 && std.f64.is_finite(denom_pd) {
+                                    let gamma_pd = 1.0 / denom_pd
+                                    let beta_pd = (dt64 * kp) / (kd + dt64 * kp)
+                                    p.motor_mode = 2u8
+                                    p.motor_rhs = (beta_pd * inv_dt64 * err_s).to_f32()
+                                    p.motor_gamma = gamma_pd.to_f32()
+                                    p.motor_inv_k = (1.0 / (k_tw + gamma_pd)).to_f32()
+                                    p.motor_max_j = (jnt.max_motor_torque.to_f64() * dt64).to_f32()
+                                }
+                            }
+                            if jnt.enable_limits && tw_lo <= tw_hi {
+                                if tw_hi - tw_lo <= 1e-6 {
+                                    p.lim_mode = 1u8
+                                    p.lim_bias = (bias_rate * (tw_lo - tw_ang)).to_f32()
+                                } else if tw_ang < tw_lo {
+                                    p.lim_mode = 2u8
+                                    p.lim_bias = (bias_rate * (tw_lo - tw_ang)).to_f32()
+                                } else if tw_ang > tw_hi {
+                                    p.lim_mode = 3u8
+                                    p.lim_bias = (bias_rate * (tw_hi - tw_ang)).to_f32()
+                                } else {
+                                    p.j_twist = 0.0f32
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                out_prep.push(p)
+            }
+            .Slider | .Generic6Dof => {
+                p.kind = 7u8
+                has_fallback = true
+                out_prep.push(p)
+            }
+        }
+    }
+    has_fallback
+}
+
+priv fn physics3d_solve_prep_joints_soa(
+    mut prep: [PrepJoint3D],
+    mut b_vx: [f32], mut b_vy: [f32], mut b_vz: [f32],
+    mut b_wx: [f32], mut b_wy: [f32], mut b_wz: [f32],
+) {
+    let b_len = std.num.min(b_vx.len(), std.num.min(b_vy.len(), std.num.min(b_vz.len(), std.num.min(b_wx.len(), std.num.min(b_wy.len(), b_wz.len())))))
+    if b_len == 0u64 { return }
+    let n = prep.len()
+    let i = 0u64
+    while i < n {
+        let p = prep[i]
+        let kind = p.kind
+        if kind == 0u8 || kind == 7u8 {
+            i = i + 1u64
+            continue
+        }
+        let au = p.ia.to_u64()
+        let bu = p.ib.to_u64()
+        let has_a = p.ia != 0xFFFFFFFFu32 && au < b_len
+        let has_b = p.ib != 0xFFFFFFFFu32 && bu < b_len
+        let vax = if has_a { b_vx[au] } else { 0.0f32 }
+        let vay = if has_a { b_vy[au] } else { 0.0f32 }
+        let vaz = if has_a { b_vz[au] } else { 0.0f32 }
+        let wax = if has_a { b_wx[au] } else { 0.0f32 }
+        let way = if has_a { b_wy[au] } else { 0.0f32 }
+        let waz = if has_a { b_wz[au] } else { 0.0f32 }
+        let vbx = if has_b { b_vx[bu] } else { 0.0f32 }
+        let vby = if has_b { b_vy[bu] } else { 0.0f32 }
+        let vbz = if has_b { b_vz[bu] } else { 0.0f32 }
+        let wbx = if has_b { b_wx[bu] } else { 0.0f32 }
+        let wby = if has_b { b_wy[bu] } else { 0.0f32 }
+        let wbz = if has_b { b_wz[bu] } else { 0.0f32 }
+        let ima = p.inv_ma
+        let imb = p.inv_mb
+        let rax = p.ra_x; let ray = p.ra_y; let raz = p.ra_z
+        let rbx = p.rb_x; let rby = p.rb_y; let rbz = p.rb_z
+        let lla = p.lock_la
+        let llb = p.lock_lb
+        let iia = p.iia
+        let iib = p.iib
+        let ms = p.ms
+        let cfm = p.cfm_frac
+        let ax = p.ax_x; let ay = p.ax_y; let az = p.ax_z
+
+        if kind == 1u8 {
+            let rvx = vbx + (wby * rbz - wbz * rby) - (vax + (way * raz - waz * ray))
+            let rvy = vby + (wbz * rbx - wbx * rbz) - (vay + (waz * rax - wax * raz))
+            let rvz = vbz + (wbx * rby - wby * rbx) - (vaz + (wax * ray - way * rax))
+            let vn = rvx * ax + rvy * ay + rvz * az
+            let dj = -(vn + p.motor_rhs + p.motor_gamma * p.j_lin) * p.motor_inv_k
+            if std.f32.is_finite(dj) && dj != 0.0f32 {
+                p.j_lin = p.j_lin + dj
+                let ix = ax * dj; let iy = ay * dj; let iz = az * dj
+                p.lin_x = p.lin_x + ix; p.lin_y = p.lin_y + iy; p.lin_z = p.lin_z + iz
+                if has_a && ima > 0.0f32 {
+                    if (lla & 1u8) == 0u8 { vax = vax - ix * ima }
+                    if (lla & 2u8) == 0u8 { vay = vay - iy * ima }
+                    if (lla & 4u8) == 0u8 { vaz = vaz - iz * ima }
+                    let tx = ray * iz - raz * iy; let ty = raz * ix - rax * iz; let tz = rax * iy - ray * ix
+                    wax = wax - (iia.xx * tx + iia.xy * ty + iia.xz * tz)
+                    way = way - (iia.xy * tx + iia.yy * ty + iia.yz * tz)
+                    waz = waz - (iia.xz * tx + iia.yz * ty + iia.zz * tz)
+                }
+                if has_b && imb > 0.0f32 {
+                    if (llb & 1u8) == 0u8 { vbx = vbx + ix * imb }
+                    if (llb & 2u8) == 0u8 { vby = vby + iy * imb }
+                    if (llb & 4u8) == 0u8 { vbz = vbz + iz * imb }
+                    let tx = rby * iz - rbz * iy; let ty = rbz * ix - rbx * iz; let tz = rbx * iy - rby * ix
+                    wbx = wbx + (iib.xx * tx + iib.xy * ty + iib.xz * tz)
+                    wby = wby + (iib.xy * tx + iib.yy * ty + iib.yz * tz)
+                    wbz = wbz + (iib.xz * tx + iib.yz * ty + iib.zz * tz)
+                }
+            }
+        } else if kind == 2u8 {
+            if p.lim_mode != 0u8 {
+                let rvx = vbx + (wby * rbz - wbz * rby) - (vax + (way * raz - waz * ray))
+                let rvy = vby + (wbz * rbx - wbx * rbz) - (vay + (waz * rax - wax * raz))
+                let rvz = vbz + (wbx * rby - wby * rbx) - (vaz + (wax * ray - way * rax))
+                let vn = rvx * ax + rvy * ay + rvz * az
+                let raw_dj = ms * (p.lim_bias - vn) * p.inv_k_ax - cfm * p.j_lin
+                let cand = p.j_lin + raw_dj
+                let new_j = if p.lim_mode == 1u8 { cand } else if p.lim_mode == 2u8 { std.f32.max(0.0f32, cand) } else { std.f32.min(0.0f32, cand) }
+                let dj = new_j - p.j_lin
+                if std.f32.is_finite(dj) && dj != 0.0f32 {
+                    p.j_lin = new_j
+                    let ix = ax * dj; let iy = ay * dj; let iz = az * dj
+                    p.lin_x = p.lin_x + ix; p.lin_y = p.lin_y + iy; p.lin_z = p.lin_z + iz
+                    if has_a && ima > 0.0f32 {
+                        if (lla & 1u8) == 0u8 { vax = vax - ix * ima }
+                        if (lla & 2u8) == 0u8 { vay = vay - iy * ima }
+                        if (lla & 4u8) == 0u8 { vaz = vaz - iz * ima }
+                        let tx = ray * iz - raz * iy; let ty = raz * ix - rax * iz; let tz = rax * iy - ray * ix
+                        wax = wax - (iia.xx * tx + iia.xy * ty + iia.xz * tz)
+                        way = way - (iia.xy * tx + iia.yy * ty + iia.yz * tz)
+                        waz = waz - (iia.xz * tx + iia.yz * ty + iia.zz * tz)
+                    }
+                    if has_b && imb > 0.0f32 {
+                        if (llb & 1u8) == 0u8 { vbx = vbx + ix * imb }
+                        if (llb & 2u8) == 0u8 { vby = vby + iy * imb }
+                        if (llb & 4u8) == 0u8 { vbz = vbz + iz * imb }
+                        let tx = rby * iz - rbz * iy; let ty = rbz * ix - rbx * iz; let tz = rbx * iy - rby * ix
+                        wbx = wbx + (iib.xx * tx + iib.xy * ty + iib.xz * tz)
+                        wby = wby + (iib.xy * tx + iib.yy * ty + iib.yz * tz)
+                        wbz = wbz + (iib.xz * tx + iib.yz * ty + iib.zz * tz)
+                    }
+                }
+            }
+        } else {
+            let rhs_x = p.pt_rhs_x - (vbx + (wby * rbz - wbz * rby) - (vax + (way * raz - waz * ray)))
+            let rhs_y = p.pt_rhs_y - (vby + (wbz * rbx - wbx * rbz) - (vay + (waz * rax - wax * raz)))
+            let rhs_z = p.pt_rhs_z - (vbz + (wbx * rby - wby * rbx) - (vaz + (wax * ray - way * rax)))
+            let ux = p.kp_xx * rhs_x + p.kp_xy * rhs_y + p.kp_xz * rhs_z
+            let uy = p.kp_xy * rhs_x + p.kp_yy * rhs_y + p.kp_yz * rhs_z
+            let uz = p.kp_xz * rhs_x + p.kp_yz * rhs_y + p.kp_zz * rhs_z
+            let ix = ux * ms - p.lin_x * cfm
+            let iy = uy * ms - p.lin_y * cfm
+            let iz = uz * ms - p.lin_z * cfm
+            if std.f32.is_finite(ix) && std.f32.is_finite(iy) && std.f32.is_finite(iz) {
+                p.lin_x = p.lin_x + ix; p.lin_y = p.lin_y + iy; p.lin_z = p.lin_z + iz
+                if has_a && ima > 0.0f32 {
+                    if (lla & 1u8) == 0u8 { vax = vax - ix * ima }
+                    if (lla & 2u8) == 0u8 { vay = vay - iy * ima }
+                    if (lla & 4u8) == 0u8 { vaz = vaz - iz * ima }
+                    let tx = ray * iz - raz * iy; let ty = raz * ix - rax * iz; let tz = rax * iy - ray * ix
+                    wax = wax - (iia.xx * tx + iia.xy * ty + iia.xz * tz)
+                    way = way - (iia.xy * tx + iia.yy * ty + iia.yz * tz)
+                    waz = waz - (iia.xz * tx + iia.yz * ty + iia.zz * tz)
+                }
+                if has_b && imb > 0.0f32 {
+                    if (llb & 1u8) == 0u8 { vbx = vbx + ix * imb }
+                    if (llb & 2u8) == 0u8 { vby = vby + iy * imb }
+                    if (llb & 4u8) == 0u8 { vbz = vbz + iz * imb }
+                    let tx = rby * iz - rbz * iy; let ty = rbz * ix - rbx * iz; let tz = rbx * iy - rby * ix
+                    wbx = wbx + (iib.xx * tx + iib.xy * ty + iib.xz * tz)
+                    wby = wby + (iib.xy * tx + iib.yy * ty + iib.yz * tz)
+                    wbz = wbz + (iib.xz * tx + iib.yz * ty + iib.zz * tz)
+                }
+            }
+            if kind == 5u8 {
+                let arx = p.ang_rhs_x - (wbx - wax)
+                let ary = p.ang_rhs_y - (wby - way)
+                let arz = p.ang_rhs_z - (wbz - waz)
+                let jx = (p.ka_xx * arx + p.ka_xy * ary + p.ka_xz * arz) * ms - p.ang_x * cfm
+                let jy = (p.ka_xy * arx + p.ka_yy * ary + p.ka_yz * arz) * ms - p.ang_y * cfm
+                let jz = (p.ka_xz * arx + p.ka_yz * ary + p.ka_zz * arz) * ms - p.ang_z * cfm
+                if std.f32.is_finite(jx) && std.f32.is_finite(jy) && std.f32.is_finite(jz) {
+                    p.ang_x = p.ang_x + jx; p.ang_y = p.ang_y + jy; p.ang_z = p.ang_z + jz
+                    if has_a && ima > 0.0f32 {
+                        wax = wax - (iia.xx * jx + iia.xy * jy + iia.xz * jz)
+                        way = way - (iia.xy * jx + iia.yy * jy + iia.yz * jz)
+                        waz = waz - (iia.xz * jx + iia.yz * jy + iia.zz * jz)
+                    }
+                    if has_b && imb > 0.0f32 {
+                        wbx = wbx + (iib.xx * jx + iib.xy * jy + iib.xz * jz)
+                        wby = wby + (iib.xy * jx + iib.yy * jy + iib.yz * jz)
+                        wbz = wbz + (iib.xz * jx + iib.yz * jy + iib.zz * jz)
+                    }
+                }
+            } else if kind == 4u8 {
+                if (p.flags & 1u8) != 0u8 {
+                    let rwx = wbx - wax; let rwy = wby - way; let rwz = wbz - waz
+                    let hr1 = p.hb_rhs1 - (rwx * p.b1_x + rwy * p.b1_y + rwz * p.b1_z)
+                    let hr2 = p.hb_rhs2 - (rwx * p.b2_x + rwy * p.b2_y + rwz * p.b2_z)
+                    let j1 = p.hi_00 * hr1 + p.hi_01 * hr2
+                    let j2 = p.hi_01 * hr1 + p.hi_11 * hr2
+                    let jx = p.b1_x * j1 + p.b2_x * j2
+                    let jy = p.b1_y * j1 + p.b2_y * j2
+                    let jz = p.b1_z * j1 + p.b2_z * j2
+                    if std.f32.is_finite(jx) && std.f32.is_finite(jy) && std.f32.is_finite(jz) {
+                        p.ang_x = p.ang_x + jx; p.ang_y = p.ang_y + jy; p.ang_z = p.ang_z + jz
+                        if has_a && ima > 0.0f32 {
+                            wax = wax - (iia.xx * jx + iia.xy * jy + iia.xz * jz)
+                            way = way - (iia.xy * jx + iia.yy * jy + iia.yz * jz)
+                            waz = waz - (iia.xz * jx + iia.yz * jy + iia.zz * jz)
+                        }
+                        if has_b && imb > 0.0f32 {
+                            wbx = wbx + (iib.xx * jx + iib.xy * jy + iib.xz * jz)
+                            wby = wby + (iib.xy * jx + iib.yy * jy + iib.yz * jz)
+                            wbz = wbz + (iib.xz * jx + iib.yz * jy + iib.zz * jz)
+                        }
+                    }
+                }
+                if p.motor_mode != 0u8 {
+                    let w_rel = (wbx - wax) * ax + (wby - way) * ay + (wbz - waz) * az
+                    let max_j = p.motor_max_j
+                    let app = 0.0f32
+                    if p.motor_mode == 2u8 {
+                        let dj_s = (p.motor_rhs - w_rel - p.motor_gamma * p.j_servo) * p.motor_inv_k
+                        let njs = std.f32.clamp(p.j_servo + dj_s, -max_j, max_j)
+                        app = njs - p.j_servo
+                        p.j_servo = njs
+                    } else {
+                        let dj_m = (p.motor_rhs - w_rel) * p.motor_inv_k
+                        let njm = std.f32.clamp(p.j_motor + dj_m, -max_j, max_j)
+                        app = njm - p.j_motor
+                        p.j_motor = njm
+                    }
+                    if std.f32.is_finite(app) && app != 0.0f32 {
+                        let jx = ax * app; let jy = ay * app; let jz = az * app
+                        p.ang_x = p.ang_x + jx; p.ang_y = p.ang_y + jy; p.ang_z = p.ang_z + jz
+                        if has_a && ima > 0.0f32 {
+                            wax = wax - (iia.xx * jx + iia.xy * jy + iia.xz * jz)
+                            way = way - (iia.xy * jx + iia.yy * jy + iia.yz * jz)
+                            waz = waz - (iia.xz * jx + iia.yz * jy + iia.zz * jz)
+                        }
+                        if has_b && imb > 0.0f32 {
+                            wbx = wbx + (iib.xx * jx + iib.xy * jy + iib.xz * jz)
+                            wby = wby + (iib.xy * jx + iib.yy * jy + iib.yz * jz)
+                            wbz = wbz + (iib.xz * jx + iib.yz * jy + iib.zz * jz)
+                        }
+                    }
+                }
+                if p.lim_mode != 0u8 {
+                    let w_rel = (wbx - wax) * ax + (wby - way) * ay + (wbz - waz) * az
+                    let dj_l = ms * (p.lim_bias - w_rel) * p.inv_k_ax - cfm * p.j_lim
+                    let cand = p.j_lim + dj_l
+                    let njl = if p.lim_mode == 1u8 { cand } else if p.lim_mode == 2u8 { std.f32.max(0.0f32, cand) } else { std.f32.min(0.0f32, cand) }
+                    let app = njl - p.j_lim
+                    if std.f32.is_finite(app) && app != 0.0f32 {
+                        p.j_lim = njl
+                        let jx = ax * app; let jy = ay * app; let jz = az * app
+                        p.ang_x = p.ang_x + jx; p.ang_y = p.ang_y + jy; p.ang_z = p.ang_z + jz
+                        if has_a && ima > 0.0f32 {
+                            wax = wax - (iia.xx * jx + iia.xy * jy + iia.xz * jz)
+                            way = way - (iia.xy * jx + iia.yy * jy + iia.yz * jz)
+                            waz = waz - (iia.xz * jx + iia.yz * jy + iia.zz * jz)
+                        }
+                        if has_b && imb > 0.0f32 {
+                            wbx = wbx + (iib.xx * jx + iib.xy * jy + iib.xz * jz)
+                            wby = wby + (iib.xy * jx + iib.yy * jy + iib.yz * jz)
+                            wbz = wbz + (iib.xz * jx + iib.yz * jy + iib.zz * jz)
+                        }
+                    }
+                }
+            } else if kind == 6u8 {
+                if (p.flags & 2u8) != 0u8 {
+                    let sx = p.sw_ax_x; let sy = p.sw_ax_y; let sz = p.sw_ax_z
+                    let w_sw = (wbx - wax) * sx + (wby - way) * sy + (wbz - waz) * sz
+                    let dj_sw = ms * (p.sw_rhs - w_sw) * p.sw_inv_k - cfm * p.j_swing
+                    let njsw = std.f32.min(0.0f32, p.j_swing + dj_sw)
+                    let app = njsw - p.j_swing
+                    if std.f32.is_finite(app) && app != 0.0f32 {
+                        p.j_swing = njsw
+                        let jx = sx * app; let jy = sy * app; let jz = sz * app
+                        p.ang_x = p.ang_x + jx; p.ang_y = p.ang_y + jy; p.ang_z = p.ang_z + jz
+                        if has_a && ima > 0.0f32 {
+                            wax = wax - (iia.xx * jx + iia.xy * jy + iia.xz * jz)
+                            way = way - (iia.xy * jx + iia.yy * jy + iia.yz * jz)
+                            waz = waz - (iia.xz * jx + iia.yz * jy + iia.zz * jz)
+                        }
+                        if has_b && imb > 0.0f32 {
+                            wbx = wbx + (iib.xx * jx + iib.xy * jy + iib.xz * jz)
+                            wby = wby + (iib.xy * jx + iib.yy * jy + iib.yz * jz)
+                            wbz = wbz + (iib.xz * jx + iib.yz * jy + iib.zz * jz)
+                        }
+                    }
+                }
+                if p.motor_mode == 2u8 {
+                    let w_tw = (wbx - wax) * ax + (wby - way) * ay + (wbz - waz) * az
+                    let max_j = p.motor_max_j
+                    let dj_s = (p.motor_rhs - w_tw - p.motor_gamma * p.j_servo) * p.motor_inv_k
+                    let njs = std.f32.clamp(p.j_servo + dj_s, -max_j, max_j)
+                    let app = njs - p.j_servo
+                    if std.f32.is_finite(app) && app != 0.0f32 {
+                        p.j_servo = njs
+                        let jx = ax * app; let jy = ay * app; let jz = az * app
+                        p.ang_x = p.ang_x + jx; p.ang_y = p.ang_y + jy; p.ang_z = p.ang_z + jz
+                        if has_a && ima > 0.0f32 {
+                            wax = wax - (iia.xx * jx + iia.xy * jy + iia.xz * jz)
+                            way = way - (iia.xy * jx + iia.yy * jy + iia.yz * jz)
+                            waz = waz - (iia.xz * jx + iia.yz * jy + iia.zz * jz)
+                        }
+                        if has_b && imb > 0.0f32 {
+                            wbx = wbx + (iib.xx * jx + iib.xy * jy + iib.xz * jz)
+                            wby = wby + (iib.xy * jx + iib.yy * jy + iib.yz * jz)
+                            wbz = wbz + (iib.xz * jx + iib.yz * jy + iib.zz * jz)
+                        }
+                    }
+                }
+                if p.lim_mode != 0u8 {
+                    let w_tw = (wbx - wax) * ax + (wby - way) * ay + (wbz - waz) * az
+                    let dj_t = ms * (p.lim_bias - w_tw) * p.inv_k_ax - cfm * p.j_twist
+                    let cand = p.j_twist + dj_t
+                    let njt = if p.lim_mode == 1u8 { cand } else if p.lim_mode == 2u8 { std.f32.max(0.0f32, cand) } else { std.f32.min(0.0f32, cand) }
+                    let app = njt - p.j_twist
+                    if std.f32.is_finite(app) && app != 0.0f32 {
+                        p.j_twist = njt
+                        let jx = ax * app; let jy = ay * app; let jz = az * app
+                        p.ang_x = p.ang_x + jx; p.ang_y = p.ang_y + jy; p.ang_z = p.ang_z + jz
+                        if has_a && ima > 0.0f32 {
+                            wax = wax - (iia.xx * jx + iia.xy * jy + iia.xz * jz)
+                            way = way - (iia.xy * jx + iia.yy * jy + iia.yz * jz)
+                            waz = waz - (iia.xz * jx + iia.yz * jy + iia.zz * jz)
+                        }
+                        if has_b && imb > 0.0f32 {
+                            wbx = wbx + (iib.xx * jx + iib.xy * jy + iib.xz * jz)
+                            wby = wby + (iib.xy * jx + iib.yy * jy + iib.yz * jz)
+                            wbz = wbz + (iib.xz * jx + iib.yz * jy + iib.zz * jz)
+                        }
+                    }
+                }
+            }
+        }
+
+        prep[i] = p
+        if has_a && ima > 0.0f32 {
+            b_vx[au] = vax; b_vy[au] = vay; b_vz[au] = vaz
+            b_wx[au] = wax; b_wy[au] = way; b_wz[au] = waz
+        }
+        if has_b && imb > 0.0f32 {
+            b_vx[bu] = vbx; b_vy[bu] = vby; b_vz[bu] = vbz
+            b_wx[bu] = wbx; b_wy[bu] = wby; b_wz[bu] = wbz
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn solve_prep_joints_soa_with_fallback(
+    mut prep: [PrepJoint3D],
+    joints: [Joint3D],
+    mut joint_states: [JointSolverState3D],
+    mut joint_ext: [JointExtState3D],
+    mut bodies: [Body3D],
+    mut b_vx: [f32], mut b_vy: [f32], mut b_vz: [f32],
+    mut b_wx: [f32], mut b_wy: [f32], mut b_wz: [f32],
+    dt64: f64,
+    inv_dt64: f64,
+    relax_only: bool,
+    has_fallback: bool,
+) {
+    physics3d_solve_prep_joints_soa(mut prep, mut b_vx, mut b_vy, mut b_vz, mut b_wx, mut b_wy, mut b_wz)
+    if !has_fallback { return }
+    let b_len = std.num.min(bodies.len(), b_vx.len())
+    for pi in 0..prep.len() {
+        if prep[pi].kind != 7u8 { continue }
+        let ji = prep[pi].joint_idx.to_u64()
+        if ji >= joints.len() || ji >= joint_states.len() || ji >= joint_ext.len() { continue }
+        let jnt: view Joint3D = joints[ji]
+        let ia = if jnt.body_a.is_none() { b_len } else { jnt.body_a.id.to_u64() }
+        let ib = jnt.body_b.id.to_u64()
+        if ia < b_len && bodies[ia].inv_mass > 0.0f32 {
+            bodies[ia].vel = math.Vec3.new(b_vx[ia], b_vy[ia], b_vz[ia])
+            bodies[ia].ang_vel = math.Vec3.new(b_wx[ia], b_wy[ia], b_wz[ia])
+        }
+        if ib < b_len && bodies[ib].inv_mass > 0.0f32 {
+            bodies[ib].vel = math.Vec3.new(b_vx[ib], b_vy[ib], b_vz[ib])
+            bodies[ib].ang_vel = math.Vec3.new(b_wx[ib], b_wy[ib], b_wz[ib])
+        }
+        let st = joint_states[ji]
+        let (_did, nst) = solve_single_joint_vel_ex(jnt, mut st, mut joint_ext[ji], mut bodies, dt64, inv_dt64, relax_only)
+        joint_states[ji] = nst
+        if ia < b_len && bodies[ia].inv_mass > 0.0f32 {
+            let vl = apply_axis_lock_v3(bodies[ia].vel, bodies[ia].lock_lin_axes)
+            let wl = apply_axis_lock_v3(bodies[ia].ang_vel, bodies[ia].lock_ang_axes)
+            b_vx[ia] = vl.x; b_vy[ia] = vl.y; b_vz[ia] = vl.z
+            b_wx[ia] = wl.x; b_wy[ia] = wl.y; b_wz[ia] = wl.z
+        }
+        if ib < b_len && bodies[ib].inv_mass > 0.0f32 {
+            let vl = apply_axis_lock_v3(bodies[ib].vel, bodies[ib].lock_lin_axes)
+            let wl = apply_axis_lock_v3(bodies[ib].ang_vel, bodies[ib].lock_ang_axes)
+            b_vx[ib] = vl.x; b_vy[ib] = vl.y; b_vz[ib] = vl.z
+            b_wx[ib] = wl.x; b_wy[ib] = wl.y; b_wz[ib] = wl.z
+        }
+    }
+}
+
+priv fn finish_joints_soa_3d(
+    mut joint_states: [JointSolverState3D],
+    mut joint_ext: [JointExtState3D],
+    prep: [PrepJoint3D],
+    inv_dt64: f64,
+    relax_only: bool,
+) {
+    let lim = std.num.min(joint_states.len(), joint_ext.len())
+    for pi in 0..prep.len() {
+        let p = prep[pi]
+        if p.kind == 0u8 || p.kind == 7u8 { continue }
+        let ji = p.joint_idx.to_u64()
+        if ji >= lim { continue }
+        if p.kind == 1u8 || p.kind == 2u8 {
+            joint_states[ji].j_lin = p.j_lin.to_f64()
+        } else if p.kind == 4u8 {
+            joint_states[ji].j_lim = p.j_lim.to_f64()
+            if !relax_only {
+                joint_states[ji].j_motor = p.j_motor.to_f64()
+                joint_ext[ji].j_servo = p.j_servo.to_f64()
+            }
+        } else if p.kind == 6u8 {
+            joint_ext[ji].j_swing = p.j_swing.to_f64()
+            joint_ext[ji].j_twist = p.j_twist.to_f64()
+            if !relax_only {
+                joint_ext[ji].j_servo = p.j_servo.to_f64()
+            }
+        }
+        if !relax_only {
+            let lx = p.lin_x.to_f64(); let ly = p.lin_y.to_f64(); let lz = p.lin_z.to_f64()
+            let ax = p.ang_x.to_f64(); let ay = p.ang_y.to_f64(); let az = p.ang_z.to_f64()
+            joint_ext[ji].lin_x = lx; joint_ext[ji].lin_y = ly; joint_ext[ji].lin_z = lz
+            joint_ext[ji].ang_x = ax; joint_ext[ji].ang_y = ay; joint_ext[ji].ang_z = az
+            let lin_mag = std.f64.sqrt(lx * lx + ly * ly + lz * lz)
+            let ang_mag = std.f64.sqrt(ax * ax + ay * ay + az * az)
+            if std.f64.is_finite(lin_mag) { joint_ext[ji].last_force = (lin_mag * inv_dt64).to_f32() }
+            if std.f64.is_finite(ang_mag) { joint_ext[ji].last_torque = (ang_mag * inv_dt64).to_f32() }
+        }
+    }
+}
+
 priv fn physics3d_solve_colored_tgs_aosoa(
     mut w: PhysicsWorld3D,
     contact_count: u64,
@@ -8760,6 +9844,16 @@ priv fn physics3d_solve_colored_tgs_aosoa(
     let soft_bias = soft.bias_rate
     let soft_ms = soft.mass_scale
     let soft_is = soft.impulse_scale
+    let has_j_fallback = if n_j > 0u64 {
+        prepare_joints_soa_3d(
+            w.joints, w.joint_states, w.joint_ext_states, w.bodies,
+            mut w.body_counts, mut w.body_inv_i,
+            mut w.b_vx, mut w.b_vy, mut w.b_vz, mut w.b_wx, mut w.b_wy, mut w.b_wz,
+            mut w.prep_joints, dt64, inv_dt64, true, false, false,
+        )
+    } else {
+        false
+    }
     for it in 0..iters {
         let use_fwd = ((iters - 1u32 - it) & 1u32) == 0u32
         for si in 0..24u64 {
@@ -8858,26 +9952,11 @@ priv fn physics3d_solve_colored_tgs_aosoa(
             }
         }
         if n_j > 0u64 {
-            for i in 0..b_len {
-                if w.body_counts[i] > 0u32 && w.bodies[i].inv_mass > 0.0f32 {
-                    w.bodies[i].vel = math.Vec3.new(w.b_vx[i], w.b_vy[i], w.b_vz[i])
-                    w.bodies[i].ang_vel = math.Vec3.new(w.b_wx[i], w.b_wy[i], w.b_wz[i])
-                }
-            }
-            for ji in 0..n_j {
-                let jnt: view Joint3D = w.joints[ji]
-                let st = w.joint_states[ji]
-                let (_did, nst) = solve_single_joint_vel_ex(jnt, mut st, mut w.joint_ext_states[ji], mut w.bodies, dt64, inv_dt64, false)
-                w.joint_states[ji] = nst
-            }
-            for i in 0..b_len {
-                if w.body_counts[i] > 0u32 && w.bodies[i].inv_mass > 0.0f32 {
-                    let vl = apply_axis_lock_v3(w.bodies[i].vel, w.bodies[i].lock_lin_axes)
-                    let wl = apply_axis_lock_v3(w.bodies[i].ang_vel, w.bodies[i].lock_ang_axes)
-                    w.b_vx[i] = vl.x; w.b_vy[i] = vl.y; w.b_vz[i] = vl.z
-                    w.b_wx[i] = wl.x; w.b_wy[i] = wl.y; w.b_wz[i] = wl.z
-                }
-            }
+            solve_prep_joints_soa_with_fallback(
+                mut w.prep_joints, w.joints, mut w.joint_states, mut w.joint_ext_states, mut w.bodies,
+                mut w.b_vx, mut w.b_vy, mut w.b_vz, mut w.b_wx, mut w.b_wy, mut w.b_wz,
+                dt64, inv_dt64, false, has_j_fallback,
+            )
         } else if any_lin_lock {
             for i in 0..b_len {
                 if w.body_counts[i] > 0u32 && w.bodies[i].lock_lin_axes != 0u8 {
@@ -8886,6 +9965,9 @@ priv fn physics3d_solve_colored_tgs_aosoa(
                 }
             }
         }
+    }
+    if n_j > 0u64 {
+        finish_joints_soa_3d(mut w.joint_states, mut w.joint_ext_states, w.prep_joints, inv_dt64, false)
     }
 
     if n > 0u64 {
@@ -9018,6 +10100,16 @@ priv fn physics3d_relax_colored_tgs(mut w: PhysicsWorld3D, dt: f32) {
     } else { false }
     // Zero-bias relaxation (Box2D v3): bleed off TGS Softness Baumgarte velocity while keeping friction and non-penetration.
     let cseq_fwd: [u64; 24] = [0u64,1u64,2u64,3u64,4u64,5u64,6u64,7u64,8u64,9u64,10u64,11u64,12u64,13u64,14u64,15u64,16u64,17u64,18u64,19u64,20u64,21u64,23u64,22u64]
+    let has_j_fallback = if n_j > 0u64 {
+        prepare_joints_soa_3d(
+            w.joints, w.joint_states, w.joint_ext_states, w.bodies,
+            mut w.body_counts, mut w.body_inv_i,
+            mut w.b_vx, mut w.b_vy, mut w.b_vz, mut w.b_wx, mut w.b_wy, mut w.b_wz,
+            mut w.prep_joints, dt64, inv_dt64, true, true, true,
+        )
+    } else {
+        false
+    }
     for _rit in 0..3u32 {
         for si in 0..24u64 {
             let mcol = cseq_fwd[si]
@@ -9068,26 +10160,16 @@ priv fn physics3d_relax_colored_tgs(mut w: PhysicsWorld3D, dt: f32) {
             }
             }
         }
-        for i in 0..b_lim {
-            if w.body_counts[i] > 0u32 && w.bodies[i].inv_mass > 0.0f32 {
-                w.bodies[i].vel = math.Vec3.new(w.b_vx[i], w.b_vy[i], w.b_vz[i])
-                w.bodies[i].ang_vel = math.Vec3.new(w.b_wx[i], w.b_wy[i], w.b_wz[i])
-            }
+        if n_j > 0u64 {
+            solve_prep_joints_soa_with_fallback(
+                mut w.prep_joints, w.joints, mut w.joint_states, mut w.joint_ext_states, mut w.bodies,
+                mut w.b_vx, mut w.b_vy, mut w.b_vz, mut w.b_wx, mut w.b_wy, mut w.b_wz,
+                dt64, inv_dt64, true, has_j_fallback,
+            )
         }
-        for ji in 0..n_j {
-            let jnt: view Joint3D = w.joints[ji]
-            let st = w.joint_states[ji]
-            let (_did, nst) = solve_single_joint_vel_ex(jnt, mut st, mut w.joint_ext_states[ji], mut w.bodies, dt64, inv_dt64, true)
-            w.joint_states[ji] = nst
-        }
-        for i in 0..b_lim {
-            if w.body_counts[i] > 0u32 && w.bodies[i].inv_mass > 0.0f32 {
-                let vl = apply_axis_lock_v3(w.bodies[i].vel, w.bodies[i].lock_lin_axes)
-                let wl = apply_axis_lock_v3(w.bodies[i].ang_vel, w.bodies[i].lock_ang_axes)
-                w.b_vx[i] = vl.x; w.b_vy[i] = vl.y; w.b_vz[i] = vl.z
-                w.b_wx[i] = wl.x; w.b_wy[i] = wl.y; w.b_wz[i] = wl.z
-            }
-        }
+    }
+    if n_j > 0u64 {
+        finish_joints_soa_3d(mut w.joint_states, mut w.joint_ext_states, w.prep_joints, inv_dt64, true)
     }
     for i in 0..b_lim {
         if w.body_counts[i] > 0u32 && w.bodies[i].inv_mass > 0.0f32 {
@@ -9226,7 +10308,7 @@ priv fn step_impl(
         }
         apply_bullet_ccd_bodies(mut w)
     } else if w.live_joints > 0u32 && has_active_dynamic_joint(w) {
-        physics3d_solve_coupled(mut w.bodies, w.joints, mut w.joint_states, mut w.joint_ext_states, w.contacts_buf, out_n, dt, iterations, 0.15f32, 0.65f32, mut w.solver_states, mut w.body_counts, false, [])
+        physics3d_solve_coupled(mut w.bodies, w.joints, mut w.joint_states, mut w.joint_ext_states, w.contacts_buf, out_n, dt, iterations, 0.15f32, 0.65f32, mut w.solver_states, mut w.body_counts, false, [], mut w.body_inv_i, mut w.b_vx, mut w.b_vy, mut w.b_vz, mut w.b_wx, mut w.b_wy, mut w.b_wz, mut w.prep_joints)
         check_and_break_joints(mut w)
     } else {
         physics3d_solve_contacts(mut w.bodies, w.contacts_buf, out_n, iterations, 0.15f32, 0.65f32, mut w.solver_states, mut w.body_counts)
@@ -9566,7 +10648,7 @@ pub fn PhysicsWorld3D.step_on_terrain(
         apply_bullet_ccd_bodies(mut w)
         apply_terrain_bullet_ccd(mut w, terrain, 0.18f32)
     } else if w.live_joints > 0u32 && has_active_dynamic_joint(w) {
-        physics3d_solve_coupled(mut w.bodies, w.joints, mut w.joint_states, mut w.joint_ext_states, w.contacts_buf, out_n, dt, iterations, 0.18f32, 0.68f32, mut w.solver_states, mut w.body_counts, false, [])
+        physics3d_solve_coupled(mut w.bodies, w.joints, mut w.joint_states, mut w.joint_ext_states, w.contacts_buf, out_n, dt, iterations, 0.18f32, 0.68f32, mut w.solver_states, mut w.body_counts, false, [], mut w.body_inv_i, mut w.b_vx, mut w.b_vy, mut w.b_vz, mut w.b_wx, mut w.b_wy, mut w.b_wz, mut w.prep_joints)
         check_and_break_joints(mut w)
     } else {
         physics3d_solve_contacts(mut w.bodies, w.contacts_buf, out_n, iterations, 0.18f32, 0.68f32, mut w.solver_states, mut w.body_counts)
