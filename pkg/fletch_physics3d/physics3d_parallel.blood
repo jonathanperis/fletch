@@ -21,12 +21,16 @@ pub struct IslandJob3D {
     cache_key: Vec<u64>
     cache_gen_a: Vec<u32>
     cache_gen_b: Vec<u32>
+    in_local_bx: Vec<f32>
+    in_local_by: Vec<f32>
+    in_local_bz: Vec<f32>
     joints: Vec<Joint3D>
     joint_orig: Vec<u32>
     joint_states: Vec<JointSolverState3D>
     joint_ext: Vec<JointExtState3D>
     color_scratch: SolverColorScratch3D
     prep_tgs: PrepTgsScratch3D
+    prep_joints: Vec<PrepJoint3D>
     body_counts: Vec<u32>
     body_inv_i: Vec<InvInertia3D>
     b_vx: Vec<f32>
@@ -57,9 +61,11 @@ priv fn IslandJob3D.new(dt: f32, iterations: u32, t_rest: f32, t_fric: f32) -> I
         contacts: [], contact_orig: [],
         warm_hit: [], warm_jn: [], warm_jtx: [], warm_jty: [], warm_jtz: [],
         cache_key: [], cache_gen_a: [], cache_gen_b: [],
+        in_local_bx: [], in_local_by: [], in_local_bz: [],
         joints: [], joint_orig: [], joint_states: [], joint_ext: [],
         color_scratch: SolverColorScratch3D.new(8u64, 8u64),
         prep_tgs: PrepTgsScratch3D.new(8u64),
+        prep_joints: [],
         body_counts: [], body_inv_i: [],
         b_vx: [], b_vy: [], b_vz: [], b_wx: [], b_wy: [], b_wz: [],
         out_jn: [], out_jt1: [], out_jt2: [], out_rest: [],
@@ -346,7 +352,11 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
             let fa = if is_terrain { t_fric } else { job.bodies[ia].friction }
             let mu = std.f32.sqrt(std.f32.max(fa * job.bodies[ib].friction, 0.0f32))
             let sep = if c.penetration >= 0.0f32 { -std.f32.max(c.penetration - 0.002f32, 0.0f32) } else { -c.penetration }
-            let local_b = job.bodies[ib].rot.conjugate().mul_vec3(rb)
+            let local_b = if ci < job.in_local_bx.len() {
+                math.Vec3.new(job.in_local_bx[ci], job.in_local_by[ci], job.in_local_bz[ci])
+            } else {
+                job.bodies[ib].rot.conjugate().mul_vec3(rb)
+            }
 
             let w_jn = 0.0f32; let w_jt1 = 0.0f32; let w_jt2 = 0.0f32
             if c.penetration >= 0.0f32 && rest_b == 0.0f32 && job.warm_hit[ci] && job.warm_jn[ci] > 0.0f32 {
@@ -437,6 +447,16 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
 
     let cseq_fwd: [u64; 24] = [0u64,1u64,2u64,3u64,4u64,5u64,6u64,7u64,8u64,9u64,10u64,11u64,12u64,13u64,14u64,15u64,16u64,17u64,18u64,19u64,20u64,21u64,23u64,22u64]
     let cseq_rev: [u64; 24] = [22u64,23u64,21u64,20u64,19u64,18u64,17u64,16u64,15u64,14u64,13u64,12u64,11u64,10u64,9u64,8u64,7u64,6u64,5u64,4u64,3u64,2u64,1u64,0u64]
+    let has_j_fallback = if n_j > 0u64 {
+        prepare_joints_soa_3d(
+            job.joints, job.joint_states, job.joint_ext, job.bodies,
+            mut job.body_counts, mut job.body_inv_i,
+            mut job.b_vx, mut job.b_vy, mut job.b_vz, mut job.b_wx, mut job.b_wy, mut job.b_wz,
+            mut job.prep_joints, dt64, inv_dt64, false, true, false,
+        )
+    } else {
+        false
+    }
     for it in 0..iters {
         let use_fwd = ((iters - 1u32 - it) & 1u32) == 0u32
         for si in 0..24u64 {
@@ -454,26 +474,11 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
             }
         }
         if n_j > 0u64 {
-            for i in 0..b_len {
-                if job.body_counts[i] > 0u32 && job.bodies[i].inv_mass > 0.0f32 {
-                    job.bodies[i].vel = math.Vec3.new(job.b_vx[i], job.b_vy[i], job.b_vz[i])
-                    job.bodies[i].ang_vel = math.Vec3.new(job.b_wx[i], job.b_wy[i], job.b_wz[i])
-                }
-            }
-            for ji in 0..n_j {
-                let jnt: view Joint3D = job.joints[ji]
-                let st = job.joint_states[ji]
-                let (_did, nst) = solve_single_joint_vel_ex(jnt, mut st, mut job.joint_ext[ji], mut job.bodies, dt64, inv_dt64, false)
-                job.joint_states[ji] = nst
-            }
-            for i in 0..b_len {
-                if job.body_counts[i] > 0u32 && job.bodies[i].inv_mass > 0.0f32 {
-                    let vl = apply_axis_lock_v3(job.bodies[i].vel, job.bodies[i].lock_lin_axes)
-                    let wl = apply_axis_lock_v3(job.bodies[i].ang_vel, job.bodies[i].lock_ang_axes)
-                    job.b_vx[i] = vl.x; job.b_vy[i] = vl.y; job.b_vz[i] = vl.z
-                    job.b_wx[i] = wl.x; job.b_wy[i] = wl.y; job.b_wz[i] = wl.z
-                }
-            }
+            solve_prep_joints_soa_with_fallback(
+                mut job.prep_joints, job.joints, mut job.joint_states, mut job.joint_ext, mut job.bodies,
+                mut job.b_vx, mut job.b_vy, mut job.b_vz, mut job.b_wx, mut job.b_wy, mut job.b_wz,
+                dt64, inv_dt64, false, has_j_fallback,
+            )
         } else if any_lin_lock {
             for i in 0..b_len {
                 if job.body_counts[i] > 0u32 && job.bodies[i].lock_lin_axes != 0u8 {
@@ -482,6 +487,9 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
                 }
             }
         }
+    }
+    if n_j > 0u64 {
+        finish_joints_soa_3d(mut job.joint_states, mut job.joint_ext, job.prep_joints, inv_dt64, false)
     }
 
     if n > 0u64 {
@@ -598,6 +606,12 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
                 job.b_wx[i] = w0.x; job.b_wy[i] = w0.y; job.b_wz[i] = w0.z
             }
         }
+        let has_rel_fallback = prepare_joints_soa_3d(
+            job.joints, job.joint_states, job.joint_ext, job.bodies,
+            mut job.body_counts, mut job.body_inv_i,
+            mut job.b_vx, mut job.b_vy, mut job.b_vz, mut job.b_wx, mut job.b_wy, mut job.b_wz,
+            mut job.prep_joints, dt64, inv_dt64, true, true, true,
+        )
         for _rit in 0..3u32 {
             for si in 0..24u64 {
                 let mcol = cseq_fwd[si]
@@ -612,27 +626,13 @@ priv fn solve_island_job_3d(mut job: IslandJob3D) {
                     solve_island_color_range(mut job, dcol, soft_start, soft_cnt, 0.0f32, 1.0f32, 0.0f32, inv_dt, 0.0f32, true, any_lin_lock)
                 }
             }
-            for i in 0..b_len {
-                if job.body_counts[i] > 0u32 && job.bodies[i].inv_mass > 0.0f32 {
-                    job.bodies[i].vel = math.Vec3.new(job.b_vx[i], job.b_vy[i], job.b_vz[i])
-                    job.bodies[i].ang_vel = math.Vec3.new(job.b_wx[i], job.b_wy[i], job.b_wz[i])
-                }
-            }
-            for ji in 0..n_j {
-                let jnt: view Joint3D = job.joints[ji]
-                let st = job.joint_states[ji]
-                let (_did, nst) = solve_single_joint_vel_ex(jnt, mut st, mut job.joint_ext[ji], mut job.bodies, dt64, inv_dt64, true)
-                job.joint_states[ji] = nst
-            }
-            for i in 0..b_len {
-                if job.body_counts[i] > 0u32 && job.bodies[i].inv_mass > 0.0f32 {
-                    let vl = apply_axis_lock_v3(job.bodies[i].vel, job.bodies[i].lock_lin_axes)
-                    let wl = apply_axis_lock_v3(job.bodies[i].ang_vel, job.bodies[i].lock_ang_axes)
-                    job.b_vx[i] = vl.x; job.b_vy[i] = vl.y; job.b_vz[i] = vl.z
-                    job.b_wx[i] = wl.x; job.b_wy[i] = wl.y; job.b_wz[i] = wl.z
-                }
-            }
+            solve_prep_joints_soa_with_fallback(
+                mut job.prep_joints, job.joints, mut job.joint_states, mut job.joint_ext, mut job.bodies,
+                mut job.b_vx, mut job.b_vy, mut job.b_vz, mut job.b_wx, mut job.b_wy, mut job.b_wz,
+                dt64, inv_dt64, true, has_rel_fallback,
+            )
         }
+        finish_joints_soa_3d(mut job.joint_states, mut job.joint_ext, job.prep_joints, inv_dt64, true)
         for i in 0..b_len {
             if job.body_counts[i] > 0u32 && job.bodies[i].inv_mass > 0.0f32 {
                 let nv = apply_axis_lock_v3(math.Vec3.new(job.b_vx[i], job.b_vy[i], job.b_vz[i]), job.bodies[i].lock_lin_axes)
@@ -850,6 +850,9 @@ priv fn prepare_island_jobs(mut w: PhysicsWorld3D, out_n: u64, dt: f32, iteratio
             w.island_jobs[job_n].cache_key.clear()
             w.island_jobs[job_n].cache_gen_a.clear()
             w.island_jobs[job_n].cache_gen_b.clear()
+            w.island_jobs[job_n].in_local_bx.clear()
+            w.island_jobs[job_n].in_local_by.clear()
+            w.island_jobs[job_n].in_local_bz.clear()
             w.island_jobs[job_n].joints.clear()
             w.island_jobs[job_n].joint_orig.clear()
             w.island_jobs[job_n].joint_states.clear()
@@ -912,6 +915,9 @@ priv fn prepare_island_jobs(mut w: PhysicsWorld3D, out_n: u64, dt: f32, iteratio
             w.island_jobs[jid].cache_key.push(pair_key)
             w.island_jobs[jid].cache_gen_a.push(ga)
             w.island_jobs[jid].cache_gen_b.push(gb)
+            w.island_jobs[jid].in_local_bx.push(local_pt_b.x)
+            w.island_jobs[jid].in_local_by.push(local_pt_b.y)
+            w.island_jobs[jid].in_local_bz.push(local_pt_b.z)
         }
         let cur_j = w.island_j_head[r]
         let j_guard = 0u64
@@ -954,7 +960,10 @@ priv fn commit_island_jobs(mut w: PhysicsWorld3D, job_n: u64, dt: f32) {
             if job.is_dyn_member[li] {
                 let wi = job.world_body_idx[li].to_u64()
                 if wi < b_len {
-                    w.bodies[wi] = job.bodies[li].duplicate()
+                    w.bodies[wi].pos = job.bodies[li].pos
+                    w.bodies[wi].rot = job.bodies[li].rot
+                    w.bodies[wi].vel = job.bodies[li].vel
+                    w.bodies[wi].ang_vel = job.bodies[li].ang_vel
                 }
             }
         }
@@ -1084,7 +1093,7 @@ priv fn step_islands_fallback_solve(
             check_and_break_joints(mut w)
         }
     } else if w.live_joints > 0u32 && has_active_dynamic_joint(w) {
-        physics3d_solve_coupled(mut w.bodies, w.joints, mut w.joint_states, mut w.joint_ext_states, w.contacts_buf, out_n, dt, iterations, terrain_restitution, terrain_friction, mut w.solver_states, mut w.body_counts, false, [])
+        physics3d_solve_coupled(mut w.bodies, w.joints, mut w.joint_states, mut w.joint_ext_states, w.contacts_buf, out_n, dt, iterations, terrain_restitution, terrain_friction, mut w.solver_states, mut w.body_counts, false, [], mut w.body_inv_i, mut w.b_vx, mut w.b_vy, mut w.b_vz, mut w.b_wx, mut w.b_wy, mut w.b_wz, mut w.prep_joints)
         check_and_break_joints(mut w)
     } else {
         physics3d_solve_contacts(mut w.bodies, w.contacts_buf, out_n, iterations, terrain_restitution, terrain_friction, mut w.solver_states, mut w.body_counts)
