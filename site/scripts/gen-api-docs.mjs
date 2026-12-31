@@ -764,7 +764,9 @@ const apiSearchJson = JSON.stringify(compactSearch);
 const webSrcDir = path.join(repoRoot, 'pkg', 'fletch_web', 'web');
 function measureAsset(filename) {
   const full = path.join(webSrcDir, filename);
-  if (!fs.existsSync(full)) return { bytes: 0, gzBytes: 0 };
+  if (!fs.existsSync(full)) {
+    throw new Error(`gen-api-docs: missing web host asset ${full}`);
+  }
   const buf = fs.readFileSync(full);
   return { bytes: buf.length, gzBytes: zlib.gzipSync(buf, { level: 9 }).length };
 }

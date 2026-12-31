@@ -2,7 +2,7 @@
 
 **A native 2D/3D game and graphics engine written in [Blood](https://blood-lang.org).**
 
-Fletch pairs Raylib-style immediate-mode ergonomics with a strictly pure core (`caps: []`, zero FFI). One simulation runs deterministically inside headless CI software rasterization, natively on macOS Metal, Linux Vulkan, Windows D3D11, and in browsers via zero-import Wasm32 (`+51 KB` gz initial WebGPU JS host; WebGPU with WebGL2 and Canvas2D fallback) — backed by `100` statically proved bounds-check-free kernels.
+Fletch pairs Raylib-style immediate-mode ergonomics with a strictly pure core (`caps: []`, zero FFI). One simulation runs deterministically inside headless CI software rasterization, natively on macOS Metal, Linux Vulkan, Windows D3D11, and in browsers via zero-import Wasm32 (`~56 KB` gz initial WebGPU JS host; WebGPU with WebGL2 and Canvas2D fallback) — backed by `105` statically proved bounds-check-free kernels.
 
 - **Documentation:** [jonathanperis.dev/fletch/docs/](https://jonathanperis.dev/fletch/docs/)
 - **API Reference:** [jonathanperis.dev/fletch/api/](https://jonathanperis.dev/fletch/api/)
@@ -41,23 +41,23 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 
 Swap only the `provide` block to target a live native window (`fletch_mac.Window`, `fletch_linux.Window`, `fletch_win.Window`) with CoreAudio, PulseAudio/ALSA, or WASAPI output.
 
-## Installation (`v0.1.0-beta.19`, Blood `0.0.22`)
+## Installation (`v0.1.0-beta.20`, Blood `0.0.22`)
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 
 # Full pure umbrella (caps: [], zero FFI)
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.19 --path pkg/fletch
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.20 --path pkg/fletch
 
 # Or pick individual pure packages:
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.19 --path pkg/fletch_audio
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.19 --path pkg/fletch_physics2d
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.20 --path pkg/fletch_audio
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.20 --path pkg/fletch_physics2d
 
 # Browser target (zero FFI, zero callbacks, zero JS imports):
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.19 --path pkg/fletch_web
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.20 --path pkg/fletch_web
 
 # Native target (macOS example; swap for fletch_linux or fletch_win):
-blood pkg add github:jonathanperis/fletch@v0.1.0-beta.19 --path pkg/fletch_mac --allow-ffi
+blood pkg add github:jonathanperis/fletch@v0.1.0-beta.20 --path pkg/fletch_mac --allow-ffi
 blood pkg lock && blood pkg fetch
 ```
 
@@ -68,7 +68,7 @@ Dep {
     name: "fletch_mac",
     source: .Git,
     url: "https://github.com/jonathanperis/fletch",
-    tag: "v0.1.0-beta.19",
+    tag: "v0.1.0-beta.20",
     path: "pkg/fletch_mac",
     allow_ffi: true,
     allow_callbacks: ["fletch_mac_audio_pull_cb"],

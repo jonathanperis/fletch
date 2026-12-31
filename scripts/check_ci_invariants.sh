@@ -14,8 +14,8 @@ fi
 
 kernel_count="$(grep -vE '^[[:space:]]*(#|$)' "$LIST" | wc -l | tr -d ' ')"
 unique_count="$(grep -vE '^[[:space:]]*(#|$)' "$LIST" | sed -E 's/[[:space:]]*#.*$//; s/^[[:space:]]+//; s/[[:space:]]+$//' | sort -u | wc -l | tr -d ' ')"
-if [ "$kernel_count" -lt 92 ]; then
-  echo "::error::Expected >= 92 kernels in ${LIST}, found ${kernel_count}" >&2
+if [ "$kernel_count" -lt 105 ]; then
+  echo "::error::Expected >= 105 kernels in ${LIST}, found ${kernel_count}" >&2
   exit 1
 fi
 if [ "$unique_count" -ne "$kernel_count" ]; then
@@ -73,7 +73,7 @@ for pkg in "${pure_pkgs[@]}"; do
 done
 echo "ok: all ${#pure_pkgs[@]} pure packages enforce caps: [], test_caps: [], zero ffi:"
 
-bash -n scripts/sync_shims.sh scripts/build-site-wasm.sh scripts/verify_prove_kernels.sh scripts/check_ci_invariants.sh scripts/install_blood.sh scripts/retry.sh benchmarks/run_benchmarks.sh
+bash -n scripts/sync_shims.sh scripts/build-site-wasm.sh scripts/verify_prove_kernels.sh scripts/check_ci_invariants.sh scripts/install_blood.sh scripts/install_binaryen.sh scripts/retry.sh benchmarks/run_benchmarks.sh
 echo "ok: shell script syntax verified"
 
 if ls docs/ADVERSARIAL-REVIEW-*.md docs/GAP-AUDIT-*.md docs/RAYLIB-PARITY-SPIKE.md >/dev/null 2>&1; then
