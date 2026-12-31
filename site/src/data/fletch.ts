@@ -113,7 +113,7 @@ export const WASM_METRICS = {
   bridgeBytes: webHostSizes.bridgeBytes,
   bridgeGzBytes: webHostSizes.bridgeGzBytes,
   hostBytes: webHostSizes.hostBytes,
-  hostGzBytes: webHostSizes.hostGzBytes,
+  hostModuleGzBytes: webHostSizes.hostGzBytes,
   wgslBytes: webHostSizes.wgslBytes,
   webgl2Bytes: webHostSizes.webgl2Bytes,
   demosBytes: webHostSizes.demosBytes,

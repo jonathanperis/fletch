@@ -259,7 +259,9 @@ export function createAudioStreamer(getAudioCtx, renderInterleavedFn, fallbackFn
           };
           try {
             node.connect(ctx.destination);
-            if (!pushChunk(activeRate) || !pushChunk(activeRate) || !active) {
+            let primed = true;
+            for (let i = 0; i < 2 && primed && active; i++) primed = pushChunk(activeRate);
+            if (!primed || !active) {
               if (active) { const r = activeRate; stop(false); triggerFallback(r); }
               return false;
             }
