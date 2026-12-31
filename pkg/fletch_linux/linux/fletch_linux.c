@@ -334,6 +334,7 @@ typedef struct FletchLinuxWindow {
     int js_ff_id[4];
     uint8_t js_ff_active[4];
     uint64_t js_ff_end_ns[4];
+    uint64_t js_next_probe_ns[4];
     FletchLinuxGamepad js_state[4];
     uint8_t js_axes_count[4];
     uint8_t js_axmap[4][64];
@@ -3081,10 +3082,14 @@ uint32_t fletch_linux_poll_gamepads(uint64_t handle, FletchLinuxGamepad *out_pad
     uint32_t count = 0u;
     for (size_t i = 0u; i < max_pads; i++) {
         if (win->js_fds[i] < 0) {
+            uint64_t now_p = fletch_linux_now_ns();
+            if (now_p < win->js_next_probe_ns[i]) continue;
             char path[32];
             (void)snprintf(path, sizeof(path), "/dev/input/js%zu", i);
             int fd = open(path, O_RDONLY | O_NONBLOCK);
-            if (fd >= 0) {
+            if (fd < 0) {
+                win->js_next_probe_ns[i] = now_p + 500000000ULL;
+            } else {
                 win->js_fds[i] = fd;
                 memset(&win->js_state[i], 0, sizeof(FletchLinuxGamepad));
                 win->js_state[i].connected = 1u;
@@ -3213,6 +3218,7 @@ uint32_t fletch_linux_poll_gamepads(uint64_t handle, FletchLinuxGamepad *out_pad
 #endif
                 (void)close(win->js_fds[i]);
                 win->js_fds[i] = -1;
+                win->js_next_probe_ns[i] = fletch_linux_now_ns() + 500000000ULL;
                 win->js_state[i].connected = 0u;
             }
 #if FLETCH_HAVE_FF_RUMBLE
