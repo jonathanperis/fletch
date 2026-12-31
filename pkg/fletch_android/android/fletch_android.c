@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <time.h>
 
 #include "fletch_spsc_audio.h"
@@ -159,20 +160,30 @@ __attribute__((weak)) extern uint32_t fletch_android_audio_pull_cb(uint64_t ctx,
 
 static void *fletch_android_audio_pull_worker(void *arg) {
     FletchAndroidAudio *ac = (FletchAndroidAudio *)arg;
-    float tmp[512];
+    (void)setpriority(PRIO_PROCESS, 0, -16);
+    (void)fletch_audio_ftz_enter();
     struct timespec idle_slp = { .tv_sec = 0, .tv_nsec = 2000000L };
     struct timespec busy_slp = { .tv_sec = 0, .tv_nsec = 500000L };
     while (!atomic_load_explicit(&ac->stop_req, memory_order_acquire)) {
         uint32_t q = fletch_spsc_queued(&ac->spsc);
         if (q < ac->target_fill && fletch_android_audio_pull_cb != NULL) {
             uint32_t want = ac->target_fill - q;
-            if (want > 256u) want = 256u;
-            uint32_t got = fletch_android_audio_pull_cb(ac->pull_ctx, tmp, (size_t)want * 2u);
-            if (got > 0u) {
-                if (got > want) got = want;
-                (void)fletch_spsc_push(&ac->spsc, tmp, got);
+            if (want > 1024u) want = 1024u;
+            float *dst = NULL;
+            uint32_t span = fletch_spsc_write_span(&ac->spsc, want, &dst);
+            if (span > 0u && dst != NULL) {
+                uint32_t got = fletch_android_audio_pull_cb(ac->pull_ctx, dst, (size_t)span * 2u);
+                if (got > 0u) {
+                    if (got > span) got = span;
+                    fletch_spsc_commit_write(&ac->spsc, got);
+                    if (got == span && q + got < ac->target_fill) {
+                        continue;
+                    }
+                } else {
+                    (void)nanosleep(&busy_slp, NULL);
+                }
             } else {
-                (void)nanosleep(&busy_slp, NULL);
+                (void)nanosleep(&idle_slp, NULL);
             }
         } else {
             (void)nanosleep(&idle_slp, NULL);

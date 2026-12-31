@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/resource.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -2552,20 +2553,30 @@ uint32_t fletch_linux_poll_events(uint64_t handle, FletchLinuxEvent *out_events,
 
 static void *linux_audio_pull_worker(void *arg) {
     FletchLinuxAudio *ac = (FletchLinuxAudio *)arg;
-    float tmp[512];
+    (void)setpriority(PRIO_PROCESS, 0, -10);
+    (void)fletch_audio_ftz_enter();
     struct timespec idle_slp = { .tv_sec = 0, .tv_nsec = 2000000L };
     struct timespec busy_slp = { .tv_sec = 0, .tv_nsec = 500000L };
     while (!atomic_load_explicit(&ac->stop_req, memory_order_acquire)) {
         uint32_t q = fletch_spsc_queued(&ac->spsc);
         if (q < ac->target_fill && ac->pull_cb != NULL) {
             uint32_t want = ac->target_fill - q;
-            if (want > 256u) want = 256u;
-            uint32_t got = ac->pull_cb(ac->pull_ctx, tmp, (size_t)want * 2u);
-            if (got > 0u) {
-                if (got > want) got = want;
-                (void)fletch_spsc_push(&ac->spsc, tmp, got);
+            if (want > 1024u) want = 1024u;
+            float *dst = NULL;
+            uint32_t span = fletch_spsc_write_span(&ac->spsc, want, &dst);
+            if (span > 0u && dst != NULL) {
+                uint32_t got = ac->pull_cb(ac->pull_ctx, dst, (size_t)span * 2u);
+                if (got > 0u) {
+                    if (got > span) got = span;
+                    fletch_spsc_commit_write(&ac->spsc, got);
+                    if (got == span && q + got < ac->target_fill) {
+                        continue;
+                    }
+                } else {
+                    (void)nanosleep(&busy_slp, NULL);
+                }
             } else {
-                (void)nanosleep(&busy_slp, NULL);
+                (void)nanosleep(&idle_slp, NULL);
             }
         } else {
             (void)nanosleep(&idle_slp, NULL);
@@ -2671,6 +2682,7 @@ static void *linux_audio_worker(void *arg) {
 #if FLETCH_HAVE_PULSE
     int pa_has_written = 0;
     uint32_t idle_ticks = 0u;
+    uint32_t pa_lat_ticks = 0u;
     uint32_t pa_nodata_streak = 0u;
     uint32_t last_lat_frames = 0u;
 #endif
@@ -2720,34 +2732,41 @@ static void *linux_audio_worker(void *arg) {
             int pa_err = 0;
             if (pa_simple_write(ac->pa, buf, (size_t)take * 2u * sizeof(float), &pa_err) < 0) {
                 pa_has_written = 0;
+                pa_lat_ticks = 0u;
                 last_lat_frames = 0u;
                 pa_nodata_streak = 0u;
                 if (!linux_audio_recover(ac)) break;
                 continue;
             }
+            int need_lat = (!pa_has_written || pa_lat_ticks >= 16u);
             pa_has_written = 1;
             idle_ticks = 0u;
-            int lat_err = 0;
-            pa_usec_t lat = pa_simple_get_latency(ac->pa, &lat_err);
-            if (lat == (pa_usec_t)-1 && lat_err != 0 && lat_err != PA_ERR_NODATA) {
-                pa_has_written = 0;
-                last_lat_frames = 0u;
-                pa_nodata_streak = 0u;
-                if (!linux_audio_recover(ac)) break;
-                continue;
-            }
-            if (lat != (pa_usec_t)-1) {
-                pa_nodata_streak = 0u;
-                uint64_t lf = ((uint64_t)lat * (uint64_t)ac->sample_rate) / 1000000ULL;
-                uint32_t lat_frames = (lf > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)lf;
-                last_lat_frames = lat_frames;
-                atomic_store_explicit(&ac->pa_latency_frames, lat_frames, memory_order_release);
-            } else {
-                if (pa_nodata_streak < 25u) pa_nodata_streak += 1u;
-                if (pa_nodata_streak >= 25u) {
+            if (need_lat) {
+                pa_lat_ticks = 0u;
+                int lat_err = 0;
+                pa_usec_t lat = pa_simple_get_latency(ac->pa, &lat_err);
+                if (lat == (pa_usec_t)-1 && lat_err != 0 && lat_err != PA_ERR_NODATA) {
+                    pa_has_written = 0;
                     last_lat_frames = 0u;
-                    atomic_store_explicit(&ac->pa_latency_frames, 0u, memory_order_release);
+                    pa_nodata_streak = 0u;
+                    if (!linux_audio_recover(ac)) break;
+                    continue;
                 }
+                if (lat != (pa_usec_t)-1) {
+                    pa_nodata_streak = 0u;
+                    uint64_t lf = ((uint64_t)lat * (uint64_t)ac->sample_rate) / 1000000ULL;
+                    uint32_t lat_frames = (lf > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)lf;
+                    last_lat_frames = lat_frames;
+                    atomic_store_explicit(&ac->pa_latency_frames, lat_frames, memory_order_release);
+                } else {
+                    if (pa_nodata_streak < 25u) pa_nodata_streak += 1u;
+                    if (pa_nodata_streak >= 25u) {
+                        last_lat_frames = 0u;
+                        atomic_store_explicit(&ac->pa_latency_frames, 0u, memory_order_release);
+                    }
+                }
+            } else {
+                pa_lat_ticks += 1u;
             }
             continue;
         }
