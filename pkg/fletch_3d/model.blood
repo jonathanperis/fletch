@@ -25,6 +25,9 @@ pub struct ModelPart {
 
 priv const MAX_GLB_PARTS: u64 = 256u64
 priv const MAX_GLB_TOTAL_VERTS: u64 = 1048576u64
+priv const MAX_GLB_TOTAL_INDICES: u64 = 4194304u64
+priv const MAX_OBJ_TOTAL_VERTS: u64 = 1048576u64
+priv const MAX_OBJ_TOTAL_INDICES: u64 = 4194304u64
 priv const MAX_GLB_TOTAL_MORPH_DELTAS: u64 = 1048576u64
 priv const MAX_GLB_IMAGES: u64 = 64u64
 priv const MAX_GLB_ANIM_SAMPLES: u64 = 262144u64
@@ -206,11 +209,11 @@ priv fn parse_f32_slice(bytes: [u8], start: u64, end: u64) -> Option<f32> {
             return .Some(0.0f32)
         }
         let e = if exp_neg { -exp_val } else { exp_val }
-        if e > 300 { return .Some(if neg { -1e38f32 } else { 1e38f32 }) }
+        if e > 300 { return .None }
         if e < -300 { return .Some(0.0f32) }
         val = val * std.f64.pow(10.0, e.to_f64())
         if !std.f64.is_finite(val) || val > 1e38 {
-            return .Some(if neg { -1e38f32 } else { 1e38f32 })
+            return .None
         }
     }
     if p != end { return .None }
@@ -251,7 +254,10 @@ priv fn parse_obj_face_vert(
     while s2 < end && bytes[s2] != 47u8 { s2 += 1u64 }
     let ti: Option<u64> = if s2 > s1 + 1u64 {
         match parse_i64_slice(bytes, s1 + 1u64, s2) {
-            .Some(raw_t) => resolve_obj_index(raw_t, uv_count),
+            .Some(raw_t) => match resolve_obj_index(raw_t, uv_count) {
+                .Some(idx) => .Some(idx),
+                .None => return .None,
+            },
             .None => return .None,
         }
     } else {
@@ -259,7 +265,10 @@ priv fn parse_obj_face_vert(
     }
     let ni: Option<u64> = if s2 < end && s2 + 1u64 < end {
         match parse_i64_slice(bytes, s2 + 1u64, end) {
-            .Some(raw_n) => resolve_obj_index(raw_n, nrm_count),
+            .Some(raw_n) => match resolve_obj_index(raw_n, nrm_count) {
+                .Some(idx) => .Some(idx),
+                .None => return .None,
+            },
             .None => return .None,
         }
     } else {
@@ -442,7 +451,7 @@ pub fn load_obj_bytes(bytes: [u8]) -> Model3D fails { ModelError } {
                                 .Some(idx) => uvs[idx],
                                 .None => math.Vec2.ZERO,
                             }
-                            if verts.len() >= 0xFFFFFFF0u64 { fail ModelError.OutOfBounds }
+                            if verts.len() >= MAX_OBJ_TOTAL_VERTS { fail ModelError.OutOfBounds }
                             vidx = verts.len().to_u32()
                             verts.push(Vertex3D.new(positions[vi], math.Vec3.ZERO, uv, fletch_core.WHITE))
                         }
@@ -452,6 +461,10 @@ pub fn load_obj_bytes(bytes: [u8]) -> Model3D fails { ModelError } {
                 }
                 let face_count = face_idxs.len()
                 if face_count < 3u64 { fail ModelError.InvalidObj }
+                let add_idx = (face_count - 2u64) * 3u64
+                if idxs.len() > MAX_OBJ_TOTAL_INDICES || add_idx > MAX_OBJ_TOTAL_INDICES - idxs.len() {
+                    fail ModelError.OutOfBounds
+                }
                 let i0 = face_idxs[0u64]
                 for k in 1u64..(face_count - 1u64) {
                     idxs.push(i0)
@@ -618,9 +631,9 @@ priv fn parse_glb_buffer_views(
                     bvs.push(GlbBufferView { offset: 0u64, length: dlen, stride: bv_stride, decoded_idx: di })
                 }
                 .None => {
-                    let off = json_u64_or(bv_v, "byteOffset", 0u64)
-                    let len = json_u64_or(bv_v, "byteLength", 0u64)
-                    let stride = json_u64_or(bv_v, "byteStride", 0u64)
+                    let off = json_u64_req(bv_v, "byteOffset", 0u64)?
+                    let len = json_u64_req(bv_v, "byteLength", 0u64)?
+                    let stride = json_u64_req(bv_v, "byteStride", 0u64)?
                     if off > bin.len() || len > bin.len() - off { fail ModelError.OutOfBounds }
                     bvs.push(GlbBufferView { offset: off, length: len, stride, decoded_idx: -1i64 })
                 }
@@ -678,6 +691,16 @@ priv fn json_f32_or(obj: view std.json.Value, key: str, fallback: f32) -> f32 {
 priv fn json_u64_or(obj: view std.json.Value, key: str, fallback: u64) -> u64 {
     match obj.get_view(key) {
         .Some(v) => v.as_u64() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn json_u64_req(obj: view std.json.Value, key: str, fallback: u64) -> u64 fails { ModelError } {
+    match obj.get_view(key) {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => n,
+            .None => fail ModelError.InvalidGlb,
+        },
         .None => fallback,
     }
 }
@@ -1210,6 +1233,7 @@ priv fn parse_glb_primitive(
     accs: [GlbAccessor],
     mats: [GlbMatEntry],
     mut total_verts: u64,
+    mut total_indices: u64,
     mut morph_deltas_used: u64,
 ) -> ParsedGlbPrim fails { ModelError } {
     let mode = json_u64_or(prim, "mode", 4u64)
@@ -1230,31 +1254,39 @@ priv fn parse_glb_primitive(
     let pos_src = bv_bytes(pos_bv, bin, decoded)
 
     let nrm_opt: Option<GlbAccessor> = match attrs.get_view("NORMAL") {
-        .Some(v) => match v.as_u64() {
-            .Some(ai) => if ai < accs.len() && accs[ai].components == 3u64 && accs[ai].view_idx < bvs.len() { .Some(accs[ai]) } else { .None },
-            .None => .None,
-        },
+        .Some(v) => {
+            let .Some(ai) = v.as_u64() else { fail ModelError.InvalidGlb }
+            if ai >= accs.len() || accs[ai].view_idx >= bvs.len() { fail ModelError.OutOfBounds }
+            if accs[ai].components != 3u64 { fail ModelError.InvalidGlb }
+            .Some(accs[ai])
+        }
         .None => .None,
     }
     let uv_opt: Option<GlbAccessor> = match attrs.get_view("TEXCOORD_0") {
-        .Some(v) => match v.as_u64() {
-            .Some(ai) => if ai < accs.len() && accs[ai].components == 2u64 && accs[ai].view_idx < bvs.len() { .Some(accs[ai]) } else { .None },
-            .None => .None,
-        },
+        .Some(v) => {
+            let .Some(ai) = v.as_u64() else { fail ModelError.InvalidGlb }
+            if ai >= accs.len() || accs[ai].view_idx >= bvs.len() { fail ModelError.OutOfBounds }
+            if accs[ai].components != 2u64 { fail ModelError.InvalidGlb }
+            .Some(accs[ai])
+        }
         .None => .None,
     }
     let tan_opt: Option<GlbAccessor> = match attrs.get_view("TANGENT") {
-        .Some(v) => match v.as_u64() {
-            .Some(ai) => if ai < accs.len() && accs[ai].components == 4u64 && accs[ai].view_idx < bvs.len() { .Some(accs[ai]) } else { .None },
-            .None => .None,
-        },
+        .Some(v) => {
+            let .Some(ai) = v.as_u64() else { fail ModelError.InvalidGlb }
+            if ai >= accs.len() || accs[ai].view_idx >= bvs.len() { fail ModelError.OutOfBounds }
+            if accs[ai].components != 4u64 { fail ModelError.InvalidGlb }
+            .Some(accs[ai])
+        }
         .None => .None,
     }
     let col_opt: Option<GlbAccessor> = match attrs.get_view("COLOR_0") {
-        .Some(v) => match v.as_u64() {
-            .Some(ai) => if ai < accs.len() && (accs[ai].components == 3u64 || accs[ai].components == 4u64) && accs[ai].view_idx < bvs.len() { .Some(accs[ai]) } else { .None },
-            .None => .None,
-        },
+        .Some(v) => {
+            let .Some(ai) = v.as_u64() else { fail ModelError.InvalidGlb }
+            if ai >= accs.len() || accs[ai].view_idx >= bvs.len() { fail ModelError.OutOfBounds }
+            if accs[ai].components != 3u64 && accs[ai].components != 4u64 { fail ModelError.InvalidGlb }
+            .Some(accs[ai])
+        }
         .None => .None,
     }
 
@@ -1382,6 +1414,10 @@ priv fn parse_glb_primitive(
             if iai >= accs.len() { fail ModelError.OutOfBounds }
             let iacc = accs[iai]
             if iacc.view_idx >= bvs.len() || iacc.count > 786432u64 { fail ModelError.OutOfBounds }
+            if total_indices > MAX_GLB_TOTAL_INDICES || iacc.count > MAX_GLB_TOTAL_INDICES - total_indices {
+                fail ModelError.OutOfBounds
+            }
+            total_indices = total_indices + iacc.count
             let ibv = bvs[iacc.view_idx]
             let isrc = bv_bytes(ibv, bin, decoded)
             idxs.reserve(iacc.count)
@@ -1620,21 +1656,24 @@ pub fn parse_glb_bytes(bytes: [u8]) -> ParsedGlb fails { ModelError } {
             stack_mat.push(math.Mat4.IDENTITY)
         }
         let total_verts: u64 = 0u64
+        let total_indices: u64 = 0u64
         let morph_deltas_used: u64 = 0u64
         while stack_idx.len() > 0u64 && parts.len() < MAX_GLB_PARTS {
             let ni = stack_idx.try_pop() ?? 0u64
             let depth = stack_depth.try_pop() ?? 0u32
             let parent_m = stack_mat.try_pop() ?? math.Mat4.IDENTITY
-            if ni >= ncount || depth > 32u32 { continue }
+            if ni >= ncount { continue }
+            if depth > 32u32 { fail ModelError.OutOfBounds }
             if nodes_v.at_view(ni) is .Some(node) && node.is_object() {
                 let world_m = parent_m.mul(parse_node_transform(node))
+                if !world_m.is_finite() { fail ModelError.InvalidGlb }
                 if node.get_view("mesh") is .Some(mv) {
                     if mv.as_u64() is .Some(mi) && mi < meshes_v.len() {
                         if meshes_v.at_view(mi) is .Some(mesh_obj) && mesh_obj.get_view("primitives") is .Some(prims_v) && prims_v.is_array() {
                             for pi in 0..prims_v.len() {
                                 if parts.len() >= MAX_GLB_PARTS { break }
                                 if prims_v.at_view(pi) is .Some(prim_obj) && prim_obj.is_object() {
-                                    let p = parse_glb_primitive(prim_obj, bin, decoded_bufs, bvs, accs, mats, mut total_verts, mut morph_deltas_used)?
+                                    let p = parse_glb_primitive(prim_obj, bin, decoded_bufs, bvs, accs, mats, mut total_verts, mut total_indices, mut morph_deltas_used)?
                                     let mw = parse_mesh_weights(mesh_obj, p.morph_targets.len())
                                     parts.push(ParsedGlbPart {
                                         mesh: move p.mesh,
@@ -1674,6 +1713,7 @@ pub fn parse_glb_bytes(bytes: [u8]) -> ParsedGlb fails { ModelError } {
 
     if !has_nodes {
         let total_verts: u64 = 0u64
+        let total_indices: u64 = 0u64
         let morph_deltas_used: u64 = 0u64
         for mi in 0..meshes_v.len() {
             if parts.len() >= MAX_GLB_PARTS { break }
@@ -1681,7 +1721,7 @@ pub fn parse_glb_bytes(bytes: [u8]) -> ParsedGlb fails { ModelError } {
                 for pi in 0..prims_v.len() {
                     if parts.len() >= MAX_GLB_PARTS { break }
                     if prims_v.at_view(pi) is .Some(prim_obj) && prim_obj.is_object() {
-                        let p = parse_glb_primitive(prim_obj, bin, decoded_bufs, bvs, accs, mats, mut total_verts, mut morph_deltas_used)?
+                        let p = parse_glb_primitive(prim_obj, bin, decoded_bufs, bvs, accs, mats, mut total_verts, mut total_indices, mut morph_deltas_used)?
                         let mw = parse_mesh_weights(mesh_obj, p.morph_targets.len())
                         parts.push(ParsedGlbPart {
                             mesh: move p.mesh,
@@ -2299,6 +2339,7 @@ pub fn parse_glb_animated_bytes(bytes: [u8]) -> ParsedAnimatedGlb fails { ModelE
             for ri in 0..ncount { reachable[ri] = true }
         }
         let total_verts: u64 = 0u64
+        let total_indices: u64 = 0u64
         let morph_deltas_used: u64 = 0u64
         for ni in 0..ncount {
             if parts.len() >= MAX_GLB_PARTS { break }
@@ -2337,7 +2378,7 @@ pub fn parse_glb_animated_bytes(bytes: [u8]) -> ParsedAnimatedGlb fails { ModelE
                             for pi in 0..prims_v.len() {
                                 if parts.len() >= MAX_GLB_PARTS { break }
                                 if prims_v.at_view(pi) is .Some(prim_obj) && prim_obj.is_object() {
-                                    let p = parse_glb_primitive(prim_obj, bin, decoded_bufs, bvs, accs, mats, mut total_verts, mut morph_deltas_used)?
+                                    let p = parse_glb_primitive(prim_obj, bin, decoded_bufs, bvs, accs, mats, mut total_verts, mut total_indices, mut morph_deltas_used)?
                                     let skin = parse_glb_skin_weights(prim_obj, bin, decoded_bufs, bvs, accs, p.mesh.vertices.len())?
                                     let eff_skin_idx: i32 = match node_skin_opt {
                                         .Some(si_v) => si_v,
@@ -2372,6 +2413,7 @@ pub fn parse_glb_animated_bytes(bytes: [u8]) -> ParsedAnimatedGlb fails { ModelE
     }
     if parts.len() == 0u64 {
         let total_verts: u64 = 0u64
+        let total_indices: u64 = 0u64
         let morph_deltas_used: u64 = 0u64
         for mi in 0..meshes_v.len() {
             if parts.len() >= MAX_GLB_PARTS { break }
@@ -2379,7 +2421,7 @@ pub fn parse_glb_animated_bytes(bytes: [u8]) -> ParsedAnimatedGlb fails { ModelE
                 for pi in 0..prims_v.len() {
                     if parts.len() >= MAX_GLB_PARTS { break }
                     if prims_v.at_view(pi) is .Some(prim_obj) && prim_obj.is_object() {
-                        let p = parse_glb_primitive(prim_obj, bin, decoded_bufs, bvs, accs, mats, mut total_verts, mut morph_deltas_used)?
+                        let p = parse_glb_primitive(prim_obj, bin, decoded_bufs, bvs, accs, mats, mut total_verts, mut total_indices, mut morph_deltas_used)?
                         let skin = parse_glb_skin_weights(prim_obj, bin, decoded_bufs, bvs, accs, p.mesh.vertices.len())?
                         let eff_skin_idx: i32 = if skin is .Some(_) && skins.len() > 0u64 { 0 } else { -1 }
                         let mw = parse_mesh_weights(mesh_obj, p.morph_targets.len())

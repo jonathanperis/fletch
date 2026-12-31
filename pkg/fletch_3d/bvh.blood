@@ -472,18 +472,22 @@ priv fn bvh_raycast_exact_f64(bvh: view Bvh3D, ray: math.Ray, min_t: f64, max_di
     BvhHit { hit: true, distance: best_t, point: ray.at(best_t), normal: best_nrm, tri_index: best_tri }
 }
 
-/// Zero-allocation iterative raycast returning the closest hit within `[1e-6, max_dist]`.
-pub fn Bvh3D.raycast(bvh: view Bvh3D, ray: math.Ray, max_dist: f32) -> BvhHit {
-    if !ray.is_finite() || !std.f32.is_finite(max_dist) || max_dist <= 0.0f32 {
-        return BvhHit.MISS
-    }
+priv fn bvh_needs_exact_f64(bvh: view Bvh3D, ray: math.Ray) -> bool {
     let near_axis = (ray.dir.x != 0.0f32 && std.f32.abs(ray.dir.x) < 1e-6f32)
         || (ray.dir.y != 0.0f32 && std.f32.abs(ray.dir.y) < 1e-6f32)
         || (ray.dir.z != 0.0f32 && std.f32.abs(ray.dir.z) < 1e-6f32)
     let inv_ok = (ray.dir.x == 0.0f32 || std.f32.is_finite(1.0f32 / ray.dir.x))
         && (ray.dir.y == 0.0f32 || std.f32.is_finite(1.0f32 / ray.dir.y))
         && (ray.dir.z == 0.0f32 || std.f32.is_finite(1.0f32 / ray.dir.z))
-    if bvh.packed_tris.len() != bvh.tri_indices.len() || near_axis || !inv_ok {
+    bvh.packed_tris.len() != bvh.tri_indices.len() || near_axis || !inv_ok
+}
+
+/// Zero-allocation iterative raycast returning the closest hit within `[1e-6, max_dist]`.
+pub fn Bvh3D.raycast(bvh: view Bvh3D, ray: math.Ray, max_dist: f32) -> BvhHit {
+    if !ray.is_finite() || !std.f32.is_finite(max_dist) || max_dist <= 0.0f32 {
+        return BvhHit.MISS
+    }
+    if bvh_needs_exact_f64(bvh, ray) {
         return bvh_raycast_exact_f64(bvh, ray, 1e-6, max_dist)
     }
     bvh_raycast_min_t(bvh, ray, 1e-6, max_dist)
@@ -588,7 +592,7 @@ priv fn bvh_raycast_min_t(bvh: view Bvh3D, ray: math.Ray, min_t: f64, max_dist: 
                     let hy = dz * e2.x - dx * e2.z
                     let hz = dx * e2.y - dy * e2.x
                     let a = e1.x * hx + e1.y * hy + e1.z * hz
-                    if std.f32.abs(a) < 1e-20f32 { continue }
+                    if std.f32.abs(a) < 1e-30f32 { continue }
                     let f = 1.0f32 / a
                     let sx = ox - tri.p0.x
                     let sy = oy - tri.p0.y
@@ -678,7 +682,12 @@ pub fn Bvh3D.raycast_transformed(
         0.0f32
     }
     let min_t = 1e-6 * dir_len_f64
-    let local_hit = bvh_raycast_min_t(bvh, math.Ray.new(local_orig, unit_dir), min_t, scaled_max)
+    let local_ray = math.Ray.new(local_orig, unit_dir)
+    let local_hit = if bvh_needs_exact_f64(bvh, local_ray) {
+        bvh_raycast_exact_f64(bvh, local_ray, min_t, scaled_max)
+    } else {
+        bvh_raycast_min_t(bvh, local_ray, min_t, scaled_max)
+    }
     if !local_hit.hit { return BvhHit.MISS }
     let world_dist_f64 = local_hit.distance.to_f64() / dir_len_f64
     if !world_dist_f64.is_finite() || world_dist_f64 > max_dist.to_f64() { return BvhHit.MISS }
