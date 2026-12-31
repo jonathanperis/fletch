@@ -200,6 +200,27 @@ else
     }
     console.log(`ok: site/src/data/fletch.ts matches repo tests (${repoTests}) and properties (${repoProps})`);
   '
+  KERNEL_COUNT="$kernel_count" node --input-type=module -e '
+    import fs from "node:fs";
+    const k = process.env.KERNEL_COUNT;
+    const checks = [
+      ["README.md", new RegExp("`" + k + "` statically proved")],
+      ["docs/ARCHITECTURE.md", new RegExp("lists `" + k + "` hot-loop kernels")],
+      ["docs/COMPARISON.md", new RegExp("`" + k + "` hot-loop kernels")],
+      ["docs/COMPARISON.md", new RegExp("`" + k + "` statically proved hot-loop kernels")],
+      ["docs/ROADMAP.md", new RegExp("`" + k + "` CI-enforced `--prove` kernels")],
+      ["docs/BENCHMARKS.md", new RegExp("list of `" + k + "` hot-loop kernels")],
+      ["site/src/content/docs/verification.md", new RegExp("`" + k + "` platform-independent hot-loop kernels")],
+    ];
+    for (const [file, re] of checks) {
+      const src = fs.readFileSync(file, "utf8");
+      if (!re.test(src)) {
+        console.error(`::error::${file} proved-kernel count out of sync with ci/prove_kernels.txt (${k})`);
+        process.exit(1);
+      }
+    }
+    console.log(`ok: docs/ and site verification.md match ci/prove_kernels.txt (${k})`);
+  '
 fi
 
 # Verify every fletch_<os>_* FFI symbol declared in <os>_ffi.blood has a C/Obj-C declaration in its headers.
