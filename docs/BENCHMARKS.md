@@ -200,6 +200,41 @@ Always account for **total transfer** (`.wasm` plus shared modular JS host modul
 | `InputReplay.to_bytes` / `from_bytes` (1,000 frames) | Apple M1 | **`0.012 / 0.013 ms`** | `"FRPL"` v1 (`44,020 B`) |
 | `ui_studio_virtual_list_100k_1000` (100k rows) | Apple M1 | **`14.8 ns/pass`** | Zero alloc visible range |
 
+### `v0.1.0-beta.20` Quiet Linux Suite (`examples/bench_cpu` & `bench_wasm_cpu.mjs`, EPYC 9355P)
+
+Measured standalone on AMD EPYC 9355P (`blood 0.0.22 --release`, `clang 18.1.3`, `wasm-ld 18.1.3`, `2026-12-31`), comparing `v0.1.0-beta.19` (`87677472`) against `v0.1.0-beta.20` (`24110a08`):
+
+| Workload | `beta.19` (`87677472`) | `beta.20` (`24110a08`) | Delta |
+|---|---:|---:|---:|
+| `mixer_sfx_unity_32v_48k` | `16.788 ms` (`59.7×` RT) | **`0.536 ms`** (`1,870×` RT) | **`31.3×` faster** |
+| `mp3 open_ms` | `0.0346 ms` | **`0.00255 ms`** | **`13.6×` faster** |
+| `3d_pile_512x40_4i` | `116.473 ms` (`2.912 ms/step`) | **`18.258 ms`** (`0.456 ms/step`) | **`6.38×` faster** |
+| `prefilter_env_64x32` | `28.732 ms` | **`4.947 ms`** | **`5.81×` faster** |
+| `3d_pile_4x128x40_4t` | `112.020 ms` (`1.02×` MT) | **`21.484 ms`** (`1.92×` MT) | **`5.21×` faster** |
+| `agx_tonemap_256x256_50` | `611.026 ms` | **`170.299 ms`** | **`3.59×` faster** |
+| `mixer_8x3d_qoa_48k` | `4.073 ms` (`246×` RT) | **`1.148 ms`** (`873×` RT) | **`3.55×` faster** |
+| `character3d_2000` | `4.871 ms` | **`1.801 ms`** | **`2.70×` faster** |
+| `mixer_reverb_denormal_tail_48k` | `2.723 ms` (`368×` RT) | **`1.174 ms`** (`854×` RT) | **`2.32×` faster** |
+| `physics3d_joints_64x100` | `12.947 ms` | **`5.593 ms`** | **`2.31×` faster** |
+| `pbr_ggx_fog_4096_100` | `46.189 ms` | **`24.364 ms`** | **`1.90×` faster** |
+| `collision2d_mixed_trace_2000` | `0.923 ms` (`32.7×` brute) | **`0.496 ms`** (`51.5×` brute) | **`1.86×` faster** |
+| `physics2d_512x100_grid` | `39.780 ms` (`5.12×` brute) | **`21.676 ms`** (`8.79×` brute) | **`1.84×` faster** |
+| `mixer_dsp_reverb_chorus_48k` | `3.175 ms` (`316×` RT) | **`1.747 ms`** (`574×` RT) | **`1.82×` faster** |
+| `terrain_raycast_2000` | `0.694 ms` | **`0.396 ms`** | **`1.75×` faster** |
+| `rl3_batch_50k` | `1.622 ms` | **`0.953 ms`** | **`1.70×` faster** |
+| `font_sdf_bake_ms` | `0.382 ms` | **`0.249 ms`** | **`1.54×` faster** |
+| `ragdoll_8x10_100` | `63.421 ms` | **`42.663 ms`** | **`1.49×` faster** |
+| `physics2d_128x200` | `24.958 ms` | **`17.851 ms`** | **`1.40×` faster** |
+| `mp3 decode_ms` | `0.209 ms` | **`0.158 ms`** | **`1.33×` faster** |
+| `3d_bullet_ccd_256x60` | `75.008 ms` | **`56.424 ms`** | **`1.33×` faster** |
+| `path2d_fill_aa_128x128` | `97.5 µs` | **`73.9 µs`** | **`1.32×` faster** |
+| `ogg_vorbis decode_ms` / `seek_ms` | `0.378 ms` / `74.4 µs` | **`0.305 ms` / `57.3 µs`** | **`1.24×` / `1.30×` faster** |
+| `nebula_drift_web_v2` (Wasm32 Node V8) | `1.790 ms` (`559 fps`) | **`0.944 ms`** (`1,059 fps`) | **`1.90×` faster** |
+| `collision_arena_web` (Wasm32 Node V8) | `1.468 ms` (`681 fps`) | **`0.809 ms`** (`1,236 fps`) | **`1.81×` faster** |
+| `terra_bot_web_v2` (Wasm32 Node V8) | `2.975 ms` (`336 fps`) | **`1.384 ms`** (`722 fps`, **`1.262 ms`** session) | **`2.15×` / `2.36×` faster** |
+| `fletch_web_diorama` (Wasm32 Node V8) | `7.870 ms` (`127 fps`) | **`2.782 ms`** (`359 fps`) | **`2.83×` faster** |
+| `lantern_hollow_web` (Wasm32 Node V8) | `4.685 ms` (`213 fps`) | **`2.490 ms`** (`402 fps`, **`1.215 ms`** session) | **`1.88×` / `3.86×` faster** |
+
 ## 6. Production Application Workload (`Super Mango Whimsy`)
 
 Measured on **Apple M1** (Google Chrome 159 hardware Metal, `1280×720`, Super Mango Whimsy PR `#118` @ `78039a22`, `2026-12-30`, pinned to Fletch `v0.1.0-beta.18` @ `a9c21238`):
