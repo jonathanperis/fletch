@@ -204,33 +204,33 @@ Always account for **total transfer** (`.wasm` plus shared modular JS host modul
 
 ### `v0.1.0-beta.20` Quiet Linux Suite (`examples/bench_cpu` & `bench_wasm_cpu.mjs`, EPYC 9355P)
 
-Measured standalone on AMD EPYC 9355P (`blood 0.0.22 --release`, `clang 18.1.3`, `wasm-ld 18.1.3`, `2026-12-31`), comparing `v0.1.0-beta.19` (`87677472`) against `v0.1.0-beta.20` (`24110a08` CPU, `15743081` Wasm32):
+Measured standalone on AMD EPYC 9355P (`blood 0.0.22 --release`, `clang 18.1.3`, `wasm-ld 18.1.3`, `2026-12-31`), comparing `v0.1.0-beta.19` (`87677472`) against `v0.1.0-beta.20` (`15743081`):
 
-| Workload | `beta.19` (`87677472`) | `beta.20` (`24110a08`) | Delta |
+| Workload | `beta.19` (`87677472`) | `beta.20` (`15743081`) | Delta |
 |---|---:|---:|---:|
-| `mixer_sfx_unity_32v_48k` | `16.788 ms` (`59.7×` RT) | **`0.536 ms`** (`1,870×` RT) | **`31.3×` faster** |
-| `mp3 open_ms` | `0.0346 ms` | **`0.00255 ms`** | **`13.6×` faster** |
-| `3d_pile_512x40_4i` | `116.473 ms` (`2.912 ms/step`) | **`18.258 ms`** (`0.456 ms/step`) | **`6.38×` faster** |
-| `prefilter_env_64x32` | `28.732 ms` | **`4.947 ms`** | **`5.81×` faster** |
-| `3d_pile_4x128x40_4t` | `112.020 ms` (`1.02×` MT) | **`21.484 ms`** (`1.92×` MT) | **`5.21×` faster** |
-| `agx_tonemap_256x256_50` | `611.026 ms` | **`170.299 ms`** | **`3.59×` faster** |
-| `mixer_8x3d_qoa_48k` | `4.073 ms` (`246×` RT) | **`1.148 ms`** (`873×` RT) | **`3.55×` faster** |
-| `character3d_2000` | `4.871 ms` | **`1.801 ms`** | **`2.70×` faster** |
-| `mixer_reverb_denormal_tail_48k` | `2.723 ms` (`368×` RT) | **`1.174 ms`** (`854×` RT) | **`2.32×` faster** |
-| `physics3d_joints_64x100` | `12.947 ms` | **`5.593 ms`** | **`2.31×` faster** |
-| `pbr_ggx_fog_4096_100` | `46.189 ms` | **`24.364 ms`** | **`1.90×` faster** |
-| `collision2d_mixed_trace_2000` | `0.923 ms` (`32.7×` brute) | **`0.496 ms`** (`51.5×` brute) | **`1.86×` faster** |
-| `physics2d_512x100_grid` | `39.780 ms` (`5.12×` brute) | **`21.676 ms`** (`8.79×` brute) | **`1.84×` faster** |
-| `mixer_dsp_reverb_chorus_48k` | `3.175 ms` (`316×` RT) | **`1.747 ms`** (`574×` RT) | **`1.82×` faster** |
-| `terrain_raycast_2000` | `0.694 ms` | **`0.396 ms`** | **`1.75×` faster** |
-| `rl3_batch_50k` | `1.622 ms` | **`0.953 ms`** | **`1.70×` faster** |
-| `font_sdf_bake_ms` | `0.382 ms` | **`0.249 ms`** | **`1.54×` faster** |
-| `ragdoll_8x10_100` | `63.421 ms` | **`42.663 ms`** | **`1.49×` faster** |
-| `physics2d_128x200` | `24.958 ms` | **`17.851 ms`** | **`1.40×` faster** |
-| `mp3 decode_ms` | `0.209 ms` | **`0.158 ms`** | **`1.33×` faster** |
-| `3d_bullet_ccd_256x60` | `75.008 ms` | **`56.424 ms`** | **`1.33×` faster** |
-| `path2d_fill_aa_128x128` | `97.5 µs` | **`73.9 µs`** | **`1.32×` faster** |
-| `ogg_vorbis decode_ms` / `seek_ms` | `0.378 ms` / `74.4 µs` | **`0.305 ms` / `57.3 µs`** | **`1.24×` / `1.30×` faster** |
+| `mixer_sfx_unity_32v_48k` | `16.788 ms` (`59.7×` RT) | **`0.611 ms`** (`1,642×` RT) | **`27.5×` faster** |
+| `mp3 open_ms` | `0.0346 ms` | **`0.00267 ms`** | **`13.0×` faster** |
+| `3d_pile_512x40_4i` | `116.473 ms` (`2.912 ms/step`) | **`19.828 ms`** (`0.496 ms/step`) | **`5.87×` faster** |
+| `prefilter_env_64x32` | `28.732 ms` | **`5.066 ms`** | **`5.67×` faster** |
+| `3d_pile_4x128x40_4t` | `112.020 ms` (`1.02×` MT) | **`22.525 ms`** (`1.80×` MT) | **`4.97×` faster** |
+| `agx_tonemap_256x256_50` | `611.026 ms` | **`173.921 ms`** | **`3.51×` faster** |
+| `mixer_8x3d_qoa_48k` | `4.073 ms` (`246×` RT) | **`1.205 ms`** (`832×` RT) | **`3.38×` faster** |
+| `character3d_2000` | `4.871 ms` | **`1.780 ms`** | **`2.74×` faster** |
+| `physics3d_joints_64x100` | `12.947 ms` | **`5.024 ms`** | **`2.58×` faster** |
+| `mixer_dsp_reverb_chorus_48k` | `3.175 ms` (`316×` RT) | **`1.234 ms`** (`813×` RT) | **`2.57×` faster** |
+| `mixer_reverb_denormal_tail_48k` | `2.723 ms` (`368×` RT) | **`1.201 ms`** (`835×` RT) | **`2.27×` faster** |
+| `pbr_ggx_fog_4096_100` | `46.189 ms` | **`23.270 ms`** | **`1.98×` faster** |
+| `collision2d_mixed_trace_2000` | `0.923 ms` (`32.7×` brute) | **`0.485 ms`** (`49.8×` brute) | **`1.90×` faster** |
+| `physics2d_512x100_grid` | `39.780 ms` (`5.12×` brute) | **`21.812 ms`** (`8.39×` brute) | **`1.82×` faster** |
+| `rl3_batch_50k` | `1.622 ms` | **`0.985 ms`** | **`1.65×` faster** |
+| `terrain_raycast_2000` | `0.694 ms` | **`0.430 ms`** | **`1.61×` faster** |
+| `physics2d_128x200` | `24.958 ms` | **`15.769 ms`** | **`1.58×` faster** |
+| `path2d_fill_aa_128x128` | `97.5 µs` | **`64.9 µs`** | **`1.50×` faster** |
+| `ragdoll_8x10_100` | `63.421 ms` | **`42.699 ms`** | **`1.49×` faster** |
+| `font_sdf_bake_ms` | `0.382 ms` | **`0.278 ms`** | **`1.38×` faster** |
+| `3d_bullet_ccd_256x60` | `75.008 ms` | **`58.712 ms`** | **`1.28×` faster** |
+| `mp3 decode_ms` | `0.209 ms` | **`0.168 ms`** | **`1.24×` faster** |
+| `ogg_vorbis decode_ms` / `seek_ms` | `0.378 ms` / `74.4 µs` | **`0.311 ms` / `58.4 µs`** | **`1.22×` / `1.27×` faster** |
 | `nebula_drift_web_v2` (Wasm32 Node V8) | `1.790 ms` (`559 fps`) | **`0.967 ms`** (`1,034 fps`) | **`1.85×` faster** |
 | `collision_arena_web` (Wasm32 Node V8) | `1.468 ms` (`681 fps`) | **`0.729 ms`** (`1,372 fps`) | **`2.01×` faster** |
 | `terra_bot_web_v2` (Wasm32 Node V8) | `2.975 ms` (`336 fps`) | **`1.420 ms`** (`704 fps`, **`1.274 ms`** session) | **`2.10×` / `2.34×` faster** |
