@@ -5,7 +5,7 @@ section: Start
 order: 2
 ---
 
-Fletch is organized as an **acyclic 10-package pure-Blood DAG** plus six thin platform backends. Every pure package declares `caps: []`, `test_caps: []`, zero FFI, and zero `std.*` effect leaks.
+Fletch is organized as an **acyclic 10-package pure-Blood DAG** plus six thin platform backends (including zero-FFI `fletch_web` for Wasm32). Every pure package declares `caps: []`, `test_caps: []`, zero FFI, and zero `std.*` effect leaks.
 
 ## Pure Engine Packages
 

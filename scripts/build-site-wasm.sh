@@ -117,10 +117,6 @@ cp "${ROOT_DIR}/pkg/fletch_web/web/webgl2.mjs" "${OUT_DIR}/webgl2.mjs"
 cp "${ROOT_DIR}/pkg/fletch_web/web/demos.mjs" "${OUT_DIR}/demos.mjs"
 cp "${ROOT_DIR}/pkg/fletch_web/web/audio_worklet.js" "${OUT_DIR}/audio_worklet.js"
 
-if [ "${CHECK_ONLY:-0}" -eq 1 ]; then
-  ls -lh "${OUT_DIR}/collision_arena_web.wasm" "${OUT_DIR}/fletch_web.wasm" "${OUT_DIR}/nebula_drift_web.wasm" "${OUT_DIR}/terra_bot_web.wasm" "${OUT_DIR}/lantern_hollow_web.wasm"
-fi
-
 ARENA_BYTES="$(wc -c < "${OUT_DIR}/collision_arena_web.wasm" | tr -d ' ')"
 M15_BYTES="$(wc -c < "${OUT_DIR}/fletch_web.wasm" | tr -d ' ')"
 NEBULA_BYTES="$(wc -c < "${OUT_DIR}/nebula_drift_web.wasm" | tr -d ' ')"
