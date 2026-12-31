@@ -95,14 +95,14 @@ Always account for **total transfer** (`.wasm` plus shared modular JS host modul
 | `collision_arena_web.wasm` | `934,467 B` | `397,291 B` | **0** | 4-scenario 3D physics & CCD showcase (flagship) |
 | `lantern_hollow_web.wasm` | `811,724 B` | `338,217 B` | **0** | 2D craft showcase: ShaderQuad2D, stencil, sample_screen, sample_aux (flagship) |
 | `fletch_web.wasm` | `1,503,595 B` | `580,075 B` | **0** | PBR diorama + GPU skeletal skinning harness (CI harness) |
-| `bridge.mjs` *(initial WebGPU host)* | `126,595 B` | `29,129 B` | — | Core WebGPU renderer & backend dispatcher |
+| `bridge.mjs` *(initial WebGPU host)* | `127,094 B` | `29,231 B` | — | Core WebGPU renderer & backend dispatcher |
 | `host.mjs` *(initial host helpers)* | `30,453 B` | `7,765 B` | — | AudioWorklet streamer, DOM input & web host helpers |
 | `wgsl.mjs` *(initial WebGPU shaders)* | `81,484 B` | `17,760 B` | — | WGSL shader modules & pipeline/layout builders |
 | `audio_worklet.js` *(initial audio)* | `4,686 B` | `1,296 B` | — | `1024`-frame low-water AudioWorklet ring (buffer recycling) |
-| `webgl2.mjs` *(lazy fallback)* | `161,303 B` | `35,245 B` | — | Loaded only when WebGPU is unavailable |
+| `webgl2.mjs` *(lazy fallback)* | `161,802 B` | `35,338 B` | — | Loaded only when WebGPU is unavailable |
 | `demos.mjs` *(demo harness)* | `51,957 B` | `8,392 B` | — | Site demo switcher & UI glue |
 
-**Shared initial WebGPU JS payload:** `243,218 B` raw / `55,950 B` gzip (`456,478 B` / `99,587 B` gzip incl. lazy `webgl2.mjs` and site-only `demos.mjs`). All gzip-9 figures use Node `zlib.gzipSync({ level: 9 })`, matching `site/scripts/gen-api-docs.mjs` and `site/src/data/web-host-sizes.json`.
+**Shared initial WebGPU JS payload:** `243,717 B` raw / `56,052 B` gzip (`457,476 B` / `99,782 B` gzip incl. lazy `webgl2.mjs` and site-only `demos.mjs`). All gzip-9 figures use Node `zlib.gzipSync({ level: 9 })`, matching `site/scripts/gen-api-docs.mjs` and `site/src/data/web-host-sizes.json`.
 
 ### Steady-State Wasm32 CPU Frame Timing (`1280×720`, Node V8, `10` warmup [`12` arena] + `50` frames)
 
