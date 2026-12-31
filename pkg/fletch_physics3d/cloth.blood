@@ -330,6 +330,66 @@ priv fn cloth_xpbd_solve_constraints_rev(
     }
 }
 
+priv fn cloth_xpbd_solve_scalar_range(
+    mut px: [f32], mut py: [f32], mut pz: [f32],
+    c_wa: [f32], c_wb: [f32],
+    ca: [u32], cb: [u32],
+    c_rest: [f32], c_comp: [f32],
+    mut c_lam: [f32],
+    start: u64, cnt: u64, inv_dt2: f32,
+) {
+    if !std.f32.is_finite(inv_dt2) || inv_dt2 < 0.0f32 || cnt == 0u64 { return }
+    let p_len = std.num.min(px.len(), std.num.min(py.len(), pz.len()))
+    let c_len = std.num.min(ca.len(), std.num.min(cb.len(), std.num.min(c_wa.len(), std.num.min(c_wb.len(), std.num.min(c_rest.len(), std.num.min(c_comp.len(), c_lam.len()))))))
+    if p_len == 0u64 || start >= c_len { return }
+    let end_i = std.num.min(start + cnt, c_len)
+    let ci = start
+    while ci < end_i {
+        let au = ca[ci].to_u64()
+        let bu = cb[ci].to_u64()
+        if au < p_len && bu < p_len && au != bu {
+            let wa = c_wa[ci]; let wb = c_wb[ci]
+            let rest_l = c_rest[ci]; let comp = c_comp[ci]; let lam = c_lam[ci]
+            if std.f32.is_finite(wa) && std.f32.is_finite(wb) && wa >= 0.0f32 && wb >= 0.0f32
+                && wa + wb > 0.0f32 && std.f32.is_finite(rest_l) && rest_l >= 0.0f32
+                && std.f32.is_finite(comp) && std.f32.is_finite(lam)
+            {
+                let ax = px[au]; let ay = py[au]; let az = pz[au]
+                let bx = px[bu]; let by = py[bu]; let bz = pz[bu]
+                let dx = bx - ax; let dy = by - ay; let dz = bz - az
+                let d2 = dx * dx + dy * dy + dz * dz
+                if std.f32.is_finite(d2) && (d2 > 1e-12f32 || rest_l > 1e-6f32) {
+                    let dist = if d2 > 1e-12f32 { std.f32.sqrt(d2) } else { 0.0f32 }
+                    let nx = if d2 > 1e-12f32 { dx / dist } else { 1.0f32 }
+                    let ny = if d2 > 1e-12f32 { dy / dist } else { 0.0f32 }
+                    let nz = if d2 > 1e-12f32 { dz / dist } else { 0.0f32 }
+                    let alpha_t = if comp > 0.0f32 { comp * inv_dt2 } else { 0.0f32 }
+                    let denom = wa + wb + alpha_t
+                    if std.f32.is_finite(alpha_t) && std.f32.is_finite(denom) && denom > 1e-12f32 {
+                        let dlam = (-(dist - rest_l) - alpha_t * lam) / denom
+                        let new_lam = lam + dlam
+                        if std.f32.is_finite(dlam) && std.f32.is_finite(new_lam) {
+                            let cx = nx * dlam; let cy = ny * dlam; let cz = nz * dlam
+                            if std.f32.is_finite(cx) && std.f32.is_finite(cy) && std.f32.is_finite(cz) {
+                                let nxa = ax - cx * wa; let nya = ay - cy * wa; let nza = az - cz * wa
+                                let nxb = bx + cx * wb; let nyb = by + cy * wb; let nzb = bz + cz * wb
+                                if (wa <= 0.0f32 || (std.f32.is_finite(nxa) && std.f32.is_finite(nya) && std.f32.is_finite(nza)))
+                                    && (wb <= 0.0f32 || (std.f32.is_finite(nxb) && std.f32.is_finite(nyb) && std.f32.is_finite(nzb)))
+                                {
+                                    if wa > 0.0f32 { px[au] = nxa; py[au] = nya; pz[au] = nza }
+                                    if wb > 0.0f32 { px[bu] = nxb; py[bu] = nyb; pz[bu] = nzb }
+                                    c_lam[ci] = new_lam
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ci = ci + 1u64
+    }
+}
+
 /// 8-wide SIMD conflict-free colored XPBD distance constraint solver (`0 checked` proved kernel #71).
 /// Every constraint in `[start, start + cnt)` must belong to the same graph color (disjoint particle indices).
 /// Uses pre-packed `c_wa`/`c_wb` weights and pure SIMD finiteness masks (zero re-reads, zero NaN `c_lam` poison).
@@ -1572,13 +1632,11 @@ priv fn cloth_step_inner_ex(
                 let ov_cnt = c.color_count[CLOTH_OVERFLOW_COLOR].to_u64()
                 if ov_cnt > 0u64 {
                     let ov_start = c.color_start[CLOTH_OVERFLOW_COLOR].to_u64()
-                    for oi in 0..ov_cnt {
-                        let _ = cloth_xpbd_solve_color_x8(
-                            mut c.px, mut c.py, mut c.pz, c.c_wa, c.c_wb,
-                            c.ca, c.cb, c.c_rest, c.c_comp, mut c.c_lam,
-                            ov_start + oi, 1u64, inv_dt2,
-                        )
-                    }
+                    cloth_xpbd_solve_scalar_range(
+                        mut c.px, mut c.py, mut c.pz, c.c_wa, c.c_wb,
+                        c.ca, c.cb, c.c_rest, c.c_comp, mut c.c_lam,
+                        ov_start, ov_cnt, inv_dt2,
+                    )
                 }
                 if use_dihedral {
                     cloth_xpbd_solve_dihedral_bend(

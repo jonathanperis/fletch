@@ -53,6 +53,10 @@ pub struct QuadBvh3D {
     pub items: Vec<QuadBvhItem3D>
     pub root: u32
     pub leaf_count: u64
+    priv node_parent: Vec<u32>
+    priv node_parent_lane: Vec<u8>
+    priv item_node: Vec<u32>
+    priv item_lane: Vec<u8>
 }
 
 /// Constructs a new `QuadBvh3D` with default initial state.
@@ -64,6 +68,10 @@ pub fn QuadBvh3D.new(max_items: u64) -> QuadBvh3D {
         items: Vec.with_capacity(cap),
         root: QUAD_BVH_NONE,
         leaf_count: 0u64,
+        node_parent: Vec.with_capacity(cap),
+        node_parent_lane: Vec.with_capacity(cap),
+        item_node: Vec.with_capacity(cap),
+        item_lane: Vec.with_capacity(cap),
     }
 }
 
@@ -71,6 +79,10 @@ pub fn QuadBvh3D.new(max_items: u64) -> QuadBvh3D {
 pub fn QuadBvh3D.clear(mut tree: QuadBvh3D) {
     tree.nodes.clear()
     tree.items.clear()
+    tree.node_parent.clear()
+    tree.node_parent_lane.clear()
+    tree.item_node.clear()
+    tree.item_lane.clear()
     tree.root = QUAD_BVH_NONE
     tree.leaf_count = 0u64
 }
@@ -288,7 +300,21 @@ pub fn QuadBvh3D.rebuild_from_items(mut tree: QuadBvh3D) {
         tree.leaf_count = 0u64
         return
     }
+    tree.node_parent.clear()
+    tree.node_parent_lane.clear()
+    tree.item_node.clear()
+    tree.item_lane.clear()
+    if tree.item_node.len() < n {
+        tree.item_node.reserve(n - tree.item_node.len())
+        tree.item_lane.reserve(n - tree.item_lane.len())
+        while tree.item_node.len() < n {
+            tree.item_node.push(QUAD_BVH_NONE)
+            tree.item_lane.push(0u8)
+        }
+    }
     tree.nodes.push(QuadBvhNode3D.empty())
+    tree.node_parent.push(QUAD_BVH_NONE)
+    tree.node_parent_lane.push(0u8)
     let st_node_s: [u32; 64] = [0u32; 64]
     let st_s_s: [u32; 64] = [0u32; 64]
     let st_e_s: [u32; 64] = [0u32; 64]
@@ -328,6 +354,8 @@ pub fn QuadBvh3D.rebuild_from_items(mut tree: QuadBvh3D) {
                 node.min_z[k] = it.min_z
                 node.max_z[k] = it.max_z
                 node.child[k] = QUAD_BVH_LEAF_BIT | (it.slot & QUAD_BVH_SLOT_MASK)
+                tree.item_node[s + k] = ni.to_u32()
+                tree.item_lane[s + k] = k.to_u8()
             }
             tree.nodes[ni] = node
             continue
@@ -382,10 +410,14 @@ pub fn QuadBvh3D.rebuild_from_items(mut tree: QuadBvh3D) {
                 node.min_z[lane] = it.min_z
                 node.max_z[lane] = it.max_z
                 node.child[lane] = QUAD_BVH_LEAF_BIT | (it.slot & QUAD_BVH_SLOT_MASK)
+                tree.item_node[cs] = ni.to_u32()
+                tree.item_lane[cs] = lane.to_u8()
             } else {
                 let (bmnx, bmny, bmnz, bmxx, bmxy, bmxz, _) = quad_range_bounds(tree.items, cs, ce)
                 let child_idx = tree.nodes.len().to_u32()
                 tree.nodes.push(QuadBvhNode3D.empty())
+                tree.node_parent.push(ni.to_u32())
+                tree.node_parent_lane.push(lane.to_u8())
                 node.min_x[lane] = bmnx
                 node.max_x[lane] = bmxx
                 node.min_y[lane] = bmny
@@ -411,6 +443,54 @@ pub fn QuadBvh3D.rebuild_from_items(mut tree: QuadBvh3D) {
     }
     tree.root = 0u32
     tree.leaf_count = n
+}
+
+priv fn quad_bvh3d_refit_from_items(mut tree: QuadBvh3D) -> bool {
+    let n = tree.items.len()
+    let nl = tree.nodes.len()
+    if n == 0u64 || nl == 0u64 || tree.root == QUAD_BVH_NONE || tree.item_node.len() < n || tree.node_parent.len() < nl {
+        return false
+    }
+    for i in 0..n {
+        let it = tree.items[i]
+        if !quad_item_finite(it) { return false }
+        let ni = tree.item_node[i].to_u64()
+        let lane = tree.item_lane[i].to_u64()
+        if ni >= nl || lane >= 4u64 { return false }
+        tree.nodes[ni].min_x[lane] = it.min_x
+        tree.nodes[ni].max_x[lane] = it.max_x
+        tree.nodes[ni].min_y[lane] = it.min_y
+        tree.nodes[ni].max_y[lane] = it.max_y
+        tree.nodes[ni].min_z[lane] = it.min_z
+        tree.nodes[ni].max_z[lane] = it.max_z
+    }
+    let ni = nl
+    while ni > 1u64 {
+        ni = ni - 1u64
+        let p = tree.node_parent[ni]
+        if p == QUAD_BVH_NONE || p.to_u64() >= ni { continue }
+        let plane = tree.node_parent_lane[ni].to_u64()
+        if plane >= 4u64 { continue }
+        let mnx = 1e30f32; let mny = 1e30f32; let mnz = 1e30f32
+        let mxx = -1e30f32; let mxy = -1e30f32; let mxz = -1e30f32
+        for k in 0..4u64 {
+            if tree.nodes[ni].child[k] == QUAD_BVH_NONE { continue }
+            if tree.nodes[ni].min_x[k] < mnx { mnx = tree.nodes[ni].min_x[k] }
+            if tree.nodes[ni].max_x[k] > mxx { mxx = tree.nodes[ni].max_x[k] }
+            if tree.nodes[ni].min_y[k] < mny { mny = tree.nodes[ni].min_y[k] }
+            if tree.nodes[ni].max_y[k] > mxy { mxy = tree.nodes[ni].max_y[k] }
+            if tree.nodes[ni].min_z[k] < mnz { mnz = tree.nodes[ni].min_z[k] }
+            if tree.nodes[ni].max_z[k] > mxz { mxz = tree.nodes[ni].max_z[k] }
+        }
+        let pu = p.to_u64()
+        tree.nodes[pu].min_x[plane] = mnx
+        tree.nodes[pu].max_x[plane] = mxx
+        tree.nodes[pu].min_y[plane] = mny
+        tree.nodes[pu].max_y[plane] = mxy
+        tree.nodes[pu].min_z[plane] = mnz
+        tree.nodes[pu].max_z[plane] = mxz
+    }
+    true
 }
 
 /// 4-wide SIMD AABB query against `QuadBvh3D` (`0 checked` proved kernel #68).
