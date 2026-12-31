@@ -783,7 +783,7 @@ int32_t fletch_android_bind_window(uint64_t handle, ANativeWindow *nw) {
                 bind_ok = 0;
             }
         }
-        if (win->vk_ready && !win->vk_lost && win->vk_sc_enabled && win->vk_dev != VK_NULL_HANDLE && win->vk_phys != VK_NULL_HANDLE) {
+        if (bind_ok && win->vk_ready && !win->vk_lost && win->vk_sc_enabled && win->vk_dev != VK_NULL_HANDLE && win->vk_phys != VK_NULL_HANDLE) {
             VkBool32 sup = VK_FALSE;
             VkResult sup_r = vkGetPhysicalDeviceSurfaceSupportKHR(win->vk_phys, win->vk_qfam, win->vk_surface, &sup);
             if (sup_r == VK_ERROR_DEVICE_LOST) {

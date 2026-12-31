@@ -93,14 +93,14 @@ Always account for **total transfer** (`.wasm` plus shared modular JS host modul
 | `collision_arena_web.wasm` | `933,122 B` | `396,801 B` | **0** | 4-scenario 3D physics & CCD showcase (flagship) |
 | `lantern_hollow_web.wasm` | `810,266 B` | `337,796 B` | **0** | 2D craft showcase: ShaderQuad2D, stencil, sample_screen, sample_aux (flagship) |
 | `fletch_web.wasm` | `1,502,139 B` | `579,475 B` | **0** | PBR diorama + GPU skeletal skinning harness (CI harness) |
-| `bridge.mjs` *(initial WebGPU host)* | `126,057 B` | `29,041 B` | — | Core WebGPU renderer & backend dispatcher |
-| `host.mjs` *(initial host helpers)* | `29,918 B` | `7,659 B` | — | AudioWorklet streamer, DOM input & web host helpers |
-| `wgsl.mjs` *(initial WebGPU shaders)* | `81,378 B` | `17,760 B` | — | WGSL shader modules & pipeline/layout builders |
+| `bridge.mjs` *(initial WebGPU host)* | `126,185 B` | `29,086 B` | — | Core WebGPU renderer & backend dispatcher |
+| `host.mjs` *(initial host helpers)* | `30,379 B` | `7,747 B` | — | AudioWorklet streamer, DOM input & web host helpers |
+| `wgsl.mjs` *(initial WebGPU shaders)* | `81,484 B` | `17,760 B` | — | WGSL shader modules & pipeline/layout builders |
 | `audio_worklet.js` *(initial audio)* | `4,686 B` | `1,296 B` | — | `1024`-frame low-water AudioWorklet ring (buffer recycling) |
-| `webgl2.mjs` *(lazy fallback)* | `160,885 B` | `35,184 B` | — | Loaded only when WebGPU is unavailable |
-| `demos.mjs` *(demo harness)* | `51,100 B` | `8,300 B` | — | Site demo switcher & UI glue |
+| `webgl2.mjs` *(lazy fallback)* | `161,291 B` | `35,255 B` | — | Loaded only when WebGPU is unavailable |
+| `demos.mjs` *(demo harness)* | `51,485 B` | `8,347 B` | — | Site demo switcher & UI glue |
 
-**Shared initial WebGPU JS payload:** `242,039 B` raw / `55,756 B` gzip (`454,024 B` / `99,240 B` gzip incl. lazy `webgl2.mjs` and site-only `demos.mjs`). All gzip-9 figures use Node `zlib.gzipSync({ level: 9 })`, matching `site/scripts/gen-api-docs.mjs` and `site/src/data/web-host-sizes.json`.
+**Shared initial WebGPU JS payload:** `242,734 B` raw / `55,889 B` gzip (`455,510 B` / `99,491 B` gzip incl. lazy `webgl2.mjs` and site-only `demos.mjs`). All gzip-9 figures use Node `zlib.gzipSync({ level: 9 })`, matching `site/scripts/gen-api-docs.mjs` and `site/src/data/web-host-sizes.json`.
 
 ### Steady-State Wasm32 CPU Frame Timing (`1280×720`, Node V8, 5 warmup + 50 frames)
 

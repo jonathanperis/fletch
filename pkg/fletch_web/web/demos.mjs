@@ -87,7 +87,14 @@ function runDemoLoop(stepOnce, dispose, initialTs) {
   let stopped = false;
   const tick = (ts) => {
     if (stopped) return;
-    stepOnce(ts);
+    try {
+      stepOnce(ts);
+    } catch (err) {
+      stopped = true;
+      cancelAnimationFrame(rafId);
+      dispose();
+      throw err;
+    }
     if (stopped) return;
     rafId = requestAnimationFrame(tick);
   };
@@ -372,7 +379,7 @@ export async function mountNebulaWeb({
     else if (action === "boost") pressedMask |= 16;
   };
   return {
-    backend: backend.name,
+    get backend() { return backend.name; },
     playMusicSlice: audioHost.playSlice,
     sendAction,
     startAudioStream: (sr = 48000) => audioHost.streamer.start(sr),
@@ -516,6 +523,7 @@ export async function mountTerraWeb({
   const onTWheel = (ev) => { ev.preventDefault(); if (terraZoom <= 0) terraZoom = 11.2; terraZoom = Math.max(6.0, Math.min(20.0, terraZoom + ev.deltaY * 0.01)); };
   window.addEventListener("pointermove", onTMove);
   window.addEventListener("pointerup", onTUp);
+  window.addEventListener("pointercancel", onTUp);
   const onKeyUp = (ev) => {
     const b = keyBit(ev.code);
     if (b) keyMask &= ~b;
@@ -523,6 +531,7 @@ export async function mountTerraWeb({
   const onBlur = () => {
     keyMask = 0;
     pressedMask = 0;
+    tDragging = false;
     tTouchDown = false;
   };
   let tTouchDown = false;
@@ -661,7 +670,7 @@ export async function mountTerraWeb({
     else if (action === "shockwave") terraShockwave = 2;
   };
   return {
-    backend: backend.name,
+    get backend() { return backend.name; },
     playMusicSlice: audioHost.playSlice,
     sendAction,
     startAudioStream: (sr = 48000) => audioHost.streamer.start(sr),
@@ -841,7 +850,7 @@ export async function mountCollisionArenaWeb({
     }
   };
   return {
-    backend: backend.name,
+    get backend() { return backend.name; },
     sendAction,
     startAudioStream: (sr = 48000) => audioHost.streamer.start(sr),
     stopAudioStream: () => audioHost.streamer.stop(),
@@ -1033,7 +1042,7 @@ export async function mountShowcaseWeb({
     else if (action === "colliders") flags ^= 2;
     else if (action === "reset") { yaw = 0.45; pitch = 0.21; zoom = 9.4; autoOrbit = true; }
   };
-  return { backend: backend.name, sendAction, dispose };
+  return { get backend() { return backend.name; }, sendAction, dispose };
 }
 
 export async function mountLanternHollowWeb({
@@ -1222,7 +1231,7 @@ export async function mountLanternHollowWeb({
     }
   };
   return {
-    backend: backend.name,
+    get backend() { return backend.name; },
     sendAction,
     startAudioStream: (sr = 48000) => audioHost.streamer.start(sr),
     stopAudioStream: () => audioHost.streamer.stop(),
@@ -1282,11 +1291,16 @@ export async function mountFletchWeb({
   let tonePtr = 0, toneCap = 0;
   const step = () => {
     if (disposed) return;
-    inputCtl.pollGamepads();
-    if (m15Scratch) backend.render(e, m15Scratch, tick >>> 0);
-    else backend.render(e, null, tick >>> 0);
-    if (disposed) return;
-    if (onFrame) onFrame(tick >>> 0);
+    try {
+      inputCtl.pollGamepads();
+      if (m15Scratch) backend.render(e, m15Scratch, tick >>> 0);
+      else backend.render(e, null, tick >>> 0);
+      if (disposed) return;
+      if (onFrame) onFrame(tick >>> 0);
+    } catch (err) {
+      dispose();
+      throw err;
+    }
     tick = (tick + 1) >>> 0;
     rafId = requestAnimationFrame(step);
   };
@@ -1336,7 +1350,7 @@ export async function mountFletchWeb({
   };
   try { step(); } catch (err) { dispose(); throw err; }
   return {
-    backend: backend.name,
+    get backend() { return backend.name; },
     input: inputCtl.state,
     playTestTone,
     startAudioStream: (sr = 48000) => audioStreamer.start(sr),

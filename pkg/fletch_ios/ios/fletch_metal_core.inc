@@ -1264,7 +1264,6 @@ typedef struct FletchMtlEncState {
     uint32_t ext3dRingW; \
     uint32_t ext3dRingH; \
     uint32_t pendingSkinTail; \
-    BOOL mainDepthMemoryless; \
     FletchMtlEncState encState; \
     \
     size_t stagedVStart; \
@@ -1690,7 +1689,6 @@ static id<MTLTexture> ensure_depth_texture(FLETCH_MTL_CTX *ctx, id<MTLTexture> t
     dd.storageMode = MTLStorageModePrivate;
     dd.usage = MTLTextureUsageRenderTarget;
     ctx->depthTex = [ctx->device newTextureWithDescriptor:dd];
-    ctx->mainDepthMemoryless = NO;
     ctx->pendingDepthClear = YES;
     ctx->pendingStencilClear = YES;
     ctx->clearStencilVal = 0u;
@@ -2059,21 +2057,14 @@ static void configure_msaa_resolve_pass(
     }
     rp.colorAttachments[0].loadAction = clearColor ? MTLLoadActionClear : MTLLoadActionLoad;
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-    if (ctx->rtDepth == 0 && ctx->mainDepthMemoryless) {
-        rp.depthAttachment.loadAction = clearDepth ? MTLLoadActionClear : MTLLoadActionDontCare;
-        rp.depthAttachment.storeAction = MTLStoreActionDontCare;
-        rp.stencilAttachment.loadAction = clearStencil ? MTLLoadActionClear : MTLLoadActionDontCare;
-        rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
-    } else {
-        rp.depthAttachment.loadAction = clearDepth ? MTLLoadActionClear : MTLLoadActionLoad;
-        rp.depthAttachment.storeAction = MTLStoreActionStore;
-        rp.stencilAttachment.loadAction = clearStencil ? MTLLoadActionClear : MTLLoadActionLoad;
-        rp.stencilAttachment.storeAction = MTLStoreActionStore;
-    }
+    rp.depthAttachment.loadAction = clearDepth ? MTLLoadActionClear : MTLLoadActionLoad;
+    rp.depthAttachment.storeAction = MTLStoreActionStore;
+    rp.stencilAttachment.loadAction = clearStencil ? MTLLoadActionClear : MTLLoadActionLoad;
+    rp.stencilAttachment.storeAction = MTLStoreActionStore;
 }
 
 static id<MTLRenderPipelineState> get_builtin_2d_pso(FLETCH_MTL_CTX *ctx, uint32_t fi, uint32_t bi, uint32_t msaa, BOOL useHdr);
-static id<MTLRenderPipelineState> build_render_pso(FLETCH_MTL_CTX *ctx, id<MTLFunction> vsFn, id<MTLFunction> fsFn, MTLPixelFormat colorFmt, uint32_t bi, uint32_t sampleCount, BOOL withDepth, const char *label);
+static id<MTLRenderPipelineState> build_render_pso(FLETCH_MTL_CTX *ctx, id<MTLFunction> vsFn, id<MTLFunction> fsFn, MTLPixelFormat colorFmt, uint32_t bi, uint32_t sampleCount, BOOL hasBlend, const char *label);
 
 static BOOL promote_active_rt_msaa_to_private(FLETCH_MTL_CTX *ctx, FletchRtSlot *rt, BOOL needRestore) {
     if (ctx == NULL || rt == NULL || !rt->msaaMemoryless || rt->msaaSamples <= 1u || rt->width == 0u || rt->height == 0u) {
@@ -2206,26 +2197,6 @@ static id<MTLRenderCommandEncoder> acquire_render_encoder(
         if (outCreatedBuf != NULL) *outCreatedBuf = createdBuf;
     }
     if (ctx->currentCmdBuf == nil) return nil;
-    if (!isShadow && ctx->rtDepth == 0 && ctx->mainDepthMemoryless && depth != nil &&
-        (!active_pending_depth_clear(ctx) || !active_pending_stencil_clear(ctx)) && ctx->hasSubmitted) {
-        MTLTextureDescriptor *pd =
-            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
-                                                             width:depth.width
-                                                            height:depth.height
-                                                         mipmapped:NO];
-        pd.storageMode = MTLStorageModePrivate;
-        pd.usage = MTLTextureUsageRenderTarget;
-        id<MTLTexture> privMainDepth = [ctx->device newTextureWithDescriptor:pd];
-        if (privMainDepth == nil) {
-            if (createdBuf) ctx->currentCmdBuf = nil;
-            return nil;
-        }
-        ctx->depthTex = privMainDepth;
-        ctx->mainDepthMemoryless = NO;
-        ctx->pendingDepthClear = YES;
-        ctx->pendingStencilClear = YES;
-        depth = privMainDepth;
-    }
     if (!isShadow && ctx->rtDepth > 0) {
         int32_t rti = ctx->rtStack[ctx->rtDepth - 1];
         if (rti >= 0 && (size_t)rti < ctx->rtLen && ctx->rtSlots[rti].alive) {
@@ -3144,7 +3115,10 @@ int32_t FLETCH_MTL_FN(rt_valid)(uint64_t handle, uint32_t rt_slot, uint32_t rt_g
 
 int32_t FLETCH_MTL_FN(rt_copy_depth)(uint64_t handle, uint32_t src_slot, uint32_t src_gen, uint32_t dst_slot, uint32_t dst_gen) {
     if (handle == 0u || src_gen == 0u || dst_gen == 0u || src_slot == dst_slot) return 0;
-    if (!FLETCH_MTL_FN(flush_2d)(handle)) return 0;
+    if (!FLETCH_MTL_FN(flush_2d)(handle)) {
+        FLETCH_MTL_FN(clear_2d)(handle);
+        return 0;
+    }
     @autoreleasepool {
         FLETCH_MTL_CTX *ctx = (__bridge FLETCH_MTL_CTX *)(void *)(uintptr_t)handle;
         if ((size_t)src_slot >= ctx->rtLen || (size_t)dst_slot >= ctx->rtLen) return 0;
@@ -3170,6 +3144,10 @@ int32_t FLETCH_MTL_FN(rt_copy_depth)(uint64_t handle, uint32_t src_slot, uint32_
             crp.depthAttachment.loadAction = MTLLoadActionClear;
             crp.depthAttachment.storeAction = MTLStoreActionStore;
             crp.depthAttachment.clearDepth = 1.0;
+            crp.stencilAttachment.texture = dst->depthTex;
+            crp.stencilAttachment.loadAction = MTLLoadActionClear;
+            crp.stencilAttachment.storeAction = MTLStoreActionStore;
+            crp.stencilAttachment.clearStencil = 0u;
             id<MTLRenderCommandEncoder> cenc = [ctx->currentCmdBuf renderCommandEncoderWithDescriptor:crp];
             if (cenc == nil) {
                 if (createdBuf) ctx->currentCmdBuf = nil;
@@ -3178,6 +3156,12 @@ int32_t FLETCH_MTL_FN(rt_copy_depth)(uint64_t handle, uint32_t src_slot, uint32_
             [cenc endEncoding];
             ctx->frameEncoderCount += 1u;
             dst->pendingDepthClear = NO;
+            dst->pendingStencilClear = NO;
+            if (!ctx->frameOpen && createdBuf) {
+                [ctx->currentCmdBuf commit];
+                ctx->lastSubmittedCmdBuf = ctx->currentCmdBuf;
+                ctx->currentCmdBuf = nil;
+            }
             return 1;
         }
         id<MTLBlitCommandEncoder> blit = [ctx->currentCmdBuf blitCommandEncoder];
@@ -3195,14 +3179,25 @@ int32_t FLETCH_MTL_FN(rt_copy_depth)(uint64_t handle, uint32_t src_slot, uint32_
              destinationLevel:0
             destinationOrigin:MTLOriginMake(0, 0, 0)];
         [blit endEncoding];
-        if (dst->msaaSamples <= 1u) dst->pendingDepthClear = NO;
+        if (dst->msaaSamples <= 1u) {
+            dst->pendingDepthClear = NO;
+            dst->pendingStencilClear = NO;
+        }
+        if (!ctx->frameOpen && createdBuf) {
+            [ctx->currentCmdBuf commit];
+            ctx->lastSubmittedCmdBuf = ctx->currentCmdBuf;
+            ctx->currentCmdBuf = nil;
+        }
         return 1;
     }
 }
 
 int32_t FLETCH_MTL_FN(rt_copy_color)(uint64_t handle, uint32_t src_slot, uint32_t src_gen, uint32_t dst_slot, uint32_t dst_gen) {
     if (handle == 0u || src_gen == 0u || dst_gen == 0u || src_slot == dst_slot) return 0;
-    if (!FLETCH_MTL_FN(flush_2d)(handle)) return 0;
+    if (!FLETCH_MTL_FN(flush_2d)(handle)) {
+        FLETCH_MTL_FN(clear_2d)(handle);
+        return 0;
+    }
     @autoreleasepool {
         FLETCH_MTL_CTX *ctx = (__bridge FLETCH_MTL_CTX *)(void *)(uintptr_t)handle;
         if ((size_t)src_slot >= ctx->rtLen || (size_t)dst_slot >= ctx->rtLen) return 0;
@@ -3239,6 +3234,11 @@ int32_t FLETCH_MTL_FN(rt_copy_color)(uint64_t handle, uint32_t src_slot, uint32_
             [cenc endEncoding];
             ctx->frameEncoderCount += 1u;
             dst->pendingClear = NO;
+            if (!ctx->frameOpen && createdBuf) {
+                [ctx->currentCmdBuf commit];
+                ctx->lastSubmittedCmdBuf = ctx->currentCmdBuf;
+                ctx->currentCmdBuf = nil;
+            }
             return 1;
         }
         id<MTLBlitCommandEncoder> blit = [ctx->currentCmdBuf blitCommandEncoder];
@@ -3257,6 +3257,11 @@ int32_t FLETCH_MTL_FN(rt_copy_color)(uint64_t handle, uint32_t src_slot, uint32_
             destinationOrigin:MTLOriginMake(0, 0, 0)];
         [blit endEncoding];
         dst->pendingClear = NO;
+        if (!ctx->frameOpen && createdBuf) {
+            [ctx->currentCmdBuf commit];
+            ctx->lastSubmittedCmdBuf = ctx->currentCmdBuf;
+            ctx->currentCmdBuf = nil;
+        }
         return 1;
     }
 }
@@ -3618,6 +3623,8 @@ static int32_t shader_draw_quads_ex(
     uint32_t gen,
     uint32_t tex_slot,
     uint32_t tex_gen,
+    uint32_t depth_slot,
+    uint32_t depth_gen,
     const uint8_t *frame_bytes,
     size_t frame_len,
     const uint8_t *params_bytes,
@@ -3705,7 +3712,11 @@ static int32_t shader_draw_quads_ex(
             }
             [enc setFragmentTexture:srcTex atIndex:0];
             [enc setFragmentSamplerState:srcSamp atIndex:0];
-            [enc setFragmentTexture:ctx->dummyShadowTex atIndex:1];
+            id<MTLTexture> depthBindTex = ctx->dummyShadowTex;
+            if (depth_gen != 0u && (size_t)depth_slot < ctx->texLen && ctx->texSlots[depth_slot].alive && ctx->texSlots[depth_slot].gen == depth_gen && ctx->texSlots[depth_slot].tex != nil) {
+                depthBindTex = ctx->texSlots[depth_slot].tex;
+            }
+            [enc setFragmentTexture:depthBindTex atIndex:1];
             [enc setFragmentSamplerState:ctx->samplers[0] atIndex:1];
             id<MTLTexture> shTex = (!ctx->shadowActive && ctx->env3d.shadow_params[0] > 0.5f && ctx->shadowTex != nil) ? ctx->shadowTex : ctx->dummyShadowTex;
             [enc setFragmentTexture:shTex atIndex:2];
@@ -3748,7 +3759,7 @@ int32_t FLETCH_MTL_FN(shader_draw_quads)(
     size_t quad_count
 ) {
     if (quad_count > SIZE_MAX / 16u) return 0;
-    return shader_draw_quads_ex(handle, slot, gen, tex_slot, tex_gen, frame_bytes, frame_len, params_bytes, params_len, quads, quad_count * 16u, NO);
+    return shader_draw_quads_ex(handle, slot, gen, tex_slot, tex_gen, 0u, 0u, frame_bytes, frame_len, params_bytes, params_len, quads, quad_count * 16u, NO);
 }
 
 int32_t FLETCH_MTL_FN(shader_draw_tex_depth)(
@@ -3788,7 +3799,7 @@ int32_t FLETCH_MTL_FN(shader_draw_tex_depth)(
         if (params_bytes != NULL && params_len > 4096u) return 0;
         BOOL useDst = (has_dst & 1) != 0;
         BOOL forceBilinear = (has_dst & 2) != 0;
-        if (ss->vsQuad != nil && depth_gen == 0u) {
+        if (ss->vsQuad != nil) {
             float qx = useDst ? dst_x : 0.0f;
             float qy = useDst ? dst_y : 0.0f;
             float qw = useDst ? dst_w : active_viewport_w(ctx);
@@ -3802,7 +3813,7 @@ int32_t FLETCH_MTL_FN(shader_draw_tex_depth)(
                 1.0f, 1.0f, 1.0f, 1.0f,
                 0.0f, 0.0f, 0.0f, 0.0f,
             };
-            return shader_draw_quads_ex(handle, slot, gen, tex_slot, tex_gen, frame_bytes, frame_len, params_bytes, params_len, single_quad, 16u, forceBilinear);
+            return shader_draw_quads_ex(handle, slot, gen, tex_slot, tex_gen, depth_slot, depth_gen, frame_bytes, frame_len, params_bytes, params_len, single_quad, 16u, forceBilinear);
         }
         BOOL useExtra = useDst;
         int32_t ex = 0, ey = 0, ew = 0, eh = 0;

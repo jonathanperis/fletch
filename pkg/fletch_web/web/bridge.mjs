@@ -517,7 +517,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
   device.addEventListener?.("uncapturederror", reportErr);
   const compressedTexMask = 3 | (hasBc ? (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) : 0) | (hasAstc ? (1 << 6) | (1 << 7) : 0);
   const ctx = canvas.getContext("webgpu");
-  if (!ctx) { disposed = true; lost = true; device.destroy(); return null; }
+  if (!ctx) { disposed = true; lost = true; device.removeEventListener?.("uncapturederror", reportErr); device.destroy(); return null; }
   try {
   const format = navigator.gpu.getPreferredCanvasFormat();
   ctx.configure({ device, format, alphaMode: "opaque", usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
@@ -1042,8 +1042,11 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
         if (!entry) continue;
         const rawGen = (md.gen & 0x7FFFFFFF) >>> 0;
         const reuse = ((md.gen >>> 31) & 1) !== 0;
+        if (reuse) {
+          if (entry.sbuf && entry.sGen === rawGen) seen.add(md.slot);
+          continue;
+        }
         seen.add(md.slot);
-        if (reuse) continue;
         const vc = md.vCount >>> 0, vOff = md.vOff >>> 0;
         if (vc === 0 || !jointsU8 || !weightsF32 || !inRange(vOff * 4, vc * 4, jointsU8.length) || !inRange(vOff * 4, vc * 4, weightsF32.length)) continue;
         if (entry.sbuf && entry.sGen === rawGen && entry.sVertCount === vc) continue;
@@ -1282,6 +1285,8 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
             c3dShBgCache.clear();
             invalidatePbr = true;
           }
+        } else if (!cached || cached.w !== rt.width || cached.h !== rt.height || cached.hdr !== rt.hdr) {
+          continue;
         }
         rtMap.set(rt.passSlot, { desc: rt, colorView: cached.colorView, depthView: cached.depthView, depthViewId: cached.depthViewId, ent: cached.ent });
       }
@@ -1407,11 +1412,6 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
       ext3dPalCount = 0;
       const frameExtIdx = ext3dDrawIdx;
       ext3dDrawIdx = null;
-      const extOffFor = (rtSlot, d3i) => {
-        const phys = rtSlot > 0 ? (rtMap.get(rtSlot)?.desc.physSlot || rtSlot) : 0;
-        const ei = (frameExtIdx && d3i < frameExtIdx.length && frameExtIdx[d3i] < extCount) ? frameExtIdx[d3i] : 0;
-        return (phys * extCount + ei) * M15_EXT3D_STRIDE;
-      };
       if (ge.grown) { rebuildC3dUBgs(); rebuildEnvBgs(shadowView || dummyShadowView); }
       envC1Staging.set(envStaging.subarray(0, M15_ENV_BYTES), 0);
       if (ex.csmEnabled) {
@@ -2260,6 +2260,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
     dispose() {
       disposed = true;
       lost = true;
+      device.removeEventListener?.("uncapturederror", reportErr);
       clearAllBgCaches();
       c2dShaderCache.clear();
       for (const m of meshCache.values()) { m.vbuf.destroy(); m.ibuf.destroy(); if (m.tbuf) m.tbuf.destroy(); if (m.sbuf) m.sbuf.destroy(); }
@@ -2367,6 +2368,7 @@ export async function createM15WebRenderer({
         if (glBackend) {
           active = glBackend;
           safeCall(onFallback, { backend: "webgl2", canvas: activeCanvas, previousCanvas: prevCanvas, info });
+          return;
         }
       }
     }
@@ -2484,9 +2486,14 @@ export async function mountM15Web({
   let disposed = false;
   function stepFrame() {
     if (disposed) return;
-    if (onBeforeRender) onBeforeRender(e, s, backend, tick >>> 0);
-    const out = backend.render(e, s, tick >>> 0);
-    if (out && onFrame) onFrame(out);
+    try {
+      if (onBeforeRender) onBeforeRender(e, s, backend, tick >>> 0);
+      const out = backend.render(e, s, tick >>> 0);
+      if (out && onFrame) onFrame(out);
+    } catch (err) {
+      dispose();
+      throw err;
+    }
     if (disposed) return;
     tick = (tick + 1) >>> 0;
     rafId = requestAnimationFrame(stepFrame);

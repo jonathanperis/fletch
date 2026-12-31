@@ -476,7 +476,7 @@ pub fn DynamicBvh2D.move_proxy(
         let fat_p = dbvh2d_perimeter(nd.min_x, nd.min_y, nd.max_x, nd.max_y)
         let tight_p = dbvh2d_perimeter(min_x, min_y, max_x, max_y)
         let thresh_p = 4.0f32 * std.f32.max(tight_p, 8.0f32 * m)
-        if !std.f32.is_finite(fat_p) || fat_p <= thresh_p {
+        if std.f32.is_finite(fat_p) && fat_p <= thresh_p {
             return false
         }
     }
@@ -593,10 +593,14 @@ pub fn dyn_bvh2d_query_aabb(
             if c1 != DYN_BVH2D_NONE && c1.to_u64() < n_len && sp < DYN_BVH2D_STACK_CAP {
                 stack[sp] = c1
                 sp = sp + 1u64
+            } else if c1 != DYN_BVH2D_NONE && c1.to_u64() < n_len {
+                return o_cap
             }
             if c2 != DYN_BVH2D_NONE && c2.to_u64() < n_len && sp < DYN_BVH2D_STACK_CAP {
                 stack[sp] = c2
                 sp = sp + 1u64
+            } else if c2 != DYN_BVH2D_NONE && c2.to_u64() < n_len {
+                return o_cap
             }
         }
     }
@@ -611,20 +615,23 @@ priv fn dbvh2d_ray_slab_hit(
 ) -> bool {
     let tmin = 0.0f32
     let tmax = max_t
+    let slop = std.f32.max(std.f32.abs(ox), std.f32.abs(oy)) * 1e-5f32
+    let mnx = min_x - slop; let mxx = max_x + slop
+    let mny = min_y - slop; let mxy = max_y + slop
     if !std.f32.is_finite(inv_dx) || inv_dx == 0.0f32 || std.f32.abs(inv_dx) >= 1e29f32 {
-        if ox < min_x || ox > max_x { return false }
+        if ox < mnx || ox > mxx { return false }
     } else {
-        let tx0 = (min_x - ox) * inv_dx
-        let tx1 = (max_x - ox) * inv_dx
+        let tx0 = (mnx - ox) * inv_dx
+        let tx1 = (mxx - ox) * inv_dx
         tmin = std.f32.max(tmin, std.f32.min(tx0, tx1))
         tmax = std.f32.min(tmax, std.f32.max(tx0, tx1))
         if tmin > tmax { return false }
     }
     if !std.f32.is_finite(inv_dy) || inv_dy == 0.0f32 || std.f32.abs(inv_dy) >= 1e29f32 {
-        if oy < min_y || oy > max_y { return false }
+        if oy < mny || oy > mxy { return false }
     } else {
-        let ty0 = (min_y - oy) * inv_dy
-        let ty1 = (max_y - oy) * inv_dy
+        let ty0 = (mny - oy) * inv_dy
+        let ty1 = (mxy - oy) * inv_dy
         tmin = std.f32.max(tmin, std.f32.min(ty0, ty1))
         tmax = std.f32.min(tmax, std.f32.max(ty0, ty1))
         if tmin > tmax { return false }
@@ -676,10 +683,14 @@ pub fn dyn_bvh2d_query_ray(
             if c1 != DYN_BVH2D_NONE && c1.to_u64() < n_len && sp < DYN_BVH2D_STACK_CAP {
                 stack[sp] = c1
                 sp = sp + 1u64
+            } else if c1 != DYN_BVH2D_NONE && c1.to_u64() < n_len {
+                return o_cap
             }
             if c2 != DYN_BVH2D_NONE && c2.to_u64() < n_len && sp < DYN_BVH2D_STACK_CAP {
                 stack[sp] = c2
                 sp = sp + 1u64
+            } else if c2 != DYN_BVH2D_NONE && c2.to_u64() < n_len {
+                return o_cap
             }
         }
     }
@@ -1019,6 +1030,8 @@ pub fn quad_bvh2d_query_aabb(
             } else if ch.to_u64() < n_len && sp < QUAD_BVH2D_STACK_CAP {
                 stack[sp] = ch
                 sp = sp + 1u64
+            } else if ch.to_u64() < n_len {
+                return out_cap
             }
         }
     }
@@ -1054,6 +1067,7 @@ pub fn quad_bvh2d_query_ray(
     let idy_v = std.simd.f32x4.splat(if zy { 0.0f32 } else { inv_dy })
     let zero_v = std.simd.f32x4.splat(0.0f32)
     let max_t_v = std.simd.f32x4.splat(max_t)
+    let slop_v = std.simd.f32x4.splat(std.f32.max(std.f32.abs(ox), std.f32.abs(oy)) * 1e-5f32)
     let all_true = std.simd.boolx4.splat(true)
 
     let stack: [u32; 128] = [0u32; 128]
@@ -1065,10 +1079,10 @@ pub fn quad_bvh2d_query_ray(
         let ni = stack[sp].to_u64()
         if ni >= n_len { continue }
         let nd = nodes[ni]
-        let mnx = std.simd.f32x4.from_array(nd.min_x)
-        let mxx = std.simd.f32x4.from_array(nd.max_x)
-        let mny = std.simd.f32x4.from_array(nd.min_y)
-        let mxy = std.simd.f32x4.from_array(nd.max_y)
+        let mnx = std.simd.f32x4.sub(std.simd.f32x4.from_array(nd.min_x), slop_v)
+        let mxx = std.simd.f32x4.add(std.simd.f32x4.from_array(nd.max_x), slop_v)
+        let mny = std.simd.f32x4.sub(std.simd.f32x4.from_array(nd.min_y), slop_v)
+        let mxy = std.simd.f32x4.add(std.simd.f32x4.from_array(nd.max_y), slop_v)
 
         let tx0 = std.simd.f32x4.mul(std.simd.f32x4.sub(mnx, ox_v), idx_v)
         let tx1 = std.simd.f32x4.mul(std.simd.f32x4.sub(mxx, ox_v), idx_v)
@@ -1100,6 +1114,8 @@ pub fn quad_bvh2d_query_ray(
             } else if ch.to_u64() < n_len && sp < QUAD_BVH2D_STACK_CAP {
                 stack[sp] = ch
                 sp = sp + 1u64
+            } else if ch.to_u64() < n_len {
+                return out_cap
             }
         }
     }

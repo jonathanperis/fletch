@@ -66,7 +66,7 @@ export function createAudioStreamer(getAudioCtx, renderInterleavedFn, fallbackFn
       try {
         const p = stateListenerCtx.resume();
         if (p && typeof p.then === "function") {
-          p.then(() => { stateResumeAttempts = 0; }, () => {}).finally(() => { stateResuming = false; });
+          p.then(() => { if (stateListenerCtx?.state === "running") stateResumeAttempts = 0; }, () => {}).finally(() => { stateResuming = false; });
         } else {
           stateResuming = false;
         }
@@ -753,14 +753,21 @@ export function createWebHostHelpers() {
         if (multiple) input.multiple = true;
         input.style.display = "none";
         let settled = false;
+        let focusTimer = 0;
+        const onFocusFallback = () => {
+          focusTimer = setTimeout(() => finish([]), 500);
+        };
         const finish = (files) => {
           if (settled) return;
           settled = true;
+          if (focusTimer) { clearTimeout(focusTimer); focusTimer = 0; }
+          if (typeof window !== "undefined") window.removeEventListener("focus", onFocusFallback);
           try { input.remove(); } catch {}
           resolve(files);
         };
         input.addEventListener("change", () => finish(input.files ? Array.from(input.files) : []), { once: true });
         input.addEventListener("cancel", () => finish([]), { once: true });
+        if (typeof window !== "undefined") window.addEventListener("focus", onFocusFallback, { once: true });
         document.body.appendChild(input);
         try {
           input.click();
