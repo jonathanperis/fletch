@@ -17,7 +17,7 @@ const bridgeUrl = withBase('/wasm/demos.mjs');
 ---
 
 <div
-  class={`demo-stage ${compact ? 'is-compact' : ''}`}
+  class="demo-stage"
   data-demo-stage={uid}
   data-demo-compact={compact ? 'true' : 'false'}
   data-bridge-url={bridgeUrl}
@@ -44,13 +44,13 @@ const bridgeUrl = withBase('/wasm/demos.mjs');
       <label class="demo-backend-wrap">
         <span class="sr-only">Preferred graphics backend</span>
         <select class="demo-backend-select" data-demo-backend>
-          <option value="auto">Auto (WebGPU / GL2)</option>
+          <option value="auto">Auto</option>
           <option value="webgpu">WebGPU</option>
           <option value="webgl2">WebGL2</option>
         </select>
       </label>
       <button type="button" class="demo-ctrl-btn" data-demo-source-toggle aria-expanded="false" aria-controls={`${uid}-source`}>
-        Source
+        source
       </button>
     </div>
   </div>
@@ -72,11 +72,16 @@ const bridgeUrl = withBase('/wasm/demos.mjs');
       />
       <div class="demo-canvas-mount" data-demo-mount data-live="false"></div>
 
+      <span class="cinema-corner tl" aria-hidden="true"></span>
+      <span class="cinema-corner tr" aria-hidden="true"></span>
+      <span class="cinema-corner bl" aria-hidden="true"></span>
+      <span class="cinema-corner br" aria-hidden="true"></span>
+
       <div class="demo-hud" data-demo-hud>
         <div class="demo-hud-left">
           <button type="button" class="demo-run-btn" data-demo-launch>
             <span class="run-tri" aria-hidden="true">▸</span>
-            <span>Run Live Wasm32</span>
+            <span>run live wasm</span>
           </button>
           <span class="demo-live-pill" data-demo-live-pill hidden>
             <span class="live-dot" aria-hidden="true"></span>
@@ -84,15 +89,15 @@ const bridgeUrl = withBase('/wasm/demos.mjs');
           </span>
           <div class="demo-hud-meta">
             <strong data-demo-title>{demoPayload[0].title}</strong>
-            <span data-demo-bytes>{demoPayload[0].bytes} · 0 JS imports</span>
+            <span data-demo-bytes>{demoPayload[0].bytes} · 0 imports</span>
           </div>
         </div>
 
         <div class="demo-hud-right">
           <span class="demo-status" data-demo-status role="status" aria-live="polite" hidden></span>
-          <button type="button" class="demo-hud-btn" data-demo-fullscreen title="Toggle fullscreen">Full</button>
-          <button type="button" class="demo-hud-btn" data-demo-audio hidden>Audio</button>
-          <button type="button" class="demo-hud-btn stop" data-demo-stop hidden>Stop</button>
+          <button type="button" class="demo-hud-btn" data-demo-fullscreen title="Toggle fullscreen">full</button>
+          <button type="button" class="demo-hud-btn" data-demo-audio hidden>audio</button>
+          <button type="button" class="demo-hud-btn stop" data-demo-stop hidden>stop</button>
         </div>
       </div>
     </div>
@@ -200,10 +205,14 @@ const bridgeUrl = withBase('/wasm/demos.mjs');
     let mounted: MountedDemo | null = null;
     let launchEpoch = 0;
     let audioBusy = false;
+    let userStopped = false;
+    let autoStarted = false;
+    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     let frameCount = 0;
-    let lastFrameTs = 0;
+    let lastFrameAt = 0;
     let smoothFps = 0;
-    let smoothWasmMs = -1;
+    let smoothWasmMs = 0;
+    let lastHudAt = 0;
 
     const getDemo = (id: DemoSpec['id']) => demos.find((d) => d.id === id) || demos[0];
 
@@ -241,7 +250,7 @@ const bridgeUrl = withBase('/wasm/demos.mjs');
 
     const syncAudioUi = () => {
       const streaming = Boolean(mounted?.isAudioStreaming?.());
-      audioBtn.textContent = streaming ? 'Mute' : 'Audio';
+      audioBtn.textContent = streaming ? 'mute' : 'audio';
       audioBtn.setAttribute('aria-pressed', streaming ? 'true' : 'false');
     };
 
@@ -259,9 +268,10 @@ const bridgeUrl = withBase('/wasm/demos.mjs');
       launchEpoch += 1;
       audioBusy = false;
       frameCount = 0;
-      lastFrameTs = 0;
+      lastFrameAt = 0;
       smoothFps = 0;
-      smoothWasmMs = -1;
+      smoothWasmMs = 0;
+      lastHudAt = 0;
       audioBtn.disabled = false;
       if (mounted) {
         try {
@@ -270,15 +280,15 @@ const bridgeUrl = withBase('/wasm/demos.mjs');
         mounted = null;
       }
       audioBtn.hidden = true;
-      audioBtn.textContent = 'Audio';
+      audioBtn.textContent = 'audio';
       audioBtn.setAttribute('aria-pressed', 'false');
       stopBtn.hidden = true;
       livePill.hidden = true;
       actionsBar.hidden = true;
       launchBtn.hidden = false;
       launchBtn.disabled = false;
-      viewport.dataset.live = 'false';
       mountEl.dataset.live = 'false';
+      viewport.dataset.live = 'false';
       mountEl.replaceChildren();
       poster.hidden = false;
       badgeEl.textContent = '0 imports · idle';
@@ -286,7 +296,8 @@ const bridgeUrl = withBase('/wasm/demos.mjs');
       if (restoreFocus) launchBtn.focus();
     };
 
-    const selectDemo = (id: DemoSpec['id'], focusTab = false) => {
+    const selectDemo = (id: DemoSpec['id'], focusTab = false, autoLaunch = false) => {
+      const shouldRun = autoLaunch || Boolean(mounted);
       stopCurrent(false);
       activeId = id;
       const d = getDemo(id);
@@ -300,38 +311,34 @@ const bridgeUrl = withBase('/wasm/demos.mjs');
       poster.src = d.posterUrl;
       poster.alt = `${d.title} WebGPU poster frame`;
       titleEl.textContent = d.title;
-      bytesEl.textContent = `${d.bytes} · 0 JS imports`;
+      bytesEl.textContent = `${d.bytes} · 0 imports`;
       controlsEl.textContent = d.controls;
       srcPathEl.textContent = d.source;
       renderActions(d);
       renderSnippet(d);
-      window.dispatchEvent(new CustomEvent('fletch:demo-selected', { detail: { uid, id } }));
       if (!isCompact) {
         const url = new URL(window.location.href);
         url.searchParams.set('demo', d.id);
         window.history.replaceState({}, '', url.toString());
       }
+      window.dispatchEvent(new CustomEvent('fletch:demo-selected', { detail: { uid, id: d.id } }));
+      if (shouldRun) {
+        userStopped = false;
+        autoStarted = true;
+        void launchDemo(false);
+      }
     };
 
-    const formatTelemetry = (backend: string) => {
-      const parts = [backend];
-      if (smoothFps > 0) parts.push(`${Math.round(smoothFps)} fps`);
-      if (smoothWasmMs >= 0) parts.push(`${smoothWasmMs.toFixed(1)} ms wasm`);
-      parts.push('0 imp');
-      return parts.join(' · ');
-    };
-
-    const launchDemo = async () => {
+    async function launchDemo(focusCanvas = false) {
       if (mounted || launchBtn.disabled) return;
+      userStopped = false;
+      autoStarted = true;
       const targetId = activeId;
       const myEpoch = ++launchEpoch;
       const d = getDemo(targetId);
       const preferredBackend = backendSel.value || 'auto';
       launchBtn.disabled = true;
       frameCount = 0;
-      lastFrameTs = 0;
-      smoothFps = 0;
-      smoothWasmMs = -1;
       setStatus(`loading ${d.bytes}…`);
       badgeEl.textContent = '0 imports · loading';
 
@@ -350,23 +357,30 @@ const bridgeUrl = withBase('/wasm/demos.mjs');
         const onAudioStop = () => {
           if (myEpoch === launchEpoch && mounted) syncAudioUi();
         };
-        const onFrame = (info?: FrameInfo | number) => {
+        const onFrame = (info?: FrameInfo) => {
           if (myEpoch !== launchEpoch || !mounted) return;
+          frameCount += 1;
           const now = performance.now();
-          if (lastFrameTs > 0) {
-            const dt = now - lastFrameTs;
-            if (dt > 0.5 && dt < 2000) {
-              const instFps = 1000 / dt;
-              smoothFps = smoothFps === 0 ? instFps : smoothFps * 0.85 + instFps * 0.15;
+          if (lastFrameAt > 0) {
+            const dt = now - lastFrameAt;
+            if (dt > 1 && dt < 2000) {
+              const instFps = Math.min(240, 1000 / dt);
+              smoothFps = smoothFps > 0 ? smoothFps * 0.85 + instFps * 0.15 : instFps;
             }
           }
-          lastFrameTs = now;
-          if (info && typeof info === 'object' && typeof info.wasmMs === 'number' && Number.isFinite(info.wasmMs)) {
-            smoothWasmMs = smoothWasmMs < 0 ? info.wasmMs : smoothWasmMs * 0.82 + info.wasmMs * 0.18;
+          lastFrameAt = now;
+          if (typeof info?.wasmMs === 'number' && Number.isFinite(info.wasmMs) && info.wasmMs >= 0) {
+            smoothWasmMs = smoothWasmMs > 0 ? smoothWasmMs * 0.85 + info.wasmMs * 0.15 : info.wasmMs;
           }
-          frameCount += 1;
-          if (frameCount === 1 || frameCount % 15 === 0) {
-            badgeEl.textContent = formatTelemetry(mounted.backend);
+          if (frameCount === 1 || frameCount === 5 || now - lastHudAt >= 250) {
+            lastHudAt = now;
+            if (smoothWasmMs > 0) {
+              badgeEl.textContent = `${mounted.backend} · ${Math.round(smoothFps || 60)} fps · ${smoothWasmMs.toFixed(1)} ms wasm · 0 imp`;
+            } else if (smoothFps > 0) {
+              badgeEl.textContent = `${mounted.backend} · ${Math.round(smoothFps)} fps · 0 imp`;
+            } else {
+              badgeEl.textContent = `${mounted.backend} · 0 imp · f${frameCount}`;
+            }
           }
         };
 
@@ -416,15 +430,15 @@ const bridgeUrl = withBase('/wasm/demos.mjs');
         livePill.hidden = false;
         actionsBar.hidden = !handle.sendAction;
         setStatus(null);
-        viewport.dataset.live = 'true';
         mountEl.dataset.live = 'true';
+        viewport.dataset.live = 'true';
         stopBtn.hidden = false;
-        badgeEl.textContent = formatTelemetry(handle.backend);
+        badgeEl.textContent = `${handle.backend} · 0 imp · live`;
         if (typeof handle.startAudioStream === 'function') {
           audioBtn.hidden = false;
           syncAudioUi();
         }
-        canvas.focus();
+        if (focusCanvas) canvas.focus({ preventScroll: true });
       } catch (err) {
         if (myEpoch !== launchEpoch) return;
         const msg = err instanceof Error ? err.message : String(err);
@@ -434,30 +448,42 @@ const bridgeUrl = withBase('/wasm/demos.mjs');
       } finally {
         if (myEpoch === launchEpoch) launchBtn.disabled = false;
       }
-    };
+    }
 
     const validIds = new Set(demos.map((d) => d.id));
     if (!isCompact) {
       const param = new URLSearchParams(window.location.search).get('demo') as DemoSpec['id'] | null;
       if (param && validIds.has(param) && param !== activeId) {
-        selectDemo(param, false);
+        selectDemo(param, false, false);
       }
     }
     window.addEventListener('fletch:select-demo', (e) => {
-      const raw = (e as CustomEvent<string | { id?: string; uid?: string; launch?: boolean }>).detail;
-      const targetUid = typeof raw === 'object' && raw ? raw.uid : undefined;
-      if (targetUid && targetUid !== uid) return;
-      const id = (typeof raw === 'string' ? raw : raw?.id) as DemoSpec['id'] | undefined;
-      const shouldLaunch = typeof raw === 'object' && Boolean(raw?.launch);
-      if (id && validIds.has(id) && id !== activeId) {
-        selectDemo(id, false);
+      const raw = (e as CustomEvent<string | { uid?: string; id?: string }>).detail;
+      const targetId = typeof raw === 'string'
+        ? (raw as DemoSpec['id'])
+        : raw && (!raw.uid || raw.uid === uid) && raw.id
+          ? (raw.id as DemoSpec['id'])
+          : null;
+      if (targetId && validIds.has(targetId) && targetId !== activeId) {
+        selectDemo(targetId, false, !reducedMotion);
       }
-      if (shouldLaunch) void launchDemo();
     });
     window.addEventListener('fletch:launch-demo', (e) => {
-      const raw = (e as CustomEvent<{ uid?: string } | undefined>).detail;
-      if (raw?.uid && raw.uid !== uid) return;
-      void launchDemo();
+      const detail = (e as CustomEvent<{ uid?: string; id?: string }>).detail;
+      if (detail?.uid && detail.uid !== uid) return;
+      if (detail?.id) {
+        const id = detail.id as DemoSpec['id'];
+        if (validIds.has(id) && id !== activeId) {
+          selectDemo(id, false, true);
+          return;
+        }
+      }
+      if (mounted) {
+        mountEl.querySelector<HTMLCanvasElement>('canvas')?.focus({ preventScroll: true });
+        return;
+      }
+      userStopped = false;
+      void launchDemo(true);
     });
 
     srcToggle.addEventListener('click', () => {
@@ -470,7 +496,7 @@ const bridgeUrl = withBase('/wasm/demos.mjs');
     tabs.forEach((tab, idx) => {
       tab.addEventListener('click', () => {
         const id = tab.dataset.demoTab as DemoSpec['id'];
-        if (id && id !== activeId) selectDemo(id, false);
+        if (id && id !== activeId) selectDemo(id, false, !reducedMotion);
       });
       tab.addEventListener('keydown', (e) => {
         let nextIdx = -1;
@@ -481,7 +507,7 @@ const bridgeUrl = withBase('/wasm/demos.mjs');
         if (nextIdx >= 0) {
           e.preventDefault();
           const nextId = tabs[nextIdx].dataset.demoTab as DemoSpec['id'];
-          if (nextId) selectDemo(nextId, true);
+          if (nextId) selectDemo(nextId, true, !reducedMotion);
         }
       });
     });
@@ -489,22 +515,23 @@ const bridgeUrl = withBase('/wasm/demos.mjs');
     backendSel.addEventListener('change', () => {
       if (mounted) {
         stopCurrent(false);
-        void launchDemo();
+        void launchDemo(false);
       }
     });
 
     viewport.addEventListener('click', (e) => {
       const target = e.target as HTMLElement;
-      if (!mounted && !target.closest('[data-demo-hud]')) void launchDemo();
+      if (!mounted && !target.closest('[data-demo-hud]')) void launchDemo(true);
     });
 
     launchBtn.addEventListener('click', (e) => {
       e.stopPropagation();
-      void launchDemo();
+      void launchDemo(true);
     });
 
     stopBtn.addEventListener('click', (e) => {
       e.stopPropagation();
+      userStopped = true;
       stopCurrent(true);
     });
 
@@ -519,7 +546,7 @@ const bridgeUrl = withBase('/wasm/demos.mjs');
       } catch {}
     });
     document.addEventListener('fullscreenchange', () => {
-      fsBtn.textContent = document.fullscreenElement === viewport ? 'Exit' : 'Full';
+      fsBtn.textContent = document.fullscreenElement === viewport ? 'exit' : 'full';
     });
 
     audioBtn.addEventListener('click', async (e) => {
@@ -551,6 +578,23 @@ const bridgeUrl = withBase('/wasm/demos.mjs');
         syncAudioUi();
       }
     });
+
+    if (!reducedMotion) {
+      if ('IntersectionObserver' in window) {
+        const io = new IntersectionObserver(
+          (entries) => {
+            if (!autoStarted && !userStopped && !mounted && entries.some((en) => en.isIntersecting)) {
+              io.disconnect();
+              void launchDemo(false);
+            }
+          },
+          { threshold: 0.1 },
+        );
+        io.observe(viewport);
+      } else if (!autoStarted && !userStopped && !mounted) {
+        void launchDemo(false);
+      }
+    }
 
     window.addEventListener('pagehide', () => stopCurrent(false));
   });
