@@ -6385,6 +6385,314 @@ test "B20 audit: dynamic contact wake marks static_dirty and 0-contact step adva
     assert !pw.bodies[b.id.to_u64()].is_sleeping && pw.static_dirty
 }
 
+test "audit fix: physics3d_solve_aosoa_block_x8 sanitizes non-finite impulses and negative or NaN friction" {
+    let n = 9u64
+    let nb = 18u64
+    let nan = 0.0f32 / 0.0f32
+    let inf = 1.0f32 / 0.0f32
+    let ia: Vec<u32> = Vec.with_capacity(n)
+    let ib: Vec<u32> = Vec.with_capacity(n)
+    for k in 0..n {
+        ia.push((k * 2u64).to_u32())
+        ib.push((k * 2u64 + 1u64).to_u32())
+    }
+    let inv_ma: Vec<f32> = Vec.filled(n, 1.0f32)
+    let inv_mb: Vec<f32> = Vec.filled(n, 1.0f32)
+    let nx: Vec<f32> = Vec.filled(n, 0.0f32)
+    let ny: Vec<f32> = Vec.filled(n, 1.0f32)
+    let nz: Vec<f32> = Vec.filled(n, 0.0f32)
+    let z: Vec<f32> = Vec.filled(n, 0.0f32)
+    let t1x: Vec<f32> = Vec.filled(n, 1.0f32)
+    let t2z: Vec<f32> = Vec.filled(n, 1.0f32)
+    let inv_k: Vec<f32> = Vec.filled(n, 0.5f32)
+    let sep: Vec<f32> = Vec.filled(n, -0.05f32)
+    let mu: Vec<f32> = Vec.filled(n, 0.5f32)
+    let rest_bias: Vec<f32> = Vec.filled(n, 0.0f32)
+    let jn: Vec<f32> = Vec.filled(n, 0.0f32)
+    let jt1: Vec<f32> = Vec.filled(n, 0.0f32)
+    let jt2: Vec<f32> = Vec.filled(n, 0.0f32)
+    let b_vx: Vec<f32> = Vec.filled(nb, 0.0f32)
+    let b_vy: Vec<f32> = Vec.filled(nb, 0.0f32)
+    let b_vz: Vec<f32> = Vec.filled(nb, 0.0f32)
+    let b_wx: Vec<f32> = Vec.filled(nb, 0.0f32)
+    let b_wy: Vec<f32> = Vec.filled(nb, 0.0f32)
+    let b_wz: Vec<f32> = Vec.filled(nb, 0.0f32)
+
+    // Lane 0 (SIMD): non-finite warm-start impulses.
+    jn[0u64] = nan; jt1[0u64] = inf; jt2[0u64] = -inf
+    // Lane 1 (SIMD): negative friction coefficient with tangential motion.
+    mu[1u64] = -1.0f32; b_vx[2u64] = 5.0f32
+    // Lane 2 (SIMD): NaN friction coefficient with tangential motion.
+    mu[2u64] = nan; b_vx[4u64] = 5.0f32
+    // Lane 7 (SIMD): valid colliding lane (body_b moving down along -ny) must generate positive normal impulse.
+    b_vy[15u64] = -2.0f32
+    // Lane 8 (scalar tail): non-finite impulses and negative friction.
+    jn[8u64] = inf; jt1[8u64] = nan; jt2[8u64] = -inf; mu[8u64] = -0.5f32; b_vx[16u64] = 5.0f32
+
+    let _ = physics3d_solve_aosoa_block_x8(
+        ia, ib, inv_ma, inv_mb, nx, ny, nz,
+        z, z, z, z, z, z,
+        z, z, z, z, z, z,
+        z, z, z, z, z, z,
+        t1x, z, z, z, z, t2z,
+        z, z, z, z, z, z,
+        z, z, z, z, z, z,
+        z, z, z, z, z, z,
+        inv_k, inv_k, inv_k, sep, mu, rest_bias,
+        mut jn, mut jt1, mut jt2,
+        mut b_vx, mut b_vy, mut b_vz,
+        mut b_wx, mut b_wy, mut b_wz,
+        0u64, n, 0.2f32, 1.0f32, 1.0f32, 60.0f32, 4.0f32, false,
+    )
+    for k in 0..n {
+        assert std.f32.is_finite(jn[k]) && jn[k] >= 0.0f32
+        assert std.f32.is_finite(jt1[k]) && std.f32.is_finite(jt2[k])
+    }
+    for bi in 0..nb {
+        assert std.f32.is_finite(b_vx[bi]) && std.f32.is_finite(b_vy[bi]) && std.f32.is_finite(b_vz[bi])
+        assert std.f32.is_finite(b_wx[bi]) && std.f32.is_finite(b_wy[bi]) && std.f32.is_finite(b_wz[bi])
+    }
+    assert jt1[1u64] == 0.0f32 && jt2[1u64] == 0.0f32
+    assert jt1[2u64] == 0.0f32 && jt2[2u64] == 0.0f32
+    assert jt1[8u64] == 0.0f32 && jt2[8u64] == 0.0f32
+    assert jn[7u64] > 0.0f32
+}
+
+test "audit fix: synergy sync_from_physics3d, dyn_dirty cursor fallback, sync_from_graph3d, and sync_to_graph3d parent refresh" {
+    let pw = PhysicsWorld3D.new(math.Vec3.ZERO, 8u64, 16u64)
+    let bid = pw.spawn(Body3DDef.static_box(math.Vec3.ZERO, math.Vec3.ONE))
+    let cw = CollisionWorld3D.new(8u64)
+    let tf = fletch_3d.TerrainField.flat(5u32, 5u32, 1.0f32, math.Vec3.new(-2.0f32, 0.0f32, -2.0f32), 0.0f32)
+    let hfid = cw.register_heightfield(move tf)
+    let c_box = cw.spawn(Collider3DDef.static_box(math.Vec3.ZERO, math.Vec3.ONE))
+    cw.slots[c_box.id.to_u64()].owner_body = bid
+    let hf_def = Collider3DDef.static_heightfield(math.Vec3.ZERO, hfid)
+    hf_def.owner_body = bid
+    let _c_hf = cw.spawn(hf_def)
+    cw.sync_broadphase()
+    assert cw.static_hf_collider_count == 1u64
+
+    // .Static -> .Dynamic updates static_hf_collider_count and inserts into dyn_bvh without sync_broadphase().
+    assert pw.set_body_kind(bid, .Dynamic, 1.0f32)
+    pw.set_position(bid, math.Vec3.new(10.0f32, 0.0f32, 0.0f32))
+    let _ = cw.sync_from_physics3d(pw)
+    assert cw.static_hf_collider_count == 0u64
+    let r_dyn = cw.trace_ray(math.Vec3.new(10.0f32, 5.0f32, 0.0f32), math.Vec3.Y.neg(), 10.0f32, QueryFilter3D.default())
+    assert r_dyn.hit && r_dyn.collider == c_box
+
+    // Dirty dyn_bvh fallback finds a dynamic slot moved without updating dyn_bvh.
+    cw.slots[c_box.id.to_u64()].pos = math.Vec3.new(30.0f32, 0.0f32, 0.0f32)
+    cw.slots[c_box.id.to_u64()].aabb_min.x = 29.0f32; cw.slots[c_box.id.to_u64()].aabb_max.x = 31.0f32
+    cw.dyn_dirty = true
+    let r_dirty = cw.trace_ray(math.Vec3.new(30.0f32, 5.0f32, 0.0f32), math.Vec3.Y.neg(), 10.0f32, QueryFilter3D.default())
+    assert r_dirty.hit && r_dirty.collider == c_box
+    cw.sync_broadphase()
+
+    // .Dynamic -> .Static restores static_hf_collider_count and removes from dyn_bvh.
+    assert pw.set_body_kind(bid, .Static, 0.0f32)
+    let _ = cw.sync_from_physics3d(pw)
+    assert cw.static_hf_collider_count == 1u64
+
+    // sync_from_graph3d updates dyn_bvh for moved dynamic collider without sync_broadphase().
+    let g_fg = fletch_core.TransformGraph3D.new()
+    let n_fg = g_fg.spawn(fletch_core.Transform3D.from_trs(math.Vec3.ZERO, math.Quat.IDENTITY, math.Vec3.ONE))
+    let _ = g_fg.update_world_transforms()
+    let d_fg = Collider3DDef.static_box(math.Vec3.ZERO, math.Vec3.ONE)
+    d_fg.motion = .Dynamic
+    let c_fg = cw.spawn(d_fg)
+    cw.slots[c_fg.id.to_u64()].owner_node = n_fg
+    cw.sync_broadphase()
+    assert g_fg.set_local(n_fg, fletch_core.Transform3D.from_trs(math.Vec3.new(50.0f32, 0.0f32, 0.0f32), math.Quat.IDENTITY, math.Vec3.ONE))
+    let _ = cw.sync_from_graph3d(mut g_fg)
+    let r_fg = cw.trace_ray(math.Vec3.new(50.0f32, 5.0f32, 0.0f32), math.Vec3.Y.neg(), 10.0f32, QueryFilter3D.default())
+    assert r_fg.hit && r_fg.collider == c_fg
+
+    // sync_to_graph3d refreshes stale parent world transform before writing child local pose.
+    let g_tg = fletch_core.TransformGraph3D.new()
+    let p_tg = g_tg.spawn(fletch_core.Transform3D.from_trs(math.Vec3.ZERO, math.Quat.IDENTITY, math.Vec3.ONE))
+    let ch_tg = g_tg.spawn_child(p_tg, fletch_core.Transform3D.from_trs(math.Vec3.ZERO, math.Quat.IDENTITY, math.Vec3.ONE))
+    let _ = g_tg.update_world_transforms()
+    // Move parent WITHOUT calling update_world_transforms().
+    assert g_tg.set_local(p_tg, fletch_core.Transform3D.from_trs(math.Vec3.new(10.0f32, 0.0f32, 0.0f32), math.Quat.IDENTITY, math.Vec3.ONE))
+    let cw_tg = CollisionWorld3D.new(4u64)
+    let col_ch = cw_tg.spawn(Collider3DDef.static_box(math.Vec3.new(12.0f32, 0.0f32, 0.0f32), math.Vec3.ONE))
+    cw_tg.slots[col_ch.id.to_u64()].owner_node = ch_tg
+    assert cw_tg.sync_to_graph3d(mut g_tg) == 1u64
+    let wm_ch = g_tg.world_matrix(ch_tg).unwrap_or(math.Mat4.IDENTITY)
+    assert approx_eq(wm_ch.w_axis.x, 12.0f32, 1e-4f32)
+}
+
+test "audit fix: tiny positive Sphere and Capsule radii preserved without 0.35 phantom inflation" {
+    let cap_tiny = Capsule3D.new(math.Vec3.ZERO, 0.002f32, 0.0005f32)
+    assert approx_eq(cap_tiny.radius, 0.0005f32, 1e-7f32)
+    let (sr, sh) = capsule_safe_rh(cap_tiny)
+    assert approx_eq(sr, 0.0005f32, 1e-7f32) && sh >= 0.001f32
+
+    // Flat TriMesh at y = 0.
+    let tp: [math.Vec3; 4] = [
+        math.Vec3.new(-4.0f32, 0.0f32, -4.0f32),
+        math.Vec3.new(-4.0f32, 0.0f32, 4.0f32),
+        math.Vec3.new(4.0f32, 0.0f32, 4.0f32),
+        math.Vec3.new(4.0f32, 0.0f32, -4.0f32),
+    ]
+    let ti: [u32; 6] = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    let cw_tm = CollisionWorld3D.new(4u64)
+    let tid = cw_tm.register_trimesh(fletch_3d.Bvh3D.build_triangles(tp, ti))
+    let _ = cw_tm.spawn(Collider3DDef.static_trimesh(math.Vec3.ZERO, tid))
+    cw_tm.sync_broadphase()
+
+    let pw_sp_far = PhysicsWorld3D.new(math.Vec3.ZERO, 4u64, 16u64)
+    let _ = pw_sp_far.spawn(Body3DDef.sphere(math.Vec3.new(0.0f32, 0.02f32, 0.0f32), 0.0005f32, 1.0f32))
+    assert pw_sp_far.step_with_collision(mut cw_tm, 1.0f32 / 60.0f32, 4u32).world_contact_count == 0u32
+    let pw_sp_hit = PhysicsWorld3D.new(math.Vec3.ZERO, 4u64, 16u64)
+    let _ = pw_sp_hit.spawn(Body3DDef.sphere(math.Vec3.new(0.0f32, 0.0002f32, 0.0f32), 0.0005f32, 1.0f32))
+    assert pw_sp_hit.step_with_collision(mut cw_tm, 1.0f32 / 60.0f32, 4u32).world_contact_count > 0u32
+
+    // Flat Heightfield at y = 0 with tiny upright Capsule.
+    let cw_hf = CollisionWorld3D.new(4u64)
+    let hfid = cw_hf.register_heightfield(fletch_3d.TerrainField.flat(9u32, 9u32, 1.0f32, math.Vec3.ZERO, 0.0f32))
+    let _ = cw_hf.spawn(Collider3DDef.static_heightfield(math.Vec3.ZERO, hfid))
+    cw_hf.sync_broadphase()
+
+    let pw_cf = PhysicsWorld3D.new(math.Vec3.ZERO, 4u64, 16u64)
+    let _ = pw_cf.spawn(Body3DDef { kind: .Dynamic, shape: .Capsule { radius: 0.0005f32, half_height: 0.001f32 }, pos: math.Vec3.new(4.0f32, 0.02f32, 4.0f32), mass: 1.0f32 })
+    assert pw_cf.step_with_collision(mut cw_hf, 1.0f32 / 60.0f32, 4u32).world_contact_count == 0u32
+    let pw_ch = PhysicsWorld3D.new(math.Vec3.ZERO, 4u64, 16u64)
+    let _ = pw_ch.spawn(Body3DDef { kind: .Dynamic, shape: .Capsule { radius: 0.0005f32, half_height: 0.001f32 }, pos: math.Vec3.new(4.0f32, 0.0012f32, 4.0f32), mass: 1.0f32 })
+    assert pw_ch.step_with_collision(mut cw_hf, 1.0f32 / 60.0f32, 4u32).world_contact_count > 0u32
+}
+
+test "audit fix: CharacterState3D huge wish_vel stays finite and Cloth3D skips off-heightfield snap" {
+    let cw = CollisionWorld3D.new(8u64)
+    cw.sync_broadphase()
+    let ch = CharacterState3D.at(math.Vec3.ZERO)
+    let cfg = CharacterConfig3D.default()
+    cfg.up_axis = math.Vec3.new(1.0f32, 1.0f32, 0.0f32).normalize_or_zero()
+    let inp = CharacterInput3D { wish_vel: math.Vec3.new(3.0e38f32, 3.0e38f32, 0.0f32), jump_pressed: false, jump_held: false }
+    let _ = ch.step_in_world(cfg, inp, cw, QueryFilter3D.default(), 1.0f32 / 60.0f32)
+    assert ch.vel.is_finite() && ch.pos.is_finite()
+
+    // Place cloth at x=0 overlapping a static box at y=[-1, 0], while heightfield sits far away at x=[10, 14], height=5.
+    let pw = PhysicsWorld3D.new(math.Vec3.ZERO, 4u64, 16u64)
+    let cw_cl = CollisionWorld3D.new(8u64)
+    let _ = cw_cl.spawn(Collider3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(2.0f32, 0.5f32, 2.0f32)))
+    let hfid = cw_cl.register_heightfield(fletch_3d.TerrainField.flat(5u32, 5u32, 1.0f32, math.Vec3.new(10.0f32, 0.0f32, 10.0f32), 5.0f32))
+    let _ = cw_cl.spawn(Collider3DDef.static_heightfield(math.Vec3.ZERO, hfid))
+    cw_cl.sync_broadphase()
+    let cloth = Cloth3D.grid(2u32, 2u32, 0.5f32, math.Vec3.new(0.0f32, 0.05f32, 0.0f32), math.Vec3.X, math.Vec3.Z, 0.01f32, 0.01f32, 0.0f32)
+    let cl_cfg = ClothConfig3D.default()
+    cl_cfg.gravity = math.Vec3.ZERO
+    cloth.step_in_physics_world(1.0f32 / 60.0f32, cl_cfg, mut pw, cw_cl, QueryFilter3D.default(), 0.1f32)
+    for pi in 0..cloth.particle_count() {
+        let p = cloth.pos[pi]
+        assert p.is_finite() && p.y < 1.0f32
+    }
+}
+
+test "audit fix: SwingTwist twist limits wrap shortest arc across +-pi" {
+    for mode in 0..2u64 {
+        let pw = PhysicsWorld3D.new(math.Vec3.ZERO, 4u64, 16u64)
+        pw.set_tgs_solver_enabled(mode == 1u64)
+        let b = pw.spawn(Body3DDef.box_dyn(math.Vec3.ZERO, math.Vec3.splat(0.5f32), 1.0f32))
+        let _ = pw.add_joint(Joint3DDef {
+            kind: .SwingTwist,
+            body_a: Body3DId.NONE,
+            body_b: b,
+            local_anchor_a: math.Vec3.ZERO,
+            local_anchor_b: math.Vec3.ZERO,
+            local_axis_a: math.Vec3.X,
+            local_axis_b: math.Vec3.X,
+            enable_limits: true,
+            swing_limit_y: 1.0f32,
+            swing_limit_z: 1.0f32,
+            twist_lower: 0.5f32,
+            twist_upper: 3.1f32,
+        })
+        // Rotate AFTER bind capture so relative twist is -3.12 rad (+3.163 rad wrapped), just past twist_upper = 3.1 rad.
+        let q0 = math.Quat.from_rotation_x(-3.12f32)
+        pw.set_rotation(b, q0)
+        let y0_z = q0.mul_vec3(math.Vec3.Y).z
+        let _ = pw.step(1.0f32 / 60.0f32, 6u32)
+        let w_ang = pw.angular_velocity(b).unwrap_or(math.Vec3.ZERO)
+        if mode == 0u64 {
+            assert w_ang.is_finite() && w_ang.x < -0.1f32
+            let _ = pw.step(1.0f32 / 60.0f32, 6u32)
+        }
+        let q1 = pw.rotation(b).unwrap_or(math.Quat.IDENTITY)
+        let y1_z = q1.mul_vec3(math.Vec3.Y).z
+        assert y1_z > y0_z + 0.001f32
+    }
+}
+
+test "audit fix: sleep gate and PhysicsSnapshot3D validation hardening" {
+    let pw = PhysicsWorld3D.new(math.Vec3.new(0.0f32, -9.81f32, 0.0f32), 8u64, 32u64)
+    pw.set_tgs_solver_enabled(true)
+    pw.set_speculative_margin(0.0f32)
+    pw.set_sleep_enabled(false)
+    let dyn_b = pw.spawn(Body3DDef.box_dyn(math.Vec3.new(0.0f32, 0.45f32, 0.0f32), math.Vec3.splat(0.5f32), 1.0f32))
+    let st_b = pw.spawn(Body3DDef.static_box(math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Vec3.new(5.0f32, 0.5f32, 5.0f32)))
+    pw.set_body_sleep_state(dyn_b, true)
+    assert !pw.bodies[dyn_b.id.to_u64()].is_sleeping
+    let _ = pw.step(1.0f32 / 60.0f32, 6u32)
+    let _ = pw.step(1.0f32 / 60.0f32, 6u32)
+
+    let ok = pw.capture_snapshot()
+    assert ok.checksum() == pw.state_checksum() && ok.rc_contact_count > 0u64 && ok.mc_indices.len() > 0u64
+
+    // 1. Dynamic sleeping while enable_sleep == false.
+    let bad_slp = pw.capture_snapshot()
+    bad_slp.bodies[dyn_b.id.to_u64()].is_sleeping = true
+    assert !pw.restore_snapshot(bad_slp) && PhysicsSnapshot3D.from_bytes(bad_slp.to_bytes()) is .None
+
+    // 2. Static body with non-zero linear or angular velocity.
+    let bad_sv = pw.capture_snapshot()
+    bad_sv.bodies[st_b.id.to_u64()].vel = math.Vec3.new(0.25f32, 0.0f32, 0.0f32)
+    assert !pw.restore_snapshot(bad_sv) && PhysicsSnapshot3D.from_bytes(bad_sv.to_bytes()) is .None
+    let bad_sw = pw.capture_snapshot()
+    bad_sw.bodies[st_b.id.to_u64()].ang_vel = math.Vec3.new(0.0f32, 0.25f32, 0.0f32)
+    assert !pw.restore_snapshot(bad_sw) && PhysicsSnapshot3D.from_bytes(bad_sw.to_bytes()) is .None
+
+    // 3. Negative mc_jn rejected by both restore_snapshot and from_bytes.
+    let bad_jn = pw.capture_snapshot()
+    bad_jn.mc_jn[0u64] = -0.1f32
+    assert !pw.restore_snapshot(bad_jn) && PhysicsSnapshot3D.from_bytes(bad_jn.to_bytes()) is .None
+
+    // 4. Unsorted unique mc_indices rejected by both restore_snapshot and from_bytes.
+    let bad_ord = pw.capture_snapshot()
+    bad_ord.mc_indices.clear(); bad_ord.mc_keys.clear(); bad_ord.mc_gen_a.clear(); bad_ord.mc_gen_b.clear(); bad_ord.mc_stamps.clear(); bad_ord.mc_cnt.clear()
+    bad_ord.mc_lx.clear(); bad_ord.mc_ly.clear(); bad_ord.mc_lz.clear(); bad_ord.mc_jn.clear(); bad_ord.mc_jtx.clear(); bad_ord.mc_jty.clear(); bad_ord.mc_jtz.clear()
+    bad_ord.mc_indices.push(1u32); bad_ord.mc_indices.push(0u32)
+    bad_ord.mc_keys.push(2u64); bad_ord.mc_keys.push(1u64)
+    bad_ord.mc_gen_a.push(1u32); bad_ord.mc_gen_a.push(1u32)
+    bad_ord.mc_gen_b.push(1u32); bad_ord.mc_gen_b.push(1u32)
+    bad_ord.mc_stamps.push(bad_ord.mc_stamp); bad_ord.mc_stamps.push(bad_ord.mc_stamp)
+    bad_ord.mc_cnt.push(0u8); bad_ord.mc_cnt.push(0u8)
+    for _m in 0..8u64 {
+        bad_ord.mc_lx.push(0.0f32); bad_ord.mc_ly.push(0.0f32); bad_ord.mc_lz.push(0.0f32)
+        bad_ord.mc_jn.push(0.0f32); bad_ord.mc_jtx.push(0.0f32); bad_ord.mc_jty.push(0.0f32); bad_ord.mc_jtz.push(0.0f32)
+    }
+    assert !pw.restore_snapshot(bad_ord) && PhysicsSnapshot3D.from_bytes(bad_ord.to_bytes()) is .None
+
+    // 5. rc_contacts: zero-length normal, flipped is_sensor, and OOB id with gen == 0.
+    let bad_n = pw.capture_snapshot()
+    bad_n.rc_contacts[0u64].normal = math.Vec3.ZERO
+    assert !pw.restore_snapshot(bad_n) && PhysicsSnapshot3D.from_bytes(bad_n.to_bytes()) is .None
+    let bad_sens = pw.capture_snapshot()
+    bad_sens.rc_contacts[0u64].is_sensor = !bad_sens.rc_contacts[0u64].is_sensor
+    assert !pw.restore_snapshot(bad_sens) && PhysicsSnapshot3D.from_bytes(bad_sens.to_bytes()) is .None
+    let bad_oob = pw.capture_snapshot()
+    bad_oob.rc_contacts[0u64].body_a = Body3DId { id: 999u32, gen: 0u32 }
+    assert !pw.restore_snapshot(bad_oob) && PhysicsSnapshot3D.from_bytes(bad_oob.to_bytes()) is .None
+
+    // 6. Extreme Shape3D extent and inv_inertia_local.
+    let bad_sh = pw.capture_snapshot()
+    bad_sh.bodies[st_b.id.to_u64()].shape = .Box { half_extents: math.Vec3.splat(1.0e6f32) }
+    assert !pw.restore_snapshot(bad_sh) && PhysicsSnapshot3D.from_bytes(bad_sh.to_bytes()) is .None
+    let bad_ii = pw.capture_snapshot()
+    bad_ii.bodies[dyn_b.id.to_u64()].inv_inertia_local = math.Vec3.splat(1.0e12f32)
+    assert !pw.restore_snapshot(bad_ii) && PhysicsSnapshot3D.from_bytes(bad_ii.to_bytes()) is .None
+}
+
 
 
 

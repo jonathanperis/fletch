@@ -4112,6 +4112,8 @@ priv fn WorldBvhCursor3D.new(w: view CollisionWorld3D) -> WorldBvhCursor3D {
         WorldBvhCursor3D { phase: 0u8, s_sp: 1u64, d_sp: 0u64, leaf_cur: 0u64, leaf_end: 0u64, scan_i: 0u64, s_stack, d_stack }
     } else if w.static_dirty {
         WorldBvhCursor3D { phase: 1u8, s_sp: 0u64, d_sp: 0u64, leaf_cur: 0u64, leaf_end: 0u64, scan_i: 0u64, s_stack, d_stack }
+    } else if w.dyn_dirty {
+        WorldBvhCursor3D { phase: 4u8, s_sp: 0u64, d_sp: 0u64, leaf_cur: 0u64, leaf_end: 0u64, scan_i: 0u64, s_stack, d_stack }
     } else if w.dyn_bvh.root != DYN_BVH_NONE && w.dyn_bvh.nodes.len() > 0u64 {
         d_stack[0u64] = w.dyn_bvh.root
         WorldBvhCursor3D { phase: 2u8, s_sp: 0u64, d_sp: 1u64, leaf_cur: 0u64, leaf_end: 0u64, scan_i: 0u64, s_stack, d_stack }
@@ -4189,7 +4191,9 @@ priv fn col_ray_aabb_slab_prep_f64(
 priv fn WorldBvhCursor3D.new_dyn_only(w: view CollisionWorld3D) -> WorldBvhCursor3D {
     let s_stack: [u32; 64] = [0u32; 64]
     let d_stack: [u32; 64] = [0u32; 64]
-    if w.dyn_bvh.root != DYN_BVH_NONE && w.dyn_bvh.nodes.len() > 0u64 {
+    if w.dyn_dirty {
+        WorldBvhCursor3D { phase: 4u8, s_sp: 0u64, d_sp: 0u64, leaf_cur: 0u64, leaf_end: 0u64, scan_i: 0u64, s_stack, d_stack }
+    } else if w.dyn_bvh.root != DYN_BVH_NONE && w.dyn_bvh.nodes.len() > 0u64 {
         d_stack[0u64] = w.dyn_bvh.root
         WorldBvhCursor3D { phase: 2u8, s_sp: 0u64, d_sp: 1u64, leaf_cur: 0u64, leaf_end: 0u64, scan_i: 0u64, s_stack, d_stack }
     } else {
@@ -4198,7 +4202,10 @@ priv fn WorldBvhCursor3D.new_dyn_only(w: view CollisionWorld3D) -> WorldBvhCurso
 }
 
 priv fn WorldBvhCursor3D.enter_dyn(mut c: WorldBvhCursor3D, w: view CollisionWorld3D) {
-    if w.dyn_bvh.root != DYN_BVH_NONE && w.dyn_bvh.nodes.len() > 0u64 {
+    if w.dyn_dirty {
+        c.phase = 4u8
+        c.scan_i = 0u64
+    } else if w.dyn_bvh.root != DYN_BVH_NONE && w.dyn_bvh.nodes.len() > 0u64 {
         c.phase = 2u8
         c.d_sp = 1u64
         c.d_stack[0u64] = w.dyn_bvh.root
@@ -4285,6 +4292,17 @@ priv fn WorldBvhCursor3D.next_aabb(
                     c.d_sp = c.d_sp + 2u64
                 }
             }
+        } else if c.phase == 4u8 {
+            while c.scan_i < slot_len {
+                let i = c.scan_i
+                c.scan_i = c.scan_i + 1u64
+                let s = w.slots[i]
+                if s.alive && s.motion != .Static && !s.filter.is_disabled() && aabb_overlaps_3d(s.aabb_min, s.aabb_max, q_min, q_max) {
+                    return .Some(i)
+                }
+            }
+            c.phase = 3u8
+            return .None
         } else {
             return .None
         }
@@ -4404,6 +4422,18 @@ priv fn WorldBvhCursor3D.next_ray(
                     }
                 }
             }
+        } else if c.phase == 4u8 {
+            while c.scan_i < slot_len {
+                let i = c.scan_i
+                c.scan_i = c.scan_i + 1u64
+                let s = w.slots[i]
+                if s.alive && s.motion != .Static && !s.filter.is_disabled() {
+                    let (sh, ste, stx) = col_ray_aabb_slab_prep_f64(o64, prep, dv_sub(dv_from_v3(s.aabb_min), he), dv_add(dv_from_v3(s.aabb_max), he), max_t)
+                    if sh { return .Some((i, ste, stx)) }
+                }
+            }
+            c.phase = 3u8
+            return .None
         } else {
             return .None
         }
@@ -4491,6 +4521,17 @@ priv fn WorldBvhCursor3D.next_dist(
                     c.d_sp = c.d_sp + 2u64
                 }
             }
+        } else if c.phase == 4u8 {
+            while c.scan_i < slot_len {
+                let i = c.scan_i
+                c.scan_i = c.scan_i + 1u64
+                let s = w.slots[i]
+                if s.alive && s.motion != .Static && !s.filter.is_disabled() {
+                    return .Some(i)
+                }
+            }
+            c.phase = 3u8
+            return .None
         } else {
             return .None
         }
