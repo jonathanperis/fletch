@@ -11,6 +11,11 @@ priv const MAX_OGG_PAYLOAD_BYTES: u64 = 64u64 * 1024u64 * 1024u64
 priv const MAX_VORBIS_CODEBOOKS: u64 = 256u64
 priv const MAX_VORBIS_ENTRIES: u64 = 65536u64
 priv const MAX_VORBIS_DIM: u64 = 64u64
+priv const MAX_VORBIS_TRIE_NODES: u64 = 262144u64
+priv const MAX_VORBIS_MULTS: u64 = 262144u64
+// Aggregate budget across all codebooks in a stream (~8.6 MB for trie + mults, <16 MB with fast_sym/flat_vq).
+priv const MAX_VORBIS_TOTAL_TRIE_NODES: u64 = 524288u64
+priv const MAX_VORBIS_TOTAL_MULTS: u64 = 524288u64
 priv const MAX_VORBIS_CHANNELS: u64 = 8u64
 priv const MAX_VORBIS_BLOCKSIZE: u64 = 8192u64
 priv const MAX_VORBIS_FRAMES: u64 = 48000u64 * 1200u64
@@ -80,7 +85,7 @@ priv fn ogg_i64_le(bytes: [u8], off: u64) -> i64 {
 
 priv fn parse_ogg_packets(bytes: [u8]) -> (Vec<u8>, Vec<u64>, i64) fails { AudioError } {
     if bytes.len() < 27u64 { fail AudioError.InvalidOgg }
-    let packet_bytes: Vec<u8> = Vec.with_capacity_u8(bytes.len())
+    let packet_bytes: Vec<u8> = Vec.with_capacity_u8(std.num.min(bytes.len(), MAX_OGG_PAYLOAD_BYTES))
     let packet_offs: Vec<u64> = [0u64]
     let cur_len: u64 = 0u64
     let pos: u64 = 0u64
@@ -323,14 +328,16 @@ priv fn HuffTrie.new() -> HuffTrie {
     }
 }
 
-priv fn HuffTrie.insert(mut t: HuffTrie, code_msb: u32, len: u32, symbol: i32) {
-    if len == 0u32 || len > 32u32 { return }
+priv fn HuffTrie.insert(mut t: HuffTrie, code_msb: u32, len: u32, symbol: i32, max_nodes: u64) -> bool {
+    if len == 0u32 || len > 32u32 { return true }
+    if t.left.len() == 0u64 || t.left.len() > max_nodes { return false }
     let node: u64 = 0u64
     for i in 0..len {
         let shift = len - 1u32 - i
         let bit = (code_msb >> shift) & 1u32
         let next = if bit == 0u32 { t.left[node] } else { t.right[node] }
         if next < 0 {
+            if t.left.len() >= max_nodes { return false }
             let new_idx = t.left.len().to_i32()
             t.left.push(-1)
             t.right.push(-1)
@@ -356,6 +363,7 @@ priv fn HuffTrie.insert(mut t: HuffTrie, code_msb: u32, len: u32, symbol: i32) {
             t.fast_len[idx] = len_u8
         }
     }
+    true
 }
 
 @overflow(wrap)
@@ -396,7 +404,8 @@ priv fn HuffTrie.decode_cur(t: view HuffTrie, mut bc: BitCursor, data: [u8]) -> 
 
 // Exact Vorbis I canonical codeword assignment (spec section 3.2.1):
 // assigns each symbol to the leftmost completely empty subtree of depth L.
-priv fn build_huff_trie_exact(lengths: [u8]) -> HuffTrie fails { AudioError } {
+priv fn build_huff_trie_exact(lengths: [u8], max_nodes: u64) -> HuffTrie fails { AudioError } {
+    if max_nodes == 0u64 { fail AudioError.UnsupportedFormat }
     let trie = HuffTrie.new()
     let used: u64 = 0u64
     let single_sym: i32 = -1
@@ -408,7 +417,9 @@ priv fn build_huff_trie_exact(lengths: [u8]) -> HuffTrie fails { AudioError } {
     }
     if used == 0u64 { return trie }
     if used == 1u64 {
-        trie.insert(0u32, lengths[single_sym.to_u64()].to_u32(), single_sym)
+        if !trie.insert(0u32, lengths[single_sym.to_u64()].to_u32(), single_sym, max_nodes) {
+            fail AudioError.UnsupportedFormat
+        }
         return trie
     }
     let avail: [u32; 33] = [0u32; 33]
@@ -425,7 +436,9 @@ priv fn build_huff_trie_exact(lengths: [u8]) -> HuffTrie fails { AudioError } {
                     avail[j] = 1u32 << (32u32 - j.to_u32())
                     has_avail[j] = true
                 }
-                trie.insert(0u32, z, i.to_i32())
+                if !trie.insert(0u32, z, i.to_i32(), max_nodes) {
+                    fail AudioError.UnsupportedFormat
+                }
             } else {
                 let y = zi
                 while y > 0u64 && !has_avail[y] {
@@ -441,7 +454,9 @@ priv fn build_huff_trie_exact(lengths: [u8]) -> HuffTrie fails { AudioError } {
                     j += 1u64
                 }
                 let code = if z == 32u32 { res } else { res >> (32u32 - z) }
-                trie.insert(code, z, i.to_i32())
+                if !trie.insert(code, z, i.to_i32(), max_nodes) {
+                    fail AudioError.UnsupportedFormat
+                }
             }
         }
     }
@@ -505,7 +520,8 @@ priv fn VorbisCodebook.decode_vq_cur(cb: view VorbisCodebook, mut bc: BitCursor,
     }
 }
 
-priv fn parse_codebook(mut br: BitReader) -> VorbisCodebook fails { AudioError } {
+priv fn parse_codebook(mut br: BitReader, max_trie_nodes: u64, max_mults: u64) -> VorbisCodebook fails { AudioError } {
+    if max_trie_nodes == 0u64 { fail AudioError.UnsupportedFormat }
     if br.read_bits(24u32) != 0x564342u32 { fail AudioError.InvalidOgg }
     let dim = br.read_bits(16u32).to_u64()
     let entries = br.read_bits(24u32).to_u64()
@@ -536,8 +552,8 @@ priv fn parse_codebook(mut br: BitReader) -> VorbisCodebook fails { AudioError }
             }
         }
     }
-    let trie = build_huff_trie_exact(lengths)?
-    if trie.left.len() > 262144u64 { fail AudioError.UnsupportedFormat }
+    let trie_cap = std.num.min(MAX_VORBIS_TRIE_NODES, max_trie_nodes)
+    let trie = build_huff_trie_exact(lengths, trie_cap)?
     let lookup_type = br.read_bits(4u32)
     let min_val = 0.0f32
     let delta_val = 0.0f32
@@ -552,7 +568,7 @@ priv fn parse_codebook(mut br: BitReader) -> VorbisCodebook fails { AudioError }
         let val_bits = br.read_bits(4u32) + 1u32
         seq_p = br.read_bit() != 0u32
         lookup_values = if lookup_type == 1u32 { lookup1_values(entries, dim) } else { entries * dim }
-        if lookup_values > 262144u64 { fail AudioError.UnsupportedFormat }
+        if lookup_values > MAX_VORBIS_MULTS || lookup_values > max_mults { fail AudioError.UnsupportedFormat }
         let init_cap = if lookup_values > 1024u64 { 1024u64 } else { lookup_values }
         mults.reserve(init_cap)
         for _i in 0..lookup_values {
@@ -1422,7 +1438,17 @@ pub fn OggStream.open(bytes: [u8]) -> OggStream fails { AudioError } {
     let cb_count = br.read_bits(8u32).to_u64() + 1u64
     if cb_count > MAX_VORBIS_CODEBOOKS { fail AudioError.UnsupportedFormat }
     let codebooks: Vec<VorbisCodebook> = Vec.with_capacity(cb_count)
-    for _i in 0..cb_count { codebooks.push(parse_codebook(mut br)?) }
+    let rem_trie_nodes = MAX_VORBIS_TOTAL_TRIE_NODES
+    let rem_mults = MAX_VORBIS_TOTAL_MULTS
+    for _i in 0..cb_count {
+        let cb = parse_codebook(mut br, rem_trie_nodes, rem_mults)?
+        if cb.trie.left.len() > rem_trie_nodes || cb.mults.len() > rem_mults {
+            fail AudioError.UnsupportedFormat
+        }
+        rem_trie_nodes = rem_trie_nodes - cb.trie.left.len()
+        rem_mults = rem_mults - cb.mults.len()
+        codebooks.push(move cb)
+    }
 
     let time_count = br.read_bits(6u32).to_u64() + 1u64
     for _i in 0..time_count {
