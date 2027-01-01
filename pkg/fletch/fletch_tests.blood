@@ -1892,4 +1892,66 @@ test "B18P2 MSAA 2x sample cap, finite HDR resolve, and unload_shader_3d flush" 
     }
 }
 
+test "SoftwareRenderer clamps CSM map_size, reuses skin scratch across mesh sizes, and GridAStar caps cells" {
+    let r = SoftwareRenderer.new(64u32, 64u32)
+    let hi_csm = fletch_3d.CsmShadowConfig {
+        cascade0: fletch_3d.ShadowConfig { light_vp: math.Mat4.IDENTITY, map_size: 4096u32, bias: 0.002f32, strength: 0.5f32, enabled: true },
+        cascade1: fletch_3d.ShadowConfig { light_vp: math.Mat4.IDENTITY, map_size: 8u32, bias: 0.004f32, strength: 0.7f32, enabled: true },
+        split_dist: 12.0f32,
+        pcss_radius: 0.0f32,
+        enabled: true,
+    }
+    r.begin_shadow_cascade_3d(0u32, hi_csm)
+    assert r.shadow_cfg.map_size == 2048u32
+    assert r.csm_cfg.cascade0.map_size == 2048u32 && r.csm_cfg.cascade1.map_size == 2048u32
+    r.end_shadow_pass_3d()
+
+    let lo_csm = fletch_3d.CsmShadowConfig {
+        cascade0: fletch_3d.ShadowConfig { light_vp: math.Mat4.IDENTITY, map_size: 4u32, bias: 0.002f32, strength: 0.5f32, enabled: true },
+        cascade1: fletch_3d.ShadowConfig { light_vp: math.Mat4.IDENTITY, map_size: 8u32, bias: 0.004f32, strength: 0.7f32, enabled: true },
+        split_dist: 12.0f32,
+        pcss_radius: 0.0f32,
+        enabled: true,
+    }
+    r.begin_shadow_cascade_3d(1u32, lo_csm)
+    assert r.shadow_cfg.map_size == 32u32
+    r.end_shadow_pass_3d()
+
+    // Reusing skin scratch across alternating 6-vert (tangents) and 3-vert (no tangents) meshes keeps high-water buffers.
+    let v_big: Vec<fletch_3d.Vertex3D> = Vec.filled(6u64, fletch_3d.Vertex3D.new(math.Vec3.ZERO, math.Vec3.Z, math.Vec2.ZERO, fletch_core.WHITE))
+    let t_big: Vec<math.Vec4> = Vec.filled(6u64, math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32))
+    let i_big: Vec<u32> = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32]
+    let m_big = r.load_mesh_gpu(fletch_3d.Mesh3D { vertices: v_big, tangents: t_big, indices: i_big })
+    let j_big: Vec<u8> = Vec.filled(24u64, 0u8)
+    let w_big: Vec<f32> = []
+    for _k in 0..6u64 { w_big.push(1.0f32); w_big.push(0.0f32); w_big.push(0.0f32); w_big.push(0.0f32) }
+    assert r.set_mesh_gpu_skin(m_big, j_big, w_big)
+
+    let v_sm: Vec<fletch_3d.Vertex3D> = Vec.filled(3u64, fletch_3d.Vertex3D.new(math.Vec3.ZERO, math.Vec3.Z, math.Vec2.ZERO, fletch_core.WHITE))
+    let t_empty: Vec<math.Vec4> = []
+    let i_sm: Vec<u32> = [0u32, 1u32, 2u32]
+    let m_sm = r.load_mesh_gpu(fletch_3d.Mesh3D { vertices: v_sm, tangents: t_empty, indices: i_sm })
+    let j_sm: Vec<u8> = Vec.filled(12u64, 0u8)
+    let w_sm: Vec<f32> = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    assert r.set_mesh_gpu_skin(m_sm, j_sm, w_sm)
+
+    let bones: [math.Mat4; 1] = [math.Mat4.IDENTITY]
+    let cam = fletch_3d.Camera3D { position: math.Vec3.new(0.0f32, 0.0f32, 3.0f32), target: math.Vec3.ZERO, up: math.Vec3.Y, fovy: 60.0f32 }
+    r.begin_mode_3d(cam)
+    r.draw_mesh_gpu_skinned(m_big, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE, bones)
+    assert r.skin_verts_scratch.len() == 6u64 && r.skin_tangs_scratch.len() == 6u64
+    r.draw_mesh_gpu_skinned(m_sm, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE, bones)
+    assert r.skin_verts_scratch.len() == 6u64 && r.skin_tangs_scratch.len() == 6u64
+    r.draw_mesh_gpu_skinned(m_big, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE, bones)
+    r.end_mode_3d()
+    assert r.batch3d.vertex_count() == 0u64
+
+    // GridAStar rejects 2048x2048 (> 1,048,576 cell cap) while keeping standard grids functional.
+    assert fletch_core.ASTAR_MAX_CELLS == 1048576u64
+    let huge_astar = fletch_core.GridAStar.new(2048u32, 2048u32)
+    assert huge_astar.width == 0u32 && huge_astar.height == 0u32
+    let ok_astar = fletch_core.GridAStar.new(16u32, 16u32)
+    assert ok_astar.width == 16u32 && ok_astar.height == 16u32
+}
+
 
