@@ -631,7 +631,9 @@ pub fn physics3d_solve_aosoa_block_x8(
         let pen_bias = std.simd.f32x8.min(std.simd.f32x8.mul(std.simd.f32x8.neg(sep_v), br_v), max_pv_v)
         let spec_bias = std.simd.f32x8.mul(std.simd.f32x8.neg(sep_v), inv_dt_v)
         let bias_v = std.simd.f32x8.select(sep_v < zero_v, pen_bias, spec_bias)
-        let old_jn = std.simd.f32x8.load_slice(jn, pi)
+        let raw_old_jn = std.simd.f32x8.load_slice(jn, pi)
+        let old_jn_ok = (raw_old_jn == raw_old_jn) & (std.simd.f32x8.abs(raw_old_jn) <= max_f_v)
+        let old_jn = std.simd.f32x8.select(old_jn_ok, raw_old_jn, zero_v)
         let ikn = std.simd.f32x8.load_slice(inv_kn, pi)
         let raw_djn = std.simd.f32x8.sub(std.simd.f32x8.mul(std.simd.f32x8.mul(ms_v, std.simd.f32x8.sub(bias_v, vn_eff)), ikn), std.simd.f32x8.mul(is_v, old_jn))
         let cand_jn = std.simd.f32x8.max(std.simd.f32x8.add(old_jn, raw_djn), zero_v)
@@ -689,13 +691,17 @@ pub fn physics3d_solve_aosoa_block_x8(
         let vt2 = std.simd.f32x8.sub(vt2, std.simd.f32x8.add(std.simd.f32x8.mul(twax, std.simd.f32x8.load_slice(rt2_ax, pi)), std.simd.f32x8.add(std.simd.f32x8.mul(tway, std.simd.f32x8.load_slice(rt2_ay, pi)), std.simd.f32x8.mul(twaz, std.simd.f32x8.load_slice(rt2_az, pi)))))
         let djt2 = std.simd.f32x8.neg(std.simd.f32x8.mul(vt2, std.simd.f32x8.load_slice(inv_kt2, pi)))
 
-        let old_t1 = std.simd.f32x8.load_slice(jt1, pi)
-        let old_t2 = std.simd.f32x8.load_slice(jt2, pi)
+        let raw_old_t1 = std.simd.f32x8.load_slice(jt1, pi)
+        let raw_old_t2 = std.simd.f32x8.load_slice(jt2, pi)
+        let old_t1 = std.simd.f32x8.select((raw_old_t1 == raw_old_t1) & (std.simd.f32x8.abs(raw_old_t1) <= max_f_v), raw_old_t1, zero_v)
+        let old_t2 = std.simd.f32x8.select((raw_old_t2 == raw_old_t2) & (std.simd.f32x8.abs(raw_old_t2) <= max_f_v), raw_old_t2, zero_v)
         let raw_c1 = std.simd.f32x8.add(old_t1, djt1)
         let raw_c2 = std.simd.f32x8.add(old_t2, djt2)
         let c1 = std.simd.f32x8.select((raw_c1 == raw_c1) & (std.simd.f32x8.abs(raw_c1) <= max_f_v), raw_c1, zero_v)
         let c2 = std.simd.f32x8.select((raw_c2 == raw_c2) & (std.simd.f32x8.abs(raw_c2) <= max_f_v), raw_c2, zero_v)
-        let max_jt = std.simd.f32x8.mul(new_jn, std.simd.f32x8.load_slice(mu, pi))
+        let raw_max_jt = std.simd.f32x8.mul(new_jn, std.simd.f32x8.load_slice(mu, pi))
+        let max_jt_ok = (raw_max_jt == raw_max_jt) & (raw_max_jt >= zero_v) & (raw_max_jt <= max_f_v) & (new_jn > zero_v)
+        let max_jt = std.simd.f32x8.select(max_jt_ok, raw_max_jt, zero_v)
         let cl2 = std.simd.f32x8.add(std.simd.f32x8.mul(c1, c1), std.simd.f32x8.mul(c2, c2))
         let max2 = std.simd.f32x8.mul(max_jt, max_jt)
         let cl_ok = (cl2 == cl2) & (cl2 <= max_f_v) & (max2 == max2) & (max2 <= max_f_v)
@@ -707,8 +713,8 @@ pub fn physics3d_solve_aosoa_block_x8(
             nt1 = std.simd.f32x8.select(over_m, std.simd.f32x8.mul(c1, sc), c1)
             nt2 = std.simd.f32x8.select(over_m, std.simd.f32x8.mul(c2, sc), c2)
         }
-        nt1 = std.simd.f32x8.select(cl_ok, nt1, zero_v)
-        nt2 = std.simd.f32x8.select(cl_ok, nt2, zero_v)
+        nt1 = std.simd.f32x8.select(cl_ok & max_jt_ok, nt1, zero_v)
+        nt2 = std.simd.f32x8.select(cl_ok & max_jt_ok, nt2, zero_v)
         let df1 = std.simd.f32x8.sub(nt1, old_t1)
         let df2 = std.simd.f32x8.sub(nt2, old_t2)
         std.simd.f32x8.store_slice(nt1, mut jt1, pi)
@@ -778,7 +784,8 @@ pub fn physics3d_solve_aosoa_block_x8(
         let vn_eff = if use_rest { vn - rest_bias[pi] } else { vn }
         let s = sep[pi]
         let bias = if s < 0.0f32 { std.f32.min(-s * br_s, max_push_vel) } else { -s * inv_dt }
-        let old_j = jn[pi]
+        let raw_old_j = jn[pi]
+        let old_j = if std.f32.is_finite(raw_old_j) { raw_old_j } else { 0.0f32 }
         let cand_j = std.f32.max(old_j + ms_s * (bias - vn_eff) * inv_kn[pi] - is_s * old_j, 0.0f32)
         let nj = if std.f32.is_finite(cand_j) { cand_j } else { 0.0f32 }
         let dj = nj - old_j
@@ -788,13 +795,16 @@ pub fn physics3d_solve_aosoa_block_x8(
         wax = wax - irn_ax[pi] * dj; way = way - irn_ay[pi] * dj; waz = waz - irn_az[pi] * dj
         wbx = wbx + irn_bx[pi] * dj; wby = wby + irn_by[pi] * dj; wbz = wbz + irn_bz[pi] * dj
 
-        let ot1 = jt1[pi]; let ot2 = jt2[pi]
-        if nj > 0.0f32 || ot1 != 0.0f32 || ot2 != 0.0f32 {
+        let raw_ot1 = jt1[pi]; let raw_ot2 = jt2[pi]
+        let ot1 = if std.f32.is_finite(raw_ot1) { raw_ot1 } else { 0.0f32 }
+        let ot2 = if std.f32.is_finite(raw_ot2) { raw_ot2 } else { 0.0f32 }
+        if nj > 0.0f32 || ot1 != 0.0f32 || ot2 != 0.0f32 || !std.f32.is_finite(raw_ot1) || !std.f32.is_finite(raw_ot2) {
             let lt1x = t1x[pi]; let lt1y = t1y[pi]; let lt1z = t1z[pi]
             let lt2x = t2x[pi]; let lt2y = t2y[pi]; let lt2z = t2z[pi]
             let c1 = 0.0f32
             let c2 = 0.0f32
-            if nj > 0.0f32 {
+            let mu_s = mu[pi]
+            if nj > 0.0f32 && std.f32.is_finite(mu_s) && mu_s > 0.0f32 {
                 let vt1 = (vbx - vax) * lt1x + (vby - vay) * lt1y + (vbz - vaz) * lt1z
                     + (wbx * rt1_bx[pi] + wby * rt1_by[pi] + wbz * rt1_bz[pi])
                     - (wax * rt1_ax[pi] + way * rt1_ay[pi] + waz * rt1_az[pi])
@@ -809,7 +819,7 @@ pub fn physics3d_solve_aosoa_block_x8(
                 let djt2 = -vt2 * inv_kt2[pi]
                 c1 = if std.f32.is_finite(ot1 + djt1) { ot1 + djt1 } else { 0.0f32 }
                 c2 = if std.f32.is_finite(ot2 + djt2) { ot2 + djt2 } else { 0.0f32 }
-                let max_jt = nj * mu[pi]
+                let max_jt = nj * mu_s
                 let cl2 = c1 * c1 + c2 * c2
                 let max2 = max_jt * max_jt
                 if !std.f32.is_finite(cl2) || !std.f32.is_finite(max2) {
@@ -892,7 +902,8 @@ priv fn physics3d_solve_aosoa_range_scalar(
         let vn_eff = if use_rest { vn - prep.rest_bias[pi] } else { vn }
         let s = prep.sep[pi]
         let bias = if s < 0.0f32 { std.f32.min(-s * br_s, max_push_vel) } else { -s * inv_dt }
-        let old_j = prep.jn[pi]
+        let raw_old_j = prep.jn[pi]
+        let old_j = if std.f32.is_finite(raw_old_j) { raw_old_j } else { 0.0f32 }
         let cand_j = std.f32.max(old_j + ms_s * (bias - vn_eff) * prep.inv_kn[pi] - is_s * old_j, 0.0f32)
         let nj = if std.f32.is_finite(cand_j) { cand_j } else { 0.0f32 }
         let dj = nj - old_j
@@ -904,12 +915,15 @@ priv fn physics3d_solve_aosoa_range_scalar(
             wbx = wbx + prep.irn_bx[pi] * dj; wby = wby + prep.irn_by[pi] * dj; wbz = wbz + prep.irn_bz[pi] * dj
         }
         if solve_friction {
-            let ot1 = prep.jt1[pi]; let ot2 = prep.jt2[pi]
-            if nj > 0.0f32 || ot1 != 0.0f32 || ot2 != 0.0f32 {
+            let raw_ot1 = prep.jt1[pi]; let raw_ot2 = prep.jt2[pi]
+            let ot1 = if std.f32.is_finite(raw_ot1) { raw_ot1 } else { 0.0f32 }
+            let ot2 = if std.f32.is_finite(raw_ot2) { raw_ot2 } else { 0.0f32 }
+            if nj > 0.0f32 || ot1 != 0.0f32 || ot2 != 0.0f32 || !std.f32.is_finite(raw_ot1) || !std.f32.is_finite(raw_ot2) {
                 let lt1x = prep.t1x[pi]; let lt1y = prep.t1y[pi]; let lt1z = prep.t1z[pi]
                 let lt2x = prep.t2x[pi]; let lt2y = prep.t2y[pi]; let lt2z = prep.t2z[pi]
                 let c1 = 0.0f32; let c2 = 0.0f32
-                if nj > 0.0f32 {
+                let mu_s = prep.mu[pi]
+                if nj > 0.0f32 && std.f32.is_finite(mu_s) && mu_s > 0.0f32 {
                     let vt1 = (vbx - vax) * lt1x + (vby - vay) * lt1y + (vbz - vaz) * lt1z
                         + (wbx * prep.rt1_bx[pi] + wby * prep.rt1_by[pi] + wbz * prep.rt1_bz[pi])
                         - (wax * prep.rt1_ax[pi] + way * prep.rt1_ay[pi] + waz * prep.rt1_az[pi])
@@ -924,7 +938,7 @@ priv fn physics3d_solve_aosoa_range_scalar(
                     let djt2 = -vt2 * prep.inv_kt2[pi]
                     c1 = if std.f32.is_finite(ot1 + djt1) { ot1 + djt1 } else { 0.0f32 }
                     c2 = if std.f32.is_finite(ot2 + djt2) { ot2 + djt2 } else { 0.0f32 }
-                    let max_jt = nj * prep.mu[pi]
+                    let max_jt = nj * mu_s
                     let cl2 = c1 * c1 + c2 * c2
                     let max2 = max_jt * max_jt
                     if !std.f32.is_finite(cl2) || !std.f32.is_finite(max2) {
@@ -1023,7 +1037,9 @@ priv fn physics3d_solve_aosoa_normal_x8(
         let pen_bias = std.simd.f32x8.min(std.simd.f32x8.mul(std.simd.f32x8.neg(sep_v), br_v), max_pv_v)
         let spec_bias = std.simd.f32x8.mul(std.simd.f32x8.neg(sep_v), inv_dt_v)
         let bias_v = std.simd.f32x8.select(sep_v < zero_v, pen_bias, spec_bias)
-        let old_jn = std.simd.f32x8.load_slice(prep.jn, pi)
+        let raw_old_jn = std.simd.f32x8.load_slice(prep.jn, pi)
+        let old_jn_ok = (raw_old_jn == raw_old_jn) & (std.simd.f32x8.abs(raw_old_jn) <= max_f_v)
+        let old_jn = std.simd.f32x8.select(old_jn_ok, raw_old_jn, zero_v)
         let cand_jn = std.simd.f32x8.max(std.simd.f32x8.add(old_jn, std.simd.f32x8.mul(std.simd.f32x8.sub(bias_v, vn), std.simd.f32x8.load_slice(prep.inv_kn, pi))), zero_v)
         let new_jn = std.simd.f32x8.select((cand_jn == cand_jn) & (std.simd.f32x8.abs(cand_jn) <= max_f_v), cand_jn, zero_v)
         let djn = std.simd.f32x8.sub(new_jn, old_jn)
@@ -1120,7 +1136,8 @@ priv fn physics3d_solve_aosoa_range_locked(
         let vn_eff = if use_rest { vn - prep.rest_bias[pi] } else { vn }
         let s = prep.sep[pi]
         let bias = if s < 0.0f32 { std.f32.min(-s * br_s, max_push_vel) } else { -s * inv_dt }
-        let old_j = prep.jn[pi]
+        let raw_old_j = prep.jn[pi]
+        let old_j = if std.f32.is_finite(raw_old_j) { raw_old_j } else { 0.0f32 }
         let cand_j = std.f32.max(old_j + ms_s * (bias - vn_eff) * prep.inv_kn[pi] - is_s * old_j, 0.0f32)
         let nj = if std.f32.is_finite(cand_j) { cand_j } else { 0.0f32 }
         let dj = nj - old_j
@@ -1130,13 +1147,16 @@ priv fn physics3d_solve_aosoa_range_locked(
         wax = wax - prep.irn_ax[pi] * dj; way = way - prep.irn_ay[pi] * dj; waz = waz - prep.irn_az[pi] * dj
         wbx = wbx + prep.irn_bx[pi] * dj; wby = wby + prep.irn_by[pi] * dj; wbz = wbz + prep.irn_bz[pi] * dj
 
-        let ot1 = prep.jt1[pi]; let ot2 = prep.jt2[pi]
-        if nj > 0.0f32 || ot1 != 0.0f32 || ot2 != 0.0f32 {
+        let raw_ot1 = prep.jt1[pi]; let raw_ot2 = prep.jt2[pi]
+        let ot1 = if std.f32.is_finite(raw_ot1) { raw_ot1 } else { 0.0f32 }
+        let ot2 = if std.f32.is_finite(raw_ot2) { raw_ot2 } else { 0.0f32 }
+        if nj > 0.0f32 || ot1 != 0.0f32 || ot2 != 0.0f32 || !std.f32.is_finite(raw_ot1) || !std.f32.is_finite(raw_ot2) {
             let lt1x = prep.t1x[pi]; let lt1y = prep.t1y[pi]; let lt1z = prep.t1z[pi]
             let lt2x = prep.t2x[pi]; let lt2y = prep.t2y[pi]; let lt2z = prep.t2z[pi]
             let c1 = 0.0f32
             let c2 = 0.0f32
-            if nj > 0.0f32 {
+            let mu_s = prep.mu[pi]
+            if nj > 0.0f32 && std.f32.is_finite(mu_s) && mu_s > 0.0f32 {
                 let vt1 = (vbx - vax) * lt1x + (vby - vay) * lt1y + (vbz - vaz) * lt1z
                     + (wbx * prep.rt1_bx[pi] + wby * prep.rt1_by[pi] + wbz * prep.rt1_bz[pi])
                     - (wax * prep.rt1_ax[pi] + way * prep.rt1_ay[pi] + waz * prep.rt1_az[pi])
@@ -1151,7 +1171,7 @@ priv fn physics3d_solve_aosoa_range_locked(
                 let djt2 = -vt2 * prep.inv_kt2[pi]
                 c1 = if std.f32.is_finite(ot1 + djt1) { ot1 + djt1 } else { 0.0f32 }
                 c2 = if std.f32.is_finite(ot2 + djt2) { ot2 + djt2 } else { 0.0f32 }
-                let max_jt = nj * prep.mu[pi]
+                let max_jt = nj * mu_s
                 let cl2 = c1 * c1 + c2 * c2
                 let max2 = max_jt * max_jt
                 if !std.f32.is_finite(cl2) || !std.f32.is_finite(max2) {

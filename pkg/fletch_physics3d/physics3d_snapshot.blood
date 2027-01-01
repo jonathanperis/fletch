@@ -290,17 +290,23 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
             || !std.f32.is_finite(b.inv_mass) || b.inv_mass < 0.0f32 || b.inv_mass > 1e6f32 {
             return false
         }
-        if !b.inv_inertia_local.is_finite() || b.inv_inertia_local.x < 0.0f32 || b.inv_inertia_local.y < 0.0f32 || b.inv_inertia_local.z < 0.0f32 {
+        if !b.inv_inertia_local.is_finite()
+            || b.inv_inertia_local.x < 0.0f32 || b.inv_inertia_local.x > 1.0e9f32
+            || b.inv_inertia_local.y < 0.0f32 || b.inv_inertia_local.y > 1.0e9f32
+            || b.inv_inertia_local.z < 0.0f32 || b.inv_inertia_local.z > 1.0e9f32 {
             return false
         }
         match b.kind {
             .Dynamic => {
                 if b.inv_mass <= 0.0f32 { return false }
+                if b.is_sleeping && !snap.enable_sleep { return false }
                 if !b.is_sleeping || b.is_sensor { any_awake_dyn = true }
             }
             .Static => {
                 if b.inv_mass != 0.0f32
                     || b.inv_inertia_local.x != 0.0f32 || b.inv_inertia_local.y != 0.0f32 || b.inv_inertia_local.z != 0.0f32
+                    || b.vel.x != 0.0f32 || b.vel.y != 0.0f32 || b.vel.z != 0.0f32
+                    || b.ang_vel.x != 0.0f32 || b.ang_vel.y != 0.0f32 || b.ang_vel.z != 0.0f32
                     || b.is_bullet || b.is_sleeping
                 {
                     return false
@@ -325,20 +331,20 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
             || !std.f32.is_finite(b.angular_damping) || b.angular_damping < 0.0f32 || b.angular_damping > 50.0f32
             || !b.bound_center_local.is_finite()
             || !b.bound_half_extents.is_finite()
-            || b.bound_half_extents.x < 0.0f32
-            || b.bound_half_extents.y < 0.0f32
-            || b.bound_half_extents.z < 0.0f32
+            || b.bound_half_extents.x < 0.0f32 || b.bound_half_extents.x > 1.0e5f32
+            || b.bound_half_extents.y < 0.0f32 || b.bound_half_extents.y > 1.0e5f32
+            || b.bound_half_extents.z < 0.0f32 || b.bound_half_extents.z > 1.0e5f32
             || !std.f32.is_finite(b.gravity_scale) {
             return false
         }
         let q_lsq = b.rot.x * b.rot.x + b.rot.y * b.rot.y + b.rot.z * b.rot.z + b.rot.w * b.rot.w
         if !std.f32.is_finite(q_lsq) || q_lsq < 1e-6f32 { return false }
         let sh_ok = match b.shape {
-            .Sphere { radius } => std.f32.is_finite(radius) && radius > 0.0f32,
-            .Box { half_extents } => half_extents.is_finite() && half_extents.x > 0.0f32 && half_extents.y > 0.0f32 && half_extents.z > 0.0f32,
-            .Capsule { radius, half_height } => std.f32.is_finite(radius) && radius > 0.0f32 && std.f32.is_finite(half_height) && half_height >= 0.0f32,
-            .Cylinder { radius, half_height } => std.f32.is_finite(radius) && radius > 0.0f32 && std.f32.is_finite(half_height) && half_height > 0.0f32,
-            .TaperedCapsule { bottom_radius, top_radius, half_height } => std.f32.is_finite(bottom_radius) && bottom_radius > 0.0f32 && std.f32.is_finite(top_radius) && top_radius > 0.0f32 && std.f32.is_finite(half_height) && half_height >= 0.0f32,
+            .Sphere { radius } => std.f32.is_finite(radius) && radius > 0.0f32 && radius <= 1.0e4f32,
+            .Box { half_extents } => half_extents.is_finite() && half_extents.x > 0.0f32 && half_extents.x <= 1.0e4f32 && half_extents.y > 0.0f32 && half_extents.y <= 1.0e4f32 && half_extents.z > 0.0f32 && half_extents.z <= 1.0e4f32,
+            .Capsule { radius, half_height } => std.f32.is_finite(radius) && radius > 0.0f32 && radius <= 1.0e4f32 && std.f32.is_finite(half_height) && half_height >= 0.0f32 && half_height <= 1.0e4f32,
+            .Cylinder { radius, half_height } => std.f32.is_finite(radius) && radius > 0.0f32 && radius <= 1.0e4f32 && std.f32.is_finite(half_height) && half_height > 0.0f32 && half_height <= 1.0e4f32,
+            .TaperedCapsule { bottom_radius, top_radius, half_height } => std.f32.is_finite(bottom_radius) && bottom_radius > 0.0f32 && bottom_radius <= 1.0e4f32 && std.f32.is_finite(top_radius) && top_radius > 0.0f32 && top_radius <= 1.0e4f32 && std.f32.is_finite(half_height) && half_height >= 0.0f32 && half_height <= 1.0e4f32,
             .ConvexHull { hull } => w.is_hull_valid(hull),
             .Compound { compound } => w.is_compound_valid(compound),
         }
@@ -471,7 +477,6 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
     }
     if snap.mc_stamp == 0u32 { return false }
     let prev_st = if snap.mc_stamp > 1u32 { snap.mc_stamp - 1u32 } else { 0u32 }
-    let mc_strict_asc = true
     for i in 0..en_chk {
         let slot = snap.mc_indices[i].to_u64()
         if slot >= mc_cap || snap.mc_cnt[i] > 4u8 { return false }
@@ -484,29 +489,13 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
         let mb = i * 4u64
         for m in 0..4u64 {
             if !std.f32.is_finite(snap.mc_lx[mb + m]) || !std.f32.is_finite(snap.mc_ly[mb + m]) || !std.f32.is_finite(snap.mc_lz[mb + m])
-                || !std.f32.is_finite(snap.mc_jn[mb + m]) || !std.f32.is_finite(snap.mc_jtx[mb + m]) || !std.f32.is_finite(snap.mc_jty[mb + m]) || !std.f32.is_finite(snap.mc_jtz[mb + m]) {
+                || !std.f32.is_finite(snap.mc_jn[mb + m]) || snap.mc_jn[mb + m] < 0.0f32
+                || !std.f32.is_finite(snap.mc_jtx[mb + m]) || !std.f32.is_finite(snap.mc_jty[mb + m]) || !std.f32.is_finite(snap.mc_jtz[mb + m]) {
                 return false
             }
         }
         if i > 0u64 && snap.mc_indices[i] <= snap.mc_indices[i - 1u64] {
-            mc_strict_asc = false
-        }
-    }
-    if !mc_strict_asc {
-        let mc_seen: [u64; 1024] = [0u64; 1024]
-        for i in 0..en_chk {
-            let slot = snap.mc_indices[i].to_u64()
-            if slot < 65536u64 {
-                let word = slot >> 6u64
-                let bit = 1u64 << (slot & 63u64)
-                if (mc_seen[word] & bit) != 0u64 { return false }
-                mc_seen[word] = mc_seen[word] | bit
-            } else {
-                let dup_m = for k in 0..i {
-                    if snap.mc_indices[k] == snap.mc_indices[i] { break true }
-                } else { false }
-                if dup_m { return false }
-            }
+            return false
         }
     }
     // Validate rc_keys non-decreasing sorted order and all rc_* slice bounds.
@@ -520,11 +509,19 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
     }
     for i in 0..snap.rc_contact_count {
         let c = snap.rc_contacts[i]
+        let n_lsq = c.normal.length_sq()
+        if !c.normal.is_finite() || !std.f32.is_finite(n_lsq) || n_lsq < 0.98f32 || n_lsq > 1.02f32
+            || !c.point.is_finite() || !std.f32.is_finite(c.penetration) {
+            return false
+        }
         let aid = c.body_a.id.to_u64()
         let bid = c.body_b.id.to_u64()
         if aid >= snap.bodies.len() || bid >= snap.bodies.len() { return false }
         if c.body_a.gen != 0u32 && snap.bodies[aid].gen != c.body_a.gen { return false }
         if c.body_b.gen != 0u32 && snap.bodies[bid].gen != c.body_b.gen { return false }
+        let sa = if c.body_a.gen != 0u32 { snap.bodies[aid].is_sensor } else { false }
+        let sb = if c.body_b.gen != 0u32 { snap.bodies[bid].is_sensor } else { false }
+        if c.is_sensor != (sa || sb) { return false }
     }
     for i in 0..snap.joint_states.len() {
         let js = snap.joint_states[i]
@@ -561,9 +558,21 @@ pub fn PhysicsWorld3D.restore_snapshot(mut w: PhysicsWorld3D, snap: view Physics
     }
     for i in 0..snap.rc_contact_count {
         let c: view Contact3D = snap.rc_contacts[i]
-        if !c.normal.is_finite() || !c.point.is_finite() || !std.f32.is_finite(c.penetration) {
+        let n_lsq = c.normal.length_sq()
+        if !c.normal.is_finite() || !std.f32.is_finite(n_lsq) || n_lsq < 0.98f32 || n_lsq > 1.02f32
+            || !c.point.is_finite() || !std.f32.is_finite(c.penetration) {
             return false
         }
+        let aid = c.body_a.id.to_u64()
+        let bid = c.body_b.id.to_u64()
+        let exp_sens = if c.body_a.gen != 0u32 && c.body_b.gen != 0u32 {
+            snap.bodies[aid].is_sensor || snap.bodies[bid].is_sensor
+        } else if c.body_b.gen != 0u32 {
+            snap.bodies[bid].is_sensor
+        } else {
+            c.is_sensor
+        }
+        if c.is_sensor != exp_sens { return false }
     }
 
     w.gravity_v = snap.gravity_v
@@ -1323,12 +1332,17 @@ pub fn PhysicsSnapshot3D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot3D> {
         let .Some(torque) = sc_v3(bytes, mut cur) else { return .None }
         let .Some(bound_center_local) = sc_v3(bytes, mut cur) else { return .None }
         let .Some(bound_half_extents) = sc_v3(bytes, mut cur) else { return .None }
-        if inv_mass < 0.0f32 || inv_mass > 1e6f32 || inv_inertia_local.x < 0.0f32 || inv_inertia_local.y < 0.0f32 || inv_inertia_local.z < 0.0f32 {
+        if inv_mass < 0.0f32 || inv_mass > 1e6f32
+            || inv_inertia_local.x < 0.0f32 || inv_inertia_local.x > 1.0e9f32
+            || inv_inertia_local.y < 0.0f32 || inv_inertia_local.y > 1.0e9f32
+            || inv_inertia_local.z < 0.0f32 || inv_inertia_local.z > 1.0e9f32 {
             return .None
         }
         if restitution < 0.0f32 || restitution > 1.0f32 || friction < 0.0f32 || friction > 2.0f32
             || linear_damping < 0.0f32 || linear_damping > 50.0f32 || angular_damping < 0.0f32 || angular_damping > 50.0f32
-            || bound_half_extents.x < 0.0f32 || bound_half_extents.y < 0.0f32 || bound_half_extents.z < 0.0f32 {
+            || bound_half_extents.x < 0.0f32 || bound_half_extents.x > 1.0e5f32
+            || bound_half_extents.y < 0.0f32 || bound_half_extents.y > 1.0e5f32
+            || bound_half_extents.z < 0.0f32 || bound_half_extents.z > 1.0e5f32 {
             return .None
         }
         if !std.f32.is_finite(sleep_timer) || sleep_timer < 0.0f32 { return .None }
@@ -1338,11 +1352,14 @@ pub fn PhysicsSnapshot3D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot3D> {
             match kind {
                 .Dynamic => {
                     if inv_mass <= 0.0f32 { return .None }
+                    if is_sleeping && !snap.enable_sleep { return .None }
                     if !is_sleeping || is_sensor { any_awake_dyn = true }
                 }
                 .Static => {
                     if inv_mass != 0.0f32
                         || inv_inertia_local.x != 0.0f32 || inv_inertia_local.y != 0.0f32 || inv_inertia_local.z != 0.0f32
+                        || vel.x != 0.0f32 || vel.y != 0.0f32 || vel.z != 0.0f32
+                        || ang_vel.x != 0.0f32 || ang_vel.y != 0.0f32 || ang_vel.z != 0.0f32
                         || is_bullet || is_sleeping
                     {
                         return .None
@@ -1363,11 +1380,11 @@ pub fn PhysicsSnapshot3D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot3D> {
             let q_lsq = rot.x * rot.x + rot.y * rot.y + rot.z * rot.z + rot.w * rot.w
             if !std.f32.is_finite(q_lsq) || q_lsq < 1e-6f32 { return .None }
             let sh_ok = match shape {
-                .Sphere { radius } => radius > 0.0f32,
-                .Box { half_extents } => half_extents.x > 0.0f32 && half_extents.y > 0.0f32 && half_extents.z > 0.0f32,
-                .Capsule { radius, half_height } => radius > 0.0f32 && half_height >= 0.0f32,
-                .Cylinder { radius, half_height } => radius > 0.0f32 && half_height > 0.0f32,
-                .TaperedCapsule { bottom_radius, top_radius, half_height } => bottom_radius > 0.0f32 && top_radius > 0.0f32 && half_height >= 0.0f32,
+                .Sphere { radius } => radius > 0.0f32 && radius <= 1.0e4f32,
+                .Box { half_extents } => half_extents.x > 0.0f32 && half_extents.x <= 1.0e4f32 && half_extents.y > 0.0f32 && half_extents.y <= 1.0e4f32 && half_extents.z > 0.0f32 && half_extents.z <= 1.0e4f32,
+                .Capsule { radius, half_height } => radius > 0.0f32 && radius <= 1.0e4f32 && half_height >= 0.0f32 && half_height <= 1.0e4f32,
+                .Cylinder { radius, half_height } => radius > 0.0f32 && radius <= 1.0e4f32 && half_height > 0.0f32 && half_height <= 1.0e4f32,
+                .TaperedCapsule { bottom_radius, top_radius, half_height } => bottom_radius > 0.0f32 && bottom_radius <= 1.0e4f32 && top_radius > 0.0f32 && top_radius <= 1.0e4f32 && half_height >= 0.0f32 && half_height <= 1.0e4f32,
                 .ConvexHull { .. } | .Compound { .. } => true,
             }
             if !sh_ok { return .None }
@@ -1588,11 +1605,13 @@ pub fn PhysicsSnapshot3D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot3D> {
     if nmc.to_u64() > mc_cap { return .None }
     snap.mc_stamp = mc_stamp
     snap.mc_cap = mc_cap
-    let mc_seen: Vec<bool> = Vec.filled(mc_cap, false)
+    let has_prev_mc = false
+    let prev_mc_slot = 0u32
     for _i in 0..nmc.to_u64() {
         let .Some(slot) = sc_u32(bytes, mut cur) else { return .None }
-        if slot.to_u64() >= mc_cap || mc_seen[slot.to_u64()] { return .None }
-        mc_seen[slot.to_u64()] = true
+        if slot.to_u64() >= mc_cap || (has_prev_mc && slot <= prev_mc_slot) { return .None }
+        has_prev_mc = true
+        prev_mc_slot = slot
         let .Some(key) = sc_u64(bytes, mut cur) else { return .None }
         let .Some(ga) = sc_u32(bytes, mut cur) else { return .None }
         let .Some(gb) = sc_u32(bytes, mut cur) else { return .None }
@@ -1657,9 +1676,17 @@ pub fn PhysicsSnapshot3D.from_bytes(bytes: [u8]) -> Option<PhysicsSnapshot3D> {
         let .Some(point) = sc_v3(bytes, mut cur) else { return .None }
         let .Some(penetration) = sc_f32(bytes, mut cur) else { return .None }
         let .Some(is_sensor) = sc_bool(bytes, mut cur) else { return .None }
-        if !normal.is_finite() || !point.is_finite() || !std.f32.is_finite(penetration) { return .None }
-        if ba_gen != 0u32 && (ba_id.to_u64() >= snap.bodies.len() || snap.bodies[ba_id.to_u64()].gen != ba_gen) { return .None }
-        if bb_gen != 0u32 && (bb_id.to_u64() >= snap.bodies.len() || snap.bodies[bb_id.to_u64()].gen != bb_gen) { return .None }
+        let n_lsq = normal.length_sq()
+        if !normal.is_finite() || !std.f32.is_finite(n_lsq) || n_lsq < 0.98f32 || n_lsq > 1.02f32
+            || !point.is_finite() || !std.f32.is_finite(penetration) { return .None }
+        let aid = ba_id.to_u64()
+        let bid = bb_id.to_u64()
+        if aid >= snap.bodies.len() || bid >= snap.bodies.len() { return .None }
+        if ba_gen != 0u32 && snap.bodies[aid].gen != ba_gen { return .None }
+        if bb_gen != 0u32 && snap.bodies[bid].gen != bb_gen { return .None }
+        let sa = if ba_gen != 0u32 { snap.bodies[aid].is_sensor } else { false }
+        let sb = if bb_gen != 0u32 { snap.bodies[bid].is_sensor } else { false }
+        if is_sensor != (sa || sb) { return .None }
         snap.rc_contacts.push(Contact3D {
             body_a: Body3DId { id: ba_id, gen: ba_gen },
             body_b: Body3DId { id: bb_id, gen: bb_gen },

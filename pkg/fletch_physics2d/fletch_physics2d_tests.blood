@@ -3453,6 +3453,69 @@ test "B20 audit: PhysicsSnapshot2D restore invalidates recycle cache and f64 Box
     assert hit.hit && hit.start_solid && hit.normal.length() > 0.5f32
 }
 
+test "audit fix: static sensor incremental broadphase matches step_brute" {
+    let dt = 1.0f32 / 60.0f32
+    let pw = PhysicsWorld2D.new(math.Vec2.ZERO)
+    let pb = PhysicsWorld2D.new(math.Vec2.ZERO)
+    let sens_def = Body2DDef.static_box(math.Vec2.new(20.0f32, 0.0f32), 1.0f32, 1.0f32)
+    sens_def.is_sensor = true
+    let sens_def2 = Body2DDef.static_box(math.Vec2.new(60.0f32, 0.0f32), 1.0f32, 1.0f32)
+    sens_def2.is_sensor = true
+
+    let _s1 = pw.add_body(Body2DDef.static_box(math.Vec2.new(0.0f32, 0.0f32), 1.0f32, 1.0f32))
+    let m_sens = pw.add_body(sens_def)
+    let m_sol = pw.add_body(Body2DDef.static_box(math.Vec2.new(40.0f32, 0.0f32), 1.0f32, 1.0f32))
+    let _s2 = pw.add_body(sens_def2)
+
+    let _b1 = pb.add_body(Body2DDef.static_box(math.Vec2.new(0.0f32, 0.0f32), 1.0f32, 1.0f32))
+    let bm_sens = pb.add_body(sens_def)
+    let bm_sol = pb.add_body(Body2DDef.static_box(math.Vec2.new(40.0f32, 0.0f32), 1.0f32, 1.0f32))
+    let _b2 = pb.add_body(sens_def2)
+
+    let st0 = pw.step(dt)
+    let sb0 = pb.step_brute(dt)
+    assert st0.sensor_count == 0u32 && sb0.sensor_count == 0u32
+
+    // Move a static sensor onto an existing static solid after incremental broadphase is primed.
+    assert pw.set_position(m_sens, math.Vec2.new(0.0f32, 0.0f32))
+    assert pb.set_position(bm_sens, math.Vec2.new(0.0f32, 0.0f32))
+    let st1 = pw.step(dt)
+    let sb1 = pb.step_brute(dt)
+    assert st1.sensor_count > 0u32 && st1.sensor_count == sb1.sensor_count
+
+    // Move a static solid onto an existing static sensor on a subsequent incremental step.
+    assert pw.set_position(m_sol, math.Vec2.new(60.0f32, 0.0f32))
+    assert pb.set_position(bm_sol, math.Vec2.new(60.0f32, 0.0f32))
+    let st2 = pw.step(dt)
+    let sb2 = pb.step_brute(dt)
+    assert st2.sensor_count > st1.sensor_count && st2.sensor_count == sb2.sensor_count
+}
+
+test "audit fix: emit_single_mover_plane_2d keeps deeper parallel plane and start_solid stops advance" {
+    let slot_dummy = ColSlot2D {
+        gen: 1u32, alive: true, motion: .Static, moved_this_step: false, shape: .Circle { radius: 0.5f32 }, pos: math.Vec2.ZERO, rot: 0.0f32,
+        filter: fletch_core.CollisionFilter.world_solid(), surface: fletch_core.SurfacePropId.DEFAULT,
+        owner_body: Body2DId.NONE, user_tag: 0u64, min_x: -0.5f32, min_y: -0.5f32, max_x: 0.5f32, max_y: 0.5f32,
+    }
+    let planes: [CollisionPlane2D; 4] = [CollisionPlane2D { normal: math.Vec2.X, offset: 0.0f32, push_limit: 1e6f32, push: 0.0f32, clip_velocity: true }; 4]
+    let pn = emit_single_mover_plane_2d(slot_dummy, v2d(0.0, 1.0), 0.05, 0.01f32, false, v2d(0.0, -1.0), mut planes, 0u64)
+    pn = emit_single_mover_plane_2d(slot_dummy, v2d(0.0, 1.0), 0.058, 0.01f32, false, v2d(0.0, -1.0), mut planes, pn)
+    assert pn == 1u64 && planes[0u64].offset < -0.045f32
+
+    // Character embedded in a solid box must not tunnel forward through a start_solid hit.
+    let cw = CollisionWorld2D.new(8u64)
+    let _ = cw.spawn(Collider2DDef.static_box(math.Vec2.ZERO, 2.0f32, 2.0f32))
+    cw.sync_broadphase()
+    let cfg = CharacterConfig2D.default()
+    cfg.gravity = 0.0f32
+    let st = CharacterState2D.new(math.Vec2.ZERO)
+    st.vel = math.Vec2.new(10.0f32, 0.0f32)
+    let inp = CharacterInput2D { move_x: 0.0f32, jump_pressed: false, jump_held: false, crouch_held: false, drop_through: false, platform_delta: math.Vec2.ZERO }
+    st.step(cfg, inp, cw, QueryFilter2D.default(), 1.0f32 / 60.0f32)
+    assert st.pos.is_finite() && st.vel.is_finite()
+    assert st.pos.x < 0.05f32
+}
+
 
 
 

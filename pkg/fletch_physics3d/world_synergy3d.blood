@@ -484,12 +484,21 @@ pub fn CollisionWorld3D.sync_from_physics3d(mut cw: CollisionWorld3D, pw: view P
             cw.slots[i].motion = target_motion
             cw.static_dirty = true
             cw.dyn_dirty = true
-            if is_sensor_event_filter(s.filter) {
-                if s.motion == .Static && cw.static_sensor_count > 0u64 {
+            if s.motion == .Static {
+                if s.shape is .Heightfield { .. } && cw.static_hf_collider_count > 0u64 {
+                    cw.static_hf_collider_count = cw.static_hf_collider_count - 1u64
+                }
+                if is_sensor_event_filter(s.filter) && cw.static_sensor_count > 0u64 {
                     cw.static_sensor_count = cw.static_sensor_count - 1u64
-                } else if target_motion == .Static {
+                }
+            } else if target_motion == .Static {
+                if s.shape is .Heightfield { .. } {
+                    cw.static_hf_collider_count = cw.static_hf_collider_count + 1u64
+                }
+                if is_sensor_event_filter(s.filter) {
                     cw.static_sensor_count = cw.static_sensor_count + 1u64
                 }
+                let _ = cw.dyn_bvh.remove_leaf(i.to_u32())
             }
         }
         let bp = pw.bodies[bi].pos
@@ -499,14 +508,30 @@ pub fn CollisionWorld3D.sync_from_physics3d(mut cw: CollisionWorld3D, pw: view P
         if moved && bp.is_finite() && br.is_finite() {
             let (mn, mx) = collider_world_aabb_calc(cw, s.shape, bp, br)
             if mn.is_finite() && mx.is_finite() {
+                let disp = bp.sub(s.pos)
                 cw.slots[i].pos = bp
                 cw.slots[i].rot = br
                 cw.slots[i].aabb_min = mn
                 cw.slots[i].aabb_max = mx
-                if target_motion == .Static { cw.static_dirty = true } else { cw.dyn_dirty = true }
+                if target_motion == .Static {
+                    cw.static_dirty = true
+                } else {
+                    cw.dyn_dirty = true
+                    if !s.filter.is_disabled() {
+                        let _ = cw.dyn_bvh.move_leaf(i.to_u32(), mn, mx, disp)
+                    }
+                }
+                updated = updated + 1u64
+            } else if motion_changed {
+                if target_motion != .Static && !s.filter.is_disabled() {
+                    let _ = cw.dyn_bvh.move_leaf(i.to_u32(), s.aabb_min, s.aabb_max, math.Vec3.ZERO)
+                }
                 updated = updated + 1u64
             }
         } else if motion_changed {
+            if target_motion != .Static && !s.filter.is_disabled() {
+                let _ = cw.dyn_bvh.move_leaf(i.to_u32(), s.aabb_min, s.aabb_max, math.Vec3.ZERO)
+            }
             updated = updated + 1u64
         }
     }
@@ -1930,12 +1955,20 @@ pub fn CollisionWorld3D.sync_from_graph3d(mut cw: CollisionWorld3D, mut graph: f
             if moved && wp.is_finite() && wr.is_finite() {
                 let (mn, mx) = collider_world_aabb_calc(cw, s.shape, wp, wr)
                 if mn.is_finite() && mx.is_finite() {
+                    let disp = wp.sub(s.pos)
                     cw.slots[i].pos = wp
                     cw.slots[i].rot = wr
                     cw.slots[i].aabb_min = mn
                     cw.slots[i].aabb_max = mx
                     if cw.has_synced { cw.world_mutated_for_sleep = true }
-                    if s.motion == .Static { cw.static_dirty = true } else { cw.dyn_dirty = true }
+                    if s.motion == .Static {
+                        cw.static_dirty = true
+                    } else {
+                        cw.dyn_dirty = true
+                        if !s.filter.is_disabled() {
+                            let _ = cw.dyn_bvh.move_leaf(i.to_u32(), mn, mx, disp)
+                        }
+                    }
                     updated = updated + 1u64
                 }
             }
@@ -1947,7 +1980,9 @@ pub fn CollisionWorld3D.sync_from_graph3d(mut cw: CollisionWorld3D, mut graph: f
 /// Pushes `(pos, rot)` from colliders back into valid `TransformGraph3D` nodes (both roots and
 /// child nodes via parent world-transform inverse, preserving local scale and skipping unchanged nodes).
 pub fn CollisionWorld3D.sync_to_graph3d(cw: view CollisionWorld3D, mut graph: fletch_core.TransformGraph3D) -> u64 {
+    let _ = graph.update_world_transforms()
     let updated = 0u64
+    let graph_dirty = false
     for i in 0..cw.slots.len() {
         let s = cw.slots[i]
         if !s.alive || s.owner_node.is_none() || !graph.is_valid(s.owner_node) { continue }
@@ -1960,6 +1995,10 @@ pub fn CollisionWorld3D.sync_to_graph3d(cw: view CollisionWorld3D, mut graph: fl
         let target_p = s.pos
         let target_r = s.rot
         if !parent.is_none() {
+            if graph_dirty {
+                let _ = graph.update_world_transforms()
+                graph_dirty = false
+            }
             let .Some(pwm) = graph.world_matrix(parent) else { continue }
             let (pwp, pwr, pws) = mat4_decompose_trs(pwm)
             if !pws.is_finite() || pws.x <= 1e-6f32 || pws.y <= 1e-6f32 || pws.z <= 1e-6f32 { continue }
@@ -1973,9 +2012,10 @@ pub fn CollisionWorld3D.sync_to_graph3d(cw: view CollisionWorld3D, mut graph: fl
             || target_r.x != cur_lt.rot.x || target_r.y != cur_lt.rot.y || target_r.z != cur_lt.rot.z || target_r.w != cur_lt.rot.w
         if changed && graph.set_local(s.owner_node, fletch_core.Transform3D.from_trs(target_p, target_r, sc)) {
             updated = updated + 1u64
+            graph_dirty = true
         }
     }
-    if updated > 0u64 {
+    if graph_dirty {
         let _ = graph.update_world_transforms()
     }
     updated
@@ -2065,7 +2105,17 @@ priv fn character_step_world_impl(
     let raw_wish = if inp.wish_vel.is_finite() { inp.wish_vel } else { math.Vec3.ZERO }
     let wish_h = raw_wish.sub(up_u.scale(raw_wish.dot(up_u)))
     let wh_len_sq = wish_h.length_sq()
-    if wh_len_sq > max_wish * max_wish && wh_len_sq > 1e-8f32 {
+    if !wish_h.is_finite() || !std.f32.is_finite(wh_len_sq) {
+        let scaled_w = raw_wish.scale(1.0e-18f32)
+        let sw_h = scaled_w.sub(up_u.scale(scaled_w.dot(up_u)))
+        let sw_l = sw_h.length()
+        wish_h = if sw_h.is_finite() && std.f32.is_finite(sw_l) && sw_l > 1e-18f32 {
+            sw_h.scale(max_wish / sw_l)
+        } else {
+            math.Vec3.ZERO
+        }
+        wh_len_sq = wish_h.length_sq()
+    } else if wh_len_sq > max_wish * max_wish && wh_len_sq > 1e-8f32 {
         wish_h = wish_h.scale(max_wish / std.f32.sqrt(wh_len_sq))
     }
     let v_up = st.vel.dot(up_u)
@@ -2113,12 +2163,12 @@ priv fn character_step_world_impl(
             v_up = std.f32.max(v_up - grav * dt * 0.25f32, -2.0f32)
         }
     }
-    st.vel = v_h.add(up_u.scale(v_up))
-
+    let next_vel = v_h.add(up_u.scale(v_up))
     let start_c = st.pos.add(up_u.scale(center_offset))
-    if !start_c.is_finite() || !st.vel.is_finite() {
+    if !start_c.is_finite() || !next_vel.is_finite() {
         return (empty_res, 0u64)
     }
+    st.vel = next_vel
     let (mv, push_n) = cw.move_and_slide_capsule_ex(
         start_c, st.vel, dt, r, half_h, max_slope, step_h,
         up_u, was_grounded && !jumped, config.stick_to_floor_dist, qf.with_sensors(false), mut out_push_hits,
@@ -2900,10 +2950,15 @@ pub fn Cloth3D.step_in_physics_world(
             }
             if (moved_prim || moved_complex) && has_hf {
                 let hf = cw.heightfields[hf_id.id.to_u64()].field
-                let min_y = hf.sample_height_clamped(c.pos[i].x, c.pos[i].z) + p_rad
-                if std.f32.is_finite(min_y) && c.pos[i].y < min_y {
-                    c.pos[i] = math.Vec3.new(c.pos[i].x, min_y, c.pos[i].z)
-                    if c.vel[i].y < 0.0f32 { c.vel[i] = math.Vec3.new(c.vel[i].x, 0.0f32, c.vel[i].z) }
+                let hf_b = hf.bounds()
+                if c.pos[i].x >= hf_b.min.x && c.pos[i].x <= hf_b.max.x
+                    && c.pos[i].z >= hf_b.min.z && c.pos[i].z <= hf_b.max.z
+                {
+                    let min_y = hf.sample_height_clamped(c.pos[i].x, c.pos[i].z) + p_rad
+                    if std.f32.is_finite(min_y) && c.pos[i].y < min_y {
+                        c.pos[i] = math.Vec3.new(c.pos[i].x, min_y, c.pos[i].z)
+                        if c.vel[i].y < 0.0f32 { c.vel[i] = math.Vec3.new(c.vel[i].x, 0.0f32, c.vel[i].z) }
+                    }
                 }
             }
         }
