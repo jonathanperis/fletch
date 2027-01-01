@@ -24,8 +24,8 @@ Measured on AMD EPYC 9355P (4 distinct physical cores, `Thread(s) per core: 1`, 
 | `2D-1 pile_512` (`16×32` boxes) | `0.5677 ms/step` | **`0.0954 ms/step`** | `5.95×` slower | `512/512` awake in both |
 | `2D-2 sleep_1024` (`1,024` resting) | **`86.23 ns/step`** | `460.6 ns/step` | **`5.34×` faster** | `0/1024` awake (`O(1)` early-exit) |
 | `2D-3 stack_10` (`10`-box tower) | `3.119 µs/step` | **`1.146 µs/step`** | `2.72×` slower | `top=-0.0063 vs 0.0062` |
-| `2D-4a raycast_2000` (`PhysicsWorld2D`) | `1,533.9 µs` | **`407.3 µs`** | `3.77×` slower | Shared seeded ray-grid (`hits=1758 vs 1655`) |
-| `2D-4b raycast_2000` (`CollisionWorld2D` BVH) | `643.8 µs` | **`407.3 µs`** | `1.58×` slower | Shared seeded ray-grid (`hits=1758 vs 1655`) |
+| `2D-4a raycast_2000` (`PhysicsWorld2D`) | `1,533.9 µs` | **`407.3 µs`** | `3.77×` slower | Shared seeded ray-grid (`hits=1758 vs 1655`; unattributed 103-hit / 6.2% delta) |
+| `2D-4b raycast_2000` (`CollisionWorld2D` BVH) | `643.8 µs` | **`407.3 µs`** | `1.58×` slower | Shared seeded ray-grid (`hits=1758 vs 1655`; unattributed 103-hit / 6.2% delta) |
 
 ### 3D Physics & Queries (`fletch_physics3d` vs Jolt Physics `v5.7.0`, profilers/asserts OFF)
 
@@ -48,7 +48,7 @@ Fletch uses `begin_island_step` + solve loop (`1T`) vs `provide { std.tasks.Pool
 | `3D-1c pile_4x128` (`8i` vs `10v/2p`) | `1.757 ms` (`0.544` / `1.145` / `0.066`) | `1.148 ms` (`0.529` / `0.522` / `0.070`) | `1.509 ms` (`solve=0.743`) | **`2.19×`** | `1.53×` | `0.763` / `0.343 ms` | `2.30×` / `3.34×` | `13447037827676823624` |
 | `3D-3b ragdoll_8x10` (`8i` vs `10v/2p`) | `0.399 ms` (`0.082` / `0.312` / `0.005`) | `0.218 ms` (`0.082` / `0.131` / `0.006`) | `0.282 ms` (`solve=0.172`) | **`2.39×`** | `1.83×` | `0.144` / `0.111 ms` | `2.77×` / `1.96×` | `12015123591022467863` |
 
-`chunk_len = 1` work-stealing spreads the 4 heavy piles evenly across all 4 physical cores (`2.19–2.39×` solve speedup); remaining serial share in `pile_4x128` is `begin_island_step` (`~0.52–0.57 ms`). Note that Jolt `10v/2p` on `3D-1c pile_4x128 (8i)` drops from `1.319 ms` (`4v/2p`) to `0.763 ms` because its higher iteration count settles bodies to sleep (`awake=32/512`). On `2D-4` and `3D-4a`, the shared seeded ray-grid independently produces `1,758` hits on both workloads.
+`chunk_len = 1` work-stealing spreads the 4 heavy piles evenly across all 4 physical cores (`2.19–2.39×` solve speedup); remaining serial share in `pile_4x128` is `begin_island_step` (`~0.52–0.57 ms`). Note that Jolt `10v/2p` on `3D-1c pile_4x128 (8i)` drops from `1.319 ms` (`4v/2p`) to `0.763 ms` because its higher iteration count settles bodies to sleep (`awake=32/512`). On `3D-4a`, Fletch and Jolt match exactly (`1,758` hits, `sink=127.9`); on `2D-4a/b`, Fletch reports `1,758` hits while Box2D `v3.2.0` reports `1,655` (a `103`-hit / `6.2%` discrepancy whose root cause has not yet been isolated from the unvendored external harness).
 
 ### 2D CPU Primitives (Pure Blood vs Raylib `6.2` C)
 
