@@ -88,6 +88,11 @@ priv struct MockMetalState {
     mat_map_calls: u32 = 0u32
     draw_ffi_calls: u32 = 0u32
     submit_mesh_calls: u32 = 0u32
+    submit_3d_calls: u32 = 0u32
+    submit_3d_inst_calls: u32 = 0u32
+    shader3d_handle: u64 = 0u64
+    cleared_shader3d: bool = false
+    flushed_before_clear: bool = false
 }
 
 priv layer MockMetalSys(state: Shared<Mutex<MockMetalState>>): MetalSys {
@@ -211,7 +216,13 @@ priv layer MockMetalSys(state: Shared<Mutex<MockMetalState>>): MetalSys {
     }
     fn flush_2d(_handle: u64) -> i32 { Shared.with_mutex(state) { mut s => s.draw_ffi_calls = s.draw_ffi_calls + 1u32 }; 1 }
     fn submit_batch(_handle: u64, _v: [fletch_2d.Vertex2D], _i: [u32], _c: [MetalDrawCmd]) -> i32 { 1 }
-    fn submit_batch_3d(_handle: u64, _v: [fletch_3d.Vertex3D], _i: [u32], _c: [MetalDrawCmd], _u: MetalUniforms3D) -> i32 { 1 }
+    fn submit_batch_3d(_handle: u64, _v: [fletch_3d.Vertex3D], _i: [u32], _c: [MetalDrawCmd], _u: MetalUniforms3D) -> i32 {
+        Shared.with_mutex(state) { mut s =>
+            s.submit_3d_calls = s.submit_3d_calls + 1u32
+            if !s.cleared_shader3d { s.flushed_before_clear = true }
+        }
+        1
+    }
     fn shadow_begin(_handle: u64, _sz: u32, _e: MetalEnvShadowUniforms) -> i32 {
         Shared.with_mutex(state) { s => if s.fail_shadow_begin { 0 } else { 1 } }
     }
@@ -220,17 +231,20 @@ priv layer MockMetalSys(state: Shared<Mutex<MockMetalState>>): MetalSys {
     fn set_env_3d(_handle: u64, _e: MetalEnvShadowUniforms) {}
     fn set_ext_3d(_handle: u64, _e: MetalExt3DUniforms) { Shared.with_mutex(state) { mut s => s.draw_ffi_calls = s.draw_ffi_calls + 1u32 } }
     fn begin_shadow_cascade_3d(_handle: u64, _c: u32, _sz: u32, _e: MetalEnvShadowUniforms) -> i32 { 1 }
-    fn shader3d_create(_handle: u64, _msl: [u8]) -> u64 { 0u64 }
+    fn shader3d_create(_handle: u64, _msl: [u8]) -> u64 { Shared.with_mutex(state) { s => s.shader3d_handle } }
     fn shader3d_destroy(_handle: u64, _slot: u32, _gen: u32) -> i32 { 1 }
     fn set_custom_shader_3d(_handle: u64, _slot: u32, _gen: u32, _as: u32, _ag: u32, _sc: MetalShader3DScene, _p: [u8]) -> i32 { 1 }
     fn set_custom_shader_3d_slot(_handle: u64, _si: u32, _ts: u32, _tg: u32) {}
-    fn clear_custom_shader_3d(_handle: u64) { Shared.with_mutex(state) { mut s => s.draw_ffi_calls = s.draw_ffi_calls + 1u32 } }
+    fn clear_custom_shader_3d(_handle: u64) { Shared.with_mutex(state) { mut s => s.draw_ffi_calls = s.draw_ffi_calls + 1u32; s.cleared_shader3d = true } }
     fn tex_is_valid(_handle: u64, _slot: u32, gen: u32) -> i32 { Shared.with_mutex(state) { mut s => s.draw_ffi_calls = s.draw_ffi_calls + 1u32 }; if gen != 0u32 { 1 } else { 0 } }
     fn set_material_maps(_handle: u64, _ns: u32, _ng: u32, _ms: u32, _mg: u32, _es: u32, _eg: u32) {
         Shared.with_mutex(state) { mut s => s.mat_map_calls = s.mat_map_calls + 1u32 }
     }
     fn draw_skybox_3d(_handle: u64, _su: MetalSkyboxUniforms, _e: MetalEnvShadowUniforms) -> i32 { 1 }
-    fn submit_batch_3d_inst(_handle: u64, _v: [fletch_3d.Vertex3D], _i: [u32], _c: [MetalDrawCmd], _in: [fletch_3d.Instance3D], _u: MetalUniforms3D) -> i32 { 1 }
+    fn submit_batch_3d_inst(_handle: u64, _v: [fletch_3d.Vertex3D], _i: [u32], _c: [MetalDrawCmd], _in: [fletch_3d.Instance3D], _u: MetalUniforms3D) -> i32 {
+        Shared.with_mutex(state) { mut s => s.submit_3d_inst_calls = s.submit_3d_inst_calls + 1u32 }
+        1
+    }
     fn mesh_create(_handle: u64, _v: [fletch_3d.Vertex3D], _i: [u32]) -> u64 { 0u64 }
     fn mesh_update(_handle: u64, _slot: u32, _gen: u32, _v: [fletch_3d.Vertex3D], _i: [u32]) -> i32 { 1 }
     fn set_env_map_3d(_handle: u64, _slot: u32, _gen: u32) {}
@@ -441,4 +455,46 @@ test "warm shader uniform packing allocates zero heap bytes" {
     assert s3d.pack_params_1024_into(s3d_id, mut out3d)
     assert budget_pack_params_1024_3d(s3d, s3d_id, mut out3d)
     assert out3d.len() == 1024u64
+}
+
+test "MetalContext skips OOB instanced indices and flushes 3D draws on unload_shader_3d" {
+    let st = Shared.new_mutex(MockMetalState { shader3d_handle: (1u64 << 32u64) | 1u64 })
+    let load_err: Option<fletch_2d.ShaderError> = .None
+    provide { MockMetalSys(st) } {
+        let ctx = MetalContext.new_offscreen(64u32, 64u32)
+        let cam = fletch_3d.Camera3D { position: math.Vec3.new(0.0f32, 0.0f32, 5.0f32) }
+        ctx.begin_mode_3d(cam)
+
+        // OOB index must be rejected before submit_batch_3d_inst.
+        let v = fletch_3d.gen_mesh_cube(1.0f32, 1.0f32, 1.0f32, fletch_core.WHITE).vertices[0u64]
+        let bad_mesh = fletch_3d.Mesh3D { vertices: [v, v, v], indices: [0u32, 1u32, 9u32], tangents: [] }
+        let insts: [fletch_3d.Instance3D; 1] = [fletch_3d.Instance3D.from_transform(math.Mat4.IDENTITY, fletch_core.WHITE)]
+        ctx.draw_mesh_instanced_3d(bad_mesh, insts, fletch_core.TextureId.NONE)
+
+        // Queued 3D geometry must flush with custom shader active before unload clears it.
+        let s3d_src = "fn shade_3d(wpos: vec3f, wnrm: vec3f, uv: vec2f, vcol: vec4f) -> vec4f {\n  return vec4f(wpos * 0.0 + wnrm * 0.0 + vcol.rgb + vec3f(uv.x * 0.0), 1.0);\n}\n"
+        let sh = try { ctx.load_shader_3d_wgsl("unload_flush", s3d_src)? } catch {
+            err => {
+                load_err = .Some(err)
+                fletch_core.Shader3DId.NONE
+            }
+        }
+        assert !sh.is_none()
+        ctx.begin_shader_mode_3d(sh, 0.0f32)
+        ctx.push_triangle_3d(v, v, v, fletch_core.TextureId.NONE)
+        assert ctx.unload_shader_3d(sh)
+        ctx.end_mode_3d()
+        ctx.destroy()
+    }
+    Shared.release_mutex_with(move st) { move s =>
+        assert s.submit_3d_inst_calls == 0u32
+        assert s.submit_3d_calls == 1u32
+        assert s.flushed_before_clear
+        assert s.cleared_shader3d
+        assert s.destroys == 1u32
+    }
+    match load_err {
+        .Some(e) => fail e,
+        .None => {},
+    }
 }
