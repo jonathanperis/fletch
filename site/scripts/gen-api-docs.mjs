@@ -896,22 +896,31 @@ if (checkOnly) {
   writeIfChanged(path.join(outDir, 'web-host-sizes.json'), webHostSizesJson);
 }
 
-// Verify PROVED_KERNELS in fletch.ts matches ci/prove_kernels.txt
+// Verify PROVED_KERNELS in fletch.ts matches ci/prove_kernels.txt (names and proved counts)
 const proveTxtPath = path.join(repoRoot, 'ci', 'prove_kernels.txt');
 let ciKernels = [];
+const ciProvedCounts = new Map();
 if (fs.existsSync(proveTxtPath)) {
-  ciKernels = fs
-    .readFileSync(proveTxtPath, 'utf8')
-    .split(/\r?\n/)
-    .map((l) => l.replace(/#.*$/, '').trim())
-    .filter(Boolean);
+  for (const rawLine of fs.readFileSync(proveTxtPath, 'utf8').split(/\r?\n/)) {
+    const hashIdx = rawLine.indexOf('#');
+    const fn = (hashIdx >= 0 ? rawLine.slice(0, hashIdx) : rawLine).trim();
+    const comment = hashIdx >= 0 ? rawLine.slice(hashIdx + 1) : '';
+    if (!fn) continue;
+    ciKernels.push(fn);
+    const pm = comment.match(/\bproved=(\d+)\b/);
+    if (pm) ciProvedCounts.set(fn, Number(pm[1]));
+  }
 }
 const fletchTsPath = path.join(outDir, 'fletch.ts');
 if (ciKernels.length > 0 && fs.existsSync(fletchTsPath)) {
   const fletchTs = fs.readFileSync(fletchTsPath, 'utf8');
   const pkStart = fletchTs.indexOf('export const PROVED_KERNELS');
   const pkSlice = pkStart >= 0 ? fletchTs.slice(pkStart, fletchTs.indexOf('];', pkStart) + 2) : fletchTs;
-  const siteKernels = [...pkSlice.matchAll(/\{\s*fn:\s*'([^']+)'/g)].map((m) => m[1]);
+  const siteEntries = [...pkSlice.matchAll(/\{\s*fn:\s*'([^']+)'[^}]*?\bproved:\s*(\d+)/g)].map((m) => ({
+    fn: m[1],
+    proved: Number(m[2]),
+  }));
+  const siteKernels = siteEntries.map((e) => e.fn);
   const ciSet = new Set(ciKernels);
   const siteSet = new Set(siteKernels);
   const missing = ciKernels.filter((k) => !siteSet.has(k));
@@ -919,6 +928,19 @@ if (ciKernels.length > 0 && fs.existsSync(fletchTsPath)) {
   if (missing.length > 0 || extra.length > 0) {
     console.error(
       `gen-api-docs: PROVED_KERNELS drift vs CI (${ciKernels.length} CI, ${siteKernels.length} site): missing=[${missing.join(', ')}] extra=[${extra.join(', ')}]`,
+    );
+    process.exit(1);
+  }
+  const countDrift = [];
+  for (const e of siteEntries) {
+    if (ciProvedCounts.has(e.fn)) {
+      const exp = ciProvedCounts.get(e.fn);
+      if (e.proved !== exp) countDrift.push(`${e.fn}: site=${e.proved} ci=${exp}`);
+    }
+  }
+  if (countDrift.length > 0) {
+    console.error(
+      `gen-api-docs: PROVED_KERNELS proved-count drift vs ci/prove_kernels.txt: ${countDrift.join(', ')}`,
     );
     process.exit(1);
   }

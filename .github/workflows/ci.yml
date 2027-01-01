@@ -49,9 +49,35 @@ jobs:
           blood check
           blood lint pkg/ examples/
           blood test --skip-tag display
-          blood build bench_cpu.main --release -o /tmp/ci_bench_cpu && rm -f /tmp/ci_bench_cpu
+          blood build bench_cpu.main --release -o /tmp/ci_bench_cpu && /tmp/ci_bench_cpu && rm -f /tmp/ci_bench_cpu
+          PURE_ASAN_LOG=/tmp/pure_asan.log
+          set +e
+          blood test --asan pkg/fletch_core/ pkg/fletch_audio/ pkg/fletch_2d/ pkg/fletch_3d/ pkg/fletch_physics2d/ pkg/fletch_physics3d/ pkg/fletch_ui/ pkg/fletch/ > "${PURE_ASAN_LOG}" 2>&1
+          PURE_RC=$?
+          set -e
+          tail -n 30 "${PURE_ASAN_LOG}"
+          if grep -Eq 'AddressSanitizer:|LeakSanitizer:|runtime error:|SUMMARY: .*Sanitizer' "${PURE_ASAN_LOG}"; then
+            echo "::error::ASan/LSan failure in pure packages"
+            exit 1
+          fi
+          PURE_SUM="$(grep -Eo 'executed=[0-9]+ passed=[0-9]+ failed=[0-9]+ skipped=[0-9]+ refused=[0-9]+' "${PURE_ASAN_LOG}" | tail -n 1 || true)"
+          PURE_EXEC="$(printf '%s' "${PURE_SUM}" | sed -nE 's/.*executed=([0-9]+).*/\1/p')"
+          PURE_PASS="$(printf '%s' "${PURE_SUM}" | sed -nE 's/.*passed=([0-9]+).*/\1/p')"
+          PURE_FAIL="$(printf '%s' "${PURE_SUM}" | sed -nE 's/.*failed=([0-9]+).*/\1/p')"
+          if [ "${PURE_RC}" -ne 0 ] && { [ "${PURE_RC}" -ne 2 ] || [ -z "${PURE_EXEC}" ] || [ "${PURE_EXEC}" -lt 250 ] || [ "${PURE_PASS}" != "${PURE_EXEC}" ] || [ "${PURE_FAIL}" != "0" ]; }; then
+            echo "::error::Pure-package --asan run failed (rc=${PURE_RC}, ${PURE_SUM})"
+            exit 1
+          fi
+          rm -f "${PURE_ASAN_LOG}"
+          clang-18 -std=c23 -Wall -Wextra -Werror -fsanitize=undefined,address -fno-sanitize-recover=all \
+            -I pkg/fletch_linux/linux -I c_shared ci/ubsan_smoke.c pkg/fletch_linux/linux/fletch_linux.c \
+            $(pkg-config --libs vulkan shaderc wayland-client x11 xkbcommon libpulse-simple alsa) -lm -lpthread \
+            -o /tmp/fletch_ubsan_smoke
+          UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" ASAN_OPTIONS="detect_leaks=1" /tmp/fletch_ubsan_smoke
+          rm -f /tmp/fletch_ubsan_smoke
           LVP_SO=$(find /usr/lib -name 'libvulkan_lvp.so' 2>/dev/null | head -n 1)
           test -n "${LVP_SO}" || { echo "::error::libvulkan_lvp.so not found"; exit 1; }
+          UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" LD_PRELOAD="${LVP_SO}" blood test --ubsan --skip-tag display pkg/fletch_linux/
           ASAN_OPTIONS="verify_asan_link_order=0" LD_PRELOAD="${LVP_SO}" LSAN_OPTIONS="suppressions=$PWD/ci/lsan_lavapipe.supp" blood test --asan --skip-tag display pkg/fletch_linux/
           ASAN_OPTIONS="verify_asan_link_order=0" LD_PRELOAD="${LVP_SO}" LSAN_OPTIONS="suppressions=$PWD/ci/lsan_lavapipe.supp" blood test --asan pkg/fletch_android/
           ASAN_OPTIONS="verify_asan_link_order=0" LD_PRELOAD="${LVP_SO}" LSAN_OPTIONS="suppressions=$PWD/ci/lsan_lavapipe.supp" blood test --asan examples/nebula_drift/

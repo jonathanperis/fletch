@@ -48,7 +48,8 @@ function summarize(name, bytes, cold0Ms, samplesMs, warmTexBytes) {
     return;
   }
   const sorted = samplesMs.slice().sort((a, b) => a - b);
-  const med = sorted[Math.floor((sorted.length - 1) * 0.5)];
+  const mid = Math.floor(sorted.length * 0.5);
+  const med = sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) * 0.5;
   const p95 = sorted[Math.floor((sorted.length - 1) * 0.95)];
   const avg = samplesMs.reduce((s, x) => s + x, 0) / samplesMs.length;
   const fps = med > 0 ? 1000 / med : 0;
