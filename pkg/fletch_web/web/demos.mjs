@@ -44,7 +44,7 @@ function createDemoAudioHost(e, mixFn, getStatePtr, onAudioStop, { withSlice = f
   const mix = (frames = 4096, sampleRate = 48000) =>
     closed ? null : pcmScratch.mix(mixFn, getStatePtr(), sampleRate, frames * 2);
   const ensureCtx = (sr) => {
-    if (!audioCtx) audioCtx = new AudioContext({ sampleRate: sr });
+    if (!audioCtx || audioCtx.state === "closed") audioCtx = new AudioContext({ sampleRate: sr });
     return audioCtx;
   };
   const playSlice = (frames = 24000, sampleRate = 48000) => {
@@ -1328,7 +1328,7 @@ export async function mountFletchWeb({
   };
   const playTestTone = (freq = 440, sr = 48000, frames = 4800) => {
     if (disposed) return;
-    if (!audioCtx) audioCtx = new AudioContext({ sampleRate: sr });
+    if (!audioCtx || audioCtx.state === "closed") audioCtx = new AudioContext({ sampleRate: sr });
     const pcm = mixTone(frames, sr, freq, false);
     if (!pcm) return;
     const buf = audioCtx.createBuffer(2, frames, sr);
@@ -1338,7 +1338,7 @@ export async function mountFletchWeb({
     src.buffer = buf; src.connect(audioCtx.destination); src.start();
   };
   const audioStreamer = createAudioStreamer(
-    (sr) => (audioCtx || (audioCtx = new AudioContext({ sampleRate: sr }))),
+    (sr) => ((!audioCtx || audioCtx.state === "closed") ? (audioCtx = new AudioContext({ sampleRate: sr })) : audioCtx),
     (frames, sr) => mixTone(frames, sr, 440, true),
     (sr) => playTestTone(440, sr, 4800),
     onAudioStop,

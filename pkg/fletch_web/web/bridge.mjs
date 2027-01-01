@@ -802,14 +802,14 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
     pbrBgCache.clear(); pbrSimpleBgCache.clear(); pfxTexBgCache.clear();
     c3dTexBgCache.clear(); c3dShBgCache.clear(); c2dBgCache.clear(); bg2Cache.clear();
   };
-  const getC3dTexBg = (cU, base4, selfTex, baseEnt, baseSf, baseAn, isSh) => {
+  const getC3dTexBg = (cU, base4, selfTex, baseEnt, baseSf, baseAn, isSh, curColorView = null) => {
     let key = isSh ? "sh" : `${baseEnt.viewId}:${baseSf}:${baseAn}`;
     for (let ai = 0; ai < 8; ai++) {
       const rv = cU[base4 + 2 + ai], raw = rv & 0xFFFFFF;
       const sf = raw !== 0 ? ((rv >>> 24) & 3) : 1;
-      const safe = (selfTex !== 0 && raw === selfTex) ? 0 : raw;
-      const ae = safe !== 0 ? (texMap.get(safe) || whiteEnt) : whiteEnt;
-      const an = safe !== 0 ? (texAnisoMap.get(safe) || 0) : 0;
+      const rawEnt = (raw !== 0 && !(selfTex !== 0 && raw === selfTex)) ? texMap.get(raw) : null;
+      const ae = (rawEnt && rawEnt.view !== curColorView) ? rawEnt : whiteEnt;
+      const an = ae !== whiteEnt ? (texAnisoMap.get(raw) || 0) : 0;
       c3dAuxEnts[ai] = ae; c3dAuxSf[ai] = sf; c3dAuxAn[ai] = an;
       key += `:${ae.viewId}:${sf}:${an}`;
     }
@@ -909,7 +909,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
             };
             c3dShaderCache.set(skey, entry);
             checkShaderInfo(mod, `shader3d[${d.slot}:${d.gen}]`, () => {
-              if (c3dShaderCache.get(skey) === entry) evictC3d(skey);
+              if (c3dShaderCache.get(skey) === entry) { evictC3d(skey); c3dShaderCache.set(skey, null); }
             });
           }
         }
@@ -919,10 +919,8 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
       if (!alive.has(skey)) evictC3d(skey);
     }
     const nextC3d = drawsBytes ? (drawsBytes instanceof Uint8Array ? drawsBytes : new Uint8Array(drawsBytes)) : EMPTY_U8;
-    if (nextC3d.buffer !== c3dDrawsStaging.buffer || nextC3d.byteOffset !== c3dDrawsStaging.byteOffset || nextC3d.byteLength !== c3dDrawsStaging.byteLength || c3dDrawsU32.buffer !== nextC3d.buffer) {
-      c3dDrawsStaging = nextC3d;
-      c3dDrawsU32 = (c3dDrawsStaging.byteOffset & 3) === 0 ? new Uint32Array(c3dDrawsStaging.buffer, c3dDrawsStaging.byteOffset, c3dDrawsStaging.byteLength >>> 2) : new Uint32Array(c3dDrawsStaging.slice().buffer);
-    }
+    c3dDrawsStaging = nextC3d.byteLength > 0 ? nextC3d.slice() : EMPTY_U8;
+    c3dDrawsU32 = new Uint32Array(c3dDrawsStaging.buffer, c3dDrawsStaging.byteOffset, c3dDrawsStaging.byteLength >>> 2);
   };
 
   const syncShaders2D = (descs, srcBytes, drawsBytes) => {
@@ -941,7 +939,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
             const entry = { mod, isQuad: (d.flags & 8) !== 0, usesScreen: (d.flags & 16) !== 0, usesAux: (d.flags & 32) !== 0, pipes: new Map() };
             c2dShaderCache.set(skey, entry);
             checkShaderInfo(mod, `shader2d[${d.slot}:${d.gen}]`, () => {
-              if (c2dShaderCache.get(skey) === entry) c2dShaderCache.delete(skey);
+              if (c2dShaderCache.get(skey) === entry) c2dShaderCache.set(skey, null);
             });
           }
         }
@@ -950,16 +948,13 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
     for (const skey of c2dShaderCache.keys()) {
       if (!alive.has(skey)) c2dShaderCache.delete(skey);
     }
-    c2dSrcStaging = src;
+    c2dSrcStaging = src.byteLength > 0 ? src.slice() : EMPTY_U8;
     const nextC2d = drawsBytes ? (drawsBytes instanceof Uint8Array ? drawsBytes : new Uint8Array(drawsBytes)) : EMPTY_U8;
-    if (nextC2d.buffer !== c2dDrawsStaging.buffer || nextC2d.byteOffset !== c2dDrawsStaging.byteOffset || nextC2d.byteLength !== c2dDrawsStaging.byteLength || c2dDrawsU32.buffer !== nextC2d.buffer) {
-      c2dDrawsStaging = nextC2d;
-      const c2Buf = (c2dDrawsStaging.byteOffset & 3) === 0 ? c2dDrawsStaging : c2dDrawsStaging.slice();
-      const c2Len = c2Buf.byteLength >>> 2;
-      c2dDrawsU32 = new Uint32Array(c2Buf.buffer, c2Buf.byteOffset, c2Len);
-      c2dDrawsI32 = new Int32Array(c2Buf.buffer, c2Buf.byteOffset, c2Len);
-      c2dDrawsF32 = new Float32Array(c2Buf.buffer, c2Buf.byteOffset, c2Len);
-    }
+    c2dDrawsStaging = nextC2d.byteLength > 0 ? nextC2d.slice() : EMPTY_U8;
+    const c2Len = c2dDrawsStaging.byteLength >>> 2;
+    c2dDrawsU32 = new Uint32Array(c2dDrawsStaging.buffer, c2dDrawsStaging.byteOffset, c2Len);
+    c2dDrawsI32 = new Int32Array(c2dDrawsStaging.buffer, c2dDrawsStaging.byteOffset, c2Len);
+    c2dDrawsF32 = new Float32Array(c2dDrawsStaging.buffer, c2dDrawsStaging.byteOffset, c2Len);
   };
 
   const syncTangents3D = (v3TangsF32, meshDescs, meshTangsF32) => {
@@ -1281,7 +1276,7 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
         let cached = rtCache.get(rt.physSlot);
         if (!seenRtSlots.has(rt.physSlot)) {
           seenRtSlots.add(rt.physSlot);
-          if (!cached || cached.w !== rt.width || cached.h !== rt.height || cached.texSlot !== rt.texSlot || cached.depthTexSlot !== rt.depthTexSlot || cached.hdr !== rt.hdr) {
+          if (!cached || cached.w !== rt.width || cached.h !== rt.height || cached.hdr !== rt.hdr) {
             if (cached) { cached.colorTex.destroy(); cached.depthTex.destroy(); dropRtAux(rt.physSlot); }
             const colorFmt = rt.hdr ? "rgba16float" : "rgba8unorm";
             const colorTex = device.createTexture({ size: [rt.width, rt.height], format: colorFmt, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST });
@@ -1292,6 +1287,9 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
             rtCache.set(rt.physSlot, cached);
             c3dShBgCache.clear();
             invalidatePbr = true;
+          } else {
+            cached.texSlot = rt.texSlot;
+            cached.depthTexSlot = rt.depthTexSlot;
           }
         } else if (!cached || cached.w !== rt.width || cached.h !== rt.height || cached.hdr !== rt.hdr) {
           continue;
@@ -1691,11 +1689,18 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
       }
 
       const emit3dList = (pass, pipes, rtSlot, drawSky, phaseFilter = null) => {
-        const selfTex = rtSlot > 0 ? (rtMap.get(rtSlot)?.desc.texSlot || 0) : 0;
-        const selfDepth = rtSlot > 0 ? (rtMap.get(rtSlot)?.desc.depthTexSlot || 0) : 0;
-        const physRt = rtSlot > 0 ? (rtMap.get(rtSlot)?.desc.physSlot || rtSlot) : 0;
-        const envEntNow = ex.envMapSlot !== 0 ? (texMap.get(ex.envMapSlot) || null) : null;
-        const envBindEnt = (envEntNow && !(selfTex !== 0 && ex.envMapSlot === selfTex)) ? envEntNow : whiteEnt;
+        const rtEntry = rtSlot > 0 ? rtMap.get(rtSlot) : null;
+        const selfTex = rtEntry ? (rtEntry.desc.texSlot || 0) : 0;
+        const selfDepth = rtEntry ? (rtEntry.desc.depthTexSlot || 0) : 0;
+        const physRt = rtEntry ? (rtEntry.desc.physSlot || rtSlot) : 0;
+        const curCV = rtEntry ? rtEntry.colorView : null;
+        const curDV = rtEntry ? rtEntry.depthView : null;
+        const safeEnt3 = (sl) => {
+          if (!sl || (selfTex !== 0 && sl === selfTex)) return whiteEnt;
+          const e = texMap.get(sl);
+          return (e && e.view !== curCV) ? e : whiteEnt;
+        };
+        const envBindEnt = ex.envMapSlot !== 0 ? safeEnt3(ex.envMapSlot) : whiteEnt;
         const envActive = envBindEnt !== whiteEnt;
         const curShV = activeShadowView === shadowView ? shadowView : dummyShadowView;
         const curShId = activeShadowView === shadowView ? curShadowViewId : 0;
@@ -1718,8 +1723,8 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
           const rsDt = (item.texSlot >>> 27) & 3;
           const rsDnw = (item.texSlot >>> 29) & 1;
           const rsCm = (item.texSlot >>> 30) & 3;
-          const safeSlot = (selfTex !== 0 && rawSlot === selfTex) ? 0 : rawSlot;
-          const ent = texMap.get(safeSlot) || whiteEnt;
+          const ent = safeEnt3(rawSlot);
+          const safeSlot = ent !== whiteEnt ? rawSlot : 0;
           const texAniso = safeSlot !== 0 ? (texAnisoMap.get(safeSlot) || 0) : 0;
           const pbrMask = item.flags & 0x3FFFFFFF;
           const blendIdx = rsOpaque ? 4 : (((item.flags >>> 30) & 3) | ((item.texSlot >>> 24) & 4));
@@ -1732,11 +1737,11 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
             const cSlot = c3dDrawsU32[b4], cGen = c3dDrawsU32[b4 + 1];
             const cPipes = getC3dPipes(cSlot, cGen, pipes.fmt, pipes.depthFmt);
             if (cPipes) {
-              const cTexBg = getC3dTexBg(c3dDrawsU32, b4, selfTex, ent, texSflags, texAniso, false);
+              const cTexBg = getC3dTexBg(c3dDrawsU32, b4, selfTex, ent, texSflags, texAniso, false, curCV);
               const sdRaw = c3dDrawsU32[b4 + 10];
               const sdSafe = (sdRaw !== 0 && sdRaw !== selfDepth) ? sdRaw : 0;
               let sdView = dummyShadowView, sdId = 0;
-              if (sdSafe !== 0) { const dEnt = depthMap.get(sdSafe); if (dEnt) { sdView = dEnt.view; sdId = dEnt.viewId; } }
+              if (sdSafe !== 0) { const dEnt = depthMap.get(sdSafe); if (dEnt && dEnt.view !== curDV) { sdView = dEnt.view; sdId = dEnt.viewId; } }
               const shBg = getC3dShBg(curShV, curShId, sdView, sdId, envBindEnt.view, envBindEnt.viewId);
               const useDynC3 = rsOpaque || rsDt !== 0 || rsDnw !== 0 || rsCm !== 0;
               const cTangBuf = getTangBuf(gm, cPipes.usesTangent, d.v3Count);
@@ -1767,9 +1772,10 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
           const rawNs = pbrMask & 1023;
           const rawMs = (pbrMask >>> 10) & 1023;
           const rawEs = (pbrMask >>> 20) & 1023;
-          const ns = (selfTex !== 0 && rawNs === selfTex) ? 0 : rawNs;
-          const ms = (selfTex !== 0 && rawMs === selfTex) ? 0 : rawMs;
-          const es = (selfTex !== 0 && rawEs === selfTex) ? 0 : rawEs;
+          const nEnt = safeEnt3(rawNs), mEnt = safeEnt3(rawMs), eEnt = safeEnt3(rawEs);
+          const ns = nEnt !== whiteEnt ? rawNs : 0;
+          const ms = mEnt !== whiteEnt ? rawMs : 0;
+          const es = eEnt !== whiteEnt ? rawEs : 0;
           const nAniso = ns !== 0 ? (texAnisoMap.get(ns) || 0) : 0;
           const mAniso = ms !== 0 ? (texAnisoMap.get(ms) || 0) : 0;
           const eAniso = es !== 0 ? (texAnisoMap.get(es) || 0) : 0;
@@ -1787,9 +1793,6 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
               const nSf = ns !== 0 ? ((item.texSlot >>> 18) & 3) : 0;
               const mSf = ms !== 0 ? ((item.texSlot >>> 20) & 3) : 0;
               const eSf = es !== 0 ? ((item.texSlot >>> 22) & 3) : 0;
-              const nEnt = ns !== 0 ? (texMap.get(ns) || whiteEnt) : whiteEnt;
-              const mEnt = ms !== 0 ? (texMap.get(ms) || whiteEnt) : whiteEnt;
-              const eEnt = es !== 0 ? (texMap.get(es) || whiteEnt) : whiteEnt;
               const key = `${ent.viewId}:${texSflags}:${texAniso}:${nEnt.viewId}:${nSf}:${nAniso}:${mEnt.viewId}:${mSf}:${mAniso}:${eEnt.viewId}:${eSf}:${eAniso}:${envBindEnt.viewId}`;
               let cached = pbrBgCache.get(key);
               if (!cached) {
@@ -1829,9 +1832,22 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
 
       stencilInited.clear();
       const emit2dAndPfx = (pass, pipes, rtSlot, vpW, vpH, overlayMode, useSt, cur, depthOnlyFmt = null) => {
-        const selfTex = rtSlot > 0 ? (rtMap.get(rtSlot)?.desc.texSlot || 0) : 0;
-        const selfDepth = rtSlot > 0 ? (rtMap.get(rtSlot)?.desc.depthTexSlot || 0) : 0;
-        const vpPhys = rtSlot > 0 ? (rtMap.get(rtSlot)?.desc.physSlot || rtSlot) : 0;
+        const rtEntry = rtSlot > 0 ? rtMap.get(rtSlot) : null;
+        const selfTex = rtEntry ? (rtEntry.desc.texSlot || 0) : 0;
+        const selfDepth = rtEntry ? (rtEntry.desc.depthTexSlot || 0) : 0;
+        const vpPhys = rtEntry ? (rtEntry.desc.physSlot || rtSlot) : 0;
+        const curCV = rtEntry ? rtEntry.colorView : null;
+        const curDV = rtEntry ? rtEntry.depthView : null;
+        const safeEnt2 = (sl) => {
+          if (!sl || (selfTex !== 0 && sl === selfTex)) return whiteEnt;
+          const e = texMap.get(sl);
+          return (e && e.view !== curCV) ? e : whiteEnt;
+        };
+        const safeDep2 = (sl) => {
+          if (!sl || (selfDepth !== 0 && sl === selfDepth)) return null;
+          const e = depthMap.get(sl);
+          return (e && e.view !== curDV) ? e : null;
+        };
         const vpOff = vpPhys * M15_VP_STRIDE;
         const curShV = activeShadowView === shadowView ? shadowView : dummyShadowView;
         const curShId = activeShadowView === shadowView ? curShadowViewId : 0;
@@ -1868,8 +1884,8 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
             } else {
               setSc(pass, 0, 0, vpW, vpH);
             }
-            const safeSlot = (selfTex !== 0 && item.texSlot === selfTex) ? 0 : item.texSlot;
-            const ent = texMap.get(safeSlot) || whiteEnt;
+            const ent = safeEnt2(item.texSlot);
+            const safeSlot = ent !== whiteEnt ? item.texSlot : 0;
             const lin = (item.flags & 2) !== 0;
             const rep = (item.flags & 4) !== 0;
             const sf2 = (lin ? 1 : 0) | (rep ? 2 : 0);
@@ -1886,10 +1902,8 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
             const pf = pfxs[cur.pi];
             const idx = cur.pi++;
             const blendIdx = decodeBlend2d(pf.flags);
-            const safeSrc = (selfTex !== 0 && pf.srcTexSlot === selfTex) ? 0 : pf.srcTexSlot;
-            const ent = texMap.get(safeSrc) || whiteEnt;
-            const safeDepth = (selfDepth !== 0 && pf.depthTexSlot === selfDepth) ? 0 : pf.depthTexSlot;
-            const dEnt = safeDepth !== 0 ? depthMap.get(safeDepth) : null;
+            const ent = safeEnt2(pf.srcTexSlot);
+            const dEnt = safeDep2(pf.depthTexSlot);
             let pfxBg = ent.bgPfx;
             if (dEnt) {
               const key = dEnt.viewId < 4194304 ? (ent.viewId * 4194304 + dEnt.viewId) : `${ent.viewId}:${dEnt.viewId}`;
@@ -1925,10 +1939,8 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
             if (!cPipe) continue;
             if (hasSc) setSc(pass, scRectTmp.x, scRectTmp.y, scRectTmp.w, scRectTmp.h);
             else setSc(pass, 0, 0, vpW, vpH);
-            const safeSrc = (selfTex !== 0 && c2.srcTexSlot === selfTex) ? 0 : c2.srcTexSlot;
-            const ent = texMap.get(safeSrc) || whiteEnt;
-            const safeDepth = (selfDepth !== 0 && c2.depthTexSlot === selfDepth) ? 0 : c2.depthTexSlot;
-            const dEnt = safeDepth !== 0 ? depthMap.get(safeDepth) : null;
+            const ent = safeEnt2(c2.srcTexSlot);
+            const dEnt = safeDep2(c2.depthTexSlot);
             const dView = dEnt ? dEnt.view : dummyShadowView;
             const dId = dEnt ? dEnt.viewId : 0;
             const scView = (cEnt && cEnt.usesScreen && cur.screenView) ? cur.screenView : whiteEnt.view;
@@ -1940,9 +1952,8 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
               for (let i = 0; i < 4; i++) {
                 const r = i === 0 ? c2.aux0 : (i === 1 ? c2.aux1 : (i === 2 ? c2.aux2 : c2.aux3));
                 const sl = r & 0xFFFFFF;
-                const ok = sl && sl !== selfTex;
-                const t = ok ? texMap.get(sl) : null;
-                if (t) { c2dAuxEnts[i] = t; c2dAuxSf[i] = (r >>> 24) & 3; c2dAuxAn[i] = texAnisoMap.get(sl) || 0; }
+                const t = safeEnt2(sl);
+                if (t !== whiteEnt) { c2dAuxEnts[i] = t; c2dAuxSf[i] = (r >>> 24) & 3; c2dAuxAn[i] = texAnisoMap.get(sl) || 0; }
               }
             }
             const bgKey = `${ent.viewId}:${dId}:${curShId}:${scId}:${c2dAuxEnts[0].viewId}:${c2dAuxEnts[1].viewId}:${c2dAuxEnts[2].viewId}:${c2dAuxEnts[3].viewId}:${c2dAuxSf[0]}${c2dAuxAn[0]}:${c2dAuxSf[1]}${c2dAuxAn[1]}:${c2dAuxSf[2]}${c2dAuxAn[2]}:${c2dAuxSf[3]}${c2dAuxAn[3]}`;
@@ -2204,9 +2215,9 @@ async function createM15WebGpuBackend(canvas, width, height, opts = {}) {
       const same = cached?.isCompressed && cached.w === cd.width && cached.h === cd.height && cached.fmt === cd.fmt && (cached.mipCount || 1) === validMips;
       if (same && cached.byteLen === cd.byteLen && cached.h1 === h1 && cached.h2 === h2) { cached.aniso = cAniso; continue; }
       if (!same) {
-        if (cached) { cached.tex.destroy(); invalidated = true; }
         const t = device.createTexture({ size: [cd.width, cd.height], mipLevelCount: validMips, format: gpuFmts[cd.fmt], usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
         const tv = t.createView();
+        if (cached) { cached.tex.destroy(); invalidated = true; }
         cached = { tex: t, view: tv, w: cd.width, h: cd.height, fmt: cd.fmt, mipCount: validMips, byteLen: cd.byteLen, h1, h2, aniso: cAniso, isCompressed: true, ent: makeTexEntries(tv) };
         texCache.set(cd.slot, cached);
       } else { cached.aniso = cAniso; cached.byteLen = cd.byteLen; cached.h1 = h1; cached.h2 = h2; }
