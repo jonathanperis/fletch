@@ -342,6 +342,7 @@ else
       ["docs/ROADMAP.md", new RegExp("`" + k + "` CI-enforced `--prove` kernels")],
       ["docs/BENCHMARKS.md", new RegExp("list of `" + k + "` hot-loop kernels")],
       ["site/src/content/docs/verification.md", new RegExp("`" + k + "` platform-independent hot-loop kernels")],
+      ["site/public/site.webmanifest", new RegExp("\\b" + k + " proved kernels\\b")],
     ];
     for (const [file, re] of checks) {
       const src = fs.readFileSync(file, "utf8");
