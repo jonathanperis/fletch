@@ -1592,6 +1592,91 @@ if (lanternPath) {
         streamer.stop(true);
         if (prevAwn) Object.defineProperty(globalThis, "AudioWorkletNode", prevAwn); else delete globalThis.AudioWorkletNode;
       }
+
+      // NaN/Infinity clamping, mono downmix, and automatic overrun ack in FletchAudioProcessor.
+      {
+        workletPosts.length = 0;
+        const p2 = new ProcCtor();
+        const badL = new Float32Array([NaN, Infinity, -Infinity, 2.5, -2.5, 0.25]);
+        const badR = new Float32Array([0.5, -0.5, 3.0, -3.0, NaN, -0.25]);
+        p2.port.onmessage({ data: { type: "push", left: badL, right: badR } });
+        const monoOut = new Float32Array(6);
+        p2.process([], [[monoOut]]);
+        for (let i = 0; i < monoOut.length; i++) {
+          assert.ok(Number.isFinite(monoOut[i]) && monoOut[i] >= -1 && monoOut[i] <= 1, `monoOut[${i}]=${monoOut[i]} must be finite in [-1,1]`);
+        }
+        assert.equal(monoOut[0], 0.25);
+        assert.equal(monoOut[1], -0.25);
+        assert.equal(monoOut[2], 0.5);
+        assert.equal(monoOut[3], 0.0);
+        assert.equal(monoOut[4], -0.5);
+        assert.equal(monoOut[5], 0.0);
+        // Overrun without msg.ack must still post { type: "ack", dropped > 0 }.
+        workletPosts.length = 0;
+        const fullL = new Float32Array(16384), fullR = new Float32Array(16384);
+        p2.port.onmessage({ data: { type: "push", left: fullL, right: fullR } });
+        assert.equal(p2.droppedFrames, 0);
+        const overL = new Float32Array(32), overR = new Float32Array(32);
+        p2.port.onmessage({ data: { type: "push", left: overL, right: overR } });
+        assert.equal(p2.droppedFrames, 32);
+        const ackMsg = workletPosts.find((p) => p.msg.type === "ack");
+        assert.ok(ackMsg && ackMsg.msg.dropped === 32, `overrun must emit ack with dropped=32, got ${JSON.stringify(workletPosts)}`);
+      }
+
+      // createAudioStreamer stops cleanly after 3 failed resume() retries on statechange.
+      {
+        const listeners = new Map();
+        let stopCalls = 0;
+        let resumeCalls = 0;
+        const prevAwn2 = Object.getOwnPropertyDescriptor(globalThis, "AudioWorkletNode");
+        const badCtx = {
+          state: "running",
+          sampleRate: 48000,
+          destination: {},
+          audioWorklet: { addModule: () => Promise.resolve() },
+          resume: () => { resumeCalls += 1; return Promise.reject(new Error("blocked")); },
+          addEventListener(ev, fn) { listeners.set(ev, fn); },
+          removeEventListener(ev, fn) { if (listeners.get(ev) === fn) listeners.delete(ev); },
+        };
+        class DummyNode {
+          constructor() { this.port = { onmessage: null, postMessage() {} }; }
+          connect() {}
+          disconnect() {}
+        }
+        Object.defineProperty(globalThis, "AudioWorkletNode", { value: DummyNode, configurable: true, writable: true });
+        const s2 = createAudioStreamer(() => badCtx, () => new Float32Array(2048), () => {}, () => { stopCalls += 1; });
+        try {
+          assert.equal(await s2.start(48000), true);
+          badCtx.state = "suspended";
+          for (let i = 0; i < 3; i++) {
+            listeners.get("statechange")?.();
+            await new Promise((r) => setTimeout(r, 0));
+          }
+          assert.equal(resumeCalls, 3);
+          assert.equal(s2.isStreaming(), false, "streamer must deactivate after 3 failed resume() retries");
+          assert.equal(stopCalls, 1, "onAudioStop must fire when streamer gives up after 3 failed resumes");
+        } finally {
+          s2.stop(true);
+          if (prevAwn2) Object.defineProperty(globalThis, "AudioWorkletNode", prevAwn2); else delete globalThis.AudioWorkletNode;
+        }
+      }
+
+      // writePacketEx rejects unaligned and out-of-bounds pointers without mutating memory.
+      {
+        const mem = new WebAssembly.Memory({ initial: 1 });
+        const u8 = new Uint8Array(mem.buffer);
+        u8.fill(0x5a);
+        const inp = attachWebInputListeners(null);
+        try {
+          assert.equal(inp.writePacketEx(mem, 1, 0, 1), false, "unaligned ptr must be rejected");
+          assert.equal(inp.writePacketEx(mem, -4, 0, 1), false, "negative ptr must be rejected");
+          assert.equal(inp.writePacketEx(mem, mem.buffer.byteLength - WEB_INPUT_PACKET_EX_BYTES + 4, 0, 1), false, "OOB ptr must be rejected");
+          assert.equal(u8[0], 0x5a);
+          assert.equal(inp.writePacketEx(mem, 16, 0, 1), true, "aligned in-bounds ptr must succeed");
+        } finally {
+          inp.dispose();
+        }
+      }
     }
 
     // B20PR2: Mock WebGPU device verifying single main pass, coalesced ubExt3d write, fs_3d_vlit vs fs_3d, and state-shadow dedup.
@@ -1604,13 +1689,19 @@ if (lanternPath) {
         passes: [], writes: new Map(), fragEps: new Set(),
         setPipe: 0, skipPipe: 0, setVb: 0, setIb: 0, setBg: 0, setSc: 0,
         recordBufs: false, createdBufs: [], bufWrites: [],
+        shaderModuleCalls: 0, compileErrorMatch: null,
+        trackFeedback: false, createdTexs: [], feedbackHits: [], boundPassViews: [],
       };
       const mkBuf = (desc) => {
         const b = { size: desc.size, usage: desc.usage, destroyed: 0, destroy() { this.destroyed += 1; } };
         if (stats.recordBufs) stats.createdBufs.push(b);
         return b;
       };
-      const mkTex = (desc) => ({ size: desc.size, format: desc.format, createView() { return { _tex: this }; }, destroy() {} });
+      const mkTex = (desc) => {
+        const t = { size: desc.size, format: desc.format, views: [], createView() { const v = { _tex: this }; this.views.push(v); return v; }, destroy() {} };
+        if (stats.trackFeedback) stats.createdTexs.push(t);
+        return t;
+      };
       const makeMockDevice = () => {
         const bglLayouts = [];
         return {
@@ -1632,7 +1723,16 @@ if (lanternPath) {
             writeTexture() {},
             submit() {},
           },
-          createShaderModule: (d) => ({ code: d.code, getCompilationInfo: () => Promise.resolve({ messages: [] }) }),
+          createShaderModule: (d) => {
+            stats.shaderModuleCalls += 1;
+            const bad = Boolean(stats.compileErrorMatch && typeof d.code === "string" && d.code.includes(stats.compileErrorMatch));
+            return {
+              code: d.code,
+              getCompilationInfo: () => Promise.resolve({
+                messages: bad ? [{ type: "error", lineNum: 1, linePos: 1, message: "mock compile error" }] : [],
+              }),
+            };
+          },
           createBindGroupLayout: (d) => { bglLayouts.push(d); return { _id: bglLayouts.length }; },
           createPipelineLayout: (d) => d,
           createBindGroup: (d) => d,
@@ -1647,6 +1747,8 @@ if (lanternPath) {
             copyTextureToTexture() {},
             beginRenderPass: (desc) => {
               stats.passes.push(desc);
+              const activeCV = desc.colorAttachments?.[0]?.view || null;
+              const activeDV = desc.depthStencilAttachment?.view || null;
               return {
                 setViewport() {},
                 setPipeline(p) { stats.setPipe += 1; this._p = p; },
@@ -1654,7 +1756,18 @@ if (lanternPath) {
                 setIndexBuffer() { stats.setIb += 1; },
                 setScissorRect() { stats.setSc += 1; },
                 setStencilReference() {},
-                setBindGroup() { stats.setBg += 1; },
+                setBindGroup(_idx, bg) {
+                  stats.setBg += 1;
+                  if (stats.trackFeedback && Array.isArray(bg?.entries)) {
+                    for (const en of bg.entries) {
+                      const res = en?.resource;
+                      if (res && res._tex) {
+                        stats.boundPassViews.push({ passCv: activeCV, res });
+                        if (res === activeCV || res === activeDV) stats.feedbackHits.push(res);
+                      }
+                    }
+                  }
+                },
                 draw() {},
                 drawIndexed() {},
                 end() {},
@@ -1876,6 +1989,68 @@ if (lanternPath) {
             stats.bufWrites.length = 0;
           }
         });
+
+        // PR E: Broken custom WGSL shaders are tombstoned after getCompilationInfo error (no per-frame recompile loop).
+        await runMockWebGpu(e, null, async (_ex, _sc, r) => {
+          stats.compileErrorMatch = "BROKEN_WGSL_TOMBSTONE";
+          const badBytes = new TextEncoder().encode("fn BROKEN_WGSL_TOMBSTONE() {}");
+          const prevErr = console.error;
+          console.error = () => {};
+          try {
+            stats.shaderModuleCalls = 0;
+            r.syncShaders3D([{ slot: 1, gen: 7, wgslOff: 0, wgslLen: badBytes.byteLength, flags: 0 }], badBytes, new Uint8Array(0));
+            r.syncShaders2D([{ slot: 2, gen: 9, wgslOff: 0, wgslLen: badBytes.byteLength, flags: 0 }], badBytes, new Uint8Array(0));
+            assert.equal(stats.shaderModuleCalls, 2, "frame 1 must compile bad 3D and 2D shaders once");
+            await new Promise((res) => setTimeout(res, 0));
+            r.syncShaders3D([{ slot: 1, gen: 7, wgslOff: 0, wgslLen: badBytes.byteLength, flags: 0 }], badBytes, new Uint8Array(0));
+            r.syncShaders2D([{ slot: 2, gen: 9, wgslOff: 0, wgslLen: badBytes.byteLength, flags: 0 }], badBytes, new Uint8Array(0));
+            assert.equal(stats.shaderModuleCalls, 2, "frame 2 must hit null tombstone and not recompile bad WGSL shaders");
+          } finally {
+            console.error = prevErr;
+            stats.compileErrorMatch = null;
+          }
+        });
+
+        // PR E: WebGPU aliased physSlot self-feedback guard checks physical view identity, not only logical slot ints.
+        await runMockWebGpu(e, null, (ex, sc, r) => {
+          stats.trackFeedback = true;
+          stats.createdTexs.length = 0;
+          stats.feedbackHits.length = 0;
+          stats.boundPassViews.length = 0;
+          try {
+            const hdr = new Uint32Array(ex.memory.buffer, sc.hdr.p, 16);
+            hdr.fill(0);
+            hdr[4] = 4; hdr[5] = 6; hdr[9] = 0xff000000; hdr[10] = 800; hdr[11] = 600;
+            const i2 = new Uint32Array(ex.memory.buffer, sc.i2.p, 6);
+            i2.set([0, 1, 2, 0, 2, 3]);
+            const ehdr = new Uint32Array(ex.memory.buffer, sc.ehdr.p, 16);
+            ehdr.fill(0); ehdr[3] = 1; ehdr[4] = 2; ehdr[5] = 1;
+            const rtd = new Uint32Array(ex.memory.buffer, sc.rtd.p, 16);
+            rtd.set([
+              1, 5, 64, 64, 0xff000000, 1, 1, 6,
+              (17 | (1 << 8) | 0x30000) >>> 0, 7, 64, 64, 0xff000000, 1, 2, 8,
+            ]);
+            const d2x = new Uint32Array(ex.memory.buffer, sc.d2x.p, 8);
+            d2x.set([0, 6, 5, 17 << 8, 0, 0, 64, 64]);
+            const pfx = new Uint32Array(ex.memory.buffer, sc.pfx.p, 16);
+            pfx.fill(0);
+            pfx[0] = 0; pfx[1] = 5; pfx[2] = (17 | (6 << 16)) >>> 0; pfx[3] = 1 << 16;
+            new Float32Array(ex.memory.buffer, sc.pfx.p, 16)[6] = 64;
+            new Float32Array(ex.memory.buffer, sc.pfx.p, 16)[7] = 64;
+            assert.ok(r.renderPrepared(ex, sc));
+            const rtColorTex = stats.createdTexs.find((t) => t.size[0] === 64 && t.format === "rgba8unorm");
+            const rtDepthTex = stats.createdTexs.find((t) => t.size[0] === 64 && t.format === "depth32float");
+            assert.ok(rtColorTex && rtDepthTex, "aliased physSlot test must allocate 64x64 RT color+depth textures");
+            assert.equal(stats.feedbackHits.length, 0, "WebGPU must never bind active color/depth attachment view");
+            const leaked = stats.boundPassViews.filter((b) => b.passCv?._tex === rtColorTex && (b.res._tex === rtColorTex || b.res._tex === rtDepthTex));
+            assert.equal(leaked.length, 0, "WebGPU aliased physSlot pass 2 must not bind physSlot=1 colorView or depthView");
+          } finally {
+            stats.trackFeedback = false;
+            stats.createdTexs.length = 0;
+            stats.feedbackHits.length = 0;
+            stats.boundPassViews.length = 0;
+          }
+        });
       } finally {
         if (prevGpu) Object.defineProperty(globalThis, "navigator", prevGpu); else delete globalThis.navigator;
         if (prevSh) Object.defineProperty(globalThis, "GPUShaderStage", prevSh); else delete globalThis.GPUShaderStage;
@@ -1886,12 +2061,13 @@ if (lanternPath) {
 
     // B20PR3: Mock WebGL2 render test verifying UBO bindings (3/4/5), 0 per-draw uniform1i, 0 built-in 3D uniform4fv, and invalidateFramebuffer.
     {
-      const glCounts = { uniform1i: 0, uniform4fv: 0, bindFbo: 0, invalidate: 0, uboSlots: new Set(), useProg: 0, blendEqs: [], recordBufs: false, createdBufs: [], bufWrites: [], boundArrayBuf: null };
+      const glCounts = { uniform1i: 0, uniform4fv: 0, bindFbo: 0, invalidate: 0, uboSlots: new Set(), useProg: 0, blendEqs: [], recordBufs: false, createdBufs: [], bufWrites: [], boundArrayBuf: null, trackFeedback: false, activeTexUnit: 0x84c0, boundTex: new Map(), curFbo: null, fboColor: new Map(), fboDepth: new Map(), createdTexs: [], pass2Texs: [] };
       const fboList = [];
       const mkGl2 = () => {
         const base = {
           INVALID_INDEX: 0xffffffff, FRAMEBUFFER_COMPLETE: 28,
           ARRAY_BUFFER: 0x8892,
+          TEXTURE_2D: 0x0de1, TEXTURE0: 0x84c0,
           FUNC_ADD: 0x8006, FUNC_REVERSE_SUBTRACT: 0x800b,
           DEPTH_ATTACHMENT: 0x8d00, COLOR_ATTACHMENT0: 0x8ce0, STENCIL_ATTACHMENT: 0x8d20,
           FRAMEBUFFER: 0x8d40, READ_FRAMEBUFFER: 0x8ca8, DRAW_FRAMEBUFFER: 0x8ca9,
@@ -1911,7 +2087,18 @@ if (lanternPath) {
           bufferData: (t, d) => { if (glCounts.recordBufs && t === 0x8892 && glCounts.boundArrayBuf && ArrayBuffer.isView(d)) glCounts.bufWrites.push({ buf: glCounts.boundArrayBuf, bytes: new Uint8Array(d.buffer, d.byteOffset, d.byteLength).slice() }); },
           bufferSubData: (t, _o, d) => { if (glCounts.recordBufs && t === 0x8892 && glCounts.boundArrayBuf && ArrayBuffer.isView(d)) glCounts.bufWrites.push({ buf: glCounts.boundArrayBuf, bytes: new Uint8Array(d.buffer, d.byteOffset, d.byteLength).slice() }); },
           createVertexArray: () => ({}),
-          createTexture: () => ({}), createSampler: () => ({}),
+          createTexture: () => { const t = { _id: glCounts.createdTexs.length + 1 }; if (glCounts.trackFeedback) glCounts.createdTexs.push(t); return t; },
+          activeTexture(u) { glCounts.activeTexUnit = u; },
+          bindTexture(t, tex) { if (t === 0x0de1) glCounts.boundTex.set(glCounts.activeTexUnit, tex); },
+          framebufferTexture2D(t, att, _tt, tex) {
+            if (t === 0x8d40 && glCounts.curFbo) {
+              if (att === 0x8ce0) glCounts.fboColor.set(glCounts.curFbo, tex);
+              else if (att === 0x8d00) glCounts.fboDepth.set(glCounts.curFbo, tex);
+            }
+          },
+          drawElements() { if (glCounts.trackFeedback && glCounts.curFbo) { for (const tx of glCounts.boundTex.values()) if (tx) glCounts.pass2Texs.push({ fbo: glCounts.curFbo, tex: tx }); } },
+          drawArrays() { if (glCounts.trackFeedback && glCounts.curFbo) { for (const tx of glCounts.boundTex.values()) if (tx) glCounts.pass2Texs.push({ fbo: glCounts.curFbo, tex: tx }); } },
+          createSampler: () => ({}),
           createFramebuffer: () => { const f = { _id: fboList.length + 1 }; fboList.push(f); return f; },
           createRenderbuffer: () => ({}),
           checkFramebufferStatus: () => 28,
@@ -1919,7 +2106,7 @@ if (lanternPath) {
           uniform1i() { glCounts.uniform1i += 1; },
           uniform4fv() { glCounts.uniform4fv += 1; },
           blendEquationSeparate(rgb) { glCounts.blendEqs.push(rgb); },
-          bindFramebuffer(t, f) { if (t === 0x8d40) glCounts.bindFbo += 1; },
+          bindFramebuffer(t, f) { if (t === 0x8d40) { glCounts.bindFbo += 1; glCounts.curFbo = f; } },
           bindBufferRange(_t, slot) { glCounts.uboSlots.add(slot); },
           invalidateFramebuffer(_t, atts) { if (Array.isArray(atts) && atts.includes(0x8d00)) glCounts.invalidate += 1; },
         };
@@ -2104,6 +2291,51 @@ if (lanternPath) {
           }
         },
       });
+      // PR E: WebGL2 aliased physSlot self-feedback guard blocks binding physSlot=1 color/depth textures during pass 2.
+      {
+        let rtPair = null;
+        await runGl(e, null, {
+          frame: (ex, sc, r) => {
+            glCounts.trackFeedback = true;
+            if (!rtPair) glCounts.createdTexs.length = 0;
+            glCounts.pass2Texs.length = 0;
+            glCounts.boundTex.clear();
+            if (!rtPair) { glCounts.fboColor.clear(); glCounts.fboDepth.clear(); }
+            try {
+              const hdr = new Uint32Array(ex.memory.buffer, sc.hdr.p, 16);
+              hdr.fill(0);
+              hdr[4] = 4; hdr[5] = 6; hdr[9] = 0xff000000; hdr[10] = 800; hdr[11] = 600;
+              const i2 = new Uint32Array(ex.memory.buffer, sc.i2.p, 6);
+              i2.set([0, 1, 2, 0, 2, 3]);
+              const ehdr = new Uint32Array(ex.memory.buffer, sc.ehdr.p, 16);
+              ehdr.fill(0); ehdr[3] = 1; ehdr[4] = 2; ehdr[5] = 1;
+              const rtd = new Uint32Array(ex.memory.buffer, sc.rtd.p, 16);
+              rtd.set([
+                1, 5, 64, 64, 0xff000000, 1, 1, 6,
+                (17 | (1 << 8) | 0x30000) >>> 0, 7, 64, 64, 0xff000000, 1, 2, 8,
+              ]);
+              const d2x = new Uint32Array(ex.memory.buffer, sc.d2x.p, 8);
+              d2x.set([0, 6, 5, 17 << 8, 0, 0, 64, 64]);
+              const pfx = new Uint32Array(ex.memory.buffer, sc.pfx.p, 16);
+              pfx.fill(0);
+              pfx[0] = 0; pfx[1] = 5; pfx[2] = (17 | (6 << 16)) >>> 0; pfx[3] = 1 << 16;
+              new Float32Array(ex.memory.buffer, sc.pfx.p, 16)[6] = 64;
+              new Float32Array(ex.memory.buffer, sc.pfx.p, 16)[7] = 64;
+              assert.ok(r.renderPrepared(ex, sc));
+              if (!rtPair) {
+                assert.equal(glCounts.createdTexs.length, 2, "GL aliased physSlot test must allocate 2 RT textures");
+                rtPair = [glCounts.createdTexs[0], glCounts.createdTexs[1]];
+              }
+              const [rtColor, rtDepth] = rtPair;
+              const leaked = glCounts.pass2Texs.filter((b) => glCounts.fboColor.get(b.fbo) === rtColor && (b.tex === rtColor || b.tex === rtDepth));
+              assert.equal(leaked.length, 0, "WebGL2 aliased physSlot pass 2 must not bind physSlot=1 colorTex or depthTex");
+            } finally {
+              glCounts.trackFeedback = false;
+              glCounts.pass2Texs.length = 0;
+            }
+          },
+        });
+      }
     }
   } finally {
     if (prevLoc) Object.defineProperty(globalThis, "location", prevLoc); else delete globalThis.location;

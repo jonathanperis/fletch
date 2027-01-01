@@ -57,22 +57,32 @@ export function createAudioStreamer(getAudioCtx, renderInterleavedFn, fallbackFn
       stateResumeAttempts = 0;
       return;
     }
-    if ((stateListenerCtx.state === "suspended" || stateListenerCtx.state === "interrupted") &&
-        typeof stateListenerCtx.resume === "function" &&
-        !stateResuming &&
-        stateResumeAttempts < 3) {
-      stateResuming = true;
-      stateResumeAttempts += 1;
-      try {
+    if ((stateListenerCtx.state === "suspended" || stateListenerCtx.state === "interrupted") && !stateResuming) {
+      if (stateResumeAttempts >= 3) {
+        stop(false);
+        return;
+      }
+      if (typeof stateListenerCtx.resume === "function") {
+        stateResuming = true;
+        stateResumeAttempts += 1;
         const pCtx = stateListenerCtx;
-        const p = pCtx.resume();
-        if (p && typeof p.then === "function") {
-          p.then(() => { if (stateListenerCtx === pCtx && pCtx.state === "running") stateResumeAttempts = 0; }, () => {}).finally(() => { if (stateListenerCtx === pCtx) stateResuming = false; });
-        } else {
+        const finishResume = () => {
+          if (stateListenerCtx !== pCtx) return;
           stateResuming = false;
+          if (stateResumeAttempts >= 3 && active && !disposed && pCtx.state !== "running") {
+            stop(false);
+          }
+        };
+        try {
+          const p = pCtx.resume();
+          if (p && typeof p.then === "function") {
+            p.then(() => { if (stateListenerCtx === pCtx && pCtx.state === "running") stateResumeAttempts = 0; }, () => {}).finally(finishResume);
+          } else {
+            finishResume();
+          }
+        } catch {
+          finishResume();
         }
-      } catch {
-        stateResuming = false;
       }
     }
   }
@@ -451,6 +461,10 @@ export function attachWebInputListeners(canvas, state = null, options = {}) {
       return out;
     },
     writePacketEx(memory, ptr, flags = 0, backingScale = 1) {
+      if (!memory || !memory.buffer) return false;
+      if (!Number.isInteger(ptr) || ptr < 0 || (ptr % 4) !== 0 || ptr > memory.buffer.byteLength - WEB_INPUT_PACKET_EX_BYTES) {
+        return false;
+      }
       if (memory.buffer !== pktBuf) {
         pktBuf = memory.buffer;
         pktU32 = new Uint32Array(pktBuf);
@@ -537,6 +551,7 @@ export function attachWebInputListeners(canvas, state = null, options = {}) {
         ti += 1;
       }
       u32[46] = ti >>> 0;
+      return true;
     },
     rebindCanvas(next) {
       if (!next || next === curCanvas) return;

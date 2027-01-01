@@ -541,7 +541,7 @@ async function runResilienceCase() {
   }
   if (!readySt || !readySt.ready) throw new Error("resilience: timed out waiting for demo page ready");
   const expr = `(async () => {
-    const { createM15WebRenderer } = await import("./bridge.mjs");
+    const { createM15WebRenderer, allocM15Scratch, freeM15Scratch } = await import("./bridge.mjs");
     const rCanvas = document.createElement("canvas");
     rCanvas.width = 160; rCanvas.height = 120;
     let lostFired = false;
@@ -554,6 +554,22 @@ async function runResilienceCase() {
       onContextLost: () => { lostFired = true; },
       onContextRestored: () => { restoredFired = true; },
     });
+    const res = await fetch("./fletch_web.wasm");
+    const { instance } = await WebAssembly.instantiate(await res.arrayBuffer(), {});
+    const e = instance.exports;
+    if (typeof e.__wasm_call_ctors === "function") e.__wasm_call_ctors();
+    const s = allocM15Scratch(e);
+    const renderBloom = (w, h) => {
+      const ok = e.fletch_web_bloom_chain_frame(
+        w, h,
+        s.v3.p, s.lim.maxV3, s.i3.p, s.lim.maxI3, s.d3.p, s.lim.maxD3, s.u3.p, s.lim.maxU3,
+        s.v2.p, s.lim.maxV2, s.i2.p, s.lim.maxI2, s.d2.p, s.lim.maxD2, s.td.p, s.lim.maxTd, s.tp.p, s.lim.maxTp, s.hdr.p,
+        s.sd3.p, s.lim.maxSd3, s.d3x.p, s.lim.maxD3x, s.inst.p, s.lim.maxInst, s.d2x.p, s.lim.maxD2x,
+        s.rtd.p, s.lim.maxRtd, s.pfx.p, s.lim.maxPfx, s.env.p, s.sky.p, s.ehdr.p,
+      ) >>> 0;
+      return ok === 1 && Boolean(glRenderer.renderPrepared(e, s));
+    };
+    const renderedBefore = renderBloom(160, 120);
     glRenderer.resize(192, 144, 2);
     const resizeOk = rCanvas.width === 384 && rCanvas.height === 288;
     const glCtx = rCanvas.getContext("webgl2");
@@ -561,6 +577,7 @@ async function runResilienceCase() {
     let hasExt = Boolean(loseExt);
     let wasLost = false;
     let isRestored = false;
+    let renderedAfter = true;
     if (loseExt) {
       loseExt.loseContext();
       await new Promise((res) => setTimeout(res, 40));
@@ -568,9 +585,11 @@ async function runResilienceCase() {
       loseExt.restoreContext();
       await new Promise((res) => setTimeout(res, 60));
       isRestored = !glCtx.isContextLost();
+      renderedAfter = isRestored && renderBloom(384, 288);
     }
     glRenderer.dispose();
-    return { resizeOk, hasExt, wasLost, isRestored, lostFired, restoredFired };
+    freeM15Scratch(e, s);
+    return { resizeOk, hasExt, wasLost, isRestored, lostFired, restoredFired, renderedBefore, renderedAfter };
   })()`;
   const r = await cdp.send("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true });
   const filteredIssues = cdp.issues.filter((s) => !s.includes("favicon.ico") && !s.includes("CONTEXT_LOST_WEBGL"));
@@ -581,10 +600,10 @@ async function runResilienceCase() {
   }
   const v = r.result.value;
   if (filteredIssues.length > 0) throw new Error(`resilience issues: ${filteredIssues.join(" | ")}`);
-  if (!v || v.resizeOk !== true || (v.hasExt && (!v.wasLost || !v.isRestored || !v.lostFired || !v.restoredFired))) {
+  if (!v || v.resizeOk !== true || v.renderedBefore !== true || (v.hasExt && (!v.wasLost || !v.isRestored || !v.lostFired || !v.restoredFired || v.renderedAfter !== true))) {
     throw new Error(`resilience unexpected output: ${JSON.stringify(v)}`);
   }
-  console.log(`OK resilience: resizeOk=${v.resizeOk} hasExt=${v.hasExt} wasLost=${v.wasLost} isRestored=${v.isRestored} lostFired=${v.lostFired} restoredFired=${v.restoredFired}`);
+  console.log(`OK resilience: resizeOk=${v.resizeOk} hasExt=${v.hasExt} wasLost=${v.wasLost} isRestored=${v.isRestored} lostFired=${v.lostFired} restoredFired=${v.restoredFired} renderedBefore=${v.renderedBefore} renderedAfter=${v.renderedAfter}`);
 }
 
 async function runGpuMeshCase(label, backendName, outName) {

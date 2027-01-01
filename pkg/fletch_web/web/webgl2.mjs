@@ -2012,13 +2012,10 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
       }
     }
     const nextC3d = drawsBytes ? (drawsBytes instanceof Uint8Array ? drawsBytes : new Uint8Array(drawsBytes)) : EMPTY_U8;
-    if (nextC3d.buffer !== c3dDrawsStaging.buffer || nextC3d.byteOffset !== c3dDrawsStaging.byteOffset || nextC3d.byteLength !== c3dDrawsStaging.byteLength || c3dDrawsU32.buffer !== nextC3d.buffer) {
-      c3dDrawsStaging = nextC3d;
-      const c3Buf = (c3dDrawsStaging.byteOffset & 3) === 0 ? c3dDrawsStaging : c3dDrawsStaging.slice();
-      const c3Len = c3Buf.byteLength >>> 2;
-      c3dDrawsU32 = new Uint32Array(c3Buf.buffer, c3Buf.byteOffset, c3Len);
-      c3dDrawsF32 = new Float32Array(c3Buf.buffer, c3Buf.byteOffset, c3Len);
-    }
+    c3dDrawsStaging = nextC3d.byteLength > 0 ? nextC3d.slice() : EMPTY_U8;
+    const c3Len = c3dDrawsStaging.byteLength >>> 2;
+    c3dDrawsU32 = new Uint32Array(c3dDrawsStaging.buffer, c3dDrawsStaging.byteOffset, c3Len);
+    c3dDrawsF32 = new Float32Array(c3dDrawsStaging.buffer, c3dDrawsStaging.byteOffset, c3Len);
   };
 
   const syncShaders2D = (descs, srcBytes, drawsBytes) => {
@@ -2065,16 +2062,13 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
         c2dProgCache.delete(skey);
       }
     }
-    c2dSrcStaging = src;
+    c2dSrcStaging = src.byteLength > 0 ? src.slice() : EMPTY_U8;
     const nextC2d = drawsBytes ? (drawsBytes instanceof Uint8Array ? drawsBytes : new Uint8Array(drawsBytes)) : EMPTY_U8;
-    if (nextC2d.buffer !== c2dDrawsStaging.buffer || nextC2d.byteOffset !== c2dDrawsStaging.byteOffset || nextC2d.byteLength !== c2dDrawsStaging.byteLength || c2dDrawsU32.buffer !== nextC2d.buffer) {
-      c2dDrawsStaging = nextC2d;
-      const c2Buf = (c2dDrawsStaging.byteOffset & 3) === 0 ? c2dDrawsStaging : c2dDrawsStaging.slice();
-      const c2Len = c2Buf.byteLength >>> 2;
-      c2dDrawsU32 = new Uint32Array(c2Buf.buffer, c2Buf.byteOffset, c2Len);
-      c2dDrawsI32 = new Int32Array(c2Buf.buffer, c2Buf.byteOffset, c2Len);
-      c2dDrawsF32 = new Float32Array(c2Buf.buffer, c2Buf.byteOffset, c2Len);
-    }
+    c2dDrawsStaging = nextC2d.byteLength > 0 ? nextC2d.slice() : EMPTY_U8;
+    const c2Len = c2dDrawsStaging.byteLength >>> 2;
+    c2dDrawsU32 = new Uint32Array(c2dDrawsStaging.buffer, c2dDrawsStaging.byteOffset, c2Len);
+    c2dDrawsI32 = new Int32Array(c2dDrawsStaging.buffer, c2dDrawsStaging.byteOffset, c2Len);
+    c2dDrawsF32 = new Float32Array(c2dDrawsStaging.buffer, c2dDrawsStaging.byteOffset, c2Len);
   };
 
   const syncTangents3D = (v3TangsF32, meshDescs, meshTangsF32) => {
@@ -2606,11 +2600,20 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
         setFbo(null);
       }
 
-      const emit3d = (rtSlot, vpW, vpH, flipY, drawSky, depthMapGl, phaseFilter = null) => {
+      const emit3d = (rtSlot, vpW, vpH, flipY, drawSky, depthMapGl, phaseFilter = null, curColorTex = null, curDepthTex = null) => {
         const selfTex = rtSlot > 0 ? (rtSelfTex.get(rtSlot) || 0) : 0;
         const selfDepth = rtSlot > 0 ? (rtSelfDepth.get(rtSlot) || 0) : 0;
-        const envGlNow = ex.envMapSlot !== 0 ? (texMap.get(ex.envMapSlot) || null) : null;
-        const safeEnvGl = (selfTex !== 0 && ex.envMapSlot === selfTex) ? null : envGlNow;
+        const safeTexGl = (sl) => {
+          if (!sl || (selfTex !== 0 && sl === selfTex)) return null;
+          const t = texMap.get(sl);
+          return (t && t !== curColorTex) ? t : null;
+        };
+        const safeDepthGl = (sl) => {
+          if (!sl || (selfDepth !== 0 && sl === selfDepth)) return null;
+          const t = depthMapGl.get(sl);
+          return (t && t !== curDepthTex) ? t : null;
+        };
+        const safeEnvGl = ex.envMapSlot !== 0 ? safeTexGl(ex.envMapSlot) : null;
         const envTexGl = safeEnvGl || whiteTex;
         const envSmpGl = (safeEnvGl && texHasMips.has(ex.envMapSlot)) ? glEnvMipSampler : glEnvSampler;
         setScissorOff();
@@ -2636,11 +2639,12 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
           setDepthFunc(rsDt === 2 ? gl.ALWAYS : rsDt === 1 ? gl.LEQUAL : gl.LESS);
           setDepthMask(rsDnw === 0);
           setCull(rsCm, flipY);
-          const safeSlot = (selfTex !== 0 && rawSlot === selfTex) ? 0 : rawSlot;
+          const albTex = safeTexGl(rawSlot);
+          const safeSlot = albTex ? rawSlot : 0;
           const texAniso = safeSlot !== 0 ? (texAnisoMap.get(safeSlot) || 0) : 0;
           const rsOpaque = (item.texSlot & 0x02000000) !== 0;
           setGlBlend(rsOpaque ? 4 : (((item.flags >>> 30) & 3) | ((item.texSlot >>> 24) & 4)));
-          bindTexUnit(0, texMap.get(safeSlot) || whiteTex, getGlSampler(texSflags, texAniso, safeSlot !== 0 && texHasMips.has(safeSlot)));
+          bindTexUnit(0, albTex || whiteTex, getGlSampler(texSflags, texAniso, safeSlot !== 0 && texHasMips.has(safeSlot)));
           const extOff = extOffFor(rtSlot, d3i);
           const c3dTag = (item.targetRt >>> 8) & 0xFF;
           const c3dIdx1 = c3dTag > 0 ? ((item.flags & 0xFFFF) || c3dTag) : 0;
@@ -2651,12 +2655,11 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
               for (let ai = 0; ai < 8; ai++) {
                 const rv = c3dDrawsU32[cBase4 + 2 + ai], raw = rv & 0xFFFFFF;
                 const aSf = raw !== 0 ? ((rv >>> 24) & 3) : 1;
-                const safe = (selfTex !== 0 && raw === selfTex) ? 0 : raw;
-                bindTexUnit(2 + ai, safe !== 0 ? (texMap.get(safe) || whiteTex) : whiteTex, getGlSampler(aSf, safe !== 0 ? (texAnisoMap.get(safe) || 0) : 0, safe !== 0 && texHasMips.has(safe)));
+                const at = safeTexGl(raw);
+                bindTexUnit(2 + ai, at || whiteTex, getGlSampler(aSf, at ? (texAnisoMap.get(raw) || 0) : 0, Boolean(at && texHasMips.has(raw))));
               }
-              const sdRaw = c3dDrawsU32[cBase4 + 10];
-              const sdSafe = (sdRaw !== 0 && sdRaw !== selfDepth) ? sdRaw : 0;
-              bindTexUnit(10, sdSafe !== 0 ? (depthMapGl.get(sdSafe) || dummyDepthTex) : dummyDepthTex, null);
+              const sdTex = safeDepthGl(c3dDrawsU32[cBase4 + 10]);
+              bindTexUnit(10, sdTex || dummyDepthTex, null);
               bindTexUnit(11, envTexGl, envSmpGl);
               const sOff = cBase4 + (M15_C3D_HEADER_BYTES >>> 2);
               const pOff = sOff + (M15_C3D_SCENE_BYTES >>> 2);
@@ -2702,12 +2705,10 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
           }
           const pbrMask = item.flags & 0x3FFFFFFF;
           const rawNs = pbrMask & 1023, rawMs = (pbrMask >>> 10) & 1023, rawEs = (pbrMask >>> 20) & 1023;
-          const ns = (selfTex !== 0 && rawNs === selfTex) ? 0 : rawNs;
-          const ms = (selfTex !== 0 && rawMs === selfTex) ? 0 : rawMs;
-          const es = (selfTex !== 0 && rawEs === selfTex) ? 0 : rawEs;
-          bindTexUnit(2, ns !== 0 ? (texMap.get(ns) || whiteTex) : whiteTex, getGlSampler(ns !== 0 ? ((item.texSlot >>> 18) & 3) : 0, ns !== 0 ? (texAnisoMap.get(ns) || 0) : 0, ns !== 0 && texHasMips.has(ns)));
-          bindTexUnit(3, ms !== 0 ? (texMap.get(ms) || whiteTex) : whiteTex, getGlSampler(ms !== 0 ? ((item.texSlot >>> 20) & 3) : 0, ms !== 0 ? (texAnisoMap.get(ms) || 0) : 0, ms !== 0 && texHasMips.has(ms)));
-          bindTexUnit(4, es !== 0 ? (texMap.get(es) || whiteTex) : whiteTex, getGlSampler(es !== 0 ? ((item.texSlot >>> 22) & 3) : 0, es !== 0 ? (texAnisoMap.get(es) || 0) : 0, es !== 0 && texHasMips.has(es)));
+          const nt = safeTexGl(rawNs), mt = safeTexGl(rawMs), et = safeTexGl(rawEs);
+          bindTexUnit(2, nt || whiteTex, getGlSampler(nt ? ((item.texSlot >>> 18) & 3) : 0, nt ? (texAnisoMap.get(rawNs) || 0) : 0, Boolean(nt && texHasMips.has(rawNs))));
+          bindTexUnit(3, mt || whiteTex, getGlSampler(mt ? ((item.texSlot >>> 20) & 3) : 0, mt ? (texAnisoMap.get(rawMs) || 0) : 0, Boolean(mt && texHasMips.has(rawMs))));
+          bindTexUnit(4, et || whiteTex, getGlSampler(et ? ((item.texSlot >>> 22) & 3) : 0, et ? (texAnisoMap.get(rawEs) || 0) : 0, Boolean(et && texHasMips.has(rawEs))));
           bindTexUnit(5, envTexGl, envSmpGl);
           bindUboRange(3, glU3Ubo, item.uniformIdx * u3UboStride, UNIFORMS_3D_BYTES);
           bindUboRange(4, glEnvUbo, safeEnvGl ? envUboStride : 0, 144);
@@ -2751,9 +2752,19 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
         setDepthFunc(gl.LESS);
       };
 
-      const emit2dAndPfxGl = (rtSlot, physSlot, vpW, vpH, flipY, overlayMode, depthMapGl, isHdr = false, activeFbo = null) => {
+      const emit2dAndPfxGl = (rtSlot, physSlot, vpW, vpH, flipY, overlayMode, depthMapGl, isHdr = false, activeFbo = null, curColorTex = null, curDepthTex = null) => {
         const selfTex = rtSlot > 0 ? (rtSelfTex.get(rtSlot) || 0) : 0;
         const selfDepth = rtSlot > 0 ? (rtSelfDepth.get(rtSlot) || 0) : 0;
+        const safeTexGl = (sl) => {
+          if (!sl || (selfTex !== 0 && sl === selfTex)) return null;
+          const t = texMap.get(sl);
+          return (t && t !== curColorTex) ? t : null;
+        };
+        const safeDepthGl = (sl) => {
+          if (!sl || (selfDepth !== 0 && sl === selfDepth)) return null;
+          const t = depthMapGl.get(sl);
+          return (t && t !== curDepthTex) ? t : null;
+        };
         setDepthTest(false);
         let di = 0, pi = 0, ci = 0;
         while (di < d2x.length || pi < pfxs.length || ci < c2dLen) {
@@ -2799,21 +2810,19 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
             if (gs.p2VpW !== vpW || gs.p2VpH !== vpH) { gl.uniform2f(locs.p2Vp, vpW, vpH); gs.p2VpW = vpW; gs.p2VpH = vpH; }
             if (gs.p2Flip !== flipY) { gl.uniform1f(locs.p2Flip, flipY); gs.p2Flip = flipY; }
             bindVao(vao2);
-            const safeSlot = (selfTex !== 0 && item.texSlot === selfTex) ? 0 : item.texSlot;
+            const d2Tex = safeTexGl(item.texSlot);
             const lin = (item.flags & 2) !== 0, rep = (item.flags & 4) !== 0;
             const sf2 = (lin ? 1 : 0) | (rep ? 2 : 0);
-            const aniso2 = (lin && safeSlot !== 0) ? (texAnisoMap.get(safeSlot) || 0) : 0;
-            bindTexUnit(0, texMap.get(safeSlot) || whiteTex, getGlSampler(sf2, aniso2, safeSlot !== 0 && texHasMips.has(safeSlot)));
+            const aniso2 = (lin && d2Tex) ? (texAnisoMap.get(item.texSlot) || 0) : 0;
+            bindTexUnit(0, d2Tex || whiteTex, getGlSampler(sf2, aniso2, Boolean(d2Tex && texHasMips.has(item.texSlot))));
             gl.drawElements(gl.TRIANGLES, item.indexCount, gl.UNSIGNED_INT, item.firstIndex * 4);
           } else if (pSeq <= cSeq) {
             const pf = pfxs[pi], idx = pi++;
             setScissorOff();
             useProg(progPfx);
             if (gs.pfxFlip !== flipY) { gl.uniform1f(locs.pfxFlip, flipY); gs.pfxFlip = flipY; }
-            const safeDepth = (selfDepth !== 0 && pf.depthTexSlot === selfDepth) ? 0 : pf.depthTexSlot;
-            bindTexUnit(1, (safeDepth !== 0 && depthMapGl.get(safeDepth)) || dummyDepthTex, null);
-            const safeSrc = (selfTex !== 0 && pf.srcTexSlot === selfTex) ? 0 : pf.srcTexSlot;
-            bindTexUnit(0, texMap.get(safeSrc) || whiteTex, glSamplers[1]);
+            bindTexUnit(1, safeDepthGl(pf.depthTexSlot) || dummyDepthTex, null);
+            bindTexUnit(0, safeTexGl(pf.srcTexSlot) || whiteTex, glSamplers[1]);
             bindVao(vaoPfx);
             setGlBlend(decodeBlend2d(pf.flags));
             applyGlStencil(0, 0);
@@ -2858,15 +2867,13 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
               for (let ai = 0; ai < 4; ai++) {
                 const rawA = ai === 0 ? c2.aux0 : (ai === 1 ? c2.aux1 : (ai === 2 ? c2.aux2 : c2.aux3));
                 const as = rawA & 0xFFFFFF, aSf = as !== 0 ? ((rawA >>> 24) & 3) : 1;
-                const safeA = (selfTex !== 0 && as === selfTex) ? 0 : as;
-                bindTexUnit(4 + ai, texMap.get(safeA) || whiteTex, getGlSampler(aSf, safeA !== 0 ? (texAnisoMap.get(safeA) || 0) : 0, safeA !== 0 && texHasMips.has(safeA)));
+                const at = safeTexGl(as);
+                bindTexUnit(4 + ai, at || whiteTex, getGlSampler(aSf, at ? (texAnisoMap.get(as) || 0) : 0, Boolean(at && texHasMips.has(as))));
               }
             }
             bindTexUnit(2, (ex.hasShadow && ex.shadowMapSize > 0 && shadowTex) || dummyDepthTex, null);
-            const safeDepth = (selfDepth !== 0 && c2.depthTexSlot === selfDepth) ? 0 : c2.depthTexSlot;
-            bindTexUnit(1, (safeDepth !== 0 && depthMapGl.get(safeDepth)) || dummyDepthTex, null);
-            const safeSrc = (selfTex !== 0 && c2.srcTexSlot === selfTex) ? 0 : c2.srcTexSlot;
-            bindTexUnit(0, texMap.get(safeSrc) || whiteTex, glSamplers[1]);
+            bindTexUnit(1, safeDepthGl(c2.depthTexSlot) || dummyDepthTex, null);
+            bindTexUnit(0, safeTexGl(c2.srcTexSlot) || whiteTex, glSamplers[1]);
             bindUboRange(0, ubC2dFrame, c2.idx * uboAlign, 32);
             bindUboRange(1, ubC2dParams, c2.idx * uboAlign, 256);
             if (cEnt.isQuad && c2.quadCount > 0) {
@@ -3025,9 +3032,9 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
           if (!loadColorGl) { gl.clearColor(rc.r, rc.g, rc.b, rc.a); cBits |= gl.COLOR_BUFFER_BIT; }
           if ((hasBgSt || hasOvSt) && needStClear) { setStencilMask(0xFF); gl.clearStencil(0); cBits |= gl.STENCIL_BUFFER_BIT; stencilInitedGl.add(rt.physSlot); }
           if (cBits !== 0) gl.clear(cBits);
-          if (hasBg2d) emit2dAndPfxGl(rt.passSlot, rt.physSlot, rt.width, rt.height, -1.0, false, depthMapGl, cached.hdr, cached.colorFbo);
+          if (hasBg2d) emit2dAndPfxGl(rt.passSlot, rt.physSlot, rt.width, rt.height, -1.0, false, depthMapGl, cached.hdr, cached.colorFbo, cached.colorTex, cached.depthTex);
           if (rt.depthTexSlot !== 0) depthMapGl.set(rt.depthTexSlot, cached.depthTex);
-          if (hasOv2d) emit2dAndPfxGl(rt.passSlot, rt.physSlot, rt.width, rt.height, -1.0, true, depthMapGl, cached.hdr, cached.colorFbo);
+          if (hasOv2d) emit2dAndPfxGl(rt.passSlot, rt.physSlot, rt.width, rt.height, -1.0, true, depthMapGl, cached.hdr, cached.colorFbo, cached.colorTex, cached.depthTex);
         } else {
           setFbo(cached.fbo); setVp(rt.width, rt.height);
           let cBits = 0;
@@ -3037,10 +3044,10 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
           if (hasBg2d) {
             setFbo(cached.colorFbo);
             if (hasBgSt && needStClear) { setStencilMask(0xFF); gl.clearStencil(0); gl.clear(gl.STENCIL_BUFFER_BIT); stencilInitedGl.add(rt.physSlot); needStClear = false; }
-            emit2dAndPfxGl(rt.passSlot, rt.physSlot, rt.width, rt.height, -1.0, false, depthMapGl, cached.hdr, cached.colorFbo);
+            emit2dAndPfxGl(rt.passSlot, rt.physSlot, rt.width, rt.height, -1.0, false, depthMapGl, cached.hdr, cached.colorFbo, cached.colorTex, cached.depthTex);
             setFbo(cached.fbo);
           }
-          if (has3dP0 || rtHasSkyGl) emit3d(rt.passSlot, rt.width, rt.height, -1.0, rtHasSkyGl, depthMapGl, 0);
+          if (has3dP0 || rtHasSkyGl) emit3d(rt.passSlot, rt.width, rt.height, -1.0, rtHasSkyGl, depthMapGl, 0, cached.colorTex, cached.depthTex);
           if (has3dP1) {
             for (let di = ri + 1; di < orderedRtsGl.length; di++) {
               const dstRt = orderedRtsGl[di];
@@ -3061,7 +3068,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
               }
             }
             setFbo(cached.fbo);
-            emit3d(rt.passSlot, rt.width, rt.height, -1.0, false, depthMapGl, 1);
+            emit3d(rt.passSlot, rt.width, rt.height, -1.0, false, depthMapGl, 1, cached.colorTex, cached.depthTex);
           }
           if (rt.passSlot < 128 && !rtDepthKeep[rt.passSlot] && typeof gl.invalidateFramebuffer === "function") {
             gl.invalidateFramebuffer(gl.FRAMEBUFFER, INV_DEPTH);
@@ -3070,7 +3077,7 @@ export function createM15WebGl2Backend(canvas, width, height, opts = {}, shared)
           if (hasOv2d) {
             setFbo(cached.colorFbo);
             if (hasOvSt && needStClear) { setStencilMask(0xFF); gl.clearStencil(0); gl.clear(gl.STENCIL_BUFFER_BIT); stencilInitedGl.add(rt.physSlot); }
-            emit2dAndPfxGl(rt.passSlot, rt.physSlot, rt.width, rt.height, -1.0, true, depthMapGl, cached.hdr, cached.colorFbo);
+            emit2dAndPfxGl(rt.passSlot, rt.physSlot, rt.width, rt.height, -1.0, true, depthMapGl, cached.hdr, cached.colorFbo, cached.colorTex, cached.depthTex);
           }
         }
         if (rt.texSlot !== 0) texMap.set(rt.texSlot, cached.colorTex);
