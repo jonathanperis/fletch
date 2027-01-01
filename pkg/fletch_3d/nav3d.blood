@@ -512,6 +512,7 @@ priv fn nav3d_weld_vertices(vertices: [math.Vec3], referenced: [bool], eps: f32)
         (1i64, 0i64, -1i64), (1i64, 0i64, 0i64), (1i64, 0i64, 1i64),
         (1i64, 1i64, -1i64), (1i64, 1i64, 0i64), (1i64, 1i64, 1i64),
     ]
+    let cell_scan_cap: u64 = 64u64
     for i in 0..kn {
         let ki = keys[i]
         let pi = vertices[ki.orig_idx.to_u64()]
@@ -521,7 +522,8 @@ priv fn nav3d_weld_vertices(vertices: [math.Vec3], referenced: [bool], eps: f32)
             let ty = ki.cy + off.1
             let tz = ki.cz + off.2
             let j = if oi == 0u64 { i + 1u64 } else { nav_weld_lower_bound(keys, tx, ty, tz) }
-            while j < kn {
+            let scanned: u64 = 0u64
+            while j < kn && scanned < cell_scan_cap {
                 let kj = keys[j]
                 if kj.cx != tx || kj.cy != ty || kj.cz != tz { break }
                 if j > i {
@@ -534,6 +536,7 @@ priv fn nav3d_weld_vertices(vertices: [math.Vec3], referenced: [bool], eps: f32)
                     }
                 }
                 j = j + 1u64
+                scanned = scanned + 1u64
             }
         }
     }
@@ -636,15 +639,15 @@ priv fn nav3d_link_adjacency(mut polys: Vec<NavPoly3D>) {
         while j < hn && hes[j].u0 == u0 && hes[j].u1 == u1 {
             j = j + 1u64
         }
-        // Repeatedly match the globally highest-dot opposite half-edge pair (N15).
-        while true {
-            let best_a = j
-            let best_b = j
-            let best_dot = -2.0f32
+        // Match opposite half-edges in a single pass with bounded candidate scan (avoids O(K^3) non-manifold stalls).
+        let span = j - i
+        if span <= 64u64 {
             for a in i..j {
                 let ha = hes[a]
                 if polys[ha.poly.to_u64()].neighbors[ha.edge.to_u64()] != NAV3D_NONE { continue }
                 let na = polys[ha.poly.to_u64()].normal
+                let best_b = j
+                let best_dot = -2.0f32
                 for b in (a + 1u64)..j {
                     let hb = hes[b]
                     if hb.poly == ha.poly || hb.dir == ha.dir { continue }
@@ -652,16 +655,33 @@ priv fn nav3d_link_adjacency(mut polys: Vec<NavPoly3D>) {
                     let d = na.dot(polys[hb.poly.to_u64()].normal)
                     if d > best_dot {
                         best_dot = d
-                        best_a = a
                         best_b = b
                     }
                 }
+                if best_b < j {
+                    let hb = hes[best_b]
+                    polys[ha.poly.to_u64()].neighbors[ha.edge.to_u64()] = hb.poly
+                    polys[hb.poly.to_u64()].neighbors[hb.edge.to_u64()] = ha.poly
+                }
             }
-            if best_a >= j || best_b >= j { break }
-            let ha = hes[best_a]
-            let hb = hes[best_b]
-            polys[ha.poly.to_u64()].neighbors[ha.edge.to_u64()] = hb.poly
-            polys[hb.poly.to_u64()].neighbors[hb.edge.to_u64()] = ha.poly
+        } else {
+            let b_cur = i
+            for a in i..j {
+                let ha = hes[a]
+                if ha.dir != 0u8 { continue }
+                if polys[ha.poly.to_u64()].neighbors[ha.edge.to_u64()] != NAV3D_NONE { continue }
+                while b_cur < j {
+                    let hb = hes[b_cur]
+                    if hb.dir == 1u8 && hb.poly != ha.poly && polys[hb.poly.to_u64()].neighbors[hb.edge.to_u64()] == NAV3D_NONE {
+                        polys[ha.poly.to_u64()].neighbors[ha.edge.to_u64()] = hb.poly
+                        polys[hb.poly.to_u64()].neighbors[hb.edge.to_u64()] = ha.poly
+                        b_cur = b_cur + 1u64
+                        break
+                    }
+                    b_cur = b_cur + 1u64
+                }
+                if b_cur >= j { break }
+            }
         }
         i = j
     }
@@ -1472,7 +1492,12 @@ priv fn navq_push_or_decrease(mut q: NavQuery3D, poly: u32) {
         q.heap.push(poly)
         navq_sift_up(mut q, idx)
     } else {
+        // Portal-midpoint heuristic can increase f_score even when g_score drops; restore heap in both directions.
         navq_sift_up(mut q, hp.to_u64())
+        let hp2 = q.heap_pos[pu]
+        if hp2 != NAV3D_NONE {
+            navq_sift_down(mut q, hp2.to_u64())
+        }
     }
 }
 
@@ -1780,7 +1805,8 @@ pub fn NavQuery3D.find_path_into(
                 q.g_score[nbu] = cand_g
                 q.entry_pos[nbu] = pm
                 let h = if nb == gp.poly { 0.0f32 } else { gp.pos.sub(pm).length() * min_cost }
-                q.f_score[nbu] = cand_g + h
+                let cand_f = cand_g + (if std.f32.is_finite(h) { h } else { 0.0f32 })
+                q.f_score[nbu] = cand_f
                 q.state[nbu] = 1u8
                 navq_push_or_decrease(mut q, nb)
             }

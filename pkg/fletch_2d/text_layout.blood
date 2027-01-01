@@ -488,10 +488,65 @@ priv fn tl_collect_gpos_lookups(bytes: [u8], gpos_off: u64, gpos_end: u64, looku
     out
 }
 
+priv fn tl_parse_class_def_zeros(bytes: [u8], cd_off: u64, table_end: u64) -> Vec<u16> {
+    // Returns glyphs explicitly assigned to OpenType default class 0.
+    let out: Vec<u16> = []
+    if cd_off >= table_end || table_end - cd_off < 4u64 { return out }
+    let fmt = match tl_read_u16_be(bytes, cd_off) {
+        .Some(v) => v,
+        .None => return out,
+    }
+    if fmt == 1u16 {
+        if table_end - cd_off < 6u64 { return out }
+        let start_g = match tl_read_u16_be(bytes, cd_off + 2u64) { .Some(v) => v.to_u64(), .None => return out }
+        let count = match tl_read_u16_be(bytes, cd_off + 4u64) { .Some(v) => v.to_u64(), .None => return out }
+        let i: u64 = 0u64
+        while i < count && out.len() < 8192u64 {
+            let p = cd_off + 6u64 + i * 2u64
+            if p + 2u64 > table_end { break }
+            let cls = match tl_read_u16_be(bytes, p) { .Some(v) => v, .None => break }
+            if cls == 0u16 && start_g + i <= 0xFFFFu64 {
+                out.push((start_g + i).to_u16())
+            }
+            i += 1u64
+        }
+    } else if fmt == 2u16 {
+        let count = match tl_read_u16_be(bytes, cd_off + 2u64) { .Some(v) => v.to_u64(), .None => return out }
+        let i: u64 = 0u64
+        while i < count && out.len() < 8192u64 {
+            let p = cd_off + 4u64 + i * 6u64
+            if p + 6u64 > table_end { break }
+            let sg = match tl_read_u16_be(bytes, p) { .Some(v) => v.to_u32(), .None => break }
+            let eg = match tl_read_u16_be(bytes, p + 2u64) { .Some(v) => v.to_u32(), .None => break }
+            let cls = match tl_read_u16_be(bytes, p + 4u64) { .Some(v) => v, .None => break }
+            if cls == 0u16 && eg >= sg {
+                let g = sg
+                while g <= eg && out.len() < 8192u64 {
+                    out.push(g.to_u16())
+                    g += 1u32
+                }
+            }
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn tl_read_num_glyphs(ttf_bytes: [u8]) -> u64 {
+    let maxp_tag: u32 = 0x6D617870u32
+    let .Some((off, len)) = tl_find_sfnt_table(ttf_bytes, maxp_tag) else { return 0u64 }
+    if len < 6u64 { return 0u64 }
+    match tl_read_u16_be(ttf_bytes, off + 4u64) {
+        .Some(v) => v.to_u64(),
+        .None => 0u64,
+    }
+}
+
 priv fn tl_parse_pairpos_subtable(
     ttf_bytes: [u8],
     st_off: u64,
     gpos_end: u64,
+    num_glyphs: u64,
     scale: f32,
     mut steps: u64,
     mut pairs: Vec<GposKernPair>,
@@ -548,15 +603,77 @@ priv fn tl_parse_pairpos_subtable(
         let cov = tl_parse_coverage(ttf_bytes, st_off + cov_rel, gpos_end)
         let cd1 = tl_parse_class_def(ttf_bytes, st_off + cd1_rel, gpos_end, c1_count)
         let cd2 = tl_parse_class_def(ttf_bytes, st_off + cd2_rel, gpos_end, c2_count)
-        // Group class2 glyphs into non-empty buckets for fast non-zero expansion.
+        let max_c1_gid: u64 = 0u64
+        for di1 in 0..cd1.len() {
+            let gv = cd1[di1].0.to_u64() + 1u64
+            if gv > max_c1_gid { max_c1_gid = gv }
+        }
+        let c1_map: Vec<u16> = Vec.filled(max_c1_gid, 0u16)
+        for di1 in 0..cd1.len() {
+            c1_map[cd1[di1].0.to_u64()] = cd1[di1].1
+        }
+        // Check whether any row has a non-zero class-0 right-glyph adjustment before expanding class 0.
+        let has_c2_zero = false
+        for r1 in 0..c1_count {
+            let zcell = mat_off + r1 * c2_count * rec_size
+            if zcell + sz1 > gpos_end { break }
+            if tl_value_x_advance(ttf_bytes, zcell, vf1, gpos_end) != 0i16 {
+                has_c2_zero = true
+                break
+            }
+        }
+        let c2_explicit_nonzero: Vec<bool> = []
+        let cd2_zeros: Vec<u16> = []
+        if has_c2_zero {
+            if num_glyphs > 0u64 {
+                c2_explicit_nonzero = Vec.filled(num_glyphs, false)
+                for di2 in 0..cd2.len() {
+                    let rg = cd2[di2].0.to_u64()
+                    if rg < num_glyphs { c2_explicit_nonzero[rg] = true }
+                }
+            } else {
+                cd2_zeros = tl_parse_class_def_zeros(ttf_bytes, st_off + cd2_rel, gpos_end)
+            }
+        }
         let ci: u64 = 0u64
         while ci < cov.len() && pairs.len() < MAX_GPOS_PAIRS && steps < MAX_OT_STEPS {
             steps += 1u64
             let left_g = cov[ci]
-            steps += cd1.len()
-            let c1 = tl_class_of_gid(cd1, left_g).to_u64()
+            let lgu = left_g.to_u64()
+            let c1 = (if lgu < c1_map.len() { c1_map[lgu] } else { 0u16 }).to_u64()
             if c1 < c1_count {
                 let row_off = mat_off + c1 * c2_count * rec_size
+                if has_c2_zero && row_off + sz1 <= gpos_end {
+                    let z_xadv = tl_value_x_advance(ttf_bytes, row_off, vf1, gpos_end)
+                    if z_xadv != 0i16 {
+                        let z_amt = z_xadv.to_f32() * scale
+                        if num_glyphs > 0u64 {
+                            let rg: u64 = 0u64
+                            while rg < num_glyphs && pairs.len() < MAX_GPOS_PAIRS && steps < MAX_OT_STEPS {
+                                steps += 1u64
+                                if !c2_explicit_nonzero[rg] {
+                                    pairs.push(GposKernPair {
+                                        left_glyph: left_g,
+                                        right_glyph: rg.to_u16(),
+                                        x_advance: z_amt,
+                                    })
+                                }
+                                rg += 1u64
+                            }
+                        } else {
+                            let zi: u64 = 0u64
+                            while zi < cd2_zeros.len() && pairs.len() < MAX_GPOS_PAIRS && steps < MAX_OT_STEPS {
+                                steps += 1u64
+                                pairs.push(GposKernPair {
+                                    left_glyph: left_g,
+                                    right_glyph: cd2_zeros[zi],
+                                    x_advance: z_amt,
+                                })
+                                zi += 1u64
+                            }
+                        }
+                    }
+                }
                 let di: u64 = 0u64
                 while di < cd2.len() && pairs.len() < MAX_GPOS_PAIRS && steps < MAX_OT_STEPS {
                     steps += 1u64
@@ -609,6 +726,7 @@ pub fn parse_gpos_kerning(ttf_bytes: [u8], units_per_em: u16, size_px: f32) -> V
         .None => return pairs,
     }
     let chosen_lookups = tl_collect_gpos_lookups(ttf_bytes, gpos_off, gpos_end, lookup_count)
+    let num_glyphs = tl_read_num_glyphs(ttf_bytes)
     let steps: u64 = 0u64
     let idx: u64 = 0u64
     while idx < chosen_lookups.len() && pairs.len() < MAX_GPOS_PAIRS && steps < MAX_OT_STEPS {
@@ -631,13 +749,13 @@ pub fn parse_gpos_kerning(ttf_bytes: [u8], units_per_em: u16, size_px: f32) -> V
                 let st_rel = match tl_read_u16_be(ttf_bytes, sp) { .Some(v) => v.to_u64(), .None => break }
                 let st_off = l_off + st_rel
                 if lookup_type == 2u16 {
-                    tl_parse_pairpos_subtable(ttf_bytes, st_off, gpos_end, scale, mut steps, mut pairs)
+                    tl_parse_pairpos_subtable(ttf_bytes, st_off, gpos_end, num_glyphs, scale, mut steps, mut pairs)
                 } else if st_off + 8u64 <= gpos_end {
                     let ext_fmt = match tl_read_u16_be(ttf_bytes, st_off) { .Some(v) => v, .None => 0u16 }
                     let ext_type = match tl_read_u16_be(ttf_bytes, st_off + 2u64) { .Some(v) => v, .None => 0u16 }
                     let ext_rel = match tl_read_u32_be(ttf_bytes, st_off + 4u64) { .Some(v) => v.to_u64(), .None => 0u64 }
                     if ext_fmt == 1u16 && ext_type == 2u16 && ext_rel > 0u64 && ext_rel < gpos_end - st_off {
-                        tl_parse_pairpos_subtable(ttf_bytes, st_off + ext_rel, gpos_end, scale, mut steps, mut pairs)
+                        tl_parse_pairpos_subtable(ttf_bytes, st_off + ext_rel, gpos_end, num_glyphs, scale, mut steps, mut pairs)
                     }
                 }
                 si += 1u64
@@ -1266,7 +1384,12 @@ pub fn draw_text_layout(
     let i: u64 = 0u64
     while i < layout.glyphs.len() {
         let pg = layout.glyphs[i]
-        let g = atlas.glyphs[pg.glyph_index.to_u64()]
+        let gi = pg.glyph_index.to_u64()
+        if gi >= atlas.glyphs.len() {
+            i += 1u64
+            continue
+        }
+        let g = atlas.glyphs[gi]
         let ptex = tl_page_texture(atlas, g.page)
         if g.width > 0u32 && g.height > 0u32 && !ptex.is_none() {
             let py = rect.y + pg.y

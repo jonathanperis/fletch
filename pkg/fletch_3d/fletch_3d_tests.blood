@@ -3275,3 +3275,213 @@ test "B20 audit: single-bone skin fast path exact parity, sphere overflow guard,
     assert std.f32.abs(dst_v[0u64].pos.x - 101.0f32) < 1e-4f32
     assert !check_collision_spheres(math.Vec3.ZERO, 1.0e20f32, math.Vec3.new(1.0e25f32, 0.0f32, 0.0f32), 1.0e20f32)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn bench_s3d_eval_scratch_zero_alloc(
+    s3d: view Shader3DSlotMap,
+    id: fletch_core.Shader3DId,
+    scene: view Shader3DSceneUniforms,
+    tmap: view fletch_2d.TextureSlotMap,
+    shadow_cfg: view ShadowConfig,
+    csm_cfg: view CsmShadowConfig,
+    extra: view ExtraLights3D,
+    dd: view S3dDerivDeltas,
+    mut scratch: Shader3DScratch,
+) -> (f32, f32, f32, f32) {
+    let empty_sh: Vec<f32> = []
+    let empty_sh_v: view [f32] = empty_sh.view_of()
+    s3d.eval_fragment_ex_full_tang_env_shadow_scratch(
+        id, math.Vec3.ZERO, math.Vec3.Y, math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32),
+        math.Vec2.new(0.5f32, 0.5f32), (1.0f32, 1.0f32, 1.0f32, 1.0f32),
+        scene, fletch_core.TextureId.NONE, tmap, 1.0f32,
+        empty_sh_v, 0u32, 0u32, shadow_cfg, csm_cfg,
+        math.Vec2.ZERO, Skybox3D.default(), false, fletch_core.TextureId.NONE,
+        Fog3D.off(), Material3DExt.default(), extra,
+        math.Vec4.ZERO, math.Vec4.ZERO, dd, mut scratch,
+    )
+}
+
+test "PR-B render3d Shader3D: WGSL sample_aux grads, OOB slot parity, validator checks, and u32 assign" {
+    let s3d = Shader3DSlotMap.new()
+    // 1. Uniform sample_aux uses passed-UV derivatives; dynamic slot forwards grads; branch keeps precomputed grads.
+    let grad_src = "struct Params { slot: i32, }\nfn shade_3d(wpos: vec3f, wnrm: vec3f, uv: vec2f, vcol: vec4f) -> vec4f {\n  let a = sample_aux(0, uv * 8.0);\n  let b = sample_aux(params.slot, uv * 4.0);\n  var c = a * 0.5 + b * 0.5;\n  if (vcol.r > 0.5) {\n    c = c + sample_aux(0, uv) * 0.1;\n  }\n  return c;\n}\n"
+    let gid = s3d.load_wgsl("prb_grad", grad_src)?
+    let .Some(gp) = s3d.slots[gid.id.to_u64()].prog else { assert false; return }
+    let g_wg = emit_wgsl_3d(gp)
+    assert str_contains_3d(g_wg, "dpdx((uv * 8.0))")
+    assert str_contains_3d(g_wg, "dpdy((uv * 8.0))")
+    assert str_contains_3d(g_wg, "f3d_sample_aux(i32(params.slot), (uv * 4.0), dpdx((uv * 4.0)), dpdy((uv * 4.0)))")
+    assert str_contains_3d(g_wg, "textureSampleGrad(tex_aux0, samp_aux0, uv, g_f3d_uv_ddx, g_f3d_uv_ddy)")
+    assert s3d_count_substr(g_wg, "textureSample(") == 0u64
+
+    // 2. OOB aux slot falls back to slot 0 on CPU (matching all 5 GPU backends) instead of clamping to slot 7.
+    let tmap = fletch_2d.TextureSlotMap.new()
+    let red_t = tmap.insert(image.Image { w: 1u32, h: 1u32, pixels: [255u8, 0u8, 0u8, 255u8] })
+    let blue_t = tmap.insert(image.Image { w: 1u32, h: 1u32, pixels: [0u8, 0u8, 255u8, 255u8] })
+    let oob_src = "fn shade_3d(wpos: vec3f, wnrm: vec3f, uv: vec2f, vcol: vec4f) -> vec4f {\n  let a = sample_aux(99, uv);\n  let b = sample_aux(-5, uv);\n  let c = sample_aux_lod(99, uv, 0.0);\n  return vec4f(a.r * b.r * c.r, a.b + b.b + c.b, 0.0, 1.0);\n}\n"
+    let oid = s3d.load_wgsl("prb_oob_aux", oob_src)?
+    assert s3d.set_aux_texture_slot(oid, 0u32, red_t)
+    assert s3d.set_aux_texture_slot(oid, 7u32, blue_t)
+    let scene = Shader3DSceneUniforms.pack(math.Mat4.IDENTITY, math.Mat4.IDENTITY, math.Vec3.ZERO, 0.0f32, LightRig.default(), ShadowConfig.default(), Fog3D.off(), true)
+    let oob_out = s3d.eval_fragment_ex_full_tang_env(oid, math.Vec3.ZERO, math.Vec3.Y, math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32), math.Vec2.new(0.5f32, 0.5f32), (1.0f32, 1.0f32, 1.0f32, 1.0f32), scene, fletch_core.TextureId.NONE, tmap, 1.0f32, math.Vec2.ZERO, Skybox3D.default(), false, fletch_core.TextureId.NONE, Fog3D.off(), Material3DExt.default(), ExtraLights3D.empty(), math.Vec4.ZERO, math.Vec4.ZERO, S3dDerivDeltas.none())
+    assert oob_out.0 > 0.9f32 && oob_out.1 < 0.01f32
+
+    // 3. Strict statement type validation on let/var/assign/return.
+    assert s3d_expect_compile_err("prb_bad_var", "fn shade_3d(wpos: vec3f, wnrm: vec3f, uv: vec2f, vcol: vec4f) -> vec4f { var x: f32 = vec3f(1.0, 2.0, 3.0); return vec4f(x, 0.0, 0.0, 1.0); }\n")
+    assert s3d_expect_compile_err("prb_bad_let_f", "fn shade_3d(wpos: vec3f, wnrm: vec3f, uv: vec2f, vcol: vec4f) -> vec4f { let x: i32 = 1.5; return vec4f(f32(x), 0.0, 0.0, 1.0); }\n")
+    assert s3d_expect_compile_err("prb_bad_assign", "fn shade_3d(wpos: vec3f, wnrm: vec3f, uv: vec2f, vcol: vec4f) -> vec4f { var x: f32 = 1.0; x = vec2f(1.0, 2.0); return vec4f(x, 0.0, 0.0, 1.0); }\n")
+    assert s3d_expect_compile_err("prb_bad_ret", "fn bad_helper() -> vec4f { return vec2f(1.0, 2.0); }\nfn shade_3d(wpos: vec3f, wnrm: vec3f, uv: vec2f, vcol: vec4f) -> vec4f { return bad_helper(); }\n")
+    assert s3d_expect_compile_err("prb_bad_void_ret", "fn bad_helper() -> f32 { return; }\nfn shade_3d(wpos: vec3f, wnrm: vec3f, uv: vec2f, vcol: vec4f) -> vec4f { return vec4f(bad_helper(), 0.0, 0.0, 1.0); }\n")
+
+    // 4. CPU S3D_S_ASSIGN u32 array index coercion (normal u32 and huge u32 >= 2^31 clamp cleanly).
+    let arr_src = "fn shade_3d(wpos: vec3f, wnrm: vec3f, uv: vec2f, vcol: vec4f) -> vec4f {\n  var a: array<f32, 4> = array<f32, 4>(0.0, 0.0, 0.0, 0.0);\n  let i: u32 = 2u;\n  let big: u32 = 2147483648u;\n  a[i] = 0.75;\n  a[big] = 0.5;\n  return vec4f(a[2u], a[3u], 0.0, 1.0);\n}\n"
+    let aid = s3d.load_wgsl("prb_arr_u32", arr_src)?
+    let arr_out = s3d.eval_fragment_ex_full_tang_env(aid, math.Vec3.ZERO, math.Vec3.Y, math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32), math.Vec2.ZERO, (1.0f32, 1.0f32, 1.0f32, 1.0f32), scene, fletch_core.TextureId.NONE, tmap, 1.0f32, math.Vec2.ZERO, Skybox3D.default(), false, fletch_core.TextureId.NONE, Fog3D.off(), Material3DExt.default(), ExtraLights3D.empty(), math.Vec4.ZERO, math.Vec4.ZERO, S3dDerivDeltas.none())
+    assert std.f32.abs(arr_out.0 - 0.75f32) < 1e-4f32 && std.f32.abs(arr_out.1 - 0.5f32) < 1e-4f32
+}
+
+test "PR-B nav3d and lod: heap sift-down on f increase, non-manifold adjacency, weld cap, and seam dedup" {
+    // 1. navq_push_or_decrease restores min-heap when f_score increases on relaxation.
+    let q = NavQuery3D.new(16u64)
+    navq_ensure_node(mut q, 0u64)
+    navq_ensure_node(mut q, 1u64)
+    navq_ensure_node(mut q, 2u64)
+    q.f_score[0u64] = 10.0f32
+    q.f_score[1u64] = 12.0f32
+    q.f_score[2u64] = 15.0f32
+    navq_push_or_decrease(mut q, 0u32)
+    navq_push_or_decrease(mut q, 1u32)
+    navq_push_or_decrease(mut q, 2u32)
+    q.f_score[0u64] = 25.0f32
+    navq_push_or_decrease(mut q, 0u32)
+    assert navq_pop(mut q) == 1u32
+    assert navq_pop(mut q) == 2u32
+    assert navq_pop(mut q) == 0u32
+
+    // 2. Non-manifold fan (200 triangles sharing edge 0-1) links in linear/bounded time without self-links.
+    let fan: Vec<NavPoly3D> = []
+    for fi in 0..200u32 {
+        let even = (fi % 2u32) == 0u32
+        let v0 = if even { 0u32 } else { 1u32 }
+        let v1 = if even { 1u32 } else { 0u32 }
+        fan.push(NavPoly3D {
+            verts: [v0, v1, fi + 2u32, 0u32, 0u32, 0u32],
+            neighbors: [NAV3D_NONE; 6],
+            vert_count: 3u8,
+            area: 0u8,
+            center: math.Vec3.ZERO,
+            normal: math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+            aabb_min: math.Vec3.ZERO,
+            aabb_max: math.Vec3.ZERO,
+        })
+    }
+    nav3d_link_adjacency(mut fan)
+    let matched: u64 = 0u64
+    for fi in 0..200u64 {
+        let nb = fan[fi].neighbors[0u64]
+        if nb != NAV3D_NONE {
+            assert nb != fi.to_u32()
+            assert fan[nb.to_u64()].neighbors[0u64] == fi.to_u32()
+            matched += 1u64
+        }
+    }
+    assert matched == 200u64
+
+    // 3. Single-cell vertex weld with huge eps completes quickly and remaps every vertex.
+    let pts: Vec<math.Vec3> = []
+    let refs: Vec<bool> = []
+    for i in 0..256u64 {
+        pts.push(math.Vec3.new(i.to_f32() * 0.01f32, 0.0f32, 0.0f32))
+        refs.push(true)
+    }
+    let (wv, remap) = nav3d_weld_vertices(pts, refs, 1000.0f32)
+    assert wv.len() >= 1u64 && remap.len() == 256u64
+    for i in 0..256u64 { assert remap[i] != NAV3D_NONE }
+
+    // 4. simplify_mesh_3d stays finite and fast on 128 colocated seam-split vertices.
+    let lv: Vec<Vertex3D> = []
+    let li: Vec<u32> = []
+    for k in 0..128u32 {
+        let fk = k.to_f32()
+        let base = lv.len().to_u32()
+        lv.push(Vertex3D.new(math.Vec3.ZERO, math.Vec3.Y, math.Vec2.new(fk * 0.01f32, 0.0f32), fletch_core.WHITE))
+        lv.push(Vertex3D.new(math.Vec3.new(1.0f32, 0.0f32, fk * 0.01f32), math.Vec3.Y, math.Vec2.new(1.0f32, 0.0f32), fletch_core.WHITE))
+        lv.push(Vertex3D.new(math.Vec3.new(0.0f32, 0.0f32, 1.0f32 + fk * 0.01f32), math.Vec3.Y, math.Vec2.new(0.0f32, 1.0f32), fletch_core.WHITE))
+        li.push(base); li.push(base + 1u32); li.push(base + 2u32)
+    }
+    let sm = simplify_mesh_3d(Mesh3D { vertices: lv, indices: li }, 64u32, 100.0f32)
+    for v in sm.vertices {
+        assert v.pos.is_finite() && v.normal.is_finite() && v.uv.is_finite()
+    }
+}
+
+test "PR-B render3d: push_grid cap, NaN equirect/GGX guards, and zero-alloc Shader3D scratch" {
+    // 1. Batcher3D.push_grid caps slices to 1024 and rejects non-finite/non-positive spacing.
+    let b1 = Batcher3D.new()
+    b1.push_grid(1024u32, 1.0f32, 0.0f32, fletch_core.WHITE)
+    let b2 = Batcher3D.new()
+    b2.push_grid(5000u32, 1.0f32, 0.0f32, fletch_core.WHITE)
+    assert b1.vertices.len() == b2.vertices.len() && b1.vertices.len() > 0u64
+    let b_bad = Batcher3D.new()
+    b_bad.push_grid(16u32, std.f32.NAN, 0.0f32, fletch_core.WHITE)
+    b_bad.push_grid(16u32, -1.0f32, 0.0f32, fletch_core.WHITE)
+    b_bad.push_grid(16u32, 1.0f32, std.f32.INFINITY, fletch_core.WHITE)
+    assert b_bad.vertices.len() == 0u64
+
+    // 2. sample_env_equirect and sample_env_equirect_lin survive NaN/Inf directions.
+    let env_img = image.Image { w: 2u32, h: 2u32, pixels: Vec.filled(16u64, 128u8) }
+    let e0 = sample_env_equirect(env_img, math.Vec3.new(std.f32.NAN, std.f32.INFINITY, -std.f32.INFINITY))
+    assert e0.0 == 0.0f32 && e0.1 == 0.0f32 && e0.2 == 0.0f32
+    let elin = Vec.filled(12u64, 0.5f32)
+    let e1 = sample_env_equirect_lin(elin, 2u32, 2u32, math.Vec3.new(std.f32.NAN, 0.0f32, 0.0f32))
+    assert e1.0 == 0.0f32 && e1.1 == 0.0f32 && e1.2 == 0.0f32
+
+    // 3. eval_pbr_ggx_light returns finite output for NaN material parameters.
+    let ext_nan = Material3DExt {
+        specular_ior: std.f32.NAN,
+        clearcoat: std.f32.NAN,
+        clearcoat_roughness: std.f32.NAN,
+        sss_strength: 0.0f32,
+        sss_color: fletch_core.WHITE,
+        sss_wrap: 0.5f32,
+        sheen_strength: 0.0f32,
+        sheen_color: fletch_core.WHITE,
+        sheen_roughness: 0.5f32,
+    }
+    let lit = eval_pbr_ggx_light(math.Vec3.Y, math.Vec3.Y, math.Vec3.Y, math.Vec3.new(0.8f32, 0.5f32, 0.3f32), math.Vec3.new(1.0f32, 1.0f32, 1.0f32), std.f32.NAN, std.f32.NAN, ext_nan)
+    assert lit.is_finite()
+
+    // 4. Reused Shader3DScratch performs zero heap allocations per pixel across derivatives + arrays + helper calls.
+    let s3d = Shader3DSlotMap.new()
+    let z_src = "fn helper(x: f32) -> f32 { return x * 0.5; }\nfn shade_3d(wpos: vec3f, wnrm: vec3f, uv: vec2f, vcol: vec4f) -> vec4f {\n  let a: array<f32, 4> = array<f32, 4>(uv.x, uv.y, 0.25, 0.75);\n  let dx = dFdx(uv.x);\n  return vec4f(helper(a[0u]) + dx, a[1u], a[2u], 1.0);\n}\n"
+    let zid = s3d.load_wgsl("prb_zero_alloc", z_src)?
+    let scene = Shader3DSceneUniforms.pack(math.Mat4.IDENTITY, math.Mat4.IDENTITY, math.Vec3.ZERO, 0.0f32, LightRig.default(), ShadowConfig.default(), Fog3D.off(), true)
+    let tmap = fletch_2d.TextureSlotMap.new()
+    let sh_cfg = ShadowConfig.default()
+    let csm_cfg = CsmShadowConfig.default()
+    let ex = ExtraLights3D.empty()
+    let dd = S3dDerivDeltas {
+        active: true,
+        dx_wpos: math.Vec3.ZERO, dy_wpos: math.Vec3.ZERO,
+        dx_wnrm: math.Vec3.ZERO, dy_wnrm: math.Vec3.ZERO,
+        dx_uv: math.Vec2.new(0.01f32, 0.0f32), dy_uv: math.Vec2.new(0.0f32, 0.01f32),
+        dx_col: math.Vec4.ZERO, dy_col: math.Vec4.ZERO,
+        dx_v0: math.Vec4.ZERO, dy_v0: math.Vec4.ZERO,
+        dx_v1: math.Vec4.ZERO, dy_v1: math.Vec4.ZERO,
+        dx_suv: math.Vec2.ZERO, dy_suv: math.Vec2.ZERO,
+    }
+    let scratch = Shader3DScratch.new()
+    let empty_sh: Vec<f32> = []
+    let empty_sh_v: view [f32] = empty_sh.view_of()
+    let _warm = s3d.eval_fragment_ex_full_tang_env_shadow_scratch(
+        zid, math.Vec3.ZERO, math.Vec3.Y, math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32),
+        math.Vec2.new(0.5f32, 0.5f32), (1.0f32, 1.0f32, 1.0f32, 1.0f32),
+        scene, fletch_core.TextureId.NONE, tmap, 1.0f32,
+        empty_sh_v, 0u32, 0u32, sh_cfg, csm_cfg,
+        math.Vec2.ZERO, Skybox3D.default(), false, fletch_core.TextureId.NONE,
+        Fog3D.off(), Material3DExt.default(), ex,
+        math.Vec4.ZERO, math.Vec4.ZERO, dd, mut scratch,
+    )
+    let zres = bench_s3d_eval_scratch_zero_alloc(s3d, zid, scene, tmap, sh_cfg, csm_cfg, ex, dd, mut scratch)
+    assert std.f32.abs(zres.0 - 0.26f32) < 1e-4f32 && std.f32.abs(zres.1 - 0.5f32) < 1e-4f32
+}
