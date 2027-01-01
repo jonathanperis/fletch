@@ -812,7 +812,7 @@ export const PROVED_KERNELS: ProvedKernel[] = [
   { fn: 'fletch_audio.audio_process_reverb_stereo', module: 'audio.blood', proved: 137, category: 'Rendering & Anim', note: '8-comb SIMD f32x4 + 4-allpass stereo reverb' },
   { fn: 'fletch_audio.audio_mix_sfx_unity_simd', module: 'audio.blood', proved: 26, category: 'Rendering & Anim', note: 'unity-pitch steady-gain f32x4 SFX mixer' },
   { fn: 'fletch_audio.qoa_decode_frame_stereo', module: 'qoa.blood', proved: 124, category: 'Rendering & Anim', note: 'stereo QOA frame decoder' },
-  { fn: 'fletch_physics3d.physics3d_solve_prep_joints_soa', module: 'physics3d.blood', proved: 28, category: 'Physics', note: 'L1 SoA precomputed 3D joint solver' },
+  { fn: 'fletch_physics3d.physics3d_solve_prep_joints_soa', module: 'physics3d.blood', proved: 224, category: 'Physics', note: 'L1 SoA precomputed 3D joint solver' },
   { fn: 'fletch_physics3d.finish_joints_soa_3d', module: 'physics3d.blood', proved: 17, category: 'Physics', note: '3D joint impulse/force writeback' },
   { fn: 'fletch_physics3d.cloth_xpbd_solve_scalar_range', module: 'cloth.blood', proved: 23, category: 'Physics', note: 'XPBD cloth overflow scalar range' },
   { fn: 'fletch_physics3d.apply_sphere_rolling_resistance', module: 'physics3d.blood', proved: 38, category: 'Physics', note: 'sphere/capsule rolling damping' },

@@ -293,27 +293,19 @@ priv fn VkContext.resolve_live_pbr_maps(mut ctx: VkContext) -> fletch_3d.PbrMate
     ctx.live_pbr_maps
 }
 
-priv fn VkContext.resolve_uniforms_3d(mut ctx: VkContext, cam: fletch_3d.Camera3D, aw: u32, ah: u32) -> VkUniforms3D needs { VkSys } {
-    if ctx.u3d_dirty {
-        let aspect = if ah > 0u32 { aw.to_f32() / ah.to_f32() } else { 1.0f32 }
-        let vp = cam.view_projection(aspect)
-        let live_maps = ctx.resolve_live_pbr_maps()
-        let u = pack_vk_uniforms_3d(vp, cam.position, ctx.batch3d.light_rig, ctx.batch3d.material, live_maps)
-        ctx.cached_u3d = .Some(u)
-        ctx.u3d_dirty = false
-        return u
-    }
-    match ctx.cached_u3d {
-        .Some(u) => u,
-        .None => {
-            let aspect = if ah > 0u32 { aw.to_f32() / ah.to_f32() } else { 1.0f32 }
-            let vp = cam.view_projection(aspect)
-            let live_maps = ctx.resolve_live_pbr_maps()
-            let u = pack_vk_uniforms_3d(vp, cam.position, ctx.batch3d.light_rig, ctx.batch3d.material, live_maps)
-            ctx.cached_u3d = .Some(u)
-            u
+priv fn VkContext.ensure_uniforms_3d(mut ctx: VkContext, cam: fletch_3d.Camera3D, aw: u32, ah: u32) needs { VkSys } {
+    let need = ctx.u3d_dirty
+    if !need {
+        match ctx.cached_u3d {
+            .Some(_) => { return },
+            .None => {},
         }
     }
+    let aspect = if ah > 0u32 { aw.to_f32() / ah.to_f32() } else { 1.0f32 }
+    let vp = cam.view_projection(aspect)
+    let live_maps = ctx.resolve_live_pbr_maps()
+    ctx.cached_u3d = .Some(pack_vk_uniforms_3d(vp, cam.position, ctx.batch3d.light_rig, ctx.batch3d.material, live_maps))
+    ctx.u3d_dirty = false
 }
 
 priv fn VkContext.push_active_custom_shader_3d(mut ctx: VkContext, cam: fletch_3d.Camera3D, model: math.Mat4, w: u32, h: u32) needs { VkSys } {
@@ -677,7 +669,7 @@ pub fn VkContext.draw_mesh_instanced_3d(
     ctx.sync_ext_3d()
     ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, aw, ah)
     if ctx.frame_failed { return }
-    let u = ctx.resolve_uniforms_3d(cam, aw, ah)
+    ctx.ensure_uniforms_3d(cam, aw, ah)
     let cmds: [VkDrawCmd; 1] = [VkDrawCmd {
         first_index: 0u32,
         index_count: mesh.indices.len().to_u32(),
@@ -687,7 +679,11 @@ pub fn VkContext.draw_mesh_instanced_3d(
     if !ctx.active_shader_3d.is_none() && ctx.shaders_3d.uses_tangent(ctx.active_shader_3d) && mesh.tangents.len() == mesh.vertices.len() && mesh.tangents.len() > 0u64 {
         VkSys.set_pending_tangents(ctx.handle, mesh.tangents)
     }
-    if VkSys.submit_batch_3d_inst(ctx.handle, mesh.vertices, mesh.indices, cmds, instances, u) == 0 {
+    let ok = match ctx.cached_u3d {
+        .Some(u) => VkSys.submit_batch_3d_inst(ctx.handle, mesh.vertices, mesh.indices, cmds, instances, u),
+        .None => 0,
+    }
+    if ok == 0 {
         ctx.frame_failed = true
     }
 }
@@ -812,8 +808,12 @@ pub fn VkContext.draw_mesh_gpu_instanced(
     ctx.sync_ext_3d()
     ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, aw, ah)
     if ctx.frame_failed { return }
-    let u = ctx.resolve_uniforms_3d(cam, aw, ah)
-    if VkSys.submit_mesh_3d(ctx.handle, id.id, id.gen, texture.id, texture.gen, instances, u) == 0 {
+    ctx.ensure_uniforms_3d(cam, aw, ah)
+    let ok = match ctx.cached_u3d {
+        .Some(u) => VkSys.submit_mesh_3d(ctx.handle, id.id, id.gen, texture.id, texture.gen, instances, u),
+        .None => 0,
+    }
+    if ok == 0 {
         ctx.frame_failed = true
     }
 }
@@ -876,7 +876,7 @@ pub fn VkContext.draw_mesh_gpu_skinned_instanced(
     ctx.sync_ext_3d()
     ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, aw, ah)
     if ctx.frame_failed { return }
-    let u = ctx.resolve_uniforms_3d(cam, aw, ah)
+    ctx.ensure_uniforms_3d(cam, aw, ah)
     let flen = skin_mats.len() * 16u64
     if ctx.skin_scratch.len() < flen {
         ctx.skin_scratch = Vec.filled(flen, 0.0f32)
@@ -887,7 +887,11 @@ pub fn VkContext.draw_mesh_gpu_skinned_instanced(
         return
     }
     VkSys.set_pending_skin_palette(ctx.handle, ctx.skin_scratch[0u64..flen])
-    if VkSys.submit_mesh_3d(ctx.handle, id.id, id.gen, texture.id, texture.gen, instances, u) == 0 {
+    let ok = match ctx.cached_u3d {
+        .Some(u) => VkSys.submit_mesh_3d(ctx.handle, id.id, id.gen, texture.id, texture.gen, instances, u),
+        .None => 0,
+    }
+    if ok == 0 {
         ctx.frame_failed = true
     }
 }
@@ -950,11 +954,15 @@ pub fn VkContext.flush_3d(mut ctx: VkContext) needs { VkSys } {
     ctx.sync_ext_3d()
     ctx.push_active_custom_shader_3d(cam, math.Mat4.IDENTITY, aw, ah)
     if ctx.frame_failed { ctx.batch3d.clear_geometry(); return }
-    let u = ctx.resolve_uniforms_3d(cam, aw, ah)
+    ctx.ensure_uniforms_3d(cam, aw, ah)
     if !ctx.active_shader_3d.is_none() && ctx.shaders_3d.uses_tangent(ctx.active_shader_3d) && ctx.batch3d.tangents.len() == ctx.batch3d.vertices.len() && ctx.batch3d.tangents.len() > 0u64 {
         VkSys.set_pending_tangents(ctx.handle, ctx.batch3d.tangents)
     }
-    if VkSys.submit_batch_3d(ctx.handle, ctx.batch3d.vertices, ctx.batch3d.indices, ctx.cmd_scratch, u) == 0 {
+    let ok = match ctx.cached_u3d {
+        .Some(u) => VkSys.submit_batch_3d(ctx.handle, ctx.batch3d.vertices, ctx.batch3d.indices, ctx.cmd_scratch, u),
+        .None => 0,
+    }
+    if ok == 0 {
         ctx.frame_failed = true
     }
     ctx.batch3d.clear_geometry()

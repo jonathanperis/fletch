@@ -8678,6 +8678,7 @@ int32_t FLETCH_VK_FN(shadow_begin)(
     win->vk_shadow_csm = 0;
     win->vk_shadow_cascade = 0u;
     win->vk_env3d = *env;
+    win->vk_env3d.shadow_params[3] = 1.0f / (float)win->vk_shadow_size;
     win->vk_bound_shadow_view = win->vk_dummy_shadow_view;
     if (!vk_flush_2d_internal(win)) return 0;
     vk_end_active_rp(win);
@@ -8763,6 +8764,9 @@ void FLETCH_VK_FN(set_env_3d)(uint64_t handle, const FLETCH_VK_TYPE(EnvShadowUni
     if (handle == 0u || env == NULL) return;
     FLETCH_VK_WIN *win = (FLETCH_VK_WIN *)(uintptr_t)handle;
     win->vk_env3d = *env;
+    if (win->vk_shadow_size >= 32u && win->vk_env3d.shadow_params[0] > 0.5f) {
+        win->vk_env3d.shadow_params[3] = 1.0f / (float)win->vk_shadow_size;
+    }
 #else
     (void)handle; (void)env;
 #endif
@@ -8834,6 +8838,7 @@ int32_t FLETCH_VK_FN(begin_shadow_cascade_3d)(
     }
     if (cascade == 0u) {
         win->vk_env3d = *env;
+        win->vk_env3d.shadow_params[3] = 1.0f / (float)win->vk_shadow_size;
         win->vk_shadow_cascade = 0u;
     } else {
         win->vk_shadow_vp1 = *env;

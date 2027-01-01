@@ -213,10 +213,10 @@ if ls docs/ADVERSARIAL-REVIEW-*.md docs/GAP-AUDIT-*.md docs/RAYLIB-PARITY-SPIKE.
 fi
 echo "ok: no internal audit/progress-note docs in docs/"
 
-# Guard against stale/fabricated doc symbols re-entering README, docs, or authored site sources.
-if grep -rnE --exclude='api-*.json' 'CollisionFilter\.SOLID|source:[[:space:]]*\.Std\b|PulseAudio\(|CapsuleMover|307k tri gpu|spawn_body|TerraGame|draw_casters|: mut [A-Z]|fletch_audio\.Headless\.Audio([^ (A-Za-z0-9_]|$)' README.md docs/ site/src/ >/dev/null 2>&1; then
+# Guard against stale/fabricated doc symbols re-entering README, CHANGELOG, docs, or authored site sources.
+if grep -rnE --exclude='api-*.json' 'CollisionFilter\.SOLID|source:[[:space:]]*\.Std\b|PulseAudio\(|CapsuleMover|307k tri gpu|spawn_body|TerraGame|draw_casters|: mut [A-Z]|fletch_audio\.Headless\.Audio([^ (A-Za-z0-9_]|$)' README.md CHANGELOG.md docs/ site/src/ >/dev/null 2>&1; then
   echo "::error::Stale/non-existent API token found in documentation:" >&2
-  grep -rnE --exclude='api-*.json' 'CollisionFilter\.SOLID|source:[[:space:]]*\.Std\b|PulseAudio\(|CapsuleMover|307k tri gpu|spawn_body|TerraGame|draw_casters|: mut [A-Z]|fletch_audio\.Headless\.Audio([^ (A-Za-z0-9_]|$)' README.md docs/ site/src/ >&2
+  grep -rnE --exclude='api-*.json' 'CollisionFilter\.SOLID|source:[[:space:]]*\.Std\b|PulseAudio\(|CapsuleMover|307k tri gpu|spawn_body|TerraGame|draw_casters|: mut [A-Z]|fletch_audio\.Headless\.Audio([^ (A-Za-z0-9_]|$)' README.md CHANGELOG.md docs/ site/src/ >&2
   exit 1
 fi
 echo "ok: no stale/fabricated API tokens in docs or site"
@@ -371,23 +371,94 @@ else
   '
 fi
 
-# Verify every fletch_<os>_* FFI symbol declared in <os>_ffi.blood has a C/Obj-C declaration in its headers.
-for spec in \
-  "win:pkg/fletch_win/win_ffi.blood:pkg/fletch_win/win" \
-  "mac:pkg/fletch_mac/mac_ffi.blood:pkg/fletch_mac/mac" \
-  "ios:pkg/fletch_ios/ios_ffi.blood:pkg/fletch_ios/ios" \
-  "linux:pkg/fletch_linux/linux_ffi.blood:pkg/fletch_linux/linux" \
-  "android:pkg/fletch_android/android_ffi.blood:pkg/fletch_android/android"; do
-  IFS=: read -r os ffi_file h_dir <<< "$spec"
-  missing_syms="$(grep -oE "\"fletch_${os}_[a-z0-9_]+\"" "$ffi_file" | tr -d '"' | sort -u | while read -r sym; do
-    grep -qE "\\b${sym}\\s*\\(" "$h_dir"/*.h || echo "$sym"
-  done)"
-  if [ -n "$missing_syms" ]; then
-    echo "::error::Missing declarations in ${h_dir}/*.h for ${ffi_file}: ${missing_syms}" >&2
-    exit 1
-  fi
-done
-echo "ok: all 5 native backend headers declare every *_ffi.blood symbol"
+# Verify every fletch_<os>_* FFI symbol declared in <os>_ffi.blood exists in its headers with matching C parameter arity.
+python3 - <<'PY'
+import glob, re, sys
+
+specs = [
+    ("win", "pkg/fletch_win/win_ffi.blood", "pkg/fletch_win/win"),
+    ("mac", "pkg/fletch_mac/mac_ffi.blood", "pkg/fletch_mac/mac"),
+    ("ios", "pkg/fletch_ios/ios_ffi.blood", "pkg/fletch_ios/ios"),
+    ("linux", "pkg/fletch_linux/linux_ffi.blood", "pkg/fletch_linux/linux"),
+    ("android", "pkg/fletch_android/android_ffi.blood", "pkg/fletch_android/android"),
+]
+
+def split_top_level(s):
+    out, cur, depth = [], [], 0
+    for ch in s:
+        if ch in "([<":
+            depth += 1
+        elif ch in ")]>":
+            depth -= 1
+        if ch == "," and depth == 0:
+            item = "".join(cur).strip()
+            if item:
+                out.append(item)
+            cur = []
+        else:
+            cur.append(ch)
+    item = "".join(cur).strip()
+    if item:
+        out.append(item)
+    return out
+
+def blood_param_c_arity(ty):
+    ty = ty.strip()
+    for pfx in ("mut ", "view "):
+        if ty.startswith(pfx):
+            ty = ty[len(pfx):].strip()
+    if ty == "str":
+        return 2
+    if ty.startswith("[") and ty.endswith("]") and ";" not in ty:
+        return 2
+    return 1
+
+# Self-test slice/str/array C ABI arity rules.
+assert blood_param_c_arity("u64") == 1
+assert blood_param_c_arity("str") == 2
+assert blood_param_c_arity("view str") == 2
+assert blood_param_c_arity("mut [f32]") == 2
+assert blood_param_c_arity("[f32; 4]") == 1
+
+def parse_c_decls(h_dir, prefix):
+    decls = {}
+    for hp in sorted(glob.glob(f"{h_dir}/*.h")):
+        txt = open(hp, "r", encoding="utf-8").read()
+        txt = re.sub(r"/\*.*?\*/", " ", txt, flags=re.S)
+        txt = re.sub(r"//[^\n]*", " ", txt)
+        for m in re.finditer(rf"\b({prefix}_[a-z0-9_]+)\s*\(([^;{{}}]*?)\)\s*;", txt, re.S):
+            sym, raw = m.group(1), m.group(2).strip()
+            arity = 0 if (not raw or raw == "void") else len(split_top_level(raw))
+            decls[sym] = (arity, raw)
+    return decls
+
+errors = []
+total = 0
+for osname, ffi, hdir in specs:
+    prefix = f"fletch_{osname}"
+    c_decls = parse_c_decls(hdir, prefix)
+    txt = open(ffi, "r", encoding="utf-8").read()
+    # Ensure every quoted symbol name is parsed by the extern matcher too.
+    all_syms = set(re.findall(rf'"({prefix}_[a-z0-9_]+)"', txt))
+    parsed_syms = set()
+    for m in re.finditer(rf'\bfn\s+[a-z0-9_]+\s*\(([^)]*)\)(?:\s*->\s*[^=\n]+)?\s*=\s*"({prefix}_[a-z0-9_]+)"', txt, re.S):
+        params_raw, sym = m.group(1), m.group(2)
+        parsed_syms.add(sym)
+        total += 1
+        params = split_top_level(params_raw)
+        b_arity = sum(blood_param_c_arity(p.split(":", 1)[1]) for p in params if ":" in p)
+        if sym not in c_decls:
+            errors.append(f"{osname}: missing declaration in {hdir}/*.h for {sym}")
+        elif c_decls[sym][0] != b_arity:
+            errors.append(f"{osname}: arity mismatch for {sym}: blood_c_arity={b_arity} vs header={c_decls[sym][0]} ({c_decls[sym][1]})")
+    for sym in sorted(all_syms - parsed_syms):
+        errors.append(f"{osname}: failed to parse extern signature for {sym} in {ffi}")
+if errors:
+    for err in errors:
+        print(f"::error::{err}", file=sys.stderr)
+    sys.exit(1)
+print(f"ok: all 5 native backend headers match every *_ffi.blood symbol and C arity ({total} checked)")
+PY
 
 if command -v node >/dev/null 2>&1; then
   node site/scripts/gen-api-docs.mjs --check --require-all-docs
