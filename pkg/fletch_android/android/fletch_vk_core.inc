@@ -202,6 +202,7 @@ typedef struct FletchVkMeshSlot {
     FletchVkAlloc dyn_ialloc[FLETCH_VK_FRAMES_IN_FLIGHT];
     size_t dyn_icap[FLETCH_VK_FRAMES_IN_FLIGHT];
     uint64_t dyn_drawn_frame[FLETCH_VK_FRAMES_IN_FLIGHT];
+    uint32_t active_dyn_slot;
     uint8_t is_dynamic;
     uint32_t vert_count;
     uint32_t index_count;
@@ -6269,14 +6270,19 @@ static int vk_flush_2d_internal(FLETCH_VK_WIN *win) {
     if (win->scissor_enabled) {
         float sx_scale = (win->vk_rt_depth == 0 && win->width > 0u) ? ((float)aw / (float)win->width) : 1.0f;
         float sy_scale = (win->vk_rt_depth == 0 && win->height > 0u) ? ((float)ah / (float)win->height) : 1.0f;
-        int64_t x0 = (int64_t)((float)win->scissor_x * sx_scale);
-        int64_t y0 = (int64_t)((float)win->scissor_y * sy_scale);
-        int64_t x1 = (int64_t)((float)(win->scissor_x + win->scissor_w) * sx_scale + 0.5f);
-        int64_t y1 = (int64_t)((float)(win->scissor_y + win->scissor_h) * sy_scale + 0.5f);
-        if (x0 < 0) x0 = 0;
-        if (y0 < 0) y0 = 0;
-        if (x1 > (int64_t)aw) x1 = (int64_t)aw;
-        if (y1 > (int64_t)ah) y1 = (int64_t)ah;
+        int64_t x0 = 0, y0 = 0, x1 = (int64_t)aw, y1 = (int64_t)ah;
+        double dx0 = floor((double)win->scissor_x * (double)sx_scale);
+        double dy0 = floor((double)win->scissor_y * (double)sy_scale);
+        double dx1 = floor(((double)win->scissor_x + (double)win->scissor_w) * (double)sx_scale + 0.5);
+        double dy1 = floor(((double)win->scissor_y + (double)win->scissor_h) * (double)sy_scale + 0.5);
+        if (dx0 > (double)aw) x0 = (int64_t)aw;
+        else if (dx0 > 0.0) x0 = (int64_t)dx0;
+        if (dy0 > (double)ah) y0 = (int64_t)ah;
+        else if (dy0 > 0.0) y0 = (int64_t)dy0;
+        if (dx1 < 0.0) x1 = 0;
+        else if (dx1 < (double)aw) x1 = (int64_t)dx1;
+        if (dy1 < 0.0) y1 = 0;
+        else if (dy1 < (double)ah) y1 = (int64_t)dy1;
         if (x1 <= x0 || y1 <= y0) skip_draw = 1;
         else {
             sc.offset.x = (int32_t)x0;
@@ -6556,14 +6562,19 @@ static int vk_submit_common(
     if (win->scissor_enabled) {
         float sx_scale = (win->vk_rt_depth == 0 && win->width > 0u) ? ((float)aw / (float)win->width) : 1.0f;
         float sy_scale = (win->vk_rt_depth == 0 && win->height > 0u) ? ((float)ah / (float)win->height) : 1.0f;
-        int64_t x0 = (int64_t)((float)win->scissor_x * sx_scale);
-        int64_t y0 = (int64_t)((float)win->scissor_y * sy_scale);
-        int64_t x1 = (int64_t)((float)(win->scissor_x + win->scissor_w) * sx_scale + 0.5f);
-        int64_t y1 = (int64_t)((float)(win->scissor_y + win->scissor_h) * sy_scale + 0.5f);
-        if (x0 < 0) x0 = 0;
-        if (y0 < 0) y0 = 0;
-        if (x1 > (int64_t)aw) x1 = (int64_t)aw;
-        if (y1 > (int64_t)ah) y1 = (int64_t)ah;
+        int64_t x0 = 0, y0 = 0, x1 = (int64_t)aw, y1 = (int64_t)ah;
+        double dx0 = floor((double)win->scissor_x * (double)sx_scale);
+        double dy0 = floor((double)win->scissor_y * (double)sy_scale);
+        double dx1 = floor(((double)win->scissor_x + (double)win->scissor_w) * (double)sx_scale + 0.5);
+        double dy1 = floor(((double)win->scissor_y + (double)win->scissor_h) * (double)sy_scale + 0.5);
+        if (dx0 > (double)aw) x0 = (int64_t)aw;
+        else if (dx0 > 0.0) x0 = (int64_t)dx0;
+        if (dy0 > (double)ah) y0 = (int64_t)ah;
+        else if (dy0 > 0.0) y0 = (int64_t)dy0;
+        if (dx1 < 0.0) x1 = 0;
+        else if (dx1 < (double)aw) x1 = (int64_t)dx1;
+        if (dy1 < 0.0) y1 = 0;
+        else if (dy1 < (double)ah) y1 = (int64_t)dy1;
         if (x1 <= x0 || y1 <= y0) {
             if (is_3d) win->vk_pending_tang_count = 0u;
             return 1;
@@ -6806,6 +6817,8 @@ static int vk_submit_common(
 #endif // FLETCH_HAVE_VULKAN
 
 static int32_t fletch_vk_validate_draw_cmds(
+    size_t vert_count,
+    const uint32_t *indices,
     size_t index_count,
     const FLETCH_VK_TYPE(DrawCmd) *cmds,
     size_t cmd_count
@@ -6814,6 +6827,9 @@ static int32_t fletch_vk_validate_draw_cmds(
         size_t first = (size_t)cmds[i].first_index;
         size_t count = (size_t)cmds[i].index_count;
         if (first > index_count || count > index_count - first) return 0;
+        for (size_t k = first; k < first + count; k++) {
+            if ((size_t)indices[k] >= vert_count) return 0;
+        }
     }
     return 1;
 }
@@ -8568,7 +8584,7 @@ int32_t FLETCH_VK_FN(submit_batch)(
 #endif
     if (vert_count == 0u || index_count == 0u || cmd_count == 0u) return 1;
     if (verts == NULL || indices == NULL || cmds == NULL) return 0;
-    if (!fletch_vk_validate_draw_cmds(index_count, cmds, cmd_count)) return 0;
+    if (!fletch_vk_validate_draw_cmds(vert_count, indices, index_count, cmds, cmd_count)) return 0;
 #if FLETCH_HAVE_VK_RENDER
     if (win->vk_ready) {
         if (vert_count > SIZE_MAX / sizeof(FLETCH_VK_TYPE(Vertex2D))) return 0;
@@ -8595,7 +8611,7 @@ int32_t FLETCH_VK_FN(submit_batch_3d)(
 #endif
     if (vert_count == 0u || index_count == 0u || cmd_count == 0u) return 1;
     if (verts == NULL || indices == NULL || cmds == NULL || uniforms == NULL) return 0;
-    if (!fletch_vk_validate_draw_cmds(index_count, cmds, cmd_count)) return 0;
+    if (!fletch_vk_validate_draw_cmds(vert_count, indices, index_count, cmds, cmd_count)) return 0;
 #if FLETCH_HAVE_VK_RENDER
     if (win->vk_ready) {
         if (vert_count > SIZE_MAX / sizeof(FLETCH_VK_TYPE(Vertex3D))) return 0;
@@ -9196,7 +9212,7 @@ int32_t FLETCH_VK_FN(submit_batch_3d_inst)(
 #endif
     if (vert_count == 0u || index_count == 0u || cmd_count == 0u || instance_count == 0u) return 1;
     if (verts == NULL || indices == NULL || cmds == NULL || instances == NULL || uniforms == NULL) return 0;
-    if (!fletch_vk_validate_draw_cmds(index_count, cmds, cmd_count)) return 0;
+    if (!fletch_vk_validate_draw_cmds(vert_count, indices, index_count, cmds, cmd_count)) return 0;
 #if FLETCH_HAVE_VK_RENDER
     if (win->vk_ready) {
         if (vert_count > SIZE_MAX / sizeof(FLETCH_VK_TYPE(Vertex3D))) return 0;
@@ -9343,6 +9359,7 @@ uint64_t FLETCH_VK_FN(mesh_create)(
     memset(ms->dyn_ialloc, 0, sizeof(ms->dyn_ialloc));
     memset(ms->dyn_icap, 0, sizeof(ms->dyn_icap));
     memset(ms->dyn_drawn_frame, 0, sizeof(ms->dyn_drawn_frame));
+    ms->active_dyn_slot = 0u;
     ms->vert_count = (uint32_t)vert_count;
     ms->index_count = (uint32_t)index_count;
     ms->alive = 1u;
@@ -9381,8 +9398,51 @@ int32_t FLETCH_VK_FN(mesh_update)(
         if (!vk_wait_frame_fence(win, fi)) return 0;
     }
     uint64_t cur_seq = win->vk_submit_seq + 1u;
-    int need_new_v = (ms->dyn_vbuf[fi] == VK_NULL_HANDLE || vbytes > ms->dyn_vcap[fi] || ms->dyn_drawn_frame[fi] == cur_seq);
-    int need_new_i = (ms->dyn_ibuf[fi] == VK_NULL_HANDLE || ibytes > ms->dyn_icap[fi] || ms->dyn_drawn_frame[fi] == cur_seq);
+    uint32_t chosen = FLETCH_VK_FRAMES_IN_FLIGHT;
+    uint32_t free_fallback = FLETCH_VK_FRAMES_IN_FLIGHT;
+    for (uint32_t k = 0u; k < FLETCH_VK_FRAMES_IN_FLIGHT; k++) {
+        uint32_t cand = (fi + k) % FLETCH_VK_FRAMES_IN_FLIGHT;
+        uint64_t dseq = ms->dyn_drawn_frame[cand];
+        int in_flight = 0;
+        if (dseq != 0u) {
+            if (dseq == cur_seq) {
+                in_flight = 1;
+            } else {
+                for (uint32_t j = 0u; j < FLETCH_VK_FRAMES_IN_FLIGHT; j++) {
+                    if (win->vk_frames[j].submitted_seq == dseq && win->vk_frames[j].fence != VK_NULL_HANDLE) {
+                        VkResult fs = vkGetFenceStatus(win->vk_dev, win->vk_frames[j].fence);
+                        if (fs == VK_NOT_READY) {
+                            in_flight = 1;
+                        } else if (fs == VK_ERROR_DEVICE_LOST) {
+                            win->vk_ready = 0;
+                            win->vk_lost = 1;
+                            return 0;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if (!in_flight) {
+            if (free_fallback == FLETCH_VK_FRAMES_IN_FLIGHT) free_fallback = cand;
+            if (ms->dyn_vbuf[cand] != VK_NULL_HANDLE && vbytes <= ms->dyn_vcap[cand] &&
+                ms->dyn_ibuf[cand] != VK_NULL_HANDLE && ibytes <= ms->dyn_icap[cand]) {
+                chosen = cand;
+                break;
+            }
+        }
+    }
+    int force_alloc = 0;
+    if (chosen == FLETCH_VK_FRAMES_IN_FLIGHT) {
+        if (free_fallback != FLETCH_VK_FRAMES_IN_FLIGHT) {
+            chosen = free_fallback;
+        } else {
+            chosen = (ms->active_dyn_slot + 1u) % FLETCH_VK_FRAMES_IN_FLIGHT;
+            force_alloc = 1;
+        }
+    }
+    int need_new_v = (force_alloc || ms->dyn_vbuf[chosen] == VK_NULL_HANDLE || vbytes > ms->dyn_vcap[chosen]);
+    int need_new_i = (force_alloc || ms->dyn_ibuf[chosen] == VK_NULL_HANDLE || ibytes > ms->dyn_icap[chosen]);
     VkBuffer nb_v = VK_NULL_HANDLE, nb_i = VK_NULL_HANDLE;
     FletchVkAlloc na_v, na_i;
     memset(&na_v, 0, sizeof(na_v));
@@ -9390,13 +9450,13 @@ int32_t FLETCH_VK_FN(mesh_update)(
     size_t ncap_v = vbytes;
     size_t ncap_i = ibytes;
     if (need_new_v) {
-        size_t prev_v = (ms->dyn_drawn_frame[fi] == cur_seq) ? 0u : ms->dyn_vcap[fi];
+        size_t prev_v = force_alloc ? 0u : ms->dyn_vcap[chosen];
         size_t dbl_v = prev_v > SIZE_MAX / 2u ? SIZE_MAX : prev_v * 2u;
         ncap_v = vbytes > dbl_v ? vbytes : (prev_v == 0u ? vbytes : dbl_v);
         if (!vk_create_buffer_suballoc(win, (VkDeviceSize)ncap_v, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, mflags, &nb_v, &na_v)) return 0;
     }
     if (need_new_i) {
-        size_t prev_i = (ms->dyn_drawn_frame[fi] == cur_seq) ? 0u : ms->dyn_icap[fi];
+        size_t prev_i = force_alloc ? 0u : ms->dyn_icap[chosen];
         size_t dbl_i = prev_i > SIZE_MAX / 2u ? SIZE_MAX : prev_i * 2u;
         ncap_i = ibytes > dbl_i ? ibytes : (prev_i == 0u ? ibytes : dbl_i);
         if (!vk_create_buffer_suballoc(win, (VkDeviceSize)ncap_i, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, mflags, &nb_i, &na_i)) {
@@ -9404,8 +9464,8 @@ int32_t FLETCH_VK_FN(mesh_update)(
             return 0;
         }
     }
-    FletchVkAlloc dst_va = need_new_v ? na_v : ms->dyn_valloc[fi];
-    FletchVkAlloc dst_ia = need_new_i ? na_i : ms->dyn_ialloc[fi];
+    FletchVkAlloc dst_va = need_new_v ? na_v : ms->dyn_valloc[chosen];
+    FletchVkAlloc dst_ia = need_new_i ? na_i : ms->dyn_ialloc[chosen];
     if (!vk_write_alloc(win, dst_va, verts, vbytes) || !vk_write_alloc(win, dst_ia, indices, ibytes)) {
         if (nb_v != VK_NULL_HANDLE) vk_retire_buf_alloc_safe(win, nb_v, na_v);
         if (nb_i != VK_NULL_HANDLE) vk_retire_buf_alloc_safe(win, nb_i, na_i);
@@ -9419,18 +9479,19 @@ int32_t FLETCH_VK_FN(mesh_update)(
         ms->is_dynamic = 1u;
     }
     if (need_new_v) {
-        if (ms->dyn_vbuf[fi] != VK_NULL_HANDLE) vk_retire_buf_alloc_safe(win, ms->dyn_vbuf[fi], ms->dyn_valloc[fi]);
-        ms->dyn_vbuf[fi] = nb_v; ms->dyn_valloc[fi] = na_v; ms->dyn_vcap[fi] = ncap_v;
+        if (ms->dyn_vbuf[chosen] != VK_NULL_HANDLE) vk_retire_buf_alloc_safe(win, ms->dyn_vbuf[chosen], ms->dyn_valloc[chosen]);
+        ms->dyn_vbuf[chosen] = nb_v; ms->dyn_valloc[chosen] = na_v; ms->dyn_vcap[chosen] = ncap_v;
     }
     if (need_new_i) {
-        if (ms->dyn_ibuf[fi] != VK_NULL_HANDLE) vk_retire_buf_alloc_safe(win, ms->dyn_ibuf[fi], ms->dyn_ialloc[fi]);
-        ms->dyn_ibuf[fi] = nb_i; ms->dyn_ialloc[fi] = na_i; ms->dyn_icap[fi] = ncap_i;
+        if (ms->dyn_ibuf[chosen] != VK_NULL_HANDLE) vk_retire_buf_alloc_safe(win, ms->dyn_ibuf[chosen], ms->dyn_ialloc[chosen]);
+        ms->dyn_ibuf[chosen] = nb_i; ms->dyn_ialloc[chosen] = na_i; ms->dyn_icap[chosen] = ncap_i;
     }
-    ms->dyn_drawn_frame[fi] = 0u;
-    ms->vbuf = ms->dyn_vbuf[fi];
-    ms->ibuf = ms->dyn_ibuf[fi];
-    ms->vbuf_cap = ms->dyn_vcap[fi];
-    ms->ibuf_cap = ms->dyn_icap[fi];
+    ms->dyn_drawn_frame[chosen] = 0u;
+    ms->active_dyn_slot = chosen;
+    ms->vbuf = ms->dyn_vbuf[chosen];
+    ms->ibuf = ms->dyn_ibuf[chosen];
+    ms->vbuf_cap = ms->dyn_vcap[chosen];
+    ms->ibuf_cap = ms->dyn_icap[chosen];
     vk_retire_buf_alloc_safe(win, ms->tbuf, ms->talloc);
     ms->tbuf = VK_NULL_HANDLE; memset(&ms->talloc, 0, sizeof(ms->talloc));
     if (ms->vert_count != (uint32_t)vert_count) {
@@ -9464,7 +9525,7 @@ int32_t FLETCH_VK_FN(mesh_destroy)(uint64_t handle, uint32_t slot, uint32_t gen)
             vk_retire_buf_alloc_safe(win, ms->dyn_ibuf[fi], ms->dyn_ialloc[fi]);
             ms->dyn_ibuf[fi] = VK_NULL_HANDLE; memset(&ms->dyn_ialloc[fi], 0, sizeof(ms->dyn_ialloc[fi])); ms->dyn_icap[fi] = 0u;
         }
-        ms->is_dynamic = 0u; ms->vbuf = VK_NULL_HANDLE; ms->ibuf = VK_NULL_HANDLE;
+        ms->is_dynamic = 0u; ms->active_dyn_slot = 0u; ms->vbuf = VK_NULL_HANDLE; ms->ibuf = VK_NULL_HANDLE;
     } else {
         vk_retire_buf_alloc_safe(win, ms->ibuf, ms->ialloc); ms->ibuf = VK_NULL_HANDLE; memset(&ms->ialloc, 0, sizeof(ms->ialloc));
         vk_retire_buf_alloc_safe(win, ms->vbuf, ms->valloc); ms->vbuf = VK_NULL_HANDLE; memset(&ms->valloc, 0, sizeof(ms->valloc));
@@ -9703,8 +9764,7 @@ int32_t FLETCH_VK_FN(submit_mesh_3d)(
     if (!ms->alive || ms->gen != mesh_gen || ms->vbuf == VK_NULL_HANDLE || ms->ibuf == VK_NULL_HANDLE) { win->vk_pending_skin_count = 0u; return 1; }
     FLETCH_VK_TYPE(DrawCmd) cmd = { 0u, ms->index_count, tex_slot, tex_gen };
     if (ms->is_dynamic) {
-        uint32_t fi = win->vk_frame_idx % FLETCH_VK_FRAMES_IN_FLIGHT;
-        ms->dyn_drawn_frame[fi] = win->vk_submit_seq + 1u;
+        ms->dyn_drawn_frame[ms->active_dyn_slot] = win->vk_submit_seq + 1u;
     }
     return vk_submit_common(win, 1, NULL, (size_t)ms->vert_count * sizeof(FLETCH_VK_TYPE(Vertex3D)), NULL, ms->index_count, &cmd, 1u, instances, instance_count, uniforms, ms->vbuf, ms->ibuf, ms->tbuf, ms->tang_count, ms->sbuf, ms->skin_count);
 #else

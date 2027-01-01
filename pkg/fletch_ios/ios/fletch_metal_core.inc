@@ -2270,6 +2270,22 @@ static BOOL encode_empty_clear(FLETCH_MTL_CTX *ctx) {
     if (ctx->currentCmdBuf == nil) {
         return NO;
     }
+    if (ctx->rtDepth > 0) {
+        int32_t rti = ctx->rtStack[ctx->rtDepth - 1];
+        if (rti >= 0 && (size_t)rti < ctx->rtLen && ctx->rtSlots[rti].alive) {
+            FletchRtSlot *rt = &ctx->rtSlots[rti];
+            BOOL needRestore = (rt->msaaHasDrawn && !rt->pendingClear);
+            if (rt->msaaSamples > 1u && rt->msaaMemoryless && rt->msaaColorTex != nil &&
+                (needRestore || !rt->pendingDepthClear)) {
+                if (!promote_active_rt_msaa_to_private(ctx, rt, needRestore)) {
+                    if (createdBuf) ctx->currentCmdBuf = nil;
+                    return NO;
+                }
+                target = rt->msaaColorTex;
+                depth = rt->msaaDepthTex;
+            }
+        }
+    }
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture = target;
     rp.colorAttachments[0].clearColor = active_clear_color(ctx);
@@ -3142,6 +3158,10 @@ int32_t FLETCH_MTL_FN(rt_copy_depth)(uint64_t handle, uint32_t src_slot, uint32_
         if (src->pendingDepthClear || src->pendingStencilClear) {
             BOOL copyDepthOnly = !src->pendingDepthClear;
             BOOL copyStencilOnly = !src->pendingStencilClear;
+            if (copyStencilOnly && src->msaaSamples > 1u && src->msaaMemoryless) {
+                if (createdBuf) ctx->currentCmdBuf = nil;
+                return 0;
+            }
             BOOL needPlaneCopy = (copyDepthOnly || copyStencilOnly);
             id<MTLBuffer> stage = nil;
             size_t rowBytes = 0u;
@@ -3232,6 +3252,62 @@ int32_t FLETCH_MTL_FN(rt_copy_depth)(uint64_t handle, uint32_t src_slot, uint32_
                 ctx->currentCmdBuf = nil;
             }
             return 1;
+        }
+        if (src->msaaSamples > 1u && src->msaaMemoryless) {
+            if (src->depthTex.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 &&
+                dst->depthTex.pixelFormat == MTLPixelFormatDepth32Float_Stencil8) {
+                size_t rawRow = (size_t)src->width * 4u;
+                if (rawRow > SIZE_MAX - 255u) {
+                    if (createdBuf) ctx->currentCmdBuf = nil;
+                    return 0;
+                }
+                size_t rowBytes = (rawRow + 255u) & ~(size_t)255u;
+                if (rowBytes == 0u || (size_t)src->height > SIZE_MAX / rowBytes) {
+                    if (createdBuf) ctx->currentCmdBuf = nil;
+                    return 0;
+                }
+                size_t imgBytes = rowBytes * (size_t)src->height;
+                id<MTLBuffer> stage = [ctx->device newBufferWithLength:imgBytes options:MTLResourceStorageModePrivate];
+                if (stage == nil) {
+                    if (createdBuf) ctx->currentCmdBuf = nil;
+                    return 0;
+                }
+                id<MTLBlitCommandEncoder> dblit = [ctx->currentCmdBuf blitCommandEncoder];
+                if (dblit == nil) {
+                    if (createdBuf) ctx->currentCmdBuf = nil;
+                    return 0;
+                }
+                [dblit copyFromTexture:src->depthTex
+                           sourceSlice:0
+                           sourceLevel:0
+                          sourceOrigin:MTLOriginMake(0, 0, 0)
+                            sourceSize:MTLSizeMake(src->width, src->height, 1)
+                              toBuffer:stage
+                     destinationOffset:0
+                destinationBytesPerRow:rowBytes
+              destinationBytesPerImage:imgBytes
+                               options:MTLBlitOptionDepthFromDepthStencil];
+                [dblit copyFromBuffer:stage
+                         sourceOffset:0
+                    sourceBytesPerRow:rowBytes
+                  sourceBytesPerImage:imgBytes
+                           sourceSize:MTLSizeMake(src->width, src->height, 1)
+                            toTexture:dst->depthTex
+                     destinationSlice:0
+                     destinationLevel:0
+                    destinationOrigin:MTLOriginMake(0, 0, 0)
+                              options:MTLBlitOptionDepthFromDepthStencil];
+                [dblit endEncoding];
+                if (dst->msaaSamples <= 1u) {
+                    dst->pendingDepthClear = NO;
+                }
+                if (!ctx->frameOpen && createdBuf) {
+                    [ctx->currentCmdBuf commit];
+                    ctx->lastSubmittedCmdBuf = ctx->currentCmdBuf;
+                    ctx->currentCmdBuf = nil;
+                }
+                return 1;
+            }
         }
         id<MTLBlitCommandEncoder> blit = [ctx->currentCmdBuf blitCommandEncoder];
         if (blit == nil) {
@@ -4222,17 +4298,35 @@ int32_t FLETCH_MTL_FN(begin_frame)(uint64_t handle, uint8_t r, uint8_t g, uint8_
         }
         if (ctx->frameOpen && ctx->currentCmdBuf != nil) {
             end_active_encoder(ctx);
-            [ctx->currentCmdBuf commit];
-            [ctx->currentCmdBuf waitUntilCompleted];
+            id<MTLCommandBuffer> prev = ctx->currentCmdBuf;
+            ctx->currentCmdBuf = nil;
+            ctx->currentDrawable = nil;
+            [prev commit];
+            [prev waitUntilCompleted];
             if (ctx->epochObj != nil) {
                 fletch_epoch_advance(ctx->epochObj, ctx->frameSeq);
             }
-            ctx->currentCmdBuf = nil;
-            ctx->currentDrawable = nil;
+            if (prev.status != MTLCommandBufferStatusCompleted) {
+                if (ctx->semAcquired && ctx->frameSem != nil) {
+                    dispatch_semaphore_signal(ctx->frameSem);
+                    ctx->semAcquired = NO;
+                }
+                ctx->frameOpen = NO;
+                return 0;
+            }
         }
         if (ctx->frameOpen && ctx->lastSubmittedCmdBuf != nil) {
-            [ctx->lastSubmittedCmdBuf waitUntilCompleted];
+            id<MTLCommandBuffer> last = ctx->lastSubmittedCmdBuf;
             ctx->lastSubmittedCmdBuf = nil;
+            [last waitUntilCompleted];
+            if (last.status != MTLCommandBufferStatusCompleted) {
+                if (ctx->semAcquired && ctx->frameSem != nil) {
+                    dispatch_semaphore_signal(ctx->frameSem);
+                    ctx->semAcquired = NO;
+                }
+                ctx->frameOpen = NO;
+                return 0;
+            }
         }
         BOOL hadSem = ctx->semAcquired;
         if (!hadSem && ctx->frameSem != nil) {
@@ -4710,6 +4804,24 @@ int32_t FLETCH_MTL_FN(flush_2d)(uint64_t handle) {
     }
 }
 
+static BOOL fletch_mtl_validate_cmd_indices(
+    const uint32_t *indices,
+    size_t vert_count,
+    size_t index_count,
+    FletchDrawCmd cmd
+) {
+    if (cmd.index_count == 0u) return NO;
+    size_t first = (size_t)cmd.first_index;
+    size_t count = (size_t)cmd.index_count;
+    if (first > index_count || count > index_count - first) return NO;
+    if (indices != NULL) {
+        for (size_t k = first; k < first + count; k++) {
+            if ((size_t)indices[k] >= vert_count) return NO;
+        }
+    }
+    return YES;
+}
+
 int32_t FLETCH_MTL_FN(submit_batch)(
     uint64_t handle,
     const FletchVertex2D *verts,
@@ -4783,11 +4895,7 @@ int32_t FLETCH_MTL_FN(submit_batch)(
 
             for (size_t i = 0; i < cmd_count; i++) {
                 FletchDrawCmd cmd = cmds[i];
-                if (cmd.index_count == 0u) {
-                    continue;
-                }
-                if ((size_t)cmd.first_index > index_count ||
-                    (size_t)cmd.index_count > index_count - (size_t)cmd.first_index) {
+                if (!fletch_mtl_validate_cmd_indices(indices, vert_count, index_count, cmd)) {
                     continue;
                 }
                 id<MTLSamplerState> smp = nil;
@@ -5509,8 +5617,7 @@ static int32_t submit_batch_3d_impl(
             }
             for (size_t i = 0; i < cmd_count; i++) {
                 FletchDrawCmd cmd = cmds[i];
-                if (cmd.index_count == 0u || (size_t)cmd.first_index > index_count ||
-                    (size_t)cmd.index_count > index_count - (size_t)cmd.first_index) continue;
+                if (!fletch_mtl_validate_cmd_indices(useStatic ? NULL : indices, vert_count, index_count, cmd)) continue;
                 [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
                                 indexCount:cmd.index_count
                                  indexType:MTLIndexTypeUInt32
@@ -5627,8 +5734,7 @@ static int32_t submit_batch_3d_impl(
                 mtl_enc_set_fs_smp(ctx, enc, 9u, ctx->envSampler);
                 for (size_t i = 0; i < cmd_count; i++) {
                     FletchDrawCmd cmd = cmds[i];
-                    if (cmd.index_count == 0u || (size_t)cmd.first_index > index_count ||
-                        (size_t)cmd.index_count > index_count - (size_t)cmd.first_index) continue;
+                    if (!fletch_mtl_validate_cmd_indices(useStatic ? NULL : indices, vert_count, index_count, cmd)) continue;
                     id<MTLSamplerState> smp = nil;
                     id<MTLTexture> tex = lookup_texture_and_sampler(ctx, cmd.tex_slot, cmd.tex_gen, &smp);
                     if (is_active_rt_tex_slot(ctx, cmd.tex_slot, cmd.tex_gen)) { tex = ctx->whiteTex; smp = ctx->samplers[0]; }
@@ -5729,8 +5835,7 @@ static int32_t submit_batch_3d_impl(
             mtl_enc_set_fs_buf(ctx, enc, 2u, ub, ctx->ext3dRingOff);
             for (size_t i = 0; i < cmd_count; i++) {
                 FletchDrawCmd cmd = cmds[i];
-                if (cmd.index_count == 0u || (size_t)cmd.first_index > index_count ||
-                    (size_t)cmd.index_count > index_count - (size_t)cmd.first_index) continue;
+                if (!fletch_mtl_validate_cmd_indices(useStatic ? NULL : indices, vert_count, index_count, cmd)) continue;
                 id<MTLSamplerState> smp = nil;
                 id<MTLTexture> tex = lookup_texture_and_sampler(ctx, cmd.tex_slot, cmd.tex_gen, &smp);
                 if (is_active_rt_tex_slot(ctx, cmd.tex_slot, cmd.tex_gen)) {
@@ -5930,8 +6035,8 @@ int32_t FLETCH_MTL_FN(mesh_update)(
         id<MTLBuffer> curIb = s->ibufRing[chosen];
         id<MTLBuffer> newVb = nil;
         id<MTLBuffer> newIb = nil;
-        int needVb = forceAlloc || !(curVb != nil && curVb.length >= vb_bytes);
-        int needIb = forceAlloc || !(curIb != nil && curIb.length >= ib_bytes);
+        int needVb = forceAlloc || !(curVb != nil && curVb.storageMode == MTLStorageModeShared && curVb.contents != NULL && curVb.length >= vb_bytes);
+        int needIb = forceAlloc || !(curIb != nil && curIb.storageMode == MTLStorageModeShared && curIb.contents != NULL && curIb.length >= ib_bytes);
         if (needVb) {
             newVb = [ctx->device newBufferWithBytes:verts length:vb_bytes options:MTLResourceStorageModeShared];
             if (newVb == nil) return 0;
@@ -6404,8 +6509,10 @@ int32_t FLETCH_MTL_FN(offscreen_readback)(uint64_t handle, uint8_t *out_rgba, si
             end_active_encoder(ctx);
         }
         if (ctx->lastSubmittedCmdBuf != nil) {
-            [ctx->lastSubmittedCmdBuf waitUntilCompleted];
+            id<MTLCommandBuffer> last = ctx->lastSubmittedCmdBuf;
             ctx->lastSubmittedCmdBuf = nil;
+            [last waitUntilCompleted];
+            if (last.status != MTLCommandBufferStatusCompleted) return 0;
         }
         return metal_readback_tex_rgba8(ctx, ctx->offscreenTex, out_rgba, out_len);
     }
@@ -6502,8 +6609,10 @@ int32_t FLETCH_MTL_FN(window_readback)(uint64_t handle, uint8_t *out_rgba, size_
             if (cb.status != MTLCommandBufferStatusCompleted) return 0;
         }
         if (ctx->lastSubmittedCmdBuf != nil) {
-            [ctx->lastSubmittedCmdBuf waitUntilCompleted];
+            id<MTLCommandBuffer> last = ctx->lastSubmittedCmdBuf;
             ctx->lastSubmittedCmdBuf = nil;
+            [last waitUntilCompleted];
+            if (last.status != MTLCommandBufferStatusCompleted) return 0;
         }
         return metal_readback_tex_rgba8(ctx, readTex, out_rgba, out_len);
     }

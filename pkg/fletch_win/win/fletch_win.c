@@ -1137,6 +1137,7 @@ typedef struct FletchWinTexSlot {
     uint8_t mip_levels;
     uint8_t is_depth;
     uint8_t is_compressed;
+    uint8_t can_gen_mips;
 } FletchWinTexSlot;
 
 typedef struct FletchWinRtSlot {
@@ -2010,19 +2011,26 @@ static LRESULT CALLBACK fletch_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                     if ((lp & GCS_COMPSTR) != 0) {
                         LONG bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, NULL, 0u);
                         if (bytes > 0) {
-                            size_t wcount = (size_t)bytes / sizeof(wchar_t);
-                            if (wcount > 255u) wcount = 255u;
                             wchar_t wbuf[256];
-                            ImmGetCompositionStringW(himc, GCS_COMPSTR, wbuf, (DWORD)(wcount * sizeof(wchar_t)));
-                            int ulen = WideCharToMultiByte(CP_UTF8, 0u, wbuf, (int)wcount, c->ime_preedit, 511, NULL, NULL);
-                            c->ime_preedit[ulen > 0 ? ulen : 0] = '\0';
-                            LONG cur_w = ImmGetCompositionStringW(himc, GCS_CURSORPOS, NULL, 0);
-                            if (cur_w > 0 && ulen > 0) {
-                                int cw_clamped = ((size_t)cur_w < wcount) ? (int)cur_w : (int)wcount;
-                                int ucur = WideCharToMultiByte(CP_UTF8, 0u, wbuf, cw_clamped, NULL, 0, NULL, NULL);
-                                c->ime_cursor = (ucur > 0 && ucur <= ulen) ? (uint32_t)ucur : (uint32_t)ulen;
+                            memset(wbuf, 0, sizeof(wbuf));
+                            LONG got = ImmGetCompositionStringW(himc, GCS_COMPSTR, wbuf, (DWORD)sizeof(wbuf));
+                            if (got <= 0) {
+                                c->ime_preedit[0] = '\0';
+                                c->ime_cursor = 0u;
                             } else {
-                                c->ime_cursor = (cur_w == 0) ? 0u : ((ulen > 0) ? (uint32_t)ulen : 0u);
+                                size_t got_bytes = (size_t)got;
+                                if (got_bytes > sizeof(wbuf)) got_bytes = sizeof(wbuf);
+                                size_t wlen = got_bytes / sizeof(wchar_t);
+                                int ulen = WideCharToMultiByte(CP_UTF8, 0u, wbuf, (int)wlen, c->ime_preedit, 511, NULL, NULL);
+                                c->ime_preedit[ulen > 0 ? ulen : 0] = '\0';
+                                LONG cur_w = ImmGetCompositionStringW(himc, GCS_CURSORPOS, NULL, 0);
+                                if (cur_w > 0 && ulen > 0) {
+                                    int cw_clamped = ((size_t)cur_w < wlen) ? (int)cur_w : (int)wlen;
+                                    int ucur = WideCharToMultiByte(CP_UTF8, 0u, wbuf, cw_clamped, NULL, 0, NULL, NULL);
+                                    c->ime_cursor = (ucur > 0 && ucur <= ulen) ? (uint32_t)ucur : (uint32_t)ulen;
+                                } else {
+                                    c->ime_cursor = (cur_w == 0) ? 0u : ((ulen > 0) ? (uint32_t)ulen : 0u);
+                                }
                             }
                         } else {
                             c->ime_preedit[0] = '\0';
@@ -3046,6 +3054,7 @@ static void win_reclaim_tex_slot(FletchWinCtx *c, uint32_t slot) {
     c->tex[slot].rt_owned = 0u;
     c->tex[slot].is_depth = 0u;
     c->tex[slot].is_compressed = 0u;
+    c->tex[slot].can_gen_mips = 0u;
     c->tex[slot].mip_levels = 0u;
     if (c->tex_free_len == c->tex_free_cap) {
         size_t nc = c->tex_free_cap == 0u ? 16u : c->tex_free_cap * 2u;
@@ -3156,9 +3165,11 @@ static void win_release_d3d_all(FletchWinCtx *c, int keep_slot_arrays) {
             if (c->rt[i].rtv != NULL) { ID3D11RenderTargetView_Release(c->rt[i].rtv); c->rt[i].rtv = NULL; }
             if (keep_slot_arrays) {
                 c->rt[i].alive = 0u;
+                c->rt[i].msaa_depth_dirty = 0u;
                 c->rt[i].gen = (c->rt[i].gen == 0xFFFFFFFFu) ? 1u : c->rt[i].gen + 1u;
             }
         }
+        c->msaa_dirty_rt_count = 0u;
         if (keep_slot_arrays) {
             if (c->rt_len > c->rt_free_cap) {
                 uint32_t *nf = (uint32_t *)realloc(c->rt_free, c->rt_len * sizeof(uint32_t));
@@ -3177,6 +3188,7 @@ static void win_release_d3d_all(FletchWinCtx *c, int keep_slot_arrays) {
             if (c->tex[i].tex != NULL) { ID3D11Texture2D_Release(c->tex[i].tex); c->tex[i].tex = NULL; }
             if (keep_slot_arrays) {
                 c->tex[i].alive = 0u; c->tex[i].rt_owned = 0u; c->tex[i].is_depth = 0u; c->tex[i].mip_levels = 0u;
+                c->tex[i].is_compressed = 0u; c->tex[i].can_gen_mips = 0u;
                 c->tex[i].gen = (c->tex[i].gen == 0xFFFFFFFFu) ? 1u : c->tex[i].gen + 1u;
             }
         }
@@ -3342,7 +3354,19 @@ static void win_release_d3d_all(FletchWinCtx *c, int keep_slot_arrays) {
     if (c->swap != NULL) { IDXGISwapChain_Release(c->swap); c->swap = NULL; }
     if (c->ic != NULL) { ID3D11DeviceContext_Release(c->ic); c->ic = NULL; }
     if (c->dev != NULL) { ID3D11Device_Release(c->dev); c->dev = NULL; }
+    c->msaa_dirty_rt_count = 0u;
     c->rt_depth = 0;
+    c->blend_mode = 0u;
+    c->stencil_mode = 0u;
+    c->stencil_ref = 0u;
+    c->depth_test_3d = 0u;
+    c->depth_write_3d = 1u;
+    c->cull_mode_3d = 0u;
+    c->blend_mode_3d = 0u;
+    c->scissor_enabled = 0;
+    c->cam2d_active = 0;
+    c->pending_skin_count = 0u;
+    c->pending_tang_count = 0u;
     c->msaa4_supported = 0;
     c->msaa4_hdr_supported = 0;
     c->msaa4_quality = 0u;
@@ -3612,7 +3636,7 @@ static uint64_t win_tex_create_impl(uint64_t handle, uint32_t w, uint32_t h, con
         win_reclaim_tex_slot(c, slot);
         return 0u;
     }
-    s->width = w; s->height = h; s->filter = 0u; s->wrap = 0u; s->aniso = 0u; s->is_srgb = is_srgb ? 1u : 0u; s->mip_levels = 1u; s->is_compressed = 0u; s->alive = 1u;
+    s->width = w; s->height = h; s->filter = 0u; s->wrap = 0u; s->aniso = 0u; s->is_srgb = is_srgb ? 1u : 0u; s->mip_levels = 1u; s->is_compressed = 0u; s->can_gen_mips = 0u; s->alive = 1u;
     return (uint64_t)slot | ((uint64_t)s->gen << 32u);
 }
 
@@ -3702,7 +3726,7 @@ uint64_t fletch_win_tex_create_compressed(uint64_t handle, uint32_t w, uint32_t 
         return 0u;
     }
     s->width = w; s->height = h; s->filter = 0u; s->wrap = 0u; s->aniso = 0u; s->is_srgb = (fmt == 1u || fmt == 3u || fmt == 5u) ? 1u : 0u;
-    s->mip_levels = (uint8_t)mip_count; s->is_compressed = (uint8_t)is_blk; s->alive = 1u;
+    s->mip_levels = (uint8_t)mip_count; s->is_compressed = (uint8_t)is_blk; s->can_gen_mips = 0u; s->alive = 1u;
     return (uint64_t)slot | ((uint64_t)s->gen << 32u);
 }
 
@@ -3714,7 +3738,7 @@ int32_t fletch_win_tex_update(uint64_t handle, uint32_t slot, uint32_t gen, cons
     if (!s->alive || s->gen != gen || s->rt_owned || s->is_depth || s->is_compressed || s->tex == NULL || len < (size_t)s->width * (size_t)s->height * 4u) return 0;
     (void)fletch_win_flush_2d(handle);
     ID3D11DeviceContext_UpdateSubresource(c->ic, (ID3D11Resource *)s->tex, 0u, NULL, rgba, s->width * 4u, 0u);
-    if (s->mip_levels > 1u && s->srv != NULL) ID3D11DeviceContext_GenerateMips(c->ic, s->srv);
+    if (s->can_gen_mips && s->mip_levels > 1u && s->srv != NULL) ID3D11DeviceContext_GenerateMips(c->ic, s->srv);
     return 1;
 }
 
@@ -3730,7 +3754,7 @@ int32_t fletch_win_tex_update_rec(uint64_t handle, uint32_t slot, uint32_t gen, 
     box.left = x; box.top = y; box.front = 0u;
     box.right = x + w; box.bottom = y + h; box.back = 1u;
     ID3D11DeviceContext_UpdateSubresource(c->ic, (ID3D11Resource *)s->tex, 0u, &box, rgba, w * 4u, 0u);
-    if (s->mip_levels > 1u && s->srv != NULL) ID3D11DeviceContext_GenerateMips(c->ic, s->srv);
+    if (s->can_gen_mips && s->mip_levels > 1u && s->srv != NULL) ID3D11DeviceContext_GenerateMips(c->ic, s->srv);
     return 1;
 }
 
@@ -3775,10 +3799,13 @@ int32_t fletch_win_tex_gen_mipmaps(uint64_t handle, uint32_t slot, uint32_t gen)
     }
     ID3D11DeviceContext_GenerateMips(c->ic, new_srv);
     win_unbind_ps_srvs(c);
+    win_unbind_vs_srvs(c);
+    win_reset_state_shadow(c);
     if (s->srv != NULL) ID3D11ShaderResourceView_Release(s->srv);
     ID3D11Texture2D_Release(s->tex);
     s->tex = new_tex;
     s->srv = new_srv;
+    s->can_gen_mips = 1u;
     {
         uint32_t max_dim = s->width > s->height ? s->width : s->height;
         uint8_t mips = 1u;
@@ -3819,6 +3846,7 @@ static int32_t win_tex_destroy_internal(uint64_t handle, uint32_t slot, uint32_t
     if (c->d3d_ready && c->ic != NULL) {
         (void)fletch_win_flush_2d(handle);
         win_unbind_ps_srvs(c);
+        win_unbind_vs_srvs(c);
         win_reset_state_shadow(c);
     }
     if (c->env_map_slot == slot && c->env_map_gen == gen) {
@@ -3970,6 +3998,7 @@ uint64_t fletch_win_rt_create_ex(uint64_t handle, uint32_t w, uint32_t h, uint32
     rt->tex_slot = tslot; rt->tex_gen = ts->gen;
     rt->depth_tex_slot = dslot; rt->depth_tex_gen = ds->gen;
     rt->hdr = use_hdr ? 1u : 0u;
+    rt->msaa_depth_dirty = 0u;
     rt->width = w; rt->height = h;
     rt->msaa_samples = 1u;
     rt->depth_tex = ds->tex;
@@ -4068,6 +4097,7 @@ int32_t fletch_win_rt_destroy(uint64_t handle, uint32_t rt_slot, uint32_t rt_gen
         (void)fletch_win_flush_2d(handle);
         ID3D11DeviceContext_OMSetRenderTargets(c->ic, 0u, NULL, NULL);
         win_unbind_ps_srvs(c);
+        win_unbind_vs_srvs(c);
         win_reset_state_shadow(c);
     }
     if (rt->msaa_depth_dirty) {
@@ -5806,6 +5836,7 @@ void fletch_win_shadow_clear(uint64_t handle) {
     c->ext_dirty = 1;
     if (c->d3d_ready && c->shadow_dsv != NULL) {
         win_unbind_ps_srvs(c);
+        win_unbind_vs_srvs(c);
         win_reset_state_shadow(c);
         ID3D11DeviceContext_ClearDepthStencilView(c->ic, c->shadow_dsv, D3D11_CLEAR_DEPTH, 1.0f, 0u);
     }
@@ -6378,6 +6409,7 @@ int32_t fletch_win_mesh_update(
     ms->tang_count = 0u;
     ms->vert_count = (uint32_t)vert_count;
     ms->index_count = (uint32_t)index_count;
+    win_reset_state_shadow(c);
     return 1;
 }
 
@@ -6448,7 +6480,7 @@ int32_t fletch_win_mesh_set_tangents(uint64_t handle, uint32_t slot, uint32_t ge
     FletchWinMeshSlot *ms = &c->meshes[slot];
     if (!ms->alive || ms->gen != gen) return 0;
     if (tangs == NULL || vec4_count == 0u) {
-        if (ms->tb != NULL) { ID3D11Buffer_Release(ms->tb); ms->tb = NULL; }
+        if (ms->tb != NULL) { ID3D11Buffer_Release(ms->tb); ms->tb = NULL; win_reset_state_shadow(c); }
         ms->tb_cap = 0u;
         ms->tang_count = 0u;
         return 1;
@@ -6472,6 +6504,7 @@ int32_t fletch_win_mesh_set_tangents(uint64_t handle, uint32_t slot, uint32_t ge
     ms->tb = ntb;
     ms->tb_cap = tbytes;
     ms->tang_count = (uint32_t)vcount;
+    win_reset_state_shadow(c);
     return 1;
 }
 
@@ -6518,7 +6551,7 @@ int32_t fletch_win_mesh_set_skin(
     FletchWinMeshSlot *ms = &c->meshes[slot];
     if (!ms->alive || ms->gen != gen) return 0;
     if (joints == NULL || joint_count == 0u || weights == NULL || weight_count == 0u) {
-        if (ms->sb != NULL) { ID3D11Buffer_Release(ms->sb); ms->sb = NULL; }
+        if (ms->sb != NULL) { ID3D11Buffer_Release(ms->sb); ms->sb = NULL; win_reset_state_shadow(c); }
         ms->sb_cap = 0u;
         ms->skin_count = 0u;
         return 1;
@@ -6565,6 +6598,7 @@ int32_t fletch_win_mesh_set_skin(
     ms->sb = nsb;
     ms->sb_cap = sbytes;
     ms->skin_count = (uint32_t)vcount;
+    win_reset_state_shadow(c);
     return 1;
 }
 

@@ -253,13 +253,16 @@ static int fletch_android_aaudio_open(FletchAndroidAudio *ac, int is_reopen) {
         }
         atomic_store_explicit(&ac->active_stream, (uintptr_t)stream, memory_order_release);
         atomic_store_explicit(&ac->audio_live, 1, memory_order_release);
+        if (!is_reopen) {
+            atomic_store_explicit(&ac->had_live, 1, memory_order_release);
+        }
         if (AAudioStream_requestStart(stream) == AAUDIO_OK) {
-            if (!is_reopen) {
-                atomic_store_explicit(&ac->had_live, 1, memory_order_release);
-            }
             ac->aaudio = stream;
             ok = 1;
         } else {
+            if (!is_reopen) {
+                atomic_store_explicit(&ac->had_live, 0, memory_order_release);
+            }
             atomic_store_explicit(&ac->active_stream, (uintptr_t)0u, memory_order_release);
             atomic_store_explicit(&ac->audio_live, 0, memory_order_release);
             (void)AAudioStream_close(stream);
@@ -741,11 +744,8 @@ int32_t fletch_android_bind_window(uint64_t handle, ANativeWindow *nw) {
     FletchAndroidWindow *win = (FletchAndroidWindow *)(uintptr_t)handle;
     int32_t w = ANativeWindow_getWidth(nw);
     int32_t h = ANativeWindow_getHeight(nw);
-    if (w > 0 && h > 0) {
-        win->width = (uint32_t)w;
-        win->height = (uint32_t)h;
-        android_push_event(win, FLETCH_EV_RESIZE, 0u, (float)w, (float)h);
-    }
+    uint32_t prev_w = win->width;
+    uint32_t prev_h = win->height;
 #if FLETCH_HAVE_VULKAN
 #if FLETCH_HAVE_VK_RENDER
     int bind_ok = 1;
@@ -763,6 +763,7 @@ int32_t fletch_android_bind_window(uint64_t handle, ANativeWindow *nw) {
         }
 #if FLETCH_HAVE_VK_RENDER
         if (win->vk_lost) {
+            win->backend = FLETCH_BACKEND_HEADLESS;
             return 0;
         }
 #endif
@@ -772,10 +773,15 @@ int32_t fletch_android_bind_window(uint64_t handle, ANativeWindow *nw) {
         sci.window = nw;
         if (vkCreateAndroidSurfaceKHR(win->vk_instance, &sci, NULL, &win->vk_surface) != VK_SUCCESS) {
             win->vk_surface = VK_NULL_HANDLE;
+            win->backend = FLETCH_BACKEND_HEADLESS;
 #if FLETCH_HAVE_VK_RENDER
             win->vk_sc_dirty = 1;
 #endif
             return 0;
+        }
+        if (w > 0 && h > 0) {
+            win->width = (uint32_t)w;
+            win->height = (uint32_t)h;
         }
 #if FLETCH_HAVE_VK_RENDER
         if (win->vk_ready && !win->vk_lost && w > 0 && h > 0) {
@@ -812,15 +818,34 @@ int32_t fletch_android_bind_window(uint64_t handle, ANativeWindow *nw) {
         }
         if (bind_ok && !win->vk_lost && win->vk_surface != VK_NULL_HANDLE) {
             win->backend = FLETCH_BACKEND_ANDROID;
+            if (w > 0 && h > 0) {
+                android_push_event(win, FLETCH_EV_RESIZE, 0u, (float)w, (float)h);
+            }
+        } else {
+            win->backend = FLETCH_BACKEND_HEADLESS;
+            win->width = prev_w;
+            win->height = prev_h;
+        }
+#else
+        if (w > 0 && h > 0) {
+            android_push_event(win, FLETCH_EV_RESIZE, 0u, (float)w, (float)h);
         }
 #endif
+    } else if (w > 0 && h > 0) {
+        win->width = (uint32_t)w;
+        win->height = (uint32_t)h;
+        android_push_event(win, FLETCH_EV_RESIZE, 0u, (float)w, (float)h);
     }
 #if FLETCH_HAVE_VK_RENDER
     return (bind_ok && !win->vk_lost && win->vk_surface != VK_NULL_HANDLE) ? 1 : 0;
 #else
+    (void)prev_w;
+    (void)prev_h;
     return win->vk_surface != VK_NULL_HANDLE ? 1 : 0;
 #endif
 #else
+    (void)prev_w;
+    (void)prev_h;
     return 0;
 #endif
 }

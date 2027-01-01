@@ -183,7 +183,7 @@ FLETCH_LINUX_DEP_LIB("asound");
 #define FLETCH_VK_FN(name) fletch_linux_##name
 #define FLETCH_VK_WL_SCALE(win) wl_scale_int(win)
 #define FLETCH_VK_IS_ANDROID 0
-#define FLETCH_VK_WANT_SC(win, phys) (((win)->vk_surface != VK_NULL_HANDLE && vk_has_dev_ext((phys), VK_KHR_SWAPCHAIN_EXTENSION_NAME)) ? 1 : 0)
+#define FLETCH_VK_WANT_SC(win, phys) (((win)->vk_surface != VK_NULL_HANDLE && (win)->vk_queue_can_present && vk_has_dev_ext((phys), VK_KHR_SWAPCHAIN_EXTENSION_NAME)) ? 1 : 0)
 
 #define FLETCH_VK_DECL_TYPES
 #include "fletch_vk_core.inc"
@@ -197,6 +197,7 @@ typedef struct FletchLinuxWindow {
     uint8_t clear_rgba[4];
     uint32_t backend; // 0=headless, 1=wayland, 2=x11
     uint32_t vk_device_count;
+    uint8_t vk_queue_can_present;
     uint32_t blend_mode;
     uint32_t rs3d_depth_test;
     uint32_t rs3d_depth_no_write;
@@ -264,6 +265,7 @@ typedef struct FletchLinuxWindow {
     struct wl_data_device *wl_dnd_dev;
     struct wl_data_offer *wl_dnd_offer;
     int32_t wl_dnd_has_uri;
+    uint32_t wl_dnd_action;
     struct FletchWlOfferState *wl_offers;
     struct zwp_text_input_manager_v3 *wl_ti_mgr;
     struct zwp_text_input_v3 *wl_ti;
@@ -1175,6 +1177,7 @@ typedef struct FletchWlOfferState {
     FletchLinuxWindow *win;
     struct wl_data_offer *offer;
     int32_t has_uri;
+    uint32_t negotiated_action;
     struct FletchWlOfferState *next;
 } FletchWlOfferState;
 
@@ -1210,7 +1213,15 @@ static void wl_offer_offer(void *data, struct wl_data_offer *offer, const char *
     }
 }
 static void wl_offer_source_actions(void *d, struct wl_data_offer *o, uint32_t a) { (void)d; (void)o; (void)a; }
-static void wl_offer_action(void *d, struct wl_data_offer *o, uint32_t a) { (void)d; (void)o; (void)a; }
+static void wl_offer_action(void *d, struct wl_data_offer *o, uint32_t a) {
+    FletchWlOfferState *st = (FletchWlOfferState *)d;
+    if (st != NULL) {
+        st->negotiated_action = a;
+        if (st->win != NULL && st->win->wl_dnd_offer == o) {
+            st->win->wl_dnd_action = a;
+        }
+    }
+}
 static const struct wl_data_offer_listener k_wl_offer_listener = {
     .offer = wl_offer_offer,
     .source_actions = wl_offer_source_actions,
@@ -1243,6 +1254,7 @@ static void wl_dnd_enter(void *data, struct wl_data_device *dev, uint32_t serial
     win->wl_dnd_offer = offer;
     FletchWlOfferState *st = (offer != NULL) ? wl_find_offer_state(win, offer, NULL) : NULL;
     win->wl_dnd_has_uri = (st != NULL) ? st->has_uri : 0;
+    win->wl_dnd_action = (st != NULL) ? st->negotiated_action : 0u;
     if (offer != NULL && win->wl_dnd_has_uri) {
         wl_data_offer_accept(offer, serial, "text/uri-list");
         if (wl_data_offer_get_version(offer) >= 3u) {
@@ -1260,6 +1272,7 @@ static void wl_dnd_leave(void *data, struct wl_data_device *dev) {
         win->wl_dnd_offer = NULL;
     }
     win->wl_dnd_has_uri = 0;
+    win->wl_dnd_action = 0u;
 }
 static void wl_dnd_motion(void *data, struct wl_data_device *dev, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
     (void)data; (void)dev; (void)t; (void)x; (void)y;
@@ -1268,6 +1281,7 @@ static void wl_dnd_drop(void *data, struct wl_data_device *dev) {
     (void)dev;
     FletchLinuxWindow *win = (FletchLinuxWindow *)data;
     if (win->wl_dnd_offer != NULL && win->wl_dnd_has_uri) {
+        size_t received_total = 0u;
         int pfd[2];
         if (pipe(pfd) == 0) {
             (void)fcntl(pfd[0], F_SETFL, O_NONBLOCK);
@@ -1319,11 +1333,13 @@ static void wl_dnd_drop(void *data, struct wl_data_device *dev) {
             }
             (void)close(pfd[0]);
             if (buf != NULL) {
+                received_total = total;
                 if (total > 0u) linux_queue_uri_list_drops(win, buf, total);
                 free(buf);
             }
         }
-        if (wl_data_offer_get_version(win->wl_dnd_offer) >= 3u) {
+        if (wl_data_offer_get_version(win->wl_dnd_offer) >= 3u &&
+            win->wl_dnd_action != 0u && received_total > 0u) {
             wl_data_offer_finish(win->wl_dnd_offer);
         }
     }
@@ -1332,6 +1348,7 @@ static void wl_dnd_drop(void *data, struct wl_data_device *dev) {
         win->wl_dnd_offer = NULL;
     }
     win->wl_dnd_has_uri = 0;
+    win->wl_dnd_action = 0u;
 }
 static void wl_dnd_selection(void *data, struct wl_data_device *dev, struct wl_data_offer *offer) {
     (void)dev;
@@ -2022,6 +2039,7 @@ static void try_init_vulkan(FletchLinuxWindow *win) {
     uint32_t dev_count = 0u;
     VkPhysicalDevice best_phys = VK_NULL_HANDLE;
     uint32_t best_qfam = 0u;
+    int best_present = 0;
     int best_score = -1;
     if (vkEnumeratePhysicalDevices(inst, &dev_count, NULL) == VK_SUCCESS && dev_count > 0u) {
         VkPhysicalDevice *devs = calloc(dev_count, sizeof(VkPhysicalDevice));
@@ -2064,6 +2082,7 @@ static void try_init_vulkan(FletchLinuxWindow *win) {
                                 best_score = score;
                                 best_phys = devs[i];
                                 best_qfam = (uint32_t)found_q;
+                                best_present = found_present;
                             }
                         }
                         free(qprops);
@@ -2075,12 +2094,14 @@ static void try_init_vulkan(FletchLinuxWindow *win) {
         }
     }
 #if FLETCH_HAVE_VK_RENDER
+    win->vk_queue_can_present = (uint8_t)best_present;
     if (best_phys != VK_NULL_HANDLE) {
         (void)vk_init_renderer(win, best_phys, best_qfam);
     }
 #else
     (void)best_phys;
     (void)best_qfam;
+    (void)best_present;
     (void)best_score;
 #endif
 }
@@ -2232,6 +2253,14 @@ uint64_t fletch_linux_now_ns(void) {
     }
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
+
+#if FLETCH_HAVE_X11
+static int fletch_x11_ignore_error(Display *dpy, XErrorEvent *ev) {
+    (void)dpy;
+    (void)ev;
+    return 0;
+}
+#endif
 
 uint32_t fletch_linux_poll_events(uint64_t handle, FletchLinuxEvent *out_events, size_t cap) {
     if (handle == 0u) {
@@ -2435,6 +2464,7 @@ uint32_t fletch_linux_poll_events(uint64_t handle, FletchLinuxEvent *out_events,
                             int af = 0;
                             unsigned long ic = 0ul, ba = 0ul;
                             unsigned char *td = NULL;
+                            int (*old_eh)(Display *, XErrorEvent *) = XSetErrorHandler(fletch_x11_ignore_error);
                             if (XGetWindowProperty(win->x11_display, src, win->x11_xdnd_type_list, 0L, 1024L, False, AnyPropertyType, &at, &af, &ic, &ba, &td) == Success && td != NULL) {
                                 if (af == 32) {
                                     Atom *atoms = (Atom *)td;
@@ -2444,6 +2474,8 @@ uint32_t fletch_linux_poll_events(uint64_t handle, FletchLinuxEvent *out_events,
                                 }
                                 XFree(td);
                             }
+                            XSync(win->x11_display, False);
+                            (void)XSetErrorHandler(old_eh);
                         } else {
                             for (int ai = 2; ai < 5; ai++) {
                                 if ((Atom)xev.xclient.data.l[ai] == win->x11_uri_list) { win->x11_xdnd_accept = 1; break; }
@@ -2467,8 +2499,10 @@ uint32_t fletch_linux_poll_events(uint64_t handle, FletchLinuxEvent *out_events,
                         reply.xclient.data.l[2] = 0L;
                         reply.xclient.data.l[3] = 0L;
                         reply.xclient.data.l[4] = win->x11_xdnd_accept ? (long)win->x11_xdnd_action_copy : 0L;
+                        int (*old_eh)(Display *, XErrorEvent *) = XSetErrorHandler(fletch_x11_ignore_error);
                         XSendEvent(win->x11_display, src, False, NoEventMask, &reply);
-                        XFlush(win->x11_display);
+                        XSync(win->x11_display, False);
+                        (void)XSetErrorHandler(old_eh);
                     } else if (xev.xclient.message_type == win->x11_xdnd_drop) {
                         Window src = (Window)xev.xclient.data.l[0];
                         win->x11_xdnd_source = src;
@@ -2483,8 +2517,10 @@ uint32_t fletch_linux_poll_events(uint64_t handle, FletchLinuxEvent *out_events,
                             fin.xclient.data.l[0] = (long)win->x11_window;
                             fin.xclient.data.l[1] = 0L;
                             fin.xclient.data.l[2] = 0L;
+                            int (*old_eh)(Display *, XErrorEvent *) = XSetErrorHandler(fletch_x11_ignore_error);
                             XSendEvent(win->x11_display, src, False, NoEventMask, &fin);
-                            XFlush(win->x11_display);
+                            XSync(win->x11_display, False);
+                            (void)XSetErrorHandler(old_eh);
                             win->x11_xdnd_source = None;
                         } else {
                             Time ts = (Time)xev.xclient.data.l[2];
@@ -2523,8 +2559,10 @@ uint32_t fletch_linux_poll_events(uint64_t handle, FletchLinuxEvent *out_events,
                             fin.xclient.data.l[0] = (long)win->x11_window;
                             fin.xclient.data.l[1] = ok_drop ? 1L : 0L;
                             fin.xclient.data.l[2] = ok_drop ? (long)win->x11_xdnd_action_copy : 0L;
+                            int (*old_eh)(Display *, XErrorEvent *) = XSetErrorHandler(fletch_x11_ignore_error);
                             XSendEvent(win->x11_display, win->x11_xdnd_source, False, NoEventMask, &fin);
-                            XFlush(win->x11_display);
+                            XSync(win->x11_display, False);
+                            (void)XSetErrorHandler(old_eh);
                             win->x11_xdnd_source = None;
                         }
                         win->x11_xdnd_accept = 0;
@@ -3432,6 +3470,7 @@ int32_t fletch_linux_clipboard_get(uint8_t *out_utf8, size_t cap) {
 }
 
 int32_t fletch_linux_clipboard_set(const uint8_t *utf8, size_t len) {
+    if (utf8 == NULL) len = 0u;
     const uint8_t *src = (utf8 != NULL) ? utf8 : (const uint8_t *)"";
     int ok = 1;
     if (fletch_linux_has_display()) {
@@ -3987,20 +4026,35 @@ static int fletch_linux_spawn_cli_dialog(
     }
 
     char kf[2048];
+    char kfilt_safe[2050];
+    char kstart_safe[1028];
+    char ktitle_arg[256];
     int32_t kfl = 0;
     char *kargv[12];
     int use_kdialog = (has_kdialog && (is_kde || !has_zenity));
     if (use_kdialog) {
         kfl = fletch_linux_format_dialog_filter(1, filter_spec, (uint8_t *)kf, sizeof(kf) - 1u);
         kf[kfl > 0 ? kfl : 0] = '\0';
+        const char *kstart = (start_path[0] != '\0') ? start_path : ".";
+        if (kstart[0] == '-') {
+            (void)snprintf(kstart_safe, sizeof(kstart_safe), "./%s", kstart);
+            kstart = kstart_safe;
+        }
         int ka = 0;
         kargv[ka++] = (char *)"kdialog";
-        kargv[ka++] = (char *)(is_save ? "--getsavefilename" : "--getopenfilename");
-        kargv[ka++] = (char *)(start_path[0] != '\0' ? start_path : ".");
-        if (kfl > 0) kargv[ka++] = kf;
         if (title != NULL && title[0] != '\0') {
-            kargv[ka++] = (char *)"--title";
-            kargv[ka++] = (char *)title;
+            (void)snprintf(ktitle_arg, sizeof(ktitle_arg), "--title=%s", title);
+            kargv[ka++] = ktitle_arg;
+        }
+        kargv[ka++] = (char *)(is_save ? "--getsavefilename" : "--getopenfilename");
+        kargv[ka++] = (char *)kstart;
+        if (kfl > 0) {
+            if (kf[0] == '-') {
+                (void)snprintf(kfilt_safe, sizeof(kfilt_safe), " %s", kf);
+                kargv[ka++] = kfilt_safe;
+            } else {
+                kargv[ka++] = kf;
+            }
         }
         kargv[ka] = NULL;
     }

@@ -2354,3 +2354,77 @@ test "Vulkan nested RT depth sampling keeps suspended RT depth_layout in sync" {
         assert fletch_2d.unload_render_texture(rt_a)
     }
 }
+
+@target(os: "linux")
+test "Vulkan dynamic mesh multi-frame update and extreme scissor bounds" {
+    provide { LinuxSys, fletch_linux.Offscreen(64u32, 64u32) } {
+        let cam = fletch_3d.Camera3D {
+            position: math.Vec3.new(0.0f32, 0.0f32, 4.0f32),
+            target: math.Vec3.ZERO,
+            up: math.Vec3.Y,
+            fovy: 50.0f32,
+            projection: .Perspective,
+            z_near: 0.1f32,
+            z_far: 100.0f32,
+        }
+        let g = fletch_3d.load_mesh_gpu(fletch_3d.gen_mesh_cube(1.0f32, 1.0f32, 1.0f32, fletch_core.RED))
+        assert !g.is_none()
+        // Frame 1: update dynamic mesh and draw.
+        assert fletch_3d.update_mesh_gpu(g, fletch_3d.gen_mesh_cube(1.0f32, 1.0f32, 1.0f32, fletch_core.GREEN))
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.draw_mesh_gpu(g, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE)
+        fletch_3d.end_mode_3d()
+        fletch_linux.OffscreenControl.present()
+        // Frames 2-3: draw same dynamic mesh without updating it (in-flight ring slot reuse guard).
+        for _fi in 0..2 {
+            fletch_2d.clear_background(fletch_core.BLACK)
+            fletch_3d.begin_mode_3d(cam)
+            fletch_3d.draw_mesh_gpu(g, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE)
+            fletch_3d.end_mode_3d()
+            fletch_linux.OffscreenControl.present()
+        }
+        // Frame 4: update dynamic mesh again (same byte size) and exercise extreme scissor bounds.
+        assert fletch_3d.update_mesh_gpu(g, fletch_3d.gen_mesh_cube(1.0f32, 1.0f32, 1.0f32, fletch_core.BLUE))
+        fletch_2d.clear_background(fletch_core.BLACK)
+        fletch_2d.begin_scissor_mode(100, 0, 2147483647, 100)
+        fletch_2d.draw_rectangle(0, 0, 64, 64, fletch_core.WHITE)
+        fletch_2d.end_scissor_mode()
+        fletch_2d.begin_scissor_mode(-2147483647, -2147483647, 2147483647, 2147483647)
+        fletch_2d.draw_rectangle(0, 0, 64, 64, fletch_core.RED)
+        fletch_2d.end_scissor_mode()
+        fletch_3d.begin_mode_3d(cam)
+        fletch_3d.draw_mesh_gpu(g, math.Mat4.IDENTITY, fletch_core.TextureId.NONE, fletch_core.WHITE)
+        fletch_3d.end_mode_3d()
+        let _img = fletch_linux.OffscreenControl.snapshot_image()
+        assert !fletch_linux.OffscreenControl.last_frame_failed()
+        assert fletch_3d.unload_mesh_gpu(g)
+    }
+}
+
+@target(os: "linux")
+test "Vulkan batch draws reject out-of-bounds vertex indices" {
+    provide { LinuxSys } {
+        let h = LinuxSys.offscreen_create(32u32, 32u32)
+        assert h != 0u64
+        assert LinuxSys.begin_frame(h, 0u8, 0u8, 0u8, 255u8) != 0
+        let v2 = fletch_vk.VkVertex2D { px: 0.0f32, py: 0.0f32, u: 0.0f32, v: 0.0f32, rgba: 0xFFFFFFFFu32 }
+        let v3 = fletch_3d.gen_mesh_cube(1.0f32, 1.0f32, 1.0f32, fletch_core.WHITE).vertices[0u64]
+        let bad_idx: [u32; 3] = [0u32, 1u32, 99u32]
+        let cmds: [fletch_vk.VkDrawCmd; 1] = [fletch_vk.VkDrawCmd { first_index: 0u32, index_count: 3u32, tex_slot: 0u32, tex_gen: 0u32 }]
+        let z4: [f32; 4] = [0.0f32; 4]
+        let u3d = fletch_vk.VkUniforms3D {
+            mvp_x: z4, mvp_y: z4, mvp_z: z4, mvp_w: z4,
+            camera_pos: z4, ambient: z4, mat_albedo: z4, mat_pbr: z4, mat_emissive: z4,
+            l0_pos_kind: z4, l0_dir_range: z4, l0_color_int: z4, l0_cone: z4,
+            l1_pos_kind: z4, l1_dir_range: z4, l1_color_int: z4, l1_cone: z4,
+            l2_pos_kind: z4, l2_dir_range: z4, l2_color_int: z4, l2_cone: z4,
+            l3_pos_kind: z4, l3_dir_range: z4, l3_color_int: z4, l3_cone: z4,
+        }
+        let insts: [fletch_3d.Instance3D; 1] = [fletch_3d.Instance3D.from_transform(math.Mat4.IDENTITY, fletch_core.WHITE)]
+        assert LinuxSys.submit_batch(h, [v2, v2, v2], bad_idx, cmds) == 0
+        assert LinuxSys.submit_batch_3d(h, [v3, v3, v3], bad_idx, cmds, u3d) == 0
+        assert LinuxSys.submit_batch_3d_inst(h, [v3, v3, v3], bad_idx, cmds, insts, u3d) == 0
+        LinuxSys.window_destroy(h)
+    }
+}
