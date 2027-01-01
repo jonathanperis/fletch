@@ -31,6 +31,9 @@ priv const MAX_OBJ_TOTAL_INDICES: u64 = 4194304u64
 priv const MAX_GLB_TOTAL_MORPH_DELTAS: u64 = 1048576u64
 priv const MAX_GLB_IMAGES: u64 = 64u64
 priv const MAX_GLB_ANIM_SAMPLES: u64 = 262144u64
+priv const MAX_GLB_NODES: u64 = 16384u64
+priv const MAX_GLB_SKIN_JOINTS: u64 = 256u64
+priv const MAX_GLB_TOTAL_SKIN_NODES: u64 = 32768u64
 
 /// Multi-part 3D model owning GPU/software texture handles and combined world bounds.
 pub struct Model3D {
@@ -2066,6 +2069,7 @@ pub fn parse_glb_animated_bytes(bytes: [u8]) -> ParsedAnimatedGlb fails { ModelE
     let nodes_out: Vec<JointNode> = []
     if root.get_view("nodes") is .Some(nodes_v) && nodes_v.is_array() {
         let nc = nodes_v.len()
+        if nc > MAX_GLB_NODES { fail ModelError.OutOfBounds }
         for i in 0..nc {
             if nodes_v.at_view(i) is .Some(nv) && nv.is_object() {
                 let trs = parse_node_trs_fields(nv)
@@ -2104,12 +2108,14 @@ pub fn parse_glb_animated_bytes(bytes: [u8]) -> ParsedAnimatedGlb fails { ModelE
     }
 
     let skins: Vec<Skeleton> = []
+    let total_skin_nodes: u64 = 0u64
     if root.get_view("skins") is .Some(skins_v) && skins_v.is_array() && skins_v.len() > 0u64 {
         let skin_lim = std.num.min(skins_v.len(), 64u64)
         for ski in 0..skin_lim {
             if skins_v.at_view(ski) is .Some(skin_obj) && skin_obj.is_object() {
                 let joint_nodes: Vec<u32> = []
                 if skin_obj.get_view("joints") is .Some(jv) && jv.is_array() {
+                    if jv.len() > MAX_GLB_SKIN_JOINTS { fail ModelError.OutOfBounds }
                     for ji in 0..jv.len() {
                         let .Some(entry) = jv.at_view(ji) else { fail ModelError.InvalidGlb }
                         let .Some(ni) = entry.as_u64() else { fail ModelError.InvalidGlb }
@@ -2141,6 +2147,10 @@ pub fn parse_glb_animated_bytes(bytes: [u8]) -> ParsedAnimatedGlb fails { ModelE
                     }
                 }
                 while ibms.len() < joint_nodes.len() { ibms.push(math.Mat4.IDENTITY) }
+                if total_skin_nodes > MAX_GLB_TOTAL_SKIN_NODES || nodes_out.len() > MAX_GLB_TOTAL_SKIN_NODES - total_skin_nodes {
+                    fail ModelError.OutOfBounds
+                }
+                total_skin_nodes += nodes_out.len()
                 let snodes = nodes_out.clone()
                 skins.push(Skeleton { nodes: snodes, joint_nodes, inverse_bind_matrices: ibms })
             } else {
@@ -2343,6 +2353,8 @@ pub fn parse_glb_animated_bytes(bytes: [u8]) -> ParsedAnimatedGlb fails { ModelE
         let total_verts: u64 = 0u64
         let total_indices: u64 = 0u64
         let morph_deltas_used: u64 = 0u64
+        let seen_gen: Vec<u32> = Vec.filled(ncount, 0u32)
+        let cur_gen: u32 = 0u32
         for ni in 0..ncount {
             if parts.len() >= MAX_GLB_PARTS { break }
             if !reachable[ni] { continue }
@@ -2359,16 +2371,20 @@ pub fn parse_glb_animated_bytes(bytes: [u8]) -> ParsedAnimatedGlb fails { ModelE
                                 .None => .None,
                             }
                             let chain: Vec<u64> = []
-                            let seen_chain: Vec<bool> = Vec.filled(ncount, false)
+                            cur_gen = cur_gen.wrapping_add(1u32)
+                            if cur_gen == 0u32 {
+                                for sg_i in 0..ncount { seen_gen[sg_i] = 0u32 }
+                                cur_gen = 1u32
+                            }
                             let cur_n: i32 = ni.to_i32()
                             let step: u64 = 0u64
                             let depth: u32 = 0u32
                             while cur_n >= 0 && cur_n.to_u64() < ncount && step < ncount {
                                 let cu = cur_n.to_u64()
-                                if seen_chain[cu] { break }
+                                if seen_gen[cu] == cur_gen { break }
                                 if depth > 32u32 { fail ModelError.OutOfBounds }
                                 depth += 1u32
-                                seen_chain[cu] = true
+                                seen_gen[cu] = cur_gen
                                 chain.push(cu)
                                 cur_n = parent_of[cu]
                                 step += 1u64

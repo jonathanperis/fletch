@@ -3348,6 +3348,32 @@ static int32_t fletch_linux_has_display(void) {
     return (wl != NULL && wl[0] != '\0') || (x11 != NULL && x11[0] != '\0');
 }
 
+static int64_t fletch_linux_mono_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+}
+
+static int32_t fletch_linux_wait_child(pid_t pid, int64_t deadline_ms, int *out_status) {
+    *out_status = 0;
+    for (;;) {
+        pid_t r = waitpid(pid, out_status, WNOHANG);
+        if (r == pid) return 1;
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return 0;
+        }
+        int64_t now = fletch_linux_mono_ms();
+        if (deadline_ms > 0 && now >= deadline_ms) {
+            (void)kill(pid, SIGKILL);
+            while (waitpid(pid, out_status, 0) < 0 && errno == EINTR) {}
+            return 0;
+        }
+        struct timespec slp = { 0, 10000000 }; /* 10ms */
+        (void)nanosleep(&slp, NULL);
+    }
+}
+
 static int32_t fletch_linux_run_capture(char *const argv[], uint8_t *out, size_t cap, int32_t *out_len) {
     *out_len = 0;
     int pfd[2];
@@ -3371,12 +3397,25 @@ static int32_t fletch_linux_run_capture(char *const argv[], uint8_t *out, size_t
         _exit(127);
     }
     (void)close(pfd[1]);
+    int fl = fcntl(pfd[0], F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
+    int64_t deadline_ms = fletch_linux_mono_ms() + 2000;
     size_t got = 0u;
+    int timed_out = 0;
     while (got < cap) {
+        int64_t rem = deadline_ms - fletch_linux_mono_ms();
+        if (rem <= 0) { timed_out = 1; break; }
+        struct pollfd p = { .fd = pfd[0], .events = POLLIN, .revents = 0 };
+        int pr = poll(&p, 1, (int)rem);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) { timed_out = 1; break; }
         ssize_t n = read(pfd[0], out + got, cap - got);
         if (n > 0) {
             got += (size_t)n;
-        } else if (n < 0 && errno == EINTR) {
+        } else if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
             continue;
         } else {
             break;
@@ -3384,8 +3423,16 @@ static int32_t fletch_linux_run_capture(char *const argv[], uint8_t *out, size_t
     }
     (void)close(pfd[0]);
     int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (timed_out) {
+        (void)kill(pid, SIGKILL);
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        return 0;
+    }
+    if (!fletch_linux_wait_child(pid, deadline_ms, &status)) return 0;
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return 0;
+    if (got == cap && cap > 0u) {
+        got = linux_utf8_trunc_len((const char *)out, got, cap);
+    }
     *out_len = (got > (size_t)INT32_MAX) ? INT32_MAX : (int32_t)got;
     return 1;
 }
@@ -3415,6 +3462,8 @@ static int32_t fletch_linux_run_stdin(char *const argv[], const uint8_t *data, s
         _exit(127);
     }
     (void)close(pfd[0]);
+    int fl = fcntl(pfd[1], F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(pfd[1], F_SETFL, fl | O_NONBLOCK);
     sigset_t sp_set, sp_old, sp_pend;
     sigemptyset(&sp_set);
     sigaddset(&sp_set, SIGPIPE);
@@ -3424,12 +3473,23 @@ static int32_t fletch_linux_run_stdin(char *const argv[], const uint8_t *data, s
         sigemptyset(&sp_pend);
         if (sigpending(&sp_pend) == 0 && sigismember(&sp_pend, SIGPIPE)) sp_was_pending = 1;
     }
+    int64_t deadline_ms = fletch_linux_mono_ms() + 2000;
     size_t sent = 0u;
+    int timed_out = 0;
     while (sent < len) {
+        int64_t rem = deadline_ms - fletch_linux_mono_ms();
+        if (rem <= 0) { timed_out = 1; break; }
+        struct pollfd p = { .fd = pfd[1], .events = POLLOUT, .revents = 0 };
+        int pr = poll(&p, 1, (int)rem);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) { timed_out = 1; break; }
         ssize_t n = write(pfd[1], data + sent, len - sent);
         if (n > 0) {
             sent += (size_t)n;
-        } else if (n < 0 && errno == EINTR) {
+        } else if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
             continue;
         } else {
             break;
@@ -3444,7 +3504,12 @@ static int32_t fletch_linux_run_stdin(char *const argv[], const uint8_t *data, s
         (void)pthread_sigmask(SIG_SETMASK, &sp_old, NULL);
     }
     int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (timed_out) {
+        (void)kill(pid, SIGKILL);
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        return 0;
+    }
+    if (!fletch_linux_wait_child(pid, deadline_ms, &status)) return 0;
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
@@ -3951,6 +4016,10 @@ static int32_t fletch_linux_try_portal_dialog(
                             FletchDBusIter de, dv, uarr;
                             const char *dk = NULL;
                             g_dbus.iter_recurse(&darr, &de);
+                            if (g_dbus.iter_get_arg_type(&de) != FDBUS_TYPE_STRING) {
+                                (void)g_dbus.iter_next(&darr);
+                                continue;
+                            }
                             g_dbus.iter_get_basic(&de, &dk);
                             if (dk != NULL && strcmp(dk, "uris") == 0 && g_dbus.iter_next(&de) && g_dbus.iter_get_arg_type(&de) == FDBUS_TYPE_VARIANT) {
                                 g_dbus.iter_recurse(&de, &dv);

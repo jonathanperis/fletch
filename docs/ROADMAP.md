@@ -31,10 +31,10 @@ To keep Fletch small, maintainable, and fast across platforms, the following are
 ## Structural Decisions & Constraints
 
 - **Physics scope freeze & pure-Blood trade-off:** Fletch intentionally retains its pure-Blood (`caps: []`, zero-import Wasm32) split-world `CollisionWorld`/`PhysicsWorld` stack rather than wrapping Box2D or Jolt in C++. Active rigid-body pile throughput trails mature C/C++ solvers (see `docs/BENCHMARKS.md` and `benchmarks/README.md`), so new physics shapes, joints, and soft-body features are frozen in favor of modular splits, reproducible benchmarking, and solver polish.
-- **Pre-`1.0` API surface stabilization:** Before `1.0`, audit and trim the public surface (`3,797` pub symbols across `16` packages) once Blood exits pre-alpha (`0.0.22`) and ownership semantics stabilize.
+- **Pre-`1.0` API surface stabilization:** Before `1.0`, audit and trim the public surface (`3,800` pub symbols across `16` packages) once Blood exits pre-alpha (`0.0.22`) and ownership semantics stabilize.
 - **Tier-2 mobile feature freeze:** `fletch_ios` and `fletch_android` are frozen to ABI compile/link parity until upstream Blood adds `ios:`/`android:` manifest targets and Simulator/Emulator runtime CI exists.
 
 ## Support Tiers
 
-- **Tier 1 (fully tested in CI):** Headless Software, macOS arm64 (Metal), Linux x64 (Vulkan/Lavapipe), Windows x64 (D3D11/WARP), and Web (Wasm32 WebGPU/WebGL2/Canvas2D).
+- **Tier 1 (fully tested in CI):** Headless Software, macOS arm64 (Metal), Linux x64 (Vulkan/Lavapipe), Windows x64 (D3D11/WARP), and Web (Wasm32 WebGL2/Canvas2D in CI `--ci-software` mode; WebGPU + parity checks on hardware GPU).
 - **Tier 2 Experimental (compile/link + host stub checks only):** iOS arm64/Simulator (Metal staticlib) and Android arm64 (NDK Vulkan). No Simulator/Emulator runtime CI yet.
