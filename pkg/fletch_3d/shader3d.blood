@@ -1373,13 +1373,36 @@ priv fn validate_expr_ty(mut prog: Shader3DProg, vars: [S3dTypeVar], eid: u32, d
     }
 }
 
-priv fn validate_stmt_tys(mut prog: Shader3DProg, mut vars: Vec<S3dTypeVar>, sid: u32, allow_discard: bool, is_vs_stage: bool, depth: u32) fails { fletch_2d.ShaderError } {
+priv fn validate_stmt_tys(mut prog: Shader3DProg, mut vars: Vec<S3dTypeVar>, sid: u32, allow_discard: bool, is_vs_stage: bool, expected_ret_ty: u8, depth: u32) fails { fletch_2d.ShaderError } {
     if sid == S3D_NONE || sid.to_u64() >= prog.stmts.len() || depth > 48u32 { return }
     let s = prog.stmts[sid.to_u64()]
     match s.op {
         S3D_S_LET | S3D_S_VAR => {
             let it = if s.b != S3D_NONE { validate_expr_ty(mut prog, vars, s.b, 0u32)? } else { s.ty }
             let ia = if s.b != S3D_NONE { prog.exprs[s.b.to_u64()].arr_len } else { 0u32 }
+            if s.ty != S3D_T_UNKNOWN && s.b != S3D_NONE {
+                let e_lit = s3d_is_untyped_int_expr(prog, s.b)
+                let k_ok = s3d_kinds_compatible(s3d_scalar_kind(s.ty), false, s3d_scalar_kind(it), e_lit)
+                    || (s.ty == S3D_T_FLOAT && it == S3D_T_INT && e_lit)
+                let l_ok = s3d_type_lanes(s.ty) == s3d_type_lanes(it)
+                let a_ok = if s.n > 0u32 { ia == 0u32 || ia == s.n } else { ia == 0u32 }
+                if !k_ok || !l_ok || !a_ok {
+                    fail fletch_2d.ShaderError.CompileFailed { message: "initializer type mismatch in variable declaration in 3D WGSL shader" }
+                }
+                if s.ty == S3D_T_FLOAT && it == S3D_T_INT && e_lit {
+                    let li = prog.exprs[s.b.to_u64()].a.to_u64()
+                    prog.exprs[s.b.to_u64()].ty = S3D_T_FLOAT
+                    if li < prog.lits.len() {
+                        prog.lits[li] = shader.vf1(prog.lits[li].u0.to_i32().to_f32())
+                    }
+                } else if s.ty == S3D_T_UINT && it == S3D_T_INT && e_lit {
+                    let li = prog.exprs[s.b.to_u64()].a.to_u64()
+                    prog.exprs[s.b.to_u64()].ty = S3D_T_UINT
+                    if li < prog.lits.len() {
+                        prog.lits[li] = shader.vint(shader.K_U, 1u8, prog.lits[li].u0, 0u32, 0u32, 0u32)
+                    }
+                }
+            }
             let resolved = if s.ty != S3D_T_UNKNOWN { s.ty } else { it }
             let r_arr = if s.n > 0u32 { s.n } else { ia }
             prog.stmts[sid.to_u64()].ty = resolved
@@ -1399,7 +1422,19 @@ priv fn validate_stmt_tys(mut prog: Shader3DProg, mut vars: Vec<S3dTypeVar>, sid
                     if li < prog.lits.len() { prog.lits[li] = shader.vf1(1.0f32) }
                 }
             }
-            let _ = validate_expr_ty(mut prog, vars, s.b, 0u32)?
+            let rt = validate_expr_ty(mut prog, vars, s.b, 0u32)?
+            let op: view str = prog.names[s.c.to_u64()]
+            let is_compound = op == "+=" || op == "-=" || op == "*=" || op == "/="
+            let r_lit = s3d_is_untyped_int_expr(prog, s.b)
+            let mat_scale = op == "*=" && (lt == S3D_T_MAT3F || lt == S3D_T_MAT4F) && rt == S3D_T_FLOAT
+            let k_ok = mat_scale
+                || s3d_kinds_compatible(s3d_scalar_kind(lt), false, s3d_scalar_kind(rt), r_lit)
+                || (lt == S3D_T_FLOAT && rt == S3D_T_INT && r_lit)
+            let l_ok = mat_scale
+                || (if is_compound { s3d_lanes_compatible(s3d_type_lanes(lt), s3d_type_lanes(rt)) } else { s3d_type_lanes(lt) == s3d_type_lanes(rt) })
+            if !k_ok || !l_ok {
+                fail fletch_2d.ShaderError.CompileFailed { message: "assignment type mismatch in 3D WGSL shader" }
+            }
             prog.stmts[sid.to_u64()].ty = lt
         }
         S3D_S_DISCARD => {
@@ -1413,10 +1448,10 @@ priv fn validate_stmt_tys(mut prog: Shader3DProg, mut vars: Vec<S3dTypeVar>, sid
                 fail fletch_2d.ShaderError.CompileFailed { message: "'if' condition must be bool in 3D WGSL shader" }
             }
             let save = vars.len()
-            validate_stmt_tys(mut prog, mut vars, s.b, allow_discard, is_vs_stage, depth + 1u32)?
+            validate_stmt_tys(mut prog, mut vars, s.b, allow_discard, is_vs_stage, expected_ret_ty, depth + 1u32)?
             while vars.len() > save { let _ = vars.try_pop() }
             if s.c != S3D_NONE {
-                validate_stmt_tys(mut prog, mut vars, s.c, allow_discard, is_vs_stage, depth + 1u32)?
+                validate_stmt_tys(mut prog, mut vars, s.c, allow_discard, is_vs_stage, expected_ret_ty, depth + 1u32)?
                 while vars.len() > save { let _ = vars.try_pop() }
             }
         }
@@ -1426,25 +1461,37 @@ priv fn validate_stmt_tys(mut prog: Shader3DProg, mut vars: Vec<S3dTypeVar>, sid
                 fail fletch_2d.ShaderError.CompileFailed { message: "'while' condition must be bool in 3D WGSL shader" }
             }
             let save = vars.len()
-            validate_stmt_tys(mut prog, mut vars, s.b, allow_discard, is_vs_stage, depth + 1u32)?
+            validate_stmt_tys(mut prog, mut vars, s.b, allow_discard, is_vs_stage, expected_ret_ty, depth + 1u32)?
             while vars.len() > save { let _ = vars.try_pop() }
         }
         S3D_S_FOR => {
             let save = vars.len()
-            if s.d != S3D_NONE { validate_stmt_tys(mut prog, mut vars, s.d, allow_discard, is_vs_stage, depth + 1u32)? }
+            if s.d != S3D_NONE { validate_stmt_tys(mut prog, mut vars, s.d, allow_discard, is_vs_stage, expected_ret_ty, depth + 1u32)? }
             if s.a != S3D_NONE {
                 let ct = validate_expr_ty(mut prog, vars, s.a, 0u32)?
                 if ct != S3D_T_BOOL {
                     fail fletch_2d.ShaderError.CompileFailed { message: "'for' condition must be bool in 3D WGSL shader" }
                 }
             }
-            if s.c != S3D_NONE { validate_stmt_tys(mut prog, mut vars, s.c, allow_discard, is_vs_stage, depth + 1u32)? }
-            validate_stmt_tys(mut prog, mut vars, s.b, allow_discard, is_vs_stage, depth + 1u32)?
+            if s.c != S3D_NONE { validate_stmt_tys(mut prog, mut vars, s.c, allow_discard, is_vs_stage, expected_ret_ty, depth + 1u32)? }
+            validate_stmt_tys(mut prog, mut vars, s.b, allow_discard, is_vs_stage, expected_ret_ty, depth + 1u32)?
             while vars.len() > save { let _ = vars.try_pop() }
         }
         S3D_S_RET => {
-            if s.a != S3D_NONE {
+            if s.a == S3D_NONE {
+                if expected_ret_ty != S3D_T_VOID {
+                    fail fletch_2d.ShaderError.CompileFailed { message: "missing return value in non-void function in 3D WGSL shader" }
+                }
+            } else {
                 let rt = validate_expr_ty(mut prog, vars, s.a, 0u32)?
+                let r_lit = s3d_is_untyped_int_expr(prog, s.a)
+                let k_ok = expected_ret_ty != S3D_T_VOID
+                    && (s3d_kinds_compatible(s3d_scalar_kind(expected_ret_ty), false, s3d_scalar_kind(rt), r_lit)
+                        || (expected_ret_ty == S3D_T_FLOAT && rt == S3D_T_INT && r_lit))
+                let l_ok = s3d_type_lanes(expected_ret_ty) == s3d_type_lanes(rt)
+                if !k_ok || !l_ok {
+                    fail fletch_2d.ShaderError.CompileFailed { message: "return type mismatch in 3D WGSL shader" }
+                }
                 prog.stmts[sid.to_u64()].ty = rt
             }
         }
@@ -1455,7 +1502,7 @@ priv fn validate_stmt_tys(mut prog: Shader3DProg, mut vars: Vec<S3dTypeVar>, sid
             let save = vars.len()
             for i in 0..s.n {
                 let child = prog.list[(s.a + i).to_u64()]
-                validate_stmt_tys(mut prog, mut vars, child, allow_discard, is_vs_stage, depth + 1u32)?
+                validate_stmt_tys(mut prog, mut vars, child, allow_discard, is_vs_stage, expected_ret_ty, depth + 1u32)?
             }
             while vars.len() > save { let _ = vars.try_pop() }
         }
@@ -1725,7 +1772,7 @@ pub fn parse_shader_3d_wgsl(source: str) -> Shader3DProg fails { fletch_2d.Shade
         let body = prog.funcs[fi].body
         let allow_discard = !vs_reached[fi]
         let is_vs_stage = vs_reached[fi]
-        validate_stmt_tys(mut prog, mut vars, body, allow_discard, is_vs_stage, 0u32)?
+        validate_stmt_tys(mut prog, mut vars, body, allow_discard, is_vs_stage, prog.funcs[fi].ret_ty, 0u32)?
     }
     prog
 }
@@ -1914,7 +1961,7 @@ priv fn s3d_msl_aux_args() -> str {
     "_aux0, _aux0_s, _aux1, _aux1_s, _aux2, _aux2_s, _aux3, _aux3_s, _aux4, _aux4_s, _aux5, _aux5_s, _aux6, _aux6_s, _aux7, _aux7_s"
 }
 
-priv fn s3d_emit_expr(prog: view Shader3DProg, eid: u32, tgt: u8, is_fs: bool, depth: u32) -> str {
+priv fn s3d_emit_expr(prog: view Shader3DProg, eid: u32, tgt: u8, is_fs: bool, in_cf: bool, depth: u32) -> str {
     if eid == S3D_NONE || eid.to_u64() >= prog.exprs.len() || depth > 48u32 { return "0.0" }
     let e = prog.exprs[eid.to_u64()]
     match e.op {
@@ -1932,7 +1979,7 @@ priv fn s3d_emit_expr(prog: view Shader3DProg, eid: u32, tgt: u8, is_fs: bool, d
         }
         S3D_E_INDEX => {
             let base = prog.exprs[e.a.to_u64()]
-            let idx_s = s3d_emit_expr(prog, e.b, tgt, is_fs, depth + 1u32)
+            let idx_s = s3d_emit_expr(prog, e.b, tgt, is_fs, in_cf, depth + 1u32)
             let it = prog.exprs[e.b.to_u64()].ty
             if tgt == S3D_TGT_GLSL300 && base.op == S3D_E_MEMBER {
                 let mb = prog.exprs[base.a.to_u64()]
@@ -1951,7 +1998,7 @@ priv fn s3d_emit_expr(prog: view Shader3DProg, eid: u32, tgt: u8, is_fs: bool, d
                     }
                 }
             }
-            let bs = s3d_emit_expr(prog, e.a, tgt, is_fs, depth + 1u32)
+            let bs = s3d_emit_expr(prog, e.a, tgt, is_fs, in_cf, depth + 1u32)
             let safe_idx = if tgt == S3D_TGT_WGSL {
                 if it == S3D_T_INT || it == S3D_T_UINT { idx_s } else { "i32(${idx_s})" }
             } else {
@@ -1969,7 +2016,7 @@ priv fn s3d_emit_expr(prog: view Shader3DProg, eid: u32, tgt: u8, is_fs: bool, d
             for ai in 0..e.n {
                 if ai > 0u32 { join.push(", ") }
                 let ae = prog.args[(e.b + ai).to_u64()]
-                join.push(s3d_emit_expr(prog, ae, tgt, is_fs, depth + 1u32))
+                join.push(s3d_emit_expr(prog, ae, tgt, is_fs, in_cf, depth + 1u32))
             }
             let cnt = if e.arr_len > 0u32 { e.arr_len } else { e.n }
             if tgt == S3D_TGT_WGSL { "array<${ts}, ${cnt}>(${join})" }
@@ -1993,18 +2040,18 @@ priv fn s3d_emit_expr(prog: view Shader3DProg, eid: u32, tgt: u8, is_fs: bool, d
                 }
                 return "0.0"
             }
-            let bs = s3d_emit_expr(prog, e.a, tgt, is_fs, depth + 1u32)
+            let bs = s3d_emit_expr(prog, e.a, tgt, is_fs, in_cf, depth + 1u32)
             "${bs}.${field}"
         }
         S3D_E_UNARY => {
             let op = prog.names[e.a.to_u64()].clone()
-            let sub = s3d_emit_expr(prog, e.b, tgt, is_fs, depth + 1u32)
+            let sub = s3d_emit_expr(prog, e.b, tgt, is_fs, in_cf, depth + 1u32)
             "(${op}${sub})"
         }
         S3D_E_BIN => {
             let op = prog.names[e.a.to_u64()].clone()
-            let l = s3d_emit_expr(prog, e.b, tgt, is_fs, depth + 1u32)
-            let r = s3d_emit_expr(prog, e.c, tgt, is_fs, depth + 1u32)
+            let l = s3d_emit_expr(prog, e.b, tgt, is_fs, in_cf, depth + 1u32)
+            let r = s3d_emit_expr(prog, e.c, tgt, is_fs, in_cf, depth + 1u32)
             let lt = prog.exprs[e.b.to_u64()].ty
             let rt = prog.exprs[e.c.to_u64()].ty
             if op == "%" && (s3d_type_is_float(lt) || s3d_type_is_float(rt)) {
@@ -2044,7 +2091,7 @@ priv fn s3d_emit_expr(prog: view Shader3DProg, eid: u32, tgt: u8, is_fs: bool, d
             let arg_tys: Vec<u8> = Vec.with_capacity(e.n.to_u64())
             for ai in 0..e.n {
                 let ae = prog.args[(e.b + ai).to_u64()]
-                argv.push(s3d_emit_expr(prog, ae, tgt, is_fs, depth + 1u32))
+                argv.push(s3d_emit_expr(prog, ae, tgt, is_fs, in_cf, depth + 1u32))
                 arg_tys.push(prog.exprs[ae.to_u64()].ty)
             }
             // Widen mixed scalar/vector arguments for strict WGSL/MSL/GLSL builtins.
@@ -2215,13 +2262,23 @@ priv fn s3d_emit_expr(prog: view Shader3DProg, eid: u32, tgt: u8, is_fs: bool, d
                             if tgt == S3D_TGT_MSL { return "_aux${si}.sample(_aux${si}_s, ${uv_s})" }
                             if tgt == S3D_TGT_GLSL450 { return "texture(_aux${si}, ${uv_s})" }
                             if tgt == S3D_TGT_HLSL50 { return "u_aux${si}.Sample(u_aux${si}_s, ${uv_s})" }
-                            if tgt == S3D_TGT_WGSL { return "textureSampleGrad(tex_aux${si}, samp_aux${si}, ${uv_s}, g_f3d_uv_ddx, g_f3d_uv_ddy)" }
+                            if tgt == S3D_TGT_WGSL {
+                                // Use exact passed-UV derivatives in uniform flow; fall back to precomputed `in.uv` grads in branches for WGSL uniformity.
+                                let dx_s = if in_cf { "g_f3d_uv_ddx" } else { "dpdx(${uv_s})" }
+                                let dy_s = if in_cf { "g_f3d_uv_ddy" } else { "dpdy(${uv_s})" }
+                                return "textureSampleGrad(tex_aux${si}, samp_aux${si}, ${uv_s}, ${dx_s}, ${dy_s})"
+                            }
                             return "texture(u_aux${si}, ${uv_s})"
                         }
                         .None => {
                             let s_cast = if tgt == S3D_TGT_WGSL { "i32(${argv[0u64]})" } else { "int(${argv[0u64]})" }
                             if tgt == S3D_TGT_MSL {
                                 return "f3d_sample_aux(${s_cast}, ${uv_s}, ${s3d_msl_aux_args()})"
+                            }
+                            if tgt == S3D_TGT_WGSL {
+                                let dx_s = if in_cf { "g_f3d_uv_ddx" } else { "dpdx(${uv_s})" }
+                                let dy_s = if in_cf { "g_f3d_uv_ddy" } else { "dpdy(${uv_s})" }
+                                return "f3d_sample_aux(${s_cast}, ${uv_s}, ${dx_s}, ${dy_s})"
                             }
                             return "f3d_sample_aux(${s_cast}, ${uv_s})"
                         }
@@ -2286,13 +2343,13 @@ priv fn s3d_emit_expr(prog: view Shader3DProg, eid: u32, tgt: u8, is_fs: bool, d
     }
 }
 
-priv fn s3d_emit_stmt(prog: view Shader3DProg, sid: u32, tgt: u8, is_fs: bool, indent: str, depth: u32) -> str {
+priv fn s3d_emit_stmt(prog: view Shader3DProg, sid: u32, tgt: u8, is_fs: bool, in_cf: bool, indent: str, depth: u32) -> str {
     if sid == S3D_NONE || sid.to_u64() >= prog.stmts.len() || depth > 32u32 { return "" }
     let s = prog.stmts[sid.to_u64()]
     match s.op {
         S3D_S_LET => {
             let nm = prog.names[s.a.to_u64()].clone()
-            let val = if s.b != S3D_NONE { s3d_emit_expr(prog, s.b, tgt, is_fs, 0u32) } else { "" }
+            let val = if s.b != S3D_NONE { s3d_emit_expr(prog, s.b, tgt, is_fs, in_cf, 0u32) } else { "" }
             let ts = s3d_type_str(s.ty, tgt)
             if s.n > 0u32 {
                 if tgt == S3D_TGT_WGSL {
@@ -2312,7 +2369,7 @@ priv fn s3d_emit_stmt(prog: view Shader3DProg, sid: u32, tgt: u8, is_fs: bool, i
         }
         S3D_S_VAR => {
             let nm = prog.names[s.a.to_u64()].clone()
-            let val = if s.b != S3D_NONE { s3d_emit_expr(prog, s.b, tgt, is_fs, 0u32) } else { "" }
+            let val = if s.b != S3D_NONE { s3d_emit_expr(prog, s.b, tgt, is_fs, in_cf, 0u32) } else { "" }
             let ts = s3d_type_str(s.ty, tgt)
             if s.n > 0u32 {
                 if tgt == S3D_TGT_WGSL {
@@ -2335,14 +2392,14 @@ priv fn s3d_emit_stmt(prog: view Shader3DProg, sid: u32, tgt: u8, is_fs: bool, i
             else { "${indent}${ts} ${nm} = ${val};\n" }
         }
         S3D_S_ASSIGN => {
-            let l = s3d_emit_expr(prog, s.a, tgt, is_fs, 0u32)
-            let r = s3d_emit_expr(prog, s.b, tgt, is_fs, 0u32)
+            let l = s3d_emit_expr(prog, s.a, tgt, is_fs, in_cf, 0u32)
+            let r = s3d_emit_expr(prog, s.b, tgt, is_fs, in_cf, 0u32)
             let op = prog.names[s.c.to_u64()].clone()
             "${indent}${l} ${op} ${r};\n"
         }
         S3D_S_RET => {
             if s.a == S3D_NONE { "${indent}return;\n" }
-            else { "${indent}return ${s3d_emit_expr(prog, s.a, tgt, is_fs, 0u32)};\n" }
+            else { "${indent}return ${s3d_emit_expr(prog, s.a, tgt, is_fs, in_cf, 0u32)};\n" }
         }
         S3D_S_DISCARD => {
             if !is_fs { return "${indent}/* discard */;\n" }
@@ -2356,58 +2413,58 @@ priv fn s3d_emit_stmt(prog: view Shader3DProg, sid: u32, tgt: u8, is_fs: bool, i
             if is_fs && ex.op == S3D_E_CALL && ex.n >= 1u32 {
                 let cnm = prog.names[ex.a.to_u64()].clone()
                 if cnm == "set_varying_0" || cnm == "set_varying_1" {
-                    let a0 = s3d_emit_expr(prog, prog.args[ex.b.to_u64()], tgt, is_fs, 0u32)
+                    let a0 = s3d_emit_expr(prog, prog.args[ex.b.to_u64()], tgt, is_fs, in_cf, 0u32)
                     if tgt == S3D_TGT_WGSL { return "${indent}_ = (${a0});\n" }
                     return "${indent}(void)(${a0});\n"
                 }
             }
-            "${indent}${s3d_emit_expr(prog, s.a, tgt, is_fs, 0u32)};\n"
+            "${indent}${s3d_emit_expr(prog, s.a, tgt, is_fs, in_cf, 0u32)};\n"
         }
         S3D_S_IF => {
-            let c = s3d_emit_expr(prog, s.a, tgt, is_fs, 0u32)
+            let c = s3d_emit_expr(prog, s.a, tgt, is_fs, in_cf, 0u32)
             let out = "${indent}if (${c}) {\n"
-            out.push(s3d_emit_block_inner(prog, s.b, tgt, is_fs, "${indent}  ", depth + 1u32))
+            out.push(s3d_emit_block_inner(prog, s.b, tgt, is_fs, true, "${indent}  ", depth + 1u32))
             out.push("${indent}}")
             if s.c != S3D_NONE {
                 out.push(" else ")
                 if prog.stmts[s.c.to_u64()].op == S3D_S_IF {
-                    let sub = s3d_emit_stmt(prog, s.c, tgt, is_fs, indent, depth + 1u32)
+                    let sub = s3d_emit_stmt(prog, s.c, tgt, is_fs, true, indent, depth + 1u32)
                     let cut = if sub.starts_with(indent) { sub[indent.len()..sub.len()].clone() } else { sub }
                     out.push(cut)
                     return out
                 }
                 out.push("{\n")
-                out.push(s3d_emit_block_inner(prog, s.c, tgt, is_fs, "${indent}  ", depth + 1u32))
+                out.push(s3d_emit_block_inner(prog, s.c, tgt, is_fs, true, "${indent}  ", depth + 1u32))
                 out.push("${indent}}")
             }
             out.push("\n")
             out
         }
         S3D_S_WHILE => {
-            let c = s3d_emit_expr(prog, s.a, tgt, is_fs, 0u32)
+            let c = s3d_emit_expr(prog, s.a, tgt, is_fs, true, 0u32)
             let out = "${indent}while (${c}) {\n"
-            out.push(s3d_emit_block_inner(prog, s.b, tgt, is_fs, "${indent}  ", depth + 1u32))
+            out.push(s3d_emit_block_inner(prog, s.b, tgt, is_fs, true, "${indent}  ", depth + 1u32))
             out.push("${indent}}\n")
             out
         }
         S3D_S_FOR => {
             let init_s = if s.d != S3D_NONE {
-                let raw = s3d_emit_stmt(prog, s.d, tgt, is_fs, "", depth + 1u32)
+                let raw = s3d_emit_stmt(prog, s.d, tgt, is_fs, in_cf, "", depth + 1u32)
                 if raw.ends_with("\n") { raw[0u64..(raw.len() - 1u64)].clone() } else { raw }
             } else { ";" }
-            let cond_s = if s.a != S3D_NONE { s3d_emit_expr(prog, s.a, tgt, is_fs, 0u32) } else { "true" }
+            let cond_s = if s.a != S3D_NONE { s3d_emit_expr(prog, s.a, tgt, is_fs, true, 0u32) } else { "true" }
             let step_s = if s.c != S3D_NONE {
-                let raw = s3d_emit_stmt(prog, s.c, tgt, is_fs, "", depth + 1u32)
+                let raw = s3d_emit_stmt(prog, s.c, tgt, is_fs, true, "", depth + 1u32)
                 if raw.ends_with(";\n") { raw[0u64..(raw.len() - 2u64)].clone() } else { raw }
             } else { "" }
             let out = "${indent}for (${init_s} ${cond_s}; ${step_s}) {\n"
-            out.push(s3d_emit_block_inner(prog, s.b, tgt, is_fs, "${indent}  ", depth + 1u32))
+            out.push(s3d_emit_block_inner(prog, s.b, tgt, is_fs, true, "${indent}  ", depth + 1u32))
             out.push("${indent}}\n")
             out
         }
         S3D_S_BLOCK => {
             let out = "${indent}{\n"
-            out.push(s3d_emit_block_inner(prog, sid, tgt, is_fs, "${indent}  ", depth + 1u32))
+            out.push(s3d_emit_block_inner(prog, sid, tgt, is_fs, in_cf, "${indent}  ", depth + 1u32))
             out.push("${indent}}\n")
             out
         }
@@ -2415,13 +2472,13 @@ priv fn s3d_emit_stmt(prog: view Shader3DProg, sid: u32, tgt: u8, is_fs: bool, i
     }
 }
 
-priv fn s3d_emit_block_inner(prog: view Shader3DProg, bid: u32, tgt: u8, is_fs: bool, indent: str, depth: u32) -> str {
+priv fn s3d_emit_block_inner(prog: view Shader3DProg, bid: u32, tgt: u8, is_fs: bool, in_cf: bool, indent: str, depth: u32) -> str {
     if bid == S3D_NONE || bid.to_u64() >= prog.stmts.len() { return "" }
     let b = prog.stmts[bid.to_u64()]
-    if b.op != S3D_S_BLOCK { return s3d_emit_stmt(prog, bid, tgt, is_fs, indent, depth) }
+    if b.op != S3D_S_BLOCK { return s3d_emit_stmt(prog, bid, tgt, is_fs, in_cf, indent, depth) }
     let out = ""
     for i in 0..b.n {
-        out.push(s3d_emit_stmt(prog, prog.list[(b.a + i).to_u64()], tgt, is_fs, indent, depth))
+        out.push(s3d_emit_stmt(prog, prog.list[(b.a + i).to_u64()], tgt, is_fs, in_cf, indent, depth))
     }
     out
 }
@@ -2494,7 +2551,7 @@ priv fn s3d_emit_consts(prog: view Shader3DProg, tgt: u8) -> str {
         let c = prog.consts[ci]
         let nm = prog.names[c.name_idx.to_u64()].clone()
         let ts = s3d_type_str(c.ty, tgt)
-        let val = s3d_emit_expr(prog, c.expr, tgt, false, 0u32)
+        let val = s3d_emit_expr(prog, c.expr, tgt, false, false, 0u32)
         if c.arr_len > 0u32 {
             if tgt == S3D_TGT_WGSL { out.push("var<private> ${nm}: array<${ts}, ${c.arr_len}> = ${val};\n") }
             else if tgt == S3D_TGT_MSL { out.push("constant ${ts} ${nm}[${c.arr_len}] = ${val};\n") }
@@ -2540,7 +2597,8 @@ priv fn s3d_emit_func_sig(prog: view Shader3DProg, fi: u64, tgt: u8, is_fs: bool
 
 priv fn s3d_emit_func(prog: view Shader3DProg, fi: u64, tgt: u8, is_fs: bool) -> str {
     let sig = s3d_emit_func_sig(prog, fi, tgt, is_fs)
-    let body = s3d_emit_block_inner(prog, prog.funcs[fi].body, tgt, is_fs, "  ", 0u32)
+    let is_entry = s3d_is_entrypoint_name(prog.names[prog.funcs[fi].name_idx.to_u64()])
+    let body = s3d_emit_block_inner(prog, prog.funcs[fi].body, tgt, is_fs, !is_entry, "  ", 0u32)
     "${sig} {\n${body}}\n\n"
 }
 
@@ -3045,7 +3103,7 @@ priv fn s3d_emit_aux_ladder(lang: u32, with_lod: bool) -> str {
             0u32 => if with_lod { "  if (slot == ${si}) return a${si}.sample(s${si}, uv, level(lod));\n" } else { "  if (slot == ${si}) return a${si}.sample(s${si}, uv);\n" },
             1u32 => if with_lod { "  if (slot == ${si}) return textureLod(_aux${si}, uv, lod);\n" } else { "  if (slot == ${si}) return texture(_aux${si}, uv);\n" },
             2u32 => if with_lod { "  if (slot == ${si}) return u_aux${si}.SampleLevel(u_aux${si}_s, uv, lod);\n" } else { "  if (slot == ${si}) return u_aux${si}.Sample(u_aux${si}_s, uv);\n" },
-            3u32 => if with_lod { "  if (slot == ${si}) { return textureSampleLevel(tex_aux${si}, samp_aux${si}, uv, lod); }\n" } else { "  if (slot == ${si}) { return textureSampleGrad(tex_aux${si}, samp_aux${si}, uv, g_f3d_uv_ddx, g_f3d_uv_ddy); }\n" },
+            3u32 => if with_lod { "  if (slot == ${si}) { return textureSampleLevel(tex_aux${si}, samp_aux${si}, uv, lod); }\n" } else { "  if (slot == ${si}) { return textureSampleGrad(tex_aux${si}, samp_aux${si}, uv, uv_dx, uv_dy); }\n" },
             _ => if with_lod { "  if (slot == ${si}) return textureLod(u_aux${si}, uv, lod);\n" } else { "  if (slot == ${si}) return texture(u_aux${si}, uv);\n" },
         }
         out.push(line)
@@ -3054,7 +3112,7 @@ priv fn s3d_emit_aux_ladder(lang: u32, with_lod: bool) -> str {
         0u32 => if with_lod { "  return a0.sample(s0, uv, level(lod));\n}\n" } else { "  return a0.sample(s0, uv);\n}\n" },
         1u32 => if with_lod { "  return textureLod(_aux0, uv, lod);\n}\n" } else { "  return texture(_aux0, uv);\n}\n" },
         2u32 => if with_lod { "  return u_aux0.SampleLevel(u_aux0_s, uv, lod);\n}\n" } else { "  return u_aux0.Sample(u_aux0_s, uv);\n}\n" },
-        3u32 => if with_lod { "  return textureSampleLevel(tex_aux0, samp_aux0, uv, lod);\n}\n" } else { "  return textureSampleGrad(tex_aux0, samp_aux0, uv, g_f3d_uv_ddx, g_f3d_uv_ddy);\n}\n" },
+        3u32 => if with_lod { "  return textureSampleLevel(tex_aux0, samp_aux0, uv, lod);\n}\n" } else { "  return textureSampleGrad(tex_aux0, samp_aux0, uv, uv_dx, uv_dy);\n}\n" },
         _ => if with_lod { "  return textureLod(u_aux0, uv, lod);\n}\n" } else { "  return texture(u_aux0, uv);\n}\n" },
     }
     out.push(fb)
@@ -3331,7 +3389,8 @@ pub fn emit_wgsl_3d(prog: view Shader3DProg) -> str {
     out.push("fn unpack_rgba_c3d(c: u32) -> vec4f { return vec4f(f32(c & 255u), f32((c >> 8u) & 255u), f32((c >> 16u) & 255u), f32((c >> 24u) & 255u)) / 255.0; }\n")
     out.push("fn f3d_sample_albedo(uv: vec2f) -> vec4f { return textureSampleGrad(tex_alb, samp_alb, uv, g_f3d_uv_ddx, g_f3d_uv_ddy); }\n")
     out.push("fn f3d_sample_aux_lod(slot: i32, uv: vec2f, lod: f32) -> vec4f {\n${s3d_emit_aux_ladder(3u32, true)}")
-    out.push("fn f3d_sample_aux(slot: i32, uv: vec2f) -> vec4f {\n${s3d_emit_aux_ladder(3u32, false)}")
+    out.push("fn f3d_sample_aux(slot: i32, uv: vec2f, uv_dx: vec2f, uv_dy: vec2f) -> vec4f {\n${s3d_emit_aux_ladder(3u32, false)}")
+    // Cross-backend depth contract: all GPU backends and CPU `sample_depth_f32` bind NEAREST/POINT clamped sampling.
     out.push("fn f3d_sample_scene_depth(uv: vec2f) -> f32 {\n  let dims = vec2i(textureDimensions(sdepth_tex));\n  let c = clamp(uv, vec2f(0.0), vec2f(1.0));\n")
     out.push("  let px = vec2i(clamp(i32(floor(c.x * f32(dims.x))), 0, max(dims.x - 1, 0)), clamp(i32(floor(c.y * f32(dims.y))), 0, max(dims.y - 1, 0)));\n")
     out.push("  return textureLoad(sdepth_tex, px, 0);\n}\n")
@@ -3797,6 +3856,26 @@ priv struct S3dEnvVar {
     val: S3dVal
 }
 
+/// Reusable scratch workspace eliminating per-pixel heap allocations in custom 3D CPU shader evaluation.
+pub struct Shader3DScratch {
+    arr_pool: Vec<S3dVal>
+    mat_pool: Vec<[f32; 16]>
+    deriv_x_trace: Vec<S3dDerivTrace>
+    deriv_y_trace: Vec<S3dDerivTrace>
+    env_stack: Vec<S3dEnvVar>
+}
+
+/// Allocates an empty reusable `Shader3DScratch` workspace.
+pub fn Shader3DScratch.new() -> Shader3DScratch {
+    Shader3DScratch {
+        arr_pool: [],
+        mat_pool: [],
+        deriv_x_trace: [],
+        deriv_y_trace: [],
+        env_stack: [],
+    }
+}
+
 priv struct S3dExecCtx {
     scene: view Shader3DSceneUniforms
     param_vals: view [S3dVal]
@@ -3830,6 +3909,7 @@ priv struct S3dExecCtx {
     v_aux1: S3dVal
     arr_pool: Vec<S3dVal>
     mat_pool: Vec<[f32; 16]>
+    env_stack: Vec<S3dEnvVar>
     discarded: bool
     deriv_mode: u8
     deriv_deltas: view S3dDerivDeltas
@@ -4005,13 +4085,38 @@ priv fn s3d_eval_sky_ibl_cpu(dir: math.Vec3, roughness: f32, sky: Skybox3D, has_
     s3d_vf(S3D_T_VEC3F, cr * mult, cg * mult, cb * mult, 0.0f32)
 }
 
-priv fn s3d_find_var(env: [S3dEnvVar], ni: u32) -> Option<u64> {
+priv fn s3d_find_var(env: [S3dEnvVar], base: u64, ni: u32) -> Option<u64> {
     let i = env.len()
-    while i > 0u64 {
+    while i > base {
         i -= 1u64
         if env[i].name_idx == ni { return .Some(i) }
     }
     .None
+}
+
+priv fn s3d_aux_slot_idx(v: S3dVal) -> u64 {
+    if s3d_type_is_int(v.ty) {
+        let si = v.u0.to_i32()
+        if si >= 0 && si < 8 { si.to_u64() } else { 0u64 }
+    } else if s3d_type_is_uint(v.ty) {
+        if v.u0 < 8u32 { v.u0.to_u64() } else { 0u64 }
+    } else if std.f32.is_finite(v.f0) && v.f0 >= 0.0f32 && v.f0 < 8.0f32 {
+        v.f0.to_u64()
+    } else {
+        0u64
+    }
+}
+
+priv fn s3d_index_i32(iv: S3dVal) -> i32 {
+    if s3d_type_is_int(iv.ty) {
+        iv.u0.to_i32()
+    } else if s3d_type_is_uint(iv.ty) {
+        (if iv.u0 > 0x7FFFFFFFu32 { 0x7FFFFFFFu32 } else { iv.u0 }).to_i32()
+    } else if std.f32.is_finite(iv.f0) {
+        std.f32.clamp(iv.f0, -2147483520.0f32, 2147483520.0f32).to_i32()
+    } else {
+        0
+    }
 }
 
 priv fn s3d_eval_builtin_unary(nm: view str, a: f32) -> f32 {
@@ -4045,11 +4150,11 @@ priv fn s3d_get_mat(ctx: view S3dExecCtx, v: S3dVal) -> [f32; 16] {
     else { [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32] }
 }
 
-priv fn s3d_eval_deriv(prog: view Shader3DProg, mut ctx: S3dExecCtx, mut env: Vec<S3dEnvVar>, arg_eid: u32, mode: u8, depth: u64) -> S3dVal {
+priv fn s3d_eval_deriv(prog: view Shader3DProg, mut ctx: S3dExecCtx, env_base: u64, arg_eid: u32, mode: u8, depth: u64) -> S3dVal {
     if ctx.deriv_mode == 1u8 || ctx.deriv_mode == 2u8 {
         let prev = ctx.deriv_mode
         ctx.deriv_mode = 4u8
-        let v = s3d_eval_expr(prog, mut ctx, mut env, arg_eid, depth + 1u64)
+        let v = s3d_eval_expr(prog, mut ctx, env_base, arg_eid, depth + 1u64)
         ctx.deriv_mode = prev
         if prev == 1u8 {
             ctx.deriv_x_trace.push(S3dDerivTrace { eid: arg_eid, val: v })
@@ -4059,10 +4164,10 @@ priv fn s3d_eval_deriv(prog: view Shader3DProg, mut ctx: S3dExecCtx, mut env: Ve
         return s3d_vf(v.ty, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
     }
     if ctx.deriv_mode == 4u8 {
-        let v = s3d_eval_expr(prog, mut ctx, mut env, arg_eid, depth + 1u64)
+        let v = s3d_eval_expr(prog, mut ctx, env_base, arg_eid, depth + 1u64)
         return s3d_vf(v.ty, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
     }
-    let c0 = s3d_eval_expr(prog, mut ctx, mut env, arg_eid, depth + 1u64)
+    let c0 = s3d_eval_expr(prog, mut ctx, env_base, arg_eid, depth + 1u64)
     if !ctx.deriv_deltas.active {
         return s3d_vf(c0.ty, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
     }
@@ -4092,25 +4197,25 @@ priv fn s3d_eval_deriv(prog: view Shader3DProg, mut ctx: S3dExecCtx, mut env: Ve
     let save_v0 = ctx.v_aux0
     let save_v1 = ctx.v_aux1
     let save_suv = ctx.screen_uv
-    let r_pos = s3d_find_var(env, ctx.root_names[0])
-    let r_nrm = s3d_find_var(env, ctx.root_names[1])
-    let r_uv = s3d_find_var(env, ctx.root_names[2])
-    let r_col = s3d_find_var(env, ctx.root_names[3])
-    let sv_p = match r_pos { .Some(i) => env[i].val, .None => s3d_vf(S3D_T_VEC3F, 0.0f32, 0.0f32, 0.0f32, 0.0f32) }
-    let sv_n = match r_nrm { .Some(i) => env[i].val, .None => s3d_vf(S3D_T_VEC3F, 0.0f32, 0.0f32, 0.0f32, 0.0f32) }
-    let sv_u = match r_uv { .Some(i) => env[i].val, .None => s3d_vf(S3D_T_VEC2F, 0.0f32, 0.0f32, 0.0f32, 0.0f32) }
-    let sv_c = match r_col { .Some(i) => env[i].val, .None => s3d_vf(S3D_T_VEC4F, 0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+    let r_pos = s3d_find_var(ctx.env_stack, env_base, ctx.root_names[0])
+    let r_nrm = s3d_find_var(ctx.env_stack, env_base, ctx.root_names[1])
+    let r_uv = s3d_find_var(ctx.env_stack, env_base, ctx.root_names[2])
+    let r_col = s3d_find_var(ctx.env_stack, env_base, ctx.root_names[3])
+    let sv_p = match r_pos { .Some(i) => ctx.env_stack[i].val, .None => s3d_vf(S3D_T_VEC3F, 0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+    let sv_n = match r_nrm { .Some(i) => ctx.env_stack[i].val, .None => s3d_vf(S3D_T_VEC3F, 0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+    let sv_u = match r_uv { .Some(i) => ctx.env_stack[i].val, .None => s3d_vf(S3D_T_VEC2F, 0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+    let sv_c = match r_col { .Some(i) => ctx.env_stack[i].val, .None => s3d_vf(S3D_T_VEC4F, 0.0f32, 0.0f32, 0.0f32, 0.0f32) }
     ctx.deriv_mode = 4u8
     let out = s3d_vf(c0.ty, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
     if mode == 0u8 || mode == 2u8 {
-        if r_pos is .Some(i) { env[i].val = s3d_vf(S3D_T_VEC3F, sv_p.f0 + ctx.deriv_deltas.dx_wpos.x, sv_p.f1 + ctx.deriv_deltas.dx_wpos.y, sv_p.f2 + ctx.deriv_deltas.dx_wpos.z, 0.0f32) }
-        if r_nrm is .Some(i) { env[i].val = s3d_vf(S3D_T_VEC3F, sv_n.f0 + ctx.deriv_deltas.dx_wnrm.x, sv_n.f1 + ctx.deriv_deltas.dx_wnrm.y, sv_n.f2 + ctx.deriv_deltas.dx_wnrm.z, 0.0f32) }
-        if r_uv is .Some(i) { env[i].val = s3d_vf(S3D_T_VEC2F, sv_u.f0 + ctx.deriv_deltas.dx_uv.x, sv_u.f1 + ctx.deriv_deltas.dx_uv.y, 0.0f32, 0.0f32) }
-        if r_col is .Some(i) { env[i].val = s3d_vf(S3D_T_VEC4F, sv_c.f0 + ctx.deriv_deltas.dx_col.x, sv_c.f1 + ctx.deriv_deltas.dx_col.y, sv_c.f2 + ctx.deriv_deltas.dx_col.z, sv_c.f3 + ctx.deriv_deltas.dx_col.w) }
+        if r_pos is .Some(i) { ctx.env_stack[i].val = s3d_vf(S3D_T_VEC3F, sv_p.f0 + ctx.deriv_deltas.dx_wpos.x, sv_p.f1 + ctx.deriv_deltas.dx_wpos.y, sv_p.f2 + ctx.deriv_deltas.dx_wpos.z, 0.0f32) }
+        if r_nrm is .Some(i) { ctx.env_stack[i].val = s3d_vf(S3D_T_VEC3F, sv_n.f0 + ctx.deriv_deltas.dx_wnrm.x, sv_n.f1 + ctx.deriv_deltas.dx_wnrm.y, sv_n.f2 + ctx.deriv_deltas.dx_wnrm.z, 0.0f32) }
+        if r_uv is .Some(i) { ctx.env_stack[i].val = s3d_vf(S3D_T_VEC2F, sv_u.f0 + ctx.deriv_deltas.dx_uv.x, sv_u.f1 + ctx.deriv_deltas.dx_uv.y, 0.0f32, 0.0f32) }
+        if r_col is .Some(i) { ctx.env_stack[i].val = s3d_vf(S3D_T_VEC4F, sv_c.f0 + ctx.deriv_deltas.dx_col.x, sv_c.f1 + ctx.deriv_deltas.dx_col.y, sv_c.f2 + ctx.deriv_deltas.dx_col.z, sv_c.f3 + ctx.deriv_deltas.dx_col.w) }
         ctx.v_aux0 = s3d_vf(S3D_T_VEC4F, save_v0.f0 + ctx.deriv_deltas.dx_v0.x, save_v0.f1 + ctx.deriv_deltas.dx_v0.y, save_v0.f2 + ctx.deriv_deltas.dx_v0.z, save_v0.f3 + ctx.deriv_deltas.dx_v0.w)
         ctx.v_aux1 = s3d_vf(S3D_T_VEC4F, save_v1.f0 + ctx.deriv_deltas.dx_v1.x, save_v1.f1 + ctx.deriv_deltas.dx_v1.y, save_v1.f2 + ctx.deriv_deltas.dx_v1.z, save_v1.f3 + ctx.deriv_deltas.dx_v1.w)
         ctx.screen_uv = save_suv.add(ctx.deriv_deltas.dx_suv)
-        let cx = s3d_eval_expr(prog, mut ctx, mut env, arg_eid, depth + 1u64)
+        let cx = s3d_eval_expr(prog, mut ctx, env_base, arg_eid, depth + 1u64)
         if mode == 0u8 {
             out = s3d_vf(c0.ty, cx.f0 - c0.f0, cx.f1 - c0.f1, cx.f2 - c0.f2, cx.f3 - c0.f3)
         } else {
@@ -4118,24 +4223,24 @@ priv fn s3d_eval_deriv(prog: view Shader3DProg, mut ctx: S3dExecCtx, mut env: Ve
         }
     }
     if mode == 1u8 || mode == 2u8 {
-        if r_pos is .Some(i) { env[i].val = s3d_vf(S3D_T_VEC3F, sv_p.f0 + ctx.deriv_deltas.dy_wpos.x, sv_p.f1 + ctx.deriv_deltas.dy_wpos.y, sv_p.f2 + ctx.deriv_deltas.dy_wpos.z, 0.0f32) }
-        if r_nrm is .Some(i) { env[i].val = s3d_vf(S3D_T_VEC3F, sv_n.f0 + ctx.deriv_deltas.dy_wnrm.x, sv_n.f1 + ctx.deriv_deltas.dy_wnrm.y, sv_n.f2 + ctx.deriv_deltas.dy_wnrm.z, 0.0f32) }
-        if r_uv is .Some(i) { env[i].val = s3d_vf(S3D_T_VEC2F, sv_u.f0 + ctx.deriv_deltas.dy_uv.x, sv_u.f1 + ctx.deriv_deltas.dy_uv.y, 0.0f32, 0.0f32) }
-        if r_col is .Some(i) { env[i].val = s3d_vf(S3D_T_VEC4F, sv_c.f0 + ctx.deriv_deltas.dy_col.x, sv_c.f1 + ctx.deriv_deltas.dy_col.y, sv_c.f2 + ctx.deriv_deltas.dy_col.z, sv_c.f3 + ctx.deriv_deltas.dy_col.w) }
+        if r_pos is .Some(i) { ctx.env_stack[i].val = s3d_vf(S3D_T_VEC3F, sv_p.f0 + ctx.deriv_deltas.dy_wpos.x, sv_p.f1 + ctx.deriv_deltas.dy_wpos.y, sv_p.f2 + ctx.deriv_deltas.dy_wpos.z, 0.0f32) }
+        if r_nrm is .Some(i) { ctx.env_stack[i].val = s3d_vf(S3D_T_VEC3F, sv_n.f0 + ctx.deriv_deltas.dy_wnrm.x, sv_n.f1 + ctx.deriv_deltas.dy_wnrm.y, sv_n.f2 + ctx.deriv_deltas.dy_wnrm.z, 0.0f32) }
+        if r_uv is .Some(i) { ctx.env_stack[i].val = s3d_vf(S3D_T_VEC2F, sv_u.f0 + ctx.deriv_deltas.dy_uv.x, sv_u.f1 + ctx.deriv_deltas.dy_uv.y, 0.0f32, 0.0f32) }
+        if r_col is .Some(i) { ctx.env_stack[i].val = s3d_vf(S3D_T_VEC4F, sv_c.f0 + ctx.deriv_deltas.dy_col.x, sv_c.f1 + ctx.deriv_deltas.dy_col.y, sv_c.f2 + ctx.deriv_deltas.dy_col.z, sv_c.f3 + ctx.deriv_deltas.dy_col.w) }
         ctx.v_aux0 = s3d_vf(S3D_T_VEC4F, save_v0.f0 + ctx.deriv_deltas.dy_v0.x, save_v0.f1 + ctx.deriv_deltas.dy_v0.y, save_v0.f2 + ctx.deriv_deltas.dy_v0.z, save_v0.f3 + ctx.deriv_deltas.dy_v0.w)
         ctx.v_aux1 = s3d_vf(S3D_T_VEC4F, save_v1.f0 + ctx.deriv_deltas.dy_v1.x, save_v1.f1 + ctx.deriv_deltas.dy_v1.y, save_v1.f2 + ctx.deriv_deltas.dy_v1.z, save_v1.f3 + ctx.deriv_deltas.dy_v1.w)
         ctx.screen_uv = save_suv.add(ctx.deriv_deltas.dy_suv)
-        let cy = s3d_eval_expr(prog, mut ctx, mut env, arg_eid, depth + 1u64)
+        let cy = s3d_eval_expr(prog, mut ctx, env_base, arg_eid, depth + 1u64)
         if mode == 1u8 {
             out = s3d_vf(c0.ty, cy.f0 - c0.f0, cy.f1 - c0.f1, cy.f2 - c0.f2, cy.f3 - c0.f3)
         } else {
             out = s3d_vf(c0.ty, out.f0 + std.f32.abs(cy.f0 - c0.f0), out.f1 + std.f32.abs(cy.f1 - c0.f1), out.f2 + std.f32.abs(cy.f2 - c0.f2), out.f3 + std.f32.abs(cy.f3 - c0.f3))
         }
     }
-    if r_pos is .Some(i) { env[i].val = sv_p }
-    if r_nrm is .Some(i) { env[i].val = sv_n }
-    if r_uv is .Some(i) { env[i].val = sv_u }
-    if r_col is .Some(i) { env[i].val = sv_c }
+    if r_pos is .Some(i) { ctx.env_stack[i].val = sv_p }
+    if r_nrm is .Some(i) { ctx.env_stack[i].val = sv_n }
+    if r_uv is .Some(i) { ctx.env_stack[i].val = sv_u }
+    if r_col is .Some(i) { ctx.env_stack[i].val = sv_c }
     ctx.v_aux0 = save_v0
     ctx.v_aux1 = save_v1
     ctx.screen_uv = save_suv
@@ -4290,7 +4395,7 @@ priv fn s3d_eval_call(
         return s3d_vf(S3D_T_VEC4F, tc.0, tc.1, tc.2, tc.3)
     }
     if nm == "sample_aux_lod" && av.len() >= 2u64 {
-        let si = std.num.clamp(av[0u64].f0.to_i32(), 0, 7).to_u64()
+        let si = s3d_aux_slot_idx(av[0u64])
         let tid = ctx.aux_tex[si]
         let lod = if av.len() >= 3u64 { av[2u64].f0 } else { 0.0f32 }
         if lod > 0.0f32 && ctx.textures.mipmap_count(tid) > 1u32 {
@@ -4302,7 +4407,7 @@ priv fn s3d_eval_call(
     }
     if nm == "sample_aux" {
         if av.len() >= 2u64 {
-            let si = std.num.clamp(av[0u64].f0.to_i32(), 0, 7).to_u64()
+            let si = s3d_aux_slot_idx(av[0u64])
             let tc = ctx.textures.sample_rgba_f32(ctx.aux_tex[si], av[1u64].f0, av[1u64].f1)
             return s3d_vf(S3D_T_VEC4F, tc.0, tc.1, tc.2, tc.3)
         }
@@ -4707,7 +4812,7 @@ priv fn s3d_param_at(pv: [S3dVal], idx: u64, fallback_ty: u8) -> S3dVal {
     if idx < pv.len() { pv[idx] } else { s3d_vf(fallback_ty, 0.0f32, 0.0f32, 0.0f32, 0.0f32) }
 }
 
-priv fn s3d_eval_expr(prog: view Shader3DProg, mut ctx: S3dExecCtx, mut env: Vec<S3dEnvVar>, eid: u32, depth: u64) -> S3dVal {
+priv fn s3d_eval_expr(prog: view Shader3DProg, mut ctx: S3dExecCtx, env_base: u64, eid: u32, depth: u64) -> S3dVal {
     if eid == S3D_NONE || eid.to_u64() >= prog.exprs.len() || depth > S3D_MAX_DEPTH || ctx.steps > S3D_MAX_STEPS {
         return s3d_vf(S3D_T_FLOAT, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
     }
@@ -4724,17 +4829,17 @@ priv fn s3d_eval_expr(prog: view Shader3DProg, mut ctx: S3dExecCtx, mut env: Vec
             let nm: view str = prog.names[e.a.to_u64()]
             if e.c == 1u32 && nm == "v_aux0" { return ctx.v_aux0 }
             if e.c == 1u32 && nm == "v_aux1" { return ctx.v_aux1 }
-            if s3d_find_var(env, e.a) is .Some(vi) { return env[vi].val }
+            if s3d_find_var(ctx.env_stack, env_base, e.a) is .Some(vi) { return ctx.env_stack[vi].val }
             for ci in 0..prog.consts.len() {
                 if prog.consts[ci].name_idx == e.a {
-                    return s3d_eval_expr(prog, mut ctx, mut env, prog.consts[ci].expr, depth + 1u64)
+                    return s3d_eval_expr(prog, mut ctx, env_base, prog.consts[ci].expr, depth + 1u64)
                 }
             }
             s3d_vf(S3D_T_FLOAT, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
         }
         S3D_E_INDEX => {
-            let iv = s3d_eval_expr(prog, mut ctx, mut env, e.b, depth + 1u64)
-            let idx_i = if s3d_type_is_int(iv.ty) { iv.u0.to_i32() } else if s3d_type_is_uint(iv.ty) { (if iv.u0 > 0x7FFFFFFFu32 { 0x7FFFFFFFu32 } else { iv.u0 }).to_i32() } else { iv.f0.to_i32() }
+            let iv = s3d_eval_expr(prog, mut ctx, env_base, e.b, depth + 1u64)
+            let idx_i = s3d_index_i32(iv)
             let base_e = prog.exprs[e.a.to_u64()]
             if base_e.op == S3D_E_MEMBER {
                 let mb = prog.exprs[base_e.a.to_u64()]
@@ -4749,7 +4854,7 @@ priv fn s3d_eval_expr(prog: view Shader3DProg, mut ctx: S3dExecCtx, mut env: Vec
                     }
                 }
             }
-            let bv = s3d_eval_expr(prog, mut ctx, mut env, e.a, depth + 1u64)
+            let bv = s3d_eval_expr(prog, mut ctx, env_base, e.a, depth + 1u64)
             if bv.arr_len > 0u32 && bv.ty != S3D_T_MAT3F && bv.ty != S3D_T_MAT4F {
                 let ci = std.num.clamp(idx_i, 0, (bv.arr_len - 1u32).to_i32()).to_u64()
                 let vi = bv.arr_base.to_u64() + ci
@@ -4773,16 +4878,17 @@ priv fn s3d_eval_expr(prog: view Shader3DProg, mut ctx: S3dExecCtx, mut env: Vec
         }
         S3D_E_ARRAY_LIT => {
             let cnt = if e.arr_len > 0u32 { e.arr_len } else { e.n }
-            let vals: Vec<S3dVal> = Vec.with_capacity(cnt.to_u64())
+            let base = ctx.arr_pool.len().to_u32()
+            let base_u = base.to_u64()
+            for _ai in 0..cnt {
+                ctx.arr_pool.push(s3d_vf(e.ty, 0.0f32, 0.0f32, 0.0f32, 0.0f32))
+            }
             for ai in 0..cnt {
                 if ai < e.n {
-                    vals.push(s3d_eval_expr(prog, mut ctx, mut env, prog.args[(e.b + ai).to_u64()], depth + 1u64))
-                } else {
-                    vals.push(s3d_vf(e.ty, 0.0f32, 0.0f32, 0.0f32, 0.0f32))
+                    let ev = s3d_eval_expr(prog, mut ctx, env_base, prog.args[(e.b + ai).to_u64()], depth + 1u64)
+                    ctx.arr_pool[base_u + ai.to_u64()] = ev
                 }
             }
-            let base = ctx.arr_pool.len().to_u32()
-            for ai in 0..vals.len() { ctx.arr_pool.push(vals[ai]) }
             s3d_varr(e.ty, base, cnt)
         }
         S3D_E_MEMBER => {
@@ -4827,12 +4933,12 @@ priv fn s3d_eval_expr(prog: view Shader3DProg, mut ctx: S3dExecCtx, mut env: Vec
                 }
                 return s3d_vf(S3D_T_FLOAT, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
             }
-            let bv = s3d_eval_expr(prog, mut ctx, mut env, e.a, depth + 1u64)
+            let bv = s3d_eval_expr(prog, mut ctx, env_base, e.a, depth + 1u64)
             s3d_eval_swizzle(bv, field)
         }
         S3D_E_UNARY => {
             let op: view str = prog.names[e.a.to_u64()]
-            let sv = s3d_eval_expr(prog, mut ctx, mut env, e.b, depth + 1u64)
+            let sv = s3d_eval_expr(prog, mut ctx, env_base, e.b, depth + 1u64)
             if op == "!" {
                 let n = s3d_type_lanes(sv.ty)
                 return s3d_vb(s3d_bool_of_lanes(n), sv.f0 == 0.0f32, sv.f1 == 0.0f32, sv.f2 == 0.0f32, sv.f3 == 0.0f32)
@@ -4844,42 +4950,42 @@ priv fn s3d_eval_expr(prog: view Shader3DProg, mut ctx: S3dExecCtx, mut env: Vec
         }
         S3D_E_BIN => {
             let op: view str = prog.names[e.a.to_u64()]
-            let lv = s3d_eval_expr(prog, mut ctx, mut env, e.b, depth + 1u64)
+            let lv = s3d_eval_expr(prog, mut ctx, env_base, e.b, depth + 1u64)
             if op == "&&" {
                 if lv.f0 == 0.0f32 { return s3d_vb(S3D_T_BOOL, false, false, false, false) }
-                let rv = s3d_eval_expr(prog, mut ctx, mut env, e.c, depth + 1u64)
+                let rv = s3d_eval_expr(prog, mut ctx, env_base, e.c, depth + 1u64)
                 return s3d_vb(S3D_T_BOOL, rv.f0 != 0.0f32, false, false, false)
             }
             if op == "||" {
                 if lv.f0 != 0.0f32 { return s3d_vb(S3D_T_BOOL, true, false, false, false) }
-                let rv = s3d_eval_expr(prog, mut ctx, mut env, e.c, depth + 1u64)
+                let rv = s3d_eval_expr(prog, mut ctx, env_base, e.c, depth + 1u64)
                 return s3d_vb(S3D_T_BOOL, rv.f0 != 0.0f32, false, false, false)
             }
-            let rv = s3d_eval_expr(prog, mut ctx, mut env, e.c, depth + 1u64)
+            let rv = s3d_eval_expr(prog, mut ctx, env_base, e.c, depth + 1u64)
             s3d_eval_bin(mut ctx, op, lv, rv)
         }
         S3D_E_CALL => {
             let nm: view str = prog.names[e.a.to_u64()]
             if (nm == "dFdx" || nm == "dpdx") && e.n >= 1u32 {
-                return s3d_eval_deriv(prog, mut ctx, mut env, prog.args[e.b.to_u64()], 0u8, depth)
+                return s3d_eval_deriv(prog, mut ctx, env_base, prog.args[e.b.to_u64()], 0u8, depth)
             }
             if (nm == "dFdy" || nm == "dpdy") && e.n >= 1u32 {
-                return s3d_eval_deriv(prog, mut ctx, mut env, prog.args[e.b.to_u64()], 1u8, depth)
+                return s3d_eval_deriv(prog, mut ctx, env_base, prog.args[e.b.to_u64()], 1u8, depth)
             }
             if nm == "fwidth" && e.n >= 1u32 {
-                return s3d_eval_deriv(prog, mut ctx, mut env, prog.args[e.b.to_u64()], 2u8, depth)
+                return s3d_eval_deriv(prog, mut ctx, env_base, prog.args[e.b.to_u64()], 2u8, depth)
             }
             if e.n <= 8u32 {
                 let z_val = s3d_vf(S3D_T_FLOAT, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
                 let av_stack: [S3dVal; 8] = [z_val; 8]
                 for ai in 0..e.n {
-                    av_stack[ai.to_u64()] = s3d_eval_expr(prog, mut ctx, mut env, prog.args[(e.b + ai).to_u64()], depth + 1u64)
+                    av_stack[ai.to_u64()] = s3d_eval_expr(prog, mut ctx, env_base, prog.args[(e.b + ai).to_u64()], depth + 1u64)
                 }
                 return s3d_eval_call_prefix(prog, mut ctx, e.a, nm, av_stack, e.n.to_u64(), depth)
             }
             let av_heap: Vec<S3dVal> = []
             for ai in 0..e.n {
-                av_heap.push(s3d_eval_expr(prog, mut ctx, mut env, prog.args[(e.b + ai).to_u64()], depth + 1u64))
+                av_heap.push(s3d_eval_expr(prog, mut ctx, env_base, prog.args[(e.b + ai).to_u64()], depth + 1u64))
             }
             s3d_eval_call(prog, mut ctx, e.a, nm, av_heap.view_of(), depth)
         }
@@ -4925,7 +5031,7 @@ priv fn s3d_apply_assign_op(cur: S3dVal, rhs: S3dVal, op: view str) -> S3dVal {
     s3d_vf(cur.ty, cur.f0 / d0, cur.f1 / d1, cur.f2 / d2, cur.f3 / d3)
 }
 
-priv fn s3d_exec_stmt(prog: view Shader3DProg, mut ctx: S3dExecCtx, mut env: Vec<S3dEnvVar>, sid: u32, depth: u64) -> (u8, S3dVal) {
+priv fn s3d_exec_stmt(prog: view Shader3DProg, mut ctx: S3dExecCtx, env_base: u64, sid: u32, depth: u64) -> (u8, S3dVal) {
     let zero = s3d_vf(S3D_T_FLOAT, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
     if sid == S3D_NONE || sid.to_u64() >= prog.stmts.len() || depth > S3D_MAX_DEPTH || ctx.steps > S3D_MAX_STEPS || ctx.discarded {
         return (if ctx.discarded { S3D_FLOW_DISCARD } else { S3D_FLOW_NEXT }, zero)
@@ -4935,7 +5041,7 @@ priv fn s3d_exec_stmt(prog: view Shader3DProg, mut ctx: S3dExecCtx, mut env: Vec
     match s.op {
         S3D_S_LET | S3D_S_VAR => {
             let v = if s.b != S3D_NONE {
-                s3d_eval_expr(prog, mut ctx, mut env, s.b, depth + 1u64)
+                s3d_eval_expr(prog, mut ctx, env_base, s.b, depth + 1u64)
             } else if s.n > 0u32 {
                 let base = ctx.arr_pool.len().to_u32()
                 for _i in 0..s.n { ctx.arr_pool.push(s3d_vf(s.ty, 0.0f32, 0.0f32, 0.0f32, 0.0f32)) }
@@ -4945,11 +5051,11 @@ priv fn s3d_exec_stmt(prog: view Shader3DProg, mut ctx: S3dExecCtx, mut env: Vec
             } else {
                 s3d_vf(s.ty, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
             }
-            env.push(S3dEnvVar { name_idx: s.a, val: v })
+            ctx.env_stack.push(S3dEnvVar { name_idx: s.a, val: v })
             (S3D_FLOW_NEXT, zero)
         }
         S3D_S_ASSIGN => {
-            let rhs = s3d_eval_expr(prog, mut ctx, mut env, s.b, depth + 1u64)
+            let rhs = s3d_eval_expr(prog, mut ctx, env_base, s.b, depth + 1u64)
             let op: view str = prog.names[s.c.to_u64()]
             let lhs = prog.exprs[s.a.to_u64()]
             if lhs.op == S3D_E_IDENT {
@@ -4958,8 +5064,8 @@ priv fn s3d_exec_stmt(prog: view Shader3DProg, mut ctx: S3dExecCtx, mut env: Vec
                     ctx.v_aux0 = s3d_apply_assign_op(ctx.v_aux0, rhs, op)
                 } else if lhs.c == 1u32 && lnm == "v_aux1" {
                     ctx.v_aux1 = s3d_apply_assign_op(ctx.v_aux1, rhs, op)
-                } else if s3d_find_var(env, lhs.a) is .Some(vi) {
-                    env[vi].val = s3d_apply_assign_op(env[vi].val, rhs, op)
+                } else if s3d_find_var(ctx.env_stack, env_base, lhs.a) is .Some(vi) {
+                    ctx.env_stack[vi].val = s3d_apply_assign_op(ctx.env_stack[vi].val, rhs, op)
                 }
             } else if lhs.op == S3D_E_MEMBER {
                 let field: view str = prog.names[lhs.b.to_u64()]
@@ -4970,16 +5076,16 @@ priv fn s3d_exec_stmt(prog: view Shader3DProg, mut ctx: S3dExecCtx, mut env: Vec
                         ctx.v_aux0 = s3d_apply_swizzle_assign(ctx.v_aux0, rhs, field, op)
                     } else if base_e.c == 1u32 && bnm == "v_aux1" {
                         ctx.v_aux1 = s3d_apply_swizzle_assign(ctx.v_aux1, rhs, field, op)
-                    } else if s3d_find_var(env, base_e.a) is .Some(vi) {
-                        env[vi].val = s3d_apply_swizzle_assign(env[vi].val, rhs, field, op)
+                    } else if s3d_find_var(ctx.env_stack, env_base, base_e.a) is .Some(vi) {
+                        ctx.env_stack[vi].val = s3d_apply_swizzle_assign(ctx.env_stack[vi].val, rhs, field, op)
                     }
                 } else if base_e.op == S3D_E_INDEX {
-                    let iv = s3d_eval_expr(prog, mut ctx, mut env, base_e.b, depth + 1u64)
-                    let idx_i = iv.f0.to_i32()
+                    let iv = s3d_eval_expr(prog, mut ctx, env_base, base_e.b, depth + 1u64)
+                    let idx_i = s3d_index_i32(iv)
                     let arr_e = prog.exprs[base_e.a.to_u64()]
                     if arr_e.op == S3D_E_IDENT {
-                        if s3d_find_var(env, arr_e.a) is .Some(vi) {
-                            let av = env[vi].val
+                        if s3d_find_var(ctx.env_stack, env_base, arr_e.a) is .Some(vi) {
+                            let av = ctx.env_stack[vi].val
                             if av.arr_len > 0u32 && av.ty != S3D_T_MAT3F && av.ty != S3D_T_MAT4F {
                                 let ci = std.num.clamp(idx_i, 0, (av.arr_len - 1u32).to_i32()).to_u64()
                                 let slot = av.arr_base.to_u64() + ci
@@ -4991,12 +5097,12 @@ priv fn s3d_exec_stmt(prog: view Shader3DProg, mut ctx: S3dExecCtx, mut env: Vec
                     }
                 }
             } else if lhs.op == S3D_E_INDEX {
-                let iv = s3d_eval_expr(prog, mut ctx, mut env, lhs.b, depth + 1u64)
-                let idx_i = iv.f0.to_i32()
+                let iv = s3d_eval_expr(prog, mut ctx, env_base, lhs.b, depth + 1u64)
+                let idx_i = s3d_index_i32(iv)
                 let base_e = prog.exprs[lhs.a.to_u64()]
                 if base_e.op == S3D_E_IDENT {
-                    if s3d_find_var(env, base_e.a) is .Some(vi) {
-                        let av = env[vi].val
+                    if s3d_find_var(ctx.env_stack, env_base, base_e.a) is .Some(vi) {
+                        let av = ctx.env_stack[vi].val
                         if av.arr_len > 0u32 && av.ty != S3D_T_MAT3F && av.ty != S3D_T_MAT4F {
                             let ci = std.num.clamp(idx_i, 0, (av.arr_len - 1u32).to_i32()).to_u64()
                             let slot = av.arr_base.to_u64() + ci
@@ -5015,33 +5121,33 @@ priv fn s3d_exec_stmt(prog: view Shader3DProg, mut ctx: S3dExecCtx, mut env: Vec
         }
         S3D_S_RET => {
             if s.a == S3D_NONE { (S3D_FLOW_RET, zero) }
-            else { (S3D_FLOW_RET, s3d_eval_expr(prog, mut ctx, mut env, s.a, depth + 1u64)) }
+            else { (S3D_FLOW_RET, s3d_eval_expr(prog, mut ctx, env_base, s.a, depth + 1u64)) }
         }
         S3D_S_BREAK => (S3D_FLOW_BREAK, zero),
         S3D_S_CONT => (S3D_FLOW_CONT, zero),
         S3D_S_EXPR => {
-            let _ = s3d_eval_expr(prog, mut ctx, mut env, s.a, depth + 1u64)
+            let _ = s3d_eval_expr(prog, mut ctx, env_base, s.a, depth + 1u64)
             (if ctx.discarded { S3D_FLOW_DISCARD } else { S3D_FLOW_NEXT }, zero)
         }
         S3D_S_IF => {
-            let cv = s3d_eval_expr(prog, mut ctx, mut env, s.a, depth + 1u64)
-            let save = env.len()
+            let cv = s3d_eval_expr(prog, mut ctx, env_base, s.a, depth + 1u64)
+            let save = ctx.env_stack.len()
             let r = if cv.f0 != 0.0f32 {
-                s3d_exec_stmt(prog, mut ctx, mut env, s.b, depth + 1u64)
+                s3d_exec_stmt(prog, mut ctx, env_base, s.b, depth + 1u64)
             } else if s.c != S3D_NONE {
-                s3d_exec_stmt(prog, mut ctx, mut env, s.c, depth + 1u64)
+                s3d_exec_stmt(prog, mut ctx, env_base, s.c, depth + 1u64)
             } else {
                 (S3D_FLOW_NEXT, zero)
             }
-            while env.len() > save { let _ = env.try_pop() }
+            ctx.env_stack.truncate(save)
             r
         }
         S3D_S_WHILE => {
             let iters: u64 = 0u64
             while iters < S3D_MAX_LOOP && ctx.steps < S3D_MAX_STEPS && !ctx.discarded {
-                let cv = s3d_eval_expr(prog, mut ctx, mut env, s.a, depth + 1u64)
+                let cv = s3d_eval_expr(prog, mut ctx, env_base, s.a, depth + 1u64)
                 if cv.f0 == 0.0f32 { break }
-                let (fl, rv) = s3d_exec_stmt(prog, mut ctx, mut env, s.b, depth + 1u64)
+                let (fl, rv) = s3d_exec_stmt(prog, mut ctx, env_base, s.b, depth + 1u64)
                 if fl == S3D_FLOW_RET || fl == S3D_FLOW_DISCARD { return (fl, rv) }
                 if fl == S3D_FLOW_BREAK { break }
                 iters += 1u64
@@ -5049,37 +5155,37 @@ priv fn s3d_exec_stmt(prog: view Shader3DProg, mut ctx: S3dExecCtx, mut env: Vec
             (if ctx.discarded { S3D_FLOW_DISCARD } else { S3D_FLOW_NEXT }, zero)
         }
         S3D_S_FOR => {
-            let save = env.len()
-            if s.d != S3D_NONE { let _ = s3d_exec_stmt(prog, mut ctx, mut env, s.d, depth + 1u64) }
+            let save = ctx.env_stack.len()
+            if s.d != S3D_NONE { let _ = s3d_exec_stmt(prog, mut ctx, env_base, s.d, depth + 1u64) }
             let iters: u64 = 0u64
             while iters < S3D_MAX_LOOP && ctx.steps < S3D_MAX_STEPS && !ctx.discarded {
                 if s.a != S3D_NONE {
-                    let cv = s3d_eval_expr(prog, mut ctx, mut env, s.a, depth + 1u64)
+                    let cv = s3d_eval_expr(prog, mut ctx, env_base, s.a, depth + 1u64)
                     if cv.f0 == 0.0f32 { break }
                 }
-                let (fl, rv) = s3d_exec_stmt(prog, mut ctx, mut env, s.b, depth + 1u64)
+                let (fl, rv) = s3d_exec_stmt(prog, mut ctx, env_base, s.b, depth + 1u64)
                 if fl == S3D_FLOW_RET || fl == S3D_FLOW_DISCARD {
-                    while env.len() > save { let _ = env.try_pop() }
+                    ctx.env_stack.truncate(save)
                     return (fl, rv)
                 }
                 if fl == S3D_FLOW_BREAK { break }
-                if s.c != S3D_NONE { let _ = s3d_exec_stmt(prog, mut ctx, mut env, s.c, depth + 1u64) }
+                if s.c != S3D_NONE { let _ = s3d_exec_stmt(prog, mut ctx, env_base, s.c, depth + 1u64) }
                 iters += 1u64
             }
-            while env.len() > save { let _ = env.try_pop() }
+            ctx.env_stack.truncate(save)
             (if ctx.discarded { S3D_FLOW_DISCARD } else { S3D_FLOW_NEXT }, zero)
         }
         S3D_S_BLOCK => {
-            let save = env.len()
+            let save = ctx.env_stack.len()
             let res = (S3D_FLOW_NEXT, zero)
             for i in 0..s.n {
-                let (fl, rv) = s3d_exec_stmt(prog, mut ctx, mut env, prog.list[(s.a + i).to_u64()], depth + 1u64)
+                let (fl, rv) = s3d_exec_stmt(prog, mut ctx, env_base, prog.list[(s.a + i).to_u64()], depth + 1u64)
                 if fl != S3D_FLOW_NEXT {
                     res = (fl, rv)
                     break
                 }
             }
-            while env.len() > save { let _ = env.try_pop() }
+            ctx.env_stack.truncate(save)
             res
         }
         _ => (S3D_FLOW_NEXT, zero),
@@ -5088,12 +5194,13 @@ priv fn s3d_exec_stmt(prog: view Shader3DProg, mut ctx: S3dExecCtx, mut env: Vec
 
 priv fn s3d_call_func(prog: view Shader3DProg, mut ctx: S3dExecCtx, fi: u64, args: [S3dVal], depth: u64) -> S3dVal {
     let f = prog.funcs[fi]
-    let env: Vec<S3dEnvVar> = Vec.with_capacity(f.params.len() + 8u64)
+    let env_base = ctx.env_stack.len()
     let lim = std.num.min(f.params.len(), args.len())
     for i in 0..lim {
-        env.push(S3dEnvVar { name_idx: f.params[i].name_idx, val: args[i] })
+        ctx.env_stack.push(S3dEnvVar { name_idx: f.params[i].name_idx, val: args[i] })
     }
-    let (fl, rv) = s3d_exec_stmt(prog, mut ctx, mut env, f.body, depth + 1u64)
+    let (fl, rv) = s3d_exec_stmt(prog, mut ctx, env_base, f.body, depth + 1u64)
+    ctx.env_stack.truncate(env_base)
     if fl == S3D_FLOW_RET { rv } else { s3d_vf(S3D_T_FLOAT, 0.0f32, 0.0f32, 0.0f32, 0.0f32) }
 }
 
@@ -5694,6 +5801,7 @@ pub fn Shader3DSlotMap.eval_vertex_ex_tang(
                 v_aux1: s3d_vf(S3D_T_VEC4F, 0.0f32, 0.0f32, 0.0f32, 0.0f32),
                 arr_pool: [],
                 mat_pool: [],
+                env_stack: [],
                 discarded: false,
                 deriv_mode: 0u8,
                 deriv_deltas: no_deriv,
@@ -5861,8 +5969,8 @@ priv fn s3d_has_shadow(sm: [f32], w: u32, h: u32) -> bool {
     w > 0u32 && h > 0u32 && sm.len() >= w.to_u64() * h.to_u64()
 }
 
-/// Evaluates `shade_3d` on CPU with optional shadow-map views so `sample_shadow(wpos)` honors its argument.
-pub fn Shader3DSlotMap.eval_fragment_ex_full_tang_env_shadow(
+/// Evaluates `shade_3d` on CPU with optional shadow-map views and caller-owned scratch buffers (zero per-pixel heap allocations after warm-up).
+pub fn Shader3DSlotMap.eval_fragment_ex_full_tang_env_shadow_scratch(
     m: view Shader3DSlotMap,
     id: fletch_core.Shader3DId,
     wpos: math.Vec3,
@@ -5889,6 +5997,7 @@ pub fn Shader3DSlotMap.eval_fragment_ex_full_tang_env_shadow(
     v_aux0: math.Vec4,
     v_aux1: math.Vec4,
     deriv_deltas: view S3dDerivDeltas,
+    mut scratch: Shader3DScratch,
 ) -> (f32, f32, f32, f32) {
     if !m.is_valid(id) { return color }
     let idx = id.id.to_u64()
@@ -5903,6 +6012,16 @@ pub fn Shader3DSlotMap.eval_fragment_ex_full_tang_env_shadow(
             }
             let has_shadow_map = s3d_has_shadow(shadow_map, shadow_atlas_w, shadow_atlas_h)
             let pv: view [S3dVal] = m.slots[idx].param_vals.view_of()
+            let arr_pool = move scratch.arr_pool; scratch.arr_pool = []
+            let mat_pool = move scratch.mat_pool; scratch.mat_pool = []
+            let deriv_x_trace = move scratch.deriv_x_trace; scratch.deriv_x_trace = []
+            let deriv_y_trace = move scratch.deriv_y_trace; scratch.deriv_y_trace = []
+            let env_stack = move scratch.env_stack; scratch.env_stack = []
+            arr_pool.clear()
+            mat_pool.clear()
+            deriv_x_trace.clear()
+            deriv_y_trace.clear()
+            env_stack.clear()
             let ctx = S3dExecCtx {
                 scene,
                 param_vals: pv,
@@ -5934,13 +6053,14 @@ pub fn Shader3DSlotMap.eval_fragment_ex_full_tang_env_shadow(
                 is_fs_stage: true,
                 v_aux0: s3d_vf(S3D_T_VEC4F, v_aux0.x, v_aux0.y, v_aux0.z, v_aux0.w),
                 v_aux1: s3d_vf(S3D_T_VEC4F, v_aux1.x, v_aux1.y, v_aux1.z, v_aux1.w),
-                arr_pool: [],
-                mat_pool: [],
+                arr_pool: move arr_pool,
+                mat_pool: move mat_pool,
+                env_stack: move env_stack,
                 discarded: false,
                 deriv_mode: 0u8,
                 deriv_deltas,
-                deriv_x_trace: [],
-                deriv_y_trace: [],
+                deriv_x_trace: move deriv_x_trace,
+                deriv_y_trace: move deriv_y_trace,
                 deriv_cursor: 0u64,
                 root_names: rnames,
                 steps: 0u64,
@@ -5966,6 +6086,7 @@ pub fn Shader3DSlotMap.eval_fragment_ex_full_tang_env_shadow(
                 ]
                 ctx.arr_pool.clear()
                 ctx.mat_pool.clear()
+                ctx.env_stack.clear()
                 ctx.discarded = false
                 ctx.steps = 0u64
                 ctx.deriv_mode = 2u8
@@ -5982,6 +6103,7 @@ pub fn Shader3DSlotMap.eval_fragment_ex_full_tang_env_shadow(
                 ]
                 ctx.arr_pool.clear()
                 ctx.mat_pool.clear()
+                ctx.env_stack.clear()
                 ctx.discarded = false
                 ctx.steps = 0u64
                 ctx.deriv_mode = 3u8
@@ -5999,7 +6121,13 @@ pub fn Shader3DSlotMap.eval_fragment_ex_full_tang_env_shadow(
                 ]
                 s3d_call_func(ref_p, mut ctx, ref_p.shade_idx.to_u64(), args, 0u64)
             }
-            if ctx.discarded { return (0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+            let discarded = ctx.discarded
+            scratch.arr_pool = move ctx.arr_pool
+            scratch.mat_pool = move ctx.mat_pool
+            scratch.deriv_x_trace = move ctx.deriv_x_trace
+            scratch.deriv_y_trace = move ctx.deriv_y_trace
+            scratch.env_stack = move ctx.env_stack
+            if discarded { return (0.0f32, 0.0f32, 0.0f32, 0.0f32) }
             let mx = scene.env_params[0]
             (
                 if std.f32.is_finite(r.f0) { std.f32.clamp(r.f0, 0.0f32, mx) } else { 0.0f32 },
@@ -6010,6 +6138,44 @@ pub fn Shader3DSlotMap.eval_fragment_ex_full_tang_env_shadow(
         }
         .None => color,
     }
+}
+
+/// Evaluates `shade_3d` on CPU with optional shadow-map views so `sample_shadow(wpos)` honors its argument.
+pub fn Shader3DSlotMap.eval_fragment_ex_full_tang_env_shadow(
+    m: view Shader3DSlotMap,
+    id: fletch_core.Shader3DId,
+    wpos: math.Vec3,
+    normal: math.Vec3,
+    world_tang: math.Vec4,
+    uv: math.Vec2,
+    color: (f32, f32, f32, f32),
+    scene: view Shader3DSceneUniforms,
+    albedo_tex: fletch_core.TextureId,
+    textures: view fletch_2d.TextureSlotMap,
+    shadow_val: f32,
+    shadow_map: view [f32],
+    shadow_atlas_w: u32,
+    shadow_atlas_h: u32,
+    shadow_cfg: view ShadowConfig,
+    csm_cfg: view CsmShadowConfig,
+    screen_uv: math.Vec2,
+    sky: Skybox3D,
+    has_ibl: bool,
+    env_map_tex: fletch_core.TextureId,
+    fog: Fog3D,
+    mat_ext: Material3DExt,
+    extra_lights: view ExtraLights3D,
+    v_aux0: math.Vec4,
+    v_aux1: math.Vec4,
+    deriv_deltas: view S3dDerivDeltas,
+) -> (f32, f32, f32, f32) {
+    let scratch = Shader3DScratch.new()
+    m.eval_fragment_ex_full_tang_env_shadow_scratch(
+        id, wpos, normal, world_tang, uv, color, scene, albedo_tex, textures, shadow_val,
+        shadow_map, shadow_atlas_w, shadow_atlas_h, shadow_cfg, csm_cfg,
+        screen_uv, sky, has_ibl, env_map_tex, fog, mat_ext, extra_lights, v_aux0, v_aux1, deriv_deltas,
+        mut scratch,
+    )
 }
 
 /// Evaluates `shade_3d` on CPU for `Headless.Software` fragment parity with screen UV, IBL, and extra lights.

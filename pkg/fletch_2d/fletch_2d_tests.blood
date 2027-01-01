@@ -2116,3 +2116,342 @@ test "B20 audit: sRGB bilinear huge UV, 0xN mipmaps, point-triangle NaN, and cir
     )
 }
 
+priv fn build_ttf_anchor_dos_bomb() -> Vec<u8> {
+    // < 1 KB TTF: G0 empty leaf (nc == 0); G1..G4 each hold 64 copies of previous glyph with !is_xy;
+    // G5 references G4 with !is_xy; 'A' (65) maps to G5. Without shared comp_budget this explodes to 64^4+ calls.
+    let num_glyphs: u16 = 6u16
+    let head: Vec<u8> = Vec.filled(54u64, 0u8)
+    head[12] = 0x5Fu8; head[13] = 0x0Fu8; head[14] = 0x3Cu8; head[15] = 0xF5u8
+    head[18] = 0x03u8; head[19] = 0xE8u8
+    head[50] = 0x00u8; head[51] = 0x01u8
+
+    let hhea: Vec<u8> = Vec.filled(36u64, 0u8)
+    hhea[0] = 0x00u8; hhea[1] = 0x01u8
+    hhea[4] = 0x03u8; hhea[5] = 0x20u8
+    hhea[6] = 0xFFu8; hhea[7] = 0x38u8
+    hhea[34] = 0x00u8; hhea[35] = num_glyphs.to_u8()
+
+    let maxp: Vec<u8> = Vec.filled(32u64, 0u8)
+    maxp[0] = 0x00u8; maxp[1] = 0x01u8
+    maxp[4] = 0x00u8; maxp[5] = num_glyphs.to_u8()
+
+    let hmtx: Vec<u8> = []
+    for _gi in 0..num_glyphs { push_u16_be(mut hmtx, 500u16); push_i16_be(mut hmtx, 0i16) }
+
+    let cmap: Vec<u8> = []
+    push_u16_be(mut cmap, 0u16); push_u16_be(mut cmap, 1u16)
+    push_u16_be(mut cmap, 3u16); push_u16_be(mut cmap, 1u16); push_u32_be(mut cmap, 12u32)
+    push_u16_be(mut cmap, 4u16); push_u16_be(mut cmap, 32u16); push_u16_be(mut cmap, 0u16)
+    push_u16_be(mut cmap, 4u16); push_u16_be(mut cmap, 4u16); push_u16_be(mut cmap, 1u16); push_u16_be(mut cmap, 0u16)
+    push_u16_be(mut cmap, 65u16); push_u16_be(mut cmap, 0xFFFFu16)
+    push_u16_be(mut cmap, 0u16)
+    push_u16_be(mut cmap, 65u16); push_u16_be(mut cmap, 0xFFFFu16)
+    push_i16_be(mut cmap, -60i16); push_i16_be(mut cmap, 1i16)
+    push_u16_be(mut cmap, 0u16); push_u16_be(mut cmap, 0u16)
+
+    let glyf: Vec<u8> = []
+    let offs: Vec<u32> = []
+    // G0: empty glyph (nc == 0, length 0).
+    offs.push(glyf.len().to_u32())
+    // G1..G4: compound glyphs with 24 !is_xy references to previous glyph (keeps file < 1 KB while unbudgeted fanout is 24^4 = 331,776).
+    for g in 1u16..5u16 {
+        offs.push(glyf.len().to_u32())
+        push_i16_be(mut glyf, -1i16)
+        push_i16_be(mut glyf, 0i16); push_i16_be(mut glyf, 0i16)
+        push_i16_be(mut glyf, 100i16); push_i16_be(mut glyf, 100i16)
+        for ci in 0u32..24u32 {
+            let f: u16 = if ci + 1u32 < 24u32 { 0x0020u16 } else { 0x0000u16 } // !is_xy, byte args, MORE
+            push_u16_be(mut glyf, f)
+            push_u16_be(mut glyf, g - 1u16)
+            glyf.push(0u8); glyf.push(0u8)
+        }
+    }
+    // G5: references G4 with !is_xy.
+    offs.push(glyf.len().to_u32())
+    push_i16_be(mut glyf, -1i16)
+    push_i16_be(mut glyf, 0i16); push_i16_be(mut glyf, 0i16)
+    push_i16_be(mut glyf, 100i16); push_i16_be(mut glyf, 100i16)
+    push_u16_be(mut glyf, 0x0000u16)
+    push_u16_be(mut glyf, 4u16)
+    glyf.push(0u8); glyf.push(0u8)
+    offs.push(glyf.len().to_u32())
+
+    let loca: Vec<u8> = []
+    for o in offs { push_u32_be(mut loca, o) }
+
+    let header_len: u32 = 12u32 + 7u32 * 16u32
+    let data: Vec<u8> = []
+    let off_cmap = header_len + data.len().to_u32()
+    for b in cmap { data.push(b) }; pad4(mut data)
+    let off_glyf = header_len + data.len().to_u32()
+    for b in glyf { data.push(b) }; pad4(mut data)
+    let off_head = header_len + data.len().to_u32()
+    for b in head { data.push(b) }; pad4(mut data)
+    let off_hhea = header_len + data.len().to_u32()
+    for b in hhea { data.push(b) }; pad4(mut data)
+    let off_hmtx = header_len + data.len().to_u32()
+    for b in hmtx { data.push(b) }; pad4(mut data)
+    let off_loca = header_len + data.len().to_u32()
+    for b in loca { data.push(b) }; pad4(mut data)
+    let off_maxp = header_len + data.len().to_u32()
+    for b in maxp { data.push(b) }; pad4(mut data)
+
+    let out: Vec<u8> = []
+    push_u32_be(mut out, 0x00010000u32)
+    push_u16_be(mut out, 7u16); push_u16_be(mut out, 64u16); push_u16_be(mut out, 2u16); push_u16_be(mut out, 48u16)
+    push_tag(mut out, 'c', 'm', 'a', 'p'); push_u32_be(mut out, 0u32); push_u32_be(mut out, off_cmap); push_u32_be(mut out, cmap.len().to_u32())
+    push_tag(mut out, 'g', 'l', 'y', 'f'); push_u32_be(mut out, 0u32); push_u32_be(mut out, off_glyf); push_u32_be(mut out, glyf.len().to_u32())
+    push_tag(mut out, 'h', 'e', 'a', 'd'); push_u32_be(mut out, 0u32); push_u32_be(mut out, off_head); push_u32_be(mut out, head.len().to_u32())
+    push_tag(mut out, 'h', 'h', 'e', 'a'); push_u32_be(mut out, 0u32); push_u32_be(mut out, off_hhea); push_u32_be(mut out, hhea.len().to_u32())
+    push_tag(mut out, 'h', 'm', 't', 'x'); push_u32_be(mut out, 0u32); push_u32_be(mut out, off_hmtx); push_u32_be(mut out, hmtx.len().to_u32())
+    push_tag(mut out, 'l', 'o', 'c', 'a'); push_u32_be(mut out, 0u32); push_u32_be(mut out, off_loca); push_u32_be(mut out, loca.len().to_u32())
+    push_tag(mut out, 'm', 'a', 'x', 'p'); push_u32_be(mut out, 0u32); push_u32_be(mut out, off_maxp); push_u32_be(mut out, maxp.len().to_u32())
+    for b in data { out.push(b) }
+    out
+}
+
+priv fn build_gpos_fmt2_class0_sfnt(include_maxp: bool) -> Vec<u8> {
+    // GPOS PairPos Format 2: gid 1 -> class 1; ClassDef2 maps gid 2 -> class 1 and explicitly gid 4 -> class 0.
+    // Matrix row 1: col 0 = -60, col 1 = -80.
+    let gpos: Vec<u8> = []
+    push_u16_be(mut gpos, 1u16); push_u16_be(mut gpos, 0u16)
+    push_u16_be(mut gpos, 10u16); push_u16_be(mut gpos, 0u16); push_u16_be(mut gpos, 10u16)
+    push_u16_be(mut gpos, 1u16); push_u16_be(mut gpos, 4u16)
+    push_u16_be(mut gpos, 2u16); push_u16_be(mut gpos, 0u16); push_u16_be(mut gpos, 1u16); push_u16_be(mut gpos, 8u16)
+    // PairPos fmt 2 @22 (16B header + 4*2=8B matrix = 24B -> cov @46)
+    push_u16_be(mut gpos, 2u16)
+    push_u16_be(mut gpos, 24u16) // cov @46
+    push_u16_be(mut gpos, 0x0004u16); push_u16_be(mut gpos, 0u16)
+    push_u16_be(mut gpos, 30u16) // cd1 @52
+    push_u16_be(mut gpos, 38u16) // cd2 @60
+    push_u16_be(mut gpos, 2u16); push_u16_be(mut gpos, 2u16)
+    push_u16_be(mut gpos, 0u16); push_u16_be(mut gpos, 0u16) // row 0
+    push_u16_be(mut gpos, 0xFFC4u16); push_u16_be(mut gpos, 0xFFB0u16) // row 1: -60, -80
+    // Coverage fmt 1 @46 (6B): [gid 1]
+    push_u16_be(mut gpos, 1u16); push_u16_be(mut gpos, 1u16); push_u16_be(mut gpos, 1u16)
+    // ClassDef1 fmt 1 @52 (8B): start=1, count=1 -> [1]
+    push_u16_be(mut gpos, 1u16); push_u16_be(mut gpos, 1u16); push_u16_be(mut gpos, 1u16); push_u16_be(mut gpos, 1u16)
+    // ClassDef2 fmt 2 @60 (16B): 2 ranges: gid 2..=2 -> 1, gid 4..=4 -> 0
+    push_u16_be(mut gpos, 2u16); push_u16_be(mut gpos, 2u16)
+    push_u16_be(mut gpos, 2u16); push_u16_be(mut gpos, 2u16); push_u16_be(mut gpos, 1u16)
+    push_u16_be(mut gpos, 4u16); push_u16_be(mut gpos, 4u16); push_u16_be(mut gpos, 0u16)
+
+    let out: Vec<u8> = []
+    let n_tbl: u16 = if include_maxp { 2u16 } else { 1u16 }
+    let gpos_off: u32 = 12u32 + n_tbl.to_u32() * 16u32
+    push_u32_be(mut out, 0x00010000u32)
+    push_u16_be(mut out, n_tbl); push_u16_be(mut out, 16u16); push_u16_be(mut out, 0u16); push_u16_be(mut out, 0u16)
+    push_u32_be(mut out, 0x47504F53u32); push_u32_be(mut out, 0u32)
+    push_u32_be(mut out, gpos_off); push_u32_be(mut out, gpos.len().to_u32())
+    if include_maxp {
+        let maxp_off = gpos_off + gpos.len().to_u32()
+        push_u32_be(mut out, 0x6D617870u32); push_u32_be(mut out, 0u32)
+        push_u32_be(mut out, maxp_off); push_u32_be(mut out, 6u32)
+    }
+    for b in gpos { out.push(b) }
+    if include_maxp {
+        push_u32_be(mut out, 0x00005000u32)
+        push_u16_be(mut out, 5u16) // numGlyphs = 5 (gids 0..4)
+    }
+    out
+}
+
+priv fn build_gpos_fmt2_large_cd1_sfnt() -> Vec<u8> {
+    // 80 covered left glyphs (gids 0..79) and ClassDef1 covering 4096 glyphs (gids 0..4095 -> class 1).
+    // Previously `steps += cd1.len()` inside the `cov` loop burned 80*4096 = 327,680 > MAX_OT_STEPS (262,144).
+    let gpos: Vec<u8> = []
+    push_u16_be(mut gpos, 1u16); push_u16_be(mut gpos, 0u16)
+    push_u16_be(mut gpos, 10u16); push_u16_be(mut gpos, 0u16); push_u16_be(mut gpos, 10u16)
+    push_u16_be(mut gpos, 1u16); push_u16_be(mut gpos, 4u16)
+    push_u16_be(mut gpos, 2u16); push_u16_be(mut gpos, 0u16); push_u16_be(mut gpos, 1u16); push_u16_be(mut gpos, 8u16)
+    // PairPos fmt 2 @22 (header 16B + matrix 8B = 24B -> cov @46)
+    let cov_len: u16 = 4u16 + 80u16 * 2u16 // 164B -> cd1 @210
+    let cd1_off: u16 = 24u16 + cov_len
+    let cd2_off: u16 = cd1_off + 10u16
+    push_u16_be(mut gpos, 2u16)
+    push_u16_be(mut gpos, 24u16)
+    push_u16_be(mut gpos, 0x0004u16); push_u16_be(mut gpos, 0u16)
+    push_u16_be(mut gpos, cd1_off)
+    push_u16_be(mut gpos, cd2_off)
+    push_u16_be(mut gpos, 2u16); push_u16_be(mut gpos, 2u16)
+    push_u16_be(mut gpos, 0u16); push_u16_be(mut gpos, 0u16)
+    push_u16_be(mut gpos, 0u16); push_u16_be(mut gpos, 0xFFB0u16) // row 1 col 1 = -80
+    // Coverage fmt 1: 80 glyphs 0..79
+    push_u16_be(mut gpos, 1u16); push_u16_be(mut gpos, 80u16)
+    for g in 0u16..80u16 { push_u16_be(mut gpos, g) }
+    // ClassDef1 fmt 2: range 0..=4095 -> class 1
+    push_u16_be(mut gpos, 2u16); push_u16_be(mut gpos, 1u16)
+    push_u16_be(mut gpos, 0u16); push_u16_be(mut gpos, 4095u16); push_u16_be(mut gpos, 1u16)
+    // ClassDef2 fmt 2: range 100..=100 -> class 1
+    push_u16_be(mut gpos, 2u16); push_u16_be(mut gpos, 1u16)
+    push_u16_be(mut gpos, 100u16); push_u16_be(mut gpos, 100u16); push_u16_be(mut gpos, 1u16)
+
+    let out: Vec<u8> = []
+    push_u32_be(mut out, 0x00010000u32)
+    push_u16_be(mut out, 1u16); push_u16_be(mut out, 16u16); push_u16_be(mut out, 0u16); push_u16_be(mut out, 0u16)
+    push_u32_be(mut out, 0x47504F53u32); push_u32_be(mut out, 0u32)
+    push_u32_be(mut out, 28u32); push_u32_be(mut out, gpos.len().to_u32())
+    for b in gpos { out.push(b) }
+    out
+}
+
+priv layer NoopDraw2D: Draw {
+    fn width() -> u32 { 64u32 }
+    fn height() -> u32 { 64u32 }
+    fn clear(_c: fletch_core.Rgba) {}
+    fn begin_mode_2d(_camera: fletch_core.Camera2D) {}
+    fn end_mode_2d() {}
+    fn push_triangle(_v0: Vertex2D, _v1: Vertex2D, _v2: Vertex2D, _texture: fletch_core.TextureId) {}
+    fn push_quad(_v0: Vertex2D, _v1: Vertex2D, _v2: Vertex2D, _v3: Vertex2D, _texture: fletch_core.TextureId) {}
+    fn push_mesh(_vertices: [Vertex2D], _indices: [u32], _texture: fletch_core.TextureId) {}
+    fn flush() {}
+    fn load_texture_from_image(_img: image.Image) -> fletch_core.TextureId { fletch_core.TextureId.NONE }
+    fn load_texture_srgb(_img: image.Image) -> fletch_core.TextureId { fletch_core.TextureId.NONE }
+    fn supports_compressed_texture(_format: fletch_core.CompressedTextureFormat) -> bool { false }
+    fn load_texture_compressed(_w: u32, _h: u32, _fmt: fletch_core.CompressedTextureFormat, _mb: [u8], _mo: [u64], _ms: [u64]) -> fletch_core.TextureId { fletch_core.TextureId.NONE }
+    fn update_texture(_id: fletch_core.TextureId, _img: image.Image) -> bool { false }
+    fn update_texture_rec(_id: fletch_core.TextureId, _rec: fletch_core.Rect, _px: [u8]) -> bool { false }
+    fn set_texture_filter(_id: fletch_core.TextureId, _filter: fletch_core.TextureFilter) {}
+    fn set_texture_wrap(_id: fletch_core.TextureId, _wrap: fletch_core.TextureWrap) {}
+    fn set_texture_anisotropy(_id: fletch_core.TextureId, _max_aniso: u32) {}
+    fn gen_texture_mipmaps(_id: fletch_core.TextureId) -> bool { false }
+    fn unload_texture(_id: fletch_core.TextureId) -> bool { false }
+    fn is_texture_valid(_id: fletch_core.TextureId) -> bool { false }
+    fn begin_blend_mode(_mode: fletch_core.BlendMode) {}
+    fn end_blend_mode() {}
+    fn clear_stencil(_val: u8) {}
+    fn set_stencil_mode(_mode: StencilMode) {}
+    fn stencil_mode() -> StencilMode { .Off }
+    fn begin_scissor_mode(_x: i32, _y: i32, _w: i32, _h: i32) {}
+    fn end_scissor_mode() {}
+    fn load_render_texture(_w: u32, _h: u32) -> fletch_core.RenderTextureId { fletch_core.RenderTextureId.NONE }
+    fn load_render_texture_msaa(_w: u32, _h: u32, _s: u32) -> fletch_core.RenderTextureId { fletch_core.RenderTextureId.NONE }
+    fn load_render_texture_hdr(_w: u32, _h: u32, _s: u32) -> fletch_core.RenderTextureId { fletch_core.RenderTextureId.NONE }
+    fn copy_render_texture_depth(_src: fletch_core.RenderTextureId, _dst: fletch_core.RenderTextureId) -> bool { false }
+    fn copy_render_texture_color(_src: fletch_core.RenderTextureId, _dst: fletch_core.RenderTextureId) -> bool { false }
+    fn unload_render_texture(_rt: fletch_core.RenderTextureId) -> bool { false }
+    fn is_render_texture_valid(_rt: fletch_core.RenderTextureId) -> bool { false }
+    fn begin_texture_mode(_rt: fletch_core.RenderTextureId) {}
+    fn end_texture_mode() {}
+    fn load_shader_wgsl(_id: str, _source: str) -> fletch_core.ShaderId fails { ShaderError } { fail ShaderError.InvalidShader }
+    fn unload_shader(_id: fletch_core.ShaderId) -> bool { false }
+    fn is_shader_valid(_id: fletch_core.ShaderId) -> bool { false }
+    fn set_shader_f32(_id: fletch_core.ShaderId, _name: str, _value: f32) -> bool { false }
+    fn set_shader_vec2(_id: fletch_core.ShaderId, _name: str, _v: math.Vec2) -> bool { false }
+    fn set_shader_vec3(_id: fletch_core.ShaderId, _name: str, _v: math.Vec3) -> bool { false }
+    fn set_shader_vec4(_id: fletch_core.ShaderId, _name: str, _v: math.Vec4) -> bool { false }
+    fn set_shader_color(_id: fletch_core.ShaderId, _name: str, _c: fletch_core.Rgba) -> bool { false }
+    fn draw_shader(_id: fletch_core.ShaderId, _time: f32, _seed: f32) {}
+    fn draw_shader_quad(_id: fletch_core.ShaderId, _dst: fletch_core.RectF, _time: f32, _seed: f32) {}
+    fn draw_shader_texture(_id: fletch_core.ShaderId, _tex: fletch_core.TextureId, _dst: fletch_core.RectF, _time: f32, _seed: f32) {}
+    fn draw_shader_texture_depth(_id: fletch_core.ShaderId, _tex: fletch_core.TextureId, _dtex: fletch_core.TextureId, _dst: fletch_core.RectF, _time: f32, _seed: f32) {}
+    fn draw_shader_quads(_id: fletch_core.ShaderId, _tex: fletch_core.TextureId, _quads: [ShaderQuad2D], _time: f32, _seed: f32) {}
+    fn set_shader_aux_texture(_slot: u32, _tex: fletch_core.TextureId) {}
+    fn clear_shader_aux_textures() {}
+    fn draw_postfx(_pass: PostFxPass, _tex: fletch_core.TextureId, _dst: fletch_core.RectF, _time: f32) {}
+    fn draw_postfx_depth(_pass: PostFxPass, _ctex: fletch_core.TextureId, _dtex: fletch_core.TextureId, _dst: fletch_core.RectF, _time: f32) {}
+}
+
+test "PR-B P0 TTF: empty-leaf compound anchor chain terminates cleanly under shared comp_budget" {
+    let bomb = build_ttf_anchor_dos_bomb()
+    assert bomb.len() < 1024u64
+    let rejected = try {
+        let _a = build_font_atlas(bomb, 32.0f32, [65u32])?
+        false
+    } catch {
+        TtfError.InvalidGlyph => true,
+        TtfError.Truncated | TtfError.BadMagic | TtfError.MissingTable | TtfError.UnsupportedFormat | TtfError.AtlasFull => false,
+    }
+    assert rejected
+}
+
+test "PR-B text_layout: OOB glyph_index guard and GPOS Format 2 class-0 + large ClassDef1" {
+    // 1. GPOS Format 2 preserves implicit class-0 right glyphs (with maxp) and explicit class-0 glyphs (without maxp).
+    let g_with_maxp = parse_gpos_kerning(build_gpos_fmt2_class0_sfnt(true), 1000u16, 25.0f32)?
+    assert g_with_maxp.len() == 5u64 // (1,0), (1,1), (1,3), (1,4) from class 0 + (1,2) from class 1
+    let seen_c0: u64 = 0u64
+    for p in g_with_maxp {
+        if p.left_glyph == 1u16 && (p.right_glyph == 0u16 || p.right_glyph == 1u16 || p.right_glyph == 3u16 || p.right_glyph == 4u16) {
+            assert approx_eq(p.x_advance, -1.5f32, 0.01f32)
+            seen_c0 += 1u64
+        }
+    }
+    assert seen_c0 == 4u64
+
+    let g_no_maxp = parse_gpos_kerning(build_gpos_fmt2_class0_sfnt(false), 1000u16, 25.0f32)?
+    assert g_no_maxp.len() == 2u64 // explicit class-0 (1,4) + class-1 (1,2)
+    let saw_explicit_0 = false
+    for p in g_no_maxp {
+        if p.left_glyph == 1u16 && p.right_glyph == 4u16 && approx_eq(p.x_advance, -1.5f32, 0.01f32) {
+            saw_explicit_0 = true
+        }
+    }
+    assert saw_explicit_0
+
+    // 2. Large ClassDef1 no longer burns MAX_OT_STEPS prematurely across 80 covered glyphs.
+    let g_big = parse_gpos_kerning(build_gpos_fmt2_large_cd1_sfnt(), 1000u16, 25.0f32)?
+    assert g_big.len() == 80u64
+
+    // 3. draw_text_layout safely skips out-of-range glyph_index instead of panicking.
+    let atlas = FontAtlas {
+        size_px: 16.0f32, ascent: 12.0f32, descent: -4.0f32, line_gap: 0.0f32, line_height: 16.0f32,
+        glyphs: [], ascii_map: [TTF_NO_GLYPH; 128], kerning: [],
+        atlas_image: gen_image_color(1u32, 1u32, fletch_core.BLANK),
+        texture: fletch_core.TextureId.NONE, pages: [], page_textures: [],
+    }
+    let layout = TextLayout {
+        line_count: 1u32,
+        line_widths: [8.0f32],
+        glyphs: [PositionedGlyph { codepoint: 65u32, x: 0.0f32, y: 0.0f32, line: 0u32, glyph_index: 999u32, is_mark: false }],
+        bounds: math.Vec2.new(8.0f32, 16.0f32),
+    }
+    provide { Draw = NoopDraw2D } {
+        draw_text_layout(atlas, layout, fletch_core.RectF.new(0.0f32, 0.0f32, 32.0f32, 32.0f32), fletch_core.WHITE)
+    }
+}
+
+test "PR-B shapes, shader_cpu, path2d, shader_bridge, and framebuffer hardening" {
+    // 1. shapes: non-finite radius/endpoints cannot trap or emit NaN vertices.
+    assert auto_circle_segments(std.f32.NAN) == 12u32
+    assert auto_circle_segments(std.f32.INFINITY) == 12u32
+    assert auto_circle_segments(1.0e20f32) == 64u32
+    let q_inf = thick_line_vertices(math.Vec2.new(std.f32.INFINITY, 0.0f32), math.Vec2.ZERO, 2.0f32, fletch_core.WHITE)
+    assert q_inf.0.pos.is_finite() && q_inf.1.pos.is_finite() && q_inf.2.pos.is_finite() && q_inf.3.pos.is_finite()
+    let q_big = thick_line_vertices(math.Vec2.new(1.0e30f32, 0.0f32), math.Vec2.new(-1.0e30f32, 0.0f32), 2.0f32, fletch_core.WHITE)
+    assert q_big.0.pos.is_finite() && q_big.1.pos.is_finite() && q_big.2.pos.is_finite() && q_big.3.pos.is_finite()
+
+    // 2. shader_cpu: non-finite dst rects return cleanly without float-to-int trap.
+    let prog = parse_textured_wgsl("fn shade(uv: vec2f, px: vec2f) -> vec4f { return vec4f(uv.x, uv.y, px.x * 0.0, 1.0); }\n")?
+    let sm = ShaderSlotMap.new()
+    let sid = sm.load_wgsl("prb_wgsl_dst", "fn shade(uv: vec2f, px: vec2f) -> vec4f { return vec4f(uv.x, uv.y, px.x * 0.0, 1.0); }\n")?
+    let .Some((sc, vals)) = sm.schema_and_vals(sid) else { assert false; return }
+    let textures = TextureSlotMap.new()
+    let fb = Framebuffer.new(8u32, 8u32)
+    let empty_sh: [f32] = []
+    assert eval_textured_wgsl_to_fb_full_aux(prog, sc, vals, textures, fletch_core.TextureId.NONE, fletch_core.TextureId.NONE, fletch_core.TextureId.NONE, [fletch_core.TextureId.NONE; 4], empty_sh, 0u32, 0u32, fletch_core.RectF.new(std.f32.NAN, 0.0f32, std.f32.INFINITY, 4.0f32), 0.0f32, 1.0f32, math.Vec2.ZERO, 0.0f32, mut fb)
+    assert eval_textured_wgsl_to_fb_full_aux(prog, sc, vals, textures, fletch_core.TextureId.NONE, fletch_core.TextureId.NONE, fletch_core.TextureId.NONE, [fletch_core.TextureId.NONE; 4], empty_sh, 0u32, 0u32, fletch_core.RectF.new(-1.0e30f32, -1.0e30f32, 1.0e38f32, 1.0e38f32), 0.0f32, 1.0f32, math.Vec2.ZERO, 0.0f32, mut fb)
+
+    // 3. shader_bridge: WGSL sample_depth/sample_shadow use exact floor+i32 clamped point sampling.
+    let wgsl = sm.emit_wgsl_2d_source(sid)?
+    assert wgsl.contains("let ix = clamp(i32(floor(c.x * f32(dim.x))), 0, max(dim.x - 1, 0));")
+    assert wgsl.contains("textureLoad(_depth_tex, vec2i(ix, iy), 0)")
+    assert wgsl.contains("textureLoad(_shadow_tex, vec2i(ix, iy), 0)")
+
+    // 4. path2d: crossing diagonals hit hard fill triangle cap instead of OOM.
+    let p = Path2D.new()
+    for i in 0..80u32 {
+        let fi = i.to_f32() * 2.0f32
+        p.move_to(fi, 0.0f32); p.line_to(fi + 1.0f32, 0.0f32); p.line_to(fi + 1.0f32, 200.0f32); p.line_to(fi, 200.0f32); p.close()
+        p.move_to(0.0f32, fi); p.line_to(200.0f32, fi + 1.0f32); p.line_to(200.0f32, fi + 2.0f32); p.line_to(0.0f32, fi + 1.0f32); p.close()
+    }
+    let ps = PathScratch.new()
+    path2d_tessellate_fill_into(p, .NonZero, fletch_core.WHITE, mut ps)
+    assert ps.gpu_indices.len() > 0u64 && ps.gpu_indices.len() <= PATH2D_MAX_FILL_TRIS * 3u64
+
+    // 5. Framebuffer.new / new_hdr reject overflowing/oversized dimensions cleanly without panic.
+    let bad_fb = Framebuffer.new(0xFFFFFFFFu32, 0xFFFFFFFFu32)
+    let bad_hdr = Framebuffer.new_hdr(0xFFFFFFFFu32, 0xFFFFFFFFu32)
+    assert bad_fb.width == 0u32 && bad_fb.pixels.len() == 0u64
+    assert bad_hdr.width == 0u32 && bad_hdr.pixels.len() == 0u64 && bad_hdr.hdr_pixels.len() == 0u64
+}
+

@@ -839,8 +839,9 @@ priv fn collect_glyph_edges(
         if !is_xy && arg1 >= 0 && arg2 >= 0 {
             let p_pts: Vec<(f32, f32)> = []
             let c_pts: Vec<(f32, f32)> = []
-            collect_compound_anchor_pts(bytes, loca, glyf, loca_format, num_glyphs, gid, xform, depth + 1u32, comp_count - 1u32, mut p_pts)
-            collect_glyph_points_only(bytes, loca, glyf, loca_format, num_glyphs, sub_gid, combined, depth + 1u32, mut c_pts)
+            collect_compound_anchor_pts(bytes, loca, glyf, loca_format, num_glyphs, gid, xform, depth + 1u32, comp_count - 1u32, mut comp_budget, mut p_pts)
+            collect_glyph_points_only(bytes, loca, glyf, loca_format, num_glyphs, sub_gid, combined, depth + 1u32, mut comp_budget, mut c_pts)
+            if comp_budget == 0u32 { fail TtfError.InvalidGlyph }
             let p_i = arg1.to_u64()
             let c_i = arg2.to_u64()
             if p_i < p_pts.len() && c_i < c_pts.len() {
@@ -867,9 +868,11 @@ priv fn collect_glyph_points_only(
     gid: u16,
     xform: TtfAffine2D,
     depth: u32,
+    mut comp_budget: u32,
     mut out_pts: Vec<(f32, f32)>,
 ) {
-    if depth > MAX_COMPOUND_DEPTH || out_pts.len() >= MAX_GLYPH_POINTS { return }
+    if depth > MAX_COMPOUND_DEPTH || out_pts.len() >= MAX_GLYPH_POINTS || comp_budget == 0u32 { return }
+    comp_budget -= 1u32
     let span_opt: Option<(u64, u64)> = try {
         glyph_bounds(bytes, loca, glyf, loca_format, num_glyphs, gid)?
     } catch {
@@ -880,7 +883,7 @@ priv fn collect_glyph_points_only(
     let nc_i = (try read_i16_be(bytes, g_start)).ok() ?? 0i16
     if nc_i == 0i16 { return }
     if nc_i < 0i16 {
-        collect_compound_anchor_pts(bytes, loca, glyf, loca_format, num_glyphs, gid, xform, depth + 1u32, MAX_GLYPH_COMPONENTS, mut out_pts)
+        collect_compound_anchor_pts(bytes, loca, glyf, loca_format, num_glyphs, gid, xform, depth + 1u32, MAX_GLYPH_COMPONENTS, mut comp_budget, mut out_pts)
         return
     }
     let nc = nc_i.to_u64()
@@ -949,9 +952,10 @@ priv fn collect_compound_anchor_pts(
     xform: TtfAffine2D,
     depth: u32,
     stop_before: u32,
+    mut comp_budget: u32,
     mut out_pts: Vec<(f32, f32)>,
 ) {
-    if depth > MAX_COMPOUND_DEPTH || stop_before == 0u32 { return }
+    if depth > MAX_COMPOUND_DEPTH || stop_before == 0u32 || comp_budget == 0u32 { return }
     let span_opt: Option<(u64, u64)> = try {
         glyph_bounds(bytes, loca, glyf, loca_format, num_glyphs, parent_gid)?
     } catch {
@@ -960,6 +964,8 @@ priv fn collect_compound_anchor_pts(
     let .Some((g_start, g_end)) = span_opt else { return }
     let pos = g_start + 10u64
     for _idx in 0..stop_before {
+        if comp_budget == 0u32 { return }
+        comp_budget -= 1u32
         if pos + 4u64 > g_end { return }
         let flags = (try read_u16_be(bytes, pos)).ok() ?? 0u16
         let sub_gid = (try read_u16_be(bytes, pos + 2u64)).ok() ?? 0u16
@@ -1017,7 +1023,8 @@ priv fn collect_compound_anchor_pts(
         }
         let combined = xform.compose(child)
         let sub_start = out_pts.len()
-        collect_glyph_points_only(bytes, loca, glyf, loca_format, num_glyphs, sub_gid, combined, depth + 1u32, mut out_pts)
+        collect_glyph_points_only(bytes, loca, glyf, loca_format, num_glyphs, sub_gid, combined, depth + 1u32, mut comp_budget, mut out_pts)
+        if comp_budget == 0u32 { return }
         if !is_xy && arg1 >= 0 && arg2 >= 0 {
             let p_i = arg1.to_u64()
             let c_i = sub_start + arg2.to_u64()
