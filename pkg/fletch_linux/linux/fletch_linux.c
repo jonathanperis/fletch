@@ -3374,6 +3374,27 @@ static int32_t fletch_linux_wait_child(pid_t pid, int64_t deadline_ms, int *out_
     }
 }
 
+static size_t linux_utf8_trim_trailing_incomplete(const uint8_t *buf, size_t len) {
+    if (len == 0u) return 0u;
+    size_t i = len;
+    size_t cont = 0u;
+    while (i > 0u && cont < 3u && (buf[i - 1u] & 0xC0u) == 0x80u) {
+        i -= 1u;
+        cont += 1u;
+    }
+    if (i == 0u) return 0u;
+    uint8_t lead = buf[i - 1u];
+    size_t need = 1u;
+    if ((lead & 0x80u) == 0x00u) need = 1u;
+    else if ((lead & 0xE0u) == 0xC0u) need = 2u;
+    else if ((lead & 0xF0u) == 0xE0u) need = 3u;
+    else if ((lead & 0xF8u) == 0xF0u) need = 4u;
+    else return i - 1u;
+    size_t have = len - (i - 1u);
+    if (have < need) return i - 1u;
+    return len;
+}
+
 static int32_t fletch_linux_run_capture(char *const argv[], uint8_t *out, size_t cap, int32_t *out_len) {
     *out_len = 0;
     int pfd[2];
@@ -3402,6 +3423,7 @@ static int32_t fletch_linux_run_capture(char *const argv[], uint8_t *out, size_t
     int64_t deadline_ms = fletch_linux_mono_ms() + 2000;
     size_t got = 0u;
     int timed_out = 0;
+    int truncated = 0;
     while (got < cap) {
         int64_t rem = deadline_ms - fletch_linux_mono_ms();
         if (rem <= 0) { timed_out = 1; break; }
@@ -3421,6 +3443,18 @@ static int32_t fletch_linux_run_capture(char *const argv[], uint8_t *out, size_t
             break;
         }
     }
+    if (!timed_out && got == cap && cap > 0u) {
+        int64_t rem = deadline_ms - fletch_linux_mono_ms();
+        if (rem > 0) {
+            struct pollfd p = { .fd = pfd[0], .events = POLLIN, .revents = 0 };
+            int pr = poll(&p, 1, (int)(rem > 100 ? 100 : rem));
+            if (pr > 0) {
+                uint8_t probe = 0u;
+                ssize_t pn = read(pfd[0], &probe, 1u);
+                if (pn > 0) truncated = 1;
+            }
+        }
+    }
     (void)close(pfd[0]);
     int status = 0;
     if (timed_out) {
@@ -3428,10 +3462,15 @@ static int32_t fletch_linux_run_capture(char *const argv[], uint8_t *out, size_t
         while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
         return 0;
     }
-    if (!fletch_linux_wait_child(pid, deadline_ms, &status)) return 0;
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return 0;
-    if (got == cap && cap > 0u) {
-        got = linux_utf8_trunc_len((const char *)out, got, cap);
+    if (!fletch_linux_wait_child(pid, deadline_ms, &status)) {
+        if (!truncated) return 0;
+    }
+    if (!truncated) {
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return 0;
+    } else {
+        /* Early pipe close after filling cap may terminate child with SIGPIPE or EPIPE exit. */
+        if (WIFEXITED(status) && WEXITSTATUS(status) == 127) return 0;
+        got = linux_utf8_trim_trailing_incomplete(out, got);
     }
     *out_len = (got > (size_t)INT32_MAX) ? INT32_MAX : (int32_t)got;
     return 1;

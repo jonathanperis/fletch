@@ -94,7 +94,7 @@ Always account for **total transfer** (`.wasm` plus shared modular JS host modul
 | `terra_bot_web.wasm` | `872,305 B` | `364,915 B` | **0** | Playable 3D alpine sandbox (flagship) |
 | `collision_arena_web.wasm` | `928,626 B` | `394,138 B` | **0** | 4-scenario 3D physics & CCD showcase (flagship) |
 | `lantern_hollow_web.wasm` | `816,692 B` | `339,879 B` | **0** | 2D craft showcase: ShaderQuad2D, stencil, sample_screen, sample_aux (flagship) |
-| `fletch_web.wasm` | `1,508,530 B` | `582,588 B` | **0** | PBR diorama + GPU skeletal skinning harness (CI harness) |
+| `fletch_web.wasm` | `1,509,355 B` | `583,021 B` | **0** | PBR diorama + GPU skeletal skinning harness (CI harness) |
 | `bridge.mjs` *(initial WebGPU host)* | `126,840 B` | `29,199 B` | — | Core WebGPU renderer & backend dispatcher |
 | `host.mjs` *(initial host helpers)* | `30,950 B` | `7,858 B` | — | AudioWorklet streamer, DOM input & web host helpers |
 | `wgsl.mjs` *(initial WebGPU shaders)* | `81,484 B` | `17,760 B` | — | WGSL shader modules & pipeline/layout builders |
