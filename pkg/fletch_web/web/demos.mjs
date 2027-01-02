@@ -85,17 +85,26 @@ function createDemoAudioHost(e, mixFn, getStatePtr, onAudioStop, { withSlice = f
 function runDemoLoop(stepOnce, dispose, initialTs, isDisposed = () => false) {
   let rafId = 0;
   let stopped = false;
+  let paused = false;
   const tick = (ts) => {
-    if (stopped || isDisposed()) { stopped = true; return; }
+    rafId = 0;
+    if (stopped || paused || isDisposed()) {
+      if (stopped || isDisposed()) stopped = true;
+      return;
+    }
     try {
       stepOnce(ts);
     } catch (err) {
       stopped = true;
       cancelAnimationFrame(rafId);
+      rafId = 0;
       dispose();
       throw err;
     }
-    if (stopped || isDisposed()) { stopped = true; return; }
+    if (stopped || paused || isDisposed()) {
+      if (stopped || isDisposed()) stopped = true;
+      return;
+    }
     rafId = requestAnimationFrame(tick);
   };
   try {
@@ -103,12 +112,31 @@ function runDemoLoop(stepOnce, dispose, initialTs, isDisposed = () => false) {
   } catch (err) {
     stopped = true;
     cancelAnimationFrame(rafId);
+    rafId = 0;
     dispose();
     throw err;
   }
-  return () => {
-    stopped = true;
-    cancelAnimationFrame(rafId);
+  return {
+    stop() {
+      stopped = true;
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    },
+    setPaused(next) {
+      const p = Boolean(next);
+      if (stopped || isDisposed() || p === paused) return;
+      paused = p;
+      if (paused) {
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      } else if (!rafId) {
+        rafId = requestAnimationFrame(tick);
+      }
+    },
   };
 }
 
@@ -356,11 +384,11 @@ export async function mountNebulaWeb({
     }
   }
 
-  let stopLoop = () => {};
+  let loopCtl = { stop: () => {}, setPaused: () => {} };
   const dispose = () => {
     if (disposed) return;
     disposed = true;
-    stopLoop();
+    loopCtl.stop();
     audioHost.dispose();
     window.removeEventListener("keydown", onKeyDown);
     window.removeEventListener("keyup", onKeyUp);
@@ -370,7 +398,7 @@ export async function mountNebulaWeb({
     backend.dispose();
     freeNebulaScratch(e, s);
   };
-  stopLoop = runDemoLoop(stepFrame, dispose, lastTs, () => disposed);
+  loopCtl = runDemoLoop(stepFrame, dispose, lastTs, () => disposed);
   const sendAction = (action) => {
     if (action === "cam") pressedMask |= 32;
     else if (action === "dsp") pressedMask |= 64;
@@ -382,6 +410,7 @@ export async function mountNebulaWeb({
     get backend() { return backend.name; },
     playMusicSlice: audioHost.playSlice,
     sendAction,
+    setPaused: (p) => loopCtl.setPaused(p),
     startAudioStream: (sr = 48000) => audioHost.streamer.start(sr),
     stopAudioStream: () => audioHost.streamer.stop(),
     isAudioStreaming: () => audioHost.streamer.isStreaming(),
@@ -644,11 +673,11 @@ export async function mountTerraWeb({
     }
   }
 
-  let stopLoop = () => {};
+  let loopCtl = { stop: () => {}, setPaused: () => {} };
   const dispose = () => {
     if (disposed) return;
     disposed = true;
-    stopLoop();
+    loopCtl.stop();
     audioHost.dispose();
     window.removeEventListener("keydown", onKeyDown);
     window.removeEventListener("keyup", onKeyUp);
@@ -662,7 +691,7 @@ export async function mountTerraWeb({
     if (sessionH) { e.terra_web_session_destroy(sessionH); sessionH = 0n; }
     freeNebulaScratch(e, s);
   };
-  stopLoop = runDemoLoop(stepFrame, dispose, lastTs, () => disposed);
+  loopCtl = runDemoLoop(stepFrame, dispose, lastTs, () => disposed);
   const sendAction = (action) => {
     if (action === "cam") { pressedMask |= 64; terraZoom = 0; }
     else if (action === "shadows") pressedMask |= 128;
@@ -674,6 +703,7 @@ export async function mountTerraWeb({
     get backend() { return backend.name; },
     playMusicSlice: audioHost.playSlice,
     sendAction,
+    setPaused: (p) => loopCtl.setPaused(p),
     startAudioStream: (sr = 48000) => audioHost.streamer.start(sr),
     stopAudioStream: () => audioHost.streamer.stop(),
     isAudioStreaming: () => audioHost.streamer.isStreaming(),
@@ -819,11 +849,11 @@ export async function mountCollisionArenaWeb({
     }
   }
 
-  let stopLoop = () => {};
+  let loopCtl = { stop: () => {}, setPaused: () => {} };
   const dispose = () => {
     if (disposed) return;
     disposed = true;
-    stopLoop();
+    loopCtl.stop();
     audioHost.dispose();
     window.removeEventListener("keydown", onKeyDown);
     window.removeEventListener("blur", onBlur);
@@ -836,7 +866,7 @@ export async function mountCollisionArenaWeb({
     freeNebulaScratch(e, s);
   };
 
-  stopLoop = runDemoLoop(stepFrame, dispose, lastTs, () => disposed);
+  loopCtl = runDemoLoop(stepFrame, dispose, lastTs, () => disposed);
 
   const sendAction = (action) => {
     switch (action) {
@@ -855,6 +885,7 @@ export async function mountCollisionArenaWeb({
   return {
     get backend() { return backend.name; },
     sendAction,
+    setPaused: (p) => loopCtl.setPaused(p),
     startAudioStream: (sr = 48000) => audioHost.streamer.start(sr),
     stopAudioStream: () => audioHost.streamer.stop(),
     isAudioStreaming: () => audioHost.streamer.isStreaming(),
@@ -1024,11 +1055,11 @@ export async function mountShowcaseWeb({
     }
   }
 
-  let stopLoop = () => {};
+  let loopCtl = { stop: () => {}, setPaused: () => {} };
   const dispose = () => {
     if (disposed) return;
     disposed = true;
-    stopLoop();
+    loopCtl.stop();
     window.removeEventListener("keydown", onKeyDown);
     window.removeEventListener("blur", onBlur);
     document.removeEventListener("visibilitychange", onVis);
@@ -1041,13 +1072,13 @@ export async function mountShowcaseWeb({
     for (const b of extras) e.blood_free(b.p, b.n);
     freeM15Scratch(e, s);
   };
-  stopLoop = runDemoLoop(stepFrame, dispose, lastTs, () => disposed);
+  loopCtl = runDemoLoop(stepFrame, dispose, lastTs, () => disposed);
   const sendAction = (action) => {
     if (action === "lighting") { flags ^= 1; if (!sessionH) texWarm = false; }
     else if (action === "colliders") flags ^= 2;
     else if (action === "reset") { yaw = 0.45; pitch = 0.21; zoom = 9.4; autoOrbit = true; }
   };
-  return { get backend() { return backend.name; }, sendAction, dispose };
+  return { get backend() { return backend.name; }, sendAction, setPaused: (p) => loopCtl.setPaused(p), dispose };
 }
 
 export async function mountLanternHollowWeb({
@@ -1207,11 +1238,11 @@ export async function mountLanternHollowWeb({
     }
   }
 
-  let stopLoop = () => {};
+  let loopCtl = { stop: () => {}, setPaused: () => {} };
   const dispose = () => {
     if (disposed) return;
     disposed = true;
-    stopLoop();
+    loopCtl.stop();
     audioHost.dispose();
     window.removeEventListener("keydown", onKeyDown);
     window.removeEventListener("keyup", onKeyUp);
@@ -1224,7 +1255,7 @@ export async function mountLanternHollowWeb({
     freeM15Scratch(e, s);
   };
 
-  stopLoop = runDemoLoop(stepFrame, dispose, lastTs, () => disposed);
+  loopCtl = runDemoLoop(stepFrame, dispose, lastTs, () => disposed);
 
   const sendAction = (action) => {
     switch (action) {
@@ -1238,6 +1269,7 @@ export async function mountLanternHollowWeb({
   return {
     get backend() { return backend.name; },
     sendAction,
+    setPaused: (p) => loopCtl.setPaused(p),
     startAudioStream: (sr = 48000) => audioHost.streamer.start(sr),
     stopAudioStream: () => audioHost.streamer.stop(),
     isAudioStreaming: () => audioHost.streamer.isStreaming(),

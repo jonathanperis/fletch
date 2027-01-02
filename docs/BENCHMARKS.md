@@ -100,9 +100,9 @@ Always account for **total transfer** (`.wasm` plus shared modular JS host modul
 | `wgsl.mjs` *(initial WebGPU shaders)* | `81,484 B` | `17,760 B` | — | WGSL shader modules & pipeline/layout builders |
 | `audio_worklet.js` *(initial audio)* | `4,652 B` | `1,344 B` | — | `1024`-frame low-water AudioWorklet ring (buffer recycling) |
 | `webgl2.mjs` *(lazy fallback)* | `161,455 B` | `35,214 B` | — | Loaded only when WebGPU is unavailable |
-| `demos.mjs` *(demo harness)* | `52,063 B` | `8,422 B` | — | Site demo switcher & UI glue |
+| `demos.mjs` *(demo harness)* | `53,017 B` | `8,542 B` | — | Site demo switcher & UI glue |
 
-**Shared initial WebGPU JS payload:** `243,926 B` raw / `56,161 B` gzip (`457,444 B` / `99,797 B` gzip incl. lazy `webgl2.mjs` and site-only `demos.mjs`). All gzip-9 figures use Node `zlib.gzipSync({ level: 9 })`, matching `site/scripts/gen-api-docs.mjs` and `site/src/data/web-host-sizes.json`.
+**Shared initial WebGPU JS payload:** `243,926 B` raw / `56,161 B` gzip (`458,398 B` / `99,917 B` gzip incl. lazy `webgl2.mjs` and site-only `demos.mjs`). All gzip-9 figures use Node `zlib.gzipSync({ level: 9 })`, matching `site/scripts/gen-api-docs.mjs` and `site/src/data/web-host-sizes.json`.
 
 ### Steady-State Wasm32 CPU Frame Timing (`1280×720`, Node V8, `10` warmup [`12` arena] + `50` frames)
 
