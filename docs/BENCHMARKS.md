@@ -91,7 +91,7 @@ Always account for **total transfer** (`.wasm` plus shared modular JS host modul
 | Artifact | Raw Bytes | Gzip (`-9`, Node `zlib`) | Imports | Notes |
 |---|---:|---:|---:|---|
 | `nebula_drift_web.wasm` | `267,059 B` | `118,866 B` | **0** | Playable 3D canyon flyer (CI harness) |
-| `terra_bot_web.wasm` | `872,305 B` | `364,915 B` | **0** | Playable 3D alpine sandbox (flagship) |
+| `terra_bot_web.wasm` | `873,288 B` | `365,354 B` | **0** | Playable 3D alpine sandbox (flagship) |
 | `collision_arena_web.wasm` | `928,626 B` | `394,138 B` | **0** | 4-scenario 3D physics & CCD showcase (flagship) |
 | `lantern_hollow_web.wasm` | `816,692 B` | `339,879 B` | **0** | 2D craft showcase: ShaderQuad2D, stencil, sample_screen, sample_aux (flagship) |
 | `fletch_web.wasm` | `1,509,355 B` | `583,021 B` | **0** | PBR diorama + GPU skeletal skinning harness (CI harness) |
